@@ -1,5 +1,9 @@
 # pg_bitbm25 Implementation Plan
 
+> **Superseded (2026-11-25), do not execute.** The extension spec now uses only the engine contract
+> (`docs/superpowers/specs/2026-11-25-engine-contract-design.md`). This plan's core tasks (2–5) and
+> everything that relies on ctid-ordered segments will be rewritten once the contract is approved.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** A pgrx extension, `pg_bitbm25`, that adds a `bitbm25` index access method with a custom scan. It gives Postgres tables exact-BM25 search with TIN's SQL (`==>`, `bitbm25.score(ctid)`), and is benchmarked against pg_search at a 2x gate.

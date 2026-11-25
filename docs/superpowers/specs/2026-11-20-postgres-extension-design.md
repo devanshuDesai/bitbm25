@@ -1,7 +1,9 @@
 # pg_bitbm25: the Postgres extension, design
 
 Status: draft for approval, 2026-11-20. Revised 2026-11-23 after a builder check and adversarial
-reviews (Codex GPT-6.2-Sol, Grok 4.7).
+reviews (Codex GPT-6.2-Sol, Grok 4.7). Revised 2026-11-25 to use only the engine contract
+(`2026-11-25-engine-contract-design.md`): the extension no longer asks anything of the engine beyond
+that API, and nothing here depends on how the engine lays out rows.
 
 ## Intent
 
@@ -38,8 +40,9 @@ rounds, listed under "Road to parity".
 
 ## Non-goals (this round)
 
-- Phrases, positions and all positional operators. Decided: ship without phrases; positions change
-  the segment format and come next, once the storage design here has proven itself.
+- Phrases, positions and all positional operators. Decided: ship without phrases. The engine
+  already stores positions and answers phrases, so they are the first round after this one, once
+  the storage design here has proven itself.
 - Prefix, wildcard, fuzzy, range, regex, boosts, `AT LEAST n OF`, `*`, `ANY (ARRAY[...])`.
 - `tin.max_score`, `score_stop_words`, elision (`dense_ratio`), per-query k1/b, highlighting,
   `tokenize`/`score_inspect`.
@@ -59,6 +62,8 @@ rounds, listed under "Road to parity".
 - Silent differences: a query analyzed differently from its index, or a valid TIN query or option
   that runs but means something other than it does in TIN.
 - Postgres types or pgrx in the core crate.
+- Depending on anything the engine contract doesn't promise: row numbers, row order, byte layouts
+  of segments or exclusions, or the order in which the engine asks for visibility.
 
 ## Constraints
 
@@ -66,8 +71,11 @@ rounds, listed under "Road to parity".
 - All downloads and builds stay on `/Volumes/ExternalData`: `CARGO_HOME=/Volumes/ExternalData/XDG/cargo`
   and `PGRX_HOME` under `/Volumes/ExternalData` (by default `cargo pgrx init` downloads and builds
   Postgres into `~/.pgrx`). Docker builds run in the Colima VM on `/Volumes/ExternalData`.
-- The core stays host-neutral (core spec). Core changes this round are listed under "Core changes"
-  and none touch the scoring loop.
+- The extension uses the engine only through the engine contract. What it needs that the engine
+  doesn't offer yet is implemented on the engine's side as part of that contract, never as a
+  Postgres-specific engine change.
+- Postgres's and Rust's own mechanisms first: generic WAL, the visibility map, `pgsql_tmp`,
+  injection points and the isolation tester, before anything home-made.
 - Little-endian 64-bit only, as the core.
 
 ## Approaches considered
@@ -182,8 +190,8 @@ SELECT count(*) FROM posts WHERE body ==> 'apple OR grape';
   is refused.
 - Scoring is the core's: the sum of the BM25 scores of the positive terms the row contains.
 
-This grammar replaces the core's current `Query::parse` grammar (adjacent words ORed, `-word` as
-NOT), so every host speaks one language; see "Core changes".
+This grammar is the engine contract's `Query::parse_tin`, so every host can speak it. The engine's
+own `Query::parse` grammar (adjacent words ORed, `-word` as NOT) is left as it is.
 
 ### Index options
 
@@ -194,14 +202,15 @@ Set with `WITH (...)`, validated at `CREATE INDEX` and `ALTER INDEX ... SET`.
 | `k1` | real, 0 to 1000 | 1.2 | `Params::k1` (TIN allows up to 10000; above 1000 is refused) |
 | `b` | real, 0 to 1 | 0.75 | `Params::b` |
 | `tokenizer` | `unicode`, `whitespace` | `unicode` | `standard`, `whitespace` |
-| `case_folding` | `fold`, `preserve` | `fold` | new analyzer switch (core change) |
-| `accent_folding` | `fold`, `preserve` | `fold` | new analyzer switch (core change) |
+| `case_folding` | `fold`, `preserve` | `fold` | analyzer switch (contract) |
+| `accent_folding` | `fold`, `preserve` | `fold` | analyzer switch (contract) |
 | `stemmer` | TIN's codes: ar da nl en fi fr de el hu it no pt ro ru es sv ta tr | none | `stem=<language>`; needs `case_folding = fold` |
-| `graphemes` | `emoji` only | `emoji` | standalone emoji kept as terms (core change) |
-| `long_tokens` | `split` only | `split` | tokens over `max_token_bytes` split (core change) |
+| `graphemes` | `emoji` only | `emoji` | standalone emoji kept as terms (contract) |
+| `long_tokens` | `split` only | `split` | tokens over `max_token_bytes` split (contract) |
 | `max_token_bytes` | int, 4 to 2692 | 256 | as above |
 | `max_mutable_segment_size` | bytes, at least 131072 | 4194304 | pending-list limit (below) |
 | `dead_percent_threshold` | real, 0 to 1 | 0.2 | rewrite a segment once this share is deleted |
+| `engine_tuning` | text | empty | the contract's `tuning`, passed through; for experiments, not a TIN option |
 
 - The defaults reproduce TIN's default analysis, and the compatibility tests check it against
   Lead for both tokenizers (see "Verification"). Other values of `graphemes` and `long_tokens`,
@@ -210,7 +219,10 @@ Set with `WITH (...)`, validated at `CREATE INDEX` and `ALTER INDEX ... SET`.
 - `dead_percent_threshold` defaults to 0.2, not TIN's 0.5, because deleted rows count toward the
   statistics until rewritten; 0.2 is the core's `Collection` rule. (My call.)
 - The core bakes k1 and b into stored bounds, and the analysis options into stored terms. The
-  metapage records the values the segments were built with, and flushes and merges use those. If
+  metapage records the values the segments were built with, and the contract's `ANALYSIS_VERSION`,
+  and flushes and merges use those. If the running engine's `ANALYSIS_VERSION` differs, or it
+  can't read a segment's format version (`Incompatible`), queries fail with
+  `the index was built by another version of pg_bitbm25; run REINDEX`. If
   `ALTER INDEX ... SET` changes k1, b, or any analysis option, queries fail with
   `run REINDEX after changing k1, b or analysis options` until a REINDEX. (TIN reads k1/b at query
   time without a rebuild; that is on the parity list.) The two segment options take effect
@@ -219,13 +231,12 @@ Set with `WITH (...)`, validated at `CREATE INDEX` and `ALTER INDEX ... SET`.
 ### Row ids
 
 A row's ctid `(block u32, offset u16)` packs into the core's u64 id as `block << 16 | offset`. Id
-order is then heap order: ties go to the lower ctid, and sorting matches by id gives sequential heap
-reads.
+order is then heap order: ties go to the lower ctid (the contract's tie rule), and sorting matches by
+id gives sequential heap reads. A heap page is the ids `[block << 16, block << 16 | 0xFFFF]`, which
+is what the extension's `Visibility` answers about (see "Count").
 
-**Every segment holds its rows in ascending id order.** Builds feed the heap in physical order
-(split into separate segments where a synchronized scan wraps around), flushes sort pending rows by
-ctid, and merges interleave their inputs by id (core change). So each 64-row block covers one
-contiguous range of heap pages, which the count path relies on.
+How a segment orders its rows is the engine's business. The extension adds rows in whatever order
+the heap scan or the pending list gives them and never relies on any order coming back.
 
 ### Storage in index pages
 
@@ -239,22 +250,23 @@ replica (see "Replicas"). Chains are:
 
 - **Metapage (block 0):** layout version; the index's *incarnation*, a random u64 chosen at every
   build (`CREATE INDEX`, `REINDEX`, and the rebuild inside `TRUNCATE`); the options the segments were
-  built with (analyzer text form, k1, b); the next chain id; a generation counter bumped on every
+  built with (analyzer text form, `ANALYSIS_VERSION`, k1, b); the next chain id; a generation counter bumped on every
   structural change; the pending list's head, tail, row count and bytes; the first page of the
   current manifest; and the in-flight allocations (below).
 - **Manifest:** the segment list and the retired-chain list, as a chain of pages, replaced
   copy-on-write (a new manifest chain, then one metapage update). It can grow to any length. Each
-  segment entry holds: segment chain id, first page, byte length, rows, deleted-rows bitset chain id
-  and first page (or none), deleted count, the bitset's CRC32, and the core header's CRC32.
-- **Segment:** a segment's bytes (the core's file format, written with `Index::write_to` into a writer
-  that fills pages).
-- **Deleted-rows bitset:** one per segment with deletes, `rows.div_ceil(64)` words. Never edited in
-  place: VACUUM writes a new chain and swaps it in with a new manifest.
+  segment entry holds: segment chain id, first page, byte length, rows, the engine's format version,
+  exclusion chain id and first page (or none), excluded count, the exclusion's CRC32, and the core
+  header's CRC32.
+- **Segment:** a segment's bytes, opaque to the extension, written by `Builder::write_to` or
+  `Merge::write_to` into an `io::Write` that fills pages.
+- **Exclusion:** one per segment with deletes: the bytes of the engine's `Exclusion`, opaque to the
+  extension. Never edited in place: VACUUM writes a new chain and swaps it in with a new manifest.
 - **Pending list:** `(ctid, text length, text bytes, CRC32)` entries, appended. Long texts span
   pages. The text is stored detoasted, so flushing never depends on the heap tuple still existing.
 
-Checksums remain as the corruption check (segments by the core's checksums, bitsets by the CRC in the
-manifest, pending entries by their own CRC); stamps are the reuse check.
+Checksums remain as the corruption check (segments by the core's checksums, exclusions by the CRC in
+the manifest, pending entries by their own CRC); stamps are the reuse check.
 
 **WAL.**
 - `CREATE INDEX` and `REINDEX` write through Postgres 17's bulk-write API. It logs full page images
@@ -267,7 +279,7 @@ manifest, pending entries by their own CRC); stamps are the reuse check.
   pages, and Generic WAL zeroes the gap between `pd_lower` and `pd_upper`, so pages are laid out with
   data below `pd_lower`.
 - **Allocation is claimed before it is written.**
-  1. A writer (flush, merge, bitset swap, long pending entry) takes pages off the free list, or
+  1. A writer (flush, merge, exclusion swap, long pending entry) takes pages off the free list, or
      extends the file, and records them as in-flight under its transaction id. That's one small WAL
      record, under the metapage lock.
   2. It writes the pages.
@@ -283,7 +295,7 @@ manifest, pending entries by their own CRC); stamps are the reuse check.
 - Unlogged indexes get an init fork holding an empty metapage, itself WAL-logged, as GiST does.
 
 **Page reuse, without the free space map.**
-- Chains dropped by a merge or a bitset swap, and pending pages emptied by a flush, go on the retired
+- Chains dropped by a merge or an exclusion swap, and pending pages emptied by a flush, go on the retired
   list. Each carries a horizon taken with `ReadNextFullTransactionId()` when it is unlinked.
 - Once no running snapshot can predate that horizon (nbtree's rule for deleted pages), VACUUM moves
   the chain's pages to a free list. The free list is kept in the manifest, so it is WAL-logged with
@@ -293,7 +305,7 @@ manifest, pending entries by their own CRC); stamps are the reuse check.
 - **Manifest swaps are deltas.** Under the structure lock and the metapage's exclusive lock, every
   swap rereads the current manifest and pending state, and changes only what it is responsible for:
   - a flush adds its segment and moves the pending head past the entries it flushed;
-  - a bitset swap replaces those bitsets;
+  - an exclusion swap replaces those exclusions;
   - a merge replaces exactly its input segments.
 
   Segments added since the operation began stay, and the pending tail is never rewritten, so rows
@@ -315,10 +327,10 @@ manifest, pending entries by their own CRC); stamps are the reuse check.
 
   Concurrent builders race harmlessly, since the content is identical and the rename is atomic. A
   rename or open that fails with "not found" builds the same segment again from its pages. Then every backend
-  maps the file (`Index::open`), so the only in-memory copy is the OS page cache, shared by all
+  maps the file (`Segment::open`), so the only in-memory copy is the OS page cache, shared by all
   backends.
 - **Per-backend cache:** keys include the full relation locator, the incarnation, and the chain id.
-  That covers opened segments, deleted-rows bitsets, and the pending list's in-memory segment (keyed
+  That covers opened segments, exclusions, and the pending list's in-memory segment (keyed
   by the pending list's head, tail and generation). Each scan reads the metapage and reuses whatever
   still matches.
 - **Cleanup:**
@@ -339,7 +351,7 @@ manifest, pending entries by their own CRC); stamps are the reuse check.
 
 - **Metapage content lock:** share to read, exclusive for brief updates.
 - **Structure lock** (a heavyweight lock on the index): every change to the segment list or the
-  bitsets holds it. That means every flush, all of `ambulkdelete`, and the swap at the end of a merge.
+  exclusions holds it. That means every flush, all of `ambulkdelete`, and the swap at the end of a merge.
   Inserters take it conditionally and otherwise just append, unless the pending list has reached four
   times its limit, in which case they wait for it and flush (backpressure).
 - **Lock order:** the structure lock first, buffer locks after. No backend waits for the structure
@@ -355,9 +367,9 @@ manifest, pending entries by their own CRC); stamps are the reuse check.
 - `table_index_build_scan` feeds `Builder::add(ctid_u64, text)` through its callback. That way the
   build gets the TIDs Postgres's index fetches expect (HOT chain roots), and Postgres's handling of
   broken HOT chains, which marks the index for `indcheckxmin`.
-- When the builder's memory estimate passes `maintenance_work_mem`, it is finished and written as a
-  segment, and a new one starts. A new segment also starts where a synchronized scan wraps around. At
-  the end, segments are merged by the merge policy.
+- When `Builder::memory_bytes()` passes `maintenance_work_mem`, the builder is written as a segment
+  with `write_to`, and a new one starts. At the end, segments are merged as `merge_plan` says.
+  A synchronized scan that wraps around needs no special case.
 - `CONCURRENTLY` works through Postgres's standard machinery: inserts during the build, then
   validation, which calls `ambulkdelete` with a callback that collects every TID the index holds. The
   structure lock and the pending flush at the start of `ambulkdelete` make that set complete and
@@ -370,55 +382,53 @@ manifest, pending entries by their own CRC); stamps are the reuse check.
   indexed text insert the new version. HOT updates don't call the index, and can't change the text.
 - **Flushing.** When the list passes `max_mutable_segment_size` bytes or 16,384 rows (TIN's
   thresholds), the inserting backend tries the structure lock. With it, it:
-  1. sorts the pending entries up to the tail it saw by ctid;
-  2. builds and writes a segment from them;
-  3. in one manifest swap, adds the segment and advances the pending head past those entries.
+  1. builds and writes a segment from the pending entries up to the tail it saw;
+  2. in one manifest swap, adds the segment and advances the pending head past those entries.
 
   Inserts arriving meanwhile keep appending after that point. A flush only adds a segment; it never
   merges or replaces one.
 - Flushes aren't transactional, and needn't be. Rows from aborted or uncommitted transactions sit in
   the index until VACUUM, and the heap visibility check hides them, as in every Postgres index.
-- **Queries see pending rows** as one more segment. Each backend builds an in-memory `Index` from the
-  pending entries sorted by ctid (as a flush does, so the count path's block ranges hold), with the
-  index's analyzer and params, cached until the pending list changes, and
-  passes it to the core with the real segments. Statistics, scoring and pruning are then uniform
+- **Queries see pending rows** as one more segment. Each backend builds an in-memory `Segment`
+  (`Builder::finish`) from the pending entries, with the index's analyzer and params, cached until
+  the pending list changes, and passes it to the core with the real segments. Statistics, scoring and pruning are then uniform
   across all rows, with no special case in the core.
 
 ### VACUUM
 
 - **`ambulkdelete`** (dead row ids from the heap) holds the structure lock throughout:
   1. Flushes the pending list, so every row is in a segment.
-  2. For each segment, asks the callback about each of its ids (`Index::ids`) and builds the new
-     deleted-rows bitset. Bits already set stay set, so repeated rounds in one VACUUM are idempotent.
-  3. Writes changed bitsets as new chains and publishes them in one manifest swap before returning.
+  2. For each segment, calls `Segment::exclude(current, |id| callback(id))`: the engine asks about
+     each row not already excluded. Rows already excluded stay excluded, so repeated rounds in one
+     VACUUM are idempotent.
+  3. Writes changed exclusions as new chains and publishes them in one manifest swap before returning.
 
   Postgres reuses dead ctids right after this call. WAL order guarantees the swap is durable before
-  any heap record that reuses them. A scan that started earlier, with the old bitsets, is still safe
+  any heap record that reuses them. A scan that started earlier, with the old exclusions, is still safe
   for heap fetches: a row that reuses a ctid was inserted after the scan's snapshot, so the snapshot
   can't see it (the reason nbtree drops its pins for MVCC scans). Only the visibility-map count needs
   more care; see "Count".
 - **`amvacuumcleanup`** (every VACUUM that doesn't skip index cleanup, including insert-only
   autovacuums that skip bulk-delete; a no-op for `ANALYZE` alone):
   1. Flushes the pending list.
-  2. **Merge policy:**
-     - Merge the newest adjacent pair while the older segment is at most twice the newer, by live
-       rows. Afterwards each segment is more than twice the next newer one, so there are at most
-       about log2(rows) segments.
-     - Rewrite any segment with more than `dead_percent_threshold` of its rows deleted.
-     - Skip a merge whose estimated memory exceeds `maintenance_work_mem` (`autovacuum_work_mem` in
-       autovacuum), since merges build in memory.
-  3. Each merge builds without the structure lock, using `bitbm25::merge` with the deleted bitsets so
-     dead rows are dropped. Only this VACUUM can change bitsets, and flushes only add segments, so
-     its inputs can't change underneath it.
+  2. **What to merge:** `merge_plan` over the manifest's segments (rows, excluded, bytes), oldest
+     first, with `dead_percent_threshold`. The contract bounds the segment count and rewrites per
+     row. A group whose `Merge::memory_needed()` exceeds `maintenance_work_mem`
+     (`autovacuum_work_mem` in autovacuum) is skipped.
+  3. Each merge runs without the structure lock: `Merge` over the group's segments and exclusions,
+     so excluded rows are dropped, with `maintenance_work_mem` as its memory, a scratch directory in
+     the tablespace's `pgsql_tmp` (which Postgres empties at startup), and the interrupt check. It
+     writes straight into a claimed page chain. Only this VACUUM can change exclusions, and flushes
+     only add segments, so its inputs can't change underneath it.
   4. Takes the lock to swap the manifest. Old chains go on the retired list.
   5. Moves retired chains past their horizon to the free list, and deletes their cache files.
 - With `INDEX_CLEANUP OFF`, or when the wraparound failsafe skips index work, nothing is flushed or
   merged; the next normal VACUUM catches up, and inserters keep flushing.
 - Deleted rows still count toward BM25 statistics until their segment is merged or rewritten (see
   "Statistics").
-- The largest segments of a 5M-row index may not fit a merge in `maintenance_work_mem`, so deleted
-  rows can accumulate in them. Acceptable this round: REINDEX clears them, and a streaming merge is on
-  the parity list.
+- Merges stream to their output, so what they need in memory grows with rows and the largest term,
+  not with the segments' total size. A group whose `memory_needed()` still exceeds the budget is
+  skipped and its deleted rows wait; REINDEX clears them.
 
 ### The scan
 
@@ -484,31 +494,44 @@ count. Other shapes count through the ordinary scan.
 2. Read the metapage under a share lock and copy the manifest's segment list, the pending state and
    the generation.
 3. Check that the index's current options match the built ones.
-4. Get segments, bitsets and the pending segment from the per-backend cache, building cache files if
-   needed. Evaluate `q`, parse it with the index's analyzer, and build the core query.
+4. Get segments, exclusions and the pending segment from the per-backend cache, building cache files
+   if needed. Evaluate `q`, parse it with `Query::parse_tin` and the index's analyzer, and make a
+   `Search` over those parts, with an interrupt closure that reads Postgres's pending-interrupt
+   flag (no Postgres calls inside the engine). An `Interrupted` result is followed by
+   `CHECK_FOR_INTERRUPTS()`, which raises the cancel or timeout.
 5. Choose the mode:
-   - **Ordered** (score order declared): `Cursor` over the segments. Each id is fetched from the
-     heap with the query's snapshot (following HOT chains); invisible rows are skipped, visible
-     ones returned with their score. Filters from other conditions apply after the fetch, and the
-     cursor keeps going until the plan stops asking.
-   - **Unordered, score used:** drain the `Cursor`, sort by id, and fetch in heap order.
-   - **Unordered, score unused:** `for_each_match`, sort ids, fetch in heap order.
+   - **Ordered** (score order declared): `Search::cursor`, kept in the scan state (it owns its
+     parts). Each id is fetched from the heap with the query's snapshot (following HOT chains);
+     invisible rows are skipped, visible ones returned with their score. Filters from other
+     conditions apply after the fetch, and the cursor keeps going until the plan stops asking.
+   - **Unordered, score used:** drain the cursor, sort by id, and fetch in heap order.
+   - **Unordered, score unused:** `Search::for_each`, sort ids, fetch in heap order.
    - **Count:** see below.
 6. On rescan, reset the cursor and all per-row state.
 
+**Engine errors** map by `io::ErrorKind`: `InvalidInput` to `syntax_error` for query text and
+`invalid_parameter_value` otherwise, `Unsupported` to `feature_not_supported`, `InvalidData` with
+`Incompatible` to the REINDEX error above, other `InvalidData` to `index_corrupted`, `Interrupted` as
+above, and `OutOfMemory` (merges only) to skipping that merge. A panic, the engine's or a host
+closure's, becomes an ERROR through pgrx.
+
 **Count.**
-1. The core reports each 64-row block's matching rows as a mask, with deleted rows removed (core
-   change).
-2. Rows in every segment, the in-memory pending one included, are in ctid order. So a block's
-   matching rows lie between the page of its lowest ctid and the page of its highest.
-3. If the visibility map marks every page in that range all-visible, the block's popcount is added
-   without touching the heap. Otherwise each matching row on a not-all-visible page is fetched and
-   checked with the snapshot, as an index-only scan does.
-4. **Stale-view check.** After the visibility bits are read, and before the count is returned, the
-   scan rereads the metapage:
+1. The scan calls `Search::count` with its own `Visibility`:
+   - `all_visible(ids)` is true when the visibility map marks every heap page the id range spans as
+     all-visible. Each range that got true is recorded.
+   - `count_visible(ids)` fetches each row (ids ascending, so in heap order) and checks it with the
+     snapshot, as an index-only scan does.
+
+   The engine decides which ranges to ask about. One whose blocks map to narrow id ranges counts
+   mostly from the visibility map; one that doesn't asks about more single rows. Either way the
+   count is exact, and only the speed differs.
+2. **Stale-view check.** After the count, and before it is returned, the scan rereads the metapage:
    - **Same generation:** the count stands.
-   - **Only bitsets changed:** the newly deleted rows are subtracted from blocks that were counted as
-     all-visible.
+   - **Only exclusions changed:** the newly excluded rows that the engine counted inside a recorded
+     all-visible range are subtracted. The scan finds them with the contract alone: an exclusion
+     that leaves only the newly excluded rows (`exclude(None, |id| !newly_excluded(id))`, from the
+     two exclusions' `live_ids`), and a second `count` whose `Visibility` says false to every range
+     and counts the ids that lie in a recorded range.
    - **Anything else changed** (a flush or a merge), on a primary: the count is discarded and
      recomputed from the new state. That state holds every row the snapshot can see, because VACUUM
      only drops rows that are dead to every snapshot. After three tries it falls back to checking
@@ -517,7 +540,7 @@ count. Other shapes count through the ordinary scan.
      Rows the primary dropped may still be visible to an older replica snapshot.
 
 Why this is exact: a page becomes all-visible only after its dead rows are gone, and the VACUUM that
-removed them published its bitsets and any flush before touching the heap. So any all-visible bit the
+removed them published its exclusions and any flush before touching the heap. So any all-visible bit the
 scan saw comes with a metapage change the reread will find. Subtracting is safe on a replica too.
 If the scan saw the all-visible bit, the heap removal had already been replayed, and that replay
 would have cancelled any query whose snapshot could still see the removed rows.
@@ -528,7 +551,7 @@ would have cancelled any query whose snapshot could still see the removed rows.
 - The one re-check is EvalPlanQual: a concurrent update hands the scan a replacement row version. Its
   `ExecScan` recheck callback:
   1. evaluates the index's column or expression on that row (NULL never matches);
-  2. analyzes it and tests it with `Query::matches`;
+  2. tests its text with the query's `Matcher` (compiled once per scan);
   3. applies the other filters;
   4. outputs a NULL score.
 - The access method itself provides neither `amgettuple` nor `amgetbitmap`; all searching goes
@@ -546,8 +569,9 @@ segments visible to the transaction, and that difference is noted on the parity 
 oracle computes BM25 over that same physical row set, while the heap snapshot decides which rows are
 returned. After a fresh build with no deletes, as in the benchmark, the two definitions agree.
 
-The core returns f32 and the oracle uses f64, so scores are compared with a relative tolerance of
-1e-5. Rankings are compared with ties treated as equal.
+This is the contract's statistics rule, and its oracle (cargo feature `oracle`) is the one the
+extension's tests use. Scores are compared under the contract's tolerance rule (1e-5 relative),
+rankings with ties treated as equal.
 
 ### Replicas and crash recovery
 
@@ -565,25 +589,13 @@ The core returns f32 and the oracle uses f64, so scores are compared with a rela
 - **Crash recovery** replays WAL to consistent pages, and every page allocation and free-list change
   is in that WAL. Cache files are only renamed into place after fsync, so they are whole or absent.
 
-### Core changes this round
+### What the extension needs from the engine
 
-All outside the scoring loop; coordinate with any open core work (the latest core commit changed how
-`-` parses).
-
-1. `Query::parse` grammar becomes the TIN subset above (one query language for every host), including
-   refusing words that analyze to several terms. Python's `top_k(query=...)` follows.
-2. Analyzer:
-   - `case` and `accent` fold/preserve switches for both tokenizers;
-   - standalone emoji kept as terms;
-   - tokens over a byte limit split.
-
-   All in the analyzer's text form, with defaults that match TIN's default analysis.
-3. `Builder`: an estimate of its memory use, so builds and merges can respect `maintenance_work_mem`.
-4. A match visit by block: each 64-row block's matching rows as a mask with excluded rows removed,
-   for the count path.
-5. `merge` interleaves rows by id, so a merge of id-ordered segments is id-ordered. The README and
-   `Collection` should also drop the claim that their current policy bounds the segment count by
-   log2(rows): strictly decreasing sizes don't imply that. Adopt the at-most-twice rule.
+Only the engine contract (`2026-11-25-engine-contract-design.md`), implemented and passing its
+conformance suite. Everything this spec used to list as core changes is part of that contract:
+`parse_tin`, the analyzer switches, `Builder::memory_bytes`, `Visibility` counts in place of block
+masks, `merge_plan` with its bounds, and streaming `Merge`. None of it is specific to Postgres, and
+none of it fixes how the engine lays out rows.
 
 ### Benchmark (open-search-bench)
 
@@ -605,6 +617,9 @@ All outside the scoring loop; coordinate with any open core work (the latest cor
   clean heap. Every one of the 302 queries in every workload must complete with no errors and be
   correct. Score values and order are checked separately against the oracle, since the benchmark's
   top-10 check tests membership only.
+- **The gate uses the engine's default tuning**, since that is what users get. Runs with other
+  `engine_tuning` values are reported, and a winner becomes the engine's default (an engine change,
+  not an extension one).
 - **Settings are left at their defaults on both sides.** That includes `max_parallel_workers_per_gather`, so
   pg_search's count may use parallel workers while ours runs on one. The 1-client count gate is
   against that.
@@ -612,10 +627,18 @@ All outside the scoring loop; coordinate with any open core work (the latest cor
   1,670 vs 671 on AND count, against pg_search measured through Docker. AND count is the tight one.
 - If the gate fails, profile before adding features. The likely suspects:
   - per-row executor overhead;
-  - `Cursor` rebuilding its candidate blocks on each refill (fix: reuse them across refills);
-  - for counts, the missing parallel scan (then pull it forward from the parity list).
+  - the engine's cursor rebuilding its candidate blocks on each refill (an engine fix, behind the
+    contract);
+  - for counts, how the engine groups rows into `all_visible` ranges (its row order is the first
+    tuning knob to try), then the missing parallel scan (pulled forward from the parity list).
 
 ## Verification
+
+The engine's behaviour is the conformance suite's job; these tests cover what the extension adds.
+Interleavings use Postgres's own tools (my call): **injection points** (Postgres 17+) to pause a
+backend at a named place, the **isolation tester** for multi-session schedules, and the **TAP
+framework** (`PostgreSQL::Test::Cluster`) for crash and replica tests. pgrx builds its Postgres
+from source, configured with `--enable-injection-points` and `--enable-tap-tests`.
 
 - **pgrx tests on Postgres 17 and 18** comparing every result set and score with brute-force BM25
   over the index's row set (see "Statistics"), and visibility with the heap:
@@ -668,18 +691,19 @@ All outside the scoring loop; coordinate with any open core work (the latest cor
 ## Road to parity (later rounds, suggested order)
 
 1. **Positions:** phrases (`"..."`, `_`, `[...]` inside phrases, `~N`), hyphenated words as phrases,
-   `THEN`, `NEAR`, `WITHIN`, span relations, `IN FIRST/LAST/MIDDLE/WORDS`. Needs a core format
-   version.
+   `THEN`, `NEAR`, `WITHIN`, span relations, `IN FIRST/LAST/MIDDLE/WORDS`. The engine already
+   answers phrases; the first step is a `positions` index option and `parse_tin` support.
 2. **Term expansion:** prefix and wildcard (`appl*`, `p?ach`), fuzzy (`~N`, `~P:N`), ranges (`TO`),
-   `MATCHES`, `*`.
+   `MATCHES`, `*`. The engine already expands prefix, wildcard, fuzzy and regex terms.
 3. **Query shape:** `AT LEAST n OF`, boosts `^N`, `ANY (ARRAY[...])`, several `==>` per table with
    combined scores, `==>` under SQL `OR`, several scored scans per query, query text from a joined
    table.
-4. **Functions:** `max_score`, `score_stop_words`, highlighting, `tokenize`, `score_inspect`, k1/b
+4. **Functions:** `max_score`, `score_stop_words`, highlighting (the contract's `highlight` and
+   `snippet` work from row text alone), `tokenize`, `score_inspect`, k1/b
    at query time and `ALTER INDEX` without REINDEX (needs bounds that don't bake in k1/b),
    statistics limited to what the snapshot sees (TIN's rule), if exactness under churn needs it. We
    stay exact; elision (`dense_ratio`) may be added as an opt-in.
-5. **Scale:** parallel build, parallel scan, streaming merge, partitioned tables tested, citext, the
+5. **Scale:** parallel build, parallel scan, partitioned tables tested, citext, the
    remaining analysis and segment options, and a background worker if write benchmarks call for one.
 
 ## Left to the builder
