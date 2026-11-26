@@ -407,6 +407,7 @@ name = "pg_bitbm25"
 version = "0.1.0"
 dependencies = [
  "bitbm25",
+ "crc32fast",
  "pgrx",
  "pgrx-tests",
 ]

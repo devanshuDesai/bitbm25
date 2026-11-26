@@ -19,6 +19,7 @@ injection_points = []
 
 [dependencies]
 bitbm25 = { path = ".." }
+crc32fast = "1.5.5"
 pgrx = "=0.20.1"
 
 [dev-dependencies]

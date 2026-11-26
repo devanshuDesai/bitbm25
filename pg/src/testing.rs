@@ -20,6 +20,20 @@ mod bitbm25 {
         PLANNED.load(Relaxed) as i64
     }
 
+    /// The index's metapage generation.
+    #[pg_extern]
+    fn test_generation(index: pg_sys::Oid) -> i64 {
+        let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+        crate::page::meta::read_meta(&rel).generation as i64
+    }
+
+    /// Adds one to the index's metapage generation (Generic WAL).
+    #[pg_extern]
+    fn test_bump_generation(index: pg_sys::Oid) {
+        let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::RowExclusiveLock as pg_sys::LOCKMODE) };
+        crate::page::meta::update_meta(&rel, |m| m.generation += 1);
+    }
+
     /// Runs the injection point `bitbm25-test-pause`, for the isolation smoke test.
     #[pg_extern]
     fn test_pause() {

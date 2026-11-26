@@ -1,0 +1,238 @@
+//! The metapage (block 0): what the index is and where everything starts. Read under a share lock
+//! and copied out; changed under the exclusive lock with Generic WAL (spec "WAL").
+
+use pgrx::prelude::*;
+use pgrx::PgRelation;
+
+use super::alloc::Claim;
+use super::chain::ChainRef;
+use super::stamp::{Kind, Stamp};
+use super::{format_page, page_data, Buf, CAPACITY, DATA_START};
+
+const MAGIC: u32 = u32::from_le_bytes(*b"BBMT");
+pub(crate) const LAYOUT_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PendingPos {
+    pub(crate) block: pg_sys::BlockNumber,
+    pub(crate) offset: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PendingRef {
+    pub(crate) head: PendingPos,
+    pub(crate) tail: PendingPos,
+    pub(crate) rows: u64,
+    pub(crate) bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Meta {
+    pub(crate) layout_version: u32,
+    pub(crate) incarnation: u64,
+    pub(crate) analyzer_text: String,
+    pub(crate) analysis_version: u32,
+    pub(crate) k1: f64,
+    pub(crate) b: f64,
+    pub(crate) tuning: String,
+    pub(crate) next_chain_id: u64,
+    pub(crate) generation: u64,
+    pub(crate) pending: PendingRef,
+    pub(crate) manifest: ChainRef,
+    pub(crate) in_flight: Vec<Claim>,
+}
+
+/// Little-endian fields, back to back.
+struct Out(Vec<u8>);
+impl Out {
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes())
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes())
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes())
+    }
+    fn str(&mut self, s: &str) {
+        self.u16(s.len() as u16);
+        self.0.extend_from_slice(s.as_bytes())
+    }
+}
+
+struct In<'a>(&'a [u8]);
+impl In<'_> {
+    fn take<const N: usize>(&mut self) -> [u8; N] {
+        let (head, rest) = self.0.split_at_checked(N).unwrap_or_else(|| error!("bitbm25 metapage is corrupt (too short)"));
+        self.0 = rest;
+        head.try_into().unwrap()
+    }
+    fn u16(&mut self) -> u16 {
+        u16::from_le_bytes(self.take())
+    }
+    fn u32(&mut self) -> u32 {
+        u32::from_le_bytes(self.take())
+    }
+    fn u64(&mut self) -> u64 {
+        u64::from_le_bytes(self.take())
+    }
+    fn str(&mut self) -> String {
+        let n = self.u16() as usize;
+        let (s, rest) = self.0.split_at_checked(n).unwrap_or_else(|| error!("bitbm25 metapage is corrupt (too short)"));
+        self.0 = rest;
+        String::from_utf8_lossy(s).into_owned()
+    }
+}
+
+fn encode(m: &Meta) -> Vec<u8> {
+    let mut o = Out(Vec::with_capacity(256));
+    o.u32(MAGIC);
+    o.u32(m.layout_version);
+    o.u64(m.incarnation);
+    o.str(&m.analyzer_text);
+    o.u32(m.analysis_version);
+    o.u64(m.k1.to_bits());
+    o.u64(m.b.to_bits());
+    o.str(&m.tuning);
+    o.u64(m.next_chain_id);
+    o.u64(m.generation);
+    let p = &m.pending;
+    for pos in [p.head, p.tail] {
+        o.u32(pos.block);
+        o.u16(pos.offset);
+    }
+    o.u64(p.rows);
+    o.u64(p.bytes);
+    let r = &m.manifest;
+    (o.u32(r.first), o.u64(r.chain_id), o.u64(r.bytes), o.u32(r.pages));
+    o.u32(m.in_flight.len() as u32);
+    for c in &m.in_flight {
+        o.u32(c.owner.into_inner());
+        let runs = super::alloc::runs(&c.pages);
+        o.u32(runs.len() as u32);
+        for (start, len) in runs {
+            (o.u32(start), o.u32(len));
+        }
+    }
+    o.0
+}
+
+fn decode(b: &[u8]) -> Meta {
+    let mut i = In(b);
+    if i.u32() != MAGIC {
+        error!("not a bitbm25 metapage");
+    }
+    let layout_version = i.u32();
+    if layout_version != LAYOUT_VERSION {
+        ereport!(
+            ERROR,
+            PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "the index was built by another version of pg_bitbm25; run REINDEX"
+        );
+    }
+    let (incarnation, analyzer_text, analysis_version) = (i.u64(), i.str(), i.u32());
+    let (k1, b) = (f64::from_bits(i.u64()), f64::from_bits(i.u64()));
+    let (tuning, next_chain_id, generation) = (i.str(), i.u64(), i.u64());
+    let mut pos = || PendingPos { block: i.u32(), offset: i.u16() };
+    let (head, tail) = (pos(), pos());
+    let pending = PendingRef { head, tail, rows: i.u64(), bytes: i.u64() };
+    let manifest = ChainRef { first: i.u32(), chain_id: i.u64(), bytes: i.u64(), pages: i.u32() };
+    let claims = i.u32();
+    let in_flight = (0..claims)
+        .map(|_| {
+            let owner = pg_sys::TransactionId::from(i.u32());
+            let runs = i.u32();
+            let pages = (0..runs).flat_map(|_| {
+                let (start, len) = (i.u32(), i.u32());
+                start..start + len
+            });
+            Claim { owner, pages: pages.collect() }
+        })
+        .collect();
+    Meta { layout_version, incarnation, analyzer_text, analysis_version, k1, b, tuning, next_chain_id, generation, pending, manifest, in_flight }
+}
+
+/// The metapage's content, copied out under a share lock.
+pub(crate) fn read_meta(rel: &PgRelation) -> Meta {
+    let b = Buf::read(rel.as_ptr(), 0, pg_sys::BUFFER_LOCK_SHARE);
+    // SAFETY: the locked metapage.
+    unsafe {
+        let s = super::stamp::get(b.page());
+        if s.kind != Kind::Meta as u8 {
+            error!("bitbm25 index {} has no metapage", rel.name());
+        }
+        decode(page_data(b.page()))
+    }
+}
+
+/// Changes the metapage under its exclusive lock, WAL-logged with Generic WAL, and returns what
+/// `f` returned. `f` must not raise an error.
+pub(crate) fn update_meta<T>(rel: &PgRelation, f: impl FnOnce(&mut Meta) -> T) -> T {
+    let b = Buf::read(rel.as_ptr(), 0, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+    // SAFETY: the exclusively locked metapage, changed through Generic WAL's copy of it.
+    unsafe {
+        let state = pg_sys::GenericXLogStart(rel.as_ptr());
+        let page = pg_sys::GenericXLogRegisterBuffer(state, b.buf, 0).cast::<u8>();
+        let mut m = decode(page_data(page));
+        let out = f(&mut m);
+        let bytes = encode(&m);
+        if bytes.len() > CAPACITY {
+            pg_sys::GenericXLogAbort(state);
+            error!("bitbm25 metapage is full ({} pages in flight)", m.in_flight.iter().map(|c| c.pages.len()).sum::<usize>());
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), page.add(DATA_START), bytes.len());
+        (*page.cast::<pg_sys::PageHeaderData>()).pd_lower = (DATA_START + bytes.len()) as u16;
+        pg_sys::GenericXLogFinish(state);
+        out
+    }
+}
+
+/// A fresh metapage's content for an index built with these settings: a new random incarnation.
+pub(crate) fn fresh(analyzer_text: String, k1: f64, b: f64, tuning: String) -> Meta {
+    let mut incarnation = [0u8; 8];
+    // SAFETY: a buffer of the size asked for.
+    if !unsafe { pg_sys::pg_strong_random(incarnation.as_mut_ptr().cast(), 8) } {
+        error!("could not get random bytes for the index's incarnation");
+    }
+    Meta {
+        layout_version: LAYOUT_VERSION,
+        incarnation: u64::from_le_bytes(incarnation),
+        analyzer_text,
+        analysis_version: bitbm25::ANALYSIS_VERSION,
+        k1,
+        b,
+        tuning,
+        next_chain_id: 1,
+        generation: 1,
+        pending: PendingRef::default(),
+        manifest: ChainRef::none(),
+        in_flight: Vec::new(),
+    }
+}
+
+/// Writes `m` as block 0 of an index with no blocks yet, logged whole.
+pub(crate) fn init_meta(rel: &PgRelation, m: &Meta) {
+    // SAFETY: P_NEW extends the relation by one block, returned zeroed and locked.
+    unsafe {
+        if pg_sys::RelationGetNumberOfBlocksInFork(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM) != 0 {
+            error!("bitbm25 index {} already has a metapage", rel.name());
+        }
+        let b = Buf::zeroed(rel.as_ptr(), pg_sys::InvalidBlockNumber, std::ptr::null_mut());
+        assert_eq!(pg_sys::BufferGetBlockNumber(b.buf), 0);
+        super::critical(|| {
+            format_page(b.page(), &encode(m), Stamp::new(Kind::Meta, 0, 0, pg_sys::InvalidBlockNumber));
+            pg_sys::MarkBufferDirty(b.buf);
+            if super::needs_wal(rel) {
+                pg_sys::log_newpage_buffer(b.buf, true);
+            }
+        });
+    }
+}
+
+/// The metapage for the init fork of an unlogged index (`ambuildempty`), as bytes of a page.
+pub(crate) fn page_bytes(m: &Meta) -> Vec<u8> {
+    let mut page = vec![0u8; super::BLCKSZ];
+    // SAFETY: a whole page of our own memory.
+    unsafe { format_page(page.as_mut_ptr(), &encode(m), Stamp::new(Kind::Meta, 0, 0, pg_sys::InvalidBlockNumber)) };
+    page
+}

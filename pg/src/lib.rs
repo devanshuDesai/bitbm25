@@ -11,6 +11,7 @@ mod am;
 mod ids;
 mod inject;
 mod options;
+mod page;
 #[cfg(any(test, feature = "pg_test"))]
 mod options_tests;
 mod sql;

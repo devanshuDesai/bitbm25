@@ -2,7 +2,7 @@
 //! inserts are dropped, and it offers no way to scan (all searching goes through the custom scan).
 
 use pgrx::prelude::*;
-use pgrx::PgList;
+use pgrx::{PgList, PgRelation};
 
 /// The handler Postgres calls for the access method's routine table.
 #[pg_extern(sql = "
@@ -64,15 +64,36 @@ fn am_oid() -> Option<pg_sys::Oid> {
     (oid != pg_sys::InvalidOid).then_some(oid)
 }
 
-#[pg_guard]
-unsafe extern "C-unwind" fn ambuild(_heap: pg_sys::Relation, _index: pg_sys::Relation, _info: *mut pg_sys::IndexInfo) -> *mut pg_sys::IndexBuildResult {
-    // SAFETY: palloc0 of the result struct the caller frees with its memory context.
-    let result = unsafe { PgBox::<pg_sys::IndexBuildResult>::alloc0() };
-    result.into_pg()
+/// A fresh metapage for `index`, from its options.
+fn fresh_meta(index: &PgRelation) -> crate::page::meta::Meta {
+    let o = crate::options::from_relation(index);
+    crate::page::meta::fresh(o.analyzer.to_string(), o.params.k1, o.params.b, o.tuning)
 }
 
 #[pg_guard]
-unsafe extern "C-unwind" fn ambuildempty(_index: pg_sys::Relation) {}
+unsafe extern "C-unwind" fn ambuild(_heap: pg_sys::Relation, index: pg_sys::Relation, _info: *mut pg_sys::IndexInfo) -> *mut pg_sys::IndexBuildResult {
+    // SAFETY: the index being built, open for us; the result is palloc0'd for the caller.
+    unsafe {
+        let index = PgRelation::from_pg(index);
+        crate::page::meta::init_meta(&index, &fresh_meta(&index));
+        PgBox::<pg_sys::IndexBuildResult>::alloc0().into_pg()
+    }
+}
+
+/// An unlogged index's init fork: an empty, valid metapage, written and logged by the bulk writer.
+#[pg_guard]
+unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
+    // SAFETY: the init fork of an index being created, written through Postgres's bulk writer.
+    unsafe {
+        let rel = PgRelation::from_pg(index);
+        let page = crate::page::meta::page_bytes(&fresh_meta(&rel));
+        let state = pg_sys::smgr_bulk_start_rel(index, pg_sys::ForkNumber::INIT_FORKNUM);
+        let buf = pg_sys::smgr_bulk_get_buf(state);
+        std::ptr::copy_nonoverlapping(page.as_ptr(), buf.cast::<u8>(), page.len());
+        pg_sys::smgr_bulk_write(state, 0, buf, true);
+        pg_sys::smgr_bulk_finish(state);
+    }
+}
 
 #[pg_guard]
 unsafe extern "C-unwind" fn aminsert(
