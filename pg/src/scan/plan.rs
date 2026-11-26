@@ -101,11 +101,16 @@ unsafe extern "C-unwind" fn score_walker(node: *mut pg_sys::Node, f: *mut c_void
     }
 }
 
-/// Whether the query's target list calls `bitbm25.score` (ORDER BY keys are target entries too).
+/// Whether the query's target list or quals call `bitbm25.score` (ORDER BY keys are target entries).
 unsafe fn uses_score(root: *mut pg_sys::PlannerInfo) -> bool {
     let Some(mut f) = score_function() else { return false };
     // SAFETY: the query being planned.
-    unsafe { score_walker((*(*root).parse).targetList.cast(), (&mut f as *mut pg_sys::Oid).cast()) }
+    // and its quals: a flattened subquery's `WHERE s > 0` puts the score in a qual of the scan
+    unsafe {
+        let parse = (*root).parse;
+        let f = (&mut f as *mut pg_sys::Oid).cast();
+        score_walker((*parse).targetList.cast(), f) || score_walker((*parse).jointree.cast(), f)
+    }
 }
 
 /// The scans that use the score in the planning under way (reset by `planner` below).

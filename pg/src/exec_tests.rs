@@ -164,4 +164,43 @@ mod tests {
         let mode: String = Spi::get_one("SHOW transaction_isolation").unwrap().unwrap();
         assert!(!mode.is_empty());
     }
+
+    /// Row-level security hides odd ids; their scores must not reach the query, even by TID.
+    #[pg_test(error = "bitbm25.score requires a bitbm25 index scan in the same query")]
+    fn score_of_a_row_the_policy_hides() {
+        Spi::run("CREATE TABLE t (id int, body text)").unwrap();
+        Spi::run("INSERT INTO t SELECT g, 'w x' FROM generate_series(1, 20) g").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+        Spi::run("ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY even ON t USING (id % 2 = 0)").unwrap();
+        Spi::run("CREATE ROLE bitbm25_reader; GRANT SELECT ON t TO bitbm25_reader; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_reader; SET ROLE bitbm25_reader").unwrap();
+        // (0,1) holds id 1, which the policy hides; the scan fetched it before the policy refused it
+        Spi::get_one::<f32>("SELECT bitbm25.score('(0,1)'::tid) FROM t WHERE body ==> 'w' LIMIT 1").unwrap();
+    }
+
+    /// A scored query run from inside another one's target list leaves the outer one's scores.
+    #[pg_test]
+    fn score_survives_a_nested_scored_query() {
+        fill(500);
+        Spi::run("CREATE TABLE u AS SELECT * FROM t; CREATE INDEX u_idx ON u USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+        Spi::run("CREATE FUNCTION inner_top() RETURNS real LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT bitbm25.score(ctid) FROM u WHERE body ==> 't1' ORDER BY bitbm25.score(ctid) DESC LIMIT 1); END $$").unwrap();
+        let n: i64 = Spi::get_one("SELECT count(*) FROM (SELECT bitbm25.score(ctid) s, inner_top() i FROM t WHERE body ==> 't1') q WHERE s > 0 AND i > 0").unwrap().unwrap();
+        let all: i64 = Spi::get_one("SELECT count(*) FROM t WHERE body ==> 't1'").unwrap().unwrap();
+        assert!(n == all && n > 1, "{n} of {all}");
+    }
+
+    /// Only a cancel or a termination stops the engine: a catalog-invalidation catchup or a
+    /// memory-context dump request also sets InterruptPending, and the scan must outlive those.
+    #[pg_test]
+    fn only_a_cancel_interrupts_the_engine() {
+        // SAFETY: this backend's own flags, restored before anything checks for interrupts.
+        let (harmless, cancel) = unsafe {
+            pg_sys::InterruptPending = 1;
+            let harmless = crate::errors::cancel_pending();
+            pg_sys::QueryCancelPending = 1;
+            let cancel = crate::errors::cancel_pending();
+            (pg_sys::InterruptPending, pg_sys::QueryCancelPending) = (0, 0);
+            (harmless, cancel)
+        };
+        assert!(!harmless && cancel);
+    }
 }

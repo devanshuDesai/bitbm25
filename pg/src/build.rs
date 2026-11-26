@@ -167,11 +167,10 @@ fn merge_files(state: &State, budget: usize) -> Vec<(PathBuf, Segment)> {
             let path = state.dir.0.join(format!("merge-{n}.seg"));
             n += 1;
             let mut out = BufWriter::new(File::create(&path).unwrap_or_else(|e| error!("could not create {}: {e}", path.display())));
-            let interrupt = || unsafe { pg_sys::InterruptPending != 0 };
             // A build merges whatever its budget: the engine's need grows with rows and the largest
             // term only, and a build that left segments unmerged would leave the work to VACUUM.
             let _ = budget;
-            match Merge::new(parts).and_then(|m| m.scratch(&state.dir.0).interrupt(interrupt).write_to(&mut out)) {
+            match Merge::new(parts).and_then(|m| m.scratch(&state.dir.0).interrupt(crate::errors::cancel_pending).write_to(&mut out)) {
                 Ok(_) => {}
                 Err(e) => crate::errors::raise(e, crate::errors::Context::Other),
             }

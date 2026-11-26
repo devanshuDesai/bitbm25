@@ -33,3 +33,14 @@ pub(crate) fn raise(e: io::Error, context: Context) -> ! {
     ereport!(ERROR, code, msg);
     unreachable!()
 }
+
+/// The engine's interrupt check: whether a cancel, a timeout or a termination is pending.
+pub(crate) fn cancel_pending() -> bool {
+    // SAFETY: reads of signal-set flags.
+    // Other interrupts (a catalog-invalidation catchup, a memory-context dump) also set
+    // InterruptPending; they wait for the scan's next CHECK_FOR_INTERRUPTS instead of aborting it.
+    unsafe {
+        let flag = |f: *const pg_sys::sig_atomic_t| std::ptr::read_volatile(f) != 0;
+        flag(&raw const pg_sys::InterruptPending) && (flag(&raw const pg_sys::QueryCancelPending) || flag(&raw const pg_sys::ProcDiePending))
+    }
+}

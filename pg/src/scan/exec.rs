@@ -54,8 +54,9 @@ pub(crate) struct Inner {
     pub(crate) above: Option<HashMap<u64, Option<f32>>>,
 }
 
-/// The scored scan of the query running now, for `bitbm25.score` (at most one per query).
-pub(crate) static mut CURRENT: *mut Inner = std::ptr::null_mut();
+/// The scored scans running now, each with its query's memory context (at most one per query;
+/// several when one query runs another, as a function in its target list may).
+static mut SCORED: Vec<(*mut Inner, pg_sys::MemoryContext)> = Vec::new();
 
 #[pg_guard]
 unsafe extern "C-unwind" fn free_inner(arg: *mut std::ffi::c_void) {
@@ -63,9 +64,8 @@ unsafe extern "C-unwind" fn free_inner(arg: *mut std::ffi::c_void) {
     unsafe {
         let s = arg.cast::<ScanState>();
         if !(*s).inner.is_null() {
-            if CURRENT == (*s).inner {
-                CURRENT = std::ptr::null_mut();
-            }
+            let inner = (*s).inner;
+            (*&raw mut SCORED).retain(|(i, _)| *i != inner);
             drop(Box::from_raw((*s).inner));
             (*s).inner = std::ptr::null_mut();
         }
@@ -91,7 +91,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
         let inner = Box::into_raw(Box::new(Inner { private, index, query, fetch, mode: None, last: None, above: score_used.then(HashMap::new) }));
         (*s).inner = inner;
         if score_used {
-            CURRENT = inner;
+            (*&raw mut SCORED).push((inner, (*estate).es_query_cxt));
         }
         // if the query errors out, End is never called: free our state with the query's memory
         let cb = pg_sys::MemoryContextAlloc((*estate).es_query_cxt, std::mem::size_of::<pg_sys::MemoryContextCallback>()).cast::<pg_sys::MemoryContextCallback>();
@@ -117,7 +117,7 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         let q = bitbm25::Query::parse_tin(&view.options.analyzer, &text).unwrap_or_else(|e| raise(e, Context::QueryText));
         let search = Search::new(view.all_parts(), q)
             .unwrap_or_else(|e| raise(e, Context::QueryText))
-            .interrupt(|| unsafe { std::ptr::read_volatile(&raw const pg_sys::InterruptPending) != 0 });
+            .interrupt(crate::errors::cancel_pending);
         inner.mode = Some(if inner.private.ordered {
             Mode::Ordered(search.cursor())
         } else {
@@ -165,10 +165,7 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             if fetch_tuple(inner.fetch, &mut tid, snapshot, slot, &mut call_again, &mut all_dead) {
                 let returned = pack((*slot).tts_tid);
                 let score = inner.private.score_used.then_some(score);
-                inner.last = Some((returned, score));
-                if let Some(m) = &mut inner.above {
-                    m.insert(returned, score);
-                }
+                inner.last = Some((returned, score)); // the quals see it; `exec` keeps it once they pass
                 return slot;
             }
         }
@@ -184,7 +181,17 @@ unsafe extern "C-unwind" fn recheck(_ss: *mut pg_sys::ScanState, _slot: *mut pg_
 #[pg_guard]
 unsafe extern "C-unwind" fn exec(node: *mut pg_sys::CustomScanState) -> *mut pg_sys::TupleTableSlot {
     // SAFETY: ExecScan applies the quals and the projection to what `next` returns.
-    unsafe { pg_sys::ExecScan(&mut (*node).ss, Some(next), Some(recheck)) }
+    unsafe {
+        let slot = pg_sys::ExecScan(&mut (*node).ss, Some(next), Some(recheck));
+        let inner = &mut *(*node.cast::<ScanState>()).inner;
+        // only a row that passed every qual (row-level security's among them) keeps its score
+        if slot.is_null() || (*slot).tts_flags & pg_sys::TTS_FLAG_EMPTY as u16 != 0 {
+            inner.last = None;
+        } else if let (Some(m), Some((id, s))) = (&mut inner.above, inner.last) {
+            m.insert(id, s);
+        }
+        slot
+    }
 }
 
 #[pg_guard]
@@ -222,8 +229,18 @@ unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {
 /// `bitbm25.score(tid)`: the score of the row the scored scan returned with this TID; NULL for a
 /// row rechecked after a concurrent update.
 pub(crate) fn score(tid: pg_sys::ItemPointerData) -> Option<f32> {
-    // SAFETY: CURRENT is set from Begin to End of the query's scored scan.
-    let inner = unsafe { CURRENT.as_ref() };
+    // The caller's query is the one whose memory holds the current memory context: the nearest such
+    // scored scan, so a query run inside another one never reads the other one's scores.
+    // SAFETY: entries live from Begin to End of their scan; contexts are walked read-only.
+    let inner = unsafe {
+        let mut cx = pg_sys::CurrentMemoryContext;
+        let mut found = None;
+        while !cx.is_null() && found.is_none() {
+            found = (*&raw const SCORED).iter().rev().find(|(_, q)| *q == cx).map(|(i, _)| &**i);
+            cx = (*cx).parent;
+        }
+        found
+    };
     let Some(inner) = inner else {
         error!("bitbm25.score requires a bitbm25 index scan in the same query")
     };
