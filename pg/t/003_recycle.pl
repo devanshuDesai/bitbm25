@@ -20,8 +20,8 @@ $reader->query_safe('SELECT 1'); # takes the snapshot
 my $retired = $node->safe_psql('postgres', q{SELECT bitbm25.test_retire_chain('t_idx'::regclass)});
 cmp_ok($retired, '>', 0, 'a chain was retired');
 my $free = sub { $node->safe_psql('postgres', q{SELECT bitbm25.test_recycle('t_idx'::regclass)}) };
-my $before = $free->();
-ok(!$node->safe_psql('postgres', q{SELECT bitbm25.test_is_free('t_idx'::regclass, } . $retired . q{)}) eq 't',
+$free->();
+is($node->safe_psql('postgres', q{SELECT bitbm25.test_is_free('t_idx'::regclass, } . $retired . q{)}), 'f',
 	'its pages stay retired while an older snapshot is open');
 $reader->query_safe('COMMIT');
 $reader->quit;
