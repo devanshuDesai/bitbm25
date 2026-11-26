@@ -1,0 +1,124 @@
+//! Tests of the planner hook (Task 17).
+
+#[pgrx::pg_schema]
+mod tests {
+    use pgrx::prelude::*;
+
+    fn setup() {
+        Spi::run("CREATE TABLE t (id int, body text, published bool); INSERT INTO t SELECT g, 'apple ' || g, g % 2 = 0 FROM generate_series(1, 10) g;").unwrap();
+    }
+
+    fn plan(sql: &str) -> String {
+        Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (FORMAT JSON) {sql}")).unwrap().unwrap().0.to_string()
+    }
+
+    #[pg_test]
+    fn custom_scan_chosen() {
+        setup();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body); SET enable_seqscan = on").unwrap();
+        let p = plan("SELECT * FROM t WHERE body ==> 'apple'");
+        assert!(p.contains("\"Custom Plan Provider\":\"bitbm25\""), "{p}");
+        assert!(p.contains("t_idx"), "EXPLAIN names the index: {p}");
+    }
+
+    #[pg_test]
+    fn ordered_path_has_no_sort() {
+        setup();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
+        let p = plan("SELECT id FROM t WHERE body ==> 'apple' ORDER BY bitbm25.score(ctid) DESC LIMIT 10");
+        assert!(p.contains("bitbm25") && !p.contains("\"Node Type\":\"Sort\""), "{p}");
+    }
+
+    #[pg_test]
+    fn partial_index() {
+        setup();
+        Spi::run("CREATE INDEX t_pub ON t USING bitbm25 (body) WHERE published").unwrap();
+        assert!(plan("SELECT * FROM t WHERE published AND body ==> 'apple'").contains("t_pub"));
+    }
+
+    #[pg_test(error = "==> on t.body needs a bitbm25 index on that column")]
+    fn partial_index_not_implied() {
+        setup();
+        Spi::run("CREATE INDEX t_pub ON t USING bitbm25 (body) WHERE published").unwrap();
+        plan("SELECT * FROM t WHERE body ==> 'apple'");
+    }
+
+    #[pg_test(error = "==> on t.body needs a bitbm25 index on that column")]
+    fn no_index() {
+        setup();
+        plan("SELECT * FROM t WHERE body ==> 'apple'");
+    }
+
+    #[pg_test]
+    fn two_indexes_same_settings() {
+        setup();
+        Spi::run("CREATE INDEX t_a ON t USING bitbm25 (body); CREATE INDEX t_b ON t USING bitbm25 (body)").unwrap();
+        let p = plan("SELECT * FROM t WHERE body ==> 'apple'");
+        assert!(p.contains("t_a") || p.contains("t_b"), "{p}");
+    }
+
+    #[pg_test(error = "bitbm25 indexes t_a and t_b on t.body have different settings; drop one")]
+    fn two_indexes_different_settings() {
+        setup();
+        Spi::run("CREATE INDEX t_a ON t USING bitbm25 (body); CREATE INDEX t_b ON t USING bitbm25 (body) WITH (k1 = 2)").unwrap();
+        plan("SELECT * FROM t WHERE body ==> 'apple'");
+    }
+
+    #[pg_test(error = "more than one ==> on one table is not supported yet")]
+    fn two_matches() {
+        setup();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
+        plan("SELECT * FROM t WHERE body ==> 'apple' AND body ==> 'pie'");
+    }
+
+    #[pg_test(error = "==> under OR or NOT is not supported yet")]
+    fn under_or() {
+        setup();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
+        plan("SELECT * FROM t WHERE body ==> 'apple' OR id = 3");
+    }
+
+    #[pg_test(error = "==> under OR or NOT is not supported yet")]
+    fn under_not() {
+        setup();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
+        plan("SELECT * FROM t WHERE NOT (body ==> 'apple')");
+    }
+
+    #[pg_test(error = "query text from another table is not supported yet")]
+    fn query_from_another_table() {
+        setup();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body); CREATE TABLE q (txt text)").unwrap();
+        plan("SELECT * FROM t, q WHERE t.body ==> q.txt");
+    }
+
+    #[pg_test(error = "bitbm25.score with two bitbm25 scans in one query is not supported yet")]
+    fn score_two_scans() {
+        setup();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body); CREATE TABLE u AS SELECT * FROM t; CREATE INDEX u_idx ON u USING bitbm25 (body)").unwrap();
+        plan("SELECT bitbm25.score(t.ctid) FROM t, u WHERE t.body ==> 'apple' AND u.body ==> 'apple' AND t.id = u.id");
+    }
+
+    #[pg_test(error = "run REINDEX after changing k1, b or analysis options")]
+    fn options_changed_needs_reindex() {
+        setup();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body); ALTER INDEX t_idx SET (k1 = 2)").unwrap();
+        plan("SELECT * FROM t WHERE body ==> 'apple'");
+    }
+
+    #[pg_test(error = "==> on t.body needs a bitbm25 index on that column")]
+    fn plan_invalidated_on_drop() {
+        setup();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body); PREPARE p AS SELECT id FROM t WHERE body ==> 'apple'").unwrap();
+        plan("EXECUTE p");
+        Spi::run("DROP INDEX t_idx").unwrap();
+        plan("EXECUTE p");
+    }
+
+    #[pg_test]
+    fn expression_index() {
+        setup();
+        Spi::run("CREATE INDEX t_low ON t USING bitbm25 (lower(body))").unwrap();
+        assert!(plan("SELECT * FROM t WHERE lower(body) ==> 'apple'").contains("t_low"));
+    }
+}

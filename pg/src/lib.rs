@@ -15,9 +15,12 @@ mod build_tests;
 mod ids;
 mod inject;
 mod options;
+#[cfg(any(test, feature = "pg_test"))]
+mod plan_tests;
 mod page;
 #[cfg(any(test, feature = "pg_test"))]
 mod options_tests;
+mod scan;
 mod sql;
 mod verify;
 mod view;
@@ -35,6 +38,7 @@ static mut PREV_CREATE_UPPER_PATHS: pg_sys::create_upper_paths_hook_type = None;
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
     options::register();
+    scan::plan::register();
     // SAFETY: _PG_init runs once per backend, before any planning that could call the hooks.
     unsafe {
         PREV_SET_REL_PATHLIST = pg_sys::set_rel_pathlist_hook;
@@ -53,6 +57,7 @@ unsafe extern "C-unwind" fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel
         if let Some(prev) = PREV_SET_REL_PATHLIST {
             prev(root, rel, rti, rte);
         }
+        scan::plan::set_rel_pathlist(root, rel, rte);
         if am::has_bitbm25_index(rel) {
             #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
             testing::planned();
