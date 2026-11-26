@@ -1,6 +1,16 @@
-//! Execution of the custom scan (Task 18). For now, planning only: executing errors.
+//! Executing the custom scan (spec "Execution"): the engine's `Search` over the index's view,
+//! each match fetched from the heap under the query's snapshot, best first or in heap order.
+//! `bitbm25.score(ctid)` reads the score of the row the scan returned.
 
+use std::collections::HashMap;
+
+use bitbm25::{Cursor, Search};
 use pgrx::prelude::*;
+use pgrx::PgRelation;
+
+use crate::errors::{raise, Context};
+use crate::ids::{pack, unpack};
+use crate::scan::plan::Private;
 
 pub(crate) static mut EXEC_METHODS: pg_sys::CustomExecMethods = pg_sys::CustomExecMethods {
     CustomName: c"bitbm25".as_ptr(),
@@ -18,16 +28,213 @@ pub(crate) static mut EXEC_METHODS: pg_sys::CustomExecMethods = pg_sys::CustomEx
     ExplainCustomScan: Some(crate::scan::plan::explain),
 };
 
-#[pg_guard]
-unsafe extern "C-unwind" fn begin(_node: *mut pg_sys::CustomScanState, _estate: *mut pg_sys::EState, _eflags: std::ffi::c_int) {}
+/// The scan's state: Postgres's node, then ours.
+#[repr(C)]
+pub(crate) struct ScanState {
+    pub(crate) css: pg_sys::CustomScanState,
+    pub(crate) inner: *mut Inner,
+}
+
+enum Mode {
+    /// Best first: the cursor, kept in the scan's state.
+    Ordered(Cursor),
+    /// Every match, sorted by id (heap order), with its score or not.
+    Sorted(std::vec::IntoIter<(u64, f32)>),
+}
+
+pub(crate) struct Inner {
+    private: Private,
+    index: pg_sys::Relation,
+    query: *mut pg_sys::ExprState,
+    fetch: *mut pg_sys::IndexFetchTableData,
+    mode: Option<Mode>,
+    /// The row just returned and its score.
+    pub(crate) last: Option<(u64, Option<f32>)>,
+    /// Every returned row's score, by the TID of the tuple returned, when the query uses scores.
+    pub(crate) above: Option<HashMap<u64, Option<f32>>>,
+}
+
+/// The scored scan of the query running now, for `bitbm25.score` (at most one per query).
+pub(crate) static mut CURRENT: *mut Inner = std::ptr::null_mut();
 
 #[pg_guard]
-unsafe extern "C-unwind" fn exec(_node: *mut pg_sys::CustomScanState) -> *mut pg_sys::TupleTableSlot {
-    error!("the bitbm25 scan is not implemented yet")
+unsafe extern "C-unwind" fn free_inner(arg: *mut std::ffi::c_void) {
+    // SAFETY: the Box made in `begin`, freed once: here, at the end of the query's memory.
+    unsafe {
+        let s = arg.cast::<ScanState>();
+        if !(*s).inner.is_null() {
+            if CURRENT == (*s).inner {
+                CURRENT = std::ptr::null_mut();
+            }
+            drop(Box::from_raw((*s).inner));
+            (*s).inner = std::ptr::null_mut();
+        }
+    }
 }
 
 #[pg_guard]
-unsafe extern "C-unwind" fn end(_node: *mut pg_sys::CustomScanState) {}
+unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *mut pg_sys::EState, eflags: std::ffi::c_int) {
+    // SAFETY: our node, as `create_state` made it, during ExecInitNode.
+    unsafe {
+        let s = node.cast::<ScanState>();
+        let cs = (*node).ss.ps.plan.cast::<pg_sys::CustomScan>();
+        let private = Private::from_list((*cs).custom_private);
+        if eflags & pg_sys::EXEC_FLAG_EXPLAIN_ONLY as i32 != 0 {
+            return; // EXPLAIN without ANALYZE: nothing to open
+        }
+        let exprs = pgrx::PgList::<pg_sys::Expr>::from_pg((*cs).custom_exprs);
+        let query = pg_sys::ExecInitExpr(exprs.get_ptr(1).expect("the query text"), &mut (*node).ss.ps);
+        let index = pg_sys::index_open(private.index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        let heap = (*node).ss.ss_currentRelation;
+        let fetch = (*(*heap).rd_tableam).index_fetch_begin.expect("heap AM fetches")(heap);
+        let score_used = private.score_used;
+        let inner = Box::into_raw(Box::new(Inner { private, index, query, fetch, mode: None, last: None, above: score_used.then(HashMap::new) }));
+        (*s).inner = inner;
+        if score_used {
+            CURRENT = inner;
+        }
+        // if the query errors out, End is never called: free our state with the query's memory
+        let cb = pg_sys::MemoryContextAlloc((*estate).es_query_cxt, std::mem::size_of::<pg_sys::MemoryContextCallback>()).cast::<pg_sys::MemoryContextCallback>();
+        (*cb).func = Some(free_inner);
+        (*cb).arg = s.cast();
+        pg_sys::MemoryContextRegisterResetCallback((*estate).es_query_cxt, cb);
+    }
+}
+
+/// Starts the search: the index's view, the query text evaluated and parsed, the mode chosen.
+unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
+    // SAFETY: an initialized scan node and its executor state.
+    unsafe {
+        let estate = (*node).ss.ps.state;
+        let heap = (*node).ss.ss_currentRelation;
+        pg_sys::PredicateLockRelation(heap, (*estate).es_snapshot); // a no-op unless SERIALIZABLE
+        let rel = PgRelation::from_pg(inner.index);
+        let view = crate::view::open_view(&rel);
+        let econtext = (*node).ss.ps.ps_ExprContext;
+        let mut isnull = false;
+        let datum = (*inner.query).evalfunc.expect("an ExprState evaluates")(inner.query, econtext, &mut isnull);
+        let text = if isnull { String::new() } else { <&str as FromDatum>::from_polymorphic_datum(datum, false, pg_sys::TEXTOID).unwrap_or("").to_owned() };
+        let q = bitbm25::Query::parse_tin(&view.options.analyzer, &text).unwrap_or_else(|e| raise(e, Context::QueryText));
+        let search = Search::new(view.all_parts(), q)
+            .unwrap_or_else(|e| raise(e, Context::QueryText))
+            .interrupt(|| unsafe { std::ptr::read_volatile(&raw const pg_sys::InterruptPending) != 0 });
+        inner.mode = Some(if inner.private.ordered {
+            Mode::Ordered(search.cursor())
+        } else {
+            let mut hits = Vec::new();
+            if inner.private.score_used {
+                for h in search.cursor() {
+                    hits.push(h.unwrap_or_else(|e| raise(e, Context::Other)));
+                }
+            } else {
+                search.for_each(|id| {
+                    hits.push((id, 0.0));
+                    std::ops::ControlFlow::Continue(())
+                })
+                .unwrap_or_else(|e| raise(e, Context::Other));
+            }
+            hits.sort_unstable_by_key(|h| h.0); // heap order
+            Mode::Sorted(hits.into_iter())
+        });
+    }
+}
 
 #[pg_guard]
-unsafe extern "C-unwind" fn rescan(_node: *mut pg_sys::CustomScanState) {}
+unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::TupleTableSlot {
+    // SAFETY: called by ExecScan with our node.
+    unsafe {
+        let node = ss.cast::<pg_sys::CustomScanState>();
+        let inner = &mut *(*node.cast::<ScanState>()).inner;
+        if inner.mode.is_none() {
+            start(node, inner);
+        }
+        let slot = (*ss).ss_ScanTupleSlot;
+        let snapshot = (*(*ss).ps.state).es_snapshot;
+        let fetch_tuple = (*(*(*ss).ss_currentRelation).rd_tableam).index_fetch_tuple.expect("heap AM fetches");
+        loop {
+            pgrx::check_for_interrupts();
+            let hit = match inner.mode.as_mut().unwrap() {
+                Mode::Ordered(c) => c.next().map(|h| h.unwrap_or_else(|e| raise(e, Context::Other))),
+                Mode::Sorted(it) => it.next(),
+            };
+            let Some((id, score)) = hit else {
+                return pg_sys::ExecClearTuple(slot);
+            };
+            let mut tid = unpack(id);
+            let (mut call_again, mut all_dead) = (false, false);
+            if fetch_tuple(inner.fetch, &mut tid, snapshot, slot, &mut call_again, &mut all_dead) {
+                let returned = pack((*slot).tts_tid);
+                let score = inner.private.score_used.then_some(score);
+                inner.last = Some((returned, score));
+                if let Some(m) = &mut inner.above {
+                    m.insert(returned, score);
+                }
+                return slot;
+            }
+        }
+    }
+}
+
+/// EvalPlanQual's recheck of a replacement row version (Task 26 checks the text).
+#[pg_guard]
+unsafe extern "C-unwind" fn recheck(_ss: *mut pg_sys::ScanState, _slot: *mut pg_sys::TupleTableSlot) -> bool {
+    true
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn exec(node: *mut pg_sys::CustomScanState) -> *mut pg_sys::TupleTableSlot {
+    // SAFETY: ExecScan applies the quals and the projection to what `next` returns.
+    unsafe { pg_sys::ExecScan(&mut (*node).ss, Some(next), Some(recheck)) }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn end(node: *mut pg_sys::CustomScanState) {
+    // SAFETY: our node; its state is freed once (here, or by the memory callback if never ended).
+    unsafe {
+        let s = node.cast::<ScanState>();
+        if (*s).inner.is_null() {
+            return;
+        }
+        let inner = &mut *(*s).inner;
+        let heap = (*node).ss.ss_currentRelation;
+        (*(*heap).rd_tableam).index_fetch_end.expect("heap AM fetches")(inner.fetch);
+        pg_sys::index_close(inner.index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        free_inner(s.cast());
+    }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {
+    // SAFETY: our node; the next fetch starts over (the query may have new parameters).
+    unsafe {
+        let s = node.cast::<ScanState>();
+        if !(*s).inner.is_null() {
+            let inner = &mut *(*s).inner;
+            (inner.mode, inner.last) = (None, None);
+            if let Some(m) = &mut inner.above {
+                m.clear();
+            }
+        }
+        pg_sys::ExecScanReScan(&mut (*node).ss);
+    }
+}
+
+/// `bitbm25.score(tid)`: the score of the row the scored scan returned with this TID; NULL for a
+/// row rechecked after a concurrent update.
+pub(crate) fn score(tid: pg_sys::ItemPointerData) -> Option<f32> {
+    // SAFETY: CURRENT is set from Begin to End of the query's scored scan.
+    let inner = unsafe { CURRENT.as_ref() };
+    let Some(inner) = inner else {
+        error!("bitbm25.score requires a bitbm25 index scan in the same query")
+    };
+    let id = pack(tid);
+    if let Some((last, s)) = inner.last {
+        if last == id {
+            return s;
+        }
+    }
+    match inner.above.as_ref().and_then(|m| m.get(&id)) {
+        Some(s) => *s,
+        None => error!("bitbm25.score requires a bitbm25 index scan in the same query"),
+    }
+}

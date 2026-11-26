@@ -30,9 +30,10 @@ mod bitbm25 {
         crate::verify::verify(index)
     }
 
-    /// The row's exact BM25 score for the `==>` on its table; only valid in a bitbm25 scan.
+    /// The row's exact BM25 score for the `==>` on its table; only valid in a bitbm25 scan, and NULL
+    /// for a row rechecked after a concurrent update.
     #[pg_extern(stable, parallel_unsafe)]
-    fn score(_tid: pg_sys::ItemPointerData) -> f32 {
-        error!("bitbm25.score requires a bitbm25 index scan in the same query")
+    fn score(tid: pg_sys::ItemPointerData) -> Option<f32> {
+        crate::scan::exec::score(tid)
     }
 }

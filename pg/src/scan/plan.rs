@@ -108,8 +108,35 @@ unsafe fn uses_score(root: *mut pg_sys::PlannerInfo) -> bool {
     unsafe { score_walker((*(*root).parse).targetList.cast(), (&mut f as *mut pg_sys::Oid).cast()) }
 }
 
-/// The scans that use the score, counted per top-level planning (its PlannerGlobal).
-static mut SCORED: (usize, u32) = (0, 0);
+/// The scans that use the score in the planning under way (reset by `planner` below).
+static mut SCORED: u32 = 0;
+
+static mut PREV_PLANNER: pg_sys::planner_hook_type = None;
+
+/// Postgres's planner hook: each top-level planning starts with no scored scan counted.
+#[pg_guard]
+unsafe extern "C-unwind" fn planner(parse: *mut pg_sys::Query, text: *const std::ffi::c_char, options: std::ffi::c_int, params: pg_sys::ParamListInfo) -> *mut pg_sys::PlannedStmt {
+    // SAFETY: the previous hook, or the standard planner, with the same arguments.
+    unsafe {
+        let outer = SCORED;
+        SCORED = 0;
+        let plan = match PREV_PLANNER {
+            Some(prev) => prev(parse, text, options, params),
+            None => pg_sys::standard_planner(parse, text, options, params),
+        };
+        SCORED = outer; // a planning nested in another (SPI from a function) leaves it as it was
+        plan
+    }
+}
+
+/// Installs `planner`, in `_PG_init`, chained after any previous planner hook.
+pub(crate) fn install_planner_hook() {
+    // SAFETY: once per backend, before any planning this hook could see.
+    unsafe {
+        PREV_PLANNER = pg_sys::planner_hook;
+        pg_sys::planner_hook = Some(planner);
+    }
+}
 
 /// Whether the query's first sort key is `bitbm25.score(<this rel>.ctid) DESC`.
 unsafe fn wants_score_order(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> Option<*mut pg_sys::PathKey> {
@@ -237,9 +264,8 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
 
         let score_used = uses_score(root);
         if score_used {
-            let glob = (*root).glob as usize;
-            SCORED = if SCORED.0 == glob { (glob, SCORED.1 + 1) } else { (glob, 1) };
-            if SCORED.1 > 1 {
+            SCORED += 1;
+            if SCORED > 1 {
                 unsupported("bitbm25.score with two bitbm25 scans in one query");
             }
         }
@@ -322,9 +348,12 @@ unsafe extern "C-unwind" fn plan_custom_path(
 unsafe extern "C-unwind" fn create_state(cscan: *mut pg_sys::CustomScan) -> *mut pg_sys::Node {
     // SAFETY: a CustomScanState as Postgres expects one; the executor fills in the rest.
     unsafe {
-        let s = pg_sys::palloc0(std::mem::size_of::<pg_sys::CustomScanState>()).cast::<pg_sys::CustomScanState>();
+        let s = pg_sys::palloc0(std::mem::size_of::<super::exec::ScanState>()).cast::<pg_sys::CustomScanState>();
         (*s).ss.ps.type_ = pg_sys::NodeTag::T_CustomScanState;
         (*s).methods = &raw const super::exec::EXEC_METHODS;
+        // the heap AM fetches into buffer-heap slots; the default would be a virtual one
+        // ponytail: heap tables only; another table AM would need its own slot callbacks
+        (*s).slotOps = &raw const pg_sys::TTSOpsBufferHeapTuple;
         let _ = cscan;
         s.cast()
     }

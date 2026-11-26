@@ -11,6 +11,8 @@ mod am;
 mod build;
 mod errors;
 #[cfg(any(test, feature = "pg_test"))]
+mod exec_tests;
+#[cfg(any(test, feature = "pg_test"))]
 mod build_tests;
 mod ids;
 mod inject;
@@ -39,6 +41,7 @@ static mut PREV_CREATE_UPPER_PATHS: pg_sys::create_upper_paths_hook_type = None;
 pub extern "C-unwind" fn _PG_init() {
     options::register();
     scan::plan::register();
+    scan::plan::install_planner_hook();
     // SAFETY: _PG_init runs once per backend, before any planning that could call the hooks.
     unsafe {
         PREV_SET_REL_PATHLIST = pg_sys::set_rel_pathlist_hook;
