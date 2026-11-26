@@ -110,8 +110,11 @@ impl Analyzer {
         if !self.standard {
             let mut at = 0;
             for word in text.split(char::is_whitespace) {
-                if !word.is_empty() {
+                if word.is_empty() {
+                } else if self.folds() {
                     self.emit(&self.normalize(word), at..at + word.len(), &mut f);
+                } else {
+                    self.emit(word, at..at + word.len(), &mut f); // nothing to change: no copy
                 }
                 at += word.len() + text[at + word.len()..].chars().next().map_or(0, char::len_utf8);
             }

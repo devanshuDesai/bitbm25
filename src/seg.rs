@@ -1048,7 +1048,6 @@ pub struct Index {
     order: Order,
     pub(crate) stats: Stats,
     crcs: Option<[u32; SECTIONS]>, // of each section, when opened from a file
-    by_id: std::sync::OnceLock<Vec<u32>>, // rows sorted by id, built when a host first asks for a row
     header_crc: std::sync::OnceLock<u32>,  // the checksum of its file header: what names it (`identity`)
     block_ids: std::sync::OnceLock<Vec<(u64, u64)>>, // per block, its rows' least and greatest id
     buf: Option<Buf>,                                // the bytes it was opened from, if any
@@ -1273,17 +1272,6 @@ impl Index {
         self.dl.get(row) as u32
     }
 
-    /// The row holding `id`, if any. The first call sorts the rows by id (4 bytes a row, kept).
-    pub fn row_of(&self, id: u64) -> Option<usize> {
-        let by_id = self.by_id.get_or_init(|| {
-            let mut rows: Vec<u32> = (0..self.rows() as u32).collect();
-            rows.sort_unstable_by_key(|&r| self.id(r as usize));
-            rows
-        });
-        let at = by_id.partition_point(|&r| self.id(r as usize) < id);
-        by_id.get(at).map(|&r| r as usize).filter(|&r| self.id(r) == id)
-    }
-
     pub fn params(&self) -> Params {
         self.stats.params
     }
@@ -1476,7 +1464,7 @@ impl Index {
     }
 
     /// Size of the index's arrays, which is also its file size less a few hundred bytes of header.
-    #[cfg_attr(not(any(test, feature = "lab", feature = "python")), allow(dead_code))]
+    #[cfg_attr(not(any(test, feature = "lab")), allow(dead_code))]
     pub fn size_bytes(&self) -> usize {
         self.sections().iter().map(|s| s.len()).sum()
     }
@@ -1559,7 +1547,6 @@ impl Index {
             order: if flags & 1 == 0 { Order::Length } else { Order::Added },
             stats: Stats::new(rows as usize, total_len, params),
             crcs: Some(crcs),
-            by_id: Default::default(),
             header_crc: Default::default(),
             block_ids: Default::default(),
             buf: None,
@@ -1588,7 +1575,8 @@ impl Index {
         // the bytes no checksum covers: the header's padding, and each section's
         if let Some(buf) = &self.buf {
             let b: &[u8] = (**buf).as_ref();
-            let mut gaps = vec![HEADER_CRC_AT + 4..DATA_AT];
+            let mut gaps = Vec::with_capacity(SECTIONS + 1);
+            gaps.push(HEADER_CRC_AT + 4..DATA_AT);
             let mut at = DATA_AT;
             for s in self.sections() {
                 at += s.len();
@@ -1842,7 +1830,6 @@ impl Assembler {
             n_terms: self.lex.n,
             order: self.order,
             crcs: None,
-            by_id: Default::default(),
             header_crc: Default::default(),
             block_ids: Default::default(),
             buf: None,
@@ -1969,7 +1956,8 @@ impl Builder {
         Ok(seg.info())
     }
 
-    /// `finish` for the crate's own callers, which set no interrupt.
+    /// `finish` for the crate's own tests, which set no interrupt.
+    #[cfg(test)]
     pub(crate) fn finish_index(self) -> Index {
         self.assemble().expect("only an interrupt fails a build")
     }

@@ -203,6 +203,7 @@ pub(crate) type SegView<'a> = (&'a Index, &'a [u64]);
 const NEVER: &dyn Fn() -> bool = &|| false;
 
 /// Exact BM25 top-k over `segs`, the crate's own entry point (`Search::top_k` for hosts).
+#[cfg(any(test, feature = "lab"))]
 pub(crate) fn top_k(segs: &[SegView], q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
     search(segs, &*expand(segs, q)?, k, true, NEVER)
 }
@@ -213,6 +214,7 @@ pub(crate) fn top_k_exhaustive(segs: &[SegView], q: &Query, k: usize) -> io::Res
 }
 
 /// Exact number of matching rows.
+#[cfg(any(test, feature = "lab"))]
 pub(crate) fn count(segs: &[SegView], q: &Query) -> io::Result<u64> {
     count_with(segs, &*expand(segs, q)?, NEVER)
 }
@@ -290,7 +292,7 @@ impl Search {
         let q = {
             let views = views(&parts);
             let q = expand(&views, &q)?.into_owned();
-            prepare(&views, &q)?;
+            validate(&views, &q)?;
             q
         };
         Ok(Search { parts: parts.into(), q: Arc::new(q), stop: None })
@@ -405,7 +407,7 @@ impl Search {
         }
     }
 
-    #[cfg(feature = "oracle")]
+    #[cfg(any(feature = "oracle", feature = "python"))]
     pub(crate) fn exhaustive(&self, k: usize) -> io::Result<Vec<(u64, f32)>> {
         search(&views(&self.parts), &self.q, k, false, NEVER)
     }
@@ -669,9 +671,9 @@ struct SegPlan<'a> {
     live: bool,
 }
 
-/// Checks the query and segments and resolves the query in each segment, with the statistics over
-/// all of them. None when nothing can match.
-fn prepare<'q, 'a>(segs: &'a [SegView<'a>], q: &'q Query) -> io::Result<Option<(Plan<'q>, Stats, Vec<SegPlan<'a>>)>> {
+/// Checks the query and the segments, without reading their lexicons; the query's plan, or None
+/// when there are no segments.
+fn validate<'q>(segs: &[SegView], q: &'q Query) -> io::Result<Option<Plan<'q>>> {
     q.check()?;
     let Some(&(first, _)) = segs.first() else { return Ok(None) };
     if segs.iter().any(|(s, _)| s.params() != first.params()) {
@@ -684,6 +686,14 @@ fn prepare<'q, 'a>(segs: &'a [SegView<'a>], q: &'q Query) -> io::Result<Option<(
     if plan.positional && segs.iter().any(|(s, _)| !s.has_positions()) {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "phrase queries need segments that store positions"));
     }
+    Ok(Some(plan))
+}
+
+/// Checks the query and segments and resolves the query in each segment, with the statistics over
+/// all of them. None when nothing can match.
+fn prepare<'q, 'a>(segs: &'a [SegView<'a>], q: &'q Query) -> io::Result<Option<(Plan<'q>, Stats, Vec<SegPlan<'a>>)>> {
+    let Some(plan) = validate(segs, q)? else { return Ok(None) };
+    let first = segs[0].0;
     let metas: Vec<Vec<Option<seg::Meta>>> = segs.iter().map(|(s, _)| plan.terms.iter().map(|t| s.lookup(t.as_bytes())).collect()).collect();
     let df: Vec<usize> = (0..plan.n_pos).map(|j| metas.iter().map(|m| m[j].map_or(0, |m| m.df as usize)).sum()).collect();
     let all_needed = matches!(plan.shape, Shape::All(_));
@@ -1133,7 +1143,18 @@ mod py {
 
     /// An index and the analyzer its text went through, which query text must go through too.
     #[pyclass(name = "Index", frozen)]
-    struct PyIndex(super::Index, super::Analyzer);
+    struct PyIndex(super::Segment, super::Analyzer);
+
+    fn options(analyzer: &super::Analyzer, k1: f64, b: f64, positions: bool) -> super::BuildOptions {
+        let mut o = super::BuildOptions::default();
+        (o.params, o.analyzer, o.positions) = (super::Params { k1, b }, analyzer.clone(), positions);
+        o
+    }
+
+    /// `q` over this one segment.
+    fn search(seg: &super::Segment, q: super::Query) -> std::io::Result<super::Search> {
+        super::Search::new(vec![super::Part::new(seg.clone(), None)], q)
+    }
 
     /// `terms` as given (a flat AND or OR, or a phrase), or `query` text parsed with `analyzer`:
     /// exactly one.
@@ -1155,11 +1176,11 @@ mod py {
         #[pyo3(signature = (docs, analyzer = "whitespace", k1 = 1.2, b = 0.75, positions = true))]
         fn new(docs: &Bound<'_, PyAny>, analyzer: &str, k1: f64, b: f64, positions: bool) -> PyResult<Self> {
             let analyzer = analyzer.parse::<super::Analyzer>()?;
-            let mut builder = super::Builder::raw(super::Params { k1, b }, analyzer.clone())?.positions(positions);
+            let mut builder = super::Builder::new(options(&analyzer, k1, b, positions))?;
             for (id, d) in docs.try_iter()?.enumerate() {
                 builder.add(id as u64, d?.cast::<pyo3::types::PyString>()?.to_str()?)?;
             }
-            Ok(PyIndex(builder.finish_index(), analyzer))
+            Ok(PyIndex(builder.finish()?, analyzer))
         }
 
         /// Maps a file written by `save`; see `Index::open`. The analyzer isn't stored in the file:
@@ -1168,11 +1189,11 @@ mod py {
         #[pyo3(signature = (path, analyzer = "whitespace"))]
         fn open(py: Python<'_>, path: PathBuf, analyzer: &str) -> PyResult<Self> {
             let analyzer = analyzer.parse::<super::Analyzer>()?;
-            Ok(PyIndex(py.detach(|| super::Index::open(path))?, analyzer))
+            Ok(PyIndex(py.detach(|| super::Segment::open(path))?, analyzer))
         }
 
         fn save(&self, py: Python<'_>, path: PathBuf) -> PyResult<()> {
-            Ok(py.detach(|| self.0.save(path))?)
+            Ok(py.detach(|| self.0.index().save(path))?) // a built segment has no public writer
         }
 
         /// Raises OSError if any byte of an opened index differs from what was saved.
@@ -1197,9 +1218,9 @@ mod py {
             phrase: bool,
         ) -> PyResult<Vec<u64>> {
             let q = self::query(&self.1, terms, conjunctive, phrase, query)?;
-            let segs = [(&self.0, &[][..])];
             py.detach(|| {
-                let hits = if exhaustive { super::top_k_exhaustive(&segs, &q, k) } else { super::top_k(&segs, &q, k) }?;
+                let s = search(&self.0, q)?;
+                let hits = if exhaustive { s.exhaustive(k) } else { s.top_k(k) }?;
                 Ok(hits.into_iter().map(|(r, _)| r).collect())
             })
         }
@@ -1207,11 +1228,11 @@ mod py {
         #[pyo3(signature = (terms = None, conjunctive = false, query = None, phrase = false))]
         fn count(&self, py: Python<'_>, terms: Option<Vec<String>>, conjunctive: bool, query: Option<&str>, phrase: bool) -> PyResult<u64> {
             let q = self::query(&self.1, terms, conjunctive, phrase, query)?;
-            Ok(py.detach(|| super::count(&[(&self.0, &[])], &q))?)
+            Ok(py.detach(|| search(&self.0, q)?.count(&mut super::AllVisible))?)
         }
 
         fn size_bytes(&self) -> usize {
-            self.0.size_bytes()
+            self.0.info().bytes as usize
         }
     }
 
@@ -1290,7 +1311,7 @@ mod py {
                 std::io::Error::other(msg)
             })
         });
-        let builder = || Ok(super::Builder::raw(super::Params { k1, b }, analyzer.clone())?.positions(positions));
+        let builder = || super::Builder::new(options(&analyzer, k1, b, positions));
         let built = super::build_file(path, rows, builder, threads);
         match failed {
             Some(e) => Err(e),
@@ -1566,7 +1587,7 @@ mod tests {
 
     /// Whether the row holding `id` is set in `excl`, a segment's excluded-rows bitset (empty: none).
     fn left_out(seg: &Index, excl: &[u64], id: u64) -> bool {
-        let row = seg.row_of(id).expect("the segment holds this id");
+        let row = (0..seg.rows()).find(|&r| seg.id(r) == id).expect("the segment holds this id");
         excl.get(row >> SHIFT).is_some_and(|w| w >> (row & 63) & 1 == 1)
     }
 

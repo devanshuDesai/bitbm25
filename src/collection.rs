@@ -1,5 +1,6 @@
-//! A collection: an index that takes adds and deletes. It is a directory of immutable segment files
-//! (the `Index` format), a deleted-rows bitset per segment, and a MANIFEST naming the current ones.
+//! A collection: an index that takes adds and deletes, built on the engine contract like any host.
+//! It is a directory of immutable segment files, an exclusion per segment with deletes, and a
+//! MANIFEST naming the current ones.
 //!
 //! Adds go to an in-memory builder and deletes to a pending list; `commit` writes the builder out as
 //! a new segment, applies the deletes, merges segments, and then replaces the MANIFEST, which is the
@@ -8,7 +9,7 @@
 //! see the last commit and never wait for one.
 //!
 //! Each row has an id, assigned in increasing order and kept through merges. Segments hold disjoint,
-//! increasing ranges of ids; a segment finds an id's row with `Index::row_of`.
+//! increasing ranges of ids, so a delete is applied only to the segments whose range holds it.
 //!
 //! Deleted rows still count toward n, df and avgdl until a merge drops them (as in Lucene, Tantivy
 //! and ParadeDB); a segment more than a fifth deleted is rewritten at the next commit.
@@ -19,24 +20,41 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::seg::SHIFT;
-use crate::{merge_plan, SegmentStats, invalid, merge_to, replace_file, Analyzer, Builder, Index, Params, Query, SegView};
+use crate::{incompatible, invalid, merge_plan, replace_file, AllVisible, Analyzer, Builder, Exclusion, Merge, Params, Part, Query, Search, Segment, SegmentStats};
 
-const MANIFEST_HEADER: &str = "bitbm25-collection 1";
+const MANIFEST_VERSION: u32 = 2;
+const MANIFEST_HEADER: &str = "bitbm25-collection 2";
 
 /// One segment as of one commit.
 #[derive(Clone)]
 struct Seg {
     file: String, // "<n>.seg", in the collection's directory
-    idx: Arc<Index>,
-    del: Vec<u64>, // one bit per row, set if deleted; empty if none are
-    deleted: usize,
-    del_file: Option<String>, // where `del` is saved; None if not yet
+    seg: Segment,
+    ex: Option<Exclusion>, // its deleted rows, if any
+    ids: (u64, u64),       // its least and greatest id
+    del_file: Option<String>, // where `ex` is saved; None if not yet
 }
 
 impl Seg {
-    fn live(&self) -> usize {
-        self.idx.rows() - self.deleted
+    fn new(file: String, seg: Segment, ex: Option<Exclusion>, del_file: Option<String>) -> Seg {
+        let ids = seg.live_ids(None).fold((u64::MAX, 0), |(lo, hi), id| (lo.min(id), hi.max(id)));
+        Seg { file, seg, ex, ids, del_file }
+    }
+
+    fn rows(&self) -> u64 {
+        self.seg.info().rows
+    }
+
+    fn deleted(&self) -> u64 {
+        self.ex.as_ref().map_or(0, Exclusion::excluded)
+    }
+
+    fn live(&self) -> u64 {
+        self.rows() - self.deleted()
+    }
+
+    fn part(&self) -> Part {
+        Part::new(self.seg.clone(), self.ex.clone())
     }
 }
 
@@ -45,7 +63,7 @@ struct Writer {
     // Rows a commit took from `buf` and then failed to commit, oldest first: saved as segment files,
     // then (if saving failed) one still in memory. The next commit starts from them.
     staged: Vec<Seg>,
-    unsaved: Option<Index>,
+    unsaved: Option<Segment>,
     pending: Vec<u64>, // ids to delete at the next commit
     next_id: u64,
     next_file: u64,
@@ -80,20 +98,21 @@ impl Collection {
                 let num = |line: Option<&str>, key: &str| {
                     line.and_then(|l| l.strip_prefix(key)).and_then(|v| v.parse().ok()).ok_or_else(|| invalid("bad MANIFEST"))
                 };
-                if lines.next() != Some(MANIFEST_HEADER) {
-                    return Err(invalid("not a bitbm25 collection, or a newer format"));
+                match lines.next().and_then(|l| l.strip_prefix("bitbm25-collection ")).map(str::parse::<u32>) {
+                    Some(Ok(MANIFEST_VERSION)) => {}
+                    Some(Ok(v)) => return Err(incompatible("collection", v, MANIFEST_VERSION..=MANIFEST_VERSION)),
+                    _ => return Err(invalid("not a bitbm25 collection")),
                 }
                 next_id = num(lines.next(), "next_id ")?;
                 next_file = num(lines.next(), "next_file ")?;
                 for line in lines {
                     let (file, del_file) = line.split_once(' ').ok_or_else(|| invalid("bad MANIFEST"))?;
-                    let idx = Arc::new(Index::open(dir.join(own_file(file)?))?);
-                    let (del, del_file) = match del_file {
-                        "-" => (Vec::new(), None),
-                        f => (read_del(&dir.join(own_file(f)?), idx.rows())?, Some(f.to_string())),
+                    let seg = Segment::open(dir.join(own_file(file)?))?;
+                    let (ex, del_file) = match del_file {
+                        "-" => (None, None),
+                        f => (Some(read_del(&dir.join(own_file(f)?), &seg)?), Some(f.to_string())),
                     };
-                    let deleted = del.iter().map(|w| w.count_ones() as usize).sum();
-                    segs.push(Seg { file: file.to_string(), idx, del, deleted, del_file });
+                    segs.push(Seg::new(file.to_string(), seg, ex, del_file));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -138,7 +157,7 @@ impl Collection {
                 if w.buf.rows() == 0 {
                     break;
                 }
-                w.unsaved = Some(std::mem::replace(&mut w.buf, new_builder()).finish_index());
+                w.unsaved = Some(std::mem::replace(&mut w.buf, new_builder()).finish()?);
             }
             let seg = self.write_segment(&mut w.next_file, w.unsaved.as_ref().expect("set above"))?;
             w.staged.push(seg);
@@ -146,16 +165,11 @@ impl Collection {
         }
         let mut segs: Vec<Seg> = self.snapshot().as_ref().clone();
         segs.extend(w.staged.iter().cloned());
-        for &id in &w.pending {
-            let Some((s, row)) = segs.iter_mut().find_map(|s| s.idx.row_of(id).map(|row| (s, row))) else { continue };
-            if s.del.is_empty() {
-                s.del = vec![0; s.idx.rows().div_ceil(64)];
-            }
-            let bit = 1u64 << (row & 63);
-            if s.del[row >> SHIFT] & bit == 0 {
-                s.del[row >> SHIFT] |= bit;
-                s.deleted += 1;
-                s.del_file = None;
+        let pending: HashSet<u64> = w.pending.iter().copied().collect();
+        for s in segs.iter_mut().filter(|s| pending.iter().any(|id| (s.ids.0..=s.ids.1).contains(id))) {
+            let ex = s.seg.exclude(s.ex.as_ref(), |id| pending.contains(&id))?;
+            if ex.excluded() != s.deleted() {
+                (s.ex, s.del_file) = (Some(ex), None);
             }
         }
 
@@ -164,7 +178,7 @@ impl Collection {
         // `merge_plan` keeps O(log rows) segments and rewrites each row O(log rows) times; segments
         // past a fifth deleted are rewritten. Applied until it has nothing more to do.
         loop {
-            let stats: Vec<SegmentStats> = segs.iter().map(|s| SegmentStats::new(s.idx.rows() as u64, s.deleted as u64, 0)).collect();
+            let stats: Vec<SegmentStats> = segs.iter().map(|s| SegmentStats::new(s.rows(), s.deleted(), 0)).collect();
             let groups = merge_plan(&stats, 0.2);
             if groups.is_empty() {
                 break;
@@ -175,14 +189,11 @@ impl Collection {
             }
         }
 
-        for s in segs.iter_mut().filter(|s| s.deleted > 0 && s.del_file.is_none()) {
+        for s in segs.iter_mut().filter(|s| s.deleted() > 0 && s.del_file.is_none()) {
             let file = format!("{}.del", w.next_file);
             w.next_file += 1;
-            replace_file(&self.dir.join(&file), |f| {
-                let bytes = crate::as_bytes(&s.del);
-                f.write_all(bytes)?;
-                f.write_all(&crc32fast::hash(bytes).to_le_bytes())
-            })?;
+            let ex = s.ex.as_ref().expect("deleted rows have an exclusion");
+            replace_file(&self.dir.join(&file), |f| ex.write_to(f))?;
             s.del_file = Some(file);
         }
         let mut manifest = format!("{MANIFEST_HEADER}\nnext_id {}\nnext_file {}\n", w.next_id, w.next_file);
@@ -197,22 +208,26 @@ impl Collection {
         Ok(())
     }
 
-    /// Saves `idx` as the next segment file and maps it.
-    fn write_segment(&self, next_file: &mut u64, idx: &Index) -> io::Result<Seg> {
+    /// Saves `seg` (built in memory) as the next segment file and maps it.
+    fn write_segment(&self, next_file: &mut u64, seg: &Segment) -> io::Result<Seg> {
         let file = format!("{next_file}.seg");
         *next_file += 1;
-        idx.save(self.dir.join(&file))?;
-        let idx = Arc::new(Index::open(self.dir.join(&file))?);
-        Ok(Seg { file, idx, del: Vec::new(), deleted: 0, del_file: None })
+        // a built segment has no public writer (only builders and merges write); the crate saves it
+        seg.index().save(self.dir.join(&file))?;
+        Ok(Seg::new(file.clone(), Segment::open(self.dir.join(&file))?, None, None))
     }
 
-    /// Merges `segs` into the next segment file, a term at a time (`merge_to`), and maps it.
+    /// Merges `segs` into the next segment file, a term at a time, and maps it.
     fn merged(&self, next_file: &mut u64, segs: &[Seg]) -> io::Result<Seg> {
         let file = format!("{next_file}.seg");
         *next_file += 1;
-        merge_to(&views(segs), &self.dir, &self.dir.join(&file))?;
-        let idx = Arc::new(Index::open(self.dir.join(&file))?);
-        Ok(Seg { file, idx, del: Vec::new(), deleted: 0, del_file: None })
+        let merge = Merge::new(segs.iter().map(Seg::part).collect())?.scratch(&self.dir);
+        replace_file(&self.dir.join(&file), |f| merge.write_to(f).map(drop))?;
+        Ok(Seg::new(file.clone(), Segment::open(self.dir.join(&file))?, None, None))
+    }
+
+    fn search(&self, q: &Query) -> io::Result<Search> {
+        Search::new(self.snapshot().iter().map(Seg::part).collect(), q.clone())
     }
 
     fn snapshot(&self) -> Arc<Vec<Seg>> {
@@ -221,22 +236,23 @@ impl Collection {
 
     /// Exact BM25 top-k over committed rows as (id, score), best first. Ties go to the lower id.
     pub fn top_k(&self, q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
-        crate::top_k(&views(&self.snapshot()), q, k)
+        self.search(q)?.top_k(k)
     }
 
     /// `top_k` without early stopping, for checking.
     pub fn top_k_exhaustive(&self, q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
-        crate::top_k_exhaustive(&views(&self.snapshot()), q, k)
+        let parts: Vec<Part> = self.snapshot().iter().map(Seg::part).collect();
+        crate::top_k_exhaustive(&crate::views(&parts), q, k)
     }
 
     /// Exact number of matching committed rows.
     pub fn count(&self, q: &Query) -> io::Result<u64> {
-        crate::count(&views(&self.snapshot()), q)
+        self.search(q)?.count(&mut AllVisible)
     }
 
     /// Committed rows that are not deleted.
     pub fn len(&self) -> u64 {
-        self.snapshot().iter().map(|s| s.live() as u64).sum()
+        self.snapshot().iter().map(Seg::live).sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -246,8 +262,8 @@ impl Collection {
     /// Checks every segment file and deleted-rows file against its checksums.
     pub fn verify(&self) -> io::Result<()> {
         self.snapshot().iter().try_for_each(|s| {
-            s.idx.verify()?;
-            s.del_file.as_ref().map_or(Ok(()), |f| read_del(&self.dir.join(f), s.idx.rows()).map(drop))
+            s.seg.verify()?;
+            s.del_file.as_ref().map_or(Ok(()), |f| read_del(&self.dir.join(f), &s.seg).map(drop))
         })
     }
 }
@@ -257,9 +273,6 @@ fn new_builder() -> Builder {
     Builder::raw(Params::default(), Analyzer::whitespace()).expect("default params are valid")
 }
 
-fn views(segs: &[Seg]) -> Vec<SegView<'_>> {
-    segs.iter().map(|s| (&*s.idx, &s.del[..])).collect()
-}
 
 /// A file name from the MANIFEST, refused if it could point outside the directory.
 fn own_file(name: &str) -> io::Result<&str> {
@@ -267,13 +280,8 @@ fn own_file(name: &str) -> io::Result<&str> {
     ok.then_some(name).ok_or_else(|| invalid(format!("bad file name in MANIFEST: {name:?}")))
 }
 
-fn read_del(path: &Path, rows: usize) -> io::Result<Vec<u64>> {
-    let bytes = fs::read(path)?;
-    let words = rows.div_ceil(64);
-    if bytes.len() != words * 8 + 4 || crc32fast::hash(&bytes[..words * 8]).to_le_bytes() != bytes[words * 8..] {
-        return Err(invalid(format!("{} is corrupt", path.display())));
-    }
-    Ok(bytes[..words * 8].as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect())
+fn read_del(path: &Path, seg: &Segment) -> io::Result<Exclusion> {
+    seg.exclusion_from_bytes(&fs::read(path)?).map_err(|e| invalid(format!("{} is corrupt: {e}", path.display())))
 }
 
 /// Whether a collection gives files this name: `<n>.seg`, `<n>.del`, `MANIFEST`, and those with
@@ -366,18 +374,18 @@ mod tests {
             let segs = c.snapshot();
             let rows: Vec<(u64, &str, bool)> = segs
                 .iter()
-                .flat_map(|s| (0..s.idx.rows()).map(|r| s.idx.id(r)).map(|id| (id, text[&id].as_str(), live.contains_key(&id))))
+                .flat_map(|s| s.seg.live_ids(None).map(|id| (id, text[&id].as_str(), live.contains_key(&id))))
                 .collect();
             assert_eq!(rows.iter().filter(|r| r.2).count(), live.len(), "every live row is stored");
             assert!(segs.len() as f64 <= (live.len().max(1) as f64).log2() + 2.0, "{} segments", segs.len());
             for w in segs.windows(2) {
-                let ids = |s: &Seg| (0..s.idx.rows()).map(|r| s.idx.id(r)).collect::<Vec<_>>();
+                let ids = |s: &Seg| s.seg.live_ids(None).collect::<Vec<_>>();
                 assert!(w[0].live() > w[1].live() && ids(&w[0]).iter().max() < ids(&w[1]).iter().min());
             }
             for q in queries {
                 for and in [false, true] {
                     let q = Query::words(q, and);
-                    check_query(&views(&segs), &q, &brute_rows(&rows, &q, Params::default(), &Analyzer::whitespace()));
+                    check_query(&crate::views(&segs.iter().map(Seg::part).collect::<Vec<_>>()), &q, &brute_rows(&rows, &q, Params::default(), &Analyzer::whitespace()));
                 }
             }
             // positions survive merges: phrases of common words, which occur in a row
@@ -385,7 +393,7 @@ mod tests {
                 let q = Query::Phrase(phrase.iter().map(|t| t.to_string()).collect());
                 let want = brute_rows(&rows, &q, Params::default(), &Analyzer::whitespace());
                 phrase_hits += want.len();
-                check_query(&views(&segs), &q, &want);
+                check_query(&crate::views(&segs.iter().map(Seg::part).collect::<Vec<_>>()), &q, &want);
             }
         }
         assert!(phrase_hits > 100, "the phrases match: {phrase_hits}");
@@ -478,5 +486,33 @@ mod tests {
         let c = Collection::open(&dir.0).unwrap();
         assert_eq!(c.count(&Query::words(&["a"], false)).unwrap(), 2);
         assert!(!dir.0.join("99.seg").exists() && !dir.0.join("MANIFEST.tmp").exists());
+    }
+
+    #[test]
+    fn collection_shrinking_commits_stay_logarithmic() {
+        let dir = TempPath::new("shrinking");
+        let c = Collection::open(&dir.0).unwrap();
+        let mut rows = 0u64;
+        for size in (1..=1000u64).rev() {
+            for _ in 0..size {
+                c.add("a b").unwrap();
+            }
+            c.commit().unwrap();
+            rows += size;
+            let segs = c.snapshot().len();
+            assert!(segs as f64 <= 2.0 * (rows as f64).log2() + 2.0, "{segs} segments for {rows} rows");
+        }
+        assert_eq!(c.count(&Query::Term("a".into())).unwrap(), rows);
+    }
+
+    #[test]
+    fn old_manifest_refused_as_incompatible() {
+        let dir = TempPath::new("old-manifest");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::write(dir.0.join("MANIFEST"), "bitbm25-collection 1\nnext_id 0\nnext_file 0\n").unwrap();
+        let e = Collection::open(&dir.0).err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        let i = e.get_ref().and_then(|e| e.downcast_ref::<crate::Incompatible>()).expect("an Incompatible payload");
+        assert_eq!((i.what, i.found), ("collection", 1));
     }
 }

@@ -51,40 +51,61 @@ uv pip install .                          # Python module `bitbm25`, used by ope
 
 ## Rust
 
+The crate's public API is the engine contract (`docs/superpowers/specs/2026-11-25-engine-contract-design.md`):
+hosts name rows by their own ids, store segment and exclusion bytes without reading inside them,
+and answer visibility questions. Nothing in it depends on how a segment orders its rows, and
+`tests/contract.rs` checks every promise through this API alone.
+
 ```rust
-use bitbm25::{Analyzer, Builder, Cursor, Index, Params, Query};
+use bitbm25::{AllVisible, Analyzer, BuildOptions, Builder, Merge, Part, Query, Search, Segment};
 
-let analyzer = Analyzer::parse("standard stem=english stop=english")?;
-let mut b = Builder::new(Params { k1: 1.2, b: 0.75 }, analyzer.clone())?;
-b.add(42, "The quick brown fox")?;         // the host's id, in any order
-let seg = b.finish();
+let analyzer: Analyzer = "standard stem=english stop=english".parse()?; // stored as text by the host
+let mut o = BuildOptions::default();
+o.analyzer = analyzer.clone();
+let mut b = Builder::new(o)?;
+b.add(42, "The quick brown fox")?;          // the host's id, any u64, in any order
+let info = b.write_to(&mut file)?;          // the bytes the host stores; or b.finish()? in memory
+let seg = Segment::from_bytes(Arc::new(bytes_8_aligned))?; // or Segment::open(path), which maps a file
+seg.verify()?;                              // once per copy: checks every byte
 
-let mut bytes = Vec::new();
-seg.write_to(&mut bytes)?;                  // the file format; `save(path)` writes it atomically
-let seg = Index::from_bytes(Arc::new(bytes_8_aligned))?; // or Index::open(path), which maps a file
-seg.verify()?;                              // checks every byte against the checksums
-
-let q = Query::parse(&analyzer, "fox AND (quick OR fast) AND -slow")?;
-let segs = [(&seg, &excluded[..])];         // one bit per row to leave out (deletes, filters): rows.div_ceil(64) words, or none
-bitbm25::top_k(&segs, &q, 10)?;            // (id, score), best first
-bitbm25::count(&segs, &q)?;
-bitbm25::for_each_match(&segs, &q, |id| ...)?;   // every match, unscored
-for (id, score) in Cursor::new(&segs, &q)? { ... } // best first, until you stop
-let merged = bitbm25::merge(&segs)?;        // live rows only, ids kept
+let dead = seg.exclude(None, |id| deleted(id))?;      // an Exclusion: rows searches leave out
+let parts = vec![Part::new(seg.clone(), Some(dead))];
+let q = Query::parse_tin(&analyzer, "fox AND (quick OR fast) AND NOT slow")?; // or Query::parse
+let s = Search::new(parts.clone(), q.clone())?;
+s.top_k(10)?;                               // (id, score), best first, ties to the lower id
+s.count(&mut AllVisible)?;                  // or a host's Visibility (heap pages, snapshots)
+s.for_each(|id| ControlFlow::Continue(()))?;
+for hit in s.clone().cursor() { let (id, score) = hit?; } // best first, until you stop
+q.matcher()?.matches(&analyzer, text);      // re-check one row from its text
+Merge::new(parts)?.scratch(dir).write_to(&mut out)?; // live rows only, ids kept
 
 bitbm25::highlight(&analyzer, &q, text);    // byte ranges of the words that make a row's text match
 bitbm25::snippet(&analyzer, &q, text, 150, "<b>", "</b>"); // its best 150 bytes, those words marked
 ```
+
+Errors are `io::Error` kinds: `InvalidInput` for bad queries and options, `Unsupported` for a
+phrase over segments without positions, `InvalidData` for corrupt bytes (with an `Incompatible`
+payload for a format this build doesn't read), `Interrupted` when a host's interrupt closure says
+so, `OutOfMemory` for a merge below its budget.
 
 ## Text and queries
 
 An `Analyzer` turns text into terms, the same way at index time and at query time. The host
 stores its text form and passes the same analyzer to `Builder` and `Query::parse`. The analyzer is
 not stored in segments.
-- **`whitespace`:** splits on ASCII whitespace and nothing else, for text that's already split.
-- **`standard`** (the default): Unicode words (UAX #29), lowercased, then optionally stopwords
-  dropped (`stop=<language>`) and words stemmed (`stem=<language>`, Snowball), then accents folded.
-  There are 18 languages, named in lowercase English.
+- **`whitespace`:** splits on Unicode whitespace and, by default, changes nothing else, for text
+  that's already split.
+- **`standard`** (the default): Unicode words (UAX #29), and emoji as terms of their own;
+  lowercased, then optionally stopwords dropped (`stop=<language>`) and words stemmed
+  (`stem=<language>`, Snowball), then accents folded (canonically: compatibility forms such as
+  fullwidth letters stay), then terms over 256 bytes split. There are 18 languages, named in
+  lowercase English.
+- Switches: `case=fold|preserve`, `accents=fold|preserve`, `maxtoken=<4..2692>|none`. The defaults
+  of `standard` are TIN's default analysis: `tests/contract.rs` checks them against what PlanetScale's
+  Lead extension gives on `fixtures/tin-analysis/`, for both tokenizers (`whitespace case=fold
+  accents=fold maxtoken=256` is TIN's `whitespace`).
+- `ANALYSIS_VERSION` changes whenever any analyzer's output changes; a host stores it with the
+  analyzer's text form.
 
 `Query::parse` reads:
 - words, `AND`, `OR`, `NOT` (or `-word`, `-(...)`) and parentheses;
@@ -117,9 +138,9 @@ A word can instead be a pattern, which stands for every term it matches:
 A pattern is compared with whole terms, so its text is not analyzed like a word:
 - Only the ASCII `*`, `?`, `~` and `/` make one. Fullwidth `？`, `～` and `＊`, as Chinese and
   Japanese text is typed, are punctuation, as in any other word.
-- It gets the analyzer's lowercasing and accent folding (none for `whitespace`), except for a regex's
-  escapes: `\D` stays `\D`. Folding adds no syntax: in `/ａ．ｂ/` the fullwidth `．` folds to a dot
-  to match, not to any character.
+- It gets the analyzer's lowercasing and accent folding (none for `whitespace` by default), except
+  for a regex's escapes: `\D` stays `\D`. Folding adds no syntax: in `/ａ．ｂ/` the fullwidth `．` is
+  a character to match, as terms hold it.
 - Lowercasing follows the text as typed, so a capital `Σ` that ends it or comes before a wildcard
   becomes a final `ς`: `ΟΔΟΣ*` finds `οδος` but not `οδοσημανση`. `/οδο[σς].*/` finds both.
 - It is not split, dropped as a stopword or stemmed. With stemming on, `runn*` finds nothing if
@@ -141,8 +162,13 @@ Rules for valid queries:
 
 A row matches by ordinary boolean logic. It scores the sum of the BM25 scores of the query's
 positive terms (those not under a NOT) that it contains; a phrase scores as the AND of its words,
-as in TIN (Lucene and Tantivy score the phrase's own frequency). `Query::matches(&terms)` checks one row's
-terms without an index, for hosts that re-check rows.
+as in TIN (Lucene and Tantivy score the phrase's own frequency). `Query::matcher` checks one row's
+text without an index, for hosts that re-check rows.
+
+`Query::parse_tin` reads TIN's query language, the part this engine answers: juxtaposition and
+`AND` intersect, `OR` unites, `AND NOT` excludes, `[a, b]` is `a OR b`, `ALL OF [a b]` is `a AND b`,
+`CONTAINS a` is `a`. Every other TIN construct (phrases, `*`, `~`, `^`, `TO`, `NEAR`, `THEN`, ...)
+is refused with an error naming it, so a TIN query never runs with another meaning.
 
 A row matches a pattern if it holds any term the pattern matches, and scores as the OR of those
 terms: each one it holds adds its own BM25 score, with its own idf. Every matching term of the
@@ -222,7 +248,8 @@ given the one the index was built with (a different one gives wrong results, not
 ## File format
 
 A segment is the in-memory arrays as they are, after a header. The header holds:
-- a magic number and a format version (6; a build reads only its own version);
+- a magic number and a format version (6; a build reads `SEGMENT_FORMATS`, and others are refused
+  with an `Incompatible` error);
 - the parameters the index was built with (k1, b, block size), the row order, whether positions are
   stored, and the widths of the lengths and ids columns (as narrow as their values allow);
 - an offset, length and CRC32 per array, plus a CRC32 of the header itself.
@@ -242,8 +269,9 @@ scoring loop stays unchecked. Little-endian 64-bit platforms only.
 
 ## Collection
 
-A collection is one host of the core: a directory of immutable segments in that format, a
-deleted-rows bitset per segment, and a `MANIFEST` naming the current ones.
+A collection is one host of the core, built on the same public API as any other: a directory of
+immutable segments in that format, an exclusion per segment with deletes, and a `MANIFEST` naming
+the current ones.
 
 **Commits.** `commit` writes buffered adds as a new segment, applies deletes, merges, and then
 atomically replaces the `MANIFEST`. That replacement is the commit point: a crash leaves the previous
@@ -259,17 +287,18 @@ holds such a name is refused rather than taken over. One process opens a collect
 segments prune against the best hits so far. Ids increase and survive merges; an update is a delete
 plus an add.
 
-**Merges** rebuild segments from their postings, a term at a time into the new file. The newest
-adjacent pair whose older segment is no larger than the newer one is merged until live sizes
-strictly decrease. So there are at most log2(rows) segments, and each row is rewritten at most
-log2(rows) times.
+**Merges** rebuild segments from their postings, a term at a time into the new file, as
+`merge_plan` says: the longest run of newest segments whose oldest holds no more live rows than the
+newer ones together. So each segment holds more than all newer ones, there are at most about
+log2(rows) segments, and each row is rewritten about log2(rows) times at most.
 
 **Statistics.** Left-out rows count toward the statistics (n, df, average length) until a merge drops
 them, as in Lucene, Tantivy and ParadeDB. A segment more than a fifth deleted is rewritten at the
 next commit.
 
 Not yet:
-- **A Postgres host:** WAL, MVCC visibility, VACUUM and replicas are a host's; there is none yet.
+- **A Postgres host:** WAL, MVCC visibility, VACUUM and replicas are a host's; one is being built
+  on the contract (`docs/superpowers/plans/2026-11-25-postgres-extension.md`).
 - **New rows before a commit:** rows become searchable a segment at a time, at `commit`.
 - **Background merging:** merges run inside `commit` and block adds, though not queries.
 - **Query language:** proximity and slop, fields, boosts, ranges, facets; TIN's dense-term elision.
