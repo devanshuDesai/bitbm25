@@ -278,7 +278,11 @@ fn main() -> std::io::Result<()> {
                         Ok(_) => None,
                         Err(e) => Some(Err(e)),
                     });
-                    let builder = || bitbm25::Builder::new(bitbm25::Params::default(), bitbm25::Analyzer::whitespace());
+                    let builder = || {
+                        let mut o = bitbm25::BuildOptions::default();
+                        (o.analyzer, o.positions) = (bitbm25::Analyzer::whitespace(), true);
+                        bitbm25::Builder::new(o)
+                    };
                     bitbm25::build_file(&path, rows, builder, 4)?;
                     eprintln!("built {name} in {:.0} s", t0.elapsed().as_secs_f64());
                 }

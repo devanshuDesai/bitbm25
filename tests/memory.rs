@@ -1,0 +1,72 @@
+//! Allocation bounds of the engine contract, under a counting global allocator. Its own test binary,
+//! and its tests run one at a time, so nothing else allocates while one measures.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
+
+use bitbm25::{oracle, Analyzer, BuildOptions, Builder};
+
+struct Counting;
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+static SERIAL: Mutex<()> = Mutex::new(());
+
+// SAFETY: forwards to System, counting bytes.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc(l) };
+        if !p.is_null() {
+            let now = LIVE.fetch_add(l.size(), Relaxed) + l.size();
+            PEAK.fetch_max(now, Relaxed);
+        }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        unsafe { System.dealloc(p, l) };
+        LIVE.fetch_sub(l.size(), Relaxed);
+    }
+}
+
+#[global_allocator]
+static A: Counting = Counting;
+
+fn builder() -> Builder {
+    let mut o = BuildOptions::default();
+    o.analyzer = Analyzer::whitespace();
+    o.positions = true;
+    Builder::new(o).unwrap()
+}
+
+#[test]
+fn builder_memory_bytes_tracks_heap() {
+    let _one = SERIAL.lock().unwrap();
+    let docs = oracle::corpus(20000, 3, 60);
+    let before = LIVE.load(Relaxed);
+    let mut b = builder();
+    let mut last = 0;
+    for (i, d) in docs.iter().enumerate() {
+        b.add(i as u64, d).unwrap();
+        if i % 1000 == 999 {
+            let (est, heap) = (b.memory_bytes(), LIVE.load(Relaxed) - before);
+            assert!(est >= last, "memory_bytes went down: {last} to {est}");
+            assert!(est * 2 >= heap && est <= heap * 2, "row {i}: memory_bytes {est}, heap {heap}");
+            last = est;
+        }
+    }
+}
+
+#[test]
+fn clone_is_cheap() {
+    let _one = SERIAL.lock().unwrap();
+    let mut b = builder();
+    for (i, d) in oracle::corpus(50000, 5, 20).iter().enumerate() {
+        b.add(i as u64, d).unwrap();
+    }
+    let seg = b.finish().unwrap();
+    let before = LIVE.load(Relaxed);
+    let copies: Vec<_> = (0..100).map(|_| seg.clone()).collect();
+    let grew = LIVE.load(Relaxed) - before;
+    assert!(grew <= 100 * 8 + 64, "100 clones allocated {grew} bytes"); // the Vec of them, nothing per clone
+    drop(copies);
+}

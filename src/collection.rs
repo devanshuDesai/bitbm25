@@ -138,7 +138,7 @@ impl Collection {
                 if w.buf.rows() == 0 {
                     break;
                 }
-                w.unsaved = Some(std::mem::replace(&mut w.buf, new_builder()).finish());
+                w.unsaved = Some(std::mem::replace(&mut w.buf, new_builder()).finish_index());
             }
             let seg = self.write_segment(&mut w.next_file, w.unsaved.as_ref().expect("set above"))?;
             w.staged.push(seg);
@@ -253,7 +253,7 @@ impl Collection {
 
 /// A collection's segments: pre-split text, default k1/b.
 fn new_builder() -> Builder {
-    Builder::new(Params::default(), Analyzer::whitespace()).expect("default params are valid")
+    Builder::raw(Params::default(), Analyzer::whitespace()).expect("default params are valid")
 }
 
 fn views(segs: &[Seg]) -> Vec<SegView<'_>> {

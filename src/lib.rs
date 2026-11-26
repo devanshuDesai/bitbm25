@@ -45,7 +45,7 @@ pub use analyzer::{Analyzer, ANALYSIS_VERSION};
 pub use collection::Collection;
 pub use highlight::{highlight, snippet};
 pub use query::{Matcher, Query};
-pub use seg::{Builder, Index, Order};
+pub use seg::{BuildOptions, Builder, Index, Order, Segment, SegmentInfo};
 
 use scan::{QTerm, Seg, Sink};
 use seg::SHIFT;
@@ -633,7 +633,7 @@ fn build_in(
         for (id, text) in batch {
             b.add(id, &text)?;
         }
-        b.finish().save(parts.join(format!("{i}.seg")))
+        b.finish()?.0.save(parts.join(format!("{i}.seg")))
     };
     let panicked = std::sync::Mutex::new(None); // the first worker panic, raised again at the end
     let work = || -> io::Result<()> {
@@ -690,7 +690,7 @@ fn build_in(
     let n = n?;
     let segs = (0..n).map(|i| Index::open(parts.join(format!("{i}.seg")))).collect::<io::Result<Vec<Index>>>()?;
     match segs.len() {
-        0 => builder()?.finish().save(path),
+        0 => builder()?.finish()?.0.save(path),
         _ => merge_to(&segs.iter().map(|s| (s, &[][..])).collect::<Vec<_>>(), parts, path),
     }
 }
@@ -767,11 +767,11 @@ mod py {
         #[pyo3(signature = (docs, analyzer = "whitespace", k1 = 1.2, b = 0.75, positions = true))]
         fn new(docs: &Bound<'_, PyAny>, analyzer: &str, k1: f64, b: f64, positions: bool) -> PyResult<Self> {
             let analyzer = analyzer.parse::<super::Analyzer>()?;
-            let mut builder = super::Builder::new(super::Params { k1, b }, analyzer.clone())?.positions(positions);
+            let mut builder = super::Builder::raw(super::Params { k1, b }, analyzer.clone())?.positions(positions);
             for (id, d) in docs.try_iter()?.enumerate() {
                 builder.add(id as u64, d?.cast::<pyo3::types::PyString>()?.to_str()?)?;
             }
-            Ok(PyIndex(builder.finish(), analyzer))
+            Ok(PyIndex(builder.finish_index(), analyzer))
         }
 
         /// Maps a file written by `save`; see `Index::open`. The analyzer isn't stored in the file:
@@ -902,7 +902,7 @@ mod py {
                 std::io::Error::other(msg)
             })
         });
-        let builder = || Ok(super::Builder::new(super::Params { k1, b }, analyzer.clone())?.positions(positions));
+        let builder = || Ok(super::Builder::raw(super::Params { k1, b }, analyzer.clone())?.positions(positions));
         let built = super::build_file(path, rows, builder, threads);
         match failed {
             Some(e) => Err(e),
@@ -994,9 +994,9 @@ mod tests {
 
     fn check_corpus(docs: &[String]) {
         for order in [Order::Length, Order::Added] {
-            let mut b = Builder::new(Params::default(), Analyzer::whitespace()).unwrap().order(order);
+            let mut b = Builder::raw(Params::default(), Analyzer::whitespace()).unwrap().order(order);
             docs.iter().enumerate().for_each(|(id, d)| b.add(id as u64, d).unwrap());
-            check_index(docs, b.finish());
+            check_index(docs, b.finish_index());
         }
     }
 
@@ -1108,7 +1108,7 @@ mod tests {
             assert_eq!(top_k(&[(&idx, &[])], &q, 10).unwrap(), top_k(&[(&built, &[])], &q, 10).unwrap());
         }
         let off = Index::from_bytes(Arc::new(Aligned::new(&bytes, 1))).err().unwrap();
-        assert_eq!(off.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(off.kind(), io::ErrorKind::InvalidInput);
         assert!(off.to_string().contains("aligned"));
     }
 
@@ -1118,11 +1118,11 @@ mod tests {
         let mut ids: Vec<u64> = (0..docs.len() as u64).map(|i| i.wrapping_mul(0x9E3779B97F4A7C15) >> 16).collect();
         ids[7] = ids[3] + 1; // two near-equal ids out of order
         for params in [Params::default(), Params { k1: 0.9, b: 0.4 }, Params { k1: 2.0, b: 1.0 }] {
-            let mut b = Builder::new(params, Analyzer::whitespace()).unwrap();
+            let mut b = Builder::raw(params, Analyzer::whitespace()).unwrap();
             for (id, d) in ids.iter().zip(&docs) {
                 b.add(*id, d).unwrap();
             }
-            let idx = b.finish();
+            let idx = b.finish_index();
             let mut bytes = Vec::new();
             idx.write_to(&mut bytes).unwrap();
             let reopened = Index::from_bytes(Arc::new(Aligned::new(&bytes, 0))).unwrap();
@@ -1136,7 +1136,7 @@ mod tests {
                 }
             }
         }
-        let bad = |p| Builder::new(p, Analyzer::whitespace()).err().unwrap().kind();
+        let bad = |p| Builder::raw(p, Analyzer::whitespace()).err().unwrap().kind();
         assert_eq!(bad(Params { k1: -1.0, b: 0.5 }), io::ErrorKind::InvalidInput);
         assert_eq!(bad(Params { k1: 1.2, b: 1.5 }), io::ErrorKind::InvalidInput);
         assert_eq!(bad(Params { k1: f64::NAN, b: 0.5 }), io::ErrorKind::InvalidInput);
@@ -1144,11 +1144,11 @@ mod tests {
 
     #[test]
     fn ties_go_to_the_lowest_ids_in_any_order() {
-        let mut b = Builder::new(Params::default(), Analyzer::whitespace()).unwrap();
+        let mut b = Builder::raw(Params::default(), Analyzer::whitespace()).unwrap();
         for id in (0..300u64).rev() {
             b.add(id * 3, "a b").unwrap();
         }
-        let idx = b.finish();
+        let idx = b.finish_index();
         for and in [false, true] {
             let got = top_k(&[(&idx, &[])], &Query::words(&["a", "b"], and), 10).unwrap();
             let got: Vec<u64> = got.into_iter().map(|h| h.0).collect();
@@ -1158,11 +1158,11 @@ mod tests {
 
     #[test]
     fn empty_and_unicode_docs() {
-        let mut b = Builder::new(Params::default(), Analyzer::default()).unwrap();
+        let mut b = Builder::raw(Params::default(), Analyzer::default()).unwrap();
         for (id, d) in ["", "Café 🚀", "e\u{301}te\u{301} CAFE", "   "].iter().enumerate() {
             b.add(id as u64, d).unwrap();
         }
-        let idx = b.finish();
+        let idx = b.finish_index();
         let hits = top_k(&[(&idx, &[])], &Query::words(&["cafe"], false), 10).unwrap();
         assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), [1, 2]);
         assert!(hits.iter().all(|h| h.1.is_finite() && h.1 > 0.0));
@@ -1192,11 +1192,11 @@ mod tests {
         let per_seg = docs.len().div_ceil(3);
         let mut segs = Vec::new();
         for (s, chunk) in docs.chunks(per_seg).enumerate() {
-            let mut b = Builder::new(Params::default(), Analyzer::whitespace()).unwrap();
+            let mut b = Builder::raw(Params::default(), Analyzer::whitespace()).unwrap();
             for (j, d) in chunk.iter().enumerate() {
                 b.add(ids[s * per_seg + j], d).unwrap();
             }
-            segs.push(b.finish());
+            segs.push(b.finish_index());
         }
         let excl: Vec<Vec<u64>> = segs
             .iter()
@@ -1424,9 +1424,9 @@ mod tests {
     #[test]
     fn errors_and_edges() {
         let a = Index::build(&corpus(200, 1, 20));
-        let mut b = Builder::new(Params { k1: 0.9, b: 0.4 }, Analyzer::whitespace()).unwrap();
+        let mut b = Builder::raw(Params { k1: 0.9, b: 0.4 }, Analyzer::whitespace()).unwrap();
         b.add(1, "t0").unwrap();
-        let b = b.finish();
+        let b = b.finish_index();
         let q = Query::words(&["t0"], false);
         assert_eq!(top_k(&[(&a, &[]), (&b, &[])], &q, 10).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         let not = Query::Not(Box::new(q.clone()));
@@ -1434,9 +1434,9 @@ mod tests {
         assert_eq!(count(&[(&a, &[])], &not).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         assert!(top_k(&[], &q, 10).unwrap().is_empty());
         // a merge would drop the positions of the segments that have them
-        let mut c = Builder::new(Params::default(), Analyzer::whitespace()).unwrap().positions(false);
+        let mut c = Builder::raw(Params::default(), Analyzer::whitespace()).unwrap().positions(false);
         c.add(2, "t0").unwrap();
-        let c = c.finish();
+        let c = c.finish_index();
         assert_eq!(merge(&[(&a, &[]), (&c, &[])]).err().map(|e| e.kind()), Some(io::ErrorKind::InvalidInput));
         // a bad pattern is refused by every way in, wherever it sits in the query
         let bad = [Query::Regex("t(".into()), Query::Fuzzy { term: "t0".into(), distance: 3, prefix: 0, transpositions: true }];
@@ -1503,7 +1503,7 @@ mod tests {
 
     #[test]
     fn k1_and_b_out_of_range_are_refused() {
-        let bad = |k1| Builder::new(Params { k1, b: 0.75 }, Analyzer::whitespace()).err().map(|e| e.kind());
+        let bad = |k1| Builder::raw(Params { k1, b: 0.75 }, Analyzer::whitespace()).err().map(|e| e.kind());
         assert_eq!(bad(1e37), Some(io::ErrorKind::InvalidInput));
         assert_eq!(bad(1e4), Some(io::ErrorKind::InvalidInput));
         assert_eq!(bad(1000.0), None);
@@ -1614,21 +1614,21 @@ mod tests {
         let docs = corpus(3_000, 31, 60);
         let file = TempPath::new("batched");
         for (order, positions) in [(Order::Length, true), (Order::Added, true), (Order::Length, false)] {
-            let builder = || Ok(Builder::new(Params::default(), Analyzer::whitespace())?.order(order).positions(positions));
+            let builder = || Ok(Builder::raw(Params::default(), Analyzer::whitespace())?.order(order).positions(positions));
             let rows = docs.iter().enumerate().map(|(i, d)| Ok((i as u64, d.clone())));
             build_batched(&file.0, rows, builder, 3, 4_000).unwrap();
             let mut one = builder().unwrap();
             docs.iter().enumerate().for_each(|(i, d)| one.add(i as u64, d).unwrap());
             let mut want = Vec::new();
-            one.finish().write_to(&mut want).unwrap();
+            one.finish_index().write_to(&mut want).unwrap();
             assert!(std::fs::read(&file.0).unwrap() == want, "{order:?} positions {positions}");
             Index::open(&file.0).unwrap().verify().unwrap();
         }
         // no rows at all is an empty index, and a failing source is reported
-        build_batched(&file.0, std::iter::empty(), || Builder::new(Params::default(), Analyzer::whitespace()), 2, 100).unwrap();
+        build_batched(&file.0, std::iter::empty(), || Builder::raw(Params::default(), Analyzer::whitespace()), 2, 100).unwrap();
         assert_eq!(Index::open(&file.0).unwrap().rows(), 0);
         let bad = [Ok((0, "a".to_string())), Err(bad_input("no more"))].into_iter();
-        assert!(build_batched(&file.0, bad, || Builder::new(Params::default(), Analyzer::whitespace()), 2, 100).is_err());
+        assert!(build_batched(&file.0, bad, || Builder::raw(Params::default(), Analyzer::whitespace()), 2, 100).is_err());
         let temp = || std::fs::read_dir(std::env::temp_dir()).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(&format!(".bitbm25-build-{}-", std::process::id()))).count();
         assert_eq!(temp(), 0, "temporary segments are removed after a failure too");
         // Workers that all fail end the build with their error; the feeder used to wait forever on
@@ -1680,9 +1680,9 @@ mod tests {
         // the large sparse corpus has terms in a few of its 625 blocks that span several stretches
         for docs in corpora().into_iter().chain([sparse_corpus(40_000, 23)]) {
             for order in [Order::Length, Order::Added] {
-                let mut b = Builder::new(Params::default(), Analyzer::whitespace()).unwrap().order(order);
+                let mut b = Builder::raw(Params::default(), Analyzer::whitespace()).unwrap().order(order);
                 docs.iter().enumerate().for_each(|(i, d)| b.add(i as u64, d).unwrap());
-                let idx = b.finish();
+                let idx = b.finish_index();
                 let st = &idx.stats;
                 let mut terms = idx.terms();
                 while let Some(meta) = terms.next() {
@@ -1859,15 +1859,15 @@ mod tests {
         // ids (the last ones) were skipped. Empty rows elsewhere vary the idf.
         let p = Params { k1: 14.0, b: 0.0 };
         let text = (0..3000).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ");
-        let mut b = Builder::new(p, Analyzer::whitespace()).unwrap().positions(false);
+        let mut b = Builder::raw(p, Analyzer::whitespace()).unwrap().positions(false);
         (0..640u64).for_each(|row| b.add(640 - row, &text).unwrap()); // the lowest ids in the last block
-        let a = b.finish();
+        let a = b.finish_index();
         let words: Vec<String> = (0..3000).map(|i| format!("w{i}")).collect();
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
         for fillers in [10, 25, 26, 90] {
-            let mut b = Builder::new(p, Analyzer::whitespace()).unwrap().positions(false);
+            let mut b = Builder::raw(p, Analyzer::whitespace()).unwrap().positions(false);
             (0..fillers).for_each(|i| b.add(1_000_000 + i, "").unwrap());
-            let f = b.finish();
+            let f = b.finish_index();
             for and in [false, true] {
                 let hits = top_k(&[(&a, &[]), (&f, &[])], &Query::words(&words, and), 5).unwrap();
                 assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), [1, 2, 3, 4, 5], "{fillers} empty rows, and: {and}");

@@ -1051,6 +1051,110 @@ pub struct Index {
     by_id: std::sync::OnceLock<Vec<u32>>, // rows sorted by id, built when a host first asks for a row
 }
 
+/// An immutable segment: a set of rows, each the host's id and the terms of its text. Opened from
+/// the bytes `Builder::write_to` and `Merge::write_to` write, which the host stores without reading
+/// inside, or built in memory. Cheap to clone (an `Arc` inside); `Send + Sync + 'static`.
+#[derive(Clone)]
+pub struct Segment(pub(crate) Arc<Index>);
+
+/// What a segment is, as a host may need to know it.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SegmentInfo {
+    /// Rows it holds, excluded or not.
+    pub rows: u64,
+    /// The version of its byte format (see `SEGMENT_FORMATS`).
+    pub format_version: u32,
+    /// The k1 and b its scores use.
+    pub params: Params,
+    /// Whether it stores positions, which phrases need.
+    pub positions: bool,
+    /// How many bytes `write_to` writes for it.
+    pub bytes: u64,
+    /// The tuning it was built with, every knob written out (`BuildOptions::tuning`).
+    pub tuning: String,
+}
+
+impl Segment {
+    /// Opens a segment from its bytes, held by the host: a mapped file, a cache, any buffer whose
+    /// address is 8-byte aligned (`InvalidInput` otherwise). O(1): nothing is copied or read beyond
+    /// the header; the segment keeps the buffer alive. Bytes never checked with `verify` may give
+    /// errors, panics or wrong results, never undefined behaviour.
+    pub fn from_bytes(bytes: Arc<dyn AsRef<[u8]> + Send + Sync>) -> io::Result<Segment> {
+        Index::from_bytes(bytes).map(|i| Segment(Arc::new(i)))
+    }
+
+    /// Opens a segment file by mapping it. The file must not change while open.
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Segment> {
+        Index::open(path).map(|i| Segment(Arc::new(i)))
+    }
+
+    /// Reads every byte and checks it against the segment's checksums. A segment built in memory
+    /// has nothing to check against and passes.
+    pub fn verify(&self) -> io::Result<()> {
+        self.0.verify()
+    }
+
+    pub fn info(&self) -> SegmentInfo {
+        let i = &self.0;
+        SegmentInfo {
+            rows: i.rows() as u64,
+            format_version: VERSION,
+            params: i.params(),
+            positions: i.has_positions(),
+            bytes: i.file_bytes(),
+            tuning: tuning_text(i.order()),
+        }
+    }
+
+    pub(crate) fn index(&self) -> &Index {
+        &self.0
+    }
+}
+
+/// How to build a segment.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default)]
+pub struct BuildOptions {
+    pub params: Params,
+    pub analyzer: Analyzer,
+    /// Whether to store positions: about twice the size, and what phrase queries need.
+    pub positions: bool,
+    /// The most threads the engine may start (0 or 1: none beyond the caller's).
+    pub threads: usize,
+    /// Engine-specific build knobs, as space-separated `key=value`: today `order=length` (the
+    /// default) or `order=added`. They change speed and size, never results. Unknown keys are
+    /// refused. A segment records its tuning, and a merge keeps its inputs'.
+    pub tuning: String,
+}
+
+/// The knobs in `tuning` text (see `BuildOptions::tuning`).
+pub(crate) fn parse_tuning(text: &str) -> io::Result<Order> {
+    let mut order = None;
+    for kv in text.split_ascii_whitespace() {
+        let bad = || bad_input(format!("unknown tuning {kv:?}: the knobs are order=length and order=added"));
+        let (key, value) = kv.split_once('=').ok_or_else(bad)?;
+        let o = match (key, value) {
+            ("order", "length") => Order::Length,
+            ("order", "added") => Order::Added,
+            _ => return Err(bad()),
+        };
+        if order.replace(o).is_some() {
+            return Err(bad_input(format!("tuning {text:?} sets order twice")));
+        }
+    }
+    Ok(order.unwrap_or_default())
+}
+
+/// The tuning text of a segment ordered `order`, every knob written out.
+pub(crate) fn tuning_text(order: Order) -> String {
+    match order {
+        Order::Length => "order=length",
+        Order::Added => "order=added",
+    }
+    .into()
+}
+
 /// Per-row numbers (lengths, ids), as narrow as the largest of them allows; a file's sections say
 /// the width themselves (their bytes over the rows).
 enum Column {
@@ -1137,11 +1241,11 @@ impl Index {
     /// Builds an in-memory index with default params and the `whitespace` analyzer; id = position in
     /// `docs`. Panics past the limits `Builder::add` reports as errors.
     pub fn build<S: AsRef<str>>(docs: &[S]) -> Self {
-        let mut b = Builder::new(Params::default(), Analyzer::whitespace()).expect("default params are valid");
+        let mut b = Builder::raw(Params::default(), Analyzer::whitespace()).expect("default params are valid");
         for (id, d) in docs.iter().enumerate() {
             b.add(id as u64, d.as_ref()).expect("within a segment's limits");
         }
-        b.finish()
+        b.finish_index()
     }
 
     /// Number of rows, deleted or not.
@@ -1320,6 +1424,11 @@ impl Index {
         (Postings { df, rows, tfs, bounds, top: m.top, segs, positions }, [start - after_rows, after_rows - after_tfs, after_tfs - w.len()])
     }
 
+    /// How many bytes `write_to` writes: the header, then each section padded to 8 bytes.
+    pub(crate) fn file_bytes(&self) -> u64 {
+        DATA_AT as u64 + self.sections().iter().map(|s| (s.len() as u64).next_multiple_of(8)).sum::<u64>()
+    }
+
     /// Size of the index's arrays, which is also its file size less a few hundred bytes of header.
     pub fn size_bytes(&self) -> usize {
         self.sections().iter().map(|s| s.len()).sum()
@@ -1363,7 +1472,7 @@ impl Index {
         let map: Buf = buf;
         let h: &[u8] = (*map).as_ref();
         if !(h.as_ptr() as usize).is_multiple_of(8) {
-            return Err(invalid("buffer is not 8-byte aligned"));
+            return Err(bad_input("buffer is not 8-byte aligned"));
         }
         if h.len() < DATA_AT || &h[..8] != MAGIC {
             return Err(invalid("not a bitbm25 index"));
@@ -1710,6 +1819,8 @@ struct BuildTerm {
 /// Streaming index construction: docs are added one at a time and not retained, so a corpus never
 /// has to be in memory alongside its index. Ids are the host's, in any order.
 pub struct Builder {
+    stop: Option<Box<dyn Fn() -> bool + Send>>, // the host's interrupt check
+    held: usize,                                 // heap bytes of the term names and postings held
     params: Params,
     order: Order,
     positions: bool,
@@ -1724,12 +1835,62 @@ pub struct Builder {
 }
 
 impl Builder {
+    /// A builder for a segment as `o` says. Fails on k1 outside [0, 1000], b outside [0, 1], or
+    /// tuning it doesn't know.
+    pub fn new(o: BuildOptions) -> io::Result<Builder> {
+        let order = parse_tuning(&o.tuning)?;
+        Ok(Builder::raw(o.params, o.analyzer)?.order(order).positions(o.positions))
+    }
+
+    /// Calls `f` between bounded pieces of work in `add`, `finish` and `write_to`, which then fail
+    /// with `Interrupted` as soon as it returns true.
+    pub fn interrupt(mut self, f: impl Fn() -> bool + Send + 'static) -> Builder {
+        self.stop = Some(Box::new(f));
+        self
+    }
+
+    fn interrupted(&self) -> io::Result<()> {
+        match &self.stop {
+            Some(f) if f() => Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted")),
+            _ => Ok(()),
+        }
+    }
+
+    /// About how many heap bytes the builder holds now: what a host cuts segments by. It never
+    /// goes down while rows are added.
+    pub fn memory_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let rows = self.dl.capacity() * size_of::<u32>() + self.ids.capacity() * size_of::<u64>();
+        let terms = self.terms.capacity() * (size_of::<(Vec<u8>, u32)>() + 1) + self.postings.capacity() * size_of::<BuildTerm>();
+        let scratch = self.text.capacity() + self.spans.capacity() * size_of::<std::ops::Range<usize>>() + self.by_text.capacity() * 4;
+        rows + terms + scratch + self.held
+    }
+
+    /// The segment, in memory. Fails only if interrupted.
+    pub fn finish(self) -> io::Result<Segment> {
+        self.assemble().map(|i| Segment(Arc::new(i)))
+    }
+
+    /// Writes the segment in its byte format to `out`, front to back, and says what it wrote.
+    pub fn write_to(self, out: &mut impl Write) -> io::Result<SegmentInfo> {
+        let seg = self.finish()?;
+        seg.0.write_to(out)?;
+        Ok(seg.info())
+    }
+
+    /// `finish` for the crate's own callers, which set no interrupt.
+    pub(crate) fn finish_index(self) -> Index {
+        self.assemble().expect("only an interrupt fails a build")
+    }
+
     /// A builder for a segment scored with `params`, turning text into terms with `analyzer`.
-    pub fn new(params: Params, analyzer: Analyzer) -> io::Result<Builder> {
+    pub(crate) fn raw(params: Params, analyzer: Analyzer) -> io::Result<Builder> {
         if !params.valid() {
             return Err(bad_input(format!("k1 must be in [0, 1000] and b in [0, 1]; got {params:?}")));
         }
         Ok(Builder {
+            stop: None,
+            held: 0,
             params,
             order: Order::default(),
             positions: true,
@@ -1745,14 +1906,14 @@ impl Builder {
     }
 
     /// How the segment will number its rows (`Order::Length` unless set).
-    pub fn order(mut self, order: Order) -> Builder {
+    pub(crate) fn order(mut self, order: Order) -> Builder {
         self.order = order;
         self
     }
 
     /// Whether to store positions (they are unless turned off). Without them the index is about
     /// half the size and phrase queries are refused.
-    pub fn positions(mut self, positions: bool) -> Builder {
+    pub(crate) fn positions(mut self, positions: bool) -> Builder {
         self.positions = positions;
         self
     }
@@ -1760,6 +1921,9 @@ impl Builder {
     /// Adds `text` as a row with the host's `id`. Fails, changing nothing, past a segment's limits:
     /// 2^32 - 1 rows, terms in a row, or distinct terms.
     pub fn add(&mut self, id: u64, text: &str) -> io::Result<()> {
+        if self.dl.len() % 1024 == 0 {
+            self.interrupted()?;
+        }
         if self.dl.len() >= NONE as usize {
             return Err(bad_input("a segment holds at most 2^32 - 1 rows"));
         }
@@ -1792,10 +1956,12 @@ impl Builder {
                 None => {
                     self.postings.push(BuildTerm { bytes: Vec::new(), last: NONE });
                     self.terms.insert(name.to_vec(), self.postings.len() as u32 - 1);
+                    self.held += name.len();
                     self.postings.len() as u32 - 1
                 }
             };
             let p = &mut self.postings[term as usize];
+            let cap = p.bytes.capacity();
             put_varint(&mut p.bytes, if p.last == NONE { row } else { row - p.last } as u64);
             put_varint(&mut p.bytes, run.len() as u64);
             if self.positions {
@@ -1806,6 +1972,7 @@ impl Builder {
                 }
             }
             p.last = row;
+            self.held += p.bytes.capacity() - cap;
         }
         Ok(())
     }
@@ -1815,8 +1982,9 @@ impl Builder {
         self.dl.len()
     }
 
-    pub fn finish(self) -> Index {
-        let Builder { params, order, positions, terms, mut postings, dl, ids, .. } = self;
+    fn assemble(self) -> io::Result<Index> {
+        self.interrupted()?;
+        let Builder { stop, params, order, positions, terms, mut postings, dl, ids, .. } = self;
         // Final row of each added row: by length (ties in the order added), or as added.
         let mut by_new: Vec<u32> = (0..dl.len() as u32).collect();
         if order == Order::Length {
@@ -1836,7 +2004,10 @@ impl Builder {
         // One term's postings as (new row, tf, where its positions start in `at`), then in row order.
         let (mut entries, mut at) = (Vec::new(), Vec::new());
         let (mut rows, mut tfs, mut sorted) = (Vec::new(), Vec::new(), Vec::new());
-        for (name, t) in names {
+        for (i, (name, t)) in names.into_iter().enumerate() {
+            if i % 1024 == 1023 && stop.as_ref().is_some_and(|f| f()) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+            }
             let bytes = std::mem::take(&mut postings[t as usize].bytes); // freed after this term
             let (mut pos, mut row) = (0, 0u32);
             entries.clear();
@@ -1868,7 +2039,7 @@ impl Builder {
             }
             asm.term(&name, &rows, &tfs, &sorted).expect("appending to memory can't fail");
         }
-        asm.finish()
+        Ok(asm.finish())
     }
 }
 

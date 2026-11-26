@@ -29,7 +29,12 @@ fn main() -> std::io::Result<()> {
             let order = if opt("added") { Order::Added } else { Order::Length };
             let threads = std::env::var("THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or(4);
             let lines = BufReader::with_capacity(1 << 20, std::fs::File::open(&args[2])?).lines().take(limit);
-            let builder = || Ok(Builder::new(Params::default(), Analyzer::whitespace())?.order(order).positions(!opt("nopos")));
+            let builder = || {
+                let mut o = bitbm25::BuildOptions::default();
+                (o.analyzer, o.positions) = (Analyzer::whitespace(), !opt("nopos"));
+                o.tuning = if order == Order::Added { "order=added" } else { "order=length" }.into();
+                Builder::new(o)
+            };
             bitbm25::build_file(&args[4], lines.enumerate().map(|(i, l)| l.map(|l| (i as u64, l))), builder, threads)?;
             let idx = Index::open(&args[4])?;
             println!("{} docs  {threads} threads  {:.1}s  {:.1} MB", idx.rows(), t0.elapsed().as_secs_f64(), idx.size_bytes() as f64 / 1e6);

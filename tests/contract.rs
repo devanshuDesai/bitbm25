@@ -1,7 +1,56 @@
 //! The engine contract's conformance suite (`docs/superpowers/specs/2026-11-25-engine-contract-design.md`).
 //! It is an integration test, so it sees only what a host sees: the crate's public API.
 
-use bitbm25::{oracle, Analyzer, Params, Query};
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use bitbm25::{oracle, Analyzer, BuildOptions, Builder, Params, Query, Segment};
+
+/// Every build knob the engine has, and the default: the suite runs once with each.
+const TUNINGS: [&str; 3] = ["", "order=length", "order=added"];
+
+/// A builder with `tuning`, whitespace analysis and default params.
+fn builder(tuning: &str, positions: bool) -> Builder {
+    let mut o = BuildOptions::default();
+    o.analyzer = Analyzer::whitespace();
+    o.positions = positions;
+    o.tuning = tuning.into();
+    Builder::new(o).unwrap()
+}
+
+/// `docs` as one segment, ids from `id`.
+fn segment(tuning: &str, docs: &[String], id: impl Fn(usize) -> u64) -> Segment {
+    let mut b = builder(tuning, true);
+    for (i, d) in docs.iter().enumerate() {
+        b.add(id(i), d).unwrap();
+    }
+    b.finish().unwrap()
+}
+
+/// `bytes` in an 8-aligned buffer, `shift` bytes in.
+struct Aligned(Vec<u64>, usize, usize);
+impl Aligned {
+    fn new(bytes: &[u8], shift: usize) -> Aligned {
+        let mut words = vec![0u64; (bytes.len() + shift).div_ceil(8)];
+        // SAFETY: the Vec<u64> holds at least bytes.len() + shift initialised bytes.
+        let all = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), words.len() * 8) };
+        all[shift..shift + bytes.len()].copy_from_slice(bytes);
+        Aligned(words, shift, bytes.len())
+    }
+}
+impl AsRef<[u8]> for Aligned {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: as in `new`.
+        let all = unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast::<u8>(), self.0.len() * 8) };
+        &all[self.1..self.1 + self.2]
+    }
+}
+
+fn reopen(seg_bytes: &[u8]) -> io::Result<Segment> {
+    Segment::from_bytes(Arc::new(Aligned::new(seg_bytes, 0)))
+}
+
 
 mod oracle_ref {
     use super::*;
@@ -85,5 +134,87 @@ mod text {
                 .collect();
             assert!(wrong.is_empty(), "{file}: {} of the fixtures differ, first 20:\n{}", wrong.len(), wrong[..wrong.len().min(20)].join("\n"));
         }
+    }
+}
+
+mod segments {
+    use super::*;
+
+    #[test]
+    fn round_trip() {
+        let docs = oracle::corpus(3000, 11, 40);
+        for tuning in TUNINGS {
+            let built = segment(tuning, &docs, |i| i as u64 * 7);
+            let mut b = builder(tuning, true);
+            docs.iter().enumerate().for_each(|(i, d)| b.add(i as u64 * 7, d).unwrap());
+            let mut bytes = Vec::new();
+            let written = b.write_to(&mut bytes).unwrap();
+            let opened = reopen(&bytes).unwrap();
+            opened.verify().unwrap();
+            built.verify().unwrap();
+            assert_eq!(opened.info(), written, "{tuning}");
+            assert_eq!(written.bytes, bytes.len() as u64);
+            let (a, b) = (built.info(), opened.info());
+            assert_eq!((a.rows, a.format_version, a.params, a.positions, a.tuning), (b.rows, b.format_version, b.params, b.positions, b.tuning));
+        }
+    }
+
+    #[test]
+    fn unaligned_refused() {
+        let mut bytes = Vec::new();
+        builder("", true).write_to(&mut bytes).unwrap();
+        let e = Segment::from_bytes(Arc::new(Aligned::new(&bytes, 1))).err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn tuning_text() {
+        let info = |t: &str| segment(t, &oracle::corpus(10, 1, 5), |i| i as u64).info().tuning;
+        assert_eq!(info("order=added"), "order=added");
+        assert_eq!(info("order=length"), "order=length");
+        assert_eq!(info(""), "order=length");
+        for bad in ["order=sideways", "color=red", "order", "order=added order=length"] {
+            let mut o = BuildOptions::default();
+            o.tuning = bad.into();
+            assert_eq!(Builder::new(o).err().unwrap().kind(), io::ErrorKind::InvalidInput, "{bad}");
+        }
+    }
+
+    #[test]
+    fn options_recorded() {
+        for positions in [false, true] {
+            let mut o = BuildOptions::default();
+            o.params = Params { k1: 0.9, b: 0.4 };
+            o.positions = positions;
+            let mut b = Builder::new(o).unwrap();
+            b.add(5, "a b c").unwrap();
+            b.add(9, "c d").unwrap();
+            assert_eq!(b.rows(), 2);
+            let mut bytes = Vec::new();
+            let info = b.write_to(&mut bytes).unwrap();
+            assert_eq!((info.rows, info.params, info.positions, info.bytes), (2, Params { k1: 0.9, b: 0.4 }, positions, bytes.len() as u64));
+            assert!(info.format_version >= 1);
+        }
+    }
+
+    #[test]
+    fn interrupt_build() {
+        let docs = oracle::corpus(5000, 3, 30);
+        let adds = Arc::new(AtomicUsize::new(0));
+        let seen = adds.clone();
+        let mut b = builder("", true).interrupt(move || seen.load(Ordering::Relaxed) > 100);
+        let mut failed = None;
+        for (i, d) in docs.iter().enumerate() {
+            adds.fetch_add(1, Ordering::Relaxed);
+            if let Err(e) = b.add(i as u64, d) {
+                failed = Some(e);
+                break;
+            }
+        }
+        let e = match failed {
+            Some(e) => e,
+            None => b.finish().err().expect("an interrupted build fails"),
+        };
+        assert_eq!(e.kind(), io::ErrorKind::Interrupted);
     }
 }
