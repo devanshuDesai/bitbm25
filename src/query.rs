@@ -75,8 +75,7 @@ impl Query {
     pub fn parse(analyzer: &Analyzer, text: &str) -> io::Result<Query> {
         let mut toks = Vec::new();
         // split words where the analyzer would, so a term the index holds can be typed back in
-        let std = analyzer.is_standard();
-        let space = |c: char| if std { c.is_whitespace() } else { c.is_ascii_whitespace() };
+        let space = char::is_whitespace;
         // Odd parts of a split on double quotes are inside them; a quote left open runs to the end.
         for (i, part) in text.split('"').enumerate() {
             if i % 2 == 1 {
@@ -573,12 +572,12 @@ impl<'a> Parser<'a> {
     /// Regex text normalized as the analyzer normalizes a term, except that what a character folds
     /// to is escaped: in `/どこ？/` the `？` is a character to match, not the `?` it folds to.
     fn regex_text(&self, text: &str) -> String {
-        if !self.analyzer.is_standard() {
+        if !self.analyzer.folds() {
             return text.into();
         }
         let mut out = String::new();
         // lowercased whole, as the analyzer lowercases a word: a final `Σ` becomes `ς`
-        for c in text.to_lowercase().chars() {
+        for c in self.analyzer.lower(text).chars() {
             if c.is_ascii() {
                 out.push(c);
                 continue;
@@ -684,7 +683,7 @@ mod tests {
 
     #[test]
     fn parse_edge_cases() {
-        let en = Analyzer::parse("standard stop=english").unwrap();
+        let en = "standard stop=english".parse::<Analyzer>().unwrap();
         assert_eq!(Query::parse(&en, "the AND cat").unwrap(), t("cat"));
         assert_eq!(Query::parse(&en, "").unwrap(), Or(vec![]));
         assert_eq!(Query::parse(&en, "the of !!!").unwrap(), Or(vec![]));
@@ -696,9 +695,9 @@ mod tests {
 
     #[test]
     fn query_words_split_like_the_analyzer() {
-        // the whitespace analyzer keeps a no-break space inside a term, so query text must too
+        // the whitespace analyzer splits on a no-break space, so query text does too
         let ws = Analyzer::whitespace();
-        assert_eq!(Query::parse(&ws, "foo\u{a0}bar baz").unwrap(), Or(vec![t("foo\u{a0}bar"), t("baz")]));
+        assert_eq!(Query::parse(&ws, "foo\u{a0}bar baz").unwrap(), Or(vec![t("foo"), t("bar"), t("baz")]));
         assert!(Query::parse(&ws, "foo\u{a0}bar").unwrap().matches(&ws.terms("foo\u{a0}bar")));
         // the standard analyzer splits on any Unicode space, so query words do too (ideographic space)
         assert_eq!(p("Tokyo\u{3000}Osaka"), Or(vec![t("tokyo"), t("osaka")]));
@@ -944,7 +943,7 @@ mod tests {
         let ws = |s: &str| Query::parse(&Analyzer::whitespace(), s).unwrap();
         assert_eq!(ws(r"CAFÉ* /[A-Z]\d/"), Or(vec![pre("CAFÉ"), re(r"[A-Z]\d")]));
         // a pattern is neither stemmed nor dropped as a stopword
-        let en = Analyzer::parse("standard stem=english stop=english").unwrap();
+        let en = "standard stem=english stop=english".parse::<Analyzer>().unwrap();
         assert_eq!(Query::parse(&en, "running* the~ the").unwrap(), Or(vec![pre("running"), near("the", 1)]));
         // patterns take part in the grammar like words
         let not = |q| Not(Box::new(q));
@@ -963,7 +962,7 @@ mod tests {
 
     /// Fullwidth `？` and `～` (as Japanese and Chinese text is typed) and other compatibility forms
     /// of `?`, `*` and `~` are punctuation, not pattern syntax: such a word is its terms ANDed, as
-    /// before patterns existed. Accent folding must not turn them into wildcards or fuzzy edits.
+    /// before patterns existed. Accent folding (canonical) never turns them into wildcards or fuzzy edits.
     #[test]
     fn compatibility_forms_are_not_pattern_syntax() {
         // a question, a price range, an interrobang
@@ -972,19 +971,19 @@ mod tests {
             let want = if terms.len() == 1 { terms[0].clone() } else { And(terms) };
             assert_eq!(Query::parse(&Analyzer::default(), text).ok(), Some(want), "{text}");
         }
-        // Inside a pattern they are characters to match, which no term holds: kept as typed in a
-        // wildcard, escaped in a regex once folded. A fullwidth `．` folds to a `.` that terms do hold.
+        // Inside a pattern they are characters to match: accent folding is canonical, so they stay
+        // as typed (kept in a wildcard, literal in a regex), and terms hold them as typed too.
         let (row, re) = (Analyzer::default().terms("ａ．ｂ どこ ＡＢ"), |s: &str| Regex(s.into()));
-        assert_eq!(row, ["a.b", "と", "こ", "ab"]);
+        assert_eq!(row, ["ａ．ｂ", "と", "こ", "ａｂ"]);
         for (text, want, hit) in [
-            ("どこ？*", Prefix("とこ?".into()), false),
-            ("Ｄ*？", Wildcard("d*？".into()), false),
-            ("/どこ？/", re(r"とこ\?"), false),
-            ("/ａ．ｂ/", re(r"a\.b"), true),
-            ("/ａ．/", re(r"a\."), false),
-            ("/[Ａ－Ｃ]ｂ/", re(r"[a\-c]b"), true),
-            ("/(?x)a¨b/", re(r"(?x)a\ b"), false),
-            ("どこ？~", fuzzy("とこ?", 1, 0, true), false),
+            ("どこ？*", Prefix("とこ？".into()), false),
+            ("Ｄ*？", Wildcard("ｄ*？".into()), false),
+            ("/どこ？/", re("とこ？"), false),
+            ("/ａ．ｂ/", re("ａ．ｂ"), true),
+            ("/ａ．/", re("ａ．"), false),
+            ("/[Ａ－Ｃ]ｂ/", re("[ａ－ｃ]ｂ"), true),
+            ("/(?x)a¨b/", re("(?x)a¨b"), false),
+            ("どこ？~", fuzzy("とこ？", 1, 0, true), false),
         ] {
             let q = Query::parse(&Analyzer::default(), text).unwrap();
             assert_eq!((&q, q.matches(&row)), (&want, hit), "{text}");

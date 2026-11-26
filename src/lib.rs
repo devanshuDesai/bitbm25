@@ -40,7 +40,7 @@ pub mod oracle;
 mod query;
 mod scan;
 mod seg;
-pub use analyzer::Analyzer;
+pub use analyzer::{Analyzer, ANALYSIS_VERSION};
 pub use collection::Collection;
 pub use highlight::{highlight, snippet};
 pub use query::Query;
@@ -765,7 +765,7 @@ mod py {
         #[new]
         #[pyo3(signature = (docs, analyzer = "whitespace", k1 = 1.2, b = 0.75, positions = true))]
         fn new(docs: &Bound<'_, PyAny>, analyzer: &str, k1: f64, b: f64, positions: bool) -> PyResult<Self> {
-            let analyzer = super::Analyzer::parse(analyzer)?;
+            let analyzer = analyzer.parse::<super::Analyzer>()?;
             let mut builder = super::Builder::new(super::Params { k1, b }, analyzer.clone())?.positions(positions);
             for (id, d) in docs.try_iter()?.enumerate() {
                 builder.add(id as u64, d?.cast::<pyo3::types::PyString>()?.to_str()?)?;
@@ -778,7 +778,7 @@ mod py {
         #[staticmethod]
         #[pyo3(signature = (path, analyzer = "whitespace"))]
         fn open(py: Python<'_>, path: PathBuf, analyzer: &str) -> PyResult<Self> {
-            let analyzer = super::Analyzer::parse(analyzer)?;
+            let analyzer = analyzer.parse::<super::Analyzer>()?;
             Ok(PyIndex(py.detach(|| super::Index::open(path))?, analyzer))
         }
 
@@ -887,7 +887,7 @@ mod py {
     #[pyfunction]
     #[pyo3(signature = (path, docs, analyzer = "whitespace", k1 = 1.2, b = 0.75, positions = true, threads = 0))]
     fn build(path: PathBuf, docs: &Bound<'_, PyAny>, analyzer: &str, k1: f64, b: f64, positions: bool, threads: usize) -> PyResult<()> {
-        let analyzer = super::Analyzer::parse(analyzer)?;
+        let analyzer = analyzer.parse::<super::Analyzer>()?;
         let threads = if threads == 0 { std::thread::available_parallelism().map_or(1, |n| n.get()) } else { threads };
         // Rows are pulled from Python on this thread (which holds the GIL); the workers never touch Python.
         // A Python error while iterating ends the build as a failed source does, so no file is
@@ -914,7 +914,7 @@ mod py {
     #[pyfunction]
     #[pyo3(signature = (text, query, analyzer = "whitespace"))]
     fn highlight(py: Python<'_>, text: &str, query: &str, analyzer: &str) -> PyResult<Vec<(usize, usize)>> {
-        let analyzer = super::Analyzer::parse(analyzer)?;
+        let analyzer = analyzer.parse::<super::Analyzer>()?;
         let q = super::Query::parse(&analyzer, query)?;
         let spans = py.detach(|| super::highlight(&analyzer, &q, text));
         Ok(spans.into_iter().map(|span| (span.start, span.end)).collect())
@@ -933,7 +933,7 @@ mod py {
         after: &str,
         analyzer: &str,
     ) -> PyResult<String> {
-        let analyzer = super::Analyzer::parse(analyzer)?;
+        let analyzer = analyzer.parse::<super::Analyzer>()?;
         let q = super::Query::parse(&analyzer, query)?;
         Ok(py.detach(|| super::snippet(&analyzer, &q, text, max_bytes, before, after)))
     }
@@ -1549,7 +1549,7 @@ mod tests {
     #[test]
     fn empty_query_matches_nothing() {
         let a = Index::build(&corpus(500, 2, 20));
-        let q = Query::parse(&Analyzer::parse("standard stop=english").unwrap(), "the of").unwrap();
+        let q = Query::parse(&"standard stop=english".parse::<Analyzer>().unwrap(), "the of").unwrap();
         assert!(top_k(&[(&a, &[])], &q, 10).unwrap().is_empty());
         assert_eq!(count(&[(&a, &[])], &q).unwrap(), 0);
         assert!(top_k(&[(&a, &[])], &Query::And(vec![]), 10).unwrap().is_empty());

@@ -162,7 +162,7 @@ mod tests {
                 1 => text.push_str(&term.to_uppercase()),
                 2 => text.extend(["t\u{301}", &term[1..]]), // an accent to fold away
                 3 => text.extend(["Ť", &term[1..]]),        // lowercased, then folded
-                _ => text.extend(term.chars().map(|c| char::from_u32(c as u32 + 0xFEE0).unwrap())), // fullwidth
+                _ => text.extend(["T\u{30c}", &term[1..]]), // decomposed, uppercase: lowercased, then folded
             }
             spans.push(start..text.len());
             text.push_str(between[(next() % between.len() as u64) as usize]);
@@ -173,8 +173,8 @@ mod tests {
     #[test]
     fn highlights_and_snippets_match_brute_force() {
         let (ws, std) = (Analyzer::whitespace(), Analyzer::default());
-        let en = Analyzer::parse("standard stem=english stop=english").unwrap();
-        let punct = [" ", ", ", " — ", "\n", "。", " (", ") ", " 🚀 ", "\u{3000}", "-", "/", "!? "];
+        let en = "standard stem=english stop=english".parse::<Analyzer>().unwrap();
+        let punct = [" ", ", ", " — ", "\n", "。", " (", ") ", " ℃ ", "\u{3000}", "-", "/", "!? "];
         // and stopwords, which `en` drops: phrases run across them, and snippets are cut around them
         let stops: Vec<&str> = punct.iter().copied().chain([" the ", " of THE ", ", and "]).collect();
         let maxes = [0, 1, 2, 3, 4, 6, 9, 13, 20, 31, 50, 80, 130, 210, 500];
@@ -275,7 +275,7 @@ mod tests {
 
         // the standard analyzer: the words as they are written, whatever their case, accents or endings
         let words = |config: &str, q: &str, text: &'static str| {
-            let a = Analyzer::parse(config).unwrap();
+            let a = config.parse::<Analyzer>().unwrap();
             highlight(&a, &Query::parse(&a, q).unwrap(), text).into_iter().map(|span| &text[span]).collect::<Vec<_>>()
         };
         assert_eq!(words("standard", "cafe", "Café, CAFÉ and cafe\u{301}!"), ["Café", "CAFÉ", "cafe\u{301}"]);
@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn snippet_examples() {
         let sn = |config: &str, q: &str, text: &str, max: usize| {
-            let a = Analyzer::parse(config).unwrap();
+            let a = config.parse::<Analyzer>().unwrap();
             snippet(&a, &Query::parse(&a, q).unwrap(), text, max, "[", "]")
         };
         let ws = |q: &str, text: &str, max: usize| sn("whitespace", q, text, max);

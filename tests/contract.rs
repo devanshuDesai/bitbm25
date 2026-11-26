@@ -42,10 +42,22 @@ mod text {
     }
 
     #[test]
-    #[ignore = "analyzer switches land in Task 4"]
+    fn analyzer_text_forms() {
+        for form in [TIN_UNICODE, TIN_WHITESPACE, "standard case=fold accents=fold stem=english stop=english maxtoken=256"] {
+            let a: Analyzer = form.parse().unwrap();
+            assert_eq!(a.to_string(), form);
+            assert_eq!(a.to_string().parse::<Analyzer>().unwrap(), a);
+        }
+        for bad in ["", "standard case=maybe", "standard maxtoken=1", "whitespace stop=english", "standard case=preserve stem=english"] {
+            assert_eq!(bad.parse::<Analyzer>().unwrap_err().kind(), std::io::ErrorKind::InvalidInput, "{bad}");
+        }
+        assert_eq!(bitbm25::ANALYSIS_VERSION, 1);
+    }
+
+    #[test]
     fn default_analysis_matches_lead() {
         for (file, form) in [("unicode.jsonl", TIN_UNICODE), ("whitespace.jsonl", TIN_WHITESPACE)] {
-            let a = Analyzer::parse(form).unwrap(); // Task 4: FromStr
+            let a: Analyzer = form.parse().unwrap();
             let wrong: Vec<String> = fixtures(file)
                 .into_iter()
                 .filter_map(|(text, terms, len)| {

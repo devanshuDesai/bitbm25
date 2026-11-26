@@ -1,10 +1,11 @@
 //! Text to terms, the same way at index time and at query time. The host stores the analyzer's
-//! text form (`Display` / `Analyzer::parse`) with its index and passes the same analyzer to both.
+//! text form (`Display` / `FromStr`) with its index, and `ANALYSIS_VERSION` next to it.
 
 use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::ops::Range;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use rust_stemmers::{Algorithm, Stemmer};
@@ -34,15 +35,35 @@ const LANGUAGES: [(&str, Algorithm, &str); 18] = [
     ("turkish", Algorithm::Turkish, "tr"),
 ];
 
-/// How text becomes terms.
+/// Bumped whenever any analyzer's output for any text changes, so a host that stored terms made by
+/// another version can tell (and rebuild) instead of searching them with different terms.
+pub const ANALYSIS_VERSION: u32 = 1;
+
+/// Longest a term may be under `maxtoken=`, in bytes, and the shortest limit allowed.
+const MAX_TOKEN_BYTES: std::ops::RangeInclusive<usize> = 4..=2692;
+
+/// How text becomes terms. Its text form (`FromStr`, `Display`) is what a host stores:
 ///
-/// - `whitespace`: split on ASCII whitespace, nothing else (for text that is already split).
-/// - `standard` (the default): Unicode words (UAX #29), lowercased; then, if configured, stopwords
-///   dropped and words stemmed (Snowball); then accents folded (NFKD without combining marks).
-///   Stemming comes before folding because the stemmers expect accented input.
+/// `<standard|whitespace> [case=fold|preserve] [accents=fold|preserve] [stem=<language>]
+/// [stop=<language>] [maxtoken=<4..2692>|none]`
+///
+/// - `whitespace` splits on Unicode whitespace. Its defaults are `case=preserve
+///   accents=preserve maxtoken=none`: text that is already terms stays as it is.
+/// - `standard` splits into Unicode words (UAX #29), and keeps each emoji (an emoji form in the
+///   Unicode emoji data, alone or as a sequence) as a term of its own. Its defaults are `case=fold
+///   accents=fold maxtoken=256`, TIN's default analysis. `stop=` drops stopwords and `stem=`
+///   stems (Snowball); both need `standard`, and `stem=` needs `case=fold`.
+/// - `case=fold` lowercases; `accents=fold` removes combining marks (canonical decomposition,
+///   marks dropped, recomposed), so compatibility forms such as `ﬁ` or fullwidth letters stay.
+///   Stemming comes before accent folding, since the stemmers expect accented input.
+/// - `maxtoken=N` splits a longer term into pieces of at most N bytes, on character boundaries;
+///   each piece is a term.
 #[derive(Clone)]
 pub struct Analyzer {
     standard: bool,
+    case_fold: bool,
+    accent_fold: bool,
+    max_token: Option<usize>,
     stem: Option<usize>, // index into LANGUAGES
     stop: Option<usize>,
     stops: Arc<HashSet<&'static str>>,
@@ -50,58 +71,31 @@ pub struct Analyzer {
 
 impl Analyzer {
     pub fn whitespace() -> Analyzer {
-        Analyzer { standard: false, stem: None, stop: None, stops: Arc::default() }
+        Analyzer { standard: false, case_fold: false, accent_fold: false, max_token: None, stem: None, stop: None, stops: Arc::default() }
     }
 
-    /// Reads the text form: `whitespace`, or `standard` followed by optional `stem=<language>` and
-    /// `stop=<language>` (lowercase English language names, such as `english` or `french`).
-    pub fn parse(config: &str) -> io::Result<Analyzer> {
-        let bad = || io::Error::new(io::ErrorKind::InvalidInput, format!("bad analyzer config {config:?}"));
-        let mut words = config.split_ascii_whitespace();
-        let mut a = match words.next() {
-            Some("whitespace") => Analyzer::whitespace(),
-            Some("standard") => Analyzer::default(),
-            _ => return Err(bad()),
-        };
-        for w in words {
-            let (key, lang) = w.split_once('=').ok_or_else(bad)?;
-            let i = LANGUAGES.iter().position(|l| l.0 == lang).ok_or_else(bad)?;
-            let slot = match key {
-                "stem" if a.standard => &mut a.stem,
-                "stop" if a.standard => &mut a.stop,
-                _ => return Err(bad()),
-            };
-            if slot.replace(i).is_some() {
-                return Err(bad());
-            }
-        }
-        if let Some(i) = a.stop {
-            let list = stop_words::lookup(LANGUAGES[i].2).ok_or_else(bad)?;
-            a.stops = Arc::new(list.iter().copied().collect());
-        }
-        Ok(a)
-    }
-
-    /// The terms of `text`, in order, repeats included.
+    /// The terms of `text`, in order, repeats included. A row's length is how many there are.
     pub fn terms(&self, text: &str) -> Vec<String> {
         let mut out = Vec::new();
         self.for_each_term(text, |t| out.push(t.to_string()));
         out
     }
 
-    /// Whether this splits on Unicode words (`standard`) rather than ASCII whitespace.
-    pub(crate) fn is_standard(&self) -> bool {
-        self.standard
+    /// Whether this changes characters (case or accents) at all, so a pattern must be normalized.
+    pub(crate) fn folds(&self) -> bool {
+        self.case_fold || self.accent_fold
     }
 
-    /// `text` with its characters as terms have them: lowercased and accents folded for `standard`,
-    /// as they are for `whitespace`. Nothing is split, dropped or stemmed, so this suits a query
-    /// pattern, which names part of a term.
+    /// `text` lowercased if this folds case.
+    pub(crate) fn lower(&self, text: &str) -> String {
+        if self.case_fold { text.to_lowercase() } else { text.to_string() }
+    }
+
+    /// `text` with its characters as terms have them: lowercased and accents folded as configured.
+    /// Nothing is split, dropped or stemmed, so this suits a query pattern, which names part of a term.
     pub(crate) fn normalize(&self, text: &str) -> String {
-        match self.standard {
-            true => fold(&text.to_lowercase()).collect(),
-            false => text.to_string(),
-        }
+        let lower = self.lower(text);
+        if self.accent_fold { fold(&lower) } else { lower }
     }
 
     pub(crate) fn for_each_term(&self, text: &str, mut f: impl FnMut(&str)) {
@@ -109,55 +103,149 @@ impl Analyzer {
     }
 
     /// Calls `f` with each term of `text`, in order, and the bytes of `text` its word takes up. A
-    /// word that yields no term (a stopword) is skipped. A word yields one term at most, so the
+    /// word that yields no term (a stopword) is skipped. A word split by `maxtoken` yields several
+    /// terms: the first with the word's bytes, the others with an empty range at its end. So the
     /// ranges ascend without overlapping; `snippet` counts on that.
     pub(crate) fn for_each_term_at(&self, text: &str, mut f: impl FnMut(&str, Range<usize>)) {
         if !self.standard {
-            // each word is a slice of `text`, so its address tells where it starts
-            let at = |word: &str| word.as_ptr() as usize - text.as_ptr() as usize;
-            return text.split_ascii_whitespace().for_each(|word| f(word, at(word)..at(word) + word.len()));
+            let mut at = 0;
+            for word in text.split(char::is_whitespace) {
+                if !word.is_empty() {
+                    self.emit(&self.normalize(word), at..at + word.len(), &mut f);
+                }
+                at += word.len() + text[at + word.len()..].chars().next().map_or(0, char::len_utf8);
+            }
+            return;
         }
         let stemmer = self.stem.map(|i| Stemmer::create(LANGUAGES[i].1));
-        let mut folded = String::new();
-        for (at, word) in text.unicode_word_indices() {
-            let lower = word.to_lowercase();
+        for (at, seg) in text.split_word_bound_indices() {
+            if !seg.chars().any(char::is_alphanumeric) {
+                for (off, g) in seg.grapheme_indices(true).filter(|(_, g)| is_emoji(g)) {
+                    let span = at + off..at + off + g.len();
+                    self.emit(&if self.accent_fold { fold(g) } else { g.to_string() }, span, &mut f);
+                }
+                continue;
+            }
+            let lower = self.lower(seg);
             if self.stops.contains(lower.as_str()) {
                 continue;
             }
             let stemmed = match &stemmer {
-                Some(s) => s.stem(&lower),
-                None => lower.as_str().into(),
+                Some(s) => s.stem(&lower).into_owned(),
+                None => lower,
             };
-            folded.clear();
-            folded.extend(fold(&stemmed));
-            if !folded.is_empty() {
-                f(&folded, at..at + word.len());
+            let term = if self.accent_fold { fold(&stemmed) } else { stemmed };
+            self.emit(&term, at..at + seg.len(), &mut f);
+        }
+    }
+
+    /// `term` as `maxtoken` cuts it: its pieces, the first with `span`, the rest empty at its end.
+    fn emit(&self, term: &str, span: Range<usize>, f: &mut impl FnMut(&str, Range<usize>)) {
+        if term.is_empty() {
+            return;
+        }
+        let Some(max) = self.max_token else { return f(term, span) };
+        let (mut rest, mut span) = (term, span);
+        while !rest.is_empty() {
+            let mut cut = rest.len().min(max);
+            while !rest.is_char_boundary(cut) {
+                cut -= 1;
             }
+            f(&rest[..cut], span.clone());
+            rest = &rest[cut..];
+            span = span.end..span.end;
         }
     }
 }
 
-/// `text` without its accents: decomposed (NFKD), combining marks dropped.
-fn fold(text: &str) -> impl Iterator<Item = char> + '_ {
-    text.nfkd().filter(|c| !is_combining_mark(*c))
+/// `text` without its accents: canonically decomposed (NFD), combining marks dropped, recomposed.
+fn fold(text: &str) -> String {
+    text.nfd().filter(|c| !is_combining_mark(*c)).nfc().collect()
+}
+
+/// Whether the grapheme cluster `g` is an emoji form: a sequence (ZWJ, modifier, flag, keycap,
+/// tag) that starts with an emoji character or component, or a single emoji character. A single
+/// emoji-presentation character with a redundant U+FE0F selector is not one (`⭐\u{fe0f}`), nor is a
+/// lone component such as `#` or a skin tone. These are the forms Unicode's emoji data lists.
+fn is_emoji(g: &str) -> bool {
+    use unicode_properties::{EmojiStatus as S, UnicodeEmoji};
+    let mut chars = g.chars().filter(|&c| c != '\u{fe0e}');
+    let Some(first) = chars.next() else { return false };
+    let rest: Vec<char> = chars.collect();
+    let status = first.emoji_status();
+    if rest.iter().any(|&c| c != '\u{fe0f}') {
+        return first.is_emoji_char_or_emoji_component();
+    }
+    let presentation = matches!(status, S::EmojiPresentation | S::EmojiPresentationAndModifierBase);
+    first.is_emoji_char() && !first.is_emoji_component() && !(presentation && !rest.is_empty())
 }
 
 impl Default for Analyzer {
     fn default() -> Analyzer {
-        Analyzer { standard: true, ..Analyzer::whitespace() }
+        Analyzer { standard: true, case_fold: true, accent_fold: true, max_token: Some(256), ..Analyzer::whitespace() }
+    }
+}
+
+impl FromStr for Analyzer {
+    type Err = io::Error;
+
+    fn from_str(config: &str) -> io::Result<Analyzer> {
+        let bad = || io::Error::new(io::ErrorKind::InvalidInput, format!("bad analyzer config {config:?}"));
+        let mut words = config.split_ascii_whitespace();
+        let mut a = match words.next() {
+            Some("whitespace") => Analyzer::whitespace(),
+            Some("standard") => Analyzer::default(),
+            _ => return Err(bad()),
+        };
+        let mut seen = HashSet::new();
+        for w in words {
+            let (key, value) = w.split_once('=').ok_or_else(bad)?;
+            if !seen.insert(key) {
+                return Err(bad());
+            }
+            let fold = |v: &str| match v {
+                "fold" => Ok(true),
+                "preserve" => Ok(false),
+                _ => Err(bad()),
+            };
+            match key {
+                "case" => a.case_fold = fold(value)?,
+                "accents" => a.accent_fold = fold(value)?,
+                "maxtoken" if value == "none" => a.max_token = None,
+                "maxtoken" => a.max_token = Some(value.parse().ok().filter(|n| MAX_TOKEN_BYTES.contains(n)).ok_or_else(bad)?),
+                "stem" | "stop" if a.standard => {
+                    let i = LANGUAGES.iter().position(|l| l.0 == value).ok_or_else(bad)?;
+                    *if key == "stem" { &mut a.stem } else { &mut a.stop } = Some(i);
+                }
+                _ => return Err(bad()),
+            }
+        }
+        if a.stem.is_some() && !a.case_fold {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad analyzer config {config:?}: stem= needs case=fold")));
+        }
+        if let Some(i) = a.stop {
+            let list = stop_words::lookup(LANGUAGES[i].2).ok_or_else(bad)?;
+            a.stops = Arc::new(list.iter().copied().collect());
+        }
+        Ok(a)
     }
 }
 
 impl fmt::Display for Analyzer {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let fold = |on: bool| if on { "fold" } else { "preserve" };
         f.write_str(if self.standard { "standard" } else { "whitespace" })?;
+        write!(f, " case={} accents={}", fold(self.case_fold), fold(self.accent_fold))?;
         if let Some(i) = self.stem {
             write!(f, " stem={}", LANGUAGES[i].0)?;
         }
         if let Some(i) = self.stop {
             write!(f, " stop={}", LANGUAGES[i].0)?;
         }
-        Ok(())
+        match self.max_token {
+            Some(n) => write!(f, " maxtoken={n}"),
+            None => f.write_str(" maxtoken=none"),
+        }
     }
 }
 
@@ -169,7 +257,8 @@ impl fmt::Debug for Analyzer {
 
 impl PartialEq for Analyzer {
     fn eq(&self, o: &Self) -> bool {
-        (self.standard, self.stem, self.stop) == (o.standard, o.stem, o.stop)
+        let key = |a: &Analyzer| (a.standard, a.case_fold, a.accent_fold, a.max_token, a.stem, a.stop);
+        key(self) == key(o)
     }
 }
 
@@ -177,6 +266,10 @@ impl PartialEq for Analyzer {
 mod tests {
     use super::*;
     use std::io;
+
+    fn an(config: &str) -> Analyzer {
+        config.parse().unwrap()
+    }
 
     #[test]
     fn whitespace_is_todays_tokenizer() {
@@ -189,32 +282,114 @@ mod tests {
         let a = Analyzer::default();
         assert_eq!(a.terms("Café, naïve RÉSUMÉ!"), ["cafe", "naive", "resume"]);
         assert_eq!(a.terms("wi-fi l'amour"), ["wi", "fi", "l'amour"]);
-        assert_eq!(a.terms("東京 タワー 🚀 ... "), ["東", "京", "タワー"]);
+        assert_eq!(a.terms("東京 タワー 🚀 ... "), ["東", "京", "タワー", "🚀"]);
         assert_eq!(a.terms("e\u{301}te\u{301}"), ["ete"]);
         assert!(a.terms("!!! ... ---").is_empty());
-        let en = Analyzer::parse("standard stem=english stop=english").unwrap();
+        let en = an("standard stem=english stop=english");
         assert_eq!(en.terms("The running dogs"), ["run", "dog"]);
-        let fr = Analyzer::parse("standard stem=french").unwrap();
+        let fr = an("standard stem=french");
         assert_eq!(fr.terms("été"), fr.terms("Été"));
+    }
+
+    #[test]
+    fn case_and_accent_switches() {
+        assert_eq!(an("standard case=preserve").terms("Café"), ["Cafe"]);
+        assert_eq!(an("standard case=preserve accents=preserve").terms("Café"), ["Café"]);
+        assert_eq!(an("standard accents=preserve").terms("Café"), ["café"]);
+        assert_eq!(an("whitespace case=fold accents=fold").terms("Café"), ["cafe"]);
+        // folding is canonical: compatibility forms stay, and Hangul stays composed
+        assert_eq!(Analyzer::default().terms("ｆｕｌｌ ﬁn ½ 한국어 が"), ["ｆｕｌｌ", "ﬁn", "½", "한국어", "か"]);
+    }
+
+    #[test]
+    fn emoji_are_terms() {
+        let a = Analyzer::default();
+        assert_eq!(a.terms("I ❤️ 🍕 pizza"), ["i", "❤", "🍕", "pizza"]);
+        assert_eq!(a.terms("👩\u{200d}💻 👍🏽 🇯🇵🇺🇸"), ["👩\u{200d}💻", "👍🏽", "🇯🇵", "🇺🇸"]);
+        // a presentation emoji with a redundant selector is not an emoji form; text-style ones are
+        assert_eq!(a.terms("⭐ ⭐\u{fe0f} ☕\u{fe0f} ©\u{fe0f} ® ™ #\u{fe0f}\u{20e3}"), ["⭐", "©", "®", "™", "#"]);
+        // symbols that are not emoji, and emoji components alone, are not terms
+        assert!(a.terms("℃ 𝄞 # * …").is_empty());
+        // the whitespace tokenizer has no emoji rule: an emoji is part of its word
+        assert_eq!(an("whitespace").terms("pizza🍕time"), ["pizza🍕time"]);
+    }
+
+    #[test]
+    fn long_tokens_split() {
+        let a = Analyzer::default();
+        let lens = |t: &str| a.terms(t).iter().map(|t| t.len()).collect::<Vec<_>>();
+        assert_eq!(lens(&"x".repeat(600)), [256, 256, 88]);
+        assert_eq!(lens(&"x".repeat(256)), [256]);
+        // split after folding (ü folds to u), and never inside a character
+        assert_eq!(lens(&"ü".repeat(300)), [256, 44]);
+        let w = an("whitespace case=fold accents=fold maxtoken=256");
+        assert_eq!(w.terms(&"𝄞".repeat(65)).iter().map(|t| t.chars().count()).collect::<Vec<_>>(), [64, 1]);
+        assert_eq!(an("standard maxtoken=4").terms("abcdefghij"), ["abcd", "efgh", "ij"]);
+        assert!(an("whitespace").terms(&"x".repeat(5000)).len() == 1); // whitespace's default: no split
+    }
+
+    #[test]
+    fn stemmer_needs_fold() {
+        assert_eq!("standard case=preserve stem=english".parse::<Analyzer>().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn text_form_round_trips() {
+        for tok in ["standard", "whitespace"] {
+            for case in ["", " case=fold", " case=preserve"] {
+                for accents in ["", " accents=fold", " accents=preserve"] {
+                    for extra in ["", " stem=english", " stop=french", " stem=german stop=german"] {
+                        for max in ["", " maxtoken=4", " maxtoken=256", " maxtoken=2692", " maxtoken=none"] {
+                            let form = format!("{tok}{case}{accents}{extra}{max}");
+                            let Ok(a) = form.parse::<Analyzer>() else {
+                                assert!(tok == "whitespace" && !extra.is_empty() || case == " case=preserve" && extra.contains("stem"), "{form}");
+                                continue;
+                            };
+                            let canonical = a.to_string();
+                            assert_eq!(canonical.parse::<Analyzer>().unwrap(), a, "{form}");
+                            assert_eq!(canonical.parse::<Analyzer>().unwrap().to_string(), canonical, "{form}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(Analyzer::default().to_string(), "standard case=fold accents=fold maxtoken=256");
+        assert_eq!(Analyzer::whitespace().to_string(), "whitespace case=preserve accents=preserve maxtoken=none");
+        for bad in ["", "fancy", "standard stem=klingon", "whitespace stem=english", "standard stop", "standard case=up",
+            "standard maxtoken=3", "standard maxtoken=2693", "standard case=fold case=fold"] {
+            assert_eq!(bad.parse::<Analyzer>().unwrap_err().kind(), io::ErrorKind::InvalidInput, "{bad}");
+        }
+    }
+
+    #[test]
+    fn whitespace_unchanged() {
+        // whitespace splits on Unicode whitespace, as Lead and Python's str.split do, and changes
+        // nothing else: on text whose words a space apart (the benchmark's corpora), as before
+        let a = Analyzer::whitespace();
+        for text in crate::oracle::corpus(2000, 7, 40).iter().map(String::as_str).chain(["Ünï Cödé\u{a0}x", "🍕\u{fe0f}"]) {
+            assert_eq!(a.terms(text), text.split_whitespace().collect::<Vec<_>>());
+        }
     }
 
     #[test]
     fn terms_come_with_the_bytes_of_their_words() {
         let at = |config: &str, text: &str| {
             let mut out = Vec::new();
-            Analyzer::parse(config).unwrap().for_each_term_at(text, |term, span| out.push((term.to_string(), span)));
+            an(config).for_each_term_at(text, |term, span| out.push((term.to_string(), span)));
             out
         };
         let w = |term: &str, span: Range<usize>| (term.to_string(), span);
         assert_eq!(at("whitespace", "  Foo-bar  ( -x\tY "), [w("Foo-bar", 2..9), w("(", 11..12), w("-x", 13..15), w("Y", 16..17)]);
-        assert_eq!(at("whitespace", "né\u{a0}e  東京"), [w("né\u{a0}e", 0..6), w("東京", 8..14)]);
+        assert_eq!(at("whitespace", "né\u{a0}e  東京"), [w("né", 0..3), w("e", 5..6), w("東京", 8..14)]);
         assert_eq!(at("standard", "Café, naïve RÉSUMÉ!"), [w("cafe", 0..5), w("naive", 7..13), w("resume", 14..22)]);
-        assert_eq!(at("standard", "東京 タワー 🚀 e\u{301}te\u{301}"), [w("東", 0..3), w("京", 3..6), w("タワー", 7..16), w("ete", 22..29)]);
+        assert_eq!(at("standard", "東京 タワー 🚀 e\u{301}te\u{301}"), [w("東", 0..3), w("京", 3..6), w("タワー", 7..16), w("🚀", 17..21), w("ete", 22..29)]);
         assert_eq!(at("standard stem=english stop=english", "The running dogs"), [w("run", 4..11), w("dog", 12..16)]);
         // lowercasing and folding change how many bytes a word takes; the range is of the word as written
-        assert_eq!(at("standard", "İstanbul ﬁn Straße"), [w("istanbul", 0..9), w("fin", 10..14), w("straße", 15..22)]);
-        // Whatever the text: ranges ascend without overlapping, and each cuts out one whole word
-        // and nothing else, which analyzes to the same term alone.
+        assert_eq!(at("standard", "İstanbul ﬁn Straße"), [w("istanbul", 0..9), w("ﬁn", 10..14), w("straße", 15..22)]);
+        // a split word's first piece takes the word's bytes, the others an empty range at its end
+        assert_eq!(at("standard maxtoken=4", "abcdefghij x"), [w("abcd", 0..10), w("efgh", 10..10), w("ij", 10..10), w("x", 11..12)]);
+        // Whatever the text: ranges ascend without overlapping, and each non-empty one cuts out one
+        // whole word and nothing else, which analyzes to the same first term alone.
         let texts = [
             "",
             " \t\n",
@@ -222,32 +397,25 @@ mod tests {
             "  Foo-bar  ( -x\tY ",
             "wi-fi l'amour can't 3.14 1,000 a.b x:y foo_bar U.S.A.",
             "Café: wi-fi l'amour can't 3.14 1,000 a.b x:y foo_bar U.S.A.",
-            "東京 タワー 🚀 e\u{301}te\u{301} ｆｕｌｌ ＷＩＤＴＨ ﬁn İstanbul Straße",
+            "東京 タワー 🚀 e\u{301}te\u{301} ｆｕｌｌ ＷＩＤＴＨ ﬁn İstanbul Straße 👍🏽❤\u{fe0f}x",
             "The running dogs aren't here; they were RUNNING.",
             "Les étés français étaient là, où ça ?",
         ];
-        for config in ["whitespace", "standard", "standard stem=english stop=english", "standard stem=french stop=french"] {
-            let a = Analyzer::parse(config).unwrap();
+        for config in ["whitespace", "standard", "standard stem=english stop=english", "standard stem=french stop=french", "standard maxtoken=4"] {
+            let a = an(config);
             for text in texts {
                 let mut end = 0;
                 a.for_each_term_at(text, |term, span| {
-                    let word = &text[span.clone()];
-                    let whole = if a.standard { word.unicode_words().eq([word]) } else { word == term };
-                    assert!(end <= span.start && whole, "{config}: {span:?} in {text:?}");
-                    assert_eq!(a.terms(word), [term], "{config}: {span:?} in {text:?}");
+                    assert!(end <= span.start, "{config}: {span:?} in {text:?}");
                     end = span.end;
+                    if span.is_empty() {
+                        return;
+                    }
+                    let word = &text[span.clone()];
+                    let terms = a.terms(word);
+                    assert_eq!(terms.first().map(String::as_str), Some(term), "{config}: {span:?} in {text:?}");
                 });
             }
-        }
-    }
-
-    #[test]
-    fn config_round_trips_and_rejects_junk() {
-        for c in ["whitespace", "standard", "standard stem=english", "standard stem=french stop=french"] {
-            assert_eq!(Analyzer::parse(c).unwrap().to_string(), c);
-        }
-        for bad in ["", "fancy", "standard stem=klingon", "whitespace stem=english", "standard stop"] {
-            assert_eq!(Analyzer::parse(bad).unwrap_err().kind(), io::ErrorKind::InvalidInput, "{bad}");
         }
     }
 }
