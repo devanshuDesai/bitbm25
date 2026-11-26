@@ -71,12 +71,15 @@ fn fresh_meta(index: &PgRelation) -> crate::page::meta::Meta {
 }
 
 #[pg_guard]
-unsafe extern "C-unwind" fn ambuild(_heap: pg_sys::Relation, index: pg_sys::Relation, _info: *mut pg_sys::IndexInfo) -> *mut pg_sys::IndexBuildResult {
+unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relation, info: *mut pg_sys::IndexInfo) -> *mut pg_sys::IndexBuildResult {
     // SAFETY: the index being built, open for us; the result is palloc0'd for the caller.
     unsafe {
         let index = PgRelation::from_pg(index);
         crate::page::meta::init_meta(&index, &fresh_meta(&index));
-        PgBox::<pg_sys::IndexBuildResult>::alloc0().into_pg()
+        let (heap_tuples, rows) = crate::build::build(heap, &index, info);
+        let mut result = PgBox::<pg_sys::IndexBuildResult>::alloc0();
+        (result.heap_tuples, result.index_tuples) = (heap_tuples, rows as f64);
+        result.into_pg()
     }
 }
 

@@ -8,6 +8,10 @@
 use pgrx::prelude::*;
 
 mod am;
+mod build;
+mod errors;
+#[cfg(any(test, feature = "pg_test"))]
+mod build_tests;
 mod ids;
 mod inject;
 mod options;
@@ -15,6 +19,7 @@ mod page;
 #[cfg(any(test, feature = "pg_test"))]
 mod options_tests;
 mod sql;
+mod verify;
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 mod testing;
 

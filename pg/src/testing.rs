@@ -3,12 +3,66 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use pgrx::prelude::*;
+use pgrx::PgRelation;
 
 /// How often, in this backend, the planner hook saw a relation with a bitbm25 index.
 static PLANNED: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn planned() {
     PLANNED.fetch_add(1, Relaxed);
+}
+
+fn open_named(name: &str) -> PgRelation {
+    unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+}
+
+/// The index's manifest.
+pub(crate) fn manifest_of(index: &str) -> crate::page::manifest::Manifest {
+    let rel = open_named(index);
+    crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel))
+}
+
+/// The index's segments and exclusions, read straight from its pages.
+pub(crate) fn parts_of(index: &str) -> Vec<::bitbm25::Part> {
+    let rel = open_named(index);
+    let m = crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel));
+    m.segments
+        .iter()
+        .map(|e| {
+            let bytes = crate::page::chain::read_chain(&rel, &e.chain, crate::page::stamp::Kind::Segment).unwrap_or_else(|e| panic!("{e:?}"));
+            let seg = ::bitbm25::Segment::from_bytes(std::sync::Arc::new(bytes)).unwrap();
+            let ex = e.exclusion.map(|c| {
+                let b = crate::page::chain::read_chain(&rel, &c, crate::page::stamp::Kind::Exclusion).unwrap_or_else(|e| panic!("{e:?}"));
+                seg.exclusion_from_bytes(b.as_ref()).unwrap()
+            });
+            ::bitbm25::Part::new(seg, ex)
+        })
+        .collect()
+}
+
+/// A ctid as `(block,offset)` text.
+pub(crate) fn ctid_text(id: u64) -> String {
+    format!("({},{})", id >> 16, id & 0xFFFF)
+}
+
+/// A Search over the index's pages answers `q` as brute-force BM25 over the table's rows does
+/// (statistics over the rows the index holds: here, every non-NULL row of the table).
+pub(crate) fn assert_matches_oracle(table: &str, column: &str, index: &str, q: &::bitbm25::Query, k: usize) {
+    let o = crate::options::from_relation(&open_named(index));
+    let rows: Vec<(u64, String)> = Spi::connect(|c| {
+        c.select(&format!("SELECT (ctid::text::point)[0]::bigint, (ctid::text::point)[1]::bigint, {column} FROM {table} WHERE {column} IS NOT NULL"), None, &[])
+            .unwrap()
+            .map(|r| {
+                let (b, off): (i64, i64) = (r.get(1).unwrap().unwrap(), r.get(2).unwrap().unwrap());
+                ((b as u64) << 16 | off as u64, r.get::<String>(3).unwrap().unwrap())
+            })
+            .collect()
+    });
+    let refs: Vec<(u64, &str, bool)> = rows.iter().map(|(id, t)| (*id, t.as_str(), false)).collect();
+    let want = ::bitbm25::oracle::score(&refs, q, o.params, &o.analyzer);
+    let s = ::bitbm25::Search::new(parts_of(index), q.clone()).unwrap();
+    ::bitbm25::oracle::check_ranking(&s.top_k(k).unwrap(), &want, k).unwrap_or_else(|e| panic!("{q:?}: {e}"));
+    assert_eq!(s.count(&mut ::bitbm25::AllVisible).unwrap(), want.len() as u64, "count {q:?}");
 }
 
 #[pg_schema]
@@ -80,6 +134,20 @@ mod bitbm25 {
     fn test_is_free(index: pg_sys::Oid, block: i64) -> bool {
         let rel = open(index);
         crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel)).free.contains(&(block as u32))
+    }
+
+    /// Flips a byte of block `block`'s data, WAL-logged (to test `verify`).
+    #[pg_extern]
+    fn test_corrupt(index: pg_sys::Oid, block: i64) {
+        let rel = open(index);
+        let b = crate::page::Buf::read(rel.as_ptr(), block as u32, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+        unsafe {
+            crate::page::critical(|| {
+                *b.page().add(crate::page::DATA_START + 100) ^= 0xFF;
+                pg_sys::MarkBufferDirty(b.buf);
+                pg_sys::log_newpage_buffer(b.buf, true);
+            })
+        }
     }
 
     /// Runs the injection point `bitbm25-test-pause`, for the isolation smoke test.

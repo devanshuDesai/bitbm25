@@ -23,6 +23,13 @@ extension_sql!(
 mod bitbm25 {
     use pgrx::prelude::*;
 
+    /// Checks every chain of the index: stamps, the engine's checksums of each segment, the CRC
+    /// of each segment's and exclusion's bytes. Raises `data_corrupted` naming the first bad chain.
+    #[pg_extern(volatile, parallel_unsafe)]
+    fn verify(index: pg_sys::Oid) {
+        crate::verify::verify(index)
+    }
+
     /// The row's exact BM25 score for the `==>` on its table; only valid in a bitbm25 scan.
     #[pg_extern(stable, parallel_unsafe)]
     fn score(_tid: pg_sys::ItemPointerData) -> f32 {
