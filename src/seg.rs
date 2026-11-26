@@ -363,6 +363,7 @@ pub(crate) struct Postings<'a> {
 
 impl<'a> Postings<'a> {
     /// How the rows and the frequencies are stored, for reports.
+    #[cfg_attr(not(feature = "lab"), allow(dead_code))]
     pub(crate) fn forms(&self) -> (&'static str, &'static str) {
         let rows = match self.rows {
             Rows::Inline(_) => "inline",

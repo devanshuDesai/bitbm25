@@ -23,13 +23,26 @@ unicode-normalization = "0.1"
 unicode-segmentation = "1.13"
 
 [features]
+oracle = [] # the brute-force reference (`bitbm25::oracle`), for hosts' tests
+lab = [] # kernel experiments and composition reports (`bitbm25::lab`)
 python = ["dep:pyo3"]
 prof = [] # keeps hot functions out of line so a sampling profiler can tell them apart, and times ranked scans (lab phases)
 
+[dev-dependencies]
+bitbm25 = { path = ".", features = ["oracle"] } # the conformance suite (tests/) uses the oracle
+
+[profile.dev]
+panic = "unwind" # hosts (Postgres) catch panics from host closures at the boundary
+
 [profile.release]
+panic = "unwind"
 lto = true
 codegen-units = 1
 debug = 1 # line tables, for profilers
 
 [profile.test]
 opt-level = 2 # the brute-force reference is slow unoptimised
+
+[[example]]
+name = "lab"
+required-features = ["lab"]

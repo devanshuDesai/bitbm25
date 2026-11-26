@@ -33,7 +33,10 @@ mod bits;
 mod collection;
 mod highlight;
 #[doc(hidden)]
+#[cfg(feature = "lab")]
 pub mod lab;
+#[cfg(any(test, feature = "oracle"))]
+pub mod oracle;
 mod query;
 mod scan;
 mod seg;
@@ -948,69 +951,13 @@ mod py {
 #[cfg(test)]
 mod tests {
     use super::*;
+    pub(crate) use crate::oracle::{brute_rows, corpus, edits, random_query, wild};
     use std::collections::HashSet;
-
-    /// Deterministic Zipf-ish corpus: small vocabulary so terms are dense, enough rows for many blocks.
-    pub(crate) fn corpus(n: usize, seed: u64, max_len: u64) -> Vec<String> {
-        let mut s = seed;
-        let mut next = move || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            s
-        };
-        (0..n)
-            .map(|_| {
-                let len = 3 + next() % max_len;
-                (0..len)
-                    .map(|_| {
-                        let r = (next() % 10_000) as f64 / 10_000.0;
-                        format!("t{}", (r * r * r * 300.0) as u32) // skew toward low ids
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .collect()
-    }
 
     /// Exhaustive reference: (row, score) for every matching row, row = position.
     fn brute(docs: &[String], q: &Query) -> Vec<(u64, f64)> {
         let rows: Vec<(u64, &str, bool)> = docs.iter().enumerate().map(|(i, d)| (i as u64, d.as_str(), true)).collect();
         brute_rows(&rows, q, Params::default(), &Analyzer::whitespace())
-    }
-
-    /// Exhaustive reference over (id, doc, live) rows: statistics count every row, results only live
-    /// ones. A row matches by `Query::matches`; it scores the positive terms it contains.
-    pub(crate) fn brute_rows(rows: &[(u64, &str, bool)], q: &Query, p: Params, analyzer: &Analyzer) -> Vec<(u64, f64)> {
-        let positive = q.positive_terms();
-        let owned: Vec<Vec<String>> = rows.iter().map(|r| analyzer.terms(r.1)).collect();
-        let toks = &owned;
-        let toks: Vec<Vec<&str>> = toks.iter().map(|t| t.iter().map(String::as_str).collect()).collect();
-        let n = rows.len() as f64;
-        let avgdl = toks.iter().map(|t| t.len() as f64).sum::<f64>() / n;
-        let mut dfs: HashMap<&str, f64> = HashMap::new();
-        for d in &toks {
-            for t in d.iter().collect::<HashSet<_>>() {
-                *dfs.entry(*t).or_default() += 1.0;
-            }
-        }
-        let df = |t: &str| dfs.get(t).copied().unwrap_or(0.0);
-        let mut out = Vec::new();
-        for ((r, d), terms) in rows.iter().zip(&toks).zip(&owned) {
-            if !r.2 || !q.matches(terms) {
-                continue;
-            }
-            let score: f64 = positive
-                .iter()
-                .map(|t| {
-                    let tf = d.iter().filter(|x| *x == t).count() as f64;
-                    let idf = (1.0 + (n - df(t) + 0.5) / (df(t) + 0.5)).ln();
-                    idf * tf * (p.k1 + 1.0) / (tf + p.k1 * (1.0 - p.b + p.b * d.len() as f64 / avgdl))
-                })
-                .sum();
-            out.push((r.0, score));
-        }
-        out
     }
 
     /// Corpora covering short rows (exact length codes), long rows (geometric codes) and tf >= 255.
@@ -1122,16 +1069,9 @@ mod tests {
         assert_eq!(seen, want_ids, "matches {q:?}");
         let got = top_k(segs, q, 10).unwrap();
         assert_eq!(top_k_exhaustive(segs, q, 10).unwrap(), got, "pruning changed {q:?}");
-        assert_eq!(got.len(), want.len().min(10), "len {q:?}");
-        let mut sorted: Vec<f64> = want.iter().map(|w| w.1).collect();
-        sorted.sort_by(|a, b| b.total_cmp(a));
-        if let Some(&kth) = sorted.get(got.len().wrapping_sub(1)) {
-            for (row, score) in &got {
-                let s = want.iter().find(|w| w.0 == *row).unwrap().1;
-                assert!(s >= kth * (1.0 - 1e-5), "{q:?}: row {row} scores {s} < kth {kth}");
-                assert!((*score as f64 - s).abs() <= s * 1e-5, "{q:?}: row {row} {score} vs {s}");
-            }
-        }
+        let mut want = want.to_vec();
+        want.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        crate::oracle::check_ranking(&got, &want, 10).unwrap_or_else(|e| panic!("{q:?}: {e}"));
     }
 
     /// `bytes` copied `shift` bytes into an 8-aligned buffer, so its address is aligned or not.
@@ -1235,42 +1175,6 @@ mod tests {
         }
     }
 
-    /// A random query over t0..t300 (skewed toward common terms, like `corpus`) that passes
-    /// `Query::check`: NOTs only inside ANDs, which always keep a positive child.
-    pub(crate) fn random_query(seed: u64, depth: u32) -> Query {
-        fn gen(s: &mut u64, depth: u32) -> Query {
-            let mut next = || {
-                *s ^= *s << 13;
-                *s ^= *s >> 7;
-                *s ^= *s << 17;
-                *s
-            };
-            let r = next();
-            let mut term = || {
-                let x = (next() % 1000) as f64 / 1000.0;
-                format!("t{}", (x * x * x * 300.0) as u32)
-            };
-            if depth == 0 || r % 3 == 0 {
-                // a term, or now and then a phrase of two or three (common ones do occur in a row)
-                return match r % 4 {
-                    0 => Query::Phrase((0..2 + r / 4 % 2).map(|_| term()).collect()),
-                    _ => Query::Term(term()),
-                };
-            }
-            let (n, negate, or) = (1 + next() % 3, next() % 2 == 0, r % 2 == 0);
-            let mut kids: Vec<Query> = (0..n).map(|_| gen(s, depth - 1)).collect();
-            if or {
-                return Query::Or(kids);
-            }
-            if negate {
-                kids.push(Query::Not(Box::new(gen(s, depth - 1))));
-            }
-            Query::And(kids)
-        }
-        let mut s = seed.wrapping_mul(0x9E3779B97F4A7C15) | 1;
-        gen(&mut s, depth)
-    }
-
     /// Whether the row holding `id` is set in `excl`, a segment's excluded-rows bitset (empty: none).
     fn left_out(seg: &Index, excl: &[u64], id: u64) -> bool {
         let row = seg.row_of(id).expect("the segment holds this id");
@@ -1321,33 +1225,6 @@ mod tests {
             check_query(&views, &q, &want);
         }
         assert!(trees > 100 && matched > 100, "the generator exercises nested queries that match: {trees} {matched}");
-    }
-
-    /// Edit distance by the textbook table. With `swaps`, exchanging two neighbours that are not
-    /// edited again is one edit.
-    pub(crate) fn edits(a: &[char], b: &[char], swaps: bool) -> usize {
-        let mut d = vec![vec![0; b.len() + 1]; a.len() + 1];
-        for i in 0..=a.len() {
-            for j in 0..=b.len() {
-                d[i][j] = if i == 0 || j == 0 {
-                    i + j
-                } else {
-                    let swapped = swaps && i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1];
-                    let step = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + (a[i - 1] != b[j - 1]) as usize);
-                    if swapped { step.min(d[i - 2][j - 2] + 1) } else { step }
-                };
-            }
-        }
-        d[a.len()][b.len()]
-    }
-
-    /// Whether the wildcard `pattern` matches `text`, by trying every way it could.
-    pub(crate) fn wild(pattern: &[char], text: &[char]) -> bool {
-        match pattern.split_first() {
-            None => text.is_empty(),
-            Some(('*', rest)) => (0..=text.len()).any(|n| wild(rest, &text[n..])),
-            Some((c, rest)) => text.split_first().is_some_and(|(t, text)| (*c == '?' || c == t) && wild(rest, text)),
-        }
     }
 
     /// `q` with each pattern replaced by the OR of the words of `vocab` it matches, every word
