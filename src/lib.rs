@@ -31,6 +31,7 @@ use std::sync::Arc;
 mod analyzer;
 mod bits;
 mod collection;
+mod exclusion;
 mod highlight;
 #[doc(hidden)]
 #[cfg(feature = "lab")]
@@ -43,6 +44,7 @@ mod scan;
 mod seg;
 pub use analyzer::{Analyzer, ANALYSIS_VERSION};
 pub use collection::Collection;
+pub use exclusion::Exclusion;
 pub use highlight::{highlight, snippet};
 pub use query::{Matcher, Query};
 pub use seg::{BuildOptions, Builder, Index, Order, Segment, SegmentInfo};

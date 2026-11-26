@@ -18,7 +18,7 @@
 use std::io::{BufRead, BufReader};
 use std::time::Instant;
 
-use bitbm25::{Analyzer, Builder, Index, Order, Params, Query};
+use bitbm25::{Analyzer, Builder, Index, Order, Query};
 
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();

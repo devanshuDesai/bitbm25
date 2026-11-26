@@ -218,3 +218,125 @@ mod segments {
         assert_eq!(e.kind(), io::ErrorKind::Interrupted);
     }
 }
+
+mod exclusions {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    /// A segment of `n` rows with scattered ids, and its ids.
+    fn scattered(tuning: &str, n: usize) -> (Segment, Vec<u64>) {
+        let ids: Vec<u64> = (0..n as u64).map(|i| i.wrapping_mul(0x9E3779B97F4A7C15) >> 3).collect();
+        (segment(tuning, &oracle::corpus(n, 5, 30), |i| ids[i]), ids)
+    }
+
+    fn dead_set(ids: &[u64], seed: u64) -> HashSet<u64> {
+        ids.iter().copied().filter(|id| (id ^ seed).wrapping_mul(0x2545F4914F6CDD1D) >> 62 == 0).collect()
+    }
+
+    #[test]
+    fn live_is_added_minus_excluded() {
+        for tuning in TUNINGS {
+            let (seg, ids) = scattered(tuning, 3000);
+            let dead = dead_set(&ids, 1);
+            let ex = seg.exclude(None, |id| dead.contains(&id)).unwrap();
+            assert_eq!(ex.excluded(), dead.len() as u64);
+            let live: HashSet<u64> = seg.live_ids(Some(&ex)).collect();
+            let want: HashSet<u64> = ids.iter().copied().filter(|id| !dead.contains(id)).collect();
+            assert_eq!(live, want, "{tuning}");
+            assert_eq!(seg.live_ids(None).count(), ids.len());
+        }
+    }
+
+    #[test]
+    fn idempotent_and_cumulative() {
+        let (seg, ids) = scattered("", 2000);
+        let (d1, d2) = (dead_set(&ids, 1), dead_set(&ids, 2));
+        let e1 = seg.exclude(None, |id| d1.contains(&id)).unwrap();
+        let again = seg.exclude(Some(&e1), |id| d1.contains(&id)).unwrap();
+        let bytes = |e: &bitbm25::Exclusion| {
+            let mut b = Vec::new();
+            e.write_to(&mut b).unwrap();
+            b
+        };
+        assert_eq!((again.excluded(), bytes(&again)), (e1.excluded(), bytes(&e1)));
+        let both = seg.exclude(Some(&e1), |id| d2.contains(&id)).unwrap();
+        assert_eq!(both.excluded() as usize, d1.union(&d2).count());
+    }
+
+    #[test]
+    fn dead_called_once_per_live_row() {
+        for tuning in TUNINGS {
+            let (seg, ids) = scattered(tuning, 1500);
+            let d1 = dead_set(&ids, 3);
+            let e1 = seg.exclude(None, |id| d1.contains(&id)).unwrap();
+            let mut calls: HashMap<u64, u32> = HashMap::new();
+            seg.exclude(Some(&e1), |id| {
+                *calls.entry(id).or_default() += 1;
+                false
+            })
+            .unwrap();
+            assert!(calls.values().all(|&c| c == 1));
+            let called: HashSet<u64> = calls.keys().copied().collect();
+            let live: HashSet<u64> = ids.iter().copied().filter(|id| !d1.contains(id)).collect();
+            assert_eq!(called, live, "{tuning}");
+        }
+    }
+
+    #[test]
+    fn bytes_round_trip() {
+        let (seg, ids) = scattered("", 1000);
+        let dead = dead_set(&ids, 4);
+        let ex = seg.exclude(None, |id| dead.contains(&id)).unwrap();
+        let mut b = Vec::new();
+        ex.write_to(&mut b).unwrap();
+        let back = seg.exclusion_from_bytes(&b).unwrap();
+        assert_eq!(back.excluded(), ex.excluded());
+        assert_eq!(seg.live_ids(Some(&back)).collect::<HashSet<_>>(), seg.live_ids(Some(&ex)).collect::<HashSet<_>>());
+        // the same segment written out and opened again accepts it
+        let mut seg_bytes = Vec::new();
+        let mut bld = builder("", true);
+        oracle::corpus(1000, 5, 30).iter().enumerate().for_each(|(i, d)| bld.add(ids[i], d).unwrap());
+        bld.write_to(&mut seg_bytes).unwrap();
+        let reopened = reopen(&seg_bytes).unwrap();
+        assert_eq!(reopened.exclusion_from_bytes(&b).unwrap().excluded(), ex.excluded());
+        // damaged bytes are refused
+        for cut in [0, 4, b.len() / 2, b.len() - 1] {
+            assert_eq!(seg.exclusion_from_bytes(&b[..cut]).err().unwrap().kind(), io::ErrorKind::InvalidData, "cut {cut}");
+        }
+        let mut flipped = b.clone();
+        flipped[b.len() / 2] ^= 1;
+        assert_eq!(seg.exclusion_from_bytes(&flipped).err().unwrap().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn other_segment_refused() {
+        let (a, ids) = scattered("", 500);
+        let (b, _) = scattered("order=added", 500);
+        let ex = a.exclude(None, |id| id == ids[0]).unwrap();
+        let mut bytes = Vec::new();
+        ex.write_to(&mut bytes).unwrap();
+        let e = b.exclusion_from_bytes(&bytes).err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("another segment"), "{e}");
+        assert_eq!(b.exclude(Some(&ex), |_| false).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn panicking_dead_unwinds() {
+        let (seg, ids) = scattered("", 800);
+        let mut n = 0;
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            seg.exclude(None, |_| {
+                n += 1;
+                if n == 10 {
+                    panic!("host error");
+                }
+                false
+            })
+        }));
+        assert!(r.is_err());
+        let ex = seg.exclude(None, |id| id == ids[3]).unwrap();
+        assert_eq!(ex.excluded(), 1);
+        assert_eq!(seg.live_ids(Some(&ex)).count(), ids.len() - 1);
+    }
+}

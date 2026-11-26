@@ -1049,6 +1049,7 @@ pub struct Index {
     pub(crate) stats: Stats,
     crcs: Option<[u32; SECTIONS]>, // of each section, when opened from a file
     by_id: std::sync::OnceLock<Vec<u32>>, // rows sorted by id, built when a host first asks for a row
+    header_crc: std::sync::OnceLock<u32>,  // the checksum of its file header: what names it (`identity`)
 }
 
 /// An immutable segment: a set of rows, each the host's id and the terms of its text. Opened from
@@ -1424,6 +1425,29 @@ impl Index {
         (Postings { df, rows, tfs, bounds, top: m.top, segs, positions }, [start - after_rows, after_rows - after_tfs, after_tfs - w.len()])
     }
 
+    /// The checksum of the segment's file header, which covers its parameters and every section's
+    /// checksum: what an exclusion names its segment by. A segment built in memory gets the one its
+    /// file would have (computed once), so it and the file it is written to agree.
+    pub(crate) fn identity(&self) -> u32 {
+        *self.header_crc.get_or_init(|| {
+            /// Keeps the first `DATA_AT` bytes written, counts the rest.
+            struct Head(Vec<u8>);
+            impl Write for Head {
+                fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                    let room = DATA_AT.saturating_sub(self.0.len()).min(b.len());
+                    self.0.extend_from_slice(&b[..room]);
+                    Ok(b.len())
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut head = Head(Vec::with_capacity(DATA_AT));
+            self.write_to(&mut head).expect("writing to memory can't fail");
+            u32::from_le_bytes(head.0[HEADER_CRC_AT..HEADER_CRC_AT + 4].try_into().unwrap())
+        })
+    }
+
     /// How many bytes `write_to` writes: the header, then each section padded to 8 bytes.
     pub(crate) fn file_bytes(&self) -> u64 {
         DATA_AT as u64 + self.sections().iter().map(|s| (s.len() as u64).next_multiple_of(8)).sum::<u64>()
@@ -1513,7 +1537,9 @@ impl Index {
             stats: Stats::new(rows as usize, total_len, params),
             crcs: Some(crcs),
             by_id: Default::default(),
+            header_crc: Default::default(),
         };
+        let _ = idx.header_crc.set(u32_at(HEADER_CRC_AT));
         let consistent = idx.dl.len() as u64 == rows
             && idx.ids.len() == idx.dl.len()
             && idx.blen.len() == idx.dl.len().div_ceil(64)
@@ -1768,6 +1794,7 @@ impl Assembler {
             order: self.order,
             crcs: None,
             by_id: Default::default(),
+            header_crc: Default::default(),
         }
     }
 
@@ -1921,7 +1948,7 @@ impl Builder {
     /// Adds `text` as a row with the host's `id`. Fails, changing nothing, past a segment's limits:
     /// 2^32 - 1 rows, terms in a row, or distinct terms.
     pub fn add(&mut self, id: u64, text: &str) -> io::Result<()> {
-        if self.dl.len() % 1024 == 0 {
+        if self.dl.len().is_multiple_of(1024) {
             self.interrupted()?;
         }
         if self.dl.len() >= NONE as usize {
