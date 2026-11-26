@@ -1049,7 +1049,6 @@ pub struct Index {
     pub(crate) stats: Stats,
     crcs: Option<[u32; SECTIONS]>, // of each section, when opened from a file
     header_crc: std::sync::OnceLock<u32>,  // the checksum of its file header: what names it (`identity`)
-    block_ids: std::sync::OnceLock<Vec<(u64, u64)>>, // per block, its rows' least and greatest id
     buf: Option<Buf>,                                // the bytes it was opened from, if any
 }
 
@@ -1449,20 +1448,6 @@ impl Index {
         })
     }
 
-    /// The least and greatest id of block `b`'s rows: the range a count asks a host about. Built
-    /// on first use, 16 bytes per block.
-    pub(crate) fn block_ids(&self, b: u32) -> (u64, u64) {
-        let all = self.block_ids.get_or_init(|| {
-            (0..self.blocks() as usize)
-                .map(|b| {
-                    let rows = b * 64..(b * 64 + 64).min(self.rows());
-                    rows.fold((u64::MAX, 0), |(lo, hi), r| (lo.min(self.id(r)), hi.max(self.id(r))))
-                })
-                .collect()
-        });
-        all[b as usize]
-    }
-
     /// Bytes of its lexicon: what a merge's output lexicon grows with.
     pub(crate) fn lexicon_bytes(&self) -> usize {
         self.lex.len() + self.lex_heads.len() * 4
@@ -1558,7 +1543,6 @@ impl Index {
             stats: Stats::new(rows as usize, total_len, params),
             crcs: Some(crcs),
             header_crc: Default::default(),
-            block_ids: Default::default(),
             buf: None,
         };
         let _ = idx.header_crc.set(u32_at(HEADER_CRC_AT));
@@ -1945,7 +1929,6 @@ impl Assembler {
             order: self.order,
             crcs: None,
             header_crc: Default::default(),
-            block_ids: Default::default(),
             buf: None,
         }
     }

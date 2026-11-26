@@ -314,19 +314,19 @@ impl Search {
         self.stop.as_ref().is_some_and(|f| f())
     }
 
-    fn check(&self) -> io::Result<()> {
-        match self.interrupted() {
-            true => Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted")),
-            false => Ok(()),
-        }
+    /// The host's interrupt for one call, latched: once it has said true, the call stops and fails,
+    /// even if the host's flag goes back to false (an edge-triggered flag), so nothing partial is
+    /// ever returned as if whole.
+    fn latch(&self) -> Latch<'_> {
+        Latch { s: self, hit: std::cell::Cell::new(false) }
     }
 
     /// The best `k` matches as (id, score): score descending, ties to the lower id.
     pub fn top_k(&self, k: usize) -> io::Result<Vec<(u64, f32)>> {
-        self.check()?;
-        let stop = || self.interrupted();
-        let hits = search(&views(&self.parts), &self.q, k, true, &stop)?;
-        self.check().map(|_| hits)
+        let latch = self.latch();
+        latch.check()?;
+        let hits = search(&views(&self.parts), &self.q, k, true, &|| latch.stopped())?;
+        latch.after().map(|_| hits)
     }
 
     /// Every match, best first, for as long as the caller reads (a host that drops rows after the
@@ -340,34 +340,40 @@ impl Search {
     /// to `count_visible`; every other one is passed to `count_visible` exactly once, ids ascending
     /// within each call. How rows are grouped into ranges is the engine's business.
     pub fn count(&self, vis: &mut impl Visibility) -> io::Result<u64> {
-        self.check()?;
-        let stop = || self.interrupted();
+        let latch = self.latch();
+        latch.check()?;
+        let stop = || latch.stopped();
         let views = views(&self.parts);
         if vis.sees_everything() {
             let n = count_with(&views, &self.q, &stop)?;
-            return self.check().map(|_| n);
+            return latch.after().map(|_| n);
         }
-        // Each block's rows as one range (of all its rows' ids, so wider than its matches).
-        let (mut sure, mut ranges, mut rest): (u64, Vec<(u64, u64)>, Vec<u64>) = (0, Vec::new(), Vec::new());
+        // First pass: each block with matches is asked about once, over the ids of its matching
+        // rows; the rows of blocks said true are counted.
+        let ids_of = |idx: &Index, b: u32, mut m: u64, out: &mut Vec<u64>| {
+            while m != 0 {
+                out.push(idx.id((b << seg::SHIFT | m.trailing_zeros()) as usize));
+                m &= m - 1;
+            }
+        };
+        let (mut sure, mut ranges, mut answers, mut ids) = (0u64, Vec::new(), Vec::new(), Vec::new());
         visit(
             &views,
             &self.q,
             &mut Sink::Blocks(&mut |idx, b, rows| {
-                let (lo, hi) = idx.block_ids(b);
-                if vis.all_visible(lo..=hi) {
-                    sure += rows.count_ones() as u64;
+                ids.clear();
+                ids_of(idx, b, rows, &mut ids);
+                let (lo, hi) = ids.iter().fold((u64::MAX, 0), |(lo, hi), &id| (lo.min(id), hi.max(id)));
+                let yes = vis.all_visible(lo..=hi);
+                if yes {
+                    sure += ids.len() as u64;
                     ranges.push((lo, hi));
-                } else {
-                    let mut m = rows;
-                    while m != 0 {
-                        rest.push(idx.id((b << seg::SHIFT | m.trailing_zeros()) as usize));
-                        m &= m - 1;
-                    }
                 }
+                answers.push(yes);
             }),
             &stop,
         )?;
-        self.check()?;
+        latch.after()?;
         // A row of a block said false to may lie in another block's range said true to: it is
         // counted from that answer, not passed on.
         ranges.sort_unstable();
@@ -378,14 +384,49 @@ impl Search {
                 _ => merged.push((lo, hi)),
             }
         }
-        let covered = |id: u64| merged.partition_point(|r| r.1 < id) < merged.len() && merged[merged.partition_point(|r| r.1 < id)].0 <= id;
-        let before = rest.len();
-        rest.retain(|&id| !covered(id));
-        sure += (before - rest.len()) as u64;
-        rest.sort_unstable();
-        for chunk in rest.chunks(1 << 16) {
-            self.check()?;
-            sure += vis.count_visible(chunk)?;
+        let covered = |id: u64| merged.get(merged.partition_point(|r| r.1 < id)).is_some_and(|r| r.0 <= id);
+        // Second pass, over the same blocks in the same order: the other rows go to the host a
+        // bounded chunk at a time, ids ascending within each.
+        const CHUNK: usize = 1 << 16;
+        let (mut at, mut rest, mut failed) = (0, Vec::with_capacity(CHUNK), None);
+        let bad = std::cell::Cell::new(false); // `failed` is set: the scan can stop
+        let mut flush = |rest: &mut Vec<u64>, sure: &mut u64| -> io::Result<()> {
+            rest.sort_unstable();
+            *sure += vis.count_visible(rest)?;
+            rest.clear();
+            Ok(())
+        };
+        visit(
+            &views,
+            &self.q,
+            &mut Sink::Blocks(&mut |idx, b, rows| {
+                let asked_yes = answers[at];
+                at += 1;
+                if asked_yes || failed.is_some() {
+                    return;
+                }
+                ids.clear();
+                ids_of(idx, b, rows, &mut ids);
+                for &id in &ids {
+                    if covered(id) {
+                        sure += 1;
+                    } else {
+                        rest.push(id);
+                    }
+                }
+                if rest.len() >= CHUNK - 64 && !latch.stopped() {
+                    failed = flush(&mut rest, &mut sure).err();
+                    bad.set(failed.is_some());
+                }
+            }),
+            &|| bad.get() || stop(),
+        )?;
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        latch.after()?;
+        if !rest.is_empty() {
+            flush(&mut rest, &mut sure)?;
         }
         Ok(sure)
     }
@@ -393,9 +434,10 @@ impl Search {
     /// Calls `f` with every matching, unexcluded row's id, in no promised order, until it returns
     /// `Break`.
     pub fn for_each(&self, mut f: impl FnMut(u64) -> ControlFlow<()>) -> io::Result<()> {
-        self.check()?;
+        let latch = self.latch();
+        latch.check()?;
         let done = std::cell::Cell::new(false);
-        let stop = || done.get() || self.interrupted();
+        let stop = || done.get() || latch.stopped();
         visit(
             &views(&self.parts),
             &self.q,
@@ -406,15 +448,42 @@ impl Search {
             }),
             &stop,
         )?;
-        match done.get() {
-            true => Ok(()),
-            false => self.check(),
-        }
+        latch.after()
     }
 
     #[cfg(any(feature = "oracle", feature = "python"))]
     pub(crate) fn exhaustive(&self, k: usize) -> io::Result<Vec<(u64, f32)>> {
         search(&views(&self.parts), &self.q, k, false, NEVER)
+    }
+}
+
+/// One call's interrupt, latched (`Search::latch`).
+struct Latch<'a> {
+    s: &'a Search,
+    hit: std::cell::Cell<bool>,
+}
+
+impl Latch<'_> {
+    /// Asks the host's closure, unless it has already said true during this call.
+    fn stopped(&self) -> bool {
+        self.hit.get() || {
+            let now = self.s.interrupted();
+            self.hit.set(now);
+            now
+        }
+    }
+
+    /// `Interrupted` if the host's closure says true now.
+    fn check(&self) -> io::Result<()> {
+        match self.stopped() {
+            true => Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted")),
+            false => Ok(()),
+        }
+    }
+
+    /// `Interrupted` if the closure has said true at any point of this call, or does now.
+    fn after(&self) -> io::Result<()> {
+        self.check()
     }
 }
 
@@ -855,7 +924,8 @@ impl Merge {
     }
 
     /// The heap budget. `write_to` fails with `OutOfMemory`, writing nothing, if it is below
-    /// `memory_needed()`.
+    /// `memory_needed()`, and with `InvalidInput` if no `scratch` directory is set (without one,
+    /// postings and positions are held in memory, and no budget could hold).
     pub fn memory(mut self, bytes: usize) -> Merge {
         self.memory = Some(bytes);
         self
@@ -877,6 +947,9 @@ impl Merge {
     /// Writes the merged segment to `out`, front to back, and says what it wrote.
     pub fn write_to(self, out: &mut impl Write) -> io::Result<SegmentInfo> {
         let views = views(&self.parts);
+        if self.memory.is_some() && self.scratch.is_none() {
+            return Err(bad_input("a merge's memory budget holds only with a scratch directory: set Merge::scratch too"));
+        }
         if let Some(budget) = self.memory {
             let need = merge_needs(&views, self.threads);
             if budget < need {
@@ -1094,7 +1167,16 @@ fn merged(segs: &[SegView], file: Option<(&Path, &Path)>, threads: usize, stop: 
                 Err(p) => panicked = Some(p),
             }
             while let Some(e) = ready.get_mut(at).and_then(Option::take).filter(|_| done.is_ok()) {
-                done = if stop() { Err(interrupted()) } else { asm.append(&e) }; // the host's check stays on this thread
+                // the host's check stays on this thread; if it panics, the workers are told to stop
+                // first (below), and the panic is raised once they have
+                done = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(stop)) {
+                    Ok(true) => Err(interrupted()),
+                    Ok(false) => asm.append(&e),
+                    Err(p) => {
+                        panicked = Some(p);
+                        Err(interrupted())
+                    }
+                };
                 at += 1;
                 appended.0.lock().expect("no one panics holding it").0 = at;
                 appended.1.notify_all();

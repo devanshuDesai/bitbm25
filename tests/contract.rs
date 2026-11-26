@@ -1134,3 +1134,93 @@ mod errors {
         assert_eq!(reopen(b"not a segment, padded to 8..").err().unwrap().kind(), io::ErrorKind::InvalidData);
     }
 }
+
+mod review_fixes {
+    use super::*;
+    use std::collections::HashSet;
+    use std::ops::RangeInclusive;
+
+    /// A closure that says true on its `n`th call only: an edge-triggered host flag.
+    fn once(n: usize) -> impl Fn() -> bool + Send + Sync + 'static {
+        let calls = AtomicUsize::new(0);
+        move || calls.fetch_add(1, Ordering::Relaxed) + 1 == n
+    }
+
+    #[test]
+    fn interrupt_that_fires_once_is_never_partial() {
+        let docs = oracle::corpus(30000, 131, 40);
+        let c = Corpus::new("", &docs, 3, |i| i as u64, |_| false);
+        let q = Query::Or(vec![Query::Term("t0".into()), Query::Term("t1".into()), Query::Term("t5".into())]);
+        let full = (c.search(&q).top_k(10).unwrap(), c.search(&q).count(&mut AllVisible).unwrap());
+        for n in 1..8 {
+            match c.search(&q).interrupt(once(n)).top_k(10) {
+                Ok(got) => assert_eq!(got, full.0, "top_k, fired on call {n}"),
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::Interrupted),
+            }
+            match c.search(&q).interrupt(once(n)).count(&mut AllVisible) {
+                Ok(got) => assert_eq!(got, full.1, "count, fired on call {n}"),
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::Interrupted),
+            }
+            let mut seen = 0u64;
+            match c.search(&q).interrupt(once(n)).for_each(|_| {
+                seen += 1;
+                std::ops::ControlFlow::Continue(())
+            }) {
+                Ok(()) => assert_eq!(seen, full.1, "for_each, fired on call {n}"),
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::Interrupted),
+            }
+        }
+    }
+
+    #[test]
+    fn threaded_merge_with_panicking_interrupt_unwinds() {
+        let c = Corpus::new("", &oracle::corpus(20000, 137, 40), 3, |i| i as u64, |_| false);
+        let parts = c.parts.clone();
+        let (send, recv) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let scratch = Scratch::new("panicky");
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Merge::new(parts).unwrap().threads(4).scratch(&scratch.0).interrupt(|| panic!("host error in interrupt")).write_to(&mut Vec::new())
+            }));
+            let _ = send.send((r.is_err(), scratch.is_empty()));
+        });
+        let (panicked, empty) = recv.recv_timeout(std::time::Duration::from_secs(60)).expect("the merge hung");
+        assert!(panicked && empty);
+    }
+
+    #[test]
+    fn memory_budget_needs_scratch() {
+        let c = Corpus::new("", &oracle::corpus(500, 139, 20), 2, |i| i as u64, |_| false);
+        let e = Merge::new(c.parts.clone()).unwrap().memory(usize::MAX).write_to(&mut Vec::new()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!(Merge::new(c.parts.clone()).unwrap().write_to(&mut Vec::new()).is_ok(), "no budget, no scratch: fine");
+    }
+
+    /// Records each range it is asked about; says false to every one.
+    struct Asks(Vec<RangeInclusive<u64>>);
+    impl Visibility for Asks {
+        fn all_visible(&mut self, r: RangeInclusive<u64>) -> bool {
+            self.0.push(r);
+            false
+        }
+        fn count_visible(&mut self, ids: &[u64]) -> io::Result<u64> {
+            Ok(ids.len() as u64)
+        }
+    }
+
+    #[test]
+    fn count_ranges_end_at_matching_rows() {
+        let docs = oracle::corpus(20000, 149, 60);
+        for tuning in TUNINGS {
+            let c = Corpus::new(tuning, &docs, 2, |i| ((i as u64 / 100) << 16) | (i as u64 % 100), |_| false);
+            let q = Query::And(vec![Query::Term("t3".into()), Query::Term("t7".into())]);
+            let matching: HashSet<u64> = c.oracle(&q).into_iter().map(|w| w.0).collect();
+            let mut asks = Asks(Vec::new());
+            assert_eq!(c.search(&q).count(&mut asks).unwrap(), matching.len() as u64);
+            assert!(!asks.0.is_empty());
+            for r in &asks.0 {
+                assert!(matching.contains(r.start()) && matching.contains(r.end()), "{tuning}: {r:?} ends at a row that doesn't match");
+            }
+        }
+    }
+}
