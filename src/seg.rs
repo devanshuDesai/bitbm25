@@ -1242,7 +1242,8 @@ const DATA_AT: usize = (HEADER_CRC_AT + 4).next_multiple_of(8);
 impl Index {
     /// Builds an in-memory index with default params and the `whitespace` analyzer; id = position in
     /// `docs`. Panics past the limits `Builder::add` reports as errors.
-    pub fn build<S: AsRef<str>>(docs: &[S]) -> Self {
+    #[cfg(test)]
+    pub(crate) fn build<S: AsRef<str>>(docs: &[S]) -> Self {
         let mut b = Builder::raw(Params::default(), Analyzer::whitespace()).expect("default params are valid");
         for (id, d) in docs.iter().enumerate() {
             b.add(id as u64, d.as_ref()).expect("within a segment's limits");
@@ -1463,12 +1464,18 @@ impl Index {
         all[b as usize]
     }
 
+    /// Bytes of its lexicon: what a merge's output lexicon grows with.
+    pub(crate) fn lexicon_bytes(&self) -> usize {
+        self.lex.len() + self.lex_heads.len() * 4
+    }
+
     /// How many bytes `write_to` writes: the header, then each section padded to 8 bytes.
     pub(crate) fn file_bytes(&self) -> u64 {
         DATA_AT as u64 + self.sections().iter().map(|s| (s.len() as u64).next_multiple_of(8)).sum::<u64>()
     }
 
     /// Size of the index's arrays, which is also its file size less a few hundred bytes of header.
+    #[cfg_attr(not(any(test, feature = "lab", feature = "python")), allow(dead_code))]
     pub fn size_bytes(&self) -> usize {
         self.sections().iter().map(|s| s.len()).sum()
     }
@@ -1660,6 +1667,15 @@ enum Part<'a> {
     File(&'a Path, u64, u32),
 }
 
+impl Part<'_> {
+    fn len(&self) -> u64 {
+        match self {
+            Part::Bytes(s) => s.len() as u64,
+            Part::File(_, len, _) => *len,
+        }
+    }
+}
+
 /// Writes a segment file: the header, then each part, 8-byte aligned.
 fn write_segment(w: &mut impl Write, params: Params, flags: u32, rows: u64, total_len: u64, terms: u64, parts: [Part; SECTIONS]) -> io::Result<()> {
     let mut h = Vec::with_capacity(DATA_AT);
@@ -1818,6 +1834,13 @@ impl Assembler {
     /// Writes the segment to `path` (atomically, as `Index::save` does) without holding its
     /// postings or positions in memory, if the assembler was spilled.
     pub(crate) fn finish_file(self, path: &Path) -> io::Result<()> {
+        replace_file(path, |w| self.write_out(w).map(drop))
+    }
+
+    /// Writes the segment in its file format to `w`, front to back, and says what it wrote. Spilled
+    /// postings and positions are copied from their files, so they are never all in memory.
+    pub(crate) fn write_out(self, w: &mut impl Write) -> io::Result<SegmentInfo> {
+        let positions = self.pos.is_some();
         let blen = self.block_lengths();
         let total_len = self.dl.iter().map(|&d| d as u64).sum();
         let (dl, ids) = (Column::new(self.dl.iter().map(|&d| d as u64), 2), Column::new(self.ids.iter().copied(), 4));
@@ -1837,19 +1860,25 @@ impl Assembler {
                 (None, mem) => Part::Bytes(as_bytes(mem)),
             }
         }
-        replace_file(path, |w| {
-            let parts = [
-                Part::Bytes(as_bytes(&self.lex.heads)),
-                Part::Bytes(&self.lex.bytes),
-                part(&post),
-                Part::Bytes(dl.bytes()),
-                Part::Bytes(ids.bytes()),
-                Part::Bytes(&blen),
-                part(&pos),
-            ];
-            write_segment(w, self.params, flags, self.dl.len() as u64, total_len, self.lex.n as u64, parts)
-        })?;
-        Ok(()) // the spill files go with their directory
+        let parts = [
+            Part::Bytes(as_bytes(&self.lex.heads)),
+            Part::Bytes(&self.lex.bytes),
+            part(&post),
+            Part::Bytes(dl.bytes()),
+            Part::Bytes(ids.bytes()),
+            Part::Bytes(&blen),
+            part(&pos),
+        ];
+        let bytes = DATA_AT as u64 + parts.iter().map(|p| p.len().next_multiple_of(8)).sum::<u64>();
+        write_segment(w, self.params, flags, self.dl.len() as u64, total_len, self.lex.n as u64, parts)?;
+        Ok(SegmentInfo {
+            rows: self.dl.len() as u64,
+            format_version: VERSION,
+            params: self.params,
+            positions,
+            bytes,
+            tuning: tuning_text(self.order),
+        }) // the spill files go with their directory
     }
 }
 

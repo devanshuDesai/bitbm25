@@ -5,7 +5,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
-use bitbm25::{oracle, Analyzer, BuildOptions, Builder};
+use bitbm25::{oracle, Analyzer, BuildOptions, Builder, Merge, Part};
 
 struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -69,4 +69,31 @@ fn clone_is_cheap() {
     let grew = LIVE.load(Relaxed) - before;
     assert!(grew <= 100 * 8 + 64, "100 clones allocated {grew} bytes"); // the Vec of them, nothing per clone
     drop(copies);
+}
+
+#[test]
+fn merge_heap_within_budget() {
+    let _one = SERIAL.lock().unwrap();
+    let parts: Vec<Part> = (0..3)
+        .map(|p| {
+            let mut b = builder();
+            for (i, d) in oracle::corpus(15000, 7 + p, 50).iter().enumerate() {
+                b.add(p * 100_000 + i as u64, d).unwrap();
+            }
+            Part::new(b.finish().unwrap(), None)
+        })
+        .collect();
+    let dir = std::env::temp_dir().join(format!("bitbm25-memory-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let need = Merge::new(parts.clone()).unwrap().memory_needed();
+    for budget in [need, need * 4] {
+        let m = Merge::new(parts.clone()).unwrap().memory(budget).scratch(&dir);
+        let mut out = std::io::sink();
+        let base = LIVE.load(Relaxed);
+        PEAK.store(base, Relaxed);
+        m.write_to(&mut out).unwrap();
+        let peak = PEAK.load(Relaxed) - base;
+        assert!(peak <= budget.max(need), "peak {peak} over budget {budget} (needed {need})");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

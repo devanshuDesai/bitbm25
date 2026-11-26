@@ -5,7 +5,7 @@ use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use bitbm25::{oracle, AllVisible, Analyzer, BuildOptions, Builder, Exclusion, Params, Part, Query, Search, Segment, Visibility};
+use bitbm25::{merge_plan, oracle, AllVisible, Analyzer, BuildOptions, Builder, Exclusion, Merge, Params, Part, Query, Search, Segment, SegmentStats, Visibility};
 
 /// Every build knob the engine has, and the default: the suite runs once with each.
 const TUNINGS: [&str; 3] = ["", "order=length", "order=added"];
@@ -727,5 +727,212 @@ mod types {
         both::<bitbm25::Matcher>();
         both::<Part>();
         send::<bitbm25::Cursor>();
+    }
+}
+
+/// A fresh, empty directory for one test's scratch files, removed afterwards.
+struct Scratch(std::path::PathBuf);
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        let p = std::env::temp_dir().join(format!("bitbm25-contract-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Scratch(p)
+    }
+    fn is_empty(&self) -> bool {
+        std::fs::read_dir(&self.0).unwrap().next().is_none()
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A writer that fails with `StorageFull` once `left` bytes are written.
+struct Full {
+    left: usize,
+    got: usize,
+}
+impl io::Write for Full {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        if self.left == 0 {
+            return Err(io::Error::new(io::ErrorKind::StorageFull, "disk full"));
+        }
+        let n = b.len().min(self.left);
+        self.left -= n;
+        self.got += n;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn merged(parts: Vec<Part>, scratch: &Scratch) -> Segment {
+    let mut out = Vec::new();
+    let info = Merge::new(parts).unwrap().scratch(&scratch.0).write_to(&mut out).unwrap();
+    assert_eq!(info.bytes, out.len() as u64);
+    let seg = reopen(&out).unwrap();
+    seg.verify().unwrap();
+    seg
+}
+
+mod merges {
+    use super::*;
+
+    #[test]
+    fn equals_oracle_over_live_rows() {
+        let docs = oracle::corpus(6000, 73, 40);
+        for tuning in TUNINGS {
+            let c = Corpus::new(tuning, &docs, 3, |i| i as u64 * 5, some);
+            let scratch = Scratch::new(&format!("oracle{}", tuning.len()));
+            let seg = merged(c.parts.clone(), &scratch);
+            assert!(scratch.is_empty());
+            let live: Vec<(u64, String, bool)> = c.rows.iter().filter(|r| !r.2).cloned().collect();
+            assert_eq!(seg.info().rows, live.len() as u64);
+            let after = Corpus { parts: vec![Part::new(seg.clone(), None)], rows: live };
+            for seed in 1000..1050 {
+                let q = oracle::random_query(seed, 3);
+                oracle::check_ranking(&after.search(&q).top_k(50).unwrap(), &after.oracle(&q), 50).unwrap_or_else(|e| panic!("{tuning} {q:?}: {e}"));
+            }
+            let mut ids: Vec<u64> = seg.live_ids(None).collect();
+            ids.sort_unstable();
+            let mut want: Vec<u64> = after.rows.iter().map(|r| r.0).collect();
+            want.sort_unstable();
+            assert_eq!(ids, want, "ids kept");
+        }
+    }
+
+    #[test]
+    fn keeps_tuning() {
+        let docs = oracle::corpus(500, 79, 20);
+        let old = segment("order=added", &docs[..250], |i| i as u64);
+        let new = segment("order=length", &docs[250..], |i| 1000 + i as u64);
+        let scratch = Scratch::new("tuning");
+        assert_eq!(merged(vec![Part::new(old, None), Part::new(new, None)], &scratch).info().tuning, "order=added");
+    }
+
+    #[test]
+    fn refuses_mixed() {
+        let a = segment("", &oracle::corpus(10, 1, 5), |i| i as u64);
+        let mut o = BuildOptions::default();
+        o.params = Params { k1: 2.0, b: 0.5 };
+        let mut b = Builder::new(o).unwrap();
+        b.add(99, "t1").unwrap();
+        let b = b.finish().unwrap();
+        assert_eq!(Merge::new(vec![Part::new(a.clone(), None), Part::new(b, None)]).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+        let mut nopos = builder("", false);
+        nopos.add(98, "t1").unwrap();
+        let nopos = nopos.finish().unwrap();
+        assert_eq!(Merge::new(vec![Part::new(a, None), Part::new(nopos, None)]).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn out_of_memory_first() {
+        let c = Corpus::new("", &oracle::corpus(3000, 83, 40), 2, |i| i as u64, |_| false);
+        let scratch = Scratch::new("oom");
+        let m = Merge::new(c.parts.clone()).unwrap();
+        let need = m.memory_needed();
+        assert!(need > 0);
+        let mut w = Full { left: usize::MAX, got: 0 };
+        let e = m.memory(need - 1).scratch(&scratch.0).write_to(&mut w).unwrap_err();
+        assert_eq!((e.kind(), w.got), (io::ErrorKind::OutOfMemory, 0));
+        assert!(scratch.is_empty());
+    }
+
+    #[test]
+    fn scratch_left_empty() {
+        let c = Corpus::new("", &oracle::corpus(3000, 89, 40), 3, |i| i as u64, some);
+        let scratch = Scratch::new("empty");
+        merged(c.parts.clone(), &scratch);
+        assert!(scratch.is_empty());
+        for left in [0, 1, 4095, 100_000] {
+            let e = Merge::new(c.parts.clone()).unwrap().scratch(&scratch.0).write_to(&mut Full { left, got: 0 }).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::StorageFull, "{left}");
+            assert!(scratch.is_empty(), "{left}");
+        }
+    }
+
+    #[test]
+    fn interrupted() {
+        let c = Corpus::new("", &oracle::corpus(4000, 97, 40), 2, |i| i as u64, |_| false);
+        let scratch = Scratch::new("interrupt");
+        let e = Merge::new(c.parts.clone()).unwrap().scratch(&scratch.0).interrupt(|| true).write_to(&mut Vec::new()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+        assert!(scratch.is_empty());
+    }
+
+    /// Appends segments of `sizes`, applying the plan after each; checks the bounds after every step.
+    fn simulate(sizes: impl IntoIterator<Item = u64>) {
+        let mut segs: Vec<(u64, u32)> = Vec::new(); // (rows, most rewrites any of its rows has had)
+        let mut total = 0u64;
+        for size in sizes {
+            segs.push((size, 0));
+            total += size;
+            let stats: Vec<SegmentStats> = segs.iter().map(|&(rows, _)| SegmentStats::new(rows, 0, rows * 100)).collect();
+            let groups = merge_plan(&stats, 0.2);
+            let mut seen = std::collections::HashSet::new();
+            for g in &groups {
+                assert!(!g.is_empty() && g.windows(2).all(|w| w[1] == w[0] + 1), "contiguous: {groups:?}");
+                assert!(g.iter().all(|&i| seen.insert(i)), "disjoint: {groups:?}");
+            }
+            for g in groups.iter().rev() {
+                let rows = g.iter().map(|&i| segs[i].0).sum();
+                let rewrites = g.iter().map(|&i| segs[i].1).max().unwrap() + 1;
+                segs.splice(g[0]..=g[g.len() - 1], [(rows, rewrites)]);
+            }
+            let bound = 2.0 * (total.max(2) as f64).log2() + 2.0;
+            assert!(segs.len() as f64 <= bound, "{} segments for {total} rows", segs.len());
+            let most = segs.iter().map(|s| s.1).max().unwrap();
+            assert!(most as f64 <= bound, "a row rewritten {most} times for {total} rows");
+        }
+    }
+
+    #[test]
+    fn plan_bounds() {
+        simulate((1..=1000).rev());
+        simulate(std::iter::repeat_n(1, 10_000));
+        simulate(1..=1000);
+        let mut x = 7u64;
+        simulate((0..500).map(|_| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            1 + (x >> 33) % 10_000
+        }));
+        simulate((0..1000).map(|i| if i % 2 == 0 { 1000 } else { 1 }));
+    }
+
+    #[test]
+    fn plan_rewrites_excluded() {
+        let stats = |excluded| [SegmentStats::new(100_000, 0, 1), SegmentStats::new(1000, excluded, 1)];
+        assert!(merge_plan(&stats(250), 0.2).contains(&vec![1]));
+        assert!(!merge_plan(&stats(150), 0.2).contains(&vec![1]));
+    }
+}
+
+mod empty {
+    use super::*;
+
+    #[test]
+    fn everything_on_nothing() {
+        let none = builder("", true).finish().unwrap();
+        let docs = oracle::corpus(300, 101, 20);
+        let full = segment("", &docs, |i| i as u64);
+        let gone = full.exclude(None, |_| true).unwrap();
+        let q = Query::Or(vec![Query::Term("t0".into()), Query::Term("t1".into())]);
+        for parts in [vec![Part::new(none.clone(), None)], vec![Part::new(full.clone(), Some(gone.clone()))], vec![]] {
+            let s = Search::new(parts.clone(), q.clone()).unwrap();
+            assert!(s.top_k(10).unwrap().is_empty());
+            assert_eq!(s.count(&mut AllVisible).unwrap(), 0);
+            assert_eq!(s.clone().cursor().count(), 0);
+            s.for_each(|_| panic!("nothing")).unwrap();
+            let scratch = Scratch::new(&format!("nothing{}", parts.len()));
+            let out = merged(parts, &scratch);
+            assert_eq!(out.info().rows, 0);
+        }
+        let stats = [SegmentStats::new(0, 0, 0), SegmentStats::new(300, 300, 10)];
+        let plan = merge_plan(&stats, 0.2);
+        assert!(plan.iter().flatten().count() <= 2);
+        assert!(merge_plan(&[], 0.2).is_empty());
     }
 }

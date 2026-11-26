@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::seg::SHIFT;
-use crate::{invalid, merge_to, replace_file, Analyzer, Builder, Index, Params, Query, SegView};
+use crate::{merge_plan, SegmentStats, invalid, merge_to, replace_file, Analyzer, Builder, Index, Params, Query, SegView};
 
 const MANIFEST_HEADER: &str = "bitbm25-collection 1";
 
@@ -161,17 +161,18 @@ impl Collection {
 
         // ponytail: merges run inside commit, blocking adds (not queries); a background merger if that hurts.
         segs.retain(|s| s.live() > 0);
-        for i in 0..segs.len() {
-            if segs[i].deleted * 5 > segs[i].idx.rows() {
-                segs[i] = self.merged(&mut w.next_file, &segs[i..=i])?;
+        // `merge_plan` keeps O(log rows) segments and rewrites each row O(log rows) times; segments
+        // past a fifth deleted are rewritten. Applied until it has nothing more to do.
+        loop {
+            let stats: Vec<SegmentStats> = segs.iter().map(|s| SegmentStats::new(s.idx.rows() as u64, s.deleted as u64, 0)).collect();
+            let groups = merge_plan(&stats, 0.2);
+            if groups.is_empty() {
+                break;
             }
-        }
-        // Merge the newest adjacent pair whose older segment is no larger than the newer, until
-        // live sizes strictly decrease: at most log2(rows) segments, and each merge at least doubles
-        // a row's segment, so a row is rewritten at most log2(rows) times.
-        while let Some(i) = (1..segs.len()).rev().find(|&i| segs[i - 1].live() <= segs[i].live()) {
-            let m = self.merged(&mut w.next_file, &segs[i - 1..=i])?;
-            segs.splice(i - 1..=i, [m]);
+            for g in groups.iter().rev() {
+                let m = self.merged(&mut w.next_file, &segs[g[0]..=g[g.len() - 1]])?;
+                segs.splice(g[0]..=g[g.len() - 1], [m]);
+            }
         }
 
         for s in segs.iter_mut().filter(|s| s.deleted > 0 && s.del_file.is_none()) {

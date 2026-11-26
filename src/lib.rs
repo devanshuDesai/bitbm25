@@ -23,7 +23,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::fs::File;
-use std::io::{self, BufWriter};
+use std::io::{self, BufWriter, Write};
 use std::ops::{ControlFlow, Deref, RangeInclusive};
 use std::path::Path;
 use std::sync::Arc;
@@ -711,17 +711,162 @@ fn prepare<'q, 'a>(segs: &'a [SegView<'a>], q: &'q Query) -> io::Result<Option<(
 /// The live rows of `segs` as one new segment, ids kept, in the first segment's row order (by
 /// length, or segment by segment). The segments must share params, and either all keep positions
 /// or none do.
-pub fn merge(segs: &[SegView]) -> io::Result<Index> {
-    Ok(merged(segs, None)?.finish())
+#[cfg(test)]
+pub(crate) fn merge(segs: &[SegView]) -> io::Result<Index> {
+    Ok(merged(segs, None, NEVER)?.finish())
 }
 
 /// `merge` written straight to a file at `path`, holding one term at a time in memory rather than
 /// the whole result. `scratch` is a directory for its temporary files.
-pub fn merge_to(segs: &[SegView], scratch: &Path, path: &Path) -> io::Result<()> {
-    merged(segs, Some(scratch))?.finish_file(path)
+pub(crate) fn merge_to(segs: &[SegView], scratch: &Path, path: &Path) -> io::Result<()> {
+    merged(segs, Some(scratch), NEVER)?.finish_file(path)
 }
 
-fn merged(segs: &[SegView], spill: Option<&Path>) -> io::Result<seg::Assembler> {
+/// What `merge_plan` needs to know about a segment.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentStats {
+    pub rows: u64,
+    pub excluded: u64,
+    pub bytes: u64,
+}
+
+impl SegmentStats {
+    pub fn new(rows: u64, excluded: u64, bytes: u64) -> SegmentStats {
+        SegmentStats { rows, excluded, bytes }
+    }
+}
+
+/// Which segments to merge, given segments oldest first: disjoint groups of consecutive segments,
+/// each to become one segment (in order, replacing the group where it stood). A group of one
+/// rewrites a segment whose excluded share is past `rewrite_excluded_fraction`, dropping those rows.
+///
+/// Applied after every appended segment, it keeps O(log rows) segments and rewrites each row
+/// O(log rows) times: it merges the longest run of newest segments whose oldest holds no more live
+/// rows than all the newer ones together, so afterwards every segment holds more live rows than
+/// all newer ones, and each rewrite after a row's first at least doubles the segment it is in.
+pub fn merge_plan(segs: &[SegmentStats], rewrite_excluded_fraction: f64) -> Vec<Vec<usize>> {
+    let live: Vec<u64> = segs.iter().map(|s| s.rows.saturating_sub(s.excluded)).collect();
+    let mut newer = vec![0u64; segs.len() + 1]; // newer[i]: live rows of segments after i
+    for i in (0..segs.len()).rev() {
+        newer[i] = newer[i + 1] + if i + 1 < segs.len() { live[i + 1] } else { 0 };
+    }
+    let tail = (0..segs.len().saturating_sub(1)).find(|&i| live[i] <= newer[i]);
+    let mut groups: Vec<Vec<usize>> = segs
+        .iter()
+        .enumerate()
+        .take(tail.unwrap_or(segs.len()))
+        .filter(|(_, s)| s.excluded > 0 && s.excluded as f64 > rewrite_excluded_fraction * s.rows as f64)
+        .map(|(i, _)| vec![i])
+        .collect();
+    groups.extend(tail.map(|i| (i..segs.len()).collect()));
+    groups
+}
+
+/// One segment from several: their unexcluded rows, ids kept. Its heap use stays within
+/// `max(memory, memory_needed())` bytes when it has a scratch directory for postings and
+/// positions; mapped inputs and scratch files don't count.
+pub struct Merge {
+    parts: Vec<Part>,
+    memory: Option<usize>,
+    scratch: Option<std::path::PathBuf>,
+    stop: Option<Box<dyn Fn() -> bool + Send>>,
+}
+
+impl Merge {
+    /// Checks the parts: they must share k1/b and agree on positions (`InvalidInput`), and each
+    /// exclusion must be its segment's. The output keeps the first part's tuning: pass parts
+    /// oldest first.
+    pub fn new(parts: Vec<Part>) -> io::Result<Merge> {
+        if let Some(p) = parts.iter().find(|p| p.exclusion.as_ref().is_some_and(|e| !e.belongs_to(p.segment.index()))) {
+            return Err(bad_input(format!("a part's exclusion belongs to another segment than its own ({} rows)", p.segment.index().rows())));
+        }
+        if let Some(first) = parts.first().map(|p| p.segment.index()) {
+            if parts.iter().any(|p| p.segment.index().params() != first.params()) {
+                return Err(bad_input("segments built with different k1/b can't be merged"));
+            }
+            if parts.iter().any(|p| p.segment.index().has_positions() != first.has_positions()) {
+                return Err(bad_input("segments with and without positions can't be merged: phrases would stop working"));
+            }
+        }
+        Ok(Merge { parts, memory: None, scratch: None, stop: None })
+    }
+
+    /// The fewest heap bytes the merge needs: about 80 per input row, the output's lexicon, and
+    /// what the largest term's live postings and positions take while it is merged; never the
+    /// parts' total size. That holds with a scratch directory (`scratch`), where postings and
+    /// positions go while the segment is assembled; without one they are held in memory too.
+    /// Reads the parts' postings to find their largest term.
+    pub fn memory_needed(&self) -> usize {
+        merge_needs(&views(&self.parts))
+    }
+
+    /// The heap budget. `write_to` fails with `OutOfMemory`, writing nothing, if it is below
+    /// `memory_needed()`.
+    pub fn memory(mut self, bytes: usize) -> Merge {
+        self.memory = Some(bytes);
+        self
+    }
+
+    /// Where the merge may put temporary files: it creates them under names of its own and removes
+    /// them before returning.
+    pub fn scratch(mut self, dir: &Path) -> Merge {
+        self.scratch = Some(dir.to_path_buf());
+        self
+    }
+
+    /// Calls `f` between terms; the merge fails with `Interrupted` as soon as it returns true.
+    pub fn interrupt(mut self, f: impl Fn() -> bool + Send + 'static) -> Merge {
+        self.stop = Some(Box::new(f));
+        self
+    }
+
+    /// Writes the merged segment to `out`, front to back, and says what it wrote.
+    pub fn write_to(self, out: &mut impl Write) -> io::Result<SegmentInfo> {
+        let views = views(&self.parts);
+        if let Some(budget) = self.memory {
+            let need = merge_needs(&views);
+            if budget < need {
+                return Err(io::Error::new(io::ErrorKind::OutOfMemory, format!("this merge needs {need} bytes of memory, {budget} given")));
+            }
+        }
+        let stop = self.stop.unwrap_or_else(|| Box::new(|| false));
+        merged(&views, self.scratch.as_deref(), &*stop)?.write_out(out)
+    }
+}
+
+/// `Merge::memory_needed` for these inputs.
+fn merge_needs(segs: &[SegView]) -> usize {
+    const PER_ROW: usize = 80; // the row maps, ids, lengths and their columns, with growth slack
+    const PER_POSTING: usize = 64; // (row, tf, at) and row and tf arrays while a term is merged, encoded, slack
+    const PER_POSITION: usize = 32; // its copy, its sorted copy, encoded, slack
+    const FIXED: usize = 8 << 20; // spill buffers and the like
+    let rows: usize = segs.iter().map(|s| s.0.rows()).sum();
+    let lexicon: usize = segs.iter().map(|s| s.0.lexicon_bytes()).sum::<usize>() * 3;
+    // the largest term's postings and positions, over every input
+    let mut iters: Vec<seg::TermIter> = segs.iter().map(|s| s.0.terms()).collect();
+    let mut heads: Vec<Option<seg::Meta>> = iters.iter_mut().map(|it| it.next()).collect();
+    let (mut name, mut largest) = (Vec::new(), 0usize);
+    loop {
+        let smallest = (0..segs.len()).filter(|&s| heads[s].is_some()).min_by(|&a, &b| iters[a].term().cmp(iters[b].term()));
+        let Some(first) = smallest else { break };
+        name.clear();
+        name.extend_from_slice(iters[first].term());
+        let (mut postings, mut positions) = (0usize, 0usize);
+        for s in 0..segs.len() {
+            let Some(meta) = heads[s].filter(|_| iters[s].term() == &name[..]) else { continue };
+            postings += meta.df as usize;
+            if segs[s].0.has_positions() {
+                segs[s].0.postings(&meta).for_each(segs[s].0.blocks(), |_, tf, _| positions += tf as usize);
+            }
+            heads[s] = iters[s].next();
+        }
+        largest = largest.max(postings * PER_POSTING + positions * PER_POSITION);
+    }
+    rows * PER_ROW + lexicon + largest + FIXED
+}
+
+fn merged(segs: &[SegView], spill: Option<&Path>, stop: &dyn Fn() -> bool) -> io::Result<seg::Assembler> {
     let params = segs.first().map_or_else(Params::default, |s| s.0.params());
     if segs.iter().any(|s| s.0.params() != params) {
         return Err(bad_input("segments built with different k1/b can't be merged"));
@@ -761,7 +906,10 @@ fn merged(segs: &[SegView], spill: Option<&Path>) -> io::Result<seg::Assembler> 
     // One term's live postings as (new row, tf, where its positions start in `at`).
     let (mut name, mut pairs, mut at, mut buf) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut term_rows, mut tfs, mut sorted) = (Vec::new(), Vec::new(), Vec::new());
-    loop {
+    for n in 0usize.. {
+        if n % 256 == 0 && stop() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+        }
         let smallest = (0..segs.len()).filter(|&s| heads[s].is_some()).min_by(|&a, &b| iters[a].term().cmp(iters[b].term()));
         let Some(first) = smallest else { break };
         name.clear();
