@@ -188,19 +188,21 @@ mod tests {
         assert!(n == all && n > 1, "{n} of {all}");
     }
 
-    /// Only a cancel or a termination stops the engine: a catalog-invalidation catchup or a
-    /// memory-context dump request also sets InterruptPending, and the scan must outlive those.
+    /// The engine's interrupt check is Postgres's own: a harmless interrupt (a catalog catchup, a
+    /// memory-context dump) is processed and the engine goes on...
     #[pg_test]
-    fn only_a_cancel_interrupts_the_engine() {
-        // SAFETY: this backend's own flags, restored before anything checks for interrupts.
-        let (harmless, cancel) = unsafe {
-            pg_sys::InterruptPending = 1;
-            let harmless = crate::errors::cancel_pending();
-            pg_sys::QueryCancelPending = 1;
-            let cancel = crate::errors::cancel_pending();
-            (pg_sys::InterruptPending, pg_sys::QueryCancelPending) = (0, 0);
-            (harmless, cancel)
-        };
-        assert!(!harmless && cancel);
+    fn a_harmless_interrupt_does_not_stop_the_engine() {
+        // SAFETY: this backend's own flag, as a signal handler would set it.
+        unsafe { pg_sys::InterruptPending = 1 };
+        assert!(!crate::errors::engine_interrupt());
+        assert_eq!(unsafe { pg_sys::InterruptPending }, 0, "processed");
+    }
+
+    /// ...and a cancel (or a timeout, a termination, a recovery conflict) raises Postgres's error.
+    #[pg_test(error = "canceling statement due to user request")]
+    fn a_cancel_stops_the_engine_with_postgres_error() {
+        // SAFETY: this backend's own flags, as the SIGINT handler sets them.
+        unsafe { (pg_sys::QueryCancelPending, pg_sys::InterruptPending) = (1, 1) };
+        crate::errors::engine_interrupt();
     }
 }

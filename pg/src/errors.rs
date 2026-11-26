@@ -34,13 +34,11 @@ pub(crate) fn raise(e: io::Error, context: Context) -> ! {
     unreachable!()
 }
 
-/// The engine's interrupt check: whether a cancel, a timeout or a termination is pending.
-pub(crate) fn cancel_pending() -> bool {
-    // SAFETY: reads of signal-set flags.
-    // Other interrupts (a catalog-invalidation catchup, a memory-context dump) also set
-    // InterruptPending; they wait for the scan's next CHECK_FOR_INTERRUPTS instead of aborting it.
-    unsafe {
-        let flag = |f: *const pg_sys::sig_atomic_t| std::ptr::read_volatile(f) != 0;
-        flag(&raw const pg_sys::InterruptPending) && (flag(&raw const pg_sys::QueryCancelPending) || flag(&raw const pg_sys::ProcDiePending))
-    }
+/// The engine's interrupt check, called on the backend's own thread (the engine promises that for
+/// searches and merges): CHECK_FOR_INTERRUPTS, so Postgres decides. A harmless interrupt is
+/// processed and the engine goes on; a cancel, timeout, termination or recovery conflict raises
+/// Postgres's own error, which unwinds out through the engine as a Rust panic.
+pub(crate) fn engine_interrupt() -> bool {
+    pgrx::check_for_interrupts();
+    false
 }

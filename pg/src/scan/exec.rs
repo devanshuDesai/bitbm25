@@ -117,7 +117,7 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         let q = bitbm25::Query::parse_tin(&view.options.analyzer, &text).unwrap_or_else(|e| raise(e, Context::QueryText));
         let search = Search::new(view.all_parts(), q)
             .unwrap_or_else(|e| raise(e, Context::QueryText))
-            .interrupt(crate::errors::cancel_pending);
+            .interrupt(crate::errors::engine_interrupt);
         inner.mode = Some(if inner.private.ordered {
             Mode::Ordered(search.cursor())
         } else {
