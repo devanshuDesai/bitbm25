@@ -1,0 +1,28 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s2_attach s1_pause s2_wake s2_detach
+step s2_attach: SELECT injection_points_attach('bitbm25-test-pause', 'wait');
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s1_pause: SELECT bitbm25.test_pause(); <waiting ...>
+step s2_wake: SELECT injection_points_wakeup('bitbm25-test-pause');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s1_pause: <... completed>
+test_pause
+----------
+          
+(1 row)
+
+step s2_detach: SELECT injection_points_detach('bitbm25-test-pause');
+injection_points_detach
+-----------------------
+                       
+(1 row)
+

@@ -1,0 +1,30 @@
+//! The SQL surface: the `==>` operator and the default operator class for text.
+
+use pgrx::prelude::*;
+
+use crate::am::bitbm25_handler;
+
+/// `text ==> text`: whether the text matches the query. It is answered only by a bitbm25 scan,
+/// which the planner hook makes the only plan for it; called anywhere else, it is an error.
+#[pg_operator(stable, parallel_unsafe)]
+#[opname(==>)]
+fn bitbm25_match(_document: &str, _query: &str) -> bool {
+    error!("==> can only be used with a bitbm25 index scan")
+}
+
+extension_sql!(
+    "CREATE OPERATOR CLASS bitbm25_text_ops DEFAULT FOR TYPE text USING bitbm25 AS OPERATOR 1 ==> (text, text);",
+    name = "bitbm25_text_ops",
+    requires = [bitbm25_handler, bitbm25_match]
+);
+
+#[pg_schema]
+mod bitbm25 {
+    use pgrx::prelude::*;
+
+    /// The row's exact BM25 score for the `==>` on its table; only valid in a bitbm25 scan.
+    #[pg_extern(stable, parallel_unsafe)]
+    fn score(_tid: pg_sys::ItemPointerData) -> f32 {
+        error!("bitbm25.score requires a bitbm25 index scan in the same query")
+    }
+}

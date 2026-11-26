@@ -1,0 +1,100 @@
+//! pg_bitbm25: an exact-BM25 index access method for Postgres, on the bitbm25 engine contract
+//! (`docs/superpowers/specs/2026-11-20-postgres-extension-design.md`).
+//!
+//! The library loads when a backend first opens a bitbm25 index, which planning does before it
+//! builds paths, so `_PG_init` installs the planner hooks in time for that same planning (spec
+//! "Loading"). Each hook calls the one installed before it first, as pg_search's do.
+
+use pgrx::prelude::*;
+
+mod am;
+mod inject;
+mod sql;
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+mod testing;
+
+::pgrx::pg_module_magic!(name, version);
+
+static mut PREV_SET_REL_PATHLIST: pg_sys::set_rel_pathlist_hook_type = None;
+static mut PREV_CREATE_UPPER_PATHS: pg_sys::create_upper_paths_hook_type = None;
+
+#[pg_guard]
+pub extern "C-unwind" fn _PG_init() {
+    // SAFETY: _PG_init runs once per backend, before any planning that could call the hooks.
+    unsafe {
+        PREV_SET_REL_PATHLIST = pg_sys::set_rel_pathlist_hook;
+        pg_sys::set_rel_pathlist_hook = Some(set_rel_pathlist);
+        PREV_CREATE_UPPER_PATHS = pg_sys::create_upper_paths_hook;
+        pg_sys::create_upper_paths_hook = Some(create_upper_paths);
+    }
+}
+
+/// The planner's hook for a base relation's paths. For now it only notes relations with a bitbm25
+/// index (the scan's paths come in Task 17).
+#[pg_guard]
+unsafe extern "C-unwind" fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, rti: pg_sys::Index, rte: *mut pg_sys::RangeTblEntry) {
+    // SAFETY: the planner passes valid pointers; the previous hook is called as it would have been.
+    unsafe {
+        if let Some(prev) = PREV_SET_REL_PATHLIST {
+            prev(root, rel, rti, rte);
+        }
+        if am::has_bitbm25_index(rel) {
+            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+            testing::planned();
+        }
+    }
+}
+
+/// The planner's hook for upper relations (aggregates); counts are planned here in Task 19.
+#[pg_guard]
+unsafe extern "C-unwind" fn create_upper_paths(
+    root: *mut pg_sys::PlannerInfo,
+    stage: pg_sys::UpperRelationKind::Type,
+    input: *mut pg_sys::RelOptInfo,
+    output: *mut pg_sys::RelOptInfo,
+    extra: *mut std::ffi::c_void,
+) {
+    // SAFETY: as above.
+    unsafe {
+        if let Some(prev) = PREV_CREATE_UPPER_PATHS {
+            prev(root, stage, input, output, extra);
+        }
+    }
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+#[pg_schema]
+mod tests {
+    use pgrx::prelude::*;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    static CALLED: AtomicBool = AtomicBool::new(false);
+
+    #[pg_guard]
+    unsafe extern "C-unwind" fn recorder(_root: *mut pg_sys::PlannerInfo, _rel: *mut pg_sys::RelOptInfo, _rti: pg_sys::Index, _rte: *mut pg_sys::RangeTblEntry) {
+        CALLED.store(true, Relaxed);
+    }
+
+    /// Another extension's hook, installed before ours, still runs (spec "Hooks chain").
+    #[pg_test]
+    fn previous_hooks_still_called() {
+        Spi::run("CREATE TABLE t (body text); CREATE INDEX ON t USING bitbm25 (body);").unwrap();
+        // SAFETY: test-only: our hook's saved predecessor is swapped for the recorder, then restored.
+        let saved = unsafe { std::mem::replace(&mut *std::ptr::addr_of_mut!(super::PREV_SET_REL_PATHLIST), Some(recorder)) };
+        CALLED.store(false, Relaxed);
+        let planned = Spi::run("EXPLAIN SELECT * FROM t WHERE body ==> 'a'");
+        unsafe { *std::ptr::addr_of_mut!(super::PREV_SET_REL_PATHLIST) = saved };
+        planned.unwrap();
+        assert!(CALLED.load(Relaxed), "the hook installed before ours was not called");
+    }
+}
+
+/// Required by `cargo pgrx test`.
+#[cfg(test)]
+pub mod pg_test {
+    pub fn setup(_options: Vec<&str>) {}
+
+    pub fn postgresql_conf_options() -> Vec<&'static str> {
+        vec![]
+    }
+}

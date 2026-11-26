@@ -1,0 +1,11 @@
+.DS_Store
+.idea/
+/target
+*.iml
+**/*.rs.bk
+/results/
+/output_iso/
+/tmp_check/
+/log/
+/regression.diffs
+/regression.out
