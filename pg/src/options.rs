@@ -144,7 +144,8 @@ pub(crate) unsafe fn amoptions(reloptions: pg_sys::Datum, validate: bool) -> *mu
                 optname: concat!($name, "\0").as_ptr().cast(),
                 opttype: pg_sys::relopt_type::$kind,
                 offset: std::mem::offset_of!(Raw, $field) as i32,
-                isset_offset: 0,
+                #[cfg(not(feature = "pg17"))]
+                isset_offset: 0, // Postgres 18 added it
             }
         };
     }
@@ -167,7 +168,8 @@ pub(crate) unsafe fn amoptions(reloptions: pg_sys::Datum, validate: bool) -> *mu
             optname: name.as_ptr(),
             opttype: pg_sys::relopt_type::RELOPT_TYPE_STRING,
             offset: (std::mem::offset_of!(Raw, refused) + 4 * i) as i32,
-            isset_offset: 0,
+            #[cfg(not(feature = "pg17"))]
+            isset_offset: 0, // Postgres 18 added it
         });
     }
     // SAFETY: the layout above matches `Raw`, and KIND was registered in _PG_init.
