@@ -19,3 +19,41 @@ mod oracle_ref {
         }
     }
 }
+
+/// TIN's default analysis for its two tokenizers, as the engine's analyzer text form. Hosts that
+/// offer TIN's options map `tokenizer = 'unicode'` and `'whitespace'` to these.
+const TIN_UNICODE: &str = "standard case=fold accents=fold maxtoken=256";
+const TIN_WHITESPACE: &str = "whitespace case=fold accents=fold maxtoken=256";
+
+mod text {
+    use super::*;
+
+    /// Each fixture line: a text, and the terms and length Lead gives it.
+    fn fixtures(file: &str) -> Vec<(String, Vec<String>, usize)> {
+        let path = format!("{}/fixtures/tin-analysis/{file}", env!("CARGO_MANIFEST_DIR"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        text.lines()
+            .map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                let terms = v["terms"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().to_string()).collect();
+                (v["text"].as_str().unwrap().to_string(), terms, v["len"].as_u64().unwrap() as usize)
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "analyzer switches land in Task 4"]
+    fn default_analysis_matches_lead() {
+        for (file, form) in [("unicode.jsonl", TIN_UNICODE), ("whitespace.jsonl", TIN_WHITESPACE)] {
+            let a = Analyzer::parse(form).unwrap(); // Task 4: FromStr
+            let wrong: Vec<String> = fixtures(file)
+                .into_iter()
+                .filter_map(|(text, terms, len)| {
+                    let got = a.terms(&text);
+                    (got != terms || got.len() != len).then(|| format!("{text:?}: got {got:?}, Lead {terms:?}"))
+                })
+                .collect();
+            assert!(wrong.is_empty(), "{file}: {} of the fixtures differ, first 20:\n{}", wrong.len(), wrong[..wrong.len().min(20)].join("\n"));
+        }
+    }
+}

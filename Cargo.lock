@@ -15,12 +15,14 @@ dependencies = [
 name = "bitbm25"
 version = "0.1.0"
 dependencies = [
+ "bitbm25",
  "crc32fast",
  "memmap2",
  "pyo3",
  "regex",
  "regex-syntax",
  "rust-stemmers",
+ "serde_json",
  "stop-words",
  "unicode-normalization",
  "unicode-segmentation",

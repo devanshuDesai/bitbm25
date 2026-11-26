@@ -30,6 +30,7 @@ prof = [] # keeps hot functions out of line so a sampling profiler can tell them
 
 [dev-dependencies]
 bitbm25 = { path = ".", features = ["oracle"] } # the conformance suite (tests/) uses the oracle
+serde_json = "1" # reads the analysis fixtures
 
 [profile.dev]
 panic = "unwind" # hosts (Postgres) catch panics from host closures at the boundary
