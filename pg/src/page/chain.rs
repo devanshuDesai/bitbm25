@@ -66,9 +66,18 @@ pub(crate) struct ChainWriter<'a> {
     crc: crc32fast::Hasher,
     claims: Vec<Claim>,
     unused: VecDeque<pg_sys::BlockNumber>,
+    preset: bool, // pages given up front: never claims more
 }
 
 impl<'a> ChainWriter<'a> {
+    /// A writer onto exactly these pages, already claimed (the manifest's own chain).
+    pub(crate) fn with_pages(rel: &'a PgRelation, kind: Kind, chain_id: u64, pages: Vec<pg_sys::BlockNumber>) -> ChainWriter<'a> {
+        let mut w = ChainWriter::new(rel, kind, chain_id, WriteMode::Shared);
+        w.unused = pages.into();
+        w.preset = true;
+        w
+    }
+
     pub(crate) fn new(rel: &'a PgRelation, kind: Kind, chain_id: u64, mode: WriteMode<'a>) -> ChainWriter<'a> {
         // SAFETY: a bulk-write ring, freed when the writer is dropped.
         let strategy = unsafe { pg_sys::GetAccessStrategy(pg_sys::BufferAccessStrategyType::BAS_BULKWRITE) };
@@ -86,6 +95,7 @@ impl<'a> ChainWriter<'a> {
             crc: crc32fast::Hasher::new(),
             claims: Vec::new(),
             unused: VecDeque::new(),
+            preset: false,
         }
     }
 
@@ -97,6 +107,7 @@ impl<'a> ChainWriter<'a> {
             }
             WriteMode::Shared => {
                 if self.unused.is_empty() {
+                    assert!(!self.preset, "a chain outgrew the pages given for it");
                     let c = claim(self.rel, CLAIM);
                     self.unused.extend(c.pages.iter().copied());
                     self.claims.push(c);
@@ -147,7 +158,11 @@ impl<'a> ChainWriter<'a> {
         self.put(block, pg_sys::InvalidBlockNumber);
         let r = ChainRef { first: self.first, chain_id: self.chain_id, bytes: self.bytes, pages: self.pages };
         let crc = std::mem::take(&mut self.crc).finalize();
-        Ok((r, crc, std::mem::take(&mut self.claims)))
+        let mut claims = std::mem::take(&mut self.claims);
+        for c in &mut claims {
+            c.unused = c.pages.iter().copied().filter(|p| self.unused.contains(p)).collect();
+        }
+        Ok((r, crc, claims))
     }
 }
 

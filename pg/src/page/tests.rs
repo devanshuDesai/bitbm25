@@ -90,4 +90,93 @@ mod tests {
         assert_eq!(after.generation, before.generation + 1);
         assert_eq!(after.incarnation, before.incarnation);
     }
+
+    // ---- Task 14: manifest, claims, free list ----
+
+    use crate::page::alloc::{claim, Claim};
+    use crate::page::manifest::{read_manifest, structure_lock, swap, Delta, SegmentEntry};
+    use crate::page::meta::PendingPos;
+
+    /// A segment entry for a chain of `bytes` bytes written now, and the writer's claims.
+    fn written(idx: &PgRelation, bytes_len: usize, rows: u64) -> (SegmentEntry, Vec<Claim>) {
+        let id = crate::page::meta::update_meta(idx, |m| {
+            m.next_chain_id += 1;
+            m.next_chain_id - 1
+        });
+        let mut w = ChainWriter::new(idx, Kind::Segment, id, WriteMode::Shared);
+        w.write_all(&bytes(bytes_len)).unwrap();
+        let (chain, crc, claims) = w.finish().unwrap();
+        (SegmentEntry { chain, rows, format_version: 6, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc }, claims)
+    }
+
+    #[pg_test]
+    fn claims_never_collide() {
+        let idx = index();
+        let (a, b) = (claim(&idx, 10), claim(&idx, 10));
+        let mut all: Vec<u32> = a.pages.iter().chain(&b.pages).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 20);
+        assert!(!all.contains(&0), "the metapage is never claimed");
+    }
+
+    #[pg_test]
+    fn swap_keeps_concurrent_additions() {
+        let idx = index();
+        let _lock = structure_lock(&idx, true).unwrap();
+        let (a, ca) = written(&idx, 10_000, 5);
+        swap(&idx, Delta::AddSegment { seg: a.clone(), pending_head: PendingPos::default(), claims: ca });
+        // a merge of A is prepared (its output written) while B is added
+        let (merged, cm) = written(&idx, 9_000, 4);
+        let (b, cb) = written(&idx, 3_000, 2);
+        swap(&idx, Delta::AddSegment { seg: b.clone(), pending_head: PendingPos::default(), claims: cb });
+        swap(&idx, Delta::ReplaceSegments { inputs: vec![a.chain.chain_id], output: merged.clone(), claims: cm });
+        let ids: Vec<u64> = read_manifest(&idx, &read_meta(&idx)).segments.iter().map(|s| s.chain.chain_id).collect();
+        assert_eq!(ids, vec![merged.chain.chain_id, b.chain.chain_id], "the merge replaced A where it stood, and B stayed");
+        let m = read_manifest(&idx, &read_meta(&idx));
+        assert!(m.retired.iter().any(|r| r.pages.contains(&a.chain.first)), "A's pages are retired");
+        assert!(read_meta(&idx).in_flight.is_empty(), "every claim was published");
+    }
+
+    #[pg_test]
+    fn swap_never_moves_tail() {
+        let idx = index();
+        let _lock = structure_lock(&idx, true).unwrap();
+        let tail = PendingPos { block: 77, offset: 5 };
+        crate::page::meta::update_meta(&idx, |m| m.pending.tail = tail);
+        let (a, ca) = written(&idx, 100, 1);
+        let head = PendingPos { block: 70, offset: 1 };
+        swap(&idx, Delta::AddSegment { seg: a, pending_head: head, claims: ca });
+        let m = read_meta(&idx);
+        assert_eq!((m.pending.head, m.pending.tail), (head, tail));
+    }
+
+    #[pg_test]
+    fn unused_claimed_pages_become_free() {
+        let idx = index();
+        let _lock = structure_lock(&idx, true).unwrap();
+        let (a, ca) = written(&idx, 100, 1); // one page used of 64 claimed
+        let claimed: usize = ca.iter().map(|c| c.pages.len()).sum();
+        swap(&idx, Delta::AddSegment { seg: a, pending_head: PendingPos::default(), claims: ca });
+        let m = read_manifest(&idx, &read_meta(&idx));
+        assert_eq!(m.free.len(), claimed - 1, "all but the segment's page are free (the manifest claims its own)");
+        let again = claim(&idx, 5);
+        assert!(again.pages.iter().all(|p| m.free.contains(p)), "claims take free pages first");
+    }
+
+    #[pg_test]
+    fn reclaim_in_flight() {
+        let idx = index();
+        let _lock = structure_lock(&idx, true).unwrap();
+        let mut lost = claim(&idx, 3);
+        lost.owner = pg_sys::TransactionId::from(3); // a transaction that is long over
+        crate::page::meta::update_meta(&idx, |m| {
+            m.in_flight.clear();
+            m.in_flight.push(lost.clone());
+        });
+        swap(&idx, Delta::ReclaimInFlight);
+        let m = read_manifest(&idx, &read_meta(&idx));
+        assert!(lost.pages.iter().all(|p| m.free.contains(p)));
+        assert!(read_meta(&idx).in_flight.is_empty());
+    }
 }

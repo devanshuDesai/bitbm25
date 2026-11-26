@@ -1,6 +1,6 @@
 //! Page allocation: claimed before written (spec "Allocation is claimed before it is written").
 //! A claim records its pages in the metapage's in-flight list under the claimer's transaction id,
-//! with one WAL record, before any of them is written; publishing a chain moves them out.
+//! with one WAL record, before any of them is written; the swap publishing a chain moves them out.
 
 use pgrx::prelude::*;
 use pgrx::PgRelation;
@@ -11,14 +11,43 @@ use super::meta::update_meta;
 pub(crate) struct Claim {
     pub(crate) owner: pg_sys::TransactionId,
     pub(crate) pages: Vec<pg_sys::BlockNumber>,
+    /// Of `pages`, those its writer didn't write (not stored: the publishing swap frees them).
+    pub(crate) unused: Vec<pg_sys::BlockNumber>,
 }
 
-/// `n` new pages, recorded as in flight under this transaction before they are returned. They
-/// come from extending the file (Task 14 takes them from the free list first).
+/// `n` pages, recorded as in flight under this transaction before they are returned: free pages
+/// (listed free in the manifest and in no other claim) first, then new ones from extending the
+/// file. The metapage stays locked from choosing them to recording them, so two claims never get
+/// the same page.
 pub(crate) fn claim(rel: &PgRelation, n: u32) -> Claim {
+    // SAFETY: assigns this transaction an id if it has none, which a writer of the index needs.
+    let owner = unsafe { pg_sys::GetCurrentTransactionId() };
+    update_meta(rel, |m| {
+        let manifest = super::manifest::read_manifest(rel, m);
+        let held: std::collections::HashSet<u32> = m.in_flight.iter().flat_map(|c| c.pages.iter().copied()).collect();
+        let mut pages: Vec<u32> = manifest.free.iter().copied().filter(|p| !held.contains(p)).take(n as usize).collect();
+        pages.extend(extend(rel, n - pages.len() as u32));
+        let c = Claim { owner, pages, unused: Vec::new() };
+        m.in_flight.push(c.clone());
+        c
+    })
+}
+
+/// `n` new pages from extending the file, recorded as in flight (for the manifest's own chain,
+/// whose size is known before it is written, so none go unused).
+pub(crate) fn claim_new(rel: &PgRelation, n: u32) -> Claim {
+    // SAFETY: as in `claim`.
+    let owner = unsafe { pg_sys::GetCurrentTransactionId() };
+    let c = Claim { owner, pages: extend(rel, n), unused: Vec::new() };
+    update_meta(rel, |m| m.in_flight.push(c.clone()));
+    c
+}
+
+/// Extends the file by `n` zeroed pages, released unwritten.
+fn extend(rel: &PgRelation, n: u32) -> Vec<pg_sys::BlockNumber> {
     let mut pages = Vec::with_capacity(n as usize);
-    // SAFETY: P_NEW extends the relation by a zeroed block, which we release unwritten: it is ours
-    // through the claim recorded below, and a crash before that leaves it unreferenced and zero.
+    // SAFETY: P_NEW extends the relation by a zeroed block; a crash before it is published leaves
+    // it zero and unreferenced, for VACUUM to reclaim.
     unsafe {
         pg_sys::LockRelationForExtension(rel.as_ptr(), pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
         for _ in 0..n {
@@ -28,11 +57,7 @@ pub(crate) fn claim(rel: &PgRelation, n: u32) -> Claim {
         }
         pg_sys::UnlockRelationForExtension(rel.as_ptr(), pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
     }
-    // SAFETY: assigns this transaction an id if it has none, which a writer of the index needs.
-    let owner = unsafe { pg_sys::GetCurrentTransactionId() };
-    let c = Claim { owner, pages };
-    update_meta(rel, |m| m.in_flight.push(c.clone()));
-    c
+    pages
 }
 
 /// `pages` as (first, count) runs of consecutive blocks, in order.

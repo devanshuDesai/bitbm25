@@ -146,7 +146,7 @@ fn decode(b: &[u8]) -> Meta {
                 let (start, len) = (i.u32(), i.u32());
                 start..start + len
             });
-            Claim { owner, pages: pages.collect() }
+            Claim { owner, pages: pages.collect(), unused: Vec::new() }
         })
         .collect();
     Meta { layout_version, incarnation, analyzer_text, analysis_version, k1, b, tuning, next_chain_id, generation, pending, manifest, in_flight }

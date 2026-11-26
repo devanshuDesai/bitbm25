@@ -1,0 +1,311 @@
+//! The manifest: the segment list, the retired chains and the free list, as a chain of pages,
+//! replaced copy-on-write (a new chain, then one metapage update). Every change is a delta,
+//! applied to the manifest as it is when the change is published, under the structure lock and
+//! then the metapage's exclusive lock (spec "Manifest swaps are deltas").
+//!
+//! A page is free when the manifest lists it as free and no in-flight claim holds it, so a claim
+//! never has to rewrite the manifest: the swap that publishes it does.
+
+use std::collections::BTreeSet;
+use std::io::Write;
+
+use pgrx::prelude::*;
+use pgrx::PgRelation;
+
+use super::alloc::{claim_new, runs, Claim};
+use super::chain::{read_chain, stamp_mismatch_error, ChainRef, ChainWriter};
+use super::meta::{read_meta, update_meta, Meta, PendingPos};
+use super::stamp::Kind;
+
+/// One segment as the manifest records it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SegmentEntry {
+    pub(crate) chain: ChainRef,
+    pub(crate) rows: u64,
+    pub(crate) format_version: u32,
+    pub(crate) exclusion: Option<ChainRef>,
+    pub(crate) excluded: u64,
+    pub(crate) exclusion_crc: u32,
+    /// The CRC32 of the segment's bytes (`ChainWriter::finish`): names its cache file, checks copies.
+    pub(crate) header_crc: u32,
+}
+
+impl SegmentEntry {
+    pub(crate) fn stats(&self) -> bitbm25::SegmentStats {
+        bitbm25::SegmentStats::new(self.rows, self.excluded, self.chain.bytes)
+    }
+}
+
+/// A chain no longer in the manifest, kept until no snapshot that could read it is open.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Retired {
+    pub(crate) pages: Vec<pg_sys::BlockNumber>,
+    /// `ReadNextFullTransactionId()` when it was unlinked.
+    pub(crate) horizon: u64,
+    /// For a segment: (chain id, header CRC), which name its cache file.
+    pub(crate) cache: Option<(u64, u32)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Manifest {
+    pub(crate) segments: Vec<SegmentEntry>, // oldest first
+    pub(crate) retired: Vec<Retired>,
+    pub(crate) free: BTreeSet<pg_sys::BlockNumber>,
+}
+
+pub(crate) enum Delta {
+    AddSegment { seg: SegmentEntry, pending_head: PendingPos, claims: Vec<Claim> },
+    ReplaceExclusions { exclusions: Vec<(u64, ChainRef, u64, u32)>, claims: Vec<Claim> },
+    ReplaceSegments { inputs: Vec<u64>, output: SegmentEntry, claims: Vec<Claim> },
+    Recycle,
+    ReclaimInFlight,
+}
+
+// ---- bytes ----
+
+fn put_chain(o: &mut Vec<u8>, c: &ChainRef) {
+    o.extend_from_slice(&c.first.to_le_bytes());
+    o.extend_from_slice(&c.chain_id.to_le_bytes());
+    o.extend_from_slice(&c.bytes.to_le_bytes());
+    o.extend_from_slice(&c.pages.to_le_bytes());
+}
+
+fn put_pages(o: &mut Vec<u8>, pages: &[u32]) {
+    let r = runs(pages);
+    o.extend_from_slice(&(r.len() as u32).to_le_bytes());
+    for (start, len) in r {
+        o.extend_from_slice(&start.to_le_bytes());
+        o.extend_from_slice(&len.to_le_bytes());
+    }
+}
+
+fn encode(m: &Manifest) -> Vec<u8> {
+    let mut o = Vec::new();
+    o.extend_from_slice(&(m.segments.len() as u32).to_le_bytes());
+    for s in &m.segments {
+        put_chain(&mut o, &s.chain);
+        o.extend_from_slice(&s.rows.to_le_bytes());
+        o.extend_from_slice(&s.format_version.to_le_bytes());
+        o.push(s.exclusion.is_some() as u8);
+        put_chain(&mut o, &s.exclusion.unwrap_or_default());
+        o.extend_from_slice(&s.excluded.to_le_bytes());
+        o.extend_from_slice(&s.exclusion_crc.to_le_bytes());
+        o.extend_from_slice(&s.header_crc.to_le_bytes());
+    }
+    o.extend_from_slice(&(m.retired.len() as u32).to_le_bytes());
+    for r in &m.retired {
+        o.extend_from_slice(&r.horizon.to_le_bytes());
+        o.push(r.cache.is_some() as u8);
+        let (id, crc) = r.cache.unwrap_or_default();
+        o.extend_from_slice(&id.to_le_bytes());
+        o.extend_from_slice(&crc.to_le_bytes());
+        put_pages(&mut o, &r.pages);
+    }
+    put_pages(&mut o, &m.free.iter().copied().collect::<Vec<_>>());
+    o
+}
+
+struct In<'a>(&'a [u8]);
+impl In<'_> {
+    fn take<const N: usize>(&mut self) -> [u8; N] {
+        let Some((h, rest)) = self.0.split_at_checked(N) else {
+            ereport!(ERROR, PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "bitbm25 manifest is corrupt (too short)");
+            unreachable!()
+        };
+        self.0 = rest;
+        h.try_into().unwrap()
+    }
+    fn u8(&mut self) -> u8 {
+        self.take::<1>()[0]
+    }
+    fn u32(&mut self) -> u32 {
+        u32::from_le_bytes(self.take())
+    }
+    fn u64(&mut self) -> u64 {
+        u64::from_le_bytes(self.take())
+    }
+    fn chain(&mut self) -> ChainRef {
+        ChainRef { first: self.u32(), chain_id: self.u64(), bytes: self.u64(), pages: self.u32() }
+    }
+    fn pages(&mut self) -> Vec<u32> {
+        let n = self.u32();
+        (0..n).flat_map(|_| {
+            let (start, len) = (self.u32(), self.u32());
+            start..start + len
+        }).collect()
+    }
+}
+
+fn decode(b: &[u8]) -> Manifest {
+    let mut i = In(b);
+    let n = i.u32();
+    let segments = (0..n)
+        .map(|_| {
+            let (chain, rows, format_version) = (i.chain(), i.u64(), i.u32());
+            let (has, ex) = (i.u8() == 1, i.chain());
+            SegmentEntry { chain, rows, format_version, exclusion: has.then_some(ex), excluded: i.u64(), exclusion_crc: i.u32(), header_crc: i.u32() }
+        })
+        .collect();
+    let n = i.u32();
+    let retired = (0..n)
+        .map(|_| {
+            let horizon = i.u64();
+            let (has, id, crc) = (i.u8() == 1, i.u64(), i.u32());
+            Retired { horizon, cache: has.then_some((id, crc)), pages: i.pages() }
+        })
+        .collect();
+    Manifest { segments, retired, free: i.pages().into_iter().collect() }
+}
+
+/// The manifest `meta` points at.
+pub(crate) fn read_manifest(rel: &PgRelation, meta: &Meta) -> Manifest {
+    if meta.manifest.pages == 0 {
+        return Manifest::default();
+    }
+    match read_chain(rel, &meta.manifest, Kind::Manifest) {
+        Ok(bytes) => decode(bytes.as_ref()),
+        Err(e) => stamp_mismatch_error(e),
+    }
+}
+
+/// The pages of a chain, in order (walking its stamps).
+fn chain_pages(rel: &PgRelation, c: &ChainRef, kind: Kind) -> Vec<pg_sys::BlockNumber> {
+    let mut out = Vec::with_capacity(c.pages as usize);
+    let mut block = c.first;
+    for ordinal in 0..c.pages {
+        let s = super::stamp::read_stamp(rel, block);
+        if s.kind != kind as u8 || s.chain_id != c.chain_id || s.ordinal != ordinal {
+            ereport!(ERROR, PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "bitbm25 chain being retired has a page of another chain", format!("block {block}"));
+        }
+        out.push(block);
+        block = s.next;
+    }
+    out
+}
+
+fn retire(rel: &PgRelation, m: &mut Manifest, c: &ChainRef, kind: Kind, cache: Option<(u64, u32)>) {
+    // SAFETY: a plain read of the transaction counter.
+    let horizon = unsafe { pg_sys::ReadNextFullTransactionId() }.value;
+    m.retired.push(Retired { pages: chain_pages(rel, c, kind), horizon, cache });
+}
+
+/// What a swap retired for good (their pages now free): segments' cache files to delete.
+pub(crate) struct Swapped {
+    pub(crate) recycled: Vec<Retired>,
+}
+
+/// Applies `d` to the current manifest and publishes it: a new manifest chain, then one metapage
+/// update (manifest pointer, generation + 1, the pending head for `AddSegment`, the delta's claims
+/// out of flight). The pending tail is never written. The caller holds the structure lock.
+pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
+    let meta = read_meta(rel);
+    let mut m = read_manifest(rel, &meta);
+    let (mut published, mut head, mut recycled) = (Vec::new(), None, Vec::new());
+    match d {
+        Delta::AddSegment { seg, pending_head, claims } => {
+            m.segments.push(seg);
+            (published, head) = (claims, Some(pending_head));
+        }
+        Delta::ReplaceExclusions { exclusions, claims } => {
+            for (seg_id, chain, excluded, crc) in exclusions {
+                let Some(i) = m.segments.iter().position(|s| s.chain.chain_id == seg_id) else { continue };
+                if let Some(old) = m.segments[i].exclusion {
+                    retire(rel, &mut m, &old, Kind::Exclusion, None);
+                }
+                let s = &mut m.segments[i];
+                (s.exclusion, s.excluded, s.exclusion_crc) = (Some(chain), excluded, crc);
+            }
+            published = claims;
+        }
+        Delta::ReplaceSegments { inputs, output, claims } => {
+            let at = m.segments.iter().position(|s| inputs.contains(&s.chain.chain_id)).unwrap_or(m.segments.len());
+            let gone: Vec<SegmentEntry> = m.segments.iter().filter(|s| inputs.contains(&s.chain.chain_id)).cloned().collect();
+            for s in &gone {
+                retire(rel, &mut m, &s.chain, Kind::Segment, Some((s.chain.chain_id, s.header_crc)));
+                if let Some(ex) = s.exclusion {
+                    retire(rel, &mut m, &ex, Kind::Exclusion, None);
+                }
+            }
+            m.segments.retain(|s| !inputs.contains(&s.chain.chain_id));
+            m.segments.insert(at.min(m.segments.len()), output);
+            published = claims;
+        }
+        Delta::Recycle => {
+            let (now, keep): (Vec<Retired>, Vec<Retired>) = m.retired.drain(..).partition(|r| {
+                // SAFETY: a horizon test; a null relation asks about every database's snapshots.
+                unsafe { pg_sys::GlobalVisCheckRemovableFullXid(std::ptr::null_mut(), pg_sys::FullTransactionId { value: r.horizon }) }
+            });
+            m.retired = keep;
+            m.free.extend(now.iter().flat_map(|r| r.pages.iter().copied()));
+            recycled = now;
+        }
+        Delta::ReclaimInFlight => {
+            // SAFETY: plain reads of transaction state.
+            let me = unsafe { pg_sys::GetTopTransactionIdIfAny() };
+            for c in &meta.in_flight {
+                if c.owner != me && !unsafe { pg_sys::TransactionIdIsInProgress(c.owner) } {
+                    m.free.extend(c.pages.iter().copied());
+                    published.push(Claim { unused: c.pages.clone(), ..c.clone() });
+                }
+            }
+        }
+    }
+    // A published claim's written pages are in use now; its unwritten ones are free.
+    for c in &published {
+        for p in &c.pages {
+            if c.unused.contains(p) {
+                m.free.insert(*p);
+            } else {
+                m.free.remove(p);
+            }
+        }
+    }
+    // The old manifest goes the way of every replaced chain.
+    if meta.manifest.pages > 0 {
+        retire(rel, &mut m, &meta.manifest, Kind::Manifest, None);
+    }
+    let bytes = encode(&m);
+    let id = update_meta(rel, |meta| {
+        meta.next_chain_id += 1;
+        meta.next_chain_id - 1
+    });
+    let pages = bytes.len().div_ceil(super::CAPACITY).max(1) as u32;
+    let own = claim_new(rel, pages);
+    let mut w = ChainWriter::with_pages(rel, Kind::Manifest, id, own.pages.clone());
+    w.write_all(&bytes).expect("writing pages");
+    let (chain, _, _) = w.finish().expect("writing pages");
+    update_meta(rel, |meta| {
+        meta.manifest = chain;
+        meta.generation += 1;
+        if let Some(h) = head {
+            meta.pending.head = h;
+        }
+        meta.in_flight.retain(|c| c != &own && !published.iter().any(|p| p.owner == c.owner && p.pages == c.pages));
+    });
+    Swapped { recycled }
+}
+
+/// The structure lock (spec "Locks"): a heavyweight lock on the index's block 0, the mechanism GIN
+/// uses for its pending list. Every change to the segment list or the exclusions holds it. It must
+/// be taken before any buffer lock (lock order: structure lock, then buffers).
+pub(crate) struct StructureGuard<'a>(&'a PgRelation);
+
+pub(crate) fn structure_lock(rel: &PgRelation, wait: bool) -> Option<StructureGuard<'_>> {
+    const MODE: pg_sys::LOCKMODE = pg_sys::ExclusiveLock as pg_sys::LOCKMODE;
+    // SAFETY: a heavyweight page lock on an open relation, released by the guard (or at abort).
+    unsafe {
+        if wait {
+            pg_sys::LockPage(rel.as_ptr(), 0, MODE);
+        } else if !pg_sys::ConditionalLockPage(rel.as_ptr(), 0, MODE) {
+            return None;
+        }
+    }
+    Some(StructureGuard(rel))
+}
+
+impl Drop for StructureGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: held since `structure_lock`.
+        unsafe { pg_sys::UnlockPage(self.0.as_ptr(), 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) }
+    }
+}
