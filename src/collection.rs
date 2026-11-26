@@ -24,6 +24,10 @@ use crate::{invalid, merge_to, replace_file, Analyzer, Builder, Index, Params, Q
 
 const MANIFEST_HEADER: &str = "bitbm25-collection 1";
 
+// ponytail: merges run inside commit on a fixed 2 threads, leaving the other cores to queries; make it
+// a setting if hosts need to trade commit time against query latency differently.
+const MERGE_THREADS: usize = 2;
+
 /// One segment as of one commit.
 #[derive(Clone)]
 struct Seg {
@@ -209,7 +213,7 @@ impl Collection {
     fn merged(&self, next_file: &mut u64, segs: &[Seg]) -> io::Result<Seg> {
         let file = format!("{next_file}.seg");
         *next_file += 1;
-        merge_to(&views(segs), &self.dir, &self.dir.join(&file))?;
+        merge_to(&views(segs), &self.dir, &self.dir.join(&file), MERGE_THREADS)?;
         let idx = Arc::new(Index::open(self.dir.join(&file))?);
         Ok(Seg { file, idx, del: Vec::new(), deleted: 0, del_file: None })
     }

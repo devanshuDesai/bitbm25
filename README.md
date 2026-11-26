@@ -259,7 +259,9 @@ holds such a name is refused rather than taken over. One process opens a collect
 segments prune against the best hits so far. Ids increase and survive merges; an update is a delete
 plus an add.
 
-**Merges** rebuild segments from their postings, a term at a time into the new file. The newest
+**Merges** rebuild segments from their postings into the new file, in batches of terms encoded on
+several threads (two in a collection, so queries keep the other cores) and written in order; the
+file is the same whatever the number of threads. The newest
 adjacent pair whose older segment is no larger than the newer one is merged until live sizes
 strictly decrease. So there are at most log2(rows) segments, and each row is rewritten at most
 log2(rows) times.
