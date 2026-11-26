@@ -4,8 +4,7 @@
 //!
 //! Bytes (`write_to`), little-endian: `b"BBEX"`, the format version (u32), the checksum that names
 //! its segment (u32), rows rounded up to a multiple of 64 (u64), rows excluded (u64), a u64 word per
-//! 64 rows, and a CRC32 of all
-//! of that.
+//! 64 rows, and a CRC32 of all of that.
 
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -41,6 +40,11 @@ impl Exclusion {
         self.bits.iter().for_each(|w| b.extend_from_slice(&w.to_le_bytes()));
         b.extend_from_slice(&crc32fast::hash(&b).to_le_bytes());
         out.write_all(&b)
+    }
+
+    /// Whether this is an exclusion of `idx`.
+    pub(crate) fn belongs_to(&self, idx: &crate::Index) -> bool {
+        self.segment == idx.identity() && self.bits.len() == idx.rows().div_ceil(64)
     }
 
     fn has(&self, row: usize) -> bool {
@@ -101,7 +105,7 @@ impl Segment {
         if u64_at(12) != words as u64 * 64 || body.len() != HEAD + words * 8 {
             return Err(invalid("exclusion has the wrong size for its segment"));
         }
-        let bits: Arc<[u64]> = body[HEAD..].chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        let bits: Arc<[u64]> = body[HEAD..].as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
         let excluded = u64_at(20);
         let past_end = bits.last().map_or(0, |w| w & !(u64::MAX >> ((64 - idx.rows() % 64) % 64)));
         if bits.iter().map(|w| w.count_ones() as u64).sum::<u64>() != excluded || past_end != 0 {

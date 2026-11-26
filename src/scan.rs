@@ -49,6 +49,8 @@ pub(crate) enum Sink<'s> {
     Top { top: &'s mut TopK, prune: bool },
     Count(&'s mut u64),
     Each(&'s mut dyn FnMut(u64)),
+    /// Each block with matches: the segment, the block, and its matching rows as a mask.
+    Blocks(&'s mut dyn FnMut(&Index, u32, u64)),
 }
 
 /// One segment's share of a query: `terms` are the plan's, the first `n_pos` of them score.
@@ -58,6 +60,9 @@ pub(crate) struct Seg<'a> {
     pub(crate) st: &'a Stats,  // statistics over every segment
     pub(crate) terms: &'a [Option<QTerm<'a>>],
     pub(crate) n_pos: usize,
+    /// Asked before each window of blocks: true ends the scan early (an interrupt, or a host that
+    /// has seen enough). The caller tells the two apart.
+    pub(crate) stop: &'a dyn Fn() -> bool,
 }
 
 /// A saturating u8 sum per row of a block: sixty-four lanes. Terms are added one at a time (the rows
@@ -440,6 +445,9 @@ impl<'a, 's> Scan<'a, 's> {
         #[cfg(feature = "prof")]
         lap(0);
         for b0 in (0..blocks).step_by(WINDOW as usize) {
+            if (self.seg.stop)() {
+                return;
+            }
             let b1 = (b0 + WINDOW).min(blocks);
             let acc = &mut acc[..(b1 - b0) as usize];
             acc.fill(0);
@@ -617,6 +625,9 @@ impl<'a, 's> Scan<'a, 's> {
         let mut any = [0u64; WINDOW as usize];
         let blocks = idx.blocks();
         for b0 in (0..blocks).step_by(WINDOW as usize) {
+            if (self.seg.stop)() {
+                return;
+            }
             let b1 = (b0 + WINDOW).min(blocks);
             let any = &mut any[..(b1 - b0) as usize];
             any.fill(0);
@@ -667,6 +678,9 @@ impl<'a, 's> Scan<'a, 's> {
         if matches!(sink, Sink::Top { prune: true, .. }) || (term(driver).p.df as u64) * 8 < blocks as u64 {
             let lead = term(driver).p;
             for stretch in lead.stretches(blocks) {
+                if (self.seg.stop)() {
+                    return;
+                }
                 // Ranked: can a row of the stretch qualify, every term scoring its most there?
                 let most = |theta: f32| need.iter().map(|&j| self.byte_bound(term(j), term(j).p.bound_over(stretch.clone())) as f64).sum::<f64>() * (1.0 + 1e-5) < theta as f64;
                 if theta(sink).is_some_and(most) {
@@ -679,6 +693,9 @@ impl<'a, 's> Scan<'a, 's> {
 
         let (mut rows, mut other) = ([0u64; WINDOW as usize], [0u64; WINDOW as usize]);
         for b0 in (0..blocks).step_by(WINDOW as usize) {
+            if (self.seg.stop)() {
+                return;
+            }
             let n = ((b0 + WINDOW).min(blocks) - b0) as usize;
             let (rows, other) = (&mut rows[..n], &mut other[..n]);
             rows.fill(0);
@@ -796,6 +813,7 @@ fn emit(idx: &Index, b: u32, mut rows: u64, sink: &mut Sink) {
                 rows &= rows - 1;
             }
         }
+        Sink::Blocks(f) => f(idx, b, rows),
         Sink::Top { .. } => unreachable!("ranked sinks score rows instead"),
     }
 }

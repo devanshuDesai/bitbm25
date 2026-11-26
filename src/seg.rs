@@ -1050,6 +1050,7 @@ pub struct Index {
     crcs: Option<[u32; SECTIONS]>, // of each section, when opened from a file
     by_id: std::sync::OnceLock<Vec<u32>>, // rows sorted by id, built when a host first asks for a row
     header_crc: std::sync::OnceLock<u32>,  // the checksum of its file header: what names it (`identity`)
+    block_ids: std::sync::OnceLock<Vec<(u64, u64)>>, // per block, its rows' least and greatest id
 }
 
 /// An immutable segment: a set of rows, each the host's id and the terms of its text. Opened from
@@ -1448,6 +1449,20 @@ impl Index {
         })
     }
 
+    /// The least and greatest id of block `b`'s rows: the range a count asks a host about. Built
+    /// on first use, 16 bytes per block.
+    pub(crate) fn block_ids(&self, b: u32) -> (u64, u64) {
+        let all = self.block_ids.get_or_init(|| {
+            (0..self.blocks() as usize)
+                .map(|b| {
+                    let rows = b * 64..(b * 64 + 64).min(self.rows());
+                    rows.fold((u64::MAX, 0), |(lo, hi), r| (lo.min(self.id(r)), hi.max(self.id(r))))
+                })
+                .collect()
+        });
+        all[b as usize]
+    }
+
     /// How many bytes `write_to` writes: the header, then each section padded to 8 bytes.
     pub(crate) fn file_bytes(&self) -> u64 {
         DATA_AT as u64 + self.sections().iter().map(|s| (s.len() as u64).next_multiple_of(8)).sum::<u64>()
@@ -1538,6 +1553,7 @@ impl Index {
             crcs: Some(crcs),
             by_id: Default::default(),
             header_crc: Default::default(),
+            block_ids: Default::default(),
         };
         let _ = idx.header_crc.set(u32_at(HEADER_CRC_AT));
         let consistent = idx.dl.len() as u64 == rows
@@ -1795,6 +1811,7 @@ impl Assembler {
             crcs: None,
             by_id: Default::default(),
             header_crc: Default::default(),
+            block_ids: Default::default(),
         }
     }
 

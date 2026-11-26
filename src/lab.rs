@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use crate::{Index, Query};
+use std::io;
+
+use crate::Query;
+pub use crate::seg::{Index, Order};
 
 /// What the index is made of: sections, and postings by how they are stored.
 pub fn composition(idx: &Index) -> String {
@@ -86,4 +89,18 @@ pub fn work() -> [u64; 5] {
 /// The AND (or OR) of `words` as terms, without analysis: for text that is already terms.
 pub fn words(words: &[&str], and: bool) -> Query {
     Query::words(words, and)
+}
+
+/// The kernel's own entry points over raw segment views (segment, excluded-rows bitset), for
+/// experiments on its internals. Not part of the engine contract.
+pub fn top_k(segs: &[(&Index, &[u64])], q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
+    crate::top_k(segs, q, k)
+}
+
+pub fn top_k_exhaustive(segs: &[(&Index, &[u64])], q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
+    crate::top_k_exhaustive(segs, q, k)
+}
+
+pub fn count(segs: &[(&Index, &[u64])], q: &Query) -> io::Result<u64> {
+    crate::count(segs, q)
 }

@@ -18,7 +18,8 @@
 use std::io::{BufRead, BufReader};
 use std::time::Instant;
 
-use bitbm25::{Analyzer, Builder, Index, Order, Query};
+use bitbm25::lab::{Index, Order};
+use bitbm25::{Analyzer, Builder, Query};
 
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -53,9 +54,9 @@ fn main() -> std::io::Result<()> {
             while t0.elapsed().as_secs_f64() < secs {
                 for q in &qs {
                     if args[5] == "top10" {
-                        std::hint::black_box(bitbm25::top_k(&segs, q, 10)?);
+                        std::hint::black_box(bitbm25::lab::top_k(&segs, q, 10)?);
                     } else {
-                        std::hint::black_box(bitbm25::count(&segs, q)?);
+                        std::hint::black_box(bitbm25::lab::count(&segs, q)?);
                     }
                     n += 1;
                 }
@@ -83,10 +84,10 @@ fn main() -> std::io::Result<()> {
             for text in &args[3..] {
                 let q = Query::parse(&Analyzer::whitespace(), text)?;
                 let t0 = Instant::now();
-                std::hint::black_box(bitbm25::top_k(&segs, &q, 10)?);
+                std::hint::black_box(bitbm25::lab::top_k(&segs, &q, 10)?);
                 let top10 = t0.elapsed().as_secs_f64() * 1e3;
                 let t0 = Instant::now();
-                let n = bitbm25::count(&segs, &q)?;
+                let n = bitbm25::lab::count(&segs, &q)?;
                 println!("top-10 {top10:>9.1} ms  count {:>9.1} ms {n:>9} rows  {text}", t0.elapsed().as_secs_f64() * 1e3);
             }
         }
@@ -102,7 +103,7 @@ fn main() -> std::io::Result<()> {
                     bitbm25::lab::work();
                     let t0 = Instant::now();
                     for q in &qs {
-                        std::hint::black_box(bitbm25::top_k(&segs, q, 10)?);
+                        std::hint::black_box(bitbm25::lab::top_k(&segs, q, 10)?);
                     }
                     let (total, w) = (t0.elapsed().as_secs_f64() * 1e3, bitbm25::lab::work());
                     if total < best[0] {
@@ -120,7 +121,7 @@ fn main() -> std::io::Result<()> {
             let idx = Index::open(&args[2])?;
             let words: Vec<&str> = args[3..].iter().map(String::as_str).collect();
             bitbm25::lab::work();
-            let hits = bitbm25::top_k(&[(&idx, &[][..])], &bitbm25::lab::words(&words, std::env::var("AND").is_ok()), 10)?;
+            let hits = bitbm25::lab::top_k(&[(&idx, &[][..])], &bitbm25::lab::words(&words, std::env::var("AND").is_ok()), 10)?;
             let w = bitbm25::lab::work();
             println!("{hits:?}\nblocks scored {}, rows scored {}", w[3], w[4]);
         }
@@ -199,9 +200,9 @@ fn bench(index: &str, queries: &str, reps: usize) -> std::io::Result<()> {
                 for (q, b) in qs.iter().zip(&mut best) {
                     let t0 = Instant::now();
                     if mode == "top" {
-                        std::hint::black_box(bitbm25::top_k(&segs, q, k)?);
+                        std::hint::black_box(bitbm25::lab::top_k(&segs, q, k)?);
                     } else {
-                        std::hint::black_box(bitbm25::count(&segs, q)?);
+                        std::hint::black_box(bitbm25::lab::count(&segs, q)?);
                     }
                     *b = b.min(t0.elapsed().as_secs_f64() * 1e3);
                 }
@@ -212,7 +213,7 @@ fn bench(index: &str, queries: &str, reps: usize) -> std::io::Result<()> {
             // counts aren't checked here. `examples/verify.rs` checks both against the corpus itself.
             let exact = match mode {
                 "count" => "-",
-                _ if qs.iter().take(50).all(|q| bitbm25::top_k(&segs, q, k).unwrap() == bitbm25::top_k_exhaustive(&segs, q, k).unwrap()) => "same",
+                _ if qs.iter().take(50).all(|q| bitbm25::lab::top_k(&segs, q, k).unwrap() == bitbm25::lab::top_k_exhaustive(&segs, q, k).unwrap()) => "same",
                 _ => "DIFFERS",
             };
             if let Ok(path) = std::env::var("DUMP") {

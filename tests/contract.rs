@@ -5,7 +5,7 @@ use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use bitbm25::{oracle, Analyzer, BuildOptions, Builder, Params, Query, Segment};
+use bitbm25::{oracle, AllVisible, Analyzer, BuildOptions, Builder, Exclusion, Params, Part, Query, Search, Segment, Visibility};
 
 /// Every build knob the engine has, and the default: the suite runs once with each.
 const TUNINGS: [&str; 3] = ["", "order=length", "order=added"];
@@ -338,5 +338,394 @@ mod exclusions {
         let ex = seg.exclude(None, |id| id == ids[3]).unwrap();
         assert_eq!(ex.excluded(), 1);
         assert_eq!(seg.live_ids(Some(&ex)).count(), ids.len() - 1);
+    }
+}
+
+/// A test corpus split into parts: the parts, and every row as the oracle takes it.
+struct Corpus {
+    parts: Vec<Part>,
+    rows: Vec<(u64, String, bool)>,
+}
+
+impl Corpus {
+    /// `docs` as `n_parts` parts of different average lengths (each part's rows sorted by length,
+    /// then cut), ids from `id`, every row excluded whose id `excluded` says.
+    fn new(tuning: &str, docs: &[String], n_parts: usize, id: impl Fn(usize) -> u64, excluded: impl Fn(u64) -> bool) -> Corpus {
+        let mut order: Vec<usize> = (0..docs.len()).collect();
+        order.sort_by_key(|&i| (docs[i].len(), i));
+        let per = docs.len().div_ceil(n_parts.max(1)).max(1);
+        let mut parts = Vec::new();
+        let mut rows = Vec::new();
+        for chunk in order.chunks(per) {
+            let mut b = builder(tuning, true);
+            for &i in chunk {
+                b.add(id(i), &docs[i]).unwrap();
+                rows.push((id(i), docs[i].clone(), excluded(id(i))));
+            }
+            let seg = b.finish().unwrap();
+            let ex = seg.exclude(None, &excluded).unwrap();
+            parts.push(Part::new(seg, (ex.excluded() > 0).then_some(ex)));
+        }
+        Corpus { parts, rows }
+    }
+
+    fn oracle(&self, q: &Query) -> Vec<(u64, f64)> {
+        let rows: Vec<(u64, &str, bool)> = self.rows.iter().map(|r| (r.0, r.1.as_str(), r.2)).collect();
+        oracle::score(&rows, q, Params::default(), &Analyzer::whitespace())
+    }
+
+    fn search(&self, q: &Query) -> Search {
+        Search::new(self.parts.clone(), q.clone()).unwrap()
+    }
+}
+
+/// Every third id or so, by a hash.
+fn some(id: u64) -> bool {
+    id.wrapping_mul(0x9E3779B97F4A7C15) >> 61 < 2
+}
+
+mod exactness {
+    use super::*;
+
+    #[test]
+    fn random() {
+        let docs = oracle::corpus(6000, 17, 50);
+        for tuning in TUNINGS {
+            for n_parts in [1, 3, 7] {
+                let c = Corpus::new(tuning, &docs, n_parts, |i| i as u64 * 3 + 1, some);
+                for seed in 0..60 {
+                    let q = oracle::random_query(seed, 3);
+                    let want = c.oracle(&q);
+                    let s = c.search(&q);
+                    for k in [1, 2, 10, 100, 1000] {
+                        let got = s.top_k(k).unwrap();
+                        oracle::check_ranking(&got, &want, k).unwrap_or_else(|e| panic!("{tuning} {n_parts} {q:?} k={k}: {e}"));
+                        assert_eq!(oracle::top_k_exhaustive(&s, k).unwrap(), got, "pruning changed {q:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod splitting {
+    use super::*;
+
+    #[test]
+    fn same_rows_any_parts() {
+        let docs = oracle::corpus(5000, 23, 40);
+        for tuning in TUNINGS {
+            let splits: Vec<Corpus> = [1, 2, 5].iter().map(|&n| Corpus::new(tuning, &docs, n, |i| i as u64, some)).collect();
+            for seed in 100..140 {
+                let q = oracle::random_query(seed, 3);
+                let answers: Vec<(Vec<(u64, u32)>, u64)> = splits
+                    .iter()
+                    .map(|c| {
+                        let s = c.search(&q);
+                        (s.top_k(50).unwrap().into_iter().map(|(id, sc)| (id, sc.to_bits())).collect(), s.count(&mut AllVisible).unwrap())
+                    })
+                    .collect();
+                assert!(answers.windows(2).all(|w| w[0] == w[1]), "{tuning} {q:?}");
+            }
+        }
+    }
+}
+
+mod ids {
+    use super::*;
+
+    #[test]
+    fn extreme_and_reused() {
+        let docs = oracle::corpus(2000, 29, 30);
+        // 0, u64::MAX, ctid shapes with gaps, added in descending order
+        let id = |i: usize| match i {
+            0 => 0,
+            1 => u64::MAX,
+            2 => u64::MAX - 1,
+            _ => ((2000 - i as u64) << 16) | (i as u64 % 7),
+        };
+        for tuning in TUNINGS {
+            let c = Corpus::new(tuning, &docs, 2, id, |_| false);
+            for seed in 200..230 {
+                let q = oracle::random_query(seed, 2);
+                let s = c.search(&q);
+                oracle::check_ranking(&s.top_k(20).unwrap(), &c.oracle(&q), 20).unwrap_or_else(|e| panic!("{q:?}: {e}"));
+                assert_eq!(s.count(&mut AllVisible).unwrap(), c.oracle(&q).len() as u64);
+            }
+        }
+        // a reused id: excluded in the old part, live in the new one, returned once from the new
+        let old = segment("", &["apple apple".to_string(), "pear".to_string()], |i| [7, 8][i]);
+        let new = segment("", &["apple pear pear".to_string()], |_| 7);
+        let gone = old.exclude(None, |id| id == 7).unwrap();
+        let s = Search::new(vec![Part::new(old, Some(gone)), Part::new(new, None)], Query::Term("apple".into())).unwrap();
+        let hits = s.top_k(10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, 7);
+        let rows = [(7, "apple apple", true), (8, "pear", false), (7, "apple pear pear", false)];
+        let want = oracle::score(&rows, &Query::Term("apple".into()), Params::default(), &Analyzer::whitespace());
+        oracle::check_ranking(&hits, &want, 10).unwrap();
+    }
+}
+
+mod excluded_rows {
+    use super::*;
+
+    #[test]
+    fn not_returned_but_counted() {
+        let docs = oracle::corpus(3000, 31, 40);
+        for tuning in TUNINGS {
+            let c = Corpus::new(tuning, &docs, 3, |i| i as u64, some);
+            for seed in 300..330 {
+                let q = oracle::random_query(seed, 2);
+                let want = c.oracle(&q); // excluded rows in N, df and avgdl
+                let got = c.search(&q).top_k(100).unwrap();
+                assert!(got.iter().all(|(id, _)| !some(*id)));
+                oracle::check_ranking(&got, &want, 100).unwrap_or_else(|e| panic!("{q:?}: {e}"));
+            }
+        }
+    }
+}
+
+mod visibility {
+    use super::*;
+    use std::collections::HashSet;
+    use std::ops::RangeInclusive;
+
+    /// A host with some rows visible. `all_visible` answers truthfully, except where `fickle` makes
+    /// it say false (at random, or every other call); it records every range it said true to, and
+    /// every `count_visible` call.
+    struct Host {
+        visible: HashSet<u64>,
+        ids: Vec<u64>, // every id the host holds, sorted
+        fickle: u32,   // 0 truthful, 1 random falses, 2 alternate
+        calls: u64,
+        true_ranges: Vec<RangeInclusive<u64>>,
+        passed: Vec<Vec<u64>>,
+    }
+
+    impl Visibility for Host {
+        fn all_visible(&mut self, r: RangeInclusive<u64>) -> bool {
+            self.calls += 1;
+            let lo = self.ids.partition_point(|&i| i < *r.start());
+            let truth = self.ids[lo..].iter().take_while(|&&i| i <= *r.end()).all(|i| self.visible.contains(i));
+            let say = truth
+                && match self.fickle {
+                    0 => true,
+                    1 => self.calls.wrapping_mul(0x9E3779B97F4A7C15) >> 63 == 0,
+                    _ => self.calls.is_multiple_of(2),
+                };
+            if say {
+                self.true_ranges.push(r);
+            }
+            say
+        }
+        fn count_visible(&mut self, ids: &[u64]) -> io::Result<u64> {
+            self.passed.push(ids.to_vec());
+            Ok(ids.iter().filter(|i| self.visible.contains(i)).count() as u64)
+        }
+    }
+
+    fn check(c: &Corpus, q: &Query, fickle: u32, visible: impl Fn(u64) -> bool) {
+        let mut ids: Vec<u64> = c.rows.iter().map(|r| r.0).collect();
+        ids.sort_unstable();
+        let mut host = Host { visible: ids.iter().copied().filter(|&i| visible(i)).collect(), ids, fickle, calls: 0, true_ranges: vec![], passed: vec![] };
+        let got = c.search(q).count(&mut host).unwrap();
+        let matching: Vec<u64> = c.oracle(q).into_iter().map(|w| w.0).collect();
+        assert_eq!(got, matching.iter().filter(|i| host.visible.contains(i)).count() as u64, "{q:?}");
+        let in_true = |id: u64| host.true_ranges.iter().any(|r| r.contains(&id));
+        let mut seen = HashSet::new();
+        for call in &host.passed {
+            assert!(call.windows(2).all(|w| w[0] < w[1]), "ids ascend within a call");
+            for &id in call {
+                assert!(!in_true(id), "{id} lies in a range said true to, yet was passed");
+                assert!(seen.insert(id), "{id} passed twice");
+            }
+        }
+        let want: HashSet<u64> = matching.into_iter().filter(|&id| !in_true(id)).collect();
+        assert_eq!(seen, want, "every other matching row is passed exactly once");
+    }
+
+    #[test]
+    fn exact_under_random_maps() {
+        let docs = oracle::corpus(4000, 37, 40);
+        for tuning in TUNINGS {
+            let c = Corpus::new(tuning, &docs, 3, |i| ((i as u64 / 3) << 16) | (i as u64 % 3), some);
+            for seed in 400..420 {
+                let q = oracle::random_query(seed, 2);
+                for fickle in [0, 1] {
+                    check(&c, &q, fickle, |id| (id >> 16) % 5 != 0); // whole pages hidden
+                    check(&c, &q, fickle, |id| id.wrapping_mul(0x2545F4914F6CDD1D) >> 60 != 0); // scattered rows hidden
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fickle_host() {
+        let docs = oracle::corpus(3000, 41, 40);
+        for tuning in TUNINGS {
+            let c = Corpus::new(tuning, &docs, 2, |i| i as u64, |_| false);
+            for seed in 500..515 {
+                check(&c, &oracle::random_query(seed, 2), 2, |id| id % 97 != 0);
+            }
+        }
+    }
+
+    #[test]
+    fn all_visible_is_plain_count() {
+        let docs = oracle::corpus(3000, 43, 40);
+        for tuning in TUNINGS {
+            let c = Corpus::new(tuning, &docs, 3, |i| i as u64, some);
+            for seed in 600..640 {
+                let q = oracle::random_query(seed, 3);
+                assert_eq!(c.search(&q).count(&mut AllVisible).unwrap(), c.oracle(&q).len() as u64, "{q:?}");
+            }
+        }
+    }
+}
+
+mod cursor {
+    use super::*;
+
+    #[test]
+    fn prefixes_equal_top_k() {
+        let docs = oracle::corpus(5000, 47, 40);
+        for tuning in TUNINGS {
+            let c = Corpus::new(tuning, &docs, 3, |i| i as u64, some);
+            for seed in 700..715 {
+                let s = c.search(&oracle::random_query(seed, 2));
+                let all: Vec<(u64, f32)> = s.clone().cursor().map(Result::unwrap).collect();
+                for n in [1, 10, 11, 500] {
+                    let k = s.top_k(n).unwrap();
+                    assert_eq!(&all[..k.len()], &k[..]);
+                }
+                assert_eq!(all.len() as u64, s.count(&mut AllVisible).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn outlives_handles() {
+        let docs = oracle::corpus(3000, 53, 40);
+        let c = Corpus::new("", &docs, 2, |i| i as u64, some);
+        let q = Query::Or(vec![Query::Term("t0".into()), Query::Term("t1".into())]);
+        let want = c.oracle(&q).len();
+        let cursor = c.search(&q).cursor();
+        drop(c);
+        assert_eq!(cursor.map(Result::unwrap).count(), want);
+    }
+
+    #[test]
+    fn for_each_once_and_breaks() {
+        let docs = oracle::corpus(3000, 59, 40);
+        for tuning in TUNINGS {
+            let c = Corpus::new(tuning, &docs, 3, |i| i as u64, some);
+            let q = oracle::random_query(801, 2);
+            let s = c.search(&q);
+            let mut seen = Vec::new();
+            s.for_each(|id| {
+                seen.push(id);
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap();
+            seen.sort_unstable();
+            let mut want: Vec<u64> = c.oracle(&q).into_iter().map(|w| w.0).collect();
+            want.sort_unstable();
+            assert_eq!(seen, want);
+            let mut n = 0;
+            s.for_each(|_| {
+                n += 1;
+                if n == 5 { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+            })
+            .unwrap();
+            assert_eq!(n, 5.min(want.len()));
+        }
+    }
+}
+
+mod interrupts {
+    use super::*;
+
+    #[test]
+    fn search() {
+        let docs = oracle::corpus(4000, 61, 40);
+        let c = Corpus::new("", &docs, 2, |i| i as u64, |_| false);
+        let q = Query::Or(vec![Query::Term("t0".into()), Query::Term("t3".into())]);
+        let s = c.search(&q).interrupt(|| true);
+        assert_eq!(s.top_k(10).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(s.count(&mut AllVisible).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(s.for_each(|_| std::ops::ControlFlow::Continue(())).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        // true after the first refill: the hits already read stay, then an Err item, then the end
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let f = flag.clone();
+        let mut cur = c.search(&q).interrupt(move || f.load(Ordering::Relaxed)).cursor();
+        assert!(cur.next().unwrap().is_ok());
+        flag.store(true, Ordering::Relaxed);
+        let mut ok = 1;
+        let err = loop {
+            match cur.next() {
+                Some(Ok(_)) => ok += 1,
+                Some(Err(e)) => break e,
+                None => panic!("the cursor ended without the error"),
+            }
+        };
+        assert!(ok > 0);
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(cur.next().is_none());
+    }
+}
+
+mod matching {
+    use super::*;
+
+    #[test]
+    fn matcher_agrees_with_search() {
+        let docs = oracle::corpus(2000, 67, 30);
+        let c = Corpus::new("", &docs, 2, |i| i as u64, |_| false);
+        let a = Analyzer::whitespace();
+        for seed in 900..1000 {
+            let q = oracle::random_query(seed, 3);
+            let m = q.matcher().unwrap();
+            let mut hits = std::collections::HashSet::new();
+            c.search(&q).for_each(|id| {
+                hits.insert(id);
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap();
+            for (id, text, _) in &c.rows {
+                assert_eq!(m.matches(&a, text), hits.contains(id), "{q:?} on row {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_queries() {
+        let docs = oracle::corpus(500, 71, 20);
+        let c = Corpus::new("", &docs, 2, |i| i as u64, |_| false);
+        let stop: Analyzer = "standard stop=english".parse().unwrap();
+        for q in [Query::parse_tin(&TIN_UNICODE.parse().unwrap(), "!!").unwrap(), Query::parse_tin(&stop, "the of and").unwrap()] {
+            let s = c.search(&q);
+            assert!(s.top_k(10).unwrap().is_empty());
+            assert_eq!(s.count(&mut AllVisible).unwrap(), 0);
+            assert_eq!(s.clone().cursor().count(), 0);
+            s.for_each(|_| panic!("nothing matches")).unwrap();
+            assert!(c.rows.iter().all(|(_, t, _)| !q.matcher().unwrap().matches(&Analyzer::whitespace(), t)));
+        }
+    }
+}
+
+mod types {
+    use super::*;
+
+    #[test]
+    fn send_sync() {
+        fn both<T: Send + Sync + 'static>() {}
+        fn send<T: Send + 'static>() {}
+        both::<Segment>();
+        both::<Exclusion>();
+        both::<Search>();
+        both::<bitbm25::Matcher>();
+        both::<Part>();
+        send::<bitbm25::Cursor>();
     }
 }

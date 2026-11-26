@@ -6,7 +6,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::{Analyzer, Params, Query};
+use std::io;
+
+use crate::{Analyzer, Params, Query, Search};
 
 /// Every matching, unexcluded row of `rows` (id, text, excluded) as (id, score): score descending,
 /// then id ascending. Statistics (N, df, average length) count every row, excluded ones too.
@@ -15,6 +17,12 @@ pub fn score(rows: &[(u64, &str, bool)], q: &Query, p: Params, a: &Analyzer) -> 
     let mut out = brute_rows(&live, q, p, a);
     out.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
     out
+}
+
+/// `s.top_k(k)` scoring every match instead of stopping early: the same answer, slowly.
+#[cfg(feature = "oracle")]
+pub fn top_k_exhaustive(s: &Search, k: usize) -> io::Result<Vec<(u64, f32)>> {
+    s.exhaustive(k)
 }
 
 /// Whether `got`, a top-k answer, agrees with `want` (from `score`) under the contract's rule:

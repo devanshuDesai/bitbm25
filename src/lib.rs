@@ -24,7 +24,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::fs::File;
 use std::io::{self, BufWriter};
-use std::ops::Deref;
+use std::ops::{ControlFlow, Deref, RangeInclusive};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -47,7 +47,8 @@ pub use collection::Collection;
 pub use exclusion::Exclusion;
 pub use highlight::{highlight, snippet};
 pub use query::{Matcher, Query};
-pub use seg::{BuildOptions, Builder, Index, Order, Segment, SegmentInfo};
+pub use seg::{BuildOptions, Builder, Segment, SegmentInfo};
+pub(crate) use seg::{Index, Order};
 
 use scan::{QTerm, Seg, Sink};
 use seg::SHIFT;
@@ -194,47 +195,255 @@ impl<T: Plain> Arr<T> {
     }
 }
 
-/// A segment as a query sees it: its index, and the rows to leave out as one bit per row (empty
-/// if none). The host decides what is left out: deleted rows, or any filter of its own. Bit `r` is
-/// the index's row `r`, which is not the `r`-th row added (rows are kept in order of length unless
-/// built with `Order::Added`): find a row with `Index::row_of(id)`.
-pub type SegView<'a> = (&'a Index, &'a [u64]);
+/// A segment as a query sees it, inside the crate: its index, and the rows to leave out as one
+/// bit per row (empty if none).
+pub(crate) type SegView<'a> = (&'a Index, &'a [u64]);
 
-/// Exact BM25 top-k over `segs` as (id, score), best first; ties on score go to the lower id.
-/// Statistics (row count, document frequencies, average length) cover every row of every segment,
-/// left-out rows included. Fails on a query that fails `Query::check` (as `parse`'s output never
-/// does) or whose patterns are past `expand`'s limits, and on segments built with different k1/b.
-pub fn top_k(segs: &[SegView], q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
-    search(segs, &*expand(segs, q)?, k, true)
+/// Never stops a scan: for the crate's own callers, which have no interrupt.
+const NEVER: &dyn Fn() -> bool = &|| false;
+
+/// Exact BM25 top-k over `segs`, the crate's own entry point (`Search::top_k` for hosts).
+pub(crate) fn top_k(segs: &[SegView], q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
+    search(segs, &*expand(segs, q)?, k, true, NEVER)
 }
 
 /// `top_k` scoring every match instead of stopping early: the same answer, slowly. For checking.
-pub fn top_k_exhaustive(segs: &[SegView], q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
-    search(segs, &*expand(segs, q)?, k, false)
+pub(crate) fn top_k_exhaustive(segs: &[SegView], q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
+    search(segs, &*expand(segs, q)?, k, false, NEVER)
 }
 
 /// Exact number of matching rows.
-pub fn count(segs: &[SegView], q: &Query) -> io::Result<u64> {
-    let q = &*expand(segs, q)?;
+pub(crate) fn count(segs: &[SegView], q: &Query) -> io::Result<u64> {
+    count_with(segs, &*expand(segs, q)?, NEVER)
+}
+
+fn count_with(segs: &[SegView], q: &Query, stop: &dyn Fn() -> bool) -> io::Result<u64> {
     let Some((plan, st, sps)) = prepare(segs, q)? else { return Ok(0) };
     let mut n = 0;
     for (&(idx, del), sp) in segs.iter().zip(&sps).filter(|(_, sp)| sp.live) {
         match (&plan.shape, &sp.terms[..]) {
             (Shape::Any, [Some(t)]) if del.is_empty() => n += t.p.df as u64, // one term, nothing left out
-            _ => scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos }, &plan.shape, &mut Sink::Count(&mut n)),
+            _ => scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, stop }, &plan.shape, &mut Sink::Count(&mut n)),
         }
     }
     Ok(n)
 }
 
 /// Calls `f(id)` for every matching row, unscored: segment by segment, in row order.
-pub fn for_each_match(segs: &[SegView], q: &Query, mut f: impl FnMut(u64)) -> io::Result<()> {
-    let q = &*expand(segs, q)?;
+#[cfg(test)]
+pub(crate) fn for_each_match(segs: &[SegView], q: &Query, mut f: impl FnMut(u64)) -> io::Result<()> {
+    visit(segs, &*expand(segs, q)?, &mut Sink::Each(&mut f), NEVER)
+}
+
+/// Runs `sink` over every live segment's matches of `q` (already expanded).
+fn visit(segs: &[SegView], q: &Query, sink: &mut Sink, stop: &dyn Fn() -> bool) -> io::Result<()> {
     let Some((plan, st, sps)) = prepare(segs, q)? else { return Ok(()) };
     for (&(idx, del), sp) in segs.iter().zip(&sps).filter(|(_, sp)| sp.live) {
-        scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos }, &plan.shape, &mut Sink::Each(&mut f));
+        if stop() {
+            break;
+        }
+        scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, stop }, &plan.shape, sink);
     }
     Ok(())
+}
+
+/// One part of what a search reads: a segment, and the rows of it to leave out.
+#[non_exhaustive]
+#[derive(Clone)]
+pub struct Part {
+    pub segment: Segment,
+    pub exclusion: Option<Exclusion>,
+}
+
+impl Part {
+    pub fn new(segment: Segment, exclusion: Option<Exclusion>) -> Part {
+        Part { segment, exclusion }
+    }
+}
+
+type Interrupt = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// A query over a list of parts: what a host searches. It owns what it reads (segments are cheap
+/// to clone), so it and its cursor can live in the host's own state. `Clone`, `Send + Sync`.
+///
+/// Every search follows the contract's scoring rules: statistics (N, each term's df, the average
+/// length) count every row of every part, excluded rows included; a row scores the sum over the
+/// distinct positive terms it holds of `idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * len / avglen))`,
+/// with `idf = ln(1 + (N - df + 0.5) / (df + 0.5))`; ties go to the lower id; pruning never changes
+/// an answer. An id may stand in several parts but must be unexcluded in at most one.
+#[derive(Clone)]
+pub struct Search {
+    parts: Arc<[Part]>,
+    q: Arc<Query>, // its patterns expanded against the parts' terms, once
+    stop: Option<Interrupt>,
+}
+
+impl Search {
+    /// Checks the query and the parts and expands the query's patterns into the parts' terms.
+    /// Fails (`InvalidInput`) on a query that fails `Query::check`, patterns past their limits,
+    /// parts with different k1/b, or an exclusion of another segment; `Unsupported` for a phrase
+    /// over parts without positions.
+    pub fn new(parts: Vec<Part>, q: Query) -> io::Result<Search> {
+        if let Some(p) = parts.iter().find(|p| p.exclusion.as_ref().is_some_and(|e| !e.belongs_to(p.segment.index()))) {
+            return Err(bad_input(format!("a part's exclusion belongs to another segment than its own ({} rows)", p.segment.index().rows())));
+        }
+        let q = {
+            let views = views(&parts);
+            let q = expand(&views, &q)?.into_owned();
+            prepare(&views, &q)?;
+            q
+        };
+        Ok(Search { parts: parts.into(), q: Arc::new(q), stop: None })
+    }
+
+    /// Calls `f` between bounded pieces of work in every call on this search and its cursor, which
+    /// then fail with `Interrupted` (returning nothing partial) as soon as it returns true.
+    pub fn interrupt(mut self, f: impl Fn() -> bool + Send + Sync + 'static) -> Search {
+        self.stop = Some(Arc::new(f));
+        self
+    }
+
+    fn interrupted(&self) -> bool {
+        self.stop.as_ref().is_some_and(|f| f())
+    }
+
+    fn check(&self) -> io::Result<()> {
+        match self.interrupted() {
+            true => Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted")),
+            false => Ok(()),
+        }
+    }
+
+    /// The best `k` matches as (id, score): score descending, ties to the lower id.
+    pub fn top_k(&self, k: usize) -> io::Result<Vec<(u64, f32)>> {
+        self.check()?;
+        let stop = || self.interrupted();
+        let hits = search(&views(&self.parts), &self.q, k, true, &stop)?;
+        self.check().map(|_| hits)
+    }
+
+    /// Every match, best first, for as long as the caller reads (a host that drops rows after the
+    /// index can't know k up front). It owns its search.
+    pub fn cursor(self) -> Cursor {
+        Cursor { s: self, k: 0, hits: Vec::new(), pos: 0, done: false }
+    }
+
+    /// The matching, unexcluded rows that `vis` says are visible. A matching row whose id lies in
+    /// any range `vis.all_visible` said true to during this count is counted without being passed
+    /// to `count_visible`; every other one is passed to `count_visible` exactly once, ids ascending
+    /// within each call. How rows are grouped into ranges is the engine's business.
+    pub fn count(&self, vis: &mut impl Visibility) -> io::Result<u64> {
+        self.check()?;
+        let stop = || self.interrupted();
+        let views = views(&self.parts);
+        if vis.sees_everything() {
+            let n = count_with(&views, &self.q, &stop)?;
+            return self.check().map(|_| n);
+        }
+        // Each block's rows as one range (of all its rows' ids, so wider than its matches).
+        let (mut sure, mut ranges, mut rest): (u64, Vec<(u64, u64)>, Vec<u64>) = (0, Vec::new(), Vec::new());
+        visit(
+            &views,
+            &self.q,
+            &mut Sink::Blocks(&mut |idx, b, rows| {
+                let (lo, hi) = idx.block_ids(b);
+                if vis.all_visible(lo..=hi) {
+                    sure += rows.count_ones() as u64;
+                    ranges.push((lo, hi));
+                } else {
+                    let mut m = rows;
+                    while m != 0 {
+                        rest.push(idx.id((b << seg::SHIFT | m.trailing_zeros()) as usize));
+                        m &= m - 1;
+                    }
+                }
+            }),
+            &stop,
+        )?;
+        self.check()?;
+        // A row of a block said false to may lie in another block's range said true to: it is
+        // counted from that answer, not passed on.
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (lo, hi) in ranges {
+            match merged.last_mut() {
+                Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
+                _ => merged.push((lo, hi)),
+            }
+        }
+        let covered = |id: u64| merged.partition_point(|r| r.1 < id) < merged.len() && merged[merged.partition_point(|r| r.1 < id)].0 <= id;
+        let before = rest.len();
+        rest.retain(|&id| !covered(id));
+        sure += (before - rest.len()) as u64;
+        rest.sort_unstable();
+        for chunk in rest.chunks(1 << 16) {
+            self.check()?;
+            sure += vis.count_visible(chunk)?;
+        }
+        Ok(sure)
+    }
+
+    /// Calls `f` with every matching, unexcluded row's id, in no promised order, until it returns
+    /// `Break`.
+    pub fn for_each(&self, mut f: impl FnMut(u64) -> ControlFlow<()>) -> io::Result<()> {
+        self.check()?;
+        let done = std::cell::Cell::new(false);
+        let stop = || done.get() || self.interrupted();
+        visit(
+            &views(&self.parts),
+            &self.q,
+            &mut Sink::Each(&mut |id| {
+                if !done.get() && f(id).is_break() {
+                    done.set(true);
+                }
+            }),
+            &stop,
+        )?;
+        match done.get() {
+            true => Ok(()),
+            false => self.check(),
+        }
+    }
+
+    #[cfg(feature = "oracle")]
+    pub(crate) fn exhaustive(&self, k: usize) -> io::Result<Vec<(u64, f32)>> {
+        search(&views(&self.parts), &self.q, k, false, NEVER)
+    }
+}
+
+/// The parts as the scan reads them.
+fn views(parts: &[Part]) -> Vec<SegView<'_>> {
+    parts.iter().map(|p| (p.segment.index(), p.exclusion.as_ref().map_or(&[][..], |e| &e.bits[..]))).collect()
+}
+
+/// What a host says about which rows its reader can see (in Postgres, the heap under a snapshot).
+pub trait Visibility {
+    /// True only if every row with an id in `ids` is visible; may say false whenever unsure.
+    /// Should cost about one host lookup per unit of visibility (a heap page) the range spans.
+    fn all_visible(&mut self, ids: RangeInclusive<u64>) -> bool;
+    /// How many of `ids` (ascending, distinct) are visible. May be expensive.
+    fn count_visible(&mut self, ids: &[u64]) -> io::Result<u64>;
+    /// Whether every row is visible, so a count needs no questions at all (`AllVisible`).
+    #[doc(hidden)]
+    fn sees_everything(&self) -> bool {
+        false
+    }
+}
+
+/// Every row is visible: `Search::count` with it is a plain count of matches.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AllVisible;
+
+impl Visibility for AllVisible {
+    fn all_visible(&mut self, _: RangeInclusive<u64>) -> bool {
+        true
+    }
+    fn count_visible(&mut self, ids: &[u64]) -> io::Result<u64> {
+        Ok(ids.len() as u64)
+    }
+    fn sees_everything(&self) -> bool {
+        true
+    }
 }
 
 /// Most patterns a query may hold: each may read a whole lexicon (one that fixes no start does),
@@ -255,7 +464,7 @@ const MAX_TERMS: usize = 1 << 13;
 /// than 8,192 terms (a term that several patterns of one OR match counts once). Each row of `segs`
 /// matches what this returns as it matches `q`: a host re-checking many rows calls `Query::matches`
 /// on this, which looks terms up, where on `q` it would build the patterns again for every row.
-pub fn expand<'q>(segs: &[SegView], q: &'q Query) -> io::Result<Cow<'q, Query>> {
+pub(crate) fn expand<'q>(segs: &[SegView], q: &'q Query) -> io::Result<Cow<'q, Query>> {
     /// The OR of `qs`, its patterns replaced by the terms they match; `left` is how many more terms
     /// the query's patterns may stand for.
     fn or(segs: &[SegView], qs: &[Query], left: &mut usize) -> io::Result<Query> {
@@ -315,7 +524,7 @@ pub fn expand<'q>(segs: &[SegView], q: &'q Query) -> io::Result<Cow<'q, Query>> 
     }
 }
 
-fn search(segs: &[SegView], q: &Query, k: usize, prune: bool) -> io::Result<Vec<(u64, f32)>> {
+fn search(segs: &[SegView], q: &Query, k: usize, prune: bool, stop: &dyn Fn() -> bool) -> io::Result<Vec<(u64, f32)>> {
     let Some((plan, st, sps)) = prepare(segs, q)? else { return Ok(vec![]) };
     if k == 0 {
         return Ok(vec![]);
@@ -323,45 +532,46 @@ fn search(segs: &[SegView], q: &Query, k: usize, prune: bool) -> io::Result<Vec<
     let mut top = TopK { k, heap: BinaryHeap::with_capacity(k.saturating_add(1).min(1 << 16)) };
     for (&(idx, del), sp) in segs.iter().zip(&sps).filter(|(_, sp)| sp.live) {
         // the k-th score carries over, so later segments prune more
-        scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos }, &plan.shape, &mut Sink::Top { top: &mut top, prune });
+        scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, stop }, &plan.shape, &mut Sink::Top { top: &mut top, prune });
     }
     Ok(top.into_sorted())
 }
 
-/// Matches best first, for as long as the caller asks: for a host that drops some rows after the
-/// index (Postgres re-checks each row's visibility) and so can't know k up front. When its hits run
-/// out it reruns top-k with k doubled; ties break on the lower id, so the first k of top-2k are
-/// top-k and the stream never repeats or skips a row. Reading n hits costs a top-k for each k up to
-/// about 2n: two to four times one top-n, measured (a top-k gets slower as k grows).
-pub struct Cursor<'a> {
-    segs: &'a [SegView<'a>],
-    q: Cow<'a, Query>, // its patterns expanded, once
+/// Matches best first, for as long as the caller asks (`Search::cursor`). When its hits run out it
+/// reruns top-k with k doubled; ties break on the lower id, so the first k of top-2k are top-k and
+/// the stream never repeats or skips a row. Reading n hits costs a top-k for each k up to about
+/// 2n. A refill that fails (`Interrupted`, say) is yielded as an error, and the cursor then ends.
+pub struct Cursor {
+    s: Search,
     k: usize,
     hits: Vec<(u64, f32)>,
     pos: usize,
+    done: bool,
 }
 
-impl<'a> Cursor<'a> {
-    /// Fails as `top_k` does.
-    pub fn new(segs: &'a [SegView<'a>], q: &'a Query) -> io::Result<Cursor<'a>> {
-        let (q, k) = (expand(segs, q)?, 10);
-        let hits = search(segs, &q, k, true)?;
-        Ok(Cursor { segs, q, k, hits, pos: 0 })
-    }
-}
+impl Iterator for Cursor {
+    type Item = io::Result<(u64, f32)>;
 
-impl Iterator for Cursor<'_> {
-    type Item = (u64, f32);
-
-    fn next(&mut self) -> Option<(u64, f32)> {
-        if self.pos == self.hits.len() && self.hits.len() == self.k {
-            self.k = self.k.saturating_mul(2);
-            let err = "the query and segments already passed in Cursor::new";
-            self.hits = search(self.segs, &self.q, self.k, true).expect(err);
+    fn next(&mut self) -> Option<io::Result<(u64, f32)>> {
+        if self.done {
+            return None;
         }
-        let hit = self.hits.get(self.pos).copied()?;
+        if self.pos == self.hits.len() && self.hits.len() == self.k {
+            self.k = if self.k == 0 { 10 } else { self.k.saturating_mul(2) };
+            match self.s.top_k(self.k) {
+                Ok(hits) => self.hits = hits,
+                Err(e) => {
+                    self.done = true;
+                    return Some(Err(e));
+                }
+            }
+        }
+        let Some(&hit) = self.hits.get(self.pos) else {
+            self.done = true;
+            return None;
+        };
         self.pos += 1;
-        Some(hit)
+        Some(Ok(hit))
     }
 }
 
@@ -472,7 +682,7 @@ fn prepare<'q, 'a>(segs: &'a [SegView<'a>], q: &'q Query) -> io::Result<Option<(
     }
     let plan = Plan::new(q);
     if plan.positional && segs.iter().any(|(s, _)| !s.has_positions()) {
-        return Err(bad_input("phrase queries need an index that stores positions"));
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "phrase queries need segments that store positions"));
     }
     let metas: Vec<Vec<Option<seg::Meta>>> = segs.iter().map(|(s, _)| plan.terms.iter().map(|t| s.lookup(t.as_bytes())).collect()).collect();
     let df: Vec<usize> = (0..plan.n_pos).map(|j| metas.iter().map(|m| m[j].map_or(0, |m| m.df as usize)).sum()).collect();
@@ -1449,7 +1659,6 @@ mod tests {
                 top_k_exhaustive(&views, &q, 10).err(),
                 count(&views, &q).err(),
                 for_each_match(&views, &q, |_| ()).err(),
-                Cursor::new(&views, &q).err(),
             ];
             assert!(errors.iter().all(|e| e.as_ref().is_some_and(|e| e.kind() == io::ErrorKind::InvalidInput)), "{q:?}");
         }
@@ -1487,7 +1696,6 @@ mod tests {
                 top_k_exhaustive(&views, q, 10).err(),
                 count(&views, q).err(),
                 for_each_match(&views, q, |_| ()).err(),
-                Cursor::new(&views, q).err(),
             ];
             assert!(errors.iter().all(|e| e.as_ref().is_some_and(|e| e.kind() == io::ErrorKind::InvalidInput)), "{q:?}");
         }
@@ -1561,20 +1769,21 @@ mod tests {
     #[test]
     fn cursor_is_the_ranked_list() {
         let docs = corpus(3_000, 4, 40);
-        let a = Index::build(&docs);
-        let views = [(&a, &[][..])];
+        let seg = Segment(Arc::new(Index::build(&docs)));
+        let views = [(seg.index(), &[][..])];
         let pattern = Query::And(vec![Query::Prefix("t1".into()), Query::Not(Box::new(Query::Wildcard("t?".into())))]);
         let words = [Query::words(&["t0", "t1"], false), Query::words(&["t2", "t3"], true)];
         let queries = words.into_iter().chain([random_query(7, 3), Query::Or(vec![]), pattern]);
+        let search = |q: &Query| Search::new(vec![Part::new(seg.clone(), None)], q.clone()).unwrap();
         for q in queries {
             let all = top_k(&views, &q, usize::MAX).unwrap(); // every match, best first
-            let streamed: Vec<_> = Cursor::new(&views, &q).unwrap().collect();
+            let streamed: Vec<_> = search(&q).cursor().map(Result::unwrap).collect();
             assert_eq!(streamed, all);
             for n in [1, 10, 11, 37] {
-                assert_eq!(Cursor::new(&views, &q).unwrap().take(n).collect::<Vec<_>>(), all[..n.min(all.len())]);
+                assert_eq!(search(&q).cursor().take(n).map(Result::unwrap).collect::<Vec<_>>(), all[..n.min(all.len())]);
             }
         }
-        assert!(Cursor::new(&views, &Query::Not(Box::new(Query::words(&["t0"], false)))).is_err());
+        assert!(Search::new(vec![Part::new(seg, None)], Query::Not(Box::new(Query::words(&["t0"], false)))).is_err());
     }
 
     #[test]

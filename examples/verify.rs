@@ -13,7 +13,7 @@
 use std::collections::{BinaryHeap, HashMap};
 use std::io::{BufRead, BufReader};
 
-use bitbm25::{Index, Query};
+use bitbm25::{AllVisible, Part, Query, Search, Segment};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -264,8 +264,8 @@ fn main() -> std::io::Result<()> {
 
     // the kernel: the given index, or (SPLIT=<len>) two segments built here, rows shorter than <len>
     // words and the rest, under the directory <index>; EXCL=<m> leaves out rows whose line % m == 3
-    let idxs: Vec<Index> = match std::env::var("SPLIT").ok().map(|v| v.parse::<usize>().unwrap()) {
-        None => vec![Index::open(index)?],
+    let idxs: Vec<Segment> = match std::env::var("SPLIT").ok().map(|v| v.parse::<usize>().unwrap()) {
+        None => vec![Segment::open(index)?],
         Some(split) => {
             std::fs::create_dir_all(index)?;
             let mut out = Vec::new();
@@ -286,38 +286,29 @@ fn main() -> std::io::Result<()> {
                     bitbm25::build_file(&path, rows, builder, 4)?;
                     eprintln!("built {name} in {:.0} s", t0.elapsed().as_secs_f64());
                 }
-                out.push(Index::open(&path)?);
+                out.push(Segment::open(&path)?);
             }
             out
         }
     };
-    assert_eq!(idxs.iter().map(|i| i.rows()).sum::<usize>(), n, "the segments hold the corpus prefix");
-    let dels: Vec<Vec<u64>> = idxs
-        .iter()
-        .map(|i| match excl {
-            None => Vec::new(),
-            Some(_) => {
-                let mut d = vec![0u64; i.rows().div_ceil(64)];
-                for r in 0..i.rows() {
-                    if gone(i.id(r) as usize) {
-                        d[r / 64] |= 1 << (r % 64);
-                    }
-                }
-                d
-            }
-        })
-        .collect();
-    for (i, idx) in idxs.iter().enumerate() {
-        eprintln!("segment {i}: {} rows, {} excluded", idx.rows(), dels[i].iter().map(|w| w.count_ones()).sum::<u32>());
+    assert_eq!(idxs.iter().map(|i| i.info().rows as usize).sum::<usize>(), n, "the segments hold the corpus prefix");
+    let mut parts = Vec::new();
+    for (i, seg) in idxs.into_iter().enumerate() {
+        let ex = match excl {
+            None => None,
+            Some(_) => Some(seg.exclude(None, |id| gone(id as usize))?),
+        };
+        eprintln!("segment {i}: {} rows, {} excluded", seg.info().rows, ex.as_ref().map_or(0, |e| e.excluded()));
+        parts.push(Part::new(seg, ex));
     }
-    let segs: Vec<(&Index, &[u64])> = idxs.iter().zip(&dels).map(|(i, d)| (i, &d[..])).collect();
     let (mut bad, mut checked) = (0, 0);
     let mut by_kind: HashMap<String, (usize, usize, usize)> = HashMap::new(); // (queries, count mismatches, top-k mismatches)
     for (qi, (q, heap)) in qs.iter().zip(heaps).enumerate() {
         let want: Vec<(u64, u32)> = heap.into_sorted_vec().into_iter().map(|Hit(s, id)| (id, s.to_bits())).collect();
         let e = by_kind.entry(q.name.clone()).or_default();
         e.0 += 1;
-        let got_count = bitbm25::count(&segs, &q.q)?;
+        let search = Search::new(parts.clone(), q.q.clone())?;
+        let got_count = search.count(&mut AllVisible)?;
         if got_count != counts[qi] {
             e.1 += 1;
             bad += 1;
@@ -326,7 +317,7 @@ fn main() -> std::io::Result<()> {
             }
         }
         for k in [1usize, 2, 10, 100, 1000] {
-            let got: Vec<(u64, u32)> = bitbm25::top_k(&segs, &q.q, k)?.into_iter().map(|(id, s)| (id, s.to_bits())).collect();
+            let got: Vec<(u64, u32)> = search.top_k(k)?.into_iter().map(|(id, s)| (id, s.to_bits())).collect();
             let exp = &want[..k.min(want.len())];
             checked += 1;
             if got != exp {
