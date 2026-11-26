@@ -23,6 +23,7 @@ const MAX_DEPTH: usize = 64;
 const MAX_WILDCARD: usize = 256;
 
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Query {
     Term(String),
     /// These terms one after another, with nothing between. Needs an index that stores positions.
@@ -118,8 +119,37 @@ impl Query {
         Ok(q)
     }
 
+    /// Reads TIN's query language, the subset this engine answers (see `tin.rs`): juxtaposition and
+    /// `AND` intersect, `OR` unites, `AND NOT` excludes, `( )` groups, `[a, b]` is `a OR b` and
+    /// `ALL OF [a b]` is `a AND b`; `CONTAINS a` is `a`. Keywords are upper case. A word goes through
+    /// `analyzer`: one that yields no terms is dropped, and one that yields several is refused (TIN
+    /// reads it as a phrase). Every other TIN construct is refused with an error naming it, so a
+    /// valid TIN query either means here what it means in TIN or fails. Errors are `InvalidInput`.
+    pub fn parse_tin(analyzer: &Analyzer, text: &str) -> io::Result<Query> {
+        crate::tin::parse(analyzer, text)
+    }
+
+    /// What tests one row, from its text alone, against this query: the recheck a host runs when
+    /// it has a row's text but no index. Its patterns are compiled once, here. It agrees with a
+    /// search on every row, given the analyzer the row was indexed with. Fails as `check` does.
+    pub fn matcher(&self) -> io::Result<Matcher> {
+        self.check()?;
+        fn walk(q: &Query, out: &mut Vec<Pattern>) -> io::Result<()> {
+            match q {
+                Query::Term(_) | Query::Phrase(_) => Ok(()),
+                Query::And(qs) | Query::Or(qs) => qs.iter().try_for_each(|q| walk(q, out)),
+                Query::Not(q) => walk(q, out),
+                pattern => Ok(out.extend(pattern.pattern()?)),
+            }
+        }
+        let mut patterns = Vec::new();
+        walk(self, &mut patterns)?;
+        Ok(Matcher { q: self.clone(), patterns })
+    }
+
     /// The AND (or OR) of `words` as terms, without analysis: for text that is already terms.
-    pub fn words(words: &[&str], and: bool) -> Query {
+    #[cfg(any(test, feature = "python", feature = "lab"))]
+    pub(crate) fn words(words: &[&str], and: bool) -> Query {
         let terms = words.iter().map(|w| Query::Term(w.to_string())).collect();
         if and { Query::And(terms) } else { Query::Or(terms) }
     }
@@ -127,21 +157,22 @@ impl Query {
     /// Whether a row with these terms (from the same analyzer as the index) matches. A query that
     /// fails `check` matches nothing. Each pattern is built on every call, a regex compiled: to
     /// re-check many rows, call this on what `expand` makes of the query instead.
-    pub fn matches(&self, terms: &[String]) -> bool {
+    pub(crate) fn matches(&self, terms: &[String]) -> bool {
         let set: HashSet<&str> = terms.iter().map(String::as_str).collect();
-        self.check_shape().is_ok() && self.eval(&set, terms).unwrap_or(false)
+        self.check_shape().is_ok() && self.eval(&set, terms, &mut |p| p.pattern()).unwrap_or(false)
     }
 
-    /// `row` is the row's terms in order, `set` the same as a set. Reads every part, so that a
-    /// pattern that fails to build fails the query wherever it sits, and builds each pattern once.
-    fn eval(&self, set: &HashSet<&str>, row: &[String]) -> io::Result<bool> {
+    /// `row` is the row's terms in order, `set` the same as a set. Reads every part, in order, so
+    /// that a pattern that fails to build fails the query wherever it sits; `pattern` builds (or
+    /// hands out, already built) each pattern node's matcher as it is reached.
+    fn eval(&self, set: &HashSet<&str>, row: &[String], pattern: &mut dyn FnMut(&Query) -> io::Result<Option<Pattern>>) -> io::Result<bool> {
         Ok(match self {
             Query::Term(t) => set.contains(t.as_str()),
             Query::Phrase(ts) => places(row, ts).next().is_some(),
-            Query::And(qs) => qs.iter().try_fold(!qs.is_empty(), |all, q| q.eval(set, row).map(|m| all & m))?,
-            Query::Or(qs) => qs.iter().try_fold(false, |any, q| q.eval(set, row).map(|m| any | m))?,
-            Query::Not(q) => !q.eval(set, row)?,
-            pattern => pattern.matcher()?.is_some_and(|mut m| set.iter().any(|t| m.matches(t.as_bytes()))),
+            Query::And(qs) => qs.iter().try_fold(!qs.is_empty(), |all, q| q.eval(set, row, pattern).map(|m| all & m))?,
+            Query::Or(qs) => qs.iter().try_fold(false, |any, q| q.eval(set, row, pattern).map(|m| any | m))?,
+            Query::Not(q) => !q.eval(set, row, pattern)?,
+            node => pattern(node)?.is_some_and(|mut m| set.iter().any(|t| m.matches(t.as_bytes()))),
         })
     }
 
@@ -173,7 +204,7 @@ impl Query {
                 let positive = qs.iter().any(|q| !matches!(q, Query::Not(_)));
                 qs.iter().try_for_each(|q| q.check_at(depth + 1, positive, build))
             }
-            pattern if build => pattern.matcher().map(drop),
+            pattern if build => pattern.pattern().map(drop),
             _ => Ok(()),
         }
     }
@@ -197,7 +228,7 @@ impl Query {
     /// For a prefix, wildcard, fuzzy or regex node, what tests a term against it; None for the
     /// other kinds. Fails on a fuzzy distance other than 1 or 2, a regex that doesn't compile and a
     /// wildcard longer than `MAX_WILDCARD`.
-    pub(crate) fn matcher(&self) -> io::Result<Option<Matcher>> {
+    pub(crate) fn pattern(&self) -> io::Result<Option<Pattern>> {
         let (prefix, kind) = match self {
             Query::Prefix(start) => (start.as_str(), Kind::Prefix),
             Query::Wildcard(pattern) => {
@@ -225,20 +256,44 @@ impl Query {
                 // by a pattern like `a)|(b`, or swallowed by a comment in one that sets the `x` flag.
                 let whole = Hir::concat(vec![Hir::look(Look::Start), hir, Hir::look(Look::End)]);
                 let regex = regex::bytes::Regex::new(&whole.to_string()).map_err(|e| bad(&e))?;
-                return Ok(Some(Matcher { prefix, kind: Kind::Regex(regex) }));
+                return Ok(Some(Pattern { prefix, kind: Kind::Regex(regex) }));
             }
             _ => return Ok(None),
         };
-        Ok(Some(Matcher { prefix: prefix.into(), kind }))
+        Ok(Some(Pattern { prefix: prefix.into(), kind }))
+    }
+}
+
+/// Tests one row's text against a query (`Query::matcher`).
+#[derive(Clone)]
+pub struct Matcher {
+    q: Query,
+    patterns: Vec<Pattern>, // the query's pattern nodes, built, in the order `eval` reaches them
+}
+
+impl Matcher {
+    /// Whether a row whose text is `text`, analyzed by `analyzer`, matches.
+    pub fn matches(&self, analyzer: &Analyzer, text: &str) -> bool {
+        self.matches_terms(&analyzer.terms(text))
+    }
+
+    /// Whether a row with these terms matches.
+    pub(crate) fn matches_terms(&self, terms: &[String]) -> bool {
+        let set: HashSet<&str> = terms.iter().map(String::as_str).collect();
+        let mut built = self.patterns.iter();
+        // a pattern's state (fuzzy rows) is per row, so each row gets fresh copies; nothing compiles
+        self.q.eval(&set, terms, &mut |_| Ok(built.next().cloned())).unwrap_or(false)
     }
 }
 
 /// A pattern ready to test terms against.
-pub(crate) struct Matcher {
+#[derive(Clone)]
+pub(crate) struct Pattern {
     prefix: Vec<u8>,
     kind: Kind,
 }
 
+#[derive(Clone)]
 enum Kind {
     Prefix,
     Wildcard(Vec<u8>, Vec<u8>), // the pattern from its first `*` or `?` to its last, and the text after that
@@ -246,7 +301,7 @@ enum Kind {
     Regex(regex::bytes::Regex),
 }
 
-impl Matcher {
+impl Pattern {
     /// What every matching term starts with: where they are in a sorted lexicon.
     pub(crate) fn prefix(&self) -> &[u8] {
         &self.prefix
@@ -309,6 +364,7 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
 /// within `max`, no term starting with those i characters can match. So testing terms in sorted
 /// order costs little: the rows of the characters a term shares with the last one are kept, and a
 /// term that starts with characters already found too far is refused without being read.
+#[derive(Clone)]
 struct Edits {
     term: Vec<char>,
     max: usize,
@@ -755,7 +811,7 @@ mod tests {
     }
     /// Whether the pattern `q` matches `term`.
     fn hits(q: &Query, term: &str) -> bool {
-        q.matcher().unwrap().expect("a pattern").matches(term.as_bytes())
+        q.pattern().unwrap().expect("a pattern").matches(term.as_bytes())
     }
     /// Every string of up to `max` characters of `alphabet`.
     fn strings(alphabet: &[char], max: usize) -> Vec<String> {
@@ -814,7 +870,7 @@ mod tests {
         }
         // terms are looked up by what comes before the first wildcard
         for (pattern, start) in [("inter*al", "inter"), ("in?er*", "in"), ("*ation", ""), ("abc", "abc")] {
-            assert_eq!(Wildcard(pattern.into()).matcher().unwrap().unwrap().prefix(), start.as_bytes(), "{pattern}");
+            assert_eq!(Wildcard(pattern.into()).pattern().unwrap().unwrap().prefix(), start.as_bytes(), "{pattern}");
         }
         // Matching can take the pattern's length times the term's: so a long pattern is refused, and
         // the longest allowed is quick enough on a long term (a megabyte, as a base64 blob makes).
@@ -879,7 +935,7 @@ mod tests {
                 };
                 let want: Vec<bool> = sorted.iter().map(|other| near(other)).collect();
                 for order in [&sorted, &shuffled] {
-                    let mut m = q.matcher().unwrap().unwrap();
+                    let mut m = q.pattern().unwrap().unwrap();
                     for other in order {
                         assert_eq!(m.matches(other.as_bytes()), near(other), "{q:?} on {other:?}");
                         tested += 1;
@@ -911,7 +967,7 @@ mod tests {
             assert_eq!(re(bad).check().unwrap_err().kind(), io::ErrorKind::InvalidInput, "{bad}");
         }
         // terms are looked up by what every match starts with: nothing, if matches start differently
-        let prefix = |pattern: &str| re(pattern).matcher().unwrap().unwrap().prefix().to_vec();
+        let prefix = |pattern: &str| re(pattern).pattern().unwrap().unwrap().prefix().to_vec();
         assert_eq!((prefix("colou?r.*"), prefix("abc|abd")), (b"colo".to_vec(), b"ab".to_vec()));
         for none in ["ab.*|cd.*", "a?bc", ".*abc", "(?i)abc", "[a-c]x", ""] {
             assert_eq!(prefix(none), b"", "{none}");
@@ -1005,5 +1061,143 @@ mod tests {
         let nested = |leaf: Query, levels: usize| (0..levels).fold(leaf, |q, _| And(vec![q, t("b")]));
         assert!(nested(t("a"), 63).check().is_ok() && nested(t("a"), 64).check().is_err());
         assert!(nested(Prefix("a".into()), 62).check().is_ok() && nested(Prefix("a".into()), 63).check().is_err());
+    }
+
+    /// `parse_tin` under `whitespace` (or `a`), and the error it gives, if any.
+    fn tin(text: &str) -> Query {
+        Query::parse_tin(&Analyzer::whitespace(), text).unwrap_or_else(|e| panic!("{text:?}: {e}"))
+    }
+    fn tin_err(a: &Analyzer, text: &str) -> String {
+        let e = Query::parse_tin(a, text).expect_err(text);
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{text}");
+        e.to_string()
+    }
+
+    #[test]
+    fn tin_juxtaposition_is_and() {
+        assert_eq!(tin("a b"), And(vec![t("a"), t("b")]));
+        assert_eq!(tin("a"), t("a"));
+    }
+
+    #[test]
+    fn tin_and_not() {
+        assert_eq!(tin("a AND NOT b"), And(vec![t("a"), Not(Box::new(t("b")))]));
+        assert_eq!(tin("a AND NOT b AND NOT c"), And(vec![t("a"), Not(Box::new(t("b"))), Not(Box::new(t("c")))]));
+        for bad in ["NOT b", "a NOT b", "a AND", "OR a", "a OR", "(a", "a)", "()"] {
+            tin_err(&Analyzer::whitespace(), bad);
+        }
+    }
+
+    #[test]
+    fn tin_minus_is_not_negation() {
+        assert_eq!(Query::parse_tin(&Analyzer::default(), "-apple").unwrap(), t("apple"));
+        assert_eq!(tin("-apple"), t("-apple"));
+    }
+
+    #[test]
+    fn tin_precedence() {
+        assert_eq!(tin("a OR b c AND NOT d"), Or(vec![t("a"), And(vec![t("b"), t("c"), Not(Box::new(t("d")))])]));
+        assert_eq!(tin("a AND b OR c"), Or(vec![And(vec![t("a"), t("b")]), t("c")]));
+        assert_eq!(tin("(a OR b) c"), And(vec![Or(vec![t("a"), t("b")]), t("c")]));
+    }
+
+    #[test]
+    fn tin_alternatives() {
+        let abc = Or(vec![t("a"), t("b"), t("c")]);
+        assert_eq!(tin("[a b c]"), abc);
+        assert_eq!(tin("[a, b, c]"), abc);
+        assert_eq!(tin("[a,b,c]"), abc);
+        assert_eq!(tin("ALL OF [a b]"), And(vec![t("a"), t("b")]));
+        assert_eq!(tin("x [a b]"), And(vec![t("x"), Or(vec![t("a"), t("b")])]));
+        assert_eq!(tin("ALL [a]"), And(vec![t("ALL"), t("a")])); // ALL is a keyword only in ALL OF
+        assert_eq!(Query::parse_tin(&Analyzer::default(), "1,000 [a, b]").unwrap(), And(vec![t("1,000"), Or(vec![t("a"), t("b")])]));
+        for bad in ["[]", "[a", "a]", "ALL OF a", "[(a)]"] {
+            tin_err(&Analyzer::whitespace(), bad);
+        }
+    }
+
+    #[test]
+    fn tin_contains() {
+        assert_eq!(tin("CONTAINS a"), t("a"));
+        assert_eq!(tin("CONTAINS a b"), And(vec![t("a"), t("b")]));
+    }
+
+    #[test]
+    fn tin_lowercase_keywords_are_terms() {
+        assert_eq!(tin("a and b"), And(vec![t("a"), t("and"), t("b")]));
+        assert_eq!(tin("a or not b"), And(vec![t("a"), t("or"), t("not"), t("b")]));
+    }
+
+    #[test]
+    fn tin_multi_term_word_refused() {
+        let e = tin_err(&Analyzer::default(), "wi-fi");
+        assert!(e.contains("phrases are not supported yet") && e.contains("wi AND fi"), "{e}");
+        assert_eq!(tin("wi-fi"), t("wi-fi")); // one term under whitespace
+    }
+
+    #[test]
+    fn tin_unsupported_constructs() {
+        for (text, name) in [
+            ("\"a b\"", "\""),
+            ("a_b", "_"),
+            ("a~2", "~"),
+            ("a*", "*"),
+            ("p?ach", "?"),
+            ("a TO c", "TO"),
+            ("MATCHES a.*", "MATCHES"),
+            ("a^2", "^"),
+            ("a THEN/1 b", "THEN"),
+            ("a THEN b", "THEN"),
+            ("a NEAR/2 b", "NEAR"),
+            ("(a b) WITHIN 3", "WITHIN"),
+            ("a ENCLOSES b", "ENCLOSES"),
+            ("a IN FIRST 3 WORDS", "IN FIRST"),
+            ("AT LEAST 2 OF [a b c]", "AT LEAST"),
+            ("*", "*"),
+        ] {
+            let e = tin_err(&Analyzer::default(), text);
+            assert!(e.contains("not supported yet") && e.contains(name), "{text}: {e}");
+        }
+    }
+
+    #[test]
+    fn tin_empty() {
+        assert_eq!(tin(""), Or(vec![]));
+        assert_eq!(Query::parse_tin(&Analyzer::default(), "!!").unwrap(), Or(vec![]));
+        assert_eq!(Query::parse_tin(&Analyzer::default(), "!! a").unwrap(), t("a"));
+        tin_err(&Analyzer::default(), "\"\"");
+    }
+
+    #[test]
+    fn tin_deep_nesting_refused() {
+        let a = Analyzer::default();
+        assert!(Query::parse_tin(&a, &format!("{}a{}", "(".repeat(60), ")".repeat(60))).is_ok());
+        tin_err(&a, &"(".repeat(10_000));
+    }
+
+    #[test]
+    fn tin_linear_time() {
+        let start = std::time::Instant::now();
+        let words = (0..100_000).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ");
+        assert_eq!(Query::parse_tin(&Analyzer::whitespace(), &words).unwrap().positive_terms().len(), 100_000);
+        let ors = (0..100_000).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" OR ");
+        assert!(Query::parse_tin(&Analyzer::whitespace(), &ors).is_ok());
+        assert!(Query::parse_tin(&Analyzer::whitespace(), &"[a, ".repeat(200_000)).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn matcher_agrees_with_matches() {
+        let a = Analyzer::default();
+        let rows = ["the quick brown fox", "colour and color", "Café au lait", "", "a b c"];
+        for text in ["quick", "fox OR lait", "colou?r", "col*", "/c.l.*/", "cafe~", "\"quick brown\"", "b AND NOT x", "a -b"] {
+            let q = Query::parse(&a, text).unwrap();
+            let m = q.matcher().unwrap();
+            for row in rows {
+                assert_eq!(m.matches(&a, row), q.matches(&a.terms(row)), "{text} on {row:?}");
+            }
+        }
+        assert!(Query::Regex("(".into()).matcher().is_err());
+        assert!(Query::Not(Box::new(t("a"))).matcher().is_err()); // fails check
     }
 }

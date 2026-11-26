@@ -55,6 +55,24 @@ mod text {
     }
 
     #[test]
+    fn tin_parser() {
+        let ws = Analyzer::whitespace();
+        let t = |s: &str| Query::Term(s.into());
+        let tin = |s: &str| Query::parse_tin(&ws, s).unwrap();
+        assert_eq!(tin("a b"), Query::And(vec![t("a"), t("b")]));
+        assert_eq!(tin("a OR b c AND NOT d"), Query::Or(vec![t("a"), Query::And(vec![t("b"), t("c"), Query::Not(Box::new(t("d")))])]));
+        assert_eq!(tin("[a, b]"), Query::Or(vec![t("a"), t("b")]));
+        assert_eq!(tin("ALL OF [a b]"), Query::And(vec![t("a"), t("b")]));
+        assert_eq!(tin("CONTAINS a"), t("a"));
+        assert_eq!(tin(""), Query::Or(vec![]));
+        for bad in ["NOT a", "\"a b\"", "a*", "a~1", "a TO b", "AT LEAST 2 OF [a b]", "[]"] {
+            assert_eq!(Query::parse_tin(&ws, bad).unwrap_err().kind(), std::io::ErrorKind::InvalidInput, "{bad}");
+        }
+        let e = Query::parse_tin(&TIN_UNICODE.parse().unwrap(), "wi-fi").unwrap_err().to_string();
+        assert!(e.contains("phrases are not supported yet"), "{e}");
+    }
+
+    #[test]
     fn default_analysis_matches_lead() {
         for (file, form) in [("unicode.jsonl", TIN_UNICODE), ("whitespace.jsonl", TIN_WHITESPACE)] {
             let a: Analyzer = form.parse().unwrap();

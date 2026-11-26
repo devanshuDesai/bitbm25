@@ -115,7 +115,7 @@ fn main() -> std::io::Result<()> {
             let idx = Index::open(&args[2])?;
             let words: Vec<&str> = args[3..].iter().map(String::as_str).collect();
             bitbm25::lab::work();
-            let hits = bitbm25::top_k(&[(&idx, &[][..])], &Query::words(&words, std::env::var("AND").is_ok()), 10)?;
+            let hits = bitbm25::top_k(&[(&idx, &[][..])], &bitbm25::lab::words(&words, std::env::var("AND").is_ok()), 10)?;
             let w = bitbm25::lab::work();
             println!("{hits:?}\nblocks scored {}, rows scored {}", w[3], w[4]);
         }
@@ -145,7 +145,7 @@ fn load(queries: &str) -> std::io::Result<Vec<(String, Vec<Query>)>> {
             uniq.dedup();
             let q = match how {
                 2 => Query::Phrase(words.iter().map(|w| w.to_string()).collect()),
-                how => Query::words(&uniq, how == 1),
+                how => bitbm25::lab::words(&uniq, how == 1),
             };
             match sets.iter_mut().find(|(n, _)| n == name) {
                 Some((_, qs)) => qs.push(q),

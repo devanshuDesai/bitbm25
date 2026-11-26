@@ -38,12 +38,13 @@ pub mod lab;
 #[cfg(any(test, feature = "oracle"))]
 pub mod oracle;
 mod query;
+mod tin;
 mod scan;
 mod seg;
 pub use analyzer::{Analyzer, ANALYSIS_VERSION};
 pub use collection::Collection;
 pub use highlight::{highlight, snippet};
-pub use query::Query;
+pub use query::{Matcher, Query};
 pub use seg::{Builder, Index, Order};
 
 use scan::{QTerm, Seg, Sink};
@@ -258,7 +259,7 @@ pub fn expand<'q>(segs: &[SegView], q: &'q Query) -> io::Result<Cow<'q, Query>> 
     fn or(segs: &[SegView], qs: &[Query], left: &mut usize) -> io::Result<Query> {
         let (mut kids, mut found) = (Vec::new(), BTreeSet::new());
         for q in qs {
-            let Some(mut pattern) = q.matcher()? else {
+            let Some(mut pattern) = q.pattern()? else {
                 kids.push(walk(segs, q, left)?);
                 continue;
             };
@@ -1286,7 +1287,7 @@ mod tests {
             let want = brute_rows(&rows, &by_hand, Params::default(), &analyzer);
             matched += !want.is_empty() as usize;
             check_query(&views, q, &want);
-            if q.matcher().unwrap().is_some() {
+            if q.pattern().unwrap().is_some() {
                 // alone, a pattern becomes its terms in order, each once though several segments hold it
                 assert_eq!(*expand(&views, q).unwrap(), by_hand, "{q:?}");
             }

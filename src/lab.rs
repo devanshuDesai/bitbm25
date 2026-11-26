@@ -82,3 +82,8 @@ pub fn work() -> [u64; 5] {
     #[cfg(not(feature = "prof"))]
     [0; 5]
 }
+
+/// The AND (or OR) of `words` as terms, without analysis: for text that is already terms.
+pub fn words(words: &[&str], and: bool) -> Query {
+    Query::words(words, and)
+}

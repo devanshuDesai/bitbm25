@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use crate::query::{places, Matcher};
+use crate::query::{places, Pattern};
 use crate::{Analyzer, Query};
 
 /// The byte ranges in `text`, ascending, of the words that make it match `q`: one range per word,
@@ -71,7 +71,7 @@ fn words(analyzer: &Analyzer, q: &Query, text: &str) -> (Vec<Range<usize>>, Vec<
         leaves(q, &mut single, &mut phrases, &mut patterns); // `matches` has checked the nesting, so this can't run deep
     }
     // `matches` has built every pattern, so building them again succeeds
-    let mut matchers: Vec<Matcher> = patterns.iter().filter_map(|p| p.matcher().ok().flatten()).collect();
+    let mut matchers: Vec<Pattern> = patterns.iter().filter_map(|p| p.pattern().ok().flatten()).collect();
     let mut lit: Vec<bool> =
         terms.iter().map(|term| single.contains(term.as_str()) || matchers.iter_mut().any(|m| m.matches(term.as_bytes()))).collect();
     for phrase in phrases {
@@ -115,7 +115,7 @@ mod tests {
                 Query::Phrase(p) => (0..p.len().min(i + 1)).any(|k| terms[i - k..].starts_with(p)),
                 Query::And(qs) | Query::Or(qs) => qs.iter().any(|q| lit(q, terms, i)),
                 Query::Not(_) => false,
-                pattern => pattern.matcher().unwrap().is_some_and(|mut m| m.matches(terms[i].as_bytes())),
+                pattern => pattern.pattern().unwrap().is_some_and(|mut m| m.matches(terms[i].as_bytes())),
             }
         }
         if !q.matches(terms) {

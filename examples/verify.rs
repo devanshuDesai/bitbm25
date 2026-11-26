@@ -106,7 +106,10 @@ fn main() -> std::io::Result<()> {
                     }
                     (Query::Phrase(words.iter().map(|w| w.to_string()).collect()), seen)
                 }
-                _ => (Query::words(&uniq, k == Kind::And), uniq.iter().map(|w| w.to_string()).collect()),
+                _ => {
+                    let terms = uniq.iter().map(|w| Query::Term(w.to_string())).collect();
+                    (if k == Kind::And { Query::And(terms) } else { Query::Or(terms) }, uniq.iter().map(|w| w.to_string()).collect())
+                }
             };
             let mut id = |w: &str| {
                 let n = terms.len() as u32;
