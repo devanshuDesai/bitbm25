@@ -88,15 +88,15 @@ impl Segment {
         if b.len() < HEAD + 4 || &b[..4] != MAGIC {
             return Err(invalid("not an exclusion"));
         }
-        let (body, crc) = b.split_at(b.len() - 4);
-        if crc32fast::hash(body).to_le_bytes() != crc {
-            return Err(invalid("exclusion is corrupt (checksum mismatch)"));
-        }
         let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
         let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
         let version = u32_at(4);
         if version != VERSION {
-            return Err(invalid(format!("exclusion format version {version}; this build reads version {VERSION}")));
+            return Err(crate::incompatible("exclusion", version, crate::EXCLUSION_FORMATS));
+        }
+        let (body, crc) = b.split_at(b.len() - 4);
+        if crc32fast::hash(body).to_le_bytes() != crc {
+            return Err(invalid("exclusion is corrupt (checksum mismatch)"));
         }
         if u32_at(8) != idx.identity() {
             return Err(invalid("exclusion belongs to another segment"));

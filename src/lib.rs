@@ -722,6 +722,34 @@ pub(crate) fn merge_to(segs: &[SegView], scratch: &Path, path: &Path) -> io::Res
     merged(segs, Some(scratch), NEVER)?.finish_file(path)
 }
 
+/// The segment byte formats this build reads (`SegmentInfo::format_version`).
+pub const SEGMENT_FORMATS: RangeInclusive<u32> = seg::VERSION..=seg::VERSION;
+/// The exclusion byte formats this build reads.
+pub const EXCLUSION_FORMATS: RangeInclusive<u32> = exclusion::VERSION..=exclusion::VERSION;
+
+/// Bytes in a format this build doesn't read: the payload of their `InvalidData` error, so a host
+/// can tell "rebuild needed" from corruption (`e.get_ref().and_then(|e| e.downcast_ref())`).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Incompatible {
+    /// `"segment"` or `"exclusion"`.
+    pub what: &'static str,
+    pub found: u32,
+    pub supported: RangeInclusive<u32>,
+}
+
+impl std::fmt::Display for Incompatible {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} format version {}; this build reads versions {} to {}", self.what, self.found, self.supported.start(), self.supported.end())
+    }
+}
+
+impl std::error::Error for Incompatible {}
+
+pub(crate) fn incompatible(what: &'static str, found: u32, supported: RangeInclusive<u32>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, Incompatible { what, found, supported })
+}
+
 /// What `merge_plan` needs to know about a segment.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

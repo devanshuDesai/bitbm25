@@ -1051,6 +1051,7 @@ pub struct Index {
     by_id: std::sync::OnceLock<Vec<u32>>, // rows sorted by id, built when a host first asks for a row
     header_crc: std::sync::OnceLock<u32>,  // the checksum of its file header: what names it (`identity`)
     block_ids: std::sync::OnceLock<Vec<(u64, u64)>>, // per block, its rows' least and greatest id
+    buf: Option<Buf>,                                // the bytes it was opened from, if any
 }
 
 /// An immutable segment: a set of rows, each the host's id and the terms of its text. Opened from
@@ -1228,7 +1229,7 @@ fn widths(dl: &Column, ids: &Column) -> u32 {
 }
 
 const MAGIC: &[u8; 8] = b"BITBM25\0";
-const VERSION: u32 = 6;
+pub(crate) const VERSION: u32 = 6;
 const SECTIONS: usize = 7;
 // Header: magic, version u32, section count u32, k1 f64, b f64, block shift u32, flags u32 (bit 0:
 // rows as added; bit 1: positions; bits 2-3 and 4-5: the lengths' and ids' widths, 2 << code bytes),
@@ -1527,7 +1528,7 @@ impl Index {
         let u64_at = |o: usize| u64::from_le_bytes(h[o..o + 8].try_into().unwrap());
         let version = u32_at(8);
         if version != VERSION {
-            return Err(invalid(format!("index format version {version}; this build reads version {VERSION}")));
+            return Err(crate::incompatible("segment", version, crate::SEGMENT_FORMATS));
         }
         if u32_at(HEADER_CRC_AT) != crc32fast::hash(&h[..HEADER_CRC_AT]) {
             return Err(invalid("index header is corrupt (checksum mismatch)"));
@@ -1561,8 +1562,10 @@ impl Index {
             by_id: Default::default(),
             header_crc: Default::default(),
             block_ids: Default::default(),
+            buf: None,
         };
         let _ = idx.header_crc.set(u32_at(HEADER_CRC_AT));
+        let idx = Index { buf: Some(map.clone()), ..idx };
         let consistent = idx.dl.len() as u64 == rows
             && idx.ids.len() == idx.dl.len()
             && idx.blen.len() == idx.dl.len().div_ceil(64)
@@ -1580,6 +1583,20 @@ impl Index {
         for (i, (s, want)) in self.sections().iter().zip(crcs).enumerate() {
             if crc32fast::hash(s) != want {
                 return Err(invalid(format!("index section {i} is corrupt (checksum mismatch)")));
+            }
+        }
+        // the bytes no checksum covers: the header's padding, and each section's
+        if let Some(buf) = &self.buf {
+            let b: &[u8] = (**buf).as_ref();
+            let mut gaps = vec![HEADER_CRC_AT + 4..DATA_AT];
+            let mut at = DATA_AT;
+            for s in self.sections() {
+                at += s.len();
+                gaps.push(at..at.next_multiple_of(8).min(b.len()));
+                at = at.next_multiple_of(8);
+            }
+            if gaps.into_iter().any(|g| b.get(g).is_none_or(|g| g.iter().any(|&x| x != 0))) {
+                return Err(invalid("index padding is corrupt (not zero)"));
             }
         }
         Ok(())
@@ -1828,6 +1845,7 @@ impl Assembler {
             by_id: Default::default(),
             header_crc: Default::default(),
             block_ids: Default::default(),
+            buf: None,
         }
     }
 

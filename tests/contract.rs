@@ -5,7 +5,7 @@ use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use bitbm25::{merge_plan, oracle, AllVisible, Analyzer, BuildOptions, Builder, Exclusion, Merge, Params, Part, Query, Search, Segment, SegmentStats, Visibility};
+use bitbm25::{merge_plan, oracle, Incompatible, AllVisible, Analyzer, BuildOptions, Builder, Exclusion, Merge, Params, Part, Query, Search, Segment, SegmentStats, Visibility};
 
 /// Every build knob the engine has, and the default: the suite runs once with each.
 const TUNINGS: [&str; 3] = ["", "order=length", "order=added"];
@@ -934,5 +934,183 @@ mod empty {
         let plan = merge_plan(&stats, 0.2);
         assert!(plan.iter().flatten().count() <= 2);
         assert!(merge_plan(&[], 0.2).is_empty());
+    }
+}
+
+/// A small segment's bytes, and the docs and ids it holds.
+fn small_bytes(n: usize) -> (Vec<u8>, Vec<String>) {
+    let docs = oracle::corpus(n, 103, 12);
+    let mut b = builder("", true);
+    docs.iter().enumerate().for_each(|(i, d)| b.add(i as u64, d).unwrap());
+    let mut bytes = Vec::new();
+    b.write_to(&mut bytes).unwrap();
+    (bytes, docs)
+}
+
+/// A query over `seg`, panics caught: whatever happens, it must not be undefined behaviour.
+fn poke(seg: &Segment) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Ok(s) = Search::new(vec![Part::new(seg.clone(), None)], Query::Or(vec![Query::Term("t0".into()), Query::Term("t1".into())])) {
+            let _ = s.top_k(5);
+            let _ = s.count(&mut AllVisible);
+        }
+    }));
+}
+
+mod bytes {
+    use super::*;
+
+    fn incompatible(e: &io::Error) -> &Incompatible {
+        e.get_ref().and_then(|e| e.downcast_ref::<Incompatible>()).unwrap_or_else(|| panic!("not Incompatible: {e}"))
+    }
+
+    #[test]
+    fn wrong_version_incompatible() {
+        let (mut bytes, _) = small_bytes(200);
+        bytes[8..12].copy_from_slice(&99u32.to_le_bytes());
+        let e = reopen(&bytes).err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        let i = incompatible(&e);
+        assert_eq!((i.what, i.found), ("segment", 99));
+        assert_eq!(i.supported, bitbm25::SEGMENT_FORMATS);
+        let (bytes, _) = small_bytes(200);
+        let seg = reopen(&bytes).unwrap();
+        let mut ex = Vec::new();
+        seg.exclude(None, |id| id == 3).unwrap().write_to(&mut ex).unwrap();
+        ex[4..8].copy_from_slice(&7u32.to_le_bytes());
+        let e = seg.exclusion_from_bytes(&ex).err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert_eq!((incompatible(&e).what, incompatible(&e).found), ("exclusion", 7));
+        assert!(bitbm25::EXCLUSION_FORMATS.contains(&1));
+    }
+
+    #[test]
+    fn flips_and_truncation() {
+        let (bytes, _) = small_bytes(400);
+        let mut x = 11u64;
+        for _ in 0..2000 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let (at, bit) = ((x >> 33) as usize % bytes.len(), (x >> 20) as u8 % 8);
+            let mut b = bytes.clone();
+            b[at] ^= 1 << bit;
+            let caught = std::panic::catch_unwind(|| reopen(&b).and_then(|s| s.verify()).is_err());
+            assert_eq!(caught.ok(), Some(true), "a flip at byte {at} went unnoticed, or panicked");
+        }
+        for i in 0..50 {
+            let cut = bytes.len() * i / 50;
+            let caught = std::panic::catch_unwind(|| reopen(&bytes[..cut]).and_then(|s| s.verify()).is_err());
+            assert_eq!(caught.ok(), Some(true), "truncation at {cut}");
+        }
+    }
+
+    #[test]
+    fn unverified_no_ub() {
+        // flipped, never verified: errors, panics or wrong answers, never UB (Miri runs `miri_` below)
+        let (bytes, _) = small_bytes(400);
+        for at in (0..bytes.len()).step_by(37) {
+            let mut b = bytes.clone();
+            b[at] ^= 0x5a;
+            if let Ok(seg) = reopen(&b) {
+                poke(&seg);
+            }
+        }
+    }
+
+    #[test]
+    fn miri_flipped_bytes() {
+        let (bytes, _) = small_bytes(40);
+        for at in [0, 8, 70, 200, bytes.len() / 2, bytes.len() - 9, bytes.len() - 1] {
+            let mut b = bytes.clone();
+            b[at] ^= 0xff;
+            if let Ok(seg) = reopen(&b) {
+                let _ = seg.verify();
+                poke(&seg);
+            }
+        }
+        let seg = reopen(&bytes).unwrap();
+        seg.verify().unwrap();
+        poke(&seg);
+    }
+
+    #[test]
+    fn failing_writer() {
+        let docs = oracle::corpus(2000, 107, 30);
+        let seg = segment("", &docs, |i| i as u64);
+        let ex = seg.exclude(None, |id| id % 3 == 0).unwrap();
+        let size = seg.info().bytes as usize;
+        for left in [0, 1, 4095, size / 2] {
+            let mut b = builder("", true);
+            docs.iter().enumerate().for_each(|(i, d)| b.add(i as u64, d).unwrap());
+            assert_eq!(b.write_to(&mut Full { left, got: 0 }).unwrap_err().kind(), io::ErrorKind::StorageFull, "builder {left}");
+            let scratch = Scratch::new(&format!("full{left}"));
+            let m = Merge::new(vec![Part::new(seg.clone(), Some(ex.clone()))]).unwrap().scratch(&scratch.0);
+            assert_eq!(m.write_to(&mut Full { left, got: 0 }).unwrap_err().kind(), io::ErrorKind::StorageFull, "merge {left}");
+            assert!(scratch.is_empty());
+            if left < 1000 {
+                assert_eq!(ex.write_to(&mut Full { left, got: 0 }).unwrap_err().kind(), io::ErrorKind::StorageFull, "exclusion {left}");
+            }
+        }
+    }
+}
+
+mod panics {
+    use super::*;
+    use std::ops::RangeInclusive;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    struct Bad(u32);
+    impl Visibility for Bad {
+        fn all_visible(&mut self, _: RangeInclusive<u64>) -> bool {
+            if self.0 == 0 {
+                panic!("host error in all_visible");
+            }
+            false
+        }
+        fn count_visible(&mut self, _: &[u64]) -> io::Result<u64> {
+            panic!("host error in count_visible")
+        }
+    }
+
+    #[test]
+    fn host_closures() {
+        let docs = oracle::corpus(3000, 109, 30);
+        let c = Corpus::new("", &docs, 2, |i| i as u64, |_| false);
+        let q = Query::Or(vec![Query::Term("t0".into()), Query::Term("t2".into())]);
+        let s = c.search(&q);
+        let want = (s.top_k(10).unwrap(), s.count(&mut AllVisible).unwrap());
+        assert!(catch_unwind(AssertUnwindSafe(|| s.count(&mut Bad(0)))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| s.count(&mut Bad(1)))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| s.for_each(|_| panic!("host error in f")))).is_err());
+        let loud = c.search(&q).interrupt(|| panic!("host error in interrupt"));
+        assert!(catch_unwind(AssertUnwindSafe(|| loud.top_k(10))).is_err());
+        assert_eq!((s.top_k(10).unwrap(), s.count(&mut AllVisible).unwrap()), want);
+    }
+}
+
+mod errors {
+    use super::*;
+
+    #[test]
+    fn kinds() {
+        let docs = oracle::corpus(200, 113, 10);
+        let pos = segment("", &docs, |i| i as u64);
+        let mut b = builder("", false);
+        b.add(1, "t1 t2").unwrap();
+        let nopos = b.finish().unwrap();
+        let search = |segs: Vec<Segment>, q: Query| Search::new(segs.into_iter().map(|s| Part::new(s, None)).collect(), q).err().map(|e| e.kind());
+        let ws = Analyzer::whitespace();
+        assert_eq!(Query::parse_tin(&ws, "a AND").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(search(vec![pos.clone()], Query::Not(Box::new(Query::Term("t1".into())))), Some(io::ErrorKind::InvalidInput));
+        assert_eq!(search(vec![nopos], Query::Phrase(vec!["t1".into(), "t2".into()])), Some(io::ErrorKind::Unsupported));
+        let mut o = BuildOptions::default();
+        o.params = Params { k1: 2.0, b: 0.3 };
+        let mut other = Builder::new(o).unwrap();
+        other.add(5, "t1").unwrap();
+        assert_eq!(search(vec![pos, other.finish().unwrap()], Query::Term("t1".into())), Some(io::ErrorKind::InvalidInput));
+        let mut bad = BuildOptions::default();
+        bad.params = Params { k1: -1.0, b: 0.5 };
+        assert_eq!(Builder::new(bad).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!("standard case=nope".parse::<Analyzer>().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(reopen(b"not a segment, padded to 8..").err().unwrap().kind(), io::ErrorKind::InvalidData);
     }
 }
