@@ -45,6 +45,7 @@ pub(crate) fn ctid_text(id: u64) -> String {
     format!("({},{})", id >> 16, id & 0xFFFF)
 }
 
+#[cfg(any(test, feature = "pg_test"))]
 /// A Search over the index's pages answers `q` as brute-force BM25 over the table's rows does
 /// (statistics over the rows the index holds: here, every non-NULL row of the table).
 pub(crate) fn assert_matches_oracle(table: &str, column: &str, index: &str, q: &::bitbm25::Query, k: usize) {
