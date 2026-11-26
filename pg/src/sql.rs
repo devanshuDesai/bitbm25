@@ -2,6 +2,7 @@
 
 use pgrx::prelude::*;
 
+#[allow(unused_imports)] // named in `requires` below
 use crate::am::bitbm25_handler;
 
 /// `text ==> text`: whether the text matches the query. It is answered only by a bitbm25 scan,

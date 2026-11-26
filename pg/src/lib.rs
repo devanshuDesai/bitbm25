@@ -8,7 +8,11 @@
 use pgrx::prelude::*;
 
 mod am;
+mod ids;
 mod inject;
+mod options;
+#[cfg(any(test, feature = "pg_test"))]
+mod options_tests;
 mod sql;
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 mod testing;
@@ -20,6 +24,7 @@ static mut PREV_CREATE_UPPER_PATHS: pg_sys::create_upper_paths_hook_type = None;
 
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
+    options::register();
     // SAFETY: _PG_init runs once per backend, before any planning that could call the hooks.
     unsafe {
         PREV_SET_REL_PATHLIST = pg_sys::set_rel_pathlist_hook;

@@ -123,8 +123,9 @@ unsafe extern "C-unwind" fn amcostestimate(
 }
 
 #[pg_guard]
-unsafe extern "C-unwind" fn amoptions(_reloptions: pg_sys::Datum, _validate: bool) -> *mut pg_sys::bytea {
-    std::ptr::null_mut()
+unsafe extern "C-unwind" fn amoptions(reloptions: pg_sys::Datum, validate: bool) -> *mut pg_sys::bytea {
+    // SAFETY: Postgres's arguments, passed on.
+    unsafe { crate::options::amoptions(reloptions, validate) }
 }
 
 #[pg_guard]
