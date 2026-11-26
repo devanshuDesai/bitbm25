@@ -1,0 +1,201 @@
+//! Cache files (spec "Cache files"): each segment's bytes copied once from its pages into a file
+//! every backend maps, so the only in-memory copy is the OS page cache.
+//!
+//! `$PGDATA/bitbm25_cache/<tablespace>/<database>/<relfilenumber>-<incarnation>/<chain>-<crc>.seg`.
+//! A stamp file holds the cluster's system identifier and timeline; when either changes (a
+//! restored backup, PITR, promotion, pg_rewind) the whole cache is deleted before use.
+
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+
+use bitbm25::Segment;
+use pgrx::prelude::*;
+use pgrx::PgRelation;
+
+use crate::page::chain::{copy_chain, stamp_mismatch_error};
+use crate::page::manifest::SegmentEntry;
+use crate::page::stamp::Kind;
+
+/// The cache's root, relative to the data directory (every backend's working directory).
+pub(crate) const ROOT: &str = "bitbm25_cache";
+
+fn current_stamp() -> String {
+    // SAFETY: plain reads of the cluster's identity and its current timeline.
+    let (system, timeline) = unsafe {
+        let tli = if pg_sys::RecoveryInProgress() {
+            let mut tli = 0;
+            pg_sys::GetXLogReplayRecPtr(&mut tli);
+            tli
+        } else {
+            pg_sys::GetWALInsertionTimeLine()
+        };
+        (pg_sys::GetSystemIdentifier(), tli)
+    };
+    format!("system {system} timeline {timeline}\n")
+}
+
+/// Wipes the cache if it was made by another cluster history, and stamps it as this one's.
+pub(crate) fn check_stamp_file() {
+    let want = current_stamp();
+    let stamp = Path::new(ROOT).join("STAMP");
+    if fs::read_to_string(&stamp).ok().as_deref() == Some(&want) {
+        return;
+    }
+    if Path::new(ROOT).exists() {
+        let _ = fs::remove_dir_all(ROOT); // other backends' open maps stay valid; their builds retry
+    }
+    let _ = fs::create_dir_all(ROOT);
+    let tmp = Path::new(ROOT).join(format!("STAMP.tmp.{}", std::process::id()));
+    if fs::write(&tmp, &want).and_then(|_| fs::rename(&tmp, &stamp)).is_err() {
+        let _ = fs::remove_file(&tmp); // a concurrent wipe; the next open stamps it
+    }
+}
+
+/// The index's cache directory for this incarnation.
+pub(crate) fn index_dir(rel: &PgRelation, incarnation: u64) -> PathBuf {
+    // SAFETY: an open relation's locator.
+    let l = unsafe { (*rel.as_ptr()).rd_locator };
+    Path::new(ROOT).join(l.spcOid.to_u32().to_string()).join(l.dbOid.to_u32().to_string()).join(format!("{}-{incarnation:016x}", l.relNumber.to_u32()))
+}
+
+pub(crate) fn segment_path(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> PathBuf {
+    index_dir(rel, incarnation).join(format!("{}-{:08x}.seg", e.chain.chain_id, e.header_crc))
+}
+
+/// Writes through, computing the CRC32 of what passes.
+struct Crc<W: Write>(W, crc32fast::Hasher);
+impl<W: Write> Write for Crc<W> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let n = self.0.write(b)?;
+        self.1.update(&b[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// The segment, mapped from its cache file, built from its pages first if there is none.
+pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Segment {
+    let path = segment_path(rel, incarnation, e);
+    for _ in 0..8 {
+        match Segment::open(&path) {
+            Ok(s) => return s,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {
+                let _ = fs::remove_file(&path); // a damaged copy: rebuilt from the pages
+            }
+        }
+        match build(rel, e, &path) {
+            Ok(()) => continue, // renamed into place: open it
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue, // the cache was wiped meanwhile
+            Err(err) => error!("could not build bitbm25 cache file {}: {err}", path.display()),
+        }
+    }
+    error!("could not build bitbm25 cache file {}: it kept disappearing", path.display())
+}
+
+/// Copies the segment's pages into a temporary file, checks it, syncs it, renames it into place.
+fn build(rel: &PgRelation, e: &SegmentEntry, path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path.parent().expect("a file in a directory"))?;
+    let mut rand = [0u8; 4];
+    // SAFETY: a buffer of the size asked for.
+    unsafe { pg_sys::pg_strong_random(rand.as_mut_ptr().cast(), 4) };
+    let tmp = PathBuf::from(format!("{}.tmp.{}.{:08x}", path.display(), std::process::id(), u32::from_le_bytes(rand)));
+    let result = (|| {
+        let mut w = Crc(BufWriter::new(File::create(&tmp)?), crc32fast::Hasher::new());
+        match copy_chain(rel, &e.chain, Kind::Segment, &mut w) {
+            Ok(r) => r?,
+            Err(stamp) => stamp_mismatch_error(stamp),
+        }
+        w.flush()?;
+        let crc = w.1.finalize();
+        let file = w.0.into_inner().map_err(|e| e.into_error())?;
+        if crc != e.header_crc {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "the pages' bytes differ from what was written"));
+        }
+        Segment::open(&tmp)?.verify()?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// The CRC32 of a cache file's bytes, if it exists (for `bitbm25.verify`).
+pub(crate) fn file_crc(path: &Path) -> Option<io::Result<u32>> {
+    let mut f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(Err(e)),
+    };
+    let (mut h, mut buf) = (crc32fast::Hasher::new(), vec![0u8; 1 << 16]);
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => return Some(Ok(h.finalize())),
+            Ok(n) => h.update(&buf[..n]),
+            Err(e) => return Some(Err(e)),
+        }
+    }
+}
+
+unsafe extern "C-unwind" {
+    fn RelidByRelfilenumber(reltablespace: pg_sys::Oid, relfilenumber: pg_sys::RelFileNumber) -> pg_sys::Oid;
+}
+
+/// Removes this database's cache files nobody will use again: final files of this index absent
+/// from its manifest, temporary files of processes no longer running, and directories of old
+/// incarnations or of relations that no longer exist. At most once a minute per backend unless
+/// forced. Best effort: whatever it can't remove waits for the next sweep.
+pub(crate) fn sweep(rel: &PgRelation, incarnation: u64, keep: &[PathBuf], force: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if !force && now.saturating_sub(LAST.load(Relaxed)) < 60 {
+        return;
+    }
+    LAST.store(now, Relaxed);
+    let mine = index_dir(rel, incarnation);
+    let Some(db_dir) = mine.parent() else { return };
+    // SAFETY: an open relation's locator and the database's default tablespace.
+    let (l, default_spc) = unsafe { ((*rel.as_ptr()).rd_locator, pg_sys::MyDatabaseTableSpace) };
+    for entry in fs::read_dir(db_dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some((relnum, _inc)) = name.split_once('-') else { continue };
+        let Ok(relnum) = relnum.parse::<u32>() else { continue };
+        let dir = entry.path();
+        if dir == mine {
+            for f in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let p = f.path();
+                let fname = f.file_name().to_string_lossy().into_owned();
+                let stale = match fname.split_once(".tmp.") {
+                    Some((_, rest)) => rest.split('.').next().and_then(|pid| pid.parse::<i32>().ok()).is_some_and(|pid| !running(pid)),
+                    None => !keep.contains(&p),
+                };
+                if stale {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+            continue;
+        }
+        let spc = if l.spcOid == default_spc { pg_sys::InvalidOid } else { l.spcOid };
+        // SAFETY: a catalog lookup by relfilenumber; InvalidOid if no relation has it.
+        let alive = relnum == l.relNumber.to_u32() || unsafe { pgrx::pg_sys::ffi::pg_guard_ffi_boundary(|| RelidByRelfilenumber(spc, pg_sys::RelFileNumber::from(relnum))) } != pg_sys::InvalidOid;
+        if relnum == l.relNumber.to_u32() || !alive {
+            let _ = fs::remove_dir_all(&dir); // another incarnation of this index, or a dropped one
+        }
+    }
+}
+
+fn running(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc_kill(pid, 0) == 0 }
+}
+
+unsafe extern "C" {
+    #[link_name = "kill"]
+    fn libc_kill(pid: i32, sig: i32) -> i32;
+}

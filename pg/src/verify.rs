@@ -23,6 +23,14 @@ pub(crate) fn verify(oid: pg_sys::Oid) {
         if crc32fast::hash(bytes.as_ref()) != e.header_crc {
             corrupt(&index, "segment", &e.chain, "its bytes differ from what was written (CRC)".into());
         }
+        let path = crate::cache::segment_path(&index, meta.incarnation, e);
+        match crate::cache::file_crc(&path) {
+            Some(Ok(crc)) if crc != e.header_crc => {
+                ereport!(ERROR, PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, format!("bitbm25 index {}: cache file {} is corrupt", index.name(), path.display()));
+            }
+            Some(Err(err)) => error!("could not read {}: {err}", path.display()),
+            _ => {}
+        }
         let seg = bitbm25::Segment::from_bytes(std::sync::Arc::new(bytes)).unwrap_or_else(|err| corrupt(&index, "segment", &e.chain, err.to_string()));
         seg.verify().unwrap_or_else(|err| corrupt(&index, "segment", &e.chain, err.to_string()));
         if let Some(c) = e.exclusion {

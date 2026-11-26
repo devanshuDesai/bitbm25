@@ -151,6 +151,27 @@ mod bitbm25 {
         }
     }
 
+    /// The ids of the top `k` rows for TIN query text, through the index's view (as a scan reads it).
+    #[pg_extern]
+    fn test_search(index: pg_sys::Oid, query: &str, k: i32) -> String {
+        let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+        let v = crate::view::open_view(&rel);
+        let q = ::bitbm25::Query::parse_tin(&v.options.analyzer, query).unwrap_or_else(|e| crate::errors::raise(e, crate::errors::Context::QueryText));
+        let s = ::bitbm25::Search::new(v.all_parts(), q).unwrap_or_else(|e| crate::errors::raise(e, crate::errors::Context::QueryText));
+        let hits = s.top_k(k as usize).unwrap_or_else(|e| crate::errors::raise(e, crate::errors::Context::Other));
+        hits.iter().map(|h| h.0.to_string()).collect::<Vec<_>>().join(",")
+    }
+
+    /// Sweeps the index's cache now.
+    #[pg_extern]
+    fn test_sweep(index: pg_sys::Oid) {
+        let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+        let meta = crate::page::meta::read_meta(&rel);
+        let m = crate::page::manifest::read_manifest(&rel, &meta);
+        let keep: Vec<_> = m.segments.iter().map(|e| crate::cache::segment_path(&rel, meta.incarnation, e)).collect();
+        crate::cache::sweep(&rel, meta.incarnation, &keep, true);
+    }
+
     /// Runs the injection point `bitbm25-test-pause`, for the isolation smoke test.
     #[pg_extern]
     fn test_pause() {
