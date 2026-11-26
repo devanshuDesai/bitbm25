@@ -139,7 +139,10 @@ impl Query {
                 Query::Term(_) | Query::Phrase(_) => Ok(()),
                 Query::And(qs) | Query::Or(qs) => qs.iter().try_for_each(|q| walk(q, out)),
                 Query::Not(q) => walk(q, out),
-                pattern => Ok(out.extend(pattern.pattern()?)),
+                pattern => {
+                    out.extend(pattern.pattern()?);
+                    Ok(())
+                }
             }
         }
         let mut patterns = Vec::new();

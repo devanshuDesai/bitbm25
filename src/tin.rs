@@ -166,14 +166,8 @@ impl<'a> Parser<'a> {
     fn and(&mut self) -> io::Result<Option<Query>> {
         let mut kids = Vec::new();
         push_and(&mut kids, self.and_not()?);
-        loop {
-            if self.eat(Tok::And) {
-                push_and(&mut kids, self.and_not()?);
-            } else if self.operand_next() {
-                push_and(&mut kids, self.and_not()?);
-            } else {
-                break;
-            }
+        while self.eat(Tok::And) || self.operand_next() {
+            push_and(&mut kids, self.and_not()?);
         }
         Ok(join(kids, Query::And))
     }
