@@ -287,10 +287,12 @@ holds such a name is refused rather than taken over. One process opens a collect
 segments prune against the best hits so far. Ids increase and survive merges; an update is a delete
 plus an add.
 
-**Merges** rebuild segments from their postings, a term at a time into the new file, as
-`merge_plan` says: the longest run of newest segments whose oldest holds no more live rows than the
-newer ones together. So each segment holds more than all newer ones, there are at most about
-log2(rows) segments, and each row is rewritten about log2(rows) times at most.
+**Merges** rebuild segments from their postings into the new file, in batches of terms encoded on
+several threads (two in a collection, so queries keep the other cores) and written in order; the
+file is the same whatever the number of threads. What to merge is `merge_plan`'s: the longest run
+of newest segments whose oldest holds no more live rows than the newer ones together. So each
+segment holds more than all newer ones, there are at most about log2(rows) segments, and each row
+is rewritten about log2(rows) times at most.
 
 **Statistics.** Left-out rows count toward the statistics (n, df, average length) until a merge drops
 them, as in Lucene, Tantivy and ParadeDB. A segment more than a fifth deleted is rewritten at the

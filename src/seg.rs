@@ -32,14 +32,14 @@
 //! postings are.
 
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use memmap2::Mmap;
 
 use crate::bits::{self, Ef, Packer};
-use crate::{as_bytes, bad_input, invalid, replace_file, Analyzer, Arr, Buf, Params, Stats};
+use crate::{as_bytes, bad_input, invalid, publish, replace_file, Analyzer, Arr, Buf, Params, Stats};
 
 pub(crate) const SHIFT: u32 = 6; // 64 rows per block
 const LEX_GROUP: usize = 16;
@@ -1233,8 +1233,8 @@ const SECTIONS: usize = 7;
 // Header: magic, version u32, section count u32, k1 f64, b f64, block shift u32, flags u32 (bit 0:
 // rows as added; bit 1: positions; bits 2-3 and 4-5: the lengths' and ids' widths, 2 << code bytes),
 // rows u64, total length u64, terms u64, then per section (offset u64, bytes u64, crc32 u32,
-// zero u32), then a crc32 of all of that. Sections follow, each 8-byte aligned: lexicon group heads,
-// lexicon, postings, lengths, ids, block length classes, positions.
+// zero u32), then a crc32 of all of that. Sections are numbered lexicon group heads, lexicon, postings,
+// lengths, ids, block length classes, positions; they follow in `PLACE` order, each 8-byte aligned.
 pub(crate) const TABLE_AT: usize = 64;
 pub(crate) const HEADER_CRC_AT: usize = TABLE_AT + 24 * SECTIONS;
 const DATA_AT: usize = (HEADER_CRC_AT + 4).next_multiple_of(8);
@@ -1339,6 +1339,16 @@ impl Index {
     /// The terms in ascending order, one `next` at a time.
     pub(crate) fn terms(&self) -> TermIter<'_> {
         TermIter { idx: self, pos: 0, left: self.n_terms, term: Vec::new() }
+    }
+
+    pub(crate) fn terms_count(&self) -> usize {
+        self.n_terms
+    }
+
+    /// Up to `n - 1` of its terms, ascending and evenly spaced: where to cut its lexicon into `n` ranges.
+    pub(crate) fn cuts(&self, n: usize) -> Vec<Vec<u8>> {
+        let (groups, n) = (self.lex_heads.len(), n.min(self.lex_heads.len()));
+        (1..n).map(|i| self.head(i * groups / n).to_vec()).collect()
     }
 
     /// The terms from the first one >= `from`, in ascending order.
@@ -1572,17 +1582,21 @@ impl Index {
                 return Err(invalid(format!("index section {i} is corrupt (checksum mismatch)")));
             }
         }
-        // the bytes no checksum covers: the header's padding, and each section's
+        // The bytes no checksum covers: everything that is neither the checksummed header nor a
+        // section (the header's tail, each section's padding) must be zero. Sections are found by
+        // the header's table, whatever order the file has them in.
         if let Some(buf) = &self.buf {
             let b: &[u8] = (**buf).as_ref();
-            let mut gaps = Vec::with_capacity(SECTIONS + 1);
-            gaps.push(HEADER_CRC_AT + 4..DATA_AT);
-            let mut at = DATA_AT;
-            for s in self.sections() {
-                at += s.len();
-                gaps.push(at..at.next_multiple_of(8).min(b.len()));
-                at = at.next_multiple_of(8);
+            let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+            let mut covered: Vec<(usize, usize)> = (0..SECTIONS).map(|i| (u64_at(TABLE_AT + 24 * i) as usize, u64_at(TABLE_AT + 24 * i + 8) as usize)).map(|(o, l)| (o, o + l)).collect();
+            covered.push((0, HEADER_CRC_AT + 4));
+            covered.sort_unstable();
+            let (mut gaps, mut at) = (Vec::with_capacity(SECTIONS + 2), 0);
+            for (start, end) in covered {
+                gaps.push(at..start.max(at));
+                at = at.max(end);
             }
+            gaps.push(at..b.len());
             if gaps.into_iter().any(|g| b.get(g).is_none_or(|g| g.iter().any(|&x| x != 0))) {
                 return Err(invalid("index padding is corrupt (not zero)"));
             }
@@ -1637,8 +1651,9 @@ impl TermIter<'_> {
     }
 }
 
-/// Where an assembler's postings (or positions) go: memory, or a file that is copied into the
-/// segment file at the end, so that assembling needs memory for one term at a time.
+/// Where an assembler's postings (or positions) go: memory, or a file. In a segment file being
+/// assembled, the first of the two in the file (see `PLACE`) is written straight into it and the
+/// other to a temporary file, copied in at the end; either way one term at a time is in memory.
 enum Words {
     Mem(Vec<u64>),
     File { w: BufWriter<File>, path: PathBuf, words: u64, crc: crc32fast::Hasher },
@@ -1665,24 +1680,30 @@ impl Words {
     }
 }
 
-/// One section of a segment file about to be written: bytes at hand, or a file of them with its
-/// length in bytes and checksum.
+/// One section of a segment file about to be written: bytes at hand, a file of them, or bytes
+/// already written in place; the last two with their length in bytes and checksum.
 enum Part<'a> {
     Bytes(&'a [u8]),
     File(&'a Path, u64, u32),
+    Written(u64, u32),
 }
 
 impl Part<'_> {
-    fn len(&self) -> u64 {
+    fn len_crc(&self) -> (u64, u32) {
         match self {
-            Part::Bytes(s) => s.len() as u64,
-            Part::File(_, len, _) => *len,
+            Part::Bytes(s) => (s.len() as u64, crc32fast::hash(s)),
+            Part::File(_, len, crc) | Part::Written(len, crc) => (*len, *crc),
         }
     }
 }
 
-/// Writes a segment file: the header, then each part, 8-byte aligned.
-fn write_segment(w: &mut impl Write, params: Params, flags: u32, rows: u64, total_len: u64, terms: u64, parts: [Part; SECTIONS]) -> io::Result<()> {
+/// Where the sections go in a file, by section number: positions, postings, then the rest. The two
+/// whose sizes are known only at the end come first, so that assembling a segment file can write
+/// the first non-empty one straight into it after the header.
+const PLACE: [usize; SECTIONS] = [6, 2, 0, 1, 3, 4, 5];
+
+/// A segment file's header for these sections.
+fn header(params: Params, flags: u32, rows: u64, total_len: u64, terms: u64, parts: &[Part; SECTIONS]) -> Vec<u8> {
     let mut h = Vec::with_capacity(DATA_AT);
     h.extend_from_slice(MAGIC);
     h.extend_from_slice(&VERSION.to_le_bytes());
@@ -1694,50 +1715,117 @@ fn write_segment(w: &mut impl Write, params: Params, flags: u32, rows: u64, tota
     h.extend_from_slice(&rows.to_le_bytes());
     h.extend_from_slice(&total_len.to_le_bytes());
     h.extend_from_slice(&terms.to_le_bytes());
-    let mut off = DATA_AT as u64;
-    for part in &parts {
-        let (len, crc) = match part {
-            Part::Bytes(s) => (s.len() as u64, crc32fast::hash(s)),
-            Part::File(_, len, crc) => (*len, *crc),
-        };
+    let (mut table, mut off) = ([(0, 0, 0); SECTIONS], DATA_AT as u64);
+    for i in PLACE {
+        let (len, crc) = parts[i].len_crc();
+        table[i] = (off, len, crc);
+        off = (off + len).next_multiple_of(8);
+    }
+    for (off, len, crc) in table {
         h.extend_from_slice(&off.to_le_bytes());
         h.extend_from_slice(&len.to_le_bytes());
         h.extend_from_slice(&crc.to_le_bytes());
         h.extend_from_slice(&[0; 4]);
-        off = (off + len).next_multiple_of(8);
     }
     h.extend_from_slice(&crc32fast::hash(&h).to_le_bytes());
     h.resize(DATA_AT, 0);
-    w.write_all(&h)?;
-    for part in parts {
-        let len = match part {
+    h
+}
+
+/// Writes the sections after the header, in file order, each 8-byte aligned. A `Written` part must
+/// be the first non-empty one, with `w` just past it.
+fn write_parts(w: &mut impl Write, parts: [Part; SECTIONS]) -> io::Result<()> {
+    for i in PLACE {
+        let len = match &parts[i] {
             Part::Bytes(s) => {
                 w.write_all(s)?;
                 s.len() as u64
             }
             Part::File(path, len, _) => {
                 io::copy(&mut File::open(path)?, w)?;
-                len
+                *len
             }
+            Part::Written(len, _) => *len,
         };
         w.write_all(&[0; 8][..(len.next_multiple_of(8) - len) as usize])?;
     }
     Ok(())
 }
 
+/// Writes a segment file: the header, then each part.
+fn write_segment(w: &mut impl Write, params: Params, flags: u32, rows: u64, total_len: u64, terms: u64, parts: [Part; SECTIONS]) -> io::Result<()> {
+    w.write_all(&header(params, flags, rows, total_len, terms, &parts))?;
+    write_parts(w, parts)
+}
+
+/// What terms are encoded against: a segment's rows, in their final order, and its parameters.
+/// Cheap to clone, so that several threads can encode terms for one assembler.
+#[derive(Clone)]
+pub(crate) struct Encoder {
+    params: Params,
+    avgdl: f64, // of the segment's rows: what its bound bytes are computed under
+    dl: Arc<[u32]>,
+    positions: bool,
+}
+
+/// Terms an `Encoder` encoded, in ascending order, for an assembler to append. Offsets in their
+/// metas count from the start of `post` and `pos` here.
+#[derive(Default)]
+pub(crate) struct Encoded {
+    post: Vec<u64>,
+    pos: Vec<u64>,
+    names: Vec<u8>,
+    inline: Vec<u32>, // positions of the terms in at most 2 rows, which the lexicon holds
+    terms: Vec<(Meta, usize, usize)>, // each term's meta, and where its name and its inline positions end
+}
+
+impl Encoded {
+    pub(crate) fn clear(&mut self) {
+        self.post.clear();
+        self.pos.clear();
+        self.names.clear();
+        self.inline.clear();
+        self.terms.clear();
+    }
+}
+
+impl Encoder {
+    /// Encodes a term: its rows ascending, a tf for each and, if the segment stores positions, each
+    /// row's positions ascending, back to back. Terms must come in ascending order.
+    pub(crate) fn term(&self, out: &mut Encoded, name: &[u8], rows: &[u32], tfs: &[u32], positions: &[u32]) {
+        let mut meta = write_term(rows, tfs, &self.dl, self.avgdl, self.params, &mut out.post);
+        if self.positions {
+            if rows.len() > 2 {
+                meta.pos = out.pos.len() as u64;
+                write_positions(rows, tfs, positions, &self.dl, &mut out.pos);
+            } else {
+                out.inline.extend_from_slice(positions);
+            }
+        }
+        out.names.extend_from_slice(name);
+        out.terms.push((meta, out.names.len(), out.inline.len()));
+    }
+}
+
 /// Puts a segment together from its rows (already in their final order) and then each term's
 /// postings, terms in ascending order.
 pub(crate) struct Assembler {
-    params: Params,
     order: Order,
-    avgdl: f64, // of this segment's rows: what its bound bytes are computed under
-    dl: Vec<u32>,
+    enc: Encoder,
     ids: Vec<u64>,
     post: Words,
-    pos: Option<Words>,           // positions, if the segment stores them
-    term: (Vec<u64>, Vec<u64>), // the term being added: its postings and positions, before they are appended
+    pos: Option<Words>, // positions, if the segment stores them
+    scratch: Encoded,   // the term being added by `term`
     lex: LexWriter,
-    spill: Option<TempDir>, // where postings and positions go while the segment is assembled
+    file: Option<SegFile>,
+}
+
+/// A segment file being assembled: where it is written, where it goes when done, and a directory
+/// for the section that is copied in at the end.
+struct SegFile {
+    tmp: PathBuf,
+    path: PathBuf,
+    _spill: TempDir,
 }
 
 /// A directory this process made for its own temporary files, removed with them when dropped.
@@ -1768,62 +1856,88 @@ impl Assembler {
     pub(crate) fn new(params: Params, order: Order, positions: bool, dl: Vec<u32>, ids: Vec<u64>) -> Self {
         let avgdl = Stats::new(dl.len(), dl.iter().map(|&d| d as u64).sum(), params).avgdl;
         let (post, pos) = (Words::Mem(Vec::new()), positions.then(|| Words::Mem(Vec::new())));
-        Assembler { params, order, avgdl, dl, ids, post, pos, term: Default::default(), lex: LexWriter::default(), spill: None }
+        let enc = Encoder { params, avgdl, dl: dl.into(), positions };
+        Assembler { order, enc, ids, post, pos, scratch: Encoded::default(), lex: LexWriter::default(), file: None }
     }
 
-    /// Sends postings and positions to files in `dir` instead of memory; `finish_file` then copies
-    /// them into the segment file. Call before adding terms.
-    pub(crate) fn spill(mut self, dir: &Path) -> io::Result<Self> {
-        let own = TempDir::new_in(dir, "merge")?;
-        let file = |name: &str| {
-            let path = own.0.join(name);
-            let w = BufWriter::with_capacity(1 << 20, File::create(&path)?);
-            Ok::<_, io::Error>(Words::File { w, path, words: 0, crc: crc32fast::Hasher::new() })
+    /// Assembles the segment as a file at `path` (written atomically, as `Index::save` does, by
+    /// `finish_file`) rather than in memory, with temporary files in `scratch`. Call before adding
+    /// terms.
+    pub(crate) fn to_file(mut self, scratch: &Path, path: &Path) -> io::Result<Self> {
+        let spill = TempDir::new_in(scratch, "merge")?;
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        let file = |path: &Path, skip: usize| {
+            let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
+            w.write_all(&vec![0; skip])?; // the header's place, filled in at the end
+            Ok::<_, io::Error>(Words::File { w, path: path.to_path_buf(), words: 0, crc: crc32fast::Hasher::new() })
         };
-        self.post = file("post")?;
+        let first = file(&tmp, DATA_AT)?;
         if self.pos.is_some() {
-            self.pos = Some(file("pos")?);
+            self.pos = Some(first);
+            self.post = file(&spill.0.join("post"), 0)?;
+        } else {
+            self.post = first;
         }
-        self.spill = Some(own);
+        self.file = Some(SegFile { tmp, path: path.to_path_buf(), _spill: spill });
         Ok(self)
+    }
+
+    /// What encodes terms for this segment, on any thread, for `append`.
+    pub(crate) fn encoder(&self) -> Encoder {
+        self.enc.clone()
     }
 
     /// Adds a term: its rows ascending, a tf for each and, if the segment stores positions, each
     /// row's positions ascending, back to back. Terms must be added in ascending order.
     pub(crate) fn term(&mut self, name: &[u8], rows: &[u32], tfs: &[u32], positions: &[u32]) -> io::Result<()> {
-        let (post, pos) = &mut self.term;
-        post.clear();
-        let mut meta = write_term(rows, tfs, &self.dl, self.avgdl, self.params, post);
-        meta.off += self.post.len(); // write_term counted from the start of this term's words
-        self.post.put(post)?;
-        if let Some(out) = self.pos.as_mut().filter(|_| rows.len() > 2) {
-            pos.clear();
-            write_positions(rows, tfs, positions, &self.dl, pos);
-            meta.pos = out.len();
-            out.put(pos)?;
+        let mut e = std::mem::take(&mut self.scratch);
+        e.clear();
+        self.enc.term(&mut e, name, rows, tfs, positions);
+        let added = self.append(&e);
+        self.scratch = e;
+        added
+    }
+
+    /// Adds encoded terms, which must follow every term added so far.
+    pub(crate) fn append(&mut self, e: &Encoded) -> io::Result<()> {
+        let (post, pos) = (self.post.len(), self.pos.as_ref().map_or(0, Words::len));
+        self.post.put(&e.post)?;
+        if let Some(out) = self.pos.as_mut() {
+            out.put(&e.pos)?;
         }
-        self.lex.push(name, &meta, self.pos.as_ref().map(|_| positions))?;
+        let (mut name, mut inline) = (0, 0);
+        for &(mut meta, name_end, inline_end) in &e.terms {
+            if meta.df > 2 {
+                (meta.off, meta.pos) = (meta.off + post, meta.pos + pos);
+            }
+            let positions = self.pos.as_ref().map(|_| &e.inline[inline..inline_end]);
+            self.lex.push(&e.names[name..name_end], &meta, positions)?;
+            (name, inline) = (name_end, inline_end);
+        }
         Ok(())
     }
 
     fn block_lengths(&self) -> Vec<u8> {
-        self.dl.chunks(64).map(|c| len_class(*c.iter().min().expect("chunks are not empty"))).collect()
+        self.enc.dl.chunks(64).map(|c| len_class(*c.iter().min().expect("chunks are not empty"))).collect()
     }
 
-    /// The segment, in memory. Only for an assembler that was not spilled.
+    /// The segment, in memory. Only for an assembler not made `to_file`.
     pub(crate) fn finish(self) -> Index {
-        let total_len = self.dl.iter().map(|&d| d as u64).sum();
+        let dl = &self.enc.dl;
+        let total_len = dl.iter().map(|&d| d as u64).sum();
         let blen = self.block_lengths();
         let words = |w: Words| match w {
             Words::Mem(v) => v,
-            Words::File { .. } => unreachable!("a spilled assembler is finished with finish_file"),
+            Words::File { .. } => unreachable!("an assembler made to_file is finished with finish_file"),
         };
         Index {
             lex_heads: self.lex.heads.into(),
             lex: self.lex.bytes.into(),
             post: words(self.post).into(),
-            stats: Stats::new(self.dl.len(), total_len, self.params),
-            dl: Column::new(self.dl.iter().map(|&d| d as u64), 2),
+            stats: Stats::new(dl.len(), total_len, self.enc.params),
+            dl: Column::new(dl.iter().map(|&d| d as u64), 2),
             ids: Column::new(self.ids.iter().copied(), 4),
             blen: blen.into(),
             pos: self.pos.map(|p| words(p).into()),
@@ -1836,33 +1950,36 @@ impl Assembler {
         }
     }
 
-    /// Writes the segment to `path` (atomically, as `Index::save` does) without holding its
-    /// postings or positions in memory, if the assembler was spilled.
-    pub(crate) fn finish_file(self, path: &Path) -> io::Result<()> {
-        replace_file(path, |w| self.write_out(w).map(drop))
-    }
-
-    /// Writes the segment in its file format to `w`, front to back, and says what it wrote. Spilled
-    /// postings and positions are copied from their files, so they are never all in memory.
-    pub(crate) fn write_out(self, w: &mut impl Write) -> io::Result<SegmentInfo> {
-        let positions = self.pos.is_some();
+    /// Completes the file of an assembler made `to_file`: the sections after the one written in
+    /// place, then the header at the start; then it is synced and renamed into place.
+    pub(crate) fn finish_file(mut self) -> io::Result<()> {
+        let SegFile { tmp, path, _spill } = self.file.take().expect("finish_file is for an assembler made to_file");
         let blen = self.block_lengths();
-        let total_len = self.dl.iter().map(|&d| d as u64).sum();
-        let (dl, ids) = (Column::new(self.dl.iter().map(|&d| d as u64), 2), Column::new(self.ids.iter().copied(), 4));
+        let total_len = self.enc.dl.iter().map(|&d| d as u64).sum();
+        let (dl, ids) = (Column::new(self.enc.dl.iter().map(|&d| d as u64), 2), Column::new(self.ids.iter().copied(), 4));
         let flags = self.order as u32 | (self.pos.is_some() as u32) << 1 | widths(&dl, &ids);
-        // close the spill files; what is left of each is its path, length and checksum
-        let close = |w: Words| match w {
-            Words::Mem(v) => Ok((None, v)),
-            Words::File { w, path, words, crc } => {
-                w.into_inner().map_err(|e| e.into_error())?;
-                Ok::<_, io::Error>((Some((path, words * 8, crc.finalize())), Vec::new()))
+        // The section written in place keeps its writer; the copied one is closed.
+        let mut w = None;
+        let mut close = |words: Option<Words>| -> io::Result<(Option<(PathBuf, u64, u32)>, bool)> {
+            match words {
+                None | Some(Words::Mem(_)) => Ok((None, false)),
+                Some(Words::File { w: out, path, words, crc }) if path == tmp => {
+                    w = Some(out);
+                    Ok((Some((path, words * 8, crc.finalize())), true))
+                }
+                Some(Words::File { w: out, path, words, crc }) => {
+                    out.into_inner().map_err(|e| e.into_error())?;
+                    Ok((Some((path, words * 8, crc.finalize())), false))
+                }
             }
         };
-        let (post, pos) = (close(self.post)?, self.pos.map(close).transpose()?.unwrap_or_default());
-        fn part(closed: &(Option<(PathBuf, u64, u32)>, Vec<u64>)) -> Part<'_> {
+        let (post, pos) = (close(Some(self.post))?, close(self.pos)?);
+        let mut w = w.expect("one section is written in place");
+        fn part(closed: &(Option<(PathBuf, u64, u32)>, bool)) -> Part<'_> {
             match closed {
-                (Some((path, len, crc)), _) => Part::File(path, *len, *crc),
-                (None, mem) => Part::Bytes(as_bytes(mem)),
+                (Some((_, len, crc)), true) => Part::Written(*len, *crc),
+                (Some((path, len, crc)), false) => Part::File(path, *len, *crc),
+                (None, _) => Part::Bytes(&[]),
             }
         }
         let parts = [
@@ -1874,16 +1991,12 @@ impl Assembler {
             Part::Bytes(&blen),
             part(&pos),
         ];
-        let bytes = DATA_AT as u64 + parts.iter().map(|p| p.len().next_multiple_of(8)).sum::<u64>();
-        write_segment(w, self.params, flags, self.dl.len() as u64, total_len, self.lex.n as u64, parts)?;
-        Ok(SegmentInfo {
-            rows: self.dl.len() as u64,
-            format_version: VERSION,
-            params: self.params,
-            positions,
-            bytes,
-            tuning: tuning_text(self.order),
-        }) // the spill files go with their directory
+        let h = header(self.enc.params, flags, self.enc.dl.len() as u64, total_len, self.lex.n as u64, &parts);
+        write_parts(&mut w, parts)?;
+        let mut f = w.into_inner().map_err(|e| e.into_error())?;
+        f.seek(SeekFrom::Start(0))?;
+        f.write_all(&h)?;
+        publish(f, &tmp, &path) // the copied file goes with its directory
     }
 }
 

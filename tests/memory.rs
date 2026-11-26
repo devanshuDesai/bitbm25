@@ -85,15 +85,17 @@ fn merge_heap_within_budget() {
         .collect();
     let dir = std::env::temp_dir().join(format!("bitbm25-memory-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let need = Merge::new(parts.clone()).unwrap().memory_needed();
+    for threads in [1, 4] {
+    let need = Merge::new(parts.clone()).unwrap().threads(threads).memory_needed();
     for budget in [need, need * 4] {
-        let m = Merge::new(parts.clone()).unwrap().memory(budget).scratch(&dir);
+        let m = Merge::new(parts.clone()).unwrap().threads(threads).memory(budget).scratch(&dir);
         let mut out = std::io::sink();
         let base = LIVE.load(Relaxed);
         PEAK.store(base, Relaxed);
         m.write_to(&mut out).unwrap();
         let peak = PEAK.load(Relaxed) - base;
-        assert!(peak <= budget.max(need), "peak {peak} over budget {budget} (needed {need})");
+        assert!(peak <= budget.max(need), "{threads} threads: peak {peak} over budget {budget} (needed {need})");
+    }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

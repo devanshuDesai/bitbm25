@@ -805,6 +805,26 @@ mod merges {
     }
 
     #[test]
+    fn threads_same_bytes() {
+        let c = Corpus::new("", &oracle::corpus(8000, 127, 40), 3, |i| i as u64, some);
+        let bytes = |threads: usize, scratch: bool| {
+            let dir = Scratch::new(&format!("threads{threads}{scratch}"));
+            let mut m = Merge::new(c.parts.clone()).unwrap().threads(threads);
+            if scratch {
+                m = m.scratch(&dir.0);
+            }
+            let mut out = Vec::new();
+            m.write_to(&mut out).unwrap();
+            assert!(dir.is_empty());
+            out
+        };
+        let one = bytes(1, true);
+        for (threads, scratch) in [(2, true), (4, true), (3, false), (1, false)] {
+            assert!(bytes(threads, scratch) == one, "{threads} threads, scratch {scratch}");
+        }
+    }
+
+    #[test]
     fn keeps_tuning() {
         let docs = oracle::corpus(500, 79, 20);
         let old = segment("order=added", &docs[..250], |i| i as u64);

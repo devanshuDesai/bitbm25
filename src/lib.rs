@@ -156,8 +156,13 @@ fn replace_file(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> io::Res
     tmp.push(".tmp");
     let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
     write(&mut w)?;
-    w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-    std::fs::rename(&tmp, path)?;
+    publish(w.into_inner().map_err(|e| e.into_error())?, Path::new(&tmp), path)
+}
+
+/// Makes `file`, written at `tmp`, durable as `path`: it is synced, renamed, and the rename synced.
+fn publish(file: File, tmp: &Path, path: &Path) -> io::Result<()> {
+    file.sync_all()?;
+    std::fs::rename(tmp, path)?;
     match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => File::open(dir)?.sync_all(), // make the rename durable
         _ => File::open(".")?.sync_all(),
@@ -723,13 +728,14 @@ fn prepare<'q, 'a>(segs: &'a [SegView<'a>], q: &'q Query) -> io::Result<Option<(
 /// or none do.
 #[cfg(test)]
 pub(crate) fn merge(segs: &[SegView]) -> io::Result<Index> {
-    Ok(merged(segs, None, NEVER)?.finish())
+    Ok(merged(segs, None, 1, NEVER)?.finish())
 }
 
-/// `merge` written straight to a file at `path`, holding one term at a time in memory rather than
-/// the whole result. `scratch` is a directory for its temporary files.
-pub(crate) fn merge_to(segs: &[SegView], scratch: &Path, path: &Path) -> io::Result<()> {
-    merged(segs, Some(scratch), NEVER)?.finish_file(path)
+/// `merge` written straight to a file at `path`, on `threads` threads (0: one per core), holding a
+/// few batches of terms per thread in memory rather than the whole result. `scratch` is a directory
+/// for its temporary files. The file is the same whatever the number of threads.
+pub(crate) fn merge_to(segs: &[SegView], scratch: &Path, path: &Path, threads: usize) -> io::Result<()> {
+    merged(segs, Some((scratch, path)), threads, NEVER)?.finish_file()
 }
 
 /// The segment byte formats this build reads (`SegmentInfo::format_version`).
@@ -806,6 +812,7 @@ pub fn merge_plan(segs: &[SegmentStats], rewrite_excluded_fraction: f64) -> Vec<
 /// positions; mapped inputs and scratch files don't count.
 pub struct Merge {
     parts: Vec<Part>,
+    threads: usize,
     memory: Option<usize>,
     scratch: Option<std::path::PathBuf>,
     stop: Option<Box<dyn Fn() -> bool + Send>>,
@@ -827,7 +834,7 @@ impl Merge {
                 return Err(bad_input("segments with and without positions can't be merged: phrases would stop working"));
             }
         }
-        Ok(Merge { parts, memory: None, scratch: None, stop: None })
+        Ok(Merge { parts, threads: 1, memory: None, scratch: None, stop: None })
     }
 
     /// The fewest heap bytes the merge needs: about 80 per input row, the output's lexicon, and
@@ -836,7 +843,15 @@ impl Merge {
     /// positions go while the segment is assembled; without one they are held in memory too.
     /// Reads the parts' postings to find their largest term.
     pub fn memory_needed(&self) -> usize {
-        merge_needs(&views(&self.parts))
+        merge_needs(&views(&self.parts), self.threads)
+    }
+
+    /// The most threads the merge may start (default 1). Batches of terms are encoded on them and
+    /// written in order, so the output is the same whatever the number; host closures are still
+    /// called only from the calling thread. More threads need more memory (`memory_needed`).
+    pub fn threads(mut self, n: usize) -> Merge {
+        self.threads = n.max(1);
+        self
     }
 
     /// The heap budget. `write_to` fails with `OutOfMemory`, writing nothing, if it is below
@@ -853,7 +868,7 @@ impl Merge {
         self
     }
 
-    /// Calls `f` between terms; the merge fails with `Interrupted` as soon as it returns true.
+    /// Calls `f` between batches of terms; the merge fails with `Interrupted` as soon as it returns true.
     pub fn interrupt(mut self, f: impl Fn() -> bool + Send + 'static) -> Merge {
         self.stop = Some(Box::new(f));
         self
@@ -863,24 +878,44 @@ impl Merge {
     pub fn write_to(self, out: &mut impl Write) -> io::Result<SegmentInfo> {
         let views = views(&self.parts);
         if let Some(budget) = self.memory {
-            let need = merge_needs(&views);
+            let need = merge_needs(&views, self.threads);
             if budget < need {
                 return Err(io::Error::new(io::ErrorKind::OutOfMemory, format!("this merge needs {need} bytes of memory, {budget} given")));
             }
         }
         let stop = self.stop.unwrap_or_else(|| Box::new(|| false));
-        merged(&views, self.scratch.as_deref(), &*stop)?.write_out(out)
+        let Some(dir) = &self.scratch else {
+            let idx = merged(&views, None, self.threads, &*stop)?.finish();
+            idx.write_to(out)?;
+            return Ok(Segment(Arc::new(idx)).info());
+        };
+        // The segment is assembled as a file under the scratch directory (its header is written last,
+        // which needs a seek), then copied to `out` front to back; the directory goes with it.
+        let tmp = seg::TempDir::new_in(dir, "merge")?;
+        let path = tmp.0.join("merged.seg");
+        merged(&views, Some((&tmp.0, &path)), self.threads, &*stop)?.finish_file()?;
+        let info = Segment::open(&path)?.info();
+        io::copy(&mut File::open(&path)?, out)?;
+        Ok(info)
     }
 }
 
-/// `Merge::memory_needed` for these inputs.
-fn merge_needs(segs: &[SegView]) -> usize {
+/// `Merge::memory_needed` for these inputs on `threads` threads.
+fn merge_needs(segs: &[SegView], threads: usize) -> usize {
     const PER_ROW: usize = 80; // the row maps, ids, lengths and their columns, with growth slack
     const PER_POSTING: usize = 64; // (row, tf, at) and row and tf arrays while a term is merged, encoded, slack
     const PER_POSITION: usize = 32; // its copy, its sorted copy, encoded, slack
-    const FIXED: usize = 8 << 20; // spill buffers and the like
+    const ENCODED_POSTING: usize = 16; // a batch's encoded postings and positions, with growth slack
+    const ENCODED_POSITION: usize = 8;
+    const FIXED: usize = 8 << 20; // write buffers and the like
     let rows: usize = segs.iter().map(|s| s.0.rows()).sum();
     let lexicon: usize = segs.iter().map(|s| s.0.lexicon_bytes()).sum::<usize>() * 3;
+    // the batches `merged` cuts the terms into, and how many are held at once
+    let input: u64 = segs.iter().map(|s| s.0.size_bytes() as u64).sum();
+    let batches = (8 * threads as u64).max(input / MERGE_BATCH) as usize;
+    let cuts = segs.iter().map(|s| s.0).max_by_key(|s| s.terms_count()).map_or_else(Vec::new, |s| s.cuts(batches));
+    let held = if threads == 1 { 1 } else { 2 * threads + 1 };
+    let (mut batch, mut batch_bytes, mut largest_batch) = (0, 0usize, 0usize);
     // the largest term's postings and positions, over every input
     let mut iters: Vec<seg::TermIter> = segs.iter().map(|s| s.0.terms()).collect();
     let mut heads: Vec<Option<seg::Meta>> = iters.iter_mut().map(|it| it.next()).collect();
@@ -900,11 +935,19 @@ fn merge_needs(segs: &[SegView]) -> usize {
             heads[s] = iters[s].next();
         }
         largest = largest.max(postings * PER_POSTING + positions * PER_POSITION);
+        while cuts.get(batch).is_some_and(|cut| name[..] >= cut[..]) {
+            (batch, batch_bytes) = (batch + 1, 0);
+        }
+        batch_bytes += name.len() + postings * ENCODED_POSTING + positions * ENCODED_POSITION;
+        largest_batch = largest_batch.max(batch_bytes);
     }
-    rows * PER_ROW + lexicon + largest + FIXED
+    rows * PER_ROW + lexicon + threads * largest + held * largest_batch + FIXED
 }
 
-fn merged(segs: &[SegView], spill: Option<&Path>, stop: &dyn Fn() -> bool) -> io::Result<seg::Assembler> {
+/// Terms of about this many bytes of input are merged as one batch.
+const MERGE_BATCH: u64 = 16 << 20;
+
+fn merged(segs: &[SegView], file: Option<(&Path, &Path)>, threads: usize, stop: &dyn Fn() -> bool) -> io::Result<seg::Assembler> {
     let params = segs.first().map_or_else(Params::default, |s| s.0.params());
     if segs.iter().any(|s| s.0.params() != params) {
         return Err(bad_input("segments built with different k1/b can't be merged"));
@@ -934,59 +977,137 @@ fn merged(segs: &[SegView], spill: Option<&Path>, stop: &dyn Fn() -> bool) -> io
         return Err(bad_input("segments with and without positions can't be merged: phrases would stop working"));
     }
     let mut asm = seg::Assembler::new(params, order, positions, rows.iter().map(|r| r.0).collect(), ids);
-    if let Some(dir) = spill {
-        asm = asm.spill(dir)?;
+    if let Some((scratch, path)) = file {
+        asm = asm.to_file(scratch, path)?;
     }
 
-    // Every term of every segment, in order: the segments' sorted lexicons, merged.
-    let mut iters: Vec<seg::TermIter> = segs.iter().map(|s| s.0.terms()).collect();
-    let mut heads: Vec<Option<seg::Meta>> = iters.iter_mut().map(|it| it.next()).collect();
-    // One term's live postings as (new row, tf, where its positions start in `at`).
-    let (mut name, mut pairs, mut at, mut buf) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut term_rows, mut tfs, mut sorted) = (Vec::new(), Vec::new(), Vec::new());
-    for n in 0usize.. {
-        if n % 256 == 0 && stop() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
-        }
-        let smallest = (0..segs.len()).filter(|&s| heads[s].is_some()).min_by(|&a, &b| iters[a].term().cmp(iters[b].term()));
-        let Some(first) = smallest else { break };
-        name.clear();
-        name.extend_from_slice(iters[first].term());
-        pairs.clear();
-        at.clear();
-        for s in 0..segs.len() {
-            let Some(meta) = heads[s].filter(|_| iters[s].term() == &name[..]) else { continue };
-            let (p, mut cursor) = (segs[s].0.postings(&meta), seg::PosCursor::default());
-            p.for_each(segs[s].0.blocks(), |row, tf, i| {
-                if new_of[s][row as usize] != GONE {
-                    pairs.push((new_of[s][row as usize], tf, at.len()));
-                    if positions {
-                        p.positions(i, tf, &mut cursor, &mut buf);
-                        at.extend_from_slice(&buf);
+    // The terms come in batches, cut at terms of the largest lexicon: batch i runs from cut i - 1
+    // (or the start) up to cut i (or the end).
+    let threads = if threads == 0 { std::thread::available_parallelism().map_or(1, |n| n.get()) } else { threads };
+    let input: u64 = segs.iter().map(|s| s.0.size_bytes() as u64).sum();
+    let batches = (8 * threads as u64).max(input / MERGE_BATCH) as usize;
+    let cuts = segs.iter().map(|s| s.0).max_by_key(|s| s.terms_count()).map_or_else(Vec::new, |s| s.cuts(batches));
+    let enc = asm.encoder();
+    let encode = |batch: usize, out: &mut seg::Encoded| {
+        let (from, to) = (batch.checked_sub(1).map(|i| &cuts[i][..]), cuts.get(batch).map(|c| &c[..]));
+        // Every term of every segment in the batch, in order: the segments' sorted lexicons, merged.
+        let mut iters: Vec<seg::TermIter> = segs.iter().map(|s| from.map_or_else(|| s.0.terms(), |f| s.0.terms_from(f))).collect();
+        let mut heads: Vec<Option<seg::Meta>> = iters.iter_mut().map(|it| it.next()).collect();
+        // One term's live postings as (new row, tf, where its positions start in `at`).
+        let (mut name, mut pairs, mut at, mut buf) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut term_rows, mut tfs, mut sorted) = (Vec::new(), Vec::new(), Vec::new());
+        loop {
+            let smallest = (0..segs.len()).filter(|&s| heads[s].is_some()).min_by(|&a, &b| iters[a].term().cmp(iters[b].term()));
+            let Some(first) = smallest.filter(|&s| to.is_none_or(|to| iters[s].term() < to)) else { break };
+            name.clear();
+            name.extend_from_slice(iters[first].term());
+            pairs.clear();
+            at.clear();
+            for s in 0..segs.len() {
+                let Some(meta) = heads[s].filter(|_| iters[s].term() == &name[..]) else { continue };
+                let (p, mut cursor) = (segs[s].0.postings(&meta), seg::PosCursor::default());
+                p.for_each(segs[s].0.blocks(), |row, tf, i| {
+                    if new_of[s][row as usize] != GONE {
+                        pairs.push((new_of[s][row as usize], tf, at.len()));
+                        if positions {
+                            p.positions(i, tf, &mut cursor, &mut buf);
+                            at.extend_from_slice(&buf);
+                        }
                     }
+                });
+                heads[s] = iters[s].next();
+            }
+            if pairs.is_empty() {
+                continue; // a term with no live rows is left out
+            }
+            if order == Order::Length {
+                pairs.sort(); // each segment's rows arrive in order: a stable sort merges those runs
+            }
+            term_rows.clear();
+            tfs.clear();
+            sorted.clear();
+            for &(row, tf, start) in &pairs {
+                term_rows.push(row);
+                tfs.push(tf);
+                if positions {
+                    sorted.extend_from_slice(&at[start..start + tf as usize]);
+                }
+            }
+            enc.term(out, &name, &term_rows, &tfs, &sorted);
+        }
+    };
+    let batches = cuts.len() + 1;
+    let interrupted = || io::Error::new(io::ErrorKind::Interrupted, "interrupted");
+    if threads == 1 {
+        let mut e = seg::Encoded::default();
+        for batch in 0..batches {
+            if stop() {
+                return Err(interrupted());
+            }
+            e.clear();
+            encode(batch, &mut e);
+            asm.append(&e)?;
+        }
+        return Ok(asm);
+    }
+
+    // Workers take batches in order and encode them; this thread appends them in order. A worker
+    // waits while its batch is `window` or more ahead of the next to append, which bounds memory.
+    let window = 2 * threads;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let appended = (std::sync::Mutex::new((0, false)), std::sync::Condvar::new()); // (batches appended, stop)
+    let mut panicked = None;
+    let done = std::thread::scope(|scope| {
+        let (send, recv) = std::sync::mpsc::channel();
+        for _ in 0..threads.min(batches) {
+            let (send, encode, next, appended) = (send.clone(), &encode, &next, &appended);
+            scope.spawn(move || loop {
+                let batch = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if batch >= batches {
+                    return;
+                }
+                let mut state = appended.0.lock().expect("no one panics holding it");
+                while !state.1 && batch >= state.0 + window {
+                    state = appended.1.wait(state).expect("no one panics holding it");
+                }
+                if state.1 {
+                    return;
+                }
+                drop(state);
+                let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut e = seg::Encoded::default();
+                    encode(batch, &mut e);
+                    e
+                }));
+                if send.send((batch, e)).is_err() {
+                    return; // the appender stopped
                 }
             });
-            heads[s] = iters[s].next();
         }
-        if pairs.is_empty() {
-            continue; // a term with no live rows is left out
-        }
-        if order == Order::Length {
-            pairs.sort(); // each segment's rows arrive in order: a stable sort merges those runs
-        }
-        term_rows.clear();
-        tfs.clear();
-        sorted.clear();
-        for &(row, tf, start) in &pairs {
-            term_rows.push(row);
-            tfs.push(tf);
-            if positions {
-                sorted.extend_from_slice(&at[start..start + tf as usize]);
+        drop(send);
+        let mut ready: Vec<Option<seg::Encoded>> = (0..batches).map(|_| None).collect();
+        let (mut at, mut done) = (0, Ok(()));
+        while at < batches && done.is_ok() && panicked.is_none() {
+            let (batch, e) = recv.recv().expect("a worker holds every batch not yet appended");
+            match e {
+                Ok(e) => ready[batch] = Some(e),
+                Err(p) => panicked = Some(p),
+            }
+            while let Some(e) = ready.get_mut(at).and_then(Option::take).filter(|_| done.is_ok()) {
+                done = if stop() { Err(interrupted()) } else { asm.append(&e) }; // the host's check stays on this thread
+                at += 1;
+                appended.0.lock().expect("no one panics holding it").0 = at;
+                appended.1.notify_all();
             }
         }
-        asm.term(&name, &term_rows, &tfs, &sorted)?;
+        appended.0.lock().expect("no one panics holding it").1 = true; // workers waiting stop
+        appended.1.notify_all();
+        done
+    });
+    if let Some(p) = panicked {
+        std::panic::resume_unwind(p);
     }
-    Ok(asm)
+    done.map(|()| asm)
 }
 
 /// Builds a segment file at `path` from `docs` (id and text), on `threads` threads, in memory that
@@ -1089,7 +1210,7 @@ fn build_in(
     let segs = (0..n).map(|i| Index::open(parts.join(format!("{i}.seg")))).collect::<io::Result<Vec<Index>>>()?;
     match segs.len() {
         0 => builder()?.finish()?.0.save(path),
-        _ => merge_to(&segs.iter().map(|s| (s, &[][..])).collect::<Vec<_>>(), parts, path),
+        _ => merge_to(&segs.iter().map(|s| (s, &[][..])).collect::<Vec<_>>(), parts, path, threads),
     }
 }
 
@@ -2010,8 +2131,9 @@ mod tests {
         };
         assert!(err(with(&half_rows)).contains("size doesn't fit"));
         // A flipped bit in the postings opens (opening reads only the header) but fails verify.
-        let idx = with(&|b| *b.last_mut().unwrap() ^= 1).unwrap();
-        assert!(idx.verify().unwrap_err().to_string().contains("section 6 is corrupt"));
+        let post_at = u64::from_le_bytes(good[seg::TABLE_AT + 48..seg::TABLE_AT + 56].try_into().unwrap()) as usize;
+        let idx = with(&|b| b[post_at] ^= 1).unwrap();
+        assert!(idx.verify().unwrap_err().to_string().contains("section 2 is corrupt"));
         drop(idx); // unmap before the file is rewritten under it
         assert!(with(&|_| {}).unwrap().verify().is_ok());
     }
@@ -2061,11 +2183,11 @@ mod tests {
         let views = [(&a, &[][..]), (&b, &[][..])];
         let mut want = Vec::new();
         merge(&views).unwrap().write_to(&mut want).unwrap();
-        // two merges at once, spilling into the same directory
+        // two merges at once, spilling into the same directory, on 1 and 4 threads: the same bytes
         std::thread::scope(|s| {
             for i in 0..2 {
                 let (views, dir) = (&views, &dir.0);
-                s.spawn(move || merge_to(views, dir, &dir.join(format!("{i}.out"))).unwrap());
+                s.spawn(move || merge_to(views, dir, &dir.join(format!("{i}.out")), 1 + 3 * i).unwrap());
             }
         });
         for i in 0..2 {

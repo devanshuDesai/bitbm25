@@ -25,6 +25,10 @@ use crate::{incompatible, invalid, merge_plan, replace_file, AllVisible, Analyze
 const MANIFEST_VERSION: u32 = 2;
 const MANIFEST_HEADER: &str = "bitbm25-collection 2";
 
+// ponytail: merges run inside commit on a fixed 2 threads, leaving the other cores to queries; make it
+// a setting if hosts need to trade commit time against query latency differently.
+const MERGE_THREADS: usize = 2;
+
 /// One segment as of one commit.
 #[derive(Clone)]
 struct Seg {
@@ -221,7 +225,7 @@ impl Collection {
     fn merged(&self, next_file: &mut u64, segs: &[Seg]) -> io::Result<Seg> {
         let file = format!("{next_file}.seg");
         *next_file += 1;
-        let merge = Merge::new(segs.iter().map(Seg::part).collect())?.scratch(&self.dir);
+        let merge = Merge::new(segs.iter().map(Seg::part).collect())?.scratch(&self.dir).threads(MERGE_THREADS);
         replace_file(&self.dir.join(&file), |f| merge.write_to(f).map(drop))?;
         Ok(Seg::new(file.clone(), Segment::open(self.dir.join(&file))?, None, None))
     }
