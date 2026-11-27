@@ -52,4 +52,20 @@ mod tests {
         crate::page::meta::update_meta(&idx, |m| m.analysis_version += 1);
         open_view(&idx);
     }
+
+    /// `bitbm25.cache_bytes`: the bytes of the index's cache files, what it takes on disk beside its pages.
+    #[pg_test]
+    fn cache_bytes_counts_the_cache_files() {
+        let idx = index(3000);
+        let meta = crate::page::meta::read_meta(&idx);
+        assert_eq!(Spi::get_one::<i64>("SELECT bitbm25.cache_bytes('t_idx'::regclass)").unwrap(), Some(0), "nothing mapped yet");
+        let _ = open_view(&idx); // maps every segment, making its cache file
+        let files: u64 = crate::testing::manifest_of("t_idx")
+            .segments
+            .iter()
+            .map(|e| std::fs::metadata(crate::cache::segment_path(&idx, meta.incarnation, e)).unwrap().len())
+            .sum();
+        assert!(files > 0);
+        assert_eq!(Spi::get_one::<i64>("SELECT bitbm25.cache_bytes('t_idx'::regclass)").unwrap(), Some(files as i64));
+    }
 }

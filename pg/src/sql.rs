@@ -38,6 +38,16 @@ mod bitbm25 {
         crate::verify::verify(index)
     }
 
+    /// Bytes of the index's cache files (its segments mapped from the data directory), what the
+    /// index takes on disk beside `pg_relation_size`; 0 before any backend has mapped it.
+    #[pg_extern(volatile, parallel_safe)]
+    fn cache_bytes(index: pg_sys::Oid) -> i64 {
+        let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+        let dir = crate::cache::index_dir(&rel, crate::page::meta::read_meta(&rel).incarnation);
+        let Ok(entries) = std::fs::read_dir(&dir) else { return 0 };
+        entries.filter_map(|e| e.ok()?.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len() as i64).sum()
+    }
+
     /// The row's exact BM25 score for the `==>` on its table; only valid in a bitbm25 scan, and NULL
     /// for a row rechecked after a concurrent update.
     #[pg_extern(stable, parallel_unsafe)]
