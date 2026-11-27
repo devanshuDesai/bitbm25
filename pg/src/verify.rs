@@ -14,8 +14,7 @@ fn corrupt(index: &PgRelation, what: &str, chain: &ChainRef, detail: String) -> 
 }
 
 pub(crate) fn verify(oid: pg_sys::Oid) {
-    // SAFETY: an index the caller names; AccessShareLock, as a read.
-    let index = unsafe { PgRelation::with_lock(oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+    let index = crate::am::open_bitbm25_index(oid);
     let meta = read_meta(&index);
     let m = read_manifest(&index, &meta);
     for e in &m.segments {

@@ -168,3 +168,19 @@ unsafe extern "C-unwind" fn amrescan(_scan: pg_sys::IndexScanDesc, _keys: pg_sys
 
 #[pg_guard]
 unsafe extern "C-unwind" fn amendscan(_scan: pg_sys::IndexScanDesc) {}
+
+/// The index `oid` names, locked for reading; an error unless it is a bitbm25 index, checked before
+/// any page of it is read (the SQL functions that take an index name call this).
+pub(crate) fn open_bitbm25_index(oid: pg_sys::Oid) -> PgRelation {
+    // SAFETY: relation_open raises its own error for an oid that names nothing.
+    let rel = unsafe { PgRelation::with_lock(oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+    // SAFETY: the open relation's catalog row.
+    let ours = unsafe {
+        let form = (*rel.as_ptr()).rd_rel;
+        (*form).relkind == pg_sys::RELKIND_INDEX as std::ffi::c_char && (*form).relam == pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), false)
+    };
+    if !ours {
+        ereport!(ERROR, PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE, format!("\"{}\" is not a bitbm25 index", rel.name()));
+    }
+    rel
+}

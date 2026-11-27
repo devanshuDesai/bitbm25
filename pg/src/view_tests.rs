@@ -68,4 +68,23 @@ mod tests {
         assert!(files > 0);
         assert_eq!(Spi::get_one::<i64>("SELECT bitbm25.cache_bytes('t_idx'::regclass)").unwrap(), Some(files as i64));
     }
+
+    /// The SQL functions that take an index read its pages only if it is a bitbm25 index.
+    #[pg_test(error = "\"t\" is not a bitbm25 index")]
+    fn cache_bytes_refuses_a_table() {
+        let _ = index(10);
+        Spi::run("SELECT bitbm25.cache_bytes('t'::regclass)").unwrap();
+    }
+
+    #[pg_test(error = "\"t_btree\" is not a bitbm25 index")]
+    fn verify_refuses_another_index() {
+        let _ = index(10);
+        Spi::run("CREATE INDEX t_btree ON t (id); SELECT bitbm25.verify('t_btree'::regclass)").unwrap();
+    }
+
+    #[pg_test(error = "permission denied for function cache_bytes")]
+    fn cache_bytes_is_not_for_public() {
+        let _ = index(10);
+        Spi::run("CREATE ROLE bitbm25_sizer; SET ROLE bitbm25_sizer; SELECT bitbm25.cache_bytes('t_idx'::regclass)").unwrap();
+    }
 }

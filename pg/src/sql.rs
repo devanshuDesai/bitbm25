@@ -20,9 +20,9 @@ extension_sql!(
 );
 
 // Everyone may call bitbm25.score (and the planner looks it up as the querying role); verify reads
-// every page of an index, so like amcheck's checks it is the superuser's to grant.
+// every page of an index, so like amcheck's checks it is the superuser's to grant; cache_bytes too.
 extension_sql!(
-    "GRANT USAGE ON SCHEMA bitbm25 TO PUBLIC;\nREVOKE EXECUTE ON FUNCTION bitbm25.verify(oid) FROM PUBLIC;",
+    "GRANT USAGE ON SCHEMA bitbm25 TO PUBLIC;\nREVOKE EXECUTE ON FUNCTION bitbm25.verify(oid) FROM PUBLIC;\nREVOKE EXECUTE ON FUNCTION bitbm25.cache_bytes(oid) FROM PUBLIC;",
     name = "bitbm25_privileges",
     finalize
 );
@@ -42,7 +42,7 @@ mod bitbm25 {
     /// index takes on disk beside `pg_relation_size`; 0 before any backend has mapped it.
     #[pg_extern(volatile, parallel_safe)]
     fn cache_bytes(index: pg_sys::Oid) -> i64 {
-        let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+        let rel = crate::am::open_bitbm25_index(index);
         let dir = crate::cache::index_dir(&rel, crate::page::meta::read_meta(&rel).incarnation);
         let Ok(entries) = std::fs::read_dir(&dir) else { return 0 };
         entries.filter_map(|e| e.ok()?.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len() as i64).sum()
