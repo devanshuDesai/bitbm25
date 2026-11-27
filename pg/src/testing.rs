@@ -172,6 +172,12 @@ mod bitbm25 {
         crate::cache::sweep(&rel, meta.incarnation, &keep, true);
     }
 
+    /// Heap rows the counts in this session fetched since the last call.
+    #[pg_extern]
+    fn test_heap_fetches() -> i64 {
+        crate::scan::count::HEAP_FETCHES.swap(0, std::sync::atomic::Ordering::Relaxed) as i64
+    }
+
     /// Runs the injection point `bitbm25-test-pause`, for the isolation smoke test.
     #[pg_extern]
     fn test_pause() {

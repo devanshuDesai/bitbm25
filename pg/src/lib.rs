@@ -11,6 +11,8 @@ mod am;
 mod build;
 mod errors;
 #[cfg(any(test, feature = "pg_test"))]
+mod count_tests;
+#[cfg(any(test, feature = "pg_test"))]
 mod exec_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod build_tests;
@@ -41,6 +43,7 @@ static mut PREV_CREATE_UPPER_PATHS: pg_sys::create_upper_paths_hook_type = None;
 pub extern "C-unwind" fn _PG_init() {
     options::register();
     scan::plan::register();
+    scan::count::register();
     scan::plan::install_planner_hook();
     // SAFETY: _PG_init runs once per backend, before any planning that could call the hooks.
     unsafe {
@@ -82,6 +85,7 @@ unsafe extern "C-unwind" fn create_upper_paths(
         if let Some(prev) = PREV_CREATE_UPPER_PATHS {
             prev(root, stage, input, output, extra);
         }
+        scan::count::create_upper_paths(root, stage, input, output);
     }
 }
 

@@ -19,6 +19,14 @@ extension_sql!(
     requires = [bitbm25_handler, bitbm25_match]
 );
 
+// Everyone may call bitbm25.score (and the planner looks it up as the querying role); verify reads
+// every page of an index, so like amcheck's checks it is the superuser's to grant.
+extension_sql!(
+    "GRANT USAGE ON SCHEMA bitbm25 TO PUBLIC;\nREVOKE EXECUTE ON FUNCTION bitbm25.verify(oid) FROM PUBLIC;",
+    name = "bitbm25_privileges",
+    finalize
+);
+
 #[pg_schema]
 mod bitbm25 {
     use pgrx::prelude::*;

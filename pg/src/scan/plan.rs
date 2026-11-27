@@ -29,7 +29,7 @@ pub(crate) struct Private {
 }
 
 impl Private {
-    unsafe fn to_list(&self) -> *mut pg_sys::List {
+    pub(crate) unsafe fn to_list(&self) -> *mut pg_sys::List {
         let mut l = PgList::<pg_sys::Node>::new();
         // SAFETY: Integer nodes; the oid's bits fit an i32.
         unsafe {
@@ -372,7 +372,8 @@ pub(crate) unsafe extern "C-unwind" fn explain(node: *mut pg_sys::CustomScanStat
         let p = Private::from_list((*cs).custom_private);
         let name = std::ffi::CString::new(name_of(p.index)).unwrap();
         pg_sys::ExplainPropertyText(c"Index".as_ptr(), name.as_ptr(), es);
-        let q = PgList::<pg_sys::Node>::from_pg((*cs).custom_exprs).get_ptr(1);
+        let exprs = PgList::<pg_sys::Node>::from_pg((*cs).custom_exprs); // the query is the last
+        let q = exprs.get_ptr(exprs.len().wrapping_sub(1));
         let text = match q {
             Some(c) if tag(c) == pg_sys::NodeTag::T_Const && !(*c.cast::<pg_sys::Const>()).constisnull => {
                 <&str as FromDatum>::from_polymorphic_datum((*c.cast::<pg_sys::Const>()).constvalue, false, pg_sys::TEXTOID).unwrap_or("").to_owned()
