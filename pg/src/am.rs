@@ -1,5 +1,5 @@
-//! The `bitbm25` index access method. A stub until the storage tasks: a build writes nothing,
-//! inserts are dropped, and it offers no way to scan (all searching goes through the custom scan).
+//! The `bitbm25` index access method: builds, inserts and VACUUM. It offers no way to scan (all
+//! searching goes through the custom scan).
 
 use pgrx::prelude::*;
 use pgrx::{PgList, PgRelation};
@@ -100,15 +100,30 @@ unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
 
 #[pg_guard]
 unsafe extern "C-unwind" fn aminsert(
-    _index: pg_sys::Relation,
-    _values: *mut pg_sys::Datum,
-    _isnull: *mut bool,
-    _tid: pg_sys::ItemPointer,
+    index: pg_sys::Relation,
+    values: *mut pg_sys::Datum,
+    isnull: *mut bool,
+    tid: pg_sys::ItemPointer,
     _heap: pg_sys::Relation,
     _unique: pg_sys::IndexUniqueCheck::Type,
     _index_unchanged: bool,
     _info: *mut pg_sys::IndexInfo,
 ) -> bool {
+    // SAFETY: Postgres's arguments for one row: the index, its one key column, the row's TID.
+    unsafe {
+        if *isnull {
+            return false; // NULL rows are not indexed
+        }
+        // The text detoasted here and freed here: the caller's memory context may live as long as
+        // its statement.
+        let stored = (*values).cast_mut_ptr::<pg_sys::varlena>();
+        let plain = pg_sys::pg_detoast_datum_packed(stored);
+        let text = <&str as FromDatum>::from_polymorphic_datum(pg_sys::Datum::from(plain), false, pg_sys::TEXTOID).unwrap_or("");
+        crate::pending::append(&PgRelation::from_pg(index), *tid, text);
+        if plain != stored {
+            pg_sys::pfree(plain.cast());
+        }
+    }
     false
 }
 

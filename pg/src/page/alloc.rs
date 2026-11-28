@@ -23,14 +23,36 @@ pub(crate) fn claim(rel: &PgRelation, n: u32) -> Claim {
     // SAFETY: assigns this transaction an id if it has none, which a writer of the index needs.
     let owner = unsafe { pg_sys::GetCurrentTransactionId() };
     update_meta(rel, |m| {
-        let manifest = super::manifest::read_manifest(rel, m);
-        let held: std::collections::HashSet<u32> = m.in_flight.iter().flat_map(|c| c.pages.iter().copied()).collect();
-        let mut pages: Vec<u32> = manifest.free.iter().copied().filter(|p| !held.contains(p)).take(n as usize).collect();
+        let mut pages = free_now(rel, m, n as usize);
         pages.extend(extend(rel, n - pages.len() as u32));
         let c = Claim { owner, pages, unused: Vec::new() };
         record(m, &c);
         c
     })
+}
+
+/// Up to `n` pages free right now: listed free in the manifest `m` points at and in no claim. For
+/// a caller that holds the metapage's exclusive lock, with `m` its content.
+pub(crate) fn free_now(rel: &PgRelation, m: &super::meta::Meta, n: usize) -> Vec<pg_sys::BlockNumber> {
+    let manifest = super::manifest::read_manifest(rel, m);
+    let held: std::collections::HashSet<u32> = m.in_flight.iter().flat_map(|c| c.pages.iter().copied()).collect();
+    manifest.free.iter().copied().filter(|p| !held.contains(p)).take(n).collect()
+}
+
+/// The owner of the claim that holds pages the pending list took: in use, though the manifest may
+/// still list them free. No transaction owns it; the next manifest swap takes them off the free
+/// list and out of the claim (spec "Allocation is claimed before it is written", step 3).
+pub(crate) const PENDING_OWNER: pg_sys::TransactionId = pg_sys::InvalidTransactionId;
+
+/// Moves `pages` into the pending list's claim, out of `from`'s if they were claimed.
+pub(crate) fn hold_for_pending(m: &mut super::meta::Meta, pages: &[pg_sys::BlockNumber], from: Option<pg_sys::TransactionId>) {
+    if let Some(owner) = from {
+        for c in m.in_flight.iter_mut().filter(|c| c.owner == owner) {
+            c.pages.retain(|p| !pages.contains(p));
+        }
+        m.in_flight.retain(|c| !c.pages.is_empty());
+    }
+    record(m, &Claim { owner: PENDING_OWNER, pages: pages.to_vec(), unused: Vec::new() });
 }
 
 /// `n` new pages from extending the file, recorded as in flight (for the manifest's own chain,
@@ -57,7 +79,7 @@ fn record(m: &mut super::meta::Meta, c: &Claim) {
 }
 
 /// Extends the file by `n` zeroed pages, released unwritten.
-fn extend(rel: &PgRelation, n: u32) -> Vec<pg_sys::BlockNumber> {
+pub(crate) fn extend(rel: &PgRelation, n: u32) -> Vec<pg_sys::BlockNumber> {
     let mut pages = Vec::with_capacity(n as usize);
     // SAFETY: P_NEW extends the relation by a zeroed block; a crash before it is published leaves
     // it zero and unreferenced, for VACUUM to reclaim.

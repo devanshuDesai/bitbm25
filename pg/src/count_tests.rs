@@ -47,8 +47,9 @@ mod tests {
     #[pg_test]
     fn count_matches_oracle_unvacuumed() {
         fill(10_000, "");
-        // deletes, not updates: new row versions reach the index with the pending list (Task 21)
         Spi::run("DELETE FROM t WHERE id % 10 = 0").unwrap();
+        Spi::run("UPDATE t SET body = body || ' t1 t299' WHERE id % 7 = 0").unwrap();
+        Spi::run("UPDATE t SET body = 'nothing else' WHERE id % 11 = 0").unwrap();
         crate::scan::count::HEAP_FETCHES.store(0, std::sync::atomic::Ordering::Relaxed);
         for q in QUERIES {
             assert_eq!(count(q), oracle_count(q), "{q}");

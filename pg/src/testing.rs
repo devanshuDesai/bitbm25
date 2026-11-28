@@ -12,7 +12,7 @@ pub(crate) fn planned() {
     PLANNED.fetch_add(1, Relaxed);
 }
 
-fn open_named(name: &str) -> PgRelation {
+pub(crate) fn open_named(name: &str) -> PgRelation {
     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
 }
 
@@ -20,6 +20,11 @@ fn open_named(name: &str) -> PgRelation {
 pub(crate) fn manifest_of(index: &str) -> crate::page::manifest::Manifest {
     let rel = open_named(index);
     crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel))
+}
+
+/// The index's metapage.
+pub(crate) fn meta_of(index: &str) -> crate::page::meta::Meta {
+    crate::page::meta::read_meta(&open_named(index))
 }
 
 /// The index's segments and exclusions, read straight from its pages.

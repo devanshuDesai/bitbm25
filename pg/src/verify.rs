@@ -1,4 +1,5 @@
-//! `bitbm25.verify(index)`: reads every chain from pages and checks it (spec "Cache files").
+//! `bitbm25.verify(index)`: reads every chain and the pending list from pages and checks them
+//! (spec "Cache files").
 
 use pgrx::prelude::*;
 use pgrx::PgRelation;
@@ -17,6 +18,7 @@ pub(crate) fn verify(oid: pg_sys::Oid) {
     let index = crate::am::open_bitbm25_index(oid);
     let meta = read_meta(&index);
     let m = read_manifest(&index, &meta);
+    crate::pending::read_pending(&index, &meta.pending); // raises on a bad stamp or CRC
     for e in &m.segments {
         let bytes = read_chain(&index, &e.chain, Kind::Segment).unwrap_or_else(|err| corrupt(&index, "segment", &e.chain, format!("{err:?}")));
         if crc32fast::hash(bytes.as_ref()) != e.header_crc {

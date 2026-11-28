@@ -14,7 +14,11 @@ pub(crate) const LAYOUT_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PendingPos {
+    /// A pending page (0, the metapage's block, while the list has never had one).
     pub(crate) block: pg_sys::BlockNumber,
+    /// That page's place in the list since the index was built: what its stamp must say.
+    pub(crate) ordinal: u32,
+    /// Bytes into the page's data.
     pub(crate) offset: u16,
 }
 
@@ -99,6 +103,7 @@ fn encode(m: &Meta) -> Vec<u8> {
     let p = &m.pending;
     for pos in [p.head, p.tail] {
         o.u32(pos.block);
+        o.u32(pos.ordinal);
         o.u16(pos.offset);
     }
     o.u64(p.rows);
@@ -133,7 +138,7 @@ fn decode(b: &[u8]) -> Meta {
     let (incarnation, analyzer_text, analysis_version) = (i.u64(), i.str(), i.u32());
     let (k1, b) = (f64::from_bits(i.u64()), f64::from_bits(i.u64()));
     let (tuning, next_chain_id, generation) = (i.str(), i.u64(), i.u64());
-    let mut pos = || PendingPos { block: i.u32(), offset: i.u16() };
+    let mut pos = || PendingPos { block: i.u32(), ordinal: i.u32(), offset: i.u16() };
     let (head, tail) = (pos(), pos());
     let pending = PendingRef { head, tail, rows: i.u64(), bytes: i.u64() };
     let manifest = ChainRef { first: i.u32(), chain_id: i.u64(), bytes: i.u64(), pages: i.u32() };
@@ -165,23 +170,46 @@ pub(crate) fn read_meta(rel: &PgRelation) -> Meta {
     }
 }
 
+/// The content of the metapage at `page` (the locked buffer's, or Generic WAL's copy of it).
+pub(crate) unsafe fn get(page: *const u8) -> Meta {
+    // SAFETY: the caller's metapage.
+    decode(unsafe { page_data(page) })
+}
+
+/// `m` as the metapage's bytes; an error if they don't fit the page.
+pub(crate) fn bytes_of(m: &Meta) -> Vec<u8> {
+    let bytes = encode(m);
+    if bytes.len() > CAPACITY {
+        error!("bitbm25 metapage is full ({} pages in flight)", m.in_flight.iter().map(|c| c.pages.len()).sum::<usize>());
+    }
+    bytes
+}
+
+/// Whether `m` leaves half the metapage for the claims of writers that can't do without one.
+pub(crate) fn has_room(m: &Meta) -> bool {
+    encode(m).len() <= CAPACITY / 2
+}
+
+/// Writes `bytes` (from `bytes_of`) as the content of the metapage at `page`, Generic WAL's copy.
+pub(crate) unsafe fn put(page: *mut u8, bytes: &[u8]) {
+    // SAFETY: the caller's copy of the metapage; `bytes` fit it.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), page.add(DATA_START), bytes.len());
+        (*page.cast::<pg_sys::PageHeaderData>()).pd_lower = (DATA_START + bytes.len()) as u16;
+    }
+}
+
 /// Changes the metapage under its exclusive lock, WAL-logged with Generic WAL, and returns what
 /// `f` returned. `f` must not raise an error.
 pub(crate) fn update_meta<T>(rel: &PgRelation, f: impl FnOnce(&mut Meta) -> T) -> T {
     let b = Buf::read(rel.as_ptr(), 0, pg_sys::BUFFER_LOCK_EXCLUSIVE);
     // SAFETY: the exclusively locked metapage, changed through Generic WAL's copy of it.
     unsafe {
-        let state = pg_sys::GenericXLogStart(rel.as_ptr());
-        let page = pg_sys::GenericXLogRegisterBuffer(state, b.buf, 0).cast::<u8>();
-        let mut m = decode(page_data(page));
+        let mut m = get(b.page());
         let out = f(&mut m);
-        let bytes = encode(&m);
-        if bytes.len() > CAPACITY {
-            pg_sys::GenericXLogAbort(state);
-            error!("bitbm25 metapage is full ({} pages in flight)", m.in_flight.iter().map(|c| c.pages.len()).sum::<usize>());
-        }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), page.add(DATA_START), bytes.len());
-        (*page.cast::<pg_sys::PageHeaderData>()).pd_lower = (DATA_START + bytes.len()) as u16;
+        let bytes = bytes_of(&m);
+        let state = pg_sys::GenericXLogStart(rel.as_ptr());
+        put(pg_sys::GenericXLogRegisterBuffer(state, b.buf, 0).cast(), &bytes);
         pg_sys::GenericXLogFinish(state);
         out
     }

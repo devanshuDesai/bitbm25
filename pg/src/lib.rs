@@ -19,6 +19,9 @@ mod build_tests;
 mod ids;
 mod inject;
 mod options;
+mod pending;
+#[cfg(any(test, feature = "pg_test"))]
+mod pending_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod plan_tests;
 mod page;

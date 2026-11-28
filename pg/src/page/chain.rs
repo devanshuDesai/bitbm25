@@ -224,6 +224,7 @@ pub(crate) enum ReadError {
 fn walk(rel: &PgRelation, r: &ChainRef, kind: Kind, mut each: impl FnMut(&[u8])) -> Result<(), ReadError> {
     let (mut block, mut total) = (r.first, 0u64);
     for ordinal in 0..r.pages {
+        pgrx::check_for_interrupts(); // (held off while the caller holds a buffer lock)
         let b = Buf::read(rel.as_ptr(), block, pg_sys::BUFFER_LOCK_SHARE);
         // SAFETY: the locked page; nothing from it is used before its stamp is checked.
         let found = unsafe { stamp::get(b.page()) };

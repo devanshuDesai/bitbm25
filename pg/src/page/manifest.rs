@@ -12,7 +12,7 @@ use std::io::Write;
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
-use super::alloc::{claim_new, runs, Claim};
+use super::alloc::{claim_new, runs, Claim, PENDING_OWNER};
 use super::chain::{read_chain, stamp_mismatch_error, ChainRef, ChainWriter};
 use super::meta::{read_meta, update_meta, Meta, PendingPos};
 use super::stamp::Kind;
@@ -243,13 +243,15 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
             // SAFETY: plain reads of transaction state.
             let me = unsafe { pg_sys::GetTopTransactionIdIfAny() };
             for c in &meta.in_flight {
-                if c.owner != me && !unsafe { pg_sys::TransactionIdIsInProgress(c.owner) } {
+                if c.owner != me && c.owner != PENDING_OWNER && !unsafe { pg_sys::TransactionIdIsInProgress(c.owner) } {
                     m.free.extend(c.pages.iter().copied());
                     published.push(Claim { unused: c.pages.clone(), ..c.clone() });
                 }
             }
         }
     }
+    // What the pending list took since the last swap is in use, and leaves its claim with this one.
+    published.extend(meta.in_flight.iter().filter(|c| c.owner == PENDING_OWNER).cloned());
     // A published claim's written pages are in use now; its unwritten ones are free.
     for c in &published {
         for p in &c.pages {

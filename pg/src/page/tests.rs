@@ -142,10 +142,10 @@ mod tests {
     fn swap_never_moves_tail() {
         let idx = index();
         let _lock = structure_lock(&idx, true).unwrap();
-        let tail = PendingPos { block: 77, offset: 5 };
+        let tail = PendingPos { block: 77, ordinal: 9, offset: 5 };
         crate::page::meta::update_meta(&idx, |m| m.pending.tail = tail);
         let (a, ca) = written(&idx, 100, 1);
-        let head = PendingPos { block: 70, offset: 1 };
+        let head = PendingPos { block: 70, ordinal: 2, offset: 1 };
         swap(&idx, Delta::AddSegment { seg: a, pending_head: head, claims: ca });
         let m = read_meta(&idx);
         assert_eq!((m.pending.head, m.pending.tail), (head, tail));

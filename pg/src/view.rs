@@ -13,7 +13,7 @@ use crate::cache;
 use crate::options::{from_relation, IndexOptions};
 use crate::page::chain::{read_chain, stamp_mismatch_error};
 use crate::page::manifest::{read_manifest, SegmentEntry};
-use crate::page::meta::read_meta;
+use crate::page::meta::{read_meta, PendingPos, PendingRef};
 use crate::page::stamp::Kind;
 
 type Key = (u32, u32, u32, u64, u64); // tablespace, database, relfilenumber, incarnation, chain id
@@ -21,6 +21,32 @@ type Key = (u32, u32, u32, u64, u64); // tablespace, database, relfilenumber, in
 thread_local! {
     static SEGMENTS: RefCell<HashMap<Key, Segment>> = RefCell::new(HashMap::new());
     static EXCLUSIONS: RefCell<HashMap<Key, Exclusion>> = RefCell::new(HashMap::new());
+    /// Each index's pending rows as a segment, with the head and tail it was built from (the
+    /// key's chain id is 0, the pending list's).
+    static PENDING: RefCell<HashMap<Key, (PendingPos, PendingPos, Segment)>> = RefCell::new(HashMap::new());
+}
+
+/// The pending rows as an in-memory segment, built with the index's analyzer and params like any
+/// other, and kept until the list's head or tail moves (entries are only ever appended between).
+fn pending_segment(rel: &PgRelation, p: &PendingRef, options: &IndexOptions, key: Key) -> Option<Segment> {
+    if p.head == p.tail {
+        PENDING.with(|c| c.borrow_mut().remove(&key));
+        return None;
+    }
+    if let Some(seg) = PENDING.with(|c| c.borrow().get(&key).filter(|(h, t, _)| (*h, *t) == (p.head, p.tail)).map(|e| e.2.clone())) {
+        return Some(seg);
+    }
+    fn raise<T>(e: std::io::Error) -> T {
+        crate::errors::raise(e, crate::errors::Context::Other)
+    }
+    let mut b = bitbm25::Builder::new(crate::build::options_for(options)).unwrap_or_else(raise).interrupt(crate::errors::engine_interrupt);
+    for (id, text) in crate::pending::read_pending(rel, p) {
+        b.add(id, &text).unwrap_or_else(raise);
+        pgrx::check_for_interrupts();
+    }
+    let seg = b.finish().unwrap_or_else(raise);
+    PENDING.with(|c| c.borrow_mut().insert(key, (p.head, p.tail, seg.clone())));
+    Some(seg)
 }
 
 pub(crate) struct View {
@@ -84,7 +110,10 @@ pub(crate) fn open_view(rel: &PgRelation) -> View {
     let mine = |k: &Key| (k.0, k.1, k.2) == (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32());
     SEGMENTS.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || (k.3 == meta.incarnation && live.contains(&k.4))));
     EXCLUSIONS.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || (k.3 == meta.incarnation && live.contains(&k.4))));
+    PENDING.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || k.3 == meta.incarnation));
+    let options = from_relation(rel);
+    let pending = pending_segment(rel, &meta.pending, &options, key(0));
     let keep: Vec<_> = m.segments.iter().map(|e| cache::segment_path(rel, meta.incarnation, e)).collect();
     cache::sweep(rel, meta.incarnation, &keep, false);
-    View { generation: meta.generation, incarnation: meta.incarnation, options: from_relation(rel), entries: m.segments, parts, pending: None }
+    View { generation: meta.generation, incarnation: meta.incarnation, options, entries: m.segments, parts, pending }
 }
