@@ -301,6 +301,12 @@ impl Drop for HeapVisibility {
 }
 
 impl Visibility for HeapVisibility {
+    /// Every block the map covers is all-visible: every row the view holds lies below `blocks`
+    /// (its heap insert came before the view), so the count is the engine's plain count.
+    fn sees_everything(&self) -> bool {
+        self.use_vm && self.blocks > 0 && self.not_before.last() == Some(&0)
+    }
+
     fn all_visible(&mut self, ids: RangeInclusive<u64>) -> bool {
         let (first, last) = ((*ids.start() >> 16) as pg_sys::BlockNumber, (*ids.end() >> 16) as pg_sys::BlockNumber);
         if ids.is_empty() {
@@ -385,6 +391,9 @@ unsafe fn read_vm(heap: pg_sys::Relation, blocks: u32) -> Vec<u32> {
             }
             pg_sys::UnlockReleaseBuffer(buf);
         }
+    }
+    if blocks % 32 != 0 {
+        *words.last_mut().unwrap() |= u32::MAX << (blocks % 32); // past the end: not counted as unknown
     }
     words
 }

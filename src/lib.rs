@@ -499,8 +499,8 @@ pub trait Visibility {
     fn all_visible(&mut self, ids: RangeInclusive<u64>) -> bool;
     /// How many of `ids` (ascending, distinct) are visible. May be expensive.
     fn count_visible(&mut self, ids: &[u64]) -> io::Result<u64>;
-    /// Whether every row is visible, so a count needs no questions at all (`AllVisible`).
-    #[doc(hidden)]
+    /// Whether every row is visible, so a count needs no questions at all (`AllVisible`, or a
+    /// host whose every unit of visibility is known visible).
     fn sees_everything(&self) -> bool {
         false
     }
