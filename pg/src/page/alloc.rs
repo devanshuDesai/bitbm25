@@ -23,9 +23,15 @@ pub(crate) fn claim(rel: &PgRelation, n: u32) -> Claim {
     // SAFETY: assigns this transaction an id if it has none, which a writer of the index needs.
     let owner = unsafe { pg_sys::GetCurrentTransactionId() };
     update_meta(rel, |m| {
-        let mut pages = free_now(rel, m, n as usize);
-        pages.extend(extend(rel, n - pages.len() as u32));
-        let c = Claim { owner, pages, unused: Vec::new() };
+        let mut c = Claim { owner, pages: free_now(rel, m, n as usize), unused: Vec::new() };
+        // A claim is recorded as runs of blocks. Free pages scattered into so many runs that
+        // they would crowd the metapage are left for smaller claims: new blocks are one run.
+        let mut with = m.clone();
+        record(&mut with, &c);
+        if !super::meta::has_room(&with) {
+            c.pages.clear();
+        }
+        c.pages.extend(extend(rel, n - c.pages.len() as u32));
         record(m, &c);
         c
     })

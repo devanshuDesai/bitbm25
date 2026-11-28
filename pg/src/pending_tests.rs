@@ -150,6 +150,30 @@ mod tests {
         Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
     }
 
+    /// A free list in a thousand pieces doesn't stop a long text: a claim is recorded in the
+    /// metapage as runs of blocks, and takes new blocks when free ones would crowd it.
+    #[pg_test]
+    fn long_text_with_fragmented_free_list() {
+        use crate::page::manifest::{structure_lock, swap, Delta};
+        fill(100, 0);
+        let idx = crate::testing::open_named("t_idx");
+        // every other page of 2,400 new ones, freed as three dead writers' claims
+        let lock = structure_lock(&idx, true);
+        let dead = pg_sys::TransactionId::from(3u32); // long since committed
+        for _ in 0..3 {
+            let pages: Vec<u32> = crate::page::alloc::extend(&idx, 800).into_iter().step_by(2).collect();
+            crate::page::meta::update_meta(&idx, |m| m.in_flight.push(crate::page::alloc::Claim { owner: dead, pages, unused: Vec::new() }));
+            swap(&idx, Delta::ReclaimInFlight);
+        }
+        drop(lock);
+        assert!(crate::testing::manifest_of("t_idx").free.len() >= 1_200);
+        Spi::run("INSERT INTO t VALUES (0, repeat('filler ', 1400000) || ' needle')").unwrap(); // 1,204 pages
+        assert_eq!(count("needle"), 1);
+        Spi::run("INSERT INTO t VALUES (-1, 'another needle')").unwrap();
+        assert_eq!(count("needle"), 2);
+        Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
+    }
+
     /// Pending pages come off the free list before the file grows.
     #[pg_test]
     fn pending_pages_reuse_free_pages() {
