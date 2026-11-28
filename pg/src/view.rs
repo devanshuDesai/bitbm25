@@ -56,6 +56,8 @@ pub(crate) struct View {
     pub(crate) entries: Vec<SegmentEntry>,
     pub(crate) parts: Vec<Part>,
     pub(crate) pending: Option<Segment>,
+    /// The pending list's head and tail when the view was opened.
+    pub(crate) pending_at: (PendingPos, PendingPos),
 }
 
 impl View {
@@ -115,5 +117,5 @@ pub(crate) fn open_view(rel: &PgRelation) -> View {
     let pending = pending_segment(rel, &meta.pending, &options, key(0));
     let keep: Vec<_> = m.segments.iter().map(|e| cache::segment_path(rel, meta.incarnation, e)).collect();
     cache::sweep(rel, meta.incarnation, &keep, false);
-    View { generation: meta.generation, incarnation: meta.incarnation, options, entries: m.segments, parts, pending }
+    View { generation: meta.generation, incarnation: meta.incarnation, options, entries: m.segments, parts, pending, pending_at: (meta.pending.head, meta.pending.tail) }
 }

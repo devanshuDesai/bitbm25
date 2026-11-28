@@ -5,7 +5,7 @@
 setup
 {
 	-- ten rows a page, so a cursor's pin on one page leaves VACUUM the others
-	CREATE TABLE v (id int, body text, pad text DEFAULT repeat('x', 700));
+	CREATE TABLE v (id int, body text, pad text DEFAULT repeat('x', 700)) WITH (vacuum_truncate = off);
 	ALTER TABLE v ALTER COLUMN pad SET STORAGE PLAIN;
 	INSERT INTO v SELECT g, 'apple ' || g FROM generate_series(1, 40) g;
 	CREATE INDEX v_idx ON v USING bitbm25 (body) WITH (tokenizer = 'whitespace');

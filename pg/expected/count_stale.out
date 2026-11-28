@@ -1,0 +1,118 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s2_delete_k s1_count_k s2_vacuum_k s3_wake s1_work s2_segments
+test_count_passes|test_heap_fetches
+-----------------+-----------------
+                0|                0
+(1 row)
+
+step s2_delete_k: DELETE FROM k WHERE id % 4 = 0;
+step s1_count_k: SELECT count(*) FROM k WHERE body ==> 'apple'; <waiting ...>
+step s2_vacuum_k: VACUUM k;
+step s3_wake: SELECT injection_points_wakeup('bitbm25-count-before-vm');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s1_count_k: <... completed>
+count
+-----
+ 1500
+(1 row)
+
+step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches;
+full_counts|heap_fetches
+-----------+------------
+          1|           0
+(1 row)
+
+step s2_segments: SELECT bitbm25.test_segments('k_idx'::regclass) AS k_segments, bitbm25.test_excluded('k_idx'::regclass) AS k_excluded, bitbm25.test_excluded('j_idx'::regclass) AS j_excluded;
+k_segments|k_excluded|j_excluded
+----------+----------+----------
+         1|       500|         0
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: s2_delete_j s1_count_j s2_vacuum_j s3_wake s1_work s2_segments
+test_count_passes|test_heap_fetches
+-----------------+-----------------
+                0|                0
+(1 row)
+
+step s2_delete_j: DELETE FROM j WHERE id % 4 = 0;
+step s1_count_j: SELECT count(*) FROM j WHERE body ==> 'apple'; <waiting ...>
+step s2_vacuum_j: VACUUM j;
+step s3_wake: SELECT injection_points_wakeup('bitbm25-count-before-vm');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s1_count_j: <... completed>
+count
+-----
+ 1500
+(1 row)
+
+step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches;
+full_counts|heap_fetches
+-----------+------------
+          2|           0
+(1 row)
+
+step s2_segments: SELECT bitbm25.test_segments('k_idx'::regclass) AS k_segments, bitbm25.test_excluded('k_idx'::regclass) AS k_excluded, bitbm25.test_excluded('j_idx'::regclass) AS j_excluded;
+k_segments|k_excluded|j_excluded
+----------+----------+----------
+         1|         0|         0
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: s2_churn_k s1_count_k s2_vacuum_k s3_wake s1_work s2_segments
+test_count_passes|test_heap_fetches
+-----------------+-----------------
+                0|                0
+(1 row)
+
+step s2_churn_k: INSERT INTO k SELECT g, 'apple ' || g FROM generate_series(3001, 3100) g; DELETE FROM k WHERE id > 3000;
+step s1_count_k: SELECT count(*) FROM k WHERE body ==> 'apple'; <waiting ...>
+step s2_vacuum_k: VACUUM k;
+step s3_wake: SELECT injection_points_wakeup('bitbm25-count-before-vm');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s1_count_k: <... completed>
+count
+-----
+ 2000
+(1 row)
+
+step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches;
+full_counts|heap_fetches
+-----------+------------
+          2|           0
+(1 row)
+
+step s2_segments: SELECT bitbm25.test_segments('k_idx'::regclass) AS k_segments, bitbm25.test_excluded('k_idx'::regclass) AS k_excluded, bitbm25.test_excluded('j_idx'::regclass) AS j_excluded;
+k_segments|k_excluded|j_excluded
+----------+----------+----------
+         2|       100|         0
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+

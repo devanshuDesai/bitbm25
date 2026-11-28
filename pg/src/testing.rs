@@ -113,6 +113,12 @@ mod bitbm25 {
         format!("{} free, {retired} retired, {flying} in flight, {used} in segments", m.free.len())
     }
 
+    /// Full counts (passes over the index) this session's count scans made since the last call.
+    #[pg_extern]
+    fn test_count_passes() -> i64 {
+        crate::scan::count::PASSES.swap(0, std::sync::atomic::Ordering::Relaxed) as i64
+    }
+
     /// How many segments the index has.
     #[pg_extern]
     fn test_segments(index: pg_sys::Oid) -> i64 {

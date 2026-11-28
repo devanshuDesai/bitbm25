@@ -1,0 +1,50 @@
+# A count whose view of the index goes stale while it runs (spec "Count", the stale-view check).
+# The count pauses after it has its view and before it reads the visibility map; VACUUM then
+# removes rows the view still holds and marks their pages all-visible. The resumed count is the
+# snapshot's true count, with no heap fetch: by subtracting the newly excluded rows when only
+# exclusions changed (one full count), or by counting again when segments changed (two).
+
+setup
+{
+	CREATE TABLE k (id int, body text) WITH (vacuum_truncate = off);
+	INSERT INTO k SELECT g, 'apple ' || g FROM generate_series(1, 2000) g;
+	-- never rewritten for its deleted rows: VACUUM only changes exclusions
+	CREATE INDEX k_idx ON k USING bitbm25 (body) WITH (tokenizer = 'whitespace', dead_percent_threshold = 1);
+	CREATE TABLE j (id int, body text) WITH (vacuum_truncate = off);
+	INSERT INTO j SELECT g, 'apple ' || g FROM generate_series(1, 2000) g;
+	CREATE INDEX j_idx ON j USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+}
+setup		{ VACUUM k; }
+setup		{ VACUUM j; }
+teardown	{ DROP TABLE k, j; }
+
+session s1
+setup
+{
+	SELECT injection_points_set_local();
+	SELECT injection_points_attach('bitbm25-count-before-vm', 'wait');
+	SELECT bitbm25.test_count_passes(), bitbm25.test_heap_fetches();
+}
+step s1_count_k	{ SELECT count(*) FROM k WHERE body ==> 'apple'; }
+step s1_count_j	{ SELECT count(*) FROM j WHERE body ==> 'apple'; }
+step s1_work	{ SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches; }
+teardown	{ SELECT injection_points_detach('bitbm25-count-before-vm'); }
+
+session s2
+step s2_delete_k	{ DELETE FROM k WHERE id % 4 = 0; }
+step s2_vacuum_k	{ VACUUM k; }
+step s2_delete_j	{ DELETE FROM j WHERE id % 4 = 0; }
+step s2_vacuum_j	{ VACUUM j; }
+# rows that die while still pending
+step s2_churn_k	{ INSERT INTO k SELECT g, 'apple ' || g FROM generate_series(3001, 3100) g; DELETE FROM k WHERE id > 3000; }
+step s2_segments	{ SELECT bitbm25.test_segments('k_idx'::regclass) AS k_segments, bitbm25.test_excluded('k_idx'::regclass) AS k_excluded, bitbm25.test_excluded('j_idx'::regclass) AS j_excluded; }
+
+session s3
+step s3_wake	{ SELECT injection_points_wakeup('bitbm25-count-before-vm'); }
+
+# exclusions_only
+permutation s2_delete_k s1_count_k s2_vacuum_k s3_wake s1_work s2_segments
+# merge_during_count: VACUUM rewrites j's segment without its deleted quarter
+permutation s2_delete_j s1_count_j s2_vacuum_j s3_wake s1_work s2_segments
+# flush_by_vacuum
+permutation s2_churn_k s1_count_k s2_vacuum_k s3_wake s1_work s2_segments

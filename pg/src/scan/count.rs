@@ -7,16 +7,19 @@ use std::io;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use bitbm25::{Search, Visibility};
+use bitbm25::{Part, Search, Visibility};
 use pgrx::prelude::*;
 use pgrx::{PgList, PgRelation};
 
 use crate::errors::{raise, Context};
 use crate::ids::unpack;
 use crate::scan::plan::Private;
+use crate::view::View;
 
 /// Heap rows fetched by counts in this backend (`bitbm25.test_heap_fetches`).
 pub(crate) static HEAP_FETCHES: AtomicU64 = AtomicU64::new(0);
+/// Full counts this backend's count scans made (for tests).
+pub(crate) static PASSES: AtomicU64 = AtomicU64::new(0);
 
 static mut PATH_METHODS: pg_sys::CustomPathMethods =
     pg_sys::CustomPathMethods { CustomName: c"bitbm25 count".as_ptr(), PlanCustomPath: Some(plan), ReparameterizeCustomPathByChild: None };
@@ -211,9 +214,18 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
     }
 }
 
-/// The count under the query's snapshot. A view whose generation changed while it counted may
-/// hold ids that VACUUM has since removed from pages it then marked all-visible; such a count is
-/// redone on a new view, up to three times, then made with every match checked in the heap.
+/// The count under the query's snapshot, with the stale-view check (spec "Count"). The index may
+/// change while it is counted: VACUUM excludes rows, removes them from the heap and marks their
+/// pages all-visible, and a view opened before that still holds them. So the metapage is read
+/// again after the count:
+/// - the same generation: the count stands;
+/// - only exclusions changed: the rows excluded meanwhile that the count took from the visibility
+///   map are counted and subtracted;
+/// - segments or the pending list changed: on a primary the count is made again on the new state
+///   (which holds every row the snapshot sees: VACUUM drops only rows dead to every snapshot), at
+///   most three times, then with every match checked in the heap; during recovery the query is
+///   cancelled as a serialization failure, since rows the primary dropped may still be visible to
+///   an older snapshot here.
 unsafe fn count(s: *mut CountState) -> u64 {
     // SAFETY: an initialized scan node and its executor state.
     unsafe {
@@ -222,28 +234,73 @@ unsafe fn count(s: *mut CountState) -> u64 {
         pg_sys::PredicateLockRelation((*s).heap, snapshot); // a no-op unless SERIALIZABLE
         let rel = PgRelation::from_pg((*s).index);
         let text = crate::scan::exec::query_text((*s).query, (*ps).ps_ExprContext);
-        let search = |view: &crate::view::View| {
-            let q = bitbm25::Query::parse_tin(&view.options.analyzer, &text).unwrap_or_else(|e| raise(e, Context::QueryText));
-            Search::new(view.all_parts(), q).unwrap_or_else(|e| raise(e, Context::QueryText)).interrupt(crate::errors::engine_interrupt)
+        let parse = |view: &View| bitbm25::Query::parse_tin(&view.options.analyzer, &text).unwrap_or_else(|e| raise(e, Context::QueryText));
+        let run = |parts: Vec<Part>, q: bitbm25::Query, vis: &mut dyn FnMut(&Search) -> std::io::Result<u64>| {
+            let search = Search::new(parts, q).unwrap_or_else(|e| raise(e, Context::QueryText)).interrupt(crate::errors::engine_interrupt);
+            vis(&search).unwrap_or_else(|e| raise(e, Context::Other))
         };
-        for _ in 0..3 {
+        for attempt in 0..3 {
             let view = crate::view::open_view(&rel);
-            let (n, _) = count_view(&search(&view), snapshot, (*s).heap, true);
+            if attempt == 0 {
+                crate::inject::injection_point(c"bitbm25-count-before-vm");
+            }
+            let q = parse(&view);
+            let mut vis = HeapVisibility::new((*s).heap, snapshot, true);
+            PASSES.fetch_add(1, Relaxed);
+            let n = run(view.all_parts(), q.clone(), &mut |search| search.count(&mut vis));
             if crate::page::meta::read_meta(&rel).generation == view.generation {
                 return n;
             }
+            if let Some(grown) = newly_excluded(&view, &crate::view::open_view(&rel)) {
+                let over = if grown.is_empty() { 0 } else { run(grown, q, &mut |search| search.count(&mut MapOnly(&vis))) };
+                return n - over;
+            }
+            if pg_sys::RecoveryInProgress() {
+                ereport!(ERROR, PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE, "replay changed the index while this query counted its rows; retry");
+            }
         }
-        count_view(&search(&crate::view::open_view(&rel)), snapshot, (*s).heap, false).0
+        let view = crate::view::open_view(&rel);
+        let mut vis = HeapVisibility::new((*s).heap, snapshot, false);
+        PASSES.fetch_add(1, Relaxed);
+        run(view.all_parts(), parse(&view), &mut |search| search.count(&mut vis))
     }
 }
 
-/// `search`'s count through the heap's visibility; with `use_vm` false every match is fetched.
-/// Also the ranges the visibility map answered for (Task 25 subtracts exclusions within them).
-pub(crate) unsafe fn count_view(search: &Search, snapshot: pg_sys::Snapshot, heap: pg_sys::Relation, use_vm: bool) -> (u64, Vec<RangeInclusive<u64>>) {
-    // SAFETY: an open heap and a registered snapshot, for the length of the count.
-    let mut vis = unsafe { HeapVisibility::new(heap, snapshot, use_vm) };
-    let n = search.count(&mut vis).unwrap_or_else(|e| raise(e, Context::Other));
-    (n, std::mem::take(&mut vis.true_ranges))
+/// If `new` differs from `old` in exclusions alone: each segment whose exclusion changed, with an
+/// exclusion that leaves in only the rows excluded since `old` (none if no exclusion changed).
+/// None if the segments or the pending list differ.
+fn newly_excluded(old: &View, new: &View) -> Option<Vec<Part>> {
+    let same = old.pending_at == new.pending_at && old.entries.len() == new.entries.len() && old.entries.iter().zip(&new.entries).all(|(a, b)| a.chain.chain_id == b.chain.chain_id);
+    if !same {
+        return None;
+    }
+    let mut grown = Vec::new();
+    for (i, (a, b)) in old.entries.iter().zip(&new.entries).enumerate() {
+        if a.exclusion.map(|c| c.chain_id) == b.exclusion.map(|c| c.chain_id) {
+            continue;
+        }
+        let segment = &old.parts[i].segment;
+        let mut still: Vec<u64> = segment.live_ids(new.parts[i].exclusion.as_ref()).collect();
+        still.sort_unstable();
+        // what `old` excluded stays excluded, and so is every row still live: the rest is new
+        let only_new = segment.exclude(old.parts[i].exclusion.as_ref(), |id| still.binary_search(&id).is_ok()).unwrap_or_else(|e| raise(e, Context::Other));
+        grown.push(Part::new(segment.clone(), Some(only_new)));
+    }
+    Some(grown)
+}
+
+/// A count's visibility map asked again, about the rows VACUUM excluded while it ran: those on a
+/// page the map called all-visible were counted without a look at the heap.
+struct MapOnly<'a>(&'a HeapVisibility);
+
+impl Visibility for MapOnly<'_> {
+    fn all_visible(&mut self, _: RangeInclusive<u64>) -> bool {
+        false
+    }
+
+    fn count_visible(&mut self, ids: &[u64]) -> io::Result<u64> {
+        Ok(ids.iter().filter(|&&id| self.0.is_all_visible(id >> 16)).count() as u64)
+    }
 }
 
 pub(crate) struct HeapVisibility {
@@ -258,7 +315,6 @@ pub(crate) struct HeapVisibility {
     not_before: Vec<u32>,
     fetch: *mut pg_sys::IndexFetchTableData,
     slot: *mut pg_sys::TupleTableSlot,
-    pub(crate) true_ranges: Vec<RangeInclusive<u64>>,
     pub(crate) fetches: u64,
 }
 
@@ -283,7 +339,6 @@ impl HeapVisibility {
                 not_before,
                 fetch: (*am).index_fetch_begin.expect("heap AM fetches")(heap),
                 slot: pg_sys::table_slot_create(heap, std::ptr::null_mut()),
-                true_ranges: Vec::new(),
                 fetches: 0,
             }
         }
@@ -315,11 +370,7 @@ impl Visibility for HeapVisibility {
         if !self.use_vm || last >= self.blocks {
             return false;
         }
-        if self.not_visible_in(first, last) != 0 {
-            return false;
-        }
-        self.true_ranges.push(ids);
-        true
+        self.not_visible_in(first, last) == 0
     }
 
     fn count_visible(&mut self, ids: &[u64]) -> io::Result<u64> {
