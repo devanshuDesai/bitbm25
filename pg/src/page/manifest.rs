@@ -280,7 +280,13 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
         if let Some(h) = head {
             meta.pending.head = h;
         }
-        meta.in_flight.retain(|c| c != &own && !published.iter().any(|p| p.owner == c.owner && p.pages == c.pages));
+        // the published pages (and the new manifest's own) leave the in-flight records; a record
+        // left with none goes
+        let done: std::collections::HashSet<u32> = published.iter().chain([&own]).flat_map(|c| c.pages.iter().copied()).collect();
+        for c in &mut meta.in_flight {
+            c.pages.retain(|p| !done.contains(p));
+        }
+        meta.in_flight.retain(|c| !c.pages.is_empty());
     });
     Swapped { recycled }
 }

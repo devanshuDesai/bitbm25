@@ -179,4 +179,18 @@ mod tests {
         assert!(lost.pages.iter().all(|p| m.free.contains(p)));
         assert!(read_meta(&idx).in_flight.is_empty());
     }
+
+    /// A large build claims thousands of pages in one transaction: its claims are one in-flight
+    /// record (one run, the file being extended in order), not one record per claim.
+    #[pg_test]
+    fn many_claims_fit_the_metapage() {
+        let idx = index();
+        let _lock = structure_lock(&idx, true).unwrap();
+        let claims: Vec<crate::page::alloc::Claim> = (0..1000).map(|_| claim(&idx, 1)).collect();
+        assert_eq!(read_meta(&idx).in_flight.len(), 1, "one transaction's claims are one record");
+        let (a, mut ca) = written(&idx, 100, 1);
+        ca.extend(claims.into_iter().map(|c| crate::page::alloc::Claim { unused: c.pages.clone(), ..c }));
+        swap(&idx, Delta::AddSegment { seg: a, pending_head: PendingPos::default(), claims: ca });
+        assert!(read_meta(&idx).in_flight.is_empty(), "publishing removes the published pages");
+    }
 }

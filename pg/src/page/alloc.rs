@@ -28,7 +28,7 @@ pub(crate) fn claim(rel: &PgRelation, n: u32) -> Claim {
         let mut pages: Vec<u32> = manifest.free.iter().copied().filter(|p| !held.contains(p)).take(n as usize).collect();
         pages.extend(extend(rel, n - pages.len() as u32));
         let c = Claim { owner, pages, unused: Vec::new() };
-        m.in_flight.push(c.clone());
+        record(m, &c);
         c
     })
 }
@@ -39,8 +39,21 @@ pub(crate) fn claim_new(rel: &PgRelation, n: u32) -> Claim {
     // SAFETY: as in `claim`.
     let owner = unsafe { pg_sys::GetCurrentTransactionId() };
     let c = Claim { owner, pages: extend(rel, n), unused: Vec::new() };
-    update_meta(rel, |m| m.in_flight.push(c.clone()));
+    update_meta(rel, |m| record(m, &c));
     c
+}
+
+/// Adds `c` to the metapage's in-flight list, in its owner's one record: a transaction claims
+/// over and over as it writes, and a record per claim would fill the metapage within 250 MB of
+/// writes. Its pages, kept sorted, are mostly one run (the file is extended in order).
+fn record(m: &mut super::meta::Meta, c: &Claim) {
+    match m.in_flight.iter_mut().find(|r| r.owner == c.owner) {
+        Some(r) => {
+            r.pages.extend(&c.pages);
+            r.pages.sort_unstable();
+        }
+        None => m.in_flight.push(Claim { unused: Vec::new(), ..c.clone() }),
+    }
 }
 
 /// Extends the file by `n` zeroed pages, released unwritten.
