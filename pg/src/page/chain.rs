@@ -238,6 +238,11 @@ fn walk(rel: &PgRelation, r: &ChainRef, kind: Kind, mut each: impl FnMut(&[u8]))
     let (mut block, mut total) = (r.first, 0u64);
     for ordinal in 0..r.pages {
         pgrx::check_for_interrupts(); // (held off while the caller holds a buffer lock)
+        if ordinal == 1 {
+            // between a chain's first page and its second, with no page locked: where the tests
+            // pause a reader while the pages ahead of it are reused
+            crate::inject::injection_point(c"bitbm25-chain-after-first-page");
+        }
         let b = Buf::read(rel.as_ptr(), block, pg_sys::BUFFER_LOCK_SHARE);
         // SAFETY: the locked page; nothing from it is used before its stamp is checked.
         let found = unsafe { stamp::get(b.page()) };

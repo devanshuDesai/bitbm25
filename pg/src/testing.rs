@@ -192,8 +192,9 @@ mod bitbm25 {
     fn test_check(index: pg_sys::Oid, query: &str) -> String {
         let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
         let (table, column): (String, String) = {
-            let (t, c) = Spi::get_two::<String, String>(&format!("SELECT indrelid::regclass::text, pg_get_indexdef(indexrelid, 1, false) FROM pg_index WHERE indexrelid = {}", index.to_u32())).unwrap();
-            (t.unwrap(), c.unwrap())
+            // (read-only SPI throughout: a standby can't assign the transaction id Spi::get_one would)
+            let sql = format!("SELECT indrelid::regclass::text, pg_get_indexdef(indexrelid, 1, false) FROM pg_index WHERE indexrelid = {}", index.to_u32());
+            Spi::connect(|c| c.select(&sql, None, &[]).unwrap().map(|r| (r.get::<String>(1).unwrap().unwrap(), r.get::<String>(2).unwrap().unwrap())).next().unwrap())
         };
         let id = |r: &pgrx::spi::SpiHeapTupleData| crate::ids::pack(r.get::<pg_sys::ItemPointerData>(1).unwrap().unwrap());
         let rows: Vec<(u64, String)> =
@@ -210,7 +211,7 @@ mod bitbm25 {
         if all != want {
             return format!("'{query}': the scan returned {} rows, {} match", all.len(), want.len());
         }
-        let count: i64 = Spi::get_one(&format!("SELECT count(*) FROM {table} WHERE {column} ==> '{text}'")).unwrap().unwrap();
+        let count: i64 = Spi::connect(|c| c.select(&format!("SELECT count(*) FROM {table} WHERE {column} ==> '{text}'"), None, &[]).unwrap().map(|r| r.get::<i64>(1).unwrap().unwrap()).next().unwrap());
         if count != want.len() as i64 {
             return format!("'{query}': count {count}, {} match", want.len());
         }
