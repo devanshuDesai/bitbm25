@@ -13,7 +13,7 @@ use crate::cache;
 use crate::options::{from_relation, IndexOptions};
 use crate::page::chain::{read_chain, stamp_mismatch_error};
 use crate::page::manifest::{read_manifest, SegmentEntry};
-use crate::page::meta::{read_meta, PendingPos, PendingRef};
+use crate::page::meta::{read_meta, PendingPos};
 use crate::page::stamp::Kind;
 
 type Key = (u32, u32, u32, u64, u64); // tablespace, database, relfilenumber, incarnation, chain id
@@ -26,9 +26,10 @@ thread_local! {
     static PENDING: RefCell<HashMap<Key, (PendingPos, PendingPos, Segment)>> = RefCell::new(HashMap::new());
 }
 
-/// The pending rows as an in-memory segment, built with the index's analyzer and params like any
-/// other, and kept until the list's head or tail moves (entries are only ever appended between).
-fn pending_segment(rel: &PgRelation, p: &PendingRef, options: &IndexOptions, key: Key) -> Option<Segment> {
+/// The pending rows as an in-memory segment, built with the analyzer and params the index was
+/// built with like any other, and kept until the list's head or tail moves (entries are only ever appended between).
+fn pending_segment(rel: &PgRelation, meta: &crate::page::meta::Meta, key: Key) -> Option<Segment> {
+    let p = &meta.pending;
     if p.head == p.tail {
         PENDING.with(|c| c.borrow_mut().remove(&key));
         return None;
@@ -39,7 +40,7 @@ fn pending_segment(rel: &PgRelation, p: &PendingRef, options: &IndexOptions, key
     fn raise<T>(e: std::io::Error) -> T {
         crate::errors::raise(e, crate::errors::Context::Other)
     }
-    let mut b = bitbm25::Builder::new(crate::build::options_for(options)).unwrap_or_else(raise).interrupt(crate::errors::engine_interrupt);
+    let mut b = bitbm25::Builder::new(crate::build::built_options(meta)).unwrap_or_else(raise).interrupt(crate::errors::engine_interrupt);
     for (id, text) in crate::pending::read_pending(rel, p) {
         b.add(id, &text).unwrap_or_else(raise);
         pgrx::check_for_interrupts();
@@ -114,7 +115,7 @@ pub(crate) fn open_view(rel: &PgRelation) -> View {
     EXCLUSIONS.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || (k.3 == meta.incarnation && live.contains(&k.4))));
     PENDING.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || k.3 == meta.incarnation));
     let options = from_relation(rel);
-    let pending = pending_segment(rel, &meta.pending, &options, key(0));
+    let pending = pending_segment(rel, &meta, key(0));
     let keep: Vec<_> = m.segments.iter().map(|e| cache::segment_path(rel, meta.incarnation, e)).collect();
     cache::sweep(rel, meta.incarnation, &keep, false);
     View { generation: meta.generation, incarnation: meta.incarnation, options, entries: m.segments, parts, pending, pending_at: (meta.pending.head, meta.pending.tail) }

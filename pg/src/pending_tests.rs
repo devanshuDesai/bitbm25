@@ -207,6 +207,24 @@ mod tests {
         Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
     }
 
+    /// A flush builds its segment as the index was built, whatever ALTER INDEX has set since
+    /// (queries are refused until a REINDEX, but inserts and VACUUM go on): segments that differ
+    /// in k1, b or analysis couldn't be merged.
+    #[pg_test]
+    fn flush_keeps_the_options_the_index_was_built_with() {
+        Spi::run("CREATE TABLE t (id int, body text)").unwrap();
+        Spi::run("INSERT INTO t SELECT g, 'built wi-fi ' || g FROM generate_series(1, 50) g").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072)").unwrap();
+        Spi::run("ALTER INDEX t_idx SET (k1 = 2.0, b = 0.5, tokenizer = 'unicode')").unwrap();
+        Spi::run("INSERT INTO t VALUES (0, 'flushed wi-fi ' || repeat('pad ', 35000))").unwrap(); // 140 kB: flushes
+        let parts = crate::testing::parts_of("t_idx");
+        assert_eq!(parts.len(), 2, "the insert flushed");
+        // the whitespace tokenizer keeps wi-fi whole; the unicode one would have split it
+        let hits = bitbm25::Search::new(parts.clone(), bitbm25::Query::Term("wi-fi".into())).unwrap().count(&mut bitbm25::AllVisible).unwrap();
+        assert_eq!(hits, 51);
+        bitbm25::Merge::new(parts).unwrap_or_else(|e| panic!("VACUUM could not merge the segments: {e}"));
+    }
+
     /// A flushed long text's own chain is retired with the pending pages before the new head.
     #[pg_test]
     fn flush_retires_overflow() {

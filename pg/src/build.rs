@@ -106,6 +106,17 @@ pub(crate) fn options_for(o: &IndexOptions) -> BuildOptions {
     b
 }
 
+/// The options the index's segments were built with, from its metapage: what every later segment
+/// (a flush's, the pending rows') is built with too, whatever ALTER INDEX has set since. Segments
+/// that differ in k1, b or analysis can't be searched or merged together.
+pub(crate) fn built_options(meta: &crate::page::meta::Meta) -> BuildOptions {
+    let mut b = BuildOptions::default();
+    b.params = bitbm25::Params { k1: meta.k1, b: meta.b };
+    b.analyzer = meta.analyzer_text.parse().unwrap_or_else(|e: std::io::Error| crate::errors::raise(e, crate::errors::Context::Other));
+    b.tuning = meta.tuning.clone();
+    b
+}
+
 /// Builds the index's segments from `heap` and publishes them; returns (heap tuples seen, rows indexed).
 pub(crate) fn build(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo) -> (f64, u64) {
     let o = crate::options::from_relation(index);

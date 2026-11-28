@@ -160,13 +160,13 @@ pub(crate) fn flush_all(index: &PgRelation, _guard: &StructureGuard) {
     fn raise<T>(e: std::io::Error) -> T {
         crate::errors::raise(e, crate::errors::Context::Other)
     }
-    let p = read_meta(index).pending;
+    let meta = read_meta(index);
+    let p = meta.pending;
     if p.head == p.tail {
         return;
     }
     let s = scan(index, &p);
-    let options = crate::build::options_for(&crate::options::from_relation(index));
-    let mut b = bitbm25::Builder::new(options).unwrap_or_else(raise).interrupt(crate::errors::engine_interrupt);
+    let mut b = bitbm25::Builder::new(crate::build::built_options(&meta)).unwrap_or_else(raise).interrupt(crate::errors::engine_interrupt);
     for (id, text) in &s.rows {
         b.add(*id, text).unwrap_or_else(raise);
     }
