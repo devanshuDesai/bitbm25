@@ -14,7 +14,8 @@ $node->safe_psql('postgres', q{
 	CREATE EXTENSION pg_bitbm25;
 	CREATE TABLE t (id int, body text);
 	INSERT INTO t SELECT g, 'w' || (g % 50) || ' x' || (g % 7) || ' y' || (g % 3) FROM generate_series(1, 30000) g;
-	CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+	-- (never rewritten for its deleted rows, so the exclusions stay to be counted)
+	CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', dead_percent_threshold = 1);
 });
 my %truth = (
 	'w3' => q{body LIKE 'w3 %'},
@@ -58,7 +59,7 @@ check('after an idle vacuum', 1);
 $node->safe_psql('postgres', q{
 	CREATE TABLE r (id int, body text);
 	INSERT INTO r SELECT g, 'r' || (g % 5) || ' ' || repeat('pad ', 50) FROM generate_series(1, 200000) g;
-	CREATE INDEX r_idx ON r USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+	CREATE INDEX r_idx ON r USING bitbm25 (body) WITH (tokenizer = 'whitespace', dead_percent_threshold = 1);
 	DELETE FROM r WHERE id % 2 = 0;
 });
 my ($ret, $out, $err) = $node->psql('postgres', q{SET maintenance_work_mem = '64kB'; VACUUM (VERBOSE) r;});

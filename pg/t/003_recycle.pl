@@ -25,6 +25,9 @@ is($node->safe_psql('postgres', q{SELECT bitbm25.test_is_free('t_idx'::regclass,
 	'its pages stay retired while an older snapshot is open');
 $reader->query_safe('COMMIT');
 $reader->quit;
+# (the horizon is the next transaction id when the chain was retired: one must pass, as for a
+# deleted nbtree page)
+$node->safe_psql('postgres', q{SELECT pg_current_xact_id()});
 $free->();
 is($node->safe_psql('postgres', q{SELECT bitbm25.test_is_free('t_idx'::regclass, } . $retired . q{)}), 't',
 	'and are freed by the next recycle after it closes');
