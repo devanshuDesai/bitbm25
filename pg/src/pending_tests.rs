@@ -161,8 +161,10 @@ mod tests {
         let lock = structure_lock(&idx, true);
         let dead = pg_sys::TransactionId::from(3u32); // long since committed
         for _ in 0..3 {
-            let pages: Vec<u32> = crate::page::alloc::extend(&idx, 800).into_iter().step_by(2).collect();
-            crate::page::meta::update_meta(&idx, |m| m.in_flight.push(crate::page::alloc::Claim { owner: dead, pages, unused: Vec::new() }));
+            crate::page::meta::update_meta(&idx, |m| {
+                let pages: Vec<u32> = crate::page::alloc::extend(&idx, m, 800).into_iter().step_by(2).collect();
+                m.in_flight.push(crate::page::alloc::Claim { owner: dead, pages, unused: Vec::new() })
+            });
             swap(&idx, Delta::ReclaimInFlight);
         }
         drop(lock);

@@ -135,6 +135,35 @@ mod tests {
         assert!(read_meta(&idx).in_flight.is_empty(), "every claim was published");
     }
 
+    /// Blocks the file was extended by, when an error came before they were recorded, are the
+    /// next ones handed out: none is lost.
+    #[pg_test]
+    fn blocks_extended_before_an_error_are_reused() {
+        use crate::page::alloc::{claim, Claim};
+        let idx = index();
+        // a metapage with no room for one more claim
+        crate::page::meta::update_meta(&idx, |m| {
+            let mut owner = 1_000u32;
+            while crate::page::meta::bytes_of(m).len() + 16 <= crate::page::CAPACITY {
+                m.in_flight.push(Claim { owner: pg_sys::TransactionId::from(owner), pages: vec![owner], unused: Vec::new() });
+                owner += 2;
+            }
+        });
+        let size = || unsafe { pg_sys::RelationGetNumberOfBlocksInFork(idx.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM) };
+        let before = size();
+        let failed = pgrx::PgTryBuilder::new(|| {
+            claim(&idx, 5);
+            false
+        })
+        .catch_others(|_| true)
+        .execute();
+        assert!(failed && size() == before + 5, "the claim extended the file, then found the metapage full");
+        crate::page::meta::update_meta(&idx, |m| m.in_flight.clear());
+        let c = claim(&idx, 7);
+        assert_eq!(c.pages, (before..before + 7).collect::<Vec<_>>(), "the five blocks left behind come first");
+        assert_eq!(size(), before + 7);
+    }
+
     #[pg_test]
     fn swap_never_moves_tail() {
         let idx = index();

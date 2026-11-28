@@ -119,6 +119,55 @@ mod bitbm25 {
         crate::scan::count::PASSES.swap(0, std::sync::atomic::Ordering::Relaxed) as i64
     }
 
+    /// Where every block of the index is: in its structures (metapage, manifest, segments,
+    /// exclusions, pending list), free, retired, claimed by a writer, or none of those. An error
+    /// if a block is in two structures, or in one and free.
+    #[pg_extern]
+    fn test_page_accounting(index: pg_sys::Oid) -> TableIterator<'static, (name!(reachable, i64), name!(free, i64), name!(retired, i64), name!(in_flight, i64), name!(unaccounted, i64))> {
+        use crate::page::manifest::chain_pages;
+        use crate::page::stamp::Kind;
+        let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+        let meta = crate::page::meta::read_meta(&rel);
+        let m = crate::page::manifest::read_manifest(&rel, &meta);
+        let blocks = unsafe { pg_sys::RelationGetNumberOfBlocksInFork(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM) } as usize;
+        const REACHABLE: u8 = 1;
+        const FREE: u8 = 2;
+        const RETIRED: u8 = 4;
+        const CLAIMED: u8 = 8;
+        let mut state = vec![0u8; blocks];
+        let mut mark = |p: u32, what: u8| {
+            let s = state.get_mut(p as usize).unwrap_or_else(|| panic!("block {p} is past the file's {blocks} blocks"));
+            assert!(what != REACHABLE || *s & REACHABLE == 0, "block {p} is in two structures");
+            *s |= what;
+        };
+        mark(0, REACHABLE);
+        let mut chains = vec![(meta.manifest, Kind::Manifest)];
+        chains.extend(m.segments.iter().flat_map(|s| [Some((s.chain, Kind::Segment)), s.exclusion.map(|e| (e, Kind::Exclusion))]).flatten());
+        for (chain, kind) in chains.into_iter().filter(|c| c.0.pages > 0) {
+            chain_pages(&rel, &chain, kind).into_iter().for_each(|p| mark(p, REACHABLE));
+        }
+        crate::pending::pages(&rel, &meta.pending).into_iter().for_each(|p| mark(p, REACHABLE));
+        m.free.iter().for_each(|&p| mark(p, FREE));
+        m.retired.iter().flat_map(|r| r.pages.iter()).for_each(|&p| mark(p, RETIRED));
+        meta.in_flight.iter().flat_map(|c| c.pages.iter()).for_each(|&p| mark(p, CLAIMED));
+        let count = |f: &dyn Fn(u8) -> bool| state.iter().filter(|&&s| f(s)).count() as i64;
+        for (p, &s) in state.iter().enumerate() {
+            // (a free page a claim holds is the claim's; one the pending list took is in use)
+            assert!(s & REACHABLE == 0 || s & RETIRED == 0, "block {p} is in use and retired");
+            assert!(s & REACHABLE == 0 || s & FREE == 0 || s & CLAIMED != 0, "block {p} is in use and free");
+            assert!(s & RETIRED == 0 || s & FREE == 0, "block {p} is retired and free");
+        }
+        // blocks past the recorded size were extended and never handed out: the next extension's
+        let spare = (meta.blocks as usize..blocks).filter(|&p| state[p] == 0).count() as i64;
+        TableIterator::once((
+            count(&|s| s & REACHABLE != 0),
+            count(&|s| s & (REACHABLE | CLAIMED) == 0 && s & FREE != 0) + spare,
+            count(&|s| s & RETIRED != 0),
+            count(&|s| s & CLAIMED != 0 && s & REACHABLE == 0),
+            count(&|s| s == 0) - spare,
+        ))
+    }
+
     /// How many segments the index has.
     #[pg_extern]
     fn test_segments(index: pg_sys::Oid) -> i64 {

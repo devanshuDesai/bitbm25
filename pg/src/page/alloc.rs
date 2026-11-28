@@ -31,7 +31,7 @@ pub(crate) fn claim(rel: &PgRelation, n: u32) -> Claim {
         if !super::meta::has_room(&with) {
             c.pages.clear();
         }
-        c.pages.extend(extend(rel, n - c.pages.len() as u32));
+        c.pages.extend(extend(rel, m, n - c.pages.len() as u32));
         record(m, &c);
         c
     })
@@ -74,20 +74,26 @@ fn record(m: &mut super::meta::Meta, c: &Claim) {
     }
 }
 
-/// Extends the file by `n` zeroed pages, released unwritten.
-pub(crate) fn extend(rel: &PgRelation, n: u32) -> Vec<pg_sys::BlockNumber> {
-    let mut pages = Vec::with_capacity(n as usize);
-    // SAFETY: P_NEW extends the relation by a zeroed block; a crash before it is published leaves
-    // it zero and unreferenced, for VACUUM to reclaim.
+/// `n` blocks the index hasn't handed out yet, for a caller that holds the metapage's exclusive
+/// lock and writes `m` back with what it does with them. Blocks past the recorded size come
+/// first: the file was extended for them and a crash or an error came before they were recorded.
+/// Then the file is extended. Every extension happens under the metapage's lock, so such blocks
+/// are only ever the file's last, and none is lost.
+pub(crate) fn extend(rel: &PgRelation, m: &mut super::meta::Meta, n: u32) -> Vec<pg_sys::BlockNumber> {
+    // SAFETY: the open relation's size.
+    let size = unsafe { pg_sys::RelationGetNumberOfBlocksInFork(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM) };
+    let mut pages: Vec<pg_sys::BlockNumber> = (m.blocks..size).take(n as usize).collect();
+    // SAFETY: P_NEW extends the relation by a zeroed block.
     unsafe {
         pg_sys::LockRelationForExtension(rel.as_ptr(), pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
-        for _ in 0..n {
+        for _ in pages.len() as u32..n {
             let buf = pg_sys::ReadBufferExtended(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM, pg_sys::InvalidBlockNumber, pg_sys::ReadBufferMode::RBM_NORMAL, std::ptr::null_mut());
             pages.push(pg_sys::BufferGetBlockNumber(buf));
             pg_sys::ReleaseBuffer(buf);
         }
         pg_sys::UnlockRelationForExtension(rel.as_ptr(), pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
     }
+    m.blocks = pages.last().map_or(m.blocks, |&last| m.blocks.max(last + 1));
     pages
 }
 

@@ -43,6 +43,9 @@ pub(crate) struct Meta {
     pub(crate) generation: u64,
     pub(crate) pending: PendingRef,
     pub(crate) manifest: ChainRef,
+    /// The blocks the index has handed out or recorded: the file can be longer after a crash or
+    /// an error between extending it and recording the new blocks.
+    pub(crate) blocks: pg_sys::BlockNumber,
     pub(crate) in_flight: Vec<Claim>,
 }
 
@@ -110,6 +113,7 @@ fn encode(m: &Meta) -> Vec<u8> {
     o.u64(p.bytes);
     let r = &m.manifest;
     (o.u32(r.first), o.u64(r.chain_id), o.u64(r.bytes), o.u32(r.pages));
+    o.u32(m.blocks);
     o.u32(m.in_flight.len() as u32);
     for c in &m.in_flight {
         o.u32(c.owner.into_inner());
@@ -142,6 +146,7 @@ fn decode(b: &[u8]) -> Meta {
     let (head, tail) = (pos(), pos());
     let pending = PendingRef { head, tail, rows: i.u64(), bytes: i.u64() };
     let manifest = ChainRef { first: i.u32(), chain_id: i.u64(), bytes: i.u64(), pages: i.u32() };
+    let blocks = i.u32();
     let claims = i.u32();
     let in_flight = (0..claims)
         .map(|_| {
@@ -154,7 +159,7 @@ fn decode(b: &[u8]) -> Meta {
             Claim { owner, pages: pages.collect(), unused: Vec::new() }
         })
         .collect();
-    Meta { layout_version, incarnation, analyzer_text, analysis_version, k1, b, tuning, next_chain_id, generation, pending, manifest, in_flight }
+    Meta { layout_version, incarnation, analyzer_text, analysis_version, k1, b, tuning, next_chain_id, generation, pending, manifest, blocks, in_flight }
 }
 
 /// The metapage's content, copied out under a share lock.
@@ -242,6 +247,7 @@ pub(crate) fn fresh(analyzer_text: String, k1: f64, b: f64, tuning: String) -> M
         generation: 1,
         pending: PendingRef::default(),
         manifest: ChainRef::none(),
+        blocks: 1,
         in_flight: Vec::new(),
     }
 }

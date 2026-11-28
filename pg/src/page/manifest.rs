@@ -182,7 +182,7 @@ pub(crate) fn read_manifest(rel: &PgRelation, meta: &Meta) -> Manifest {
 }
 
 /// The pages of a chain, in order (walking its stamps).
-fn chain_pages(rel: &PgRelation, c: &ChainRef, kind: Kind) -> Vec<pg_sys::BlockNumber> {
+pub(crate) fn chain_pages(rel: &PgRelation, c: &ChainRef, kind: Kind) -> Vec<pg_sys::BlockNumber> {
     let mut out = Vec::with_capacity(c.pages as usize);
     let mut block = c.first;
     for ordinal in 0..c.pages {

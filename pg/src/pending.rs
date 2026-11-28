@@ -85,7 +85,7 @@ fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Clai
                     return free;
                 }
             }
-            extend(index, 1)[0]
+            extend(index, &mut m, 1)[0]
         });
         if let Some(c) = &overflow {
             hold_for_pending(&mut m, &c.pages, Some(c.owner));
@@ -183,6 +183,16 @@ pub(crate) fn flush_all(index: &PgRelation, _guard: &StructureGuard) {
 /// entry's CRC checked. Entries appended after `r` was read are not looked at.
 pub(crate) fn read_pending(index: &PgRelation, r: &PendingRef) -> Vec<(u64, String)> {
     scan(index, r).rows
+}
+
+/// Every page the list between `r`'s head and tail is on: its own pages, the tail's too, and each
+/// long text's chain.
+pub(crate) fn pages(index: &PgRelation, r: &PendingRef) -> Vec<pg_sys::BlockNumber> {
+    let s = scan(index, r);
+    let mut pages = s.pages;
+    pages.extend((r.tail.block != 0).then_some(r.tail.block));
+    pages.extend(s.overflow.iter().flat_map(|c| crate::page::manifest::chain_pages(index, c, Kind::Overflow)));
+    pages
 }
 
 /// A stretch of the list: its entries, and the pages only it uses (the pending pages before its
