@@ -60,7 +60,17 @@ pub(crate) fn index_dir(rel: &PgRelation, incarnation: u64) -> PathBuf {
 }
 
 pub(crate) fn segment_path(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> PathBuf {
-    index_dir(rel, incarnation).join(format!("{}-{:08x}.seg", e.chain.chain_id, e.header_crc))
+    file_path(rel, incarnation, e.chain.chain_id, e.header_crc)
+}
+
+fn file_path(rel: &PgRelation, incarnation: u64, chain_id: u64, header_crc: u32) -> PathBuf {
+    index_dir(rel, incarnation).join(format!("{chain_id}-{header_crc:08x}.seg"))
+}
+
+/// Deletes the cache file of a segment whose pages were recycled, if there is one (best effort:
+/// the sweep removes what this leaves).
+pub(crate) fn remove(rel: &PgRelation, incarnation: u64, chain_id: u64, header_crc: u32) {
+    let _ = fs::remove_file(file_path(rel, incarnation, chain_id, header_crc));
 }
 
 /// Writes through, computing the CRC32 of what passes.

@@ -15,7 +15,7 @@ pg17 = ["pgrx/pg17", "pgrx-tests/pg17"]
 pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
 pg_test = ["bitbm25/oracle"]
 # Calls Postgres's injection points (and adds test-only SQL); needs a server built with them.
-injection_points = []
+injection_points = ["bitbm25/oracle"]
 
 [dependencies]
 bitbm25 = { path = ".." }

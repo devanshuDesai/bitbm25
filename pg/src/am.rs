@@ -141,8 +141,9 @@ unsafe extern "C-unwind" fn ambulkdelete(
 }
 
 #[pg_guard]
-unsafe extern "C-unwind" fn amvacuumcleanup(_info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_sys::IndexBulkDeleteResult) -> *mut pg_sys::IndexBulkDeleteResult {
-    stats
+unsafe extern "C-unwind" fn amvacuumcleanup(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_sys::IndexBulkDeleteResult) -> *mut pg_sys::IndexBulkDeleteResult {
+    // SAFETY: Postgres's arguments, passed on.
+    unsafe { crate::vacuum::cleanup(info, stats) }
 }
 
 /// No index path is ever chosen (the AM has neither amgettuple nor amgetbitmap); costs are set high

@@ -101,6 +101,79 @@ mod bitbm25 {
         crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel)).segments.iter().map(|s| s.excluded as i64).sum()
     }
 
+    /// The index's free, retired and in-flight page counts, as text.
+    #[pg_extern]
+    fn test_recycle_state(index: pg_sys::Oid) -> String {
+        let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+        let meta = crate::page::meta::read_meta(&rel);
+        let m = crate::page::manifest::read_manifest(&rel, &meta);
+        let retired: usize = m.retired.iter().map(|r| r.pages.len()).sum();
+        let flying: usize = meta.in_flight.iter().map(|c| c.pages.len()).sum();
+        let used: u32 = m.segments.iter().map(|s| s.chain.pages + s.exclusion.map_or(0, |e| e.pages)).sum();
+        format!("{} free, {retired} retired, {flying} in flight, {used} in segments", m.free.len())
+    }
+
+    /// How many segments the index has.
+    #[pg_extern]
+    fn test_segments(index: pg_sys::Oid) -> i64 {
+        let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+        crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel)).segments.len() as i64
+    }
+
+    /// How many groups the engine's merge_plan would still merge.
+    #[pg_extern]
+    fn test_merge_plan(index: pg_sys::Oid) -> i64 {
+        let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+        let m = crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel));
+        let stats: Vec<_> = m.segments.iter().map(|s| s.stats()).collect();
+        ::bitbm25::merge_plan(&stats, crate::options::from_relation(&rel).dead_percent_threshold).len() as i64
+    }
+
+    /// Checks the index's answers for TIN text against its table, as this snapshot sees it:
+    /// the rows a scan returns and the count are the rows whose text matches (the oracle's match
+    /// set over the visible rows), each once; the ordered scan's top 10 and their scores are the
+    /// engine's exhaustive ranking of those rows. Returns 'ok' or what differs.
+    #[pg_extern]
+    fn test_check(index: pg_sys::Oid, query: &str) -> String {
+        let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+        let (table, column): (String, String) = {
+            let (t, c) = Spi::get_two::<String, String>(&format!("SELECT indrelid::regclass::text, pg_get_indexdef(indexrelid, 1, false) FROM pg_index WHERE indexrelid = {}", index.to_u32())).unwrap();
+            (t.unwrap(), c.unwrap())
+        };
+        let id = |r: &pgrx::spi::SpiHeapTupleData| crate::ids::pack(r.get::<pg_sys::ItemPointerData>(1).unwrap().unwrap());
+        let rows: Vec<(u64, String)> =
+            Spi::connect(|c| c.select(&format!("SELECT ctid, {column} FROM {table} WHERE {column} IS NOT NULL"), None, &[]).unwrap().map(|r| (id(&r), r.get::<String>(2).unwrap().unwrap())).collect());
+        let o = crate::options::from_relation(&rel);
+        let q = ::bitbm25::Query::parse_tin(&o.analyzer, query).unwrap_or_else(|e| crate::errors::raise(e, crate::errors::Context::QueryText));
+        let refs: Vec<(u64, &str, bool)> = rows.iter().map(|(i, t)| (*i, t.as_str(), false)).collect();
+        let mut want: Vec<u64> = ::bitbm25::oracle::score(&refs, &q, o.params, &o.analyzer).into_iter().map(|w| w.0).collect();
+        want.sort_unstable();
+
+        let text = query.replace('\'', "''");
+        let mut all: Vec<u64> = Spi::connect(|c| c.select(&format!("SELECT ctid FROM {table} WHERE {column} ==> '{text}'"), None, &[]).unwrap().map(|r| id(&r)).collect());
+        all.sort_unstable();
+        if all != want {
+            return format!("'{query}': the scan returned {} rows, {} match", all.len(), want.len());
+        }
+        let count: i64 = Spi::get_one(&format!("SELECT count(*) FROM {table} WHERE {column} ==> '{text}'")).unwrap().unwrap();
+        if count != want.len() as i64 {
+            return format!("'{query}': count {count}, {} match", want.len());
+        }
+        let top: Vec<(u64, f32)> = Spi::connect(|c| {
+            c.select(&format!("SELECT ctid, bitbm25.score(ctid) FROM {table} WHERE {column} ==> '{text}' ORDER BY bitbm25.score(ctid) DESC LIMIT 10"), None, &[])
+                .unwrap()
+                .map(|r| (id(&r), r.get::<f32>(2).unwrap().unwrap_or(f32::NAN)))
+                .collect()
+        });
+        let view = crate::view::open_view(&rel);
+        let search = ::bitbm25::Search::new(view.all_parts(), q).unwrap();
+        let ranked: Vec<(u64, f64)> = ::bitbm25::oracle::top_k_exhaustive(&search, usize::MAX >> 1).unwrap().into_iter().filter(|h| want.binary_search(&h.0).is_ok()).map(|h| (h.0, h.1 as f64)).collect();
+        match ::bitbm25::oracle::check_ranking(&top, &ranked, 10) {
+            Ok(()) => "ok".into(),
+            Err(e) => format!("'{query}': {e}"),
+        }
+    }
+
     /// Adds one to the index's metapage generation (Generic WAL).
     #[pg_extern]
     fn test_bump_generation(index: pg_sys::Oid) {
@@ -122,7 +195,7 @@ mod bitbm25 {
         let seg = crate::page::manifest::SegmentEntry { chain, rows: 1, format_version: 6, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc };
         let d = match replace {
             None => crate::page::manifest::Delta::AddSegment { seg: seg.clone(), flushed: None, claims },
-            Some(old) => crate::page::manifest::Delta::ReplaceSegments { inputs: vec![old], output: seg.clone(), claims },
+            Some(old) => crate::page::manifest::Delta::ReplaceSegments { inputs: vec![old], output: Some(seg.clone()), claims },
         };
         crate::page::manifest::swap(rel, d);
         seg

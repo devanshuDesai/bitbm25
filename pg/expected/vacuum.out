@@ -1,6 +1,11 @@
-Parsed test spec with 3 sessions
+Parsed test spec with 4 sessions
 
 starting permutation: s1_delete s1_vacuum s2_insert_v s3_wake s2_count_v
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
 injection_points_attach
 -----------------------
                        
@@ -27,8 +32,18 @@ injection_points_detach
                        
 (1 row)
 
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
 
 starting permutation: s1_cic s2_insert_c s3_wake s2_count_c s2_verify_c
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
 injection_points_attach
 -----------------------
                        
@@ -60,8 +75,18 @@ injection_points_detach
                        
 (1 row)
 
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
 
 starting permutation: s2_delete s3_begin s3_fetch5 s2_vacuum s2_reuse s2_reused s3_fetch_rest s3_commit
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
 injection_points_attach
 -----------------------
                        
@@ -108,6 +133,48 @@ id|body
 (15 rows)
 
 step s3_commit: COMMIT;
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: s4_vacuum_m s2_insert_m s3_wake_merge s2_count_m
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s4_vacuum_m: VACUUM m; <waiting ...>
+step s2_insert_m: INSERT INTO m VALUES (100, 'apple ' || repeat('a ', 70000));
+step s3_wake_merge: SELECT injection_points_wakeup('bitbm25-merge-before-swap');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s4_vacuum_m: <... completed>
+step s2_count_m: SELECT count(*), count(DISTINCT id), bool_or(id = 100) AS new_row, bitbm25.test_segments('m_idx'::regclass) AS segments FROM (SELECT id FROM m WHERE body ==> 'apple' OFFSET 0) x;
+count|count|new_row|segments
+-----+-----+-------+--------
+   91|   91|t      |       2
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
 injection_points_detach
 -----------------------
                        

@@ -127,7 +127,7 @@ mod tests {
         let (merged, cm) = written(&idx, 9_000, 4);
         let (b, cb) = written(&idx, 3_000, 2);
         swap(&idx, Delta::AddSegment { seg: b.clone(), flushed: None, claims: cb });
-        swap(&idx, Delta::ReplaceSegments { inputs: vec![a.chain.chain_id], output: merged.clone(), claims: cm });
+        swap(&idx, Delta::ReplaceSegments { inputs: vec![a.chain.chain_id], output: Some(merged.clone()), claims: cm });
         let ids: Vec<u64> = read_manifest(&idx, &read_meta(&idx)).segments.iter().map(|s| s.chain.chain_id).collect();
         assert_eq!(ids, vec![merged.chain.chain_id, b.chain.chain_id], "the merge replaced A where it stood, and B stayed");
         let m = read_manifest(&idx, &read_meta(&idx));

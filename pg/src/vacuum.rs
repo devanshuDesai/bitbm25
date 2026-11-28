@@ -1,13 +1,15 @@
 //! VACUUM (spec "VACUUM"): `ambulkdelete` excludes the rows the heap is about to remove, through
-//! the engine's `Exclusion`, under the structure lock.
+//! the engine's `Exclusion`, under the structure lock; `amvacuumcleanup` flushes, merges what the
+//! engine's `merge_plan` says, and recycles pages.
 
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
 use crate::ids::unpack;
 use crate::inject::injection_point;
-use crate::page::chain::write_exact;
-use crate::page::manifest::{structure_lock, swap, Delta};
+use crate::page::chain::{write_exact, ChainWriter, WriteMode};
+use crate::page::manifest::{read_manifest, structure_lock, swap, Delta, SegmentEntry};
+use crate::page::meta::{new_chain_id, read_meta};
 use crate::page::stamp::Kind;
 
 /// `ambulkdelete`: asks `callback` about every row the index holds that isn't excluded yet, and
@@ -70,4 +72,111 @@ pub(crate) unsafe fn bulk_delete(
         (*stats).tuples_removed += removed as f64;
         stats
     }
+}
+
+/// `amvacuumcleanup`: every VACUUM that doesn't skip index cleanup ends here (nothing for ANALYZE
+/// alone). It flushes the pending list, merges, then moves retired chains past their horizon to
+/// the free list (deleting their segments' cache files) and frees what dead writers had claimed.
+pub(crate) unsafe fn cleanup(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_sys::IndexBulkDeleteResult) -> *mut pg_sys::IndexBulkDeleteResult {
+    // SAFETY: Postgres's arguments: the index open and locked for VACUUM.
+    unsafe {
+        if (*info).analyze_only {
+            return stats;
+        }
+        let index = PgRelation::from_pg((*info).index);
+        {
+            let guard = structure_lock(&index, true).expect("waited for");
+            crate::pending::flush_all(&index, &guard);
+        }
+        merge_all(&index);
+        let meta = {
+            let _guard = structure_lock(&index, true).expect("waited for");
+            let incarnation = read_meta(&index).incarnation;
+            for r in swap(&index, Delta::Recycle).recycled {
+                if let Some((chain_id, crc)) = r.cache {
+                    crate::cache::remove(&index, incarnation, chain_id, crc);
+                }
+            }
+            swap(&index, Delta::ReclaimInFlight);
+            read_meta(&index)
+        };
+        let m = read_manifest(&index, &meta);
+        let stats = if stats.is_null() { pg_sys::palloc0(std::mem::size_of::<pg_sys::IndexBulkDeleteResult>()).cast() } else { stats };
+        (*stats).num_pages = pg_sys::RelationGetNumberOfBlocksInFork(index.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM);
+        (*stats).estimated_count = false;
+        (*stats).num_index_tuples = (m.segments.iter().map(|s| s.rows - s.excluded).sum::<u64>() + meta.pending.rows) as f64;
+        (*stats).pages_free = m.free.len() as u32;
+        stats
+    }
+}
+
+/// The memory a VACUUM's merge may use: `maintenance_work_mem`, or `autovacuum_work_mem` in an
+/// autovacuum worker when it is set.
+fn budget() -> usize {
+    // SAFETY: plain reads of GUCs and of this process's kind.
+    let kb = unsafe {
+        if pg_sys::MyBackendType == pg_sys::BackendType::B_AUTOVAC_WORKER && pg_sys::autovacuum_work_mem != -1 {
+            pg_sys::autovacuum_work_mem
+        } else {
+            pg_sys::maintenance_work_mem
+        }
+    };
+    kb as usize * 1024
+}
+
+/// Merges the groups `merge_plan` names until it names none this VACUUM can afford. Each merge
+/// runs without the structure lock (only this VACUUM changes exclusions, and flushes only add
+/// segments, so its inputs can't change under it) and is published with a swap that replaces
+/// exactly its inputs.
+fn merge_all(index: &PgRelation) {
+    let (budget, threshold) = (budget(), crate::options::from_relation(index).dead_percent_threshold);
+    let mut skipped = std::collections::HashSet::new();
+    loop {
+        let view = crate::view::open_view(index);
+        let stats: Vec<_> = view.entries.iter().map(|e| e.stats()).collect();
+        let mut merged = false;
+        for group in bitbm25::merge_plan(&stats, threshold).iter().rev() {
+            let inputs: Vec<u64> = group.iter().map(|&i| view.entries[i].chain.chain_id).collect();
+            if skipped.contains(&inputs) {
+                continue;
+            }
+            let live: u64 = group.iter().map(|&i| view.entries[i].rows - view.entries[i].excluded).sum();
+            let parts = group.iter().map(|&i| view.parts[i].clone()).collect();
+            // (a group with no row left is dropped, not merged)
+            let Some((output, claims)) = (if live == 0 { Some((None, Vec::new())) } else { merge(index, parts, budget).map(|(e, c)| (Some(e), c)) }) else {
+                skipped.insert(inputs);
+                continue;
+            };
+            injection_point(c"bitbm25-merge-before-swap");
+            let _guard = structure_lock(index, true).expect("waited for");
+            swap(index, Delta::ReplaceSegments { inputs, output, claims });
+            merged = true;
+        }
+        if !merged {
+            return;
+        }
+    }
+}
+
+/// One group merged into a new chain, written straight into claimed pages; None if the merge
+/// needs more memory than `budget` (the group waits, and its deleted rows with it).
+fn merge(index: &PgRelation, parts: Vec<bitbm25::Part>, budget: usize) -> Option<(SegmentEntry, Vec<crate::page::alloc::Claim>)> {
+    fn raise<T>(e: std::io::Error) -> T {
+        crate::errors::raise(e, crate::errors::Context::Other)
+    }
+    let merge = bitbm25::Merge::new(parts).unwrap_or_else(raise);
+    if merge.memory_needed() > budget {
+        return None;
+    }
+    // SAFETY: the index's catalog row.
+    let scratch = crate::build::scratch_dir(unsafe { (*(*index.as_ptr()).rd_rel).reltablespace });
+    let mut w = ChainWriter::new(index, Kind::Segment, new_chain_id(index), WriteMode::Shared);
+    let info = match merge.memory(budget).scratch(&scratch.0).interrupt(crate::errors::engine_interrupt).write_to(&mut w) {
+        Ok(info) => info,
+        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return None, // (it wrote nothing)
+        Err(e) => raise(e),
+    };
+    let (chain, crc, claims) = w.finish().unwrap_or_else(raise);
+    injection_point(c"bitbm25-merge-after-write");
+    Some((SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc }, claims))
 }

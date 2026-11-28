@@ -12,7 +12,7 @@ use std::io::Write;
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
-use super::alloc::{claim_new, runs, Claim, PENDING_OWNER};
+use super::alloc::{claim, runs, Claim, PENDING_OWNER};
 use super::chain::{read_chain, stamp_mismatch_error, ChainRef, ChainWriter};
 use super::meta::{new_chain_id, read_meta, update_meta, Meta, PendingPos};
 use super::stamp::Kind;
@@ -67,7 +67,9 @@ pub(crate) enum Delta {
     /// A new segment: a build's, or a flush's with what it flushed.
     AddSegment { seg: SegmentEntry, flushed: Option<Flushed>, claims: Vec<Claim> },
     ReplaceExclusions { exclusions: Vec<(u64, ChainRef, u64, u32)>, claims: Vec<Claim> },
-    ReplaceSegments { inputs: Vec<u64>, output: SegmentEntry, claims: Vec<Claim> },
+    /// A merge: its inputs leave, and its output (none when no row of them was left) stands where
+    /// the first of them stood.
+    ReplaceSegments { inputs: Vec<u64>, output: Option<SegmentEntry>, claims: Vec<Claim> },
     Recycle,
     ReclaimInFlight,
 }
@@ -209,6 +211,7 @@ pub(crate) struct Swapped {
 /// update (manifest pointer, generation + 1, the pending head and counts for a flush, the delta's
 /// claims out of flight). The pending tail is never written. The caller holds the structure lock.
 pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
+    // (`Recycle` and `ReclaimInFlight` with nothing to do publish nothing: no new manifest)
     let meta = read_meta(rel);
     let mut m = read_manifest(rel, &meta);
     let (mut published, mut moved, mut recycled) = (Vec::new(), None, Vec::new());
@@ -249,7 +252,9 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
                 }
             }
             m.segments.retain(|s| !inputs.contains(&s.chain.chain_id));
-            m.segments.insert(at.min(m.segments.len()), output);
+            if let Some(output) = output {
+                m.segments.insert(at.min(m.segments.len()), output);
+            }
             published = claims;
         }
         Delta::Recycle => {
@@ -258,6 +263,9 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
                 unsafe { pg_sys::GlobalVisCheckRemovableFullXid(std::ptr::null_mut(), pg_sys::FullTransactionId { value: r.horizon }) }
             });
             m.retired = keep;
+            if now.is_empty() {
+                return Swapped { recycled };
+            }
             m.free.extend(now.iter().flat_map(|r| r.pages.iter().copied()));
             recycled = now;
         }
@@ -269,6 +277,9 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
                     m.free.extend(c.pages.iter().copied());
                     published.push(Claim { unused: c.pages.clone(), ..c.clone() });
                 }
+            }
+            if published.is_empty() {
+                return Swapped { recycled };
             }
         }
     }
@@ -288,10 +299,17 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
     if meta.manifest.pages > 0 {
         retire(rel, &mut m, &meta.manifest, Kind::Manifest, None);
     }
-    let bytes = encode(&m);
+    // The new manifest's own pages are claimed like any chain's, free pages first, and leave
+    // its free list. Taking a page can split a run of free pages in two (8 bytes more), so the
+    // pages are counted with that much to spare each, and the bytes padded to use them all.
+    let pages = encode(&m).len().div_ceil(super::CAPACITY - 8).max(1);
+    let own = claim(rel, pages as u32);
+    for p in &own.pages {
+        m.free.remove(p);
+    }
+    let mut bytes = encode(&m);
+    bytes.resize(bytes.len().max((pages - 1) * super::CAPACITY + 1), 0);
     let id = new_chain_id(rel);
-    let pages = bytes.len().div_ceil(super::CAPACITY).max(1) as u32;
-    let own = claim_new(rel, pages);
     let mut w = ChainWriter::with_pages(rel, Kind::Manifest, id, own.pages.clone());
     w.write_all(&bytes).expect("writing pages");
     let (chain, _, _) = w.finish().expect("writing pages");

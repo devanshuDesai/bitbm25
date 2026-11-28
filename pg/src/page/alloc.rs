@@ -61,16 +61,6 @@ pub(crate) fn hold_for_pending(m: &mut super::meta::Meta, pages: &[pg_sys::Block
     record(m, &Claim { owner: PENDING_OWNER, pages: pages.to_vec(), unused: Vec::new() });
 }
 
-/// `n` new pages from extending the file, recorded as in flight (for the manifest's own chain,
-/// whose size is known before it is written, so none go unused).
-pub(crate) fn claim_new(rel: &PgRelation, n: u32) -> Claim {
-    // SAFETY: as in `claim`.
-    let owner = unsafe { pg_sys::GetCurrentTransactionId() };
-    let c = Claim { owner, pages: extend(rel, n), unused: Vec::new() };
-    update_meta(rel, |m| record(m, &c));
-    c
-}
-
 /// Adds `c` to the metapage's in-flight list, in its owner's one record: a transaction claims
 /// over and over as it writes, and a record per claim would fill the metapage within 250 MB of
 /// writes. Its pages, kept sorted, are mostly one run (the file is extended in order).
