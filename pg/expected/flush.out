@@ -1,0 +1,30 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s1_insert s2_insert s3_wake s1_count s1_state
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s1_insert: INSERT INTO f VALUES (1, 'first ' || repeat('a ', 70000)); <waiting ...>
+step s2_insert: INSERT INTO f VALUES (2, 'second ' || repeat('b ', 230000)); <waiting ...>
+step s3_wake: SELECT injection_points_wakeup('bitbm25-flush-after-claim');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s1_insert: <... completed>
+step s2_insert: <... completed>
+step s1_count: SELECT count(*) FROM f WHERE body ==> 'first OR second';
+count
+-----
+    2
+(1 row)
+
+step s1_state: SELECT bitbm25.test_pending_rows('f_idx'::regclass) AS pending, bitbm25.test_generation('f_idx'::regclass) AS generation;
+pending|generation
+-------+----------
+      0|         3
+(1 row)
+

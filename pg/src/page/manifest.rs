@@ -14,7 +14,7 @@ use pgrx::PgRelation;
 
 use super::alloc::{claim_new, runs, Claim, PENDING_OWNER};
 use super::chain::{read_chain, stamp_mismatch_error, ChainRef, ChainWriter};
-use super::meta::{read_meta, update_meta, Meta, PendingPos};
+use super::meta::{new_chain_id, read_meta, update_meta, Meta, PendingPos};
 use super::stamp::Kind;
 
 /// One segment as the manifest records it.
@@ -53,8 +53,19 @@ pub(crate) struct Manifest {
     pub(crate) free: BTreeSet<pg_sys::BlockNumber>,
 }
 
+/// What a flush took off the pending list: where the list now starts, how much it flushed, and
+/// the pages that held it (pending pages before the new head's, and long texts' own chains).
+pub(crate) struct Flushed {
+    pub(crate) head: PendingPos,
+    pub(crate) rows: u64,
+    pub(crate) bytes: u64,
+    pub(crate) pages: Vec<pg_sys::BlockNumber>,
+    pub(crate) overflow: Vec<ChainRef>,
+}
+
 pub(crate) enum Delta {
-    AddSegment { seg: SegmentEntry, pending_head: PendingPos, claims: Vec<Claim> },
+    /// A new segment: a build's, or a flush's with what it flushed.
+    AddSegment { seg: SegmentEntry, flushed: Option<Flushed>, claims: Vec<Claim> },
     ReplaceExclusions { exclusions: Vec<(u64, ChainRef, u64, u32)>, claims: Vec<Claim> },
     ReplaceSegments { inputs: Vec<u64>, output: SegmentEntry, claims: Vec<Claim> },
     Recycle,
@@ -195,16 +206,27 @@ pub(crate) struct Swapped {
 }
 
 /// Applies `d` to the current manifest and publishes it: a new manifest chain, then one metapage
-/// update (manifest pointer, generation + 1, the pending head for `AddSegment`, the delta's claims
-/// out of flight). The pending tail is never written. The caller holds the structure lock.
+/// update (manifest pointer, generation + 1, the pending head and counts for a flush, the delta's
+/// claims out of flight). The pending tail is never written. The caller holds the structure lock.
 pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
     let meta = read_meta(rel);
     let mut m = read_manifest(rel, &meta);
-    let (mut published, mut head, mut recycled) = (Vec::new(), None, Vec::new());
+    let (mut published, mut moved, mut recycled) = (Vec::new(), None, Vec::new());
     match d {
-        Delta::AddSegment { seg, pending_head, claims } => {
+        Delta::AddSegment { seg, flushed, claims } => {
             m.segments.push(seg);
-            (published, head) = (claims, Some(pending_head));
+            published = claims;
+            if let Some(f) = flushed {
+                // SAFETY: a plain read of the transaction counter.
+                let horizon = unsafe { pg_sys::ReadNextFullTransactionId() }.value;
+                if !f.pages.is_empty() {
+                    m.retired.push(Retired { pages: f.pages, horizon, cache: None });
+                }
+                for c in &f.overflow {
+                    retire(rel, &mut m, c, Kind::Overflow, None);
+                }
+                moved = Some((f.head, f.rows, f.bytes));
+            }
         }
         Delta::ReplaceExclusions { exclusions, claims } => {
             for (seg_id, chain, excluded, crc) in exclusions {
@@ -267,10 +289,7 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
         retire(rel, &mut m, &meta.manifest, Kind::Manifest, None);
     }
     let bytes = encode(&m);
-    let id = update_meta(rel, |meta| {
-        meta.next_chain_id += 1;
-        meta.next_chain_id - 1
-    });
+    let id = new_chain_id(rel);
     let pages = bytes.len().div_ceil(super::CAPACITY).max(1) as u32;
     let own = claim_new(rel, pages);
     let mut w = ChainWriter::with_pages(rel, Kind::Manifest, id, own.pages.clone());
@@ -279,8 +298,9 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
     update_meta(rel, |meta| {
         meta.manifest = chain;
         meta.generation += 1;
-        if let Some(h) = head {
-            meta.pending.head = h;
+        if let Some((head, rows, bytes)) = moved {
+            let p = &mut meta.pending;
+            (p.head, p.rows, p.bytes) = (head, p.rows - rows, p.bytes - bytes);
         }
         // the published pages (and the new manifest's own) leave the in-flight records; a record
         // left with none goes

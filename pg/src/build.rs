@@ -16,7 +16,7 @@ use crate::ids::pack;
 use crate::options::IndexOptions;
 use crate::page::chain::{ChainWriter, WriteMode};
 use crate::page::manifest::{structure_lock, swap, Delta, SegmentEntry};
-use crate::page::meta::update_meta;
+use crate::page::meta::new_chain_id;
 use crate::page::stamp::Kind;
 
 /// Segments a build cut because its builder reached `maintenance_work_mem` (for tests).
@@ -183,15 +183,12 @@ fn merge_files(state: &State, budget: usize) -> Vec<(PathBuf, Segment)> {
 
 /// Copies a segment file into a new page chain and adds it to the manifest.
 pub(crate) fn publish(index: &PgRelation, path: &PathBuf, seg: &Segment) {
-    let id = update_meta(index, |m| {
-        m.next_chain_id += 1;
-        m.next_chain_id - 1
-    });
+    let id = new_chain_id(index);
     let mut w = ChainWriter::new(index, Kind::Segment, id, WriteMode::Shared);
     let mut f = File::open(path).unwrap_or_else(|e| error!("could not open {}: {e}", path.display()));
     std::io::copy(&mut f, &mut w).unwrap_or_else(|e| error!("could not copy {}: {e}", path.display()));
     let (chain, crc, claims) = w.finish().unwrap_or_else(|e| error!("{e}"));
     let info = seg.info();
     let entry = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc };
-    swap(index, Delta::AddSegment { seg: entry, pending_head: Default::default(), claims });
+    swap(index, Delta::AddSegment { seg: entry, flushed: None, claims });
 }

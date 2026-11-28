@@ -174,6 +174,57 @@ mod tests {
         Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
     }
 
+    #[pg_test]
+    fn flush_at_threshold() {
+        Spi::run("CREATE TABLE t (id int, body text)").unwrap();
+        let docs = bitbm25::oracle::corpus(20_500, 31, 40);
+        let insert = |from: usize, to: usize| {
+            let values: Vec<String> = (from..to).map(|i| format!("({}, '{}')", i + 1, docs[i])).collect();
+            Spi::run(&format!("INSERT INTO t VALUES {}", values.join(","))).unwrap();
+        };
+        insert(0, 500);
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072)").unwrap();
+        let segments = || crate::testing::manifest_of("t_idx").segments.len();
+        let was = segments();
+        let mut at = 500;
+        while segments() == was {
+            assert!(at < docs.len(), "20,000 rows never flushed");
+            insert(at, at + 100);
+            at += 100;
+        }
+        assert_eq!(segments(), was + 1, "a flush adds one segment");
+        let p = crate::testing::meta_of("t_idx").pending;
+        assert!(p.rows < 100 && p.bytes < 131072, "the pending list shrank to the rows after the flush: {p:?}");
+        assert_eq!(crate::pending::read_pending(&crate::testing::open_named("t_idx"), &p).len() as u64, p.rows);
+        let m = crate::testing::manifest_of("t_idx");
+        assert_eq!(m.segments.iter().map(|s| s.rows).sum::<u64>() + p.rows, at as u64, "every row is in a segment or pending");
+        assert!(!m.retired.is_empty(), "the flushed pending pages are retired");
+        for q in QUERIES {
+            check(q, &[]);
+        }
+        Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
+    }
+
+    /// A flushed long text's own chain is retired with the pending pages before the new head.
+    #[pg_test]
+    fn flush_retires_overflow() {
+        Spi::run("CREATE TABLE t (id int, body text)").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072)").unwrap();
+        Spi::run("INSERT INTO t VALUES (1, 'small one')").unwrap();
+        Spi::run("INSERT INTO t VALUES (2, repeat('long ', 40000) || 'needle')").unwrap(); // 200 kB: flushes
+        let p = crate::testing::meta_of("t_idx").pending;
+        assert_eq!((p.rows, p.bytes, p.head), (0, 0, p.tail), "{p:?}");
+        let m = crate::testing::manifest_of("t_idx");
+        assert_eq!(m.segments.iter().map(|s| s.rows).collect::<Vec<_>>(), [2]);
+        let retired: usize = m.retired.iter().map(|r| r.pages.len()).sum();
+        assert!(retired >= 200_000 / 8192, "the long text's {retired} pages are retired");
+        assert!(crate::testing::meta_of("t_idx").in_flight.is_empty(), "nothing is left in flight");
+        assert_eq!((count("needle"), count("small"), count("long OR one")), (1, 1, 2));
+        Spi::run("INSERT INTO t VALUES (3, 'small two')").unwrap();
+        assert_eq!(count("small"), 2);
+        Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
+    }
+
     /// Pending pages come off the free list before the file grows.
     #[pg_test]
     fn pending_pages_reuse_free_pages() {

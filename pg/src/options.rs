@@ -42,6 +42,13 @@ const STEMMERS: [(&str, &str); 18] = [
 /// TIN options this round refuses, whatever their value.
 const REFUSED: [&str; 5] = ["score_stop_words", "position_gaps", "initial_segment_count", "target_segment_count", "max_merged_segment_size"];
 
+/// The index's `max_mutable_segment_size` alone (every insert asks; the rest needn't be decoded).
+pub(crate) fn flush_bytes(index: &PgRelation) -> u64 {
+    // SAFETY: as in `from_relation`.
+    let raw = unsafe { (*index.as_ptr()).rd_options }.cast::<Raw>();
+    if raw.is_null() { 4 << 20 } else { unsafe { (*raw).max_mutable_segment_size as u64 } }
+}
+
 /// The options as `build_reloptions` lays them out: numbers in place, strings as offsets from the
 /// struct's start (0 when unset).
 #[repr(C)]

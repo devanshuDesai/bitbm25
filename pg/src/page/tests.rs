@@ -94,15 +94,12 @@ mod tests {
     // ---- Task 14: manifest, claims, free list ----
 
     use crate::page::alloc::{claim, Claim};
-    use crate::page::manifest::{read_manifest, structure_lock, swap, Delta, SegmentEntry};
+    use crate::page::manifest::{read_manifest, structure_lock, swap, Delta, Flushed, SegmentEntry};
     use crate::page::meta::PendingPos;
 
     /// A segment entry for a chain of `bytes` bytes written now, and the writer's claims.
     fn written(idx: &PgRelation, bytes_len: usize, rows: u64) -> (SegmentEntry, Vec<Claim>) {
-        let id = crate::page::meta::update_meta(idx, |m| {
-            m.next_chain_id += 1;
-            m.next_chain_id - 1
-        });
+        let id = crate::page::meta::new_chain_id(idx);
         let mut w = ChainWriter::new(idx, Kind::Segment, id, WriteMode::Shared);
         w.write_all(&bytes(bytes_len)).unwrap();
         let (chain, crc, claims) = w.finish().unwrap();
@@ -125,11 +122,11 @@ mod tests {
         let idx = index();
         let _lock = structure_lock(&idx, true).unwrap();
         let (a, ca) = written(&idx, 10_000, 5);
-        swap(&idx, Delta::AddSegment { seg: a.clone(), pending_head: PendingPos::default(), claims: ca });
+        swap(&idx, Delta::AddSegment { seg: a.clone(), flushed: None, claims: ca });
         // a merge of A is prepared (its output written) while B is added
         let (merged, cm) = written(&idx, 9_000, 4);
         let (b, cb) = written(&idx, 3_000, 2);
-        swap(&idx, Delta::AddSegment { seg: b.clone(), pending_head: PendingPos::default(), claims: cb });
+        swap(&idx, Delta::AddSegment { seg: b.clone(), flushed: None, claims: cb });
         swap(&idx, Delta::ReplaceSegments { inputs: vec![a.chain.chain_id], output: merged.clone(), claims: cm });
         let ids: Vec<u64> = read_manifest(&idx, &read_meta(&idx)).segments.iter().map(|s| s.chain.chain_id).collect();
         assert_eq!(ids, vec![merged.chain.chain_id, b.chain.chain_id], "the merge replaced A where it stood, and B stayed");
@@ -143,12 +140,13 @@ mod tests {
         let idx = index();
         let _lock = structure_lock(&idx, true).unwrap();
         let tail = PendingPos { block: 77, ordinal: 9, offset: 5 };
-        crate::page::meta::update_meta(&idx, |m| m.pending.tail = tail);
+        crate::page::meta::update_meta(&idx, |m| (m.pending.tail, m.pending.rows, m.pending.bytes) = (tail, 10, 100));
         let (a, ca) = written(&idx, 100, 1);
         let head = PendingPos { block: 70, ordinal: 2, offset: 1 };
-        swap(&idx, Delta::AddSegment { seg: a, pending_head: head, claims: ca });
+        let flushed = Flushed { head, rows: 3, bytes: 30, pages: vec![], overflow: vec![] };
+        swap(&idx, Delta::AddSegment { seg: a, flushed: Some(flushed), claims: ca });
         let m = read_meta(&idx);
-        assert_eq!((m.pending.head, m.pending.tail), (head, tail));
+        assert_eq!((m.pending.head, m.pending.tail, m.pending.rows, m.pending.bytes), (head, tail, 7, 70));
     }
 
     #[pg_test]
@@ -157,7 +155,7 @@ mod tests {
         let _lock = structure_lock(&idx, true).unwrap();
         let (a, ca) = written(&idx, 100, 1); // one page used of 64 claimed
         let claimed: usize = ca.iter().map(|c| c.pages.len()).sum();
-        swap(&idx, Delta::AddSegment { seg: a, pending_head: PendingPos::default(), claims: ca });
+        swap(&idx, Delta::AddSegment { seg: a, flushed: None, claims: ca });
         let m = read_manifest(&idx, &read_meta(&idx));
         assert_eq!(m.free.len(), claimed - 1, "all but the segment's page are free (the manifest claims its own)");
         let again = claim(&idx, 5);
@@ -190,7 +188,7 @@ mod tests {
         assert_eq!(read_meta(&idx).in_flight.len(), 1, "one transaction's claims are one record");
         let (a, mut ca) = written(&idx, 100, 1);
         ca.extend(claims.into_iter().map(|c| crate::page::alloc::Claim { unused: c.pages.clone(), ..c }));
-        swap(&idx, Delta::AddSegment { seg: a, pending_head: PendingPos::default(), claims: ca });
+        swap(&idx, Delta::AddSegment { seg: a, flushed: None, claims: ca });
         assert!(read_meta(&idx).in_flight.is_empty(), "publishing removes the published pages");
     }
 }

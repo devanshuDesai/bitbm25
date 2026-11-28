@@ -215,6 +215,14 @@ pub(crate) fn update_meta<T>(rel: &PgRelation, f: impl FnOnce(&mut Meta) -> T) -
     }
 }
 
+/// A chain id no chain of this index has had.
+pub(crate) fn new_chain_id(rel: &PgRelation) -> u64 {
+    update_meta(rel, |m| {
+        m.next_chain_id += 1;
+        m.next_chain_id - 1
+    })
+}
+
 /// A fresh metapage's content for an index built with these settings: a new random incarnation.
 pub(crate) fn fresh(analyzer_text: String, k1: f64, b: f64, tuning: String) -> Meta {
     let mut incarnation = [0u8; 8];

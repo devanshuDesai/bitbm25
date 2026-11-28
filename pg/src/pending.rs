@@ -17,7 +17,8 @@ use pgrx::PgRelation;
 use crate::ids::pack;
 use crate::page::alloc::{claim, extend, free_now, hold_for_pending, Claim};
 use crate::page::chain::{read_chain, stamp_mismatch_error, ChainRef, ChainWriter, ReadError};
-use crate::page::meta::{self, update_meta, PendingPos, PendingRef};
+use crate::page::manifest::{structure_lock, swap, Delta, Flushed, SegmentEntry, StructureGuard};
+use crate::page::meta::{self, new_chain_id, read_meta, PendingPos, PendingRef};
 use crate::page::stamp::{self, Kind, Stamp};
 use crate::page::{format_page, page_data, Buf, CAPACITY, DATA_START};
 
@@ -33,7 +34,8 @@ const OVERFLOW_REF: usize = 20;
 const INLINE_MAX: usize = CAPACITY - HEAD - 4;
 
 /// Appends the row at `tid` with this text (detoasted, so a flush never needs the heap tuple).
-pub(crate) fn append(index: &PgRelation, tid: pg_sys::ItemPointerData, text: &str) {
+/// Returns the list as the append left it.
+pub(crate) fn append(index: &PgRelation, tid: pg_sys::ItemPointerData, text: &str) -> PendingRef {
     let mut entry = Vec::with_capacity(HEAD + text.len().min(INLINE_MAX) + 4);
     entry.extend_from_slice(&pack(tid).to_le_bytes());
     let mut overflow = None;
@@ -51,26 +53,30 @@ pub(crate) fn append(index: &PgRelation, tid: pg_sys::ItemPointerData, text: &st
         crate::inject::injection_point(c"bitbm25-overflow-after-write");
     }
     entry.extend_from_slice(&crc32fast::hash(&entry).to_le_bytes());
-    link(index, &entry, text.len() as u64, overflow);
+    link(index, &entry, text.len() as u64, overflow)
 }
 
 /// `text` as a new chain on exactly the pages it needs, claimed under this transaction.
 fn write_overflow(index: &PgRelation, text: &[u8]) -> (ChainRef, u32, Claim) {
-    let id = update_meta(index, |m| {
-        m.next_chain_id += 1;
-        m.next_chain_id - 1
-    });
-    let claimed = claim(index, text.len().div_ceil(CAPACITY) as u32);
-    let mut w = ChainWriter::with_pages(index, Kind::Overflow, id, claimed.pages.clone());
-    w.write_all(text).expect("writing pages");
+    write_chain(index, Kind::Overflow, text, || ())
+}
+
+/// `bytes` as a new chain of `kind` on exactly the pages they need, claimed under this
+/// transaction; `claimed` runs once the claim is recorded, before any page is written.
+fn write_chain(index: &PgRelation, kind: Kind, bytes: &[u8], claimed: impl FnOnce()) -> (ChainRef, u32, Claim) {
+    let id = new_chain_id(index);
+    let c = claim(index, bytes.len().div_ceil(CAPACITY).max(1) as u32);
+    claimed();
+    let mut w = ChainWriter::with_pages(index, kind, id, c.pages.clone());
+    w.write_all(bytes).expect("writing pages");
     let (chain, crc, _) = w.finish().expect("writing pages");
-    (chain, crc, claimed)
+    (chain, crc, c)
 }
 
 /// Links `entry` in at the tail: on the tail page if it fits there, else on a new page that
 /// becomes the tail (a free page, or a new block). One WAL record for the metapage, the tail page
 /// and the new one; an overflow chain's pages pass from their writer's claim to the list with it.
-fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Claim>) {
+fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Claim>) -> PendingRef {
     let rel = index.as_ptr();
     let meta_buf = Buf::read(rel, 0, pg_sys::BUFFER_LOCK_EXCLUSIVE);
     // SAFETY: the metapage and the list's tail, locked exclusively in that order (every appender's
@@ -108,7 +114,7 @@ fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Clai
                 }
             }
         }
-        let new_tail = p.tail;
+        let (after, new_tail) = (*p, p.tail);
         let bytes = meta::bytes_of(&m);
         let new_buf = new.map(|block| Buf::zeroed(rel, block, std::ptr::null_mut()));
 
@@ -132,6 +138,7 @@ fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Clai
             }
         }
         pg_sys::GenericXLogFinish(state);
+        after
     }
 }
 
@@ -140,10 +147,67 @@ fn corrupt(index: &PgRelation, detail: String) -> ! {
     unreachable!()
 }
 
+/// TIN's row threshold for a flush; the byte threshold is the index's `max_mutable_segment_size`.
+const FLUSH_ROWS: u64 = 16_384;
+
+/// Flushes the list if `pending` (what an append just left) is over a threshold and the structure
+/// lock is free. Over four times a threshold the inserter waits for the lock instead: backpressure.
+/// The caller holds no buffer lock (lock order: the structure lock, then buffers).
+pub(crate) fn maybe_flush(index: &PgRelation, pending: &PendingRef) {
+    let bytes = crate::options::flush_bytes(index);
+    let over = |p: &PendingRef, times: u64| p.bytes > bytes * times || p.rows > FLUSH_ROWS * times;
+    if !over(pending, 1) {
+        return;
+    }
+    let Some(guard) = structure_lock(index, over(pending, 4)) else { return };
+    // whoever held the lock may have flushed already
+    if over(&read_meta(index).pending, 1) {
+        flush_all(index, &guard);
+    }
+}
+
+/// Flushes every entry up to the tail as it is now: a segment built from them and written to its
+/// own chain, then one manifest swap that adds it and moves the list's head past them (spec
+/// "Flushing"). Entries appended meanwhile stay pending. The caller holds the structure lock.
+pub(crate) fn flush_all(index: &PgRelation, _guard: &StructureGuard) {
+    fn raise<T>(e: std::io::Error) -> T {
+        crate::errors::raise(e, crate::errors::Context::Other)
+    }
+    let p = read_meta(index).pending;
+    if p.head == p.tail {
+        return;
+    }
+    let s = scan(index, &p);
+    let options = crate::build::options_for(&crate::options::from_relation(index));
+    let mut b = bitbm25::Builder::new(options).unwrap_or_else(raise).interrupt(crate::errors::engine_interrupt);
+    for (id, text) in &s.rows {
+        b.add(*id, text).unwrap_or_else(raise);
+    }
+    let mut bytes = Vec::new();
+    let info = b.write_to(&mut bytes).unwrap_or_else(raise);
+    let (chain, crc, claimed) = write_chain(index, Kind::Segment, &bytes, || crate::inject::injection_point(c"bitbm25-flush-after-claim"));
+    crate::inject::injection_point(c"bitbm25-flush-after-write");
+    let seg = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc };
+    let flushed = Flushed { head: p.tail, rows: s.rows.len() as u64, bytes: s.rows.iter().map(|r| r.1.len() as u64).sum(), pages: s.pages, overflow: s.overflow };
+    swap(index, Delta::AddSegment { seg, flushed: Some(flushed), claims: vec![claimed] });
+}
+
 /// The entries between `r`'s head and tail, in list order, with every page's stamp and every
 /// entry's CRC checked. Entries appended after `r` was read are not looked at.
 pub(crate) fn read_pending(index: &PgRelation, r: &PendingRef) -> Vec<(u64, String)> {
-    let mut rows = Vec::with_capacity(r.rows as usize);
+    scan(index, r).rows
+}
+
+/// A stretch of the list: its entries, and the pages only it uses (the pending pages before its
+/// tail's, and each long text's chain), which a flush of it retires.
+struct Scanned {
+    rows: Vec<(u64, String)>,
+    pages: Vec<pg_sys::BlockNumber>,
+    overflow: Vec<ChainRef>,
+}
+
+fn scan(index: &PgRelation, r: &PendingRef) -> Scanned {
+    let (mut rows, mut pages, mut overflow) = (Vec::with_capacity(r.rows as usize), Vec::new(), Vec::new());
     let mut at = r.head;
     while at != r.tail {
         pgrx::check_for_interrupts();
@@ -187,6 +251,7 @@ pub(crate) fn read_pending(index: &PgRelation, r: &PendingRef) -> Vec<(u64, Stri
                 if crc32fast::hash(text.as_ref()) != u32::from_le_bytes(body[16..].try_into().unwrap()) {
                     bad("a long text's bytes differ from what was written (CRC)");
                 }
+                overflow.push(chain);
                 std::str::from_utf8(text.as_ref()).map(str::to_owned)
             } else {
                 std::str::from_utf8(body).map(str::to_owned)
@@ -197,7 +262,8 @@ pub(crate) fn read_pending(index: &PgRelation, r: &PendingRef) -> Vec<(u64, Stri
         if at.block == r.tail.block {
             break;
         }
+        pages.push(at.block);
         at = PendingPos { block: next, ordinal: at.ordinal.wrapping_add(1), offset: 0 };
     }
-    rows
+    Scanned { rows, pages, overflow }
 }

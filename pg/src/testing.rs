@@ -87,6 +87,13 @@ mod bitbm25 {
         crate::page::meta::read_meta(&rel).generation as i64
     }
 
+    /// Rows in the index's pending list.
+    #[pg_extern]
+    fn test_pending_rows(index: pg_sys::Oid) -> i64 {
+        let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+        crate::page::meta::read_meta(&rel).pending.rows as i64
+    }
+
     /// Adds one to the index's metapage generation (Generic WAL).
     #[pg_extern]
     fn test_bump_generation(index: pg_sys::Oid) {
@@ -101,16 +108,13 @@ mod bitbm25 {
     /// A segment chain of `bytes` bytes written and published, and the entry for it.
     fn publish(rel: &pgrx::PgRelation, bytes: usize, replace: Option<u64>) -> crate::page::manifest::SegmentEntry {
         use std::io::Write;
-        let id = crate::page::meta::update_meta(rel, |m| {
-            m.next_chain_id += 1;
-            m.next_chain_id - 1
-        });
+        let id = crate::page::meta::new_chain_id(rel);
         let mut w = crate::page::chain::ChainWriter::new(rel, crate::page::stamp::Kind::Segment, id, crate::page::chain::WriteMode::Shared);
         w.write_all(&vec![7u8; bytes]).unwrap();
         let (chain, crc, claims) = w.finish().unwrap();
         let seg = crate::page::manifest::SegmentEntry { chain, rows: 1, format_version: 6, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc };
         let d = match replace {
-            None => crate::page::manifest::Delta::AddSegment { seg: seg.clone(), pending_head: Default::default(), claims },
+            None => crate::page::manifest::Delta::AddSegment { seg: seg.clone(), flushed: None, claims },
             Some(old) => crate::page::manifest::Delta::ReplaceSegments { inputs: vec![old], output: seg.clone(), claims },
         };
         crate::page::manifest::swap(rel, d);

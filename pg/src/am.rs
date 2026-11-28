@@ -119,10 +119,12 @@ unsafe extern "C-unwind" fn aminsert(
         let stored = (*values).cast_mut_ptr::<pg_sys::varlena>();
         let plain = pg_sys::pg_detoast_datum_packed(stored);
         let text = <&str as FromDatum>::from_polymorphic_datum(pg_sys::Datum::from(plain), false, pg_sys::TEXTOID).unwrap_or("");
-        crate::pending::append(&PgRelation::from_pg(index), *tid, text);
+        let index = PgRelation::from_pg(index);
+        let pending = crate::pending::append(&index, *tid, text);
         if plain != stored {
             pg_sys::pfree(plain.cast());
         }
+        crate::pending::maybe_flush(&index, &pending);
     }
     false
 }
