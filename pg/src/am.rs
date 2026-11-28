@@ -74,6 +74,11 @@ fn fresh_meta(index: &PgRelation) -> crate::page::meta::Meta {
 unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relation, info: *mut pg_sys::IndexInfo) -> *mut pg_sys::IndexBuildResult {
     // SAFETY: the index being built, open for us; the result is palloc0'd for the caller.
     unsafe {
+        // The scan, the count and VACUUM read the table's pages and visibility map as the heap's
+        // (amcheck's rule, and its check): every build goes through here, a table rewrite's too.
+        if (*(*heap).rd_rel).relam != pg_sys::HEAP_TABLE_AM_OID {
+            ereport!(ERROR, PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "bitbm25 indexes are only supported on tables that use the heap access method");
+        }
         let index = PgRelation::from_pg(index);
         crate::page::meta::init_meta(&index, &fresh_meta(&index));
         let (heap_tuples, rows) = crate::build::build(heap, &index, info);

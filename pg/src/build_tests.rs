@@ -137,6 +137,15 @@ mod tests {
         Spi::run("SELECT bitbm25.verify('t_idx'::regclass)").unwrap();
     }
 
+    /// The scan, the count and VACUUM read the table as heap pages (as amcheck does): a table of
+    /// another access method, even one that is the heap's code under another name, is refused.
+    #[pg_test(error = "bitbm25 indexes are only supported on tables that use the heap access method")]
+    fn refuses_other_table_access_methods() {
+        Spi::run("CREATE ACCESS METHOD heap_too TYPE TABLE HANDLER heap_tableam_handler").unwrap();
+        Spi::run("CREATE TABLE t (id int, body text) USING heap_too").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
+    }
+
     #[pg_test]
     fn unlogged_index_init_fork() {
         Spi::run("CREATE UNLOGGED TABLE t (body text); CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
