@@ -9,16 +9,14 @@
 //! Pending pages are one endless chain: chain id 0 (the metapage hands out ids from 1), ordinals
 //! counting up from the index's build.
 
-use std::io::Write;
-
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
 use crate::ids::pack;
-use crate::page::alloc::{claim, extend, free_now, hold_for_pending, Claim};
-use crate::page::chain::{read_chain, stamp_mismatch_error, ChainRef, ChainWriter, ReadError};
+use crate::page::alloc::{extend, free_now, hold_for_pending, Claim};
+use crate::page::chain::{read_chain, stamp_mismatch_error, write_exact, ChainRef, ReadError};
 use crate::page::manifest::{structure_lock, swap, Delta, Flushed, SegmentEntry, StructureGuard};
-use crate::page::meta::{self, new_chain_id, read_meta, PendingPos, PendingRef};
+use crate::page::meta::{self, read_meta, PendingPos, PendingRef};
 use crate::page::stamp::{self, Kind, Stamp};
 use crate::page::{format_page, page_data, Buf, CAPACITY, DATA_START};
 
@@ -58,20 +56,9 @@ pub(crate) fn append(index: &PgRelation, tid: pg_sys::ItemPointerData, text: &st
 
 /// `text` as a new chain on exactly the pages it needs, claimed under this transaction.
 fn write_overflow(index: &PgRelation, text: &[u8]) -> (ChainRef, u32, Claim) {
-    write_chain(index, Kind::Overflow, text, || ())
+    write_exact(index, Kind::Overflow, text, || ())
 }
 
-/// `bytes` as a new chain of `kind` on exactly the pages they need, claimed under this
-/// transaction; `claimed` runs once the claim is recorded, before any page is written.
-fn write_chain(index: &PgRelation, kind: Kind, bytes: &[u8], claimed: impl FnOnce()) -> (ChainRef, u32, Claim) {
-    let id = new_chain_id(index);
-    let c = claim(index, bytes.len().div_ceil(CAPACITY).max(1) as u32);
-    claimed();
-    let mut w = ChainWriter::with_pages(index, kind, id, c.pages.clone());
-    w.write_all(bytes).expect("writing pages");
-    let (chain, crc, _) = w.finish().expect("writing pages");
-    (chain, crc, c)
-}
 
 /// Links `entry` in at the tail: on the tail page if it fits there, else on a new page that
 /// becomes the tail (a free page, or a new block). One WAL record for the metapage, the tail page
@@ -185,7 +172,7 @@ pub(crate) fn flush_all(index: &PgRelation, _guard: &StructureGuard) {
     }
     let mut bytes = Vec::new();
     let info = b.write_to(&mut bytes).unwrap_or_else(raise);
-    let (chain, crc, claimed) = write_chain(index, Kind::Segment, &bytes, || crate::inject::injection_point(c"bitbm25-flush-after-claim"));
+    let (chain, crc, claimed) = write_exact(index, Kind::Segment, &bytes, || crate::inject::injection_point(c"bitbm25-flush-after-claim"));
     crate::inject::injection_point(c"bitbm25-flush-after-write");
     let seg = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc };
     let flushed = Flushed { head: p.tail, rows: s.rows.len() as u64, bytes: s.rows.iter().map(|r| r.1.len() as u64).sum(), pages: s.pages, overflow: s.overflow };

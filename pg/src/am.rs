@@ -131,12 +131,13 @@ unsafe extern "C-unwind" fn aminsert(
 
 #[pg_guard]
 unsafe extern "C-unwind" fn ambulkdelete(
-    _info: *mut pg_sys::IndexVacuumInfo,
+    info: *mut pg_sys::IndexVacuumInfo,
     stats: *mut pg_sys::IndexBulkDeleteResult,
-    _callback: pg_sys::IndexBulkDeleteCallback,
-    _state: *mut std::ffi::c_void,
+    callback: pg_sys::IndexBulkDeleteCallback,
+    state: *mut std::ffi::c_void,
 ) -> *mut pg_sys::IndexBulkDeleteResult {
-    stats
+    // SAFETY: Postgres's arguments, passed on.
+    unsafe { crate::vacuum::bulk_delete(info, stats, callback, state) }
 }
 
 #[pg_guard]

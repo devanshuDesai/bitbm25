@@ -1,0 +1,115 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s1_delete s1_vacuum s2_insert_v s3_wake s2_count_v
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s1_delete: DELETE FROM v WHERE id <= 10;
+step s1_vacuum: VACUUM v; <waiting ...>
+step s2_insert_v: INSERT INTO v (id, body) VALUES (100, 'apple during vacuum');
+step s3_wake: SELECT injection_points_wakeup('bitbm25-bulkdelete-after-flush');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s1_vacuum: <... completed>
+step s2_count_v: SELECT count(*), count(DISTINCT id), bool_or(id = 100) AS new_row, bool_or(id <= 10) AS dead_row FROM (SELECT id FROM v WHERE body ==> 'apple' OFFSET 0) x;
+count|count|new_row|dead_row
+-----+-----+-------+--------
+   31|   31|t      |f       
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: s1_cic s2_insert_c s3_wake s2_count_c s2_verify_c
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s1_cic: CREATE INDEX CONCURRENTLY c_idx ON c USING bitbm25 (body) WITH (tokenizer = 'whitespace'); <waiting ...>
+step s2_insert_c: INSERT INTO c VALUES (100, 'apple during validation');
+step s3_wake: SELECT injection_points_wakeup('bitbm25-bulkdelete-after-flush');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s1_cic: <... completed>
+step s2_count_c: SELECT count(*), count(DISTINCT id), bool_or(id = 100) AS new_row FROM (SELECT id FROM c WHERE body ==> 'apple' OFFSET 0) x;
+count|count|new_row
+-----+-----+-------
+   41|   41|t      
+(1 row)
+
+step s2_verify_c: SELECT bitbm25.verify('c_idx'::regclass);
+verify
+------
+      
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: s2_delete s3_begin s3_fetch5 s2_vacuum s2_reuse s2_reused s3_fetch_rest s3_commit
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s2_delete: INSERT INTO dead SELECT ctid FROM v WHERE id > 20; DELETE FROM v WHERE id > 20;
+step s3_begin: BEGIN; DECLARE cur CURSOR FOR SELECT id, body FROM v WHERE body ==> 'apple';
+step s3_fetch5: FETCH 5 FROM cur;
+id|body   
+--+-------
+ 1|apple 1
+ 2|apple 2
+ 3|apple 3
+ 4|apple 4
+ 5|apple 5
+(5 rows)
+
+step s2_vacuum: VACUUM v;
+step s2_reuse: INSERT INTO v (id, body) SELECT g, 'pear ' || g FROM generate_series(201, 220) g;
+step s2_reused: SELECT count(*) AS reused FROM v JOIN dead ON v.ctid = dead.tid WHERE body LIKE 'pear%';
+reused
+------
+    20
+(1 row)
+
+step s3_fetch_rest: FETCH ALL FROM cur;
+id|body    
+--+--------
+ 6|apple 6 
+ 7|apple 7 
+ 8|apple 8 
+ 9|apple 9 
+10|apple 10
+11|apple 11
+12|apple 12
+13|apple 13
+14|apple 14
+15|apple 15
+16|apple 16
+17|apple 17
+18|apple 18
+19|apple 19
+20|apple 20
+(15 rows)
+
+step s3_commit: COMMIT;
+injection_points_detach
+-----------------------
+                       
+(1 row)
+

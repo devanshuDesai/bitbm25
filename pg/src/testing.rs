@@ -94,6 +94,13 @@ mod bitbm25 {
         crate::page::meta::read_meta(&rel).pending.rows as i64
     }
 
+    /// Rows the index's exclusions leave out.
+    #[pg_extern]
+    fn test_excluded(index: pg_sys::Oid) -> i64 {
+        let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+        crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel)).segments.iter().map(|s| s.excluded as i64).sum()
+    }
+
     /// Adds one to the index's metapage generation (Generic WAL).
     #[pg_extern]
     fn test_bump_generation(index: pg_sys::Oid) {
