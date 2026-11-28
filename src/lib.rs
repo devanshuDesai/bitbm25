@@ -210,12 +210,12 @@ const NEVER: &dyn Fn() -> bool = &|| false;
 /// Exact BM25 top-k over `segs`, the crate's own entry point (`Search::top_k` for hosts).
 #[cfg(any(test, feature = "lab"))]
 pub(crate) fn top_k(segs: &[SegView], q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
-    search(segs, &*expand(segs, q)?, k, true, NEVER)
+    search(segs, &*expand(segs, q)?, k, true, None, NEVER)
 }
 
 /// `top_k` scoring every match instead of stopping early: the same answer, slowly. For checking.
 pub(crate) fn top_k_exhaustive(segs: &[SegView], q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
-    search(segs, &*expand(segs, q)?, k, false, NEVER)
+    search(segs, &*expand(segs, q)?, k, false, None, NEVER)
 }
 
 /// Exact number of matching rows.
@@ -225,7 +225,7 @@ pub(crate) fn count(segs: &[SegView], q: &Query) -> io::Result<u64> {
 }
 
 fn count_with(segs: &[SegView], q: &Query, stop: &dyn Fn() -> bool) -> io::Result<u64> {
-    let Some((plan, st, sps)) = prepare(segs, q)? else { return Ok(0) };
+    let Some((plan, st, sps)) = prepare(segs, q, None)? else { return Ok(0) };
     let mut n = 0;
     for (&(idx, del), sp) in segs.iter().zip(&sps).filter(|(_, sp)| sp.live) {
         match (&plan.shape, &sp.terms[..]) {
@@ -244,7 +244,7 @@ pub(crate) fn for_each_match(segs: &[SegView], q: &Query, mut f: impl FnMut(u64)
 
 /// Runs `sink` over every live segment's matches of `q` (already expanded).
 fn visit(segs: &[SegView], q: &Query, sink: &mut Sink, stop: &dyn Fn() -> bool) -> io::Result<()> {
-    let Some((plan, st, sps)) = prepare(segs, q)? else { return Ok(()) };
+    let Some((plan, st, sps)) = prepare(segs, q, None)? else { return Ok(()) };
     for (&(idx, del), sp) in segs.iter().zip(&sps).filter(|(_, sp)| sp.live) {
         if stop() {
             break;
@@ -283,6 +283,7 @@ pub struct Search {
     parts: Arc<[Part]>,
     q: Arc<Query>, // its patterns expanded against the parts' terms, once
     stop: Option<Interrupt>,
+    ext: Option<Arc<CollectionStats>>, // statistics from outside (`with_stats`)
 }
 
 impl Search {
@@ -300,13 +301,37 @@ impl Search {
             validate(&views, &q)?;
             q
         };
-        Ok(Search { parts: parts.into(), q: Arc::new(q), stop: None })
+        Ok(Search { parts: parts.into(), q: Arc::new(q), stop: None, ext: None })
     }
 
     /// Calls `f` between bounded pieces of work in every call on this search and its cursor, which
     /// then fail with `Interrupted` (returning nothing partial) as soon as it returns true.
     pub fn interrupt(mut self, f: impl Fn() -> bool + Send + Sync + 'static) -> Search {
         self.stop = Some(Arc::new(f));
+        self
+    }
+
+    /// This search's statistics (see `CollectionStats`): its parts' rows and total length, and the
+    /// df of each term its query scores with, patterns expanded. Excluded rows count, as in every
+    /// search.
+    pub fn stats(&self) -> io::Result<CollectionStats> {
+        let segs = views(&self.parts);
+        let mut st = CollectionStats {
+            rows: segs.iter().map(|(s, _)| s.rows() as u64).sum(),
+            total_len: segs.iter().map(|(s, _)| s.stats.total_len).sum(),
+            ..Default::default()
+        };
+        for t in self.q.positive_terms() {
+            let df = segs.iter().map(|(s, _)| s.lookup(t.as_bytes()).map_or(0, |m| m.df as u64)).sum();
+            st.df.insert(t.to_string(), df);
+        }
+        Ok(st)
+    }
+
+    /// Scores with `st` instead of the parts' own statistics: `st` must cover the parts and hold
+    /// every term `stats` reports for them (a search fails otherwise).
+    pub fn with_stats(mut self, st: CollectionStats) -> Search {
+        self.ext = Some(Arc::new(st));
         self
     }
 
@@ -325,7 +350,7 @@ impl Search {
     pub fn top_k(&self, k: usize) -> io::Result<Vec<(u64, f32)>> {
         let latch = self.latch();
         latch.check()?;
-        let hits = search(&views(&self.parts), &self.q, k, true, &|| latch.stopped())?;
+        let hits = search(&views(&self.parts), &self.q, k, true, self.ext.as_deref(), &|| latch.stopped())?;
         latch.after().map(|_| hits)
     }
 
@@ -453,7 +478,68 @@ impl Search {
 
     #[cfg(any(feature = "oracle", feature = "python"))]
     pub(crate) fn exhaustive(&self, k: usize) -> io::Result<Vec<(u64, f32)>> {
-        search(&views(&self.parts), &self.q, k, false, NEVER)
+        search(&views(&self.parts), &self.q, k, false, self.ext.as_deref(), NEVER)
+    }
+}
+
+/// Collection statistics for one query: rows, their total length, and the document frequency of
+/// each term the query scores with (its patterns expanded). Each part of a collection reports its
+/// own with `Search::stats`; added up they are the whole collection's, and `Search::with_stats`
+/// scores any part with them exactly as one index of the whole would. So a distributed search runs
+/// in two phases: gather and add every part's statistics, then search each part with the sum and
+/// keep the best k of the parts' results. Ties break on the lower id, so ids must be unique across
+/// the parts.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CollectionStats {
+    pub rows: u64,
+    pub total_len: u64,
+    pub df: std::collections::BTreeMap<String, u64>,
+}
+
+impl CollectionStats {
+    pub fn add(&mut self, o: &CollectionStats) {
+        self.rows += o.rows;
+        self.total_len += o.total_len;
+        for (t, &d) in &o.df {
+            *self.df.entry(t.clone()).or_default() += d;
+        }
+    }
+
+    /// Little-endian: rows, total_len, term count (u64 each), then per term its length (u64), its
+    /// bytes and its df (u64). For hosts that pass statistics between processes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::new();
+        for v in [self.rows, self.total_len, self.df.len() as u64] {
+            b.extend(v.to_le_bytes());
+        }
+        for (t, d) in &self.df {
+            b.extend((t.len() as u64).to_le_bytes());
+            b.extend(t.as_bytes());
+            b.extend(d.to_le_bytes());
+        }
+        b
+    }
+
+    pub fn from_bytes(mut b: &[u8]) -> io::Result<CollectionStats> {
+        let bad = || bad_input("malformed collection statistics");
+        let u64 = |b: &mut &[u8]| -> io::Result<u64> {
+            let (v, rest) = b.split_first_chunk::<8>().ok_or_else(bad)?;
+            *b = rest;
+            Ok(u64::from_le_bytes(*v))
+        };
+        let (rows, total_len, n) = (u64(&mut b)?, u64(&mut b)?, u64(&mut b)?);
+        let mut df = std::collections::BTreeMap::new();
+        for _ in 0..n {
+            let len = u64(&mut b)? as usize;
+            let t = b.get(..len).ok_or_else(bad)?;
+            let t = String::from_utf8(t.to_vec()).map_err(|_| bad())?;
+            b = &b[len..];
+            df.insert(t, u64(&mut b)?);
+        }
+        if !b.is_empty() {
+            return Err(bad());
+        }
+        Ok(CollectionStats { rows, total_len, df })
     }
 }
 
@@ -600,8 +686,8 @@ pub(crate) fn expand<'q>(segs: &[SegView], q: &'q Query) -> io::Result<Cow<'q, Q
     }
 }
 
-fn search(segs: &[SegView], q: &Query, k: usize, prune: bool, stop: &dyn Fn() -> bool) -> io::Result<Vec<(u64, f32)>> {
-    let Some((plan, st, sps)) = prepare(segs, q)? else { return Ok(vec![]) };
+fn search(segs: &[SegView], q: &Query, k: usize, prune: bool, ext: Option<&CollectionStats>, stop: &dyn Fn() -> bool) -> io::Result<Vec<(u64, f32)>> {
+    let Some((plan, st, sps)) = prepare(segs, q, ext)? else { return Ok(vec![]) };
     if k == 0 {
         return Ok(vec![]);
     }
@@ -765,7 +851,7 @@ fn validate<'q>(segs: &[SegView], q: &'q Query) -> io::Result<Option<Plan<'q>>> 
 
 /// Checks the query and segments and resolves the query in each segment, with the statistics over
 /// all of them. None when nothing can match.
-fn prepare<'q, 'a>(segs: &'a [SegView<'a>], q: &'q Query) -> io::Result<Option<(Plan<'q>, Stats, Vec<SegPlan<'a>>)>> {
+fn prepare<'q, 'a>(segs: &'a [SegView<'a>], q: &'q Query, ext: Option<&CollectionStats>) -> io::Result<Option<(Plan<'q>, Stats, Vec<SegPlan<'a>>)>> {
     let Some(plan) = validate(segs, q)? else { return Ok(None) };
     let first = segs[0].0;
     let metas: Vec<Vec<Option<seg::Meta>>> = segs.iter().map(|(s, _)| plan.terms.iter().map(|t| s.lookup(t.as_bytes())).collect()).collect();
@@ -776,8 +862,17 @@ fn prepare<'q, 'a>(segs: &'a [SegView<'a>], q: &'q Query) -> io::Result<Option<(
     }
     // ponytail: left-out rows count toward n, df and avgdl until a merge drops them, as in Lucene;
     // exact live statistics would need each left-out row's terms.
-    let rows = segs.iter().map(|(s, _)| s.rows()).sum();
-    let all = Stats::new(rows, segs.iter().map(|(s, _)| s.stats.total_len).sum(), first.params());
+    let (all, df) = match ext {
+        None => {
+            let rows = segs.iter().map(|(s, _)| s.rows()).sum();
+            (Stats::new(rows, segs.iter().map(|(s, _)| s.stats.total_len).sum(), first.params()), df)
+        }
+        Some(ext) => {
+            let df = (0..plan.n_pos).map(|j| ext.df.get(plan.terms[j]).map(|&d| d as usize)).collect::<Option<Vec<usize>>>();
+            let df = df.ok_or_else(|| bad_input("the collection statistics lack a term of the query"))?;
+            (Stats::new(ext.rows as usize, ext.total_len, first.params()), df)
+        }
+    };
     let sps = segs
         .iter()
         .zip(&metas)
