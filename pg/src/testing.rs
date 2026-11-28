@@ -168,6 +168,12 @@ mod bitbm25 {
         ))
     }
 
+    /// The oracle's corpus (terms t0 to t299), a row a text: test data both for us and for Lead.
+    #[pg_extern]
+    fn test_corpus(n: i32, seed: i64, max_len: i32) -> SetOfIterator<'static, String> {
+        SetOfIterator::new(::bitbm25::oracle::corpus(n as usize, seed as u64, max_len as u64))
+    }
+
     /// How many segments the index has.
     #[pg_extern]
     fn test_segments(index: pg_sys::Oid) -> i64 {

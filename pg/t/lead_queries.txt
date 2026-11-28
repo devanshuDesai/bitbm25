@@ -1,0 +1,62 @@
+# TIN queries run against Lead and against pg_bitbm25 (t/030_lead_compat.pl), one a line:
+#   same<TAB>query      both must return the same rows
+#   refused<TAB>query   valid TIN that pg_bitbm25 doesn't support yet: its error must say so
+#   split<TAB>query     a word TIN searches as a phrase where the tokenizer splits it: refused
+#                       there, the same rows where the tokenizer keeps it whole
+# The corpus is fixtures/tin-analysis/corpus.txt and oracle::corpus rows (terms t0 to t299).
+same	t1
+same	T1
+same	t1 t2
+same	t1 AND t2
+same	t1 OR t2
+same	t1 AND NOT t2
+same	t1 t2 AND NOT t3
+same	(t1 OR t2) AND NOT (t3 OR t4)
+same	t1 OR t2 t3
+same	t1 AND t2 OR t3 AND NOT t4
+same	t40 OR t41 AND NOT t0 OR t42 t43
+same	[t250 t260 t270]
+same	[t250, t260, t270]
+same	[t250,t260 , t270]
+same	[t250 t260] AND NOT [t0, t1]
+same	ALL OF [t0 t1 t2]
+same	ALL OF [t0, t1, t2]
+same	ALL OF [t5 t6] OR [t290 t291]
+same	CONTAINS t5
+same	CONTAINS t5 AND NOT CONTAINS t0
+same	t5 CONTAINS t6
+same	t1 and t2
+same	t1 or t2
+same	t1 not t2
+same	T1 Or T2
+same	((t1))
+same	(t1 OR (t2 AND (t3 OR t4)))
+same	t299 OR t298 OR t297
+same	nosuchterm
+same	nosuchterm OR t1
+same	t1 AND NOT nosuchterm
+same	pizza
+same	PIZZA
+same	Pizza OR coffee
+same	hello AND NOT world
+same	[pizza coffee coder] AND NOT thumbs
+same	family OR flag OR coder
+same	café
+same	cafe
+same	été OR pi
+same	ete
+same	state AND NOT art
+same	stop
+same	thumbs coder
+refused	"t1 t2"
+refused	t1*
+refused	t?1
+refused	t1~
+refused	t1 NEAR t2
+refused	t1 THEN t2
+split	wi-fi
+split	e-mail
+split	state-of-the-art OR t1
+refused	t1 TO t2
+refused	t1^2
+refused	AT LEAST 2 OF [t1 t2 t3]
