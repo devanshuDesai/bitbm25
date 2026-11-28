@@ -1,0 +1,145 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s1_begin s2_begin s1_scan s2_scan s1_insert s2_insert s1_commit s2_commit s3_rows
+step s1_begin: BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT 1 AS snapshot_taken;
+snapshot_taken
+--------------
+             1
+(1 row)
+
+step s2_begin: BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT 1 AS snapshot_taken;
+snapshot_taken
+--------------
+             1
+(1 row)
+
+step s1_scan: SELECT id FROM z WHERE body ==> 'apple';
+id
+--
+(0 rows)
+
+step s2_scan: SELECT id FROM z WHERE body ==> 'apple';
+id
+--
+(0 rows)
+
+step s1_insert: INSERT INTO z VALUES (101, 'apple from one');
+step s2_insert: INSERT INTO z VALUES (102, 'apple from two');
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step s3_rows: SELECT count(*) FROM z WHERE body ==> 'apple';
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: s1_begin s2_begin s2_scan s2_insert s2_commit s1_scan s1_insert s1_commit s3_rows
+step s1_begin: BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT 1 AS snapshot_taken;
+snapshot_taken
+--------------
+             1
+(1 row)
+
+step s2_begin: BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT 1 AS snapshot_taken;
+snapshot_taken
+--------------
+             1
+(1 row)
+
+step s2_scan: SELECT id FROM z WHERE body ==> 'apple';
+id
+--
+(0 rows)
+
+step s2_insert: INSERT INTO z VALUES (102, 'apple from two');
+step s2_commit: COMMIT;
+step s1_scan: SELECT id FROM z WHERE body ==> 'apple';
+id
+--
+(0 rows)
+
+step s1_insert: INSERT INTO z VALUES (101, 'apple from one');
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step s1_commit: COMMIT;
+step s3_rows: SELECT count(*) FROM z WHERE body ==> 'apple';
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: s1_begin s2_begin s1_count s2_count s1_insert s2_insert s1_commit s2_commit s3_rows
+step s1_begin: BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT 1 AS snapshot_taken;
+snapshot_taken
+--------------
+             1
+(1 row)
+
+step s2_begin: BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT 1 AS snapshot_taken;
+snapshot_taken
+--------------
+             1
+(1 row)
+
+step s1_count: SELECT count(*) FROM z WHERE body ==> 'apple';
+count
+-----
+    0
+(1 row)
+
+step s2_count: SELECT count(*) FROM z WHERE body ==> 'apple';
+count
+-----
+    0
+(1 row)
+
+step s1_insert: INSERT INTO z VALUES (101, 'apple from one');
+step s2_insert: INSERT INTO z VALUES (102, 'apple from two');
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step s3_rows: SELECT count(*) FROM z WHERE body ==> 'apple';
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: s1_begin s2_begin s2_count s2_insert s2_commit s1_count s1_insert s1_commit s3_rows
+step s1_begin: BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT 1 AS snapshot_taken;
+snapshot_taken
+--------------
+             1
+(1 row)
+
+step s2_begin: BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT 1 AS snapshot_taken;
+snapshot_taken
+--------------
+             1
+(1 row)
+
+step s2_count: SELECT count(*) FROM z WHERE body ==> 'apple';
+count
+-----
+    0
+(1 row)
+
+step s2_insert: INSERT INTO z VALUES (102, 'apple from two');
+step s2_commit: COMMIT;
+step s1_count: SELECT count(*) FROM z WHERE body ==> 'apple';
+count
+-----
+    0
+(1 row)
+
+step s1_insert: INSERT INTO z VALUES (101, 'apple from one');
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step s1_commit: COMMIT;
+step s3_rows: SELECT count(*) FROM z WHERE body ==> 'apple';
+count
+-----
+    1
+(1 row)
+

@@ -1,0 +1,121 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s2_begin s2_still s1_update s2_commit s1_show
+step s2_begin: BEGIN;
+step s2_still: UPDATE e SET body = 'apple pie' WHERE id = 1;
+step s1_update: UPDATE e SET n = n + 1 WHERE body ==> 'apple'; <waiting ...>
+step s2_commit: COMMIT;
+step s1_update: <... completed>
+step s1_show: SELECT id, n, body FROM e ORDER BY id;
+id|n|body         
+--+-+-------------
+ 1|1|apple pie    
+ 2|1|apple two two
+ 3|1|apple three  
+ 4|0|pear         
+(4 rows)
+
+
+starting permutation: s2_begin s2_gone s1_update s2_commit s1_show
+step s2_begin: BEGIN;
+step s2_gone: UPDATE e SET body = 'peach' WHERE id = 1;
+step s1_update: UPDATE e SET n = n + 1 WHERE body ==> 'apple'; <waiting ...>
+step s2_commit: COMMIT;
+step s1_update: <... completed>
+step s1_show: SELECT id, n, body FROM e ORDER BY id;
+id|n|body         
+--+-+-------------
+ 1|0|peach        
+ 2|1|apple two two
+ 3|1|apple three  
+ 4|0|pear         
+(4 rows)
+
+
+starting permutation: s2_begin s2_still_x s1_update_x s2_commit s1_show_x
+step s2_begin: BEGIN;
+step s2_still_x: UPDATE x SET body = 'An APPLE a day' WHERE id = 1;
+step s1_update_x: UPDATE x SET n = n + 1 WHERE lower(body) ==> 'apple'; <waiting ...>
+step s2_commit: COMMIT;
+step s1_update_x: <... completed>
+step s1_show_x: SELECT id, n, body FROM x ORDER BY id;
+id|n|body          
+--+-+--------------
+ 1|1|An APPLE a day
+ 2|1|APPLE two     
+ 3|0|pear          
+(3 rows)
+
+
+starting permutation: s2_begin s2_gone_x s1_update_x s2_commit s1_show_x
+step s2_begin: BEGIN;
+step s2_gone_x: UPDATE x SET body = 'Peach' WHERE id = 1;
+step s1_update_x: UPDATE x SET n = n + 1 WHERE lower(body) ==> 'apple'; <waiting ...>
+step s2_commit: COMMIT;
+step s1_update_x: <... completed>
+step s1_show_x: SELECT id, n, body FROM x ORDER BY id;
+id|n|body     
+--+-+---------
+ 1|0|Peach    
+ 2|1|APPLE two
+ 3|0|pear     
+(3 rows)
+
+
+starting permutation: s2_begin s2_still s1_scores s1_returning s2_commit s1_show
+step s2_begin: BEGIN;
+step s2_still: UPDATE e SET body = 'apple pie' WHERE id = 1;
+step s1_scores: SELECT id, round(bitbm25.score(ctid)::numeric, 4) AS score FROM e WHERE body ==> 'apple' ORDER BY id;
+id| score
+--+------
+ 1|0.2877
+ 2|0.2388
+ 3|0.2877
+(3 rows)
+
+step s1_returning: UPDATE e SET n = n + 1 WHERE body ==> 'apple' RETURNING id, round(bitbm25.score(ctid)::numeric, 4) AS score; <waiting ...>
+step s2_commit: COMMIT;
+step s1_returning: <... completed>
+id| score
+--+------
+ 1|      
+ 2|0.2388
+ 3|0.2877
+(3 rows)
+
+step s1_show: SELECT id, n, body FROM e ORDER BY id;
+id|n|body         
+--+-+-------------
+ 1|1|apple pie    
+ 2|1|apple two two
+ 3|1|apple three  
+ 4|0|pear         
+(4 rows)
+
+
+starting permutation: s2_begin s2_still s1_for_update s2_commit
+step s2_begin: BEGIN;
+step s2_still: UPDATE e SET body = 'apple pie' WHERE id = 1;
+step s1_for_update: SELECT id, body, round(bitbm25.score(ctid)::numeric, 4) AS score FROM e WHERE body ==> 'apple' ORDER BY id FOR UPDATE; <waiting ...>
+step s2_commit: COMMIT;
+step s1_for_update: <... completed>
+id|body         | score
+--+-------------+------
+ 1|apple pie    |      
+ 2|apple two two|0.2388
+ 3|apple three  |0.2877
+(3 rows)
+
+
+starting permutation: s2_begin s2_gone s1_for_update s2_commit
+step s2_begin: BEGIN;
+step s2_gone: UPDATE e SET body = 'peach' WHERE id = 1;
+step s1_for_update: SELECT id, body, round(bitbm25.score(ctid)::numeric, 4) AS score FROM e WHERE body ==> 'apple' ORDER BY id FOR UPDATE; <waiting ...>
+step s2_commit: COMMIT;
+step s1_for_update: <... completed>
+id|body         | score
+--+-------------+------
+ 2|apple two two|0.4235
+ 3|apple three  |0.5156
+(2 rows)
+

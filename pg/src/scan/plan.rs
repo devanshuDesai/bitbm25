@@ -109,7 +109,7 @@ unsafe fn uses_score(root: *mut pg_sys::PlannerInfo) -> bool {
     unsafe {
         let parse = (*root).parse;
         let f = (&mut f as *mut pg_sys::Oid).cast();
-        score_walker((*parse).targetList.cast(), f) || score_walker((*parse).jointree.cast(), f)
+        score_walker((*parse).targetList.cast(), f) || score_walker((*parse).jointree.cast(), f) || score_walker((*parse).returningList.cast(), f)
     }
 }
 

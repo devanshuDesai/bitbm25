@@ -44,8 +44,15 @@ enum Mode {
 
 pub(crate) struct Inner {
     private: Private,
+    /// The plan node this state runs: EvalPlanQual runs a second state of the same node.
+    plan: *mut pg_sys::Plan,
     index: pg_sys::Relation,
+    heap: pg_sys::Relation,
+    /// The indexed column or expression, for rechecks.
+    key: *mut pg_sys::ExprState,
     query: *mut pg_sys::ExprState,
+    /// The query as a test of one row's text, and the index's analyzer: made at the first recheck.
+    matcher: Option<(bitbm25::Matcher, bitbm25::Analyzer)>,
     fetch: *mut pg_sys::IndexFetchTableData,
     mode: Option<Mode>,
     /// The row just returned and its score.
@@ -83,12 +90,14 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
             return; // EXPLAIN without ANALYZE: nothing to open
         }
         let exprs = pgrx::PgList::<pg_sys::Expr>::from_pg((*cs).custom_exprs);
+        let key = pg_sys::ExecInitExpr(exprs.get_ptr(0).expect("the indexed expression"), &mut (*node).ss.ps);
         let query = pg_sys::ExecInitExpr(exprs.get_ptr(1).expect("the query text"), &mut (*node).ss.ps);
         let index = pg_sys::index_open(private.index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
         let heap = (*node).ss.ss_currentRelation;
         let fetch = (*(*heap).rd_tableam).index_fetch_begin.expect("heap AM fetches")(heap);
         let score_used = private.score_used;
-        let inner = Box::into_raw(Box::new(Inner { private, index, query, fetch, mode: None, last: None, above: score_used.then(HashMap::new) }));
+        let plan = (*node).ss.ps.plan;
+        let inner = Box::into_raw(Box::new(Inner { private, plan, index, heap, key, query, matcher: None, fetch, mode: None, last: None, above: score_used.then(HashMap::new) }));
         (*s).inner = inner;
         if score_used {
             (*&raw mut SCORED).push((inner, (*estate).es_query_cxt));
@@ -179,10 +188,59 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
     }
 }
 
-/// EvalPlanQual's recheck of a replacement row version (Task 26 checks the text).
+/// EvalPlanQual's recheck (spec "Re-checks"): a concurrent update handed the scan a replacement
+/// version of a row it returned, in `slot`. Whether that version still matches is asked of its
+/// text alone: the index's column or expression evaluated on it (NULL never matches), tested by
+/// the query's `Matcher`. ExecScan applies the other quals. A rechecked row has no score.
 #[pg_guard]
-unsafe extern "C-unwind" fn recheck(_ss: *mut pg_sys::ScanState, _slot: *mut pg_sys::TupleTableSlot) -> bool {
-    true
+unsafe extern "C-unwind" fn recheck(ss: *mut pg_sys::ScanState, slot: *mut pg_sys::TupleTableSlot) -> bool {
+    // SAFETY: called by ExecScan with our node (EvalPlanQual's own state of it) and the test tuple.
+    unsafe {
+        let inner = &mut *(*ss.cast::<ScanState>()).inner;
+        let econtext = (*ss).ps.ps_ExprContext;
+        (*econtext).ecxt_scantuple = slot;
+        let mut isnull = false;
+        let datum = (*inner.key).evalfunc.expect("an ExprState evaluates")(inner.key, econtext, &mut isnull);
+        let matches = !isnull && {
+            let text = <&str as FromDatum>::from_polymorphic_datum(datum, false, pg_sys::TEXTOID).unwrap_or("");
+            if inner.matcher.is_none() {
+                let analyzer = crate::options::from_relation(&PgRelation::from_pg(inner.index)).analyzer;
+                let q = bitbm25::Query::parse_tin(&analyzer, &query_text(inner.query, econtext)).unwrap_or_else(|e| raise(e, Context::QueryText));
+                inner.matcher = Some((q.matcher().unwrap_or_else(|e| raise(e, Context::QueryText)), analyzer));
+            }
+            let (matcher, analyzer) = inner.matcher.as_ref().unwrap();
+            matcher.matches(analyzer, text)
+        };
+        // No score for this version: here (quals and projection above run next), and in the scan
+        // whose row it replaces (the same plan node's other state: a RETURNING list reads that).
+        let id = pack((*slot).tts_tid);
+        inner.last = Some((id, None));
+        if let Some(m) = &mut inner.above {
+            m.insert(id, None);
+        }
+        let me: *mut Inner = inner;
+        for (other, _) in (*&raw const SCORED).iter() {
+            if *other != me && (**other).plan == (*me).plan {
+                if let Some(last) = &mut (**other).last {
+                    last.1 = None;
+                }
+            }
+        }
+        matches
+    }
+}
+
+/// The newest version of the row at `tid`: where its chain of updates ends.
+unsafe fn latest_version(heap: pg_sys::Relation, tid: pg_sys::ItemPointerData) -> pg_sys::ItemPointerData {
+    // SAFETY: heap_get_latest_tid reads only the scan's relation and snapshot; with SnapshotAny it
+    // follows every update link (each checked against the next version's xmin) to the chain's end.
+    unsafe {
+        let mut scan: pg_sys::TableScanDescData = std::mem::zeroed();
+        (scan.rs_rd, scan.rs_snapshot) = (heap, &raw mut pg_sys::SnapshotAnyData);
+        let mut latest = tid;
+        pg_sys::heap_get_latest_tid(&mut scan, &mut latest);
+        latest
+    }
 }
 
 #[pg_guard]
@@ -257,8 +315,16 @@ pub(crate) fn score(tid: pg_sys::ItemPointerData) -> Option<f32> {
             return s;
         }
     }
-    match inner.above.as_ref().and_then(|m| m.get(&id)) {
-        Some(s) => *s,
-        None => error!("bitbm25.score requires a bitbm25 index scan in the same query"),
+    if let Some(s) = inner.above.as_ref().and_then(|m| m.get(&id)) {
+        return *s;
     }
+    // An UPDATE's RETURNING list names the row's new version, which no scan returned: it is the
+    // row the scan returned last if that row's updates end at this TID.
+    if let Some((last, s)) = inner.last {
+        // SAFETY: the scan's heap, open while the scan is.
+        if pack(unsafe { latest_version(inner.heap, unpack(last)) }) == id {
+            return s;
+        }
+    }
+    error!("bitbm25.score requires a bitbm25 index scan in the same query")
 }

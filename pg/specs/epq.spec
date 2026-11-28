@@ -1,0 +1,45 @@
+# READ COMMITTED rechecks (spec "Re-checks"): an UPDATE, or a SELECT ... FOR UPDATE, that waits
+# for another transaction's update of a matching row is handed the row's new version, and the
+# scan tests that version's text against the query. A rechecked row has no score.
+
+setup
+{
+	CREATE TABLE e (id int, n int DEFAULT 0, body text);
+	INSERT INTO e (id, body) VALUES (1, 'apple one'), (2, 'apple two two'), (3, 'apple three'), (4, 'pear');
+	CREATE INDEX e_idx ON e USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+	CREATE TABLE x (id int, n int DEFAULT 0, body text);
+	INSERT INTO x (id, body) VALUES (1, 'Apple One'), (2, 'APPLE two'), (3, 'pear');
+	CREATE INDEX x_idx ON x USING bitbm25 (lower(body)) WITH (tokenizer = 'whitespace', case_folding = 'preserve');
+}
+teardown	{ DROP TABLE e, x; }
+
+session s1
+step s1_update	{ UPDATE e SET n = n + 1 WHERE body ==> 'apple'; }
+step s1_update_x	{ UPDATE x SET n = n + 1 WHERE lower(body) ==> 'apple'; }
+step s1_scores	{ SELECT id, round(bitbm25.score(ctid)::numeric, 4) AS score FROM e WHERE body ==> 'apple' ORDER BY id; }
+step s1_returning	{ UPDATE e SET n = n + 1 WHERE body ==> 'apple' RETURNING id, round(bitbm25.score(ctid)::numeric, 4) AS score; }
+step s1_for_update	{ SELECT id, body, round(bitbm25.score(ctid)::numeric, 4) AS score FROM e WHERE body ==> 'apple' ORDER BY id FOR UPDATE; }
+step s1_show	{ SELECT id, n, body FROM e ORDER BY id; }
+step s1_show_x	{ SELECT id, n, body FROM x ORDER BY id; }
+
+session s2
+step s2_begin	{ BEGIN; }
+step s2_still	{ UPDATE e SET body = 'apple pie' WHERE id = 1; }
+step s2_gone	{ UPDATE e SET body = 'peach' WHERE id = 1; }
+step s2_still_x	{ UPDATE x SET body = 'An APPLE a day' WHERE id = 1; }
+step s2_gone_x	{ UPDATE x SET body = 'Peach' WHERE id = 1; }
+step s2_commit	{ COMMIT; }
+
+# update_still_matches
+permutation s2_begin s2_still s1_update s2_commit s1_show
+# update_no_longer_matches
+permutation s2_begin s2_gone s1_update s2_commit s1_show
+# expression_index
+permutation s2_begin s2_still_x s1_update_x s2_commit s1_show_x
+permutation s2_begin s2_gone_x s1_update_x s2_commit s1_show_x
+# returning_score_null: row 1 is rechecked and has no score; the others have the scores a scan
+# of the same index state gives
+permutation s2_begin s2_still s1_scores s1_returning s2_commit s1_show
+# for_update
+permutation s2_begin s2_still s1_for_update s2_commit
+permutation s2_begin s2_gone s1_for_update s2_commit
