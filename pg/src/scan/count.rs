@@ -252,7 +252,10 @@ pub(crate) struct HeapVisibility {
     use_vm: bool,
     /// Blocks at the count's start: rows visible to the snapshot lie below.
     blocks: pg_sys::BlockNumber,
-    vm: pg_sys::Buffer,
+    /// The map's all-visible bits for those blocks, 32 to a word (none when `use_vm` is false).
+    vm: Vec<u32>,
+    /// Blocks not all-visible in the words before each word, and in all of them last.
+    not_before: Vec<u32>,
     fetch: *mut pg_sys::IndexFetchTableData,
     slot: *mut pg_sys::TupleTableSlot,
     pub(crate) true_ranges: Vec<RangeInclusive<u64>>,
@@ -264,12 +267,20 @@ impl HeapVisibility {
         // SAFETY: the caller's open heap.
         unsafe {
             let am = (*heap).rd_tableam;
+            let blocks = pg_sys::RelationGetNumberOfBlocksInFork(heap, pg_sys::ForkNumber::MAIN_FORKNUM);
+            let vm = if use_vm { read_vm(heap, blocks) } else { Vec::new() };
+            let mut not_before = Vec::with_capacity(vm.len() + 1);
+            not_before.push(0);
+            for w in &vm {
+                not_before.push(not_before.last().unwrap() + w.count_zeros());
+            }
             HeapVisibility {
                 heap,
                 snapshot,
                 use_vm,
-                blocks: pg_sys::RelationGetNumberOfBlocksInFork(heap, pg_sys::ForkNumber::MAIN_FORKNUM),
-                vm: pg_sys::InvalidBuffer as pg_sys::Buffer,
+                blocks,
+                vm,
+                not_before,
                 fetch: (*am).index_fetch_begin.expect("heap AM fetches")(heap),
                 slot: pg_sys::table_slot_create(heap, std::ptr::null_mut()),
                 true_ranges: Vec::new(),
@@ -283,9 +294,6 @@ impl Drop for HeapVisibility {
     fn drop(&mut self) {
         // SAFETY: what `new` made, released once.
         unsafe {
-            if self.vm != pg_sys::InvalidBuffer as pg_sys::Buffer {
-                pg_sys::ReleaseBuffer(self.vm);
-            }
             pg_sys::ExecDropSingleTupleTableSlot(self.slot);
             (*(*self.heap).rd_tableam).index_fetch_end.expect("heap AM fetches")(self.fetch);
         }
@@ -295,16 +303,14 @@ impl Drop for HeapVisibility {
 impl Visibility for HeapVisibility {
     fn all_visible(&mut self, ids: RangeInclusive<u64>) -> bool {
         let (first, last) = ((*ids.start() >> 16) as pg_sys::BlockNumber, (*ids.end() >> 16) as pg_sys::BlockNumber);
+        if ids.is_empty() {
+            return true; // a block without matches (the engine's fold of no ids)
+        }
         if !self.use_vm || last >= self.blocks {
             return false;
         }
-        // ponytail: one map lookup per block; read the map's bytes directly if long ranges show up in profiles
-        for block in first..=last {
-            // SAFETY: an open heap; the map buffer stays pinned between calls.
-            let status = unsafe { pg_sys::visibilitymap_get_status(self.heap, block, &mut self.vm) };
-            if status as u32 & pg_sys::VISIBILITYMAP_ALL_VISIBLE == 0 {
-                return false;
-            }
+        if self.not_visible_in(first, last) != 0 {
+            return false;
         }
         self.true_ranges.push(ids);
         true
@@ -313,9 +319,15 @@ impl Visibility for HeapVisibility {
     fn count_visible(&mut self, ids: &[u64]) -> io::Result<u64> {
         // SAFETY: an open heap and the fetch state made for it.
         let fetch_tuple = unsafe { (*(*self.heap).rd_tableam).index_fetch_tuple.expect("heap AM fetches") };
-        let mut n = 0;
+        let (mut n, mut fetched) = (0, 0);
         for &id in ids {
+            // a row on an all-visible page is visible, as for an index-only scan
+            if self.is_all_visible(id >> 16) {
+                n += 1;
+                continue;
+            }
             pgrx::check_for_interrupts();
+            fetched += 1;
             let mut tid = unpack(id);
             let (mut call_again, mut all_dead) = (false, false);
             // SAFETY: as above; the slot is the heap's own.
@@ -323,10 +335,68 @@ impl Visibility for HeapVisibility {
                 n += 1;
             }
         }
-        self.fetches += ids.len() as u64;
-        HEAP_FETCHES.fetch_add(ids.len() as u64, Relaxed);
+        self.fetches += fetched;
+        HEAP_FETCHES.fetch_add(fetched, Relaxed);
         Ok(n)
     }
+}
+
+impl HeapVisibility {
+    fn is_all_visible(&self, block: u64) -> bool {
+        block < self.blocks as u64 && self.vm.get(block as usize / 32).is_some_and(|w| w >> (block % 32) & 1 == 1)
+    }
+
+    /// Blocks in `first..=last` (both below `blocks`) the map doesn't mark all-visible.
+    fn not_visible_in(&self, first: u32, last: u32) -> u32 {
+        let (fw, lw) = (first as usize / 32, last as usize / 32);
+        let not = |w: usize| !self.vm.get(w).copied().unwrap_or(0);
+        let low = |b: u32| u32::MAX.checked_shl(b % 32 + 1).map_or(u32::MAX, |m| !m); // bits 0..=b
+        if fw == lw {
+            return (not(fw) & low(last) & u32::MAX << (first % 32)).count_ones();
+        }
+        (not(fw) >> (first % 32)).count_ones() + (self.not_before[lw] - self.not_before[fw + 1]) + (not(lw) & low(last)).count_ones()
+    }
+}
+
+/// Layout of visibilitymap.c, unchanged since 9.6: after the page header, two bits a heap block,
+/// four blocks a byte, the low bit of each pair all-visible.
+const VM_BLOCKS_PER_PAGE: u32 = (pg_sys::BLCKSZ as u32 - crate::page::DATA_START as u32) * 4;
+
+/// The visibility map's all-visible bits for heap blocks below `blocks`, 32 to a word, read
+/// straight from the map's pages. The engine orders rows by length, so a block of its rows can
+/// span the whole heap: asking `visibilitymap_get_status` page by page costs a count a call per
+/// heap block per range, where this reads a map page per 32,672 heap blocks once.
+unsafe fn read_vm(heap: pg_sys::Relation, blocks: u32) -> Vec<u32> {
+    let mut words = vec![0u32; blocks.div_ceil(32) as usize];
+    // SAFETY: the caller's open heap; a map page is read under its share lock.
+    unsafe {
+        if blocks == 0 || !pg_sys::smgrexists(pg_sys::RelationGetSmgr(heap), pg_sys::ForkNumber::VISIBILITYMAP_FORKNUM) {
+            return words; // no map yet: nothing is all-visible
+        }
+        let pages = pg_sys::RelationGetNumberOfBlocksInFork(heap, pg_sys::ForkNumber::VISIBILITYMAP_FORKNUM);
+        let per_page = VM_BLOCKS_PER_PAGE as usize / 32; // words a map page fills
+        for p in 0..pages.min(blocks.div_ceil(VM_BLOCKS_PER_PAGE)) {
+            let buf = pg_sys::ReadBufferExtended(heap, pg_sys::ForkNumber::VISIBILITYMAP_FORKNUM, p, pg_sys::ReadBufferMode::RBM_NORMAL, std::ptr::null_mut());
+            pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_SHARE as i32);
+            let map = pg_sys::BufferGetPage(buf).cast::<u8>().add(crate::page::DATA_START);
+            let first = p as usize * per_page;
+            for (i, w) in words[first..].iter_mut().take(per_page).enumerate() {
+                *w = even_bits(map.add(i * 8).cast::<u64>().read_unaligned().to_le());
+            }
+            pg_sys::UnlockReleaseBuffer(buf);
+        }
+    }
+    words
+}
+
+/// Bits 0, 2, ..., 62 of `x` as bits 0..32.
+fn even_bits(mut x: u64) -> u32 {
+    x &= 0x5555_5555_5555_5555;
+    x = (x | x >> 1) & 0x3333_3333_3333_3333;
+    x = (x | x >> 2) & 0x0f0f_0f0f_0f0f_0f0f;
+    x = (x | x >> 4) & 0x00ff_00ff_00ff_00ff;
+    x = (x | x >> 8) & 0x0000_ffff_0000_ffff;
+    (x | x >> 16) as u32
 }
 
 #[pg_guard]

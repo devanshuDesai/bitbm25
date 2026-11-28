@@ -43,5 +43,18 @@ check('after deletes', 0);
 # SERIALIZABLE: the count takes the table's predicate lock, as the scan does
 is($node->safe_psql('postgres', q{BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM t WHERE body ==> 'w3' \gset
 SELECT count(*) FROM pg_locks WHERE mode = 'SIReadLock' AND relation = 't'::regclass AND pid = pg_backend_pid(); COMMIT;}), '1', 'a serializable count holds the predicate lock');
+# rows of many lengths, so the engine's length order spreads each of its blocks over the whole
+# table: one page losing its bit costs the fetches of that page's rows, not of every block's
+$node->safe_psql('postgres', q{
+	CREATE TABLE s (id int, body text);
+	INSERT INTO s SELECT g, 'w' || (g % 5) || repeat(' f', g % 40) FROM generate_series(1, 30000) g;
+	CREATE INDEX s_idx ON s USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+	VACUUM (FREEZE) s;
+	DELETE FROM s WHERE id = 1;
+});
+my ($got, $fetches) = split /\n/, $node->safe_psql('postgres', q{SELECT count(*) FROM s WHERE body ==> 'w1'; SELECT bitbm25.test_heap_fetches();});
+is($got, $node->safe_psql('postgres', q{SELECT count(*) FROM s WHERE body LIKE 'w1%'}), 'spread rows: the count is exact');
+my $on_page = $node->safe_psql('postgres', q{SELECT count(*) FROM s WHERE (ctid::text::point)[0] = 0 AND body LIKE 'w1%'});
+cmp_ok($fetches, '<=', $on_page + 1, "spread rows: only the changed page's rows are fetched");
 $node->stop;
 done_testing();
