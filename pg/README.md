@@ -151,4 +151,50 @@ allocation point, replicas, concurrent inserts). It needs Postgres built by `car
 
 ## Benchmark
 
-BENCHMARK_PLACEHOLDER
+Measured with [open-search-bench](https://github.com/devanshuDesai/open-search-bench) on ParadeDB's
+own Wikipedia benchmark: 4,640,493 articles and the 302 query texts from ParadeDB's benchmarker,
+each run as OR and as AND, top 10 by BM25 and `count(*)`. Both extensions run in the same
+Postgres 18 container (the ParadeDB 0.26.6 image with pg_bitbm25 built in;
+`shared_buffers=2GB`, `work_mem=64MB`, `maintenance_work_mem=1GB`), on an Apple M4 laptop with
+16 GB of RAM, Docker given 10 CPUs and 8 GB. Queries per second from 1 and 8 clients, after an
+untimed warm-up pass; "correct" is the share of results that match an exact BM25 reference
+(ties at the 10th score count as correct).
+
+Clean heap, the code in this branch:
+
+| workload | clients | pg_search qps | pg_bitbm25 qps | ratio | correct (pg_search / pg_bitbm25) |
+|---|---|---|---|---|---|
+| top 10, OR | 1 | 206 | 1,828 | 8.9x | 0.962 / 1.000 |
+| top 10, AND | 1 | 605 | 1,598 | 2.6x | 0.964 / 1.000 |
+| count, OR | 1 | 699 | 2,231 | 3.2x | 1.000 / 1.000 |
+| count, AND | 1 | 881 | 1,877 | 2.1x | 1.000 / 1.000 |
+| top 10, OR | 8 | 381 | 5,140 | 13.5x | 0.962 / 1.000 |
+| top 10, AND | 8 | 2,590 | 6,776 | 2.6x | 0.964 / 1.000 |
+| count, OR | 8 | 1,967 | 8,481 | 4.3x | 1.000 / 1.000 |
+| count, AND | 8 | 4,383 | 8,308 | 1.9x | 1.000 / 1.000 |
+
+Build: pg_search 433 s and 4,981 MB; pg_bitbm25 838 s and 2,450 MB (index pages plus cache
+files). The machine was swapping hard through this run; the same benchmark on the code before
+the review fixes, with less memory pressure, built pg_bitbm25 in 478 s and measured 2.4x on
+count/AND at 8 clients, so treat the narrowest ratios as noisy.
+
+After 10% of rows are updated in place and the table is vacuumed (`--churn 0.1`; measured on the
+code before the review fixes, whose read path is the same):
+
+| workload | clients | pg_search qps | pg_bitbm25 qps | correct (pg_search / pg_bitbm25) |
+|---|---|---|---|---|
+| top 10, OR | 1 | 25.6 | 1,042 | 0.968 / 0.994 |
+| top 10, AND | 1 | 35.8 | 1,052 | 0.968 / 0.996 |
+| count, OR | 1 | 2.9 | 1,159 | 1.000 / 1.000 |
+| count, AND | 1 | 19.0 | 1,135 | 1.000 / 1.000 |
+| top 10, OR | 8 | 60.8 | 4,781 | 0.968 / 0.994 |
+| top 10, AND | 8 | 177.7 | 4,938 | 0.968 / 0.996 |
+| count, OR | 8 | 5.7 | 6,502 | 1.000 / 1.000 |
+| count, AND | 8 | 67.4 | 6,326 | 1.000 / 1.000 |
+
+The churn took 168 s on pg_search and 245 s on pg_bitbm25. Below 1.000 top-10 correctness after
+churn is the statistics rule above: replaced row versions count in BM25 statistics until VACUUM
+rewrites their segments, so scores drift slightly from a reference computed on live rows only.
+
+Phrases are not supported yet, so the phrase workloads are pg_search's alone. Reproduce with
+`uv run bench run paradedb-wikipedia --engines paradedb,bitbm25-pg --clients 1,8 [--churn 0.1]`.
