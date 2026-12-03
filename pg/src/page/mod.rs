@@ -87,8 +87,15 @@ pub(crate) unsafe fn critical<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
-/// Whether changes to `rel` are WAL-logged (not for unlogged or temporary relations).
+/// Whether changes to `rel` are WAL-logged: Postgres's RelationNeedsWAL, which Generic WAL goes
+/// by too. Not for unlogged or temporary relations, and not, at wal_level = minimal, for one
+/// created (or given a new file) in this transaction: that one is synced or logged whole at
+/// commit, and a page image logged before then would be replayed over it after a crash.
 pub(crate) fn needs_wal(rel: &pgrx::PgRelation) -> bool {
-    // SAFETY: an open relation's catalog row.
-    unsafe { (*(*rel.as_ptr()).rd_rel).relpersistence == pg_sys::RELPERSISTENCE_PERMANENT as std::ffi::c_char }
+    // SAFETY: an open relation's catalog row and relcache entry, and a GUC.
+    unsafe {
+        let r = rel.as_ptr();
+        let new_file = (*r).rd_createSubid != pg_sys::InvalidSubTransactionId || (*r).rd_firstRelfilelocatorSubid != pg_sys::InvalidSubTransactionId;
+        (*(*r).rd_rel).relpersistence == pg_sys::RELPERSISTENCE_PERMANENT as std::ffi::c_char && (pg_sys::wal_level >= pg_sys::WalLevel::WAL_LEVEL_REPLICA as i32 || !new_file)
+    }
 }

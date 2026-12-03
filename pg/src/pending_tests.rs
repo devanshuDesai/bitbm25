@@ -163,7 +163,7 @@ mod tests {
         for _ in 0..3 {
             crate::page::meta::update_meta(&idx, |m| {
                 let pages: Vec<u32> = crate::page::alloc::extend(&idx, m, 800).into_iter().step_by(2).collect();
-                m.in_flight.push(crate::page::alloc::Claim { owner: dead, pages, unused: Vec::new() })
+                m.in_flight.push(crate::page::alloc::Claim { owner: dead, pages: crate::page::alloc::Runs::from_pages(pages), unused: Default::default() })
             });
             swap(&idx, Delta::ReclaimInFlight);
         }
@@ -258,12 +258,12 @@ mod tests {
         let was = size(());
         Spi::run("INSERT INTO t SELECT g, repeat('word ', 300) FROM generate_series(1, 10) g").unwrap();
         let p = crate::testing::meta_of("t_idx").pending;
-        assert!(before.contains(&p.head.block) && before.contains(&p.tail.block) && p.head.block != p.tail.block, "{p:?} of {before:?}");
+        assert!(before.contains(p.head.block) && before.contains(p.tail.block) && p.head.block != p.tail.block, "{p:?} of {before:?}");
         assert_eq!(size(()), was, "the file didn't grow");
         // a swap takes them off the free list; none is handed out twice
         Spi::run("SELECT bitbm25.test_retire_chain('t_idx'::regclass)").unwrap();
         let m = crate::testing::manifest_of("t_idx");
-        assert!(!m.free.contains(&p.head.block) && !m.free.contains(&p.tail.block));
+        assert!(!m.free.contains(p.head.block) && !m.free.contains(p.tail.block));
         assert!(crate::testing::meta_of("t_idx").in_flight.is_empty(), "nothing is left in flight");
         // (test_retire_chain's segments are filler, so the rows are read, not searched)
         assert_eq!(crate::pending::read_pending(&crate::testing::open_named("t_idx"), &p).len(), 10);

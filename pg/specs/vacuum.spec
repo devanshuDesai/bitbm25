@@ -28,6 +28,9 @@ setup
 }
 step s1_delete	{ DELETE FROM v WHERE id <= 10; }
 step s1_vacuum	{ VACUUM v; }
+step s1_delete_m	{ DELETE FROM m WHERE id <= 10; }
+step s1_vacuum_m	{ VACUUM m; }
+step s1_count_m	{ SELECT count(*), bool_or(id = 101) AS new_row, bool_or(id <= 10) AS dead_row FROM (SELECT id FROM m WHERE body ==> 'apple' OFFSET 0) x; }
 step s1_cic	{ CREATE INDEX CONCURRENTLY c_idx ON c USING bitbm25 (body) WITH (tokenizer = 'whitespace'); }
 teardown	{ SELECT injection_points_detach('bitbm25-bulkdelete-after-flush'); }
 
@@ -45,6 +48,8 @@ step s2_reused	{ SELECT count(*) AS reused FROM v JOIN dead ON v.ctid = dead.tid
 
 # 140 kB: over m_idx's limit, so this insert flushes while the merge is paused
 step s2_insert_m	{ INSERT INTO m VALUES (100, 'apple ' || repeat('a ', 70000)); }
+# 600 kB: over four times m_idx's limit, so this insert waits for the structure lock VACUUM holds
+step s2_insert_big	{ INSERT INTO m VALUES (101, 'apple ' || repeat('b ', 300000)); }
 step s2_count_m	{ SELECT count(*), count(DISTINCT id), bool_or(id = 100) AS new_row, bitbm25.test_segments('m_idx'::regclass) AS segments FROM (SELECT id FROM m WHERE body ==> 'apple' OFFSET 0) x; }
 
 session s3
@@ -72,3 +77,5 @@ permutation s1_cic s2_insert_c s3_wake s2_count_c s2_verify_c
 permutation s2_delete s3_begin s3_fetch5 s2_vacuum s2_reuse s2_reused s3_fetch_rest s3_commit
 # insert_during_merge: the flush's segment stays beside the merged one
 permutation s4_vacuum_m s2_insert_m s3_wake_merge s2_count_m
+# an insert over the hard limit while ambulkdelete holds the structure lock: it waits, no deadlock
+permutation s1_delete_m s1_vacuum_m s2_insert_big(s1_vacuum_m) s3_wake s1_count_m

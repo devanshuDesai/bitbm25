@@ -6,13 +6,12 @@
 //! A page is free when the manifest lists it as free and no in-flight claim holds it, so a claim
 //! never has to rewrite the manifest: the swap that publishes it does.
 
-use std::collections::BTreeSet;
 use std::io::Write;
 
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
-use super::alloc::{claim, runs, Claim, PENDING_OWNER};
+use super::alloc::{claim_for_swap, Claim, Runs, PENDING_OWNER};
 use super::chain::{read_chain, stamp_mismatch_error, ChainRef, ChainWriter};
 use super::meta::{new_chain_id, read_meta, update_meta, Meta, PendingPos};
 use super::stamp::Kind;
@@ -28,6 +27,8 @@ pub(crate) struct SegmentEntry {
     pub(crate) exclusion_crc: u32,
     /// The CRC32 of the segment's bytes (`ChainWriter::finish`): names its cache file, checks copies.
     pub(crate) header_crc: u32,
+    /// The pages its chain is written on, so that retiring it reads none of them.
+    pub(crate) pages: Runs,
 }
 
 impl SegmentEntry {
@@ -39,7 +40,7 @@ impl SegmentEntry {
 /// A chain no longer in the manifest, kept until no snapshot that could read it is open.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Retired {
-    pub(crate) pages: Vec<pg_sys::BlockNumber>,
+    pub(crate) pages: Runs,
     /// `ReadNextFullTransactionId()` when it was unlinked.
     pub(crate) horizon: u64,
     /// For a segment: (chain id, header CRC), which name its cache file.
@@ -50,7 +51,7 @@ pub(crate) struct Retired {
 pub(crate) struct Manifest {
     pub(crate) segments: Vec<SegmentEntry>, // oldest first
     pub(crate) retired: Vec<Retired>,
-    pub(crate) free: BTreeSet<pg_sys::BlockNumber>,
+    pub(crate) free: Runs,
 }
 
 /// What a flush took off the pending list: where the list now starts, how much it flushed, and
@@ -83,10 +84,10 @@ fn put_chain(o: &mut Vec<u8>, c: &ChainRef) {
     o.extend_from_slice(&c.pages.to_le_bytes());
 }
 
-fn put_pages(o: &mut Vec<u8>, pages: &[u32]) {
-    let r = runs(pages);
+fn put_pages(o: &mut Vec<u8>, pages: &Runs) {
+    let r = pages.runs();
     o.extend_from_slice(&(r.len() as u32).to_le_bytes());
-    for (start, len) in r {
+    for &(start, len) in r {
         o.extend_from_slice(&start.to_le_bytes());
         o.extend_from_slice(&len.to_le_bytes());
     }
@@ -104,6 +105,7 @@ fn encode(m: &Manifest) -> Vec<u8> {
         o.extend_from_slice(&s.excluded.to_le_bytes());
         o.extend_from_slice(&s.exclusion_crc.to_le_bytes());
         o.extend_from_slice(&s.header_crc.to_le_bytes());
+        put_pages(&mut o, &s.pages);
     }
     o.extend_from_slice(&(m.retired.len() as u32).to_le_bytes());
     for r in &m.retired {
@@ -114,7 +116,7 @@ fn encode(m: &Manifest) -> Vec<u8> {
         o.extend_from_slice(&crc.to_le_bytes());
         put_pages(&mut o, &r.pages);
     }
-    put_pages(&mut o, &m.free.iter().copied().collect::<Vec<_>>());
+    put_pages(&mut o, &m.free);
     o
 }
 
@@ -140,12 +142,9 @@ impl In<'_> {
     fn chain(&mut self) -> ChainRef {
         ChainRef { first: self.u32(), chain_id: self.u64(), bytes: self.u64(), pages: self.u32() }
     }
-    fn pages(&mut self) -> Vec<u32> {
+    fn pages(&mut self) -> Runs {
         let n = self.u32();
-        (0..n).flat_map(|_| {
-            let (start, len) = (self.u32(), self.u32());
-            start..start + len
-        }).collect()
+        Runs::from_runs((0..n).map(|_| (self.u32(), self.u32())).collect())
     }
 }
 
@@ -156,7 +155,7 @@ fn decode(b: &[u8]) -> Manifest {
         .map(|_| {
             let (chain, rows, format_version) = (i.chain(), i.u64(), i.u32());
             let (has, ex) = (i.u8() == 1, i.chain());
-            SegmentEntry { chain, rows, format_version, exclusion: has.then_some(ex), excluded: i.u64(), exclusion_crc: i.u32(), header_crc: i.u32() }
+            SegmentEntry { chain, rows, format_version, exclusion: has.then_some(ex), excluded: i.u64(), exclusion_crc: i.u32(), header_crc: i.u32(), pages: i.pages() }
         })
         .collect();
     let n = i.u32();
@@ -167,7 +166,7 @@ fn decode(b: &[u8]) -> Manifest {
             Retired { horizon, cache: has.then_some((id, crc)), pages: i.pages() }
         })
         .collect();
-    Manifest { segments, retired, free: i.pages().into_iter().collect() }
+    Manifest { segments, retired, free: i.pages() }
 }
 
 /// The manifest `meta` points at.
@@ -196,10 +195,18 @@ pub(crate) fn chain_pages(rel: &PgRelation, c: &ChainRef, kind: Kind) -> Vec<pg_
     out
 }
 
-fn retire(rel: &PgRelation, m: &mut Manifest, c: &ChainRef, kind: Kind, cache: Option<(u64, u32)>) {
+/// Retires these pages: theirs to read until no snapshot that could is open.
+fn retire_pages(m: &mut Manifest, pages: Runs, cache: Option<(u64, u32)>) {
     // SAFETY: a plain read of the transaction counter.
     let horizon = unsafe { pg_sys::ReadNextFullTransactionId() }.value;
-    m.retired.push(Retired { pages: chain_pages(rel, c, kind), horizon, cache });
+    if !pages.is_empty() {
+        m.retired.push(Retired { pages, horizon, cache });
+    }
+}
+
+/// Retires a short chain (an exclusion, a manifest, a long text), walking it for its pages.
+fn retire(rel: &PgRelation, m: &mut Manifest, c: &ChainRef, kind: Kind) {
+    retire_pages(m, Runs::from_pages(chain_pages(rel, c, kind)), None);
 }
 
 /// What a swap retired for good (their pages now free): segments' cache files to delete.
@@ -220,13 +227,9 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
             m.segments.push(seg);
             published = claims;
             if let Some(f) = flushed {
-                // SAFETY: a plain read of the transaction counter.
-                let horizon = unsafe { pg_sys::ReadNextFullTransactionId() }.value;
-                if !f.pages.is_empty() {
-                    m.retired.push(Retired { pages: f.pages, horizon, cache: None });
-                }
+                retire_pages(&mut m, Runs::from_pages(f.pages), None);
                 for c in &f.overflow {
-                    retire(rel, &mut m, c, Kind::Overflow, None);
+                    retire(rel, &mut m, c, Kind::Overflow);
                 }
                 moved = Some((f.head, f.rows, f.bytes));
             }
@@ -235,7 +238,7 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
             for (seg_id, chain, excluded, crc) in exclusions {
                 let Some(i) = m.segments.iter().position(|s| s.chain.chain_id == seg_id) else { continue };
                 if let Some(old) = m.segments[i].exclusion {
-                    retire(rel, &mut m, &old, Kind::Exclusion, None);
+                    retire(rel, &mut m, &old, Kind::Exclusion);
                 }
                 let s = &mut m.segments[i];
                 (s.exclusion, s.excluded, s.exclusion_crc) = (Some(chain), excluded, crc);
@@ -246,9 +249,9 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
             let at = m.segments.iter().position(|s| inputs.contains(&s.chain.chain_id)).unwrap_or(m.segments.len());
             let gone: Vec<SegmentEntry> = m.segments.iter().filter(|s| inputs.contains(&s.chain.chain_id)).cloned().collect();
             for s in &gone {
-                retire(rel, &mut m, &s.chain, Kind::Segment, Some((s.chain.chain_id, s.header_crc)));
+                retire_pages(&mut m, s.pages.clone(), Some((s.chain.chain_id, s.header_crc)));
                 if let Some(ex) = s.exclusion {
-                    retire(rel, &mut m, &ex, Kind::Exclusion, None);
+                    retire(rel, &mut m, &ex, Kind::Exclusion);
                 }
             }
             m.segments.retain(|s| !inputs.contains(&s.chain.chain_id));
@@ -266,7 +269,7 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
             if now.is_empty() {
                 return Swapped { recycled };
             }
-            m.free.extend(now.iter().flat_map(|r| r.pages.iter().copied()));
+            m.free = now.iter().fold(m.free, |free, r| free.union(&r.pages));
             recycled = now;
         }
         Delta::ReclaimInFlight => {
@@ -274,7 +277,7 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
             let me = unsafe { pg_sys::GetTopTransactionIdIfAny() };
             for c in &meta.in_flight {
                 if c.owner != me && c.owner != PENDING_OWNER && !unsafe { pg_sys::TransactionIdIsInProgress(c.owner) } {
-                    m.free.extend(c.pages.iter().copied());
+                    m.free = m.free.union(&c.pages);
                     published.push(Claim { unused: c.pages.clone(), ..c.clone() });
                 }
             }
@@ -287,30 +290,22 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
     published.extend(meta.in_flight.iter().filter(|c| c.owner == PENDING_OWNER).cloned());
     // A published claim's written pages are in use now; its unwritten ones are free.
     for c in &published {
-        for p in &c.pages {
-            if c.unused.contains(p) {
-                m.free.insert(*p);
-            } else {
-                m.free.remove(p);
-            }
-        }
+        m.free = m.free.minus(&c.written()).union(&c.unused);
     }
     // The old manifest goes the way of every replaced chain.
     if meta.manifest.pages > 0 {
-        retire(rel, &mut m, &meta.manifest, Kind::Manifest, None);
+        retire(rel, &mut m, &meta.manifest, Kind::Manifest);
     }
     // The new manifest's own pages are claimed like any chain's, free pages first, and leave
     // its free list. Taking a page can split a run of free pages in two (8 bytes more), so the
     // pages are counted with that much to spare each, and the bytes padded to use them all.
     let pages = encode(&m).len().div_ceil(super::CAPACITY - 8).max(1);
-    let own = claim(rel, pages as u32);
-    for p in &own.pages {
-        m.free.remove(p);
-    }
+    let own = claim_for_swap(rel, pages as u32);
+    m.free = m.free.minus(&own.pages);
     let mut bytes = encode(&m);
     bytes.resize(bytes.len().max((pages - 1) * super::CAPACITY + 1), 0);
     let id = new_chain_id(rel);
-    let mut w = ChainWriter::with_pages(rel, Kind::Manifest, id, own.pages.clone());
+    let mut w = ChainWriter::with_pages(rel, Kind::Manifest, id, own.pages.pages().collect());
     w.write_all(&bytes).expect("writing pages");
     let (chain, _, _) = w.finish().expect("writing pages");
     update_meta(rel, |meta| {
@@ -322,9 +317,9 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
         }
         // the published pages (and the new manifest's own) leave the in-flight records; a record
         // left with none goes
-        let done: std::collections::HashSet<u32> = published.iter().chain([&own]).flat_map(|c| c.pages.iter().copied()).collect();
+        let done = published.iter().chain([&own]).fold(Runs::default(), |done, c| done.union(&c.pages));
         for c in &mut meta.in_flight {
-            c.pages.retain(|p| !done.contains(p));
+            c.pages = c.pages.minus(&done);
         }
         meta.in_flight.retain(|c| !c.pages.is_empty());
     });

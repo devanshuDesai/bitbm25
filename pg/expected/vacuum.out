@@ -180,3 +180,42 @@ injection_points_detach
                        
 (1 row)
 
+
+starting permutation: s1_delete_m s1_vacuum_m s2_insert_big s3_wake s1_count_m
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s1_delete_m: DELETE FROM m WHERE id <= 10;
+step s1_vacuum_m: VACUUM m; <waiting ...>
+step s2_insert_big: INSERT INTO m VALUES (101, 'apple ' || repeat('b ', 300000)); <waiting ...>
+step s3_wake: SELECT injection_points_wakeup('bitbm25-bulkdelete-after-flush');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s1_vacuum_m: <... completed>
+step s2_insert_big: <... completed>
+step s1_count_m: SELECT count(*), bool_or(id = 101) AS new_row, bool_or(id <= 10) AS dead_row FROM (SELECT id FROM m WHERE body ==> 'apple' OFFSET 0) x;
+count|new_row|dead_row
+-----+-------+--------
+   81|t      |f       
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+

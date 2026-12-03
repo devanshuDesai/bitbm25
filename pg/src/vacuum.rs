@@ -178,5 +178,5 @@ fn merge(index: &PgRelation, parts: Vec<bitbm25::Part>, budget: usize) -> Option
     };
     let (chain, crc, claims) = w.finish().unwrap_or_else(raise);
     injection_point(c"bitbm25-merge-after-write");
-    Some((SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc }, claims))
+    Some((SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) }, claims))
 }

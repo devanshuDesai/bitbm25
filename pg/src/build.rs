@@ -135,21 +135,13 @@ pub(crate) fn build(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sy
     };
     // SAFETY: table_index_build_scan's body: the heap AM's range scan over every block, calling
     // back with each row's TID (HOT chain roots) and index value.
+    // (through pgrx's guard: a cancel raised inside the scan must unwind through this frame, so
+    // that the scratch directory and the builder are dropped)
     let heap_tuples = unsafe {
         let am = (*heap).rd_tableam;
-        (*am).index_build_range_scan.expect("heap AM has index_build_range_scan")(
-            heap,
-            index.as_ptr(),
-            info,
-            true,
-            false,
-            true,
-            0,
-            pg_sys::InvalidBlockNumber,
-            Some(callback),
-            (&mut state as *mut State).cast(),
-            std::ptr::null_mut(),
-        )
+        let scan = (*am).index_build_range_scan.expect("heap AM has index_build_range_scan");
+        let (index_ptr, state_ptr) = (index.as_ptr(), (&mut state as *mut State).cast());
+        pg_sys::ffi::pg_guard_ffi_boundary(|| scan(heap, index_ptr, info, true, false, true, 0, pg_sys::InvalidBlockNumber, Some(callback), state_ptr, std::ptr::null_mut()))
     };
     if state.rows > 0 {
         state.cut();
@@ -200,6 +192,6 @@ pub(crate) fn publish(index: &PgRelation, path: &PathBuf, seg: &Segment) {
     std::io::copy(&mut f, &mut w).unwrap_or_else(|e| error!("could not copy {}: {e}", path.display()));
     let (chain, crc, claims) = w.finish().unwrap_or_else(|e| error!("{e}"));
     let info = seg.info();
-    let entry = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc };
+    let entry = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
     swap(index, Delta::AddSegment { seg: entry, flushed: None, claims });
 }

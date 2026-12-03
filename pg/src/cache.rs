@@ -113,7 +113,15 @@ fn build(rel: &PgRelation, e: &SegmentEntry, path: &Path) -> io::Result<()> {
     // SAFETY: a buffer of the size asked for.
     unsafe { pg_sys::pg_strong_random(rand.as_mut_ptr().cast(), 4) };
     let tmp = PathBuf::from(format!("{}.tmp.{}.{:08x}", path.display(), std::process::id(), u32::from_le_bytes(rand)));
-    let result = (|| {
+    // removed however the build ends (a cancel unwinds through here), unless it was renamed
+    struct Temp<'a>(&'a Path);
+    impl Drop for Temp<'_> {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(self.0);
+        }
+    }
+    let _temp = Temp(&tmp);
+    (|| {
         let mut w = Crc(BufWriter::new(File::create(&tmp)?), crc32fast::Hasher::new());
         match copy_chain(rel, &e.chain, Kind::Segment, &mut w) {
             Ok(r) => r?,
@@ -128,11 +136,7 @@ fn build(rel: &PgRelation, e: &SegmentEntry, path: &Path) -> io::Result<()> {
         Segment::open(&tmp)?.verify()?;
         file.sync_all()?;
         fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+    })()
 }
 
 /// The CRC32 of a cache file's bytes, if it exists (for `bitbm25.verify`).

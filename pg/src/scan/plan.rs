@@ -210,6 +210,11 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         if top.len() > 1 {
             unsupported("more than one ==> on one table");
         }
+        // (the parent's own index is no index of its children's rows, and a partitioned table's
+        // has no pages at all)
+        if (*rte).inh {
+            unsupported("==> on a partitioned table or an inheritance parent");
+        }
         if !(*(*root).parse).onConflict.is_null() {
             unsupported("==> in INSERT ... ON CONFLICT");
         }

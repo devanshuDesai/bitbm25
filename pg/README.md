@@ -110,9 +110,28 @@ index is rebuilt; inserts and VACUUM go on with the options it was built with.
 - No phrases or positions, no prefix, wildcard, fuzzy or range terms, no highlighting.
 - One `==>` per table in a query, not under SQL `OR`; query text can't come from another table.
 - Heap tables only. Builds and scans are single-threaded.
+- A partitioned table or an inheritance parent is refused by `==>`; search each partition (or
+  `ONLY parent`) by name.
 - On a replica, a query that reads pages the primary has since reused, or a count that a merge
   overtakes, fails with SQLSTATE 40001 and should be retried. `hot_standby_feedback = on` keeps the
   first from happening outside feedback lag.
+- Rows in the pending list are searched through a segment each backend builds in memory, again
+  after every insert by anyone: a table under steady inserts pays up to
+  `max_mutable_segment_size` of text analysis per backend per change. Lower the option, or
+  expect slower queries, on such tables.
+- Cache files are per server, not replicated: after a failover (or a restore) every segment's file
+  is rebuilt from the index's pages by the first backend that needs it, and a `statement_timeout`
+  shorter than one segment's copy keeps cancelling that. Run one query without the timeout first.
+- A backend lets go of the cache files of merged-away segments when it next opens the index, so
+  idle pooled connections can hold deleted files' disk space.
+- BM25 statistics count every row of the table, as any index's statistics do: under row-level
+  security, scores still reflect the terms of rows the policy hides.
+- Under `unicode`, a run of CJK ideographs is split into single ideographs, so a multi-ideograph
+  word is a phrase and is refused; `whitespace` keeps it whole.
+- A writer that runs out of room to record its pages (very many crashed writers since the last
+  VACUUM) fails with `bitbm25 metapage is full`; VACUUM clears it.
+- Untested this round: temporary tables, `pg_upgrade`, databases created from a template that has
+  an index, logical replication.
 - Not yet measured: write throughput under load, memory.
 
 The order planned for the rest: positions (phrases, `NEAR`, spans); term expansion (prefix,

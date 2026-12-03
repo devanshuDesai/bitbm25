@@ -67,5 +67,26 @@ for my $case (map { [@$_, 1], [@$_, 0] } @cases) {
 	check("$name, after more work");
 	is($sql->(q{SELECT unaccounted FROM bitbm25.test_page_accounting('t_idx'::regclass)}), '0', "$name: and still none");
 }
+
+# wal_level = minimal (this cluster's): an index built in its own transaction skips WAL and is
+# synced at commit. Nothing of it may be in the WAL then, or a crash replays a stale page over
+# the synced file: a fresh metapage, and an index that answers as if it were empty.
+$node->append_conf('postgresql.conf', 'wal_skip_threshold = 0');
+$node->reload;
+is($sql->('SHOW wal_level'), 'minimal', 'the cluster runs at wal_level = minimal');
+$sql->(qq{
+	DROP TABLE IF EXISTS t;
+	CREATE TABLE t (id int, body text);
+	INSERT INTO t SELECT $rows FROM generate_series(1, 3000) g;
+	CHECKPOINT;
+	CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+});
+$node->stop('immediate');
+$node->start;
+check('an index built at wal_level = minimal, after a crash');
+$sql->(qq{REINDEX INDEX t_idx; INSERT INTO wal_flush VALUES (2);});
+$node->stop('immediate');
+$node->start;
+check('and rebuilt, after a crash');
 $node->stop;
 done_testing();

@@ -77,12 +77,13 @@ fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Clai
         let new = (!fits).then(|| {
             // a free page, unless noting it would crowd the metapage: then a new block, which
             // needs no note (the manifest doesn't list it free)
-            if let Some(&free) = free_now(index, &m, 1).first() {
+            let free = free_now(index, &m, 1);
+            if let Some(block) = free.pages().next() {
                 let mut held = m.clone();
-                hold_for_pending(&mut held, &[free], None);
+                hold_for_pending(&mut held, &free, None);
                 if meta::has_room(&held) {
                     m = held;
-                    return free;
+                    return block;
                 }
             }
             extend(index, &mut m, 1)[0]
@@ -174,7 +175,7 @@ pub(crate) fn flush_all(index: &PgRelation, _guard: &StructureGuard) {
     let info = b.write_to(&mut bytes).unwrap_or_else(raise);
     let (chain, crc, claimed) = write_exact(index, Kind::Segment, &bytes, || crate::inject::injection_point(c"bitbm25-flush-after-claim"));
     crate::inject::injection_point(c"bitbm25-flush-after-write");
-    let seg = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc };
+    let seg = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: claimed.pages.clone() };
     let flushed = Flushed { head: p.tail, rows: s.rows.len() as u64, bytes: s.rows.iter().map(|r| r.1.len() as u64).sum(), pages: s.pages, overflow: s.overflow };
     swap(index, Delta::AddSegment { seg, flushed: Some(flushed), claims: vec![claimed] });
 }

@@ -4,7 +4,7 @@
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
-use crate::page::chain::{read_chain, ChainRef};
+use crate::page::chain::{copy_chain, read_chain, ChainRef};
 use crate::page::manifest::read_manifest;
 use crate::page::meta::read_meta;
 use crate::page::stamp::Kind;
@@ -14,16 +14,35 @@ fn corrupt(index: &PgRelation, what: &str, chain: &ChainRef, detail: String) -> 
     unreachable!()
 }
 
+/// A sink that only computes the CRC32 of what is written to it.
+struct Crc(crc32fast::Hasher);
+impl std::io::Write for Crc {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.update(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(crate) fn verify(oid: pg_sys::Oid) {
     let index = crate::am::open_bitbm25_index(oid);
     let meta = read_meta(&index);
     let m = read_manifest(&index, &meta);
     crate::pending::read_pending(&index, &meta.pending); // raises on a bad stamp or CRC
     for e in &m.segments {
-        let bytes = read_chain(&index, &e.chain, Kind::Segment).unwrap_or_else(|err| corrupt(&index, "segment", &e.chain, format!("{err:?}")));
-        if crc32fast::hash(bytes.as_ref()) != e.header_crc {
+        // the pages' bytes, streamed through a CRC (a segment can be larger than memory)
+        let mut crc = Crc(crc32fast::Hasher::new());
+        match copy_chain(&index, &e.chain, Kind::Segment, &mut crc) {
+            Ok(_) => {}
+            Err(err) => corrupt(&index, "segment", &e.chain, format!("{err:?}")),
+        }
+        if crc.0.finalize() != e.header_crc {
             corrupt(&index, "segment", &e.chain, "its bytes differ from what was written (CRC)".into());
         }
+        // the cache file: the same bytes (built from the pages now if there is none), and the
+        // engine's own checks of the segment, on the mapped file
         let path = crate::cache::segment_path(&index, meta.incarnation, e);
         match crate::cache::file_crc(&path) {
             Some(Ok(crc)) if crc != e.header_crc => {
@@ -32,7 +51,7 @@ pub(crate) fn verify(oid: pg_sys::Oid) {
             Some(Err(err)) => error!("could not read {}: {err}", path.display()),
             _ => {}
         }
-        let seg = bitbm25::Segment::from_bytes(std::sync::Arc::new(bytes)).unwrap_or_else(|err| corrupt(&index, "segment", &e.chain, err.to_string()));
+        let seg = crate::cache::ensure(&index, meta.incarnation, e);
         seg.verify().unwrap_or_else(|err| corrupt(&index, "segment", &e.chain, err.to_string()));
         if let Some(c) = e.exclusion {
             let b = read_chain(&index, &c, Kind::Exclusion).unwrap_or_else(|err| corrupt(&index, "exclusion", &c, format!("{err:?}")));

@@ -147,9 +147,9 @@ mod bitbm25 {
             chain_pages(&rel, &chain, kind).into_iter().for_each(|p| mark(p, REACHABLE));
         }
         crate::pending::pages(&rel, &meta.pending).into_iter().for_each(|p| mark(p, REACHABLE));
-        m.free.iter().for_each(|&p| mark(p, FREE));
-        m.retired.iter().flat_map(|r| r.pages.iter()).for_each(|&p| mark(p, RETIRED));
-        meta.in_flight.iter().flat_map(|c| c.pages.iter()).for_each(|&p| mark(p, CLAIMED));
+        m.free.pages().for_each(|p| mark(p, FREE));
+        m.retired.iter().flat_map(|r| r.pages.pages()).for_each(|p| mark(p, RETIRED));
+        meta.in_flight.iter().flat_map(|c| c.pages.pages()).for_each(|p| mark(p, CLAIMED));
         let count = |f: &dyn Fn(u8) -> bool| state.iter().filter(|&&s| f(s)).count() as i64;
         for (p, &s) in state.iter().enumerate() {
             // (a free page a claim holds is the claim's; one the pending list took is in use)
@@ -172,6 +172,13 @@ mod bitbm25 {
     #[pg_extern]
     fn test_corpus(n: i32, seed: i64, max_len: i32) -> SetOfIterator<'static, String> {
         SetOfIterator::new(::bitbm25::oracle::corpus(n as usize, seed as u64, max_len as u64))
+    }
+
+    /// How many blocks the index's metapage has handed out or recorded.
+    #[pg_extern]
+    fn test_blocks(index: pg_sys::Oid) -> i64 {
+        let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+        crate::page::meta::read_meta(&rel).blocks as i64
     }
 
     /// How many segments the index has.
@@ -254,7 +261,7 @@ mod bitbm25 {
         let mut w = crate::page::chain::ChainWriter::new(rel, crate::page::stamp::Kind::Segment, id, crate::page::chain::WriteMode::Shared);
         w.write_all(&vec![7u8; bytes]).unwrap();
         let (chain, crc, claims) = w.finish().unwrap();
-        let seg = crate::page::manifest::SegmentEntry { chain, rows: 1, format_version: 6, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc };
+        let seg = crate::page::manifest::SegmentEntry { chain, rows: 1, format_version: 6, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
         let d = match replace {
             None => crate::page::manifest::Delta::AddSegment { seg: seg.clone(), flushed: None, claims },
             Some(old) => crate::page::manifest::Delta::ReplaceSegments { inputs: vec![old], output: Some(seg.clone()), claims },
@@ -285,7 +292,7 @@ mod bitbm25 {
     #[pg_extern]
     fn test_is_free(index: pg_sys::Oid, block: i64) -> bool {
         let rel = open(index);
-        crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel)).free.contains(&(block as u32))
+        crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel)).free.contains(block as u32)
     }
 
     /// Flips a byte of block `block`'s data, WAL-logged (to test `verify`).

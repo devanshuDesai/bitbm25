@@ -130,6 +130,20 @@ is($s->(q{SELECT count(*) FROM j WHERE body ==> 'apple'}), '1500', 'and the retr
 like($err, qr/ERROR:\s+40001/, 'count on standby, a flush: cancelled with 40001');
 is($s->(q{SELECT count(*) FROM k WHERE body ==> 'apple'}), '1500', 'and the retry is exact');
 
+# A claim in flight on the primary when the standby takes over. Extending a file is not in the
+# WAL: the claimed blocks, never written, are past the end of the standby's file, though its
+# metapage has them handed out.
+$p->(qq{
+	CREATE TABLE w (id int, body text);
+	CREATE INDEX w_idx ON w USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072);
+	INSERT INTO w SELECT $rows FROM generate_series(1, 500) g;
+});
+my $writer = $primary->background_psql('postgres', on_error_stop => 0);
+$writer->query_safe("SELECT injection_points_set_local(); SELECT injection_points_attach('bitbm25-flush-after-claim', 'wait');");
+$writer->query_until(qr/started/, "\\echo started\nINSERT INTO w VALUES (0, repeat('big ', 40000));\n");
+$primary->wait_for_event('client backend', 'bitbm25-flush-after-claim');
+$p->('CREATE TABLE wal_flush (x int)');    # a commit, which flushes the WAL that holds the claim
+
 # promotion wipes cache
 my $stamp = $standby->data_dir . '/bitbm25_cache/STAMP';
 my $before = slurp_file($stamp);
@@ -141,6 +155,24 @@ isnt(slurp_file($stamp), $before, 'the cache is stamped with the new timeline');
 ok(!-e $standby->data_dir . '/bitbm25_cache/old-marker', 'and what the old timeline cached is gone');
 $s->("INSERT INTO t SELECT $rows FROM generate_series(900001, 900100) g; VACUUM t;");
 is($s->(q{SELECT bitbm25.test_check('t_idx'::regclass, 'a1 OR b2')}), 'ok', 'and the promoted server writes and vacuums');
+
+# the promoted server writes on: no block gets two owners, none is lost
+my ($size, $handed_out) = split /\|/, $s->(q{SELECT pg_relation_size('w_idx') / 8192, bitbm25.test_blocks('w_idx'::regclass)});
+cmp_ok($size, '<', $handed_out, "after promotion w_idx's file has $size blocks and its metapage has handed out $handed_out");
+# (a snapshot from before the writes: what they retire stays retired)
+my $reader = $standby->background_psql('postgres');
+$reader->query_safe('BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM w;');
+$s->("INSERT INTO w SELECT $rows FROM generate_series(1001, 1600) g");
+$s->("INSERT INTO w VALUES (-1, repeat('big ', 40000))");
+$s->('VACUUM w');
+is($s->(q{SELECT unaccounted || ' ' || in_flight FROM bitbm25.test_page_accounting('w_idx'::regclass)}), '0 0', 'the pending pages it took were not the dead claim\'s: none is both retired and free');
+$reader->query_safe('COMMIT');
+$reader->quit;
+$s->("INSERT INTO w SELECT $rows FROM generate_series(2001, 2600) g");
+is($s->(q{SELECT unaccounted || ' ' || in_flight FROM bitbm25.test_page_accounting('w_idx'::regclass)}), '0 0', 'every block of it is accounted for, once');
+is($s->(q{SELECT bitbm25.test_check('w_idx'::regclass, 'a1 OR big')}), 'ok', 'and its results are exact');
+$s->(q{SELECT bitbm25.verify('w_idx'::regclass)});
 $standby->stop;
-$primary->stop;
+$primary->stop('immediate');
+eval { $writer->quit };
 done_testing();

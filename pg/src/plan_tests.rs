@@ -115,6 +115,53 @@ mod tests {
         plan("EXECUTE p");
     }
 
+    /// The operator is found through the index's operator class, not by its name on the search
+    /// path: a schema-qualified `OPERATOR(...)`, a function with its own search_path and a
+    /// materialized view's refresh (which runs with a restricted one) all plan the scan.
+    #[pg_test]
+    fn operator_found_off_the_search_path() {
+        setup();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
+        let schema: String = Spi::get_one("SELECT oprnamespace::regnamespace::text FROM pg_operator WHERE oprname = '==>'").unwrap().unwrap();
+        let table: String = Spi::get_one("SELECT 't'::regclass::oid::regclass::text").unwrap().unwrap();
+        let here: String = Spi::get_one("SELECT relnamespace::regnamespace::text FROM pg_class WHERE oid = 't'::regclass").unwrap().unwrap();
+        let _ = table;
+        let want: i64 = Spi::get_one("SELECT count(*) FROM (SELECT id FROM t WHERE body ==> 'apple' OFFSET 0) x").unwrap().unwrap();
+        assert!(want > 0);
+        Spi::run("CREATE MATERIALIZED VIEW apples AS SELECT id FROM t WHERE body ==> 'apple'").unwrap();
+        Spi::run("REFRESH MATERIALIZED VIEW apples").unwrap();
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM apples").unwrap().unwrap(), want);
+        Spi::run("SET search_path = pg_catalog").unwrap();
+        let n: i64 = Spi::get_one(&format!("SELECT count(*) FROM (SELECT id FROM {here}.t WHERE body OPERATOR({schema}.==>) 'apple' OFFSET 0) x")).unwrap().unwrap();
+        assert_eq!(n, want);
+    }
+
+    /// A partition is searched through its own index. The partitioned table is refused: its
+    /// index has no pages, and one scan's scores and counts don't span partitions yet.
+    #[pg_test(error = "==> on a partitioned table or an inheritance parent is not supported yet")]
+    fn partitioned_table() {
+        Spi::run("CREATE TABLE p (id int, body text) PARTITION BY RANGE (id)").unwrap();
+        Spi::run("CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100); CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (100) TO (200)").unwrap();
+        Spi::run("INSERT INTO p SELECT g, CASE WHEN g % 3 = 0 THEN 'apple ' ELSE 'pear ' END || g FROM generate_series(0, 199) g").unwrap();
+        Spi::run("CREATE INDEX p_idx ON p USING bitbm25 (body)").unwrap();
+        let n: i64 = Spi::get_one("SELECT count(*) FROM p1 WHERE body ==> 'apple'").unwrap().unwrap();
+        assert_eq!(n, 34);
+        let top: i32 = Spi::get_one("SELECT id FROM p2 WHERE body ==> 'apple' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 1").unwrap().unwrap();
+        assert!(top >= 100 && top % 3 == 0);
+        Spi::run("SELECT id FROM p WHERE body ==> 'apple'").unwrap();
+    }
+
+    /// An inheritance parent is refused too (its scan would leave out its children's rows);
+    /// `ONLY` searches the parent alone.
+    #[pg_test(error = "==> on a partitioned table or an inheritance parent is not supported yet")]
+    fn inheritance_parent() {
+        setup();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body); CREATE TABLE kid () INHERITS (t); INSERT INTO kid SELECT * FROM t").unwrap();
+        let alone: i64 = Spi::get_one("SELECT count(*) FROM (SELECT id FROM ONLY t WHERE body ==> 'apple' OFFSET 0) x").unwrap().unwrap();
+        assert!(alone > 0);
+        Spi::run("SELECT id FROM t WHERE body ==> 'apple'").unwrap();
+    }
+
     #[pg_test]
     fn expression_index() {
         setup();

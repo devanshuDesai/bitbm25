@@ -6,13 +6,22 @@ pub(crate) mod plan;
 
 use pgrx::prelude::*;
 
-/// The `==>` operator's oid, if the extension is installed in this database.
+/// The `==>` operator's oid, if the extension is installed in this database: strategy 1 of the
+/// access method's default operator class for text. Not looked up by name: the search path need
+/// not hold the extension's schema (a schema-qualified `OPERATOR(...)`, a function with its own
+/// search_path, a materialized view's refresh).
 pub(crate) fn match_operator() -> Option<pg_sys::Oid> {
-    // SAFETY: a catalog lookup by name; missing_ok makes it return InvalidOid.
+    // SAFETY: catalog lookups that return InvalidOid for what isn't there.
     let oid = unsafe {
-        let mut names = pgrx::PgList::<pg_sys::Node>::new();
-        names.push(pg_sys::makeString(c"==>".as_ptr() as *mut _).cast());
-        pg_sys::LookupOperName(std::ptr::null_mut(), names.as_ptr(), pg_sys::TEXTOID, pg_sys::TEXTOID, true, -1)
+        let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
+        if am == pg_sys::InvalidOid {
+            return None;
+        }
+        let class = pg_sys::GetDefaultOpClass(pg_sys::TEXTOID, am);
+        if class == pg_sys::InvalidOid {
+            return None;
+        }
+        pg_sys::get_opfamily_member(pg_sys::get_opclass_family(class), pg_sys::TEXTOID, pg_sys::TEXTOID, 1)
     };
     (oid != pg_sys::InvalidOid).then_some(oid)
 }

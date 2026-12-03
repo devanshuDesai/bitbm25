@@ -4,7 +4,7 @@
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
-use super::alloc::Claim;
+use super::alloc::{Claim, Runs};
 use super::chain::ChainRef;
 use super::stamp::{Kind, Stamp};
 use super::{format_page, page_data, Buf, CAPACITY, DATA_START};
@@ -117,9 +117,9 @@ fn encode(m: &Meta) -> Vec<u8> {
     o.u32(m.in_flight.len() as u32);
     for c in &m.in_flight {
         o.u32(c.owner.into_inner());
-        let runs = super::alloc::runs(&c.pages);
+        let runs = c.pages.runs();
         o.u32(runs.len() as u32);
-        for (start, len) in runs {
+        for &(start, len) in runs {
             (o.u32(start), o.u32(len));
         }
     }
@@ -152,11 +152,8 @@ fn decode(b: &[u8]) -> Meta {
         .map(|_| {
             let owner = pg_sys::TransactionId::from(i.u32());
             let runs = i.u32();
-            let pages = (0..runs).flat_map(|_| {
-                let (start, len) = (i.u32(), i.u32());
-                start..start + len
-            });
-            Claim { owner, pages: pages.collect(), unused: Vec::new() }
+            let pages = Runs::from_runs((0..runs).map(|_| (i.u32(), i.u32())).collect());
+            Claim { owner, pages, unused: Runs::default() }
         })
         .collect();
     Meta { layout_version, incarnation, analyzer_text, analysis_version, k1, b, tuning, next_chain_id, generation, pending, manifest, blocks, in_flight }
@@ -188,6 +185,11 @@ pub(crate) fn bytes_of(m: &Meta) -> Vec<u8> {
         error!("bitbm25 metapage is full ({} pages in flight)", m.in_flight.iter().map(|c| c.pages.len()).sum::<usize>());
     }
     bytes
+}
+
+/// How many bytes of the metapage `m` takes.
+pub(crate) fn encoded_len(m: &Meta) -> usize {
+    encode(m).len()
 }
 
 /// Whether `m` leaves half the metapage for the claims of writers that can't do without one.

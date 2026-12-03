@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
-use super::alloc::{claim, Claim};
+use super::alloc::{claim, Claim, Runs};
 use super::stamp::{self, Kind, Stamp};
 use super::{critical, format_page, page_data, Buf, CAPACITY};
 
@@ -49,7 +49,10 @@ pub(crate) struct Bulk {
     pub(crate) next: pg_sys::BlockNumber,
 }
 
-/// Pages claimed at a time.
+/// Pages claimed at a time, at least: a chain claims a quarter of its length so far when that is
+/// more. Each claim can be a run of its own in the metapage (other writers extend the file in
+/// between), and the metapage holds about a thousand runs; growing steps keep a chain of any
+/// length within a few dozen, for at most a quarter more pages claimed than written.
 const CLAIM: u32 = 64;
 
 pub(crate) struct ChainWriter<'a> {
@@ -108,8 +111,8 @@ impl<'a> ChainWriter<'a> {
             WriteMode::Shared => {
                 if self.unused.is_empty() {
                     assert!(!self.preset, "a chain outgrew the pages given for it");
-                    let c = claim(self.rel, CLAIM);
-                    self.unused.extend(c.pages.iter().copied());
+                    let c = claim(self.rel, CLAIM.max(self.pages / 4));
+                    self.unused.extend(c.pages.pages());
                     self.claims.push(c);
                 }
                 self.unused.pop_front().expect("just claimed")
@@ -159,8 +162,9 @@ impl<'a> ChainWriter<'a> {
         let r = ChainRef { first: self.first, chain_id: self.chain_id, bytes: self.bytes, pages: self.pages };
         let crc = std::mem::take(&mut self.crc).finalize();
         let mut claims = std::mem::take(&mut self.claims);
+        let left = Runs::from_pages(self.unused.iter().copied());
         for c in &mut claims {
-            c.unused = c.pages.iter().copied().filter(|p| self.unused.contains(p)).collect();
+            c.unused = c.pages.both(&left);
         }
         Ok((r, crc, claims))
     }
@@ -209,7 +213,7 @@ pub(crate) fn write_exact(rel: &PgRelation, kind: Kind, bytes: &[u8], claimed: i
     let id = super::meta::new_chain_id(rel);
     let c = claim(rel, bytes.len().div_ceil(CAPACITY).max(1) as u32);
     claimed();
-    let mut w = ChainWriter::with_pages(rel, kind, id, c.pages.clone());
+    let mut w = ChainWriter::with_pages(rel, kind, id, c.pages.pages().collect());
     w.write_all(bytes).expect("writing pages");
     let (chain, crc, _) = w.finish().expect("writing pages");
     (chain, crc, c)

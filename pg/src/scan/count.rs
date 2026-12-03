@@ -387,8 +387,10 @@ impl Visibility for HeapVisibility {
             fetched += 1;
             let mut tid = unpack(id);
             let (mut call_again, mut all_dead) = (false, false);
-            // SAFETY: as above; the slot is the heap's own.
-            if unsafe { fetch_tuple(self.fetch, &mut tid, self.snapshot, self.slot, &mut call_again, &mut all_dead) } {
+            // SAFETY: as above; the slot is the heap's own. Through pgrx's guard: under
+            // SERIALIZABLE the fetch can raise a serialization failure, which must unwind the
+            // engine's frames above this one rather than jump over them.
+            if unsafe { pg_sys::ffi::pg_guard_ffi_boundary(|| fetch_tuple(self.fetch, &mut tid, self.snapshot, self.slot, &mut call_again, &mut all_dead)) } {
                 n += 1;
             }
         }

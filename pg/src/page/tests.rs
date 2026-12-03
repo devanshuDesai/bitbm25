@@ -58,7 +58,7 @@ mod tests {
         let mut w = ChainWriter::new(&idx, Kind::Segment, 9, WriteMode::Shared);
         w.write_all(&bytes(30_000)).unwrap();
         let (r, _, claims) = w.finish().unwrap();
-        let second = claims.iter().flat_map(|c| c.pages.iter().copied()).nth(1).unwrap();
+        let second = claims.iter().flat_map(|c| c.pages.pages()).nth(1).unwrap();
         let mut s = read_stamp(&idx, second);
         s.chain_id = 12345;
         write_stamp_for_test(&idx, second, s);
@@ -74,7 +74,7 @@ mod tests {
         let mut w = ChainWriter::new(&idx, Kind::Exclusion, 11, WriteMode::Shared);
         w.write_all(&bytes(20_000)).unwrap();
         let (_, _, claims) = w.finish().unwrap();
-        let used: Vec<u32> = claims.iter().flat_map(|c| c.pages.iter().copied()).take(3).collect();
+        let used: Vec<u32> = claims.iter().flat_map(|c| c.pages.pages()).take(3).collect();
         let sizes: Vec<usize> = used.iter().map(|&b| crate::page::chain::page_data_len(&idx, b)).collect();
         assert_eq!(sizes.iter().sum::<usize>(), 20_000, "pd_lower bounds exactly the data written");
         assert_eq!(read_stamp(&idx, 0).kind, Kind::Meta as u8);
@@ -93,7 +93,7 @@ mod tests {
 
     // ---- Task 14: manifest, claims, free list ----
 
-    use crate::page::alloc::{claim, Claim};
+    use crate::page::alloc::{claim, Claim, Runs};
     use crate::page::manifest::{read_manifest, structure_lock, swap, Delta, Flushed, SegmentEntry};
     use crate::page::meta::PendingPos;
 
@@ -103,14 +103,14 @@ mod tests {
         let mut w = ChainWriter::new(idx, Kind::Segment, id, WriteMode::Shared);
         w.write_all(&bytes(bytes_len)).unwrap();
         let (chain, crc, claims) = w.finish().unwrap();
-        (SegmentEntry { chain, rows, format_version: 6, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc }, claims)
+        (SegmentEntry { chain, rows, format_version: 6, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) }, claims)
     }
 
     #[pg_test]
     fn claims_never_collide() {
         let idx = index();
         let (a, b) = (claim(&idx, 10), claim(&idx, 10));
-        let mut all: Vec<u32> = a.pages.iter().chain(&b.pages).copied().collect();
+        let mut all: Vec<u32> = a.pages.pages().chain(b.pages.pages()).collect();
         all.sort_unstable();
         all.dedup();
         assert_eq!(all.len(), 20);
@@ -131,7 +131,7 @@ mod tests {
         let ids: Vec<u64> = read_manifest(&idx, &read_meta(&idx)).segments.iter().map(|s| s.chain.chain_id).collect();
         assert_eq!(ids, vec![merged.chain.chain_id, b.chain.chain_id], "the merge replaced A where it stood, and B stayed");
         let m = read_manifest(&idx, &read_meta(&idx));
-        assert!(m.retired.iter().any(|r| r.pages.contains(&a.chain.first)), "A's pages are retired");
+        assert!(m.retired.iter().any(|r| r.pages.contains(a.chain.first)), "A's pages are retired");
         assert!(read_meta(&idx).in_flight.is_empty(), "every claim was published");
     }
 
@@ -139,13 +139,13 @@ mod tests {
     /// next ones handed out: none is lost.
     #[pg_test]
     fn blocks_extended_before_an_error_are_reused() {
-        use crate::page::alloc::{claim, Claim};
+        use crate::page::alloc::{claim, Claim, Runs};
         let idx = index();
         // a metapage with no room for one more claim
         crate::page::meta::update_meta(&idx, |m| {
             let mut owner = 1_000u32;
             while crate::page::meta::bytes_of(m).len() + 16 <= crate::page::CAPACITY {
-                m.in_flight.push(Claim { owner: pg_sys::TransactionId::from(owner), pages: vec![owner], unused: Vec::new() });
+                m.in_flight.push(Claim { owner: pg_sys::TransactionId::from(owner), pages: Runs::from_pages([owner]), unused: Runs::default() });
                 owner += 2;
             }
         });
@@ -157,10 +157,18 @@ mod tests {
         })
         .catch_others(|_| true)
         .execute();
-        assert!(failed && size() == before + 5, "the claim extended the file, then found the metapage full");
+        assert!(failed && size() == before, "a claim the metapage has no room for is refused before the file grows");
         crate::page::meta::update_meta(&idx, |m| m.in_flight.clear());
+        // five blocks a crash left past the recorded size
+        for _ in 0..5 {
+            // SAFETY: P_NEW extends the relation by a zeroed block.
+            unsafe {
+                let buf = pg_sys::ReadBufferExtended(idx.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM, pg_sys::InvalidBlockNumber, pg_sys::ReadBufferMode::RBM_NORMAL, std::ptr::null_mut());
+                pg_sys::ReleaseBuffer(buf);
+            }
+        }
         let c = claim(&idx, 7);
-        assert_eq!(c.pages, (before..before + 7).collect::<Vec<_>>(), "the five blocks left behind come first");
+        assert_eq!(c.pages.pages().collect::<Vec<_>>(), (before..before + 7).collect::<Vec<_>>(), "the five blocks left behind come first");
         assert_eq!(size(), before + 7);
     }
 
@@ -188,7 +196,7 @@ mod tests {
         let m = read_manifest(&idx, &read_meta(&idx));
         assert_eq!(m.free.len(), claimed - 1, "all but the segment's page are free (the manifest claims its own)");
         let again = claim(&idx, 5);
-        assert!(again.pages.iter().all(|p| m.free.contains(p)), "claims take free pages first");
+        assert!(again.pages.pages().all(|p| m.free.contains(p)), "claims take free pages first");
     }
 
     #[pg_test]
@@ -203,8 +211,89 @@ mod tests {
         });
         swap(&idx, Delta::ReclaimInFlight);
         let m = read_manifest(&idx, &read_meta(&idx));
-        assert!(lost.pages.iter().all(|p| m.free.contains(p)));
+        assert!(lost.pages.pages().all(|p| m.free.contains(p)));
         assert!(read_meta(&idx).in_flight.is_empty());
+    }
+
+    /// How many runs of blocks the metapage's in-flight list holds.
+    fn in_flight_runs(idx: &PgRelation) -> usize {
+        read_meta(idx).in_flight.iter().map(|c| c.pages.runs().len()).sum()
+    }
+
+    /// A claim of these pages by a writer that is long gone.
+    fn dead_claim(owner: u32, pages: Vec<u32>) -> Claim {
+        Claim { owner: pg_sys::TransactionId::from(owner), pages: Runs::from_pages(pages), unused: Runs::default() }
+    }
+
+    /// A merge writes for a long time while inserts extend the file for the pending list, so
+    /// each of its claims is a run of its own in the metapage, which holds about a thousand. A
+    /// chain claims in steps that grow with it, and stays within a few dozen runs at any length.
+    #[pg_test]
+    fn a_long_chain_claims_in_growing_steps() {
+        let idx = index();
+        let mut w = ChainWriter::new(&idx, Kind::Segment, crate::page::meta::new_chain_id(&idx), WriteMode::Shared);
+        let page = bytes(crate::page::CAPACITY);
+        for _ in 0..4096 {
+            w.write_all(&page).unwrap();
+            // (a pending page's block, as an insert takes one)
+            update_meta(&idx, |m| {
+                crate::page::alloc::extend(&idx, m, 1);
+            });
+        }
+        let runs = in_flight_runs(&idx);
+        assert!(runs <= 24, "a chain of 4,096 pages is recorded as {runs} runs");
+        let (chain, _, claims) = w.finish().unwrap();
+        assert_eq!(chain.pages, 4096);
+        assert!(claims.iter().map(|c| c.pages.len()).sum::<usize>() < 4096 * 5 / 4 + 64, "and claims at most a quarter more than it writes");
+    }
+
+    /// After a failover (or a crash, or a restore) the file can be shorter than the blocks the
+    /// metapage has handed out: extending it isn't in the WAL. New blocks come after every block
+    /// handed out, not from the shorter file's end, where they would have two owners.
+    #[pg_test]
+    fn blocks_past_the_end_of_the_file_are_not_handed_out_twice() {
+        let idx = index();
+        let size = || unsafe { pg_sys::RelationGetNumberOfBlocksInFork(idx.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM) };
+        let end = size();
+        // ten blocks a writer that is gone had claimed, which the file doesn't have
+        update_meta(&idx, |m| {
+            m.in_flight.push(dead_claim(3, (end..end + 10).collect()));
+            m.blocks = end + 10;
+        });
+        let c = crate::page::alloc::claim(&idx, 4);
+        let got: Vec<u32> = c.pages.pages().collect();
+        assert_eq!(got, (end + 10..end + 14).collect::<Vec<_>>(), "new blocks come after every block handed out");
+        assert_eq!(size(), end + 14);
+    }
+
+    /// With the metapage too full for a writer's claim, the swap that frees dead writers' claims
+    /// still goes through: it is the way out.
+    #[pg_test]
+    fn a_full_metapage_can_still_be_reclaimed() {
+        let idx = index();
+        let lock = structure_lock(&idx, true).unwrap();
+        let refused = |n: u32| {
+            pgrx::PgTryBuilder::new(|| {
+                claim(&idx, n);
+                false
+            })
+            .catch_others(|_| true)
+            .execute()
+        };
+        // dead writers' claims, each page a run, until a live writer's claim is refused
+        let mut at = 1_000_000u32;
+        while !refused(1) {
+            update_meta(&idx, |m| {
+                m.in_flight.retain(|c| c.owner != pg_sys::TransactionId::from(3u32));
+                m.in_flight.push(dead_claim(3, (1_000_000..at + 20).step_by(2).collect()));
+            });
+            at += 20;
+            assert!(at < 1_100_000, "the metapage never filled");
+        }
+        swap(&idx, Delta::ReclaimInFlight);
+        assert!(read_meta(&idx).in_flight.iter().all(|c| c.owner != pg_sys::TransactionId::from(3u32)), "the dead claim is gone");
+        assert!(!refused(8), "and writers can claim again");
+        drop(lock);
     }
 
     /// A large build claims thousands of pages in one transaction: its claims are one in-flight

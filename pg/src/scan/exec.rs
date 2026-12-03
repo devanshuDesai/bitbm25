@@ -115,7 +115,9 @@ pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg
     // SAFETY: an initialized expression and its scan's context.
     unsafe {
         let mut isnull = false;
-        let datum = (*query).evalfunc.expect("an ExprState evaluates")(query, econtext, &mut isnull);
+        // (through pgrx's guard: the expression may call a function that raises an error)
+        let eval = (*query).evalfunc.expect("an ExprState evaluates");
+        let datum = pg_sys::ffi::pg_guard_ffi_boundary(|| eval(query, econtext, &mut isnull));
         if isnull { String::new() } else { <&str as FromDatum>::from_polymorphic_datum(datum, false, pg_sys::TEXTOID).unwrap_or("").to_owned() }
     }
 }
@@ -128,8 +130,8 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         let heap = (*node).ss.ss_currentRelation;
         pg_sys::PredicateLockRelation(heap, (*estate).es_snapshot); // a no-op unless SERIALIZABLE
         let rel = PgRelation::from_pg(inner.index);
-        let view = crate::view::open_view(&rel);
         let text = query_text(inner.query, (*node).ss.ps.ps_ExprContext);
+        let view = crate::view::open_view(&rel);
         let q = bitbm25::Query::parse_tin(&view.options.analyzer, &text).unwrap_or_else(|e| raise(e, Context::QueryText));
         let search = Search::new(view.all_parts(), q)
             .unwrap_or_else(|e| raise(e, Context::QueryText))
