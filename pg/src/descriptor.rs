@@ -595,6 +595,27 @@ pub(crate) fn read_descriptor(rel: &PgRelation, meta: &crate::page::meta::Meta) 
     d
 }
 
+/// The engine schema of a cached descriptor, built once per descriptor (analyzers parsed once),
+/// not at every scan.
+pub(crate) fn engine_schema_of(d: &Arc<Descriptor>) -> Arc<bitbm25::Schema> {
+    use std::cell::RefCell;
+    use std::sync::Weak;
+    thread_local! {
+        static SCHEMAS: RefCell<Vec<(Weak<Descriptor>, Arc<bitbm25::Schema>)>> = const { RefCell::new(Vec::new()) };
+    }
+    SCHEMAS.with(|c| {
+        let mut c = c.borrow_mut();
+        let me = Arc::downgrade(d);
+        if let Some((_, s)) = c.iter().find(|(w, _)| w.ptr_eq(&me)) {
+            return s.clone();
+        }
+        c.retain(|(w, _)| w.strong_count() > 0);
+        let s = Arc::new(d.engine_schema());
+        c.push((me, s.clone()));
+        s
+    })
+}
+
 /// A new descriptor for `index` as its catalog defines it, before any path is discovered; the
 /// order field is the `order_field` option, else the first text field (the build may choose
 /// another before it writes its first segment: ruling R2).

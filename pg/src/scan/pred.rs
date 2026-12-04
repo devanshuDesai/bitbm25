@@ -208,7 +208,7 @@ impl Ctx<'_> {
             let (l, r) = args2(n)?;
             let keys: Vec<String> = match func.to_u32() {
                 pg_sys::F_JSONB_OBJECT_FIELD_TEXT => vec![const_text(r)?],
-                pg_sys::F_JSONB_EXTRACT_PATH_TEXT => const_text_array(r)?,
+                pg_sys::F_JSONB_EXTRACT_PATH_TEXT => const_text_array(r).filter(|k| object_keys_only(k))?,
                 _ => return None,
             };
             let (col, mut prefix) = self.json_prefix(l)?;
@@ -410,7 +410,11 @@ impl Ctx<'_> {
                 return PlanPred::Filter { kind: FilterKind::Range(rop), col, arg, json_typed };
             }
             if func == pg_sys::F_TEXTLIKE {
-                if kind != ColumnKind::Keyword || !is_c_collation(collation) {
+                // a byte prefix is LIKE's answer only under a deterministic collation (PG18's LIKE
+                // under a nondeterministic one compares by it), the expression's own
+                let input = pg_sys::exprInputCollation(n);
+                let deterministic = input == pg_sys::InvalidOid || pg_sys::get_collation_isdeterministic(input);
+                if kind != ColumnKind::Keyword || !is_c_collation(collation) || !deterministic {
                     return self.residual(n, Rule::KeywordOrderNeedsCCollation);
                 }
                 let Some(pattern) = const_text(val_side) else { return self.residual(n, Rule::Unrecognized) };
@@ -661,6 +665,17 @@ unsafe fn deparse(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, 
     }
 }
 
+/// Whether a `#>>` path is object keys alone: non-empty, and no element `#>>` would read as an
+/// array subscript (an integer as `strtoint` takes it: optional spaces and sign, then digits).
+fn object_keys_only(path: &[String]) -> bool {
+    let subscript = |k: &str| {
+        let t = k.trim_start();
+        let t = t.strip_prefix(['+', '-']).unwrap_or(t);
+        !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())
+    };
+    !path.is_empty() && !path.iter().any(|k| subscript(k))
+}
+
 /// Whether `left` (a `==>`'s left side) is a text field of `index`: any key column, or a jsonb
 /// path on one of its jsonb columns.
 pub(crate) unsafe fn leaf_matches(index: *mut pg_sys::IndexOptInfo, left: *mut pg_sys::Node) -> bool {
@@ -678,7 +693,7 @@ pub(crate) unsafe fn leaf_matches(index: *mut pg_sys::IndexOptInfo, left: *mut p
         let Some((mut cur, key)) = args2(n) else { return false };
         let ok = match pg_sys::get_opcode((*n.cast::<pg_sys::OpExpr>()).opno).to_u32() {
             pg_sys::F_JSONB_OBJECT_FIELD_TEXT => const_text(key).is_some(),
-            pg_sys::F_JSONB_EXTRACT_PATH_TEXT => const_text_array(key).is_some(),
+            pg_sys::F_JSONB_EXTRACT_PATH_TEXT => const_text_array(key).is_some_and(|k| object_keys_only(&k)),
             _ => false,
         };
         if !ok {

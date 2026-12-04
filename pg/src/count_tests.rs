@@ -230,4 +230,18 @@ mod tests {
         let p = plan_of("SELECT count(*), sum(i4) FROM a WHERE body ==> 'a'");
         assert!(p.contains("Aggregate") && !p.contains("bitbm25 count"), "{p}");
     }
+
+    /// Review fix: a numeric filter value not exact at the column's scale (an IN list, a
+    /// parameter, beyond i128) never makes the count or aggregate path overcount.
+    #[pg_test]
+    fn count_inexact_numeric_filter() {
+        Spi::run("CREATE TABLE p (id int, body text, price numeric(10,2)); CREATE INDEX ON p USING bitbm25 (body, price); INSERT INTO p SELECT g, 'apple', CASE WHEN g % 10 = 0 THEN NULL ELSE 1.00 END FROM generate_series(1, 100) g").unwrap();
+        for w in ["price IN (1.001, 5.00)", "price = (SELECT 1.001)", "price <> (SELECT 1.001)", "price < (SELECT 1e40)", "price > 1.001", "price IN (1.00, 2.005)"] {
+            for sel in ["count(*)", "sum(price)"] {
+                let direct = Spi::get_one::<String>(&format!("SELECT {sel}::text FROM p WHERE body ==> 'apple' AND {w}")).unwrap();
+                let fenced = Spi::get_one::<String>(&format!("SELECT {sel}::text FROM (SELECT * FROM p WHERE body ==> 'apple' AND {w} OFFSET 0) s")).unwrap();
+                assert_eq!(direct, fenced, "{sel} where {w}");
+            }
+        }
+    }
 }
