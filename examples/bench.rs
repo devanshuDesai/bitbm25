@@ -23,7 +23,9 @@ fn main() -> std::io::Result<()> {
         Some("build") => {
             let limit: usize = args[3].parse().expect("a doc count");
             let mut o = BuildOptions::default();
-            (o.analyzer, o.positions) = (Analyzer::whitespace(), args.get(5).is_none_or(|a| a != "nopos"));
+            // BENCH_ANALYZER: an analyzer text form, so the gate can time other analyzers' builds
+            let analyzer = std::env::var("BENCH_ANALYZER").map_or_else(|_| Ok(Analyzer::whitespace()), |s| s.parse())?;
+            (o.analyzer, o.positions) = (analyzer, args.get(5).is_none_or(|a| a != "nopos"));
             let t0 = Instant::now();
             let mut b = Builder::new(o)?;
             for (i, line) in BufReader::with_capacity(1 << 20, std::fs::File::open(&args[2])?).lines().take(limit).enumerate() {

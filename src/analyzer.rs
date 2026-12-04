@@ -8,11 +8,9 @@ use std::ops::Range;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use rust_stemmers::{Algorithm, Stemmer};
-use unicode_normalization::char::is_combining_mark;
-use unicode_normalization::UnicodeNormalization;
-use unicode_segmentation::UnicodeSegmentation;
+use rust_stemmers::Algorithm;
 
+use crate::analysis::{self, Chain, Filters, Tokenizer};
 use crate::{PositionGaps, TextValue};
 
 /// Languages for `stem=` and `stop=`: the Snowball stemmers, with their NLTK stopword list codes.
@@ -62,18 +60,16 @@ const MAX_TOKEN_BYTES: std::ops::RangeInclusive<usize> = 4..=2692;
 ///   each piece is a term.
 #[derive(Clone)]
 pub struct Analyzer {
-    standard: bool,
-    case_fold: bool,
-    accent_fold: bool,
-    max_token: Option<usize>,
+    pub(crate) tok: Tokenizer,
+    pub(crate) f: Filters,
     stem: Option<usize>, // index into LANGUAGES
     stop: Option<usize>,
-    stops: Arc<HashSet<&'static str>>,
 }
 
 impl Analyzer {
     pub fn whitespace() -> Analyzer {
-        Analyzer { standard: false, case_fold: false, accent_fold: false, max_token: None, stem: None, stop: None, stops: Arc::default() }
+        let f = Filters { case_fold: false, accent_fold: false, max_token: None, stem: None, stops: Arc::default() };
+        Analyzer { tok: Tokenizer::Whitespace, f, stem: None, stop: None }
     }
 
     /// The terms of `text`, in order, repeats included. A row's length is how many there are.
@@ -85,19 +81,19 @@ impl Analyzer {
 
     /// Whether this changes characters (case or accents) at all, so a pattern must be normalized.
     pub(crate) fn folds(&self) -> bool {
-        self.case_fold || self.accent_fold
+        self.f.case_fold || self.f.accent_fold
     }
 
     /// `text` lowercased if this folds case.
     pub(crate) fn lower(&self, text: &str) -> String {
-        if self.case_fold { text.to_lowercase() } else { text.to_string() }
+        if self.f.case_fold { text.to_lowercase() } else { text.to_string() }
     }
 
     /// `text` with its characters as terms have them: lowercased and accents folded as configured.
     /// Nothing is split, dropped or stemmed, so this suits a query pattern, which names part of a term.
     pub(crate) fn normalize(&self, text: &str) -> String {
         let lower = self.lower(text);
-        if self.accent_fold { fold(&lower) } else { lower }
+        if self.f.accent_fold { fold(&lower) } else { lower }
     }
 
     pub(crate) fn for_each_term(&self, text: &str, mut f: impl FnMut(&str)) {
@@ -106,51 +102,20 @@ impl Analyzer {
 
     /// Calls `f` with each term of `text`, in order, and the bytes of `text` its word takes up. A
     /// word that yields no term (a stopword) is skipped. A word split by `maxtoken` yields several
-    /// terms: the first with the word's bytes, the others with an empty range at its end. So the
-    /// ranges ascend without overlapping; `snippet` counts on that.
+    /// terms: the first with the word's bytes, the others with an empty range at its end.
     pub(crate) fn for_each_term_at(&self, text: &str, mut f: impl FnMut(&str, Range<usize>)) {
         self.for_each_token(text, |term, span, _| f(term, span))
     }
 
-    /// `for_each_term_at` with each term's position increment: 1 normally, 1 + the number of
-    /// tokens dropped (stopwords) since the term before, 0 for a term at the previous one's
-    /// position. Where terms go is `field_tokens`'s business.
-    pub(crate) fn for_each_token(&self, text: &str, mut f: impl FnMut(&str, Range<usize>, u32)) {
-        let inc = std::cell::Cell::new(1);
-        let mut f = |term: &str, span: Range<usize>| f(term, span, inc.replace(1));
-        if !self.standard {
-            let mut at = 0;
-            for word in text.split(char::is_whitespace) {
-                if word.is_empty() {
-                } else if self.folds() {
-                    self.emit(&self.normalize(word), at..at + word.len(), &mut f);
-                } else {
-                    self.emit(word, at..at + word.len(), &mut f); // nothing to change: no copy
-                }
-                at += word.len() + text[at + word.len()..].chars().next().map_or(0, char::len_utf8);
-            }
-            return;
-        }
-        let stemmer = self.stem.map(|i| Stemmer::create(LANGUAGES[i].1));
-        for (at, seg) in text.split_word_bound_indices() {
-            if !seg.chars().any(char::is_alphanumeric) {
-                for (off, g) in seg.grapheme_indices(true).filter(|(_, g)| is_emoji(g)) {
-                    let span = at + off..at + off + g.len();
-                    self.emit(&if self.accent_fold { fold(g) } else { g.to_string() }, span, &mut f);
-                }
-                continue;
-            }
-            let lower = self.lower(seg);
-            if self.stops.contains(lower.as_str()) {
-                inc.set(inc.get() + 1);
-                continue;
-            }
-            let stemmed = match &stemmer {
-                Some(s) => s.stem(&lower).into_owned(),
-                None => lower,
-            };
-            let term = if self.accent_fold { fold(&stemmed) } else { stemmed };
-            self.emit(&term, at..at + seg.len(), &mut f);
+    /// Calls `f` with each term of `text`, in order, the bytes of `text` its word takes up, and its
+    /// position increment: 1 normally, 1 + the number of tokens dropped (stopwords) since the term
+    /// before, 0 for a term at the previous one's position. Where terms go is `field_tokens`'s
+    /// business. The builder, the matcher, the oracle and highlights all analyze through this.
+    pub fn for_each_token(&self, text: &str, f: impl FnMut(&str, Range<usize>, u32)) {
+        let mut chain = Chain::new(&self.f, f);
+        match self.tok {
+            Tokenizer::Standard => analysis::unicode::standard(text, |w, span, kind| chain.push(w, span, kind)),
+            Tokenizer::Whitespace => analysis::unicode::whitespace(text, |w, span, kind| chain.push(w, span, kind)),
         }
     }
 
@@ -158,31 +123,14 @@ impl Analyzer {
     /// query literals that TIN never stems (wildcards, fuzzy, ranges) are tokenized.
     #[allow(dead_code)] // for wave 2's query language (piece 1+2)
     pub(crate) fn literal(&self) -> Analyzer {
-        Analyzer { max_token: None, stem: None, stop: None, stops: Arc::default(), ..self.clone() }
+        let f = Filters { max_token: None, stem: None, stops: Arc::default(), ..self.f.clone() };
+        Analyzer { f, stem: None, stop: None, ..self.clone() }
     }
 
     /// The longest term in bytes, if `maxtoken` cuts longer ones.
     #[allow(dead_code)] // for wave 2's query language (piece 1+2)
     pub(crate) fn max_token(&self) -> Option<usize> {
-        self.max_token
-    }
-
-    /// `term` as `maxtoken` cuts it: its pieces, the first with `span`, the rest empty at its end.
-    fn emit(&self, term: &str, span: Range<usize>, f: &mut impl FnMut(&str, Range<usize>)) {
-        if term.is_empty() {
-            return;
-        }
-        let Some(max) = self.max_token else { return f(term, span) };
-        let (mut rest, mut span) = (term, span);
-        while !rest.is_empty() {
-            let mut cut = rest.len().min(max);
-            while !rest.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            f(&rest[..cut], span.clone());
-            rest = &rest[cut..];
-            span = span.end..span.end;
-        }
+        self.f.max_token
     }
 }
 
@@ -191,7 +139,7 @@ impl Analyzer {
 /// at 0; `Preserve` counts dropped tokens too (`for_each_token`'s increments) and puts 100
 /// positions between array elements. The builder, the oracle and row rechecks all place terms
 /// through this, so they can't disagree.
-pub(crate) fn field_tokens(a: &Analyzer, gaps: PositionGaps, value: TextValue, f: impl FnMut(&str, u32)) {
+pub fn field_tokens(a: &Analyzer, gaps: PositionGaps, value: TextValue, f: impl FnMut(&str, u32)) {
     match value {
         TextValue::One(t) => place(a, gaps, &[t], f),
         TextValue::Many(ts) => place(a, gaps, ts, f),
@@ -216,29 +164,15 @@ fn place(a: &Analyzer, gaps: PositionGaps, elements: &[&str], mut f: impl FnMut(
 
 /// `text` without its accents: canonically decomposed (NFD), combining marks dropped, recomposed.
 fn fold(text: &str) -> String {
-    text.nfd().filter(|c| !is_combining_mark(*c)).nfc().collect()
-}
-
-/// Whether the grapheme cluster `g` is an emoji form: a sequence (ZWJ, modifier, flag, keycap,
-/// tag) that starts with an emoji character or component, or a single emoji character. A single
-/// emoji-presentation character with a redundant U+FE0F selector is not one (`⭐\u{fe0f}`), nor is a
-/// lone component such as `#` or a skin tone. These are the forms Unicode's emoji data lists.
-fn is_emoji(g: &str) -> bool {
-    use unicode_properties::{EmojiStatus as S, UnicodeEmoji};
-    let mut chars = g.chars().filter(|&c| c != '\u{fe0e}');
-    let Some(first) = chars.next() else { return false };
-    let rest: Vec<char> = chars.collect();
-    let status = first.emoji_status();
-    if rest.iter().any(|&c| c != '\u{fe0f}') {
-        return first.is_emoji_char_or_emoji_component();
-    }
-    let presentation = matches!(status, S::EmojiPresentation | S::EmojiPresentationAndModifierBase);
-    first.is_emoji_char() && !first.is_emoji_component() && !(presentation && !rest.is_empty())
+    let mut out = String::new();
+    analysis::fold_into(text, &mut out);
+    out
 }
 
 impl Default for Analyzer {
     fn default() -> Analyzer {
-        Analyzer { standard: true, case_fold: true, accent_fold: true, max_token: Some(256), ..Analyzer::whitespace() }
+        let w = Analyzer::whitespace();
+        Analyzer { tok: Tokenizer::Standard, f: Filters { case_fold: true, accent_fold: true, max_token: Some(256), ..w.f }, ..w }
     }
 }
 
@@ -265,24 +199,25 @@ impl FromStr for Analyzer {
                 _ => Err(bad()),
             };
             match key {
-                "case" => a.case_fold = fold(value)?,
-                "accents" => a.accent_fold = fold(value)?,
-                "maxtoken" if value == "none" => a.max_token = None,
-                "maxtoken" => a.max_token = Some(value.parse().ok().filter(|n| MAX_TOKEN_BYTES.contains(n)).ok_or_else(bad)?),
-                "stem" | "stop" if a.standard => {
+                "case" => a.f.case_fold = fold(value)?,
+                "accents" => a.f.accent_fold = fold(value)?,
+                "maxtoken" if value == "none" => a.f.max_token = None,
+                "maxtoken" => a.f.max_token = Some(value.parse().ok().filter(|n| MAX_TOKEN_BYTES.contains(n)).ok_or_else(bad)?),
+                "stem" | "stop" if a.tok == Tokenizer::Standard => {
                     let i = LANGUAGES.iter().position(|l| l.0 == value).ok_or_else(bad)?;
                     *if key == "stem" { &mut a.stem } else { &mut a.stop } = Some(i);
                 }
                 _ => return Err(bad()),
             }
         }
-        if a.stem.is_some() && !a.case_fold {
+        if a.stem.is_some() && !a.f.case_fold {
             return Err(crate::refuse("analyzer-config-invalid", format!("bad analyzer config {config:?}: stem= needs case=fold")));
         }
         if let Some(i) = a.stop {
             let list = stop_words::lookup(LANGUAGES[i].2).ok_or_else(bad)?;
-            a.stops = Arc::new(list.iter().copied().collect());
+            a.f.stops = Arc::new(list.iter().copied().collect());
         }
+        a.f.stem = a.stem.map(|i| LANGUAGES[i].1);
         Ok(a)
     }
 }
@@ -290,15 +225,15 @@ impl FromStr for Analyzer {
 impl fmt::Display for Analyzer {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let fold = |on: bool| if on { "fold" } else { "preserve" };
-        f.write_str(if self.standard { "standard" } else { "whitespace" })?;
-        write!(f, " case={} accents={}", fold(self.case_fold), fold(self.accent_fold))?;
+        f.write_str(if self.tok == Tokenizer::Standard { "standard" } else { "whitespace" })?;
+        write!(f, " case={} accents={}", fold(self.f.case_fold), fold(self.f.accent_fold))?;
         if let Some(i) = self.stem {
             write!(f, " stem={}", LANGUAGES[i].0)?;
         }
         if let Some(i) = self.stop {
             write!(f, " stop={}", LANGUAGES[i].0)?;
         }
-        match self.max_token {
+        match self.f.max_token {
             Some(n) => write!(f, " maxtoken={n}"),
             None => f.write_str(" maxtoken=none"),
         }
@@ -313,8 +248,7 @@ impl fmt::Debug for Analyzer {
 
 impl PartialEq for Analyzer {
     fn eq(&self, o: &Self) -> bool {
-        let key = |a: &Analyzer| (a.standard, a.case_fold, a.accent_fold, a.max_token, a.stem, a.stop);
-        key(self) == key(o)
+        self.to_string() == o.to_string()
     }
 }
 

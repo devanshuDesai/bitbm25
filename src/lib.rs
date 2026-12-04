@@ -29,6 +29,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod agg;
+mod analysis;
 mod analyzer;
 mod bits;
 mod collection;
@@ -47,7 +48,7 @@ mod scan;
 mod seg;
 mod value;
 pub use agg::{Agg, AggOutput, AggState, BigSum, Group, Sum};
-pub use analyzer::{Analyzer, ANALYSIS_VERSION};
+pub use analyzer::{field_tokens, Analyzer, ANALYSIS_VERSION};
 pub use collection::Collection;
 pub use exclusion::Exclusion;
 pub use highlight::{highlight, snippet};
