@@ -2605,6 +2605,16 @@ impl Builder {
         let (buf, spans) = (&mut self.text, &mut self.spans);
         buf.clear();
         spans.clear();
+        // today's case, one string in one field whose gaps collapse: positions are token numbers
+        if let ([field], [Some(TextValue::One(text))]) = (&self.fields[..], texts) {
+            if field.cfg.gaps == PositionGaps::Collapse {
+                field.analyzer.for_each_term(text, |t| {
+                    buf.push_str(t);
+                    spans.push((buf.len() - t.len()..buf.len(), spans.len() as u32, 0));
+                });
+                return self.commit(id, texts);
+            }
+        }
         for (f, (field, text)) in self.fields.iter().zip(texts).enumerate() {
             if let Some(v) = text {
                 crate::analyzer::field_tokens(&field.analyzer, field.cfg.gaps, *v, |t, p| {
@@ -2658,7 +2668,7 @@ impl Builder {
         by_text.sort_unstable_by(|&a, &b| buf[spans[a as usize].0.clone()].cmp(&buf[spans[b as usize].0.clone()]).then(a.cmp(&b)));
         let same = |a: &u32, b: &u32| {
             let (x, y) = (&spans[*a as usize], &spans[*b as usize]);
-            x.2 == y.2 && buf[x.0.clone()] == buf[y.0.clone()]
+            (!multi || x.2 == y.2) && buf[x.0.clone()] == buf[y.0.clone()]
         };
         // per field: emitted terms and positions' extent (reused, no allocation per row)
         let (lens, ext) = (&mut self.lens, &mut self.exts);
