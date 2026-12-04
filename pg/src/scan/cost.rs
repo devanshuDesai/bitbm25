@@ -221,8 +221,13 @@ pub(crate) unsafe fn estimate(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::
 pub(crate) fn row_scan(e: &Estimate, ordered: bool) -> (f64, f64) {
     // SAFETY: plain reads of the planner's cost GUCs.
     let (cpu_tuple, random_page) = unsafe { (pg_sys::cpu_tuple_cost, pg_sys::random_page_cost) };
-    let startup = e.segments * c_segment() + if ordered { e.blocks * c_block() * (10.0 / e.matches).min(1.0) } else { 0.0 };
-    let total = e.segments * c_segment() + e.blocks * c_block() + e.matches * (c_row() + cpu_tuple) + e.heap_pages * random_page;
+    let search = e.blocks * c_block() + e.matches * c_row();
+    // an ordered scan scores every match before its first row, so a LIMIT
+    // above it pays for the whole search: the cost grows with the matches,
+    // and a generic plan (the default selectivity) is not dearer than a
+    // custom one, which keeps prepared statements on their cached plan
+    let startup = e.segments * c_segment() + if ordered { search } else { 0.0 };
+    let total = e.segments * c_segment() + search + e.matches * cpu_tuple + e.heap_pages * random_page;
     (startup, total.max(startup))
 }
 
