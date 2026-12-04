@@ -234,6 +234,8 @@ pub(crate) fn run(seg: &Seg, shape: &Shape, sink: &mut Sink) {
 #[derive(Default)]
 struct Adjacency {
     pos: Vec<TermPos>, // per plan term
+    slots: Vec<Vec<u32>>,           // a span's slots' positions in the row at hand
+    span: crate::span::Scratch,     // the span evaluator's buffers
     order: Vec<(u32, usize, usize)>, // the phrase's words as (tf in the row, place in the phrase, posting)
     firsts: Vec<usize>,              // the index of each phrase word's first posting in the block
     starts: Vec<u32>,                // positions where the phrase can still start
@@ -377,22 +379,67 @@ impl<'a, 's> Scan<'a, 's> {
     /// where `p`'s terms stand as it asks. Wave 2's span relations are added here.
     /// Rows among `rows` of block `b` where positional node `p`, of text field `field`, holds.
     pub(crate) fn positional(&self, b: u32, rows: u64, field: u16, p: &PosNode) -> u64 {
-        let _ = field; // wave 2's spans measure the field's rows (`field_len`, `field_extent`)
+        let rows = rows & valid_rows(self.seg.idx, b);
         match p {
             PosNode::Phrase(terms) => self.adjacent(b, rows, terms),
+            PosNode::AnyTerm => each_row(rows).filter(|&r| self.field_len(field, b, r) > 0).fold(0, |m, r| m | 1 << r),
+            PosNode::Span { prog, slots, .. } => self.spans(b, rows, field, prog, slots),
         }
+    }
+
+    /// The rows among `rows` of block `b` where span `prog` (whose slot `k` stands for the plan
+    /// terms `slots[k]`) has an interval in text field `field`. Each row's slot positions are the
+    /// union of its terms' positions there, read as `adjacent` reads them.
+    fn spans(&self, b: u32, rows: u64, field: u16, prog: &crate::span::Prog, slots: &[Vec<usize>]) -> u64 {
+        let (mut out, mut scratch) = (0, self.positions.borrow_mut());
+        let mut lists = std::mem::take(&mut scratch.slots);
+        lists.resize_with(slots.len(), Vec::new);
+        let mut span = std::mem::take(&mut scratch.span);
+        // each term's first posting in the block, for the terms present in it
+        let first = |j: usize| -> Option<(u64, usize)> {
+            let (m, first) = self.cur[j]?;
+            let t = self.seg.terms[j].as_ref()?;
+            Some((m, if first == UNKNOWN { t.p.first(b) } else { first }))
+        };
+        let firsts: Vec<Vec<(usize, u64, usize)>> = slots.iter().map(|ts| ts.iter().filter_map(|&j| first(j).map(|(m, f)| (j, m, f))).collect()).collect();
+        for r in each_row(rows) {
+            let stamp = (b << SHIFT | r) as u64 + 1;
+            for (k, ts) in firsts.iter().enumerate() {
+                let list = &mut lists[k];
+                list.clear();
+                for &(j, m, f) in ts.iter().filter(|(_, m, _)| m >> r & 1 == 1) {
+                    let t = self.seg.terms[j].as_ref().expect("present in the block");
+                    let i = f + (m & ((1u64 << r) - 1)).count_ones() as usize;
+                    let TermPos { list: at, cursor, read, near } = &mut scratch.pos[j];
+                    if *read != stamp {
+                        let tf = t.p.tf_near(i, near);
+                        t.p.positions(i, tf, cursor, at);
+                        *read = stamp;
+                    }
+                    list.extend_from_slice(at);
+                }
+                if ts.len() > 1 {
+                    list.sort_unstable();
+                    list.dedup();
+                }
+            }
+            let (len, extent) = (self.field_len(field, b, r), self.field_extent(field, b, r));
+            if prog.eval(&mut span, &|k| lists[k].as_slice(), len, extent) {
+                out |= 1 << r;
+            }
+        }
+        (scratch.slots, scratch.span) = (lists, span);
+        out
     }
 
     /// Row `r` of block `b`'s length in text field `field` (its terms emitted; 0 where NULL or
     /// where the segment lacks the field).
-    #[allow(dead_code)] // wave 2 (spans, `*`) reads it inside `positional`
     pub(crate) fn field_len(&self, field: u16, b: u32, r: u32) -> u32 {
         self.seg.idx.fields.get(field as usize).map_or(0, |f| f.dl((b << SHIFT | r) as usize))
     }
 
     /// Row `r` of block `b`'s position extent in text field `field`: past its last position, which
     /// with preserved gaps can pass its length (else its length).
-    #[allow(dead_code)] // wave 2 (spans) reads it inside `positional`
     pub(crate) fn field_extent(&self, field: u16, b: u32, r: u32) -> u32 {
         let row = (b << SHIFT | r) as usize;
         self.seg.idx.fields.get(field as usize).map_or(0, |f| f.extent(row).unwrap_or(f.dl(row)))
@@ -404,7 +451,7 @@ impl<'a, 's> Scan<'a, 's> {
     /// dropped as soon as none is left, usually before its frequent words' positions are read.
     fn adjacent(&self, b: u32, mut rows: u64, phrase: &[usize]) -> u64 {
         let (mut out, mut scratch) = (0, self.positions.borrow_mut());
-        let Adjacency { pos, order, firsts, starts } = &mut *scratch;
+        let Adjacency { pos, order, firsts, starts, .. } = &mut *scratch;
         let term = |j: usize| self.seg.terms[j].as_ref().expect("a phrase's terms are all in a matching row");
         firsts.clear();
         firsts.extend(phrase.iter().map(|&j| match self.cur[j].expect("and in its block") {
@@ -943,9 +990,9 @@ impl Node {
         let adjacent = positional;
         match self {
             Node::Term(i) => masks[*i],
-            Node::Pos(p) => match p.terms().iter().map(|&i| masks[i]).reduce(|a, b| a & b) {
-                Some(rows) if rows != 0 => positional(p, rows),
-                _ => 0, // some term is missing, or the node has none
+            Node::Pos(p) => match p.presence(masks) {
+                0 => 0, // no row holds what it needs
+                rows => positional(p, rows),
             },
             Node::And(kids) if kids.is_empty() => 0,
             Node::And(kids) => kids.iter().fold(u64::MAX, |m, k| match k {
@@ -1052,6 +1099,17 @@ impl Scan<'_, '_> {
     pub(crate) fn filter_block(&self, b: u32, f: &Filter) -> Tri {
         filter_tri(self.seg.idx, b, f, !0)
     }
+}
+
+/// The rows set in `rows`, ascending.
+fn each_row(mut rows: u64) -> impl Iterator<Item = u32> {
+    std::iter::from_fn(move || {
+        (rows != 0).then(|| {
+            let r = rows.trailing_zeros();
+            rows &= rows - 1;
+            r
+        })
+    })
 }
 
 /// The rows of block `b` that exist (the last block may be short).

@@ -140,7 +140,6 @@ enum N {
 pub(crate) struct Prog {
     nodes: Vec<N>,
     root: usize,
-    slots: usize,
 }
 
 impl Span {
@@ -148,14 +147,55 @@ impl Span {
     /// per `AllAt` member, in a fixed walk order). Fails on an `Unordered` of more than 6 children
     /// under a gap filter.
     pub(crate) fn compile(&self, slot: &mut dyn FnMut(&Query) -> usize) -> io::Result<Prog> {
-        let mut p = Prog { nodes: Vec::new(), root: 0, slots: 0 };
-        let mut numbered = |q: &Query, p: &mut Prog| {
-            let s = slot(q);
-            p.slots = p.slots.max(s + 1);
-            s
-        };
+        let mut p = Prog { nodes: Vec::new(), root: 0 };
+        let mut numbered = |q: &Query, _: &mut Prog| slot(q);
         p.root = p.add(self, false, &mut numbered)?;
         Ok(p)
+    }
+
+    /// Calls `f` with each slot query (and each `AllAt` member), in the order `compile` numbers
+    /// them.
+    pub(crate) fn each_query(&self, f: &mut dyn FnMut(&Query) -> io::Result<()>) -> io::Result<()> {
+        match self {
+            Span::Slot(q) => f(q),
+            Span::AllAt(qs) => qs.iter().try_for_each(|q| f(q)),
+            s => s.kids().into_iter().try_for_each(|k| k.each_query(f)),
+        }
+    }
+
+    /// Calls `f` with each slot query on a positive side: not the excluded side of a negated
+    /// relation, whose occurrences score nothing.
+    pub(crate) fn each_positive<'s>(&'s self, f: &mut dyn FnMut(&'s Query)) {
+        match self {
+            Span::Slot(q) => f(q),
+            Span::AllAt(qs) => qs.iter().for_each(|q| f(q)),
+            Span::NotContaining(a, _) | Span::NotContainedBy(a, _) | Span::NonOverlapping(a, _) => a.each_positive(f),
+            s => s.kids().into_iter().for_each(|k| k.each_positive(f)),
+        }
+    }
+
+    /// Whether this span nests more than `limit` levels (its slots' queries included), found
+    /// without recursing past them.
+    pub(crate) fn deeper_than(&self, limit: usize) -> bool {
+        match self {
+            _ if limit == 0 => true,
+            Span::Slot(q) => q.deeper_than(limit - 1),
+            Span::AllAt(qs) => qs.iter().any(|q| q.deeper_than(limit - 1)),
+            s => s.kids().into_iter().any(|k| k.deeper_than(limit - 1)),
+        }
+    }
+
+    /// Moves this node's child spans to `spans` and its queries to `queries`, so a tree too deep
+    /// to drop by recursion is dropped a node at a time.
+    pub(crate) fn take_apart(self, spans: &mut Vec<Span>, queries: &mut Vec<Query>) {
+        match self {
+            Span::Slot(q) => queries.push(q),
+            Span::AllAt(qs) => queries.extend(qs),
+            Span::Whole | Span::Empty => {}
+            Span::Or(ks) | Span::Ordered(ks) | Span::Unordered(ks) => spans.extend(ks),
+            Span::Gaps { inner, .. } | Span::MaxWidth(_, inner) | Span::Window(_, inner) => spans.push(*inner),
+            Span::Containing(a, b) | Span::ContainedBy(a, b) | Span::NotContaining(a, b) | Span::NotContainedBy(a, b) | Span::Overlapping(a, b) | Span::NonOverlapping(a, b) | Span::Before(a, b) | Span::After(a, b) => spans.extend([*a, *b]),
+        }
     }
 
     /// The children of this node, in order.
@@ -234,11 +274,6 @@ impl Prog {
 
     fn rel(&mut self, r: Rel, a: &Span, b: &Span, slot: &mut dyn FnMut(&Query, &mut Prog) -> usize) -> io::Result<N> {
         Ok(N::Rel(r, self.add(a, false, slot)?, self.add(b, false, slot)?))
-    }
-
-    /// How many slots the program reads.
-    pub(crate) fn slots(&self) -> usize {
-        self.slots
     }
 
     /// Whether the span holds in a row whose slots stand at `pos(slot)` (ascending, no repeats),
@@ -396,7 +431,7 @@ fn minimize(v: &mut Vec<Iv>) {
 /// `Ordered` over the children's antichains: the minimal intervals of chains whose parts each end
 /// before the next starts, each with the gap count of the chain that reports it.
 fn ordered<V: AsRef<[Iv]>>(vs: &[V], out: &mut Vec<Iv>) {
-    if vs.iter().any(|v| v.as_ref().is_empty()) {
+    if vs.is_empty() || vs.iter().any(|v| v.as_ref().is_empty()) {
         return;
     }
     let first = vs[0].as_ref();

@@ -12,7 +12,8 @@ use std::io;
 
 use regex_syntax::hir::{literal::Extractor, Hir, Look};
 
-use crate::{bad_input, Analyzer, PositionGaps, TextValue};
+use crate::span::{Scratch, Span};
+use crate::{bad_input, Analyzer, Diagnostic, PositionGaps, TextValue};
 
 /// Deepest nesting a query may have: deeper ones are refused rather than risk the stack.
 pub(crate) const MAX_DEPTH: usize = 64;
@@ -60,6 +61,18 @@ pub enum Query {
     /// Every row whose field is not NULL, whatever its text; it scores nothing. Only the whole of a
     /// leaf's query (optionally under `Boost`): with a constant score, a leaf that holds no terms.
     All,
+    /// Rows where this span expression has an interval (see `Span`). Needs positions unless it
+    /// is one position wide.
+    Span(Box<Span>),
+    /// Matches as `inner`; none of its terms score. `src` is where it came from in the query
+    /// text, which an error found later (an expansion limit) points at.
+    Unscored { inner: Box<Query>, src: Option<std::ops::Range<usize>> },
+    /// Any term between the bounds, inclusive, in byte order (UTF-8: code point order); a missing
+    /// bound is open.
+    Range { lower: Option<String>, upper: Option<String> },
+    /// Rows whose field holds at least one term (TINQL's `*`): unlike `All`, not empty text. Scores
+    /// nothing; needs no positions; may stand anywhere.
+    AnyTerm,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -82,6 +95,8 @@ impl Query {
             Query::Term(_) | Query::Phrase(_) | Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::All => true,
             Query::And(qs) | Query::Or(qs) => qs.iter().all(Query::leaf_path),
             Query::Not(q) | Query::Boost(q, _) => q.leaf_path(),
+            // the general path: its plan drives every term, scored or not, and positions
+            Query::Span(_) | Query::Unscored { .. } | Query::Range { .. } | Query::AnyTerm => false,
         }
     }
 
@@ -169,21 +184,23 @@ impl Query {
     /// search on every row, given the analyzer the row was indexed with. Fails as `check` does.
     pub fn matcher(&self) -> io::Result<Matcher> {
         self.check()?;
-        fn walk(q: &Query, out: &mut Vec<Pattern>) -> io::Result<()> {
-            match q {
-                Query::Term(_) | Query::Phrase(_) => Ok(()),
-                Query::And(qs) | Query::Or(qs) => qs.iter().try_for_each(|q| walk(q, out)),
-                Query::Not(q) | Query::Boost(q, _) => walk(q, out),
-                Query::All => Ok(()),
-                pattern => {
-                    out.extend(pattern.pattern()?);
-                    Ok(())
-                }
-            }
-        }
         let mut patterns = Vec::new();
-        walk(self, &mut patterns)?;
+        self.each_pattern(&mut |p| {
+            patterns.extend(p.pattern()?);
+            Ok(())
+        })?;
         Ok(Matcher { q: self.clone(), patterns })
+    }
+
+    /// Calls `f` with each pattern node, in the order `eval` reaches them (spans' slots in order).
+    fn each_pattern(&self, f: &mut dyn FnMut(&Query) -> io::Result<()>) -> io::Result<()> {
+        match self {
+            Query::Term(_) | Query::Phrase(_) | Query::All | Query::AnyTerm => Ok(()),
+            Query::And(qs) | Query::Or(qs) => qs.iter().try_for_each(|q| q.each_pattern(f)),
+            Query::Not(q) | Query::Boost(q, _) | Query::Unscored { inner: q, .. } => q.each_pattern(f),
+            Query::Span(s) => s.each_query(&mut |q| q.each_pattern(f)),
+            pattern => f(pattern),
+        }
     }
 
     /// The AND (or OR) of `words` as terms, without analysis: for text that is already terms.
@@ -211,10 +228,45 @@ impl Query {
             Query::And(qs) => qs.iter().try_fold(!qs.is_empty(), |all, q| q.eval(row, pattern).map(|m| all & m))?,
             Query::Or(qs) => qs.iter().try_fold(false, |any, q| q.eval(row, pattern).map(|m| any | m))?,
             Query::Not(q) => !q.eval(row, pattern)?,
-            Query::Boost(q, _) => q.eval(row, pattern)?,
+            Query::Boost(q, _) | Query::Unscored { inner: q, .. } => q.eval(row, pattern)?,
             Query::All => true,
+            Query::AnyTerm => row.len > 0,
+            Query::Span(s) => {
+                // each slot's positions in the row, then the span over them
+                let (mut lists, mut err) = (Vec::<Vec<u32>>::new(), None);
+                let prog = s.compile(&mut |q| {
+                    let mut at = Vec::new();
+                    if let Err(e) = q.positions(row, pattern, &mut at) {
+                        err.get_or_insert(e);
+                    }
+                    at.sort_unstable();
+                    at.dedup();
+                    lists.push(at);
+                    lists.len() - 1
+                })?;
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                prog.eval(&mut Scratch::default(), &|k| lists[k].as_slice(), row.len, row.extent)
+            }
             node => pattern(node)?.is_some_and(|mut m| row.0.keys().any(|t| m.matches(t.as_bytes()))),
         })
+    }
+
+    /// The positions in `row` of every term a span slot's query matches (a term, a pattern, an OR
+    /// of them, unscored or not), appended to `out` unsorted.
+    fn positions(&self, row: &Row, pattern: &mut dyn FnMut(&Query) -> io::Result<Option<Pattern>>, out: &mut Vec<u32>) -> io::Result<()> {
+        match self {
+            Query::Term(t) => out.extend(row.0.get(t.as_str()).into_iter().flatten()),
+            Query::Or(qs) => qs.iter().try_for_each(|q| q.positions(row, pattern, out))?,
+            Query::Unscored { inner, .. } | Query::Boost(inner, _) => inner.positions(row, pattern, out)?,
+            node => {
+                if let Some(mut m) = pattern(node)? {
+                    row.0.iter().filter(|(t, _)| m.matches(t.as_bytes())).for_each(|(_, ps)| out.extend(ps));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Refuses nesting deeper than `MAX_DEPTH`, a NOT anywhere but under an AND with a positive
@@ -240,7 +292,8 @@ impl Query {
         match self {
             _ if limit == 0 => true,
             Query::And(qs) | Query::Or(qs) => qs.iter().any(|q| q.deeper_than(limit - 1)),
-            Query::Not(q) | Query::Boost(q, _) => q.deeper_than(limit - 1),
+            Query::Not(q) | Query::Boost(q, _) | Query::Unscored { inner: q, .. } => q.deeper_than(limit - 1),
+            Query::Span(s) => s.deeper_than(limit - 1),
             _ => false,
         }
     }
@@ -248,11 +301,16 @@ impl Query {
     /// Drops this query a node at a time: a tree too deep to check is also too deep to drop by
     /// recursion.
     pub(crate) fn dispose(self) {
-        let mut stack = vec![self];
-        while let Some(q) = stack.pop() {
-            match q {
+        let (mut stack, mut spans) = (vec![self], Vec::new());
+        while !stack.is_empty() || !spans.is_empty() {
+            if let Some(s) = spans.pop() {
+                Span::take_apart(s, &mut spans, &mut stack);
+                continue;
+            }
+            match stack.pop().expect("one of the two is not empty") {
                 Query::And(qs) | Query::Or(qs) => stack.extend(qs),
-                Query::Not(q) | Query::Boost(q, _) => stack.push(*q),
+                Query::Not(q) | Query::Boost(q, _) | Query::Unscored { inner: q, .. } => stack.push(*q),
+                Query::Span(s) => spans.push(*s),
                 _ => {}
             }
         }
@@ -280,12 +338,21 @@ impl Query {
             }
         }
         // a pattern becomes an OR of terms, which are one level deeper
-        let pattern = matches!(self, Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_));
+        let pattern = matches!(self, Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. });
         if depth + pattern as usize > MAX_DEPTH {
             return Err(crate::refuse("query-too-deep", format!("query nested deeper than {MAX_DEPTH}")));
         }
         match self {
-            Query::Term(_) | Query::Phrase(_) | Query::All => Ok(()),
+            Query::Term(_) | Query::Phrase(_) | Query::All | Query::AnyTerm => Ok(()),
+            Query::Unscored { inner, src } => inner.check_at(depth + 1, not_ok, build).map_err(|e| at_span(e, src)),
+            Query::Span(s) => {
+                // its shape (the disjoint form's limit), then each slot as a leaf of its own
+                s.compile(&mut |_| 0)?;
+                s.each_query(&mut |q| match q.slot_like() {
+                    true => q.check_at(depth + 1, false, build),
+                    false => Err(bad_input(format!("a span slot holds terms and patterns only, not {q:?}"))),
+                })
+            }
             Query::Boost(_, w) if !w.is_finite() => Err(bad_input(format!("a boost must be finite, not {w}"))),
             Query::Boost(q, _) => q.check_at(depth + 1, not_ok, build),
             Query::Not(_) if !not_ok => Err(bad_input("NOT must sit in an AND with a positive term")),
@@ -300,6 +367,16 @@ impl Query {
         }
     }
 
+    /// Whether this can be a span slot's query: a term, a pattern, or an OR of them, unscored or not.
+    fn slot_like(&self) -> bool {
+        match self {
+            Query::Term(_) | Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } => true,
+            Query::Or(qs) => qs.iter().all(Query::slot_like),
+            Query::Unscored { inner, .. } => inner.slot_like(),
+            _ => false,
+        }
+    }
+
     /// The distinct terms not under a NOT, in order of first appearance: the terms that score. A
     /// pattern has none of its own: a search replaces it by the terms it matches first.
     pub(crate) fn positive_terms(&self) -> Vec<&str> {
@@ -309,7 +386,8 @@ impl Query {
                 Query::Phrase(ts) => ts.iter().filter(|t| seen.insert(t)).for_each(|t| out.push(t)),
                 Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| walk(q, out, seen)),
                 Query::Boost(q, _) => walk(q, out, seen),
-                _ => {} // a term already seen, a NOT, a pattern, `All`
+                Query::Span(s) => s.each_positive(&mut |q| walk(q, out, seen)),
+                _ => {} // a term already seen, a NOT, a pattern, `All`, anything `Unscored`
             }
         }
         let mut out = Vec::new();
@@ -347,6 +425,7 @@ impl Query {
                 }),
                 Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| walk(q, w, out, seen)),
                 Query::Boost(q, b) => walk(q, w * *b as f64, out, seen),
+                Query::Span(s) => s.each_positive(&mut |q| walk(q, w, out, seen)),
                 _ => {}
             }
         }
@@ -388,6 +467,13 @@ impl Query {
                 let regex = regex::bytes::Regex::new(&whole.to_string()).map_err(|e| bad(&e))?;
                 return Ok(Some(Pattern { prefix, kind: Kind::Regex(regex) }));
             }
+            Query::Range { lower, upper } => {
+                let (lo, hi) = (lower.as_deref().unwrap_or(""), upper.as_deref());
+                // what every term in range starts with: the bounds' shared start
+                let shared = hi.map_or(0, |hi| lo.bytes().zip(hi.bytes()).take_while(|(a, b)| a == b).count());
+                let kind = Kind::Range(lo.as_bytes().to_vec(), hi.map(|h| h.as_bytes().to_vec()));
+                return Ok(Some(Pattern { prefix: lo.as_bytes()[..shared].to_vec(), kind }));
+            }
             _ => return Ok(None),
         };
         Ok(Some(Pattern { prefix: prefix.into(), kind }))
@@ -427,13 +513,28 @@ impl Matcher {
 /// One row's terms, each with its positions, ascending; and, when no two terms share a position,
 /// the terms in position order with `""` standing for each run of empty positions (no term is
 /// empty), so a phrase is found in linear time.
-struct Row<'a>(HashMap<&'a str, Vec<u32>>, Option<Vec<&'a str>>);
+struct Row<'a>(HashMap<&'a str, Vec<u32>>, Option<Vec<&'a str>>, RowSize);
+
+/// A row's length (terms) and position extent (past its last position).
+struct RowSize {
+    len: u32,
+    extent: u32,
+}
+
+impl<'a> std::ops::Deref for Row<'a> {
+    type Target = RowSize;
+    fn deref(&self) -> &RowSize {
+        &self.2
+    }
+}
 
 impl<'a> Row<'a> {
     /// `terms` in ascending order of position (as `field_tokens` gives them).
     fn of(terms: impl Iterator<Item = (&'a str, u32)>) -> Row<'a> {
         let (mut m, mut seq, mut last): (HashMap<&str, Vec<u32>>, Option<Vec<&str>>, Option<u32>) = (HashMap::new(), Some(Vec::new()), None);
+        let mut len = 0u32;
         for (t, p) in terms {
+            len += 1;
             m.entry(t).or_default().push(p);
             match (&mut seq, last) {
                 (Some(_), Some(l)) if p <= l => seq = None, // a shared position: no single sequence
@@ -443,7 +544,7 @@ impl<'a> Row<'a> {
             }
             last = Some(p);
         }
-        Row(m, seq)
+        Row(m, seq, RowSize { len, extent: last.map_or(0, |l| l + 1) })
     }
 
     /// Whether the phrase's words stand at consecutive positions somewhere; an empty phrase
@@ -480,6 +581,7 @@ enum Kind {
     Wildcard(Vec<u8>, Vec<u8>), // the pattern from its first `*` or `?` to its last, and the text after that
     Fuzzy(Edits),
     Regex(regex::bytes::Regex),
+    Range(Vec<u8>, Option<Vec<u8>>), // inclusive bounds, the upper one open if none
 }
 
 impl Pattern {
@@ -498,7 +600,23 @@ impl Pattern {
             // the distance first: it follows the terms as they come, so it must see each of them
             Kind::Fuzzy(edits) => edits.within(term) && term.starts_with(&self.prefix),
             Kind::Regex(regex) => regex.is_match(term),
+            Kind::Range(lo, hi) => term >= &lo[..] && hi.as_ref().is_none_or(|hi| term <= &hi[..]),
         }
+    }
+
+    /// Where in a sorted lexicon the first term that can match is: the prefix, or a range's lower
+    /// bound.
+    pub(crate) fn seek(&self) -> &[u8] {
+        match &self.kind {
+            Kind::Range(lo, _) => lo,
+            _ => &self.prefix,
+        }
+    }
+
+    /// Whether no term after `term` in a sorted lexicon can match (it passed a range's upper
+    /// bound).
+    pub(crate) fn past(&self, term: &[u8]) -> bool {
+        matches!(&self.kind, Kind::Range(_, Some(hi)) if term > &hi[..])
     }
 
     /// After a term that didn't match: how many of its leading bytes rule a term out, if reading
@@ -691,6 +809,16 @@ impl Edits {
         }
         last[n] <= self.max
     }
+}
+
+/// `e` pointing at `src` of the query text, if it points nowhere yet.
+fn at_span(mut e: io::Error, src: &Option<std::ops::Range<usize>>) -> io::Error {
+    if let Some(Diagnostic::Refused { span, .. }) = e.get_mut().and_then(|e| e.downcast_mut::<Diagnostic>()) {
+        if span.is_none() {
+            *span = src.clone();
+        }
+    }
+    e
 }
 
 /// Where `phrase` starts in `row`, in order, overlapping places too; nowhere if it is empty.
@@ -1280,9 +1408,12 @@ mod tests {
         // text is lowercased and its accents folded, as terms are; an escape in a regex is kept
         assert_eq!(p("CAFÉ* Ünïted~"), Or(vec![pre("cafe"), near("united", 1)]));
         assert_eq!(p(r"/caf[ÉE]\D+X\\D/"), re(r"caf[ee]\D+x\\d"));
-        // lowercased as typed, as the README says: a capital sigma at the end is a final one; and
+        // folded exactly as the analyzer folds terms (a capital sigma's case depends on its rules:
+        // piece 6 folds per character, as Lead), so a pattern finds the terms it names; and
         // text without spaces ending in `?` is one wildcard
-        assert_eq!(Or(vec![p("ΟΔΟΣ*"), p("ΣΑΣ~"), p("/ΟΔΟΣ/")]), Or(vec![pre("οδος"), near("σας", 1), re("οδος")]));
+        let fold = |s: &str| Analyzer::default().normalize(s);
+        assert_eq!(Or(vec![p("ΟΔΟΣ*"), p("ΣΑΣ~"), p("/ΟΔΟΣ/")]), Or(vec![pre(&fold("ΟΔΟΣ")), near(&fold("ΣΑΣ"), 1), re(&fold("ΟΔΟΣ"))]));
+        assert_eq!(Analyzer::default().terms("ΟΔΟΣ"), [fold("ΟΔΟΣ")]);
         assert_eq!(p("東京はどこ?"), wild("東京はとこ?"));
         // ...but not for the whitespace analyzer, whose terms are as typed
         let ws = |s: &str| Query::parse(&Analyzer::whitespace(), s).unwrap();
@@ -1473,6 +1604,85 @@ mod tests {
         assert!(Query::parse_tin(&Analyzer::whitespace(), &ors).is_ok());
         assert!(Query::parse_tin(&Analyzer::whitespace(), &"[a, ".repeat(200_000)).is_err());
         assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
+    }
+
+    fn uns(q: Query) -> Query {
+        Query::Unscored { inner: Box::new(q), src: None }
+    }
+
+    /// Spans through the matcher: rows placed by `field_tokens`, gap modes and arrays included.
+    #[test]
+    fn matcher_spans() {
+        use crate::span::Span as S;
+        let w = Analyzer::whitespace();
+        let sl = |t: &str| S::Slot(t_(t));
+        let b = Box::new;
+        let near0 = Query::Span(b(S::Gaps { lo: 0, hi: 0, inner: b(S::Unordered(vec![sl("t1"), S::Or(vec![sl("t1"), sl("t2")])])) }));
+        let m = near0.matcher().unwrap();
+        assert!(m.matches(&w, "t1 t2") && !m.matches(&w, "t1 x t2"));
+        let gap = Query::Span(b(S::Gaps { lo: 1, hi: 1, inner: b(S::Ordered(vec![sl("t1"), sl("t3")])) }));
+        assert!(!gap.matcher().unwrap().matches(&w, "t1 t1 t3") && gap.matcher().unwrap().matches(&w, "t1 x t3"));
+        // across array elements: collapse joins them, preserve puts 100 positions between
+        let pair = Query::Span(b(S::Gaps { lo: 0, hi: 0, inner: b(S::Ordered(vec![sl("a"), sl("b")])) }));
+        let m = pair.matcher().unwrap();
+        assert!(m.matches_value(&w, PositionGaps::Collapse, TextValue::Many(&["x a", "b"])));
+        assert!(!m.matches_value(&w, PositionGaps::Preserve, TextValue::Many(&["x a", "b"])));
+        // `*` NOT ENCLOSES z covers both elements under preserve
+        let all = Query::Span(b(S::NotContaining(b(S::Whole), b(sl("z")))));
+        let m = all.matcher().unwrap();
+        assert!(m.matches_value(&w, PositionGaps::Preserve, TextValue::Many(&["a", "b"])));
+        assert!(!m.matches_value(&w, PositionGaps::Preserve, TextValue::Many(&["a", "z"])));
+        assert!(!m.matches(&w, ""));
+        // IN LAST 1 WORDS reads the term count, not the extent
+        let last = Query::Span(b(S::Window(crate::span::PosFilter::LastWords(1), b(sl("b")))));
+        assert!(last.matcher().unwrap().matches_value(&w, PositionGaps::Collapse, TextValue::Many(&["a", "b"])));
+        assert!(!last.matcher().unwrap().matches_value(&w, PositionGaps::Preserve, TextValue::Many(&["a", "b"])));
+    }
+
+    fn t_(s: &str) -> Query {
+        Query::Term(s.into())
+    }
+
+    #[test]
+    fn matcher_unscored_patterns() {
+        use crate::span::Span as S;
+        let w = Analyzer::whitespace();
+        let m = |q: Query, text: &str| q.matcher().unwrap().matches(&w, text);
+        assert!(m(uns(Query::Wildcard("c*t".into())), "a cat") && !m(uns(Query::Wildcard("c*t".into())), "a cap"));
+        assert!(m(uns(Query::Regex("colou?r".into())), "color") && !m(uns(Query::Regex("colo".into())), "color"));
+        let range = |lo: Option<&str>, hi: Option<&str>| uns(Query::Range { lower: lo.map(Into::into), upper: hi.map(Into::into) });
+        assert!(m(range(Some("b"), Some("c")), "x bz") && !m(range(Some("b"), Some("c")), "x cz"));
+        assert!(m(range(None, Some("b")), "a") && m(range(Some("b"), None), "zz") && m(range(None, None), "q"));
+        assert!(m(uns(Query::AnyTerm), "x") && !m(uns(Query::AnyTerm), "") && !m(uns(Query::AnyTerm), "  "));
+        let slot = Query::Span(Box::new(S::Gaps { lo: 0, hi: 0, inner: Box::new(S::Ordered(vec![S::Slot(t_("e")), S::Slot(uns(Query::Prefix("mail".into())))])) }));
+        assert!(m(slot.clone(), "an e mailbox") && !m(slot, "an e x mailbox"));
+    }
+
+    #[test]
+    fn positive_terms_skip_unscored_and_negated() {
+        use crate::span::Span as S;
+        assert_eq!(And(vec![t("a"), uns(t("b"))]).positive_terms(), ["a"]);
+        let apple = Query::Span(Box::new(S::NotContaining(Box::new(S::Gaps { lo: 0, hi: 5, inner: Box::new(S::Unordered(vec![S::Slot(t("apple")), S::Slot(t("pie"))])) }), Box::new(S::Slot(t("apple"))))));
+        assert_eq!(apple.positive_terms(), ["apple", "pie"]);
+        let excluded = Query::Span(Box::new(S::NotContaining(Box::new(S::Slot(t("a"))), Box::new(S::Slot(t("b"))))));
+        assert_eq!(excluded.positive_terms(), ["a"]);
+        let fuzzy = Or(vec![t("lit"), uns(Query::Fuzzy { term: "lit".into(), distance: 2, prefix: 1, transpositions: false })]);
+        assert_eq!(fuzzy.positive_weighted(), [("lit", 1.0)]);
+    }
+
+    #[test]
+    fn deep_span_refused() {
+        use crate::span::Span as S;
+        let deep = |n: usize| (0..n).fold(S::Slot(t("a")), |s, _| S::MaxWidth(9, Box::new(s)));
+        assert!(Query::Span(Box::new(deep(40))).check().is_ok());
+        let e = Query::Span(Box::new(deep(70))).check().unwrap_err();
+        assert!(matches!(crate::diagnostic(&e), Some(crate::Diagnostic::Refused { id: "query-too-deep", .. })));
+        Query::Span(Box::new(deep(100_000))).dispose();
+        // a slot holds terms and patterns only
+        assert!(Query::Span(Box::new(S::Slot(And(vec![t("a"), t("b")])))).check().is_err());
+        // the disjoint form's limit, in `check`
+        let wide = |n: usize| Query::Span(Box::new(S::Gaps { lo: 0, hi: 3, inner: Box::new(S::Unordered((0..n).map(|i| S::Slot(t(&format!("w{i}")))).collect())) }));
+        assert!(wide(6).check().is_ok() && wide(7).check().is_err());
     }
 
     #[test]

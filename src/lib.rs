@@ -1384,7 +1384,11 @@ impl Visibility for AllVisible {
 
 /// Most patterns a query may hold: each may read a whole lexicon (one that fixes no start does),
 /// and a regex can take tens of milliseconds to compile.
-const MAX_PATTERNS: usize = 16;
+const MAX_PATTERNS: usize = 64;
+
+/// Most terms a query's unscored patterns (TINQL's wildcards, ranges, `MATCHES`, fuzzy edits) may
+/// stand for in all: they are read as row masks and positions only, never scored or bounded.
+const MAX_UNSCORED_TERMS: usize = 1 << 16;
 
 /// Most terms a query's patterns may stand for in all. A search looks every term under an AND or a
 /// NOT up in each block of rows, so this many there cost about two seconds per million rows; a
@@ -1406,31 +1410,48 @@ pub(crate) fn expand<'q>(segs: &[SegView], q: &'q Query) -> io::Result<Cow<'q, Q
 
 /// `expand` against the terms of text field `field`.
 pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::Result<Cow<'q, Query>> {
-    /// The OR of `qs`, its patterns replaced by the terms they match; `left` is how many more terms
-    /// the query's patterns may stand for.
-    fn or(segs: &[SegView], field: u16, qs: &[Query], left: &mut usize) -> io::Result<Query> {
+    /// How many more terms the query's patterns may stand for: scored ones, and unscored ones.
+    struct Left {
+        scored: usize,
+        unscored: usize,
+    }
+    /// Where the walk is: under `Unscored` (and that one's place in the query text) or not.
+    #[derive(Clone)]
+    struct At {
+        unscored: bool,
+        src: Option<std::ops::Range<usize>>,
+    }
+    /// The OR of `qs`, its patterns replaced by the terms they match.
+    fn or(segs: &[SegView], field: u16, qs: &[Query], left: &mut Left, at: &At) -> io::Result<Query> {
         let (mut kids, mut found) = (Vec::new(), BTreeSet::new());
+        let room = if at.unscored { left.unscored } else { left.scored };
         for q in qs {
             let Some(mut pattern) = q.pattern()? else {
-                kids.push(walk(segs, field, q, left)?);
+                kids.push(walk(segs, field, q, left, at)?);
                 continue;
             };
             for (idx, _) in segs.iter().filter(|(idx, _)| (field as usize) < idx.fields.len()) {
                 // the lexicon is sorted, so the field's terms starting with the pattern's prefix
-                // are a run of it
+                // are a run of it, from where the first match could be
                 let skip = if idx.multi() { 2 } else { 0 };
                 let mut from = if idx.multi() { field.to_be_bytes().to_vec() } else { Vec::new() };
+                let mut start = from.clone();
                 from.extend_from_slice(pattern.prefix());
-                let mut terms = idx.terms_from(&from);
+                start.extend_from_slice(pattern.seek());
+                let mut terms = idx.terms_from(&start);
                 while terms.next().is_some() && terms.term().starts_with(&from) {
                     let term = &terms.term()[skip..];
+                    if pattern.past(term) {
+                        break;
+                    }
                     if pattern.matches(term) {
                         // a term is UTF-8 unless the file is corrupt
                         if let Ok(term) = std::str::from_utf8(term) {
                             found.insert(term.to_string());
                         }
-                        if found.len() > *left {
-                            return Err(refuse("query-too-many-terms", format!("{q:?} takes the query's patterns past {MAX_TERMS} terms")));
+                        if found.len() > room {
+                            let limit = if at.unscored { MAX_UNSCORED_TERMS } else { MAX_TERMS };
+                            return Err(refused(io::ErrorKind::InvalidInput, "query-too-many-terms", format!("{q:?} takes the query's patterns past {limit} terms"), at.src.clone()));
                         }
                     } else if let Some(n) = pattern.dead() {
                         terms.skip_groups(n + skip);
@@ -1438,38 +1459,77 @@ pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::R
                 }
             }
         }
-        *left -= found.len();
+        match at.unscored {
+            true => left.unscored -= found.len(),
+            false => left.scored -= found.len(),
+        }
         kids.extend(found.into_iter().map(Query::Term));
         Ok(Query::Or(kids))
     }
-    fn walk(segs: &[SegView], field: u16, q: &Query, left: &mut usize) -> io::Result<Query> {
+    fn walk(segs: &[SegView], field: u16, q: &Query, left: &mut Left, at: &At) -> io::Result<Query> {
         Ok(match q {
-            Query::Term(_) | Query::Phrase(_) => q.clone(),
-            Query::And(qs) => Query::And(qs.iter().map(|q| walk(segs, field, q, left)).collect::<io::Result<_>>()?),
-            Query::Or(qs) => or(segs, field, qs, left)?,
-            Query::Not(q) => Query::Not(Box::new(walk(segs, field, q, left)?)),
-            Query::Boost(q, w) => Query::Boost(Box::new(walk(segs, field, q, left)?), *w),
-            Query::All => Query::All,
-            pattern => or(segs, field, std::slice::from_ref(pattern), left)?,
+            Query::Term(_) | Query::Phrase(_) | Query::All | Query::AnyTerm => q.clone(),
+            Query::And(qs) => Query::And(qs.iter().map(|q| walk(segs, field, q, left, at)).collect::<io::Result<_>>()?),
+            Query::Or(qs) => or(segs, field, qs, left, at)?,
+            Query::Not(q) => Query::Not(Box::new(walk(segs, field, q, left, at)?)),
+            Query::Boost(q, w) => Query::Boost(Box::new(walk(segs, field, q, left, at)?), *w),
+            Query::Unscored { inner, src } => {
+                let inside = At { unscored: true, src: src.clone().or_else(|| at.src.clone()) };
+                Query::Unscored { inner: Box::new(walk(segs, field, inner, left, &inside)?), src: src.clone() }
+            }
+            Query::Span(sp) => Query::Span(Box::new(span(segs, field, sp, left, at)?)),
+            pattern => or(segs, field, std::slice::from_ref(pattern), left, at)?,
+        })
+    }
+    /// A span with each slot's patterns expanded.
+    fn span(segs: &[SegView], field: u16, s: &Span, left: &mut Left, at: &At) -> io::Result<Span> {
+        let b = |s: &Span, left: &mut Left| span(segs, field, s, left, at).map(Box::new);
+        Ok(match s {
+            Span::Slot(q) => Span::Slot(walk(segs, field, q, left, at)?),
+            Span::AllAt(qs) => Span::AllAt(qs.iter().map(|q| walk(segs, field, q, left, at)).collect::<io::Result<_>>()?),
+            Span::Whole => Span::Whole,
+            Span::Empty => Span::Empty,
+            Span::Or(ks) => Span::Or(ks.iter().map(|k| span(segs, field, k, left, at)).collect::<io::Result<_>>()?),
+            Span::Ordered(ks) => Span::Ordered(ks.iter().map(|k| span(segs, field, k, left, at)).collect::<io::Result<_>>()?),
+            Span::Unordered(ks) => Span::Unordered(ks.iter().map(|k| span(segs, field, k, left, at)).collect::<io::Result<_>>()?),
+            Span::Gaps { lo, hi, inner } => Span::Gaps { lo: *lo, hi: *hi, inner: b(inner, left)? },
+            Span::MaxWidth(w, k) => Span::MaxWidth(*w, b(k, left)?),
+            Span::Window(f, k) => Span::Window(*f, b(k, left)?),
+            Span::Containing(x, y) => Span::Containing(b(x, left)?, b(y, left)?),
+            Span::ContainedBy(x, y) => Span::ContainedBy(b(x, left)?, b(y, left)?),
+            Span::NotContaining(x, y) => Span::NotContaining(b(x, left)?, b(y, left)?),
+            Span::NotContainedBy(x, y) => Span::NotContainedBy(b(x, left)?, b(y, left)?),
+            Span::Overlapping(x, y) => Span::Overlapping(b(x, left)?, b(y, left)?),
+            Span::NonOverlapping(x, y) => Span::NonOverlapping(b(x, left)?, b(y, left)?),
+            Span::Before(x, y) => Span::Before(b(x, left)?, b(y, left)?),
+            Span::After(x, y) => Span::After(b(x, left)?, b(y, left)?),
         })
     }
     fn patterns(q: &Query) -> usize {
         match q {
-            Query::Term(_) | Query::Phrase(_) => 0,
+            Query::Term(_) | Query::Phrase(_) | Query::All | Query::AnyTerm => 0,
             Query::And(qs) | Query::Or(qs) => qs.iter().map(patterns).sum(),
-            Query::Not(q) | Query::Boost(q, _) => patterns(q),
-            Query::All => 0,
+            Query::Not(q) | Query::Boost(q, _) | Query::Unscored { inner: q, .. } => patterns(q),
+            Query::Span(s) => {
+                let mut n = 0;
+                s.each_query(&mut |q| {
+                    n += patterns(q);
+                    Ok(())
+                })
+                .expect("counting fails nothing");
+                n
+            }
             _ => 1,
         }
     }
     // The walks recurse, which is safe once the depth is known to be bounded; they build each
     // pattern, refusing a bad one, so it is compiled once.
     q.check_shape()?;
-    let mut left = MAX_TERMS;
+    let mut left = Left { scored: MAX_TERMS, unscored: MAX_UNSCORED_TERMS };
     match patterns(q) {
         0 => Ok(Cow::Borrowed(q)),
         n if n > MAX_PATTERNS => Err(refuse("query-too-many-patterns", format!("a query may hold {MAX_PATTERNS} patterns, not {n}"))),
-        _ => Ok(Cow::Owned(walk(segs, field, q, &mut left)?)),
+        _ => Ok(Cow::Owned(walk(segs, field, q, &mut left, &At { unscored: false, src: None })?)),
     }
 }
 
@@ -1649,24 +1709,77 @@ enum Node {
     All, // every row (its field's NULL rows are left out by the leaf)
 }
 
-/// A node that matches by its terms' positions. Wave 2's query language adds span relations.
+/// A node that matches by its terms' positions (or, for `AnyTerm`, its rows' lengths).
 #[derive(Clone, Debug)]
 pub(crate) enum PosNode {
     /// These terms one after another; at least two, or none (matches nothing).
     Phrase(Vec<usize>),
+    /// A span: its program, each of its slots' plan terms, and the boolean formula over term rows
+    /// every matching row satisfies (which rows to check at all).
+    Span { prog: Arc<span::Prog>, slots: Vec<Vec<usize>>, presence: Box<Node> },
+    /// Rows whose field holds a term (TINQL's `*`).
+    AnyTerm,
 }
 
 impl PosNode {
-    /// The terms a matching row must hold, every one.
-    pub(crate) fn terms(&self) -> &[usize] {
+    /// The rows that may match, from each term's rows in the block: those holding every phrase
+    /// term, those satisfying a span's formula, every row for `AnyTerm`.
+    pub(crate) fn presence(&self, masks: &[u64]) -> u64 {
         match self {
-            PosNode::Phrase(ts) => ts,
+            PosNode::Phrase(ts) => ts.iter().map(|&i| masks[i]).reduce(|a, b| a & b).unwrap_or(0),
+            PosNode::Span { presence, .. } => presence.eval(masks, &|_, rows| rows),
+            PosNode::AnyTerm => !0,
         }
     }
 
     fn remap(&self, to: &dyn Fn(usize) -> usize) -> PosNode {
         match self {
             PosNode::Phrase(ts) => PosNode::Phrase(ts.iter().map(|&t| to(t)).collect()),
+            PosNode::Span { prog, slots, presence } => PosNode::Span { prog: prog.clone(), slots: slots.iter().map(|s| s.iter().map(|&t| to(t)).collect()).collect(), presence: Box::new(presence.remap(to)) },
+            PosNode::AnyTerm => PosNode::AnyTerm,
+        }
+    }
+}
+
+/// The plan terms of an expanded span slot's query (terms, ORs of them, unscored or not).
+fn slot_terms<'q>(q: &'q Query, index: &mut dyn FnMut(&'q String) -> usize, out: &mut Vec<usize>) {
+    match q {
+        Query::Term(t) => out.push(index(t)),
+        Query::Or(qs) => qs.iter().for_each(|q| slot_terms(q, index, out)),
+        Query::Unscored { inner, .. } | Query::Boost(inner, _) => slot_terms(inner, index, out),
+        _ => unreachable!("`expand` replaced the patterns, and `check` allows only these in a slot"),
+    }
+}
+
+/// A span's slot queries (and `AllAt` members), in the order `Span::compile` numbers them.
+fn slot_queries<'q>(s: &'q Span, out: &mut Vec<&'q Query>) {
+    match s {
+        Span::Slot(q) => out.push(q),
+        Span::AllAt(qs) => out.extend(qs),
+        s => s.kids().into_iter().for_each(|k| slot_queries(k, out)),
+    }
+}
+
+/// A span's presence formula over its slots' terms (`slots`, in compile order from `*next`).
+fn presence(s: &Span, slots: &[Vec<usize>], next: &mut usize) -> Node {
+    let slot = |next: &mut usize| {
+        *next += 1;
+        Node::Or(slots[*next - 1].iter().map(|&t| Node::Term(t)).collect())
+    };
+    let each = |ks: &[Span], next: &mut usize| ks.iter().map(|k| presence(k, slots, next)).collect::<Vec<Node>>();
+    match s {
+        Span::Slot(_) => slot(next),
+        Span::AllAt(qs) => Node::And(qs.iter().map(|_| slot(next)).collect()),
+        Span::Whole => Node::All,
+        Span::Empty => Node::Or(vec![]),
+        Span::Or(ks) => Node::Or(each(ks, next)),
+        Span::Ordered(ks) | Span::Unordered(ks) => Node::And(each(ks, next)),
+        Span::Gaps { inner, .. } | Span::MaxWidth(_, inner) | Span::Window(_, inner) => presence(inner, slots, next),
+        Span::Containing(a, b) | Span::ContainedBy(a, b) | Span::Overlapping(a, b) | Span::Before(a, b) | Span::After(a, b) => Node::And(vec![presence(a, slots, next), presence(b, slots, next)]),
+        Span::NotContaining(a, b) | Span::NotContainedBy(a, b) | Span::NonOverlapping(a, b) => {
+            let kept = presence(a, slots, next);
+            presence(b, slots, next); // its slots are numbered too
+            kept
         }
     }
 }
@@ -1687,8 +1800,28 @@ impl Node {
             Query::And(qs) => Node::And(qs.iter().map(|q| Node::new(q, terms, slot)).collect()),
             Query::Or(qs) => Node::Or(qs.iter().map(|q| Node::new(q, terms, slot)).collect()),
             Query::Not(q) => Node::Not(Box::new(Node::new(q, terms, slot))),
-            Query::Boost(q, _) => Node::new(q, terms, slot),
+            Query::Boost(q, _) | Query::Unscored { inner: q, .. } => Node::new(q, terms, slot),
             Query::All => Node::All,
+            Query::AnyTerm => Node::Pos(PosNode::AnyTerm),
+            Query::Span(s) => {
+                // slots numbered in `compile`'s order
+                let mut n = 0;
+                let prog = s.compile(&mut |_| (n, n += 1).0).expect("`check` compiled the span");
+                let mut queries = Vec::new();
+                slot_queries(s, &mut queries);
+                let slots: Vec<Vec<usize>> = queries
+                    .into_iter()
+                    .map(|q| {
+                        let mut ts = Vec::new();
+                        slot_terms(q, &mut index, &mut ts);
+                        ts.sort_unstable();
+                        ts.dedup();
+                        ts
+                    })
+                    .collect();
+                let presence = Box::new(presence(s, &slots, &mut 0));
+                Node::Pos(PosNode::Span { prog: Arc::new(prog), slots, presence })
+            }
             _ => unreachable!("`expand` replaced the patterns before planning"),
         }
     }
@@ -1709,7 +1842,9 @@ impl Node {
     /// term occurs need be read).
     pub(crate) fn needs_term(&self) -> bool {
         match self {
-            Node::Term(_) | Node::Pos(_) => true,
+            Node::Term(_) | Node::Pos(PosNode::Phrase(_)) => true,
+            Node::Pos(PosNode::Span { presence, .. }) => presence.needs_term(),
+            Node::Pos(PosNode::AnyTerm) => false,
             Node::And(ks) => ks.iter().any(Node::needs_term),
             Node::Or(ks) => ks.iter().all(Node::needs_term),
             Node::Not(_) | Node::All => false,
@@ -1742,7 +1877,7 @@ impl<'q> Plan<'q> {
         };
         fn positional(n: &Node) -> bool {
             match n {
-                Node::Term(_) => false,
+                Node::Term(_) | Node::Pos(PosNode::AnyTerm) => false,
                 Node::Pos(_) => true,
                 Node::And(kids) | Node::Or(kids) => kids.iter().any(positional),
                 Node::Not(kid) => positional(kid),
@@ -2995,6 +3130,10 @@ mod tests {
                 let whole = regex::Regex::new(&format!("^(?:{pattern})$")).unwrap();
                 or(&|w| whole.is_match(w))
             }
+            Query::Range { lower, upper } => or(&|w| lower.as_deref().is_none_or(|l| w >= l) && upper.as_deref().is_none_or(|u| w <= u)),
+            Query::Unscored { inner, src } => Query::Unscored { inner: Box::new(expanded_by_hand(inner, vocab)), src: src.clone() },
+            Query::AnyTerm => Query::AnyTerm,
+            Query::Span(_) => unreachable!("the pattern tests build no spans"),
         }
     }
 

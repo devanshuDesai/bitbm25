@@ -95,6 +95,8 @@ fn leaves<'q>(q: &'q Query, terms: &mut HashSet<&'q str>, phrases: &mut Vec<&'q 
         Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| leaves(q, terms, phrases, patterns)),
         Query::Boost(q, _) => leaves(q, terms, phrases, patterns),
         Query::Not(_) | Query::All => {}
+        // spans, unscored patterns and `*`: piece 4 highlights them
+        Query::Span(_) | Query::Unscored { .. } | Query::AnyTerm => {}
         pattern => patterns.push(pattern),
     }
 }

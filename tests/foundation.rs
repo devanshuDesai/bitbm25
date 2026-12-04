@@ -1330,8 +1330,8 @@ mod errors {
         let new = |p: Pred| Search::new(parts.clone(), p).err().expect("refused");
         let a = || Query::Term("a".into());
         let cases: Vec<(&str, std::io::Error)> = vec![
-            ("tinql-unsupported-construct", Query::parse_tin(&Analyzer::whitespace(), "a NEAR b").unwrap_err()),
-            ("query-too-many-patterns", new(Query::Or((0..20).map(|i| Query::Prefix(format!("p{i}"))).collect()).into())),
+            ("tinql-unsupported-construct", Query::parse_tin(&Analyzer::whitespace(), "a^2").unwrap_err()),
+            ("query-too-many-patterns", new(Query::Or((0..70).map(|i| Query::Prefix(format!("p{i}"))).collect()).into())),
             ("query-too-deep", new((0..200).fold(a(), |q, _| Query::And(vec![q])).into())),
             ("filter-type-mismatch", new(Pred::Filter(Filter::Cmp { col: 0, op: bitbm25::CmpOp::Eq, value: Value::Float(1.0) }))),
             ("order-too-many-keys", Search::new(parts.clone(), a()).unwrap().order(vec![SortKey::Score; 4]).err().unwrap()),

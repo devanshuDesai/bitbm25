@@ -199,7 +199,7 @@ pub(crate) fn wild(pattern: &[char], text: &[char]) -> bool {
 use std::cmp::Ordering;
 
 use crate::value::pg_cmp;
-use crate::{Agg, AggOutput, CmpOp, Decimal, Filter, Pred, RangeOp, Schema, SortKey, TextValue, Value, Weighting};
+use crate::{Agg, AggOutput, CmpOp, Decimal, Filter, Pred, RangeOp, Schema, SortKey, Span, TextValue, Value, Weighting};
 
 /// One row for the reference: its id, each text field's value (array elements; one element for
 /// a plain string; `None` is NULL), each covered column's value, and whether it is excluded.
@@ -298,10 +298,39 @@ fn expand_in(q: &Query, vocab: &[String]) -> Query {
         Query::Not(q) => Query::Not(Box::new(expand_in(q, vocab))),
         Query::Boost(q, w) => Query::Boost(Box::new(expand_in(q, vocab)), *w),
         Query::All => Query::All,
+        Query::AnyTerm => Query::AnyTerm,
+        Query::Unscored { inner, src } => Query::Unscored { inner: Box::new(expand_in(inner, vocab)), src: src.clone() },
+        Query::Span(s) => Query::Span(Box::new(expand_span(s, vocab))),
         pattern => {
             let mut p = pattern.pattern().expect("a checked query").expect("a pattern node");
             Query::Or(vocab.iter().filter(|t| p.matches(t.as_bytes())).map(|t| Query::Term(t.clone())).collect())
         }
+    }
+}
+
+/// `s` with each slot's patterns expanded.
+fn expand_span(s: &Span, vocab: &[String]) -> Span {
+    let b = |s: &Span| Box::new(expand_span(s, vocab));
+    let each = |ks: &[Span]| ks.iter().map(|k| expand_span(k, vocab)).collect();
+    match s {
+        Span::Slot(q) => Span::Slot(expand_in(q, vocab)),
+        Span::AllAt(qs) => Span::AllAt(qs.iter().map(|q| expand_in(q, vocab)).collect()),
+        Span::Whole => Span::Whole,
+        Span::Empty => Span::Empty,
+        Span::Or(ks) => Span::Or(each(ks)),
+        Span::Ordered(ks) => Span::Ordered(each(ks)),
+        Span::Unordered(ks) => Span::Unordered(each(ks)),
+        Span::Gaps { lo, hi, inner } => Span::Gaps { lo: *lo, hi: *hi, inner: b(inner) },
+        Span::MaxWidth(w, k) => Span::MaxWidth(*w, b(k)),
+        Span::Window(f, k) => Span::Window(*f, b(k)),
+        Span::Containing(x, y) => Span::Containing(b(x), b(y)),
+        Span::ContainedBy(x, y) => Span::ContainedBy(b(x), b(y)),
+        Span::NotContaining(x, y) => Span::NotContaining(b(x), b(y)),
+        Span::NotContainedBy(x, y) => Span::NotContainedBy(b(x), b(y)),
+        Span::Overlapping(x, y) => Span::Overlapping(b(x), b(y)),
+        Span::NonOverlapping(x, y) => Span::NonOverlapping(b(x), b(y)),
+        Span::Before(x, y) => Span::Before(b(x), b(y)),
+        Span::After(x, y) => Span::After(b(x), b(y)),
     }
 }
 
