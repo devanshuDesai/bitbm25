@@ -44,6 +44,8 @@ enum Mode {
     Ordered(Cursor),
     /// Every match, sorted by id (heap order), with its score and its leaves' values.
     Sorted(std::vec::IntoIter<(u64, f32, Vec<Truth>)>),
+    /// Every heap row, in batches searched in memory (the tree admits every row).
+    Matcher(Box<crate::scan::matcher::Batches>),
 }
 
 /// A bounded cursor's threshold: the k-th distinct row that passed every qual.
@@ -124,9 +126,6 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
         let private = Private::from_list((*cs).custom_private);
         if eflags & pg_sys::EXEC_FLAG_EXPLAIN_ONLY as i32 != 0 {
             return; // EXPLAIN without ANALYZE: nothing to open
-        }
-        if private.mode == crate::scan::plan::Mode::Matcher {
-            unsupported_until("the matcher scan", 13);
         }
         let list = pgrx::PgList::<pg_sys::Expr>::from_pg((*cs).custom_exprs);
         let (mut exprs, mut types, mut carets) = (Vec::new(), Vec::new(), Vec::new());
@@ -390,6 +389,12 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         fn raise<T>(e: std::io::Error) -> T {
             raise_engine(e, EngineAt::Other)
         }
+        if inner.private.mode == crate::scan::plan::Mode::Matcher {
+            // the index's statistics for the leaves, taken once; each batch is scored with them
+            let stats = Search::in_schema(schema.clone(), view.all_parts(), pred.clone()).and_then(|s| s.stats()).unwrap_or_else(raise);
+            inner.mode = Some(Mode::Matcher(Box::new(crate::scan::matcher::Batches::new(heap, inner.index, estate, desc, schema, pred, stats))));
+            return;
+        }
         let search = Search::in_schema(schema, view.all_parts(), pred).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt);
         let p = &inner.private;
         inner.mode = Some(if p.ordered() {
@@ -434,7 +439,9 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
         }
         let slot = (*ss).ss_ScanTupleSlot;
         let snapshot = (*(*ss).ps.state).es_snapshot;
-        let fetch_tuple = (*(*(*ss).ss_currentRelation).rd_tableam).index_fetch_tuple.expect("heap AM fetches");
+        let heap = (*ss).ss_currentRelation;
+        let fetch_tuple = (*(*heap).rd_tableam).index_fetch_tuple.expect("heap AM fetches");
+        let fetch_version = (*(*heap).rd_tableam).tuple_fetch_row_version.expect("heap AM fetches versions");
         let want_leaves = inner.leaves_in_quals();
         loop {
             pgrx::check_for_interrupts();
@@ -447,13 +454,21 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
                     (id, score, if want_leaves { c.leaves().to_vec() } else { Vec::new() })
                 }),
                 Mode::Sorted(it) => it.next(),
+                Mode::Matcher(b) => b.next(),
             };
             let Some((id, score, leaves)) = hit else {
                 return pg_sys::ExecClearTuple(slot);
             };
             let mut tid = unpack(id);
             let (mut call_again, mut all_dead) = (false, false);
-            if fetch_tuple(inner.fetch, &mut tid, snapshot, slot, &mut call_again, &mut all_dead) {
+            // the matcher's ids are the heap scan's own versions (a HOT member's too), fetched as
+            // they are; the index's ids are chain roots, fetched through their HOT chain
+            let found = if matches!(inner.mode, Some(Mode::Matcher(_))) {
+                fetch_version(heap, &mut tid, snapshot, slot)
+            } else {
+                fetch_tuple(inner.fetch, &mut tid, snapshot, slot, &mut call_again, &mut all_dead)
+            };
+            if found {
                 let returned = pack((*slot).tts_tid);
                 let score = inner.private.score_used().then_some(score);
                 inner.last = Some((returned, score)); // the quals see it; `exec` keeps it once they pass
@@ -559,6 +574,9 @@ unsafe extern "C-unwind" fn end(node: *mut pg_sys::CustomScanState) {
             return;
         }
         let inner = &mut *(*s).inner;
+        if let Some(Mode::Matcher(b)) = &mut inner.mode {
+            b.close();
+        }
         let heap = (*node).ss.ss_currentRelation;
         (*(*heap).rd_tableam).index_fetch_end.expect("heap AM fetches")(inner.fetch);
         pg_sys::index_close(inner.index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
@@ -573,6 +591,9 @@ unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {
         let s = node.cast::<ScanState>();
         if !(*s).inner.is_null() {
             let inner = &mut *(*s).inner;
+            if let Some(Mode::Matcher(b)) = &mut inner.mode {
+                b.close();
+            }
             (inner.mode, inner.values, inner.desc, inner.threshold) = (None, None, None, None);
             inner.forget_row();
             inner.matchers.iter_mut().for_each(|m| *m = None);

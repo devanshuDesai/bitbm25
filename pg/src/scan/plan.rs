@@ -361,8 +361,10 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
                     .raise();
             }
             warn("the index can't narrow this query: a matcher scan tests every row".into());
+            // until Task 15's formula: a seq scan's cost plus cpu_operator_cost x 100 per row
             let all = (*rel).tuples.max(1.0);
-            add_path(rel, Private { mode: Mode::Matcher, ..base }, &built, std::ptr::null_mut(), all, all * 0.1 + 100.0);
+            let cost = (*rel).pages as f64 * pg_sys::seq_page_cost + all * (pg_sys::cpu_tuple_cost + 100.0 * pg_sys::cpu_operator_cost);
+            add_path(rel, Private { mode: Mode::Matcher, ..base }, &built, std::ptr::null_mut(), all, cost);
             return;
         }
         add_path(rel, base.clone(), &built, std::ptr::null_mut(), rows, rows * 0.01 + 1.0);
