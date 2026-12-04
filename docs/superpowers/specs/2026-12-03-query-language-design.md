@@ -1,6 +1,6 @@
 # Piece 1+2: Query language (all of TINQL's positional and term-pattern syntax)
 
-Date: 2026-12-03. Revision 8 (after review rounds 1 to 6 and a stand-in review; changes at the end). Builds on `2026-12-03-parity-foundation-design.md` (revision 4; "the
+Date: 2026-12-03. Revision 9 (after review rounds 1 to 6, a stand-in review and Codex's final round; changes at the end). Builds on `2026-12-03-parity-foundation-design.md` (revision 4; "the
 foundation" below), whose names it uses; where 0a's plan
 (`docs/superpowers/plans/2026-12-03-foundation-engine.md` on `found-engine-0a`) has fixed a name, this
 spec uses that name. Wave 2, built beside pieces 6 (Analysis) and 7 (Covering).
@@ -328,14 +328,17 @@ All in `src/query.rs`, `src/span.rs` and `src/tin.rs` unless stated.
     `Gaps(0, 0, Ordered(terms))` over the stored positions and is property-tested against
     `span::brute`, so there is one semantics with two implementations. A phrase of one position is
     a plain term (or that position's slot), needs no positions, and runs on a field without them;
-    a one-position stack (`AllAt`) on a field without positions is the AND of its terms, and on a
-    field with positions requires them at one position.
+    a one-position stack (`AllAt`) requires its terms at one position on a field with positions,
+    and the parser lowers it to the AND of its terms on a field without them (it knows which from
+    `TinqlOptions::positions`), so the query and the matcher built from it carry the field's
+    setting.
   - `t~N` lowers to `Or[Term(t), Unscored(Fuzzy{t, N, P, transpositions})]`, `transpositions`
     from the option below.
 - **Parsing and matching per field.** `Query::parse_tin_field(analyzer: &Analyzer, gaps:
   PositionGaps, text: &str, opts: &TinqlOptions) -> io::Result<Query>` takes the field's search
   analyzer (`search_analyzer.unwrap_or(analyzer)`), its gaps rule and `TinqlOptions {
-  fuzzy_transpositions: bool, index_max_token: Option<usize> }`; phrase and split-literal positions come from 0a's
+  fuzzy_transpositions: bool, index_max_token: Option<usize>, positions: bool }` (the last two
+  from the field's `FieldSpec`: the index analyzer's `max_token()` and its `positions` flag); phrase and split-literal positions come from 0a's
   `field_tokens(a, gaps, TextValue::One(literal), f)`, the same function the builder uses.
   `Query::parse_tin(&Analyzer, text)` stays, meaning `parse_tin_field(a, Collapse, text,
   &default)`. 0a's `Matcher::matches_value(&self, a: &Analyzer, gaps: PositionGaps, value:
@@ -350,12 +353,18 @@ All in `src/query.rs`, `src/span.rs` and `src/tin.rs` unless stated.
   `Gaps { lo, hi, inner }`, `MaxWidth`, `Window(PosFilter, inner)` (`PosFilter` resolves against
   `len` per row), `Containing`, `ContainedBy`, `NotContaining`, `NotContainedBy`, `Overlapping`,
   `NonOverlapping`, `Before`, `After`, `Empty`.
-- `span::eval(&Span, positions: &dyn Fn(slot) -> &[u32], len: u32) -> bool` and
+- `span::eval(&Span, positions: &dyn Fn(slot) -> &[u32], len: u32, extent: u32) -> bool` and
   `span::intervals(..) -> impl Iterator<Item = (u32, u32)>` are the single evaluator for the index
   path, the per-row `Matcher`, and piece 4's highlights. It must be lazy, allocation-free per row
   after warm-up (buffers kept in the scan), and linear in the positions read for `Or`, `Ordered`,
   `Unordered` and the filters (the Boldi-Vigna lazy algorithms meet this); relations read both
-  sides once.
+  sides once. A gap-read `Unordered` (`NEAR` over a list of k items) costs a factor of its distinct
+  child orders (k! at most; 2 for binary `NEAR`), as in Lead; `ALL OF [...]` under a gap filter is
+  the case to watch, and a workload measures it. `extent` is the row's position extent: in the
+  index 0a's `field_extent(field, b, r)`, and in the matcher and the oracle `max(len, last position +
+  1)` over `field_tokens`' output, the same value by 0a's definition (the stored extent when it
+  exceeds the length, else the length), so `*`'s interval `[0, extent − 1]` is the same on every
+  path.
 - `span::brute` (behind `oracle` and `cfg(test)`): the table above computed by enumeration (every
   chain, then the minimal ones, then the reported chain and its gap count, then the filters). It
   shares no code with `span::eval`.
@@ -441,7 +450,15 @@ term matches, so it is part of the query's meaning.
 Engine errors are `io::ErrorKind::InvalidInput` with 0a's `Diagnostic::Refused { id, construct,
 span, values }`; the span is the byte range in the **original** query text (the parser tracks
 offsets through escapes; a phrase word's span is the word's, a split literal's is the literal's;
-expansion errors take `Unscored.src`), which 0b turns into the caret and CONTEXT. New ids, each with
+expansion errors take `Unscored.src`), which 0b turns into the caret and CONTEXT. Errors found
+while a search is built (expansion limits, regex size) also carry `("leaf", n)` in `values`, and
+the host raises them with the leaf's query text (`EngineAt::Query`) instead of 0b's
+`EngineAt::Other` at its `Search::in_schema` sites, so they get the caret and CONTEXT too. Each new
+id gets a row in 0b's `ENGINE_IDS` table (`pg/src/diag.rs`) with its SQLSTATE (`42601` for the
+`tinql-*` syntax and value errors, `54000` for limits) and HINT; without the row 0b's fallback
+would turn it into `query-syntax`. The `phrase-needs-positions` HINT is built by the host from the
+catalog through `EngineAt::Query`'s relation (index, table, columns and options filled in), so the
+switchover SQL runs as given, instead of 0b's placeholder text. New ids, each with
 its page in `pg/docs/errors/<id>.md` (0b's catalog). HINTs say what to check; none is runnable SQL
 unless it is certainly the fix:
 
@@ -482,6 +499,7 @@ the feature (ratios below 1.0 go to the README and to the user):
 | `colour~2` with `bitbm25.fuzzy_transposition_cost = 1` | `pdb.fuzzy` with `transposition_cost_one` |
 | `a*` (tens of thousands of expansions), `a* NEAR/3 b*` | regex, `pdb.prox_regex` |
 | `(a NEAR/5 b NEAR/5 c NEAR/5 d) WITHIN 30`, `[a b c d e] NEAR/10 [f g h]` | `##` chains, `pdb.prox_array` |
+| `ALL OF [a b c d e] NEAR/10 f`, `(ALL OF [a b c d]) WITHIN 20` (gap-read `Unordered`) | none |
 
 The engine benchmark adds phrase, `NEAR/5` and `IN FIRST` latency and pruning counters. Every
 ratio below 1.0 against pg_search goes to the README and to the user with this spec's
@@ -520,7 +538,8 @@ unless it is written.
   `t1 NOT OVERLAPPING t2`, `t1 BEFORE t2`, `t1 AFTER t2`, `(t1 AND t2) NEAR/3 t3`,
   `(t1 AND NOT t2) NEAR/3 t3`, `"t1 _ t3"` on a row `t1 t1 t3` (no match), `t1 NEAR/0 [t1 t2]` on a
   row `t1 t2` (match, through the disjoint form), `* NOT ENCLOSES t1` on an array row under `preserve` (the interval
-  covers both elements), `t1 IN FIRST 3 WORDS`, `t1 IN FIRST 25%`, `t1 IN LAST 2 WORDS`,
+  covers both elements), `(* ENCLOSES t1) IN FIRST 2 WORDS` on the string `t1 t2` and on the array
+  `["t1", "t2"]` under `preserve` (only the string matches); `t1 IN FIRST 3 WORDS`, `t1 IN FIRST 25%`, `t1 IN LAST 2 WORDS`,
   `t1 IN LAST 50%`, `t1 IN MIDDLE 50%`, `t1 IN WORDS 1 TO 1`, `t1 IN WORDS 2 TO 4`,
   `t1 IN FIRST 3 WORDS AND t2`, `INSIDE OR t1`, `t1 AND ,`, `t1 AND NOT ,`, `t1 OR ,`, `,`,
   `[t1 , t2]`, `[t1 OR t2 AND t3]`, `"t1\x t2"`, `t1~0:300`, `t1~1:9`, `"t1 _ t2 __ t3"~1`,
@@ -536,7 +555,8 @@ unless it is written.
 From 0a (names per its plan and its replies): `Analyzer::for_each_token(text, f(&str,
 Range<usize>, u32))`, `Analyzer::literal()` and `field_tokens(a: &Analyzer, gaps: PositionGaps,
 value: TextValue, f(&str, u32))`, `Analyzer::max_token()` and `Matcher::matches_value` (Task 4);
-`Node::needs_term` (Task 9); `PositionGaps`; `FieldSpec`; `fn positional(&self, b, rows, &PosNode) -> u64`
+`Node::needs_term` (Task 9); `PositionGaps`; `FieldSpec`; `fn positional(&self, b, rows, field, &PosNode) -> u64`
+with `field_len` and `field_extent` (commit `d0ab6ae`)
 with `PosNode::Phrase` (this piece adds `PosNode::Span`); `Node::new`/`Node::eval` and `expand`;
 `PosCursor` and per-field row lengths; `Query::Boost` (kept intact); `Diagnostic::Refused` and
 `diagnostic(&io::Error)`; `oracle::search`. From 0b: per-field opclass parameters `positions` and
@@ -549,11 +569,16 @@ TINQL subset this piece extends.
 Owns: `src/tin.rs`, `src/query.rs`, `src/span.rs` (new), `tests/query_language.rs` (new),
 `pg/t/030_lead_compat.pl`, `pg/t/lead_queries.txt`, the docs pages of its error ids, and its own
 case and workload files in open-search-bench; `pg/src/tinql.rs` (new: the GUC and
-`pub(crate) fn parse(field: &FieldOptions, text: &str) -> Query`, which 0b's parse call sites in
-`pg/src/scan/pred.rs` (`to_engine`'s leaf, the main one; piece 7 edits other functions of that
-file), `exec.rs`, `count.rs`, `matcher.rs` and `cost.rs` switch to, one line each wherever
-`parse_tin` is called, plus one
-`mod` line in `pg/src/lib.rs`; recheck call sites are 0b's and unchanged); in `bench/sql_oracle.py`, `leaf_rows` only (piece 7 edits
+`pub(crate) fn parse(field: &bitbm25::FieldSpec, text: &str) -> io::Result<Query>`, fallible
+like `parse_tin`, over the field's resolved engine `FieldSpec` (analyzers, gaps, positions), which
+0b's parse sites switch to: `to_engine`'s leaf in `pg/src/scan/pred.rs`, whose `Inputs` gains
+`field_spec_of: &dyn Fn(u16) -> FieldSpec` beside 0b's `analyzer_of` (this piece edits `Inputs`
+and its construction sites; piece 7 edits other functions of that file), the recheck and matcher
+parse in `exec.rs` and `matcher.rs`, `count.rs`, and `cost.rs` (which keeps its `let Ok(..)`
+form); the `Search::in_schema` raise sites in `exec.rs` (to pass the leaf's text); and in
+`pg/src/diag.rs`, its rows of `ENGINE_IDS` and the `phrase-needs-positions` HINT builder (pieces 6
+and 7 add their own rows, separate lines), plus one
+`mod` line in `pg/src/lib.rs`; the recheck's `Matcher::matches_value` call itself is 0b's and unchanged); in `bench/sql_oracle.py`, `leaf_rows` only (piece 7 edits
 `random_stmt` and `compare`). Edits only these functions elsewhere: in
 `src/lib.rs`, `expand` (including its pattern count, where a span gets its own arm), the `Node`
 arms (`Node::new`, `Node::needs_term`), nothing for the fast path: 0a's `Query::leaf_path(&self)` in `src/query.rs` (exhaustive, no
@@ -716,3 +741,14 @@ documented, `LeafPlan.positive` wording, `AnyTerm` formatting, the 0a test helpe
 fold-to-nothing preserve fixture depends on piece 6's increment rule landing; until then it is
 skipped. Declined: the reviewer read Lead as rejecting `t1 NEAR/0 [t1 t2]` on `t1 t2`; Lead's
 disjoint form for gap-read `Unordered` matches it, as its book says.
+
+## Revision 9: what changed and why
+
+Codex final round (NOT ALIGNED, 4 blocking): `AllAt` is lowered by the parser according to the
+field's `positions` flag (`TinqlOptions::positions`), so query and matcher agree; `span::eval`
+receives the row's extent, with the matcher and oracle computing the same value as 0a's
+`field_extent`; the new ids get rows in 0b's `ENGINE_IDS`, the positions HINT is built from the
+catalog, and errors from search construction carry their leaf so they keep the caret; the pg
+adapter is a fallible `parse(&FieldSpec, text)` with `to_engine`'s `Inputs` gaining the field spec,
+and every call site is named. Minors: the `positional` signature in the interfaces list; the cost
+of gap-read `Unordered` stated, with a wide `ALL OF` workload.

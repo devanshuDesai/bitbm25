@@ -135,4 +135,7 @@ error	""
 error	[]
 error	NOT t1
 superset	* NOT ENCLOSES t1	* AND NOT t1
+# `*` spans the row's extent: rows of t1 with no third position (strings; arrays under preserve
+# are pinned in tests/query_language.rs)
+superset	(* ENCLOSES t1) IN FIRST 2 WORDS	t1 AND NOT ((MATCHES .*) IN WORDS 3 TO 3)
 superset	wi-fi~2	"wi [fi~2]"

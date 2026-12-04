@@ -9,6 +9,10 @@
 //! `Unordered` read by a gap filter is the union of `Ordered` over every distinct order of its
 //! children (the disjoint form). See the query-language spec's table.
 //!
+//! Cost: `Or`, `Ordered`, `Unordered` and the filters are linear in the positions read (after a
+//! sort); relations read both sides once. An `Unordered` read by a gap filter costs a factor of its
+//! distinct child orders (k! for k children, at most 720; 2 for `NEAR/N`), as in Lead.
+//!
 //! `Span::compile` turns a span into a `Prog` over numbered slots; `Prog::eval` and
 //! `Prog::intervals` evaluate it from each slot's positions in one row. The index scan, the
 //! per-row `Matcher` and (later) highlights all evaluate spans through it. `brute` computes the

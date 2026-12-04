@@ -226,6 +226,26 @@ pub(crate) mod engine {
         }
     }
 
+    /// Errors found while a search is built name their leaf (depth-first), so a host can point at
+    /// that leaf's query text.
+    #[test]
+    fn build_errors_name_their_leaf() {
+        let docs: Vec<String> = (0..7_000).map(|i| (0..10).map(|j| format!("w{:05}", i * 10 + j)).collect::<Vec<_>>().join(" ")).collect();
+        let parts = vec![Part::new(segment(&docs), None)];
+        let leaf_of = |e: &std::io::Error| match bitbm25::diagnostic(e) {
+            Some(bitbm25::Diagnostic::Refused { values, .. }) => values.iter().find(|(k, _)| *k == "leaf").map(|(_, v)| v.clone()),
+            _ => None,
+        };
+        let wide = || unscored(Query::Prefix("w".into())); // past 65,536 terms
+        let leaf = |q: Query| Pred::Leaf { field: 0, query: q, weight: Weighting::Bm25 };
+        let e = Search::new(parts.clone(), wide()).err().expect("refused");
+        assert_eq!((id(&e), leaf_of(&e).as_deref()), ("query-too-many-terms", Some("0")));
+        let e = Search::new(parts.clone(), Pred::Or(vec![leaf(Query::Term("w00001".into())), leaf(wide())])).err().expect("refused");
+        assert_eq!(leaf_of(&e).as_deref(), Some("1"));
+        let e = Search::new(parts.clone(), Pred::And(vec![leaf(Query::Term("w00001".into())), Pred::Not(Box::new(leaf(Query::Regex("\\w{1000}{1000}".into()))))])).err().expect("refused");
+        assert_eq!(leaf_of(&e).as_deref(), Some("1"));
+    }
+
     #[test]
     fn wide_expansion_limits() {
         // 70,000 distinct terms w00000.. in 7,000 rows of ten
@@ -392,6 +412,24 @@ mod tinql {
         // IN LAST reads the term count: under preserve row 0's t1 sits at 101, past len 4
         assert_eq!(ids(&c, PositionGaps::Collapse, "t1 IN LAST 1 WORDS"), [0, 3]);
         assert_eq!(ids(&p, PositionGaps::Preserve, "t1 IN LAST 1 WORDS"), [3]);
+        // `*`'s interval is the row's extent: [0, 1] on the string `t1 t2`, past position 100 on
+        // the array ["t1", "t2"] under preserve, which no first-2-words window holds
+        let (s2, rows2, p2) = one_field(PositionGaps::Preserve, &[&["t1 t2"], &["t1", "t2"]]);
+        assert_eq!(ids(&p2, PositionGaps::Preserve, "(* ENCLOSES t1) IN FIRST 2 WORDS"), [0]);
+        let q = Query::parse_tin_field(&Analyzer::whitespace(), PositionGaps::Preserve, "(* ENCLOSES t1) IN FIRST 2 WORDS", &TinqlOptions::default()).unwrap();
+        agree(&p2, &s2, &rows2, &Pred::Leaf { field: 0, query: q, weight: Weighting::Bm25 });
+    }
+
+    /// The Lead manifest's equivalent for `(* ENCLOSES t1) IN FIRST 2 WORDS` on strings.
+    #[test]
+    fn whole_row_equivalent() {
+        let texts: Vec<String> = (0..400).map(|i| (0..1 + i % 4).map(|j| format!("t{}", (i * 7 + j * 3) % 3)).collect::<Vec<_>>().join(" ")).collect();
+        let owned: Vec<Vec<&str>> = texts.iter().map(|t| vec![t.as_str()]).collect();
+        let refs: Vec<&[&str]> = owned.iter().map(|v| v.as_slice()).collect();
+        let (_, _, parts) = one_field(PositionGaps::Collapse, &refs);
+        let a = ids(&parts, PositionGaps::Collapse, "(* ENCLOSES t1) IN FIRST 2 WORDS");
+        assert!(!a.is_empty());
+        assert_eq!(a, ids(&parts, PositionGaps::Collapse, "t1 AND NOT ((MATCHES .*) IN WORDS 3 TO 3)"));
     }
 
     #[test]

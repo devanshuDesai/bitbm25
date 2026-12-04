@@ -27,6 +27,17 @@ pub struct TinqlOptions {
     /// The longest term the field's index analyzer keeps, in bytes (its `maxtoken=` setting), if it
     /// cuts longer ones: a pattern literal longer than this can match no stored term whole.
     pub index_max_token: Option<usize>,
+    /// Whether the field stores positions: without them, tokens at one position (a stacking
+    /// analyzer's) are the AND of their terms; with them, they must share a position.
+    pub positions: bool,
+}
+
+impl TinqlOptions {
+    /// The options a field's settings imply: its index analyzer's longest term and its positions
+    /// flag (fuzzy transpositions off, TIN's).
+    pub fn for_field(field: &crate::FieldSpec) -> TinqlOptions {
+        TinqlOptions { fuzzy_transpositions: false, index_max_token: field.analyzer.max_token(), positions: field.positions }
+    }
 }
 
 fn err(id: &'static str, msg: impl Into<String>, span: Range<usize>) -> io::Error {
@@ -925,12 +936,15 @@ fn unscored(q: Query, src: &Range<usize>) -> Query {
     Query::Unscored { inner: Box::new(q), src: Some(src.clone()) }
 }
 
-/// A span with no positional part, as the plain query it is (so it needs no positions).
-fn plain(s: &Span) -> Option<Query> {
+/// A span with no positional part, as the plain query it is (so it needs no positions). On a
+/// field without positions (`positions` false), tokens at one position (`AllAt`) are the AND of
+/// their terms, so the query and its matcher carry the field's setting.
+fn plain(s: &Span, positions: bool) -> Option<Query> {
     match s {
         Span::Slot(q) => Some(q.clone()),
         Span::Empty => Some(Query::Or(vec![])),
-        Span::Or(ks) => ks.iter().map(plain).collect::<Option<Vec<_>>>().map(Query::Or),
+        Span::AllAt(qs) if !positions => Some(Query::And(qs.clone())),
+        Span::Or(ks) => ks.iter().map(|k| plain(k, positions)).collect::<Option<Vec<_>>>().map(Query::Or),
         _ => None,
     }
 }
@@ -995,7 +1009,7 @@ impl Lower<'_> {
                         }
                     }
                 }
-                Some(plain(&s).unwrap_or_else(|| Query::Span(Box::new(s))))
+                Some(plain(&s, self.opts.positions).unwrap_or_else(|| Query::Span(Box::new(s))))
             }
         })
     }
@@ -1562,6 +1576,22 @@ mod tests {
         assert_eq!(tin("t1 IN WORDS 2 TO 4"), sp(Span::Window(PosFilter::Words(2, 4), b(sl("t1")))));
         assert_eq!(tin("t1 IN FIRST 3 WORDS AND t2"), And(vec![sp(Span::Window(PosFilter::FirstWords(3), b(sl("t1")))), t("t2")]));
         assert_eq!(tin("(t1 NEAR/10 t2) WITHIN 4"), sp(Span::MaxWidth(4, b(g(0, 10, Span::Unordered(vec![sl("t1"), sl("t2")]))))));
+    }
+
+    /// A one-position stack follows the field's positions flag (no analyzer here stacks tokens,
+    /// so the stack is built by hand).
+    #[test]
+    fn stacked_tokens_follow_positions() {
+        let stack = chain(elements(&[("a".into(), 3), ("b".into(), 3)]), None);
+        assert_eq!(stack, Span::AllAt(vec![t("a"), t("b")]));
+        assert_eq!(plain(&stack, false), Some(And(vec![t("a"), t("b")])));
+        assert_eq!(plain(&stack, true), None); // stays a span: one shared position
+        let opts = TinqlOptions::for_field(&{
+            let mut f = crate::FieldSpec::new(Analyzer::default());
+            f.positions = true;
+            f
+        });
+        assert_eq!((opts.positions, opts.index_max_token, opts.fuzzy_transpositions), (true, Some(256), false));
     }
 
     #[test]

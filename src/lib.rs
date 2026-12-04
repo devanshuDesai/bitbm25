@@ -425,7 +425,13 @@ impl Search {
         let tree = match simple {
             // one BM25 leaf whose boosts (if any) fold into idf: today's path
             Pred::Leaf { field, query, weight: Weighting::Bm25 } if (field as usize) < fields && query.leaf_path() => {
-                let q = expand_in(&views, field, &query)?.into_owned();
+                // an error names its leaf: the only one, or (several folded into one) the one the
+                // general path's planning finds
+                let leaf_err = |e: io::Error| match collapsed {
+                    pred::Collapsed::No => in_leaf(e, 0),
+                    _ => planned(&views, original(), fields, columns).err().unwrap_or(e),
+                };
+                let q = expand_in(&views, field, &query).map_err(leaf_err)?.into_owned();
                 let w = q.positive_weighted();
                 if !w.is_empty() && w.iter().all(|&(_, w)| (2f64.powi(-20)..=2f64.powi(20)).contains(&w)) {
                     let weights = w.iter().any(|&(_, w)| w != 1.0).then(|| w.iter().map(|&(_, w)| w as f32).collect());
@@ -443,7 +449,7 @@ impl Search {
                         }
                         q => (q, None),
                     };
-                    validate(&views, field, &inner)?;
+                    validate(&views, field, &inner).map_err(leaf_err)?;
                     // the general path's plan (built when first wanted): of the tree as given, whose
                     // leaves `Cursor::leaves` numbers; None: the leaf as it stands
                     let leaf = |q: Query| Pred::Leaf { field, query: q, weight: Weighting::Bm25 };
@@ -1284,8 +1290,24 @@ fn visit_tree(segs: &[SegView], plan: &pred::PredPlan, sink: &mut Sink, stop: &d
 
 /// `p` with every leaf's patterns expanded against its field's terms, and every leaf and filter
 /// checked against the schema (`fields` text fields, `columns`).
+/// A leaf's errors (expansion limits, regex size, positions) carry `("leaf", n)`, its number
+/// depth-first, so a host points at that leaf's query text.
 fn planned(segs: &[SegView], p: Pred, fields: usize, columns: &[ColumnSpec]) -> io::Result<Pred> {
-    let kids = |ps: Vec<Pred>| ps.into_iter().map(|p| planned(segs, p, fields, columns)).collect::<io::Result<Vec<Pred>>>();
+    planned_at(segs, p, fields, columns, &mut 0)
+}
+
+/// `e` carrying the number of the leaf it came from, if it is a refusal without one yet.
+fn in_leaf(mut e: io::Error, n: usize) -> io::Error {
+    if let Some(Diagnostic::Refused { values, .. }) = e.get_mut().and_then(|e| e.downcast_mut::<Diagnostic>()) {
+        if !values.iter().any(|(k, _)| *k == "leaf") {
+            values.push(("leaf", n.to_string()));
+        }
+    }
+    e
+}
+
+fn planned_at(segs: &[SegView], p: Pred, fields: usize, columns: &[ColumnSpec], next: &mut usize) -> io::Result<Pred> {
+    let kids = |ps: Vec<Pred>, next: &mut usize| ps.into_iter().map(|p| planned_at(segs, p, fields, columns, next)).collect::<io::Result<Vec<Pred>>>();
     Ok(match p {
         Pred::Leaf { field, query, weight } => {
             if field as usize >= fields {
@@ -1296,8 +1318,10 @@ fn planned(segs: &[SegView], p: Pred, fields: usize, columns: &[ColumnSpec]) -> 
                     return Err(refuse("weight-out-of-range", format!("a constant score must be finite, not {c}")));
                 }
             }
-            let query = expand_in(segs, field, &query)?.into_owned();
-            validate(segs, field, &query)?;
+            let n = *next;
+            *next += 1;
+            let query = expand_in(segs, field, &query).map_err(|e| in_leaf(e, n))?.into_owned();
+            validate(segs, field, &query).map_err(|e| in_leaf(e, n))?;
             Pred::Leaf { field, query, weight }
         }
         Pred::Filter(f) => {
@@ -1321,10 +1345,10 @@ fn planned(segs: &[SegView], p: Pred, fields: usize, columns: &[ColumnSpec]) -> 
             }
             Pred::Filter(f)
         }
-        Pred::And(ps) => Pred::And(kids(ps)?),
-        Pred::Or(ps) => Pred::Or(kids(ps)?),
-        Pred::DisMax(ps) => Pred::DisMax(kids(ps)?),
-        Pred::Not(p) => Pred::Not(Box::new(planned(segs, *p, fields, columns)?)),
+        Pred::And(ps) => Pred::And(kids(ps, next)?),
+        Pred::Or(ps) => Pred::Or(kids(ps, next)?),
+        Pred::DisMax(ps) => Pred::DisMax(kids(ps, next)?),
+        Pred::Not(p) => Pred::Not(Box::new(planned_at(segs, *p, fields, columns, next)?)),
         Pred::True => Pred::True,
     })
 }

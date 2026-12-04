@@ -103,7 +103,7 @@ while (my $line = <$qf>) {
 cmp_ok($n{same}, '>=', 4 * 110, "$n{same} comparisons with Lead");
 cmp_ok($n{refused}, '>=', 4 * 3, "$n{refused} refusals");
 cmp_ok($n{error}, '>=', 4 * 7, "$n{error} rejected by both");
-cmp_ok($n{superset}, '>=', 4 * 2, "$n{superset} supersets");
+cmp_ok($n{superset}, '>=', 4 * 3, "$n{superset} supersets");
 
 # several predicates on one index: pg_bitbm25 has one (title, body) index, Lead one index on each
 # column (title is each row's neighbour's body); AND, OR and NOT over pairs of the supported

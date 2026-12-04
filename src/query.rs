@@ -619,7 +619,9 @@ impl<'a> Row<'a> {
             }
             last = Some(p);
         }
-        Row(m, seq, RowSize { len, extent: last.map_or(0, |l| l + 1) })
+        // the extent as the index has it (`field_extent`): past the last position, or the length
+        // if that is more (stacked tokens)
+        Row(m, seq, RowSize { len, extent: last.map_or(0, |l| l + 1).max(len) })
     }
 
     /// Whether the phrase's words stand at consecutive positions somewhere; an empty phrase

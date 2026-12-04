@@ -57,7 +57,9 @@ from position lists. `Matcher` evaluates the same program over a row's own posit
 3. `Edits` uses `u32` cells for every distance (one implementation, banded rows clipped to the
    literal), not a separate `u8` automaton for `N ≤ 2`; the fuzzy workload checks the cost.
 4. The evaluator computes each node's antichain bottom-up into pooled interval buffers (linear in
-   the positions read), and is not lazy per child; a few small per-node vectors (child lists,
+   the positions read for `Or`, `Ordered`, `Unordered` and the filters; a gap-read `Unordered`
+   costs a factor of its distinct child orders, k! at most, as spec rev 9 states), and is not lazy
+   per child; a few small per-node vectors (child lists,
    pointers) are still allocated per row (Claude review minor; a follow-up if profiles show it).
    Per-row positions are read for every slot whose terms the row holds.
 5. An `Unordered` read by a gap filter (the disjoint form, one `Ordered` per distinct order) may
@@ -95,6 +97,11 @@ from position lists. `Matcher` evaluates the same program over a row's own posit
     with `Unscored` sources ignored), grouped by hashing (linear), on the query as written:
     expansion wraps children that were different but expand alike in single-child `Or`s, so the
     index, the matcher and the oracle group alike (Claude review #2, #3).
+18. Spec revision 9 (Codex final round), engine side: `TinqlOptions::positions` (with
+    `TinqlOptions::for_field(&FieldSpec)`) lowers a one-position stack to the AND of its terms on
+    a field without positions (replacing ruling 12); the matcher's extent is `max(len, last + 1)`
+    as 0a's `field_extent`; errors found while a search is built carry `("leaf", n)`; two gap-read
+    workloads. The pg side (adapter, call sites, `ENGINE_IDS` rows, HINT builder) waits for 0b.
 17. The crate's one-leaf entry points (`top_k`, `top_k_exhaustive`, `count`, `for_each_match` over
     raw segments, test and lab only) refuse spans, unscored patterns and `*` with
     `not-supported-yet`; `Collection::top_k_exhaustive` runs through `Search` (Claude review #4).

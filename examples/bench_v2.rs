@@ -193,6 +193,9 @@ fn main() -> std::io::Result<()> {
     tinql("tin/a*-and-b*", &|q| w(q, 2).map(|w| format!("{}* {}*", head(&w[0], 1), head(&w[1], 1))))?; // the same rows without positions
     tinql("tin/a*-near3-b*", &|q| w(q, 2).map(|w| format!("{}* NEAR/3 {}*", head(&w[0], 1), head(&w[1], 1))))?;
     tinql("tin/near5-chain-within30", &|q| w(q, 4).map(|w| format!("({} NEAR/5 {} NEAR/5 {} NEAR/5 {}) WITHIN 30", w[0], w[1], w[2], w[3])))?;
+    // gap-read Unordered over a list: its disjoint form has one Ordered per order of the children
+    tinql("tin/allof5-near10", &|q| w(q, 4).map(|w| format!("ALL OF [{} {} {} {} {}] NEAR/10 {}", w[0], w[1], w[2], w[3], q[q.len() - 1], w[0])))?;
+    tinql("tin/allof4-within20", &|q| w(q, 4).map(|w| format!("(ALL OF [{} {} {} {}]) WITHIN 20", w[0], w[1], w[2], w[3])))?;
     tinql("tin/list5-near10-list3", &|q| w(q, 4).map(|w| format!("[{} {} {}] NEAR/10 [{} {}]", w[0], w[1], w[2], w[3], q[q.len() - 1])))?;
     Ok(())
 }
