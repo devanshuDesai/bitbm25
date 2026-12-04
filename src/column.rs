@@ -27,7 +27,6 @@ pub(crate) struct ColumnData {
 }
 
 /// A block's summary.
-#[allow(dead_code)] // the summary shortcuts (foundation task 10) read it
 pub(crate) struct Summary {
     pub(crate) nulls: u8,
     pub(crate) flags: u8,
@@ -167,11 +166,18 @@ impl ColumnData {
 
     /// A column from its sections, checked to fit `rows`.
     pub(crate) fn open(spec: ColumnSpec, impure: bool, offs: Arr<u64>, vals: Arr<u8>, sum_offs: Arr<u64>, sums: Arr<u8>, rows: usize) -> io::Result<ColumnData> {
-        let ok = |o: &Arr<u64>, n: usize, len: usize| o.len() == n + 1 && o[0] == 0 && o.windows(2).all(|w| w[0] <= w[1]) && o[n] as usize == len;
+        // O(1), as opening a segment is; `check` reads every byte. Bytes never checked read as
+        // NULLs or empty summaries, never a panic.
+        let ok = |o: &Arr<u64>, n: usize, len: usize| o.len() == n + 1 && o[0] == 0 && o[n] as usize == len;
         if !ok(&offs, rows, vals.len()) || !ok(&sum_offs, rows.div_ceil(64), sums.len()) {
             return Err(invalid("a column's sections don't fit its rows"));
         }
         Ok(ColumnData { spec, impure, offs, vals, sum_offs, sums })
+    }
+
+    /// The bytes of item `i` (a row's value, a block's summary); empty if the offsets are corrupt.
+    fn slice<'s>(data: &'s [u8], offs: &[u64], i: usize) -> &'s [u8] {
+        offs.get(i..i + 2).and_then(|o| data.get(o[0] as usize..o[1] as usize)).unwrap_or(&[])
     }
 
     pub(crate) fn rows(&self) -> usize {
@@ -180,23 +186,21 @@ impl ColumnData {
 
     /// Row `row`'s value.
     pub(crate) fn value(&self, row: usize) -> Value<'static> {
-        let mut b = &self.vals[self.offs[row] as usize..self.offs[row + 1] as usize];
+        let mut b = ColumnData::slice(&self.vals, &self.offs, row);
         Value::decode(&mut b).unwrap_or(Value::Null) // checked by `verify`; a corrupt value reads NULL
     }
 
-    #[allow(dead_code)] // the aggregates (foundation task 13) read it
     pub(crate) fn is_null(&self, row: usize) -> bool {
-        self.vals[self.offs[row] as usize] == 0 // `Value::Null`'s tag
+        ColumnData::slice(&self.vals, &self.offs, row).first().is_none_or(|&t| t == 0) // `Value::Null`'s tag
     }
 
     /// Block `b`'s summary.
-    #[allow(dead_code)] // the summary shortcuts (foundation task 10) read it
     pub(crate) fn summary(&self, b: u32) -> Summary {
-        let s = &self.sums[self.sum_offs[b as usize] as usize..self.sum_offs[b as usize + 1] as usize];
-        let mut rest = &s[2..];
+        let s = ColumnData::slice(&self.sums, &self.sum_offs, b as usize);
+        let mut rest = s.get(2..).unwrap_or(&[]);
         let min = Value::decode(&mut rest).unwrap_or(Value::Null);
         let max = Value::decode(&mut rest).unwrap_or(Value::Null);
-        Summary { nulls: s[0], flags: s[1], min, max }
+        Summary { nulls: s.first().copied().unwrap_or(0), flags: s.get(1).copied().unwrap_or(0), min, max }
     }
 
     /// Its sections' bytes: offsets, values, summary offsets, summaries.
@@ -206,10 +210,22 @@ impl ColumnData {
 
     /// Every value decodes, as `verify` checks.
     pub(crate) fn check(&self) -> io::Result<()> {
+        // every value at least its tag byte, every summary its two counts: offsets rise
+        if !self.offs.windows(2).all(|w| w[0] < w[1]) || !self.sum_offs.windows(2).all(|w| w[0].saturating_add(2) <= w[1]) {
+            return Err(invalid("a column's offsets are corrupt"));
+        }
         for row in 0..self.rows() {
-            let mut b = &self.vals[self.offs[row] as usize..self.offs[row + 1] as usize];
-            if Value::decode(&mut b).is_err() || !b.is_empty() {
-                return Err(invalid(format!("row {row}'s value in a column is corrupt")));
+            let mut b = ColumnData::slice(&self.vals, &self.offs, row);
+            match Value::decode(&mut b) {
+                Ok(v) if b.is_empty() && fits(&self.spec, &v) => {}
+                _ => return Err(invalid(format!("row {row}'s value in a column is corrupt"))),
+            }
+        }
+        for blk in 0..self.sum_offs.len() - 1 {
+            let mut b = &ColumnData::slice(&self.sums, &self.sum_offs, blk)[2..];
+            let two = Value::decode(&mut b).and_then(|_| Value::decode(&mut b));
+            if two.is_err() || !b.is_empty() {
+                return Err(invalid(format!("block {blk}'s summary in a column is corrupt")));
             }
         }
         Ok(())
@@ -296,6 +312,76 @@ mod tests {
         assert!(bad.add_row(1, &[None], &[Value::Float(1.0)]).is_err());
         assert!(bad.add_row(1, &[None], &[Value::Int(1), Value::Float(1.0), Value::Numeric(crate::Decimal::Finite { digits: 1, scale: 2 })]).is_err());
         assert_eq!(bad.rows(), 0);
+    }
+
+    /// A column of `rows` rows from raw section bytes, or the error opening or checking it gives;
+    /// reading every row's value and every block's summary must not panic either way.
+    fn raw(rows: usize, offs: Vec<u64>, vals: Vec<u8>, sum_offs: Vec<u64>, sums: Vec<u8>) -> std::io::Result<()> {
+        let spec = ColumnSpec::new(K::Int, true);
+        let c = super::ColumnData::open(spec, false, offs.into(), vals.into(), sum_offs.into(), sums.into(), rows)?;
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (0..rows).for_each(|r| drop(c.value(r)));
+            (0..rows.div_ceil(64) as u32).for_each(|b| drop(c.summary(b)));
+        }));
+        assert!(read.is_ok(), "reading a corrupt column panicked");
+        c.check()
+    }
+
+    fn good_sum() -> Vec<u8> {
+        let mut s = vec![0u8, 0];
+        Value::Int(1).encode(&mut s);
+        Value::Int(2).encode(&mut s);
+        s
+    }
+
+    #[test]
+    fn corrupt_columns_are_errors() {
+        use std::io::ErrorKind::InvalidData;
+        let int = |v: i64| {
+            let mut b = Vec::new();
+            Value::Multi(vec![Value::Int(v)].into()).encode(&mut b);
+            b
+        };
+        let one = int(1);
+        let s = good_sum();
+        assert!(raw(1, vec![0, one.len() as u64], one.clone(), vec![0, s.len() as u64], s.clone()).is_ok());
+        let kind = |r: std::io::Result<()>| r.err().map(|e| e.kind());
+        // nested arrays, far deeper than any column holds
+        let mut deep = Vec::new();
+        for _ in 0..100_000 {
+            deep.extend([13u8, 1, 0, 0, 0]);
+        }
+        deep.push(0);
+        assert_eq!(kind(raw(1, vec![0, deep.len() as u64], deep, vec![0, s.len() as u64], s.clone())), Some(InvalidData));
+        // a value of another kind than the column's (a keyword in an int array column)
+        let mut kw = Vec::new();
+        Value::Multi(vec![Value::Keyword(b"x".as_slice().into())].into()).encode(&mut kw);
+        assert_eq!(kind(raw(1, vec![0, kw.len() as u64], kw, vec![0, s.len() as u64], s.clone())), Some(InvalidData));
+        // an array that claims more elements than there are bytes
+        let huge = vec![13u8, 0xff, 0xff, 0xff, 0xff];
+        assert_eq!(kind(raw(1, vec![0, 5], huge, vec![0, s.len() as u64], s.clone())), Some(InvalidData));
+        // summaries: too short, a value missing, a value too many
+        assert_eq!(kind(raw(1, vec![0, one.len() as u64], one.clone(), vec![0, 1], vec![0])), Some(InvalidData));
+        let missing = s[..s.len() - 9].to_vec();
+        assert_eq!(kind(raw(1, vec![0, one.len() as u64], one.clone(), vec![0, missing.len() as u64], missing)), Some(InvalidData));
+        let mut extra = s.clone();
+        Value::Int(3).encode(&mut extra);
+        assert_eq!(kind(raw(1, vec![0, one.len() as u64], one.clone(), vec![0, extra.len() as u64], extra)), Some(InvalidData));
+        // offsets that go backwards, or leave a row empty
+        let two = [int(1), int(2)].concat();
+        assert_eq!(kind(raw(2, vec![0, 12, 10], two.clone(), vec![0, s.len() as u64], s.clone())), Some(InvalidData));
+        assert_eq!(kind(raw(2, vec![0, 0, 10], two.clone(), vec![0, s.len() as u64], s.clone())), Some(InvalidData));
+    }
+
+    #[test]
+    fn deep_sort_tuples_are_errors() {
+        let mut b = vec![0u8; 8];
+        b.extend(1u16.to_le_bytes());
+        b.push(1);
+        for _ in 0..100_000 {
+            b.extend([12u8, 0]); // ranges inside ranges
+        }
+        assert!(crate::SortTuple::from_bytes(&b).is_err());
     }
 
     #[test]

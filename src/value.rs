@@ -266,8 +266,14 @@ impl Value<'_> {
         }
     }
 
-    /// Reads a value `encode` wrote from the front of `b`, advancing it.
+    /// Reads a value `encode` wrote from the front of `b`, advancing it. Nesting is bounded by what
+    /// a column holds (an array of ranges of scalars), so corrupt bytes can't exhaust the stack, and
+    /// no array is allocated for more elements than there are bytes left.
     pub(crate) fn decode(b: &mut &[u8]) -> io::Result<Value<'static>> {
+        Value::decode_at(b, 2)
+    }
+
+    fn decode_at(b: &mut &[u8], depth: u32) -> io::Result<Value<'static>> {
         fn take<'b>(b: &mut &'b [u8], n: usize) -> io::Result<&'b [u8]> {
             if b.len() < n {
                 return Err(bad_input("truncated value bytes"));
@@ -295,15 +301,19 @@ impl Value<'_> {
                 let n = u32::from_le_bytes(arr(b)?) as usize;
                 Value::Keyword(Cow::Owned(take(b, n)?.to_vec()))
             }
+            12 | 13 if depth == 0 => return Err(bad_input("value bytes nested too deep")),
             12 => {
                 let f = take(b, 1)?[0];
                 let flags = RangeFlags { empty: f & 1 != 0, lower_inc: f & 2 != 0, upper_inc: f & 4 != 0, lower_inf: f & 8 != 0, upper_inf: f & 16 != 0 };
-                let (lower, upper) = (Value::decode(b)?, Value::decode(b)?);
+                let (lower, upper) = (Value::decode_at(b, depth - 1)?, Value::decode_at(b, depth - 1)?);
                 Value::Range(Box::new(RangeValue { lower, upper, flags }))
             }
             13 => {
                 let n = u32::from_le_bytes(arr(b)?) as usize;
-                let vs = (0..n).map(|_| Value::decode(b)).collect::<io::Result<Vec<_>>>()?;
+                if n > b.len() {
+                    return Err(bad_input("value bytes claim more elements than they hold"));
+                }
+                let vs = (0..n).map(|_| Value::decode_at(b, depth - 1)).collect::<io::Result<Vec<_>>>()?;
                 Value::Multi(Cow::Owned(vs))
             }
             t => return Err(bad_input(format!("unknown value tag {t}"))),
