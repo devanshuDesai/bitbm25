@@ -1634,6 +1634,56 @@ mod fused {
         assert_eq!(Search::in_schema(s, vec![Part::new(seg, None)], p).unwrap().count(&mut AllVisible).unwrap(), 0);
     }
 
+    /// Codex r3 #7 (the parent's ruling): every path scores a query alike, bit for bit: a cursor's
+    /// first k hits are `top_k(k)`, for boosted folds and cross-field ORs too, and an ordered-by-
+    /// score search agrees.
+    #[test]
+    fn paths_score_bit_for_bit() {
+        let (_, _, parts) = setup();
+        let boost = |q: Query, w: f32| Query::Boost(Box::new(q), w);
+        let (sc, _, _) = setup();
+        let vocab: Vec<String> = (0..30).map(|i| format!("t{i}")).collect();
+        let random: Vec<Pred> = (0..120).map(|seed| oracle::random_pred(seed, &sc, &vocab)).collect();
+        for p in [
+            Pred::Or(vec![leaf(0, boost(t("t1"), 7.0)), leaf(0, t("t2"))]),
+            Pred::Or(vec![leaf(0, boost(t("t1"), 0.3)), leaf(1, Query::Or(vec![boost(t("t2"), 3.7), t("t3")]))]),
+            Pred::And(vec![leaf(0, boost(t("t1"), 1.9)), leaf(0, boost(t("t2"), 0.7))]),
+            Pred::Or(vec![leaf(0, t("t1")), leaf(1, t("t1"))]),
+        ]
+        .into_iter()
+        .chain(random)
+        {
+            let Ok(search) = Search::new(parts.clone(), p.clone()) else { continue };
+            for k in [1, 10, 100] {
+                let top = search.top_k(k).unwrap();
+                let cur: Vec<(u64, f32)> = search.clone().cursor().take(k).map(Result::unwrap).collect();
+                assert_eq!(bits(&top), bits(&cur), "{p:?} k={k}: cursor");
+                let ordered = search.clone().order(vec![SortKey::Score]).unwrap().top_k(k).unwrap();
+                assert_eq!(bits(&top), bits(&ordered), "{p:?} k={k}: ordered");
+            }
+        }
+    }
+
+    fn bits(h: &[(u64, f32)]) -> Vec<(u64, u32)> {
+        h.iter().map(|&(id, s)| (id, s.to_bits())).collect()
+    }
+
+    /// Codex r3 #7 (the parent's ruling): a score is f32, each term's contribution computed in
+    /// f32, so where large contributions cancel it is exact to a share of their magnitudes, not of
+    /// the result: the oracle's bound is relative to those (`check_ranking_mass`).
+    #[test]
+    fn cancellation_within_the_contributions_bound() {
+        let s = Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![]);
+        let row = |id: u64, text: &str| bitbm25::oracle::Row { id, texts: vec![Some(text.split(' ').map(String::from).collect())], values: vec![], excluded: false };
+        let rows = vec![row(1, "a"), row(2, "b c d")];
+        let parts = vec![build_rows(&s, &rows)];
+        let p = Pred::And(vec![leaf(0, Query::Boost(Box::new(t("a")), 1_048_576.0)), Pred::Leaf { field: 0, query: Query::All, weight: Weighting::Constant(-913_713.44) }]);
+        let got = Search::new(parts, p.clone()).unwrap().top_k(10).unwrap();
+        let want = oracle::search_mass(&rows, &s, &p, &[]);
+        assert!(want[0].2 > 1e6, "contributions of a million cancel: {want:?}");
+        oracle::check_ranking_mass(&got, &want, 10).unwrap();
+    }
+
     #[test]
     fn same_field_leaves() {
         let (s, rows, parts) = setup();

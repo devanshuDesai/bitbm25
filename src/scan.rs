@@ -1548,9 +1548,15 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
     }
 }
 
-/// For a plan whose root is an OR of BM25 leaves (or one), each an OR of terms: each term's total
-/// weight over the leaves that score it, when every one is within [2^-20, 2^20] (folded into its
-/// idf, as the one-leaf path folds boosts). None for any other plan.
+/// Whether weight `w` folds into an f32 idf: in [2^-20, 2^20], as the one-leaf path folds boosts.
+pub(crate) fn folds(w: f64) -> bool {
+    (2f64.powi(-20)..=2f64.powi(20)).contains(&w)
+}
+
+/// For a plan whose root is an OR of BM25 leaves (or one), each an OR of terms, no term in two of
+/// them: each term's weight, when every one folds (`folds`): ranked as one OR with them folded
+/// into idf, the terms in plan order, the scores are the general path's bit for bit. None for any
+/// other plan.
 fn union_weights(plan: &PredPlan) -> Option<Vec<f64>> {
     fn any_term(n: &crate::Node, out: &mut Vec<usize>) -> bool {
         match n {
@@ -1587,10 +1593,14 @@ fn union_weights(plan: &PredPlan) -> Option<Vec<f64>> {
         if !held.iter().all(|j| leaf.positive.iter().any(|&(p, x)| p == *j && x > 0.0)) {
             return None;
         }
-        leaf.positive.iter().for_each(|&(j, x)| w[j] += x);
+        for &(j, x) in &leaf.positive {
+            if w[j] != 0.0 {
+                return None; // in two leaves: the general path adds it twice
+            }
+            w[j] = x;
+        }
     }
-    let range = 2f64.powi(-20)..=2f64.powi(20);
-    w.iter().all(|x| range.contains(x)).then_some(w)
+    w.iter().all(|&x| folds(x)).then_some(w)
 }
 
 /// The tree's bound in block `i` of a window from its leaves' (`node_bound`'s composition).
@@ -1621,9 +1631,11 @@ impl Scan<'_, '_> {
         }
     }
 
-    /// Term `j`'s score in row `r` of block `b` (whose terms `cur` holds), with its field's
-    /// statistics, as `score` computes one term: in f32.
-    fn term_score(&self, j: usize, b: u32, r: u32, fs: &FieldScan) -> Option<f32> {
+    /// Term `j`'s contribution, weight `w`, in row `r` of block `b` (whose terms `cur` holds),
+    /// with its field's statistics, computed as the one-leaf path computes it: the weight folded
+    /// into the f32 idf (when it is in [2^-20, 2^20], as that path folds boosts), the term in f32.
+    /// So every path gives a query the same scores, bit for bit. Other weights multiply in f64.
+    fn term_score(&self, j: usize, b: u32, r: u32, fs: &FieldScan, w: f64) -> Option<f64> {
         let t = self.seg.terms[j].as_ref()?;
         let (m, first) = self.cur[j]?;
         if m >> r & 1 == 0 {
@@ -1632,7 +1644,10 @@ impl Scan<'_, '_> {
         let first = if first == UNKNOWN { t.p.first(b) } else { first };
         let tf = t.p.tf(first + (m & ((1u64 << r) - 1)).count_ones() as usize) as f32;
         let norm = fs.st.c0 + fs.st.c1 * fs.fd.dl((b << SHIFT | r) as usize) as f32;
-        Some(t.idf * tf * fs.st.k1p1 / (tf + norm))
+        Some(match folds(w) {
+            true => (t.idf * w as f32 * tf * fs.st.k1p1 / (tf + norm)) as f64,
+            false => w * (t.idf * tf * fs.st.k1p1 / (tf + norm)) as f64,
+        })
     }
 
     /// The most term `j` can score in block `b`, where `cur` says it is: from its bound byte, or its
@@ -1694,8 +1709,8 @@ impl Scan<'_, '_> {
                     _ => {
                         let Some(fs) = fields.get(leaf.field as usize).and_then(Option::as_ref) else { return };
                         for &(j, w) in &leaf.positive {
-                            if let Some(s) = self.term_score(j, b, r, fs) {
-                                *acc += w * s as f64;
+                            if let Some(s) = self.term_score(j, b, r, fs, w) {
+                                *acc += s;
                             }
                         }
                     }

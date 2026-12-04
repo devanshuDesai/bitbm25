@@ -38,18 +38,30 @@ pub fn section_crcs(s: &crate::Segment) -> Vec<(&'static str, u32)> {
 /// each score within 1e-5 of the reference (relative, floor 1.0), as many hits as there are (up
 /// to k), and every hit among the true top k with scores inside the tolerance treated as ties.
 pub fn check_ranking(got: &[(u64, f32)], want: &[(u64, f64)], k: usize) -> Result<(), String> {
-    let tol = |s: f64| 1e-5 * s.abs().max(1.0);
+    let want: Vec<(u64, f64, f64)> = want.iter().map(|&(id, s)| (id, s, s.abs())).collect();
+    check_ranking_mass(got, &want, k)
+}
+
+/// The engine computes each term's contribution in f32 (the weight folded into the idf, a few
+/// roundings each), so a score is exact to about this much of the sum of its contributions'
+/// magnitudes: what bounds the error when contributions cancel.
+pub const GAMMA: f64 = 1e-6;
+
+/// `check_ranking` against `search_mass`'s answer: each score within the tolerance, or within
+/// `GAMMA` times the sum of its contributions' magnitudes (where large ones cancel).
+pub fn check_ranking_mass(got: &[(u64, f32)], want: &[(u64, f64, f64)], k: usize) -> Result<(), String> {
+    let tol = |s: f64, mass: f64| (1e-5 * s.abs().max(1.0)).max(GAMMA * mass);
     if got.len() != want.len().min(k) {
         return Err(format!("{} hits, want {}", got.len(), want.len().min(k)));
     }
-    let by_id: HashMap<u64, f64> = want.iter().copied().collect();
-    let Some(kth) = want.get(got.len().wrapping_sub(1)).map(|w| w.1) else { return Ok(()) };
+    let by_id: HashMap<u64, (f64, f64)> = want.iter().map(|&(id, s, m)| (id, (s, m))).collect();
+    let Some((kth, kmass)) = want.get(got.len().wrapping_sub(1)).map(|w| (w.1, w.2)) else { return Ok(()) };
     for (i, &(id, s)) in got.iter().enumerate() {
-        let Some(&w) = by_id.get(&id) else { return Err(format!("hit {i}: id {id} doesn't match")) };
-        if (s as f64 - w).abs() > tol(w) {
+        let Some(&(w, mass)) = by_id.get(&id) else { return Err(format!("hit {i}: id {id} doesn't match")) };
+        if (s as f64 - w).abs() > tol(w, mass) {
             return Err(format!("hit {i}: id {id} scores {s}, want {w}"));
         }
-        if w < kth - tol(kth) {
+        if w < kth - tol(kth, kmass) {
             return Err(format!("hit {i}: id {id} scores {w}, below the k-th score {kth}"));
         }
         if i > 0 && (s > got[i - 1].1 || (s == got[i - 1].1 && id < got[i - 1].0)) {
@@ -362,12 +374,13 @@ impl<'a> Eval<'a> {
 
     /// Adds row `i`'s contributions under `p` to `acc`, depth-first: every TRUE leaf wherever it
     /// sits; a dis-max adds the best of its children that hold a TRUE leaf, each scored apart.
-    fn score(&self, i: usize, p: &Pred, acc: &mut f64) {
+    /// `acc` is (the score, the sum of its contributions' magnitudes).
+    fn score(&self, i: usize, p: &Pred, acc: &mut (f64, f64)) {
         match p {
             Pred::Leaf { field, query, weight } => {
                 // each contribution into the one accumulator, as the engine adds them
                 if let (Tv::T, parts) = self.leaf(i, *field, query, *weight) {
-                    parts.into_iter().for_each(|x| *acc += x);
+                    parts.into_iter().for_each(|x| *acc = (acc.0 + x, acc.1 + x.abs()));
                 }
             }
             Pred::And(ps) | Pred::Or(ps) => ps.iter().for_each(|p| self.score(i, p, acc)),
@@ -377,13 +390,13 @@ impl<'a> Eval<'a> {
                     .iter()
                     .filter(|p| self.holds_leaf(i, p))
                     .map(|p| {
-                        let mut a = 0.0;
+                        let mut a = (0.0, 0.0);
                         self.score(i, p, &mut a);
                         a
                     })
-                    .reduce(f64::max);
+                    .reduce(|x, y| if y.0 > x.0 { y } else { x });
                 if let Some(b) = best {
-                    *acc += b;
+                    *acc = (acc.0 + b.0, acc.1 + b.1);
                 }
             }
             Pred::Filter(_) | Pred::True => {}
@@ -391,13 +404,13 @@ impl<'a> Eval<'a> {
     }
 
     /// The unexcluded rows where `pred` is TRUE, with their scores, in row order.
-    fn matches(&self, pred: &Pred) -> Vec<(usize, f64)> {
+    fn matches(&self, pred: &Pred) -> Vec<(usize, f64, f64)> {
         (0..self.rows.len())
             .filter(|&i| !self.rows[i].excluded && self.truth(i, pred) == Tv::T)
             .map(|i| {
-                let mut acc = 0.0;
+                let mut acc = (0.0, 0.0);
                 self.score(i, pred, &mut acc);
-                (i, acc)
+                (i, acc.0, acc.1)
             })
             .collect()
     }
@@ -426,20 +439,25 @@ fn key_cmp(k: &SortKey, a: (&Row, f64), b: (&Row, f64)) -> Ordering {
 /// descending when empty), then id ascending. Statistics per text field count the rows where that
 /// field is not NULL, excluded rows included.
 pub fn search(rows: &[Row], s: &Schema, pred: &Pred, order: &[SortKey]) -> Vec<(u64, f64)> {
+    search_mass(rows, s, pred, order).into_iter().map(|(id, sc, _)| (id, sc)).collect()
+}
+
+/// `search`, each hit with the sum of its contributions' magnitudes too (see `check_ranking_mass`).
+pub fn search_mass(rows: &[Row], s: &Schema, pred: &Pred, order: &[SortKey]) -> Vec<(u64, f64, f64)> {
     let e = Eval::new(rows, s);
     let mut hits = e.matches(pred);
     let order = if order.is_empty() { &[SortKey::Score][..] } else { order };
-    hits.sort_by(|&(i, x), &(j, y)| {
+    hits.sort_by(|&(i, x, _), &(j, y, _)| {
         order.iter().map(|k| key_cmp(k, (&rows[i], x), (&rows[j], y))).find(|o| o.is_ne()).unwrap_or(Ordering::Equal).then(rows[i].id.cmp(&rows[j].id))
     });
-    hits.into_iter().map(|(i, sc)| (rows[i].id, sc)).collect()
+    hits.into_iter().map(|(i, sc, mass)| (rows[i].id, sc, mass)).collect()
 }
 
 /// The aggregates of the unexcluded rows where `pred` is TRUE, grouped by the `group_by` columns
 /// (none or one), groups sorted by key (NULL last); see `agg::reference`.
 pub fn aggregate(rows: &[Row], s: &Schema, pred: &Pred, aggs: &[Agg], group_by: &[u16]) -> AggOutput {
     let e = Eval::new(rows, s);
-    let mut hits: Vec<&Row> = e.matches(pred).into_iter().map(|(i, _)| &rows[i]).collect();
+    let mut hits: Vec<&Row> = e.matches(pred).into_iter().map(|(i, _, _)| &rows[i]).collect();
     hits.sort_by_key(|r| r.id);
     crate::agg::reference(&hits, s, aggs, group_by)
 }
