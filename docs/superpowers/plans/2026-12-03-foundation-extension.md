@@ -257,7 +257,7 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
 
 **Files:**
 - Create: `pg/src/descriptor.rs`
-- Modify: `pg/src/page/meta.rs`, `pg/src/page/stamp.rs` (`Kind::Schema`), `pg/src/page/manifest.rs` (`Delta::ReplaceSchema`), `pg/src/am.rs` (`ambuild`, `ambuildempty`), `pg/src/verify.rs`, `pg/src/scan/plan.rs` (`check_built_with`)
+- Modify: `pg/src/page/meta.rs`, `pg/src/page/stamp.rs` (`Kind::Schema`), `pg/src/page/manifest.rs` (`Delta::ReplaceSchema`), `pg/src/am.rs` (`ambuild`, `ambuildempty`), `pg/src/verify.rs`, `pg/src/scan/plan.rs` (`check_built_with`), and the readers of the removed metapage fields: `pg/src/build.rs` (`built_options` becomes `read_schema(..).build_options()`), `pg/src/view.rs`, `pg/src/pending.rs`, `pg/src/testing.rs`
 - Modify: `pg/t/003_recycle.pl`, `pg/t/004_unlogged.pl`, `pg/t/010_crash.pl`
 - Test: `pg/src/build_tests.rs`
 
@@ -296,7 +296,9 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
     - retires the old schema chain's pages behind the recycle horizon, like an old manifest;
     - bumps the generation.
     `pub(crate) fn publish_schema(index, guard: &StructureGuard, s: &Descriptor)` writes the chain with `write_exact(Kind::Schema)`, then swaps.
-  - `ambuild` publishes the first schema before any segment. `check_built_with(index)` compares `BaseDescriptor::from_catalog(index).fingerprint()` with the stored base. A difference raises `reindex-required`, whose DETAIL names the option or column that differs. `retired`, `max_mutable_segment_size` and `dead_percent_threshold` aren't in the fingerprint.
+  - The analysis-version check moves from the metapage to the descriptor: `read_schema` raises `reindex-required` when any field's `analysis_version` isn't `bitbm25::ANALYSIS_VERSION`. Every path reads the descriptor through it: scans, `aminsert`, flush, VACUUM.
+  - `ambuild` publishes the first schema before any segment. `ambuildempty` (an empty unlogged init fork) records the `order_field` option, else the first declared text field, as R2 does for an empty build.
+  - A pg_test-only SQL function `bitbm25.test_republish(index)` publishes the current descriptor again, so this task's crash and recycle tests have a second publication before Task 5's discovery exists. `check_built_with(index)` compares `BaseDescriptor::from_catalog(index).fingerprint()` with the stored base. A difference raises `reindex-required`, whose DETAIL names the option or column that differs. `retired`, `max_mutable_segment_size` and `dead_percent_threshold` aren't in the fingerprint.
 
 - [ ] **Step 1: Write the failing tests:**
   - `schema_round_trip` (empty table), for an index over `(title, body bitbm25_text_ops(stemmer='en'), tags, category bitbm25_keyword_ops, price numeric(10,2), at timestamptz, flag bool, id uuid, during tstzrange, nums int4[], meta)`:
@@ -346,7 +348,7 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
     - bool, uuid;
     - ranges through `range_deserialize`, to `Range(RangeValue { lower, upper, flags: RangeFlags })`;
     - arrays of scalars to `Multi`;
-    - jsonb through `JsonbIteratorInit`/`JsonbIteratorNext`, to the object-key paths with scalar or container values. Each path's text is `jsonb_extract_path_text` (Postgres's own `#>>`). The typed values come from `InputFunctionCallSafe` with `int8in`/`float8in` on that text (a soft error makes it impure), and `Bool` only from a JSON boolean. A path not in `schema` goes to `new_paths`, and its values aren't produced.
+    - jsonb through `JsonbIteratorInit`/`JsonbIteratorNext`, to the object-key paths with scalar or container values. Each path's text is `jsonb_extract_path_text` (Postgres's own `#>>`). The typed values come from `InputFunctionCallSafe` with `int8in`/`float8in` on that text (a soft error makes it impure). `Bool` comes only from a JSON boolean; any other non-NULL value at a `Bool` path (`"yes"`, which casts to true, or `"maybe"`, which errors) makes the path impure. A path not in `schema` goes to `new_paths`, and its values aren't produced.
   - `pub(crate) fn add_to(&self, b: &mut Builder, id: u64) -> io::Result<()>`. It calls `b.mark_impure(col)` for each of `impure`, and passes `Null` there.
   - `pub(crate) fn is_indexed(&self, desc: &Descriptor) -> bool`: false only when the schema doesn't index every row and every text is NULL.
   - `pub(crate) fn encode(&self, out: &mut Vec<u8>)` and `decode(desc: &Descriptor, paths: u32, bytes: &[u8]) -> OwnedRow`. The encoding is sparse: `count: varint`, then for each non-NULL slot `(slot: varint, tag: u8, payload)`. NULL slots cost nothing, so the overhead grows only with values present. This is pending entry 2's body (Task 5).
@@ -384,8 +386,8 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
 - Consumes: Task 4's codec and Task 3's `publish_schema`.
 - Produces:
   - Entry 2 is `id u64 | base u64 | paths u32 | flags u8 | body_len u32 | body | crc32`, where the body is `OwnedRow::encode`.
-  - When the entry doesn't fit one page (`CAPACITY`), values move to overflow chains, largest first, one chain per value (slot tag `OVERFLOW` with `(first, chain_id, pages, bytes, crc)`), up to `MAX_VALUE_CHAINS = 8`.
-  - If the entry still doesn't fit after eight values have moved, the whole encoded body goes into one chain instead: every value inline in it, no per-value chains (`flags` bit `BODY`, the entry holds one reference). The entry is then a fixed-size header plus one reference, so it always fits. At most eight claims per insert keep the metapage's in-flight list small.
+  - The layout is decided from `slot_sizes` before any chain is written, so no claim is left over. When the entry doesn't fit one page (`CAPACITY`), values move to overflow chains, largest first, one chain per value (slot tag `OVERFLOW` with `(first, chain_id, pages, bytes, crc)`), up to `MAX_VALUE_CHAINS = 8`.
+  - If the entry still wouldn't fit after eight values moved, the whole encoded body goes into one chain instead: every value inline in it, no per-value chains (`flags` bit `BODY`, the entry holds one reference). The entry is then a fixed-size header plus one reference, so it always fits. At most eight claims per insert keep the metapage's in-flight list small.
   - All of an entry's chains are claimed by the inserter and handed to the list in the entry's link record, as today.
   - The flush threshold counts inline and overflow bytes.
   - `aminsert`:
@@ -423,6 +425,7 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
 
 **Files:**
 - Create: `pg/src/scan/pred.rs`
+- Modify: `pg/src/scan/plan.rs` (the old refusals go; `test_tree` is wired)
 - Test: `pg/src/plan_tests.rs`
 
 **Interfaces:**
@@ -444,16 +447,16 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
     - `NondeterministicCollation`, `KeywordOrderNeedsCCollation`;
     - `NumericJsonCast`, `NumericConstantOutOfRange`, `MultiValuedColumn` (piece 7);
     - `NotOverResidual`, `OtherIndex` (piece 3).
-  - `pub(crate) unsafe fn build(root, rel, restrictions: &[*mut RestrictInfo], index: &IndexOptInfo, desc: &Descriptor) -> Tree`, with `Tree { pred: PlanPred, leaves: Vec<LeafEntry>, exprs: Vec<*mut Expr>, implied: Vec<u16> /*restriction indexes that are exactly one ==>*/ }`.
+  - `pub(crate) unsafe fn build(root, rel, restrictions: &[*mut RestrictInfo], index: &IndexOptInfo, desc: &Descriptor) -> Tree`, with `Tree { pred: PlanPred, leaves: Vec<LeafEntry>, exprs: Vec<*mut Expr>, implied: Vec<u16> /*leaf ordinals whose restriction is exactly one ==>*/ }`. Implication is structural, never positional: `plan_custom_path` drops every top-level clause that is exactly one in-tree `==>`, since `order_qual_clauses` reorders the list before it.
     - NNF uses Postgres's `negate_clause`.
-    - A leaf is a `==>` (either operator of Task 2) whose left side `match_index_to_operand` matches a text-field column of `index`, or a jsonb text sub-field: `<jsonb col> ->> 'k'` / `#>> '{a,b}'` with a constant path the schema holds.
+    - A leaf is a `==>` (either operator of Task 2) whose left side `match_index_to_operand` matches a text-field column of `index`, or a jsonb text sub-field: `<jsonb col> ->> 'k'`, `#>> '{a,b}'`, or a chain `-> 'a' -> 'b' ->> 'c'` of constant keys.
       - The right side has no Vars of this rel and no volatile functions.
       - A right side with Vars of another rel raises `query-unsupported` ("query text from another table", piece 3).
       - A `==>` whose left side is another index's column becomes `Residual(OtherIndex)` here, and Task 7 raises `leaves-on-several-indexes`.
       - A `==>` on `->>`/`#>>` of an indexed jsonb column, at a path the descriptor doesn't hold yet, is `Absent`.
     - A filter follows the spec's "Logical types and comparison semantics (frozen)" exactly:
       - the operator is the type's default btree opfamily member (`get_op_opfamily_strategy`) or a listed range operator;
-      - the other operand is a Const, a Param, or a stable expression without Vars, of exactly the column's type;
+      - the other operand is a Const, a Param, or a stable expression without Vars, of the column's type. One exception: for `Int` columns, any operator of btree's `integer_ops` family (`int2`/`int4`/`int8` mixed) pushes, since every int2, int4 or int8 value is exactly an `i64`. So `(meta->>'a')::bigint > 1` (`int84gt`) and `big > 5` push;
       - the collation is deterministic, and keyword `<`, `>`, `BETWEEN` and `LIKE 'p%'` need the `C` or `POSIX` collation;
       - `IN` comes from `ScalarArrayOpExpr` `= ANY`;
       - `IS [NOT] NULL` comes from `NullTest`;
@@ -461,9 +464,10 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
       - `LIKE` must be a Const pattern with an escape-free prefix and one trailing `%`;
       - typed jsonb is `(col->>'k')::int8|float8|bool` against a typed sub-column (`json_typed = true`), and `::numeric` gives `NumericJsonCast`;
       - a filter on a jsonb path not discovered yet is residual (`UncoveredColumn`);
-      - a numeric constant whose digits don't fit `Decimal` (i128) is residual (`NumericConstantOutOfRange`). Any other constant is compared exactly across scales by the engine, never rounded to the column's scale.
+      - a numeric constant whose digits don't fit `Decimal` (i128) is residual (`NumericConstantOutOfRange`). Any other constant is compared exactly across scales by the engine, never rounded to the column's scale. Trailing zeros are folded into a negative scale first, so `1e100` fits.
+      - A numeric Param or stable value is known only at execution. If it doesn't fit there, `to_engine` turns its atom (with a `Not` directly above it) into `True`, as for an impure column. Count and aggregate modes aren't planned with a numeric filter whose value isn't a Const.
     - Anything else is `Residual`, and a `NOT` directly over it is part of it (`Not(Residual)` is stored as `Residual(NotOverResidual)`).
-  - `PlanPred::has_residual(&self) -> bool`, `has_leaf`, `has_json_typed_filter`.
+  - `PlanPred::has_residual(&self) -> bool`, `has_json_typed_filter`, and `Tree::has_leaf()`, which counts `in_tree = false` occurrences too. A tree whose only `==>` sits inside a residual still clears the pathlist, chooses an index, and plans the matcher, since the bare `==>` can't run anywhere else.
   - `pub(crate) fn candidate(&self, impure: &BTreeSet<u16>, unknown: &BTreeSet<u16> /*leaf ordinals*/) -> PlanPred`. This is the spec's "each residual subtree replaced by `True`", with no other rewriting:
     - every `Residual`, and every `json_typed` filter whose column is in `impure` (with a `Not` directly above it), becomes `True`;
     - every leaf in `unknown` (with a `Not` directly above it) becomes `False`. An unknown leaf is UNKNOWN for every row, never TRUE under either polarity, so no row is a candidate through it. At execution, `unknown` is:
@@ -476,7 +480,7 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
   - `pub(crate) fn to_engine(cand: &PlanPred, tree: &Tree, values: &[Option<Datum>], desc: &Descriptor) -> io::Result<Pred>`:
     - a leaf becomes `Pred::Leaf { field, query: Query::parse_tin(search analyzer of field, text)?, weight: Bm25 }`;
     - `True` becomes `Pred::True`;
-    - `False` becomes `Pred::Not(Box::new(Pred::True))`.
+    - `False` becomes `Pred::Not(Box::new(Pred::True))`, except that an `Or`'s `False` children are dropped (no leaf is lost), so an absent or NULL-query leaf beside others doesn't send the engine down its general path.
 
 - [ ] **Step 1: Write the failing tests.** They go through a pg_test-only SQL function `bitbm25.test_tree(sql text) → text` that plans `sql` and prints the scan's `Tree` in a fixed form. This task removes `plan.rs`'s old refusals ("==> under OR or NOT", "more than one ==>"), so the trees reach `build`. The tests run on empty tables unless they say otherwise:
   - `nnf_keeps_everything`:
@@ -534,13 +538,13 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
     - With a leaf, the pathlist is cleared. Then the hook adds:
       - a row scan (unordered);
       - a row scan with pathkeys when `query_pathkeys` starts with keys we supply;
-    - When the tree admits every row (`admits_every_row`), the matcher path (Task 13) is added instead, and is the only path. If the matcher scan is off, raise `matcher-scan-disabled`, with a hint `SET bitbm25.enable_matcher_scan = on`. The matcher never competes on cost with an index path, so it runs only for queries that would otherwise error (spec "Calls made": the reason it defaults on).
+    - When the tree admits every row (`admits_every_row`), a matcher-mode path is added instead, and is the only path. Here it only plans and EXPLAINs; Task 13 gives it its executor. If the matcher scan is off, raise `matcher-scan-disabled`, with a hint `SET bitbm25.enable_matcher_scan = on`. The matcher never competes on cost with an index path, so it runs only for queries that would otherwise error (spec "Calls made": the reason it defaults on).
     - With no leaf but at least one pushed filter on a covering index (partial indexes need `predOK`), filter-only row-scan paths are added beside the existing ones, and the pathlist isn't cleared.
     - Every bitbm25 index considered, chosen or not (a retired one included), goes into `glob->relationOids`, so `ALTER INDEX ... SET (retired = ...)` on any of them invalidates cached plans.
   - **Pathkeys:**
     - the supported prefix of `root->query_pathkeys`, at most 3 keys;
     - `score DESC` for an EC member `bitbm25.score_bound(Var ctid of rel, K)`;
-    - a column key when the member matches an index column of a pushable kind with the default btree opfamily, a matching collation (keyword only under C/POSIX), and the key's NULLS placement;
+    - a column key when the member matches an index column of a scalar kind (never `Range` or a multi-valued column) with the default btree opfamily, a matching collation (keyword only under C/POSIX), and the key's NULLS placement;
     - `SortKey`s stored in `custom_private`.
   - **Bounded:** `k = root->limit_tuples` is stored only when every one of these holds:
     - `limit_tuples > 0` and `parse->limitOption != LIMIT_OPTION_WITH_TIES`;
@@ -550,8 +554,8 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
     Otherwise k is `-1` and the scan uses the exhaustive cursor.
   - **Score binding:** in `set_rel_pathlist`, for rel `rti`:
     1. find every `FuncExpr` calling `bitbm25.score(tid)` or `bitbm25.score_bound(tid, int8)` whose first argument is `Var(varno = rti, varlevelsup = 0, attno = SelfItemPointer)`;
-    2. look in `root->processed_tlist`, `root->parse` (`returningList`, `havingQual`, `jointree`), every rel's `reltarget` and `baserestrictinfo`/`joininfo`, every member of `root->eq_classes` (which holds `copyObject` copies), and every `root->append_rel_list` entry's `translated_vars`;
-    3. turn each 1-argument call **in place** into `score_bound` (`funcid` changed, `Const int8 K` appended), with `K` from a per-backend monotonic counter.
+    2. look in `root->processed_tlist`, `root->parse` (`returningList`, `havingQual`, `jointree`), every rel's `reltarget` and `baserestrictinfo`/`joininfo`, every member of `root->eq_classes` (which holds `copyObject` copies), and every `root->append_rel_list` entry's `translated_vars`, and every `root->placeholder_list` entry's PlaceHolderVar;
+    3. turn each 1-argument call **in place** into `score_bound` (`funcid` changed, `Const int8 K` appended). `K` is one value per rel, from a per-backend monotonic counter, so equal calls stay `equal()` across the target list and the equivalence-class copies.
     The planner's target lists, pathtargets and EC members share these nodes (they are built from `processed_tlist` after preprocessing), so every user sees the bound form. An existing `score_bound` keeps its K. A rel's scan is scored iff it has a K, and it records every K. No planner hook is involved, so the first query of a backend, whose planning loads the library, binds too.
     - `bitbm25.score_bound(tid, int8) RETURNS real` is STABLE and PARALLEL UNSAFE, documented as internal.
   - **Leaf rewrite** (ruling R1): in `plan_custom_path`, a restriction in `implied` leaves the qual list. Every other `==>` in the quals is replaced (`expression_tree_mutator`, matched against the registry by `equal()`) by `bitbm25.leaf(S, i)`, where `S` is the scan's key from the same counter and `i` is the leaf ordinal.
@@ -633,7 +637,7 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
     - `WITH (order_field = 'title')` gives title;
     - a `(body)` index runs no sizing pass (a counter `test_sizing_passes` stays 0);
     - the engine's `SegmentInfo::order_field` always equals the descriptor's, so the engine's own first-build resolution never ran.
-  - `one_field_index_unchanged`: for `(body) WITH (positions = false)`, a segment's bytes are byte-for-byte those of `Builder::add` over the same rows with today's options (spec: a one-field index without positions stores today's bytes).
+  - `one_field_index_unchanged`: for `(body) WITH (positions = false)`, a segment's bytes are byte-for-byte those of `Builder::add` over the same rows with the same `build_options()` (the schema identity is part of the bytes). Its lexicon and postings sections equal those built with today's options (spec: a one-field index without positions stores today's bytes).
   - `build_options_reach_engine`: per-field k1/b and the search analyzer reach `FieldSpec` (the engine's segment info shows them).
 - [ ] **Step 2: Run.** Expected: FAIL.
 - [ ] **Step 3: Implement.**
@@ -669,7 +673,7 @@ This task only pins behaviour Postgres gives for free, plus a speed guard. It ha
     2. opens the view;
     3. builds `Pred` from `tree.pred.candidate(view.impure, unknown)`, where `unknown` is the leaves whose query evaluated to NULL plus the `Absent` leaves still missing from the current descriptor (an `Absent` leaf now present resolves to its field), and computes `engine_leaf_indexes`;
     4. creates `Search::in_schema(desc.engine_schema(), view.all_parts(), pred)?.order(keys)?`;
-    5. creates a cursor: `bounded(k, Arc::new(SharedThreshold::new()))` when `k > 0`, else `cursor()`.
+    5. creates a cursor: `bounded(k, Arc::new(HostThreshold::default()))` when `k > 0`, else `cursor()`.
     The unordered mode collects hits sorted by heap order, as today: `for_each` (ids only) when the scan needs neither scores nor leaf values, and otherwise `cursor()`, collecting `(id, score, leaves)` per hit. An impure column found at `start()` turns its filter atom into `True` in the candidate only. The original qual still runs in Postgres, so the cast raises its error exactly as without the index.
   - **Leaf values**, for a returned row whose quals contain `leaf()` calls:
     - before `ExecScan`'s quals run, the scan stores the value of each such leaf:
@@ -679,12 +683,13 @@ This task only pins behaviour Postgres gives for free, plus a speed guard. It ha
     - The leaf's `Matcher` comes from the query parsed with the field's search analyzer, exactly as the engine parses it.
     - Values are stored by value (`Vec<Truth>`), never by pointer, in the scan's entry of the `SCORED` registry, which `free_inner` removes.
     - `bitbm25.leaf(S, i)` resolves its scan as `score()` does: the nearest query context holding a scan with key `S`. Among that query's states with key `S` (the EvalPlanQual state shares it), it takes the one that stored a row last; a state's qual evaluation always follows its own store directly. An unknown `S` raises `score-unbound`.
-  - **The EvalPlanQual `recheck`:**
-    1. evaluates every leaf through its Matcher (`matches_value`, with the field's index analyzer, gaps and `TextValue`);
+  - `query_text` returns `Option<String>` everywhere (it returns `""` for NULL today).
+  - **The EvalPlanQual `recheck`** (the EPQ state never runs `start()`, so it applies the same rules itself):
+    1. evaluates every leaf: a leaf whose query text evaluates to NULL, or whose jsonb path is still absent, is UNKNOWN and never built into a Matcher; any other leaf goes through its Matcher (`matches_value`, with the field's index analyzer, gaps and `TextValue`);
     2. stores them for `leaf()`;
     3. returns the AND of the implied leaves (UNKNOWN counts as false), since implied leaves aren't in the quals.
     The row has no score (as today).
-  - **Bounded:** the scan's `HostThreshold` implements `SharedThreshold` over a `Cell<Option<SortTuple>>`. After a row passes the quals in `exec`, its id goes into an accepted set. At the k-th distinct accepted id, the threshold is set to `cursor.tuple()` of that row.
+  - **Bounded:** the scan's `HostThreshold` implements the `SharedThreshold` trait over a `Mutex<Option<SortTuple>>` (the trait is `Send + Sync`), passed as `Arc<dyn SharedThreshold>`. After a row passes the quals in `exec`, its id goes into an accepted set. At the k-th distinct accepted id, the threshold is set to `cursor.tuple()` of that row.
   - **`score_bound(tid, K)`:**
     - looks up, in the nearest query context, the scan holding `K` (the `SCORED` registry stores each scan's K list);
     - an unknown K raises `score-unbound`, with the hint "call bitbm25.score in the select list of the query that has the ==>";
@@ -719,6 +724,7 @@ This task only pins behaviour Postgres gives for free, plus a speed guard. It ha
   - `epq.spec` gets new permutations:
     - an `UPDATE ... WHERE body ==> 'apple' OR n > 5` waits on a concurrent update that moves `body` out of the match while `n` passes; the row is updated;
     - one where neither passes; the row isn't;
+    - under `force_generic_plan`, a prepared `UPDATE t SET n = 0 WHERE NOT (body ==> $1) OR n > 5` with `$1` NULL waits on a concurrent update that sets `n = 0`; the row is not updated (SQL: `NULL OR FALSE`);
     - an implied leaf `UPDATE ... WHERE body ==> 'apple' AND n >= 0` drops a row whose new body no longer matches.
 - [ ] **Step 2: Run.** Expected: FAIL.
 - [ ] **Step 3: Implement.**
@@ -733,7 +739,7 @@ This task only pins behaviour Postgres gives for free, plus a speed guard. It ha
 This task is tests only. It pins the spec's "Statistics and scoring" from the host side.
 
 - [ ] **Step 1: Write the tests:**
-  - `two_field_equals_two_single_indexes`: `title ==> 'a' OR body ==> 'b'` on one `(title, body)` index returns the same rows and bit-identical scores as the engine oracle computes for two single-field indexes (TIN's model).
+  - `two_field_equals_two_single_indexes`: `title ==> 'a' OR body ==> 'b'` on one `(title, body)` index returns the same rows and bit-identical scores as the same query over two single-field indexes (TIN's model), which `bitbm25::oracle` matches within relative 1e-5.
   - `sparse_field_statistics`: a field that is NULL in 95% of rows gives `N_f` equal to its non-NULL count, checked through the score of a one-term query against the oracle.
   - `jsonb_text_subfield`: `meta->>'color' ==> 'red'` matches exactly the rows where `meta #>> '{color}'` contains the term after analysis, number and object values included as JSON text.
   - `text_array_field`: `tags ==> 'a'` matches rows with an element `a`. `tags ==> 'a b'` (AND) matches an element pair `{a, b}` and `{"a b"}` alike, as the oracle does. Phrase boundaries under `collapse` and `preserve` are piece 1+2's to test, through `matches_value`.
@@ -744,7 +750,7 @@ This task is tests only. It pins the spec's "Statistics and scoring" from the ho
 
 **Files:**
 - Create: `pg/src/scan/matcher.rs`
-- Modify: `pg/src/scan/plan.rs` (adds the path), `pg/src/lib.rs`
+- Modify: `pg/src/scan/plan.rs` (the matcher-mode plan gets its scan methods), `pg/src/lib.rs`
 - Test: `pg/src/exec_tests.rs`
 
 **Interfaces:**
@@ -840,7 +846,7 @@ This task is tests only. It pins the spec's "Statistics and scoring" from the ho
 - Produces:
   - `bitbm25_match_sel(internal, oid, internal, int4) RETURNS float8`. When the left side matches an eligible index's field and the right side is a Const:
     - it uses a per-backend statistics cache keyed by (index relfilelocator, generation of the segments). It opens the segments' parts only on a miss, and never builds the pending segment: pending rows count toward N with no terms;
-    - it parses the query with the field's search analyzer and returns `estimate`, clamped to `[1/N, 1]`;
+    - it parses the query with the field's search analyzer and returns `estimate`, clamped to `[1/N, 1]`. A parse error returns the default instead, so execution raises the real error with its caret, and EXPLAIN still plans;
     - a Param or a non-constant right side gives `0.005` (`DEFAULT_MATCH_SEL`, as Postgres's `DEFAULT_TS_MATCH_SEL`).
   - `pub(crate) struct Estimate { matches: f64, segments: f64, blocks: f64, heap_pages: f64 }` and `estimate(root, rel, view_stats, tree) -> Estimate`:
     - `matches = rel.tuples × sel(candidate)`;
@@ -911,7 +917,7 @@ Tasks 18 and 19 have no dependency on the engine and can be built at any time. T
     - `n int4`, `big int8`, `price numeric(12,3)`, `huge numeric(1,-100)`, `tiny numeric(2,5)`;
     - `v float8` (NaN, ±Infinity, ±0, NULL), `at timestamptz` (±infinity), `d date`;
     - `flag bool`, `u uuid`, `during tstzrange` (empty, unbounded);
-    - `meta jsonb` (keys `color` text, `n` integer, `x` mixed number and string);
+    - `meta jsonb` (keys `color` text, `n` integer, `x` mixed number and string; typed filters are generated on `n` only, since a typed filter on `x` raises the cast error at whichever row Postgres reaches first);
     - `note text` (uncovered).
     The index is `bitbm25 (title, body, tags, category bitbm25_keyword_ops, category_c bitbm25_keyword_ops, category_ci bitbm25_keyword_ops, n, big, price, huge, tiny, v, at, d, flag, u, during, meta) WITH (tokenizer = 'whitespace')`.
   - `leaf_rows(con, spec, field, query) -> dict[id, (bool|None, float)]`: the independent leaf oracle, in Python.
@@ -984,13 +990,13 @@ Tasks 18 and 19 have no dependency on the engine and can be built at any time. T
     Each reports its ratio, and every ratio below 1.0 goes in the README.
   - `paired_verdict(base: list[Run], cand: list[Run]) -> Verdict`, per judged workload:
     - `ratios = cand.qps / base.qps` per pair;
-    - the mean, and a 95% bootstrap CI over the pair ratios (10,000 resamples, seeded);
+    - the mean, and a 95% BCa bootstrap CI over the pair ratios (10,000 resamples, seeded; a 20-line BCa in `gate.py`), since a percentile interval undercovers at 5 pairs;
     - `p99_ratios = cand.p99 / base.p99` per pair, with its mean and its own 95% bootstrap CI.
     The verdict is:
     - `fail` if the qps CI high < 0.98, or if the p99 CI low > 1.10 (a p99 regression the pairs agree on);
     - `pass` if the qps mean ≥ 0.98, the qps CI low > 0.95, and the p99 mean ≤ 1.10;
     - `more` otherwise (straddling on qps or p99), which adds pairs up to `--max-pairs`. Still straddling there is `inconclusive`, reported to the user.
-  - `size_build_verdict`, for the configuration as today: one field, with `WITH (tokenizer = 'whitespace', positions = false)` on the candidate, and without `positions` on the baseline, which doesn't know the option. The DDL is per side: index plus cache bytes ≤ 1.02 × baseline, and the paired build-time mean ≤ 1.05. Positions-on size and build time are reported beside pg_search's and decide nothing.
+  - `size_build_verdict`, for the configuration as today: one field, with `WITH (tokenizer = 'whitespace', positions = false)` on the candidate, and without `positions` on the baseline, which doesn't know the option. The DDL is per side: index plus cache bytes ≤ 1.02 × baseline, and the paired build-time mean ≤ 1.05. Every pair builds the size-check index once per side, on a 1M-row table so the build stays short, so build time is paired like qps. Positions-on size and build time are reported beside pg_search's and decide nothing.
   - **Report:** a markdown table with every workload's mean, CI, p99 ratio and verdict (or ratio, for the measured ones), written to `results/gate-<stamp>.md`, with the per-query latencies in JSONL.
 
 - [ ] **Step 1: Write the failing tests** (no server):
@@ -1024,6 +1030,25 @@ Run this only after every earlier task passes, with every other code-running ses
 
 ## Review log
 
+- Round 3, the Claude stand-in: **NOT ALIGNED** (1 blocking), on revision 5. It found Grok's three fixed and R1–R4 justified. Fixed: the EvalPlanQual recheck applies the NULL-query and absent-path rules itself, `query_text` returns an `Option`, and a generic-plan `epq.spec` case covers it. Non-blocking taken:
+  - structural implication;
+  - a `Mutex` threshold;
+  - Task 3 owns every reader of the removed metapage fields, and the analysis-version check is in `read_schema`;
+  - integer cross-type pushdown;
+  - execution-time numeric overflow;
+  - selectivity parse errors;
+  - residual-only `==>`;
+  - jsonb `Bool` impurity and `->` chains;
+  - two test comparisons;
+  - pure typed paths in the oracle;
+  - file lists and `test_republish`;
+  - one K per rel and `placeholder_list`;
+  - the overflow layout decided first;
+  - a BCa interval and paired builds;
+  - `ambuildempty`'s order field;
+  - scalar-only column pathkeys;
+  - `Or` dropping `False` children.
+  Left as stated: the cold workload's p99 and 2% sensitivity (the spec reports straddles as inconclusive).
 - Round 3:
   - **Grok: NOT ALIGNED** (3 blocking), on revision 4. All fixed:
     - an `Absent` leaf is resolved at every execution, so a prepared plan outlives discovery; it is `False` in candidates only while still absent, and `admits_every_row` uses the paths missing at planning;
