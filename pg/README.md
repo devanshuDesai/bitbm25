@@ -90,6 +90,7 @@ splits (`wi-fi` under `unicode`) is a phrase in TIN, so it is refused too.
 | `accent_folding` | `fold`, `preserve` | `fold` |
 | `stemmer` | ar da nl en fi fr de el hu it no pt ro ru es sv ta tr | none |
 | `max_token_bytes` | 4 to 2692 | 256 |
+| `positions` | `true`, `false` (also per field, as an opclass parameter) | `false` |
 | `max_mutable_segment_size` | bytes, at least 131072 | 4194304 |
 | `dead_percent_threshold` | 0 to 1 | 0.2 |
 | `engine_tuning` | the engine's build knobs, for experiments | empty |
@@ -143,6 +144,13 @@ so the switchover never has two conflicting indexes live: create the new index c
 `WITH (retired = true)`, then in one transaction set `retired = false` on the new one and
 `retired = true` on the old one, then drop the old one concurrently.
 
+What positions cost, measured on synthetic-500000 (500,000 rows) against an index without them:
+the index is 92.4 MB instead of 59.2 MB (+56%), and builds in 9.7 to 13.9 s instead of 8.9 to
+9.0 s. Through Task 20's gate (5 to 10 pairs, ratios to `main`'s index, which has no positions),
+positions-on lost the top-10 term workloads at 0.86 to 0.92 of the qps with a p99 1.14 to 1.39
+times higher, against 0.85 to 0.94 without them, and its cold first query took p99 1,481 ms against
+379 ms. So `positions` defaults to `false`: phrases need an index built with `positions = true`.
+
 ## TINQL equivalents of tsquery operators
 
 | tsquery | TINQL |
@@ -150,7 +158,7 @@ so the switchover never has two conflicting indexes live: create the new index c
 | `a & b` | `a b` (or `a AND b`) |
 | `a \| b` | `a OR b` |
 | `!a` | `AND NOT a` (beside a positive term) |
-| `a <-> b` | `"a b"` (needs `positions = true`, the default) |
+| `a <-> b` | `"a b"` (needs `positions = true`) |
 | `a <N> b` | not yet (piece 1: `NEAR`) |
 | `a:*` | not yet (piece 2: prefix terms) |
 | weights `A`–`D` | separate text fields: one `==>` a field, combined with `OR` |

@@ -143,9 +143,9 @@ mod tests {
         // empty tables: the shapes only Task 3's descriptor reads (no datum is read)
         Spi::run("SELECT bitbm25.test_allow_any_shape(true)").unwrap();
         Spi::run("CREATE TABLE d (title text, body text)").unwrap();
-        Spi::run("CREATE INDEX d_idx ON d USING bitbm25 (title bitbm25_text_ops (positions = false), body) WITH (position_gaps = 'preserve')").unwrap();
+        Spi::run("CREATE INDEX d_idx ON d USING bitbm25 (title bitbm25_text_ops (positions = true), body) WITH (position_gaps = 'preserve')").unwrap();
         let (t, b) = (field_options(&index("d_idx"), 1), field_options(&index("d_idx"), 2));
-        assert!(!t.positions && b.positions, "positions default on, off by opclass parameter");
+        assert!(t.positions && !b.positions, "positions default off (Task 20's gate), on by opclass parameter");
         assert_eq!(t.gaps, bitbm25::PositionGaps::Preserve);
         assert_eq!(b.gaps, bitbm25::PositionGaps::Preserve);
     }
