@@ -60,20 +60,21 @@
 
 ## Engine signatures consumed
 
-From 0a's plan on `found-engine-0a` (`docs/superpowers/plans/2026-12-03-foundation-engine.md`); take its final names where they differ:
+From 0a's stub commit `3bee086` on `found-engine-0a` (`src/lib.rs`, `src/value.rs`, `src/pred.rs`) and its plan `docs/superpowers/plans/2026-12-03-foundation-engine.md`; take later names where they differ:
 - **Building:**
   - `FieldSpec`, `ColumnSpec`, `ColumnKind`, `PositionGaps`, `SchemaId { base: u64, paths: u32 }`;
   - `bitbm25::Schema { id, fields, columns, order_field: Option<u16> }` (here always `Some` for an index with a text field: ruling R2);
-  - `BuildOptions` with the schema.
+  - `BuildOptions.schema: Option<Schema>`;
+  - `ColumnKind` (with `Timestamp` and `TimestampTz` apart, and `Range(Box<ColumnKind>)`).
 - **Rows:**
-  - `Value<'a>`, `Decimal`, `TextValue` (`One` / `Many`);
+  - `Value<'a>` (its `Keyword` and `Multi` are `Cow`s, `Range(Box<RangeValue>)` with `RangeFlags`, and `into_owned()` gives `Value<'static>`), `Decimal`, `TextValue<'a>` (`One(&str)` / `Many(&[&str])`);
   - `Builder::add_row(&mut self, id: u64, texts: &[Option<TextValue>], values: &[Value]) -> io::Result<()>`;
   - `Builder::mark_impure(col)`;
   - `Builder::finish`, `write_to` and `memory_bytes`.
-  - `SegmentInfo` reports the segment's schema identity, impure columns and `order_field`.
+  - `SegmentInfo { schema: SchemaId, fields, columns, order_field, impure, .. }`.
 - **Predicates:** `Pred`, `Weighting`, `Filter`, `CmpOp`, `RangeOp`, `SortKey`, `SortTuple`, `Truth`, and the trait `SharedThreshold { fn get(&self) -> Option<SortTuple> }`.
 - **Searching:**
-  - `Search::in_schema(Arc<Schema>, parts, pred)`, which accepts prefix-compatible parts (`Search::new` only for parts of one identity);
+  - `Search::new(parts, impl Into<Pred>)` (today's calls with a `Query` still compile) and `Search::in_schema(Arc<Schema>, parts, impl Into<Pred>)`, which accepts prefix-compatible parts;
   - `.stats() -> io::Result<CollectionStats>`, `.with_stats(..)`, `.order(Vec<SortKey>)`;
   - `.cursor()`, `.bounded(k, Arc<dyn SharedThreshold>)`, `.count(..)`, `.aggregate(&[Agg], &[u16], ..) -> io::Result<AggOutput>`;
   - `Cursor::tuple() -> Option<&SortTuple>` and `Cursor::leaves() -> &[Truth]`, the last row's value of each `Pred::Leaf`, numbered in depth-first order;
@@ -82,7 +83,7 @@ From 0a's plan on `found-engine-0a` (`docs/superpowers/plans/2026-12-03-foundati
   - `Merge::in_schema(Arc<Schema>, parts)`;
   - `Query::parse_tin(&Analyzer, &str)`;
   - `Matcher::matches_value(&self, a: &Analyzer /*the field's index analyzer*/, gaps: PositionGaps, value: TextValue) -> bool`, evaluated over the builder's own `field_tokens`, so a recheck agrees with the index in both gap modes (under `collapse`, array elements follow on as they do in the index);
-  - the error payload type carrying `Incompatible` (written `EngineError` here).
+  - the error payload: `Diagnostic` (today only `Diagnostic::Incompatible`; 0a's Task 14 adds the id, span and values that Task 1's `raise_engine` maps, and until then it maps by `ErrorKind`).
 
 Asks to 0a (Task 0), with what 0a's plan already answers:
 - (a) Statistics for a predicate without running it: answered by `Search::in_schema(..).stats()`.
@@ -176,7 +177,7 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
     - `.relation(heap: pg_sys::Oid, index: pg_sys::Oid)`, through `errtableconstraint`;
     - `.query_span(text: &str, span: Range<usize>, location: i32)`, which gives a caret through `errposition` when `location >= 0`, and always a CONTEXT line `bitbm25 query text, character N: <text up to the error, at most 60 chars>`;
     - `.raise() -> !`.
-  - `pub(crate) fn raise_engine(e: io::Error, at: EngineAt) -> !`, with `enum EngineAt { Query { text, location }, Other }`. It maps the `EngineError` payload (id, span, values) to the fields. Without a payload it maps by `io::ErrorKind` as `errors.rs` does today, with ids `query-syntax`, `query-unsupported`, `reindex-required`, `index-corrupted` and `internal`.
+  - `pub(crate) fn raise_engine(e: io::Error, at: EngineAt) -> !`, with `enum EngineAt { Query { text, location }, Other }`. It maps the `Diagnostic` payload (id, span, values, once 0a's Task 14 adds them) to the fields. Without a payload it maps by `io::ErrorKind` as `errors.rs` does today, with ids `query-syntax`, `query-unsupported`, `reindex-required`, `index-corrupted` and `internal`.
   - `pub(crate) fn engine_interrupt() -> bool`, unchanged.
 - SQLSTATE rule (spec "Diagnostics"):
   - `42601` for query syntax;
@@ -186,7 +187,7 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
   - `40001` for retry;
   - `XX001`/`XX002` for corruption;
   - `XX000` only for invariant failures.
-- Ids this plan introduces (each gets a page): `query-syntax`, `query-unsupported`, `option-invalid`, `reindex-required`, `operator-without-index`, `index-settings-conflict`, `metapage-full`, `replica-page-reused`, `index-corrupted`, `column-type-unsupported`, `numeric-needs-typmod`, `keyword-citext`, `leaves-on-several-indexes`, `matcher-scan-disabled`, `score-unbound`, `score-without-search`, `internal`.
+- Ids this plan introduces (each gets a page): `query-syntax`, `query-unsupported`, `option-invalid`, `reindex-required`, `operator-without-index`, `index-settings-conflict`, `metapage-full`, `replica-page-reused`, `index-corrupted`, `column-type-unsupported`, `numeric-needs-typmod`, `keyword-citext`, `numeric-too-wide`, `leaves-on-several-indexes`, `matcher-scan-disabled`, `score-unbound`, `score-without-search`, `internal`.
 - Client text never carries row contents beyond the query text, file paths, or `Debug` dumps; those go to `detail_log`.
 
 - [ ] **Step 1: Write the failing tests:**
@@ -280,7 +281,7 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
   - `BaseDescriptor::from_catalog(index: &PgRelation) -> BaseDescriptor`:
     - a text opclass gives a field;
     - keyword gives `ColumnKind::Keyword`, refused on `citext` (`keyword-citext`);
-    - column gives the kind by type per the spec's kind table, arrays of scalars as `multi`, unconstrained `numeric` refused (`numeric-needs-typmod`), and anything else refused (`column-type-unsupported`, with a hint naming a cast or opclass);
+    - column gives the kind by type per the spec's kind table, arrays of scalars as `multi`, unconstrained `numeric` refused (`numeric-needs-typmod`), `numeric(p,s)` with p > 38 refused (`numeric-too-wide`, since it doesn't fit i128), and anything else refused (`column-type-unsupported`, with a hint naming a cast or opclass);
     - jsonb gives `json_columns`.
   - `BaseDescriptor::fingerprint(&self) -> u64`: FNV-1a 64 over `BaseDescriptor::encode()`, a 10-line function in `descriptor.rs`. Rust std has no stable hash, and the descriptor is ours. The resolved `order_field` (a build decision, ruling R2) and the paths are outside the fingerprint, so `from_catalog` can always recompute it.
   - `Descriptor::id(&self) -> SchemaId { base: fingerprint, paths: self.paths.len() as u32 }`.
@@ -307,6 +308,7 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
   - `refusals`:
     - `numeric` without typmod raises `22023` `numeric-needs-typmod`, with a HINT naming `numeric(p,s)`;
     - `citext bitbm25_keyword_ops` raises `keyword-citext` (skipped if citext isn't installable);
+    - `numeric(40,2)` raises `numeric-too-wide`;
     - a `point` column raises `column-type-unsupported`.
   - `old_layout_refused`: a metapage written as layout-1 bytes (a pg_test helper writes one) raises `55000` `reindex-required`.
   - `option_change_needs_reindex`: `ALTER INDEX SET (k1 = 2)`, then a query raises `reindex-required`, with DETAIL `k1`. `ALTER INDEX SET (retired = true)` doesn't.
@@ -331,9 +333,8 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
 **Interfaces:**
 - Consumes: Task 3's `Descriptor`, and `Value`, `Decimal` and `TextValue`.
 - Produces:
-  - `pub(crate) enum OwnedValue { Null, Int(i64), Float(f64), Numeric(Decimal), Bool(bool), Uuid([u8;16]), Date(i32), Time(i64), Keyword(Vec<u8>), Range { lower: Option<Box<OwnedValue>>, upper: Option<Box<OwnedValue>>, flags: u8 }, Multi(Vec<OwnedValue>) }`.
-  - `pub(crate) struct OwnedRow { texts: Vec<Option<Vec<String>>>, values: Vec<OwnedValue>, impure: Vec<u16>, new_paths: Vec<(i16, Vec<String>, JsonKind)> }`. `impure` lists the typed jsonb sub-columns whose value at this row didn't parse.
-  - `OwnedRow::with_values<R>(&self, f: impl FnOnce(&[Option<TextValue>], &[Value]) -> R) -> R`. It builds the borrowed slices in scratch vectors that live for the call, which is how `Value::Multi(&[Value])` and `Range` borrow from owned storage.
+  - `pub(crate) struct OwnedRow { texts: Vec<Option<Vec<String>>>, values: Vec<Value<'static>>, impure: Vec<u16>, new_paths: Vec<(i16, Vec<String>, JsonKind)> }`. `impure` lists the typed jsonb sub-columns whose value at this row didn't parse.
+  - `OwnedRow::with_texts<R>(&self, f: impl FnOnce(&[Option<TextValue>]) -> R) -> R`. It builds the borrowed `TextValue::Many(&[&str])` slices in scratch vectors that live for the call. The values need no scratch: `Value`'s `Cow`s own their data.
   - `pub(crate) unsafe fn from_datums(desc: &Descriptor, values: *const Datum, isnull: *const bool) -> OwnedRow`. Conversions:
     - text: detoasted UTF-8;
     - `text[]`: `deconstruct_array`, with NULL elements skipped, passed to the engine as `TextValue::Many` (one element each, never joined), so the field's `position_gaps` rule applies as the builder defines it;
@@ -341,9 +342,9 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
     - float4/8 to `Float`, with every NaN made one NaN and `-0.0` kept;
     - `numeric(p,s)` to `Decimal`, by parsing `numeric_out`'s text (NaN, ±Infinity as specials; the scale from the typmod, signed);
     - date to `Date` (±infinity as Postgres's i32 extremes);
-    - timestamp/timestamptz to `Time`;
+    - timestamp/timestamptz to `Time` (kinds `Timestamp`/`TimestampTz`);
     - bool, uuid;
-    - ranges through `range_deserialize`;
+    - ranges through `range_deserialize`, to `Range(RangeValue { lower, upper, flags: RangeFlags })`;
     - arrays of scalars to `Multi`;
     - jsonb through `JsonbIteratorInit`/`JsonbIteratorNext`, to the object-key paths with scalar or container values. Each path's text is `jsonb_extract_path_text` (Postgres's own `#>>`). The typed values come from `InputFunctionCallSafe` with `int8in`/`float8in` on that text (a soft error makes it impure), and `Bool` only from a JSON boolean. A path not in `schema` goes to `new_paths`, and its values aren't produced.
   - `pub(crate) fn add_to(&self, b: &mut Builder, id: u64) -> io::Result<()>`. It calls `b.mark_impure(col)` for each of `impure`, and passes `Null` there.
@@ -430,7 +431,7 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
   - `pub(crate) enum PlanPred`, the full logical tree in negation normal form. Nothing is dropped, and `NOT` sits only above an atom. The variants:
     - `And(Vec<PlanPred>)`, `Or(Vec<PlanPred>)`, `Not(Box<PlanPred>)`;
     - `Leaf(u16 /*leaf ordinal*/)`;
-    - `Absent { leaf: u16 }`: a `==>` on a jsonb path not discovered at planning. It is resolved again at execution: still absent, it is UNKNOWN for every row, because `#>>` is NULL everywhere;
+    - `Absent { leaf: u16 }`: a `==>` on a jsonb path not discovered at planning. Its `LeafEntry` keeps `LeafTarget::Path`, and execution resolves it against the descriptor then (see `candidate`);
     - `Filter { kind: FilterKind, col: u16, op: u8, arg: u16 /*custom_exprs index*/, json_typed: bool }`;
     - `Residual { clause: u16 /*index into the residual list*/, rule: Rule }`.
   - `pub(crate) struct LeafEntry { op: Oid, target: LeafTarget /*Field(u16) | Path(i16, Vec<String>)*/, query: u16 /*custom_exprs index*/, key: u16 /*custom_exprs index of the indexed expression, for the Matcher*/, expr: *mut OpExpr /*a copy, for equal() matching*/, in_tree: bool }`.
@@ -463,16 +464,17 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
       - a numeric constant whose digits don't fit `Decimal` (i128) is residual (`NumericConstantOutOfRange`). Any other constant is compared exactly across scales by the engine, never rounded to the column's scale.
     - Anything else is `Residual`, and a `NOT` directly over it is part of it (`Not(Residual)` is stored as `Residual(NotOverResidual)`).
   - `PlanPred::has_residual(&self) -> bool`, `has_leaf`, `has_json_typed_filter`.
-  - `pub(crate) fn candidate(&self, impure: &BTreeSet<u16>, absent: &BTreeSet<u16>) -> PlanPred`. This is the spec's "each residual subtree replaced by `True`", with no other rewriting:
+  - `pub(crate) fn candidate(&self, impure: &BTreeSet<u16>, unknown: &BTreeSet<u16> /*leaf ordinals*/) -> PlanPred`. This is the spec's "each residual subtree replaced by `True`", with no other rewriting:
     - every `Residual`, and every `json_typed` filter whose column is in `impure` (with a `Not` directly above it), becomes `True`;
-    - every `Absent` leaf still absent at execution (with a `Not` directly above it) becomes `False`. It is UNKNOWN, which is never TRUE either way, so for candidates it is false under any polarity;
+    - every leaf in `unknown` (with a `Not` directly above it) becomes `False`. An unknown leaf is UNKNOWN for every row, never TRUE under either polarity, so no row is a candidate through it. At execution, `unknown` is:
+      - the leaves whose query text evaluated to NULL (spec: `==>` is UNKNOWN when the query text is NULL; no engine form is needed);
+      - the `Absent` leaves whose path the descriptor still lacks. An `Absent` leaf whose path has appeared since planning resolves to its field and becomes an ordinary `Leaf`, so a cached plan outlives discovery;
     - `And` drops `True` children. Nothing else is simplified. `Or(x, True)` stays, so every leaf in the tree stays in the engine's `Pred`, is scored when satisfied, and reports its value.
-  - `PlanPred::narrows(&self) -> bool`: a leaf or filter narrows; `True` doesn't; `And` narrows if any child does; `Or` if all do; `Not(atom)` does. `admits_every_row()` is `!candidate(∅, ∅).narrows()`, used only to choose the path.
-  - `Tree::engine_leaf_index(&self, ordinal) -> Option<usize>`: the position of that leaf among the `Pred::Leaf`s of the engine's `Pred` in depth-first order, the order of `Cursor::leaves()`. It is `None` for leaves with `in_tree = false`, and for absent leaves.
+  - `PlanPred::narrows(&self) -> bool`: a leaf, an `Absent` leaf, a filter or `False` narrows; `True` doesn't; `And` narrows if any child does; `Or` if all do; `Not(atom)` does. `admits_every_row()` is `!candidate(∅, absent_at_planning).narrows()`, used only to choose the path, so a lone undiscovered `==>` plans a row scan that returns nothing, never the matcher.
+  - `Tree::engine_leaf_indexes(&self, cand: &PlanPred) -> Vec<Option<usize>>`, computed at execution from the resolved candidate: each ordinal's position among the `Pred::Leaf`s of the engine's `Pred` in depth-first order (the order of `Cursor::leaves()`). It is `None` for `in_tree = false` leaves and for leaves in `unknown`.
   - `Tree::to_node(&self) -> *mut List` and `from_node(*mut List) -> Tree`: nested Lists of Integer nodes, the leaf registry's OpExpr copies, and `String` nodes for the residual clause texts. `copyObject`-able.
   - `pub(crate) fn to_engine(cand: &PlanPred, tree: &Tree, values: &[Option<Datum>], desc: &Descriptor) -> io::Result<Pred>`:
     - a leaf becomes `Pred::Leaf { field, query: Query::parse_tin(search analyzer of field, text)?, weight: Bm25 }`;
-    - a NULL query text becomes a leaf that is UNKNOWN for every row (0a's form of it);
     - `True` becomes `Pred::True`;
     - `False` becomes `Pred::Not(Box::new(Pred::True))`.
 
@@ -501,7 +503,7 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
     - `meta->>'color' = 'red'` is a keyword filter;
     - `(meta->>'a')::bigint > 1` is a typed filter with `json_typed`;
     - `(meta->>'a')::numeric > 1` doesn't push (`NumericJsonCast`);
-    - `meta->>'nope' ==> 'x'` is `Absent`, and its candidate is `False`.
+    - `meta->>'nope' ==> 'x'` is `Absent`; `admits_every_row` is false, and its candidate with the path still missing is `False`.
   - `impure_candidate`: `NOT ((meta->>'a')::bigint > 1) AND body ==> 'x'` with `a` impure has candidate `Leaf 0`, never `Not(True)`.
   - `relabel_and_expression_columns` (Review Focus 1): a `varchar` column matches `==>` and keyword filters, and `lower(body) ==> 'x'` matches an expression index column.
   - `security_quals_residual`:
@@ -517,7 +519,7 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
 ### Task 7: Index choice, paths, pathkeys, score binding, leaf rewrite, EXPLAIN
 
 **Files:**
-- Modify: `pg/src/scan/plan.rs`, `pg/src/scan/count.rs` (reads the new `Private`), `pg/src/scan/mod.rs`, `pg/src/sql.rs`, `pg/src/lib.rs` (GUCs; the old `planner_hook` and `SCORED` count go)
+- Modify: `pg/src/scan/plan.rs`, `pg/src/scan/count.rs` and `pg/src/scan/exec.rs` (both only read the new `Private`), `pg/src/scan/mod.rs`, `pg/src/sql.rs`, `pg/src/lib.rs` (GUCs; the old `planner_hook` and `SCORED` count go)
 - Test: `pg/src/plan_tests.rs`
 
 **Interfaces:**
@@ -554,7 +556,7 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
     - `bitbm25.score_bound(tid, int8) RETURNS real` is STABLE and PARALLEL UNSAFE, documented as internal.
   - **Leaf rewrite** (ruling R1): in `plan_custom_path`, a restriction in `implied` leaves the qual list. Every other `==>` in the quals is replaced (`expression_tree_mutator`, matched against the registry by `equal()`) by `bitbm25.leaf(S, i)`, where `S` is the scan's key from the same counter and `i` is the leaf ordinal.
     - `bitbm25.leaf(bigint, int) RETURNS boolean`: STABLE, PARALLEL UNSAFE, not STRICT, documented as internal.
-  - **Private:** `Private { index: Oid, mode: Row | Matcher | Count | Agg, keys: Vec<SortKey>, k: i64, scores: Vec<i64>, scan_key: i64, tree: Tree }`, as nodes. `count.rs` reads it through `Private::from_list` (adapter only; its behaviour changes in Task 14).
+  - **Private:** `Private { index: Oid, mode: Row | Matcher | Count | Agg, keys: Vec<SortKey>, k: i64, scores: Vec<i64>, scan_key: i64, tree: Tree }`, as nodes. `count.rs` and `exec.rs` read it through `Private::from_list` (adapters only: `ordered` is `!keys.is_empty()`, and `score_used` is `!scores.is_empty()`). `exec.rs` keeps today's one-leaf execution until Task 11, and raises `query-unsupported` ("until foundation Task 11") for any other tree. So the crate builds, and the existing exec tests pass, after every task.
   - **EXPLAIN:**
     - `Index`, `Predicate` (the logical tree as text: leaves as `field ==> query`, filters as SQL, residuals by their clause text);
     - `Sort Keys`, `Limit Hint` (k);
@@ -665,14 +667,14 @@ This task only pins behaviour Postgres gives for free, plus a speed guard. It ha
   - `start()`:
     1. evaluates `custom_exprs` once;
     2. opens the view;
-    3. builds `Pred` from `tree.pred.candidate(view.impure, absent)`, where `absent` is the `Absent` leaves still missing from the current descriptor;
+    3. builds `Pred` from `tree.pred.candidate(view.impure, unknown)`, where `unknown` is the leaves whose query evaluated to NULL plus the `Absent` leaves still missing from the current descriptor (an `Absent` leaf now present resolves to its field), and computes `engine_leaf_indexes`;
     4. creates `Search::in_schema(desc.engine_schema(), view.all_parts(), pred)?.order(keys)?`;
     5. creates a cursor: `bounded(k, Arc::new(SharedThreshold::new()))` when `k > 0`, else `cursor()`.
     The unordered mode collects hits sorted by heap order, as today: `for_each` (ids only) when the scan needs neither scores nor leaf values, and otherwise `cursor()`, collecting `(id, score, leaves)` per hit. An impure column found at `start()` turns its filter atom into `True` in the candidate only. The original qual still runs in Postgres, so the cast raises its error exactly as without the index.
   - **Leaf values**, for a returned row whose quals contain `leaf()` calls:
     - before `ExecScan`'s quals run, the scan stores the value of each such leaf:
-      - an in-tree leaf takes `cursor.leaves()[engine_leaf_index]`, the engine's value;
-      - an absent leaf is UNKNOWN;
+      - an in-tree leaf takes `cursor.leaves()[engine_leaf_indexes[i]]`, the engine's value;
+      - a leaf in `unknown` (NULL query text, or a path still absent) is UNKNOWN, so `leaf()` returns SQL NULL;
       - an `in_tree = false` leaf is evaluated lazily, on the first `leaf()` call for the row: the indexed expression on the slot, where NULL gives UNKNOWN, and otherwise `Matcher::matches_value` with the field's index analyzer, its gaps, and the row's `TextValue`.
     - The leaf's `Matcher` comes from the query parsed with the field's search analyzer, exactly as the engine parses it.
     - Values are stored by value (`Vec<Truth>`), never by pointer, in the scan's entry of the `SCORED` registry, which `free_inner` removes.
@@ -695,7 +697,15 @@ This task only pins behaviour Postgres gives for free, plus a speed guard. It ha
   - `or_with_filter_scores`: `title ==> 'a' OR price > 10` (both covered). Scores equal the oracle's sum over satisfied leaves. A row matching only `price > 10` scores 0.
   - `mixed_residual_recheck`: `(body ==> 'a' OR price > 10) AND note = 'x'` (note uncovered) gives rows equal to plain SQL with the leaf from the oracle.
   - `residual_only_leaf`: `(body ==> 'a') IS NOT TRUE AND title ==> 'b'` returns the oracle's rows, and the scores count only `title`'s leaf.
-  - `absent_path_leaf`: `meta->>'nope' ==> 'x'` returns nothing, and `NOT (meta->>'nope' ==> 'x')` returns nothing (UNKNOWN). After an insert discovers `nope`, the same prepared statement finds that row.
+  - `absent_path_leaf`, three statements prepared under `force_generic_plan` before any row has the key `nope`:
+    - `meta->>'nope' ==> 'x'`;
+    - `body ==> 'a' OR meta->>'nope' ==> 'x'`;
+    - `NOT (meta->>'nope' ==> 'x')`.
+    Executed before discovery, they return nothing, then the `body` matches, then nothing. After an insert adds `{"nope": "x"}` to a row whose body doesn't match, the same prepared statements (not replanned) return that row, then the `body` matches plus that row, then every row whose `nope` is present and lacks `x`.
+  - `null_query_generic`, under `force_generic_plan` with `$1 = NULL`:
+    - `NOT (body ==> $1) OR note = 1` returns exactly the rows with `note = 1`;
+    - `(body ==> $1) IS NOT FALSE` returns every row;
+    - `body ==> $1` returns nothing.
   - `leaf_values_from_engine_with_search_analyzer`: a field with `search_stemmer='en'` and an index analyzer without a stemmer. `body ==> 'running' OR price > 10` returns exactly the oracle's rows (the value comes from the engine, not a re-analysis).
   - `column_order_nulls_nan_ties`, over float `v` with NaN, ±Infinity, -0.0, 0.0 and NULL:
     - `ORDER BY v DESC NULLS LAST LIMIT 7` and `ORDER BY v NULLS FIRST LIMIT 7` return the same rows, in the same order, as the fenced `SELECT ... FROM (SELECT ... OFFSET 0) s ORDER BY v DESC NULLS LAST, ctid` (and `v NULLS FIRST, ctid`);
@@ -908,7 +918,7 @@ Tasks 18 and 19 have no dependency on the engine and can be built at any time. T
     - Terms are whitespace-split and lowercase. TINQL is the subset `a b` (AND) and `a OR b`.
     - A NULL field gives `None`; an empty field gives `False`; a NULL query gives `None` for every row.
     - BM25 uses per-field `N_f` and `avglen_f` over the index's rows (non-NULL field values), and `df` per field, with the Lucene idf `ln(1 + (N − df + .5)/(df + .5))`, k1 1.2 and b 0.75.
-    - A `text[]` field's length is the sum over its elements.
+    - A `text[]` field's length is the number of terms emitted over all its elements (whitespace tokens), not characters.
     - Contributions stay f64, unrounded.
   - `oracle_sql(stmt: Stmt) -> str`: rewrites each `field ==> 'q'` occurrence into `l<i>.m`, joined from a temp table `l<i>(id, m bool, s float8)` loaded from `leaf_rows`, one per occurrence (a repeated `==>` scores per occurrence, as the extension does). The heap is read as `WITH h AS MATERIALIZED (SELECT ctid AS c, * FROM t)`: a scan with no restriction, which gets no bitbm25 path, so every filter, sort and aggregate runs over the heap in ordinary Postgres nodes. The score is `(coalesce(CASE WHEN l1.m THEN l1.s END, 0) + ...)::real`: one f64 sum rounded once to f32, as spec "Statistics and scoring — Arithmetic" requires.
   - `random_stmt(rng, spec) -> Stmt`: 1–3 leaves (including `tags`, `meta->>'color'` and NULL query text) and 0–3 filters from the frozen table (collations, NULL tests, `IN`, range ops, typed jsonb), under AND/OR/NOT, plus a residual on `note` half the time. It asks for one of:
@@ -1014,6 +1024,14 @@ Run this only after every earlier task passes, with every other code-running ses
 
 ## Review log
 
+- Round 3:
+  - **Grok: NOT ALIGNED** (3 blocking), on revision 4. All fixed:
+    - an `Absent` leaf is resolved at every execution, so a prepared plan outlives discovery; it is `False` in candidates only while still absent, and `admits_every_row` uses the paths missing at planning;
+    - NULL query text is a host rule: the leaf is `False` in candidates under both polarities, and `leaf()` returns NULL, with generic-plan tests;
+    - Task 7 owns the `exec.rs` adapter, so the crate builds after every task.
+    Non-blocking taken: `numeric(p,s)` with p > 38 refused at `CREATE INDEX`; the `text[]` length wording.
+    Noted and left: the gate's sensitivity to a 2–3% loss (spec: a straddle is inconclusive); the placeholder cost of filter-only paths until Task 15 (the test sits in Task 15); per-value claims left until xid reclaim when a row moves to `BODY` (bounded at 8 pages' worth of claims per insert); `enable_matcher_scan` not invalidating cached plans (it only affects trees that otherwise error).
+  - Aligned the interfaces with 0a's stub commit `3bee086` (coordinator's message): `Value`'s `Cow`s (so `OwnedRow` holds `Value<'static>`), `RangeValue`/`RangeFlags`, `Timestamp`/`TimestampTz`, `BuildOptions.schema: Option<Schema>`, `Search::new(parts, impl Into<Pred>)`, and the `Diagnostic` payload. `Matcher::matches_value` landed in 0a's `cf4b9dc`, as the plan uses it.
 - Round 2:
   - **Codex:** refused on its usage limit (`.reviews/codex-r2.md`). A fresh-context Claude reviewer stood in, as the coordinator directed. Codex gets one confirmation round after its reset; its blocking findings are folded in during execution.
   - **Claude stand-in: NOT ALIGNED** (4 blocking, on revision 3). It judged R1–R4 justified. All four points were taken:
