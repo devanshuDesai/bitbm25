@@ -46,6 +46,7 @@ mod query;
 mod tin;
 mod scan;
 mod seg;
+mod synonym;
 mod value;
 pub use agg::{Agg, AggOutput, AggState, BigSum, Group, Sum};
 pub use analysis::lang::analysis_language;
@@ -56,6 +57,7 @@ pub use highlight::{highlight, snippet};
 pub use pred::{CmpOp, Filter, Pred, RangeOp, SharedThreshold, SortKey, SortTuple, SortValue, Weighting};
 pub use query::{Matcher, Query};
 pub use seg::{BuildOptions, Builder, Segment, SegmentInfo};
+pub use synonym::{check_synonym_rule, expand_synonyms, SynonymMode};
 pub use value::{ColumnKind, ColumnSpec, Decimal, Diagnostic, FieldSpec, PositionGaps, RangeFlags, RangeValue, Schema, SchemaId, TextValue, Truth, Value};
 pub(crate) use seg::{Index, Order};
 

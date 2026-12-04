@@ -555,3 +555,201 @@ fn convert_ranges() {
     assert_eq!(tokens("chinese_compatible convert=t2s", "漢字 x"), [tok("汉", 0..6, 1), tok("字", 0..6, 1), tok("x", 7..8, 1)]);
     assert_eq!(an("chinese_compatible convert=t2s").to_string(), "chinese_compatible convert=t2s case=fold accents=fold maxtoken=256");
 }
+
+#[cfg(feature = "lindera-ja")]
+#[test]
+fn lindera_ja() {
+    assert_eq!(an("lindera_ja accents=preserve").terms("東京都に住む"), ["東京", "都", "に", "住む"]);
+    assert_eq!(an("lindera_ja accents=preserve keep_whitespace=on").terms("東京 都").len(), 3);
+    assert_eq!(an("lindera_ja accents=preserve reading_form=on").terms("東京"), ["トウキョウ"]);
+    // NFKC through a source map: halfwidth katakana become fullwidth, ranges stay the source's
+    let got = tokens("lindera_ja nfkc=on accents=preserve", "ｶﾀｶﾅ");
+    assert_eq!(got.iter().map(|t| t.0.as_str()).collect::<String>(), "カタカナ");
+    assert!(got.iter().all(|t| t.1.end <= "ｶﾀｶﾅ".len()));
+}
+
+#[cfg(feature = "lindera-ko")]
+#[test]
+fn lindera_ko() {
+    assert!(!an("lindera_ko").terms("한국어 형태소 분석기").is_empty());
+}
+
+#[cfg(feature = "lindera-zh")]
+#[test]
+fn lindera_zh() {
+    assert!(!an("lindera_zh").terms("我来到北京清华大学").is_empty());
+    let (id, values) = refusal("lindera_zh reading_form=on");
+    assert_eq!((id.as_str(), values[0].1.as_str()), ("analyzer-config-invalid", "reading_form"));
+}
+
+mod synonyms {
+    use super::*;
+    use bitbm25::{check_synonym_rule, expand_synonyms, SynonymMode};
+
+    fn ex(form: &str, words: &str, rules: &[&str]) -> String {
+        let rules: Vec<Option<&str>> = rules.iter().map(|r| Some(*r)).collect();
+        expand_synonyms(&an(form), true, words, &rules, SynonymMode::All, 32).unwrap_or_else(|e| panic!("{words:?}: {e}"))
+    }
+
+    fn err(form: &str, positions: bool, words: &str, rules: &[&str], max: usize) -> (String, Vec<(&'static str, String)>) {
+        let rules: Vec<Option<&str>> = rules.iter().map(|r| Some(*r)).collect();
+        let e = expand_synonyms(&an(form), positions, words, &rules, SynonymMode::All, max).expect_err(words);
+        match bitbm25::diagnostic(&e) {
+            Some(bitbm25::Diagnostic::Refused { id, values, .. }) => (id.to_string(), values.clone()),
+            d => panic!("{d:?}"),
+        }
+    }
+
+    #[test]
+    fn spec_example() {
+        // sorted by analyzed form, bytewise
+        assert_eq!(ex("standard", "sofa bed", &["sofa, couch, settee chair"]), r#"["couch" "settee chair" "sofa"] "bed""#);
+        // the typed alternative is the words as typed
+        assert_eq!(ex("standard", "Sofa bed", &["sofa, couch"]), r#"["couch" "Sofa"] "bed""#);
+        assert_eq!(expand_synonyms(&an("standard"), true, "sofa bed", &[Some("sofa, couch")], SynonymMode::Any, 32).unwrap(), r#"[["couch" "sofa"] "bed"]"#);
+    }
+
+    #[test]
+    fn longest_match_and_union() {
+        let rules = ["new york, ny", "new york => big apple", "new, fresh"];
+        // the two-word rules win over `new`, and both contribute
+        assert_eq!(ex("standard", "new york city", &rules), r#"["big apple" "new york" "ny"] "city""#);
+        // a no-op longest match falls back to the next shorter one
+        assert_eq!(ex("standard", "new york", &["new york => new york", "new, fresh"]), r#"["fresh" "new"] "york""#);
+    }
+
+    #[test]
+    fn directed_rules_and_no_chaining() {
+        // the typed words are dropped unless the rule lists them
+        assert_eq!(ex("standard", "tv", &["tv => television"]), r#"["television"]"#);
+        assert_eq!(ex("standard", "tv", &["tv => tv, television"]), r#"["television" "tv"]"#);
+        // rules don't chain: television's own rule isn't applied to the output
+        assert_eq!(ex("standard", "tv", &["tv => television", "television => telly"]), r#"["television"]"#);
+    }
+
+    #[test]
+    fn rule_syntax() {
+        assert_eq!(ex("whitespace", "a,b", &[r"a\,b, c"]), r#"["a,b" "c"]"#);
+        assert_eq!(ex("standard", "cat", &["# a comment", "", "  ", "cat, feline\n# another"]), r#"["cat" "feline"]"#);
+        assert_eq!(ex("whitespace", "x_y", &["x_y, [z]"]), r#"["[z]" "x\_y"]"#.replace("[z]", r"\[z\]"));
+        for bad in ["=>", "a =>", "=> b", ", ,", "a, , b", r"a\", "a => b => c"] {
+            assert!(check_synonym_rule(bad).is_err(), "{bad}");
+            let (id, values) = err("standard", true, "a", &["x, y", bad], 32);
+            assert_eq!((id.as_str(), values[0].clone()), ("synonym-rule-invalid", ("rule", "2".to_string())), "{bad}");
+            assert_eq!(values[1].0, "offset");
+        }
+        check_synonym_rule("a, b => c").unwrap();
+        let wide = (0..257).map(|i| format!("w{i}")).collect::<Vec<_>>().join(", ");
+        assert!(check_synonym_rule(&wide).is_err());
+        assert!(check_synonym_rule(&wide[..wide.rfind(',').unwrap()]).is_ok());
+    }
+
+    #[test]
+    fn dropped_and_empty_words() {
+        // a rule word the analyzer drops (a stopword), or one with no word at all
+        for rule in ["the, a", "cat, the cat", "!!!, cat"] {
+            let (id, values) = err("standard stop=english", true, "cat", &[rule], 32);
+            assert_eq!((id.as_str(), values[0].0, values[1].0), ("synonym-rule-invalid", "rule", "word"), "{rule}");
+        }
+        // a stopword in the words is dropped, as the TINQL parser would drop it
+        assert_eq!(ex("standard stop=english", "the cat", &["cat, feline"]), r#"["cat" "feline"]"#);
+    }
+
+    #[test]
+    fn arguments_and_limits() {
+        let five = ["a, b, c, d, e"];
+        assert_eq!(ex("standard", "a", &five).matches('"').count(), 10);
+        let (id, values) = err("standard", true, "a", &five, 4);
+        assert_eq!((id.as_str(), values[1].clone()), ("synonym-too-many-alternatives", ("needed", "5".to_string())));
+        assert_eq!(err("standard", true, "a", &five, 0).0, "synonym-argument-invalid");
+        assert_eq!(err("edge_ngram ngram=2,4", true, "abc", &five, 32).0, "synonym-argument-invalid");
+        assert_eq!(err("standard", false, "a", &["a, b c"], 32).0, "synonym-argument-invalid");
+        assert_eq!(expand_synonyms(&an("standard"), false, "a", &[Some("a, b"), None], SynonymMode::All, 32).unwrap(), r#"["a" "b"]"#);
+    }
+
+    #[test]
+    fn many_rules_take_linear_time() {
+        let rules: Vec<String> = (0..100_000).map(|i| format!("w{i}, v{i}")).collect();
+        let rules: Vec<Option<&str>> = rules.iter().map(|r| Some(r.as_str())).collect();
+        let t = std::time::Instant::now();
+        let out = expand_synonyms(&an("standard"), true, "w5 w99999 x", &rules, SynonymMode::All, 32).unwrap();
+        assert_eq!(out, r#"["v5" "w5"] ["v99999" "w99999"] "x""#);
+        assert!(t.elapsed() < std::time::Duration::from_secs(3), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn synonyms_against_brute_force() {
+        // the whitespace analyzer, small random rule sets over five words: every expansion is
+        // re-derived by a naive reading of the rules
+        let vocab = ["a", "b", "c", "d", "e"];
+        let mut s = 99u64;
+        let mut next = move |n: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s % n
+        };
+        for _ in 0..500 {
+            let mut rules = Vec::new();
+            for _ in 0..1 + next(4) {
+                let phrase = |next: &mut dyn FnMut(u64) -> u64| (0..1 + next(2)).map(|_| vocab[next(5) as usize]).collect::<Vec<_>>().join(" ");
+                let left: Vec<String> = (0..1 + next(2)).map(|_| phrase(&mut next)).collect();
+                let rule = if next(2) == 0 { left.join(", ") } else { format!("{} => {}", left.join(", "), (0..1 + next(2)).map(|_| phrase(&mut next)).collect::<Vec<_>>().join(", ")) };
+                rules.push(rule);
+            }
+            let words: Vec<&str> = (0..1 + next(5)).map(|_| vocab[next(5) as usize]).collect();
+            let text = words.join(" ");
+            let got = ex("whitespace", &text, &rules.iter().map(String::as_str).collect::<Vec<_>>());
+            assert_eq!(got, brute(&text, &rules), "{text:?} {rules:?}");
+        }
+    }
+
+    /// The spec's matching rules, read naively: at each word, for each length from the longest,
+    /// collect what every rule with that left side gives.
+    fn brute(text: &str, rules: &[String]) -> String {
+        let words: Vec<&str> = text.split(' ').collect();
+        let parsed: Vec<(Vec<String>, Vec<String>, bool)> = rules
+            .iter()
+            .map(|r| match r.split_once(" => ") {
+                Some((l, rt)) => (l.split(", ").map(String::from).collect(), rt.split(", ").map(String::from).collect(), false),
+                None => (r.split(", ").map(String::from).collect(), r.split(", ").map(String::from).collect(), true),
+            })
+            .collect();
+        let (mut out, mut i) = (Vec::new(), 0);
+        'outer: while i < words.len() {
+            for len in (1..=words.len() - i).rev() {
+                let typed = words[i..i + len].join(" ");
+                let mut alts: Vec<String> = Vec::new();
+                let mut lists = false;
+                for (lefts, rights, same) in &parsed {
+                    if lefts.contains(&typed) {
+                        lists |= *same || rights.contains(&typed);
+                        alts.extend(rights.iter().cloned());
+                    }
+                }
+                if alts.is_empty() {
+                    continue;
+                }
+                if lists {
+                    alts.push(typed.clone());
+                }
+                alts.sort();
+                alts.dedup();
+                if alts == [typed.clone()] {
+                    continue;
+                }
+                let sorted = {
+                    let mut v: Vec<(Vec<String>, String)> = alts.iter().map(|a| (a.split(' ').map(String::from).collect(), a.clone())).collect();
+                    v.sort();
+                    v.into_iter().map(|(_, a)| format!("\"{a}\"")).collect::<Vec<_>>()
+                };
+                out.push(format!("[{}]", sorted.join(" ")));
+                i += len;
+                continue 'outer;
+            }
+            out.push(format!("\"{}\"", words[i]));
+            i += 1;
+        }
+        out.join(" ")
+    }
+}
