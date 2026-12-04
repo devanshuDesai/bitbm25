@@ -1,28 +1,25 @@
 //! Index shapes refused until the code that reads them lands.
 /// Until the tasks that read them land, every index shape but one text-like key column is refused
-/// before any datum is read (security fix after Task 2: the opclasses accept these types).
+/// before any datum is read (security fix after Task 2: the opclasses accept these types). Builds
+/// read every shape since Task 9; scans and counts are refused until Task 11.
 #[pgrx::pg_schema]
 mod tests {
     use pgrx::prelude::*;
 
-    #[pg_test(error = "bitbm25 indexes don't cover column \"meta\" of type jsonb yet")]
-    fn jsonb_refused() {
-        Spi::run("CREATE TABLE d (meta jsonb); INSERT INTO d VALUES ('{\"a\": 1}'); CREATE INDEX ON d USING bitbm25 (meta)").unwrap();
-    }
-
-    #[pg_test(error = "bitbm25 indexes don't cover column \"tags\" of type text[] yet")]
-    fn text_array_refused() {
-        Spi::run("CREATE TABLE d (tags text[]); INSERT INTO d VALUES ('{a,b}'); CREATE INDEX ON d USING bitbm25 (tags)").unwrap();
-    }
-
-    #[pg_test(error = "bitbm25 indexes don't cover column \"n\" of type integer yet")]
-    fn int_refused() {
-        Spi::run("CREATE TABLE d (n int); INSERT INTO d VALUES (1); CREATE INDEX ON d USING bitbm25 (n)").unwrap();
-    }
-
-    #[pg_test(error = "bitbm25 indexes on more than one column are not supported yet")]
-    fn two_columns_refused() {
-        Spi::run("CREATE TABLE d (title text, body text); INSERT INTO d VALUES ('a', 'b'); CREATE INDEX ON d USING bitbm25 (title, body)").unwrap();
+    /// Every shape the opclasses accept builds since Task 9, each row converted under the
+    /// descriptor (scans of them stay refused until Task 11).
+    #[pg_test]
+    fn every_shape_builds() {
+        for (ty, value, def) in [
+            ("jsonb", "'{\"a\": 1}'", "(c)"),
+            ("text[]", "'{a,b}'", "(c)"),
+            ("int", "1", "(c)"),
+            ("text", "'a'", "(c, d)"),
+        ] {
+            Spi::run(&format!("DROP TABLE IF EXISTS s; CREATE TABLE s (c {ty}, d text); INSERT INTO s VALUES ({value}, 'b'); CREATE INDEX s_idx ON s USING bitbm25 {def}")).unwrap();
+            let rows: u64 = crate::testing::parts_of("s_idx").iter().map(|p| p.segment.info().rows).sum();
+            assert_eq!(rows, 1, "{ty} {def}");
+        }
     }
 
     #[pg_test]

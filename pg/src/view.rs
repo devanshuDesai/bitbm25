@@ -60,6 +60,10 @@ pub(crate) struct View {
     pub(crate) pending: Option<Segment>,
     /// The pending list's head and tail when the view was opened.
     pub(crate) pending_at: (PendingPos, PendingPos),
+    /// The descriptor the parts are read under.
+    pub(crate) desc: std::sync::Arc<crate::descriptor::Descriptor>,
+    /// Columns some part saw a value not of their kind in (the pending rows' included).
+    pub(crate) impure: std::collections::BTreeSet<u16>,
 }
 
 impl View {
@@ -80,7 +84,7 @@ pub(crate) fn reindex_needed() -> ! {
 pub(crate) fn open_view(rel: &PgRelation) -> View {
     cache::check_stamp_file();
     let meta = read_meta(rel);
-    crate::descriptor::read_descriptor(rel, &meta); // refuses another analysis version
+    let desc = crate::descriptor::read_descriptor(rel, &meta); // refuses another analysis version
     let m = read_manifest(rel, &meta);
     if m.segments.iter().any(|e| !bitbm25::SEGMENT_FORMATS.contains(&e.format_version)) {
         reindex_needed();
@@ -88,7 +92,7 @@ pub(crate) fn open_view(rel: &PgRelation) -> View {
     // SAFETY: an open relation's locator.
     let l = unsafe { (*rel.as_ptr()).rd_locator };
     let key = |id: u64| (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), meta.incarnation, id);
-    let parts = m
+    let parts: Vec<Part> = m
         .segments
         .iter()
         .map(|e| {
@@ -118,5 +122,6 @@ pub(crate) fn open_view(rel: &PgRelation) -> View {
     let pending = pending_segment(rel, &meta, key(0));
     let keep: Vec<_> = m.segments.iter().map(|e| cache::segment_path(rel, meta.incarnation, e)).collect();
     cache::sweep(rel, meta.incarnation, &keep, false);
-    View { generation: meta.generation, incarnation: meta.incarnation, options, entries: m.segments, parts, pending, pending_at: (meta.pending.head, meta.pending.tail) }
+    let impure = parts.iter().map(|p| &p.segment).chain(&pending).flat_map(|s| s.info().impure).collect();
+    View { generation: meta.generation, incarnation: meta.incarnation, options, entries: m.segments, parts, pending, pending_at: (meta.pending.head, meta.pending.tail), desc, impure }
 }

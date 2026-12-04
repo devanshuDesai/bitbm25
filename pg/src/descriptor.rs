@@ -611,10 +611,29 @@ pub(crate) fn fresh(index: &PgRelation) -> Descriptor {
 /// built schema": an extension is WAL-logged and published under the structure lock before any
 /// segment or pending entry that references it). The caller holds the structure lock.
 pub(crate) fn publish(index: &PgRelation, _guard: &crate::page::manifest::StructureGuard, d: &Descriptor) {
+    PUBLISHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (chain, _crc, claim) = crate::page::chain::write_exact(index, crate::page::stamp::Kind::Schema, &d.encode(), || ());
     crate::inject::injection_point(c"bitbm25-schema-after-write");
     crate::page::manifest::swap(index, crate::page::manifest::Delta::ReplaceSchema { chain, claim });
     crate::inject::injection_point(c"bitbm25-schema-after-swap");
+}
+
+/// Descriptors published (for tests).
+pub(crate) static PUBLISHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Publishes `new` jsonb paths (spec "Descriptor ancestry": before any entry or segment that
+/// references them) and returns the descriptor now published, whose numbering may hold another
+/// session's paths first: rows are converted again under it.
+pub(crate) fn extend(index: &PgRelation, new: &[PathDesc]) -> Arc<Descriptor> {
+    {
+        let guard = crate::page::manifest::structure_lock(index, true).expect("waited for");
+        let current = read_descriptor(index, &crate::page::meta::read_meta(index));
+        let next = current.with_paths(new);
+        if next.paths.len() != current.paths.len() {
+            publish(index, &guard, &next);
+        }
+    }
+    read_descriptor(index, &crate::page::meta::read_meta(index))
 }
 
 /// What differs between the descriptor an index was built with and its catalog definition now,
