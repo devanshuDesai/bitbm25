@@ -445,7 +445,7 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
     - `SecurityQual`: a restriction with `security_level < root->qual_security_level` when `qual_security_level > 0` (RLS policies and security-barrier views);
     - `NonDefaultOperator`, `CrossTypeOperand`;
     - `NondeterministicCollation`, `KeywordOrderNeedsCCollation`;
-    - `NumericJsonCast`, `NumericConstantOutOfRange`, `MultiValuedColumn` (piece 7);
+    - `NumericJsonCast`, `NumericConstantNotAtScale`, `MultiValuedColumn` (piece 7);
     - `NotOverResidual`, `OtherIndex` (piece 3).
   - `pub(crate) unsafe fn build(root, rel, restrictions: &[*mut RestrictInfo], index: &IndexOptInfo, desc: &Descriptor) -> Tree`, with `Tree { pred: PlanPred, leaves: Vec<LeafEntry>, exprs: Vec<*mut Expr>, implied: Vec<u16> /*leaf ordinals whose restriction is exactly one ==>*/ }`. Implication is structural, never positional: `plan_custom_path` drops every top-level clause that is exactly one in-tree `==>`, since `order_qual_clauses` reorders the list before it.
     - NNF uses Postgres's `negate_clause`.
@@ -464,8 +464,8 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
       - `LIKE` must be a Const pattern with an escape-free prefix and one trailing `%`;
       - typed jsonb is `(col->>'k')::int8|float8|bool` against a typed sub-column (`json_typed = true`), and `::numeric` gives `NumericJsonCast`;
       - a filter on a jsonb path not discovered yet is residual (`UncoveredColumn`);
-      - a numeric constant whose digits don't fit `Decimal` (i128) is residual (`NumericConstantOutOfRange`). Any other constant is compared exactly across scales by the engine, never rounded to the column's scale. Trailing zeros are folded into a negative scale first, so `1e100` fits.
-      - A numeric Param or stable value is known only at execution. If it doesn't fit there, `to_engine` turns its atom (with a `Not` directly above it) into `True`, as for an impure column. Count and aggregate modes aren't planned with a numeric filter whose value isn't a Const.
+      - a numeric constant is passed to the engine at the column's own scale, since the engine refuses a `Decimal` of another scale (0a's `constant_fits`). The host rescales it to `ColumnKind::Numeric { scale }`. When the rescaling is exact and fits i128 (`10` → `1000` at scale 2), it pushes; Postgres's order is preserved because the value is unchanged. Otherwise (`10.555` at scale 2, or digits beyond i128) the atom is residual (`NumericConstantNotAtScale`): never rounded. NaN and ±Infinity push as the specials.
+      - A numeric Param or stable value is known only at execution. If it can't be rescaled exactly there, `to_engine` turns its atom (with a `Not` directly above it) into `True`, as for an impure column, and Postgres decides. Count and aggregate modes aren't planned with a numeric filter whose value isn't a Const.
     - Anything else is `Residual`, and a `NOT` directly over it is part of it (`Not(Residual)` is stored as `Residual(NotOverResidual)`).
   - `PlanPred::has_residual(&self) -> bool`, `has_json_typed_filter`, and `Tree::has_leaf()`, which counts `in_tree = false` occurrences too. A tree whose only `==>` sits inside a residual still clears the pathlist, chooses an index, and plans the matcher, since the bare `==>` can't run anywhere else.
   - `pub(crate) fn candidate(&self, impure: &BTreeSet<u16>, unknown: &BTreeSet<u16> /*leaf ordinals*/) -> PlanPred`. This is the spec's "each residual subtree replaced by `True`", with no other rewriting:
@@ -509,6 +509,7 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
     - `(meta->>'a')::numeric > 1` doesn't push (`NumericJsonCast`);
     - `meta->>'nope' ==> 'x'` is `Absent`; `admits_every_row` is false, and its candidate with the path still missing is `False`.
   - `impure_candidate`: `NOT ((meta->>'a')::bigint > 1) AND body ==> 'x'` with `a` impure has candidate `Leaf 0`, never `Not(True)`.
+  - `numeric_constants`: on `price numeric(10,2)`, `price > 10` and `price > 10.5` push (rescaled to 1000 and 1050), while `price > 10.555` and `price = 1e40` are residual (`NumericConstantNotAtScale`). [bodies] Each returns exactly the heap's rows.
   - `relabel_and_expression_columns` (Review Focus 1): a `varchar` column matches `==>` and keyword filters, and `lower(body) ==> 'x'` matches an expression index column.
   - `security_quals_residual`:
     - under a policy `USING (price > 0)` on a covered column, the policy's qual is `Residual(SecurityQual)` while the user's `body ==> 'x'` is `Leaf 0`;
@@ -661,7 +662,7 @@ This task only pins behaviour Postgres gives for free, plus a speed guard. It ha
 ### Task 11: The row scan over the tree
 
 **Files:**
-- Modify: `pg/src/scan/exec.rs`
+- Modify: `pg/src/scan/exec.rs`, `pg/src/scan/count.rs` (only adapted to `query_text`'s `Option`: `unwrap_or_default()`, which is result-correct on today's one-leaf count, where a NULL and an empty query both count 0, until Task 14 rewrites it)
 - Modify: `pg/specs/epq.spec`, `pg/expected/epq.out`
 - Test: `pg/src/exec_tests.rs`
 
@@ -959,7 +960,7 @@ Tasks 18 and 19 have no dependency on the engine and can be built at any time. T
 
 **Files:**
 - Create: `bench/gate.py`, `tests/test_gate.py`
-- Modify: `bench/run.py` (`gate` subcommand; `run_workload` returns `latencies_ms` and takes an explicit workload list, so `phrase` and unlisted workloads don't run), `bench/engines/postgres.py`, `docker-compose.yml` (`image: bench-paradedb-bitbm25:${BITBM25_REF}-${PARADEDB_TAG}`), `README.md`
+- Modify: `bench/run.py` (`gate` subcommand; `run_workload` returns `latencies_ms` and takes an explicit workload list, so `phrase` and unlisted workloads don't run), `bench/engines/postgres.py`, `docker-compose.yml` (`image: bench-paradedb-bitbm25:${BITBM25_REF:-local}-${PARADEDB_TAG:-0.26.6-pg18}`, so a plain `docker compose build` still works), `README.md`
 
 **Interfaces:**
 - Produces:
@@ -1030,6 +1031,11 @@ Run this only after every earlier task passes, with every other code-running ses
 
 ## Review log
 
+- Round 4:
+  - **Grok: NOT ALIGNED** (2 blocking), on revision 6. Both fixed:
+    - numeric constants are rescaled exactly to the column's scale, which 0a's stubs require, and are otherwise residual;
+    - Task 11 adapts `count.rs` to `query_text`'s `Option`.
+    Non-blocking taken: the compose image tag keeps its defaults. Noted: 2% sensitivity (spec: a straddle is inconclusive).
 - Round 3, the Claude stand-in: **NOT ALIGNED** (1 blocking), on revision 5. It found Grok's three fixed and R1–R4 justified. Fixed: the EvalPlanQual recheck applies the NULL-query and absent-path rules itself, `query_text` returns an `Option`, and a generic-plan `epq.spec` case covers it. Non-blocking taken:
   - structural implication;
   - a `Mutex` threshold;
