@@ -124,8 +124,7 @@ struct In<'a>(&'a [u8]);
 impl In<'_> {
     fn take<const N: usize>(&mut self) -> [u8; N] {
         let Some((h, rest)) = self.0.split_at_checked(N) else {
-            ereport!(ERROR, PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "bitbm25 manifest is corrupt (too short)");
-            unreachable!()
+            crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "bitbm25 manifest is corrupt (too short)").hint("Run REINDEX INDEX on the index.").raise();
         };
         self.0 = rest;
         h.try_into().unwrap()
@@ -187,7 +186,7 @@ pub(crate) fn chain_pages(rel: &PgRelation, c: &ChainRef, kind: Kind) -> Vec<pg_
     for ordinal in 0..c.pages {
         let s = super::stamp::read_stamp(rel, block);
         if s.kind != kind as u8 || s.chain_id != c.chain_id || s.ordinal != ordinal {
-            ereport!(ERROR, PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "bitbm25 chain being retired has a page of another chain", format!("block {block}"));
+            crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "bitbm25 chain being retired has a page of another chain").detail(format!("block {block}")).hint("Run REINDEX INDEX on the index.").raise();
         }
         out.push(block);
         block = s.next;

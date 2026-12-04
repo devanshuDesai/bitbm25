@@ -7,6 +7,8 @@ use bitbm25::{Analyzer, BuildOptions, Builder, Params};
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
+use crate::diag::{raise_engine, Diag, EngineAt};
+
 /// What an index's options say, as the engine takes them.
 #[derive(Clone, Debug)]
 pub(crate) struct IndexOptions {
@@ -118,29 +120,44 @@ macro_rules! check {
         }
     };
 }
+/// An option value outside its set: the valid values in DETAIL.
+pub(crate) fn invalid_option(name: &str, value: &str, valid: &str) -> ! {
+    Diag::new("option-invalid", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("invalid value for index option \"{name}\": \"{value}\""))
+        .detail(format!("The valid values are {valid}."))
+        .hint(format!("Use one of the valid values: CREATE INDEX ... WITH ({name} = '<value>')."))
+        .raise()
+}
+
+/// A TIN option or value this round doesn't support.
+pub(crate) fn unsupported_option(what: &str) -> ! {
+    Diag::new("option-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("{what} is not supported yet"))
+        .hint("Leave the option out; the docs page lists the supported options and values.")
+        .raise()
+}
+
 check!(check_tokenizer, |v| if !matches!(v, "unicode" | "whitespace") {
-    error!("tokenizer must be 'unicode' or 'whitespace', not '{v}'")
+    invalid_option("tokenizer", v, "'unicode' and 'whitespace'")
 });
 check!(check_folding_case, |v| if !matches!(v, "fold" | "preserve") {
-    error!("case_folding must be 'fold' or 'preserve', not '{v}'")
+    invalid_option("case_folding", v, "'fold' and 'preserve'")
 });
 check!(check_folding_accent, |v| if !matches!(v, "fold" | "preserve") {
-    error!("accent_folding must be 'fold' or 'preserve', not '{v}'")
+    invalid_option("accent_folding", v, "'fold' and 'preserve'")
 });
 check!(check_stemmer, |v| if !v.is_empty() && !STEMMERS.iter().any(|s| s.0 == v) {
-    error!("unknown stemmer \"{v}\": the codes are {}", STEMMERS.map(|s| s.0).join(", "))
+    invalid_option("stemmer", v, &STEMMERS.map(|s| s.0).join(", "))
 });
 check!(check_graphemes, |v| if v != "emoji" {
-    error!("graphemes = '{v}' is not supported yet")
+    unsupported_option(&format!("graphemes = '{v}'"))
 });
 check!(check_long_tokens, |v| if v != "split" {
-    error!("long_tokens = '{v}' is not supported yet")
+    unsupported_option(&format!("long_tokens = '{v}'"))
 });
-check!(refuse_0, |_v| error!("index option score_stop_words is not supported yet"));
-check!(refuse_1, |_v| error!("index option position_gaps is not supported yet"));
-check!(refuse_2, |_v| error!("index option initial_segment_count is not supported yet"));
-check!(refuse_3, |_v| error!("index option target_segment_count is not supported yet"));
-check!(refuse_4, |_v| error!("index option max_merged_segment_size is not supported yet"));
+check!(refuse_0, |_v| unsupported_option("index option score_stop_words"));
+check!(refuse_1, |_v| unsupported_option("index option position_gaps"));
+check!(refuse_2, |_v| unsupported_option("index option initial_segment_count"));
+check!(refuse_3, |_v| unsupported_option("index option target_segment_count"));
+check!(refuse_4, |_v| unsupported_option("index option max_merged_segment_size"));
 const REFUSED_CHECKS: [pg_sys::validate_string_relopt; 5] = [Some(refuse_0), Some(refuse_1), Some(refuse_2), Some(refuse_3), Some(refuse_4)];
 
 /// `amoptions`: parses (and with `validate`, checks) an index's reloptions.
@@ -184,7 +201,7 @@ pub(crate) unsafe fn amoptions(reloptions: pg_sys::Datum, validate: bool) -> *mu
     if validate && !raw.is_null() {
         // SAFETY: build_reloptions returned a palloc'd Raw.
         if let Err(e) = unsafe { decode(raw.cast()) } {
-            error!("{e}")
+            e.raise()
         }
     }
     raw.cast()
@@ -201,11 +218,26 @@ pub(crate) fn from_relation(index: &PgRelation) -> IndexOptions {
     } else {
         unsafe { decode(raw.cast()) }
     };
-    decoded.unwrap_or_else(|e| error!("{e}"))
+    decoded.unwrap_or_else(|e| e.raise())
 }
 
 /// The engine's settings from `raw`, or what is wrong with them.
-unsafe fn decode(raw: *const Raw) -> Result<IndexOptions, String> {
+/// Why an index's options can't be used.
+pub(crate) enum OptionError {
+    Ours(Diag),
+    Engine(std::io::Error),
+}
+
+impl OptionError {
+    pub(crate) fn raise(self) -> ! {
+        match self {
+            OptionError::Ours(d) => d.raise(),
+            OptionError::Engine(e) => raise_engine(e, EngineAt::Other),
+        }
+    }
+}
+
+unsafe fn decode(raw: *const Raw) -> Result<IndexOptions, OptionError> {
     // SAFETY: a Raw built by build_reloptions; string fields are offsets into it.
     let r = unsafe { &*raw };
     let string = |offset: i32| (offset != 0).then(|| unsafe { CStr::from_ptr(raw.cast::<c_char>().add(offset as usize)) }.to_str().unwrap_or(""));
@@ -216,19 +248,23 @@ unsafe fn decode(raw: *const Raw) -> Result<IndexOptions, String> {
     let fold = |offset: i32| string(offset).unwrap_or("fold");
     let mut text = format!("{tokenizer} case={} accents={}", fold(r.case_folding), fold(r.accent_folding));
     if let Some(code) = string(r.stemmer).filter(|s| !s.is_empty()) {
-        let name = STEMMERS.iter().find(|s| s.0 == code).ok_or_else(|| format!("unknown stemmer \"{code}\""))?.1;
+        let Some(&(_, name)) = STEMMERS.iter().find(|s| s.0 == code) else { invalid_option("stemmer", code, &STEMMERS.map(|s| s.0).join(", ")) };
         if fold(r.case_folding) != "fold" {
-            return Err("stemmer needs case_folding = 'fold'".into());
+            return Err(OptionError::Ours(
+                Diag::new("option-invalid", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, "stemmer needs case_folding = 'fold'")
+                    .detail(format!("stemmer = '{code}' was given with case_folding = 'preserve'; stemmers work on folded text."))
+                    .hint("Drop case_folding = 'preserve', or drop the stemmer."),
+            ));
         }
         text += &format!(" stem={name}");
     }
     text += &format!(" maxtoken={}", r.max_token_bytes);
-    let analyzer: Analyzer = text.parse().map_err(|e: std::io::Error| e.to_string())?;
+    let analyzer: Analyzer = text.parse().map_err(OptionError::Engine)?;
     let tuning = string(r.engine_tuning).unwrap_or("").to_string();
     let params = Params { k1: r.k1, b: r.b };
     let mut o = BuildOptions::default();
     (o.params, o.analyzer, o.tuning) = (params, analyzer.clone(), tuning.clone());
-    Builder::new(o).map_err(|e| e.to_string())?; // the engine checks the tuning and params
+    Builder::new(o).map_err(OptionError::Engine)?; // the engine checks the tuning and params
     Ok(IndexOptions {
         analyzer,
         params,

@@ -131,8 +131,10 @@ fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Clai
 }
 
 fn corrupt(index: &PgRelation, detail: String) -> ! {
-    ereport!(ERROR, PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, format!("bitbm25 index {}: the pending list is corrupt", index.name()), detail);
-    unreachable!()
+    crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, format!("bitbm25 index {}: the pending list is corrupt", index.name()))
+        .detail(detail)
+        .hint("Run REINDEX INDEX on the index.")
+        .raise()
 }
 
 /// TIN's row threshold for a flush; the byte threshold is the index's `max_mutable_segment_size`.
@@ -159,7 +161,7 @@ pub(crate) fn maybe_flush(index: &PgRelation, pending: &PendingRef) {
 /// "Flushing"). Entries appended meanwhile stay pending. The caller holds the structure lock.
 pub(crate) fn flush_all(index: &PgRelation, _guard: &StructureGuard) {
     fn raise<T>(e: std::io::Error) -> T {
-        crate::errors::raise(e, crate::errors::Context::Other)
+        crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
     }
     let meta = read_meta(index);
     let p = meta.pending;
@@ -167,7 +169,7 @@ pub(crate) fn flush_all(index: &PgRelation, _guard: &StructureGuard) {
         return;
     }
     let s = scan(index, &p);
-    let mut b = bitbm25::Builder::new(crate::build::built_options(&meta)).unwrap_or_else(raise).interrupt(crate::errors::engine_interrupt);
+    let mut b = bitbm25::Builder::new(crate::build::built_options(&meta)).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt);
     for (id, text) in &s.rows {
         b.add(*id, text).unwrap_or_else(raise);
     }

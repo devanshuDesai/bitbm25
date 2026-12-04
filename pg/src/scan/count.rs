@@ -11,7 +11,7 @@ use bitbm25::{Part, Search, Visibility};
 use pgrx::prelude::*;
 use pgrx::{PgList, PgRelation};
 
-use crate::errors::{raise, Context};
+use crate::diag::{cursor_position, raise_engine, EngineAt};
 use crate::ids::unpack;
 use crate::scan::plan::Private;
 use crate::view::View;
@@ -163,6 +163,7 @@ struct CountState {
     heap: pg_sys::Relation,
     index: pg_sys::Relation,
     query: *mut pg_sys::ExprState,
+    cursor: i32,
     done: bool,
 }
 
@@ -193,6 +194,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, _estate: *
         (*s).index = pg_sys::index_open(Private::from_list((*cs).custom_private).index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
         let exprs = PgList::<pg_sys::Expr>::from_pg((*cs).custom_exprs);
         (*s).query = pg_sys::ExecInitExpr(exprs.get_ptr(0).unwrap(), &mut (*node).ss.ps);
+        (*s).cursor = cursor_position((*node).ss.ps.state, pg_sys::exprLocation(exprs.get_ptr(0).unwrap().cast()));
     }
 }
 
@@ -234,10 +236,11 @@ unsafe fn count(s: *mut CountState) -> u64 {
         pg_sys::PredicateLockRelation((*s).heap, snapshot); // a no-op unless SERIALIZABLE
         let rel = PgRelation::from_pg((*s).index);
         let text = crate::scan::exec::query_text((*s).query, (*ps).ps_ExprContext);
-        let parse = |view: &View| bitbm25::Query::parse_tin(&view.options.analyzer, &text).unwrap_or_else(|e| raise(e, Context::QueryText));
+        let at = || EngineAt::Query { text: &text, cursor: (*s).cursor, relation: Some(((*(*s).heap).rd_id, (*(*s).index).rd_id)) };
+        let parse = |view: &View| bitbm25::Query::parse_tin(&view.options.analyzer, &text).unwrap_or_else(|e| raise_engine(e, at()));
         let run = |parts: Vec<Part>, q: bitbm25::Query, vis: &mut dyn FnMut(&Search) -> std::io::Result<u64>| {
-            let search = Search::new(parts, q).unwrap_or_else(|e| raise(e, Context::QueryText)).interrupt(crate::errors::engine_interrupt);
-            vis(&search).unwrap_or_else(|e| raise(e, Context::Other))
+            let search = Search::new(parts, q).unwrap_or_else(|e| raise_engine(e, at())).interrupt(crate::diag::engine_interrupt);
+            vis(&search).unwrap_or_else(|e| raise_engine(e, EngineAt::Other))
         };
         for attempt in 0..3 {
             let view = crate::view::open_view(&rel);
@@ -256,7 +259,9 @@ unsafe fn count(s: *mut CountState) -> u64 {
                 return n - over;
             }
             if pg_sys::RecoveryInProgress() {
-                ereport!(ERROR, PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE, "replay changed the index while this query counted its rows; retry");
+                crate::diag::Diag::new("replica-page-reused", PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE, "replay changed the index while this query counted its rows; retry")
+                    .hint("Run the statement again.")
+                    .raise();
             }
         }
         let view = crate::view::open_view(&rel);
@@ -283,7 +288,7 @@ fn newly_excluded(old: &View, new: &View) -> Option<Vec<Part>> {
         let mut still: Vec<u64> = segment.live_ids(new.parts[i].exclusion.as_ref()).collect();
         still.sort_unstable();
         // what `old` excluded stays excluded, and so is every row still live: the rest is new
-        let only_new = segment.exclude(old.parts[i].exclusion.as_ref(), |id| still.binary_search(&id).is_ok()).unwrap_or_else(|e| raise(e, Context::Other));
+        let only_new = segment.exclude(old.parts[i].exclusion.as_ref(), |id| still.binary_search(&id).is_ok()).unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
         grown.push(Part::new(segment.clone(), Some(only_new)));
     }
     Some(grown)

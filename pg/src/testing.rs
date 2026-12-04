@@ -213,7 +213,7 @@ mod bitbm25 {
         let rows: Vec<(u64, String)> =
             Spi::connect(|c| c.select(&format!("SELECT ctid, {column} FROM {table} WHERE {column} IS NOT NULL"), None, &[]).unwrap().map(|r| (id(&r), r.get::<String>(2).unwrap().unwrap())).collect());
         let o = crate::options::from_relation(&rel);
-        let q = ::bitbm25::Query::parse_tin(&o.analyzer, query).unwrap_or_else(|e| crate::errors::raise(e, crate::errors::Context::QueryText));
+        let q = ::bitbm25::Query::parse_tin(&o.analyzer, query).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None }));
         let refs: Vec<(u64, &str, bool)> = rows.iter().map(|(i, t)| (*i, t.as_str(), false)).collect();
         let mut want: Vec<u64> = ::bitbm25::oracle::score(&refs, &q, o.params, &o.analyzer).into_iter().map(|w| w.0).collect();
         want.sort_unstable();
@@ -295,6 +295,23 @@ mod bitbm25 {
         crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel)).free.contains(block as u32)
     }
 
+    /// Flips a byte of block `block`'s stamp (its chain id), WAL-logged: the page now reads as
+    /// another chain's.
+    #[pg_extern]
+    fn test_corrupt_stamp(index: pg_sys::Oid, block: i64) {
+        let rel = open(index);
+        let b = crate::page::Buf::read(rel.as_ptr(), block as u32, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+        unsafe {
+            crate::page::critical(|| {
+                let mut s = crate::page::stamp::get(b.page());
+                s.chain_id ^= 0xFF;
+                crate::page::stamp::put(b.page(), s);
+                pg_sys::MarkBufferDirty(b.buf);
+                pg_sys::log_newpage_buffer(b.buf, true);
+            })
+        }
+    }
+
     /// Flips a byte of block `block`'s data, WAL-logged (to test `verify`).
     #[pg_extern]
     fn test_corrupt(index: pg_sys::Oid, block: i64) {
@@ -314,9 +331,9 @@ mod bitbm25 {
     fn test_search(index: pg_sys::Oid, query: &str, k: i32) -> String {
         let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
         let v = crate::view::open_view(&rel);
-        let q = ::bitbm25::Query::parse_tin(&v.options.analyzer, query).unwrap_or_else(|e| crate::errors::raise(e, crate::errors::Context::QueryText));
-        let s = ::bitbm25::Search::new(v.all_parts(), q).unwrap_or_else(|e| crate::errors::raise(e, crate::errors::Context::QueryText));
-        let hits = s.top_k(k as usize).unwrap_or_else(|e| crate::errors::raise(e, crate::errors::Context::Other));
+        let q = ::bitbm25::Query::parse_tin(&v.options.analyzer, query).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None }));
+        let s = ::bitbm25::Search::new(v.all_parts(), q).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None }));
+        let hits = s.top_k(k as usize).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         hits.iter().map(|h| h.0.to_string()).collect::<Vec<_>>().join(",")
     }
 

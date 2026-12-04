@@ -100,10 +100,10 @@ pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Se
         match build(rel, e, &path) {
             Ok(()) => continue, // renamed into place: open it
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue, // the cache was wiped meanwhile
-            Err(err) => error!("could not build bitbm25 cache file {}: {err}", path.display()),
+            Err(err) => crate::diag::raise_io(&format!("build bitbm25 cache file {}", path.display()), err),
         }
     }
-    error!("could not build bitbm25 cache file {}: it kept disappearing", path.display())
+    crate::diag::raise_io(&format!("build bitbm25 cache file {}", path.display()), io::Error::other("it kept disappearing"))
 }
 
 /// Copies the segment's pages into a temporary file, checks it, syncs it, renames it into place.

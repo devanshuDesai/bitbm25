@@ -10,7 +10,9 @@ use crate::am::bitbm25_handler;
 #[pg_operator(stable, parallel_unsafe)]
 #[opname(==>)]
 fn bitbm25_match(_document: &str, _query: &str) -> bool {
-    error!("==> can only be used with a bitbm25 index scan")
+    crate::diag::Diag::new("operator-without-index", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "==> can only be used with a bitbm25 index scan")
+        .hint("Use ==> in a WHERE clause on a column a bitbm25 index covers: CREATE INDEX ON <table> USING bitbm25 (<column>).")
+        .raise()
 }
 
 extension_sql!(

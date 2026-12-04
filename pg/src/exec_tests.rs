@@ -194,7 +194,7 @@ mod tests {
     fn a_harmless_interrupt_does_not_stop_the_engine() {
         // SAFETY: this backend's own flag, as a signal handler would set it.
         unsafe { pg_sys::InterruptPending = 1 };
-        assert!(!crate::errors::engine_interrupt());
+        assert!(!crate::diag::engine_interrupt());
         assert_eq!(unsafe { pg_sys::InterruptPending }, 0, "processed");
     }
 
@@ -203,6 +203,6 @@ mod tests {
     fn a_cancel_stops_the_engine_with_postgres_error() {
         // SAFETY: this backend's own flags, as the SIGINT handler sets them.
         unsafe { (pg_sys::QueryCancelPending, pg_sys::InterruptPending) = (1, 1) };
-        crate::errors::engine_interrupt();
+        crate::diag::engine_interrupt();
     }
 }
