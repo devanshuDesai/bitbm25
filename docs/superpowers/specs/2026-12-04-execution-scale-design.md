@@ -571,11 +571,11 @@ exist for `partition_by`.
    worker (no preload); otherwise VACUUM keeps driving merges.
 8. **Scores cross processes as scan output columns** (`custom_scan_tlist`), and the `==>` and bound
    functions become `PARALLEL SAFE`.
+9. **Prewarm is a function**, scheduled by the user (`pg_cron` or a script), not a worker.
 10. **`LIMIT` below joins is a refill hint, not a threshold**: a foreign key isn't trusted for
     correctness (as Postgres doesn't), so a join that drops rows costs a refill, never a row.
 11. **Hot-path changes each get a switch the gate decides** (`enable_read_stream`,
     `enable_join_limit_hint`, `enable_pending_reuse`); counters run only under `EXPLAIN ANALYZE`.
-9. **Prewarm is a function**, scheduled by the user (`pg_cron` or a script), not a worker.
 
 ## Revision 2: what changed and why
 
