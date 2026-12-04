@@ -46,19 +46,22 @@ mod tests {
         Spi::run("SELECT count(*) FROM t WHERE (body || 'x') ==> 'apple'").unwrap();
     }
 
-    #[pg_test(error = "bitbm25 indexes on more than one column are not supported yet")]
+    /// A count on a two-column index counts the field its ==> names (since Task 14).
+    #[pg_test]
     fn second_field_never_answered_from_the_first() {
-        Spi::run("CREATE TABLE d (title text, body text); SELECT bitbm25.test_allow_any_shape(true); CREATE INDEX ON d USING bitbm25 (title, body); SELECT bitbm25.test_allow_any_shape(false)").unwrap();
-        Spi::run("INSERT INTO d VALUES ('apple', 'pear')").unwrap();
-        Spi::run("SELECT count(*) FROM d WHERE body ==> 'apple'").unwrap();
+        Spi::run("CREATE TABLE d (title text, body text); CREATE INDEX ON d USING bitbm25 (title, body); INSERT INTO d VALUES ('apple', 'pear')").unwrap();
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM d WHERE body ==> 'apple'").unwrap(), Some(0));
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM d WHERE title ==> 'apple'").unwrap(), Some(1));
     }
 
-    /// count(*) is answered by the index only for exactly one top-level ==>; any other shape of
-    /// its one restriction is never read as one (it plans the ordinary Aggregate).
+    /// count(*) over any restriction shape equals the Aggregate's count over the row scan.
     #[pg_test]
     fn count_mode_only_for_a_plain_match() {
-        Spi::run("CREATE TABLE t (body text); INSERT INTO t VALUES ('apple'), ('pear'); CREATE INDEX ON t USING bitbm25 (body)").unwrap();
-        let plan = Spi::get_one::<pgrx::Json>("EXPLAIN (FORMAT JSON) SELECT count(*) FROM t WHERE (body ==> 'apple') IS NOT TRUE").unwrap().unwrap().0.to_string();
-        assert!(!plan.contains("bitbm25 count"), "{plan}");
+        Spi::run("CREATE TABLE t (body text); INSERT INTO t VALUES ('apple'), ('pear'), (NULL); CREATE INDEX ON t USING bitbm25 (body)").unwrap();
+        for w in ["(body ==> 'apple') IS NOT TRUE", "NOT (body ==> 'apple')", "body ==> 'apple' OR body ==> 'pear'"] {
+            let direct = Spi::get_one::<i64>(&format!("SELECT count(*) FROM t WHERE {w}")).unwrap();
+            let fenced = Spi::get_one::<i64>(&format!("SELECT count(*) FROM (SELECT 1 FROM t WHERE {w} OFFSET 0) s")).unwrap();
+            assert_eq!(direct, fenced, "{w}");
+        }
     }
 }

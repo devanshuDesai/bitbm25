@@ -116,3 +116,120 @@ injection_points_detach
                        
 (1 row)
 
+
+starting permutation: s2_delete_ka s1_sum_ka s2_vacuum_ka s3_wake s1_work s1_truth_ka
+test_count_passes|test_heap_fetches
+-----------------+-----------------
+                0|                0
+(1 row)
+
+step s2_delete_ka: DELETE FROM ka WHERE id % 4 = 0;
+step s1_sum_ka: SELECT sum(v), count(*) FROM ka WHERE body ==> 'apple'; <waiting ...>
+step s2_vacuum_ka: VACUUM ka;
+step s3_wake: SELECT injection_points_wakeup('bitbm25-count-before-vm');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s1_sum_ka: <... completed>
+    sum|count
+-------+-----
+1500000| 1500
+(1 row)
+
+step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches;
+full_counts|heap_fetches
+-----------+------------
+          1|           0
+(1 row)
+
+step s1_truth_ka: SELECT sum(v), count(*), min(v), max(v) FROM (SELECT v FROM ka WHERE body ==> 'apple' OFFSET 0) s;
+    sum|count|min| max
+-------+-----+---+----
+1500000| 1500|  1|1999
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: s2_delete_ka s1_min_ka s2_vacuum_ka s3_wake s1_work s1_truth_ka
+test_count_passes|test_heap_fetches
+-----------------+-----------------
+                0|                0
+(1 row)
+
+step s2_delete_ka: DELETE FROM ka WHERE id % 4 = 0;
+step s1_min_ka: SELECT min(v), max(v), count(*) FROM ka WHERE body ==> 'apple'; <waiting ...>
+step s2_vacuum_ka: VACUUM ka;
+step s3_wake: SELECT injection_points_wakeup('bitbm25-count-before-vm');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s1_min_ka: <... completed>
+min| max|count
+---+----+-----
+  1|1999| 1500
+(1 row)
+
+step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches;
+full_counts|heap_fetches
+-----------+------------
+          2|           0
+(1 row)
+
+step s1_truth_ka: SELECT sum(v), count(*), min(v), max(v) FROM (SELECT v FROM ka WHERE body ==> 'apple' OFFSET 0) s;
+    sum|count|min| max
+-------+-----+---+----
+1500000| 1500|  1|1999
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: s2_churn_ka s1_sum_ka s2_vacuum_ka s3_wake s1_work s1_truth_ka
+test_count_passes|test_heap_fetches
+-----------------+-----------------
+                0|                0
+(1 row)
+
+step s2_churn_ka: INSERT INTO ka SELECT g, 'apple ' || g, g FROM generate_series(3001, 3100) g; DELETE FROM ka WHERE id > 3000;
+step s1_sum_ka: SELECT sum(v), count(*) FROM ka WHERE body ==> 'apple'; <waiting ...>
+step s2_vacuum_ka: VACUUM ka;
+step s3_wake: SELECT injection_points_wakeup('bitbm25-count-before-vm');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s1_sum_ka: <... completed>
+    sum|count
+-------+-----
+2001000| 2000
+(1 row)
+
+step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches;
+full_counts|heap_fetches
+-----------+------------
+          2|           0
+(1 row)
+
+step s1_truth_ka: SELECT sum(v), count(*), min(v), max(v) FROM (SELECT v FROM ka WHERE body ==> 'apple' OFFSET 0) s;
+    sum|count|min| max
+-------+-----+---+----
+2001000| 2000|  1|2000
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
