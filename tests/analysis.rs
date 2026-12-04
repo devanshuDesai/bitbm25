@@ -280,3 +280,90 @@ fn text_forms_round_trip_every_option() {
     assert_eq!(refusal(&keys).0, "analyzer-config-invalid");
     assert!(t.elapsed() < std::time::Duration::from_millis(100));
 }
+
+#[test]
+fn simple_runs() {
+    assert_eq!(an("simple").terms("wi-fi l'amour 3.14 Café"), ["wi", "fi", "l", "amour", "3", "14", "cafe"]);
+}
+
+#[test]
+fn literal_whole_value() {
+    let lit = "literal case=preserve accents=preserve maxtoken=2692";
+    assert_eq!(tokens(lit, "New York"), [tok("New York", 0..8, 1)]);
+    assert_eq!(an("literal trim=on").terms("  x  "), ["x"]);
+    assert!(an("literal trim=on").terms("   ").is_empty());
+    // an element that emits nothing adds nothing: the next sits at the ordinary preserve gap
+    let mut placed = Vec::new();
+    field_tokens(&an("literal trim=on"), PositionGaps::Preserve, TextValue::Many(&["a", "   ", "b"]), |t, p| placed.push((t.to_string(), p)));
+    assert_eq!(placed, [("a".to_string(), 0), ("b".to_string(), 100)]);
+}
+
+#[test]
+fn regex_matches() {
+    assert_eq!(an("regex regex=%5Cw%2B").terms("a-bc d"), ["a", "bc", "d"]);
+    // empty matches are skipped and the scan resumes one character later
+    assert_eq!(tokens("regex regex=a%2A", "baab"), [tok("aa", 1..3, 1)]);
+    assert_eq!(an("regex regex=%7Ca").terms("aaa"), Vec::<String>::new());
+    // a pattern that backtracks catastrophically elsewhere runs in linear time here
+    let text = format!("{}!", "a".repeat(10_000));
+    let t = std::time::Instant::now();
+    assert_eq!(an("regex regex=%28a%2B%29%2B%24").terms(&text).len(), 0);
+    assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
+    // ParadeDB's documented kind of pattern compiles under the limits
+    an("regex regex=%5B%5Cw-%5D%7B2%2C10%7D");
+    let long = format!("regex regex={}", "a".repeat(4097));
+    let huge = "regex regex=%28%5Cw%7B100%7D%29%7B100%7D"; // (\w{100}){100}
+    for (bad, key) in [(long.as_str(), "regex"), (huge, "regex"), ("regex regex=%28", "regex"), ("regex", "regex"), ("standard regex=x", "regex")] {
+        let (id, values) = refusal(bad);
+        assert_eq!((id.as_str(), values[0].1.as_str()), ("analyzer-config-invalid", key), "{bad}");
+    }
+}
+
+#[test]
+fn source_code_words() {
+    assert_eq!(an("source_code").terms("PigCaféFactory2"), ["pig", "cafe", "factory", "2"]);
+    assert_eq!(an("source_code").terms("HTTPServer snake_case_x aB"), ["http", "server", "snake", "case", "x", "a", "b"]);
+    assert_eq!(tokens("source_code case=preserve", "getX2y"), [tok("get", 0..3, 1), tok("X", 3..4, 1), tok("2", 4..5, 1), tok("y", 5..6, 1)]);
+}
+
+#[test]
+fn chinese_compatible_chars() {
+    assert_eq!(an("chinese_compatible").terms("中文abc 𠀀x, 東京!"), ["中", "文", "abc", "𠀀", "x", "東", "京"]);
+}
+
+/// Every tokenizer this build has, as a bare text form.
+fn every_tokenizer() -> Vec<&'static str> {
+    vec!["standard", "whitespace", "simple", "literal", "regex regex=%5Cw%2B", "source_code", "chinese_compatible"]
+}
+
+#[test]
+fn every_filter_on_every_tokenizer() {
+    for tok in every_tokenizer() {
+        for keys in ["stem=english", "stop=english", "stoplist=x", "mintoken=2", "alnum_only=on", "trim=on", "long=truncate", "case=preserve", "accents=ascii"] {
+            let form = format!("{tok} case=fold {keys}").replace("case=fold case=preserve", "case=preserve");
+            assert!(form.parse::<Analyzer>().is_ok(), "{form}");
+        }
+        let graphemes = format!("{tok} graphemes=retain");
+        assert_eq!(graphemes.parse::<Analyzer>().is_ok(), tok == "standard", "{graphemes}");
+    }
+}
+
+#[test]
+fn every_tokenizer_survives_degenerate_text() {
+    let big = "x".repeat(1 << 20);
+    let texts = ["", " ", "\u{301}\u{301}", " \u{363}", "\u{200d}", "\u{fe0f}", "\0", "a\0b", big.as_str(), "mixed 東京 العربية ελληνικά 🇯🇵 e\u{301}"];
+    for tok in every_tokenizer() {
+        for extra in ["", " stop=english trim=on mintoken=2", " graphemes=retain long=truncate maxtoken=4"] {
+            let Ok(a) = format!("{tok}{extra}").parse::<Analyzer>() else { continue };
+            for text in texts {
+                let mut first = true;
+                a.for_each_token(text, |t, r, inc| {
+                    assert!(r.start <= r.end && r.end <= text.len() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end), "{tok}{extra}: {r:?}");
+                    assert!(!t.is_empty());
+                    assert!(!first || inc >= 1, "{tok}{extra}: first increment {inc}");
+                    first = false;
+                });
+            }
+        }
+    }
+}

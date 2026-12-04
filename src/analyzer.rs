@@ -92,6 +92,11 @@ impl Analyzer {
         match self.tok {
             Tokenizer::Standard => analysis::unicode::standard(text, self.f.graphemes, |w, span| chain.push(w, span)),
             Tokenizer::Whitespace => analysis::unicode::whitespace(text, |w, span| chain.push(w, span)),
+            Tokenizer::Simple => analysis::words::simple(text, |w, span| chain.push(w, span)),
+            Tokenizer::Literal => analysis::words::literal(text, |w, span| chain.push(w, span)),
+            Tokenizer::Regex(ref p) => analysis::words::regex(text, p, |w, span| chain.push(w, span)),
+            Tokenizer::SourceCode => analysis::words::source_code(text, |w, span| chain.push(w, span)),
+            Tokenizer::ChineseCompatible => analysis::words::chinese_compatible(text, |w, span| chain.push(w, span)),
         }
     }
 

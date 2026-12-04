@@ -8,6 +8,7 @@ pub(crate) mod form;
 pub(crate) mod lang;
 pub(crate) mod long;
 pub(crate) mod unicode;
+pub(crate) mod words;
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -22,6 +23,16 @@ pub(crate) enum Tokenizer {
     Standard,
     /// Runs of non-whitespace.
     Whitespace,
+    /// Runs of alphanumeric characters.
+    Simple,
+    /// The whole value.
+    Literal,
+    /// The matches of a pattern.
+    Regex(words::Pattern),
+    /// Identifier words (`camelCase`, `snake_case`, digits apart).
+    SourceCode,
+    /// CJK characters one by one, other alphanumeric runs whole.
+    ChineseCompatible,
 }
 
 /// What `long` does with a term longer than `max_token` bytes.

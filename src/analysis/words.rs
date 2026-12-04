@@ -1,0 +1,160 @@
+//! Word tokenizers with no dictionary: `simple`, `literal`, `regex`, `source_code` and
+//! `chinese_compatible` (ParadeDB's, written from their documented behaviour).
+
+use std::ops::Range;
+use std::sync::Arc;
+
+/// Maximal runs of alphanumeric characters (`char::is_alphanumeric`).
+pub(crate) fn simple(text: &str, mut emit: impl FnMut(&str, Range<usize>)) {
+    let mut start = None;
+    for (i, c) in text.char_indices() {
+        match (start, c.is_alphanumeric()) {
+            (None, true) => start = Some(i),
+            (Some(s), false) => {
+                emit(&text[s..i], s..i);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        emit(&text[s..], s..text.len());
+    }
+}
+
+/// The whole value as one token (none for an empty value).
+pub(crate) fn literal(text: &str, mut emit: impl FnMut(&str, Range<usize>)) {
+    if !text.is_empty() {
+        emit(text, 0..text.len());
+    }
+}
+
+/// A `regex=` pattern, compiled; equal when its source is.
+#[derive(Clone, Debug)]
+pub(crate) struct Pattern {
+    pub(crate) source: String,
+    pub(crate) re: Arc<regex::Regex>,
+}
+
+impl PartialEq for Pattern {
+    fn eq(&self, o: &Self) -> bool {
+        self.source == o.source
+    }
+}
+
+impl Eq for Pattern {}
+
+/// Longest pattern accepted, in bytes, and the compiled program's limits: the `regex` crate runs
+/// in time linear in the text, and these bound its memory.
+pub(crate) const PATTERN_BYTES: usize = 4096;
+
+impl Pattern {
+    pub(crate) fn new(source: &str) -> Result<Pattern, String> {
+        if source.len() > PATTERN_BYTES {
+            return Err(format!("a pattern longer than {PATTERN_BYTES} bytes"));
+        }
+        let re = regex::RegexBuilder::new(source).size_limit(8 << 20).dfa_size_limit(2 << 20).build().map_err(|e| match e {
+            regex::Error::CompiledTooBig(_) => "a pattern that compiles too big".to_string(),
+            e => format!("not a regular expression: {}", e.to_string().lines().last().unwrap_or("")),
+        })?;
+        Ok(Pattern { source: source.to_string(), re: Arc::new(re) })
+    }
+}
+
+/// Every non-overlapping leftmost-first match of the pattern; an empty match is skipped and the
+/// scan resumes one character later.
+pub(crate) fn regex(text: &str, p: &Pattern, mut emit: impl FnMut(&str, Range<usize>)) {
+    let mut at = 0;
+    while at <= text.len() {
+        let Some(m) = p.re.find_at(text, at) else { break };
+        if m.is_empty() {
+            at = m.start() + text[m.start()..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        emit(m.as_str(), m.range());
+        at = m.end();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Upper,
+    Lower,
+    Digit,
+    Other,
+}
+
+fn class(c: char) -> Class {
+    if c.is_alphabetic() {
+        if c.is_uppercase() { Class::Upper } else { Class::Lower }
+    } else if c.is_numeric() {
+        Class::Digit
+    } else {
+        Class::Other
+    }
+}
+
+/// Identifier words: runs of letters and digits, split where the class (upper case, other
+/// letters, digits) changes, except that one upper case letter followed by lower case starts a
+/// word (`PigCaféFactory2` → `Pig Café Factory 2`, `HTTPServer` → `HTTP Server`).
+pub(crate) fn source_code(text: &str, mut emit: impl FnMut(&str, Range<usize>)) {
+    // the word being built starts at `start`; `last` is its last character and class; `lone`:
+    // the word so far is one upper case letter
+    let mut word: Option<(usize, (usize, char, Class), bool)> = None;
+    for (i, c) in text.char_indices() {
+        let k = class(c);
+        word = match word {
+            None if k == Class::Other => None,
+            None => Some((i, (i, c, k), k == Class::Upper)),
+            Some((s, (j, last, lk), lone)) => {
+                let end = j + last.len_utf8();
+                if k == Class::Other {
+                    emit(&text[s..end], s..end);
+                    None
+                } else if lk == Class::Upper && k == Class::Lower {
+                    if !lone {
+                        emit(&text[s..j], s..j); // the last upper case letter starts the next word
+                        Some((j, (i, c, k), false))
+                    } else {
+                        Some((s, (i, c, k), false))
+                    }
+                } else if lk == k {
+                    Some((s, (i, c, k), false))
+                } else {
+                    emit(&text[s..end], s..end);
+                    Some((i, (i, c, k), k == Class::Upper))
+                }
+            }
+        };
+    }
+    if let Some((s, _, _)) = word {
+        emit(&text[s..], s..text.len());
+    }
+}
+
+/// ParadeDB's CJK ranges for `chinese_compatible`.
+fn cjk(c: char) -> bool {
+    matches!(c, '\u{4500}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{20000}'..='\u{2A6DF}' | '\u{2A700}'..='\u{2CEAF}')
+}
+
+/// Each alphanumeric CJK character alone; other alphanumeric runs whole; the rest dropped.
+pub(crate) fn chinese_compatible(text: &str, mut emit: impl FnMut(&str, Range<usize>)) {
+    let mut start = None;
+    for (i, c) in text.char_indices() {
+        let (alnum, single) = (c.is_alphanumeric(), c.is_alphanumeric() && cjk(c));
+        if let Some(s) = start {
+            if !alnum || single {
+                emit(&text[s..i], s..i);
+                start = None;
+            }
+        }
+        if single {
+            emit(&text[i..i + c.len_utf8()], i..i + c.len_utf8());
+        } else if alnum && start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(s) = start {
+        emit(&text[s..], s..text.len());
+    }
+}

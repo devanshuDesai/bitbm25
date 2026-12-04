@@ -77,6 +77,16 @@ pub(crate) fn parse(config: &str) -> io::Result<Analyzer> {
             let f = Filters { case_fold: false, accents: Accents::Preserve, max_token: None, ..Filters::tin() };
             (Tokenizer::Whitespace, f)
         }
+        "simple" => (Tokenizer::Simple, Filters::tin()),
+        "literal" => (Tokenizer::Literal, Filters::tin()),
+        "source_code" => (Tokenizer::SourceCode, Filters::tin()),
+        "chinese_compatible" => (Tokenizer::ChineseCompatible, Filters::tin()),
+        "regex" => {
+            let v = keys.take("regex").ok_or_else(|| invalid(config, Some("regex"), None, "the regex tokenizer needs regex=<pattern>"))?;
+            let source = pct_decode(v).ok_or_else(|| keys.bad("regex", v, "bad percent-encoding"))?;
+            let p = super::words::Pattern::new(&source).map_err(|why| keys.bad("regex", v, &why))?;
+            (Tokenizer::Regex(p), Filters::tin())
+        }
         _ => return Err(invalid(config, Some("tokenizer"), Some(name), "unknown tokenizer")),
     };
     let fold = |keys: &Keys, key: &str, v: &str| match v {
@@ -170,10 +180,15 @@ fn stoplist(keys: &Keys, v: &str, case_fold: bool) -> io::Result<Vec<String>> {
 
 pub(crate) fn write(a: &Analyzer, out: &mut fmt::Formatter) -> fmt::Result {
     let f = &a.f;
-    out.write_str(match a.tok {
-        Tokenizer::Standard => "standard",
-        Tokenizer::Whitespace => "whitespace",
-    })?;
+    match &a.tok {
+        Tokenizer::Standard => out.write_str("standard")?,
+        Tokenizer::Whitespace => out.write_str("whitespace")?,
+        Tokenizer::Simple => out.write_str("simple")?,
+        Tokenizer::Literal => out.write_str("literal")?,
+        Tokenizer::Regex(p) => write!(out, "regex regex={}", pct_encode(&p.source))?,
+        Tokenizer::SourceCode => out.write_str("source_code")?,
+        Tokenizer::ChineseCompatible => out.write_str("chinese_compatible")?,
+    }
     let accents = match f.accents {
         Accents::Fold => "fold",
         Accents::Preserve => "preserve",
