@@ -210,7 +210,7 @@ fn name_of(oid: pg_sys::Oid) -> String {
 }
 
 /// Keys for score bindings and scans, unique in this backend.
-static NEXT_KEY: AtomicI64 = AtomicI64::new(1);
+pub(crate) static NEXT_KEY: AtomicI64 = AtomicI64::new(1);
 
 fn next_key() -> i64 {
     NEXT_KEY.fetch_add(1, Relaxed)

@@ -40,3 +40,4 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [numrange-unsupported](numrange-unsupported.md) | 22023 | A numrange column, not covered until the Covering piece |
 | [column-type-unsupported](column-type-unsupported.md) | 22023 | A column type the index can't cover |
 | [keyword-citext](keyword-citext.md) | 22023 | A citext column under bitbm25_keyword_ops |
+| [leaf-unbound](leaf-unbound.md) | 0A000 | bitbm25.leaf called outside the quals of the scan the planner wrote it into |
