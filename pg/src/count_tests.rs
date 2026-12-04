@@ -218,6 +218,20 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    /// Groups alone, as Postgres leaves a grouped subquery whose aggregates nothing reads (it
+    /// replaces them by NULLs): still the aggregate scan.
+    #[pg_test]
+    fn group_without_aggregates() {
+        fill_a();
+        let (got, want) = both("cat", "a", "body ==> 'a'", "GROUP BY cat");
+        assert_eq!(got, want);
+        let sql = "SELECT cat FROM (SELECT cat, count(*), sum(i4) FROM a WHERE body ==> 'a' GROUP BY cat) x";
+        let p = plan_of(sql);
+        assert!(p.contains("bitbm25 count") && !p.contains("Aggregate"), "{p}");
+        let (got, want) = both("cat, NULL::int, count(*)", "a", "body ==> 'a'", "GROUP BY cat");
+        assert_eq!(got, want);
+    }
+
     #[pg_test]
     fn residual_or_json_keeps_aggregate() {
         fill_a();
