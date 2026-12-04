@@ -94,7 +94,7 @@ impl Collection {
             }
         }
         let lock = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("LOCK"))?;
-        lock.try_lock().map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "collection is open elsewhere"))?;
+        lock.try_lock().map_err(|_| crate::refused(io::ErrorKind::WouldBlock, "collection-locked", "collection is open elsewhere", None))?;
         let (mut next_id, mut next_file, mut segs) = (0, 0, Vec::new());
         match fs::read_to_string(dir.join("MANIFEST")) {
             Ok(text) => {

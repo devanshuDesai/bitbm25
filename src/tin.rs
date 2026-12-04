@@ -7,7 +7,7 @@
 
 use std::io;
 
-use crate::{bad_input, Analyzer, Query};
+use crate::{Analyzer, Query};
 
 /// Deepest nesting of parentheses and brackets: deeper is refused rather than risk the stack.
 const MAX_DEPTH: usize = 60;
@@ -27,10 +27,12 @@ enum Tok<'a> {
 
 pub(crate) fn parse(analyzer: &Analyzer, text: &str) -> io::Result<Query> {
     let toks = tokens(text)?;
-    let mut p = Parser { toks, pos: 0, analyzer, depth: 0 };
+    // a token is a slice of the text: where it stands
+    let spans = toks.iter().map(|(_, w)| w.as_ptr() as usize - text.as_ptr() as usize..w.as_ptr() as usize - text.as_ptr() as usize + w.len()).collect();
+    let mut p = Parser { toks: toks.into_iter().map(|t| t.0).collect(), spans, end: text.len(), pos: 0, analyzer, depth: 0 };
     let q = if p.toks.is_empty() { None } else { p.or()? };
     if let Some(t) = p.peek() {
-        return Err(bad_input(format!("unexpected {} in query", describe(t))));
+        return Err(p.bad(format!("unexpected {} in query", describe(t))));
     }
     let q = q.unwrap_or(Query::Or(vec![]));
     q.check()?;
@@ -42,8 +44,9 @@ fn unsupported(what: &str, span: Option<std::ops::Range<usize>>) -> io::Error {
     crate::refused(io::ErrorKind::InvalidInput, "tinql-unsupported-construct", format!("{what} not supported yet"), span)
 }
 
-/// Splits `text` into tokens, refusing every TIN construct the engine doesn't answer.
-fn tokens(text: &str) -> io::Result<Vec<Tok<'_>>> {
+/// Splits `text` into tokens, each with its slice of `text`, refusing every TIN construct the
+/// engine doesn't answer.
+fn tokens(text: &str) -> io::Result<Vec<(Tok<'_>, &str)>> {
     if text.contains('"') {
         return Err(unsupported("phrases (\"...\") are", text.find('"').map(|at| at..at + 1)));
     }
@@ -58,7 +61,7 @@ fn tokens(text: &str) -> io::Result<Vec<Tok<'_>>> {
             };
             let end = end.unwrap_or(rest.len());
             let (word, after) = if end == 0 { rest.split_at(rest.chars().next().map_or(1, char::len_utf8)) } else { rest.split_at(end) };
-            toks.push(match word {
+            toks.push((match word {
                 "(" => Tok::Open,
                 ")" => Tok::Close,
                 "[" => {
@@ -74,13 +77,13 @@ fn tokens(text: &str) -> io::Result<Vec<Tok<'_>>> {
                 "OR" => Tok::Or,
                 "NOT" => Tok::Not,
                 w => Tok::Word(w),
-            });
+            }, word));
             rest = after;
         }
     }
     // keyword constructs, refused wherever they stand
     let word = |i: usize| match toks.get(i) {
-        Some(Tok::Word(w)) => Some(*w),
+        Some((Tok::Word(w), _)) => Some(*w),
         _ => None,
     };
     for i in 0..toks.len() {
@@ -128,12 +131,20 @@ fn describe(t: Tok) -> String {
 /// Recursive descent; each rule returns None for a part that analyzed to nothing.
 struct Parser<'a> {
     toks: Vec<Tok<'a>>,
+    spans: Vec<std::ops::Range<usize>>, // each token's bytes in the text
+    end: usize,                         // the text's length: where a missing token would stand
     pos: usize,
     analyzer: &'a Analyzer,
     depth: usize,
 }
 
 impl<'a> Parser<'a> {
+    /// A syntax error at the token at hand (or the text's end), with its span.
+    fn bad(&self, msg: impl Into<String>) -> io::Error {
+        let span = self.spans.get(self.pos).cloned().unwrap_or(self.end..self.end);
+        crate::refused(io::ErrorKind::InvalidInput, "tinql-syntax-error", msg, Some(span))
+    }
+
     fn peek(&self) -> Option<Tok<'a>> {
         self.toks.get(self.pos).copied()
     }
@@ -147,7 +158,7 @@ impl<'a> Parser<'a> {
     fn expect(&mut self, t: Tok, what: &str) -> io::Result<()> {
         match self.eat(t) {
             true => Ok(()),
-            false => Err(bad_input(format!("{what} in query"))),
+            false => Err(self.bad(format!("{what} in query"))),
         }
     }
 
@@ -197,7 +208,7 @@ impl<'a> Parser<'a> {
     /// unary := ["CONTAINS"] atom
     fn unary(&mut self) -> io::Result<Option<Query>> {
         match self.peek() {
-            Some(Tok::Not) => Err(bad_input("NOT is only allowed as AND NOT")),
+            Some(Tok::Not) => Err(self.bad("NOT is only allowed as AND NOT")),
             Some(Tok::Word("CONTAINS")) => {
                 self.pos += 1;
                 self.atom()
@@ -213,7 +224,7 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 self.deeper()?;
                 if self.peek() == Some(Tok::Close) {
-                    return Err(bad_input("empty parentheses in query"));
+                    return Err(self.bad("empty parentheses in query"));
                 }
                 let q = self.or()?;
                 self.expect(Tok::Close, "unbalanced '('")?;
@@ -224,7 +235,7 @@ impl<'a> Parser<'a> {
             Some(Tok::Word("ALL")) if self.toks.get(self.pos + 1) == Some(&Tok::Word("OF")) => {
                 self.pos += 2;
                 if self.peek() != Some(Tok::LBracket) {
-                    return Err(bad_input("ALL OF needs a [list] after it"));
+                    return Err(self.bad("ALL OF needs a [list] after it"));
                 }
                 self.list(Query::And)
             }
@@ -232,8 +243,8 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 self.word(w)
             }
-            Some(t) => Err(bad_input(format!("{} needs something before it", describe(t)))),
-            None => Err(bad_input("query ends where a term should be")),
+            Some(t) => Err(self.bad(format!("{} needs something before it", describe(t)))),
+            None => Err(self.bad("query ends where a term should be")),
         }
     }
 
@@ -254,12 +265,12 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     break;
                 }
-                Some(t) => return Err(bad_input(format!("only words may stand in [ ], not {}", describe(t)))),
-                None => return Err(bad_input("unbalanced '[' in query")),
+                Some(t) => return Err(self.bad(format!("only words may stand in [ ], not {}", describe(t)))),
+                None => return Err(self.bad("unbalanced '[' in query")),
             }
         }
         if words == 0 {
-            return Err(bad_input("empty [ ] in query"));
+            return Err(self.bad("empty [ ] in query"));
         }
         Ok(join(kids, kind))
     }
@@ -270,17 +281,19 @@ impl<'a> Parser<'a> {
         match terms.len() {
             0 => Ok(None),
             1 => Ok(terms.pop().map(Query::Term)),
-            _ => Err(bad_input(format!(
-                "{w:?} is several terms, which TIN searches as a phrase; phrases are not supported yet: use {}",
-                terms.join(" AND ")
-            ))),
+            _ => Err(crate::refused(
+                io::ErrorKind::InvalidInput,
+                "tinql-unsupported-construct",
+                format!("{w:?} is several terms, which TIN searches as a phrase; phrases are not supported yet: use {}", terms.join(" AND ")),
+                self.spans.get(self.pos.saturating_sub(1)).cloned(), // the word just read
+            )),
         }
     }
 
     fn deeper(&mut self) -> io::Result<()> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
-            return Err(bad_input(format!("query nested deeper than {MAX_DEPTH}")));
+            return Err(crate::refused(io::ErrorKind::InvalidInput, "query-too-deep", format!("query nested deeper than {MAX_DEPTH}"), self.spans.get(self.pos.saturating_sub(1)).cloned()));
         }
         Ok(())
     }

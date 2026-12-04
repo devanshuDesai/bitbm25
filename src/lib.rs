@@ -177,7 +177,17 @@ fn publish(file: File, tmp: &Path, path: &Path) -> io::Result<()> {
 }
 
 fn invalid(msg: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+    refused(io::ErrorKind::InvalidData, "index-corrupt", msg, None)
+}
+
+/// Work the host stopped (its interrupt check said so).
+fn interrupted() -> io::Error {
+    refused(io::ErrorKind::Interrupted, "interrupted", "interrupted", None)
+}
+
+/// A construct a later parity piece adds (`Unsupported`).
+fn not_yet(msg: impl Into<String>) -> io::Error {
+    refused(io::ErrorKind::Unsupported, "not-supported-yet", msg, None)
 }
 
 fn bad_input(msg: impl Into<String>) -> io::Error {
@@ -562,7 +572,7 @@ impl Search {
     /// segment's values; every other candidate goes through `vis.visible`.
     pub fn aggregate(&self, aggs: &[Agg], group_by: &[u16], vis: &mut impl Visibility) -> io::Result<AggOutput> {
         if group_by.len() > 1 {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, "grouping by several columns is not supported yet (parity piece 7)"));
+            return Err(not_yet("grouping by several columns is not supported yet (parity piece 7)"));
         }
         let cols = aggs.iter().filter_map(|a| match a {
             Agg::Count(c) => *c,
@@ -571,7 +581,7 @@ impl Search {
         for c in cols.chain(group_by.iter().copied()) {
             let spec = self.columns.get(c as usize).ok_or_else(|| bad_input(format!("column {c} of a schema of {} columns", self.columns.len())))?;
             if spec.multi || matches!(spec.kind, ColumnKind::Range(_)) {
-                return Err(io::Error::new(io::ErrorKind::Unsupported, format!("aggregates over array and range columns are not supported yet (parity piece 7): column {c}")));
+                return Err(not_yet(format!("aggregates over array and range columns are not supported yet (parity piece 7): column {c}")));
             }
         }
         let scales = aggs
@@ -1150,7 +1160,7 @@ fn planned(segs: &[SegView], p: Pred, fields: usize, columns: &[ColumnSpec]) -> 
                 Filter::Prefix { .. } => spec.kind == ColumnKind::Keyword,
                 Filter::IsNull(_) => true,
                 Filter::RangeOp { op, value, .. } => match (&spec.kind, spec.multi) {
-                    (_, true) if *op != RangeOp::Overlaps => return Err(io::Error::new(io::ErrorKind::Unsupported, "@> and <@ on array columns are not supported yet (parity piece 7)")),
+                    (_, true) if *op != RangeOp::Overlaps => return Err(not_yet("@> and <@ on array columns are not supported yet (parity piece 7)")),
                     (_, true) => matches!(value, Value::Multi(_) | Value::Null) && fits(value),
                     (ColumnKind::Range(_), false) => fits(value),
                     _ => false,
@@ -1198,7 +1208,7 @@ impl Latch<'_> {
     /// `Interrupted` if the host's closure says true now.
     fn check(&self) -> io::Result<()> {
         match self.stopped() {
-            true => Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted")),
+            true => Err(interrupted()),
             false => Ok(()),
         }
     }
@@ -1862,7 +1872,7 @@ impl Merge {
         if let Some(budget) = self.memory {
             let need = merge_needs(&views, self.threads);
             if budget < need {
-                return Err(io::Error::new(io::ErrorKind::OutOfMemory, format!("this merge needs {need} bytes of memory, {budget} given")));
+                return Err(refused(io::ErrorKind::OutOfMemory, "merge-memory-budget", format!("this merge needs {need} bytes of memory, {budget} given"), None));
             }
         }
         let stop = self.stop.unwrap_or_else(|| Box::new(|| false));
@@ -2109,7 +2119,7 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path)
         }
     };
     let batches = cuts.len() + 1;
-    let interrupted = || io::Error::new(io::ErrorKind::Interrupted, "interrupted");
+
     if threads == 1 {
         let mut e = seg::Encoded::default();
         for batch in 0..batches {

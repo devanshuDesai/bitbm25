@@ -2910,7 +2910,7 @@ impl Builder {
 
     fn interrupted(&self) -> io::Result<()> {
         match &self.stop {
-            Some(f) if f() => Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted")),
+            Some(f) if f() => Err(crate::interrupted()),
             _ => Ok(()),
         }
     }
@@ -3200,7 +3200,7 @@ impl Builder {
         let (mut rows, mut tfs, mut sorted) = (Vec::new(), Vec::new(), Vec::new());
         for (i, (name, t)) in names.into_iter().enumerate() {
             if i % 1024 == 1023 && stop.as_ref().is_some_and(|f| f()) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+                return Err(crate::interrupted());
             }
             let positions = positions[key_field(&name, multi) as usize];
             let bytes = std::mem::take(&mut postings[t as usize].bytes); // freed after this term

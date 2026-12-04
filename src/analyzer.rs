@@ -246,7 +246,7 @@ impl FromStr for Analyzer {
     type Err = io::Error;
 
     fn from_str(config: &str) -> io::Result<Analyzer> {
-        let bad = || io::Error::new(io::ErrorKind::InvalidInput, format!("bad analyzer config {config:?}"));
+        let bad = || crate::refuse("analyzer-config-invalid", format!("bad analyzer config {config:?}"));
         let mut words = config.split_ascii_whitespace();
         let mut a = match words.next() {
             Some("whitespace") => Analyzer::whitespace(),
@@ -277,7 +277,7 @@ impl FromStr for Analyzer {
             }
         }
         if a.stem.is_some() && !a.case_fold {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad analyzer config {config:?}: stem= needs case=fold")));
+            return Err(crate::refuse("analyzer-config-invalid", format!("bad analyzer config {config:?}: stem= needs case=fold")));
         }
         if let Some(i) = a.stop {
             let list = stop_words::lookup(LANGUAGES[i].2).ok_or_else(bad)?;

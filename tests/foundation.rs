@@ -1252,6 +1252,37 @@ mod errors {
     use super::*;
     use bitbm25::{diagnostic, ColumnKind, ColumnSpec, Diagnostic, Filter, Merge, Query};
 
+    /// Codex r3 #9: TINQL syntax errors point at the token (or the text's end); refusals of later
+    /// pieces' constructs, corrupt bytes and bad analyzer configs carry ids too.
+    #[test]
+    fn syntax_spans_and_ids() {
+        let refusal = |a: &Analyzer, text: &str| match diagnostic(&Query::parse_tin(a, text).unwrap_err()) {
+            Some(Diagnostic::Refused { id, span, .. }) => (*id, span.clone()),
+            _ => panic!("no diagnostic for {text:?}"),
+        };
+        let ws = Analyzer::whitespace();
+        assert_eq!(refusal(&ws, "NOT a"), ("tinql-syntax-error", Some(0..3)));
+        assert_eq!(refusal(&ws, "a )"), ("tinql-syntax-error", Some(2..3)));
+        assert_eq!(refusal(&ws, "(a"), ("tinql-syntax-error", Some(2..2)));
+        assert_eq!(refusal(&Analyzer::default(), "a wi-fi"), ("tinql-unsupported-construct", Some(2..7)));
+        let seg = { let mut b = Builder::new(BuildOptions::default()).unwrap(); b.add(1, "a").unwrap(); b.finish().unwrap() };
+        let e = Search::new(vec![Part::new(seg.clone(), None)], Query::Term("a".into())).unwrap().aggregate(&[Agg::Count(None)], &[0, 1], &mut AllVisible).unwrap_err();
+        assert_eq!((e.kind(), id_of(&e)), (std::io::ErrorKind::Unsupported, "not-supported-yet"));
+        assert_eq!(id_of(&"standard stem=english case=preserve".parse::<Analyzer>().unwrap_err()), "analyzer-config-invalid");
+        let mut bytes = Vec::new();
+        Merge::new(vec![Part::new(seg, None)]).unwrap().write_to(&mut bytes).unwrap();
+        bytes[0] ^= 1; // not a segment
+        let words: Vec<u64> = bytes.chunks(8).map(|c| { let mut w = [0u8; 8]; w[..c.len()].copy_from_slice(c); u64::from_le_bytes(w) }).collect();
+        struct W(Vec<u64>);
+        impl AsRef<[u8]> for W {
+            fn as_ref(&self) -> &[u8] {
+                // SAFETY: plain words
+                unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast::<u8>(), self.0.len() * 8) }
+            }
+        }
+        assert_eq!(id_of(&Segment::from_bytes(Arc::new(W(words))).err().unwrap()), "index-corrupt");
+    }
+
     fn id_of(e: &std::io::Error) -> &'static str {
         match diagnostic(e).unwrap_or_else(|| panic!("no diagnostic on {e}")) {
             Diagnostic::Refused { id, .. } => id,
