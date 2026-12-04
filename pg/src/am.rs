@@ -110,16 +110,12 @@ crate::diag::Diag::new("table-access-method", PgSqlErrorCode::ERRCODE_FEATURE_NO
                 .hint("Index a heap table (the default table access method).")
                 .raise();
         }
-        check_shape(index);
         let index = PgRelation::from_pg(index);
-        // the descriptor first (it refuses what bitbm25 can't cover), then an empty index holding it
+        // the descriptor first (it refuses what bitbm25 can't cover), then an empty index; the
+        // build publishes the descriptor once its pre-pass has decided it
         let desc = crate::descriptor::fresh(&index);
         crate::page::meta::init_meta(&index, &crate::page::meta::fresh());
-        {
-            let guard = crate::page::manifest::structure_lock(&index, true).expect("waited for");
-            crate::descriptor::publish(&index, &guard, &desc);
-        }
-        let (heap_tuples, rows) = crate::build::build(heap, &index, info);
+        let (heap_tuples, rows) = crate::build::build(heap, &index, info, desc);
         let mut result = PgBox::<pg_sys::IndexBuildResult>::alloc0();
         (result.heap_tuples, result.index_tuples) = (heap_tuples, rows as f64);
         result.into_pg()
@@ -177,18 +173,7 @@ unsafe extern "C-unwind" fn aminsert(
             let mut row = crate::row::OwnedRow::from_datums(&desc, values, isnull, &types);
             if !row.new_paths.is_empty() {
                 crate::inject::injection_point(c"bitbm25-discover-before-lock");
-                // the row's new jsonb paths are published before its entry (spec "Descriptor
-                // ancestry"), and the row is converted again under the descriptor published, whose
-                // numbering may hold another session's paths first
-                {
-                    let guard = crate::page::manifest::structure_lock(&index, true).expect("waited for");
-                    let current = crate::descriptor::read_descriptor(&index, &crate::page::meta::read_meta(&index));
-                    let next = current.with_paths(&row.new_paths);
-                    if next.paths.len() != current.paths.len() {
-                        crate::descriptor::publish(&index, &guard, &next);
-                    }
-                }
-                desc = crate::descriptor::read_descriptor(&index, &crate::page::meta::read_meta(&index));
+                desc = crate::descriptor::extend(&index, &row.new_paths);
                 row = crate::row::OwnedRow::from_datums(&desc, values, isnull, &types);
             }
             row.is_indexed(&desc).then(|| crate::pending::append(&index, *tid, &row, desc.id()))

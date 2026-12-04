@@ -143,7 +143,7 @@ fn merge_all(index: &PgRelation) {
             let live: u64 = group.iter().map(|&i| view.entries[i].rows - view.entries[i].excluded).sum();
             let parts = group.iter().map(|&i| view.parts[i].clone()).collect();
             // (a group with no row left is dropped, not merged)
-            let Some((output, claims)) = (if live == 0 { Some((None, Vec::new())) } else { merge(index, parts, budget).map(|(e, c)| (Some(e), c)) }) else {
+            let Some((output, claims)) = (if live == 0 { Some((None, Vec::new())) } else { merge(index, &view.desc, parts, budget).map(|(e, c)| (Some(e), c)) }) else {
                 skipped.insert(inputs);
                 continue;
             };
@@ -160,11 +160,13 @@ fn merge_all(index: &PgRelation) {
 
 /// One group merged into a new chain, written straight into claimed pages; None if the merge
 /// needs more memory than `budget` (the group waits, and its deleted rows with it).
-fn merge(index: &PgRelation, parts: Vec<bitbm25::Part>, budget: usize) -> Option<(SegmentEntry, Vec<crate::page::alloc::Claim>)> {
+/// The merge runs under the index's current descriptor, so it ORs its inputs' impurity and
+/// records the current schema identity.
+fn merge(index: &PgRelation, desc: &crate::descriptor::Descriptor, parts: Vec<bitbm25::Part>, budget: usize) -> Option<(SegmentEntry, Vec<crate::page::alloc::Claim>)> {
     fn raise<T>(e: std::io::Error) -> T {
         crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
     }
-    let merge = bitbm25::Merge::new(parts).unwrap_or_else(raise);
+    let merge = bitbm25::Merge::in_schema(std::sync::Arc::new(desc.engine_schema()), parts).unwrap_or_else(raise);
     if merge.memory_needed() > budget {
         return None;
     }

@@ -225,6 +225,21 @@ unsafe fn parses_as(text: &str, t: pg_sys::Oid) -> Option<pg_sys::Datum> {
     }
 }
 
+/// The jsonb paths of one row's index Datums that `desc` doesn't hold yet (a build's pre-pass:
+/// discovery only, nothing converted).
+pub(crate) unsafe fn new_paths(desc: &Descriptor, values: *const pg_sys::Datum, isnull: *const bool) -> Vec<PathDesc> {
+    let mut out = Vec::new();
+    for &jc in &desc.base.json_columns {
+        let c = jc as usize - 1;
+        // SAFETY: one Datum and null flag per index key column; jsonb at a jsonb column.
+        let Some(pgrx::JsonB(doc)) = (unsafe { (!*isnull.add(c)).then(|| pgrx::JsonB::from_polymorphic_datum(*values.add(c), false, pg_sys::JSONBOID)).flatten() }) else { continue };
+        let mut found = Vec::new();
+        json_paths(&doc, &mut Vec::new(), &mut found);
+        out.extend(found.into_iter().filter(|(path, _)| !desc.paths.iter().any(|p| p.column == jc && &p.path == path)).map(|(path, kind)| PathDesc { column: jc, path, kind }));
+    }
+    out
+}
+
 impl OwnedRow {
     /// Converts one row's index Datums (`values[i]`/`isnull[i]` for index column i+1).
     pub(crate) unsafe fn from_datums(desc: &Descriptor, values: *const pg_sys::Datum, isnull: *const bool, types: &[pg_sys::Oid]) -> OwnedRow {
