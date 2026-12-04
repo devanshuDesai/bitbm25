@@ -22,6 +22,12 @@ pub(crate) const MAX_DEPTH: usize = 64;
 /// about 0.2 seconds.
 const MAX_WILDCARD: usize = 256;
 
+/// Longest fuzzy literal, in characters. Testing a term of m characters costs at most the
+/// literal's length (plus one) times m whatever the distance (rows are banded, and a distance at
+/// least both lengths matches outright), so this bounds a fuzzy term's work per term as
+/// `MAX_WILDCARD` bounds a wildcard's.
+pub(crate) const MAX_FUZZY: usize = 256;
+
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Query {
@@ -365,6 +371,9 @@ impl Query {
                 (start, Kind::Wildcard(middle.into(), end.into()))
             }
             Query::Fuzzy { term, distance, prefix, transpositions } => {
+                if term.chars().count() > MAX_FUZZY {
+                    return Err(crate::refuse("value-out-of-range", format!("a fuzzy term may be {MAX_FUZZY} characters long, not {}", term.chars().count())));
+                }
                 let locked = term.char_indices().nth(*prefix as usize).map_or(term.len(), |(at, _)| at);
                 (&term[..locked], Kind::Fuzzy(Edits::new(term, *distance, *transpositions)))
             }
@@ -1199,7 +1208,7 @@ mod tests {
         sorted.sort_unstable();
         let mut shuffled = sorted.clone();
         shuffled.sort_by_key(|s| s.bytes().fold(7u64, |h, b| (h ^ b as u64).wrapping_mul(0x9E3779B97F4A7C15)));
-        let literals = ["", "a", "ab", "abé", "babab", &"ab".repeat(1400)];
+        let literals = ["", "a", "ab", "abé", "babab", &"ab".repeat(128)];
         for literal in literals {
             let n = literal.chars().count() as u32;
             for max in [0, 1, 2, 3, 254, 255, 2692, 10_000, u32::MAX] {
