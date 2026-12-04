@@ -57,17 +57,26 @@ pub fn snippet(analyzer: &Analyzer, q: &Query, text: &str, max_bytes: usize, bef
     out
 }
 
-/// The words of `text` the analyzer keeps, as byte ranges, and whether `q` highlights each.
+/// The words of `text` the analyzer keeps, as byte ranges ascending without overlapping, and
+/// whether `q` highlights each. Analyzers that stack tokens (n-grams, Jieba's search mode) give
+/// ranges that overlap or nest: those are cut into the pieces between every range's ends, each
+/// lit if a lit token covers it, and lit pieces that touch are merged, so `highlight` and
+/// `snippet` see non-overlapping words and never light a gram the query didn't.
 fn words(analyzer: &Analyzer, q: &Query, text: &str) -> (Vec<Range<usize>>, Vec<bool>) {
     // ponytail: a String per word, so a call holds about 100 bytes per word of the text; ids for the
     // row's distinct terms would hold less, if hosts pass texts of many megabytes.
-    let (mut terms, mut spans) = (Vec::new(), Vec::new());
-    analyzer.for_each_term_at(text, |term, span| {
+    let (mut terms, mut spans, mut at) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut pos, mut stacked) = (-1i64, false);
+    analyzer.for_each_token(text, |term, span, inc| {
+        stacked |= inc == 0;
+        pos += inc.min(1) as i64; // collapsed, as `matches` places a row's terms
         terms.push(term.to_string());
         spans.push(span);
+        at.push(pos as u32);
     });
+    let matched = if stacked { q.matcher().is_ok_and(|m| m.matches(analyzer, text)) } else { q.matches(&terms) };
     let (mut single, mut phrases, mut patterns) = (HashSet::new(), Vec::new(), Vec::new());
-    if q.matches(&terms) {
+    if matched {
         leaves(q, &mut single, &mut phrases, &mut patterns); // `matches` has checked the nesting, so this can't run deep
     }
     // `matches` has built every pattern, so building them again succeeds
@@ -75,14 +84,72 @@ fn words(analyzer: &Analyzer, q: &Query, text: &str) -> (Vec<Range<usize>>, Vec<
     let mut lit: Vec<bool> =
         terms.iter().map(|term| single.contains(term.as_str()) || matchers.iter_mut().any(|m| m.matches(term.as_bytes()))).collect();
     for phrase in phrases {
-        // places can overlap: each word is lit once, from where the last place's words end
-        let mut from = 0;
-        for at in places(&terms, phrase) {
-            lit[from.max(at)..at + phrase.len()].fill(true);
-            from = at + phrase.len();
+        if !stacked {
+            // places can overlap: each word is lit once, from where the last place's words end
+            let mut from = 0;
+            for p in places(&terms, phrase) {
+                lit[from.max(p)..p + phrase.len()].fill(true);
+                from = p + phrase.len();
+            }
+            continue;
+        }
+        // ponytail: with stacked tokens a phrase is checked at every position its first word
+        // holds, the phrase's length times that in the worst case
+        let mut by_pos: std::collections::HashMap<(u32, &str), Vec<usize>> = std::collections::HashMap::new();
+        for (i, t) in terms.iter().enumerate() {
+            by_pos.entry((at[i], t.as_str())).or_default().push(i);
+        }
+        let Some(first) = phrase.first() else { continue };
+        for i in (0..terms.len()).filter(|&i| terms[i] == *first) {
+            let found = (0..phrase.len()).all(|k| by_pos.contains_key(&(at[i] + k as u32, phrase[k].as_str())));
+            if found {
+                for (k, word) in phrase.iter().enumerate() {
+                    by_pos[&(at[i] + k as u32, word.as_str())].iter().for_each(|&j| lit[j] = true);
+                }
+            }
         }
     }
-    (spans, lit)
+    if !stacked {
+        return (spans, lit);
+    }
+    partition(&spans, &lit)
+}
+
+/// Overlapping token ranges cut into ascending, non-overlapping pieces (empty ranges dropped),
+/// each lit if a lit range covers it; touching lit pieces merged.
+fn partition(spans: &[Range<usize>], lit: &[bool]) -> (Vec<Range<usize>>, Vec<bool>) {
+    let mut cuts: Vec<usize> = spans.iter().flat_map(|s| [s.start, s.end]).collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    // how many ranges, and lit ranges, cover each piece: +1 at a start, -1 at an end
+    let mut delta = vec![(0i64, 0i64); cuts.len()];
+    for (s, &l) in spans.iter().zip(lit).filter(|(s, _)| !s.is_empty()) {
+        let (a, b) = (cuts.binary_search(&s.start).unwrap(), cuts.binary_search(&s.end).unwrap());
+        delta[a].0 += 1;
+        delta[b].0 -= 1;
+        if l {
+            delta[a].1 += 1;
+            delta[b].1 -= 1;
+        }
+    }
+    let (mut out, mut on, mut covered, mut lit_cover) = (Vec::<Range<usize>>::new(), Vec::new(), 0, 0);
+    for (w, pair) in cuts.windows(2).enumerate() {
+        covered += delta[w].0;
+        lit_cover += delta[w].1;
+        if covered == 0 {
+            continue;
+        }
+        let piece = pair[0]..pair[1];
+        let l = lit_cover > 0;
+        match (out.last_mut(), on.last()) {
+            (Some(last), Some(true)) if l && last.end == piece.start => last.end = piece.end,
+            _ => {
+                out.push(piece);
+                on.push(l);
+            }
+        }
+    }
+    (out, on)
 }
 
 /// The terms, phrases and patterns of `q` that are not under a NOT.
@@ -284,6 +351,35 @@ mod tests {
         assert_eq!(words(en, "run", "The dog RUNS; dogs were running, he ran."), ["RUNS", "running"]);
         // a stopword between a phrase's words is not in the way, and is not highlighted
         assert_eq!(words(en, "\"dogs running\"", "Run, dog! The dogs were running."), ["dogs", "running"]);
+    }
+
+    #[test]
+    fn highlight_overlapping_ranges() {
+        // queries are parsed with the search analyzer an autocomplete field has: standard
+        let search = Analyzer::default();
+        let hl = |form: &str, q: &str, text: &'static str| {
+            let a: Analyzer = form.parse().unwrap();
+            highlight(&a, &Query::parse(&search, q).unwrap(), text).into_iter().map(|s| &text[s]).collect::<Vec<_>>()
+        };
+        // only the matching gram is lit, not the grams overlapping it
+        assert_eq!(hl("ngram ngram=3,3", "bcd", "abcdef"), ["bcd"]);
+        let edge = "edge_ngram ngram=2,10";
+        assert_eq!(hl(edge, "\"hello world\"", "say hello world"), ["hello", "world"]);
+        assert!(hl(edge, "\"world hello\"", "say hello world").is_empty());
+        assert_eq!(hl(edge, "he*", "hello there"), ["hello"]);
+        assert_eq!(hl(edge, "hel", "hello there"), ["hel"]);
+        // snippets over overlapping ranges never panic nor cut a character
+        for form in ["ngram ngram=1,3", "ngram ngram=2,2", edge] {
+            let a: Analyzer = form.parse().unwrap();
+            for (q, text) in [("bcd", "abcdef"), ("βγ", "αβγδεζ"), ("he*", "hello there"), ("\"hello world\"", "say hello world")] {
+                let q = Query::parse(&search, q).unwrap();
+                for max in 0..=16 {
+                    let got = snippet(&a, &q, text, max, "[", "]");
+                    let bare = got.replace(['[', ']'], "");
+                    assert!(bare.len() <= max && text.contains(&bare), "{form} {max} {text}: {got}");
+                }
+            }
+        }
     }
 
     #[test]

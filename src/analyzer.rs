@@ -97,6 +97,13 @@ impl Analyzer {
             Tokenizer::Regex(ref p) => analysis::words::regex(text, p, |w, span| chain.push(w, span)),
             Tokenizer::SourceCode => analysis::words::source_code(text, |w, span| chain.push(w, span)),
             Tokenizer::ChineseCompatible => analysis::words::chinese_compatible(text, |w, span| chain.push(w, span)),
+            Tokenizer::Ngram { min, max, prefix_only } => {
+                let map = analysis::ngram::SourceMap::fold(text, self.f.case_fold, self.f.accents);
+                analysis::ngram::ngram(&map, min.into(), max.into(), prefix_only, |g, span, first| chain.push_gram(g, span, first))
+            }
+            Tokenizer::EdgeNgram { min, max, chars } => {
+                analysis::ngram::edge_ngram(text, min.into(), max.into(), chars, |w, span, first| chain.push_stacked(w, span, first))
+            }
         }
     }
 
@@ -116,6 +123,12 @@ impl Analyzer {
         let mut f = Filters { stop: Vec::new(), stoplist: Vec::new(), ..self.f.clone() };
         f.gather_stops();
         Analyzer { f, ..self.clone() }
+    }
+
+    /// Whether this emits several tokens at one position (`ngram`, `edge_ngram`, Jieba's search
+    /// mode): synonym runs over such tokens are undefined.
+    pub fn stacks(&self) -> bool {
+        matches!(self.tok, Tokenizer::Ngram { .. } | Tokenizer::EdgeNgram { .. })
     }
 
     /// The longest term in bytes, if `maxtoken` cuts longer ones.

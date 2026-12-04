@@ -333,7 +333,7 @@ fn chinese_compatible_chars() {
 
 /// Every tokenizer this build has, as a bare text form.
 fn every_tokenizer() -> Vec<&'static str> {
-    vec!["standard", "whitespace", "simple", "literal", "regex regex=%5Cw%2B", "source_code", "chinese_compatible"]
+    vec!["standard", "whitespace", "simple", "literal", "regex regex=%5Cw%2B", "source_code", "chinese_compatible", "ngram ngram=1,3", "edge_ngram ngram=2,4"]
 }
 
 #[test]
@@ -341,7 +341,10 @@ fn every_filter_on_every_tokenizer() {
     for tok in every_tokenizer() {
         for keys in ["stem=english", "stop=english", "stoplist=x", "mintoken=2", "alnum_only=on", "trim=on", "long=truncate", "case=preserve", "accents=ascii"] {
             let form = format!("{tok} case=fold {keys}").replace("case=fold case=preserve", "case=preserve");
-            assert!(form.parse::<Analyzer>().is_ok(), "{form}");
+            // n-gram tokenizers refuse the token-dropping filters, and ngram the stemmer
+            let refused = tok.contains("ngram") && ["stop=", "stoplist=", "mintoken=", "alnum_only=", "trim="].iter().any(|k| keys.starts_with(k))
+                || tok.starts_with("ngram") && keys.starts_with("stem=");
+            assert_eq!(form.parse::<Analyzer>().is_err(), refused, "{form}");
         }
         let graphemes = format!("{tok} graphemes=retain");
         assert_eq!(graphemes.parse::<Analyzer>().is_ok(), tok == "standard", "{graphemes}");
@@ -414,11 +417,6 @@ fn pdb_cases() {
                     skipped.push(format!("{name} (feature {})", case[3]));
                     continue;
                 }
-                // ponytail: tokenizers later tasks add; removed once every one exists (Task 7)
-                Some(bitbm25::Diagnostic::Refused { values, .. }) if values.first().is_some_and(|v| v.1 == "tokenizer") => {
-                    skipped.push(format!("{name} (not implemented yet)"));
-                    continue;
-                }
                 _ => panic!("{name}: our form {form:?}: {e}"),
             },
         };
@@ -438,4 +436,56 @@ fn pdb_cases() {
     }
     eprintln!("pdb_cases: {ran} cases ran; skipped for features this build lacks: {skipped:?}");
     assert!(wrong.is_empty(), "{} unexplained differences from ParadeDB, first 40:\n{}", wrong.len(), wrong[..wrong.len().min(40)].join("\n"));
+}
+
+#[test]
+fn ngram_positions() {
+    assert_eq!(tokens("ngram ngram=2,3", "Abc"), [tok("ab", 0..2, 1), tok("abc", 0..3, 0), tok("bc", 1..3, 1)]);
+    for gaps in [PositionGaps::Collapse, PositionGaps::Preserve] {
+        let mut placed = Vec::new();
+        field_tokens(&an("ngram ngram=2,3"), gaps, TextValue::One("Abc"), |t, p| placed.push((t.to_string(), p)));
+        assert_eq!(placed, [("ab".to_string(), 0), ("abc".to_string(), 0), ("bc".to_string(), 1)]);
+    }
+    assert_eq!(an("ngram ngram=2,3 prefix_only=on").terms("Abcd"), ["ab", "abc"]);
+    // İ lowercases to i + U+0307, whose dot folds away: one character, the source's two bytes
+    assert_eq!(tokens("ngram ngram=1,1", "İx"), [tok("i", 0..2, 1), tok("x", 2..3, 1)]);
+    // grams are never cut by the long-token policy
+    assert_eq!(an("ngram ngram=5,5 maxtoken=4").terms("abcde"), ["abcde"]);
+}
+
+#[test]
+fn edge_ngram_prefixes() {
+    let a = "edge_ngram ngram=2,4";
+    assert_eq!(
+        tokens(a, "Hello wörld x"),
+        [tok("he", 0..2, 1), tok("hel", 0..3, 0), tok("hell", 0..4, 0), tok("wo", 6..9, 1), tok("wor", 6..10, 0), tok("worl", 6..11, 0)]
+    );
+    // marks are alphabetic and fold away: emptied prefixes are not emitted and are not drops
+    assert_eq!(tokens(a, "\u{363}\u{364}xy z"), [tok("x", 0..5, 1), tok("xy", 0..6, 0)]);
+    assert_eq!(an("edge_ngram ngram=2,4 token_chars=letter,digit,symbol").terms("c++"), ["c+", "c++"]);
+    assert!(an("edge_ngram ngram=2,4 token_chars=letter,digit,punctuation").terms("c++").is_empty());
+    assert_eq!(an("edge_ngram ngram=2,10 stem=english").terms("running"), ["ru", "run", "runn", "runni", "runnin", "run"]);
+}
+
+#[test]
+fn ngram_refusals() {
+    for bad in [
+        "ngram ngram=2,3 stop=english",
+        "edge_ngram ngram=2,3 stoplist=x",
+        "ngram ngram=2,3 mintoken=2",
+        "edge_ngram ngram=2,3 alnum_only=on",
+        "ngram ngram=2,3 trim=on",
+        "ngram ngram=2,3 stem=english",
+        "ngram ngram=0,3",
+        "ngram ngram=4,3",
+        "ngram ngram=1,256",
+        "ngram",
+        "edge_ngram ngram=2,3 prefix_only=on",
+        "ngram ngram=2,3 token_chars=letter",
+        "edge_ngram ngram=2,3 token_chars=",
+    ] {
+        assert_eq!(refusal(bad).0, "analyzer-config-invalid", "{bad}");
+    }
+    assert!(an("edge_ngram ngram=2,3 stem=english").stacks());
+    assert!(!an("standard").stacks());
 }

@@ -103,6 +103,28 @@ pub(crate) fn parse(config: &str) -> io::Result<Analyzer> {
         "literal" => (Tokenizer::Literal, Filters::tin()),
         "source_code" => (Tokenizer::SourceCode, Filters::tin()),
         "chinese_compatible" => (Tokenizer::ChineseCompatible, Filters::tin()),
+        "ngram" | "edge_ngram" => {
+            let v = keys.take("ngram").ok_or_else(|| invalid(config, Some("ngram"), None, "n-gram tokenizers need ngram=<min>,<max>"))?;
+            let (min, max) = v
+                .split_once(',')
+                .and_then(|(a, b)| Some((a.parse::<u8>().ok()?, b.parse::<u8>().ok()?)))
+                .filter(|&(a, b)| a >= 1 && a <= b)
+                .ok_or_else(|| keys.bad("ngram", v, "expected <min>,<max> with 1 <= min <= max <= 255"))?;
+            if name == "ngram" {
+                let prefix_only = keys.flag("prefix_only")?.unwrap_or(false);
+                (Tokenizer::Ngram { min, max, prefix_only }, Filters::tin())
+            } else {
+                let mut chars = super::ngram::TokenChars::DEFAULT;
+                if let Some(v) = keys.take("token_chars") {
+                    chars.0 = 0;
+                    for class in v.split(',') {
+                        let i = super::ngram::CLASSES.iter().position(|c| *c == class).ok_or_else(|| keys.bad("token_chars", v, "expected letter, digit, whitespace, punctuation or symbol"))?;
+                        chars.0 |= 1 << i;
+                    }
+                }
+                (Tokenizer::EdgeNgram { min, max, chars }, Filters::tin())
+            }
+        }
         "regex" => {
             let v = keys.take("regex").ok_or_else(|| invalid(config, Some("regex"), None, "the regex tokenizer needs regex=<pattern>"))?;
             let source = pct_decode(v).ok_or_else(|| keys.bad("regex", v, "bad percent-encoding"))?;
@@ -179,6 +201,14 @@ pub(crate) fn parse(config: &str) -> io::Result<Analyzer> {
     }
     f.alnum_only = keys.flag("alnum_only")?.unwrap_or(false);
     f.trim = keys.flag("trim")?.unwrap_or(false);
+    if matches!(tok, Tokenizer::Ngram { .. } | Tokenizer::EdgeNgram { .. }) {
+        // these act on words; n-gram tokenizers emit grams (some all spaces), never dropped
+        let dropping = [("stop", !f.stop.is_empty()), ("stoplist", !f.stoplist.is_empty()), ("mintoken", f.min_token > 0), ("alnum_only", f.alnum_only), ("trim", f.trim)];
+        let stem = matches!(tok, Tokenizer::Ngram { .. }) && f.stem.is_some();
+        if let Some((key, _)) = dropping.iter().find(|d| d.1).or(stem.then_some(&("stem", true))) {
+            return Err(invalid(config, Some(key), None, "n-gram tokenizers take no token-dropping filter (and ngram no stemmer)"));
+        }
+    }
     if let Some(&(key, value)) = keys.keys.first() {
         return Err(keys.bad(key, value, "unknown key, or one this tokenizer doesn't take"));
     }
@@ -215,6 +245,19 @@ pub(crate) fn write(a: &Analyzer, out: &mut fmt::Formatter) -> fmt::Result {
         Tokenizer::Regex(p) => write!(out, "regex regex={}", pct_encode(&p.source))?,
         Tokenizer::SourceCode => out.write_str("source_code")?,
         Tokenizer::ChineseCompatible => out.write_str("chinese_compatible")?,
+        Tokenizer::Ngram { min, max, prefix_only } => {
+            write!(out, "ngram ngram={min},{max}")?;
+            if *prefix_only {
+                out.write_str(" prefix_only=on")?;
+            }
+        }
+        Tokenizer::EdgeNgram { min, max, chars } => {
+            write!(out, "edge_ngram ngram={min},{max}")?;
+            if *chars != super::ngram::TokenChars::DEFAULT {
+                let names: Vec<&str> = (0..5).filter(|i| chars.0 & (1 << i) != 0).map(|i| super::ngram::CLASSES[i]).collect();
+                write!(out, " token_chars={}", names.join(","))?;
+            }
+        }
     }
     let accents = match f.accents {
         Accents::Fold => "fold",

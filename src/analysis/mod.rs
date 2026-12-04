@@ -7,6 +7,7 @@ pub(crate) mod fold;
 pub(crate) mod form;
 pub(crate) mod lang;
 pub(crate) mod long;
+pub(crate) mod ngram;
 pub(crate) mod unicode;
 pub(crate) mod words;
 
@@ -33,6 +34,10 @@ pub(crate) enum Tokenizer {
     SourceCode,
     /// CJK characters one by one, other alphanumeric runs whole.
     ChineseCompatible,
+    /// Character n-grams of the whole folded value, stacked by start.
+    Ngram { min: u8, max: u8, prefix_only: bool },
+    /// Prefixes of words, stacked by word.
+    EdgeNgram { min: u8, max: u8, chars: ngram::TokenChars },
 }
 
 /// What `long` does with a term longer than `max_token` bytes.
@@ -122,6 +127,8 @@ pub(crate) struct Chain<'a, F> {
     /// Only case and `Fold` accents, no stemmer, stopwords or drop filters: one folding pass.
     plain: bool,
     inc: u32,
+    /// Whether the current stacked group has emitted a token.
+    group_emitted: bool,
     buf: String,
     tmp: String,
     out: F,
@@ -131,7 +138,7 @@ impl<'a, F: FnMut(&str, Range<usize>, u32)> Chain<'a, F> {
     pub(crate) fn new(f: &'a Filters, out: F) -> Self {
         let plain = f.stem.is_none() && f.stops.is_empty() && !f.trim && f.accents != Accents::Ascii && !f.alnum_only && f.min_token == 0;
         let stemmer = f.stem.and_then(|i| lang::LANGUAGES[i].stem).map(lang::Stem::create);
-        Chain { f, stemmer, plain, inc: 1, buf: String::new(), tmp: String::new(), out }
+        Chain { f, stemmer, plain, inc: 1, group_emitted: false, buf: String::new(), tmp: String::new(), out }
     }
 
     /// Runs `word` (the bytes `span` of the value) through the filters and emits what is left. A
@@ -206,6 +213,30 @@ impl<'a, F: FnMut(&str, Range<usize>, u32)> Chain<'a, F> {
         self.tmp.clear();
         self.tmp.extend(term.nfc());
         self.f.stops.contains(self.tmp.as_str())
+    }
+
+    /// A gram, emitted as it is (`ngram` folds the value before gramming and nothing after): the
+    /// first of its group at the pending increment, the others stacked on it.
+    pub(crate) fn push_gram(&mut self, gram: &str, span: Range<usize>, first: bool) {
+        let inc = if first { std::mem::replace(&mut self.inc, 1) } else { 0 };
+        (self.out)(gram, span, inc);
+        self.group_emitted = true;
+    }
+
+    /// A token stacked with others at one position (an `edge_ngram` prefix): filtered, never cut
+    /// by the long-token policy; the first emitted token of a group takes the pending increment,
+    /// later ones 0. A token the filters empty is not emitted and is not a drop.
+    pub(crate) fn push_stacked(&mut self, word: &str, span: Range<usize>, first: bool) {
+        if first {
+            self.group_emitted = false;
+        }
+        let mut term = std::mem::take(&mut self.buf);
+        if self.filter(word, &mut term) {
+            let inc = if self.group_emitted { 0 } else { std::mem::replace(&mut self.inc, 1) };
+            (self.out)(&term, span, inc);
+            self.group_emitted = true;
+        }
+        self.buf = term;
     }
 
     /// `term` under the long-token policy, at the pending increment.
