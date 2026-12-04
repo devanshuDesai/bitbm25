@@ -175,4 +175,94 @@ mod tests {
         Spi::run("CREATE INDEX t_low ON t USING bitbm25 (lower(body))").unwrap();
         assert!(plan("SELECT * FROM t WHERE lower(body) ==> 'apple'").contains("t_low"));
     }
+
+    // ---- Task 15: selectivity and costs ----
+
+    fn explain_lines(sql: &str) -> Vec<String> {
+        Spi::connect(|c| c.select(&format!("EXPLAIN {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect())
+    }
+
+    /// (rows, total cost) of the first plan line containing `node`.
+    fn node_estimate(sql: &str, node: &str) -> (f64, f64) {
+        let lines = explain_lines(sql);
+        let l = lines.iter().find(|l| l.contains(node)).unwrap_or_else(|| panic!("no {node} in {lines:?}"));
+        let num = |key: &str| -> f64 {
+            let at = l.find(key).unwrap() + key.len();
+            l[at..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect::<String>().parse().unwrap()
+        };
+        let cost = l[l.find("cost=").unwrap() + 5..].split("..").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+        (num("rows="), cost)
+    }
+
+    fn fill_sel() {
+        Spi::run(
+            "CREATE TABLE s (id int, body text, price int4);
+             INSERT INTO s SELECT i, CASE WHEN i % 2 = 0 THEN 'common' ELSE 'other' END || CASE WHEN i % 1000 = 0 THEN ' rare' ELSE '' END, i % 100 FROM generate_series(1, 10000) i;
+             CREATE INDEX s_idx ON s USING bitbm25 (body, price);
+             ANALYZE s",
+        )
+        .unwrap();
+    }
+
+    #[pg_test]
+    fn selectivity_tracks_df() {
+        fill_sel();
+        let (rare, _) = node_estimate("SELECT * FROM s WHERE body ==> 'rare'", "Custom Scan");
+        assert!((5.0..=20.0).contains(&rare), "rare: {rare}");
+        let (common, _) = node_estimate("SELECT * FROM s WHERE body ==> 'common'", "Custom Scan");
+        assert!((2500.0..=10000.0).contains(&common), "common: {common}");
+    }
+
+    #[pg_test]
+    fn join_order_uses_estimate() {
+        fill_sel();
+        Spi::run("CREATE TABLE small AS SELECT i % 10000 AS id FROM generate_series(1, 200000) i; CREATE INDEX ON small (id); ANALYZE small").unwrap();
+        let plan = explain_lines("SELECT * FROM small JOIN s ON small.id = s.id WHERE s.body ==> 'rare'").join("\n");
+        let (nl, scan) = (plan.find("Nested Loop"), plan.find("Custom Scan"));
+        assert!(nl.is_some() && scan.is_some() && plan[scan.unwrap()..].contains("Index"), "the bitbm25 scan outer, the index probe inner: {plan}");
+        let plan = explain_lines("SELECT * FROM small JOIN s ON small.id = s.id WHERE s.body ==> 'common'").join("\n");
+        assert!(plan.contains("Hash Join"), "{plan}");
+    }
+
+    #[pg_test]
+    fn filter_only_path_competes() {
+        fill_sel();
+        Spi::run("CREATE INDEX s_id ON s (id); ANALYZE s").unwrap();
+        let plan = explain_lines("SELECT * FROM s WHERE id = 5").join("\n");
+        assert!(plan.contains("Index Scan using s_id"), "{plan}");
+        let plan = Spi::connect(|c| c.select("EXPLAIN (VERBOSE) SELECT * FROM s WHERE price > 10 ORDER BY price LIMIT 5", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"));
+        assert!(plan.contains("Custom Scan (bitbm25)") && plan.contains("Sort Keys: price") && plan.contains("Limit Hint: 5"), "{plan}");
+    }
+
+    #[pg_test]
+    fn count_cheaper_than_scan_plus_agg() {
+        fill_sel();
+        let (_, count) = node_estimate("SELECT count(*) FROM s WHERE body ==> 'common'", "bitbm25 count");
+        let (_, agg) = node_estimate("SELECT count(*) FROM (SELECT 1 FROM s WHERE body ==> 'common' OFFSET 0) x", "Aggregate");
+        assert!(count < agg, "{count} vs {agg}");
+    }
+
+    #[pg_test]
+    fn param_query_default_sel() {
+        fill_sel();
+        Spi::run("SET plan_cache_mode = force_generic_plan; PREPARE p(text) AS SELECT * FROM s WHERE body ==> $1").unwrap();
+        let (rows, _) = node_estimate("EXECUTE p('rare')", "Custom Scan");
+        assert_eq!(rows, 50.0, "0.005 of 10,000 rows");
+    }
+
+    #[pg_test]
+    fn planning_reads_no_pending() {
+        fill_sel();
+        Spi::run("INSERT INTO s SELECT i, 'pending x', 1 FROM generate_series(1, 1000) i").unwrap();
+        assert!(crate::testing::meta_of("s_idx").pending.rows > 0, "rows are pending");
+        let builds = || Spi::get_one::<i64>("SELECT bitbm25.test_pending_builds()").unwrap().unwrap();
+        let opens = || Spi::get_one::<i64>("SELECT bitbm25.test_part_opens()").unwrap().unwrap();
+        let (b0, o0) = (builds(), opens());
+        explain_lines("SELECT * FROM s WHERE body ==> 'x'");
+        let o1 = opens();
+        explain_lines("SELECT * FROM s WHERE body ==> 'x'");
+        assert_eq!(builds(), b0, "planning built no pending segment");
+        assert_eq!(opens(), o1, "the second planning read no statistics");
+        assert!(o1 > o0, "the first one did");
+    }
 }

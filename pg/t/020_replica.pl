@@ -86,7 +86,9 @@ for my $feedback ('off', 'on') {
 	$standby->reload;
 	$primary->wait_for_replay_catchup($standby);
 	# the standby's first read of a segment copies its chain to a cache file: paused after one page
-	my $session = paused('bitbm25-chain-after-first-page', "\\set VERBOSITY verbose\n$search");
+	# (a generic plan: its ==> has a parameter, so planning reads no segment statistics and the
+	# first read is the execution's, under its snapshot)
+	my $session = paused('bitbm25-chain-after-first-page', "\\set VERBOSITY verbose\nSET plan_cache_mode = force_generic_plan;\nPREPARE s(text) AS SELECT count(*) FROM (SELECT id FROM u WHERE body ==> \$1 OFFSET 0) x;\nEXECUTE s('a1')");
 	my $wanted = $feedback eq 'on' ? 'IS NOT NULL' : 'IS NULL';
 	$primary->poll_query_until('postgres', "SELECT backend_xmin $wanted FROM pg_stat_replication") or die "feedback is not $feedback";
 	reuse_pages();

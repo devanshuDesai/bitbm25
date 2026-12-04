@@ -63,8 +63,20 @@ extension_sql!(
 
 // Everyone may call bitbm25.score (and the planner looks it up as the querying role); verify reads
 // every page of an index, so like amcheck's checks it is the superuser's to grant; cache_bytes too.
+/// `==>`'s restriction selectivity (the operators' RESTRICT): from the index's document
+/// frequencies when the query is known at planning, else `DEFAULT_MATCH_SEL`.
+#[pg_extern(stable, parallel_safe)]
+fn bitbm25_match_sel(root: pgrx::Internal, _op: pg_sys::Oid, args: pgrx::Internal, var_relid: i32) -> f64 {
+    // SAFETY: the planner calls a restriction estimator with its PlannerInfo and the clause's
+    // argument list.
+    unsafe {
+        let (Some(root), Some(args)) = (root.unwrap(), args.unwrap()) else { return crate::scan::cost::DEFAULT_MATCH_SEL };
+        crate::scan::cost::match_sel(root.cast_mut_ptr(), args.cast_mut_ptr(), var_relid)
+    }
+}
+
 extension_sql!(
-    "GRANT USAGE ON SCHEMA bitbm25 TO PUBLIC;\nREVOKE EXECUTE ON FUNCTION bitbm25.verify(oid) FROM PUBLIC;\nREVOKE EXECUTE ON FUNCTION bitbm25.cache_bytes(oid) FROM PUBLIC;",
+    "ALTER OPERATOR ==> (text, text) SET (RESTRICT = bitbm25_match_sel);\nALTER OPERATOR ==> (text[], text) SET (RESTRICT = bitbm25_match_sel);\nGRANT USAGE ON SCHEMA bitbm25 TO PUBLIC;\nREVOKE EXECUTE ON FUNCTION bitbm25.verify(oid) FROM PUBLIC;\nREVOKE EXECUTE ON FUNCTION bitbm25.cache_bytes(oid) FROM PUBLIC;",
     name = "bitbm25_privileges",
     finalize
 );

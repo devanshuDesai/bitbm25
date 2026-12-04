@@ -70,7 +70,11 @@ mod tests {
         assert!(!p.contains("->  Sort") && !p.starts_with("Sort"), "no Sort node: {p}");
         assert!(p.contains("Sort Keys: score DESC, at DESC"), "{p}");
         assert!(p.contains("Limit Hint: 10"), "{p}");
+        // (a full Sort against an Incremental Sort is a cost call piece 5 calibrates: this checks
+        // that the scan supplies the three keys)
+        Spi::run("SET enable_sort = off").unwrap();
         let p = explain("SELECT id FROM d WHERE body ==> 'a' ORDER BY at, price, flag, id LIMIT 5");
+        Spi::run("RESET enable_sort").unwrap();
         assert!(p.contains("Incremental Sort"), "{p}");
         assert!(p.contains("Sort Keys: at, price, flag"), "{p}");
         assert!(!p.contains("Limit Hint"), "{p}");

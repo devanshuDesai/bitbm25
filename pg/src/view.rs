@@ -42,6 +42,7 @@ fn pending_segment(rel: &PgRelation, meta: &crate::page::meta::Meta, key: Key) -
     }
     let desc = crate::descriptor::read_descriptor(rel, meta);
     let Some(mut b) = desc.builder() else { return None };
+    PENDING_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     for (id, _, row) in crate::pending::read_pending(rel, p) {
         row.add_to(&mut b, id).unwrap_or_else(raise);
         pgrx::check_for_interrupts();
@@ -81,7 +82,22 @@ pub(crate) fn reindex_needed() -> ! {
         .raise()
 }
 
+/// Pending segments built from the pending list (for tests).
+pub(crate) static PENDING_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The index's segments alone, and how many (the planner's statistics: the pending rows' segment
+/// is never built for them).
+pub(crate) fn segment_parts(rel: &PgRelation) -> (Vec<Part>, u64) {
+    let v = open(rel, false);
+    let n = v.parts.len() as u64;
+    (v.parts, n)
+}
+
 pub(crate) fn open_view(rel: &PgRelation) -> View {
+    open(rel, true)
+}
+
+fn open(rel: &PgRelation, with_pending: bool) -> View {
     cache::check_stamp_file();
     let meta = read_meta(rel);
     let desc = crate::descriptor::read_descriptor(rel, &meta); // refuses another analysis version
@@ -119,7 +135,7 @@ pub(crate) fn open_view(rel: &PgRelation) -> View {
     EXCLUSIONS.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || (k.3 == meta.incarnation && live.contains(&k.4))));
     PENDING.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || k.3 == meta.incarnation));
     let options = from_relation(rel);
-    let pending = pending_segment(rel, &meta, key(0));
+    let pending = if with_pending { pending_segment(rel, &meta, key(0)) } else { None };
     let keep: Vec<_> = m.segments.iter().map(|e| cache::segment_path(rel, meta.incarnation, e)).collect();
     cache::sweep(rel, meta.incarnation, &keep, false);
     let impure = parts.iter().map(|p| &p.segment).chain(&pending).flat_map(|s| s.info().impure).collect();
