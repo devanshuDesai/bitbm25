@@ -357,7 +357,9 @@ Statistics: a field's `rows` is its non-NULL rows. A segment without field f, wh
 - `fn filter_block(&self, b: u32, f: &Filter) -> Tri` (piece 7's): Task 10's summary shortcuts, else a per-row evaluation through `value::pg_cmp`.
 - `fn positional(&self, b: u32, rows: u64, node: &PosNode) -> u64` (piece 1+2's): today `adjacent`, for `PosNode::Phrase(Vec<usize>)`.
 
-**Candidate blocks:** if every TRUE row of the `Pred` holds a positive scored term (`PredPlan::needs_term`), the scan visits only blocks where some scored term is present, as today. Otherwise it visits every block.
+**Candidate blocks:** the rule is over **all plan terms, whatever their weight** (scored, weight 0, or unscored pattern expansions). If every TRUE row of the `Pred` holds some plan term (`PredPlan::needs_term`; false only when a `True`, a filter, `Query::All` or a leaf that is TRUE through `NOT` alone can make a row TRUE), the scan visits only blocks where some plan term occurs, as today. Otherwise it visits every block. A visited block whose summed bound is 0 is still scored until the threshold is above 0 (Task 11).
+
+**Unscored plan terms:** a plan term may carry weight 0 (`Query::Boost(q, 0.0)`, and wave 2's pattern, range and `MATCHES` expansions, which TIN never scores). Such a term is located for matching, but the scan reads no frequencies for it and adds no bound.
 
 This task wires `count`, `for_each` and `Sink::Blocks` (unscored) for any `Pred`, and records each leaf's `Truth` per returned row when `Cursor::leaves` can differ from `[True]` (several leaves, or a leaf under `OR`/`NOT`/`DisMax`). The per-hit cost is one byte pair per leaf, and only on the general path. Scoring comes in Task 11. `Search::new`/`in_schema` validate: leaf fields and filter columns exist in the schema (`in_schema`'s, else the parts'); a filter's value kind matches its column's kind (`Null` is allowed and is UNKNOWN); `Weighting::Constant` is finite; `Query::check` passes for each leaf. The `count` fast paths (the one-term df shortcut and the `Shape::Any` window popcount) stay for one-leaf searches.
 
