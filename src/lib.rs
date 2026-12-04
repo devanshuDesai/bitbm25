@@ -2001,10 +2001,12 @@ impl Merge {
         Ok(Merge { parts, threads: 1, memory: None, scratch: None, stop: None, schema: None })
     }
 
-    /// The fewest heap bytes the merge needs: about 80 per input row, the output's lexicon, and
-    /// what the largest term's live postings and positions take while it is merged; never the
-    /// parts' total size. That holds with a scratch directory (`scratch`), where postings and
-    /// positions go while the segment is assembled; without one they are held in memory too.
+    /// The fewest heap bytes the merge needs: about 80 per input row, the output's lexicon, what
+    /// the largest term's live postings and positions take while it is merged, and the largest
+    /// column's streaming state (write buffers, block statistics, dictionary maps; never its
+    /// values' bytes); never the parts' total size. That holds with a scratch directory
+    /// (`scratch`), where postings, positions and columns go while the segment is assembled;
+    /// without one they are held in memory too.
     /// Reads the parts' postings to find their largest term.
     /// `new` under the index's current schema, as `Search::in_schema`; the merged segment
     /// records the schema's identity and order field.

@@ -1407,7 +1407,8 @@ pub(crate) fn merge_column_needs(columns: &[Option<&ColumnData>], live: usize) -
     let dict = if columns.iter().flatten().any(|c| c.spec.kind == ColumnKind::Keyword) {
         let entries: usize = columns.iter().flatten().map(|c| c.code.as_ref().and_then(|k| k.dict).map_or(0, |d| d.n)).sum();
         let plain: usize = columns.iter().flatten().filter(|c| c.code.is_none()).map(|c| if c.spec.multi { (0..c.rows).map(|r| c.width(r)).sum() } else { c.rows }).sum();
-        entries * 5 + (entries + plain) * 12 + plain * 12 + 2 * BIG_ENTRY
+        // a rebuilt head entry per input, and the entry before while the dictionary is written
+        entries * 5 + (entries + plain) * 12 + plain * 12 + (columns.len() + 2) * BIG_ENTRY
     } else {
         0
     };

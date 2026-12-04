@@ -748,12 +748,15 @@ mod encoded {
                 }
             }
             out.push(Filter::In { col: c, values: cs[1..3].to_vec() });
+            for op in ops {
+                out.push(Filter::Cmp { col: c, op, value: Value::Null });
+            }
             out.push(Filter::In { col: c, values: vec![cs[2].clone(), Value::Null] });
             if c >= 6 {
                 out.push(Filter::ArrayOp { col: c, op: ArrayOp::Contains, values: Some(cs[1..3].to_vec()) });
             }
             if c == 5 || c == 7 {
-                for p in [&b""[..], b"a", b"r", b"\xff", b"zz"] {
+                for p in [&b""[..], b"a", b"a\xff", b"r", b"\xff", b"\xff\xff\xff", b"zz"] {
                     out.push(Filter::Prefix { col: c, prefix: p.to_vec() });
                 }
             }
