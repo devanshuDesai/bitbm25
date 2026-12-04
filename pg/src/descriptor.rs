@@ -639,6 +639,27 @@ pub(crate) fn publish(index: &PgRelation, _guard: &crate::page::manifest::Struct
     crate::inject::injection_point(c"bitbm25-schema-after-swap");
 }
 
+/// FNV-1a 64, as the fingerprint uses, streamed.
+pub(crate) struct Fnv(u64);
+
+impl Default for Fnv {
+    fn default() -> Fnv {
+        Fnv(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Fnv {
+    pub(crate) fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    pub(crate) fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 /// Descriptors published (for tests).
 pub(crate) static PUBLISHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

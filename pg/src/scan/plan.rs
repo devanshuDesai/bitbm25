@@ -28,6 +28,7 @@ pub(crate) fn register() {
 
 pub(crate) static ENABLE_MATCHER_SCAN: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(true);
 pub(crate) static PLANNER_WARNINGS: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
+pub(crate) static DEBUG_TIMING: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
 
 /// Registers the planner's settings, in `_PG_init`.
 pub(crate) fn register_gucs() {
@@ -36,6 +37,14 @@ pub(crate) fn register_gucs() {
         c"Lets a query whose bitbm25 index can't narrow it run as a matcher scan (a heap scan that tests each row).",
         c"Off: such queries raise an error instead.",
         &ENABLE_MATCHER_SCAN,
+        pgrx::GucContext::Userset,
+        pgrx::GucFlags::default(),
+    );
+    pgrx::GucRegistry::define_bool_guc(
+        c"bitbm25.debug_timing",
+        c"Emits a NOTICE with each bitbm25 scan's start stages, in microseconds (for profiling).",
+        c"",
+        &DEBUG_TIMING,
         pgrx::GucContext::Userset,
         pgrx::GucFlags::default(),
     );
@@ -346,17 +355,31 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             unsupported("==> in INSERT ... ON CONFLICT");
         }
         let lefts: Vec<*mut pg_sys::Node> = leaves.iter().map(|&o| PgList::<pg_sys::Node>::from_pg((*o).args).get_ptr(0).unwrap()).collect();
+        let t0 = DEBUG_TIMING.get().then(std::time::Instant::now);
+        let mut marks: Vec<(&str, u128)> = Vec::new();
+        let mut mark = |n: &'static str| {
+            if let Some(t) = t0 {
+                marks.push((n, t.elapsed().as_micros()));
+            }
+        };
         let index = choose_index(root, rel, rte, op, &lefts);
+        mark("choose");
         check_built_with((*index).indexoid);
+        mark("check");
         let r = PgRelation::with_lock((*index).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
         let desc = crate::descriptor::read_descriptor(&r, &crate::page::meta::read_meta(&r));
+        mark("desc");
         let built = crate::scan::pred::build(root, rel, index, &desc, op);
+        mark("build");
+        #[cfg(any(test, feature = "pg_test"))]
         LAST_TREE.with(|t| *t.borrow_mut() = Some(built.tree.clone()));
         let scores = bind_scores(root, rel);
+        mark("bind");
 
         (*rel).pathlist = std::ptr::null_mut();
         (*rel).partial_pathlist = std::ptr::null_mut();
         let est = crate::scan::cost::estimate(root, rel, index, tree_restrictions(rel, &built.tree));
+        mark("estimate");
         let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, scores, scan_key: next_key(), tree: built.tree.clone() };
         for (text, rule) in residual_reasons(&built.tree) {
             warn(format!("{text} is not pushed down: {}", rule.message()));
@@ -381,6 +404,10 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
                 warn("the LIMIT can't stop the scan early here (a join, a lock, DISTINCT or a partial order sits between them)".into());
             }
             add_path(rel, Private { keys, key_names: names, k, ..base }, &built, pathkeys, est.matches, crate::scan::cost::row_scan(&est, true));
+        }
+        mark("paths");
+        if t0.is_some() {
+            pgrx::notice!("bitbm25 planning (us): {}", marks.iter().map(|(n, t)| format!("{n} {t}")).collect::<Vec<_>>().join(", "));
         }
     }
 }
@@ -668,8 +695,45 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
 fn check_built_with(index: pg_sys::Oid) {
     // SAFETY: the planner holds a lock on the indexes it considers.
     let rel = unsafe { PgRelation::with_lock(index, pg_sys::NoLock as pg_sys::LOCKMODE) };
-    let stored = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
+    let meta = crate::page::meta::read_meta(&rel);
+    // per backend, the catalog's definition is checked once for each content of the index's options
+    // (index and per-column) and descriptor: a change to either is a new key, so ALTER INDEX is
+    // always checked; planning a query again pays a hash, not a descriptor built from the catalog
+    // SAFETY: the open index's relcache entry and its per-column options.
+    let key = unsafe {
+        let r = rel.as_ptr();
+        let mut h = crate::descriptor::Fnv::default();
+        let mut bytes = |v: *const pg_sys::varlena| {
+            if !v.is_null() {
+                h.write(std::slice::from_raw_parts(v.cast::<u8>(), pg_sys::varsize_any(v.cast_mut().cast())));
+            }
+            h.write(&[0xff]);
+        };
+        bytes((*r).rd_options.cast());
+        let cols = pg_sys::RelationGetIndexAttOptions(r, false);
+        for i in 0..(*(*r).rd_index).indnatts as usize {
+            bytes((*cols.add(i)).cast());
+        }
+        let l = (*r).rd_locator;
+        (l.relNumber.to_u32(), meta.incarnation, meta.schema.chain_id, h.finish())
+    };
+    thread_local! {
+        static CHECKED: std::cell::RefCell<std::collections::HashSet<(u32, u64, u64, u64)>> = std::cell::RefCell::new(Default::default());
+    }
+    if CHECKED.with(|c| c.borrow().contains(&key)) {
+        return;
+    }
+    let stored = crate::descriptor::read_descriptor(&rel, &meta);
     let now = crate::descriptor::BaseDescriptor::from_catalog(&rel);
+    if now.fingerprint() == stored.base.fingerprint() {
+        CHECKED.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.len() > 4096 {
+                c.clear();
+            }
+            c.insert(key);
+        });
+    }
     if now.fingerprint() != stored.base.fingerprint() {
         crate::diag::Diag::new("reindex-required", PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "run REINDEX after changing k1, b or analysis options")
             .detail(crate::descriptor::difference(&stored.base, &now))
