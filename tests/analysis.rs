@@ -367,3 +367,75 @@ fn every_tokenizer_survives_degenerate_text() {
         }
     }
 }
+
+/// The spec's list of deliberate differences from ParadeDB ("ParadeDB fixtures").
+const PDB_DIFFERENCES: &[&str] = &[
+    "literal-over-2692",
+    "combining-mark-trim",
+    "stopword-place",
+    "length-after-normalization",
+    "default-accent-folding",
+    "max-token-cap",
+    "ngram-positions",
+    "ngram-folding",
+    "jieba-positions",
+    "empty-regex-match",
+    "refused-ngram-filter",
+    "stemmer-version",
+    "unicode-whitespace",
+    "remove-long-below-4",
+    // Builder rulings beyond the spec's list (reported with the piece):
+    // ParadeDB emits empty tokens (an empty literal value; a Czech stem of `i`); we never emit an
+    // empty term, which no query could name.
+    "empty-token",
+    // Which graphemes are emoji follows Lead's fixtures (spec, "TIN's options"), and Lead's emoji
+    // data is older than ParadeDB's (`⭐\u{fe0f}`).
+    "emoji-set",
+];
+
+#[test]
+fn pdb_cases() {
+    let dir = format!("{}/fixtures/pdb-analysis", env!("CARGO_MANIFEST_DIR"));
+    let tsv = |name: &str| -> Vec<Vec<String>> {
+        std::fs::read_to_string(format!("{dir}/{name}")).unwrap().lines().skip(1).map(|l| l.split('\t').map(String::from).collect()).collect()
+    };
+    let mut listed: HashMap<(String, usize), String> = HashMap::new();
+    for row in tsv("differences.tsv") {
+        assert!(PDB_DIFFERENCES.contains(&row[2].as_str()), "differences.tsv: {:?} is not one of the spec's differences", row[2]);
+        listed.insert((row[0].clone(), row[1].parse().unwrap()), row[2].clone());
+    }
+    let (mut wrong, mut ran, mut skipped) = (Vec::new(), 0, Vec::new());
+    for case in tsv("cases.tsv") {
+        let (name, form) = (&case[0], &case[2]);
+        let a: Analyzer = match form.parse() {
+            Ok(a) => a,
+            Err(e) => match bitbm25::diagnostic(&e) {
+                Some(bitbm25::Diagnostic::Refused { id: "analyzer-not-built", .. }) => {
+                    skipped.push(format!("{name} (feature {})", case[3]));
+                    continue;
+                }
+                // ponytail: tokenizers later tasks add; removed once every one exists (Task 7)
+                Some(bitbm25::Diagnostic::Refused { values, .. }) if values.first().is_some_and(|v| v.1 == "tokenizer") => {
+                    skipped.push(format!("{name} (not implemented yet)"));
+                    continue;
+                }
+                _ => panic!("{name}: our form {form:?}: {e}"),
+            },
+        };
+        ran += 1;
+        for (n, o) in fixture_lines(&format!("pdb-analysis/{name}.jsonl")).iter().enumerate() {
+            let line = n + 1;
+            let text = o["text"].as_str().unwrap();
+            let theirs: Vec<&str> = o["tokens"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect();
+            let ours = a.terms(text);
+            let differs = ours != theirs;
+            match (differs, listed.get(&(name.clone(), line))) {
+                (true, None) => wrong.push(format!("{name}:{line} {text:?}\n  ours   {ours:?}\n  theirs {theirs:?}")),
+                (false, Some(d)) => wrong.push(format!("{name}:{line}: listed as {d} but no longer differs")),
+                _ => {}
+            }
+        }
+    }
+    eprintln!("pdb_cases: {ran} cases ran; skipped for features this build lacks: {skipped:?}");
+    assert!(wrong.is_empty(), "{} unexplained differences from ParadeDB, first 40:\n{}", wrong.len(), wrong[..wrong.len().min(40)].join("\n"));
+}

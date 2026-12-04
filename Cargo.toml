@@ -49,3 +49,7 @@ opt-level = 2 # the brute-force reference is slow unoptimised
 [[example]]
 name = "lab"
 required-features = ["lab"]
+
+[lints.rust]
+# the analysis features (icu, jieba, chinese-convert, lindera-*) are named before they exist
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("icu", "jieba", "chinese-convert", "lindera-zh", "lindera-ja", "lindera-ko"))'] }

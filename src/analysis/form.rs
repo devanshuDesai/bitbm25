@@ -29,6 +29,25 @@ pub(crate) fn invalid(config: &str, key: Option<&str>, value: Option<&str>, why:
     io::Error::new(io::ErrorKind::InvalidInput, Diagnostic::Refused { id: "analyzer-config-invalid", construct, span: None, values })
 }
 
+/// The cargo feature that builds tokenizer `name`, if it is one this build lacks.
+fn feature_of(name: &str) -> Option<&'static str> {
+    match name {
+        "icu" if !cfg!(feature = "icu") => Some("icu"),
+        "jieba" if !cfg!(feature = "jieba") => Some("jieba"),
+        "lindera_zh" if !cfg!(feature = "lindera-zh") => Some("lindera-zh"),
+        "lindera_ja" if !cfg!(feature = "lindera-ja") => Some("lindera-ja"),
+        "lindera_ko" if !cfg!(feature = "lindera-ko") => Some("lindera-ko"),
+        _ => None,
+    }
+}
+
+/// A tokenizer (or `convert=`) this build lacks: `analyzer-not-built`, naming the feature.
+pub(crate) fn not_built(tokenizer: &str, feature: &'static str) -> io::Error {
+    let construct = format!("the {tokenizer} tokenizer is not in this build: build with the cargo feature {feature}, or use a package that has it");
+    let values = vec![("tokenizer", tokenizer.to_string()), ("feature", feature.to_string())];
+    io::Error::new(io::ErrorKind::InvalidInput, Diagnostic::Refused { id: "analyzer-not-built", construct, span: None, values })
+}
+
 /// The keys of a text form, each taken once; what is left at the end is refused.
 struct Keys<'c> {
     config: &'c str,
@@ -70,6 +89,9 @@ pub(crate) fn parse(config: &str) -> io::Result<Analyzer> {
         }
         keys.keys.push((key, value));
     }
+    if !cfg!(feature = "chinese-convert") && keys.keys.iter().any(|k| k.0 == "convert") {
+        return Err(not_built("chinese_convert", "chinese-convert"));
+    }
     let (tok, mut f) = match name {
         "standard" => (Tokenizer::Standard, Filters::tin()),
         "whitespace" => {
@@ -87,7 +109,12 @@ pub(crate) fn parse(config: &str) -> io::Result<Analyzer> {
             let p = super::words::Pattern::new(&source).map_err(|why| keys.bad("regex", v, &why))?;
             (Tokenizer::Regex(p), Filters::tin())
         }
-        _ => return Err(invalid(config, Some("tokenizer"), Some(name), "unknown tokenizer")),
+        _ => {
+            if let Some(feature) = feature_of(name) {
+                return Err(not_built(name, feature));
+            }
+            return Err(invalid(config, Some("tokenizer"), Some(name), "unknown tokenizer"));
+        }
     };
     let fold = |keys: &Keys, key: &str, v: &str| match v {
         "fold" => Ok(true),
