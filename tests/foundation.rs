@@ -124,3 +124,72 @@ mod stubs {
         }
     }
 }
+
+mod oracle_ref {
+    use super::*;
+    use bitbm25::{oracle::Row, ColumnKind, ColumnSpec, Filter, Query, Sum};
+
+    fn schema() -> Schema {
+        let f = || FieldSpec::new(Analyzer::whitespace());
+        Schema::new(SchemaId::default(), vec![f(), f()], vec![ColumnSpec::new(ColumnKind::Numeric { scale: 5 }, false)])
+    }
+
+    fn row(id: u64, title: Option<&str>, body: Option<&str>, n: Option<i128>) -> Row {
+        let text = |t: Option<&str>| t.map(|t| vec![t.to_string()]);
+        let n = n.map_or(Value::Null, |d| Value::Numeric(Decimal::Finite { digits: d, scale: 5 }));
+        Row { id, texts: vec![text(title), text(body)], values: vec![n], excluded: false }
+    }
+
+    fn leaf(field: u16, t: &str) -> Pred {
+        Pred::Leaf { field, query: Query::Term(t.into()), weight: Weighting::Bm25 }
+    }
+
+    fn near(got: &[(u64, f64)], want: &[(u64, f64)]) {
+        assert_eq!(got.len(), want.len(), "{got:?} vs {want:?}");
+        for (g, w) in got.iter().zip(want) {
+            assert_eq!(g.0, w.0, "{got:?} vs {want:?}");
+            assert!((g.1 - w.1).abs() < 1e-12, "{got:?} vs {want:?}");
+        }
+    }
+
+    #[test]
+    fn hand_computed() {
+        let s = schema();
+        let rows = [row(1, Some("a b"), Some("c"), Some(1)), row(2, Some("a"), None, Some(2)), row(3, None, Some("c c d"), None)];
+        // title: N 2, avglen 1.5, df(a) 2; body: N 2, avglen 2, df(c) 2; idf of both ln 1.2
+        let idf = 1.2f64.ln();
+        let a1 = idf * 2.2 / (1.0 + 1.2 * (0.25 + 0.75 * 2.0 / 1.5));
+        let a2 = idf * 2.2 / (1.0 + 1.2 * (0.25 + 0.75 * 1.0 / 1.5));
+        let c1 = idf * 2.2 / (1.0 + 1.2 * (0.25 + 0.75 * 1.0 / 2.0));
+        let c3 = idf * 2.0 * 2.2 / (2.0 + 1.2 * (0.25 + 0.75 * 3.0 / 2.0));
+        let or = Pred::Or(vec![leaf(0, "a"), leaf(1, "c")]);
+        let mut want = vec![(1, a1 + c1), (2, a2), (3, c3)];
+        want.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
+        near(&oracle::search(&rows, &s, &or, &[]), &want);
+        // NOT over a NULL body is UNKNOWN, so row 2 drops; row 1 (no d) passes and scores nothing
+        near(&oracle::search(&rows, &s, &Pred::Not(Box::new(leaf(1, "d"))), &[SortKey::Score]), &[(1, 0.0)]);
+        // dis-max: the better of the two leaves
+        let dm = Pred::DisMax(vec![leaf(0, "a"), leaf(1, "c")]);
+        let mut want = vec![(3, c3), (1, c1.max(a1)), (2, a2)];
+        want.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
+        near(&oracle::search(&rows, &s, &dm, &[]), &want);
+        let c = Pred::Leaf { field: 0, query: Query::Term("a".into()), weight: Weighting::Constant(2.5) };
+        near(&oracle::search(&rows, &s, &c, &[]), &[(1, 2.5), (2, 2.5)]);
+
+        let all = oracle::aggregate(&rows, &s, &Pred::True, &[Agg::Sum(0), Agg::Count(None)], &[]);
+        assert_eq!(all.groups.len(), 1);
+        let g = &all.groups[0];
+        assert_eq!((g.rows, g.states[0].count, g.states[1].count), (3, 2, 3));
+        let Some(Sum::Exact(sum)) = &g.states[0].sum else { panic!("{:?}", g.states[0]) };
+        assert_eq!((sum.negative, &sum.magnitude[..], sum.scale), (false, &[3u8][..], 5));
+        // no rows: one group without a key, none with one
+        let none = leaf(1, "zzz");
+        let g = oracle::aggregate(&rows, &s, &none, &[Agg::Sum(0)], &[]);
+        assert_eq!(g.groups.len(), 1);
+        assert_eq!((g.groups[0].rows, g.groups[0].states[0].count, g.groups[0].states[0].sum.clone()), (0, 0, None));
+        assert!(oracle::aggregate(&rows, &s, &none, &[Agg::Sum(0)], &[0]).groups.is_empty());
+        // IS NULL is never UNKNOWN
+        let isnull = Pred::Filter(Filter::IsNull(0));
+        near(&oracle::search(&rows, &s, &isnull, &[]), &[(3, 0.0)]);
+    }
+}
