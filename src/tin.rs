@@ -433,7 +433,7 @@ impl Lexer<'_> {
                     if !words.is_empty() {
                         parts.push(PPart::Words(std::mem::take(words)));
                     }
-                    parts.push(PPart::Gap(w.len() as u32));
+                    parts.push(PPart::Gap(u32::try_from(w.len()).unwrap_or(u32::MAX)));
                 } else {
                     words.push((w, from..at));
                 }
@@ -1029,8 +1029,16 @@ impl Lower<'_> {
             Ast::Within(n, x) => self.span(x, false)?.map(|s| Span::MaxWidth(*n, b(s))),
             Ast::In(f, x) => self.span(x, false)?.map(|s| Span::Window(*f, b(s))),
             Ast::Rel { op, not, l, r } => {
-                let Some(l) = self.span(l, true)? else { return Ok(None) };
-                let Some(r) = self.span(r, false)? else { return Ok(Some(l)) };
+                let (l, r) = (self.span(l, true)?, self.span(r, false)?);
+                // a side that dropped out (stopwords alone): a positive relation holds both sides
+                // like an AND, so the other side stands; a negated one with no left side has
+                // nothing to exclude from, as `AND NOT` with nothing positive
+                let (l, r) = match (l, r) {
+                    (None, r) if *not => return Ok(r.map(|_| Span::Empty)),
+                    (None, r) => return Ok(r),
+                    (Some(l), None) => return Ok(Some(l)),
+                    (Some(l), Some(r)) => (l, r),
+                };
                 let (l, r) = (b(l), b(r));
                 Some(match (op, not) {
                     (Rel::Encloses, false) => Span::Containing(l, r),
@@ -1111,8 +1119,8 @@ impl Lower<'_> {
             let k = tokens.iter().position(|t| t.1.start < o && o < t.1.end).or_else(|| tokens.iter().position(|t| t.1.end == o)).or_else(|| tokens.iter().position(|t| t.1.start == o));
             match k {
                 Some(k) => tokens[k].2.push((o, c)),
-                None if tokens.is_empty() => {}
-                None => return Err(syntax("a wildcard must touch a word", span.clone())),
+                // a wildcard touching no word (`foo-*-bar`) names no term: nothing matches
+                None => return Ok(Span::Empty),
             }
         }
         if tokens.is_empty() {
@@ -1407,12 +1415,37 @@ mod tests {
             let texts = [deep("(", ")"), deep("[", "]"), format!("\"{}a{}\"", "[".repeat(10_000), "]".repeat(10_000)), "a NEAR/1 ".repeat(120_000) + "a", format!("MATCHES {}", "(".repeat(10_000)), format!("\"{}a\"", "a _ ".repeat(50_000))];
             for text in texts {
                 let t0 = std::time::Instant::now();
-                assert!(parse(&ws(), PositionGaps::Collapse, &text, &TinqlOptions::default()).is_err(), "{:.30}", text);
+                let e = parse(&ws(), PositionGaps::Collapse, &text, &TinqlOptions::default()).expect_err(&text[..30]);
+                let id = match crate::diagnostic(&e) {
+                    Some(Diagnostic::Refused { id, .. }) => *id,
+                    _ => "",
+                };
+                let want = if text.starts_with("MATCHES") { "tinql-bad-regex" } else { "query-too-deep" };
+                assert_eq!(id, want, "{:.30}", text);
                 assert!(t0.elapsed().as_secs_f64() < 2.0, "{:.30}", text);
             }
         };
         // a quarter of Postgres's default max_stack_depth (2 MB)
         std::thread::Builder::new().stack_size(512 << 10).spawn(run).unwrap().join().unwrap();
+        // regex groups don't count toward the query's depth: the regex crate bounds them
+        tin(&format!("MATCHES {}a{}", "(".repeat(100), ")".repeat(100)));
+    }
+
+    #[test]
+    fn literals_are_not_stemmed_and_stopwords_drop() {
+        let a: Analyzer = "standard stem=english stop=english".parse().unwrap();
+        let q = |s: &str| with(&a, PositionGaps::Collapse, s);
+        let fz = Fuzzy { term: "running".into(), distance: 1, prefix: 1, transpositions: false };
+        assert_eq!(q("running~1"), Or(vec![t("running"), un(fz, 0..9)]));
+        assert_eq!(q("running TO z"), un(Query::Range { lower: Some("running".into()), upper: Some("z".into()) }, 0..12));
+        assert_eq!(q("running*"), un(Prefix("running".into()), 0..8));
+        assert_eq!(q("running"), t("run")); // a plain word is stemmed
+        // a dropped side of a relation: a positive relation keeps the other side
+        assert_eq!(q("the ENCLOSES cat"), t("cat"));
+        assert_eq!(q("cat ENCLOSES the"), t("cat"));
+        assert_eq!(q("the NOT ENCLOSES cat"), Or(vec![]));
+        assert_eq!(q("the NEAR/2 cat"), t("cat"));
+        assert_eq!(q("foo-*-bar"), Or(vec![]));
     }
 
     #[test]

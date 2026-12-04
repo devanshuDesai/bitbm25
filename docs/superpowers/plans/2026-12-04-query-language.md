@@ -63,11 +63,13 @@ from position lists. `Matcher` evaluates the same program over a row's own posit
 5. An `Unordered` read by a gap filter (the disjoint form, one `Ordered` per distinct order) may
    have at most 6 children; a hand-built span with more is refused `query-too-many-patterns`
    (TINQL never builds more than 2: `NEAR/N` is binary).
-6. A wildcard character that touches no token after analysis (`foo-*-bar`) is `tinql-syntax`
-   ("a wildcard must touch a word").
+6. A wildcard character that touches no token after analysis (`foo-*-bar`) names no term: the
+   word matches nothing, as `@*` does (Grok r1 #4).
 7. A word removed by stopwords drops out of span operands as of booleans: an n-ary span node
-   loses that child (one child left: the child; none: the node drops), a relation whose right side
-   drops is its left side.
+   loses that child (one child left: the child; none: the node drops); a positive relation one of
+   whose sides drops is its other side (it holds both, like AND); a negated relation whose left
+   side drops matches nothing (like `AND NOT` with nothing positive), whose right side drops is its
+   left side (Grok r1 #2).
 8. `_` gaps count only as whole whitespace-separated runs of `_` inside a phrase; `foo_bar` is a
    word. Gaps and slots both end a phrase run.
 9. Gap count of a node that is not `Ordered`, disjoint `Unordered`, or an `Or`/`Gaps` passing one
@@ -77,6 +79,20 @@ from position lists. `Matcher` evaluates the same program over a row's own posit
     are done after 0b merges (follow-up). `parse_tin` keeps working for today's call sites.
 11. pg_search comparisons need the extension with this parser wired in (ruling 10); the engine
     workloads are measured here and the pg_search ratios are a follow-up.
+12. A one-position stack (`AllAt`) on a field without positions (the spec: the AND of its terms)
+    is deferred to piece 6: no analyzer on this branch stacks tokens, and the per-row `Matcher`
+    would need the field's positions flag to agree with the index. Until then such a span needs
+    positions like any other (Grok r1 #1; follow-up for piece 6).
+13. Every limit is in `Query::check` (the parent's security review): a fuzzy literal is at most
+    256 characters (`MAX_FUZZY`, `value-out-of-range`; work per term is then at most the literal's
+    length times the term's whatever the distance); spans are depth-checked and compiled there
+    (the disjoint form's limit); expansions charge one shared budget per term as found
+    (`checked_sub`, `query-too-many-terms`).
+14. The parser's depth stays 60 (0a's), leaving room under `check`'s 64 for the levels lowering
+    adds; regex groups after `MATCHES` don't count toward it (the regex crate bounds them, so
+    `MATCHES` with 10,000 `(` is `tinql-bad-regex`).
+15. `ALL` is reserved (the spec's keyword list), so `ALL [a]` is `tinql-syntax` (0a read it as a
+    term); a word with no term is match-nothing even beside others (`!! a` matches nothing).
 
 ## Review Focus
 
