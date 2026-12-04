@@ -652,7 +652,10 @@ impl Search {
             }
         }
         for k in keys {
-            spec(k.col())?;
+            let sp = spec(k.col())?;
+            if !agg::key_fits(k, sp) {
+                return Err(refuse("group-key-unsupported", format!("group key {k:?} doesn't fit column {}, which is {:?}{}", k.col(), sp.kind, if sp.multi { "[]" } else { "" })));
+            }
         }
         let mut groups = agg::Groups::new(aggs.to_vec(), &|c| column::scale_of(&self.columns[c as usize].kind), !keys.is_empty(), budget_bytes);
         let failed: std::cell::RefCell<Option<io::Error>> = Default::default();

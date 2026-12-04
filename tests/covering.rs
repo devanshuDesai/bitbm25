@@ -381,3 +381,82 @@ mod groups {
         assert!(same(&got, &want));
     }
 }
+
+mod keys {
+    use super::groups::{rand, same};
+    use super::*;
+    use bitbm25::{agg_reference_by, diagnostic, Agg, AllVisible, Diagnostic, GroupKey, IntWidth, TruncUnit, Visibility};
+
+    fn rows(seed: u64, n: usize) -> (Schema, Vec<Row>) {
+        let s = schema(&[(K::Timestamp, false), (K::Float, false), (K::Int, false), (K::TimestampTz, false)]);
+        let mut next = rand(seed);
+        let rows = (0..n as u64)
+            .map(|i| {
+                let t = (next() as i64 >> 8) % 4_000_000_000_000_000;
+                let f = [-7.5, 0.0, -0.0, 3.25, 1e10, f64::INFINITY][(next() % 6) as usize];
+                let int = (next() % 2_000) as i64 - 1_000;
+                let v = |x: Value<'static>, next: &mut dyn FnMut() -> u64| if next() % 9 == 0 { Value::Null } else { x };
+                Row { id: i * 2 + 1, texts: vec![Some(vec!["x".into()])], values: vec![v(Value::Time(t), &mut next), v(Value::Float(f), &mut next), v(Value::Int(int), &mut next), v(Value::Time(t / 3), &mut next)], excluded: next() % 11 == 0 }
+            })
+            .collect();
+        (s, rows)
+    }
+
+    #[test]
+    fn expression_keys_equal_reference() {
+        let (s, rows) = rows(5, 3_000);
+        let parts: Vec<Part> = rows.chunks(1_000).map(|c| build_rows(&s, c)).collect();
+        let search = Search::new(parts, Pred::True).unwrap();
+        let units = [TruncUnit::Microseconds, TruncUnit::Milliseconds, TruncUnit::Second, TruncUnit::Minute, TruncUnit::Hour, TruncUnit::Day, TruncUnit::Week, TruncUnit::Month, TruncUnit::Quarter, TruncUnit::Year, TruncUnit::Decade, TruncUnit::Century, TruncUnit::Millennium];
+        let mut keys: Vec<Vec<GroupKey>> = units.iter().map(|&unit| vec![GroupKey::DateTrunc { col: 0, unit }]).collect();
+        keys.extend([
+            vec![GroupKey::DateBin { col: 0, stride_us: 86_400_000_000 * 3 + 7, origin_us: -5 }, GroupKey::ToDate(0)],
+            vec![GroupKey::DateBin { col: 3, stride_us: 3_600_000_000, origin_us: 0 }],
+            vec![GroupKey::WidthBucket { col: 1, low: -10.0, high: 10.0, count: 4 }, GroupKey::WidthBucket { col: 2, low: 500.0, high: -500.0, count: 7 }],
+            vec![GroupKey::FloorDiv { col: 1, sub: Some(0.5), div: 2.0, scale_back: true }, GroupKey::FloorDiv { col: 2, sub: None, div: 100.0, scale_back: false }],
+            vec![GroupKey::IntDiv { col: 2, sub: Some(3), div: 7, width: IntWidth::I4 }],
+            vec![GroupKey::Coalesce(Box::new(GroupKey::IntDiv { col: 2, sub: None, div: 100, width: IntWidth::I8 }), Value::Int(-1)), GroupKey::Coalesce(Box::new(GroupKey::Column(1)), Value::Float(0.5))],
+        ]);
+        let aggs = [Agg::Count(None), Agg::Sum(2), Agg::Min(1)];
+        for k in keys {
+            let got = search.aggregate_by(&aggs, &k, usize::MAX, &mut AllVisible).unwrap();
+            let want = agg_reference_by(&rows, &s, &Pred::True, &aggs, &k).unwrap();
+            assert!(same(&got, &want), "{k:?}");
+            assert!(got.groups.len() > 1, "{k:?}");
+        }
+        // kinds that don't fit are refused
+        let e = search.aggregate_by(&aggs, &[GroupKey::DateTrunc { col: 3, unit: TruncUnit::Day }], usize::MAX, &mut AllVisible).unwrap_err();
+        assert!(matches!(diagnostic(&e), Some(Diagnostic::Refused { id: "group-key-unsupported", .. })));
+    }
+
+    /// Visible: rows other than id 2. `all_visible` refuses blocks holding it.
+    struct Hide2;
+    impl Visibility for Hide2 {
+        fn all_visible(&mut self, ids: std::ops::RangeInclusive<u64>) -> bool {
+            !ids.contains(&2)
+        }
+        fn count_visible(&mut self, ids: &[u64]) -> std::io::Result<u64> {
+            Ok(ids.iter().filter(|i| **i != 2).count() as u64)
+        }
+        fn visible(&mut self, ids: &[u64], out: &mut Vec<bool>) -> std::io::Result<()> {
+            out.clear();
+            out.extend(ids.iter().map(|i| *i != 2));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn invisible_rows_never_raise() {
+        let s = schema(&[(K::Int, false)]);
+        let rows: Vec<Row> = (1..200u64).map(|i| Row { id: i, texts: vec![Some(vec!["x".into()])], values: vec![Value::Int(if i == 2 { i32::MIN as i64 } else { i as i64 })], excluded: false }).collect();
+        let search = Search::new(vec![build_rows(&s, &rows)], Pred::True).unwrap();
+        let key = [GroupKey::IntDiv { col: 0, sub: None, div: -1, width: IntWidth::I4 }];
+        let out = search.aggregate_by(&[Agg::Count(None)], &key, usize::MAX, &mut Hide2).unwrap();
+        assert_eq!(out.groups.len(), 198);
+        let e = search.aggregate_by(&[Agg::Count(None)], &key, usize::MAX, &mut AllVisible).unwrap_err();
+        match diagnostic(&e) {
+            Some(Diagnostic::Refused { id: "pushed-expression-error", values, .. }) => assert_eq!(values[..], [("cause", "integer-out-of-range".to_string()), ("function", "int4div".to_string())]),
+            d => panic!("{d:?}"),
+        }
+    }
+}

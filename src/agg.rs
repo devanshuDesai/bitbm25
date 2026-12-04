@@ -74,11 +74,457 @@ impl GroupKey {
     }
 }
 
-/// The key `k` gives a row whose column values `value` reads.
-pub(crate) fn key_value(k: &GroupKey, value: &dyn Fn(u16) -> Value<'static>) -> io::Result<Value<'static>> {
+/// Whether key `k` applies to a column of `spec`: an expression's input kind, and a `Coalesce`
+/// constant of the key's output kind.
+pub(crate) fn key_fits(k: &GroupKey, spec: &crate::ColumnSpec) -> bool {
+    use crate::ColumnKind as K;
+    let scalar = !spec.multi;
     match k {
-        GroupKey::Column(c) => Ok(value(*c)),
-        _ => Err(crate::not_yet(format!("group key {k:?} is not supported yet"))),
+        GroupKey::Column(_) => true,
+        GroupKey::DateBin { .. } => scalar && matches!(spec.kind, K::Timestamp | K::TimestampTz),
+        GroupKey::DateTrunc { .. } | GroupKey::ToDate(_) => scalar && spec.kind == K::Timestamp,
+        GroupKey::WidthBucket { .. } | GroupKey::FloorDiv { .. } => scalar && matches!(spec.kind, K::Float | K::Int),
+        GroupKey::IntDiv { .. } => scalar && spec.kind == K::Int,
+        GroupKey::Coalesce(inner, c) => {
+            let out = match **inner {
+                GroupKey::Column(_) => return key_fits(inner, spec) && crate::column::fits(spec, c),
+                GroupKey::DateBin { .. } | GroupKey::DateTrunc { .. } => matches!(c, Value::Time(_)),
+                GroupKey::ToDate(_) => matches!(c, Value::Date(_)),
+                GroupKey::WidthBucket { .. } | GroupKey::IntDiv { .. } => matches!(c, Value::Int(_)),
+                GroupKey::FloorDiv { .. } => matches!(c, Value::Float(_)),
+                GroupKey::Coalesce(..) => true,
+            };
+            key_fits(inner, spec) && (out || *c == Value::Null)
+        }
+    }
+}
+
+/// The key `k` gives a row whose column values `value` reads: what Postgres computes for that
+/// row, or the error it raises there (`pushed-expression-error`, with the cause and the function).
+/// Every expression is strict: a NULL input is a NULL key, before any check.
+pub(crate) fn key_value(k: &GroupKey, value: &dyn Fn(u16) -> Value<'static>) -> io::Result<Value<'static>> {
+    let v = value(k.col());
+    if v == Value::Null {
+        return match k {
+            GroupKey::Coalesce(_, c) => Ok(c.clone()),
+            _ => Ok(Value::Null),
+        };
+    }
+    let float = |v: &Value| match *v {
+        Value::Float(x) => Ok(x),
+        Value::Int(x) => Ok(x as f64), // i8tod, i4tod: the nearest double
+        _ => Err(crate::bad_input(format!("{k:?} reads a number, not {v:?}"))),
+    };
+    let time = |v: &Value| match *v {
+        Value::Time(t) => Ok(t),
+        _ => Err(crate::bad_input(format!("{k:?} reads a timestamp, not {v:?}"))),
+    };
+    Ok(match k {
+        GroupKey::Column(_) => v,
+        GroupKey::Coalesce(inner, c) => match key_value(inner, value)? {
+            Value::Null => c.clone(),
+            x => x,
+        },
+        GroupKey::DateBin { stride_us, origin_us, .. } => Value::Time(keys::date_bin(time(&v)?, *stride_us, *origin_us)?),
+        GroupKey::DateTrunc { unit, .. } => Value::Time(keys::date_trunc(*unit, time(&v)?)?),
+        GroupKey::ToDate(_) => Value::Date(keys::to_date(time(&v)?)?),
+        GroupKey::WidthBucket { low, high, count, .. } => Value::Int(keys::width_bucket(float(&v)?, *low, *high, *count)? as i64),
+        GroupKey::FloorDiv { sub, div, scale_back, .. } => Value::Float(keys::floor_div(float(&v)?, *sub, *div, *scale_back)?),
+        GroupKey::IntDiv { sub, div, width, .. } => match v {
+            Value::Int(x) => Value::Int(keys::int_div(x, *sub, *div, *width)?),
+            v => return Err(crate::bad_input(format!("{k:?} reads an integer, not {v:?}"))),
+        },
+    })
+}
+
+/// Group-key expressions as Postgres 17 and 18 compute them (`timestamp.c`, `date.c`,
+/// `float.c`, `float.h`, `int.c`, `int8.c`), errors included.
+pub(crate) mod keys {
+    use std::io;
+
+    use super::refusal;
+    use crate::IntWidth;
+    use crate::TruncUnit;
+
+    const USECS_PER_DAY: i64 = 86_400_000_000;
+    const MIN_TIMESTAMP: i64 = -211_813_488_000_000_000; // 4714-11-24 BC
+    const END_TIMESTAMP: i64 = 9_223_371_331_200_000_000; // 294277-01-01
+    const NOBEGIN: i64 = i64::MIN;
+    const NOEND: i64 = i64::MAX;
+
+    /// `pushed-expression-error` with its cause and the Postgres function raising it.
+    pub(crate) fn raise(cause: &'static str, function: &'static str) -> io::Error {
+        refusal(io::ErrorKind::InvalidInput, "pushed-expression-error", format!("{function} raised {cause} on a stored value"), vec![("cause", cause.to_string()), ("function", function.to_string())])
+    }
+
+    fn valid(t: i64) -> bool {
+        (MIN_TIMESTAMP..END_TIMESTAMP).contains(&t)
+    }
+
+    fn finite(t: i64) -> bool {
+        t != NOBEGIN && t != NOEND
+    }
+
+    /// Days since 2000-01-01 as (year, month, day), proleptic Gregorian, astronomical years (0 is
+    /// 1 BC), as `j2date`.
+    fn civil(days: i64) -> (i64, i64, i64) {
+        let z = days + 10_957 + 719_468; // days since 0000-03-01
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        (yoe + era * 400 + (m <= 2) as i64, m, d)
+    }
+
+    /// (year, month, day) as days since 2000-01-01, as `date2j`.
+    fn days(y: i64, m: i64, d: i64) -> i64 {
+        let y = y - (m <= 2) as i64;
+        let era = y.div_euclid(400);
+        let yoe = y.rem_euclid(400);
+        let mp = if m > 2 { m - 3 } else { m + 9 };
+        let doy = (153 * mp + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468 - 10_957
+    }
+
+    /// `timestamp_bin` (and `timestamptz_bin`, the same arithmetic in UTC).
+    pub(crate) fn date_bin(t: i64, stride: i64, origin: i64) -> io::Result<i64> {
+        if !finite(t) {
+            return Ok(t);
+        }
+        if !finite(origin) {
+            return Err(raise("origin-infinite", "date_bin"));
+        }
+        if stride <= 0 {
+            return Err(raise("stride-not-positive", "date_bin"));
+        }
+        let diff = t.checked_sub(origin).ok_or_else(|| raise("interval-out-of-range", "date_bin"))?;
+        let modulo = diff % stride;
+        let mut result = origin + (diff - modulo);
+        if modulo < 0 {
+            result = result.checked_sub(stride).filter(|r| valid(*r)).ok_or_else(|| raise("timestamp-out-of-range", "date_bin"))?;
+        }
+        Ok(result)
+    }
+
+    /// `timestamp_trunc`.
+    pub(crate) fn date_trunc(unit: TruncUnit, t: i64) -> io::Result<i64> {
+        if !finite(t) {
+            return Ok(t);
+        }
+        if !valid(t) {
+            return Err(raise("timestamp-out-of-range", "date_trunc"));
+        }
+        let (day, mut time) = (t.div_euclid(USECS_PER_DAY), t.rem_euclid(USECS_PER_DAY));
+        let (mut y, mut m, mut d) = civil(day);
+        let (mut hour, mut min, mut sec, mut fsec) = (time / 3_600_000_000, time / 60_000_000 % 60, time / 1_000_000 % 60, time % 1_000_000);
+        use TruncUnit as U;
+        if unit == U::Week {
+            let monday = day - (day + 5).rem_euclid(7); // 2000-01-01 was a Saturday
+            (y, m, d) = civil(monday);
+            (hour, min, sec, fsec) = (0, 0, 0, 0);
+        } else {
+            // the fall-through chain of `timestamp_trunc`, C's truncating division kept
+            if unit == U::Millennium {
+                y = if y > 0 { ((y + 999) / 1000) * 1000 - 999 } else { -((999 - (y - 1)) / 1000) * 1000 + 1 };
+            }
+            if matches!(unit, U::Millennium | U::Century) {
+                y = if y > 0 { ((y + 99) / 100) * 100 - 99 } else { -((99 - (y - 1)) / 100) * 100 + 1 };
+            }
+            if unit == U::Decade {
+                y = if y > 0 { (y / 10) * 10 } else { -((8 - (y - 1)) / 10) * 10 };
+            }
+            let level = match unit {
+                U::Millennium | U::Century | U::Decade | U::Year => 7,
+                U::Quarter => 6,
+                U::Month => 5,
+                U::Day => 4,
+                U::Hour => 3,
+                U::Minute => 2,
+                U::Second => 1,
+                U::Milliseconds | U::Microseconds | U::Week => 0,
+            };
+            if level >= 7 {
+                m = 1;
+            }
+            if level >= 6 {
+                m = 3 * ((m - 1) / 3) + 1;
+            }
+            if level >= 5 {
+                d = 1;
+            }
+            if level >= 4 {
+                hour = 0;
+            }
+            if level >= 3 {
+                min = 0;
+            }
+            if level >= 2 {
+                sec = 0;
+            }
+            if level >= 1 {
+                fsec = 0;
+            }
+            if unit == U::Milliseconds {
+                fsec = fsec / 1000 * 1000;
+            }
+        }
+        time = ((hour * 60 + min) * 60 + sec) * 1_000_000 + fsec;
+        let out = days(y, m, d) as i128 * USECS_PER_DAY as i128 + time as i128;
+        i64::try_from(out).ok().filter(|t| valid(*t)).ok_or_else(|| raise("timestamp-out-of-range", "date_trunc"))
+    }
+
+    /// `timestamp_date`: ±infinity to the date infinities, else the day.
+    pub(crate) fn to_date(t: i64) -> io::Result<i32> {
+        match t {
+            NOBEGIN => Ok(i32::MIN),
+            NOEND => Ok(i32::MAX),
+            t if !valid(t) => Err(raise("timestamp-out-of-range", "date")),
+            t => Ok(t.div_euclid(USECS_PER_DAY) as i32),
+        }
+    }
+
+    /// `width_bucket_float8`.
+    pub(crate) fn width_bucket(x: f64, b1: f64, b2: f64, count: i32) -> io::Result<i32> {
+        let f = "width_bucket";
+        if count <= 0 {
+            return Err(raise("count-not-positive", f));
+        }
+        if x.is_nan() || b1.is_nan() || b2.is_nan() {
+            return Err(raise("nan-operand", f));
+        }
+        if b1.is_infinite() || b2.is_infinite() {
+            return Err(raise("bounds-infinite", f));
+        }
+        let over = || count.checked_add(1).ok_or_else(|| raise("integer-out-of-range", f));
+        // C's `int32 = count * double`: truncation toward zero, saturating as Rust's cast is
+        let inner = |num: f64, den: f64, half_num: f64, half_den: f64| {
+            let q = if !den.is_infinite() { num / den } else { half_num / half_den };
+            let mut r = (count as f64 * q) as i32;
+            if r >= count {
+                r = count - 1;
+            }
+            r + 1
+        };
+        Ok(if b1 < b2 {
+            if x < b1 {
+                0
+            } else if x >= b2 {
+                over()?
+            } else {
+                inner(x - b1, b2 - b1, x / 2.0 - b1 / 2.0, b2 / 2.0 - b1 / 2.0)
+            }
+        } else if b1 > b2 {
+            if x > b1 {
+                0
+            } else if x <= b2 {
+                over()?
+            } else {
+                inner(b1 - x, b1 - b2, b1 / 2.0 - x / 2.0, b1 / 2.0 - b2 / 2.0)
+            }
+        } else {
+            return Err(raise("bounds-equal", f));
+        })
+    }
+
+    fn mi(a: f64, b: f64) -> io::Result<f64> {
+        let r = a - b;
+        if r.is_infinite() && !a.is_infinite() && !b.is_infinite() {
+            return Err(raise("float-overflow", "float8mi"));
+        }
+        Ok(r)
+    }
+
+    fn pl(a: f64, b: f64) -> io::Result<f64> {
+        let r = a + b;
+        if r.is_infinite() && !a.is_infinite() && !b.is_infinite() {
+            return Err(raise("float-overflow", "float8pl"));
+        }
+        Ok(r)
+    }
+
+    fn mul(a: f64, b: f64) -> io::Result<f64> {
+        let r = a * b;
+        if r.is_infinite() && !a.is_infinite() && !b.is_infinite() {
+            return Err(raise("float-overflow", "float8mul"));
+        }
+        if r == 0.0 && a != 0.0 && b != 0.0 {
+            return Err(raise("float-underflow", "float8mul"));
+        }
+        Ok(r)
+    }
+
+    fn div(a: f64, b: f64) -> io::Result<f64> {
+        if b == 0.0 && !a.is_nan() {
+            return Err(raise("division-by-zero", "float8div"));
+        }
+        let r = a / b;
+        if r.is_infinite() && !a.is_infinite() {
+            return Err(raise("float-overflow", "float8div"));
+        }
+        if r == 0.0 && a != 0.0 && !b.is_infinite() {
+            return Err(raise("float-underflow", "float8div"));
+        }
+        Ok(r)
+    }
+
+    /// `floor((x - sub) / div)` (`floor(x / div)` without `sub`), then `* div + sub` when
+    /// `scale_back`: Tantivy's histogram key in Postgres's float8 operators.
+    pub(crate) fn floor_div(x: f64, sub: Option<f64>, d: f64, scale_back: bool) -> io::Result<f64> {
+        let a = match sub {
+            Some(o) => mi(x, o)?,
+            None => x,
+        };
+        let k = div(a, d)?.floor();
+        if !scale_back {
+            return Ok(k);
+        }
+        let k = mul(k, d)?;
+        match sub {
+            Some(o) => pl(k, o),
+            None => Ok(k),
+        }
+    }
+
+    /// `(x - sub) / div` in Postgres's integer operators of `width`.
+    pub(crate) fn int_div(x: i64, sub: Option<i64>, d: i64, width: IntWidth) -> io::Result<i64> {
+        let (lo, hi, mi, dv) = match width {
+            IntWidth::I2 => (i16::MIN as i64, i16::MAX as i64, "int2mi", "int2div"),
+            IntWidth::I4 => (i32::MIN as i64, i32::MAX as i64, "int4mi", "int4div"),
+            IntWidth::I8 => (i64::MIN, i64::MAX, "int8mi", "int8div"),
+        };
+        let fits = |v: i128| (lo as i128..=hi as i128).contains(&v);
+        if !fits(x as i128) {
+            return Err(raise("integer-out-of-range", mi));
+        }
+        let a = match sub {
+            Some(o) => {
+                let r = x as i128 - o as i128;
+                if !fits(r) {
+                    return Err(raise("integer-out-of-range", mi));
+                }
+                r
+            }
+            None => x as i128,
+        };
+        if d == 0 {
+            return Err(raise("division-by-zero", dv));
+        }
+        let r = a / d as i128; // truncates toward zero, as C
+        if !fits(r) {
+            return Err(raise("integer-out-of-range", dv));
+        }
+        Ok(r as i64)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::Diagnostic;
+
+        fn ts(y: i64, m: i64, d: i64) -> i64 {
+            days(y, m, d) * USECS_PER_DAY
+        }
+
+        fn cause(r: io::Result<impl std::fmt::Debug>) -> String {
+            let e = r.unwrap_err();
+            match crate::diagnostic(&e) {
+                Some(Diagnostic::Refused { id: "pushed-expression-error", values, .. }) => values[0].1.clone(),
+                d => panic!("{d:?}"),
+            }
+        }
+
+        #[test]
+        fn calendar() {
+            assert_eq!(days(2000, 1, 1), 0);
+            assert_eq!(civil(0), (2000, 1, 1));
+            assert_eq!(civil(-1), (1999, 12, 31));
+            assert_eq!(civil(days(-4713, 11, 24)), (-4713, 11, 24));
+            assert_eq!(days(-4713, 11, 24) * USECS_PER_DAY, MIN_TIMESTAMP);
+            assert_eq!(days(294_277, 1, 1) * USECS_PER_DAY, END_TIMESTAMP);
+            for d in [-2_000_000, -1, 0, 59, 60, 366, 3_000_000] {
+                let (y, m, dd) = civil(d);
+                assert_eq!(days(y, m, dd), d);
+            }
+        }
+
+        #[test]
+        fn date_trunc_is_postgres() {
+            use TruncUnit as U;
+            let t = |u, x| date_trunc(u, x).unwrap();
+            assert_eq!(t(U::Century, ts(2000, 6, 1)), ts(1901, 1, 1));
+            assert_eq!(t(U::Millennium, ts(2001, 1, 1)), ts(2001, 1, 1));
+            assert_eq!(t(U::Millennium, ts(2000, 12, 31)), ts(1001, 1, 1));
+            assert_eq!(t(U::Decade, ts(-5, 6, 1)), ts(-10, 1, 1)); // 6 BC → 11 BC, timestamp_trunc's rule
+            assert_eq!(t(U::Century, ts(0, 6, 1)), ts(-99, 1, 1)); // 1 BC → 100 BC
+            assert_eq!(t(U::Week, ts(2026, 12, 6) + 5), ts(2026, 11, 30));
+            assert_eq!(t(U::Week, ts(2026, 11, 30)), ts(2026, 11, 30));
+            assert_eq!(t(U::Quarter, ts(2026, 8, 15) + 1), ts(2026, 7, 1));
+            assert_eq!(t(U::Month, ts(2024, 2, 29) + 7), ts(2024, 2, 1));
+            assert_eq!(t(U::Year, ts(2024, 2, 29)), ts(2024, 1, 1));
+            assert_eq!(t(U::Hour, ts(2024, 2, 29) + 3_723_000_001), ts(2024, 2, 29) + 3_600_000_000);
+            assert_eq!(t(U::Minute, -1), -60_000_000);
+            assert_eq!(t(U::Second, -1), -1_000_000);
+            assert_eq!(t(U::Milliseconds, -1), -1000);
+            assert_eq!(t(U::Microseconds, -1), -1);
+            assert_eq!(t(U::Day, -1), -USECS_PER_DAY);
+            assert_eq!(t(U::Day, i64::MAX), i64::MAX);
+            assert_eq!(t(U::Year, i64::MIN), i64::MIN);
+            assert_eq!(t(U::Week, MIN_TIMESTAMP + 1), MIN_TIMESTAMP); // JD 0 is a Monday
+            assert_eq!(cause(date_trunc(U::Month, MIN_TIMESTAMP)), "timestamp-out-of-range");
+            assert_eq!(cause(date_trunc(U::Millennium, MIN_TIMESTAMP)), "timestamp-out-of-range");
+        }
+
+        #[test]
+        fn to_date_and_date_bin() {
+            assert_eq!(to_date(-1).unwrap(), -1);
+            assert_eq!(to_date(USECS_PER_DAY).unwrap(), 1);
+            assert_eq!((to_date(i64::MIN).unwrap(), to_date(i64::MAX).unwrap()), (i32::MIN, i32::MAX));
+            let q = 900_000_000;
+            assert_eq!(date_bin(-1, q, 0).unwrap(), -q);
+            assert_eq!(date_bin(q + 1, q, 7).unwrap(), 7);
+            assert_eq!(date_bin(i64::MAX, q, i64::MIN).unwrap(), i64::MAX);
+            assert_eq!(cause(date_bin(5, q, i64::MIN)), "origin-infinite");
+            assert_eq!(cause(date_bin(5, 0, 0)), "stride-not-positive");
+            assert_eq!(cause(date_bin(END_TIMESTAMP - 1, q, MIN_TIMESTAMP)), "interval-out-of-range");
+            assert_eq!(cause(date_bin(MIN_TIMESTAMP + 1, 1_000_000_000_000_000, 0)), "timestamp-out-of-range");
+        }
+
+        #[test]
+        fn width_bucket_is_postgres() {
+            assert_eq!(width_bucket(5.35, 0.024, 10.06, 5).unwrap(), 3);
+            assert_eq!(width_bucket(5.35, 10.06, 0.024, 5).unwrap(), 3);
+            assert_eq!(width_bucket(f64::INFINITY, 0.0, 1.0, 5).unwrap(), 6);
+            assert_eq!(width_bucket(f64::NEG_INFINITY, 0.0, 1.0, 5).unwrap(), 0);
+            assert_eq!(width_bucket(1.0, 0.0, 1.0, 5).unwrap(), 6);
+            assert_eq!(width_bucket(0.0, -1e308, 1e308, 10).unwrap(), 6);
+            assert_eq!(cause(width_bucket(f64::NAN, 1.0, 1.0, 0)), "count-not-positive"); // checked first
+            assert_eq!(cause(width_bucket(f64::NAN, 0.0, 1.0, 5)), "nan-operand");
+            assert_eq!(cause(width_bucket(0.5, 1.0, 1.0, 5)), "bounds-equal");
+            assert_eq!(cause(width_bucket(0.5, 0.0, f64::INFINITY, 5)), "bounds-infinite");
+            assert_eq!(cause(width_bucket(2.0, 0.0, 1.0, i32::MAX)), "integer-out-of-range");
+        }
+
+        #[test]
+        fn histograms_and_integer_division() {
+            assert_eq!(floor_div(-7.5, Some(1.0), 5.0, true).unwrap(), -9.0);
+            assert_eq!(floor_div(-7.5, Some(1.0), 5.0, false).unwrap(), -2.0);
+            assert_eq!(floor_div(7.5, None, 5.0, false).unwrap(), 1.0);
+            assert!(floor_div(f64::NAN, Some(1.0), 0.0, true).unwrap().is_nan());
+            assert_eq!(cause(floor_div(1.0, None, 0.0, false)), "division-by-zero");
+            assert_eq!(cause(floor_div(1e308, None, 0.1, false)), "float-overflow");
+            assert_eq!(cause(floor_div(1e-320, None, 1e10, false)), "float-underflow");
+            assert_eq!(cause(floor_div(-1e308, Some(1e308), 1.0, false)), "float-overflow");
+            assert_eq!(int_div(-7, None, 2, IntWidth::I4).unwrap(), -3);
+            assert_eq!(int_div(7, Some(-3), -4, IntWidth::I8).unwrap(), -2);
+            assert_eq!(cause(int_div(i32::MIN as i64, None, -1, IntWidth::I4)), "integer-out-of-range");
+            assert_eq!(cause(int_div(-32768, Some(1), 1, IntWidth::I2)), "integer-out-of-range");
+            assert_eq!(cause(int_div(i64::MIN, None, -1, IntWidth::I8)), "integer-out-of-range");
+            assert_eq!(cause(int_div(5, None, 0, IntWidth::I8)), "division-by-zero");
+        }
     }
 }
 
