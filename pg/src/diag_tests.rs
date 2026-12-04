@@ -17,8 +17,10 @@ mod unit {
                     stack.push(p);
                 } else if p.extension().is_some_and(|x| x == "rs") {
                     let text = std::fs::read_to_string(&p).unwrap();
-                    for (i, _) in text.match_indices("Diag::new(\"") {
-                        let rest = &text[i + 11..];
+                    let calls = text.match_indices("Diag::new(").chain(text.match_indices("refuse("));
+                    for (i, m) in calls {
+                        let rest = text[i + m.len()..].trim_start();
+                        let Some(rest) = rest.strip_prefix('"') else { continue };
                         let id = &rest[..rest.find('"').unwrap()];
                         if !id.is_empty() && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
                             ids.insert(id.to_string());
@@ -39,28 +41,45 @@ mod unit {
         }
     }
 
-    /// Every engine id has a mapping; an id the table doesn't know is `invalid-input`.
+    /// Every id the engine raises (the literal ids of its `refuse` and `refused` calls) has a
+    /// mapping; an id the table doesn't know is `invalid-input`.
     #[test]
     fn engine_ids_mapped() {
-        for id in [
-            "tinql-unsupported-construct",
-            "query-too-many-patterns",
-            "query-too-many-terms",
-            "query-too-deep",
-            "filter-type-mismatch",
-            "order-too-many-keys",
-            "order-unsupported-column",
-            "params-mismatch",
-            "schema-mismatch",
-            "stats-missing-term",
-            "phrase-needs-positions",
-            "exclusion-foreign",
-            "builder-limit",
-            "value-out-of-range",
-            "weight-out-of-range",
-            "invalid-input",
-        ] {
+        let engine = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src");
+        let mut ids = std::collections::BTreeSet::new();
+        for e in std::fs::read_dir(&engine).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_some_and(|x| x == "rs") {
+                let text = std::fs::read_to_string(&p).unwrap();
+                for (i, _) in text.match_indices("refuse") {
+                    let rest = &text[i + 6..];
+                    // refuse(<id literal>, …) or refused(io::ErrorKind::Kind, <id literal>, …); others pass a variable
+                    let lit = rest.strip_prefix("(\"").or_else(|| rest.strip_prefix("d(io::ErrorKind::").and_then(|r| r.split_once(", \"")).map(|(_, r)| r));
+                    if let Some(lit) = lit {
+                        let id = &lit[..lit.find('"').unwrap()];
+                        if id.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+                            ids.insert(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        assert!(ids.len() > 20, "found {ids:?}");
+        for id in &ids {
             assert!(crate::diag::ENGINE_IDS.iter().any(|m| m.0 == id), "{id} unmapped");
+        }
+        use pgrx::PgSqlErrorCode::*;
+        for (id, ours, code) in [
+            ("tinql-syntax-error", "query-syntax", ERRCODE_SYNTAX_ERROR),
+            ("not-supported-yet", "not-supported-yet", ERRCODE_FEATURE_NOT_SUPPORTED),
+            ("index-corrupt", "index-corrupted", ERRCODE_INDEX_CORRUPTED),
+            ("interrupted", "query-canceled", ERRCODE_QUERY_CANCELED),
+            ("merge-memory-budget", "merge-memory-budget", ERRCODE_OUT_OF_MEMORY),
+            ("analyzer-config-invalid", "option-invalid", ERRCODE_INVALID_PARAMETER_VALUE),
+            ("collection-locked", "internal", ERRCODE_INTERNAL_ERROR),
+        ] {
+            let (c, o, _) = crate::diag::engine_mapping(id, true);
+            assert_eq!((o, c as i32), (ours, code as i32), "{id}");
         }
         assert_eq!(crate::diag::engine_mapping("no-such-id", false).1, "invalid-input");
         assert_eq!(crate::diag::engine_mapping("no-such-id", true).1, "query-syntax");
