@@ -122,6 +122,8 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
 thread_local! {
     /// Varints read, so tests can tell a walk from a skip.
     pub(crate) static VARINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Deep checks run (`check_terms`), so tests can tell `verify` from `verify_deep`.
+    pub(crate) static TERMS_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Bytes `put_varint` takes for `v`.
@@ -1166,7 +1168,7 @@ impl Segment {
     /// address is 8-byte aligned (`InvalidInput` otherwise). O(1): nothing is copied or read beyond
     /// the header; the segment keeps the buffer alive. Bytes never checked with `verify` may give
     /// errors or wrong results and, in a search's inner loops, panics; never undefined behaviour.
-    /// Looking terms up reads with checks, and never panics.
+    /// Looking terms up reads with checks, and never panics (see `verify` and `verify_deep`).
     pub fn from_bytes(bytes: Arc<dyn AsRef<[u8]> + Send + Sync>) -> io::Result<Segment> {
         Index::from_bytes(bytes).map(|i| Segment(Arc::new(i)))
     }
@@ -1176,13 +1178,22 @@ impl Segment {
         Index::open(path).map(|i| Segment(Arc::new(i)))
     }
 
-    /// Reads every byte and checks it against the segment's checksums, then reads every term with
-    /// checked reads and encodes it again, which must give back its bytes: bytes that pass are
-    /// ones a builder can write, which searches read without panicking (`InvalidData` otherwise,
-    /// also for damage whose checksums were recomputed). Costs about a tenth of building the
-    /// segment. A segment built in memory has nothing to check against and passes.
+    /// Reads every byte and checks it against the segment's checksums, and its columns' values:
+    /// what to run on open (about as fast as reading the bytes). A segment built in memory has
+    /// nothing to check against and passes. Bytes crafted to pass (checksums recomputed) but that
+    /// a builder couldn't write may still give an error, a wrong result or a panic mid-search,
+    /// never undefined behaviour; `verify_deep` refuses them.
     pub fn verify(&self) -> io::Result<()> {
         self.0.verify()
+    }
+
+    /// `verify`, then every term read with checked reads and encoded again, which must give back
+    /// its bytes (lexicon, postings, positions): what passes is what a builder writes, which
+    /// searches read without panicking (`InvalidData` otherwise, also for damage whose checksums
+    /// were recomputed). Costs about a tenth of building the segment: for an explicit check (an
+    /// amcheck-style function), not for every open.
+    pub fn verify_deep(&self) -> io::Result<()> {
+        self.0.verify_deep()
     }
 
     pub fn info(&self) -> SegmentInfo {
@@ -1977,7 +1988,6 @@ impl Index {
         // The bytes no checksum covers: everything that is neither the checksummed header nor a
         // section (the header's tail, each section's padding) must be zero.
         self.columns.iter().try_for_each(ColumnData::check)?;
-        self.check_terms()?;
         let crc_at = header_layout(self.fields.len(), self.columns.len(), table.len()).1;
         let mut covered: Vec<(usize, usize)> = table.iter().map(|&(o, l, _)| (o as usize, (o + l) as usize)).collect();
         covered.push((0, crc_at + 4));
@@ -1995,12 +2005,21 @@ impl Index {
     }
 }
 
-/// Verify's walk of a segment's terms: each read with every access checked, then encoded again,
-/// which must give back the stored bytes (the lexicon and its group heads, each term's postings
-/// and positions). So the readers, which trust these bytes, only ever meet what a builder wrote.
+/// `verify_deep`'s walk of a segment's terms: each read with every access checked, then encoded
+/// again, which must give back the stored bytes (the lexicon and its group heads, each term's
+/// postings and positions). So the readers, which trust these bytes, only ever meet what a
+/// builder wrote.
 impl Index {
+    /// `verify`, then every term read with checked reads and encoded again (see `Segment::verify_deep`).
+    pub(crate) fn verify_deep(&self) -> io::Result<()> {
+        self.verify()?;
+        self.check_terms()
+    }
+
     #[inline(never)]
-    fn check_terms(&self) -> io::Result<()> {
+    pub(crate) fn check_terms(&self) -> io::Result<()> {
+        #[cfg(test)]
+        TERMS_CHECKED.with(|n| n.set(n.get() + 1));
         let n_rows = self.rows();
         let corrupt = |t: usize, what: &str| invalid(format!("index term {t}'s {what} is corrupt"));
         // per field: each row's length (bound bytes) and width (positions)
@@ -2037,7 +2056,7 @@ impl Index {
             let field = key_field(&key, self.multi());
             let f = self.fields.get(field as usize).ok_or_else(|| corrupt(t, "field"))?;
             let m = Meta::read(lex, &mut at, f.pos.is_some(), field);
-            if at > lex.len() || m.df == 0 {
+            if at > lex.len() {
                 return Err(corrupt(t, "meta"));
             }
             (rows.clear(), tfs.clear(), ps.clear());
@@ -2048,7 +2067,7 @@ impl Index {
             } else {
                 self.rows_tfs_checked(&m, &mut rows, &mut tfs)
             };
-            let rows_ok = read.is_some() && rows.len() == df && rows.windows(2).all(|w| w[0] < w[1]) && rows.last().is_some_and(|&r| (r as usize) < n_rows);
+            let rows_ok = read.is_some() && rows.len() == df && rows.windows(2).all(|w| w[0] < w[1]) && rows.last().is_none_or(|&r| (r as usize) < n_rows);
             // a tf is at most its row's width: what bounds the positions' bits
             if !rows_ok || rows.iter().zip(&tfs).any(|(&r, &tf)| tf == 0 || tf > wids[field as usize][r as usize].max(1)) {
                 return Err(corrupt(t, "postings"));
@@ -2637,7 +2656,7 @@ impl Assembler {
                 cfg: f.cfg.clone(),
             })
             .collect();
-        Index {
+        let idx = Index {
             lex_heads: self.lex.heads.into(),
             lex: self.lex.bytes.into(),
             post: words(self.post).into(),
@@ -2650,7 +2669,10 @@ impl Assembler {
             table: None,
             header_crc: Default::default(),
             buf: None,
-        }
+        };
+        #[cfg(debug_assertions)]
+        idx.check_terms().expect("a builder writes what verify_deep reads");
+        idx
     }
 
     /// Completes the file of an assembler made `to_file`: the sections after the one written in
@@ -2716,7 +2738,10 @@ impl Assembler {
         let mut f = w.into_inner().map_err(|e| e.into_error())?;
         f.seek(SeekFrom::Start(0))?;
         f.write_all(&h)?;
-        publish(f, &tmp, &path) // the copied file goes with its directory
+        publish(f, &tmp, &path)?; // the copied file goes with its directory
+        #[cfg(debug_assertions)]
+        Index::open(&path)?.verify_deep().expect("a builder writes what verify_deep reads");
+        Ok(())
     }
 }
 
@@ -3463,8 +3488,8 @@ mod v7 {
     }
 
     /// Follow-up 3: bytes changed in the lexicon, its group heads, the postings or the positions,
-    /// every checksum recomputed, never panic the open, a term walk, lookups or `verify`, which
-    /// refuses them with InvalidData; a segment that still verifies answers every term's search.
+    /// every checksum recomputed, never panic the open, a term walk, lookups or `verify_deep`,
+    /// which refuses them with InvalidData; a segment that still passes answers every term's search.
     #[test]
     fn resealed_damage_is_invalid_data_never_a_panic() {
         for (positions, n) in [(true, 3_000), (false, 1_500)] {
@@ -3495,7 +3520,7 @@ mod v7 {
                             let _ = idx.postings(&m);
                         }
                     }
-                    match seg.verify() {
+                    match seg.verify_deep() {
                         Err(e) => Some(e.kind()),
                         Ok(()) => {
                             // what verifies is safe to search
@@ -3521,8 +3546,21 @@ mod v7 {
             // many flips leave a segment that is consistent, just different (a position, a row of a
             // term in one or two rows, a term's text): what checksums are for; the rest are caught
             assert!(caught * 2 >= TRIES, "verify caught only {caught} of {TRIES} resealed flips");
-            assert!(reopen(good).unwrap().verify().is_ok());
+            assert!(reopen(good).unwrap().verify_deep().is_ok());
         }
+    }
+
+    /// `verify` is what runs on open: checksums and columns, no work per term or posting (a fixed
+    /// budget: no term walked, no varint read), while `verify_deep` walks every term.
+    #[test]
+    fn verify_stays_cheap() {
+        let seg = reopen(bytes_of(&built(true, 3_000))).unwrap();
+        let counts = || (TERMS_CHECKED.with(|n| n.get()), VARINTS.with(|n| n.get()));
+        let before = counts();
+        seg.verify().unwrap();
+        assert_eq!(counts(), before, "verify read terms");
+        seg.verify_deep().unwrap();
+        assert_eq!(counts().0, before.0 + 1);
     }
 
     #[test]

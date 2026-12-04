@@ -252,7 +252,7 @@ mod fields {
         let mut bytes = Vec::new();
         merged.write_to(&mut bytes).unwrap();
         let seg = Segment::from_bytes(Arc::new(Aligned(bytes.chunks(8).map(|c| { let mut w = [0u8; 8]; w[..c.len()].copy_from_slice(c); u64::from_le_bytes(w) }).collect(), bytes.len()))).unwrap();
-        seg.verify().unwrap(); // verify re-encodes every term: a merged two-field segment passes
+        seg.verify_deep().unwrap(); // every term encoded again: a merged two-field segment passes
         assert_eq!(seg.info().fields, 2);
         assert_eq!(seg.info().schema, new.id);
         let live: Vec<Row> = rows.iter().filter(|r| !r.excluded).cloned().collect();
@@ -1468,7 +1468,7 @@ mod fused {
         assert_eq!(search.count(&mut AllVisible).unwrap(), oracle::search(&rows, &s, &p, &[]).len() as u64);
     }
 
-    /// Follow-up 3: verify's walk (every term read with checked reads and encoded again) passes
+    /// Follow-up 3: verify_deep's walk (every term read with checked reads and encoded again) passes
     /// segments with two fields, positions, preserved gaps (extents past lengths), NULL fields and
     /// columns, built and merged, written and reopened.
     #[test]
@@ -1495,7 +1495,7 @@ mod fused {
         };
         let mut bytes = Vec::new();
         bitbm25::Merge::new(parts.clone()).unwrap().write_to(&mut bytes).unwrap();
-        reopen(bytes).verify().unwrap();
+        reopen(bytes).verify_deep().unwrap();
         let mut o = BuildOptions::default();
         o.schema = Some(s.clone());
         let mut b = Builder::new(o).unwrap();
@@ -1506,7 +1506,7 @@ mod fused {
         }
         let mut bytes = Vec::new();
         b.write_to(&mut bytes).unwrap();
-        reopen(bytes).verify().unwrap();
+        reopen(bytes).verify_deep().unwrap();
     }
 
     #[test]

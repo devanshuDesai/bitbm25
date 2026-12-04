@@ -1013,12 +1013,12 @@ mod bytes {
             let (at, bit) = ((x >> 33) as usize % bytes.len(), (x >> 20) as u8 % 8);
             let mut b = bytes.clone();
             b[at] ^= 1 << bit;
-            let caught = std::panic::catch_unwind(|| reopen(&b).and_then(|s| s.verify()).is_err());
+            let caught = std::panic::catch_unwind(|| reopen(&b).and_then(|s| s.verify_deep()).is_err());
             assert_eq!(caught.ok(), Some(true), "a flip at byte {at} went unnoticed, or panicked");
         }
         for i in 0..50 {
             let cut = bytes.len() * i / 50;
-            let caught = std::panic::catch_unwind(|| reopen(&bytes[..cut]).and_then(|s| s.verify()).is_err());
+            let caught = std::panic::catch_unwind(|| reopen(&bytes[..cut]).and_then(|s| s.verify_deep()).is_err());
             assert_eq!(caught.ok(), Some(true), "truncation at {cut}");
         }
     }
@@ -1043,7 +1043,7 @@ mod bytes {
             let mut b = bytes.clone();
             b[at] ^= 0xff;
             if let Ok(seg) = reopen(&b) {
-                let _ = seg.verify();
+                let _ = seg.verify_deep();
                 poke(&seg);
             }
         }
