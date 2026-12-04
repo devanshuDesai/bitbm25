@@ -1122,14 +1122,23 @@ fn filter_tri_all(idx: &Index, b: u32, f: &Filter, mask: u64) -> Tri {
                 None => Tri { t: 0, u: valid },
             };
         };
-        // a few rows read faster one by one than through the block's summary or codes
+        // a few rows read faster one by one than through the block's summary
         if mask.count_ones() > 8 {
             if let Some(t) = summarized(b, col, f, valid) {
                 return t;
             }
-            if let Some((t, u)) = col.code_filter(b, f, valid & mask) {
-                return Tri { t, u };
+        }
+        // an encoded column: its codes, out of line (a PLAIN one pays one test here)
+        if col.coded() {
+            // few rows of a packed comparison: their codes where they are, inline
+            if let Filter::Cmp { op, value, .. } = f {
+                if (valid & mask).count_ones() <= 32 {
+                    if let Some((t, u)) = col.cmp_few(b, *op, value, valid & mask) {
+                        return Tri { t, u };
+                    }
+                }
             }
+            return coded_tri(col, b, f, valid, mask);
         }
         // a comparison of a fixed-width number column with a constant: read the numbers in place
         if let (Filter::Cmp { op, value, .. }, false) = (f, col.spec.multi) {
@@ -1190,6 +1199,25 @@ fn filter_tri_all(idx: &Index, b: u32, f: &Filter, mask: u64) -> Tri {
         }
         out
     }
+}
+
+/// Filter `f` over block `b` of an encoded column: from its codes when it can, else row by row.
+#[inline(never)]
+fn coded_tri(col: &crate::column::ColumnData, b: u32, f: &Filter, valid: u64, mask: u64) -> Tri {
+    if let Some((t, u)) = col.code_filter(b, f, valid & mask) {
+        return Tri { t, u };
+    }
+    let (mut out, mut rows) = (Tri::default(), valid & mask);
+    while rows != 0 {
+        let r = rows.trailing_zeros();
+        rows &= rows - 1;
+        match filter_row(f, &col.value((b << SHIFT | r) as usize)) {
+            Some(true) => out.t |= 1 << r,
+            None => out.u |= 1 << r,
+            Some(false) => {}
+        }
+    }
+    out
 }
 
 /// Filter `f`'s answer for all of block `b` from its summary, when the summary proves it: no

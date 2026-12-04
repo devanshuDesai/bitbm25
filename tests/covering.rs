@@ -790,13 +790,17 @@ mod encoded {
         let (enc, plain) = (parts(&rows, false), parts(&rows, true));
         let live: Vec<Row> = rows.iter().filter(|r| !r.excluded).cloned().collect();
         let ids = |ps: &[Part], p: Pred| -> Vec<u64> { let mut v: Vec<u64> = Search::new(ps.to_vec(), p).unwrap().cursor().map(|r| r.unwrap().0).collect(); v.sort(); v };
+        let leaf = |w: &str| Pred::Leaf { field: 0, query: bitbm25::Query::Term(w.into()), weight: bitbm25::Weighting::Bm25 };
         for f in filters() {
-            for p in [Pred::Filter(f.clone()), Pred::Not(Box::new(Pred::Filter(f.clone())))] {
+            // alone (whole blocks), and beside a leaf (the fused path: a few candidate rows a block)
+            for p in [Pred::Filter(f.clone()), Pred::Not(Box::new(Pred::Filter(f.clone()))), Pred::And(vec![leaf("t1"), Pred::Filter(f.clone())]), Pred::And(vec![leaf("t3"), Pred::Not(Box::new(Pred::Filter(f.clone())))])] {
                 let (a, b) = (ids(&enc, p.clone()), ids(&plain, p.clone()));
                 assert_eq!(a, b, "{p:?}");
                 let mut want: Vec<u64> = oracle::search(&live, &kinds(), &p, &[]).into_iter().map(|x| x.0).collect();
                 want.sort();
                 assert_eq!(a, want, "oracle: {p:?}");
+                let top = |ps: &[Part]| -> Vec<(u64, u32)> { Search::new(ps.to_vec(), p.clone()).unwrap().top_k(10).unwrap().into_iter().map(|(i, s)| (i, s.to_bits())).collect() };
+                assert_eq!(top(&enc), top(&plain), "top 10: {p:?}");
             }
         }
         // column orders equal, both directions and NULL placements

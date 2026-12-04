@@ -69,6 +69,7 @@ const CACHE_CAP: usize = if cfg!(test) { 4 << 10 } else { 16 << 20 };
 /// Where an encoded column's parts sit in its sections.
 #[derive(Clone, Copy, Debug)]
 struct Coded {
+    scalar_packed: bool,  // a scalar column of numeric codes (no dictionary): `cmp_few` applies
     elems: Seq,           // in `vals`: one code per element (a row, for a scalar column)
     dict: Option<Dict>,   // in `vals`, before `elems`: a `DICT` column's dictionary
     starts: Option<Seq>,  // in `raw_offs`: a multi-valued column's element starts, rows + 1
@@ -236,6 +237,7 @@ fn float_of(k: u64) -> f64 {
 
 /// `v`'s code in its kind's order-preserving code space; None if it has none (a numeric special
 /// or one past i64, a NaN of other bits than `f64::NAN`, a keyword: those are dictionary codes).
+#[inline]
 fn code_of(v: &Value) -> Option<u64> {
     match *v {
         Value::Int(i) | Value::Time(i) => Some(i as u64 ^ SIGN),
@@ -998,7 +1000,7 @@ impl ColumnData {
                     }
                     (None, 0)
                 };
-                Some(Coded { elems, dict, starts, row_nulls })
+                Some(Coded { scalar_packed: !spec.multi && dict.is_none(), elems, dict, starts, row_nulls })
             }
             [o, t, ..] if [o, t].iter().all(|t| (PLAIN..=FLOAT_PACKED).contains(t)) => return Err(invalid(format!("a column of {:?} with encodings {o} and {t}", spec.kind))),
             [o, t, ..] => return Err(crate::incompatible("column encoding", if (PLAIN..=FLOAT_PACKED).contains(&o) { t } else { o } as u32, PLAIN as u32..=FLOAT_PACKED as u32)),
@@ -1044,6 +1046,12 @@ impl ColumnData {
         self.rows
     }
 
+    /// Whether the column is encoded (not `PLAIN`).
+    #[inline]
+    pub(crate) fn coded(&self) -> bool {
+        self.code.is_some()
+    }
+
     /// Each section's encoding tag.
     pub(crate) fn tags(&self) -> [u16; 4] {
         self.tags
@@ -1066,6 +1074,7 @@ impl ColumnData {
     }
 
     /// The block headers of sequence `seq` (in `b`; `which`: 0 elements, 1 row starts), read once.
+    #[inline]
     fn heads_of(&self, seq: &Seq, b: &[u8], which: usize) -> &[Head] {
         self.heads[which].get_or_init(|| {
             if seq.blocks().saturating_mul(std::mem::size_of::<Head>()) > CACHE_CAP {
@@ -1104,6 +1113,82 @@ impl ColumnData {
         }
         let v = if w == 64 { v } else { v & ((1 << w) - 1) };
         Some(h.min.wrapping_add(seq.gcd.wrapping_mul(v)))
+    }
+
+    /// A comparison over block `k` of an encoded scalar column, as code ranges `[lo, hi)` that pass
+    /// (an empty one `(0, 0)`): TRUE rows and NULL rows among `want`. Few candidate rows are read
+    /// one by one; else the block's packed offsets are unpacked at once and compared, branch-free,
+    /// against the ranges turned into offset space (`(code − min) / gcd`) once per block.
+    #[inline]
+    fn cmp_block(&self, c: &Coded, k: usize, want: u64, ranges: &[(u128, u128); 2]) -> (u64, u64) {
+        let Some(h) = self.head(&c.elems, &self.vals, 0, k).filter(|h| h.width <= 64) else { return (0, want) }; // corrupt: NULL
+        let len = c.elems.n.saturating_sub(k * 64).min(64);
+        let all = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
+        let present = want & all & !h.nulls;
+        let nulls = want & !present;
+        let w = h.width as usize;
+        if w == 0 || w == 64 {
+            // one value (or full-width codes): each row's code against the ranges directly
+            let pass = |x: u128| ranges.iter().any(|&(lo, hi)| lo <= x && x < hi);
+            if w == 0 {
+                return (if pass(h.min as u128) { present } else { 0 }, nulls);
+            }
+            let (mut t, mut m) = (0u64, present);
+            while m != 0 {
+                let r = m.trailing_zeros() as usize;
+                m &= m - 1;
+                match self.code_at(c, k * 64 + r) {
+                    Some(x) => t |= (pass(x as u128) as u64) << r,
+                    None => return (0, want),
+                }
+            }
+            return (t, nulls);
+        }
+        // the ranges in offset space, once: code min + gcd·p is in [lo, hi) iff p is in [a, a + span)
+        let (g, min) = (c.elems.gcd, h.min);
+        let limit = 1u64 << w;
+        // in u64 (a bound past the codes is past every offset); one division only when gcd > 1
+        let to_offset = |x: u128| match u64::try_from(x) {
+            Ok(x) if x <= min => 0,
+            Ok(x) if g == 1 => (x - min).min(limit),
+            Ok(x) => (x - min).div_ceil(g).min(limit),
+            Err(_) => limit,
+        };
+        let span = |(lo, hi): (u128, u128)| if hi == 0 { (0, 0) } else { let a = to_offset(lo); (a, to_offset(hi).saturating_sub(a)) };
+        let (s0, s1) = (span(ranges[0]), span(ranges[1]));
+        let hit = |p: u64| ((p.wrapping_sub(s0.0) < s0.1) | (p.wrapping_sub(s1.0) < s1.1)) as u64;
+        let mask = (1u64 << w) - 1;
+        // the block's packed words, bounds-checked once
+        let nn = len - (h.nulls & all).count_ones() as usize;
+        let Some(ws) = self.vals.get(h.at..h.at + (nn * w).div_ceil(64) * 8) else { return (0, want) };
+        let at = |i: usize| ws.get(i * 8..i * 8 + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().expect("8 bytes")));
+        if present.count_ones() <= 16 || h.nulls != 0 {
+            // few rows (or NULLs among them): each one's offset where it is
+            let (mut t, mut m) = (0u64, present);
+            while m != 0 {
+                let r = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let e = if h.nulls == 0 { r } else { r - (h.nulls & ((1u64 << r) - 1)).count_ones() as usize };
+                let bit = e * w;
+                let (i, sh) = (bit >> 6, bit & 63);
+                let p = ((at(i) >> sh) | ((at(i + 1) << 1) << (63 - sh))) & mask;
+                t |= hit(p) << r;
+            }
+            return (t, nulls);
+        }
+        // many rows, no NULL: the block's words once, every offset unpacked and compared
+        let mut words = [0u64; 65];
+        for (i, x) in words.iter_mut().enumerate().take((len * w).div_ceil(64)) {
+            *x = at(i);
+        }
+        let mut t = 0u64;
+        for r in 0..64 {
+            let bit = r * w;
+            let (i, sh) = (bit >> 6, bit & 63);
+            let p = ((words[i] >> sh) | ((words[i + 1] << 1) << (63 - sh))) & mask;
+            t |= hit(p) << r;
+        }
+        (t & present, nulls)
     }
 
     /// `= ANY` filters (`Cmp`, `In`) and `&&` over an encoded array column, from each row's element
@@ -1292,19 +1377,9 @@ impl ColumnData {
     /// read straight from its bytes: what filters compare without decoding a `Value`.
     #[inline]
     pub(crate) fn number(&self, row: usize) -> Number {
+        // PLAIN only: an encoded column's filters take `code_filter` (its `offs` are empty: NULL)
         let b = match self.stride {
-            0 => match &self.code {
-                None => ColumnData::slice(&self.vals, &self.offs, row),
-                Some(c) => {
-                    return match (if self.spec.multi { None } else { self.code_at(c, row) }, &self.spec.kind, self.spec.multi) {
-                        (_, _, true) => Number::Other,
-                        (None, ..) => Number::Null,
-                        (Some(x), ColumnKind::Float, _) => Number::Float(float_of(x)),
-                        (Some(x), ColumnKind::Int | ColumnKind::Date | ColumnKind::Timestamp | ColumnKind::TimestampTz, _) => Number::Int((x ^ SIGN) as i64),
-                        _ => Number::Other,
-                    };
-                }
-            },
+            0 => ColumnData::slice(&self.vals, &self.offs, row),
             w => self.vals.get(row * w..row * w + w).unwrap_or(&[]),
         };
         let at = |n: usize| b.get(1..1 + n);
@@ -1464,6 +1539,7 @@ impl ColumnData {
     /// Where constant `c` falls among this column's codes: how many codes sort strictly below
     /// it, and how many at or below it (equal codes lie between). Floats: both zeros are one
     /// value. None when `c` has no code (a numeric special, a NaN of other bits, another kind).
+    #[inline]
     fn bounds(&self, c: &Value) -> Option<(u128, u128)> {
         let coded = self.code.as_ref()?;
         Some(match (c, &coded.dict) {
@@ -1481,13 +1557,79 @@ impl ColumnData {
         })
     }
 
+    /// `code op value` over the few rows `want` of block `b` of a packed scalar column (not a
+    /// dictionary's, not a float zero): each row's code read where it is and compared as u64,
+    /// with nothing set up per block but its header. None when this path doesn't apply.
+    #[inline]
+    pub(crate) fn cmp_few(&self, b: u32, op: crate::CmpOp, value: &Value, want: u64) -> Option<(u64, u64)> {
+        use crate::CmpOp;
+        let c = self.code.as_ref().filter(|c| c.scalar_packed)?;
+        let k = match *value {
+            Value::Float(x) if x == 0.0 => return None, // both zeros: `code_filter`
+            ref v => code_of(v)?,
+        };
+        let h = self.head(&c.elems, &self.vals, 0, b as usize)?;
+        let w = h.width as usize;
+        if w > 64 {
+            return Some((0, want)); // corrupt: NULL
+        }
+        let rows = if (b as usize + 1) * 64 <= c.elems.n { !0u64 } else { (1u64 << (c.elems.n - (b as usize) * 64).min(63)) - 1 };
+        let present = want & rows & !h.nulls;
+        let mask = if w == 64 { !0 } else { (1u64 << w) - 1 };
+        let ws = &self.vals[h.at.min(self.vals.len())..];
+        let at = |i: usize| ws.get(i * 8..i * 8 + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().expect("8 bytes")));
+        let (mut t, mut m) = (0u64, present);
+        while m != 0 {
+            let r = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let x = if w == 0 {
+                h.min
+            } else {
+                let e = if h.nulls == 0 { r } else { r - (h.nulls & ((1u64 << r) - 1)).count_ones() as usize };
+                let bit = e * w;
+                let (i, sh) = (bit >> 6, bit & 63);
+                let mut p = at(i) >> sh;
+                if sh + w > 64 {
+                    p |= at(i + 1) << (64 - sh);
+                }
+                h.min.wrapping_add(c.elems.gcd.wrapping_mul(p & mask))
+            };
+            let pass = match op {
+                CmpOp::Eq => x == k,
+                CmpOp::Ne => x != k,
+                CmpOp::Lt => x < k,
+                CmpOp::Le => x <= k,
+                CmpOp::Gt => x > k,
+                CmpOp::Ge => x >= k,
+            };
+            t |= (pass as u64) << r;
+        }
+        Some((t, want & !present))
+    }
+
     /// Filter `f` over block `b` of an encoded scalar column, from the block's codes alone: the
     /// rows TRUE and the rows UNKNOWN among `valid`. None when `f` or the column has no code path.
+    #[inline]
     pub(crate) fn code_filter(&self, b: u32, f: &crate::Filter, valid: u64) -> Option<(u64, u64)> {
         use crate::{CmpOp, Filter};
         let coded = self.code.as_ref()?;
         if self.spec.multi {
             return self.array_code_filter(coded, b, f, valid);
+        }
+        if let Filter::Cmp { op, value, .. } = f {
+            if !matches!(value, Value::Null) {
+                let (below, upto) = self.bounds(value)?;
+                const TOP: u128 = u128::MAX;
+                let ranges = match op {
+                    CmpOp::Eq => [(below, upto), (0, 0)],
+                    CmpOp::Ne => [(0, below), (upto, TOP)],
+                    CmpOp::Lt => [(0, below), (0, 0)],
+                    CmpOp::Le => [(0, upto), (0, 0)],
+                    CmpOp::Gt => [(upto, TOP), (0, 0)],
+                    CmpOp::Ge => [(below, TOP), (0, 0)],
+                };
+                return Some(self.cmp_block(coded, b as usize, valid, &ranges));
+            }
         }
         let mut codes = [0u64; 64];
         let present = self.codes_of(coded, b as usize, valid, &mut codes);
