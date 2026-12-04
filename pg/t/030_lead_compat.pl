@@ -83,5 +83,45 @@ while (my $line = <$qf>) {
 }
 cmp_ok($same, '>=', 60, "$same comparisons with Lead");
 cmp_ok($refused, '>=', 10, "$refused refusals");
+
+# several predicates on one index: pg_bitbm25 has one (title, body) index, Lead one index on each
+# column (title is each row's neighbour's body); AND, OR and NOT over pairs of the supported
+# queries return the same rows from both
+$node->safe_psql('postgres', qq{
+	CREATE TABLE docs2 AS SELECT id, lag(body, 1, 'none') OVER (ORDER BY id) AS title, body FROM docs;
+	\\copy (SELECT id, title, body FROM docs2 ORDER BY id) TO '$dir/docs2.csv' (FORMAT csv, FORCE_QUOTE *)
+	CREATE INDEX docs2_idx ON docs2 USING bitbm25 (title, body);
+});
+($out, $err) = lead(qq{
+	DROP TABLE IF EXISTS docs2;
+	CREATE TABLE docs2 (id int, title text, body text);
+	\\copy docs2 FROM '$dir/docs2.csv' (FORMAT csv)
+	CREATE INDEX docs2_title ON docs2 USING tin (title);
+	CREATE INDEX docs2_body ON docs2 USING tin (body);
+	SELECT count(*) FROM docs2;
+});
+is($out, '20000', "Lead holds docs2 ($err)");
+# Runs SQL on Lead with psql variables q1 and q2 set; returns (stdout, stderr).
+sub lead2 {
+	my ($sql, $q1, $q2) = @_;
+	my ($o, $e) = ('', '');
+	IPC::Run::run(['psql', '-XAtq', '-h', '127.0.0.1', '-p', $ENV{LEAD_PORT}, '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', '-v', "q1=$q1", '-v', "q2=$q2", '-f', '-'], '<', \$sql, '>', \$o, '2>', \$e);
+	chomp $o;
+	return ($o, $e);
+}
+open($qf, '<:encoding(UTF-8)', 't/lead_queries.txt') or die "queries: $!";
+my @supported = map { chomp; my ($e, $q) = split /\t/, $_, 2; ($e // '') eq 'same' ? ($q) : () } grep { !/^#/ && $_ ne "\n" } <$qf>;
+my $pairs = 0;
+for my $i (0 .. $#supported - 1) {
+	my ($q1, $q2) = @supported[$i, $i + 1];
+	for my $where ("title ==> :'q1' AND body ==> :'q2'", "title ==> :'q1' OR body ==> :'q2'", "NOT (body ==> :'q2')") {
+		my $sql = "SELECT count(*) || ' rows ' || coalesce(md5(string_agg(id::text, ',' ORDER BY id)), '') FROM docs2 WHERE $where";
+		my ($ret, $ours, $our_err) = $node->psql('postgres', $sql, extra_params => ['-v', "q1=$q1", '-v', "q2=$q2"]);
+		my ($theirs, $their_err) = lead2("SET enable_seqscan = off;\n$sql;", $q1, $q2);
+		is($ret == 0 ? $ours : "error: $our_err", $their_err eq '' ? $theirs : "error: $their_err", "docs2: $where with $q1 / $q2");
+		$pairs++;
+	}
+}
+cmp_ok($pairs, '>=', 60, "$pairs several-predicate comparisons with Lead");
 $node->stop;
 done_testing();
