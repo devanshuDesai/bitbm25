@@ -660,7 +660,8 @@ Owns, alone in its wave: `pg/src/build.rs`, `pg/src/scan/exec.rs`, `pg/src/scan/
 `pg/src/am.rs` (`amcanbuildparallel`), `pg/src/scale.rs` (new: GUCs, `prewarm`; one `mod` line),
 `pg/src/scale_tests.rs`, its TAP tests, `packaging/`; in `pg/src/sql.rs`, `score_bound_part` and the
 parallel markers (Functions' file in wave 3; this piece is alone in wave 4); in `src/`: `Cursor::values`,
-`Cursor::counters`, `Search::with_counters`, `Search::cursor_from`, `Segment::column_bounds`,
+`Cursor::counters`, `Search::with_counters`, `Search::counters`, `Search::cursor_from`,
+`Segment::column_bounds`,
 `segment_keep`'s `IsNull`/`In` arms and NULL-only segments (`src/scan.rs`) (`src/lib.rs`) and the
 counters in `src/scan.rs`'s block loop; in open-search-bench: `bench/gate.py` (`--instr`, wave
 reports), `bench/cloud/setup.sh`, `bench/calibrate.py`, `bench/writes.py`, `bench/reports/`.
