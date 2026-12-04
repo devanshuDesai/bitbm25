@@ -643,24 +643,40 @@ unsafe fn deparse(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, 
 /// Whether `left` (a `==>`'s left side) is a text field of `index`: any key column, or a jsonb
 /// path on one of its jsonb columns.
 pub(crate) unsafe fn leaf_matches(index: *mut pg_sys::IndexOptInfo, left: *mut pg_sys::Node) -> bool {
-    // SAFETY: the planner's index info.
+    // SAFETY: the planner's index info and nodes read by their tags.
     unsafe {
         let n = strip(left);
         if (0..(*index).nkeycolumns).any(|c| pg_sys::match_index_to_operand(n, c, index)) {
             return true;
         }
-        // a jsonb path: its innermost operand is a key column
-        let mut cur = n;
-        while tag(cur) == pg_sys::NodeTag::T_OpExpr {
-            match args2(cur) {
-                Some((l, _)) => cur = strip(l),
-                None => return false,
-            }
-            if (0..(*index).nkeycolumns).any(|c| pg_sys::match_index_to_operand(cur, c, index)) {
-                return true;
-            }
+        // a jsonb path: `->>`/`#>>` with constant keys over `->` with constant keys over a jsonb
+        // key column, nothing else (an expression over a column is not that column)
+        if tag(n) != pg_sys::NodeTag::T_OpExpr {
+            return false;
         }
-        false
+        let Some((mut cur, key)) = args2(n) else { return false };
+        let ok = match pg_sys::get_opcode((*n.cast::<pg_sys::OpExpr>()).opno).to_u32() {
+            pg_sys::F_JSONB_OBJECT_FIELD_TEXT => const_text(key).is_some(),
+            pg_sys::F_JSONB_EXTRACT_PATH_TEXT => const_text_array(key).is_some(),
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+        loop {
+            cur = strip(cur);
+            if (0..(*index).nkeycolumns).any(|c| pg_sys::match_index_to_operand(cur, c, index)) {
+                return pg_sys::exprType(cur) == pg_sys::JSONBOID;
+            }
+            if tag(cur) != pg_sys::NodeTag::T_OpExpr || pg_sys::get_opcode((*cur.cast::<pg_sys::OpExpr>()).opno).to_u32() != pg_sys::F_JSONB_OBJECT_FIELD {
+                return false;
+            }
+            let Some((l, k)) = args2(cur) else { return false };
+            if const_text(k).is_none() {
+                return false;
+            }
+            cur = l;
+        }
     }
 }
 

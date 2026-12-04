@@ -42,4 +42,30 @@ mod tests {
         Spi::run("INSERT INTO d VALUES ('apple', 'pie')").unwrap();
         Spi::run("SELECT * FROM d WHERE title ==> 'apple'").unwrap();
     }
+
+    // A `==>` is answered only from the index field it names (security review of Task 6): an
+    // expression over an indexed column is not that column, and a two-column index is refused
+    // at scan until the executor searches each leaf's own field (Task 11).
+    #[pg_test(error = "==> on t.(expression) needs a bitbm25 index on that column")]
+    fn expression_over_indexed_column_is_not_the_column() {
+        Spi::run("CREATE TABLE t (body text); INSERT INTO t VALUES ('apple'), ('pear'); CREATE INDEX ON t USING bitbm25 (body)").unwrap();
+        // body || 'x' analyzes to applex / pearx: never answered from body's postings
+        Spi::run("SELECT count(*) FROM t WHERE (body || 'x') ==> 'apple'").unwrap();
+    }
+
+    #[pg_test(error = "bitbm25 indexes on more than one column are not supported yet")]
+    fn second_field_never_answered_from_the_first() {
+        Spi::run("CREATE TABLE d (title text, body text); SELECT bitbm25.test_allow_any_shape(true); CREATE INDEX ON d USING bitbm25 (title, body); SELECT bitbm25.test_allow_any_shape(false)").unwrap();
+        Spi::run("INSERT INTO d VALUES ('apple', 'pear')").unwrap();
+        Spi::run("SELECT count(*) FROM d WHERE body ==> 'apple'").unwrap();
+    }
+
+    /// count(*) is answered by the index only for exactly one top-level ==>; any other shape of
+    /// its one restriction is never read as one (it plans the ordinary Aggregate).
+    #[pg_test]
+    fn count_mode_only_for_a_plain_match() {
+        Spi::run("CREATE TABLE t (body text); INSERT INTO t VALUES ('apple'), ('pear'); CREATE INDEX ON t USING bitbm25 (body)").unwrap();
+        let plan = Spi::get_one::<pgrx::Json>("EXPLAIN (FORMAT JSON) SELECT count(*) FROM t WHERE (body ==> 'apple') IS NOT TRUE").unwrap().unwrap().0.to_string();
+        assert!(!plan.contains("bitbm25 count"), "{plan}");
+    }
 }
