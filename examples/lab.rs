@@ -64,7 +64,7 @@ fn main() -> std::io::Result<()> {
             println!("{:.1} qps", n as f64 / t0.elapsed().as_secs_f64());
         }
         Some("expand") => {
-            let (idx, locked) = (Index::open(&args[2])?, args[3].parse::<u8>().unwrap());
+            let (idx, locked) = (Index::open(&args[2])?, args[3].parse::<u32>().unwrap());
             for text in &args[4..] {
                 let mut q = Query::parse(&Analyzer::whitespace(), text)?;
                 if let Query::Fuzzy { prefix, .. } = &mut q {

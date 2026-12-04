@@ -3047,7 +3047,7 @@ mod tests {
     }
 
     /// Pattern queries; a fuzzy one is (term, distance, locked prefix, transpositions).
-    fn patterns_of(prefixes: &[&str], wildcards: &[&str], fuzzies: &[(&str, u8, u8, bool)], regexes: &[&str]) -> Vec<Query> {
+    fn patterns_of(prefixes: &[&str], wildcards: &[&str], fuzzies: &[(&str, u32, u32, bool)], regexes: &[&str]) -> Vec<Query> {
         let mut all: Vec<Query> = prefixes.iter().map(|s| Query::Prefix(s.to_string())).collect();
         all.extend(wildcards.iter().map(|s| Query::Wildcard(s.to_string())));
         for &(term, distance, prefix, transpositions) in fuzzies {
@@ -3182,7 +3182,7 @@ mod tests {
         let c = c.finish_index();
         assert_eq!(merge(&[(&a, &[]), (&c, &[])]).err().map(|e| e.kind()), Some(io::ErrorKind::InvalidInput));
         // a bad pattern is refused by every way in, wherever it sits in the query
-        let bad = [Query::Regex("t(".into()), Query::Fuzzy { term: "t0".into(), distance: 3, prefix: 0, transpositions: true }];
+        let bad = [Query::Regex("t(".into()), Query::Wildcard("t*".repeat(200))];
         for q in bad.into_iter().flat_map(|p| [Query::Or(vec![q.clone(), p.clone()]), p]) {
             let views = [(&a, &[][..])];
             let errors = [

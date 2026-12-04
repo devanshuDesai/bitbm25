@@ -41,11 +41,11 @@ pub enum Query {
     /// Any term this pattern matches whole: `*` stands for any run of characters (none too) and `?`
     /// for any one character.
     Wildcard(String),
-    /// Any term within `distance` edits (1 or 2) of `term` whose first `prefix` characters are the
+    /// Any term within `distance` edits (any number) of `term` whose first `prefix` characters are the
     /// same as `term`'s (all of them, if it has fewer). An edit inserts, removes or replaces one
     /// character or, with `transpositions`, swaps two neighbours that are not edited again: `ca` is
     /// three edits from `abc`, as in Lucene. Characters are Unicode scalar values, not bytes.
-    Fuzzy { term: String, distance: u8, prefix: u8, transpositions: bool },
+    Fuzzy { term: String, distance: u32, prefix: u32, transpositions: bool },
     /// Any term this regular expression (the `regex` crate's syntax) matches whole.
     Regex(String),
     /// The query, each term it scores with weighted by this factor (any finite number; nested
@@ -133,6 +133,18 @@ impl Query {
         }
         let q = q.unwrap_or(Query::Or(vec![]));
         q.check()?;
+        // this syntax's fuzzy terms allow one or two edits (`word~`, `word~2`)
+        fn far(q: &Query) -> Option<u32> {
+            match q {
+                Query::Fuzzy { distance, .. } if !(1..=2).contains(distance) => Some(*distance),
+                Query::And(qs) | Query::Or(qs) => qs.iter().find_map(far),
+                Query::Not(q) | Query::Boost(q, _) => far(q),
+                _ => None,
+            }
+        }
+        if let Some(d) = far(&q) {
+            return Err(bad_input(format!("a fuzzy term allows 1 or 2 edits, not {d}")));
+        }
         Ok(q)
     }
 
@@ -200,7 +212,7 @@ impl Query {
     }
 
     /// Refuses nesting deeper than `MAX_DEPTH`, a NOT anywhere but under an AND with a positive
-    /// child, a fuzzy distance other than 1 or 2, a regex that doesn't compile and a wildcard longer
+    /// child, a regex that doesn't compile and a wildcard longer
     /// than `MAX_WILDCARD`. The search functions call it too; hosts that build queries in code can
     /// call it first.
     pub fn check(&self) -> io::Result<()> {
@@ -338,7 +350,7 @@ impl Query {
     }
 
     /// For a prefix, wildcard, fuzzy or regex node, what tests a term against it; None for the
-    /// other kinds. Fails on a fuzzy distance other than 1 or 2, a regex that doesn't compile and a
+    /// other kinds. Fails on a regex that doesn't compile and a
     /// wildcard longer than `MAX_WILDCARD`.
     pub(crate) fn pattern(&self) -> io::Result<Option<Pattern>> {
         let (prefix, kind) = match self {
@@ -353,11 +365,8 @@ impl Query {
                 (start, Kind::Wildcard(middle.into(), end.into()))
             }
             Query::Fuzzy { term, distance, prefix, transpositions } => {
-                if !(1..=2).contains(distance) {
-                    return Err(bad_input(format!("a fuzzy term allows 1 or 2 edits, not {distance}")));
-                }
                 let locked = term.char_indices().nth(*prefix as usize).map_or(term.len(), |(at, _)| at);
-                (&term[..locked], Kind::Fuzzy(Edits::new(term, *distance as usize, *transpositions)))
+                (&term[..locked], Kind::Fuzzy(Edits::new(term, *distance, *transpositions)))
             }
             Query::Regex(pattern) => {
                 let bad = |e: &dyn std::fmt::Display| bad_input(format!("bad regex /{pattern}/: {e}"));
@@ -520,63 +529,88 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
     }
 }
 
-/// Tests terms for being within a few edits of one term.
+/// Tests terms for being within `max` edits of one term (any `max`).
 ///
 /// The edit distances between a term's first i characters and the query's first j are kept in a row
-/// per i, each needing only the row before it (two with transpositions). Once a row holds nothing
-/// within `max`, no term starting with those i characters can match. So testing terms in sorted
-/// order costs little: the rows of the characters a term shares with the last one are kept, and a
-/// term that starts with characters already found too far is refused without being read.
+/// per i, each needing only the row before it (two with transpositions). Row i holds only the
+/// cells `j` within `max` of `i` (and within the query): the others are more than `max` edits away.
+/// Once a row holds nothing within `max`, no term starting with those i characters can match. So
+/// testing terms in sorted order costs little: the rows of the characters a term shares with the
+/// last one are kept, and a term that starts with characters already found too far is refused
+/// without being read. Cells are u32, added with saturation, so no distance wraps.
 #[derive(Clone)]
 struct Edits {
     term: Vec<char>,
-    max: usize,
+    max: u32, // at most u32::MAX - 1, so `max + 1` (too far) fits
     transpositions: bool,
     // The last term tested, as far as it was read: its characters and their bytes.
     chars: Vec<char>,
     bytes: Vec<u8>,
-    /// A row after none, one, two... of `chars`. Row i has `2 * max + 1` cells, for the query's first
-    /// `i - max ..= i + max` characters: the others are more than `max` edits away, as is any cell
-    /// whose value is `max + 1`.
-    rows: Vec<u8>,
+    /// Row i's cells, for the query's first `lo(i) ..= hi(i)` characters, start at `starts[i]`.
+    rows: Vec<u32>,
+    starts: Vec<usize>,
     dead: bool, // the last row holds nothing within `max`
     died: bool, // ...which the term just tested is the one to have shown
 }
 
+/// Most cells a term's rows may take before it is tested alone, in three rows, instead of kept
+/// for the terms after it (a long literal against a long term at a large distance).
+const MAX_EDIT_CELLS: u64 = 1 << 22;
+
 impl Edits {
-    fn new(term: &str, max: usize, transpositions: bool) -> Edits {
+    fn new(term: &str, max: u32, transpositions: bool) -> Edits {
         let term: Vec<char> = term.chars().collect();
+        let max = max.min(u32::MAX - 1);
+        let mut e = Edits { term, max, transpositions, chars: Vec::new(), bytes: Vec::new(), rows: Vec::new(), starts: vec![0], dead: false, died: false };
         // before any character, the query's first j characters are j insertions away
-        let first = |k: usize| if (max..=max + term.len()).contains(&k) { k - max } else { max + 1 };
-        let rows = (0..2 * max + 1).map(|k| first(k) as u8).collect();
-        Edits { term, max, transpositions, chars: Vec::new(), bytes: Vec::new(), rows, dead: false, died: false }
+        let hi = e.hi(0);
+        e.rows.extend((0..=hi).map(|j| j as u32));
+        e
+    }
+
+    fn lo(&self, i: usize) -> usize {
+        i.saturating_sub(self.max as usize)
+    }
+
+    fn hi(&self, i: usize) -> usize {
+        self.term.len().min(i.saturating_add(self.max as usize))
+    }
+
+    /// Row i's cell for the query's first j characters (too far if the row doesn't hold it).
+    fn get(&self, i: usize, j: usize) -> u32 {
+        let (lo, hi) = (self.lo(i), self.hi(i));
+        if j < lo || j > hi {
+            return self.max + 1;
+        }
+        self.rows[self.starts[i] + j - lo]
     }
 
     /// Adds the row for one more character of the term being tested; false if it holds nothing
     /// within `max`.
     fn push(&mut self, c: char) -> bool {
-        let (max, width, far) = (self.max, 2 * self.max + 1, self.max as u8 + 1);
-        let (i, at) = (self.chars.len() + 1, self.rows.len()); // this row's number, and where it starts
+        let far = self.max + 1;
+        let i = self.chars.len() + 1;
+        let (lo, hi) = (self.lo(i), self.hi(i));
+        let at = self.rows.len();
+        self.starts.push(at);
         let mut alive = false;
-        for k in 0..width {
-            // the cell for the query's first j characters, where j = i + k - max
-            let cell = match (i + k).checked_sub(max) {
-                Some(0) => i as u8,
-                Some(j) if j <= self.term.len() => {
-                    let above = at - width;
-                    let mut edits = self.rows[above + k] + (c != self.term[j - 1]) as u8; // `c` replaces, or is, the query's
-                    if k + 1 < width {
-                        edits = edits.min(self.rows[above + k + 1] + 1); // `c` is one too many
-                    }
-                    if k > 0 {
-                        edits = edits.min(self.rows[at + k - 1] + 1); // the query's character is missing
+        for j in lo..=hi.max(lo) {
+            if j > hi {
+                break; // past the query: an empty row
+            }
+            let cell = match j {
+                0 => (i as u64).min(far as u64) as u32,
+                _ => {
+                    let mut edits = self.get(i - 1, j - 1).saturating_add((c != self.term[j - 1]) as u32); // `c` replaces, or is, the query's
+                    edits = edits.min(self.get(i - 1, j).saturating_add(1)); // `c` is one too many
+                    if j > lo {
+                        edits = edits.min(self.rows[at + j - 1 - lo].saturating_add(1)); // the query's character is missing
                     }
                     if self.transpositions && i > 1 && j > 1 && c == self.term[j - 2] && self.chars[i - 2] == self.term[j - 1] {
-                        edits = edits.min(self.rows[above - width + k] + 1); // the last two are swapped
+                        edits = edits.min(self.get(i - 2, j - 2).saturating_add(1)); // the last two are swapped
                     }
                     edits.min(far)
                 }
-                _ => far, // before or past the query
             };
             alive |= cell < far;
             self.rows.push(cell);
@@ -588,6 +622,16 @@ impl Edits {
 
     fn within(&mut self, term: &[u8]) -> bool {
         self.died = false;
+        let Ok(text) = std::str::from_utf8(term) else { return false };
+        // by length alone: a term that many characters longer or shorter is too far, and any term
+        // is within the longer length of the two
+        let (n, m) = (self.term.len(), text.chars().count());
+        if n.abs_diff(m) > self.max as usize {
+            return false;
+        }
+        if self.max as usize >= n.max(m) {
+            return true;
+        }
         let shared = term.iter().zip(&self.bytes).take_while(|(a, b)| a == b).count();
         if self.dead && shared == self.bytes.len() {
             return false;
@@ -598,20 +642,45 @@ impl Edits {
             at += self.chars[keep].len_utf8();
             keep += 1;
         }
+        let width = (self.hi(m) - self.lo(m) + 1) as u64;
+        if width * (m as u64 + 1) > MAX_EDIT_CELLS {
+            return self.alone(text); // ponytail: no reuse for huge rows; the work stays n·m
+        }
         self.chars.truncate(keep);
         self.bytes.truncate(at);
-        self.rows.truncate((keep + 1) * (2 * self.max + 1));
+        self.rows.truncate(self.starts[keep + 1..].first().copied().unwrap_or(self.rows.len()));
+        self.starts.truncate(keep + 1);
         self.dead = false;
-        let Ok(rest) = std::str::from_utf8(&term[at..]) else { return false };
-        for c in rest.chars() {
+        for c in text[at..].chars() {
             if !self.push(c) {
                 (self.dead, self.died) = (true, true);
                 return false;
             }
         }
-        // The last row's cell for the whole query, if the lengths are close enough for it to have one.
-        let (n, m) = (self.chars.len(), self.term.len());
-        n.abs_diff(m) <= self.max && self.rows[self.rows.len() - 1 - (n + self.max - m)] <= self.max as u8
+        self.get(m, n) <= self.max
+    }
+
+    /// The distance test for one term without keeping its rows: three full rows.
+    fn alone(&self, text: &str) -> bool {
+        let n = self.term.len();
+        let (far, mut before, mut last): (u32, Vec<u32>, Vec<u32>) = (self.max + 1, Vec::new(), (0..=n as u32).collect());
+        let mut prev = None;
+        for (i, c) in text.chars().enumerate().map(|(i, c)| (i + 1, c)) {
+            let mut row = vec![far; n + 1];
+            row[0] = (i as u64).min(far as u64) as u32;
+            for j in 1..=n {
+                let mut e = last[j - 1].saturating_add((c != self.term[j - 1]) as u32).min(last[j].saturating_add(1)).min(row[j - 1].saturating_add(1));
+                if self.transpositions && i > 1 && j > 1 && c == self.term[j - 2] && prev == Some(self.term[j - 1]) {
+                    e = e.min(before[j - 2].saturating_add(1));
+                }
+                row[j] = e.min(far);
+            }
+            if row.iter().all(|&x| x >= far) {
+                return false;
+            }
+            (before, last, prev) = (last, row, Some(c));
+        }
+        last[n] <= self.max
     }
 }
 
@@ -783,7 +852,7 @@ impl<'a> Parser<'a> {
         // "word~" and "word~2"; any other number is refused by `check`
         let fuzzy = w.rsplit_once('~').filter(|(_, edits)| edits.bytes().all(|b| b.is_ascii_digit()));
         if let Some((term, edits)) = fuzzy.map(|(term, edits)| (a.normalize(term), edits)).filter(|(term, _)| !term.is_empty()) {
-            let distance = if edits.is_empty() { 1 } else { edits.parse().unwrap_or(u8::MAX) };
+            let distance = if edits.is_empty() { 1 } else { edits.parse().unwrap_or(u32::MAX) };
             return Some(Query::Fuzzy { term, distance, prefix: 0, transpositions: true });
         }
         join(a.terms(w).into_iter().map(Query::Term).collect(), Query::And)
@@ -970,7 +1039,7 @@ mod tests {
     fn chars(s: &str) -> Vec<char> {
         s.chars().collect()
     }
-    fn fuzzy(term: &str, distance: u8, prefix: u8, transpositions: bool) -> Query {
+    fn fuzzy(term: &str, distance: u32, prefix: u32, transpositions: bool) -> Query {
         Query::Fuzzy { term: term.into(), distance, prefix, transpositions }
     }
     /// Whether the pattern `q` matches `term`.
@@ -1072,9 +1141,11 @@ mod tests {
         assert!(hits(&fuzzy("日本語", 1, 0, true), "日本") && !hits(&fuzzy("日本語", 1, 0, true), "日"));
         assert!(hits(&fuzzy("éa", 1, 0, true), "aé") && hits(&fuzzy("éab", 1, 1, true), "éb"));
         assert!(!hits(&fuzzy("éab", 1, 1, true), "eab") && hits(&fuzzy("éab", 1, 0, true), "eab"));
-        for bad in [0, 3, 255] {
-            assert_eq!(fuzzy("color", bad, 0, true).check().unwrap_err().kind(), io::ErrorKind::InvalidInput, "{bad}");
+        for bad in ["color~0", "color~3", "color~255", "color~99999999999"] {
+            assert_eq!(Query::parse(&Analyzer::whitespace(), bad).unwrap_err().kind(), io::ErrorKind::InvalidInput, "{bad}");
         }
+        assert!(hits(&fuzzy("color", 0, 0, true), "color") && !hits(&fuzzy("color", 0, 0, true), "colon"));
+        assert!(hits(&fuzzy("color", 3, 0, false), "cl") && !hits(&fuzzy("color", 3, 0, false), "c"));
     }
 
     /// One matcher given many terms, in order or not, agrees with the textbook distance on each;
@@ -1091,7 +1162,7 @@ mod tests {
             // (edits allowed, swaps count as one, characters locked)
             let cases = [(1, false, 0), (1, true, 0), (2, false, 0), (2, true, 0), (1, true, 1), (2, true, 2), (2, false, 9)];
             for (max, swaps, locked) in cases {
-                let q = fuzzy(term, max as u8, locked as u8, swaps);
+                let q = fuzzy(term, max as u32, locked as u32, swaps);
                 let term = chars(term);
                 let near = |other: &str| {
                     let other = chars(other);
@@ -1115,6 +1186,51 @@ mod tests {
             }
         }
         assert!(tested > 100_000 && ruled_out > 10_000, "{tested} {ruled_out}");
+    }
+
+    /// Any distance and locked prefix, through one pattern over sorted terms (the incremental
+    /// path) and over shuffled ones: the textbook distance, with no cell wrapping.
+    #[test]
+    fn fuzzy_any_distance() {
+        let letters = ['a', 'b', 'é'];
+        let mut sorted = strings(&letters, 5);
+        sorted.push("ab".repeat(1500)); // 3,000 characters
+        sorted.push("é".repeat(1500));
+        sorted.sort_unstable();
+        let mut shuffled = sorted.clone();
+        shuffled.sort_by_key(|s| s.bytes().fold(7u64, |h, b| (h ^ b as u64).wrapping_mul(0x9E3779B97F4A7C15)));
+        let literals = ["", "a", "ab", "abé", "babab", &"ab".repeat(1400)];
+        for literal in literals {
+            let n = literal.chars().count() as u32;
+            for max in [0, 1, 2, 3, 254, 255, 2692, 10_000, u32::MAX] {
+                for locked in [0, n, n + 1, u32::MAX] {
+                    for swaps in [false, true] {
+                        let q = fuzzy(literal, max, locked, swaps);
+                        let lit = chars(literal);
+                        let near = |other: &str| {
+                            let other = chars(other);
+                            let lock = lit.len().min(locked as usize);
+                            other.starts_with(&lit[..lock]) && crate::tests::edits(&lit, &other, swaps) <= max as usize
+                        };
+                        for order in [&sorted, &shuffled] {
+                            let mut m = q.pattern().unwrap().unwrap();
+                            for other in order.iter().filter(|o| o.len() < 100 || literal.len() > 100 || max > 2) {
+                                assert_eq!(m.matches(other.as_bytes()), near(other), "{literal:.20} ~{locked}:{max} {swaps} on {other:.20}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// u8 cells would wrap here: 256 characters at distance 254 from "bb" are not within it.
+    #[test]
+    fn fuzzy_no_wrap() {
+        assert!(!hits(&fuzzy(&"a".repeat(256), 254, 0, false), "bb"));
+        assert!(hits(&fuzzy(&"a".repeat(256), 256, 0, false), "bb"));
+        assert!(!hits(&fuzzy(&"a".repeat(256), 255, 0, false), "bb"));
+        assert!(hits(&fuzzy("abc", 0, 0, false), "abc") && !hits(&fuzzy("abc", 0, 0, false), "abd"));
     }
 
     #[test]
@@ -1219,7 +1335,7 @@ mod tests {
         assert!(fuzzy("colour", 1, 0, true).matches(&row("a color")) && !fuzzy("colour", 1, 0, true).matches(&row("a colon")));
         // a query that fails `check` matches nothing, wherever the bad pattern sits
         assert!(!Or(vec![t("a"), Regex("(".into())]).matches(&row("a")));
-        assert!(!Or(vec![t("a"), fuzzy("a", 3, 0, true)]).matches(&row("a")));
+        assert!(Or(vec![t("a"), fuzzy("a", 3, 0, true)]).matches(&row("a"))); // any distance is valid
         // a pattern scores through the terms it becomes, and is as deep as they will be
         assert_eq!(Or(vec![Prefix("a".into()), t("b")]).positive_terms(), ["b"]);
         let nested = |leaf: Query, levels: usize| (0..levels).fold(leaf, |q, _| And(vec![q, t("b")]));
