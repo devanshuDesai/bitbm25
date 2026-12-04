@@ -8,7 +8,7 @@
 use std::io;
 
 use crate::value::pg_cmp;
-use crate::{bad_input, invalid, Arr, ColumnKind, ColumnSpec, Decimal, Value};
+use crate::{invalid, Arr, ColumnKind, ColumnSpec, Decimal, Value};
 
 
 /// Summary flags.
@@ -237,7 +237,7 @@ pub(crate) fn check_value(col: usize, spec: &ColumnSpec, v: &Value) -> io::Resul
     if fits(spec, v) {
         Ok(())
     } else {
-        Err(bad_input(format!("column {col} is {:?}{}; {v:?} doesn't fit it", spec.kind, if spec.multi { "[]" } else { "" })))
+        Err(crate::refuse("value-out-of-range", format!("column {col} is {:?}{}; {v:?} doesn't fit it", spec.kind, if spec.multi { "[]" } else { "" })))
     }
 }
 

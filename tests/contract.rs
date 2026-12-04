@@ -981,7 +981,7 @@ mod bytes {
     use super::*;
 
     fn incompatible(e: &io::Error) -> &Incompatible {
-        e.get_ref().and_then(|e| e.downcast_ref::<Incompatible>()).unwrap_or_else(|| panic!("not Incompatible: {e}"))
+        match bitbm25::diagnostic(&e) { Some(bitbm25::Diagnostic::Incompatible(i)) => i, _ => panic!("not Incompatible: {e}") }
     }
 
     #[test]

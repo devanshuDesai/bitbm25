@@ -37,14 +37,15 @@ pub(crate) fn parse(analyzer: &Analyzer, text: &str) -> io::Result<Query> {
     Ok(q)
 }
 
-fn unsupported(what: &str) -> io::Error {
-    bad_input(format!("{what} not supported yet"))
+/// A TIN construct the engine doesn't answer yet, at `span` of the query text.
+fn unsupported(what: &str, span: Option<std::ops::Range<usize>>) -> io::Error {
+    crate::refused(io::ErrorKind::InvalidInput, "tinql-unsupported-construct", format!("{what} not supported yet"), span)
 }
 
 /// Splits `text` into tokens, refusing every TIN construct the engine doesn't answer.
 fn tokens(text: &str) -> io::Result<Vec<Tok<'_>>> {
     if text.contains('"') {
-        return Err(unsupported("phrases (\"...\") are"));
+        return Err(unsupported("phrases (\"...\") are", text.find('"').map(|at| at..at + 1)));
     }
     let mut toks = Vec::new();
     let mut in_list = false; // commas separate words only inside [ ]: elsewhere `1,000` is a word
@@ -96,12 +97,14 @@ fn tokens(text: &str) -> io::Result<Vec<Tok<'_>>> {
             _ if keyword("NEAR") => Some("NEAR is"),
             _ => None,
         };
+        // a word is a slice of the text: where it stands
+        let span = || Some(w.as_ptr() as usize - text.as_ptr() as usize..w.as_ptr() as usize - text.as_ptr() as usize + w.len());
         if let Some(what) = refused {
-            return Err(unsupported(what));
+            return Err(unsupported(what, span()));
         }
         for (c, what) in [('*', "wildcards and prefixes (*) are"), ('?', "wildcards (?) are"), ('~', "fuzzy terms and slop (~) are"), ('^', "boosts (^) are"), ('_', "adjacent words (_) are")] {
             if w.contains(c) {
-                return Err(unsupported(what));
+                return Err(unsupported(what, span()));
             }
         }
     }

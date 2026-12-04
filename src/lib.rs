@@ -181,7 +181,24 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 }
 
 fn bad_input(msg: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+    refuse("invalid-input", msg)
+}
+
+/// A refusal of the host's input (`InvalidInput`) with its stable id.
+pub(crate) fn refuse(id: &'static str, msg: impl Into<String>) -> io::Error {
+    refused(io::ErrorKind::InvalidInput, id, msg, None)
+}
+
+/// An error of `kind` carrying `Diagnostic::Refused`: the id, the construct (also the message),
+/// and where in the query text it is.
+pub(crate) fn refused(kind: io::ErrorKind, id: &'static str, msg: impl Into<String>, span: Option<std::ops::Range<usize>>) -> io::Error {
+    io::Error::new(kind, Diagnostic::Refused { id, construct: msg.into(), span, values: Vec::new() })
+}
+
+/// The structured payload of an engine error, for a host filling its own error fields: the
+/// stable id, the construct and its span, or the formats of an `Incompatible` segment.
+pub fn diagnostic(e: &io::Error) -> Option<&Diagnostic> {
+    e.get_ref().and_then(|e| e.downcast_ref())
 }
 
 /// A segment's bytes as a host holds them.
@@ -310,7 +327,7 @@ impl Search {
         let id = parts.first().map(|p| p.segment.index().meta.schema);
         if let Some(p) = parts.iter().find(|p| Some(p.segment.index().meta.schema) != id) {
             let other = p.segment.index().meta.schema;
-            return Err(bad_input(format!("parts of two schemas ({id:?} and {other:?}) need the index's current one: Search::in_schema")));
+            return Err(refuse("schema-mismatch", format!("parts of two schemas ({id:?} and {other:?}) need the index's current one: Search::in_schema")));
         }
         let fields = parts.iter().map(|p| p.segment.index().fields.len()).max().unwrap_or(1);
         let columns: Vec<ColumnSpec> = parts.iter().map(|p| p.segment.index()).max_by_key(|i| i.columns.len()).map_or_else(Vec::new, |i| i.columns.iter().map(|c| c.spec.clone()).collect());
@@ -319,7 +336,7 @@ impl Search {
 
     fn build(parts: Vec<Part>, pred: Pred, fields: usize, columns: &[ColumnSpec]) -> io::Result<Search> {
         if let Some(p) = parts.iter().find(|p| p.exclusion.as_ref().is_some_and(|e| !e.belongs_to(p.segment.index()))) {
-            return Err(bad_input(format!("a part's exclusion belongs to another segment than its own ({} rows)", p.segment.index().rows())));
+            return Err(refuse("exclusion-foreign", format!("a part's exclusion belongs to another segment than its own ({} rows)", p.segment.index().rows())));
         }
         let views = views(&parts);
         let rows: usize = views.iter().map(|(s, _)| s.rows()).sum();
@@ -454,17 +471,17 @@ impl Search {
     /// descending then id ascending.
     pub fn order(mut self, keys: Vec<SortKey>) -> io::Result<Search> {
         if keys.len() > 3 {
-            return Err(bad_input(format!("a search sorts by at most 3 keys (then id), not {}", keys.len())));
+            return Err(refuse("order-too-many-keys", format!("a search sorts by at most 3 keys (then id), not {}", keys.len())));
         }
         let mut seen = BTreeSet::new();
         for k in &keys {
             if let SortKey::Column { col, .. } = *k {
-                let spec = self.columns.get(col as usize).ok_or_else(|| bad_input(format!("sort column {col} of a schema of {} columns", self.columns.len())))?;
+                let spec = self.columns.get(col as usize).ok_or_else(|| refuse("order-unsupported-column", format!("sort column {col} of a schema of {} columns", self.columns.len())))?;
                 if spec.multi || matches!(spec.kind, ColumnKind::Range(_)) {
-                    return Err(bad_input(format!("column {col} ({:?}{}) has no order to sort by", spec.kind, if spec.multi { "[]" } else { "" })));
+                    return Err(refuse("order-unsupported-column", format!("column {col} ({:?}{}) has no order to sort by", spec.kind, if spec.multi { "[]" } else { "" })));
                 }
                 if !seen.insert(col) {
-                    return Err(bad_input(format!("column {col} is a sort key twice")));
+                    return Err(refuse("order-unsupported-column", format!("column {col} is a sort key twice")));
                 }
             }
         }
@@ -862,7 +879,7 @@ fn search_tree(
         let st = match ext {
             None => stats[f as usize].get_or_insert_with(|| Stats::new(fs().map(|f| f.stats.n as usize).sum(), fs().map(|f| f.stats.total_len).sum(), params)),
             Some(ext) => {
-                let e = ext.fields.get(&f).ok_or_else(|| bad_input(format!("the collection statistics lack field {f}")))?;
+                let e = ext.fields.get(&f).ok_or_else(|| refuse("stats-missing-term", format!("the collection statistics lack field {f}")))?;
                 stats[f as usize].get_or_insert_with(|| Stats::new(e.rows as usize, e.total_len, params))
             }
         };
@@ -870,7 +887,7 @@ fn search_tree(
             let term = &plan.terms[j].1;
             let df = match ext {
                 None => segs.iter().map(|(s, _)| s.lookup_in(f, term.as_bytes()).map_or(0, |m| m.df as usize)).sum(),
-                Some(ext) => *ext.fields[&f].df.get(term).ok_or_else(|| bad_input("the collection statistics lack a term of the query"))? as usize,
+                Some(ext) => *ext.fields[&f].df.get(term).ok_or_else(|| refuse("stats-missing-term", "the collection statistics lack a term of the query"))? as usize,
             };
             idf[j] = st.idf(df);
         }
@@ -1001,7 +1018,7 @@ fn score_range(p: &Pred, rows: usize, k1p1: &dyn Fn(u16) -> f64) -> io::Result<(
 
 fn range_ok(hi: f64, lo: f64) -> io::Result<(f64, f64)> {
     if !(hi <= f32::MAX as f64 && lo >= -(f32::MAX as f64)) {
-        return Err(bad_input(format!("the query's weights take its scores past what an f32 holds ({lo:e} to {hi:e})")));
+        return Err(refuse("weight-out-of-range", format!("the query's weights take its scores past what an f32 holds ({lo:e} to {hi:e})")));
     }
     Ok((hi, lo))
 }
@@ -1063,7 +1080,7 @@ fn planned(segs: &[SegView], p: Pred, fields: usize, columns: &[ColumnSpec]) -> 
             }
             if let Weighting::Constant(c) = weight {
                 if !c.is_finite() {
-                    return Err(bad_input(format!("a constant score must be finite, not {c}")));
+                    return Err(refuse("weight-out-of-range", format!("a constant score must be finite, not {c}")));
                 }
             }
             let query = expand_in(segs, field, &query)?.into_owned();
@@ -1087,7 +1104,7 @@ fn planned(segs: &[SegView], p: Pred, fields: usize, columns: &[ColumnSpec]) -> 
                 },
             };
             if !ok {
-                return Err(bad_input(format!("{f:?} doesn't fit column {col}, which is {:?}{}", spec.kind, if spec.multi { "[]" } else { "" })));
+                return Err(refuse("filter-type-mismatch", format!("{f:?} doesn't fit column {col}, which is {:?}{}", spec.kind, if spec.multi { "[]" } else { "" })));
             }
             Pred::Filter(f)
         }
@@ -1104,7 +1121,7 @@ fn planned(segs: &[SegView], p: Pred, fields: usize, columns: &[ColumnSpec]) -> 
 fn check_schema<'a>(schema: &Schema, mut parts: impl Iterator<Item = &'a Index>) -> io::Result<()> {
     let want = schema.id;
     match parts.find(|p| p.meta.schema.base != want.base || p.meta.schema.paths > want.paths || p.fields.len() > schema.fields.len()) {
-        Some(p) => Err(bad_input(format!("a part built under schema {:?} with {} text fields is not of the index's current schema {want:?} with {}", p.meta.schema, p.fields.len(), schema.fields.len()))),
+        Some(p) => Err(refuse("schema-mismatch", format!("a part built under schema {:?} with {} text fields is not of the index's current schema {want:?} with {}", p.meta.schema, p.fields.len(), schema.fields.len()))),
         None => Ok(()),
     }
 }
@@ -1236,7 +1253,7 @@ pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::R
                             found.insert(term.to_string());
                         }
                         if found.len() > *left {
-                            return Err(bad_input(format!("{q:?} takes the query's patterns past {MAX_TERMS} terms")));
+                            return Err(refuse("query-too-many-terms", format!("{q:?} takes the query's patterns past {MAX_TERMS} terms")));
                         }
                     } else if let Some(n) = pattern.dead() {
                         terms.skip_groups(n + skip);
@@ -1274,7 +1291,7 @@ pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::R
     let mut left = MAX_TERMS;
     match patterns(q) {
         0 => Ok(Cow::Borrowed(q)),
-        n if n > MAX_PATTERNS => Err(bad_input(format!("a query may hold {MAX_PATTERNS} patterns, not {n}"))),
+        n if n > MAX_PATTERNS => Err(refuse("query-too-many-patterns", format!("a query may hold {MAX_PATTERNS} patterns, not {n}"))),
         _ => Ok(Cow::Owned(walk(segs, field, q, &mut left)?)),
     }
 }
@@ -1569,11 +1586,11 @@ fn validate<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::Result<Option
     let mut fs = segs.iter().filter_map(|(s, _)| s.fields.get(field as usize));
     let Some(first) = fs.next() else { return Ok(None) };
     if fs.clone().any(|f| f.stats.params != first.stats.params) {
-        return Err(bad_input(format!("segments whose field {field} was built with different k1/b can't be searched together")));
+        return Err(refuse("params-mismatch", format!("segments whose field {field} was built with different k1/b can't be searched together")));
     }
     let plan = Plan::new(q);
     if plan.positional && std::iter::once(first).chain(fs).any(|f| !f.has_positions()) {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "phrase queries need segments that store positions"));
+        return Err(refused(io::ErrorKind::Unsupported, "phrase-needs-positions", "phrase queries need segments that store positions", None));
     }
     Ok(Some(plan))
 }
@@ -1596,9 +1613,9 @@ fn prepare<'q, 'a>(segs: &'a [SegView<'a>], field: u16, q: &'q Query, ext: Optio
         // the field's non-NULL rows, excluded ones included
         None => (Stats::new(fs().map(|f| f.stats.n as usize).sum(), fs().map(|f| f.stats.total_len).sum(), params), df),
         Some(ext) => {
-            let ext = ext.fields.get(&field).ok_or_else(|| bad_input(format!("the collection statistics lack field {field}")))?;
+            let ext = ext.fields.get(&field).ok_or_else(|| refuse("stats-missing-term", format!("the collection statistics lack field {field}")))?;
             let df = (0..plan.n_pos).map(|j| ext.df.get(plan.terms[j]).map(|&d| d as usize)).collect::<Option<Vec<usize>>>();
-            let df = df.ok_or_else(|| bad_input("the collection statistics lack a term of the query"))?;
+            let df = df.ok_or_else(|| refuse("stats-missing-term", "the collection statistics lack a term of the query"))?;
             (Stats::new(ext.rows as usize, ext.total_len, params), df)
         }
     };
@@ -1656,7 +1673,7 @@ impl std::fmt::Display for Incompatible {
 impl std::error::Error for Incompatible {}
 
 pub(crate) fn incompatible(what: &'static str, found: u32, supported: RangeInclusive<u32>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, Incompatible { what, found, supported })
+    io::Error::new(io::ErrorKind::InvalidData, Diagnostic::Incompatible(Incompatible { what, found, supported }))
 }
 
 /// What `merge_plan` needs to know about a segment.
@@ -1718,11 +1735,11 @@ impl Merge {
     /// oldest first.
     pub fn new(parts: Vec<Part>) -> io::Result<Merge> {
         if let Some(p) = parts.iter().find(|p| p.exclusion.as_ref().is_some_and(|e| !e.belongs_to(p.segment.index()))) {
-            return Err(bad_input(format!("a part's exclusion belongs to another segment than its own ({} rows)", p.segment.index().rows())));
+            return Err(refuse("exclusion-foreign", format!("a part's exclusion belongs to another segment than its own ({} rows)", p.segment.index().rows())));
         }
         if let Some(first) = parts.first().map(|p| p.segment.index()) {
             if parts.iter().any(|p| p.segment.index().params() != first.params()) {
-                return Err(bad_input("segments built with different k1/b can't be merged"));
+                return Err(refuse("params-mismatch", "segments built with different k1/b can't be merged"));
             }
             if parts.iter().any(|p| p.segment.index().has_positions() != first.has_positions()) {
                 return Err(bad_input("segments with and without positions can't be merged: phrases would stop working"));
@@ -1878,7 +1895,7 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path)
             None => seg::FieldCfg::of(&schema.expect("fields past the parts' come from a schema").fields[f]),
         };
         if have.clone().any(|fd| fd.cfg.params != cfg.params) {
-            return Err(bad_input("segments built with different k1/b can't be merged"));
+            return Err(refuse("params-mismatch", "segments built with different k1/b can't be merged"));
         }
         if have.any(|fd| fd.has_positions() != cfg.positions) {
             return Err(bad_input("segments with and without positions can't be merged: phrases would stop working"));
@@ -1904,7 +1921,7 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path)
         rows.extend((0..idx.rows()).filter(|&r| live(del, r)).map(|r| (idx.fields.get(by).map_or(0, |f| f.dl(r)), s as u32, r as u32)));
     }
     if rows.len() >= u32::MAX as usize {
-        return Err(bad_input("a segment holds at most 2^32 - 1 rows"));
+        return Err(refuse("builder-limit", "a segment holds at most 2^32 - 1 rows"));
     }
     if order == Order::Length {
         rows.sort_unstable();

@@ -219,7 +219,7 @@ impl Query {
         // a pattern becomes an OR of terms, which are one level deeper
         let pattern = matches!(self, Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_));
         if depth + pattern as usize > MAX_DEPTH {
-            return Err(bad_input(format!("query nested deeper than {MAX_DEPTH}")));
+            return Err(crate::refuse("query-too-deep", format!("query nested deeper than {MAX_DEPTH}")));
         }
         match self {
             Query::Term(_) | Query::Phrase(_) | Query::All => Ok(()),
@@ -591,7 +591,7 @@ impl<'a> Parser<'a> {
     fn deeper(&mut self) -> io::Result<()> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
-            return Err(bad_input(format!("query nested deeper than {MAX_DEPTH}")));
+            return Err(crate::refuse("query-too-deep", format!("query nested deeper than {MAX_DEPTH}")));
         }
         Ok(())
     }

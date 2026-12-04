@@ -1031,7 +1031,7 @@ impl LexWriter {
     fn push(&mut self, term: &[u8], meta: &Meta, positions: Option<&[u32]>) -> io::Result<()> {
         // Groups and inline terms' positions are found by u32 offsets into the lexicon.
         if self.bytes.len() + term.len() + 64 > u32::MAX as usize {
-            return Err(bad_input("a segment's lexicon is limited to 4 GiB: split its rows over more segments"));
+            return Err(crate::refuse("builder-limit", "a segment's lexicon is limited to 4 GiB: split its rows over more segments"));
         }
         let shared = if self.n.is_multiple_of(LEX_GROUP) {
             self.heads.push(self.bytes.len() as u32);
@@ -2630,7 +2630,7 @@ impl Builder {
             self.interrupted()?;
         }
         if self.ids.len() >= NONE as usize {
-            return Err(bad_input("a segment holds at most 2^32 - 1 rows"));
+            return Err(crate::refuse("builder-limit", "a segment holds at most 2^32 - 1 rows"));
         }
         let multi = self.fields.len() > 1;
         let (buf, spans) = (&self.text, &self.spans);
@@ -2657,7 +2657,7 @@ impl Builder {
         let mut lens = vec![0u32; self.fields.len()];
         let mut ext = vec![0u32; self.fields.len()];
         for (_, p, f) in spans.iter() {
-            lens[*f as usize] = lens[*f as usize].checked_add(1).ok_or_else(|| bad_input("a row holds at most 2^32 - 1 terms"))?;
+            lens[*f as usize] = lens[*f as usize].checked_add(1).ok_or_else(|| crate::refuse("builder-limit", "a row holds at most 2^32 - 1 terms"))?;
             ext[*f as usize] = ext[*f as usize].max(p.saturating_add(1));
         }
         let mut k = Vec::new();
@@ -2669,7 +2669,7 @@ impl Builder {
             })
             .count();
         if self.postings.len() + new_terms > NONE as usize {
-            return Err(bad_input("a segment holds at most 2^32 - 1 distinct terms"));
+            return Err(crate::refuse("builder-limit", "a segment holds at most 2^32 - 1 distinct terms"));
         }
         let row = self.ids.len() as u32;
         self.ids.push(id);
@@ -3064,7 +3064,7 @@ mod v7 {
         let mut words = bytes_of(&built(false, 100));
         words[1] = (words[1] & !0xffff_ffff) | 6; // the version, after the 8-byte magic
         let e = reopen(words).err().expect("refused");
-        let inc = e.get_ref().and_then(|e| e.downcast_ref::<crate::Incompatible>()).expect("an Incompatible payload");
+        let Some(crate::Diagnostic::Incompatible(inc)) = crate::diagnostic(&e) else { panic!("an Incompatible payload") };
         assert_eq!((inc.what, inc.found), ("segment", 6));
     }
 

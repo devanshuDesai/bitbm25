@@ -516,7 +516,7 @@ mod tests {
         std::fs::write(dir.0.join("MANIFEST"), "bitbm25-collection 1\nnext_id 0\nnext_file 0\n").unwrap();
         let e = Collection::open(&dir.0).err().unwrap();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
-        let i = e.get_ref().and_then(|e| e.downcast_ref::<crate::Incompatible>()).expect("an Incompatible payload");
+        let Some(crate::Diagnostic::Incompatible(i)) = crate::diagnostic(&e) else { panic!("an Incompatible payload") };
         assert_eq!((i.what, i.found), ("collection", 1));
     }
 }

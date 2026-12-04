@@ -1246,3 +1246,73 @@ mod agg {
         let _ = Query::All;
     }
 }
+
+mod errors {
+    use super::*;
+    use bitbm25::{diagnostic, ColumnKind, ColumnSpec, Diagnostic, Filter, Merge, Query};
+
+    fn id_of(e: &std::io::Error) -> &'static str {
+        match diagnostic(e).unwrap_or_else(|| panic!("no diagnostic on {e}")) {
+            Diagnostic::Refused { id, .. } => id,
+            Diagnostic::Incompatible(_) => "incompatible",
+            _ => "other",
+        }
+    }
+
+    #[test]
+    fn every_refusal_has_an_id() {
+        let s = Schema::new(SchemaId { base: 1, paths: 0 }, vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(ColumnKind::Int, false), ColumnSpec::new(ColumnKind::Int, true)]);
+        let mut o = BuildOptions::default();
+        o.schema = Some(s.clone());
+        let mut b = Builder::new(o).unwrap();
+        for i in 0..50u64 {
+            b.add_row(i, &[Some(bitbm25::TextValue::One("a b"))], &[Value::Int(i as i64), Value::Null]).unwrap();
+        }
+        let seg = b.finish().unwrap();
+        let parts = vec![Part::new(seg.clone(), None)];
+        let new = |p: Pred| Search::new(parts.clone(), p).err().expect("refused");
+        let a = || Query::Term("a".into());
+        let cases: Vec<(&str, std::io::Error)> = vec![
+            ("tinql-unsupported-construct", Query::parse_tin(&Analyzer::whitespace(), "a NEAR b").unwrap_err()),
+            ("query-too-many-patterns", new(Query::Or((0..20).map(|i| Query::Prefix(format!("p{i}"))).collect()).into())),
+            ("query-too-deep", new((0..200).fold(a(), |q, _| Query::And(vec![q])).into())),
+            ("filter-type-mismatch", new(Pred::Filter(Filter::Cmp { col: 0, op: bitbm25::CmpOp::Eq, value: Value::Float(1.0) }))),
+            ("order-too-many-keys", Search::new(parts.clone(), a()).unwrap().order(vec![SortKey::Score; 4]).err().unwrap()),
+            ("order-unsupported-column", Search::new(parts.clone(), a()).unwrap().order(vec![SortKey::Column { col: 1, desc: false, nulls_first: false }]).err().unwrap()),
+            ("schema-mismatch", Search::in_schema(Arc::new(Schema::new(SchemaId { base: 2, paths: 0 }, vec![FieldSpec::new(Analyzer::whitespace())], vec![])), parts.clone(), a()).err().unwrap()),
+            ("stats-missing-term", Search::new(parts.clone(), a()).unwrap().with_stats(Default::default()).top_k(1).err().unwrap()),
+            ("phrase-needs-positions", new(Query::Phrase(vec!["a".into(), "b".into()]).into())),
+            ("value-out-of-range", Builder::new({ let mut o = BuildOptions::default(); o.schema = Some(s.clone()); o }).unwrap().add_row(1, &[None], &[Value::Float(1.0)]).unwrap_err()),
+            ("weight-out-of-range", new(Pred::Or(vec![Pred::Leaf { field: 0, query: Query::All, weight: Weighting::Constant(3e38) }; 2]))),
+        ];
+        for (want, e) in &cases {
+            assert_eq!(id_of(e), *want, "{e}");
+        }
+        // exclusions of another segment, k1/b that differ
+        let other = { let mut b = Builder::new(BuildOptions::default()).unwrap(); b.add(1, "a").unwrap(); b.finish().unwrap() };
+        let foreign = Part::new(seg.clone(), Some(other.exclude(None, |_| false).unwrap()));
+        assert_eq!(id_of(&Search::new(vec![foreign.clone()], a()).err().unwrap()), "exclusion-foreign");
+        assert_eq!(id_of(&Merge::new(vec![foreign]).err().unwrap()), "exclusion-foreign");
+        let k1 = { let mut o = BuildOptions::default(); o.params = bitbm25::Params { k1: 2.0, b: 0.5 }; let mut b = Builder::new(o).unwrap(); b.add(2, "a").unwrap(); b.finish().unwrap() };
+        assert_eq!(id_of(&Search::new(vec![Part::new(other, None), Part::new(k1, None)], a()).err().unwrap()), "params-mismatch");
+        // a query error names where it is
+        let e = Query::parse_tin(&Analyzer::whitespace(), "red AND blu* fish").unwrap_err();
+        let Some(Diagnostic::Refused { span: Some(span), .. }) = diagnostic(&e) else { panic!("no span: {e}") };
+        assert_eq!(&"red AND blu* fish"[span.clone()], "blu*");
+        // format versions: Incompatible inside the diagnostic
+        let mut bytes = Vec::new();
+        seg.clone().info();
+        Builder::new(BuildOptions::default()).unwrap().write_to(&mut bytes).unwrap();
+        bytes[8] = 6;
+        let words: Vec<u64> = bytes.chunks(8).map(|c| { let mut w = [0u8; 8]; w[..c.len()].copy_from_slice(c); u64::from_le_bytes(w) }).collect();
+        struct W(Vec<u64>, usize);
+        impl AsRef<[u8]> for W {
+            fn as_ref(&self) -> &[u8] {
+                // SAFETY: plain words, at least .1 bytes
+                unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.1) }
+            }
+        }
+        let e = Segment::from_bytes(Arc::new(W(words, bytes.len()))).err().unwrap();
+        assert!(matches!(diagnostic(&e), Some(Diagnostic::Incompatible(i)) if i.found == 6));
+    }
+}
