@@ -64,25 +64,31 @@ mod tests {
         plan("SELECT * FROM t WHERE body ==> 'apple'");
     }
 
-    #[pg_test(error = "more than one ==> on one table is not supported yet")]
+    /// The tree `sql` was planned from (several leaves, OR and NOT were refused before Task 6's
+    /// restriction tree; they plan now, and execute from Task 11 on).
+    fn planned(sql: &str) -> String {
+        Spi::get_one::<String>(&format!("SELECT bitbm25.test_tree({})", pgrx::spi::quote_literal(sql))).unwrap().unwrap()
+    }
+
+    #[pg_test]
     fn two_matches() {
         setup();
         Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
-        plan("SELECT * FROM t WHERE body ==> 'apple' AND body ==> 'pie'");
+        assert_eq!(planned("SELECT * FROM t WHERE body ==> 'apple' AND body ==> 'pie'"), "And(Leaf 0, Leaf 1)");
     }
 
-    #[pg_test(error = "==> under OR or NOT is not supported yet")]
+    #[pg_test]
     fn under_or() {
         setup();
         Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
-        plan("SELECT * FROM t WHERE body ==> 'apple' OR id = 3");
+        assert_eq!(planned("SELECT * FROM t WHERE body ==> 'apple' OR id = 3"), "And(Or(Leaf 0, Residual(UncoveredColumn)))");
     }
 
-    #[pg_test(error = "==> under OR or NOT is not supported yet")]
+    #[pg_test]
     fn under_not() {
         setup();
         Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
-        plan("SELECT * FROM t WHERE NOT (body ==> 'apple')");
+        assert_eq!(planned("SELECT * FROM t WHERE NOT (body ==> 'apple')"), "And(Not(Leaf 0))");
     }
 
     #[pg_test(error = "query text from another table is not supported yet")]

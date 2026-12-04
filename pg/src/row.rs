@@ -46,36 +46,68 @@ unsafe fn text_array(d: pg_sys::Datum) -> Vec<String> {
     unsafe { pgrx::Array::<&str>::from_polymorphic_datum(d, false, pg_sys::TEXTARRAYOID) }.map(|a| a.iter().flatten().map(str::to_owned).collect()).unwrap_or_default()
 }
 
-/// `numeric_out`'s text of a numeric datum at the column's scale `scale`, as a Decimal.
+/// `numeric_out`'s text of a numeric datum at the column's scale `scale`, as a Decimal (a stored
+/// value always is exact at its column's scale).
 fn decimal_of(text: &str, scale: i16) -> Decimal {
+    rescale(text, scale).unwrap_or_else(|| row_error(format!("numeric {text} isn't at its column's scale {scale}")))
+}
+
+/// `numeric_out`'s text as a Decimal at `scale`, or None when it isn't exactly representable
+/// there (a digit below the scale, or more than i128 holds).
+pub(crate) fn rescale(text: &str, scale: i16) -> Option<Decimal> {
     match text {
-        "NaN" => return Decimal::NaN,
-        "Infinity" => return Decimal::PosInf,
-        "-Infinity" => return Decimal::NegInf,
+        "NaN" => return Some(Decimal::NaN),
+        "Infinity" => return Some(Decimal::PosInf),
+        "-Infinity" => return Some(Decimal::NegInf),
         _ => {}
     }
     let (neg, body) = text.strip_prefix('-').map_or((false, text), |b| (true, b));
     let (int, frac) = body.split_once('.').unwrap_or((body, ""));
     let mut digits = format!("{int}{frac}");
-    let have = frac.len() as i32;
-    let want = scale as i32;
+    let (have, want) = (frac.len() as i64, scale as i64);
     if want >= have {
         digits.extend(std::iter::repeat_n('0', (want - have) as usize));
     } else {
-        // the typmod rounded the value to its scale: the dropped digits are zeros
         let cut = (have - want) as usize;
-        if digits.len() <= cut || !digits[digits.len() - cut..].bytes().all(|b| b == b'0') {
-            if digits.bytes().all(|b| b == b'0') {
-                digits = "0".into();
-            } else {
-                row_error(format!("numeric {text} isn't at its column's scale {scale}"));
-            }
-        } else {
-            digits.truncate(digits.len() - cut);
+        let keep = digits.len().saturating_sub(cut);
+        if !digits[keep..].bytes().all(|b| b == b'0') {
+            return None;
+        }
+        digits.truncate(keep);
+        if digits.is_empty() {
+            digits.push('0');
         }
     }
-    let v: i128 = digits.parse().unwrap_or_else(|_| row_error(format!("numeric {text} doesn't fit 38 digits")));
-    Decimal::Finite { digits: if neg { -v } else { v }, scale }
+    let v: i128 = digits.parse().ok()?;
+    Some(Decimal::Finite { digits: if neg { -v } else { v }, scale })
+}
+
+/// A value datum of type `t` as the engine's value of kind `kind` (a filter's constant), or None
+/// when it can't be represented exactly (a numeric not exact at the column's scale).
+pub(crate) unsafe fn value_exact(d: pg_sys::Datum, t: pg_sys::Oid, kind: &ColumnKind) -> Option<Value<'static>> {
+    // SAFETY: a datum of type `t`.
+    unsafe {
+        if let ColumnKind::Numeric { scale } = kind {
+            let text = pgrx::direct_function_call::<&std::ffi::CStr>(pg_sys::numeric_out, &[Some(d)])?.to_string_lossy().into_owned();
+            return rescale(&text, *scale).map(Value::Numeric);
+        }
+        Some(scalar(d, t, kind))
+    }
+}
+
+/// The elements of an array datum as values of kind `kind` (an `IN` list); None when one can't
+/// be represented exactly.
+pub(crate) unsafe fn array_exact(d: pg_sys::Datum, kind: &ColumnKind) -> Option<Vec<Value<'static>>> {
+    // SAFETY: an array datum.
+    unsafe {
+        let a = pg_sys::pg_detoast_datum(d.cast_mut_ptr()).cast::<pg_sys::ArrayType>();
+        let elem = (*a).elemtype;
+        let (mut len, mut byval, mut align) = (0i16, false, 0 as std::ffi::c_char);
+        pg_sys::get_typlenbyvalalign(elem, &mut len, &mut byval, &mut align);
+        let (mut datums, mut nulls, mut n) = (std::ptr::null_mut(), std::ptr::null_mut(), 0);
+        pg_sys::deconstruct_array(a, elem, len as i32, byval, align, &mut datums, &mut nulls, &mut n);
+        (0..n as usize).map(|i| if *nulls.add(i) { Some(Value::Null) } else { value_exact(*datums.add(i), elem, kind) }).collect()
+    }
 }
 
 /// A scalar datum of kind `kind` (Postgres type `t`) as a Value.

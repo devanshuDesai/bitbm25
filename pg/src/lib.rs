@@ -36,6 +36,8 @@ mod pending_tests;
 mod pending2_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod plan_tests;
+#[cfg(any(test, feature = "pg_test"))]
+mod tree_tests;
 mod page;
 #[cfg(any(test, feature = "pg_test"))]
 mod options_tests;
