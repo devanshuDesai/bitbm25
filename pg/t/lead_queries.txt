@@ -1,9 +1,12 @@
 # TIN queries run against Lead and against pg_bitbm25 (t/030_lead_compat.pl), one a line:
-#   same<TAB>query      both must return the same rows
-#   refused<TAB>query   valid TIN that pg_bitbm25 doesn't support yet: its error must say so
-#   split<TAB>query     a word TIN searches as a phrase where the tokenizer splits it: refused
-#                       there, the same rows where the tokenizer keeps it whole
+#   same<TAB>query      both return the same rows, on every table pair
+#   refused<TAB>query   valid TIN that pg_bitbm25 doesn't support yet (boosts, AT LEAST: piece 3):
+#                       its error is tinql-unsupported-construct
+#   error<TAB>query     text both reject (only that both reject is asserted)
+#   superset<TAB>query<TAB>equivalent   Lead rejects the query, pg_bitbm25 accepts it (the
+#                       query-language spec's calls) with the rows Lead gives the equivalent
 # The corpus is fixtures/tin-analysis/corpus.txt and oracle::corpus rows (terms t0 to t299).
+# Lines with a fuzzy term run under SET bitbm25.fuzzy_transposition_cost = 2 (TIN's, Lead's only).
 same	t1
 same	T1
 same	t1 t2
@@ -48,15 +51,88 @@ same	ete
 same	state AND NOT art
 same	stop
 same	thumbs coder
-refused	"t1 t2"
-refused	t1*
-refused	t?1
-refused	t1~
-refused	t1 NEAR t2
-refused	t1 THEN t2
-split	wi-fi
-split	e-mail
-split	state-of-the-art OR t1
-refused	t1 TO t2
+same	"t1 t2"
+same	"t1 _ t3"
+same	"t1 __ t4"
+same	"t1 [t2 t9] t3"
+same	"t1 [wi-fi] t2"
+same	"[wi-fi] t1"
+same	t1~2
+same	t1~3
+same	"t1 t3"~1
+same	"t1 _ t3"~1
+same	"_ t1"
+same	"t1 t2 t3"~5
+same	wi-fi
+same	e-mail
+same	state-of-the-art OR t1
+same	e-mail*
+same	?wi-fi
+same	e-mail~1
+same	"fuji [app*]"
+same	"[MATCHES t1.*] t2"
+same	t1*
+same	t?1
+same	*1
+same	t1\*
+same	t1~1
+same	t1~0:2
+same	t1~3:1
+same	MATCHES t1.*
+same	MATCHES T1
+same	t1 TO t3
+same	* TO t2
+same	t5 TO *
+same	*
+same	* AND NOT t1
+same	t1 NEAR/0 t2
+same	t1 NEAR/3 t1
+same	t1 NEAR/0 [t1 t2]
+same	t1 THEN/2 t2 THEN/5 t3
+same	"t1 t2" NEAR/5 t3 THEN/10 t4
+same	(t1 NEAR/10 t2) WITHIN 4
+same	(t1 NEAR/10 t2) ENCLOSES t3
+same	t3 ENCLOSED BY (t1 NEAR/10 t2)
+same	t1 NOT ENCLOSED BY (t2 NEAR/5 t3)
+same	(t1 NEAR/5 t2) OVERLAPPING (t3 NEAR/5 t4)
+same	t1 NOT OVERLAPPING t2
+same	t1 BEFORE t2
+same	t1 AFTER t2
+same	(t1 AND t2) NEAR/3 t3
+same	(t1 AND NOT t2) NEAR/3 t3
+same	t1 IN FIRST 3 WORDS
+same	t1 IN FIRST 25%
+same	t1 IN LAST 2 WORDS
+same	t1 IN LAST 50%
+same	t1 IN MIDDLE 50%
+same	t1 IN WORDS 1 TO 1
+same	t1 IN WORDS 2 TO 4
+same	t1 IN FIRST 3 WORDS AND t2
+same	INSIDE OR t1
+same	t1 AND ,
+same	t1 AND NOT ,
+same	t1 OR ,
+same	,
+same	[t1 , t2]
+same	[t1 OR t2 AND t3]
+same	"t1\x t2"
+same	t1~0:300
+same	t1~1:9
+same	"t1 _ t2 __ t3"~1
+same	"[t1 NEAR/3 t2 t3 THEN/0 t4] t5"
+same	"[t1,t2] t3"
+same	t1 TO t2
+# a phrase across the corpus's fold-to-nothing token (preserve and collapse differ inside it)
+# waits for piece 6's increment rule; until then it is not listed
 refused	t1^2
+refused	"t1 t2"~2^1.5
 refused	AT LEAST 2 OF [t1 t2 t3]
+error	t1~
+error	t1 NEAR t2
+error	t1 THEN t2
+error	t1 :tag
+error	""
+error	[]
+error	NOT t1
+superset	* NOT ENCLOSES t1	* AND NOT t1
+superset	wi-fi~2	"wi [fi~2]"

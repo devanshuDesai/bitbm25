@@ -1,8 +1,10 @@
 # TIN compatibility, end to end: the same 20,000 texts indexed in PlanetScale's Lead (the
 # open-source, TIN-compatible extension; AGPL, run and never copied) and in pg_bitbm25, under
-# TIN's default options and under tokenizer 'whitespace'. Every query of t/lead_queries.txt that
-# pg_bitbm25 supports returns the same rows from both; every one it doesn't is refused as "not
-# supported yet". Needs a Lead server: scripts/lead-fixtures.sh shows the image and how it starts;
+# TIN's default options, under tokenizer 'whitespace', and under position_gaps 'preserve' and
+# 'collapse' (positions on everywhere). Every `same` query of t/lead_queries.txt returns the same
+# rows from both; `refused` ones are refused as tinql-unsupported-construct; `error` ones are
+# rejected by both; `superset` ones Lead rejects and pg_bitbm25 answers as Lead answers their
+# equivalent. Needs a Lead server: scripts/lead-fixtures.sh shows the image and how it starts;
 # set LEAD_PORT (and LEAD_PASSWORD, default "fixtures") to it.
 use strict;
 use warnings FATAL => 'all';
@@ -46,43 +48,62 @@ $node->safe_psql('postgres', qq{
 	INSERT INTO docs SELECT 1000 + n, t FROM bitbm25.test_corpus($rest, 41, 40) WITH ORDINALITY AS c(t, n);
 	\\copy (SELECT id, body FROM docs ORDER BY id) TO '$dir/docs.csv' (FORMAT csv, FORCE_QUOTE *)
 	CREATE TABLE docs_ws AS SELECT * FROM docs;
-	CREATE INDEX docs_idx ON docs USING bitbm25 (body);
-	CREATE INDEX docs_ws_idx ON docs_ws USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+	CREATE TABLE docs_pre AS SELECT * FROM docs;
+	CREATE TABLE docs_col AS SELECT * FROM docs;
+	CREATE INDEX docs_idx ON docs USING bitbm25 (body) WITH (positions = true);
+	CREATE INDEX docs_ws_idx ON docs_ws USING bitbm25 (body) WITH (tokenizer = 'whitespace', positions = true);
+	CREATE INDEX docs_pre_idx ON docs_pre USING bitbm25 (body) WITH (positions = true, position_gaps = 'preserve');
+	CREATE INDEX docs_col_idx ON docs_col USING bitbm25 (body) WITH (positions = true, position_gaps = 'collapse');
 });
 my ($out, $err) = lead(qq{
 	CREATE EXTENSION IF NOT EXISTS tin;
-	DROP TABLE IF EXISTS docs, docs_ws;
+	DROP TABLE IF EXISTS docs, docs_ws, docs_pre, docs_col;
 	CREATE TABLE docs (id int, body text);
 	\\copy docs FROM '$dir/docs.csv' (FORMAT csv)
 	CREATE TABLE docs_ws AS SELECT * FROM docs;
+	CREATE TABLE docs_pre AS SELECT * FROM docs;
+	CREATE TABLE docs_col AS SELECT * FROM docs;
 	CREATE INDEX docs_idx ON docs USING tin (body);
 	CREATE INDEX docs_ws_idx ON docs_ws USING tin (body) WITH (tokenizer = 'whitespace');
+	CREATE INDEX docs_pre_idx ON docs_pre USING tin (body) WITH (position_gaps = 'preserve');
+	CREATE INDEX docs_col_idx ON docs_col USING tin (body) WITH (position_gaps = 'collapse');
 	SELECT count(*) FROM docs;
 });
 is($out, '20000', "Lead holds the same 20,000 rows ($err)");
 
 open(my $qf, '<:encoding(UTF-8)', 't/lead_queries.txt') or die "queries: $!";
-my ($same, $refused) = (0, 0);
+my %n = (same => 0, refused => 0, error => 0, superset => 0);
 while (my $line = <$qf>) {
 	chomp $line;
 	next if $line =~ /^#/ || $line eq '';
-	my ($expect, $q) = split /\t/, $line, 2;
-	for my $table ('docs', 'docs_ws') {
+	my ($expect, $q, $equivalent) = split /\t/, $line, 3;
+	# a fuzzy term (not a phrase's slop) runs under TIN's transposition cost, Lead's only one
+	my $set = $q =~ /[^"\s]~\d/ ? "SET bitbm25.fuzzy_transposition_cost = 2;\n" : '';
+	for my $table ('docs', 'docs_ws', 'docs_pre', 'docs_col') {
 		# how many rows match, and a digest of which
 		my $sql = "SELECT count(*) || ' rows ' || coalesce(md5(string_agg(id::text, ',' ORDER BY id)), '') FROM $table WHERE body ==> :'q'";
-		my ($ret, $ours, $our_err) = $node->psql('postgres', $sql, extra_params => ['-v', "q=$q"]);
-		if ($expect eq 'refused' || ($expect eq 'split' && $ret != 0)) {
-			like($our_err, qr/not supported yet/, "$table: $q is refused as not supported yet");
-			$refused++;
-			next;
+		my ($ret, $ours, $our_err) = $node->psql('postgres', "$set$sql", extra_params => ['-v', "q=$q"]);
+		if ($expect eq 'refused') {
+			like($our_err, qr/tinql-unsupported-construct/, "$table: $q is refused as not supported yet");
+		} elsif ($expect eq 'error') {
+			my (undef, $their_err) = lead("SET enable_seqscan = off;\n$sql;", $q);
+			ok($ret != 0 && $their_err ne '', "$table: both reject $q ($our_err | $their_err)");
+		} elsif ($expect eq 'superset') {
+			my (undef, $their_err) = lead("SET enable_seqscan = off;\n$sql;", $q);
+			isnt($their_err, '', "$table: Lead rejects $q");
+			my ($theirs, $eq_err) = lead("SET enable_seqscan = off;\n$sql;", $equivalent);
+			is($ret == 0 ? $ours : "error: $our_err", $eq_err eq '' ? $theirs : "error: $eq_err", "$table: $q as Lead's $equivalent");
+		} else {
+			my ($theirs, $their_err) = lead("SET enable_seqscan = off;\n$sql;", $q);
+			is($ret == 0 ? $ours : "error: $our_err", $their_err eq '' ? $theirs : "error: $their_err", "$table: $q");
 		}
-		my ($theirs, $their_err) = lead("SET enable_seqscan = off;\n$sql;", $q);
-		is($ret == 0 ? $ours : "error: $our_err", $their_err eq '' ? $theirs : "error: $their_err", "$table: $q");
-		$same++;
+		$n{$expect}++;
 	}
 }
-cmp_ok($same, '>=', 60, "$same comparisons with Lead");
-cmp_ok($refused, '>=', 10, "$refused refusals");
+cmp_ok($n{same}, '>=', 4 * 110, "$n{same} comparisons with Lead");
+cmp_ok($n{refused}, '>=', 4 * 3, "$n{refused} refusals");
+cmp_ok($n{error}, '>=', 4 * 7, "$n{error} rejected by both");
+cmp_ok($n{superset}, '>=', 4 * 2, "$n{superset} supersets");
 
 # several predicates on one index: pg_bitbm25 has one (title, body) index, Lead one index on each
 # column (title is each row's neighbour's body); AND, OR and NOT over pairs of the supported
