@@ -1,0 +1,126 @@
+//! Contract v2 (`docs/superpowers/specs/2026-12-03-parity-foundation-design.md`): the conformance
+//! suite for the parity foundation, through the public API alone.
+
+use std::io;
+use std::ops::RangeInclusive;
+use std::sync::Arc;
+
+use std::borrow::Cow;
+
+use bitbm25::{oracle, Agg, AllVisible, Analyzer, BuildOptions, Builder, CollectionStats, Decimal, FieldSpec, FieldStats, Part, Pred, RangeFlags, RangeValue, Schema, SchemaId, Search, Segment, SharedThreshold, SortKey, SortTuple, SortValue, TextValue, Truth, Value, Visibility, Weighting};
+
+fn segment(docs: &[String]) -> Segment {
+    let mut o = BuildOptions::default();
+    (o.analyzer, o.positions) = (Analyzer::whitespace(), true);
+    let mut b = Builder::new(o).unwrap();
+    for (i, d) in docs.iter().enumerate() {
+        b.add(i as u64, d).unwrap();
+    }
+    b.finish().unwrap()
+}
+
+mod stubs {
+    use super::*;
+
+    #[test]
+    fn query_is_a_leaf() {
+        let parts = vec![Part::new(segment(&oracle::corpus(3_000, 11, 40)), None)];
+        let bits = |h: Vec<(u64, f32)>| h.into_iter().map(|(i, s)| (i, s.to_bits())).collect::<Vec<_>>();
+        let mut hit = 0;
+        for seed in 0..20 {
+            let q = oracle::random_query(seed, 2);
+            let Ok(a) = Search::new(parts.clone(), q.clone()) else { continue };
+            hit += !a.top_k(1).unwrap().is_empty() as usize;
+            let b = Search::new(parts.clone(), Pred::Leaf { field: 0, query: q, weight: Weighting::Bm25 }).unwrap();
+            assert_eq!(bits(a.top_k(10).unwrap()), bits(b.top_k(10).unwrap()), "seed {seed}");
+            assert_eq!(a.count(&mut AllVisible).unwrap(), b.count(&mut AllVisible).unwrap(), "seed {seed}");
+        }
+        assert!(hit >= 10, "only {hit} queries matched: a weak test");
+    }
+
+    struct Never;
+    impl SharedThreshold for Never {
+        fn get(&self) -> Option<SortTuple> {
+            None
+        }
+    }
+
+    #[test]
+    fn unbuilt_is_unsupported() {
+        let parts = vec![Part::new(segment(&oracle::corpus(100, 1, 10)), None)];
+        let unsupported = |r: io::Result<()>| assert_eq!(r.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        let s = || Search::new(parts.clone(), bitbm25::Query::Term("t0".into())).unwrap();
+        unsupported(Search::new(parts.clone(), Pred::True).map(drop));
+        unsupported(s().order(vec![SortKey::Column { col: 0, desc: false, nulls_first: false }]).map(drop));
+        unsupported(s().aggregate(&[Agg::Count(None)], &[], &mut AllVisible).map(drop));
+        unsupported(s().bounded(10, Arc::new(Never)).next().unwrap().map(drop));
+        let mut b = Builder::new(BuildOptions::default()).unwrap();
+        unsupported(b.add_row(1, &[Some(TextValue::One("a")), None], &[]));
+        let two = || Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::default()), FieldSpec::new(Analyzer::default())], vec![]);
+        unsupported(Search::in_schema(Arc::new(two()), parts.clone(), bitbm25::Query::Term("t0".into())).map(drop));
+        let mut o = BuildOptions::default();
+        o.schema = Some(two());
+        unsupported(Builder::new(o).map(drop));
+        assert!(s().order(vec![SortKey::Score]).is_ok());
+        let mut c = s().cursor();
+        assert!(c.next().is_some());
+        assert_eq!(c.leaves(), [Truth::True]);
+    }
+
+    /// A host from before contract v2: only the three original methods.
+    struct Odd;
+    impl Visibility for Odd {
+        fn all_visible(&mut self, _: RangeInclusive<u64>) -> bool {
+            false
+        }
+        fn count_visible(&mut self, ids: &[u64]) -> io::Result<u64> {
+            Ok(ids.iter().filter(|&&id| id % 2 == 1).count() as u64)
+        }
+    }
+
+    #[test]
+    fn default_visible() {
+        let mut out = vec![true; 7];
+        Odd.visible(&[1, 2, 3], &mut out).unwrap();
+        assert_eq!(out, [true, false, true]);
+        AllVisible.visible(&[4, 5], &mut out).unwrap();
+        assert_eq!(out, [true, true]);
+    }
+
+    #[test]
+    fn stats_bytes_round_trip() {
+        let mut st = CollectionStats::default();
+        st.fields.insert(0, FieldStats { rows: 10, total_len: 99, df: [("a".to_string(), 3)].into() });
+        st.fields.insert(3, FieldStats { rows: 7, total_len: 12, df: [("b".to_string(), 1), ("ć".to_string(), 2)].into() });
+        let b = st.to_bytes();
+        assert_eq!(CollectionStats::from_bytes(&b).unwrap(), st);
+        assert!(CollectionStats::from_bytes(&[b.as_slice(), &[0]].concat()).is_err());
+        assert!(CollectionStats::from_bytes(&b[..b.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn sort_tuple_bytes() {
+        let range = RangeValue { lower: Value::Int(3), upper: Value::Null, flags: RangeFlags { lower_inc: true, upper_inf: true, ..Default::default() } };
+        let t = SortTuple {
+            keys: vec![
+                SortValue::Score(-0.0),
+                SortValue::Value(Value::Null),
+                SortValue::Value(Value::Float(f64::NAN)),
+                SortValue::Value(Value::Numeric(Decimal::NegInf)),
+                SortValue::Value(Value::Numeric(Decimal::Finite { digits: -12345, scale: -100 })),
+                SortValue::Value(Value::Keyword(Cow::Borrowed(&[0xff, 0]))),
+                SortValue::Value(Value::Range(Box::new(range))),
+                SortValue::Value(Value::Multi(Cow::Owned(vec![Value::Date(i32::MIN), Value::Null, Value::Uuid([7; 16])]))),
+            ],
+            id: u64::MAX,
+        };
+        let b = t.to_bytes();
+        let back = SortTuple::from_bytes(&b).unwrap();
+        // NaN != NaN under PartialEq, so compare the bytes of the round trip
+        assert_eq!(back.to_bytes(), b);
+        assert_eq!(back.keys.len(), t.keys.len());
+        for n in 0..b.len() {
+            assert!(SortTuple::from_bytes(&b[..n]).is_err(), "{n} bytes");
+        }
+    }
+}
