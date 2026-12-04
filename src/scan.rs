@@ -321,8 +321,7 @@ impl<'a, 's> Scan<'a, 's> {
     /// What plan term `j` (`t`) can score where its bound byte (or stretch byte) is `byte`.
     #[inline]
     fn byte_bound(&self, j: usize, t: &QTerm, byte: u8) -> f32 {
-        let f = self.f(j);
-        t.idf * byte.min(f.cap) as f32 * f.unit
+        byte_bound_in(self.f(j), t, byte)
     }
 
     /// The scoring terms this segment has, with their place in the plan.
@@ -442,20 +441,26 @@ impl<'a, 's> Scan<'a, 's> {
     fn score(&self, b: u32, r: u32) -> f32 {
         let row = (b << SHIFT | r) as usize;
         let norm_of = |f: &Fp| f.st.c0 + f.st.c1 * f.fd.map_or(0, |f| f.dl(row)) as f32;
-        let (st, norm) = (self.one.st, norm_of(&self.one));
+        let tf_of = |j: usize, t: &QTerm| {
+            let (m, first) = self.cur[j]?;
+            (m >> r & 1 == 1).then(|| {
+                let first = if first == UNKNOWN { t.p.first(b) } else { first };
+                t.p.tf(first + (m & ((1u64 << r) - 1)).count_ones() as usize) as f32
+            })
+        };
         let mut score = 0f64;
-        for (j, t) in self.scoring() {
-            if let Some((m, first)) = self.cur[j] {
-                if m >> r & 1 == 1 {
-                    let first = if first == UNKNOWN { t.p.first(b) } else { first };
-                    let tf = t.p.tf(first + (m & ((1u64 << r) - 1)).count_ones() as usize) as f32;
-                    score += match self.fp.is_empty() {
-                        true => (t.idf * tf * st.k1p1 / (tf + norm)) as f64,
-                        false => {
-                            let f = self.f(j);
-                            (t.idf * tf * f.st.k1p1 / (tf + norm_of(f))) as f64
-                        }
-                    };
+        if self.fp.is_empty() {
+            let (st, norm) = (self.one.st, norm_of(&self.one));
+            for (j, t) in self.scoring() {
+                if let Some(tf) = tf_of(j, t) {
+                    score += (t.idf * tf * st.k1p1 / (tf + norm)) as f64;
+                }
+            }
+        } else {
+            for (j, t) in self.scoring() {
+                if let Some(tf) = tf_of(j, t) {
+                    let f = self.f(j);
+                    score += (t.idf * tf * f.st.k1p1 / (tf + norm_of(f))) as f64;
                 }
             }
         }
@@ -477,12 +482,17 @@ impl<'a, 's> Scan<'a, 's> {
     /// it keeps them, else from its largest tf there and the block's shortest row.
     #[inline]
     fn bound(&self, j: usize, t: &QTerm, b: u32) -> f32 {
+        self.bound_in(self.f(j), j, t, b)
+    }
+
+    /// `bound` with term `j`'s field's constants `f` at hand (the AND shapes' one field).
+    #[inline]
+    fn bound_in(&self, f: &Fp, j: usize, t: &QTerm, b: u32) -> f32 {
         if let Some(byte) = t.p.bound(b) {
-            return self.byte_bound(j, t, byte);
+            return byte_bound_in(f, t, byte);
         }
         let (m, first) = self.cur[j].expect("only asked for terms in the block");
         let tf = if self.lists[j].is_some() { self.tf[j] } else { t.p.block_tf(b, m, first) } as f32;
-        let f = self.f(j);
         t.idf * f.st.k1p1 * tf / (tf + f.norm[f.blen[b as usize] as usize])
     }
 
@@ -752,6 +762,7 @@ impl<'a, 's> Scan<'a, 's> {
     /// threshold. Unranked, if the rarest term is in many blocks, each window's row masks are ANDed
     /// whole instead, which costs about a nanosecond a block per term where a lookup costs ten.
     fn all(&mut self, need: &[usize], phrases: &[Vec<usize>], sink: &mut Sink) {
+        debug_assert!(self.fp.is_empty(), "AND shapes are one field's: their bounds read `one`");
         let (idx, seg) = (self.seg.idx, self.seg);
         let term = |j: usize| seg.terms[j].as_ref().expect("a term of this segment");
         self.lists.iter_mut().for_each(|l| *l = None); // bounds come from the postings here, not from window lists
@@ -769,7 +780,7 @@ impl<'a, 's> Scan<'a, 's> {
                     return;
                 }
                 // Ranked: can a row of the stretch qualify, every term scoring its most there?
-                let most = |theta: f32| need.iter().map(|&j| self.byte_bound(j, term(j), term(j).p.bound_over(stretch.clone())) as f64).sum::<f64>() * (1.0 + 1e-5) < theta as f64;
+                let most = |theta: f32| need.iter().map(|&j| byte_bound_in(&self.one, term(j), term(j).p.bound_over(stretch.clone())) as f64).sum::<f64>() * (1.0 + 1e-5) < theta as f64;
                 if theta(sink).is_some_and(most) {
                     continue;
                 }
@@ -829,9 +840,9 @@ impl<'a, 's> Scan<'a, 's> {
                 Some(byte) => byte,
                 None => t.p.bound_over(b..b + 1),
             };
-            others += self.byte_bound(j, t, byte) as f64;
+            others += byte_bound_in(&self.one, t, byte) as f64;
         }
-        if theta(sink).is_some_and(|theta| (self.bound(driver, term(driver), b) as f64 + others) * (1.0 + 1e-5) < theta as f64) {
+        if theta(sink).is_some_and(|theta| (self.bound_in(&self.one, driver, term(driver), b) as f64 + others) * (1.0 + 1e-5) < theta as f64) {
             return;
         }
         for &j in &need[1..] {
@@ -857,7 +868,7 @@ impl<'a, 's> Scan<'a, 's> {
             return emit(idx, b, rows, sink);
         };
         // Every match holds every term, so the block's bound is each term's, summed.
-        if theta.is_some_and(|theta| need.iter().map(|&j| self.bound(j, term(j), b) as f64).sum::<f64>() * (1.0 + 1e-5) < theta as f64) {
+        if theta.is_some_and(|theta| need.iter().map(|&j| self.bound_in(&self.one, j, term(j), b) as f64).sum::<f64>() * (1.0 + 1e-5) < theta as f64) {
             return;
         }
         // Common words saturate their bounds in every block, so drop the rows whose tfs can't make
@@ -1263,6 +1274,13 @@ fn filter_row(f: &Filter, v: &Value) -> Option<bool> {
             _ => None,
         },
     }
+}
+
+/// What a term (of a field with constants `f`) can score where its bound byte (or stretch byte) is
+/// `byte`.
+#[inline]
+fn byte_bound_in(f: &Fp, t: &QTerm, byte: u8) -> f32 {
+    t.idf * byte.min(f.cap) as f32 * f.unit
 }
 
 /// What one text field's terms are scored and bounded with in one segment, for the general path.
