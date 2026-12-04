@@ -469,10 +469,10 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
 
 /// EvalPlanQual's recheck (spec "Re-checks"): a concurrent update handed the scan a replacement
 /// version of a row it returned, in `slot`. This state never ran `start`, so it applies the same
-/// rules itself: every leaf is evaluated on the version (UNKNOWN for a NULL query text or a jsonb
-/// path still absent; else its Matcher on the indexed value) and stored for `leaf()`; the result
-/// is the AND of the implied leaves (UNKNOWN is false), which aren't in the quals ExecScan runs
-/// next. A rechecked row has no score.
+/// rules itself: the implied leaves are evaluated on the version (UNKNOWN for a NULL query text or
+/// a jsonb path still absent; else the Matcher on the indexed value), and the result is their AND
+/// (UNKNOWN is false), since they aren't in the quals ExecScan runs next; the other leaves are
+/// evaluated by `leaf()` as the quals reach them. A rechecked row has no score.
 #[pg_guard]
 unsafe extern "C-unwind" fn recheck(ss: *mut pg_sys::ScanState, slot: *mut pg_sys::TupleTableSlot) -> bool {
     // SAFETY: called by ExecScan with our node (EvalPlanQual's own state of it) and the test tuple.
@@ -481,11 +481,17 @@ unsafe extern "C-unwind" fn recheck(ss: *mut pg_sys::ScanState, slot: *mut pg_sy
         inner.values();
         let desc = inner.desc();
         inner.unknown = inner.unknown_leaves(&desc);
-        let n = inner.private.tree.leaves.len();
-        let truths: Vec<Truth> = (0..n).map(|i| inner.evaluate_leaf(i, slot)).collect();
-        inner.truths = truths.iter().map(|&t| Some(t)).collect();
+        // only the implied leaves now (the scan's own answer); every other leaf is evaluated
+        // when the quals reach its leaf() call, after the row-level security quals before it,
+        // so no user code in a leaf's query sees a version those quals hide
+        inner.truths.iter_mut().for_each(|t| *t = None);
+        let mut matches = true;
+        for i in inner.private.tree.implied.clone() {
+            let t = inner.evaluate_leaf(i as usize, slot);
+            inner.truths[i as usize] = Some(t);
+            matches &= t == Truth::True;
+        }
         inner.stored_at = STORES.fetch_add(1, Relaxed) + 1;
-        let matches = inner.private.tree.implied.iter().all(|&i| truths[i as usize] == Truth::True);
         (inner.in_quals, inner.slot) = (true, slot); // ExecScan runs the quals on this version next
         // No score for this version: here (quals and projection above run next), and in the scan
         // whose row it replaces (the same plan node's other state: a RETURNING list reads that).
