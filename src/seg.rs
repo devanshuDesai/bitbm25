@@ -129,16 +129,23 @@ fn varint_len(v: u64) -> usize {
     (64 - (v | 1).leading_zeros() as usize).div_ceil(7)
 }
 
+/// The varint at `pos` (0 if the bytes end first: only a corrupt lexicon does that).
 fn get_varint(bytes: &[u8], pos: &mut usize) -> u64 {
     #[cfg(test)]
     VARINTS.with(|v| v.set(v.get() + 1));
+    varint_checked(bytes, pos).unwrap_or(0)
+}
+
+/// The varint at `pos`, or None if the bytes end first.
+#[inline]
+fn varint_checked(bytes: &[u8], pos: &mut usize) -> Option<u64> {
     let (mut v, mut shift) = (0u64, 0);
     loop {
-        let b = bytes[*pos];
+        let b = *bytes.get(*pos)?;
         *pos += 1;
         v |= ((b & 0x7f) as u64) << shift;
         if b < 0x80 || shift >= 56 {
-            return v;
+            return Some(v);
         }
         shift += 7;
     }
@@ -183,13 +190,14 @@ impl Meta {
                 if positions {
                     let len = get_varint(bytes, pos) as usize;
                     m.pos |= (*pos as u64) << (32 * i); // where this row's positions start
-                    *pos += len;
+                    *pos = pos.saturating_add(len);
                 }
             }
             return m;
         }
-        (m.kind, m.l, m.top) = (bytes[*pos], bytes[*pos + 1], bytes[*pos + 2]);
-        *pos += 3;
+        let byte = |i: usize| bytes.get(pos.saturating_add(i)).copied().unwrap_or(0); // corrupt: read as 0
+        (m.kind, m.l, m.top) = (byte(0), byte(1), byte(2));
+        *pos = pos.saturating_add(3);
         m.off = get_varint(bytes, pos);
         if m.kind & TF_MASK != 0 {
             m.n_esc = get_varint(bytes, pos) as u32;
@@ -221,15 +229,23 @@ fn write_pos(p: &mut Packer, positions: &[u32], width: u32) {
     if l > 0 {
         positions.iter().for_each(|&x| p.push(x & ((1 << l) - 1), l));
     }
+    // each position's high part in unary: a zero per bucket passed, then a one
+    let zeros = |p: &mut Packer, mut n: u32| {
+        while n > 0 {
+            let k = n.min(32);
+            p.push(0, k);
+            n -= k;
+        }
+    };
     let mut bucket = 0;
     for &x in positions {
-        while bucket < x >> l {
-            p.push(0, 1);
-            bucket += 1;
+        if bucket < x >> l {
+            zeros(p, (x >> l) - bucket);
+            bucket = x >> l;
         }
         p.push(1, 1);
     }
-    (bucket..1 << (width - l)).for_each(|_| p.push(0, 1)); // every bucket ends with a zero
+    zeros(p, (1u32 << (width - l)).saturating_sub(bucket)); // every bucket ends with a zero
 }
 
 /// Reads a posting's `tf` positions, written by `write_pos` at bit `at` of `data`, onto `out`.
@@ -1149,7 +1165,8 @@ impl Segment {
     /// Opens a segment from its bytes, held by the host: a mapped file, a cache, any buffer whose
     /// address is 8-byte aligned (`InvalidInput` otherwise). O(1): nothing is copied or read beyond
     /// the header; the segment keeps the buffer alive. Bytes never checked with `verify` may give
-    /// errors, panics or wrong results, never undefined behaviour.
+    /// errors or wrong results and, in a search's inner loops, panics; never undefined behaviour.
+    /// Looking terms up reads with checks, and never panics.
     pub fn from_bytes(bytes: Arc<dyn AsRef<[u8]> + Send + Sync>) -> io::Result<Segment> {
         Index::from_bytes(bytes).map(|i| Segment(Arc::new(i)))
     }
@@ -1159,8 +1176,11 @@ impl Segment {
         Index::open(path).map(|i| Segment(Arc::new(i)))
     }
 
-    /// Reads every byte and checks it against the segment's checksums. A segment built in memory
-    /// has nothing to check against and passes.
+    /// Reads every byte and checks it against the segment's checksums, then reads every term with
+    /// checked reads and encodes it again, which must give back its bytes: bytes that pass are
+    /// ones a builder can write, which searches read without panicking (`InvalidData` otherwise,
+    /// also for damage whose checksums were recomputed). Costs about a tenth of building the
+    /// segment. A segment built in memory has nothing to check against and passes.
     pub fn verify(&self) -> io::Result<()> {
         self.0.verify()
     }
@@ -1449,7 +1469,10 @@ fn header(order: Order, ids_code: u32, rows: u64, terms: u64, meta: &SegMeta, fi
 
 /// The text field a lexicon key belongs to: its first two bytes in a segment of several fields.
 pub(crate) fn key_field(key: &[u8], multi: bool) -> u16 {
-    if multi { u16::from_be_bytes([key[0], key[1]]) } else { 0 }
+    match (multi, key) {
+        (true, [a, b, ..]) => u16::from_be_bytes([*a, *b]),
+        _ => 0, // one field, or a corrupt key (which verify refuses)
+    }
 }
 
 impl Index {
@@ -1498,7 +1521,7 @@ impl Index {
     /// A term's text without its field.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn term_text<'k>(&self, key: &'k [u8]) -> &'k [u8] {
-        if self.multi() { &key[2..] } else { key }
+        if self.multi() { key.get(2..).unwrap_or(&[]) } else { key }
     }
 
     pub fn order(&self) -> Order {
@@ -1514,7 +1537,7 @@ impl Index {
     fn head(&self, g: usize) -> &[u8] {
         let mut pos = self.lex_heads[g] as usize + 1; // a group's first entry shares nothing
         let len = get_varint(&self.lex, &mut pos) as usize;
-        &self.lex[pos..pos + len]
+        self.lex.get(pos..pos.saturating_add(len)).unwrap_or(&[])
     }
 
     /// How many groups start with a term <= `term`: if it is here, it is in the last of them.
@@ -1557,11 +1580,11 @@ impl Index {
         // many leading bytes of `term` the previous (smaller) entry shares with it.
         let g = self.groups_upto(term).checked_sub(1)?;
         let (mut pos, mut matched, mut head) = (self.lex_heads[g] as usize, 0, [0u8; 2]);
-        for _ in 0..LEX_GROUP.min(self.n_terms - g * LEX_GROUP) {
+        for _ in 0..LEX_GROUP.min(self.n_terms.saturating_sub(g * LEX_GROUP)) {
             let shared = get_varint(&self.lex, &mut pos) as usize;
             let len = get_varint(&self.lex, &mut pos) as usize;
-            let suffix = &self.lex[pos..pos + len];
-            pos += len;
+            let suffix = self.lex.get(pos..pos.saturating_add(len)).unwrap_or(&[]);
+            pos = pos.saturating_add(len);
             // the entry's field: its key's first two bytes, from the entries before where shared
             for (i, h) in head.iter_mut().enumerate().skip(shared.min(2)) {
                 *h = suffix.get(i - shared).copied().unwrap_or(0);
@@ -1572,7 +1595,7 @@ impl Index {
                 return None; // this entry already differs from `term` where the last one agreed
             }
             if shared == matched {
-                let rest = &term[matched..];
+                let Some(rest) = term.get(matched..) else { return None };
                 let common = suffix.iter().zip(rest).take_while(|(a, b)| a == b).count();
                 if common == suffix.len() && common == rest.len() {
                     return Some(meta);
@@ -1606,7 +1629,7 @@ impl Index {
         // That term is in the last group starting at or before `from`, or it starts the group after.
         let g = self.groups_upto(from).saturating_sub(1);
         let pos = self.lex_heads.get(g).map_or(0, |&at| at as usize);
-        let mut terms = TermIter { idx: self, pos, left: self.n_terms - g * LEX_GROUP, term: Vec::new() };
+        let mut terms = TermIter { idx: self, pos, left: self.n_terms.saturating_sub(g * LEX_GROUP), term: Vec::new() };
         loop {
             let before = (terms.pos, terms.left);
             if terms.next().is_none() || terms.term() >= from {
@@ -1622,11 +1645,21 @@ impl Index {
         self.postings_sized(m).0
     }
 
-    /// A term's postings, and the words its rows, frequencies and summary take in `post`.
+    /// A term's postings, and the words its rows, frequencies and summary take in `post`. A meta
+    /// the sections can't hold (only from bytes `verify` refuses) gives no postings, not a panic.
     pub(crate) fn postings_sized(&self, m: &Meta) -> (Postings<'_>, [usize; 3]) {
+        const NO_POSTINGS: Postings<'static> = Postings { df: 0, rows: Rows::Inline([0; 2]), tfs: Tfs::Ones, bounds: None, top: 0, segs: None, positions: Positions::None };
+        self.postings_checked(m).unwrap_or((NO_POSTINGS, [0; 3]))
+    }
+
+    fn postings_checked(&self, m: &Meta) -> Option<(Postings<'_>, [usize; 3])> {
         let df = m.df as usize;
-        let f = &self.fields[m.field as usize];
+        let f = self.fields.get(m.field as usize)?;
+        let n_rows = self.rows();
         if df <= 2 {
+            if m.inline[..df].iter().any(|&(row, _)| row as usize >= n_rows) {
+                return None;
+            }
             let (rows, tfs) = ([m.inline[0].0, m.inline[1].0], [m.inline[0].1, m.inline[1].1]);
             let positions = match &f.pos {
                 Some(_) => Positions::Inline { lex: &self.lex, at: [m.pos as u32 as usize, (m.pos >> 32) as usize] },
@@ -1634,47 +1667,58 @@ impl Index {
             };
             let byte = |&(row, tf): &(u32, u32)| bound_byte(tf, f.dl(row as usize), f.stats.avgdl, f.stats.params);
             let top = m.inline[..df].iter().map(byte).max().unwrap_or(0);
-            return (Postings { df, rows: Rows::Inline(rows), tfs: Tfs::Inline(tfs), bounds: None, top, segs: None, positions }, [0; 3]);
+            return Some((Postings { df, rows: Rows::Inline(rows), tfs: Tfs::Inline(tfs), bounds: None, top, segs: None, positions }, [0; 3]));
         }
-        let (n_rows, blocks) = (self.rows(), self.rows().div_ceil(64));
-        let w = &mut &self.post[m.off as usize..];
+        let blocks = n_rows.div_ceil(64);
+        if df > n_rows || m.l >= 32 || (m.kind & FORM_MASK == 0 && (m.l as u32) < SHIFT) {
+            return None;
+        }
+        let w = &mut self.post.get(m.off as usize..)?;
         let start = w.len();
         let rows = if m.kind & FORM_MASK == FORM_BITMAP {
-            let words = take(w, blocks);
-            Rows::Bitmap { words, rank: bits::as_u32(take(w, blocks.div_ceil(8).div_ceil(2))) }
+            let words = take_checked(w, blocks)?;
+            Rows::Bitmap { words, rank: bits::as_u32(take_checked(w, blocks.div_ceil(8).div_ceil(2))?) }
         } else if m.kind & FORM_MASK == FORM_BYTES {
-            let present = bits::as_u8(take(w, blocks.div_ceil(8))); // whole words: bytes past the last block are 0
-            let at = bits::as_u32(take(w, blocks.div_ceil(8) + 1));
+            let present = bits::as_u8(take_checked(w, blocks.div_ceil(8))?); // whole words: bytes past the last block are 0
+            let at = bits::as_u32(take_checked(w, blocks.div_ceil(8) + 1)?);
             let n_groups = at[2 * blocks.div_ceil(8)] as usize;
-            Rows::Bytes { present, at, groups: bits::as_u8(take(w, n_groups.div_ceil(8) + 1)) }
+            Rows::Bytes { present, at, groups: bits::as_u8(take_checked(w, n_groups.div_ceil(8) + 1)?) }
         } else {
-            let (ef, used) = Ef::read(w, df, n_rows, m.l as u32, ef_samples(m.kind & DENSE != 0, m.l as u32));
-            take(w, used);
+            let (l, s) = (m.l as u32, ef_samples(m.kind & DENSE != 0, m.l as u32));
+            let (lw, hw, sw) = Ef::words(df, n_rows, l, s);
+            let (ef, used) = Ef::read(w.get(..lw + hw + sw)?, df, n_rows, l, s);
+            take_checked(w, used)?;
             Rows::Ef(ef)
         };
         let stretches = stretches(m.kind, n_rows, m.l as u32);
         let (big, after_rows) = (m.n_big as usize, w.len());
         let tfs = match m.kind & TF_MASK {
             TF_SMALL => {
-                let codes = take(w, (2 * df).div_ceil(64));
-                let rank = bits::as_u32(take(w, df.div_ceil(256).div_ceil(2)));
-                let nibs = take(w, (4 * m.n_esc as usize).div_ceil(64));
-                Tfs::Small { codes, rank, nibs, big: take(w, big) }
+                let codes = take_checked(w, (2 * df).div_ceil(64))?;
+                let rank = bits::as_u32(take_checked(w, df.div_ceil(256).div_ceil(2))?);
+                let nibs = take_checked(w, (4 * m.n_esc as usize).div_ceil(64))?;
+                Tfs::Small { codes, rank, nibs, big: take_checked(w, big)? }
             }
-            TF_BYTES => Tfs::Bytes { bytes: take(w, df.div_ceil(8)), big: take(w, big) },
+            TF_BYTES => Tfs::Bytes { bytes: take_checked(w, df.div_ceil(8))?, big: take_checked(w, big)? },
             _ => Tfs::Ones,
         };
         let after_tfs = w.len();
-        let bounds = (m.kind & BOUNDS != 0).then(|| take(w, blocks.div_ceil(8)));
-        let segs = stretches.map(|(n, shift)| (bits::as_u8(take(w, n.div_ceil(8))), shift));
+        let bounds = match m.kind & BOUNDS != 0 {
+            true => Some(take_checked(w, blocks.div_ceil(8))?),
+            false => None,
+        };
+        let segs = match stretches {
+            Some((n, shift)) => Some((bits::as_u8(take_checked(w, n.div_ceil(8))?), shift)),
+            None => None,
+        };
         let positions = match &f.pos {
             Some(pos) => {
-                let (chunks, data) = pos[m.pos as usize..].split_at(df.div_ceil(64));
+                let (chunks, data) = pos.get(m.pos as usize..)?.split_at_checked(df.div_ceil(64))?;
                 Positions::Packed { chunks, data }
             }
             None => Positions::None,
         };
-        (Postings { df, rows, tfs, bounds, top: m.top, segs, positions }, [start - after_rows, after_rows - after_tfs, after_tfs - w.len()])
+        Some((Postings { df, rows, tfs, bounds, top: m.top, segs, positions }, [start - after_rows, after_rows - after_tfs, after_tfs - w.len()]))
     }
 
     /// The checksum of the segment's file header, which covers its parameters and every section's
@@ -1933,6 +1977,7 @@ impl Index {
         // The bytes no checksum covers: everything that is neither the checksummed header nor a
         // section (the header's tail, each section's padding) must be zero.
         self.columns.iter().try_for_each(ColumnData::check)?;
+        self.check_terms()?;
         let crc_at = header_layout(self.fields.len(), self.columns.len(), table.len()).1;
         let mut covered: Vec<(usize, usize)> = table.iter().map(|&(o, l, _)| (o as usize, (o + l) as usize)).collect();
         covered.push((0, crc_at + 4));
@@ -1950,11 +1995,278 @@ impl Index {
     }
 }
 
-/// The first `n` words of `w`, which then starts after them.
-fn take<'a>(w: &mut &'a [u64], n: usize) -> &'a [u64] {
-    let (head, rest) = w.split_at(n);
+/// Verify's walk of a segment's terms: each read with every access checked, then encoded again,
+/// which must give back the stored bytes (the lexicon and its group heads, each term's postings
+/// and positions). So the readers, which trust these bytes, only ever meet what a builder wrote.
+impl Index {
+    #[inline(never)]
+    fn check_terms(&self) -> io::Result<()> {
+        let n_rows = self.rows();
+        let corrupt = |t: usize, what: &str| invalid(format!("index term {t}'s {what} is corrupt"));
+        // per field: each row's length (bound bytes) and width (positions)
+        let dls: Vec<Vec<u32>> = self.fields.iter().map(|f| (0..n_rows).map(|r| f.dl(r)).collect()).collect();
+        let wids: Vec<Vec<u32>> = self
+            .fields
+            .iter()
+            .zip(&dls)
+            .map(|(f, dl)| {
+                let mut w = dl.clone();
+                if let Some((rows, ext)) = &f.ext {
+                    rows.iter().zip(ext.iter()).for_each(|(&r, &e)| w[r as usize] = w[r as usize].max(e)); // rows checked at open
+                }
+                w
+            })
+            .collect();
+        let (mut lw, mut key, mut prev) = (LexWriter::default(), Vec::new(), Vec::new());
+        let (mut post, mut pw, mut rows, mut tfs, mut ps) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut at = 0;
+        for t in 0..self.n_terms {
+            let lex = &self.lex[..];
+            let shared = varint_checked(lex, &mut at).ok_or_else(|| corrupt(t, "lexicon entry"))? as usize;
+            let len = varint_checked(lex, &mut at).ok_or_else(|| corrupt(t, "lexicon entry"))? as usize;
+            let suffix = lex.get(at..at.saturating_add(len)).ok_or_else(|| corrupt(t, "lexicon entry"))?;
+            if shared > key.len() {
+                return Err(corrupt(t, "lexicon entry"));
+            }
+            key.truncate(shared);
+            key.extend_from_slice(suffix);
+            at += len;
+            if (t > 0 && key <= prev) || (self.multi() && key.len() < 2) {
+                return Err(corrupt(t, "key"));
+            }
+            let field = key_field(&key, self.multi());
+            let f = self.fields.get(field as usize).ok_or_else(|| corrupt(t, "field"))?;
+            let m = Meta::read(lex, &mut at, f.pos.is_some(), field);
+            if at > lex.len() || m.df == 0 {
+                return Err(corrupt(t, "meta"));
+            }
+            (rows.clear(), tfs.clear(), ps.clear());
+            let df = m.df as usize;
+            let read = if df <= 2 {
+                m.inline[..df].iter().for_each(|&(r, tf)| (rows.push(r), tfs.push(tf)).1);
+                Some(())
+            } else {
+                self.rows_tfs_checked(&m, &mut rows, &mut tfs)
+            };
+            let rows_ok = read.is_some() && rows.len() == df && rows.windows(2).all(|w| w[0] < w[1]) && rows.last().is_some_and(|&r| (r as usize) < n_rows);
+            // a tf is at most its row's width: what bounds the positions' bits
+            if !rows_ok || rows.iter().zip(&tfs).any(|(&r, &tf)| tf == 0 || tf > wids[field as usize][r as usize].max(1)) {
+                return Err(corrupt(t, "postings"));
+            }
+            if f.pos.is_some() {
+                let read = match df <= 2 {
+                    true => (0..df).try_for_each(|i| {
+                        let (mut p, mut last) = ((m.pos >> (32 * i)) as u32 as usize, 0u32);
+                        (0..tfs[i]).try_for_each(|_| {
+                            last = last.checked_add(u32::try_from(varint_checked(lex, &mut p)?).ok()?)?;
+                            ps.push(last);
+                            Some(())
+                        })
+                    }),
+                    false => self.positions_checked(f, &m, &tfs, &mut ps),
+                };
+                // every position below its row's width (its length, or its positions' extent)
+                let mut i = 0;
+                let inside = rows.iter().zip(&tfs).all(|(&r, &tf)| {
+                    let w = wids[field as usize][r as usize];
+                    let ok = ps.get(i..i + tf as usize).is_some_and(|p| p.iter().all(|&p| p < w));
+                    i += tf as usize;
+                    ok
+                });
+                if read.is_none() || !inside {
+                    return Err(corrupt(t, "positions"));
+                }
+            }
+            // encoded again: the same meta, postings and positions
+            post.clear();
+            let mut again = write_term(&rows, &tfs, &dls[field as usize], f.stats.avgdl, f.stats.params, &mut post);
+            (again.off, again.pos, again.field) = (m.off, m.pos, m.field);
+            fn stored(words: &[u64], from: u64, n: usize) -> &[u64] {
+                words.get(from as usize..).and_then(|w| w.get(..n)).unwrap_or(&[])
+            }
+            if again != m || (df > 2 && stored(&self.post, m.off, post.len()) != &post[..]) {
+                return Err(corrupt(t, "postings"));
+            }
+            if let (Some(pos), true) = (&f.pos, df > 2) {
+                pw.clear();
+                write_positions(&rows, &tfs, &ps, &wids[field as usize], &mut pw);
+                if stored(pos, m.pos, pw.len()) != &pw[..] {
+                    return Err(corrupt(t, "positions"));
+                }
+            }
+            lw.push(&key, &again, f.pos.is_some().then_some(&ps[..]))?;
+            std::mem::swap(&mut key, &mut prev);
+            key.clone_from(&prev);
+        }
+        if lw.bytes[..] != self.lex[..] || lw.heads[..] != self.lex_heads[..] {
+            return Err(invalid("index lexicon is corrupt"));
+        }
+        Ok(())
+    }
+
+    /// Term `m`'s rows and tfs (it is in more than two rows), every read checked: None where the
+    /// bytes don't fit what its meta says.
+    #[inline(never)]
+    fn rows_tfs_checked(&self, m: &Meta, rows: &mut Vec<u32>, tfs: &mut Vec<u32>) -> Option<()> {
+        let (df, n_rows) = (m.df as usize, self.rows());
+        let blocks = n_rows.div_ceil(64);
+        if df > n_rows {
+            return None;
+        }
+        let w = &mut self.post.get(m.off as usize..)?;
+        match m.kind & FORM_MASK {
+            FORM_BITMAP => {
+                for (b, &x) in take_checked(w, blocks)?.iter().enumerate() {
+                    let mut x = x;
+                    while x != 0 && rows.len() <= df {
+                        rows.push((b * 64 + x.trailing_zeros() as usize) as u32);
+                        x &= x - 1;
+                    }
+                }
+                take_checked(w, blocks.div_ceil(8).div_ceil(2))?;
+            }
+            FORM_BYTES => {
+                let present = bits::as_u8(take_checked(w, blocks.div_ceil(8))?);
+                let at = bits::as_u32(take_checked(w, blocks.div_ceil(8) + 1)?);
+                let groups = bits::as_u8(take_checked(w, (*at.get(2 * blocks.div_ceil(8))? as usize).div_ceil(8) + 1)?);
+                let mut n = 0;
+                for (b, &p) in present.iter().take(blocks).enumerate() {
+                    let mut p = p;
+                    while p != 0 && rows.len() <= df {
+                        let k = p.trailing_zeros() as usize;
+                        p &= p - 1;
+                        let mut g = *groups.get(n)?;
+                        n += 1;
+                        while g != 0 {
+                            rows.push((b * 64 + k * 8 + g.trailing_zeros() as usize) as u32);
+                            g &= g - 1;
+                        }
+                    }
+                }
+            }
+            0 => {
+                let l = m.l as u32;
+                if !(SHIFT..32).contains(&l) {
+                    return None;
+                }
+                let s = ef_samples(m.kind & DENSE != 0, l);
+                let (lw, hw, sw) = Ef::words(df, n_rows, l, s);
+                let (low, high) = (take_checked(w, lw)?, take_checked(w, hw)?);
+                take_checked(w, sw)?;
+                for (wi, &x) in high.iter().enumerate() {
+                    let mut x = x;
+                    while x != 0 && rows.len() < df {
+                        let (p, i) = (wi * 64 + x.trailing_zeros() as usize, rows.len());
+                        x &= x - 1;
+                        let v = ((p - i) as u64) << l | bits::get(low, i * l as usize, l) as u64; // i < df: inside `low`
+                        rows.push(u32::try_from(v).ok()?);
+                    }
+                }
+            }
+            _ => return None,
+        }
+        let (esc, big) = (m.n_esc as usize, m.n_big as usize);
+        let table = |big: &[u64], j: &mut usize, i: usize| -> Option<u32> {
+            let x = *big.get(*j)?;
+            *j += 1;
+            ((x >> 32) as usize == i).then_some(x as u32)
+        };
+        match m.kind & TF_MASK {
+            TF_SMALL => {
+                let codes = take_checked(w, (2 * df).div_ceil(64))?;
+                take_checked(w, df.div_ceil(256).div_ceil(2))?;
+                let (nibs, big) = (take_checked(w, (4 * esc).div_ceil(64))?, take_checked(w, big)?);
+                let (mut e, mut j) = (0, 0);
+                for i in 0..df {
+                    tfs.push(match bits::get(codes, 2 * i, 2) {
+                        c @ 0..3 => c + 1,
+                        _ if e >= esc => return None,
+                        _ => {
+                            e += 1;
+                            match bits::get(nibs, 4 * (e - 1), 4) {
+                                15 => table(big, &mut j, i)?,
+                                v => 4 + v,
+                            }
+                        }
+                    });
+                }
+            }
+            TF_BYTES => {
+                let (bytes, big) = (take_checked(w, df.div_ceil(8))?, take_checked(w, big)?);
+                let mut j = 0;
+                for i in 0..df {
+                    tfs.push(match bits::get(bytes, 8 * i, 8) {
+                        255 => table(big, &mut j, i)?,
+                        v => v,
+                    });
+                }
+            }
+            0 => tfs.resize(df, 1),
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// The positions of term `m`'s postings (in more than two rows), whose tfs are `tfs`, every read
+    /// checked.
+    #[inline(never)]
+    fn positions_checked(&self, f: &FieldData, m: &Meta, tfs: &[u32], out: &mut Vec<u32>) -> Option<()> {
+        let (chunks, data) = f.pos.as_ref()?.get(m.pos as usize..)?.split_at_checked(tfs.len().div_ceil(64))?;
+        let n_bits = data.len() * 64;
+        let get = |p: usize, w: u32| (p.checked_add(w as usize)? <= n_bits).then(|| bits::get(data, p, w));
+        for (c, tfs) in tfs.chunks(64).enumerate() {
+            let (mut bit, width) = ((chunks[c] & (!0 >> 8)) as usize, (chunks[c] >> 56) as u32);
+            for &tf in tfs {
+                if !(1..=32).contains(&width) || tf.ilog2() > width {
+                    return None;
+                }
+                if tf == 1 {
+                    out.push(get(bit, width)?);
+                    bit += width as usize;
+                    continue;
+                }
+                // as `read_pos`: the low parts, then the high parts in unary
+                let l = (width - tf.ilog2()) as usize;
+                let high_at = bit.checked_add(tf as usize * l)?;
+                let end = high_at.checked_add(tf as usize + (1 << tf.ilog2()))?;
+                if end > n_bits {
+                    return None;
+                }
+                let (mut k, mut from) = (0usize, high_at);
+                while k < tf as usize && from < end {
+                    let left = end - from; // bits of this posting still to read; `from` < `end` <= the data's
+                    let mut w = bits::window(data, from) & if left >= 64 { !0 } else { (1u64 << left) - 1 };
+                    while w != 0 && k < tf as usize {
+                        let p = from + w.trailing_zeros() as usize;
+                        w &= w - 1;
+                        let low = if l > 0 { get(bit + k * l, l as u32)? } else { 0 };
+                        out.push(((p - high_at - k) as u32) << l | low);
+                        k += 1;
+                    }
+                    from += 64;
+                }
+                if k < tf as usize {
+                    return None;
+                }
+                bit = end;
+            }
+        }
+        // each row's positions ascending (equal ones allowed)
+        let mut at = 0;
+        tfs.iter().all(|&tf| {
+            let ok = out[at..at + tf as usize].windows(2).all(|w| w[0] <= w[1]);
+            at += tf as usize;
+            ok
+        })
+        .then_some(())
+    }
+}
+
+/// The first `n` words of `w`, which then starts after them; None if it has fewer.
+fn take_checked<'a>(w: &mut &'a [u64], n: usize) -> Option<&'a [u64]> {
+    let (head, rest) = w.split_at_checked(n)?;
     *w = rest;
-    head
+    Some(head)
 }
 
 /// A walk over a segment's terms in ascending order.
@@ -1973,8 +2285,8 @@ impl TermIter<'_> {
         let shared = get_varint(lex, &mut self.pos) as usize;
         let len = get_varint(lex, &mut self.pos) as usize;
         self.term.truncate(shared);
-        self.term.extend_from_slice(&lex[self.pos..self.pos + len]);
-        self.pos += len;
+        self.term.extend_from_slice(lex.get(self.pos..self.pos.saturating_add(len)).unwrap_or(&[]));
+        self.pos = self.pos.saturating_add(len);
         let field = key_field(&self.term, self.idx.multi());
         Some(Meta::read(lex, &mut self.pos, self.idx.fields.get(field as usize).is_some_and(|f| f.pos.is_some()), field))
     }
@@ -1995,10 +2307,10 @@ impl TermIter<'_> {
         let idx = self.idx;
         // Terms are sorted: if a later group's first term starts with those bytes, so does every term up to it.
         let next = (idx.n_terms - self.left).div_ceil(LEX_GROUP); // the group after the current term's
-        let run = (next..idx.lex_heads.len()).take_while(|&g| idx.head(g).starts_with(&self.term[..n])).count();
+        let run = (next..idx.lex_heads.len()).take_while(|&g| idx.head(g).starts_with(&self.term[..n.min(self.term.len())])).count();
         if run > 0 {
             let last = next + run - 1;
-            (self.pos, self.left) = (idx.lex_heads[last] as usize, idx.n_terms - last * LEX_GROUP);
+            (self.pos, self.left) = (idx.lex_heads[last] as usize, idx.n_terms.saturating_sub(last * LEX_GROUP));
         }
     }
 }
@@ -3116,6 +3428,101 @@ mod v7 {
             h[crc_at as usize..crc_at as usize + 4].copy_from_slice(&crc.to_le_bytes());
         }
         h.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
+    }
+
+    /// Every section's checksum and the header's made to match the bytes again.
+    fn reseal(words: &mut [u64]) {
+        let b: &mut [u8] = bytemuck_bytes(words);
+        let u16_at = |b: &[u8], o: usize| u16::from_le_bytes(b[o..o + 2].try_into().unwrap()) as usize;
+        let u64_at = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) as usize;
+        let secs = u32::from_le_bytes(b[12..16].try_into().unwrap()) as usize;
+        let (table, crc_at) = header_layout(u16_at(b, 52), u16_at(b, 54), secs);
+        for k in 0..secs {
+            let e = table + SECTION_BYTES * k;
+            let (off, len) = (u64_at(b, e + 8), u64_at(b, e + 16));
+            let crc = crc32fast::hash(&b[off..off + len]);
+            b[e + 24..e + 28].copy_from_slice(&crc.to_le_bytes());
+        }
+        let crc = crc32fast::hash(&b[..crc_at]);
+        b[crc_at..crc_at + 4].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    fn bytemuck_bytes(words: &mut [u64]) -> &mut [u8] {
+        // SAFETY: u64s are 8 initialized bytes each
+        unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), words.len() * 8) }
+    }
+
+    /// Where each section of kind `kind` is: (offset, bytes).
+    fn sections_of(words: &[u64], kinds: &[u16]) -> Vec<(usize, usize)> {
+        let b = as_bytes(words);
+        let u16_at = |o: usize| u16::from_le_bytes(b[o..o + 2].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) as usize;
+        let secs = u32::from_le_bytes(b[12..16].try_into().unwrap()) as usize;
+        let (table, _) = header_layout(u16_at(52) as usize, u16_at(54) as usize, secs);
+        (0..secs).map(|k| table + SECTION_BYTES * k).filter(|&e| kinds.contains(&u16_at(e))).map(|e| (u64_at(e + 8), u64_at(e + 16))).collect()
+    }
+
+    /// Follow-up 3: bytes changed in the lexicon, its group heads, the postings or the positions,
+    /// every checksum recomputed, never panic the open, a term walk, lookups or `verify`, which
+    /// refuses them with InvalidData; a segment that still verifies answers every term's search.
+    #[test]
+    fn resealed_damage_is_invalid_data_never_a_panic() {
+        for (positions, n) in [(true, 3_000), (false, 1_500)] {
+            let seg = built(positions, n);
+            let good = bytes_of(&seg);
+            let mut terms = Vec::new();
+            let mut it = seg.index().terms();
+            while it.next().is_some() {
+                terms.push(it.term().to_vec());
+            }
+            let spans = sections_of(&good, &[S_LEX_HEADS, S_LEX, S_POST, S_POS]);
+            let (mut x, mut caught) = (5u64, 0);
+            const TRIES: usize = 400;
+            for _ in 0..TRIES {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let (off, len) = spans[(x >> 40) as usize % spans.len()];
+                let (at, bit) = (off + (x >> 8) as usize % len.max(1), (x >> 3) as u8 % 8);
+                let mut w = good.clone();
+                bytemuck_bytes(&mut w)[at] ^= 1 << bit;
+                reseal(&mut w);
+                let run = std::panic::catch_unwind(|| {
+                    let seg = reopen(w).expect("only the header is read at open");
+                    let idx = seg.index();
+                    let mut it = idx.terms();
+                    while it.next().is_some() {}
+                    for t in &terms {
+                        if let Some(m) = idx.lookup(t) {
+                            let _ = idx.postings(&m);
+                        }
+                    }
+                    match seg.verify() {
+                        Err(e) => Some(e.kind()),
+                        Ok(()) => {
+                            // what verifies is safe to search
+                            for t in &terms {
+                                let q = crate::Query::Term(String::from_utf8_lossy(t).into_owned());
+                                let s = Search::new(vec![Part::new(seg.clone(), None)], q).unwrap();
+                                s.top_k(10).unwrap();
+                                s.count(&mut AllVisible).unwrap();
+                            }
+                            None
+                        }
+                    }
+                });
+                match run {
+                    Err(_) => panic!("a resealed flip at byte {at} panicked"),
+                    Ok(Some(kind)) => {
+                        assert_eq!(kind, io::ErrorKind::InvalidData, "flip at byte {at}");
+                        caught += 1;
+                    }
+                    Ok(None) => {}
+                }
+            }
+            // many flips leave a segment that is consistent, just different (a position, a row of a
+            // term in one or two rows, a term's text): what checksums are for; the rest are caught
+            assert!(caught * 2 >= TRIES, "verify caught only {caught} of {TRIES} resealed flips");
+            assert!(reopen(good).unwrap().verify().is_ok());
+        }
     }
 
     #[test]

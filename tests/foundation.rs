@@ -252,6 +252,7 @@ mod fields {
         let mut bytes = Vec::new();
         merged.write_to(&mut bytes).unwrap();
         let seg = Segment::from_bytes(Arc::new(Aligned(bytes.chunks(8).map(|c| { let mut w = [0u8; 8]; w[..c.len()].copy_from_slice(c); u64::from_le_bytes(w) }).collect(), bytes.len()))).unwrap();
+        seg.verify().unwrap(); // verify re-encodes every term: a merged two-field segment passes
         assert_eq!(seg.info().fields, 2);
         assert_eq!(seg.info().schema, new.id);
         let live: Vec<Row> = rows.iter().filter(|r| !r.excluded).cloned().collect();
@@ -1465,6 +1466,47 @@ mod fused {
         Search::new(parts.clone(), Pred::Leaf { field: 0, query: deep, weight: Weighting::Bm25 }).expect("the leaf alone is accepted");
         let search = Search::new(parts, p.clone()).expect("so is the AND of it");
         assert_eq!(search.count(&mut AllVisible).unwrap(), oracle::search(&rows, &s, &p, &[]).len() as u64);
+    }
+
+    /// Follow-up 3: verify's walk (every term read with checked reads and encoded again) passes
+    /// segments with two fields, positions, preserved gaps (extents past lengths), NULL fields and
+    /// columns, built and merged, written and reopened.
+    #[test]
+    fn written_segments_verify() {
+        let mut f = FieldSpec::new("standard stop=english".parse::<Analyzer>().unwrap());
+        (f.positions, f.gaps) = (true, bitbm25::PositionGaps::Preserve);
+        let s = Schema::new(SchemaId::default(), vec![f.clone(), FieldSpec::new(Analyzer::whitespace())], [K::Int, K::Keyword].into_iter().map(|k| ColumnSpec::new(k, false)).collect());
+        let mut rows = oracle::random_rows(92, &s, 3_000);
+        for (i, r) in rows.iter_mut().enumerate().filter(|(i, _)| i % 5 == 0) {
+            r.texts[0] = Some(vec!["the".into(), "and".into(), format!("t{}", i % 7)]); // stopwords: gaps
+        }
+        let parts: Vec<Part> = rows.chunks(1_000).map(|c| build_rows(&s, c)).collect();
+        let reopen = |bytes: Vec<u8>| {
+            let words: Vec<u64> = bytes.chunks(8).map(|c| { let mut w = [0u8; 8]; w[..c.len()].copy_from_slice(c); u64::from_le_bytes(w) }).collect();
+            struct W(Vec<u64>, usize);
+            impl AsRef<[u8]> for W {
+                fn as_ref(&self) -> &[u8] {
+                    // SAFETY: the words hold at least .1 bytes
+                    unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast::<u8>(), self.1) }
+                }
+            }
+            let n = bytes.len();
+            Segment::from_bytes(Arc::new(W(words, n))).unwrap()
+        };
+        let mut bytes = Vec::new();
+        bitbm25::Merge::new(parts.clone()).unwrap().write_to(&mut bytes).unwrap();
+        reopen(bytes).verify().unwrap();
+        let mut o = BuildOptions::default();
+        o.schema = Some(s.clone());
+        let mut b = Builder::new(o).unwrap();
+        for r in &rows[..500] {
+            let els: Vec<Vec<&str>> = r.texts.iter().map(|t| t.as_ref().map_or_else(Vec::new, |t| t.iter().map(String::as_str).collect())).collect();
+            let texts: Vec<Option<bitbm25::TextValue>> = r.texts.iter().zip(&els).map(|(t, e)| t.as_ref().map(|_| bitbm25::TextValue::Many(e))).collect();
+            b.add_row(r.id, &texts, &r.values).unwrap();
+        }
+        let mut bytes = Vec::new();
+        b.write_to(&mut bytes).unwrap();
+        reopen(bytes).verify().unwrap();
     }
 
     #[test]
