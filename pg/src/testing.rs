@@ -295,6 +295,13 @@ mod bitbm25 {
         crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel)).free.contains(block as u32)
     }
 
+    /// Lets the next CREATE INDEX build any shape (tests of the descriptor on empty tables, and of
+    /// what refuses an index of a shape that exists anyway).
+    #[pg_extern]
+    fn test_allow_any_shape(on: bool) {
+        crate::am::ALLOW_ANY_SHAPE.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Flips a byte of block `block`'s stamp (its chain id), WAL-logged: the page now reads as
     /// another chain's.
     #[pg_extern]

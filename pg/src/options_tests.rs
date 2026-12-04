@@ -114,6 +114,8 @@ mod tests {
 
     #[pg_test]
     fn per_field_options_override() {
+        // empty tables: the shapes only Task 3's descriptor reads (no datum is read)
+        Spi::run("SELECT bitbm25.test_allow_any_shape(true)").unwrap();
         Spi::run("CREATE TABLE d (title text, body text)").unwrap();
         Spi::run("CREATE INDEX d_idx ON d USING bitbm25 (title bitbm25_text_ops (tokenizer = 'whitespace'), body bitbm25_text_ops (stemmer = 'en', k1 = 2.0)) WITH (k1 = 1.5, case_folding = 'fold')").unwrap();
         let (t, b) = (field_options(&index("d_idx"), 1), field_options(&index("d_idx"), 2));
@@ -126,6 +128,8 @@ mod tests {
 
     #[pg_test]
     fn search_analyzer_resolves() {
+        // empty tables: the shapes only Task 3's descriptor reads (no datum is read)
+        Spi::run("SELECT bitbm25.test_allow_any_shape(true)").unwrap();
         Spi::run("CREATE TABLE d (title text, body text)").unwrap();
         Spi::run("CREATE INDEX d_idx ON d USING bitbm25 (title bitbm25_text_ops (search_tokenizer = 'whitespace'), body)").unwrap();
         let (t, b) = (field_options(&index("d_idx"), 1), field_options(&index("d_idx"), 2));
@@ -136,6 +140,8 @@ mod tests {
 
     #[pg_test]
     fn positions_and_gaps_options() {
+        // empty tables: the shapes only Task 3's descriptor reads (no datum is read)
+        Spi::run("SELECT bitbm25.test_allow_any_shape(true)").unwrap();
         Spi::run("CREATE TABLE d (title text, body text)").unwrap();
         Spi::run("CREATE INDEX d_idx ON d USING bitbm25 (title bitbm25_text_ops (positions = false), body) WITH (position_gaps = 'preserve')").unwrap();
         let (t, b) = (field_options(&index("d_idx"), 1), field_options(&index("d_idx"), 2));
@@ -151,6 +157,8 @@ mod tests {
 
     #[pg_test(error = "invalid value for index option \"stopwords\": \"english\"")]
     fn stopwords_refused() {
+        // empty tables: the shapes only Task 3's descriptor reads (no datum is read)
+        Spi::run("SELECT bitbm25.test_allow_any_shape(true)").unwrap();
         Spi::run("CREATE TABLE d (body text)").unwrap();
         Spi::run("CREATE INDEX d_idx ON d USING bitbm25 (body bitbm25_text_ops (stopwords = 'english'))").unwrap();
     }
@@ -168,6 +176,8 @@ mod tests {
 
     #[pg_test]
     fn order_field_option() {
+        // empty tables: the shapes only Task 3's descriptor reads (no datum is read)
+        Spi::run("SELECT bitbm25.test_allow_any_shape(true)").unwrap();
         Spi::run("CREATE TABLE d (title text, body text)").unwrap();
         Spi::run("CREATE INDEX d_idx ON d USING bitbm25 (title, body) WITH (order_field = 'title')").unwrap();
         assert_eq!(from_relation(&index("d_idx")).order_field.as_deref(), Some("title"));
@@ -175,6 +185,8 @@ mod tests {
 
     #[pg_test]
     fn opclass_defaults() {
+        // empty tables: the shapes only Task 3's descriptor reads (no datum is read)
+        Spi::run("SELECT bitbm25.test_allow_any_shape(true)").unwrap();
         Spi::run("CREATE TABLE d (body text, tags text[], meta jsonb, price int4, v varchar)").unwrap();
         Spi::run("CREATE INDEX d_idx ON d USING bitbm25 (body, tags, meta, price, v)").unwrap();
         let names: String = Spi::get_one(
@@ -188,6 +200,8 @@ mod tests {
 
     #[pg_test]
     fn array_operator_resolves() {
+        // empty tables: the shapes only Task 3's descriptor reads (no datum is read)
+        Spi::run("SELECT bitbm25.test_allow_any_shape(true)").unwrap();
         Spi::run("CREATE TABLE d (tags text[]); CREATE INDEX d_idx ON d USING bitbm25 (tags)").unwrap();
         Spi::run("EXPLAIN SELECT * FROM d WHERE tags ==> 'a'").unwrap();
     }

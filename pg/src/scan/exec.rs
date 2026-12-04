@@ -97,6 +97,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
         let query = pg_sys::ExecInitExpr(query_expr, &mut (*node).ss.ps);
         let cursor = cursor_position(estate, pg_sys::exprLocation(query_expr.cast()));
         let index = pg_sys::index_open(private.index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        crate::am::check_shape(index);
         let heap = (*node).ss.ss_currentRelation;
         let fetch = (*(*heap).rd_tableam).index_fetch_begin.expect("heap AM fetches")(heap);
         let score_used = private.score_used;

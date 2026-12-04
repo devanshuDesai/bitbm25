@@ -4,6 +4,7 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 
 | Id | SQLSTATE | Summary |
 |---|---|---|
+| [column-type-not-yet-supported](column-type-not-yet-supported.md) | 0A000 | The index declares a column kind or several columns this build can't read yet |
 | [builder-limit](builder-limit.md) | 54000 | A row or segment exceeds one of the engine's fixed limits (the detail names the limit and the value) |
 | [index-corrupted](index-corrupted.md) | XX001 / XX002 | A page of the index does not hold what its reference says: storage corruption, or a bug |
 | [index-settings-conflict](index-settings-conflict.md) | 42P08 | Two live bitbm25 indexes cover the same field with different analysis, k1 or b, so the planner can't pick one without changing scores |
