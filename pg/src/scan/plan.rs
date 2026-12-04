@@ -51,8 +51,9 @@ impl Private {
 }
 
 fn unsupported(what: &str) -> ! {
-    ereport!(ERROR, PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("{what} is not supported yet"));
-    unreachable!()
+    crate::diag::Diag::new("query-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("{what} is not supported yet"))
+        .hint("Rewrite the statement without it; the docs page lists what is supported and the alternatives.")
+        .raise()
 }
 
 unsafe fn tag(n: *const pg_sys::Node) -> pg_sys::NodeTag {
@@ -239,12 +240,14 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
                 "(expression)".into()
             };
             let msg = format!("==> on {}.{column} needs a bitbm25 index on that column", name_of(relid));
-            let mut report = pgrx::pg_sys::panic::ErrorReport::new(PgSqlErrorCode::ERRCODE_UNDEFINED_OBJECT, msg, "set_rel_pathlist");
-            if let Some(&p) = candidates.first() {
-                report = report.set_hint(format!("the partial index {} does not cover this query", name_of((*p).indexoid)));
+            let d = crate::diag::Diag::new("operator-without-index", PgSqlErrorCode::ERRCODE_UNDEFINED_OBJECT, msg);
+            match candidates.first() {
+                Some(&p) => d
+                    .detail(format!("the partial index {} does not cover this query", name_of((*p).indexoid)))
+                    .hint("Add the partial index's predicate to the query, or create a bitbm25 index without one.")
+                    .raise(),
+                None => d.hint(format!("CREATE INDEX ON {} USING bitbm25 ({column})", name_of(relid))).raise(),
             }
-            report.report(PgLogLevel::ERROR);
-            unreachable!()
         }
         let settings = |i: *mut pg_sys::IndexOptInfo| {
             let r = PgRelation::with_lock((*i).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
@@ -261,11 +264,9 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             };
             let mut names = [name_of((*eligible[0]).indexoid), name_of((*other).indexoid)];
             names.sort();
-            ereport!(
-                ERROR,
-                PgSqlErrorCode::ERRCODE_AMBIGUOUS_PARAMETER,
-                format!("bitbm25 indexes {} and {} on {}.{column} have different settings; drop one", names[0], names[1], name_of(relid))
-            );
+            crate::diag::Diag::new("index-settings-conflict", PgSqlErrorCode::ERRCODE_AMBIGUOUS_PARAMETER, format!("bitbm25 indexes {} and {} on {}.{column} have different settings; drop one", names[0], names[1], name_of(relid)))
+                .hint(format!("Drop one, or take one out of planning: ALTER INDEX {} SET (retired = true).", names[1]))
+                .raise();
         }
         let chosen = *eligible.iter().min_by_key(|&&i| ((*i).pages, (*i).indexoid.to_u32())).unwrap();
         let index = (*chosen).indexoid;
@@ -314,7 +315,9 @@ fn check_built_with(index: pg_sys::Oid) {
     let rel = unsafe { PgRelation::with_lock(index, pg_sys::NoLock as pg_sys::LOCKMODE) };
     let (o, m) = (crate::options::from_relation(&rel), crate::page::meta::read_meta(&rel));
     if o.analyzer.to_string() != m.analyzer_text || o.params.k1 != m.k1 || o.params.b != m.b {
-        ereport!(ERROR, PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "run REINDEX after changing k1, b or analysis options");
+        crate::diag::Diag::new("reindex-required", PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "run REINDEX after changing k1, b or analysis options")
+            .hint(format!("REINDEX INDEX {} (rebuilds every row; blocks writes while it runs).", name_of(index)))
+            .raise();
     }
 }
 

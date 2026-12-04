@@ -293,12 +293,32 @@ pub(crate) fn copy_chain(rel: &PgRelation, r: &ChainRef, kind: Kind, w: &mut imp
 
 /// Raises the error a stamp mismatch is: corruption on a primary; during recovery, replay reusing
 /// pages a query was reading, which the client should retry (spec "Replicas").
+impl ReadError {
+    /// What went wrong, for an error's DETAIL (the full stamps go to the server log).
+    pub(crate) fn summary(&self) -> String {
+        match self {
+            ReadError::StampMismatch { block, .. } => format!("Block {block} holds a page of another chain or kind than the one being read."),
+            ReadError::Length { expected, found } => format!("The chain holds {found} bytes where its reference says {expected}."),
+            #[allow(unreachable_patterns)]
+            _ => "A page of the chain is not what its reference says.".to_string(),
+        }
+    }
+}
+
 pub(crate) fn stamp_mismatch_error(e: ReadError) -> ! {
     // SAFETY: a plain read of the recovery state.
     if unsafe { pg_sys::RecoveryInProgress() } {
-        ereport!(ERROR, PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE, "replay reused pages this query was reading; retry", format!("{e:?}"));
+        crate::diag::Diag::new("replica-page-reused", PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE, "replay reused pages this query was reading; retry")
+            .detail(e.summary())
+            .hint("Run the statement again.")
+            .detail_log(format!("{e:?}"))
+            .raise();
     }
-    ereport!(ERROR, PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, "bitbm25 index page chain is corrupt", format!("{e:?}"));
+    crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, "bitbm25 index page chain is corrupt")
+        .detail(e.summary())
+        .hint("Run REINDEX INDEX on the index; bitbm25.verify(index) checks every chain.")
+        .detail_log(format!("{e:?}"))
+        .raise()
 }
 
 /// The data length of block `block` (test helper).

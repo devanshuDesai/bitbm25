@@ -70,7 +70,7 @@ impl Out {
 struct In<'a>(&'a [u8]);
 impl In<'_> {
     fn take<const N: usize>(&mut self) -> [u8; N] {
-        let (head, rest) = self.0.split_at_checked(N).unwrap_or_else(|| error!("bitbm25 metapage is corrupt (too short)"));
+        let (head, rest) = self.0.split_at_checked(N).unwrap_or_else(|| crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "bitbm25 metapage is corrupt (too short)").hint("Run REINDEX INDEX on the index.").raise());
         self.0 = rest;
         head.try_into().unwrap()
     }
@@ -85,7 +85,7 @@ impl In<'_> {
     }
     fn str(&mut self) -> String {
         let n = self.u16() as usize;
-        let (s, rest) = self.0.split_at_checked(n).unwrap_or_else(|| error!("bitbm25 metapage is corrupt (too short)"));
+        let (s, rest) = self.0.split_at_checked(n).unwrap_or_else(|| crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "bitbm25 metapage is corrupt (too short)").hint("Run REINDEX INDEX on the index.").raise());
         self.0 = rest;
         String::from_utf8_lossy(s).into_owned()
     }
@@ -129,15 +129,11 @@ fn encode(m: &Meta) -> Vec<u8> {
 fn decode(b: &[u8]) -> Meta {
     let mut i = In(b);
     if i.u32() != MAGIC {
-        error!("not a bitbm25 metapage");
+        crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "not a bitbm25 metapage").hint("Run REINDEX INDEX on the index.").raise();
     }
     let layout_version = i.u32();
     if layout_version != LAYOUT_VERSION {
-        ereport!(
-            ERROR,
-            PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-            "the index was built by another version of pg_bitbm25; run REINDEX"
-        );
+        crate::view::reindex_needed();
     }
     let (incarnation, analyzer_text, analysis_version) = (i.u64(), i.str(), i.u32());
     let (k1, b) = (f64::from_bits(i.u64()), f64::from_bits(i.u64()));
@@ -166,7 +162,7 @@ pub(crate) fn read_meta(rel: &PgRelation) -> Meta {
     unsafe {
         let s = super::stamp::get(b.page());
         if s.kind != Kind::Meta as u8 {
-            error!("bitbm25 index {} has no metapage", rel.name());
+            crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, format!("bitbm25 index {} has no metapage", rel.name())).hint("Run REINDEX INDEX on the index.").raise();
         }
         decode(page_data(b.page()))
     }
@@ -182,7 +178,10 @@ pub(crate) unsafe fn get(page: *const u8) -> Meta {
 pub(crate) fn bytes_of(m: &Meta) -> Vec<u8> {
     let bytes = encode(m);
     if bytes.len() > CAPACITY {
-        error!("bitbm25 metapage is full ({} pages in flight)", m.in_flight.iter().map(|c| c.pages.len()).sum::<usize>());
+        crate::diag::Diag::new("metapage-full", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, "bitbm25 metapage is full")
+            .detail(format!("{} pages are claimed by writers in flight.", m.in_flight.iter().map(|c| c.pages.len()).sum::<usize>()))
+            .hint("Run VACUUM on the table: it frees the claims of writers that died.")
+            .raise();
     }
     bytes
 }
@@ -235,7 +234,7 @@ pub(crate) fn fresh(analyzer_text: String, k1: f64, b: f64, tuning: String) -> M
     let mut incarnation = [0u8; 8];
     // SAFETY: a buffer of the size asked for.
     if !unsafe { pg_sys::pg_strong_random(incarnation.as_mut_ptr().cast(), 8) } {
-        error!("could not get random bytes for the index's incarnation");
+        crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "could not get random bytes for the index's incarnation").hint("Check the server's random source; this is not expected.").raise();
     }
     Meta {
         layout_version: LAYOUT_VERSION,
@@ -259,7 +258,7 @@ pub(crate) fn init_meta(rel: &PgRelation, m: &Meta) {
     // SAFETY: P_NEW extends the relation by one block, returned zeroed and locked.
     unsafe {
         if pg_sys::RelationGetNumberOfBlocksInFork(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM) != 0 {
-            error!("bitbm25 index {} already has a metapage", rel.name());
+            crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("bitbm25 index {} already has a metapage", rel.name())).hint("This is a bug in pg_bitbm25; please report it.").raise();
         }
         let b = Buf::zeroed(rel.as_ptr(), pg_sys::InvalidBlockNumber, std::ptr::null_mut());
         assert_eq!(pg_sys::BufferGetBlockNumber(b.buf), 0);

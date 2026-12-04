@@ -48,7 +48,7 @@ pub(crate) unsafe fn bulk_delete(
                 // the callback may raise an error (validation's sort can): let pgrx carry it
                 pg_sys::ffi::pg_guard_ffi_boundary(|| callback(&mut tid, state))
             };
-            let ex = part.segment.exclude(part.exclusion.as_ref(), dead).unwrap_or_else(|e| crate::errors::raise(e, crate::errors::Context::Other));
+            let ex = part.segment.exclude(part.exclusion.as_ref(), dead).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
             if ex.excluded() > entry.excluded {
                 let mut bytes = Vec::new();
                 ex.write_to(&mut bytes).expect("writing to memory");
@@ -162,7 +162,7 @@ fn merge_all(index: &PgRelation) {
 /// needs more memory than `budget` (the group waits, and its deleted rows with it).
 fn merge(index: &PgRelation, parts: Vec<bitbm25::Part>, budget: usize) -> Option<(SegmentEntry, Vec<crate::page::alloc::Claim>)> {
     fn raise<T>(e: std::io::Error) -> T {
-        crate::errors::raise(e, crate::errors::Context::Other)
+        crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
     }
     let merge = bitbm25::Merge::new(parts).unwrap_or_else(raise);
     if merge.memory_needed() > budget {
@@ -171,7 +171,7 @@ fn merge(index: &PgRelation, parts: Vec<bitbm25::Part>, budget: usize) -> Option
     // SAFETY: the index's catalog row.
     let scratch = crate::build::scratch_dir(unsafe { (*(*index.as_ptr()).rd_rel).reltablespace });
     let mut w = ChainWriter::new(index, Kind::Segment, new_chain_id(index), WriteMode::Shared);
-    let info = match merge.memory(budget).scratch(&scratch.0).interrupt(crate::errors::engine_interrupt).write_to(&mut w) {
+    let info = match merge.memory(budget).scratch(&scratch.0).interrupt(crate::diag::engine_interrupt).write_to(&mut w) {
         Ok(info) => info,
         Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return None, // (it wrote nothing)
         Err(e) => raise(e),

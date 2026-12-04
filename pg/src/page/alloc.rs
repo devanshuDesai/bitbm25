@@ -179,7 +179,10 @@ fn claim_within(rel: &PgRelation, n: u32, reserve: usize) -> Claim {
         with = m.clone();
         record(&mut with, &Claim { pages: c.pages.union(&Runs::from_runs(vec![(u32::MAX - 1, 1)])), ..c.clone() });
         if super::meta::encoded_len(&with) + reserve > super::CAPACITY {
-            error!("bitbm25 metapage is full ({} pages in flight): VACUUM the table to free dead writers' claims", m.in_flight.iter().map(|c| c.pages.len()).sum::<usize>());
+crate::diag::Diag::new("metapage-full", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, "bitbm25 metapage is full")
+                .detail(format!("{} pages are claimed by writers in flight.", m.in_flight.iter().map(|c| c.pages.len()).sum::<usize>()))
+                .hint("Run VACUUM on the table: it frees the claims of writers that died.")
+                .raise();
         }
         let new = extend(rel, m, n - c.pages.len() as u32);
         c.pages = c.pages.union(&Runs::from_pages(new));

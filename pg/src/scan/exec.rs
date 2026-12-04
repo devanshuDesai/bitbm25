@@ -8,7 +8,7 @@ use bitbm25::{Cursor, Search};
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
-use crate::errors::{raise, Context};
+use crate::diag::{cursor_position, raise_engine, EngineAt};
 use crate::ids::{pack, unpack};
 use crate::scan::plan::Private;
 
@@ -51,6 +51,8 @@ pub(crate) struct Inner {
     /// The indexed column or expression, for rechecks.
     key: *mut pg_sys::ExprState,
     query: *mut pg_sys::ExprState,
+    /// The caret's position for errors in the query text (0: none).
+    cursor: i32,
     /// The query as a test of one row's text, and the index's analyzer: made at the first recheck.
     matcher: Option<(bitbm25::Matcher, bitbm25::Analyzer)>,
     fetch: *mut pg_sys::IndexFetchTableData,
@@ -91,13 +93,15 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
         }
         let exprs = pgrx::PgList::<pg_sys::Expr>::from_pg((*cs).custom_exprs);
         let key = pg_sys::ExecInitExpr(exprs.get_ptr(0).expect("the indexed expression"), &mut (*node).ss.ps);
-        let query = pg_sys::ExecInitExpr(exprs.get_ptr(1).expect("the query text"), &mut (*node).ss.ps);
+        let query_expr = exprs.get_ptr(1).expect("the query text");
+        let query = pg_sys::ExecInitExpr(query_expr, &mut (*node).ss.ps);
+        let cursor = cursor_position(estate, pg_sys::exprLocation(query_expr.cast()));
         let index = pg_sys::index_open(private.index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
         let heap = (*node).ss.ss_currentRelation;
         let fetch = (*(*heap).rd_tableam).index_fetch_begin.expect("heap AM fetches")(heap);
         let score_used = private.score_used;
         let plan = (*node).ss.ps.plan;
-        let inner = Box::into_raw(Box::new(Inner { private, plan, index, heap, key, query, matcher: None, fetch, mode: None, last: None, above: score_used.then(HashMap::new) }));
+        let inner = Box::into_raw(Box::new(Inner { private, plan, index, heap, key, query, cursor, matcher: None, fetch, mode: None, last: None, above: score_used.then(HashMap::new) }));
         (*s).inner = inner;
         if score_used {
             (*&raw mut SCORED).push((inner, (*estate).es_query_cxt));
@@ -132,24 +136,25 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         let rel = PgRelation::from_pg(inner.index);
         let text = query_text(inner.query, (*node).ss.ps.ps_ExprContext);
         let view = crate::view::open_view(&rel);
-        let q = bitbm25::Query::parse_tin(&view.options.analyzer, &text).unwrap_or_else(|e| raise(e, Context::QueryText));
+        let at = || EngineAt::Query { text: &text, cursor: inner.cursor, relation: Some(((*inner.heap).rd_id, (*inner.index).rd_id)) };
+        let q = bitbm25::Query::parse_tin(&view.options.analyzer, &text).unwrap_or_else(|e| raise_engine(e, at()));
         let search = Search::new(view.all_parts(), q)
-            .unwrap_or_else(|e| raise(e, Context::QueryText))
-            .interrupt(crate::errors::engine_interrupt);
+            .unwrap_or_else(|e| raise_engine(e, at()))
+            .interrupt(crate::diag::engine_interrupt);
         inner.mode = Some(if inner.private.ordered {
             Mode::Ordered(search.cursor())
         } else {
             let mut hits = Vec::new();
             if inner.private.score_used {
                 for h in search.cursor() {
-                    hits.push(h.unwrap_or_else(|e| raise(e, Context::Other)));
+                    hits.push(h.unwrap_or_else(|e| raise_engine(e, EngineAt::Other)));
                 }
             } else {
                 search.for_each(|id| {
                     hits.push((id, 0.0));
                     std::ops::ControlFlow::Continue(())
                 })
-                .unwrap_or_else(|e| raise(e, Context::Other));
+                .unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
             }
             hits.sort_unstable_by_key(|h| h.0); // heap order
             Mode::Sorted(hits.into_iter())
@@ -172,7 +177,7 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
         loop {
             pgrx::check_for_interrupts();
             let hit = match inner.mode.as_mut().unwrap() {
-                Mode::Ordered(c) => c.next().map(|h| h.unwrap_or_else(|e| raise(e, Context::Other))),
+                Mode::Ordered(c) => c.next().map(|h| h.unwrap_or_else(|e| raise_engine(e, EngineAt::Other))),
                 Mode::Sorted(it) => it.next(),
             };
             let Some((id, score)) = hit else {
@@ -207,8 +212,10 @@ unsafe extern "C-unwind" fn recheck(ss: *mut pg_sys::ScanState, slot: *mut pg_sy
             let text = <&str as FromDatum>::from_polymorphic_datum(datum, false, pg_sys::TEXTOID).unwrap_or("");
             if inner.matcher.is_none() {
                 let analyzer = crate::options::from_relation(&PgRelation::from_pg(inner.index)).analyzer;
-                let q = bitbm25::Query::parse_tin(&analyzer, &query_text(inner.query, econtext)).unwrap_or_else(|e| raise(e, Context::QueryText));
-                inner.matcher = Some((q.matcher().unwrap_or_else(|e| raise(e, Context::QueryText)), analyzer));
+                let text = query_text(inner.query, econtext);
+                let at = || EngineAt::Query { text: &text, cursor: inner.cursor, relation: Some(((*inner.heap).rd_id, (*inner.index).rd_id)) };
+                let q = bitbm25::Query::parse_tin(&analyzer, &text).unwrap_or_else(|e| raise_engine(e, at()));
+                inner.matcher = Some((q.matcher().unwrap_or_else(|e| raise_engine(e, at())), analyzer));
             }
             let (matcher, analyzer) = inner.matcher.as_ref().unwrap();
             matcher.matches(analyzer, text)
@@ -309,7 +316,7 @@ pub(crate) fn score(tid: pg_sys::ItemPointerData) -> Option<f32> {
         found
     };
     let Some(inner) = inner else {
-        error!("bitbm25.score requires a bitbm25 index scan in the same query")
+        crate::diag::Diag::new("score-without-search", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "bitbm25.score requires a bitbm25 index scan in the same query").hint("Call bitbm25.score(t.ctid) in a query whose WHERE clause has a ==> on table t.").raise()
     };
     let id = pack(tid);
     if let Some((last, s)) = inner.last {
@@ -328,5 +335,5 @@ pub(crate) fn score(tid: pg_sys::ItemPointerData) -> Option<f32> {
             return s;
         }
     }
-    error!("bitbm25.score requires a bitbm25 index scan in the same query")
+    crate::diag::Diag::new("score-without-search", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "bitbm25.score requires a bitbm25 index scan in the same query").hint("Call bitbm25.score(t.ctid) in a query whose WHERE clause has a ==> on table t.").raise()
 }

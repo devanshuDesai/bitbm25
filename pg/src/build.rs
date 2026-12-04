@@ -43,7 +43,7 @@ pub(crate) fn scratch_dir(tablespace: pg_sys::Oid) -> TempDir {
         std::ffi::CStr::from_ptr(path.as_ptr()).to_string_lossy().into_owned()
     };
     let dir = PathBuf::from(base).join(format!("pgsql_tmp{}.bitbm25.{}", std::process::id(), N.fetch_add(1, Relaxed)));
-    std::fs::create_dir_all(&dir).unwrap_or_else(|e| error!("could not create {}: {e}", dir.display()));
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| crate::diag::raise_io(&format!("create {}", dir.display()), e));
     TempDir(dir)
 }
 
@@ -59,15 +59,15 @@ struct State {
 
 impl State {
     fn new_builder(&self) -> Builder {
-        Builder::new(self.options.clone()).unwrap_or_else(|e| error!("{e}"))
+        Builder::new(self.options.clone()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other))
     }
 
     /// Writes the builder out as the next file.
     fn cut(&mut self) {
         let Some(b) = self.builder.take() else { return };
         let path = self.dir.0.join(format!("build-{}.seg", self.files.len()));
-        let mut out = BufWriter::new(File::create(&path).unwrap_or_else(|e| error!("could not create {}: {e}", path.display())));
-        b.write_to(&mut out).and_then(|_| std::io::Write::flush(&mut out)).unwrap_or_else(|e| error!("could not write {}: {e}", path.display()));
+        let mut out = BufWriter::new(File::create(&path).unwrap_or_else(|e| crate::diag::raise_io(&format!("create {}", path.display()), e)));
+        b.write_to(&mut out).and_then(|_| std::io::Write::flush(&mut out)).unwrap_or_else(|e| crate::diag::raise_io(&format!("write {}", path.display()), e));
         self.files.push(path);
     }
 }
@@ -91,7 +91,7 @@ unsafe extern "C-unwind" fn callback(_index: pg_sys::Relation, tid: pg_sys::Item
             s.builder = Some(s.new_builder());
         }
         let b = s.builder.as_mut().unwrap();
-        b.add(id, &text).unwrap_or_else(|e| error!("{e}"));
+        b.add(id, &text).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         s.rows += 1;
         if b.memory_bytes() > s.limit {
             CUTS.fetch_add(1, Relaxed);
@@ -112,7 +112,7 @@ pub(crate) fn options_for(o: &IndexOptions) -> BuildOptions {
 pub(crate) fn built_options(meta: &crate::page::meta::Meta) -> BuildOptions {
     let mut b = BuildOptions::default();
     b.params = bitbm25::Params { k1: meta.k1, b: meta.b };
-    b.analyzer = meta.analyzer_text.parse().unwrap_or_else(|e: std::io::Error| crate::errors::raise(e, crate::errors::Context::Other));
+    b.analyzer = meta.analyzer_text.parse().unwrap_or_else(|e: std::io::Error| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
     b.tuning = meta.tuning.clone();
     b
 }
@@ -156,7 +156,7 @@ pub(crate) fn build(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sy
 
 /// Merges the build's files as `merge_plan` says, until it says nothing more.
 fn merge_files(state: &State, budget: usize) -> Vec<(PathBuf, Segment)> {
-    let open = |p: &PathBuf| Segment::open(p).unwrap_or_else(|e| error!("could not open {}: {e}", p.display()));
+    let open = |p: &PathBuf| Segment::open(p).unwrap_or_else(|e| crate::diag::raise_io(&format!("open {}", p.display()), e));
     let mut segs: Vec<(PathBuf, Segment)> = state.files.iter().map(|p| (p.clone(), open(p))).collect();
     let mut n = segs.len();
     loop {
@@ -169,15 +169,15 @@ fn merge_files(state: &State, budget: usize) -> Vec<(PathBuf, Segment)> {
             let parts: Vec<Part> = segs[g[0]..=g[g.len() - 1]].iter().map(|(_, s)| Part::new(s.clone(), None)).collect();
             let path = state.dir.0.join(format!("merge-{n}.seg"));
             n += 1;
-            let mut out = BufWriter::new(File::create(&path).unwrap_or_else(|e| error!("could not create {}: {e}", path.display())));
+            let mut out = BufWriter::new(File::create(&path).unwrap_or_else(|e| crate::diag::raise_io(&format!("create {}", path.display()), e)));
             // A build merges whatever its budget: the engine's need grows with rows and the largest
             // term only, and a build that left segments unmerged would leave the work to VACUUM.
             let _ = budget;
-            match Merge::new(parts).and_then(|m| m.scratch(&state.dir.0).interrupt(crate::errors::engine_interrupt).write_to(&mut out)) {
+            match Merge::new(parts).and_then(|m| m.scratch(&state.dir.0).interrupt(crate::diag::engine_interrupt).write_to(&mut out)) {
                 Ok(_) => {}
-                Err(e) => crate::errors::raise(e, crate::errors::Context::Other),
+                Err(e) => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
             }
-            std::io::Write::flush(&mut out).unwrap_or_else(|e| error!("could not write {}: {e}", path.display()));
+            std::io::Write::flush(&mut out).unwrap_or_else(|e| crate::diag::raise_io(&format!("write {}", path.display()), e));
             segs.splice(g[0]..=g[g.len() - 1], [(path.clone(), open(&path))]);
         }
     }
@@ -188,9 +188,9 @@ fn merge_files(state: &State, budget: usize) -> Vec<(PathBuf, Segment)> {
 pub(crate) fn publish(index: &PgRelation, path: &PathBuf, seg: &Segment) {
     let id = new_chain_id(index);
     let mut w = ChainWriter::new(index, Kind::Segment, id, WriteMode::Shared);
-    let mut f = File::open(path).unwrap_or_else(|e| error!("could not open {}: {e}", path.display()));
-    std::io::copy(&mut f, &mut w).unwrap_or_else(|e| error!("could not copy {}: {e}", path.display()));
-    let (chain, crc, claims) = w.finish().unwrap_or_else(|e| error!("{e}"));
+    let mut f = File::open(path).unwrap_or_else(|e| crate::diag::raise_io(&format!("open {}", path.display()), e));
+    std::io::copy(&mut f, &mut w).unwrap_or_else(|e| crate::diag::raise_io(&format!("copy {}", path.display()), e));
+    let (chain, crc, claims) = w.finish().unwrap_or_else(|e| crate::diag::raise_io("write a bitbm25 segment chain", e));
     let info = seg.info();
     let entry = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
     swap(index, Delta::AddSegment { seg: entry, flushed: None, claims });

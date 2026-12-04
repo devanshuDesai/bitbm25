@@ -46,7 +46,7 @@ mod tests {
         assert_eq!(opts("WITH (stemmer = 'en')").analyzer.to_string(), "standard case=fold accents=fold stem=english maxtoken=256");
     }
 
-    #[pg_test(error = "unknown stemmer \"xx\": the codes are ar, da, nl, en, fi, fr, de, el, hu, it, no, pt, ro, ru, es, sv, ta, tr")]
+    #[pg_test(error = "invalid value for index option \"stemmer\": \"xx\"")]
     fn stemmer_unknown() {
         create("WITH (stemmer = 'xx')");
     }
@@ -91,7 +91,7 @@ mod tests {
     refused!(refuse_max_merged_segment_size, "WITH (max_merged_segment_size = '1000')", "index option max_merged_segment_size is not supported yet");
     refused!(refuse_graphemes, "WITH (graphemes = 'retain')", "graphemes = 'retain' is not supported yet");
     refused!(refuse_long_tokens, "WITH (long_tokens = 'truncate')", "long_tokens = 'truncate' is not supported yet");
-    refused!(refuse_tokenizer, "WITH (tokenizer = 'ngram')", "tokenizer must be 'unicode' or 'whitespace', not 'ngram'");
+    refused!(refuse_tokenizer, "WITH (tokenizer = 'ngram')", "invalid value for index option \"tokenizer\": \"ngram\"");
 
     #[pg_test]
     fn tin_defaults_accepted() {

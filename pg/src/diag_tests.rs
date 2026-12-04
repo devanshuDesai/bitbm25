@@ -1,0 +1,126 @@
+//! Tests of the error fields (plan Task 1): SQLSTATE, detail, hint with the error id, the caret
+//! and CONTEXT on query text.
+
+#[cfg(test)]
+mod unit {
+    /// Every `Diag::new("<id>"` and every id the engine mapping produces has its docs page, with
+    /// the page's sections, listed in the index.
+    #[test]
+    fn every_error_id_has_page() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut ids = std::collections::BTreeSet::new();
+        let mut stack = vec![root.join("src")];
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    for (i, _) in text.match_indices("Diag::new(\"") {
+                        let rest = &text[i + 11..];
+                        let id = &rest[..rest.find('"').unwrap()];
+                        if !id.is_empty() && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+                            ids.insert(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        ids.extend(crate::diag::ENGINE_IDS.iter().map(|m| m.1.to_string()));
+        assert!(ids.len() > 10, "found {ids:?}");
+        let index = std::fs::read_to_string(root.join("docs/errors/README.md")).expect("docs/errors/README.md");
+        for id in &ids {
+            let page = std::fs::read_to_string(root.join(format!("docs/errors/{id}.md"))).unwrap_or_else(|_| panic!("no page for {id}"));
+            for section in ["## Message", "## SQLSTATE", "## Causes", "## Diagnose", "## Fix", "## Example"] {
+                assert!(page.contains(section), "{id}.md lacks {section}");
+            }
+            assert!(index.contains(&format!("({id}.md)")), "{id} is not listed in docs/errors/README.md");
+        }
+    }
+
+    /// Every engine id has a mapping; an id the table doesn't know is `invalid-input`.
+    #[test]
+    fn engine_ids_mapped() {
+        for id in [
+            "tinql-unsupported-construct",
+            "query-too-many-patterns",
+            "query-too-many-terms",
+            "query-too-deep",
+            "filter-type-mismatch",
+            "order-too-many-keys",
+            "order-unsupported-column",
+            "params-mismatch",
+            "schema-mismatch",
+            "stats-missing-term",
+            "phrase-needs-positions",
+            "exclusion-foreign",
+            "builder-limit",
+            "value-out-of-range",
+            "weight-out-of-range",
+            "invalid-input",
+        ] {
+            assert!(crate::diag::ENGINE_IDS.iter().any(|m| m.0 == id), "{id} unmapped");
+        }
+        assert_eq!(crate::diag::engine_mapping("no-such-id", false).1, "invalid-input");
+        assert_eq!(crate::diag::engine_mapping("no-such-id", true).1, "query-syntax");
+    }
+}
+
+#[pgrx::pg_schema]
+mod tests {
+    use pgrx::prelude::*;
+
+    /// Runs `sql` in a PL/pgSQL block that catches its error and returns the error's fields:
+    /// SQLSTATE, message, detail, hint, context, table, constraint.
+    fn fields(sql: &str) -> Vec<String> {
+        let block = format!(
+            "CREATE OR REPLACE FUNCTION pg_temp.diag() RETURNS text[] LANGUAGE plpgsql AS $f$
+             DECLARE s text; m text; d text; h text; c text; t text; k text;
+             BEGIN
+               EXECUTE {};
+               RETURN NULL;
+             EXCEPTION WHEN OTHERS THEN
+               GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE, m = MESSAGE_TEXT, d = PG_EXCEPTION_DETAIL,
+                 h = PG_EXCEPTION_HINT, c = PG_EXCEPTION_CONTEXT, t = TABLE_NAME, k = CONSTRAINT_NAME;
+               RETURN ARRAY[s, m, d, h, c, t, k];
+             END $f$",
+            pgrx::spi::quote_literal(sql)
+        );
+        Spi::run(&block).unwrap();
+        Spi::get_one::<Vec<Option<String>>>("SELECT pg_temp.diag()").unwrap().expect("the statement raised no error").into_iter().map(|f| f.unwrap_or_default()).collect()
+    }
+
+    #[pg_test]
+    fn option_error_is_22023_with_id() {
+        Spi::run("CREATE TABLE t (body text)").unwrap();
+        let f = fields("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (stemmer = 'englsh')");
+        assert_eq!(f[0], "22023", "{f:?}");
+        assert_eq!(f[1], "invalid value for index option \"stemmer\": \"englsh\"");
+        assert!(f[2].contains("en") && f[2].contains("fr"), "detail lists the codes: {f:?}");
+        assert!(f[3].ends_with("See bitbm25 error option-invalid."), "{f:?}");
+    }
+
+    #[pg_test]
+    fn query_syntax_has_caret_and_context() {
+        Spi::run("CREATE TABLE t (body text); CREATE INDEX t_idx ON t USING bitbm25 (body); INSERT INTO t VALUES ('apple')").unwrap();
+        let f = fields("SELECT * FROM t WHERE body ==> 'apple AND )'");
+        assert_eq!(f[0], "42601", "{f:?}");
+        assert!(f[4].contains("bitbm25 query text, character"), "{f:?}");
+        assert!(f[3].contains("See bitbm25 error"), "{f:?}");
+        assert_eq!((f[5].as_str(), f[6].as_str()), ("t", "t_idx"), "the index is named: {f:?}");
+        // The caret (the literal's position) is checked through psql in t/013_diag.pl: the
+        // caught error's cursor position isn't exposed to Rust.
+    }
+
+    #[pg_test]
+    fn no_debug_dumps() {
+        Spi::run("CREATE TABLE t (body text); INSERT INTO t SELECT 'apple ' || g FROM generate_series(1, 500) g; CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
+        let first = crate::testing::manifest_of("t_idx").segments[0].chain.first;
+        Spi::run(&format!("SELECT bitbm25.test_corrupt_stamp('t_idx'::regclass, {first})")).unwrap();
+        let f = fields("SELECT bitbm25.verify('t_idx'::regclass)");
+        assert!(f[0].starts_with("XX"), "{f:?}");
+        assert!(!f[2].contains('{'), "no Debug dump in DETAIL: {f:?}");
+        assert!(f[3].ends_with("See bitbm25 error index-corrupted."), "{f:?}");
+    }
+}

@@ -10,8 +10,10 @@ use crate::page::meta::read_meta;
 use crate::page::stamp::Kind;
 
 fn corrupt(index: &PgRelation, what: &str, chain: &ChainRef, detail: String) -> ! {
-    ereport!(ERROR, PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, format!("bitbm25 index {}: {what} chain {} is corrupt", index.name(), chain.chain_id), detail);
-    unreachable!()
+    crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, format!("bitbm25 index {}: {what} chain {} is corrupt", index.name(), chain.chain_id))
+        .detail(detail)
+        .hint("Run REINDEX INDEX on the index.")
+        .raise()
 }
 
 /// A sink that only computes the CRC32 of what is written to it.
@@ -36,7 +38,7 @@ pub(crate) fn verify(oid: pg_sys::Oid) {
         let mut crc = Crc(crc32fast::Hasher::new());
         match copy_chain(&index, &e.chain, Kind::Segment, &mut crc) {
             Ok(_) => {}
-            Err(err) => corrupt(&index, "segment", &e.chain, format!("{err:?}")),
+            Err(err) => corrupt(&index, "segment", &e.chain, err.summary()),
         }
         if crc.0.finalize() != e.header_crc {
             corrupt(&index, "segment", &e.chain, "its bytes differ from what was written (CRC)".into());
@@ -46,9 +48,9 @@ pub(crate) fn verify(oid: pg_sys::Oid) {
         let path = crate::cache::segment_path(&index, meta.incarnation, e);
         match crate::cache::file_crc(&path) {
             Some(Ok(crc)) if crc != e.header_crc => {
-                ereport!(ERROR, PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, format!("bitbm25 index {}: cache file {} is corrupt", index.name(), path.display()));
+                crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, format!("bitbm25 index {}: a cache file is corrupt", index.name())).detail_log(path.display().to_string()).hint("Remove the index's cache files or run REINDEX INDEX; the server log names the file.").raise();
             }
-            Some(Err(err)) => error!("could not read {}: {err}", path.display()),
+            Some(Err(err)) => crate::diag::raise_io(&format!("read {}", path.display()), err),
             _ => {}
         }
         let seg = crate::cache::ensure(&index, meta.incarnation, e);

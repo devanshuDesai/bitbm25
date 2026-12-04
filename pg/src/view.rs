@@ -38,9 +38,9 @@ fn pending_segment(rel: &PgRelation, meta: &crate::page::meta::Meta, key: Key) -
         return Some(seg);
     }
     fn raise<T>(e: std::io::Error) -> T {
-        crate::errors::raise(e, crate::errors::Context::Other)
+        crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
     }
-    let mut b = bitbm25::Builder::new(crate::build::built_options(meta)).unwrap_or_else(raise).interrupt(crate::errors::engine_interrupt);
+    let mut b = bitbm25::Builder::new(crate::build::built_options(meta)).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt);
     for (id, text) in crate::pending::read_pending(rel, p) {
         b.add(id, &text).unwrap_or_else(raise);
         pgrx::check_for_interrupts();
@@ -70,9 +70,10 @@ impl View {
     }
 }
 
-fn reindex_needed() -> ! {
-    ereport!(ERROR, PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "the index was built by another version of pg_bitbm25; run REINDEX");
-    unreachable!()
+pub(crate) fn reindex_needed() -> ! {
+    crate::diag::Diag::new("reindex-required", PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "the index was built by another version of pg_bitbm25; run REINDEX")
+        .hint("Run REINDEX INDEX on the index (rebuilds every row; blocks writes while it runs).")
+        .raise()
 }
 
 pub(crate) fn open_view(rel: &PgRelation) -> View {
@@ -100,7 +101,7 @@ pub(crate) fn open_view(rel: &PgRelation) -> View {
             let ex = e.exclusion.map(|c| {
                 EXCLUSIONS.with(|x| x.borrow().get(&key(c.chain_id)).cloned()).unwrap_or_else(|| {
                     let bytes = read_chain(rel, &c, Kind::Exclusion).unwrap_or_else(|err| stamp_mismatch_error(err));
-                    let ex = seg.exclusion_from_bytes(bytes.as_ref()).unwrap_or_else(|err| crate::errors::raise(err, crate::errors::Context::Other));
+                    let ex = seg.exclusion_from_bytes(bytes.as_ref()).unwrap_or_else(|err| crate::diag::raise_engine(err, crate::diag::EngineAt::Other));
                     EXCLUSIONS.with(|x| x.borrow_mut().insert(key(c.chain_id), ex.clone()));
                     ex
                 })

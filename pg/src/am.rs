@@ -77,7 +77,9 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
         // The scan, the count and VACUUM read the table's pages and visibility map as the heap's
         // (amcheck's rule, and its check): every build goes through here, a table rewrite's too.
         if (*(*heap).rd_rel).relam != pg_sys::HEAP_TABLE_AM_OID {
-            ereport!(ERROR, PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "bitbm25 indexes are only supported on tables that use the heap access method");
+crate::diag::Diag::new("table-access-method", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "bitbm25 indexes are only supported on tables that use the heap access method")
+                .hint("Index a heap table (the default table access method).")
+                .raise();
         }
         let index = PgRelation::from_pg(index);
         crate::page::meta::init_meta(&index, &fresh_meta(&index));
@@ -204,7 +206,9 @@ pub(crate) fn open_bitbm25_index(oid: pg_sys::Oid) -> PgRelation {
         (*form).relkind == pg_sys::RELKIND_INDEX as std::ffi::c_char && (*form).relam == pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), false)
     };
     if !ours {
-        ereport!(ERROR, PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE, format!("\"{}\" is not a bitbm25 index", rel.name()));
+crate::diag::Diag::new("not-a-bitbm25-index", PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE, format!("\"{}\" is not a bitbm25 index", rel.name()))
+            .hint("Pass a bitbm25 index; list them with SELECT indexrelid::regclass FROM pg_index JOIN pg_class c ON c.oid = indexrelid JOIN pg_am a ON a.oid = c.relam WHERE a.amname = 'bitbm25'.")
+            .raise();
     }
     rel
 }

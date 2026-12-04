@@ -9,7 +9,9 @@ use pgrx::prelude::*;
 
 mod am;
 mod build;
-mod errors;
+mod diag;
+#[cfg(any(test, feature = "pg_test"))]
+mod diag_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod count_tests;
 #[cfg(any(test, feature = "pg_test"))]
