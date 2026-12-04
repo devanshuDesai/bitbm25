@@ -1,6 +1,6 @@
 # Piece 4: Functions (highlights, snippets, tokenize, scoring controls, inspection)
 
-Date: 2026-12-04. Revision 2 (after Grok round 1; changes at the end). Builds on `2026-12-03-parity-foundation-design.md` (revision 4; "the
+Date: 2026-12-04. Revision 3 (after Grok rounds 1 and 2; changes at the end). Builds on `2026-12-03-parity-foundation-design.md` (revision 4; "the
 foundation"), the wave-2 specs `2026-12-03-query-language-design.md` ("QL"),
 `2026-12-03-analysis-design.md` ("Analysis") and `2026-12-03-covering-design.md`, and on its wave-3
 sibling `2026-12-04-query-shape-design.md` ("Query shape"). Names come from the built branches where
@@ -92,9 +92,18 @@ TIN's signatures ([ps-hl]); `text[]` returns each element highlighted. Semantics
   `WITHIN`, gap filters and positional filters). A row that doesn't match gets no marks. Marks are
   ranges of the document's bytes from the analyzer's tokens (0a's `for_each_token`), so a stemmed
   match wraps the whole original word (TIN's `runs` highlights `running`). Witnesses come from
-  `span::witnesses` (new in `src/span.rs`), which returns, for each minimal interval `span::intervals`
-  yields, the slot occurrences of the chain behind it, built on the same pass (`span::intervals` is
-  QL's, unused until now), so the marks and `span::eval` can't disagree.
+  `span::witnesses(prog, pos, len, extent) -> Vec<(slot, position)>` (new in `src/span.rs`).
+  `span::intervals` yields only `(start, end)` pairs, which hold neither the chain behind an
+  interval nor the other side of a relation, so `witnesses` carries them: QL's per-node evaluation
+  becomes generic over a payload carried with each interval (nothing for `span::eval` and
+  `span::intervals`, which compile to today's code; the supporting slot occurrences for
+  `witnesses`), so one code path computes every node's antichain. The payload of a node's interval is
+  the union of its children's payloads that make it: for `Ordered`, the reported chain's (QL's table:
+  the chain AND< reports); for `Unordered`, the chosen intervals'; for a gap, width or positional
+  filter, the inner interval's; for `Or`, the child's; for `ENCLOSES`, `ENCLOSED BY`, `OVERLAPPING`,
+  `BEFORE`, `AFTER`, the kept interval's plus every other-side interval that satisfies the relation
+  with it (Lead marks the witnessing `b`s of `a BEFORE b`, [ps-hl]); for the negated relations, the
+  kept interval's only. A brute witness reference (`highlight::brute`, below) checks it.
 - **Which query.** `query` when given. When NULL, the statement's `==>` predicates on the same
   expression, each parsed on its own and combined with `OR` at the query level (Lead parses each text
   and ORs the trees, `operator.rs`; a `^=c` text is parsed whole, its constant ignored for marks);
@@ -191,8 +200,15 @@ when `req->root` is NULL or `query` is not a NULL constant. Otherwise:
 4. **The rewrite.** The call becomes `bitbm25.highlight_bound(document, begin_tag, end_tag,
    ARRAY[q1, q2, ..], index oid, field int2, ..)` (and the snippet functions' `_bound` forms): the
    right sides as an array, each parsed by itself and ORed (step "Which query"), so Params and stable
-   expressions stay Postgres's to evaluate; the index is the one 0b's index choice picks for that leaf
-   (same eligibility, `retired` and `index-settings-conflict` rules).
+   expressions stay Postgres's to evaluate. The index is found from the catalog, since the
+   planner's `RelOptInfo` and `indexlist` don't exist yet when expressions are simplified: from the
+   document's relation (`rte->relid`), its bitbm25 indexes (`RelationGetIndexList`), skipping
+   `retired` ones and partial ones whose predicate the collected quals don't imply
+   (`predicate_implied_by`), the first whose index column or expression equals the document, as
+   Lead's `find_matching_tin_index` does: a plain column by attribute number, an expression after
+   renumbering its Vars to varno 1 (`ChangeVarNodes`) and comparing with the index's expression
+   (`RelationGetIndexExpressions`); two such indexes with different field settings raise 0b's
+   `index-settings-conflict`.
 
 `RETURNING` lists are planned with the statement's `root`, so a `RETURNING tin.highlight(body)`
 finds the `UPDATE`'s `WHERE`. A call that finds nothing is left alone and raises
@@ -313,11 +329,15 @@ has the same `dense_ratio`, `term_add` and `term_replace` (all NULL is the defau
   applies them) is skipped; with `term_add`, a term already scored by a leaf on that field keeps its
   weight and is pinned, and an absent one is added with weight 1, pinned; with `term_replace`, the
   field's leaves score only these terms, weight 1, pinned. An added or replacing term contributes
-  once per row per field, where some leaf on that field is TRUE (an extra pseudo-leaf per field, so
-  two TRUE leaves don't count it twice). Matching is unchanged. The two together raise
+  once per row per field, where some leaf on that field is TRUE and counted (not under a dis-max
+  child the row's score doesn't take): an extra pseudo-leaf per field, added at the root of the sum,
+  so two TRUE leaves don't count it twice. Matching is unchanged. The two together raise
   `score-option-conflict`.
-- Out-of-domain values raise `score-option-out-of-range`. Options are constants or parameters
-  (TIN: "statement-constant"), evaluated once per execution.
+- Out-of-domain values raise `score-option-out-of-range`. Options are Consts or external
+  parameters (`PARAM_EXTERN`, as Lead requires; TIN: "statement-constant"), evaluated once per
+  execution; anything else raises `score-option-not-constant`. A `k1` or `b` equal to the field's
+  own value is treated as NULL, so it reads the scan's score. `rescore` validates `k1` against TIN's
+  domain itself (0a's `Params::valid` stops at 1000).
 
 **How it runs.** `bind_scores` (0b, `plan.rs`) binds every call as it binds `score` today; a call
 with any option non-NULL is bound to `bitbm25.score_variant_bound(tid, K, V)`, `V` indexing a new
@@ -347,7 +367,8 @@ constant leaf adds its constant; the per-field pseudo-leaf adds its terms. All g
 rounded once to `f32`, in the oracle's order.
 
 **`max_score`** ([ps-scoring]): the highest score of the relation's policy (fields' own `k1`/`b`)
-among rows the snapshot sees where the scan's candidate predicate is TRUE (Lead takes it over the
+among rows the snapshot sees where the scan's candidate predicate (its leaves and pushed filters,
+residuals as `True`) is TRUE (Lead takes it over the
 documents its `==>` searches match, not other quals). Computed once per execution, on first call:
 when the scan's `Search` computes that score (the default policy, or a policy that drives the scan),
 by a best-first `cursor()` over a clone of the scan's `Search` (`Search` is `Clone`), fetching each
@@ -379,12 +400,14 @@ into 0b's descriptor (`descriptor.rs`'s `encode` writes only what it lists, as i
 
 | Functions | Volatility | Parallel |
 |---|---|---|
-| `highlight`, `highlight_ansi`, `highlight_info`, `tokenize` (no `index`), `maybe_quote` | `IMMUTABLE` | `SAFE` |
+| `tokenize` (no `index`), `maybe_quote` | `IMMUTABLE` | `SAFE` |
+| `highlight`, `highlight_ansi`, `highlight_info` (`STABLE`, not `IMMUTABLE`, so a constant call isn't folded at planning, where its truncation NOTICE would fire once for a prepared statement) | `STABLE` | `SAFE` |
 | `highlight_bound` and the snippet `_bound` forms, `snippet*` (they read `df`), `tokenize` (with `index`), `explain_query*`, `index_info*`, `more_like_this`, `score_inspect`, `explain_error` | `STABLE` | `SAFE` (read-only reads of the index; `index_info` `RESTRICTED`, it reads the cache directory of the leader's data directory view) |
 | `score`, `score_bound`, `score_variant_bound`, `max_score`, `max_score_bound`, `explain_score` | `STABLE` | `UNSAFE` (they read the scan's state in this backend; piece 5 revisits them when it moves scores into the scan's output columns) |
 | `verify`, `cache_bytes` | `VOLATILE` | `UNSAFE` |
 
-The support function is attached with `SUPPORT` and is never called at execution.
+The support function is `IMMUTABLE PARALLEL SAFE` (it only rewrites expressions), attached with
+`SUPPORT`, and never called at execution.
 
 ### More like this (ParadeDB; part B, since its text uses Query shape's boosts)
 
@@ -407,9 +430,9 @@ ORDER BY bitbm25.score(ctid) DESC LIMIT 10;
 
 - Terms: the document is analyzed with the field's index analyzer; each distinct term is kept if its
   frequency in the document is at least `min_term_frequency`, its `df` in the index (`Search::stats`)
-  is between `min_doc_frequency` and `max_doc_frequency` and above 0, its source word's length in
-  characters is within the word-length bounds, and neither the term nor its source word is in
-  `stopwords`; each is scored `tf × idf`, `idf` BM25's (Tantivy's `idf` in `bm25.rs`, which its
+  is between `min_doc_frequency` and `max_doc_frequency` and above 0, its length in bytes (the
+  analyzed term's, as Tantivy's `is_noise_word` uses `word.len()`) is within the word-length bounds,
+  and the term is not in `stopwords` (compared with the analyzed term, as Tantivy does); each is scored `tf × idf`, `idf` BM25's (Tantivy's `idf` in `bm25.rs`, which its
   `MoreLikeThis` uses); the best `max_query_terms` (ties: the term's bytes ascending) are kept.
   ParadeDB's defaults ([pdb-mlt]: no frequency or length exclusions, 25 terms).
 - Text: a list `[w1^b1 w2^b2 ..]` (any of, ParadeDB's matching rule "at least one term"), each `w`
@@ -450,7 +473,9 @@ None. `score_stop_words` is a catalog option read at query time, not stored in i
   returns always has its match marked, because the highlight evaluates the query with the same
   `Matcher` the recheck uses.
 - Variants: `rescore` equals 0a's oracle (`Eval::score`, dis-max included) bit for bit given the
-  same leaf truths and weights (same formula, same accumulation order; tested on random predicates
+  same leaf truths and weights, for variants without term edits (term edits add the per-field
+  pseudo-leaf, which the oracle has no form for; those are checked against the SQL oracle within the
+  contract) (same formula, same accumulation order; tested on random predicates
   and options); a policy that drives the scan is pruned equal to unpruned (0a's rule) and equal to
   `rescore` within the score contract (`max(1e-5·max(|s|, 1), GAMMA·mass)`, 0a's
   `check_ranking_mass`).
@@ -471,6 +496,7 @@ Ids with a page each in `pg/docs/errors/<id>.md`:
 | `tokenize-options-with-index` | 22023 | analysis options beside `index` | drop the options or the index |
 | `score-option-out-of-range` | 22023 | `k1`, `b` or `dense_ratio` outside its domain | DETAIL: the domain |
 | `score-option-conflict` | 22023 | `term_add` with `term_replace` | keep one |
+| `score-option-not-constant` | 22023 | a score option that is not a constant or an external parameter | pass a literal or a `$n` parameter |
 | `score-options-differ` | 42601 | two `score` calls on one relation with different `dense_ratio`, `term_add` or `term_replace` | DETAIL: the two calls' options; write them identically (only `k1` and `b` may differ) |
 | `snippet-option-invalid` | 22023 | `max_num_chars < 1`, negative `limit`/`offset`, `sort_by` not `score` or `position` | DETAIL: the valid values |
 | `mlt-option-invalid` | 22023 | a negative count or `min_doc_frequency > max_doc_frequency` | DETAIL: the values |
@@ -552,8 +578,9 @@ workloads (top 10, 1 and 8 clients, Wikipedia) against pg_search where it has th
 Part A owns: `src/highlight.rs` (QL and Analysis edited it in wave 2; this piece now owns it; Query
 shape adds only an arm for `AtLeast`, which part B replaces with the witness-aware rule once both
 have merged), `src/span.rs`'s new `span::witnesses` function only,
-`src/explain.rs` (new: `explain_query`'s engine half over `expand` and `Search::stats`, one `mod`
-line in `src/lib.rs`), `tests/functions.rs`; in `pg/`: `src/sql.rs` (0b's declarations of `verify`,
+`src/explain.rs` (new: `explain_query`'s engine half over `expand` and `Search::stats`),
+`tests/functions.rs`, and one `mod` line each in `src/lib.rs` and `pg/src/lib.rs` per new module
+(trivial merges, as wave 2's pieces added theirs); in `pg/`: `src/sql.rs` (0b's declarations of `verify`,
 `cache_bytes` change here; part B replaces `score`'s), `src/functions.rs` (new: highlights,
 snippets, `tokenize`, `maybe_quote`, the support function, and in part B `more_like_this`; one `mod`
 line in
@@ -562,15 +589,20 @@ line in
 `docs/agent-skill/`, the pages of its ids, its rows in `src/diag.rs`; in open-search-bench, a new
 `bench/sql_oracle_scores.py` and its workload files.
 
-Part B owns: `src/rescore.rs` (new, one `mod` line), and edits only these in other pieces' files:
+Part B owns: `src/rescore.rs` (new, one `mod` line); in its own files, the part-B declarations in
+`pg/src/sql.rs` (`score`'s new arguments, `max_score`, `explain_score`, `score_inspect`, the bound
+forms), the weights in `src/explain.rs` and `pg/src/inspect.rs` (Query shape's additive rule and
+pinning), and `more_like_this` in `pg/src/functions.rs`; and edits only these in other pieces' files:
 in `src/lib.rs`, the new `Search::without_scoring`; in `src/highlight.rs`, the `AtLeast` arm; in
 `pg/src/scan/mod.rs`, `score_function`'s argument list; in `pg/src/scan/plan.rs`, `bind_scores`,
-`is_score_of` and `Private`'s new `variants` field; in `pg/src/scan/exec.rs`, the per-row variant
+`is_score_of`, and `Private`'s new `variants` field with its `encode`/`decode` (the hand-written
+`bytea` codec); in `pg/src/scan/exec.rs`, the per-row variant
 store beside `above`, `max_score` and the `Search` the scan builds when a policy drives it; in
 `pg/src/options.rs`, the `score_stop_words` option (parsed, never encoded into the descriptor).
 
 Query shape edits none of part A's files except one arm in `highlight.rs`'s `leaves()` for its new
-`Query::AtLeast` (walking the kids as an `OR`), which part A replaces with the witness rule; part B starts from Query shape's merged `plan.rs` and
+`Query::AtLeast` (walking the kids as an `OR`), which part B replaces with the witness rule once
+both have merged; part B starts from Query shape's merged `plan.rs` and
 `exec.rs`, and piece 5 starts after part B merges.
 
 ## Left to the builder
@@ -595,8 +627,8 @@ The witness extraction inside `span::witnesses`; fragment-building details beyon
 6. **Variants are unpruned except a policy with `dense_ratio` and no term edits**, which drives the
    scan pruned with dense and stop-word terms weighted 0.
 7. **`max_score` ignores heap-only quals**: it is the best among the index predicate's visible
-   matches, as Lead computes it, so `score / max_score` can stay below 1 when a residual drops the
-   best row.
+   matches (leaves and pushed filters), as Lead computes it over its `==>` matches, so `score /
+   max_score` can stay below 1 when a heap-only qual drops the best row.
 8. **`more_like_this` returns TINQL** (a boosted list of surface words, Tantivy's boosts), not a
    query object, and works per text field; non-text columns are left to SQL; it lands in part B
    because its text uses Query shape's `^`.
@@ -622,3 +654,17 @@ foundation's wave rule; volatility and parallel markers for every function; SQLS
 `42702`. Minors: `dense_ratio`'s domain, HINT suffix, `snippets` defaults, jsonb paths capped in
 `index_info`, `field-ambiguous` for every function, `maybe_quote('')`, more workloads, the NOTICE flag
 at nesting level 0, `span::witnesses` built on `span::intervals`.
+
+## Revision 3: what changed and why
+
+Grok round 2 (NOT ALIGNED, 4 blocking): `span::witnesses` carries a payload through QL's per-node
+evaluation (generic, so `span::eval` is unchanged) instead of reading `(start, end)` pairs, with the
+relation rules written out; the support function finds the index from the catalog as Lead does
+(`RelationGetIndexList`, expressions renumbered to varno 1), since `RelOptInfo` doesn't exist during
+simplification; the term-edit pseudo-leaf counts only fields whose TRUE leaf the score takes, and
+the bit-exact oracle test excludes term edits; ownership lists `mod` lines, part B's own files
+(`sql.rs`, `explain.rs`, `inspect.rs`, `functions.rs`) and the `AtLeast` arm's owner (part B).
+Minors: `more_like_this` word length in bytes on the analyzed term; `k1` up to 10000 in `rescore`;
+the support function's markers; options equal to the field's read the scan; `max_score` over the
+candidate predicate with pushed filters; `Private`'s codec; non-constant options refused; highlight
+functions `STABLE` so their NOTICE fires at execution.
