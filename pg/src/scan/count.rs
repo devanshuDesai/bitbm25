@@ -132,6 +132,39 @@ unsafe fn agg_of(index: pg_sys::Relation, desc: &Descriptor, relid: u32, a: *mut
     }
 }
 
+/// Whether every filter on a numeric column has a constant value exact at the column's scale
+/// (the engine's tree is then exact without a heap recheck).
+unsafe fn exact_filters(p: &crate::scan::pred::PlanPred, index: pg_sys::Oid, exprs: &PgList<pg_sys::Node>) -> bool {
+    use crate::scan::pred::{FilterKind, PlanPred};
+    // SAFETY: the planner's expressions; the index's descriptor.
+    unsafe {
+        match p {
+            PlanPred::And(v) | PlanPred::Or(v) => v.iter().all(|c| exact_filters(c, index, exprs)),
+            PlanPred::Not(c) => exact_filters(c, index, exprs),
+            PlanPred::Filter { kind, col, arg, .. } => {
+                let rel = PgRelation::with_lock(index, pg_sys::NoLock as pg_sys::LOCKMODE);
+                let k = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel)).column_kind(*col);
+                if !matches!(k, ColumnKind::Numeric { .. }) || matches!(kind, FilterKind::IsNull) {
+                    return true;
+                }
+                let Some(e) = exprs.get_ptr(*arg as usize) else { return false };
+                if tag(e) != pg_sys::NodeTag::T_Const {
+                    return false;
+                }
+                let c = e.cast::<pg_sys::Const>();
+                if (*c).constisnull {
+                    return true;
+                }
+                match kind {
+                    FilterKind::In => crate::row::array_exact((*c).constvalue, &k).is_some(),
+                    _ => crate::row::value_exact((*c).constvalue, (*c).consttype, &k).is_some(),
+                }
+            }
+            _ => true,
+        }
+    }
+}
+
 /// Whether a column of this kind groups exactly as Postgres's equality does.
 fn groupable(d: &crate::descriptor::ColumnDesc) -> bool {
     // SAFETY: a catalog lookup of the column's collation.
@@ -201,6 +234,12 @@ pub(crate) unsafe fn create_upper_paths(root: *mut pg_sys::PlannerInfo, stage: p
         let cp = scan.cast::<pg_sys::CustomPath>();
         let mut private = Private::from_list((*cp).custom_private);
         if private.tree.pred.has_residual() || private.tree.pred.has_json_typed_filter() {
+            return;
+        }
+        // a numeric filter whose value isn't a constant exact at the column's scale would be True
+        // in the engine's tree (Postgres rechecks it, but this scan has no heap qual): no path
+        let scan_exprs = PgList::<pg_sys::Node>::from_pg(PgList::<pg_sys::Node>::from_pg((*cp).custom_private).get_ptr(1).unwrap_or(std::ptr::null_mut()).cast());
+        if !exact_filters(&private.tree.pred, private.index, &scan_exprs) {
             return;
         }
         let groups = PgList::<pg_sys::SortGroupClause>::from_pg((*parse).groupClause);
@@ -464,7 +503,7 @@ unsafe fn values(s: *mut CountState, inner: &CountInner) -> Vec<Option<(pg_sys::
 
 /// The engine's predicate over `view`, under its descriptor.
 unsafe fn pred_for(s: *mut CountState, inner: &CountInner, values: &[Option<(pg_sys::Datum, pg_sys::Oid)>], view: &View) -> (bitbm25::Pred, std::sync::Arc<bitbm25::Schema>) {
-    let schema = std::sync::Arc::new(view.desc.engine_schema());
+    let schema = crate::descriptor::engine_schema_of(&view.desc);
     // SAFETY: our node's open relations.
     let relation = unsafe { Some(((*(*s).heap).rd_id, (*(*s).index).rd_id)) };
     let (pred, _, _) = crate::scan::exec::engine_pred(&inner.private.tree, values, &view.desc, &schema, &view.impure, &inner.carets, relation);

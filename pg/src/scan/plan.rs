@@ -334,6 +334,14 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         if (*rte).inh {
             unsupported("==> on a partitioned table or an inheritance parent");
         }
+        // (the scan would return every match, not the sample)
+        if !(*rte).tablesample.is_null() {
+            unsupported("==> with TABLESAMPLE");
+        }
+        // (every path of such a rel must be parameterized by its lateral relids; ours isn't)
+        if !(*rel).lateral_relids.is_null() {
+            unsupported("==> in a relation that computes a lateral reference");
+        }
         if !(*(*root).parse).onConflict.is_null() {
             unsupported("==> in INSERT ... ON CONFLICT");
         }
@@ -382,7 +390,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
 unsafe fn filter_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, rte: *mut pg_sys::RangeTblEntry, op: MatchOps) {
     // SAFETY: the planner's structures for this relation.
     unsafe {
-        if (*rte).inh || (*rel).baserestrictinfo.is_null() {
+        if (*rte).inh || (*rel).baserestrictinfo.is_null() || !(*rte).tablesample.is_null() || !(*rel).lateral_relids.is_null() {
             return;
         }
         let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
@@ -404,7 +412,8 @@ unsafe fn filter_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Re
             }
             (*(*root).glob).relationOids = pg_sys::lappend_oid((*(*root).glob).relationOids, (*i).indexoid);
             let est = crate::scan::cost::estimate(root, rel, i, tree_restrictions(rel, &built.tree));
-            let base = Private { index: (*i).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, scores: bind_scores(root, rel), scan_key: next_key(), tree: built.tree.clone() };
+            // (no score binding: with no ==> a score would be 0 or an error depending on the plan)
+            let base = Private { index: (*i).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, scores: Vec::new(), scan_key: next_key(), tree: built.tree.clone() };
             add_path(rel, base.clone(), &built, std::ptr::null_mut(), est.matches, crate::scan::cost::row_scan(&est, false));
             if let Some((keys, names, pathkeys)) = supported_pathkeys(root, rel, i, &desc) {
                 let k = limit_hint(root, &pathkeys);

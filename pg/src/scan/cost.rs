@@ -103,7 +103,7 @@ unsafe fn stats_visible(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOpt
     // SAFETY: the planner's range table and catalog checks.
     unsafe {
         let rte = *(*root).simple_rte_array.add(relid as usize);
-        if rte.is_null() || !(*rte).securityQuals.is_null() {
+        if rte.is_null() || (*rte).rtekind != pg_sys::RTEKind::RTE_RELATION || !(*rte).securityQuals.is_null() {
             return false;
         }
         let table = (*rte).relid;
@@ -197,7 +197,20 @@ pub(crate) unsafe fn estimate(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::
         let matches = ((*rel).tuples * sel).max(1.0);
         let r = PgRelation::with_lock((*index).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
         let meta = crate::page::meta::read_meta(&r);
-        let segments = crate::page::manifest::read_manifest(&r, &meta).segments.len() as f64 + if meta.pending.rows > 0 { 1.0 } else { 0.0 };
+        // the segment count, from the per-generation cache when the estimate filled it
+        let l = (*r.as_ptr()).rd_locator;
+        let key = (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), meta.incarnation, meta.generation);
+        let cached = CACHE.with(|c| c.borrow().get(&key).map(|e| e.0));
+        let n = cached.unwrap_or_else(|| {
+            let n = crate::page::manifest::read_manifest(&r, &meta).segments.len() as u64;
+            CACHE.with(|c| {
+                let mut c = c.borrow_mut();
+                c.retain(|k, _| (k.0, k.1, k.2) != (key.0, key.1, key.2) || *k == key);
+                c.entry(key).or_insert_with(|| (n, HashMap::new()));
+            });
+            n
+        });
+        let segments = n as f64 + if meta.pending.rows > 0 { 1.0 } else { 0.0 };
         let blocks = ((*index).pages as f64).min(matches).max(1.0);
         let heap_pages = pg_sys::index_pages_fetched(matches, (*rel).pages, (*rel).pages as f64, root);
         Estimate { matches, segments: segments.max(1.0), blocks, heap_pages }

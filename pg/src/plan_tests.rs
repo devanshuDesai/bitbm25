@@ -288,4 +288,62 @@ mod tests {
         let (absent, _) = node_estimate("SELECT * FROM h WHERE body ==> 'absentterm'", "Custom Scan");
         assert_eq!(hidden, absent, "a hidden-only term and an absent one estimate alike");
     }
+
+    /// Review fix: TABLESAMPLE is never ignored by a bitbm25 scan.
+    #[pg_test(error = "==> with TABLESAMPLE is not supported yet")]
+    fn tablesample_refused() {
+        fill_sel();
+        Spi::run("SELECT count(*) FROM s TABLESAMPLE BERNOULLI (1) REPEATABLE (1) WHERE body ==> 'common'").unwrap();
+    }
+
+    /// Review fix: a base rel computing a lateral value (a PlaceHolderVar) is refused, not planned
+    /// with an unparameterized scan.
+    #[pg_test(error = "==> in a relation that computes a lateral reference is not supported yet")]
+    fn lateral_placeholder_refused() {
+        fill_sel();
+        Spi::run("CREATE TABLE o (x int); INSERT INTO o VALUES (1), (2)").unwrap();
+        Spi::run("SELECT * FROM o LEFT JOIN LATERAL (SELECT s.id, o.x AS ox FROM s WHERE s.body ==> 'rare') l ON true").unwrap();
+    }
+
+    /// Review fix: the estimator answers the default for ==> over a non-relation (here a
+    /// subquery's output), never failing the plan.
+    #[pg_test]
+    fn estimate_over_subquery_plans() {
+        fill_sel();
+        explain_lines("SELECT * FROM (SELECT id, body FROM s OFFSET 0) q WHERE q.id < 0 AND q.body ==> 'x'");
+    }
+
+    /// Review fix: `#>>` with an array subscript (or the empty path) is no jsonb object path: a
+    /// filter on it stays a heap qual, and a ==> on it needs an index on that expression.
+    #[pg_test]
+    fn json_array_path_not_an_object_path() {
+        Spi::run(
+            "CREATE TABLE j (id int, doc jsonb); CREATE INDEX ON j USING bitbm25 (doc);
+             INSERT INTO j VALUES (1, '{\"a\": {\"0\": \"red\"}, \"t\": \"x\"}'), (2, '{\"a\": [\"red\"], \"t\": \"x\"}')",
+        )
+        .unwrap();
+        let ids: Vec<i32> = Spi::connect(|c| c.select("SELECT id FROM j WHERE doc->>'t' ==> 'x' AND doc #>> '{a,0}' = 'red' ORDER BY id", None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect());
+        assert_eq!(ids, [1, 2]);
+    }
+
+    #[pg_test(error = "==> on j.(expression) needs a bitbm25 index on that column")]
+    fn json_array_path_leaf_refused() {
+        Spi::run("CREATE TABLE j (id int, doc jsonb); CREATE INDEX ON j USING bitbm25 (doc); INSERT INTO j VALUES (2, '{\"a\": [\"red\"]}')").unwrap();
+        Spi::run("SELECT id FROM j WHERE doc #>> '{a,0}' ==> 'red'").unwrap();
+    }
+
+    /// Review fix: a LIKE prefix under a nondeterministic collation stays a heap qual (PG18's
+    /// LIKE matches case-insensitively there; a byte prefix wouldn't).
+    #[cfg(feature = "pg18")]
+    #[pg_test]
+    fn like_under_nondeterministic_collation() {
+        Spi::run(
+            "CREATE COLLATION IF NOT EXISTS bench_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+             CREATE TABLE k (id int, body text, cat text COLLATE \"C\"); CREATE INDEX ON k USING bitbm25 (body, cat bitbm25_keyword_ops);
+             INSERT INTO k VALUES (1, 'x', 'abc'), (2, 'x', 'ABD'), (3, 'x', 'zz')",
+        )
+        .unwrap();
+        let ids: Vec<i32> = Spi::connect(|c| c.select("SELECT id FROM k WHERE body ==> 'x' AND cat LIKE 'AB%' COLLATE bench_ci ORDER BY id", None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect());
+        assert_eq!(ids, [1, 2]);
+    }
 }

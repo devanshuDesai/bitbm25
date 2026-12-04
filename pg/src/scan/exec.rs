@@ -72,8 +72,10 @@ pub(crate) struct Inner {
     carets: Vec<i32>,
     fetch: *mut pg_sys::IndexFetchTableData,
     mode: Option<Mode>,
-    /// custom_exprs evaluated once per execution (None: NULL), copied into the query's memory.
+    /// custom_exprs evaluated once per execution (None: NULL), copied into `values_cxt`, a child
+    /// of the query's memory that each rescan resets.
     values: Option<Vec<Option<(pg_sys::Datum, pg_sys::Oid)>>>,
+    values_cxt: pg_sys::MemoryContext,
     desc: Option<Arc<Descriptor>>,
     schema: Option<Arc<bitbm25::Schema>>,
     /// Leaves UNKNOWN in every row (NULL query text, or a jsonb path still absent).
@@ -154,6 +156,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
             fetch,
             mode: None,
             values: None,
+            values_cxt: pg_sys::AllocSetContextCreateExtended((*estate).es_query_cxt, c"bitbm25 scan values".as_ptr(), 0, 1024, 8 * 1024 * 1024),
             desc: None,
             schema: None,
             unknown: BTreeSet::new(),
@@ -211,7 +214,7 @@ impl Inner {
             let keys: BTreeSet<u16> = leaves.iter().flat_map(|l| [Some(l.key), (!l.in_tree).then_some(l.query)]).flatten().filter(|e| !once.contains(e)).collect();
             // SAFETY: the scan's expressions and contexts.
             let v = unsafe {
-                let old = pg_sys::MemoryContextSwitchTo((*self.estate).es_query_cxt);
+                let old = pg_sys::MemoryContextSwitchTo(self.values_cxt);
                 let v = self
                     .exprs
                     .iter()
@@ -243,7 +246,7 @@ impl Inner {
             // SAFETY: the index, open for the scan.
             let rel = unsafe { PgRelation::from_pg(self.index) };
             let d = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
-            self.schema = Some(Arc::new(d.engine_schema()));
+            self.schema = Some(crate::descriptor::engine_schema_of(&d));
             self.desc = Some(d);
         }
         self.desc.clone().unwrap()
@@ -406,7 +409,7 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         inner.values();
         let view = crate::view::open_view(&PgRelation::from_pg(inner.index));
         let desc = view.desc.clone();
-        let schema = Arc::new(desc.engine_schema());
+        let schema = crate::descriptor::engine_schema_of(&desc);
         (inner.desc, inner.schema) = (Some(desc.clone()), Some(schema.clone()));
         let relation = Some(((*inner.heap).rd_id, (*inner.index).rd_id));
         let (pred, unknown, engine_idx) = engine_pred(&inner.private.tree, inner.values.as_ref().unwrap(), &desc, &schema, &view.impure, &inner.carets, relation);
@@ -488,11 +491,17 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             let (mut call_again, mut all_dead) = (false, false);
             // the matcher's ids are the heap scan's own versions (a HOT member's too), fetched as
             // they are; the index's ids are chain roots, fetched through their HOT chain
-            let found = if matches!(inner.mode, Some(Mode::Matcher(_))) {
-                fetch_version(heap, &mut tid, snapshot, slot)
-            } else {
-                fetch_tuple(inner.fetch, &mut tid, snapshot, slot, &mut call_again, &mut all_dead)
-            };
+            // (through pgrx's guard: under SERIALIZABLE the fetch can raise a serialization
+            // failure, which must unwind this frame rather than jump over it)
+            let matcher = matches!(inner.mode, Some(Mode::Matcher(_)));
+            let fetch = inner.fetch;
+            let found = pg_sys::ffi::pg_guard_ffi_boundary(|| {
+                if matcher {
+                    fetch_version(heap, &mut tid, snapshot, slot)
+                } else {
+                    fetch_tuple(fetch, &mut tid, snapshot, slot, &mut call_again, &mut all_dead)
+                }
+            });
             if found {
                 let returned = pack((*slot).tts_tid);
                 let score = inner.private.score_used().then_some(score);
@@ -620,6 +629,7 @@ unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {
                 b.close();
             }
             (inner.mode, inner.values, inner.desc, inner.threshold) = (None, None, None, None);
+            pg_sys::MemoryContextReset(inner.values_cxt); // the previous execution's values
             inner.forget_row();
             inner.matchers.iter_mut().for_each(|m| *m = None);
             inner.accepted.clear();
