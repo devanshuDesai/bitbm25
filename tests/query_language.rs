@@ -240,6 +240,14 @@ mod engine {
         assert_eq!(Search::new(parts.clone(), ok).unwrap().count(&mut AllVisible).unwrap(), 1_000);
         let sixty = Query::Or((0..6).map(|d| unscored(Query::Prefix(format!("w{d}")))).collect()); // 60,000 terms
         assert_eq!(Search::new(parts.clone(), sixty).unwrap().count(&mut AllVisible).unwrap(), 6_000);
+        // siblings and nested ORs share one budget, charged as terms are found: 70,000 is past it
+        let pre = |d: u32| Query::Prefix(format!("w{d}"));
+        let nested = unscored(Query::Or(vec![pre(0), pre(1), pre(2), Query::And(vec![Query::Or(vec![pre(3), pre(4), pre(5), pre(6)])])]));
+        assert_eq!(id(&Search::new(parts.clone(), nested).err().expect("refused")), "query-too-many-terms");
+        let siblings = Query::And(vec![unscored(Query::Or(vec![pre(0), pre(1), pre(2)])), unscored(Query::Or(vec![pre(3), pre(4), pre(5), pre(6)]))]);
+        assert_eq!(id(&Search::new(parts.clone(), siblings).err().expect("refused")), "query-too-many-terms");
+        let spans = Query::Span(Box::new(Span::Unordered((0..7).map(|d| Span::Slot(unscored(pre(d)))).collect())));
+        assert_eq!(id(&Search::new(parts.clone(), spans).err().expect("refused")), "query-too-many-terms");
         let many = Query::Or((0..65).map(|i| unscored(Query::Prefix(format!("w{i:05}")))).collect());
         assert_eq!(id(&Search::new(parts.clone(), many).err().expect("refused")), "query-too-many-patterns");
         // the scored budget stays 8,192 for the core syntax's patterns

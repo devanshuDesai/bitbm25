@@ -1424,7 +1424,6 @@ pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::R
     /// The OR of `qs`, its patterns replaced by the terms they match.
     fn or(segs: &[SegView], field: u16, qs: &[Query], left: &mut Left, at: &At) -> io::Result<Query> {
         let (mut kids, mut found) = (Vec::new(), BTreeSet::new());
-        let room = if at.unscored { left.unscored } else { left.scored };
         for q in qs {
             let Some(mut pattern) = q.pattern()? else {
                 kids.push(walk(segs, field, q, left, at)?);
@@ -1445,23 +1444,20 @@ pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::R
                         break;
                     }
                     if pattern.matches(term) {
-                        // a term is UTF-8 unless the file is corrupt
-                        if let Ok(term) = std::str::from_utf8(term) {
-                            found.insert(term.to_string());
-                        }
-                        if found.len() > room {
-                            let limit = if at.unscored { MAX_UNSCORED_TERMS } else { MAX_TERMS };
-                            return Err(refused(io::ErrorKind::InvalidInput, "query-too-many-terms", format!("{q:?} takes the query's patterns past {limit} terms"), at.src.clone()));
+                        // a term is UTF-8 unless the file is corrupt; each new one is charged as found,
+                        // to the budget every pattern of the query shares
+                        if std::str::from_utf8(term).is_ok_and(|t| found.insert(t.to_string())) {
+                            let room = if at.unscored { &mut left.unscored } else { &mut left.scored };
+                            *room = room.checked_sub(1).ok_or_else(|| {
+                                let limit = if at.unscored { MAX_UNSCORED_TERMS } else { MAX_TERMS };
+                                refused(io::ErrorKind::InvalidInput, "query-too-many-terms", format!("{q:?} takes the query's patterns past {limit} terms"), at.src.clone())
+                            })?;
                         }
                     } else if let Some(n) = pattern.dead() {
                         terms.skip_groups(n + skip);
                     }
                 }
             }
-        }
-        match at.unscored {
-            true => left.unscored -= found.len(),
-            false => left.scored -= found.len(),
         }
         kids.extend(found.into_iter().map(Query::Term));
         Ok(Query::Or(kids))
