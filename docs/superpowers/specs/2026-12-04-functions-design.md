@@ -589,21 +589,21 @@ The witness extraction inside `span::witnesses`; fragment-building details beyon
    execution-class switch; here the argument is the switch, because it is per statement in TIN and a
    GUC would change the scores of statements that don't ask.
 4. **`score_inspect`'s default `dense_ratio` is NULL** (our `score`'s default), not TIN's 0.10.
-4a. **One scoring policy per relation**, as TIN: `dense_ratio`, `term_add`, `term_replace` equal in
+5. **One scoring policy per relation**, as TIN: `dense_ratio`, `term_add`, `term_replace` equal in
    every `score` call on a relation (only `k1`/`b` vary); term edits apply once per field, where
    Lead's group is an index.
-5. **Variants are unpruned except a policy with `dense_ratio` and no term edits**, which drives the
+6. **Variants are unpruned except a policy with `dense_ratio` and no term edits**, which drives the
    scan pruned with dense and stop-word terms weighted 0.
-6. **`max_score` ignores heap-only quals**: it is the best among the index predicate's visible
+7. **`max_score` ignores heap-only quals**: it is the best among the index predicate's visible
    matches, as Lead computes it, so `score / max_score` can stay below 1 when a residual drops the
    best row.
-7. **`more_like_this` returns TINQL** (a boosted list of surface words, Tantivy's boosts), not a
+8. **`more_like_this` returns TINQL** (a boosted list of surface words, Tantivy's boosts), not a
    query object, and works per text field; non-text columns are left to SQL; it lands in part B
    because its text uses Query shape's `^`.
-8. **The highlight's statement query comes from a planner support function**, which binds `==>`
-   predicates at the same or an enclosing query level by equal expressions; a highlight in a query
-   level that cannot see the `==>` needs `query =>`.
-9. **Inspection functions return `jsonb` and a `_text` twin**, and `explain_query` returns parse
+9. **The highlight's statement query comes from a planner support function**, which binds `==>`
+   predicates found by the search in "Binding the statement's query" (Lead's identity rule); a
+   highlight whose `==>` lies outside the places listed there needs `query =>`.
+10. **Inspection functions return `jsonb` and a `_text` twin**, and `explain_query` returns parse
    errors as data rather than raising.
 
 ## Revision 2: what changed and why
