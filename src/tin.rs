@@ -48,7 +48,7 @@ pub(crate) fn parse(analyzer: &Analyzer, gaps: PositionGaps, text: &str, opts: &
     if let Some(t) = p.toks.get(p.at) {
         return Err(syntax(format!("unexpected {} in query", t.what()), t.span.clone()));
     }
-    let low = Lower { search: analyzer, literal: analyzer.literal(), gaps, opts };
+    let low = Lower { search: analyzer, literal: analyzer.literal(), gaps, opts, patterns: Default::default() };
     let q = match ast {
         None => Query::Or(vec![]),
         Some(ast) => low.boolean(&ast)?.unwrap_or(Query::Or(vec![])),
@@ -887,6 +887,7 @@ struct Lower<'a> {
     literal: Analyzer,
     gaps: PositionGaps,
     opts: &'a TinqlOptions,
+    patterns: std::cell::Cell<usize>, // lowered so far: refused past the limit before compiling more
 }
 
 /// One element of a phrase: a term (from analysis), or anything else as a span.
@@ -930,6 +931,15 @@ fn join<X>(kids: Vec<Option<X>>, kind: fn(Vec<X>) -> X) -> Option<X> {
 }
 
 impl Lower<'_> {
+    /// Counts one more pattern at `span`, refusing past the query's limit.
+    fn pattern_at(&self, span: &Range<usize>) -> io::Result<()> {
+        self.patterns.set(self.patterns.get() + 1);
+        match self.patterns.get() > crate::query::MAX_PATTERNS {
+            true => Err(err("query-too-many-patterns", format!("a query may hold {} patterns (wildcards, fuzzy terms, ranges, MATCHES)", crate::query::MAX_PATTERNS), span.clone())),
+            false => Ok(()),
+        }
+    }
+
     /// The query of `a` in boolean context; None where it dropped out (only stopwords).
     fn boolean(&self, a: &Ast) -> io::Result<Option<Query>> {
         let all = |items: &[Ast]| items.iter().map(|i| self.boolean(i)).collect::<io::Result<Vec<Option<Query>>>>();
@@ -999,6 +1009,7 @@ impl Lower<'_> {
             Ast::Word(w, span) => self.word(w, span)?,
             Ast::Phrase { parts, slop } => Some(self.phrase(parts, *slop)?),
             Ast::Matches(re, span) => {
+                self.pattern_at(span)?;
                 let q = Query::Regex(re.clone());
                 if let Err(e) = q.pattern() {
                     return Err(err("tinql-bad-regex", format!("MATCHES {re}: {e}"), span.clone()));
@@ -1006,6 +1017,7 @@ impl Lower<'_> {
                 Some(Span::Slot(unscored(q, span)))
             }
             Ast::Range(lo, hi, span) => {
+                self.pattern_at(span)?;
                 let bound = |x: &Bound| -> io::Result<Option<String>> {
                     let Bound::Term(w, at) = x else { return Ok(None) };
                     let terms = self.literal.terms(&w.text);
@@ -1068,6 +1080,7 @@ impl Lower<'_> {
             return Err(syntax("a term is a wildcard pattern or fuzzy, not both", span.clone()));
         }
         if let Some((prefix, distance)) = w.fuzzy {
+            self.pattern_at(span)?;
             let terms = self.literal.terms(&w.text);
             let Some((last, rest)) = terms.split_last() else { return Ok(Some(Span::Empty)) };
             for t in &terms {
@@ -1133,6 +1146,7 @@ impl Lower<'_> {
                 elems.push((0, Elem::Term(term)));
                 continue;
             }
+            self.pattern_at(span)?;
             // the literal pieces between wildcards, folded as terms are
             let (mut pieces, mut cut) = (Vec::new(), r.start);
             for &(o, c) in &wild {

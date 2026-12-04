@@ -432,3 +432,71 @@ mod tinql {
         }
     }
 }
+
+/// Second plan review (Claude): limits counted before anything compiles, linear grouping of
+/// structurally equal children, groups decided before expansion, unscored queries on every path.
+mod review {
+    use super::engine::{agree, build_rows};
+    use super::*;
+    use bitbm25::oracle::Row;
+    use bitbm25::{FieldSpec, PositionGaps, Pred, Schema, SchemaId, TinqlOptions, Weighting};
+    use std::time::Instant;
+
+    fn tin(text: &str) -> std::io::Result<Query> {
+        Query::parse_tin_field(&Analyzer::whitespace(), PositionGaps::Collapse, text, &TinqlOptions::default())
+    }
+
+    #[test]
+    fn patterns_counted_before_compiling() {
+        let t0 = Instant::now();
+        let e = tin(&"MATCHES \\w{40} ".repeat(60_000)).err().expect("refused");
+        assert_eq!(id(&e), "query-too-many-patterns");
+        let e = tin(&"a?b ".repeat(100_000)).err().expect("refused");
+        assert_eq!(id(&e), "query-too-many-patterns");
+        // a hand-built query: `check` counts first
+        let many = Query::Or((0..65_000).map(|_| Query::Regex("\\w{40}".into())).collect());
+        assert_eq!(id(&many.check().err().expect("refused")), "query-too-many-patterns");
+        assert!(t0.elapsed().as_secs_f64() < 5.0, "{:?}", t0.elapsed());
+        assert!(tin(&"MATCHES a ".repeat(64)).is_ok());
+    }
+
+    #[test]
+    fn wide_unordered_is_linear() {
+        let words: Vec<String> = (0..130_000).map(|i| format!("w{i}")).collect();
+        let t0 = Instant::now();
+        let q = tin(&format!("({}) NEAR/1 x", words.join(" "))).unwrap();
+        let m = q.matcher().unwrap();
+        for _ in 0..3 {
+            assert!(!m.matches(&Analyzer::whitespace(), "w1 x"));
+        }
+        assert!(t0.elapsed().as_secs_f64() < 10.0, "{:?}", t0.elapsed());
+    }
+
+    fn rows(texts: &[&str]) -> (Schema, Vec<Row>, Vec<Part>) {
+        let mut f = FieldSpec::new(Analyzer::whitespace());
+        f.positions = true;
+        let s = Schema::new(SchemaId { base: 14, paths: 0 }, vec![f], vec![]);
+        let rows: Vec<Row> = texts.iter().enumerate().map(|(i, t)| Row { id: i as u64, texts: vec![Some(vec![t.to_string()])], values: vec![], excluded: false }).collect();
+        let parts = vec![build_rows(&s, &rows)];
+        (s, rows, parts)
+    }
+
+    #[test]
+    fn equal_children_by_shape_before_expansion() {
+        let (s, all, parts) = rows(&["t1x", "t1x t1y", "abc", "abc abd", "abd x"]);
+        let ids = |text: &str| -> Vec<u64> {
+            let q = tin(text).unwrap();
+            let p = Pred::Leaf { field: 0, query: q, weight: Weighting::Bm25 };
+            agree(&parts, &s, &all, &p);
+            let mut v: Vec<u64> = Search::new(parts.clone(), p).unwrap().top_k(10).unwrap().into_iter().map(|h| h.0).collect();
+            v.sort();
+            v
+        };
+        // two equal patterns take two distinct occurrences, whatever their sources in the text
+        assert_eq!(ids("(t1* AND t1*) WITHIN 5"), [1]);
+        assert_eq!(ids("(t1x AND t1x) WITHIN 5"), Vec::<u64>::new());
+        // different patterns that expand alike may share one occurrence, in the index as in the matcher
+        assert_eq!(ids("(ab* AND abc*) WITHIN 5"), [2, 3]);
+        assert_eq!(ids("(ab* AND abc*) NEAR/5 x"), Vec::<u64>::new());
+    }
+}

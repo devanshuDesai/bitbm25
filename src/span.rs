@@ -140,6 +140,49 @@ enum N {
 pub(crate) struct Prog {
     nodes: Vec<N>,
     root: usize,
+    disjoint: usize, // parts in all the disjoint forms' orders
+}
+
+/// Most parts the disjoint forms of a query's spans may take in all (orders times children).
+const MAX_DISJOINT_PARTS: usize = 1 << 16;
+
+/// Each child's group: the index of the first child of the same shape (`shape`), found by
+/// hashing, so many children cost linear time.
+fn groups(ks: &[Span]) -> Vec<usize> {
+    let mut first: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    ks.iter().enumerate().map(|(i, k)| *first.entry(shape(k)).or_insert(i)).collect()
+}
+
+/// A span's structure, without the query-text sources of its `Unscored` parts: two children of an
+/// `Unordered` of the same shape are "structurally equal" and take distinct intervals.
+pub(crate) fn shape(s: &Span) -> String {
+    let mut s = s.clone();
+    s.clear_src();
+    format!("{s:?}")
+}
+
+/// After expansion: keeps children of an `Unordered` that were not structurally equal before
+/// (`before`) apart, though their expansions (`after`) may now be (`ab*` and `abc*` both become
+/// `abc`), by wrapping each such group in single-child `Or`s, which match alike. Children equal
+/// before stay equal (expansion is deterministic), so the index, the matcher and the oracle group
+/// alike.
+pub(crate) fn keep_groups(before: &[Span], after: &mut [Span]) {
+    let (gb, ga) = (groups(before), groups(after));
+    // per group before, how many other groups before it share its shape after
+    let mut wraps = vec![0usize; before.len()];
+    let mut seen: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    for i in 0..before.len() {
+        if gb[i] == i {
+            let others = seen.entry(ga[i]).or_default();
+            wraps[i] = others.len();
+            others.push(i);
+        }
+    }
+    for i in 0..after.len() {
+        for _ in 0..wraps[gb[i]] {
+            after[i] = Span::Or(vec![std::mem::replace(&mut after[i], Span::Empty)]);
+        }
+    }
 }
 
 impl Span {
@@ -147,7 +190,7 @@ impl Span {
     /// per `AllAt` member, in a fixed walk order). Fails on an `Unordered` of more than 6 children
     /// under a gap filter.
     pub(crate) fn compile(&self, slot: &mut dyn FnMut(&Query) -> usize) -> io::Result<Prog> {
-        let mut p = Prog { nodes: Vec::new(), root: 0 };
+        let mut p = Prog { nodes: Vec::new(), root: 0, disjoint: 0 };
         let mut numbered = |q: &Query, _: &mut Prog| slot(q);
         p.root = p.add(self, false, &mut numbered)?;
         Ok(p)
@@ -172,6 +215,35 @@ impl Span {
             Span::NotContaining(a, _) | Span::NotContainedBy(a, _) | Span::NonOverlapping(a, _) => a.each_positive(f),
             s => s.kids().into_iter().for_each(|k| k.each_positive(f)),
         }
+    }
+
+    /// This span with every `Unscored` source cleared (see `shape`).
+    pub(crate) fn clear_src(&mut self) {
+        match self {
+            Span::Slot(q) => q.clear_src(),
+            Span::AllAt(qs) => qs.iter_mut().for_each(Query::clear_src),
+            Span::Whole | Span::Empty => {}
+            Span::Or(ks) | Span::Ordered(ks) | Span::Unordered(ks) => ks.iter_mut().for_each(Span::clear_src),
+            Span::Gaps { inner, .. } | Span::MaxWidth(_, inner) | Span::Window(_, inner) => inner.clear_src(),
+            Span::Containing(a, b) | Span::ContainedBy(a, b) | Span::NotContaining(a, b) | Span::NotContainedBy(a, b) | Span::Overlapping(a, b) | Span::NonOverlapping(a, b) | Span::Before(a, b) | Span::After(a, b) => {
+                a.clear_src();
+                b.clear_src();
+            }
+        }
+    }
+
+    /// The slot queries (and `AllAt` members), in the order `compile` numbers them.
+    pub(crate) fn slot_queries(&self) -> Vec<&Query> {
+        let mut out = Vec::new();
+        fn walk<'s>(s: &'s Span, out: &mut Vec<&'s Query>) {
+            match s {
+                Span::Slot(q) => out.push(q),
+                Span::AllAt(qs) => out.extend(qs),
+                s => s.kids().into_iter().for_each(|k| walk(k, out)),
+            }
+        }
+        walk(self, &mut out);
+        out
     }
 
     /// Whether this span nests more than `limit` levels (its slots' queries included), found
@@ -231,8 +303,7 @@ impl Prog {
                     return Err(crate::refuse("query-too-many-patterns", format!("an unordered span under a gap filter may have {MAX_DISJOINT} parts, not {}", ks.len())));
                 }
                 let ids = kids(self, ks, false)?;
-                // each child's group: the first structurally equal child
-                let group: Vec<usize> = (0..ks.len()).map(|i| (0..=i).find(|&j| ks[j] == ks[i]).expect("i itself")).collect();
+                let group = groups(ks);
                 let mut orders: Vec<Vec<usize>> = Vec::new();
                 let mut seen = std::collections::HashSet::new();
                 permute(&mut (0..ks.len()).collect(), 0, &mut |order| {
@@ -240,22 +311,27 @@ impl Prog {
                         orders.push(order.iter().map(|&i| ids[i]).collect());
                     }
                 });
+                self.disjoint += orders.len() * ks.len();
+                if self.disjoint > MAX_DISJOINT_PARTS {
+                    return Err(crate::refuse("query-too-many-patterns", format!("a query's unordered spans under gap filters may take {MAX_DISJOINT_PARTS} parts in all in their disjoint forms")));
+                }
                 N::Disjoint(orders)
             }
             Span::Unordered(ks) => {
                 let ids = kids(self, ks, false)?;
-                let mut groups: Vec<(usize, usize)> = Vec::new();
-                let mut firsts: Vec<usize> = Vec::new(); // each group's first child, in `ks`
-                for (i, k) in ks.iter().enumerate() {
-                    match firsts.iter().position(|&f| ks[f] == *k) {
-                        Some(g) => groups[g].1 += 1,
+                // (first child of the group, how many children share it), in order
+                let mut out: Vec<(usize, usize)> = Vec::new();
+                let mut at: Vec<Option<usize>> = vec![None; ks.len()]; // a group's place in `out`
+                for (i, g) in groups(ks).into_iter().enumerate() {
+                    match at[g] {
+                        Some(k) => out[k].1 += 1,
                         None => {
-                            firsts.push(i);
-                            groups.push((ids[i], 1));
+                            at[g] = Some(out.len());
+                            out.push((ids[i], 1));
                         }
                     }
                 }
-                N::Unordered(groups)
+                N::Unordered(out)
             }
             Span::Gaps { lo, hi, inner } => N::Gaps(*lo, *hi, self.add(inner, true, slot)?),
             Span::MaxWidth(w, inner) => N::MaxWidth(*w, self.add(inner, false, slot)?),

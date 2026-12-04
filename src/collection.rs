@@ -245,8 +245,7 @@ impl Collection {
 
     /// `top_k` without early stopping, for checking.
     pub fn top_k_exhaustive(&self, q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
-        let parts: Vec<Part> = self.snapshot().iter().map(Seg::part).collect();
-        crate::top_k_exhaustive(&crate::views(&parts), q, k)
+        self.search(q)?.exhaustive(k)
     }
 
     /// Exact number of matching committed rows.

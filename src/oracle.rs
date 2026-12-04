@@ -319,7 +319,11 @@ fn expand_span(s: &Span, vocab: &[String]) -> Span {
         Span::Empty => Span::Empty,
         Span::Or(ks) => Span::Or(each(ks)),
         Span::Ordered(ks) => Span::Ordered(each(ks)),
-        Span::Unordered(ks) => Span::Unordered(each(ks)),
+        Span::Unordered(ks) => {
+            let mut kids = each(ks);
+            crate::span::keep_groups(ks, &mut kids);
+            Span::Unordered(kids)
+        }
         Span::Gaps { lo, hi, inner } => Span::Gaps { lo: *lo, hi: *hi, inner: b(inner) },
         Span::MaxWidth(w, k) => Span::MaxWidth(*w, b(k)),
         Span::Window(f, k) => Span::Window(*f, b(k)),

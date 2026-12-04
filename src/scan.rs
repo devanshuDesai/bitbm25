@@ -420,8 +420,8 @@ impl<'a, 's> Scan<'a, 's> {
                 }
                 if ts.len() > 1 {
                     list.sort_unstable();
-                    list.dedup();
                 }
+                list.dedup(); // a term twice at one position (stacked tokens) is one interval
             }
             let (len, extent) = (self.field_len(field, b, r), self.field_extent(field, b, r));
             if prog.eval(&mut span, &|k| lists[k].as_slice(), len, extent) {

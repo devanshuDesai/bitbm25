@@ -23,6 +23,10 @@ pub(crate) const MAX_DEPTH: usize = 64;
 /// about 0.2 seconds.
 const MAX_WILDCARD: usize = 256;
 
+/// Most patterns a query may hold: each may read a whole lexicon (one that fixes no start does),
+/// and a regex can take tens of milliseconds to compile. `check` counts them before building any.
+pub(crate) const MAX_PATTERNS: usize = 64;
+
 /// Longest fuzzy literal, in characters. Testing a term of m characters costs at most the
 /// literal's length (plus one) times m whatever the distance (rows are banded, and a distance at
 /// least both lengths matches outright), so this bounds a fuzzy term's work per term as
@@ -198,7 +202,13 @@ impl Query {
             patterns.extend(p.pattern()?);
             Ok(())
         })?;
-        Ok(Matcher { q: self.clone(), patterns })
+        // each span compiled once, in the order `eval` reaches them
+        let mut spans = Vec::new();
+        self.each_span(&mut |s| {
+            spans.push(std::sync::Arc::new(s.compile(&mut counter())?));
+            Ok(())
+        })?;
+        Ok(Matcher { q: self.clone(), patterns, spans })
     }
 
     /// Calls `f` with each pattern node, in the order `eval` reaches them (spans' slots in order).
@@ -209,6 +219,16 @@ impl Query {
             Query::Not(q) | Query::Boost(q, _) | Query::Unscored { inner: q, .. } => q.each_pattern(f),
             Query::Span(s) => s.each_query(&mut |q| q.each_pattern(f)),
             pattern => f(pattern),
+        }
+    }
+
+    /// Calls `f` with each span node, in the order `eval` reaches them.
+    fn each_span(&self, f: &mut dyn FnMut(&Span) -> io::Result<()>) -> io::Result<()> {
+        match self {
+            Query::And(qs) | Query::Or(qs) => qs.iter().try_for_each(|q| q.each_span(f)),
+            Query::Not(q) | Query::Boost(q, _) | Query::Unscored { inner: q, .. } => q.each_span(f),
+            Query::Span(s) => f(s),
+            _ => Ok(()),
         }
     }
 
@@ -224,37 +244,34 @@ impl Query {
     /// re-check many rows, call this on what `expand` makes of the query instead.
     pub(crate) fn matches(&self, terms: &[String]) -> bool {
         let row = Row::of(terms.iter().map(String::as_str).zip(0..));
-        self.check_shape().is_ok() && self.eval(&row, &mut |p| p.pattern()).unwrap_or(false)
+        let mut spans = |s: &Span| s.compile(&mut counter()).map(std::sync::Arc::new);
+        self.check_shape().is_ok() && self.eval(&row, &mut |p| p.pattern(), &mut spans).unwrap_or(false)
     }
 
     /// `row` is the row's terms with their positions. Reads every part, in order, so that a
     /// pattern that fails to build fails the query wherever it sits; `pattern` builds (or hands
     /// out, already built) each pattern node's matcher as it is reached.
-    fn eval(&self, row: &Row, pattern: &mut dyn FnMut(&Query) -> io::Result<Option<Pattern>>) -> io::Result<bool> {
+    /// `span` compiles (or hands out, compiled) each span node's program as it is reached.
+    fn eval(&self, row: &Row, pattern: &mut dyn FnMut(&Query) -> io::Result<Option<Pattern>>, span: &mut dyn FnMut(&Span) -> io::Result<std::sync::Arc<crate::span::Prog>>) -> io::Result<bool> {
         Ok(match self {
             Query::Term(t) => row.0.contains_key(t.as_str()),
             Query::Phrase(ts) => row.phrase(ts),
-            Query::And(qs) => qs.iter().try_fold(!qs.is_empty(), |all, q| q.eval(row, pattern).map(|m| all & m))?,
-            Query::Or(qs) => qs.iter().try_fold(false, |any, q| q.eval(row, pattern).map(|m| any | m))?,
-            Query::Not(q) => !q.eval(row, pattern)?,
-            Query::Boost(q, _) | Query::Unscored { inner: q, .. } => q.eval(row, pattern)?,
+            Query::And(qs) => qs.iter().try_fold(!qs.is_empty(), |all, q| q.eval(row, pattern, span).map(|m| all & m))?,
+            Query::Or(qs) => qs.iter().try_fold(false, |any, q| q.eval(row, pattern, span).map(|m| any | m))?,
+            Query::Not(q) => !q.eval(row, pattern, span)?,
+            Query::Boost(q, _) | Query::Unscored { inner: q, .. } => q.eval(row, pattern, span)?,
             Query::All => true,
             Query::AnyTerm => row.len > 0,
             Query::Span(s) => {
                 // each slot's positions in the row, then the span over them
-                let (mut lists, mut err) = (Vec::<Vec<u32>>::new(), None);
-                let prog = s.compile(&mut |q| {
+                let prog = span(s)?;
+                let mut lists = Vec::new();
+                for q in s.slot_queries() {
                     let mut at = Vec::new();
-                    if let Err(e) = q.positions(row, pattern, &mut at) {
-                        err.get_or_insert(e);
-                    }
+                    q.positions(row, pattern, &mut at)?;
                     at.sort_unstable();
                     at.dedup();
                     lists.push(at);
-                    lists.len() - 1
-                })?;
-                if let Some(e) = err {
-                    return Err(e);
                 }
                 prog.eval(&mut Scratch::default(), &|k| lists[k].as_slice(), row.len, row.extent)
             }
@@ -278,22 +295,37 @@ impl Query {
         Ok(())
     }
 
-    /// Refuses nesting deeper than `MAX_DEPTH`, a NOT anywhere but under an AND with a positive
-    /// child, a regex that doesn't compile and a wildcard longer
-    /// than `MAX_WILDCARD`. The search functions call it too; hosts that build queries in code can
-    /// call it first.
+    /// Refuses nesting deeper than `MAX_DEPTH`, more than `MAX_PATTERNS` patterns, a NOT anywhere
+    /// but under an AND with a positive child, a regex that doesn't compile, a wildcard longer
+    /// than `MAX_WILDCARD` and a fuzzy literal longer than `MAX_FUZZY`. The search functions call
+    /// it too; hosts that build queries in code can call it first.
     pub fn check(&self) -> io::Result<()> {
         self.check_depth()?;
         self.check_at(1, false, true)
     }
 
     /// Refuses nesting deeper than `MAX_DEPTH` before anything else walks the query, so no walk
-    /// recurses further than that.
+    /// recurses further than that; then more patterns than `MAX_PATTERNS`, before any is built.
     fn check_depth(&self) -> io::Result<()> {
-        match self.deeper_than(MAX_DEPTH) {
-            true => Err(crate::refuse("query-too-deep", format!("query nested deeper than {MAX_DEPTH}"))),
-            false => Ok(()),
+        if self.deeper_than(MAX_DEPTH) {
+            return Err(crate::refuse("query-too-deep", format!("query nested deeper than {MAX_DEPTH}")));
         }
+        match self.pattern_count() {
+            n if n > MAX_PATTERNS => Err(crate::refuse("query-too-many-patterns", format!("a query may hold {MAX_PATTERNS} patterns, not {n}"))),
+            _ => Ok(()),
+        }
+    }
+
+    /// How many pattern nodes (prefix, wildcard, fuzzy, regex, range) the query holds, spans'
+    /// slots included.
+    pub(crate) fn pattern_count(&self) -> usize {
+        let mut n = 0;
+        self.each_pattern(&mut |_| {
+            n += 1;
+            Ok(())
+        })
+        .expect("counting fails nothing");
+        n
     }
 
     /// Whether this query nests more than `limit` levels, found without recursing past them.
@@ -336,7 +368,7 @@ impl Query {
             fn all_inside(q: &Query, root: bool) -> bool {
                 match q {
                     Query::All => !root,
-                    Query::Boost(q, _) => all_inside(q, root),
+                    Query::Boost(q, _) | Query::Unscored { inner: q, .. } => all_inside(q, root),
                     Query::And(qs) | Query::Or(qs) => qs.iter().any(|q| all_inside(q, false)),
                     Query::Not(q) => all_inside(q, false),
                     _ => false,
@@ -353,7 +385,8 @@ impl Query {
         }
         match self {
             Query::Term(_) | Query::Phrase(_) | Query::All | Query::AnyTerm => Ok(()),
-            Query::Unscored { inner, src } => inner.check_at(depth + 1, not_ok, build).map_err(|e| at_span(e, src)),
+            // a NOT right under it would be a bare negation: the AND above counts it as positive
+            Query::Unscored { inner, src } => inner.check_at(depth + 1, false, build).map_err(|e| at_span(e, src)),
             Query::Span(s) => {
                 // its shape (the disjoint form's limit), then each slot as a leaf of its own
                 s.compile(&mut |_| 0)?;
@@ -373,6 +406,20 @@ impl Query {
             }
             pattern if build => pattern.pattern().map(drop),
             _ => Ok(()),
+        }
+    }
+
+    /// This query with every `Unscored` source cleared.
+    pub(crate) fn clear_src(&mut self) {
+        match self {
+            Query::Unscored { inner, src } => {
+                *src = None;
+                inner.clear_src();
+            }
+            Query::And(qs) | Query::Or(qs) => qs.iter_mut().for_each(Query::clear_src),
+            Query::Not(q) | Query::Boost(q, _) => q.clear_src(),
+            Query::Span(s) => s.clear_src(),
+            _ => {}
         }
     }
 
@@ -493,7 +540,8 @@ impl Query {
 #[derive(Clone)]
 pub struct Matcher {
     q: Query,
-    patterns: Vec<Pattern>, // the query's pattern nodes, built, in the order `eval` reaches them
+    patterns: Vec<Pattern>,                        // the query's pattern nodes, built, in the order `eval` reaches them
+    spans: Vec<std::sync::Arc<crate::span::Prog>>, // its spans, compiled, in that order
 }
 
 impl Matcher {
@@ -515,7 +563,9 @@ impl Matcher {
     fn matches_row(&self, row: &Row) -> bool {
         let mut built = self.patterns.iter();
         // a pattern's state (fuzzy rows) is per row, so each row gets fresh copies; nothing compiles
-        self.q.eval(row, &mut |_| Ok(built.next().cloned())).unwrap_or(false)
+        let mut spans = self.spans.iter();
+        let mut span = |_: &Span| spans.next().cloned().ok_or_else(|| bad_input("a span the matcher didn't compile"));
+        self.q.eval(row, &mut |_| Ok(built.next().cloned()), &mut span).unwrap_or(false)
     }
 }
 
@@ -817,6 +867,15 @@ impl Edits {
             (before, last, prev) = (last, row, Some(c));
         }
         last[n] <= self.max
+    }
+}
+
+/// Numbers a span's slots 0, 1, 2... in the order `Span::compile` asks (`Span::slot_queries`).
+fn counter() -> impl FnMut(&Query) -> usize {
+    let mut n = 0;
+    move |_| {
+        n += 1;
+        n - 1
     }
 }
 

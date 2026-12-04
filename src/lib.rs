@@ -244,20 +244,34 @@ pub(crate) type SegView<'a> = (&'a Index, &'a [u64]);
 /// Never stops a scan: for the crate's own callers, which have no interrupt.
 const NEVER: &dyn Fn() -> bool = &|| false;
 
+/// Refuses a query the one-leaf paths can't run (spans, unscored patterns, `*`): those run
+/// through `Search`, whose general path drives every plan term.
+#[cfg(any(test, feature = "lab"))]
+fn one_leaf(q: &Query) -> io::Result<()> {
+    match q.leaf_path() {
+        true => Ok(()),
+        false => Err(not_yet("spans, unscored patterns and `*` run through `Search`, not the one-leaf entry points")),
+    }
+}
+
 /// Exact BM25 top-k over `segs`, the crate's own entry point (`Search::top_k` for hosts).
 #[cfg(any(test, feature = "lab"))]
 pub(crate) fn top_k(segs: &[SegView], q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
+    one_leaf(q)?;
     search(segs, 0, &*expand(segs, q)?, &[], k, true, None, None, NEVER)
 }
 
 /// `top_k` scoring every match instead of stopping early: the same answer, slowly. For checking.
+#[cfg(any(test, feature = "lab"))]
 pub(crate) fn top_k_exhaustive(segs: &[SegView], q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
+    one_leaf(q)?;
     search(segs, 0, &*expand(segs, q)?, &[], k, false, None, None, NEVER)
 }
 
 /// Exact number of matching rows.
 #[cfg(any(test, feature = "lab"))]
 pub(crate) fn count(segs: &[SegView], q: &Query) -> io::Result<u64> {
+    one_leaf(q)?;
     count_with(segs, 0, &*expand(segs, q)?, &[], NEVER)
 }
 
@@ -278,6 +292,7 @@ fn count_with(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], stop:
 /// Calls `f(id)` for every matching row, unscored: segment by segment, in row order.
 #[cfg(test)]
 pub(crate) fn for_each_match(segs: &[SegView], q: &Query, mut f: impl FnMut(u64)) -> io::Result<()> {
+    one_leaf(q)?;
     visit(segs, 0, &*expand(segs, q)?, &[], &mut Sink::Each(&mut f), NEVER)
 }
 
@@ -870,7 +885,7 @@ impl Search {
         if self.tree.is_some() { "tree" } else { "leaf" }
     }
 
-    #[cfg(any(feature = "oracle", feature = "python"))]
+    // the oracle, the Python host and `Collection::top_k_exhaustive`
     pub(crate) fn exhaustive(&self, k: usize) -> io::Result<Vec<(u64, f32)>> {
         self.ranked(k, false, None)
     }
@@ -1383,9 +1398,8 @@ impl Visibility for AllVisible {
     }
 }
 
-/// Most patterns a query may hold: each may read a whole lexicon (one that fixes no start does),
-/// and a regex can take tens of milliseconds to compile.
-const MAX_PATTERNS: usize = 64;
+#[cfg(test)]
+use query::MAX_PATTERNS;
 
 /// Most terms a query's unscored patterns (TINQL's wildcards, ranges, `MATCHES`, fuzzy edits) may
 /// stand for in all: they are read as row masks and positions only, never scored or bounded.
@@ -1401,10 +1415,12 @@ const MAX_TERMS: usize = 1 << 13;
 /// an OR join it as one set of terms, so that `a b* c*` stays a flat OR and holds each term once.
 /// Borrows `q` if it holds no pattern.
 ///
-/// Fails if `q` fails `Query::check`, holds more than 16 patterns, or its patterns stand for more
-/// than 8,192 terms (a term that several patterns of one OR match counts once). Each row of `segs`
+/// Fails if `q` fails `Query::check` (which refuses more than 64 patterns), or its scored patterns
+/// stand for more than 8,192 terms, or its unscored ones for more than 65,536 (a term that several
+/// patterns of one OR match counts once). Each row of `segs`
 /// matches what this returns as it matches `q`: a host re-checking many rows calls `Query::matches`
 /// on this, which looks terms up, where on `q` it would build the patterns again for every row.
+#[cfg(any(test, feature = "lab"))]
 pub(crate) fn expand<'q>(segs: &[SegView], q: &'q Query) -> io::Result<Cow<'q, Query>> {
     expand_in(segs, 0, q)
 }
@@ -1488,7 +1504,11 @@ pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::R
             Span::Empty => Span::Empty,
             Span::Or(ks) => Span::Or(ks.iter().map(|k| span(segs, field, k, left, at)).collect::<io::Result<_>>()?),
             Span::Ordered(ks) => Span::Ordered(ks.iter().map(|k| span(segs, field, k, left, at)).collect::<io::Result<_>>()?),
-            Span::Unordered(ks) => Span::Unordered(ks.iter().map(|k| span(segs, field, k, left, at)).collect::<io::Result<_>>()?),
+            Span::Unordered(ks) => {
+                let mut kids: Vec<Span> = ks.iter().map(|k| span(segs, field, k, left, at)).collect::<io::Result<_>>()?;
+                crate::span::keep_groups(ks, &mut kids);
+                Span::Unordered(kids)
+            }
             Span::Gaps { lo, hi, inner } => Span::Gaps { lo: *lo, hi: *hi, inner: b(inner, left)? },
             Span::MaxWidth(w, k) => Span::MaxWidth(*w, b(k, left)?),
             Span::Window(f, k) => Span::Window(*f, b(k, left)?),
@@ -1502,30 +1522,12 @@ pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::R
             Span::After(x, y) => Span::After(b(x, left)?, b(y, left)?),
         })
     }
-    fn patterns(q: &Query) -> usize {
-        match q {
-            Query::Term(_) | Query::Phrase(_) | Query::All | Query::AnyTerm => 0,
-            Query::And(qs) | Query::Or(qs) => qs.iter().map(patterns).sum(),
-            Query::Not(q) | Query::Boost(q, _) | Query::Unscored { inner: q, .. } => patterns(q),
-            Query::Span(s) => {
-                let mut n = 0;
-                s.each_query(&mut |q| {
-                    n += patterns(q);
-                    Ok(())
-                })
-                .expect("counting fails nothing");
-                n
-            }
-            _ => 1,
-        }
-    }
     // The walks recurse, which is safe once the depth is known to be bounded; they build each
     // pattern, refusing a bad one, so it is compiled once.
     q.check_shape()?;
     let mut left = Left { scored: MAX_TERMS, unscored: MAX_UNSCORED_TERMS };
-    match patterns(q) {
+    match q.pattern_count() {
         0 => Ok(Cow::Borrowed(q)),
-        n if n > MAX_PATTERNS => Err(refuse("query-too-many-patterns", format!("a query may hold {MAX_PATTERNS} patterns, not {n}"))),
         _ => Ok(Cow::Owned(walk(segs, field, q, &mut left, &At { unscored: false, src: None })?)),
     }
 }
@@ -1748,15 +1750,6 @@ fn slot_terms<'q>(q: &'q Query, index: &mut dyn FnMut(&'q String) -> usize, out:
     }
 }
 
-/// A span's slot queries (and `AllAt` members), in the order `Span::compile` numbers them.
-fn slot_queries<'q>(s: &'q Span, out: &mut Vec<&'q Query>) {
-    match s {
-        Span::Slot(q) => out.push(q),
-        Span::AllAt(qs) => out.extend(qs),
-        s => s.kids().into_iter().for_each(|k| slot_queries(k, out)),
-    }
-}
-
 /// A span's presence formula over its slots' terms (`slots`, in compile order from `*next`).
 fn presence(s: &Span, slots: &[Vec<usize>], next: &mut usize) -> Node {
     let slot = |next: &mut usize| {
@@ -1804,9 +1797,8 @@ impl Node {
                 // slots numbered in `compile`'s order
                 let mut n = 0;
                 let prog = s.compile(&mut |_| (n, n += 1).0).expect("`check` compiled the span");
-                let mut queries = Vec::new();
-                slot_queries(s, &mut queries);
-                let slots: Vec<Vec<usize>> = queries
+                let slots: Vec<Vec<usize>> = s
+                    .slot_queries()
                     .into_iter()
                     .map(|q| {
                         let mut ts = Vec::new();

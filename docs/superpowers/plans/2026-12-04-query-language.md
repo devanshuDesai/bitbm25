@@ -56,10 +56,10 @@ from position lists. `Matcher` evaluates the same program over a row's own posit
    `Slot`: it has no terms.
 3. `Edits` uses `u32` cells for every distance (one implementation, banded rows clipped to the
    literal), not a separate `u8` automaton for `N ≤ 2`; the fuzzy workload checks the cost.
-4. The evaluator computes each node's antichain bottom-up into reused buffers (linear in the
-   positions read, allocation-free after warm-up), stopping at the root on the first interval for
-   `eval`; it is not lazy per child. Per-row positions are read for every slot whose terms the row
-   holds.
+4. The evaluator computes each node's antichain bottom-up into pooled interval buffers (linear in
+   the positions read), and is not lazy per child; a few small per-node vectors (child lists,
+   pointers) are still allocated per row (Claude review minor; a follow-up if profiles show it).
+   Per-row positions are read for every slot whose terms the row holds.
 5. An `Unordered` read by a gap filter (the disjoint form, one `Ordered` per distinct order) may
    have at most 6 children; a hand-built span with more is refused `query-too-many-patterns`
    (TINQL never builds more than 2: `NEAR/N` is binary).
@@ -91,6 +91,13 @@ from position lists. `Matcher` evaluates the same program over a row's own posit
 14. The parser's depth stays 60 (0a's), leaving room under `check`'s 64 for the levels lowering
     adds; regex groups after `MATCHES` don't count toward it (the regex crate bounds them, so
     `MATCHES` with 10,000 `(` is `tinql-bad-regex`).
+16. "Structurally equal" children of an `Unordered` are decided by shape (the span's structure
+    with `Unscored` sources ignored), grouped by hashing (linear), on the query as written:
+    expansion wraps children that were different but expand alike in single-child `Or`s, so the
+    index, the matcher and the oracle group alike (Claude review #2, #3).
+17. The crate's one-leaf entry points (`top_k`, `top_k_exhaustive`, `count`, `for_each_match` over
+    raw segments, test and lab only) refuse spans, unscored patterns and `*` with
+    `not-supported-yet`; `Collection::top_k_exhaustive` runs through `Search` (Claude review #4).
 15. `ALL` is reserved (the spec's keyword list), so `ALL [a]` is `tinql-syntax` (0a read it as a
     term); a word with no term is match-nothing even beside others (`!! a` matches nothing).
 
