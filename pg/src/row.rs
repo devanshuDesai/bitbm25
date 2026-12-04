@@ -1,0 +1,492 @@
+//! A row of a bitbm25 index as the engine takes it (plan Task 4): each text field's value (one
+//! string, or an array's elements) and each covered column's `Value`, converted once from the
+//! Datums Postgres hands over, with a compact byte form for the pending list (entry format 2).
+
+use std::borrow::Cow;
+use std::io;
+
+use bitbm25::{Builder, ColumnKind, Decimal, RangeFlags, RangeValue, TextValue, Value};
+use pgrx::prelude::*;
+
+use crate::descriptor::{Descriptor, JsonKind, PathDesc};
+
+/// One row, converted.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OwnedRow {
+    /// By engine field number: `None` is NULL; `Some` holds one string, or an array's elements
+    /// (NULL elements left out) when `many`.
+    pub(crate) texts: Vec<Option<TextOwned>>,
+    /// By engine column number.
+    pub(crate) values: Vec<Value<'static>>,
+    /// Typed jsonb sub-columns whose value at this row isn't of their kind (passed as NULL).
+    pub(crate) impure: Vec<u16>,
+    /// jsonb paths this row has that the descriptor doesn't (their values aren't produced).
+    pub(crate) new_paths: Vec<PathDesc>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TextOwned {
+    pub(crate) many: bool,
+    pub(crate) items: Vec<String>,
+}
+
+fn row_error(what: String) -> ! {
+    crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, what).hint("This is a bug in pg_bitbm25; please report it with the row's types.").raise()
+}
+
+/// A text datum of a text-like type (text, varchar, citext), detoasted.
+unsafe fn text_of(d: pg_sys::Datum) -> String {
+    // SAFETY: a varlena of a text-like type; the copy owns its bytes.
+    unsafe { <&str as FromDatum>::from_polymorphic_datum(d, false, pg_sys::TEXTOID).unwrap_or("").to_owned() }
+}
+
+/// The elements of a one-dimensional text array, NULLs left out.
+unsafe fn text_array(d: pg_sys::Datum) -> Vec<String> {
+    // SAFETY: a text[] datum.
+    unsafe { pgrx::Array::<&str>::from_polymorphic_datum(d, false, pg_sys::TEXTARRAYOID) }.map(|a| a.iter().flatten().map(str::to_owned).collect()).unwrap_or_default()
+}
+
+/// `numeric_out`'s text of a numeric datum at the column's scale `scale`, as a Decimal.
+fn decimal_of(text: &str, scale: i16) -> Decimal {
+    match text {
+        "NaN" => return Decimal::NaN,
+        "Infinity" => return Decimal::PosInf,
+        "-Infinity" => return Decimal::NegInf,
+        _ => {}
+    }
+    let (neg, body) = text.strip_prefix('-').map_or((false, text), |b| (true, b));
+    let (int, frac) = body.split_once('.').unwrap_or((body, ""));
+    let mut digits = format!("{int}{frac}");
+    let have = frac.len() as i32;
+    let want = scale as i32;
+    if want >= have {
+        digits.extend(std::iter::repeat_n('0', (want - have) as usize));
+    } else {
+        // the typmod rounded the value to its scale: the dropped digits are zeros
+        let cut = (have - want) as usize;
+        if digits.len() <= cut || !digits[digits.len() - cut..].bytes().all(|b| b == b'0') {
+            if digits.bytes().all(|b| b == b'0') {
+                digits = "0".into();
+            } else {
+                row_error(format!("numeric {text} isn't at its column's scale {scale}"));
+            }
+        } else {
+            digits.truncate(digits.len() - cut);
+        }
+    }
+    let v: i128 = digits.parse().unwrap_or_else(|_| row_error(format!("numeric {text} doesn't fit 38 digits")));
+    Decimal::Finite { digits: if neg { -v } else { v }, scale }
+}
+
+/// A scalar datum of kind `kind` (Postgres type `t`) as a Value.
+unsafe fn scalar(d: pg_sys::Datum, t: pg_sys::Oid, kind: &ColumnKind) -> Value<'static> {
+    // SAFETY: a datum of type `t`, which the descriptor resolved to `kind`.
+    unsafe {
+        match kind {
+            ColumnKind::Int => Value::Int(match t {
+                pg_sys::INT2OID => d.value() as i16 as i64,
+                pg_sys::INT4OID => d.value() as i32 as i64,
+                _ => d.value() as i64,
+            }),
+            ColumnKind::Float => {
+                let f = if t == pg_sys::FLOAT4OID { f32::from_bits(d.value() as u32) as f64 } else { f64::from_bits(d.value() as u64) };
+                Value::Float(if f.is_nan() { f64::NAN } else { f })
+            }
+            ColumnKind::Numeric { scale } => {
+                // ponytail: through numeric_out's text; read the digit array if the gate's build
+                // check flags numeric-heavy tables
+                let text = pgrx::direct_function_call::<&std::ffi::CStr>(pg_sys::numeric_out, &[Some(d)]).map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+                Value::Numeric(decimal_of(&text, *scale))
+            }
+            ColumnKind::Bool => Value::Bool(d.value() != 0),
+            ColumnKind::Uuid => {
+                let p = d.cast_mut_ptr::<u8>();
+                Value::Uuid(std::slice::from_raw_parts(p, 16).try_into().unwrap())
+            }
+            ColumnKind::Date => Value::Date(d.value() as i32),
+            ColumnKind::Timestamp | ColumnKind::TimestampTz => Value::Time(d.value() as i64),
+            ColumnKind::Keyword => Value::Keyword(Cow::Owned(text_of(d).into_bytes())),
+            ColumnKind::Range(inner) => range(d, t, inner),
+            _ => row_error(format!("a column kind {kind:?} the descriptor never makes")),
+        }
+    }
+}
+
+/// A range datum of type `t` over `inner`.
+unsafe fn range(d: pg_sys::Datum, t: pg_sys::Oid, inner: &ColumnKind) -> Value<'static> {
+    // SAFETY: a range datum of type `t`; its type cache entry has the range info asked for.
+    unsafe {
+        let tc = pg_sys::lookup_type_cache(t, pg_sys::TYPECACHE_RANGE_INFO as i32);
+        let r = pg_sys::pg_detoast_datum(d.cast_mut_ptr()).cast::<pg_sys::RangeType>();
+        let (mut lower, mut upper, mut empty) = (std::mem::zeroed::<pg_sys::RangeBound>(), std::mem::zeroed::<pg_sys::RangeBound>(), false);
+        pg_sys::range_deserialize(tc, r, &mut lower, &mut upper, &mut empty);
+        let sub = (*(*tc).rngelemtype).type_id;
+        let bound = |b: &pg_sys::RangeBound| if b.infinite || empty { Value::Null } else { scalar(b.val, sub, inner) };
+        let flags = RangeFlags { empty, lower_inc: lower.inclusive, upper_inc: upper.inclusive, lower_inf: lower.infinite, upper_inf: upper.infinite };
+        Value::Range(Box::new(RangeValue { lower: bound(&lower), upper: bound(&upper), flags }))
+    }
+}
+
+/// An array datum of element kind `kind` as a multi-valued Value (NULL elements kept as Null).
+unsafe fn multi(d: pg_sys::Datum, kind: &ColumnKind) -> Value<'static> {
+    // SAFETY: an array datum; deconstructed with its element type's own storage parameters.
+    unsafe {
+        let a = pg_sys::pg_detoast_datum(d.cast_mut_ptr()).cast::<pg_sys::ArrayType>();
+        let elem = (*a).elemtype;
+        let (mut len, mut byval, mut align) = (0i16, false, 0 as std::ffi::c_char);
+        pg_sys::get_typlenbyvalalign(elem, &mut len, &mut byval, &mut align);
+        let (mut datums, mut nulls, mut n) = (std::ptr::null_mut(), std::ptr::null_mut(), 0);
+        pg_sys::deconstruct_array(a, elem, len as i32, byval, align, &mut datums, &mut nulls, &mut n);
+        let vs = (0..n as usize).map(|i| if *nulls.add(i) { Value::Null } else { scalar(*datums.add(i), elem, kind) }).collect::<Vec<_>>();
+        Value::Multi(Cow::Owned(vs))
+    }
+}
+
+/// The object-key paths of a jsonb value (not into arrays), each with the kind of its value.
+fn json_paths(v: &serde_json::Value, prefix: &mut Vec<String>, out: &mut Vec<(Vec<String>, JsonKind)>) {
+    if let serde_json::Value::Object(m) = v {
+        for (k, child) in m {
+            prefix.push(k.clone());
+            let kind = match child {
+                serde_json::Value::Number(_) => JsonKind::Number,
+                serde_json::Value::Bool(_) => JsonKind::Bool,
+                _ => JsonKind::Other,
+            };
+            out.push((prefix.clone(), kind));
+            json_paths(child, prefix, out);
+            prefix.pop();
+        }
+    }
+}
+
+/// `doc #>> path`, through Postgres's own function (exactly what the SQL operator returns).
+unsafe fn extract_text(doc: pg_sys::Datum, path: &[String]) -> Option<String> {
+    // SAFETY: a jsonb datum and a text[] built here; the function returns NULL for a missing
+    // path or a JSON null.
+    unsafe {
+        let elems: Vec<pg_sys::Datum> = path.iter().map(|k| k.as_str().into_datum().unwrap()).collect();
+        let arr = pg_sys::construct_array_builtin(elems.as_ptr().cast_mut(), elems.len() as i32, pg_sys::TEXTOID);
+        pgrx::direct_function_call::<String>(pg_sys::jsonb_extract_path_text, &[Some(doc), Some(pg_sys::Datum::from(arr))])
+    }
+}
+
+/// The Postgres types of an index's key columns.
+pub(crate) fn key_types(index: &pgrx::PgRelation) -> Vec<pg_sys::Oid> {
+    // SAFETY: an open index's tuple descriptor.
+    let desc = unsafe { pgrx::PgTupleDesc::from_pg_unchecked((*index.as_ptr()).rd_att) };
+    desc.iter().map(|a| a.atttypid).collect()
+}
+
+/// Whether `text` parses with the input function of `t` (soft errors: no error is raised).
+unsafe fn parses_as(text: &str, t: pg_sys::Oid) -> Option<pg_sys::Datum> {
+    // SAFETY: the type's input function, called with an escontext that turns its errors soft.
+    unsafe {
+        let (mut func, mut ioparam) = (pg_sys::InvalidOid, pg_sys::InvalidOid);
+        pg_sys::getTypeInputInfo(t, &mut func, &mut ioparam);
+        let mut flinfo: pg_sys::FmgrInfo = std::mem::zeroed();
+        pg_sys::fmgr_info(func, &mut flinfo);
+        let mut esc: pg_sys::ErrorSaveContext = std::mem::zeroed();
+        esc.type_ = pg_sys::NodeTag::T_ErrorSaveContext;
+        let c = std::ffi::CString::new(text).ok()?;
+        let mut out = pg_sys::Datum::from(0);
+        pg_sys::InputFunctionCallSafe(&mut flinfo, c.as_ptr().cast_mut(), ioparam, -1, (&raw mut esc).cast(), &mut out).then_some(out)
+    }
+}
+
+impl OwnedRow {
+    /// Converts one row's index Datums (`values[i]`/`isnull[i]` for index column i+1).
+    pub(crate) unsafe fn from_datums(desc: &Descriptor, values: *const pg_sys::Datum, isnull: *const bool, types: &[pg_sys::Oid]) -> OwnedRow {
+        let mut row = OwnedRow { texts: vec![None; desc.field_count()], values: vec![Value::Null; desc.column_count()], impure: Vec::new(), new_paths: Vec::new() };
+        // SAFETY: one Datum and null flag per index key column, of the types given.
+        unsafe {
+            for (i, f) in desc.base.fields.iter().enumerate() {
+                let c = f.column as usize - 1;
+                if *isnull.add(c) {
+                    continue;
+                }
+                let d = *values.add(c);
+                row.texts[i] = Some(if types[c] == pg_sys::TEXTARRAYOID {
+                    TextOwned { many: true, items: text_array(d) }
+                } else {
+                    TextOwned { many: false, items: vec![text_of(d)] }
+                });
+            }
+            for (j, col) in desc.base.columns.iter().enumerate() {
+                let c = col.column as usize - 1;
+                if *isnull.add(c) {
+                    continue;
+                }
+                let d = *values.add(c);
+                row.values[j] = if col.multi {
+                    if col.kind == ColumnKind::Keyword {
+                        Value::Multi(Cow::Owned(text_array(d).into_iter().map(|s| Value::Keyword(Cow::Owned(s.into_bytes()))).collect()))
+                    } else {
+                        multi(d, &col.kind)
+                    }
+                } else {
+                    scalar(d, types[c], &col.kind)
+                };
+            }
+            for &jc in &desc.base.json_columns {
+                let c = jc as usize - 1;
+                if *isnull.add(c) {
+                    continue;
+                }
+                let d = *values.add(c);
+                // ponytail: paths found through pgrx's serde form (jsonb_out, then a parse); each
+                // path's text comes from Postgres's own #>>. Walk the JsonbContainer directly if
+                // jsonb-heavy builds are slow.
+                let Some(pgrx::JsonB(doc)) = pgrx::JsonB::from_polymorphic_datum(d, false, pg_sys::JSONBOID) else { continue };
+                let mut found = Vec::new();
+                json_paths(&doc, &mut Vec::new(), &mut found);
+                for (path, kind) in found {
+                    let Some(at) = desc.paths.iter().position(|p| p.column == jc && p.path == path) else {
+                        row.new_paths.push(PathDesc { column: jc, path, kind });
+                        continue;
+                    };
+                    let text = extract_text(d, &path);
+                    let field = desc.path_field(at) as usize;
+                    row.texts[field] = text.clone().map(|t| TextOwned { many: false, items: vec![t] });
+                    let Some(text) = text else { continue }; // JSON null: NULL everywhere
+                    if let Some(col) = desc.path_column(at, &ColumnKind::Keyword) {
+                        row.values[col as usize] = Value::Keyword(Cow::Owned(text.clone().into_bytes()));
+                    }
+                    let mut typed = |k: ColumnKind, v: Option<Value<'static>>| {
+                        if let Some(col) = desc.path_column(at, &k) {
+                            match v {
+                                Some(v) => row.values[col as usize] = v,
+                                None => row.impure.push(col),
+                            }
+                        }
+                    };
+                    let number = kind == JsonKind::Number;
+                    typed(ColumnKind::Int, number.then(|| parses_as(&text, pg_sys::INT8OID)).flatten().map(|d| Value::Int(d.value() as i64)));
+                    typed(ColumnKind::Float, number.then(|| parses_as(&text, pg_sys::FLOAT8OID)).flatten().map(|d| scalar(d, pg_sys::FLOAT8OID, &ColumnKind::Float)));
+                    typed(ColumnKind::Bool, (kind == JsonKind::Bool).then(|| Value::Bool(text == "true")));
+                }
+            }
+        }
+        row
+    }
+
+    /// Whether the index holds this row: always, when it covers any column; else unless every
+    /// text field is NULL.
+    pub(crate) fn is_indexed(&self, desc: &Descriptor) -> bool {
+        desc.base.indexes_every_row || self.texts.iter().any(Option::is_some)
+    }
+
+    /// Calls `f` with the row's texts as the engine borrows them.
+    pub(crate) fn with_texts<R>(&self, f: impl FnOnce(&[Option<TextValue>]) -> R) -> R {
+        let strs: Vec<Vec<&str>> = self.texts.iter().map(|t| t.as_ref().map_or(Vec::new(), |t| t.items.iter().map(String::as_str).collect())).collect();
+        let tv: Vec<Option<TextValue>> = self.texts.iter().zip(&strs).map(|(t, s)| t.as_ref().map(|t| if t.many { TextValue::Many(s) } else { TextValue::One(s.first().copied().unwrap_or("")) })).collect();
+        f(&tv)
+    }
+
+    pub(crate) fn add_to(&self, b: &mut Builder, id: u64) -> io::Result<()> {
+        for &c in &self.impure {
+            b.mark_impure(c);
+        }
+        self.with_texts(|t| b.add_row(id, t, &self.values))
+    }
+
+    // ---- bytes (pending entry format 2's body) ----
+
+    /// Sparse: the non-NULL texts as (field, value), the non-NULL values as (column, value),
+    /// then the impure columns.
+    pub(crate) fn encode(&self, o: &mut Vec<u8>) {
+        let texts: Vec<_> = self.texts.iter().enumerate().filter_map(|(i, t)| t.as_ref().map(|t| (i, t))).collect();
+        varint(o, texts.len() as u64);
+        for (i, t) in texts {
+            varint(o, i as u64);
+            o.push(t.many as u8);
+            varint(o, t.items.len() as u64);
+            for s in &t.items {
+                bytes(o, s.as_bytes());
+            }
+        }
+        let values: Vec<_> = self.values.iter().enumerate().filter(|(_, v)| **v != Value::Null).collect();
+        varint(o, values.len() as u64);
+        for (j, v) in values {
+            varint(o, j as u64);
+            value_out(o, v);
+        }
+        varint(o, self.impure.len() as u64);
+        for &c in &self.impure {
+            varint(o, c as u64);
+        }
+    }
+
+    /// The row `encode` wrote, for a descriptor with `desc`'s fields and columns (an entry written
+    /// under fewer paths reads NULL past them).
+    pub(crate) fn decode(desc: &Descriptor, mut b: &[u8]) -> Option<OwnedRow> {
+        let r = &mut b;
+        let mut row = OwnedRow { texts: vec![None; desc.field_count()], values: vec![Value::Null; desc.column_count()], impure: Vec::new(), new_paths: Vec::new() };
+        for _ in 0..read_varint(r)? {
+            let i = read_varint(r)? as usize;
+            let many = take(r, 1)?[0] != 0;
+            let n = read_varint(r)?;
+            let mut items = Vec::new();
+            for _ in 0..n {
+                items.push(String::from_utf8(read_bytes(r)?.to_vec()).ok()?);
+            }
+            *row.texts.get_mut(i)? = Some(TextOwned { many, items });
+        }
+        for _ in 0..read_varint(r)? {
+            let j = read_varint(r)? as usize;
+            *row.values.get_mut(j)? = value_in(r, 0)?;
+        }
+        for _ in 0..read_varint(r)? {
+            row.impure.push(u16::try_from(read_varint(r)?).ok()?);
+        }
+        r.is_empty().then_some(row)
+    }
+
+    /// Each non-NULL slot's encoded size: (true for a text field else a column, its number, bytes).
+    pub(crate) fn slot_sizes(&self) -> Vec<(bool, usize, usize)> {
+        let mut out = Vec::new();
+        for (i, t) in self.texts.iter().enumerate() {
+            if let Some(t) = t {
+                out.push((true, i, 2 + t.items.iter().map(|s| s.len() + 4).sum::<usize>()));
+            }
+        }
+        for (j, v) in self.values.iter().enumerate() {
+            if *v != Value::Null {
+                let mut o = Vec::new();
+                value_out(&mut o, v);
+                out.push((false, j, o.len()));
+            }
+        }
+        out
+    }
+}
+
+fn varint(o: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        o.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    o.push(v as u8);
+}
+
+fn read_varint(r: &mut &[u8]) -> Option<u64> {
+    let mut v = 0u64;
+    for shift in (0..64).step_by(7) {
+        let b = take(r, 1)?[0];
+        v |= ((b & 0x7f) as u64) << shift;
+        if b < 0x80 {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn take<'a>(r: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    let (h, rest) = r.split_at_checked(n)?;
+    *r = rest;
+    Some(h)
+}
+
+fn bytes(o: &mut Vec<u8>, b: &[u8]) {
+    varint(o, b.len() as u64);
+    o.extend_from_slice(b);
+}
+
+fn read_bytes<'a>(r: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let n = read_varint(r)? as usize;
+    take(r, n)
+}
+
+fn value_out(o: &mut Vec<u8>, v: &Value) {
+    match v {
+        Value::Null => o.push(0),
+        Value::Int(i) => {
+            o.push(1);
+            o.extend_from_slice(&i.to_le_bytes())
+        }
+        Value::Float(f) => {
+            o.push(2);
+            o.extend_from_slice(&f.to_bits().to_le_bytes())
+        }
+        Value::Numeric(d) => match d {
+            Decimal::Finite { digits, scale } => {
+                o.push(3);
+                o.extend_from_slice(&digits.to_le_bytes());
+                o.extend_from_slice(&scale.to_le_bytes())
+            }
+            Decimal::NaN => o.push(4),
+            Decimal::PosInf => o.push(5),
+            Decimal::NegInf => o.push(6),
+        },
+        Value::Bool(b) => o.extend_from_slice(&[7, *b as u8]),
+        Value::Uuid(u) => {
+            o.push(8);
+            o.extend_from_slice(u)
+        }
+        Value::Date(d) => {
+            o.push(9);
+            o.extend_from_slice(&d.to_le_bytes())
+        }
+        Value::Time(t) => {
+            o.push(10);
+            o.extend_from_slice(&t.to_le_bytes())
+        }
+        Value::Keyword(k) => {
+            o.push(11);
+            bytes(o, k)
+        }
+        Value::Range(r) => {
+            let f = r.flags;
+            o.push(12);
+            o.push(f.empty as u8 | (f.lower_inc as u8) << 1 | (f.upper_inc as u8) << 2 | (f.lower_inf as u8) << 3 | (f.upper_inf as u8) << 4);
+            value_out(o, &r.lower);
+            value_out(o, &r.upper)
+        }
+        Value::Multi(vs) => {
+            o.push(13);
+            varint(o, vs.len() as u64);
+            for v in vs.iter() {
+                value_out(o, v);
+            }
+        }
+        _ => row_error("a value kind the encoding doesn't know".into()),
+    }
+}
+
+fn value_in(r: &mut &[u8], depth: u32) -> Option<Value<'static>> {
+    if depth > 4 {
+        return None;
+    }
+    let tag = take(r, 1)?[0];
+    Some(match tag {
+        0 => Value::Null,
+        1 => Value::Int(i64::from_le_bytes(take(r, 8)?.try_into().ok()?)),
+        2 => Value::Float(f64::from_bits(u64::from_le_bytes(take(r, 8)?.try_into().ok()?))),
+        3 => {
+            let digits = i128::from_le_bytes(take(r, 16)?.try_into().ok()?);
+            let scale = i16::from_le_bytes(take(r, 2)?.try_into().ok()?);
+            Value::Numeric(Decimal::Finite { digits, scale })
+        }
+        4 => Value::Numeric(Decimal::NaN),
+        5 => Value::Numeric(Decimal::PosInf),
+        6 => Value::Numeric(Decimal::NegInf),
+        7 => Value::Bool(take(r, 1)?[0] != 0),
+        8 => Value::Uuid(take(r, 16)?.try_into().ok()?),
+        9 => Value::Date(i32::from_le_bytes(take(r, 4)?.try_into().ok()?)),
+        10 => Value::Time(i64::from_le_bytes(take(r, 8)?.try_into().ok()?)),
+        11 => Value::Keyword(Cow::Owned(read_bytes(r)?.to_vec())),
+        12 => {
+            let f = take(r, 1)?[0];
+            let flags = RangeFlags { empty: f & 1 != 0, lower_inc: f & 2 != 0, upper_inc: f & 4 != 0, lower_inf: f & 8 != 0, upper_inf: f & 16 != 0 };
+            let (lower, upper) = (value_in(r, depth + 1)?, value_in(r, depth + 1)?);
+            Value::Range(Box::new(RangeValue { lower, upper, flags }))
+        }
+        13 => {
+            let n = read_varint(r)? as usize;
+            if n > r.len() {
+                return None;
+            }
+            Value::Multi(Cow::Owned((0..n).map(|_| value_in(r, depth + 1)).collect::<Option<Vec<_>>>()?))
+        }
+        _ => return None,
+    })
+}

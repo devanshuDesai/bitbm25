@@ -434,6 +434,11 @@ impl Descriptor {
         self.base.fields.len() + self.paths.len()
     }
 
+    /// The engine's columns: declared ones first, then each path's sub-columns.
+    pub(crate) fn column_count(&self) -> usize {
+        self.base.columns.len() + self.paths.iter().map(|p| Self::path_columns(p).len()).sum::<usize>()
+    }
+
     /// The engine column number of a path's sub-column of `kind`, if it has one.
     pub(crate) fn path_column(&self, path: usize, kind: &ColumnKind) -> Option<u16> {
         let mut at = self.base.columns.len();
