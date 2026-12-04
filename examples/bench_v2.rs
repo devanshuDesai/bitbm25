@@ -57,6 +57,7 @@ fn main() -> std::io::Result<()> {
             std::hint::black_box(s.top_k(10)?);
         }
         for mode in ["top10", "count"] {
+            let before = instructions();
             let mut ms: Vec<f64> = Vec::new();
             for s in searches.iter().cycle().take(searches.len() * passes) {
                 let t0 = Instant::now();
@@ -69,7 +70,11 @@ fn main() -> std::io::Result<()> {
             }
             let qps = ms.len() as f64 / ms.iter().sum::<f64>() * 1e3;
             ms.sort_by(f64::total_cmp);
-            println!("{name:<24} {mode:<6} {:>5} queries {qps:>10.1} qps  p99 {:>8.3} ms", ms.len(), ms[(ms.len().max(1) - 1) * 99 / 100]);
+            let per = match (before, instructions()) {
+                (Some(a), Some(b)) if !ms.is_empty() => format!("  {:>12.0} instr/query", (b - a) as f64 / ms.len() as f64),
+                _ => String::new(),
+            };
+            println!("{name:<24} {mode:<6} {:>5} queries {qps:>10.1} qps  p99 {:>8.3} ms{per}", ms.len(), ms[(ms.len().max(1) - 1) * 99 / 100]);
         }
         Ok(())
     };
@@ -189,4 +194,21 @@ fn main() -> std::io::Result<()> {
     tinql("tin/near5-chain-within30", &|q| w(q, 4).map(|w| format!("({} NEAR/5 {} NEAR/5 {} NEAR/5 {}) WITHIN 30", w[0], w[1], w[2], w[3])))?;
     tinql("tin/list5-near10-list3", &|q| w(q, 4).map(|w| format!("[{} {} {}] NEAR/10 [{} {}]", w[0], w[1], w[2], w[3], q[q.len() - 1])))?;
     Ok(())
+}
+
+/// Instructions this process has retired so far (macOS `proc_pid_rusage`, `ri_instructions`).
+#[cfg(target_os = "macos")]
+fn instructions() -> Option<u64> {
+    extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+    }
+    let mut info = [0u64; 64]; // rusage_info_v4 is 296 bytes; its ri_instructions is word 31
+    // SAFETY: the buffer is larger than rusage_info_v4 (flavor 4)
+    let ok = unsafe { proc_pid_rusage(std::process::id() as i32, 4, info.as_mut_ptr()) } == 0;
+    ok.then_some(info[31])
+}
+
+#[cfg(not(target_os = "macos"))]
+fn instructions() -> Option<u64> {
+    None
 }
