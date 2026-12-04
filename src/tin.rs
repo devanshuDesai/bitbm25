@@ -34,7 +34,7 @@ fn err(id: &'static str, msg: impl Into<String>, span: Range<usize>) -> io::Erro
 }
 
 fn syntax(msg: impl Into<String>, span: Range<usize>) -> io::Error {
-    err("tinql-syntax", msg, span)
+    err("tinql-syntax-error", msg, span)
 }
 
 fn unsupported(what: &str, span: Range<usize>) -> io::Error {
@@ -1361,10 +1361,10 @@ mod tests {
         }
         assert_eq!(tin("\"AND\""), t("AND"));
         assert_eq!(tin("a AND(b)"), And(vec![t("a"), t("b")]));
-        assert_eq!(refusal("a THEN /3 b").0, "tinql-syntax");
-        assert_eq!(refusal("a THEN/x b").0, "tinql-syntax");
-        assert_eq!(refusal("a NEAR b"), ("tinql-syntax", 2..6));
-        assert_eq!(refusal("a THEN b").0, "tinql-syntax");
+        assert_eq!(refusal("a THEN /3 b").0, "tinql-syntax-error");
+        assert_eq!(refusal("a THEN/x b").0, "tinql-syntax-error");
+        assert_eq!(refusal("a NEAR b"), ("tinql-syntax-error", 2..6));
+        assert_eq!(refusal("a THEN b").0, "tinql-syntax-error");
     }
 
     #[test]
@@ -1387,7 +1387,7 @@ mod tests {
         assert_eq!(tin(r#""a\"b c""#), Phrase(vec!["a\"b".into(), "c".into()]));
         assert_eq!(tin(r#""t1\x t2""#), Phrase(vec!["t1x".into(), "t2".into()]));
         assert_eq!(tin(r#""a\_b \[c\] \\""#), Phrase(vec!["a_b".into(), "[c]".into(), "\\".into()]));
-        assert_eq!(refusal(r#""[a\"b] c""#).0, "tinql-syntax");
+        assert_eq!(refusal(r#""[a\"b] c""#).0, "tinql-syntax-error");
     }
 
     #[test]
@@ -1401,7 +1401,7 @@ mod tests {
         assert_eq!(tin(r"MATCHES a\ b"), re("a b", 8..12));
         assert_eq!(tin("MATCHES T1"), re("T1", 8..10)); // not folded
         assert_eq!(refusal("MATCHES (").0, "tinql-bad-regex");
-        assert_eq!(refusal("MATCHES").0, "tinql-syntax");
+        assert_eq!(refusal("MATCHES").0, "tinql-syntax-error");
     }
 
     #[test]
@@ -1411,32 +1411,32 @@ mod tests {
         assert_eq!(tin("t~0:2"), fz(2, 0, 0..5));
         assert_eq!(tin("\"a b\"~2"), sp(g(0, 2, o(vec![sl("a"), sl("b")]))));
         for bad in ["t~", "\"a b\" ~2", "a IN FIRST 10 %", "t~x"] {
-            assert_eq!(refusal(bad).0, "tinql-syntax", "{bad}");
+            assert_eq!(refusal(bad).0, "tinql-syntax-error", "{bad}");
         }
         assert_eq!(refusal("t~4294967296"), ("tinql-number-out-of-range", 2..12));
         assert_eq!(refusal("a NEAR/4294967296 b").0, "tinql-number-out-of-range");
         for bad in ["apple^2", "\"x\"^1.5", "\"big bad\"~2^1.5", "(a)^3", "a^1e5", "AT LEAST 2 OF [a b]"] {
             assert_eq!(refusal(bad).0, "tinql-unsupported-construct", "{bad}");
         }
-        assert_eq!(refusal("apple^").0, "tinql-syntax");
+        assert_eq!(refusal("apple^").0, "tinql-syntax-error");
     }
 
     #[test]
     fn error_spans() {
-        assert_eq!(refusal("NOT t1"), ("tinql-syntax", 0..3));
-        assert_eq!(refusal("t1 :tag"), ("tinql-syntax", 3..7));
+        assert_eq!(refusal("NOT t1"), ("tinql-syntax-error", 0..3));
+        assert_eq!(refusal("t1 :tag"), ("tinql-syntax-error", 3..7));
         assert_eq!(tin("t1 AND :tag"), And(vec![t("t1"), t(":tag")]));
         assert_eq!(refusal("\"\""), ("tinql-empty", 0..2));
         assert_eq!(refusal("\"[]\"").0, "tinql-empty");
-        assert_eq!(refusal("a ENCLOSES b ENCLOSES c").0, "tinql-syntax");
+        assert_eq!(refusal("a ENCLOSES b ENCLOSES c").0, "tinql-syntax-error");
         assert_eq!(refusal("é NEAR/3 ban* TO cat"), ("tinql-wildcard-in-range", 10..14));
         assert_eq!(refusal("t1 NEAR/3 *"), ("tinql-match-all-in-span", 10..11));
         assert_eq!(refusal("\"[*] a\"").0, "tinql-match-all-in-span");
         assert_eq!(refusal("abcdefghijklmnopq*"), ("tinql-literal-split", 0..18));
         assert_eq!(refusal_with(&Analyzer::default(), "wi-fi TO z"), ("tinql-bad-range-bound", 0..5));
-        assert_eq!(refusal("é a)").0, "tinql-syntax");
-        assert_eq!(refusal("(a").0, "tinql-syntax");
-        assert_eq!(refusal("a AND").0, "tinql-syntax");
+        assert_eq!(refusal("é a)").0, "tinql-syntax-error");
+        assert_eq!(refusal("(a").0, "tinql-syntax-error");
+        assert_eq!(refusal("a AND").0, "tinql-syntax-error");
     }
 
     #[test]

@@ -1286,10 +1286,9 @@ mod errors {
             _ => panic!("no diagnostic for {text:?}"),
         };
         let ws = Analyzer::whitespace();
-        // piece 1+2 names the syntax id `tinql-syntax`, as its spec's error table does
-        assert_eq!(refusal(&ws, "NOT a"), ("tinql-syntax", Some(0..3)));
-        assert_eq!(refusal(&ws, "a )"), ("tinql-syntax", Some(2..3)));
-        assert_eq!(refusal(&ws, "(a"), ("tinql-syntax", Some(2..2)));
+                assert_eq!(refusal(&ws, "NOT a"), ("tinql-syntax-error", Some(0..3)));
+        assert_eq!(refusal(&ws, "a )"), ("tinql-syntax-error", Some(2..3)));
+        assert_eq!(refusal(&ws, "(a"), ("tinql-syntax-error", Some(2..2)));
         assert_eq!(refusal(&Analyzer::default(), "a wi^2"), ("tinql-unsupported-construct", Some(4..6)));
         let seg = { let mut b = Builder::new(BuildOptions::default()).unwrap(); b.add(1, "a").unwrap(); b.finish().unwrap() };
         let e = Search::new(vec![Part::new(seg.clone(), None)], Query::Term("a".into())).unwrap().aggregate(&[Agg::Count(None)], &[0, 1], &mut AllVisible).unwrap_err();

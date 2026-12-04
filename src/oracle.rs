@@ -321,7 +321,7 @@ fn expand_span(s: &Span, vocab: &[String]) -> Span {
         Span::Ordered(ks) => Span::Ordered(each(ks)),
         Span::Unordered(ks) => {
             let mut kids = each(ks);
-            crate::span::keep_groups(ks, &mut kids);
+            crate::span::keep_groups(ks, &mut kids).expect("a checked span keeps its groups");
             Span::Unordered(kids)
         }
         Span::Gaps { lo, hi, inner } => Span::Gaps { lo: *lo, hi: *hi, inner: b(inner) },

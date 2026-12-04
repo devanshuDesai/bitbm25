@@ -1,4 +1,4 @@
-# tinql-syntax
+# tinql-syntax-error
 
 ## Message
 
@@ -25,5 +25,5 @@ Write the construct in its correct form: `a THEN/3 b`, `a NEAR/5 b`, `word~2` or
 ```
 ERROR:  expected a term, found NOT
 LINE 1: ... WHERE body ==> 'NOT apple'
-HINT:  Write the construct in its correct form; see the TINQL reference.  See bitbm25 error tinql-syntax.
+HINT:  Write the construct in its correct form; see the TINQL reference.  See bitbm25 error tinql-syntax-error.
 ```

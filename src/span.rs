@@ -163,20 +163,47 @@ pub(crate) fn shape(s: &Span) -> String {
 
 /// After expansion: keeps children of an `Unordered` that were not structurally equal before
 /// (`before`) apart, though their expansions (`after`) may now be (`ab*` and `abc*` both become
-/// `abc`), by wrapping each such group in single-child `Or`s, which match alike. Children equal
-/// before stay equal (expansion is deterministic), so the index, the matcher and the oracle group
-/// alike.
-pub(crate) fn keep_groups(before: &[Span], after: &mut [Span]) {
+/// `abc`), by wrapping groups in single-child `Or`s, which match alike. Children equal before stay
+/// equal (expansion is deterministic), so the index, the matcher and the oracle group alike.
+///
+/// One pass: each child's shape is its core (its leading single-child `Or`s taken off) and how many
+/// of those it had; within one core, each group before gets its own count (the smallest free one
+/// at or above its own), so no two groups meet. The result is verified, and an error returned if
+/// the grouping still differs (it can't: a failure here is a bug, refused rather than answered).
+pub(crate) fn keep_groups(before: &[Span], after: &mut [Span]) -> io::Result<()> {
     let gb = groups(before);
-    // Until the groups after are the groups before: the first child that joined an earlier group
-    // it wasn't in has its whole group wrapped once more (a wrap can meet yet another group's
-    // shape, so this repeats; each round wraps one group, at most children² rounds in all).
-    for _ in 0..after.len() * after.len() + 1 {
-        let ga = groups(after);
-        let Some(i) = (0..after.len()).find(|&i| ga[i] < gb[i]) else { return };
-        for j in (0..after.len()).filter(|&j| gb[j] == gb[i]) {
-            after[j] = Span::Or(vec![std::mem::replace(&mut after[j], Span::Empty)]);
+    // (core shape, single-child Ors around it) per child
+    let core = |s: &Span| {
+        let (mut s, mut depth) = (s, 0usize);
+        while let Span::Or(ks) = s {
+            match ks.as_slice() {
+                [k] => (s, depth) = (k, depth + 1),
+                _ => break,
+            }
         }
+        (shape(s), depth)
+    };
+    let cores: Vec<(String, usize)> = after.iter().map(core).collect();
+    // per core, the depths taken; per group before, the depth it gets
+    let mut taken: std::collections::HashMap<&str, std::collections::HashSet<usize>> = std::collections::HashMap::new();
+    let mut depth = vec![0usize; after.len()];
+    for i in (0..after.len()).filter(|&i| gb[i] == i) {
+        let used = taken.entry(cores[i].0.as_str()).or_default();
+        let mut d = cores[i].1;
+        while used.contains(&d) {
+            d += 1;
+        }
+        used.insert(d);
+        depth[i] = d;
+    }
+    for i in 0..after.len() {
+        for _ in cores[i].1..depth[gb[i]] {
+            after[i] = Span::Or(vec![std::mem::replace(&mut after[i], Span::Empty)]);
+        }
+    }
+    match groups(after) == gb {
+        true => Ok(()),
+        false => Err(crate::refuse("internal-span-groups", "an unordered span's groups changed in expansion")),
     }
 }
 
@@ -262,6 +289,14 @@ impl Span {
             Span::Or(ks) | Span::Ordered(ks) | Span::Unordered(ks) => spans.extend(ks),
             Span::Gaps { inner, .. } | Span::MaxWidth(_, inner) | Span::Window(_, inner) => spans.push(*inner),
             Span::Containing(a, b) | Span::ContainedBy(a, b) | Span::NotContaining(a, b) | Span::NotContainedBy(a, b) | Span::Overlapping(a, b) | Span::NonOverlapping(a, b) | Span::Before(a, b) | Span::After(a, b) => spans.extend([*a, *b]),
+        }
+    }
+
+    /// How many nodes this span holds, itself and its slots' `AllAt` members included.
+    pub(crate) fn nodes(&self) -> usize {
+        match self {
+            Span::AllAt(qs) => 1 + qs.len(),
+            s => 1 + s.kids().into_iter().map(Span::nodes).sum::<usize>(),
         }
     }
 
@@ -835,12 +870,46 @@ mod tests {
         let abc = || Slot(Query::Or(vec![Query::Term("abc".into())]));
         let before = vec![pre("a"), pre("ab"), Or(vec![pre("a")])];
         let mut after = vec![abc(), abc(), Or(vec![abc()])];
-        keep_groups(&before, &mut after);
+        keep_groups(&before, &mut after).unwrap();
         assert_eq!(groups(&after), [0, 1, 2]);
         let before = vec![pre("a"), pre("a"), pre("ab")];
         let mut after = vec![abc(), abc(), abc()];
-        keep_groups(&before, &mut after);
+        keep_groups(&before, &mut after).unwrap();
         assert_eq!(groups(&after), [0, 0, 2]);
+    }
+
+    /// Children that collide after expansion, at random: the regrouped span (the index's) has the
+    /// intervals the span as written has (the matcher's), by `brute`.
+    #[test]
+    fn regrouped_equals_written() {
+        let pre = |p: &str| Slot(Query::Prefix(p.into()));
+        let menu = [pre("a"), pre("ab"), Or(vec![pre("a")]), Or(vec![pre("ab")]), Or(vec![Or(vec![pre("a")])])];
+        let abc = || Slot(Query::Or(vec![Query::Term("abc".into())]));
+        let expand = |s: &Span| -> Span {
+            let mut s = s.clone();
+            fn walk(s: &mut Span, to: &dyn Fn() -> Span) {
+                match s {
+                    Slot(_) => *s = to(),
+                    Or(ks) => ks.iter_mut().for_each(|k| walk(k, to)),
+                    _ => unreachable!(),
+                }
+            }
+            walk(&mut s, &abc);
+            s
+        };
+        let mut r = Rng(0xC0FFEE);
+        for _ in 0..2_000 {
+            let before: Vec<Span> = (0..1 + r.next(5)).map(|_| menu[r.next(5) as usize].clone()).collect();
+            let mut after: Vec<Span> = before.iter().map(expand).collect();
+            keep_groups(&before, &mut after).unwrap();
+            let written = Unordered(before.clone()).compile(&mut |_| 0).unwrap();
+            let regrouped = Unordered(after).compile(&mut |_| 0).unwrap();
+            let positions: Vec<u32> = (0..8).filter(|_| r.next(2) == 0).collect();
+            let pos = |_: usize| positions.as_slice();
+            let mut got = Vec::new();
+            regrouped.intervals(&mut Scratch::default(), &pos, positions.len() as u32, 8, &mut got);
+            assert_eq!(got, brute(&written, &pos, positions.len() as u32, 8), "{before:?} {positions:?}");
+        }
     }
 
     #[test]

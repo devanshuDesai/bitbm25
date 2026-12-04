@@ -462,13 +462,30 @@ mod review {
 
     #[test]
     fn wide_unordered_is_linear() {
+        // past the cap on span nodes: refused at once
         let words: Vec<String> = (0..130_000).map(|i| format!("w{i}")).collect();
         let t0 = Instant::now();
-        let q = tin(&format!("({}) NEAR/1 x", words.join(" "))).unwrap();
+        assert_eq!(id(&tin(&format!("({}) NEAR/1 x", words.join(" "))).err().expect("refused")), "query-too-many-terms");
+        // under it: grouping, compiling and matching a row holding every word stay linear
+        let q = tin(&format!("({}) NEAR/1 x", words[..10_000].join(" "))).unwrap();
         let m = q.matcher().unwrap();
+        let row = format!("{} x", words[..10_000].join(" "));
         for _ in 0..3 {
-            assert!(!m.matches(&Analyzer::whitespace(), "w1 x"));
+            assert!(m.matches(&Analyzer::whitespace(), &row));
         }
+        assert!(t0.elapsed().as_secs_f64() < 10.0, "{:?}", t0.elapsed());
+    }
+
+    /// Many different patterns (up to the 64 a query may hold) that all expand alike: regrouping
+    /// is one pass, and the index agrees with the matcher.
+    #[test]
+    fn colliding_children_regroup_in_one_pass() {
+        let (s, all, parts) = rows(&["abc", "abc abc", "x"]);
+        let pre = |p: String| bitbm25::Span::Slot(Query::Unscored { inner: Box::new(Query::Prefix(p)), src: None });
+        let kids: Vec<bitbm25::Span> = (0..63).map(|i| if i % 2 == 0 { pre("a".into()) } else { bitbm25::Span::Or(vec![pre("ab".into())]) }).chain([pre("abc".into())]).collect();
+        let q = Query::Span(Box::new(bitbm25::Span::Unordered(kids)));
+        let t0 = Instant::now();
+        agree(&parts, &s, &all, &Pred::Leaf { field: 0, query: q, weight: Weighting::Bm25 });
         assert!(t0.elapsed().as_secs_f64() < 10.0, "{:?}", t0.elapsed());
     }
 

@@ -34,7 +34,7 @@ from position lists. `Matcher` evaluates the same program over a row's own posit
   (compile-only arms).
 - Corrupt or crafted query text gives an error with a stable-id `Diagnostic`, never a panic,
   unbounded recursion or unbounded allocation. Depth limit stays `MAX_DEPTH = 64` (parser 60).
-- Error ids (spec "Errors"): `tinql-syntax`, `tinql-empty`, `tinql-number-out-of-range`,
+- Error ids (spec "Errors"): `tinql-syntax-error`, `tinql-empty`, `tinql-number-out-of-range`,
   `tinql-wildcard-in-range`, `tinql-bad-range-bound`, `tinql-bad-regex`, `tinql-literal-split`,
   `tinql-match-all-in-span`, `tinql-unsupported-construct`, plus 0a's `query-too-many-patterns`,
   `query-too-many-terms`, `query-too-deep`, `phrase-needs-positions`. All `InvalidInput` except
@@ -49,9 +49,9 @@ from position lists. `Matcher` evaluates the same program over a row's own posit
 
 ## Rulings (decisions the spec leaves to the builder, or minor deviations)
 
-1. `id` rename: 0a's syntax id is `tinql-syntax-error`; the spec names `tinql-syntax`. This piece
-   uses `tinql-syntax` everywhere (0b's table maps unknown query ids to `query-syntax` today; the
-   new ids go to 0b as a follow-up, since `pg/src/diag.rs` is 0b's).
+1. One id per error (parent's ruling, replacing this plan's first ruling): the syntax error keeps
+   0a's id `tinql-syntax-error` (0b maps it to 42601 with a caret), not the spec's `tinql-syntax`.
+   The other new ids go to 0b's `ENGINE_IDS` as a follow-up, since `pg/src/diag.rs` is 0b's.
 2. `*` inside a relation's left operand is `Span::Whole` (an explicit variant) rather than a
    `Slot`: it has no terms.
 3. `Edits` uses `u32` cells for every distance (one implementation, banded rows clipped to the
@@ -98,7 +98,7 @@ from position lists. `Matcher` evaluates the same program over a row's own posit
 17. The crate's one-leaf entry points (`top_k`, `top_k_exhaustive`, `count`, `for_each_match` over
     raw segments, test and lab only) refuse spans, unscored patterns and `*` with
     `not-supported-yet`; `Collection::top_k_exhaustive` runs through `Search` (Claude review #4).
-15. `ALL` is reserved (the spec's keyword list), so `ALL [a]` is `tinql-syntax` (0a read it as a
+15. `ALL` is reserved (the spec's keyword list), so `ALL [a]` is `tinql-syntax-error` (0a read it as a
     term); a word with no term is match-nothing even beside others (`!! a` matches nothing).
 
 ## Review Focus
@@ -362,24 +362,24 @@ from position lists. `Matcher` evaluates the same program over a row's own posit
     `(a ENCLOSES b) OR c`; `[a OR b AND c]` = one item `a OR (b AND c)`).
   - `keywords_and_terms` — `ANDROID`, `THENSOME`, `INSIDE`, `OVERLAPS`, `CONTAINING`, lower-case
     keywords, `FIRST`/`WORDS`/`BY`/`OF` outside their constructs are words; `"AND"` is a phrase
-    word; `AND(` splits; `THEN /3` and `THEN/x` are `tinql-syntax`.
+    word; `AND(` splits; `THEN /3` and `THEN/x` are `tinql-syntax-error`.
   - `lists_and_commas` — `[a,b]` = `[a b]`; `[47,000 48,000]` two words; `[t1 , t2]` and `[a,,b]`
     drop the empty item; `1,000` outside a list is one word; `[]` is `tinql-empty`.
   - `escapes` — `\*`, `\?` literal in words (`wild` empty); `foo\bar` keeps its backslash; in
     phrases `\" \\ \_ \[ \]` and `\x`; `"t1\x t2"`; an escaped `\"` in a phrase slot is
-    `tinql-syntax`.
+    `tinql-syntax-error`.
   - `matches_lexing` — `MATCHES colou?r`, `MATCHES (a|b)c` keeps its group, `(MATCHES ab)` ends at
     `)`, `[MATCHES a] ` ends at `]`, `MATCHES [a]]` keeps the class, `MATCHES a\ b` is `a b`.
   - `numbers_and_suffixes` — `t~2`, `t~0:2`, `t~3:1`, `"a b"~2`; `t~` , `"a b" ~2`, `10 %` are
-    `tinql-syntax`; `t~4294967296` is `tinql-number-out-of-range`; `apple^2`, `"x"^1.5`,
+    `tinql-syntax-error`; `t~4294967296` is `tinql-number-out-of-range`; `apple^2`, `"x"^1.5`,
     `"big bad"~2^1.5`, `AT LEAST 2 OF [a b]` are `tinql-unsupported-construct`.
   - `error_spans` — for each id above, the `Diagnostic::Refused` span is the offending bytes
     (multi-byte text before it included); `NOT t1`, `t1 NEAR t2`, `t1 THEN t2`, `t1 :tag` are
-    `tinql-syntax`; `t1 AND :tag` parses; `""` and `"[]"` are `tinql-empty`; `a ENCLOSES b
-    ENCLOSES c` is `tinql-syntax`.
+    `tinql-syntax-error`; `t1 AND :tag` parses; `""` and `"[]"` are `tinql-empty`; `a ENCLOSES b
+    ENCLOSES c` is `tinql-syntax-error`.
   - `pathological_text_is_refused` — 10,000 `(`, 10,000 `[`, `"` + 10,000 `[` + `"`, 1 MB of
     `a NEAR/1 ` repeated, a MATCHES with 10,000 `(`: each returns an error (`query-too-deep` or
-    `tinql-syntax`), within 1 s, no overflow (run in a thread with a 256 KB stack).
+    `tinql-syntax-error`), within 1 s, no overflow (run in a thread with a 256 KB stack).
 - [ ] **Step 2: Run** `cargo test --lib tin::` — fails.
 - [ ] **Step 3: Implement** a hand-written lexer (tokens with byte spans; list context from a
   bracket stack; MATCHES reads its pattern raw; phrase text scanned with its escapes into `PPart`s,
@@ -444,7 +444,7 @@ from position lists. `Matcher` evaluates the same program over a row's own posit
   pieces; regexes compiled at parse time (`Query::pattern()`) so errors carry spans. `check()`
   runs last.
 - [ ] **Step 4: Run** `cargo test` — pass (old `tin` tests updated where the spec changes their
-  meaning: phrases, `INSIDE` now a term, `tinql-syntax` id).
+  meaning: phrases, `INSIDE` now a term, `tinql-syntax-error` id).
 - [ ] **Step 5: Commit** `tin: lower TINQL to queries and spans against the field's analyzers`.
 
 ### Task 7: Conformance — random TINQL against the oracle, scoring rules

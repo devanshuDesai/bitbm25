@@ -1506,7 +1506,7 @@ pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::R
             Span::Ordered(ks) => Span::Ordered(ks.iter().map(|k| span(segs, field, k, left, at)).collect::<io::Result<_>>()?),
             Span::Unordered(ks) => {
                 let mut kids: Vec<Span> = ks.iter().map(|k| span(segs, field, k, left, at)).collect::<io::Result<_>>()?;
-                crate::span::keep_groups(ks, &mut kids);
+                crate::span::keep_groups(ks, &mut kids)?;
                 Span::Unordered(kids)
             }
             Span::Gaps { lo, hi, inner } => Span::Gaps { lo: *lo, hi: *hi, inner: b(inner, left)? },

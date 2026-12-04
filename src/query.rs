@@ -27,6 +27,10 @@ const MAX_WILDCARD: usize = 256;
 /// and a regex can take tens of milliseconds to compile. `check` counts them before building any.
 pub(crate) const MAX_PATTERNS: usize = 64;
 
+/// Most span nodes a query may hold in all: each is evaluated per candidate row, and an
+/// `Unordered`'s children are grouped by shape when it compiles and expands.
+const MAX_SPAN_NODES: usize = 1 << 14;
+
 /// Longest fuzzy literal, in characters. Testing a term of m characters costs at most the
 /// literal's length (plus one) times m whatever the distance (rows are banded, and a distance at
 /// least both lengths matches outright), so this bounds a fuzzy term's work per term as
@@ -308,10 +312,24 @@ impl Query {
         if self.deeper_than(MAX_DEPTH) {
             return Err(crate::refuse("query-too-deep", format!("query nested deeper than {MAX_DEPTH}")));
         }
-        match self.pattern_count() {
-            n if n > MAX_PATTERNS => Err(crate::refuse("query-too-many-patterns", format!("a query may hold {MAX_PATTERNS} patterns, not {n}"))),
+        if let n @ 1.. = self.pattern_count().saturating_sub(MAX_PATTERNS) {
+            return Err(crate::refuse("query-too-many-patterns", format!("a query may hold {MAX_PATTERNS} patterns, not {}", n + MAX_PATTERNS)));
+        }
+        match self.span_nodes() {
+            n if n > MAX_SPAN_NODES => Err(crate::refuse("query-too-many-terms", format!("a query's spans may hold {MAX_SPAN_NODES} parts in all, not {n}"))),
             _ => Ok(()),
         }
+    }
+
+    /// How many span nodes (slots included) the query's spans hold in all.
+    fn span_nodes(&self) -> usize {
+        let mut n = 0;
+        self.each_span(&mut |s| {
+            n += s.nodes();
+            Ok(())
+        })
+        .expect("counting fails nothing");
+        n
     }
 
     /// How many pattern nodes (prefix, wildcard, fuzzy, regex, range) the query holds, spans'
