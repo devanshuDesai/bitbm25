@@ -98,11 +98,12 @@ mod tests {
         plan("SELECT * FROM t, q WHERE t.body ==> q.txt");
     }
 
-    #[pg_test(error = "bitbm25.score with two bitbm25 scans in one query is not supported yet")]
+    /// Two scored scans in one query plan, each with its own binding (Task 7).
+    #[pg_test]
     fn score_two_scans() {
         setup();
         Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body); CREATE TABLE u AS SELECT * FROM t; CREATE INDEX u_idx ON u USING bitbm25 (body)").unwrap();
-        plan("SELECT bitbm25.score(t.ctid) FROM t, u WHERE t.body ==> 'apple' AND u.body ==> 'apple' AND t.id = u.id");
+        plan("SELECT bitbm25.score(t.ctid), bitbm25.score(u.ctid) FROM t, u WHERE t.body ==> 'apple' AND u.body ==> 'apple' AND t.id = u.id");
     }
 
     #[pg_test(error = "run REINDEX after changing k1, b or analysis options")]

@@ -91,16 +91,27 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
         if eflags & pg_sys::EXEC_FLAG_EXPLAIN_ONLY as i32 != 0 {
             return; // EXPLAIN without ANALYZE: nothing to open
         }
+        // Until the tree executor (foundation Task 11): one implied leaf on the index's one text
+        // field, ordered by score or not, as before the tree; anything else is refused here
+        // (never answered wrongly)
+        if private.mode == crate::scan::plan::Mode::Matcher {
+            unsupported_until("the matcher scan", 13);
+        }
+        let t = &private.tree;
+        if t.leaves.len() != 1 || t.implied != [0] || private.keys.iter().any(|k| *k != bitbm25::SortKey::Score) {
+            unsupported_until("this combination of ==>, OR, NOT, filters and sort keys", 11);
+        }
+        let leaf = &t.leaves[0];
         let exprs = pgrx::PgList::<pg_sys::Expr>::from_pg((*cs).custom_exprs);
-        let key = pg_sys::ExecInitExpr(exprs.get_ptr(0).expect("the indexed expression"), &mut (*node).ss.ps);
-        let query_expr = exprs.get_ptr(1).expect("the query text");
+        let key = pg_sys::ExecInitExpr(exprs.get_ptr(leaf.key as usize).expect("the indexed expression"), &mut (*node).ss.ps);
+        let query_expr = exprs.get_ptr(leaf.query as usize).expect("the query text");
         let query = pg_sys::ExecInitExpr(query_expr, &mut (*node).ss.ps);
         let cursor = cursor_position(estate, pg_sys::exprLocation(query_expr.cast()));
         let index = pg_sys::index_open(private.index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
         crate::am::check_shape(index);
         let heap = (*node).ss.ss_currentRelation;
         let fetch = (*(*heap).rd_tableam).index_fetch_begin.expect("heap AM fetches")(heap);
-        let score_used = private.score_used;
+        let score_used = private.score_used();
         let plan = (*node).ss.ps.plan;
         let inner = Box::into_raw(Box::new(Inner { private, plan, index, heap, key, query, cursor, matcher: None, fetch, mode: None, last: None, above: score_used.then(HashMap::new) }));
         (*s).inner = inner;
@@ -142,11 +153,11 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         let search = Search::new(view.all_parts(), q)
             .unwrap_or_else(|e| raise_engine(e, at()))
             .interrupt(crate::diag::engine_interrupt);
-        inner.mode = Some(if inner.private.ordered {
+        inner.mode = Some(if inner.private.ordered() {
             Mode::Ordered(search.cursor())
         } else {
             let mut hits = Vec::new();
-            if inner.private.score_used {
+            if inner.private.score_used() {
                 for h in search.cursor() {
                     hits.push(h.unwrap_or_else(|e| raise_engine(e, EngineAt::Other)));
                 }
@@ -188,7 +199,7 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             let (mut call_again, mut all_dead) = (false, false);
             if fetch_tuple(inner.fetch, &mut tid, snapshot, slot, &mut call_again, &mut all_dead) {
                 let returned = pack((*slot).tts_tid);
-                let score = inner.private.score_used.then_some(score);
+                let score = inner.private.score_used().then_some(score);
                 inner.last = Some((returned, score)); // the quals see it; `exec` keeps it once they pass
                 return slot;
             }
@@ -319,6 +330,11 @@ pub(crate) fn score(tid: pg_sys::ItemPointerData) -> Option<f32> {
     let Some(inner) = inner else {
         crate::diag::Diag::new("score-without-search", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "bitbm25.score requires a bitbm25 index scan in the same query").hint("Call bitbm25.score(t.ctid) in a query whose WHERE clause has a ==> on table t.").raise()
     };
+    score_of(inner, tid)
+}
+
+/// The score `inner` returned for the row with this TID.
+fn score_of(inner: &Inner, tid: pg_sys::ItemPointerData) -> Option<f32> {
     let id = pack(tid);
     if let Some((last, s)) = inner.last {
         if last == id {
@@ -337,4 +353,40 @@ pub(crate) fn score(tid: pg_sys::ItemPointerData) -> Option<f32> {
         }
     }
     crate::diag::Diag::new("score-without-search", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "bitbm25.score requires a bitbm25 index scan in the same query").hint("Call bitbm25.score(t.ctid) in a query whose WHERE clause has a ==> on table t.").raise()
+}
+
+fn unsupported_until(what: &str, task: u32) -> ! {
+    crate::diag::Diag::new("query-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("{what} is not supported yet"))
+        .detail(format!("It is planned, and executes from foundation task {task} on."))
+        .hint("Rewrite the statement with one ==> and plain filters for now.")
+        .raise()
+}
+
+/// `bitbm25.score_bound(tid, k)`: the score of the row with this TID in the scan the planner
+/// bound key `k` to, in the nearest query running.
+pub(crate) fn score_bound(tid: pg_sys::ItemPointerData, k: i64) -> Option<f32> {
+    // SAFETY: entries live from Begin to End of their scan; contexts are walked read-only.
+    let inner = unsafe {
+        let mut cx = pg_sys::CurrentMemoryContext;
+        let mut found = None;
+        while !cx.is_null() && found.is_none() {
+            found = (*&raw const SCORED).iter().rev().find(|(i, q)| *q == cx && (**i).private.scores.contains(&k)).map(|(i, _)| &**i);
+            cx = (*cx).parent;
+        }
+        found
+    };
+    let Some(inner) = inner else {
+        crate::diag::Diag::new("score-unbound", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "bitbm25.score can't find the scan it belongs to")
+            .hint("Call bitbm25.score(t.ctid) in the select list or ORDER BY of the query whose WHERE clause has the ==> on t.")
+            .raise()
+    };
+    score_of(inner, tid)
+}
+
+/// `bitbm25.leaf(s, i)`: the current row's value of leaf `i` of the scan with key `s`. The tree
+/// executor (foundation Task 11) stores them; until then no plan calls it.
+pub(crate) fn leaf(_s: i64, _i: i32) -> Option<bool> {
+    crate::diag::Diag::new("score-unbound", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "bitbm25.leaf can't find the scan it belongs to")
+        .hint("bitbm25.leaf is written by the planner into a bitbm25 scan's quals; it isn't called directly.")
+        .raise()
 }

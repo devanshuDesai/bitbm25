@@ -5,6 +5,8 @@ pub(crate) mod exec;
 pub(crate) mod plan;
 pub(crate) mod pred;
 
+use std::ffi::CStr;
+
 use pgrx::prelude::*;
 
 /// The two `==>` operators (`text ==> text`, `text[] ==> text`).
@@ -58,4 +60,35 @@ pub(crate) fn score_function() -> Option<pg_sys::Oid> {
         pg_sys::LookupFuncName(names.as_ptr(), 1, &mut tid, true)
     };
     (oid != pg_sys::InvalidOid).then_some(oid)
+}
+
+/// A function in schema bitbm25 with these argument types, if the role may use the schema.
+fn bitbm25_function(name: &CStr, args: &[pg_sys::Oid], need_usage: bool) -> Option<pg_sys::Oid> {
+    // SAFETY: catalog lookups that return InvalidOid for what isn't there.
+    let oid = unsafe {
+        let nsp = pg_sys::get_namespace_oid(c"bitbm25".as_ptr(), true);
+        if nsp == pg_sys::InvalidOid
+            || need_usage && pg_sys::object_aclcheck(pg_sys::NamespaceRelationId, nsp, pg_sys::GetUserId(), pg_sys::ACL_USAGE as pg_sys::AclMode) != pg_sys::AclResult::ACLCHECK_OK
+        {
+            return None;
+        }
+        let mut names = pgrx::PgList::<pg_sys::Node>::new();
+        names.push(pg_sys::makeString(c"bitbm25".as_ptr() as *mut _).cast());
+        names.push(pg_sys::makeString(name.as_ptr() as *mut _).cast());
+        let mut types = args.to_vec();
+        pg_sys::LookupFuncName(names.as_ptr(), types.len() as i32, types.as_mut_ptr(), true)
+    };
+    (oid != pg_sys::InvalidOid).then_some(oid)
+}
+
+/// `bitbm25.score_bound(tid, bigint)`: a score call bound to one scan.
+pub(crate) fn score_bound_function() -> Option<pg_sys::Oid> {
+    bitbm25_function(c"score_bound", &[pg_sys::TIDOID, pg_sys::INT8OID], true)
+}
+
+/// `bitbm25.leaf(bigint, int)`: a `==>`'s per-row value from its scan. The planner writes it into
+/// the scan's quals whatever the role (a plan's function calls need EXECUTE, not schema USAGE), so
+/// it's looked up by its schema's oid, not through the search path or a USAGE check.
+pub(crate) fn leaf_function() -> Option<pg_sys::Oid> {
+    bitbm25_function(c"leaf", &[pg_sys::INT8OID, pg_sys::INT4OID], false)
 }

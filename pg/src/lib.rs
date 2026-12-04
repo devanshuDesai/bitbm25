@@ -37,6 +37,8 @@ mod pending2_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod plan_tests;
 #[cfg(any(test, feature = "pg_test"))]
+mod plan7_tests;
+#[cfg(any(test, feature = "pg_test"))]
 mod tree_tests;
 mod page;
 #[cfg(any(test, feature = "pg_test"))]
@@ -64,7 +66,7 @@ pub extern "C-unwind" fn _PG_init() {
     options::register();
     scan::plan::register();
     scan::count::register();
-    scan::plan::install_planner_hook();
+    scan::plan::register_gucs();
     // SAFETY: _PG_init runs once per backend, before any planning that could call the hooks.
     unsafe {
         PREV_SET_REL_PATHLIST = pg_sys::set_rel_pathlist_hook;

@@ -373,23 +373,7 @@ impl OwnedRow {
         r.is_empty().then_some(row)
     }
 
-    /// Each non-NULL slot's encoded size: (true for a text field else a column, its number, bytes).
-    pub(crate) fn slot_sizes(&self) -> Vec<(bool, usize, usize)> {
-        let mut out = Vec::new();
-        for (i, t) in self.texts.iter().enumerate() {
-            if let Some(t) = t {
-                out.push((true, i, 2 + t.items.iter().map(|s| s.len() + 4).sum::<usize>()));
-            }
-        }
-        for (j, v) in self.values.iter().enumerate() {
-            if *v != Value::Null {
-                let mut o = Vec::new();
-                value_out(&mut o, v);
-                out.push((false, j, o.len()));
-            }
-        }
-        out
-    }
+
 }
 
 fn varint(o: &mut Vec<u8>, mut v: u64) {
