@@ -5,15 +5,42 @@
 //!
 //! Each line's words go round-robin to two fields (the order field gets the first and third and
 //! ...); the sparse index keeps field 1 on every tenth row only; every row has an Int column
-//! `i % 1000`. Prints qps and p99 per workload, one timed pass after an untimed one.
+//! `i % 1000`. Prints qps and p99 per workload, one timed pass after an untimed one, and each
+//! workload's instructions (`instructions<TAB>name/mode<TAB>n`, macOS).
+//!
+//! Covering (piece 7): a second index with eight covered columns (int, bigint, timestamptz,
+//! float8, numeric(12,2), keyword, keyword[], tstzrange) runs filtered and column-ordered top-k,
+//! aggregates (GROUP BY keyword, two keys, date_bin, count(DISTINCT), percentile_cont, moments),
+//! facets beside a top 10, and array and range filters. `PLAIN=1` builds every column PLAIN (the
+//! encodings' baseline); `ONLY=<substring>` runs the matching workloads only.
 
 use std::io::{BufRead, BufReader};
 use std::time::Instant;
 
-use bitbm25::{AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, FieldSpec, Filter, Part, Pred, Query, Schema, SchemaId, Search, SortKey, TextValue, Value, Weighting};
+use std::borrow::Cow;
+
+use bitbm25::{Agg, AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, Decimal, FieldSpec, Filter, GroupKey, Part, Pred, Query, RangeFlags, RangeOp, RangeValue, Schema, SchemaId, Search, SortKey, TextValue, Value, Weighting};
+
+/// Instructions this process has retired so far (macOS `proc_pid_rusage`, `ri_instructions`).
+#[cfg(target_os = "macos")]
+fn instructions() -> Option<u64> {
+    extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+    }
+    let mut info = [0u64; 64]; // rusage_info_v4 is 296 bytes; its ri_instructions is word 31
+    // SAFETY: the buffer is larger than rusage_info_v4 (flavor 4)
+    let ok = unsafe { proc_pid_rusage(std::process::id() as i32, 4, info.as_mut_ptr()) } == 0;
+    ok.then_some(info[31])
+}
+
+#[cfg(not(target_os = "macos"))]
+fn instructions() -> Option<u64> {
+    None
+}
 
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    bitbm25::force_plain_columns(std::env::var("PLAIN").is_ok_and(|p| p == "1"));
     let docs: usize = args[2].parse().expect("a doc count");
     // a corpus shorter than <docs> is read again from the start (the ids stay distinct)
     let all: Vec<String> = BufReader::new(std::fs::File::open(&args[1])?).lines().take(docs).collect::<Result<_, _>>()?;
@@ -53,6 +80,7 @@ fn main() -> std::io::Result<()> {
             std::hint::black_box(s.top_k(10)?);
         }
         for mode in ["top10", "count"] {
+            let before = instructions();
             let mut ms: Vec<f64> = Vec::new();
             for s in searches.iter().cycle().take(searches.len() * passes) {
                 let t0 = Instant::now();
@@ -62,6 +90,9 @@ fn main() -> std::io::Result<()> {
                     std::hint::black_box(s.count(&mut AllVisible)?);
                 }
                 ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            if let (Some(a), Some(b)) = (before, instructions()) {
+                println!("instructions\t{name}/{mode}\t{}", b - a);
             }
             let qps = ms.len() as f64 / ms.iter().sum::<f64>() * 1e3;
             ms.sort_by(f64::total_cmp);
@@ -139,5 +170,152 @@ fn main() -> std::io::Result<()> {
     time("one-field/or-of-leaves", &two, &|q| Pred::Or(q.iter().map(|w| leaf(0, std::slice::from_ref(w))).collect()))?;
     time("one-field/and-leaf", &two, &|q| Pred::Leaf { field: 0, query: Query::And(q.iter().cloned().map(Query::Term).collect()), weight: Weighting::Bm25 })?;
     time("one-field/and-of-leaves", &two, &|q| Pred::And(q.iter().map(|w| leaf(0, std::slice::from_ref(w))).collect()))?;
+    covering(&lines, &queries)
+}
+
+/// Piece 7's workloads over eight covered columns, timed as `run` times its closure: once per
+/// query, or once for a whole-index aggregate (`AGG_REPS` times, default 20).
+fn covering(lines: &[String], queries: &[Vec<String>]) -> std::io::Result<()> {
+    let kinds = [
+        (ColumnKind::Int, false),                                       // 0 int: i % 1000
+        (ColumnKind::Int, false),                                       // 1 bigint: a large id-like value
+        (ColumnKind::TimestampTz, false),                               // 2 timestamptz: one a minute
+        (ColumnKind::Float, false),                                     // 3 float8: a price
+        (ColumnKind::Numeric { scale: 2 }, false),                      // 4 numeric(12,2)
+        (ColumnKind::Keyword, false),                                   // 5 keyword: one of 50 categories
+        (ColumnKind::Keyword, true),                                    // 6 keyword[]: up to 3 of 200 tags
+        (ColumnKind::Range(Box::new(ColumnKind::TimestampTz)), false), // 7 tstzrange: an hour or two
+    ];
+    let schema = Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], kinds.iter().map(|(k, m)| ColumnSpec::new(k.clone(), *m)).collect());
+    let mut o = BuildOptions::default();
+    o.schema = Some(schema);
+    let t0 = std::time::Instant::now();
+    let before = instructions();
+    let mut b = Builder::new(o)?;
+    let kw = |s: String| Value::Keyword(Cow::Owned(s.into_bytes()));
+    const MINUTE: i64 = 60_000_000;
+    for (i, line) in lines.iter().enumerate() {
+        let i64_ = i as i64;
+        let tags = (0..i % 4).map(|k| kw(format!("tag{}", (i * 7 + k * 13) % 200))).collect();
+        let at = 820_000_000 * 1_000_000 + i64_ * MINUTE;
+        let during = RangeValue { lower: Value::Time(at), upper: Value::Time(at + (1 + i64_ % 2) * 60 * MINUTE), flags: RangeFlags { lower_inc: true, ..Default::default() } };
+        let values = [
+            Value::Int(i64_ % 1000),
+            Value::Int(1_000_000_007 * i64_ % 9_000_000_000_000),
+            Value::Time(at),
+            Value::Float((i % 997) as f64 * 0.25),
+            Value::Numeric(Decimal::Finite { digits: (i as i128 * 37) % 1_000_000, scale: 2 }),
+            kw(format!("cat{}", i % 50)),
+            Value::Multi(Cow::Owned(tags)),
+            Value::Range(Box::new(during)),
+        ];
+        b.add_row(i as u64, &[Some(TextValue::One(line))], &values)?;
+    }
+    let seg = b.finish()?;
+    let built = instructions();
+    println!("covered build {:.3} s, {} bytes", t0.elapsed().as_secs_f64(), seg.info().bytes);
+    if let (Some(a), Some(b)) = (before, built) {
+        println!("instructions\tcovered/build\t{}", b - a);
+    }
+    println!("bytes\tcovered\t{}", seg.info().bytes);
+    let parts = vec![Part::new(seg, None)];
+    let only = |name: &str| std::env::var("ONLY").is_ok_and(|o| !name.contains(&o));
+    let leaf = |q: &[String]| Pred::Leaf { field: 0, query: Query::Or(q.iter().cloned().map(Query::Term).collect()), weight: Weighting::Bm25 };
+    // per query: top 10 (bounded, by the search's order) and count
+    let per_query = |name: &str, make: &dyn Fn(&[String]) -> Pred, order: Option<Vec<SortKey>>| -> std::io::Result<()> {
+        if only(name) {
+            return Ok(());
+        }
+        let searches: Vec<Search> = queries.iter().filter_map(|q| Search::new(parts.clone(), make(q)).ok()).collect();
+        let top = |s: &Search| -> std::io::Result<usize> {
+            Ok(match &order {
+                None => s.top_k(10)?.len(),
+                Some(k) => s.clone().order(k.clone())?.bounded(10, std::sync::Arc::new(NoThreshold)).take(10).count(),
+            })
+        };
+        for s in &searches {
+            std::hint::black_box(top(s)?);
+        }
+        for mode in ["top10", "count"] {
+            let before = instructions();
+            let t0 = std::time::Instant::now();
+            for s in &searches {
+                if mode == "top10" {
+                    std::hint::black_box(top(s)?);
+                } else {
+                    std::hint::black_box(s.count(&mut AllVisible)?);
+                }
+            }
+            let secs = t0.elapsed().as_secs_f64();
+            if let (Some(a), Some(b)) = (before, instructions()) {
+                println!("instructions\t{name}/{mode}\t{}", b - a);
+            }
+            println!("{name:<32} {mode:<6} {:>5} queries {:>10.1} qps", searches.len(), searches.len() as f64 / secs);
+        }
+        Ok(())
+    };
+    let cmp = |col: u16, op: CmpOp, value: Value<'static>| Pred::Filter(Filter::Cmp { col, op, value });
+    per_query("covered/int<100", &|q| Pred::And(vec![leaf(q), cmp(0, CmpOp::Lt, Value::Int(100))]), None)?;
+    let day = 820_000_000 * 1_000_000 + 1440 * MINUTE * 30;
+    per_query("covered/ts-range", &|q| Pred::And(vec![leaf(q), cmp(2, CmpOp::Ge, Value::Time(day)), cmp(2, CmpOp::Lt, Value::Time(day + 1440 * MINUTE * 20))]), None)?;
+    per_query("covered/keyword-in", &|q| Pred::And(vec![leaf(q), Pred::Filter(Filter::In { col: 5, values: vec![kw("cat3".into()), kw("cat17".into()), kw("cat41".into())] })]), None)?;
+    per_query("covered/order-by-ts", &leaf, Some(vec![SortKey::Column { col: 2, desc: true, nulls_first: false }]))?;
+    per_query("covered/order-by-price", &|q| Pred::And(vec![leaf(q), cmp(3, CmpOp::Lt, Value::Float(100.0))]), Some(vec![SortKey::Column { col: 3, desc: false, nulls_first: false }]))?;
+    per_query("covered/tag-any", &|q| Pred::And(vec![leaf(q), cmp(6, CmpOp::Eq, kw("tag7".into()))]), None)?;
+    per_query("covered/tags-overlap", &|q| Pred::And(vec![leaf(q), Pred::Filter(Filter::RangeOp { col: 6, op: RangeOp::Overlaps, value: Value::Multi(Cow::Owned(vec![kw("tag7".into()), kw("tag99".into())])) })]), None)?;
+    let window = Value::Range(Box::new(RangeValue { lower: Value::Time(day), upper: Value::Time(day + 1440 * MINUTE), flags: RangeFlags { lower_inc: true, ..Default::default() } }));
+    per_query("covered/during-overlaps", &|q| Pred::And(vec![leaf(q), Pred::Filter(Filter::RangeOp { col: 7, op: RangeOp::Overlaps, value: window.clone() })]), None)?;
+    per_query("covered/order-by-during", &leaf, Some(vec![SortKey::Column { col: 7, desc: false, nulls_first: false }]))?;
+    // whole-index aggregates, and facets beside each query's top 10
+    let reps: usize = std::env::var("AGG_REPS").ok().and_then(|n| n.parse().ok()).unwrap_or(20);
+    let all = Search::new(parts.clone(), Pred::True)?;
+    let agg = |name: &str, aggs: &[Agg], keys: &[GroupKey]| -> std::io::Result<()> {
+        if only(name) {
+            return Ok(());
+        }
+        std::hint::black_box(all.aggregate_by(aggs, keys, usize::MAX, &mut AllVisible)?);
+        let before = instructions();
+        let t0 = std::time::Instant::now();
+        for _ in 0..reps {
+            std::hint::black_box(all.aggregate_by(aggs, keys, usize::MAX, &mut AllVisible)?);
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        if let (Some(a), Some(b)) = (before, instructions()) {
+            println!("instructions\t{name}/agg\t{}", b - a);
+        }
+        println!("{name:<32} agg    {reps:>5} runs    {:>10.1} qps", reps as f64 / secs);
+        Ok(())
+    };
+    agg("covered/count", &[Agg::Count(None)], &[])?;
+    agg("covered/one-key-sum", &[Agg::Count(None), Agg::Sum(4)], &[GroupKey::Column(0)])?;
+    agg("covered/group-keyword", &[Agg::Count(None)], &[GroupKey::Column(5)])?;
+    agg("covered/two-keys", &[Agg::Count(None), Agg::Avg(3)], &[GroupKey::Column(5), GroupKey::Column(0)])?;
+    agg("covered/date-bin", &[Agg::Count(None)], &[GroupKey::DateBin { col: 2, stride_us: 1440 * MINUTE, origin_us: 0 }])?;
+    agg("covered/count-distinct", &[Agg::CountDistinct(1)], &[])?;
+    agg("covered/percentile-cont", &[Agg::Percentile { col: 3, fractions: vec![0.5, 0.9, 0.99], cont: true }], &[])?;
+    agg("covered/moments", &[Agg::Moments(4)], &[])?;
+    agg("covered/facet-tags", &[Agg::Facet(6)], &[])?;
+    // facets beside a top 10: the window path's engine work (an aggregate, then the bounded top 10)
+    if !only("covered/facets-top10") {
+        let searches: Vec<Search> = queries.iter().filter_map(|q| Search::new(parts.clone(), leaf(q)).ok()).collect();
+        let before = instructions();
+        let t0 = std::time::Instant::now();
+        for s in &searches {
+            std::hint::black_box(s.aggregate_by(&[Agg::Count(None), Agg::Facet(5)], &[], usize::MAX, &mut AllVisible)?);
+            std::hint::black_box(s.top_k(10)?);
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        if let (Some(a), Some(b)) = (before, instructions()) {
+            println!("instructions\tcovered/facets-top10/top10\t{}", b - a);
+        }
+        println!("{:<32} top10  {:>5} queries {:>10.1} qps", "covered/facets-top10", searches.len(), searches.len() as f64 / secs);
+    }
     Ok(())
+}
+
+struct NoThreshold;
+impl bitbm25::SharedThreshold for NoThreshold {
+    fn get(&self) -> Option<bitbm25::SortTuple> {
+        None
+    }
 }
