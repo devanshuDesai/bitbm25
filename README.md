@@ -157,18 +157,48 @@ Rules for valid queries:
   row. In text, `-a -b` is refused. In `Query` values built in code, so is an `Or` holding a `Not`:
   only the text syntax rewrites it. `Query::check` tests a value up front.
 - Nesting deeper than 64 is refused.
-- So are a fuzzy distance other than 1 or 2, a regex that doesn't compile and a wildcard longer than
-  256 characters.
+- So are more than 64 patterns, a regex that doesn't compile, a wildcard longer than 256 characters
+  and a fuzzy literal longer than 256 characters (any distance is allowed in code; `Query::parse`
+  writes 1 or 2).
 
 A row matches by ordinary boolean logic. It scores the sum of the BM25 scores of the query's
 positive terms (those not under a NOT) that it contains; a phrase scores as the AND of its words,
 as in TIN (Lucene and Tantivy score the phrase's own frequency). `Query::matcher` checks one row's
 text without an index, for hosts that re-check rows.
 
-`Query::parse_tin` reads TIN's query language, the part this engine answers: juxtaposition and
-`AND` intersect, `OR` unites, `AND NOT` excludes, `[a, b]` is `a OR b`, `ALL OF [a b]` is `a AND b`,
-`CONTAINS a` is `a`. Every other TIN construct (phrases, `*`, `~`, `^`, `TO`, `NEAR`, `THEN`, ...)
-is refused with an error naming it, so a TIN query never runs with another meaning.
+`Query::parse_tin_field(analyzer, gaps, text, &opts)` reads TINQL, TIN's query language, for one
+field (`parse_tin` is the `collapse`, default-options form): booleans (juxtaposition and `AND`,
+`OR`, `AND NOT`, lists, `ALL OF`, `CONTAINS`), phrases with `_` gaps, `[...]` slots and `~N` slop,
+split words (`wi-fi` is the phrase `wi fi`), `NEAR/N`, `THEN/N`, `WITHIN N`, `ENCLOSES`,
+`ENCLOSED BY`, `OVERLAPPING` (and their `NOT` forms), `BEFORE`, `AFTER`, positional filters
+(`IN FIRST 3 WORDS`, `IN LAST 25%`, `IN MIDDLE 50%`, `IN WORDS 2 TO 4`), wildcards, fuzzy terms
+(`t~N`, `t~P:N`; a swap costs 2 unless `TinqlOptions::fuzzy_transpositions`), `MATCHES re`,
+ranges `A TO B` and match-all `*`, with TIN's meaning (`docs/superpowers/specs/2026-12-03-query-language-design.md`).
+Boosts `^N` and `AT LEAST` are refused (`tinql-unsupported-construct`). Spans evaluate by
+minimal-interval semantics (`src/span.rs`). Patterns, ranges, `MATCHES` and `*` don't score; a
+fuzzy term scores its literal where the row holds it. Every error carries a stable id and the span
+of the query text (`bitbm25::diagnostic`). A query with spans needs positions
+(`phrase-needs-positions`); `*` doesn't.
+
+TINQL workloads, engine only, one field with positions, 250,000 Wikipedia rows, one client, from
+`examples/bench_v2.rs` (qps, top 10 / count; instructions per query in `/Volumes/ExternalData/gate-ql/v2-ql-250k.txt`):
+
+| Workload | top 10 | count |
+|---|---|---|
+| `"w0 w1"` / `"w0 w1 w2"` | 25,710 / 13,238 | 5,374 / 8,228 |
+| `"w0 w1"~2` | 11,313 | 1,914 |
+| `w0 NEAR/5 w1` | 11,491 | 1,260 |
+| `w0 THEN/0 w1 THEN/3 w2` | 4,630 | 1,591 |
+| `(w0 NEAR/10 w1) IN FIRST 100 WORDS` | 11,132 | 1,242 |
+| `w0 ENCLOSED BY (w1 NEAR/20 w2)` | 5,812 | 926 |
+| `"w0 [w1-prefix*]"` | 110 | 52 |
+| `inter*` / `*tion` | 561 / 74 | 19,328 / 2,261 |
+| `MATCHES` / `A TO B` / `w~2` | 9,747 / 164 / 1,346 | 143,955 / 9,694 / 10,138 |
+| `a*` / `a* NEAR/3 b*` | 1.1 / 0.4 | 75 / 0.4 |
+| `(4 words NEAR/5) WITHIN 30` / `[3] NEAR/10 [2]` | 1,040 / 436 | 505 / 47 |
+
+A query whose only terms are unscored (`inter*`, `*`, ranges) ranks slower than it counts: the
+ranked path reads every expansion term per block though every score is 0 (a known follow-up).
 
 A row matches a pattern if it holds any term the pattern matches, and scores as the OR of those
 terms: each one it holds adds its own BM25 score, with its own idf. Every matching term of the
@@ -176,8 +206,9 @@ segments searched takes part, so matches and counts are exact.
 - **Cost:** terms are sorted, so a pattern that fixes how a term starts (`inter*`, `inter*al`,
   `/colou?r.*/`) reads only the terms that start that way, and a fuzzy term skips those that start
   too differently. A pattern that fixes no start (`*ation`) reads every term.
-- **Limits:** a query may hold 16 patterns, and they may stand for 8,192 terms in all; a term that
-  several patterns of one OR match counts once. Past either limit the query is refused
+- **Limits:** a query may hold 64 patterns; scored ones (this syntax's) may stand for 8,192 terms
+  in all, unscored ones (TINQL's) for 65,536; a term that several patterns of one OR match counts
+  once. Past either limit the query is refused
   (`InvalidInput`), never answered in part. Under an AND or a NOT, each term is looked up in every
   block of 64 rows that may match, so 8,192 terms there cost about two seconds per million rows. On
   a million Wikipedia articles, `pro*` (6,976 terms) ranks its top 10 in 0.2 s and `apple AND pro*`
