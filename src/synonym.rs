@@ -120,6 +120,31 @@ pub fn check_synonym_rule(rule: &str) -> io::Result<()> {
     parse(rule, 1).map(drop)
 }
 
+/// What one left side's rules give: their distinct alternatives in rule order (at most
+/// `MAX_ALTERNATIVES`'s end plus one, past which `overflow` is set: no call could take them), and
+/// whether a rule lists the typed words.
+#[derive(Default)]
+struct Entry {
+    alts: Vec<Alt>,
+    seen: std::collections::HashSet<Vec<String>>,
+    lists: bool,
+    overflow: bool,
+}
+
+impl Entry {
+    fn add(&mut self, alt: &Alt) {
+        if self.seen.contains(&alt.terms) {
+            return;
+        }
+        if self.alts.len() > *MAX_ALTERNATIVES.end() {
+            self.overflow = true;
+            return;
+        }
+        self.seen.insert(alt.terms.clone());
+        self.alts.push(alt.clone());
+    }
+}
+
 /// A term or the typed words as the analyzer sees them, and the text it came from.
 #[derive(Clone)]
 struct Alt {
@@ -173,8 +198,9 @@ pub fn expand_synonyms(
         ));
     }
     let without_stop = analyzer.without_stop();
-    // each left side's analyzed terms: what its rules give, and whether they list the typed words
-    let mut by_left: HashMap<Vec<String>, (Vec<Alt>, bool)> = HashMap::new();
+    // each left side's analyzed terms: what its rules give (distinct, in rule order), and whether
+    // they list the typed words
+    let mut by_left: HashMap<Vec<String>, Entry> = HashMap::new();
     let mut longest = 0;
     for (i, text) in rules.iter().enumerate() {
         let Some(text) = text else { continue };
@@ -189,9 +215,11 @@ pub fn expand_synonyms(
             for left in lefts {
                 longest = longest.max(left.terms.len());
                 let lists = same || rights.iter().any(|r| r.terms == left.terms);
-                let entry = by_left.entry(left.terms).or_insert_with(|| (Vec::new(), false));
-                entry.0.extend(rights.iter().cloned());
-                entry.1 |= lists;
+                let entry = by_left.entry(left.terms).or_default();
+                for r in &rights {
+                    entry.add(r);
+                }
+                entry.lists |= lists;
             }
         }
     }
@@ -203,21 +231,36 @@ pub fn expand_synonyms(
         let mut matched = None;
         for len in (1..=longest.min(tokens.len() - at)).rev() {
             let key: Vec<String> = tokens[at..at + len].iter().map(|t| t.0.clone()).collect();
-            let Some((alts, lists)) = by_left.get(&key) else { continue };
+            let Some(entry) = by_left.get(&key) else { continue };
             let typed = Alt { terms: key, text: words[tokens[at].1.start..tokens[at + len - 1].1.end].to_string() };
-            let mut union: Vec<Alt> = Vec::new();
-            for alt in lists.then_some(&typed).into_iter().chain(alts) {
-                if !union.iter().any(|u| u.terms == alt.terms) {
-                    union.push(alt.clone());
-                }
+            // the typed words first (their text wins), then the rules' distinct alternatives
+            let in_rules = entry.seen.contains(&typed.terms);
+            let n = entry.alts.len() + (entry.lists && !in_rules) as usize;
+            if n == 1 && (entry.lists || entry.alts[0].terms == typed.terms) && (in_rules || entry.alts.is_empty()) {
+                continue; // only the typed words: a no-op, try a shorter match
             }
-            if union.len() == 1 && union[0].terms == typed.terms {
-                continue; // a no-op: try a shorter match
+            if entry.overflow || n > max_alternatives {
+                let needed = if entry.overflow { format!("more than {}", MAX_ALTERNATIVES.end()) } else { n.to_string() };
+                let hint = if entry.overflow {
+                    "no max_alternatives allows that many: split the rules".to_string()
+                } else {
+                    format!("call again with max_alternatives => {n}")
+                };
+                return Err(error(
+                    "synonym-too-many-alternatives",
+                    format!("{:?} has {needed} synonym alternatives, more than max_alternatives ({max_alternatives}): {hint}", typed.text),
+                    vec![("run", typed.text), ("needed", needed), ("max_alternatives", max_alternatives.to_string())],
+                ));
             }
+            let mut union: Vec<Alt> = Vec::with_capacity(n);
+            if entry.lists {
+                union.push(typed.clone());
+            }
+            union.extend(entry.alts.iter().filter(|a| !entry.lists || a.terms != typed.terms).cloned());
             matched = Some((len, typed.text, union));
             break;
         }
-        let Some((len, text, mut union)) = matched else {
+        let Some((len, _, mut union)) = matched else {
             let (_, r) = &tokens[at];
             if !r.is_empty() {
                 runs.push(quote(&words[r.clone()]));
@@ -225,13 +268,6 @@ pub fn expand_synonyms(
             at += 1;
             continue;
         };
-        if union.len() > max_alternatives {
-            return Err(error(
-                "synonym-too-many-alternatives",
-                format!("{text:?} has {} synonym alternatives, more than max_alternatives ({max_alternatives}): call again with max_alternatives => {}", union.len(), union.len()),
-                vec![("run", text), ("needed", union.len().to_string()), ("max_alternatives", max_alternatives.to_string())],
-            ));
-        }
         if !positions {
             if let Some(alt) = union.iter().find(|a| a.terms.len() > 1) {
                 return Err(argument(
