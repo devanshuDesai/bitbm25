@@ -186,8 +186,8 @@ pub(crate) fn wild(pattern: &[char], text: &[char]) -> bool {
 
 use std::cmp::Ordering;
 
-use crate::value::{pg_cmp, pg_eq, range_op};
-use crate::{Agg, AggOutput, AggState, BigSum, CmpOp, Decimal, Filter, Group, Pred, RangeOp, Schema, SortKey, Sum, TextValue, Value, Weighting};
+use crate::value::pg_cmp;
+use crate::{Agg, AggOutput, CmpOp, Decimal, Filter, Pred, RangeOp, Schema, SortKey, TextValue, Value, Weighting};
 
 /// One row for the reference: its id, each text field's value (array elements; one element for
 /// a plain string; `None` is NULL), each covered column's value, and whether it is excluded.
@@ -286,21 +286,6 @@ fn expand_in(q: &Query, vocab: &[String]) -> Query {
     }
 }
 
-/// Whether a row's terms (with positions) match `q`, patterns already expanded.
-fn row_matches(q: &Query, terms: &[(String, u32)]) -> bool {
-    match q {
-        Query::Term(t) => terms.iter().any(|x| &x.0 == t),
-        Query::Phrase(ts) => {
-            let at = |t: &String, p: u32| terms.iter().any(|x| &x.0 == t && x.1 == p);
-            !ts.is_empty() && terms.iter().filter(|x| x.0 == ts[0]).any(|x| ts.iter().enumerate().all(|(k, t)| at(t, x.1 + k as u32)))
-        }
-        Query::And(qs) => !qs.is_empty() && qs.iter().all(|q| row_matches(q, terms)),
-        Query::Or(qs) => qs.iter().any(|q| row_matches(q, terms)),
-        Query::Not(q) => !row_matches(q, terms),
-        _ => unreachable!("patterns are expanded first"),
-    }
-}
-
 /// Everything about one search the reference computes once.
 struct Eval<'a> {
     rows: &'a [Row],
@@ -317,10 +302,13 @@ impl<'a> Eval<'a> {
     fn leaf(&self, i: usize, field: u16, query: &Query, weight: Weighting) -> (Tv, f64) {
         let Some(fr) = self.fields.get(field as usize) else { return (Tv::U, 0.0) };
         let Some(terms) = &fr.rows[i] else { return (Tv::U, 0.0) };
-        let q = expand_in(query, &fr.vocab);
-        if !row_matches(&q, terms) {
+        // truth from the row's text, as a host's recheck would see it
+        let spec = &self.s.fields[field as usize];
+        let els: Vec<&str> = self.rows[i].texts[field as usize].as_ref().expect("not NULL").iter().map(String::as_str).collect();
+        if !query.matcher().expect("a checked query").matches_value(&spec.analyzer, spec.gaps, TextValue::Many(&els)) {
             return (Tv::F, 0.0);
         }
+        let q = expand_in(query, &fr.vocab);
         let score = match weight {
             Weighting::Constant(c) => c as f64,
             _ => {
@@ -343,7 +331,10 @@ impl<'a> Eval<'a> {
     fn truth(&self, i: usize, p: &Pred) -> Tv {
         match p {
             Pred::Leaf { field, query, weight } => self.leaf(i, *field, query, *weight).0,
-            Pred::Filter(f) => filter(f, self.rows[i].values.get(filter_col(f) as usize).unwrap_or(&Value::Null)),
+            Pred::Filter(f) => match crate::value::filter_truth(f, &self.rows[i].values) {
+                Some(b) => Tv::of(b),
+                None => Tv::U,
+            },
             Pred::And(ps) => ps.iter().fold(Tv::T, |t, p| t.and(self.truth(i, p))),
             Pred::Or(ps) | Pred::DisMax(ps) => ps.iter().fold(Tv::F, |t, p| t.or(self.truth(i, p))),
             Pred::Not(p) => self.truth(i, p).not(),
@@ -403,61 +394,6 @@ impl<'a> Eval<'a> {
     }
 }
 
-fn filter_col(f: &Filter) -> u16 {
-    match f {
-        Filter::Cmp { col, .. } | Filter::In { col, .. } | Filter::Prefix { col, .. } | Filter::RangeOp { col, .. } => *col,
-        Filter::IsNull(col) => *col,
-    }
-}
-
-/// `v op c` for one non-NULL scalar value, NULL constants UNKNOWN.
-fn cmp_one(v: &Value, op: CmpOp, c: &Value) -> Tv {
-    let Some(o) = pg_cmp(v, c) else { return Tv::U };
-    Tv::of(match op {
-        CmpOp::Eq => o == Ordering::Equal,
-        CmpOp::Ne => o != Ordering::Equal,
-        CmpOp::Lt => o == Ordering::Less,
-        CmpOp::Le => o != Ordering::Greater,
-        CmpOp::Gt => o == Ordering::Greater,
-        CmpOp::Ge => o != Ordering::Less,
-    })
-}
-
-/// `test` over a row value: a scalar directly; an array as `= ANY` (TRUE if an element is,
-/// else UNKNOWN if one is NULL or UNKNOWN, else FALSE; an empty array FALSE).
-fn any(v: &Value, test: &dyn Fn(&Value) -> Tv) -> Tv {
-    match v {
-        Value::Null => Tv::U,
-        Value::Multi(els) => els.iter().fold(Tv::F, |t, e| t.or(if *e == Value::Null { Tv::U } else { test(e) })),
-        v => test(v),
-    }
-}
-
-/// A filter's truth for a row whose column holds `v`, from the spec's frozen table.
-fn filter(f: &Filter, v: &Value) -> Tv {
-    match f {
-        Filter::IsNull(_) => Tv::of(*v == Value::Null),
-        Filter::Cmp { op, value, .. } => any(v, &|e| cmp_one(e, *op, value)),
-        Filter::In { values, .. } if values.is_empty() => Tv::F,
-        Filter::In { values, .. } => any(v, &|e| values.iter().fold(Tv::F, |t, c| t.or(cmp_one(e, CmpOp::Eq, c)))),
-        Filter::Prefix { prefix, .. } => any(v, &|e| match e {
-            Value::Keyword(k) => Tv::of(k.starts_with(prefix)),
-            _ => Tv::U,
-        }),
-        Filter::RangeOp { op: RangeOp::Overlaps, value: Value::Multi(arg), .. } => match v {
-            Value::Null => Tv::U,
-            // arrayoverlap: NULL elements on either side are skipped
-            Value::Multi(els) => Tv::of(els.iter().any(|e| *e != Value::Null && arg.iter().any(|a| pg_eq(e, a)))),
-            _ => Tv::U,
-        },
-        Filter::RangeOp { op, value, .. } => match v {
-            Value::Null => Tv::U,
-            Value::Range(r) if *value != Value::Null => Tv::of(range_op(*op, r, value)),
-            _ => Tv::U,
-        },
-    }
-}
-
 /// `a` against `b` under one sort key (scores given apart), NULLs placed as the key says.
 fn key_cmp(k: &SortKey, a: (&Row, f64), b: (&Row, f64)) -> Ordering {
     match *k {
@@ -490,284 +426,13 @@ pub fn search(rows: &[Row], s: &Schema, pred: &Pred, order: &[SortKey]) -> Vec<(
     hits.into_iter().map(|(i, sc)| (rows[i].id, sc)).collect()
 }
 
-/// A signed big integer: sign and little-endian u32 limbs, no high zero limbs.
-#[derive(Clone, Debug, Default)]
-struct Big {
-    neg: bool,
-    mag: Vec<u32>,
-}
-
-impl Big {
-    fn mag_add(a: &[u32], b: &[u32]) -> Vec<u32> {
-        let (mut out, mut carry) = (Vec::with_capacity(a.len().max(b.len()) + 1), 0u64);
-        for i in 0..a.len().max(b.len()) {
-            let s = *a.get(i).unwrap_or(&0) as u64 + *b.get(i).unwrap_or(&0) as u64 + carry;
-            out.push(s as u32);
-            carry = s >> 32;
-        }
-        if carry > 0 {
-            out.push(carry as u32);
-        }
-        out
-    }
-
-    /// a - b, given |a| >= |b|.
-    fn mag_sub(a: &[u32], b: &[u32]) -> Vec<u32> {
-        let (mut out, mut borrow) = (Vec::with_capacity(a.len()), 0i64);
-        for i in 0..a.len() {
-            let mut d = a[i] as i64 - *b.get(i).unwrap_or(&0) as i64 - borrow;
-            borrow = (d < 0) as i64;
-            if d < 0 {
-                d += 1 << 32;
-            }
-            out.push(d as u32);
-        }
-        Big::trim(out)
-    }
-
-    fn trim(mut v: Vec<u32>) -> Vec<u32> {
-        while v.last() == Some(&0) {
-            v.pop();
-        }
-        v
-    }
-
-    fn mag_cmp(a: &[u32], b: &[u32]) -> Ordering {
-        a.len().cmp(&b.len()).then_with(|| a.iter().rev().cmp(b.iter().rev()))
-    }
-
-    fn add(&mut self, o: &Big) {
-        if self.neg == o.neg {
-            self.mag = Big::mag_add(&self.mag, &o.mag);
-        } else if Big::mag_cmp(&self.mag, &o.mag) != Ordering::Less {
-            self.mag = Big::mag_sub(&self.mag, &o.mag);
-        } else {
-            self.mag = Big::mag_sub(&o.mag, &self.mag);
-            self.neg = o.neg;
-        }
-        if self.mag.is_empty() {
-            self.neg = false;
-        }
-    }
-
-    fn of_i128(v: i128) -> Big {
-        let m = v.unsigned_abs();
-        Big { neg: v < 0, mag: Big::trim((0..4).map(|k| (m >> (32 * k)) as u32).collect()) }
-    }
-
-    fn mul_small(&mut self, k: u32) {
-        let mut carry = 0u64;
-        for l in &mut self.mag {
-            let p = *l as u64 * k as u64 + carry;
-            *l = p as u32;
-            carry = p >> 32;
-        }
-        if carry > 0 {
-            self.mag.push(carry as u32);
-        }
-    }
-
-    fn shl(&mut self, bits: u32) {
-        let (words, bits) = ((bits / 32) as usize, bits % 32);
-        let mut out = vec![0u32; words];
-        let mut carry = 0u32;
-        for &l in &self.mag {
-            out.push(if bits == 0 { l } else { l << bits | carry });
-            carry = if bits == 0 { 0 } else { l >> (32 - bits) };
-        }
-        if carry > 0 {
-            out.push(carry);
-        }
-        self.mag = Big::trim(out);
-    }
-
-    fn bits(&self) -> u32 {
-        self.mag.last().map_or(0, |&top| 32 * (self.mag.len() as u32 - 1) + (32 - top.leading_zeros()))
-    }
-
-    fn bit(&self, i: u32) -> bool {
-        self.mag.get((i / 32) as usize).is_some_and(|l| l >> (i % 32) & 1 == 1)
-    }
-
-    fn big_endian(&self) -> Vec<u8> {
-        let mut b: Vec<u8> = self.mag.iter().rev().flat_map(|l| l.to_be_bytes()).collect();
-        while b.first() == Some(&0) {
-            b.remove(0);
-        }
-        b
-    }
-
-    /// This value times 2^-1074, rounded to the nearest f64 (ties to even).
-    fn to_f64_scaled(&self) -> f64 {
-        let n = self.bits();
-        let v = if n <= 53 {
-            let m = self.mag.iter().rev().fold(0u64, |a, &l| a << 32 | l as u64);
-            m as f64 * f64::from_bits(1) // exact: below 2^53 ulps of the smallest subnormal
-        } else {
-            let shift = n - 53;
-            let mut m = (0..53).fold(0u64, |a, k| a << 1 | self.bit(n - 1 - k) as u64);
-            let half = self.bit(shift - 1);
-            let rest = (0..shift - 1).any(|k| self.bit(k));
-            if half && (rest || m & 1 == 1) {
-                m += 1;
-            }
-            // m × 2^(shift − 1074), m at most 2^53
-            let e = shift as i32 - 1074;
-            m as f64 * 2f64.powi(e.min(1023)) * 2f64.powi((e - e.min(1023)).max(0))
-        };
-        if self.neg { -v } else { v }
-    }
-}
-
-/// Sum state of one aggregate over one column kind.
-#[derive(Clone, Debug, Default)]
-struct Acc {
-    count: u64,
-    min: Option<(u64, Value<'static>)>,
-    max: Option<(u64, Value<'static>)>,
-    big: Big,
-    float: bool,
-    nan: u64,
-    pinf: u64,
-    ninf: u64,
-}
-
-impl Acc {
-    fn add(&mut self, id: u64, v: &Value<'static>, scale: i16) {
-        if *v == Value::Null {
-            return;
-        }
-        self.count += 1;
-        let better = |cur: &Option<(u64, Value<'static>)>, want: Ordering| cur.as_ref().is_none_or(|(_, c)| pg_cmp(v, c) == Some(want));
-        if better(&self.min, Ordering::Less) {
-            self.min = Some((id, v.clone()));
-        }
-        if better(&self.max, Ordering::Greater) {
-            self.max = Some((id, v.clone()));
-        }
-        match *v {
-            Value::Int(i) => self.big.add(&Big::of_i128(i as i128)),
-            Value::Numeric(Decimal::Finite { digits, scale: s }) => {
-                let mut b = Big::of_i128(digits);
-                for _ in s..scale {
-                    b.mul_small(10);
-                }
-                assert!(s <= scale, "numeric value at scale {s} above the column's {scale}");
-                self.big.add(&b);
-            }
-            Value::Numeric(Decimal::NaN) => self.nan += 1,
-            Value::Numeric(Decimal::PosInf) => self.pinf += 1,
-            Value::Numeric(Decimal::NegInf) => self.ninf += 1,
-            Value::Float(x) => {
-                self.float = true;
-                if x.is_nan() {
-                    self.nan += 1;
-                } else if x.is_infinite() {
-                    *if x > 0.0 { &mut self.pinf } else { &mut self.ninf } += 1;
-                } else if x != 0.0 {
-                    // x = m × 2^e exactly, with e ≥ −1074: as an integer count of 2^-1074
-                    let bits = x.to_bits();
-                    let (exp, frac) = ((bits >> 52 & 0x7ff) as i32, bits & ((1 << 52) - 1));
-                    let (m, e) = if exp == 0 { (frac, -1074) } else { (frac | 1 << 52, exp - 1075) };
-                    let mut b = Big::of_i128(m as i128);
-                    b.shl((e + 1074) as u32);
-                    b.neg = x < 0.0;
-                    self.big.add(&b);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn sum(&self, scale: i16) -> Option<Sum> {
-        if self.count == 0 {
-            return None;
-        }
-        if self.float {
-            let v = if self.nan > 0 || (self.pinf > 0 && self.ninf > 0) {
-                f64::NAN
-            } else if self.pinf > 0 {
-                f64::INFINITY
-            } else if self.ninf > 0 {
-                f64::NEG_INFINITY
-            } else {
-                self.big.to_f64_scaled()
-            };
-            return Some(Sum::Float(v));
-        }
-        Some(Sum::Exact(BigSum { negative: self.big.neg, magnitude: self.big.big_endian(), scale, nan: self.nan, pos_inf: self.pinf, neg_inf: self.ninf }))
-    }
-}
-
 /// The aggregates of the unexcluded rows where `pred` is TRUE, grouped by the `group_by` columns
-/// (none or one), groups sorted by key (NULL last). Without `group_by` there is one group, even
-/// over no rows. Integer and numeric sums are exact; float sums are exact, rounded once. Min and
-/// max keep the lowest id's value among equals, as does a group's key.
+/// (none or one), groups sorted by key (NULL last); see `agg::reference`.
 pub fn aggregate(rows: &[Row], s: &Schema, pred: &Pred, aggs: &[Agg], group_by: &[u16]) -> AggOutput {
-    assert!(group_by.len() <= 1, "the reference groups by one column at most");
     let e = Eval::new(rows, s);
-    let mut hits: Vec<usize> = e.matches(pred).into_iter().map(|(i, _)| i).collect();
-    hits.sort_by_key(|&i| rows[i].id);
-    let col = |a: &Agg| match *a {
-        Agg::Count(c) => c,
-        Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => Some(c),
-    };
-    let scale = |c: u16| match &s.columns[c as usize].kind {
-        crate::ColumnKind::Numeric { scale } => *scale,
-        _ => 0,
-    };
-    // groups in order of first appearance: (key, rows, one Acc per aggregate)
-    let mut groups: Vec<(Value<'static>, u64, Vec<Acc>)> = Vec::new();
-    if group_by.is_empty() {
-        groups.push((Value::Null, 0, vec![Acc::default(); aggs.len()]));
-    }
-    for i in hits {
-        let r = &rows[i];
-        let key = group_by.first().map_or(Value::Null, |&c| r.values.get(c as usize).cloned().unwrap_or(Value::Null));
-        let at = if group_by.is_empty() {
-            0
-        } else {
-            match groups.iter().position(|g| (g.0 == Value::Null && key == Value::Null) || pg_eq(&g.0, &key)) {
-                Some(at) => at,
-                None => {
-                    groups.push((key, 0, vec![Acc::default(); aggs.len()]));
-                    groups.len() - 1
-                }
-            }
-        };
-        let g = &mut groups[at];
-        g.1 += 1;
-        for (a, acc) in aggs.iter().zip(&mut g.2) {
-            match col(a) {
-                None => acc.count += 1,
-                Some(c) => acc.add(r.id, &r.values.get(c as usize).cloned().unwrap_or(Value::Null), scale(c)),
-            }
-        }
-    }
-    groups.sort_by(|a, b| match (&a.0, &b.0) {
-        (Value::Null, Value::Null) => Ordering::Equal,
-        (Value::Null, _) => Ordering::Greater,
-        (_, Value::Null) => Ordering::Less,
-        (x, y) => pg_cmp(x, y).unwrap_or(Ordering::Equal),
-    });
-    let groups = groups
-        .into_iter()
-        .map(|(key, n, accs)| Group {
-            key: if group_by.is_empty() { vec![] } else { vec![key] },
-            rows: n,
-            states: aggs
-                .iter()
-                .zip(accs)
-                .map(|(a, acc)| match *a {
-                    Agg::Count(_) => AggState { count: acc.count, ..Default::default() },
-                    Agg::Sum(c) | Agg::Avg(c) => AggState { count: acc.count, sum: acc.sum(scale(c)), ..Default::default() },
-                    Agg::Min(_) => AggState { count: acc.count, min: acc.min.map(|m| m.1), ..Default::default() },
-                    Agg::Max(_) => AggState { count: acc.count, max: acc.max.map(|m| m.1), ..Default::default() },
-                })
-                .collect(),
-        })
-        .collect();
-    AggOutput { groups }
+    let mut hits: Vec<&Row> = e.matches(pred).into_iter().map(|(i, _)| &rows[i]).collect();
+    hits.sort_by_key(|r| r.id);
+    crate::agg::reference(&hits, s, aggs, group_by)
 }
 
 /// xorshift64, for the random generators.
@@ -826,7 +491,7 @@ pub fn random_rows(seed: u64, s: &Schema, n: usize) -> Vec<Row> {
     (0..n)
         .map(|_| {
             id += 1 + next() % 3;
-            let mut words = |next: &mut dyn FnMut() -> u64| {
+            let words = |next: &mut dyn FnMut() -> u64| {
                 let len = 1 + next() % 12;
                 (0..len).map(|_| format!("t{}", (((next() % 1000) as f64 / 1000.0).powi(2) * 30.0) as u32)).collect::<Vec<_>>().join(" ")
             };
@@ -867,7 +532,7 @@ pub fn random_rows(seed: u64, s: &Schema, n: usize) -> Vec<Row> {
 /// column; NOT, AND, OR, dis-max and `True`, at most three levels deep.
 pub fn random_pred(seed: u64, s: &Schema, vocab: &[String]) -> Pred {
     fn gen(next: &mut dyn FnMut() -> u64, s: &Schema, vocab: &[String], depth: u32) -> Pred {
-        let mut word = |next: &mut dyn FnMut() -> u64| vocab[(((next() % 1000) as f64 / 1000.0).powi(2) * vocab.len() as f64) as usize].clone();
+        let word = |next: &mut dyn FnMut() -> u64| vocab[(((next() % 1000) as f64 / 1000.0).powi(2) * vocab.len() as f64) as usize].clone();
         let r = next() % 10;
         if depth == 0 || r < 4 {
             if !s.columns.is_empty() && (s.fields.is_empty() || next() % 3 == 0) {
@@ -920,31 +585,6 @@ pub fn random_pred(seed: u64, s: &Schema, vocab: &[String]) -> Pred {
 #[cfg(test)]
 mod v2 {
     use super::*;
-
-    fn fsum(xs: &[f64]) -> f64 {
-        let mut a = Acc::default();
-        xs.iter().for_each(|&x| a.add(0, &Value::Float(x), 0));
-        match a.sum(0) {
-            Some(Sum::Float(v)) => v,
-            s => panic!("{s:?}"),
-        }
-    }
-
-    #[test]
-    fn exact_float_sums() {
-        assert_eq!(fsum(&[1e308, 1e308, -1e308]), 1e308);
-        assert_eq!(fsum(&[1e16, 1.0, -1e16]), 1.0);
-        assert_eq!(fsum(&[0.1; 10]), 1.0);
-        assert_eq!(fsum(&[f64::MIN_POSITIVE / 8.0, f64::MIN_POSITIVE / 8.0]), f64::MIN_POSITIVE / 4.0);
-        assert_eq!(fsum(&[5e-324, -5e-324]), 0.0);
-        assert_eq!(fsum(&[f64::MAX, -1.0]), f64::MAX);
-        assert_eq!(fsum(&[0.5, 2f64.powi(-54)]), 0.5, "ties to even");
-        assert_eq!(fsum(&[1.0, 2f64.powi(-53)]), 1.0, "a tie rounds to the even mantissa");
-        assert_eq!(fsum(&[1.0 + 2f64.powi(-52), 2f64.powi(-53)]), 1.0 + 2f64.powi(-51));
-        assert!(fsum(&[f64::INFINITY, f64::NEG_INFINITY]).is_nan());
-        assert_eq!(fsum(&[f64::INFINITY, 1.0]), f64::INFINITY);
-        assert_eq!(fsum(&[-2.5]), -2.5);
-    }
 
     #[test]
     fn generators_cover_the_edges() {

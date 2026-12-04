@@ -437,6 +437,63 @@ fn contains(a: &RangeValue, b: &RangeValue) -> bool {
     lower && upper
 }
 
+/// The reference truth of filter `f` over a row whose covered columns hold `row_values` (missing
+/// ones are NULL), from the spec's frozen table; `None` is UNKNOWN. The oracle's, separate from the
+/// scan's per-block fast paths.
+#[cfg(any(test, feature = "oracle"))]
+pub(crate) fn filter_truth(f: &crate::Filter, row_values: &[Value]) -> Option<bool> {
+    use crate::{CmpOp, Filter, RangeOp};
+    let or = |a: Option<bool>, b: Option<bool>| match (a, b) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    };
+    // `v op c` for one non-NULL scalar value; a NULL constant is UNKNOWN
+    let cmp_one = |v: &Value, op: CmpOp, c: &Value| -> Option<bool> {
+        let o = pg_cmp(v, c)?;
+        Some(match op {
+            CmpOp::Eq => o == Ordering::Equal,
+            CmpOp::Ne => o != Ordering::Equal,
+            CmpOp::Lt => o == Ordering::Less,
+            CmpOp::Le => o != Ordering::Greater,
+            CmpOp::Gt => o == Ordering::Greater,
+            CmpOp::Ge => o != Ordering::Less,
+        })
+    };
+    // a scalar directly; an array as `= ANY`: TRUE if an element is, else UNKNOWN if one is NULL or
+    // UNKNOWN, else FALSE (an empty array is FALSE)
+    let any = |v: &Value, test: &dyn Fn(&Value) -> Option<bool>| -> Option<bool> {
+        match v {
+            Value::Null => None,
+            Value::Multi(els) => els.iter().fold(Some(false), |t, e| or(t, if *e == Value::Null { None } else { test(e) })),
+            v => test(v),
+        }
+    };
+    let col = match f {
+        Filter::Cmp { col, .. } | Filter::In { col, .. } | Filter::Prefix { col, .. } | Filter::RangeOp { col, .. } | Filter::IsNull(col) => *col,
+    };
+    let v = row_values.get(col as usize).unwrap_or(&Value::Null);
+    match f {
+        Filter::IsNull(_) => Some(*v == Value::Null),
+        Filter::Cmp { op, value, .. } => any(v, &|e| cmp_one(e, *op, value)),
+        Filter::In { values, .. } if values.is_empty() => Some(false),
+        Filter::In { values, .. } => any(v, &|e| values.iter().fold(Some(false), |t, c| or(t, cmp_one(e, CmpOp::Eq, c)))),
+        Filter::Prefix { prefix, .. } => any(v, &|e| match e {
+            Value::Keyword(k) => Some(k.starts_with(prefix)),
+            _ => None,
+        }),
+        Filter::RangeOp { op: RangeOp::Overlaps, value: Value::Multi(arg), .. } => match v {
+            // arrayoverlap: NULL elements on either side are skipped
+            Value::Multi(els) => Some(els.iter().any(|e| *e != Value::Null && arg.iter().any(|a| pg_eq(e, a)))),
+            _ => None,
+        },
+        Filter::RangeOp { op, value, .. } => match v {
+            Value::Range(r) if *value != Value::Null => Some(range_op(*op, r, value)),
+            _ => None,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cmp::Ordering::*;
