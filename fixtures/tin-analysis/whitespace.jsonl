@@ -201,3 +201,20 @@
 {"text": "℃ celsius", "terms": ["℃", "celsius"], "len": 2}
 {"text": "™ trade", "terms": ["™", "trade"], "len": 2}
 {"text": "…ellipsis", "terms": ["…ellipsis"], "len": 1}
+{"text": "ΟΔΟΣ Σ σΣ ΣΑΣ", "terms": ["οδοσ", "σ", "σσ", "σασ"], "len": 4}
+{"text": "Cafés étés résumé", "terms": ["cafes", "etes", "resume"], "len": 3}
+{"text": "running Running RUNS été éte", "terms": ["running", "running", "runs", "ete", "ete"], "len": 5}
+{"text": "é̂̃ abc é̂̃é̂̃", "terms": ["e", "abc", "ee"], "len": 3}
+{"text": "👩‍👩‍👧‍👦abc abc👩‍👩‍👧‍👦", "terms": ["👩‍👩‍👧‍👦abc", "abc👩‍👩‍👧‍👦"], "len": 2}
+{"text": "🇯🇵🇺🇸🇬🇧 x", "terms": ["🇯🇵🇺🇸🇬🇧", "x"], "len": 2}
+{"text": "1️⃣ #️⃣ *️⃣ 2⃣", "terms": ["1", "#", "*", "2"], "len": 4}
+{"text": "⭐️ ⭐ ©️ © ® ™", "terms": ["⭐", "⭐", "©", "©", "®", "™"], "len": 6}
+{"text": "a ́b a ͣb", "terms": ["a", "b", "a", "b"], "len": 4}
+{"text": "x ͣͤ y", "terms": ["x", "y"], "len": 2}
+{"text": " ͣ start", "terms": ["start"], "len": 1}
+{"text": "℃ ™ ‰ § ¶ ← ✓ ♫ ∑", "terms": ["℃", "™", "‰", "§", "¶", "←", "✓", "♫", "∑"], "len": 9}
+{"text": "… ¿ ¡ ‽ ※", "terms": ["…", "¿", "¡", "‽", "※"], "len": 5}
+{"text": "a​b a­b a⁠b", "terms": ["a​b", "a­b", "a⁠b"], "len": 3}
+{"text": "x⃝ ý⃝ z", "terms": ["x", "y", "z"], "len": 3}
+{"text": "ⓜ Ⓜ️ 🅰️", "terms": ["ⓜ", "ⓜ", "🅰"], "len": 3}
+{"text": "abcdefg hijklmnopq ñññññ", "terms": ["abcdefg", "hijklmnopq", "nnnnn"], "len": 3}
