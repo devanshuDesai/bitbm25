@@ -640,6 +640,20 @@ impl Search {
     /// through `vis.visible`. Keys are computed only for visible rows, so an expression's error
     /// (`pushed-expression-error`) comes only from a row Postgres would see.
     pub fn aggregate_by(&self, aggs: &[Agg], keys: &[GroupKey], budget_bytes: usize, vis: &mut impl Visibility) -> io::Result<AggOutput> {
+        // before anything walks them: wrappers and FILTER predicates past their limits are refused
+        const MAX_WRAP: usize = 64;
+        if aggs.iter().any(|a| agg::agg_depth(a) > MAX_WRAP) || keys.iter().any(|k| agg::key_depth(k) > MAX_WRAP) {
+            return Err(refuse("query-too-deep", format!("FILTERs or coalesce nested deeper than {MAX_WRAP}")));
+        }
+        for a in aggs {
+            let mut at = a;
+            while let Agg::Filtered(inner, p) = at {
+                if pred::too_deep(p, pred::MAX_PRED_DEPTH) {
+                    return Err(refuse("query-too-deep", format!("a FILTER predicate nested deeper than {}", pred::MAX_PRED_DEPTH)));
+                }
+                at = inner;
+            }
+        }
         let spec = |c: u16| self.columns.get(c as usize).ok_or_else(|| bad_input(format!("column {c} of a schema of {} columns", self.columns.len())));
         for a in aggs {
             for c in agg::order_columns(a) {
@@ -686,6 +700,7 @@ impl Search {
             scores = self.ranked(n, false, None)?.into_iter().collect();
         }
         let failed: std::cell::RefCell<Option<io::Error>> = Default::default();
+        let key_buf: std::cell::RefCell<Vec<Value<'static>>> = std::cell::RefCell::new(Vec::with_capacity(keys.len()));
         let add = |groups: &mut agg::Groups, idx: &Index, row: usize| {
             if failed.borrow().is_some() {
                 return;
@@ -694,7 +709,8 @@ impl Search {
             let part = if preds.is_empty() { 0 } else { seg_of(idx) };
             let pass = |i: usize| per_agg[i].iter().all(|&f| masks[f][part][row >> 6] >> (row & 63) & 1 == 1);
             let score = |id: u64| scores.get(&id).copied().unwrap_or(0.0);
-            let r = keys.iter().map(|k| agg::key_value(k, &value)).collect::<io::Result<Vec<_>>>().and_then(|key| groups.add(idx.id(row), key, &value, &pass, &score));
+            let mut key = key_buf.borrow_mut();
+            let r = keys.iter().try_for_each(|k| agg::key_value(k, &value).map(|v| key.push(v))).and_then(|_| groups.add(idx.id(row), &mut key, &value, &pass, &score));
             if let Err(e) = r {
                 *failed.borrow_mut() = Some(e);
             }
@@ -732,7 +748,13 @@ impl Search {
                     let id = idx.id(r);
                     (lo, hi) = (lo.min(id), hi.max(id));
                 });
-                if vis.all_visible(lo..=hi) {
+                // what is kept for later is charged too (16 bytes a range, 24 a pending block)
+                let yes = vis.all_visible(lo..=hi);
+                if let Err(e) = groups.charge(if yes { 16 } else { 24 }) {
+                    *failed.borrow_mut() = Some(e);
+                    return;
+                }
+                if yes {
                     ranges.push((lo, hi));
                     rows_of(b, m, &mut |r| add(&mut groups, idx, r));
                 } else {
@@ -765,6 +787,10 @@ impl Search {
                     rest.push((id, s, r));
                 }
             });
+            groups.charge(24 * m.count_ones() as usize)?;
+            if let Some(e) = failed.borrow_mut().take() {
+                return Err(e);
+            }
         }
         rest.sort_unstable();
         let (mut ids, mut answers) = (Vec::new(), Vec::new());

@@ -2886,6 +2886,7 @@ impl Builder {
     pub fn new(o: BuildOptions) -> io::Result<Builder> {
         let order = parse_tuning(&o.tuning)?;
         let Some(schema) = o.schema else { return Ok(Builder::raw(o.params, o.analyzer)?.order(order).positions(o.positions)) };
+        crate::column::check_kinds(&schema.columns)?;
         if schema.fields.len() > MAX_FIELDS || schema.columns.len() > MAX_COLUMNS || schema.fields.len() + schema.columns.len() == 0 {
             return Err(bad_input(format!("a segment holds up to {MAX_FIELDS} text fields and {MAX_COLUMNS} columns, at least one in all; not {} and {}", schema.fields.len(), schema.columns.len())));
         }

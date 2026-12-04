@@ -31,7 +31,17 @@ pub(crate) struct ColumnData {
     stride: usize, // every row's value this many bytes (a fixed-width kind, no NULL), else 0
     rows: usize,
     code: Option<Coded>, // the parsed layout of an encoded column
+    expanded: std::sync::OnceLock<Option<Expanded>>, // a `DICT` column's entries, rebuilt once
 }
+
+/// A dictionary's entries rebuilt back to back (`DICT` reads by code without walking its front
+/// coding), kept only when they take at most `EXPAND_RATIO` times the values section.
+struct Expanded {
+    bytes: Vec<u8>,
+    ends: Vec<usize>, // where each entry ends in `bytes`
+}
+
+const EXPAND_RATIO: usize = 8;
 
 /// Where an encoded column's parts sit in its sections.
 #[derive(Clone, Copy, Debug)]
@@ -277,6 +287,18 @@ impl Seq {
     fn get(&self, b: &[u8], i: usize) -> Option<u64> {
         self.block(b, i / 64)?.get(i % 64)
     }
+
+    /// Each entry's code in `range`, in order (None: NULL), unpacking a block at a time.
+    fn each(&self, b: &[u8], range: std::ops::Range<usize>, f: &mut dyn FnMut(Option<u64>)) {
+        let (mut k, mut codes, mut present) = (usize::MAX, [0u64; 64], 0u64);
+        for i in range {
+            if i / 64 != k {
+                k = i / 64;
+                present = self.block(b, k).map_or(0, |blk| blk.codes(&mut codes));
+            }
+            f((present >> (i % 64) & 1 == 1).then(|| codes[i % 64]));
+        }
+    }
 }
 
 impl Blk<'_> {
@@ -304,18 +326,38 @@ impl Blk<'_> {
 
     /// Every entry's code into `out`; returns the mask of entries that are not NULL.
     pub(crate) fn codes(&self, out: &mut [u64; 64]) -> u64 {
-        let mut mask = 0;
-        let mut k = 0;
-        for (r, o) in out.iter_mut().enumerate().take(self.len) {
-            if self.nulls >> r & 1 == 0 {
-                if let Some(x) = self.bits(k) {
-                    *o = self.min.wrapping_add(self.gcd.wrapping_mul(x));
-                    mask |= 1 << r;
-                }
-                k += 1;
+        let all = if self.len == 64 { !0u64 } else { (1u64 << self.len) - 1 };
+        let present = all & !self.nulls;
+        let nn = present.count_ones() as usize;
+        let w = self.width as usize;
+        // the block's words, read once (a short or corrupt block reads as many as it holds)
+        let mut words = [0u64; 65];
+        let need = (nn * w).div_ceil(64);
+        for (i, x) in words.iter_mut().enumerate().take(need) {
+            match word(self.words, i * 8) {
+                Some(v) => *x = v,
+                None => return 0, // corrupt: every row reads NULL
             }
         }
-        mask
+        let mask = if w == 64 { !0 } else { (1u64 << w) - 1 };
+        let (mut m, mut p) = (present, 0usize);
+        while m != 0 {
+            let r = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let x = if w == 0 {
+                0
+            } else {
+                let (i, sh) = (p / 64, p % 64);
+                let mut v = words[i] >> sh;
+                if sh + w > 64 {
+                    v |= words[i + 1] << (64 - sh);
+                }
+                v & mask
+            };
+            out[r] = self.min.wrapping_add(self.gcd.wrapping_mul(x));
+            p += w;
+        }
+        present
     }
 }
 
@@ -507,6 +549,40 @@ impl Dict {
             };
         }
         Some(cur)
+    }
+
+    /// Every entry rebuilt back to back, block by block (one buffer, no walk per entry); None if
+    /// they would pass `cap` bytes or their bytes are corrupt.
+    fn expand(&self, b: &[u8], cap: usize) -> Option<Expanded> {
+        let mut out = Expanded { bytes: Vec::new(), ends: Vec::with_capacity(self.n) };
+        let mut cur: Vec<u8> = Vec::new();
+        for blk in 0..self.n.div_ceil(16) {
+            let lo = self.entries.checked_add(word(b, self.index + 8 * blk)? as usize)?;
+            let hi = if blk + 1 < self.n.div_ceil(16) { self.entries.checked_add(word(b, self.index + 8 * blk + 8)? as usize)? } else { self.end };
+            let s = b.get(lo..hi.min(self.end))?;
+            let n0 = half(s, 0)?;
+            cur.clear();
+            cur.extend_from_slice(s.get(4..4usize.checked_add(n0)?)?);
+            let mut at = 4 + n0;
+            for i in 0..(self.n - 16 * blk).min(16) {
+                if i > 0 {
+                    let (shared, len) = (half(s, at)?, half(s, at + 4)?);
+                    let suffix = s.get(at + 8..(at + 8).checked_add(len)?)?;
+                    at += 8 + len;
+                    if shared > cur.len() || (shared > 0 && shared + len > BIG_ENTRY) {
+                        return None;
+                    }
+                    cur.truncate(shared);
+                    cur.extend_from_slice(suffix);
+                }
+                if out.bytes.len() + cur.len() > cap {
+                    return None;
+                }
+                out.bytes.extend_from_slice(&cur);
+                out.ends.push(out.bytes.len());
+            }
+        }
+        Some(out)
     }
 
     /// Where `key` is: its code if present (`Ok`), else the code it would take (`Err`).
@@ -923,7 +999,7 @@ impl ColumnData {
             _ => 0,
         };
         let stride = if width != 0 && vals.len() == rows * width { width } else { 0 };
-        Ok(ColumnData { spec, impure, tags, offs, raw_offs, vals, sum_offs, sums, range: Default::default(), stride, rows, code })
+        Ok(ColumnData { spec, impure, tags, offs, raw_offs, vals, sum_offs, sums, range: Default::default(), stride, rows, code, expanded: Default::default() })
     }
 
     /// The bytes of item `i` (a row's value, a block's summary); empty if the offsets are corrupt.
@@ -965,8 +1041,32 @@ impl ColumnData {
     fn element(&self, c: &Coded, i: usize) -> Value<'static> {
         match (c.elems.get(&self.vals, i), &c.dict) {
             (None, _) => Value::Null,
-            (Some(code), Some(d)) => d.entry(&self.vals, code as usize).map_or(Value::Null, |e| Value::Keyword(Cow::Owned(e.into_owned()))),
+            (Some(code), Some(d)) => self.entry(d, code as usize).map_or(Value::Null, |e| Value::Keyword(Cow::Owned(e.into_owned()))),
             (Some(code), None) => value_of(&self.spec.kind, code),
+        }
+    }
+
+    /// Dictionary entry `i`: from the expanded entries when they fit (built on first use), else
+    /// rebuilt from the front coding.
+    fn entry<'s>(&'s self, d: &Dict, i: usize) -> Option<Cow<'s, [u8]>> {
+        match self.expanded.get_or_init(|| d.expand(&self.vals, EXPAND_RATIO.saturating_mul(self.vals.len()))) {
+            Some(x) => {
+                let lo = if i == 0 { 0 } else { *x.ends.get(i - 1)? };
+                Some(Cow::Borrowed(x.bytes.get(lo..*x.ends.get(i)?)?))
+            }
+            None => d.entry(&self.vals, i),
+        }
+    }
+
+    /// Dictionary entry `i` from the expanded entries if they were built, else rebuilt from the
+    /// front coding: what a merge reads (it builds no cache its memory doesn't count).
+    fn entry_uncached<'s>(&'s self, d: &Dict, i: usize) -> Option<Cow<'s, [u8]>> {
+        match self.expanded.get() {
+            Some(Some(x)) => {
+                let lo = if i == 0 { 0 } else { *x.ends.get(i - 1)? };
+                Some(Cow::Borrowed(x.bytes.get(lo..*x.ends.get(i)?)?))
+            }
+            _ => d.entry(&self.vals, i),
         }
     }
 
@@ -991,20 +1091,10 @@ impl ColumnData {
             }
             Some(c) if self.spec.multi => match self.elements(c, row) {
                 None => Value::Null,
-                Some(r) => {
-                    // no row decodes into more keyword bytes than the values section holds (a
-                    // builder never writes one; `check` refuses it): crafted bytes can't amplify
-                    let (mut out, mut bytes) = (Vec::with_capacity(r.len()), 0usize);
-                    for i in r {
-                        let e = self.element(c, i);
-                        bytes += if let Value::Keyword(k) = &e { k.len() } else { 0 };
-                        if bytes > self.vals.len() {
-                            return Value::Null;
-                        }
-                        out.push(e);
-                    }
-                    Value::Multi(Cow::Owned(out))
-                }
+                Some(r) => match self.elements_of(c, r, true) {
+                    Some(out) => Value::Multi(Cow::Owned(out.into_iter().map(Value::into_owned).collect())),
+                    None => Value::Null,
+                },
             },
             Some(c) => self.element(c, row),
         }
@@ -1067,15 +1157,15 @@ impl ColumnData {
     /// as `verify_deep` checks: nothing held whole but a keyword dictionary.
     pub(crate) fn check_deep(&self) -> io::Result<()> {
         self.check()?;
-        let entries: Vec<Vec<u8>> = match self.code.as_ref().and_then(|c| c.dict) {
-            Some(d) => (0..d.n).map(|i| d.entry(&self.vals, i).map(Cow::into_owned)).collect::<Option<_>>().ok_or_else(|| invalid("a column's dictionary is corrupt"))?,
-            None if self.spec.kind == ColumnKind::Keyword => Vec::new(),
-            None => Vec::new(),
-        };
-        let find = |_: usize, _: usize, k: &[u8]| entries.binary_search_by(|e| e.as_slice().cmp(k)).ok().map(|i| i as u64);
-        let bytes = dict_bytes(&entries);
-        let write = |w: &mut dyn Write| w.write_all(&bytes);
-        let plan = (self.tags[1] == DICT).then(|| DictPlan { len: bytes.len(), write: &write, code: &find });
+        // the dictionary re-encoded from its own entries, read in place (check found them
+        // ascending), codes found in it by binary search: nothing copied whole
+        let dict = self.code.as_ref().and_then(|c| c.dict);
+        let entry = |i: usize| dict.and_then(|d| d.entry(&self.vals, i)).ok_or_else(|| invalid("a column's dictionary is corrupt"));
+        let n = dict.map_or(0, |d| d.n);
+        let (body, index) = if dict.is_some() { write_dict(n, &entry, None)? } else { (0, Vec::new()) };
+        let write = |w: &mut dyn Write| write_planned_dict(n, body, &index, &entry, w);
+        let find = |_: usize, _: usize, k: &[u8]| dict.and_then(|d| d.find(&self.vals, k).ok()).map(|i| i as u64);
+        let plan = (self.tags[1] == DICT).then(|| DictPlan { len: dict_len(n, body), write: &write, code: &find });
         let [a, b, c, d] = self.sections();
         let mut sinks = [Same { want: a, at: 0, ok: true }, Same { want: b, at: 0, ok: true }, Same { want: c, at: 0, ok: true }, Same { want: d, at: 0, ok: true }];
         let [w, x, y, z] = &mut sinks;
@@ -1212,33 +1302,33 @@ impl ColumnData {
         let mut codes = [0u64; 64];
         let present = blk.codes(&mut codes) & valid;
         let nulls = valid & !present;
-        let rows = |test: &dyn Fn(u128) -> bool| {
+        fn rows(codes: &[u64; 64], present: u64, test: impl Fn(u64) -> bool) -> u64 {
             let (mut t, mut m) = (0u64, present);
             while m != 0 {
                 let r = m.trailing_zeros();
                 m &= m - 1;
-                t |= (test(codes[r as usize] as u128) as u64) << r;
+                t |= (test(codes[r as usize]) as u64) << r;
             }
             t
-        };
+        }
         match f {
             Filter::IsNull(_) => Some((nulls, 0)),
             Filter::Cmp { op, value, .. } if *value != Value::Null => {
                 let (below, upto) = self.bounds(value)?;
                 let t = match op {
-                    CmpOp::Eq => rows(&|x| below <= x && x < upto),
-                    CmpOp::Ne => rows(&|x| x < below || x >= upto),
-                    CmpOp::Lt => rows(&|x| x < below),
-                    CmpOp::Le => rows(&|x| x < upto),
-                    CmpOp::Gt => rows(&|x| x >= upto),
-                    CmpOp::Ge => rows(&|x| x >= below),
+                    CmpOp::Eq => rows(&codes, present, |x| { let x = x as u128; below <= x && x < upto }),
+                    CmpOp::Ne => rows(&codes, present, |x| { let x = x as u128; x < below || x >= upto }),
+                    CmpOp::Lt => rows(&codes, present, |x| { let x = x as u128; x < below }),
+                    CmpOp::Le => rows(&codes, present, |x| { let x = x as u128; x < upto }),
+                    CmpOp::Gt => rows(&codes, present, |x| { let x = x as u128; x >= upto }),
+                    CmpOp::Ge => rows(&codes, present, |x| { let x = x as u128; x >= below }),
                 };
                 Some((t, nulls))
             }
             Filter::In { values, .. } if values.is_empty() => Some((0, 0)),
             Filter::In { values, .. } => {
                 let sets: Vec<(u128, u128)> = values.iter().filter(|v| **v != Value::Null).map(|v| self.bounds(v)).collect::<Option<_>>()?;
-                let t = rows(&|x| sets.iter().any(|&(lo, hi)| lo <= x && x < hi));
+                let t = rows(&codes, present, |x| { let x = x as u128; sets.iter().any(|&(lo, hi)| lo <= x && x < hi) });
                 // a NULL among the constants: every non-matching row is UNKNOWN
                 let u = if values.contains(&Value::Null) { valid & !t } else { nulls };
                 Some((t, u))
@@ -1262,7 +1352,7 @@ impl ColumnData {
                         }
                     }
                 };
-                Some((rows(&|x| lo <= x && x < hi), nulls))
+                Some((rows(&codes, present, |x| { let x = x as u128; lo <= x && x < hi }), nulls))
             }
             _ => None,
         }
@@ -1275,20 +1365,9 @@ impl ColumnData {
     pub(crate) fn value_ref(&self, row: usize) -> Value<'_> {
         match &self.code {
             None => Value::decode_ref(&mut ColumnData::slice(&self.vals, &self.offs, row)).unwrap_or(Value::Null),
-            Some(c) if self.spec.multi => match self.elements(c, row) {
+            Some(c) if self.spec.multi => match self.elements(c, row).and_then(|r| self.elements_of(c, r, false)) {
                 None => Value::Null,
-                Some(r) => {
-                    let (mut out, mut bytes) = (Vec::with_capacity(r.len()), 0usize);
-                    for i in r {
-                        let e = self.element_ref(c, i);
-                        bytes += if let Value::Keyword(k) = &e { k.len() } else { 0 };
-                        if bytes > self.vals.len() {
-                            return Value::Null; // as `value`: no row decodes past the column's bytes
-                        }
-                        out.push(e);
-                    }
-                    Value::Multi(Cow::Owned(out))
-                }
+                Some(out) => Value::Multi(Cow::Owned(out)),
             },
             Some(c) => self.element_ref(c, row),
         }
@@ -1297,9 +1376,30 @@ impl ColumnData {
     fn element_ref(&self, c: &Coded, i: usize) -> Value<'_> {
         match (c.elems.get(&self.vals, i), &c.dict) {
             (None, _) => Value::Null,
-            (Some(code), Some(d)) => d.entry(&self.vals, code as usize).map_or(Value::Null, Value::Keyword),
+            (Some(code), Some(d)) => self.entry_uncached(d, code as usize).map_or(Value::Null, Value::Keyword),
             (Some(code), None) => value_of(&self.spec.kind, code).shorten(),
         }
+    }
+
+    /// The elements in `r`, keywords borrowed; None past the column's bytes: no row decodes into
+    /// more keyword bytes than the values section holds (a builder never writes one; `check`
+    /// refuses it), so crafted bytes can't amplify.
+    fn elements_of(&self, c: &Coded, r: std::ops::Range<usize>, cache: bool) -> Option<Vec<Value<'_>>> {
+        let (mut out, mut bytes, mut over) = (Vec::with_capacity(r.len()), 0usize, false);
+        c.elems.each(&self.vals, r, &mut |code| {
+            if over {
+                return;
+            }
+            let e = match (code, &c.dict) {
+                (None, _) => Value::Null,
+                (Some(k), Some(d)) => (if cache { self.entry(d, k as usize) } else { self.entry_uncached(d, k as usize) }).map_or(Value::Null, Value::Keyword),
+                (Some(k), None) => value_of(&self.spec.kind, k).shorten(),
+            };
+            bytes += if let Value::Keyword(k) = &e { k.len() } else { 0 };
+            over = bytes > self.vals.len();
+            out.push(e);
+        });
+        (!over).then_some(out)
     }
 
     /// A `DICT` column's code of element `j` (0 for a scalar) of row `row`.
@@ -1427,7 +1527,10 @@ pub(crate) fn merge_column_needs(columns: &[Option<&ColumnData>], live: usize) -
     } else {
         0
     };
-    4 * MERGE_BUFFER + stats + dict + 64 * 64
+    // a row is read whole: its elements' values (keywords borrowed, or rebuilt: each front-coded
+    // entry is at most `BIG_ENTRY`, and no row decodes past its column's bytes)
+    let widest = columns.iter().flatten().filter(|c| c.spec.multi).map(|c| (0..c.rows).map(|r| c.width(r)).max().unwrap_or(0)).max().unwrap_or(1);
+    4 * MERGE_BUFFER + stats + dict + 64 * 64 + 2 * widest * std::mem::size_of::<Value>()
 }
 
 /// Column `spec` of a merge: output row `i` is row `rows[i].2` of part `rows[i].1`, whose column
@@ -1605,13 +1708,22 @@ pub(crate) fn merge_column(spec: &ColumnSpec, impure: bool, inputs: &[Option<&Co
     }
 }
 
-/// The column as an encoder's source: what `check_deep` encodes again.
+/// The column as an encoder's source: what `check_deep` encodes again, read in place.
 impl Source for ColumnData {
     fn len(&self) -> usize {
         self.rows
     }
     fn get(&self, i: usize) -> Value<'_> {
-        self.value(i).shorten()
+        self.value_ref(i)
+    }
+}
+
+/// Refuses a schema with a column no segment could be read back with: a bare `NumericAny`
+/// (only a range's bound kind).
+pub(crate) fn check_kinds(columns: &[ColumnSpec]) -> io::Result<()> {
+    match columns.iter().position(|c| c.kind == ColumnKind::NumericAny) {
+        Some(i) => Err(crate::refuse("column-kind-unsupported", format!("column {i} is NumericAny, which is only a range's bound kind (numrange)"))),
+        None => Ok(()),
     }
 }
 

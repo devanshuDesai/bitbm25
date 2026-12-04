@@ -337,15 +337,17 @@ impl Value<'_> {
     /// a column holds (an array of ranges of scalars), so corrupt bytes can't exhaust the stack, and
     /// no array is allocated for more elements than there are bytes left.
     pub(crate) fn decode(b: &mut &[u8]) -> io::Result<Value<'static>> {
-        Value::decode_at(b, 2).map(Value::into_owned)
+        Value::decode_at(b, 2, &|k| Cow::Owned(k.to_vec()))
     }
 
     /// `decode`, keywords borrowed from `b`.
     pub(crate) fn decode_ref<'b>(b: &mut &'b [u8]) -> io::Result<Value<'b>> {
-        Value::decode_at(b, 2)
+        Value::decode_at(b, 2, &Cow::Borrowed)
     }
 
-    fn decode_at<'b>(b: &mut &'b [u8], depth: u32) -> io::Result<Value<'b>> {
+    /// The value at the front of `b`, each keyword's bytes kept as `kw` makes them (copied, or
+    /// borrowed from `b`).
+    fn decode_at<'b, 'o>(b: &mut &'b [u8], depth: u32, kw: &dyn Fn(&'b [u8]) -> Cow<'o, [u8]>) -> io::Result<Value<'o>> {
         fn take<'b>(b: &mut &'b [u8], n: usize) -> io::Result<&'b [u8]> {
             if b.len() < n {
                 return Err(bad_input("truncated value bytes"));
@@ -371,13 +373,13 @@ impl Value<'_> {
             10 => Value::Time(i64::from_le_bytes(arr(b)?)),
             11 => {
                 let n = u32::from_le_bytes(arr(b)?) as usize;
-                Value::Keyword(Cow::Borrowed(take(b, n)?))
+                Value::Keyword(kw(take(b, n)?))
             }
             12 | 13 if depth == 0 => return Err(bad_input("value bytes nested too deep")),
             12 => {
                 let f = take(b, 1)?[0];
                 let flags = RangeFlags { empty: f & 1 != 0, lower_inc: f & 2 != 0, upper_inc: f & 4 != 0, lower_inf: f & 8 != 0, upper_inf: f & 16 != 0 };
-                let (lower, upper) = (Value::decode_at(b, depth - 1)?, Value::decode_at(b, depth - 1)?);
+                let (lower, upper) = (Value::decode_at(b, depth - 1, kw)?, Value::decode_at(b, depth - 1, kw)?);
                 Value::Range(Box::new(RangeValue { lower, upper, flags }))
             }
             13 => {
@@ -385,7 +387,7 @@ impl Value<'_> {
                 if n > b.len() {
                     return Err(bad_input("value bytes claim more elements than they hold"));
                 }
-                let vs = (0..n).map(|_| Value::decode_at(b, depth - 1)).collect::<io::Result<Vec<_>>>()?;
+                let vs = (0..n).map(|_| Value::decode_at(b, depth - 1, kw)).collect::<io::Result<Vec<_>>>()?;
                 Value::Multi(Cow::Owned(vs))
             }
             t => return Err(bad_input(format!("unknown value tag {t}"))),

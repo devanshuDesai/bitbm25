@@ -63,14 +63,19 @@ mod order {
 
     #[test]
     fn numeric_any_only_inside_a_range() {
+        // a bare NumericAny column is refused with the schema (no segment could be read back)
         let s = schema(&[(K::NumericAny, false), (K::Range(Box::new(K::NumericAny)), false)]);
+        let mut o = BuildOptions::default();
+        o.schema = Some(s);
+        assert!(Builder::new(o).is_err());
+        let s = schema(&[(K::Range(Box::new(K::NumericAny)), false)]);
         let mut o = BuildOptions::default();
         o.schema = Some(s);
         let mut b = Builder::new(o).unwrap();
         let one = Value::Numeric(Decimal::Finite { digits: 15, scale: 1 });
-        assert!(b.add_row(1, &[None], &[one.clone()]).is_err(), "a bare NumericAny value is refused");
+        assert!(b.add_row(1, &[None], &[one.clone()]).is_err(), "a bare numeric in a numrange column is refused");
         let r = Value::Range(Box::new(bitbm25::RangeValue { lower: one, upper: Value::Numeric(Decimal::Finite { digits: 200, scale: 2 }), flags: Default::default() }));
-        b.add_row(1, &[None], &[Value::Null, r]).unwrap();
+        b.add_row(1, &[None], &[r]).unwrap();
         let _ = Cow::<[u8]>::Borrowed(&[]);
     }
 }
@@ -680,8 +685,10 @@ mod ordered {
         assert!(matches!(diagnostic(&e), Some(Diagnostic::Refused { id: "agg-memory-exceeded", .. })));
         let e = s.aggregate_by(&[Agg::Collect { col: 0, order: vec![], limit: None }], &[], 256 << 10, &mut AllVisible).unwrap_err();
         assert!(matches!(diagnostic(&e), Some(Diagnostic::Refused { id: "agg-memory-exceeded", .. })));
-        // a limited collect holds at most twice its limit
-        assert!(s.aggregate_by(&[Agg::Collect { col: 0, order: vec![SortKey::Column { col: 0, desc: true, nulls_first: false }], limit: Some(5) }], &[], 1 << 20, &mut AllVisible).is_ok() || true);
+        // a limited collect holds at most twice its limit, and is charged for no more
+        let top = s.aggregate_by(&[Agg::Collect { col: 0, order: vec![SortKey::Column { col: 0, desc: true, nulls_first: false }], limit: Some(5) }], &[], 64 << 10, &mut AllVisible).unwrap();
+        assert_eq!(top.groups[0].states[0].values, (99_995..100_000).rev().map(Value::Int).collect::<Vec<_>>());
+        assert!(s.aggregate_by(&[Agg::Collect { col: 0, order: vec![], limit: Some(usize::MAX) }], &[], 64 << 10, &mut AllVisible).is_err());
     }
 }
 
@@ -817,5 +824,89 @@ mod encoded {
         ] {
             assert_eq!(ids(&enc, f.clone()), ids(&plain, f.clone()), "{f:?}");
         }
+    }
+}
+
+/// Codex round 3 on the built code.
+mod review {
+    use super::groups::same;
+    use super::*;
+    use bitbm25::{agg_reference_by, diagnostic, Agg, AllVisible, CmpOp, Diagnostic, Filter, GroupKey, IntWidth};
+
+    fn one_col(kind: K, vals: Vec<Value<'static>>) -> (Schema, Vec<Row>, Search) {
+        let s = schema(&[(kind, false)]);
+        let rows: Vec<Row> = vals.into_iter().enumerate().map(|(i, v)| Row { id: i as u64 + 1, texts: vec![Some(vec!["x".into()])], values: vec![v], excluded: false }).collect();
+        let search = Search::new(vec![build_rows(&s, &rows)], Pred::True).unwrap();
+        (s, rows, search)
+    }
+
+    #[test]
+    fn nested_coalesce_is_postgres() {
+        let (s, rows, search) = one_col(K::Int, vec![Value::Null, Value::Int(7)]);
+        // coalesce(coalesce(c, 1), 2): 1 for the NULL row, never 2
+        let k = GroupKey::Coalesce(Box::new(GroupKey::Coalesce(Box::new(GroupKey::Column(0)), Value::Int(1))), Value::Int(2));
+        let out = search.aggregate_by(&[Agg::Count(None)], &[k.clone()], usize::MAX, &mut AllVisible).unwrap();
+        let keys: Vec<Value> = out.groups.iter().map(|g| g.key[0].clone()).collect();
+        assert_eq!(keys, vec![Value::Int(1), Value::Int(7)]);
+        assert!(same(&out, &agg_reference_by(&rows, &s, &Pred::True, &[Agg::Count(None)], &[k]).unwrap()));
+        // an outer constant of another kind than the inner key's output is refused
+        let bad = GroupKey::Coalesce(Box::new(GroupKey::Coalesce(Box::new(GroupKey::IntDiv { col: 0, sub: None, div: 2, width: IntWidth::I8 }), Value::Int(1))), Value::Float(2.0));
+        assert!(search.aggregate_by(&[Agg::Count(None)], &[bad], usize::MAX, &mut AllVisible).is_err());
+    }
+
+    #[test]
+    fn ordered_states_never_subtract_and_facets_reorder() {
+        let (_, _, search) = one_col(K::Int, (0..10).map(Value::Int).collect());
+        for a in [Agg::Percentile { col: 0, fractions: vec![0.5], cont: false }, Agg::Collect { col: 0, order: vec![], limit: None }] {
+            let mut x = search.aggregate_by(&[a.clone()], &[], usize::MAX, &mut AllVisible).unwrap();
+            let y = x.clone();
+            assert!(x.subtract(&y).is_err(), "{a:?}");
+        }
+        let kw = |x: &str| Value::Keyword(Cow::Owned(x.as_bytes().to_vec()));
+        let s = schema(&[(K::Keyword, false)]);
+        let rows: Vec<Row> = ["a", "a", "a", "b", "b"].iter().enumerate().map(|(i, x)| Row { id: i as u64, texts: vec![Some(vec!["x".into()])], values: vec![kw(x)], excluded: false }).collect();
+        let run = |rs: &[Row]| Search::new(vec![build_rows(&s, rs)], Pred::True).unwrap().aggregate_by(&[Agg::Facet(0)], &[], usize::MAX, &mut AllVisible).unwrap();
+        let mut all = run(&rows);
+        all.subtract(&run(&rows[..2])).unwrap();
+        assert_eq!(all.groups[0].states[0].buckets, vec![(kw("b"), 2), (kw("a"), 1)]);
+    }
+
+    #[test]
+    fn numeric_percentiles_raise_float8_range_errors() {
+        let dec = |d: i128, sc: i16| Value::Numeric(Decimal::Finite { digits: d, scale: sc });
+        for v in [dec(1, -1000), dec(1, 1000)] {
+            let (_, _, search) = one_col(K::Numeric { scale: if v == dec(1, -1000) { -1000 } else { 1000 } }, vec![v]);
+            let e = search.aggregate_by(&[Agg::Percentile { col: 0, fractions: vec![0.5], cont: true }], &[], usize::MAX, &mut AllVisible).unwrap_err();
+            assert!(matches!(diagnostic(&e), Some(Diagnostic::Refused { id: "pushed-expression-error", .. })), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn deep_wrappers_are_refused() {
+        let (_, _, search) = one_col(K::Int, vec![Value::Int(1)]);
+        let mut a = Agg::Count(None);
+        for _ in 0..10_000 {
+            a = Agg::Filtered(Box::new(a), Pred::True);
+        }
+        let e = search.aggregate_by(&[a], &[], usize::MAX, &mut AllVisible).unwrap_err();
+        assert!(matches!(diagnostic(&e), Some(Diagnostic::Refused { id: "query-too-deep", .. })));
+        let mut k = GroupKey::Column(0);
+        for _ in 0..10_000 {
+            k = GroupKey::Coalesce(Box::new(k), Value::Int(0));
+        }
+        assert!(search.aggregate_by(&[Agg::Count(None)], &[k], usize::MAX, &mut AllVisible).is_err());
+        let mut p = Pred::Filter(Filter::Cmp { col: 0, op: CmpOp::Gt, value: Value::Int(0) });
+        for _ in 0..10_000 {
+            p = Pred::Not(Box::new(p));
+        }
+        let e = search.aggregate_by(&[Agg::Filtered(Box::new(Agg::Count(None)), p)], &[], usize::MAX, &mut AllVisible).unwrap_err();
+        assert!(matches!(diagnostic(&e), Some(Diagnostic::Refused { id: "query-too-deep", .. })));
+    }
+
+    #[test]
+    fn huge_fraction_lists_are_charged() {
+        let (_, _, search) = one_col(K::Int, vec![Value::Int(1)]);
+        let e = search.aggregate_by(&[Agg::Percentile { col: 0, fractions: vec![0.5; 1_000_000], cont: true }], &[], 1 << 20, &mut AllVisible).unwrap_err();
+        assert!(matches!(diagnostic(&e), Some(Diagnostic::Refused { id: "agg-memory-exceeded", .. })));
     }
 }
