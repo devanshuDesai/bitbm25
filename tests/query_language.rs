@@ -498,5 +498,9 @@ mod review {
         // different patterns that expand alike may share one occurrence, in the index as in the matcher
         assert_eq!(ids("(ab* AND abc*) WITHIN 5"), [2, 3]);
         assert_eq!(ids("(ab* AND abc*) NEAR/5 x"), Vec::<u64>::new());
+        // hand-built: a wrap that keeps two groups apart must not merge one with a third
+        let pre = |p: &str| bitbm25::Span::Slot(Query::Unscored { inner: Box::new(Query::Prefix(p.into())), src: None });
+        let q = Query::Span(Box::new(bitbm25::Span::Unordered(vec![pre("a"), pre("ab"), bitbm25::Span::Or(vec![pre("a")])])));
+        assert!(agree(&parts, &s, &all, &Pred::Leaf { field: 0, query: q, weight: Weighting::Bm25 }) > 0);
     }
 }

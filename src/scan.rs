@@ -375,9 +375,8 @@ impl<'a, 's> Scan<'a, 's> {
         matched & !self.seg.del.get(b as usize).copied().unwrap_or(0) // the column filters come after the bounds
     }
 
-    /// The rows among `rows` of block `b` (whose terms `cur` holds, every one of `p`'s among them)
-    /// where `p`'s terms stand as it asks. Wave 2's span relations are added here.
-    /// Rows among `rows` of block `b` where positional node `p`, of text field `field`, holds.
+    /// The rows among `rows` of block `b` (whose terms `cur` holds) where positional node `p`, of
+    /// text field `field`, holds: a phrase, a span, or `*`.
     pub(crate) fn positional(&self, b: u32, rows: u64, field: u16, p: &PosNode) -> u64 {
         let rows = rows & valid_rows(self.seg.idx, b);
         match p {

@@ -143,7 +143,7 @@ pub(crate) struct Prog {
     disjoint: usize, // parts in all the disjoint forms' orders
 }
 
-/// Most parts the disjoint forms of a query's spans may take in all (orders times children).
+/// Most parts the disjoint forms of one span may take in all (orders times children).
 const MAX_DISJOINT_PARTS: usize = 1 << 16;
 
 /// Each child's group: the index of the first child of the same shape (`shape`), found by
@@ -167,20 +167,15 @@ pub(crate) fn shape(s: &Span) -> String {
 /// before stay equal (expansion is deterministic), so the index, the matcher and the oracle group
 /// alike.
 pub(crate) fn keep_groups(before: &[Span], after: &mut [Span]) {
-    let (gb, ga) = (groups(before), groups(after));
-    // per group before, how many other groups before it share its shape after
-    let mut wraps = vec![0usize; before.len()];
-    let mut seen: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
-    for i in 0..before.len() {
-        if gb[i] == i {
-            let others = seen.entry(ga[i]).or_default();
-            wraps[i] = others.len();
-            others.push(i);
-        }
-    }
-    for i in 0..after.len() {
-        for _ in 0..wraps[gb[i]] {
-            after[i] = Span::Or(vec![std::mem::replace(&mut after[i], Span::Empty)]);
+    let gb = groups(before);
+    // Until the groups after are the groups before: the first child that joined an earlier group
+    // it wasn't in has its whole group wrapped once more (a wrap can meet yet another group's
+    // shape, so this repeats; each round wraps one group, at most children² rounds in all).
+    for _ in 0..after.len() * after.len() + 1 {
+        let ga = groups(after);
+        let Some(i) = (0..after.len()).find(|&i| ga[i] < gb[i]) else { return };
+        for j in (0..after.len()).filter(|&j| gb[j] == gb[i]) {
+            after[j] = Span::Or(vec![std::mem::replace(&mut after[j], Span::Empty)]);
         }
     }
 }
@@ -313,7 +308,7 @@ impl Prog {
                 });
                 self.disjoint += orders.len() * ks.len();
                 if self.disjoint > MAX_DISJOINT_PARTS {
-                    return Err(crate::refuse("query-too-many-patterns", format!("a query's unordered spans under gap filters may take {MAX_DISJOINT_PARTS} parts in all in their disjoint forms")));
+                    return Err(crate::refuse("query-too-many-patterns", format!("a span's unordered parts under gap filters may take {MAX_DISJOINT_PARTS} parts in all in their disjoint forms")));
                 }
                 N::Disjoint(orders)
             }
@@ -515,8 +510,10 @@ fn ordered<V: AsRef<[Iv]>>(vs: &[V], out: &mut Vec<Iv>) {
         out.extend(first.iter().map(|iv| (iv.0, iv.1, 0)));
         return;
     }
-    // for each first part, the earliest-ending chain (each later part the first starting after)
-    let mut at = vec![0usize; vs.len()];
+    // for each first part, the earliest-ending chain (each later part the first starting after);
+    // once a part is the one the previous chain chose, the rest of the chain is the same, so
+    // the pointers' moves bound the work: linear in the parts
+    let (mut at, mut prev, mut prev_end) = (vec![0usize; vs.len()], vec![usize::MAX; vs.len()], 0);
     'outer: for x in first {
         let mut end = x.1;
         for (c, v) in vs.iter().enumerate().skip(1) {
@@ -527,8 +524,14 @@ fn ordered<V: AsRef<[Iv]>>(vs: &[V], out: &mut Vec<Iv>) {
             if at[c] == v.len() {
                 break 'outer; // later first parts end later still: none completes
             }
+            if at[c] == prev[c] {
+                end = prev_end;
+                break;
+            }
+            prev[c] = at[c];
             end = v[at[c]].1;
         }
+        prev_end = end;
         out.push((x.0, end, 0));
     }
     minimize(out);
@@ -551,26 +554,36 @@ fn ordered<V: AsRef<[Iv]>>(vs: &[V], out: &mut Vec<Iv>) {
 /// `Unordered` over groups of structurally equal children (an antichain and how many children
 /// share it): one interval per child, distinct within a group, overlapping across groups.
 fn unordered(groups: &[(Vec<Iv>, usize)], out: &mut Vec<Iv>) {
-    let mut starts: Vec<u32> = groups.iter().flat_map(|(v, _)| v.iter().map(|iv| iv.0)).collect();
-    starts.sort_unstable();
-    starts.dedup();
-    // for each start s, every group's first m intervals starting at or after s: the tightest
-    // choice whose leftmost part starts at s or later
+    if groups.is_empty() || groups.iter().any(|(v, m)| v.len() < *m) {
+        return;
+    }
+    // every interval's start, with its group, ascending
+    let mut events: Vec<(u32, usize)> = groups.iter().enumerate().flat_map(|(g, (v, _))| v.iter().map(move |iv| (iv.0, g))).collect();
+    events.sort_unstable();
+    // For each start s, every group's first m intervals starting at or after s: the tightest
+    // choice whose leftmost part starts at s (some group has an interval there). Each group's
+    // m-th end only grows with s, so the largest of them is kept as a running maximum, and only
+    // the groups whose intervals s passes move: linear after the sort.
     let mut at = vec![0usize; groups.len()];
-    'outer: for s in starts {
-        let (mut lo, mut hi) = (u32::MAX, 0);
-        for (g, (v, m)) in groups.iter().enumerate() {
-            while at[g] < v.len() && v[at[g]].0 < s {
-                at[g] += 1;
-            }
+    let mut hi = groups.iter().map(|(v, m)| v[m - 1].1).max().expect("a group");
+    let mut passed = 0; // events starting before the start at hand
+    let mut k = 0;
+    while k < events.len() {
+        let s = events[k].0;
+        while passed < events.len() && events[passed].0 < s {
+            let g = events[passed].1;
+            let (v, m) = &groups[g];
+            at[g] += 1;
             if at[g] + m > v.len() {
-                break 'outer;
+                minimize(out);
+                return; // this group can't supply m parts from here on
             }
-            lo = lo.min(v[at[g]].0);
             hi = hi.max(v[at[g] + m - 1].1);
+            passed += 1;
         }
-        if !groups.is_empty() {
-            out.push((lo, hi, 0));
+        out.push((s, hi, 0));
+        while k < events.len() && events[k].0 == s {
+            k += 1;
         }
     }
     minimize(out);
@@ -785,6 +798,49 @@ mod tests {
         assert_eq!(on(&Window(PosFilter::LastWords(1), b(t("a"))), "x a a"), [(2, 2)]);
         assert_eq!(on(&AllAt(vec![Query::Term("a".into())]), "a"), [(0, 0)]);
         assert_eq!(on(&Empty, "a"), []);
+    }
+
+    /// Rows holding every child's term: the work grows with the positions, not their product
+    /// with the children.
+    #[test]
+    fn wide_spans_are_linear() {
+        let k = 10_000;
+        let names: Vec<String> = (0..k).map(|i| format!("w{i}")).collect();
+        // Unordered of 10,000 children over a row of 100,000 positions
+        let span = Unordered(names.iter().map(|n| t(n)).collect());
+        let p = span.compile(&mut |q| match q {
+            Query::Term(n) => n[1..].parse().unwrap(),
+            _ => unreachable!(),
+        }).unwrap();
+        let lists: Vec<Vec<u32>> = (0..k).map(|i| (0..10).map(|r| (r * k + i) as u32).collect()).collect();
+        let t0 = std::time::Instant::now();
+        assert!(p.eval(&mut Scratch::default(), &|s| lists[s].as_slice(), (10 * k) as u32, (10 * k) as u32));
+        // Ordered of 5,001 parts: 50,000 `a`s, then w1..w5000
+        let words: Vec<Span> = std::iter::once(t("a")).chain((1..=5000).map(|i| t(&format!("w{i}")))).collect();
+        let p = Ordered(words).compile(&mut |q| match q {
+            Query::Term(n) if n == "a" => 0,
+            Query::Term(n) => n[1..].parse().unwrap(),
+            _ => unreachable!(),
+        }).unwrap();
+        let mut lists = vec![(0..50_000).collect::<Vec<u32>>()];
+        lists.extend((1..=5000u32).map(|i| vec![50_000 + i - 1]));
+        assert!(p.eval(&mut Scratch::default(), &|s| lists[s].as_slice(), 55_000, 55_000));
+        assert!(t0.elapsed().as_secs_f64() < 1.0, "{:?}", t0.elapsed());
+    }
+
+    /// A child that a wrap made equal to a third, different child is wrapped again.
+    #[test]
+    fn keep_groups_never_merges() {
+        let pre = |p: &str| Slot(Query::Prefix(p.into()));
+        let abc = || Slot(Query::Or(vec![Query::Term("abc".into())]));
+        let before = vec![pre("a"), pre("ab"), Or(vec![pre("a")])];
+        let mut after = vec![abc(), abc(), Or(vec![abc()])];
+        keep_groups(&before, &mut after);
+        assert_eq!(groups(&after), [0, 1, 2]);
+        let before = vec![pre("a"), pre("a"), pre("ab")];
+        let mut after = vec![abc(), abc(), abc()];
+        keep_groups(&before, &mut after);
+        assert_eq!(groups(&after), [0, 0, 2]);
     }
 
     #[test]

@@ -24,8 +24,8 @@ pub struct TinqlOptions {
     /// Fuzzy terms count a swap of neighbours as one edit (ParadeDB's `transposition_cost_one`)
     /// rather than two (TIN's).
     pub fuzzy_transpositions: bool,
-    /// The field's index analyzer's longest term (`Analyzer::max_token`), if it cuts longer ones:
-    /// a pattern literal longer than this can match no stored term whole.
+    /// The longest term the field's index analyzer keeps, in bytes (its `maxtoken=` setting), if it
+    /// cuts longer ones: a pattern literal longer than this can match no stored term whole.
     pub index_max_token: Option<usize>,
 }
 
@@ -122,6 +122,8 @@ enum PPart {
     Gap(u32),
     /// `[...]`: its tokens, lexed as a list's.
     Slot(Vec<Tok>, Range<usize>),
+    /// A slot's items, parsed (at the depth the phrase stands at).
+    Items(Vec<Ast>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -783,6 +785,19 @@ impl Parser {
             Some(T::Kw(Kw::At)) if self.word_is(1, "LEAST") => Err(unsupported("AT LEAST n OF is", span.start..self.toks[self.at + 1].span.end)),
             Some(T::Phrase { parts, slop }) => {
                 self.at += 1;
+                // each slot's items, parsed one level deeper than the phrase
+                let parts = parts
+                    .into_iter()
+                    .map(|p| match p {
+                        PPart::Slot(toks, at) => {
+                            self.deeper()?;
+                            let items = slot_items(&toks, at.end, self.depth);
+                            self.depth -= 1;
+                            Ok(PPart::Items(items?))
+                        }
+                        p => Ok(p),
+                    })
+                    .collect::<io::Result<Vec<PPart>>>()?;
                 Ok(Ast::Phrase { parts, slop })
             }
             Some(T::Kw(Kw::Matches)) => {
@@ -867,8 +882,8 @@ impl Parser {
 }
 
 /// A phrase slot's items, parsed from its tokens as a list's.
-fn slot_items(toks: &[Tok], end: usize) -> io::Result<Vec<Ast>> {
-    let mut p = Parser { toks: toks.to_vec(), at: 0, end, depth: 1 };
+fn slot_items(toks: &[Tok], end: usize, depth: usize) -> io::Result<Vec<Ast>> {
+    let mut p = Parser { toks: toks.to_vec(), at: 0, end, depth };
     let mut items = Vec::new();
     while p.at < p.toks.len() {
         match p.peek() {
@@ -1197,8 +1212,8 @@ impl Lower<'_> {
                         gap = 0;
                     }
                 }
-                PPart::Slot(toks, at) => {
-                    let items = slot_items(toks, at.end)?;
+                PPart::Slot(..) => unreachable!("the parser parses a phrase's slots"),
+                PPart::Items(items) => {
                     let alts: Vec<Option<Span>> = items.iter().map(|i| self.span(i, false)).collect::<io::Result<_>>()?;
                     // a slot of stopwords alone drops out of the phrase (any `_` before it stands)
                     if let Some(s) = join(alts, Span::Or) {
@@ -1428,7 +1443,7 @@ mod tests {
     fn pathological_text_is_refused() {
         let run = || {
             let deep = |open: &str, close: &str| format!("{}a{}", open.repeat(10_000), close.repeat(10_000));
-            let texts = [deep("(", ")"), deep("[", "]"), format!("\"{}a{}\"", "[".repeat(10_000), "]".repeat(10_000)), "a NEAR/1 ".repeat(120_000) + "a", format!("MATCHES {}", "(".repeat(10_000)), format!("\"{}a\"", "a _ ".repeat(50_000))];
+            let texts = [deep("(", ")"), deep("[", "]"), format!("\"{}a{}\"", "[".repeat(10_000), "]".repeat(10_000)), format!("{}\"[{}a{}]\"{}", "(".repeat(59), "[".repeat(59), "]".repeat(59), ")".repeat(59)), "a NEAR/1 ".repeat(120_000) + "a", format!("MATCHES {}", "(".repeat(10_000)), format!("\"{}a\"", "a _ ".repeat(50_000))];
             for text in texts {
                 let t0 = std::time::Instant::now();
                 let e = parse(&ws(), PositionGaps::Collapse, &text, &TinqlOptions::default()).expect_err(&text[..30]);

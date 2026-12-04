@@ -65,8 +65,8 @@ pub enum Query {
     /// Every row whose field is not NULL, whatever its text; it scores nothing. Only the whole of a
     /// leaf's query (optionally under `Boost`): with a constant score, a leaf that holds no terms.
     All,
-    /// Rows where this span expression has an interval (see `Span`). Needs positions unless it
-    /// is one position wide.
+    /// Rows where this span expression has an interval (see `Span`). Needs positions (TINQL lowers
+    /// a span with no positional part to a plain query instead).
     Span(Box<Span>),
     /// Matches as `inner`; none of its terms score. `src` is where it came from in the query
     /// text, which an error found later (an expansion limit) points at.
@@ -173,12 +173,10 @@ impl Query {
         Ok(q)
     }
 
-    /// Reads TIN's query language, the subset this engine answers (see `tin.rs`): juxtaposition and
-    /// `AND` intersect, `OR` unites, `AND NOT` excludes, `( )` groups, `[a, b]` is `a OR b` and
-    /// `ALL OF [a b]` is `a AND b`; `CONTAINS a` is `a`. Keywords are upper case. A word goes through
-    /// `analyzer`: one that yields no terms is dropped, and one that yields several is refused (TIN
-    /// reads it as a phrase). Every other TIN construct is refused with an error naming it, so a
-    /// valid TIN query either means here what it means in TIN or fails. Errors are `InvalidInput`.
+    /// Reads TINQL (see `tin.rs` and `parse_tin_field`) for a field with `Collapse` gaps and the
+    /// default options. A word that yields several terms is a phrase; one removed by stopwords
+    /// alone drops out; one that yields no term otherwise matches nothing. Boosts and `AT LEAST`
+    /// are refused (`tinql-unsupported-construct`). Errors are `InvalidInput`.
     pub fn parse_tin(analyzer: &Analyzer, text: &str) -> io::Result<Query> {
         Query::parse_tin_field(analyzer, PositionGaps::Collapse, text, &crate::TinqlOptions::default())
     }
@@ -849,10 +847,11 @@ impl Edits {
     /// The distance test for one term without keeping its rows: three full rows.
     fn alone(&self, text: &str) -> bool {
         let n = self.term.len();
-        let (far, mut before, mut last): (u32, Vec<u32>, Vec<u32>) = (self.max + 1, Vec::new(), (0..=n as u32).collect());
+        let (far, mut before, mut last): (u32, Vec<u32>, Vec<u32>) = (self.max + 1, vec![self.max + 1; n + 1], (0..=n as u32).collect());
         let mut prev = None;
+        let mut row = vec![far; n + 1];
         for (i, c) in text.chars().enumerate().map(|(i, c)| (i + 1, c)) {
-            let mut row = vec![far; n + 1];
+            row.iter_mut().for_each(|x| *x = far);
             row[0] = (i as u64).min(far as u64) as u32;
             for j in 1..=n {
                 let mut e = last[j - 1].saturating_add((c != self.term[j - 1]) as u32).min(last[j].saturating_add(1)).min(row[j - 1].saturating_add(1));
@@ -864,7 +863,9 @@ impl Edits {
             if row.iter().all(|&x| x >= far) {
                 return false;
             }
-            (before, last, prev) = (last, row, Some(c));
+            std::mem::swap(&mut before, &mut last); // three rows, reused
+            std::mem::swap(&mut last, &mut row);
+            prev = Some(c);
         }
         last[n] <= self.max
     }
@@ -1436,6 +1437,13 @@ mod tests {
         assert!(hits(&fuzzy(&"a".repeat(256), 256, 0, false), "bb"));
         assert!(!hits(&fuzzy(&"a".repeat(256), 255, 0, false), "bb"));
         assert!(hits(&fuzzy("abc", 0, 0, false), "abc") && !hits(&fuzzy("abc", 0, 0, false), "abd"));
+        // rows too large to keep: a term tested alone, in three rows
+        let lit: String = (0..256).map(|i| if i % 3 == 0 { 'b' } else { 'a' }).collect();
+        for (len, max) in [(17_200, 17_000), (17_200, 16_950), (17_300, 17_100)] {
+            let other: String = (0..len).map(|i| if i % 5 == 0 { 'b' } else { 'a' }).collect();
+            let want = crate::tests::edits(&chars(&lit), &chars(&other), false) <= max as usize;
+            assert_eq!(hits(&fuzzy(&lit, max, 0, false), &other), want, "{len} {max}");
+        }
     }
 
     #[test]
