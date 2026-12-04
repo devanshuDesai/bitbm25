@@ -97,6 +97,9 @@ pub enum ColumnKind {
     Keyword,
     /// A range over a scalar kind.
     Range(Box<ColumnKind>),
+    /// `numeric` with no fixed scale: each value carries its own (`numrange`'s bounds). Only
+    /// inside `Range`; a column of it alone holds nothing but NULLs.
+    NumericAny,
 }
 
 /// How a covered column is declared at build.
@@ -323,8 +326,8 @@ impl Value<'_> {
 
 /// SQL order of two non-NULL values of the same kind, as Postgres's default btree operators give
 /// it (the spec's frozen table): NaN equals NaN and sorts above every other float, `-0.0` equals
-/// `0.0`; numerics are exact, `-Infinity` < finite < `+Infinity` < `NaN`; keywords bytewise. None
-/// for NULL, for values of different kinds, and for ranges and arrays (no order pushed down).
+/// `0.0`; numerics are exact, `-Infinity` < finite < `+Infinity` < `NaN`; keywords bytewise;
+/// ranges by `range_cmp`. None for NULL, for values of different kinds, and for arrays.
 pub(crate) fn pg_cmp(a: &Value, b: &Value) -> Option<Ordering> {
     Some(match (a, b) {
         (Value::Int(a), Value::Int(b)) => a.cmp(b),
@@ -340,8 +343,56 @@ pub(crate) fn pg_cmp(a: &Value, b: &Value) -> Option<Ordering> {
         (Value::Date(a), Value::Date(b)) => a.cmp(b),
         (Value::Time(a), Value::Time(b)) => a.cmp(b),
         (Value::Keyword(a), Value::Keyword(b)) => a.cmp(b),
+        (Value::Range(a), Value::Range(b)) => range_cmp(a, b),
         _ => return None,
     })
+}
+
+/// One bound of a range, as `rangetypes.c` compares them.
+pub(crate) struct Bound<'a, 'v> {
+    pub(crate) val: &'a Value<'v>,
+    pub(crate) inf: bool,
+    pub(crate) inc: bool,
+    pub(crate) lower: bool,
+}
+
+pub(crate) fn lower<'a, 'v>(r: &'a RangeValue<'v>) -> Bound<'a, 'v> {
+    Bound { val: &r.lower, inf: r.flags.lower_inf, inc: r.flags.lower_inc, lower: true }
+}
+
+pub(crate) fn upper<'a, 'v>(r: &'a RangeValue<'v>) -> Bound<'a, 'v> {
+    Bound { val: &r.upper, inf: r.flags.upper_inf, inc: r.flags.upper_inc, lower: false }
+}
+
+/// `range_cmp_bounds`: an infinite lower bound first, an infinite upper last; at equal values an
+/// inclusive lower before an exclusive one, an exclusive upper before an inclusive one.
+pub(crate) fn cmp_bounds(a: &Bound, b: &Bound) -> Ordering {
+    let side = |x: &Bound| if x.lower { Ordering::Less } else { Ordering::Greater };
+    match (a.inf, b.inf) {
+        (true, true) => return if a.lower == b.lower { Ordering::Equal } else { side(a) },
+        (true, false) => return side(a),
+        (false, true) => return side(b).reverse(),
+        _ => {}
+    }
+    match cmp(a.val, b.val) {
+        Ordering::Equal => match (a.inc, b.inc) {
+            (false, false) if a.lower == b.lower => Ordering::Equal,
+            (false, false) | (false, true) => side(a).reverse(),
+            (true, false) => side(b),
+            (true, true) => Ordering::Equal,
+        },
+        o => o,
+    }
+}
+
+/// `range_cmp`: empty ranges first, then by lower bound, then by upper bound.
+pub(crate) fn range_cmp(a: &RangeValue, b: &RangeValue) -> Ordering {
+    match (a.flags.empty, b.flags.empty) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        _ => cmp_bounds(&lower(a), &lower(b)).then_with(|| cmp_bounds(&upper(a), &upper(b))),
+    }
 }
 
 /// `pg_cmp` says equal.
@@ -556,8 +607,27 @@ mod tests {
         // across kinds, and kinds without an order the engine pushes down
         assert_eq!(pg_cmp(&Value::Int(1), &Value::Date(1)), None);
         assert_eq!(pg_cmp(&Value::Null, &Value::Null), None);
-        let r = Value::Range(Box::new(range(Some(1), Some(2), true, false)));
-        assert_eq!(pg_cmp(&r, &r), None);
+        let a = Value::Multi(vec![Value::Int(1)].into());
+        assert_eq!(pg_cmp(&a, &a), None);
+    }
+
+    #[test]
+    fn range_order() {
+        let r = |lo: Option<i64>, hi: Option<i64>, li: bool, ui: bool| Value::Range(Box::new(range(lo, hi, li, ui)));
+        let empty = Value::Range(Box::new(RangeValue { lower: Value::Null, upper: Value::Null, flags: RangeFlags { empty: true, ..Default::default() } }));
+        let lt = |a: &Value, b: &Value| assert_eq!(pg_cmp(a, b), Some(Less), "{a:?} < {b:?}");
+        lt(&empty, &r(None, None, false, false));
+        lt(&r(None, Some(1), false, false), &r(Some(0), Some(1), true, false));
+        lt(&r(Some(1), Some(2), true, false), &r(Some(1), Some(2), false, false));
+        lt(&r(Some(1), Some(2), true, false), &r(Some(1), Some(2), true, true));
+        lt(&r(Some(1), Some(5), true, true), &r(Some(1), None, true, false));
+        lt(&r(Some(1), Some(5), false, false), &r(Some(2), Some(3), true, false));
+        assert_eq!(pg_cmp(&empty, &empty), Some(Equal));
+        let x = r(Some(1), Some(2), true, false);
+        assert_eq!(pg_cmp(&x, &x), Some(Equal));
+        let num = |lo: Value<'static>, hi: Value<'static>| Value::Range(Box::new(RangeValue { lower: lo, upper: hi, flags: RangeFlags { lower_inc: true, ..Default::default() } }));
+        assert_eq!(pg_cmp(&num(dec(10, 1), dec(2, 0)), &num(dec(100, 2), dec(20, 1))), Some(Equal));
+        lt(&num(dec(10, 1), dec(2, 0)), &num(dec(10, 1), Value::Numeric(Decimal::PosInf)));
     }
 
     #[test]

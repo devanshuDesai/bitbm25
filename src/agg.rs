@@ -449,12 +449,17 @@ pub(crate) use reference::reference;
 // ---- The engine's grouping.
 
 /// `v`'s group key bytes: values Postgres holds equal get the same bytes (NaN with NaN, -0.0 with
-/// 0.0, 1.0 with 1.00).
-fn canon(v: &Value) -> Vec<u8> {
+/// 0.0, 1.0 with 1.00; ranges bound by bound, arrays element by element).
+pub(crate) fn canon(v: &Value) -> Vec<u8> {
     let mut b = Vec::new();
+    canon_into(v, &mut b);
+    b
+}
+
+fn canon_into(v: &Value, b: &mut Vec<u8>) {
     match v {
-        Value::Float(f) if f.is_nan() => Value::Float(f64::NAN).encode(&mut b),
-        Value::Float(f) if *f == 0.0 => Value::Float(0.0).encode(&mut b),
+        Value::Float(f) if f.is_nan() => Value::Float(f64::NAN).encode(b),
+        Value::Float(f) if *f == 0.0 => Value::Float(0.0).encode(b),
         Value::Numeric(Decimal::Finite { digits, scale }) => {
             let (mut d, mut s) = (*digits, *scale as i32);
             while d != 0 && d % 10 == 0 {
@@ -463,12 +468,24 @@ fn canon(v: &Value) -> Vec<u8> {
             if d == 0 {
                 s = 0;
             }
+            b.push(3);
             b.extend_from_slice(&d.to_le_bytes());
             b.extend_from_slice(&s.to_le_bytes());
         }
-        v => v.encode(&mut b),
+        Value::Range(r) if r.flags.empty => b.extend([12, 1]), // every empty range is one
+        Value::Range(r) => {
+            let f = r.flags;
+            b.extend([12, (f.lower_inc as u8) << 1 | (f.upper_inc as u8) << 2 | (f.lower_inf as u8) << 3 | (f.upper_inf as u8) << 4]);
+            canon_into(&r.lower, b);
+            canon_into(&r.upper, b);
+        }
+        Value::Multi(els) => {
+            b.push(13);
+            b.extend((els.len() as u32).to_le_bytes());
+            els.iter().for_each(|e| canon_into(e, b));
+        }
+        v => v.encode(b),
     }
-    b
 }
 
 /// Groups and their accumulators while `Search::aggregate` runs.

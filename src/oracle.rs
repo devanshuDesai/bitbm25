@@ -487,6 +487,7 @@ fn domain(kind: &crate::ColumnKind) -> Vec<Value<'static>> {
             v.extend([Decimal::NaN, Decimal::PosInf, Decimal::NegInf].map(Value::Numeric));
             v
         }
+        K::NumericAny => [dec(-15, 1), dec(10, 1), dec(100, 2), dec(15, 1), dec(2, 0), dec(10i128.pow(38) - 1, 38)].into_iter().chain([Decimal::NaN, Decimal::PosInf, Decimal::NegInf].map(Value::Numeric)).collect(),
         K::Bool => vec![Value::Bool(false), Value::Bool(true)],
         K::Uuid => vec![Value::Uuid([0; 16]), Value::Uuid([7; 16]), Value::Uuid([0xff; 16])],
         K::Date => [i32::MIN, -1, 0, 1, 9000, i32::MAX].map(Value::Date).to_vec(),

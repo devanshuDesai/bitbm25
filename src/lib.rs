@@ -575,8 +575,8 @@ impl Search {
         for k in &keys {
             if let SortKey::Column { col, .. } = *k {
                 let spec = self.columns.get(col as usize).ok_or_else(|| refuse("order-unsupported-column", format!("sort column {col} of a schema of {} columns", self.columns.len())))?;
-                if spec.multi || matches!(spec.kind, ColumnKind::Range(_)) {
-                    return Err(refuse("order-unsupported-column", format!("column {col} ({:?}{}) has no order to sort by", spec.kind, if spec.multi { "[]" } else { "" })));
+                if spec.multi {
+                    return Err(refuse("order-unsupported-column", format!("column {col} ({:?}[]) has no order to sort by", spec.kind)));
                 }
                 if !seen.insert(col) {
                     return Err(refuse("order-unsupported-column", format!("column {col} is a sort key twice")));

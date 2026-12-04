@@ -1635,6 +1635,9 @@ impl Scan<'_, '_> {
             (Some(crate::SortKey::Score), Some(crate::SortValue::Score(l))) => scored && *l > 0.0 && bound() * (1.0 + 1e-5) < *l as f64,
             (Some(&crate::SortKey::Column { col, desc, nulls_first }), Some(crate::SortValue::Value(l))) => {
                 let Some(c) = self.seg.idx.columns.get(col as usize) else { return false };
+                if matches!(c.spec.kind, crate::ColumnKind::Range(_)) {
+                    return false; // ranges have no block summary: a range sort key prunes nothing
+                }
                 let s = c.summary(b);
                 let best = if (s.nulls > 0 && nulls_first) || s.min == Value::Null { Value::Null } else if desc { s.max } else { s.min };
                 crate::cmp_values(&best, l, desc, nulls_first).is_gt()
