@@ -77,14 +77,14 @@ Needed beyond the sketch. These are asked of 0a in Task 0; each has the fallback
 - (a) `CollectionStats` for a predicate's scored terms, computed from parts without running the search (`CollectionStats::for_pred(&[Part], &Pred)`). The selectivity function (Task 15) and the matcher scan (Task 13) need it. Required, no fallback.
 - (b) An estimate of a leaf query's matching fraction under term independence (`Query::estimate(&CollectionStats, field) -> f64`). Fallback: the extension treats the leaf as an OR of its terms, `1 − Π(1 − df/N)`, and the README notes the over-estimate for AND.
 - (c) `Matcher::matches` over a multi-valued `TextValue`, where elements never match across their boundary. Required for `text[]` fields in EvalPlanQual and the matcher scan.
-- (d) The cursor's hit exposing what `SharedThreshold` is raised to (`hit.sort_tuple()` or equivalent).
+- (d) The cursor's hit exposing what `SharedThreshold` is raised to (`hit.sort_tuple()` or equivalent). Also, the guarantee that `bounded(k, shared)` skips nothing that `shared` doesn't exclude: its internal top-k pruning must not count hits that a heap qual may later reject (spec "Two cursor modes": the threshold comes only from k accepted rows).
 - (e) The cursor's hit exposing each leaf's three-valued result for that row (`hit.leaf(i) -> Option<bool>`, `None` = UNKNOWN), computed from the per-block masks the engine already holds. Spec "The predicate plan" says an index row's leaf value comes from the engine. Fallback until (e) lands: the leaf's `Matcher` built exactly as the engine evaluates a leaf (query parsed with the field's search analyzer, row text with its index analyzer), and the README says so.
 
 ## Rulings (where the plan departs from the spec's wording, and why)
 
 - **R1: leaf values are a function, not a `PARAM_EXEC`.** The spec says each `==>` in the qual list is replaced by a `PARAM_EXEC` parameter. Postgres's `finalize_plan` (`subselect.c`, "plan should not reference subplan's variable") rejects a scan whose own qual references a `PARAM_EXEC` that is not in `valid_params`, and a custom scan has no way to add one; `locally_added_param` exists only for ModifyTable and friends. So the value goes through a STABLE function, `bitbm25.leaf(S, i)`. Postgres folds stable functions only for estimates (`eval_const_expressions` with `estimate`), so the call survives planning. It reads the value the scan with key S stored last. The semantics are the spec's: three-valued, per row, from the engine for an index row and from the Matcher for an EvalPlanQual or matcher-scan row, with every restriction evaluated whole by Postgres. Implied leaves (a top-level restriction that is exactly one `==>`) leave the qual list, exactly as `==>` does today, so the single-leaf path pays nothing.
-- **R2: the default order field is chosen by raw text bytes.** The spec says row order follows "the text field with the largest average length in the build". The choice must be made before the first segment is written, and the memory stays bounded. So for an index with two or more text fields and no `order_field`, the build first runs a sizing pass: `table_index_build_scan` with a callback that adds each text value's raw size (`VARSIZE_ANY_EXHDR`, or the toast pointer's raw size, never detoasted). The field with the largest average non-NULL raw size wins. Within one analyzer, bytes track emitted terms. The choice affects only bound tightness, never results. One-field indexes and indexes with `order_field` skip the pass, so today's build cost is unchanged.
-- **R3: the float sum bound is stated against Σ|x|.** No bound in ulps of the result exists: the heap's `[1e16, 1, -1e16]` sums to 0 in one row order and 1 exactly. Postgres's float `sum` is recursive summation, whose error is at most `(n−1)·u·Σ|xᵢ|`. The engine's sum is exactly rounded. So float `sum` and `avg` are compared as `|engine − heap| ≤ (n−1)·u·Σ|xᵢ| + 1 ulp(result)`, with `u` the type's unit roundoff (f32 for `sum(float4)`, f64 otherwise). An overflow of the exact sum raises Postgres's `value out of range` error in both. An overflow of only the heap's intermediate sum (row-order dependent) is a documented difference.
+- **R2: the default order field is chosen by raw text bytes.** The spec says row order follows "the text field with the largest average length in the build". The choice must be made before the first segment is written, and the memory stays bounded. So for an index with two or more declared text fields and no `order_field`, the build first runs a sizing pass: `table_index_build_scan` with a callback that adds each text value's uncompressed size from Postgres's `toast_raw_datum_size`, which reads the toast pointer's raw size and never detoasts. For a `text[]`, the callback adds its elements' sizes. The field with the largest average non-NULL size wins. jsonb text sub-fields, discovered as the build goes, never become the order field. Within one analyzer, bytes track emitted terms. The choice affects only bound tightness, never results. One-field indexes and indexes with `order_field` skip the pass, so today's build cost is unchanged.
+- **R3: the float sum bound is stated against Σ|x|.** No bound in ulps of the result exists: the heap's `[1e16, 1, -1e16]` sums to 0 in one row order and 1 exactly. Postgres's float `sum` is recursive summation, whose error is at most `(n−1)·u·Σ|xᵢ|`. The engine's sum is exactly rounded. So float `sum` is compared as `|engine − heap| ≤ (n−1)·u·Σ|xᵢ| + 1 ulp(result)`, and `avg` as `|engine − heap| ≤ (n−1)·u·Σ|xᵢ|/n + 1 ulp(result)`, with `u` the type's unit roundoff (f32 for `sum(float4)`, f64 otherwise). An overflow of the exact sum raises Postgres's `value out of range` error in both. An overflow of only the heap's intermediate sum (row-order dependent) is a documented difference.
 - **R4: in 0b's own gate, the two-field and sparse workloads are measured, not judged.** The baseline (`main` before the foundation) cannot build a two-field index. So in 0b's gate these workloads are reported against:
   - single-field indexes on the baseline (the cost of sharing one index);
   - pg_search's equivalent covering index.
@@ -325,7 +325,7 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
   - `OwnedRow::with_values<R>(&self, f: impl FnOnce(&[Option<TextValue>], &[Value]) -> R) -> R`. It builds the borrowed slices in scratch vectors that live for the call, which is how `Value::Multi(&[Value])` and `Range` borrow from owned storage.
   - `pub(crate) unsafe fn from_datums(schema: &Schema, values: *const Datum, isnull: *const bool) -> OwnedRow`. Conversions:
     - text: detoasted UTF-8;
-    - `text[]`: `deconstruct_array`, with NULL elements skipped;
+    - `text[]`: `deconstruct_array`, with NULL elements skipped, passed to the engine as a multi-valued `TextValue` (one element each, never joined), so the field's `position_gaps` separates them;
     - int2/4/8 to `Int`;
     - float4/8 to `Float`, with every NaN made one NaN and `-0.0` kept;
     - `numeric(p,s)` to `Decimal`, by parsing `numeric_out`'s text (NaN, ±Infinity as specials; the scale from the typmod, signed);
@@ -372,8 +372,8 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
 - Consumes: Task 4's codec and Task 3's `publish_schema`.
 - Produces:
   - Entry 2 is `id u64 | base u64 | paths u32 | flags u8 | body_len u32 | body | crc32`, where the body is `OwnedRow::encode`.
-  - When the entry doesn't fit one page (`CAPACITY`), values move to overflow chains, largest first, one chain per value (slot tag `OVERFLOW` with `(first, chain_id, pages, bytes, crc)`), until it fits.
-  - If moving every value of 64 bytes or more still doesn't fit (a row with very many small jsonb paths), the remaining encoded slots move together into one more overflow chain (`flags` bit `REST`). That always fits, because the entry is then a header plus references.
+  - When the entry doesn't fit one page (`CAPACITY`), values move to overflow chains, largest first, one chain per value (slot tag `OVERFLOW` with `(first, chain_id, pages, bytes, crc)`), up to `MAX_VALUE_CHAINS = 8`.
+  - If the entry still doesn't fit after eight values have moved, the whole encoded body goes into one chain instead: every value inline in it, no per-value chains (`flags` bit `BODY`, the entry holds one reference). The entry is then a fixed-size header plus one reference, so it always fits. At most eight claims per insert keep the metapage's in-flight list small.
   - All of an entry's chains are claimed by the inserter and handed to the list in the entry's link record, as today.
   - The flush threshold counts inline and overflow bytes.
   - `aminsert`:
@@ -389,7 +389,10 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
 - [ ] **Step 1: Write the failing tests:**
   - `entry2_round_trip`: insert rows covering every kind of Task 4 into an index created on an empty table (below the flush threshold). `read_pending` returns rows equal to `from_datums` of the heap rows.
   - `wide_row_overflows_largest_first`: a row with three text columns of 6 KB, 3 KB and 10 bytes overflows only the 6 KB one. Its `read_pending` is equal, and the CRCs are checked: corrupting one byte of an overflow page raises `XX001` `index-corrupted`.
-  - `many_paths_use_rest_chain`: a jsonb row with 3,000 distinct small keys is stored with the `REST` flag and reads back equal.
+  - `many_values_use_body_chain`:
+    - a jsonb row with 3,000 distinct small keys is stored with the `BODY` flag and reads back equal;
+    - a row of 40 text columns of 1 KB each moves 8 values, then `BODY`, and reads back equal;
+    - both entries are at most one page.
   - `null_only_rows_appended`: with a typed column, a row whose every column is NULL is in the pending list; with text only, it isn't.
   - `insert_discovers_path`: an insert with a new key `z` raises the metapage generation, adds `z` to `schema.paths`, and records the new count in the entry.
   - `discover.spec`:
@@ -574,7 +577,8 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
   - When a row brings new jsonb paths, the build:
     1. cuts the current builder to a file;
     2. publishes the extended schema (`publish_schema`, under the structure lock);
-    3. starts a new builder with `build_options(paths)`, so a path is published before any segment that references it.
+    3. starts a new builder with `build_options(paths)`, so a path is published before any segment that references it;
+    4. converts the discovering row again against the extended schema and adds it to the new builder, so its new paths' values are indexed.
   - Each `SegmentEntry` records:
     - `paths`, the count it was built with;
     - `impure`, the typed jsonb sub-columns with any impure row. A merge's is the union of its inputs', and its `paths` is their maximum.
@@ -585,7 +589,11 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
 - [ ] **Step 1: Write the failing tests** (all [bodies]):
   - `multi_column_build_rows`: 1,000 rows over `(title, body, category bitbm25_keyword_ops, price int4)`. Every row is indexed, rows whose title and body are both NULL included, and each segment reports 2 fields and 2 columns.
   - `text_only_skips_null_rows`: a text-only two-field index skips rows with both fields NULL and keeps rows with one NULL.
-  - `jsonb_discovery_cuts_builder`: rows 1–500 have key `a` and rows 501–1000 add key `b`. With `maintenance_work_mem` large, there are two build files, the final schema has a and b, and the segments' `paths` are 1 and 2 before the build's merge (2 after).
+  - `jsonb_discovery_cuts_builder`: rows 1–500 have key `a` and rows 501–1000 add key `b`. With `maintenance_work_mem` large:
+    - there are two build files;
+    - the final schema has a and b;
+    - the segments' `paths` are 1 and 2 before the build's merge (2 after);
+    - `meta->>'b' ==> <row 501's value>` returns row 501, the row that discovered `b`.
   - `merge_carries_impurity`: one segment impure for `meta.d::bigint` and one pure merge (VACUUM) into one whose `impure` contains that column.
   - `order_field_choice`:
     - with title averaging 5 words and body 200, body is the order field;
@@ -654,7 +662,8 @@ This task only pins behaviour Postgres gives for free, plus a speed guard. It ha
   - `leaf_values_from_engine_with_search_analyzer`: a field with `search_stemmer='en'` and an index analyzer without a stemmer. `body ==> 'running' OR price > 10` returns exactly the oracle's rows (the value comes from the engine, not a re-analysis).
   - `column_order_nulls_nan_ties`, over float `v` with NaN, ±Infinity, -0.0, 0.0 and NULL:
     - `ORDER BY v DESC NULLS LAST LIMIT 7` and `ORDER BY v NULLS FIRST LIMIT 7` return the same rows, in the same order, as the fenced `SELECT ... FROM (SELECT ... OFFSET 0) s ORDER BY v DESC NULLS LAST, ctid` (and `v NULLS FIRST, ctid`);
-    - ties, -0.0 against 0.0 included, break by ctid ascending.
+    - ties, -0.0 against 0.0 included, break by ctid ascending;
+    - EXPLAIN of the unfenced query shows the bitbm25 scan with `Sort Keys`, so the test exercises our ordering, not a Sort node.
   - `bounded_with_heap_qual`: `ORDER BY score DESC LIMIT 5` with an uncovered `note` residual that drops 90% of rows equals the unbounded answer.
   - `impure_json_filter_errors_like_heap`: a path pure at plan time, then an insert of `{"a":"x"}`. `(meta->>'a')::bigint > 1 AND body ==> 'y'` raises Postgres's cast error, exactly as the same query raises on a table without the index.
   - `score_binding_self_join` (Review Focus 4): `SELECT bitbm25.score(a.ctid), bitbm25.score(b.ctid) FROM t a JOIN t b USING (id) WHERE a.body ==> 'x' AND b.body ==> 'y'` returns each side's oracle score. A correlated-subquery score raises `score-unbound`.
@@ -745,7 +754,7 @@ This task is tests only. It pins the spec's "Statistics and scoring" from the ho
     - `avg(float*)` is float8;
     - `min`/`max` keep the column's type.
   - `HeapVisibility` gets `visible(ids, out)`: a row on a page the map marked all-visible at the start is visible without a fetch (consistent with `count_visible`), and any other row is fetched under the snapshot.
-  - **Aggregate staleness**, following the spec's "Aggregates and MVCC":
+  - **Aggregate staleness**, following the spec's "Aggregates and MVCC". `MapOnly` wraps the run's own `HeapVisibility`, so it answers from the all-visible bits captured at the start, as `count.rs` does, never from a fresh map read:
     1. after the run, read the generation again;
     2. if only exclusions changed, rerun over `newly_excluded` with `MapOnly` (whose `visible` is the map bit) and subtract when every aggregate is subtractable (counts, exact integer and numeric sums); otherwise rerun;
     3. if a flush or merge happened, rerun, up to 3 times, then use `use_vm = false`;
@@ -878,7 +887,7 @@ Tasks 18 and 19 have no dependency on the engine and can be built at any time. T
     - every returned row's score is within 1 f32 ulp of the oracle's;
     - the extension's order is sorted by its own (score, tiebreak keys, ctid);
     - its top-k ids equal the oracle's, except at boundary rows whose oracle score is within 1 f32 ulp of the k-th.
-  - `run(dsn, seeds, rows, concurrent: bool)`. Scores are valid only when the index's rows equal the heap's rows: after the build, after inserts with no update or delete, or after `VACUUM FULL`. With `concurrent`, a writer thread updates and deletes rows between comparisons. Index statistics then include row versions the heap oracle doesn't see, so `scores_valid = False`: score-ordered statements are compared as match sets only, and everything else exactly.
+  - `run(dsn, seeds, rows, concurrent: bool)`. Scores are valid only when the index's rows equal the heap's rows: after the build, after inserts with no update or delete, or after `VACUUM FULL`. With `concurrent`, a writer thread updates and deletes rows between comparisons. Index statistics then include row versions the heap oracle doesn't see, so `scores_valid = False`. A score-ordered statement then runs without its `LIMIT` and without the score, and is compared as a match set (membership doesn't depend on statistics). Counts, aggregates and column-ordered statements are compared exactly.
 
 - [ ] **Step 1: Write the failing tests:**
   - `test_leaf_oracle_matches_bench_oracle` (no server): on a 2,000-doc corpus, `leaf_rows` for an OR query equals `bench.oracle.Oracle.scores` on the matching ids, in f64.
@@ -959,6 +968,15 @@ Run this only after every earlier task passes, with every other code-running ses
 
 ## Review log
 
+- Round 2:
+  - **Codex:** refused on its usage limit (`.reviews/codex-r2.md`). A fresh-context Claude reviewer stood in, as the coordinator directed. Codex gets one confirmation round after its reset; its blocking findings are folded in during execution.
+  - **Grok: NOT ALIGNED** (3 blocking: the one-page entry invariant, the discovering row in the build, score-ordered statements under concurrency). All fixed:
+    - at most 8 value chains, then one `BODY` chain;
+    - the discovering row is converted again and added;
+    - score-ordered statements under concurrency drop `LIMIT` and compare as sets.
+    Non-blocking taken: `toast_raw_datum_size` for R2; `text[]` as a multi-valued `TextValue`; forcing the scan in the order test; the `avg` bound divided by n; the `bounded()` guarantee in ask (d); `MapOnly` on the captured bits.
+    Declined: letting count and aggregate modes use pure typed jsonb filters. An impurity can appear between planning and execution, and those modes have no heap qual to raise the cast's error. The spec permits, and doesn't require, the pushdown.
+    Not acted on: its warning that the gate may not flag a 2% regression on this laptop. The gate already reports straddles as inconclusive rather than passing them.
 - Round 1:
   - **Codex: NOT ALIGNED** (18 blocking). Every point was taken:
     - leaf values not as `PARAM_EXEC` (R1);
