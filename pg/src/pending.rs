@@ -12,7 +12,9 @@
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
+use crate::descriptor::Descriptor;
 use crate::ids::pack;
+use crate::row::OwnedRow;
 use crate::page::alloc::{extend, free_now, hold_for_pending, Claim};
 use crate::page::chain::{read_chain, stamp_mismatch_error, write_exact, ChainRef, ReadError};
 use crate::page::manifest::{structure_lock, swap, Delta, Flushed, SegmentEntry, StructureGuard};
@@ -21,28 +23,34 @@ use crate::page::stamp::{self, Kind, Stamp};
 use crate::page::{format_page, page_data, Buf, CAPACITY, DATA_START};
 
 const PENDING_CHAIN: u64 = 0;
-/// An entry's start: the row's id, then its text's length (with `OVERFLOW` set when the text is in
-/// a chain of its own).
-const HEAD: usize = 12;
+/// An entry's start (format 2): the row's id, the descriptor identity it was written under (base
+/// fingerprint, path count), then its body's length (with `OVERFLOW` set when the body is in a
+/// chain of its own). The body is `OwnedRow::encode`'s.
+const HEAD: usize = 24;
 const OVERFLOW: u32 = 1 << 31;
 /// What follows the head of an overflow entry: the chain's first page, id and pages, and the
-/// text's CRC32.
+/// body's CRC32.
 const OVERFLOW_REF: usize = 20;
-/// The longest text stored in its entry: one that fits an empty page.
+/// The longest body stored in its entry: one that fits an empty page.
 const INLINE_MAX: usize = CAPACITY - HEAD - 4;
 
-/// Appends the row at `tid` with this text (detoasted, so a flush never needs the heap tuple).
-/// Returns the list as the append left it.
-pub(crate) fn append(index: &PgRelation, tid: pg_sys::ItemPointerData, text: &str) -> PendingRef {
-    let mut entry = Vec::with_capacity(HEAD + text.len().min(INLINE_MAX) + 4);
+/// Appends the row at `tid` (converted, so a flush never needs the heap tuple), written under the
+/// descriptor `schema`. An entry always fits one page: a body too long for its entry goes whole
+/// into a chain of its own (ruling R7). Returns the list as the append left it.
+pub(crate) fn append(index: &PgRelation, tid: pg_sys::ItemPointerData, row: &OwnedRow, schema: bitbm25::SchemaId) -> PendingRef {
+    let mut body = Vec::new();
+    row.encode(&mut body);
+    let mut entry = Vec::with_capacity(HEAD + body.len().min(INLINE_MAX) + 4);
     entry.extend_from_slice(&pack(tid).to_le_bytes());
+    entry.extend_from_slice(&schema.base.to_le_bytes());
+    entry.extend_from_slice(&schema.paths.to_le_bytes());
     let mut overflow = None;
-    if text.len() <= INLINE_MAX {
-        entry.extend_from_slice(&(text.len() as u32).to_le_bytes());
-        entry.extend_from_slice(text.as_bytes());
+    if body.len() <= INLINE_MAX {
+        entry.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        entry.extend_from_slice(&body);
     } else {
-        let (chain, crc, claimed) = write_overflow(index, text.as_bytes());
-        entry.extend_from_slice(&(text.len() as u32 | OVERFLOW).to_le_bytes());
+        let (chain, crc, claimed) = write_overflow(index, &body);
+        entry.extend_from_slice(&(body.len() as u32 | OVERFLOW).to_le_bytes());
         entry.extend_from_slice(&chain.first.to_le_bytes());
         entry.extend_from_slice(&chain.chain_id.to_le_bytes());
         entry.extend_from_slice(&chain.pages.to_le_bytes());
@@ -51,7 +59,7 @@ pub(crate) fn append(index: &PgRelation, tid: pg_sys::ItemPointerData, text: &st
         crate::inject::injection_point(c"bitbm25-overflow-after-write");
     }
     entry.extend_from_slice(&crc32fast::hash(&entry).to_le_bytes());
-    link(index, &entry, text.len() as u64, overflow)
+    link(index, &entry, body.len() as u64, overflow)
 }
 
 /// `text` as a new chain on exactly the pages it needs, claimed under this transaction.
@@ -169,23 +177,60 @@ pub(crate) fn flush_all(index: &PgRelation, _guard: &StructureGuard) {
         return;
     }
     let s = scan(index, &p);
-    let mut b = bitbm25::Builder::new(crate::build::built_options(index, &meta)).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt);
-    for (id, text) in &s.rows {
-        b.add(*id, text).unwrap_or_else(raise);
+    let desc = crate::descriptor::read_descriptor(index, &meta);
+    let rows = decode_rows(index, &desc, &s.rows);
+    let bytes_flushed = s.rows.iter().map(|r| r.2.len() as u64).sum();
+    let Some(mut b) = desc.builder() else {
+        // nothing to index yet (a jsonb-only index with no path): the entries just leave the list
+        return flush_empty(index, &p, s, bytes_flushed);
+    };
+    for (id, _, row) in &rows {
+        row.add_to(&mut b, *id).unwrap_or_else(raise);
     }
     let mut bytes = Vec::new();
     let info = b.write_to(&mut bytes).unwrap_or_else(raise);
     let (chain, crc, claimed) = write_exact(index, Kind::Segment, &bytes, || crate::inject::injection_point(c"bitbm25-flush-after-claim"));
     crate::inject::injection_point(c"bitbm25-flush-after-write");
     let seg = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: claimed.pages.clone() };
-    let flushed = Flushed { head: p.tail, rows: s.rows.len() as u64, bytes: s.rows.iter().map(|r| r.1.len() as u64).sum(), pages: s.pages, overflow: s.overflow };
+    let flushed = Flushed { head: p.tail, rows: s.rows.len() as u64, bytes: bytes_flushed, pages: s.pages, overflow: s.overflow };
     swap(index, Delta::AddSegment { seg, flushed: Some(flushed), claims: vec![claimed] });
 }
 
+/// A flush with nothing to build: the entries leave the list in a swap of their own.
+fn flush_empty(index: &PgRelation, p: &PendingRef, s: Scanned, bytes: u64) {
+    let flushed = Flushed { head: p.tail, rows: s.rows.len() as u64, bytes, pages: s.pages, overflow: s.overflow };
+    crate::page::manifest::swap(index, Delta::Flushed(flushed));
+}
+
+/// The entries' rows, decoded under the current descriptor (an entry written under fewer jsonb
+/// paths reads NULL past them; one of another base fingerprint needs REINDEX).
+fn decode_rows(index: &PgRelation, desc: &Descriptor, raw: &[(u64, bitbm25::SchemaId, Vec<u8>)]) -> Vec<(u64, bitbm25::SchemaId, OwnedRow)> {
+    let base = desc.id().base;
+    raw.iter()
+        .map(|(id, schema, body)| {
+            if schema.base != base {
+                crate::view::reindex_needed();
+            }
+            if schema.paths as usize > desc.paths.len() {
+                corrupt(index, format!("an entry names {} jsonb paths, the descriptor {}", schema.paths, desc.paths.len()));
+            }
+            let row = OwnedRow::decode(desc, body).unwrap_or_else(|| corrupt(index, "an entry's row doesn't decode".into()));
+            (*id, *schema, row)
+        })
+        .collect()
+}
+
 /// The entries between `r`'s head and tail, in list order, with every page's stamp and every
-/// entry's CRC checked. Entries appended after `r` was read are not looked at.
-pub(crate) fn read_pending(index: &PgRelation, r: &PendingRef) -> Vec<(u64, String)> {
-    scan(index, r).rows
+/// entry's CRC checked, decoded. Entries appended after `r` was read are not looked at.
+pub(crate) fn read_pending(index: &PgRelation, r: &PendingRef) -> Vec<(u64, bitbm25::SchemaId, OwnedRow)> {
+    let desc = crate::descriptor::read_descriptor(index, &read_meta(index));
+    decode_rows(index, &desc, &scan(index, r).rows)
+}
+
+/// The overflow chains of the entries between `r`'s head and tail (tests).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn overflow_chains(index: &PgRelation, r: &PendingRef) -> Vec<ChainRef> {
+    scan(index, r).overflow
 }
 
 /// Every page the list between `r`'s head and tail is on: its own pages, the tail's too, and each
@@ -201,7 +246,7 @@ pub(crate) fn pages(index: &PgRelation, r: &PendingRef) -> Vec<pg_sys::BlockNumb
 /// A stretch of the list: its entries, and the pages only it uses (the pending pages before its
 /// tail's, and each long text's chain), which a flush of it retires.
 struct Scanned {
-    rows: Vec<(u64, String)>,
+    rows: Vec<(u64, bitbm25::SchemaId, Vec<u8>)>,
     pages: Vec<pg_sys::BlockNumber>,
     overflow: Vec<ChainRef>,
 }
@@ -233,30 +278,31 @@ fn scan(index: &PgRelation, r: &PendingRef) -> Scanned {
             let bad = |what: &str| corrupt(index, format!("page {}: {what}", at.block));
             let Some((head, rest)) = d.split_at_checked(HEAD) else { bad("an entry is cut short") };
             let id = u64::from_le_bytes(head[..8].try_into().unwrap());
-            let len = u32::from_le_bytes(head[8..].try_into().unwrap());
+            let schema = bitbm25::SchemaId { base: u64::from_le_bytes(head[8..16].try_into().unwrap()), paths: u32::from_le_bytes(head[16..20].try_into().unwrap()) };
+            let len = u32::from_le_bytes(head[20..].try_into().unwrap());
             let stored = if len & OVERFLOW != 0 { OVERFLOW_REF } else { len as usize };
             let Some((body, rest)) = rest.split_at_checked(stored) else { bad("an entry is cut short") };
             let Some((crc, rest)) = rest.split_at_checked(4) else { bad("an entry is cut short") };
             if crc32fast::hash(&d[..HEAD + stored]) != u32::from_le_bytes(crc.try_into().unwrap()) {
                 bad("an entry's bytes differ from what was written (CRC)");
             }
-            let text = if len & OVERFLOW != 0 {
+            let body = if len & OVERFLOW != 0 {
                 let chain = ChainRef {
                     first: u32::from_le_bytes(body[..4].try_into().unwrap()),
                     chain_id: u64::from_le_bytes(body[4..12].try_into().unwrap()),
                     bytes: (len & !OVERFLOW) as u64,
                     pages: u32::from_le_bytes(body[12..16].try_into().unwrap()),
                 };
-                let text = read_chain(index, &chain, Kind::Overflow).unwrap_or_else(|e| stamp_mismatch_error(e));
-                if crc32fast::hash(text.as_ref()) != u32::from_le_bytes(body[16..].try_into().unwrap()) {
-                    bad("a long text's bytes differ from what was written (CRC)");
+                let long = read_chain(index, &chain, Kind::Overflow).unwrap_or_else(|e| stamp_mismatch_error(e));
+                if crc32fast::hash(long.as_ref()) != u32::from_le_bytes(body[16..].try_into().unwrap()) {
+                    bad("a long entry's bytes differ from what was written (CRC)");
                 }
                 overflow.push(chain);
-                std::str::from_utf8(text.as_ref()).map(str::to_owned)
+                long.as_ref().to_vec()
             } else {
-                std::str::from_utf8(body).map(str::to_owned)
+                body.to_vec()
             };
-            rows.push((id, text.unwrap_or_else(|_| bad("a text is not UTF-8"))));
+            rows.push((id, schema, body));
             d = rest;
         }
         if at.block == r.tail.block {

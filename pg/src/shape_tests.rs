@@ -31,14 +31,15 @@ mod tests {
         Spi::run("INSERT INTO d VALUES ('pear')").unwrap();
     }
 
-    /// An index of a refused shape that exists anyway (made by a build that allowed it) refuses
-    /// inserts and scans before reading a datum.
-    #[pg_test(error = "bitbm25 indexes don't cover column \"meta\" of type jsonb yet")]
-    fn insert_into_refused_shape() {
-        Spi::run("CREATE TABLE d (meta jsonb)").unwrap();
+    /// An index of a refused shape that exists anyway (made by a build that allowed it) takes
+    /// inserts (they convert every shape since Task 5) but refuses scans before reading a datum.
+    #[pg_test(error = "bitbm25 indexes on more than one column are not supported yet")]
+    fn scan_of_refused_shape() {
+        Spi::run("CREATE TABLE d (title text, body text)").unwrap();
         Spi::run("SELECT bitbm25.test_allow_any_shape(true)").unwrap();
-        Spi::run("CREATE INDEX ON d USING bitbm25 (meta)").unwrap();
+        Spi::run("CREATE INDEX ON d USING bitbm25 (title, body)").unwrap();
         Spi::run("SELECT bitbm25.test_allow_any_shape(false)").unwrap();
-        Spi::run("INSERT INTO d VALUES ('{\"a\": 1}')").unwrap();
+        Spi::run("INSERT INTO d VALUES ('apple', 'pie')").unwrap();
+        Spi::run("SELECT * FROM d WHERE title ==> 'apple'").unwrap();
     }
 }

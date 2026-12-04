@@ -2,7 +2,7 @@
 //! searching goes through the custom scan).
 
 use pgrx::prelude::*;
-use pgrx::{PgList, PgRelation};
+use pgrx::{PgList, PgMemoryContexts, PgRelation};
 
 /// The handler Postgres calls for the access method's routine table.
 #[pg_extern(sql = "
@@ -165,23 +165,38 @@ unsafe extern "C-unwind" fn aminsert(
     _index_unchanged: bool,
     _info: *mut pg_sys::IndexInfo,
 ) -> bool {
-    // SAFETY: Postgres's arguments for one row: the index, its one key column, the row's TID.
+    // SAFETY: Postgres's arguments for one row: the index, its key columns, the row's TID.
     unsafe {
-        check_shape(index);
-        if *isnull {
-            return false; // NULL rows are not indexed
-        }
-        // The text detoasted here and freed here: the caller's memory context may live as long as
-        // its statement.
-        let stored = (*values).cast_mut_ptr::<pg_sys::varlena>();
-        let plain = pg_sys::pg_detoast_datum_packed(stored);
-        let text = <&str as FromDatum>::from_polymorphic_datum(pg_sys::Datum::from(plain), false, pg_sys::TEXTOID).unwrap_or("");
         let index = PgRelation::from_pg(index);
-        let pending = crate::pending::append(&index, *tid, text);
-        if plain != stored {
-            pg_sys::pfree(plain.cast());
+        // Converted in a context of its own, freed here: detoasted copies would otherwise live as
+        // long as the caller's statement.
+        let cx = PgMemoryContexts::new("bitbm25 insert");
+        let pending = PgMemoryContexts::For(cx.value()).switch_to(|_| {
+            let types = crate::row::key_types(&index);
+            let mut desc = crate::descriptor::read_descriptor(&index, &crate::page::meta::read_meta(&index));
+            let mut row = crate::row::OwnedRow::from_datums(&desc, values, isnull, &types);
+            if !row.new_paths.is_empty() {
+                crate::inject::injection_point(c"bitbm25-discover-before-lock");
+                // the row's new jsonb paths are published before its entry (spec "Descriptor
+                // ancestry"), and the row is converted again under the descriptor published, whose
+                // numbering may hold another session's paths first
+                {
+                    let guard = crate::page::manifest::structure_lock(&index, true).expect("waited for");
+                    let current = crate::descriptor::read_descriptor(&index, &crate::page::meta::read_meta(&index));
+                    let next = current.with_paths(&row.new_paths);
+                    if next.paths.len() != current.paths.len() {
+                        crate::descriptor::publish(&index, &guard, &next);
+                    }
+                }
+                desc = crate::descriptor::read_descriptor(&index, &crate::page::meta::read_meta(&index));
+                row = crate::row::OwnedRow::from_datums(&desc, values, isnull, &types);
+            }
+            row.is_indexed(&desc).then(|| crate::pending::append(&index, *tid, &row, desc.id()))
+        });
+        drop(cx);
+        if let Some(pending) = pending {
+            crate::pending::maybe_flush(&index, &pending);
         }
-        crate::pending::maybe_flush(&index, &pending);
     }
     false
 }

@@ -480,6 +480,16 @@ impl Descriptor {
         s
     }
 
+    /// A builder for a segment of this descriptor, or None while it has no field and no column
+    /// (a jsonb-only index before any path is discovered: there is nothing to index).
+    pub(crate) fn builder(&self) -> Option<bitbm25::Builder> {
+        if self.field_count() + self.column_count() == 0 {
+            return None;
+        }
+        let b = bitbm25::Builder::new(self.build_options()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        Some(b.interrupt(crate::diag::engine_interrupt))
+    }
+
     /// The options every segment of the index is built with.
     pub(crate) fn build_options(&self) -> bitbm25::BuildOptions {
         let mut b = bitbm25::BuildOptions::default();
