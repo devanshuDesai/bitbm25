@@ -214,6 +214,14 @@ pub(crate) const ENGINE_IDS: &[(&str, &str, PgSqlErrorCode, &str)] = {
         ("order-unsupported-column", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
         ("stats-missing-term", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
         ("invalid-input", "invalid-input", ERRCODE_INVALID_PARAMETER_VALUE, "Check the value the message names."),
+        ("tinql-syntax-error", "query-syntax", ERRCODE_SYNTAX_ERROR, "Fix the query text at the position shown; the docs page lists TINQL's syntax."),
+        ("not-supported-yet", "not-supported-yet", ERRCODE_FEATURE_NOT_SUPPORTED, "Rewrite the statement without the construct the message names."),
+        ("index-corrupt", "index-corrupted", ERRCODE_INDEX_CORRUPTED, "Run REINDEX INDEX on the index."),
+        ("interrupted", "query-canceled", ERRCODE_QUERY_CANCELED, "The statement was canceled; run it again."),
+        ("merge-memory-budget", "merge-memory-budget", ERRCODE_OUT_OF_MEMORY, "Raise maintenance_work_mem (SET maintenance_work_mem = '1GB') and run the statement again."),
+        ("analyzer-config-invalid", "option-invalid", ERRCODE_INVALID_PARAMETER_VALUE, "Check the index's analyzer options; the message names the one refused."),
+        // the extension keeps no engine Collection, so a collection lock is a bug
+        ("collection-locked", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
     ]
 };
 
@@ -239,6 +247,10 @@ pub(crate) fn raise_engine(e: io::Error, at: EngineAt) -> ! {
             .hint("Run REINDEX INDEX on the index (rebuilds every row; blocks writes while it runs).")
             .raise(),
         Some(bitbm25::Diagnostic::Refused { id, construct, span, values }) => {
+            if *id == "interrupted" {
+                // SAFETY: raises the pending cancel or timeout, if any, as Postgres's own error.
+                unsafe { pg_sys::ProcessInterrupts() };
+            }
             let (code, ours, hint) = engine_mapping(id, query);
             let mut d = Diag::new(ours, code, construct.clone()).hint(hint);
             let facts: Vec<String> = values.iter().map(|(k, v)| format!("{k} = {v}")).collect();

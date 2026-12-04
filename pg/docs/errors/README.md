@@ -33,3 +33,10 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [score-unbound](score-unbound.md) | 0A000 | A bitbm25 |
 | [matcher-scan-disabled](matcher-scan-disabled.md) | 0A000 | A ==> sits under OR beside a restriction the index doesn't evaluate (or only inside such a restriction), so every row may match, and bitbm25 |
 | [leaves-on-several-indexes](leaves-on-several-indexes.md) | 0A000 | The query searches columns that no single bitbm25 index covers together |
+| [not-supported-yet](not-supported-yet.md) | 0A000 | A construct a later version of pg_bitbm25 adds |
+| [merge-memory-budget](merge-memory-budget.md) | 53200 | A segment merge needs more memory than maintenance_work_mem |
+| [numeric-needs-typmod](numeric-needs-typmod.md) | 22023 | A numeric column without numeric(p,s) |
+| [numeric-too-wide](numeric-too-wide.md) | 22023 | A numeric column wider than 38 digits |
+| [numrange-unsupported](numrange-unsupported.md) | 22023 | A numrange column, not covered until the Covering piece |
+| [column-type-unsupported](column-type-unsupported.md) | 22023 | A column type the index can't cover |
+| [keyword-citext](keyword-citext.md) | 22023 | A citext column under bitbm25_keyword_ops |

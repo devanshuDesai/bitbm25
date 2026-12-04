@@ -57,7 +57,7 @@ pub(crate) fn verify(oid: pg_sys::Oid) {
             _ => {}
         }
         let seg = crate::cache::ensure(&index, meta.incarnation, e);
-        seg.verify().unwrap_or_else(|err| corrupt(&index, "segment", &e.chain, err.to_string()));
+        seg.verify_deep().unwrap_or_else(|err| corrupt(&index, "segment", &e.chain, err.to_string()));
         if let Some(c) = e.exclusion {
             let b = read_chain(&index, &c, Kind::Exclusion).unwrap_or_else(|err| corrupt(&index, "exclusion", &c, format!("{err:?}")));
             if crc32fast::hash(b.as_ref()) != e.exclusion_crc {
