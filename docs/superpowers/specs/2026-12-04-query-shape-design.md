@@ -717,7 +717,8 @@ only when asked); in `src/scan.rs`, `Node::eval`'s `AtLeast` arm, `rank_tree`'s 
 composed may-match test) and its per-leaf accumulators; in
 `src/oracle.rs`, `expand_in`'s `AtLeast` and `Boost`-in-slot arms.
 
-Piece 4 (Functions, same wave) edits none of these, except named functions in `plan.rs`,
+Piece 4 (Functions, same wave) edits none of these, except its `mod` lines in `src/lib.rs` and
+`pg/src/lib.rs` and named functions in `plan.rs`,
 `exec.rs` and `src/lib.rs` in its part B, which runs after this piece merges (piece 4's spec). In
 piece 4's `src/highlight.rs` this piece adds one arm for its new `Query` variant in `leaves()`,
 walking `AtLeast`'s kids as an `OR` (so it is never taken for a pattern by the catch-all); piece 4
