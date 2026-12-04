@@ -49,6 +49,8 @@ mod value;
 pub use agg::{Agg, AggOutput, AggState, BigSum, Group, GroupKey, IntWidth, Sum, TruncUnit};
 #[cfg(any(test, feature = "oracle"))]
 pub use agg::agg_reference_by;
+#[cfg(any(test, feature = "oracle"))]
+pub use column::force_plain_columns;
 pub use analyzer::{Analyzer, ANALYSIS_VERSION};
 pub use collection::Collection;
 pub use exclusion::Exclusion;

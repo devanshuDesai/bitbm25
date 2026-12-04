@@ -33,6 +33,28 @@ pub enum Value<'a> {
     Multi(Cow<'a, [Value<'a>]>),
 }
 
+impl Value<'static> {
+    /// This owned value under any lifetime (`Value` is invariant in it): no bytes are copied.
+    pub(crate) fn shorten<'a>(self) -> Value<'a> {
+        match self {
+            Value::Null => Value::Null,
+            Value::Int(v) => Value::Int(v),
+            Value::Float(v) => Value::Float(v),
+            Value::Numeric(v) => Value::Numeric(v),
+            Value::Bool(v) => Value::Bool(v),
+            Value::Uuid(v) => Value::Uuid(v),
+            Value::Date(v) => Value::Date(v),
+            Value::Time(v) => Value::Time(v),
+            Value::Keyword(v) => Value::Keyword(Cow::Owned(v.into_owned())),
+            Value::Range(r) => {
+                let RangeValue { lower, upper, flags } = *r;
+                Value::Range(Box::new(RangeValue { lower: lower.shorten(), upper: upper.shorten(), flags }))
+            }
+            Value::Multi(vs) => Value::Multi(Cow::Owned(vs.into_owned().into_iter().map(Value::shorten).collect())),
+        }
+    }
+}
+
 impl Value<'_> {
     pub fn into_owned(self) -> Value<'static> {
         match self {
@@ -265,6 +287,48 @@ impl Value<'_> {
                 out.push(13);
                 out.extend((vs.len() as u32).to_le_bytes());
                 vs.iter().for_each(|v| v.encode(out));
+            }
+        }
+    }
+
+    /// How many bytes `encode` writes.
+    pub(crate) fn encoded_len(&self) -> usize {
+        match self {
+            Value::Null | Value::Numeric(Decimal::NaN | Decimal::PosInf | Decimal::NegInf) => 1,
+            Value::Int(_) | Value::Float(_) | Value::Time(_) => 9,
+            Value::Numeric(Decimal::Finite { .. }) => 19,
+            Value::Bool(_) => 2,
+            Value::Uuid(_) => 17,
+            Value::Date(_) => 5,
+            Value::Keyword(k) => 5 + k.len(),
+            Value::Range(r) => 2 + r.lower.encoded_len() + r.upper.encoded_len(),
+            Value::Multi(vs) => 5 + vs.iter().map(Value::encoded_len).sum::<usize>(),
+        }
+    }
+
+    /// `encode` into a writer, a keyword's bytes passed straight through; returns the length.
+    pub(crate) fn write_to(&self, w: &mut dyn io::Write) -> io::Result<usize> {
+        match self {
+            Value::Keyword(k) => {
+                w.write_all(&[11])?;
+                w.write_all(&(k.len() as u32).to_le_bytes())?;
+                w.write_all(k)?;
+                Ok(5 + k.len())
+            }
+            Value::Multi(vs) => {
+                w.write_all(&[13])?;
+                w.write_all(&(vs.len() as u32).to_le_bytes())?;
+                let mut n = 5;
+                for v in vs.iter() {
+                    n += v.write_to(w)?;
+                }
+                Ok(n)
+            }
+            v => {
+                let mut b = Vec::with_capacity(32);
+                v.encode(&mut b);
+                w.write_all(&b)?;
+                Ok(b.len())
             }
         }
     }

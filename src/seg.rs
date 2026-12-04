@@ -1426,7 +1426,7 @@ struct FieldHead<'a> {
 
 /// The header of a segment file whose sections, in file order, are `secs` (kind, index, length,
 /// crc), up to its checksum's end.
-fn header(order: Order, ids_code: u32, rows: u64, terms: u64, meta: &SegMeta, fields: &[FieldHead], columns: &[(&ColumnSpec, bool)], secs: &[(u16, u16, u64, u32)]) -> Vec<u8> {
+fn header(order: Order, ids_code: u32, rows: u64, terms: u64, meta: &SegMeta, fields: &[FieldHead], columns: &[(&ColumnSpec, bool, [u16; 4])], secs: &[(u16, u16, u64, u32)]) -> Vec<u8> {
     let (table, crc_at) = header_layout(fields.len(), columns.len(), secs.len());
     let data_at = (crc_at + 4).next_multiple_of(8);
     let mut h = Vec::with_capacity(data_at);
@@ -1455,7 +1455,7 @@ fn header(order: Order, ids_code: u32, rows: u64, terms: u64, meta: &SegMeta, fi
         h.extend_from_slice(&f.avgdl.to_le_bytes());
         h.resize(at + FIELD_BYTES, 0);
     }
-    for &(c, impure) in columns {
+    for &(c, impure, _) in columns {
         h.extend_from_slice(&crate::column::kind_tag(&c.kind).to_le_bytes());
         h.extend_from_slice(&[c.multi as u8, impure as u8]);
         h.extend_from_slice(&crate::column::scale_of(&c.kind).to_le_bytes());
@@ -1466,7 +1466,12 @@ fn header(order: Order, ids_code: u32, rows: u64, terms: u64, meta: &SegMeta, fi
     for &(kind, index, len, crc) in secs {
         h.extend_from_slice(&kind.to_le_bytes());
         h.extend_from_slice(&index.to_le_bytes());
-        h.extend_from_slice(&PLAIN.to_le_bytes());
+        // a column section's tag is its column's; every other section's PLAIN
+        let enc = match kind {
+            S_COL_OFFS..=S_COL_SUMS => columns.get(index as usize).map_or(PLAIN, |c| c.2[(kind - S_COL_OFFS) as usize]),
+            _ => PLAIN,
+        };
+        h.extend_from_slice(&enc.to_le_bytes());
         h.extend_from_slice(&[0; 2]);
         h.extend_from_slice(&off.to_le_bytes());
         h.extend_from_slice(&len.to_le_bytes());
@@ -1747,7 +1752,7 @@ impl Index {
         let parts = self.parts();
         let secs: Vec<(u16, u16, u64, u32)> = parts.iter().map(|(k, i, p)| (*k, *i, p.len_crc().0, p.len_crc().1)).collect();
         let fields: Vec<FieldHead> = self.fields.iter().map(|f| FieldHead { cfg: &f.cfg, dl_code: f.dl.code(), rows: f.stats.n as u64, total_len: f.stats.total_len, avgdl: f.stats.avgdl }).collect();
-        let cols: Vec<(&ColumnSpec, bool)> = self.columns.iter().map(|c| (&c.spec, c.impure)).collect();
+        let cols: Vec<(&ColumnSpec, bool, [u16; 4])> = self.columns.iter().map(|c| (&c.spec, c.impure, c.tags())).collect();
         let h = header(self.order, self.ids.code(), self.rows() as u64, self.n_terms as u64, &self.meta, &fields, &cols, &secs);
         (h, parts)
     }
@@ -1877,10 +1882,13 @@ impl Index {
         let mut entries = Vec::with_capacity(n_secs);
         for k in 0..n_secs {
             let e = table + SECTION_BYTES * k;
-            if u16_at(e + 4) != PLAIN {
-                return Err(invalid(format!("section {k} has an encoding this build doesn't read")));
+            // column sections may carry the column encodings; every other section is PLAIN
+            let (kind, enc) = (u16_at(e), u16_at(e + 4));
+            let known = if (S_COL_OFFS..=S_COL_SUMS).contains(&kind) { (crate::column::PLAIN..=crate::column::FLOAT_PACKED).contains(&enc) } else { enc == PLAIN };
+            if !known {
+                return Err(crate::incompatible("column encoding", enc as u32, PLAIN as u32..=crate::column::FLOAT_PACKED as u32));
             }
-            entries.push(((u16_at(e), u16_at(e + 2)), (u64_at(e + 8), u64_at(e + 16), u32_at(e + 24))));
+            entries.push(((kind, u16_at(e + 2)), (u64_at(e + 8), u64_at(e + 16), u32_at(e + 24)), enc));
         }
         let sec = |kind: u16, i: usize| entries.iter().find(|e| e.0 == (kind, i as u16)).map(|e| (e.1 .0, e.1 .1));
         let need = |kind: u16, i: usize| sec(kind, i).ok_or_else(|| invalid(format!("index lacks section kind {kind} of field {i}")));
@@ -1945,7 +1953,11 @@ impl Index {
             let c = FIELDS_AT + FIELD_BYTES * n_fields + COLUMN_BYTES * i;
             let kind = crate::column::kind_of(u16_at(c), i16::from_le_bytes([h[c + 4], h[c + 5]]))?;
             let spec = ColumnSpec::new(kind, h[c + 2] != 0);
-            columns.push(ColumnData::open(spec, h[c + 3] != 0, arr!(S_COL_OFFS, i)?, arr!(S_COL_VALS, i)?, arr!(S_COL_SUM_OFFS, i)?, arr!(S_COL_SUMS, i)?, rows as usize)?);
+            let tag = |kind: u16| entries.iter().find(|e| e.0 == (kind, i as u16)).map_or(PLAIN, |e| e.2);
+            let tags = [tag(S_COL_OFFS), tag(S_COL_VALS), tag(S_COL_SUM_OFFS), tag(S_COL_SUMS)];
+            let offs = if tags[0] == PLAIN { arr!(S_COL_OFFS, i)? } else { Arr::from(Vec::new()) };
+            let raw_offs = if tags[0] == PLAIN { Arr::from(Vec::new()) } else { arr!(S_COL_OFFS, i)? };
+            columns.push(ColumnData::open(spec, h[c + 3] != 0, tags, offs, raw_offs, arr!(S_COL_VALS, i)?, arr!(S_COL_SUM_OFFS, i)?, arr!(S_COL_SUMS, i)?, rows as usize)?);
         }
         let order_field = match u16_at(56) {
             u16::MAX => None,
@@ -2782,7 +2794,7 @@ impl Assembler {
         debug_assert_eq!(parts.len(), self.section_count());
         let secs: Vec<(u16, u16, u64, u32)> = parts.iter().map(|(k, i, p)| (*k, *i, p.len_crc().0, p.len_crc().1)).collect();
         let heads: Vec<FieldHead> = arrays.iter().zip(&self.inputs).map(|((dl, _, _, _, st), f)| FieldHead { cfg: &f.cfg, dl_code: dl.code(), rows: st.n as u64, total_len: st.total_len, avgdl: st.avgdl }).collect();
-        let cols: Vec<(&ColumnSpec, bool)> = self.columns.iter().map(|c| (&c.spec, c.impure)).collect();
+        let cols: Vec<(&ColumnSpec, bool, [u16; 4])> = self.columns.iter().map(|c| (&c.spec, c.impure, c.tags())).collect();
         let h = header(self.order, ids.code(), self.ids.len() as u64, self.lex.n as u64, &self.meta, &heads, &cols, &secs);
         write_parts(&mut w, parts.into_iter().map(|(_, _, p)| p).collect())?;
         let mut f = w.into_inner().map_err(|e| e.into_error())?;

@@ -5,7 +5,8 @@
 //! greatest non-NULL value (of every element, for arrays) in Postgres's order. Piece 7 adds
 //! encodings under new tags; the format carries the tag per section.
 
-use std::io;
+use std::borrow::Cow;
+use std::io::{self, Write};
 
 use crate::value::pg_cmp;
 use crate::{invalid, Arr, ColumnKind, ColumnSpec, Decimal, Value};
@@ -20,12 +21,25 @@ pub(crate) const HAS_NULL_ELEMENT: u8 = 4; // a NULL element in an array
 pub(crate) struct ColumnData {
     pub(crate) spec: ColumnSpec,
     pub(crate) impure: bool,
-    offs: Arr<u64>,     // per row and one more: where each row's value starts in `vals`
-    vals: Arr<u8>,      // each row's value, encoded
+    tags: [u16; 4],     // each section's encoding: offsets, values, summary offsets, summaries
+    offs: Arr<u64>,     // `PLAIN`: per row and one more, where each row's value starts in `vals`
+    raw_offs: Arr<u8>,  // an encoded multi-valued column's row starts and NULL rows; else empty
+    vals: Arr<u8>,      // `PLAIN`: each row's value, encoded; else the packed elements
     sum_offs: Arr<u64>, // per block and one more, into `sums`
     sums: Arr<u8>,      // per block: NULL rows (u8), flags (u8), least value, greatest value
     range: std::sync::OnceLock<Option<(Value<'static>, Value<'static>)>>, // see `range`
     stride: usize, // every row's value this many bytes (a fixed-width kind, no NULL), else 0
+    rows: usize,
+    code: Option<Coded>, // the parsed layout of an encoded column
+}
+
+/// Where an encoded column's parts sit in its sections.
+#[derive(Clone, Copy, Debug)]
+struct Coded {
+    elems: Seq,           // in `vals`: one code per element (a row, for a scalar column)
+    dict: Option<Dict>,   // in `vals`, before `elems`: a `DICT` column's dictionary
+    starts: Option<Seq>,  // in `raw_offs`: a multi-valued column's element starts, rows + 1
+    row_nulls: usize,     // in `raw_offs`: where its NULL-row bitmap starts
 }
 
 /// A row's value as `ColumnData::number` reads it.
@@ -122,83 +136,740 @@ pub(crate) fn scale_of(kind: &ColumnKind) -> i16 {
     }
 }
 
-impl ColumnData {
-    /// A column of `values`, one per row in row order (each one `fits` checked).
-    pub(crate) fn build(spec: ColumnSpec, impure: bool, values: &[Value<'static>]) -> ColumnData {
-        let (mut offs, mut vals) = (Vec::with_capacity(values.len() + 1), Vec::new());
-        for v in values {
-            offs.push(vals.len() as u64);
-            v.encode(&mut vals);
-        }
-        offs.push(vals.len() as u64);
-        let (mut sum_offs, mut sums) = (Vec::new(), Vec::new());
-        let ranges = matches!(spec.kind, ColumnKind::Range(_)); // their filters go row by row
-        for block in values.chunks(64) {
-            sum_offs.push(sums.len() as u64);
-            let (mut nulls, mut flags) = (0u8, 0u8);
-            let (mut min, mut max): (Option<&Value>, Option<&Value>) = (None, None);
-            // every non-NULL value of the block, elements of arrays apart
-            let mut seen: Vec<&Value> = Vec::new();
-            for v in block {
-                match v {
-                    Value::Null => nulls += 1,
-                    Value::Multi(els) => {
-                        if els.is_empty() {
-                            flags |= HAS_EMPTY;
-                        }
-                        for e in els.iter() {
-                            match e {
-                                Value::Null => flags |= HAS_NULL_ELEMENT,
-                                e => seen.push(e),
-                            }
-                        }
-                    }
-                    v => seen.push(v),
-                }
-            }
-            for v in seen {
-                if matches!(v, Value::Float(f) if f.is_nan()) || *v == Value::Numeric(Decimal::NaN) {
-                    flags |= HAS_NAN;
-                }
-                if !ranges {
-                    if min.is_none_or(|m| pg_cmp(v, m) == Some(std::cmp::Ordering::Less)) {
-                        min = Some(v);
-                    }
-                    if max.is_none_or(|m| pg_cmp(v, m) == Some(std::cmp::Ordering::Greater)) {
-                        max = Some(v);
-                    }
-                }
-            }
-            sums.extend([nulls, flags]);
-            min.unwrap_or(&Value::Null).encode(&mut sums);
-            max.unwrap_or(&Value::Null).encode(&mut sums);
-        }
-        sum_offs.push(sums.len() as u64);
-        ColumnData::new(spec, impure, offs.into(), vals.into(), sum_offs.into(), sums.into())
+// ---- Encodings (format 7 section tags).
+
+/// Section encodings: `PLAIN` is 0a's; the others hold one code per element in packed blocks.
+pub(crate) const PLAIN: u16 = 1;
+pub(crate) const PACKED: u16 = 2;
+pub(crate) const DICT: u16 = 3;
+pub(crate) const FLOAT_PACKED: u16 = 4;
+/// A dictionary entry longer than this is stored whole (no shared prefix), so reading any entry
+/// borrows it or rebuilds at most this many bytes.
+const BIG_ENTRY: usize = 64 << 10;
+const SIGN: u64 = 1 << 63;
+
+#[cfg(any(test, feature = "oracle"))]
+thread_local! {
+    static FORCE_PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Builds on this thread write every column `PLAIN` while `on` (tests compare encodings).
+#[cfg(any(test, feature = "oracle"))]
+#[doc(hidden)]
+pub fn force_plain_columns(on: bool) {
+    FORCE_PLAIN.with(|f| f.set(on));
+}
+
+fn forced_plain() -> bool {
+    #[cfg(any(test, feature = "oracle"))]
+    return FORCE_PLAIN.with(|f| f.get());
+    #[cfg(not(any(test, feature = "oracle")))]
+    false
+}
+
+fn word(b: &[u8], at: usize) -> Option<u64> {
+    b.get(at..at.checked_add(8)?).map(|x| u64::from_le_bytes(x.try_into().expect("8 bytes")))
+}
+
+fn half(b: &[u8], at: usize) -> Option<usize> {
+    b.get(at..at.checked_add(4)?).map(|x| u32::from_le_bytes(x.try_into().expect("4 bytes")) as usize)
+}
+
+/// The tag a column's elements take when encoded.
+fn coded_tag(kind: &ColumnKind) -> Option<u16> {
+    match kind {
+        ColumnKind::Int | ColumnKind::Date | ColumnKind::Timestamp | ColumnKind::TimestampTz | ColumnKind::Numeric { .. } => Some(PACKED),
+        ColumnKind::Float => Some(FLOAT_PACKED),
+        ColumnKind::Keyword => Some(DICT),
+        _ => None,
+    }
+}
+
+/// A float's order-preserving code: NaN greatest, `-0.0` just below `0.0`.
+fn float_key(x: f64) -> u64 {
+    let b = x.to_bits();
+    if b & SIGN != 0 { !b } else { b | SIGN }
+}
+
+fn float_of(k: u64) -> f64 {
+    f64::from_bits(if k & SIGN != 0 { k & !SIGN } else { !k })
+}
+
+/// `v`'s code in its kind's order-preserving code space; None if it has none (a numeric special
+/// or one past i64, a NaN of other bits than `f64::NAN`, a keyword: those are dictionary codes).
+fn code_of(v: &Value) -> Option<u64> {
+    match *v {
+        Value::Int(i) | Value::Time(i) => Some(i as u64 ^ SIGN),
+        Value::Date(d) => Some(d as i64 as u64 ^ SIGN),
+        Value::Numeric(Decimal::Finite { digits, .. }) => i64::try_from(digits).ok().map(|d| d as u64 ^ SIGN),
+        Value::Float(x) if !x.is_nan() || x.to_bits() == f64::NAN.to_bits() => Some(float_key(x)),
+        _ => None,
+    }
+}
+
+/// The value of code `c` in a column of `kind` (not a keyword).
+fn value_of(kind: &ColumnKind, c: u64) -> Value<'static> {
+    let i = (c ^ SIGN) as i64;
+    match kind {
+        ColumnKind::Int => Value::Int(i),
+        ColumnKind::Timestamp | ColumnKind::TimestampTz => Value::Time(i),
+        ColumnKind::Date => i32::try_from(i).map_or(Value::Null, Value::Date),
+        ColumnKind::Numeric { scale } => Value::Numeric(Decimal::Finite { digits: i as i128, scale: *scale }),
+        ColumnKind::Float => Value::Float(float_of(c)),
+        _ => Value::Null,
+    }
+}
+
+/// A packed sequence inside a section: `n` entries, each a code or NULL, in blocks of 64. Bytes:
+/// `n` u64, `gcd` u64, a table of (blocks + 1) u64 offsets into the data, then per block `width`
+/// u8, `has_nulls` u8, 6 zero bytes, `min` u64, the NULL mask u64 if `has_nulls`, and each
+/// non-NULL entry's `(code − min) / gcd` in `width` bits, little-endian in u64 words.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Seq {
+    n: usize,
+    gcd: u64,
+    table: usize,
+    data: usize,
+    end: usize, // one past its last byte
+}
+
+/// One block of a `Seq`.
+pub(crate) struct Blk<'b> {
+    width: u32,
+    min: u64,
+    gcd: u64,
+    nulls: u64,
+    words: &'b [u8],
+    len: usize,
+}
+
+impl Seq {
+    /// The sequence at `at` in `b`, its header and table in bounds; None if they aren't.
+    fn parse(b: &[u8], at: usize) -> Option<Seq> {
+        let (n, gcd) = (usize::try_from(word(b, at)?).ok()?, word(b, at + 8)?);
+        let table = at.checked_add(16)?;
+        let data = table.checked_add(n.div_ceil(64).checked_add(1)?.checked_mul(8)?)?;
+        let end = data.checked_add(usize::try_from(word(b, data.checked_sub(8)?)?).ok()?)?;
+        (end <= b.len() && word(b, table)? == 0 && gcd != 0).then_some(Seq { n, gcd, table, data, end })
     }
 
-    /// A column from its sections, checked to fit `rows`.
-    pub(crate) fn open(spec: ColumnSpec, impure: bool, offs: Arr<u64>, vals: Arr<u8>, sum_offs: Arr<u64>, sums: Arr<u8>, rows: usize) -> io::Result<ColumnData> {
+    fn blocks(&self) -> usize {
+        self.n.div_ceil(64)
+    }
+
+    /// Block `k`, its parts in bounds; None if they aren't.
+    fn block<'b>(&self, b: &'b [u8], k: usize) -> Option<Blk<'b>> {
+        let (lo, hi) = (word(b, self.table + 8 * k)? as usize, word(b, self.table + 8 * k + 8)? as usize);
+        let s = b.get(self.data.checked_add(lo)?..self.data.checked_add(hi)?.min(self.end))?;
+        let (width, has) = (*s.first()? as u32, *s.get(1)? != 0);
+        let (min, (nulls, at)) = (word(s, 8)?, if has { (word(s, 16)?, 24) } else { (0, 16) });
+        let len = self.n.checked_sub(64 * k)?.min(64);
+        (width <= 64).then_some(Blk { width, min, gcd: self.gcd, nulls, words: s.get(at..)?, len })
+    }
+
+    /// Entry `i`'s code; None if it is NULL (or its bytes are corrupt).
+    fn get(&self, b: &[u8], i: usize) -> Option<u64> {
+        self.block(b, i / 64)?.get(i % 64)
+    }
+}
+
+impl Blk<'_> {
+    fn bits(&self, k: usize) -> Option<u64> {
+        if self.width == 0 {
+            return Some(0);
+        }
+        let (p, w) = (k * self.width as usize, self.width as usize);
+        let (at, sh) = (p / 64 * 8, p % 64);
+        let mut v = word(self.words, at)? >> sh;
+        if sh + w > 64 {
+            v |= word(self.words, at + 8)? << (64 - sh);
+        }
+        Some(if w == 64 { v } else { v & ((1 << w) - 1) })
+    }
+
+    /// Entry `r`'s code; None if NULL.
+    fn get(&self, r: usize) -> Option<u64> {
+        if r >= self.len || self.nulls >> r & 1 == 1 {
+            return None;
+        }
+        let k = r - (self.nulls & ((1u64 << r) - 1)).count_ones() as usize;
+        Some(self.min.wrapping_add(self.gcd.wrapping_mul(self.bits(k)?)))
+    }
+
+    /// Every entry's code into `out`; returns the mask of entries that are not NULL.
+    pub(crate) fn codes(&self, out: &mut [u64; 64]) -> u64 {
+        let mut mask = 0;
+        let mut k = 0;
+        for (r, o) in out.iter_mut().enumerate().take(self.len) {
+            if self.nulls >> r & 1 == 0 {
+                if let Some(x) = self.bits(k) {
+                    *o = self.min.wrapping_add(self.gcd.wrapping_mul(x));
+                    mask |= 1 << r;
+                }
+                k += 1;
+            }
+        }
+        mask
+    }
+
+    pub(crate) fn min(&self) -> u64 {
+        self.min
+    }
+
+    pub(crate) fn gcd(&self) -> u64 {
+        self.gcd
+    }
+}
+
+/// A block's statistics while a sequence is planned: all an encoder keeps per 64 entries.
+#[derive(Clone, Copy, Debug, Default)]
+struct Stat {
+    min: u64,
+    max: u64,
+    gcd: u64, // of each code's distance from the block's first
+    first: u64,
+    nulls: u64,
+    len: u8,
+    nn: u8,
+}
+
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// A sequence's plan: its blocks' statistics, from one pass over its entries.
+#[derive(Debug, Default)]
+pub(crate) struct SeqPlan {
+    blocks: Vec<Stat>,
+    cur: Stat,
+    n: usize,
+}
+
+impl SeqPlan {
+    fn push(&mut self, c: Option<u64>) {
+        let s = &mut self.cur;
+        match c {
+            None => s.nulls |= 1 << s.len,
+            Some(c) => {
+                if s.nn == 0 {
+                    (s.min, s.max, s.first) = (c, c, c);
+                } else {
+                    (s.min, s.max, s.gcd) = (s.min.min(c), s.max.max(c), gcd(s.gcd, c.abs_diff(s.first)));
+                }
+                s.nn += 1;
+            }
+        }
+        s.len += 1;
+        self.n += 1;
+        if s.len == 64 {
+            self.blocks.push(std::mem::take(&mut self.cur));
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.cur.len > 0 {
+            self.blocks.push(std::mem::take(&mut self.cur));
+        }
+    }
+
+    /// The column's gcd: of every block's (1 when every block holds one value at most).
+    fn gcd(&self) -> u64 {
+        match self.blocks.iter().fold(0, |g, s| gcd(g, s.gcd)) {
+            0 => 1,
+            g => g,
+        }
+    }
+
+    fn width(s: &Stat, g: u64) -> u32 {
+        if s.nn == 0 { 0 } else { 64 - ((s.max - s.min) / g).leading_zeros() }
+    }
+
+    fn block_bytes(s: &Stat, g: u64) -> usize {
+        16 + 8 * (s.nulls != 0) as usize + (s.nn as usize * SeqPlan::width(s, g) as usize).div_ceil(64) * 8
+    }
+
+    fn size(&self) -> usize {
+        let g = self.gcd();
+        16 + 8 * (self.blocks.len() + 1) + self.blocks.iter().map(|s| SeqPlan::block_bytes(s, g)).sum::<usize>()
+    }
+
+    /// Bytes per entry the plan takes, in memory.
+    pub(crate) const BYTES_PER_64: usize = std::mem::size_of::<Stat>();
+}
+
+/// Writes a planned sequence: the header and table at once, then each block as its entries come.
+struct SeqWriter<'p> {
+    plan: &'p SeqPlan,
+    g: u64,
+    k: usize,
+    buf: Vec<Option<u64>>,
+}
+
+impl<'p> SeqWriter<'p> {
+    fn new(plan: &'p SeqPlan, w: &mut dyn Write) -> io::Result<SeqWriter<'p>> {
+        let g = plan.gcd();
+        w.write_all(&(plan.n as u64).to_le_bytes())?;
+        w.write_all(&g.to_le_bytes())?;
+        let mut off = 0u64;
+        w.write_all(&off.to_le_bytes())?;
+        for s in &plan.blocks {
+            off += SeqPlan::block_bytes(s, g) as u64;
+            w.write_all(&off.to_le_bytes())?;
+        }
+        Ok(SeqWriter { plan, g, k: 0, buf: Vec::with_capacity(64) })
+    }
+
+    fn push(&mut self, c: Option<u64>, w: &mut dyn Write) -> io::Result<()> {
+        self.buf.push(c);
+        let s = self.plan.blocks.get(self.k).ok_or_else(|| invalid("a sequence got more entries than it was planned with"))?;
+        if self.buf.len() < s.len as usize {
+            return Ok(());
+        }
+        let width = SeqPlan::width(s, self.g);
+        w.write_all(&[width as u8, (s.nulls != 0) as u8, 0, 0, 0, 0, 0, 0])?;
+        w.write_all(&s.min.to_le_bytes())?;
+        if s.nulls != 0 {
+            w.write_all(&s.nulls.to_le_bytes())?;
+        }
+        let (mut acc, mut used) = (0u64, 0u32);
+        for c in self.buf.drain(..).flatten() {
+            if width == 0 {
+                continue;
+            }
+            let x = (c - s.min) / self.g;
+            acc |= x << used;
+            let room = 64 - used;
+            if width >= room {
+                w.write_all(&acc.to_le_bytes())?;
+                acc = if room == 64 { 0 } else { x >> room };
+                used = width - room;
+            } else {
+                used += width;
+            }
+        }
+        if used > 0 {
+            w.write_all(&acc.to_le_bytes())?;
+        }
+        self.k += 1;
+        Ok(())
+    }
+}
+
+/// A `DICT` dictionary inside a section: `n` u64, the entries' byte length u64, a u64 offset per 16
+/// entries into them, then the entries, strictly ascending: the first of each 16 as a u32 length
+/// and its bytes, every other one as the u32 length it shares with the one before, a u32 suffix
+/// length and the suffix (sharing nothing when either is over `BIG_ENTRY`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Dict {
+    n: usize,
+    index: usize,
+    entries: usize,
+    end: usize,
+}
+
+impl Dict {
+    fn parse(b: &[u8], at: usize) -> Option<Dict> {
+        let (n, len) = (usize::try_from(word(b, at)?).ok()?, usize::try_from(word(b, at + 8)?).ok()?);
+        let index = at.checked_add(16)?;
+        let entries = index.checked_add(n.div_ceil(16).checked_mul(8)?)?;
+        let end = entries.checked_add(len)?;
+        (end <= b.len()).then_some(Dict { n, index, entries, end })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.n
+    }
+
+    /// Entry `i`: borrowed, or rebuilt (at most `BIG_ENTRY` bytes); None if its bytes are corrupt.
+    pub(crate) fn entry<'b>(&self, b: &'b [u8], i: usize) -> Option<Cow<'b, [u8]>> {
+        if i >= self.n {
+            return None;
+        }
+        let blk = i / 16;
+        let lo = self.entries.checked_add(word(b, self.index + 8 * blk)? as usize)?;
+        let hi = if blk + 1 < self.n.div_ceil(16) { self.entries.checked_add(word(b, self.index + 8 * blk + 8)? as usize)? } else { self.end };
+        let s = b.get(lo..hi.min(self.end))?;
+        let n0 = half(s, 0)?;
+        let mut cur: Cow<[u8]> = Cow::Borrowed(s.get(4..4usize.checked_add(n0)?)?);
+        let mut at = 4 + n0;
+        for _ in 0..i % 16 {
+            let (shared, len) = (half(s, at)?, half(s, at + 4)?);
+            let suffix = s.get(at + 8..(at + 8).checked_add(len)?)?;
+            at += 8 + len;
+            cur = if shared == 0 {
+                Cow::Borrowed(suffix)
+            } else {
+                if shared > cur.len() || shared + len > BIG_ENTRY {
+                    return None;
+                }
+                let mut v = Vec::with_capacity(shared + len);
+                v.extend_from_slice(&cur[..shared]);
+                v.extend_from_slice(suffix);
+                Cow::Owned(v)
+            };
+        }
+        Some(cur)
+    }
+
+    /// Where `key` is: its code if present (`Ok`), else the code it would take (`Err`).
+    pub(crate) fn find(&self, b: &[u8], key: &[u8]) -> Result<usize, usize> {
+        // the last block whose first entry is at most `key`, then a walk through it
+        let (mut lo, mut hi) = (0, self.n.div_ceil(16));
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match self.entry(b, mid * 16).map(|e| e.as_ref() <= key) {
+                Some(true) => lo = mid + 1,
+                _ => hi = mid,
+            }
+        }
+        let start = lo.saturating_sub(1) * 16;
+        for i in start..(start + 16).min(self.n) {
+            match self.entry(b, i).as_deref().map(|e| e.cmp(key)) {
+                Some(std::cmp::Ordering::Equal) => return Ok(i),
+                Some(std::cmp::Ordering::Greater) | None => return Err(i),
+                Some(std::cmp::Ordering::Less) => {}
+            }
+        }
+        Err((start + 16).min(self.n))
+    }
+}
+
+/// The bytes of a dictionary of `entries` (strictly ascending).
+pub(crate) fn dict_bytes<E: AsRef<[u8]>>(entries: &[E]) -> Vec<u8> {
+    let mut body = Vec::new();
+    let mut index = Vec::with_capacity(entries.len().div_ceil(16) * 8);
+    for (i, e) in entries.iter().enumerate() {
+        let e = e.as_ref();
+        if i % 16 == 0 {
+            index.extend((body.len() as u64).to_le_bytes());
+            body.extend((e.len() as u32).to_le_bytes());
+            body.extend_from_slice(e);
+            continue;
+        }
+        let prev = entries[i - 1].as_ref();
+        let shared = if e.len() > BIG_ENTRY || prev.len() > BIG_ENTRY { 0 } else { e.iter().zip(prev).take_while(|(a, b)| a == b).count() };
+        body.extend((shared as u32).to_le_bytes());
+        body.extend(((e.len() - shared) as u32).to_le_bytes());
+        body.extend_from_slice(&e[shared..]);
+    }
+    let mut out = Vec::with_capacity(16 + index.len() + body.len());
+    out.extend((entries.len() as u64).to_le_bytes());
+    out.extend((body.len() as u64).to_le_bytes());
+    out.extend(index);
+    out.extend(body);
+    out
+}
+
+/// What an encoder reads: values by position, borrowed where they can be.
+pub(crate) trait Source {
+    fn len(&self) -> usize;
+    fn get(&self, i: usize) -> Value<'_>;
+}
+
+/// Values in memory as a source.
+pub(crate) struct Values<'v>(pub(crate) &'v [Value<'static>]);
+
+impl Source for Values<'_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn get(&self, i: usize) -> Value<'_> {
+        match &self.0[i] {
+            Value::Keyword(k) => Value::Keyword(Cow::Borrowed(k)), // no copy of the bytes
+            v => v.clone().shorten(),
+        }
+    }
+}
+
+/// How a column is encoded: by the smallest size, or as a given values tag.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pick {
+    Smallest,
+    Tag(u16),
+}
+
+/// A keyword column's dictionary as an encoder takes it: its bytes, and each keyword's code.
+pub(crate) struct DictPlan<'d> {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) code: &'d dyn Fn(&[u8]) -> Option<u64>,
+}
+
+/// Writes column `spec` of `src`'s values into its four sections (offsets, values, summary
+/// offsets, summaries) under the encoding `pick` gives, and says the sections' tags. Two passes
+/// over `src`: block statistics, then the bytes; nothing is held whole but a keyword dictionary.
+pub(crate) fn encode(spec: &ColumnSpec, src: &dyn Source, dict: Option<&DictPlan>, pick: Pick, out: [&mut dyn Write; 4]) -> io::Result<[u16; 4]> {
+    let [w_offs, w_vals, w_soffs, w_sums] = out;
+    let rows = src.len();
+    let tag = coded_tag(&spec.kind).filter(|_| !forced_plain() || pick != Pick::Smallest);
+    // a value's code: a dictionary's, or its kind's
+    let code = |v: &Value| -> Option<u64> {
+        match (v, dict) {
+            (Value::Keyword(k), Some(d)) => (d.code)(k),
+            (Value::Keyword(_), None) => None,
+            (v, _) => code_of(v),
+        }
+    };
+    // pass 1: PLAIN's size and the sequences' plans
+    let (mut plain, mut codable) = (8 * (rows + 1), tag.is_some() && pick != Pick::Tag(PLAIN));
+    let (mut elems, mut starts) = (SeqPlan::default(), SeqPlan::default());
+    let mut total = 0u64;
+    for i in 0..rows {
+        let v = src.get(i);
+        plain += v.encoded_len();
+        if !codable {
+            continue;
+        }
+        match (&v, spec.multi) {
+            (Value::Multi(els), true) => {
+                starts.push(Some(total));
+                for e in els.iter() {
+                    let c = if *e == Value::Null { None } else { code(e) };
+                    codable &= c.is_some() || *e == Value::Null;
+                    elems.push(c);
+                }
+                total += els.len() as u64;
+            }
+            (Value::Null, true) => starts.push(Some(total)),
+            (Value::Null, false) => elems.push(None),
+            (v, _) => {
+                let c = code(v);
+                codable &= c.is_some();
+                elems.push(c);
+            }
+        }
+    }
+    if codable {
+        if spec.multi {
+            starts.push(Some(total));
+        }
+        elems.finish();
+        starts.finish();
+    }
+    let values_tag = match (pick, tag) {
+        (Pick::Tag(t), _) => t,
+        (_, Some(t)) if codable => {
+            let dict_size = dict.map_or(0, |d| 8 + d.bytes.len());
+            let coded = elems.size() + dict_size + if spec.multi { starts.size() + rows.div_ceil(64) * 8 } else { 0 };
+            if coded < plain { t } else { PLAIN }
+        }
+        _ => PLAIN,
+    };
+    if values_tag != PLAIN && (Some(values_tag) != tag || !codable) {
+        return Err(invalid(format!("column of {:?} can't take encoding {values_tag}", spec.kind)));
+    }
+    // pass 2: the bytes
+    let mut sum_off = 0u64;
+    let mut summary = Vec::new();
+    let mut nulls = vec![0u64; if spec.multi && values_tag != PLAIN { rows.div_ceil(64) } else { 0 }];
+    let mut writers = if values_tag != PLAIN {
+        if let (DICT, Some(d)) = (values_tag, dict) {
+            w_vals.write_all(&(d.bytes.len() as u64).to_le_bytes())?;
+            w_vals.write_all(&d.bytes)?;
+        }
+        let e = SeqWriter::new(&elems, w_vals)?;
+        let s = if spec.multi { Some(SeqWriter::new(&starts, w_offs)?) } else { None };
+        Some((e, s))
+    } else {
+        None
+    };
+    let (mut off, mut total) = (0u64, 0u64);
+    let mut block: Vec<Value> = Vec::with_capacity(64);
+    for i in 0..rows {
+        let v = src.get(i);
+        match &mut writers {
+            None => {
+                w_offs.write_all(&off.to_le_bytes())?;
+                off += v.write_to(w_vals)? as u64;
+            }
+            Some((e, s)) => match (&v, s) {
+                (Value::Multi(els), Some(s)) => {
+                    s.push(Some(total), w_offs)?;
+                    for x in els.iter() {
+                        e.push(if *x == Value::Null { None } else { code(x) }, w_vals)?;
+                    }
+                    total += els.len() as u64;
+                }
+                (_, Some(s)) => {
+                    s.push(Some(total), w_offs)?;
+                    nulls[i / 64] |= 1 << (i % 64);
+                }
+                (Value::Null, None) => e.push(None, w_vals)?,
+                (v, None) => e.push(code(v), w_vals)?,
+            },
+        }
+        block.push(v);
+        if block.len() == 64 || i + 1 == rows {
+            w_soffs.write_all(&sum_off.to_le_bytes())?;
+            summary.clear();
+            summarize(&block, matches!(spec.kind, ColumnKind::Range(_)), &mut summary);
+            w_sums.write_all(&summary)?;
+            sum_off += summary.len() as u64;
+            block.clear();
+        }
+    }
+    w_soffs.write_all(&sum_off.to_le_bytes())?;
+    match &mut writers {
+        None => w_offs.write_all(&off.to_le_bytes())?,
+        Some((_, Some(s))) => {
+            s.push(Some(total), w_offs)?;
+            nulls.iter().try_for_each(|w| w_offs.write_all(&w.to_le_bytes()))?;
+        }
+        Some(_) => {}
+    }
+    let offs_tag = if spec.multi && values_tag != PLAIN { PACKED } else { PLAIN };
+    Ok([offs_tag, values_tag, PLAIN, PLAIN])
+}
+
+/// A block's summary bytes: NULL rows, flags, the least and greatest non-NULL value (elements of
+/// arrays apart; none for ranges, whose filters go row by row).
+fn summarize(block: &[Value], ranges: bool, out: &mut Vec<u8>) {
+    let (mut nulls, mut flags) = (0u8, 0u8);
+    let (mut min, mut max): (Option<&Value>, Option<&Value>) = (None, None);
+    let mut seen: Vec<&Value> = Vec::new();
+    for v in block {
+        match v {
+            Value::Null => nulls += 1,
+            Value::Multi(els) => {
+                if els.is_empty() {
+                    flags |= HAS_EMPTY;
+                }
+                for e in els.iter() {
+                    match e {
+                        Value::Null => flags |= HAS_NULL_ELEMENT,
+                        e => seen.push(e),
+                    }
+                }
+            }
+            v => seen.push(v),
+        }
+    }
+    for v in seen {
+        if matches!(v, Value::Float(f) if f.is_nan()) || *v == Value::Numeric(Decimal::NaN) {
+            flags |= HAS_NAN;
+        }
+        if !ranges {
+            if min.is_none_or(|m| pg_cmp(v, m) == Some(std::cmp::Ordering::Less)) {
+                min = Some(v);
+            }
+            if max.is_none_or(|m| pg_cmp(v, m) == Some(std::cmp::Ordering::Greater)) {
+                max = Some(v);
+            }
+        }
+    }
+    out.extend([nulls, flags]);
+    min.unwrap_or(&Value::Null).encode(out);
+    max.unwrap_or(&Value::Null).encode(out);
+}
+
+/// A writer that checks the bytes written equal `want`, as `check_deep` compares a column
+/// encoded again with its sections, block by block.
+struct Same<'a> {
+    want: &'a [u8],
+    at: usize,
+    ok: bool,
+}
+
+impl Write for Same<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.ok &= self.want.get(self.at..self.at + b.len()) == Some(b);
+        self.at += b.len();
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A keyword column's dictionary from its values (sorted, distinct): its entries and plan.
+pub(crate) fn dict_of(values: &[Value]) -> Vec<Vec<u8>> {
+    let mut set = std::collections::BTreeSet::new();
+    for v in values {
+        match v {
+            Value::Keyword(k) => drop(set.insert(k.as_ref())),
+            Value::Multi(els) => els.iter().for_each(|e| if let Value::Keyword(k) = e { set.insert(k.as_ref()); }),
+            _ => {}
+        }
+    }
+    set.into_iter().map(<[u8]>::to_vec).collect()
+}
+
+impl ColumnData {
+    /// A column of `values`, one per row in row order (each one `fits` checked), in its smallest
+    /// encoding.
+    pub(crate) fn build(spec: ColumnSpec, impure: bool, values: &[Value<'static>]) -> ColumnData {
+        let mut secs: [Vec<u8>; 4] = Default::default();
+        let entries = if spec.kind == ColumnKind::Keyword { dict_of(values) } else { Vec::new() };
+        let find = |k: &[u8]| entries.binary_search_by(|e| e.as_slice().cmp(k)).ok().map(|i| i as u64);
+        let plan = (spec.kind == ColumnKind::Keyword).then(|| DictPlan { bytes: dict_bytes(&entries), code: &find });
+        let [a, b, c, d] = &mut secs;
+        let tags = encode(&spec, &Values(values), plan.as_ref(), Pick::Smallest, [a, b, c, d]).expect("writing to memory");
+        ColumnData::from_sections(spec, impure, tags, secs, values.len()).expect("a column encodes to what it reads")
+    }
+
+    /// A column from its sections in memory.
+    pub(crate) fn from_sections(spec: ColumnSpec, impure: bool, tags: [u16; 4], secs: [Vec<u8>; 4], rows: usize) -> io::Result<ColumnData> {
+        let [offs, vals, sum_offs, sums] = secs;
+        let words = |b: &[u8]| -> Arr<u64> { b.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap_or([0; 8]))).collect::<Vec<u64>>().into() };
+        let plain_offs = if tags[0] == PLAIN && !offs.is_empty() { words(&offs) } else { Vec::new().into() };
+        let raw = if tags[0] == PLAIN { Vec::new() } else { offs };
+        ColumnData::open(spec, impure, tags, plain_offs, raw.into(), vals.into(), words(&sum_offs), sums.into(), rows)
+    }
+
+    /// A column from its sections, checked to fit `rows`: `offs` mapped as words when its tag is
+    /// `PLAIN`, `raw_offs` as bytes otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open(spec: ColumnSpec, impure: bool, tags: [u16; 4], offs: Arr<u64>, raw_offs: Arr<u8>, vals: Arr<u8>, sum_offs: Arr<u64>, sums: Arr<u8>, rows: usize) -> io::Result<ColumnData> {
         // O(1), as opening a segment is; `check` reads every byte. Bytes never checked read as
         // NULLs or empty summaries, never a panic.
         let ok = |o: &Arr<u64>, n: usize, len: usize| o.len() == n + 1 && o[0] == 0 && o[n] as usize == len;
-        if !ok(&offs, rows, vals.len()) || !ok(&sum_offs, rows.div_ceil(64), sums.len()) {
-            return Err(invalid("a column's sections don't fit its rows"));
+        if !ok(&sum_offs, rows.div_ceil(64), sums.len()) || tags[2] != PLAIN || tags[3] != PLAIN {
+            return Err(invalid("a column's summary sections don't fit its rows"));
         }
-        Ok(ColumnData::new(spec, impure, offs, vals, sum_offs, sums))
-    }
-
-    fn new(spec: ColumnSpec, impure: bool, offs: Arr<u64>, vals: Arr<u8>, sum_offs: Arr<u64>, sums: Arr<u8>) -> ColumnData {
+        let code = match tags {
+            [PLAIN, PLAIN, ..] => {
+                if !ok(&offs, rows, vals.len()) {
+                    return Err(invalid("a column's sections don't fit its rows"));
+                }
+                None
+            }
+            [o, t, ..] if Some(t) == coded_tag(&spec.kind) && o == if spec.multi { PACKED } else { PLAIN } && (spec.multi || raw_offs.is_empty()) => {
+                let bad = || invalid("an encoded column's sections are corrupt");
+                let (dict, at) = if t == DICT {
+                    let len = usize::try_from(word(&vals, 0).ok_or_else(bad)?).map_err(|_| bad())?;
+                    (Some(Dict::parse(&vals, 8).filter(|d| d.end == 8 + len).ok_or_else(bad)?), len.checked_add(8).ok_or_else(bad)?)
+                } else {
+                    (None, 0)
+                };
+                let elems = Seq::parse(&vals, at).filter(|s| s.end == vals.len()).ok_or_else(bad)?;
+                let (starts, row_nulls) = if spec.multi {
+                    let s = Seq::parse(&raw_offs, 0).filter(|s| s.n == rows + 1).ok_or_else(bad)?;
+                    if raw_offs.len() != s.end + rows.div_ceil(64) * 8 {
+                        return Err(bad());
+                    }
+                    (Some(s), s.end)
+                } else {
+                    if elems.n != rows {
+                        return Err(bad());
+                    }
+                    (None, 0)
+                };
+                Some(Coded { elems, dict, starts, row_nulls })
+            }
+            [o, t, ..] if [o, t].iter().all(|t| (PLAIN..=FLOAT_PACKED).contains(t)) => return Err(invalid(format!("a column of {:?} with encodings {o} and {t}", spec.kind))),
+            [o, t, ..] => return Err(crate::incompatible("column encoding", if (PLAIN..=FLOAT_PACKED).contains(&o) { t } else { o } as u32, PLAIN as u32..=FLOAT_PACKED as u32)),
+        };
         // a value of these kinds is its tag and a fixed-width number, or a 1-byte NULL: if the
         // values take `width` bytes a row, none is NULL
-        let width = match (&spec.kind, spec.multi) {
-            (ColumnKind::Int | ColumnKind::Float | ColumnKind::Timestamp | ColumnKind::TimestampTz, false) => 9,
-            (ColumnKind::Date, false) => 5,
+        let width = match (&spec.kind, spec.multi, &code) {
+            (ColumnKind::Int | ColumnKind::Float | ColumnKind::Timestamp | ColumnKind::TimestampTz, false, None) => 9,
+            (ColumnKind::Date, false, None) => 5,
             _ => 0,
         };
-        let rows = offs.len().saturating_sub(1);
         let stride = if width != 0 && vals.len() == rows * width { width } else { 0 };
-        ColumnData { spec, impure, offs, vals, sum_offs, sums, range: Default::default(), stride }
+        Ok(ColumnData { spec, impure, tags, offs, raw_offs, vals, sum_offs, sums, range: Default::default(), stride, rows, code })
     }
 
     /// The bytes of item `i` (a row's value, a block's summary); empty if the offsets are corrupt.
@@ -228,13 +899,46 @@ impl ColumnData {
     }
 
     pub(crate) fn rows(&self) -> usize {
-        self.offs.len() - 1
+        self.rows
+    }
+
+    /// Each section's encoding tag.
+    pub(crate) fn tags(&self) -> [u16; 4] {
+        self.tags
+    }
+
+    /// An encoded column's element `i`: its code, or None for NULL.
+    fn element(&self, c: &Coded, i: usize) -> Value<'static> {
+        match (c.elems.get(&self.vals, i), &c.dict) {
+            (None, _) => Value::Null,
+            (Some(code), Some(d)) => d.entry(&self.vals, code as usize).map_or(Value::Null, |e| Value::Keyword(Cow::Owned(e.into_owned()))),
+            (Some(code), None) => value_of(&self.spec.kind, code),
+        }
+    }
+
+    /// An encoded multi-valued column's row `row`: its elements' range, or None for NULL.
+    fn elements(&self, c: &Coded, row: usize) -> Option<std::ops::Range<usize>> {
+        let s = c.starts.as_ref()?;
+        if word(&self.raw_offs, c.row_nulls + row / 64 * 8).is_none_or(|w| w >> (row % 64) & 1 == 1) {
+            return None;
+        }
+        let (a, b) = (s.get(&self.raw_offs, row)? as usize, s.get(&self.raw_offs, row + 1)? as usize);
+        (a <= b && b <= c.elems.n && b - a <= self.vals.len()).then_some(a..b)
     }
 
     /// Row `row`'s value.
     pub(crate) fn value(&self, row: usize) -> Value<'static> {
-        let mut b = ColumnData::slice(&self.vals, &self.offs, row);
-        Value::decode(&mut b).unwrap_or(Value::Null) // checked by `verify`; a corrupt value reads NULL
+        match &self.code {
+            None => {
+                let mut b = ColumnData::slice(&self.vals, &self.offs, row);
+                Value::decode(&mut b).unwrap_or(Value::Null) // checked by `verify`; a corrupt value reads NULL
+            }
+            Some(c) if self.spec.multi => match self.elements(c, row) {
+                None => Value::Null,
+                Some(r) => Value::Multi(Cow::Owned(r.map(|i| self.element(c, i)).collect())),
+            },
+            Some(c) => self.element(c, row),
+        }
     }
 
     /// Row `row`'s value when it is NULL or a fixed-width number (int, date, timestamp, float),
@@ -242,7 +946,18 @@ impl ColumnData {
     #[inline]
     pub(crate) fn number(&self, row: usize) -> Number {
         let b = match self.stride {
-            0 => ColumnData::slice(&self.vals, &self.offs, row),
+            0 => match &self.code {
+                None => ColumnData::slice(&self.vals, &self.offs, row),
+                Some(c) => {
+                    return match (c.elems.get(&self.vals, row), &self.spec.kind, self.spec.multi) {
+                        (_, _, true) => Number::Other,
+                        (None, ..) => Number::Null,
+                        (Some(x), ColumnKind::Float, _) => Number::Float(float_of(x)),
+                        (Some(x), ColumnKind::Int | ColumnKind::Date | ColumnKind::Timestamp | ColumnKind::TimestampTz, _) => Number::Int((x ^ SIGN) as i64),
+                        _ => Number::Other,
+                    };
+                }
+            },
             w => self.vals.get(row * w..row * w + w).unwrap_or(&[]),
         };
         let at = |n: usize| b.get(1..1 + n);
@@ -256,7 +971,11 @@ impl ColumnData {
     }
 
     pub(crate) fn is_null(&self, row: usize) -> bool {
-        ColumnData::slice(&self.vals, &self.offs, row).first().is_none_or(|&t| t == 0) // `Value::Null`'s tag
+        match &self.code {
+            None => ColumnData::slice(&self.vals, &self.offs, row).first().is_none_or(|&t| t == 0), // `Value::Null`'s tag
+            Some(c) if self.spec.multi => self.elements(c, row).is_none(),
+            Some(c) => c.elems.get(&self.vals, row).is_none(),
+        }
     }
 
     /// Block `b`'s summary.
@@ -270,33 +989,58 @@ impl ColumnData {
 
     /// Its sections' bytes: offsets, values, summary offsets, summaries.
     pub(crate) fn sections(&self) -> [&[u8]; 4] {
-        [crate::as_bytes(&self.offs), &self.vals, crate::as_bytes(&self.sum_offs), &self.sums]
+        let offs = if self.tags[0] == PLAIN { crate::as_bytes(&self.offs) } else { &self.raw_offs };
+        [offs, &self.vals, crate::as_bytes(&self.sum_offs), &self.sums]
     }
 
-    /// `check`, then the column built again from its values: the same bytes, summaries included
-    /// (which filters trust to skip blocks), as `verify_deep` checks.
+    /// `check`, then the column encoded again from its values under its own tags, compared with
+    /// its sections as they are written (summaries included, which filters trust to skip blocks),
+    /// as `verify_deep` checks: nothing held whole but a keyword dictionary.
     pub(crate) fn check_deep(&self) -> io::Result<()> {
         self.check()?;
-        let values: Vec<Value<'static>> = (0..self.rows()).map(|r| self.value(r)).collect();
-        let again = ColumnData::build(self.spec.clone(), self.impure, &values);
-        if again.sections() != self.sections() {
+        let entries: Vec<Vec<u8>> = match self.code.as_ref().and_then(|c| c.dict) {
+            Some(d) => (0..d.n).map(|i| d.entry(&self.vals, i).map(Cow::into_owned)).collect::<Option<_>>().ok_or_else(|| invalid("a column's dictionary is corrupt"))?,
+            None if self.spec.kind == ColumnKind::Keyword => Vec::new(),
+            None => Vec::new(),
+        };
+        let find = |k: &[u8]| entries.binary_search_by(|e| e.as_slice().cmp(k)).ok().map(|i| i as u64);
+        let plan = (self.tags[1] == DICT).then(|| DictPlan { bytes: dict_bytes(&entries), code: &find });
+        let [a, b, c, d] = self.sections();
+        let mut sinks = [Same { want: a, at: 0, ok: true }, Same { want: b, at: 0, ok: true }, Same { want: c, at: 0, ok: true }, Same { want: d, at: 0, ok: true }];
+        let [w, x, y, z] = &mut sinks;
+        let tags = encode(&self.spec, self, plan.as_ref(), Pick::Tag(self.tags[1]), [w, x, y, z])?;
+        if tags != self.tags || !sinks.iter().all(|s| s.ok && s.at == s.want.len()) {
             return Err(invalid("a column's summaries are corrupt"));
+        }
+        // every dictionary entry is used (a builder keeps only the live ones)
+        if let Some(d) = self.code.as_ref().and_then(|c| c.dict) {
+            let mut used = vec![false; d.n];
+            (0..self.code.as_ref().map_or(0, |c| c.elems.n)).for_each(|i| if let Some(k) = self.code.as_ref().and_then(|c| c.elems.get(&self.vals, i)) { if let Some(u) = used.get_mut(k as usize) { *u = true; } });
+            if used.contains(&false) {
+                return Err(invalid("a column's dictionary holds an unused entry"));
+            }
         }
         Ok(())
     }
 
     /// Every value decodes, as `verify` checks.
     pub(crate) fn check(&self) -> io::Result<()> {
-        // every value at least its tag byte, every summary its two counts: offsets rise
-        if !self.offs.windows(2).all(|w| w[0] < w[1]) || !self.sum_offs.windows(2).all(|w| w[0].saturating_add(2) <= w[1]) {
+        if !self.sum_offs.windows(2).all(|w| w[0].saturating_add(2) <= w[1]) {
             return Err(invalid("a column's offsets are corrupt"));
         }
-        for row in 0..self.rows() {
-            let mut b = ColumnData::slice(&self.vals, &self.offs, row);
-            match Value::decode(&mut b) {
-                Ok(v) if b.is_empty() && fits(&self.spec, &v) => {}
-                _ => return Err(invalid(format!("row {row}'s value in a column is corrupt"))),
+        match &self.code {
+            // every value at least its tag byte: offsets rise
+            None if !self.offs.windows(2).all(|w| w[0] < w[1]) => return Err(invalid("a column's offsets are corrupt")),
+            None => {
+                for row in 0..self.rows() {
+                    let mut b = ColumnData::slice(&self.vals, &self.offs, row);
+                    match Value::decode(&mut b) {
+                        Ok(v) if b.is_empty() && fits(&self.spec, &v) => {}
+                        _ => return Err(invalid(format!("row {row}'s value in a column is corrupt"))),
+                    }
+                }
             }
+            Some(c) => self.check_coded(c)?,
         }
         for blk in 0..self.sum_offs.len() - 1 {
             let mut b = &ColumnData::slice(&self.sums, &self.sum_offs, blk)[2..];
@@ -306,6 +1050,72 @@ impl ColumnData {
             }
         }
         Ok(())
+    }
+
+    /// An encoded column's structure: every block exactly as long as its width and NULLs say,
+    /// codes in their space (a dictionary's: below its length), the dictionary strictly
+    /// ascending, row starts rising to the element count, NULL rows empty.
+    fn check_coded(&self, c: &Coded) -> io::Result<()> {
+        let bad = |what: &str| invalid(format!("an encoded column's {what} is corrupt"));
+        let seq = |s: &Seq, b: &[u8]| -> io::Result<()> {
+            for k in 0..s.blocks() {
+                let blk = s.block(b, k).ok_or_else(|| bad("block"))?;
+                let (lo, hi) = (word(b, s.table + 8 * k).unwrap_or(0), word(b, s.table + 8 * k + 8).unwrap_or(0));
+                let nn = blk.len.saturating_sub(blk.nulls.count_ones() as usize);
+                let want = 16 + 8 * (blk.nulls != 0) as usize + (nn * blk.width as usize).div_ceil(64) * 8;
+                if hi < lo || (hi - lo) as usize != want || (blk.len < 64 && blk.nulls >> blk.len != 0) || (blk.nulls != 0 && b.get(s.data + lo as usize + 1) != Some(&1)) {
+                    return Err(bad("block"));
+                }
+                let mut codes = [0u64; 64];
+                let mask = blk.codes(&mut codes);
+                if mask.count_ones() as usize != nn || (0..blk.len).any(|r| mask >> r & 1 == 1 && codes[r] < blk.min) {
+                    return Err(bad("block"));
+                }
+            }
+            Ok(())
+        };
+        seq(&c.elems, &self.vals)?;
+        if let Some(d) = &c.dict {
+            let mut prev: Option<Vec<u8>> = None;
+            for i in 0..d.n {
+                let e = d.entry(&self.vals, i).ok_or_else(|| bad("dictionary"))?;
+                if prev.as_deref().is_some_and(|p| p >= e.as_ref()) {
+                    return Err(bad("dictionary"));
+                }
+                prev = Some(e.into_owned());
+            }
+            if (0..c.elems.n).any(|i| c.elems.get(&self.vals, i).is_some_and(|k| k as usize >= d.n)) {
+                return Err(bad("code"));
+            }
+        }
+        if let Some(s) = &c.starts {
+            seq(s, &self.raw_offs)?;
+            let mut prev = 0;
+            for row in 0..=self.rows {
+                let x = s.get(&self.raw_offs, row).ok_or_else(|| bad("row starts"))?;
+                let null = row < self.rows && word(&self.raw_offs, c.row_nulls + row / 64 * 8).is_some_and(|w| w >> (row % 64) & 1 == 1);
+                if x < prev || (row == 0 && x != 0) || (row == self.rows && x as usize != c.elems.n) || (null && s.get(&self.raw_offs, row + 1) != Some(x)) {
+                    return Err(bad("row starts"));
+                }
+                prev = x;
+            }
+        }
+        for row in 0..self.rows {
+            if !fits(&self.spec, &self.value(row)) {
+                return Err(invalid(format!("row {row}'s value in a column is corrupt")));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The column as an encoder's source: what `check_deep` encodes again.
+impl Source for ColumnData {
+    fn len(&self) -> usize {
+        self.rows
+    }
+    fn get(&self, i: usize) -> Value<'_> {
+        self.value(i).shorten()
     }
 }
 
@@ -395,7 +1205,7 @@ mod tests {
     /// reading every row's value and every block's summary must not panic either way.
     fn raw(rows: usize, offs: Vec<u64>, vals: Vec<u8>, sum_offs: Vec<u64>, sums: Vec<u8>) -> std::io::Result<()> {
         let spec = ColumnSpec::new(K::Int, true);
-        let c = super::ColumnData::open(spec, false, offs.into(), vals.into(), sum_offs.into(), sums.into(), rows)?;
+        let c = super::ColumnData::open(spec, false, [super::PLAIN; 4], offs.into(), Vec::new().into(), vals.into(), sum_offs.into(), sums.into(), rows)?;
         let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             (0..rows).for_each(|r| drop(c.value(r)));
             (0..rows.div_ceil(64) as u32).for_each(|b| drop(c.summary(b)));
@@ -448,6 +1258,143 @@ mod tests {
         let two = [int(1), int(2)].concat();
         assert_eq!(kind(raw(2, vec![0, 12, 10], two.clone(), vec![0, s.len() as u64], s.clone())), Some(InvalidData));
         assert_eq!(kind(raw(2, vec![0, 0, 10], two.clone(), vec![0, s.len() as u64], s.clone())), Some(InvalidData));
+    }
+
+    fn kw(x: &[u8]) -> Value<'static> {
+        Value::Keyword(std::borrow::Cow::Owned(x.to_vec()))
+    }
+
+    fn arr(els: Vec<Value<'static>>) -> Value<'static> {
+        Value::Multi(els.into())
+    }
+
+    /// Columns of edge values, each built encoded and `PLAIN`: equal values and summaries, the
+    /// encoded one's tags as given, `check` and `check_deep` passing, written and read back.
+    fn edge_columns() -> Vec<(ColumnSpec, Vec<Value<'static>>, u16)> {
+        let n = |v: Option<i64>| v.map_or(Value::Null, Value::Int);
+        let many = |f: &dyn Fn(usize) -> Value<'static>, k: usize| (0..k).map(f).collect::<Vec<_>>();
+        let dec = |d: i128| Value::Numeric(crate::Decimal::Finite { digits: d, scale: 2 });
+        vec![
+            (ColumnSpec::new(K::Int, false), many(&|_| Value::Null, 130), super::PACKED), // all NULL
+            (ColumnSpec::new(K::Int, false), many(&|i| n((i == 70).then_some(5)), 130), super::PACKED),
+            (ColumnSpec::new(K::Int, false), many(&|i| n(Some(i as i64)), 1), super::PLAIN), // one row: the header outweighs it
+            (ColumnSpec::new(K::Int, false), many(&|i| n(Some(7 + 0 * i as i64)), 200), super::PACKED), // width 0
+            (ColumnSpec::new(K::Int, false), many(&|i| n(Some(if i % 2 == 0 { i64::MIN } else { i64::MAX })), 200), super::PACKED), // width 64
+            (ColumnSpec::new(K::Int, false), many(&|i| n(if i % 7 == 0 { None } else { Some(i as i64 * 1000 - 50_000) }), 1000), super::PACKED),
+            (ColumnSpec::new(K::Timestamp, false), many(&|i| Value::Time(i as i64 * 1_000_000 + 7), 500), super::PACKED),
+            (ColumnSpec::new(K::Date, false), many(&|i| Value::Date([i32::MIN, i32::MAX, 0, -5][i % 4]), 300), super::PACKED),
+            (ColumnSpec::new(K::Numeric { scale: 2 }, false), many(&|i| dec(i as i128 * 25 - 999), 400), super::PACKED),
+            (ColumnSpec::new(K::Numeric { scale: 2 }, false), many(&|i| if i == 3 { Value::Numeric(crate::Decimal::NaN) } else { dec(i as i128) }, 400), super::PLAIN),
+            (ColumnSpec::new(K::Numeric { scale: 2 }, false), many(&|i| dec(if i == 3 { 1 << 80 } else { i as i128 }), 400), super::PLAIN),
+            (ColumnSpec::new(K::Float, false), many(&|i| Value::Float([-0.0, 0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.5, -2.25][i % 7]), 300), super::FLOAT_PACKED),
+            (ColumnSpec::new(K::Float, false), many(&|i| Value::Float(if i == 9 { f64::from_bits(0x7ff8_0000_0000_0001) } else { i as f64 }), 300), super::PLAIN),
+            (ColumnSpec::new(K::Keyword, false), many(&|i| [kw(b""), kw(b"\xff"), kw(b"red"), Value::Null, kw(b"redder")][i % 5].clone(), 400), super::DICT),
+            (ColumnSpec::new(K::Keyword, false), many(&|i| if i == 1 { kw(&vec![b'q'; 70 << 10]) } else { kw(&[b'q', (i % 9) as u8]) }, 100), super::DICT),
+            (ColumnSpec::new(K::Int, true), many(&|i| [Value::Null, arr(vec![]), arr(vec![Value::Null]), arr(vec![Value::Int(3), Value::Null, Value::Int(-4)]), arr(vec![Value::Int(i as i64)])][i % 5].clone(), 600), super::PACKED),
+            (ColumnSpec::new(K::Keyword, true), many(&|i| [Value::Null, arr(vec![]), arr(vec![kw(b"a"), Value::Null]), arr(vec![kw(b"b"), kw(b"a")])][i % 4].clone(), 600), super::DICT),
+            (ColumnSpec::new(K::Int, true), many(&|_| arr(vec![]), 100), super::PACKED),
+            (ColumnSpec::new(K::Bool, false), many(&|i| Value::Bool(i % 3 == 0), 100), super::PLAIN),
+        ]
+    }
+
+    #[test]
+    fn encodings_round_trip_edges() {
+        for (spec, values, tag) in edge_columns() {
+            let enc = super::ColumnData::build(spec.clone(), false, &values);
+            super::force_plain_columns(true);
+            let plain = super::ColumnData::build(spec.clone(), false, &values);
+            super::force_plain_columns(false);
+            assert_eq!(enc.tags()[1], tag, "{spec:?}");
+            assert_eq!(plain.tags(), [super::PLAIN; 4]);
+            if tag != super::PLAIN {
+                let size = |c: &super::ColumnData| c.sections()[..2].iter().map(|s| s.len()).sum::<usize>();
+                assert!(size(&enc) < size(&plain), "{spec:?}: {} vs {}", size(&enc), size(&plain));
+            }
+            for (r, v) in values.iter().enumerate() {
+                assert_eq!(bytes(&enc.value(r)), bytes(v), "{spec:?} row {r}");
+                assert_eq!(enc.is_null(r), *v == Value::Null);
+            }
+            for b in 0..values.len().div_ceil(64) as u32 {
+                let (x, y) = (enc.summary(b), plain.summary(b));
+                assert_eq!((x.nulls, x.flags, bytes(&x.min), bytes(&x.max)), (y.nulls, y.flags, bytes(&y.min), bytes(&y.max)));
+            }
+            enc.check().unwrap();
+            enc.check_deep().unwrap();
+            plain.check_deep().unwrap(); // a PLAIN column stays PLAIN under check_deep
+        }
+    }
+
+    #[test]
+    fn segments_carry_tags() {
+        let s = Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(K::Timestamp, false), ColumnSpec::new(K::Keyword, true)]);
+        let rows: Vec<Row> = (0..3000u64).map(|i| Row { id: i, texts: vec![Some(vec!["x".into()])], values: vec![Value::Time(i as i64 * 1_000_000), arr(vec![kw(&[b'a' + (i % 5) as u8])])], excluded: false }).collect();
+        let seg = build(&s, &rows);
+        let mut b = Vec::new();
+        seg.index().write_to(&mut b).unwrap();
+        let words: Vec<u64> = b.chunks(8).map(|c| { let mut w = [0u8; 8]; w[..c.len()].copy_from_slice(c); u64::from_le_bytes(w) }).collect();
+        struct W(Vec<u64>, usize);
+        impl AsRef<[u8]> for W {
+            fn as_ref(&self) -> &[u8] {
+                &crate::as_bytes(&self.0)[..self.1]
+            }
+        }
+        let again = Segment::from_bytes(Arc::new(W(words.clone(), b.len()))).unwrap();
+        again.verify_deep().unwrap();
+        assert_eq!(again.index().columns[0].tags(), [super::PLAIN, super::PACKED, super::PLAIN, super::PLAIN]);
+        assert_eq!(again.index().columns[1].tags(), [super::PACKED, super::DICT, super::PLAIN, super::PLAIN]);
+        assert_eq!(values(again.index()), want(&rows));
+        // an unknown tag on a column section is Incompatible, on another section too
+        let (n_fields, n_cols) = (u16::from_le_bytes([b[52], b[53]]) as usize, u16::from_le_bytes([b[54], b[55]]) as usize);
+        let n_secs = u32::from_le_bytes(b[12..16].try_into().unwrap()) as usize;
+        let (table, crc_at) = crate::seg::header_layout(n_fields, n_cols, n_secs);
+        for (kind, tag) in [(13u16, 9u16), (1, 2)] {
+            let mut bad = b.clone();
+            let e = (0..n_secs).map(|k| table + 32 * k).find(|&e| u16::from_le_bytes([bad[e], bad[e + 1]]) == kind).unwrap();
+            bad[e + 4..e + 6].copy_from_slice(&tag.to_le_bytes());
+            let crc = crc32fast::hash(&bad[..crc_at]);
+            bad[crc_at..crc_at + 4].copy_from_slice(&crc.to_le_bytes());
+            let words: Vec<u64> = bad.chunks(8).map(|c| { let mut w = [0u8; 8]; w[..c.len()].copy_from_slice(c); u64::from_le_bytes(w) }).collect();
+            let e = Segment::from_bytes(Arc::new(W(words, bad.len()))).err().expect("refused");
+            assert!(matches!(crate::diagnostic(&e), Some(crate::Diagnostic::Incompatible(_))), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn corrupt_encoded_columns_are_errors() {
+        let multi: Vec<Value<'static>> = (0..200).map(|i| if i % 9 == 0 { Value::Null } else { arr(vec![kw(&[b'a' + (i % 13) as u8]), Value::Null]) }).collect();
+        let ints: Vec<Value<'static>> = (0..200).map(|i| if i % 9 == 0 { Value::Null } else { Value::Int(i * 1000) }).collect();
+        for (spec, values) in [(ColumnSpec::new(K::Keyword, true), multi), (ColumnSpec::new(K::Int, false), ints)] {
+            let good = super::ColumnData::build(spec.clone(), false, &values);
+            assert_ne!(good.tags()[1], super::PLAIN);
+            let secs: Vec<Vec<u8>> = good.sections().iter().map(|s| s.to_vec()).collect();
+            let tags = good.tags();
+            // set every byte of the offsets and values sections in turn to 0xff and 0x41: open or
+            // check may fail, or the column may read other values (a checksum's job); reading
+            // never panics
+            for sec in [0, 1] {
+                for at in 0..secs[sec].len() {
+                    for x in [0xffu8, 0x41] {
+                        let mut s = secs.clone();
+                        s[sec][at] = x;
+                        let r = std::panic::catch_unwind(|| {
+                            if let Ok(c) = super::ColumnData::from_sections(spec.clone(), false, tags, [s[0].clone(), s[1].clone(), s[2].clone(), s[3].clone()], values.len()) {
+                                (0..values.len()).for_each(|r| drop((c.value(r), c.is_null(r), c.number(r))));
+                                let _ = (c.check(), c.check_deep());
+                            }
+                        });
+                        assert!(r.is_ok(), "{spec:?} section {sec} byte {at} = {x:#x} panicked");
+                    }
+                }
+            }
+        }
+        let values: Vec<Value<'static>> = (0..300).map(|i| if i % 9 == 0 { Value::Null } else { kw(&[b'a' + (i % 13) as u8]) }).collect();
+        let spec = ColumnSpec::new(K::Keyword, false);
+        let good = super::ColumnData::build(spec.clone(), false, &values);
+        let secs: Vec<Vec<u8>> = good.sections().iter().map(|s| s.to_vec()).collect();
+        // known tags in the wrong place are corrupt; unknown ones Incompatible
+        let open = |t: [u16; 4]| super::ColumnData::from_sections(spec.clone(), false, t, [secs[0].clone(), secs[1].clone(), secs[2].clone(), secs[3].clone()], values.len()).err().map(|e| crate::diagnostic(&e).is_some_and(|d| matches!(d, crate::Diagnostic::Incompatible(_))));
+        assert_eq!(open([super::PLAIN, super::PACKED, super::PLAIN, super::PLAIN]), Some(false));
+        assert_eq!(open([super::PLAIN, 9, super::PLAIN, super::PLAIN]), Some(true));
     }
 
     #[test]
