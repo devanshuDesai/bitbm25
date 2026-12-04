@@ -51,7 +51,7 @@ pub use analyzer::{Analyzer, ANALYSIS_VERSION};
 pub use collection::Collection;
 pub use exclusion::Exclusion;
 pub use highlight::{highlight, snippet};
-pub use pred::{CmpOp, Filter, Pred, RangeOp, SharedThreshold, SortKey, SortTuple, SortValue, Weighting};
+pub use pred::{ArrayOp, CmpOp, Filter, Pred, RangeOp, RangeTest, SharedThreshold, SortKey, SortTuple, SortValue, Weighting};
 pub use query::{Matcher, Query};
 pub use seg::{BuildOptions, Builder, Segment, SegmentInfo};
 pub use value::{ColumnKind, ColumnSpec, Decimal, Diagnostic, FieldSpec, PositionGaps, RangeFlags, RangeValue, Schema, SchemaId, TextValue, Truth, Value};
@@ -1266,17 +1266,24 @@ fn planned(segs: &[SegView], p: Pred, fields: usize, columns: &[ColumnSpec]) -> 
             let col = scan::filter_col(&f) as usize;
             let spec = columns.get(col).ok_or_else(|| bad_input(format!("column {col} of a schema of {} columns", columns.len())))?;
             let fits = |v: &Value| column::constant_fits(spec, v);
+            let range = matches!(spec.kind, ColumnKind::Range(_)) && !spec.multi;
+            // a range column compares with ranges (range_cmp); elements only under @>
+            let whole = |v: &Value| !range || matches!(v, Value::Range(_) | Value::Null);
+            let element = |v: &Value| !matches!(v, Value::Multi(_) | Value::Range(_)) && fits(v);
             let ok = match &f {
-                Filter::Cmp { value, .. } => fits(value),
-                Filter::In { values, .. } => values.iter().all(fits),
+                Filter::Cmp { value, .. } => fits(value) && whole(value),
+                Filter::In { values, .. } => values.iter().all(|v| fits(v) && whole(v)),
                 Filter::Prefix { .. } => spec.kind == ColumnKind::Keyword,
                 Filter::IsNull(_) => true,
                 Filter::RangeOp { op, value, .. } => match (&spec.kind, spec.multi) {
-                    (_, true) if *op != RangeOp::Overlaps => return Err(not_yet("@> and <@ on array columns are not supported yet (parity piece 7)")),
-                    (_, true) => matches!(value, Value::Multi(_) | Value::Null) && fits(value),
-                    (ColumnKind::Range(_), false) => fits(value),
+                    (_, true) => *op == RangeOp::Overlaps && matches!(value, Value::Multi(_) | Value::Null) && fits(value),
+                    (ColumnKind::Range(_), false) => fits(value) && (matches!(op, RangeOp::Overlaps | RangeOp::Contains | RangeOp::ContainedBy) || whole(value)),
                     _ => false,
                 },
+                Filter::ArrayAll { value, .. } => spec.multi && element(value),
+                Filter::ArrayOp { values, .. } => spec.multi && values.iter().flatten().all(element),
+                Filter::RangeBound { value, .. } => range && element(value),
+                Filter::RangeTest { .. } => range,
             };
             if !ok {
                 return Err(refuse("filter-type-mismatch", format!("{f:?} doesn't fit column {col}, which is {:?}{}", spec.kind, if spec.multi { "[]" } else { "" })));

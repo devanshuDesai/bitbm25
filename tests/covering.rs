@@ -74,3 +74,174 @@ mod order {
         let _ = Cow::<[u8]>::Borrowed(&[]);
     }
 }
+
+mod filters {
+    use super::*;
+    use bitbm25::{ArrayOp, CmpOp, Filter, Query, RangeFlags, RangeOp, RangeTest, RangeValue, Weighting};
+
+    fn multi(v: &[Option<i64>]) -> Value<'static> {
+        Value::Multi(Cow::Owned(v.iter().map(|x| x.map_or(Value::Null, Value::Int)).collect()))
+    }
+
+    /// TRUE, FALSE or UNKNOWN per row, from the engine: rows `p` holds and rows `NOT p` holds.
+    fn truths(parts: &[Part], p: &Filter) -> Vec<(u64, Option<bool>)> {
+        let ids = |pred: Pred| -> Vec<u64> { Search::new(parts.to_vec(), pred).unwrap().cursor().map(|r| r.unwrap().0).collect() };
+        let (t, f) = (ids(Pred::Filter(p.clone())), ids(Pred::Not(Box::new(Pred::Filter(p.clone())))));
+        let all = ids(Pred::True);
+        all.into_iter().map(|id| (id, if t.contains(&id) { Some(true) } else if f.contains(&id) { Some(false) } else { None })).collect()
+    }
+
+    fn check(s: &Schema, rows: &[Row], f: Filter, want: &[Option<bool>]) {
+        let parts = vec![build_rows(s, rows)];
+        let got: Vec<Option<bool>> = truths(&parts, &f).into_iter().map(|x| x.1).collect();
+        assert_eq!(got, want, "{f:?}");
+        // the oracle agrees
+        let t: Vec<u64> = oracle::search(rows, s, &Pred::Filter(f.clone()), &[]).into_iter().map(|x| x.0).collect();
+        let n: Vec<u64> = oracle::search(rows, s, &Pred::Not(Box::new(Pred::Filter(f.clone()))), &[]).into_iter().map(|x| x.0).collect();
+        let o: Vec<Option<bool>> = rows.iter().map(|r| if t.contains(&r.id) { Some(true) } else if n.contains(&r.id) { Some(false) } else { None }).collect();
+        assert_eq!(o, want, "oracle: {f:?}");
+    }
+
+    fn rows_of(values: Vec<Value<'static>>) -> Vec<Row> {
+        values.into_iter().enumerate().map(|(i, v)| Row { id: i as u64 + 1, texts: vec![Some(vec!["x".into()])], values: vec![v], excluded: false }).collect()
+    }
+
+    #[test]
+    fn array_filters_table() {
+        let s = schema(&[(K::Int, true)]);
+        // NULL, '{}', '{NULL}', '{1,2}', '{1,NULL}', '{2,2,3}'
+        let rows = rows_of(vec![Value::Null, multi(&[]), multi(&[None]), multi(&[Some(1), Some(2)]), multi(&[Some(1), None]), multi(&[Some(2), Some(2), Some(3)])]);
+        let (t, f, u) = (Some(true), Some(false), None);
+        check(&s, &rows, Filter::ArrayAll { col: 0, op: CmpOp::Gt, value: Value::Int(0) }, &[u, t, u, t, u, t]);
+        check(&s, &rows, Filter::ArrayAll { col: 0, op: CmpOp::Gt, value: Value::Int(1) }, &[u, t, u, f, f, t]);
+        check(&s, &rows, Filter::ArrayAll { col: 0, op: CmpOp::Gt, value: Value::Null }, &[u, t, u, u, u, u]);
+        let op = |op: ArrayOp, v: Option<&[Option<i64>]>| Filter::ArrayOp { col: 0, op, values: v.map(|v| v.iter().map(|x| x.map_or(Value::Null, Value::Int)).collect()) };
+        check(&s, &rows, op(ArrayOp::Contains, Some(&[Some(1), None])), &[u, f, f, f, f, f]);
+        check(&s, &rows, op(ArrayOp::Contains, Some(&[Some(2)])), &[u, f, f, t, f, t]);
+        check(&s, &rows, op(ArrayOp::Contains, Some(&[])), &[u, t, t, t, t, t]);
+        check(&s, &rows, op(ArrayOp::ContainedBy, Some(&[Some(1), Some(2), Some(3)])), &[u, t, f, t, f, t]);
+        check(&s, &rows, op(ArrayOp::Equals, Some(&[Some(1), Some(2)])), &[u, f, f, t, f, f]);
+        check(&s, &rows, op(ArrayOp::Equals, Some(&[Some(1), None])), &[u, f, f, f, t, f]);
+        check(&s, &rows, op(ArrayOp::Equals, Some(&[None])), &[u, f, t, f, f, f]);
+        check(&s, &rows, op(ArrayOp::Equals, Some(&[])), &[u, t, f, f, f, f]);
+        for o in [ArrayOp::Contains, ArrayOp::ContainedBy, ArrayOp::Equals] {
+            check(&s, &rows, op(o, None), &[u, u, u, u, u, u]);
+        }
+        // a range operator other than && on an array column is refused
+        let parts = vec![build_rows(&s, &rows)];
+        let bad = Pred::Filter(Filter::RangeOp { col: 0, op: RangeOp::Contains, value: multi(&[Some(1)]) });
+        assert!(Search::new(parts.clone(), bad).is_err());
+        let bad = Pred::Filter(Filter::ArrayOp { col: 0, op: ArrayOp::Equals, values: Some(vec![Value::Float(1.0)]) });
+        assert!(Search::new(parts, bad).is_err());
+    }
+
+    fn r(lo: Option<i64>, hi: Option<i64>, li: bool, ui: bool) -> Value<'static> {
+        Value::Range(Box::new(RangeValue { lower: lo.map_or(Value::Null, Value::Int), upper: hi.map_or(Value::Null, Value::Int), flags: RangeFlags { lower_inc: li, upper_inc: ui, lower_inf: lo.is_none(), upper_inf: hi.is_none(), empty: false } }))
+    }
+
+    fn empty() -> Value<'static> {
+        Value::Range(Box::new(RangeValue { lower: Value::Null, upper: Value::Null, flags: RangeFlags { empty: true, ..Default::default() } }))
+    }
+
+    #[test]
+    fn range_filters_table() {
+        let s = schema(&[(K::Range(Box::new(K::Int)), false)]);
+        // NULL, empty, [1,3), [3,5), (-inf,3), [5,+inf)
+        let rows = rows_of(vec![Value::Null, empty(), r(Some(1), Some(3), true, false), r(Some(3), Some(5), true, false), r(None, Some(3), false, false), r(Some(5), None, true, false)]);
+        let (t, f, u) = (Some(true), Some(false), None);
+        let op = |op: RangeOp, v: Value<'static>| Filter::RangeOp { col: 0, op, value: v };
+        let c = r(Some(3), Some(5), true, false);
+        check(&s, &rows, op(RangeOp::Left, c.clone()), &[u, f, t, f, t, f]);
+        check(&s, &rows, op(RangeOp::Right, c.clone()), &[u, f, f, f, f, t]);
+        check(&s, &rows, op(RangeOp::NotRight, c.clone()), &[u, f, t, t, t, f]);
+        check(&s, &rows, op(RangeOp::NotLeft, c.clone()), &[u, f, f, t, f, t]);
+        check(&s, &rows, op(RangeOp::Adjacent, c.clone()), &[u, f, t, f, t, t]);
+        check(&s, &rows, op(RangeOp::Left, empty()), &[u, f, f, f, f, f]);
+        check(&s, &rows, op(RangeOp::Left, Value::Null), &[u, u, u, u, u, u]);
+        check(&s, &rows, Filter::RangeTest { col: 0, test: RangeTest::IsEmpty }, &[u, t, f, f, f, f]);
+        check(&s, &rows, Filter::RangeTest { col: 0, test: RangeTest::LowerInf }, &[u, f, f, f, t, f]);
+        check(&s, &rows, Filter::RangeTest { col: 0, test: RangeTest::UpperInf }, &[u, f, f, f, f, t]);
+        check(&s, &rows, Filter::RangeBound { col: 0, upper: false, op: CmpOp::Lt, value: Value::Int(3) }, &[u, u, t, f, u, f]);
+        check(&s, &rows, Filter::RangeBound { col: 0, upper: true, op: CmpOp::Eq, value: Value::Int(3) }, &[u, u, t, f, t, u]);
+        // range = and < by range_cmp, through Cmp
+        check(&s, &rows, Filter::Cmp { col: 0, op: CmpOp::Lt, value: c.clone() }, &[u, t, t, f, t, f]);
+        check(&s, &rows, Filter::Cmp { col: 0, op: CmpOp::Eq, value: c }, &[u, f, f, t, f, f]);
+        // an element constant is not a range comparison
+        let parts = vec![build_rows(&s, &rows)];
+        assert!(Search::new(parts, Pred::Filter(Filter::Cmp { col: 0, op: CmpOp::Lt, value: Value::Int(3) })).is_err());
+        // numrange: adjacency across scales
+        let n = |d: i128, sc: i16| Value::Numeric(Decimal::Finite { digits: d, scale: sc });
+        let nr = |a: Value<'static>, b: Value<'static>| Value::Range(Box::new(RangeValue { lower: a, upper: b, flags: RangeFlags { lower_inc: true, ..Default::default() } }));
+        let s = schema(&[(K::Range(Box::new(K::NumericAny)), false)]);
+        let rows = rows_of(vec![nr(n(10, 1), n(20, 1)), nr(n(5, 1), n(10, 1))]);
+        check(&s, &rows, op(RangeOp::Adjacent, nr(n(200, 2), n(3, 0))), &[t, f]);
+        check(&s, &rows, op(RangeOp::Adjacent, nr(n(0, 0), n(100, 2))), &[t, f]);
+    }
+
+    /// Random new filters (and 0a's) under NOT, AND and OR with term leaves: the engine equals
+    /// the oracle.
+    #[test]
+    fn new_filters_equal_oracle() {
+        let s = schema(&[(K::Int, true), (K::Keyword, true), (K::Range(Box::new(K::Int)), false), (K::Range(Box::new(K::NumericAny)), false), (K::Float, true)]);
+        let rows = oracle::random_rows(9, &s, 2_500);
+        let parts: Vec<Part> = rows.chunks(900).map(|c| build_rows(&s, c)).collect();
+        let pool: Vec<Vec<Value<'static>>> = (0..s.columns.len()).map(|c| {
+            let mut vals: Vec<Value<'static>> = Vec::new();
+            for r in &rows {
+                match &r.values[c] {
+                    Value::Multi(els) => vals.extend(els.iter().cloned()),
+                    v => vals.push(v.clone()),
+                }
+            }
+            vals
+        }).collect();
+        let mut x = 0x9e3779b97f4a7c15u64;
+        let mut next = move || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x };
+        let ops = [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge];
+        let mut matched = 0;
+        for seed in 0..300 {
+            let gen = |next: &mut dyn FnMut() -> u64| -> Pred {
+                let col = (next() % s.columns.len() as u64) as u16;
+                let pick = |next: &mut dyn FnMut() -> u64| { let p = &pool[col as usize]; p[(next() % p.len() as u64) as usize].clone() };
+                let op = ops[(next() % 6) as usize];
+                Pred::Filter(match col {
+                    0 | 1 | 4 => match next() % 3 {
+                        0 => Filter::ArrayAll { col, op, value: pick(next) },
+                        _ => {
+                            let k = next() % 4;
+                            let values = if next() % 15 == 0 { None } else { Some((0..k).map(|_| pick(next)).collect()) };
+                            Filter::ArrayOp { col, op: [ArrayOp::Contains, ArrayOp::ContainedBy, ArrayOp::Equals][(next() % 3) as usize], values }
+                        }
+                    },
+                    _ => match next() % 4 {
+                        0 => Filter::RangeOp { col, op: [RangeOp::Left, RangeOp::Right, RangeOp::NotRight, RangeOp::NotLeft, RangeOp::Adjacent][(next() % 5) as usize], value: pick(next) },
+                        1 => Filter::RangeTest { col, test: [RangeTest::IsEmpty, RangeTest::LowerInf, RangeTest::UpperInf][(next() % 3) as usize] },
+                        2 => {
+                            let b = match pick(next) { Value::Range(r) if !r.flags.empty && !r.flags.lower_inf => r.lower.clone(), _ => Value::Null };
+                            Filter::RangeBound { col, upper: next() % 2 == 0, op, value: b }
+                        }
+                        _ => Filter::Cmp { col, op, value: pick(next) },
+                    },
+                })
+            };
+            let a = gen(&mut next);
+            let b = gen(&mut next);
+            let leaf = Pred::Leaf { field: 0, query: Query::Term(format!("t{}", next() % 6)), weight: Weighting::Bm25 };
+            let p = match seed % 5 {
+                0 => a,
+                1 => Pred::Not(Box::new(a)),
+                2 => Pred::And(vec![a, Pred::Not(Box::new(b))]),
+                3 => Pred::Or(vec![Pred::Not(Box::new(a)), b]),
+                _ => Pred::And(vec![leaf, Pred::Or(vec![a, b])]),
+            };
+            let live: Vec<Row> = rows.iter().filter(|r| !r.excluded).cloned().collect();
+            let mut want: Vec<u64> = oracle::search(&live, &s, &p, &[]).into_iter().map(|x| x.0).collect();
+            want.sort();
+            let mut got: Vec<u64> = Search::new(parts.clone(), p.clone()).unwrap().cursor().map(|r| r.unwrap().0).collect();
+            got.sort();
+            assert_eq!(got, want, "seed {seed}: {p:?}");
+            matched += !want.is_empty() as usize;
+        }
+        assert!(matched > 100, "only {matched} predicates match anything");
+    }
+}

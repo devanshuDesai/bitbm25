@@ -439,7 +439,31 @@ pub(crate) fn range_op(op: crate::RangeOp, col: &RangeValue, arg: &Value) -> boo
         (RangeOp::Contains, Value::Range(r)) => contains(col, r),
         (RangeOp::ContainedBy, Value::Range(r)) => contains(r, col),
         (RangeOp::Contains, x) => !col.flags.empty && lower_at_most(col, x) && upper_at_least(col, x),
+        (_, Value::Range(r)) if col.flags.empty || r.flags.empty => false,
+        (RangeOp::Left, Value::Range(r)) => cmp_bounds(&upper(col), &lower(r)).is_lt(),
+        (RangeOp::Right, Value::Range(r)) => cmp_bounds(&lower(col), &upper(r)).is_gt(),
+        (RangeOp::NotRight, Value::Range(r)) => cmp_bounds(&upper(col), &upper(r)).is_le(),
+        (RangeOp::NotLeft, Value::Range(r)) => cmp_bounds(&lower(col), &lower(r)).is_ge(),
+        (RangeOp::Adjacent, Value::Range(r)) => adjacent(&upper(col), &lower(r)) || adjacent(&upper(r), &lower(col)),
         _ => false,
+    }
+}
+
+/// `bounds_adjacent` for stored ranges: an upper and a lower bound at the same finite value,
+/// exactly one inclusive (discrete kinds are canonical `[)`, so nothing lies between them either).
+fn adjacent(up: &Bound, lo: &Bound) -> bool {
+    !up.inf && !lo.inf && cmp(up.val, lo.val).is_eq() && up.inc != lo.inc
+}
+
+/// `lower(r)` or `upper(r)`: NULL for an empty range or an infinite bound.
+pub(crate) fn bound_value<'a, 'v>(r: &'a RangeValue<'v>, upper: bool) -> &'a Value<'v> {
+    let inf = if upper { r.flags.upper_inf } else { r.flags.lower_inf };
+    if r.flags.empty || inf {
+        &Value::Null
+    } else if upper {
+        &r.upper
+    } else {
+        &r.lower
     }
 }
 
@@ -532,6 +556,7 @@ pub(crate) fn filter_truth(f: &crate::Filter, row_values: &[Value]) -> Option<bo
     };
     let col = match f {
         Filter::Cmp { col, .. } | Filter::In { col, .. } | Filter::Prefix { col, .. } | Filter::RangeOp { col, .. } | Filter::IsNull(col) => *col,
+        Filter::ArrayAll { col, .. } | Filter::ArrayOp { col, .. } | Filter::RangeBound { col, .. } | Filter::RangeTest { col, .. } => *col,
     };
     let v = row_values.get(col as usize).unwrap_or(&Value::Null);
     match f {
@@ -550,6 +575,39 @@ pub(crate) fn filter_truth(f: &crate::Filter, row_values: &[Value]) -> Option<bo
         },
         Filter::RangeOp { op, value, .. } => match v {
             Value::Range(r) if *value != Value::Null => Some(range_op(*op, r, value)),
+            _ => None,
+        },
+        // ALL: FALSE if an element is, else UNKNOWN if one is NULL or UNKNOWN, else TRUE
+        Filter::ArrayAll { op, value, .. } => match v {
+            Value::Multi(els) => els.iter().fold(Some(true), |t, e| match (t, if *e == Value::Null { None } else { cmp_one(e, *op, value) }) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            }),
+            _ => None,
+        },
+        Filter::ArrayOp { op, values: Some(c), .. } => match v {
+            Value::Multi(els) => {
+                let has = |set: &[Value], e: &Value| *e != Value::Null && set.iter().any(|x| pg_eq(x, e));
+                Some(match op {
+                    crate::ArrayOp::Contains => c.iter().all(|x| has(els, x)),
+                    crate::ArrayOp::ContainedBy => els.iter().all(|e| has(c, e)),
+                    crate::ArrayOp::Equals => els.len() == c.len() && els.iter().zip(c).all(|(a, b)| (*a == Value::Null && *b == Value::Null) || pg_eq(a, b)),
+                })
+            }
+            _ => None,
+        },
+        Filter::ArrayOp { values: None, .. } => None,
+        Filter::RangeBound { upper, op, value, .. } => match v {
+            Value::Range(r) => cmp_one(bound_value(r, *upper), *op, value),
+            _ => None,
+        },
+        Filter::RangeTest { test, .. } => match v {
+            Value::Range(r) => Some(match test {
+                crate::RangeTest::IsEmpty => r.flags.empty,
+                crate::RangeTest::LowerInf => !r.flags.empty && r.flags.lower_inf,
+                crate::RangeTest::UpperInf => !r.flags.empty && r.flags.upper_inf,
+            }),
             _ => None,
         },
     }
