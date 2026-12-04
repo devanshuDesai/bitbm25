@@ -1,0 +1,800 @@
+//! Span expressions: where terms stand relative to one another in a row's field (TINQL's phrases
+//! with gaps and slop, `NEAR/N`, `THEN/N`, `WITHIN`, the span relations and positional filters).
+//!
+//! A span's value in a row is a set of intervals `[s, e]` of positions (inclusive); the row matches
+//! when it is non-empty. Every node's value is an antichain: the minimal intervals, under
+//! inclusion, of its witnesses (Boldi and Vigna's minimal-interval semantics). Gap filters
+//! (`Gaps`) keep those intervals of their operand's antichain whose gap count is in range; the gap
+//! count of an `Ordered` interval is its width less the widths of the chain that reports it, and an
+//! `Unordered` read by a gap filter is the union of `Ordered` over every distinct order of its
+//! children (the disjoint form). See the query-language spec's table.
+//!
+//! `Span::compile` turns a span into a `Prog` over numbered slots; `Prog::eval` and
+//! `Prog::intervals` evaluate it from each slot's positions in one row. The index scan, the
+//! per-row `Matcher` and (later) highlights all evaluate spans through it. `brute` computes the
+//! same table by enumeration, for tests.
+
+use std::io;
+
+use crate::Query;
+
+/// A span expression over a field's positions.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Span {
+    /// `[p, p]` for each position of a term the query matches: a `Term`, an `Unscored` pattern, or
+    /// a fuzzy literal's `Or[Term, Unscored(Fuzzy)]`.
+    Slot(Query),
+    /// `[p, p]` where every one of these terms stands at `p` (tokens at one position).
+    AllAt(Vec<Query>),
+    /// The whole row, `[0, extent − 1]`, in a row with at least one term: TINQL's `*` as a
+    /// relation's left side.
+    Whole,
+    /// Nothing.
+    Empty,
+    Or(Vec<Span>),
+    /// One interval per child, each ending before the next starts.
+    Ordered(Vec<Span>),
+    /// One interval per child, in any order, overlapping allowed (distinct intervals for
+    /// structurally equal children); read by a gap filter, the union of `Ordered` over the orders.
+    Unordered(Vec<Span>),
+    /// The intervals of `inner` whose gap count is in `lo..=hi`.
+    Gaps { lo: u32, hi: u32, inner: Box<Span> },
+    /// The intervals at most this wide.
+    MaxWidth(u32, Box<Span>),
+    /// The intervals inside the row's window (resolved against the row's length).
+    Window(PosFilter, Box<Span>),
+    /// Left intervals enclosing some right interval.
+    Containing(Box<Span>, Box<Span>),
+    /// Left intervals enclosed by some right interval.
+    ContainedBy(Box<Span>, Box<Span>),
+    NotContaining(Box<Span>, Box<Span>),
+    NotContainedBy(Box<Span>, Box<Span>),
+    /// Left intervals sharing a position with some right interval.
+    Overlapping(Box<Span>, Box<Span>),
+    NonOverlapping(Box<Span>, Box<Span>),
+    /// Left intervals with some right interval starting later.
+    Before(Box<Span>, Box<Span>),
+    /// Left intervals with some right interval starting earlier.
+    After(Box<Span>, Box<Span>),
+}
+
+/// TINQL's positional filters (`IN FIRST n WORDS` and so on), resolved per row from its length:
+/// the number of terms the row emitted in the field, as Lead resolves them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PosFilter {
+    FirstWords(u32),
+    FirstPct(u32),
+    LastWords(u32),
+    LastPct(u32),
+    MiddlePct(u32),
+    /// `IN WORDS a TO b`, counting words from 1.
+    Words(u32, u32),
+}
+
+impl PosFilter {
+    /// The window, inclusive, for a row of `len` terms; None when it is empty. All in u32, the
+    /// percentage products saturating, as Lead computes them.
+    pub(crate) fn window(self, len: u32) -> Option<(u32, u32)> {
+        let pct = |p: u32| {
+            let x = len.saturating_mul(p.min(100));
+            x / 100 + (x % 100 != 0) as u32
+        };
+        match self {
+            PosFilter::FirstWords(0) => None,
+            PosFilter::FirstWords(n) => Some((0, n - 1)),
+            PosFilter::FirstPct(p) => pct(p).checked_sub(1).map(|e| (0, e)),
+            PosFilter::LastWords(n) if len == 0 || n == 0 => None,
+            PosFilter::LastWords(n) => Some((len - n.min(len), len - 1)),
+            PosFilter::LastPct(p) => match pct(p).min(len) {
+                0 => None,
+                c => Some((len - c, len - 1)),
+            },
+            PosFilter::MiddlePct(p) => {
+                let y = len.saturating_mul(100 - p.min(100));
+                let x = y / 200 + (y % 200 != 0) as u32;
+                (len > x && len - x - 1 >= x).then(|| (x, len - x - 1))
+            }
+            PosFilter::Words(a, b) if a > b || b == 0 => None,
+            PosFilter::Words(a, b) => Some((a.max(1) - 1, b - 1)),
+        }
+    }
+}
+
+/// Most children of an `Unordered` read by a gap filter: its disjoint form has one `Ordered` per
+/// order of them (TINQL's `NEAR/N` builds two).
+const MAX_DISJOINT: usize = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rel {
+    Containing,
+    ContainedBy,
+    NotContaining,
+    NotContainedBy,
+    Overlapping,
+    NonOverlapping,
+    Before,
+    After,
+}
+
+#[derive(Clone, Debug)]
+enum N {
+    Slot(usize),
+    AllAt(Vec<usize>),
+    Whole,
+    Empty,
+    Or(Vec<usize>),
+    Ordered(Vec<usize>),
+    /// Children with how many times each (structurally equal ones grouped).
+    Unordered(Vec<(usize, usize)>),
+    /// The disjoint form: one child order per distinct order.
+    Disjoint(Vec<Vec<usize>>),
+    Gaps(u32, u32, usize),
+    MaxWidth(u32, usize),
+    Window(PosFilter, usize),
+    Rel(Rel, usize, usize),
+}
+
+/// A span compiled over numbered slots (each slot one `Slot` query, or one member of an `AllAt`).
+#[derive(Clone, Debug)]
+pub(crate) struct Prog {
+    nodes: Vec<N>,
+    root: usize,
+    slots: usize,
+}
+
+impl Span {
+    /// Compiles this span, numbering its slots through `slot` (called once per `Slot` query and
+    /// per `AllAt` member, in a fixed walk order). Fails on an `Unordered` of more than 6 children
+    /// under a gap filter.
+    pub(crate) fn compile(&self, slot: &mut dyn FnMut(&Query) -> usize) -> io::Result<Prog> {
+        let mut p = Prog { nodes: Vec::new(), root: 0, slots: 0 };
+        let mut numbered = |q: &Query, p: &mut Prog| {
+            let s = slot(q);
+            p.slots = p.slots.max(s + 1);
+            s
+        };
+        p.root = p.add(self, false, &mut numbered)?;
+        Ok(p)
+    }
+
+    /// The children of this node, in order.
+    pub(crate) fn kids(&self) -> Vec<&Span> {
+        match self {
+            Span::Slot(_) | Span::AllAt(_) | Span::Whole | Span::Empty => vec![],
+            Span::Or(ks) | Span::Ordered(ks) | Span::Unordered(ks) => ks.iter().collect(),
+            Span::Gaps { inner, .. } | Span::MaxWidth(_, inner) | Span::Window(_, inner) => vec![inner],
+            Span::Containing(a, b) | Span::ContainedBy(a, b) | Span::NotContaining(a, b) | Span::NotContainedBy(a, b) | Span::Overlapping(a, b) | Span::NonOverlapping(a, b) | Span::Before(a, b) | Span::After(a, b) => vec![a, b],
+        }
+    }
+}
+
+impl Prog {
+    fn push(&mut self, n: N) -> usize {
+        self.nodes.push(n);
+        self.nodes.len() - 1
+    }
+
+    /// `gap_read`: read by a gap filter (directly, or through `Or`s), so an `Unordered` takes its
+    /// disjoint form.
+    fn add(&mut self, s: &Span, gap_read: bool, slot: &mut dyn FnMut(&Query, &mut Prog) -> usize) -> io::Result<usize> {
+        let mut kids = |p: &mut Prog, ks: &[Span], gap_read: bool| ks.iter().map(|k| p.add(k, gap_read, slot)).collect::<io::Result<Vec<usize>>>();
+        let n = match s {
+            Span::Slot(q) => N::Slot(slot(q, self)),
+            Span::AllAt(qs) => N::AllAt(qs.iter().map(|q| slot(q, self)).collect()),
+            Span::Whole => N::Whole,
+            Span::Empty => N::Empty,
+            Span::Or(ks) => N::Or(kids(self, ks, gap_read)?),
+            Span::Ordered(ks) => N::Ordered(kids(self, ks, false)?),
+            Span::Unordered(ks) if gap_read => {
+                if ks.len() > MAX_DISJOINT {
+                    return Err(crate::refuse("query-too-many-patterns", format!("an unordered span under a gap filter may have {MAX_DISJOINT} parts, not {}", ks.len())));
+                }
+                let ids = kids(self, ks, false)?;
+                // each child's group: the first structurally equal child
+                let group: Vec<usize> = (0..ks.len()).map(|i| (0..=i).find(|&j| ks[j] == ks[i]).expect("i itself")).collect();
+                let mut orders: Vec<Vec<usize>> = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                permute(&mut (0..ks.len()).collect(), 0, &mut |order| {
+                    if seen.insert(order.iter().map(|&i| group[i]).collect::<Vec<_>>()) {
+                        orders.push(order.iter().map(|&i| ids[i]).collect());
+                    }
+                });
+                N::Disjoint(orders)
+            }
+            Span::Unordered(ks) => {
+                let ids = kids(self, ks, false)?;
+                let mut groups: Vec<(usize, usize)> = Vec::new();
+                let mut firsts: Vec<usize> = Vec::new(); // each group's first child, in `ks`
+                for (i, k) in ks.iter().enumerate() {
+                    match firsts.iter().position(|&f| ks[f] == *k) {
+                        Some(g) => groups[g].1 += 1,
+                        None => {
+                            firsts.push(i);
+                            groups.push((ids[i], 1));
+                        }
+                    }
+                }
+                N::Unordered(groups)
+            }
+            Span::Gaps { lo, hi, inner } => N::Gaps(*lo, *hi, self.add(inner, true, slot)?),
+            Span::MaxWidth(w, inner) => N::MaxWidth(*w, self.add(inner, false, slot)?),
+            Span::Window(f, inner) => N::Window(*f, self.add(inner, false, slot)?),
+            Span::Containing(a, b) => self.rel(Rel::Containing, a, b, slot)?,
+            Span::ContainedBy(a, b) => self.rel(Rel::ContainedBy, a, b, slot)?,
+            Span::NotContaining(a, b) => self.rel(Rel::NotContaining, a, b, slot)?,
+            Span::NotContainedBy(a, b) => self.rel(Rel::NotContainedBy, a, b, slot)?,
+            Span::Overlapping(a, b) => self.rel(Rel::Overlapping, a, b, slot)?,
+            Span::NonOverlapping(a, b) => self.rel(Rel::NonOverlapping, a, b, slot)?,
+            Span::Before(a, b) => self.rel(Rel::Before, a, b, slot)?,
+            Span::After(a, b) => self.rel(Rel::After, a, b, slot)?,
+        };
+        Ok(self.push(n))
+    }
+
+    fn rel(&mut self, r: Rel, a: &Span, b: &Span, slot: &mut dyn FnMut(&Query, &mut Prog) -> usize) -> io::Result<N> {
+        Ok(N::Rel(r, self.add(a, false, slot)?, self.add(b, false, slot)?))
+    }
+
+    /// How many slots the program reads.
+    pub(crate) fn slots(&self) -> usize {
+        self.slots
+    }
+
+    /// Whether the span holds in a row whose slots stand at `pos(slot)` (ascending, no repeats),
+    /// with `len` terms and position extent `extent` in the field.
+    pub(crate) fn eval<'p>(&self, s: &mut Scratch, pos: &'p dyn Fn(usize) -> &'p [u32], len: u32, extent: u32) -> bool {
+        let v = self.run(self.root, s, &Row { pos, len, extent });
+        let hit = !v.is_empty();
+        s.give(v);
+        hit
+    }
+
+    /// The span's intervals in the row, ascending: what it matched (for highlights).
+    #[allow(dead_code)] // piece 4's highlights
+    pub(crate) fn intervals<'p>(&self, s: &mut Scratch, pos: &'p dyn Fn(usize) -> &'p [u32], len: u32, extent: u32, out: &mut Vec<(u32, u32)>) {
+        let v = self.run(self.root, s, &Row { pos, len, extent });
+        out.clear();
+        out.extend(v.iter().map(|iv| (iv.0, iv.1)));
+        s.give(v);
+    }
+
+    /// Node `n`'s antichain in the row, ascending, each interval with its gap count.
+    fn run(&self, n: usize, s: &mut Scratch, row: &Row) -> Vec<Iv> {
+        let mut out = s.take();
+        match &self.nodes[n] {
+            N::Slot(k) => out.extend((row.pos)(*k).iter().map(|&p| (p, p, 0))),
+            N::AllAt(ks) => {
+                if let Some((first, rest)) = ks.split_first() {
+                    out.extend((row.pos)(*first).iter().filter(|p| rest.iter().all(|k| (row.pos)(*k).binary_search(p).is_ok())).map(|&p| (p, p, 0)));
+                }
+            }
+            N::Whole => {
+                if row.len > 0 {
+                    out.push((0, row.extent.max(row.len) - 1, 0));
+                }
+            }
+            N::Empty => {}
+            N::Or(ks) => {
+                for &k in ks {
+                    let v = self.run(k, s, row);
+                    out.extend_from_slice(&v);
+                    s.give(v);
+                }
+                minimize(&mut out);
+            }
+            N::Ordered(ks) => {
+                let vs: Vec<Vec<Iv>> = ks.iter().map(|&k| self.run(k, s, row)).collect();
+                ordered(&vs, &mut out);
+                vs.into_iter().for_each(|v| s.give(v));
+            }
+            N::Disjoint(orders) => {
+                // each distinct child evaluated once
+                let mut ids: Vec<usize> = orders.iter().flatten().copied().collect();
+                ids.sort_unstable();
+                ids.dedup();
+                let vs: Vec<Vec<Iv>> = ids.iter().map(|&k| self.run(k, s, row)).collect();
+                let mut chain: Vec<&[Iv]> = Vec::new();
+                let mut part = s.take();
+                for order in orders {
+                    chain.clear();
+                    chain.extend(order.iter().map(|k| vs[ids.binary_search(k).expect("evaluated")].as_slice()));
+                    part.clear();
+                    ordered(&chain, &mut part);
+                    out.extend_from_slice(&part);
+                }
+                s.give(part);
+                vs.into_iter().for_each(|v| s.give(v));
+                minimize(&mut out);
+            }
+            N::Unordered(groups) => {
+                let vs: Vec<(Vec<Iv>, usize)> = groups.iter().map(|&(k, m)| (self.run(k, s, row), m)).collect();
+                unordered(&vs, &mut out);
+                vs.into_iter().for_each(|v| s.give(v.0));
+            }
+            N::Gaps(lo, hi, k) => {
+                let v = self.run(*k, s, row);
+                out.extend(v.iter().filter(|iv| (*lo..=*hi).contains(&iv.2)));
+                s.give(v);
+            }
+            N::MaxWidth(w, k) => {
+                let v = self.run(*k, s, row);
+                out.extend(v.iter().filter(|iv| (iv.1 - iv.0) < *w).map(|iv| (iv.0, iv.1, 0)));
+                s.give(v);
+            }
+            N::Window(f, k) => {
+                if let Some((lo, hi)) = f.window(row.len) {
+                    let v = self.run(*k, s, row);
+                    out.extend(v.iter().filter(|iv| lo <= iv.0 && iv.1 <= hi).map(|iv| (iv.0, iv.1, 0)));
+                    s.give(v);
+                }
+            }
+            N::Rel(r, a, b) => {
+                let va = self.run(*a, s, row);
+                if !va.is_empty() {
+                    let vb = self.run(*b, s, row);
+                    out.extend(va.iter().filter(|x| relates(*r, x, &vb)).map(|x| (x.0, x.1, 0)));
+                    s.give(vb);
+                }
+                s.give(va);
+            }
+        }
+        out
+    }
+}
+
+/// Calls `f` with every order of `xs[at..]` after `xs[..at]`.
+fn permute(xs: &mut Vec<usize>, at: usize, f: &mut dyn FnMut(&[usize])) {
+    if at == xs.len() {
+        return f(xs);
+    }
+    for i in at..xs.len() {
+        xs.swap(at, i);
+        permute(xs, at + 1, f);
+        xs.swap(at, i);
+    }
+}
+
+/// An interval and its gap count.
+type Iv = (u32, u32, u32);
+
+struct Row<'a> {
+    pos: &'a dyn Fn(usize) -> &'a [u32],
+    len: u32,
+    extent: u32,
+}
+
+/// Interval buffers kept across rows, so evaluation allocates nothing once warm.
+#[derive(Default)]
+pub(crate) struct Scratch(Vec<Vec<Iv>>);
+
+impl Scratch {
+    fn take(&mut self) -> Vec<Iv> {
+        let mut v = self.0.pop().unwrap_or_default();
+        v.clear();
+        v
+    }
+
+    fn give(&mut self, v: Vec<Iv>) {
+        self.0.push(v);
+    }
+}
+
+/// Keeps the minimal intervals, ascending; among equal ones, the smallest gap count.
+fn minimize(v: &mut Vec<Iv>) {
+    v.sort_unstable_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)).then(a.2.cmp(&b.2)));
+    let mut last: Option<u32> = None; // the greatest start kept
+    v.retain(|iv| {
+        let keep = last.is_none_or(|s| iv.0 > s);
+        if keep {
+            last = Some(iv.0);
+        }
+        keep
+    });
+}
+
+/// `Ordered` over the children's antichains: the minimal intervals of chains whose parts each end
+/// before the next starts, each with the gap count of the chain that reports it.
+fn ordered<V: AsRef<[Iv]>>(vs: &[V], out: &mut Vec<Iv>) {
+    if vs.iter().any(|v| v.as_ref().is_empty()) {
+        return;
+    }
+    let first = vs[0].as_ref();
+    if vs.len() == 1 {
+        out.extend(first.iter().map(|iv| (iv.0, iv.1, 0)));
+        return;
+    }
+    // for each first part, the earliest-ending chain (each later part the first starting after)
+    let mut at = vec![0usize; vs.len()];
+    'outer: for x in first {
+        let mut end = x.1;
+        for (c, v) in vs.iter().enumerate().skip(1) {
+            let v = v.as_ref();
+            while at[c] < v.len() && v[at[c]].0 <= end {
+                at[c] += 1;
+            }
+            if at[c] == v.len() {
+                break 'outer; // later first parts end later still: none completes
+            }
+            end = v[at[c]].1;
+        }
+        out.push((x.0, end, 0));
+    }
+    minimize(out);
+    // the reporting chain, from the end: the part ending at `e`, then each earlier child's latest
+    // part ending before the chosen one starts
+    for iv in out.iter_mut() {
+        let last = vs[vs.len() - 1].as_ref();
+        let k = last.partition_point(|p| p.1 < iv.1);
+        let (mut start, mut widths) = (last[k].0, (last[k].1 - last[k].0) as u64 + 1);
+        for v in vs[..vs.len() - 1].iter().rev() {
+            let v = v.as_ref();
+            let k = v.partition_point(|p| p.1 < start) - 1;
+            start = v[k].0;
+            widths += (v[k].1 - v[k].0) as u64 + 1;
+        }
+        iv.2 = ((iv.1 - iv.0) as u64 + 1 - widths) as u32;
+    }
+}
+
+/// `Unordered` over groups of structurally equal children (an antichain and how many children
+/// share it): one interval per child, distinct within a group, overlapping across groups.
+fn unordered(groups: &[(Vec<Iv>, usize)], out: &mut Vec<Iv>) {
+    let mut starts: Vec<u32> = groups.iter().flat_map(|(v, _)| v.iter().map(|iv| iv.0)).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    // for each start s, every group's first m intervals starting at or after s: the tightest
+    // choice whose leftmost part starts at s or later
+    let mut at = vec![0usize; groups.len()];
+    'outer: for s in starts {
+        let (mut lo, mut hi) = (u32::MAX, 0);
+        for (g, (v, m)) in groups.iter().enumerate() {
+            while at[g] < v.len() && v[at[g]].0 < s {
+                at[g] += 1;
+            }
+            if at[g] + m > v.len() {
+                break 'outer;
+            }
+            lo = lo.min(v[at[g]].0);
+            hi = hi.max(v[at[g] + m - 1].1);
+        }
+        if !groups.is_empty() {
+            out.push((lo, hi, 0));
+        }
+    }
+    minimize(out);
+}
+
+/// Whether interval `a` relates to some (or, negated, no) interval of antichain `b` as `r` asks.
+fn relates(r: Rel, a: &Iv, b: &[Iv]) -> bool {
+    // b ascends by start and by end
+    let any = match r {
+        Rel::Containing | Rel::NotContaining => {
+            let k = b.partition_point(|x| x.0 < a.0);
+            b.get(k).is_some_and(|x| x.1 <= a.1)
+        }
+        Rel::ContainedBy | Rel::NotContainedBy => {
+            let k = b.partition_point(|x| x.0 <= a.0);
+            k > 0 && b[k - 1].1 >= a.1
+        }
+        Rel::Overlapping | Rel::NonOverlapping => {
+            let k = b.partition_point(|x| x.0 <= a.1);
+            k > 0 && b[k - 1].1 >= a.0
+        }
+        Rel::Before => b.last().is_some_and(|x| x.0 > a.0),
+        Rel::After => b.first().is_some_and(|x| x.0 < a.0),
+    };
+    match r {
+        Rel::NotContaining | Rel::NotContainedBy | Rel::NonOverlapping => !any,
+        _ => any,
+    }
+}
+
+/// The intervals of `p` in a row, by enumerating every witness the spec's table names (every
+/// chain, every choice), then the minimal ones, then the reporting chain's gap count. Shares no
+/// algorithm with `Prog::eval`.
+#[cfg(test)]
+pub(crate) fn brute<'p>(p: &Prog, pos: &'p dyn Fn(usize) -> &'p [u32], len: u32, extent: u32) -> Vec<(u32, u32)> {
+    brute_node(p, p.root, pos, len, extent).into_iter().map(|(s, e, _)| (s, e)).collect()
+}
+
+#[cfg(test)]
+fn brute_node<'p>(p: &Prog, n: usize, pos: &'p dyn Fn(usize) -> &'p [u32], len: u32, extent: u32) -> Vec<Iv> {
+    use std::collections::BTreeMap;
+    let run = |k: usize| brute_node(p, k, pos, len, extent);
+    // the minimal witnesses, smallest gap count among equal intervals, by pairwise comparison
+    let minimal = |w: Vec<Iv>| -> Vec<Iv> {
+        let mut best: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+        for (s, e, g) in w {
+            let b = best.entry((s, e)).or_insert(g);
+            *b = (*b).min(g);
+        }
+        let all: Vec<(u32, u32)> = best.keys().copied().collect();
+        let mut out: Vec<Iv> = best.into_iter().filter(|((s, e), _)| !all.iter().any(|&(s2, e2)| (s2, e2) != (*s, *e) && s2 >= *s && e2 <= *e)).map(|((s, e), g)| (s, e, g)).collect();
+        out.sort();
+        out
+    };
+    // every chain of one part per antichain, each part ending before the next starts
+    fn chains(vs: &[Vec<Iv>]) -> Vec<Vec<Iv>> {
+        let mut all: Vec<Vec<Iv>> = vec![vec![]];
+        for v in vs {
+            let mut next = Vec::new();
+            for c in &all {
+                for x in v.iter().filter(|x| c.last().is_none_or(|l| l.1 < x.0)) {
+                    next.push([c.clone(), vec![*x]].concat());
+                }
+            }
+            all = next;
+        }
+        all
+    }
+    let ordered = |vs: Vec<Vec<Iv>>| -> Vec<Iv> {
+        let cs = chains(&vs);
+        let ends = minimal(cs.iter().map(|c| (c[0].0, c[c.len() - 1].1, 0)).collect());
+        ends.into_iter()
+            .map(|(s, e, _)| {
+                // the reporting chain: among chains spanning exactly [s, e], the one whose parts
+                // start latest, compared from the last part back
+                let c = cs.iter().filter(|c| c[0].0 == s && c[c.len() - 1].1 == e).max_by_key(|c| c.iter().rev().map(|x| x.0).collect::<Vec<u32>>()).expect("a chain spans it");
+                let widths: u32 = c.iter().map(|x| x.1 - x.0 + 1).sum();
+                (s, e, e - s + 1 - widths)
+            })
+            .collect()
+    };
+    match &p.nodes[n] {
+        N::Slot(k) => pos(*k).iter().map(|&q| (q, q, 0)).collect(),
+        N::AllAt(ks) => (0..extent.max(len) + 1).filter(|q| ks.iter().all(|k| pos(*k).contains(q))).map(|q| (q, q, 0)).collect(),
+        N::Whole => if len > 0 { vec![(0, extent.max(len) - 1, 0)] } else { vec![] },
+        N::Empty => vec![],
+        N::Or(ks) => minimal(ks.iter().flat_map(|&k| run(k)).collect()),
+        N::Ordered(ks) => ordered(ks.iter().map(|&k| run(k)).collect()),
+        N::Disjoint(orders) => minimal(orders.iter().flat_map(|o| ordered(o.iter().map(|&k| run(k)).collect())).collect()),
+        N::Unordered(groups) => {
+            // expand groups back into children; a choice picks one interval index per child,
+            // distinct among the children of one group
+            let kids: Vec<(usize, Vec<Iv>)> = groups.iter().enumerate().flat_map(|(g, (k, m))| std::iter::repeat_n((g, run(*k)), *m)).collect();
+            let mut choices: Vec<Vec<(usize, usize)>> = vec![vec![]]; // (group, index)
+            for (g, v) in &kids {
+                let mut next = Vec::new();
+                for c in &choices {
+                    for i in (0..v.len()).filter(|i| !c.contains(&(*g, *i))) {
+                        next.push([c.clone(), vec![(*g, i)]].concat());
+                    }
+                }
+                choices = next;
+            }
+            if kids.is_empty() {
+                return vec![];
+            }
+            minimal(choices.iter().map(|c| {
+                let ivs: Vec<Iv> = c.iter().enumerate().map(|(i, &(_, x))| kids[i].1[x]).collect();
+                (ivs.iter().map(|x| x.0).min().expect("a child"), ivs.iter().map(|x| x.1).max().expect("a child"), 0)
+            }).collect())
+        }
+        N::Gaps(lo, hi, k) => run(*k).into_iter().filter(|x| *lo <= x.2 && x.2 <= *hi).collect(),
+        N::MaxWidth(w, k) => run(*k).into_iter().filter(|x| ((x.1 - x.0) as u64) < *w as u64).map(|x| (x.0, x.1, 0)).collect(),
+        N::Window(f, k) => match f.window(len) {
+            None => vec![],
+            Some((lo, hi)) => run(*k).into_iter().filter(|x| lo <= x.0 && x.1 <= hi).map(|x| (x.0, x.1, 0)).collect(),
+        },
+        N::Rel(r, a, b) => {
+            let vb = run(*b);
+            let test = |x: &Iv| match r {
+                Rel::Containing | Rel::NotContaining => vb.iter().any(|y| x.0 <= y.0 && y.1 <= x.1),
+                Rel::ContainedBy | Rel::NotContainedBy => vb.iter().any(|y| y.0 <= x.0 && x.1 <= y.1),
+                Rel::Overlapping | Rel::NonOverlapping => vb.iter().any(|y| x.0 <= y.1 && y.0 <= x.1),
+                Rel::Before => vb.iter().any(|y| y.0 > x.0),
+                Rel::After => vb.iter().any(|y| y.0 < x.0),
+            };
+            let neg = matches!(r, Rel::NotContaining | Rel::NotContainedBy | Rel::NonOverlapping);
+            run(*a).into_iter().filter(|x| test(x) != neg).map(|x| (x.0, x.1, 0)).collect()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Span::*;
+
+    fn t(s: &str) -> Span {
+        Slot(Query::Term(s.into()))
+    }
+    fn b(s: Span) -> Box<Span> {
+        Box::new(s)
+    }
+    fn gaps(lo: u32, hi: u32, s: Span) -> Span {
+        Gaps { lo, hi, inner: b(s) }
+    }
+
+    /// The span's intervals in a row of whitespace-separated words (`_` an empty position),
+    /// by `eval` and by `brute`, which must agree.
+    fn on(s: &Span, row: &str) -> Vec<(u32, u32)> {
+        let words: Vec<&str> = row.split(' ').collect();
+        let mut names: Vec<String> = Vec::new();
+        let p = s
+            .compile(&mut |q| {
+                let Query::Term(t) = q else { panic!("terms only") };
+                names.iter().position(|n| n == t).unwrap_or_else(|| {
+                    names.push(t.clone());
+                    names.len() - 1
+                })
+            })
+            .unwrap();
+        let lists: Vec<Vec<u32>> = names.iter().map(|n| words.iter().enumerate().filter(|(_, w)| *w == n).map(|(i, _)| i as u32).collect()).collect();
+        let len = words.iter().filter(|w| **w != "_").count() as u32;
+        let pos = |k: usize| lists[k].as_slice();
+        let mut got = Vec::new();
+        p.intervals(&mut Scratch::default(), &pos, len, words.len() as u32, &mut got);
+        assert_eq!(got, brute(&p, &pos, len, words.len() as u32), "{s:?} on {row}");
+        assert_eq!(p.eval(&mut Scratch::default(), &pos, len, words.len() as u32), !got.is_empty());
+        got
+    }
+
+    #[test]
+    fn table_examples() {
+        // "t1 _ t3" on t1 t1 t3: Ordered's only minimal interval is [1, 2], with no gap
+        assert_eq!(on(&gaps(1, 1, Ordered(vec![t("t1"), t("t3")])), "t1 t1 t3"), []);
+        assert_eq!(on(&gaps(1, 1, Ordered(vec![t("t1"), t("t3")])), "t1 x t3"), [(0, 2)]);
+        // t1 NEAR/0 [t1 t2] on t1 t2: the disjoint form
+        assert_eq!(on(&gaps(0, 0, Unordered(vec![t("t1"), Or(vec![t("t1"), t("t2")])])), "t1 t2"), [(0, 1)]);
+        assert_eq!(on(&gaps(0, 0, Unordered(vec![t("a"), t("b")])), "b a"), [(0, 1)]);
+        // "a _ b __ c", left-nested
+        let s = gaps(2, 2, Ordered(vec![gaps(1, 1, Ordered(vec![t("a"), t("b")])), t("c")]));
+        assert_eq!(on(&s, "a x b x x c"), [(0, 5)]);
+        assert_eq!(on(&s, "a x b x c"), []);
+        // "a _ b"~1: one shared budget with a floor
+        let s = gaps(1, 2, Ordered(vec![t("a"), t("b")]));
+        assert_eq!(on(&s, "a b"), []);
+        assert_eq!(on(&s, "a x x b"), [(0, 3)]);
+        assert_eq!(on(&s, "a x x x b"), []);
+        // Unordered may overlap; structurally equal children take distinct intervals
+        assert_eq!(on(&Unordered(vec![t("a"), Or(vec![t("a"), t("b")])]), "a"), [(0, 0)]);
+        assert_eq!(on(&Unordered(vec![t("a"), t("a")]), "a"), []);
+        assert_eq!(on(&Unordered(vec![t("a"), t("a")]), "a x a"), [(0, 2)]);
+        // relations
+        let ab = || gaps(0, 5, Unordered(vec![t("a"), t("b")]));
+        assert_eq!(on(&Containing(b(ab()), b(t("c"))), "a c b"), [(0, 2)]);
+        assert_eq!(on(&NotContaining(b(ab()), b(t("c"))), "a c b"), []);
+        assert_eq!(on(&ContainedBy(b(t("c")), b(ab())), "a c b c"), [(1, 1)]);
+        assert_eq!(on(&NotContainedBy(b(t("c")), b(ab())), "a c b c"), [(3, 3)]);
+        assert_eq!(on(&Overlapping(b(ab()), b(gaps(0, 5, Unordered(vec![t("c"), t("d")])))), "a c b d"), [(0, 2)]);
+        assert_eq!(on(&NonOverlapping(b(t("a")), b(t("b"))), "a b"), [(0, 0)]);
+        assert_eq!(on(&Before(b(t("a")), b(t("b"))), "a b"), [(0, 0)]);
+        assert_eq!(on(&Before(b(t("a")), b(t("b"))), "b a"), []);
+        assert_eq!(on(&After(b(t("a")), b(t("b"))), "b a"), [(1, 1)]);
+        assert_eq!(on(&Before(b(t("a")), b(t("a"))), "a"), []);
+        // `*` covers the extent, gaps included
+        assert_eq!(on(&NotContaining(b(Whole), b(t("z"))), "a _ _ b"), [(0, 3)]);
+        assert_eq!(on(&NotContaining(b(Whole), b(t("a"))), "a _ _ b"), []);
+        assert_eq!(on(&MaxWidth(3, b(ab())), "a x b"), [(0, 2)]);
+        assert_eq!(on(&MaxWidth(2, b(ab())), "a x b"), []);
+        assert_eq!(on(&Window(PosFilter::FirstWords(2), b(t("a"))), "x a a"), [(1, 1)]);
+        assert_eq!(on(&Window(PosFilter::LastWords(1), b(t("a"))), "x a a"), [(2, 2)]);
+        assert_eq!(on(&AllAt(vec![Query::Term("a".into())]), "a"), [(0, 0)]);
+        assert_eq!(on(&Empty, "a"), []);
+    }
+
+    #[test]
+    fn window_arithmetic_saturates() {
+        use PosFilter::*;
+        let max = u32::MAX;
+        for len in [0, 1, 7, 50_000_000, max] {
+            for p in [0, 1, 25, 50, 100, 101, max] {
+                let c = |len: u32| ((len as u64 * p.min(100) as u64).min(max as u64)).div_ceil(100) as u32;
+                assert_eq!(FirstPct(p).window(len), c(len).checked_sub(1).map(|e| (0, e)), "{len} {p}");
+                let x = ((len as u64 * (100 - p.min(100)) as u64).min(max as u64)).div_ceil(200);
+                let want = (len as u64 >= 2 * x + 1).then(|| (x as u32, (len as u64 - x - 1) as u32));
+                assert_eq!(MiddlePct(p).window(len), want, "{len} {p}");
+                let last = c(len).min(len);
+                assert_eq!(LastPct(p).window(len), (last > 0).then(|| (len - last, len - 1)), "{len} {p}");
+            }
+            for n in [0, 1, 3, max] {
+                assert_eq!(FirstWords(n).window(len), (n > 0).then(|| (0, n - 1)));
+                assert_eq!(LastWords(n).window(len), (n > 0 && len > 0).then(|| (len - n.min(len), len - 1)));
+                assert_eq!(Words(1, n).window(len), FirstWords(n).window(len));
+            }
+            assert_eq!(Words(3, 2).window(len), None);
+            assert_eq!(Words(0, 0).window(len), None);
+            assert_eq!(Words(0, 4).window(len), Some((0, 3)));
+        }
+        assert_eq!(FirstPct(100).window(50_000_000), Some((0, 42_949_672)));
+    }
+
+    /// A small deterministic generator (xorshift).
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n.max(1)
+        }
+    }
+
+    fn random_span(r: &mut Rng, depth: u32) -> Span {
+        let term = |r: &mut Rng| Query::Term(["a", "b", "c", "d"][r.next(4) as usize].into());
+        let leaf = depth == 0 || r.next(4) == 0;
+        if leaf {
+            return match r.next(12) {
+                0 => AllAt(vec![term(r), term(r)]),
+                1 => Whole,
+                2 => Empty,
+                _ => Slot(term(r)),
+            };
+        }
+        let kids = |r: &mut Rng| (0..1 + r.next(3)).map(|_| random_span(r, depth - 1)).collect::<Vec<_>>();
+        let one = |r: &mut Rng| b(random_span(r, depth - 1));
+        let filter = |r: &mut Rng| {
+            let n = r.next(6) as u32;
+            match r.next(6) {
+                0 => PosFilter::FirstWords(n),
+                1 => PosFilter::FirstPct(n * 20),
+                2 => PosFilter::LastWords(n),
+                3 => PosFilter::LastPct(n * 20),
+                4 => PosFilter::MiddlePct(n * 20),
+                _ => PosFilter::Words(r.next(5) as u32, r.next(8) as u32),
+            }
+        };
+        match r.next(14) {
+            0 => Or(kids(r)),
+            1 => Ordered(kids(r)),
+            2 => Unordered(kids(r)),
+            3 | 4 => {
+                let lo = r.next(3) as u32;
+                let inner = match r.next(3) {
+                    0 => Ordered(kids(r)),
+                    1 => Unordered(kids(r)),
+                    _ => Or(vec![Unordered(kids(r)), random_span(r, depth - 1)]),
+                };
+                gaps(lo, lo + r.next(3) as u32, inner)
+            }
+            5 => MaxWidth(r.next(6) as u32, one(r)),
+            6 => Window(filter(r), one(r)),
+            7 => Containing(one(r), one(r)),
+            8 => ContainedBy(one(r), one(r)),
+            9 => NotContaining(one(r), one(r)),
+            10 => NotContainedBy(one(r), one(r)),
+            11 => Overlapping(one(r), one(r)),
+            12 => NonOverlapping(one(r), one(r)),
+            _ => match r.next(2) {
+                0 => Before(one(r), one(r)),
+                _ => After(one(r), one(r)),
+            },
+        }
+    }
+
+    #[test]
+    fn eval_equals_brute() {
+        let mut r = Rng(0x9E3779B97F4A7C15);
+        let mut s = Scratch::default();
+        let (mut hits, mut got) = (0, Vec::new());
+        for i in 0..100_000 {
+            let span = random_span(&mut r, 1 + (i % 5) as u32);
+            let names = ["a", "b", "c", "d"];
+            let p = span.compile(&mut |q| match q {
+                Query::Term(t) => names.iter().position(|n| n == t).expect("a name"),
+                _ => unreachable!(),
+            });
+            let Ok(p) = p else { continue };
+            // a row: positions 0..extent, some empty, some holding two terms
+            let extent = r.next(14) as u32;
+            let mut lists = vec![Vec::new(); 4];
+            let mut len = 0;
+            for q in 0..extent {
+                for _ in 0..[0, 1, 1, 1, 2][r.next(5) as usize] {
+                    lists[r.next(4) as usize].push(q);
+                    len += 1;
+                }
+            }
+            lists.iter_mut().for_each(|l| l.dedup());
+            let extent = extent + r.next(3) as u32;
+            let pos = |k: usize| lists[k].as_slice();
+            p.intervals(&mut s, &pos, len, extent, &mut got);
+            assert_eq!(got, brute(&p, &pos, len, extent), "{span:?} {lists:?} len {len} extent {extent}");
+            assert_eq!(p.eval(&mut s, &pos, len, extent), !got.is_empty());
+            hits += !got.is_empty() as usize;
+        }
+        assert!(hits > 10_000, "only {hits} non-empty: a weak test");
+    }
+}
