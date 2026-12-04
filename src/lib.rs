@@ -558,6 +558,26 @@ impl Search {
         let views = views(&self.parts);
         let hits = match &self.tree {
             None => search(&views, self.field, &self.q, &self.filters, k, prune, self.ext.as_deref(), self.weights.as_deref(), &stop)?,
+            // No leaf scores (every one is BM25 with no scoring term: patterns, ranges, `*`), so
+            // every match scores 0 and the best k are the k lowest ids: the matches as counted,
+            // the lowest k kept, instead of ranking every block of every expansion term.
+            Some(plan) if truths.is_none() && plan.leaves.iter().all(|l| l.weight == Weighting::Bm25 && l.positive.is_empty()) => {
+                let mut lowest: BinaryHeap<u64> = BinaryHeap::with_capacity(k.saturating_add(1).min(1 << 16));
+                if k > 0 {
+                    let mut keep = |id: u64| {
+                        if lowest.len() < k {
+                            lowest.push(id);
+                        } else if lowest.peek().is_some_and(|&top| id < top) {
+                            lowest.pop();
+                            lowest.push(id);
+                        }
+                    };
+                    visit_tree(&views, plan, &mut Sink::Each(&mut keep), &stop);
+                }
+                let mut ids = lowest.into_vec();
+                ids.sort_unstable();
+                ids.into_iter().map(|id| (id, 0.0)).collect()
+            }
             Some(plan) => {
                 let mut top = TopK { k, heap: BinaryHeap::with_capacity(k.saturating_add(1).min(1 << 16)) };
                 if k > 0 {
