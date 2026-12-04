@@ -1200,9 +1200,11 @@ impl Lower<'_> {
                 PPart::Slot(toks, at) => {
                     let items = slot_items(toks, at.end)?;
                     let alts: Vec<Option<Span>> = items.iter().map(|i| self.span(i, false)).collect::<io::Result<_>>()?;
-                    let s = join(alts, Span::Or).unwrap_or(Span::Empty);
-                    elems.push((if elems.is_empty() { 0 } else { gap }, Elem::Other(s)));
-                    gap = 0;
+                    // a slot of stopwords alone drops out of the phrase (any `_` before it stands)
+                    if let Some(s) = join(alts, Span::Or) {
+                        elems.push((if elems.is_empty() { 0 } else { gap }, Elem::Other(s)));
+                        gap = 0;
+                    }
                 }
             }
         }
@@ -1460,6 +1462,10 @@ mod tests {
         assert_eq!(q("the NOT ENCLOSES cat"), Or(vec![]));
         assert_eq!(q("the NEAR/2 cat"), t("cat"));
         assert_eq!(q("foo-*-bar"), Or(vec![]));
+        // a phrase slot of stopwords alone drops out; one that matches nothing doesn't
+        assert_eq!(q("\"cat [the] dog\""), Phrase(vec!["cat".into(), "dog".into()]));
+        assert_eq!(q("\"cat [the] _ dog\""), sp(g(1, 1, o(vec![sl("cat"), sl("dog")]))));
+        assert_eq!(q("\"cat [!!] dog\""), sp(g(0, 0, o(vec![sl("cat"), Span::Empty, sl("dog")]))));
     }
 
     #[test]

@@ -654,6 +654,7 @@ fn brute_node<'p>(p: &Prog, n: usize, pos: &'p dyn Fn(usize) -> &'p [u32], len: 
     };
     match &p.nodes[n] {
         N::Slot(k) => pos(*k).iter().map(|&q| (q, q, 0)).collect(),
+        N::AllAt(ks) if ks.is_empty() => vec![], // holds no term: no position
         N::AllAt(ks) => (0..extent.max(len) + 1).filter(|q| ks.iter().all(|k| pos(*k).contains(q))).map(|q| (q, q, 0)).collect(),
         N::Whole => if len > 0 { vec![(0, extent.max(len) - 1, 0)] } else { vec![] },
         N::Empty => vec![],
