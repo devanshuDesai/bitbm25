@@ -25,6 +25,6 @@ count
 step s1_state: SELECT bitbm25.test_pending_rows('f_idx'::regclass) AS pending, bitbm25.test_generation('f_idx'::regclass) AS generation;
 pending|generation
 -------+----------
-      0|         3
+      0|         4
 (1 row)
 

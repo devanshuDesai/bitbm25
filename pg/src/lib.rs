@@ -33,6 +33,8 @@ mod row_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod pending_tests;
 #[cfg(any(test, feature = "pg_test"))]
+mod pending2_tests;
+#[cfg(any(test, feature = "pg_test"))]
 mod plan_tests;
 mod page;
 #[cfg(any(test, feature = "pg_test"))]

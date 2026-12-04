@@ -1,0 +1,55 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s1_p s2_q s3_wake s1_show
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s1_p: INSERT INTO j VALUES (1, jsonb_build_object('p', 'one')); <waiting ...>
+step s2_q: INSERT INTO j VALUES (2, jsonb_build_object('q', 'two'));
+step s3_wake: SELECT injection_points_wakeup('bitbm25-discover-before-lock');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s1_p: <... completed>
+step s1_show: SELECT bitbm25.test_pending_json('j_idx'::regclass);
+test_pending_json             
+------------------------------
+paths: q,p; 2: q=two; 1: p=one
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: s1_p s2_same s3_wake s1_show
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s1_p: INSERT INTO j VALUES (1, jsonb_build_object('p', 'one')); <waiting ...>
+step s2_same: INSERT INTO j VALUES (3, jsonb_build_object('p', 'three'));
+step s3_wake: SELECT injection_points_wakeup('bitbm25-discover-before-lock');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s1_p: <... completed>
+step s1_show: SELECT bitbm25.test_pending_json('j_idx'::regclass);
+test_pending_json             
+------------------------------
+paths: p; 2: p=three; 1: p=one
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+

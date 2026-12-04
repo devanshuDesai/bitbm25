@@ -40,9 +40,10 @@ fn pending_segment(rel: &PgRelation, meta: &crate::page::meta::Meta, key: Key) -
     fn raise<T>(e: std::io::Error) -> T {
         crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
     }
-    let mut b = bitbm25::Builder::new(crate::build::built_options(rel, meta)).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt);
-    for (id, text) in crate::pending::read_pending(rel, p) {
-        b.add(id, &text).unwrap_or_else(raise);
+    let desc = crate::descriptor::read_descriptor(rel, meta);
+    let Some(mut b) = desc.builder() else { return None };
+    for (id, _, row) in crate::pending::read_pending(rel, p) {
+        row.add_to(&mut b, id).unwrap_or_else(raise);
         pgrx::check_for_interrupts();
     }
     let seg = b.finish().unwrap_or_else(raise);

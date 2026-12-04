@@ -316,6 +316,29 @@ mod bitbm25 {
         crate::descriptor::publish(&rel, &guard, &d);
     }
 
+    /// The descriptor's jsonb paths, then each pending row's keyword value at each path, in
+    /// the descriptor's numbering: `paths: a,b; 1: a=x; 2: b=y`.
+    #[pg_extern]
+    fn test_pending_json(index: pg_sys::Oid) -> String {
+        let rel = open(index);
+        let meta = crate::page::meta::read_meta(&rel);
+        let desc = crate::descriptor::read_descriptor(&rel, &meta);
+        let mut out = format!("paths: {}", desc.paths.iter().map(|p| p.path.join(".")).collect::<Vec<_>>().join(","));
+        for (id, _, row) in crate::pending::read_pending(&rel, &meta.pending) {
+            let vals: Vec<String> = (0..desc.paths.len())
+                .filter_map(|i| {
+                    let c = desc.path_column(i, &::bitbm25::ColumnKind::Keyword)? as usize;
+                    match &row.values[c] {
+                        ::bitbm25::Value::Keyword(k) => Some(format!("{}={}", desc.paths[i].path.join("."), String::from_utf8_lossy(k))),
+                        _ => None,
+                    }
+                })
+                .collect();
+            out += &format!("; {}: {}", id & 0xFFFF, vals.join(","));
+        }
+        out
+    }
+
     /// The first block of the index's schema descriptor chain.
     #[pg_extern]
     fn test_schema_first(index: pg_sys::Oid) -> i64 {
