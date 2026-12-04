@@ -341,6 +341,11 @@ impl Search {
     }
 
     fn build(parts: Vec<Part>, pred: Pred, fields: usize, columns: &[ColumnSpec]) -> io::Result<Search> {
+        // before anything walks it: a tree past the limits is refused, and dropped without recursion
+        if pred::too_deep(&pred, pred::MAX_PRED_DEPTH) {
+            pred::dispose(pred);
+            return Err(refuse("query-too-deep", format!("a predicate nested deeper than {} (or a leaf's query deeper than {})", pred::MAX_PRED_DEPTH, crate::query::MAX_DEPTH)));
+        }
         if let Some(p) = parts.iter().find(|p| p.exclusion.as_ref().is_some_and(|e| !e.belongs_to(p.segment.index()))) {
             return Err(refuse("exclusion-foreign", format!("a part's exclusion belongs to another segment than its own ({} rows)", p.segment.index().rows())));
         }

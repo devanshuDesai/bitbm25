@@ -2013,7 +2013,52 @@ impl Index {
     /// `verify`, then every term read with checked reads and encoded again (see `Segment::verify_deep`).
     pub(crate) fn verify_deep(&self) -> io::Result<()> {
         self.verify()?;
+        self.checks_deep()
+    }
+
+    /// `verify_deep`'s checks past `verify`'s (which a segment built in memory has no use for).
+    pub(crate) fn checks_deep(&self) -> io::Result<()> {
+        self.check_fields()?;
+        self.columns.iter().try_for_each(ColumnData::check_deep)?;
         self.check_terms()
+    }
+
+    /// Each text field's per-row and per-block arrays against each other: NULL rows have no
+    /// length, every block's length class is its shortest row's, the statistics are the lengths'
+    /// (what bounds and scores trust), and an extent passes its row's length.
+    fn check_fields(&self) -> io::Result<()> {
+        let n_rows = self.rows();
+        for (i, f) in self.fields.iter().enumerate() {
+            let bad = |what: &str| invalid(format!("index field {i}'s {what} is corrupt"));
+            let (mut n, mut total) = (0usize, 0u64);
+            for b in 0..n_rows.div_ceil(64) {
+                let mut least = None;
+                for r in b * 64..(b * 64 + 64).min(n_rows) {
+                    let dl = f.dl(r);
+                    match f.is_null(r) {
+                        true if dl != 0 => return Err(bad("lengths")),
+                        true => {}
+                        false => (n, total, least) = (n + 1, total + dl as u64, Some(least.map_or(dl, |l: u32| l.min(dl)))),
+                    }
+                }
+                if f.blen.get(b).copied() != Some(least.map_or(255, len_class)) {
+                    return Err(bad("block length classes"));
+                }
+            }
+            let tail = n_rows % 64;
+            if f.nulls.as_ref().is_some_and(|w| tail != 0 && w.last().is_some_and(|&x| x >> tail != 0)) {
+                return Err(bad("NULL rows"));
+            }
+            if f.stats.n != n as f64 || f.stats.total_len != total {
+                return Err(bad("statistics"));
+            }
+            if let Some((rows, ext)) = &f.ext {
+                if rows.iter().zip(ext.iter()).any(|(&r, &e)| f.is_null(r as usize) || e <= f.dl(r as usize)) {
+                    return Err(bad("extents"));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[inline(never)]
@@ -2067,7 +2112,7 @@ impl Index {
             } else {
                 self.rows_tfs_checked(&m, &mut rows, &mut tfs)
             };
-            let rows_ok = read.is_some() && rows.len() == df && rows.windows(2).all(|w| w[0] < w[1]) && rows.last().is_none_or(|&r| (r as usize) < n_rows);
+            let rows_ok = read.is_some() && rows.len() == df && rows.windows(2).all(|w| w[0] < w[1]) && rows.last().is_none_or(|&r| (r as usize) < n_rows) && !rows.iter().any(|&r| f.is_null(r as usize));
             // a tf is at most its row's width: what bounds the positions' bits
             if !rows_ok || rows.iter().zip(&tfs).any(|(&r, &tf)| tf == 0 || tf > wids[field as usize][r as usize].max(1)) {
                 return Err(corrupt(t, "postings"));
@@ -2671,7 +2716,7 @@ impl Assembler {
             buf: None,
         };
         #[cfg(debug_assertions)]
-        idx.check_terms().expect("a builder writes what verify_deep reads");
+        idx.checks_deep().expect("a builder writes what verify_deep reads");
         idx
     }
 
@@ -3571,6 +3616,32 @@ mod v7 {
             }
             assert_eq!(bytes_of(&one.finish().unwrap()), bytes_of(&many.finish().unwrap()), "{config}");
         }
+    }
+
+    /// Codex r3 #2, #3: `verify_deep` checks what a block's bounds and filters trust besides the
+    /// postings: block length classes, field statistics, NULL rows, and column summaries.
+    #[test]
+    fn deep_checks_lengths_and_summaries() {
+        let mut o = BuildOptions::default();
+        o.schema = Some(Schema::new(SchemaId::default(), vec![crate::FieldSpec::new(Analyzer::whitespace())], vec![crate::ColumnSpec::new(crate::ColumnKind::Int, false)]));
+        let mut b = Builder::new(o).unwrap();
+        for (i, d) in oracle::corpus(300, 7, 30).iter().enumerate() {
+            b.add_row(i as u64, &[(i % 17 != 0).then_some(TextValue::One(d))], &[Value::Int(i as i64 % 9)]).unwrap();
+        }
+        let good = bytes_of(&b.finish().unwrap());
+        assert!(reopen(good.clone()).unwrap().verify_deep().is_ok());
+        let damaged = |kind: u16, at: usize, byte: u8| {
+            let mut w = good.clone();
+            let (off, len) = sections_of(&w, &[kind])[0];
+            bytemuck_bytes(&mut w)[off + at.min(len / 2)] = byte; // usize::MAX: the middle
+            reseal(&mut w);
+            let seg = reopen(w).unwrap();
+            assert!(seg.verify().is_ok(), "kind {kind}: the cheap checks pass");
+            seg.verify_deep().err().map(|e| e.kind())
+        };
+        assert_eq!(damaged(S_BLEN, 1, 255), Some(io::ErrorKind::InvalidData), "a block's length class");
+        assert_eq!(damaged(S_COL_SUMS, 0, 64), Some(io::ErrorKind::InvalidData), "a summary's NULL count");
+        assert_eq!(damaged(S_LENGTHS, usize::MAX, 0xff), Some(io::ErrorKind::InvalidData), "a row's length, against the statistics");
     }
 
     /// `verify` is what runs on open: checksums and columns, no work per term or posting (a fixed

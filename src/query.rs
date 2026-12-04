@@ -15,7 +15,7 @@ use regex_syntax::hir::{literal::Extractor, Hir, Look};
 use crate::{bad_input, Analyzer, PositionGaps, TextValue};
 
 /// Deepest nesting a query may have: deeper ones are refused rather than risk the stack.
-const MAX_DEPTH: usize = 64;
+pub(crate) const MAX_DEPTH: usize = 64;
 
 /// Longest wildcard pattern, in characters. Matching one against a term can take as many steps as
 /// the two lengths multiplied, and a term can be long (a base64 blob): 256 times a megabyte is
@@ -204,11 +204,45 @@ impl Query {
     /// than `MAX_WILDCARD`. The search functions call it too; hosts that build queries in code can
     /// call it first.
     pub fn check(&self) -> io::Result<()> {
+        self.check_depth()?;
         self.check_at(1, false, true)
+    }
+
+    /// Refuses nesting deeper than `MAX_DEPTH` before anything else walks the query, so no walk
+    /// recurses further than that.
+    fn check_depth(&self) -> io::Result<()> {
+        match self.deeper_than(MAX_DEPTH) {
+            true => Err(crate::refuse("query-too-deep", format!("query nested deeper than {MAX_DEPTH}"))),
+            false => Ok(()),
+        }
+    }
+
+    /// Whether this query nests more than `limit` levels, found without recursing past them.
+    pub(crate) fn deeper_than(&self, limit: usize) -> bool {
+        match self {
+            _ if limit == 0 => true,
+            Query::And(qs) | Query::Or(qs) => qs.iter().any(|q| q.deeper_than(limit - 1)),
+            Query::Not(q) | Query::Boost(q, _) => q.deeper_than(limit - 1),
+            _ => false,
+        }
+    }
+
+    /// Drops this query a node at a time: a tree too deep to check is also too deep to drop by
+    /// recursion.
+    pub(crate) fn dispose(self) {
+        let mut stack = vec![self];
+        while let Some(q) = stack.pop() {
+            match q {
+                Query::And(qs) | Query::Or(qs) => stack.extend(qs),
+                Query::Not(q) | Query::Boost(q, _) => stack.push(*q),
+                _ => {}
+            }
+        }
     }
 
     /// `check` but for building the patterns, the costly part: for a caller that builds them next.
     pub(crate) fn check_shape(&self) -> io::Result<()> {
+        self.check_depth()?;
         self.check_at(1, false, false)
     }
 

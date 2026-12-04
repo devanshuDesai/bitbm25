@@ -270,6 +270,18 @@ impl ColumnData {
         [crate::as_bytes(&self.offs), &self.vals, crate::as_bytes(&self.sum_offs), &self.sums]
     }
 
+    /// `check`, then the column built again from its values: the same bytes, summaries included
+    /// (which filters trust to skip blocks), as `verify_deep` checks.
+    pub(crate) fn check_deep(&self) -> io::Result<()> {
+        self.check()?;
+        let values: Vec<Value<'static>> = (0..self.rows()).map(|r| self.value(r)).collect();
+        let again = ColumnData::build(self.spec.clone(), self.impure, &values);
+        if again.sections() != self.sections() {
+            return Err(invalid("a column's summaries are corrupt"));
+        }
+        Ok(())
+    }
+
     /// Every value decodes, as `verify` checks.
     pub(crate) fn check(&self) -> io::Result<()> {
         // every value at least its tag byte, every summary its two counts: offsets rise

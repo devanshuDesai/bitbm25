@@ -22,6 +22,34 @@ pub enum Pred {
     True,
 }
 
+/// Most levels a `Pred` nests (its leaves' queries have their own limit, `Query::check`'s).
+pub(crate) const MAX_PRED_DEPTH: usize = 256;
+
+/// Whether `p` nests past the limits, its levels or a leaf's query's, found without recursing
+/// past them.
+pub(crate) fn too_deep(p: &Pred, limit: usize) -> bool {
+    match p {
+        _ if limit == 0 => true,
+        Pred::And(ps) | Pred::Or(ps) | Pred::DisMax(ps) => ps.iter().any(|p| too_deep(p, limit - 1)),
+        Pred::Not(p) => too_deep(p, limit - 1),
+        Pred::Leaf { query, .. } => query.deeper_than(crate::query::MAX_DEPTH),
+        Pred::Filter(_) | Pred::True => false,
+    }
+}
+
+/// Drops `p` a node at a time (see `Query::dispose`).
+pub(crate) fn dispose(p: Pred) {
+    let mut stack = vec![p];
+    while let Some(p) = stack.pop() {
+        match p {
+            Pred::And(ps) | Pred::Or(ps) | Pred::DisMax(ps) => stack.extend(ps),
+            Pred::Not(p) => stack.push(*p),
+            Pred::Leaf { query, .. } => query.dispose(),
+            Pred::Filter(_) | Pred::True => {}
+        }
+    }
+}
+
 /// Today's search: one query on field 0, scored by BM25.
 impl From<Query> for Pred {
     fn from(query: Query) -> Pred {

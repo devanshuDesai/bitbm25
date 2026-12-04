@@ -1537,6 +1537,26 @@ mod fused {
         }
     }
 
+    /// Codex r3 #1: trees nested far past the limits are refused (query-too-deep), not a stack
+    /// overflow: a Pred of NOTs, and a leaf query of boosts.
+    #[test]
+    fn deep_trees_are_refused() {
+        let (_, _, parts) = setup();
+        let mut p = leaf(0, t("t1"));
+        for _ in 0..100_000 {
+            p = Pred::Not(Box::new(p));
+        }
+        let e = Search::new(parts.clone(), Pred::And(vec![leaf(0, t("t2")), p])).err().expect("refused");
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        let mut q = t("t1");
+        for _ in 0..100_000 {
+            q = Query::Boost(Box::new(q), 1.0);
+        }
+        assert!(q.check().is_err());
+        let e = Search::new(parts, leaf(0, q)).err().expect("refused");
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
     #[test]
     fn same_field_leaves() {
         let (s, rows, parts) = setup();
