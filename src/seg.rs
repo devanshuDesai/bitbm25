@@ -39,7 +39,7 @@ use std::sync::Arc;
 use memmap2::Mmap;
 
 use crate::bits::{self, Ef, Packer};
-use crate::{as_bytes, bad_input, invalid, publish, replace_file, Analyzer, Arr, Buf, Params, Stats};
+use crate::{as_bytes, bad_input, invalid, publish, replace_file, Analyzer, Arr, Buf, Params, Schema, SchemaId, Stats, TextValue, Value};
 
 pub(crate) const SHIFT: u32 = 6; // 64 rows per block
 const LEX_GROUP: usize = 16;
@@ -1074,6 +1074,17 @@ pub struct SegmentInfo {
     pub bytes: u64,
     /// The tuning it was built with, every knob written out (`BuildOptions::tuning`).
     pub tuning: String,
+    /// The schema identity it was built under (`BuildOptions::schema`).
+    pub schema: SchemaId,
+    /// How many text fields and covered columns it holds.
+    pub fields: u16,
+    pub columns: u16,
+    /// The field whose lengths order its rows: the one its first build picked, which the host
+    /// records and passes as `Schema::order_field` from then on. None for an index with no text
+    /// field, whose rows stay in the order added.
+    pub order_field: Option<u16>,
+    /// Typed columns that saw a value not of their kind (`Builder::mark_impure`).
+    pub impure: Vec<u16>,
 }
 
 impl Segment {
@@ -1105,6 +1116,11 @@ impl Segment {
             positions: i.has_positions(),
             bytes: i.file_bytes(),
             tuning: tuning_text(i.order()),
+            schema: SchemaId::default(), // ponytail: stub; foundation task 6 stores it
+            fields: 1,
+            columns: 0,
+            order_field: Some(0),
+            impure: Vec::new(),
         }
     }
 
@@ -1127,6 +1143,9 @@ pub struct BuildOptions {
     /// default) or `order=added`. They change speed and size, never results. Unknown keys are
     /// refused. A segment records its tuning, and a merge keeps its inputs'.
     pub tuning: String,
+    /// The text fields and covered columns (contract v2). `None`: one field from `analyzer`,
+    /// `params` and `positions`, as before.
+    pub schema: Option<Schema>,
 }
 
 /// The knobs in `tuning` text (see `BuildOptions::tuning`).
@@ -2012,6 +2031,14 @@ impl Builder {
     /// A builder for a segment as `o` says. Fails on k1 outside [0, 1000], b outside [0, 1], or
     /// tuning it doesn't know.
     pub fn new(o: BuildOptions) -> io::Result<Builder> {
+        let mut o = o;
+        if let Some(mut schema) = o.schema.take() {
+            if schema.fields.len() != 1 || !schema.columns.is_empty() || schema.order_field.is_some_and(|f| f != 0) {
+                return Err(crate::unbuilt("several fields and covered columns", 7));
+            }
+            let f = schema.fields.pop().expect("one field");
+            (o.analyzer, o.params, o.positions) = (f.analyzer, f.params, f.positions);
+        }
         let order = parse_tuning(&o.tuning)?;
         Ok(Builder::raw(o.params, o.analyzer)?.order(order).positions(o.positions))
     }
@@ -2150,6 +2177,21 @@ impl Builder {
             self.held += p.bytes.capacity() - cap;
         }
         Ok(())
+    }
+
+    /// Adds a row with the host's `id`: `texts` holds each text field's value in schema order
+    /// (`None` is NULL; missing trailing ones are NULL), `values` each covered column's.
+    pub fn add_row(&mut self, id: u64, texts: &[Option<TextValue>], values: &[Value]) -> io::Result<()> {
+        match (texts, values) {
+            ([Some(TextValue::One(t))], []) => self.add(id, t),
+            _ => Err(crate::unbuilt("rows with several fields, NULLs, arrays or columns", 7)),
+        }
+    }
+
+    /// Records that typed column `col` saw a value not of its kind (a jsonb path that isn't
+    /// type-pure), which the host passed as `Null`. The segment reports it (`SegmentInfo::impure`).
+    pub fn mark_impure(&mut self, _col: u16) {
+        // ponytail: no-op until foundation task 9 stores columns
     }
 
     /// Rows added so far.

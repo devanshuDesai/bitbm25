@@ -21,13 +21,14 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::ops::{ControlFlow, Deref, RangeInclusive};
 use std::path::Path;
 use std::sync::Arc;
 
+mod agg;
 mod analyzer;
 mod bits;
 mod collection;
@@ -38,16 +39,21 @@ mod highlight;
 pub mod lab;
 #[cfg(any(test, feature = "oracle"))]
 pub mod oracle;
+mod pred;
 mod query;
 mod tin;
 mod scan;
 mod seg;
+mod value;
+pub use agg::{Agg, AggOutput, AggState, BigSum, Group, Sum};
 pub use analyzer::{Analyzer, ANALYSIS_VERSION};
 pub use collection::Collection;
 pub use exclusion::Exclusion;
 pub use highlight::{highlight, snippet};
+pub use pred::{CmpOp, Filter, Pred, RangeOp, SharedThreshold, SortKey, SortTuple, SortValue, Weighting};
 pub use query::{Matcher, Query};
 pub use seg::{BuildOptions, Builder, Segment, SegmentInfo};
+pub use value::{ColumnKind, ColumnSpec, Decimal, Diagnostic, FieldSpec, PositionGaps, RangeFlags, RangeValue, Schema, SchemaId, TextValue, Truth, Value};
 pub(crate) use seg::{Index, Order};
 
 use scan::{QTerm, Seg, Sink};
@@ -173,6 +179,12 @@ fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
+/// What a contract v2 call not built yet returns: `Unsupported`, naming the foundation task that
+/// builds it.
+pub(crate) fn unbuilt(what: &str, task: u32) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, format!("{what} arrives in foundation task {task}"))
+}
+
 fn bad_input(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
 }
@@ -291,7 +303,13 @@ impl Search {
     /// Fails (`InvalidInput`) on a query that fails `Query::check`, patterns past their limits,
     /// parts with different k1/b, or an exclusion of another segment; `Unsupported` for a phrase
     /// over parts without positions.
-    pub fn new(parts: Vec<Part>, q: Query) -> io::Result<Search> {
+    ///
+    /// Takes a `Pred` (contract v2) or a `Query`, which is `Pred::Leaf` on field 0 scored by BM25.
+    pub fn new(parts: Vec<Part>, pred: impl Into<Pred>) -> io::Result<Search> {
+        let q = match pred.into() {
+            Pred::Leaf { field: 0, query, weight: Weighting::Bm25 } => query,
+            _ => return Err(unbuilt("Pred trees", 9)),
+        };
         if let Some(p) = parts.iter().find(|p| p.exclusion.as_ref().is_some_and(|e| !e.belongs_to(p.segment.index()))) {
             return Err(bad_input(format!("a part's exclusion belongs to another segment than its own ({} rows)", p.segment.index().rows())));
         }
@@ -316,7 +334,7 @@ impl Search {
     /// search.
     pub fn stats(&self) -> io::Result<CollectionStats> {
         let segs = views(&self.parts);
-        let mut st = CollectionStats {
+        let mut st = FieldStats {
             rows: segs.iter().map(|(s, _)| s.rows() as u64).sum(),
             total_len: segs.iter().map(|(s, _)| s.stats.total_len).sum(),
             ..Default::default()
@@ -325,7 +343,7 @@ impl Search {
             let df = segs.iter().map(|(s, _)| s.lookup(t.as_bytes()).map_or(0, |m| m.df as u64)).sum();
             st.df.insert(t.to_string(), df);
         }
-        Ok(st)
+        Ok(CollectionStats { fields: BTreeMap::from([(0, st)]) })
     }
 
     /// Scores with `st` instead of the parts' own statistics: `st` must cover the parts and hold
@@ -357,7 +375,41 @@ impl Search {
     /// Every match, best first, for as long as the caller reads (a host that drops rows after the
     /// index can't know k up front). It owns its search.
     pub fn cursor(self) -> Cursor {
-        Cursor { s: self, k: 0, hits: Vec::new(), pos: 0, done: false }
+        Cursor { s: self, k: 0, hits: Vec::new(), pos: 0, done: false, err: None }
+    }
+
+    /// `new` under the index's current schema: parts with another base fingerprint or more
+    /// discovered paths are refused, and fields and columns a part lacks read as NULL. (`new` uses
+    /// the parts' own schema, which must be one.) Every check runs here, at construction.
+    pub fn in_schema(schema: Arc<Schema>, parts: Vec<Part>, pred: impl Into<Pred>) -> io::Result<Search> {
+        match (&schema.fields[..], &schema.columns[..]) {
+            ([] | [_], []) => Search::new(parts, pred),
+            _ => Err(unbuilt("schemas of several fields or covered columns", 8)),
+        }
+    }
+
+    /// This search in the order of `keys` (at most three), then id ascending, instead of score
+    /// descending then id ascending.
+    pub fn order(self, keys: Vec<SortKey>) -> io::Result<Search> {
+        match keys[..] {
+            [] | [SortKey::Score] => Ok(self),
+            _ => Err(unbuilt("column sort keys", 12)),
+        }
+    }
+
+    /// Every match in order, for a `LIMIT` of `k` rows (LIMIT + OFFSET): rows whose best possible
+    /// sort tuple sorts strictly after `shared`'s may be skipped. Rows equal to it never are.
+    pub fn bounded(self, _k: usize, _shared: Arc<dyn SharedThreshold>) -> Cursor {
+        let mut c = self.cursor();
+        c.err = Some(unbuilt("bounded cursors", 12));
+        c
+    }
+
+    /// Aggregates over the matching, unexcluded rows that `vis` says are visible, grouped by the
+    /// values of the `group_by` columns. Rows in ranges `vis.all_visible` approves use the
+    /// segment's values; every other candidate goes through `vis.visible`.
+    pub fn aggregate(&self, _aggs: &[Agg], _group_by: &[u16], _vis: &mut impl Visibility) -> io::Result<AggOutput> {
+        Err(unbuilt("aggregates", 13))
     }
 
     /// The matching, unexcluded rows that `vis` says are visible. A matching row whose id lies in
@@ -482,40 +534,53 @@ impl Search {
     }
 }
 
-/// Collection statistics for one query: rows, their total length, and the document frequency of
-/// each term the query scores with (its patterns expanded). Each part of a collection reports its
-/// own with `Search::stats`; added up they are the whole collection's, and `Search::with_stats`
-/// scores any part with them exactly as one index of the whole would. So a distributed search runs
-/// in two phases: gather and add every part's statistics, then search each part with the sum and
-/// keep the best k of the parts' results. Ties break on the lower id, so ids must be unique across
-/// the parts.
+/// Collection statistics for one query, per text field it scores: the field's non-NULL rows,
+/// their total length, and the document frequency of each term the query scores with on it
+/// (patterns expanded). Each part of a collection reports its own with `Search::stats`; added up
+/// they are the whole collection's, and `Search::with_stats` scores any part with them exactly as
+/// one index of the whole would. So a distributed search runs in two phases: gather and add every
+/// part's statistics, then search each part with the sum and keep the best k of the parts'
+/// results. Ties break on the lower id, so ids must be unique across the parts.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CollectionStats {
+    pub fields: BTreeMap<u16, FieldStats>,
+}
+
+/// One field's share of `CollectionStats`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FieldStats {
     pub rows: u64,
     pub total_len: u64,
-    pub df: std::collections::BTreeMap<String, u64>,
+    pub df: BTreeMap<String, u64>,
 }
 
 impl CollectionStats {
     pub fn add(&mut self, o: &CollectionStats) {
-        self.rows += o.rows;
-        self.total_len += o.total_len;
-        for (t, &d) in &o.df {
-            *self.df.entry(t.clone()).or_default() += d;
+        for (&f, o) in &o.fields {
+            let st = self.fields.entry(f).or_default();
+            st.rows += o.rows;
+            st.total_len += o.total_len;
+            for (t, &d) in &o.df {
+                *st.df.entry(t.clone()).or_default() += d;
+            }
         }
     }
 
-    /// Little-endian: rows, total_len, term count (u64 each), then per term its length (u64), its
-    /// bytes and its df (u64). For hosts that pass statistics between processes.
+    /// Little-endian u64s: the field count, then per field its number, rows, total_len and term
+    /// count, then per term its length, its bytes and its df. For hosts that pass statistics
+    /// between processes.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut b = Vec::new();
-        for v in [self.rows, self.total_len, self.df.len() as u64] {
-            b.extend(v.to_le_bytes());
-        }
-        for (t, d) in &self.df {
-            b.extend((t.len() as u64).to_le_bytes());
-            b.extend(t.as_bytes());
-            b.extend(d.to_le_bytes());
+        b.extend((self.fields.len() as u64).to_le_bytes());
+        for (&f, st) in &self.fields {
+            for v in [f as u64, st.rows, st.total_len, st.df.len() as u64] {
+                b.extend(v.to_le_bytes());
+            }
+            for (t, d) in &st.df {
+                b.extend((t.len() as u64).to_le_bytes());
+                b.extend(t.as_bytes());
+                b.extend(d.to_le_bytes());
+            }
         }
         b
     }
@@ -527,19 +592,26 @@ impl CollectionStats {
             *b = rest;
             Ok(u64::from_le_bytes(*v))
         };
-        let (rows, total_len, n) = (u64(&mut b)?, u64(&mut b)?, u64(&mut b)?);
-        let mut df = std::collections::BTreeMap::new();
-        for _ in 0..n {
-            let len = u64(&mut b)? as usize;
-            let t = b.get(..len).ok_or_else(bad)?;
-            let t = String::from_utf8(t.to_vec()).map_err(|_| bad())?;
-            b = &b[len..];
-            df.insert(t, u64(&mut b)?);
+        let mut out = CollectionStats::default();
+        for _ in 0..u64(&mut b)? {
+            let f = u16::try_from(u64(&mut b)?).map_err(|_| bad())?;
+            let (rows, total_len, n) = (u64(&mut b)?, u64(&mut b)?, u64(&mut b)?);
+            let mut df = BTreeMap::new();
+            for _ in 0..n {
+                let len = usize::try_from(u64(&mut b)?).map_err(|_| bad())?;
+                let t = b.get(..len).ok_or_else(bad)?;
+                let t = String::from_utf8(t.to_vec()).map_err(|_| bad())?;
+                b = &b[len..];
+                df.insert(t, u64(&mut b)?);
+            }
+            if out.fields.insert(f, FieldStats { rows, total_len, df }).is_some() {
+                return Err(bad());
+            }
         }
         if !b.is_empty() {
             return Err(bad());
         }
-        Ok(CollectionStats { rows, total_len, df })
+        Ok(out)
     }
 }
 
@@ -590,6 +662,15 @@ pub trait Visibility {
     fn sees_everything(&self) -> bool {
         false
     }
+    /// Whether each of `ids` (ascending, distinct) is visible, onto `out` (cleared first). The
+    /// default asks `count_visible` one id at a time.
+    fn visible(&mut self, ids: &[u64], out: &mut Vec<bool>) -> io::Result<()> {
+        out.clear();
+        for &id in ids {
+            out.push(self.count_visible(&[id])? == 1);
+        }
+        Ok(())
+    }
 }
 
 /// Every row is visible: `Search::count` with it is a plain count of matches.
@@ -605,6 +686,11 @@ impl Visibility for AllVisible {
     }
     fn sees_everything(&self) -> bool {
         true
+    }
+    fn visible(&mut self, ids: &[u64], out: &mut Vec<bool>) -> io::Result<()> {
+        out.clear();
+        out.resize(ids.len(), true);
+        Ok(())
     }
 }
 
@@ -709,12 +795,31 @@ pub struct Cursor {
     hits: Vec<(u64, f32)>,
     pos: usize,
     done: bool,
+    err: Option<io::Error>, // yielded first, then the cursor ends
+}
+
+impl Cursor {
+    /// The full sort tuple of the row last yielded, for a host raising a bounded cursor's
+    /// threshold.
+    pub fn tuple(&self) -> Option<&SortTuple> {
+        None // ponytail: stub; foundation task 12 keeps each yielded row's tuple
+    }
+
+    /// The row last yielded's result for each `Pred::Leaf` of the search, numbered depth-first:
+    /// what a host rechecking the whole WHERE clause sets each `==>` to.
+    pub fn leaves(&self) -> &[Truth] {
+        &[Truth::True] // ponytail: one-leaf searches only until foundation task 9
+    }
 }
 
 impl Iterator for Cursor {
     type Item = io::Result<(u64, f32)>;
 
     fn next(&mut self) -> Option<io::Result<(u64, f32)>> {
+        if let Some(e) = self.err.take() {
+            self.done = true;
+            return Some(Err(e));
+        }
         if self.done {
             return None;
         }
@@ -868,6 +973,7 @@ fn prepare<'q, 'a>(segs: &'a [SegView<'a>], q: &'q Query, ext: Option<&Collectio
             (Stats::new(rows, segs.iter().map(|(s, _)| s.stats.total_len).sum(), first.params()), df)
         }
         Some(ext) => {
+            let ext = ext.fields.get(&0).ok_or_else(|| bad_input("the collection statistics lack field 0"))?;
             let df = (0..plan.n_pos).map(|j| ext.df.get(plan.terms[j]).map(|&d| d as usize)).collect::<Option<Vec<usize>>>();
             let df = df.ok_or_else(|| bad_input("the collection statistics lack a term of the query"))?;
             (Stats::new(ext.rows as usize, ext.total_len, first.params()), df)
@@ -1006,6 +1112,15 @@ impl Merge {
     /// parts' total size. That holds with a scratch directory (`scratch`), where postings and
     /// positions go while the segment is assembled; without one they are held in memory too.
     /// Reads the parts' postings to find their largest term.
+    /// `new` under the index's current schema, as `Search::in_schema`; the merged segment
+    /// records the schema's identity and order field.
+    pub fn in_schema(schema: Arc<Schema>, parts: Vec<Part>) -> io::Result<Merge> {
+        match (&schema.fields[..], &schema.columns[..]) {
+            ([] | [_], []) => Merge::new(parts),
+            _ => Err(unbuilt("schemas of several fields or covered columns", 8)),
+        }
+    }
+
     pub fn memory_needed(&self) -> usize {
         merge_needs(&views(&self.parts), self.threads)
     }
