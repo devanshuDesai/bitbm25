@@ -629,10 +629,16 @@ pub(crate) fn encode(spec: &ColumnSpec, src: &dyn Source, dict: Option<&DictPlan
     let [w_offs, w_vals, w_soffs, w_sums] = out;
     let rows = src.len();
     let tag = coded_tag(&spec.kind).filter(|_| !forced_plain() || pick != Pick::Smallest);
-    // element `j` of row `i`'s code: a dictionary's, or its kind's
+    // element `j` of row `i`'s code: a dictionary's, or its kind's; a keyword the dictionary
+    // lacks is corrupt input (a merge's), never coded as another
+    let missing = std::cell::Cell::new(false);
     let code = |i: usize, j: usize, v: &Value| -> Option<u64> {
         match (v, dict) {
-            (Value::Keyword(k), Some(d)) => (d.code)(i, j, k),
+            (Value::Keyword(k), Some(d)) => {
+                let c = (d.code)(i, j, k);
+                missing.set(missing.get() || c.is_none());
+                c
+            }
             (Value::Keyword(_), None) => None,
             (v, _) => code_of(v),
         }
@@ -668,6 +674,9 @@ pub(crate) fn encode(spec: &ColumnSpec, src: &dyn Source, dict: Option<&DictPlan
                 elems.push(c);
             }
         }
+    }
+    if missing.get() {
+        return Err(invalid("a keyword its column's dictionary lacks"));
     }
     if codable {
         if spec.multi {
@@ -1300,42 +1309,48 @@ impl ColumnData {
         c.elems.get(&self.vals, i)
     }
 
-    /// Keyword element `j` (0 for a scalar) of row `row`, borrowed (or rebuilt from a front-coded
-    /// dictionary entry); None if NULL or not a keyword.
-    fn keyword_at(&self, row: usize, j: usize) -> Option<Cow<'_, [u8]>> {
-        if let Some(c) = &self.code {
-            let code = self.input_code(row, j)?;
-            return c.dict.as_ref()?.entry(&self.vals, code as usize);
-        }
-        // PLAIN: walk the row's bytes to element `j`, decoding only that one
-        let mut b = ColumnData::slice(&self.vals, &self.offs, row);
-        if self.spec.multi {
-            let (&tag, rest) = b.split_first()?;
-            let n = half(rest, 0)?;
-            if tag != 13 || j >= n {
-                return None;
-            }
-            b = &rest[4..];
-            for _ in 0..j {
-                match b.first()? {
-                    11 => b = b.get(5 + half(b, 1)?..)?,
-                    0 => b = &b[1..],
-                    _ => return None,
-                }
-            }
-        }
-        match Value::decode_ref(&mut b).ok()? {
-            Value::Keyword(k) => Some(k),
-            _ => None,
-        }
-    }
-
     /// How many elements row `row` has (0 for NULL; 1 for a scalar).
     fn width(&self, row: usize) -> usize {
         match (&self.code, self.spec.multi) {
             (_, false) => 1,
             (Some(c), true) => self.elements(c, row).map_or(0, |r| r.len()),
-            (None, true) => ColumnData::slice(&self.vals, &self.offs, row).get(1..5).map_or(0, |b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize),
+            (None, true) => {
+                // an array's tag and count, the count capped by the bytes its elements need (one each)
+                let b = ColumnData::slice(&self.vals, &self.offs, row);
+                match (b.first(), half(b, 1)) {
+                    (Some(13), Some(n)) if n <= b.len() - 5 => n,
+                    _ => 0,
+                }
+            }
+        }
+    }
+
+    /// Each keyword element of PLAIN row `row` once, in order: its index in the row, and where its
+    /// bytes are in the values section (offset, length); stops at the first corrupt element.
+    fn plain_keywords(&self, row: usize, f: &mut dyn FnMut(usize, usize, usize)) {
+        let Some(&[lo, hi]) = self.offs.get(row..row + 2).map(|o| <&[u64; 2]>::try_from(o).expect("two")) else { return };
+        let (lo, hi) = (lo as usize, (hi as usize).min(self.vals.len()));
+        let b = self.vals.get(lo..hi).unwrap_or(&[]);
+        let one = |at: usize| -> Option<usize> { if b.get(at)? == &11 { Some(half(b, at + 1)?) } else { None } };
+        if !self.spec.multi {
+            if let Some(n) = one(0).filter(|n| 5 + n <= b.len()) {
+                f(0, lo + 5, n);
+            }
+            return;
+        }
+        let mut at = 5;
+        for j in 0..self.width(row) {
+            match b.get(at) {
+                Some(0) => at += 1,
+                Some(11) => match one(at).filter(|n| at + 5 + n <= b.len()) {
+                    Some(n) => {
+                        f(j, lo + at + 5, n);
+                        at += 5 + n;
+                    }
+                    None => return,
+                },
+                _ => return,
+            }
         }
     }
 }
@@ -1394,9 +1409,9 @@ pub(crate) const MERGE_BUFFER: usize = 256 << 10;
 
 /// The heap a merge's column part holds at its height, beyond the values' bytes, for inputs of
 /// `columns` (each part's, or None) over `live` output rows: the four write buffers, the
-/// sequences' block statistics, the dictionary's input maps (4 bytes and a bit per input entry, 12
-/// bytes per output entry) and the reference sort of `PLAIN` keyword inputs (12 bytes per
-/// element), two rebuilt entries, and a block of summaries.
+/// sequences' block statistics, the dictionary's input maps (4 bytes and a bit per input entry, 16
+/// bytes per output entry) and the reference sort of `PLAIN` keyword inputs (24 bytes per
+/// element), a rebuilt entry per input and two more, and a block of summaries.
 pub(crate) fn merge_column_needs(columns: &[Option<&ColumnData>], live: usize) -> usize {
     let elements: usize = columns.iter().flatten().map(|c| match &c.code {
         Some(k) if c.spec.multi => k.elems.n,
@@ -1408,7 +1423,7 @@ pub(crate) fn merge_column_needs(columns: &[Option<&ColumnData>], live: usize) -
         let entries: usize = columns.iter().flatten().map(|c| c.code.as_ref().and_then(|k| k.dict).map_or(0, |d| d.n)).sum();
         let plain: usize = columns.iter().flatten().filter(|c| c.code.is_none()).map(|c| if c.spec.multi { (0..c.rows).map(|r| c.width(r)).sum() } else { c.rows }).sum();
         // a rebuilt head entry per input, and the entry before while the dictionary is written
-        entries * 5 + (entries + plain) * 12 + plain * 12 + (columns.len() + 2) * BIG_ENTRY
+        entries * 5 + (entries + plain) * 16 + plain * 24 + (columns.len() + 2) * BIG_ENTRY
     } else {
         0
     };
@@ -1439,56 +1454,74 @@ pub(crate) fn merge_column(spec: &ColumnSpec, impure: bool, inputs: &[Option<&Co
     // a keyword column's dictionary: each part's live keywords in order, merged
     enum Feed {
         Dict { live: Vec<u64>, remap: Vec<u32> },
-        Plain { refs: Vec<(u32, u32, u32)> }, // (row, element, code)
+        Plain { refs: Vec<(u32, u32, u32, u64, u32)> }, // (row, element, code, offset, length)
         Absent,
     }
     let keyword = spec.kind == ColumnKind::Keyword;
+    let dict_of = |c: &ColumnData| c.code.as_ref().and_then(|k| k.dict);
     let mut feeds: Vec<Feed> = inputs
         .iter()
-        .map(|c| match c.map(|c| c.code.as_ref().and_then(|k| k.dict)) {
+        .map(|c| match c.map(dict_of) {
             _ if !keyword => Feed::Absent,
             Some(Some(d)) => Feed::Dict { live: vec![0; d.n.div_ceil(64)], remap: vec![u32::MAX; d.n] },
             Some(None) => Feed::Plain { refs: Vec::new() },
             None => Feed::Absent,
         })
         .collect();
-    let mut entries: Vec<(u32, u32, u32)> = Vec::new(); // (part, entry or row, element)
+    // an input's dictionary is trusted only once each entry decodes and they strictly ascend
+    if keyword {
+        for c in inputs.iter().flatten() {
+            if let Some(d) = dict_of(c) {
+                let mut prev: Option<Cow<[u8]>> = None;
+                for i in 0..d.n {
+                    let e = d.entry(&c.vals, i).ok_or_else(corrupt)?;
+                    if prev.as_ref().is_some_and(|p| *p >= e) {
+                        return Err(corrupt());
+                    }
+                    prev = Some(e);
+                }
+            }
+        }
+    }
+    fn plain_bytes(c: &ColumnData, off: u64, len: u32) -> &[u8] {
+        c.vals.get(off as usize..off as usize + len as usize).unwrap_or(&[])
+    }
+    let mut entries: Vec<(u32, u64, u32)> = Vec::new(); // (part, entry, u32::MAX) or (part, offset, length)
     if keyword {
         for &(_, s, r) in rows {
             let (Some(c), feed) = (inputs[s as usize], &mut feeds[s as usize]) else { continue };
-            for j in 0..c.width(r as usize) {
-                match feed {
-                    Feed::Dict { live, .. } => {
+            match feed {
+                Feed::Dict { live, .. } => {
+                    for j in 0..c.width(r as usize) {
                         if let Some(k) = c.input_code(r as usize, j) {
-                            *live.get_mut(k as usize / 64).ok_or_else(corrupt)? |= 1 << (k % 64);
+                            if k as usize >= live.len() * 64 || k as usize >= dict_of(c).map_or(0, |d| d.n) {
+                                return Err(corrupt());
+                            }
+                            live[k as usize / 64] |= 1 << (k % 64);
                         }
                     }
-                    Feed::Plain { refs } => {
-                        if c.keyword_at(r as usize, j).is_some() {
-                            refs.push((r, j as u32, 0));
-                        }
-                    }
-                    Feed::Absent => {}
                 }
+                Feed::Plain { refs } => c.plain_keywords(r as usize, &mut |j, off, len| refs.push((r, j as u32, 0, off as u64, len as u32))),
+                Feed::Absent => {}
             }
         }
         for (s, feed) in feeds.iter_mut().enumerate() {
             if let (Feed::Plain { refs }, Some(c)) = (feed, inputs[s]) {
-                refs.sort_by(|a, b| c.keyword_at(a.0 as usize, a.1 as usize).cmp(&c.keyword_at(b.0 as usize, b.1 as usize)));
+                refs.sort_by(|a, b| plain_bytes(c, a.3, a.4).cmp(plain_bytes(c, b.3, b.4)));
             }
         }
         // the k-way merge: each feed's next keyword, the least taken, every equal one coded alike
         let mut at = vec![0usize; feeds.len()];
-        let head = |s: usize, at: usize, feeds: &[Feed]| -> Option<Cow<[u8]>> {
-            let c = inputs[s]?;
-            match &feeds[s] {
-                Feed::Dict { live, .. } => (at < c.code.as_ref()?.dict?.n && live[at / 64] >> (at % 64) & 1 == 1).then(|| c.code.as_ref()?.dict?.entry(&c.vals, at)).flatten(),
-                Feed::Plain { refs } => refs.get(at).and_then(|r| c.keyword_at(r.0 as usize, r.1 as usize)),
-                Feed::Absent => None,
-            }
+        let head = |s: usize, at: usize, feeds: &[Feed]| -> io::Result<Option<Cow<[u8]>>> {
+            let Some(c) = inputs[s] else { return Ok(None) };
+            Ok(match &feeds[s] {
+                Feed::Dict { .. } if at < dict_of(c).map_or(0, |d| d.n) => Some(dict_of(c).and_then(|d| d.entry(&c.vals, at)).ok_or_else(corrupt)?),
+                Feed::Plain { refs } => refs.get(at).map(|r| Cow::Borrowed(plain_bytes(c, r.3, r.4))),
+                _ => None,
+            })
         };
         let skip_dead = |s: usize, at: &mut usize, feeds: &[Feed]| {
-            if let (Feed::Dict { live, .. }, Some(d)) = (&feeds[s], inputs[s].and_then(|c| c.code.as_ref()?.dict)) {
+            if let (Feed::Dict { live, .. }, Some(d)) = (&feeds[s], inputs[s].and_then(dict_of)) {
                 while *at < d.n && live[*at / 64] >> (*at % 64) & 1 == 0 {
                     *at += 1;
                 }
@@ -1498,20 +1531,20 @@ pub(crate) fn merge_column(spec: &ColumnSpec, impure: bool, inputs: &[Option<&Co
             for s in 0..feeds.len() {
                 skip_dead(s, &mut at[s], &feeds);
             }
-            let heads: Vec<Option<Cow<[u8]>>> = (0..feeds.len()).map(|s| head(s, at[s], &feeds)).collect();
+            let heads = (0..feeds.len()).map(|s| head(s, at[s], &feeds)).collect::<io::Result<Vec<_>>>()?;
             let Some(least) = heads.iter().flatten().min().cloned() else { break };
             let code = entries.len() as u32;
             let mut first = None;
             for s in 0..feeds.len() {
-                while head(s, at[s], &feeds).as_deref() == Some(&least) {
+                while head(s, at[s], &feeds)?.as_deref() == Some(&least) {
                     match &mut feeds[s] {
                         Feed::Dict { remap, .. } => {
-                            *remap.get_mut(at[s]).ok_or_else(corrupt)? = code;
-                            first.get_or_insert((s as u32, at[s] as u32, 0));
+                            remap[at[s]] = code;
+                            first.get_or_insert((s as u32, at[s] as u64, u32::MAX));
                         }
                         Feed::Plain { refs } => {
                             refs[at[s]].2 = code;
-                            first.get_or_insert((s as u32, refs[at[s]].0, refs[at[s]].1 | 1 << 31));
+                            first.get_or_insert((s as u32, refs[at[s]].3, refs[at[s]].4));
                         }
                         Feed::Absent => {}
                     }
@@ -1530,17 +1563,18 @@ pub(crate) fn merge_column(spec: &ColumnSpec, impure: bool, inputs: &[Option<&Co
     let entry = |k: usize| -> io::Result<Cow<[u8]>> {
         let (s, a, b) = entries[k];
         let c = inputs[s as usize].ok_or_else(corrupt)?;
-        if b & 1 << 31 != 0 {
-            c.keyword_at(a as usize, (b & !(1 << 31)) as usize).ok_or_else(corrupt)
+        if b == u32::MAX {
+            dict_of(c).and_then(|d| d.entry(&c.vals, a as usize)).ok_or_else(corrupt)
         } else {
-            c.code.as_ref().and_then(|k| k.dict).and_then(|d| d.entry(&c.vals, a as usize)).ok_or_else(corrupt)
+            Ok(Cow::Borrowed(plain_bytes(c, a, b)))
         }
     };
+    // a live keyword without a code is corrupt input: encode refuses a missing code
     let code = |i: usize, j: usize, _: &[u8]| -> Option<u64> {
         let (_, s, r) = rows[i];
         let c = inputs[s as usize]?;
         match &feeds[s as usize] {
-            Feed::Dict { remap, .. } => remap.get(c.input_code(r as usize, j)? as usize).map(|&x| x as u64),
+            Feed::Dict { remap, .. } => remap.get(c.input_code(r as usize, j)? as usize).filter(|&&x| x != u32::MAX).map(|&x| x as u64),
             Feed::Plain { refs } => refs.binary_search_by_key(&(r, j as u32), |x| (x.0, x.1)).ok().map(|at| refs[at].2 as u64),
             Feed::Absent => None,
         }
@@ -1963,6 +1997,64 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert!(left.is_empty(), "the merge left files behind: {left:?}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Security review: a merge refuses an input dictionary out of order or undecodable
+    /// (`index-corrupt`) rather than dropping or miscoding its values.
+    #[test]
+    fn merge_refuses_corrupt_dictionaries() {
+        let spec = ColumnSpec::new(K::Keyword, false);
+        let values: Vec<Value<'static>> = (0..200).map(|i| kw(&[b'b' + (i % 3) as u8, b'x'])).collect();
+        let good = super::ColumnData::build(spec.clone(), false, &values);
+        assert_eq!(good.tags()[1], super::DICT);
+        let secs: Vec<Vec<u8>> = good.sections().iter().map(|s| s.to_vec()).collect();
+        let rows: Vec<(u32, u32, u32)> = (0..200).map(|r| (0, 0, r)).collect();
+        let merge = |vals: Vec<u8>| {
+            let c = super::ColumnData::from_sections(spec.clone(), false, good.tags(), [secs[0].clone(), vals, secs[2].clone(), secs[3].clone()], 200).unwrap();
+            super::merge_column(&spec, false, &[Some(&c)], &rows, None, "t").err().map(|e| crate::diagnostic(&e).cloned())
+        };
+        assert_eq!(merge(secs[1].clone()), None, "the honest column merges");
+        // the values: the dictionary's length; the dictionary: n, body length, one index word, then
+        // "bx" whole, "cx" and "dx" front-coded
+        let body = 8 + 8 + 8 + 8;
+        assert_eq!(&secs[1][body + 4..body + 6], b"bx");
+        // out of order: the first entry becomes "zx"
+        let mut v = secs[1].clone();
+        v[body + 4] = b'z';
+        let e = merge(v).expect("refused");
+        assert!(matches!(e, Some(crate::Diagnostic::Refused { id: "index-corrupt", .. })), "{e:?}");
+        // undecodable: the second entry's suffix runs past the section
+        let mut v = secs[1].clone();
+        v[body + 6 + 4..body + 6 + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let e = merge(v).expect("refused");
+        assert!(matches!(e, Some(crate::Diagnostic::Refused { id: "index-corrupt", .. })), "{e:?}");
+    }
+
+    /// Security review: a PLAIN array row is walked once per use, and a crafted element count
+    /// is capped by the row's bytes.
+    #[test]
+    fn plain_rows_walk_once() {
+        let spec = ColumnSpec::new(K::Keyword, true);
+        let wide = arr((0..100_000u32).map(|i| kw(&i.to_be_bytes())).collect());
+        super::force_plain_columns(true);
+        let col = super::ColumnData::build(spec.clone(), false, &[wide, arr(vec![kw(b"a")])]);
+        super::force_plain_columns(false);
+        assert_eq!(col.tags()[1], super::PLAIN);
+        let t = std::time::Instant::now();
+        let out = super::merge_column(&spec, false, &[Some(&col)], &[(0, 0, 0), (0, 0, 1)], None, "t").unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_secs(3), "merging a 100k-element row took {:?}", t.elapsed());
+        let super::Out::Mem(m) = out else { panic!("in memory") };
+        assert_eq!(bytes(&m.value(0)), bytes(&col.value(0)));
+        // a crafted count past the row's bytes
+        let mut secs: Vec<Vec<u8>> = col.sections().iter().map(|s| s.to_vec()).collect();
+        let at = u64::from_le_bytes(secs[0][8..16].try_into().unwrap()) as usize; // row 1's start
+        secs[1][at + 1..at + 5].copy_from_slice(&u32::MAX.to_le_bytes());
+        let bad = super::ColumnData::from_sections(spec.clone(), false, col.tags(), [secs[0].clone(), secs[1].clone(), secs[2].clone(), secs[3].clone()], 2).unwrap();
+        assert!(bad.width(1) <= secs[1].len() - at);
+        assert!(bad.check().is_err());
+        let t = std::time::Instant::now();
+        let _ = super::merge_column(&spec, false, &[Some(&bad)], &[(0, 0, 0), (0, 0, 1)], None, "t");
+        assert!(t.elapsed() < std::time::Duration::from_secs(3));
     }
 
     #[test]
