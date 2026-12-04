@@ -1122,10 +1122,13 @@ fn filter_tri_all(idx: &Index, b: u32, f: &Filter, mask: u64) -> Tri {
                 None => Tri { t: 0, u: valid },
             };
         };
-        // a few rows read faster one by one than through the block's summary
+        // a few rows read faster one by one than through the block's summary or codes
         if mask.count_ones() > 8 {
             if let Some(t) = summarized(b, col, f, valid) {
                 return t;
+            }
+            if let Some((t, u)) = col.code_filter(b, f, valid) {
+                return Tri { t, u };
             }
         }
         // a comparison of a fixed-width number column with a constant: read the numbers in place

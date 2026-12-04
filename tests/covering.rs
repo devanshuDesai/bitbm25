@@ -684,3 +684,135 @@ mod ordered {
         assert!(s.aggregate_by(&[Agg::Collect { col: 0, order: vec![SortKey::Column { col: 0, desc: true, nulls_first: false }], limit: Some(5) }], &[], 1 << 20, &mut AllVisible).is_ok() || true);
     }
 }
+
+mod encoded {
+    use super::groups::rand;
+    use super::*;
+    use bitbm25::{force_plain_columns, ArrayOp, CmpOp, Filter};
+
+    fn kinds() -> Schema {
+        schema(&[(K::Int, false), (K::Float, false), (K::Numeric { scale: 2 }, false), (K::Date, false), (K::Timestamp, false), (K::Keyword, false), (K::Int, true), (K::Keyword, true), (K::Float, true)])
+    }
+
+    /// Rows whose columns encode (no numeric specials): values drawn from a small domain with
+    /// the kinds' edges, off-grid and both zeros.
+    fn rows(seed: u64, n: usize) -> Vec<Row> {
+        let mut next = rand(seed);
+        let ints = [i64::MIN, -1000, -3, 0, 7, 1000, 1_000_000, i64::MAX];
+        let floats = [f64::NEG_INFINITY, -2.5, -0.0, 0.0, 0.5, 1e300, f64::INFINITY, f64::NAN];
+        let kws: [&[u8]; 7] = [b"", b"a", b"ab", b"b", b"red", b"\xff", b"\xff\xff"];
+        (0..n as u64)
+            .map(|i| {
+                let mut pick = |k: usize| (next() % k as u64) as usize;
+                let null = |v: Value<'static>, p: &mut dyn FnMut(usize) -> usize| if p(10) == 0 { Value::Null } else { v };
+                let int = ints[pick(8)];
+                let values = vec![
+                    null(Value::Int(int), &mut pick),
+                    null(Value::Float(floats[pick(8)]), &mut pick),
+                    null(Value::Numeric(Decimal::Finite { digits: [-500i128, 0, 25, 99_999][pick(4)], scale: 2 }), &mut pick),
+                    null(Value::Date([i32::MIN, -5, 0, 9000, i32::MAX][pick(5)]), &mut pick),
+                    null(Value::Time(int / 7), &mut pick),
+                    null(Value::Keyword(Cow::Owned(kws[pick(7)].to_vec())), &mut pick),
+                    null(Value::Multi(Cow::Owned((0..pick(4)).map(|_| if pick(8) == 0 { Value::Null } else { Value::Int(ints[pick(8)]) }).collect())), &mut pick),
+                    null(Value::Multi(Cow::Owned((0..pick(4)).map(|_| if pick(8) == 0 { Value::Null } else { Value::Keyword(Cow::Owned(kws[pick(7)].to_vec())) }).collect())), &mut pick),
+                    null(Value::Multi(Cow::Owned((0..pick(3)).map(|_| Value::Float(floats[pick(8)])).collect())), &mut pick),
+                ];
+                Row { id: i * 3 + 1, texts: vec![Some(vec![format!("t{}", i % 4)])], values, excluded: i % 13 == 0 }
+            })
+            .collect()
+    }
+
+    fn constants(c: u16) -> Vec<Value<'static>> {
+        match c {
+            0 | 6 => [i64::MIN, -1001, -3, 0, 1, 7, 999_999, i64::MAX].map(Value::Int).to_vec(),
+            1 | 8 => [f64::NEG_INFINITY, -2.5, -0.0, 0.0, 0.25, 1e300, f64::INFINITY, f64::NAN].map(Value::Float).to_vec(),
+            2 => [-501i128, -500, 0, 26, 99_999, 100_000].map(|d| Value::Numeric(Decimal::Finite { digits: d, scale: 2 })).to_vec(),
+            3 => [i32::MIN, -6, 0, 8999, i32::MAX].map(Value::Date).to_vec(),
+            4 => [i64::MIN, -143, 0, 1, i64::MAX / 7].map(Value::Time).to_vec(),
+            _ => [&b""[..], b"a", b"aa", b"b", b"m", b"red", b"\xff", b"\xff\xff\xff"].map(|k| Value::Keyword(Cow::Owned(k.to_vec()))).to_vec(),
+        }
+    }
+
+    fn filters() -> Vec<Filter> {
+        let ops = [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge];
+        let mut out = Vec::new();
+        for c in 0..9u16 {
+            let cs = constants(c);
+            out.push(Filter::IsNull(c));
+            for v in &cs {
+                for op in ops {
+                    out.push(Filter::Cmp { col: c, op, value: v.clone() });
+                    if c >= 6 {
+                        out.push(Filter::ArrayAll { col: c, op, value: v.clone() });
+                    }
+                }
+            }
+            out.push(Filter::In { col: c, values: cs[1..3].to_vec() });
+            out.push(Filter::In { col: c, values: vec![cs[2].clone(), Value::Null] });
+            if c >= 6 {
+                out.push(Filter::ArrayOp { col: c, op: ArrayOp::Contains, values: Some(cs[1..3].to_vec()) });
+            }
+            if c == 5 || c == 7 {
+                for p in [&b""[..], b"a", b"r", b"\xff", b"zz"] {
+                    out.push(Filter::Prefix { col: c, prefix: p.to_vec() });
+                }
+            }
+        }
+        out
+    }
+
+    fn parts(rows: &[Row], plain: bool) -> Vec<Part> {
+        force_plain_columns(plain);
+        let p = rows.chunks(rows.len() / 3 + 1).map(|c| build_rows(&kinds(), c)).collect();
+        force_plain_columns(false);
+        p
+    }
+
+    #[test]
+    fn encoded_filters_equal_plain() {
+        let rows = rows(3, 2_000);
+        let (enc, plain) = (parts(&rows, false), parts(&rows, true));
+        let live: Vec<Row> = rows.iter().filter(|r| !r.excluded).cloned().collect();
+        let ids = |ps: &[Part], p: Pred| -> Vec<u64> { let mut v: Vec<u64> = Search::new(ps.to_vec(), p).unwrap().cursor().map(|r| r.unwrap().0).collect(); v.sort(); v };
+        for f in filters() {
+            for p in [Pred::Filter(f.clone()), Pred::Not(Box::new(Pred::Filter(f.clone())))] {
+                let (a, b) = (ids(&enc, p.clone()), ids(&plain, p.clone()));
+                assert_eq!(a, b, "{p:?}");
+                let mut want: Vec<u64> = oracle::search(&live, &kinds(), &p, &[]).into_iter().map(|x| x.0).collect();
+                want.sort();
+                assert_eq!(a, want, "oracle: {p:?}");
+            }
+        }
+        // column orders equal, both directions and NULL placements
+        for c in 0..6u16 {
+            for (desc, nulls_first) in [(false, false), (true, true), (true, false)] {
+                let k = vec![SortKey::Column { col: c, desc, nulls_first }];
+                let order = |ps: &[Part]| -> Vec<u64> { Search::new(ps.to_vec(), Pred::True).unwrap().order(k.clone()).unwrap().cursor().map(|r| r.unwrap().0).collect() };
+                assert_eq!(order(&enc), order(&plain), "{k:?}");
+            }
+        }
+    }
+
+    /// A keyword a dictionary of one part lacks: every comparison still equals PLAIN.
+    #[test]
+    fn dict_constants_absent_from_a_segment() {
+        let s = schema(&[(K::Keyword, false)]);
+        let kw = |x: &str| Value::Keyword(Cow::Owned(x.as_bytes().to_vec()));
+        let rows: Vec<Row> = (0..600u64).map(|i| Row { id: i, texts: vec![Some(vec!["x".into()])], values: vec![kw(["a", "c", "q", "z"][(i % 4) as usize])], excluded: false }).collect();
+        let mut later = rows.clone();
+        later.iter_mut().skip(300).for_each(|r| if r.id % 4 == 1 { r.values[0] = kw("m") });
+        let build = |plain: bool| { force_plain_columns(plain); let p = vec![build_rows(&s, &later[..300]), build_rows(&s, &later[300..])]; force_plain_columns(false); p };
+        let (enc, plain) = (build(false), build(true));
+        let ids = |ps: &[Part], f: Filter| -> Vec<u64> { let mut v: Vec<u64> = Search::new(ps.to_vec(), Pred::Filter(f)).unwrap().cursor().map(|r| r.unwrap().0).collect(); v.sort(); v };
+        for f in [
+            Filter::Cmp { col: 0, op: CmpOp::Eq, value: kw("m") },
+            Filter::Cmp { col: 0, op: CmpOp::Lt, value: kw("m") },
+            Filter::Cmp { col: 0, op: CmpOp::Gt, value: kw("m") },
+            Filter::Cmp { col: 0, op: CmpOp::Ne, value: kw("m") },
+            Filter::In { col: 0, values: vec![kw("m"), kw("zz")] },
+            Filter::Prefix { col: 0, prefix: b"m".to_vec() },
+        ] {
+            assert_eq!(ids(&enc, f.clone()), ids(&plain, f.clone()), "{f:?}");
+        }
+    }
+}
