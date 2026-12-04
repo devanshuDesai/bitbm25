@@ -1934,7 +1934,7 @@ impl Index {
             };
             let fits = fd.blen.len() == blocks
                 && fd.nulls.as_ref().is_none_or(|n| n.len() == blocks)
-                && fd.ext.as_ref().is_none_or(|(r, e)| r.len() == e.len() && r.windows(2).all(|w| w[0] < w[1]) && r.last().is_none_or(|&r| (r as u64) < rows));
+                && fd.ext.as_ref().is_none_or(|(r, e)| r.len() == e.len()); // their order: `verify` (opening is O(1))
             if !fits {
                 return Err(invalid(format!("field {i}'s sections have inconsistent sizes")));
             }
@@ -1988,6 +1988,11 @@ impl Index {
         // The bytes no checksum covers: everything that is neither the checksummed header nor a
         // section (the header's tail, each section's padding) must be zero.
         self.columns.iter().try_for_each(ColumnData::check)?;
+        // rows whose extents pass their lengths: ascending, each a row of the segment
+        let n_rows = self.rows();
+        if self.fields.iter().filter_map(|f| f.ext.as_ref()).any(|(r, _)| !r.windows(2).all(|w| w[0] < w[1]) || r.last().is_some_and(|&r| r as usize >= n_rows)) {
+            return Err(invalid("a field's extents are out of order or past its rows"));
+        }
         let crc_at = header_layout(self.fields.len(), self.columns.len(), table.len()).1;
         let mut covered: Vec<(usize, usize)> = table.iter().map(|&(o, l, _)| (o as usize, (o + l) as usize)).collect();
         covered.push((0, crc_at + 4));
@@ -3642,6 +3647,29 @@ mod v7 {
         assert_eq!(damaged(S_BLEN, 1, 255), Some(io::ErrorKind::InvalidData), "a block's length class");
         assert_eq!(damaged(S_COL_SUMS, 0, 64), Some(io::ErrorKind::InvalidData), "a summary's NULL count");
         assert_eq!(damaged(S_LENGTHS, usize::MAX, 0xff), Some(io::ErrorKind::InvalidData), "a row's length, against the statistics");
+    }
+
+    /// Codex r3 #10: opening reads no per-row array (the extents' order is `verify`'s to check).
+    #[test]
+    fn extents_checked_by_verify_not_open() {
+        let mut f = crate::FieldSpec::new("standard stop=english".parse().unwrap());
+        (f.positions, f.gaps) = (true, PositionGaps::Preserve);
+        let mut o = BuildOptions::default();
+        o.schema = Some(Schema::new(SchemaId::default(), vec![f], vec![]));
+        let mut b = Builder::new(o).unwrap();
+        for i in 0..200u64 {
+            let texts = ["alpha the beta", "of and the", "gamma"];
+            let els: Vec<&str> = texts.iter().copied().cycle().skip(i as usize % 3).take(2).collect();
+            b.add_row(i, &[Some(TextValue::Many(&els))], &[]).unwrap();
+        }
+        let mut w = bytes_of(&b.finish().unwrap());
+        let (off, len) = sections_of(&w, &[S_EXT_ROWS])[0];
+        assert!(len >= 8, "a few rows have extents past their lengths");
+        let bytes = bytemuck_bytes(&mut w);
+        bytes.copy_within(off..off + 4, off + len - 4); // the last row now repeats the first: out of order
+        reseal(&mut w);
+        let seg = reopen(w).expect("opening checks sizes, not order");
+        assert_eq!(seg.verify().err().map(|e| e.kind()), Some(io::ErrorKind::InvalidData));
     }
 
     /// `verify` is what runs on open: checksums and columns, no work per term or posting (a fixed

@@ -305,34 +305,35 @@ impl<'a> Eval<'a> {
         Eval { rows, s, fields: (0..s.fields.len()).map(|f| FieldRows::new(rows, s, f)).collect() }
     }
 
-    /// A leaf's truth for row `i`, and its score when TRUE.
-    fn leaf(&self, i: usize, field: u16, query: &Query, weight: Weighting) -> (Tv, f64) {
-        let Some(fr) = self.fields.get(field as usize) else { return (Tv::U, 0.0) };
-        let Some(terms) = &fr.rows[i] else { return (Tv::U, 0.0) };
+    /// A leaf's truth for row `i`, and when TRUE its contributions in order: each term the row
+    /// holds, `w · idf · tf_part` (terms it lacks add nothing), or its constant.
+    fn leaf(&self, i: usize, field: u16, query: &Query, weight: Weighting) -> (Tv, Vec<f64>) {
+        let Some(fr) = self.fields.get(field as usize) else { return (Tv::U, vec![]) };
+        let Some(terms) = &fr.rows[i] else { return (Tv::U, vec![]) };
         // truth from the row's text, as a host's recheck would see it
         let spec = &self.s.fields[field as usize];
         let els: Vec<&str> = self.rows[i].texts[field as usize].as_ref().expect("not NULL").iter().map(String::as_str).collect();
         if !query.matcher().expect("a checked query").matches_value(&spec.analyzer, spec.gaps, TextValue::Many(&els)) {
-            return (Tv::F, 0.0);
+            return (Tv::F, vec![]);
         }
         let q = expand_in(query, &fr.vocab);
-        let score = match weight {
-            Weighting::Constant(c) => c as f64,
+        let parts = match weight {
+            Weighting::Constant(c) => vec![c as f64],
             _ => {
                 let p = self.s.fields[field as usize].params;
                 let dl = terms.len() as f64;
                 q.positive_weighted()
                     .into_iter()
-                    .map(|(t, w)| {
+                    .filter_map(|(t, w)| {
                         let tf = terms.iter().filter(|x| x.0 == t).count() as f64;
                         let df = fr.df.get(t).copied().unwrap_or(0.0);
                         let idf = (1.0 + (fr.n - df + 0.5) / (df + 0.5)).ln();
-                        w * idf * tf * (p.k1 + 1.0) / (tf + p.k1 * (1.0 - p.b + p.b * dl / fr.avglen))
+                        (tf > 0.0).then(|| w * idf * tf * (p.k1 + 1.0) / (tf + p.k1 * (1.0 - p.b + p.b * dl / fr.avglen)))
                     })
-                    .sum()
+                    .collect()
             }
         };
-        (Tv::T, score)
+        (Tv::T, parts)
     }
 
     fn truth(&self, i: usize, p: &Pred) -> Tv {
@@ -364,8 +365,9 @@ impl<'a> Eval<'a> {
     fn score(&self, i: usize, p: &Pred, acc: &mut f64) {
         match p {
             Pred::Leaf { field, query, weight } => {
-                if let (Tv::T, s) = self.leaf(i, *field, query, *weight) {
-                    *acc += s;
+                // each contribution into the one accumulator, as the engine adds them
+                if let (Tv::T, parts) = self.leaf(i, *field, query, *weight) {
+                    parts.into_iter().for_each(|x| *acc += x);
                 }
             }
             Pred::And(ps) | Pred::Or(ps) => ps.iter().for_each(|p| self.score(i, p, acc)),

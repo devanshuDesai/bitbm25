@@ -1931,9 +1931,20 @@ const MERGE_BATCH: u64 = 16 << 20;
 
 fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path)>, threads: usize, stop: &dyn Fn() -> bool) -> io::Result<seg::Assembler> {
     let Some(&(first, _)) = segs.first() else {
-        let cfg = seg::FieldCfg { params: Params::default(), positions: true, gaps: PositionGaps::Collapse, analyzer: String::new(), search_analyzer: String::new() };
-        let input = seg::FieldInput { cfg, dl: Vec::new(), nulls: None, ext: Vec::new() };
-        let asm = seg::Assembler::new(Order::default(), seg::SegMeta { schema: SchemaId::default(), order_field: Some(0) }, vec![input], Vec::new(), Vec::new());
+        // no rows: the schema's segment (its identity, fields and columns), else today's one field
+        let field = |cfg: seg::FieldCfg| seg::FieldInput { cfg, dl: Vec::new(), nulls: None, ext: Vec::new() };
+        let (meta, inputs, columns) = match schema {
+            Some(s) => (
+                seg::SegMeta { schema: s.id, order_field: s.order_field.or((!s.fields.is_empty()).then_some(0)) },
+                s.fields.iter().map(|f| field(seg::FieldCfg::of(f))).collect(),
+                s.columns.iter().map(|c| crate::column::ColumnData::build(c.clone(), false, &[])).collect(),
+            ),
+            None => {
+                let cfg = seg::FieldCfg { params: Params::default(), positions: true, gaps: PositionGaps::Collapse, analyzer: String::new(), search_analyzer: String::new() };
+                (seg::SegMeta { schema: SchemaId::default(), order_field: Some(0) }, vec![field(cfg)], Vec::new())
+            }
+        };
+        let asm = seg::Assembler::new(Order::default(), meta, inputs, columns, Vec::new());
         return match file {
             Some((scratch, path)) => asm.to_file(scratch, path),
             None => Ok(asm),

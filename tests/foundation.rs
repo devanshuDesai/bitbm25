@@ -1557,6 +1557,52 @@ mod fused {
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
     }
 
+    /// Codex r3 #6: the oracle adds each term's contribution to one accumulator, as the engine
+    /// does, and skips terms a row lacks (with k1 = 0 they were 0/0).
+    #[test]
+    fn oracle_accumulates_per_term() {
+        let mut f = FieldSpec::new(Analyzer::whitespace());
+        f.params = bitbm25::Params { k1: 0.0, b: 0.75 };
+        let s = Schema::new(SchemaId::default(), vec![f], vec![]);
+        let row = |id: u64, text: &str| bitbm25::oracle::Row { id, texts: vec![Some(text.split(' ').map(String::from).collect())], values: vec![], excluded: false };
+        let rows = vec![row(1, "a b c"), row(2, "a"), row(3, "b")];
+        let parts = vec![build_rows(&s, &rows)];
+        let a = 2f32.powi(100);
+        let boost = |q: Query, w: f32| Query::Boost(Box::new(q), w);
+        for p in [
+            Pred::And(vec![leaf(0, boost(t("a"), a)), leaf(0, Query::Or(vec![boost(t("b"), -a), t("c")]))]),
+            leaf(0, Query::Or(vec![t("a"), t("b")])),
+        ] {
+            let want = oracle::search(&rows, &s, &p, &[]);
+            assert!(want.iter().all(|w| w.1.is_finite()), "{p:?}: {want:?}");
+            let got = Search::new(parts.clone(), p.clone()).unwrap().top_k(10).unwrap();
+            oracle::check_ranking(&got, &want, 10).unwrap_or_else(|e| panic!("{p:?}: {e}"));
+        }
+    }
+
+    /// Codex r3 #8: an empty merge under a schema writes that schema's segment: its identity,
+    /// fields and columns.
+    #[test]
+    fn empty_merge_keeps_its_schema() {
+        let s = Arc::new(Schema::new(SchemaId { base: 42, paths: 0 }, vec![], vec![ColumnSpec::new(K::Int, false)]));
+        let mut bytes = Vec::new();
+        bitbm25::Merge::in_schema(s.clone(), vec![]).unwrap().write_to(&mut bytes).unwrap();
+        let words: Vec<u64> = bytes.chunks(8).map(|c| { let mut w = [0u8; 8]; w[..c.len()].copy_from_slice(c); u64::from_le_bytes(w) }).collect();
+        struct W(Vec<u64>, usize);
+        impl AsRef<[u8]> for W {
+            fn as_ref(&self) -> &[u8] {
+                // SAFETY: the words hold at least .1 bytes
+                unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast::<u8>(), self.1) }
+            }
+        }
+        let n = bytes.len();
+        let seg = Segment::from_bytes(Arc::new(W(words, n))).unwrap();
+        let info = seg.info();
+        assert_eq!((info.schema, info.fields, info.columns, info.rows), (s.id, 0, 1, 0));
+        let p = Pred::Filter(Filter::Cmp { col: 0, op: CmpOp::Eq, value: Value::Int(1) });
+        assert_eq!(Search::in_schema(s, vec![Part::new(seg, None)], p).unwrap().count(&mut AllVisible).unwrap(), 0);
+    }
+
     #[test]
     fn same_field_leaves() {
         let (s, rows, parts) = setup();
