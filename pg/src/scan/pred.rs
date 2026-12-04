@@ -265,8 +265,14 @@ impl Ctx<'_> {
                     .hint("Pass the query text as a constant or a parameter; joined query text arrives with the query-shape piece.")
                     .raise();
             }
+            // a query that can differ per row: a residual whose ==> the scan tests per row
             if pg_sys::contain_volatile_functions(right) {
+                self.register_nested_leaves(n);
                 return self.residual(n, Rule::VolatileExpression);
+            }
+            if pg_sys::contain_subplans(right) {
+                self.register_nested_leaves(n);
+                return self.residual(n, Rule::SubLink);
             }
             let target = if let Some(c) = self.index_column(strip(left)) {
                 match self.desc.base.fields.iter().position(|f| f.column == c as i16 + 1) {
@@ -630,8 +636,23 @@ unsafe fn make_bool_const(b: bool) -> *mut pg_sys::Node {
 
 /// An expression as SQL text, for EXPLAIN and the planner warnings.
 unsafe fn deparse(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, n: *mut pg_sys::Node) -> String {
-    // SAFETY: deparse_expression over the query's range table.
+    // A PARAM_EXEC (an outer query's value) is printed by ruleutils from the plan that sets it,
+    // and at planning there is none (it reads a NULL plan): printed as $n, an external one.
+    #[pg_guard]
+    unsafe extern "C-unwind" fn exec_params_as_extern(node: *mut pg_sys::Node, cx: *mut std::ffi::c_void) -> *mut pg_sys::Node {
+        // SAFETY: the mutator protocol over a planner expression.
+        unsafe {
+            if !node.is_null() && tag(node) == pg_sys::NodeTag::T_Param && (*node.cast::<pg_sys::Param>()).paramkind == pg_sys::ParamKind::PARAM_EXEC {
+                let p = pg_sys::copyObjectImpl(node.cast()).cast::<pg_sys::Param>();
+                (*p).paramkind = pg_sys::ParamKind::PARAM_EXTERN;
+                return p.cast();
+            }
+            pg_sys::expression_tree_mutator_impl(node, Some(exec_params_as_extern), cx)
+        }
+    }
+    // SAFETY: deparse_expression over the query's range table, of a copy.
     unsafe {
+        let n = exec_params_as_extern(n, std::ptr::null_mut());
         let rte = *(*root).simple_rte_array.add((*rel).relid as usize);
         let name = pg_sys::get_rel_name((*rte).relid);
         let cx = pg_sys::deparse_context_for(name, (*rte).relid);

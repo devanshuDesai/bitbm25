@@ -623,4 +623,106 @@ mod tests {
         let want = oracle_tree("ta_idx", "SELECT ctid, tags FROM ta", &leaf("ta_idx", 0, "a b"), &[]);
         same(&got("SELECT ctid::text, bitbm25.score(ctid)::float8 FROM ta WHERE tags ==> 'a b'"), &want, true);
     }
+
+    // ---- security review of Task 11: bitbm25.leaf ----
+
+    fn fill_labels() {
+        Spi::run(
+            "CREATE TABLE lt (id int, body text, label text);
+             INSERT INTO lt SELECT i, 'fruit ' || (ARRAY['apple', 'pear', 'plum'])[i % 3 + 1], (ARRAY['apple', 'pear', 'plum'])[(i / 3) % 3 + 1] FROM generate_series(1, 60) i;
+             CREATE INDEX lt_idx ON lt USING bitbm25 (body)",
+        )
+        .unwrap();
+    }
+
+    fn ids_of(sql: &str) -> Vec<i32> {
+        Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect())
+    }
+
+    /// A `==>` outside the engine's tree whose query depends on the row (a column, a volatile
+    /// function) is evaluated per row, never once per scan.
+    #[pg_test]
+    fn nested_leaf_query_per_row() {
+        fill_labels();
+        let want = ids_of("SELECT id FROM lt WHERE position(label IN body) > 0 ORDER BY id");
+        assert!(!want.is_empty() && want.len() < 60);
+        assert_eq!(ids_of("SELECT id FROM lt WHERE body ==> 'fruit' AND (body ==> label) IS TRUE ORDER BY id"), want);
+        Spi::run("CREATE FUNCTION label_of(i int) RETURNS text VOLATILE LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT label FROM lt WHERE id = i); END $$").unwrap();
+        assert_eq!(ids_of("SELECT id FROM lt WHERE body ==> 'fruit' AND (body ==> label_of(id)) IS TRUE ORDER BY id"), want);
+        assert_eq!(ids_of("SELECT id FROM lt WHERE body ==> 'fruit' AND body ==> label_of(1) ORDER BY id"), ids_of("SELECT id FROM lt WHERE position(label_of(1) IN body) > 0 ORDER BY id"), "a volatile query isn't pushed");
+    }
+
+    /// Each outer row's query reaches the inner scan: as a parameter of a lateral subquery
+    /// (rescanned per outer row), in the tree or tested per row; a pulled-up join clause is refused.
+    #[pg_test]
+    fn lateral_query_per_outer_row() {
+        fill_labels();
+        Spi::run("CREATE TABLE q (word text); INSERT INTO q VALUES ('apple'), ('pear'), ('plum')").unwrap();
+        let counts = |inner: &str| -> Vec<(String, i64)> {
+            Spi::connect(|c| {
+                c.select(&format!("SELECT q.word, count(*) FROM q CROSS JOIN LATERAL (SELECT 1 FROM lt WHERE {inner} OFFSET 0) s GROUP BY q.word ORDER BY 1"), None, &[])
+                    .unwrap()
+                    .map(|r| (r.get(1).unwrap().unwrap(), r.get(2).unwrap().unwrap()))
+                    .collect()
+            })
+        };
+        let want = [("apple".to_string(), 20), ("pear".to_string(), 20), ("plum".to_string(), 20)];
+        assert_eq!(counts("lt.body ==> q.word"), want, "in the tree");
+        assert_eq!(counts("lt.body ==> 'fruit' AND coalesce(lt.body ==> q.word, false)"), want, "tested per row");
+    }
+
+    /// bitbm25.leaf answers only inside its scan's quals: a direct call is refused.
+    #[pg_test(error = "bitbm25.leaf can't find the scan it belongs to")]
+    fn leaf_direct_call_refused() {
+        fill_labels();
+        Spi::run("SELECT bitbm25.leaf(1, 0) FROM lt WHERE body ==> 'fruit'").unwrap();
+    }
+
+    /// Inside its own scan's quals, an ordinal past the scan's leaves is refused.
+    #[pg_test(error = "bitbm25.leaf has no leaf 99")]
+    fn leaf_out_of_range_refused() {
+        fill_labels();
+        let s = crate::scan::plan::NEXT_KEY.load(std::sync::atomic::Ordering::Relaxed);
+        Spi::run(&format!("SELECT id FROM lt WHERE body ==> 'fruit' AND coalesce(body ==> 'apple', false) AND bitbm25.leaf({s}, 99 + id * 0)")).unwrap();
+    }
+
+    /// RLS hides odd ids, the last row in heap order among them: after the scan, neither its
+    /// score nor a leaf's truth for it can be read.
+    #[pg_test(error = "bitbm25.score requires a bitbm25 index scan in the same query")]
+    fn hidden_row_score_never_observed() {
+        Spi::run(
+            "CREATE TABLE h (id int, body text); INSERT INTO h SELECT g, 'w' FROM generate_series(1, 21) g; CREATE INDEX h_idx ON h USING bitbm25 (body);
+             ALTER TABLE h ENABLE ROW LEVEL SECURITY; CREATE POLICY even ON h USING (id % 2 = 0);
+             CREATE ROLE bitbm25_rls; GRANT SELECT ON h TO bitbm25_rls; SET ROLE bitbm25_rls",
+        )
+        .unwrap();
+        let k = crate::scan::plan::NEXT_KEY.load(std::sync::atomic::Ordering::Relaxed);
+        // the aggregate's result is projected after the scan ended on the hidden row 21
+        Spi::run(&format!("SELECT max(bitbm25.score(ctid)) + bitbm25.score_bound('(0,21)'::tid, {k}) FROM h WHERE body ==> 'w'")).unwrap();
+    }
+
+    #[pg_test(error = "bitbm25.leaf can't find the scan it belongs to")]
+    fn hidden_row_leaf_never_observed() {
+        Spi::run(
+            "CREATE TABLE h (id int, body text, note text); INSERT INTO h SELECT g, 'w', 'n' FROM generate_series(1, 21) g; CREATE INDEX h_idx ON h USING bitbm25 (body);
+             ALTER TABLE h ENABLE ROW LEVEL SECURITY; CREATE POLICY even ON h USING (id % 2 = 0);
+             CREATE ROLE bitbm25_rls; GRANT SELECT ON h TO bitbm25_rls; SET ROLE bitbm25_rls",
+        )
+        .unwrap();
+        let s = crate::scan::plan::NEXT_KEY.load(std::sync::atomic::Ordering::Relaxed);
+        Spi::run(&format!("SELECT count(*), bitbm25.leaf({s}, 0) FROM h WHERE body ==> 'w' AND coalesce(body ==> note, false) IS NOT TRUE")).unwrap();
+    }
+
+    /// A residual holding an outer query's value (a correlated subquery's PARAM_EXEC) plans and
+    /// runs: its EXPLAIN text is made without a plan to resolve the Param (ruleutils would read
+    /// a NULL plan).
+    #[pg_test]
+    fn correlated_residual_plans() {
+        fill_labels();
+        Spi::run("CREATE TABLE q (word text); INSERT INTO q VALUES ('apple'), ('nope')").unwrap();
+        let words: Vec<String> = Spi::connect(|c| c.select("SELECT word FROM q WHERE EXISTS (SELECT 1 FROM lt WHERE lt.body ==> 'fruit' AND lt.body ~ q.word OFFSET 0) ORDER BY 1", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
+        assert_eq!(words, ["apple"]);
+        let n: i64 = Spi::get_one("SELECT count(*) FROM q CROSS JOIN LATERAL (SELECT 1 FROM lt WHERE lt.body ==> 'fruit' AND coalesce(lt.label = q.word, false) OFFSET 0) s").unwrap().unwrap();
+        assert_eq!(n, 20);
+    }
 }

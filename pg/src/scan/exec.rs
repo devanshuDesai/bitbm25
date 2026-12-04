@@ -85,6 +85,9 @@ pub(crate) struct Inner {
     stored_at: u64,
     threshold: Option<Arc<HostThreshold>>,
     accepted: HashSet<u64>,
+    /// Whether this scan's quals are being evaluated now, on `slot` (what `leaf` answers for).
+    in_quals: bool,
+    slot: *mut pg_sys::TupleTableSlot,
     /// The row just returned and its score.
     pub(crate) last: Option<(u64, Option<f32>)>,
     /// Every returned row's score, by the TID of the tuple returned, when the query uses scores.
@@ -161,6 +164,8 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
             stored_at: 0,
             threshold: None,
             accepted: HashSet::new(),
+            in_quals: false,
+            slot: std::ptr::null_mut(),
             last: None,
             above,
         }));
@@ -200,7 +205,11 @@ impl Inner {
     /// values, never the leaves' indexed expressions, which are evaluated per row.
     unsafe fn values(&mut self) -> &[Option<(pg_sys::Datum, pg_sys::Oid)>] {
         if self.values.is_none() {
-            let keys: BTreeSet<u16> = self.private.tree.leaves.iter().map(|l| l.key).collect();
+            // the leaves' indexed expressions, and the queries of leaves outside the engine's tree
+            // (any right side: a column, a volatile function), are evaluated per row
+            let leaves = &self.private.tree.leaves;
+            let once: BTreeSet<u16> = leaves.iter().filter(|l| l.in_tree).map(|l| l.query).collect();
+            let keys: BTreeSet<u16> = leaves.iter().flat_map(|l| [Some(l.key), (!l.in_tree).then_some(l.query)]).flatten().filter(|e| !once.contains(e)).collect();
             // SAFETY: the scan's expressions and contexts.
             let v = unsafe {
                 let old = pg_sys::MemoryContextSwitchTo((*self.estate).es_query_cxt);
@@ -259,7 +268,7 @@ impl Inner {
     /// Leaves UNKNOWN in every row: NULL query text, or a path the descriptor doesn't hold.
     fn unknown_leaves(&self, desc: &Descriptor) -> BTreeSet<u16> {
         let values = self.values.as_ref().unwrap();
-        self.private.tree.leaves.iter().enumerate().filter(|(_, l)| values[l.query as usize].is_none() || Self::field_of(desc, &l.target).is_none()).map(|(i, _)| i as u16).collect()
+        self.private.tree.leaves.iter().enumerate().filter(|(_, l)| (l.in_tree && values[l.query as usize].is_none()) || Self::field_of(desc, &l.target).is_none()).map(|(i, _)| i as u16).collect()
     }
 
     /// The analyzer a field's queries are parsed with.
@@ -293,7 +302,19 @@ impl Inner {
         if isnull {
             return Truth::Unknown;
         }
-        if self.matchers[i].is_none() {
+        if !leaf.in_tree {
+            // its query may depend on the row: evaluated and parsed for this row, never kept
+            self.matchers[i] = None;
+            // SAFETY: the scan's expression and context, the row in `slot`.
+            let (q, qnull) = unsafe { eval(self.exprs[leaf.query as usize], self.econtext) };
+            if qnull {
+                return Truth::Unknown;
+            }
+            // SAFETY: a text datum.
+            let text = unsafe { crate::row::text_of(q) };
+            let parsed = bitbm25::Query::parse_tin(&self.search_analyzer(field), &text).and_then(|q| q.matcher());
+            self.matchers[i] = Some(parsed.unwrap_or_else(|e| raise_engine(e, self.at(&text, i))));
+        } else if self.matchers[i].is_none() {
             let text = self.query_of(i).unwrap_or_default();
             let q = bitbm25::Query::parse_tin(&self.search_analyzer(field), &text).unwrap_or_else(|e| raise_engine(e, self.at(&text, i)));
             self.matchers[i] = Some(q.matcher().unwrap_or_else(|e| raise_engine(e, self.at(&text, i))));
@@ -320,6 +341,13 @@ impl Inner {
             *t = if self.unknown.contains(&(i as u16)) { Some(Truth::Unknown) } else { self.engine_idx[i].and_then(|j| engine.get(j).copied()) };
         }
         self.stored_at = STORES.fetch_add(1, Relaxed) + 1;
+    }
+
+    /// Drops the current row's score and leaf values: it was returned, or failed its quals.
+    fn forget_row(&mut self) {
+        self.last = None;
+        self.truths.iter_mut().for_each(|t| *t = None);
+        self.in_quals = false;
     }
 
     /// Whether the scan's quals call `leaf()`: a leaf left in them (not implied).
@@ -410,6 +438,9 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
         let want_leaves = inner.leaves_in_quals();
         loop {
             pgrx::check_for_interrupts();
+            // the previous row passed (exec kept what it needed) or failed its quals: nothing of
+            // it stays readable
+            inner.forget_row();
             let hit = match inner.mode.as_mut().unwrap() {
                 Mode::Ordered(c) => c.next().map(|h| {
                     let (id, score) = h.unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
@@ -429,6 +460,7 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
                 if want_leaves {
                     inner.store(&leaves);
                 }
+                (inner.in_quals, inner.slot) = (true, slot); // ExecScan runs the quals next
                 return slot;
             }
         }
@@ -454,6 +486,7 @@ unsafe extern "C-unwind" fn recheck(ss: *mut pg_sys::ScanState, slot: *mut pg_sy
         inner.truths = truths.iter().map(|&t| Some(t)).collect();
         inner.stored_at = STORES.fetch_add(1, Relaxed) + 1;
         let matches = inner.private.tree.implied.iter().all(|&i| truths[i as usize] == Truth::True);
+        (inner.in_quals, inner.slot) = (true, slot); // ExecScan runs the quals on this version next
         // No score for this version: here (quals and projection above run next), and in the scan
         // whose row it replaces (the same plan node's other state: a RETURNING list reads that).
         let id = pack((*slot).tts_tid);
@@ -492,9 +525,10 @@ unsafe extern "C-unwind" fn exec(node: *mut pg_sys::CustomScanState) -> *mut pg_
     unsafe {
         let slot = pg_sys::ExecScan(&mut (*node).ss, Some(next), Some(recheck));
         let inner = &mut *(*node.cast::<ScanState>()).inner;
+        inner.in_quals = false;
         // only a row that passed every qual (row-level security's among them) keeps its score
         if slot.is_null() || (*slot).tts_flags & pg_sys::TTS_FLAG_EMPTY as u16 != 0 {
-            inner.last = None;
+            inner.forget_row();
             return slot;
         }
         if let (Some(m), Some((id, s))) = (&mut inner.above, inner.last) {
@@ -533,7 +567,8 @@ unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {
         let s = node.cast::<ScanState>();
         if !(*s).inner.is_null() {
             let inner = &mut *(*s).inner;
-            (inner.mode, inner.last, inner.values, inner.desc, inner.threshold) = (None, None, None, None, None);
+            (inner.mode, inner.values, inner.desc, inner.threshold) = (None, None, None, None);
+            inner.forget_row();
             inner.matchers.iter_mut().for_each(|m| *m = None);
             inner.accepted.clear();
             if let Some(m) = &mut inner.above {
@@ -614,20 +649,31 @@ pub(crate) fn score_bound(tid: pg_sys::ItemPointerData, k: i64) -> Option<f32> {
     score_of(unsafe { &*inner }, tid)
 }
 
-/// `bitbm25.leaf(s, i)`: the current row's value of leaf `i` of the scan with key `s`: of that
-/// query's states with key `s` (EvalPlanQual's shares it), the one that stored a row last.
+/// `bitbm25.leaf(s, i)`: the current row's value of leaf `i` of the scan with key `s`, answered
+/// only while that scan's quals run on its own row (the planner writes it there, ruling R1): of
+/// that query's states with key `s` (EvalPlanQual's shares it), the one that stored a row last.
+/// Anything else, a direct call included, raises `leaf-unbound`.
 pub(crate) fn leaf(s: i64, i: i32) -> Option<bool> {
-    let found = nearest(|x| x.private.scan_key == s);
+    fn refuse(msg: String) -> ! {
+        crate::diag::Diag::new("leaf-unbound", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, msg)
+            .hint("bitbm25.leaf is written by the planner into a bitbm25 scan's quals; it isn't called directly.")
+            .raise()
+    }
+    let found = nearest(|x| x.private.scan_key == s && x.in_quals);
     // SAFETY: registered scans, alive while their query runs.
-    let Some(inner) = found.into_iter().max_by_key(|&x| unsafe { (*x).stored_at }) else { unbound("bitbm25.leaf") };
+    let Some(inner) = found.into_iter().max_by_key(|&x| unsafe { (*x).stored_at }) else { refuse("bitbm25.leaf can't find the scan it belongs to".into()) };
     let inner = unsafe { &mut *inner };
-    let i = i as usize;
-    let t = match inner.truths.get(i).copied().flatten() {
+    // SAFETY: the scan's own context: ExecScan set its scan tuple to the row being qualified.
+    if unsafe { (*inner.econtext).ecxt_scantuple } != inner.slot || inner.slot.is_null() {
+        refuse("bitbm25.leaf can't find the scan it belongs to".into());
+    }
+    let Some(i) = usize::try_from(i).ok().filter(|&i| i < inner.private.tree.leaves.len()) else { refuse(format!("bitbm25.leaf has no leaf {i}")) };
+    let t = match inner.truths[i] {
         Some(t) => t,
         None => {
             // a leaf outside the engine's tree: tested on the row the scan returned
-            // SAFETY: the scan's own slot, holding that row while its quals run.
-            let slot = unsafe { (*inner.econtext).ecxt_scantuple };
+            let slot = inner.slot;
+            // SAFETY: the scan's own slot, holding the row its quals are running on.
             let t = unsafe { inner.evaluate_leaf(i, slot) };
             inner.truths[i] = Some(t);
             t
