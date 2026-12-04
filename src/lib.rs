@@ -222,27 +222,27 @@ const NEVER: &dyn Fn() -> bool = &|| false;
 /// Exact BM25 top-k over `segs`, the crate's own entry point (`Search::top_k` for hosts).
 #[cfg(any(test, feature = "lab"))]
 pub(crate) fn top_k(segs: &[SegView], q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
-    search(segs, &*expand(segs, q)?, k, true, None, NEVER)
+    search(segs, 0, &*expand(segs, q)?, k, true, None, NEVER)
 }
 
 /// `top_k` scoring every match instead of stopping early: the same answer, slowly. For checking.
 pub(crate) fn top_k_exhaustive(segs: &[SegView], q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
-    search(segs, &*expand(segs, q)?, k, false, None, NEVER)
+    search(segs, 0, &*expand(segs, q)?, k, false, None, NEVER)
 }
 
 /// Exact number of matching rows.
 #[cfg(any(test, feature = "lab"))]
 pub(crate) fn count(segs: &[SegView], q: &Query) -> io::Result<u64> {
-    count_with(segs, &*expand(segs, q)?, NEVER)
+    count_with(segs, 0, &*expand(segs, q)?, NEVER)
 }
 
-fn count_with(segs: &[SegView], q: &Query, stop: &dyn Fn() -> bool) -> io::Result<u64> {
-    let Some((plan, st, sps)) = prepare(segs, q, None)? else { return Ok(0) };
+fn count_with(segs: &[SegView], field: u16, q: &Query, stop: &dyn Fn() -> bool) -> io::Result<u64> {
+    let Some((plan, st, sps)) = prepare(segs, field, q, None)? else { return Ok(0) };
     let mut n = 0;
     for (&(idx, del), sp) in segs.iter().zip(&sps).filter(|(_, sp)| sp.live) {
         match (&plan.shape, &sp.terms[..]) {
             (Shape::Any, [Some(t)]) if del.is_empty() => n += t.p.df as u64, // one term, nothing left out
-            _ => scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, stop }, &plan.shape, &mut Sink::Count(&mut n)),
+            _ => scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, field, stop }, &plan.shape, &mut Sink::Count(&mut n)),
         }
     }
     Ok(n)
@@ -251,17 +251,17 @@ fn count_with(segs: &[SegView], q: &Query, stop: &dyn Fn() -> bool) -> io::Resul
 /// Calls `f(id)` for every matching row, unscored: segment by segment, in row order.
 #[cfg(test)]
 pub(crate) fn for_each_match(segs: &[SegView], q: &Query, mut f: impl FnMut(u64)) -> io::Result<()> {
-    visit(segs, &*expand(segs, q)?, &mut Sink::Each(&mut f), NEVER)
+    visit(segs, 0, &*expand(segs, q)?, &mut Sink::Each(&mut f), NEVER)
 }
 
 /// Runs `sink` over every live segment's matches of `q` (already expanded).
-fn visit(segs: &[SegView], q: &Query, sink: &mut Sink, stop: &dyn Fn() -> bool) -> io::Result<()> {
-    let Some((plan, st, sps)) = prepare(segs, q, None)? else { return Ok(()) };
+fn visit(segs: &[SegView], field: u16, q: &Query, sink: &mut Sink, stop: &dyn Fn() -> bool) -> io::Result<()> {
+    let Some((plan, st, sps)) = prepare(segs, field, q, None)? else { return Ok(()) };
     for (&(idx, del), sp) in segs.iter().zip(&sps).filter(|(_, sp)| sp.live) {
         if stop() {
             break;
         }
-        scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, stop }, &plan.shape, sink);
+        scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, field, stop }, &plan.shape, sink);
     }
     Ok(())
 }
@@ -294,6 +294,7 @@ type Interrupt = Arc<dyn Fn() -> bool + Send + Sync>;
 pub struct Search {
     parts: Arc<[Part]>,
     q: Arc<Query>, // its patterns expanded against the parts' terms, once
+    field: u16,    // the text field it searches
     stop: Option<Interrupt>,
     ext: Option<Arc<CollectionStats>>, // statistics from outside (`with_stats`)
 }
@@ -306,20 +307,33 @@ impl Search {
     ///
     /// Takes a `Pred` (contract v2) or a `Query`, which is `Pred::Leaf` on field 0 scored by BM25.
     pub fn new(parts: Vec<Part>, pred: impl Into<Pred>) -> io::Result<Search> {
-        let q = match pred.into() {
-            Pred::Leaf { field: 0, query, weight: Weighting::Bm25 } => query,
+        let id = parts.first().map(|p| p.segment.index().meta.schema);
+        if let Some(p) = parts.iter().find(|p| Some(p.segment.index().meta.schema) != id) {
+            let other = p.segment.index().meta.schema;
+            return Err(bad_input(format!("parts of two schemas ({id:?} and {other:?}) need the index's current one: Search::in_schema")));
+        }
+        let fields = parts.iter().map(|p| p.segment.index().fields.len()).max().unwrap_or(1);
+        Search::build(parts, pred.into(), fields)
+    }
+
+    fn build(parts: Vec<Part>, pred: Pred, fields: usize) -> io::Result<Search> {
+        let (field, q) = match pred {
+            Pred::Leaf { field, query, weight: Weighting::Bm25 } => (field, query),
             _ => return Err(unbuilt("Pred trees", 9)),
         };
+        if field as usize >= fields {
+            return Err(bad_input(format!("field {field} of a schema of {fields} text fields")));
+        }
         if let Some(p) = parts.iter().find(|p| p.exclusion.as_ref().is_some_and(|e| !e.belongs_to(p.segment.index()))) {
             return Err(bad_input(format!("a part's exclusion belongs to another segment than its own ({} rows)", p.segment.index().rows())));
         }
         let q = {
             let views = views(&parts);
-            let q = expand(&views, &q)?.into_owned();
-            validate(&views, &q)?;
+            let q = expand_in(&views, field, &q)?.into_owned();
+            validate(&views, field, &q)?;
             q
         };
-        Ok(Search { parts: parts.into(), q: Arc::new(q), stop: None, ext: None })
+        Ok(Search { parts: parts.into(), q: Arc::new(q), field, stop: None, ext: None })
     }
 
     /// Calls `f` between bounded pieces of work in every call on this search and its cursor, which
@@ -334,16 +348,14 @@ impl Search {
     /// search.
     pub fn stats(&self) -> io::Result<CollectionStats> {
         let segs = views(&self.parts);
-        let mut st = FieldStats {
-            rows: segs.iter().map(|(s, _)| s.rows() as u64).sum(),
-            total_len: segs.iter().map(|(s, _)| s.fields[0].stats.total_len).sum(),
-            ..Default::default()
-        };
+        let f = self.field;
+        let fs = || segs.iter().filter_map(|(s, _)| s.fields.get(f as usize));
+        let mut st = FieldStats { rows: fs().map(|f| f.stats.n as u64).sum(), total_len: fs().map(|f| f.stats.total_len).sum(), ..Default::default() };
         for t in self.q.positive_terms() {
-            let df = segs.iter().map(|(s, _)| s.lookup(t.as_bytes()).map_or(0, |m| m.df as u64)).sum();
+            let df = segs.iter().map(|(s, _)| s.lookup_in(f, t.as_bytes()).map_or(0, |m| m.df as u64)).sum();
             st.df.insert(t.to_string(), df);
         }
-        Ok(CollectionStats { fields: BTreeMap::from([(0, st)]) })
+        Ok(CollectionStats { fields: BTreeMap::from([(f, st)]) })
     }
 
     /// Scores with `st` instead of the parts' own statistics: `st` must cover the parts and hold
@@ -368,7 +380,7 @@ impl Search {
     pub fn top_k(&self, k: usize) -> io::Result<Vec<(u64, f32)>> {
         let latch = self.latch();
         latch.check()?;
-        let hits = search(&views(&self.parts), &self.q, k, true, self.ext.as_deref(), &|| latch.stopped())?;
+        let hits = search(&views(&self.parts), self.field, &self.q, k, true, self.ext.as_deref(), &|| latch.stopped())?;
         latch.after().map(|_| hits)
     }
 
@@ -382,10 +394,8 @@ impl Search {
     /// discovered paths are refused, and fields and columns a part lacks read as NULL. (`new` uses
     /// the parts' own schema, which must be one.) Every check runs here, at construction.
     pub fn in_schema(schema: Arc<Schema>, parts: Vec<Part>, pred: impl Into<Pred>) -> io::Result<Search> {
-        match (&schema.fields[..], &schema.columns[..]) {
-            ([] | [_], []) => Search::new(parts, pred),
-            _ => Err(unbuilt("schemas of several fields or covered columns", 8)),
-        }
+        check_schema(&schema, parts.iter().map(|p| p.segment.index()))?;
+        Search::build(parts, pred.into(), schema.fields.len())
     }
 
     /// This search in the order of `keys` (at most three), then id ascending, instead of score
@@ -422,7 +432,7 @@ impl Search {
         let stop = || latch.stopped();
         let views = views(&self.parts);
         if vis.sees_everything() {
-            let n = count_with(&views, &self.q, &stop)?;
+            let n = count_with(&views, self.field, &self.q, &stop)?;
             return latch.after().map(|_| n);
         }
         // First pass: each block with matches is asked about once, over the ids of its matching
@@ -436,6 +446,7 @@ impl Search {
         let (mut sure, mut ranges, mut answers, mut ids) = (0u64, Vec::new(), Vec::new(), Vec::new());
         visit(
             &views,
+            self.field,
             &self.q,
             &mut Sink::Blocks(&mut |idx, b, rows| {
                 ids.clear();
@@ -475,6 +486,7 @@ impl Search {
         };
         visit(
             &views,
+            self.field,
             &self.q,
             &mut Sink::Blocks(&mut |idx, b, rows| {
                 let asked_yes = answers[at];
@@ -517,6 +529,7 @@ impl Search {
         let stop = || done.get() || latch.stopped();
         visit(
             &views(&self.parts),
+            self.field,
             &self.q,
             &mut Sink::Each(&mut |id| {
                 if !done.get() && f(id).is_break() {
@@ -530,7 +543,7 @@ impl Search {
 
     #[cfg(any(feature = "oracle", feature = "python"))]
     pub(crate) fn exhaustive(&self, k: usize) -> io::Result<Vec<(u64, f32)>> {
-        search(&views(&self.parts), &self.q, k, false, self.ext.as_deref(), NEVER)
+        search(&views(&self.parts), self.field, &self.q, k, false, self.ext.as_deref(), NEVER)
     }
 }
 
@@ -612,6 +625,16 @@ impl CollectionStats {
             return Err(bad());
         }
         Ok(out)
+    }
+}
+
+/// Every one of `parts` belongs to `schema`: the same base fingerprint, and no more discovered
+/// paths than it has (an older part reads the fields and columns it lacks as NULL).
+fn check_schema<'a>(schema: &Schema, mut parts: impl Iterator<Item = &'a Index>) -> io::Result<()> {
+    let want = schema.id;
+    match parts.find(|p| p.meta.schema.base != want.base || p.meta.schema.paths > want.paths || p.fields.len() > schema.fields.len()) {
+        Some(p) => Err(bad_input(format!("a part built under schema {:?} with {} text fields is not of the index's current schema {want:?} with {}", p.meta.schema, p.fields.len(), schema.fields.len()))),
+        None => Ok(()),
     }
 }
 
@@ -713,29 +736,39 @@ const MAX_TERMS: usize = 1 << 13;
 /// matches what this returns as it matches `q`: a host re-checking many rows calls `Query::matches`
 /// on this, which looks terms up, where on `q` it would build the patterns again for every row.
 pub(crate) fn expand<'q>(segs: &[SegView], q: &'q Query) -> io::Result<Cow<'q, Query>> {
+    expand_in(segs, 0, q)
+}
+
+/// `expand` against the terms of text field `field`.
+pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::Result<Cow<'q, Query>> {
     /// The OR of `qs`, its patterns replaced by the terms they match; `left` is how many more terms
     /// the query's patterns may stand for.
-    fn or(segs: &[SegView], qs: &[Query], left: &mut usize) -> io::Result<Query> {
+    fn or(segs: &[SegView], field: u16, qs: &[Query], left: &mut usize) -> io::Result<Query> {
         let (mut kids, mut found) = (Vec::new(), BTreeSet::new());
         for q in qs {
             let Some(mut pattern) = q.pattern()? else {
-                kids.push(walk(segs, q, left)?);
+                kids.push(walk(segs, field, q, left)?);
                 continue;
             };
-            for (idx, _) in segs {
-                // the lexicon is sorted, so the terms starting with the pattern's prefix are a run of it
-                let mut terms = idx.terms_from(pattern.prefix());
-                while terms.next().is_some() && terms.term().starts_with(pattern.prefix()) {
-                    if pattern.matches(terms.term()) {
+            for (idx, _) in segs.iter().filter(|(idx, _)| (field as usize) < idx.fields.len()) {
+                // the lexicon is sorted, so the field's terms starting with the pattern's prefix
+                // are a run of it
+                let skip = if idx.multi() { 2 } else { 0 };
+                let mut from = if idx.multi() { field.to_be_bytes().to_vec() } else { Vec::new() };
+                from.extend_from_slice(pattern.prefix());
+                let mut terms = idx.terms_from(&from);
+                while terms.next().is_some() && terms.term().starts_with(&from) {
+                    let term = &terms.term()[skip..];
+                    if pattern.matches(term) {
                         // a term is UTF-8 unless the file is corrupt
-                        if let Ok(term) = std::str::from_utf8(terms.term()) {
+                        if let Ok(term) = std::str::from_utf8(term) {
                             found.insert(term.to_string());
                         }
                         if found.len() > *left {
                             return Err(bad_input(format!("{q:?} takes the query's patterns past {MAX_TERMS} terms")));
                         }
                     } else if let Some(n) = pattern.dead() {
-                        terms.skip_groups(n);
+                        terms.skip_groups(n + skip);
                     }
                 }
             }
@@ -744,13 +777,13 @@ pub(crate) fn expand<'q>(segs: &[SegView], q: &'q Query) -> io::Result<Cow<'q, Q
         kids.extend(found.into_iter().map(Query::Term));
         Ok(Query::Or(kids))
     }
-    fn walk(segs: &[SegView], q: &Query, left: &mut usize) -> io::Result<Query> {
+    fn walk(segs: &[SegView], field: u16, q: &Query, left: &mut usize) -> io::Result<Query> {
         Ok(match q {
             Query::Term(_) | Query::Phrase(_) => q.clone(),
-            Query::And(qs) => Query::And(qs.iter().map(|q| walk(segs, q, left)).collect::<io::Result<_>>()?),
-            Query::Or(qs) => or(segs, qs, left)?,
-            Query::Not(q) => Query::Not(Box::new(walk(segs, q, left)?)),
-            pattern => or(segs, std::slice::from_ref(pattern), left)?,
+            Query::And(qs) => Query::And(qs.iter().map(|q| walk(segs, field, q, left)).collect::<io::Result<_>>()?),
+            Query::Or(qs) => or(segs, field, qs, left)?,
+            Query::Not(q) => Query::Not(Box::new(walk(segs, field, q, left)?)),
+            pattern => or(segs, field, std::slice::from_ref(pattern), left)?,
         })
     }
     fn patterns(q: &Query) -> usize {
@@ -768,19 +801,19 @@ pub(crate) fn expand<'q>(segs: &[SegView], q: &'q Query) -> io::Result<Cow<'q, Q
     match patterns(q) {
         0 => Ok(Cow::Borrowed(q)),
         n if n > MAX_PATTERNS => Err(bad_input(format!("a query may hold {MAX_PATTERNS} patterns, not {n}"))),
-        _ => Ok(Cow::Owned(walk(segs, q, &mut left)?)),
+        _ => Ok(Cow::Owned(walk(segs, field, q, &mut left)?)),
     }
 }
 
-fn search(segs: &[SegView], q: &Query, k: usize, prune: bool, ext: Option<&CollectionStats>, stop: &dyn Fn() -> bool) -> io::Result<Vec<(u64, f32)>> {
-    let Some((plan, st, sps)) = prepare(segs, q, ext)? else { return Ok(vec![]) };
+fn search(segs: &[SegView], field: u16, q: &Query, k: usize, prune: bool, ext: Option<&CollectionStats>, stop: &dyn Fn() -> bool) -> io::Result<Vec<(u64, f32)>> {
+    let Some((plan, st, sps)) = prepare(segs, field, q, ext)? else { return Ok(vec![]) };
     if k == 0 {
         return Ok(vec![]);
     }
     let mut top = TopK { k, heap: BinaryHeap::with_capacity(k.saturating_add(1).min(1 << 16)) };
     for (&(idx, del), sp) in segs.iter().zip(&sps).filter(|(_, sp)| sp.live) {
         // the k-th score carries over, so later segments prune more
-        scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, stop }, &plan.shape, &mut Sink::Top { top: &mut top, prune });
+        scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, field, stop }, &plan.shape, &mut Sink::Top { top: &mut top, prune });
     }
     Ok(top.into_sorted())
 }
@@ -938,17 +971,19 @@ struct SegPlan<'a> {
 
 /// Checks the query and the segments, without reading their lexicons; the query's plan, or None
 /// when there are no segments.
-fn validate<'q>(segs: &[SegView], q: &'q Query) -> io::Result<Option<Plan<'q>>> {
+fn validate<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::Result<Option<Plan<'q>>> {
     q.check()?;
-    let Some(&(first, _)) = segs.first() else { return Ok(None) };
-    if segs.iter().any(|(s, _)| s.params() != first.params()) {
-        return Err(bad_input("segments built with different k1/b can't be searched together"));
-    }
     if segs.iter().any(|(s, del)| !del.is_empty() && del.len() != s.rows().div_ceil(64)) {
         return Err(bad_input("an excluded-rows bitset needs one bit per row: rows.div_ceil(64) words, or none"));
     }
+    // the parts that have the field (in the others it is NULL)
+    let mut fs = segs.iter().filter_map(|(s, _)| s.fields.get(field as usize));
+    let Some(first) = fs.next() else { return Ok(None) };
+    if fs.clone().any(|f| f.stats.params != first.stats.params) {
+        return Err(bad_input(format!("segments whose field {field} was built with different k1/b can't be searched together")));
+    }
     let plan = Plan::new(q);
-    if plan.positional && segs.iter().any(|(s, _)| !s.has_positions()) {
+    if plan.positional && std::iter::once(first).chain(fs).any(|f| !f.has_positions()) {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "phrase queries need segments that store positions"));
     }
     Ok(Some(plan))
@@ -956,10 +991,11 @@ fn validate<'q>(segs: &[SegView], q: &'q Query) -> io::Result<Option<Plan<'q>>> 
 
 /// Checks the query and segments and resolves the query in each segment, with the statistics over
 /// all of them. None when nothing can match.
-fn prepare<'q, 'a>(segs: &'a [SegView<'a>], q: &'q Query, ext: Option<&CollectionStats>) -> io::Result<Option<(Plan<'q>, Stats, Vec<SegPlan<'a>>)>> {
-    let Some(plan) = validate(segs, q)? else { return Ok(None) };
-    let first = segs[0].0;
-    let metas: Vec<Vec<Option<seg::Meta>>> = segs.iter().map(|(s, _)| plan.terms.iter().map(|t| s.lookup(t.as_bytes())).collect()).collect();
+fn prepare<'q, 'a>(segs: &'a [SegView<'a>], field: u16, q: &'q Query, ext: Option<&CollectionStats>) -> io::Result<Option<(Plan<'q>, Stats, Vec<SegPlan<'a>>)>> {
+    let Some(plan) = validate(segs, field, q)? else { return Ok(None) };
+    let fs = || segs.iter().filter_map(|(s, _)| s.fields.get(field as usize));
+    let params = fs().next().expect("validate found the field").stats.params;
+    let metas: Vec<Vec<Option<seg::Meta>>> = segs.iter().map(|(s, _)| plan.terms.iter().map(|t| s.lookup_in(field, t.as_bytes())).collect()).collect();
     let df: Vec<usize> = (0..plan.n_pos).map(|j| metas.iter().map(|m| m[j].map_or(0, |m| m.df as usize)).sum()).collect();
     let all_needed = matches!(plan.shape, Shape::All(_));
     if df.iter().all(|&d| d == 0) || (all_needed && df.contains(&0)) {
@@ -968,15 +1004,13 @@ fn prepare<'q, 'a>(segs: &'a [SegView<'a>], q: &'q Query, ext: Option<&Collectio
     // ponytail: left-out rows count toward n, df and avgdl until a merge drops them, as in Lucene;
     // exact live statistics would need each left-out row's terms.
     let (all, df) = match ext {
-        None => {
-            let rows = segs.iter().map(|(s, _)| s.rows()).sum();
-            (Stats::new(rows, segs.iter().map(|(s, _)| s.fields[0].stats.total_len).sum(), first.params()), df)
-        }
+        // the field's non-NULL rows, excluded ones included
+        None => (Stats::new(fs().map(|f| f.stats.n as usize).sum(), fs().map(|f| f.stats.total_len).sum(), params), df),
         Some(ext) => {
-            let ext = ext.fields.get(&0).ok_or_else(|| bad_input("the collection statistics lack field 0"))?;
+            let ext = ext.fields.get(&field).ok_or_else(|| bad_input(format!("the collection statistics lack field {field}")))?;
             let df = (0..plan.n_pos).map(|j| ext.df.get(plan.terms[j]).map(|&d| d as usize)).collect::<Option<Vec<usize>>>();
             let df = df.ok_or_else(|| bad_input("the collection statistics lack a term of the query"))?;
-            (Stats::new(ext.rows as usize, ext.total_len, first.params()), df)
+            (Stats::new(ext.rows as usize, ext.total_len, params), df)
         }
     };
     let sps = segs
@@ -998,14 +1032,14 @@ fn prepare<'q, 'a>(segs: &'a [SegView<'a>], q: &'q Query, ext: Option<&Collectio
 /// or none do.
 #[cfg(test)]
 pub(crate) fn merge(segs: &[SegView]) -> io::Result<Index> {
-    Ok(merged(segs, None, 1, NEVER)?.finish())
+    Ok(merged(segs, None, None, 1, NEVER)?.finish())
 }
 
 /// `merge` written straight to a file at `path`, on `threads` threads (0: one per core), holding a
 /// few batches of terms per thread in memory rather than the whole result. `scratch` is a directory
 /// for its temporary files. The file is the same whatever the number of threads.
 pub(crate) fn merge_to(segs: &[SegView], scratch: &Path, path: &Path, threads: usize) -> io::Result<()> {
-    merged(segs, Some((scratch, path)), threads, NEVER)?.finish_file()
+    merged(segs, None, Some((scratch, path)), threads, NEVER)?.finish_file()
 }
 
 /// The segment byte formats this build reads (`SegmentInfo::format_version`).
@@ -1086,6 +1120,7 @@ pub struct Merge {
     memory: Option<usize>,
     scratch: Option<std::path::PathBuf>,
     stop: Option<Box<dyn Fn() -> bool + Send>>,
+    schema: Option<Arc<Schema>>, // the index's current one (`in_schema`)
 }
 
 impl Merge {
@@ -1104,7 +1139,7 @@ impl Merge {
                 return Err(bad_input("segments with and without positions can't be merged: phrases would stop working"));
             }
         }
-        Ok(Merge { parts, threads: 1, memory: None, scratch: None, stop: None })
+        Ok(Merge { parts, threads: 1, memory: None, scratch: None, stop: None, schema: None })
     }
 
     /// The fewest heap bytes the merge needs: about 80 per input row, the output's lexicon, and
@@ -1115,10 +1150,10 @@ impl Merge {
     /// `new` under the index's current schema, as `Search::in_schema`; the merged segment
     /// records the schema's identity and order field.
     pub fn in_schema(schema: Arc<Schema>, parts: Vec<Part>) -> io::Result<Merge> {
-        match (&schema.fields[..], &schema.columns[..]) {
-            ([] | [_], []) => Merge::new(parts),
-            _ => Err(unbuilt("schemas of several fields or covered columns", 8)),
-        }
+        check_schema(&schema, parts.iter().map(|p| p.segment.index()))?;
+        let mut m = Merge::new(parts)?;
+        m.schema = Some(schema);
+        Ok(m)
     }
 
     pub fn memory_needed(&self) -> usize {
@@ -1168,7 +1203,7 @@ impl Merge {
         }
         let stop = self.stop.unwrap_or_else(|| Box::new(|| false));
         let Some(dir) = &self.scratch else {
-            let idx = merged(&views, None, self.threads, &*stop)?.finish();
+            let idx = merged(&views, self.schema.as_deref(), None, self.threads, &*stop)?.finish();
             idx.write_to(out)?;
             return Ok(Segment(Arc::new(idx)).info());
         };
@@ -1176,7 +1211,7 @@ impl Merge {
         // which needs a seek), then copied to `out` front to back; the directory goes with it.
         let tmp = seg::TempDir::new_in(dir, "merge")?;
         let path = tmp.0.join("merged.seg");
-        merged(&views, Some((&tmp.0, &path)), self.threads, &*stop)?.finish_file()?;
+        merged(&views, self.schema.as_deref(), Some((&tmp.0, &path)), self.threads, &*stop)?.finish_file()?;
         let info = Segment::open(&path)?.info();
         io::copy(&mut File::open(&path)?, out)?;
         Ok(info)
@@ -1230,7 +1265,7 @@ fn merge_needs(segs: &[SegView], threads: usize) -> usize {
 /// Terms of about this many bytes of input are merged as one batch.
 const MERGE_BATCH: u64 = 16 << 20;
 
-fn merged(segs: &[SegView], file: Option<(&Path, &Path)>, threads: usize, stop: &dyn Fn() -> bool) -> io::Result<seg::Assembler> {
+fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path)>, threads: usize, stop: &dyn Fn() -> bool) -> io::Result<seg::Assembler> {
     let Some(&(first, _)) = segs.first() else {
         let cfg = seg::FieldCfg { params: Params::default(), positions: true, gaps: PositionGaps::Collapse, analyzer: String::new(), search_analyzer: String::new() };
         let input = seg::FieldInput { cfg, dl: Vec::new(), nulls: None, ext: Vec::new() };
@@ -1240,32 +1275,44 @@ fn merged(segs: &[SegView], file: Option<(&Path, &Path)>, threads: usize, stop: 
             None => Ok(asm),
         };
     };
-    let nf = first.fields.len();
-    if segs.iter().any(|s| s.0.fields.len() != nf) {
-        // ponytail: parts of one schema with different discovered fields merge once foundation task 8
-        // gives merges the current schema
-        return Err(bad_input("segments with different text fields can't be merged yet"));
+    // The output's fields: the schema's (a part built before some of them reads NULL there), or
+    // the parts' own, which must then be the same.
+    let nf = schema.map_or(first.fields.len(), |s| s.fields.len());
+    if schema.is_none() && segs.iter().any(|s| s.0.fields.len() != nf) {
+        return Err(bad_input("segments with different text fields merge only under the index's current schema: Merge::in_schema"));
     }
+    let mut cfgs = Vec::with_capacity(nf);
     for f in 0..nf {
-        let cfg = &first.fields[f].cfg;
-        if segs.iter().any(|s| s.0.fields[f].cfg.params != cfg.params) {
+        let mut have = segs.iter().filter_map(|s| s.0.fields.get(f));
+        let cfg = match have.next() {
+            Some(fd) => fd.cfg.clone(),
+            None => seg::FieldCfg::of(&schema.expect("fields past the parts' come from a schema").fields[f]),
+        };
+        if have.clone().any(|fd| fd.cfg.params != cfg.params) {
             return Err(bad_input("segments built with different k1/b can't be merged"));
         }
-        if segs.iter().any(|s| s.0.fields[f].has_positions() != cfg.positions) {
+        if have.any(|fd| fd.has_positions() != cfg.positions) {
             return Err(bad_input("segments with and without positions can't be merged: phrases would stop working"));
         }
+        cfgs.push(cfg);
     }
+    // A one-field part's lexicon keys have no field; in a merge into several fields they get field 0's.
+    let pre: Vec<&[u8]> = segs.iter().map(|s| if nf > 1 && !s.0.multi() { &[0u8, 0][..] } else { &[][..] }).collect();
+    let key_cmp = |a: (&[u8], &[u8]), b: &[u8]| a.0.iter().chain(a.1).cmp(b.iter());
     if segs.iter().any(|(s, del)| !del.is_empty() && del.len() != s.rows().div_ceil(64)) {
         return Err(bad_input("an excluded-rows bitset needs one bit per row: rows.div_ceil(64) words, or none"));
     }
     let order = first.order();
-    let meta = first.meta.clone();
+    let meta = match schema {
+        Some(s) => seg::SegMeta { schema: s.id, order_field: s.order_field.or(first.meta.order_field) },
+        None => first.meta.clone(),
+    };
     let by = meta.order_field.unwrap_or(0) as usize;
     // Every live row as (length in the order field, segment, row), in its new order.
     let live = |del: &[u64], row: usize| del.get(row >> SHIFT).is_none_or(|w| w >> (row & 63) & 1 == 0);
     let mut rows: Vec<(u32, u32, u32)> = Vec::new();
     for (s, &(idx, del)) in segs.iter().enumerate() {
-        rows.extend((0..idx.rows()).filter(|&r| live(del, r)).map(|r| (idx.fields[by].dl(r), s as u32, r as u32)));
+        rows.extend((0..idx.rows()).filter(|&r| live(del, r)).map(|r| (idx.fields.get(by).map_or(0, |f| f.dl(r)), s as u32, r as u32)));
     }
     if rows.len() >= u32::MAX as usize {
         return Err(bad_input("a segment holds at most 2^32 - 1 rows"));
@@ -1277,12 +1324,16 @@ fn merged(segs: &[SegView], file: Option<(&Path, &Path)>, threads: usize, stop: 
     let mut new_of: Vec<Vec<u32>> = segs.iter().map(|s| vec![GONE; s.0.rows()]).collect();
     rows.iter().enumerate().for_each(|(new, &(_, s, r))| new_of[s as usize][r as usize] = new as u32);
     let ids = rows.iter().map(|&(_, s, r)| segs[s as usize].0.id(r as usize)).collect();
-    let inputs = (0..nf)
-        .map(|f| {
-            let at = |&(_, s, _): &(u32, u32, u32)| &segs[s as usize].0.fields[f];
-            let nulls = segs.iter().any(|s| s.0.fields[f].has_nulls()).then(|| rows.iter().map(|x| at(x).is_null(x.2 as usize)).collect());
-            let ext = rows.iter().enumerate().filter_map(|(new, x)| at(x).extent(x.2 as usize).map(|e| (new as u32, e))).collect();
-            seg::FieldInput { cfg: first.fields[f].cfg.clone(), dl: rows.iter().map(|x| at(x).dl(x.2 as usize)).collect(), nulls, ext }
+    let out_pos: Vec<bool> = cfgs.iter().map(|c| c.positions).collect();
+    let inputs = cfgs
+        .into_iter()
+        .enumerate()
+        .map(|(f, cfg)| {
+            let at = |&(_, s, _): &(u32, u32, u32)| segs[s as usize].0.fields.get(f);
+            let null = |x: &(u32, u32, u32)| at(x).is_none_or(|fd| fd.is_null(x.2 as usize));
+            let nulls = segs.iter().any(|s| s.0.fields.get(f).is_none_or(|fd| fd.has_nulls())).then(|| rows.iter().map(null).collect());
+            let ext = rows.iter().enumerate().filter_map(|(new, x)| at(x)?.extent(x.2 as usize).map(|e| (new as u32, e))).collect();
+            seg::FieldInput { cfg, dl: rows.iter().map(|x| at(x).map_or(0, |fd| fd.dl(x.2 as usize))).collect(), nulls, ext }
         })
         .collect();
     let mut asm = seg::Assembler::new(order, meta, inputs, ids);
@@ -1295,25 +1346,41 @@ fn merged(segs: &[SegView], file: Option<(&Path, &Path)>, threads: usize, stop: 
     let threads = if threads == 0 { std::thread::available_parallelism().map_or(1, |n| n.get()) } else { threads };
     let input: u64 = segs.iter().map(|s| s.0.size_bytes() as u64).sum();
     let batches = (8 * threads as u64).max(input / MERGE_BATCH) as usize;
-    let cuts = segs.iter().map(|s| s.0).max_by_key(|s| s.terms_count()).map_or_else(Vec::new, |s| s.cuts(batches));
+    // cut points, as output keys
+    let cuts: Vec<Vec<u8>> = match (0..segs.len()).max_by_key(|&s| segs[s].0.terms_count()) {
+        Some(s) => segs[s].0.cuts(batches).into_iter().map(|c| [pre[s], &c[..]].concat()).collect(),
+        None => Vec::new(),
+    };
     let enc = asm.encoder();
     let encode = |batch: usize, out: &mut seg::Encoded| {
         let (from, to) = (batch.checked_sub(1).map(|i| &cuts[i][..]), cuts.get(batch).map(|c| &c[..]));
         // Every term of every segment in the batch, in order: the segments' sorted lexicons, merged.
-        let mut iters: Vec<seg::TermIter> = segs.iter().map(|s| from.map_or_else(|| s.0.terms(), |f| s.0.terms_from(f))).collect();
+        // A part whose keys get a prefix starts after it, and has nothing past field 0.
+        let mut iters: Vec<seg::TermIter> = segs
+            .iter()
+            .zip(&pre)
+            .map(|(s, p)| match from {
+                None => s.0.terms(),
+                Some(f) if f.starts_with(p) => s.0.terms_from(&f[p.len()..]),
+                Some(f) if f < *p => s.0.terms(),
+                Some(_) => s.0.terms_from(&[0xff; 4]).past_end(),
+            })
+            .collect();
         let mut heads: Vec<Option<seg::Meta>> = iters.iter_mut().map(|it| it.next()).collect();
         // One term's live postings as (new row, tf, where its positions start in `at`).
         let (mut name, mut pairs, mut at, mut buf) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut term_rows, mut tfs, mut sorted) = (Vec::new(), Vec::new(), Vec::new());
         loop {
-            let smallest = (0..segs.len()).filter(|&s| heads[s].is_some()).min_by(|&a, &b| iters[a].term().cmp(iters[b].term()));
-            let Some(first) = smallest.filter(|&s| to.is_none_or(|to| iters[s].term() < to)) else { break };
+            let key = |s: usize| (pre[s], iters[s].term());
+            let smallest = (0..segs.len()).filter(|&s| heads[s].is_some()).min_by(|&a, &b| key(a).0.iter().chain(key(a).1).cmp(key(b).0.iter().chain(key(b).1)));
+            let Some(first) = smallest.filter(|&s| to.is_none_or(|to| key_cmp(key(s), to).is_lt())) else { break };
             name.clear();
+            name.extend_from_slice(pre[first]);
             name.extend_from_slice(iters[first].term());
             pairs.clear();
             at.clear();
             for s in 0..segs.len() {
-                let Some(meta) = heads[s].filter(|_| iters[s].term() == &name[..]) else { continue };
+                let Some(meta) = heads[s].filter(|_| key_cmp((pre[s], iters[s].term()), &name).is_eq()) else { continue };
                 let (p, mut cursor) = (segs[s].0.postings(&meta), seg::PosCursor::default());
                 let positions = segs[s].0.fields[meta.field as usize].has_positions();
                 p.for_each(segs[s].0.blocks(), |row, tf, i| {
@@ -1336,7 +1403,7 @@ fn merged(segs: &[SegView], file: Option<(&Path, &Path)>, threads: usize, stop: 
             term_rows.clear();
             tfs.clear();
             sorted.clear();
-            let positions = segs[0].0.fields[seg::key_field(&name, nf > 1) as usize].has_positions();
+            let positions = out_pos[seg::key_field(&name, nf > 1) as usize];
             for &(row, tf, start) in &pairs {
                 term_rows.push(row);
                 tfs.push(tf);

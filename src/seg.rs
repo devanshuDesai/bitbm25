@@ -1172,7 +1172,7 @@ impl Segment {
             bytes: i.file_bytes(),
             tuning: tuning_text(i.order()),
             schema: i.meta.schema,
-            fields: 1,
+            fields: i.fields.len() as u16,
             columns: 0,
             order_field: i.meta.order_field,
             impure: Vec::new(),
@@ -1466,7 +1466,7 @@ impl Index {
     }
 
     /// Row `row`'s exact length in field 0.
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn dl(&self, row: usize) -> u32 {
         self.fields[0].dl(row)
     }
@@ -1518,6 +1518,7 @@ impl Index {
     }
 
     /// Where field 0's `term`'s postings are, if the segment has it.
+    #[cfg(any(test, feature = "lab"))]
     pub(crate) fn lookup(&self, term: &[u8]) -> Option<Meta> {
         self.lookup_in(0, term)
     }
@@ -1950,6 +1951,12 @@ impl TermIter<'_> {
 
     pub(crate) fn term(&self) -> &[u8] {
         &self.term
+    }
+
+    /// This walk with no terms left.
+    pub(crate) fn past_end(mut self) -> Self {
+        self.left = 0;
+        self
     }
 
     /// For a caller with no use for terms that start with the current term's first `n` bytes: skips

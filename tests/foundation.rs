@@ -54,8 +54,6 @@ mod stubs {
         unsupported(s().order(vec![SortKey::Column { col: 0, desc: false, nulls_first: false }]).map(drop));
         unsupported(s().aggregate(&[Agg::Count(None)], &[], &mut AllVisible).map(drop));
         unsupported(s().bounded(10, Arc::new(Never)).next().unwrap().map(drop));
-        let two = || Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::default()), FieldSpec::new(Analyzer::default())], vec![]);
-        unsupported(Search::in_schema(Arc::new(two()), parts.clone(), bitbm25::Query::Term("t0".into())).map(drop));
         assert!(s().order(vec![SortKey::Score]).is_ok());
         let mut c = s().cursor();
         assert!(c.next().is_some());
@@ -186,5 +184,136 @@ mod oracle_ref {
         // IS NULL is never UNKNOWN
         let isnull = Pred::Filter(Filter::IsNull(0));
         near(&oracle::search(&rows, &s, &isnull, &[]), &[(3, 0.0)]);
+    }
+}
+
+/// A segment of `rows` under `s` (every row given, exclusions apart), and its part with the
+/// rows marked excluded left out.
+fn build_rows(s: &Schema, rows: &[bitbm25::oracle::Row]) -> Part {
+    let mut o = BuildOptions::default();
+    o.schema = Some(s.clone());
+    let mut b = Builder::new(o).unwrap();
+    for r in rows {
+        let els: Vec<Vec<&str>> = r.texts.iter().take(s.fields.len()).map(|t| t.as_ref().map_or_else(Vec::new, |t| t.iter().map(String::as_str).collect())).collect();
+        let texts: Vec<Option<bitbm25::TextValue>> = r.texts.iter().take(s.fields.len()).zip(&els).map(|(t, e)| t.as_ref().map(|_| bitbm25::TextValue::Many(e))).collect();
+        b.add_row(r.id, &texts, &[]).unwrap();
+    }
+    let seg = b.finish().unwrap();
+    let ex = seg.exclude(None, |id| rows.iter().any(|r| r.id == id && r.excluded)).unwrap();
+    Part::new(seg, Some(ex))
+}
+
+mod fields {
+    use super::*;
+    use bitbm25::{oracle::Row, Merge, Query};
+
+    fn schema(n: usize) -> Schema {
+        let mut f = FieldSpec::new(Analyzer::whitespace());
+        f.positions = true;
+        Schema::new(SchemaId { base: 9, paths: 0 }, vec![f; n], vec![])
+    }
+
+    fn leaf(field: u16, q: Query) -> Pred {
+        Pred::Leaf { field, query: q, weight: Weighting::Bm25 }
+    }
+
+    fn bits(h: &[(u64, f32)]) -> Vec<(u64, u32)> {
+        h.iter().map(|&(i, s)| (i, s.to_bits())).collect()
+    }
+
+    /// For random queries on each field: the oracle's ranking and count, and pruned = exhaustive.
+    fn check(parts: &[Part], s: &Schema, rows: &[Row], new: &dyn Fn(Pred) -> std::io::Result<Search>) {
+        let mut matched = 0;
+        for field in 0..s.fields.len() as u16 {
+            for seed in 0..100 {
+                let p = leaf(field, oracle::random_query(seed, 2));
+                let Ok(search) = new(p.clone()) else { continue };
+                let want = oracle::search(rows, s, &p, &[]);
+                matched += !want.is_empty() as usize;
+                let got = search.top_k(10).unwrap();
+                oracle::check_ranking(&got, &want, 10).unwrap_or_else(|e| panic!("field {field} seed {seed}: {e}"));
+                assert_eq!(bits(&got), bits(&oracle::top_k_exhaustive(&search, 10).unwrap()), "field {field} seed {seed}");
+                assert_eq!(search.count(&mut AllVisible).unwrap(), want.len() as u64, "field {field} seed {seed}");
+            }
+        }
+        assert!(matched > 50, "only {matched} queries matched");
+        let _ = parts;
+    }
+
+    #[test]
+    fn leaf_per_field() {
+        let s = schema(2);
+        let rows = oracle::random_rows(5, &s, 3_000);
+        let parts: Vec<Part> = rows.chunks(1_000).map(|c| build_rows(&s, c)).collect();
+        check(&parts, &s, &rows, &|p| Search::new(parts.clone(), p));
+    }
+
+    #[test]
+    fn per_field_params() {
+        let mut s = schema(2);
+        s.fields[0].params = bitbm25::Params { k1: 2.0, b: 0.3 };
+        let rows = oracle::random_rows(6, &s, 2_000);
+        let parts = vec![build_rows(&s, &rows)];
+        check(&parts, &s, &rows, &|p| Search::new(parts.clone(), p));
+    }
+
+    #[test]
+    fn prefix_compatible_parts() {
+        // the index's schema gained a field after the first part was built
+        let mut old = schema(1);
+        old.id = SchemaId { base: 9, paths: 0 };
+        let mut new = schema(2);
+        new.id = SchemaId { base: 9, paths: 1 };
+        let mut rows = oracle::random_rows(7, &new, 2_000);
+        rows[..800].iter_mut().for_each(|r| r.texts[1] = None); // built before field 1 existed
+        let parts = vec![build_rows(&old, &rows[..800]), build_rows(&new, &rows[800..])];
+        let sc = Arc::new(new.clone());
+        check(&parts, &new, &rows, &|p| Search::in_schema(sc.clone(), parts.clone(), p));
+        // a merge of the parts, under the schema, answers the same
+        let merged = Merge::in_schema(sc.clone(), parts.clone()).unwrap();
+        let mut bytes = Vec::new();
+        merged.write_to(&mut bytes).unwrap();
+        let seg = Segment::from_bytes(Arc::new(Aligned(bytes.chunks(8).map(|c| { let mut w = [0u8; 8]; w[..c.len()].copy_from_slice(c); u64::from_le_bytes(w) }).collect(), bytes.len()))).unwrap();
+        assert_eq!(seg.info().fields, 2);
+        assert_eq!(seg.info().schema, new.id);
+        let live: Vec<Row> = rows.iter().filter(|r| !r.excluded).cloned().collect();
+        check(&[], &new, &live, &|p| Search::in_schema(sc.clone(), vec![Part::new(seg.clone(), None)], p));
+        // parts the schema doesn't know are refused, and `new` wants one identity
+        let mut newer = schema(2);
+        newer.id = SchemaId { base: 9, paths: 2 };
+        let ahead = build_rows(&newer, &rows[..10]);
+        let q = || leaf(0, Query::Term("t1".into()));
+        assert_eq!(Search::in_schema(sc.clone(), vec![ahead.clone()], q()).err().map(|e| e.kind()), Some(std::io::ErrorKind::InvalidInput));
+        let mut other = schema(2);
+        other.id = SchemaId { base: 10, paths: 0 };
+        let foreign = build_rows(&other, &rows[..10]);
+        assert!(Search::in_schema(sc.clone(), vec![foreign.clone()], q()).is_err());
+        assert!(Merge::in_schema(sc.clone(), vec![ahead]).is_err());
+        assert!(Search::new(parts.clone(), q()).is_err(), "two identities without a schema");
+    }
+
+    #[test]
+    fn bound_scale_per_field() {
+        let s = schema(2);
+        let rows = oracle::random_rows(8, &s, 3_000);
+        let parts = vec![build_rows(&s, &rows)];
+        for field in 0..2u16 {
+            for seed in 0..40 {
+                let p = leaf(field, oracle::random_query(seed, 2));
+                let Ok(search) = Search::new(parts.clone(), p) else { continue };
+                let mut st = search.stats().unwrap();
+                st.fields.get_mut(&field).unwrap().total_len *= 10; // the field's average length, tenfold
+                let s2 = search.clone().with_stats(st);
+                assert_eq!(bits(&s2.top_k(10).unwrap()), bits(&oracle::top_k_exhaustive(&s2, 10).unwrap()), "field {field} seed {seed}");
+            }
+        }
+    }
+
+    struct Aligned(Vec<u64>, usize);
+    impl AsRef<[u8]> for Aligned {
+        fn as_ref(&self) -> &[u8] {
+            // SAFETY: the words hold at least .1 bytes
+            unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast::<u8>(), self.1) }
+        }
     }
 }

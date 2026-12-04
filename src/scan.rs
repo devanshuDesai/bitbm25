@@ -21,7 +21,7 @@
 //! score are kept, so results equal exhaustive scoring exactly. Scores and sums of bounds are added
 //! up in f64, so their rounding stays far inside those margins however many terms a query has.
 
-use crate::seg::{Index, PosCursor, Postings, EDGES, SHIFT, UNKNOWN};
+use crate::seg::{FieldData, Index, PosCursor, Postings, EDGES, SHIFT, UNKNOWN};
 use crate::{Node, Shape, Stats, TopK};
 
 const WINDOW: u32 = 4096; // blocks per window: 8 KB of accumulators
@@ -60,6 +60,7 @@ pub(crate) struct Seg<'a> {
     pub(crate) st: &'a Stats,  // statistics over every segment
     pub(crate) terms: &'a [Option<QTerm<'a>>],
     pub(crate) n_pos: usize,
+    pub(crate) field: u16, // the text field the terms are of
     /// Asked before each window of blocks: true ends the scan early (an interrupt, or a host that
     /// has seen enough). The caller tells the two apart.
     pub(crate) stop: &'a dyn Fn() -> bool,
@@ -244,6 +245,8 @@ type Listed = (u32, u64, usize, u32);
 
 struct Scan<'a, 's> {
     seg: &'a Seg<'a>,
+    fd: &'a FieldData, // the field the terms are of
+    blen: &'a [u8],    // its block length classes
     shape: &'s Shape,
     norm: [f32; 256],                 // by length class: k1 (1 - b + b len / avgdl) at the class's lower edge
     unit: f32,                        // score per bound-byte unit (before idf), nudged up, scaled by how much the average length grew
@@ -266,12 +269,13 @@ impl<'a, 's> Scan<'a, 's> {
         let norm = std::array::from_fn(|c| st.c0 + st.c1 * EDGES[c] as f32);
         // Bound bytes were computed under the segment's own average length. A larger one now raises
         // every tf_part by at most the ratio, so the bytes are scaled by it.
-        let unit = (st.params.k1 + 1.0) / 255.0 * (st.avgdl / seg.idx.fields[0].stats.avgdl).max(1.0) * (1.0 + 1e-6);
+        let unit = (st.params.k1 + 1.0) / 255.0 * (st.avgdl / seg.idx.fields[seg.field as usize].stats.avgdl).max(1.0) * (1.0 + 1e-6);
         // No term scores more than k1 + 1 times its idf, however far the scaling took its bytes.
         let cap = ((st.params.k1 + 1.0) * (1.0 + 1e-6) / unit).ceil().min(255.0) as u8;
         let n = seg.terms.len();
         let lists = (0..n).map(|_| None).collect();
-        Scan { seg, shape, norm, unit: unit as f32, cap, cur: vec![None; n], masks: vec![0; n], later: Vec::with_capacity(n), lists, read: vec![0; n], tf: vec![0; n], positions: Adjacency { pos: vec![Default::default(); n], ..Default::default() }.into() }
+        let fd = &seg.idx.fields[seg.field as usize];
+        Scan { seg, fd, blen: &fd.blen, shape, norm, unit: unit as f32, cap, cur: vec![None; n], masks: vec![0; n], later: Vec::with_capacity(n), lists, read: vec![0; n], tf: vec![0; n], positions: Adjacency { pos: vec![Default::default(); n], ..Default::default() }.into() }
     }
 
     /// What term `t` can score where its bound byte (or stretch byte) is `byte`.
@@ -381,7 +385,7 @@ impl<'a, 's> Scan<'a, 's> {
     #[cfg_attr(not(feature = "prof"), inline)]
     fn score(&self, b: u32, r: u32) -> f32 {
         let (st, row) = (self.seg.st, (b << SHIFT | r) as usize);
-        let norm = st.c0 + st.c1 * self.seg.idx.dl(row) as f32;
+        let norm = st.c0 + st.c1 * self.fd.dl(row) as f32;
         let mut score = 0f64;
         for (j, t) in self.scoring() {
             if let Some((m, first)) = self.cur[j] {
@@ -415,7 +419,7 @@ impl<'a, 's> Scan<'a, 's> {
         }
         let (m, first) = self.cur[j].expect("only asked for terms in the block");
         let tf = if self.lists[j].is_some() { self.tf[j] } else { t.p.block_tf(b, m, first) } as f32;
-        t.idf * self.seg.st.k1p1 * tf / (tf + self.norm[self.seg.idx.fields[0].blen[b as usize] as usize])
+        t.idf * self.seg.st.k1p1 * tf / (tf + self.norm[self.blen[b as usize] as usize])
     }
 
     /// Ranked OR or tree.
@@ -427,7 +431,7 @@ impl<'a, 's> Scan<'a, 's> {
             work(i, clock.elapsed().as_nanos() as u64);
             clock = std::time::Instant::now();
         };
-        let (idx, st) = (self.seg.idx, self.seg.st);
+        let (idx, st, blen) = (self.seg.idx, self.seg.st, self.blen);
         let mut ts: Vec<(usize, &QTerm)> = self.scoring().collect();
         ts.sort_by(|a, b| b.1.idf.total_cmp(&a.1.idf)); // heaviest first: see `ranked_or_block`
         // Accumulators count units of a 255th of the largest bound any term can have here.
@@ -462,7 +466,7 @@ impl<'a, 's> Scan<'a, 's> {
                         let ones: [u16; 256] = std::array::from_fn(|c| (scale / (1.0 + norm[c])).ceil() as u16);
                         t.p.for_each_bounded(b0..b1, |b, m, first, tf| {
                             list.push((b, m, first, tf));
-                            let c = idx.fields[0].blen[b as usize] as usize;
+                            let c = blen[b as usize] as usize;
                             let units = if tf == 1 { ones[c] } else { (scale * tf as f32 / (tf as f32 + norm[c])).ceil() as u16 };
                             let a = &mut acc[(b - b0) as usize];
                             *a = a.saturating_add(units);
@@ -591,7 +595,7 @@ impl<'a, 's> Scan<'a, 's> {
     /// some value (found from the block's shortest row, with no division per row): rows with less
     /// are dropped with a compare.
     fn enough_tf(&self, b: u32, mut rows: u64, theta: f32) -> u64 {
-        let (st, norm) = (self.seg.st, self.norm[self.seg.idx.fields[0].blen[b as usize] as usize]);
+        let (st, norm) = (self.seg.st, self.norm[self.blen[b as usize] as usize]);
         let term = |j: usize| self.seg.terms[j].as_ref().expect("a scoring term of this segment");
         let total: f64 = self.later.iter().map(|&(j, _)| self.bound(j, term(j), b) as f64).sum();
         for &(j, _) in &self.later {
