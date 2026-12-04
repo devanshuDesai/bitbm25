@@ -725,4 +725,88 @@ mod tests {
         let n: i64 = Spi::get_one("SELECT count(*) FROM q CROSS JOIN LATERAL (SELECT 1 FROM lt WHERE lt.body ==> 'fruit' AND coalesce(lt.label = q.word, false) OFFSET 0) s").unwrap().unwrap();
         assert_eq!(n, 20);
     }
+
+    // ---- Task 13: the matcher scan ----
+
+    fn explain_text(sql: &str) -> String {
+        Spi::connect(|c| c.select(&format!("EXPLAIN (COSTS OFF) {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"))
+    }
+
+    /// m(id, title, body, note int): 3,000 rows, NULL titles and bodies among them.
+    fn fill_m(index: &str) {
+        Spi::run(&format!(
+            "CREATE TABLE m (id int, title text, body text, note int);
+             INSERT INTO m SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE 't' || (i % 5) END,
+                 CASE WHEN i % 11 = 0 THEN NULL ELSE 'w' || (i % 13) || CASE WHEN i % 4 = 0 THEN ' a' ELSE '' END END, i % 100
+             FROM generate_series(1, 3000) i;
+             CREATE INDEX m_idx ON m USING bitbm25 {index}"
+        ))
+        .unwrap();
+    }
+
+    #[pg_test]
+    fn matcher_scan_equals_oracle() {
+        fill_m("(body)");
+        let q = "SELECT ctid::text, bitbm25.score(ctid)::float8 FROM m WHERE body ==> 'a' OR note < 10";
+        assert!(explain_text(q).contains("Mode: matcher"), "{}", explain_text(q));
+        // the leaf's rows and scores: the oracle over the rows the index holds (its statistics)
+        let leaf_rows = oracle_tree("m_idx", "SELECT ctid, body FROM m WHERE body IS NOT NULL", &leaf("m_idx", 0, "a"), &[]);
+        let note: BTreeSet<String> = ctids("SELECT ctid::text FROM m WHERE note < 10");
+        let mut want: Vec<(String, f64)> = leaf_rows.clone();
+        want.extend(note.iter().filter(|c| !leaf_rows.iter().any(|r| &r.0 == *c)).map(|c| (c.clone(), 0.0)));
+        same(&got(q), &want, true);
+    }
+
+    #[pg_test]
+    fn matcher_scan_not_chosen_for_index_queries() {
+        fill_m("(body)");
+        // a big table on paper: 1M rows of short texts
+        Spi::run("UPDATE pg_class SET reltuples = 1000000, relpages = 10000 WHERE oid = 'm'::regclass").unwrap();
+        for q in ["SELECT id FROM m WHERE body ==> 'a'", "SELECT id FROM m WHERE body ==> 'a' AND note < 10"] {
+            let plan = explain_text(q);
+            assert!(plan.contains("Custom Scan (bitbm25)") && !plan.contains("Mode: matcher"), "{q}: {plan}");
+        }
+    }
+
+    /// A row updated in place (a HOT version, not a chain root) is returned by the matcher too.
+    #[pg_test]
+    fn matcher_returns_hot_versions() {
+        Spi::run(
+            "CREATE TABLE hm (id int, body text, note int) WITH (fillfactor = 50);
+             INSERT INTO hm SELECT i, 'w' || i, i FROM generate_series(1, 20) i;
+             CREATE INDEX ON hm USING bitbm25 (body);
+             UPDATE hm SET note = 0 WHERE id = 4",
+        )
+        .unwrap();
+        let hot: i64 = Spi::get_one("SELECT pg_stat_get_xact_tuples_hot_updated('hm'::regclass)").unwrap().unwrap();
+        assert!(hot > 0, "the update was HOT");
+        assert_eq!(ids_of("SELECT id FROM hm WHERE (body ==> 'zzz') IS NOT TRUE OR note < 10 ORDER BY id"), (1..=20).collect::<Vec<i32>>());
+        assert_eq!(ids_of("SELECT id FROM hm WHERE body ==> 'w1' OR note < 1 ORDER BY id"), [1, 4]);
+    }
+
+    #[pg_test]
+    fn matcher_scores_satisfied_leaves() {
+        fill_m("(title, body)");
+        let q = "SELECT ctid::text, bitbm25.score(ctid)::float8 FROM m WHERE title ==> 't1' OR body ==> 'a' OR note < 10";
+        assert!(explain_text(q).contains("Mode: matcher"));
+        let leaves = oracle_tree("m_idx", "SELECT ctid, title, body FROM m WHERE title IS NOT NULL OR body IS NOT NULL", &Pred::Or(vec![leaf("m_idx", 0, "t1"), leaf("m_idx", 1, "a")]), &[]);
+        let note: BTreeSet<String> = ctids("SELECT ctid::text FROM m WHERE note < 10");
+        let mut want = leaves.clone();
+        want.extend(note.iter().filter(|c| !leaves.iter().any(|r| &r.0 == *c)).map(|c| (c.clone(), 0.0)));
+        same(&got(q), &want, true);
+    }
+
+    #[pg_test]
+    fn null_query_matcher() {
+        fill_m("(body)");
+        Spi::run(
+            "SET plan_cache_mode = force_generic_plan;
+             PREPARE a(text) AS SELECT count(*) FROM (SELECT 1 FROM m WHERE NOT (body ==> $1) OR note = 1 OFFSET 0) s;
+             PREPARE b(text) AS SELECT count(*) FROM (SELECT 1 FROM m WHERE (body ==> $1) IS NOT FALSE OFFSET 0) s",
+        )
+        .unwrap();
+        assert!(explain_text("EXECUTE a(NULL)").contains("Mode: matcher"));
+        assert_eq!(Spi::get_one::<i64>("EXECUTE a(NULL)").unwrap(), Spi::get_one::<i64>("SELECT count(*) FROM m WHERE note = 1").unwrap());
+        assert_eq!(Spi::get_one::<i64>("EXECUTE b(NULL)").unwrap(), Some(3000), "every row");
+    }
 }

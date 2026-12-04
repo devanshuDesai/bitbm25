@@ -28,6 +28,9 @@ step s1_or	{ UPDATE e2 SET n = n + 100 WHERE body ==> 'apple' OR n > 5; }
 step s1_generic	{ DEALLOCATE ALL; SET plan_cache_mode = force_generic_plan; PREPARE u(text) AS UPDATE e2 SET n = -1 WHERE NOT (body ==> $1) OR n > 5; EXECUTE u(NULL); }
 step s1_implied	{ UPDATE e2 SET n = n + 1 WHERE body ==> 'apple' AND n >= 0; }
 step s1_show_e2	{ SELECT id, n, body FROM e2 ORDER BY id; }
+step s1_matcher_or	{ UPDATE e SET n = n + 100 WHERE body ==> 'apple' OR n > 5; }
+step s1_e_n10	{ UPDATE e SET n = 10 WHERE id = 4; }
+step s1_matcher_generic	{ DEALLOCATE ALL; SET plan_cache_mode = force_generic_plan; PREPARE m(text) AS UPDATE e SET n = -1 WHERE NOT (body ==> $1) OR n > 5; EXECUTE m(NULL); }
 
 session s2
 step s2_begin	{ BEGIN; }
@@ -38,6 +41,8 @@ step s2_gone_x	{ UPDATE x SET body = 'Peach' WHERE id = 1; }
 step s2_out_n_passes	{ UPDATE e2 SET body = 'peach' WHERE id = 1; }
 step s2_out_n_fails	{ UPDATE e2 SET body = 'peach', n = 0 WHERE id = 1; }
 step s2_n_zero	{ UPDATE e2 SET n = 0 WHERE id = 1; }
+step s2_e_out_n_passes	{ UPDATE e SET body = 'peach', n = 10 WHERE id = 1; }
+step s2_e_n_zero	{ UPDATE e SET n = 0 WHERE id = 4; }
 step s2_commit	{ COMMIT; }
 
 # update_still_matches
@@ -62,3 +67,8 @@ permutation s2_begin s2_out_n_fails s1_or s2_commit s1_show_e2
 permutation s2_begin s2_n_zero s1_generic s2_commit s1_show_e2
 # implied_leaf_dropped: row 1's new body no longer matches
 permutation s2_begin s2_out_n_passes s1_implied s2_commit s1_show_e2
+# the matcher scan's recheck (e: n is uncovered, so these plan the matcher)
+# matcher_or: row 1 leaves the match but n passes: updated
+permutation s2_begin s2_e_out_n_passes s1_matcher_or s2_commit s1_show
+# matcher_null_query_generic: row 4 (n 10 before) gets n = 0 first: NULL OR FALSE, not updated
+permutation s1_e_n10 s2_begin s2_e_n_zero s1_matcher_generic s2_commit s1_show
