@@ -25,6 +25,15 @@ pub fn top_k_exhaustive(s: &Search, k: usize) -> io::Result<Vec<(u64, f32)>> {
     s.exhaustive(k)
 }
 
+/// The CRC32 of each data section of `s`, by name, as it would be written: what the tests pin so
+/// a format change can't move today's one-field bytes unnoticed.
+#[cfg(feature = "oracle")]
+#[doc(hidden)]
+pub fn section_crcs(s: &crate::Segment) -> Vec<(&'static str, u32)> {
+    const NAMES: [&str; 7] = ["lexicon heads", "lexicon", "postings", "lengths", "ids", "block length classes", "positions"];
+    NAMES.into_iter().zip(s.index().sections()).map(|(n, b)| (n, crc32fast::hash(b))).collect()
+}
+
 /// Whether `got`, a top-k answer, agrees with `want` (from `score`) under the contract's rule:
 /// each score within 1e-5 of the reference (relative, floor 1.0), as many hits as there are (up
 /// to k), and every hit among the true top k with scores inside the tolerance treated as ties.
