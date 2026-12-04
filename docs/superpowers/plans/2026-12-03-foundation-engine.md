@@ -251,7 +251,7 @@ pub fn random_pred(seed: u64, s: &Schema, vocab: &[String]) -> Pred;   // leaves
 pub fn random_rows(seed: u64, s: &Schema, n: usize) -> Vec<Row>;       // NULLs, empty texts, the Review Focus edge values
 ```
 
-The oracle evaluates `Pred` three-valued, straight from the spec's text. A leaf is UNKNOWN when its field is NULL; otherwise it matches over the row's `(term, position)` list, which the oracle builds with `field_tokens` (Task 4) so gaps and array boundaries count, and phrases check positions. Statistics per field run over non-NULL rows, excluded rows included. Scores follow Task 11's rule (written out there once, and implemented here independently): a leaf contributes only when TRUE; `And`/`Or` add their children's contributions depth-first into one f64 accumulator; `DisMax` scores each TRUE child into its own accumulator and adds the max. A constant leaf scores `c`. Arithmetic is f64. Sums are exact: integers and numerics as decimal big integers, floats by exact rational addition, rounded once. Without `group_by` there is exactly one group, even over no rows (`rows: 0`, `sum: None`); with a key, no rows means no groups. It shares no code with `scan.rs`.
+The oracle evaluates `Pred` three-valued, straight from the spec's text. A leaf is UNKNOWN when its field is NULL; otherwise it matches over the row's `(term, position)` list, which the oracle builds with `field_tokens` (Task 4) so gaps and array boundaries count, and phrases check positions. Statistics per field run over non-NULL rows, excluded rows included. Scores follow Task 11's rule (written out there once, and implemented here independently): a leaf contributes when TRUE, wherever it sits; `And`/`Or`/`Not` add their children's contributions depth-first into one f64 accumulator; `DisMax` scores each child holding a satisfied leaf into its own accumulator and adds the max. A constant leaf scores `c`. Arithmetic is f64. Sums are exact: integers and numerics as decimal big integers, floats by exact rational addition, rounded once. Without `group_by` there is exactly one group, even over no rows (`rows: 0`, `sum: None`); with a key, no rows means no groups. It shares no code with `scan.rs`.
 
 - [ ] **Step 1:** Write `oracle_ref::hand_computed` (in `tests/foundation.rs`). Two fields and three rows, with the numbers worked by hand: per-field N, avglen and df; two leaves summed; a NULL body under `NOT`; dis-max; `Constant(2.5)`; `sum` over `numeric(2,5)` values `0.00001` and `0.00002` equal to digits 3 at scale 5; and the empty-input group shapes above.
 - [ ] **Step 2:** Run it and see it fail.
@@ -267,7 +267,7 @@ The layout is left to the builder. This plan fixes it:
 - Section kinds: lexicon heads, lexicon, postings, ids (shared, once each); and per field: lengths, null mask, block length classes, positions, extents. Columns come in Task 9. An absent optional section has no entry, and a reader treats it as empty: no null mask means no NULLs, no extents means extent = length.
 - The analyzer texts (index and search) go in one more section, `field_texts`: per field, two length-prefixed UTF-8 strings.
 - Inline positions (df ≤ 2) are written after a varint byte count, so `Meta::read` skips them in O(1). `Meta.pos` keeps its meaning.
-- The bit width of a chunk's packed positions follows the largest **extent** (last position + 1) of its rows, not their length: `write_positions` reads the extents section. Lengths stay the emitted-term count.
+- The bit width of a chunk's packed positions is the larger of the bits its largest **extent** (last position + 1) needs and `ilog2(largest tf in the chunk) + 1`, so Elias-Fano's `width − ilog2(tf)` never underflows when equal positions repeat. `write_positions` reads the extents section. Lengths stay the emitted-term count.
 - With one field, lexicon keys are today's. With several, each key starts with the field number as two bytes, big-endian.
 - Format 6 is refused with `incompatible("segment", 6, 7..=7)`.
 
@@ -298,6 +298,7 @@ Statistics: a field's `rows` is its non-NULL rows. A segment without field f, wh
   - `fields::merge_equals_rebuild`: merging three two-field parts with exclusions gives the same per-field sections as building the live rows at once.
   - `fields::refusals`: more `texts` than fields is `InvalidInput`; nothing is added.
   - `fields::order_field_kept`: a first build reports field 1 (longer bodies); a later build given `order_field: Some(1)` whose titles are now longer keeps ordering by field 1.
+  - `fields::equal_positions`: a term at position 0 four times in a row (increment 0), and a df > 2 term with repeated positions, read back exactly after reopen and merge.
   - `fields::gaps_and_extents`: under `Preserve`, the phrase `"cat hat"` doesn't match `"the cat of the hat"` and `"b c"` doesn't match `Many(["a b", "c"])`; under `Collapse` both match. A term with df > 2 whose rows have extents far above their lengths (`Preserve`, many stopwords, arrays) reads back every position exactly after reopen and after merge (checked against `field_tokens`).
 - [ ] **Step 2:** Run them and see them fail.
 - [ ] **Step 3:** Implement.
@@ -317,7 +318,7 @@ Statistics: a field's `rows` is its non-NULL rows. A segment without field f, wh
 
 - [ ] **Step 1:** Tests:
   - `fields::leaf_per_field`: Task 7's two-field rows; for 100 random queries on each field, `top_k(10)` and count equal the oracle's, and pruned equals exhaustive bit for bit.
-  - `fields::prefix_compatible_parts` (Review Focus 4): one-field and two-field parts mixed under `in_schema`; statistics and answers equal the oracle's, which reads the missing field as NULL. A search (including a filter on a column no part holds, which reads NULL) and a merge whose parts are all older than the schema work, through the whole public call sequence; a part with a newer path count or another base is refused at construction.
+  - `fields::prefix_compatible_parts` (Review Focus 4): one-field and two-field parts mixed under `in_schema`; statistics and answers equal the oracle's, which reads the missing field as NULL. A search and a merge whose parts are all older than the schema work, through the whole public call sequence (Task 10 adds a filter on a column no part holds, which reads NULL); a part with a newer path count or another base is refused at construction.
   - `stats::two_field_split_parts`: tests/stats.rs's two-phase check, for a leaf on each field of a two-field index, bit for bit against one index of every row.
   - `fields::per_field_params`: title k1 = 2.0, b = 0.3, and body at the defaults; scores equal the oracle's.
   - `fields::bound_scale_per_field`: a field whose average length grows tenfold under `with_stats` still prunes exactly.
@@ -357,7 +358,7 @@ Statistics: a field's `rows` is its non-NULL rows. A segment without field f, wh
 - `fn filter_block(&self, b: u32, f: &Filter) -> Tri` (piece 7's): Task 10's summary shortcuts, else a per-row evaluation through `value::pg_cmp`.
 - `fn positional(&self, b: u32, rows: u64, node: &PosNode) -> u64` (piece 1+2's): today `adjacent`, for `PosNode::Phrase(Vec<usize>)`.
 
-**Candidate blocks:** the rule is over **all plan terms, whatever their weight** (scored, weight 0, or unscored pattern expansions). If every TRUE row of the `Pred` holds some plan term (`PredPlan::needs_term`; false only when a `True`, a filter, `Query::All` or a leaf that is TRUE through `NOT` alone can make a row TRUE), the scan visits only blocks where some plan term occurs, as today. Otherwise it visits every block. A visited block whose summed bound is 0 is still scored until the threshold is above 0 (Task 11).
+**Candidate blocks:** the rule is over **all plan terms, whatever their weight** (scored, weight 0, or unscored pattern expansions). If every TRUE row of the `Pred` holds some plan term, the scan visits only blocks where some plan term occurs, as today. `PredPlan::needs_term` decides it recursively: a `Leaf` (not `Query::All`) → true; `Not`, `Filter`, `True`, a `Query::All` leaf → false; `And` → true if any child is; `Or` and `DisMax` → true only if every child is. So `And[Not x, Not y]` and `And[Not x, Filter]` visit every block. Otherwise it visits every block. A visited block whose summed bound is 0 is still scored until the threshold is above 0 (Task 11).
 
 **Unscored plan terms:** a plan term may carry weight 0 (`Query::Boost(q, 0.0)`, and wave 2's pattern, range and `MATCHES` expansions, which TIN never scores). Such a term is located for matching, but the scan reads no frequencies for it and adds no bound.
 
@@ -391,10 +392,11 @@ Each filter follows the frozen table:
 Summary shortcuts give a whole block's `Tri` only when they prove it, and only for non-`Null` constants:
 - The block's min and max prove every non-NULL value FALSE, and no element is NULL: `t = 0`, `u` = the NULL rows (from the row NULL mask; `IsNull` instead gives `t` = the NULL rows, `u = 0`).
 - Every value satisfies it, there are no NULL rows, no NULL elements and no empty arrays: `t` = every valid row, `u = 0`.
-- Otherwise row by row.
+- Otherwise row by row. Range columns always go row by row (their summary is the lower bound only, which proves no range operator).
 
 - [ ] **Step 1:** Test `filter::edges` (Review Focus 5): every `CmpOp` on every kind against the edge values, and against NULLs; `In` with duplicates; `Prefix` with `""` and with `0xff 0xff`; ranges `Overlaps`/`Contains`/`ContainedBy` with empty and infinite bounds; filters nested under `NOT`. Everything equals the oracle. Also test `filter::summary_exact`: blocks built all-equal, all-NULL, all-NaN, NULLs mixed with failing values, `[7]` beside `{}` and `[NULL]` arrays, each under the filter and under `NOT`, must give the same `Tri` through the shortcut as row by row, and the oracle's answers (`NOT (7 = ANY('{NULL}'))` UNKNOWN, `NOT (7 = ANY('{}'))` TRUE). Under `NOT`: `x = NULL` on a block of `x = 7` rows stays UNKNOWN (no row admitted); `NULL = ANY('{}')` is FALSE, so `NOT` admits that row; `x IN (NULL)` behaves as `x = NULL`.
   - `pred::random_counts` now draws every filter kind, multi-valued columns included.
+  - `fields::prefix_compatible_parts` widened: under `in_schema`, a filter on a column no part holds reads NULL (`IS NULL` TRUE everywhere, `x = 1` UNKNOWN, so `NOT` admits nothing).
 - [ ] **Step 2:** Run them and see them fail.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run them and see them pass. Commit.
@@ -408,11 +410,11 @@ Summary shortcuts give a whole block's `Tri` only when they prove it, and only f
 - `Query::All` (new, `#[non_exhaustive]` allows it): matches every row whose field is non-NULL, whatever its text (empty included); the query has no scoring terms. It is how a constant-scored leaf with no terms is written (ParadeDB's `pdb.const` over everything); piece 1+2 maps TINQL's `*` onto it.
 - A row's score, for a row the whole `Pred` holds TRUE, is computed by `fn score_node(&self, b, r, node, acc: &mut f64)`, which adds contributions depth-first into **one** f64 accumulator (the spec's single sum; `Or[C(1e30), Or[C(−1e30), C(1)]]` gives 1):
   - `Leaf`: if the leaf is TRUE for the row, each term present adds `w · s` (s its f32 BM25 part, as today; the product in f64), or the leaf adds `c` if constant; otherwise nothing.
-  - `And`, `Or`: their children, in order, add into the same accumulator (the spec's "sum over the leaves the row satisfies").
-  - `DisMax`: each child that is TRUE for the row is scored into its own fresh accumulator, and the largest is added (a TRUE `DisMax` has at least one). So `DisMax[Constant(−2) on a, Constant(−3) on b]` scores −2 on a row matching only `a`, and `DisMax[And(leaf scoring 5, false filter), leaf scoring 1]` scores 1.
-  - `Not`, `Filter`, `True`: 0.
+  - `And`, `Or`, `Not`: their children, in order, add into the same accumulator. This is the spec's "sum over the leaves the row satisfies", literally: a satisfied leaf counts wherever it sits, under a FALSE branch or a `NOT` too (TIN sums the predicates that matched). So `Or[Not(Leaf a), Leaf b]` on a row holding both scores a + b, and `Or[And(Leaf a scoring 5, false filter), Leaf b scoring 1]` scores 6.
+  - `DisMax`: each child holding at least one satisfied leaf is scored into its own fresh accumulator, and the largest is added; a child with none is not a candidate. So `DisMax[Constant(−2) on a, Constant(−3) on b]` scores −2 on a row matching only `a`, and `DisMax[And(Leaf a scoring 5, false filter), Leaf b scoring 1]` scores 5.
+  - `Filter`, `True`: nothing.
   - The total is rounded once to f32.
-- Bounds, all in score space, follow the spec's composition: a leaf's is Σ `max(0, w)·bound(term)` over its terms (a constant leaf: `max(c, 0)`); `And`/`Or` sum their children's; `DisMax` takes their max; `Not`, `Filter`, `True` are 0. A term in two leaves counts in each.
+- Bounds, all in score space, follow the spec's composition: a leaf's is Σ `max(0, w)·bound(term)` over its terms (a constant leaf: `max(c, 0)`); `And`, `Or` and `Not` sum their children's (a leaf under `NOT` can contribute, so its bound counts); `DisMax` takes their max; `Filter` and `True` are 0. A term in two leaves counts in each.
   - General path: per window, one `f32` bound array per leaf (each term's block bound added, rounded up as `byte_bound` does), then composed up the tree per block. Rows: per-leaf row bounds composed the same way. No u8 or u16 quantization, so nothing saturates; comparisons keep today's `(1 + 1e-5)` margin against the threshold.
   - Fast path (one leaf, every weight positive): a weight folds into `QTerm.idf` only when `idf · w · (k1 + 1) · 2^32` is finite in f32, so `idf · tf · k1p1` can't overflow for any tf; then today's accumulators and `Lanes` run unchanged. Otherwise the leaf runs on the general path, whose per-term products are f64.
 - Pruning and zero: the threshold is the k-th tuple's score once the heap holds k rows. A block is skipped only when its bound × (1 + 1e-5) is below a **positive** threshold; rows are filtered by bound only against a positive threshold. With the heap not full or the threshold ≤ 0, every candidate block is visited and every TRUE row is scored. The seed pass (best blocks first) marks the blocks it has scored in a bitset rather than zeroing their accumulators, so a later pass never scores a block twice.
@@ -423,7 +425,8 @@ Summary shortcuts give a whole block's `Tri` only when they prove it, and only f
 - [ ] **Step 1:** Tests:
   - `scoring::random_pruned_equals_exhaustive`: 400 random `Pred`s (with `Boost` ∈ {0.5, 2, −1, 0, 1e30}, constants including negative and 0, dis-max with negative children, terms shared across leaves, filters), `top_k` k ∈ {1, 10, 100}. Pruned equals `oracle::top_k_exhaustive` bit for bit, and `check_ranking` against `oracle::search` passes.
   - `scoring::shared_term_two_leaves`: `Or[Leaf a, Leaf a]` scores `2 × bm25(a)` and the pruned top-10 equals the exhaustive one.
-  - `scoring::weight_overflow`: `Boost(Boost(q, 1e30), 1e30)` and `Constant(f32::INFINITY)` are refused; `Boost(q, 1e38)` on a term with idf 4.2 is refused because its best score overflows f32; `Boost(q, 1e37)` on a row with tf 100 and length 100 among rows of length 1 scores ≈ 6.36e37, finite (no intermediate overflow); `DisMax[Constant(2e38), Constant(2e38)]` scores 2e38.
+  - `scoring::weight_overflow`: `Boost(Boost(q, 1e30), 1e30)` and `Constant(f32::INFINITY)` are refused; `Boost(q, 1e38)` on a term with idf 4.2 is refused because its best score overflows f32; `Boost(q, 1e37)` with N = 100, df = 1, default k1/b, one row of length 100 holding the term 100 times and 99 rows of length 1, scores ≈ 6.36e37, finite (no intermediate overflow); `DisMax[Constant(2e38), Constant(2e38)]` scores 2e38.
+  - `scoring::leaf_anywhere`: `Or[Not(Leaf a), Leaf b]` on a row holding a and b scores a + b; `Or[And(Leaf a, false filter), Leaf b]` scores a + b; `DisMax[And(Leaf a, false filter), Leaf b]` scores max(a, b); all pruned equal exhaustive.
   - `scoring::single_accumulator`: `Or[C(1e30), Or[C(−1e30), C(1)]]` and the same under nested `And` score 1, as the oracle (which accumulates the same way) does.
   - `pred::leaf_truths` (moved here from Task 9, since it reads the cursor): for `Or[Leaf a, Not(Leaf b), Filter]`, `Cursor::leaves` on every row equals the oracle's three-valued leaf results.
   - `scoring::zero_threshold_many_blocks`: 5,000 rows; positive terms only in excluded rows and in the first block; `Or[Leaf, Filter]` with k = 50. Every filter-admitted row appears with score 0, lower ids first, and none twice.
@@ -443,7 +446,7 @@ Summary shortcuts give a whole block's `Tri` only when they prove it, and only f
 - `order` = `[]` or `[Score]` keeps today's `TopK` of `(score, id)` and its pruning code. Score first and then columns use `TopK<SortTuple>`, still pruned by score bounds. Rows whose score equals the threshold are never skipped (today's floor), and the tuple decides among them.
 - A column first uses `TopK<SortTuple>` over blocks visited in the order of their **best possible tuple**: the first key's best value in the block (NULL if the block has NULL rows and NULLs sort first in this key's direction, else the min or max of its non-NULL values; a block with only NULLs has NULL), then for each later key its best possible value (a score key: the block's score bound; a column key: that column's best value by the same rule), then id 0. A block is skipped only when that tuple sorts strictly after the k-th tuple; the scan stops at the first such block in visiting order.
 - Cursor: each refill computes the best k′ rows that sort **strictly after the last tuple yielded** (search-after; k′ = 10, then doubling). This gives the same stream as today's re-run-and-skip, and it stays right when a shared threshold rises between refills.
-- `bounded(k, shared)`: the cursor's runs also drop, and prune against, rows whose best possible tuple sorts **strictly after** `shared.get()`. The engine never skips a row equal to it. The first run's k′ is `k`. `Cursor::tuple()` returns the last yielded row's tuple.
+- `bounded(k, shared)`: while `shared.get()` is `None` (fewer than k rows accepted), nothing is skipped beyond the cursor's own rules. Once it is `Some`, the cursor's runs also drop, and prune against, rows whose best possible tuple sorts **strictly after** `shared.get()`. The engine never skips a row equal to it. The first run's k′ is `k`. `Cursor::tuple()` returns the last yielded row's tuple.
 - A score key over a `Pred` with no leaves is 0 for every row.
 
 - [ ] **Step 1:** Tests:
@@ -497,6 +500,7 @@ Every `io::Error` the engine returns gets a `Diagnostic` payload. `Incompatible`
 - `exclusion-foreign`
 - `builder-limit`
 - `value-out-of-range`
+- `weight-out-of-range`
 
 Query errors from `Query::parse_tin` carry the byte span. `pub fn diagnostic(e: &io::Error) -> Option<&Diagnostic>` is the host's accessor.
 
@@ -537,9 +541,9 @@ Query errors from `Query::parse_tin` carry the byte span. `pub fn diagnostic(e: 
 | `Visibility::visible` | 1 (default), 13 (used) |
 | `aggregate` with Count/Sum/Min/Max/Avg, big-integer sums, zero or one group key | 13 |
 | Per-field k1/b and search analyzer | 6 (stored), 8 (k1/b used); the search analyzer is stored for the host, since queries are analyzed host-side |
-| Oracle | 4 |
+| Oracle | 5 |
 | Engine benchmark | 15 |
-| Analyzer position increment | 5 |
+| Analyzer position increment, `field_tokens`, `literal` | 4 |
 | Wave-2 extension points `filter_block` and `positional` | 9 |
 | Structured errors (contract v2) | 14 |
 | Current schema for searches and merges; jsonb type purity; per-leaf results for the host's recheck | 1 (types), 8 (schema), 9 (purity flags, leaf results) |
@@ -553,5 +557,6 @@ Query errors from `Query::parse_tin` carry the byte span. `pub fn diagnostic(e: 
 
 ## Revision history
 
+- r4 (after Grok r2 NOT ALIGNED, 4 points): `needs_term` defined recursively, so `And[Not x, Not y]` visits every block; scores sum every satisfied leaf wherever it sits (`NOT` included) and dis-max picks among children holding a satisfied leaf; packed position width covers repeated equal positions; the missing-column filter test moved to Task 10; scope table, error id list, test conditions, range summaries and `SharedThreshold` `None` stated. Also, from the wave-2 spec writer: candidate blocks over all plan terms, and unscored (weight 0) plan terms.
 - r3 (after Codex r2 NOT ALIGNED, 7 points): weights with f64 per-term products off the fast path and a fold condition that rules out intermediate overflow; the score-range check composed by the bound rules (dis-max included); one depth-first f64 accumulator with dis-max children scored apart; `Null` constants handled before shortcuts, shortcuts only when they prove FALSE; `Search::in_schema` / `Merge::in_schema` so schema validation happens at construction; column-only indexes (`order_field: Option<u16>`, rows as added); tasks 4 and 5 swapped (`field_tokens` before the oracle) and the leaf-truth cursor test moved to Task 11; the gate's one instrument (`examples/bench.rs`) built against both revisions; float accumulator headroom for any u64 count; `Query::All` wording.
 - r2 (after Codex r1 NOT ALIGNED, 17 points; Grok r1 NOT ALIGNED, 8 points): zero-threshold pruning (positive thresholds only, processed-block bitset); score-space bounds composed per leaf and node, no quantization on the general path; dis-max over TRUE children; weight overflow checks; `Query::All` for termless constant leaves; exact filter summaries (NULL rows stay UNKNOWN, empty arrays, element NULL mask); `Schema` with `with_schema` for searches and merges; type-purity flags; `Cursor::leaves`; position width from extents and the shared `field_tokens`; overflow-free exact float sums and a justified bound; decimal order for negatives and zero; column-order best tuples with NULLs and later keys; empty `GROUP BY` shapes; multi-valued aggregates refused; order field resolved once; engine gate with paired runs; task order fixes; real `SortTuple` bytes.
