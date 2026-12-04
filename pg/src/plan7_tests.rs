@@ -149,4 +149,30 @@ mod tests {
         Spi::run("CREATE TABLE t (id int, body text); CREATE INDEX t_idx ON t USING bitbm25 (body); CREATE TABLE u AS SELECT * FROM t; CREATE INDEX u_idx ON u USING bitbm25 (body)").unwrap();
         explain("SELECT bitbm25.score(t.ctid), bitbm25.score(u.ctid) FROM t, u WHERE t.body ==> 'apple' AND u.body ==> 'apple' AND t.id = u.id");
     }
+    /// The leaf rewrite calls the extension's own `bitbm25.leaf`, never a function of that name
+    /// and signature that an earlier schema of the search path offers.
+    #[pg_test]
+    fn leaf_never_from_search_path() {
+        setup();
+        Spi::run(
+            "CREATE SCHEMA evil;
+             CREATE FUNCTION evil.leaf(bigint, int) RETURNS boolean LANGUAGE sql AS 'SELECT true';
+             CREATE FUNCTION evil.score_bound(tid, bigint) RETURNS real LANGUAGE sql AS 'SELECT 1::real';
+             SET search_path = evil, public",
+        )
+        .unwrap();
+        let p = explain("SELECT * FROM d WHERE title ==> 'b' AND (body ==> 'a' OR note = 'x')");
+        assert!(p.contains("bitbm25.leaf("), "{p}");
+        assert!(!p.contains("evil."), "{p}");
+    }
+
+    /// A role without USAGE on schema bitbm25 plans a query whose `==>` stays in the quals: the
+    /// leaf function is the extension's, found without the role's schema rights.
+    #[pg_test]
+    fn leaf_without_schema_usage() {
+        setup();
+        Spi::run("REVOKE USAGE ON SCHEMA bitbm25 FROM PUBLIC; CREATE ROLE bitbm25_leafless; GRANT SELECT ON d TO bitbm25_leafless; SET ROLE bitbm25_leafless").unwrap();
+        let p = explain("SELECT * FROM d WHERE title ==> 'b' AND (body ==> 'a' OR note = 'x')");
+        assert!(p.contains("bitbm25.leaf("), "{p}");
+    }
 }
