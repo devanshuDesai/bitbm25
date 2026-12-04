@@ -302,10 +302,31 @@ impl Query {
     /// `positive_terms`, each with its weight: the product of the boosts above its first
     /// occurrence (1 with none).
     pub(crate) fn positive_weighted(&self) -> Vec<(&str, f64)> {
+        // terms seen so far: those in `out`, looked up in place while few (a search's usual
+        // handful), then in a set
+        fn first<'a>(t: &'a str, out: &[(&'a str, f64)], seen: &mut HashSet<&'a str>) -> bool {
+            match out.len() < 32 {
+                true => !out.iter().any(|&(x, _)| x == t),
+                false => {
+                    if seen.is_empty() {
+                        seen.extend(out.iter().map(|&(x, _)| x));
+                    }
+                    seen.insert(t)
+                }
+            }
+        }
         fn walk<'a>(q: &'a Query, w: f64, out: &mut Vec<(&'a str, f64)>, seen: &mut HashSet<&'a str>) {
             match q {
-                Query::Term(t) if seen.insert(t) => out.push((t, w)),
-                Query::Phrase(ts) => ts.iter().filter(|t| seen.insert(t)).for_each(|t| out.push((t, w))),
+                Query::Term(t) => {
+                    if first(t, out, seen) {
+                        out.push((t, w));
+                    }
+                }
+                Query::Phrase(ts) => ts.iter().for_each(|t| {
+                    if first(t, out, seen) {
+                        out.push((t, w));
+                    }
+                }),
                 Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| walk(q, w, out, seen)),
                 Query::Boost(q, b) => walk(q, w * *b as f64, out, seen),
                 _ => {}

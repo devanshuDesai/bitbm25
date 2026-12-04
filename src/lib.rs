@@ -316,6 +316,24 @@ type Interrupt = Arc<dyn Fn() -> bool + Send + Sync>;
 /// distinct positive terms it holds of `idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * len / avglen))`,
 /// with `idf = ln(1 + (N - df + 0.5) / (df + 0.5))`; ties go to the lower id; pruning never changes
 /// an answer. An id may stand in several parts but must be unexcluded in at most one.
+/// Empty lists a search shares instead of allocating its own (`Search` builds one per query).
+static NO_FILTERS: std::sync::LazyLock<Arc<[Filter]>> = std::sync::LazyLock::new(|| Arc::new([]));
+static NO_KEYS: std::sync::LazyLock<Arc<[SortKey]>> = std::sync::LazyLock::new(|| Arc::new([]));
+static NO_COLUMNS: std::sync::LazyLock<Arc<[ColumnSpec]>> = std::sync::LazyLock::new(|| Arc::new([]));
+
+/// `v` as a shared list: `empty`'s when it is empty.
+fn shared<T>(v: Vec<T>, empty: &Arc<[T]>) -> Arc<[T]> {
+    if v.is_empty() { empty.clone() } else { v.into() }
+}
+
+/// A search's general-path plan (`Search::alt`): the tree's own, or for a one-leaf search built
+/// when first wanted, so a search that only takes the fast path never plans it.
+enum Alt {
+    Ready(Arc<pred::PredPlan>),
+    /// `pred` None: the one leaf `Search::q` on `Search::field`, as it stands.
+    Lazy { pred: Option<Pred>, upper: f64, plan: std::sync::OnceLock<pred::PredPlan> },
+}
+
 #[derive(Clone)]
 pub struct Search {
     parts: Arc<[Part]>,
@@ -325,7 +343,7 @@ pub struct Search {
     weights: Option<Arc<[f32]>>,       // the one leaf's boosts, per positive term, folded into idf
     filters: Arc<[Filter]>,            // column filters ANDed with the one leaf (fused)
     collapsed: pred::Collapsed,        // the one leaf stands for several (`pred::collapse`)
-    alt: Arc<pred::PredPlan>,          // the general path's plan of the same `Pred`, for orders and bounded cursors
+    alt: Arc<Alt>,                     // the general path's plan of the same `Pred`, for orders and bounded cursors
     keys: Arc<[SortKey]>,              // the order (empty: score, then id)
     columns: Arc<[ColumnSpec]>,        // the schema's columns, which `order` checks keys against
     stop: Option<Interrupt>,
@@ -365,11 +383,17 @@ impl Search {
         let k1p1 = |f: u16| views.iter().find_map(|(s, _)| s.fields.get(f as usize)).map_or(2.2, |fd| fd.stats.params.k1 + 1.0);
         let original = pred::simplify(pred);
         // leaves on one field under one AND or OR: one leaf, the fast path, when that is exact
-        let (simple, collapsed) = match pred::collapse(original.clone()) {
-            // folded one level deeper than the limit: run it unfolded
-            (Pred::Leaf { query, .. }, c) if c != pred::Collapsed::No && query.check().is_err() => (original.clone(), pred::Collapsed::No),
-            folded => folded,
+        // (only an AND or OR can fold: anything else goes on as it is, not copied)
+        let (simple, collapsed, original) = match original {
+            Pred::And(_) | Pred::Or(_) => match pred::collapse(original.clone()) {
+                // folded one level deeper than the limit: run it unfolded
+                (Pred::Leaf { query, .. }, c) if c != pred::Collapsed::No && query.check().is_err() => (original, pred::Collapsed::No, None),
+                (folded, pred::Collapsed::No) => (folded, pred::Collapsed::No, None),
+                (folded, c) => (folded, c, Some(original)),
+            },
+            p => (p, pred::Collapsed::No, None),
         };
+        let original = || original.clone().expect("kept where it folded");
         // one BM25 leaf ANDed with column filters: the leaf's path, the filters fused in
         let (simple, filters): (Pred, Vec<Filter>) = match simple {
             Pred::And(ps) if ps.iter().filter(|p| matches!(p, Pred::Leaf { weight: Weighting::Bm25, .. })).count() == 1 && ps.iter().all(|p| matches!(p, Pred::Leaf { weight: Weighting::Bm25, .. } | Pred::Filter(_))) => {
@@ -386,23 +410,41 @@ impl Search {
                 let q = expand_in(&views, field, &query)?.into_owned();
                 let w = q.positive_weighted();
                 if !w.is_empty() && w.iter().all(|&(_, w)| (2f64.powi(-20)..=2f64.powi(20)).contains(&w)) {
-                    score_range(&Pred::Leaf { field, query: q.clone(), weight: Weighting::Bm25 }, rows, &k1p1)?;
                     let weights = w.iter().any(|&(_, w)| w != 1.0).then(|| w.iter().map(|&(_, w)| w as f32).collect());
-                    let mut inner = &q; // the boosts are in `weights`; the plan's shape sees what they boost
-                    while let Query::Boost(b, _) = inner {
-                        inner = b;
-                    }
-                    let inner = inner.clone();
+                    let (hi, lo) = leaf_range(&w, score_idf(rows) * k1p1(field));
+                    let upper = range_ok(hi, lo)?.0; // filters add nothing to it
+                    drop(w);
+                    // the boosts are in `weights`; the plan's shape sees what they boost
+                    let (inner, boosted) = match q {
+                        Query::Boost(..) => {
+                            let mut inner = &q;
+                            while let Query::Boost(b, _) = inner {
+                                inner = b;
+                            }
+                            (inner.clone(), Some(q))
+                        }
+                        q => (q, None),
+                    };
                     validate(&views, field, &inner)?;
-                    let leaf = Pred::Leaf { field, query: q, weight: Weighting::Bm25 };
-                    let leaf = if filters.is_empty() { leaf } else { Pred::And(std::iter::once(leaf).chain(filters.iter().cloned().map(Pred::Filter)).collect()) };
-                    // the general path's plan: of the tree as given, whose leaves `Cursor::leaves` numbers
-                    let leaf = if collapsed == pred::Collapsed::No { leaf } else { planned(&views, original.clone(), fields, columns)? };
-                    let mut alt = pred::PredPlan::new(&leaf);
-                    alt.upper = score_range(&leaf, rows, &k1p1)?.0;
-                    return Ok(Search { parts: parts.into(), q: Arc::new(inner), field, tree: None, weights, filters: filters.into(), collapsed, alt: Arc::new(alt), keys: Arc::new([]), columns: columns.into(), stop: None, ext: None });
+                    // the general path's plan (built when first wanted): of the tree as given, whose
+                    // leaves `Cursor::leaves` numbers; None: the leaf as it stands
+                    let leaf = |q: Query| Pred::Leaf { field, query: q, weight: Weighting::Bm25 };
+                    let (leaf, upper) = match (collapsed, boosted, filters.is_empty()) {
+                        (pred::Collapsed::No, None, true) => (None, upper),
+                        (pred::Collapsed::No, boosted, _) => {
+                            let leaf = leaf(boosted.unwrap_or_else(|| inner.clone()));
+                            (Some(if filters.is_empty() { leaf } else { Pred::And(std::iter::once(leaf).chain(filters.iter().cloned().map(Pred::Filter)).collect()) }), upper)
+                        }
+                        _ => {
+                            let tree = planned(&views, original(), fields, columns)?;
+                            let upper = score_range(&tree, rows, &k1p1)?.0;
+                            (Some(tree), upper)
+                        }
+                    };
+                    let alt = Alt::Lazy { pred: leaf, upper, plan: std::sync::OnceLock::new() };
+                    return Ok(Search { parts: parts.into(), q: Arc::new(inner), field, tree: None, weights, filters: shared(filters, &NO_FILTERS), collapsed, alt: Arc::new(alt), keys: NO_KEYS.clone(), columns: shared(columns.to_vec(), &NO_COLUMNS), stop: None, ext: None });
                 }
-                let leaf = if collapsed == pred::Collapsed::No { Pred::Leaf { field, query, weight: Weighting::Bm25 } } else { original.clone() };
+                let leaf = if collapsed == pred::Collapsed::No { Pred::Leaf { field, query, weight: Weighting::Bm25 } } else { original() };
                 if filters.is_empty() { leaf } else { Pred::And(std::iter::once(leaf).chain(filters.iter().cloned().map(Pred::Filter)).collect()) }
             }
             tree if filters.is_empty() => tree,
@@ -415,9 +457,22 @@ impl Search {
         let mut plan = pred::PredPlan::new(&tree);
         plan.upper = upper;
         let plan = Arc::new(plan);
-        Ok(Search { parts: parts.into(), q: Arc::new(Query::Or(vec![])), field: 0, tree: Some(plan.clone()), weights: None, filters: Arc::new([]), collapsed: pred::Collapsed::No, alt: plan, keys: Arc::new([]), columns: columns.into(), stop: None, ext: None })
+        Ok(Search { parts: parts.into(), q: Arc::new(Query::Or(vec![])), field: 0, tree: Some(plan.clone()), weights: None, filters: NO_FILTERS.clone(), collapsed: pred::Collapsed::No, alt: Arc::new(Alt::Ready(plan)), keys: NO_KEYS.clone(), columns: shared(columns.to_vec(), &NO_COLUMNS), stop: None, ext: None })
     }
 
+
+    /// The general path's plan of this search's `Pred` (built on first use for a one-leaf search).
+    fn alt(&self) -> &pred::PredPlan {
+        match &*self.alt {
+            Alt::Ready(plan) => plan,
+            Alt::Lazy { pred, upper, plan } => plan.get_or_init(|| {
+                let leaf = || Pred::Leaf { field: self.field, query: (*self.q).clone(), weight: Weighting::Bm25 };
+                let mut p = pred::PredPlan::new(pred.as_ref().unwrap_or(&leaf()));
+                p.upper = *upper;
+                p
+            }),
+        }
+    }
 
     /// Calls `f` between bounded pieces of work in every call on this search and its cursor, which
     /// then fail with `Interrupted` (returning nothing partial) as soon as it returns true.
@@ -474,7 +529,7 @@ impl Search {
     /// `top_k`, pruned or not, with each hit's leaf results into `truths` (the general path).
     fn ranked(&self, k: usize, prune: bool, truths: Option<&mut HashMap<u64, Vec<Truth>>>) -> io::Result<Vec<(u64, f32)>> {
         if let Some(ext) = &self.ext {
-            check_ext(ext, &self.alt, &views(&self.parts))?;
+            check_ext(ext, self.alt(), &views(&self.parts))?;
         }
         if !self.keys.is_empty() {
             return Ok(self.ranked_tuples(k, prune, None, None, truths)?.into_iter().map(|(t, s)| (t.id, s)).collect());
@@ -552,7 +607,7 @@ impl Search {
     /// `floor`, with their scores (and the general path's leaf results into `truths`).
     fn ranked_tuples(&self, k: usize, prune: bool, after: Option<&SortTuple>, floor: Option<&SortTuple>, truths: Option<&mut HashMap<u64, Vec<Truth>>>) -> io::Result<Vec<(SortTuple, f32)>> {
         if let Some(ext) = &self.ext {
-            check_ext(ext, &self.alt, &views(&self.parts))?;
+            check_ext(ext, self.alt(), &views(&self.parts))?;
         }
         if k == 0 {
             return Ok(Vec::new());
@@ -560,7 +615,7 @@ impl Search {
         let latch = self.latch();
         latch.check()?;
         let mut top = TupleTop::new(self.sort_keys(), k);
-        search_tree(&views(&self.parts), &self.alt, prune, self.ext.as_deref(), truths, &|| latch.stopped(), &mut |seg, plan, fields, prune, truths| {
+        search_tree(&views(&self.parts), self.alt(), prune, self.ext.as_deref(), truths, &|| latch.stopped(), &mut |seg, plan, fields, prune, truths| {
             scan::rank_tree(seg, plan, fields, scan::Ranker::Tuples { top: &mut top, after, floor }, prune, truths)
         })?;
         latch.after()?;
@@ -1036,19 +1091,26 @@ pub(crate) fn cmp_tuples(keys: &[SortKey], a: &SortTuple, b: &SortTuple) -> Orde
 /// The range of scores `p` can give, composed by the spec's bound rules in f64 over `rows` rows (a
 /// term's idf is at most ln(1 + (rows + 0.5) / 0.5)): positive contributions bound it above,
 /// negative ones below, a dis-max by its best child. Refused (`InvalidInput`) past f32's range.
+/// The largest idf any term can have among `rows` rows (df 0).
+fn score_idf(rows: usize) -> f64 {
+    (1.0 + (rows as f64 + 0.5) / 0.5).ln()
+}
+
+/// A BM25 leaf's score range from its positive terms' weights, each term scoring at most `most`.
+fn leaf_range(w: &[(&str, f64)], most: f64) -> (f64, f64) {
+    // a weight or product that isn't finite (an overflow, times zero: NaN) is out of range
+    w.iter().fold((0.0, 0.0), |(hi, lo), &(_, w)| match w * most {
+        x if !x.is_finite() => (f64::INFINITY, f64::NEG_INFINITY),
+        x => (hi + x.max(0.0), lo + x.min(0.0)),
+    })
+}
+
 fn score_range(p: &Pred, rows: usize, k1p1: &dyn Fn(u16) -> f64) -> io::Result<(f64, f64)> {
-    let idf = (1.0 + (rows as f64 + 0.5) / 0.5).ln();
+    let idf = score_idf(rows);
     fn range(p: &Pred, idf: f64, k1p1: &dyn Fn(u16) -> f64) -> (f64, f64) {
         match p {
             Pred::Leaf { weight: Weighting::Constant(c), .. } => ((*c as f64).max(0.0), (*c as f64).min(0.0)),
-            Pred::Leaf { field, query, .. } => {
-                let most = idf * k1p1(*field);
-                // a weight or product that isn't finite (an overflow, times zero: NaN) is out of range
-                query.positive_weighted().iter().fold((0.0, 0.0), |(hi, lo), &(_, w)| match w * most {
-                    x if !x.is_finite() => (f64::INFINITY, f64::NEG_INFINITY),
-                    x => (hi + x.max(0.0), lo + x.min(0.0)),
-                })
-            }
+            Pred::Leaf { field, query, .. } => leaf_range(&query.positive_weighted(), idf * k1p1(*field)),
             Pred::And(ps) | Pred::Or(ps) => ps.iter().map(|p| range(p, idf, k1p1)).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1)),
             Pred::Not(p) => range(p, idf, k1p1),
             Pred::DisMax(ps) => ps.iter().map(|p| range(p, idf, k1p1)).fold((0.0, 0.0), |a, b| (a.0.max(b.0), a.1.min(b.1))),
@@ -1457,7 +1519,11 @@ impl Iterator for Cursor {
         };
         self.pos += 1;
         self.last = Some(hit.0);
-        self.last_tuple = Some(SortTuple { keys: vec![SortValue::Score(hit.1)], id: hit.0 });
+        // the last row's tuple, its one key's allocation reused from row to row
+        match &mut self.last_tuple {
+            Some(t) if t.keys.len() == 1 => (t.keys[0], t.id) = (SortValue::Score(hit.1), hit.0),
+            slot => *slot = Some(SortTuple { keys: vec![SortValue::Score(hit.1)], id: hit.0 }),
+        }
         Some(Ok(hit))
     }
 }
