@@ -251,6 +251,17 @@ mod tests {
     }
 
     #[pg_test]
+    fn prepared_top_k_keeps_generic_plan() {
+        fill_sel();
+        Spi::run("PREPARE q(text) AS SELECT id FROM s WHERE body ==> $1 ORDER BY bitbm25.score(ctid) DESC LIMIT 10").unwrap();
+        for _ in 0..10 {
+            Spi::run("EXECUTE q('common')").unwrap();
+        }
+        let generic = Spi::get_one::<i64>("SELECT generic_plans FROM pg_prepared_statements WHERE name = 'q'").unwrap().unwrap();
+        assert!(generic > 0, "a prepared top-k settles on its cached plan, as a btree one does");
+    }
+
+    #[pg_test]
     fn planning_reads_no_pending() {
         fill_sel();
         Spi::run("INSERT INTO s SELECT i, 'pending x', 1 FROM generate_series(1, 1000) i").unwrap();
