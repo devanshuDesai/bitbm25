@@ -32,6 +32,17 @@ pub(crate) struct ColumnData {
     rows: usize,
     code: Option<Coded>, // the parsed layout of an encoded column
     expanded: std::sync::OnceLock<Option<Expanded>>, // a `DICT` column's entries, rebuilt once
+    heads: [std::sync::OnceLock<Vec<Head>>; 2],       // an encoded column's block headers: elements, row starts
+}
+
+/// A block's header, read once: where its words start in the values section, its width, NULL
+/// rows and least code (`width` 255: a corrupt block, every row NULL).
+#[derive(Clone, Copy)]
+struct Head {
+    at: usize,
+    min: u64,
+    nulls: u64,
+    width: u8,
 }
 
 /// A dictionary's entries rebuilt back to back (`DICT` reads by code without walking its front
@@ -288,17 +299,6 @@ impl Seq {
         self.block(b, i / 64)?.get(i % 64)
     }
 
-    /// Each entry's code in `range`, in order (None: NULL), unpacking a block at a time.
-    fn each(&self, b: &[u8], range: std::ops::Range<usize>, f: &mut dyn FnMut(Option<u64>)) {
-        let (mut k, mut codes, mut present) = (usize::MAX, [0u64; 64], 0u64);
-        for i in range {
-            if i / 64 != k {
-                k = i / 64;
-                present = self.block(b, k).map_or(0, |blk| blk.codes(&mut codes));
-            }
-            f((present >> (i % 64) & 1 == 1).then(|| codes[i % 64]));
-        }
-    }
 }
 
 impl Blk<'_> {
@@ -999,7 +999,7 @@ impl ColumnData {
             _ => 0,
         };
         let stride = if width != 0 && vals.len() == rows * width { width } else { 0 };
-        Ok(ColumnData { spec, impure, tags, offs, raw_offs, vals, sum_offs, sums, range: Default::default(), stride, rows, code, expanded: Default::default() })
+        Ok(ColumnData { spec, impure, tags, offs, raw_offs, vals, sum_offs, sums, range: Default::default(), stride, rows, code, expanded: Default::default(), heads: Default::default() })
     }
 
     /// The bytes of item `i` (a row's value, a block's summary); empty if the offsets are corrupt.
@@ -1039,10 +1039,168 @@ impl ColumnData {
 
     /// An encoded column's element `i`: its code, or None for NULL.
     fn element(&self, c: &Coded, i: usize) -> Value<'static> {
-        match (c.elems.get(&self.vals, i), &c.dict) {
+        match (self.code_at(c, i), &c.dict) {
             (None, _) => Value::Null,
             (Some(code), Some(d)) => self.entry(d, code as usize).map_or(Value::Null, |e| Value::Keyword(Cow::Owned(e.into_owned()))),
             (Some(code), None) => value_of(&self.spec.kind, code),
+        }
+    }
+
+    /// Row `row`'s code in an encoded scalar column (None: NULL), through the block headers read
+    /// once.
+    #[inline]
+    fn code_at(&self, c: &Coded, row: usize) -> Option<u64> {
+        self.code_in(&c.elems, &self.vals, 0, row)
+    }
+
+    /// The block headers of an encoded column's elements, read on first use.
+    fn heads(&self, c: &Coded) -> &[Head] {
+        self.heads_of(&c.elems, &self.vals, 0)
+    }
+
+    /// The block headers of sequence `seq` (in `b`; `which`: 0 elements, 1 row starts), read once.
+    fn heads_of(&self, seq: &Seq, b: &[u8], which: usize) -> &[Head] {
+        self.heads[which].get_or_init(|| {
+            (0..seq.blocks())
+                .map(|k| match seq.block(b, k) {
+                    Some(blk) => Head { at: blk.words.as_ptr() as usize - b.as_ptr() as usize, min: blk.min, nulls: blk.nulls, width: blk.width as u8 },
+                    None => Head { at: 0, min: 0, nulls: !0, width: 255 },
+                })
+                .collect()
+        })
+    }
+
+    /// Entry `i` of sequence `seq` (in `b`, headers `which`): its code, or None for NULL.
+    fn code_in(&self, seq: &Seq, b: &[u8], which: usize, i: usize) -> Option<u64> {
+        let h = self.heads_of(seq, b, which).get(i / 64)?;
+        let r = i % 64;
+        if h.nulls >> r & 1 == 1 || h.width > 64 || i >= seq.n {
+            return None;
+        }
+        let w = h.width as usize;
+        if w == 0 {
+            return Some(h.min);
+        }
+        let p = (r - (h.nulls & ((1u64 << r) - 1)).count_ones() as usize) * w;
+        let (j, sh) = (p / 64, p % 64);
+        let mut v = word(b, h.at + j * 8)? >> sh;
+        if sh + w > 64 {
+            v |= word(b, h.at + j * 8 + 8)? << (64 - sh);
+        }
+        let v = if w == 64 { v } else { v & ((1 << w) - 1) };
+        Some(h.min.wrapping_add(seq.gcd.wrapping_mul(v)))
+    }
+
+    /// `= ANY` filters (`Cmp`, `In`) and `&&` over an encoded array column, from each row's element
+    /// codes, three-valued as `filter_row`: TRUE if an element passes; else UNKNOWN if an element
+    /// is NULL (or, for `IN` with a NULL constant, the row isn't empty); else FALSE. NULL rows are
+    /// UNKNOWN. None for other filters (they go row by row).
+    fn array_code_filter(&self, c: &Coded, b: u32, f: &crate::Filter, valid: u64) -> Option<(u64, u64)> {
+        use crate::{CmpOp, Filter, RangeOp};
+        let starts = c.starts.as_ref()?;
+        // each test as code ranges [lo, hi), any of which passes; plus whether misses are UNKNOWN
+        let (sets, null_const): (Vec<(u128, u128)>, bool) = match f {
+            Filter::Cmp { op, value, .. } if *value != Value::Null => {
+                let (below, upto) = self.bounds(value)?;
+                (match op {
+                    CmpOp::Eq => vec![(below, upto)],
+                    CmpOp::Ne => vec![(0, below), (upto, u128::MAX)],
+                    CmpOp::Lt => vec![(0, below)],
+                    CmpOp::Le => vec![(0, upto)],
+                    CmpOp::Gt => vec![(upto, u128::MAX)],
+                    CmpOp::Ge => vec![(below, u128::MAX)],
+                }, false)
+            }
+            Filter::In { values, .. } if !values.is_empty() => (values.iter().filter(|v| **v != Value::Null).map(|v| self.bounds(v)).collect::<Option<_>>()?, values.contains(&Value::Null)),
+            Filter::RangeOp { op: RangeOp::Overlaps, value: Value::Multi(els), .. } => (els.iter().filter(|v| **v != Value::Null).map(|v| self.bounds(v)).collect::<Option<_>>()?, false),
+            _ => return None,
+        };
+        let overlap = matches!(f, Filter::RangeOp { .. }); // && never reads a NULL element as UNKNOWN
+        let (mut t, mut u) = (0u64, 0u64);
+        let mut m = valid;
+        while m != 0 {
+            let r = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let row = (b as usize) << 6 | r;
+            let Some(range) = self.elements(c, row) else {
+                u |= 1 << r; // a NULL row
+                continue;
+            };
+            let _ = starts;
+            let (mut hit, mut null_el) = (false, false);
+            for i in range.clone() {
+                match self.code_at(c, i) {
+                    None => null_el = true,
+                    Some(x) => {
+                        let x = x as u128;
+                        if sets.iter().any(|&(lo, hi)| lo <= x && x < hi) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if hit {
+                t |= 1 << r;
+            } else if !overlap && (null_el || (null_const && !range.is_empty())) {
+                u |= 1 << r;
+            }
+        }
+        Some((t, u))
+    }
+
+    /// The codes of block `k`'s rows in `want` into `out` (only those decoded); returns which of
+    /// them are not NULL.
+    fn codes_of(&self, c: &Coded, k: usize, want: u64, out: &mut [u64; 64]) -> u64 {
+        let Some(h) = self.heads(c).get(k).copied() else { return 0 };
+        if h.width > 64 {
+            return 0;
+        }
+        let len = c.elems.n.saturating_sub(k * 64).min(64);
+        let all = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
+        let present = want & all & !h.nulls;
+        let w = h.width as usize;
+        let mask = if w == 64 { !0 } else { (1u64 << w) - 1 };
+        let (mut m, mut got) = (present, present);
+        while m != 0 {
+            let r = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if w == 0 {
+                out[r] = h.min;
+                continue;
+            }
+            let p = (r - (h.nulls & ((1u64 << r) - 1)).count_ones() as usize) * w;
+            let (i, sh) = (p / 64, p % 64);
+            let lo = word(&self.vals, h.at + i * 8);
+            let hi = if sh + w > 64 { word(&self.vals, h.at + i * 8 + 8) } else { Some(0) };
+            match (lo, hi) {
+                (Some(lo), Some(hi)) => {
+                    let v = (lo >> sh | if sh + w > 64 { hi << (64 - sh) } else { 0 }) & mask;
+                    out[r] = h.min.wrapping_add(c.elems.gcd.wrapping_mul(v));
+                }
+                _ => got &= !(1 << r), // corrupt: NULL
+            }
+        }
+        got
+    }
+
+    /// Where `key` is in dictionary `d`: through the expanded entries when there are.
+    fn find(&self, d: &Dict, key: &[u8]) -> Result<usize, usize> {
+        match self.expanded.get_or_init(|| d.expand(&self.vals, EXPAND_RATIO.saturating_mul(self.vals.len()))) {
+            Some(x) => {
+                let at = |i: usize| &x.bytes[if i == 0 { 0 } else { x.ends[i - 1] }..x.ends[i]];
+                let (mut lo, mut hi) = (0, x.ends.len());
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    match at(mid).cmp(key) {
+                        std::cmp::Ordering::Less => lo = mid + 1,
+                        std::cmp::Ordering::Equal => return Ok(mid),
+                        std::cmp::Ordering::Greater => hi = mid,
+                    }
+                }
+                Err(lo)
+            }
+            None => d.find(&self.vals, key),
         }
     }
 
@@ -1076,7 +1234,7 @@ impl ColumnData {
         if word(&self.raw_offs, c.row_nulls + row / 64 * 8).is_none_or(|w| w >> (row % 64) & 1 == 1) {
             return None;
         }
-        let (a, b) = (s.get(&self.raw_offs, row)? as usize, s.get(&self.raw_offs, row + 1)? as usize);
+        let (a, b) = (self.code_in(s, &self.raw_offs, 1, row)? as usize, self.code_in(s, &self.raw_offs, 1, row + 1)? as usize);
         (a <= b && b <= c.elems.n && b - a <= self.vals.len()).then_some(a..b)
     }
 
@@ -1108,7 +1266,7 @@ impl ColumnData {
             0 => match &self.code {
                 None => ColumnData::slice(&self.vals, &self.offs, row),
                 Some(c) => {
-                    return match (c.elems.get(&self.vals, row), &self.spec.kind, self.spec.multi) {
+                    return match (if self.spec.multi { None } else { self.code_at(c, row) }, &self.spec.kind, self.spec.multi) {
                         (_, _, true) => Number::Other,
                         (None, ..) => Number::Null,
                         (Some(x), ColumnKind::Float, _) => Number::Float(float_of(x)),
@@ -1133,7 +1291,7 @@ impl ColumnData {
         match &self.code {
             None => ColumnData::slice(&self.vals, &self.offs, row).first().is_none_or(|&t| t == 0), // `Value::Null`'s tag
             Some(c) if self.spec.multi => self.elements(c, row).is_none(),
-            Some(c) => c.elems.get(&self.vals, row).is_none(),
+            Some(c) => self.code_at(c, row).is_none(),
         }
     }
 
@@ -1279,7 +1437,7 @@ impl ColumnData {
     fn bounds(&self, c: &Value) -> Option<(u128, u128)> {
         let coded = self.code.as_ref()?;
         Some(match (c, &coded.dict) {
-            (Value::Keyword(k), Some(d)) => match d.find(&self.vals, k) {
+            (Value::Keyword(k), Some(d)) => match self.find(d, k) {
                 Ok(i) => (i as u128, i as u128 + 1),
                 Err(i) => (i as u128, i as u128),
             },
@@ -1297,10 +1455,12 @@ impl ColumnData {
     /// rows TRUE and the rows UNKNOWN among `valid`. None when `f` or the column has no code path.
     pub(crate) fn code_filter(&self, b: u32, f: &crate::Filter, valid: u64) -> Option<(u64, u64)> {
         use crate::{CmpOp, Filter};
-        let coded = self.code.as_ref().filter(|_| !self.spec.multi)?;
-        let blk = coded.elems.block(&self.vals, b as usize)?;
+        let coded = self.code.as_ref()?;
+        if self.spec.multi {
+            return self.array_code_filter(coded, b, f, valid);
+        }
         let mut codes = [0u64; 64];
-        let present = blk.codes(&mut codes) & valid;
+        let present = self.codes_of(coded, b as usize, valid, &mut codes);
         let nulls = valid & !present;
         fn rows(codes: &[u64; 64], present: u64, test: impl Fn(u64) -> bool) -> u64 {
             let (mut t, mut m) = (0u64, present);
@@ -1335,7 +1495,7 @@ impl ColumnData {
             }
             Filter::Prefix { prefix, .. } => {
                 let d = coded.dict.as_ref()?;
-                let lo = match d.find(&self.vals, prefix) {
+                let lo = match self.find(d, prefix) {
                     Ok(i) | Err(i) => i as u128,
                 };
                 // the first entry past every one starting with `prefix`
@@ -1347,7 +1507,7 @@ impl ColumnData {
                     None => d.len() as u128,
                     Some(last) => {
                         *last += 1;
-                        match d.find(&self.vals, &next) {
+                        match self.find(d, &next) {
                             Ok(i) | Err(i) => i as u128,
                         }
                     }
@@ -1386,7 +1546,8 @@ impl ColumnData {
     /// refuses it), so crafted bytes can't amplify.
     fn elements_of(&self, c: &Coded, r: std::ops::Range<usize>, cache: bool) -> Option<Vec<Value<'_>>> {
         let (mut out, mut bytes, mut over) = (Vec::with_capacity(r.len()), 0usize, false);
-        c.elems.each(&self.vals, r, &mut |code| {
+        r.for_each(|i| {
+            let code = self.code_at(c, i);
             if over {
                 return;
             }
@@ -1518,7 +1679,8 @@ pub(crate) fn merge_column_needs(columns: &[Option<&ColumnData>], live: usize) -
         _ if c.spec.multi => (0..c.rows).map(|r| c.width(r)).sum(),
         _ => c.rows,
     }).sum();
-    let stats = (live / 64 + elements / 64 + 4) * 2 * std::mem::size_of::<Stat>();
+    // the output's block statistics, and each input's block headers (read once, while read)
+    let stats = (live / 64 + elements / 64 + 4) * 2 * std::mem::size_of::<Stat>() + (columns.iter().flatten().map(|c| c.rows).sum::<usize>() / 64 + elements / 64 + 2 * columns.len()) * std::mem::size_of::<Head>();
     let dict = if columns.iter().flatten().any(|c| c.spec.kind == ColumnKind::Keyword) {
         let entries: usize = columns.iter().flatten().map(|c| c.code.as_ref().and_then(|k| k.dict).map_or(0, |d| d.n)).sum();
         let plain: usize = columns.iter().flatten().filter(|c| c.code.is_none()).map(|c| if c.spec.multi { (0..c.rows).map(|r| c.width(r)).sum() } else { c.rows }).sum();

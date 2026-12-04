@@ -1127,7 +1127,7 @@ fn filter_tri_all(idx: &Index, b: u32, f: &Filter, mask: u64) -> Tri {
             if let Some(t) = summarized(b, col, f, valid) {
                 return t;
             }
-            if let Some((t, u)) = col.code_filter(b, f, valid) {
+            if let Some((t, u)) = col.code_filter(b, f, valid & mask) {
                 return Tri { t, u };
             }
         }

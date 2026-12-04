@@ -761,6 +761,9 @@ mod encoded {
             out.push(Filter::In { col: c, values: vec![cs[2].clone(), Value::Null] });
             if c >= 6 {
                 out.push(Filter::ArrayOp { col: c, op: ArrayOp::Contains, values: Some(cs[1..3].to_vec()) });
+                out.push(Filter::RangeOp { col: c, op: bitbm25::RangeOp::Overlaps, value: Value::Multi(Cow::Owned(cs[1..4].to_vec())) });
+                out.push(Filter::RangeOp { col: c, op: bitbm25::RangeOp::Overlaps, value: Value::Multi(Cow::Owned(vec![cs[0].clone(), Value::Null])) });
+                out.push(Filter::In { col: c, values: vec![Value::Null] });
             }
             if c == 5 || c == 7 {
                 for p in [&b""[..], b"a", b"a\xff", b"r", b"\xff", b"\xff\xff\xff", b"zz"] {
