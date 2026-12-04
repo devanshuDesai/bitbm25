@@ -340,5 +340,31 @@ mod tests {
         assert_ne!(bytes_of("m_a"), bytes_of("m_k1"), "per-field k1 reaches the segment");
         assert_ne!(bytes_of("m_a"), bytes_of("m_sa"), "the search analyzer reaches the segment");
     }
+
+    // ---- Task 10: HOT and the one-field path, pinned ----
+
+    #[pg_test]
+    fn covered_update_not_hot() {
+        Spi::run(
+            "CREATE TABLE h (id int, body text, price int4, note text) WITH (fillfactor = 50);
+             INSERT INTO h SELECT i, 'body ' || i, i, 'n' FROM generate_series(1, 10) i;
+             CREATE INDEX h_idx ON h USING bitbm25 (body, price)",
+        )
+        .unwrap();
+        let hot = || Spi::get_one::<i64>("SELECT pg_stat_get_xact_tuples_hot_updated('h'::regclass)").unwrap().unwrap();
+        let before = hot();
+        Spi::run("UPDATE h SET price = price + 1 WHERE id = 1").unwrap();
+        assert_eq!(hot(), before, "an update of a covered column is not HOT");
+        Spi::run("UPDATE h SET note = 'm' WHERE id = 2").unwrap();
+        assert_eq!(hot(), before + 1, "an update of an unindexed column is HOT");
+    }
+
+    #[pg_test]
+    fn one_field_aminsert_no_extra_lookups() {
+        Spi::run("CREATE TABLE t (id int, body text); CREATE INDEX t_idx ON t USING bitbm25 (body); INSERT INTO t VALUES (0, 'warm')").unwrap();
+        let before = crate::testing::descriptor_reads();
+        Spi::run("INSERT INTO t SELECT i, 'body ' || i FROM generate_series(1, 1000) i").unwrap();
+        assert!(crate::testing::descriptor_reads() - before <= 1, "the descriptor is read from pages at most once over 1,000 inserts");
+    }
 }
 
