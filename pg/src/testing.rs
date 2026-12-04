@@ -346,6 +346,14 @@ mod bitbm25 {
         crate::scan::plan::LAST_TREE.with(|t| t.borrow().clone()).expect("no bitbm25 tree was planned")
     }
 
+    /// Plans `sql` and returns how many planner NOTICEs it emitted.
+    #[pg_extern]
+    fn test_planner_notices(sql: &str) -> i64 {
+        let before = crate::scan::plan::NOTICES.load(std::sync::atomic::Ordering::Relaxed);
+        Spi::run(&format!("EXPLAIN (COSTS OFF) {sql}")).unwrap();
+        (crate::scan::plan::NOTICES.load(std::sync::atomic::Ordering::Relaxed) - before) as i64
+    }
+
     #[pg_extern]
     fn test_tree(sql: &str) -> String {
         planned_tree(sql).display()

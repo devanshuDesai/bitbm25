@@ -103,7 +103,6 @@ pub(crate) unsafe fn create_upper_paths(root: *mut pg_sys::PlannerInfo, stage: p
         if !is_count_star {
             return;
         }
-        let index = Private::from_list((*scan.cast::<pg_sys::CustomPath>()).custom_private).index;
         let clause = (*restrictions.get_ptr(0).unwrap()).clause;
         // only `x ==> q` itself is counted by the index (any other restriction runs the Aggregate)
         let Some(op) = crate::scan::match_operators() else { return };
@@ -121,7 +120,9 @@ pub(crate) unsafe fn create_upper_paths(root: *mut pg_sys::PlannerInfo, stage: p
         // the scan's own cost: the Aggregate over the scan costs that and more
         (*p).path.startup_cost = (*scan).total_cost;
         (*p).path.total_cost = (*scan).total_cost;
-        let mut private = PgList::<pg_sys::Node>::from_pg(Private { index, ordered: false, score_used: false }.to_list());
+        let mut scan_private = Private::from_list((*scan.cast::<pg_sys::CustomPath>()).custom_private);
+        (scan_private.keys, scan_private.scores) = (Vec::new(), Vec::new());
+        let mut private = PgList::<pg_sys::Node>::from_pg(scan_private.to_list());
         private.push(pg_sys::makeInteger((*rte).relid.to_u32() as i64 as _).cast());
         private.push(query);
         (*p).custom_private = private.into_pg();
@@ -194,7 +195,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, _estate: *
         let s = node.cast::<CountState>();
         let cs = (*node).ss.ps.plan.cast::<pg_sys::CustomScan>();
         let private = PgList::<pg_sys::Node>::from_pg((*cs).custom_private);
-        let heap = pg_sys::Oid::from((*private.get_ptr(3).unwrap().cast::<pg_sys::Integer>()).ival as u32);
+        let heap = pg_sys::Oid::from((*private.get_ptr(1).unwrap().cast::<pg_sys::Integer>()).ival as u32);
         (*s).heap = pg_sys::table_open(heap, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
         (*s).index = pg_sys::index_open(Private::from_list((*cs).custom_private).index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
         crate::am::check_shape((*s).index);

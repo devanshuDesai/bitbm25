@@ -96,4 +96,18 @@ mod bitbm25 {
     fn score(tid: pg_sys::ItemPointerData) -> Option<f32> {
         crate::scan::exec::score(tid)
     }
+
+    /// `bitbm25.score(t.ctid)` bound by the planner to the scan of `t` (key `k`): internal; the
+    /// planner writes it in place of `score`, and EXPLAIN VERBOSE shows it.
+    #[pg_extern(stable, parallel_unsafe)]
+    fn score_bound(tid: pg_sys::ItemPointerData, k: i64) -> Option<f32> {
+        crate::scan::exec::score_bound(tid, k)
+    }
+
+    /// A `==>`'s value for the current row of the scan with key `s` (leaf `i`): internal; the
+    /// planner writes it in place of a `==>` the scan doesn't imply (ruling R1). NULL is UNKNOWN.
+    #[pg_extern(stable, parallel_unsafe)]
+    fn leaf(s: i64, i: i32) -> Option<bool> {
+        crate::scan::exec::leaf(s, i)
+    }
 }

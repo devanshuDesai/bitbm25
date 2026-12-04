@@ -30,3 +30,6 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [tinql-unsupported-construct](tinql-unsupported-construct.md) | 0A000 | The query uses a TINQL construct this version doesn't support |
 | [value-out-of-range](value-out-of-range.md) | 22003 | A value is outside the range its kind holds |
 | [weight-out-of-range](weight-out-of-range.md) | 22003 | A query weight is not finite or out of range |
+| [score-unbound](score-unbound.md) | 0A000 | A bitbm25 |
+| [matcher-scan-disabled](matcher-scan-disabled.md) | 0A000 | A ==> sits under OR beside a restriction the index doesn't evaluate (or only inside such a restriction), so every row may match, and bitbm25 |
+| [leaves-on-several-indexes](leaves-on-several-indexes.md) | 0A000 | The query searches columns that no single bitbm25 index covers together |

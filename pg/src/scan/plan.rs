@@ -1,14 +1,19 @@
-//! Planning the custom scan (spec "Planning"): for a plain table with a top-level `col ==> q`, the
-//! hook replaces the table's paths with custom scan paths over the one eligible bitbm25 index: one
-//! unordered, and one ordered by `bitbm25.score(ctid) DESC` when the query asks for that order, so
-//! no Sort is needed and `LIMIT` stops the scan early. Other restrictions become filters.
+//! Planning the custom scan (spec "The predicate plan", "Index choice"; plan Task 7). For a plain
+//! table with `==>` anywhere in its restrictions, the hook chooses the one bitbm25 index that
+//! covers every leaf, builds the restriction tree for it, binds the table's `bitbm25.score` calls
+//! to its scan, and replaces the table's paths with the scan's: unordered, ordered by the query's
+//! sort keys the scan supplies, or the matcher scan when the index can't narrow the tree. A table
+//! with no `==>` but filters on a covering index gets filter-only paths beside its others.
 
-use std::ffi::{c_void, CStr};
+use std::ffi::{c_void, CStr, CString};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 
+use bitbm25::SortKey;
 use pgrx::prelude::*;
 use pgrx::{PgList, PgRelation};
 
-use super::{match_operators, score_function, MatchOps};
+use super::pred::{PlanPred, Tree};
+use super::{match_operators, MatchOps};
 
 pub(crate) static mut PATH_METHODS: pg_sys::CustomPathMethods =
     pg_sys::CustomPathMethods { CustomName: c"bitbm25".as_ptr(), PlanCustomPath: Some(plan_custom_path), ReparameterizeCustomPathByChild: None };
@@ -21,31 +26,134 @@ pub(crate) fn register() {
     unsafe { pg_sys::RegisterCustomScanMethods(&raw const SCAN_METHODS) }
 }
 
-/// What planning decided, kept in `custom_private` as Integer nodes.
+pub(crate) static ENABLE_MATCHER_SCAN: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(true);
+pub(crate) static PLANNER_WARNINGS: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
+
+/// Registers the planner's settings, in `_PG_init`.
+pub(crate) fn register_gucs() {
+    pgrx::GucRegistry::define_bool_guc(
+        c"bitbm25.enable_matcher_scan",
+        c"Lets a query whose bitbm25 index can't narrow it run as a matcher scan (a heap scan that tests each row).",
+        c"Off: such queries raise an error instead.",
+        &ENABLE_MATCHER_SCAN,
+        pgrx::GucContext::Userset,
+        pgrx::GucFlags::default(),
+    );
+    pgrx::GucRegistry::define_bool_guc(
+        c"bitbm25.planner_warnings",
+        c"Emits a NOTICE whenever the planner takes a slower bitbm25 path, and why.",
+        c"A restriction not pushed down, a matcher scan, a LIMIT not used to stop the scan.",
+        &PLANNER_WARNINGS,
+        pgrx::GucContext::Userset,
+        pgrx::GucFlags::default(),
+    );
+}
+
+/// How the scan runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Row = 0,
+    Matcher = 1,
+}
+
+/// What planning decided, kept as one `bytea` Const in `custom_private` (copyObject-able).
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Private {
     pub(crate) index: pg_sys::Oid,
-    pub(crate) ordered: bool,
-    pub(crate) score_used: bool,
+    pub(crate) mode: Mode,
+    pub(crate) keys: Vec<SortKey>,
+    /// The sort keys as EXPLAIN shows them.
+    pub(crate) key_names: Vec<String>,
+    /// LIMIT + OFFSET when the scan may stop by them (`bounded`), else -1.
+    pub(crate) k: i64,
+    /// The binding keys of the `bitbm25.score` calls bound to this scan.
+    pub(crate) scores: Vec<i64>,
+    /// This scan's key, for `bitbm25.leaf(S, i)` in its quals.
+    pub(crate) scan_key: i64,
+    pub(crate) tree: Tree,
 }
 
 impl Private {
-    pub(crate) unsafe fn to_list(&self) -> *mut pg_sys::List {
-        let mut l = PgList::<pg_sys::Node>::new();
-        // SAFETY: Integer nodes; the oid's bits fit an i32.
-        unsafe {
-            l.push(pg_sys::makeInteger(self.index.to_u32() as i32).cast());
-            l.push(pg_sys::makeInteger(self.ordered as i32).cast());
-            l.push(pg_sys::makeInteger(self.score_used as i32).cast());
-        }
-        l.into_pg()
+    pub(crate) fn ordered(&self) -> bool {
+        !self.keys.is_empty()
     }
 
-    pub(crate) unsafe fn from_list(l: *mut pg_sys::List) -> Private {
-        // SAFETY: a list `to_list` made.
+    pub(crate) fn score_used(&self) -> bool {
+        !self.scores.is_empty()
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut o = Vec::new();
+        o.extend_from_slice(&self.index.to_u32().to_le_bytes());
+        o.push(self.mode as u8);
+        o.extend_from_slice(&(self.keys.len() as u16).to_le_bytes());
+        for (k, name) in self.keys.iter().zip(&self.key_names) {
+            match k {
+                SortKey::Score => o.extend_from_slice(&[0, 0, 0, 0, 0]),
+                SortKey::Column { col, desc, nulls_first } => {
+                    o.push(1);
+                    o.extend_from_slice(&col.to_le_bytes());
+                    o.extend_from_slice(&[*desc as u8, *nulls_first as u8]);
+                }
+            }
+            o.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            o.extend_from_slice(name.as_bytes());
+        }
+        o.extend_from_slice(&self.k.to_le_bytes());
+        o.extend_from_slice(&(self.scores.len() as u16).to_le_bytes());
+        for s in &self.scores {
+            o.extend_from_slice(&s.to_le_bytes());
+        }
+        o.extend_from_slice(&self.scan_key.to_le_bytes());
+        o.extend_from_slice(&self.tree.encode());
+        o
+    }
+
+    fn decode(b: &[u8]) -> Private {
+        let mut at = 0;
+        let mut take = |n: usize| {
+            let s = &b[at..at + n];
+            at += n;
+            s
+        };
+        let index = pg_sys::Oid::from(u32::from_le_bytes(take(4).try_into().unwrap()));
+        let mode = if take(1)[0] == 1 { Mode::Matcher } else { Mode::Row };
+        let n = u16::from_le_bytes(take(2).try_into().unwrap());
+        let (mut keys, mut key_names) = (Vec::new(), Vec::new());
+        for _ in 0..n {
+            let k = take(5);
+            keys.push(if k[0] == 0 { SortKey::Score } else { SortKey::Column { col: u16::from_le_bytes([k[1], k[2]]), desc: k[3] != 0, nulls_first: k[4] != 0 } });
+            let len = u32::from_le_bytes(take(4).try_into().unwrap()) as usize;
+            key_names.push(String::from_utf8_lossy(take(len)).into_owned());
+        }
+        let k = i64::from_le_bytes(take(8).try_into().unwrap());
+        let ns = u16::from_le_bytes(take(2).try_into().unwrap());
+        let scores = (0..ns).map(|_| i64::from_le_bytes(take(8).try_into().unwrap())).collect();
+        let scan_key = i64::from_le_bytes(take(8).try_into().unwrap());
+        let tree = Tree::decode(&b[at..]);
+        Private { index, mode, keys, key_names, k, scores, scan_key, tree }
+    }
+
+    /// A one-element list holding the encoding as a `bytea` Const.
+    pub(crate) unsafe fn to_list(&self) -> *mut pg_sys::List {
+        let bytes = self.encode();
+        // SAFETY: a bytea datum of our bytes, palloc'd.
         unsafe {
-            let l = PgList::<pg_sys::Integer>::from_pg(l);
-            let n = |i: usize| (*l.get_ptr(i).expect("three entries")).ival;
-            Private { index: pg_sys::Oid::from(n(0) as u32), ordered: n(1) != 0, score_used: n(2) != 0 }
+            let d = bytes.as_slice().into_datum().unwrap();
+            let c = pg_sys::makeConst(pg_sys::BYTEAOID, -1, pg_sys::InvalidOid, -1, d, false, false);
+            let mut l = PgList::<pg_sys::Node>::new();
+            l.push(c.cast());
+            l.into_pg()
+        }
+    }
+
+    /// The Private in the first element of `l` (a list `to_list` made, maybe followed by more).
+    pub(crate) unsafe fn from_list(l: *mut pg_sys::List) -> Private {
+        // SAFETY: the first element is the bytea Const `to_list` made.
+        unsafe {
+            let c = PgList::<pg_sys::Node>::from_pg(l).get_ptr(0).expect("a Private").cast::<pg_sys::Const>();
+            let bytes = <&[u8] as FromDatum>::from_polymorphic_datum((*c).constvalue, false, pg_sys::BYTEAOID).unwrap_or(&[]);
+            Private::decode(bytes)
         }
     }
 }
@@ -67,112 +175,30 @@ unsafe fn is_match(c: *mut pg_sys::Node, op: MatchOps) -> bool {
     unsafe { !c.is_null() && tag(c) == pg_sys::NodeTag::T_OpExpr && op.has((*c.cast::<pg_sys::OpExpr>()).opno) }
 }
 
-#[pg_guard]
-unsafe extern "C-unwind" fn contains_walker(node: *mut pg_sys::Node, op: *mut c_void) -> bool {
-    // SAFETY: Postgres's expression walker protocol; `op` points at the operators.
-    unsafe {
-        if node.is_null() {
-            return false;
-        }
-        if is_match(node, *op.cast::<MatchOps>()) {
-            return true;
-        }
-        pg_sys::expression_tree_walker_impl(node, Some(contains_walker), op)
+/// Every `==>` in `node`.
+unsafe fn matches_in(node: *mut pg_sys::Node, op: MatchOps) -> Vec<*mut pg_sys::OpExpr> {
+    struct Cx {
+        op: MatchOps,
+        out: Vec<*mut pg_sys::OpExpr>,
     }
-}
-
-/// Whether `==>` appears anywhere in `node`.
-unsafe fn contains(node: *mut pg_sys::Node, op: MatchOps) -> bool {
-    let mut op = op;
-    // SAFETY: as in `contains_walker`.
-    unsafe { contains_walker(node, (&mut op as *mut MatchOps).cast()) }
-}
-
-#[pg_guard]
-unsafe extern "C-unwind" fn score_walker(node: *mut pg_sys::Node, f: *mut c_void) -> bool {
-    // SAFETY: as above; `f` points at the score function's oid.
-    unsafe {
-        if node.is_null() {
-            return false;
-        }
-        if tag(node) == pg_sys::NodeTag::T_FuncExpr && (*node.cast::<pg_sys::FuncExpr>()).funcid == *f.cast::<pg_sys::Oid>() {
-            return true;
-        }
-        pg_sys::expression_tree_walker_impl(node, Some(score_walker), f)
-    }
-}
-
-/// Whether the query's target list or quals call `bitbm25.score` (ORDER BY keys are target entries).
-unsafe fn uses_score(root: *mut pg_sys::PlannerInfo) -> bool {
-    let Some(mut f) = score_function() else { return false };
-    // SAFETY: the query being planned.
-    // and its quals: a flattened subquery's `WHERE s > 0` puts the score in a qual of the scan
-    unsafe {
-        let parse = (*root).parse;
-        let f = (&mut f as *mut pg_sys::Oid).cast();
-        score_walker((*parse).targetList.cast(), f) || score_walker((*parse).jointree.cast(), f) || score_walker((*parse).returningList.cast(), f)
-    }
-}
-
-/// The scans that use the score in the planning under way (reset by `planner` below).
-static mut SCORED: u32 = 0;
-
-static mut PREV_PLANNER: pg_sys::planner_hook_type = None;
-
-/// Postgres's planner hook: each top-level planning starts with no scored scan counted.
-#[pg_guard]
-unsafe extern "C-unwind" fn planner(parse: *mut pg_sys::Query, text: *const std::ffi::c_char, options: std::ffi::c_int, params: pg_sys::ParamListInfo) -> *mut pg_sys::PlannedStmt {
-    // SAFETY: the previous hook, or the standard planner, with the same arguments.
-    unsafe {
-        let outer = SCORED;
-        SCORED = 0;
-        let plan = match PREV_PLANNER {
-            Some(prev) => prev(parse, text, options, params),
-            None => pg_sys::standard_planner(parse, text, options, params),
-        };
-        SCORED = outer; // a planning nested in another (SPI from a function) leaves it as it was
-        plan
-    }
-}
-
-/// Installs `planner`, in `_PG_init`, chained after any previous planner hook.
-pub(crate) fn install_planner_hook() {
-    // SAFETY: once per backend, before any planning this hook could see.
-    unsafe {
-        PREV_PLANNER = pg_sys::planner_hook;
-        pg_sys::planner_hook = Some(planner);
-    }
-}
-
-/// Whether the query's first sort key is `bitbm25.score(<this rel>.ctid) DESC`.
-unsafe fn wants_score_order(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> Option<*mut pg_sys::PathKey> {
-    let f = score_function()?;
-    // SAFETY: the planner's query pathkeys and their equivalence classes.
-    unsafe {
-        let keys = PgList::<pg_sys::PathKey>::from_pg((*root).query_pathkeys);
-        let pk = keys.get_ptr(0)?;
-        #[cfg(feature = "pg17")]
-        let desc = (*pk).pk_strategy == pg_sys::BTGreaterStrategyNumber as i32;
-        #[cfg(not(feature = "pg17"))]
-        let desc = (*pk).pk_cmptype == pg_sys::CompareType::COMPARE_GT;
-        if !desc {
-            return None;
-        }
-        let members = PgList::<pg_sys::EquivalenceMember>::from_pg((*(*pk).pk_eclass).ec_members);
-        let ours = members.iter_ptr().any(|m| {
-            let e = (*m).em_expr.cast::<pg_sys::Node>();
-            if tag(e) != pg_sys::NodeTag::T_FuncExpr || (*e.cast::<pg_sys::FuncExpr>()).funcid != f {
+    #[pg_guard]
+    unsafe extern "C-unwind" fn walk(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+        // SAFETY: Postgres's expression walker protocol; `cx` is a Cx.
+        unsafe {
+            if node.is_null() {
                 return false;
             }
-            let args = PgList::<pg_sys::Node>::from_pg((*e.cast::<pg_sys::FuncExpr>()).args);
-            args.get_ptr(0).is_some_and(|a| {
-                tag(a) == pg_sys::NodeTag::T_Var
-                    && (*a.cast::<pg_sys::Var>()).varno as u32 == (*rel).relid
-                    && (*a.cast::<pg_sys::Var>()).varattno == pg_sys::SelfItemPointerAttributeNumber as i16
-            })
-        });
-        ours.then_some(pk)
+            let c = &mut *cx.cast::<Cx>();
+            if is_match(node, c.op) {
+                c.out.push(node.cast());
+            }
+            pg_sys::expression_tree_walker_impl(node, Some(walk), cx)
+        }
     }
+    let mut cx = Cx { op, out: Vec::new() };
+    // SAFETY: as above.
+    unsafe { walk(node, (&mut cx as *mut Cx).cast()) };
+    cx.out
 }
 
 fn name_of(oid: pg_sys::Oid) -> String {
@@ -180,6 +206,108 @@ fn name_of(oid: pg_sys::Oid) -> String {
     unsafe {
         let n = pg_sys::get_rel_name(oid);
         if n.is_null() { oid.to_u32().to_string() } else { CStr::from_ptr(n).to_string_lossy().into_owned() }
+    }
+}
+
+/// Keys for score bindings and scans, unique in this backend.
+static NEXT_KEY: AtomicI64 = AtomicI64::new(1);
+
+fn next_key() -> i64 {
+    NEXT_KEY.fetch_add(1, Relaxed)
+}
+
+/// Planner NOTICEs emitted in this backend (tests).
+pub(crate) static NOTICES: AtomicU64 = AtomicU64::new(0);
+
+fn warn(what: String) {
+    if PLANNER_WARNINGS.get() {
+        NOTICES.fetch_add(1, Relaxed);
+        pgrx::notice!("bitbm25: {what}");
+    }
+}
+
+/// The settings of `index`'s field that `left` searches: (analyzer, search analyzer, k1, b).
+unsafe fn field_settings(index: *mut pg_sys::IndexOptInfo, left: *mut pg_sys::Node) -> (String, String, u64, u64) {
+    // SAFETY: the planner's index info and a locked index.
+    unsafe {
+        let r = PgRelation::with_lock((*index).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
+        let d = crate::descriptor::read_descriptor(&r, &crate::page::meta::read_meta(&r));
+        let col = (0..(*index).nkeycolumns).find(|&c| pg_sys::match_index_to_operand(left, c, index)).map(|c| c as i16 + 1);
+        match col.and_then(|c| d.base.fields.iter().find(|f| f.column == c)) {
+            Some(f) => (f.analyzer.clone(), f.search_analyzer.clone(), f.k1.to_bits(), f.b.to_bits()),
+            None => (d.base.json_analyzer.clone(), String::new(), 0, 0),
+        }
+    }
+}
+
+/// The index every `==>` of `rel` is answered by (spec "Index choice"): retired indexes and
+/// partial ones whose predicate isn't implied are left out; candidates must agree on each field's
+/// settings; the winner covers every leaf, then the most filters, then the fewest pages, then the
+/// lowest oid.
+unsafe fn choose_index(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, rte: *mut pg_sys::RangeTblEntry, op: MatchOps, lefts: &[*mut pg_sys::Node]) -> *mut pg_sys::IndexOptInfo {
+    // SAFETY: the planner's structures for this relation.
+    unsafe {
+        let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
+        let all: Vec<*mut pg_sys::IndexOptInfo> = PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).iter_ptr().filter(|&i| (*i).relam == am).collect();
+        // every bitbm25 index considered goes into the plan's dependencies: ALTER INDEX ... SET
+        // (retired) on any of them replans cached statements
+        for &i in &all {
+            (*(*root).glob).relationOids = pg_sys::lappend_oid((*(*root).glob).relationOids, (*i).indexoid);
+        }
+        let live: Vec<_> = all.iter().copied().filter(|&i| !crate::options::is_retired(&PgRelation::with_lock((*i).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE))).collect();
+        let relid = (*rte).relid;
+        for &left in lefts {
+            let candidates: Vec<_> = live.iter().copied().filter(|&i| crate::scan::pred::leaf_matches(i, left)).collect();
+            let eligible: Vec<_> = candidates.iter().copied().filter(|&i| (*i).indpred.is_null() || (*i).predOK).collect();
+            let column = if tag(left) == pg_sys::NodeTag::T_Var {
+                let a = pg_sys::get_attname(relid, (*left.cast::<pg_sys::Var>()).varattno, true);
+                if a.is_null() { "?".into() } else { CStr::from_ptr(a).to_string_lossy().into_owned() }
+            } else {
+                "(expression)".into()
+            };
+            if eligible.is_empty() {
+                let d = crate::diag::Diag::new("operator-without-index", PgSqlErrorCode::ERRCODE_UNDEFINED_OBJECT, format!("==> on {}.{column} needs a bitbm25 index on that column", name_of(relid)));
+                match candidates.first() {
+                    Some(&p) => d
+                        .detail(format!("the partial index {} does not cover this query", name_of((*p).indexoid)))
+                        .hint("Add the partial index's predicate to the query, or create a bitbm25 index without one.")
+                        .raise(),
+                    None => d.hint(format!("CREATE INDEX ON {} USING bitbm25 ({column})", name_of(relid))).raise(),
+                }
+            }
+            let first = field_settings(eligible[0], left);
+            if let Some(&other) = eligible.iter().find(|&&i| field_settings(i, left) != first) {
+                let mut names = [name_of((*eligible[0]).indexoid), name_of((*other).indexoid)];
+                names.sort();
+                crate::diag::Diag::new("index-settings-conflict", PgSqlErrorCode::ERRCODE_AMBIGUOUS_PARAMETER, format!("bitbm25 indexes {} and {} on {}.{column} have different settings; drop one", names[0], names[1], name_of(relid)))
+                    .hint(format!("Drop one, or take one out of planning: ALTER INDEX {} SET (retired = true).", names[1]))
+                    .raise();
+            }
+        }
+        let covering: Vec<_> = live.iter().copied().filter(|&i| ((*i).indpred.is_null() || (*i).predOK) && lefts.iter().all(|&l| crate::scan::pred::leaf_matches(i, l))).collect();
+        if covering.is_empty() {
+            crate::diag::Diag::new("leaves-on-several-indexes", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("the ==> predicates on table {} need different bitbm25 indexes, which is not supported yet", name_of(relid)))
+                .hint("Create one bitbm25 index over every column the query searches: CREATE INDEX ON <table> USING bitbm25 (<col1>, <col2>, ...).")
+                .raise();
+        }
+        if covering.len() == 1 {
+            return covering[0];
+        }
+        let filters = |i: *mut pg_sys::IndexOptInfo| {
+            let r = PgRelation::with_lock((*i).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
+            let d = crate::descriptor::read_descriptor(&r, &crate::page::meta::read_meta(&r));
+            count_filters(&crate::scan::pred::build(root, rel, i, &d, op).tree.pred)
+        };
+        *covering.iter().max_by_key(|&&i| (filters(i), std::cmp::Reverse((*i).pages), std::cmp::Reverse((*i).indexoid.to_u32()))).unwrap()
+    }
+}
+
+fn count_filters(p: &PlanPred) -> usize {
+    match p {
+        PlanPred::Filter { .. } => 1,
+        PlanPred::And(v) | PlanPred::Or(v) => v.iter().map(count_filters).sum(),
+        PlanPred::Not(c) => count_filters(c),
+        _ => 0,
     }
 }
 
@@ -192,25 +320,13 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             return;
         }
         let joins = PgList::<pg_sys::RestrictInfo>::from_pg((*rel).joininfo);
-        if joins.iter_ptr().any(|r| contains((*r).clause.cast(), op)) {
+        if joins.iter_ptr().any(|r| !matches_in((*r).clause.cast(), op).is_empty()) {
             unsupported("query text from another table");
         }
         let restrictions = PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo);
-        let mut top = Vec::new();
-        let mut any = false;
-        for r in restrictions.iter_ptr() {
-            let c = (*r).clause.cast::<pg_sys::Node>();
-            if is_match(c, op) {
-                top.push(c.cast::<pg_sys::OpExpr>());
-            }
-            any |= contains(c, op);
-        }
-        if !any {
-            return;
-        }
-        if top.is_empty() {
-            // ==> only under OR or NOT: the tree is built (and planned from Task 7 on)
-            record_tree(root, rel, op, None);
+        let leaves: Vec<*mut pg_sys::OpExpr> = restrictions.iter_ptr().flat_map(|r| matches_in((*r).clause.cast(), op)).collect();
+        if leaves.is_empty() {
+            filter_only_paths(root, rel, rte, op);
             return;
         }
         // (the parent's own index is no index of its children's rows, and a partitioned table's
@@ -221,94 +337,306 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         if !(*(*root).parse).onConflict.is_null() {
             unsupported("==> in INSERT ... ON CONFLICT");
         }
-        let args = PgList::<pg_sys::Node>::from_pg((*top[0]).args);
-        let (left, right) = (args.get_ptr(0).unwrap(), args.get_ptr(1).unwrap());
-        if !pg_sys::pull_varnos(root, right).is_null() { // an empty Bitmapset is a null pointer
-            unsupported("query text from another table");
-        }
-
-        // the eligible indexes
-        let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
-        let indexes = PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist);
-        let candidates: Vec<*mut pg_sys::IndexOptInfo> =
-            indexes.iter_ptr().filter(|&i| (*i).relam == am && crate::scan::pred::leaf_matches(i, left)).collect();
-        let eligible: Vec<*mut pg_sys::IndexOptInfo> = candidates.iter().copied().filter(|&i| (*i).indpred.is_null() || (*i).predOK).collect();
-        let relid = (*rte).relid;
-        if eligible.is_empty() {
-            let column = if tag(left) == pg_sys::NodeTag::T_Var {
-                let a = pg_sys::get_attname(relid, (*left.cast::<pg_sys::Var>()).varattno, true);
-                if a.is_null() { "?".into() } else { CStr::from_ptr(a).to_string_lossy().into_owned() }
-            } else {
-                "(expression)".into()
-            };
-            let msg = format!("==> on {}.{column} needs a bitbm25 index on that column", name_of(relid));
-            let d = crate::diag::Diag::new("operator-without-index", PgSqlErrorCode::ERRCODE_UNDEFINED_OBJECT, msg);
-            match candidates.first() {
-                Some(&p) => d
-                    .detail(format!("the partial index {} does not cover this query", name_of((*p).indexoid)))
-                    .hint("Add the partial index's predicate to the query, or create a bitbm25 index without one.")
-                    .raise(),
-                None => d.hint(format!("CREATE INDEX ON {} USING bitbm25 ({column})", name_of(relid))).raise(),
-            }
-        }
-        let settings = |i: *mut pg_sys::IndexOptInfo| {
-            let r = PgRelation::with_lock((*i).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
-            let o = crate::options::from_relation(&r);
-            (o.analyzer.to_string(), o.params.k1.to_bits(), o.params.b.to_bits(), o.tuning)
-        };
-        let first = settings(eligible[0]);
-        if let Some(&other) = eligible.iter().find(|&&i| settings(i) != first) {
-            let column = if tag(left) == pg_sys::NodeTag::T_Var {
-                let a = pg_sys::get_attname(relid, (*left.cast::<pg_sys::Var>()).varattno, true);
-                if a.is_null() { "?".into() } else { CStr::from_ptr(a).to_string_lossy().into_owned() }
-            } else {
-                "(expression)".into()
-            };
-            let mut names = [name_of((*eligible[0]).indexoid), name_of((*other).indexoid)];
-            names.sort();
-            crate::diag::Diag::new("index-settings-conflict", PgSqlErrorCode::ERRCODE_AMBIGUOUS_PARAMETER, format!("bitbm25 indexes {} and {} on {}.{column} have different settings; drop one", names[0], names[1], name_of(relid)))
-                .hint(format!("Drop one, or take one out of planning: ALTER INDEX {} SET (retired = true).", names[1]))
-                .raise();
-        }
-        let chosen = *eligible.iter().min_by_key(|&&i| ((*i).pages, (*i).indexoid.to_u32())).unwrap();
-        let index = (*chosen).indexoid;
-        check_built_with(index);
-        record_tree(root, rel, op, Some(chosen));
-        (*(*root).glob).relationOids = pg_sys::lappend_oid((*(*root).glob).relationOids, index);
-
-        let score_used = uses_score(root);
-        if score_used {
-            SCORED += 1;
-            if SCORED > 1 {
-                unsupported("bitbm25.score with two bitbm25 scans in one query");
-            }
-        }
+        let lefts: Vec<*mut pg_sys::Node> = leaves.iter().map(|&o| PgList::<pg_sys::Node>::from_pg((*o).args).get_ptr(0).unwrap()).collect();
+        let index = choose_index(root, rel, rte, op, &lefts);
+        check_built_with((*index).indexoid);
+        let r = PgRelation::with_lock((*index).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
+        let desc = crate::descriptor::read_descriptor(&r, &crate::page::meta::read_meta(&r));
+        let built = crate::scan::pred::build(root, rel, index, &desc, op);
+        LAST_TREE.with(|t| *t.borrow_mut() = Some(built.tree.clone()));
+        let scores = bind_scores(root, rel);
 
         (*rel).pathlist = std::ptr::null_mut();
         (*rel).partial_pathlist = std::ptr::null_mut();
-        let rows = ((*rel).tuples * 0.01).max(1.0); // ponytail: a fixed fraction; the index's df when q is constant, later
-        let ordered = wants_score_order(root, rel);
-        for keys in [None, ordered] {
-            let p = pg_sys::palloc0(std::mem::size_of::<pg_sys::CustomPath>()).cast::<pg_sys::CustomPath>();
-            (*p).path.type_ = pg_sys::NodeTag::T_CustomPath;
-            (*p).path.pathtype = pg_sys::NodeTag::T_CustomScan;
-            (*p).path.parent = rel;
-            (*p).path.pathtarget = (*rel).reltarget;
-            (*p).path.rows = rows;
-            (*p).path.startup_cost = 0.0;
-            (*p).path.total_cost = rows * 0.01 + 1.0;
-            if let Some(pk) = keys {
-                let mut l = PgList::<pg_sys::PathKey>::new();
-                l.push(pk);
-                (*p).path.pathkeys = l.into_pg();
+        let rows = ((*rel).tuples * 0.01).max(1.0); // ponytail: a fixed fraction until Task 15's estimates
+        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, scores, scan_key: next_key(), tree: built.tree.clone() };
+        for (text, rule) in residual_reasons(&built.tree) {
+            warn(format!("{text} is not pushed down: {}", rule.message()));
+        }
+        if built.tree.admits_every_row() {
+            if !ENABLE_MATCHER_SCAN.get() {
+                crate::diag::Diag::new("matcher-scan-disabled", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "the matcher scan is turned off, and the index can't narrow this query")
+                    .detail("Every row may match: a restriction the index doesn't evaluate sits beside a ==> under OR (or the only ==> is inside such a restriction).")
+                    .hint("SET bitbm25.enable_matcher_scan = on (a heap scan that tests each row), or rewrite the OR so each branch has a ==> or a covered column.")
+                    .raise();
             }
-            (*p).custom_private = Private { index, ordered: keys.is_some(), score_used }.to_list();
-            (*p).methods = &raw const PATH_METHODS;
-            pg_sys::add_path(rel, p.cast());
-            if ordered.is_none() {
+            warn("the index can't narrow this query: a matcher scan tests every row".into());
+            let all = (*rel).tuples.max(1.0);
+            add_path(rel, Private { mode: Mode::Matcher, ..base }, &built, std::ptr::null_mut(), all, all * 0.1 + 100.0);
+            return;
+        }
+        add_path(rel, base.clone(), &built, std::ptr::null_mut(), rows, rows * 0.01 + 1.0);
+        if let Some((keys, names, pathkeys)) = supported_pathkeys(root, rel, index, &desc) {
+            let k = limit_hint(root, &pathkeys);
+            if k < 0 && (*root).limit_tuples > 0.0 {
+                warn("the LIMIT can't stop the scan early here (a join, a lock, DISTINCT or a partial order sits between them)".into());
+            }
+            add_path(rel, Private { keys, key_names: names, k, ..base }, &built, pathkeys, rows, rows * 0.01 + 1.0);
+        }
+    }
+}
+
+/// Filter-only paths: a table with no `==>` whose restrictions push filters into a covering
+/// bitbm25 index gets bitbm25 scans beside its other paths, competing on cost.
+unsafe fn filter_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, rte: *mut pg_sys::RangeTblEntry, op: MatchOps) {
+    // SAFETY: the planner's structures for this relation.
+    unsafe {
+        if (*rte).inh || (*rel).baserestrictinfo.is_null() {
+            return;
+        }
+        let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
+        for i in PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).iter_ptr() {
+            if (*i).relam != am || !((*i).indpred.is_null() || (*i).predOK) {
+                continue;
+            }
+            let r = PgRelation::with_lock((*i).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
+            if crate::options::is_retired(&r) {
+                continue;
+            }
+            let desc = crate::descriptor::read_descriptor(&r, &crate::page::meta::read_meta(&r));
+            if desc.base.columns.is_empty() && desc.paths.is_empty() {
+                continue;
+            }
+            let built = crate::scan::pred::build(root, rel, i, &desc, op);
+            if count_filters(&built.tree.pred) == 0 || !built.tree.pred.candidate(&Default::default(), &Default::default()).narrows() {
+                continue;
+            }
+            (*(*root).glob).relationOids = pg_sys::lappend_oid((*(*root).glob).relationOids, (*i).indexoid);
+            // ponytail: a provisional cost above a sequential scan's until Task 15's estimates, so
+            // a filter-only scan never wins on a guess
+            let seq = (*rel).pages as f64 + (*rel).tuples * 0.02 + 1.0;
+            let rows = (*rel).rows.max(1.0);
+            let base = Private { index: (*i).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, scores: bind_scores(root, rel), scan_key: next_key(), tree: built.tree.clone() };
+            add_path(rel, base.clone(), &built, std::ptr::null_mut(), rows, seq * 2.0);
+            if let Some((keys, names, pathkeys)) = supported_pathkeys(root, rel, i, &desc) {
+                let k = limit_hint(root, &pathkeys);
+                add_path(rel, Private { keys, key_names: names, k, ..base }, &built, pathkeys, rows, seq * 2.0);
+            }
+            return;
+        }
+    }
+}
+
+/// Adds one of our paths: `private`, then the tree's expressions, then its leaves' `==>`
+/// expressions (for the qual rewrite) in `custom_private`.
+unsafe fn add_path(rel: *mut pg_sys::RelOptInfo, private: Private, built: &crate::scan::pred::Built, pathkeys: *mut pg_sys::List, rows: f64, total: f64) {
+    // SAFETY: a CustomPath made as makeNode makes it.
+    unsafe {
+        let p = pg_sys::palloc0(std::mem::size_of::<pg_sys::CustomPath>()).cast::<pg_sys::CustomPath>();
+        (*p).path.type_ = pg_sys::NodeTag::T_CustomPath;
+        (*p).path.pathtype = pg_sys::NodeTag::T_CustomScan;
+        (*p).path.parent = rel;
+        (*p).path.pathtarget = (*rel).reltarget;
+        (*p).path.rows = rows;
+        (*p).path.startup_cost = 0.0;
+        (*p).path.total_cost = total;
+        (*p).path.pathkeys = pathkeys;
+        let mut l = PgList::<pg_sys::Node>::from_pg(private.to_list());
+        let mut exprs = PgList::<pg_sys::Node>::new();
+        built.exprs.iter().for_each(|&e| exprs.push(e));
+        l.push(exprs.into_pg().cast());
+        let mut leaves = PgList::<pg_sys::Node>::new();
+        built.leaf_exprs.iter().for_each(|&e| leaves.push(e));
+        l.push(leaves.into_pg().cast());
+        (*p).custom_private = l.into_pg();
+        (*p).methods = &raw const PATH_METHODS;
+        pg_sys::add_path(rel, p.cast());
+    }
+}
+
+/// The residuals' texts and why each stays a heap qual.
+fn residual_reasons(t: &Tree) -> Vec<(String, crate::scan::pred::Rule)> {
+    fn walk(p: &PlanPred, t: &Tree, out: &mut Vec<(String, crate::scan::pred::Rule)>) {
+        match p {
+            PlanPred::Residual { clause, rule } => out.push((t.residuals[*clause as usize].clone(), *rule)),
+            PlanPred::And(v) | PlanPred::Or(v) => v.iter().for_each(|c| walk(c, t, out)),
+            PlanPred::Not(c) => walk(c, t, out),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&t.pred, t, &mut out);
+    out
+}
+
+/// Whether pathkey `pk` sorts descending.
+unsafe fn descending(pk: *mut pg_sys::PathKey) -> bool {
+    // SAFETY: a planner PathKey.
+    unsafe {
+        #[cfg(feature = "pg17")]
+        return (*pk).pk_strategy == pg_sys::BTGreaterStrategyNumber as i32;
+        #[cfg(not(feature = "pg17"))]
+        return (*pk).pk_cmptype == pg_sys::CompareType::COMPARE_GT;
+    }
+}
+
+/// Whether `e` is `bitbm25.score(<rel>.ctid)` or its bound form.
+unsafe fn is_score_of(e: *mut pg_sys::Node, rel: *mut pg_sys::RelOptInfo) -> bool {
+    // SAFETY: planner nodes.
+    unsafe {
+        if e.is_null() || tag(e) != pg_sys::NodeTag::T_FuncExpr {
+            return false;
+        }
+        let f = (*e.cast::<pg_sys::FuncExpr>()).funcid;
+        if Some(f) != super::score_function() && Some(f) != super::score_bound_function() {
+            return false;
+        }
+        let args = PgList::<pg_sys::Node>::from_pg((*e.cast::<pg_sys::FuncExpr>()).args);
+        args.get_ptr(0).is_some_and(|a| {
+            tag(a) == pg_sys::NodeTag::T_Var
+                && (*a.cast::<pg_sys::Var>()).varno as u32 == (*rel).relid
+                && (*a.cast::<pg_sys::Var>()).varlevelsup == 0
+                && (*a.cast::<pg_sys::Var>()).varattno == pg_sys::SelfItemPointerAttributeNumber as i16
+        })
+    }
+}
+
+/// The prefix of the query's sort keys this scan supplies (at most 3): score descending, or a
+/// covered scalar column in its default btree order and NULL placement (keyword only under the
+/// C or POSIX collation). None when it supplies no key.
+unsafe fn supported_pathkeys(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &crate::descriptor::Descriptor) -> Option<(Vec<SortKey>, Vec<String>, *mut pg_sys::List)> {
+    // SAFETY: the planner's query pathkeys and their equivalence classes.
+    unsafe {
+        let (mut keys, mut names, mut pks) = (Vec::new(), Vec::new(), PgList::<pg_sys::PathKey>::new());
+        for pk in PgList::<pg_sys::PathKey>::from_pg((*root).query_pathkeys).iter_ptr().take(3) {
+            let ec = (*pk).pk_eclass;
+            let mut found = None;
+            for m in PgList::<pg_sys::EquivalenceMember>::from_pg((*ec).ec_members).iter_ptr() {
+                let e = (*m).em_expr.cast::<pg_sys::Node>();
+                if is_score_of(e, rel) {
+                    if descending(pk) {
+                        found = Some((SortKey::Score, "score DESC".to_string()));
+                    }
+                    break;
+                }
+                let mut e = e;
+                while tag(e) == pg_sys::NodeTag::T_RelabelType {
+                    e = (*e.cast::<pg_sys::RelabelType>()).arg.cast();
+                }
+                let Some(c) = (0..(*index).nkeycolumns).find(|&c| pg_sys::match_index_to_operand(e, c, index)) else { continue };
+                let Some(j) = desc.base.columns.iter().position(|d| d.column == c as i16 + 1) else { continue };
+                let d = &desc.base.columns[j];
+                if d.multi || matches!(d.kind, bitbm25::ColumnKind::Range(_)) {
+                    continue;
+                }
+                let ty = if d.kind == bitbm25::ColumnKind::Keyword { pg_sys::TEXTOID } else { d.pg_type };
+                let class = pg_sys::GetDefaultOpClass(ty, pg_sys::BTREE_AM_OID);
+                if class == pg_sys::InvalidOid || pg_sys::get_opclass_family(class) != (*pk).pk_opfamily {
+                    continue;
+                }
+                if d.kind == bitbm25::ColumnKind::Keyword && !((*ec).ec_collation == pg_sys::C_COLLATION_OID || (*ec).ec_collation == pg_sys::Oid::from(951)) {
+                    continue;
+                }
+                let name = pg_sys::get_attname((*index).indexoid, c as i16 + 1, true);
+                let name = if name.is_null() { format!("column {}", c + 1) } else { CStr::from_ptr(name).to_string_lossy().into_owned() };
+                let (desc_order, nulls_first) = (descending(pk), (*pk).pk_nulls_first);
+                found = Some((SortKey::Column { col: j as u16, desc: desc_order, nulls_first }, format!("{name}{}", if desc_order { " DESC" } else { "" })));
                 break;
             }
+            let Some((key, name)) = found else { break };
+            keys.push(key);
+            names.push(name);
+            pks.push(pk);
         }
+        (!keys.is_empty()).then(|| (keys, names, pks.into_pg()))
+    }
+}
+
+/// LIMIT + OFFSET when the scan may stop by them (spec "Two cursor modes"): a constant limit with
+/// no WITH TIES, this relation alone in the query, no row locks, and the scan supplying the whole
+/// query order. Otherwise -1.
+unsafe fn limit_hint(root: *mut pg_sys::PlannerInfo, pathkeys: &*mut pg_sys::List) -> i64 {
+    // SAFETY: the planner's query state.
+    unsafe {
+        let parse = (*root).parse;
+        let full = PgList::<pg_sys::PathKey>::from_pg((*root).query_pathkeys).len();
+        let ours = PgList::<pg_sys::PathKey>::from_pg(*pathkeys).len();
+        let ok = (*root).limit_tuples > 0.0
+            && (*parse).limitOption != pg_sys::LimitOption::LIMIT_OPTION_WITH_TIES
+            && pg_sys::bms_membership((*root).all_baserels) == pg_sys::BMS_Membership::BMS_SINGLETON
+            && (*parse).rowMarks.is_null()
+            && full > 0
+            && ours == full;
+        if ok { (*root).limit_tuples.min(i64::MAX as f64) as i64 } else { -1 }
+    }
+}
+
+/// Binds `rel`'s `bitbm25.score(ctid)` calls to this scan in place: each becomes
+/// `bitbm25.score_bound(ctid, K)` with one K per relation, in every list the planner holds them
+/// in (target lists, quals, equivalence classes, PlaceHolderVars, append-rel translations), so
+/// the planner's copies stay `equal()`. Returns the relation's K (none without a score call).
+unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> Vec<i64> {
+    let (Some(score), Some(bound)) = (super::score_function(), super::score_bound_function()) else { return Vec::new() };
+    struct Cx {
+        rel: *mut pg_sys::RelOptInfo,
+        score: pg_sys::Oid,
+        bound: pg_sys::Oid,
+        key: Option<i64>,
+        rebind: bool,
+    }
+    #[pg_guard]
+    unsafe extern "C-unwind" fn walk(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+        // SAFETY: the walker protocol; `cx` is a Cx; a FuncExpr changed in place.
+        unsafe {
+            if node.is_null() {
+                return false;
+            }
+            let c = &mut *cx.cast::<Cx>();
+            if tag(node) == pg_sys::NodeTag::T_RestrictInfo {
+                return walk((*node.cast::<pg_sys::RestrictInfo>()).clause.cast(), cx);
+            }
+            if is_score_of(node, c.rel) {
+                let f = node.cast::<pg_sys::FuncExpr>();
+                if (*f).funcid == c.bound {
+                    if let Some(k) = PgList::<pg_sys::Node>::from_pg((*f).args).get_ptr(1) {
+                        c.key.get_or_insert((*k.cast::<pg_sys::Const>()).constvalue.value() as i64);
+                    }
+                } else if c.rebind && (*f).funcid == c.score {
+                    let k = *c.key.get_or_insert_with(next_key);
+                    let konst = pg_sys::makeConst(pg_sys::INT8OID, -1, pg_sys::InvalidOid, 8, pg_sys::Datum::from(k), false, true);
+                    (*f).funcid = c.bound;
+                    (*f).args = pg_sys::lappend((*f).args, konst.cast());
+                }
+                return false;
+            }
+            pg_sys::expression_tree_walker_impl(node, Some(walk), cx)
+        }
+    }
+    // SAFETY: the planner's lists, walked (and their score calls changed) in place.
+    unsafe {
+        let parse = (*root).parse;
+        let mut lists: Vec<*mut pg_sys::Node> = vec![(*root).processed_tlist.cast(), (*parse).targetList.cast(), (*parse).returningList.cast(), (*parse).havingQual, (*parse).jointree.cast()];
+        for i in 1..(*root).simple_rel_array_size as usize {
+            let r = *(*root).simple_rel_array.add(i);
+            if !r.is_null() {
+                lists.push((*r).baserestrictinfo.cast());
+                lists.push((*r).joininfo.cast());
+                if !(*r).reltarget.is_null() {
+                    lists.push((*(*r).reltarget).exprs.cast());
+                }
+            }
+        }
+        for ec in PgList::<pg_sys::EquivalenceClass>::from_pg((*root).eq_classes).iter_ptr() {
+            for m in PgList::<pg_sys::EquivalenceMember>::from_pg((*ec).ec_members).iter_ptr() {
+                lists.push((*m).em_expr.cast());
+            }
+        }
+        for a in PgList::<pg_sys::AppendRelInfo>::from_pg((*root).append_rel_list).iter_ptr() {
+            lists.push((*a).translated_vars.cast());
+        }
+        for ph in PgList::<pg_sys::PlaceHolderInfo>::from_pg((*root).placeholder_list).iter_ptr() {
+            lists.push((*ph).ph_var.cast());
+        }
+        // first an existing binding (planning the relation again keeps its K), then bind the rest
+        let mut cx = Cx { rel, score, bound, key: None, rebind: false };
+        for l in &lists {
+            walk(*l, (&mut cx as *mut Cx).cast());
+        }
+        cx.rebind = true;
+        for l in &lists {
+            walk(*l, (&mut cx as *mut Cx).cast());
+        }
+        cx.key.into_iter().collect()
     }
 }
 
@@ -324,6 +652,39 @@ fn check_built_with(index: pg_sys::Oid) {
             .hint(format!("REINDEX INDEX {} (rebuilds every row; blocks writes while it runs).", name_of(index)))
             .raise();
     }
+}
+
+/// Replaces each `==>` of `node` that is one of the scan's leaves by `bitbm25.leaf(S, i)`.
+unsafe fn rewrite_leaves(node: *mut pg_sys::Node, leaves: &[*mut pg_sys::Node], scan_key: i64, leaf_fn: pg_sys::Oid) -> *mut pg_sys::Node {
+    struct Cx<'a> {
+        leaves: &'a [*mut pg_sys::Node],
+        scan_key: i64,
+        leaf_fn: pg_sys::Oid,
+    }
+    #[pg_guard]
+    unsafe extern "C-unwind" fn mutate(node: *mut pg_sys::Node, cx: *mut c_void) -> *mut pg_sys::Node {
+        // SAFETY: the mutator protocol; `cx` is a Cx.
+        unsafe {
+            if node.is_null() {
+                return node;
+            }
+            let c = &*cx.cast::<Cx>();
+            if tag(node) == pg_sys::NodeTag::T_OpExpr {
+                if let Some(i) = c.leaves.iter().position(|&l| pg_sys::equal(l.cast(), node.cast())) {
+                    let s = pg_sys::makeConst(pg_sys::INT8OID, -1, pg_sys::InvalidOid, 8, pg_sys::Datum::from(c.scan_key), false, true);
+                    let n = pg_sys::makeConst(pg_sys::INT4OID, -1, pg_sys::InvalidOid, 4, pg_sys::Datum::from(i as i32), false, true);
+                    let mut args = PgList::<pg_sys::Node>::new();
+                    args.push(s.cast());
+                    args.push(n.cast());
+                    return pg_sys::makeFuncExpr(c.leaf_fn, pg_sys::BOOLOID, args.into_pg(), pg_sys::InvalidOid, pg_sys::InvalidOid, pg_sys::CoercionForm::COERCE_EXPLICIT_CALL).cast();
+                }
+            }
+            pg_sys::expression_tree_mutator_impl(node, Some(mutate), cx)
+        }
+    }
+    let cx = Cx { leaves, scan_key, leaf_fn };
+    // SAFETY: as above.
+    unsafe { mutate(node, (&cx as *const Cx).cast_mut().cast()) }
 }
 
 #[pg_guard]
@@ -342,21 +703,32 @@ unsafe extern "C-unwind" fn plan_custom_path(
         (*cs).scan.plan.type_ = pg_sys::NodeTag::T_CustomScan;
         (*cs).scan.plan.targetlist = tlist;
         (*cs).scan.scanrelid = (*rel).relid;
+        let all = PgList::<pg_sys::Node>::from_pg((*best).custom_private);
+        let private = Private::from_list((*best).custom_private);
+        let exprs = all.get_ptr(1).unwrap_or(std::ptr::null_mut());
+        let leaves: Vec<*mut pg_sys::Node> = PgList::<pg_sys::Node>::from_pg(all.get_ptr(2).unwrap_or(std::ptr::null_mut()).cast()).iter_ptr().collect();
+        // implied leaves (a whole top-level restriction that is one ==>) leave the quals, as ==>
+        // did before (ruling R1): every row the engine returns satisfies them
+        let mut implied: Vec<*mut pg_sys::Node> = private.tree.implied.iter().map(|&i| leaves[i as usize]).collect();
         let mut rest = PgList::<pg_sys::RestrictInfo>::new();
-        let mut exprs = PgList::<pg_sys::Node>::new();
         for r in PgList::<pg_sys::RestrictInfo>::from_pg(clauses).iter_ptr() {
             let c = (*r).clause.cast::<pg_sys::Node>();
-            if is_match(c, op) && exprs.is_empty() {
-                let args = PgList::<pg_sys::Node>::from_pg((*c.cast::<pg_sys::OpExpr>()).args);
-                exprs.push(args.get_ptr(0).unwrap()); // the indexed column or expression
-                exprs.push(args.get_ptr(1).unwrap()); // the query text
-            } else {
-                rest.push(r);
+            if is_match(c, op) {
+                if let Some(at) = implied.iter().position(|&l| pg_sys::equal(l.cast(), c.cast())) {
+                    implied.remove(at);
+                    continue;
+                }
             }
+            rest.push(r);
         }
-        (*cs).scan.plan.qual = pg_sys::extract_actual_clauses(rest.into_pg(), false);
-        (*cs).custom_exprs = exprs.into_pg();
-        (*cs).custom_private = (*best).custom_private;
+        let mut quals = pg_sys::extract_actual_clauses(rest.into_pg(), false).cast::<pg_sys::Node>();
+        if !leaves.is_empty() && !matches_in(quals, op).is_empty() {
+            let leaf_fn = super::leaf_function().expect("bitbm25.leaf exists with the extension");
+            quals = rewrite_leaves(quals, &leaves, private.scan_key, leaf_fn);
+        }
+        (*cs).scan.plan.qual = quals.cast();
+        (*cs).custom_exprs = exprs.cast();
+        (*cs).custom_private = private.to_list();
         (*cs).methods = &raw const SCAN_METHODS;
         cs.cast()
     }
@@ -377,43 +749,58 @@ unsafe extern "C-unwind" fn create_state(cscan: *mut pg_sys::CustomScan) -> *mut
     }
 }
 
+/// The tree as EXPLAIN shows it: leaves by number, filters by column, residuals by their text.
+fn predicate_text(p: &Private) -> String {
+    let t = &p.tree;
+    fn d(t: &Tree, p: &PlanPred) -> String {
+        match p {
+            PlanPred::And(v) => v.iter().map(|c| d(t, c)).collect::<Vec<_>>().join(" AND "),
+            PlanPred::Or(v) => format!("({})", v.iter().map(|c| d(t, c)).collect::<Vec<_>>().join(" OR ")),
+            PlanPred::Not(c) => format!("NOT {}", d(t, c)),
+            PlanPred::Leaf(i) => format!("Leaf {i}"),
+            PlanPred::Absent(i) => format!("Leaf {i} (path not discovered yet)"),
+            PlanPred::Filter { kind, col, .. } => format!("filter {kind:?} on column {col}"),
+            PlanPred::Residual { clause, .. } => format!("residual {}", t.residuals[*clause as usize]),
+            PlanPred::True => "true".into(),
+            PlanPred::False => "false".into(),
+        }
+    }
+    d(t, &t.pred)
+}
+
 #[pg_guard]
 pub(crate) unsafe extern "C-unwind" fn explain(node: *mut pg_sys::CustomScanState, _ancestors: *mut pg_sys::List, es: *mut pg_sys::ExplainState) {
     // SAFETY: our scan's plan node.
     unsafe {
         let cs = (*node).ss.ps.plan.cast::<pg_sys::CustomScan>();
         let p = Private::from_list((*cs).custom_private);
-        let name = std::ffi::CString::new(name_of(p.index)).unwrap();
-        pg_sys::ExplainPropertyText(c"Index".as_ptr(), name.as_ptr(), es);
-        let exprs = PgList::<pg_sys::Node>::from_pg((*cs).custom_exprs); // the query is the last
-        let q = exprs.get_ptr(exprs.len().wrapping_sub(1));
-        let text = match q {
-            Some(c) if tag(c) == pg_sys::NodeTag::T_Const && !(*c.cast::<pg_sys::Const>()).constisnull => {
-                <&str as FromDatum>::from_polymorphic_datum((*c.cast::<pg_sys::Const>()).constvalue, false, pg_sys::TEXTOID).unwrap_or("").to_owned()
-            }
-            _ => "(computed at execution)".to_owned(),
+        let text = |label: &CStr, v: String| {
+            let v = CString::new(v.replace('\0', " ")).unwrap();
+            pg_sys::ExplainPropertyText(label.as_ptr(), v.as_ptr(), es);
         };
-        let text = std::ffi::CString::new(text).unwrap_or_default();
-        pg_sys::ExplainPropertyText(c"Query".as_ptr(), text.as_ptr(), es);
+        text(c"Index", name_of(p.index));
+        if p.mode == Mode::Matcher {
+            text(c"Mode", "matcher".into());
+        }
+        text(c"Predicate", predicate_text(&p));
+        if !p.keys.is_empty() {
+            text(c"Sort Keys", p.key_names.join(", "));
+        }
+        if p.k > 0 {
+            pg_sys::ExplainPropertyInteger(c"Limit Hint".as_ptr(), std::ptr::null(), p.k, es);
+        }
+        let unpushed = residual_reasons(&p.tree);
+        if !unpushed.is_empty() {
+            let mut l = PgList::<std::ffi::c_char>::new();
+            for (t, rule) in unpushed {
+                l.push(pg_sys::pstrdup(CString::new(format!("{t} ({})", rule.message()).replace('\0', " ")).unwrap().as_ptr()));
+            }
+            pg_sys::ExplainPropertyList(c"Not Pushed Down".as_ptr(), l.into_pg(), es);
+        }
     }
 }
 
 thread_local! {
     /// The last tree the planner built in this backend (tests: `bitbm25.test_tree`).
-    pub(crate) static LAST_TREE: std::cell::RefCell<Option<crate::scan::pred::Tree>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Builds `rel`'s restriction tree for `index` (or the first bitbm25 index of `rel`) and keeps it
-/// for the tests. Task 7 plans from it.
-unsafe fn record_tree(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, op: MatchOps, index: Option<*mut pg_sys::IndexOptInfo>) {
-    // SAFETY: the planner's structures for this relation.
-    unsafe {
-        let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
-        let index = index.or_else(|| PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).iter_ptr().find(|&i| (*i).relam == am));
-        let Some(index) = index else { return };
-        let r = PgRelation::with_lock((*index).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
-        let desc = crate::descriptor::read_descriptor(&r, &crate::page::meta::read_meta(&r));
-        let built = crate::scan::pred::build(root, rel, index, &desc, op);
-        LAST_TREE.with(|t| *t.borrow_mut() = Some(built.tree));
-    }
+    pub(crate) static LAST_TREE: std::cell::RefCell<Option<Tree>> = const { std::cell::RefCell::new(None) };
 }
