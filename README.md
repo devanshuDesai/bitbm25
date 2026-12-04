@@ -192,13 +192,14 @@ TINQL workloads, engine only, one field with positions, 250,000 Wikipedia rows, 
 | `(w0 NEAR/10 w1) IN FIRST 100 WORDS` | 11,132 | 1,242 |
 | `w0 ENCLOSED BY (w1 NEAR/20 w2)` | 5,812 | 926 |
 | `"w0 [w1-prefix*]"` | 110 | 52 |
-| `inter*` / `*tion` | 561 / 74 | 19,328 / 2,261 |
-| `MATCHES` / `A TO B` / `w~2` | 9,747 / 164 / 1,346 | 143,955 / 9,694 / 10,138 |
-| `a*` / `a* NEAR/3 b*` | 1.1 / 0.4 | 75 / 0.4 |
+| `inter*` / `*tion` | 12,010 / 1,861 | 20,418 / 2,325 |
+| `MATCHES` / `A TO B` / `w~2` | 20,562 / 6,427 / 1,322 | 180,814 / 9,402 / 9,998 |
+| `a*` / `a* AND b*` / `a* NEAR/3 b*` | 103 / 1.1 / 0.7 | 96 / 1.1 / 0.7 |
 | `(4 words NEAR/5) WITHIN 30` / `[3] NEAR/10 [2]` | 1,040 / 436 | 505 / 47 |
 
-A query whose only terms are unscored (`inter*`, `*`, ranges) ranks slower than it counts: the
-ranked path reads every expansion term per block though every score is 0 (a known follow-up).
+A query no leaf scores (`inter*`, `*`, ranges) ranks as fast as it counts: every match scores 0,
+so the best k are the k lowest matching ids. Two wide expansions combined (`a* AND b*`, about
+60,000 terms) still cost a scan of every term's rows per block: a known follow-up.
 
 A row matches a pattern if it holds any term the pattern matches, and scores as the OR of those
 terms: each one it holds adds its own BM25 score, with its own idf. Every matching term of the
