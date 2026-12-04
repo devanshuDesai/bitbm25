@@ -64,11 +64,13 @@ struct AggSpec {
     input: pg_sys::Oid,
 }
 
-/// One target of the count scan's tuple: the group key, or an aggregate.
+/// One target of the count scan's tuple: the group key, an aggregate, or a NULL (what Postgres
+/// leaves of a subquery's target nothing reads).
 #[derive(Clone)]
 enum Item {
     Key,
     Agg(AggSpec),
+    Null,
 }
 
 /// The engine column a Var of `relid` is (any rel when 0: the plan's one table, its range table
@@ -189,6 +191,8 @@ unsafe fn items_of(index: pg_sys::Relation, desc: &Descriptor, relid: u32, exprs
                     agg_of(index, desc, relid, e.cast()).map(Item::Agg)
                 } else if group.is_some_and(|g| pg_sys::equal(e.cast(), g.cast())) {
                     Some(Item::Key)
+                } else if tag(e) == pg_sys::NodeTag::T_Const && (*e.cast::<pg_sys::Const>()).constisnull {
+                    Some(Item::Null)
                 } else {
                     None
                 }
@@ -389,7 +393,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
         let desc = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
         // the targets as the planner chose them (their Vars still name the table's columns)
         let tlist: Vec<*mut pg_sys::Node> = PgList::<pg_sys::TargetEntry>::from_pg((*cs).custom_scan_tlist).iter_ptr().map(|t| (*t).expr.cast()).collect();
-        let group_expr = tlist.iter().copied().find(|&e| tag(e) != pg_sys::NodeTag::T_Aggref);
+        let group_expr = tlist.iter().copied().find(|&e| !matches!(tag(e), pg_sys::NodeTag::T_Aggref | pg_sys::NodeTag::T_Const));
         let items = items_of((*s).index, &desc, relid, &tlist, group_expr).unwrap_or_else(|| {
             let shown: Vec<String> = tlist.iter().map(|&e| std::ffi::CStr::from_ptr(pg_sys::nodeToString(e.cast())).to_string_lossy().chars().take(400).collect()).collect();
             crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "a bitbm25 count scan's targets changed since planning").detail(shown.join(" | ")).raise()
@@ -428,6 +432,7 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             let (d, null) = match item {
                 Item::Key => value_datum(&g.key[0], inner.group.unwrap().1),
                 Item::Agg(a) => finalize(a, &g.states[agg_index(&inner.items, i)], g.rows),
+                Item::Null => (pg_sys::Datum::from(0), true),
             };
             *(*slot).tts_values.add(i) = d;
             *(*slot).tts_isnull.add(i) = null;
