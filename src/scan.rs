@@ -367,7 +367,7 @@ impl<'a, 's> Scan<'a, 's> {
             }
         }
         let matched = match self.shape {
-            Shape::Tree(node) => node.eval(&self.masks, &|p, rows| self.positional(b, rows, p)),
+            Shape::Tree(node) => node.eval(&self.masks, &|p, rows| self.positional(b, rows, self.seg.field, p)),
             _ => any,
         };
         matched & !self.seg.del.get(b as usize).copied().unwrap_or(0) // the column filters come after the bounds
@@ -375,10 +375,27 @@ impl<'a, 's> Scan<'a, 's> {
 
     /// The rows among `rows` of block `b` (whose terms `cur` holds, every one of `p`'s among them)
     /// where `p`'s terms stand as it asks. Wave 2's span relations are added here.
-    pub(crate) fn positional(&self, b: u32, rows: u64, p: &PosNode) -> u64 {
+    /// Rows among `rows` of block `b` where positional node `p`, of text field `field`, holds.
+    pub(crate) fn positional(&self, b: u32, rows: u64, field: u16, p: &PosNode) -> u64 {
+        let _ = field; // wave 2's spans measure the field's rows (`field_len`, `field_extent`)
         match p {
             PosNode::Phrase(terms) => self.adjacent(b, rows, terms),
         }
+    }
+
+    /// Row `r` of block `b`'s length in text field `field` (its terms emitted; 0 where NULL or
+    /// where the segment lacks the field).
+    #[allow(dead_code)] // wave 2 (spans, `*`) reads it inside `positional`
+    pub(crate) fn field_len(&self, field: u16, b: u32, r: u32) -> u32 {
+        self.seg.idx.fields.get(field as usize).map_or(0, |f| f.dl((b << SHIFT | r) as usize))
+    }
+
+    /// Row `r` of block `b`'s position extent in text field `field`: past its last position, which
+    /// with preserved gaps can pass its length (else its length).
+    #[allow(dead_code)] // wave 2 (spans) reads it inside `positional`
+    pub(crate) fn field_extent(&self, field: u16, b: u32, r: u32) -> u32 {
+        let row = (b << SHIFT | r) as usize;
+        self.seg.idx.fields.get(field as usize).map_or(0, |f| f.extent(row).unwrap_or(f.dl(row)))
     }
 
     /// The rows among `rows` of block `b` (whose terms `cur` holds) where the terms of `phrase`
@@ -1014,7 +1031,7 @@ impl Scan<'_, '_> {
                 let leaf = &plan.leaves[*i];
                 // a field this segment lacks (built before it existed) is NULL in every row
                 let u = self.seg.idx.fields.get(leaf.field as usize).map_or(valid, |f| f.nulls_in(b) & valid);
-                let x = Tri { t: leaf.node.eval(&self.masks, &|p, rows| self.positional(b, rows, p)) & valid & !u, u };
+                let x = Tri { t: leaf.node.eval(&self.masks, &|p, rows| self.positional(b, rows, leaf.field, p)) & valid & !u, u };
                 if let Some(slot) = self.leaf_tri.borrow_mut().get_mut(*i) {
                     *slot = x;
                 }

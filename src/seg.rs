@@ -2945,9 +2945,13 @@ impl Builder {
         // today's case, one string in one field whose gaps collapse: positions are token numbers
         if let ([field], [Some(TextValue::One(text))]) = (&self.fields[..], texts) {
             if field.cfg.gaps == PositionGaps::Collapse {
-                field.analyzer.for_each_term(text, |t| {
+                // placed as `field_tokens` places them: a stacked token (increment 0) shares its
+                // place, every other one takes the next
+                let mut last = -1i64;
+                field.analyzer.for_each_token(text, |t, _, inc| {
+                    last += inc.min(1) as i64;
                     buf.push_str(t);
-                    spans.push((buf.len() - t.len()..buf.len(), spans.len() as u32, 0));
+                    spans.push((buf.len() - t.len()..buf.len(), last as u32, 0));
                 });
                 return self.commit(id, texts);
             }
@@ -3547,6 +3551,25 @@ mod v7 {
             // term in one or two rows, a term's text): what checksums are for; the rest are caught
             assert!(caught * 2 >= TRIES, "verify caught only {caught} of {TRIES} resealed flips");
             assert!(reopen(good).unwrap().verify_deep().is_ok());
+        }
+    }
+
+    /// One string in one collapsing field takes `add_row`'s fast path; the same string as a
+    /// one-element list goes through `field_tokens`. Both place every token alike (stacked ones
+    /// share a place), so the segments are byte for byte the same.
+    #[test]
+    fn fast_path_places_as_field_tokens() {
+        for config in ["whitespace", "standard stop=english", "standard stem=english stop=english maxtoken=4"] {
+            let mut o = BuildOptions::default();
+            o.analyzer = config.parse().unwrap();
+            o.positions = true;
+            let (mut one, mut many) = (Builder::new(o.clone()).unwrap(), Builder::new(o).unwrap());
+            for (i, d) in oracle::corpus(300, 9, 40).iter().enumerate() {
+                let d = format!("{d} the and of internationalization {d}");
+                one.add_row(i as u64, &[Some(TextValue::One(&d))], &[]).unwrap();
+                many.add_row(i as u64, &[Some(TextValue::Many(&[&d]))], &[]).unwrap();
+            }
+            assert_eq!(bytes_of(&one.finish().unwrap()), bytes_of(&many.finish().unwrap()), "{config}");
         }
     }
 
