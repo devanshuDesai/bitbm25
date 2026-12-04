@@ -373,18 +373,22 @@ mod pred {
         [ColumnKind::Int, ColumnKind::Float, ColumnKind::Numeric { scale: 2 }, ColumnKind::Keyword, ColumnKind::Date, ColumnKind::Bool].into_iter().map(|k| (k, false)).collect()
     }
 
+    fn all_kinds() -> Vec<(ColumnKind, bool)> {
+        let mut k = scalar_kinds();
+        k.extend([(ColumnKind::Range(Box::new(ColumnKind::Int)), false), (ColumnKind::Int, true), (ColumnKind::Keyword, true)]);
+        k
+    }
+
     #[test]
     fn random_counts() {
-        let s = schema(2, &scalar_kinds());
+        let s = schema(2, &all_kinds());
         let rows = oracle::random_rows(31, &s, 4_000);
         let parts: Vec<Part> = rows.chunks(1_400).map(|c| build_rows(&s, c)).collect();
         let vocab: Vec<String> = (0..30).map(|i| format!("t{i}")).collect();
         let (mut tried, mut matched) = (0, 0);
         for seed in 0..300 {
             let p = oracle::random_pred(seed, &s, &vocab);
-            if !only_cmp_and_isnull(&p) {
-                continue;
-            }
+            let _ = only_cmp_and_isnull; // Task 10 widened this to every filter kind
             tried += 1;
             matched += agree(&parts, &s, &rows, &p) as usize;
         }
@@ -474,5 +478,164 @@ mod columns {
         }
         assert!(matched > 20);
         let _ = Filter::IsNull(0);
+    }
+}
+
+mod filter {
+    use super::*;
+    use bitbm25::{oracle::Row, CmpOp, ColumnKind as K, ColumnSpec, Filter, RangeFlags, RangeOp, RangeValue};
+    use std::borrow::Cow;
+
+    fn schema(cols: Vec<ColumnSpec>) -> Schema {
+        Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], cols)
+    }
+
+    fn row(id: u64, values: Vec<Value<'static>>) -> Row {
+        Row { id, texts: vec![Some(vec!["w".into()])], values, excluded: false }
+    }
+
+    /// count and ids of `p` and of `NOT p` equal the oracle's.
+    fn agree(parts: &[Part], s: &Schema, rows: &[Row], p: &Pred) {
+        for p in [p.clone(), Pred::Not(Box::new(p.clone()))] {
+            let search = Search::new(parts.to_vec(), p.clone()).unwrap_or_else(|e| panic!("{p:?}: {e}"));
+            let want: std::collections::BTreeSet<u64> = oracle::search(rows, s, &p, &[]).into_iter().map(|h| h.0).collect();
+            let mut got = std::collections::BTreeSet::new();
+            search.for_each(|id| {
+                got.insert(id);
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap();
+            assert_eq!(got, want, "{p:?}");
+            assert_eq!(search.count(&mut AllVisible).unwrap(), want.len() as u64, "{p:?}");
+        }
+    }
+
+    fn kw(b: &[u8]) -> Value<'static> {
+        Value::Keyword(Cow::Owned(b.to_vec()))
+    }
+
+    #[test]
+    fn edges() {
+        let kinds = [K::Int, K::Float, K::Numeric { scale: 2 }, K::Bool, K::Uuid, K::Date, K::Timestamp, K::Keyword];
+        let s = schema(kinds.iter().map(|k| ColumnSpec::new(k.clone(), false)).collect());
+        let rows = oracle::random_rows(51, &s, 2_500);
+        let parts: Vec<Part> = rows.chunks(900).map(|c| build_rows(&s, c)).collect();
+        let ops = [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge];
+        for (col, _) in kinds.iter().enumerate() {
+            // every value the column holds, and NULL
+            let mut consts: Vec<Value<'static>> = rows.iter().map(|r| r.values[col].clone()).collect();
+            consts.dedup();
+            consts.truncate(12);
+            consts.push(Value::Null);
+            for c in &consts {
+                for op in ops {
+                    agree(&parts, &s, &rows, &Pred::Filter(Filter::Cmp { col: col as u16, op, value: c.clone() }));
+                }
+            }
+            agree(&parts, &s, &rows, &Pred::Filter(Filter::In { col: col as u16, values: vec![consts[0].clone(), consts[0].clone(), Value::Null] }));
+            agree(&parts, &s, &rows, &Pred::Filter(Filter::In { col: col as u16, values: vec![] }));
+            agree(&parts, &s, &rows, &Pred::Filter(Filter::IsNull(col as u16)));
+        }
+        let k = (kinds.len() - 1) as u16;
+        for p in [&b""[..], b"a", b"\xff\xff", b"r"] {
+            agree(&parts, &s, &rows, &Pred::Filter(Filter::Prefix { col: k, prefix: p.to_vec() }));
+        }
+    }
+
+    #[test]
+    fn ranges_and_arrays() {
+        let s = schema(vec![ColumnSpec::new(K::Range(Box::new(K::Int)), false), ColumnSpec::new(K::Int, true), ColumnSpec::new(K::Keyword, true)]);
+        let rows = oracle::random_rows(52, &s, 2_000);
+        let parts: Vec<Part> = rows.chunks(700).map(|c| build_rows(&s, c)).collect();
+        let r = |lo: Option<i64>, hi: Option<i64>, li, ui| {
+            let flags = RangeFlags { lower_inc: li, upper_inc: ui, lower_inf: lo.is_none(), upper_inf: hi.is_none(), ..Default::default() };
+            Value::Range(Box::new(RangeValue { lower: lo.map_or(Value::Null, Value::Int), upper: hi.map_or(Value::Null, Value::Int), flags }))
+        };
+        let empty = Value::Range(Box::new(RangeValue { lower: Value::Null, upper: Value::Null, flags: RangeFlags { empty: true, ..Default::default() } }));
+        for v in [r(Some(-1), Some(2), true, false), r(None, Some(0), false, true), r(Some(7), None, true, false), empty.clone(), Value::Null] {
+            for op in [RangeOp::Overlaps, RangeOp::Contains, RangeOp::ContainedBy] {
+                agree(&parts, &s, &rows, &Pred::Filter(Filter::RangeOp { col: 0, op, value: v.clone() }));
+            }
+        }
+        for x in [Value::Int(0), Value::Int(i64::MIN), Value::Int(100)] {
+            agree(&parts, &s, &rows, &Pred::Filter(Filter::RangeOp { col: 0, op: RangeOp::Contains, value: x }));
+        }
+        for c in [Value::Int(1), Value::Int(i64::MAX), Value::Null] {
+            for op in [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Ge] {
+                agree(&parts, &s, &rows, &Pred::Filter(Filter::Cmp { col: 1, op, value: c.clone() }));
+            }
+        }
+        agree(&parts, &s, &rows, &Pred::Filter(Filter::In { col: 1, values: vec![Value::Null, Value::Int(1)] }));
+        for arr in [vec![Value::Int(1), Value::Int(7)], vec![], vec![Value::Null]] {
+            agree(&parts, &s, &rows, &Pred::Filter(Filter::RangeOp { col: 1, op: RangeOp::Overlaps, value: Value::Multi(Cow::Owned(arr)) }));
+        }
+        agree(&parts, &s, &rows, &Pred::Filter(Filter::RangeOp { col: 1, op: RangeOp::Overlaps, value: Value::Null }));
+        agree(&parts, &s, &rows, &Pred::Filter(Filter::Prefix { col: 2, prefix: b"r".to_vec() }));
+    }
+
+    #[test]
+    fn summary_exact() {
+        // blocks of 64 rows built to hit each shortcut: all equal, all NULL, all NaN, NULLs among
+        // failing values, and arrays [7], {} and [NULL]
+        let s = schema(vec![ColumnSpec::new(K::Int, false), ColumnSpec::new(K::Float, false), ColumnSpec::new(K::Int, true)]);
+        let mut rows = Vec::new();
+        let mut id = 0;
+        let mut push = |v: [Value<'static>; 3], rows: &mut Vec<Row>| {
+            id += 1;
+            rows.push(row(id, v.to_vec()));
+        };
+        let arr = |v: Vec<Value<'static>>| Value::Multi(Cow::Owned(v));
+        for i in 0..64 * 6 {
+            let blk = i / 64;
+            let v = match blk {
+                0 => [Value::Int(5), Value::Float(1.0), arr(vec![Value::Int(7)])],
+                1 => [Value::Null, Value::Null, Value::Null],
+                2 => [Value::Int(5), Value::Float(f64::NAN), arr(vec![])],
+                3 => [if i % 2 == 0 { Value::Null } else { Value::Int(3) }, Value::Float(-0.0), arr(vec![Value::Null])],
+                4 => [Value::Int(i as i64), Value::Float(0.0), if i % 3 == 0 { arr(vec![]) } else { arr(vec![Value::Int(7)]) }],
+                _ => [Value::Int(9), Value::Float(f64::INFINITY), if i % 2 == 0 { arr(vec![Value::Null, Value::Int(7)]) } else { Value::Null }],
+            };
+            push(v, &mut rows);
+        }
+        // one segment in row order as added: rows must stay in their blocks
+        let mut o = BuildOptions::default();
+        o.schema = Some(s.clone());
+        o.tuning = "order=added".into();
+        let mut b = Builder::new(o).unwrap();
+        for r in &rows {
+            b.add_row(r.id, &[Some(bitbm25::TextValue::One("w"))], &r.values).unwrap();
+        }
+        let parts = vec![Part::new(b.finish().unwrap(), None)];
+        for c in [Value::Int(5), Value::Int(3), Value::Int(4), Value::Int(9), Value::Int(1000), Value::Null] {
+            for op in [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge] {
+                agree(&parts, &s, &rows, &Pred::Filter(Filter::Cmp { col: 0, op, value: c.clone() }));
+                let f = match &c {
+                    Value::Int(x) => Value::Float(*x as f64),
+                    _ => Value::Null,
+                };
+                agree(&parts, &s, &rows, &Pred::Filter(Filter::Cmp { col: 1, op, value: f }));
+                agree(&parts, &s, &rows, &Pred::Filter(Filter::Cmp { col: 2, op, value: c.clone() }));
+            }
+            agree(&parts, &s, &rows, &Pred::Filter(Filter::In { col: 0, values: vec![c.clone()] }));
+        }
+        for c in [Value::Float(f64::NAN), Value::Float(0.0), Value::Float(-0.0)] {
+            agree(&parts, &s, &rows, &Pred::Filter(Filter::Cmp { col: 1, op: CmpOp::Eq, value: c }));
+        }
+        for col in 0..3 {
+            agree(&parts, &s, &rows, &Pred::Filter(Filter::IsNull(col)));
+        }
+    }
+
+    #[test]
+    fn missing_column_reads_null() {
+        let old = Schema::new(SchemaId { base: 4, paths: 0 }, vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(K::Int, false)]);
+        let new = Schema::new(SchemaId { base: 4, paths: 1 }, vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(K::Int, false), ColumnSpec::new(K::Keyword, false)]);
+        let rows: Vec<Row> = (0..200).map(|i| row(i, vec![Value::Int(i as i64 % 7)])).collect();
+        let parts = vec![build_rows(&old, &rows)];
+        let sc = Arc::new(new.clone());
+        let count = |p: Pred| Search::in_schema(sc.clone(), parts.clone(), p).unwrap().count(&mut AllVisible).unwrap();
+        assert_eq!(count(Pred::Filter(Filter::IsNull(1))), 200);
+        assert_eq!(count(Pred::Filter(Filter::Cmp { col: 1, op: CmpOp::Eq, value: kw(b"x") })), 0);
+        assert_eq!(count(Pred::Not(Box::new(Pred::Filter(Filter::Cmp { col: 1, op: CmpOp::Eq, value: kw(b"x") })))), 0);
     }
 }

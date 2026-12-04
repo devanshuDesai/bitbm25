@@ -941,8 +941,20 @@ impl Scan<'_, '_> {
 
     /// Filter `f` over block `b`'s rows, three-valued (piece 7 fills in its encodings' fast paths).
     pub(crate) fn filter_block(&self, b: u32, f: &Filter) -> Tri {
-        let col = self.seg.idx.columns.get(filter_col(f) as usize);
-        let (mut out, mut rows) = (Tri::default(), self.valid(b));
+        let valid = self.valid(b);
+        let Some(col) = self.seg.idx.columns.get(filter_col(f) as usize) else {
+            // a column this segment lacks (built before it existed) is NULL in every row
+            return match filter_row(f, &Value::Null) {
+                Some(true) => Tri { t: valid, u: 0 },
+                Some(false) => Tri::default(),
+                None => Tri { t: 0, u: valid },
+            };
+        };
+        if let Some(t) = self.summarized(b, col, f, valid) {
+            return t;
+        }
+        let col = Some(col);
+        let (mut out, mut rows) = (Tri::default(), valid);
         while rows != 0 {
             let r = rows.trailing_zeros();
             rows &= rows - 1;
@@ -954,6 +966,64 @@ impl Scan<'_, '_> {
             }
         }
         out
+    }
+}
+
+impl Scan<'_, '_> {
+    /// Filter `f`'s answer for all of block `b` from its summary, when the summary proves it: no
+    /// non-NULL value can pass (the NULL rows are then UNKNOWN, or TRUE for `IS NULL`), or every
+    /// row passes. None when only a look at the rows can tell.
+    fn summarized(&self, b: u32, col: &crate::column::ColumnData, f: &Filter, valid: u64) -> Option<Tri> {
+        use crate::column::{HAS_EMPTY, HAS_NULL_ELEMENT};
+        let s = col.summary(b);
+        let rows = valid.count_ones();
+        let null_rows = || {
+            let (mut m, mut left) = (0u64, valid);
+            while left != 0 {
+                let r = left.trailing_zeros();
+                left &= left - 1;
+                m |= (col.is_null((b << SHIFT | r) as usize) as u64) << r;
+            }
+            m
+        };
+        let all_null = s.nulls as u32 == rows;
+        if let Filter::IsNull(_) = f {
+            return match (s.nulls, all_null) {
+                (0, _) => Some(Tri::default()),
+                (_, true) => Some(Tri { t: valid, u: 0 }),
+                _ => None,
+            };
+        }
+        if all_null {
+            return match filter_row(f, &Value::Null) {
+                Some(false) => Some(Tri::default()),
+                Some(true) => Some(Tri { t: valid, u: 0 }),
+                None => Some(Tri { t: 0, u: valid }),
+            };
+        }
+        // a comparison with a non-NULL constant, of a column with an order (min and max are set)
+        let (op, c) = match f {
+            Filter::Cmp { op, value, .. } if *value != Value::Null && s.min != Value::Null => (*op, value),
+            _ => return None,
+        };
+        let (lo, hi) = (pg_cmp(&s.min, c)?, pg_cmp(&s.max, c)?); // min vs c, max vs c
+        let (none, all) = match op {
+            CmpOp::Eq => (lo.is_gt() || hi.is_lt(), lo.is_eq() && hi.is_eq()),
+            CmpOp::Ne => (lo.is_eq() && hi.is_eq(), lo.is_gt() || hi.is_lt()),
+            CmpOp::Lt => (lo.is_ge(), hi.is_lt()),
+            CmpOp::Le => (lo.is_gt(), hi.is_le()),
+            CmpOp::Gt => (hi.is_le(), lo.is_gt()),
+            CmpOp::Ge => (hi.is_lt(), lo.is_ge()),
+        };
+        let arrays = col.spec.multi;
+        if none && (!arrays || s.flags & HAS_NULL_ELEMENT == 0) {
+            // every non-NULL row FALSE (an empty array is FALSE too); NULL rows UNKNOWN
+            return Some(Tri { t: 0, u: if s.nulls == 0 { 0 } else { null_rows() } });
+        }
+        if all && s.nulls == 0 && (!arrays || s.flags & (HAS_EMPTY | HAS_NULL_ELEMENT) == 0) {
+            return Some(Tri { t: valid, u: 0 });
+        }
+        None
     }
 }
 
