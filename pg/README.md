@@ -45,9 +45,17 @@ bitbm25 index.
 - `bitbm25.score(ctid)`: the row's exact BM25 score for the `==>` on its table, anywhere above
   that table's scan (select list, `ORDER BY`, joins, subqueries, `RETURNING`). One scored scan a
   query. A row rechecked after a concurrent update (READ COMMITTED) has a NULL score.
-- `SELECT count(*) FROM t WHERE col ==> q`, with nothing else, is answered in the index: from the
-  visibility map where it can, from the heap where it must. It is exact under every isolation
-  level.
+- Several `==>` on one index combine with `AND`, `OR`, `NOT` and covered-column filters; the
+  index evaluates the whole tree with SQL's three-valued logic, and Postgres rechecks whatever the
+  index can't evaluate (EXPLAIN lists it under `Not Pushed Down`). `==>` on two different indexes
+  in one query is refused (`leaves-on-several-indexes`). A tree the index can't narrow (a `==>`
+  under `OR` beside an uncovered column) runs the matcher scan: a heap scan that tests each row,
+  exact and slow (`bitbm25.enable_matcher_scan = off` makes it an error instead).
+- `bitbm25.score(ctid)` is the sum of the BM25 scores of the leaves a row satisfies, each with its
+  own field's statistics; a row that matches only a filter scores 0.
+- `count(*)`, and `count`, `sum`, `avg`, `min` and `max` over covered columns grouped by at most
+  one covered column, are answered in the index when the index holds every restriction: from the
+  visibility map where it can, from the heap where it must, exact under every isolation level.
 - `bitbm25.verify(index)` checks every page chain and checksum of an index, and its cache files.
   `bitbm25.cache_bytes(index)` is the size of the cache files beside `pg_relation_size`.
 - Works in `UPDATE`, `DELETE`, `SELECT ... FOR UPDATE`, cursors, prepared statements and generic
@@ -105,10 +113,76 @@ index is rebuilt; inserts and VACUUM go on with the options it was built with.
 - Deleted rows count toward BM25 statistics until VACUUM rewrites their segment
   (`dead_percent_threshold`).
 
+## Index shape
+
+An index covers text fields and typed columns, chosen per column by operator class:
+
+| Operator class | Column types | What it is |
+|---|---|---|
+| `bitbm25_text_ops` (default for text) | text, varchar, citext | a searchable text field |
+| `bitbm25_text_array_ops` (default for text[]) | text[] | one text field of the elements (`position_gaps` says whether a phrase may span two) |
+| `bitbm25_json_ops` (default for jsonb) | jsonb | every key path discovered as it is seen: a text sub-field (`meta->>'k' ==> q`) and keyword, integer, float or bool sub-columns for filters |
+| `bitbm25_column_ops` (default for the rest) | integers, floats, `numeric(p,s)` (p ≤ 38), bool, uuid, date, timestamp, timestamptz, their ranges (not `numrange` yet) and arrays | a covered column for filters, sort keys and aggregates |
+| `bitbm25_keyword_ops` | text, varchar, text[] | exact values (`=`, `IN`, `LIKE 'prefix%'`), grouping and `min`/`max` under `C` |
+
+Text fields take per-field options as opclass parameters, e.g. `(title bitbm25_text_ops (k1 = 0.9,
+search_stemmer = 'en'), body)`; unset ones inherit the index's `WITH` options. A text-only index
+holds the rows where some text field is not NULL; an index with any covered column holds every row.
+Covered columns are index columns, so an `UPDATE` that changes one is never HOT.
+
+## Feature cost and switches
+
+| Class | Examples | Cost when unused | Switch | Turning it on or off |
+|---|---|---|---|---|
+| **Query-only** | phrases on an index with positions, wildcards, fuzzy, boosts, `AT LEAST`, highlighting, `tokenize` | none: no stored bytes, no hot-path branch | none | nothing to do |
+| **Storage** | positions, covered columns, extra text fields, jsonb sub-fields, n-grams and other analysis, a separate search analyzer, per-field k1/b | none for indexes that don't declare it: absent sections are absent, and a one-field index without positions or columns stores and reads today's bytes | the index definition (columns, opclass parameters, `WITH` options) | a new index definition, switched over with no error window by the procedure below, or `REINDEX` |
+| **Execution** | matcher scan, opt-in elision, query-time k1/b, parallel scan | some, whenever enabled | a GUC (`bitbm25.enable_matcher_scan`, ...), settable per session, role or database | `SET`/`ALTER ... SET`; no rebuild |
+
+`retired = true` (settable with `ALTER INDEX ... SET`, no rebuild) takes an index out of planning,
+so the switchover never has two conflicting indexes live: create the new index concurrently
+`WITH (retired = true)`, then in one transaction set `retired = false` on the new one and
+`retired = true` on the old one, then drop the old one concurrently.
+
+## TINQL equivalents of tsquery operators
+
+| tsquery | TINQL |
+|---|---|
+| `a & b` | `a b` (or `a AND b`) |
+| `a \| b` | `a OR b` |
+| `!a` | `AND NOT a` (beside a positive term) |
+| `a <-> b` | `"a b"` (needs `positions = true`, the default) |
+| `a <N> b` | not yet (piece 1: `NEAR`) |
+| `a:*` | not yet (piece 2: prefix terms) |
+| weights `A`–`D` | separate text fields: one `==>` a field, combined with `OR` |
+
+## For agents
+
+- `\set VERBOSITY verbose` shows each error's SQLSTATE and DETAIL; every HINT ends with
+  `See bitbm25 error <id>.`, and `docs/errors/<id>.md` explains it.
+- `EXPLAIN` shows the scan's `Predicate` (the tree), `Sort Keys`, `Limit Hint` and
+  `Not Pushed Down` (each clause Postgres rechecks, and why).
+- `SET bitbm25.planner_warnings = on` makes the planner say, as NOTICEs, what it didn't push down,
+  when it chose the matcher scan, and when a `LIMIT` couldn't stop the scan early.
+- `EXPLAIN VERBOSE` shows `bitbm25.score_bound(ctid, K)` where you wrote `bitbm25.score(ctid)`,
+  and `bitbm25.leaf(S, i)` where a `==>` stays in the scan's quals; both are written by the
+  planner and refuse direct calls.
+
+## Documented differences
+
+- Float `sum` and `avg` are exactly rounded; Postgres's are summed in row order. They agree within
+  `γ(n−1)·Σ|xᵢ|` plus one unit in the last place (ruling R3), and an exact sum beyond the type's
+  range raises Postgres's `value out of range`. A sum whose intermediate overflows only in some row
+  order (Postgres raising where the exact sum is finite) is a difference.
+- `min`, `max` and group keys of a float column may show `-0` where Postgres shows `0` (or the
+  reverse): the two are equal, and which one is shown follows the index's order.
+- The field that orders an index's rows is chosen at build: the `order_field` option, else the only
+  text field, else the one with the largest average raw size (ruling R2). It changes speed only,
+  never results.
+
 ## Limits this round
 
-- No phrases or positions, no prefix, wildcard, fuzzy or range terms, no highlighting.
-- One `==>` per table in a query, not under SQL `OR`; query text can't come from another table.
+- No prefix, wildcard, fuzzy or range terms, no highlighting.
+- Query text can't come from another table (a join clause); a lateral subquery's parameter works.
 - Heap tables only. Builds and scans are single-threaded.
 - A partitioned table or an inheritance parent is refused by `==>`; search each partition (or
   `ONLY parent`) by name.
