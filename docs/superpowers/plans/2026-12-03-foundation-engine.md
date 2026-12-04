@@ -367,7 +367,7 @@ Before choosing a path, `PredPlan` simplifies the tree: `True` children of `And`
 This task wires `count`, `for_each` and `Sink::Blocks` (unscored) for any `Pred`, and records each leaf's `Truth` per returned row when `Cursor::leaves` can differ from `[True]` (several leaves, or a leaf under `OR`/`NOT`/`DisMax`). The per-hit cost is one byte pair per leaf, and only on the general path. Scoring comes in Task 11. `Search::new`/`in_schema` validate: leaf fields and filter columns exist in the schema (`in_schema`'s, else the parts'); a filter's value kind matches its column's kind (`Null` is allowed and is UNKNOWN); `Weighting::Constant` is finite; `Query::check` passes for each leaf. The `count` fast paths (the one-term df shortcut and the `Shape::Any` window popcount) stay for one-leaf searches.
 
 - [ ] **Step 1:** Tests:
-  - `pred::not_leaf_null_vs_empty` (Review Focus 1).
+  - `pred::not_leaf_null_vs_empty` (Review Focus 1), for `count` and `for_each` here; Task 11 adds the cursor and Task 13 the aggregate to the same test.
   - `pred::random_counts`: 300 `oracle::random_pred` seeds over 4,000 random rows (2 fields, 6 scalar columns of different kinds, NULLs) split into 3 parts with exclusions; filters limited to `Cmp` and `IsNull` here (Task 10 widens it to every filter). `count(AllVisible)` and the `for_each` id sets equal the oracle's.
   - `columns::column_only_index`: a schema with no text field and three columns builds (rows in the order added, `order_field: None`), reopens, merges, and answers filter-only `count` and `for_each` like the oracle (cursor and aggregate on it: Tasks 11 and 13).
   - `pred::true_and_filter_only`: `Pred::True` counts every unexcluded row, and filter-only `Pred`s count right.
@@ -390,6 +390,7 @@ Each filter follows the frozen table:
 - `IsNull` is never UNKNOWN.
 - `RangeOp` uses `range_op`.
 - A `Null` constant is handled before any shortcut. On a scalar column, `Cmp` with `Null` is UNKNOWN for every valid row. On a multi-valued column, `Null = ANY(arr)` is FALSE for an empty array and UNKNOWN otherwise. `In` with a `Null` among its values is TRUE where another value matches, FALSE on an empty array, else UNKNOWN.
+- A `Null` `RangeOp` constant is UNKNOWN on every row (`&&`, `@>`, `<@` are strict), so `NOT` admits nothing. `Prefix` on a multi-valued column follows `= ANY` like `Cmp`.
 - The `Null`-constant rule above comes first; what follows is for non-`Null` constants (an `In` mixing `Null` and other values: TRUE where another value matches by the rules below, else FALSE on an empty array, else UNKNOWN).
 - On a multi-valued column, `Cmp` and `In` follow `= ANY` with the element on the left (`element op value`; 0b flips `7 < ANY(arr)` to `Gt`): TRUE if some element is TRUE; else UNKNOWN if some element is NULL; else FALSE (an empty array is FALSE). `RangeOp Overlaps` follows Postgres's `&&` (`arrayoverlap`), which skips NULL elements: TRUE if some element matches, else FALSE; UNKNOWN only for a NULL row. `Contains`/`ContainedBy` on arrays are piece 7's (`Unsupported`).
 - `In { values: [] }` is FALSE on every row, NULL rows included (`NULL = ANY('{}')`).
@@ -432,9 +433,10 @@ Summary shortcuts give a whole block's `Tri` only when they prove it, and only f
   - `scoring::shared_term_two_leaves`: `Or[Leaf a, Leaf a]` scores `2 × bm25(a)` and the pruned top-10 equals the exhaustive one.
   - `scoring::weight_overflow`: `Boost(Boost(q, 1e30), 1e30)` and `Constant(f32::INFINITY)` are refused; `Boost(q, 1e38)` on a term with idf 4.2 is refused because its best score overflows f32; `Boost(q, 1e37)` with N = 100, df = 1, default k1/b, one row of length 100 holding the term 100 times and 99 rows of length 1, scores ≈ 6.36e37, finite (no intermediate overflow); `DisMax[Constant(2e38), Constant(2e38)]` scores 2e38.
   - `scoring::leaf_anywhere`: `Or[Not(Leaf a), Leaf b]` on a row holding a and b scores a + b; `Or[And(Leaf a, false filter), Leaf b]` scores a + b; `DisMax[And(Leaf a, false filter), Leaf b]` scores max(a, b); all pruned equal exhaustive.
-  - `scoring::single_accumulator`: `Or[C(1e30), Or[C(−1e30), C(1)]]` and the same under nested `And` score 1, as the oracle (which accumulates the same way) does.
+  - `scoring::single_accumulator`: `Or[C(1e30), Or[C(−1e30), C(1)]]` and the same under nested `And` score 1, as the oracle (which accumulates the same way) does; `Or[C(1e30), DisMax[Or[C(−1e30), C(1)]]]` scores 0 (the dis-max child sums apart).
   - `pred::leaf_truths` (moved here from Task 9, since it reads the cursor): for `Or[Leaf a, Not(Leaf b), Filter]`, `Cursor::leaves` on every row equals the oracle's three-valued leaf results.
   - `scoring::zero_threshold_many_blocks`: 5,000 rows; positive terms only in excluded rows and in the first block; `Or[Leaf, Filter]` with k = 50. Every filter-admitted row appears with score 0, lower ids first, and none twice.
+  - `pred::not_leaf_null_vs_empty` widened to the cursor.
   - `scoring::non_positive_enumerates` (Review Focus 2): includes unequal negative scores (`(1, −2)` after `(2, −1)`) and `Leaf { query: All, weight: Constant(0.0) }`.
   - `scoring::or_filter_zero_rows` (Review Focus 3).
   - `scoring::single_leaf_boost_fast_path`: `Boost(q, 2.0)` gives exactly the scores of `q` doubled within 1 ulp, and its instruction count equals the unboosted query's within 2%, measured by `prof` counters on blocks scored.
@@ -456,6 +458,7 @@ Summary shortcuts give a whole block's `Tri` only when they prove it, and only f
 
 - [ ] **Step 1:** Tests:
   - `order::random_orders`: 300 random `(Pred, keys)` over the Task 9 rows. The cursor's whole stream equals `oracle::search` exactly in ids where the first key is a column and later keys don't reach a score; where a score key decides, scores agree within `check_ranking`'s tolerance, and two rows may come in either order only when every key before the score key is exactly equal for them and their oracle scores tie within the tolerance; every column key is otherwise checked exactly. `top_k` pruned equals exhaustive bit for bit.
+  - `order::exact_score_tie_column`: rows with bit-identical f32 scores under `[Score, Column]` come in the column's order, checked exactly.
   - `order::search_after_ties`: 1,000 rows with equal score and equal column value; the cursor yields them in id order, without repeats or gaps.
   - `order::bounded_threshold`: a `SharedThreshold` set by the test to the 10th tuple after reading 10. The stream equals the exhaustive cursor's prefix up to and including every row equal to the threshold. A threshold that rises between refills never loses a row it shouldn't.
   - `order::nulls_and_nan`: NULLs first and last, NaN floats, keyword `0xff`; a block `{NULL, 1}` beside a block `{10}` under ascending NULLS LAST keeps the `1`; column-then-score order with a block whose first key ties the k-th tuple but whose score bound is higher.
@@ -478,6 +481,7 @@ Summary shortcuts give a whole block's `Tri` only when they prove it, and only f
 
 - [ ] **Step 1:** Tests:
   - `columns::column_only_index` widened: cursor and aggregate on the column-only index equal the oracle.
+  - `pred::not_leaf_null_vs_empty` widened to `aggregate`.
   - `agg::random`: 200 random `(Pred, aggs, group_by ≤ 1)` over the Task 9 rows. Everything equals `oracle::aggregate` exactly (floats: bitwise against an exactly rounded oracle).
   - `agg::edges` (Review Focus 5): `numeric(1,-100)` sums, mixed NaN and ±Inf, `i64::MIN`+`i64::MIN`, `[1e308, 1e308, -1e308]`, `[1e16, 1, -1e16]`, and both empty-input shapes (`group_by = []`: one group, `rows: 0`, `sum: None`; one key: no groups).
   - `agg::visibility`: a host that says false to every other range and answers `visible` from a set. The result equals the oracle over the visible rows, and no id inside a range said true to is passed to `visible`.
@@ -561,6 +565,8 @@ Query errors from `Query::parse_tin` carry the byte span. `pub fn diagnostic(e: 
 - **Grok r1 minor 3 (rows whose every text field is NULL).** Partly declined: which rows enter the index is the host's rule (0b), as it is today; the engine stores every row it is given. Task 7 says so.
 
 ## Revision history
+
+- r8 (after Grok r4 NOT ALIGNED, 2 points; Codex was at its usage limit, so the Claude stand-in's round 4 was the other reviewer, folded as r7): `not_leaf_null_vs_empty` split across Tasks 9, 11 and 13; a `Null` `RangeOp` constant is UNKNOWN on every row; `Prefix` on arrays follows `= ANY`; an exact-score-tie column test; the single-child `DisMax` accumulator case. Round 4 was the last pre-execution round (converging: Codex 17→7, stand-in 4→1, Grok 8→4→3→2); Codex gets a confirmation round after its reset, folded in as rulings.
 
 - r7 (after the Claude stand-in's round 4: NOT ALIGNED, 1 point; its round-3 points all confirmed fixed): single-child `DisMax` is never collapsed; fold floor `idf · w ≥ 2^-60`; Task 4's commit goes to 0b; `Or[Leaf, True]` stated.
 
