@@ -117,7 +117,7 @@ pub(crate) fn register() {
         string(c"engine_tuning", c"engine build knobs, for experiments", Some(c""), None);
         string(c"position_gaps", c"collapse or preserve", Some(c"collapse"), Some(check_gaps));
         string(c"order_field", c"the text column whose lengths order rows", None, None);
-        pg_sys::add_bool_reloption(kind, c"positions".as_ptr(), c"store term positions (phrases need them)".as_ptr(), true, LOCK);
+        pg_sys::add_bool_reloption(kind, c"positions".as_ptr(), c"store term positions (phrases need them)".as_ptr(), false, LOCK);
         // Takes the index out of planning with no rebuild (spec "Index choice"); reads may go on.
         pg_sys::add_bool_reloption(kind, c"retired".as_ptr(), c"leave this index out of planning".as_ptr(), false, pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE);
         for (name, check) in REFUSED.iter().zip(REFUSED_CHECKS) {
