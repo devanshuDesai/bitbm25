@@ -82,8 +82,16 @@ impl<'a> ChainWriter<'a> {
     }
 
     pub(crate) fn new(rel: &'a PgRelation, kind: Kind, chain_id: u64, mode: WriteMode<'a>) -> ChainWriter<'a> {
-        // SAFETY: a bulk-write ring, freed when the writer is dropped.
-        let strategy = unsafe { pg_sys::GetAccessStrategy(pg_sys::BufferAccessStrategyType::BAS_BULKWRITE) };
+        // SAFETY: a bulk-write ring, freed when the writer is dropped; none in an autovacuum
+        // worker, whose I/O statistics have no bulk-write context (an assert-enabled server
+        // aborts it). FreeAccessStrategy takes NULL.
+        let strategy = unsafe {
+            if pg_sys::MyBackendType == pg_sys::BackendType::B_AUTOVAC_WORKER {
+                std::ptr::null_mut()
+            } else {
+                pg_sys::GetAccessStrategy(pg_sys::BufferAccessStrategyType::BAS_BULKWRITE)
+            }
+        };
         ChainWriter {
             rel,
             kind,
