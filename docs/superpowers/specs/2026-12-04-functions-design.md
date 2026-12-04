@@ -8,8 +8,8 @@ they exist: `found-engine-0a` (0a), `found-ext-0b` (0b, plan
 `docs/superpowers/plans/2026-12-03-foundation-extension.md`), `piece-query-language`,
 `piece-analysis`. Wave 3, beside Query shape, in two parts: **part A** runs in parallel with Query
 shape; **part B** (scoring controls bound to a scan) starts after Query shape merges and merges
-before piece 5 (Execution and scale) starts, because it edits two named functions of files Query
-shape owns.
+before piece 5 (Execution and scale) starts, because it edits named functions of files Query shape
+owns (listed under "File ownership").
 
 Sources. TIN: [ps-hl] `planetscale.com/docs/postgres/search/highlighting`, [ps-functions]
 `.../search/reference/functions`, [ps-scoring] `.../search/scoring`, [ps-indexes]
