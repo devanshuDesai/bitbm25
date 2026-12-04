@@ -19,5 +19,7 @@ $node->start;
 is($node->safe_psql('postgres', q{SELECT count(*) FROM t}), '0', 'the unlogged table is empty after a crash');
 $node->safe_psql('postgres', q{SELECT bitbm25.verify('t_idx'::regclass)});
 pass('its index is valid');
+$node->safe_psql('postgres', q{INSERT INTO t VALUES ('pear tart')});
+is($node->safe_psql('postgres', q{SELECT count(*) FROM t WHERE body ==> 'pear'}), '1', 'and takes and finds new rows');
 $node->stop;
 done_testing();

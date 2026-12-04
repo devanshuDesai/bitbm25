@@ -33,6 +33,9 @@ pub(crate) fn verify(oid: pg_sys::Oid) {
     let meta = read_meta(&index);
     let m = read_manifest(&index, &meta);
     crate::pending::read_pending(&index, &meta.pending); // raises on a bad stamp or CRC
+    // the descriptor's chain, read and decoded (a bad stamp raises; a bad body is corrupt)
+    let bytes = read_chain(&index, &meta.schema, Kind::Schema).unwrap_or_else(|err| corrupt(&index, "schema", &meta.schema, err.summary()));
+    crate::descriptor::Descriptor::decode(bytes.as_ref());
     for e in &m.segments {
         // the pages' bytes, streamed through a CRC (a segment can be larger than memory)
         let mut crc = Crc(crc32fast::Hasher::new());

@@ -9,6 +9,9 @@ use pgrx::prelude::*;
 
 mod am;
 mod build;
+mod descriptor;
+#[cfg(any(test, feature = "pg_test"))]
+mod descriptor_tests;
 mod diag;
 #[cfg(any(test, feature = "pg_test"))]
 mod diag_tests;

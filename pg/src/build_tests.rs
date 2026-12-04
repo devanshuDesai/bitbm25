@@ -128,7 +128,7 @@ mod tests {
         assert_eq!(s.top_k(10).unwrap().len(), 1);
     }
 
-    #[pg_test(error = "bitbm25 index t_idx: segment chain 1 is corrupt")]
+    #[pg_test(error = "bitbm25 index t_idx: segment chain 3 is corrupt")]
     fn verify_detects_corruption() {
         fill(2_000, 9);
         Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
@@ -150,7 +150,7 @@ mod tests {
     fn unlogged_index_init_fork() {
         Spi::run("CREATE UNLOGGED TABLE t (body text); CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
         let forks: i64 = Spi::get_one("SELECT pg_relation_size('t_idx', 'init')").unwrap().unwrap();
-        assert_eq!(forks, 8192, "the init fork holds a metapage");
+        assert_eq!(forks, 16384, "the init fork holds a metapage and the schema descriptor's chain");
     }
 }
 

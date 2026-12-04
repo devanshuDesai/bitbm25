@@ -25,6 +25,8 @@ my @cases = (
 	['bitbm25-overflow-after-write', "INSERT INTO t VALUES (-1, $long)", "INSERT INTO t VALUES (0, $long)"],
 	['bitbm25-merge-after-write', "INSERT INTO t SELECT $rows FROM generate_series(1001, 2500) g", 'VACUUM t'],
 	['bitbm25-merge-before-swap', "INSERT INTO t SELECT $rows FROM generate_series(1001, 2500) g", 'VACUUM t'],
+	['bitbm25-schema-after-write', '', "SELECT bitbm25.test_republish('t_idx'::regclass)"],
+	['bitbm25-schema-after-swap', '', "SELECT bitbm25.test_republish('t_idx'::regclass)"],
 	['bitbm25-bulkdelete-before-swap', "INSERT INTO t SELECT $rows FROM generate_series(1001, 1200) g; DELETE FROM t WHERE id % 3 = 0", 'VACUUM t'],
 );
 sub check {
@@ -44,7 +46,7 @@ for my $case (map { [@$_, 1], [@$_, 0] } @cases) {
 		CREATE TABLE t (id int, body text);
 		INSERT INTO t SELECT $rows FROM generate_series(1, 1000) g;
 		CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072);
-		$before;
+		@{[ $before ? "$before;" : '' ]}
 	});
 	my $committed = $sql->(q{SELECT count(*) FROM t});
 	my $session = $node->background_psql('postgres');
@@ -58,7 +60,8 @@ for my $case (map { [@$_, 1], [@$_, 0] } @cases) {
 
 	is($sql->(q{SELECT count(*) FROM t}), $committed, "$name: the table holds its committed rows");
 	check("$name, after recovery");
-	cmp_ok($sql->(q{SELECT in_flight FROM bitbm25.test_page_accounting('t_idx'::regclass)}), '>', 0, "$name: the crashed writer's claim is on record") if $durable;
+	# (after a swap the claim is published: nothing is in flight)
+	cmp_ok($sql->(q{SELECT in_flight FROM bitbm25.test_page_accounting('t_idx'::regclass)}), '>', 0, "$name: the crashed writer's claim is on record") if $durable && $point !~ /after-swap/;
 	$sql->(q{VACUUM t;});
 	my ($reachable, $free, $retired, $flying, $lost) = split /\|/, $sql->(q{SELECT * FROM bitbm25.test_page_accounting('t_idx'::regclass)});
 	is($lost, '0', "$name: after one VACUUM no page is unaccounted ($reachable in use, $free free, $retired retired, $flying claimed)");

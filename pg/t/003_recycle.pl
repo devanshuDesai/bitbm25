@@ -31,5 +31,22 @@ $node->safe_psql('postgres', q{SELECT pg_current_xact_id()});
 $free->();
 is($node->safe_psql('postgres', q{SELECT bitbm25.test_is_free('t_idx'::regclass, } . $retired . q{)}), 't',
 	'and are freed by the next recycle after it closes');
+
+# The schema descriptor's chain is retired the same way when a new one is published.
+my $reader2 = $node->background_psql('postgres');
+$reader2->query_safe('BEGIN ISOLATION LEVEL REPEATABLE READ');
+$reader2->query_safe('SELECT 1');
+my $old = $node->safe_psql('postgres', q{SELECT bitbm25.test_schema_first('t_idx'::regclass)});
+$node->safe_psql('postgres', q{SELECT bitbm25.test_republish('t_idx'::regclass)});
+$free->();
+is($node->safe_psql('postgres', qq{SELECT bitbm25.test_is_free('t_idx'::regclass, $old)}), 'f',
+	'an old schema chain stays retired while an older snapshot is open');
+$reader2->query_safe('COMMIT');
+$reader2->quit;
+$node->safe_psql('postgres', q{SELECT pg_current_xact_id()});
+$free->();
+is($node->safe_psql('postgres', qq{SELECT bitbm25.test_is_free('t_idx'::regclass, $old)}), 't',
+	'and is freed after it closes');
+isnt($node->safe_psql('postgres', q{SELECT bitbm25.test_schema_first('t_idx'::regclass)}), $old, 'the live chain is another');
 $node->stop;
 done_testing();

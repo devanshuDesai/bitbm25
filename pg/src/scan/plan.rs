@@ -313,9 +313,11 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
 fn check_built_with(index: pg_sys::Oid) {
     // SAFETY: the planner holds a lock on the indexes it considers.
     let rel = unsafe { PgRelation::with_lock(index, pg_sys::NoLock as pg_sys::LOCKMODE) };
-    let (o, m) = (crate::options::from_relation(&rel), crate::page::meta::read_meta(&rel));
-    if o.analyzer.to_string() != m.analyzer_text || o.params.k1 != m.k1 || o.params.b != m.b {
+    let stored = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
+    let now = crate::descriptor::BaseDescriptor::from_catalog(&rel);
+    if now.fingerprint() != stored.base.fingerprint() {
         crate::diag::Diag::new("reindex-required", PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "run REINDEX after changing k1, b or analysis options")
+            .detail(crate::descriptor::difference(&stored.base, &now))
             .hint(format!("REINDEX INDEX {} (rebuilds every row; blocks writes while it runs).", name_of(index)))
             .raise();
     }

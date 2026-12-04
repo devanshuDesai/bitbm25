@@ -40,7 +40,7 @@ fn pending_segment(rel: &PgRelation, meta: &crate::page::meta::Meta, key: Key) -
     fn raise<T>(e: std::io::Error) -> T {
         crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
     }
-    let mut b = bitbm25::Builder::new(crate::build::built_options(meta)).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt);
+    let mut b = bitbm25::Builder::new(crate::build::built_options(rel, meta)).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt);
     for (id, text) in crate::pending::read_pending(rel, p) {
         b.add(id, &text).unwrap_or_else(raise);
         pgrx::check_for_interrupts();
@@ -79,9 +79,7 @@ pub(crate) fn reindex_needed() -> ! {
 pub(crate) fn open_view(rel: &PgRelation) -> View {
     cache::check_stamp_file();
     let meta = read_meta(rel);
-    if meta.analysis_version != bitbm25::ANALYSIS_VERSION {
-        reindex_needed();
-    }
+    crate::descriptor::read_descriptor(rel, &meta); // refuses another analysis version
     let m = read_manifest(rel, &meta);
     if m.segments.iter().any(|e| !bitbm25::SEGMENT_FORMATS.contains(&e.format_version)) {
         reindex_needed();

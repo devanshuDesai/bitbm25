@@ -16,6 +16,7 @@ pub(crate) enum Kind {
     Exclusion = 4,
     Pending = 5,
     Overflow = 6,
+    Schema = 7,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

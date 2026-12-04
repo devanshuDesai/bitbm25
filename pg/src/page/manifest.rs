@@ -73,6 +73,8 @@ pub(crate) enum Delta {
     ReplaceSegments { inputs: Vec<u64>, output: Option<SegmentEntry>, claims: Vec<Claim> },
     Recycle,
     ReclaimInFlight,
+    /// A new schema descriptor chain (written on the claim's pages) in place of the current one.
+    ReplaceSchema { chain: ChainRef, claim: Claim },
 }
 
 // ---- bytes ----
@@ -220,7 +222,7 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
     // (`Recycle` and `ReclaimInFlight` with nothing to do publish nothing: no new manifest)
     let meta = read_meta(rel);
     let mut m = read_manifest(rel, &meta);
-    let (mut published, mut moved, mut recycled) = (Vec::new(), None, Vec::new());
+    let (mut published, mut moved, mut recycled, mut schema) = (Vec::new(), None, Vec::new(), None);
     match d {
         Delta::AddSegment { seg, flushed, claims } => {
             m.segments.push(seg);
@@ -271,6 +273,13 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
             m.free = now.iter().fold(m.free, |free, r| free.union(&r.pages));
             recycled = now;
         }
+        Delta::ReplaceSchema { chain, claim } => {
+            if meta.schema.pages > 0 {
+                retire(rel, &mut m, &meta.schema, Kind::Schema);
+            }
+            schema = Some(chain);
+            published = vec![claim];
+        }
         Delta::ReclaimInFlight => {
             // SAFETY: plain reads of transaction state.
             let me = unsafe { pg_sys::GetTopTransactionIdIfAny() };
@@ -310,6 +319,9 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
     update_meta(rel, |meta| {
         meta.manifest = chain;
         meta.generation += 1;
+        if let Some(s) = schema {
+            meta.schema = s;
+        }
         if let Some((head, rows, bytes)) = moved {
             let p = &mut meta.pending;
             (p.head, p.rows, p.bytes) = (head, p.rows - rows, p.bytes - bytes);

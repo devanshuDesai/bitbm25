@@ -49,7 +49,12 @@ mod tests {
     #[pg_test(error = "the index was built by another version of pg_bitbm25; run REINDEX")]
     fn reindex_needed_on_version_change() {
         let idx = index(100);
-        crate::page::meta::update_meta(&idx, |m| m.analysis_version += 1);
+        let mut d = (*crate::descriptor::read_descriptor(&idx, &crate::page::meta::read_meta(&idx))).clone();
+        d.base.fields[0].analysis_version += 1;
+        {
+            let guard = crate::page::manifest::structure_lock(&idx, true).expect("waited for");
+            crate::descriptor::publish(&idx, &guard, &d);
+        }
         open_view(&idx);
     }
 
