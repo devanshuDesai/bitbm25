@@ -42,7 +42,7 @@ fn hand_built_patterns_are_bounded() {
     let _ = Arc::new(());
 }
 
-mod engine {
+pub(crate) mod engine {
     use super::*;
     use bitbm25::oracle::Row;
     use bitbm25::{AllVisible, FieldSpec, PosFilter, PositionGaps, Pred, Schema, SchemaId, Span, Weighting};
@@ -253,5 +253,182 @@ mod engine {
         // the scored budget stays 8,192 for the core syntax's patterns
         let scored = Query::parse(&Analyzer::whitespace(), "w0*").unwrap();
         assert_eq!(id(&Search::new(parts.clone(), scored).err().expect("refused")), "query-too-many-terms");
+    }
+}
+
+/// Random TINQL text against the oracle, the per-row matcher and pruning.
+mod tinql {
+    use super::engine::{agree, bits, build_rows, Rng};
+    use super::*;
+    use bitbm25::oracle::Row;
+    use bitbm25::{AllVisible, FieldSpec, PositionGaps, Pred, Schema, SchemaId, TinqlOptions, Weighting};
+
+    const WORDS: [&str; 16] = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t10", "t11", "the", "of", "wi-fi", "e-mail", "colour", "color", "x"];
+
+    /// Rows of `WORDS` (skewed to the first), some NULL, empty or arrays of two.
+    fn rows(seed: u64, n: usize, fields: usize) -> Vec<Row> {
+        let mut r = Rng(seed | 1);
+        let text = |r: &mut Rng| (0..1 + r.next(14)).map(|_| WORDS[(r.next(16) * r.next(16) / 15) as usize]).collect::<Vec<_>>().join(" ");
+        (0..n as u64)
+            .map(|i| {
+                let texts = (0..fields)
+                    .map(|_| match r.next(20) {
+                        0 => None,
+                        1 => Some(vec![String::new()]),
+                        2..=5 => Some(vec![text(&mut r), text(&mut r)]),
+                        _ => Some(vec![text(&mut r)]),
+                    })
+                    .collect();
+                Row { id: i * 2 + 1, texts, values: vec![], excluded: i % 17 == 3 }
+            })
+            .collect()
+    }
+
+    fn term(r: &mut Rng) -> String {
+        let w = |r: &mut Rng| WORDS[(r.next(16) * r.next(16) / 15) as usize].to_string();
+        match r.next(24) {
+            0 => format!("t{}*", r.next(2)),
+            1 => "t?".into(),
+            2 => "*1".into(),
+            3 => format!("{}~1", w(r)),
+            4 => "colour~0:2".into(),
+            5 => format!("t{} TO t{}", r.next(3), 2 + r.next(5)),
+            6 => "MATCHES t1.*".into(),
+            7 => "e-mail*".into(),
+            8 => format!("\"{} {}\"", w(r), w(r)),
+            9 => format!("\"{} _ {}\"~{}", w(r), w(r), r.next(3)),
+            10 => format!("\"{} [{} {}]\"", w(r), w(r), w(r)),
+            11 => format!("[{} {}]", w(r), w(r)),
+            12 => ",".into(),
+            _ => w(r),
+        }
+    }
+
+    fn text(r: &mut Rng, depth: u32) -> String {
+        if depth == 0 || r.next(3) == 0 {
+            return term(r);
+        }
+        let mut a = || text(r, depth - 1);
+        let (x, y) = (a(), a());
+        match r.next(16) {
+            0 => format!("{x} {y}"),
+            1 => format!("{x} OR {y}"),
+            2 => format!("({x}) AND NOT ({y})"),
+            3 => format!("({x}) NEAR/{} ({y})", r.next(4)),
+            4 => format!("({x}) THEN/{} ({y})", r.next(4)),
+            5 => format!("({x}) WITHIN {}", 1 + r.next(5)),
+            6 => format!("({x}) ENCLOSES ({y})"),
+            7 => format!("({x}) NOT ENCLOSED BY ({y})"),
+            8 => format!("({x}) OVERLAPPING ({y})"),
+            9 => format!("({x}) BEFORE ({y})"),
+            10 => format!("({x}) IN FIRST {} WORDS", r.next(5)),
+            11 => format!("({x}) IN LAST {}%", 25 * r.next(5)),
+            12 => format!("({x}) IN MIDDLE 50%"),
+            13 => format!("* NOT ENCLOSES ({y})"),
+            14 => format!("({x}) IN WORDS {} TO {}", r.next(3), r.next(6)),
+            _ => format!("* AND NOT ({y})"),
+        }
+    }
+
+    #[test]
+    fn random_tinql_equals_oracle() {
+        for (config, gaps) in [("whitespace", PositionGaps::Collapse), ("standard stop=english", PositionGaps::Preserve), ("standard", PositionGaps::Collapse)] {
+            let a: Analyzer = config.parse().unwrap();
+            let mut f = FieldSpec::new(a.clone());
+            (f.positions, f.gaps) = (true, gaps);
+            let s = Schema::new(SchemaId { base: 12, paths: 0 }, vec![f.clone(), f], vec![]);
+            let all = rows(7, 2_400, 2);
+            let parts: Vec<Part> = all.chunks(800).map(|c| build_rows(&s, c)).collect();
+            let mut r = Rng(0xA076_1D64_78BD_642F);
+            let (mut tried, mut matched) = (0, 0);
+            for _ in 0..300 {
+                let t = text(&mut r, 3);
+                let q = match Query::parse_tin_field(&a, gaps, &t, &TinqlOptions::default()) {
+                    Ok(q) => q,
+                    Err(e) if id(&e) == "tinql-match-all-in-span" => continue, // `*` nested in a span
+                    Err(e) => panic!("{t}: {e}"),
+                };
+                let p = Pred::Leaf { field: (tried % 2) as u16, query: q, weight: Weighting::Bm25 };
+                tried += 1;
+                matched += (agree(&parts, &s, &all, &p) > 0) as usize;
+            }
+            assert!(matched > 100, "{config}: only {matched} of {tried} matched");
+        }
+    }
+
+    fn one_field(gaps: PositionGaps, texts: &[&[&str]]) -> (Schema, Vec<Row>, Vec<Part>) {
+        let mut f = FieldSpec::new(Analyzer::whitespace());
+        (f.positions, f.gaps) = (true, gaps);
+        let s = Schema::new(SchemaId { base: 13, paths: 0 }, vec![f], vec![]);
+        let rows: Vec<Row> = texts.iter().enumerate().map(|(i, t)| Row { id: i as u64, texts: vec![Some(t.iter().map(|s| s.to_string()).collect())], values: vec![], excluded: false }).collect();
+        let parts = vec![build_rows(&s, &rows)];
+        (s, rows, parts)
+    }
+
+    fn ids(parts: &[Part], gaps: PositionGaps, text: &str) -> Vec<u64> {
+        let q = Query::parse_tin_field(&Analyzer::whitespace(), gaps, text, &TinqlOptions::default()).unwrap();
+        let mut got: Vec<u64> = Search::new(parts.to_vec(), q).unwrap().top_k(100).unwrap().into_iter().map(|h| h.0).collect();
+        got.sort();
+        got
+    }
+
+    #[test]
+    fn preserve_and_arrays_agree() {
+        let texts: &[&[&str]] = &[&["a b", "c t1"], &["t1 x", "y"], &["x t1 y z"], &["t1"]];
+        for gaps in [PositionGaps::Collapse, PositionGaps::Preserve] {
+            let (s, rows, parts) = one_field(gaps, texts);
+            for t in ["t1 IN LAST 2 WORDS", "t1 IN MIDDLE 50%", "* NOT ENCLOSES t1", "* NOT ENCLOSES z", "\"b c\"", "b NEAR/0 c", "t1 IN FIRST 2 WORDS"] {
+                let q = Query::parse_tin_field(&Analyzer::whitespace(), gaps, t, &TinqlOptions::default()).unwrap();
+                agree(&parts, &s, &rows, &Pred::Leaf { field: 0, query: q, weight: Weighting::Bm25 });
+            }
+        }
+        // across elements: collapse joins them, preserve keeps 100 positions between
+        let (_, _, c) = one_field(PositionGaps::Collapse, texts);
+        let (_, _, p) = one_field(PositionGaps::Preserve, texts);
+        assert_eq!(ids(&c, PositionGaps::Collapse, "\"b c\""), [0]);
+        assert_eq!(ids(&p, PositionGaps::Preserve, "\"b c\""), Vec::<u64>::new());
+        // `*` covers both elements under preserve: every row but the one holding z
+        assert_eq!(ids(&p, PositionGaps::Preserve, "* NOT ENCLOSES z"), [0, 1, 3]);
+        // IN LAST reads the term count: under preserve row 0's t1 sits at 101, past len 4
+        assert_eq!(ids(&c, PositionGaps::Collapse, "t1 IN LAST 1 WORDS"), [0, 3]);
+        assert_eq!(ids(&p, PositionGaps::Preserve, "t1 IN LAST 1 WORDS"), [3]);
+    }
+
+    #[test]
+    fn scoring_rules() {
+        let (_, _, parts) = one_field(PositionGaps::Collapse, &[&["apple pie apple"], &["apple pie"], &["colour x"], &["color x"], &["appx"]]);
+        let score = |t: &str| -> Vec<(u64, f32)> {
+            let q = Query::parse_tin_field(&Analyzer::whitespace(), PositionGaps::Collapse, t, &TinqlOptions::default()).unwrap();
+            let mut h = Search::new(parts.clone(), q).unwrap().top_k(10).unwrap();
+            h.sort_by_key(|x| x.0);
+            h
+        };
+        // fuzzy: the literal scores where present; an edit-only match scores nothing
+        let f = score("colour~1");
+        assert!(f.len() == 2 && f[0].1 > 0.0 && f[1].1 == 0.0, "{f:?}");
+        // patterns and ranges score nothing
+        assert!(score("app*").iter().all(|h| h.1 == 0.0) && score("apple TO appz").iter().all(|h| h.1 == 0.0));
+        // both sides of a negated relation's positive side score, the excluded side doesn't
+        let both = score("(apple NEAR/5 pie) NOT ENCLOSES apple");
+        let plain = score("apple pie");
+        assert_eq!(bits(&both), bits(&plain.iter().copied().filter(|h| both.iter().any(|b| b.0 == h.0)).collect::<Vec<_>>()));
+        assert_eq!(bits(&score("x AND NOT appx")), bits(&score("x")));
+    }
+
+    #[test]
+    fn adjacent_equals_gaps_zero() {
+        let s = super::engine::schema(1, PositionGaps::Collapse, true);
+        let rows = oracle::random_rows(31, &s, 2_000);
+        let parts = vec![build_rows(&s, &rows)];
+        let mut r = Rng(77);
+        for _ in 0..200 {
+            let words: Vec<String> = (0..2 + r.next(3)).map(|_| format!("t{}", r.next(6))).collect();
+            let phrase = Query::Phrase(words.clone());
+            let span = Query::Span(Box::new(bitbm25::Span::Gaps { lo: 0, hi: 0, inner: Box::new(bitbm25::Span::Ordered(words.iter().map(|w| bitbm25::Span::Slot(Query::Term(w.clone()))).collect())) }));
+            let a = Search::new(parts.clone(), phrase).unwrap();
+            let b = Search::new(parts.clone(), span).unwrap();
+            assert_eq!(bits(&a.top_k(20).unwrap()), bits(&b.top_k(20).unwrap()), "{words:?}");
+            assert_eq!(a.count(&mut AllVisible).unwrap(), b.count(&mut AllVisible).unwrap(), "{words:?}");
+        }
     }
 }
