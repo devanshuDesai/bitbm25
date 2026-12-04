@@ -3,6 +3,7 @@
 //! 2026-12-03-parity-foundation-design.md`, "Contract v2" and "Logical types").
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::io;
 use std::ops::Range;
 
@@ -307,5 +308,215 @@ impl Value<'_> {
             }
             t => return Err(bad_input(format!("unknown value tag {t}"))),
         })
+    }
+}
+
+/// SQL order of two non-NULL values of the same kind, as Postgres's default btree operators give
+/// it (the spec's frozen table): NaN equals NaN and sorts above every other float, `-0.0` equals
+/// `0.0`; numerics are exact, `-Infinity` < finite < `+Infinity` < `NaN`; keywords bytewise. None
+/// for NULL, for values of different kinds, and for ranges and arrays (no order pushed down).
+pub(crate) fn pg_cmp(a: &Value, b: &Value) -> Option<Ordering> {
+    Some(match (a, b) {
+        (Value::Int(a), Value::Int(b)) => a.cmp(b),
+        (Value::Float(a), Value::Float(b)) => match (a.is_nan(), b.is_nan()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => a.partial_cmp(b).expect("neither is NaN"),
+        },
+        (Value::Numeric(a), Value::Numeric(b)) => a.cmp_pg(b),
+        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+        (Value::Uuid(a), Value::Uuid(b)) => a.cmp(b),
+        (Value::Date(a), Value::Date(b)) => a.cmp(b),
+        (Value::Time(a), Value::Time(b)) => a.cmp(b),
+        (Value::Keyword(a), Value::Keyword(b)) => a.cmp(b),
+        _ => return None,
+    })
+}
+
+/// `pg_cmp` says equal.
+pub(crate) fn pg_eq(a: &Value, b: &Value) -> bool {
+    pg_cmp(a, b) == Some(Ordering::Equal)
+}
+
+impl Decimal {
+    /// Postgres's numeric order, exact at any scale.
+    pub(crate) fn cmp_pg(&self, o: &Decimal) -> Ordering {
+        // -Inf, then negatives, zero, positives, +Inf, NaN
+        let class = |d: &Decimal| match *d {
+            Decimal::NegInf => 0,
+            Decimal::Finite { digits, .. } => 2 + digits.signum() as i8,
+            Decimal::PosInf => 4,
+            Decimal::NaN => 5,
+        };
+        match class(self).cmp(&class(o)) {
+            Ordering::Equal => {}
+            c => return c,
+        }
+        let (Decimal::Finite { digits: a, scale: sa }, Decimal::Finite { digits: b, scale: sb }) = (*self, *o) else { return Ordering::Equal };
+        if a == 0 {
+            return Ordering::Equal; // both zero
+        }
+        // magnitudes: the decimal exponent of the leading digit, then the digits with trailing zeros
+        // dropped (a prefix sorts first, which is the smaller fraction)
+        let mag = |d: i128, scale: i16| {
+            let s = d.unsigned_abs().to_string();
+            (s.len() as i32 - scale as i32, s.trim_end_matches('0').to_string())
+        };
+        let m = mag(a, sa).cmp(&mag(b, sb));
+        if a < 0 { m.reverse() } else { m }
+    }
+}
+
+/// Whether range `col` stands in `op` to `arg` (a range, or for `Contains` also an element of
+/// the range's kind), under Postgres's range semantics: an empty range overlaps nothing, is
+/// contained by every range and contains only empty ranges.
+pub(crate) fn range_op(op: crate::RangeOp, col: &RangeValue, arg: &Value) -> bool {
+    use crate::RangeOp;
+    match (op, arg) {
+        (RangeOp::Overlaps, Value::Range(r)) => overlaps(col, r),
+        (RangeOp::Contains, Value::Range(r)) => contains(col, r),
+        (RangeOp::ContainedBy, Value::Range(r)) => contains(r, col),
+        (RangeOp::Contains, x) => !col.flags.empty && lower_at_most(col, x) && upper_at_least(col, x),
+        _ => false,
+    }
+}
+
+fn cmp(a: &Value, b: &Value) -> Ordering {
+    pg_cmp(a, b).unwrap_or(Ordering::Equal) // ponytail: kinds are checked when the filter is planned
+}
+
+/// The range's lower bound admits `x` from below.
+fn lower_at_most(r: &RangeValue, x: &Value) -> bool {
+    r.flags.lower_inf || match cmp(&r.lower, x) {
+        Ordering::Less => true,
+        Ordering::Equal => r.flags.lower_inc,
+        Ordering::Greater => false,
+    }
+}
+
+fn upper_at_least(r: &RangeValue, x: &Value) -> bool {
+    r.flags.upper_inf || match cmp(&r.upper, x) {
+        Ordering::Greater => true,
+        Ordering::Equal => r.flags.upper_inc,
+        Ordering::Less => false,
+    }
+}
+
+/// `a`'s lower bound is at or before `b`'s upper bound, so some point can be in both.
+fn lower_before_upper(a: &RangeValue, b: &RangeValue) -> bool {
+    a.flags.lower_inf || b.flags.upper_inf || match cmp(&a.lower, &b.upper) {
+        Ordering::Less => true,
+        Ordering::Equal => a.flags.lower_inc && b.flags.upper_inc,
+        Ordering::Greater => false,
+    }
+}
+
+fn overlaps(a: &RangeValue, b: &RangeValue) -> bool {
+    !a.flags.empty && !b.flags.empty && lower_before_upper(a, b) && lower_before_upper(b, a)
+}
+
+/// `a` contains every point of `b`.
+fn contains(a: &RangeValue, b: &RangeValue) -> bool {
+    if b.flags.empty {
+        return true;
+    }
+    if a.flags.empty {
+        return false;
+    }
+    let lower = a.flags.lower_inf || (!b.flags.lower_inf && match cmp(&a.lower, &b.lower) {
+        Ordering::Less => true,
+        Ordering::Equal => a.flags.lower_inc || !b.flags.lower_inc,
+        Ordering::Greater => false,
+    });
+    let upper = a.flags.upper_inf || (!b.flags.upper_inf && match cmp(&a.upper, &b.upper) {
+        Ordering::Greater => true,
+        Ordering::Equal => a.flags.upper_inc || !b.flags.upper_inc,
+        Ordering::Less => false,
+    });
+    lower && upper
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cmp::Ordering::*;
+
+    use super::*;
+    use crate::RangeOp;
+
+    fn dec(digits: i128, scale: i16) -> Value<'static> {
+        Value::Numeric(Decimal::Finite { digits, scale })
+    }
+
+    fn range(lower: Option<i64>, upper: Option<i64>, lower_inc: bool, upper_inc: bool) -> RangeValue<'static> {
+        let flags = RangeFlags { empty: false, lower_inc, upper_inc, lower_inf: lower.is_none(), upper_inf: upper.is_none() };
+        RangeValue { lower: lower.map_or(Value::Null, Value::Int), upper: upper.map_or(Value::Null, Value::Int), flags }
+    }
+
+    #[test]
+    fn edges() {
+        let f = Value::Float;
+        assert_eq!(pg_cmp(&f(f64::NAN), &f(-f64::NAN)), Some(Equal));
+        assert_eq!(pg_cmp(&f(f64::NAN), &f(f64::INFINITY)), Some(Greater));
+        assert_eq!(pg_cmp(&f(-0.0), &f(0.0)), Some(Equal));
+        assert!(pg_eq(&f(-0.0), &f(0.0)));
+        assert_eq!(pg_cmp(&f(1.0), &f(f64::NAN)), Some(Less));
+
+        assert_eq!(pg_cmp(&dec(1, -100), &dec(i128::MAX, 0)), Some(Greater));
+        assert_eq!(pg_cmp(&dec(10, 1), &dec(1, 0)), Some(Equal));
+        assert_eq!(pg_cmp(&dec(-100, 0), &dec(-1, 0)), Some(Less));
+        assert_eq!(pg_cmp(&dec(-1, 5), &dec(0, 0)), Some(Less));
+        assert_eq!(pg_cmp(&dec(0, 0), &dec(1, 5)), Some(Less));
+        assert_eq!(pg_cmp(&dec(0, 3), &dec(0, -7)), Some(Equal));
+        assert_eq!(pg_cmp(&dec(12, 1), &dec(123, 2)), Some(Less));
+        assert_eq!(pg_cmp(&dec(-12, 1), &dec(-123, 2)), Some(Greater));
+        let (ni, pi, nan) = (Value::Numeric(Decimal::NegInf), Value::Numeric(Decimal::PosInf), Value::Numeric(Decimal::NaN));
+        for v in [dec(i128::MIN, -1000), dec(0, 0), dec(i128::MAX, 1000)] {
+            assert_eq!(pg_cmp(&ni, &v), Some(Less));
+            assert_eq!(pg_cmp(&v, &pi), Some(Less));
+        }
+        assert_eq!(pg_cmp(&pi, &nan), Some(Less));
+        assert_eq!(pg_cmp(&nan, &nan), Some(Equal));
+        assert_eq!(pg_cmp(&ni, &ni), Some(Equal));
+
+        assert_eq!(pg_cmp(&Value::Date(i32::MIN), &Value::Date(0)), Some(Less));
+        assert_eq!(pg_cmp(&Value::Time(i64::MAX), &Value::Time(0)), Some(Greater));
+        assert_eq!(pg_cmp(&Value::Int(i64::MIN), &Value::Int(-1)), Some(Less));
+        assert_eq!(pg_cmp(&Value::Bool(false), &Value::Bool(true)), Some(Less));
+        assert_eq!(pg_cmp(&Value::Uuid([0xff; 16]), &Value::Uuid([0; 16])), Some(Greater));
+        assert_eq!(pg_cmp(&Value::Keyword(Cow::Borrowed(&[0xff])), &Value::Keyword(Cow::Borrowed(b"z"))), Some(Greater));
+        assert_eq!(pg_cmp(&Value::Keyword(Cow::Borrowed(b"a")), &Value::Keyword(Cow::Borrowed(b"ab"))), Some(Less));
+        // across kinds, and kinds without an order the engine pushes down
+        assert_eq!(pg_cmp(&Value::Int(1), &Value::Date(1)), None);
+        assert_eq!(pg_cmp(&Value::Null, &Value::Null), None);
+        let r = Value::Range(Box::new(range(Some(1), Some(2), true, false)));
+        assert_eq!(pg_cmp(&r, &r), None);
+    }
+
+    #[test]
+    fn ranges() {
+        let (a, b) = (range(Some(1), Some(5), true, false), range(Some(5), Some(6), true, true));
+        let v = |r: &RangeValue<'static>| -> Value<'static> { Value::Range(Box::new(r.clone())) };
+        assert!(!range_op(RangeOp::Overlaps, &a, &v(&b)));
+        assert!(range_op(RangeOp::Overlaps, &range(Some(1), Some(5), true, true), &v(&b)));
+        assert!(range_op(RangeOp::Overlaps, &range(None, None, false, false), &v(&b)));
+        let empty = RangeValue { lower: Value::Null, upper: Value::Null, flags: RangeFlags { empty: true, ..Default::default() } };
+        for r in [&a, &b, &empty] {
+            assert!(!range_op(RangeOp::Overlaps, &empty, &v(r)));
+            assert!(!range_op(RangeOp::Overlaps, r, &v(&empty)));
+            assert!(range_op(RangeOp::ContainedBy, &empty, &v(r)));
+            assert!(range_op(RangeOp::Contains, r, &v(&empty)));
+        }
+        assert!(!range_op(RangeOp::ContainedBy, &a, &v(&empty)));
+        assert!(!range_op(RangeOp::Contains, &empty, &Value::Int(1)));
+        let upto3 = range(None, Some(3), false, true);
+        assert!(range_op(RangeOp::Contains, &upto3, &Value::Int(3)));
+        assert!(range_op(RangeOp::Contains, &upto3, &Value::Int(i64::MIN)));
+        assert!(!range_op(RangeOp::Contains, &a, &Value::Int(5)));
+        assert!(range_op(RangeOp::Contains, &a, &Value::Int(1)));
+        assert!(range_op(RangeOp::Contains, &range(Some(0), Some(6), true, false), &v(&a)));
+        assert!(!range_op(RangeOp::Contains, &range(Some(1), Some(6), false, false), &v(&a)), "exclusive lower 1 doesn't hold [1");
+        assert!(range_op(RangeOp::ContainedBy, &a, &v(&range(None, Some(5), false, false))));
+        assert!(!range_op(RangeOp::ContainedBy, &b, &v(&range(None, Some(6), false, false))), "6] is not within 6)");
     }
 }
