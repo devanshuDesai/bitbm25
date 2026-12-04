@@ -68,6 +68,9 @@ mod order {
         let mut o = BuildOptions::default();
         o.schema = Some(s);
         assert!(Builder::new(o).is_err());
+        let mut o = BuildOptions::default();
+        o.schema = Some(schema(&[(K::Range(Box::new(K::Range(Box::new(K::Int)))), false)]));
+        assert!(Builder::new(o).is_err(), "a range of ranges could not be read back");
         let s = schema(&[(K::Range(Box::new(K::NumericAny)), false)]);
         let mut o = BuildOptions::default();
         o.schema = Some(s);

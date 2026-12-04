@@ -337,17 +337,17 @@ impl Value<'_> {
     /// a column holds (an array of ranges of scalars), so corrupt bytes can't exhaust the stack, and
     /// no array is allocated for more elements than there are bytes left.
     pub(crate) fn decode(b: &mut &[u8]) -> io::Result<Value<'static>> {
-        Value::decode_at(b, 2, &|k| Cow::Owned(k.to_vec()))
+        Value::decode_at(b, 2, |k: &[u8]| Cow::Owned(k.to_vec()))
     }
 
     /// `decode`, keywords borrowed from `b`.
     pub(crate) fn decode_ref<'b>(b: &mut &'b [u8]) -> io::Result<Value<'b>> {
-        Value::decode_at(b, 2, &Cow::Borrowed)
+        Value::decode_at(b, 2, Cow::Borrowed)
     }
 
     /// The value at the front of `b`, each keyword's bytes kept as `kw` makes them (copied, or
     /// borrowed from `b`).
-    fn decode_at<'b, 'o>(b: &mut &'b [u8], depth: u32, kw: &dyn Fn(&'b [u8]) -> Cow<'o, [u8]>) -> io::Result<Value<'o>> {
+    fn decode_at<'b, 'o, K: Fn(&'b [u8]) -> Cow<'o, [u8]> + Copy>(b: &mut &'b [u8], depth: u32, kw: K) -> io::Result<Value<'o>> {
         fn take<'b>(b: &mut &'b [u8], n: usize) -> io::Result<&'b [u8]> {
             if b.len() < n {
                 return Err(bad_input("truncated value bytes"));

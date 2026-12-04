@@ -45,6 +45,14 @@ struct Head {
     width: u8,
 }
 
+/// Block `k`'s header in `b` (a corrupt one: every row NULL).
+fn head_of(seq: &Seq, b: &[u8], k: usize) -> Head {
+    match seq.block(b, k) {
+        Some(blk) => Head { at: blk.words.as_ptr() as usize - b.as_ptr() as usize, min: blk.min, nulls: blk.nulls, width: blk.width as u8 },
+        None => Head { at: 0, min: 0, nulls: !0, width: 255 },
+    }
+}
+
 /// A dictionary's entries rebuilt back to back (`DICT` reads by code without walking its front
 /// coding), kept only when they take at most `EXPAND_RATIO` times the values section.
 struct Expanded {
@@ -53,6 +61,10 @@ struct Expanded {
 }
 
 const EXPAND_RATIO: usize = 8;
+/// The most heap a column's read caches (expanded dictionary, block headers) may take each: past
+/// it, reads walk the mapped bytes instead (no per-process cost proportional to a large column).
+/// (Unit tests use a small cap, so they read both ways.)
+const CACHE_CAP: usize = if cfg!(test) { 4 << 10 } else { 16 << 20 };
 
 /// Where an encoded column's parts sit in its sections.
 #[derive(Clone, Copy, Debug)]
@@ -1053,26 +1065,29 @@ impl ColumnData {
         self.code_in(&c.elems, &self.vals, 0, row)
     }
 
-    /// The block headers of an encoded column's elements, read on first use.
-    fn heads(&self, c: &Coded) -> &[Head] {
-        self.heads_of(&c.elems, &self.vals, 0)
-    }
-
     /// The block headers of sequence `seq` (in `b`; `which`: 0 elements, 1 row starts), read once.
     fn heads_of(&self, seq: &Seq, b: &[u8], which: usize) -> &[Head] {
         self.heads[which].get_or_init(|| {
-            (0..seq.blocks())
-                .map(|k| match seq.block(b, k) {
-                    Some(blk) => Head { at: blk.words.as_ptr() as usize - b.as_ptr() as usize, min: blk.min, nulls: blk.nulls, width: blk.width as u8 },
-                    None => Head { at: 0, min: 0, nulls: !0, width: 255 },
-                })
-                .collect()
+            if seq.blocks().saturating_mul(std::mem::size_of::<Head>()) > CACHE_CAP {
+                return Vec::new(); // too many to keep: each read parses its block's header
+            }
+            (0..seq.blocks()).map(|k| head_of(seq, b, k)).collect()
         })
+    }
+
+    /// Block `k`'s header of sequence `seq`: kept, or parsed now.
+    #[inline]
+    fn head(&self, seq: &Seq, b: &[u8], which: usize, k: usize) -> Option<Head> {
+        let heads = self.heads_of(seq, b, which);
+        if heads.is_empty() {
+            return (k < seq.blocks()).then(|| head_of(seq, b, k));
+        }
+        heads.get(k).copied()
     }
 
     /// Entry `i` of sequence `seq` (in `b`, headers `which`): its code, or None for NULL.
     fn code_in(&self, seq: &Seq, b: &[u8], which: usize, i: usize) -> Option<u64> {
-        let h = self.heads_of(seq, b, which).get(i / 64)?;
+        let h = &self.head(seq, b, which, i / 64)?;
         let r = i % 64;
         if h.nulls >> r & 1 == 1 || h.width > 64 || i >= seq.n {
             return None;
@@ -1152,7 +1167,7 @@ impl ColumnData {
     /// The codes of block `k`'s rows in `want` into `out` (only those decoded); returns which of
     /// them are not NULL.
     fn codes_of(&self, c: &Coded, k: usize, want: u64, out: &mut [u64; 64]) -> u64 {
-        let Some(h) = self.heads(c).get(k).copied() else { return 0 };
+        let Some(h) = self.head(&c.elems, &self.vals, 0, k) else { return 0 };
         if h.width > 64 {
             return 0;
         }
@@ -1161,6 +1176,18 @@ impl ColumnData {
         let present = want & all & !h.nulls;
         let w = h.width as usize;
         let mask = if w == 64 { !0 } else { (1u64 << w) - 1 };
+        // many rows wanted: the block's words read once; few: each row's read where it is
+        let mut words = [0u64; 65];
+        let bulk = present.count_ones() > 16 && w > 0;
+        if bulk {
+            let need = ((len - (h.nulls & all).count_ones() as usize) * w).div_ceil(64);
+            for (i, x) in words.iter_mut().enumerate().take(need) {
+                match word(&self.vals, h.at + i * 8) {
+                    Some(v) => *x = v,
+                    None => return 0, // corrupt: every row NULL
+                }
+            }
+        }
         let (mut m, mut got) = (present, present);
         while m != 0 {
             let r = m.trailing_zeros() as usize;
@@ -1171,14 +1198,17 @@ impl ColumnData {
             }
             let p = (r - (h.nulls & ((1u64 << r) - 1)).count_ones() as usize) * w;
             let (i, sh) = (p / 64, p % 64);
-            let lo = word(&self.vals, h.at + i * 8);
-            let hi = if sh + w > 64 { word(&self.vals, h.at + i * 8 + 8) } else { Some(0) };
-            match (lo, hi) {
-                (Some(lo), Some(hi)) => {
-                    let v = (lo >> sh | if sh + w > 64 { hi << (64 - sh) } else { 0 }) & mask;
-                    out[r] = h.min.wrapping_add(c.elems.gcd.wrapping_mul(v));
+            let v = if bulk {
+                Some((words[i] >> sh | if sh + w > 64 { words[i + 1] << (64 - sh) } else { 0 }) & mask)
+            } else {
+                match (word(&self.vals, h.at + i * 8), if sh + w > 64 { word(&self.vals, h.at + i * 8 + 8) } else { Some(0) }) {
+                    (Some(lo), Some(hi)) => Some((lo >> sh | if sh + w > 64 { hi << (64 - sh) } else { 0 }) & mask),
+                    _ => None,
                 }
-                _ => got &= !(1 << r), // corrupt: NULL
+            };
+            match v {
+                Some(v) => out[r] = h.min.wrapping_add(c.elems.gcd.wrapping_mul(v)),
+                None => got &= !(1 << r), // corrupt: NULL
             }
         }
         got
@@ -1186,7 +1216,7 @@ impl ColumnData {
 
     /// Where `key` is in dictionary `d`: through the expanded entries when there are.
     fn find(&self, d: &Dict, key: &[u8]) -> Result<usize, usize> {
-        match self.expanded.get_or_init(|| d.expand(&self.vals, EXPAND_RATIO.saturating_mul(self.vals.len()))) {
+        match self.expanded.get_or_init(|| d.expand(&self.vals, EXPAND_RATIO.saturating_mul(self.vals.len()).min(CACHE_CAP))) {
             Some(x) => {
                 let at = |i: usize| &x.bytes[if i == 0 { 0 } else { x.ends[i - 1] }..x.ends[i]];
                 let (mut lo, mut hi) = (0, x.ends.len());
@@ -1207,7 +1237,7 @@ impl ColumnData {
     /// Dictionary entry `i`: from the expanded entries when they fit (built on first use), else
     /// rebuilt from the front coding.
     fn entry<'s>(&'s self, d: &Dict, i: usize) -> Option<Cow<'s, [u8]>> {
-        match self.expanded.get_or_init(|| d.expand(&self.vals, EXPAND_RATIO.saturating_mul(self.vals.len()))) {
+        match self.expanded.get_or_init(|| d.expand(&self.vals, EXPAND_RATIO.saturating_mul(self.vals.len()).min(CACHE_CAP))) {
             Some(x) => {
                 let lo = if i == 0 { 0 } else { *x.ends.get(i - 1)? };
                 Some(Cow::Borrowed(x.bytes.get(lo..*x.ends.get(i)?)?))
@@ -1883,8 +1913,9 @@ impl Source for ColumnData {
 /// Refuses a schema with a column no segment could be read back with: a bare `NumericAny`
 /// (only a range's bound kind).
 pub(crate) fn check_kinds(columns: &[ColumnSpec]) -> io::Result<()> {
-    match columns.iter().position(|c| c.kind == ColumnKind::NumericAny) {
-        Some(i) => Err(crate::refuse("column-kind-unsupported", format!("column {i} is NumericAny, which is only a range's bound kind (numrange)"))),
+    let unreadable = |k: &ColumnKind| matches!(k, ColumnKind::NumericAny) || matches!(k, ColumnKind::Range(inner) if matches!(**inner, ColumnKind::Range(_)));
+    match columns.iter().position(|c| unreadable(&c.kind)) {
+        Some(i) => Err(crate::refuse("column-kind-unsupported", format!("column {i} is {:?}: a bare NumericAny (only a range's bound kind) or a range of ranges", columns[i].kind))),
         None => Ok(()),
     }
 }
