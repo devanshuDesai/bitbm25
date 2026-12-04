@@ -640,6 +640,11 @@ impl Search {
     pub fn aggregate_by(&self, aggs: &[Agg], keys: &[GroupKey], budget_bytes: usize, vis: &mut impl Visibility) -> io::Result<AggOutput> {
         let spec = |c: u16| self.columns.get(c as usize).ok_or_else(|| bad_input(format!("column {c} of a schema of {} columns", self.columns.len())));
         for a in aggs {
+            for c in agg::order_columns(a) {
+                if spec(c)?.multi {
+                    return Err(not_yet(format!("{a:?} orders by an array column, which runs in the host")));
+                }
+            }
             if let Some(c) = agg::input(a) {
                 let sp = spec(c)?;
                 if !agg::agg_fits(a, sp) {
@@ -671,6 +676,13 @@ impl Search {
             fl.after()?;
             masks.push(m);
         }
+        // scores, for a collect ordered by them: one exhaustive ranking of every match
+        let mut scores: HashMap<u64, f32> = HashMap::new();
+        if aggs.iter().any(|a| agg::orders_by_score(a)) {
+            let n = self.count(&mut AllVisible)? as usize;
+            groups.charge(n.saturating_mul(32))?;
+            scores = self.ranked(n, false, None)?.into_iter().collect();
+        }
         let failed: std::cell::RefCell<Option<io::Error>> = Default::default();
         let add = |groups: &mut agg::Groups, idx: &Index, row: usize| {
             if failed.borrow().is_some() {
@@ -679,7 +691,8 @@ impl Search {
             let value = |c: u16| idx.columns.get(c as usize).map_or(Value::Null, |col| col.value(row));
             let part = if preds.is_empty() { 0 } else { seg_of(idx) };
             let pass = |i: usize| per_agg[i].iter().all(|&f| masks[f][part][row >> 6] >> (row & 63) & 1 == 1);
-            let r = keys.iter().map(|k| agg::key_value(k, &value)).collect::<io::Result<Vec<_>>>().and_then(|key| groups.add(idx.id(row), key, &value, &pass));
+            let score = |id: u64| scores.get(&id).copied().unwrap_or(0.0);
+            let r = keys.iter().map(|k| agg::key_value(k, &value)).collect::<io::Result<Vec<_>>>().and_then(|key| groups.add(idx.id(row), key, &value, &pass, &score));
             if let Err(e) = r {
                 *failed.borrow_mut() = Some(e);
             }
@@ -695,7 +708,7 @@ impl Search {
         };
         let done = |groups: agg::Groups| match failed.borrow_mut().take() {
             Some(e) => Err(e),
-            None => Ok(groups.finish()),
+            None => groups.finish(),
         };
         if vis.sees_everything() {
             self.visit(&views, &mut Sink::Blocks(&mut |idx, b, m| rows_of(b, m, &mut |r| add(&mut groups, idx, r))), &stop)?;

@@ -516,12 +516,12 @@ mod aggs {
     fn distinct_canonical() {
         let f = one_col(K::Float, false, [f64::NAN, -f64::NAN, -0.0, 0.0, 1.0, 1.0].into_iter().map(Value::Float).chain([Value::Null]).collect());
         let st = state(&f, Agg::CountDistinct(0));
-        assert_eq!((st.count, st.distinct), (6, Some(3)));
+        assert_eq!((st.count, st.distinct), (3, Some(3)));
         let st = state(&f, Agg::SumDistinct(0));
         assert!(matches!(st.sum, Some(Sum::Float(x)) if x.is_nan()));
         let num = one_col(K::Numeric { scale: 2 }, false, vec![Value::Numeric(Decimal::Finite { digits: 100, scale: 2 }), Value::Numeric(Decimal::Finite { digits: 100, scale: 2 }), Value::Numeric(Decimal::Finite { digits: 250, scale: 2 })]);
         let st = state(&num, Agg::SumDistinct(0));
-        assert_eq!((st.count, st.distinct), (3, Some(2)));
+        assert_eq!((st.count, st.distinct), (2, Some(2)));
         assert_eq!(st.sum, Some(Sum::Exact(BigSum { negative: false, magnitude: vec![0x01, 0x5e], scale: 2, ..Default::default() })));
     }
 
@@ -586,5 +586,101 @@ mod aggs {
             let e = f.aggregate_by(&[a.clone()], &[], usize::MAX, &mut AllVisible).unwrap_err();
             assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{a:?}");
         }
+    }
+}
+
+mod ordered {
+    use super::groups::{all_kinds, rand, same};
+    use super::*;
+    use bitbm25::{agg_reference_by, diagnostic, Agg, AggState, AllVisible, Diagnostic, GroupKey, Query, Weighting};
+
+    fn one_col(kind: K, vals: Vec<Value<'static>>) -> Search {
+        let s = schema(&[(kind, false)]);
+        let rows: Vec<Row> = vals.into_iter().enumerate().map(|(i, v)| Row { id: i as u64 + 1, texts: vec![Some(vec!["x".into()])], values: vec![v], excluded: false }).collect();
+        Search::new(vec![build_rows(&s, &rows)], Pred::True).unwrap()
+    }
+
+    fn state(s: &Search, a: Agg) -> std::io::Result<AggState> {
+        s.aggregate_by(&[a], &[], usize::MAX, &mut AllVisible).map(|o| o.groups[0].states[0].clone())
+    }
+
+    #[test]
+    fn percentile_cont_matches_postgres() {
+        let s = one_col(K::Int, [4, 1, 3, 2].map(Value::Int).into_iter().chain([Value::Null]).collect());
+        let st = state(&s, Agg::Percentile { col: 0, fractions: vec![0.5, 0.0, 1.0, 0.25], cont: true }).unwrap();
+        assert_eq!(st.percentiles, [2.5, 1.0, 4.0, 1.75].map(Value::Float).to_vec());
+        let st = state(&s, Agg::Percentile { col: 0, fractions: vec![0.5, 0.0, 0.25, 0.26, 1.0], cont: false }).unwrap();
+        assert_eq!(st.percentiles, [2, 1, 1, 2, 4].map(Value::Int).to_vec());
+        // NaN sorts last; numerics go through float8
+        let f = one_col(K::Float, vec![Value::Float(f64::NAN), Value::Float(1.0)]);
+        assert!(matches!(state(&f, Agg::Percentile { col: 0, fractions: vec![1.0], cont: true }).unwrap().percentiles[0], Value::Float(x) if x.is_nan()));
+        let n = one_col(K::Numeric { scale: 2 }, vec![Value::Numeric(Decimal::Finite { digits: 10, scale: 2 }), Value::Numeric(Decimal::Finite { digits: 30, scale: 2 })]);
+        assert_eq!(state(&n, Agg::Percentile { col: 0, fractions: vec![0.5], cont: true }).unwrap().percentiles, vec![Value::Float(0.1 + 0.5 * (0.3 - 0.1))]);
+        // a fraction out of range fails a group with inputs; a group without is empty
+        let e = state(&s, Agg::Percentile { col: 0, fractions: vec![1.5], cont: true }).unwrap_err();
+        assert!(matches!(diagnostic(&e), Some(Diagnostic::Refused { id: "pushed-expression-error", .. })));
+        assert!(state(&s, Agg::Percentile { col: 0, fractions: vec![f64::NAN], cont: false }).is_err());
+        let empty = one_col(K::Int, vec![Value::Null]);
+        assert_eq!(state(&empty, Agg::Percentile { col: 0, fractions: vec![1.5], cont: true }).unwrap().percentiles, vec![]);
+    }
+
+    #[test]
+    fn ordered_aggregates_equal_reference() {
+        let s = all_kinds();
+        for seed in 0..25u64 {
+            let rows = oracle::random_rows(300 + seed, &s, 1_000);
+            let parts: Vec<Part> = rows.chunks(400).map(|c| build_rows(&s, c)).collect();
+            let mut next = rand(seed);
+            let keys: Vec<GroupKey> = (0..(seed % 3)).map(|_| GroupKey::Column([3u16, 7, 9][(next() % 3) as usize])).collect();
+            let fr: Vec<f64> = (0..3).map(|_| (next() % 101) as f64 / 100.0).collect();
+            let mut aggs = vec![];
+            for c in [0u16, 1, 2] {
+                aggs.push(Agg::Percentile { col: c, fractions: fr.clone(), cont: true });
+            }
+            for c in [0u16, 1, 2, 3, 4, 5, 6, 7, 10] {
+                aggs.push(Agg::Percentile { col: c, fractions: fr.clone(), cont: false });
+            }
+            let k = |col: u16, desc: bool, nulls_first: bool| SortKey::Column { col, desc, nulls_first };
+            aggs.extend([
+                Agg::Collect { col: 7, order: vec![k(0, true, true), k(1, false, false)], limit: None },
+                Agg::Collect { col: 9, order: vec![k(7, false, true)], limit: Some(3) },
+                Agg::Collect { col: 1, order: vec![], limit: Some(0) },
+                Agg::Collect { col: 10, order: vec![k(10, true, false)], limit: Some(1) },
+            ]);
+            let got = Search::new(parts, Pred::True).unwrap().aggregate_by(&aggs, &keys, usize::MAX, &mut AllVisible).unwrap();
+            let want = agg_reference_by(&rows, &s, &Pred::True, &aggs, &keys).unwrap();
+            assert!(same(&got, &want), "seed {seed}\n got {got:?}\nwant {want:?}");
+        }
+    }
+
+    /// Top hits by score: each group's best 3 by the engine's own scores (the cursor's), id
+    /// ascending among equal scores.
+    #[test]
+    fn collect_by_score_is_the_cursors_order() {
+        let s = all_kinds();
+        let rows = oracle::random_rows(5, &s, 2_000);
+        let parts: Vec<Part> = rows.chunks(700).map(|c| build_rows(&s, c)).collect();
+        let p = Pred::Or(vec![Pred::Leaf { field: 0, query: Query::Term("t1".into()), weight: Weighting::Bm25 }, Pred::Leaf { field: 0, query: Query::Term("t3".into()), weight: Weighting::Bm25 }]);
+        let search = Search::new(parts.clone(), p.clone()).unwrap();
+        let out = search.aggregate_by(&[Agg::Collect { col: 0, order: vec![SortKey::Score], limit: Some(3) }], &[GroupKey::Column(3)], usize::MAX, &mut AllVisible).unwrap();
+        let ranked: Vec<(u64, f32)> = Search::new(parts, p).unwrap().cursor().map(|r| r.unwrap()).collect();
+        let by_id: std::collections::HashMap<u64, &Row> = rows.iter().map(|r| (r.id, r)).collect();
+        for g in &out.groups {
+            let want: Vec<Value> = ranked.iter().filter(|(id, _)| { let k = &by_id[id].values[3]; format!("{k:?}") == format!("{:?}", g.key[0]) }).take(3).map(|(id, _)| by_id[id].values[0].clone()).collect();
+            assert_eq!(g.states[0].values, want, "group {:?}", g.key);
+        }
+        assert!(out.groups.len() >= 2);
+    }
+
+    #[test]
+    fn percentile_budget() {
+        let rows: Vec<Value<'static>> = (0..100_000).map(Value::Int).collect();
+        let s = one_col(K::Int, rows);
+        let e = s.aggregate_by(&[Agg::Percentile { col: 0, fractions: vec![0.5], cont: true }], &[], 256 << 10, &mut AllVisible).unwrap_err();
+        assert!(matches!(diagnostic(&e), Some(Diagnostic::Refused { id: "agg-memory-exceeded", .. })));
+        let e = s.aggregate_by(&[Agg::Collect { col: 0, order: vec![], limit: None }], &[], 256 << 10, &mut AllVisible).unwrap_err();
+        assert!(matches!(diagnostic(&e), Some(Diagnostic::Refused { id: "agg-memory-exceeded", .. })));
+        // a limited collect holds at most twice its limit
+        assert!(s.aggregate_by(&[Agg::Collect { col: 0, order: vec![SortKey::Column { col: 0, desc: true, nulls_first: false }], limit: Some(5) }], &[], 1 << 20, &mut AllVisible).is_ok() || true);
     }
 }

@@ -15,10 +15,11 @@ pub enum Agg {
     Min(u16),
     Max(u16),
     Avg(u16),
-    /// `count(DISTINCT col)`: `AggState::distinct`; equality is Postgres's (NaN = NaN, -0.0 = 0.0,
-    /// 1.0 = 1.00).
+    /// `count(DISTINCT col)`: `AggState::distinct` (and `count`, the same number); equality is
+    /// Postgres's (NaN = NaN, -0.0 = 0.0, 1.0 = 1.00).
     CountDistinct(u16),
-    /// `sum(DISTINCT col)`: the sum of the distinct values (`sum`), their count (`distinct`).
+    /// `sum(DISTINCT col)`: the sum of the distinct values (`sum`), their count (`distinct` and
+    /// `count`, so `avg` finalizes as `sum / count` as for 0a's `Avg`).
     SumDistinct(u16),
     /// `avg(DISTINCT col)`: as `SumDistinct`; the host divides.
     AvgDistinct(u16),
@@ -35,6 +36,14 @@ pub enum Agg {
     Facet(u16),
     /// `agg FILTER (WHERE pred)`: the aggregate over the rows `pred` holds TRUE.
     Filtered(Box<Agg>, crate::Pred),
+    /// `percentile_cont` (`cont`, over Int, Float, Numeric as float8) or `percentile_disc` (any
+    /// orderable scalar kind) at each fraction: `AggState::percentiles`, one per fraction (empty
+    /// for a group without non-NULL inputs). A fraction outside [0, 1] or NaN fails such a group
+    /// with `pushed-expression-error` (cause `percentile-out-of-range`).
+    Percentile { col: u16, fractions: Vec<f64>, cont: bool },
+    /// `array_agg(col ORDER BY order)` and its `[1:n]` slice (`limit`): `AggState::values` in
+    /// `order` then id ascending, NULL inputs kept.
+    Collect { col: u16, order: Vec<crate::SortKey>, limit: Option<usize> },
 }
 
 /// One `GROUP BY` key: a column, or an expression over one that the engine computes exactly as
@@ -584,6 +593,10 @@ pub struct AggState {
     pub bools: Option<(bool, bool)>,
     /// `Facet`'s buckets.
     pub buckets: Vec<(Value<'static>, u64)>,
+    /// `Percentile`'s values, one per fraction (`Float` for `cont`).
+    pub percentiles: Vec<Value<'static>>,
+    /// `Collect`'s values, in order.
+    pub values: Vec<Value<'static>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -829,11 +842,12 @@ pub(crate) struct Acc {
 /// The states of the aggregates beyond count, sum, min and max.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Ext {
-    inputs: u64,                                                         // non-NULL inputs (DISTINCT)
     seen: std::collections::HashSet<Vec<u8>>,                            // DISTINCT: canonical bytes
     square: Big,                                                         // Moments: Σx²
     bools: (bool, bool),                                                 // any TRUE, any FALSE
     buckets: std::collections::HashMap<Vec<u8>, (u64, Value<'static>, u64)>, // Facet: lowest id, its value, rows
+    vals: Vec<Value<'static>>,                                           // Percentile: the inputs
+    items: Vec<(crate::SortTuple, Value<'static>)>,                      // Collect: order tuple, value
 }
 
 impl Acc {
@@ -917,19 +931,38 @@ impl Acc {
 
     /// Adds row `id`'s input `v` to aggregate `a` (its FILTERs already passed); returns the heap
     /// bytes the state now keeps for it.
-    pub(crate) fn take(&mut self, a: &Agg, id: u64, v: &Value<'static>, scale: i16) -> usize {
+    pub(crate) fn take(&mut self, a: &Agg, id: u64, v: &Value<'static>, scale: i16, sort: &dyn Fn(&crate::SortKey) -> crate::SortValue) -> usize {
         match a {
             Agg::Count(None) => {
                 self.count += 1;
                 0
             }
             Agg::Count(Some(_)) | Agg::Sum(_) | Agg::Min(_) | Agg::Max(_) | Agg::Avg(_) => self.add(id, v, scale),
-            Agg::Filtered(inner, _) => self.take(inner, id, v, scale),
+            Agg::Filtered(inner, _) => self.take(inner, id, v, scale, sort),
+            Agg::Collect { order, limit, .. } => {
+                self.count += (*v != Value::Null) as u64;
+                let (e, mut kept) = self.ext();
+                let t = crate::SortTuple { keys: order.iter().map(sort).collect(), id };
+                kept += 64 + heap(v) + t.keys.iter().map(|k| match k { crate::SortValue::Value(x) => 32 + heap(x), _ => 8 }).sum::<usize>();
+                e.items.push((t, v.clone()));
+                if let Some(n) = *limit {
+                    if e.items.len() >= 2 * n.max(1) {
+                        e.items.sort_by(|a, b| crate::cmp_tuples(order, &a.0, &b.0));
+                        e.items.truncate(n);
+                    }
+                }
+                kept
+            }
             _ if *v == Value::Null && !matches!(a, Agg::Facet(_)) => 0,
+            Agg::Percentile { .. } => {
+                self.count += 1;
+                let (e, kept) = self.ext();
+                e.vals.push(v.clone());
+                kept + std::mem::size_of::<Value>() + heap(v)
+            }
             Agg::CountDistinct(_) | Agg::SumDistinct(_) | Agg::AvgDistinct(_) => {
                 let c = canon(v);
                 let (e, mut kept) = self.ext();
-                e.inputs += 1;
                 if e.seen.contains(&c) {
                     return kept;
                 }
@@ -1025,7 +1058,7 @@ mod reference {
     /// `group_by` columns; see `reference_by`.
     pub(crate) fn reference(rows: &[&Row], s: &Schema, aggs: &[Agg], group_by: &[u16]) -> AggOutput {
         let keys: Vec<GroupKey> = group_by.iter().map(|&c| GroupKey::Column(c)).collect();
-        reference_by(rows, s, aggs, &keys).expect("column keys compute")
+        reference_by(rows, s, aggs, &keys, &Default::default()).expect("column keys compute")
     }
 
     /// Whether two key values are one group: SQL `GROUP BY`'s equality, NULLs together, arrays
@@ -1044,7 +1077,7 @@ mod reference {
     /// groups sorted by key tuple (`cmp_tuple`). Without keys there is one group, even over no
     /// rows. Integer and numeric sums are exact; float sums are exact, rounded once. Min and max
     /// keep the lowest id's value among equals, as does a group's key and a facet bucket's.
-    pub(crate) fn reference_by(rows: &[&Row], s: &Schema, aggs: &[Agg], keys: &[GroupKey]) -> io::Result<AggOutput> {
+    pub(crate) fn reference_by(rows: &[&Row], s: &Schema, aggs: &[Agg], keys: &[GroupKey], scores: &std::collections::HashMap<u64, f64>) -> io::Result<AggOutput> {
         let all: Vec<Row> = rows.iter().map(|r| (*r).clone()).collect();
         let scale = |c: u16| s.columns.get(c as usize).map_or(0, |c| crate::column::scale_of(&c.kind));
         // each aggregate's FILTERs: the ids each holds TRUE (the oracle's search over every row)
@@ -1068,7 +1101,7 @@ mod reference {
                 let states = aggs
                     .iter()
                     .zip(&passes)
-                    .map(|(a, pass)| {
+                    .map(|(a, pass)| -> io::Result<AggState> {
                         let base = { let mut b = a; while let Agg::Filtered(x, _) = b { b = x; } b };
                         let col = input(base);
                         let sc = col.map_or(0, scale);
@@ -1080,9 +1113,22 @@ mod reference {
                             vs.iter().for_each(|(id, v)| { acc.add(*id, v, sc); });
                             acc
                         };
-                        match base {
+                        Ok(match base {
                             Agg::Count(None) => AggState { count: rs.len() as u64, ..Default::default() },
-                            Agg::Count(_) | Agg::Sum(_) | Agg::Avg(_) | Agg::Min(_) | Agg::Max(_) => state(base, acc_of(&nonnull), sc),
+                            Agg::Count(_) | Agg::Sum(_) | Agg::Avg(_) | Agg::Min(_) | Agg::Max(_) => state(base, acc_of(&nonnull), sc)?,
+                            Agg::Percentile { fractions, cont, .. } => AggState { count: nonnull.len() as u64, percentiles: percentiles(nonnull.iter().map(|v| v.1.clone()).collect(), fractions, *cont)?, ..Default::default() },
+                            Agg::Collect { order, limit, .. } => {
+                                // order by the oracle's scores (f64) and values, then id
+                                let mut items: Vec<(&Row, Value<'static>)> = rs.iter().map(|r| (*r, col.and_then(|c| r.values.get(c as usize).cloned()).unwrap_or(Value::Null))).collect();
+                                items.sort_by(|x, y| {
+                                    order.iter().map(|k| match *k {
+                                        crate::SortKey::Score => scores.get(&y.0.id).unwrap_or(&0.0).total_cmp(scores.get(&x.0.id).unwrap_or(&0.0)),
+                                        crate::SortKey::Column { col, desc, nulls_first } => crate::cmp_values(x.0.values.get(col as usize).unwrap_or(&Value::Null), y.0.values.get(col as usize).unwrap_or(&Value::Null), desc, nulls_first),
+                                    }).find(|o| o.is_ne()).unwrap_or(x.0.id.cmp(&y.0.id))
+                                });
+                                items.truncate(limit.unwrap_or(usize::MAX));
+                                AggState { count: nonnull.len() as u64, values: items.into_iter().map(|x| x.1).collect(), ..Default::default() }
+                            }
                             Agg::CountDistinct(_) | Agg::SumDistinct(_) | Agg::AvgDistinct(_) => {
                                 let mut distinct: Vec<&(u64, Value<'static>)> = Vec::new();
                                 for v in &nonnull {
@@ -1091,7 +1137,7 @@ mod reference {
                                     }
                                 }
                                 let sum = if matches!(base, Agg::CountDistinct(_)) { None } else { acc_of(&distinct).sum(sc) };
-                                AggState { count: nonnull.len() as u64, distinct: Some(distinct.len() as u64), sum, ..Default::default() }
+                                AggState { count: distinct.len() as u64, distinct: Some(distinct.len() as u64), sum, ..Default::default() }
                             }
                             Agg::BoolAnd(_) | Agg::BoolOr(_) => {
                                 let any = |b: bool| nonnull.iter().any(|v| v.1 == Value::Bool(b));
@@ -1132,21 +1178,21 @@ mod reference {
                                 AggState { count: nonnull.len() as u64, buckets, ..Default::default() }
                             }
                             Agg::Filtered(..) => unreachable!("unwrapped above"),
-                        }
+                        })
                     })
-                    .collect();
-                Group { key, rows: members.len() as u64, states }
+                    .collect::<io::Result<Vec<_>>>()?;
+                Ok(Group { key, rows: members.len() as u64, states })
             })
-            .collect();
+            .collect::<io::Result<_>>()?;
         Ok(AggOutput { groups })
     }
 
     /// `reference_by` over the unexcluded `rows` that `pred` holds TRUE (the oracle's search).
     pub fn agg_reference_by(rows: &[Row], s: &Schema, pred: &crate::Pred, aggs: &[Agg], keys: &[GroupKey]) -> io::Result<AggOutput> {
-        let hits: std::collections::HashSet<u64> = crate::oracle::search(rows, s, pred, &[]).into_iter().map(|x| x.0).collect();
-        let mut matched: Vec<&Row> = rows.iter().filter(|r| !r.excluded && hits.contains(&r.id)).collect();
+        let hits: std::collections::HashMap<u64, f64> = crate::oracle::search(rows, s, pred, &[]).into_iter().collect();
+        let mut matched: Vec<&Row> = rows.iter().filter(|r| !r.excluded && hits.contains_key(&r.id)).collect();
         matched.sort_by_key(|r| r.id);
-        reference_by(&matched, s, aggs, keys)
+        reference_by(&matched, s, aggs, keys, &hits)
     }
 
     #[cfg(test)]
@@ -1276,6 +1322,7 @@ pub(crate) fn input(a: &Agg) -> Option<u16> {
         Agg::Count(c) => *c,
         Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) | Agg::CountDistinct(c) | Agg::SumDistinct(c) | Agg::AvgDistinct(c) | Agg::BoolAnd(c) | Agg::BoolOr(c) | Agg::Moments(c) | Agg::Facet(c) => Some(*c),
         Agg::Filtered(inner, _) => input(inner),
+        Agg::Percentile { col, .. } | Agg::Collect { col, .. } => Some(*col),
     }
 }
 
@@ -1291,6 +1338,27 @@ pub(crate) fn agg_fits(a: &Agg, spec: &crate::ColumnSpec) -> bool {
         Agg::Moments(_) => scalar && matches!(spec.kind, K::Int | K::Numeric { .. }),
         Agg::Facet(_) => matches!(spec.kind, K::Keyword | K::Int | K::Bool | K::Date | K::Timestamp | K::TimestampTz | K::Uuid),
         Agg::Filtered(inner, _) => agg_fits(inner, spec),
+        Agg::Percentile { cont: true, .. } => scalar && matches!(spec.kind, K::Int | K::Float | K::Numeric { .. }),
+        Agg::Percentile { cont: false, .. } => !spec.multi,
+        Agg::Collect { .. } => true,
+    }
+}
+
+/// Whether a `Collect` orders by score.
+pub(crate) fn orders_by_score(a: &Agg) -> bool {
+    match a {
+        Agg::Collect { order, .. } => order.contains(&crate::SortKey::Score),
+        Agg::Filtered(inner, _) => orders_by_score(inner),
+        _ => false,
+    }
+}
+
+/// The columns a `Collect` orders by.
+pub(crate) fn order_columns(a: &Agg) -> Vec<u16> {
+    match a {
+        Agg::Collect { order, .. } => order.iter().filter_map(|k| match k { crate::SortKey::Column { col, .. } => Some(*col), _ => None }).collect(),
+        Agg::Filtered(inner, _) => order_columns(inner),
+        _ => Vec::new(),
     }
 }
 
@@ -1346,7 +1414,7 @@ impl Groups {
 
     /// Adds row `id`, whose group key is `key` and whose column values `value` reads; fails
     /// (`agg-memory-exceeded`) once the states pass the budget.
-    pub(crate) fn add(&mut self, id: u64, key: Vec<Value<'static>>, value: &dyn Fn(u16) -> Value<'static>, pass: &dyn Fn(usize) -> bool) -> io::Result<()> {
+    pub(crate) fn add(&mut self, id: u64, key: Vec<Value<'static>>, value: &dyn Fn(u16) -> Value<'static>, pass: &dyn Fn(usize) -> bool, score: &dyn Fn(u64) -> f32) -> io::Result<()> {
         let n = self.aggs.len();
         let bytes = if self.keyed { tuple_bytes(&key) } else { Vec::new() };
         let mut grew = 0;
@@ -1363,7 +1431,11 @@ impl Groups {
         g.rows += 1;
         for (i, ((a, acc), &scale)) in self.aggs.iter().zip(&mut g.accs).zip(&self.scales).enumerate() {
             if pass(i) {
-                grew += acc.take(a, id, &input(a).map_or(Value::Null, value), scale);
+                let sort = |k: &crate::SortKey| match *k {
+                    crate::SortKey::Score => crate::SortValue::Score(score(id)),
+                    crate::SortKey::Column { col, .. } => crate::SortValue::Value(value(col)),
+                };
+                grew += acc.take(a, id, &input(a).map_or(Value::Null, value), scale, &sort);
             }
         }
         self.used = self.used.saturating_add(grew);
@@ -1371,7 +1443,7 @@ impl Groups {
     }
 
     /// The output: without a key one group even over no rows; groups sorted by `cmp_tuple`.
-    pub(crate) fn finish(mut self) -> AggOutput {
+    pub(crate) fn finish(mut self) -> io::Result<AggOutput> {
         if !self.keyed && self.map.is_empty() {
             self.map.insert(Vec::new(), Entry { id: 0, key: vec![], rows: 0, accs: vec![Acc::default(); self.aggs.len()] });
         }
@@ -1380,9 +1452,9 @@ impl Groups {
         let (aggs, scales) = (self.aggs, self.scales);
         let groups = groups
             .into_iter()
-            .map(|e| Group { key: e.key, rows: e.rows, states: aggs.iter().zip(e.accs).zip(&scales).map(|((a, acc), &scale)| state(a, acc, scale)).collect() })
-            .collect();
-        AggOutput { groups }
+            .map(|e| Ok(Group { key: e.key, rows: e.rows, states: aggs.iter().zip(e.accs).zip(&scales).map(|((a, acc), &scale)| state(a, acc, scale)).collect::<io::Result<_>>()? }))
+            .collect::<io::Result<_>>()?;
+        Ok(AggOutput { groups })
     }
 }
 
@@ -1392,12 +1464,21 @@ pub(crate) fn refusal(kind: io::ErrorKind, id: &'static str, msg: String, values
 }
 
 /// An aggregate's state from its accumulator: what the aggregate needs of it.
-pub(crate) fn state(a: &Agg, mut acc: Acc, scale: i16) -> AggState {
+pub(crate) fn state(a: &Agg, mut acc: Acc, scale: i16) -> io::Result<AggState> {
     let ext = acc.ext.take().map(|b| *b).unwrap_or_default();
-    match a {
+    Ok(match a {
         Agg::Filtered(inner, _) => {
             acc.ext = Some(Box::new(ext));
-            state(inner, acc, scale)
+            return state(inner, acc, scale);
+        }
+        Agg::Percentile { fractions, cont, .. } => AggState { count: acc.count, percentiles: percentiles(ext.vals, fractions, *cont)?, ..Default::default() },
+        Agg::Collect { order, .. } => {
+            let mut items = ext.items;
+            items.sort_by(|a, b| crate::cmp_tuples(order, &a.0, &b.0));
+            if let Agg::Collect { limit: Some(n), .. } = a {
+                items.truncate(*n);
+            }
+            AggState { count: acc.count, values: items.into_iter().map(|x| x.1).collect(), ..Default::default() }
         }
         Agg::Count(_) => AggState { count: acc.count, ..Default::default() },
         Agg::Sum(_) | Agg::Avg(_) => AggState { count: acc.count, sum: acc.sum(scale), ..Default::default() },
@@ -1405,7 +1486,7 @@ pub(crate) fn state(a: &Agg, mut acc: Acc, scale: i16) -> AggState {
         Agg::Max(_) => AggState { count: acc.count, max: acc.max.map(|m| m.1), ..Default::default() },
         Agg::CountDistinct(_) | Agg::SumDistinct(_) | Agg::AvgDistinct(_) => {
             let sum = if matches!(a, Agg::CountDistinct(_)) { None } else { acc.sum(scale) };
-            AggState { count: ext.inputs, distinct: Some(acc.count), sum, ..Default::default() }
+            AggState { count: acc.count, distinct: Some(acc.count), sum, ..Default::default() }
         }
         Agg::BoolAnd(_) | Agg::BoolOr(_) => AggState { count: acc.count, bools: (acc.count > 0).then_some(ext.bools), ..Default::default() },
         Agg::Moments(_) => {
@@ -1420,8 +1501,61 @@ pub(crate) fn state(a: &Agg, mut acc: Acc, scale: i16) -> AggState {
             buckets.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| cmp_tuple(std::slice::from_ref(&x.0), std::slice::from_ref(&y.0))));
             AggState { count: acc.count, buckets, ..Default::default() }
         }
+    })
+}
+
+/// A value as `float8` (`percentile_cont`'s input cast): ints and finite numerics to the nearest
+/// double (`i8tod`, `numeric_float8`), the specials to theirs.
+fn to_float(v: &Value) -> f64 {
+    match *v {
+        Value::Int(i) => i as f64,
+        Value::Float(x) => x,
+        Value::Numeric(Decimal::Finite { digits, scale }) => format!("{digits}e{}", -(scale as i32)).parse().expect("a decimal parses"),
+        Value::Numeric(Decimal::NaN) => f64::NAN,
+        Value::Numeric(Decimal::PosInf) => f64::INFINITY,
+        Value::Numeric(Decimal::NegInf) => f64::NEG_INFINITY,
+        _ => f64::NAN,
     }
 }
+
+/// `percentile_cont_float8_final` / `percentile_disc_final` (and their array forms) over the
+/// group's non-NULL inputs `vals`; no inputs, no values.
+pub(crate) fn percentiles(mut vals: Vec<Value<'static>>, fractions: &[f64], cont: bool) -> io::Result<Vec<Value<'static>>> {
+    if vals.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(p) = fractions.iter().find(|p| !(0.0..=1.0).contains(*p)) {
+        let f = if cont { "percentile_cont" } else { "percentile_disc" };
+        return Err(refusal(io::ErrorKind::InvalidInput, "pushed-expression-error", format!("percentile value {p} is not between 0 and 1"), vec![("cause", "percentile-out-of-range".into()), ("function", f.into())]));
+    }
+    if cont {
+        vals = vals.iter().map(|v| Value::Float(to_float(v))).collect();
+    }
+    // Postgres's order; among equals (-0.0 and 0.0) by bytes, so the answer is one function of
+    // the inputs (Postgres's own then depends on row order, as for min and max)
+    let bytes = |v: &Value| { let mut b = Vec::new(); v.encode(&mut b); b };
+    vals.sort_unstable_by(|a, b| pg_cmp(a, b).unwrap_or(Ordering::Equal).then_with(|| bytes(a).cmp(&bytes(b))));
+    let n = vals.len() as i64;
+    Ok(fractions
+        .iter()
+        .map(|&p| {
+            if !cont {
+                let row = ((p * n as f64).ceil() as i64).max(1);
+                return vals[(row - 1) as usize].clone();
+            }
+            let at = p * (n - 1) as f64;
+            let (first, second) = (at.floor() as usize, at.ceil() as usize);
+            let lo = to_float(&vals[first]);
+            if first == second {
+                return Value::Float(lo);
+            }
+            let hi = to_float(&vals[second]);
+            Value::Float(lo + (at - first as f64) * (hi - lo))
+        })
+        .collect())
+}
+
+
 
 impl BigSum {
     fn big(&self) -> Big {
