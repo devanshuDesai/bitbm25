@@ -1,318 +1,1505 @@
-//! TIN's query language, the part of it this engine answers (`Query::parse_tin`).
+//! TINQL, TIN's query language (`Query::parse_tin_field`): every construct but boosts (`^N`) and
+//! `AT LEAST`, which piece 3 adds and which are refused here with `tinql-unsupported-construct`.
 //!
-//! Precedence, loosest first: `OR`, then AND (written or implied by juxtaposition), then
-//! `AND NOT`; all left-associative. Keywords count only in upper case: `and` is a term. `NOT` exists
-//! only as `AND NOT`. `-` is not negation. Every other TIN construct is refused with an error that
-//! names it, before any analysis, so a valid TIN query never runs with another meaning.
+//! Text is lexed into tokens with their byte spans, parsed by recursive descent into a syntax tree
+//! (the grammar of `docs/superpowers/specs/2026-12-03-query-language-design.md`, "Syntax"), then
+//! lowered against the field's analyzers into a `Query`: booleans as before, positional constructs
+//! as `Query::Span`, patterns, ranges, `MATCHES` and `*` inside `Query::Unscored`. Every error
+//! carries a stable id and the span of the query text it is about.
 
 use std::io;
+use std::ops::Range;
 
-use crate::{Analyzer, Query};
+use crate::span::{PosFilter, Span};
+use crate::{Analyzer, PositionGaps, Query, TextValue};
 
-/// Deepest nesting of parentheses and brackets: deeper is refused rather than risk the stack.
+/// Deepest nesting of parentheses, lists, phrase slots and proximity chains: deeper is refused
+/// rather than risk the stack.
 const MAX_DEPTH: usize = 60;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Tok<'a> {
-    Open,
-    Close,
-    LBracket,
-    RBracket,
-    Comma,
-    And,
-    Or,
-    Not,
-    Word(&'a str),
+/// Options a host passes with TINQL text (`Query::parse_tin_field`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TinqlOptions {
+    /// Fuzzy terms count a swap of neighbours as one edit (ParadeDB's `transposition_cost_one`)
+    /// rather than two (TIN's).
+    pub fuzzy_transpositions: bool,
+    /// The field's index analyzer's longest term (`Analyzer::max_token`), if it cuts longer ones:
+    /// a pattern literal longer than this can match no stored term whole.
+    pub index_max_token: Option<usize>,
 }
 
-pub(crate) fn parse(analyzer: &Analyzer, text: &str) -> io::Result<Query> {
-    let toks = tokens(text)?;
-    // a token is a slice of the text: where it stands
-    let spans = toks.iter().map(|(_, w)| w.as_ptr() as usize - text.as_ptr() as usize..w.as_ptr() as usize - text.as_ptr() as usize + w.len()).collect();
-    let mut p = Parser { toks: toks.into_iter().map(|t| t.0).collect(), spans, end: text.len(), pos: 0, analyzer, depth: 0 };
-    let q = if p.toks.is_empty() { None } else { p.or()? };
-    if let Some(t) = p.peek() {
-        return Err(p.bad(format!("unexpected {} in query", describe(t))));
+fn err(id: &'static str, msg: impl Into<String>, span: Range<usize>) -> io::Error {
+    crate::refused(io::ErrorKind::InvalidInput, id, msg, Some(span))
+}
+
+fn syntax(msg: impl Into<String>, span: Range<usize>) -> io::Error {
+    err("tinql-syntax", msg, span)
+}
+
+fn unsupported(what: &str, span: Range<usize>) -> io::Error {
+    err("tinql-unsupported-construct", format!("{what} not supported in this version (piece 3, scoring controls, adds it)"), span)
+}
+
+pub(crate) fn parse(analyzer: &Analyzer, gaps: PositionGaps, text: &str, opts: &TinqlOptions) -> io::Result<Query> {
+    let toks = Lexer { text, at: 0, depth: 0 }.tokens(false)?;
+    let mut p = Parser { toks, at: 0, end: text.len(), depth: 0 };
+    let ast = if p.toks.is_empty() { None } else { Some(p.or(true)?) };
+    if let Some(t) = p.toks.get(p.at) {
+        return Err(syntax(format!("unexpected {} in query", t.what()), t.span.clone()));
     }
-    let q = q.unwrap_or(Query::Or(vec![]));
-    q.check()?;
+    let low = Lower { search: analyzer, literal: analyzer.literal(), gaps, opts };
+    let q = match ast {
+        None => Query::Or(vec![]),
+        Some(ast) => low.boolean(&ast)?.unwrap_or(Query::Or(vec![])),
+    };
+    if let Err(e) = q.check() {
+        q.dispose(); // a tree too deep to check is too deep to drop by recursion
+        return Err(e);
+    }
     Ok(q)
 }
 
-/// A TIN construct the engine doesn't answer yet, at `span` of the query text.
-fn unsupported(what: &str, span: Option<std::ops::Range<usize>>) -> io::Error {
-    crate::refused(io::ErrorKind::InvalidInput, "tinql-unsupported-construct", format!("{what} not supported yet"), span)
+// ---------------------------------------------------------------------------------------------
+// Lexing
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kw {
+    And,
+    Or,
+    Not,
+    To,
+    In,
+    Within,
+    Then,
+    Near,
+    All,
+    At,
+    Matches,
+    Contains,
+    Encloses,
+    Enclosed,
+    Overlapping,
+    Before,
+    After,
 }
 
-/// Splits `text` into tokens, each with its slice of `text`, refusing every TIN construct the
-/// engine doesn't answer.
-fn tokens(text: &str) -> io::Result<Vec<(Tok<'_>, &str)>> {
-    if text.contains('"') {
-        return Err(unsupported("phrases (\"...\") are", text.find('"').map(|at| at..at + 1)));
-    }
-    let mut toks = Vec::new();
-    let mut in_list = false; // commas separate words only inside [ ]: elsewhere `1,000` is a word
-    for chunk in text.split(char::is_whitespace).filter(|c| !c.is_empty()) {
-        let mut rest = chunk;
-        while !rest.is_empty() {
-            let end = match in_list {
-                true => rest.find(['(', ')', '[', ']', ',']),
-                false => rest.find(['(', ')', '[', ']']),
-            };
-            let end = end.unwrap_or(rest.len());
-            let (word, after) = if end == 0 { rest.split_at(rest.chars().next().map_or(1, char::len_utf8)) } else { rest.split_at(end) };
-            toks.push((match word {
-                "(" => Tok::Open,
-                ")" => Tok::Close,
-                "[" => {
-                    in_list = true;
-                    Tok::LBracket
-                }
-                "]" => {
-                    in_list = false;
-                    Tok::RBracket
-                }
-                "," => Tok::Comma,
-                "AND" => Tok::And,
-                "OR" => Tok::Or,
-                "NOT" => Tok::Not,
-                w => Tok::Word(w),
-            }, word));
-            rest = after;
-        }
-    }
-    // keyword constructs, refused wherever they stand
-    let word = |i: usize| match toks.get(i) {
-        Some((Tok::Word(w), _)) => Some(*w),
-        _ => None,
-    };
-    for i in 0..toks.len() {
-        let Some(w) = word(i) else { continue };
-        let keyword = |k: &str| w == k || w.strip_prefix(k).is_some_and(|r| r.starts_with('/'));
-        let refused = match w {
-            "TO" => Some("ranges (TO) are"),
-            "MATCHES" => Some("MATCHES is"),
-            "WITHIN" => Some("WITHIN is"),
-            "ENCLOSES" | "INSIDE" | "OVERLAPS" | "CONTAINING" => Some("span relations (ENCLOSES, INSIDE, OVERLAPS, CONTAINING) are"),
-            "IN" if matches!(word(i + 1), Some("FIRST" | "LAST" | "MIDDLE")) => Some("IN FIRST, IN LAST and IN MIDDLE are"),
-            "AT" if word(i + 1) == Some("LEAST") => Some("AT LEAST n OF is"),
-            _ if keyword("THEN") => Some("THEN is"),
-            _ if keyword("NEAR") => Some("NEAR is"),
-            _ => None,
-        };
-        // a word is a slice of the text: where it stands
-        let span = || Some(w.as_ptr() as usize - text.as_ptr() as usize..w.as_ptr() as usize - text.as_ptr() as usize + w.len());
-        if let Some(what) = refused {
-            return Err(unsupported(what, span()));
-        }
-        for (c, what) in [('*', "wildcards and prefixes (*) are"), ('?', "wildcards (?) are"), ('~', "fuzzy terms and slop (~) are"), ('^', "boosts (^) are"), ('_', "adjacent words (_) are")] {
-            if w.contains(c) {
-                return Err(unsupported(what, span()));
-            }
-        }
-    }
-    Ok(toks)
+const RESERVED: [(&str, Kw); 17] = [
+    ("AND", Kw::And),
+    ("OR", Kw::Or),
+    ("NOT", Kw::Not),
+    ("TO", Kw::To),
+    ("IN", Kw::In),
+    ("WITHIN", Kw::Within),
+    ("THEN", Kw::Then),
+    ("NEAR", Kw::Near),
+    ("ALL", Kw::All),
+    ("AT", Kw::At),
+    ("MATCHES", Kw::Matches),
+    ("CONTAINS", Kw::Contains),
+    ("ENCLOSES", Kw::Encloses),
+    ("ENCLOSED", Kw::Enclosed),
+    ("OVERLAPPING", Kw::Overlapping),
+    ("BEFORE", Kw::Before),
+    ("AFTER", Kw::After),
+];
+
+/// A word outside phrases: its text with `\*` and `\?` resolved, where its unescaped wildcards
+/// are in that text, and a fuzzy suffix `~N` or `~P:N` as (locked prefix, distance).
+#[derive(Clone, Debug, PartialEq)]
+struct Word {
+    text: String,
+    wild: Vec<usize>,
+    fuzzy: Option<(u32, u32)>,
+    raw: String, // as written (keywords and numbers are read from it)
 }
 
-fn describe(t: Tok) -> String {
-    match t {
-        Tok::Open => "'('".into(),
-        Tok::Close => "')'".into(),
-        Tok::LBracket => "'['".into(),
-        Tok::RBracket => "']'".into(),
-        Tok::Comma => "','".into(),
-        Tok::And => "AND".into(),
-        Tok::Or => "OR".into(),
-        Tok::Not => "NOT".into(),
-        Tok::Word(w) => format!("{w:?}"),
+#[derive(Clone, Debug, PartialEq)]
+enum PPart {
+    /// Words, each with its text (escapes resolved) and span.
+    Words(Vec<(String, Range<usize>)>),
+    /// `_`s: that many positions.
+    Gap(u32),
+    /// `[...]`: its tokens, lexed as a list's.
+    Slot(Vec<Tok>, Range<usize>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum T {
+    Open,
+    Close,
+    LBr,
+    RBr,
+    Comma, // a separator comma in a list
+    Kw(Kw),
+    Prox { then: bool, n: u32 },
+    Word(Word),
+    Star, // a lone unescaped `*`
+    Phrase { parts: Vec<PPart>, slop: Option<u32> },
+    Regex(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Tok {
+    t: T,
+    span: Range<usize>,
+}
+
+impl Tok {
+    fn what(&self) -> String {
+        match &self.t {
+            T::Open => "'('".into(),
+            T::Close => "')'".into(),
+            T::LBr => "'['".into(),
+            T::RBr => "']'".into(),
+            T::Comma => "','".into(),
+            T::Kw(k) => RESERVED.iter().find(|r| r.1 == *k).map_or("keyword", |r| r.0).into(),
+            T::Prox { then: true, n } => format!("THEN/{n}"),
+            T::Prox { then: false, n } => format!("NEAR/{n}"),
+            T::Word(w) => format!("{:?}", w.raw),
+            T::Star => "'*'".into(),
+            T::Phrase { .. } => "a phrase".into(),
+            T::Regex(_) => "a regex".into(),
+        }
     }
 }
 
-/// Recursive descent; each rule returns None for a part that analyzed to nothing.
-struct Parser<'a> {
-    toks: Vec<Tok<'a>>,
-    spans: Vec<std::ops::Range<usize>>, // each token's bytes in the text
-    end: usize,                         // the text's length: where a missing token would stand
-    pos: usize,
-    analyzer: &'a Analyzer,
+/// Characters that end a word outside phrases.
+fn breaks(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '"' | '~' | '^')
+}
+
+/// A u32 from ASCII digits.
+fn number(s: &str, span: Range<usize>) -> io::Result<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(syntax(format!("expected a number, found {s:?}"), span));
+    }
+    s.parse().map_err(|_| err("tinql-number-out-of-range", format!("{s} is past the largest number, {}", u32::MAX), span))
+}
+
+struct Lexer<'a> {
+    text: &'a str,
+    at: usize,
     depth: usize,
 }
 
-impl<'a> Parser<'a> {
-    /// A syntax error at the token at hand (or the text's end), with its span.
-    fn bad(&self, msg: impl Into<String>) -> io::Error {
-        let span = self.spans.get(self.pos).cloned().unwrap_or(self.end..self.end);
-        crate::refused(io::ErrorKind::InvalidInput, "tinql-syntax-error", msg, Some(span))
+impl Lexer<'_> {
+    fn peek(&self) -> Option<char> {
+        self.text[self.at..].chars().next()
     }
 
-    fn peek(&self) -> Option<Tok<'a>> {
-        self.toks.get(self.pos).copied()
+    fn peek2(&self) -> Option<char> {
+        self.text[self.at..].chars().nth(1)
     }
 
-    fn eat(&mut self, t: Tok) -> bool {
-        let found = self.peek() == Some(t);
-        self.pos += found as usize;
-        found
+    fn bump(&mut self) -> char {
+        let c = self.peek().expect("a character");
+        self.at += c.len_utf8();
+        c
     }
 
-    fn expect(&mut self, t: Tok, what: &str) -> io::Result<()> {
-        match self.eat(t) {
-            true => Ok(()),
-            false => Err(self.bad(format!("{what} in query"))),
-        }
-    }
-
-    /// Whether the next token can start an operand: what juxtaposition ANDs.
-    fn operand_next(&self) -> bool {
-        matches!(self.peek(), Some(Tok::Open | Tok::LBracket | Tok::Word(_) | Tok::Not))
-    }
-
-    /// or := and ("OR" and)*
-    fn or(&mut self) -> io::Result<Option<Query>> {
-        let mut kids: Vec<Query> = self.and()?.into_iter().collect();
-        while self.eat(Tok::Or) {
-            kids.extend(self.and()?);
-        }
-        Ok(join(kids, Query::Or))
-    }
-
-    /// and := andnot (["AND"] andnot)*
-    fn and(&mut self) -> io::Result<Option<Query>> {
-        let mut kids = Vec::new();
-        push_and(&mut kids, self.and_not()?);
-        while self.eat(Tok::And) || self.operand_next() {
-            push_and(&mut kids, self.and_not()?);
-        }
-        Ok(join(kids, Query::And))
-    }
-
-    /// andnot := unary ("AND" "NOT" unary)*
-    fn and_not(&mut self) -> io::Result<Option<Query>> {
-        let mut kids: Vec<Query> = Vec::new();
-        push_and(&mut kids, self.unary()?);
-        let mut nots = Vec::new();
-        while self.peek() == Some(Tok::And) && self.toks.get(self.pos + 1) == Some(&Tok::Not) {
-            self.pos += 2;
-            nots.extend(self.unary()?.map(|q| Query::Not(Box::new(q))));
-        }
-        if nots.is_empty() {
-            return Ok(join(kids, Query::And));
-        }
-        if kids.is_empty() {
-            return Ok(Some(Query::Or(vec![]))); // nothing positive left to exclude from: matches nothing
-        }
-        kids.extend(nots);
-        Ok(Some(Query::And(kids)))
-    }
-
-    /// unary := ["CONTAINS"] atom
-    fn unary(&mut self) -> io::Result<Option<Query>> {
-        match self.peek() {
-            Some(Tok::Not) => Err(self.bad("NOT is only allowed as AND NOT")),
-            Some(Tok::Word("CONTAINS")) => {
-                self.pos += 1;
-                self.atom()
-            }
-            _ => self.atom(),
-        }
-    }
-
-    /// atom := "(" or ")" | "[" list "]" | "ALL" "OF" "[" list "]" | word
-    fn atom(&mut self) -> io::Result<Option<Query>> {
-        match self.peek() {
-            Some(Tok::Open) => {
-                self.pos += 1;
-                self.deeper()?;
-                if self.peek() == Some(Tok::Close) {
-                    return Err(self.bad("empty parentheses in query"));
-                }
-                let q = self.or()?;
-                self.expect(Tok::Close, "unbalanced '('")?;
-                self.depth -= 1;
-                Ok(q)
-            }
-            Some(Tok::LBracket) => self.list(Query::Or),
-            Some(Tok::Word("ALL")) if self.toks.get(self.pos + 1) == Some(&Tok::Word("OF")) => {
-                self.pos += 2;
-                if self.peek() != Some(Tok::LBracket) {
-                    return Err(self.bad("ALL OF needs a [list] after it"));
-                }
-                self.list(Query::And)
-            }
-            Some(Tok::Word(w)) => {
-                self.pos += 1;
-                self.word(w)
-            }
-            Some(t) => Err(self.bad(format!("{} needs something before it", describe(t)))),
-            None => Err(self.bad("query ends where a term should be")),
-        }
-    }
-
-    /// list := "[" word ([","] word)* "]", the words' terms joined by `kind`.
-    fn list(&mut self, kind: fn(Vec<Query>) -> Query) -> io::Result<Option<Query>> {
-        self.expect(Tok::LBracket, "expected '['")?;
-        let mut kids = Vec::new();
-        let mut words = 0;
+    /// Tokens up to the end of the text, or (`slot`) up to the `]` closing a phrase slot, which
+    /// is consumed. Inside a slot the text is lexed as a list's items.
+    fn tokens(&mut self, slot: bool) -> io::Result<Vec<Tok>> {
+        let mut out: Vec<Tok> = Vec::new();
+        // open brackets: true for `[`, false for `(`; a slot starts inside a list
+        let mut stack: Vec<bool> = if slot { vec![true] } else { Vec::new() };
         loop {
-            match self.peek() {
-                Some(Tok::Word(w)) => {
-                    self.pos += 1;
-                    words += 1;
-                    kids.extend(self.word(w)?);
+            while self.peek().is_some_and(char::is_whitespace) {
+                self.bump();
+            }
+            let start = self.at;
+            let Some(c) = self.peek() else {
+                if slot {
+                    return Err(syntax("unbalanced '[' in a phrase", start..start));
                 }
-                Some(Tok::Comma) => self.pos += 1,
-                Some(Tok::RBracket) => {
-                    self.pos += 1;
+                return Ok(out);
+            };
+            let one = |t: T| Tok { t, span: start..start + c.len_utf8() };
+            match c {
+                '(' => {
+                    self.bump();
+                    stack.push(false);
+                    out.push(one(T::Open));
+                }
+                ')' => {
+                    self.bump();
+                    stack.pop();
+                    out.push(one(T::Close));
+                }
+                '[' => {
+                    self.bump();
+                    stack.push(true);
+                    out.push(one(T::LBr));
+                }
+                ']' => {
+                    self.bump();
+                    stack.pop();
+                    if slot && stack.is_empty() {
+                        return Ok(out);
+                    }
+                    out.push(one(T::RBr));
+                }
+                '"' if slot => return Err(syntax("a phrase slot can't hold a phrase", start..start + 1)),
+                '"' => out.push(self.phrase()?),
+                '~' => return Err(syntax("'~' must follow a term or a phrase directly", start..start + 1)),
+                '^' => return Err(self.boost(start)),
+                ',' if stack.last() == Some(&true) => {
+                    self.bump();
+                    out.push(one(T::Comma));
+                }
+                _ => {
+                    let list = stack.last() == Some(&true);
+                    let tok = self.word(list, slot)?;
+                    let matches = matches!(tok.t, T::Kw(Kw::Matches));
+                    out.push(tok);
+                    if matches {
+                        out.push(self.regex()?);
+                    }
+                    continue;
+                }
+            }
+            if matches!(out.last().map(|t| &t.t), Some(T::Close | T::RBr | T::Phrase { .. })) && self.peek() == Some('^') {
+                return Err(self.boost(self.at));
+            }
+        }
+    }
+
+    /// A boost `^number` at `start`: refused as unsupported when well formed, else a syntax error.
+    fn boost(&mut self, start: usize) -> io::Error {
+        self.at = start + 1;
+        let rest = &self.text[self.at..];
+        let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+        let mut n = digits(rest);
+        if n > 0 && rest[n..].starts_with('.') && digits(&rest[n + 1..]) > 0 {
+            n += 1 + digits(&rest[n + 1..]);
+        }
+        if n > 0 && rest[n..].starts_with(['e', 'E']) {
+            let sign = rest[n + 1..].starts_with(['+', '-']) as usize;
+            let d = digits(&rest[n + 1 + sign..]);
+            if d > 0 {
+                n += 1 + sign + d;
+            }
+        }
+        match n {
+            0 => syntax("'^' must be followed by a number (a boost)", start..start + 1),
+            _ => unsupported("boosts (^N) are", start..start + 1 + n),
+        }
+    }
+
+    /// A word, keyword, `THEN/N`, `NEAR/N` or lone `*`, with any fuzzy suffix.
+    fn word(&mut self, list: bool, slot: bool) -> io::Result<Tok> {
+        let start = self.at;
+        let (mut text, mut wild) = (String::new(), Vec::new());
+        while let Some(c) = self.peek() {
+            if breaks(c) {
+                break;
+            }
+            if c == ',' && list {
+                // a comma between two digits is part of a number; else it separates items
+                let before = self.text[..self.at].chars().next_back().is_some_and(|b| b.is_ascii_digit());
+                let after = self.peek2().is_some_and(|a| a.is_ascii_digit());
+                if !(before && after && self.at > start) {
                     break;
                 }
-                Some(t) => return Err(self.bad(format!("only words may stand in [ ], not {}", describe(t)))),
-                None => return Err(self.bad("unbalanced '[' in query")),
+            }
+            self.bump();
+            match c {
+                '\\' if matches!(self.peek(), Some('*' | '?')) => text.push(self.bump()),
+                '\\' if slot && self.peek() == Some('"') => return Err(syntax("a phrase slot can't hold a quote", self.at - 1..self.at + 1)),
+                '*' | '?' => {
+                    wild.push(text.len());
+                    text.push(c);
+                }
+                c => text.push(c),
             }
         }
-        if words == 0 {
-            return Err(self.bad("empty [ ] in query"));
+        let raw = self.text[start..self.at].to_string();
+        let span = start..self.at;
+        if raw == "*" {
+            return Ok(Tok { t: T::Star, span });
         }
-        Ok(join(kids, kind))
+        // keywords end at `/` or `\`: `THEN/3` and `NEAR/3` are single tokens
+        for (prefix, then) in [("THEN/", true), ("NEAR/", false)] {
+            if let Some(n) = raw.strip_prefix(prefix) {
+                return Ok(Tok { t: T::Prox { then, n: number(n, span.clone())? }, span });
+            }
+        }
+        if let Some(&(name, kw)) = RESERVED.iter().find(|(name, _)| raw == *name || raw.strip_prefix(name).is_some_and(|r| r.starts_with(['/', '\\']))) {
+            if raw != name {
+                self.at = start + name.len(); // the rest is lexed again, as a word of its own
+            }
+            if self.peek() == Some('~') {
+                return Err(syntax(format!("{name} is a keyword: quote it to search for it"), start..start + name.len()));
+            }
+            return Ok(Tok { t: T::Kw(kw), span: start..start + name.len() });
+        }
+        if raw.is_empty() {
+            return Err(syntax(format!("unexpected {:?}", self.peek().unwrap_or(' ')), start..start + 1));
+        }
+        let mut fuzzy = None;
+        if self.peek() == Some('~') {
+            let tilde = self.at;
+            self.bump();
+            let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+            let a = digits(&self.text[self.at..]);
+            if a == 0 {
+                return Err(syntax("a fuzzy term needs a distance: word~N or word~P:N", tilde..self.at));
+            }
+            let first = number(&self.text[self.at..self.at + a], self.at..self.at + a)?;
+            self.at += a;
+            fuzzy = Some((1, first));
+            if self.peek() == Some(':') && self.peek2().is_some_and(|c| c.is_ascii_digit()) {
+                self.bump();
+                let b = digits(&self.text[self.at..]);
+                let second = number(&self.text[self.at..self.at + b], self.at..self.at + b)?;
+                self.at += b;
+                fuzzy = Some((first, second));
+            }
+            if self.peek().is_some_and(|c| !breaks(c) && c != ',') {
+                return Err(syntax("a fuzzy suffix ends the word", tilde..self.at));
+            }
+        }
+        if self.peek() == Some('^') {
+            return Err(self.boost(self.at));
+        }
+        Ok(Tok { t: T::Word(Word { text, wild, fuzzy, raw }), span: start..self.at })
     }
 
-    /// A word's term, None if it has none; refused if it has several (TIN reads those as a phrase).
-    fn word(&mut self, w: &str) -> io::Result<Option<Query>> {
-        let mut terms = self.analyzer.terms(w);
-        match terms.len() {
-            0 => Ok(None),
-            1 => Ok(terms.pop().map(Query::Term)),
-            _ => Err(crate::refused(
-                io::ErrorKind::InvalidInput,
-                "tinql-unsupported-construct",
-                format!("{w:?} is several terms, which TIN searches as a phrase; phrases are not supported yet: use {}", terms.join(" AND ")),
-                self.spans.get(self.pos.saturating_sub(1)).cloned(), // the word just read
-            )),
+    /// `MATCHES`'s regex: to the next unescaped whitespace, or an unescaped `)` or `]` that
+    /// closes nothing opened inside it. `\ ` is a space; other escapes pass to the regex.
+    fn regex(&mut self) -> io::Result<Tok> {
+        while self.peek().is_some_and(char::is_whitespace) {
+            self.bump();
         }
+        let start = self.at;
+        let (mut re, mut groups, mut class) = (String::new(), 0usize, 0usize);
+        while let Some(c) = self.peek() {
+            match c {
+                c if c.is_whitespace() => break,
+                ')' if class == 0 && groups == 0 => break,
+                ']' if class == 0 => break,
+                _ => {}
+            }
+            self.bump();
+            match c {
+                '\\' => match self.peek() {
+                    Some(' ') => {
+                        self.bump();
+                        re.push(' ');
+                    }
+                    Some(n) => {
+                        self.bump();
+                        re.push('\\');
+                        re.push(n);
+                    }
+                    None => re.push('\\'),
+                },
+                '(' if class == 0 => {
+                    groups += 1;
+                    re.push(c);
+                }
+                ')' if class == 0 => {
+                    groups -= 1;
+                    re.push(c);
+                }
+                '[' => {
+                    class += 1;
+                    re.push(c);
+                }
+                ']' => {
+                    class -= 1;
+                    re.push(c);
+                }
+                c => re.push(c),
+            }
+        }
+        if re.is_empty() {
+            return Err(syntax("MATCHES needs a regex after it", start..start));
+        }
+        Ok(Tok { t: T::Regex(re), span: start..self.at })
+    }
+
+    /// A phrase: from its `"` to the closing one, with a touching `~N`.
+    fn phrase(&mut self) -> io::Result<Tok> {
+        let start = self.at;
+        self.bump(); // the opening quote
+        let mut parts: Vec<PPart> = Vec::new();
+        let mut words: Vec<(String, Range<usize>)> = Vec::new();
+        let mut word: Option<(String, usize, bool)> = None; // text, start, holds only unescaped `_`s
+        let end_word = |word: &mut Option<(String, usize, bool)>, words: &mut Vec<(String, Range<usize>)>, parts: &mut Vec<PPart>, at: usize| {
+            if let Some((w, from, gap)) = word.take() {
+                if gap {
+                    if !words.is_empty() {
+                        parts.push(PPart::Words(std::mem::take(words)));
+                    }
+                    parts.push(PPart::Gap(w.len() as u32));
+                } else {
+                    words.push((w, from..at));
+                }
+            }
+        };
+        loop {
+            let at = self.at;
+            let Some(c) = self.peek() else {
+                return Err(syntax("unbalanced '\"' in query", start..start + 1));
+            };
+            match c {
+                '"' => {
+                    end_word(&mut word, &mut words, &mut parts, at);
+                    self.bump();
+                    break;
+                }
+                c if c.is_whitespace() => {
+                    end_word(&mut word, &mut words, &mut parts, at);
+                    self.bump();
+                }
+                '[' => {
+                    end_word(&mut word, &mut words, &mut parts, at);
+                    if !words.is_empty() {
+                        parts.push(PPart::Words(std::mem::take(&mut words)));
+                    }
+                    self.bump();
+                    self.depth += 1;
+                    if self.depth > MAX_DEPTH {
+                        return Err(err("query-too-deep", format!("query nested deeper than {MAX_DEPTH}"), at..at + 1));
+                    }
+                    let toks = self.tokens(true)?;
+                    self.depth -= 1;
+                    if toks.iter().all(|t| t.t == T::Comma) {
+                        return Err(err("tinql-empty", "empty [ ] in a phrase: put a word inside, or remove it", at..self.at));
+                    }
+                    parts.push(PPart::Slot(toks, at..self.at));
+                }
+                ']' => return Err(syntax("unbalanced ']' in a phrase", at..at + 1)),
+                _ => {
+                    self.bump();
+                    let (ch, literal) = match c {
+                        '\\' => match self.peek() {
+                            Some(_) => (self.bump(), true),
+                            None => ('\\', true),
+                        },
+                        c => (c, false),
+                    };
+                    let w = word.get_or_insert_with(|| (String::new(), at, true));
+                    w.0.push(ch);
+                    w.2 &= ch == '_' && !literal;
+                }
+            }
+        }
+        if !words.is_empty() {
+            parts.push(PPart::Words(words));
+        }
+        if parts.is_empty() {
+            return Err(err("tinql-empty", "empty phrase \"\": put a word inside, or remove it", start..self.at));
+        }
+        let mut slop = None;
+        if self.peek() == Some('~') {
+            let tilde = self.at;
+            self.bump();
+            let n = self.text[self.at..].bytes().take_while(u8::is_ascii_digit).count();
+            if n == 0 {
+                return Err(syntax("a phrase's slop is a number: \"...\"~N", tilde..self.at));
+            }
+            slop = Some(number(&self.text[self.at..self.at + n], self.at..self.at + n)?);
+            self.at += n;
+        }
+        if self.peek().is_some_and(|c| !c.is_whitespace() && !matches!(c, ')' | ']' | '^' | '(' | '[')) {
+            return Err(syntax("a phrase must be followed by a space or an operator", self.at..self.at + 1));
+        }
+        Ok(Tok { t: T::Phrase { parts, slop }, span: start..self.at })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parsing
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rel {
+    Encloses,
+    EnclosedBy,
+    Overlapping,
+    Before,
+    After,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Bound {
+    Open,
+    Term(Word, Range<usize>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Ast {
+    Or(Vec<Ast>),
+    And(Vec<Ast>),
+    AndNot(Box<Ast>, Vec<Ast>),
+    List { all: bool, items: Vec<Ast> },
+    Word(Word, Range<usize>),
+    Phrase { parts: Vec<PPart>, slop: Option<u32> },
+    Matches(String, Range<usize>),
+    Star(Range<usize>),
+    Range(Bound, Bound, Range<usize>),
+    Prox { then: bool, n: u32, l: Box<Ast>, r: Box<Ast> },
+    Within(u32, Box<Ast>),
+    Rel { op: Rel, not: bool, l: Box<Ast>, r: Box<Ast> },
+    In(PosFilter, Box<Ast>),
+}
+
+struct Parser {
+    toks: Vec<Tok>,
+    at: usize,
+    end: usize,
+    depth: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<&T> {
+        self.toks.get(self.at).map(|t| &t.t)
+    }
+
+    fn peek_at(&self, k: usize) -> Option<&T> {
+        self.toks.get(self.at + k).map(|t| &t.t)
+    }
+
+    fn span(&self) -> Range<usize> {
+        self.toks.get(self.at).map_or(self.end..self.end, |t| t.span.clone())
+    }
+
+    fn bad(&self, msg: impl Into<String>) -> io::Error {
+        let found = self.toks.get(self.at).map_or("the end of the query".to_string(), Tok::what);
+        syntax(format!("{}, found {found}", msg.into()), self.span())
+    }
+
+    fn kw(&self, k: Kw) -> bool {
+        self.peek() == Some(&T::Kw(k))
+    }
+
+    /// Whether the token `k` ahead is the contextual keyword `name` (a word written so).
+    fn word_is(&self, k: usize, name: &str) -> bool {
+        matches!(self.peek_at(k), Some(T::Word(w)) if w.raw == name)
     }
 
     fn deeper(&mut self) -> io::Result<()> {
         self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            return Err(crate::refused(io::ErrorKind::InvalidInput, "query-too-deep", format!("query nested deeper than {MAX_DEPTH}"), self.spans.get(self.pos.saturating_sub(1)).cloned()));
+        match self.depth > MAX_DEPTH {
+            true => Err(err("query-too-deep", format!("query nested deeper than {MAX_DEPTH}"), self.span())),
+            false => Ok(()),
         }
-        Ok(())
+    }
+
+    /// or := and ("OR" and)*; `juxt`: whether juxtaposition means AND (not inside lists).
+    fn or(&mut self, juxt: bool) -> io::Result<Ast> {
+        let mut kids = vec![self.and(juxt)?];
+        while self.kw(Kw::Or) {
+            self.at += 1;
+            kids.push(self.and(juxt)?);
+        }
+        Ok(if kids.len() == 1 { kids.pop().expect("one") } else { Ast::Or(kids) })
+    }
+
+    fn operand_next(&self) -> bool {
+        matches!(self.peek(), Some(T::Open | T::LBr | T::Word(_) | T::Star | T::Phrase { .. } | T::Kw(Kw::All | Kw::At | Kw::Matches | Kw::Contains | Kw::Not)))
+    }
+
+    /// and := andnot (("AND" | juxtaposition) andnot)*
+    fn and(&mut self, juxt: bool) -> io::Result<Ast> {
+        let mut kids = vec![self.and_not()?];
+        loop {
+            if self.kw(Kw::And) && self.peek_at(1) != Some(&T::Kw(Kw::Not)) {
+                self.at += 1;
+            } else if juxt && self.operand_next() {
+                if matches!(self.peek(), Some(T::Word(w)) if w.raw.starts_with(':')) {
+                    return Err(self.bad("a term starting with ':' needs an operator (AND, OR) before it"));
+                }
+            } else {
+                break;
+            }
+            kids.push(self.and_not()?);
+        }
+        Ok(if kids.len() == 1 { kids.pop().expect("one") } else { Ast::And(kids) })
+    }
+
+    /// andnot := posexpr ("AND" "NOT" posexpr)*
+    fn and_not(&mut self) -> io::Result<Ast> {
+        let first = self.pos_expr()?;
+        let mut nots = Vec::new();
+        while self.kw(Kw::And) && self.peek_at(1) == Some(&T::Kw(Kw::Not)) {
+            self.at += 2;
+            nots.push(self.pos_expr()?);
+        }
+        Ok(if nots.is_empty() { first } else { Ast::AndNot(Box::new(first), nots) })
+    }
+
+    fn num(&mut self) -> io::Result<u32> {
+        match self.peek() {
+            Some(T::Word(w)) if w.fuzzy.is_none() && w.wild.is_empty() => {
+                let n = number(&w.raw, self.span())?;
+                self.at += 1;
+                Ok(n)
+            }
+            _ => Err(self.bad("expected a number")),
+        }
+    }
+
+    /// A number written with a touching `%`.
+    fn pct(&mut self) -> io::Result<u32> {
+        match self.peek() {
+            Some(T::Word(w)) if w.raw.ends_with('%') && w.fuzzy.is_none() => {
+                let span = self.span();
+                let n = number(&w.raw[..w.raw.len() - 1], span.start..span.end - 1)?;
+                self.at += 1;
+                Ok(n)
+            }
+            _ => Err(self.bad("expected a percentage, written N% with no space")),
+        }
+    }
+
+    /// posexpr := relexpr ["IN" posfilter]
+    fn pos_expr(&mut self) -> io::Result<Ast> {
+        let e = self.rel_expr()?;
+        if !self.kw(Kw::In) {
+            return Ok(e);
+        }
+        self.at += 1;
+        let f = if self.word_is(0, "FIRST") || self.word_is(0, "LAST") {
+            let first = self.word_is(0, "FIRST");
+            self.at += 1;
+            if matches!(self.peek(), Some(T::Word(w)) if w.raw.ends_with('%')) {
+                let p = self.pct()?;
+                if first { PosFilter::FirstPct(p) } else { PosFilter::LastPct(p) }
+            } else {
+                let n = self.num()?;
+                if !self.word_is(0, "WORDS") {
+                    return Err(self.bad("expected WORDS (or a percentage written N%)"));
+                }
+                self.at += 1;
+                if first { PosFilter::FirstWords(n) } else { PosFilter::LastWords(n) }
+            }
+        } else if self.word_is(0, "MIDDLE") {
+            self.at += 1;
+            PosFilter::MiddlePct(self.pct()?)
+        } else if self.word_is(0, "WORDS") {
+            self.at += 1;
+            let a = self.num()?;
+            if !self.kw(Kw::To) {
+                return Err(self.bad("expected TO in IN WORDS a TO b"));
+            }
+            self.at += 1;
+            PosFilter::Words(a, self.num()?)
+        } else {
+            return Err(self.bad("expected FIRST, LAST, MIDDLE or WORDS after IN"));
+        };
+        Ok(Ast::In(f, Box::new(e)))
+    }
+
+    /// A relation operator, if one is next.
+    fn rel_op(&mut self) -> io::Result<Option<(Rel, bool)>> {
+        let not = self.kw(Kw::Not) && matches!(self.peek_at(1), Some(T::Kw(Kw::Encloses | Kw::Enclosed | Kw::Overlapping)));
+        let k = not as usize;
+        let op = match self.peek_at(k) {
+            Some(T::Kw(Kw::Encloses)) => Rel::Encloses,
+            Some(T::Kw(Kw::Enclosed)) => Rel::EnclosedBy,
+            Some(T::Kw(Kw::Overlapping)) => Rel::Overlapping,
+            Some(T::Kw(Kw::Before)) => Rel::Before,
+            Some(T::Kw(Kw::After)) => Rel::After,
+            _ => return Ok(None),
+        };
+        self.at += k + 1;
+        if op == Rel::EnclosedBy {
+            if !self.word_is(0, "BY") {
+                return Err(self.bad("expected BY after ENCLOSED"));
+            }
+            self.at += 1;
+        }
+        Ok(Some((op, not)))
+    }
+
+    /// relexpr := spanexpr [relop spanexpr]
+    fn rel_expr(&mut self) -> io::Result<Ast> {
+        let l = self.span_expr()?;
+        let Some((op, not)) = self.rel_op()? else { return Ok(l) };
+        let r = self.span_expr()?;
+        let at = self.at;
+        if self.rel_op()?.is_some() {
+            self.at = at;
+            return Err(self.bad("one relation per level: put the first in parentheses"));
+        }
+        Ok(Ast::Rel { op, not, l: Box::new(l), r: Box::new(r) })
+    }
+
+    /// spanexpr := atomexpr (("THEN/" N | "NEAR/" N) atomexpr)*, grouping left.
+    fn span_expr(&mut self) -> io::Result<Ast> {
+        let mut l = self.atom_expr()?;
+        let depth = self.depth;
+        while let Some(&T::Prox { then, n }) = self.peek() {
+            self.deeper()?; // each link nests the chain one level
+            self.at += 1;
+            let r = self.atom_expr()?;
+            l = Ast::Prox { then, n, l: Box::new(l), r: Box::new(r) };
+        }
+        if matches!(self.peek(), Some(T::Kw(Kw::Then | Kw::Near))) {
+            return Err(self.bad("THEN and NEAR need a distance written with no space: THEN/N, NEAR/N"));
+        }
+        self.depth = depth;
+        Ok(l)
+    }
+
+    /// atomexpr := base ["WITHIN" N]
+    fn atom_expr(&mut self) -> io::Result<Ast> {
+        let b = self.base()?;
+        if !self.kw(Kw::Within) {
+            return Ok(b);
+        }
+        self.at += 1;
+        Ok(Ast::Within(self.num()?, Box::new(b)))
+    }
+
+    fn base(&mut self) -> io::Result<Ast> {
+        let span = self.span();
+        match self.peek().cloned() {
+            Some(T::Open) => {
+                self.at += 1;
+                self.deeper()?;
+                if self.peek() == Some(&T::Close) {
+                    return Err(self.bad("empty parentheses: put a term inside"));
+                }
+                let q = self.or(true)?;
+                if self.peek() != Some(&T::Close) {
+                    return Err(self.bad("expected ')'"));
+                }
+                self.at += 1;
+                self.depth -= 1;
+                Ok(q)
+            }
+            Some(T::LBr) => self.list(false),
+            Some(T::Kw(Kw::All)) if self.word_is(1, "OF") => {
+                self.at += 2;
+                if self.peek() != Some(&T::LBr) {
+                    return Err(self.bad("ALL OF needs a [list] after it"));
+                }
+                self.list(true)
+            }
+            Some(T::Kw(Kw::At)) if self.word_is(1, "LEAST") => Err(unsupported("AT LEAST n OF is", span.start..self.toks[self.at + 1].span.end)),
+            Some(T::Phrase { parts, slop }) => {
+                self.at += 1;
+                Ok(Ast::Phrase { parts, slop })
+            }
+            Some(T::Kw(Kw::Matches)) => {
+                self.at += 1;
+                match self.peek().cloned() {
+                    Some(T::Regex(re)) => {
+                        let span = self.span();
+                        self.at += 1;
+                        Ok(Ast::Matches(re, span))
+                    }
+                    _ => Err(self.bad("MATCHES needs a regex")),
+                }
+            }
+            Some(T::Kw(Kw::Contains)) => {
+                self.at += 1;
+                match self.peek() {
+                    Some(T::Word(_) | T::Star) => self.word(),
+                    _ => Err(self.bad("CONTAINS needs a term after it")),
+                }
+            }
+            Some(T::Word(_) | T::Star) => self.word(),
+            Some(T::Kw(Kw::Not)) => Err(self.bad("NOT is only allowed as AND NOT, or in NOT ENCLOSES, NOT ENCLOSED BY and NOT OVERLAPPING")),
+            Some(T::Kw(Kw::Then | Kw::Near)) => Err(self.bad("THEN and NEAR need a distance written with no space (THEN/N, NEAR/N) and a term on each side")),
+            _ => Err(self.bad("expected a term")),
+        }
+    }
+
+    /// A word, `*`, or a range `bound TO bound`.
+    fn word(&mut self) -> io::Result<Ast> {
+        let span = self.span();
+        let first = self.toks[self.at].t.clone();
+        self.at += 1;
+        if !self.kw(Kw::To) {
+            return Ok(match first {
+                T::Star => Ast::Star(span),
+                T::Word(w) => Ast::Word(w, span),
+                _ => unreachable!("called on a word or a star"),
+            });
+        }
+        self.at += 1;
+        let bound = |t: Option<Tok>| -> io::Result<Bound> {
+            match t {
+                Some(Tok { t: T::Star, .. }) => Ok(Bound::Open),
+                Some(Tok { t: T::Word(w), span }) if !w.wild.is_empty() => Err(err("tinql-wildcard-in-range", format!("a range's bounds are plain terms, not the pattern {:?}", w.raw), span)),
+                Some(Tok { t: T::Word(w), span }) if w.fuzzy.is_some() => Err(syntax("a range's bounds are plain terms, not fuzzy ones", span)),
+                Some(Tok { t: T::Word(w), span }) => Ok(Bound::Term(w, span)),
+                t => Err(syntax("a range is bound TO bound, each a term or *", t.map_or(span.end..span.end, |t| t.span))),
+            }
+        };
+        let lo = bound(Some(Tok { t: first, span: span.clone() }))?;
+        let hi_tok = self.toks.get(self.at).cloned();
+        let end = hi_tok.as_ref().map_or(self.end, |t| t.span.end);
+        let hi = bound(hi_tok)?;
+        self.at += 1;
+        Ok(Ast::Range(lo, hi, span.start..end))
+    }
+
+    /// list := "[" item* "]", items separated by whitespace or separator commas, each item
+    /// or/and/andnot without juxtaposition.
+    fn list(&mut self, all: bool) -> io::Result<Ast> {
+        let open = self.span();
+        self.at += 1; // `[`
+        self.deeper()?;
+        let mut items = Vec::new();
+        loop {
+            match self.peek() {
+                Some(T::Comma) => self.at += 1,
+                Some(T::RBr) => {
+                    self.at += 1;
+                    break;
+                }
+                None => return Err(syntax("unbalanced '['", open)),
+                _ => items.push(self.or(false)?),
+            }
+        }
+        self.depth -= 1;
+        if items.is_empty() {
+            return Err(err("tinql-empty", "empty [ ]: put a word inside, or remove it", open.start..self.toks[self.at - 1].span.end));
+        }
+        Ok(Ast::List { all, items })
     }
 }
 
-/// Adds `q` to the children of an AND, flattening a nested AND (but keeping its NOTs inside it).
-fn push_and(kids: &mut Vec<Query>, q: Option<Query>) {
-    match q {
-        Some(Query::And(qs)) => kids.extend(qs),
-        Some(q) => kids.push(q),
-        None => {}
+/// A phrase slot's items, parsed from its tokens as a list's.
+fn slot_items(toks: &[Tok], end: usize) -> io::Result<Vec<Ast>> {
+    let mut p = Parser { toks: toks.to_vec(), at: 0, end, depth: 1 };
+    let mut items = Vec::new();
+    while p.at < p.toks.len() {
+        match p.peek() {
+            Some(T::Comma) => p.at += 1,
+            _ => items.push(p.or(false)?),
+        }
+    }
+    Ok(items)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lowering
+
+struct Lower<'a> {
+    search: &'a Analyzer,
+    literal: Analyzer,
+    gaps: PositionGaps,
+    opts: &'a TinqlOptions,
+}
+
+/// One element of a phrase: a term (from analysis), or anything else as a span.
+#[derive(Clone, Debug)]
+enum Elem {
+    Term(String),
+    Other(Span),
+}
+
+impl Elem {
+    fn span(self) -> Span {
+        match self {
+            Elem::Term(t) => Span::Slot(Query::Term(t)),
+            Elem::Other(s) => s,
+        }
+    }
+}
+
+fn unscored(q: Query, src: &Range<usize>) -> Query {
+    Query::Unscored { inner: Box::new(q), src: Some(src.clone()) }
+}
+
+/// A span with no positional part, as the plain query it is (so it needs no positions).
+fn plain(s: &Span) -> Option<Query> {
+    match s {
+        Span::Slot(q) => Some(q.clone()),
+        Span::Empty => Some(Query::Or(vec![])),
+        Span::Or(ks) => ks.iter().map(plain).collect::<Option<Vec<_>>>().map(Query::Or),
+        _ => None,
     }
 }
 
 /// None for no parts, the part itself for one, `kind` of them for more.
-fn join(mut kids: Vec<Query>, kind: fn(Vec<Query>) -> Query) -> Option<Query> {
+fn join<X>(kids: Vec<Option<X>>, kind: fn(Vec<X>) -> X) -> Option<X> {
+    let mut kids: Vec<X> = kids.into_iter().flatten().collect();
     match kids.len() {
         0 => None,
         1 => kids.pop(),
         _ => Some(kind(kids)),
+    }
+}
+
+impl Lower<'_> {
+    /// The query of `a` in boolean context; None where it dropped out (only stopwords).
+    fn boolean(&self, a: &Ast) -> io::Result<Option<Query>> {
+        let all = |items: &[Ast]| items.iter().map(|i| self.boolean(i)).collect::<io::Result<Vec<Option<Query>>>>();
+        Ok(match a {
+            Ast::Or(items) | Ast::List { all: false, items } => join(all(items)?, Query::Or),
+            Ast::And(items) | Ast::List { all: true, items } => {
+                // flatten nested ANDs, their NOTs with them (the AND has a positive part either way)
+                let mut flat = Vec::new();
+                for q in all(items)?.into_iter().flatten() {
+                    match q {
+                        Query::And(qs) => flat.extend(qs.into_iter().map(Some)),
+                        q => flat.push(Some(q)),
+                    }
+                }
+                join(flat, Query::And)
+            }
+            Ast::AndNot(pos, nots) => {
+                let nots: Vec<Query> = all(nots)?.into_iter().flatten().map(|q| Query::Not(Box::new(q))).collect();
+                match self.boolean(pos)? {
+                    None if nots.is_empty() => None,
+                    None => Some(Query::Or(vec![])), // nothing positive left to exclude from
+                    Some(p) if nots.is_empty() => Some(p),
+                    Some(p) => Some(Query::And(std::iter::once(p).chain(nots).collect())),
+                }
+            }
+            Ast::Star(span) => Some(unscored(Query::AnyTerm, span)),
+            _ => {
+                let Some(s) = self.span(a, false)? else { return Ok(None) };
+                // a phrase of plain consecutive words keeps the phrase path
+                if let Span::Gaps { lo: 0, hi: 0, inner } = &s {
+                    if let Span::Ordered(ks) = &**inner {
+                        let terms: Option<Vec<String>> = ks.iter().map(|k| match k {
+                            Span::Slot(Query::Term(t)) => Some(t.clone()),
+                            _ => None,
+                        }).collect();
+                        if let Some(terms) = terms {
+                            return Ok(Some(Query::Phrase(terms)));
+                        }
+                    }
+                }
+                Some(plain(&s).unwrap_or_else(|| Query::Span(Box::new(s))))
+            }
+        })
+    }
+
+    /// The span of `a`; None where it dropped out. `left`: a relation's left operand, the one
+    /// place `*` may stand in a span.
+    fn span(&self, a: &Ast, left: bool) -> io::Result<Option<Span>> {
+        let all = |items: &[Ast]| items.iter().map(|i| self.span(i, false)).collect::<io::Result<Vec<Option<Span>>>>();
+        let b = Box::new;
+        Ok(match a {
+            Ast::Or(items) | Ast::List { all: false, items } => join(all(items)?, Span::Or),
+            Ast::And(items) | Ast::List { all: true, items } => join(all(items)?, Span::Unordered),
+            Ast::AndNot(pos, nots) => {
+                let mut s = match self.span(pos, false)? {
+                    None if nots.is_empty() => return Ok(None),
+                    None => Span::Empty,
+                    Some(s) => s,
+                };
+                for n in all(nots)?.into_iter().flatten() {
+                    s = Span::NotContaining(b(s), b(n));
+                }
+                Some(s)
+            }
+            Ast::Star(_) if left => Some(Span::Whole),
+            Ast::Star(span) => return Err(err("tinql-match-all-in-span", "* matches documents, not positions: put a term, phrase or list here; to exclude documents use * AND NOT x", span.clone())),
+            Ast::Word(w, span) => self.word(w, span)?,
+            Ast::Phrase { parts, slop } => Some(self.phrase(parts, *slop)?),
+            Ast::Matches(re, span) => {
+                let q = Query::Regex(re.clone());
+                if let Err(e) = q.pattern() {
+                    return Err(err("tinql-bad-regex", format!("MATCHES {re}: {e}"), span.clone()));
+                }
+                Some(Span::Slot(unscored(q, span)))
+            }
+            Ast::Range(lo, hi, span) => {
+                let bound = |x: &Bound| -> io::Result<Option<String>> {
+                    let Bound::Term(w, at) = x else { return Ok(None) };
+                    let terms = self.literal.terms(&w.text);
+                    match <[String; 1]>::try_from(terms) {
+                        Ok([t]) => {
+                            self.check_literal(&t, at)?;
+                            Ok(Some(t))
+                        }
+                        Err(terms) => Err(err("tinql-bad-range-bound", format!("a range bound must be one term after analysis; {:?} became {terms:?}: pick one of those, or use MATCHES with a regex over whole terms", w.raw), at.clone())),
+                    }
+                };
+                Some(Span::Slot(unscored(Query::Range { lower: bound(lo)?, upper: bound(hi)? }, span)))
+            }
+            Ast::Prox { then, n, l, r } => match (self.span(l, false)?, self.span(r, false)?) {
+                (Some(l), Some(r)) => {
+                    let inner = if *then { Span::Ordered(vec![l, r]) } else { Span::Unordered(vec![l, r]) };
+                    Some(Span::Gaps { lo: 0, hi: *n, inner: b(inner) })
+                }
+                (l, r) => l.or(r),
+            },
+            Ast::Within(n, x) => self.span(x, false)?.map(|s| Span::MaxWidth(*n, b(s))),
+            Ast::In(f, x) => self.span(x, false)?.map(|s| Span::Window(*f, b(s))),
+            Ast::Rel { op, not, l, r } => {
+                let Some(l) = self.span(l, true)? else { return Ok(None) };
+                let Some(r) = self.span(r, false)? else { return Ok(Some(l)) };
+                let (l, r) = (b(l), b(r));
+                Some(match (op, not) {
+                    (Rel::Encloses, false) => Span::Containing(l, r),
+                    (Rel::Encloses, true) => Span::NotContaining(l, r),
+                    (Rel::EnclosedBy, false) => Span::ContainedBy(l, r),
+                    (Rel::EnclosedBy, true) => Span::NotContainedBy(l, r),
+                    (Rel::Overlapping, false) => Span::Overlapping(l, r),
+                    (Rel::Overlapping, true) => Span::NonOverlapping(l, r),
+                    (Rel::Before, _) => Span::Before(l, r),
+                    (Rel::After, _) => Span::After(l, r),
+                })
+            }
+        })
+    }
+
+    /// A pattern, fuzzy or range literal longer than the index's longest term can match no term.
+    fn check_literal(&self, t: &str, span: &Range<usize>) -> io::Result<()> {
+        match self.opts.index_max_token {
+            Some(max) if t.len() > max => Err(err("tinql-literal-split", format!("the literal {t:?} is {} bytes; the index cuts terms at {max}: shorten it below that", t.len()), span.clone())),
+            _ => Ok(()),
+        }
+    }
+
+    /// A word outside phrases.
+    fn word(&self, w: &Word, span: &Range<usize>) -> io::Result<Option<Span>> {
+        if !w.wild.is_empty() && w.fuzzy.is_some() {
+            return Err(syntax("a term is a wildcard pattern or fuzzy, not both", span.clone()));
+        }
+        if let Some((prefix, distance)) = w.fuzzy {
+            let terms = self.literal.terms(&w.text);
+            let Some((last, rest)) = terms.split_last() else { return Ok(Some(Span::Empty)) };
+            for t in &terms {
+                self.check_literal(t, span)?;
+            }
+            let fuzzy = Query::Fuzzy { term: last.clone(), distance, prefix, transpositions: self.opts.fuzzy_transpositions };
+            let last = Elem::Other(Span::Slot(Query::Or(vec![Query::Term(last.clone()), unscored(fuzzy, span)])));
+            let elems: Vec<(u32, Elem)> = rest.iter().map(|t| (0, Elem::Term(t.clone()))).chain([(0, last)]).collect();
+            return Ok(Some(chain(elems, None)));
+        }
+        if !w.wild.is_empty() {
+            return self.pattern(w, span).map(Some);
+        }
+        let terms = self.placed(&w.text);
+        if terms.is_empty() {
+            // nothing but stopwords: drops out; anything else: matches nothing
+            return Ok(match self.search.without_stop().terms(&w.text).is_empty() {
+                true => Some(Span::Empty),
+                false => None,
+            });
+        }
+        Ok(Some(chain(elements(&terms), None)))
+    }
+
+    /// `text`'s terms placed as the index places them, by the search analyzer.
+    fn placed(&self, text: &str) -> Vec<(String, u32)> {
+        let mut out = Vec::new();
+        crate::analyzer::field_tokens(self.search, self.gaps, TextValue::One(text), |t, p| out.push((t.to_string(), p)));
+        out
+    }
+
+    /// A wildcard word: its text analyzed with the literal analyzer, wildcards taken out first and
+    /// given back to the token each touches. A single token is a pattern; several, a phrase whose
+    /// tokens with wildcards are pattern slots.
+    fn pattern(&self, w: &Word, span: &Range<usize>) -> io::Result<Span> {
+        // the text without its wildcards, and where each was in it
+        let (mut stripped, mut at) = (String::new(), Vec::new());
+        let mut from = 0;
+        for &o in &w.wild {
+            stripped.push_str(&w.text[from..o]);
+            at.push((stripped.len(), w.text.as_bytes()[o]));
+            from = o + 1;
+        }
+        stripped.push_str(&w.text[from..]);
+        let mut tokens: Vec<(String, Range<usize>, Vec<(usize, u8)>)> = Vec::new();
+        self.literal.for_each_token(&stripped, |t, r, _| tokens.push((t.to_string(), r, Vec::new())));
+        for &(o, c) in &at {
+            // inside a token, else at its end, else at its start
+            let k = tokens.iter().position(|t| t.1.start < o && o < t.1.end).or_else(|| tokens.iter().position(|t| t.1.end == o)).or_else(|| tokens.iter().position(|t| t.1.start == o));
+            match k {
+                Some(k) => tokens[k].2.push((o, c)),
+                None if tokens.is_empty() => {}
+                None => return Err(syntax("a wildcard must touch a word", span.clone())),
+            }
+        }
+        if tokens.is_empty() {
+            return Ok(Span::Empty); // `@*`: no literal, no term
+        }
+        let mut elems = Vec::new();
+        for (term, r, wild) in tokens {
+            self.check_literal(&term, span)?;
+            if wild.is_empty() {
+                elems.push((0, Elem::Term(term)));
+                continue;
+            }
+            // the literal pieces between wildcards, folded as terms are
+            let (mut pieces, mut cut) = (Vec::new(), r.start);
+            for &(o, c) in &wild {
+                pieces.push((self.literal.normalize(&stripped[cut..o]), Some(c)));
+                cut = o;
+            }
+            pieces.push((self.literal.normalize(&stripped[cut..r.end]), None));
+            let q = match pieces.as_slice() {
+                [(lit, Some(b'*')), (end, None)] if end.is_empty() && !lit.is_empty() => Query::Prefix(lit.clone()),
+                _ => {
+                    let mut re = String::from("(?s)");
+                    for (lit, c) in &pieces {
+                        re += &regex_syntax::escape(lit);
+                        re += match c {
+                            Some(b'*') => ".*",
+                            Some(_) => ".",
+                            None => "",
+                        };
+                    }
+                    let q = Query::Regex(re);
+                    if let Err(e) = q.pattern() {
+                        return Err(err("tinql-bad-regex", format!("the pattern {:?} is too large: {e}", w.raw), span.clone()));
+                    }
+                    q
+                }
+            };
+            elems.push((0, Elem::Other(Span::Slot(unscored(q, span)))));
+        }
+        Ok(chain(elems, None))
+    }
+
+    /// A phrase: its runs of words analyzed as one text each, its gaps and slots, its slop.
+    fn phrase(&self, parts: &[PPart], slop: Option<u32>) -> io::Result<Span> {
+        let mut elems: Vec<(u32, Elem)> = Vec::new();
+        let mut gap = 0u32; // `_`s since the last element
+        for part in parts {
+            match part {
+                PPart::Gap(n) => gap = gap.saturating_add(*n),
+                PPart::Words(words) => {
+                    let run: Vec<&str> = words.iter().map(|w| w.0.as_str()).collect();
+                    let mut last: Option<u32> = None;
+                    for (pos, group) in groups(&self.placed(&run.join(" "))) {
+                        let g = last.map_or(gap, |l| pos - l - 1);
+                        elems.push((if elems.is_empty() { 0 } else { g }, element(group)));
+                        last = Some(pos);
+                    }
+                    if last.is_some() {
+                        gap = 0;
+                    }
+                }
+                PPart::Slot(toks, at) => {
+                    let items = slot_items(toks, at.end)?;
+                    let alts: Vec<Option<Span>> = items.iter().map(|i| self.span(i, false)).collect::<io::Result<_>>()?;
+                    let s = join(alts, Span::Or).unwrap_or(Span::Empty);
+                    elems.push((if elems.is_empty() { 0 } else { gap }, Elem::Other(s)));
+                    gap = 0;
+                }
+            }
+        }
+        Ok(chain(elems, slop))
+    }
+}
+
+/// Placed terms grouped by position (equal positions are one element), in order.
+fn groups(placed: &[(String, u32)]) -> Vec<(u32, Vec<String>)> {
+    let mut out: Vec<(u32, Vec<String>)> = Vec::new();
+    for (t, p) in placed {
+        match out.last_mut() {
+            Some((q, ts)) if q == p => ts.push(t.clone()),
+            _ => out.push((*p, vec![t.clone()])),
+        }
+    }
+    out
+}
+
+/// One position's terms as a phrase element: a term, or all of them there (`AllAt`).
+fn element(mut group: Vec<String>) -> Elem {
+    match group.len() {
+        1 => Elem::Term(group.pop().expect("one")),
+        _ => Elem::Other(Span::AllAt(group.into_iter().map(Query::Term).collect())),
+    }
+}
+
+/// A word's placed terms as phrase elements with their pinned gaps.
+fn elements(placed: &[(String, u32)]) -> Vec<(u32, Elem)> {
+    let mut last: Option<u32> = None;
+    groups(placed)
+        .into_iter()
+        .map(|(pos, group)| {
+            let g = last.map_or(0, |l| pos - l - 1);
+            last = Some(pos);
+            (g, element(group))
+        })
+        .collect()
+}
+
+/// Phrase elements, each with its pinned gap from the one before (the first's is ignored), as a
+/// span. Without slop the gaps are pinned where they stand, left-nested; with slop `n` the phrase
+/// is flat and its gaps a floor on one shared budget: `Gaps(G, G + n, Ordered(..))`.
+fn chain(elems: Vec<(u32, Elem)>, slop: Option<u32>) -> Span {
+    let mut it = elems.into_iter();
+    let Some((_, first)) = it.next() else { return Span::Empty };
+    let rest: Vec<(u32, Elem)> = it.collect();
+    if rest.is_empty() {
+        return first.span();
+    }
+    if let Some(n) = slop {
+        let floor = rest.iter().fold(0u32, |g, (k, _)| g.saturating_add(*k));
+        let kids = std::iter::once(first.span()).chain(rest.into_iter().map(|(_, e)| e.span())).collect();
+        return Span::Gaps { lo: floor, hi: floor.saturating_add(n), inner: Box::new(Span::Ordered(kids)) };
+    }
+    let (mut kids, mut level): (Vec<Span>, Option<u32>) = (vec![first.span()], None);
+    for (g, e) in rest {
+        match level {
+            None => {
+                level = Some(g);
+                kids.push(e.span());
+            }
+            Some(0) if g == 0 => kids.push(e.span()),
+            Some(h) => {
+                let node = Span::Gaps { lo: h, hi: h, inner: Box::new(Span::Ordered(std::mem::take(&mut kids))) };
+                kids = vec![node, e.span()];
+                level = Some(g);
+            }
+        }
+    }
+    let h = level.expect("two elements or more");
+    Span::Gaps { lo: h, hi: h, inner: Box::new(Span::Ordered(kids)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Diagnostic;
+    use Query::{And, AnyTerm, Fuzzy, Not, Or, Phrase, Prefix, Regex, Term, Unscored};
+
+    fn ws() -> Analyzer {
+        Analyzer::whitespace()
+    }
+    fn tin(text: &str) -> Query {
+        parse(&ws(), PositionGaps::Collapse, text, &TinqlOptions::default()).unwrap_or_else(|e| panic!("{text:?}: {e}"))
+    }
+    fn with(a: &Analyzer, gaps: PositionGaps, text: &str) -> Query {
+        parse(a, gaps, text, &TinqlOptions::default()).unwrap_or_else(|e| panic!("{text:?}: {e}"))
+    }
+    /// The id and span of the error `text` gives.
+    fn refusal(text: &str) -> (&'static str, Range<usize>) {
+        refusal_with(&ws(), text)
+    }
+    fn refusal_with(a: &Analyzer, text: &str) -> (&'static str, Range<usize>) {
+        let e = parse(a, PositionGaps::Collapse, text, &TinqlOptions { index_max_token: Some(16), ..Default::default() }).expect_err(text);
+        match crate::diagnostic(&e) {
+            Some(Diagnostic::Refused { id, span, .. }) => (id, span.clone().unwrap_or(0..0)),
+            _ => panic!("{text}: no id on {e}"),
+        }
+    }
+    fn t(s: &str) -> Query {
+        Term(s.into())
+    }
+    fn sl(s: &str) -> Span {
+        Span::Slot(t(s))
+    }
+    fn sp(s: Span) -> Query {
+        Query::Span(Box::new(s))
+    }
+    fn g(lo: u32, hi: u32, s: Span) -> Span {
+        Span::Gaps { lo, hi, inner: Box::new(s) }
+    }
+    fn o(ks: Vec<Span>) -> Span {
+        Span::Ordered(ks)
+    }
+    fn un(q: Query, at: Range<usize>) -> Query {
+        Unscored { inner: Box::new(q), src: Some(at) }
+    }
+
+    #[test]
+    fn precedence_table() {
+        assert_eq!(tin("a OR b c"), Or(vec![t("a"), And(vec![t("b"), t("c")])]));
+        assert_eq!(tin("a b AND NOT c"), And(vec![t("a"), t("b"), Not(Box::new(t("c")))]));
+        assert_eq!(tin("a AND b OR c AND NOT d"), Or(vec![And(vec![t("a"), t("b")]), And(vec![t("c"), Not(Box::new(t("d")))])]));
+        assert_eq!(tin("a THEN/1 b NEAR/2 c"), sp(g(0, 2, Span::Unordered(vec![g(0, 1, o(vec![sl("a"), sl("b")])), sl("c")]))));
+        assert_eq!(tin("a NEAR/2 b WITHIN 3"), sp(g(0, 2, Span::Unordered(vec![sl("a"), Span::MaxWidth(3, Box::new(sl("b")))]))));
+        assert_eq!(tin("a NEAR/1 b IN FIRST 3 WORDS"), sp(Span::Window(PosFilter::FirstWords(3), Box::new(g(0, 1, Span::Unordered(vec![sl("a"), sl("b")]))))));
+        assert_eq!(tin("a ENCLOSES b OR c"), Or(vec![sp(Span::Containing(Box::new(sl("a")), Box::new(sl("b")))), t("c")]));
+        assert_eq!(tin("[a OR b AND c]"), Or(vec![t("a"), And(vec![t("b"), t("c")])]));
+        assert_eq!(tin("[a b]"), Or(vec![t("a"), t("b")]));
+        assert_eq!(tin("ALL OF [a b]"), And(vec![t("a"), t("b")]));
+        assert_eq!(tin("CONTAINS a"), t("a"));
+    }
+
+    #[test]
+    fn keywords_and_terms() {
+        for w in ["ANDROID", "THENSOME", "INSIDE", "OVERLAPS", "CONTAINING", "and", "near", "FIRST", "WORDS", "BY", "OF", "LEAST"] {
+            assert_eq!(tin(w), t(w), "{w}");
+        }
+        assert_eq!(tin("\"AND\""), t("AND"));
+        assert_eq!(tin("a AND(b)"), And(vec![t("a"), t("b")]));
+        assert_eq!(refusal("a THEN /3 b").0, "tinql-syntax");
+        assert_eq!(refusal("a THEN/x b").0, "tinql-syntax");
+        assert_eq!(refusal("a NEAR b"), ("tinql-syntax", 2..6));
+        assert_eq!(refusal("a THEN b").0, "tinql-syntax");
+    }
+
+    #[test]
+    fn lists_and_commas() {
+        assert_eq!(tin("[a,b]"), tin("[a b]"));
+        assert_eq!(tin("[47,000 48,000]"), Or(vec![t("47,000"), t("48,000")]));
+        assert_eq!(tin("[t1 , t2]"), Or(vec![t("t1"), t("t2")]));
+        assert_eq!(tin("[a,,b]"), Or(vec![t("a"), t("b")]));
+        assert_eq!(tin("1,000"), t("1,000"));
+        assert_eq!(tin("a,b"), t("a,b"));
+        assert_eq!(refusal("[]"), ("tinql-empty", 0..2));
+        assert_eq!(refusal("a [ ]").0, "tinql-empty");
+    }
+
+    #[test]
+    fn escapes() {
+        assert_eq!(tin(r"t1\*"), t("t1*"));
+        assert_eq!(tin(r"t\?1"), t("t?1"));
+        assert_eq!(tin(r"foo\bar"), t(r"foo\bar"));
+        assert_eq!(tin(r#""a\"b c""#), Phrase(vec!["a\"b".into(), "c".into()]));
+        assert_eq!(tin(r#""t1\x t2""#), Phrase(vec!["t1x".into(), "t2".into()]));
+        assert_eq!(tin(r#""a\_b \[c\] \\""#), Phrase(vec!["a_b".into(), "[c]".into(), "\\".into()]));
+        assert_eq!(refusal(r#""[a\"b] c""#).0, "tinql-syntax");
+    }
+
+    #[test]
+    fn matches_lexing() {
+        let re = |r: &str, at: Range<usize>| un(Regex(r.into()), at);
+        assert_eq!(tin("MATCHES colou?r"), re("colou?r", 8..15));
+        assert_eq!(tin("MATCHES (a|b)c"), re("(a|b)c", 8..14));
+        assert_eq!(tin("(MATCHES ab)"), re("ab", 9..11));
+        assert_eq!(tin("MATCHES [a]b"), re("[a]b", 8..12));
+        assert_eq!(tin("[MATCHES a]"), re("a", 9..10));
+        assert_eq!(tin(r"MATCHES a\ b"), re("a b", 8..12));
+        assert_eq!(tin("MATCHES T1"), re("T1", 8..10)); // not folded
+        assert_eq!(refusal("MATCHES (").0, "tinql-bad-regex");
+        assert_eq!(refusal("MATCHES").0, "tinql-syntax");
+    }
+
+    #[test]
+    fn numbers_and_suffixes() {
+        let fz = |d: u32, p: u32, at| Or(vec![t("t"), un(Fuzzy { term: "t".into(), distance: d, prefix: p, transpositions: false }, at)]);
+        assert_eq!(tin("t~2"), fz(2, 1, 0..3));
+        assert_eq!(tin("t~0:2"), fz(2, 0, 0..5));
+        assert_eq!(tin("\"a b\"~2"), sp(g(0, 2, o(vec![sl("a"), sl("b")]))));
+        for bad in ["t~", "\"a b\" ~2", "a IN FIRST 10 %", "t~x"] {
+            assert_eq!(refusal(bad).0, "tinql-syntax", "{bad}");
+        }
+        assert_eq!(refusal("t~4294967296"), ("tinql-number-out-of-range", 2..12));
+        assert_eq!(refusal("a NEAR/4294967296 b").0, "tinql-number-out-of-range");
+        for bad in ["apple^2", "\"x\"^1.5", "\"big bad\"~2^1.5", "(a)^3", "a^1e5", "AT LEAST 2 OF [a b]"] {
+            assert_eq!(refusal(bad).0, "tinql-unsupported-construct", "{bad}");
+        }
+        assert_eq!(refusal("apple^").0, "tinql-syntax");
+    }
+
+    #[test]
+    fn error_spans() {
+        assert_eq!(refusal("NOT t1"), ("tinql-syntax", 0..3));
+        assert_eq!(refusal("t1 :tag"), ("tinql-syntax", 3..7));
+        assert_eq!(tin("t1 AND :tag"), And(vec![t("t1"), t(":tag")]));
+        assert_eq!(refusal("\"\""), ("tinql-empty", 0..2));
+        assert_eq!(refusal("\"[]\"").0, "tinql-empty");
+        assert_eq!(refusal("a ENCLOSES b ENCLOSES c").0, "tinql-syntax");
+        assert_eq!(refusal("é NEAR/3 ban* TO cat"), ("tinql-wildcard-in-range", 10..14));
+        assert_eq!(refusal("t1 NEAR/3 *"), ("tinql-match-all-in-span", 10..11));
+        assert_eq!(refusal("\"[*] a\"").0, "tinql-match-all-in-span");
+        assert_eq!(refusal("abcdefghijklmnopq*"), ("tinql-literal-split", 0..18));
+        assert_eq!(refusal_with(&Analyzer::default(), "wi-fi TO z"), ("tinql-bad-range-bound", 0..5));
+        assert_eq!(refusal("é a)").0, "tinql-syntax");
+        assert_eq!(refusal("(a").0, "tinql-syntax");
+        assert_eq!(refusal("a AND").0, "tinql-syntax");
+    }
+
+    #[test]
+    fn pathological_text_is_refused() {
+        let run = || {
+            let deep = |open: &str, close: &str| format!("{}a{}", open.repeat(10_000), close.repeat(10_000));
+            let texts = [deep("(", ")"), deep("[", "]"), format!("\"{}a{}\"", "[".repeat(10_000), "]".repeat(10_000)), "a NEAR/1 ".repeat(120_000) + "a", format!("MATCHES {}", "(".repeat(10_000)), format!("\"{}a\"", "a _ ".repeat(50_000))];
+            for text in texts {
+                let t0 = std::time::Instant::now();
+                assert!(parse(&ws(), PositionGaps::Collapse, &text, &TinqlOptions::default()).is_err(), "{:.30}", text);
+                assert!(t0.elapsed().as_secs_f64() < 2.0, "{:.30}", text);
+            }
+        };
+        // a quarter of Postgres's default max_stack_depth (2 MB)
+        std::thread::Builder::new().stack_size(512 << 10).spawn(run).unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn lowering_words() {
+        let stop: Analyzer = "standard stop=english".parse().unwrap();
+        let a = Analyzer::default();
+        assert_eq!(with(&a, PositionGaps::Collapse, "wi-fi"), Phrase(vec!["wi".into(), "fi".into()]));
+        assert_eq!(with(&stop, PositionGaps::Collapse, "the cat"), t("cat"));
+        assert_eq!(with(&stop, PositionGaps::Collapse, "the"), Or(vec![]));
+        assert_eq!(with(&a, PositionGaps::Collapse, ","), Or(vec![]));
+        assert_eq!(with(&a, PositionGaps::Collapse, "t1 AND ,"), And(vec![t("t1"), Or(vec![])]));
+        assert_eq!(with(&a, PositionGaps::Collapse, "t1 AND NOT ,"), And(vec![t("t1"), Not(Box::new(Or(vec![])))]));
+        assert_eq!(with(&a, PositionGaps::Collapse, "t1 OR ,"), Or(vec![t("t1"), Or(vec![])]));
+        assert_eq!(tin("INSIDE OR t1"), Or(vec![t("INSIDE"), t("t1")]));
+    }
+
+    #[test]
+    fn lowering_phrases() {
+        assert_eq!(tin("\"a b c\""), Phrase(vec!["a".into(), "b".into(), "c".into()]));
+        assert_eq!(tin("\"a _ b __ c\""), sp(g(2, 2, o(vec![g(1, 1, o(vec![sl("a"), sl("b")])), sl("c")]))));
+        assert_eq!(tin("\"a _ b\"~1"), sp(g(1, 2, o(vec![sl("a"), sl("b")]))));
+        assert_eq!(tin("\"a _ b __ c\"~1"), sp(g(3, 4, o(vec![sl("a"), sl("b"), sl("c")]))));
+        let stop: Analyzer = "standard stop=english".parse().unwrap();
+        assert_eq!(with(&stop, PositionGaps::Preserve, "\"running the cat\""), sp(g(1, 1, o(vec![sl("running"), sl("cat")]))));
+        assert_eq!(with(&stop, PositionGaps::Collapse, "\"running the cat\""), Phrase(vec!["running".into(), "cat".into()]));
+        assert_eq!(with(&stop, PositionGaps::Preserve, "\"running the cat\"~1"), sp(g(1, 2, o(vec![sl("running"), sl("cat")]))));
+        let a = Analyzer::default();
+        assert_eq!(with(&a, PositionGaps::Collapse, "\"big [wi-fi] wolf\""), sp(g(0, 0, o(vec![sl("big"), g(0, 0, o(vec![sl("wi"), sl("fi")])), sl("wolf")]))));
+        let alt = Span::Or(vec![g(0, 3, Span::Unordered(vec![sl("A"), sl("B")])), g(0, 0, o(vec![sl("C"), sl("D")]))]);
+        assert_eq!(tin("\"[A NEAR/3 B C THEN/0 D] wolf\""), sp(g(0, 0, o(vec![alt, sl("wolf")]))));
+        assert_eq!(tin("\"_ t1\""), t("t1"));
+        assert_eq!(tin("\"_\""), Or(vec![]));
+        assert_eq!(tin("\"[t1 t2]\""), Or(vec![t("t1"), t("t2")]));
+        assert_eq!(tin("\"[t1,t2] t3\""), sp(g(0, 0, o(vec![Span::Or(vec![sl("t1"), sl("t2")]), sl("t3")]))));
+        assert_eq!(tin("\"AND * ?\""), Phrase(vec!["AND".into(), "*".into(), "?".into()]));
+    }
+
+    #[test]
+    fn lowering_patterns() {
+        let a = Analyzer::default();
+        let q = |s: &str| with(&a, PositionGaps::Collapse, s);
+        assert_eq!(q("inter*"), un(Prefix("inter".into()), 0..6));
+        assert_eq!(q("Inter*"), un(Prefix("inter".into()), 0..6));
+        assert_eq!(q("*tion"), un(Regex("(?s).*tion".into()), 0..5));
+        assert_eq!(q("t?1"), un(Regex("(?s)t.1".into()), 0..3));
+        assert_eq!(q("e-mail*"), sp(g(0, 0, o(vec![sl("e"), Span::Slot(un(Prefix("mail".into()), 0..7))]))));
+        assert_eq!(q("?wi-fi"), sp(g(0, 0, o(vec![Span::Slot(un(Regex("(?s).wi".into()), 0..6)), sl("fi")]))));
+        assert_eq!(q("e-mail*tail"), sp(g(0, 0, o(vec![sl("e"), Span::Slot(un(Regex("(?s)mail.*tail".into()), 0..11))]))));
+        assert_eq!(q("@*"), Or(vec![]));
+        assert_eq!(q("a.b?"), un(Regex("(?s)a\\.b.".into()), 0..4));
+        let fz = Fuzzy { term: "colour".into(), distance: 2, prefix: 1, transpositions: true };
+        let opts = TinqlOptions { fuzzy_transpositions: true, ..Default::default() };
+        assert_eq!(parse(&a, PositionGaps::Collapse, "Colour~2", &opts).unwrap(), Or(vec![t("colour"), un(fz, 0..8)]));
+        let e = Fuzzy { term: "mail".into(), distance: 1, prefix: 1, transpositions: false };
+        assert_eq!(q("e-mail~1"), sp(g(0, 0, o(vec![sl("e"), Span::Slot(Or(vec![t("mail"), un(e, 0..8)]))]))));
+        let r = |lo: Option<&str>, hi: Option<&str>, at| un(Query::Range { lower: lo.map(Into::into), upper: hi.map(Into::into) }, at);
+        assert_eq!(q("a TO c"), r(Some("a"), Some("c"), 0..6));
+        assert_eq!(q("* TO B"), r(None, Some("b"), 0..6));
+        assert_eq!(q("a TO *"), r(Some("a"), None, 0..6));
+        assert_eq!(q("* TO *"), r(None, None, 0..6));
+        assert_eq!(q("*"), un(AnyTerm, 0..1));
+        assert_eq!(q("* AND NOT t1"), And(vec![un(AnyTerm, 0..1), Not(Box::new(t("t1")))]));
+        assert_eq!(q("* NOT ENCLOSES t1"), sp(Span::NotContaining(Box::new(Span::Whole), Box::new(sl("t1")))));
+    }
+
+    #[test]
+    fn lowering_spans() {
+        let b = Box::new;
+        assert_eq!(tin("a THEN/3 b"), sp(g(0, 3, o(vec![sl("a"), sl("b")]))));
+        assert_eq!(tin("(t1 AND t2) NEAR/3 t3"), sp(g(0, 3, Span::Unordered(vec![Span::Unordered(vec![sl("t1"), sl("t2")]), sl("t3")]))));
+        assert_eq!(tin("(t1 AND NOT t2) NEAR/3 t3"), sp(g(0, 3, Span::Unordered(vec![Span::NotContaining(b(sl("t1")), b(sl("t2"))), sl("t3")]))));
+        assert_eq!(tin("t3 ENCLOSED BY (t1 NEAR/10 t2)"), sp(Span::ContainedBy(b(sl("t3")), b(g(0, 10, Span::Unordered(vec![sl("t1"), sl("t2")]))))));
+        assert_eq!(tin("t1 NOT OVERLAPPING t2"), sp(Span::NonOverlapping(b(sl("t1")), b(sl("t2")))));
+        assert_eq!(tin("t1 BEFORE t2"), sp(Span::Before(b(sl("t1")), b(sl("t2")))));
+        assert_eq!(tin("t1 AFTER t2"), sp(Span::After(b(sl("t1")), b(sl("t2")))));
+        assert_eq!(tin("t1 IN FIRST 25%"), sp(Span::Window(PosFilter::FirstPct(25), b(sl("t1")))));
+        assert_eq!(tin("t1 IN LAST 2 WORDS"), sp(Span::Window(PosFilter::LastWords(2), b(sl("t1")))));
+        assert_eq!(tin("t1 IN MIDDLE 50%"), sp(Span::Window(PosFilter::MiddlePct(50), b(sl("t1")))));
+        assert_eq!(tin("t1 IN WORDS 2 TO 4"), sp(Span::Window(PosFilter::Words(2, 4), b(sl("t1")))));
+        assert_eq!(tin("t1 IN FIRST 3 WORDS AND t2"), And(vec![sp(Span::Window(PosFilter::FirstWords(3), b(sl("t1")))), t("t2")]));
+        assert_eq!(tin("(t1 NEAR/10 t2) WITHIN 4"), sp(Span::MaxWidth(4, b(g(0, 10, Span::Unordered(vec![sl("t1"), sl("t2")]))))));
+    }
+
+    #[test]
+    fn numbers_at_u32_max() {
+        for text in ["a NEAR/4294967295 b", "a IN FIRST 4294967295%", "a IN MIDDLE 4294967295%", "t~0:4294967295", "t~4294967295:0", "a WITHIN 0", "\"a b\"~4294967295", "\"a _ b\"~4294967295", "a IN WORDS 4294967295 TO 4294967295"] {
+            tin(text);
+        }
     }
 }

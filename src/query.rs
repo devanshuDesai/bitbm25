@@ -176,7 +176,16 @@ impl Query {
     /// reads it as a phrase). Every other TIN construct is refused with an error naming it, so a
     /// valid TIN query either means here what it means in TIN or fails. Errors are `InvalidInput`.
     pub fn parse_tin(analyzer: &Analyzer, text: &str) -> io::Result<Query> {
-        crate::tin::parse(analyzer, text)
+        Query::parse_tin_field(analyzer, PositionGaps::Collapse, text, &crate::TinqlOptions::default())
+    }
+
+    /// Reads TINQL for one field: `analyzer` is the field's search analyzer (its
+    /// `search_analyzer`, else its `analyzer`), `gaps` its position gaps (phrase positions are
+    /// placed as the index places them). Every TINQL construct but boosts (`^N`) and `AT LEAST`
+    /// means here what it means in TIN; those two are refused (`tinql-unsupported-construct`).
+    /// Errors are `InvalidInput` with a stable id and the span of `text` they are about.
+    pub fn parse_tin_field(analyzer: &Analyzer, gaps: PositionGaps, text: &str, opts: &crate::TinqlOptions) -> io::Result<Query> {
+        crate::tin::parse(analyzer, gaps, text, opts)
     }
 
     /// What tests one row, from its text alone, against this query: the recheck a host runs when
@@ -1529,9 +1538,10 @@ mod tests {
         assert_eq!(tin("[a,b,c]"), abc);
         assert_eq!(tin("ALL OF [a b]"), And(vec![t("a"), t("b")]));
         assert_eq!(tin("x [a b]"), And(vec![t("x"), Or(vec![t("a"), t("b")])]));
-        assert_eq!(tin("ALL [a]"), And(vec![t("ALL"), t("a")])); // ALL is a keyword only in ALL OF
+        tin_err(&Analyzer::whitespace(), "ALL [a]"); // ALL is reserved: quote it to search for it
         assert_eq!(Query::parse_tin(&Analyzer::default(), "1,000 [a, b]").unwrap(), And(vec![t("1,000"), Or(vec![t("a"), t("b")])]));
-        for bad in ["[]", "[a", "a]", "ALL OF a", "[(a)]"] {
+        assert_eq!(tin("[(a b)]"), And(vec![t("a"), t("b")])); // an item is any expression
+        for bad in ["[]", "[a", "a]", "ALL OF a"] {
             tin_err(&Analyzer::whitespace(), bad);
         }
     }
@@ -1549,34 +1559,20 @@ mod tests {
     }
 
     #[test]
-    fn tin_multi_term_word_refused() {
-        let e = tin_err(&Analyzer::default(), "wi-fi");
-        assert!(e.contains("phrases are not supported yet") && e.contains("wi AND fi"), "{e}");
+    fn tin_multi_term_word_is_a_phrase() {
+        assert_eq!(Query::parse_tin(&Analyzer::default(), "wi-fi").unwrap(), Phrase(vec!["wi".into(), "fi".into()]));
         assert_eq!(tin("wi-fi"), t("wi-fi")); // one term under whitespace
     }
 
     #[test]
     fn tin_unsupported_constructs() {
-        for (text, name) in [
-            ("\"a b\"", "\""),
-            ("a_b", "_"),
-            ("a~2", "~"),
-            ("a*", "*"),
-            ("p?ach", "?"),
-            ("a TO c", "TO"),
-            ("MATCHES a.*", "MATCHES"),
-            ("a^2", "^"),
-            ("a THEN/1 b", "THEN"),
-            ("a THEN b", "THEN"),
-            ("a NEAR/2 b", "NEAR"),
-            ("(a b) WITHIN 3", "WITHIN"),
-            ("a ENCLOSES b", "ENCLOSES"),
-            ("a IN FIRST 3 WORDS", "IN FIRST"),
-            ("AT LEAST 2 OF [a b c]", "AT LEAST"),
-            ("*", "*"),
-        ] {
-            let e = tin_err(&Analyzer::default(), text);
-            assert!(e.contains("not supported yet") && e.contains(name), "{text}: {e}");
+        // boosts and AT LEAST arrive with piece 3; every other TIN construct parses
+        for text in ["a^2", "\"a b\"^1.5", "AT LEAST 2 OF [a b c]"] {
+            let e = Query::parse_tin(&Analyzer::default(), text).expect_err(text);
+            assert!(matches!(crate::diagnostic(&e), Some(crate::Diagnostic::Refused { id: "tinql-unsupported-construct", .. })), "{text}: {e}");
+        }
+        for text in ["\"a b\"", "a_b", "a~2", "a*", "p?ach", "a TO c", "MATCHES a.*", "a THEN/1 b", "a NEAR/2 b", "(a b) WITHIN 3", "a ENCLOSES b", "a IN FIRST 3 WORDS", "*"] {
+            Query::parse_tin(&Analyzer::default(), text).unwrap_or_else(|e| panic!("{text}: {e}"));
         }
     }
 
@@ -1584,7 +1580,8 @@ mod tests {
     fn tin_empty() {
         assert_eq!(tin(""), Or(vec![]));
         assert_eq!(Query::parse_tin(&Analyzer::default(), "!!").unwrap(), Or(vec![]));
-        assert_eq!(Query::parse_tin(&Analyzer::default(), "!! a").unwrap(), t("a"));
+        // a word with no term matches nothing, as in TIN (stopwords alone drop out)
+        assert_eq!(Query::parse_tin(&Analyzer::default(), "!! a").unwrap(), And(vec![Or(vec![]), t("a")]));
         tin_err(&Analyzer::default(), "\"\"");
     }
 

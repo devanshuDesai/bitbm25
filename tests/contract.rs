@@ -114,11 +114,12 @@ mod text {
         assert_eq!(tin("ALL OF [a b]"), Query::And(vec![t("a"), t("b")]));
         assert_eq!(tin("CONTAINS a"), t("a"));
         assert_eq!(tin(""), Query::Or(vec![]));
-        for bad in ["NOT a", "\"a b\"", "a*", "a~1", "a TO b", "AT LEAST 2 OF [a b]", "[]"] {
+        for bad in ["NOT a", "a^2", "AT LEAST 2 OF [a b]", "[]"] {
             assert_eq!(Query::parse_tin(&ws, bad).unwrap_err().kind(), std::io::ErrorKind::InvalidInput, "{bad}");
         }
-        let e = Query::parse_tin(&TIN_UNICODE.parse().unwrap(), "wi-fi").unwrap_err().to_string();
-        assert!(e.contains("phrases are not supported yet"), "{e}");
+        // a word the tokenizer splits is a phrase (piece 1+2)
+        let q = Query::parse_tin(&TIN_UNICODE.parse().unwrap(), "wi-fi").unwrap();
+        assert_eq!(q, Query::Phrase(vec!["wi".into(), "fi".into()]));
     }
 
     #[test]

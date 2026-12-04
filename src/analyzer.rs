@@ -156,13 +156,19 @@ impl Analyzer {
 
     /// This analyzer without stemming, stopwords or `maxtoken` (same tokenizer and folding): how
     /// query literals that TIN never stems (wildcards, fuzzy, ranges) are tokenized.
-    #[allow(dead_code)] // for wave 2's query language (piece 1+2)
     pub(crate) fn literal(&self) -> Analyzer {
         Analyzer { max_token: None, stem: None, stop: None, stops: Arc::default(), ..self.clone() }
     }
 
+    /// This analyzer with its stopwords off and nothing else changed: a query word that yields
+    /// terms here but none from `self` was removed by stopwords alone (it drops out of the query,
+    /// where a word removed by anything else matches nothing).
+    pub(crate) fn without_stop(&self) -> Analyzer {
+        Analyzer { stop: None, stops: Arc::default(), ..self.clone() }
+    }
+
     /// The longest term in bytes, if `maxtoken` cuts longer ones.
-    #[allow(dead_code)] // for wave 2's query language (piece 1+2)
+    #[allow(dead_code)] // the host passes it as `TinqlOptions::index_max_token`
     pub(crate) fn max_token(&self) -> Option<usize> {
         self.max_token
     }

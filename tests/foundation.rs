@@ -1286,10 +1286,11 @@ mod errors {
             _ => panic!("no diagnostic for {text:?}"),
         };
         let ws = Analyzer::whitespace();
-        assert_eq!(refusal(&ws, "NOT a"), ("tinql-syntax-error", Some(0..3)));
-        assert_eq!(refusal(&ws, "a )"), ("tinql-syntax-error", Some(2..3)));
-        assert_eq!(refusal(&ws, "(a"), ("tinql-syntax-error", Some(2..2)));
-        assert_eq!(refusal(&Analyzer::default(), "a wi-fi"), ("tinql-unsupported-construct", Some(2..7)));
+        // piece 1+2 names the syntax id `tinql-syntax`, as its spec's error table does
+        assert_eq!(refusal(&ws, "NOT a"), ("tinql-syntax", Some(0..3)));
+        assert_eq!(refusal(&ws, "a )"), ("tinql-syntax", Some(2..3)));
+        assert_eq!(refusal(&ws, "(a"), ("tinql-syntax", Some(2..2)));
+        assert_eq!(refusal(&Analyzer::default(), "a wi^2"), ("tinql-unsupported-construct", Some(4..6)));
         let seg = { let mut b = Builder::new(BuildOptions::default()).unwrap(); b.add(1, "a").unwrap(); b.finish().unwrap() };
         let e = Search::new(vec![Part::new(seg.clone(), None)], Query::Term("a".into())).unwrap().aggregate(&[Agg::Count(None)], &[0, 1], &mut AllVisible).unwrap_err();
         assert_eq!((e.kind(), id_of(&e)), (std::io::ErrorKind::Unsupported, "not-supported-yet"));
@@ -1353,9 +1354,9 @@ mod errors {
         let k1 = { let mut o = BuildOptions::default(); o.params = bitbm25::Params { k1: 2.0, b: 0.5 }; let mut b = Builder::new(o).unwrap(); b.add(2, "a").unwrap(); b.finish().unwrap() };
         assert_eq!(id_of(&Search::new(vec![Part::new(other, None), Part::new(k1, None)], a()).err().unwrap()), "params-mismatch");
         // a query error names where it is
-        let e = Query::parse_tin(&Analyzer::whitespace(), "red AND blu* fish").unwrap_err();
+        let e = Query::parse_tin(&Analyzer::whitespace(), "red AND blu^2 fish").unwrap_err();
         let Some(Diagnostic::Refused { span: Some(span), .. }) = diagnostic(&e) else { panic!("no span: {e}") };
-        assert_eq!(&"red AND blu* fish"[span.clone()], "blu*");
+        assert_eq!(&"red AND blu^2 fish"[span.clone()], "^2");
         // format versions: Incompatible inside the diagnostic
         let mut bytes = Vec::new();
         seg.clone().info();
