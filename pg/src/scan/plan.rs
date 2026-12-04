@@ -197,19 +197,21 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         }
         let restrictions = PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo);
         let mut top = Vec::new();
+        let mut any = false;
         for r in restrictions.iter_ptr() {
             let c = (*r).clause.cast::<pg_sys::Node>();
             if is_match(c, op) {
                 top.push(c.cast::<pg_sys::OpExpr>());
-            } else if contains(c, op) {
-                unsupported("==> under OR or NOT");
             }
+            any |= contains(c, op);
         }
-        if top.is_empty() {
+        if !any {
             return;
         }
-        if top.len() > 1 {
-            unsupported("more than one ==> on one table");
+        if top.is_empty() {
+            // ==> only under OR or NOT: the tree is built (and planned from Task 7 on)
+            record_tree(root, rel, op, None);
+            return;
         }
         // (the parent's own index is no index of its children's rows, and a partitioned table's
         // has no pages at all)
@@ -229,7 +231,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
         let indexes = PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist);
         let candidates: Vec<*mut pg_sys::IndexOptInfo> =
-            indexes.iter_ptr().filter(|&i| (*i).relam == am && pg_sys::match_index_to_operand(left, 0, i)).collect();
+            indexes.iter_ptr().filter(|&i| (*i).relam == am && crate::scan::pred::leaf_matches(i, left)).collect();
         let eligible: Vec<*mut pg_sys::IndexOptInfo> = candidates.iter().copied().filter(|&i| (*i).indpred.is_null() || (*i).predOK).collect();
         let relid = (*rte).relid;
         if eligible.is_empty() {
@@ -271,6 +273,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         let chosen = *eligible.iter().min_by_key(|&&i| ((*i).pages, (*i).indexoid.to_u32())).unwrap();
         let index = (*chosen).indexoid;
         check_built_with(index);
+        record_tree(root, rel, op, Some(chosen));
         (*(*root).glob).relationOids = pg_sys::lappend_oid((*(*root).glob).relationOids, index);
 
         let score_used = uses_score(root);
@@ -392,5 +395,25 @@ pub(crate) unsafe extern "C-unwind" fn explain(node: *mut pg_sys::CustomScanStat
         };
         let text = std::ffi::CString::new(text).unwrap_or_default();
         pg_sys::ExplainPropertyText(c"Query".as_ptr(), text.as_ptr(), es);
+    }
+}
+
+thread_local! {
+    /// The last tree the planner built in this backend (tests: `bitbm25.test_tree`).
+    pub(crate) static LAST_TREE: std::cell::RefCell<Option<crate::scan::pred::Tree>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Builds `rel`'s restriction tree for `index` (or the first bitbm25 index of `rel`) and keeps it
+/// for the tests. Task 7 plans from it.
+unsafe fn record_tree(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, op: MatchOps, index: Option<*mut pg_sys::IndexOptInfo>) {
+    // SAFETY: the planner's structures for this relation.
+    unsafe {
+        let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
+        let index = index.or_else(|| PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).iter_ptr().find(|&i| (*i).relam == am));
+        let Some(index) = index else { return };
+        let r = PgRelation::with_lock((*index).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
+        let desc = crate::descriptor::read_descriptor(&r, &crate::page::meta::read_meta(&r));
+        let built = crate::scan::pred::build(root, rel, index, &desc, op);
+        LAST_TREE.with(|t| *t.borrow_mut() = Some(built.tree));
     }
 }

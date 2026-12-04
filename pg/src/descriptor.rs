@@ -439,6 +439,24 @@ impl Descriptor {
         self.base.columns.len() + self.paths.iter().map(|p| Self::path_columns(p).len()).sum::<usize>()
     }
 
+    /// The kind of engine column `col`.
+    pub(crate) fn column_kind(&self, col: u16) -> ColumnKind {
+        let col = col as usize;
+        if col < self.base.columns.len() {
+            return self.base.columns[col].kind.clone();
+        }
+        let mut at = self.base.columns.len();
+        for p in &self.paths {
+            for k in Self::path_columns(p) {
+                if at == col {
+                    return k;
+                }
+                at += 1;
+            }
+        }
+        ColumnKind::Keyword
+    }
+
     /// The engine column number of a path's sub-column of `kind`, if it has one.
     pub(crate) fn path_column(&self, path: usize, kind: &ColumnKind) -> Option<u16> {
         let mut at = self.base.columns.len();

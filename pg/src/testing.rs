@@ -339,6 +339,48 @@ mod bitbm25 {
         out
     }
 
+    /// Plans `sql` (EXPLAIN) and returns the tree its bitbm25 scan was planned from.
+    fn planned_tree(sql: &str) -> crate::scan::pred::Tree {
+        crate::scan::plan::LAST_TREE.with(|t| *t.borrow_mut() = None);
+        Spi::run(&format!("EXPLAIN (COSTS OFF) {sql}")).unwrap();
+        crate::scan::plan::LAST_TREE.with(|t| t.borrow().clone()).expect("no bitbm25 tree was planned")
+    }
+
+    #[pg_extern]
+    fn test_tree(sql: &str) -> String {
+        planned_tree(sql).display()
+    }
+
+    /// The candidate tree (no impure column, no unknown leaf) and whether it narrows.
+    #[pg_extern]
+    fn test_candidate(sql: &str) -> String {
+        let t = planned_tree(sql);
+        let c = t.pred.candidate(&Default::default(), &Default::default());
+        let shown = crate::scan::pred::Tree { pred: c.clone(), ..t.clone() }.display();
+        format!("{shown} {}", if c.narrows() { "narrows" } else { "admits every row" })
+    }
+
+    /// The candidate tree with every typed jsonb column impure.
+    #[pg_extern]
+    fn test_candidate_impure(sql: &str) -> String {
+        let t = planned_tree(sql);
+        let all: std::collections::BTreeSet<u16> = (0..u16::MAX).collect();
+        let c = t.pred.candidate(&all, &Default::default());
+        crate::scan::pred::Tree { pred: c, ..t }.display()
+    }
+
+    #[pg_extern]
+    fn test_implied(sql: &str) -> String {
+        format!("{:?}", planned_tree(sql).implied)
+    }
+
+    /// Whether the tree survives its byte form (as a bytea Const it goes through copyObject).
+    #[pg_extern]
+    fn test_tree_round_trip(sql: &str) -> bool {
+        let t = planned_tree(sql);
+        crate::scan::pred::Tree::decode(&t.encode()) == t
+    }
+
     /// The first block of the index's schema descriptor chain.
     #[pg_extern]
     fn test_schema_first(index: pg_sys::Oid) -> i64 {

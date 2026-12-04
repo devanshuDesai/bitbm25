@@ -3,6 +3,7 @@
 pub(crate) mod count;
 pub(crate) mod exec;
 pub(crate) mod plan;
+pub(crate) mod pred;
 
 use pgrx::prelude::*;
 
