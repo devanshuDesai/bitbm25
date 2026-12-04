@@ -39,7 +39,8 @@ use std::sync::Arc;
 use memmap2::Mmap;
 
 use crate::bits::{self, Ef, Packer};
-use crate::{as_bytes, bad_input, invalid, publish, replace_file, Analyzer, Arr, Buf, Params, PositionGaps, Schema, SchemaId, Stats, TextValue, Value};
+use crate::column::ColumnData;
+use crate::{as_bytes, bad_input, invalid, publish, replace_file, Analyzer, Arr, Buf, ColumnSpec, Params, PositionGaps, Schema, SchemaId, Stats, TextValue, Value};
 
 pub(crate) const SHIFT: u32 = 6; // 64 rows per block
 const LEX_GROUP: usize = 16;
@@ -1055,6 +1056,7 @@ pub struct Index {
     post: Arr<u64>,
     ids: Column, // each row's id
     pub(crate) fields: Vec<FieldData>,
+    pub(crate) columns: Vec<ColumnData>,
     n_terms: usize,
     order: Order,
     pub(crate) meta: SegMeta,
@@ -1173,9 +1175,9 @@ impl Segment {
             tuning: tuning_text(i.order()),
             schema: i.meta.schema,
             fields: i.fields.len() as u16,
-            columns: 0,
+            columns: i.columns.len() as u16,
             order_field: i.meta.order_field,
-            impure: Vec::new(),
+            impure: i.columns.iter().enumerate().filter(|c| c.1.impure).map(|c| c.0 as u16).collect(),
         }
     }
 
@@ -1327,6 +1329,10 @@ const S_TEXTS: u16 = 8;
 const S_NULLS: u16 = 9;
 const S_EXT_ROWS: u16 = 10;
 const S_EXT: u16 = 11;
+const S_COL_OFFS: u16 = 12; // per column: where each row's value starts
+const S_COL_VALS: u16 = 13; // the values
+const S_COL_SUM_OFFS: u16 = 14; // where each block's summary starts
+const S_COL_SUMS: u16 = 15; // the summaries
 const PLAIN: u16 = 1; // the one encoding of every section so far
 
 /// Most text fields, covered columns and sections a segment may have: far past any real index,
@@ -1387,8 +1393,8 @@ struct FieldHead<'a> {
 
 /// The header of a segment file whose sections, in file order, are `secs` (kind, index, length,
 /// crc), up to its checksum's end.
-fn header(order: Order, ids_code: u32, rows: u64, terms: u64, meta: &SegMeta, fields: &[FieldHead], secs: &[(u16, u16, u64, u32)]) -> Vec<u8> {
-    let (table, crc_at) = header_layout(fields.len(), 0, secs.len());
+fn header(order: Order, ids_code: u32, rows: u64, terms: u64, meta: &SegMeta, fields: &[FieldHead], columns: &[(&ColumnSpec, bool)], secs: &[(u16, u16, u64, u32)]) -> Vec<u8> {
+    let (table, crc_at) = header_layout(fields.len(), columns.len(), secs.len());
     let data_at = (crc_at + 4).next_multiple_of(8);
     let mut h = Vec::with_capacity(data_at);
     h.extend_from_slice(MAGIC);
@@ -1401,7 +1407,7 @@ fn header(order: Order, ids_code: u32, rows: u64, terms: u64, meta: &SegMeta, fi
     h.extend_from_slice(&meta.schema.base.to_le_bytes());
     h.extend_from_slice(&meta.schema.paths.to_le_bytes());
     h.extend_from_slice(&(fields.len() as u16).to_le_bytes());
-    h.extend_from_slice(&0u16.to_le_bytes()); // columns
+    h.extend_from_slice(&(columns.len() as u16).to_le_bytes());
     h.extend_from_slice(&meta.order_field.unwrap_or(u16::MAX).to_le_bytes());
     h.resize(FIELDS_AT, 0);
     for f in fields {
@@ -1415,6 +1421,12 @@ fn header(order: Order, ids_code: u32, rows: u64, terms: u64, meta: &SegMeta, fi
         h.extend_from_slice(&f.total_len.to_le_bytes());
         h.extend_from_slice(&f.avgdl.to_le_bytes());
         h.resize(at + FIELD_BYTES, 0);
+    }
+    for &(c, impure) in columns {
+        h.extend_from_slice(&crate::column::kind_tag(&c.kind).to_le_bytes());
+        h.extend_from_slice(&[c.multi as u8, impure as u8]);
+        h.extend_from_slice(&crate::column::scale_of(&c.kind).to_le_bytes());
+        h.extend_from_slice(&[0; 2]);
     }
     debug_assert_eq!(h.len(), table);
     let mut off = data_at as u64;
@@ -1473,7 +1485,7 @@ impl Index {
 
     /// Field 0's k1 and b.
     pub fn params(&self) -> Params {
-        self.fields[0].stats.params
+        self.fields.first().map_or_else(Params::default, |f| f.stats.params)
     }
 
     /// Whether the lexicon's keys start with their field (several fields).
@@ -1493,7 +1505,7 @@ impl Index {
 
     /// Whether field 0 stores positions, which phrase queries need.
     pub fn has_positions(&self) -> bool {
-        self.fields[0].pos.is_some()
+        self.fields.first().is_some_and(|f| f.pos.is_some())
     }
 
     /// The first term of group `g`.
@@ -1678,7 +1690,8 @@ impl Index {
         let parts = self.parts();
         let secs: Vec<(u16, u16, u64, u32)> = parts.iter().map(|(k, i, p)| (*k, *i, p.len_crc().0, p.len_crc().1)).collect();
         let fields: Vec<FieldHead> = self.fields.iter().map(|f| FieldHead { cfg: &f.cfg, dl_code: f.dl.code(), rows: f.stats.n as u64, total_len: f.stats.total_len, avgdl: f.stats.avgdl }).collect();
-        let h = header(self.order, self.ids.code(), self.rows() as u64, self.n_terms as u64, &self.meta, &fields, &secs);
+        let cols: Vec<(&ColumnSpec, bool)> = self.columns.iter().map(|c| (&c.spec, c.impure)).collect();
+        let h = header(self.order, self.ids.code(), self.rows() as u64, self.n_terms as u64, &self.meta, &fields, &cols, &secs);
         (h, parts)
     }
 
@@ -1686,7 +1699,7 @@ impl Index {
     /// disk writes the first non-empty of them in place), then the rest.
     fn parts(&self) -> Vec<(u16, u16, Part<'_>)> {
         let mut p = Vec::with_capacity(8 + 6 * self.fields.len());
-        if let Some(pos) = &self.fields[0].pos {
+        if let Some(pos) = self.fields.first().and_then(|f| f.pos.as_ref()) {
             p.push((S_POS, 0, Part::Bytes(as_bytes(pos))));
         }
         p.extend([
@@ -1707,6 +1720,11 @@ impl Index {
             if let Some((rows, ext)) = &f.ext {
                 p.extend([(S_EXT_ROWS, i, Part::Bytes(as_bytes(rows))), (S_EXT, i, Part::Bytes(as_bytes(ext)))]);
             }
+        }
+        for (i, c) in self.columns.iter().enumerate() {
+            let [offs, vals, sum_offs, sums] = c.sections();
+            let i = i as u16;
+            p.extend([(S_COL_OFFS, i, Part::Bytes(offs)), (S_COL_VALS, i, Part::Bytes(vals)), (S_COL_SUM_OFFS, i, Part::Bytes(sum_offs)), (S_COL_SUMS, i, Part::Bytes(sums))]);
         }
         p
     }
@@ -1784,7 +1802,7 @@ impl Index {
         // past the first 64 bytes: within the limits, and the header long enough for what they say.
         let (n_secs, shift, flags) = (u32_at(12) as usize, u32_at(16), u32_at(20));
         let (n_fields, n_cols) = (u16_at(52) as usize, u16_at(54) as usize);
-        if !(1..=MAX_FIELDS).contains(&n_fields) || n_cols > MAX_COLUMNS || n_secs > MAX_SECTIONS {
+        if n_fields + n_cols == 0 || n_fields > MAX_FIELDS || n_cols > MAX_COLUMNS || n_secs > MAX_SECTIONS {
             return Err(invalid(format!("index header counts out of range: {n_fields} fields, {n_cols} columns, {n_secs} sections")));
         }
         let (table, crc_at) = header_layout(n_fields, n_cols, n_secs);
@@ -1794,8 +1812,8 @@ impl Index {
         if u32_at(crc_at) != crc32fast::hash(&h[..crc_at]) {
             return Err(invalid("index header is corrupt (checksum mismatch)"));
         }
-        if n_cols != 0 || shift != SHIFT || flags & !0x31 != 0 {
-            return Err(invalid(format!("index built with {n_cols} columns, block shift {shift}, flags {flags}")));
+        if shift != SHIFT || flags & !0x31 != 0 {
+            return Err(invalid(format!("index built with block shift {shift}, flags {flags}")));
         }
         let (rows, n_terms) = (u64_at(ROWS_AT), u64_at(32) as usize);
         let mut entries = Vec::with_capacity(n_secs);
@@ -1864,6 +1882,13 @@ impl Index {
             }
             fields.push(fd);
         }
+        let mut columns = Vec::with_capacity(n_cols);
+        for i in 0..n_cols {
+            let c = FIELDS_AT + FIELD_BYTES * n_fields + COLUMN_BYTES * i;
+            let kind = crate::column::kind_of(u16_at(c), i16::from_le_bytes([h[c + 4], h[c + 5]]))?;
+            let spec = ColumnSpec::new(kind, h[c + 2] != 0);
+            columns.push(ColumnData::open(spec, h[c + 3] != 0, arr!(S_COL_OFFS, i)?, arr!(S_COL_VALS, i)?, arr!(S_COL_SUM_OFFS, i)?, arr!(S_COL_SUMS, i)?, rows as usize)?);
+        }
         let order_field = match u16_at(56) {
             u16::MAX => None,
             f if (f as usize) < n_fields => Some(f),
@@ -1875,6 +1900,7 @@ impl Index {
             post: arr!(S_POST, 0)?,
             ids: Column::mapped(&map, need(S_IDS, 0)?, rows, flags >> 4 & 3)?,
             fields,
+            columns,
             n_terms,
             order: if flags & 1 == 0 { Order::Length } else { Order::Added },
             meta: SegMeta { schema: SchemaId { base: u64_at(40), paths: u32_at(48) }, order_field },
@@ -1903,7 +1929,8 @@ impl Index {
         }
         // The bytes no checksum covers: everything that is neither the checksummed header nor a
         // section (the header's tail, each section's padding) must be zero.
-        let crc_at = header_layout(self.fields.len(), 0, table.len()).1;
+        self.columns.iter().try_for_each(ColumnData::check)?;
+        let crc_at = header_layout(self.fields.len(), self.columns.len(), table.len()).1;
         let mut covered: Vec<(usize, usize)> = table.iter().map(|&(o, l, _)| (o as usize, (o + l) as usize)).collect();
         covered.push((0, crc_at + 4));
         covered.sort_unstable();
@@ -2123,6 +2150,7 @@ pub(crate) struct Assembler {
     meta: SegMeta,
     enc: Encoder,
     inputs: Vec<FieldInput>,
+    columns: Vec<ColumnData>,
     ids: Vec<u64>,
     post: Words,
     pos: Vec<Option<Words>>, // per field, if it stores them
@@ -2164,7 +2192,7 @@ impl Drop for TempDir {
 }
 
 impl Assembler {
-    pub(crate) fn new(order: Order, meta: SegMeta, inputs: Vec<FieldInput>, ids: Vec<u64>) -> Self {
+    pub(crate) fn new(order: Order, meta: SegMeta, inputs: Vec<FieldInput>, columns: Vec<ColumnData>, ids: Vec<u64>) -> Self {
         let fields: Vec<FieldEnc> = inputs
             .iter()
             .map(|f| {
@@ -2178,7 +2206,7 @@ impl Assembler {
             .collect();
         let pos = inputs.iter().map(|f| f.cfg.positions.then(|| Words::Mem(Vec::new()))).collect();
         let enc = Encoder { fields: fields.into() };
-        Assembler { order, meta, enc, inputs, ids, post: Words::Mem(Vec::new()), pos, scratch: Encoded::default(), lex: LexWriter::default(), file: None }
+        Assembler { order, meta, enc, inputs, columns, ids, post: Words::Mem(Vec::new()), pos, scratch: Encoded::default(), lex: LexWriter::default(), file: None }
     }
 
     /// Assembles the segment as a file at `path` (written atomically, as `Index::save` does, by
@@ -2196,8 +2224,8 @@ impl Assembler {
             Ok::<_, io::Error>(Words::File { w, path: path.to_path_buf(), words: 0, crc: crc32fast::Hasher::new() })
         };
         // the header's size follows from the sections, which are known now
-        let first = file(&tmp, (header_layout(self.inputs.len(), 0, self.section_count()).1 + 4).next_multiple_of(8))?;
-        if self.pos[0].is_some() {
+        let first = file(&tmp, (header_layout(self.inputs.len(), self.columns.len(), self.section_count()).1 + 4).next_multiple_of(8))?;
+        if self.pos.first().is_some_and(Option::is_some) {
             self.pos[0] = Some(first);
             self.post = file(&spill.0.join("post"), 0)?;
         } else {
@@ -2209,7 +2237,7 @@ impl Assembler {
 
     /// How many sections the segment will have (`Index::parts` lists them).
     fn section_count(&self) -> usize {
-        4 + self.inputs.iter().map(|f| 3 + f.cfg.positions as usize + f.nulls.is_some() as usize + 2 * !f.ext.is_empty() as usize).sum::<usize>()
+        4 + self.inputs.iter().map(|f| 3 + f.cfg.positions as usize + f.nulls.is_some() as usize + 2 * !f.ext.is_empty() as usize).sum::<usize>() + 4 * self.columns.len()
     }
 
     /// What encodes terms for this segment, on any thread, for `append`.
@@ -2300,6 +2328,7 @@ impl Assembler {
             post: words(self.post).into(),
             ids: Column::new(self.ids.iter().copied(), 4),
             fields,
+            columns: self.columns,
             n_terms: self.lex.n,
             order: self.order,
             meta: self.meta,
@@ -2336,7 +2365,7 @@ impl Assembler {
         let mut w = w.expect("one section is written in place");
         // the order `Index::parts` writes them in
         let mut parts: Vec<(u16, u16, Part)> = Vec::new();
-        if !matches!(pos[0], Closed::None) {
+        if pos.first().is_some_and(|p| !matches!(p, Closed::None)) {
             parts.push((S_POS, 0, pos[0].part()));
         }
         parts.extend([
@@ -2358,10 +2387,16 @@ impl Assembler {
                 parts.extend([(S_EXT_ROWS, i, Part::Bytes(as_bytes(rows))), (S_EXT, i, Part::Bytes(as_bytes(e)))]);
             }
         }
+        for (i, c) in self.columns.iter().enumerate() {
+            let [offs, vals, sum_offs, sums] = c.sections();
+            let i = i as u16;
+            parts.extend([(S_COL_OFFS, i, Part::Bytes(offs)), (S_COL_VALS, i, Part::Bytes(vals)), (S_COL_SUM_OFFS, i, Part::Bytes(sum_offs)), (S_COL_SUMS, i, Part::Bytes(sums))]);
+        }
         debug_assert_eq!(parts.len(), self.section_count());
         let secs: Vec<(u16, u16, u64, u32)> = parts.iter().map(|(k, i, p)| (*k, *i, p.len_crc().0, p.len_crc().1)).collect();
         let heads: Vec<FieldHead> = arrays.iter().zip(&self.inputs).map(|((dl, _, _, _, st), f)| FieldHead { cfg: &f.cfg, dl_code: dl.code(), rows: st.n as u64, total_len: st.total_len, avgdl: st.avgdl }).collect();
-        let h = header(self.order, ids.code(), self.ids.len() as u64, self.lex.n as u64, &self.meta, &heads, &secs);
+        let cols: Vec<(&ColumnSpec, bool)> = self.columns.iter().map(|c| (&c.spec, c.impure)).collect();
+        let h = header(self.order, ids.code(), self.ids.len() as u64, self.lex.n as u64, &self.meta, &heads, &cols, &secs);
         write_parts(&mut w, parts.into_iter().map(|(_, _, p)| p).collect())?;
         let mut f = w.into_inner().map_err(|e| e.into_error())?;
         f.seek(SeekFrom::Start(0))?;
@@ -2410,6 +2445,8 @@ pub struct Builder {
     terms: std::collections::HashMap<Vec<u8>, u32>, // by lexicon key (the field first if several)
     postings: Vec<BuildTerm>,
     ids: Vec<u64>,
+    columns: Vec<(ColumnSpec, bool, Vec<Value<'static>>)>, // each column's spec, impurity and values
+    pending: Vec<Value<'static>>, // the values of the row being added
 }
 
 /// One text field while building: its configuration, analyzer and per-row figures.
@@ -2433,11 +2470,8 @@ impl Builder {
     pub fn new(o: BuildOptions) -> io::Result<Builder> {
         let order = parse_tuning(&o.tuning)?;
         let Some(schema) = o.schema else { return Ok(Builder::raw(o.params, o.analyzer)?.order(order).positions(o.positions)) };
-        if !schema.columns.is_empty() {
-            return Err(crate::unbuilt("covered columns", 9));
-        }
-        if schema.fields.is_empty() || schema.fields.len() > MAX_FIELDS {
-            return Err(bad_input(format!("a segment holds 1 to {MAX_FIELDS} text fields, not {}", schema.fields.len())));
+        if schema.fields.len() > MAX_FIELDS || schema.columns.len() > MAX_COLUMNS || schema.fields.len() + schema.columns.len() == 0 {
+            return Err(bad_input(format!("a segment holds up to {MAX_FIELDS} text fields and {MAX_COLUMNS} columns, at least one in all; not {} and {}", schema.fields.len(), schema.columns.len())));
         }
         if schema.order_field.is_some_and(|f| f as usize >= schema.fields.len()) {
             return Err(bad_input(format!("order field {:?} is not one of the {} fields", schema.order_field, schema.fields.len())));
@@ -2447,7 +2481,10 @@ impl Builder {
         }
         let fields = schema.fields.iter().map(|f| FieldBuild::new(FieldCfg::of(f), f.analyzer.clone())).collect();
         let meta = SegMeta { schema: schema.id, order_field: schema.order_field };
-        Ok(Builder { meta, order, fields, ..Builder::empty() })
+        let columns = schema.columns.iter().map(|c| (c.clone(), false, Vec::new())).collect();
+        // with no text field, rows stay in the order added
+        let order = if schema.fields.is_empty() { Order::Added } else { order };
+        Ok(Builder { meta, order, fields, columns, ..Builder::empty() })
     }
 
     fn empty() -> Builder {
@@ -2463,6 +2500,8 @@ impl Builder {
             terms: Default::default(),
             postings: Vec::new(),
             ids: Vec::new(),
+            columns: Vec::new(),
+            pending: Vec::new(),
         }
     }
 
@@ -2544,12 +2583,16 @@ impl Builder {
     /// (`None` is NULL; missing trailing ones are NULL), `values` each covered column's. Fails,
     /// changing nothing, on more texts than fields or past a segment's limits.
     pub fn add_row(&mut self, id: u64, texts: &[Option<TextValue>], values: &[Value]) -> io::Result<()> {
-        if !values.is_empty() {
-            return Err(crate::unbuilt("covered columns", 9));
-        }
         if texts.len() > self.fields.len() {
             return Err(bad_input(format!("a row of {} texts for {} text fields", texts.len(), self.fields.len())));
         }
+        if values.len() > self.columns.len() {
+            return Err(bad_input(format!("a row of {} values for {} columns", values.len(), self.columns.len())));
+        }
+        for (i, (v, c)) in values.iter().zip(&self.columns).enumerate() {
+            crate::column::check_value(i, &c.0, v)?;
+        }
+        self.pending = values.iter().map(|v| v.clone().into_owned()).collect();
         let (buf, spans) = (&mut self.text, &mut self.spans);
         buf.clear();
         spans.clear();
@@ -2628,6 +2671,10 @@ impl Builder {
         }
         let row = self.ids.len() as u32;
         self.ids.push(id);
+        let mut values = std::mem::take(&mut self.pending).into_iter();
+        for c in &mut self.columns {
+            c.2.push(values.next().unwrap_or(Value::Null));
+        }
         for (f, field) in self.fields.iter_mut().enumerate() {
             let null = texts.get(f).is_none_or(Option::is_none);
             if null && field.nulls.is_empty() {
@@ -2674,8 +2721,10 @@ impl Builder {
 
     /// Records that typed column `col` saw a value not of its kind (a jsonb path that isn't
     /// type-pure), which the host passed as `Null`. The segment reports it (`SegmentInfo::impure`).
-    pub fn mark_impure(&mut self, _col: u16) {
-        // ponytail: no-op until foundation task 9 stores columns
+    pub fn mark_impure(&mut self, col: u16) {
+        if let Some(c) = self.columns.get_mut(col as usize) {
+            c.1 = true;
+        }
     }
 
     /// Rows added so far.
@@ -2685,18 +2734,23 @@ impl Builder {
 
     fn assemble(self) -> io::Result<Index> {
         self.interrupted()?;
-        let Builder { stop, mut meta, order, fields, terms, mut postings, ids, .. } = self;
+        let Builder { stop, mut meta, mut order, fields, terms, mut postings, ids, columns, .. } = self;
+        if fields.is_empty() {
+            (order, meta.order_field) = (Order::Added, None);
+        }
         // The field that orders rows: the schema's, else (a first build) the longest on average.
         let avg = |f: &FieldBuild| {
             let n = f.dl.len() - f.nulls.iter().map(|w| w.count_ones() as usize).sum::<usize>();
             f.dl.iter().map(|&d| d as f64).sum::<f64>() / n.max(1) as f64
         };
         let by = meta.order_field.map_or_else(|| (0..fields.len()).max_by(|&a, &b| avg(&fields[a]).total_cmp(&avg(&fields[b])).then(b.cmp(&a))).unwrap_or(0), |f| f as usize);
-        meta.order_field = Some(by as u16);
+        if !fields.is_empty() {
+            meta.order_field = Some(by as u16);
+        }
         // Final row of each added row: by length (ties in the order added), or as added.
         let mut by_new: Vec<u32> = (0..ids.len() as u32).collect();
         if order == Order::Length {
-            by_new.sort_by_key(|&r| fields[by].dl[r as usize]);
+            by_new.sort_by_key(|&r| fields.get(by).map_or(0, |f| f.dl[r as usize]));
         }
         let mut new_of = vec![0u32; ids.len()];
         by_new.iter().enumerate().for_each(|(new, &old)| new_of[old as usize] = new as u32);
@@ -2712,7 +2766,8 @@ impl Builder {
             .collect();
         let positions: Vec<bool> = fields.iter().map(|f| f.cfg.positions).collect();
         let multi = fields.len() > 1;
-        let mut asm = Assembler::new(order, meta, inputs, by_new.iter().map(|&r| ids[r as usize]).collect());
+        let columns = columns.into_iter().map(|(spec, impure, vals)| ColumnData::build(spec, impure, &by_new.iter().map(|&r| vals[r as usize].clone()).collect::<Vec<_>>())).collect();
+        let mut asm = Assembler::new(order, meta, inputs, columns, by_new.iter().map(|&r| ids[r as usize]).collect());
         let mut names: Vec<(Vec<u8>, u32)> = terms.into_iter().collect();
         names.sort_unstable();
         // One term's postings as (new row, tf, where its positions start in `at`), then in row order.
@@ -2882,6 +2937,7 @@ mod tests {
                 Order::Added,
                 SegMeta { schema: SchemaId::default(), order_field: Some(0) },
                 vec![FieldInput { cfg: FieldCfg { params: Params::default(), positions: true, gaps: PositionGaps::Collapse, analyzer: String::new(), search_analyzer: String::new() }, dl, nulls: None, ext: Vec::new() }],
+                Vec::new(),
                 (0..n_rows as u64).collect(),
             );
             for (i, (rows, tfs)) in cases.iter().enumerate() {

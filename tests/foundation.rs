@@ -50,7 +50,6 @@ mod stubs {
         let parts = vec![Part::new(segment(&oracle::corpus(100, 1, 10)), None)];
         let unsupported = |r: io::Result<()>| assert_eq!(r.unwrap_err().kind(), io::ErrorKind::Unsupported);
         let s = || Search::new(parts.clone(), bitbm25::Query::Term("t0".into())).unwrap();
-        unsupported(Search::new(parts.clone(), Pred::True).map(drop));
         unsupported(s().order(vec![SortKey::Column { col: 0, desc: false, nulls_first: false }]).map(drop));
         unsupported(s().aggregate(&[Agg::Count(None)], &[], &mut AllVisible).map(drop));
         unsupported(s().bounded(10, Arc::new(Never)).next().unwrap().map(drop));
@@ -196,7 +195,7 @@ fn build_rows(s: &Schema, rows: &[bitbm25::oracle::Row]) -> Part {
     for r in rows {
         let els: Vec<Vec<&str>> = r.texts.iter().take(s.fields.len()).map(|t| t.as_ref().map_or_else(Vec::new, |t| t.iter().map(String::as_str).collect())).collect();
         let texts: Vec<Option<bitbm25::TextValue>> = r.texts.iter().take(s.fields.len()).zip(&els).map(|(t, e)| t.as_ref().map(|_| bitbm25::TextValue::Many(e))).collect();
-        b.add_row(r.id, &texts, &[]).unwrap();
+        b.add_row(r.id, &texts, &r.values[..s.columns.len().min(r.values.len())]).unwrap();
     }
     let seg = b.finish().unwrap();
     let ex = seg.exclude(None, |id| rows.iter().any(|r| r.id == id && r.excluded)).unwrap();
@@ -315,5 +314,165 @@ mod fields {
             // SAFETY: the words hold at least .1 bytes
             unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast::<u8>(), self.1) }
         }
+    }
+}
+
+mod pred {
+    use super::*;
+    use bitbm25::{oracle::Row, ColumnKind, ColumnSpec, Filter, Query};
+    use std::collections::BTreeSet;
+
+    fn schema(fields: usize, kinds: &[(ColumnKind, bool)]) -> Schema {
+        let mut f = FieldSpec::new(Analyzer::whitespace());
+        f.positions = true;
+        Schema::new(SchemaId::default(), vec![f; fields], kinds.iter().map(|(k, m)| ColumnSpec::new(k.clone(), *m)).collect())
+    }
+
+    fn ids(s: &Search) -> BTreeSet<u64> {
+        let mut out = BTreeSet::new();
+        s.for_each(|id| {
+            assert!(out.insert(id), "id {id} twice");
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+        out
+    }
+
+    /// count and for_each against the oracle.
+    fn agree(parts: &[Part], s: &Schema, rows: &[Row], p: &Pred) -> bool {
+        let search = Search::new(parts.to_vec(), p.clone()).unwrap_or_else(|e| panic!("{p:?}: {e}"));
+        let want: BTreeSet<u64> = oracle::search(rows, s, p, &[]).into_iter().map(|h| h.0).collect();
+        assert_eq!(search.count(&mut AllVisible).unwrap(), want.len() as u64, "{p:?}");
+        assert_eq!(ids(&search), want, "{p:?}");
+        !want.is_empty()
+    }
+
+    #[test]
+    fn not_leaf_null_vs_empty() {
+        let s = schema(1, &[]);
+        let row = |id, t: Option<&str>| Row { id, texts: vec![t.map(|t| vec![t.to_string()])], values: vec![], excluded: false };
+        let rows = [row(1, None), row(2, Some("")), row(3, Some("x")), row(4, Some("y"))];
+        let parts = vec![build_rows(&s, &rows)];
+        let not_x = Pred::Not(Box::new(Pred::Leaf { field: 0, query: Query::Term("x".into()), weight: Weighting::Bm25 }));
+        agree(&parts, &s, &rows, &not_x);
+        let search = Search::new(parts, not_x).unwrap();
+        assert_eq!(ids(&search), [2, 4].into());
+    }
+
+    fn only_cmp_and_isnull(p: &Pred) -> bool {
+        match p {
+            Pred::Filter(Filter::Cmp { .. } | Filter::IsNull(_)) | Pred::Leaf { .. } | Pred::True => true,
+            Pred::Filter(_) => false,
+            Pred::And(ps) | Pred::Or(ps) | Pred::DisMax(ps) => ps.iter().all(only_cmp_and_isnull),
+            Pred::Not(p) => only_cmp_and_isnull(p),
+            _ => false,
+        }
+    }
+
+    fn scalar_kinds() -> Vec<(ColumnKind, bool)> {
+        [ColumnKind::Int, ColumnKind::Float, ColumnKind::Numeric { scale: 2 }, ColumnKind::Keyword, ColumnKind::Date, ColumnKind::Bool].into_iter().map(|k| (k, false)).collect()
+    }
+
+    #[test]
+    fn random_counts() {
+        let s = schema(2, &scalar_kinds());
+        let rows = oracle::random_rows(31, &s, 4_000);
+        let parts: Vec<Part> = rows.chunks(1_400).map(|c| build_rows(&s, c)).collect();
+        let vocab: Vec<String> = (0..30).map(|i| format!("t{i}")).collect();
+        let (mut tried, mut matched) = (0, 0);
+        for seed in 0..300 {
+            let p = oracle::random_pred(seed, &s, &vocab);
+            if !only_cmp_and_isnull(&p) {
+                continue;
+            }
+            tried += 1;
+            matched += agree(&parts, &s, &rows, &p) as usize;
+        }
+        assert!(tried > 100 && matched > 50, "{tried} tried, {matched} matched");
+    }
+
+    #[test]
+    fn true_and_filter_only() {
+        let s = schema(1, &scalar_kinds());
+        let rows = oracle::random_rows(32, &s, 2_000);
+        let parts: Vec<Part> = rows.chunks(700).map(|c| build_rows(&s, c)).collect();
+        agree(&parts, &s, &rows, &Pred::True);
+        assert_eq!(Search::new(parts.clone(), Pred::True).unwrap().count(&mut AllVisible).unwrap(), rows.iter().filter(|r| !r.excluded).count() as u64);
+        for p in [
+            Pred::Filter(Filter::IsNull(0)),
+            Pred::Filter(Filter::Cmp { col: 0, op: bitbm25::CmpOp::Gt, value: Value::Int(1) }),
+            Pred::Not(Box::new(Pred::Filter(Filter::Cmp { col: 1, op: bitbm25::CmpOp::Le, value: Value::Float(0.5) }))),
+            Pred::And(vec![Pred::Filter(Filter::Cmp { col: 3, op: bitbm25::CmpOp::Ne, value: Value::Keyword(b"red".as_slice().into()) }), Pred::Not(Box::new(Pred::Filter(Filter::IsNull(4))))]),
+        ] {
+            assert!(agree(&parts, &s, &rows, &p), "{p:?} matched nothing");
+        }
+    }
+
+    #[test]
+    fn residual_true_fast_path() {
+        let s = schema(1, &[]);
+        let rows = oracle::random_rows(33, &s, 1_000);
+        let parts = vec![build_rows(&s, &rows)];
+        let leaf = Pred::Leaf { field: 0, query: Query::Term("t1".into()), weight: Weighting::Bm25 };
+        for p in [Pred::And(vec![leaf.clone(), Pred::True]), Pred::Or(vec![leaf.clone()]), Pred::And(vec![Pred::True, Pred::Or(vec![leaf.clone()])])] {
+            let search = Search::new(parts.clone(), p.clone()).unwrap();
+            assert_eq!(search.plan_kind(), "leaf", "{p:?}");
+            let bare = Search::new(parts.clone(), leaf.clone()).unwrap();
+            assert_eq!(search.top_k(20).unwrap(), bare.top_k(20).unwrap());
+        }
+        assert_eq!(Search::new(parts.clone(), Pred::Or(vec![leaf.clone(), Pred::True])).unwrap().plan_kind(), "tree");
+    }
+}
+
+mod columns {
+    use super::*;
+    use bitbm25::{ColumnKind, ColumnSpec, Filter};
+
+    #[test]
+    fn impure_merges() {
+        let s = Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(ColumnKind::Int, false); 3]);
+        let build = |impure: bool| {
+            let mut o = BuildOptions::default();
+            o.schema = Some(s.clone());
+            let mut b = Builder::new(o).unwrap();
+            b.add_row(1, &[Some(bitbm25::TextValue::One("a"))], &[Value::Int(1), Value::Null, Value::Int(3)]).unwrap();
+            if impure {
+                b.mark_impure(2);
+            }
+            b.finish().unwrap()
+        };
+        let (dirty, clean) = (build(true), build(false));
+        assert_eq!(dirty.info().impure, [2]);
+        assert!(clean.info().impure.is_empty());
+        let mut bytes = Vec::new();
+        bitbm25::Merge::new(vec![Part::new(dirty, None), Part::new(clean, None)]).unwrap().write_to(&mut bytes).unwrap();
+        let words: Vec<u64> = bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        struct W(Vec<u64>);
+        impl AsRef<[u8]> for W {
+            fn as_ref(&self) -> &[u8] {
+                // SAFETY: plain words
+                unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.0.len() * 8) }
+            }
+        }
+        assert_eq!(Segment::from_bytes(Arc::new(W(words))).unwrap().info().impure, [2]);
+    }
+
+    #[test]
+    fn column_only_index() {
+        let s = Schema::new(SchemaId::default(), vec![], [ColumnKind::Int, ColumnKind::Keyword, ColumnKind::Float].into_iter().map(|k| ColumnSpec::new(k, false)).collect());
+        let rows = oracle::random_rows(34, &s, 1_500);
+        let parts: Vec<Part> = rows.chunks(500).map(|c| build_rows(&s, c)).collect();
+        assert_eq!(parts[0].segment.info().order_field, None);
+        let vocab: Vec<String> = vec![];
+        let mut matched = 0;
+        for seed in 0..60 {
+            let p = oracle::random_pred(seed, &s, &vocab);
+            let search = Search::new(parts.clone(), p.clone()).unwrap();
+            let want = oracle::search(&rows, &s, &p, &[]);
+            assert_eq!(search.count(&mut AllVisible).unwrap(), want.len() as u64, "{p:?}");
+            matched += !want.is_empty() as usize;
+        }
+        assert!(matched > 20);
+        let _ = Filter::IsNull(0);
     }
 }

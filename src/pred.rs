@@ -145,3 +145,141 @@ impl SortTuple {
 pub trait SharedThreshold: Send + Sync {
     fn get(&self) -> Option<SortTuple>;
 }
+
+// ---- The predicate's plan: what a search over a `Pred` tree reads and evaluates.
+
+/// `p` with the `True`s the host left for its own residual quals folded away, so that a query
+/// with heap quals plans as the bare query does: `True` children of `And` are dropped (an empty
+/// `And` is `True`), an `Or` or dis-max with a `True` child and no leaf is `True`, and a
+/// single-child `And` or `Or` is its child. A dis-max is never collapsed: its child scores apart.
+pub(crate) fn simplify(p: Pred) -> Pred {
+    fn has_leaf(p: &Pred) -> bool {
+        match p {
+            Pred::Leaf { .. } => true,
+            Pred::And(ps) | Pred::Or(ps) | Pred::DisMax(ps) => ps.iter().any(has_leaf),
+            Pred::Not(p) => has_leaf(p),
+            Pred::Filter(_) | Pred::True => false,
+        }
+    }
+    match p {
+        Pred::And(ps) => {
+            let mut ps: Vec<Pred> = ps.into_iter().map(simplify).filter(|p| *p != Pred::True).collect();
+            match ps.len() {
+                0 => Pred::True,
+                1 => ps.pop().expect("one"),
+                _ => Pred::And(ps),
+            }
+        }
+        Pred::Or(ps) => {
+            let mut ps: Vec<Pred> = ps.into_iter().map(simplify).collect();
+            if ps.contains(&Pred::True) && !ps.iter().any(has_leaf) {
+                return Pred::True;
+            }
+            match ps.len() {
+                1 => ps.pop().expect("one"),
+                _ => Pred::Or(ps),
+            }
+        }
+        Pred::DisMax(ps) => {
+            let ps: Vec<Pred> = ps.into_iter().map(simplify).collect();
+            if ps.contains(&Pred::True) && !ps.iter().any(has_leaf) {
+                return Pred::True;
+            }
+            Pred::DisMax(ps)
+        }
+        Pred::Not(p) => Pred::Not(Box::new(simplify(*p))),
+        p => p,
+    }
+}
+
+/// How many `Leaf` nodes `p` has (what `Cursor::leaves` numbers, depth-first).
+#[allow(dead_code)] // the leaf results (foundation task 11) number them
+pub(crate) fn count_leaves(p: &Pred) -> usize {
+    match p {
+        Pred::Leaf { .. } => 1,
+        Pred::And(ps) | Pred::Or(ps) | Pred::DisMax(ps) => ps.iter().map(count_leaves).sum(),
+        Pred::Not(p) => count_leaves(p),
+        Pred::Filter(_) | Pred::True => 0,
+    }
+}
+
+/// A `Pred` over the plan's leaves and filters.
+#[derive(Clone, Debug)]
+pub(crate) enum PNode {
+    Leaf(usize),
+    Filter(Filter),
+    And(Vec<PNode>),
+    Or(Vec<PNode>),
+    Not(Box<PNode>),
+    DisMax(Vec<PNode>),
+    True,
+}
+
+/// One leaf: its field, its query as a tree over the plan's terms, how it scores, and its
+/// distinct positive terms (those that score).
+#[derive(Clone, Debug)]
+pub(crate) struct LeafPlan {
+    pub(crate) field: u16,
+    pub(crate) node: crate::Node,
+    #[allow(dead_code)] // scoring (foundation task 11) reads them
+    pub(crate) weight: Weighting,
+    #[allow(dead_code)]
+    pub(crate) positive: Vec<usize>,
+}
+
+/// A `Pred` compiled for search: its terms, distinct by (field, term), its leaves and its tree.
+#[derive(Clone, Debug)]
+pub(crate) struct PredPlan {
+    pub(crate) terms: Vec<(u16, String)>,
+    pub(crate) leaves: Vec<LeafPlan>,
+    pub(crate) root: PNode,
+    /// Every TRUE row holds some plan term, so only blocks where one occurs are read.
+    pub(crate) needs_term: bool,
+}
+
+impl PredPlan {
+    /// The plan of `p`, whose leaves' patterns are expanded already.
+    pub(crate) fn new(p: &Pred) -> PredPlan {
+        let mut plan = PredPlan { terms: Vec::new(), leaves: Vec::new(), root: PNode::True, needs_term: false };
+        let mut slot: std::collections::HashMap<(u16, String), usize> = Default::default();
+        plan.root = plan.node(p, &mut slot);
+        plan.needs_term = plan.needs(&plan.root);
+        plan
+    }
+
+    fn node(&mut self, p: &Pred, slot: &mut std::collections::HashMap<(u16, String), usize>) -> PNode {
+        match p {
+            Pred::Leaf { field, query, weight } => {
+                let (mut local, mut lslot) = (Vec::new(), Default::default());
+                let node = crate::Node::new(query, &mut local, &mut lslot);
+                let global: Vec<usize> = local
+                    .iter()
+                    .map(|t| {
+                        *slot.entry((*field, t.to_string())).or_insert_with(|| {
+                            self.terms.push((*field, t.to_string()));
+                            self.terms.len() - 1
+                        })
+                    })
+                    .collect();
+                let positive = query.positive_terms().iter().map(|t| global[local.iter().position(|l| l == t).expect("a term of the query")]).collect();
+                self.leaves.push(LeafPlan { field: *field, node: node.remap(&|t| global[t]), weight: *weight, positive });
+                PNode::Leaf(self.leaves.len() - 1)
+            }
+            Pred::Filter(f) => PNode::Filter(f.clone()),
+            Pred::And(ps) => PNode::And(ps.iter().map(|p| self.node(p, slot)).collect()),
+            Pred::Or(ps) => PNode::Or(ps.iter().map(|p| self.node(p, slot)).collect()),
+            Pred::DisMax(ps) => PNode::DisMax(ps.iter().map(|p| self.node(p, slot)).collect()),
+            Pred::Not(p) => PNode::Not(Box::new(self.node(p, slot))),
+            Pred::True => PNode::True,
+        }
+    }
+
+    fn needs(&self, n: &PNode) -> bool {
+        match n {
+            PNode::Leaf(i) => self.leaves[*i].node.needs_term(),
+            PNode::And(ks) => ks.iter().any(|k| self.needs(k)),
+            PNode::Or(ks) | PNode::DisMax(ks) => ks.iter().all(|k| self.needs(k)),
+            PNode::Not(_) | PNode::Filter(_) | PNode::True => false,
+        }
+    }
+}

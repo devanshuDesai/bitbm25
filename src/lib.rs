@@ -32,6 +32,7 @@ mod agg;
 mod analyzer;
 mod bits;
 mod collection;
+mod column;
 mod exclusion;
 mod highlight;
 #[doc(hidden)]
@@ -295,6 +296,7 @@ pub struct Search {
     parts: Arc<[Part]>,
     q: Arc<Query>, // its patterns expanded against the parts' terms, once
     field: u16,    // the text field it searches
+    tree: Option<Arc<pred::PredPlan>>, // a `Pred` other than one BM25 leaf: the general path
     stop: Option<Interrupt>,
     ext: Option<Arc<CollectionStats>>, // statistics from outside (`with_stats`)
 }
@@ -313,19 +315,27 @@ impl Search {
             return Err(bad_input(format!("parts of two schemas ({id:?} and {other:?}) need the index's current one: Search::in_schema")));
         }
         let fields = parts.iter().map(|p| p.segment.index().fields.len()).max().unwrap_or(1);
-        Search::build(parts, pred.into(), fields)
+        let columns: Vec<ColumnSpec> = parts.iter().map(|p| p.segment.index()).max_by_key(|i| i.columns.len()).map_or_else(Vec::new, |i| i.columns.iter().map(|c| c.spec.clone()).collect());
+        Search::build(parts, pred.into(), fields, &columns)
     }
 
-    fn build(parts: Vec<Part>, pred: Pred, fields: usize) -> io::Result<Search> {
-        let (field, q) = match pred {
+    fn build(parts: Vec<Part>, pred: Pred, fields: usize, columns: &[ColumnSpec]) -> io::Result<Search> {
+        if let Some(p) = parts.iter().find(|p| p.exclusion.as_ref().is_some_and(|e| !e.belongs_to(p.segment.index()))) {
+            return Err(bad_input(format!("a part's exclusion belongs to another segment than its own ({} rows)", p.segment.index().rows())));
+        }
+        let (field, q) = match pred::simplify(pred) {
             Pred::Leaf { field, query, weight: Weighting::Bm25 } => (field, query),
-            _ => return Err(unbuilt("Pred trees", 9)),
+            tree => {
+                // the general path: every leaf's patterns expanded against its field, every
+                // filter checked against its column
+                let views = views(&parts);
+                let tree = planned(&views, tree, fields, columns)?;
+                let plan = pred::PredPlan::new(&tree);
+                return Ok(Search { parts: parts.into(), q: Arc::new(Query::Or(vec![])), field: 0, tree: Some(Arc::new(plan)), stop: None, ext: None });
+            }
         };
         if field as usize >= fields {
             return Err(bad_input(format!("field {field} of a schema of {fields} text fields")));
-        }
-        if let Some(p) = parts.iter().find(|p| p.exclusion.as_ref().is_some_and(|e| !e.belongs_to(p.segment.index()))) {
-            return Err(bad_input(format!("a part's exclusion belongs to another segment than its own ({} rows)", p.segment.index().rows())));
         }
         let q = {
             let views = views(&parts);
@@ -333,7 +343,7 @@ impl Search {
             validate(&views, field, &q)?;
             q
         };
-        Ok(Search { parts: parts.into(), q: Arc::new(q), field, stop: None, ext: None })
+        Ok(Search { parts: parts.into(), q: Arc::new(q), field, tree: None, stop: None, ext: None })
     }
 
     /// Calls `f` between bounded pieces of work in every call on this search and its cursor, which
@@ -347,6 +357,9 @@ impl Search {
     /// df of each term its query scores with, patterns expanded. Excluded rows count, as in every
     /// search.
     pub fn stats(&self) -> io::Result<CollectionStats> {
+        if self.tree.is_some() {
+            return Err(unbuilt("statistics of Pred trees", 11));
+        }
         let segs = views(&self.parts);
         let f = self.field;
         let fs = || segs.iter().filter_map(|(s, _)| s.fields.get(f as usize));
@@ -378,6 +391,9 @@ impl Search {
 
     /// The best `k` matches as (id, score): score descending, ties to the lower id.
     pub fn top_k(&self, k: usize) -> io::Result<Vec<(u64, f32)>> {
+        if self.tree.is_some() {
+            return Err(unbuilt("ranked Pred trees", 11));
+        }
         let latch = self.latch();
         latch.check()?;
         let hits = search(&views(&self.parts), self.field, &self.q, k, true, self.ext.as_deref(), &|| latch.stopped())?;
@@ -395,7 +411,7 @@ impl Search {
     /// the parts' own schema, which must be one.) Every check runs here, at construction.
     pub fn in_schema(schema: Arc<Schema>, parts: Vec<Part>, pred: impl Into<Pred>) -> io::Result<Search> {
         check_schema(&schema, parts.iter().map(|p| p.segment.index()))?;
-        Search::build(parts, pred.into(), schema.fields.len())
+        Search::build(parts, pred.into(), schema.fields.len(), &schema.columns)
     }
 
     /// This search in the order of `keys` (at most three), then id ascending, instead of score
@@ -432,7 +448,14 @@ impl Search {
         let stop = || latch.stopped();
         let views = views(&self.parts);
         if vis.sees_everything() {
-            let n = count_with(&views, self.field, &self.q, &stop)?;
+            let n = match &self.tree {
+                None => count_with(&views, self.field, &self.q, &stop)?,
+                Some(plan) => {
+                    let mut n = 0;
+                    visit_tree(&views, plan, &mut Sink::Count(&mut n), &stop);
+                    n
+                }
+            };
             return latch.after().map(|_| n);
         }
         // First pass: each block with matches is asked about once, over the ids of its matching
@@ -444,10 +467,8 @@ impl Search {
             }
         };
         let (mut sure, mut ranges, mut answers, mut ids) = (0u64, Vec::new(), Vec::new(), Vec::new());
-        visit(
+        self.visit(
             &views,
-            self.field,
-            &self.q,
             &mut Sink::Blocks(&mut |idx, b, rows| {
                 ids.clear();
                 ids_of(idx, b, rows, &mut ids);
@@ -484,10 +505,8 @@ impl Search {
             rest.clear();
             Ok(())
         };
-        visit(
+        self.visit(
             &views,
-            self.field,
-            &self.q,
             &mut Sink::Blocks(&mut |idx, b, rows| {
                 let asked_yes = answers[at];
                 at += 1;
@@ -527,10 +546,8 @@ impl Search {
         latch.check()?;
         let done = std::cell::Cell::new(false);
         let stop = || done.get() || latch.stopped();
-        visit(
+        self.visit(
             &views(&self.parts),
-            self.field,
-            &self.q,
             &mut Sink::Each(&mut |id| {
                 if !done.get() && f(id).is_break() {
                     done.set(true);
@@ -541,8 +558,28 @@ impl Search {
         latch.after()
     }
 
+    /// Runs `sink` over every live segment's matches.
+    fn visit(&self, views: &[SegView], sink: &mut Sink, stop: &dyn Fn() -> bool) -> io::Result<()> {
+        match &self.tree {
+            None => visit(views, self.field, &self.q, sink, stop),
+            Some(plan) => {
+                visit_tree(views, plan, sink, stop);
+                Ok(())
+            }
+        }
+    }
+
+    /// Which path the search runs: `"leaf"` (one BM25 leaf, today's code) or `"tree"`.
+    #[doc(hidden)]
+    pub fn plan_kind(&self) -> &'static str {
+        if self.tree.is_some() { "tree" } else { "leaf" }
+    }
+
     #[cfg(any(feature = "oracle", feature = "python"))]
     pub(crate) fn exhaustive(&self, k: usize) -> io::Result<Vec<(u64, f32)>> {
+        if self.tree.is_some() {
+            return Err(unbuilt("ranked Pred trees", 11));
+        }
         search(&views(&self.parts), self.field, &self.q, k, false, self.ext.as_deref(), NEVER)
     }
 }
@@ -626,6 +663,65 @@ impl CollectionStats {
         }
         Ok(out)
     }
+}
+
+/// Runs a `Pred` tree's plan over every segment into an unscored sink.
+fn visit_tree(segs: &[SegView], plan: &pred::PredPlan, sink: &mut Sink, stop: &dyn Fn() -> bool) {
+    let none = Stats::new(1, 1, Params::default()); // nothing is scored
+    for &(idx, del) in segs {
+        if stop() {
+            break;
+        }
+        let terms: Vec<Option<QTerm>> = plan.terms.iter().map(|(f, t)| idx.lookup_in(*f, t.as_bytes()).map(|m| QTerm { p: idx.postings(&m), idf: 0.0 })).collect();
+        scan::run_tree(&Seg { idx, del, st: &none, terms: &terms, n_pos: 0, field: 0, stop }, plan, sink);
+    }
+}
+
+/// `p` with every leaf's patterns expanded against its field's terms, and every leaf and filter
+/// checked against the schema (`fields` text fields, `columns`).
+fn planned(segs: &[SegView], p: Pred, fields: usize, columns: &[ColumnSpec]) -> io::Result<Pred> {
+    let kids = |ps: Vec<Pred>| ps.into_iter().map(|p| planned(segs, p, fields, columns)).collect::<io::Result<Vec<Pred>>>();
+    Ok(match p {
+        Pred::Leaf { field, query, weight } => {
+            if field as usize >= fields {
+                return Err(bad_input(format!("field {field} of a schema of {fields} text fields")));
+            }
+            if let Weighting::Constant(c) = weight {
+                if !c.is_finite() {
+                    return Err(bad_input(format!("a constant score must be finite, not {c}")));
+                }
+            }
+            let query = expand_in(segs, field, &query)?.into_owned();
+            validate(segs, field, &query)?;
+            Pred::Leaf { field, query, weight }
+        }
+        Pred::Filter(f) => {
+            let col = scan::filter_col(&f) as usize;
+            let spec = columns.get(col).ok_or_else(|| bad_input(format!("column {col} of a schema of {} columns", columns.len())))?;
+            let fits = |v: &Value| column::constant_fits(spec, v);
+            let ok = match &f {
+                Filter::Cmp { value, .. } => fits(value),
+                Filter::In { values, .. } => values.iter().all(fits),
+                Filter::Prefix { .. } => spec.kind == ColumnKind::Keyword,
+                Filter::IsNull(_) => true,
+                Filter::RangeOp { op, value, .. } => match (&spec.kind, spec.multi) {
+                    (_, true) if *op != RangeOp::Overlaps => return Err(io::Error::new(io::ErrorKind::Unsupported, "@> and <@ on array columns are not supported yet (parity piece 7)")),
+                    (_, true) => matches!(value, Value::Multi(_) | Value::Null) && fits(value),
+                    (ColumnKind::Range(_), false) => fits(value),
+                    _ => false,
+                },
+            };
+            if !ok {
+                return Err(bad_input(format!("{f:?} doesn't fit column {col}, which is {:?}{}", spec.kind, if spec.multi { "[]" } else { "" })));
+            }
+            Pred::Filter(f)
+        }
+        Pred::And(ps) => Pred::And(kids(ps)?),
+        Pred::Or(ps) => Pred::Or(kids(ps)?),
+        Pred::DisMax(ps) => Pred::DisMax(kids(ps)?),
+        Pred::Not(p) => Pred::Not(Box::new(planned(segs, *p, fields, columns)?)),
+        Pred::True => Pred::True,
+    })
 }
 
 /// Every one of `parts` belongs to `schema`: the same base fingerprint, and no more discovered
@@ -893,12 +989,35 @@ enum Shape {
 }
 
 /// A query tree over a plan's term indices.
+#[derive(Clone, Debug)]
 enum Node {
     Term(usize),
-    Phrase(Vec<usize>), // in order; at least two, or none (matches nothing)
+    Pos(PosNode), // a check of where terms stand: `scan`'s `positional`
     And(Vec<Node>),
     Or(Vec<Node>),
     Not(Box<Node>),
+}
+
+/// A node that matches by its terms' positions. Wave 2's query language adds span relations.
+#[derive(Clone, Debug)]
+pub(crate) enum PosNode {
+    /// These terms one after another; at least two, or none (matches nothing).
+    Phrase(Vec<usize>),
+}
+
+impl PosNode {
+    /// The terms a matching row must hold, every one.
+    pub(crate) fn terms(&self) -> &[usize] {
+        match self {
+            PosNode::Phrase(ts) => ts,
+        }
+    }
+
+    fn remap(&self, to: &dyn Fn(usize) -> usize) -> PosNode {
+        match self {
+            PosNode::Phrase(ts) => PosNode::Phrase(ts.iter().map(|&t| to(t)).collect()),
+        }
+    }
 }
 
 impl Node {
@@ -913,11 +1032,33 @@ impl Node {
         match q {
             Query::Term(t) => Node::Term(index(t)),
             Query::Phrase(ts) if ts.len() == 1 => Node::Term(index(&ts[0])),
-            Query::Phrase(ts) => Node::Phrase(ts.iter().map(index).collect()),
+            Query::Phrase(ts) => Node::Pos(PosNode::Phrase(ts.iter().map(index).collect())),
             Query::And(qs) => Node::And(qs.iter().map(|q| Node::new(q, terms, slot)).collect()),
             Query::Or(qs) => Node::Or(qs.iter().map(|q| Node::new(q, terms, slot)).collect()),
             Query::Not(q) => Node::Not(Box::new(Node::new(q, terms, slot))),
             _ => unreachable!("`expand` replaced the patterns before planning"),
+        }
+    }
+
+    /// The same tree over other term indices.
+    fn remap(&self, to: &dyn Fn(usize) -> usize) -> Node {
+        match self {
+            Node::Term(t) => Node::Term(to(*t)),
+            Node::Pos(p) => Node::Pos(p.remap(to)),
+            Node::And(ks) => Node::And(ks.iter().map(|k| k.remap(to)).collect()),
+            Node::Or(ks) => Node::Or(ks.iter().map(|k| k.remap(to)).collect()),
+            Node::Not(k) => Node::Not(Box::new(k.remap(to))),
+        }
+    }
+
+    /// Whether every row this node matches holds one of its plan terms (so only blocks where a
+    /// term occurs need be read).
+    pub(crate) fn needs_term(&self) -> bool {
+        match self {
+            Node::Term(_) | Node::Pos(_) => true,
+            Node::And(ks) => ks.iter().any(Node::needs_term),
+            Node::Or(ks) => ks.iter().all(Node::needs_term),
+            Node::Not(_) => false,
         }
     }
 }
@@ -948,7 +1089,7 @@ impl<'q> Plan<'q> {
         fn positional(n: &Node) -> bool {
             match n {
                 Node::Term(_) => false,
-                Node::Phrase(_) => true,
+                Node::Pos(_) => true,
                 Node::And(kids) | Node::Or(kids) => kids.iter().any(positional),
                 Node::Not(kid) => positional(kid),
             }
@@ -1269,7 +1410,7 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path)
     let Some(&(first, _)) = segs.first() else {
         let cfg = seg::FieldCfg { params: Params::default(), positions: true, gaps: PositionGaps::Collapse, analyzer: String::new(), search_analyzer: String::new() };
         let input = seg::FieldInput { cfg, dl: Vec::new(), nulls: None, ext: Vec::new() };
-        let asm = seg::Assembler::new(Order::default(), seg::SegMeta { schema: SchemaId::default(), order_field: Some(0) }, vec![input], Vec::new());
+        let asm = seg::Assembler::new(Order::default(), seg::SegMeta { schema: SchemaId::default(), order_field: Some(0) }, vec![input], Vec::new(), Vec::new());
         return match file {
             Some((scratch, path)) => asm.to_file(scratch, path),
             None => Ok(asm),
@@ -1336,7 +1477,26 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path)
             seg::FieldInput { cfg, dl: rows.iter().map(|x| at(x).map_or(0, |fd| fd.dl(x.2 as usize))).collect(), nulls, ext }
         })
         .collect();
-    let mut asm = seg::Assembler::new(order, meta, inputs, ids);
+    // columns: the schema's, or the parts' own (which must agree); a part without one reads NULL
+    let nc = schema.map_or(first.columns.len(), |s| s.columns.len());
+    if schema.is_none() && segs.iter().any(|s| s.0.columns.len() != nc) {
+        return Err(bad_input("segments with different columns merge only under the index's current schema: Merge::in_schema"));
+    }
+    let mut columns = Vec::with_capacity(nc);
+    for c in 0..nc {
+        let spec = match (segs.iter().find_map(|s| s.0.columns.get(c)), schema) {
+            (Some(col), _) => col.spec.clone(),
+            (None, Some(s)) => s.columns[c].clone(),
+            (None, None) => unreachable!("the parts have the column"),
+        };
+        if segs.iter().any(|s| s.0.columns.get(c).is_some_and(|col| col.spec != spec)) {
+            return Err(bad_input(format!("segments whose column {c} differs in kind can't be merged")));
+        }
+        let impure = segs.iter().any(|s| s.0.columns.get(c).is_some_and(|col| col.impure));
+        let values: Vec<Value<'static>> = rows.iter().map(|&(_, s, r)| segs[s as usize].0.columns.get(c).map_or(Value::Null, |col| col.value(r as usize))).collect();
+        columns.push(column::ColumnData::build(spec, impure, &values));
+    }
+    let mut asm = seg::Assembler::new(order, meta, inputs, columns, ids);
     if let Some((scratch, path)) = file {
         asm = asm.to_file(scratch, path)?;
     }

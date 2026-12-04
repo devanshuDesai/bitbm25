@@ -22,7 +22,9 @@
 //! up in f64, so their rounding stays far inside those margins however many terms a query has.
 
 use crate::seg::{FieldData, Index, PosCursor, Postings, EDGES, SHIFT, UNKNOWN};
-use crate::{Node, Shape, Stats, TopK};
+use crate::pred::{PNode, PredPlan};
+use crate::value::{pg_cmp, pg_eq, range_op};
+use crate::{CmpOp, Filter, Node, PosNode, RangeOp, Shape, Stats, TopK, Value};
 
 const WINDOW: u32 = 4096; // blocks per window: 8 KB of accumulators
 const SEED: usize = 32; // blocks scored first, best bound first, while the heap is filling
@@ -245,8 +247,8 @@ type Listed = (u32, u64, usize, u32);
 
 struct Scan<'a, 's> {
     seg: &'a Seg<'a>,
-    fd: &'a FieldData, // the field the terms are of
-    blen: &'a [u8],    // its block length classes
+    fd: Option<&'a FieldData>, // the field the terms are of (none: a segment without it)
+    blen: &'a [u8],            // its block length classes
     shape: &'s Shape,
     norm: [f32; 256],                 // by length class: k1 (1 - b + b len / avgdl) at the class's lower edge
     unit: f32,                        // score per bound-byte unit (before idf), nudged up, scaled by how much the average length grew
@@ -269,13 +271,13 @@ impl<'a, 's> Scan<'a, 's> {
         let norm = std::array::from_fn(|c| st.c0 + st.c1 * EDGES[c] as f32);
         // Bound bytes were computed under the segment's own average length. A larger one now raises
         // every tf_part by at most the ratio, so the bytes are scaled by it.
-        let unit = (st.params.k1 + 1.0) / 255.0 * (st.avgdl / seg.idx.fields[seg.field as usize].stats.avgdl).max(1.0) * (1.0 + 1e-6);
+        let unit = (st.params.k1 + 1.0) / 255.0 * (st.avgdl / seg.idx.fields.get(seg.field as usize).map_or(st.avgdl, |f| f.stats.avgdl)).max(1.0) * (1.0 + 1e-6);
         // No term scores more than k1 + 1 times its idf, however far the scaling took its bytes.
         let cap = ((st.params.k1 + 1.0) * (1.0 + 1e-6) / unit).ceil().min(255.0) as u8;
         let n = seg.terms.len();
         let lists = (0..n).map(|_| None).collect();
-        let fd = &seg.idx.fields[seg.field as usize];
-        Scan { seg, fd, blen: &fd.blen, shape, norm, unit: unit as f32, cap, cur: vec![None; n], masks: vec![0; n], later: Vec::with_capacity(n), lists, read: vec![0; n], tf: vec![0; n], positions: Adjacency { pos: vec![Default::default(); n], ..Default::default() }.into() }
+        let fd = seg.idx.fields.get(seg.field as usize);
+        Scan { seg, fd, blen: fd.map_or(&[][..], |f| &f.blen), shape, norm, unit: unit as f32, cap, cur: vec![None; n], masks: vec![0; n], later: Vec::with_capacity(n), lists, read: vec![0; n], tf: vec![0; n], positions: Adjacency { pos: vec![Default::default(); n], ..Default::default() }.into() }
     }
 
     /// What term `t` can score where its bound byte (or stretch byte) is `byte`.
@@ -320,10 +322,18 @@ impl<'a, 's> Scan<'a, 's> {
             }
         }
         let matched = match self.shape {
-            Shape::Tree(node) => node.eval(&self.masks, &|phrase, rows| self.adjacent(b, rows, phrase)),
+            Shape::Tree(node) => node.eval(&self.masks, &|p, rows| self.positional(b, rows, p)),
             _ => any,
         };
         matched & !self.excluded(b)
+    }
+
+    /// The rows among `rows` of block `b` (whose terms `cur` holds, every one of `p`'s among them)
+    /// where `p`'s terms stand as it asks. Wave 2's span relations are added here.
+    pub(crate) fn positional(&self, b: u32, rows: u64, p: &PosNode) -> u64 {
+        match p {
+            PosNode::Phrase(terms) => self.adjacent(b, rows, terms),
+        }
     }
 
     /// The rows among `rows` of block `b` (whose terms `cur` holds) where the terms of `phrase`
@@ -385,7 +395,7 @@ impl<'a, 's> Scan<'a, 's> {
     #[cfg_attr(not(feature = "prof"), inline)]
     fn score(&self, b: u32, r: u32) -> f32 {
         let (st, row) = (self.seg.st, (b << SHIFT | r) as usize);
-        let norm = st.c0 + st.c1 * self.fd.dl(row) as f32;
+        let norm = st.c0 + st.c1 * self.fd.map_or(0, |f| f.dl(row)) as f32;
         let mut score = 0f64;
         for (j, t) in self.scoring() {
             if let Some((m, first)) = self.cur[j] {
@@ -825,12 +835,13 @@ fn emit(idx: &Index, b: u32, mut rows: u64, sink: &mut Sink) {
 impl Node {
     /// Rows of one block matching this node, from each term's row mask in that block; `adjacent`
     /// narrows the rows holding all of a phrase's terms to those where they follow one another.
-    pub(crate) fn eval(&self, masks: &[u64], adjacent: &dyn Fn(&[usize], u64) -> u64) -> u64 {
+    pub(crate) fn eval(&self, masks: &[u64], positional: &dyn Fn(&PosNode, u64) -> u64) -> u64 {
+        let adjacent = positional;
         match self {
             Node::Term(i) => masks[*i],
-            Node::Phrase(terms) => match terms.iter().map(|&i| masks[i]).reduce(|a, b| a & b) {
-                Some(rows) if rows != 0 => adjacent(terms, rows),
-                _ => 0, // some term is missing, or the phrase has none
+            Node::Pos(p) => match p.terms().iter().map(|&i| masks[i]).reduce(|a, b| a & b) {
+                Some(rows) if rows != 0 => positional(p, rows),
+                _ => 0, // some term is missing, or the node has none
             },
             Node::And(kids) if kids.is_empty() => 0,
             Node::And(kids) => kids.iter().fold(u64::MAX, |m, k| match k {
@@ -840,5 +851,162 @@ impl Node {
             Node::Or(kids) => kids.iter().fold(0, |m, k| m | k.eval(masks, adjacent)),
             Node::Not(_) => 0, // only valid under And, handled there (Query::check)
         }
+    }
+}
+
+/// A block's rows under SQL's three truth values: `t` TRUE, `u` UNKNOWN, the rest FALSE.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Tri {
+    pub(crate) t: u64,
+    pub(crate) u: u64,
+}
+
+impl Tri {
+    fn and(self, o: Tri) -> Tri {
+        let t = self.t & o.t;
+        Tri { t, u: (self.t | self.u) & (o.t | o.u) & !t }
+    }
+
+    fn or(self, o: Tri) -> Tri {
+        let t = self.t | o.t;
+        Tri { t, u: (self.u | o.u) & !t }
+    }
+}
+
+/// Runs a `Pred` tree over one segment into an unscored `sink` (count, ids, blocks): every row it
+/// holds TRUE, excluded rows left out. `seg.terms` are the plan's terms as this segment has them.
+pub(crate) fn run_tree(seg: &Seg, plan: &PredPlan, sink: &mut Sink) {
+    let shape = Shape::Any;
+    let mut s = Scan::new(seg, &shape);
+    let (idx, blocks) = (seg.idx, seg.idx.blocks());
+    let mut any = [0u64; WINDOW as usize];
+    for b0 in (0..blocks).step_by(WINDOW as usize) {
+        if (seg.stop)() {
+            return;
+        }
+        let b1 = (b0 + WINDOW).min(blocks);
+        let any = &mut any[..(b1 - b0) as usize];
+        if plan.needs_term {
+            any.fill(0);
+            seg.terms.iter().flatten().for_each(|t| t.p.or_into(b0, any));
+        }
+        for b in b0..b1 {
+            if plan.needs_term && any[(b - b0) as usize] == 0 {
+                continue;
+            }
+            s.locate_terms(b);
+            let rows = s.tri(b, &plan.root, plan).t & !s.excluded(b);
+            if rows != 0 {
+                emit(idx, b, rows, sink);
+            }
+        }
+    }
+}
+
+impl Scan<'_, '_> {
+    /// The block's rows that exist (the last block may be short).
+    fn valid(&self, b: u32) -> u64 {
+        let rows = self.seg.idx.rows() - ((b as usize) << SHIFT);
+        if rows >= 64 { !0 } else { (1u64 << rows) - 1 }
+    }
+
+    /// Every plan term's rows in block `b`, into `cur` and `masks`.
+    fn locate_terms(&mut self, b: u32) {
+        for (j, t) in self.seg.terms.iter().enumerate() {
+            self.cur[j] = t.as_ref().and_then(|t| t.p.block(b));
+            self.masks[j] = self.cur[j].map_or(0, |c| c.0);
+        }
+    }
+
+    /// One three-valued evaluation of the whole tree over block `b`, whose terms `cur` holds.
+    fn tri(&self, b: u32, n: &PNode, plan: &PredPlan) -> Tri {
+        let valid = self.valid(b);
+        match n {
+            PNode::Leaf(i) => {
+                let leaf = &plan.leaves[*i];
+                // a field this segment lacks (built before it existed) is NULL in every row
+                let u = self.seg.idx.fields.get(leaf.field as usize).map_or(valid, |f| f.nulls_in(b) & valid);
+                Tri { t: leaf.node.eval(&self.masks, &|p, rows| self.positional(b, rows, p)) & valid & !u, u }
+            }
+            PNode::Filter(f) => self.filter_block(b, f),
+            PNode::True => Tri { t: valid, u: 0 },
+            PNode::And(ks) => ks.iter().fold(Tri { t: valid, u: 0 }, |a, k| a.and(self.tri(b, k, plan))),
+            PNode::Or(ks) | PNode::DisMax(ks) => ks.iter().fold(Tri::default(), |a, k| a.or(self.tri(b, k, plan))),
+            PNode::Not(k) => {
+                let x = self.tri(b, k, plan);
+                Tri { t: valid & !(x.t | x.u), u: x.u }
+            }
+        }
+    }
+
+    /// Filter `f` over block `b`'s rows, three-valued (piece 7 fills in its encodings' fast paths).
+    pub(crate) fn filter_block(&self, b: u32, f: &Filter) -> Tri {
+        let col = self.seg.idx.columns.get(filter_col(f) as usize);
+        let (mut out, mut rows) = (Tri::default(), self.valid(b));
+        while rows != 0 {
+            let r = rows.trailing_zeros();
+            rows &= rows - 1;
+            let v = col.map_or(Value::Null, |c| c.value((b << SHIFT | r) as usize));
+            match filter_row(f, &v) {
+                Some(true) => out.t |= 1 << r,
+                None => out.u |= 1 << r,
+                Some(false) => {}
+            }
+        }
+        out
+    }
+}
+
+/// The column a filter reads.
+pub(crate) fn filter_col(f: &Filter) -> u16 {
+    match f {
+        Filter::Cmp { col, .. } | Filter::In { col, .. } | Filter::Prefix { col, .. } | Filter::RangeOp { col, .. } | Filter::IsNull(col) => *col,
+    }
+}
+
+/// Filter `f` over one row's value, per the spec's frozen table: `None` is UNKNOWN.
+fn filter_row(f: &Filter, v: &Value) -> Option<bool> {
+    fn or3(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+        match (a, b) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        }
+    }
+    fn cmp(e: &Value, op: CmpOp, c: &Value) -> Option<bool> {
+        let o = pg_cmp(e, c)?; // a NULL constant is UNKNOWN
+        Some(match op {
+            CmpOp::Eq => o.is_eq(),
+            CmpOp::Ne => o.is_ne(),
+            CmpOp::Lt => o.is_lt(),
+            CmpOp::Le => o.is_le(),
+            CmpOp::Gt => o.is_gt(),
+            CmpOp::Ge => o.is_ge(),
+        })
+    }
+    // `test` of the value: an array's as `= ANY` (an empty one FALSE, a NULL element UNKNOWN)
+    let each = |test: &dyn Fn(&Value) -> Option<bool>| match v {
+        Value::Null => None,
+        Value::Multi(els) => els.iter().fold(Some(false), |a, e| or3(a, if *e == Value::Null { None } else { test(e) })),
+        v => test(v),
+    };
+    match f {
+        Filter::IsNull(_) => Some(*v == Value::Null),
+        Filter::Cmp { op, value, .. } => each(&|e| cmp(e, *op, value)),
+        Filter::In { values, .. } if values.is_empty() => Some(false),
+        Filter::In { values, .. } => each(&|e| values.iter().fold(Some(false), |a, c| or3(a, cmp(e, CmpOp::Eq, c)))),
+        Filter::Prefix { prefix, .. } => each(&|e| match e {
+            Value::Keyword(k) => Some(k.starts_with(prefix)),
+            _ => None,
+        }),
+        Filter::RangeOp { value: Value::Null, .. } => None, // the range operators are strict
+        Filter::RangeOp { op: RangeOp::Overlaps, value: Value::Multi(arg), .. } => match v {
+            Value::Multi(els) => Some(els.iter().any(|e| *e != Value::Null && arg.iter().any(|a| pg_eq(e, a)))),
+            _ => None,
+        },
+        Filter::RangeOp { op, value, .. } => match v {
+            Value::Range(r) => Some(range_op(*op, r, value)),
+            _ => None,
+        },
     }
 }
