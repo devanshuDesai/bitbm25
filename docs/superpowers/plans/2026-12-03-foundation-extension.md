@@ -102,7 +102,7 @@ Asks to 0a (Task 0), with what 0a's plan already answers:
   - pg_search's equivalent covering index.
   They join the pass rules from the next piece on, whose baseline is the foundation. The spec's "Each piece adds workloads ... reports ratios below 1.0" covers them.
 
-- **R5: `numrange` is refused at `CREATE INDEX`.** The spec lists `numrange` among the range kinds. 0a's contract has `Range(Box<ColumnKind>)` over `Numeric { scale }`, with one fixed scale per column, and the engine refuses a bound at any other scale. `numrange`'s subtype is unconstrained `numeric`, which takes no typmod, so no scale exists to store it exactly. Refusing it is the only exact choice under the frozen contract (id `numrange-unsupported`; hint: index two `numeric(p,s)` columns, `lower(r)` and `upper(r)`, as expressions). Task 0 asks 0a whether a per-value scale for numeric ranges belongs in a later contract revision, and this goes to the user as a departure from the spec.
+- **R5: `numrange` is refused in 0b, and moves to piece 7 (Covering).** The spec lists `numrange` among the range kinds. 0a's contract has `Range(Box<ColumnKind>)` over `Numeric { scale }`, one fixed scale per column, and `numrange`'s subtype is unconstrained `numeric`. The coordinator moved range-of-numeric support to piece 7, whose spec now covers it. 0b refuses it at `CREATE INDEX` with the stable id `numrange-unsupported`; the HINT says range-of-numeric support arrives with the Covering piece, and until then to index `lower(r)` and `upper(r)` as `numeric(p,s)` expressions.
 - **R6: integer cross-type comparisons push down.** The spec says "no cross-type ... casts". Btree's `integer_ops` family compares `int2`/`int4`/`int8` exactly, and every such value is exactly an `i64`, so `big > 5` (`int84gt`) involves no cast and loses nothing. Every other cross-type operator stays residual.
 - **R7: at most eight value chains, then one body chain.** The spec says "one chain per long value, ... values move to overflow chains, largest first, until it fits". A row with hundreds of long values would need hundreds of chains, each one a metapage claim, and its references alone can exceed a page. So after eight value chains, the whole body moves into one chain. It is still "values in overflow chains, owned by the entry", and the entry always fits one page.
 
@@ -163,7 +163,7 @@ Every untagged test in this milestone passes against 0a's stub bodies. Tests tag
 
 **Files:** none (a message).
 
-- [ ] **Step 1:** Send 0a (through the dispatcher) ask (b) of "Engine signatures consumed" and R5's question (a per-value scale for numeric ranges), each with its caller and fallback, and confirm that 0a's answers to (a), (c), (d) and (e) are as recorded there.
+- [ ] **Step 1:** Send 0a (through the dispatcher) ask (b) of "Engine signatures consumed" with its caller and fallback, and confirm that 0a's answers to (a), (c), (d) and (e) are as recorded there.
 - [ ] **Step 2:** Record the answers under "Engine signatures consumed", and use 0a's names from then on. Commit: `git commit -m "plan 0b: engine answers recorded"`.
 
 ### Task 1: Diagnostics: `Diag`, error ids, catalog pages
