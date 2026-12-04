@@ -68,6 +68,17 @@ enum Tok<'a> {
 }
 
 impl Query {
+    /// Whether the one-leaf paths can run this query: the fast path, with column filters fused
+    /// in, and same-field leaves folded into one (`pred::collapse`). Exhaustive on purpose: a new
+    /// variant (wave 2's unscored and span forms) decides here, and only here.
+    pub(crate) fn leaf_path(&self) -> bool {
+        match self {
+            Query::Term(_) | Query::Phrase(_) | Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::All => true,
+            Query::And(qs) | Query::Or(qs) => qs.iter().all(Query::leaf_path),
+            Query::Not(q) | Query::Boost(q, _) => q.leaf_path(),
+        }
+    }
+
     /// Reads query text: words, `"quoted phrases"`, `AND`, `OR`, `NOT` (or `-word`) and parentheses.
     /// Adjacent words are ORed; NOT binds tighter than AND, AND tighter than OR. A negation among ORed parts excludes
     /// from all of them: `a b -c` is `(a OR b) AND NOT c`. Each word goes through `analyzer`: one

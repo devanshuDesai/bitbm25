@@ -63,6 +63,9 @@ pub(crate) struct Seg<'a> {
     pub(crate) terms: &'a [Option<QTerm<'a>>],
     pub(crate) n_pos: usize,
     pub(crate) field: u16, // the text field the terms are of
+    /// Column filters ANDed with the query (a fused `Leaf AND filters`): the rows of block b they
+    /// hold TRUE. Rows outside are left out like excluded ones, after a block's bound passes.
+    pub(crate) keep: Option<&'a dyn Fn(u32, u64) -> u64>, // block, candidate rows: those the column filters pass
     /// Asked before each window of blocks: true ends the scan early (an interrupt, or a host that
     /// has seen enough). The caller tells the two apart.
     pub(crate) stop: &'a dyn Fn() -> bool,
@@ -292,11 +295,18 @@ impl<'a, 's> Scan<'a, 's> {
         self.seg.terms[..self.seg.n_pos].iter().enumerate().filter_map(|(j, t)| t.as_ref().map(|t| (j, t)))
     }
 
-    fn excluded(&self, b: u32) -> u64 {
-        self.seg.del.get(b as usize).copied().unwrap_or(0)
+    /// Of `rows` in block `b`, those neither deleted nor failing the column filters.
+    #[inline]
+    fn kept(&self, b: u32, rows: u64) -> u64 {
+        let rows = rows & !self.seg.del.get(b as usize).copied().unwrap_or(0);
+        match self.seg.keep {
+            Some(keep) if rows != 0 => keep(b, rows),
+            _ => rows,
+        }
     }
 
-    /// Looks every plan term up in block `b`; returns the rows matching the query there.
+    /// Looks every plan term up in block `b`; returns the rows matching the query there, less the
+    /// deleted ones (not yet the column filters).
     #[cfg_attr(feature = "prof", inline(never))]
     #[cfg_attr(not(feature = "prof"), inline)]
     fn locate(&mut self, b: u32) -> u64 {
@@ -326,7 +336,7 @@ impl<'a, 's> Scan<'a, 's> {
             Shape::Tree(node) => node.eval(&self.masks, &|p, rows| self.positional(b, rows, p)),
             _ => any,
         };
-        matched & !self.excluded(b)
+        matched & !self.seg.del.get(b as usize).copied().unwrap_or(0) // the column filters come after the bounds
     }
 
     /// The rows among `rows` of block `b` (whose terms `cur` holds, every one of `p`'s among them)
@@ -543,6 +553,7 @@ impl<'a, 's> Scan<'a, 's> {
             }
             rows &= lanes.reaching(200);
         }
+        let rows = self.kept(b, rows);
         #[cfg(feature = "prof")]
         work(4, rows.count_ones() as u64);
         self.push_rows(b, rows, top);
@@ -591,10 +602,11 @@ impl<'a, 's> Scan<'a, 's> {
                 return;
             }
         }
-        let mut rows = lanes.reaching(200) & !self.excluded(b);
+        let mut rows = lanes.reaching(200) & !self.seg.del.get(b as usize).copied().unwrap_or(0);
         if rows.count_ones() > 4 {
             rows = self.enough_tf(b, rows, top.threshold());
         }
+        let rows = self.kept(b, rows); // the column filters last: they read a value per row
         #[cfg(feature = "prof")]
         work(4, rows.count_ones() as u64);
         self.push_rows(b, rows, top);
@@ -650,7 +662,17 @@ impl<'a, 's> Scan<'a, 's> {
                 t.p.or_into(b0, any);
             }
             // A plain OR's count is a popcount of the window, less the rows left out.
-            if let (Sink::Count(n), Shape::Any) = (&mut *sink, self.shape) {
+            // with column filters: each block's rows, filtered, then counted
+            if let (Sink::Count(n), Shape::Any, Some(keep)) = (&mut *sink, self.shape, self.seg.keep) {
+                for (b, &rows) in (b0..).zip(any.iter()).filter(|(_, r)| **r != 0) {
+                    let rows = rows & !self.seg.del.get(b as usize).copied().unwrap_or(0);
+                    if rows != 0 {
+                        **n += keep(b, rows).count_ones() as u64;
+                    }
+                }
+                continue;
+            }
+            if let (Sink::Count(n), Shape::Any, None) = (&mut *sink, self.shape, self.seg.keep) {
                 let del = self.seg.del.get(b0 as usize..b1 as usize);
                 **n += match del {
                     Some(del) => any.iter().zip(del).map(|(a, d)| (a & !d).count_ones() as u64).sum::<u64>(),
@@ -664,8 +686,11 @@ impl<'a, 's> Scan<'a, 's> {
                     continue;
                 }
                 rows = match self.shape {
-                    Shape::Tree(_) => self.locate(b), // every match holds a scoring term, so it is in such a block
-                    _ => rows & !self.excluded(b),
+                    Shape::Tree(_) => {
+                        let m = self.locate(b);
+                        self.kept(b, m)
+                    } // every match holds a scoring term, so it is in such a block
+                    _ => self.kept(b, rows),
                 };
                 emit(idx, b, rows, sink);
             }
@@ -726,6 +751,9 @@ impl<'a, 's> Scan<'a, 's> {
             if let Some(del) = seg.del.get(b0 as usize..b0 as usize + n) {
                 rows.iter_mut().zip(del).for_each(|(r, d)| *r &= !d);
             }
+            if let Some(keep) = seg.keep {
+                (b0..).zip(rows.iter_mut()).filter(|(_, r)| **r != 0).for_each(|(b, r)| *r = keep(b, *r));
+            }
             if let (Sink::Count(count), true) = (&mut *sink, phrases.is_empty()) {
                 **count += rows.iter().map(|r| r.count_ones() as u64).sum::<u64>();
                 continue;
@@ -744,7 +772,7 @@ impl<'a, 's> Scan<'a, 's> {
     fn lead_block(&mut self, b: u32, m: u64, first: usize, need: &[usize], phrases: &[Vec<usize>], sink: &mut Sink) {
         let seg = self.seg;
         let term = |j: usize| seg.terms[j].as_ref().expect("a term of this segment");
-        let (driver, mut rows) = (need[0], m & !self.excluded(b));
+        let (driver, mut rows) = (need[0], self.kept(b, m));
         self.cur[driver] = Some((m, first));
         let mut others = 0f64;
         for &j in &need[1..] {
@@ -897,7 +925,7 @@ pub(crate) fn run_tree(seg: &Seg, plan: &PredPlan, sink: &mut Sink) {
                 continue;
             }
             s.locate_terms(b);
-            let rows = s.tri(b, &plan.root, plan).t & !s.excluded(b);
+            let rows = s.kept(b, s.tri(b, &plan.root, plan).t);
             if rows != 0 {
                 emit(idx, b, rows, sink);
             }
@@ -947,8 +975,71 @@ impl Scan<'_, '_> {
 
     /// Filter `f` over block `b`'s rows, three-valued (piece 7 fills in its encodings' fast paths).
     pub(crate) fn filter_block(&self, b: u32, f: &Filter) -> Tri {
-        let valid = self.valid(b);
-        let Some(col) = self.seg.idx.columns.get(filter_col(f) as usize) else {
+        filter_tri(self.seg.idx, b, f, !0)
+    }
+}
+
+/// The rows of block `b` that exist (the last block may be short).
+fn valid_rows(idx: &Index, b: u32) -> u64 {
+    let rows = idx.rows() - ((b as usize) << SHIFT);
+    if rows >= 64 { !0 } else { (1u64 << rows) - 1 }
+}
+
+/// The rows of block `b` every one of `filters` holds TRUE.
+pub(crate) fn filters_true(idx: &Index, b: u32, filters: &[Filter], rows: u64) -> u64 {
+    filters.iter().fold(rows, |m, f| if m == 0 { 0 } else { m & filter_tri(idx, b, f, m).t })
+}
+
+/// How column filters apply to segment `idx`, judged once from each column's whole range: `None`
+/// if no row passes them, `Some(None)` if every row does, else `Some(Some(keep))`, block by block.
+pub(crate) fn segment_keep<'a>(idx: &Index, filters: &[Filter], keep: &'a dyn Fn(u32, u64) -> u64) -> Option<Option<&'a dyn Fn(u32, u64) -> u64>> {
+    let mut all = true;
+    for f in filters {
+        let truth = match idx.columns.get(filter_col(f) as usize) {
+            None => filter_row(f, &Value::Null), // a column this segment lacks is NULL in every row
+            Some(col) => match (f, col.range()) {
+                (Filter::Cmp { op, value, .. }, Some((lo, hi))) if *value != Value::Null => match range_truth(*op, value, lo, hi) {
+                    Some((true, _)) => Some(false),
+                    Some((_, true)) => Some(true),
+                    _ => None,
+                },
+                _ => None,
+            },
+        };
+        match truth {
+            Some(true) => {}
+            None if idx.columns.get(filter_col(f) as usize).is_some() => all = false, // block by block
+            _ => return None, // FALSE everywhere, or UNKNOWN (NULL) in every row
+        }
+    }
+    Some((!all).then_some(keep))
+}
+
+/// Whether a comparison `op c` is FALSE in every value from `lo` to `hi`, and whether TRUE in
+/// every one; `None` if they do not compare.
+fn range_truth(op: CmpOp, c: &Value, lo: &Value, hi: &Value) -> Option<(bool, bool)> {
+    let (lo, hi) = (pg_cmp(lo, c)?, pg_cmp(hi, c)?); // min vs c, max vs c
+    Some(match op {
+        CmpOp::Eq => (lo.is_gt() || hi.is_lt(), lo.is_eq() && hi.is_eq()),
+        CmpOp::Ne => (lo.is_eq() && hi.is_eq(), lo.is_gt() || hi.is_lt()),
+        CmpOp::Lt => (lo.is_ge(), hi.is_lt()),
+        CmpOp::Le => (lo.is_gt(), hi.is_le()),
+        CmpOp::Gt => (hi.is_le(), lo.is_gt()),
+        CmpOp::Ge => (hi.is_lt(), lo.is_ge()),
+    })
+}
+
+/// Filter `f` over block `b`'s rows of `idx` among `mask`, three-valued: summaries first, then
+/// row by row.
+pub(crate) fn filter_tri(idx: &Index, b: u32, f: &Filter, mask: u64) -> Tri {
+    let t = filter_tri_all(idx, b, f, mask);
+    Tri { t: t.t & mask, u: t.u & mask }
+}
+
+fn filter_tri_all(idx: &Index, b: u32, f: &Filter, mask: u64) -> Tri {
+    {
+        let valid = valid_rows(idx, b);
+        let Some(col) = idx.columns.get(filter_col(f) as usize) else {
             // a column this segment lacks (built before it existed) is NULL in every row
             return match filter_row(f, &Value::Null) {
                 Some(true) => Tri { t: valid, u: 0 },
@@ -956,11 +1047,59 @@ impl Scan<'_, '_> {
                 None => Tri { t: 0, u: valid },
             };
         };
-        if let Some(t) = self.summarized(b, col, f, valid) {
-            return t;
+        // a few rows read faster one by one than through the block's summary
+        if mask.count_ones() > 8 {
+            if let Some(t) = summarized(b, col, f, valid) {
+                return t;
+            }
+        }
+        // a comparison of a fixed-width number column with a constant: read the numbers in place
+        if let (Filter::Cmp { op, value, .. }, false) = (f, col.spec.multi) {
+            let c = match value {
+                Value::Int(x) | Value::Time(x) => Some(crate::column::Number::Int(*x)),
+                Value::Date(x) => Some(crate::column::Number::Int(*x as i64)),
+                Value::Float(x) => Some(crate::column::Number::Float(*x)),
+                _ => None,
+            };
+            if let Some(c) = c {
+                let (mut out, mut rows) = (Tri::default(), valid & mask);
+                while rows != 0 {
+                    let r = rows.trailing_zeros();
+                    rows &= rows - 1;
+                    let o = match (col.number((b << SHIFT | r) as usize), &c) {
+                        (crate::column::Number::Null, _) => {
+                            out.u |= 1 << r;
+                            continue;
+                        }
+                        (crate::column::Number::Int(x), crate::column::Number::Int(y)) => x.cmp(y),
+                        (crate::column::Number::Float(x), crate::column::Number::Float(y)) => pg_cmp(&Value::Float(x), &Value::Float(*y)).unwrap_or(std::cmp::Ordering::Equal),
+                        _ => match filter_row(f, &col.value((b << SHIFT | r) as usize)) {
+                            Some(true) => {
+                                out.t |= 1 << r;
+                                continue;
+                            }
+                            None => {
+                                out.u |= 1 << r;
+                                continue;
+                            }
+                            Some(false) => continue,
+                        },
+                    };
+                    let pass = match op {
+                        CmpOp::Eq => o.is_eq(),
+                        CmpOp::Ne => o.is_ne(),
+                        CmpOp::Lt => o.is_lt(),
+                        CmpOp::Le => o.is_le(),
+                        CmpOp::Gt => o.is_gt(),
+                        CmpOp::Ge => o.is_ge(),
+                    };
+                    out.t |= (pass as u64) << r;
+                }
+                return out;
+            }
         }
         let col = Some(col);
-        let (mut out, mut rows) = (Tri::default(), valid);
+        let (mut out, mut rows) = (Tri::default(), valid & mask);
         while rows != 0 {
             let r = rows.trailing_zeros();
             rows &= rows - 1;
@@ -975,11 +1114,11 @@ impl Scan<'_, '_> {
     }
 }
 
-impl Scan<'_, '_> {
-    /// Filter `f`'s answer for all of block `b` from its summary, when the summary proves it: no
-    /// non-NULL value can pass (the NULL rows are then UNKNOWN, or TRUE for `IS NULL`), or every
-    /// row passes. None when only a look at the rows can tell.
-    fn summarized(&self, b: u32, col: &crate::column::ColumnData, f: &Filter, valid: u64) -> Option<Tri> {
+/// Filter `f`'s answer for all of block `b` from its summary, when the summary proves it: no
+/// non-NULL value can pass (the NULL rows are then UNKNOWN, or TRUE for `IS NULL`), or every row
+/// passes. None when only a look at the rows can tell.
+fn summarized(b: u32, col: &crate::column::ColumnData, f: &Filter, valid: u64) -> Option<Tri> {
+    {
         use crate::column::{HAS_EMPTY, HAS_NULL_ELEMENT};
         let s = col.summary(b);
         let rows = valid.count_ones();
@@ -1012,15 +1151,7 @@ impl Scan<'_, '_> {
             Filter::Cmp { op, value, .. } if *value != Value::Null && s.min != Value::Null => (*op, value),
             _ => return None,
         };
-        let (lo, hi) = (pg_cmp(&s.min, c)?, pg_cmp(&s.max, c)?); // min vs c, max vs c
-        let (none, all) = match op {
-            CmpOp::Eq => (lo.is_gt() || hi.is_lt(), lo.is_eq() && hi.is_eq()),
-            CmpOp::Ne => (lo.is_eq() && hi.is_eq(), lo.is_gt() || hi.is_lt()),
-            CmpOp::Lt => (lo.is_ge(), hi.is_lt()),
-            CmpOp::Le => (lo.is_gt(), hi.is_le()),
-            CmpOp::Gt => (hi.is_le(), lo.is_gt()),
-            CmpOp::Ge => (hi.is_lt(), lo.is_ge()),
-        };
+        let (none, all) = range_truth(op, c, &s.min, &s.max)?;
         let arrays = col.spec.multi;
         if none && (!arrays || s.flags & HAS_NULL_ELEMENT == 0) {
             // every non-NULL row FALSE (an empty array is FALSE too); NULL rows UNKNOWN
@@ -1123,21 +1254,126 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
     let (idx, blocks) = (seg.idx, seg.idx.blocks());
     let field_of: Vec<u16> = plan.terms.iter().map(|t| t.0).collect();
     let mut any = [0u64; WINDOW as usize];
+    // per leaf, each block's bound in the window, then the tree's: skips blocks before any lookup
+    let mut leaf_bounds = vec![vec![0f64; WINDOW as usize]; plan.leaves.len()];
+    let windowed = prune && matches!(ranker, Ranker::Score(_)) && plan.upper > 0.0;
+    // MaxScore: per term the most it adds to a row here, and the constants a row may get with no
+    // term; once the heap is full, rows holding only the terms whose sums can't reach the
+    // threshold are skipped, so only the other (essential) terms' blocks are read
+    let (mut most, mut floor) = (vec![0f64; seg.terms.len()], 0f64);
+    for leaf in plan.leaves.iter().filter(|_| windowed) {
+        match leaf.weight {
+            crate::Weighting::Constant(c) => floor += c.max(0.0) as f64,
+            _ => {
+                let Some(fs) = fields.get(leaf.field as usize).and_then(Option::as_ref) else { continue };
+                for &(j, w) in leaf.positive.iter().filter(|(_, w)| *w > 0.0) {
+                    if let Some(t) = seg.terms[j].as_ref() {
+                        most[j] += w * (t.idf * t.p.bound_over(0..blocks).min(fs.cap) as f32 * fs.unit) as f64 * (1.0 + 1e-6);
+                    }
+                }
+            }
+        }
+    }
+    // each term's rows in the window's blocks: read once, so a block's terms aren't looked up
+    let mut rows_of = vec![vec![0u64; WINDOW.min(blocks) as usize]; seg.terms.len()];
+    let mut by_most: Vec<usize> = (0..seg.terms.len()).filter(|&j| seg.terms[j].is_some()).collect();
+    by_most.sort_by(|&a, &b| most[a].total_cmp(&most[b]));
     for b0 in (0..blocks).step_by(WINDOW as usize) {
         if (seg.stop)() {
             return;
         }
         let b1 = (b0 + WINDOW).min(blocks);
-        let any = &mut any[..(b1 - b0) as usize];
-        if plan.needs_term {
+        let n = (b1 - b0) as usize;
+        let any = &mut any[..n];
+        // the whole window first, from the terms' stretch bytes: often nothing in it can qualify
+        if let (true, Ranker::Score(top)) = (windowed, &ranker) {
+            if top.heap.len() == top.k && top.threshold() > 0.0 {
+                let over = |l: usize| -> f64 {
+                    let leaf = &plan.leaves[l];
+                    match leaf.weight {
+                        crate::Weighting::Constant(c) => c.max(0.0) as f64,
+                        _ => {
+                            let Some(fs) = fields.get(leaf.field as usize).and_then(Option::as_ref) else { return 0.0 };
+                            let term = |j: usize, w: f64| seg.terms[j].as_ref().map_or(0.0, |t| w * (t.idf * t.p.bound_over(b0..b1).min(fs.cap) as f32 * fs.unit) as f64);
+                            leaf.positive.iter().filter(|(_, w)| *w > 0.0).map(|&(j, w)| term(j, w)).sum::<f64>() * (1.0 + 1e-6)
+                        }
+                    }
+                };
+                if compose(&plan.root, &over) * (1.0 + 1e-5) < top.threshold() as f64 {
+                    continue;
+                }
+            }
+        }
+        let theta = match &ranker {
+            Ranker::Score(top) if windowed && top.heap.len() == top.k && top.threshold() > 0.0 => Some(top.threshold() as f64),
+            _ => None,
+        };
+        let essential = match theta {
+            Some(theta) => {
+                let mut sum = floor;
+                let k = by_most.iter().take_while(|&&j| {
+                    sum += most[j];
+                    sum * (1.0 + 1e-5) < theta
+                });
+                &by_most[k.count()..]
+            }
+            None => &by_most[..],
+        };
+        for (t, w) in seg.terms.iter().zip(rows_of.iter_mut()) {
+            if let Some(t) = t {
+                w[..n].fill(0);
+                t.p.or_into(b0, &mut w[..n]);
+            }
+        }
+        let lazy = plan.needs_term || theta.is_some();
+        if lazy {
             any.fill(0);
-            seg.terms.iter().flatten().for_each(|t| t.p.or_into(b0, any));
+            for &j in essential {
+                any.iter_mut().zip(&rows_of[j]).for_each(|(a, r)| *a |= r);
+            }
+        }
+        if windowed {
+            for (leaf, lb) in plan.leaves.iter().zip(&mut leaf_bounds) {
+                let lb = &mut lb[..n];
+                lb.fill(0.0);
+                match leaf.weight {
+                    crate::Weighting::Constant(c) => lb.fill(c.max(0.0) as f64),
+                    _ => {
+                        let Some(fs) = fields.get(leaf.field as usize).and_then(Option::as_ref) else { continue };
+                        for &(j, w) in leaf.positive.iter().filter(|(_, w)| *w > 0.0) {
+                            let Some(t) = seg.terms[j].as_ref() else { continue };
+                            if t.p.bounds.is_some() {
+                                for (b, x) in (b0..b1).zip(lb.iter_mut()) {
+                                    let byte = t.p.bound(b).unwrap_or(0);
+                                    *x += w * (t.idf * byte.min(fs.cap) as f32 * fs.unit) as f64;
+                                }
+                            } else {
+                                t.p.for_each_bounded(b0..b1, |b, _, _, tf| {
+                                    let tf = tf as f32;
+                                    lb[(b - b0) as usize] += w * (t.idf * fs.st.k1p1 * tf / (tf + fs.norm[fs.fd.blen[b as usize] as usize])) as f64;
+                                });
+                            }
+                        }
+                        lb.iter_mut().for_each(|x| *x *= 1.0 + 1e-6);
+                    }
+                }
+            }
         }
         for b in b0..b1 {
-            if plan.needs_term && any[(b - b0) as usize] == 0 {
+            if lazy && any[(b - b0) as usize] == 0 {
                 continue;
             }
-            s.locate_terms(b);
+            if let (true, Ranker::Score(top)) = (windowed, &ranker) {
+                let i = (b - b0) as usize;
+                if top.heap.len() == top.k && top.threshold() > 0.0 && compose(&plan.root, &|l| leaf_bounds[l][i]) * (1.0 + 1e-5) < top.threshold() as f64 {
+                    continue;
+                }
+            }
+            for (j, w) in rows_of.iter().enumerate() {
+                let m = w[(b - b0) as usize];
+                s.cur[j] = (m != 0).then_some((m, UNKNOWN));
+                s.masks[j] = m;
+            }
             if prune {
                 let bound = || s.node_bound(b, &plan.root, plan, fields, &field_of);
                 let skip = match &ranker {
@@ -1151,7 +1387,31 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
                     continue;
                 }
             }
-            let mut rows = s.tri(b, &plan.root, plan).t & !s.excluded(b);
+            let mut rows = s.kept(b, s.tri(b, &plan.root, plan).t);
+            // each row's own bound, from the terms it holds (any leaf's, summed: at least the
+            // composed bound): rows that can't reach the threshold are not scored
+            if let (true, Ranker::Score(top)) = (prune, &ranker) {
+                if rows.count_ones() > 1 && top.heap.len() == top.k && top.threshold() > 0.0 {
+                    let per_unit = 200.0 * (1.0 + 2e-5) / top.threshold() as f64; // 200ths of it, rounded up
+                    let mut lanes = Lanes::new();
+                    let mut add = |m: u64, x: f64| lanes.add(m, (x * (1.0 + 1e-6) * per_unit).ceil().clamp(1.0, 255.0) as u8);
+                    for leaf in &plan.leaves {
+                        match leaf.weight {
+                            crate::Weighting::Constant(c) if c > 0.0 => add(!0, c as f64),
+                            crate::Weighting::Constant(_) => {}
+                            _ => {
+                                let Some(fs) = fields.get(leaf.field as usize).and_then(Option::as_ref) else { continue };
+                                for &(j, w) in leaf.positive.iter().filter(|(_, w)| *w > 0.0) {
+                                    if let Some((m, _)) = s.cur[j] {
+                                        add(m, w * s.term_bound(j, b, fs) as f64);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    rows &= lanes.reaching(200);
+                }
+            }
             while rows != 0 {
                 let r = rows.trailing_zeros();
                 rows &= rows - 1;
@@ -1189,6 +1449,17 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
                 }
             }
         }
+    }
+}
+
+/// The tree's bound in block `i` of a window from its leaves' (`node_bound`'s composition).
+fn compose(n: &PNode, leaf: &dyn Fn(usize) -> f64) -> f64 {
+    match n {
+        PNode::Leaf(l) => leaf(*l),
+        PNode::And(ks) | PNode::Or(ks) => ks.iter().map(|k| compose(k, leaf)).sum(),
+        PNode::Not(k) => compose(k, leaf),
+        PNode::DisMax(ks) => ks.iter().map(|k| compose(k, leaf)).fold(0.0, f64::max),
+        PNode::Filter(_) | PNode::True => 0.0,
     }
 }
 

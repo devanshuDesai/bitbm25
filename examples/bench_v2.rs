@@ -40,13 +40,18 @@ fn main() -> std::io::Result<()> {
     };
     let leaf = |field: u16, q: &[String]| Pred::Leaf { field, query: Query::Or(q.iter().cloned().map(Query::Term).collect()), weight: Weighting::Bm25 };
     let time = |name: &str, parts: &[Part], make: &dyn Fn(&[String]) -> Pred| -> std::io::Result<()> {
+        // ONLY=<substring> runs just the matching workloads; LOOP=<n> times each n passes (to profile)
+        if std::env::var("ONLY").is_ok_and(|o| !name.contains(&o)) {
+            return Ok(());
+        }
+        let passes: usize = std::env::var("LOOP").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
         let searches: Vec<Search> = queries.iter().filter_map(|q| Search::new(parts.to_vec(), make(q)).ok()).collect();
         for s in &searches {
             std::hint::black_box(s.top_k(10)?);
         }
         for mode in ["top10", "count"] {
             let mut ms: Vec<f64> = Vec::new();
-            for s in &searches {
+            for s in searches.iter().cycle().take(searches.len() * passes) {
                 let t0 = Instant::now();
                 if mode == "top10" {
                     std::hint::black_box(s.top_k(10)?);
@@ -67,7 +72,12 @@ fn main() -> std::io::Result<()> {
     time("two-field/both", &two, &|q| Pred::Or(vec![leaf(0, q), leaf(1, q)]))?;
     let sparse = build(true)?;
     time("sparse-field", &sparse, &|q| leaf(1, q))?;
-    let filter = || Pred::Filter(Filter::Cmp { col: 0, op: CmpOp::Lt, value: Value::Int(100) });
-    time("filtered/leaf-and-int", &two, &|q| Pred::And(vec![leaf(0, q), filter()]))?;
+    let filter = |v: i64| Pred::Filter(Filter::Cmp { col: 0, op: CmpOp::Lt, value: Value::Int(v) });
+    time("filtered/leaf-and-int<100", &two, &|q| Pred::And(vec![leaf(0, q), filter(100)]))?;
+    time("filtered/leaf-and-int<1000", &two, &|q| Pred::And(vec![leaf(0, q), filter(1000)]))?;
+    // the same words as one leaf, and as one leaf per word (OR) on one field
+    time("one-field/or-of-leaves", &two, &|q| Pred::Or(q.iter().map(|w| leaf(0, std::slice::from_ref(w))).collect()))?;
+    time("one-field/and-leaf", &two, &|q| Pred::Leaf { field: 0, query: Query::And(q.iter().cloned().map(Query::Term).collect()), weight: Weighting::Bm25 })?;
+    time("one-field/and-of-leaves", &two, &|q| Pred::And(q.iter().map(|w| leaf(0, std::slice::from_ref(w))).collect()))?;
     Ok(())
 }

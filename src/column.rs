@@ -24,6 +24,16 @@ pub(crate) struct ColumnData {
     vals: Arr<u8>,      // each row's value, encoded
     sum_offs: Arr<u64>, // per block and one more, into `sums`
     sums: Arr<u8>,      // per block: NULL rows (u8), flags (u8), least value, greatest value
+    range: std::sync::OnceLock<Option<(Value<'static>, Value<'static>)>>, // see `range`
+    stride: usize, // every row's value this many bytes (a fixed-width kind, no NULL), else 0
+}
+
+/// A row's value as `ColumnData::number` reads it.
+pub(crate) enum Number {
+    Null,
+    Int(i64), // int, date, timestamp
+    Float(f64),
+    Other,
 }
 
 /// A block's summary.
@@ -161,7 +171,7 @@ impl ColumnData {
             max.unwrap_or(&Value::Null).encode(&mut sums);
         }
         sum_offs.push(sums.len() as u64);
-        ColumnData { spec, impure, offs: offs.into(), vals: vals.into(), sum_offs: sum_offs.into(), sums: sums.into() }
+        ColumnData::new(spec, impure, offs.into(), vals.into(), sum_offs.into(), sums.into())
     }
 
     /// A column from its sections, checked to fit `rows`.
@@ -172,12 +182,46 @@ impl ColumnData {
         if !ok(&offs, rows, vals.len()) || !ok(&sum_offs, rows.div_ceil(64), sums.len()) {
             return Err(invalid("a column's sections don't fit its rows"));
         }
-        Ok(ColumnData { spec, impure, offs, vals, sum_offs, sums })
+        Ok(ColumnData::new(spec, impure, offs, vals, sum_offs, sums))
+    }
+
+    fn new(spec: ColumnSpec, impure: bool, offs: Arr<u64>, vals: Arr<u8>, sum_offs: Arr<u64>, sums: Arr<u8>) -> ColumnData {
+        // a value of these kinds is its tag and a fixed-width number, or a 1-byte NULL: if the
+        // values take `width` bytes a row, none is NULL
+        let width = match (&spec.kind, spec.multi) {
+            (ColumnKind::Int | ColumnKind::Float | ColumnKind::Timestamp | ColumnKind::TimestampTz, false) => 9,
+            (ColumnKind::Date, false) => 5,
+            _ => 0,
+        };
+        let rows = offs.len().saturating_sub(1);
+        let stride = if width != 0 && vals.len() == rows * width { width } else { 0 };
+        ColumnData { spec, impure, offs, vals, sum_offs, sums, range: Default::default(), stride }
     }
 
     /// The bytes of item `i` (a row's value, a block's summary); empty if the offsets are corrupt.
     fn slice<'s>(data: &'s [u8], offs: &[u64], i: usize) -> &'s [u8] {
         offs.get(i..i + 2).and_then(|o| data.get(o[0] as usize..o[1] as usize)).unwrap_or(&[])
+    }
+
+    /// The least and greatest values of the whole column, from its block summaries (once), when
+    /// no row is NULL and no array is empty or holds a NULL: else `None`.
+    pub(crate) fn range(&self) -> Option<&(Value<'static>, Value<'static>)> {
+        self.range
+            .get_or_init(|| {
+                let mut out: Option<(Value, Value)> = None;
+                for b in 0..self.sum_offs.len().saturating_sub(1) {
+                    let s = self.summary(b as u32);
+                    if s.nulls != 0 || s.flags & (HAS_EMPTY | HAS_NULL_ELEMENT) != 0 || s.min == Value::Null {
+                        return None;
+                    }
+                    out = Some(match out {
+                        None => (s.min, s.max),
+                        Some((lo, hi)) => (if pg_cmp(&s.min, &lo)?.is_lt() { s.min } else { lo }, if pg_cmp(&s.max, &hi)?.is_gt() { s.max } else { hi }),
+                    });
+                }
+                out
+            })
+            .as_ref()
     }
 
     pub(crate) fn rows(&self) -> usize {
@@ -188,6 +232,24 @@ impl ColumnData {
     pub(crate) fn value(&self, row: usize) -> Value<'static> {
         let mut b = ColumnData::slice(&self.vals, &self.offs, row);
         Value::decode(&mut b).unwrap_or(Value::Null) // checked by `verify`; a corrupt value reads NULL
+    }
+
+    /// Row `row`'s value when it is NULL or a fixed-width number (int, date, timestamp, float),
+    /// read straight from its bytes: what filters compare without decoding a `Value`.
+    #[inline]
+    pub(crate) fn number(&self, row: usize) -> Number {
+        let b = match self.stride {
+            0 => ColumnData::slice(&self.vals, &self.offs, row),
+            w => self.vals.get(row * w..row * w + w).unwrap_or(&[]),
+        };
+        let at = |n: usize| b.get(1..1 + n);
+        match b.first() {
+            Some(0) | None => Number::Null,
+            Some(1) | Some(10) => at(8).map_or(Number::Other, |x| Number::Int(i64::from_le_bytes(x.try_into().expect("8 bytes")))),
+            Some(9) => at(4).map_or(Number::Other, |x| Number::Int(i32::from_le_bytes(x.try_into().expect("4 bytes")) as i64)),
+            Some(2) => at(8).map_or(Number::Other, |x| Number::Float(f64::from_bits(u64::from_le_bytes(x.try_into().expect("8 bytes"))))),
+            _ => Number::Other,
+        }
     }
 
     pub(crate) fn is_null(&self, row: usize) -> bool {

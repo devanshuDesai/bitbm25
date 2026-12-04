@@ -1316,3 +1316,108 @@ mod errors {
         assert!(matches!(diagnostic(&e), Some(Diagnostic::Incompatible(i)) if i.found == 6));
     }
 }
+
+mod fused {
+    use super::*;
+    use bitbm25::{CmpOp, ColumnKind as K, ColumnSpec, Filter, Query};
+
+    fn setup() -> (Schema, Vec<bitbm25::oracle::Row>, Vec<Part>) {
+        let mut f = FieldSpec::new(Analyzer::whitespace());
+        f.positions = true;
+        let s = Schema::new(SchemaId::default(), vec![f; 2], [K::Int, K::Keyword].into_iter().map(|k| ColumnSpec::new(k, false)).collect());
+        let rows = oracle::random_rows(91, &s, 4_000);
+        let parts: Vec<Part> = rows.chunks(1_500).map(|c| build_rows(&s, c)).collect();
+        (s, rows, parts)
+    }
+
+    fn leaf(field: u16, q: Query) -> Pred {
+        Pred::Leaf { field, query: q, weight: Weighting::Bm25 }
+    }
+
+    fn t(w: &str) -> Query {
+        Query::Term(w.into())
+    }
+
+    /// The fused search agrees with the oracle: top-k, pruned = exhaustive, count, the cursor and
+    /// its leaf results.
+    fn agree(s: &Schema, rows: &[bitbm25::oracle::Row], parts: &[Part], p: &Pred, kind: &str, leaves: usize) {
+        let search = Search::new(parts.to_vec(), p.clone()).unwrap();
+        assert_eq!(search.plan_kind(), kind, "{p:?}");
+        let want = oracle::search(rows, s, p, &[]);
+        for k in [1, 10, 1_000] {
+            let got = search.top_k(k).unwrap();
+            assert_eq!(got, oracle::top_k_exhaustive(&search, k).unwrap(), "{p:?}");
+            oracle::check_ranking(&got, &want, k).unwrap_or_else(|e| panic!("{p:?}: {e}"));
+        }
+        assert_eq!(search.count(&mut AllVisible).unwrap(), want.len() as u64);
+        let mut cur = search.cursor();
+        let mut n = 0;
+        while let Some(h) = cur.next() {
+            h.unwrap();
+            assert_eq!(cur.leaves().len(), leaves);
+            n += 1;
+        }
+        assert_eq!(n, want.len());
+    }
+
+    #[test]
+    fn leaf_and_filters() {
+        let (s, rows, parts) = setup();
+        let f = |op, v: i64| Pred::Filter(Filter::Cmp { col: 0, op, value: Value::Int(v) });
+        for p in [
+            Pred::And(vec![leaf(0, Query::Or(vec![t("t1"), t("t2")])), f(CmpOp::Lt, 2)]),
+            Pred::And(vec![f(CmpOp::Ge, 0), leaf(1, t("t3")), Pred::Filter(Filter::IsNull(1))]),
+            Pred::And(vec![leaf(0, Query::And(vec![t("t1"), t("t4")])), f(CmpOp::Eq, 7), Pred::True]),
+        ] {
+            agree(&s, &rows, &parts, &p, "leaf", 1);
+        }
+    }
+
+    /// A column with no NULL row: filters its whole range settles (TRUE or FALSE in every row),
+    /// and ones it does not, over rows whose values are out of order.
+    #[test]
+    fn whole_column_filters() {
+        let (s, mut rows, _) = setup();
+        for r in rows.iter_mut() {
+            r.values[0] = Value::Int((r.id * 7919 % 1000) as i64);
+        }
+        let parts: Vec<Part> = rows.chunks(1_500).map(|c| build_rows(&s, c)).collect();
+        let f = |op, v: i64| Pred::Filter(Filter::Cmp { col: 0, op, value: Value::Int(v) });
+        for (op, v) in [(CmpOp::Lt, 1000), (CmpOp::Ge, 0), (CmpOp::Lt, 0), (CmpOp::Gt, 999), (CmpOp::Lt, 100), (CmpOp::Ne, 5)] {
+            agree(&s, &rows, &parts, &Pred::And(vec![leaf(0, Query::Or(vec![t("t1"), t("t2")])), f(op, v)]), "leaf", 1);
+            agree(&s, &rows, &parts, &Pred::And(vec![leaf(0, Query::And(vec![t("t1"), t("t2")])), f(op, v)]), "leaf", 1);
+        }
+    }
+
+    /// An OR of leaves that match where they hold a term, over two fields: counted and visited as
+    /// the union of their terms' rows.
+    #[test]
+    fn or_of_term_leaves() {
+        let (s, rows, parts) = setup();
+        let c = |field, q| Pred::Leaf { field, query: q, weight: Weighting::Constant(1.5) };
+        for (p, leaves) in [
+            (Pred::Or(vec![leaf(0, Query::Or(vec![t("t1"), t("t2")])), leaf(1, Query::Or(vec![t("t1"), t("t3")]))]), 2),
+            (Pred::Or(vec![leaf(0, t("t4")), Pred::Or(vec![c(1, t("t4")), leaf(1, Query::Boost(Box::new(t("t5")), 2.0))])]), 3),
+        ] {
+            agree(&s, &rows, &parts, &p, "tree", leaves);
+        }
+    }
+
+    #[test]
+    fn same_field_leaves() {
+        let (s, rows, parts) = setup();
+        for p in [
+            Pred::Or(vec![leaf(0, t("t1")), leaf(0, Query::Or(vec![t("t2"), t("t5")]))]),
+            Pred::And(vec![leaf(1, t("t1")), leaf(1, t("t2"))]),
+            Pred::And(vec![leaf(0, Query::Phrase(vec!["t1".into(), "t2".into()])), leaf(0, t("t9"))]),
+        ] {
+            agree(&s, &rows, &parts, &p, "leaf", 2);
+        }
+        // under OR, a phrase leaf can hold its terms without matching: not folded, still exact
+        let p = Pred::Or(vec![leaf(0, Query::Phrase(vec!["t1".into(), "t2".into()])), leaf(0, t("t9"))]);
+        agree(&s, &rows, &parts, &p, "tree", 2);
+        // a shared term, or two fields: not folded
+        assert_eq!(Search::new(parts.clone(), Pred::Or(vec![leaf(0, t("t1")), leaf(0, t("t1"))])).unwrap().plan_kind(), "tree");
+        assert_eq!(Search::new(parts.clone(), Pred::Or(vec![leaf(0, t("t1")), leaf(1, t("t2"))])).unwrap().plan_kind(), "tree");
+    }
+}

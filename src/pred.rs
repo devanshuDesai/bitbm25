@@ -283,3 +283,69 @@ impl PredPlan {
         }
     }
 }
+
+/// How `collapse` changed a tree: not at all, or several leaves on one field folded into one
+/// under AND (each original leaf TRUE wherever the fold is) or under OR (each can differ).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Collapsed {
+    No,
+    And(usize),
+    Or(usize),
+}
+
+/// An AND or OR of BM25 leaves on one field, with no patterns and no scoring term in two of
+/// them, as one leaf of the AND or OR of their queries: the same rows (a leaf is TRUE where its
+/// query matches and its field isn't NULL), the same scores (each term scores once either way).
+pub(crate) fn collapse(p: Pred) -> (Pred, Collapsed) {
+    fn plain(q: &Query) -> bool {
+        match q {
+            Query::Term(_) | Query::Phrase(_) => true,
+            Query::And(qs) | Query::Or(qs) => qs.iter().all(plain),
+            Query::Not(q) | Query::Boost(q, _) => plain(q),
+            _ => false, // patterns, which expand per segment; All
+        }
+    }
+    let (and, ps) = match &p {
+        Pred::And(ps) => (true, ps),
+        Pred::Or(ps) => (false, ps),
+        _ => return (p, Collapsed::No),
+    };
+    // Under OR a row can hold a leaf's terms without the leaf matching (a phrase, an AND), and
+    // only matching leaves score: folded, those terms would score. So OR folds only leaves that
+    // match exactly where they hold one of their terms.
+    fn any_term(q: &Query) -> bool {
+        match q {
+            Query::Term(_) => true,
+            Query::Or(qs) => qs.iter().all(any_term),
+            Query::Boost(q, _) => any_term(q),
+            _ => false,
+        }
+    }
+    let mut field = None;
+    let mut seen = std::collections::HashSet::new();
+    for c in ps {
+        let Pred::Leaf { field: f, query, weight: Weighting::Bm25 } = c else { return (p, Collapsed::No) };
+        if *field.get_or_insert(*f) != *f || !query.leaf_path() || !plain(query) || (!and && !any_term(query)) || !query.positive_terms().into_iter().all(|t| seen.insert(t.to_string())) {
+            return (p, Collapsed::No);
+        }
+    }
+    let n = ps.len();
+    let qs: Vec<Query> = ps.iter().map(|c| match c {
+        Pred::Leaf { query, .. } => query.clone(),
+        _ => unreachable!("checked above"),
+    }).collect();
+    // flat: a one-child AND or OR is its child, and nested ANDs (ORs) join the outer one, so the
+    // folded leaf plans as the single query it is (a flat OR or AND of terms takes the fast shapes)
+    fn flat(q: Query, and: bool, out: &mut Vec<Query>) {
+        match q {
+            Query::And(mut qs) | Query::Or(mut qs) if qs.len() == 1 => flat(qs.pop().expect("one"), and, out),
+            Query::And(qs) if and => qs.into_iter().for_each(|q| flat(q, and, out)),
+            Query::Or(qs) if !and => qs.into_iter().for_each(|q| flat(q, and, out)),
+            q => out.push(q),
+        }
+    }
+    let mut flattened = Vec::new();
+    qs.into_iter().for_each(|q| flat(q, and, &mut flattened));
+    let query = if and { Query::And(flattened) } else { Query::Or(flattened) };
+    (Pred::Leaf { field: field.expect("two leaves or more"), query, weight: Weighting::Bm25 }, if and { Collapsed::And(n) } else { Collapsed::Or(n) })
+}
