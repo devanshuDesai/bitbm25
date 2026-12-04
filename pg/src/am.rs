@@ -47,6 +47,39 @@ pub(crate) fn bitbm25_handler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<pg_sys
     am.into_pg_boxed()
 }
 
+/// Test-only: build any shape (`bitbm25.test_allow_any_shape`).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) static ALLOW_ANY_SHAPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Refuses, before any datum is read, an index shape the code can't read yet: today one key
+/// column of a text-like type (text, varchar, citext: binary-coercible to text). The opclasses
+/// accept more (keyword, typed, jsonb, arrays, several columns); each refusal is lifted by the
+/// task that reads that shape.
+pub(crate) fn check_shape(index: pg_sys::Relation) {
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    if ALLOW_ANY_SHAPE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: an open index's catalog row and tuple descriptor.
+    unsafe {
+        if (*(*index).rd_index).indnatts != 1 {
+            crate::diag::Diag::new("column-type-not-yet-supported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "bitbm25 indexes on more than one column are not supported yet")
+                .hint("Index one text column per bitbm25 index for now.")
+                .raise();
+        }
+        let desc = pgrx::PgTupleDesc::from_pg_unchecked((*index).rd_att);
+        let a = desc.get(0).expect("one key column");
+        let t = a.atttypid;
+        if t != pg_sys::TEXTOID && t != pg_sys::VARCHAROID && !pg_sys::IsBinaryCoercible(t, pg_sys::TEXTOID) {
+            let name = a.name();
+            let ty = std::ffi::CStr::from_ptr(pg_sys::format_type_be(t)).to_string_lossy();
+            crate::diag::Diag::new("column-type-not-yet-supported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("bitbm25 indexes don't cover column \"{name}\" of type {ty} yet"))
+                .hint("Index a text column, or an expression that returns text.")
+                .raise();
+        }
+    }
+}
+
 /// Whether `rel` has a bitbm25 index among the planner's indexes for it.
 pub(crate) unsafe fn has_bitbm25_index(rel: *mut pg_sys::RelOptInfo) -> bool {
     let Some(am) = am_oid() else { return false };
@@ -82,6 +115,7 @@ crate::diag::Diag::new("table-access-method", PgSqlErrorCode::ERRCODE_FEATURE_NO
                 .hint("Index a heap table (the default table access method).")
                 .raise();
         }
+        check_shape(index);
         let index = PgRelation::from_pg(index);
         crate::page::meta::init_meta(&index, &fresh_meta(&index));
         let (heap_tuples, rows) = crate::build::build(heap, &index, info);
@@ -119,6 +153,7 @@ unsafe extern "C-unwind" fn aminsert(
 ) -> bool {
     // SAFETY: Postgres's arguments for one row: the index, its one key column, the row's TID.
     unsafe {
+        check_shape(index);
         if *isnull {
             return false; // NULL rows are not indexed
         }
