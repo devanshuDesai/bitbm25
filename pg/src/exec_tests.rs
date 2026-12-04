@@ -165,8 +165,9 @@ mod tests {
         assert!(!mode.is_empty());
     }
 
-    /// Row-level security hides odd ids; their scores must not reach the query, even by TID.
-    #[pg_test(error = "bitbm25.score requires a bitbm25 index scan in the same query")]
+    /// Row-level security hides odd ids; their scores must not reach the query, even by TID (a
+    /// score call on a constant TID is bound to no scan).
+    #[pg_test(error = "bitbm25.score can't find the scan it belongs to")]
     fn score_of_a_row_the_policy_hides() {
         Spi::run("CREATE TABLE t (id int, body text)").unwrap();
         Spi::run("INSERT INTO t SELECT g, 'w x' FROM generate_series(1, 20) g").unwrap();
@@ -204,5 +205,331 @@ mod tests {
         // SAFETY: this backend's own flags, as the SIGINT handler sets them.
         unsafe { (pg_sys::QueryCancelPending, pg_sys::InterruptPending) = (1, 1) };
         crate::diag::engine_interrupt();
+    }
+
+    // ---- Task 11: the row scan over the tree ----
+
+    use bitbm25::{CmpOp, Filter, Pred, SortKey, Value, Weighting};
+    use std::collections::BTreeSet;
+
+    fn desc_of(index: &str) -> std::sync::Arc<crate::descriptor::Descriptor> {
+        let r = crate::testing::open_named(index);
+        crate::descriptor::read_descriptor(&r, &crate::page::meta::read_meta(&r))
+    }
+
+    /// The oracle over the rows `sql` returns (ctid, then the index's key columns in order),
+    /// converted as the index converts them: (ctid, score), in `order`, then id.
+    fn oracle_tree(index: &str, sql: &str, pred: &Pred, order: &[SortKey]) -> Vec<(String, f64)> {
+        let desc = desc_of(index);
+        let types = crate::row::key_types(&crate::testing::open_named(index));
+        let rows: Vec<bitbm25::oracle::Row> = Spi::connect(|c| {
+            c.select(sql, None, &[])
+                .unwrap()
+                .map(|r| {
+                    let tid: pg_sys::ItemPointerData = r.get(1).unwrap().unwrap();
+                    let (mut vals, mut nulls) = (Vec::new(), Vec::new());
+                    for i in 2..=r.columns() {
+                        let d = r.get_datum_by_ordinal(i).unwrap().value::<pg_sys::Datum>().unwrap();
+                        nulls.push(d.is_none());
+                        vals.push(d.unwrap_or(pg_sys::Datum::from(0)));
+                    }
+                    // SAFETY: one Datum and null flag per key column, of the index's key types.
+                    let row = unsafe { crate::row::OwnedRow::from_datums(&desc, vals.as_ptr(), nulls.as_ptr(), &types) };
+                    bitbm25::oracle::Row { id: crate::ids::pack(tid), texts: row.texts.into_iter().map(|t| t.map(|t| t.items)).collect(), values: row.values, excluded: false }
+                })
+                .collect()
+        });
+        bitbm25::oracle::search(&rows, &desc.engine_schema(), pred, order).into_iter().map(|(id, s)| (crate::testing::ctid_text(id), s)).collect()
+    }
+
+    /// `index ==> text` on engine field `field`, parsed with the field's search analyzer.
+    fn leaf(index: &str, field: u16, text: &str) -> Pred {
+        let f = desc_of(index).engine_schema().fields[field as usize].clone();
+        let a = f.search_analyzer.unwrap_or(f.analyzer);
+        Pred::Leaf { field, query: bitbm25::Query::parse_tin(&a, text).unwrap(), weight: Weighting::Bm25 }
+    }
+
+    fn cmp(col: u16, op: CmpOp, v: i64) -> Pred {
+        Pred::Filter(Filter::Cmp { col, op, value: Value::Int(v) })
+    }
+
+    /// (ctid text, score) of `sql`, which selects them as its first two columns.
+    fn got(sql: &str) -> Vec<(String, Option<f64>)> {
+        Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<String>(1).unwrap().unwrap(), r.get::<f64>(2).unwrap())).collect())
+    }
+
+    fn ctids(sql: &str) -> BTreeSet<String> {
+        Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect())
+    }
+
+    fn set(v: &[(String, f64)]) -> BTreeSet<String> {
+        v.iter().map(|x| x.0.clone()).collect()
+    }
+
+    /// Same rows; and with `scores`, each row's score within f32 rounding of the oracle's.
+    fn same(got: &[(String, Option<f64>)], want: &[(String, f64)], scores: bool) {
+        let g: BTreeSet<String> = got.iter().map(|x| x.0.clone()).collect();
+        assert_eq!(g, set(want), "rows");
+        if scores {
+            for (c, s) in got {
+                let w = want.iter().find(|x| &x.0 == c).unwrap().1;
+                let s = s.expect("a score");
+                assert!((s - w).abs() <= 1e-4 * w.abs().max(1.0), "{c}: {s} vs {w}");
+            }
+        }
+    }
+
+    /// d(id, title, body, price int4, note): 600 rows, NULL titles and prices among them; an
+    /// index over (title, body, price).
+    fn fill_d() {
+        Spi::run(
+            "CREATE TABLE d (id int, title text, body text, price int4, note text);
+             INSERT INTO d SELECT i, CASE WHEN i % 9 = 0 THEN NULL ELSE 't' || (i % 4) END,
+                 'w' || (i % 7) || ' w' || (i % 11) || CASE WHEN i % 5 = 0 THEN ' apple' ELSE '' END,
+                 CASE WHEN i % 13 = 0 THEN NULL ELSE i % 20 END, CASE WHEN i % 3 = 0 THEN 'x' ELSE 'y' END
+             FROM generate_series(1, 600) i;
+             CREATE INDEX d_idx ON d USING bitbm25 (title, body, price)",
+        )
+        .unwrap();
+    }
+
+    const D_ROWS: &str = "SELECT ctid, title, body, price FROM d";
+
+    #[pg_test]
+    fn leaf_alone_is_todays_search() {
+        fill(2000);
+        let plan: String = Spi::connect(|c| c.select("EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM t WHERE body ==> 't1 OR t2'", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"));
+        assert!(!plan.contains("leaf("), "{plan}");
+        let want: BTreeSet<String> = oracle("t1 OR t2").iter().map(|x| crate::testing::ctid_text(x.0)).collect();
+        assert_eq!(ctids("SELECT ctid::text FROM t WHERE body ==> 't1 OR t2'"), want);
+        let top: Vec<String> = oracle("t1 OR t2").iter().take(10).map(|x| crate::testing::ctid_text(x.0)).collect();
+        let got: Vec<String> = Spi::connect(|c| c.select("SELECT ctid::text FROM t WHERE body ==> 't1 OR t2' ORDER BY bitbm25.score(ctid) DESC LIMIT 10", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
+        assert_eq!(got, top);
+    }
+
+    #[pg_test]
+    fn three_valued_not() {
+        Spi::run("CREATE TABLE n (body text); INSERT INTO n VALUES (NULL), (''), ('x'); CREATE INDEX ON n USING bitbm25 (body)").unwrap();
+        let rows: Vec<String> = Spi::connect(|c| c.select("SELECT body FROM n WHERE NOT (body ==> 'x')", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
+        assert_eq!(rows, [""]);
+    }
+
+    #[pg_test]
+    fn not_empty_and_null_query() {
+        Spi::run("CREATE TABLE n (body text); INSERT INTO n VALUES (NULL), (''), ('x'), ('y z'); CREATE INDEX ON n USING bitbm25 (body)").unwrap();
+        let count = |sql: &str| Spi::get_one::<i64>(&format!("SELECT count(*) FROM ({sql} OFFSET 0) s")).unwrap().unwrap();
+        assert_eq!(count("SELECT 1 FROM n WHERE NOT (body ==> '')"), 3, "every non-NULL body");
+        assert_eq!(count("SELECT 1 FROM n WHERE body ==> NULL"), 0);
+        assert_eq!(count("SELECT 1 FROM n WHERE NOT (body ==> NULL)"), 0);
+        Spi::run("SET plan_cache_mode = force_generic_plan; PREPARE p(text) AS SELECT count(*) FROM (SELECT 1 FROM n WHERE body ==> $1 OFFSET 0) s; PREPARE q(text) AS SELECT count(*) FROM (SELECT 1 FROM n WHERE NOT (body ==> $1) OFFSET 0) s").unwrap();
+        assert_eq!(Spi::get_one::<i64>("EXECUTE p(NULL)").unwrap(), Some(0));
+        assert_eq!(Spi::get_one::<i64>("EXECUTE q(NULL)").unwrap(), Some(0));
+        assert_eq!(Spi::get_one::<i64>("EXECUTE q('')").unwrap(), Some(3));
+    }
+
+    #[pg_test]
+    fn or_with_filter_scores() {
+        fill_d();
+        let want = oracle_tree("d_idx", D_ROWS, &Pred::Or(vec![leaf("d_idx", 0, "t1"), cmp(0, CmpOp::Gt, 10)]), &[]);
+        let g = got("SELECT ctid::text, bitbm25.score(ctid)::float8 FROM d WHERE title ==> 't1' OR price > 10");
+        same(&g, &want, true);
+        let only_price: Vec<_> = g.iter().filter(|r| !set(&oracle_tree("d_idx", D_ROWS, &leaf("d_idx", 0, "t1"), &[])).contains(&r.0)).collect();
+        assert!(!only_price.is_empty() && only_price.iter().all(|r| r.1 == Some(0.0)), "a row matching only the filter scores 0");
+    }
+
+    #[pg_test]
+    fn mixed_residual_recheck() {
+        fill_d();
+        let want = set(&oracle_tree("d_idx", D_ROWS, &Pred::Or(vec![leaf("d_idx", 1, "apple"), cmp(0, CmpOp::Gt, 10)]), &[]));
+        let x = ctids("SELECT ctid::text FROM d WHERE note = 'x'");
+        let want: BTreeSet<String> = want.intersection(&x).cloned().collect();
+        assert_eq!(ctids("SELECT ctid::text FROM d WHERE (body ==> 'apple' OR price > 10) AND note = 'x'"), want);
+    }
+
+    #[pg_test]
+    fn residual_only_leaf() {
+        fill_d();
+        let title = oracle_tree("d_idx", D_ROWS, &leaf("d_idx", 0, "t2"), &[]);
+        let apple = set(&oracle_tree("d_idx", D_ROWS, &leaf("d_idx", 1, "apple"), &[]));
+        let want: Vec<(String, f64)> = title.into_iter().filter(|r| !apple.contains(&r.0)).collect();
+        let g = got("SELECT ctid::text, bitbm25.score(ctid)::float8 FROM d WHERE (body ==> 'apple') IS NOT TRUE AND title ==> 't2'");
+        same(&g, &want, true);
+    }
+
+    #[pg_test]
+    fn absent_path_leaf() {
+        Spi::run(
+            "CREATE TABLE j (id int, body text, meta jsonb);
+             INSERT INTO j SELECT i, CASE WHEN i % 4 = 0 THEN 'apple' ELSE 'pear' END, jsonb_build_object('a', 'v' || i) FROM generate_series(1, 40) i;
+             CREATE INDEX j_idx ON j USING bitbm25 (body, meta);
+             SET plan_cache_mode = force_generic_plan;
+             PREPARE p1 AS SELECT id FROM j WHERE meta->>'nope' ==> 'x' ORDER BY id;
+             PREPARE p2 AS SELECT id FROM j WHERE body ==> 'apple' OR meta->>'nope' ==> 'x' ORDER BY id;
+             PREPARE p3 AS SELECT id FROM j WHERE NOT (meta->>'nope' ==> 'x') ORDER BY id",
+        )
+        .unwrap();
+        let ids = |p: &str| Spi::connect(|c| c.select(&format!("EXECUTE {p}"), None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect::<Vec<i32>>());
+        let apples: Vec<i32> = (1..=40).filter(|i| i % 4 == 0).collect();
+        assert_eq!(ids("p1"), Vec::<i32>::new());
+        assert_eq!(ids("p2"), apples);
+        assert_eq!(ids("p3"), Vec::<i32>::new());
+        Spi::run("INSERT INTO j VALUES (41, 'pear', '{\"nope\": \"x\"}'), (42, 'pear', '{\"nope\": \"y\"}')").unwrap();
+        assert_eq!(ids("p1"), [41]);
+        assert_eq!(ids("p2"), apples.iter().copied().chain([41]).collect::<Vec<_>>());
+        assert_eq!(ids("p3"), [42]);
+    }
+
+    #[pg_test]
+    fn null_query_generic() {
+        Spi::run(
+            "CREATE TABLE g (body text, n int);
+             INSERT INTO g SELECT CASE WHEN i % 2 = 0 THEN 'apple' ELSE 'pear' END, i % 3 FROM generate_series(1, 30) i;
+             CREATE INDEX g_idx ON g USING bitbm25 (body, n);
+             SET plan_cache_mode = force_generic_plan;
+             PREPARE a(text) AS SELECT count(*) FROM (SELECT 1 FROM g WHERE NOT (body ==> $1) OR n = 1 OFFSET 0) s;
+             PREPARE b(text) AS SELECT count(*) FROM (SELECT 1 FROM g WHERE body ==> $1 OFFSET 0) s",
+        )
+        .unwrap();
+        assert_eq!(Spi::get_one::<i64>("EXECUTE a(NULL)").unwrap(), Some(10), "exactly the rows with n = 1");
+        assert_eq!(Spi::get_one::<i64>("EXECUTE b(NULL)").unwrap(), Some(0));
+        let plan: Vec<String> = Spi::connect(|c| c.select("EXPLAIN EXECUTE a(NULL)", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
+        assert!(plan.iter().any(|l| l.contains("Custom Scan (bitbm25)")) && !plan.iter().any(|l| l.contains("Mode: matcher")), "a row scan: {plan:?}");
+    }
+
+    #[pg_test]
+    fn leaf_values_from_engine_with_search_analyzer() {
+        Spi::run(
+            "CREATE TABLE s (id int, body text, price int4);
+             INSERT INTO s SELECT i, CASE WHEN i % 3 = 0 THEN 'run fast' WHEN i % 3 = 1 THEN 'running late' ELSE 'walk' END, i FROM generate_series(1, 60) i;
+             CREATE INDEX s_idx ON s USING bitbm25 (body bitbm25_text_ops (search_stemmer = 'en'), price)",
+        )
+        .unwrap();
+        let want = set(&oracle_tree("s_idx", "SELECT ctid, body, price FROM s", &Pred::Or(vec![leaf("s_idx", 0, "running"), cmp(0, CmpOp::Gt, 50)]), &[]));
+        assert_eq!(ctids("SELECT ctid::text FROM s WHERE body ==> 'running' OR price > 50"), want);
+    }
+
+    #[pg_test]
+    fn column_order_nulls_nan_ties() {
+        Spi::run(
+            "CREATE TABLE f (id int, body text, v float8);
+             INSERT INTO f (id, body, v) SELECT i, 'x', (ARRAY['NaN', 'Infinity', '-Infinity', '-0', '0', NULL, '1', '1', '2.5', NULL, '-3'])[i]::float8 FROM generate_series(1, 11) i;
+             CREATE INDEX f_idx ON f USING bitbm25 (body, v)",
+        )
+        .unwrap();
+        for order in ["v DESC NULLS LAST", "v NULLS FIRST"] {
+            let q = format!("SELECT id FROM f WHERE body ==> 'x' ORDER BY {order} LIMIT 7");
+            let plan: Vec<String> = Spi::connect(|c| c.select(&format!("EXPLAIN (COSTS OFF) {q}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
+            assert!(plan.iter().any(|l| l.contains("Sort Keys")) && !plan.iter().any(|l| l.trim_start().starts_with("->  Sort") || l.starts_with("Sort")), "{plan:?}");
+            let ids = |sql: &str| Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect::<Vec<i32>>());
+            let fenced = ids(&format!("SELECT id FROM (SELECT id, v, ctid FROM f WHERE body ==> 'x' OFFSET 0) s ORDER BY {order}, ctid LIMIT 7"));
+            assert_eq!(ids(&q), fenced, "{order}");
+        }
+    }
+
+    #[pg_test]
+    fn bounded_with_heap_qual() {
+        Spi::run(
+            "CREATE TABLE b (id int, body text, price int4, note text);
+             INSERT INTO b SELECT i, 'w' || (i % 7) || ' apple', i % 50, CASE WHEN i % 10 = 0 THEN 'keep' ELSE 'drop' END FROM generate_series(1, 2000) i;
+             CREATE INDEX b_idx ON b USING bitbm25 (body, price)",
+        )
+        .unwrap();
+        let ids = |sql: &str| Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect::<Vec<i32>>());
+        for order in ["bitbm25.score(ctid) DESC", "price DESC"] {
+            let bounded = ids(&format!("SELECT id FROM b WHERE body ==> 'apple w3' AND note = 'keep' ORDER BY {order}, ctid LIMIT 5"));
+            let all = ids(&format!("SELECT id FROM (SELECT id, ctid, price, bitbm25.score(ctid) AS sc FROM b WHERE body ==> 'apple w3' AND note = 'keep' OFFSET 0) s ORDER BY {}, ctid LIMIT 5", order.replace("bitbm25.score(ctid)", "sc")));
+            assert_eq!(bounded, all, "{order}");
+        }
+    }
+
+    #[pg_test(error = "invalid input syntax for type bigint: \"x\"")]
+    fn impure_json_filter_errors_like_heap() {
+        Spi::run(
+            "CREATE TABLE j (id int, body text, meta jsonb);
+             INSERT INTO j SELECT i, CASE WHEN i = 7 THEN 'y' ELSE 'z' END, jsonb_build_object('a', i) FROM generate_series(1, 20) i;
+             CREATE INDEX j_idx ON j USING bitbm25 (body, meta);
+             UPDATE j SET meta = '{\"a\": \"x\"}' WHERE id = 7",
+        )
+        .unwrap();
+        Spi::run("SELECT id FROM j WHERE (meta->>'a')::bigint > 1 AND body ==> 'y'").unwrap();
+    }
+
+    #[pg_test]
+    fn score_binding_self_join() {
+        fill(500);
+        let o = |q: &str| oracle(q).into_iter().collect::<std::collections::HashMap<u64, f64>>();
+        let (x, y) = (o("t1"), o("t2"));
+        let rows: Vec<(i32, f64, f64)> = Spi::connect(|c| {
+            c.select("SELECT a.id, bitbm25.score(a.ctid)::float8, bitbm25.score(b.ctid)::float8 FROM t a JOIN t b USING (id) WHERE a.body ==> 't1' AND b.body ==> 't2'", None, &[])
+                .unwrap()
+                .map(|r| (r.get(1).unwrap().unwrap(), r.get(2).unwrap().unwrap(), r.get(3).unwrap().unwrap()))
+                .collect()
+        });
+        assert!(!rows.is_empty());
+        for (id, sa, sb) in rows {
+            let tid = Spi::get_one::<pg_sys::ItemPointerData>(&format!("SELECT ctid FROM t WHERE id = {id}")).unwrap().unwrap();
+            let k = crate::ids::pack(tid);
+            assert!((sa - x[&k]).abs() < 1e-4 && (sb - y[&k]).abs() < 1e-4, "{id}: {sa} {sb} vs {} {}", x[&k], y[&k]);
+        }
+    }
+
+    #[pg_test(error = "bitbm25.score can't find the scan it belongs to")]
+    fn correlated_subquery_score_unbound() {
+        fill(50);
+        Spi::run("SELECT (SELECT bitbm25.score(t.ctid)) FROM t WHERE body ==> 't1'").unwrap();
+    }
+
+    #[pg_test]
+    fn param_and_generic_plan_tree() {
+        fill_d();
+        let queries = [
+            ("title ==> $1 OR price > $2", "'t1'", "10"),
+            ("(body ==> $1 OR price > $2) AND note = 'x'", "'apple'", "15"),
+            ("NOT (body ==> $1) AND price < $2", "'apple'", "5"),
+        ];
+        for (i, (w, a, b)) in queries.iter().enumerate() {
+            let constant = w.replace("$1", a).replace("$2", b);
+            let want = ctids(&format!("SELECT ctid::text FROM d WHERE {constant}"));
+            Spi::run(&format!("PREPARE c{i}(text, int) AS SELECT ctid::text FROM d WHERE {w}")).unwrap();
+            assert_eq!(ctids(&format!("EXECUTE c{i}({a}, {b})")), want, "params: {w}");
+            Spi::run("SET plan_cache_mode = force_generic_plan").unwrap();
+            assert_eq!(ctids(&format!("EXECUTE c{i}({a}, {b})")), want, "generic: {w}");
+            Spi::run("RESET plan_cache_mode").unwrap();
+        }
+    }
+
+    /// Task 6's numeric constants, against the heap: exact constants push down, others stay residual.
+    #[pg_test]
+    fn numeric_constants_against_heap() {
+        Spi::run(
+            "CREATE TABLE m (id int, body text, price numeric(10,2));
+             INSERT INTO m SELECT i, 'apple', i / 4.0 FROM generate_series(1, 40) i;
+             CREATE INDEX m_idx ON m USING bitbm25 (body, price)",
+        )
+        .unwrap();
+        for c in ["3.5", "3.505", "3", "3.50"] {
+            let idx = ctids(&format!("SELECT ctid::text FROM m WHERE body ==> 'apple' AND price > {c}"));
+            let heap = ctids(&format!("SELECT ctid::text FROM m WHERE price > {c}"));
+            assert_eq!(idx, heap, "price > {c}");
+        }
+    }
+
+    /// Task 5's [after Task 9]: a row of two 50 MB texts is stored, flushed and searchable.
+    #[pg_test]
+    fn two_huge_texts_flush() {
+        Spi::run(
+            "CREATE TABLE h (id int, title text, body text);
+             CREATE INDEX h_idx ON h USING bitbm25 (title, body);
+             INSERT INTO h SELECT 1, repeat('alpha ', 8738133) || 'needle', repeat('beta ', 10485760)",
+        )
+        .unwrap();
+        let rel = crate::testing::open_named("h_idx");
+        {
+            let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
+            crate::pending::flush_all(&rel, &guard);
+        }
+        assert_eq!(crate::testing::meta_of("h_idx").pending.rows, 0, "flushed");
+        assert_eq!(Spi::get_one::<i32>("SELECT id FROM h WHERE title ==> 'needle'").unwrap(), Some(1));
+        assert_eq!(Spi::get_one::<i32>("SELECT id FROM h WHERE body ==> 'beta'").unwrap(), Some(1));
     }
 }

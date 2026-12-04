@@ -119,3 +119,67 @@ id|body         | score
  3|apple three  |0.5156
 (2 rows)
 
+
+starting permutation: s2_begin s2_out_n_passes s1_or s2_commit s1_show_e2
+step s2_begin: BEGIN;
+step s2_out_n_passes: UPDATE e2 SET body = 'peach' WHERE id = 1;
+step s1_or: UPDATE e2 SET n = n + 100 WHERE body ==> 'apple' OR n > 5; <waiting ...>
+step s2_commit: COMMIT;
+step s1_or: <... completed>
+step s1_show_e2: SELECT id, n, body FROM e2 ORDER BY id;
+id|  n|body         
+--+---+-------------
+ 1|110|peach        
+ 2|100|apple two two
+ 3|100|apple three  
+ 4|  0|pear         
+(4 rows)
+
+
+starting permutation: s2_begin s2_out_n_fails s1_or s2_commit s1_show_e2
+step s2_begin: BEGIN;
+step s2_out_n_fails: UPDATE e2 SET body = 'peach', n = 0 WHERE id = 1;
+step s1_or: UPDATE e2 SET n = n + 100 WHERE body ==> 'apple' OR n > 5; <waiting ...>
+step s2_commit: COMMIT;
+step s1_or: <... completed>
+step s1_show_e2: SELECT id, n, body FROM e2 ORDER BY id;
+id|  n|body         
+--+---+-------------
+ 1|  0|peach        
+ 2|100|apple two two
+ 3|100|apple three  
+ 4|  0|pear         
+(4 rows)
+
+
+starting permutation: s2_begin s2_n_zero s1_generic s2_commit s1_show_e2
+step s2_begin: BEGIN;
+step s2_n_zero: UPDATE e2 SET n = 0 WHERE id = 1;
+step s1_generic: DEALLOCATE ALL; SET plan_cache_mode = force_generic_plan; PREPARE u(text) AS UPDATE e2 SET n = -1 WHERE NOT (body ==> $1) OR n > 5; EXECUTE u(NULL); <waiting ...>
+step s2_commit: COMMIT;
+step s1_generic: <... completed>
+step s1_show_e2: SELECT id, n, body FROM e2 ORDER BY id;
+id|n|body         
+--+-+-------------
+ 1|0|apple one    
+ 2|0|apple two two
+ 3|0|apple three  
+ 4|0|pear         
+(4 rows)
+
+
+starting permutation: s2_begin s2_out_n_passes s1_implied s2_commit s1_show_e2
+step s2_begin: BEGIN;
+step s2_out_n_passes: UPDATE e2 SET body = 'peach' WHERE id = 1;
+step s1_implied: UPDATE e2 SET n = n + 1 WHERE body ==> 'apple' AND n >= 0; <waiting ...>
+step s2_commit: COMMIT;
+step s1_implied: <... completed>
+step s1_show_e2: SELECT id, n, body FROM e2 ORDER BY id;
+id| n|body         
+--+--+-------------
+ 1|10|peach        
+ 2| 1|apple two two
+ 3| 1|apple three  
+ 4| 0|pear         
+(4 rows)
+

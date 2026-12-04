@@ -10,8 +10,11 @@ setup
 	CREATE TABLE x (id int, n int DEFAULT 0, body text);
 	INSERT INTO x (id, body) VALUES (1, 'Apple One'), (2, 'APPLE two'), (3, 'pear');
 	CREATE INDEX x_idx ON x USING bitbm25 (lower(body)) WITH (tokenizer = 'whitespace', case_folding = 'preserve');
+	CREATE TABLE e2 (id int, n int, body text);
+	INSERT INTO e2 VALUES (1, 10, 'apple one'), (2, 0, 'apple two two'), (3, 0, 'apple three'), (4, 0, 'pear');
+	CREATE INDEX e2_idx ON e2 USING bitbm25 (body, n) WITH (tokenizer = 'whitespace');
 }
-teardown	{ DROP TABLE e, x; }
+teardown	{ DROP TABLE e, x, e2; }
 
 session s1
 step s1_update	{ UPDATE e SET n = n + 1 WHERE body ==> 'apple'; }
@@ -21,6 +24,10 @@ step s1_returning	{ UPDATE e SET n = n + 1 WHERE body ==> 'apple' RETURNING id, 
 step s1_for_update	{ SELECT id, body, round(bitbm25.score(ctid)::numeric, 4) AS score FROM e WHERE body ==> 'apple' ORDER BY id FOR UPDATE; }
 step s1_show	{ SELECT id, n, body FROM e ORDER BY id; }
 step s1_show_x	{ SELECT id, n, body FROM x ORDER BY id; }
+step s1_or	{ UPDATE e2 SET n = n + 100 WHERE body ==> 'apple' OR n > 5; }
+step s1_generic	{ DEALLOCATE ALL; SET plan_cache_mode = force_generic_plan; PREPARE u(text) AS UPDATE e2 SET n = -1 WHERE NOT (body ==> $1) OR n > 5; EXECUTE u(NULL); }
+step s1_implied	{ UPDATE e2 SET n = n + 1 WHERE body ==> 'apple' AND n >= 0; }
+step s1_show_e2	{ SELECT id, n, body FROM e2 ORDER BY id; }
 
 session s2
 step s2_begin	{ BEGIN; }
@@ -28,6 +35,9 @@ step s2_still	{ UPDATE e SET body = 'apple pie' WHERE id = 1; }
 step s2_gone	{ UPDATE e SET body = 'peach' WHERE id = 1; }
 step s2_still_x	{ UPDATE x SET body = 'An APPLE a day' WHERE id = 1; }
 step s2_gone_x	{ UPDATE x SET body = 'Peach' WHERE id = 1; }
+step s2_out_n_passes	{ UPDATE e2 SET body = 'peach' WHERE id = 1; }
+step s2_out_n_fails	{ UPDATE e2 SET body = 'peach', n = 0 WHERE id = 1; }
+step s2_n_zero	{ UPDATE e2 SET n = 0 WHERE id = 1; }
 step s2_commit	{ COMMIT; }
 
 # update_still_matches
@@ -43,3 +53,12 @@ permutation s2_begin s2_still s1_scores s1_returning s2_commit s1_show
 # for_update
 permutation s2_begin s2_still s1_for_update s2_commit
 permutation s2_begin s2_gone s1_for_update s2_commit
+# the row scan's recheck of a tree (e2: n > 5 is a pushed filter)
+# or_leaf_fails_filter_passes: row 1 is updated
+permutation s2_begin s2_out_n_passes s1_or s2_commit s1_show_e2
+# or_neither_passes: row 1 isn't
+permutation s2_begin s2_out_n_fails s1_or s2_commit s1_show_e2
+# null_query_generic: NOT (NULL) OR FALSE is NULL, row 1 isn't updated
+permutation s2_begin s2_n_zero s1_generic s2_commit s1_show_e2
+# implied_leaf_dropped: row 1's new body no longer matches
+permutation s2_begin s2_out_n_passes s1_implied s2_commit s1_show_e2
