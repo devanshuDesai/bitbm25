@@ -1259,7 +1259,8 @@ fn merged(segs: &[SegView], file: Option<(&Path, &Path)>, threads: usize, stop: 
     if segs.iter().any(|s| s.0.has_positions() != positions) {
         return Err(bad_input("segments with and without positions can't be merged: phrases would stop working"));
     }
-    let mut asm = seg::Assembler::new(params, order, positions, rows.iter().map(|r| r.0).collect(), ids);
+    let meta = segs.first().map_or_else(|| seg::SegMeta::new(&Analyzer::default()), |s| s.0.meta.clone());
+    let mut asm = seg::Assembler::new(params, order, positions, rows.iter().map(|r| r.0).collect(), ids, meta);
     if let Some((scratch, path)) = file {
         asm = asm.to_file(scratch, path)?;
     }
@@ -2409,23 +2410,26 @@ mod tests {
             Index::open(&file.0)
         };
         let err = |r: io::Result<Index>| r.err().expect("should fail").to_string();
+        let (table, crc_at) = seg::header_layout(1, 0, 8); // positions are stored: eight sections
         assert!(err(with(&|b| b[0] = b'X')).contains("not a bitbm25 index"));
         assert!(err(with(&|b| b[8] = 9)).contains("version 9"));
-        assert!(err(with(&|b| b[seg::TABLE_AT + 3] ^= 1)).contains("header is corrupt"));
+        assert!(err(with(&|b| b[table + 3] ^= 1)).contains("header is corrupt"));
         assert!(err(with(&|b| b.truncate(b.len() - 100))).contains("out of bounds"));
         // A header that says half the rows (its checksum made to match): the lengths and ids no
         // longer fit their recorded widths, so they aren't read as twice as wide.
         let half_rows = |b: &mut Vec<u8>| {
-            let rows = u64::from_le_bytes(b[40..48].try_into().unwrap());
-            b[40..48].copy_from_slice(&(rows / 2).to_le_bytes());
-            let crc = crc32fast::hash(&b[..seg::HEADER_CRC_AT]);
-            b[seg::HEADER_CRC_AT..seg::HEADER_CRC_AT + 4].copy_from_slice(&crc.to_le_bytes());
+            let at = seg::ROWS_AT;
+            let rows = u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+            b[at..at + 8].copy_from_slice(&(rows / 2).to_le_bytes());
+            let crc = crc32fast::hash(&b[..crc_at]);
+            b[crc_at..crc_at + 4].copy_from_slice(&crc.to_le_bytes());
         };
         assert!(err(with(&half_rows)).contains("size doesn't fit"));
         // A flipped bit in the postings opens (opening reads only the header) but fails verify.
-        let post_at = u64::from_le_bytes(good[seg::TABLE_AT + 48..seg::TABLE_AT + 56].try_into().unwrap()) as usize;
+        // the postings are the table's second section, after the positions
+        let post_at = u64::from_le_bytes(good[table + 32 + 8..table + 32 + 16].try_into().unwrap()) as usize;
         let idx = with(&|b| b[post_at] ^= 1).unwrap();
-        assert!(idx.verify().unwrap_err().to_string().contains("section 2 is corrupt"));
+        assert!(idx.verify().unwrap_err().to_string().contains("section 1 is corrupt"));
         drop(idx); // unmap before the file is rewritten under it
         assert!(with(&|_| {}).unwrap().verify().is_ok());
     }

@@ -39,7 +39,7 @@ use std::sync::Arc;
 use memmap2::Mmap;
 
 use crate::bits::{self, Ef, Packer};
-use crate::{as_bytes, bad_input, invalid, publish, replace_file, Analyzer, Arr, Buf, Params, Schema, SchemaId, Stats, TextValue, Value};
+use crate::{as_bytes, bad_input, invalid, publish, replace_file, Analyzer, Arr, Buf, Params, PositionGaps, Schema, SchemaId, Stats, TextValue, Value};
 
 pub(crate) const SHIFT: u32 = 6; // 64 rows per block
 const LEX_GROUP: usize = 16;
@@ -116,7 +116,15 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Varints read, so tests can tell a walk from a skip.
+    pub(crate) static VARINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn get_varint(bytes: &[u8], pos: &mut usize) -> u64 {
+    #[cfg(test)]
+    VARINTS.with(|v| v.set(v.get() + 1));
     let (mut v, mut shift) = (0u64, 0);
     loop {
         let b = bytes[*pos];
@@ -140,11 +148,14 @@ impl Meta {
                 put_varint(out, row as u64);
                 put_varint(out, tf as u64);
                 if let Some(p) = positions {
-                    let mut last = 0;
+                    // their byte count first, so a lookup skips them in O(1)
+                    let (mut blob, mut last) = (Vec::new(), 0);
                     for &x in &p[at..at + tf as usize] {
-                        put_varint(out, (x - last) as u64); // ascending: gaps
+                        put_varint(&mut blob, (x - last) as u64); // non-decreasing: gaps
                         last = x;
                     }
+                    put_varint(out, blob.len() as u64);
+                    out.extend_from_slice(&blob);
                     at += tf as usize;
                 }
             }
@@ -167,10 +178,9 @@ impl Meta {
             for i in 0..m.df as usize {
                 m.inline[i] = (get_varint(bytes, pos) as u32, get_varint(bytes, pos) as u32);
                 if positions {
+                    let len = get_varint(bytes, pos) as usize;
                     m.pos |= (*pos as u64) << (32 * i); // where this row's positions start
-                    for _ in 0..m.inline[i].1 {
-                        get_varint(bytes, pos);
-                    }
+                    *pos += len;
                 }
             }
             return m;
@@ -978,9 +988,11 @@ fn write_positions(rows: &[u32], tfs: &[u32], positions: &[u32], dl: &[u32], out
     out.resize(chunks + rows.len().div_ceil(64), 0);
     let (data, mut bits, mut at) = (out.len(), 0usize, 0usize); // first data word; bits written; positions consumed
     for (c, (rows, tfs)) in rows.chunks(64).zip(tfs.chunks(64)).enumerate() {
-        // wide enough for any position in the chunk's longest row
+        // wide enough for any position in the chunk's widest row, and for Elias-Fano's split of
+        // its largest tf (equal positions can make a tf exceed the extent)
         let longest = rows.iter().map(|&r| dl[r as usize]).max().expect("chunks are not empty");
-        let width = (32 - (longest.max(2) - 1).leading_zeros()).max(1);
+        let most = tfs.iter().max().expect("chunks are not empty");
+        let width = (32 - (longest.max(2) - 1).leading_zeros()).max(1).max(most.ilog2());
         out[chunks + c] = bits as u64 | (width as u64) << 56;
         for &tf in tfs {
             // each posting starts where the last ended, so pack them one after another
@@ -1047,7 +1059,8 @@ pub struct Index {
     n_terms: usize,
     order: Order,
     pub(crate) stats: Stats,
-    crcs: Option<[u32; SECTIONS]>, // of each section, when opened from a file
+    pub(crate) meta: SegMeta,
+    table: Option<Vec<(u64, u64, u32)>>, // each section's offset, bytes and crc, when opened from a file
     header_crc: std::sync::OnceLock<u32>,  // the checksum of its file header: what names it (`identity`)
     buf: Option<Buf>,                                // the bytes it was opened from, if any
 }
@@ -1116,10 +1129,10 @@ impl Segment {
             positions: i.has_positions(),
             bytes: i.file_bytes(),
             tuning: tuning_text(i.order()),
-            schema: SchemaId::default(), // ponytail: stub; foundation task 6 stores it
+            schema: i.meta.schema,
             fields: 1,
             columns: 0,
-            order_field: Some(0),
+            order_field: i.meta.order_field,
             impure: Vec::new(),
         }
     }
@@ -1240,22 +1253,124 @@ impl Column {
     }
 }
 
-/// Header flag bits 2..6: the widths of the lengths and ids columns.
-fn widths(dl: &Column, ids: &Column) -> u32 {
-    dl.code() << 2 | ids.code() << 4
+const MAGIC: &[u8; 8] = b"BITBM25\0";
+pub(crate) const VERSION: u32 = 7;
+const SECTIONS: usize = 7; // the arrays of a one-field segment, as `sections` lists them
+// Format 7. Header: magic, version u32, section count u32, block shift u32, flags u32 (bit 0: rows
+// as added; bits 4-5: the ids' width, 2 << code bytes), rows u64, terms u64, the schema's base
+// fingerprint u64 and path count u32, field count u16, column count u16, order field u16 (FFFF:
+// none), zero to 64 bytes. Then per field 64 bytes: k1 f64, b f64, flags u32 (bit 0: positions;
+// bit 1: preserved gaps; bits 2-3: the lengths' width code), zero u32, non-NULL rows u64, total
+// length u64, the average length its bound bytes were computed under f64, zero to 64. Then per
+// column 8 bytes (kind u16, multi u8, impure u8, scale i16, zero u16). Then per section 32 bytes:
+// kind u16, field or column u16, encoding u16, zero u16, offset u64, bytes u64, crc32 u32, zero
+// u32. Then a crc32 of all of that. Sections follow in table order, each 8-byte aligned.
+pub(crate) const ROWS_AT: usize = 24;
+const FIELDS_AT: usize = 64;
+const FIELD_BYTES: usize = 64;
+const COLUMN_BYTES: usize = 8;
+const SECTION_BYTES: usize = 32;
+
+// Section kinds. Per segment: lexicon group heads, lexicon, postings, ids; per field (the table
+// says which): lengths, block length classes, positions, and the analyzers' text forms.
+const S_LEX_HEADS: u16 = 1;
+const S_LEX: u16 = 2;
+const S_POST: u16 = 3;
+const S_IDS: u16 = 4;
+const S_LENGTHS: u16 = 5;
+const S_BLEN: u16 = 6;
+const S_POS: u16 = 7;
+const S_TEXTS: u16 = 8;
+const PLAIN: u16 = 1; // the one encoding of every section so far
+
+/// Where a format 7 header's section table and checksum are, from its counts.
+pub(crate) fn header_layout(fields: usize, columns: usize, sections: usize) -> (usize, usize) {
+    let table = FIELDS_AT + FIELD_BYTES * fields + COLUMN_BYTES * columns;
+    (table, table + SECTION_BYTES * sections)
 }
 
-const MAGIC: &[u8; 8] = b"BITBM25\0";
-pub(crate) const VERSION: u32 = 6;
-const SECTIONS: usize = 7;
-// Header: magic, version u32, section count u32, k1 f64, b f64, block shift u32, flags u32 (bit 0:
-// rows as added; bit 1: positions; bits 2-3 and 4-5: the lengths' and ids' widths, 2 << code bytes),
-// rows u64, total length u64, terms u64, then per section (offset u64, bytes u64, crc32 u32,
-// zero u32), then a crc32 of all of that. Sections are numbered lexicon group heads, lexicon, postings,
-// lengths, ids, block length classes, positions; they follow in `PLACE` order, each 8-byte aligned.
-pub(crate) const TABLE_AT: usize = 64;
-pub(crate) const HEADER_CRC_AT: usize = TABLE_AT + 24 * SECTIONS;
-const DATA_AT: usize = (HEADER_CRC_AT + 4).next_multiple_of(8);
+/// What a segment records about itself beyond its rows and terms: the schema it was built under,
+/// the field ordering its rows, its field's position gaps and analyzers.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SegMeta {
+    pub(crate) schema: SchemaId,
+    pub(crate) order_field: Option<u16>,
+    pub(crate) gaps: PositionGaps,
+    pub(crate) analyzer: String,
+    pub(crate) search_analyzer: String, // empty: the index analyzer
+}
+
+impl SegMeta {
+    pub(crate) fn new(analyzer: &Analyzer) -> SegMeta {
+        SegMeta { schema: SchemaId::default(), order_field: Some(0), gaps: PositionGaps::Collapse, analyzer: analyzer.to_string(), search_analyzer: String::new() }
+    }
+
+    /// The field-texts section: per field, its analyzers' text forms, each a u32 length and bytes.
+    fn texts(&self) -> Vec<u8> {
+        let mut b = Vec::new();
+        for t in [&self.analyzer, &self.search_analyzer] {
+            b.extend((t.len() as u32).to_le_bytes());
+            b.extend(t.as_bytes());
+        }
+        b
+    }
+}
+
+/// One field's entry in the header.
+struct FieldHead {
+    params: Params,
+    positions: bool,
+    gaps: PositionGaps,
+    dl_code: u32,
+    rows: u64,
+    total_len: u64,
+    avgdl: f64,
+}
+
+/// The header of a segment file whose sections, in file order, are `secs` (kind, index, length,
+/// crc), and where each starts.
+fn header(order: Order, ids_code: u32, rows: u64, terms: u64, meta: &SegMeta, field: &FieldHead, secs: &[(u16, u16, u64, u32)]) -> Vec<u8> {
+    let (table, crc_at) = header_layout(1, 0, secs.len());
+    let data_at = (crc_at + 4).next_multiple_of(8);
+    let mut h = Vec::with_capacity(data_at);
+    h.extend_from_slice(MAGIC);
+    h.extend_from_slice(&VERSION.to_le_bytes());
+    h.extend_from_slice(&(secs.len() as u32).to_le_bytes());
+    h.extend_from_slice(&SHIFT.to_le_bytes());
+    h.extend_from_slice(&(order as u32 | ids_code << 4).to_le_bytes());
+    h.extend_from_slice(&rows.to_le_bytes());
+    h.extend_from_slice(&terms.to_le_bytes());
+    h.extend_from_slice(&meta.schema.base.to_le_bytes());
+    h.extend_from_slice(&meta.schema.paths.to_le_bytes());
+    h.extend_from_slice(&1u16.to_le_bytes()); // fields
+    h.extend_from_slice(&0u16.to_le_bytes()); // columns
+    h.extend_from_slice(&meta.order_field.unwrap_or(u16::MAX).to_le_bytes());
+    h.resize(FIELDS_AT, 0);
+    h.extend_from_slice(&field.params.k1.to_le_bytes());
+    h.extend_from_slice(&field.params.b.to_le_bytes());
+    let flags = field.positions as u32 | ((field.gaps == PositionGaps::Preserve) as u32) << 1 | field.dl_code << 2;
+    h.extend_from_slice(&flags.to_le_bytes());
+    h.extend_from_slice(&[0; 4]);
+    h.extend_from_slice(&field.rows.to_le_bytes());
+    h.extend_from_slice(&field.total_len.to_le_bytes());
+    h.extend_from_slice(&field.avgdl.to_le_bytes());
+    h.resize(table, 0);
+    let mut off = data_at as u64;
+    for &(kind, index, len, crc) in secs {
+        h.extend_from_slice(&kind.to_le_bytes());
+        h.extend_from_slice(&index.to_le_bytes());
+        h.extend_from_slice(&PLAIN.to_le_bytes());
+        h.extend_from_slice(&[0; 2]);
+        h.extend_from_slice(&off.to_le_bytes());
+        h.extend_from_slice(&len.to_le_bytes());
+        h.extend_from_slice(&crc.to_le_bytes());
+        h.extend_from_slice(&[0; 4]);
+        off = (off + len).next_multiple_of(8);
+    }
+    h.extend_from_slice(&crc32fast::hash(&h).to_le_bytes());
+    h.resize(data_at, 0);
+    h
+}
 
 impl Index {
     /// Builds an in-memory index with default params and the `whitespace` analyzer; id = position in
@@ -1449,22 +1564,38 @@ impl Index {
     /// file would have (computed once), so it and the file it is written to agree.
     pub(crate) fn identity(&self) -> u32 {
         *self.header_crc.get_or_init(|| {
-            /// Keeps the first `DATA_AT` bytes written, counts the rest.
-            struct Head(Vec<u8>);
-            impl Write for Head {
-                fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-                    let room = DATA_AT.saturating_sub(self.0.len()).min(b.len());
-                    self.0.extend_from_slice(&b[..room]);
-                    Ok(b.len())
-                }
-                fn flush(&mut self) -> io::Result<()> {
-                    Ok(())
-                }
-            }
-            let mut head = Head(Vec::with_capacity(DATA_AT));
-            self.write_to(&mut head).expect("writing to memory can't fail");
-            u32::from_le_bytes(head.0[HEADER_CRC_AT..HEADER_CRC_AT + 4].try_into().unwrap())
+            let (head, _) = self.file_parts();
+            u32::from_le_bytes(head[head.len() - 4..].try_into().unwrap()) // padding to 8 follows only if needed
         })
+    }
+
+    /// Its file: the header (up to its checksum's end) and the sections in file order.
+    fn file_parts(&self) -> (Vec<u8>, Vec<(u16, u16, Part<'_>)>) {
+        let parts = self.parts();
+        let secs: Vec<(u16, u16, u64, u32)> = parts.iter().map(|(k, i, p)| (*k, *i, p.len_crc().0, p.len_crc().1)).collect();
+        let field = FieldHead { params: self.stats.params, positions: self.pos.is_some(), gaps: self.meta.gaps, dl_code: self.dl.code(), rows: self.dl.len() as u64, total_len: self.stats.total_len, avgdl: self.stats.avgdl };
+        let mut h = header(self.order, self.ids.code(), self.dl.len() as u64, self.n_terms as u64, &self.meta, &field, &secs);
+        h.truncate(header_layout(1, 0, secs.len()).1 + 4);
+        (h, parts)
+    }
+
+    /// The sections in file order: positions and postings first (a file assembled on disk writes
+    /// the first non-empty of them in place), then the rest.
+    fn parts(&self) -> Vec<(u16, u16, Part<'_>)> {
+        let mut p = Vec::with_capacity(8);
+        if let Some(pos) = &self.pos {
+            p.push((S_POS, 0, Part::Bytes(as_bytes(pos))));
+        }
+        p.extend([
+            (S_POST, 0, Part::Bytes(as_bytes(&self.post))),
+            (S_LEX_HEADS, 0, Part::Bytes(as_bytes(&self.lex_heads))),
+            (S_LEX, 0, Part::Bytes(&self.lex)),
+            (S_IDS, 0, Part::Bytes(self.ids.bytes())),
+            (S_LENGTHS, 0, Part::Bytes(self.dl.bytes())),
+            (S_BLEN, 0, Part::Bytes(&self.blen)),
+            (S_TEXTS, 0, Part::Owned(self.meta.texts())),
+        ]);
+        p
     }
 
     /// Bytes of its lexicon: what a merge's output lexicon grows with.
@@ -1474,7 +1605,8 @@ impl Index {
 
     /// How many bytes `write_to` writes: the header, then each section padded to 8 bytes.
     pub(crate) fn file_bytes(&self) -> u64 {
-        DATA_AT as u64 + self.sections().iter().map(|s| (s.len() as u64).next_multiple_of(8)).sum::<u64>()
+        let (head, parts) = self.file_parts();
+        (head.len() as u64).next_multiple_of(8) + parts.iter().map(|(_, _, p)| p.len_crc().0.next_multiple_of(8)).sum::<u64>()
     }
 
     /// Size of the index's arrays, which is also its file size less a few hundred bytes of header.
@@ -1497,9 +1629,10 @@ impl Index {
 
     /// Writes the index in its file format: what `save` puts in a file and `from_bytes` reads.
     pub fn write_to(&self, w: &mut impl Write) -> io::Result<()> {
-        let flags = self.order as u32 | (self.pos.is_some() as u32) << 1 | widths(&self.dl, &self.ids);
-        let parts = self.sections().map(Part::Bytes);
-        write_segment(w, self.stats.params, flags, self.dl.len() as u64, self.stats.total_len, self.n_terms as u64, parts)
+        let (head, parts) = self.file_parts();
+        w.write_all(&head)?;
+        w.write_all(&[0; 8][..head.len().next_multiple_of(8) - head.len()])?;
+        write_parts(w, parts.into_iter().map(|(_, _, p)| p).collect())
     }
 
     /// Opens a saved index by mapping it: nothing is read until queries touch it, so this is
@@ -1523,48 +1656,86 @@ impl Index {
         if !(h.as_ptr() as usize).is_multiple_of(8) {
             return Err(bad_input("buffer is not 8-byte aligned"));
         }
-        if h.len() < DATA_AT || &h[..8] != MAGIC {
+        if h.len() < FIELDS_AT || &h[..8] != MAGIC {
             return Err(invalid("not a bitbm25 index"));
         }
+        let u16_at = |o: usize| u16::from_le_bytes(h[o..o + 2].try_into().unwrap());
         let u32_at = |o: usize| u32::from_le_bytes(h[o..o + 4].try_into().unwrap());
         let u64_at = |o: usize| u64::from_le_bytes(h[o..o + 8].try_into().unwrap());
         let version = u32_at(8);
         if version != VERSION {
             return Err(crate::incompatible("segment", version, crate::SEGMENT_FORMATS));
         }
-        if u32_at(HEADER_CRC_AT) != crc32fast::hash(&h[..HEADER_CRC_AT]) {
+        let (n_secs, shift, flags) = (u32_at(12) as usize, u32_at(16), u32_at(20));
+        let (n_fields, n_cols) = (u16_at(52) as usize, u16_at(54) as usize);
+        let (table, crc_at) = header_layout(n_fields, n_cols, n_secs);
+        if n_secs > 1 << 16 || h.len() < (crc_at + 4).next_multiple_of(8) {
+            return Err(invalid("index header is truncated"));
+        }
+        if u32_at(crc_at) != crc32fast::hash(&h[..crc_at]) {
             return Err(invalid("index header is corrupt (checksum mismatch)"));
         }
-        let params = Params { k1: f64::from_bits(u64_at(16)), b: f64::from_bits(u64_at(24)) };
-        let (shift, flags) = (u32_at(32), u32_at(36));
-        if u32_at(12) as usize != SECTIONS || shift != SHIFT || flags >> 6 != 0 || !params.valid() {
-            return Err(invalid(format!("index built with {params:?}, block shift {shift}, flags {flags}")));
+        let f = FIELDS_AT;
+        let params = Params { k1: f64::from_bits(u64_at(f)), b: f64::from_bits(u64_at(f + 8)) };
+        let fflags = u32_at(f + 16);
+        if n_fields != 1 || n_cols != 0 || shift != SHIFT || flags & !0x31 != 0 || fflags >> 4 != 0 || !params.valid() {
+            return Err(invalid(format!("index built with {n_fields} fields, {n_cols} columns, {params:?}, block shift {shift}, flags {flags}, {fflags}")));
         }
-        let (rows, total_len, n_terms) = (u64_at(40), u64_at(48), u64_at(56) as usize);
-        let sec = |i: usize| (u64_at(TABLE_AT + 24 * i), u64_at(TABLE_AT + 24 * i + 8));
-        let crcs = std::array::from_fn(|i| u32_at(TABLE_AT + 24 * i + 16));
+        let (rows, n_terms) = (u64_at(ROWS_AT), u64_at(32) as usize);
+        let total_len = u64_at(f + 32);
+        let mut entries = Vec::with_capacity(n_secs);
+        for k in 0..n_secs {
+            let e = table + SECTION_BYTES * k;
+            if u16_at(e + 4) != PLAIN {
+                return Err(invalid(format!("section {k} has an encoding this build doesn't read")));
+            }
+            entries.push(((u16_at(e), u16_at(e + 2)), (u64_at(e + 8), u64_at(e + 16), u32_at(e + 24))));
+        }
+        let sec = |kind: u16| entries.iter().find(|e| e.0 == (kind, 0)).map(|e| (e.1 .0, e.1 .1));
+        let need = |kind: u16| sec(kind).ok_or_else(|| invalid(format!("index lacks section kind {kind}")));
         macro_rules! arr {
-            ($i:expr) => {{
-                let (off, bytes) = sec($i);
+            ($k:expr) => {{
+                let (off, bytes) = need($k)?;
                 Arr::mapped(&map, off, bytes)?
             }};
         }
+        let meta = {
+            let mut b = match sec(S_TEXTS) {
+                Some((off, len)) => h.get(off as usize..(off + len) as usize).ok_or_else(|| invalid("field texts out of bounds"))?,
+                None => &[][..],
+            };
+            let mut text = || -> io::Result<String> {
+                let (n, rest) = b.split_first_chunk::<4>().ok_or_else(|| invalid("field texts are truncated"))?;
+                let n = u32::from_le_bytes(*n) as usize;
+                let t = rest.get(..n).ok_or_else(|| invalid("field texts are truncated"))?;
+                b = &rest[n..];
+                String::from_utf8(t.to_vec()).map_err(|_| invalid("field texts are not UTF-8"))
+            };
+            let (analyzer, search_analyzer) = if sec(S_TEXTS).is_some() { (text()?, text()?) } else { Default::default() };
+            let order_field = match u16_at(56) {
+                u16::MAX => None,
+                f => Some(f),
+            };
+            let gaps = if fflags & 2 != 0 { PositionGaps::Preserve } else { PositionGaps::Collapse };
+            SegMeta { schema: SchemaId { base: u64_at(40), paths: u32_at(48) }, order_field, gaps, analyzer, search_analyzer }
+        };
         let idx = Index {
-            lex_heads: arr!(0),
-            lex: arr!(1),
-            post: arr!(2),
-            dl: Column::mapped(&map, sec(3), rows, flags >> 2 & 3)?,
-            ids: Column::mapped(&map, sec(4), rows, flags >> 4 & 3)?,
-            blen: arr!(5),
-            pos: (flags & 2 != 0).then_some(arr!(6)),
+            lex_heads: arr!(S_LEX_HEADS),
+            lex: arr!(S_LEX),
+            post: arr!(S_POST),
+            dl: Column::mapped(&map, need(S_LENGTHS)?, rows, fflags >> 2 & 3)?,
+            ids: Column::mapped(&map, need(S_IDS)?, rows, flags >> 4 & 3)?,
+            blen: arr!(S_BLEN),
+            pos: if fflags & 1 != 0 { Some(arr!(S_POS)) } else { None },
             n_terms,
             order: if flags & 1 == 0 { Order::Length } else { Order::Added },
             stats: Stats::new(rows as usize, total_len, params),
-            crcs: Some(crcs),
+            meta,
+            table: Some(entries.iter().map(|e| e.1).collect()),
             header_crc: Default::default(),
             buf: None,
         };
-        let _ = idx.header_crc.set(u32_at(HEADER_CRC_AT));
+        let _ = idx.header_crc.set(u32_at(crc_at));
         let idx = Index { buf: Some(map.clone()), ..idx };
         let consistent = idx.dl.len() as u64 == rows
             && idx.ids.len() == idx.dl.len()
@@ -1579,30 +1750,28 @@ impl Index {
     /// Reads every byte of an opened index and checks it against the checksums written by `save`.
     /// An index that was built in memory has nothing to check against and always passes.
     pub fn verify(&self) -> io::Result<()> {
-        let Some(crcs) = self.crcs else { return Ok(()) };
-        for (i, (s, want)) in self.sections().iter().zip(crcs).enumerate() {
+        let (Some(table), Some(buf)) = (&self.table, &self.buf) else { return Ok(()) };
+        let b: &[u8] = (**buf).as_ref();
+        for (i, &(off, len, want)) in table.iter().enumerate() {
+            let s = b.get(off as usize..(off + len) as usize).ok_or_else(|| invalid(format!("index section {i} is out of bounds")))?;
             if crc32fast::hash(s) != want {
                 return Err(invalid(format!("index section {i} is corrupt (checksum mismatch)")));
             }
         }
         // The bytes no checksum covers: everything that is neither the checksummed header nor a
-        // section (the header's tail, each section's padding) must be zero. Sections are found by
-        // the header's table, whatever order the file has them in.
-        if let Some(buf) = &self.buf {
-            let b: &[u8] = (**buf).as_ref();
-            let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
-            let mut covered: Vec<(usize, usize)> = (0..SECTIONS).map(|i| (u64_at(TABLE_AT + 24 * i) as usize, u64_at(TABLE_AT + 24 * i + 8) as usize)).map(|(o, l)| (o, o + l)).collect();
-            covered.push((0, HEADER_CRC_AT + 4));
-            covered.sort_unstable();
-            let (mut gaps, mut at) = (Vec::with_capacity(SECTIONS + 2), 0);
-            for (start, end) in covered {
-                gaps.push(at..start.max(at));
-                at = at.max(end);
-            }
-            gaps.push(at..b.len());
-            if gaps.into_iter().any(|g| b.get(g).is_none_or(|g| g.iter().any(|&x| x != 0))) {
-                return Err(invalid("index padding is corrupt (not zero)"));
-            }
+        // section (the header's tail, each section's padding) must be zero.
+        let crc_at = header_layout(1, 0, table.len()).1;
+        let mut covered: Vec<(usize, usize)> = table.iter().map(|&(o, l, _)| (o as usize, (o + l) as usize)).collect();
+        covered.push((0, crc_at + 4));
+        covered.sort_unstable();
+        let (mut gaps, mut at) = (Vec::with_capacity(covered.len() + 1), 0);
+        for (start, end) in covered {
+            gaps.push(at..start.max(at));
+            at = at.max(end);
+        }
+        gaps.push(at..b.len());
+        if gaps.into_iter().any(|g| b.get(g).is_none_or(|g| g.iter().any(|&x| x != 0))) {
+            return Err(invalid("index padding is corrupt (not zero)"));
         }
         Ok(())
     }
@@ -1687,6 +1856,7 @@ impl Words {
 /// already written in place; the last two with their length in bytes and checksum.
 enum Part<'a> {
     Bytes(&'a [u8]),
+    Owned(Vec<u8>),
     File(&'a Path, u64, u32),
     Written(u64, u32),
 }
@@ -1695,52 +1865,22 @@ impl Part<'_> {
     fn len_crc(&self) -> (u64, u32) {
         match self {
             Part::Bytes(s) => (s.len() as u64, crc32fast::hash(s)),
+            Part::Owned(s) => (s.len() as u64, crc32fast::hash(s)),
             Part::File(_, len, crc) | Part::Written(len, crc) => (*len, *crc),
         }
     }
 }
 
-/// Where the sections go in a file, by section number: positions, postings, then the rest. The two
-/// whose sizes are known only at the end come first, so that assembling a segment file can write
-/// the first non-empty one straight into it after the header.
-const PLACE: [usize; SECTIONS] = [6, 2, 0, 1, 3, 4, 5];
-
-/// A segment file's header for these sections.
-fn header(params: Params, flags: u32, rows: u64, total_len: u64, terms: u64, parts: &[Part; SECTIONS]) -> Vec<u8> {
-    let mut h = Vec::with_capacity(DATA_AT);
-    h.extend_from_slice(MAGIC);
-    h.extend_from_slice(&VERSION.to_le_bytes());
-    h.extend_from_slice(&(SECTIONS as u32).to_le_bytes());
-    h.extend_from_slice(&params.k1.to_le_bytes());
-    h.extend_from_slice(&params.b.to_le_bytes());
-    h.extend_from_slice(&SHIFT.to_le_bytes());
-    h.extend_from_slice(&flags.to_le_bytes());
-    h.extend_from_slice(&rows.to_le_bytes());
-    h.extend_from_slice(&total_len.to_le_bytes());
-    h.extend_from_slice(&terms.to_le_bytes());
-    let (mut table, mut off) = ([(0, 0, 0); SECTIONS], DATA_AT as u64);
-    for i in PLACE {
-        let (len, crc) = parts[i].len_crc();
-        table[i] = (off, len, crc);
-        off = (off + len).next_multiple_of(8);
-    }
-    for (off, len, crc) in table {
-        h.extend_from_slice(&off.to_le_bytes());
-        h.extend_from_slice(&len.to_le_bytes());
-        h.extend_from_slice(&crc.to_le_bytes());
-        h.extend_from_slice(&[0; 4]);
-    }
-    h.extend_from_slice(&crc32fast::hash(&h).to_le_bytes());
-    h.resize(DATA_AT, 0);
-    h
-}
-
 /// Writes the sections after the header, in file order, each 8-byte aligned. A `Written` part must
 /// be the first non-empty one, with `w` just past it.
-fn write_parts(w: &mut impl Write, parts: [Part; SECTIONS]) -> io::Result<()> {
-    for i in PLACE {
-        let len = match &parts[i] {
+fn write_parts(w: &mut impl Write, parts: Vec<Part>) -> io::Result<()> {
+    for part in parts {
+        let len = match &part {
             Part::Bytes(s) => {
+                w.write_all(s)?;
+                s.len() as u64
+            }
+            Part::Owned(s) => {
                 w.write_all(s)?;
                 s.len() as u64
             }
@@ -1753,12 +1893,6 @@ fn write_parts(w: &mut impl Write, parts: [Part; SECTIONS]) -> io::Result<()> {
         w.write_all(&[0; 8][..(len.next_multiple_of(8) - len) as usize])?;
     }
     Ok(())
-}
-
-/// Writes a segment file: the header, then each part.
-fn write_segment(w: &mut impl Write, params: Params, flags: u32, rows: u64, total_len: u64, terms: u64, parts: [Part; SECTIONS]) -> io::Result<()> {
-    w.write_all(&header(params, flags, rows, total_len, terms, &parts))?;
-    write_parts(w, parts)
 }
 
 /// What terms are encoded against: a segment's rows, in their final order, and its parameters.
@@ -1814,6 +1948,7 @@ impl Encoder {
 /// postings, terms in ascending order.
 pub(crate) struct Assembler {
     order: Order,
+    meta: SegMeta,
     enc: Encoder,
     ids: Vec<u64>,
     post: Words,
@@ -1856,11 +1991,11 @@ impl Drop for TempDir {
 }
 
 impl Assembler {
-    pub(crate) fn new(params: Params, order: Order, positions: bool, dl: Vec<u32>, ids: Vec<u64>) -> Self {
+    pub(crate) fn new(params: Params, order: Order, positions: bool, dl: Vec<u32>, ids: Vec<u64>, meta: SegMeta) -> Self {
         let avgdl = Stats::new(dl.len(), dl.iter().map(|&d| d as u64).sum(), params).avgdl;
         let (post, pos) = (Words::Mem(Vec::new()), positions.then(|| Words::Mem(Vec::new())));
         let enc = Encoder { params, avgdl, dl: dl.into(), positions };
-        Assembler { order, enc, ids, post, pos, scratch: Encoded::default(), lex: LexWriter::default(), file: None }
+        Assembler { order, meta, enc, ids, post, pos, scratch: Encoded::default(), lex: LexWriter::default(), file: None }
     }
 
     /// Assembles the segment as a file at `path` (written atomically, as `Index::save` does, by
@@ -1876,7 +2011,9 @@ impl Assembler {
             w.write_all(&vec![0; skip])?; // the header's place, filled in at the end
             Ok::<_, io::Error>(Words::File { w, path: path.to_path_buf(), words: 0, crc: crc32fast::Hasher::new() })
         };
-        let first = file(&tmp, DATA_AT)?;
+        // the header's place: its size follows from the sections, which are known now
+        let n_secs = 7 + self.pos.is_some() as usize;
+        let first = file(&tmp, (header_layout(1, 0, n_secs).1 + 4).next_multiple_of(8))?;
         if self.pos.is_some() {
             self.pos = Some(first);
             self.post = file(&spill.0.join("post"), 0)?;
@@ -1946,7 +2083,8 @@ impl Assembler {
             pos: self.pos.map(|p| words(p).into()),
             n_terms: self.lex.n,
             order: self.order,
-            crcs: None,
+            meta: self.meta,
+            table: None,
             header_crc: Default::default(),
             buf: None,
         }
@@ -1959,7 +2097,7 @@ impl Assembler {
         let blen = self.block_lengths();
         let total_len = self.enc.dl.iter().map(|&d| d as u64).sum();
         let (dl, ids) = (Column::new(self.enc.dl.iter().map(|&d| d as u64), 2), Column::new(self.ids.iter().copied(), 4));
-        let flags = self.order as u32 | (self.pos.is_some() as u32) << 1 | widths(&dl, &ids);
+        let has_pos = self.pos.is_some();
         // The section written in place keeps its writer; the copied one is closed.
         let mut w = None;
         let mut close = |words: Option<Words>| -> io::Result<(Option<(PathBuf, u64, u32)>, bool)> {
@@ -1984,17 +2122,25 @@ impl Assembler {
                 (None, _) => Part::Bytes(&[]),
             }
         }
-        let parts = [
-            Part::Bytes(as_bytes(&self.lex.heads)),
-            Part::Bytes(&self.lex.bytes),
-            part(&post),
-            Part::Bytes(dl.bytes()),
-            Part::Bytes(ids.bytes()),
-            Part::Bytes(&blen),
-            part(&pos),
-        ];
-        let h = header(self.enc.params, flags, self.enc.dl.len() as u64, total_len, self.lex.n as u64, &parts);
-        write_parts(&mut w, parts)?;
+        // the order `Index::parts` writes them in
+        let mut parts: Vec<(u16, Part)> = Vec::with_capacity(8);
+        if has_pos {
+            parts.push((S_POS, part(&pos)));
+        }
+        parts.extend([
+            (S_POST, part(&post)),
+            (S_LEX_HEADS, Part::Bytes(as_bytes(&self.lex.heads))),
+            (S_LEX, Part::Bytes(&self.lex.bytes)),
+            (S_IDS, Part::Bytes(ids.bytes())),
+            (S_LENGTHS, Part::Bytes(dl.bytes())),
+            (S_BLEN, Part::Bytes(&blen)),
+            (S_TEXTS, Part::Owned(self.meta.texts())),
+        ]);
+        let secs: Vec<(u16, u16, u64, u32)> = parts.iter().map(|(k, p)| (*k, 0, p.len_crc().0, p.len_crc().1)).collect();
+        let stats = Stats::new(self.enc.dl.len(), total_len, self.enc.params);
+        let field = FieldHead { params: self.enc.params, positions: has_pos, gaps: self.meta.gaps, dl_code: dl.code(), rows: self.enc.dl.len() as u64, total_len, avgdl: stats.avgdl };
+        let h = header(self.order, ids.code(), self.enc.dl.len() as u64, self.lex.n as u64, &self.meta, &field, &secs);
+        write_parts(&mut w, parts.into_iter().map(|(_, p)| p).collect())?;
         let mut f = w.into_inner().map_err(|e| e.into_error())?;
         f.seek(SeekFrom::Start(0))?;
         f.write_all(&h)?;
@@ -2013,6 +2159,7 @@ struct BuildTerm {
 /// has to be in memory alongside its index. Ids are the host's, in any order.
 pub struct Builder {
     stop: Option<Box<dyn Fn() -> bool + Send>>, // the host's interrupt check
+    meta: SegMeta,
     held: usize,                                 // heap bytes of the term names and postings held
     params: Params,
     order: Order,
@@ -2032,15 +2179,22 @@ impl Builder {
     /// tuning it doesn't know.
     pub fn new(o: BuildOptions) -> io::Result<Builder> {
         let mut o = o;
+        let mut meta = None;
         if let Some(mut schema) = o.schema.take() {
             if schema.fields.len() != 1 || !schema.columns.is_empty() || schema.order_field.is_some_and(|f| f != 0) {
                 return Err(crate::unbuilt("several fields and covered columns", 7));
             }
             let f = schema.fields.pop().expect("one field");
+            let search_analyzer = f.search_analyzer.as_ref().map_or_else(String::new, |a| a.to_string());
+            meta = Some(SegMeta { schema: schema.id, order_field: Some(0), gaps: f.gaps, analyzer: f.analyzer.to_string(), search_analyzer });
             (o.analyzer, o.params, o.positions) = (f.analyzer, f.params, f.positions);
         }
         let order = parse_tuning(&o.tuning)?;
-        Ok(Builder::raw(o.params, o.analyzer)?.order(order).positions(o.positions))
+        let mut b = Builder::raw(o.params, o.analyzer)?.order(order).positions(o.positions);
+        if let Some(meta) = meta {
+            b.meta = meta;
+        }
+        Ok(b)
     }
 
     /// Calls `f` between bounded pieces of work in `add`, `finish` and `write_to`, which then fail
@@ -2092,6 +2246,7 @@ impl Builder {
         }
         Ok(Builder {
             stop: None,
+            meta: SegMeta::new(&analyzer),
             held: 0,
             params,
             order: Order::default(),
@@ -2201,7 +2356,7 @@ impl Builder {
 
     fn assemble(self) -> io::Result<Index> {
         self.interrupted()?;
-        let Builder { stop, params, order, positions, terms, mut postings, dl, ids, .. } = self;
+        let Builder { stop, meta, params, order, positions, terms, mut postings, dl, ids, .. } = self;
         // Final row of each added row: by length (ties in the order added), or as added.
         let mut by_new: Vec<u32> = (0..dl.len() as u32).collect();
         if order == Order::Length {
@@ -2215,6 +2370,7 @@ impl Builder {
             positions,
             by_new.iter().map(|&r| dl[r as usize]).collect(),
             by_new.iter().map(|&r| ids[r as usize]).collect(),
+            meta,
         );
         let mut names: Vec<(Vec<u8>, u32)> = terms.into_iter().collect();
         names.sort_unstable();
@@ -2380,7 +2536,7 @@ mod tests {
                     out
                 })
                 .collect();
-            let mut asm = Assembler::new(Params::default(), Order::Added, true, dl, (0..n_rows as u64).collect());
+            let mut asm = Assembler::new(Params::default(), Order::Added, true, dl, (0..n_rows as u64).collect(), SegMeta::new(&Analyzer::whitespace()));
             for (i, (rows, tfs)) in cases.iter().enumerate() {
                 asm.term(format!("term{i:03}").as_bytes(), rows, tfs, &positions[i]).unwrap();
             }
@@ -2443,5 +2599,83 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod v7 {
+    use super::*;
+    use crate::{oracle, AllVisible, Part, Search};
+
+    fn built(positions: bool, n: usize) -> Segment {
+        let mut o = BuildOptions::default();
+        (o.analyzer, o.positions) = (Analyzer::whitespace(), positions);
+        let mut b = Builder::new(o).unwrap();
+        for (i, d) in oracle::corpus(n, 7, 60).iter().enumerate() {
+            b.add(i as u64, d).unwrap();
+        }
+        b.finish().unwrap()
+    }
+
+    fn bytes_of(s: &Segment) -> Vec<u64> {
+        let mut v = Vec::new();
+        s.index().write_to(&mut v).unwrap();
+        let mut words = vec![0u64; v.len().div_ceil(8)];
+        // SAFETY: the u64s hold at least v.len() bytes
+        unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), v.len()) }.copy_from_slice(&v);
+        words.truncate(v.len() / 8);
+        words
+    }
+
+    fn reopen(words: Vec<u64>) -> io::Result<Segment> {
+        struct W(Vec<u64>);
+        impl AsRef<[u8]> for W {
+            fn as_ref(&self) -> &[u8] {
+                as_bytes(&self.0)
+            }
+        }
+        Segment::from_bytes(Arc::new(W(words)))
+    }
+
+    #[test]
+    fn round_trip() {
+        let mem = built(true, 3_000);
+        let file = reopen(bytes_of(&mem)).unwrap();
+        file.verify().unwrap();
+        let info = file.info();
+        assert_eq!((info.format_version, info.order_field, info.fields, info.schema), (7, Some(0), 1, SchemaId::default()));
+        assert_eq!(info.bytes, mem.info().bytes);
+        let search = |s: &Segment, q| Search::new(vec![Part::new(s.clone(), None)], q).unwrap();
+        for seed in 0..60 {
+            let q = oracle::random_query(seed, 3);
+            let (a, b) = (search(&mem, q.clone()), search(&file, q));
+            assert_eq!(a.top_k(50).unwrap(), b.top_k(50).unwrap(), "seed {seed}");
+            assert_eq!(a.count(&mut AllVisible).unwrap(), b.count(&mut AllVisible).unwrap());
+        }
+    }
+
+    #[test]
+    fn v6_refused() {
+        let mut words = bytes_of(&built(false, 100));
+        words[1] = (words[1] & !0xffff_ffff) | 6; // the version, after the 8-byte magic
+        let e = reopen(words).err().expect("refused");
+        let inc = e.get_ref().and_then(|e| e.downcast_ref::<crate::Incompatible>()).expect("an Incompatible payload");
+        assert_eq!((inc.what, inc.found), ("segment", 6));
+    }
+
+    #[test]
+    fn inline_positions_skip() {
+        // a term in one row, a thousand times: its positions sit in the lexicon
+        let mut b = Builder::raw(Params::default(), Analyzer::whitespace()).unwrap();
+        b.add(1, &"x ".repeat(1_000)).unwrap();
+        b.add(2, "y").unwrap();
+        let idx = b.finish_index();
+        VARINTS.with(|v| v.set(0));
+        let m = idx.lookup(b"x").unwrap();
+        assert_eq!(m.df, 1);
+        assert!(VARINTS.with(|v| v.get()) < 40, "{} varints read to look x up", VARINTS.with(|v| v.get()));
+        let (mut out, mut at) = (Vec::new(), PosCursor::default());
+        idx.postings(&m).positions(0, 1_000, &mut at, &mut out);
+        assert_eq!(out, (0..1_000).collect::<Vec<u32>>());
     }
 }
