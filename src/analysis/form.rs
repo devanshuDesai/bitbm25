@@ -48,6 +48,12 @@ pub(crate) fn not_built(tokenizer: &str, feature: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, Diagnostic::Refused { id: "analyzer-not-built", construct, span: None, values })
 }
 
+/// `convert=`, for the tokenizers that take it.
+fn convert(keys: &mut Keys) -> io::Result<Option<super::cjk::Convert>> {
+    let Some(v) = keys.take("convert") else { return Ok(None) };
+    super::cjk::CONVERTS.iter().find(|c| c.0 == v).map(|c| Some(c.1)).ok_or_else(|| keys.bad("convert", v, "expected t2s, s2t, tw2s, tw2sp, s2tw or s2twp"))
+}
+
 /// The keys of a text form, each taken once; what is left at the end is refused.
 struct Keys<'c> {
     config: &'c str,
@@ -102,7 +108,14 @@ pub(crate) fn parse(config: &str) -> io::Result<Analyzer> {
         "simple" => (Tokenizer::Simple, Filters::tin()),
         "literal" => (Tokenizer::Literal, Filters::tin()),
         "source_code" => (Tokenizer::SourceCode, Filters::tin()),
-        "chinese_compatible" => (Tokenizer::ChineseCompatible, Filters::tin()),
+        "chinese_compatible" => (Tokenizer::ChineseCompatible { convert: convert(&mut keys)? }, Filters::tin()),
+        #[cfg(feature = "icu")]
+        "icu" => (Tokenizer::Icu, Filters::tin()),
+        #[cfg(feature = "jieba")]
+        "jieba" => {
+            let search = keys.flag("search_mode")?.unwrap_or(true);
+            (Tokenizer::Jieba { search, convert: convert(&mut keys)? }, Filters::tin())
+        }
         "ngram" | "edge_ngram" => {
             let v = keys.take("ngram").ok_or_else(|| invalid(config, Some("ngram"), None, "n-gram tokenizers need ngram=<min>,<max>"))?;
             let (min, max) = v
@@ -244,7 +257,24 @@ pub(crate) fn write(a: &Analyzer, out: &mut fmt::Formatter) -> fmt::Result {
         Tokenizer::Literal => out.write_str("literal")?,
         Tokenizer::Regex(p) => write!(out, "regex regex={}", pct_encode(&p.source))?,
         Tokenizer::SourceCode => out.write_str("source_code")?,
-        Tokenizer::ChineseCompatible => out.write_str("chinese_compatible")?,
+        Tokenizer::ChineseCompatible { convert } => {
+            out.write_str("chinese_compatible")?;
+            if let Some(c) = convert {
+                write!(out, " convert={}", c.name())?;
+            }
+        }
+        #[cfg(feature = "icu")]
+        Tokenizer::Icu => out.write_str("icu")?,
+        #[cfg(feature = "jieba")]
+        Tokenizer::Jieba { search, convert } => {
+            out.write_str("jieba")?;
+            if !search {
+                out.write_str(" search_mode=off")?;
+            }
+            if let Some(c) = convert {
+                write!(out, " convert={}", c.name())?;
+            }
+        }
         Tokenizer::Ngram { min, max, prefix_only } => {
             write!(out, "ngram ngram={min},{max}")?;
             if *prefix_only {

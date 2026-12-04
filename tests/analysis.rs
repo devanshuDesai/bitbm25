@@ -333,7 +333,12 @@ fn chinese_compatible_chars() {
 
 /// Every tokenizer this build has, as a bare text form.
 fn every_tokenizer() -> Vec<&'static str> {
-    vec!["standard", "whitespace", "simple", "literal", "regex regex=%5Cw%2B", "source_code", "chinese_compatible", "ngram ngram=1,3", "edge_ngram ngram=2,4"]
+    let mut all = vec!["standard", "whitespace", "simple", "literal", "regex regex=%5Cw%2B", "source_code", "chinese_compatible", "ngram ngram=1,3", "edge_ngram ngram=2,4"];
+    all.extend(cfg!(feature = "icu").then_some("icu"));
+    all.extend(if cfg!(feature = "jieba") { vec!["jieba", "jieba search_mode=off"] } else { vec![] });
+    all.extend(cfg!(feature = "chinese-convert").then_some("chinese_compatible convert=t2s"));
+    all.extend(if cfg!(all(feature = "jieba", feature = "chinese-convert")) { vec!["jieba convert=s2twp"] } else { vec![] });
+    all
 }
 
 #[test]
@@ -488,4 +493,65 @@ fn ngram_refusals() {
     }
     assert!(an("edge_ngram ngram=2,3 stem=english").stacks());
     assert!(!an("standard").stacks());
+}
+
+#[test]
+fn tokenizers_not_built_say_which_feature() {
+    let want = [("icu", "icu"), ("jieba", "jieba"), ("lindera_zh", "lindera-zh"), ("lindera_ja", "lindera-ja"), ("lindera_ko", "lindera-ko"), ("chinese_compatible convert=t2s", "chinese-convert")];
+    for (form, feature) in want {
+        let built = match feature {
+            "icu" => cfg!(feature = "icu"),
+            "jieba" => cfg!(feature = "jieba"),
+            "lindera-zh" => cfg!(feature = "lindera-zh"),
+            "lindera-ja" => cfg!(feature = "lindera-ja"),
+            "lindera-ko" => cfg!(feature = "lindera-ko"),
+            _ => cfg!(feature = "chinese-convert"),
+        };
+        if built {
+            assert!(form.parse::<Analyzer>().is_ok(), "{form}");
+            continue;
+        }
+        let (id, values) = refusal(form);
+        assert_eq!(id, "analyzer-not-built", "{form}");
+        assert_eq!(values[1], ("feature", feature.to_string()), "{form}");
+    }
+}
+
+#[cfg(feature = "icu")]
+#[test]
+fn icu_words() {
+    // dictionary segmentation; segments without a letter or digit are not tokens
+    assert_eq!(an("icu accents=preserve").terms("ภาษาไทย, hello!"), ["ภาษา", "ไทย", "hello"]);
+}
+
+#[cfg(feature = "jieba")]
+#[test]
+fn jieba_modes() {
+    let t = "南京市长江大桥";
+    assert_eq!(an("jieba search_mode=off").terms(t), ["南京市", "长江大桥"]);
+    let got: Vec<(String, u32)> = tokens("jieba", t).into_iter().map(|(t, _, inc)| (t, inc)).collect();
+    let want = [("南京", 1), ("京市", 0), ("南京市", 0), ("长江", 1), ("大桥", 0), ("长江大桥", 0)];
+    assert_eq!(got, want.map(|(t, i)| (t.to_string(), i)));
+    // a group whose every token is dropped is one dropped position
+    let dropped = "jieba stoplist=%E5%8D%97%E4%BA%AC%2C%E4%BA%AC%E5%B8%82%2C%E5%8D%97%E4%BA%AC%E5%B8%82"; // 南京,京市,南京市
+    assert_eq!(tokens(dropped, t)[0].2, 2);
+    assert!(an("jieba").stacks() && !an("jieba search_mode=off").stacks());
+}
+
+#[cfg(feature = "jieba")]
+#[test]
+fn jieba_highlight() {
+    // a word and its sub-words overlap: one highlighted range
+    let a = an("jieba");
+    let q = bitbm25::Query::parse(&a, "长江").unwrap();
+    let text = "南京市长江大桥";
+    assert_eq!(bitbm25::highlight(&a, &q, text), [9..15]);
+}
+
+#[cfg(feature = "chinese-convert")]
+#[test]
+fn convert_ranges() {
+    // 漢字 converts to 汉字 as one phrase: each character's range is the phrase's source bytes
+    assert_eq!(tokens("chinese_compatible convert=t2s", "漢字 x"), [tok("汉", 0..6, 1), tok("字", 0..6, 1), tok("x", 7..8, 1)]);
+    assert_eq!(an("chinese_compatible convert=t2s").to_string(), "chinese_compatible convert=t2s case=fold accents=fold maxtoken=256");
 }

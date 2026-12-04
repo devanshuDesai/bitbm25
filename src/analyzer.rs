@@ -96,7 +96,32 @@ impl Analyzer {
             Tokenizer::Literal => analysis::words::literal(text, |w, span| chain.push(w, span)),
             Tokenizer::Regex(ref p) => analysis::words::regex(text, p, |w, span| chain.push(w, span)),
             Tokenizer::SourceCode => analysis::words::source_code(text, |w, span| chain.push(w, span)),
-            Tokenizer::ChineseCompatible => analysis::words::chinese_compatible(text, |w, span| chain.push(w, span)),
+            Tokenizer::ChineseCompatible { convert: None } => analysis::words::chinese_compatible(text, |w, span| chain.push(w, span)),
+            #[cfg(feature = "chinese-convert")]
+            Tokenizer::ChineseCompatible { convert: Some(mode) } => {
+                let map = analysis::cjk::convert(text, mode);
+                analysis::words::chinese_compatible(&map.text, |w, span| chain.push(w, map.source_of(span)))
+            }
+            #[cfg(not(feature = "chinese-convert"))]
+            Tokenizer::ChineseCompatible { convert: Some(_) } => unreachable!("convert= is refused without chinese-convert"),
+            #[cfg(feature = "icu")]
+            Tokenizer::Icu => analysis::cjk::icu(text, |w, span| chain.push(w, span)),
+            #[cfg(feature = "jieba")]
+            Tokenizer::Jieba { search, convert } => {
+                let run = |text: &str, map: &dyn Fn(Range<usize>) -> Range<usize>, chain: &mut Chain<_>| {
+                    analysis::cjk::jieba(text, search, |w, span, first| if search { chain.push_group(w, map(span), first) } else { chain.push(w, map(span)) })
+                };
+                match convert {
+                    None => run(text, &|r| r, &mut chain),
+                    #[cfg(feature = "chinese-convert")]
+                    Some(mode) => {
+                        let map = analysis::cjk::convert(text, mode);
+                        run(&map.text, &|r| map.source_of(r), &mut chain)
+                    }
+                    #[cfg(not(feature = "chinese-convert"))]
+                    Some(_) => unreachable!("convert= is refused without chinese-convert"),
+                }
+            }
             Tokenizer::Ngram { min, max, prefix_only } => {
                 let map = analysis::ngram::SourceMap::fold(text, self.f.case_fold, self.f.accents);
                 analysis::ngram::ngram(&map, min.into(), max.into(), prefix_only, |g, span, first| chain.push_gram(g, span, first))
@@ -128,7 +153,12 @@ impl Analyzer {
     /// Whether this emits several tokens at one position (`ngram`, `edge_ngram`, Jieba's search
     /// mode): synonym runs over such tokens are undefined.
     pub fn stacks(&self) -> bool {
-        matches!(self.tok, Tokenizer::Ngram { .. } | Tokenizer::EdgeNgram { .. })
+        match self.tok {
+            Tokenizer::Ngram { .. } | Tokenizer::EdgeNgram { .. } => true,
+            #[cfg(feature = "jieba")]
+            Tokenizer::Jieba { search, .. } => search,
+            _ => false,
+        }
     }
 
     /// The most tokens one character of text can yield (1 unless this stacks tokens): `ngram`
@@ -136,6 +166,10 @@ impl Analyzer {
     pub(crate) fn stack_width(&self) -> usize {
         match self.tok {
             Tokenizer::Ngram { min, max, .. } | Tokenizer::EdgeNgram { min, max, .. } => usize::from(max - min) + 1,
+            // a word of n characters yields at most n - 1 two-character and n - 2 three-character
+            // sub-words, and itself
+            #[cfg(feature = "jieba")]
+            Tokenizer::Jieba { search: true, .. } => 3,
             _ => 1,
         }
     }

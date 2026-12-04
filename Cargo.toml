@@ -13,7 +13,10 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 crc32fast = "1.5.5"
+icu_segmenter = { version = "=2.3.0", optional = true }
+jieba-rs = { version = "=0.10.3", optional = true } # the version ParadeDB 0.26.6 ships
 memmap2 = "0.9.12"
+opencc-jieba-rs = { version = "0.9", default-features = false, optional = true }
 pyo3 = { version = "0.30", features = ["extension-module", "abi3-py312"], optional = true }
 regex = "1.11"
 regex-syntax = "0.8.5"
@@ -29,6 +32,10 @@ oracle = [] # the brute-force reference (`bitbm25::oracle`), for hosts' tests
 lab = [] # kernel experiments and composition reports (`bitbm25::lab`)
 python = ["dep:pyo3"]
 prof = [] # keeps hot functions out of line so a sampling profiler can tell them apart, and times ranked scans (lab phases)
+# Analysis tokenizers with large data, off by default (the analysis spec's "Build features"):
+icu = ["dep:icu_segmenter"] # ICU4X word segmentation, Unicode-3.0 data
+jieba = ["dep:jieba-rs"] # Jieba and its dictionary, MIT
+chinese-convert = ["dep:opencc-jieba-rs"] # OpenCC conversion tables, Apache-2.0
 
 [dev-dependencies]
 bitbm25 = { path = ".", features = ["oracle"] } # the conformance suite (tests/) uses the oracle
@@ -51,5 +58,5 @@ name = "lab"
 required-features = ["lab"]
 
 [lints.rust]
-# the analysis features (icu, jieba, chinese-convert, lindera-*) are named before they exist
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("icu", "jieba", "chinese-convert", "lindera-zh", "lindera-ja", "lindera-ko"))'] }
+# the Lindera features are named before they exist
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("lindera-zh", "lindera-ja", "lindera-ko"))'] }

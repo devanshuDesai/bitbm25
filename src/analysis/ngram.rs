@@ -39,6 +39,18 @@ impl SourceMap {
         self.chars[from].1.start..self.chars[to - 1].1.end
     }
 
+    /// The source bytes of the bytes `r` of `text` (a token's range in the rewritten text).
+    #[cfg_attr(not(feature = "chinese-convert"), allow(dead_code))]
+    pub(crate) fn source_of(&self, r: Range<usize>) -> Range<usize> {
+        let from = self.chars.partition_point(|c| c.0 < r.start);
+        let to = self.chars.partition_point(|c| c.0 < r.end);
+        if from >= to {
+            let at = self.chars.get(from).map_or_else(|| self.chars.last().map_or(0, |c| c.1.end), |c| c.1.start);
+            return at..at;
+        }
+        self.source(from, to)
+    }
+
     /// The bytes of `text` of the characters `from..to`.
     pub(crate) fn bytes(&self, from: usize, to: usize) -> Range<usize> {
         self.chars[from].0..self.chars.get(to).map_or(self.text.len(), |c| c.0)

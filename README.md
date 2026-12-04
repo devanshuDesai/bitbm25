@@ -305,6 +305,23 @@ Not yet:
 - **Background merging:** merges run inside `commit` and block adds, though not queries.
 - **Query language:** proximity and slop, fields, boosts, ranges, facets; TIN's dense-term elision.
 
+## Analysis data licences
+
+Analysis code and data from other projects, each under its own licence; full texts are in
+`licenses/analysis/`. Nothing is copied from ParadeDB or Lead (both AGPL), which are only run to
+make test fixtures.
+
+| What | Where it is used | Licence | Text |
+|---|---|---|---|
+| Lucene's `ASCIIFoldingFilter` table, as ported by Tantivy | `accents=ascii` (`src/analysis/ascii_fold.rs`) | Apache-2.0 (Lucene), MIT (Tantivy's port) | `LICENSE-APACHE`, `tantivy-MIT.txt` |
+| NLTK stopword lists, and stopwords-iso's Czech and Polish lists, through the `stop-words` crate | `stop=` | MIT (the crate and stopwords-iso), NLTK's data under Apache-2.0 | `stop-words-and-stopwords-iso.txt`, `LICENSE-APACHE` |
+| Czech (Dolamic, aggressive) and Polish (Yarovoy) stemmers, `tantivy-stemmers` | `stem=czech`, `stem=polish` | BSD-3-Clause | `tantivy-stemmers-BSD-3-Clause.txt` |
+| ICU4X word segmentation and its dictionaries, `icu_segmenter` | `icu` (cargo feature `icu`) | Unicode-3.0 | `icu4x-Unicode-3.0.txt` |
+| Jieba (`jieba-rs`) and its embedded dictionary (from Python jieba) | `jieba` (feature `jieba`) | MIT | `jieba-MIT.txt` |
+| OpenCC's conversion dictionaries, through `opencc-jieba-rs` | `convert=` (feature `chinese-convert`) | Apache-2.0 (dictionaries), MIT (the crate) | `opencc-dictionaries-Apache-2.0.txt`, `opencc-jieba-rs-MIT.txt` |
+
+Features that pull in large data are off by default; release packages enable them.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT)

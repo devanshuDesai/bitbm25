@@ -3,6 +3,7 @@
 //! path is monomorphic: no per-token dynamic dispatch, and scratch buffers are reused per value.
 
 pub(crate) mod ascii_fold;
+pub(crate) mod cjk;
 pub(crate) mod fold;
 pub(crate) mod form;
 pub(crate) mod lang;
@@ -33,7 +34,13 @@ pub(crate) enum Tokenizer {
     /// Identifier words (`camelCase`, `snake_case`, digits apart).
     SourceCode,
     /// CJK characters one by one, other alphanumeric runs whole.
-    ChineseCompatible,
+    ChineseCompatible { convert: Option<cjk::Convert> },
+    /// ICU4X word segmentation.
+    #[cfg(feature = "icu")]
+    Icu,
+    /// Jieba's words; in search mode a long word's sub-words too, stacked on it.
+    #[cfg(feature = "jieba")]
+    Jieba { search: bool, convert: Option<cjk::Convert> },
     /// Character n-grams of the whole folded value, stacked by start.
     Ngram { min: u8, max: u8, prefix_only: bool },
     /// Prefixes of words, stacked by word.
@@ -127,7 +134,9 @@ pub(crate) struct Chain<'a, F> {
     /// Only case and `Fold` accents, no stemmer, stopwords or drop filters: one folding pass.
     plain: bool,
     inc: u32,
-    /// Whether the current stacked group has emitted a token.
+    /// Whether a stacked group has started, and whether it has emitted a token.
+    #[cfg_attr(not(feature = "jieba"), allow(dead_code))]
+    group_open: bool,
     group_emitted: bool,
     buf: String,
     tmp: String,
@@ -138,7 +147,7 @@ impl<'a, F: FnMut(&str, Range<usize>, u32)> Chain<'a, F> {
     pub(crate) fn new(f: &'a Filters, out: F) -> Self {
         let plain = f.stem.is_none() && f.stops.is_empty() && !f.trim && f.accents != Accents::Ascii && !f.alnum_only && f.min_token == 0;
         let stemmer = f.stem.and_then(|i| lang::LANGUAGES[i].stem).map(lang::Stem::create);
-        Chain { f, stemmer, plain, inc: 1, group_emitted: false, buf: String::new(), tmp: String::new(), out }
+        Chain { f, stemmer, plain, inc: 1, group_open: false, group_emitted: false, buf: String::new(), tmp: String::new(), out }
     }
 
     /// Runs `word` (the bytes `span` of the value) through the filters and emits what is left. A
@@ -149,7 +158,7 @@ impl<'a, F: FnMut(&str, Range<usize>, u32)> Chain<'a, F> {
         let mut term = std::mem::take(&mut self.buf);
         if self.plain && !f.case_fold && f.accents == Accents::Preserve {
             // nothing to change (the whitespace tokenizer's default): no copy
-            self.emit(word, span);
+            self.emit_next(word, span);
             return;
         }
         if self.plain {
@@ -157,10 +166,10 @@ impl<'a, F: FnMut(&str, Range<usize>, u32)> Chain<'a, F> {
             if term.is_empty() {
                 self.inc += 1;
             } else {
-                self.emit(&term, span);
+                self.emit_next(&term, span);
             }
         } else if self.filter(word, &mut term) {
-            self.emit(&term, span);
+            self.emit_next(&term, span);
         } else {
             self.inc += 1;
         }
@@ -239,32 +248,63 @@ impl<'a, F: FnMut(&str, Range<usize>, u32)> Chain<'a, F> {
         self.buf = term;
     }
 
-    /// `term` under the long-token policy, at the pending increment.
-    fn emit(&mut self, term: &str, span: Range<usize>) {
+    /// A token of a stacked group (Jieba's search mode): filtered and cut as `push` does, but the
+    /// first emitted token of a group takes the pending increment and later ones (split chunks
+    /// included) 0; a group whose every token is dropped counts as one dropped position.
+    #[cfg_attr(not(feature = "jieba"), allow(dead_code))]
+    pub(crate) fn push_group(&mut self, word: &str, span: Range<usize>, first: bool) {
+        if first {
+            if self.group_open && !self.group_emitted {
+                self.inc += 1;
+            }
+            (self.group_open, self.group_emitted) = (true, false);
+        }
+        let mut term = std::mem::take(&mut self.buf);
+        if self.filter(word, &mut term) {
+            let inc = if self.group_emitted { 0 } else { self.inc };
+            if self.emit(&term, span, inc, 0) && !self.group_emitted {
+                (self.group_emitted, self.inc) = (true, 1);
+            }
+        }
+        self.buf = term;
+    }
+
+    /// `term` under the long-token policy: its first piece at increment `inc`, later pieces (a
+    /// split) at `cont`. Whether anything was emitted.
+    fn emit(&mut self, term: &str, span: Range<usize>, inc: u32, cont: u32) -> bool {
         let max = match self.f.max_token {
             Some(max) if term.len() > max => max,
             _ => {
-                let inc = std::mem::replace(&mut self.inc, 1);
-                return (self.out)(term, span, inc);
+                (self.out)(term, span, inc);
+                return true;
             }
         };
         match self.f.long {
-            Long::Discard => self.inc += 1,
+            Long::Discard => false,
             Long::Truncate => match long::truncate_end(term, max) {
-                0 => self.inc += 1,
+                0 => false,
                 end => {
-                    let inc = std::mem::replace(&mut self.inc, 1);
                     (self.out)(&term[..end], span, inc);
+                    true
                 }
             },
             Long::Split => {
-                let mut span = span;
-                let (out, inc) = (&mut self.out, &mut self.inc);
+                let (mut span, mut inc, out) = (span, inc, &mut self.out);
                 long::split(term, max, |chunk| {
-                    out(chunk, span.clone(), std::mem::replace(inc, 1));
+                    out(chunk, span.clone(), std::mem::replace(&mut inc, cont));
                     span = span.end..span.end;
                 });
+                true
             }
+        }
+    }
+
+    /// `term` at the pending increment, which it resets; a drop adds to it instead.
+    fn emit_next(&mut self, term: &str, span: Range<usize>) {
+        if self.emit(term, span, self.inc, 1) {
+            self.inc = 1;
+        } else {
+            self.inc += 1;
         }
     }
 }

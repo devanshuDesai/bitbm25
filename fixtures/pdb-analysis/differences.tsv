@@ -123,3 +123,8 @@ alpha_num_only	56	max-token-cap
 remove_short_3	46	length-after-normalization
 remove_short_3	56	max-token-cap
 no_lowercase	56	max-token-cap
+icu	56	max-token-cap
+jieba	56	max-token-cap
+jieba_no_search	56	max-token-cap
+jieba_t2s	56	max-token-cap
+chinese_compatible_t2s	56	max-token-cap
