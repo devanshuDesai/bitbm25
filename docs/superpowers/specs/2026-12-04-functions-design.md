@@ -264,7 +264,8 @@ returning the same content as indented text for people:
   search analyzer, and whether it became a term, a phrase or match-nothing (QL's rules), with the
   reason; for each pattern, fuzzy term and range its expansion (the first 100 terms and the count),
   computed by 0a's `expand` against the index's current parts; for every scored term `df` per field,
-  `N_f` and `avglen_f` (`Search::stats`); each term's weight by Query shape's additive rule and
+  `N_f` and `avglen_f` (`Search::stats`); each term's weight by Query shape's weight rule (`positive_weighted`: additive once foundation
+revision 5 carries it, first-occurrence until then) and
   whether it is pinned (part B; part A reports weights as `positive_weighted` returns them). A query
   that fails to parse returns `{"error": {"id", "span", "message", "hint"}}` instead of raising, so an
   agent can call it on any text.
@@ -400,7 +401,7 @@ not, and the term-edit pseudo-leaves listed as leaves of their own (`"field", "p
 `sum` is the sum of what is shown. Keys are documented and may grow, as ParadeDB says of its own.
 
 **`score_inspect`** ([ps-scoring] `tin.score_inspect`): the terms a `score` call with this policy
-would score for `query` on that field and their weights (Query shape's additive rule; minus stop
+would score for `query` on that field and their weights (`positive_weighted`, whichever rule it implements; minus stop
 words and dense terms when `dense_ratio` is given; then `term_add`/`term_replace` as above, which
 never re-add a stop word), without scanning, in term order. TIN's default `dense_ratio` is 0.10
 because `tin.score` elides by default; here it is NULL, matching `bitbm25.score`'s default (call 4),
@@ -587,7 +588,7 @@ workloads (top 10, 1 and 8 clients, Wikipedia) against pg_search where it has th
   `Query::parse_tin_field`, `pg/src/tinql.rs`'s `parse`.
 - From Analysis: `highlight::words` and its `STACKED_TOKENS` cap, token byte ranges, the analysis
   options and their resolution in `pg/src/options.rs`.
-- From Query shape (part B): `Query::positive_weighted` (additive), `Query::pinned_terms`,
+- From Query shape (part B): `Query::positive_weighted` (additive after foundation revision 5), `Query::pinned_terms`,
   `Query::parse_tin_leaf`, multi-source plans (for `max_score`).
 - From 0b: `bind_scores`, `Private`, `is_score_of`, `score_function` (`pg/src/scan/mod.rs`),
   `descriptor.rs`'s `encode` (which `score_stop_words` stays out of), `Inner` (`above`, `last`,
@@ -613,7 +614,7 @@ line in
 
 Part B owns: `src/rescore.rs` (new, one `mod` line); in its own files, the part-B declarations in
 `pg/src/sql.rs` (`score`'s new arguments, `max_score`, `explain_score`, `score_inspect`, the bound
-forms), the weights in `src/explain.rs` and `pg/src/inspect.rs` (Query shape's additive rule and
+forms), the weights in `src/explain.rs` and `pg/src/inspect.rs` (`positive_weighted`'s rule and
 pinning), and `more_like_this` in `pg/src/functions.rs`; and edits only these in other pieces' files:
 in `src/lib.rs`, the new `Search::without_scoring`; in
 `pg/src/scan/mod.rs`, `score_function`'s argument list; in `pg/src/scan/plan.rs`, `bind_scores`,
