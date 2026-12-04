@@ -95,7 +95,7 @@ def main():
         for who in order:
             dump = work / f"{who}-{len(pairs)}.tsv"
             dump.unlink(missing_ok=True)
-            sh([str(bins[who]), "run", str(work / f"{who}.seg"), str(queries), str(dump)])
+            sh([str(bins[who]), "run", str(work / f"{who}.seg"), str(queries), str(dump)], env={**os.environ, "REPS": "15"})
             run[who] = per_workload(dump)
         pairs.append(run)
         if len(pairs) < 5:

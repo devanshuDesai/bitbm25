@@ -124,6 +124,11 @@ thread_local! {
     pub(crate) static VARINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Bytes `put_varint` takes for `v`.
+fn varint_len(v: u64) -> usize {
+    (64 - (v | 1).leading_zeros() as usize).div_ceil(7)
+}
+
 fn get_varint(bytes: &[u8], pos: &mut usize) -> u64 {
     #[cfg(test)]
     VARINTS.with(|v| v.set(v.get() + 1));
@@ -151,13 +156,9 @@ impl Meta {
                 put_varint(out, tf as u64);
                 if let Some(p) = positions {
                     // their byte count first, so a lookup skips them in O(1)
-                    let (mut blob, mut last) = (Vec::new(), 0);
-                    for &x in &p[at..at + tf as usize] {
-                        put_varint(&mut blob, (x - last) as u64); // non-decreasing: gaps
-                        last = x;
-                    }
-                    put_varint(out, blob.len() as u64);
-                    out.extend_from_slice(&blob);
+                    let gaps = || p[at..at + tf as usize].iter().scan(0, |last, &x| Some(x - std::mem::replace(last, x))); // non-decreasing
+                    put_varint(out, gaps().map(|g| varint_len(g as u64)).sum::<usize>() as u64);
+                    gaps().for_each(|g| put_varint(out, g as u64));
                     at += tf as usize;
                 }
             }
@@ -2449,6 +2450,9 @@ pub struct Builder {
     ids: Vec<u64>,
     columns: Vec<(ColumnSpec, bool, Vec<Value<'static>>)>, // each column's spec, impurity and values
     pending: Vec<Value<'static>>, // the values of the row being added
+    lens: Vec<u32>,               // scratch: the row's emitted terms per field
+    exts: Vec<u32>,               // scratch: its positions' extent per field
+    key: Vec<u8>,                 // scratch: a lexicon key
 }
 
 /// One text field while building: its configuration, analyzer and per-row figures.
@@ -2504,6 +2508,9 @@ impl Builder {
             ids: Vec::new(),
             columns: Vec::new(),
             pending: Vec::new(),
+            lens: Vec::new(),
+            exts: Vec::new(),
+            key: Vec::new(),
         }
     }
 
@@ -2646,26 +2653,34 @@ impl Builder {
         let by_text = &mut self.by_text;
         by_text.clear();
         by_text.extend(0..spans.len() as u32);
-        by_text.sort_unstable_by(|&a, &b| {
-            let (x, y) = (&spans[a as usize], &spans[b as usize]);
-            x.2.cmp(&y.2).then_with(|| buf[x.0.clone()].cmp(&buf[y.0.clone()])).then(x.1.cmp(&y.1)).then(a.cmp(&b))
-        });
+        // by text, then token order: a field's tokens come after the previous field's, and in
+        // position order within it, so equal texts of one field are contiguous, positions ascending
+        by_text.sort_unstable_by(|&a, &b| buf[spans[a as usize].0.clone()].cmp(&buf[spans[b as usize].0.clone()]).then(a.cmp(&b)));
         let same = |a: &u32, b: &u32| {
             let (x, y) = (&spans[*a as usize], &spans[*b as usize]);
             x.2 == y.2 && buf[x.0.clone()] == buf[y.0.clone()]
         };
-        let mut lens = vec![0u32; self.fields.len()];
-        let mut ext = vec![0u32; self.fields.len()];
+        // per field: emitted terms and positions' extent (reused, no allocation per row)
+        let (lens, ext) = (&mut self.lens, &mut self.exts);
+        lens.clear();
+        lens.resize(self.fields.len(), 0);
+        ext.clear();
+        ext.resize(self.fields.len(), 0);
         for (_, p, f) in spans.iter() {
             lens[*f as usize] = lens[*f as usize].checked_add(1).ok_or_else(|| crate::refuse("builder-limit", "a row holds at most 2^32 - 1 terms"))?;
             ext[*f as usize] = ext[*f as usize].max(p.saturating_add(1));
         }
-        let mut k = Vec::new();
+        // one field: a term's key is its text, looked up in place
+        let mut k = std::mem::take(&mut self.key);
         let new_terms = by_text
             .chunk_by(same)
             .filter(|r| {
-                key(r[0], &mut k);
-                !self.terms.contains_key(&k)
+                if multi {
+                    key(r[0], &mut k);
+                    !self.terms.contains_key(&k)
+                } else {
+                    !self.terms.contains_key(buf[spans[r[0] as usize].0.clone()].as_bytes())
+                }
             })
             .count();
         if self.postings.len() + new_terms > NONE as usize {
@@ -2686,16 +2701,22 @@ impl Builder {
                 field.nulls.resize((row as usize + 1).div_ceil(64), 0);
                 field.nulls[row as usize / 64] |= (null as u64) << (row % 64);
             }
-            field.dl.push(lens[f]);
-            if ext[f] > lens[f] {
-                field.ext.push((row, ext[f]));
+            field.dl.push(self.lens[f]);
+            if self.exts[f] > self.lens[f] {
+                field.ext.push((row, self.exts[f]));
             }
         }
         for run in by_text.chunk_by(same) {
-            key(run[0], &mut k);
-            let term = match self.terms.get(&k) {
+            let found = if multi {
+                key(run[0], &mut k);
+                self.terms.get(&k)
+            } else {
+                self.terms.get(buf[spans[run[0] as usize].0.clone()].as_bytes())
+            };
+            let term = match found {
                 Some(&t) => t,
                 None => {
+                    key(run[0], &mut k);
                     self.postings.push(BuildTerm { bytes: Vec::new(), last: NONE });
                     self.held += k.len();
                     self.terms.insert(k.clone(), self.postings.len() as u32 - 1);
@@ -2718,6 +2739,7 @@ impl Builder {
             p.last = row;
             self.held += p.bytes.capacity() - cap;
         }
+        self.key = k;
         Ok(())
     }
 

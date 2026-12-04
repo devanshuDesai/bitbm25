@@ -5,7 +5,8 @@
 //!                                                       analyzer); prints build seconds and bytes
 //!   bench run <seg> <queries.tsv> <dump.tsv>             open the segment from bytes and verify it, as
 //!                                                       the extension does; one untimed pass, then
-//!                                                       every query's top-10 and count latency,
+//!                                                       every query's top-10 and count latency
+//!                                                       (best of $REPS passes, default 1),
 //!                                                       appended to <dump> as kind, mode, query, ms
 //!
 //! Query lines are `kind<TAB>words`, kind `or`, `and` or `phrase`.
@@ -82,17 +83,23 @@ fn run(seg: &str, queries: &str, dump: &str) -> std::io::Result<()> {
             std::hint::black_box(s.count(&mut AllVisible)?);
         }
     }
+    // each query's best of REPS passes (default 1): a microsecond query timed once is mostly noise
+    let reps: usize = std::env::var("REPS").ok().and_then(|r| r.parse().ok()).unwrap_or(1);
     let mut out = String::new();
     for (kind, ss) in &searches {
         for mode in ["top10", "count"] {
             for (i, s) in ss.iter().enumerate() {
-                let t0 = Instant::now();
-                if mode == "top10" {
-                    std::hint::black_box(s.top_k(10)?);
-                } else {
-                    std::hint::black_box(s.count(&mut AllVisible)?);
+                let mut best = f64::INFINITY;
+                for _ in 0..reps {
+                    let t0 = Instant::now();
+                    if mode == "top10" {
+                        std::hint::black_box(s.top_k(10)?);
+                    } else {
+                        std::hint::black_box(s.count(&mut AllVisible)?);
+                    }
+                    best = best.min(t0.elapsed().as_secs_f64() * 1e3);
                 }
-                out.push_str(&format!("{kind}\t{mode}\t{i}\t{:.6}\n", t0.elapsed().as_secs_f64() * 1e3));
+                out.push_str(&format!("{kind}\t{mode}\t{i}\t{best:.6}\n"));
             }
         }
     }
