@@ -532,4 +532,95 @@ mod tests {
         assert_eq!(Spi::get_one::<i32>("SELECT id FROM h WHERE title ==> 'needle'").unwrap(), Some(1));
         assert_eq!(Spi::get_one::<i32>("SELECT id FROM h WHERE body ==> 'beta'").unwrap(), Some(1));
     }
+
+    // ---- Task 12: multi-field, sparse, jsonb and array scoring ----
+
+    /// (ctid, score) of `sql`'s rows as a map.
+    fn scores(sql: &str) -> std::collections::BTreeMap<String, f32> {
+        Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<String>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap())).collect())
+    }
+
+    #[pg_test]
+    fn two_field_equals_two_single_indexes() {
+        fill_d();
+        // the same rows, one field each, each in its own single-field index (matched by id)
+        Spi::run(
+            "CREATE TABLE dt AS SELECT id, title FROM d; CREATE INDEX ON dt USING bitbm25 (title);
+             CREATE TABLE db AS SELECT id, body FROM d; CREATE INDEX ON db USING bitbm25 (body)",
+        )
+        .unwrap();
+        let by_id = scores("SELECT id::text, bitbm25.score(ctid) FROM d WHERE title ==> 't1' OR body ==> 'apple'");
+        let t = scores("SELECT id::text, bitbm25.score(ctid) FROM dt WHERE title ==> 't1'");
+        let b = scores("SELECT id::text, bitbm25.score(ctid) FROM db WHERE body ==> 'apple'");
+        let keys: BTreeSet<String> = t.keys().chain(b.keys()).cloned().collect();
+        assert_eq!(by_id.keys().cloned().collect::<BTreeSet<_>>(), keys, "the same rows");
+        for (id, s) in &by_id {
+            let want = t.get(id).copied().unwrap_or(0.0) + b.get(id).copied().unwrap_or(0.0);
+            assert_eq!(s.to_bits(), want.to_bits(), "id {id}: {s} vs {want}");
+        }
+        let both = scores("SELECT ctid::text, bitbm25.score(ctid) FROM d WHERE title ==> 't1' OR body ==> 'apple'");
+        let oracle = oracle_tree("d_idx", D_ROWS, &Pred::Or(vec![leaf("d_idx", 0, "t1"), leaf("d_idx", 1, "apple")]), &[]);
+        for (c, w) in oracle {
+            assert!(((both[&c] as f64) - w).abs() <= 1e-5 * w.abs().max(1e-9), "{c}");
+        }
+    }
+
+    #[pg_test]
+    fn sparse_field_statistics() {
+        Spi::run(
+            "CREATE TABLE sp (id int, title text, body text);
+             INSERT INTO sp SELECT i, CASE WHEN i % 20 = 0 THEN 'rare w' || (i % 3) END, 'common ' || i FROM generate_series(1, 2000) i;
+             CREATE INDEX sp_idx ON sp USING bitbm25 (title, body)",
+        )
+        .unwrap();
+        let want = oracle_tree("sp_idx", "SELECT ctid, title, body FROM sp", &leaf("sp_idx", 0, "w1"), &[]);
+        assert!(!want.is_empty());
+        same(&got("SELECT ctid::text, bitbm25.score(ctid)::float8 FROM sp WHERE title ==> 'w1'"), &want, true);
+        // N_f is the 100 non-NULL titles: the score of a term in every title is idf(N_f = df) = ln(1 + 0.5 / (df + 0.5))-based
+        let all = got("SELECT ctid::text, bitbm25.score(ctid)::float8 FROM sp WHERE title ==> 'rare'");
+        assert_eq!(all.len(), 100);
+        same(&all, &oracle_tree("sp_idx", "SELECT ctid, title, body FROM sp", &leaf("sp_idx", 0, "rare"), &[]), true);
+    }
+
+    #[pg_test]
+    fn jsonb_text_subfield() {
+        Spi::run(
+            r#"CREATE TABLE jt (id int, meta jsonb);
+             INSERT INTO jt VALUES (1, '{"color": "red car"}'), (2, '{"color": "blue"}'), (3, '{"color": 5}'), (4, '{"color": {"x": "red"}}'),
+                 (5, '{"color": ["red", "green"]}'), (6, '{"size": "red"}'), (7, '{"color": null}'), (8, '{"color": true}');
+             CREATE INDEX jt_idx ON jt USING bitbm25 (meta)"#,
+        )
+        .unwrap();
+        let d = desc_of("jt_idx");
+        let f = d.engine_schema().fields[d.path_field(d.paths.iter().position(|p| p.path == ["color"]).unwrap()) as usize].clone();
+        for term in ["red", "5", "x", "true", "blue"] {
+            let m = bitbm25::Query::parse_tin(&f.analyzer, term).unwrap().matcher().unwrap();
+            let want: Vec<i32> = Spi::connect(|c| {
+                c.select("SELECT id, meta #>> '{color}' FROM jt ORDER BY id", None, &[])
+                    .unwrap()
+                    .filter_map(|r| {
+                        let text = r.get::<String>(2).unwrap()?;
+                        m.matches_value(&f.analyzer, f.gaps, bitbm25::TextValue::One(&text)).then(|| r.get::<i32>(1).unwrap().unwrap())
+                    })
+                    .collect()
+            });
+            let got: Vec<i32> = Spi::connect(|c| c.select(&format!("SELECT id FROM jt WHERE meta->>'color' ==> '{term}' ORDER BY id"), None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect());
+            assert_eq!(got, want, "{term}");
+        }
+    }
+
+    #[pg_test]
+    fn text_array_field() {
+        Spi::run(
+            r#"CREATE TABLE ta (id int, tags text[]);
+             INSERT INTO ta VALUES (1, '{a,b}'), (2, '{"a b"}'), (3, '{a}'), (4, '{b,c}'), (5, '{}'), (6, NULL), (7, '{c,NULL,a}');
+             CREATE INDEX ta_idx ON ta USING bitbm25 (tags)"#,
+        )
+        .unwrap();
+        let ids = |q: &str| Spi::connect(|c| c.select(&format!("SELECT id FROM ta WHERE tags ==> '{q}' ORDER BY id"), None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect::<Vec<i32>>());
+        assert_eq!(ids("a"), [1, 2, 3, 7]);
+        assert_eq!(ids("a b"), [1, 2], "an element pair and one element alike");
+        let want = oracle_tree("ta_idx", "SELECT ctid, tags FROM ta", &leaf("ta_idx", 0, "a b"), &[]);
+        same(&got("SELECT ctid::text, bitbm25.score(ctid)::float8 FROM ta WHERE tags ==> 'a b'"), &want, true);
+    }
 }
