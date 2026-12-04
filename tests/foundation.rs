@@ -1012,3 +1012,92 @@ mod order {
         assert!(base().order(vec![SortKey::Score, col(0, false, false), col(1, false, false), col(2, false, false)]).is_err());
     }
 }
+
+mod score_range {
+    use super::*;
+    use bitbm25::{FieldStats, Query};
+
+    fn parts() -> Vec<Part> {
+        let mut b = Builder::new(BuildOptions::default()).unwrap();
+        for i in 0..2_000u64 {
+            b.add(i, if i % 3 == 0 { "a b" } else { "b c" }).unwrap();
+        }
+        vec![Part::new(b.finish().unwrap(), None)]
+    }
+
+    fn boosted(w: &[f32]) -> Query {
+        w.iter().fold(Query::Term("a".into()), |q, &w| Query::Boost(Box::new(q), w))
+    }
+
+    #[test]
+    fn non_finite_weights_are_refused() {
+        let p = parts();
+        let refused = |q: Query| {
+            let r = Search::new(p.clone(), q.clone()).and_then(|s| s.top_k(10));
+            assert_eq!(r.err().map(|e| e.kind()), Some(std::io::ErrorKind::InvalidInput), "{q:?}");
+        };
+        refused(boosted(&[f32::NAN]));
+        refused(boosted(&[f32::INFINITY]));
+        refused(boosted(&[3e38, 3e38]));
+        // a product that overflows f64 to infinity, then times zero: NaN
+        let mut w = vec![0.0f32];
+        w.extend([1e38f32; 10]); // multiplied from the outside in: infinity, then times the inner zero
+        refused(boosted(&w));
+        refused(Query::Or(vec![boosted(&w), Query::Term("b".into())]));
+    }
+
+    #[test]
+    fn outside_statistics_are_checked() {
+        let p = parts();
+        let q = boosted(&[1e37]); // within range over 2,000 rows
+        let s = Search::new(p.clone(), q).unwrap();
+        assert!(s.top_k(1).is_ok());
+        let mut st = s.stats().unwrap();
+        // a collection of 1e19 rows: idf up to about 45, past f32 with this boost
+        st.fields.get_mut(&0).unwrap().rows = 10_000_000_000_000_000_000;
+        assert_eq!(s.clone().with_stats(st.clone()).top_k(1).err().map(|e| e.kind()), Some(std::io::ErrorKind::InvalidInput));
+        // statistics that contradict themselves
+        let plain = Search::new(p, Query::Term("a".into())).unwrap();
+        let mut bad = plain.stats().unwrap();
+        let f: &mut FieldStats = bad.fields.get_mut(&0).unwrap();
+        f.df.insert("a".into(), f.rows + 1);
+        assert_eq!(plain.clone().with_stats(bad).top_k(1).err().map(|e| e.kind()), Some(std::io::ErrorKind::InvalidInput));
+        let mut empty = plain.stats().unwrap();
+        let f = empty.fields.get_mut(&0).unwrap();
+        (f.rows, f.total_len) = (0, 5);
+        assert!(plain.with_stats(empty).top_k(1).is_err());
+    }
+}
+
+mod limit_zero {
+    use super::*;
+    use bitbm25::{ColumnKind, ColumnSpec, Query};
+
+    struct At(Option<SortTuple>);
+    impl SharedThreshold for At {
+        fn get(&self) -> Option<SortTuple> {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn k_zero_is_empty() {
+        let s = Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(ColumnKind::Int, false)]);
+        let mut o = BuildOptions::default();
+        o.schema = Some(s);
+        let mut b = Builder::new(o).unwrap();
+        for i in 0..300u64 {
+            b.add_row(i, &[Some(bitbm25::TextValue::One("a b"))], &[Value::Int(i as i64 % 7)]).unwrap();
+        }
+        let parts = vec![Part::new(b.finish().unwrap(), None)];
+        let leaf = || Search::new(parts.clone(), Query::Term("a".into())).unwrap();
+        let col = || leaf().order(vec![SortKey::Column { col: 0, desc: false, nulls_first: false }]).unwrap();
+        let tree = || Search::new(parts.clone(), Pred::Or(vec![Query::Term("a".into()).into(), Pred::True])).unwrap();
+        for s in [leaf(), col(), tree()] {
+            assert!(s.top_k(0).unwrap().is_empty());
+            assert_eq!(s.clone().bounded(0, Arc::new(At(None))).count(), 0);
+            let some = SortTuple { keys: vec![SortValue::Score(1.0)], id: 3 };
+            assert_eq!(s.clone().bounded(0, Arc::new(At(Some(some)))).count(), 0);
+        }
+    }
+}

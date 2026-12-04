@@ -419,6 +419,9 @@ impl Search {
 
     /// `top_k`, pruned or not, with each hit's leaf results into `truths` (the general path).
     fn ranked(&self, k: usize, prune: bool, truths: Option<&mut HashMap<u64, Vec<Truth>>>) -> io::Result<Vec<(u64, f32)>> {
+        if let Some(ext) = &self.ext {
+            check_ext(ext, &self.alt, &views(&self.parts))?;
+        }
         if !self.keys.is_empty() {
             return Ok(self.ranked_tuples(k, prune, None, None, truths)?.into_iter().map(|(t, s)| (t.id, s)).collect());
         }
@@ -482,7 +485,7 @@ impl Search {
     /// sort tuple sorts strictly after `shared`'s may be skipped. Rows equal to it never are.
     pub fn bounded(self, k: usize, shared: Arc<dyn SharedThreshold>) -> Cursor {
         let mut c = self.cursor();
-        (c.k, c.shared, c.by_tuple) = (k.max(1), Some(shared), true);
+        (c.k, c.shared, c.by_tuple, c.done) = (k, Some(shared), true, k == 0); // LIMIT 0: nothing
         c
     }
 
@@ -494,6 +497,12 @@ impl Search {
     /// The best `k` rows by full sort tuple, strictly after `after` and none strictly after
     /// `floor`, with their scores (and the general path's leaf results into `truths`).
     fn ranked_tuples(&self, k: usize, prune: bool, after: Option<&SortTuple>, floor: Option<&SortTuple>, truths: Option<&mut HashMap<u64, Vec<Truth>>>) -> io::Result<Vec<(SortTuple, f32)>> {
+        if let Some(ext) = &self.ext {
+            check_ext(ext, &self.alt, &views(&self.parts))?;
+        }
+        if k == 0 {
+            return Ok(Vec::new());
+        }
         let latch = self.latch();
         latch.check()?;
         let mut top = TupleTop::new(self.sort_keys(), k);
@@ -818,7 +827,7 @@ impl TupleTop {
 
     /// The k-th tuple, once there are k.
     pub(crate) fn kth(&self) -> Option<&SortTuple> {
-        (self.heap.len() == self.k).then(|| &self.heap.peek().expect("k > 0 rows").0)
+        self.heap.peek().filter(|_| self.heap.len() == self.k).map(|r| &r.0)
     }
 
     pub(crate) fn push(&mut self, t: SortTuple, score: f32) {
@@ -879,7 +888,11 @@ fn score_range(p: &Pred, rows: usize, k1p1: &dyn Fn(u16) -> f64) -> io::Result<(
             Pred::Leaf { weight: Weighting::Constant(c), .. } => ((*c as f64).max(0.0), (*c as f64).min(0.0)),
             Pred::Leaf { field, query, .. } => {
                 let most = idf * k1p1(*field);
-                query.positive_weighted().iter().fold((0.0, 0.0), |(hi, lo), &(_, w)| (hi + (w * most).max(0.0), lo + (w * most).min(0.0)))
+                // a weight or product that isn't finite (an overflow, times zero: NaN) is out of range
+                query.positive_weighted().iter().fold((0.0, 0.0), |(hi, lo), &(_, w)| match w * most {
+                    x if !x.is_finite() => (f64::INFINITY, f64::NEG_INFINITY),
+                    x => (hi + x.max(0.0), lo + x.min(0.0)),
+                })
             }
             Pred::And(ps) | Pred::Or(ps) => ps.iter().map(|p| range(p, idf, k1p1)).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1)),
             Pred::Not(p) => range(p, idf, k1p1),
@@ -888,10 +901,48 @@ fn score_range(p: &Pred, rows: usize, k1p1: &dyn Fn(u16) -> f64) -> io::Result<(
         }
     }
     let (hi, lo) = range(p, idf, k1p1);
+    range_ok(hi, lo)
+}
+
+fn range_ok(hi: f64, lo: f64) -> io::Result<(f64, f64)> {
     if !(hi <= f32::MAX as f64 && lo >= -(f32::MAX as f64)) {
         return Err(bad_input(format!("the query's weights take its scores past what an f32 holds ({lo:e} to {hi:e})")));
     }
     Ok((hi, lo))
+}
+
+/// Statistics from outside, checked before they score: per field, no df above its rows, no
+/// length without rows; and the plan's score range under the rows they claim (a larger
+/// collection raises idf) still within f32.
+fn check_ext(ext: &CollectionStats, plan: &pred::PredPlan, segs: &[SegView]) -> io::Result<()> {
+    for (f, st) in &ext.fields {
+        if st.df.values().any(|&d| d > st.rows) || (st.rows == 0 && st.total_len != 0) {
+            return Err(bad_input(format!("the collection statistics of field {f} contradict themselves: a df above its {} rows, or length without rows", st.rows)));
+        }
+    }
+    let rows = ext.fields.values().map(|st| st.rows).max().unwrap_or(0) as f64;
+    let idf = (1.0 + (rows + 0.5) / 0.5).ln();
+    let k1p1 = |f: u16| segs.iter().find_map(|(s, _)| s.fields.get(f as usize)).map_or(2.2, |fd| fd.stats.params.k1 + 1.0);
+    fn range(n: &pred::PNode, plan: &pred::PredPlan, idf: f64, k1p1: &dyn Fn(u16) -> f64) -> (f64, f64) {
+        match n {
+            pred::PNode::Leaf(i) => {
+                let leaf = &plan.leaves[*i];
+                match leaf.weight {
+                    Weighting::Constant(c) => ((c as f64).max(0.0), (c as f64).min(0.0)),
+                    _ => leaf.positive.iter().fold((0.0, 0.0), |(hi, lo), &(_, w)| match w * idf * k1p1(leaf.field) {
+                        x if !x.is_finite() => (f64::INFINITY, f64::NEG_INFINITY),
+                        x => (hi + x.max(0.0), lo + x.min(0.0)),
+                    }),
+                }
+            }
+            pred::PNode::And(ks) | pred::PNode::Or(ks) => ks.iter().map(|k| range(k, plan, idf, k1p1)).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1)),
+            pred::PNode::Not(k) => range(k, plan, idf, k1p1),
+            pred::PNode::DisMax(ks) => ks.iter().map(|k| range(k, plan, idf, k1p1)).fold((0.0, 0.0), |a, b| (a.0.max(b.0), a.1.min(b.1))),
+            _ => (0.0, 0.0),
+        }
+    }
+    let (hi, lo) = range(&plan.root, plan, idf, &k1p1);
+    range_ok(hi, lo).map(drop)
 }
 
 /// Runs a `Pred` tree's plan over every segment into an unscored sink.
