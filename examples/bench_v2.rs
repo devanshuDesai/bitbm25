@@ -6,11 +6,15 @@
 //! Each line's words go round-robin to two fields (the order field gets the first and third and
 //! ...); the sparse index keeps field 1 on every tenth row only; every row has an Int column
 //! `i % 1000`. Prints qps and p99 per workload, one timed pass after an untimed one.
+//!
+//! Then the query language's workloads (piece 1+2), on a one-field index with positions over the
+//! same rows: TINQL built from each query's words (w0, w1, ...), a query skipped where it has too
+//! few words.
 
 use std::io::{BufRead, BufReader};
 use std::time::Instant;
 
-use bitbm25::{AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, FieldSpec, Filter, Part, Pred, Query, Schema, SchemaId, Search, SortKey, TextValue, Value, Weighting};
+use bitbm25::{AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, FieldSpec, Filter, Part, PositionGaps, Pred, Query, Schema, SchemaId, Search, SortKey, TextValue, TinqlOptions, Value, Weighting};
 
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -139,5 +143,50 @@ fn main() -> std::io::Result<()> {
     time("one-field/or-of-leaves", &two, &|q| Pred::Or(q.iter().map(|w| leaf(0, std::slice::from_ref(w))).collect()))?;
     time("one-field/and-leaf", &two, &|q| Pred::Leaf { field: 0, query: Query::And(q.iter().cloned().map(Query::Term).collect()), weight: Weighting::Bm25 })?;
     time("one-field/and-of-leaves", &two, &|q| Pred::And(q.iter().map(|w| leaf(0, std::slice::from_ref(w))).collect()))?;
+    drop((two, sparse));
+
+    // TINQL workloads: one field, positions on, every row whole
+    let one = {
+        let mut o = BuildOptions::default();
+        (o.analyzer, o.positions) = (Analyzer::whitespace(), true);
+        let mut b = Builder::new(o)?;
+        for (i, line) in lines.iter().enumerate() {
+            b.add(i as u64, line)?;
+        }
+        vec![Part::new(b.finish()?, None)]
+    };
+    let tinql = |name: &str, make: &dyn Fn(&[String]) -> Option<String>| -> std::io::Result<()> {
+        let parse = |text: String| Query::parse_tin_field(&Analyzer::whitespace(), PositionGaps::Collapse, &text, &TinqlOptions::default());
+        let opts = { let mut o = TinqlOptions::default(); o.fuzzy_transpositions = true; o };
+        let parse_t = |text: String| Query::parse_tin_field(&Analyzer::whitespace(), PositionGaps::Collapse, &text, &opts);
+        let fuzzy = name.contains('~');
+        time(name, &one, &|q| {
+            // a query with too few words gets a field that doesn't exist, so the workload skips it
+            match make(q).and_then(|t| if fuzzy { parse_t(t).ok() } else { parse(t).ok() }) {
+                Some(query) => Pred::Leaf { field: 0, query, weight: Weighting::Bm25 },
+                None => Pred::Leaf { field: 999, query: Query::Or(vec![]), weight: Weighting::Bm25 },
+            }
+        })
+    };
+    let w = |q: &[String], n: usize| (q.len() >= n).then(|| q[..n].to_vec());
+    let head = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+    let tail = |s: &str, n: usize| { let c: Vec<char> = s.chars().collect(); c[c.len().saturating_sub(n)..].iter().collect::<String>() };
+    tinql("tin/phrase2", &|q| w(q, 2).map(|w| format!("\"{} {}\"", w[0], w[1])))?;
+    tinql("tin/phrase3", &|q| w(q, 3).map(|w| format!("\"{} {} {}\"", w[0], w[1], w[2])))?;
+    tinql("tin/slop2", &|q| w(q, 2).map(|w| format!("\"{} {}\"~2", w[0], w[1])))?;
+    tinql("tin/near5", &|q| w(q, 2).map(|w| format!("{} NEAR/5 {}", w[0], w[1])))?;
+    tinql("tin/then0-then3", &|q| w(q, 3).map(|w| format!("{} THEN/0 {} THEN/3 {}", w[0], w[1], w[2])))?;
+    tinql("tin/near10-in-first100", &|q| w(q, 2).map(|w| format!("({} NEAR/10 {}) IN FIRST 100 WORDS", w[0], w[1])))?;
+    tinql("tin/enclosed-by-near20", &|q| w(q, 3).map(|w| format!("{} ENCLOSED BY ({} NEAR/20 {})", w[0], w[1], w[2])))?;
+    tinql("tin/phrase-prefix", &|q| w(q, 2).filter(|w| w[1].chars().count() >= 3).map(|w| format!("\"{} [{}*]\"", w[0], head(&w[1], 3))))?;
+    tinql("tin/prefix4", &|q| w(q, 1).filter(|w| w[0].chars().count() >= 4).map(|w| format!("{}*", head(&w[0], 4))))?;
+    tinql("tin/suffix3", &|q| w(q, 1).filter(|w| w[0].chars().count() >= 3).map(|w| format!("*{}", tail(&w[0], 3))))?;
+    tinql("tin/matches", &|q| w(q, 1).filter(|w| w[0].chars().count() >= 3).map(|w| { let c: Vec<char> = w[0].chars().collect(); format!("MATCHES {}{}?{}", c[..1].iter().collect::<String>(), c[1], c[2..].iter().collect::<String>()) }))?;
+    tinql("tin/range", &|q| w(q, 1).map(|w| { let mut hi: Vec<char> = w[0].chars().collect(); let last = hi.len() - 1; hi[last] = char::from_u32(hi[last] as u32 + 1).unwrap_or(hi[last]); format!("{} TO {}", w[0], hi.iter().collect::<String>()) }))?;
+    tinql("tin/fuzzy2~", &|q| w(q, 1).filter(|w| w[0].chars().count() >= 4).map(|w| format!("{}~2", w[0])))?;
+    tinql("tin/a*", &|q| w(q, 1).map(|w| format!("{}*", head(&w[0], 1))))?;
+    tinql("tin/a*-near3-b*", &|q| w(q, 2).map(|w| format!("{}* NEAR/3 {}*", head(&w[0], 1), head(&w[1], 1))))?;
+    tinql("tin/near5-chain-within30", &|q| w(q, 4).map(|w| format!("({} NEAR/5 {} NEAR/5 {} NEAR/5 {}) WITHIN 30", w[0], w[1], w[2], w[3])))?;
+    tinql("tin/list5-near10-list3", &|q| w(q, 4).map(|w| format!("[{} {} {}] NEAR/10 [{} {}]", w[0], w[1], w[2], w[3], q[q.len() - 1])))?;
     Ok(())
 }
