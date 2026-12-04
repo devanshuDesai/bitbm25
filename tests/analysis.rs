@@ -668,6 +668,30 @@ mod synonyms {
     }
 
     #[test]
+    fn huge_alternative_lists_refuse_quickly() {
+        // one left side with 200,000 alternatives, half of them repeated: loading dedups as it
+        // goes, and the run is refused at once
+        let alts: Vec<String> = (0..200_000).map(|i| format!("x{}", i % 100_000)).collect();
+        let rule = format!("a => {}", alts[..250].join(", "));
+        let rules: Vec<String> = (0..800).map(|k| format!("a => {}", alts[k * 250..(k + 1) * 250].join(", "))).chain([rule]).collect();
+        let rules: Vec<Option<&str>> = rules.iter().map(|r| Some(r.as_str())).collect();
+        let t = std::time::Instant::now();
+        let e = expand_synonyms(&an("standard"), true, "a", &rules, SynonymMode::All, 4096).unwrap_err();
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+        match bitbm25::diagnostic(&e) {
+            Some(bitbm25::Diagnostic::Refused { id, values, .. }) => {
+                assert_eq!(*id, "synonym-too-many-alternatives");
+                assert_eq!(values[1], ("needed", "more than 4096".to_string()));
+            }
+            d => panic!("{d:?}"),
+        }
+        // duplicates count once: 300 rules repeating the same 10 alternatives fit in 11
+        let same: Vec<String> = (0..300).map(|_| format!("a => {}", (0..10).map(|i| format!("y{i}")).collect::<Vec<_>>().join(", "))).collect();
+        let same: Vec<Option<&str>> = same.iter().map(|r| Some(r.as_str())).collect();
+        assert_eq!(expand_synonyms(&an("standard"), true, "a", &same, SynonymMode::All, 10).unwrap().matches('"').count(), 20);
+    }
+
+    #[test]
     fn many_rules_take_linear_time() {
         let rules: Vec<String> = (0..100_000).map(|i| format!("w{i}, v{i}")).collect();
         let rules: Vec<Option<&str>> = rules.iter().map(|r| Some(r.as_str())).collect();
