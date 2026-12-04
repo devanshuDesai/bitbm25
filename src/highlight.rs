@@ -62,7 +62,12 @@ pub fn snippet(analyzer: &Analyzer, q: &Query, text: &str, max_bytes: usize, bef
 /// ranges that overlap or nest: those are cut into the pieces between every range's ends, each
 /// lit if a lit token covers it, and lit pieces that touch are merged, so `highlight` and
 /// `snippet` see non-overlapping words and never light a gram the query didn't.
+///
+/// With a stacking analyzer only a prefix of `text` is read, short enough to yield at most
+/// `STACKED_TOKENS` tokens (an n-gram field yields up to `max - min + 1` per character), so time
+/// and memory are bounded whatever the text and the query; words past it are not highlighted.
 fn words(analyzer: &Analyzer, q: &Query, text: &str) -> (Vec<Range<usize>>, Vec<bool>) {
+    let text = if analyzer.stacks() { prefix(text, STACKED_TOKENS / analyzer.stack_width()) } else { text };
     // ponytail: a String per word, so a call holds about 100 bytes per word of the text; ids for the
     // row's distinct terms would hold less, if hosts pass texts of many megabytes.
     let (mut terms, mut spans, mut at) = (Vec::new(), Vec::new(), Vec::new());
@@ -83,6 +88,13 @@ fn words(analyzer: &Analyzer, q: &Query, text: &str) -> (Vec<Range<usize>>, Vec<
     let mut matchers: Vec<Pattern> = patterns.iter().filter_map(|p| p.pattern().ok().flatten()).collect();
     let mut lit: Vec<bool> =
         terms.iter().map(|term| single.contains(term.as_str()) || matchers.iter_mut().any(|m| m.matches(term.as_bytes()))).collect();
+    // which tokens stand at each (position, term), built once for every phrase
+    let mut by_pos: std::collections::HashMap<(u32, &str), Vec<usize>> = std::collections::HashMap::new();
+    if stacked && !phrases.is_empty() {
+        for (i, t) in terms.iter().enumerate() {
+            by_pos.entry((at[i], t.as_str())).or_default().push(i);
+        }
+    }
     for phrase in phrases {
         if !stacked {
             // places can overlap: each word is lit once, from where the last place's words end
@@ -94,11 +106,7 @@ fn words(analyzer: &Analyzer, q: &Query, text: &str) -> (Vec<Range<usize>>, Vec<
             continue;
         }
         // ponytail: with stacked tokens a phrase is checked at every position its first word
-        // holds, the phrase's length times that in the worst case
-        let mut by_pos: std::collections::HashMap<(u32, &str), Vec<usize>> = std::collections::HashMap::new();
-        for (i, t) in terms.iter().enumerate() {
-            by_pos.entry((at[i], t.as_str())).or_default().push(i);
-        }
+        // holds, the phrase's length times that in the worst case (bounded by STACKED_TOKENS)
         let Some(first) = phrase.first() else { continue };
         for i in (0..terms.len()).filter(|&i| terms[i] == *first) {
             let found = (0..phrase.len()).all(|k| by_pos.contains_key(&(at[i] + k as u32, phrase[k].as_str())));
@@ -113,6 +121,18 @@ fn words(analyzer: &Analyzer, q: &Query, text: &str) -> (Vec<Range<usize>>, Vec<
         return (spans, lit);
     }
     partition(&spans, &lit)
+}
+
+/// The most tokens `words` reads from a stacking analyzer's text (about 40 bytes each).
+const STACKED_TOKENS: usize = 1 << 20;
+
+/// The longest prefix of `text` of at most `bytes` bytes that ends on a character boundary.
+fn prefix(text: &str, bytes: usize) -> &str {
+    let mut end = bytes.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// Overlapping token ranges cut into ascending, non-overlapping pieces (empty ranges dropped),
@@ -380,6 +400,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn stacked_highlights_are_bounded() {
+        // a long text, the widest n-grams, and a query of many phrases: bounded time, and nothing
+        // lit past the prefix read
+        let a: Analyzer = "ngram ngram=1,255".parse().unwrap();
+        let text = "abcdefghij ".repeat(100_000);
+        let phrases: Vec<String> = (0..50).map(|i| format!("\"{}\"", &"abcdefghij"[i % 5..i % 5 + 3])).collect();
+        let q = Query::parse(&Analyzer::default(), &phrases.join(" OR ")).unwrap();
+        let start = std::time::Instant::now();
+        let lit = highlight(&a, &q, &text);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
+        assert!(!lit.is_empty() && lit.iter().all(|r| r.end <= STACKED_TOKENS / 255));
+        // a text inside the budget is read whole: the same answer as before the bound
+        let small = "abcdefghij ".repeat(10);
+        let q = Query::parse(&Analyzer::default(), "def").unwrap();
+        assert_eq!(highlight(&a, &q, &small).len(), 10);
     }
 
     #[test]

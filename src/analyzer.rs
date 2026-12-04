@@ -131,6 +131,15 @@ impl Analyzer {
         matches!(self.tok, Tokenizer::Ngram { .. } | Tokenizer::EdgeNgram { .. })
     }
 
+    /// The most tokens one character of text can yield (1 unless this stacks tokens): `ngram`
+    /// and `edge_ngram` emit up to `max - min + 1` grams per character.
+    pub(crate) fn stack_width(&self) -> usize {
+        match self.tok {
+            Tokenizer::Ngram { min, max, .. } | Tokenizer::EdgeNgram { min, max, .. } => usize::from(max - min) + 1,
+            _ => 1,
+        }
+    }
+
     /// The longest term in bytes, if `maxtoken` cuts longer ones.
     #[allow(dead_code)] // for wave 2's query language (piece 1+2)
     pub(crate) fn max_token(&self) -> Option<usize> {
