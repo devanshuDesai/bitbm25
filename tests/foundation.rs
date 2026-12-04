@@ -38,18 +38,6 @@ mod stubs {
         assert!(hit >= 10, "only {hit} queries matched: a weak test");
     }
 
-    #[test]
-    fn unbuilt_is_unsupported() {
-        let parts = vec![Part::new(segment(&oracle::corpus(100, 1, 10)), None)];
-        let unsupported = |r: io::Result<()>| assert_eq!(r.unwrap_err().kind(), io::ErrorKind::Unsupported);
-        let s = || Search::new(parts.clone(), bitbm25::Query::Term("t0".into())).unwrap();
-        unsupported(s().aggregate(&[Agg::Count(None)], &[], &mut AllVisible).map(drop));
-        assert!(s().order(vec![SortKey::Score]).is_ok());
-        let mut c = s().cursor();
-        assert!(c.next().is_some());
-        assert_eq!(c.leaves(), [Truth::True]);
-    }
-
     /// A host from before contract v2: only the three original methods.
     struct Odd;
     impl Visibility for Odd {
@@ -349,8 +337,11 @@ mod pred {
         let search = Search::new(parts, not_x).unwrap();
         assert_eq!(ids(&search), [2, 4].into());
         // and through the cursor (task 11)
-        let streamed: BTreeSet<u64> = search.cursor().map(|h| h.unwrap().0).collect();
+        let streamed: BTreeSet<u64> = search.clone().cursor().map(|h| h.unwrap().0).collect();
         assert_eq!(streamed, [2, 4].into());
+        // and through the aggregate (task 13)
+        let out = search.aggregate(&[Agg::Count(None)], &[], &mut AllVisible).unwrap();
+        assert_eq!(out.groups[0].rows, 2);
     }
 
     fn only_cmp_and_isnull(p: &Pred) -> bool {
@@ -469,6 +460,11 @@ mod columns {
             let want = oracle::search(&rows, &s, &p, &[]);
             assert_eq!(search.count(&mut AllVisible).unwrap(), want.len() as u64, "{p:?}");
             matched += !want.is_empty() as usize;
+            // and the cursor and aggregate (tasks 11 and 13)
+            let ids: Vec<u64> = search.clone().cursor().map(|h| h.unwrap().0).collect();
+            assert_eq!(ids, want.iter().map(|h| h.0).collect::<Vec<_>>(), "{p:?}");
+            let aggs = [Agg::Count(None), Agg::Sum(0), Agg::Max(2)];
+            assert_eq!(format!("{:?}", search.aggregate(&aggs, &[1], &mut AllVisible).unwrap()), format!("{:?}", oracle::aggregate(&rows, &s, &p, &aggs, &[1])));
         }
         assert!(matched > 20);
         let _ = Filter::IsNull(0);
@@ -1099,5 +1095,154 @@ mod limit_zero {
             let some = SortTuple { keys: vec![SortValue::Score(1.0)], id: 3 };
             assert_eq!(s.clone().bounded(0, Arc::new(At(Some(some)))).count(), 0);
         }
+    }
+}
+
+mod agg {
+    use super::*;
+    use bitbm25::{oracle::Row, AggOutput, ColumnKind as K, ColumnSpec, Decimal, Filter, Query, Sum};
+    use std::collections::BTreeSet;
+
+    fn schema() -> Schema {
+        let mut f = FieldSpec::new(Analyzer::whitespace());
+        f.positions = true;
+        Schema::new(SchemaId::default(), vec![f], [K::Int, K::Float, K::Numeric { scale: 2 }, K::Keyword, K::Date, K::Bool].into_iter().map(|k| ColumnSpec::new(k, false)).collect())
+    }
+
+    fn aggs_for(seed: u64) -> (Vec<Agg>, Vec<u16>) {
+        let c = |i: u64| ((seed / 7 + i) % 6) as u16;
+        let aggs = vec![Agg::Count(None), Agg::Count(Some(c(0))), Agg::Sum(c(1) % 3), Agg::Min(c(2)), Agg::Max(c(3)), Agg::Avg(c(4) % 3)];
+        let group_by = if seed % 3 == 0 { vec![] } else { vec![[3u16, 5, 0, 4][(seed % 4) as usize]] };
+        (aggs, group_by)
+    }
+
+    /// Equal outputs, comparing values by their bytes (NaN equal to NaN).
+    fn same(a: &AggOutput, b: &AggOutput) -> bool {
+        format!("{a:?}") == format!("{b:?}")
+    }
+
+    #[test]
+    fn random() {
+        let s = schema();
+        let rows = oracle::random_rows(81, &s, 3_000);
+        let parts: Vec<Part> = rows.chunks(1_100).map(|c| build_rows(&s, c)).collect();
+        let vocab: Vec<String> = (0..30).map(|i| format!("t{i}")).collect();
+        for seed in 0..200 {
+            let p = oracle::random_pred(seed, &s, &vocab);
+            let (aggs, gb) = aggs_for(seed);
+            let got = Search::new(parts.clone(), p.clone()).unwrap().aggregate(&aggs, &gb, &mut AllVisible).unwrap();
+            let want = oracle::aggregate(&rows, &s, &p, &aggs, &gb);
+            assert!(same(&got, &want), "{p:?} {aggs:?} {gb:?}\n got {got:?}\nwant {want:?}");
+        }
+    }
+
+    fn one_col(kind: K, vals: Vec<Value<'static>>) -> (Schema, Vec<Row>, Vec<Part>) {
+        let s = Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(kind, false)]);
+        let rows: Vec<Row> = vals.into_iter().enumerate().map(|(i, v)| Row { id: i as u64, texts: vec![Some(vec!["w".into()])], values: vec![v], excluded: false }).collect();
+        let parts = vec![build_rows(&s, &rows)];
+        (s, rows, parts)
+    }
+
+    #[test]
+    fn edges() {
+        let dec = |d: i128, s: i16| Value::Numeric(Decimal::Finite { digits: d, scale: s });
+        let cases = [
+            (K::Numeric { scale: -100 }, vec![dec(1, -100), dec(9, -100), dec(-3, -100)]),
+            (K::Numeric { scale: 2 }, vec![dec(1, 2), Value::Numeric(Decimal::NaN), Value::Numeric(Decimal::PosInf), Value::Numeric(Decimal::NegInf)]),
+            (K::Int, vec![Value::Int(i64::MIN), Value::Int(i64::MIN), Value::Null]),
+            (K::Float, vec![Value::Float(1e308), Value::Float(1e308), Value::Float(-1e308)]),
+            (K::Float, vec![Value::Float(1e16), Value::Float(1.0), Value::Float(-1e16)]),
+            (K::Float, vec![Value::Float(-0.0), Value::Float(0.0), Value::Float(f64::NAN)]),
+        ];
+        for (kind, vals) in cases {
+            let (s, rows, parts) = one_col(kind, vals);
+            let aggs = [Agg::Sum(0), Agg::Min(0), Agg::Max(0), Agg::Avg(0), Agg::Count(Some(0))];
+            for gb in [vec![], vec![0]] {
+                let got = Search::new(parts.clone(), Pred::True).unwrap().aggregate(&aggs, &gb, &mut AllVisible).unwrap();
+                assert!(same(&got, &oracle::aggregate(&rows, &s, &Pred::True, &aggs, &gb)), "{got:?}");
+            }
+        }
+        let (_, _, parts) = one_col(K::Float, vec![Value::Float(1e16), Value::Float(1.0), Value::Float(-1e16)]);
+        let out = Search::new(parts.clone(), Pred::True).unwrap().aggregate(&[Agg::Sum(0)], &[], &mut AllVisible).unwrap();
+        assert_eq!(out.groups[0].states[0].sum, Some(Sum::Float(1.0)));
+        // no rows: one group without a key, none with one
+        let none = Pred::Filter(Filter::IsNull(0));
+        let out = Search::new(parts.clone(), none.clone()).unwrap().aggregate(&[Agg::Sum(0)], &[], &mut AllVisible).unwrap();
+        assert_eq!((out.groups.len(), out.groups[0].rows, out.groups[0].states[0].sum.clone()), (1, 0, None));
+        assert!(Search::new(parts.clone(), none).unwrap().aggregate(&[Agg::Sum(0)], &[0], &mut AllVisible).unwrap().groups.is_empty());
+        // several keys, and arrays, are piece 7's
+        let s = Search::new(parts, Pred::True).unwrap();
+        assert_eq!(s.aggregate(&[Agg::Count(None)], &[0, 0], &mut AllVisible).unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+    }
+
+    /// Visible rows: those whose id is in `yes`; ranges are approved every other time.
+    struct Host {
+        yes: BTreeSet<u64>,
+        approved: Vec<(u64, u64)>,
+        asked: Vec<u64>,
+        flip: bool,
+    }
+
+    impl Visibility for Host {
+        fn all_visible(&mut self, ids: std::ops::RangeInclusive<u64>) -> bool {
+            self.flip = !self.flip;
+            let ok = self.flip && ids.clone().all(|i| self.yes.contains(&i) || !(0..100_000).contains(&i));
+            if ok {
+                self.approved.push((*ids.start(), *ids.end()));
+            }
+            ok
+        }
+        fn count_visible(&mut self, ids: &[u64]) -> std::io::Result<u64> {
+            Ok(ids.iter().filter(|i| self.yes.contains(i)).count() as u64)
+        }
+        fn visible(&mut self, ids: &[u64], out: &mut Vec<bool>) -> std::io::Result<()> {
+            assert!(ids.windows(2).all(|w| w[0] < w[1]), "ids ascending");
+            self.asked.extend_from_slice(ids);
+            out.clear();
+            out.extend(ids.iter().map(|i| self.yes.contains(i)));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn visibility() {
+        let s = schema();
+        let rows = oracle::random_rows(82, &s, 3_000);
+        let parts: Vec<Part> = rows.chunks(1_000).map(|c| build_rows(&s, c)).collect();
+        let yes: BTreeSet<u64> = rows.iter().map(|r| r.id).filter(|id| id % 5 != 0).collect();
+        let visible: Vec<Row> = rows.iter().filter(|r| yes.contains(&r.id)).cloned().collect();
+        let p = Pred::Filter(Filter::Cmp { col: 0, op: bitbm25::CmpOp::Ge, value: Value::Int(0) });
+        let aggs = [Agg::Count(None), Agg::Sum(2), Agg::Max(1)];
+        let mut host = Host { yes, approved: vec![], asked: vec![], flip: false };
+        let got = Search::new(parts, p.clone()).unwrap().aggregate(&aggs, &[3], &mut host).unwrap();
+        assert!(same(&got, &oracle::aggregate(&visible, &s, &p, &aggs, &[3])));
+        for id in &host.asked {
+            assert!(!host.approved.iter().any(|&(lo, hi)| (lo..=hi).contains(id)), "{id} was in an approved range");
+        }
+    }
+
+    #[test]
+    fn subtract() {
+        let s = schema();
+        let rows = oracle::random_rows(83, &s, 2_000);
+        let parts = vec![build_rows(&s, &rows)];
+        let all = Pred::True;
+        let some = Pred::Filter(Filter::Cmp { col: 0, op: bitbm25::CmpOp::Lt, value: Value::Int(2) });
+        let rest = Pred::Not(Box::new(some.clone()));
+        let aggs = [Agg::Count(None), Agg::Sum(0), Agg::Sum(2), Agg::Count(Some(4))];
+        for gb in [vec![], vec![5u16]] {
+            let mut whole = Search::new(parts.clone(), all.clone()).unwrap().aggregate(&aggs, &gb, &mut AllVisible).unwrap();
+            let part = Search::new(parts.clone(), some.clone()).unwrap().aggregate(&aggs, &gb, &mut AllVisible).unwrap();
+            whole.subtract(&part).unwrap();
+            // rows of `rest` plus rows where the filter is UNKNOWN (NULL col 0), which both sides lack
+            let unknown = Pred::Filter(Filter::IsNull(0));
+            let want = oracle::aggregate(&rows, &s, &Pred::Or(vec![rest.clone(), unknown]), &aggs, &gb);
+            assert!(same(&whole, &want), "{gb:?}\n got {whole:?}\nwant {want:?}");
+        }
+        // min doesn't subtract
+        let mut a = Search::new(parts.clone(), all).unwrap().aggregate(&[Agg::Min(0)], &[], &mut AllVisible).unwrap();
+        let b = Search::new(parts, some).unwrap().aggregate(&[Agg::Min(0)], &[], &mut AllVisible).unwrap();
+        assert!(a.subtract(&b).is_err());
+        let _ = Query::All;
     }
 }

@@ -3,7 +3,7 @@
 
 use std::io;
 
-use crate::{unbuilt, Value};
+use crate::{bad_input, Value};
 
 /// One aggregate over a covered column.
 #[non_exhaustive]
@@ -70,10 +70,267 @@ pub struct BigSum {
 impl AggOutput {
     /// Removes `other`'s rows from these groups: counts and exact sums only (anything else must
     /// be recomputed, and fails).
-    pub fn subtract(&mut self, _other: &AggOutput) -> io::Result<()> {
-        Err(unbuilt("aggregate subtraction", 13))
+    pub fn subtract(&mut self, other: &AggOutput) -> io::Result<()> {
+        let keyed = self.groups.first().or(other.groups.first()).is_some_and(|g| !g.key.is_empty());
+        let key = |g: &Group| g.key.first().map_or_else(Vec::new, canon);
+        for o in &other.groups {
+            let k = key(o);
+            let g = self.groups.iter_mut().find(|g| key(g) == k).ok_or_else(|| bad_input("subtracting a group these aggregates don't have"))?;
+            g.rows = g.rows.checked_sub(o.rows).ok_or_else(|| bad_input("subtracting more rows than a group has"))?;
+            if g.states.len() != o.states.len() {
+                return Err(bad_input("subtracting other aggregates"));
+            }
+            for (s, x) in g.states.iter_mut().zip(&o.states) {
+                if s.min.is_some() || s.max.is_some() || x.min.is_some() || x.max.is_some() || matches!(s.sum, Some(Sum::Float(_))) || matches!(x.sum, Some(Sum::Float(_))) {
+                    return Err(bad_input("min, max and float sums don't subtract: compute them again"));
+                }
+                s.count = s.count.checked_sub(x.count).ok_or_else(|| bad_input("subtracting more values than an aggregate has"))?;
+                if let (Some(Sum::Exact(a)), Some(Sum::Exact(b))) = (&mut s.sum, &x.sum) {
+                    if a.scale != b.scale {
+                        return Err(bad_input("subtracting sums of another scale"));
+                    }
+                    let mut big = a.big();
+                    let mut minus = b.big();
+                    minus.neg = !minus.neg && !minus.mag.is_empty();
+                    big.add(&minus);
+                    let sub = |x: u64, y: u64| x.checked_sub(y).ok_or_else(|| bad_input("subtracting more specials than a sum has"));
+                    *a = BigSum { negative: big.neg, magnitude: big.big_endian(), scale: a.scale, nan: sub(a.nan, b.nan)?, pos_inf: sub(a.pos_inf, b.pos_inf)?, neg_inf: sub(a.neg_inf, b.neg_inf)? };
+                }
+                if s.count == 0 {
+                    s.sum = None;
+                }
+            }
+        }
+        if keyed {
+            self.groups.retain(|g| g.rows > 0);
+        }
+        Ok(())
     }
 }
+
+// ---- Exact accumulators, the engine's and the reference's.
+
+use std::cmp::Ordering;
+
+use crate::value::pg_cmp;
+use crate::Decimal;
+
+/// A signed big integer: sign and little-endian u32 limbs, no high zero limbs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Big {
+    neg: bool,
+    mag: Vec<u32>,
+}
+
+impl Big {
+    fn mag_add(a: &[u32], b: &[u32]) -> Vec<u32> {
+        let (mut out, mut carry) = (Vec::with_capacity(a.len().max(b.len()) + 1), 0u64);
+        for i in 0..a.len().max(b.len()) {
+            let s = *a.get(i).unwrap_or(&0) as u64 + *b.get(i).unwrap_or(&0) as u64 + carry;
+            out.push(s as u32);
+            carry = s >> 32;
+        }
+        if carry > 0 {
+            out.push(carry as u32);
+        }
+        out
+    }
+
+    /// a - b, given |a| >= |b|.
+    fn mag_sub(a: &[u32], b: &[u32]) -> Vec<u32> {
+        let (mut out, mut borrow) = (Vec::with_capacity(a.len()), 0i64);
+        for i in 0..a.len() {
+            let mut d = a[i] as i64 - *b.get(i).unwrap_or(&0) as i64 - borrow;
+            borrow = (d < 0) as i64;
+            if d < 0 {
+                d += 1 << 32;
+            }
+            out.push(d as u32);
+        }
+        Big::trim(out)
+    }
+
+    fn trim(mut v: Vec<u32>) -> Vec<u32> {
+        while v.last() == Some(&0) {
+            v.pop();
+        }
+        v
+    }
+
+    fn mag_cmp(a: &[u32], b: &[u32]) -> Ordering {
+        a.len().cmp(&b.len()).then_with(|| a.iter().rev().cmp(b.iter().rev()))
+    }
+
+    fn add(&mut self, o: &Big) {
+        if self.neg == o.neg {
+            self.mag = Big::mag_add(&self.mag, &o.mag);
+        } else if Big::mag_cmp(&self.mag, &o.mag) != Ordering::Less {
+            self.mag = Big::mag_sub(&self.mag, &o.mag);
+        } else {
+            self.mag = Big::mag_sub(&o.mag, &self.mag);
+            self.neg = o.neg;
+        }
+        if self.mag.is_empty() {
+            self.neg = false;
+        }
+    }
+
+    fn of_i128(v: i128) -> Big {
+        let m = v.unsigned_abs();
+        Big { neg: v < 0, mag: Big::trim((0..4).map(|k| (m >> (32 * k)) as u32).collect()) }
+    }
+
+    fn mul_small(&mut self, k: u32) {
+        let mut carry = 0u64;
+        for l in &mut self.mag {
+            let p = *l as u64 * k as u64 + carry;
+            *l = p as u32;
+            carry = p >> 32;
+        }
+        if carry > 0 {
+            self.mag.push(carry as u32);
+        }
+    }
+
+    fn shl(&mut self, bits: u32) {
+        let (words, bits) = ((bits / 32) as usize, bits % 32);
+        let mut out = vec![0u32; words];
+        let mut carry = 0u32;
+        for &l in &self.mag {
+            out.push(if bits == 0 { l } else { l << bits | carry });
+            carry = if bits == 0 { 0 } else { l >> (32 - bits) };
+        }
+        if carry > 0 {
+            out.push(carry);
+        }
+        self.mag = Big::trim(out);
+    }
+
+    fn bits(&self) -> u32 {
+        self.mag.last().map_or(0, |&top| 32 * (self.mag.len() as u32 - 1) + (32 - top.leading_zeros()))
+    }
+
+    fn bit(&self, i: u32) -> bool {
+        self.mag.get((i / 32) as usize).is_some_and(|l| l >> (i % 32) & 1 == 1)
+    }
+
+    fn big_endian(&self) -> Vec<u8> {
+        let mut b: Vec<u8> = self.mag.iter().rev().flat_map(|l| l.to_be_bytes()).collect();
+        while b.first() == Some(&0) {
+            b.remove(0);
+        }
+        b
+    }
+
+    /// This value times 2^-1074, rounded to the nearest f64 (ties to even).
+    fn to_f64_scaled(&self) -> f64 {
+        let n = self.bits();
+        let v = if n <= 53 {
+            let m = self.mag.iter().rev().fold(0u64, |a, &l| a << 32 | l as u64);
+            m as f64 * f64::from_bits(1) // exact: below 2^53 ulps of the smallest subnormal
+        } else {
+            let shift = n - 53;
+            let mut m = (0..53).fold(0u64, |a, k| a << 1 | self.bit(n - 1 - k) as u64);
+            let half = self.bit(shift - 1);
+            let rest = (0..shift - 1).any(|k| self.bit(k));
+            if half && (rest || m & 1 == 1) {
+                m += 1;
+            }
+            // m × 2^(shift − 1074), m at most 2^53
+            let e = shift as i32 - 1074;
+            m as f64 * 2f64.powi(e.min(1023)) * 2f64.powi((e - e.min(1023)).max(0))
+        };
+        if self.neg { -v } else { v }
+    }
+}
+
+/// Sum state of one aggregate over one column kind.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Acc {
+    count: u64,
+    min: Option<(u64, Value<'static>)>,
+    max: Option<(u64, Value<'static>)>,
+    big: Big,
+    float: bool,
+    nan: u64,
+    pinf: u64,
+    ninf: u64,
+}
+
+impl Acc {
+    pub(crate) fn add(&mut self, id: u64, v: &Value<'static>, scale: i16) {
+        if *v == Value::Null {
+            return;
+        }
+        self.count += 1;
+        // the lowest id's value among equals, whatever order rows come in
+        let better = |cur: &Option<(u64, Value<'static>)>, want: Ordering| cur.as_ref().is_none_or(|(at, c)| match pg_cmp(v, c) {
+            Some(o) if o == want => true,
+            Some(Ordering::Equal) => id < *at,
+            _ => false,
+        });
+        if better(&self.min, Ordering::Less) {
+            self.min = Some((id, v.clone()));
+        }
+        if better(&self.max, Ordering::Greater) {
+            self.max = Some((id, v.clone()));
+        }
+        match *v {
+            Value::Int(i) => self.big.add(&Big::of_i128(i as i128)),
+            Value::Numeric(Decimal::Finite { digits, scale: s }) => {
+                // values fit their column's scale (`verify` checks stored ones)
+                if s <= scale {
+                    let mut b = Big::of_i128(digits);
+                    for _ in s..scale {
+                        b.mul_small(10);
+                    }
+                    self.big.add(&b);
+                }
+            }
+            Value::Numeric(Decimal::NaN) => self.nan += 1,
+            Value::Numeric(Decimal::PosInf) => self.pinf += 1,
+            Value::Numeric(Decimal::NegInf) => self.ninf += 1,
+            Value::Float(x) => {
+                self.float = true;
+                if x.is_nan() {
+                    self.nan += 1;
+                } else if x.is_infinite() {
+                    *if x > 0.0 { &mut self.pinf } else { &mut self.ninf } += 1;
+                } else if x != 0.0 {
+                    // x = m × 2^e exactly, with e ≥ −1074: as an integer count of 2^-1074
+                    let bits = x.to_bits();
+                    let (exp, frac) = ((bits >> 52 & 0x7ff) as i32, bits & ((1 << 52) - 1));
+                    let (m, e) = if exp == 0 { (frac, -1074) } else { (frac | 1 << 52, exp - 1075) };
+                    let mut b = Big::of_i128(m as i128);
+                    b.shl((e + 1074) as u32);
+                    b.neg = x < 0.0;
+                    self.big.add(&b);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn sum(&self, scale: i16) -> Option<Sum> {
+        if self.count == 0 {
+            return None;
+        }
+        if self.float {
+            let v = if self.nan > 0 || (self.pinf > 0 && self.ninf > 0) {
+                f64::NAN
+            } else if self.pinf > 0 {
+                f64::INFINITY
+            } else if self.ninf > 0 {
+                f64::NEG_INFINITY
+            } else {
+                self.big.to_f64_scaled()
+            };
+            return Some(Sum::Float(v));
+        }
+        Some(Sum::Exact(BigSum { negative: self.big.neg, magnitude: self.big.big_endian(), scale, nan: self.nan, pos_inf: self.pinf, neg_inf: self.ninf }))
+    }
+}
+
 
 // ---- The reference (the oracle's aggregates), with exact arithmetic.
 
@@ -84,216 +341,7 @@ mod reference {
     use super::*;
     use crate::oracle::Row;
     use crate::value::{pg_cmp, pg_eq};
-    use crate::{BigSum, Decimal, Schema};
-
-    /// A signed big integer: sign and little-endian u32 limbs, no high zero limbs.
-    #[derive(Clone, Debug, Default)]
-    struct Big {
-        neg: bool,
-        mag: Vec<u32>,
-    }
-
-    impl Big {
-        fn mag_add(a: &[u32], b: &[u32]) -> Vec<u32> {
-            let (mut out, mut carry) = (Vec::with_capacity(a.len().max(b.len()) + 1), 0u64);
-            for i in 0..a.len().max(b.len()) {
-                let s = *a.get(i).unwrap_or(&0) as u64 + *b.get(i).unwrap_or(&0) as u64 + carry;
-                out.push(s as u32);
-                carry = s >> 32;
-            }
-            if carry > 0 {
-                out.push(carry as u32);
-            }
-            out
-        }
-
-        /// a - b, given |a| >= |b|.
-        fn mag_sub(a: &[u32], b: &[u32]) -> Vec<u32> {
-            let (mut out, mut borrow) = (Vec::with_capacity(a.len()), 0i64);
-            for i in 0..a.len() {
-                let mut d = a[i] as i64 - *b.get(i).unwrap_or(&0) as i64 - borrow;
-                borrow = (d < 0) as i64;
-                if d < 0 {
-                    d += 1 << 32;
-                }
-                out.push(d as u32);
-            }
-            Big::trim(out)
-        }
-
-        fn trim(mut v: Vec<u32>) -> Vec<u32> {
-            while v.last() == Some(&0) {
-                v.pop();
-            }
-            v
-        }
-
-        fn mag_cmp(a: &[u32], b: &[u32]) -> Ordering {
-            a.len().cmp(&b.len()).then_with(|| a.iter().rev().cmp(b.iter().rev()))
-        }
-
-        fn add(&mut self, o: &Big) {
-            if self.neg == o.neg {
-                self.mag = Big::mag_add(&self.mag, &o.mag);
-            } else if Big::mag_cmp(&self.mag, &o.mag) != Ordering::Less {
-                self.mag = Big::mag_sub(&self.mag, &o.mag);
-            } else {
-                self.mag = Big::mag_sub(&o.mag, &self.mag);
-                self.neg = o.neg;
-            }
-            if self.mag.is_empty() {
-                self.neg = false;
-            }
-        }
-
-        fn of_i128(v: i128) -> Big {
-            let m = v.unsigned_abs();
-            Big { neg: v < 0, mag: Big::trim((0..4).map(|k| (m >> (32 * k)) as u32).collect()) }
-        }
-
-        fn mul_small(&mut self, k: u32) {
-            let mut carry = 0u64;
-            for l in &mut self.mag {
-                let p = *l as u64 * k as u64 + carry;
-                *l = p as u32;
-                carry = p >> 32;
-            }
-            if carry > 0 {
-                self.mag.push(carry as u32);
-            }
-        }
-
-        fn shl(&mut self, bits: u32) {
-            let (words, bits) = ((bits / 32) as usize, bits % 32);
-            let mut out = vec![0u32; words];
-            let mut carry = 0u32;
-            for &l in &self.mag {
-                out.push(if bits == 0 { l } else { l << bits | carry });
-                carry = if bits == 0 { 0 } else { l >> (32 - bits) };
-            }
-            if carry > 0 {
-                out.push(carry);
-            }
-            self.mag = Big::trim(out);
-        }
-
-        fn bits(&self) -> u32 {
-            self.mag.last().map_or(0, |&top| 32 * (self.mag.len() as u32 - 1) + (32 - top.leading_zeros()))
-        }
-
-        fn bit(&self, i: u32) -> bool {
-            self.mag.get((i / 32) as usize).is_some_and(|l| l >> (i % 32) & 1 == 1)
-        }
-
-        fn big_endian(&self) -> Vec<u8> {
-            let mut b: Vec<u8> = self.mag.iter().rev().flat_map(|l| l.to_be_bytes()).collect();
-            while b.first() == Some(&0) {
-                b.remove(0);
-            }
-            b
-        }
-
-        /// This value times 2^-1074, rounded to the nearest f64 (ties to even).
-        fn to_f64_scaled(&self) -> f64 {
-            let n = self.bits();
-            let v = if n <= 53 {
-                let m = self.mag.iter().rev().fold(0u64, |a, &l| a << 32 | l as u64);
-                m as f64 * f64::from_bits(1) // exact: below 2^53 ulps of the smallest subnormal
-            } else {
-                let shift = n - 53;
-                let mut m = (0..53).fold(0u64, |a, k| a << 1 | self.bit(n - 1 - k) as u64);
-                let half = self.bit(shift - 1);
-                let rest = (0..shift - 1).any(|k| self.bit(k));
-                if half && (rest || m & 1 == 1) {
-                    m += 1;
-                }
-                // m × 2^(shift − 1074), m at most 2^53
-                let e = shift as i32 - 1074;
-                m as f64 * 2f64.powi(e.min(1023)) * 2f64.powi((e - e.min(1023)).max(0))
-            };
-            if self.neg { -v } else { v }
-        }
-    }
-
-    /// Sum state of one aggregate over one column kind.
-    #[derive(Clone, Debug, Default)]
-    struct Acc {
-        count: u64,
-        min: Option<(u64, Value<'static>)>,
-        max: Option<(u64, Value<'static>)>,
-        big: Big,
-        float: bool,
-        nan: u64,
-        pinf: u64,
-        ninf: u64,
-    }
-
-    impl Acc {
-        fn add(&mut self, id: u64, v: &Value<'static>, scale: i16) {
-            if *v == Value::Null {
-                return;
-            }
-            self.count += 1;
-            let better = |cur: &Option<(u64, Value<'static>)>, want: Ordering| cur.as_ref().is_none_or(|(_, c)| pg_cmp(v, c) == Some(want));
-            if better(&self.min, Ordering::Less) {
-                self.min = Some((id, v.clone()));
-            }
-            if better(&self.max, Ordering::Greater) {
-                self.max = Some((id, v.clone()));
-            }
-            match *v {
-                Value::Int(i) => self.big.add(&Big::of_i128(i as i128)),
-                Value::Numeric(Decimal::Finite { digits, scale: s }) => {
-                    let mut b = Big::of_i128(digits);
-                    for _ in s..scale {
-                        b.mul_small(10);
-                    }
-                    assert!(s <= scale, "numeric value at scale {s} above the column's {scale}");
-                    self.big.add(&b);
-                }
-                Value::Numeric(Decimal::NaN) => self.nan += 1,
-                Value::Numeric(Decimal::PosInf) => self.pinf += 1,
-                Value::Numeric(Decimal::NegInf) => self.ninf += 1,
-                Value::Float(x) => {
-                    self.float = true;
-                    if x.is_nan() {
-                        self.nan += 1;
-                    } else if x.is_infinite() {
-                        *if x > 0.0 { &mut self.pinf } else { &mut self.ninf } += 1;
-                    } else if x != 0.0 {
-                        // x = m × 2^e exactly, with e ≥ −1074: as an integer count of 2^-1074
-                        let bits = x.to_bits();
-                        let (exp, frac) = ((bits >> 52 & 0x7ff) as i32, bits & ((1 << 52) - 1));
-                        let (m, e) = if exp == 0 { (frac, -1074) } else { (frac | 1 << 52, exp - 1075) };
-                        let mut b = Big::of_i128(m as i128);
-                        b.shl((e + 1074) as u32);
-                        b.neg = x < 0.0;
-                        self.big.add(&b);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        fn sum(&self, scale: i16) -> Option<Sum> {
-            if self.count == 0 {
-                return None;
-            }
-            if self.float {
-                let v = if self.nan > 0 || (self.pinf > 0 && self.ninf > 0) {
-                    f64::NAN
-                } else if self.pinf > 0 {
-                    f64::INFINITY
-                } else if self.ninf > 0 {
-                    f64::NEG_INFINITY
-                } else {
-                    self.big.to_f64_scaled()
-                };
-                return Some(Sum::Float(v));
-            }
-            Some(Sum::Exact(BigSum { negative: self.big.neg, magnitude: self.big.big_endian(), scale, nan: self.nan, pos_inf: self.pinf, neg_inf: self.ninf }))
-        }
-    }
+    use crate::Schema;
 
     /// The reference aggregates of `rows` (the matching ones, ids ascending), grouped by the
     /// `group_by` columns (none or one), groups sorted by key (NULL last). Without `group_by` there is
@@ -397,3 +445,102 @@ mod reference {
 
 #[cfg(any(test, feature = "oracle"))]
 pub(crate) use reference::reference;
+
+// ---- The engine's grouping.
+
+/// `v`'s group key bytes: values Postgres holds equal get the same bytes (NaN with NaN, -0.0 with
+/// 0.0, 1.0 with 1.00).
+fn canon(v: &Value) -> Vec<u8> {
+    let mut b = Vec::new();
+    match v {
+        Value::Float(f) if f.is_nan() => Value::Float(f64::NAN).encode(&mut b),
+        Value::Float(f) if *f == 0.0 => Value::Float(0.0).encode(&mut b),
+        Value::Numeric(Decimal::Finite { digits, scale }) => {
+            let (mut d, mut s) = (*digits, *scale as i32);
+            while d != 0 && d % 10 == 0 {
+                (d, s) = (d / 10, s - 1);
+            }
+            if d == 0 {
+                s = 0;
+            }
+            b.extend_from_slice(&d.to_le_bytes());
+            b.extend_from_slice(&s.to_le_bytes());
+        }
+        v => v.encode(&mut b),
+    }
+    b
+}
+
+/// Groups and their accumulators while `Search::aggregate` runs.
+pub(crate) struct Groups {
+    aggs: Vec<Agg>,
+    scales: Vec<i16>, // per aggregate, its column's numeric scale
+    keyed: bool,
+    map: std::collections::HashMap<Vec<u8>, (u64, Value<'static>, u64, Vec<Acc>)>, // lowest id, its key, rows, states
+}
+
+impl Groups {
+    pub(crate) fn new(aggs: Vec<Agg>, scales: Vec<i16>, keyed: bool) -> Groups {
+        Groups { aggs, scales, keyed, map: Default::default() }
+    }
+
+    /// Adds row `id`, whose group key is `key` and whose column values `value` reads.
+    pub(crate) fn add(&mut self, id: u64, key: Value<'static>, value: &dyn Fn(u16) -> Value<'static>) {
+        let n = self.aggs.len();
+        let g = self.map.entry(if self.keyed { canon(&key) } else { Vec::new() }).or_insert_with(|| (id, key.clone(), 0, vec![Acc::default(); n]));
+        if id < g.0 {
+            (g.0, g.1) = (id, key);
+        }
+        g.2 += 1;
+        for ((a, acc), &scale) in self.aggs.iter().zip(&mut g.3).zip(&self.scales) {
+            match a {
+                Agg::Count(None) => acc.count += 1,
+                Agg::Count(Some(c)) | Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => acc.add(id, &value(*c), scale),
+            }
+        }
+    }
+
+    /// The output: without a key one group even over no rows; groups sorted by key, NULL last.
+    pub(crate) fn finish(mut self) -> AggOutput {
+        if !self.keyed && self.map.is_empty() {
+            self.map.insert(Vec::new(), (0, Value::Null, 0, vec![Acc::default(); self.aggs.len()]));
+        }
+        let mut groups: Vec<_> = self.map.into_values().collect();
+        groups.sort_by(|a, b| match (&a.1, &b.1) {
+            (Value::Null, Value::Null) => Ordering::Equal,
+            (Value::Null, _) => Ordering::Greater,
+            (_, Value::Null) => Ordering::Less,
+            (x, y) => pg_cmp(x, y).unwrap_or(Ordering::Equal),
+        });
+        let (aggs, scales, keyed) = (self.aggs, self.scales, self.keyed);
+        let groups = groups
+            .into_iter()
+            .map(|(_, key, rows, accs)| Group {
+                key: if keyed { vec![key] } else { vec![] },
+                rows,
+                states: aggs.iter().zip(accs).zip(&scales).map(|((a, acc), &scale)| state(a, acc, scale)).collect(),
+            })
+            .collect();
+        AggOutput { groups }
+    }
+}
+
+/// An aggregate's state from its accumulator: what the aggregate needs of count, min, max, sum.
+pub(crate) fn state(a: &Agg, acc: Acc, scale: i16) -> AggState {
+    match a {
+        Agg::Count(_) => AggState { count: acc.count, ..Default::default() },
+        Agg::Sum(_) | Agg::Avg(_) => AggState { count: acc.count, sum: acc.sum(scale), ..Default::default() },
+        Agg::Min(_) => AggState { count: acc.count, min: acc.min.map(|m| m.1), ..Default::default() },
+        Agg::Max(_) => AggState { count: acc.count, max: acc.max.map(|m| m.1), ..Default::default() },
+    }
+}
+
+impl BigSum {
+    fn big(&self) -> Big {
+        let mut mag: Vec<u32> = Vec::new();
+        for chunk in self.magnitude.rchunks(4) {
+            mag.push(chunk.iter().fold(0u32, |a, &b| a << 8 | b as u32));
+        }
+        Big { neg: self.negative, mag: Big::trim(mag) }
+    }
+}

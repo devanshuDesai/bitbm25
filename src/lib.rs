@@ -180,12 +180,6 @@ fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-/// What a contract v2 call not built yet returns: `Unsupported`, naming the foundation task that
-/// builds it.
-pub(crate) fn unbuilt(what: &str, task: u32) -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, format!("{what} arrives in foundation task {task}"))
-}
-
 fn bad_input(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
 }
@@ -516,8 +510,109 @@ impl Search {
     /// Aggregates over the matching, unexcluded rows that `vis` says are visible, grouped by the
     /// values of the `group_by` columns. Rows in ranges `vis.all_visible` approves use the
     /// segment's values; every other candidate goes through `vis.visible`.
-    pub fn aggregate(&self, _aggs: &[Agg], _group_by: &[u16], _vis: &mut impl Visibility) -> io::Result<AggOutput> {
-        Err(unbuilt("aggregates", 13))
+    pub fn aggregate(&self, aggs: &[Agg], group_by: &[u16], vis: &mut impl Visibility) -> io::Result<AggOutput> {
+        if group_by.len() > 1 {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "grouping by several columns is not supported yet (parity piece 7)"));
+        }
+        let cols = aggs.iter().filter_map(|a| match a {
+            Agg::Count(c) => *c,
+            Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => Some(*c),
+        });
+        for c in cols.chain(group_by.iter().copied()) {
+            let spec = self.columns.get(c as usize).ok_or_else(|| bad_input(format!("column {c} of a schema of {} columns", self.columns.len())))?;
+            if spec.multi || matches!(spec.kind, ColumnKind::Range(_)) {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, format!("aggregates over array and range columns are not supported yet (parity piece 7): column {c}")));
+            }
+        }
+        let scales = aggs
+            .iter()
+            .map(|a| match a {
+                Agg::Count(_) => 0,
+                Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => column::scale_of(&self.columns[*c as usize].kind),
+            })
+            .collect();
+        let mut groups = agg::Groups::new(aggs.to_vec(), scales, !group_by.is_empty());
+        let key = group_by.first().copied();
+        let add = |groups: &mut agg::Groups, idx: &Index, row: usize| {
+            let value = |c: u16| idx.columns.get(c as usize).map_or(Value::Null, |col| col.value(row));
+            groups.add(idx.id(row), key.map_or(Value::Null, value), &value);
+        };
+        let latch = self.latch();
+        latch.check()?;
+        let stop = || latch.stopped();
+        let views = views(&self.parts);
+        let rows_of = |b: u32, mut m: u64, f: &mut dyn FnMut(usize)| {
+            while m != 0 {
+                f((b << seg::SHIFT | m.trailing_zeros()) as usize);
+                m &= m - 1;
+            }
+        };
+        if vis.sees_everything() {
+            self.visit(&views, &mut Sink::Blocks(&mut |idx, b, m| rows_of(b, m, &mut |r| add(&mut groups, idx, r))), &stop)?;
+            latch.after()?;
+            return Ok(groups.finish());
+        }
+        // As `count`: each block with matches is asked about once, over its matching rows' ids;
+        // the rows of blocks said true to are used from the segment. Then every other row not in a
+        // range said true to goes to `visible`, a bounded chunk at a time, ids ascending.
+        let seg_of = |idx: &Index| views.iter().position(|(s, _)| std::ptr::eq(*s, idx)).expect("one of the parts");
+        let (mut ranges, mut pending) = (Vec::new(), Vec::new());
+        self.visit(
+            &views,
+            &mut Sink::Blocks(&mut |idx, b, m| {
+                let (mut lo, mut hi) = (u64::MAX, 0);
+                rows_of(b, m, &mut |r| {
+                    let id = idx.id(r);
+                    (lo, hi) = (lo.min(id), hi.max(id));
+                });
+                if vis.all_visible(lo..=hi) {
+                    ranges.push((lo, hi));
+                    rows_of(b, m, &mut |r| add(&mut groups, idx, r));
+                } else {
+                    pending.push((seg_of(idx), b, m));
+                }
+            }),
+            &stop,
+        )?;
+        latch.after()?;
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (lo, hi) in ranges {
+            match merged.last_mut() {
+                Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
+                _ => merged.push((lo, hi)),
+            }
+        }
+        let covered = |id: u64| merged.get(merged.partition_point(|r| r.1 < id)).is_some_and(|r| r.0 <= id);
+        let mut rest: Vec<(u64, usize, usize)> = Vec::new(); // (id, part, row)
+        for &(s, b, m) in &pending {
+            let idx = views[s].0;
+            rows_of(b, m, &mut |r| {
+                let id = idx.id(r);
+                if covered(id) {
+                    add(&mut groups, idx, r);
+                } else {
+                    rest.push((id, s, r));
+                }
+            });
+        }
+        rest.sort_unstable();
+        let (mut ids, mut answers) = (Vec::new(), Vec::new());
+        for chunk in rest.chunks(1 << 16) {
+            latch.check()?;
+            ids.clear();
+            ids.extend(chunk.iter().map(|x| x.0));
+            vis.visible(&ids, &mut answers)?;
+            if answers.len() != ids.len() {
+                return Err(bad_input("Visibility::visible answered for another number of rows than it was asked"));
+            }
+            for (&(_, s, r), &yes) in chunk.iter().zip(&answers) {
+                if yes {
+                    add(&mut groups, views[s].0, r);
+                }
+            }
+        }
+        Ok(groups.finish())
     }
 
     /// The matching, unexcluded rows that `vis` says are visible. A matching row whose id lies in

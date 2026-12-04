@@ -1299,6 +1299,7 @@ impl Column {
 
 const MAGIC: &[u8; 8] = b"BITBM25\0";
 pub(crate) const VERSION: u32 = 7;
+#[cfg(any(test, feature = "oracle", feature = "lab"))]
 const SECTIONS: usize = 7; // the arrays of a one-field segment, as `sections` lists them
 // Format 7. Header: magic, version u32, section count u32, block shift u32, flags u32 (bit 0: rows
 // as added; bits 4-5: the ids' width, 2 << code bytes), rows u64, terms u64, the schema's base
@@ -1747,6 +1748,7 @@ impl Index {
     }
 
     /// Field 0's arrays and the shared ones as bytes, as format 6 had them: what tests pin.
+    #[cfg(any(test, feature = "oracle", feature = "lab"))]
     pub(crate) fn sections(&self) -> [&[u8]; SECTIONS] {
         let f = &self.fields[0];
         let pos = f.pos.as_deref().unwrap_or(&[]);
