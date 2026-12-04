@@ -537,7 +537,8 @@ A bad `prewarm` argument raises 0b's `not-a-bitbm25-index` through `open_bitbm25
 ## Speed risks and gate workloads
 
 Risks: parallel plans chosen at high concurrency (8 clients) where they cost throughput; read-stream
-look-ahead past a `LIMIT`; counters in the scoring loop; the pending delta's extra part; index-only
+look-ahead past a `LIMIT`; parallel score-only scans leave 0a's one-leaf fast path for `bounded`'s
+tuple refills over the general plan; counters in the scoring loop; the pending delta's extra part; index-only
 checks per row. Workloads added (this piece's own, reported against pg_search where it has the
 feature; all of them in the per-wave gate):
 
@@ -612,8 +613,9 @@ exist for `partition_by`.
 
 1. **Per-piece gates count instructions; the wall-clock gate runs once per wave** on a dedicated
    Linux host when one exists (else the paused laptop, marked as such).
-2. **Count, aggregate and multi-source plans stay serial**; parallel aggregates come from Postgres's
-   own partial aggregation over our parallel row scan.
+2. **Count, aggregate and multi-source plans stay serial**, and so do partitioned plans that use
+   scores; parallel aggregates come from Postgres's own partial aggregation over our parallel row
+   scan, and counts over partitioned tables run Postgres's Aggregate over the Append.
 3. **Per-partition statistics by default** (TIN's), global as an option.
 4. **`partition_by` instead of a per-column value index** for 0a's selective-filter follow-up: it
    needs no engine or contract change and matches ParadeDB; filters on non-key columns keep 0a's
