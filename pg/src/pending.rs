@@ -169,7 +169,7 @@ pub(crate) fn flush_all(index: &PgRelation, _guard: &StructureGuard) {
         return;
     }
     let s = scan(index, &p);
-    let mut b = bitbm25::Builder::new(crate::build::built_options(&meta)).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt);
+    let mut b = bitbm25::Builder::new(crate::build::built_options(index, &meta)).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt);
     for (id, text) in &s.rows {
         b.add(*id, text).unwrap_or_else(raise);
     }

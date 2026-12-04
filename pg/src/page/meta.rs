@@ -10,7 +10,8 @@ use super::stamp::{Kind, Stamp};
 use super::{format_page, page_data, Buf, CAPACITY, DATA_START};
 
 const MAGIC: u32 = u32::from_le_bytes(*b"BBMT");
-pub(crate) const LAYOUT_VERSION: u32 = 1;
+/// 2: the analyzer text and k1/b gave way to the schema descriptor's chain.
+pub(crate) const LAYOUT_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PendingPos {
@@ -34,11 +35,8 @@ pub(crate) struct PendingRef {
 pub(crate) struct Meta {
     pub(crate) layout_version: u32,
     pub(crate) incarnation: u64,
-    pub(crate) analyzer_text: String,
-    pub(crate) analysis_version: u32,
-    pub(crate) k1: f64,
-    pub(crate) b: f64,
-    pub(crate) tuning: String,
+    /// The schema descriptor's chain (`crate::descriptor`).
+    pub(crate) schema: ChainRef,
     pub(crate) next_chain_id: u64,
     pub(crate) generation: u64,
     pub(crate) pending: PendingRef,
@@ -61,10 +59,6 @@ impl Out {
     fn u64(&mut self, v: u64) {
         self.0.extend_from_slice(&v.to_le_bytes())
     }
-    fn str(&mut self, s: &str) {
-        self.u16(s.len() as u16);
-        self.0.extend_from_slice(s.as_bytes())
-    }
 }
 
 struct In<'a>(&'a [u8]);
@@ -83,12 +77,6 @@ impl In<'_> {
     fn u64(&mut self) -> u64 {
         u64::from_le_bytes(self.take())
     }
-    fn str(&mut self) -> String {
-        let n = self.u16() as usize;
-        let (s, rest) = self.0.split_at_checked(n).unwrap_or_else(|| crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "bitbm25 metapage is corrupt (too short)").hint("Run REINDEX INDEX on the index.").raise());
-        self.0 = rest;
-        String::from_utf8_lossy(s).into_owned()
-    }
 }
 
 fn encode(m: &Meta) -> Vec<u8> {
@@ -96,11 +84,8 @@ fn encode(m: &Meta) -> Vec<u8> {
     o.u32(MAGIC);
     o.u32(m.layout_version);
     o.u64(m.incarnation);
-    o.str(&m.analyzer_text);
-    o.u32(m.analysis_version);
-    o.u64(m.k1.to_bits());
-    o.u64(m.b.to_bits());
-    o.str(&m.tuning);
+    let r = &m.schema;
+    (o.u32(r.first), o.u64(r.chain_id), o.u64(r.bytes), o.u32(r.pages));
     o.u64(m.next_chain_id);
     o.u64(m.generation);
     let p = &m.pending;
@@ -135,9 +120,9 @@ fn decode(b: &[u8]) -> Meta {
     if layout_version != LAYOUT_VERSION {
         crate::view::reindex_needed();
     }
-    let (incarnation, analyzer_text, analysis_version) = (i.u64(), i.str(), i.u32());
-    let (k1, b) = (f64::from_bits(i.u64()), f64::from_bits(i.u64()));
-    let (tuning, next_chain_id, generation) = (i.str(), i.u64(), i.u64());
+    let incarnation = i.u64();
+    let schema = ChainRef { first: i.u32(), chain_id: i.u64(), bytes: i.u64(), pages: i.u32() };
+    let (next_chain_id, generation) = (i.u64(), i.u64());
     let mut pos = || PendingPos { block: i.u32(), ordinal: i.u32(), offset: i.u16() };
     let (head, tail) = (pos(), pos());
     let pending = PendingRef { head, tail, rows: i.u64(), bytes: i.u64() };
@@ -152,7 +137,7 @@ fn decode(b: &[u8]) -> Meta {
             Claim { owner, pages, unused: Runs::default() }
         })
         .collect();
-    Meta { layout_version, incarnation, analyzer_text, analysis_version, k1, b, tuning, next_chain_id, generation, pending, manifest, blocks, in_flight }
+    Meta { layout_version, incarnation, schema, next_chain_id, generation, pending, manifest, blocks, in_flight }
 }
 
 /// The metapage's content, copied out under a share lock.
@@ -230,7 +215,7 @@ pub(crate) fn new_chain_id(rel: &PgRelation) -> u64 {
 }
 
 /// A fresh metapage's content for an index built with these settings: a new random incarnation.
-pub(crate) fn fresh(analyzer_text: String, k1: f64, b: f64, tuning: String) -> Meta {
+pub(crate) fn fresh() -> Meta {
     let mut incarnation = [0u8; 8];
     // SAFETY: a buffer of the size asked for.
     if !unsafe { pg_sys::pg_strong_random(incarnation.as_mut_ptr().cast(), 8) } {
@@ -239,11 +224,7 @@ pub(crate) fn fresh(analyzer_text: String, k1: f64, b: f64, tuning: String) -> M
     Meta {
         layout_version: LAYOUT_VERSION,
         incarnation: u64::from_le_bytes(incarnation),
-        analyzer_text,
-        analysis_version: bitbm25::ANALYSIS_VERSION,
-        k1,
-        b,
-        tuning,
+        schema: ChainRef::none(),
         next_chain_id: 1,
         generation: 1,
         pending: PendingRef::default(),

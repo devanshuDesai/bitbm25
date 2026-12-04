@@ -13,7 +13,6 @@ use pgrx::prelude::*;
 use pgrx::{PgMemoryContexts, PgRelation};
 
 use crate::ids::pack;
-use crate::options::IndexOptions;
 use crate::page::chain::{ChainWriter, WriteMode};
 use crate::page::manifest::{structure_lock, swap, Delta, SegmentEntry};
 use crate::page::meta::new_chain_id;
@@ -100,33 +99,22 @@ unsafe extern "C-unwind" fn callback(_index: pg_sys::Relation, tid: pg_sys::Item
     }
 }
 
-pub(crate) fn options_for(o: &IndexOptions) -> BuildOptions {
-    let mut b = BuildOptions::default();
-    (b.params, b.analyzer, b.tuning) = (o.params, o.analyzer.clone(), o.tuning.clone());
-    b
-}
-
 /// The options the index's segments were built with, from its metapage: what every later segment
 /// (a flush's, the pending rows') is built with too, whatever ALTER INDEX has set since. Segments
 /// that differ in k1, b or analysis can't be searched or merged together.
-pub(crate) fn built_options(meta: &crate::page::meta::Meta) -> BuildOptions {
-    let mut b = BuildOptions::default();
-    b.params = bitbm25::Params { k1: meta.k1, b: meta.b };
-    b.analyzer = meta.analyzer_text.parse().unwrap_or_else(|e: std::io::Error| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
-    b.tuning = meta.tuning.clone();
-    b
+pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    crate::descriptor::read_descriptor(rel, meta).build_options()
 }
 
 /// Builds the index's segments from `heap` and publishes them; returns (heap tuples seen, rows indexed).
 pub(crate) fn build(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo) -> (f64, u64) {
-    let o = crate::options::from_relation(index);
     // SAFETY: a plain read of the GUC (kilobytes).
     let limit = unsafe { pg_sys::maintenance_work_mem } as usize * 1024;
     // SAFETY: the index's catalog row.
     let tablespace = unsafe { (*(*index.as_ptr()).rd_rel).reltablespace };
     let mut state = State {
         builder: None,
-        options: options_for(&o),
+        options: built_options(index, &crate::page::meta::read_meta(index)),
         limit,
         dir: scratch_dir(tablespace),
         files: Vec::new(),

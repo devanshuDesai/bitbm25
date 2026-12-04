@@ -98,11 +98,6 @@ fn am_oid() -> Option<pg_sys::Oid> {
     (oid != pg_sys::InvalidOid).then_some(oid)
 }
 
-/// A fresh metapage for `index`, from its options.
-fn fresh_meta(index: &PgRelation) -> crate::page::meta::Meta {
-    let o = crate::options::from_relation(index);
-    crate::page::meta::fresh(o.analyzer.to_string(), o.params.k1, o.params.b, o.tuning)
-}
 
 #[pg_guard]
 unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relation, info: *mut pg_sys::IndexInfo) -> *mut pg_sys::IndexBuildResult {
@@ -117,7 +112,13 @@ crate::diag::Diag::new("table-access-method", PgSqlErrorCode::ERRCODE_FEATURE_NO
         }
         check_shape(index);
         let index = PgRelation::from_pg(index);
-        crate::page::meta::init_meta(&index, &fresh_meta(&index));
+        // the descriptor first (it refuses what bitbm25 can't cover), then an empty index holding it
+        let desc = crate::descriptor::fresh(&index);
+        crate::page::meta::init_meta(&index, &crate::page::meta::fresh());
+        {
+            let guard = crate::page::manifest::structure_lock(&index, true).expect("waited for");
+            crate::descriptor::publish(&index, &guard, &desc);
+        }
         let (heap_tuples, rows) = crate::build::build(heap, &index, info);
         let mut result = PgBox::<pg_sys::IndexBuildResult>::alloc0();
         (result.heap_tuples, result.index_tuples) = (heap_tuples, rows as f64);
@@ -130,12 +131,25 @@ crate::diag::Diag::new("table-access-method", PgSqlErrorCode::ERRCODE_FEATURE_NO
 unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
     // SAFETY: the init fork of an index being created, written through Postgres's bulk writer.
     unsafe {
+        // the metapage at block 0 and the descriptor's chain from block 1, as `ambuild` would
+        // leave an empty index
         let rel = PgRelation::from_pg(index);
-        let page = crate::page::meta::page_bytes(&fresh_meta(&rel));
+        let bytes = crate::descriptor::fresh(&rel).encode();
+        let pages = bytes.len().div_ceil(crate::page::CAPACITY).max(1) as u32;
+        let mut meta = crate::page::meta::fresh();
+        meta.schema = crate::page::chain::ChainRef { first: 1, chain_id: meta.next_chain_id, bytes: bytes.len() as u64, pages };
+        meta.next_chain_id += 1;
+        meta.blocks = 1 + pages;
+        let page = crate::page::meta::page_bytes(&meta);
         let state = pg_sys::smgr_bulk_start_rel(index, pg_sys::ForkNumber::INIT_FORKNUM);
         let buf = pg_sys::smgr_bulk_get_buf(state);
         std::ptr::copy_nonoverlapping(page.as_ptr(), buf.cast::<u8>(), page.len());
         pg_sys::smgr_bulk_write(state, 0, buf, true);
+        let mut bulk = crate::page::chain::Bulk { state, next: 1 };
+        let mut w = crate::page::chain::ChainWriter::new(&rel, crate::page::stamp::Kind::Schema, meta.schema.chain_id, crate::page::chain::WriteMode::Bulk(&mut bulk));
+        std::io::Write::write_all(&mut w, &bytes).expect("writing pages");
+        let (chain, _, _) = w.finish().expect("writing pages");
+        assert_eq!(chain, meta.schema, "the descriptor's chain is where the metapage says");
         pg_sys::smgr_bulk_finish(state);
     }
 }

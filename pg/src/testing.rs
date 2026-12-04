@@ -5,6 +5,17 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
+/// Descriptors this backend read from pages (cache misses).
+static DESCRIPTOR_READS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn count_descriptor_read() {
+    DESCRIPTOR_READS.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn descriptor_reads() -> u64 {
+    DESCRIPTOR_READS.load(Relaxed)
+}
+
 /// How often, in this backend, the planner hook saw a relation with a bitbm25 index.
 static PLANNED: AtomicU64 = AtomicU64::new(0);
 
@@ -141,7 +152,7 @@ mod bitbm25 {
             *s |= what;
         };
         mark(0, REACHABLE);
-        let mut chains = vec![(meta.manifest, Kind::Manifest)];
+        let mut chains = vec![(meta.manifest, Kind::Manifest), (meta.schema, Kind::Schema)];
         chains.extend(m.segments.iter().flat_map(|s| [Some((s.chain, Kind::Segment)), s.exclusion.map(|e| (e, Kind::Exclusion))]).flatten());
         for (chain, kind) in chains.into_iter().filter(|c| c.0.pages > 0) {
             chain_pages(&rel, &chain, kind).into_iter().for_each(|p| mark(p, REACHABLE));
@@ -293,6 +304,37 @@ mod bitbm25 {
     fn test_is_free(index: pg_sys::Oid, block: i64) -> bool {
         let rel = open(index);
         crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel)).free.contains(block as u32)
+    }
+
+    /// Publishes the index's current descriptor again (a second publication, before inserts
+    /// discover jsonb paths).
+    #[pg_extern]
+    fn test_republish(index: pg_sys::Oid) {
+        let rel = open(index);
+        let d = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
+        let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
+        crate::descriptor::publish(&rel, &guard, &d);
+    }
+
+    /// The first block of the index's schema descriptor chain.
+    #[pg_extern]
+    fn test_schema_first(index: pg_sys::Oid) -> i64 {
+        crate::page::meta::read_meta(&open(index)).schema.first as i64
+    }
+
+    /// Rewrites the metapage's layout version as 1 (a metapage of the old layout).
+    #[pg_extern]
+    fn test_write_layout1_meta(index: pg_sys::Oid) {
+        let rel = open(index);
+        let b = crate::page::Buf::read(rel.as_ptr(), 0, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+        unsafe {
+            crate::page::critical(|| {
+                // the layout version follows the magic number
+                b.page().add(crate::page::DATA_START + 4).cast::<u32>().write_unaligned(1u32.to_le());
+                pg_sys::MarkBufferDirty(b.buf);
+                pg_sys::log_newpage_buffer(b.buf, true);
+            })
+        }
     }
 
     /// Lets the next CREATE INDEX build any shape (tests of the descriptor on empty tables, and of
