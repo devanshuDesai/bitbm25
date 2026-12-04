@@ -223,12 +223,12 @@ const NEVER: &dyn Fn() -> bool = &|| false;
 /// Exact BM25 top-k over `segs`, the crate's own entry point (`Search::top_k` for hosts).
 #[cfg(any(test, feature = "lab"))]
 pub(crate) fn top_k(segs: &[SegView], q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
-    search(segs, 0, &*expand(segs, q)?, k, true, None, NEVER)
+    search(segs, 0, &*expand(segs, q)?, k, true, None, None, NEVER)
 }
 
 /// `top_k` scoring every match instead of stopping early: the same answer, slowly. For checking.
 pub(crate) fn top_k_exhaustive(segs: &[SegView], q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
-    search(segs, 0, &*expand(segs, q)?, k, false, None, NEVER)
+    search(segs, 0, &*expand(segs, q)?, k, false, None, None, NEVER)
 }
 
 /// Exact number of matching rows.
@@ -297,6 +297,7 @@ pub struct Search {
     q: Arc<Query>, // its patterns expanded against the parts' terms, once
     field: u16,    // the text field it searches
     tree: Option<Arc<pred::PredPlan>>, // a `Pred` other than one BM25 leaf: the general path
+    weights: Option<Arc<[f32]>>,       // the one leaf's boosts, per positive term, folded into idf
     stop: Option<Interrupt>,
     ext: Option<Arc<CollectionStats>>, // statistics from outside (`with_stats`)
 }
@@ -323,28 +324,39 @@ impl Search {
         if let Some(p) = parts.iter().find(|p| p.exclusion.as_ref().is_some_and(|e| !e.belongs_to(p.segment.index()))) {
             return Err(bad_input(format!("a part's exclusion belongs to another segment than its own ({} rows)", p.segment.index().rows())));
         }
-        let (field, q) = match pred::simplify(pred) {
-            Pred::Leaf { field, query, weight: Weighting::Bm25 } => (field, query),
-            tree => {
-                // the general path: every leaf's patterns expanded against its field, every
-                // filter checked against its column
-                let views = views(&parts);
-                let tree = planned(&views, tree, fields, columns)?;
-                let plan = pred::PredPlan::new(&tree);
-                return Ok(Search { parts: parts.into(), q: Arc::new(Query::Or(vec![])), field: 0, tree: Some(Arc::new(plan)), stop: None, ext: None });
+        let views = views(&parts);
+        let rows: usize = views.iter().map(|(s, _)| s.rows()).sum();
+        // a field's k1 + 1, the most a term's tf part scores
+        let k1p1 = |f: u16| views.iter().find_map(|(s, _)| s.fields.get(f as usize)).map_or(2.2, |fd| fd.stats.params.k1 + 1.0);
+        let tree = match pred::simplify(pred) {
+            // one BM25 leaf whose boosts (if any) fold into idf: today's path
+            Pred::Leaf { field, query, weight: Weighting::Bm25 } if (field as usize) < fields => {
+                let q = expand_in(&views, field, &query)?.into_owned();
+                let w = q.positive_weighted();
+                if !w.is_empty() && w.iter().all(|&(_, w)| (2f64.powi(-20)..=2f64.powi(20)).contains(&w)) {
+                    score_range(&Pred::Leaf { field, query: q.clone(), weight: Weighting::Bm25 }, rows, &k1p1)?;
+                    let weights = w.iter().any(|&(_, w)| w != 1.0).then(|| w.iter().map(|&(_, w)| w as f32).collect());
+                    let mut inner = &q; // the boosts are in `weights`; the plan's shape sees what they boost
+                    while let Query::Boost(b, _) = inner {
+                        inner = b;
+                    }
+                    let inner = inner.clone();
+                    validate(&views, field, &inner)?;
+                    return Ok(Search { parts: parts.into(), q: Arc::new(inner), field, tree: None, weights, stop: None, ext: None });
+                }
+                Pred::Leaf { field, query, weight: Weighting::Bm25 }
             }
+            tree => tree,
         };
-        if field as usize >= fields {
-            return Err(bad_input(format!("field {field} of a schema of {fields} text fields")));
-        }
-        let q = {
-            let views = views(&parts);
-            let q = expand_in(&views, field, &q)?.into_owned();
-            validate(&views, field, &q)?;
-            q
-        };
-        Ok(Search { parts: parts.into(), q: Arc::new(q), field, tree: None, stop: None, ext: None })
+        // the general path: every leaf's patterns expanded against its field, every filter
+        // checked against its column, the score range checked
+        let tree = planned(&views, tree, fields, columns)?;
+        let (upper, _) = score_range(&tree, rows, &k1p1)?;
+        let mut plan = pred::PredPlan::new(&tree);
+        plan.upper = upper;
+        Ok(Search { parts: parts.into(), q: Arc::new(Query::Or(vec![])), field: 0, tree: Some(Arc::new(plan)), weights: None, stop: None, ext: None })
     }
+
 
     /// Calls `f` between bounded pieces of work in every call on this search and its cursor, which
     /// then fail with `Interrupted` (returning nothing partial) as soon as it returns true.
@@ -357,18 +369,22 @@ impl Search {
     /// df of each term its query scores with, patterns expanded. Excluded rows count, as in every
     /// search.
     pub fn stats(&self) -> io::Result<CollectionStats> {
-        if self.tree.is_some() {
-            return Err(unbuilt("statistics of Pred trees", 11));
-        }
         let segs = views(&self.parts);
-        let f = self.field;
-        let fs = || segs.iter().filter_map(|(s, _)| s.fields.get(f as usize));
-        let mut st = FieldStats { rows: fs().map(|f| f.stats.n as u64).sum(), total_len: fs().map(|f| f.stats.total_len).sum(), ..Default::default() };
-        for t in self.q.positive_terms() {
-            let df = segs.iter().map(|(s, _)| s.lookup_in(f, t.as_bytes()).map_or(0, |m| m.df as u64)).sum();
-            st.df.insert(t.to_string(), df);
+        // (field, its scoring terms) for every leaf that scores by BM25
+        let scored: Vec<(u16, Vec<String>)> = match &self.tree {
+            None => vec![(self.field, self.q.positive_terms().iter().map(|t| t.to_string()).collect())],
+            Some(plan) => plan.leaves.iter().filter(|l| l.weight == Weighting::Bm25).map(|l| (l.field, l.positive.iter().map(|&(j, _)| plan.terms[j].1.clone()).collect())).collect(),
+        };
+        let mut out = CollectionStats::default();
+        for (f, terms) in scored {
+            let fs = || segs.iter().filter_map(|(s, _)| s.fields.get(f as usize));
+            let st = out.fields.entry(f).or_insert_with(|| FieldStats { rows: fs().map(|f| f.stats.n as u64).sum(), total_len: fs().map(|f| f.stats.total_len).sum(), ..Default::default() });
+            for t in terms {
+                let df = segs.iter().map(|(s, _)| s.lookup_in(f, t.as_bytes()).map_or(0, |m| m.df as u64)).sum();
+                st.df.insert(t, df);
+            }
         }
-        Ok(CollectionStats { fields: BTreeMap::from([(f, st)]) })
+        Ok(out)
     }
 
     /// Scores with `st` instead of the parts' own statistics: `st` must cover the parts and hold
@@ -391,19 +407,26 @@ impl Search {
 
     /// The best `k` matches as (id, score): score descending, ties to the lower id.
     pub fn top_k(&self, k: usize) -> io::Result<Vec<(u64, f32)>> {
-        if self.tree.is_some() {
-            return Err(unbuilt("ranked Pred trees", 11));
-        }
+        self.ranked(k, true, None)
+    }
+
+    /// `top_k`, pruned or not, with each hit's leaf results into `truths` (the general path).
+    fn ranked(&self, k: usize, prune: bool, truths: Option<&mut HashMap<u64, Vec<Truth>>>) -> io::Result<Vec<(u64, f32)>> {
         let latch = self.latch();
         latch.check()?;
-        let hits = search(&views(&self.parts), self.field, &self.q, k, true, self.ext.as_deref(), &|| latch.stopped())?;
+        let stop = || latch.stopped();
+        let views = views(&self.parts);
+        let hits = match &self.tree {
+            None => search(&views, self.field, &self.q, k, prune, self.ext.as_deref(), self.weights.as_deref(), &stop)?,
+            Some(plan) => search_tree(&views, plan, k, prune, self.ext.as_deref(), truths, &stop)?,
+        };
         latch.after().map(|_| hits)
     }
 
     /// Every match, best first, for as long as the caller reads (a host that drops rows after the
     /// index can't know k up front). It owns its search.
     pub fn cursor(self) -> Cursor {
-        Cursor { s: self, k: 0, hits: Vec::new(), pos: 0, done: false, err: None }
+        Cursor { s: self, k: 0, hits: Vec::new(), pos: 0, done: false, err: None, truths: HashMap::new(), last: None }
     }
 
     /// `new` under the index's current schema: parts with another base fingerprint or more
@@ -577,10 +600,7 @@ impl Search {
 
     #[cfg(any(feature = "oracle", feature = "python"))]
     pub(crate) fn exhaustive(&self, k: usize) -> io::Result<Vec<(u64, f32)>> {
-        if self.tree.is_some() {
-            return Err(unbuilt("ranked Pred trees", 11));
-        }
-        search(&views(&self.parts), self.field, &self.q, k, false, self.ext.as_deref(), NEVER)
+        self.ranked(k, false, None)
     }
 }
 
@@ -663,6 +683,76 @@ impl CollectionStats {
         }
         Ok(out)
     }
+}
+
+/// The best `k` rows of a `Pred` tree over `segs`: statistics per field its BM25 leaves score
+/// (from the parts, or `ext`), each segment ranked by `scan::rank_tree`.
+fn search_tree(segs: &[SegView], plan: &pred::PredPlan, k: usize, prune: bool, ext: Option<&CollectionStats>, mut truths: Option<&mut HashMap<u64, Vec<Truth>>>, stop: &dyn Fn() -> bool) -> io::Result<Vec<(u64, f32)>> {
+    if k == 0 {
+        return Ok(vec![]);
+    }
+    let nf = plan.leaves.iter().map(|l| l.field as usize + 1).max().unwrap_or(0);
+    // each scored field's statistics, and each scoring term's idf
+    let mut stats: Vec<Option<Stats>> = vec![None; nf];
+    let mut idf = vec![0f32; plan.terms.len()];
+    for leaf in plan.leaves.iter().filter(|l| l.weight == Weighting::Bm25) {
+        let f = leaf.field;
+        let fs = || segs.iter().filter_map(|(s, _)| s.fields.get(f as usize));
+        let Some(params) = fs().next().map(|fd| fd.stats.params) else { continue };
+        let st = match ext {
+            None => stats[f as usize].get_or_insert_with(|| Stats::new(fs().map(|f| f.stats.n as usize).sum(), fs().map(|f| f.stats.total_len).sum(), params)),
+            Some(ext) => {
+                let e = ext.fields.get(&f).ok_or_else(|| bad_input(format!("the collection statistics lack field {f}")))?;
+                stats[f as usize].get_or_insert_with(|| Stats::new(e.rows as usize, e.total_len, params))
+            }
+        };
+        for &(j, _) in &leaf.positive {
+            let term = &plan.terms[j].1;
+            let df = match ext {
+                None => segs.iter().map(|(s, _)| s.lookup_in(f, term.as_bytes()).map_or(0, |m| m.df as usize)).sum(),
+                Some(ext) => *ext.fields[&f].df.get(term).ok_or_else(|| bad_input("the collection statistics lack a term of the query"))? as usize,
+            };
+            idf[j] = st.idf(df);
+        }
+    }
+    // no row can score above 0: nothing to prune against
+    let prune = prune && plan.upper > 0.0;
+    let mut top = TopK { k, heap: BinaryHeap::with_capacity(k.saturating_add(1).min(1 << 16)) };
+    let none = Stats::new(1, 1, Params::default());
+    for &(idx, del) in segs {
+        if stop() {
+            break;
+        }
+        let terms: Vec<Option<QTerm>> = plan.terms.iter().enumerate().map(|(j, (f, t))| idx.lookup_in(*f, t.as_bytes()).map(|m| QTerm { p: idx.postings(&m), idf: idf[j] })).collect();
+        let fields: Vec<Option<scan::FieldScan>> = (0..nf).map(|f| Some(scan::FieldScan::new(stats[f].as_ref()?, idx.fields.get(f)?))).collect();
+        scan::rank_tree(&Seg { idx, del, st: &none, terms: &terms, n_pos: 0, field: 0, stop }, plan, &fields, &mut top, prune, truths.as_deref_mut());
+    }
+    Ok(top.into_sorted())
+}
+
+/// The range of scores `p` can give, composed by the spec's bound rules in f64 over `rows` rows (a
+/// term's idf is at most ln(1 + (rows + 0.5) / 0.5)): positive contributions bound it above,
+/// negative ones below, a dis-max by its best child. Refused (`InvalidInput`) past f32's range.
+fn score_range(p: &Pred, rows: usize, k1p1: &dyn Fn(u16) -> f64) -> io::Result<(f64, f64)> {
+    let idf = (1.0 + (rows as f64 + 0.5) / 0.5).ln();
+    fn range(p: &Pred, idf: f64, k1p1: &dyn Fn(u16) -> f64) -> (f64, f64) {
+        match p {
+            Pred::Leaf { weight: Weighting::Constant(c), .. } => ((*c as f64).max(0.0), (*c as f64).min(0.0)),
+            Pred::Leaf { field, query, .. } => {
+                let most = idf * k1p1(*field);
+                query.positive_weighted().iter().fold((0.0, 0.0), |(hi, lo), &(_, w)| (hi + (w * most).max(0.0), lo + (w * most).min(0.0)))
+            }
+            Pred::And(ps) | Pred::Or(ps) => ps.iter().map(|p| range(p, idf, k1p1)).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1)),
+            Pred::Not(p) => range(p, idf, k1p1),
+            Pred::DisMax(ps) => ps.iter().map(|p| range(p, idf, k1p1)).fold((0.0, 0.0), |a, b| (a.0.max(b.0), a.1.min(b.1))),
+            _ => (0.0, 0.0),
+        }
+    }
+    let (hi, lo) = range(p, idf, k1p1);
+    if !(hi <= f32::MAX as f64 && lo >= -(f32::MAX as f64)) {
+        return Err(bad_input(format!("the query's weights take its scores past what an f32 holds ({lo:e} to {hi:e})")));
+    }
+    Ok((hi, lo))
 }
 
 /// Runs a `Pred` tree's plan over every segment into an unscored sink.
@@ -879,6 +969,8 @@ pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::R
             Query::And(qs) => Query::And(qs.iter().map(|q| walk(segs, field, q, left)).collect::<io::Result<_>>()?),
             Query::Or(qs) => or(segs, field, qs, left)?,
             Query::Not(q) => Query::Not(Box::new(walk(segs, field, q, left)?)),
+            Query::Boost(q, w) => Query::Boost(Box::new(walk(segs, field, q, left)?), *w),
+            Query::All => Query::All,
             pattern => or(segs, field, std::slice::from_ref(pattern), left)?,
         })
     }
@@ -886,7 +978,8 @@ pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::R
         match q {
             Query::Term(_) | Query::Phrase(_) => 0,
             Query::And(qs) | Query::Or(qs) => qs.iter().map(patterns).sum(),
-            Query::Not(q) => patterns(q),
+            Query::Not(q) | Query::Boost(q, _) => patterns(q),
+            Query::All => 0,
             _ => 1,
         }
     }
@@ -901,8 +994,19 @@ pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::R
     }
 }
 
-fn search(segs: &[SegView], field: u16, q: &Query, k: usize, prune: bool, ext: Option<&CollectionStats>, stop: &dyn Fn() -> bool) -> io::Result<Vec<(u64, f32)>> {
-    let Some((plan, st, sps)) = prepare(segs, field, q, ext)? else { return Ok(vec![]) };
+#[allow(clippy::too_many_arguments)]
+fn search(segs: &[SegView], field: u16, q: &Query, k: usize, prune: bool, ext: Option<&CollectionStats>, weights: Option<&[f32]>, stop: &dyn Fn() -> bool) -> io::Result<Vec<(u64, f32)>> {
+    let Some((plan, st, mut sps)) = prepare(segs, field, q, ext)? else { return Ok(vec![]) };
+    if let Some(w) = weights {
+        // boosts fold into idf: every bound and score scales with them
+        for sp in &mut sps {
+            sp.terms.iter_mut().zip(w).for_each(|(t, w)| {
+                if let Some(t) = t {
+                    t.idf *= w;
+                }
+            });
+        }
+    }
     if k == 0 {
         return Ok(vec![]);
     }
@@ -925,6 +1029,8 @@ pub struct Cursor {
     pos: usize,
     done: bool,
     err: Option<io::Error>, // yielded first, then the cursor ends
+    truths: HashMap<u64, Vec<Truth>>, // the general path's leaf results of the hits at hand
+    last: Option<u64>,                // the id last yielded
 }
 
 impl Cursor {
@@ -937,7 +1043,10 @@ impl Cursor {
     /// The row last yielded's result for each `Pred::Leaf` of the search, numbered depth-first:
     /// what a host rechecking the whole WHERE clause sets each `==>` to.
     pub fn leaves(&self) -> &[Truth] {
-        &[Truth::True] // ponytail: one-leaf searches only until foundation task 9
+        match (&self.s.tree, self.last) {
+            (Some(_), Some(id)) => self.truths.get(&id).map_or(&[], Vec::as_slice),
+            _ => &[Truth::True], // one leaf: TRUE in every row it yields
+        }
     }
 }
 
@@ -954,7 +1063,9 @@ impl Iterator for Cursor {
         }
         if self.pos == self.hits.len() && self.hits.len() == self.k {
             self.k = if self.k == 0 { 10 } else { self.k.saturating_mul(2) };
-            match self.s.top_k(self.k) {
+            self.truths.clear();
+            let truths = self.s.tree.is_some().then_some(&mut self.truths);
+            match self.s.ranked(self.k, true, truths) {
                 Ok(hits) => self.hits = hits,
                 Err(e) => {
                     self.done = true;
@@ -967,6 +1078,7 @@ impl Iterator for Cursor {
             return None;
         };
         self.pos += 1;
+        self.last = Some(hit.0);
         Some(Ok(hit))
     }
 }
@@ -996,6 +1108,7 @@ enum Node {
     And(Vec<Node>),
     Or(Vec<Node>),
     Not(Box<Node>),
+    All, // every row (its field's NULL rows are left out by the leaf)
 }
 
 /// A node that matches by its terms' positions. Wave 2's query language adds span relations.
@@ -1036,6 +1149,8 @@ impl Node {
             Query::And(qs) => Node::And(qs.iter().map(|q| Node::new(q, terms, slot)).collect()),
             Query::Or(qs) => Node::Or(qs.iter().map(|q| Node::new(q, terms, slot)).collect()),
             Query::Not(q) => Node::Not(Box::new(Node::new(q, terms, slot))),
+            Query::Boost(q, _) => Node::new(q, terms, slot),
+            Query::All => Node::All,
             _ => unreachable!("`expand` replaced the patterns before planning"),
         }
     }
@@ -1048,6 +1163,7 @@ impl Node {
             Node::And(ks) => Node::And(ks.iter().map(|k| k.remap(to)).collect()),
             Node::Or(ks) => Node::Or(ks.iter().map(|k| k.remap(to)).collect()),
             Node::Not(k) => Node::Not(Box::new(k.remap(to))),
+            Node::All => Node::All,
         }
     }
 
@@ -1058,7 +1174,7 @@ impl Node {
             Node::Term(_) | Node::Pos(_) => true,
             Node::And(ks) => ks.iter().any(Node::needs_term),
             Node::Or(ks) => ks.iter().all(Node::needs_term),
-            Node::Not(_) => false,
+            Node::Not(_) | Node::All => false,
         }
     }
 }
@@ -1092,6 +1208,7 @@ impl<'q> Plan<'q> {
                 Node::Pos(_) => true,
                 Node::And(kids) | Node::Or(kids) => kids.iter().any(positional),
                 Node::Not(kid) => positional(kid),
+                Node::All => false,
             }
         }
         let positional = match &shape {
@@ -2316,6 +2433,8 @@ mod tests {
             Query::And(qs) => Query::And(each(qs)),
             Query::Or(qs) => Query::Or(each(qs)),
             Query::Not(q) => Query::Not(Box::new(expanded_by_hand(q, vocab))),
+            Query::Boost(q, w) => Query::Boost(Box::new(expanded_by_hand(q, vocab)), *w),
+            Query::All => Query::All,
             Query::Prefix(start) => or(&|w| w.starts_with(start.as_str())),
             Query::Wildcard(pattern) => or(&|w| wild(&chars(pattern), &chars(w))),
             Query::Fuzzy { term, distance, prefix, transpositions } => {

@@ -48,6 +48,12 @@ pub enum Query {
     Fuzzy { term: String, distance: u8, prefix: u8, transpositions: bool },
     /// Any term this regular expression (the `regex` crate's syntax) matches whole.
     Regex(String),
+    /// The query, each term it scores with weighted by this factor (any finite number; nested
+    /// boosts multiply). A term scores once, with the weight of its first scoring occurrence.
+    Boost(Box<Query>, f32),
+    /// Every row whose field is not NULL, whatever its text; it scores nothing. Only the whole of a
+    /// leaf's query (optionally under `Boost`): with a constant score, a leaf that holds no terms.
+    All,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -138,7 +144,8 @@ impl Query {
             match q {
                 Query::Term(_) | Query::Phrase(_) => Ok(()),
                 Query::And(qs) | Query::Or(qs) => qs.iter().try_for_each(|q| walk(q, out)),
-                Query::Not(q) => walk(q, out),
+                Query::Not(q) | Query::Boost(q, _) => walk(q, out),
+                Query::All => Ok(()),
                 pattern => {
                     out.extend(pattern.pattern()?);
                     Ok(())
@@ -175,6 +182,8 @@ impl Query {
             Query::And(qs) => qs.iter().try_fold(!qs.is_empty(), |all, q| q.eval(row, pattern).map(|m| all & m))?,
             Query::Or(qs) => qs.iter().try_fold(false, |any, q| q.eval(row, pattern).map(|m| any | m))?,
             Query::Not(q) => !q.eval(row, pattern)?,
+            Query::Boost(q, _) => q.eval(row, pattern)?,
+            Query::All => true,
             node => pattern(node)?.is_some_and(|mut m| row.0.keys().any(|t| m.matches(t.as_bytes()))),
         })
     }
@@ -193,13 +202,29 @@ impl Query {
     }
 
     fn check_at(&self, depth: usize, not_ok: bool, build: bool) -> io::Result<()> {
+        if depth == 1 {
+            fn all_inside(q: &Query, root: bool) -> bool {
+                match q {
+                    Query::All => !root,
+                    Query::Boost(q, _) => all_inside(q, root),
+                    Query::And(qs) | Query::Or(qs) => qs.iter().any(|q| all_inside(q, false)),
+                    Query::Not(q) => all_inside(q, false),
+                    _ => false,
+                }
+            }
+            if all_inside(self, true) {
+                return Err(bad_input("`All` (match every row) may only be a leaf's whole query"));
+            }
+        }
         // a pattern becomes an OR of terms, which are one level deeper
         let pattern = matches!(self, Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_));
         if depth + pattern as usize > MAX_DEPTH {
             return Err(bad_input(format!("query nested deeper than {MAX_DEPTH}")));
         }
         match self {
-            Query::Term(_) | Query::Phrase(_) => Ok(()),
+            Query::Term(_) | Query::Phrase(_) | Query::All => Ok(()),
+            Query::Boost(_, w) if !w.is_finite() => Err(bad_input(format!("a boost must be finite, not {w}"))),
+            Query::Boost(q, _) => q.check_at(depth + 1, not_ok, build),
             Query::Not(_) if !not_ok => Err(bad_input("NOT must sit in an AND with a positive term")),
             Query::Not(q) => q.check_at(depth + 1, false, build),
             Query::Or(qs) => qs.iter().try_for_each(|q| q.check_at(depth + 1, false, build)),
@@ -220,11 +245,29 @@ impl Query {
                 Query::Term(t) if seen.insert(t) => out.push(t),
                 Query::Phrase(ts) => ts.iter().filter(|t| seen.insert(t)).for_each(|t| out.push(t)),
                 Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| walk(q, out, seen)),
-                _ => {} // a term already seen, a NOT, a pattern
+                Query::Boost(q, _) => walk(q, out, seen),
+                _ => {} // a term already seen, a NOT, a pattern, `All`
             }
         }
         let mut out = Vec::new();
         walk(self, &mut out, &mut HashSet::new());
+        out
+    }
+
+    /// `positive_terms`, each with its weight: the product of the boosts above its first
+    /// occurrence (1 with none).
+    pub(crate) fn positive_weighted(&self) -> Vec<(&str, f64)> {
+        fn walk<'a>(q: &'a Query, w: f64, out: &mut Vec<(&'a str, f64)>, seen: &mut HashSet<&'a str>) {
+            match q {
+                Query::Term(t) if seen.insert(t) => out.push((t, w)),
+                Query::Phrase(ts) => ts.iter().filter(|t| seen.insert(t)).for_each(|t| out.push((t, w))),
+                Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| walk(q, w, out, seen)),
+                Query::Boost(q, b) => walk(q, w * *b as f64, out, seen),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, 1.0, &mut out, &mut HashSet::new());
         out
     }
 

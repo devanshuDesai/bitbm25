@@ -357,6 +357,9 @@ mod pred {
         agree(&parts, &s, &rows, &not_x);
         let search = Search::new(parts, not_x).unwrap();
         assert_eq!(ids(&search), [2, 4].into());
+        // and through the cursor (task 11)
+        let streamed: BTreeSet<u64> = search.cursor().map(|h| h.unwrap().0).collect();
+        assert_eq!(streamed, [2, 4].into());
     }
 
     fn only_cmp_and_isnull(p: &Pred) -> bool {
@@ -637,5 +640,224 @@ mod filter {
         assert_eq!(count(Pred::Filter(Filter::IsNull(1))), 200);
         assert_eq!(count(Pred::Filter(Filter::Cmp { col: 1, op: CmpOp::Eq, value: kw(b"x") })), 0);
         assert_eq!(count(Pred::Not(Box::new(Pred::Filter(Filter::Cmp { col: 1, op: CmpOp::Eq, value: kw(b"x") })))), 0);
+    }
+}
+
+mod scoring {
+    use super::*;
+    use bitbm25::{oracle::Row, CmpOp, ColumnKind as K, ColumnSpec, Filter, Query};
+
+    fn schema() -> Schema {
+        let mut f = FieldSpec::new(Analyzer::whitespace());
+        f.positions = true;
+        Schema::new(SchemaId::default(), vec![f; 2], [K::Int, K::Float, K::Keyword].into_iter().map(|k| ColumnSpec::new(k, false)).collect())
+    }
+
+    fn bits(h: &[(u64, f32)]) -> Vec<(u64, u32)> {
+        h.iter().map(|&(i, s)| (i, s.to_bits())).collect()
+    }
+
+    fn leaf(field: u16, q: Query, weight: Weighting) -> Pred {
+        Pred::Leaf { field, query: q, weight }
+    }
+
+    fn t(w: &str) -> Query {
+        Query::Term(w.into())
+    }
+
+    fn c(x: f32) -> Pred {
+        leaf(0, Query::All, Weighting::Constant(x))
+    }
+
+    /// Pruned top-k equals exhaustive bit for bit, and agrees with the oracle.
+    fn check(parts: &[Part], s: &Schema, rows: &[Row], p: &Pred, ks: &[usize]) -> bool {
+        let search = Search::new(parts.to_vec(), p.clone()).unwrap_or_else(|e| panic!("{p:?}: {e}"));
+        let want = oracle::search(rows, s, p, &[]);
+        for &k in ks {
+            let got = search.top_k(k).unwrap();
+            assert_eq!(bits(&got), bits(&oracle::top_k_exhaustive(&search, k).unwrap()), "{p:?} k {k}");
+            oracle::check_ranking(&got, &want, k).unwrap_or_else(|e| panic!("{p:?} k {k}: {e}"));
+        }
+        !want.is_empty()
+    }
+
+    #[test]
+    fn random_pruned_equals_exhaustive() {
+        let s = schema();
+        let rows = oracle::random_rows(61, &s, 4_000);
+        let parts: Vec<Part> = rows.chunks(1_500).map(|c| build_rows(&s, c)).collect();
+        let vocab: Vec<String> = (0..30).map(|i| format!("t{i}")).collect();
+        let mut matched = 0;
+        for seed in 0..400 {
+            let p = oracle::random_pred(seed, &s, &vocab);
+            matched += check(&parts, &s, &rows, &p, &[1, 10, 100]) as usize;
+        }
+        assert!(matched > 150, "{matched}");
+    }
+
+    fn small() -> (Schema, Vec<Row>, Vec<Part>) {
+        let s = schema();
+        let rows = oracle::random_rows(62, &s, 2_000);
+        let parts = vec![build_rows(&s, &rows)];
+        (s, rows, parts)
+    }
+
+    #[test]
+    fn shared_term_two_leaves() {
+        let (s, rows, parts) = small();
+        let one = leaf(0, t("t1"), Weighting::Bm25);
+        let two = Pred::Or(vec![one.clone(), one.clone()]);
+        assert!(check(&parts, &s, &rows, &two, &[10]));
+        let (a, b) = (Search::new(parts.clone(), one).unwrap().top_k(5).unwrap(), Search::new(parts.clone(), two).unwrap().top_k(5).unwrap());
+        assert_eq!(a.iter().map(|h| h.0).collect::<Vec<_>>(), b.iter().map(|h| h.0).collect::<Vec<_>>());
+        for (x, y) in a.iter().zip(&b) {
+            assert!((y.1 - 2.0 * x.1).abs() <= 2.0 * x.1 * 1e-6);
+        }
+    }
+
+    #[test]
+    fn weight_overflow() {
+        let (_, _, parts) = small();
+        let refused = |p: Pred| assert_eq!(Search::new(parts.clone(), p.clone()).err().map(|e| e.kind()), Some(std::io::ErrorKind::InvalidInput), "{p:?}");
+        refused(leaf(0, Query::Boost(Box::new(Query::Boost(Box::new(t("t1")), 1e30)), 1e30), Weighting::Bm25));
+        refused(c(f32::INFINITY));
+        refused(leaf(0, Query::Boost(Box::new(t("t1")), f32::NAN), Weighting::Bm25));
+        refused(Pred::Or(vec![c(2e38), c(2e38)]));
+        // a dis-max of two big constants is fine: the best of them
+        let d = Search::new(parts.clone(), Pred::DisMax(vec![c(2e38), c(2e38)])).unwrap();
+        assert_eq!(d.top_k(1).unwrap()[0].1, 2e38);
+        // 1e37 on a row with tf 100 among short rows: no intermediate overflow
+        let mut b = Builder::new(BuildOptions::default()).unwrap();
+        b.add(0, &"x ".repeat(100)).unwrap();
+        for i in 1..100 {
+            b.add(i, "y").unwrap();
+        }
+        let seg = vec![Part::new(b.finish().unwrap(), None)];
+        let hit = Search::new(seg, Pred::from(Query::Boost(Box::new(t("x")), 1e37))).unwrap().top_k(1).unwrap();
+        assert!(hit[0].1.is_finite() && (hit[0].1 / 6.36e37 - 1.0).abs() < 0.01, "{hit:?}");
+    }
+
+    #[test]
+    fn zero_threshold_many_blocks() {
+        // the positive terms only in excluded rows and the first block; the filter admits the rest
+        let s = schema();
+        let mut rows: Vec<Row> = (0..5_000u64).map(|i| Row { id: i, texts: vec![Some(vec!["w".into()]), None], values: vec![Value::Int(i as i64 % 3), Value::Null, Value::Null], excluded: false }).collect();
+        for r in rows.iter_mut().take(40) {
+            r.texts[0] = Some(vec!["hit".into()]);
+        }
+        for r in rows.iter_mut().skip(3_000).take(20) {
+            (r.texts[0], r.excluded) = (Some(vec!["hit".into()]), true);
+        }
+        let parts = vec![build_rows(&s, &rows)];
+        let p = Pred::Or(vec![leaf(0, t("hit"), Weighting::Bm25), Pred::Filter(Filter::Cmp { col: 0, op: CmpOp::Eq, value: Value::Int(1) })]);
+        assert!(check(&parts, &s, &rows, &p, &[50, 2_000]));
+        let got = Search::new(parts, p).unwrap().top_k(2_000).unwrap();
+        let mut ids: Vec<u64> = got.iter().map(|h| h.0).collect();
+        ids.dedup();
+        assert_eq!(ids.len(), got.len(), "no row twice");
+        assert!(got[40..].iter().all(|h| h.1 == 0.0) && got[40..].windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
+    #[test]
+    fn non_positive_enumerates() {
+        let (s, rows, parts) = small();
+        for p in [
+            leaf(0, Query::Boost(Box::new(t("t1")), -1.0), Weighting::Bm25),
+            c(0.0),
+            c(-2.0),
+            Pred::Filter(Filter::IsNull(0)),
+            Pred::True,
+            Pred::Or(vec![leaf(0, Query::Boost(Box::new(t("t2")), -1.0), Weighting::Bm25), leaf(1, Query::Boost(Box::new(t("t3")), -0.5), Weighting::Bm25)]),
+        ] {
+            assert!(check(&parts, &s, &rows, &p, &[1, 7, 5_000]), "{p:?}");
+        }
+        // unequal negative scores: the higher (-1) first
+        let p = leaf(0, Query::Boost(Box::new(t("t1")), -1.0), Weighting::Bm25);
+        let hits = Search::new(parts.clone(), p).unwrap().top_k(100).unwrap();
+        assert!(hits.windows(2).all(|w| w[0].1 > w[1].1 || (w[0].1 == w[1].1 && w[0].0 < w[1].0)));
+    }
+
+    #[test]
+    fn or_filter_zero_rows() {
+        let (s, rows, parts) = small();
+        let p = Pred::Or(vec![leaf(0, t("t29"), Weighting::Bm25), Pred::Filter(Filter::IsNull(1))]);
+        assert!(check(&parts, &s, &rows, &p, &[3, 50, 1_000]));
+    }
+
+    #[test]
+    fn single_leaf_boost_fast_path() {
+        let (_, _, parts) = small();
+        let q = t("t1");
+        let plain = Search::new(parts.clone(), q.clone()).unwrap();
+        let boosted = Search::new(parts.clone(), Query::Boost(Box::new(q), 2.0)).unwrap();
+        assert_eq!(boosted.plan_kind(), "leaf");
+        let (a, b) = (plain.top_k(20).unwrap(), boosted.top_k(20).unwrap());
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x.0, y.0);
+            assert!((y.1 - 2.0 * x.1).abs() <= f32::EPSILON * 4.0 * y.1, "{x:?} {y:?}");
+        }
+        assert_eq!(Search::new(parts.clone(), Query::Boost(Box::new(t("t1")), -1.0)).unwrap().plan_kind(), "tree");
+    }
+
+    #[test]
+    fn leaf_anywhere() {
+        let (s, rows, parts) = small();
+        let (a, b) = (leaf(0, t("t1"), Weighting::Bm25), leaf(1, t("t2"), Weighting::Bm25));
+        let never = Pred::Filter(Filter::Cmp { col: 0, op: CmpOp::Eq, value: Value::Int(123_456) });
+        for p in [
+            Pred::Or(vec![Pred::Not(Box::new(a.clone())), b.clone()]),
+            Pred::Or(vec![Pred::And(vec![a.clone(), never.clone()]), b.clone()]),
+            Pred::DisMax(vec![Pred::And(vec![a.clone(), never]), b.clone()]),
+            Pred::DisMax(vec![leaf(0, t("t1"), Weighting::Constant(-2.0)), leaf(1, t("t2"), Weighting::Constant(-3.0))]),
+        ] {
+            assert!(check(&parts, &s, &rows, &p, &[10, 500]), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn single_accumulator() {
+        let (_, _, parts) = small();
+        let top = |p: Pred| Search::new(parts.clone(), p).unwrap().top_k(1).unwrap()[0].1;
+        assert_eq!(top(Pred::Or(vec![c(1e30), Pred::Or(vec![c(-1e30), c(1.0)])])), 1.0);
+        assert_eq!(top(Pred::And(vec![c(1e30), Pred::And(vec![c(-1e30), c(1.0)])])), 1.0);
+        assert_eq!(top(Pred::Or(vec![c(1e30), Pred::DisMax(vec![Pred::Or(vec![c(-1e30), c(1.0)])])])), 0.0);
+    }
+
+    #[test]
+    fn all_only_at_root() {
+        let (s, rows, parts) = small();
+        for q in [Query::Or(vec![t("t1"), Query::All]), Query::And(vec![Query::All, Query::Not(Box::new(t("t1")))])] {
+            assert!(Search::new(parts.clone(), leaf(0, q, Weighting::Constant(1.0))).is_err());
+        }
+        for (q, w, score) in [(Query::All, Weighting::Constant(1.0), 1.0), (Query::Boost(Box::new(Query::All), 2.0), Weighting::Constant(1.0), 1.0), (Query::All, Weighting::Bm25, 0.0)] {
+            let p = leaf(0, q, w);
+            let hits = Search::new(parts.clone(), p.clone()).unwrap().top_k(10_000).unwrap();
+            assert_eq!(hits.len(), rows.iter().filter(|r| !r.excluded && r.texts[0].is_some()).count());
+            assert!(hits.iter().all(|h| h.1 == score));
+            assert!(check(&parts, &s, &rows, &p, &[5]));
+        }
+    }
+
+    #[test]
+    fn leaf_truths() {
+        let (s, rows, parts) = small();
+        let (a, b) = (leaf(0, t("t1"), Weighting::Bm25), leaf(1, t("t2"), Weighting::Bm25));
+        let p = Pred::Or(vec![a.clone(), Pred::Not(Box::new(b.clone())), Pred::Filter(Filter::IsNull(2))]);
+        let mut cur = Search::new(parts, p.clone()).unwrap().cursor();
+        let (mut n, mut seen) = (0, std::collections::HashSet::new());
+        while let Some(hit) = cur.next() {
+            let (id, _) = hit.unwrap();
+            let r = rows.iter().find(|r| r.id == id).unwrap();
+            let truth = |p: &Pred| {
+                let one = [r.clone()];
+                let sat = !oracle::search(&one, &s, p, &[]).is_empty();
+                let not = !oracle::search(&one, &s, &Pred::Not(Box::new(p.clone())), &[]).is_empty();
+                if sat { Truth::True } else if not { Truth::False } else { Truth::Unknown }
+            };
+            assert_eq!(cur.leaves(), [truth(&a), truth(&b)], "row {id}");
+            assert!(seen.insert(id));
+            n += 1;
+        }
+        assert_eq!(n, oracle::search(&rows, &s, &p, &[]).len());
     }
 }

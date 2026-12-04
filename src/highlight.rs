@@ -93,7 +93,8 @@ fn leaves<'q>(q: &'q Query, terms: &mut HashSet<&'q str>, phrases: &mut Vec<&'q 
         }
         Query::Phrase(ts) => phrases.push(ts),
         Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| leaves(q, terms, phrases, patterns)),
-        Query::Not(_) => {}
+        Query::Boost(q, _) => leaves(q, terms, phrases, patterns),
+        Query::Not(_) | Query::All => {}
         pattern => patterns.push(pattern),
     }
 }

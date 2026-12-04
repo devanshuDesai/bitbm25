@@ -279,6 +279,8 @@ fn expand_in(q: &Query, vocab: &[String]) -> Query {
         Query::And(qs) => Query::And(qs.iter().map(|q| expand_in(q, vocab)).collect()),
         Query::Or(qs) => Query::Or(qs.iter().map(|q| expand_in(q, vocab)).collect()),
         Query::Not(q) => Query::Not(Box::new(expand_in(q, vocab))),
+        Query::Boost(q, w) => Query::Boost(Box::new(expand_in(q, vocab)), *w),
+        Query::All => Query::All,
         pattern => {
             let mut p = pattern.pattern().expect("a checked query").expect("a pattern node");
             Query::Or(vocab.iter().filter(|t| p.matches(t.as_bytes())).map(|t| Query::Term(t.clone())).collect())
@@ -314,13 +316,13 @@ impl<'a> Eval<'a> {
             _ => {
                 let p = self.s.fields[field as usize].params;
                 let dl = terms.len() as f64;
-                q.positive_terms()
+                q.positive_weighted()
                     .into_iter()
-                    .map(|t| {
+                    .map(|(t, w)| {
                         let tf = terms.iter().filter(|x| x.0 == t).count() as f64;
                         let df = fr.df.get(t).copied().unwrap_or(0.0);
                         let idf = (1.0 + (fr.n - df + 0.5) / (df + 0.5)).ln();
-                        idf * tf * (p.k1 + 1.0) / (tf + p.k1 * (1.0 - p.b + p.b * dl / fr.avglen))
+                        w * idf * tf * (p.k1 + 1.0) / (tf + p.k1 * (1.0 - p.b + p.b * dl / fr.avglen))
                     })
                     .sum()
             }
@@ -567,6 +569,11 @@ pub fn random_pred(seed: u64, s: &Schema, vocab: &[String]) -> Pred {
                 _ => Query::Term(word(next)),
             };
             let weight = if next() % 6 == 0 { Weighting::Constant([2.5, 0.0, -1.0, 1e-3][(next() % 4) as usize]) } else { Weighting::Bm25 };
+            let query = match next() % 10 {
+                0 | 1 => Query::Boost(Box::new(query), [0.5, 2.0, -1.0, 0.0, 1e30][(next() % 5) as usize]),
+                2 if weight != Weighting::Bm25 => Query::All,
+                _ => query,
+            };
             return Pred::Leaf { field, query, weight };
         }
         let kids = |next: &mut dyn FnMut() -> u64| (0..2 + next() % 2).map(|_| gen(next, s, vocab, depth - 1)).collect();

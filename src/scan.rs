@@ -262,6 +262,7 @@ struct Scan<'a, 's> {
     read: Vec<usize>, // how far into each list
     tf: Vec<u32>,     // each term's largest tf in the block at hand, when its list gave it
     positions: std::cell::RefCell<Adjacency>, // scratch for `adjacent`
+    leaf_tri: std::cell::RefCell<Vec<Tri>>,   // the general path's leaves, in the block at hand
 }
 
 impl<'a, 's> Scan<'a, 's> {
@@ -277,7 +278,7 @@ impl<'a, 's> Scan<'a, 's> {
         let n = seg.terms.len();
         let lists = (0..n).map(|_| None).collect();
         let fd = seg.idx.fields.get(seg.field as usize);
-        Scan { seg, fd, blen: fd.map_or(&[][..], |f| &f.blen), shape, norm, unit: unit as f32, cap, cur: vec![None; n], masks: vec![0; n], later: Vec::with_capacity(n), lists, read: vec![0; n], tf: vec![0; n], positions: Adjacency { pos: vec![Default::default(); n], ..Default::default() }.into() }
+        Scan { seg, fd, blen: fd.map_or(&[][..], |f| &f.blen), shape, norm, unit: unit as f32, cap, cur: vec![None; n], masks: vec![0; n], later: Vec::with_capacity(n), lists, read: vec![0; n], tf: vec![0; n], positions: Adjacency { pos: vec![Default::default(); n], ..Default::default() }.into(), leaf_tri: Default::default() }
     }
 
     /// What term `t` can score where its bound byte (or stretch byte) is `byte`.
@@ -850,6 +851,7 @@ impl Node {
             }),
             Node::Or(kids) => kids.iter().fold(0, |m, k| m | k.eval(masks, adjacent)),
             Node::Not(_) => 0, // only valid under And, handled there (Query::check)
+            Node::All => !0,
         }
     }
 }
@@ -926,7 +928,11 @@ impl Scan<'_, '_> {
                 let leaf = &plan.leaves[*i];
                 // a field this segment lacks (built before it existed) is NULL in every row
                 let u = self.seg.idx.fields.get(leaf.field as usize).map_or(valid, |f| f.nulls_in(b) & valid);
-                Tri { t: leaf.node.eval(&self.masks, &|p, rows| self.positional(b, rows, p)) & valid & !u, u }
+                let x = Tri { t: leaf.node.eval(&self.masks, &|p, rows| self.positional(b, rows, p)) & valid & !u, u };
+                if let Some(slot) = self.leaf_tri.borrow_mut().get_mut(*i) {
+                    *slot = x;
+                }
+                x
             }
             PNode::Filter(f) => self.filter_block(b, f),
             PNode::True => Tri { t: valid, u: 0 },
@@ -1078,5 +1084,176 @@ fn filter_row(f: &Filter, v: &Value) -> Option<bool> {
             Value::Range(r) => Some(range_op(*op, r, value)),
             _ => None,
         },
+    }
+}
+
+/// What one text field's terms are scored and bounded with in one segment, for the general path.
+pub(crate) struct FieldScan<'a> {
+    pub(crate) st: &'a Stats, // the field's statistics over every part
+    fd: &'a FieldData,
+    norm: [f32; 256], // by length class: k1 (1 - b + b len / avgdl) at the class's lower edge
+    unit: f32,        // score per bound-byte unit (before idf)
+    cap: u8,
+}
+
+impl<'a> FieldScan<'a> {
+    pub(crate) fn new(st: &'a Stats, fd: &'a FieldData) -> FieldScan<'a> {
+        let norm = std::array::from_fn(|c| st.c0 + st.c1 * EDGES[c] as f32);
+        let unit = (st.params.k1 + 1.0) / 255.0 * (st.avgdl / fd.stats.avgdl).max(1.0) * (1.0 + 1e-6);
+        let cap = ((st.params.k1 + 1.0) * (1.0 + 1e-6) / unit).ceil().min(255.0) as u8;
+        FieldScan { st, fd, norm, unit: unit as f32, cap }
+    }
+}
+
+/// Ranks a `Pred` tree's TRUE rows of one segment into `top`: each row's score is its leaves'
+/// contributions (`score_node`), and with `prune` a block is skipped when its composed bound can't
+/// reach a positive threshold. `fields[f]` scores field f (None where the segment lacks it);
+/// `truths`, if given, gets each pushed row's leaf results.
+pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], top: &mut TopK, prune: bool, mut truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>) {
+    let shape = Shape::Any;
+    let mut s = Scan::new(seg, &shape);
+    *s.leaf_tri.get_mut() = vec![Tri::default(); plan.leaves.len()];
+    let (idx, blocks) = (seg.idx, seg.idx.blocks());
+    let field_of: Vec<u16> = plan.terms.iter().map(|t| t.0).collect();
+    let mut any = [0u64; WINDOW as usize];
+    for b0 in (0..blocks).step_by(WINDOW as usize) {
+        if (seg.stop)() {
+            return;
+        }
+        let b1 = (b0 + WINDOW).min(blocks);
+        let any = &mut any[..(b1 - b0) as usize];
+        if plan.needs_term {
+            any.fill(0);
+            seg.terms.iter().flatten().for_each(|t| t.p.or_into(b0, any));
+        }
+        for b in b0..b1 {
+            if plan.needs_term && any[(b - b0) as usize] == 0 {
+                continue;
+            }
+            s.locate_terms(b);
+            if prune && top.heap.len() == top.k && top.threshold() > 0.0 {
+                let bound = s.node_bound(b, &plan.root, plan, fields, &field_of);
+                if bound * (1.0 + 1e-5) < top.threshold() as f64 {
+                    continue;
+                }
+            }
+            let mut rows = s.tri(b, &plan.root, plan).t & !s.excluded(b);
+            while rows != 0 {
+                let r = rows.trailing_zeros();
+                rows &= rows - 1;
+                let mut acc = 0f64;
+                s.score_node(b, r, &plan.root, plan, fields, &field_of, &mut acc);
+                let id = idx.id((b << SHIFT | r) as usize);
+                if top.takes(id, acc as f32) {
+                    top.push(id, acc as f32);
+                    if let Some(t) = truths.as_deref_mut() {
+                        let lt = s.leaf_tri.borrow();
+                        t.insert(id, lt.iter().map(|x| if x.t >> r & 1 == 1 { crate::Truth::True } else if x.u >> r & 1 == 1 { crate::Truth::Unknown } else { crate::Truth::False }).collect());
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Scan<'_, '_> {
+    /// Term `j`'s score in row `r` of block `b` (whose terms `cur` holds), with its field's
+    /// statistics, as `score` computes one term: in f32.
+    fn term_score(&self, j: usize, b: u32, r: u32, fs: &FieldScan) -> Option<f32> {
+        let t = self.seg.terms[j].as_ref()?;
+        let (m, first) = self.cur[j]?;
+        if m >> r & 1 == 0 {
+            return None;
+        }
+        let first = if first == UNKNOWN { t.p.first(b) } else { first };
+        let tf = t.p.tf(first + (m & ((1u64 << r) - 1)).count_ones() as usize) as f32;
+        let norm = fs.st.c0 + fs.st.c1 * fs.fd.dl((b << SHIFT | r) as usize) as f32;
+        Some(t.idf * tf * fs.st.k1p1 / (tf + norm))
+    }
+
+    /// The most term `j` can score in block `b`, where `cur` says it is: from its bound byte, or its
+    /// largest tf there and the field's shortest row in the block.
+    fn term_bound(&self, j: usize, b: u32, fs: &FieldScan) -> f32 {
+        let Some(t) = self.seg.terms[j].as_ref() else { return 0.0 };
+        let Some((m, first)) = self.cur[j] else { return 0.0 };
+        if let Some(byte) = t.p.bound(b) {
+            return t.idf * byte.min(fs.cap) as f32 * fs.unit;
+        }
+        let tf = t.p.block_tf(b, m, first) as f32;
+        t.idf * fs.st.k1p1 * tf / (tf + fs.norm[fs.fd.blen[b as usize] as usize])
+    }
+
+    /// The spec's composed bound of `n` over block `b`: a leaf's positive-weighted term bounds
+    /// (or its constant, if positive), summed under AND, OR and NOT, the max under dis-max.
+    fn node_bound(&self, b: u32, n: &PNode, plan: &PredPlan, fields: &[Option<FieldScan>], field_of: &[u16]) -> f64 {
+        match n {
+            PNode::Leaf(i) => {
+                let leaf = &plan.leaves[*i];
+                match leaf.weight {
+                    crate::Weighting::Constant(c) => c.max(0.0) as f64,
+                    _ => {
+                        let Some(fs) = fields.get(leaf.field as usize).and_then(Option::as_ref) else { return 0.0 };
+                        leaf.positive.iter().filter(|(_, w)| *w > 0.0).map(|&(j, w)| w * self.term_bound(j, b, fs) as f64).sum::<f64>() * (1.0 + 1e-6)
+                    }
+                }
+            }
+            PNode::And(ks) | PNode::Or(ks) => ks.iter().map(|k| self.node_bound(b, k, plan, fields, field_of)).sum(),
+            PNode::Not(k) => self.node_bound(b, k, plan, fields, field_of),
+            PNode::DisMax(ks) => ks.iter().map(|k| self.node_bound(b, k, plan, fields, field_of)).fold(0.0, f64::max),
+            PNode::Filter(_) | PNode::True => 0.0,
+        }
+    }
+
+    /// Whether some leaf under `n` is TRUE for row `r` (after `tri` filled `leaf_tri`).
+    fn holds_leaf(&self, r: u32, n: &PNode) -> bool {
+        match n {
+            PNode::Leaf(i) => self.leaf_tri.borrow()[*i].t >> r & 1 == 1,
+            PNode::And(ks) | PNode::Or(ks) | PNode::DisMax(ks) => ks.iter().any(|k| self.holds_leaf(r, k)),
+            PNode::Not(k) => self.holds_leaf(r, k),
+            PNode::Filter(_) | PNode::True => false,
+        }
+    }
+
+    /// Adds row `r`'s contributions under `n` to `acc`, depth-first: every TRUE leaf wherever it
+    /// sits (each term `w · s` in f64, or the constant); a dis-max adds the best of its children
+    /// that hold a TRUE leaf, each scored into its own accumulator.
+    #[allow(clippy::too_many_arguments)]
+    fn score_node(&self, b: u32, r: u32, n: &PNode, plan: &PredPlan, fields: &[Option<FieldScan>], field_of: &[u16], acc: &mut f64) {
+        match n {
+            PNode::Leaf(i) => {
+                if self.leaf_tri.borrow()[*i].t >> r & 1 == 0 {
+                    return;
+                }
+                let leaf = &plan.leaves[*i];
+                match leaf.weight {
+                    crate::Weighting::Constant(c) => *acc += c as f64,
+                    _ => {
+                        let Some(fs) = fields.get(leaf.field as usize).and_then(Option::as_ref) else { return };
+                        for &(j, w) in &leaf.positive {
+                            if let Some(s) = self.term_score(j, b, r, fs) {
+                                *acc += w * s as f64;
+                            }
+                        }
+                    }
+                }
+            }
+            PNode::And(ks) | PNode::Or(ks) => ks.iter().for_each(|k| self.score_node(b, r, k, plan, fields, field_of, acc)),
+            PNode::Not(k) => self.score_node(b, r, k, plan, fields, field_of, acc),
+            PNode::DisMax(ks) => {
+                let best = ks
+                    .iter()
+                    .filter(|k| self.holds_leaf(r, k))
+                    .map(|k| {
+                        let mut a = 0.0;
+                        self.score_node(b, r, k, plan, fields, field_of, &mut a);
+                        a
+                    })
+                    .reduce(f64::max);
+                if let Some(best) = best {
+                    *acc += best;
+                }
+            }
+            PNode::Filter(_) | PNode::True => {}
+        }
     }
 }

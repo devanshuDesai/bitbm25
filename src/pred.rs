@@ -221,10 +221,8 @@ pub(crate) enum PNode {
 pub(crate) struct LeafPlan {
     pub(crate) field: u16,
     pub(crate) node: crate::Node,
-    #[allow(dead_code)] // scoring (foundation task 11) reads them
     pub(crate) weight: Weighting,
-    #[allow(dead_code)]
-    pub(crate) positive: Vec<usize>,
+    pub(crate) positive: Vec<(usize, f64)>, // each scoring term and its weight
 }
 
 /// A `Pred` compiled for search: its terms, distinct by (field, term), its leaves and its tree.
@@ -235,12 +233,14 @@ pub(crate) struct PredPlan {
     pub(crate) root: PNode,
     /// Every TRUE row holds some plan term, so only blocks where one occurs are read.
     pub(crate) needs_term: bool,
+    /// The most any row can score (the composed bound); at most 0, nothing is pruned.
+    pub(crate) upper: f64,
 }
 
 impl PredPlan {
     /// The plan of `p`, whose leaves' patterns are expanded already.
     pub(crate) fn new(p: &Pred) -> PredPlan {
-        let mut plan = PredPlan { terms: Vec::new(), leaves: Vec::new(), root: PNode::True, needs_term: false };
+        let mut plan = PredPlan { terms: Vec::new(), leaves: Vec::new(), root: PNode::True, needs_term: false, upper: 0.0 };
         let mut slot: std::collections::HashMap<(u16, String), usize> = Default::default();
         plan.root = plan.node(p, &mut slot);
         plan.needs_term = plan.needs(&plan.root);
@@ -261,7 +261,7 @@ impl PredPlan {
                         })
                     })
                     .collect();
-                let positive = query.positive_terms().iter().map(|t| global[local.iter().position(|l| l == t).expect("a term of the query")]).collect();
+                let positive = query.positive_weighted().iter().map(|&(t, w)| (global[local.iter().position(|l| *l == t).expect("a term of the query")], w)).collect();
                 self.leaves.push(LeafPlan { field: *field, node: node.remap(&|t| global[t]), weight: *weight, positive });
                 PNode::Leaf(self.leaves.len() - 1)
             }
