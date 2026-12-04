@@ -1,6 +1,6 @@
 # Piece 5: Execution and scale (gates, parallelism, partitions, heap access, joins, operations)
 
-Date: 2026-12-04. Revision 2 (after Grok round 1; changes at the end). Builds on `2026-12-03-parity-foundation-design.md` (revision 4; "the
+Date: 2026-12-04. Revision 3 (after Grok round 1 and a Claude stand-in round 2; changes at the end). Builds on `2026-12-03-parity-foundation-design.md` (revision 4; "the
 foundation"), the wave-2 specs (`2026-12-03-query-language-design.md`,
 `2026-12-03-analysis-design.md`, `2026-12-03-covering-design.md`) and the wave-3 specs
 `2026-12-04-query-shape-design.md` ("Query shape") and `2026-12-04-functions-design.md`
@@ -88,14 +88,25 @@ judged by instructions retired, which other processes don't change:
   candidate alternately five times and takes medians, build instructions by `/usr/bin/time -l`. It
   gains `--bench-v2` (run `bench_v2`'s workloads too) and `--max-query`/`--max-build` thresholds,
   set here to 1.005 and 1.05 (its built-in 1.010 and 1.03 are Analysis's).
-- *Extension:* `bench/gate.py --instr` (open-search-bench, 0b's harness) runs each SQL workload
-  against a release build and reads the instructions retired by the serving backend
-  (`proc_pid_rusage(pid, RUSAGE_INFO_V4).ri_instructions` on macOS, `perf stat -e instructions -p`
-  on Linux) before and after; five alternating runs, medians.
-- *Pass:* every foundation workload's median query instructions within 1.005× of `main` at the
-  branch point (0a's parent rule: 0.5% on query instructions), build instructions within 1.05× (the
-  foundation's build-time rule); a workload a piece adds is reported, not judged. Equal segment
-  bytes where the piece claims them.
+- *Extension:* `bench/gate.py --instr` (open-search-bench, 0b's harness) runs each SQL workload on a
+  native release cluster (not inside a container VM, whose backends the host can't count), one
+  client, `max_parallel_workers_per_gather = 0` (so no work hides in workers), warm caches, and a
+  fixed pending list (loaded before the run, no writes during it), and reads the **user-mode**
+  instructions retired by the serving backend (`perf stat -e instructions:u -p` on Linux; on macOS
+  `proc_pid_rusage`'s `ri_instructions`, which the docs page states also counts kernel time, so
+  macOS runs are marked and the Linux host decides when they disagree); five alternating runs,
+  medians.
+- *Which workloads:* the deterministic ones only: today's eight on clean and churned heaps at one
+  client, two-field and sparse (judged against the branch point, which, being after the foundation,
+  can build them; 0b's ruling R4 concerned the pre-foundation baseline), and each piece's own.
+  Steady-insert, 8-client and cold runs depend on timing and I/O and are judged only by the
+  per-wave wall-clock gate.
+- *Pass:* each judged workload's median query instructions within 1.005× of `main` at the branch
+  point (0a's parent rule: 0.5% on query instructions), build instructions within 1.05× (the
+  foundation's build-time rule); a workload a piece adds is reported, not judged. *Noise rule:* when
+  either side's own five runs spread more than 0.5% (max/min), the pair reruns to ten; still
+  spread, or a median past the threshold by less than the spread, is "inconclusive" and goes to the
+  user, as the foundation's wall-clock rule does. Equal segment bytes where the piece claims them.
 
 **Per-wave gate (the decisive one): wall clock, owned by this piece.** At the end of each wave (after
 wave 3's Query shape and Functions merge; after wave 4) and before any wave's branch merges to
@@ -112,8 +123,10 @@ and against the previous wave:
   pass when every workload's paired qps ratio has mean ≥ 0.98 with its 95% bootstrap interval above
   0.95 and p99 within 110%; straddling intervals add pairs up to 10, then "inconclusive" goes to the
   user; size and build rules as stated there;
-- workloads: the foundation's (today's eight on clean and churned heaps, two-field, sparse field,
-  steady insert, cold) are judged against both baselines; every piece's added workloads (each piece's
+- workloads: the foundation's: today's eight on clean and churned heaps, steady insert and cold are
+  judged against both baselines; two-field and sparse field are judged against the previous wave and
+  reported against the pre-foundation baseline (0b's ruling R4, which can't build them); every
+  piece's added workloads (each piece's
   spec lists them) are judged only against the previous wave where it can run them (0b's ruling R4:
   a baseline that can't build an index shape is reported, not judged), and reported against
   pg_search;
@@ -179,16 +192,25 @@ by `maintenance_work_mem` split evenly; [pdb-perf-build] likewise.
   `parallel_setup_cost`/`parallel_tuple_cost`. Count and aggregate modes and Query shape's
   multi-source plans stay serial (call 2).
 - **Shared state** (`EstimateDSMCustomScan`, `InitializeDSMCustomScan`,
-  `ReInitializeDSMCustomScan`, `InitializeWorkerCustomScan`): the leader opens the view, builds the
-  pending segment once, takes `CollectionStats` over every part (`Search::stats`) and writes
-  `CollectionStats::to_bytes`; a part counter (atomic); and the threshold: a `SortTuple::to_bytes`
+  `ReInitializeDSMCustomScan`, `InitializeWorkerCustomScan`): the leader opens the view and writes
+  into the DSM the view itself, by its manifest entries (each segment's chain and exclusion
+  references, as 0b's `view.rs` reads them), so every worker opens exactly the leader's parts and
+  exclusions and never re-reads the metapage (a merge or flush committed meanwhile can't change a
+  worker's parts; retired chains stay readable until their horizon passes, `manifest.rs`); the
+  pending segment, built once; `CollectionStats::to_bytes` over every part (`Search::stats`); a part
+  counter (atomic); the DSM's size is estimated from the entry count and the pending list's byte
+  cap (0b's `max_mutable_segment_size`), before anything is built; and the threshold: a `SortTuple::to_bytes`
   buffer of at most 1 kB under a spinlock (a tuple that doesn't fit, a long keyword key, leaves the
   threshold unused, which is only slower). Workers read the pending part from the leader's bytes in
   the DSM (bounded by the pending list's own limit) rather than rebuilding it.
-- **Work.** Unordered scans claim parts from the counter; each claimed part is searched with
-  `Search::in_schema(schema, vec![part], pred)?.with_stats(shared)`. Ordered scans (Gather Merge
-  needs each participant's output in pathkey order) assign parts statically (participant `i` takes
-  parts `i, i + n, ..`) and merge their cursors by full sort tuple. With `k` (0b's `limit_hint`,
+- **Work.** Every participant (the workers that actually launched and, under
+  `parallel_leader_participation`, the leader) claims parts from the counter one at a time, so any
+  number of participants covers every part exactly once. Each claimed part is searched with
+  `Search::in_schema(schema, vec![part], pred)?.with_stats(shared)`. Unordered scans emit a part's
+  rows as they come. Ordered scans (Gather Merge needs each participant's output in pathkey order)
+  start each claimed part's cursor (its first refill searched) before claiming the next, and emit
+  only after the counter is exhausted, merging their parts' cursors by full sort tuple; the
+  searching happens in parallel during the claiming. With `k` (0b's `limit_hint`,
   allowed because Gather and Gather Merge neither drop nor duplicate rows), each participant uses
   `bounded(k, shared)`, including score-only orders (0b uses `cursor()` there because one backend's
   threshold changes nothing; across workers it does). A participant raises the shared threshold
@@ -198,7 +220,11 @@ by `maintenance_work_mem` split evenly; [pdb-perf-build] likewise.
   it is a valid global threshold (foundation: raised "only to the k-th best tuple among k distinct
   accepted rows"). A worker never raises it from a row the cursor yielded but MVCC or a qual
   rejected.
-- **Scores across processes.** In a parallel plan the row scan sets `custom_scan_tlist` (0b's row
+- **Scores across processes.** In a relation with a parallel path, the hook adds every bound call of
+  the relation (`score_bound(ctid, K)` and Functions' bound calls) to `rel->reltarget` with
+  `add_column_to_pathtarget` (as Postgres adds PlaceHolderVars), so it is a column of the scan/join
+  target that Gather carries and every upper node (an Agg over Gather, a window function) reads as a
+  Var, never a call evaluated in the leader. In a parallel plan the row scan sets `custom_scan_tlist` (0b's row
   scan sets none today; 0b's count scan, `count.rs`, is the pattern): the relation's Vars the plan
   needs, then each bound call (`score_bound(ctid, K)` and Functions' bound calls). Its scan slot
   becomes a virtual slot (`TTSOpsVirtual` in `create_state`) filled per row from the heap tuple (or
@@ -222,9 +248,21 @@ calibrated in section 8).
 computed per partition"; [pdb-limits]: ParadeDB "supports partitioned tables".
 
 - `CREATE INDEX .. ON parent USING bitbm25 (..)` creates one index per partition (Postgres's
-  partitioned indexes); each partition is an append-relation child, and 0b's `set_rel_pathlist`
-  plans each child with its own index; partition pruning is Postgres's. 0b's score binding already
-  follows `append_rel_list`'s `translated_vars`. `ORDER BY score DESC LIMIT k` becomes Merge Append
+  partitioned indexes); each partition is an append-relation child. 0b's hook returns for anything
+  but a `RELOPT_BASEREL` and refuses an inheritance parent ("==> on a partitioned table or an
+  inheritance parent"); this piece changes `set_rel_pathlist` to plan `RELOPT_OTHER_MEMBER_REL`
+  children of a partitioned or inheritance parent with their own indexes, and to let the parent
+  through. A child with no bitbm25 index raises 0b's `operator-without-index` naming that partition
+  (TIN needs every partition indexed too). Partition pruning is Postgres's.
+- **Scores.** `score(parent.ctid)` names the parent and is translated to the children only later
+  (`apply_scanjoin_target_to_paths`), and ctids repeat across partitions, so 0b's per-relation K
+  can't tell children apart. The parent's calls are bound in place, at the parent's hook (which runs
+  after its children's), to `score_bound_part(ctid, tableoid, K)`: one K per parent, chosen when its
+  first child is planned and kept in a per-planner map (parent relid → K) so every child scan records
+  it in `Private.scores`; the function finds the scan registered with K whose heap relation is
+  `tableoid`, so two partitions' equal ctids never mix. Functions' bound calls get the same form.
+  Plans over partitions that use scores are not offered parallel paths (Parallel Append over
+  children carrying the score column is left for later; call 2). `ORDER BY score DESC LIMIT k` becomes Merge Append
   over the children's ordered scans, each with `k` (the parent is the only base relation, so 0b's
   `limit_hint` holds for each child path with the query's pathkeys).
 - **Statistics.** Per partition by default (TIN's rule; each child's index is its own collection).
@@ -240,9 +278,14 @@ computed per partition"; [pdb-limits]: ParadeDB "supports partitioned tables".
 - Ties across partitions: ctids repeat across partitions, so equal scores from two partitions come
   in Merge Append's order; documented (TIN says the same of ties without a tie-break key).
 - Shapes TIN refuses ([ps-limits]: scores through aggregates or window functions over the parent)
-  work here, because binding follows the translated Vars; tested.
-- Count and aggregate modes run per partition; Postgres's partitionwise aggregate
-  (`enable_partitionwise_aggregate`) pushes them below the Append when on.
+  work here, because the bound form reads `tableoid` and `ctid`, both carried through Append; tested
+  with tests that fail under 0b's binding.
+- Count and aggregate modes stay single-relation (0b's hooks return for appendrels): over a
+  partitioned table, `count(*)` and the aggregates run Postgres's Aggregate over the Append of row
+  scans, exact and slower; pushing them per partition is left for later (call 2).
+- With `global` statistics, the indexes of pruned partitions are opened with `AccessShareLock` to
+  read their statistics, and fields are matched across partitions by their index column (name and
+  jsonb path), not by field number.
 
 ## 5. Segments clustered by a key (`partition_by`)
 
@@ -250,7 +293,8 @@ ParadeDB's `partition_by` ([pdb-partition]) splits the index's segments by colum
 on them prunes segments. 0a already settles a filter for a whole segment from its block summaries
 (0a's ledger, Task 16 (a): "a column's whole range ... settles a filter TRUE or FALSE for a whole
 segment (TRUE: plain leaf path incl. df count; FALSE: segment skipped)"). What is missing is
-segments whose ranges don't overlap. This piece adds them with no engine change:
+segments whose ranges don't overlap. This piece adds them with no format change and one engine
+accessor (`Segment::column_bounds`):
 
 - **Options** (storage class; changing them needs a new index, as every storage switch):
   `partition_by = 'col[, col]'` names covered, single-valued scalar columns (Int, Float, Numeric, Bool,
@@ -295,7 +339,8 @@ callback that yields the heap block of each upcoming TID, then `read_stream_next
 `heap_hot_search_buffer` under the snapshot (heap tables only, foundation), following HOT chains as
 `index_fetch_tuple` does. In 0b's `Mode::Sorted` (heap order) the callback walks the sorted ids, so
 reads are sequential and the stream's look-ahead does the prefetching ([ps-ops]: "returns matching
-rows in heap order within each segment"). In ordered modes the scan reads ahead up to `W` hits from
+rows in heap order within each segment"). In ordered modes the scan reads ahead, never past the hits the cursor already holds (so read-ahead
+never forces a refill), up to `W` hits from
 the cursor (starting at 1, doubling to `effective_io_concurrency`, as Postgres's own prefetch grows)
 and feeds their blocks; a hit read ahead but not needed (the plan stopped) costs one buffer read.
 With `effective_io_concurrency = 0` the stream reads without look-ahead. The read stream API takes
@@ -304,10 +349,15 @@ matches each buffer to its TID by that order. With index-only output, the callba
 visibility map marks all-visible (their rows aren't fetched). `bitbm25.enable_read_stream` (bool,
 on) falls back to 0b's per-row `index_fetch_tuple`; the gate decides its default.
 
-**Index-only output.** When every relation column the plan needs (target list, quals Postgres
+**Index-only output.** `ctid` is never taken from the index: index ids are HOT-chain roots
+(0b's `latest_version` follows the chain), which differ from a pruned page's live tuple's `ctid`, so
+a plan that needs `ctid` (an `UPDATE`'s subplan) fetches the heap. When every relation column the
+plan needs (target list, quals Postgres
 evaluates, join and sort keys above) is a covered column whose stored value is the heap value
 (Int, Float, Numeric at its typmod scale, Bool, Uuid, Date, Timestamp, TimestampTz, Keyword, ranges
-of these, arrays of these), or `ctid`, and Postgres's `enable_indexonlyscan` is on, the scan's
+of these, arrays of these), and Postgres's `enable_indexonlyscan` is on, and the plan has no row
+marks and the relation is not the statement's result relation (so EvalPlanQual, whose test tuple
+has the relation's row type, never meets the scan's layout), the scan's
 `custom_scan_tlist` takes those columns from the index: per row, a page the visibility map marks
 all-visible (`VM_ALL_VISIBLE`, the check Postgres's Index Only Scan makes) is not fetched, and the
 values come from the engine (`Cursor::values(&self, cols: &[u16]) -> io::Result<Vec<Value<'static>>>`,
@@ -332,7 +382,7 @@ correctness (RI triggers fire at the end of a statement, a writable CTE or `sess
   (no `WITH TIES`, no row marks, `query_pathkeys` equal the scan's pathkeys, no `DISTINCT`,
   `GROUP BY`, aggregates, window functions or set-returning functions in the target list) and every
   other base relation joins `R` by an inner join on a foreign key Postgres matched to the join's
-  quals (`root->fkey_list`'s `ForeignKeyOptInfo` with `nmatched_ec + nmatched_ri == nkeys`, and the
+  quals (`root->fkey_list`'s `ForeignKeyOptInfo` with `nmatched_ec + nmatched_rcols == nkeys`, Postgres's own full-match test in `initsplan.c`, and the
   join's clauses exactly those equalities), from `R`'s `NOT NULL` columns to the other relation's
   referenced key, the constraint validated and not deferrable, and the other relation with no
   restriction of its own (empty `baserestrictinfo`, no RLS).
@@ -368,7 +418,8 @@ the run's date and machine in a comment. Plan-choice tests (0b's `filter_only_pa
 
 **Prewarm.** `bitbm25.prewarm(index regclass, mode text DEFAULT 'cache') RETURNS bigint` makes every
 segment's cache file exist and readable (0b's `cache::ensure`, building missing files) and reads them
-through so the OS page cache holds them (`posix_fadvise(POSIX_FADV_WILLNEED)` then a read pass);
+through so the OS page cache holds them (a read pass, with `posix_fadvise(POSIX_FADV_WILLNEED)`
+first where the platform has it; macOS doesn't);
 `mode => 'all'` also reads the index's relation pages into `shared_buffers` (as `pg_prewarm` does,
 with `ReadBufferExtended`). It returns bytes read. It runs on primaries and standbys (cache files are
 local, not WAL-logged). Restart and failover: the docs give a `pg_cron` job or a startup script; no
@@ -376,7 +427,8 @@ background worker, no preload.
 
 ## 9. Writes and maintenance
 
-**Pending list under steady inserts.** Today every query builds the in-memory pending segment from
+**Pending list under steady inserts.** 0b caches the built pending segment per backend by the
+pending list's (head, tail) (`view.rs`), so a grown tail rebuilds it whole from
 the pending entries. A backend now keeps its last built pending segment keyed by (index
 relfilelocator, pending generation, the pending list's tail as 0b's `PendingRef` names it): a query
 whose pending list only grew since then (the old tail still in the chain, new entries after it)
@@ -399,13 +451,16 @@ for that index under an advisory lock (one per index) and 0b's structure lock as
 it, and the default is decided by the gate. When `max_worker_processes` is exhausted the merge is
 left to VACUUM, as today; a standby never registers one (it can't write). TIN's
 `tin.index_maintenance_mode` (`background`, `foreground`, `manual`) maps to `on`, to `off` with
-VACUUM-driven merges, and to `off` with autovacuum disabled for the table. Otherwise the README records the numbers and that VACUUM-driven
+VACUUM-driven merges, and `manual` to `off`, documented as such (VACUUM still merges; there is no
+way to stop that without stopping heap vacuuming, which the docs advise against). Otherwise the README records the numbers and that VACUUM-driven
 merging suffices.
 
 **Maintenance options** (index-level `WITH`, settable with `ALTER INDEX .. SET` without a rebuild,
 since they change no stored bytes: like `retired` they are never written into 0b's descriptor, so the
 fingerprint `check_built_with` compares doesn't change):
-`target_segment_count` (default the build's participant count; merges never take an index below it,
+`target_segment_count` (default 8, or for a `partition_by` index `max(8, 2 × max_parallel_workers_per_gather)`
+at build, ParadeDB's default, recorded in the descriptor because it is the number of key ranges, so
+changing it there needs a rebuild; for other indexes merges never take an index below it,
 TIN's option of the same name), `max_merged_segment_size` (bytes; merges never write a larger
 segment, TIN's), beside 0b's `max_mutable_segment_size` and `dead_percent_threshold`. ParadeDB's
 `mutable_segment_rows` (rows, against our bytes), `layer_sizes` and `background_layer_sizes` (its
@@ -594,3 +649,18 @@ order and with index-only output, `-0.0` and pending rows in index-only output, 
 the delta's key and its DSM bound, `target_segment_count` as a constant default, TIN's and
 ParadeDB's maintenance options mapped, the background worker's locks and limits, subscriber deletes,
 error HINTs and SQLSTATEs.
+
+## Revision 3: what changed and why
+
+Claude stand-in round 2 (Codex was at its usage limit; NOT ALIGNED, 4 blocking): partitioned tables
+get their own planning (children planned, the parent let through) and a score binding by
+`(tableoid, ctid)` with one K per parent; parallel scans claim parts dynamically for any number of
+launched participants (ordered scans emit after the counter is exhausted), workers open the
+leader's parts from the DSM, and bound calls are added to the relation's `reltarget` so they cross
+Gather as columns; index-only output never returns `ctid` and is not used under row marks or for the
+result relation (EvalPlanQual); the instruction gate runs one client natively with user-mode counts,
+workers off and a fixed pending list, judges only deterministic workloads, has a noise rule, and
+judges two-field and sparse against the branch point. Minors: `target_segment_count`'s default and
+where it lives, "one engine accessor", read-ahead never forcing a refill, the FK full-match test,
+0b's pending cache, prewarm on macOS, TIN's `manual` mode, global statistics' locks and field
+matching, count over partitions.
