@@ -7,7 +7,7 @@ use crate::{bad_input, Value};
 
 /// One aggregate over a covered column.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Agg {
     /// `count(*)` with `None`, else the column's non-NULL values.
     Count(Option<u16>),
@@ -15,6 +15,26 @@ pub enum Agg {
     Min(u16),
     Max(u16),
     Avg(u16),
+    /// `count(DISTINCT col)`: `AggState::distinct`; equality is Postgres's (NaN = NaN, -0.0 = 0.0,
+    /// 1.0 = 1.00).
+    CountDistinct(u16),
+    /// `sum(DISTINCT col)`: the sum of the distinct values (`sum`), their count (`distinct`).
+    SumDistinct(u16),
+    /// `avg(DISTINCT col)`: as `SumDistinct`; the host divides.
+    AvgDistinct(u16),
+    /// `bool_and`, `every`: `AggState::bools`.
+    BoolAnd(u16),
+    BoolOr(u16),
+    /// `count`, exact Σx and Σx² (`AggState::moments`) of an Int or Numeric column: what
+    /// Postgres's `stddev_*` and `var_*` states hold, for the host to finalize with Postgres's own
+    /// functions.
+    Moments(u16),
+    /// Value counts (`AggState::buckets`): every bucket, count descending then key ascending;
+    /// an array row counts once in each distinct non-NULL element's bucket; NULL rows are the
+    /// bucket keyed `Value::Null`.
+    Facet(u16),
+    /// `agg FILTER (WHERE pred)`: the aggregate over the rows `pred` holds TRUE.
+    Filtered(Box<Agg>, crate::Pred),
 }
 
 /// One `GROUP BY` key: a column, or an expression over one that the engine computes exactly as
@@ -555,6 +575,15 @@ pub struct AggState {
     pub max: Option<Value<'static>>,
     /// None when there were no non-NULL inputs.
     pub sum: Option<Sum>,
+    /// How many distinct non-NULL inputs (the `DISTINCT` aggregates).
+    pub distinct: Option<u64>,
+    /// Σx and Σx² (`Moments`): Σx at the column's scale, Σx² at twice it; both carry the NaN and
+    /// infinity counts. None without non-NULL inputs.
+    pub moments: Option<(Sum, Sum)>,
+    /// Whether some input was TRUE, and whether some was FALSE (`BoolAnd`, `BoolOr`).
+    pub bools: Option<(bool, bool)>,
+    /// `Facet`'s buckets.
+    pub buckets: Vec<(Value<'static>, u64)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -592,9 +621,16 @@ impl AggOutput {
                 return Err(bad_input("subtracting other aggregates"));
             }
             for (s, x) in g.states.iter_mut().zip(&o.states) {
-                if s.min.is_some() || s.max.is_some() || x.min.is_some() || x.max.is_some() || matches!(s.sum, Some(Sum::Float(_))) || matches!(x.sum, Some(Sum::Float(_))) {
-                    return Err(bad_input("min, max and float sums don't subtract: compute them again"));
+                let whole = |t: &AggState| t.min.is_some() || t.max.is_some() || matches!(t.sum, Some(Sum::Float(_))) || t.distinct.is_some() || t.moments.is_some() || t.bools.is_some();
+                if whole(s) || whole(x) {
+                    return Err(bad_input("min, max, float sums, distinct values, moments and bools don't subtract: compute them again"));
                 }
+                for (v, n) in &x.buckets {
+                    let c = canon(v);
+                    let b = s.buckets.iter_mut().find(|b| canon(&b.0) == c).ok_or_else(|| bad_input("subtracting a bucket this facet doesn't have"))?;
+                    b.1 = b.1.checked_sub(*n).ok_or_else(|| bad_input("subtracting more rows than a bucket has"))?;
+                }
+                s.buckets.retain(|b| b.1 > 0);
                 s.count = s.count.checked_sub(x.count).ok_or_else(|| bad_input("subtracting more values than an aggregate has"))?;
                 if let (Some(Sum::Exact(a)), Some(Sum::Exact(b))) = (&mut s.sum, &x.sum) {
                     if a.scale != b.scale {
@@ -691,6 +727,27 @@ impl Big {
         Big { neg: v < 0, mag: Big::trim((0..4).map(|k| (m >> (32 * k)) as u32).collect()) }
     }
 
+    fn mul(&self, o: &Big) -> Big {
+        let mut out = vec![0u32; self.mag.len() + o.mag.len()];
+        for (i, &a) in self.mag.iter().enumerate() {
+            let mut carry = 0u64;
+            for (j, &b) in o.mag.iter().enumerate() {
+                let t = out[i + j] as u64 + a as u64 * b as u64 + carry;
+                out[i + j] = t as u32;
+                carry = t >> 32;
+            }
+            let mut k = i + o.mag.len();
+            while carry > 0 {
+                let t = out[k] as u64 + carry;
+                out[k] = t as u32;
+                carry = t >> 32;
+                k += 1;
+            }
+        }
+        let mag = Big::trim(out);
+        Big { neg: self.neg != o.neg && !mag.is_empty(), mag }
+    }
+
     fn mul_small(&mut self, k: u32) {
         let mut carry = 0u64;
         for l in &mut self.mag {
@@ -766,6 +823,17 @@ pub(crate) struct Acc {
     nan: u64,
     pinf: u64,
     ninf: u64,
+    ext: Option<Box<Ext>>, // what the aggregates beyond count, sum, min and max keep
+}
+
+/// The states of the aggregates beyond count, sum, min and max.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Ext {
+    inputs: u64,                                                         // non-NULL inputs (DISTINCT)
+    seen: std::collections::HashSet<Vec<u8>>,                            // DISTINCT: canonical bytes
+    square: Big,                                                         // Moments: Σx²
+    bools: (bool, bool),                                                 // any TRUE, any FALSE
+    buckets: std::collections::HashMap<Vec<u8>, (u64, Value<'static>, u64)>, // Facet: lowest id, its value, rows
 }
 
 impl Acc {
@@ -827,6 +895,100 @@ impl Acc {
         kept
     }
 
+    fn ext(&mut self) -> (&mut Ext, usize) {
+        let new = self.ext.is_none();
+        (self.ext.get_or_insert_with(Default::default), if new { std::mem::size_of::<Ext>() } else { 0 })
+    }
+
+    /// `v` exactly, at `scale`, as a big integer: an int, or a finite numeric's digits rescaled.
+    fn exact(v: &Value, scale: i16) -> Option<Big> {
+        match *v {
+            Value::Int(i) => Some(Big::of_i128(i as i128)),
+            Value::Numeric(Decimal::Finite { digits, scale: s }) if s <= scale => {
+                let mut b = Big::of_i128(digits);
+                for _ in s..scale {
+                    b.mul_small(10);
+                }
+                Some(b)
+            }
+            _ => None,
+        }
+    }
+
+    /// Adds row `id`'s input `v` to aggregate `a` (its FILTERs already passed); returns the heap
+    /// bytes the state now keeps for it.
+    pub(crate) fn take(&mut self, a: &Agg, id: u64, v: &Value<'static>, scale: i16) -> usize {
+        match a {
+            Agg::Count(None) => {
+                self.count += 1;
+                0
+            }
+            Agg::Count(Some(_)) | Agg::Sum(_) | Agg::Min(_) | Agg::Max(_) | Agg::Avg(_) => self.add(id, v, scale),
+            Agg::Filtered(inner, _) => self.take(inner, id, v, scale),
+            _ if *v == Value::Null && !matches!(a, Agg::Facet(_)) => 0,
+            Agg::CountDistinct(_) | Agg::SumDistinct(_) | Agg::AvgDistinct(_) => {
+                let c = canon(v);
+                let (e, mut kept) = self.ext();
+                e.inputs += 1;
+                if e.seen.contains(&c) {
+                    return kept;
+                }
+                kept += c.len() + 48;
+                e.seen.insert(c);
+                kept + self.add(id, v, scale)
+            }
+            Agg::BoolAnd(_) | Agg::BoolOr(_) => {
+                self.count += 1;
+                let b = *v == Value::Bool(true);
+                let (e, kept) = self.ext();
+                e.bools.0 |= b;
+                e.bools.1 |= !b;
+                kept
+            }
+            Agg::Moments(_) => {
+                let kept = self.add(id, v, scale);
+                let (e, more) = self.ext();
+                if let Some(x) = Acc::exact(v, scale) {
+                    let mut sq = std::mem::take(&mut e.square);
+                    sq.add(&x.mul(&x));
+                    e.square = sq;
+                }
+                kept + more
+            }
+            Agg::Facet(_) => {
+                let (e, mut kept) = self.ext();
+                let mut bucket = |x: &Value<'static>| {
+                    let c = canon(x);
+                    let grew = c.len() + heap(x) + 64;
+                    let b = e.buckets.entry(c).or_insert_with(|| {
+                        kept += grew;
+                        (id, x.clone(), 0)
+                    });
+                    b.2 += 1;
+                    if id < b.0 {
+                        (b.0, b.1) = (id, x.clone());
+                    }
+                };
+                match v {
+                    Value::Null => bucket(&Value::Null),
+                    Value::Multi(els) => {
+                        let mut row = std::collections::HashSet::new();
+                        for x in els.iter().filter(|x| **x != Value::Null) {
+                            if row.insert(canon(x)) {
+                                bucket(x);
+                            }
+                        }
+                    }
+                    x => bucket(x),
+                }
+                if *v != Value::Null {
+                    self.count += 1;
+                }
+                kept
+            }
+        }
+    }
+
     pub(crate) fn sum(&self, scale: i16) -> Option<Sum> {
         if self.count == 0 {
             return None;
@@ -881,38 +1043,100 @@ mod reference {
     /// The reference aggregates of `rows` (the matching ones, ids ascending), grouped by `keys`,
     /// groups sorted by key tuple (`cmp_tuple`). Without keys there is one group, even over no
     /// rows. Integer and numeric sums are exact; float sums are exact, rounded once. Min and max
-    /// keep the lowest id's value among equals, as does a group's key.
+    /// keep the lowest id's value among equals, as does a group's key and a facet bucket's.
     pub(crate) fn reference_by(rows: &[&Row], s: &Schema, aggs: &[Agg], keys: &[GroupKey]) -> io::Result<AggOutput> {
-        let scale = |c: u16| crate::column::scale_of(&s.columns[c as usize].kind);
-        let mut groups: Vec<(Vec<Value<'static>>, u64, Vec<Acc>)> = Vec::new();
+        let all: Vec<Row> = rows.iter().map(|r| (*r).clone()).collect();
+        let scale = |c: u16| s.columns.get(c as usize).map_or(0, |c| crate::column::scale_of(&c.kind));
+        // each aggregate's FILTERs: the ids each holds TRUE (the oracle's search over every row)
+        let passes: Vec<Vec<std::collections::HashSet<u64>>> = aggs.iter().map(|a| filters(a).into_iter().map(|p| crate::oracle::search(&all, s, p, &[]).into_iter().map(|x| x.0).collect()).collect()).collect();
+        let mut groups: Vec<(Vec<Value<'static>>, Vec<&Row>)> = Vec::new();
         if keys.is_empty() {
-            groups.push((vec![], 0, vec![Acc::default(); aggs.len()]));
+            groups.push((vec![], vec![]));
         }
         for &r in rows {
             let value = |c: u16| r.values.get(c as usize).cloned().unwrap_or(Value::Null);
             let key = keys.iter().map(|k| key_value(k, &value)).collect::<io::Result<Vec<_>>>()?;
-            let at = match groups.iter().position(|g| g.0.len() == key.len() && g.0.iter().zip(&key).all(|(a, b)| same(a, b))) {
-                Some(at) => at,
-                None => {
-                    groups.push((key, 0, vec![Acc::default(); aggs.len()]));
-                    groups.len() - 1
-                }
-            };
-            let g = &mut groups[at];
-            g.1 += 1;
-            for (a, acc) in aggs.iter().zip(&mut g.2) {
-                match a {
-                    Agg::Count(None) => acc.count += 1,
-                    Agg::Count(Some(c)) | Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => {
-                        acc.add(r.id, &value(*c), scale(*c));
-                    }
-                }
+            match groups.iter_mut().find(|g| g.0.len() == key.len() && g.0.iter().zip(&key).all(|(a, b)| same(a, b))) {
+                Some(g) => g.1.push(r),
+                None => groups.push((key, vec![r])),
             }
         }
         groups.sort_by(|a, b| cmp_tuple(&a.0, &b.0));
         let groups = groups
             .into_iter()
-            .map(|(key, n, accs)| Group { key, rows: n, states: aggs.iter().zip(accs).map(|(a, acc)| state(a, acc, agg_scale(a, &|c| scale(c)))).collect() })
+            .map(|(key, members)| {
+                let states = aggs
+                    .iter()
+                    .zip(&passes)
+                    .map(|(a, pass)| {
+                        let base = { let mut b = a; while let Agg::Filtered(x, _) = b { b = x; } b };
+                        let col = input(base);
+                        let sc = col.map_or(0, scale);
+                        let rs: Vec<&Row> = members.iter().copied().filter(|r| pass.iter().all(|ids| ids.contains(&r.id))).collect();
+                        let vals: Vec<(u64, Value<'static>)> = rs.iter().map(|r| (r.id, col.and_then(|c| r.values.get(c as usize).cloned()).unwrap_or(Value::Null))).collect();
+                        let nonnull: Vec<&(u64, Value<'static>)> = vals.iter().filter(|v| v.1 != Value::Null).collect();
+                        let acc_of = |vs: &[&(u64, Value<'static>)]| {
+                            let mut acc = Acc::default();
+                            vs.iter().for_each(|(id, v)| { acc.add(*id, v, sc); });
+                            acc
+                        };
+                        match base {
+                            Agg::Count(None) => AggState { count: rs.len() as u64, ..Default::default() },
+                            Agg::Count(_) | Agg::Sum(_) | Agg::Avg(_) | Agg::Min(_) | Agg::Max(_) => state(base, acc_of(&nonnull), sc),
+                            Agg::CountDistinct(_) | Agg::SumDistinct(_) | Agg::AvgDistinct(_) => {
+                                let mut distinct: Vec<&(u64, Value<'static>)> = Vec::new();
+                                for v in &nonnull {
+                                    if !distinct.iter().any(|d| same(&d.1, &v.1)) {
+                                        distinct.push(v);
+                                    }
+                                }
+                                let sum = if matches!(base, Agg::CountDistinct(_)) { None } else { acc_of(&distinct).sum(sc) };
+                                AggState { count: nonnull.len() as u64, distinct: Some(distinct.len() as u64), sum, ..Default::default() }
+                            }
+                            Agg::BoolAnd(_) | Agg::BoolOr(_) => {
+                                let any = |b: bool| nonnull.iter().any(|v| v.1 == Value::Bool(b));
+                                AggState { count: nonnull.len() as u64, bools: (!nonnull.is_empty()).then(|| (any(true), any(false))), ..Default::default() }
+                            }
+                            Agg::Moments(_) => {
+                                let acc = acc_of(&nonnull);
+                                let mut sq = Big::default();
+                                for (_, v) in &nonnull {
+                                    if let Some(x) = Acc::exact(v, sc) {
+                                        sq.add(&x.mul(&x));
+                                    }
+                                }
+                                let moments = acc.sum(sc).map(|x| (x, Sum::Exact(BigSum { negative: false, magnitude: sq.big_endian(), scale: sc * 2, nan: acc.nan, pos_inf: acc.pinf, neg_inf: acc.ninf })));
+                                AggState { count: nonnull.len() as u64, moments, ..Default::default() }
+                            }
+                            Agg::Facet(_) => {
+                                let mut buckets: Vec<(Value<'static>, u64)> = Vec::new();
+                                let mut count = |x: &Value<'static>| match buckets.iter_mut().find(|b| same(&b.0, x)) {
+                                    Some(b) => b.1 += 1,
+                                    None => buckets.push((x.clone(), 1)),
+                                };
+                                for (_, v) in &vals {
+                                    match v {
+                                        Value::Multi(els) => {
+                                            let mut row: Vec<&Value> = Vec::new();
+                                            for x in els.iter().filter(|x| **x != Value::Null) {
+                                                if !row.iter().any(|y| same(y, x)) {
+                                                    row.push(x);
+                                                    count(x);
+                                                }
+                                            }
+                                        }
+                                        v => count(v),
+                                    }
+                                }
+                                buckets.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| cmp_tuple(std::slice::from_ref(&x.0), std::slice::from_ref(&y.0))));
+                                AggState { count: nonnull.len() as u64, buckets, ..Default::default() }
+                            }
+                            Agg::Filtered(..) => unreachable!("unwrapped above"),
+                        }
+                    })
+                    .collect();
+                Group { key, rows: members.len() as u64, states }
+            })
             .collect();
         Ok(AggOutput { groups })
     }
@@ -1043,9 +1267,38 @@ pub(crate) fn cmp_tuple(a: &[Value], b: &[Value]) -> Ordering {
 
 /// The numeric scale an aggregate's sums are at: its column's.
 fn agg_scale(a: &Agg, scale: &dyn Fn(u16) -> i16) -> i16 {
+    input(a).map_or(0, scale)
+}
+
+/// The column an aggregate reads (none for `count(*)`).
+pub(crate) fn input(a: &Agg) -> Option<u16> {
     match a {
-        Agg::Count(_) => 0,
-        Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => scale(*c),
+        Agg::Count(c) => *c,
+        Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) | Agg::CountDistinct(c) | Agg::SumDistinct(c) | Agg::AvgDistinct(c) | Agg::BoolAnd(c) | Agg::BoolOr(c) | Agg::Moments(c) | Agg::Facet(c) => Some(*c),
+        Agg::Filtered(inner, _) => input(inner),
+    }
+}
+
+/// Whether aggregate `a` runs in the engine over a column of `spec`.
+pub(crate) fn agg_fits(a: &Agg, spec: &crate::ColumnSpec) -> bool {
+    use crate::ColumnKind as K;
+    let scalar = !spec.multi && !matches!(spec.kind, K::Range(_));
+    match a {
+        Agg::Count(_) => true,
+        Agg::Sum(_) | Agg::Avg(_) | Agg::SumDistinct(_) | Agg::AvgDistinct(_) => scalar && matches!(spec.kind, K::Int | K::Float | K::Numeric { .. }),
+        Agg::Min(_) | Agg::Max(_) | Agg::CountDistinct(_) => scalar,
+        Agg::BoolAnd(_) | Agg::BoolOr(_) => scalar && spec.kind == K::Bool,
+        Agg::Moments(_) => scalar && matches!(spec.kind, K::Int | K::Numeric { .. }),
+        Agg::Facet(_) => matches!(spec.kind, K::Keyword | K::Int | K::Bool | K::Date | K::Timestamp | K::TimestampTz | K::Uuid),
+        Agg::Filtered(inner, _) => agg_fits(inner, spec),
+    }
+}
+
+/// The FILTER predicates an aggregate sits under, outermost first.
+pub(crate) fn filters(a: &Agg) -> Vec<&crate::Pred> {
+    match a {
+        Agg::Filtered(inner, p) => std::iter::once(p).chain(filters(inner)).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -1078,9 +1331,22 @@ impl Groups {
         Groups { aggs, scales, keyed, map: Default::default(), used: 0, budget }
     }
 
+    /// Charges `bytes` kept beside the groups (FILTER masks, scores) to the budget.
+    pub(crate) fn charge(&mut self, bytes: usize) -> io::Result<()> {
+        self.used = self.used.saturating_add(bytes);
+        self.check()
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.used > self.budget {
+            return Err(refusal(io::ErrorKind::OutOfMemory, "agg-memory-exceeded", format!("the aggregate's groups and states passed their budget of {} bytes", self.budget), vec![("used", self.used.to_string()), ("budget", self.budget.to_string())]));
+        }
+        Ok(())
+    }
+
     /// Adds row `id`, whose group key is `key` and whose column values `value` reads; fails
     /// (`agg-memory-exceeded`) once the states pass the budget.
-    pub(crate) fn add(&mut self, id: u64, key: Vec<Value<'static>>, value: &dyn Fn(u16) -> Value<'static>) -> io::Result<()> {
+    pub(crate) fn add(&mut self, id: u64, key: Vec<Value<'static>>, value: &dyn Fn(u16) -> Value<'static>, pass: &dyn Fn(usize) -> bool) -> io::Result<()> {
         let n = self.aggs.len();
         let bytes = if self.keyed { tuple_bytes(&key) } else { Vec::new() };
         let mut grew = 0;
@@ -1095,17 +1361,13 @@ impl Groups {
             (g.id, g.key) = (id, key);
         }
         g.rows += 1;
-        for ((a, acc), &scale) in self.aggs.iter().zip(&mut g.accs).zip(&self.scales) {
-            match a {
-                Agg::Count(None) => acc.count += 1,
-                Agg::Count(Some(c)) | Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => grew += acc.add(id, &value(*c), scale),
+        for (i, ((a, acc), &scale)) in self.aggs.iter().zip(&mut g.accs).zip(&self.scales).enumerate() {
+            if pass(i) {
+                grew += acc.take(a, id, &input(a).map_or(Value::Null, value), scale);
             }
         }
-        self.used += grew;
-        if self.used > self.budget {
-            return Err(refusal(io::ErrorKind::OutOfMemory, "agg-memory-exceeded", format!("the aggregate's groups and states passed their budget of {} bytes", self.budget), vec![("used", self.used.to_string()), ("budget", self.budget.to_string())]));
-        }
-        Ok(())
+        self.used = self.used.saturating_add(grew);
+        self.check()
     }
 
     /// The output: without a key one group even over no rows; groups sorted by `cmp_tuple`.
@@ -1129,13 +1391,35 @@ pub(crate) fn refusal(kind: io::ErrorKind, id: &'static str, msg: String, values
     io::Error::new(kind, crate::Diagnostic::Refused { id, construct: msg, span: None, values })
 }
 
-/// An aggregate's state from its accumulator: what the aggregate needs of count, min, max, sum.
-pub(crate) fn state(a: &Agg, acc: Acc, scale: i16) -> AggState {
+/// An aggregate's state from its accumulator: what the aggregate needs of it.
+pub(crate) fn state(a: &Agg, mut acc: Acc, scale: i16) -> AggState {
+    let ext = acc.ext.take().map(|b| *b).unwrap_or_default();
     match a {
+        Agg::Filtered(inner, _) => {
+            acc.ext = Some(Box::new(ext));
+            state(inner, acc, scale)
+        }
         Agg::Count(_) => AggState { count: acc.count, ..Default::default() },
         Agg::Sum(_) | Agg::Avg(_) => AggState { count: acc.count, sum: acc.sum(scale), ..Default::default() },
         Agg::Min(_) => AggState { count: acc.count, min: acc.min.map(|m| m.1), ..Default::default() },
         Agg::Max(_) => AggState { count: acc.count, max: acc.max.map(|m| m.1), ..Default::default() },
+        Agg::CountDistinct(_) | Agg::SumDistinct(_) | Agg::AvgDistinct(_) => {
+            let sum = if matches!(a, Agg::CountDistinct(_)) { None } else { acc.sum(scale) };
+            AggState { count: ext.inputs, distinct: Some(acc.count), sum, ..Default::default() }
+        }
+        Agg::BoolAnd(_) | Agg::BoolOr(_) => AggState { count: acc.count, bools: (acc.count > 0).then_some(ext.bools), ..Default::default() },
+        Agg::Moments(_) => {
+            let moments = acc.sum(scale).map(|x| {
+                let sq = BigSum { negative: false, magnitude: ext.square.big_endian(), scale: scale.saturating_mul(2), nan: acc.nan, pos_inf: acc.pinf, neg_inf: acc.ninf };
+                (x, Sum::Exact(sq))
+            });
+            AggState { count: acc.count, moments, ..Default::default() }
+        }
+        Agg::Facet(_) => {
+            let mut buckets: Vec<(Value<'static>, u64)> = ext.buckets.into_values().map(|(_, v, n)| (v, n)).collect();
+            buckets.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| cmp_tuple(std::slice::from_ref(&x.0), std::slice::from_ref(&y.0))));
+            AggState { count: acc.count, buckets, ..Default::default() }
+        }
     }
 }
 

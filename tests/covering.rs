@@ -460,3 +460,131 @@ mod keys {
         }
     }
 }
+
+mod aggs {
+    use super::groups::{all_kinds, rand, random_pred, same};
+    use super::*;
+    use bitbm25::{agg_reference_by, Agg, AggState, AllVisible, BigSum, CmpOp, Filter, GroupKey, Query, Sum, Weighting};
+
+    fn one_col(kind: K, multi: bool, vals: Vec<Value<'static>>) -> Search {
+        let s = schema(&[(kind, multi)]);
+        let rows: Vec<Row> = vals.into_iter().enumerate().map(|(i, v)| Row { id: i as u64 + 1, texts: vec![Some(vec!["x".into()])], values: vec![v], excluded: false }).collect();
+        Search::new(vec![build_rows(&s, &rows)], Pred::True).unwrap()
+    }
+
+    fn state(s: &Search, a: Agg) -> AggState {
+        s.aggregate_by(&[a], &[], usize::MAX, &mut AllVisible).unwrap().groups[0].states[0].clone()
+    }
+
+    #[test]
+    fn new_aggregates_equal_reference() {
+        let s = all_kinds();
+        let n = s.columns.len() as u64;
+        let mut matched = 0;
+        for seed in 0..40u64 {
+            let rows = oracle::random_rows(200 + seed, &s, 1_200);
+            let parts: Vec<Part> = rows.chunks(500).map(|c| build_rows(&s, c)).collect();
+            let mut next = rand(seed);
+            let p = random_pred(&mut next);
+            let keys: Vec<GroupKey> = (0..[0, 1, 3][(seed % 3) as usize]).map(|_| GroupKey::Column((next() % n) as u16)).collect();
+            let filt = match seed % 3 {
+                0 => Pred::Filter(Filter::Cmp { col: 2, op: CmpOp::Lt, value: Value::Numeric(Decimal::Finite { digits: 2500, scale: 2 }) }),
+                1 => Pred::Leaf { field: 0, query: Query::Term("t1".into()), weight: Weighting::Bm25 },
+                _ => Pred::Or(vec![Pred::Not(Box::new(Pred::Filter(Filter::IsNull(3)))), Pred::Leaf { field: 0, query: Query::Term("t2".into()), weight: Weighting::Bm25 }]),
+            };
+            let mut aggs = vec![];
+            for c in 0..8u16 {
+                aggs.push(Agg::CountDistinct(c));
+            }
+            for c in [0u16, 1, 2] {
+                aggs.extend([Agg::SumDistinct(c), Agg::AvgDistinct(c)]);
+            }
+            aggs.extend([Agg::BoolAnd(3), Agg::BoolOr(3), Agg::Moments(0), Agg::Moments(2)]);
+            for c in [0u16, 3, 4, 5, 6, 7, 8, 9] {
+                aggs.push(Agg::Facet(c));
+            }
+            aggs.extend([Agg::Filtered(Box::new(Agg::Count(None)), filt.clone()), Agg::Filtered(Box::new(Agg::Sum(0)), filt.clone()), Agg::Filtered(Box::new(Agg::Facet(9)), filt.clone()), Agg::Filtered(Box::new(Agg::Filtered(Box::new(Agg::CountDistinct(7)), filt)), Pred::Filter(Filter::IsNull(1)))]);
+            let got = Search::new(parts, p.clone()).unwrap().aggregate_by(&aggs, &keys, usize::MAX, &mut AllVisible).unwrap();
+            let want = agg_reference_by(&rows, &s, &p, &aggs, &keys).unwrap();
+            assert!(same(&got, &want), "seed {seed} keys {keys:?}\n got {got:?}\nwant {want:?}");
+            matched += got.groups.iter().filter(|g| g.rows > 0).count();
+        }
+        assert!(matched > 40);
+    }
+
+    #[test]
+    fn distinct_canonical() {
+        let f = one_col(K::Float, false, [f64::NAN, -f64::NAN, -0.0, 0.0, 1.0, 1.0].into_iter().map(Value::Float).chain([Value::Null]).collect());
+        let st = state(&f, Agg::CountDistinct(0));
+        assert_eq!((st.count, st.distinct), (6, Some(3)));
+        let st = state(&f, Agg::SumDistinct(0));
+        assert!(matches!(st.sum, Some(Sum::Float(x)) if x.is_nan()));
+        let num = one_col(K::Numeric { scale: 2 }, false, vec![Value::Numeric(Decimal::Finite { digits: 100, scale: 2 }), Value::Numeric(Decimal::Finite { digits: 100, scale: 2 }), Value::Numeric(Decimal::Finite { digits: 250, scale: 2 })]);
+        let st = state(&num, Agg::SumDistinct(0));
+        assert_eq!((st.count, st.distinct), (3, Some(2)));
+        assert_eq!(st.sum, Some(Sum::Exact(BigSum { negative: false, magnitude: vec![0x01, 0x5e], scale: 2, ..Default::default() })));
+    }
+
+    #[test]
+    fn moments_exact() {
+        let m = one_col(K::Int, false, vec![Value::Int(i64::MAX), Value::Int(i64::MAX), Value::Int(-1), Value::Null]);
+        let st = state(&m, Agg::Moments(0));
+        assert_eq!(st.count, 3);
+        let (sx, sxx) = st.moments.unwrap();
+        let big = |x: u128| x.to_be_bytes().iter().copied().skip_while(|b| *b == 0).collect::<Vec<u8>>();
+        assert_eq!(sx, Sum::Exact(BigSum { magnitude: big(2 * i64::MAX as u128 - 1), ..Default::default() }));
+        // 2·(2^63 − 1)² + 1
+        let sq: u128 = 2 * (i64::MAX as u128) * (i64::MAX as u128) + 1;
+        assert_eq!(sxx, Sum::Exact(BigSum { magnitude: big(sq), ..Default::default() }));
+        let n = one_col(K::Numeric { scale: 2 }, false, vec![Value::Numeric(Decimal::Finite { digits: -150, scale: 2 }), Value::Numeric(Decimal::NaN)]);
+        let (sx, sxx) = state(&n, Agg::Moments(0)).moments.unwrap();
+        assert_eq!(sx, Sum::Exact(BigSum { negative: true, magnitude: vec![150], scale: 2, nan: 1, ..Default::default() }));
+        assert_eq!(sxx, Sum::Exact(BigSum { negative: false, magnitude: vec![0x57, 0xe4], scale: 4, nan: 1, ..Default::default() }));
+    }
+
+    #[test]
+    fn facet_buckets() {
+        let kw = |xs: &[Option<&str>]| Value::Multi(Cow::Owned(xs.iter().map(|x| x.map_or(Value::Null, |x| Value::Keyword(Cow::Owned(x.as_bytes().to_vec())))).collect()));
+        let k = |x: &str| Value::Keyword(Cow::Owned(x.as_bytes().to_vec()));
+        let f = one_col(K::Keyword, true, vec![kw(&[Some("a"), Some("a"), Some("b")]), kw(&[Some("a")]), Value::Null, kw(&[]), kw(&[None])]);
+        let st = state(&f, Agg::Facet(0));
+        assert_eq!(st.buckets, vec![(k("a"), 2), (k("b"), 1), (Value::Null, 1)]);
+        assert_eq!(st.count, 4);
+    }
+
+    #[test]
+    fn subtract_rules() {
+        let s = schema(&[(K::Keyword, false), (K::Bool, false)]);
+        let k = |x: &str| Value::Keyword(Cow::Owned(x.as_bytes().to_vec()));
+        let rows: Vec<Row> = ["a", "a", "b"].iter().enumerate().map(|(i, x)| Row { id: i as u64 + 1, texts: vec![Some(vec!["x".into()])], values: vec![k(x), Value::Bool(i == 0)], excluded: false }).collect();
+        let run = |rows: &[Row], a: &[Agg]| Search::new(vec![build_rows(&s, rows)], Pred::True).unwrap().aggregate_by(a, &[], usize::MAX, &mut AllVisible).unwrap();
+        let mut all = run(&rows, &[Agg::Count(None), Agg::Facet(0)]);
+        all.subtract(&run(&rows[2..], &[Agg::Count(None), Agg::Facet(0)])).unwrap();
+        assert_eq!(all.groups[0].states[1].buckets, vec![(k("a"), 2)]);
+        for a in [Agg::CountDistinct(0), Agg::Moments(1), Agg::BoolAnd(1)] {
+            if matches!(a, Agg::Moments(_)) {
+                continue; // a bool column has no moments; see moments_exact
+            }
+            let mut x = run(&rows, &[a.clone()]);
+            assert_eq!(x.subtract(&run(&rows[2..], &[a.clone()])).unwrap_err().kind(), std::io::ErrorKind::InvalidInput, "{a:?}");
+        }
+    }
+
+    #[test]
+    fn bool_and_or() {
+        let b = one_col(K::Bool, false, vec![Value::Null, Value::Null]);
+        let st = state(&b, Agg::BoolAnd(0));
+        assert_eq!((st.count, st.bools), (0, None));
+        let b = one_col(K::Bool, false, vec![Value::Bool(true), Value::Null, Value::Bool(true)]);
+        assert_eq!(state(&b, Agg::BoolOr(0)).bools, Some((true, false)));
+    }
+
+    #[test]
+    fn unsupported_inputs_are_refused() {
+        let f = one_col(K::Float, false, vec![Value::Float(1.0)]);
+        for a in [Agg::Moments(0), Agg::BoolAnd(0), Agg::Facet(0)] {
+            let e = f.aggregate_by(&[a.clone()], &[], usize::MAX, &mut AllVisible).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{a:?}");
+        }
+    }
+}

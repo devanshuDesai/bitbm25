@@ -640,14 +640,10 @@ impl Search {
     pub fn aggregate_by(&self, aggs: &[Agg], keys: &[GroupKey], budget_bytes: usize, vis: &mut impl Visibility) -> io::Result<AggOutput> {
         let spec = |c: u16| self.columns.get(c as usize).ok_or_else(|| bad_input(format!("column {c} of a schema of {} columns", self.columns.len())));
         for a in aggs {
-            match a {
-                Agg::Count(None) => {}
-                Agg::Count(Some(c)) => drop(spec(*c)?),
-                Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => {
-                    let sp = spec(*c)?;
-                    if sp.multi || matches!(sp.kind, ColumnKind::Range(_)) {
-                        return Err(not_yet(format!("{a:?} over an array or range column runs in the host")));
-                    }
+            if let Some(c) = agg::input(a) {
+                let sp = spec(c)?;
+                if !agg::agg_fits(a, sp) {
+                    return Err(not_yet(format!("{a:?} over column {c} ({:?}{}) runs in the host", sp.kind, if sp.multi { "[]" } else { "" })));
                 }
             }
         }
@@ -658,13 +654,32 @@ impl Search {
             }
         }
         let mut groups = agg::Groups::new(aggs.to_vec(), &|c| column::scale_of(&self.columns[c as usize].kind), !keys.is_empty(), budget_bytes);
+        let views = views(&self.parts);
+        let seg_of = |idx: &Index| views.iter().position(|(s, _)| std::ptr::eq(*s, idx)).expect("one of the parts");
+        // FILTER predicates: each one's TRUE rows, a bit per row per part, charged to the budget
+        let mut preds: Vec<&Pred> = Vec::new();
+        let per_agg: Vec<Vec<usize>> = aggs.iter().map(|a| agg::filters(a).into_iter().map(|p| preds.iter().position(|q| *q == p).unwrap_or_else(|| { preds.push(p); preds.len() - 1 })).collect()).collect();
+        let mut masks: Vec<Vec<Vec<u64>>> = Vec::with_capacity(preds.len());
+        for p in &preds {
+            let bytes = views.iter().map(|(s, _)| s.rows().div_ceil(64) * 8).sum::<usize>();
+            groups.charge(bytes)?;
+            let mut f = Search::build(self.parts.to_vec(), (*p).clone(), u16::MAX as usize + 1, &self.columns)?;
+            f.stop = self.stop.clone();
+            let mut m: Vec<Vec<u64>> = views.iter().map(|(s, _)| vec![0u64; s.rows().div_ceil(64)]).collect();
+            let fl = f.latch();
+            f.visit(&views, &mut Sink::Blocks(&mut |idx, b, rows| m[seg_of(idx)][b as usize] |= rows), &|| fl.stopped())?;
+            fl.after()?;
+            masks.push(m);
+        }
         let failed: std::cell::RefCell<Option<io::Error>> = Default::default();
         let add = |groups: &mut agg::Groups, idx: &Index, row: usize| {
             if failed.borrow().is_some() {
                 return;
             }
             let value = |c: u16| idx.columns.get(c as usize).map_or(Value::Null, |col| col.value(row));
-            let r = keys.iter().map(|k| agg::key_value(k, &value)).collect::<io::Result<Vec<_>>>().and_then(|key| groups.add(idx.id(row), key, &value));
+            let part = if preds.is_empty() { 0 } else { seg_of(idx) };
+            let pass = |i: usize| per_agg[i].iter().all(|&f| masks[f][part][row >> 6] >> (row & 63) & 1 == 1);
+            let r = keys.iter().map(|k| agg::key_value(k, &value)).collect::<io::Result<Vec<_>>>().and_then(|key| groups.add(idx.id(row), key, &value, &pass));
             if let Err(e) = r {
                 *failed.borrow_mut() = Some(e);
             }
@@ -672,7 +687,6 @@ impl Search {
         let latch = self.latch();
         latch.check()?;
         let stop = || latch.stopped() || failed.borrow().is_some();
-        let views = views(&self.parts);
         let rows_of = |b: u32, mut m: u64, f: &mut dyn FnMut(usize)| {
             while m != 0 {
                 f((b << seg::SHIFT | m.trailing_zeros()) as usize);
@@ -694,7 +708,6 @@ impl Search {
         // As `count`: each block with matches is asked about once, over its matching rows' ids;
         // the rows of blocks said true to are used from the segment. Then every other row not in a
         // range said true to goes to `visible`, a bounded chunk at a time, ids ascending.
-        let seg_of = |idx: &Index| views.iter().position(|(s, _)| std::ptr::eq(*s, idx)).expect("one of the parts");
         let (mut ranges, mut pending) = (Vec::new(), Vec::new());
         self.visit(
             &views,
