@@ -192,6 +192,15 @@ mod bitbm25 {
         crate::page::meta::read_meta(&rel).blocks as i64
     }
 
+    /// Rows the index holds: its segments' (excluded ones too) and its pending list's.
+    #[pg_extern]
+    fn test_indexed_rows(index: pg_sys::Oid) -> i64 {
+        let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+        let meta = crate::page::meta::read_meta(&rel);
+        let segs: u64 = crate::page::manifest::read_manifest(&rel, &meta).segments.iter().map(|e| e.rows).sum();
+        (segs + meta.pending.rows) as i64
+    }
+
     /// How many segments the index has.
     #[pg_extern]
     fn test_segments(index: pg_sys::Oid) -> i64 {
