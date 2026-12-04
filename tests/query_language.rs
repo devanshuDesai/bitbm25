@@ -476,6 +476,27 @@ mod review {
         assert!(t0.elapsed().as_secs_f64() < 10.0, "{:?}", t0.elapsed());
     }
 
+    /// A plan of many terms (expansions) counts through the windowed tree scan: the same rows as
+    /// the oracle, with exclusions, over several segments.
+    #[test]
+    fn many_terms_window_by_window() {
+        let mut f = FieldSpec::new(Analyzer::whitespace());
+        f.positions = true;
+        let s = Schema::new(SchemaId { base: 15, paths: 0 }, vec![f], vec![]);
+        let mut r = super::engine::Rng(99);
+        let all: Vec<Row> = (0..5_000u64)
+            .map(|i| {
+                let text = (0..1 + r.next(12)).map(|_| format!("w{:03}", r.next(300))).collect::<Vec<_>>().join(" ");
+                Row { id: i * 3, texts: vec![Some(vec![text])], values: vec![], excluded: i % 13 == 5 }
+            })
+            .collect();
+        let parts: Vec<Part> = all.chunks(2_000).map(|c| build_rows(&s, c)).collect();
+        for text in ["w1* w2*", "w1* NEAR/3 w2*", "(w0* OR w2*) AND NOT w11*", "w1* THEN/0 w2* IN FIRST 4 WORDS"] {
+            let q = tin(text).unwrap();
+            assert!(agree(&parts, &s, &all, &Pred::Leaf { field: 0, query: q, weight: Weighting::Bm25 }) > 10, "{text}");
+        }
+    }
+
     /// Many different patterns (up to the 64 a query may hold) that all expand alike: regrouping
     /// is one pass, and the index agrees with the matcher.
     #[test]

@@ -190,6 +190,7 @@ fn main() -> std::io::Result<()> {
     tinql("tin/range", &|q| w(q, 1).map(|w| { let mut hi: Vec<char> = w[0].chars().collect(); let last = hi.len() - 1; hi[last] = char::from_u32(hi[last] as u32 + 1).unwrap_or(hi[last]); format!("{} TO {}", w[0], hi.iter().collect::<String>()) }))?;
     tinql("tin/fuzzy2~", &|q| w(q, 1).filter(|w| w[0].chars().count() >= 4).map(|w| format!("{}~2", w[0])))?;
     tinql("tin/a*", &|q| w(q, 1).map(|w| format!("{}*", head(&w[0], 1))))?;
+    tinql("tin/a*-and-b*", &|q| w(q, 2).map(|w| format!("{}* {}*", head(&w[0], 1), head(&w[1], 1))))?; // the same rows without positions
     tinql("tin/a*-near3-b*", &|q| w(q, 2).map(|w| format!("{}* NEAR/3 {}*", head(&w[0], 1), head(&w[1], 1))))?;
     tinql("tin/near5-chain-within30", &|q| w(q, 4).map(|w| format!("({} NEAR/5 {} NEAR/5 {} NEAR/5 {}) WITHIN 30", w[0], w[1], w[2], w[3])))?;
     tinql("tin/list5-near10-list3", &|q| w(q, 4).map(|w| format!("[{} {} {}] NEAR/10 [{} {}]", w[0], w[1], w[2], w[3], q[q.len() - 1])))?;

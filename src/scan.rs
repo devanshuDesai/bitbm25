@@ -1027,6 +1027,9 @@ impl Tri {
 /// Runs a `Pred` tree over one segment into an unscored `sink` (count, ids, blocks): every row it
 /// holds TRUE, excluded rows left out. `seg.terms` are the plan's terms as this segment has them.
 pub(crate) fn run_tree(seg: &Seg, plan: &PredPlan, sink: &mut Sink) {
+    if seg.terms.len() > MANY_TERMS {
+        return run_tree_windowed(seg, plan, sink);
+    }
     let shape = Shape::Any;
     let mut s = Scan::new(seg, &shape);
     let (idx, blocks) = (seg.idx, seg.idx.blocks());
@@ -1046,6 +1049,54 @@ pub(crate) fn run_tree(seg: &Seg, plan: &PredPlan, sink: &mut Sink) {
                 continue;
             }
             s.locate_terms(b);
+            let rows = s.kept(b, s.tri(b, &plan.root, plan).t);
+            if rows != 0 {
+                emit(idx, b, rows, sink);
+            }
+        }
+    }
+}
+
+/// Plan terms past which `run_tree` reads each term's rows a window at a time: a pattern's
+/// expansion holds thousands of terms, and looking each up in every block costs more than
+/// reading its rows for the window once.
+const MANY_TERMS: usize = 64;
+
+/// `run_tree` for plans of many terms: each term's rows for a window of blocks are read once into
+/// masks (as `rank_tree` reads them), and each block takes its terms' rows from those.
+fn run_tree_windowed(seg: &Seg, plan: &PredPlan, sink: &mut Sink) {
+    let shape = Shape::Any;
+    let mut s = Scan::new(seg, &shape);
+    let (idx, blocks) = (seg.idx, seg.idx.blocks());
+    // (the window shrinks so the masks stay within 4 MB however many terms the plan has)
+    let present = seg.terms.iter().flatten().count().max(1);
+    let window = (WINDOW as usize).min((4 << 20) / (8 * present)).max(1) as u32;
+    let mut rows_of: Vec<Vec<u64>> = seg.terms.iter().map(|t| if t.is_some() { vec![0u64; window as usize] } else { Vec::new() }).collect();
+    let mut any = vec![0u64; window as usize];
+    for b0 in (0..blocks).step_by(window as usize) {
+        if (seg.stop)() {
+            return;
+        }
+        let b1 = (b0 + window).min(blocks);
+        let n = (b1 - b0) as usize;
+        any[..n].fill(0);
+        for (t, w) in seg.terms.iter().zip(rows_of.iter_mut()) {
+            if let Some(t) = t {
+                w[..n].fill(0);
+                t.p.or_into(b0, &mut w[..n]);
+                any[..n].iter_mut().zip(&w[..n]).for_each(|(a, r)| *a |= r);
+            }
+        }
+        for b in b0..b1 {
+            let i = (b - b0) as usize;
+            if plan.needs_term && any[i] == 0 {
+                continue;
+            }
+            for (j, w) in rows_of.iter().enumerate() {
+                let m = w.get(i).copied().unwrap_or(0);
+                s.cur[j] = (m != 0).then_some((m, UNKNOWN));
+                s.masks[j] = m;
+            }
             let rows = s.kept(b, s.tri(b, &plan.root, plan).t);
             if rows != 0 {
                 emit(idx, b, rows, sink);
