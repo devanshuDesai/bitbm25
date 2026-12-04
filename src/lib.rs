@@ -256,7 +256,7 @@ fn count_with(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], stop:
         let Some(keep) = scan::segment_keep(idx, filters, &keep) else { continue }; // no row passes
         match (&plan.shape, &sp.terms[..]) {
             (Shape::Any, [Some(t)]) if del.is_empty() && keep.is_none() => n += t.p.df as u64, // one term, nothing left out
-            _ => scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, field, keep, stop }, &plan.shape, &mut Sink::Count(&mut n)),
+            _ => scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, field, keep, stop, multi: None }, &plan.shape, &mut Sink::Count(&mut n)),
         }
     }
     Ok(n)
@@ -277,7 +277,7 @@ fn visit(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], sink: &mut
         }
         let keep = |b: u32, rows: u64| scan::filters_true(idx, b, filters, rows);
         let Some(keep) = scan::segment_keep(idx, filters, &keep) else { continue }; // no row passes
-        scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, field, keep, stop }, &plan.shape, sink);
+        scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, field, keep, stop, multi: None }, &plan.shape, sink);
     }
     Ok(())
 }
@@ -929,7 +929,7 @@ fn search_tree(
         }
         let terms: Vec<Option<QTerm>> = plan.terms.iter().enumerate().map(|(j, (f, t))| idx.lookup_in(*f, t.as_bytes()).map(|m| QTerm { p: idx.postings(&m), idf: idf[j] })).collect();
         let fields: Vec<Option<scan::FieldScan>> = (0..nf).map(|f| Some(scan::FieldScan::new(stats[f].as_ref()?, idx.fields.get(f)?))).collect();
-        rank(&Seg { idx, del, st: &none, terms: &terms, n_pos: 0, field: 0, keep: None, stop }, plan, &fields, prune, truths.as_deref_mut());
+        rank(&Seg { idx, del, st: &none, terms: &terms, n_pos: 0, field: 0, keep: None, stop, multi: None }, plan, &fields, prune, truths.as_deref_mut());
     }
     Ok(())
 }
@@ -1111,8 +1111,8 @@ fn visit_tree(segs: &[SegView], plan: &pred::PredPlan, sink: &mut Sink, stop: &d
         let terms: Vec<Option<QTerm>> = plan.terms.iter().map(|(f, t)| idx.lookup_in(*f, t.as_bytes()).map(|m| QTerm { p: idx.postings(&m), idf: 0.0 })).collect();
         match union {
             // the union of the terms' rows, whatever their fields: a popcount a window, to count
-            true => scan::run(&Seg { idx, del, st: &none, terms: &terms, n_pos: terms.len(), field: 0, keep: None, stop }, &Shape::Any, sink),
-            false => scan::run_tree(&Seg { idx, del, st: &none, terms: &terms, n_pos: 0, field: 0, keep: None, stop }, plan, sink),
+            true => scan::run(&Seg { idx, del, st: &none, terms: &terms, n_pos: terms.len(), field: 0, keep: None, stop, multi: None }, &Shape::Any, sink),
+            false => scan::run_tree(&Seg { idx, del, st: &none, terms: &terms, n_pos: 0, field: 0, keep: None, stop, multi: None }, plan, sink),
         }
     }
 }
@@ -1365,7 +1365,7 @@ fn search(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], k: usize,
         // the k-th score carries over, so later segments prune more
         let keep = |b: u32, rows: u64| scan::filters_true(idx, b, filters, rows);
         let Some(keep) = scan::segment_keep(idx, filters, &keep) else { continue }; // no row passes
-        scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, field, keep, stop }, &plan.shape, &mut Sink::Top { top: &mut top, prune });
+        scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, field, keep, stop, multi: None }, &plan.shape, &mut Sink::Top { top: &mut top, prune });
     }
     Ok(top.into_sorted())
 }

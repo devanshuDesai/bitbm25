@@ -1509,6 +1509,34 @@ mod fused {
         reopen(bytes).verify_deep().unwrap();
     }
 
+    /// Follow-up 1: an OR of term leaves over two fields with their own k1, b and lengths ranks as
+    /// one OR, each term with its field's constants: pruned = exhaustive, the oracle agrees, over
+    /// parts whose average lengths differ, with boosts, a term shared by two leaves of one field,
+    /// and statistics from outside (a tenfold average length).
+    #[test]
+    fn cross_field_or() {
+        let mut f1 = FieldSpec::new(Analyzer::whitespace());
+        f1.params = bitbm25::Params { k1: 0.6, b: 0.3 };
+        let s = Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace()), f1], vec![]);
+        let rows = oracle::random_rows(93, &s, 6_000);
+        let parts: Vec<Part> = [&rows[..1_000], &rows[1_000..]].iter().map(|c| build_rows(&s, c)).collect();
+        let boost = |q: Query, w: f32| Query::Boost(Box::new(q), w);
+        for (p, leaves) in [
+            (Pred::Or(vec![leaf(0, Query::Or(vec![t("t1"), t("t2")])), leaf(1, Query::Or(vec![t("t1"), t("t3")]))]), 2),
+            (Pred::Or(vec![leaf(0, boost(t("t4"), 3.0)), leaf(1, Query::Or(vec![t("t4"), boost(t("t5"), 0.25)])), leaf(0, Query::Or(vec![t("t4"), t("t6")]))]), 3),
+            (Pred::Or(vec![leaf(0, t("t0")), leaf(1, t("t0"))]), 2),
+        ] {
+            agree(&s, &rows, &parts, &p, "tree", leaves);
+            let search = Search::new(parts.clone(), p.clone()).unwrap();
+            let mut st = search.stats().unwrap();
+            st.fields.values_mut().for_each(|f| f.total_len *= 10);
+            let s2 = search.with_stats(st);
+            for k in [1, 10, 200] {
+                assert_eq!(s2.top_k(k).unwrap(), oracle::top_k_exhaustive(&s2, k).unwrap(), "{p:?} k={k}");
+            }
+        }
+    }
+
     #[test]
     fn same_field_leaves() {
         let (s, rows, parts) = setup();

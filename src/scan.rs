@@ -63,6 +63,10 @@ pub(crate) struct Seg<'a> {
     pub(crate) terms: &'a [Option<QTerm<'a>>],
     pub(crate) n_pos: usize,
     pub(crate) field: u16, // the text field the terms are of
+    /// Terms of several fields (an OR of term leaves across fields, ranked as one OR): each plan
+    /// term's field, and each field's scoring constants (None where the segment lacks the field).
+    /// `st` and `field` are then unused.
+    pub(crate) multi: Option<(&'a [u16], &'a [Option<FieldScan<'a>>])>,
     /// Column filters ANDed with the query (a fused `Leaf AND filters`): the rows of block b they
     /// hold TRUE. Rows outside are left out like excluded ones, after a block's bound passes.
     pub(crate) keep: Option<&'a dyn Fn(u32, u64) -> u64>, // block, candidate rows: those the column filters pass
@@ -248,14 +252,34 @@ struct TermPos {
 /// A term's (block, rows there, first posting there, largest tf there).
 type Listed = (u32, u64, usize, u32);
 
-struct Scan<'a, 's> {
-    seg: &'a Seg<'a>,
+/// What a field's terms are scored and bounded with, in a scan.
+struct Fp<'a> {
+    st: &'a Stats,
     fd: Option<&'a FieldData>, // the field the terms are of (none: a segment without it)
     blen: &'a [u8],            // its block length classes
+    norm: [f32; 256],          // by length class: k1 (1 - b + b len / avgdl) at the class's lower edge
+    unit: f32,                 // score per bound-byte unit (before idf), nudged up, scaled by how much the average length grew
+    cap: u8,                   // bytes above this bound more than k1 + 1, the most any tf scores
+}
+
+impl<'a> Fp<'a> {
+    fn new(st: &'a Stats, fd: Option<&'a FieldData>) -> Fp<'a> {
+        let norm = std::array::from_fn(|c| st.c0 + st.c1 * EDGES[c] as f32);
+        // Bound bytes were computed under the segment's own average length. A larger one now raises
+        // every tf_part by at most the ratio, so the bytes are scaled by it.
+        let unit = (st.params.k1 + 1.0) / 255.0 * (st.avgdl / fd.map_or(st.avgdl, |f| f.stats.avgdl)).max(1.0) * (1.0 + 1e-6);
+        // No term scores more than k1 + 1 times its idf, however far the scaling took its bytes.
+        let cap = ((st.params.k1 + 1.0) * (1.0 + 1e-6) / unit).ceil().min(255.0) as u8;
+        Fp { st, fd, blen: fd.map_or(&[][..], |f| &f.blen), norm, unit: unit as f32, cap }
+    }
+}
+
+struct Scan<'a, 's> {
+    seg: &'a Seg<'a>,
+    one: Fp<'a>,     // the field's constants (with `Seg::multi`, unused)
+    fp: Vec<Fp<'a>>, // with `Seg::multi`: each field's constants, else empty
+    fof: Vec<u16>,   // with `Seg::multi`: each plan term's place in `fp`
     shape: &'s Shape,
-    norm: [f32; 256],                 // by length class: k1 (1 - b + b len / avgdl) at the class's lower edge
-    unit: f32,                        // score per bound-byte unit (before idf), nudged up, scaled by how much the average length grew
-    cap: u8,                          // bytes above this bound more than k1 + 1, the most any tf scores
     cur: Vec<Option<(u64, usize)>>,   // each plan term's rows in the block at hand, and its first posting there
     masks: Vec<u64>,                  // the same rows, for evaluating a tree
     later: Vec<(usize, u8)>,          // scratch: the terms of the block at hand and their weights
@@ -271,23 +295,34 @@ struct Scan<'a, 's> {
 impl<'a, 's> Scan<'a, 's> {
     #[cfg_attr(feature = "prof", inline(never))]
     fn new(seg: &'a Seg<'a>, shape: &'s Shape) -> Self {
-        let st = seg.st;
-        let norm = std::array::from_fn(|c| st.c0 + st.c1 * EDGES[c] as f32);
-        // Bound bytes were computed under the segment's own average length. A larger one now raises
-        // every tf_part by at most the ratio, so the bytes are scaled by it.
-        let unit = (st.params.k1 + 1.0) / 255.0 * (st.avgdl / seg.idx.fields.get(seg.field as usize).map_or(st.avgdl, |f| f.stats.avgdl)).max(1.0) * (1.0 + 1e-6);
-        // No term scores more than k1 + 1 times its idf, however far the scaling took its bytes.
-        let cap = ((st.params.k1 + 1.0) * (1.0 + 1e-6) / unit).ceil().min(255.0) as u8;
         let n = seg.terms.len();
+        let one = Fp::new(seg.st, seg.idx.fields.get(seg.field as usize));
+        let (fp, fof) = match seg.multi {
+            None => (Vec::new(), Vec::new()),
+            Some((of, fields)) => {
+                // a field the segment lacks has no terms here: its entry is never read
+                let fp = fields.iter().map(|f| f.as_ref().map_or_else(|| Fp::new(seg.st, None), |f| Fp::new(f.st, Some(f.fd)))).collect();
+                (fp, of.to_vec())
+            }
+        };
         let lists = (0..n).map(|_| None).collect();
-        let fd = seg.idx.fields.get(seg.field as usize);
-        Scan { seg, fd, blen: fd.map_or(&[][..], |f| &f.blen), shape, norm, unit: unit as f32, cap, cur: vec![None; n], masks: vec![0; n], later: Vec::with_capacity(n), lists, read: vec![0; n], tf: vec![0; n], positions: Adjacency { pos: vec![Default::default(); n], ..Default::default() }.into(), leaf_tri: Default::default() }
+        Scan { seg, one, fp, fof, shape, cur: vec![None; n], masks: vec![0; n], later: Vec::with_capacity(n), lists, read: vec![0; n], tf: vec![0; n], positions: Adjacency { pos: vec![Default::default(); n], ..Default::default() }.into(), leaf_tri: Default::default() }
     }
 
-    /// What term `t` can score where its bound byte (or stretch byte) is `byte`.
+    /// Plan term `j`'s field's constants.
     #[inline]
-    fn byte_bound(&self, t: &QTerm, byte: u8) -> f32 {
-        t.idf * byte.min(self.cap) as f32 * self.unit
+    fn f(&self, j: usize) -> &Fp<'a> {
+        match self.fp.is_empty() {
+            true => &self.one,
+            false => &self.fp[self.fof[j] as usize],
+        }
+    }
+
+    /// What plan term `j` (`t`) can score where its bound byte (or stretch byte) is `byte`.
+    #[inline]
+    fn byte_bound(&self, j: usize, t: &QTerm, byte: u8) -> f32 {
+        let f = self.f(j);
+        t.idf * byte.min(f.cap) as f32 * f.unit
     }
 
     /// The scoring terms this segment has, with their place in the plan.
@@ -405,15 +440,22 @@ impl<'a, 's> Scan<'a, 's> {
     #[cfg_attr(feature = "prof", inline(never))]
     #[cfg_attr(not(feature = "prof"), inline)]
     fn score(&self, b: u32, r: u32) -> f32 {
-        let (st, row) = (self.seg.st, (b << SHIFT | r) as usize);
-        let norm = st.c0 + st.c1 * self.fd.map_or(0, |f| f.dl(row)) as f32;
+        let row = (b << SHIFT | r) as usize;
+        let norm_of = |f: &Fp| f.st.c0 + f.st.c1 * f.fd.map_or(0, |f| f.dl(row)) as f32;
+        let (st, norm) = (self.one.st, norm_of(&self.one));
         let mut score = 0f64;
         for (j, t) in self.scoring() {
             if let Some((m, first)) = self.cur[j] {
                 if m >> r & 1 == 1 {
                     let first = if first == UNKNOWN { t.p.first(b) } else { first };
                     let tf = t.p.tf(first + (m & ((1u64 << r) - 1)).count_ones() as usize) as f32;
-                    score += (t.idf * tf * st.k1p1 / (tf + norm)) as f64;
+                    score += match self.fp.is_empty() {
+                        true => (t.idf * tf * st.k1p1 / (tf + norm)) as f64,
+                        false => {
+                            let f = self.f(j);
+                            (t.idf * tf * f.st.k1p1 / (tf + norm_of(f))) as f64
+                        }
+                    };
                 }
             }
         }
@@ -436,11 +478,12 @@ impl<'a, 's> Scan<'a, 's> {
     #[inline]
     fn bound(&self, j: usize, t: &QTerm, b: u32) -> f32 {
         if let Some(byte) = t.p.bound(b) {
-            return self.byte_bound(t, byte);
+            return self.byte_bound(j, t, byte);
         }
         let (m, first) = self.cur[j].expect("only asked for terms in the block");
         let tf = if self.lists[j].is_some() { self.tf[j] } else { t.p.block_tf(b, m, first) } as f32;
-        t.idf * self.seg.st.k1p1 * tf / (tf + self.norm[self.blen[b as usize] as usize])
+        let f = self.f(j);
+        t.idf * f.st.k1p1 * tf / (tf + f.norm[f.blen[b as usize] as usize])
     }
 
     /// Ranked OR or tree.
@@ -452,14 +495,16 @@ impl<'a, 's> Scan<'a, 's> {
             work(i, clock.elapsed().as_nanos() as u64);
             clock = std::time::Instant::now();
         };
-        let (idx, st, blen) = (self.seg.idx, self.seg.st, self.blen);
+        let idx = self.seg.idx;
+        // what a term scores per bound-byte unit, at least: its idf times its field's unit (or a
+        // 255th of k1 + 1)
+        let per = |j: usize, t: &QTerm| t.idf * self.f(j).unit.max(self.f(j).st.k1p1 / 255.0);
         let mut ts: Vec<(usize, &QTerm)> = self.scoring().collect();
-        ts.sort_by(|a, b| b.1.idf.total_cmp(&a.1.idf)); // heaviest first: see `ranked_or_block`
+        ts.sort_by(|a, b| per(b.0, b.1).total_cmp(&per(a.0, a.1))); // heaviest first: see `ranked_or_block`
         // Accumulators count units of a 255th of the largest bound any term can have here.
-        let top_idf = ts.iter().map(|(_, t)| t.idf).fold(f32::MIN_POSITIVE, f32::max);
-        let unit = top_idf * self.unit.max(st.k1p1 / 255.0);
-        // A bound byte times idf / top_idf is its units; as a multiplier of 256ths, rounded up.
-        let muls: Vec<u16> = ts.iter().map(|(_, t)| ((t.idf / top_idf * 256.0 * (1.0 + 1e-6)).ceil() as u16).min(256)).collect();
+        let unit = ts.iter().map(|&(j, t)| per(j, t)).fold(f32::MIN_POSITIVE, f32::max);
+        // A bound byte times per / unit is its units; as a multiplier of 256ths, rounded up.
+        let muls: Vec<u16> = ts.iter().map(|&(j, t)| ((per(j, t) / unit * 256.0 * (1.0 + 1e-6)).ceil() as u16).min(256)).collect();
         // The fewest units a block needs: the threshold rounded down, or 1 while the heap is filling.
         let need = |top: &TopK| match prune && top.heap.len() == top.k {
             true => (top.threshold() / (1.0 + 1e-5) / unit).floor().clamp(1.0, 65535.0) as u16,
@@ -477,12 +522,13 @@ impl<'a, 's> Scan<'a, 's> {
             let acc = &mut acc[..(b1 - b0) as usize];
             acc.fill(0);
             for ((j, t), &mul) in ts.iter().zip(&muls) {
+                let f = if self.fp.is_empty() { &self.one } else { &self.fp[self.fof[*j] as usize] }; // `f`, field by field (lists is borrowed below)
                 match t.p.bounds {
-                    Some(bounds) => add_bounds(acc, bounds, b0, b1, mul, self.cap),
+                    Some(bounds) => add_bounds(acc, bounds, b0, b1, mul, f.cap),
                     None => {
                         let list = self.lists[*j].get_or_insert_default();
                         list.clear();
-                        let (scale, norm) = (t.idf * st.k1p1 / unit * (1.0 + 1e-6), &self.norm);
+                        let (scale, norm, blen) = (t.idf * f.st.k1p1 / unit * (1.0 + 1e-6), &f.norm, f.blen);
                         // units for tf = 1, which most postings have, by length class
                         let ones: [u16; 256] = std::array::from_fn(|c| (scale / (1.0 + norm[c])).ceil() as u16);
                         t.p.for_each_bounded(b0..b1, |b, m, first, tf| {
@@ -582,7 +628,7 @@ impl<'a, 's> Scan<'a, 's> {
                 units(self.bound(j, t, b))
             } else {
                 match t.p.bound(b) {
-                    Some(byte) if byte != 0 => units(self.byte_bound(t, byte)),
+                    Some(byte) if byte != 0 => units(self.byte_bound(j, t, byte)),
                     _ => continue,
                 }
             };
@@ -618,11 +664,12 @@ impl<'a, 's> Scan<'a, 's> {
     /// some value (found from the block's shortest row, with no division per row): rows with less
     /// are dropped with a compare.
     fn enough_tf(&self, b: u32, mut rows: u64, theta: f32) -> u64 {
-        let (st, norm) = (self.seg.st, self.norm[self.blen[b as usize] as usize]);
         let term = |j: usize| self.seg.terms[j].as_ref().expect("a scoring term of this segment");
         let total: f64 = self.later.iter().map(|&(j, _)| self.bound(j, term(j), b) as f64).sum();
         for &(j, _) in &self.later {
             let t = term(j);
+            let f = self.f(j);
+            let (st, norm) = (f.st, f.norm[f.blen[b as usize] as usize]);
             // what the term must score, as a share of the most any tf could: tf / (tf + norm) >= share
             let others = total - self.bound(j, t, b) as f64;
             let share = ((theta as f64 / (1.0 + 1e-5) - others * (1.0 + 1e-5)) / (t.idf * st.k1p1) as f64) as f32;
@@ -722,7 +769,7 @@ impl<'a, 's> Scan<'a, 's> {
                     return;
                 }
                 // Ranked: can a row of the stretch qualify, every term scoring its most there?
-                let most = |theta: f32| need.iter().map(|&j| self.byte_bound(term(j), term(j).p.bound_over(stretch.clone())) as f64).sum::<f64>() * (1.0 + 1e-5) < theta as f64;
+                let most = |theta: f32| need.iter().map(|&j| self.byte_bound(j, term(j), term(j).p.bound_over(stretch.clone())) as f64).sum::<f64>() * (1.0 + 1e-5) < theta as f64;
                 if theta(sink).is_some_and(most) {
                     continue;
                 }
@@ -782,7 +829,7 @@ impl<'a, 's> Scan<'a, 's> {
                 Some(byte) => byte,
                 None => t.p.bound_over(b..b + 1),
             };
-            others += self.byte_bound(t, byte) as f64;
+            others += self.byte_bound(j, t, byte) as f64;
         }
         if theta(sink).is_some_and(|theta| (self.bound(driver, term(driver), b) as f64 + others) * (1.0 + 1e-5) < theta as f64) {
             return;
@@ -1248,6 +1295,15 @@ pub(crate) enum Ranker<'r> {
 }
 
 pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], mut ranker: Ranker, prune: bool, mut truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>) {
+    // An OR of BM25 leaves that each match where they hold a term: a row's score is the sum over
+    // the terms it holds (each weighted by its leaves), whatever their fields, so it ranks as one
+    // OR, each term with its own field's constants.
+    if let (Ranker::Score(top), None, Some(w)) = (&mut ranker, &truths, union_weights(plan)) {
+        let terms: Vec<Option<QTerm>> = seg.terms.iter().zip(&w).map(|(t, &w)| t.as_ref().map(|t| QTerm { p: t.p, idf: t.idf * w as f32 })).collect();
+        let field_of: Vec<u16> = plan.terms.iter().map(|t| t.0).collect();
+        let one = Seg { idx: seg.idx, del: seg.del, st: seg.st, terms: &terms, n_pos: terms.len(), field: 0, keep: None, stop: seg.stop, multi: Some((&field_of, fields)) };
+        return run(&one, &Shape::Any, &mut Sink::Top { top, prune });
+    }
     let shape = Shape::Any;
     let mut s = Scan::new(seg, &shape);
     *s.leaf_tri.get_mut() = vec![Tri::default(); plan.leaves.len()];
@@ -1455,6 +1511,51 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
             }
         }
     }
+}
+
+/// For a plan whose root is an OR of BM25 leaves (or one), each an OR of terms: each term's total
+/// weight over the leaves that score it, when every one is within [2^-20, 2^20] (folded into its
+/// idf, as the one-leaf path folds boosts). None for any other plan.
+fn union_weights(plan: &PredPlan) -> Option<Vec<f64>> {
+    fn any_term(n: &crate::Node, out: &mut Vec<usize>) -> bool {
+        match n {
+            crate::Node::Term(j) => {
+                out.push(*j);
+                true
+            }
+            crate::Node::Or(ks) => ks.iter().all(|k| any_term(k, out)),
+            _ => false,
+        }
+    }
+    fn leaves(n: &PNode, out: &mut Vec<usize>) -> bool {
+        match n {
+            PNode::Leaf(i) => {
+                out.push(*i);
+                true
+            }
+            PNode::Or(ks) => ks.iter().all(|k| leaves(k, out)),
+            _ => false,
+        }
+    }
+    let mut ls = Vec::new();
+    if !leaves(&plan.root, &mut ls) {
+        return None;
+    }
+    let mut w = vec![0f64; plan.terms.len()];
+    for &i in &ls {
+        let leaf = &plan.leaves[i];
+        let mut held = Vec::new();
+        if leaf.weight != crate::Weighting::Bm25 || !any_term(&leaf.node, &mut held) {
+            return None;
+        }
+        // every term the leaf matches by scores for it, positively
+        if !held.iter().all(|j| leaf.positive.iter().any(|&(p, x)| p == *j && x > 0.0)) {
+            return None;
+        }
+        leaf.positive.iter().for_each(|&(j, x)| w[j] += x);
+    }
+    let range = 2f64.powi(-20)..=2f64.powi(20);
+    w.iter().all(|x| range.contains(x)).then_some(w)
 }
 
 /// The tree's bound in block `i` of a window from its leaves' (`node_bound`'s composition).
