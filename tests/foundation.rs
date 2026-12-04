@@ -1196,9 +1196,9 @@ mod agg {
         let out = Search::new(parts.clone(), none.clone()).unwrap().aggregate(&[Agg::Sum(0)], &[], &mut AllVisible).unwrap();
         assert_eq!((out.groups.len(), out.groups[0].rows, out.groups[0].states[0].sum.clone()), (1, 0, None));
         assert!(Search::new(parts.clone(), none).unwrap().aggregate(&[Agg::Sum(0)], &[0], &mut AllVisible).unwrap().groups.is_empty());
-        // several keys, and arrays, are piece 7's
+        // several keys are piece 7's (tests/covering.rs): now answered
         let s = Search::new(parts, Pred::True).unwrap();
-        assert_eq!(s.aggregate(&[Agg::Count(None)], &[0, 0], &mut AllVisible).unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(s.aggregate(&[Agg::Count(None)], &[0, 0], &mut AllVisible).unwrap().groups.len(), 3);
     }
 
     /// Visible rows: those whose id is in `yes`; ranges are approved every other time.
@@ -1292,7 +1292,7 @@ mod errors {
         assert_eq!(refusal(&Analyzer::default(), "a wi-fi"), ("tinql-unsupported-construct", Some(2..7)));
         let seg = { let mut b = Builder::new(BuildOptions::default()).unwrap(); b.add(1, "a").unwrap(); b.finish().unwrap() };
         let e = Search::new(vec![Part::new(seg.clone(), None)], Query::Term("a".into())).unwrap().aggregate(&[Agg::Count(None)], &[0, 1], &mut AllVisible).unwrap_err();
-        assert_eq!((e.kind(), id_of(&e)), (std::io::ErrorKind::Unsupported, "not-supported-yet"));
+        assert_eq!((e.kind(), id_of(&e)), (std::io::ErrorKind::InvalidInput, "invalid-input")); // no column 0 (several keys: piece 7)
         assert_eq!(id_of(&"standard stem=english case=preserve".parse::<Analyzer>().unwrap_err()), "analyzer-config-invalid");
         let mut bytes = Vec::new();
         Merge::new(vec![Part::new(seg, None)]).unwrap().write_to(&mut bytes).unwrap();

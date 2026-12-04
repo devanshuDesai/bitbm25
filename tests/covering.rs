@@ -245,3 +245,139 @@ mod filters {
         assert!(matched > 100, "only {matched} predicates match anything");
     }
 }
+
+mod groups {
+    use super::*;
+    use bitbm25::{agg_reference_by, diagnostic, Agg, AggOutput, AllVisible, CmpOp, Diagnostic, Filter, GroupKey, Query, Visibility, Weighting};
+
+    pub(crate) fn all_kinds() -> Schema {
+        schema(&[
+            (K::Int, false),
+            (K::Float, false),
+            (K::Numeric { scale: 2 }, false),
+            (K::Bool, false),
+            (K::Uuid, false),
+            (K::Date, false),
+            (K::Timestamp, false),
+            (K::Keyword, false),
+            (K::Int, true),
+            (K::Keyword, true),
+            (K::Range(Box::new(K::Int)), false),
+            (K::Range(Box::new(K::NumericAny)), false),
+        ])
+    }
+
+    /// Outputs compared by their Debug form: NaN equals NaN, -0.0 differs from 0.0.
+    pub(crate) fn same(a: &AggOutput, b: &AggOutput) -> bool {
+        format!("{a:?}") == format!("{b:?}")
+    }
+
+    pub(crate) fn rand(seed: u64) -> impl FnMut() -> u64 {
+        let mut x = seed.wrapping_mul(0x9E3779B97F4A7C15) | 1;
+        move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        }
+    }
+
+    pub(crate) fn random_pred(next: &mut dyn FnMut() -> u64) -> Pred {
+        match next() % 4 {
+            0 => Pred::True,
+            1 => Pred::Leaf { field: 0, query: Query::Term(format!("t{}", next() % 5)), weight: Weighting::Bm25 },
+            2 => Pred::Filter(Filter::Cmp { col: 0, op: CmpOp::Gt, value: Value::Int(0) }),
+            _ => Pred::Not(Box::new(Pred::Filter(Filter::IsNull(7)))),
+        }
+    }
+
+    #[test]
+    fn group_by_many_keys_equal_reference() {
+        let s = all_kinds();
+        let n = s.columns.len() as u64;
+        for seed in 0..40 {
+            let rows = oracle::random_rows(100 + seed, &s, 1_500);
+            let parts: Vec<Part> = rows.chunks(600).map(|c| build_rows(&s, c)).collect();
+            let mut next = rand(seed);
+            let p = random_pred(&mut next);
+            let nkeys = [0usize, 1, 3, 5][(seed % 4) as usize];
+            let keys: Vec<GroupKey> = (0..nkeys).map(|_| GroupKey::Column((next() % n) as u16)).collect();
+            let mut aggs = vec![Agg::Count(None), Agg::Count(Some((next() % n) as u16))];
+            for c in [0u16, 1, 2] {
+                aggs.extend([Agg::Sum(c), Agg::Avg(c), Agg::Min(c), Agg::Max(c)]);
+            }
+            aggs.push(Agg::Min(7));
+            let got = Search::new(parts.clone(), p.clone()).unwrap().aggregate_by(&aggs, &keys, usize::MAX, &mut AllVisible).unwrap();
+            let want = agg_reference_by(&rows, &s, &p, &aggs, &keys).unwrap();
+            assert!(same(&got, &want), "seed {seed} keys {keys:?}\n got {got:?}\nwant {want:?}");
+        }
+    }
+
+    #[test]
+    fn aggregate_is_aggregate_by() {
+        let s = all_kinds();
+        let rows = oracle::random_rows(1, &s, 2_000);
+        let parts = vec![build_rows(&s, &rows)];
+        let search = Search::new(parts, Pred::True).unwrap();
+        for c in 0..s.columns.len() as u16 {
+            let aggs = [Agg::Count(None), Agg::Count(Some(c))];
+            let a = search.aggregate(&aggs, &[c], &mut AllVisible).unwrap();
+            let b = search.aggregate_by(&aggs, &[GroupKey::Column(c)], usize::MAX, &mut AllVisible).unwrap();
+            assert!(same(&a, &b), "column {c}");
+        }
+    }
+
+    #[test]
+    fn budget_refuses_before_output() {
+        let s = schema(&[(K::Int, false)]);
+        let rows: Vec<Row> = (0..10_000).map(|i| Row { id: i, texts: vec![Some(vec!["x".into()])], values: vec![Value::Int(i as i64)], excluded: false }).collect();
+        let search = Search::new(vec![build_rows(&s, &rows)], Pred::True).unwrap();
+        let e = search.aggregate_by(&[Agg::Count(None)], &[GroupKey::Column(0)], 64 << 10, &mut AllVisible).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory);
+        assert!(matches!(diagnostic(&e), Some(Diagnostic::Refused { id: "agg-memory-exceeded", .. })), "{e:?}");
+        assert_eq!(search.aggregate_by(&[Agg::Count(None)], &[GroupKey::Column(0)], 64 << 20, &mut AllVisible).unwrap().groups.len(), 10_000);
+    }
+
+    #[test]
+    fn subtract_matches_whole_key_tuple() {
+        let s = schema(&[(K::Int, false), (K::Int, false)]);
+        let row = |id: u64, a: i64, b: i64| Row { id, texts: vec![Some(vec!["x".into()])], values: vec![Value::Int(a), Value::Int(b)], excluded: false };
+        let rows = vec![row(1, 1, 1), row(2, 1, 2), row(3, 1, 2)];
+        let all = Search::new(vec![build_rows(&s, &rows)], Pred::True).unwrap();
+        let keys = [GroupKey::Column(0), GroupKey::Column(1)];
+        let mut out = all.aggregate_by(&[Agg::Count(None)], &keys, usize::MAX, &mut AllVisible).unwrap();
+        let gone = Search::new(vec![build_rows(&s, &rows[2..])], Pred::True).unwrap().aggregate_by(&[Agg::Count(None)], &keys, usize::MAX, &mut AllVisible).unwrap();
+        out.subtract(&gone).unwrap();
+        let counts: Vec<(Vec<Value>, u64)> = out.groups.iter().map(|g| (g.key.clone(), g.rows)).collect();
+        assert_eq!(counts, vec![(vec![Value::Int(1), Value::Int(1)], 1), (vec![Value::Int(1), Value::Int(2)], 1)]);
+    }
+
+    /// Visible: odd ids. `all_visible` refuses every range, so every row goes through `visible`.
+    struct Odd;
+    impl Visibility for Odd {
+        fn all_visible(&mut self, _: std::ops::RangeInclusive<u64>) -> bool {
+            false
+        }
+        fn count_visible(&mut self, ids: &[u64]) -> std::io::Result<u64> {
+            Ok(ids.iter().filter(|i| *i % 2 == 1).count() as u64)
+        }
+        fn visible(&mut self, ids: &[u64], out: &mut Vec<bool>) -> std::io::Result<()> {
+            out.clear();
+            out.extend(ids.iter().map(|i| i % 2 == 1));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn visibility_path_equals_reference() {
+        let s = all_kinds();
+        let rows = oracle::random_rows(77, &s, 2_000);
+        let parts: Vec<Part> = rows.chunks(700).map(|c| build_rows(&s, c)).collect();
+        let keys = [GroupKey::Column(7), GroupKey::Column(9)];
+        let aggs = [Agg::Count(None), Agg::Sum(0), Agg::Max(1)];
+        let got = Search::new(parts, Pred::True).unwrap().aggregate_by(&aggs, &keys, usize::MAX, &mut Odd).unwrap();
+        let odd: Vec<Row> = rows.iter().filter(|r| r.id % 2 == 1).cloned().collect();
+        let want = agg_reference_by(&odd, &s, &Pred::True, &aggs, &keys).unwrap();
+        assert!(same(&got, &want));
+    }
+}

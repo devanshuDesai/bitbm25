@@ -17,6 +17,71 @@ pub enum Agg {
     Avg(u16),
 }
 
+/// One `GROUP BY` key: a column, or an expression over one that the engine computes exactly as
+/// Postgres does (errors included: `pushed-expression-error`).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub enum GroupKey {
+    Column(u16),
+    /// `date_bin(stride, col, origin)` on a timestamp column, in microseconds.
+    DateBin { col: u16, stride_us: i64, origin_us: i64 },
+    /// `date_trunc(unit, col)` on a `timestamp` column.
+    DateTrunc { col: u16, unit: TruncUnit },
+    /// `col::date` on a `timestamp` column.
+    ToDate(u16),
+    /// `width_bucket(col::float8, low, high, count)`.
+    WidthBucket { col: u16, low: f64, high: f64, count: i32 },
+    /// `floor((col::float8 - sub) / div)`, then `* div + sub` when `scale_back` (no `sub`: `x / div`).
+    FloorDiv { col: u16, sub: Option<f64>, div: f64, scale_back: bool },
+    /// `(col - sub) / div` in the column's integer width (Postgres's `int2`/`int4`/`int8` operators).
+    IntDiv { col: u16, sub: Option<i64>, div: i64, width: IntWidth },
+    /// `coalesce(key, value)`.
+    Coalesce(Box<GroupKey>, Value<'static>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntWidth {
+    I2,
+    I4,
+    I8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TruncUnit {
+    Microseconds,
+    Milliseconds,
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Week,
+    Month,
+    Quarter,
+    Year,
+    Decade,
+    Century,
+    Millennium,
+}
+
+impl GroupKey {
+    /// The column the key reads.
+    pub(crate) fn col(&self) -> u16 {
+        match self {
+            GroupKey::Column(c) | GroupKey::ToDate(c) => *c,
+            GroupKey::DateBin { col, .. } | GroupKey::DateTrunc { col, .. } | GroupKey::WidthBucket { col, .. } | GroupKey::FloorDiv { col, .. } | GroupKey::IntDiv { col, .. } => *col,
+            GroupKey::Coalesce(k, _) => k.col(),
+        }
+    }
+}
+
+/// The key `k` gives a row whose column values `value` reads.
+pub(crate) fn key_value(k: &GroupKey, value: &dyn Fn(u16) -> Value<'static>) -> io::Result<Value<'static>> {
+    match k {
+        GroupKey::Column(c) => Ok(value(*c)),
+        _ => Err(crate::not_yet(format!("group key {k:?} is not supported yet"))),
+    }
+}
+
 /// One row per group, in no particular order.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -72,7 +137,7 @@ impl AggOutput {
     /// be recomputed, and fails).
     pub fn subtract(&mut self, other: &AggOutput) -> io::Result<()> {
         let keyed = self.groups.first().or(other.groups.first()).is_some_and(|g| !g.key.is_empty());
-        let key = |g: &Group| g.key.first().map_or_else(Vec::new, canon);
+        let key = |g: &Group| tuple_bytes(&g.key);
         for o in &other.groups {
             let k = key(o);
             let g = self.groups.iter_mut().find(|g| key(g) == k).ok_or_else(|| bad_input("subtracting a group these aggregates don't have"))?;
@@ -258,10 +323,12 @@ pub(crate) struct Acc {
 }
 
 impl Acc {
-    pub(crate) fn add(&mut self, id: u64, v: &Value<'static>, scale: i16) {
+    /// Adds `v` (row `id`'s); returns the heap bytes the state now keeps for it (a new min or max).
+    pub(crate) fn add(&mut self, id: u64, v: &Value<'static>, scale: i16) -> usize {
         if *v == Value::Null {
-            return;
+            return 0;
         }
+        let mut kept = 0;
         self.count += 1;
         // the lowest id's value among equals, whatever order rows come in
         let better = |cur: &Option<(u64, Value<'static>)>, want: Ordering| cur.as_ref().is_none_or(|(at, c)| match pg_cmp(v, c) {
@@ -271,9 +338,11 @@ impl Acc {
         });
         if better(&self.min, Ordering::Less) {
             self.min = Some((id, v.clone()));
+            kept += heap(v);
         }
         if better(&self.max, Ordering::Greater) {
             self.max = Some((id, v.clone()));
+            kept += heap(v);
         }
         match *v {
             Value::Int(i) => self.big.add(&Big::of_i128(i as i128)),
@@ -309,6 +378,7 @@ impl Acc {
             }
             _ => {}
         }
+        kept
     }
 
     pub(crate) fn sum(&self, scale: i16) -> Option<Sum> {
@@ -340,74 +410,73 @@ mod reference {
 
     use super::*;
     use crate::oracle::Row;
-    use crate::value::{pg_cmp, pg_eq};
+    use crate::value::pg_eq;
     use crate::Schema;
 
     /// The reference aggregates of `rows` (the matching ones, ids ascending), grouped by the
-    /// `group_by` columns (none or one), groups sorted by key (NULL last). Without `group_by` there is
-    /// one group, even over no rows. Integer and numeric sums are exact; float sums are exact, rounded
-    /// once. Min and max keep the lowest id's value among equals, as does a group's key.
+    /// `group_by` columns; see `reference_by`.
     pub(crate) fn reference(rows: &[&Row], s: &Schema, aggs: &[Agg], group_by: &[u16]) -> AggOutput {
-        assert!(group_by.len() <= 1, "the reference groups by one column at most");
-        let col = |a: &Agg| match a.clone() {
-            Agg::Count(c) => c,
-            Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => Some(c),
-        };
-        let scale = |c: u16| match &s.columns[c as usize].kind {
-            crate::ColumnKind::Numeric { scale } => *scale,
-            _ => 0,
-        };
-        // groups in order of first appearance: (key, rows, one Acc per aggregate)
-        let mut groups: Vec<(Value<'static>, u64, Vec<Acc>)> = Vec::new();
-        if group_by.is_empty() {
-            groups.push((Value::Null, 0, vec![Acc::default(); aggs.len()]));
+        let keys: Vec<GroupKey> = group_by.iter().map(|&c| GroupKey::Column(c)).collect();
+        reference_by(rows, s, aggs, &keys).expect("column keys compute")
+    }
+
+    /// Whether two key values are one group: SQL `GROUP BY`'s equality, NULLs together, arrays
+    /// element by element (`array_eq`), ranges by `range_eq`. Written apart from `canon`.
+    fn same(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Null, Value::Null) => true,
+            (Value::Null, _) | (_, Value::Null) => false,
+            (Value::Multi(x), Value::Multi(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(a, b)| same(a, b)),
+            (Value::Range(x), Value::Range(y)) => crate::value::range_cmp(x, y) == Ordering::Equal,
+            (a, b) => pg_eq(a, b),
+        }
+    }
+
+    /// The reference aggregates of `rows` (the matching ones, ids ascending), grouped by `keys`,
+    /// groups sorted by key tuple (`cmp_tuple`). Without keys there is one group, even over no
+    /// rows. Integer and numeric sums are exact; float sums are exact, rounded once. Min and max
+    /// keep the lowest id's value among equals, as does a group's key.
+    pub(crate) fn reference_by(rows: &[&Row], s: &Schema, aggs: &[Agg], keys: &[GroupKey]) -> io::Result<AggOutput> {
+        let scale = |c: u16| crate::column::scale_of(&s.columns[c as usize].kind);
+        let mut groups: Vec<(Vec<Value<'static>>, u64, Vec<Acc>)> = Vec::new();
+        if keys.is_empty() {
+            groups.push((vec![], 0, vec![Acc::default(); aggs.len()]));
         }
         for &r in rows {
-            let key = group_by.first().map_or(Value::Null, |&c| r.values.get(c as usize).cloned().unwrap_or(Value::Null));
-            let at = if group_by.is_empty() {
-                0
-            } else {
-                match groups.iter().position(|g| (g.0 == Value::Null && key == Value::Null) || pg_eq(&g.0, &key)) {
-                    Some(at) => at,
-                    None => {
-                        groups.push((key, 0, vec![Acc::default(); aggs.len()]));
-                        groups.len() - 1
-                    }
+            let value = |c: u16| r.values.get(c as usize).cloned().unwrap_or(Value::Null);
+            let key = keys.iter().map(|k| key_value(k, &value)).collect::<io::Result<Vec<_>>>()?;
+            let at = match groups.iter().position(|g| g.0.len() == key.len() && g.0.iter().zip(&key).all(|(a, b)| same(a, b))) {
+                Some(at) => at,
+                None => {
+                    groups.push((key, 0, vec![Acc::default(); aggs.len()]));
+                    groups.len() - 1
                 }
             };
             let g = &mut groups[at];
             g.1 += 1;
             for (a, acc) in aggs.iter().zip(&mut g.2) {
-                match col(a) {
-                    None => acc.count += 1,
-                    Some(c) => acc.add(r.id, &r.values.get(c as usize).cloned().unwrap_or(Value::Null), scale(c)),
+                match a {
+                    Agg::Count(None) => acc.count += 1,
+                    Agg::Count(Some(c)) | Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => {
+                        acc.add(r.id, &value(*c), scale(*c));
+                    }
                 }
             }
         }
-        groups.sort_by(|a, b| match (&a.0, &b.0) {
-            (Value::Null, Value::Null) => Ordering::Equal,
-            (Value::Null, _) => Ordering::Greater,
-            (_, Value::Null) => Ordering::Less,
-            (x, y) => pg_cmp(x, y).unwrap_or(Ordering::Equal),
-        });
+        groups.sort_by(|a, b| cmp_tuple(&a.0, &b.0));
         let groups = groups
             .into_iter()
-            .map(|(key, n, accs)| Group {
-                key: if group_by.is_empty() { vec![] } else { vec![key] },
-                rows: n,
-                states: aggs
-                    .iter()
-                    .zip(accs)
-                    .map(|(a, acc)| match a.clone() {
-                        Agg::Count(_) => AggState { count: acc.count, ..Default::default() },
-                        Agg::Sum(c) | Agg::Avg(c) => AggState { count: acc.count, sum: acc.sum(scale(c)), ..Default::default() },
-                        Agg::Min(_) => AggState { count: acc.count, min: acc.min.map(|m| m.1), ..Default::default() },
-                        Agg::Max(_) => AggState { count: acc.count, max: acc.max.map(|m| m.1), ..Default::default() },
-                    })
-                    .collect(),
-            })
+            .map(|(key, n, accs)| Group { key, rows: n, states: aggs.iter().zip(accs).map(|(a, acc)| state(a, acc, agg_scale(a, &|c| scale(c)))).collect() })
             .collect();
-        AggOutput { groups }
+        Ok(AggOutput { groups })
+    }
+
+    /// `reference_by` over the unexcluded `rows` that `pred` holds TRUE (the oracle's search).
+    pub fn agg_reference_by(rows: &[Row], s: &Schema, pred: &crate::Pred, aggs: &[Agg], keys: &[GroupKey]) -> io::Result<AggOutput> {
+        let hits: std::collections::HashSet<u64> = crate::oracle::search(rows, s, pred, &[]).into_iter().map(|x| x.0).collect();
+        let mut matched: Vec<&Row> = rows.iter().filter(|r| !r.excluded && hits.contains(&r.id)).collect();
+        matched.sort_by_key(|r| r.id);
+        reference_by(&matched, s, aggs, keys)
     }
 
     #[cfg(test)]
@@ -416,7 +485,7 @@ mod reference {
 
         fn fsum(xs: &[f64]) -> f64 {
                 let mut a = Acc::default();
-                xs.iter().for_each(|&x| a.add(0, &Value::Float(x), 0));
+                xs.iter().for_each(|&x| { a.add(0, &Value::Float(x), 0); });
                 match a.sum(0) {
                     Some(Sum::Float(v)) => v,
                     s => panic!("{s:?}"),
@@ -445,6 +514,8 @@ mod reference {
 
 #[cfg(any(test, feature = "oracle"))]
 pub(crate) use reference::reference;
+#[cfg(any(test, feature = "oracle"))]
+pub use reference::agg_reference_by;
 
 // ---- The engine's grouping.
 
@@ -488,58 +559,128 @@ fn canon_into(v: &Value, b: &mut Vec<u8>) {
     }
 }
 
-/// Groups and their accumulators while `Search::aggregate` runs.
+/// A key tuple's bytes: each value's `canon` bytes, length-prefixed.
+fn tuple_bytes(key: &[Value]) -> Vec<u8> {
+    let mut b = Vec::new();
+    for v in key {
+        let c = canon(v);
+        b.extend((c.len() as u32).to_le_bytes());
+        b.extend(c);
+    }
+    b
+}
+
+/// The heap bytes a value holds beyond its own size.
+pub(crate) fn heap(v: &Value) -> usize {
+    match v {
+        Value::Keyword(k) => k.len(),
+        Value::Range(r) => std::mem::size_of::<crate::RangeValue>() + heap(&r.lower) + heap(&r.upper),
+        Value::Multi(els) => els.iter().map(|e| std::mem::size_of::<Value>() + heap(e)).sum(),
+        _ => 0,
+    }
+}
+
+/// The output order of groups: key by key, each in Postgres's order with NULLs last; arrays
+/// element by element, then by length (a presentation order: SQL promises none).
+pub(crate) fn cmp_tuple(a: &[Value], b: &[Value]) -> Ordering {
+    fn one(a: &Value, b: &Value) -> Ordering {
+        match (a, b) {
+            (Value::Null, Value::Null) => Ordering::Equal,
+            (Value::Null, _) => Ordering::Greater,
+            (_, Value::Null) => Ordering::Less,
+            (Value::Multi(x), Value::Multi(y)) => x.iter().zip(y.iter()).map(|(a, b)| one(a, b)).find(|o| o.is_ne()).unwrap_or(x.len().cmp(&y.len())),
+            (x, y) => pg_cmp(x, y).unwrap_or(Ordering::Equal),
+        }
+    }
+    a.iter().zip(b).map(|(x, y)| one(x, y)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
+}
+
+/// The numeric scale an aggregate's sums are at: its column's.
+fn agg_scale(a: &Agg, scale: &dyn Fn(u16) -> i16) -> i16 {
+    match a {
+        Agg::Count(_) => 0,
+        Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => scale(*c),
+    }
+}
+
+/// The bytes charged per group beyond its key's and states' heap: the map entry, its key bytes
+/// twice (the map's and the tuple's), hash table slack.
+const GROUP_BYTES: usize = 128;
+
+/// One group while `Search::aggregate_by` runs: the lowest id seen, its key, rows, states.
+struct Entry {
+    id: u64,
+    key: Vec<Value<'static>>,
+    rows: u64,
+    accs: Vec<Acc>,
+}
+
+/// Groups and their accumulators while `Search::aggregate_by` runs, every byte they keep charged
+/// against a budget.
 pub(crate) struct Groups {
     aggs: Vec<Agg>,
     scales: Vec<i16>, // per aggregate, its column's numeric scale
     keyed: bool,
-    map: std::collections::HashMap<Vec<u8>, (u64, Value<'static>, u64, Vec<Acc>)>, // lowest id, its key, rows, states
+    map: std::collections::HashMap<Vec<u8>, Entry>,
+    used: usize,
+    budget: usize,
 }
 
 impl Groups {
-    pub(crate) fn new(aggs: Vec<Agg>, scales: Vec<i16>, keyed: bool) -> Groups {
-        Groups { aggs, scales, keyed, map: Default::default() }
+    pub(crate) fn new(aggs: Vec<Agg>, scale: &dyn Fn(u16) -> i16, keyed: bool, budget: usize) -> Groups {
+        let scales = aggs.iter().map(|a| agg_scale(a, scale)).collect();
+        Groups { aggs, scales, keyed, map: Default::default(), used: 0, budget }
     }
 
-    /// Adds row `id`, whose group key is `key` and whose column values `value` reads.
-    pub(crate) fn add(&mut self, id: u64, key: Value<'static>, value: &dyn Fn(u16) -> Value<'static>) {
+    /// Adds row `id`, whose group key is `key` and whose column values `value` reads; fails
+    /// (`agg-memory-exceeded`) once the states pass the budget.
+    pub(crate) fn add(&mut self, id: u64, key: Vec<Value<'static>>, value: &dyn Fn(u16) -> Value<'static>) -> io::Result<()> {
         let n = self.aggs.len();
-        let g = self.map.entry(if self.keyed { canon(&key) } else { Vec::new() }).or_insert_with(|| (id, key.clone(), 0, vec![Acc::default(); n]));
-        if id < g.0 {
-            (g.0, g.1) = (id, key);
+        let bytes = if self.keyed { tuple_bytes(&key) } else { Vec::new() };
+        let mut grew = 0;
+        let g = match self.map.entry(bytes) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                grew += GROUP_BYTES + 2 * e.key().len() + key.iter().map(|v| std::mem::size_of::<Value>() + heap(v)).sum::<usize>() + n * std::mem::size_of::<Acc>();
+                e.insert(Entry { id, key: key.clone(), rows: 0, accs: vec![Acc::default(); n] })
+            }
+        };
+        if id < g.id {
+            (g.id, g.key) = (id, key);
         }
-        g.2 += 1;
-        for ((a, acc), &scale) in self.aggs.iter().zip(&mut g.3).zip(&self.scales) {
+        g.rows += 1;
+        for ((a, acc), &scale) in self.aggs.iter().zip(&mut g.accs).zip(&self.scales) {
             match a {
                 Agg::Count(None) => acc.count += 1,
-                Agg::Count(Some(c)) | Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => acc.add(id, &value(*c), scale),
+                Agg::Count(Some(c)) | Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => grew += acc.add(id, &value(*c), scale),
             }
         }
+        self.used += grew;
+        if self.used > self.budget {
+            return Err(refusal(io::ErrorKind::OutOfMemory, "agg-memory-exceeded", format!("the aggregate's groups and states passed their budget of {} bytes", self.budget), vec![("used", self.used.to_string()), ("budget", self.budget.to_string())]));
+        }
+        Ok(())
     }
 
-    /// The output: without a key one group even over no rows; groups sorted by key, NULL last.
+    /// The output: without a key one group even over no rows; groups sorted by `cmp_tuple`.
     pub(crate) fn finish(mut self) -> AggOutput {
         if !self.keyed && self.map.is_empty() {
-            self.map.insert(Vec::new(), (0, Value::Null, 0, vec![Acc::default(); self.aggs.len()]));
+            self.map.insert(Vec::new(), Entry { id: 0, key: vec![], rows: 0, accs: vec![Acc::default(); self.aggs.len()] });
         }
-        let mut groups: Vec<_> = self.map.into_values().collect();
-        groups.sort_by(|a, b| match (&a.1, &b.1) {
-            (Value::Null, Value::Null) => Ordering::Equal,
-            (Value::Null, _) => Ordering::Greater,
-            (_, Value::Null) => Ordering::Less,
-            (x, y) => pg_cmp(x, y).unwrap_or(Ordering::Equal),
-        });
-        let (aggs, scales, keyed) = (self.aggs, self.scales, self.keyed);
+        let mut groups: Vec<Entry> = self.map.into_values().collect();
+        groups.sort_by(|a, b| cmp_tuple(&a.key, &b.key));
+        let (aggs, scales) = (self.aggs, self.scales);
         let groups = groups
             .into_iter()
-            .map(|(_, key, rows, accs)| Group {
-                key: if keyed { vec![key] } else { vec![] },
-                rows,
-                states: aggs.iter().zip(accs).zip(&scales).map(|((a, acc), &scale)| state(a, acc, scale)).collect(),
-            })
+            .map(|e| Group { key: e.key, rows: e.rows, states: aggs.iter().zip(e.accs).zip(&scales).map(|((a, acc), &scale)| state(a, acc, scale)).collect() })
             .collect();
         AggOutput { groups }
     }
+}
+
+/// An error of `kind` carrying `Diagnostic::Refused` with `values`.
+pub(crate) fn refusal(kind: io::ErrorKind, id: &'static str, msg: String, values: Vec<(&'static str, String)>) -> io::Error {
+    io::Error::new(kind, crate::Diagnostic::Refused { id, construct: msg, span: None, values })
 }
 
 /// An aggregate's state from its accumulator: what the aggregate needs of count, min, max, sum.

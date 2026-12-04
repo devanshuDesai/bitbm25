@@ -46,7 +46,9 @@ mod tin;
 mod scan;
 mod seg;
 mod value;
-pub use agg::{Agg, AggOutput, AggState, BigSum, Group, Sum};
+pub use agg::{Agg, AggOutput, AggState, BigSum, Group, GroupKey, IntWidth, Sum, TruncUnit};
+#[cfg(any(test, feature = "oracle"))]
+pub use agg::agg_reference_by;
 pub use analyzer::{Analyzer, ANALYSIS_VERSION};
 pub use collection::Collection;
 pub use exclusion::Exclusion;
@@ -623,38 +625,50 @@ impl Search {
     }
 
     /// Aggregates over the matching, unexcluded rows that `vis` says are visible, grouped by the
-    /// values of the `group_by` columns. Rows in ranges `vis.all_visible` approves use the
-    /// segment's values; every other candidate goes through `vis.visible`.
+    /// values of the `group_by` columns: `aggregate_by` with column keys and no budget.
     pub fn aggregate(&self, aggs: &[Agg], group_by: &[u16], vis: &mut impl Visibility) -> io::Result<AggOutput> {
-        if group_by.len() > 1 {
-            return Err(not_yet("grouping by several columns is not supported yet (parity piece 7)"));
-        }
-        let cols = aggs.iter().filter_map(|a| match a {
-            Agg::Count(c) => *c,
-            Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => Some(*c),
-        });
-        for c in cols.chain(group_by.iter().copied()) {
-            let spec = self.columns.get(c as usize).ok_or_else(|| bad_input(format!("column {c} of a schema of {} columns", self.columns.len())))?;
-            if spec.multi || matches!(spec.kind, ColumnKind::Range(_)) {
-                return Err(not_yet(format!("aggregates over array and range columns are not supported yet (parity piece 7): column {c}")));
+        let keys: Vec<GroupKey> = group_by.iter().map(|&c| GroupKey::Column(c)).collect();
+        self.aggregate_by(aggs, &keys, usize::MAX, vis)
+    }
+
+    /// Aggregates over the matching, unexcluded rows that `vis` says are visible, grouped by
+    /// `keys` (any number; NULLs group together), every group and state charged against
+    /// `budget_bytes`: past it, `agg-memory-exceeded` (`OutOfMemory`) and no output. Rows in
+    /// ranges `vis.all_visible` approves use the segment's values; every other candidate goes
+    /// through `vis.visible`. Keys are computed only for visible rows, so an expression's error
+    /// (`pushed-expression-error`) comes only from a row Postgres would see.
+    pub fn aggregate_by(&self, aggs: &[Agg], keys: &[GroupKey], budget_bytes: usize, vis: &mut impl Visibility) -> io::Result<AggOutput> {
+        let spec = |c: u16| self.columns.get(c as usize).ok_or_else(|| bad_input(format!("column {c} of a schema of {} columns", self.columns.len())));
+        for a in aggs {
+            match a {
+                Agg::Count(None) => {}
+                Agg::Count(Some(c)) => drop(spec(*c)?),
+                Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => {
+                    let sp = spec(*c)?;
+                    if sp.multi || matches!(sp.kind, ColumnKind::Range(_)) {
+                        return Err(not_yet(format!("{a:?} over an array or range column runs in the host")));
+                    }
+                }
             }
         }
-        let scales = aggs
-            .iter()
-            .map(|a| match a {
-                Agg::Count(_) => 0,
-                Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => column::scale_of(&self.columns[*c as usize].kind),
-            })
-            .collect();
-        let mut groups = agg::Groups::new(aggs.to_vec(), scales, !group_by.is_empty());
-        let key = group_by.first().copied();
+        for k in keys {
+            spec(k.col())?;
+        }
+        let mut groups = agg::Groups::new(aggs.to_vec(), &|c| column::scale_of(&self.columns[c as usize].kind), !keys.is_empty(), budget_bytes);
+        let failed: std::cell::RefCell<Option<io::Error>> = Default::default();
         let add = |groups: &mut agg::Groups, idx: &Index, row: usize| {
+            if failed.borrow().is_some() {
+                return;
+            }
             let value = |c: u16| idx.columns.get(c as usize).map_or(Value::Null, |col| col.value(row));
-            groups.add(idx.id(row), key.map_or(Value::Null, value), &value);
+            let r = keys.iter().map(|k| agg::key_value(k, &value)).collect::<io::Result<Vec<_>>>().and_then(|key| groups.add(idx.id(row), key, &value));
+            if let Err(e) = r {
+                *failed.borrow_mut() = Some(e);
+            }
         };
         let latch = self.latch();
         latch.check()?;
-        let stop = || latch.stopped();
+        let stop = || latch.stopped() || failed.borrow().is_some();
         let views = views(&self.parts);
         let rows_of = |b: u32, mut m: u64, f: &mut dyn FnMut(usize)| {
             while m != 0 {
@@ -662,10 +676,17 @@ impl Search {
                 m &= m - 1;
             }
         };
+        let done = |groups: agg::Groups| match failed.borrow_mut().take() {
+            Some(e) => Err(e),
+            None => Ok(groups.finish()),
+        };
         if vis.sees_everything() {
             self.visit(&views, &mut Sink::Blocks(&mut |idx, b, m| rows_of(b, m, &mut |r| add(&mut groups, idx, r))), &stop)?;
+            if let Some(e) = failed.borrow_mut().take() {
+                return Err(e);
+            }
             latch.after()?;
-            return Ok(groups.finish());
+            return done(groups);
         }
         // As `count`: each block with matches is asked about once, over its matching rows' ids;
         // the rows of blocks said true to are used from the segment. Then every other row not in a
@@ -689,6 +710,9 @@ impl Search {
             }),
             &stop,
         )?;
+        if let Some(e) = failed.borrow_mut().take() {
+            return Err(e);
+        }
         latch.after()?;
         ranges.sort_unstable();
         let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
@@ -726,8 +750,11 @@ impl Search {
                     add(&mut groups, views[s].0, r);
                 }
             }
+            if failed.borrow().is_some() {
+                break;
+            }
         }
-        Ok(groups.finish())
+        done(groups)
     }
 
     /// The matching, unexcluded rows that `vis` says are visible. A matching row whose id lies in
