@@ -63,11 +63,15 @@ pub(crate) struct View {
     pub(crate) pending_at: (PendingPos, PendingPos),
     /// The descriptor the parts are read under.
     pub(crate) desc: std::sync::Arc<crate::descriptor::Descriptor>,
-    /// Columns some part saw a value not of their kind in (the pending rows' included).
-    pub(crate) impure: std::collections::BTreeSet<u16>,
 }
 
 impl View {
+    /// Columns some part saw a value not of their kind in (the pending rows' included): read only
+    /// for a tree with a typed jsonb filter, the one thing it changes.
+    pub(crate) fn impure(&self) -> std::collections::BTreeSet<u16> {
+        self.parts.iter().map(|p| &p.segment).chain(&self.pending).flat_map(|s| s.info().impure).collect()
+    }
+
     /// The segments, then the pending rows' segment, as one search reads them.
     pub(crate) fn all_parts(&self) -> Vec<Part> {
         let mut parts = self.parts.clone();
@@ -138,6 +142,5 @@ fn open(rel: &PgRelation, with_pending: bool) -> View {
     let pending = if with_pending { pending_segment(rel, &meta, key(0)) } else { None };
     let keep: Vec<_> = m.segments.iter().map(|e| cache::segment_path(rel, meta.incarnation, e)).collect();
     cache::sweep(rel, meta.incarnation, &keep, false);
-    let impure = parts.iter().map(|p| &p.segment).chain(&pending).flat_map(|s| s.info().impure).collect();
-    View { generation: meta.generation, incarnation: meta.incarnation, options, entries: m.segments, parts, pending, pending_at: (meta.pending.head, meta.pending.tail), desc, impure }
+    View { generation: meta.generation, incarnation: meta.incarnation, options, entries: m.segments, parts, pending, pending_at: (meta.pending.head, meta.pending.tail), desc }
 }

@@ -134,7 +134,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
         for e in list.iter_ptr() {
             exprs.push(pg_sys::ExecInitExpr(e, &mut (*node).ss.ps));
             types.push(pg_sys::exprType(e.cast()));
-            carets.push(cursor_position(estate, pg_sys::exprLocation(e.cast())));
+            carets.push(pg_sys::exprLocation(e.cast())); // (a caret only when an error needs one)
         }
         let index = pg_sys::index_open(private.index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
         let heap = (*node).ss.ss_currentRelation;
@@ -156,7 +156,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
             fetch,
             mode: None,
             values: None,
-            values_cxt: pg_sys::AllocSetContextCreateExtended((*estate).es_query_cxt, c"bitbm25 scan values".as_ptr(), 0, 1024, 8 * 1024 * 1024),
+            values_cxt: std::ptr::null_mut(), // made at the first rescan (most scans run once)
             desc: None,
             schema: None,
             unknown: BTreeSet::new(),
@@ -214,7 +214,7 @@ impl Inner {
             let keys: BTreeSet<u16> = leaves.iter().flat_map(|l| [Some(l.key), (!l.in_tree).then_some(l.query)]).flatten().filter(|e| !once.contains(e)).collect();
             // SAFETY: the scan's expressions and contexts.
             let v = unsafe {
-                let old = pg_sys::MemoryContextSwitchTo(self.values_cxt);
+                let old = pg_sys::MemoryContextSwitchTo(if self.values_cxt.is_null() { (*self.estate).es_query_cxt } else { self.values_cxt });
                 let v = self
                     .exprs
                     .iter()
@@ -283,7 +283,9 @@ impl Inner {
     fn at<'a>(&self, text: &'a str, i: usize) -> EngineAt<'a> {
         // SAFETY: the scan's relations, open.
         let relation = unsafe { Some(((*self.heap).rd_id, (*self.index).rd_id)) };
-        EngineAt::Query { text, cursor: self.carets[self.private.tree.leaves[i].query as usize], relation }
+        // SAFETY: the scan's executor state, alive while it runs.
+        let cursor = unsafe { cursor_position(self.estate, self.carets[self.private.tree.leaves[i].query as usize]) };
+        EngineAt::Query { text, cursor, relation }
     }
 
     /// Leaf `i`'s value for the row in `slot`, tested on the row itself: the indexed expression
@@ -363,7 +365,7 @@ impl Inner {
 /// the descriptor doesn't hold) False with a NOT above them, impure typed jsonb filters True, every
 /// residual True. Returns it with the unknown leaves and each leaf's index among the engine's.
 /// Each engine leaf's text is parsed here first, so that an error points into its own text
-/// (`carets`, by custom_exprs index).
+/// (`carets`: each custom_exprs' location in `estate`'s source text).
 pub(crate) fn engine_pred(
     tree: &crate::scan::pred::Tree,
     values: &[Option<(pg_sys::Datum, pg_sys::Oid)>],
@@ -371,6 +373,7 @@ pub(crate) fn engine_pred(
     schema: &bitbm25::Schema,
     impure: &BTreeSet<u16>,
     carets: &[i32],
+    estate: *mut pg_sys::EState,
     relation: Option<(pg_sys::Oid, pg_sys::Oid)>,
 ) -> (bitbm25::Pred, BTreeSet<u16>, Vec<Option<usize>>) {
     let text_of = |i: usize| {
@@ -388,7 +391,9 @@ pub(crate) fn engine_pred(
         if engine_idx[i].is_some() {
             let text = text_of(i).unwrap_or_default();
             if let Err(e) = bitbm25::Query::parse_tin(&analyzer_of(Inner::field_of(desc, &l.target).unwrap()), &text) {
-                raise_engine(e, EngineAt::Query { text: &text, cursor: carets[l.query as usize], relation });
+                // SAFETY: the caller's executor state.
+                let cursor = unsafe { cursor_position(estate, carets[l.query as usize]) };
+                raise_engine(e, EngineAt::Query { text: &text, cursor, relation });
             }
         }
     }
@@ -396,6 +401,47 @@ pub(crate) fn engine_pred(
     let inputs = crate::scan::pred::Inputs { values, desc, field_of: &field_of, analyzer_of: &analyzer_of };
     let pred = crate::scan::pred::to_engine(&cand, tree, &inputs).unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
     (pred, unknown, engine_idx)
+}
+
+/// The plain case's mode, as before the tree: best first by score, or every match in heap order
+/// (with its score when the query uses scores).
+fn start_mode(search: Search, ordered: bool, score_used: bool, _leaves: bool) -> Mode {
+    fn raise<T>(e: std::io::Error) -> T {
+        raise_engine(e, EngineAt::Other)
+    }
+    if ordered {
+        return Mode::Ordered(search.cursor());
+    }
+    let mut hits = Vec::new();
+    if score_used {
+        for h in search.cursor() {
+            let (id, score) = h.unwrap_or_else(raise);
+            hits.push((id, score, Vec::new()));
+        }
+    } else {
+        search
+            .for_each(|id| {
+                hits.push((id, 0.0, Vec::new()));
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap_or_else(raise);
+    }
+    hits.sort_unstable_by_key(|h| h.0); // heap order
+    Mode::Sorted(hits.into_iter())
+}
+
+/// Whether `tree` is the plain case: one `==>` on a one-field index with nothing else pushed
+/// down, the leaf implied (none in the quals). The scan then calls the engine as before the tree:
+/// the query parsed with the field's search analyzer, searched over the parts, with no
+/// predicate, impurity or leaf work (the engine's answer is the same).
+pub(crate) fn plain(tree: &crate::scan::pred::Tree, desc: &Descriptor) -> bool {
+    use crate::scan::pred::PlanPred;
+    tree.leaves.len() == 1
+        && tree.implied == [0]
+        && matches!(&tree.pred, PlanPred::And(v) if v.as_slice() == [PlanPred::Leaf(0)])
+        && tree.leaves[0].target == LeafTarget::Field(0)
+        && desc.field_count() == 1
+        && desc.column_count() == 0
 }
 
 /// Starts the search: the expressions evaluated, the index's view, the candidate tree as the
@@ -406,17 +452,45 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         let estate = (*node).ss.ps.state;
         let heap = (*node).ss.ss_currentRelation;
         pg_sys::PredicateLockRelation(heap, (*estate).es_snapshot); // a no-op unless SERIALIZABLE
+        let timing = crate::scan::plan::DEBUG_TIMING.get().then(std::time::Instant::now);
+        let mut marks: Vec<(&str, u128)> = Vec::new();
+        let mut mark = |name: &'static str| {
+            if let Some(t) = timing {
+                marks.push((name, t.elapsed().as_micros()));
+            }
+        };
         inner.values();
+        mark("values");
         let view = crate::view::open_view(&PgRelation::from_pg(inner.index));
+        mark("view");
         let desc = view.desc.clone();
         let schema = crate::descriptor::engine_schema_of(&desc);
         (inner.desc, inner.schema) = (Some(desc.clone()), Some(schema.clone()));
-        let relation = Some(((*inner.heap).rd_id, (*inner.index).rd_id));
-        let (pred, unknown, engine_idx) = engine_pred(&inner.private.tree, inner.values.as_ref().unwrap(), &desc, &schema, &view.impure, &inner.carets, relation);
-        (inner.unknown, inner.engine_idx) = (unknown, engine_idx);
         fn raise<T>(e: std::io::Error) -> T {
             raise_engine(e, EngineAt::Other)
         }
+        let p = &inner.private;
+        if p.mode == crate::scan::plan::Mode::Row && p.keys.iter().all(|k| *k == bitbm25::SortKey::Score) && plain(&p.tree, &desc) {
+            let Some(text) = inner.query_of(0) else {
+                inner.mode = Some(Mode::Sorted(Vec::new().into_iter())); // NULL query text: no row
+                return;
+            };
+            let f = &schema.fields[0];
+            let q = bitbm25::Query::parse_tin(f.search_analyzer.as_ref().unwrap_or(&f.analyzer), &text).unwrap_or_else(|e| raise_engine(e, inner.at(&text, 0)));
+            let search = Search::new(view.all_parts(), q).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt);
+            mark("plain");
+            inner.mode = Some(start_mode(search, inner.private.ordered(), inner.private.score_used(), false));
+            if timing.is_some() {
+                pgrx::notice!("bitbm25 timing (us since start, plain): {}", marks.iter().map(|(n, t)| format!("{n} {t}")).collect::<Vec<_>>().join(", "));
+            }
+            return;
+        }
+        let relation = Some(((*inner.heap).rd_id, (*inner.index).rd_id));
+        let impure = &if inner.private.tree.pred.has_json_typed_filter() { view.impure() } else { BTreeSet::new() };
+        mark("schema");
+        let (pred, unknown, engine_idx) = engine_pred(&inner.private.tree, inner.values.as_ref().unwrap(), &desc, &schema, impure, &inner.carets, inner.estate, relation);
+        mark("pred");
+        (inner.unknown, inner.engine_idx) = (unknown, engine_idx);
         if inner.private.mode == crate::scan::plan::Mode::Matcher {
             // the index's statistics for the leaves, taken once; each batch is scored with them
             let stats = Search::in_schema(schema.clone(), view.all_parts(), pred.clone()).and_then(|s| s.stats()).unwrap_or_else(raise);
@@ -424,6 +498,7 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
             return;
         }
         let search = Search::in_schema(schema, view.all_parts(), pred).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt);
+        mark("in_schema");
         let p = &inner.private;
         inner.mode = Some(if p.ordered() {
             let search = search.order(p.keys.clone()).unwrap_or_else(raise);
@@ -453,6 +528,10 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
             hits.sort_unstable_by_key(|h| h.0); // heap order
             Mode::Sorted(hits.into_iter())
         });
+        mark("cursor");
+        if timing.is_some() {
+            pgrx::notice!("bitbm25 timing (us since start): {}", marks.iter().map(|(n, t)| format!("{n} {t}")).collect::<Vec<_>>().join(", "));
+        }
     }
 }
 
@@ -629,7 +708,12 @@ unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {
                 b.close();
             }
             (inner.mode, inner.values, inner.desc, inner.threshold) = (None, None, None, None);
-            pg_sys::MemoryContextReset(inner.values_cxt); // the previous execution's values
+            // each execution's values in a context reset at the next rescan
+            if inner.values_cxt.is_null() {
+                inner.values_cxt = pg_sys::AllocSetContextCreateExtended((*inner.estate).es_query_cxt, c"bitbm25 scan values".as_ptr(), 0, 1024, 8 * 1024 * 1024);
+            } else {
+                pg_sys::MemoryContextReset(inner.values_cxt);
+            }
             inner.forget_row();
             inner.matchers.iter_mut().for_each(|m| *m = None);
             inner.accepted.clear();

@@ -272,7 +272,7 @@ mod tests {
         assert_eq!(infos[0].rows, 100);
         assert!(infos[0].impure.contains(&int), "{infos:?}");
         let view = crate::view::open_view(&crate::testing::open_named("j_idx"));
-        assert!(view.impure.contains(&int));
+        assert!(view.impure().contains(&int));
     }
 
     #[pg_test]

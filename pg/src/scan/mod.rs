@@ -25,12 +25,42 @@ impl MatchOps {
 /// access method's default operator classes for `text` and `text[]`. Not looked up by name: the
 /// search path need not hold the extension's schema (a schema-qualified `OPERATOR(...)`, a
 /// function with its own search_path, a materialized view's refresh).
+/// A function oid looked up once per backend for each (access method oid, user): the extension
+/// made again gets a new access method oid, and `score`'s lookup depends on the user's USAGE.
+fn cached(name: &'static std::ffi::CStr, lookup: fn() -> Option<pg_sys::Oid>) -> Option<pg_sys::Oid> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<(&'static std::ffi::CStr, pg_sys::Oid, pg_sys::Oid, Option<pg_sys::Oid>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    // SAFETY: a syscache lookup and the current user.
+    let (am, user) = unsafe { (pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true), pg_sys::GetUserId()) };
+    if let Some(hit) = CACHE.with(|c| c.borrow().iter().find(|e| e.0 == name && e.1 == am && e.2 == user).map(|e| e.3)) {
+        return hit;
+    }
+    let oid = lookup();
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.retain(|e| e.1 == am);
+        c.push((name, am, user, oid));
+    });
+    oid
+}
+
 pub(crate) fn match_operators() -> Option<MatchOps> {
+    // (per backend, by the access method's oid: GetDefaultOpClass scans pg_opclass, and the
+    // extension made again gets a new oid)
+    thread_local! {
+        static CACHED: std::cell::Cell<Option<(pg_sys::Oid, Option<MatchOps>)>> = const { std::cell::Cell::new(None) };
+    }
     // SAFETY: catalog lookups that return InvalidOid for what isn't there.
     unsafe {
         let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
         if am == pg_sys::InvalidOid {
             return None;
+        }
+        if let Some((a, ops)) = CACHED.with(|c| c.get()) {
+            if a == am {
+                return ops;
+            }
         }
         let op = |ty: pg_sys::Oid| {
             let class = pg_sys::GetDefaultOpClass(ty, am);
@@ -40,13 +70,19 @@ pub(crate) fn match_operators() -> Option<MatchOps> {
             pg_sys::get_opfamily_member(pg_sys::get_opclass_family(class), ty, pg_sys::TEXTOID, 1)
         };
         let text = op(pg_sys::TEXTOID);
-        (text != pg_sys::InvalidOid).then(|| MatchOps([text, op(pg_sys::TEXTARRAYOID)]))
+        let ops = (text != pg_sys::InvalidOid).then(|| MatchOps([text, op(pg_sys::TEXTARRAYOID)]));
+        CACHED.with(|c| c.set(Some((am, ops))));
+        ops
     }
 }
 
 /// `bitbm25.score(tid)`'s oid; None for a role that may not use schema bitbm25 (it cannot call
 /// the function, and the qualified lookup would raise "permission denied" for its every query).
 pub(crate) fn score_function() -> Option<pg_sys::Oid> {
+    cached(c"score_function", score_function_uncached)
+}
+
+fn score_function_uncached() -> Option<pg_sys::Oid> {
     // SAFETY: as above.
     let oid = unsafe {
         let nsp = pg_sys::get_namespace_oid(c"bitbm25".as_ptr(), true);
@@ -94,6 +130,10 @@ fn bitbm25_function(name: &CStr, args: &[pg_sys::Oid], need_usage: bool) -> Opti
 
 /// `bitbm25.score_bound(tid, bigint)`: a score call bound to one scan.
 pub(crate) fn score_bound_function() -> Option<pg_sys::Oid> {
+    cached(c"score_bound_function", score_bound_function_uncached)
+}
+
+fn score_bound_function_uncached() -> Option<pg_sys::Oid> {
     bitbm25_function(c"score_bound", &[pg_sys::TIDOID, pg_sys::INT8OID], true)
 }
 
@@ -101,5 +141,9 @@ pub(crate) fn score_bound_function() -> Option<pg_sys::Oid> {
 /// the scan's quals whatever the role (a plan's function calls need EXECUTE, not schema USAGE), so
 /// it's looked up without a USAGE check.
 pub(crate) fn leaf_function() -> Option<pg_sys::Oid> {
+    cached(c"leaf_function", leaf_function_uncached)
+}
+
+fn leaf_function_uncached() -> Option<pg_sys::Oid> {
     bitbm25_function(c"leaf", &[pg_sys::INT8OID, pg_sys::INT4OID], false)
 }

@@ -401,7 +401,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
         let (mut exprs, mut carets) = (Vec::new(), Vec::new());
         for e in PgList::<pg_sys::Expr>::from_pg((*cs).custom_exprs).iter_ptr() {
             exprs.push(pg_sys::ExecInitExpr(e, &mut (*node).ss.ps));
-            carets.push(cursor_position(estate, pg_sys::exprLocation(e.cast())));
+            carets.push(pg_sys::exprLocation(e.cast())); // (a caret only when an error needs one)
         }
         (*s).inner = Box::into_raw(Box::new(CountInner { private, items, group, exprs, carets, rows: None }));
         let cb = pg_sys::MemoryContextAlloc((*estate).es_query_cxt, std::mem::size_of::<pg_sys::MemoryContextCallback>()).cast::<pg_sys::MemoryContextCallback>();
@@ -506,7 +506,7 @@ unsafe fn pred_for(s: *mut CountState, inner: &CountInner, values: &[Option<(pg_
     let schema = crate::descriptor::engine_schema_of(&view.desc);
     // SAFETY: our node's open relations.
     let relation = unsafe { Some(((*(*s).heap).rd_id, (*(*s).index).rd_id)) };
-    let (pred, _, _) = crate::scan::exec::engine_pred(&inner.private.tree, values, &view.desc, &schema, &view.impure, &inner.carets, relation);
+    let (pred, _, _) = crate::scan::exec::engine_pred(&inner.private.tree, values, &view.desc, &schema, &view.impure(), &inner.carets, (*s).css.ss.ps.state, relation);
     (pred, schema)
 }
 
@@ -535,8 +535,19 @@ unsafe fn count(s: *mut CountState, inner: &CountInner) -> u64 {
         let rel = PgRelation::from_pg((*s).index);
         let values = values(s, inner);
         let search = |parts: Vec<Part>, view: &View| {
+            // the plain case (one ==> on a one-field index): the query alone, as before the tree
+            if crate::scan::exec::plain(&inner.private.tree, &view.desc) {
+                let leaf = &inner.private.tree.leaves[0];
+                let Some((d, _)) = values[leaf.query as usize] else { return None };
+                let text = <&str as FromDatum>::from_polymorphic_datum(d, false, pg_sys::TEXTOID).unwrap_or("");
+                let schema = crate::descriptor::engine_schema_of(&view.desc);
+                let f = &schema.fields[0];
+                let at = EngineAt::Query { text, cursor: cursor_position((*s).css.ss.ps.state, inner.carets[leaf.query as usize]), relation: Some(((*(*s).heap).rd_id, (*(*s).index).rd_id)) };
+                let q = bitbm25::Query::parse_tin(f.search_analyzer.as_ref().unwrap_or(&f.analyzer), text).unwrap_or_else(|e| raise_engine(e, at));
+                return Some(Search::new(parts, q).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt));
+            }
             let (pred, schema) = pred_for(s, inner, &values, view);
-            Search::in_schema(schema, parts, pred).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt)
+            Some(Search::in_schema(schema, parts, pred).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt))
         };
         for attempt in 0..3 {
             let view = crate::view::open_view(&rel);
@@ -545,12 +556,12 @@ unsafe fn count(s: *mut CountState, inner: &CountInner) -> u64 {
             }
             let mut vis = HeapVisibility::new((*s).heap, snapshot, true);
             PASSES.fetch_add(1, Relaxed);
-            let n = search(view.all_parts(), &view).count(&mut vis).unwrap_or_else(raise);
+            let n = search(view.all_parts(), &view).map_or(Ok(0), |s| s.count(&mut vis)).unwrap_or_else(raise);
             if crate::page::meta::read_meta(&rel).generation == view.generation {
                 return n;
             }
             if let Some(grown) = newly_excluded(&view, &crate::view::open_view(&rel)) {
-                let over = if grown.is_empty() { 0 } else { search(grown, &view).count(&mut MapOnly(&vis)).unwrap_or_else(raise) };
+                let over = if grown.is_empty() { 0 } else { search(grown, &view).map_or(Ok(0), |s| s.count(&mut MapOnly(&vis))).unwrap_or_else(raise) };
                 return n - over;
             }
             stale_on_replica();
@@ -558,7 +569,7 @@ unsafe fn count(s: *mut CountState, inner: &CountInner) -> u64 {
         let view = crate::view::open_view(&rel);
         let mut vis = HeapVisibility::new((*s).heap, snapshot, false);
         PASSES.fetch_add(1, Relaxed);
-        search(view.all_parts(), &view).count(&mut vis).unwrap_or_else(raise)
+        search(view.all_parts(), &view).map_or(Ok(0), |s| s.count(&mut vis)).unwrap_or_else(raise)
     }
 }
 
