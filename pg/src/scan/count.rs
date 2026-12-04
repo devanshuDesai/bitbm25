@@ -105,6 +105,11 @@ pub(crate) unsafe fn create_upper_paths(root: *mut pg_sys::PlannerInfo, stage: p
         }
         let index = Private::from_list((*scan.cast::<pg_sys::CustomPath>()).custom_private).index;
         let clause = (*restrictions.get_ptr(0).unwrap()).clause;
+        // only `x ==> q` itself is counted by the index (any other restriction runs the Aggregate)
+        let Some(op) = crate::scan::match_operators() else { return };
+        if tag(clause.cast()) != pg_sys::NodeTag::T_OpExpr || !op.has((*clause.cast::<pg_sys::OpExpr>()).opno) {
+            return;
+        }
         let query = PgList::<pg_sys::Node>::from_pg((*clause.cast::<pg_sys::OpExpr>()).args).get_ptr(1).unwrap();
 
         let p = pg_sys::palloc0(std::mem::size_of::<pg_sys::CustomPath>()).cast::<pg_sys::CustomPath>();
@@ -192,6 +197,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, _estate: *
         let heap = pg_sys::Oid::from((*private.get_ptr(3).unwrap().cast::<pg_sys::Integer>()).ival as u32);
         (*s).heap = pg_sys::table_open(heap, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
         (*s).index = pg_sys::index_open(Private::from_list((*cs).custom_private).index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        crate::am::check_shape((*s).index);
         let exprs = PgList::<pg_sys::Expr>::from_pg((*cs).custom_exprs);
         (*s).query = pg_sys::ExecInitExpr(exprs.get_ptr(0).unwrap(), &mut (*node).ss.ps);
         (*s).cursor = cursor_position((*node).ss.ps.state, pg_sys::exprLocation(exprs.get_ptr(0).unwrap().cast()));
