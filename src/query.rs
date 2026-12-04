@@ -7,12 +7,12 @@
 //! A pattern (prefix, wildcard, fuzzy or regex) stands for the OR of the terms it matches: a search
 //! replaces it by those of its segments' terms that match, and each then scores with its own idf.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 
 use regex_syntax::hir::{literal::Extractor, Hir, Look};
 
-use crate::{bad_input, Analyzer};
+use crate::{bad_input, Analyzer, PositionGaps, TextValue};
 
 /// Deepest nesting a query may have: deeper ones are refused rather than risk the stack.
 const MAX_DEPTH: usize = 64;
@@ -161,21 +161,21 @@ impl Query {
     /// fails `check` matches nothing. Each pattern is built on every call, a regex compiled: to
     /// re-check many rows, call this on what `expand` makes of the query instead.
     pub(crate) fn matches(&self, terms: &[String]) -> bool {
-        let set: HashSet<&str> = terms.iter().map(String::as_str).collect();
-        self.check_shape().is_ok() && self.eval(&set, terms, &mut |p| p.pattern()).unwrap_or(false)
+        let row = Row::of(terms.iter().map(String::as_str).zip(0..));
+        self.check_shape().is_ok() && self.eval(&row, &mut |p| p.pattern()).unwrap_or(false)
     }
 
-    /// `row` is the row's terms in order, `set` the same as a set. Reads every part, in order, so
-    /// that a pattern that fails to build fails the query wherever it sits; `pattern` builds (or
-    /// hands out, already built) each pattern node's matcher as it is reached.
-    fn eval(&self, set: &HashSet<&str>, row: &[String], pattern: &mut dyn FnMut(&Query) -> io::Result<Option<Pattern>>) -> io::Result<bool> {
+    /// `row` is the row's terms with their positions. Reads every part, in order, so that a
+    /// pattern that fails to build fails the query wherever it sits; `pattern` builds (or hands
+    /// out, already built) each pattern node's matcher as it is reached.
+    fn eval(&self, row: &Row, pattern: &mut dyn FnMut(&Query) -> io::Result<Option<Pattern>>) -> io::Result<bool> {
         Ok(match self {
-            Query::Term(t) => set.contains(t.as_str()),
-            Query::Phrase(ts) => places(row, ts).next().is_some(),
-            Query::And(qs) => qs.iter().try_fold(!qs.is_empty(), |all, q| q.eval(set, row, pattern).map(|m| all & m))?,
-            Query::Or(qs) => qs.iter().try_fold(false, |any, q| q.eval(set, row, pattern).map(|m| any | m))?,
-            Query::Not(q) => !q.eval(set, row, pattern)?,
-            node => pattern(node)?.is_some_and(|mut m| set.iter().any(|t| m.matches(t.as_bytes()))),
+            Query::Term(t) => row.0.contains_key(t.as_str()),
+            Query::Phrase(ts) => row.phrase(ts),
+            Query::And(qs) => qs.iter().try_fold(!qs.is_empty(), |all, q| q.eval(row, pattern).map(|m| all & m))?,
+            Query::Or(qs) => qs.iter().try_fold(false, |any, q| q.eval(row, pattern).map(|m| any | m))?,
+            Query::Not(q) => !q.eval(row, pattern)?,
+            node => pattern(node)?.is_some_and(|mut m| row.0.keys().any(|t| m.matches(t.as_bytes()))),
         })
     }
 
@@ -275,17 +275,68 @@ pub struct Matcher {
 }
 
 impl Matcher {
-    /// Whether a row whose text is `text`, analyzed by `analyzer`, matches.
+    /// Whether a row whose text is `text`, analyzed by `analyzer`, matches: `matches_value` of one
+    /// string, positions collapsed.
     pub fn matches(&self, analyzer: &Analyzer, text: &str) -> bool {
-        self.matches_terms(&analyzer.terms(text))
+        self.matches_value(analyzer, PositionGaps::Collapse, TextValue::One(text))
     }
 
-    /// Whether a row with these terms matches.
-    pub(crate) fn matches_terms(&self, terms: &[String]) -> bool {
-        let set: HashSet<&str> = terms.iter().map(String::as_str).collect();
+    /// Whether a row whose field holds `value` matches, its terms placed as the index places them
+    /// (`analyzer` being the field's index analyzer, `gaps` its position gaps): a phrase can span
+    /// array elements under `Collapse`, as in the index, and can't under `Preserve`.
+    pub fn matches_value(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue) -> bool {
+        let mut terms = Vec::new();
+        crate::analyzer::field_tokens(analyzer, gaps, value, |t, p| terms.push((t.to_string(), p)));
+        self.matches_row(&Row::of(terms.iter().map(|(t, p)| (t.as_str(), *p))))
+    }
+
+    fn matches_row(&self, row: &Row) -> bool {
         let mut built = self.patterns.iter();
         // a pattern's state (fuzzy rows) is per row, so each row gets fresh copies; nothing compiles
-        self.q.eval(&set, terms, &mut |_| Ok(built.next().cloned())).unwrap_or(false)
+        self.q.eval(row, &mut |_| Ok(built.next().cloned())).unwrap_or(false)
+    }
+}
+
+/// One row's terms, each with its positions, ascending; and, when no two terms share a position,
+/// the terms in position order with `""` standing for each run of empty positions (no term is
+/// empty), so a phrase is found in linear time.
+struct Row<'a>(HashMap<&'a str, Vec<u32>>, Option<Vec<&'a str>>);
+
+impl<'a> Row<'a> {
+    /// `terms` in ascending order of position (as `field_tokens` gives them).
+    fn of(terms: impl Iterator<Item = (&'a str, u32)>) -> Row<'a> {
+        let (mut m, mut seq, mut last): (HashMap<&str, Vec<u32>>, Option<Vec<&str>>, Option<u32>) = (HashMap::new(), Some(Vec::new()), None);
+        for (t, p) in terms {
+            m.entry(t).or_default().push(p);
+            match (&mut seq, last) {
+                (Some(_), Some(l)) if p <= l => seq = None, // a shared position: no single sequence
+                (Some(s), Some(l)) if p > l + 1 => s.extend(["", t]),
+                (Some(s), _) => s.push(t),
+                (None, _) => {}
+            }
+            last = Some(p);
+        }
+        Row(m, seq)
+    }
+
+    /// Whether the phrase's words stand at consecutive positions somewhere; an empty phrase
+    /// matches nothing.
+    fn phrase(&self, ts: &[String]) -> bool {
+        if ts.is_empty() || ts.iter().any(String::is_empty) {
+            return false;
+        }
+        if let Some(seq) = &self.1 {
+            return places(seq, ts).next().is_some();
+        }
+        // ponytail: terms sharing positions (overlapping alternatives) intersect position lists,
+        // the phrase's length times the row's in the worst case
+        let Some(first) = self.0.get(ts[0].as_str()) else { return false };
+        let mut starts = first.clone();
+        for (k, t) in ts.iter().enumerate().skip(1) {
+            let Some(ps) = self.0.get(t.as_str()) else { return false };
+            starts.retain(|&p| ps.binary_search(&(p + k as u32)).is_ok());
+        }
+        !starts.is_empty()
     }
 }
 
@@ -458,7 +509,7 @@ impl Edits {
 /// Where `phrase` starts in `row`, in order, overlapping places too; nowhere if it is empty.
 /// This is Knuth-Morris-Pratt: it costs the row's length plus the phrase's, even when both repeat
 /// one word, where comparing the phrase at every place would cost their product.
-pub(crate) fn places<'a>(row: &'a [String], phrase: &'a [String]) -> impl Iterator<Item = usize> + 'a {
+pub(crate) fn places<'a, S: AsRef<str>>(row: &'a [S], phrase: &'a [String]) -> impl Iterator<Item = usize> + 'a {
     // border[i]: the length of the longest proper prefix of phrase[..=i] that also ends it
     let mut border = vec![0; phrase.len()];
     let mut k = 0;
@@ -472,10 +523,11 @@ pub(crate) fn places<'a>(row: &'a [String], phrase: &'a [String]) -> impl Iterat
     // k: the longest start of the phrase that the words read so far end with
     let mut k = 0;
     row.iter().enumerate().filter_map(move |(i, word)| {
-        while k > 0 && (k == phrase.len() || phrase[k] != *word) {
+        let word = word.as_ref();
+        while k > 0 && (k == phrase.len() || phrase[k] != word) {
             k = border[k - 1];
         }
-        k += (phrase.get(k) == Some(word)) as usize;
+        k += (phrase.get(k).is_some_and(|p| p == word)) as usize;
         (k > 0 && k == phrase.len()).then(|| i + 1 - k)
     })
 }
@@ -1202,5 +1254,30 @@ mod tests {
         }
         assert!(Query::Regex("(".into()).matcher().is_err());
         assert!(Query::Not(Box::new(t("a"))).matcher().is_err()); // fails check
+    }
+}
+
+#[cfg(test)]
+mod matches_value {
+    use super::*;
+    use crate::{PositionGaps, TextValue};
+
+    #[test]
+    fn positions() {
+        let a: Analyzer = "standard stop=english".parse().unwrap();
+        let m = Query::Phrase(vec!["cat".into(), "hat".into()]).matcher().unwrap();
+        let text = TextValue::One("the cat of the hat");
+        assert!(m.matches_value(&a, PositionGaps::Collapse, text));
+        assert!(!m.matches_value(&a, PositionGaps::Preserve, text));
+        assert!(m.matches(&a, "the cat of the hat"), "matches is Collapse over one string");
+        let w = Analyzer::whitespace();
+        let arr = TextValue::Many(&["a cat", "hat b"]);
+        assert!(m.matches_value(&w, PositionGaps::Collapse, arr));
+        assert!(!m.matches_value(&w, PositionGaps::Preserve, arr));
+        let t = Query::And(vec![Query::Term("a".into()), Query::Term("b".into())]).matcher().unwrap();
+        assert!(t.matches_value(&w, PositionGaps::Preserve, arr), "terms match across elements in either mode");
+        // a phrase with a repeated word, and a one-word phrase
+        let rep = Query::Phrase(vec!["x".into(), "x".into()]).matcher().unwrap();
+        assert!(rep.matches(&w, "y x x") && !rep.matches(&w, "x y x"));
     }
 }

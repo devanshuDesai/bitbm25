@@ -13,6 +13,8 @@ use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::{PositionGaps, TextValue};
+
 /// Languages for `stem=` and `stop=`: the Snowball stemmers, with their NLTK stopword list codes.
 const LANGUAGES: [(&str, Algorithm, &str); 18] = [
     ("arabic", Algorithm::Arabic, "ar"),
@@ -107,6 +109,15 @@ impl Analyzer {
     /// terms: the first with the word's bytes, the others with an empty range at its end. So the
     /// ranges ascend without overlapping; `snippet` counts on that.
     pub(crate) fn for_each_term_at(&self, text: &str, mut f: impl FnMut(&str, Range<usize>)) {
+        self.for_each_token(text, |term, span, _| f(term, span))
+    }
+
+    /// `for_each_term_at` with each term's position increment: 1 normally, 1 + the number of
+    /// tokens dropped (stopwords) since the term before, 0 for a term at the previous one's
+    /// position. Where terms go is `field_tokens`'s business.
+    pub(crate) fn for_each_token(&self, text: &str, mut f: impl FnMut(&str, Range<usize>, u32)) {
+        let inc = std::cell::Cell::new(1);
+        let mut f = |term: &str, span: Range<usize>| f(term, span, inc.replace(1));
         if !self.standard {
             let mut at = 0;
             for word in text.split(char::is_whitespace) {
@@ -131,6 +142,7 @@ impl Analyzer {
             }
             let lower = self.lower(seg);
             if self.stops.contains(lower.as_str()) {
+                inc.set(inc.get() + 1);
                 continue;
             }
             let stemmed = match &stemmer {
@@ -140,6 +152,17 @@ impl Analyzer {
             let term = if self.accent_fold { fold(&stemmed) } else { stemmed };
             self.emit(&term, at..at + seg.len(), &mut f);
         }
+    }
+
+    /// This analyzer without stemming, stopwords or `maxtoken` (same tokenizer and folding): how
+    /// query literals that TIN never stems (wildcards, fuzzy, ranges) are tokenized.
+    pub(crate) fn literal(&self) -> Analyzer {
+        Analyzer { max_token: None, stem: None, stop: None, stops: Arc::default(), ..self.clone() }
+    }
+
+    /// The longest term in bytes, if `maxtoken` cuts longer ones.
+    pub(crate) fn max_token(&self) -> Option<usize> {
+        self.max_token
     }
 
     /// `term` as `maxtoken` cuts it: its pieces, the first with `span`, the rest empty at its end.
@@ -158,6 +181,34 @@ impl Analyzer {
             rest = &rest[cut..];
             span = span.end..span.end;
         }
+    }
+}
+
+/// Calls `f` with each term of a field's `value` and its position, as an index stores it:
+/// `Collapse` places each term one after the last kept one (array elements follow on), the first
+/// at 0; `Preserve` counts dropped tokens too (`for_each_token`'s increments) and puts 100
+/// positions between array elements. The builder, the oracle and row rechecks all place terms
+/// through this, so they can't disagree.
+pub(crate) fn field_tokens(a: &Analyzer, gaps: PositionGaps, value: TextValue, f: impl FnMut(&str, u32)) {
+    match value {
+        TextValue::One(t) => place(a, gaps, &[t], f),
+        TextValue::Many(ts) => place(a, gaps, ts, f),
+    }
+}
+
+fn place(a: &Analyzer, gaps: PositionGaps, elements: &[&str], mut f: impl FnMut(&str, u32)) {
+    let mut last = -1i64; // the last term's position
+    for (k, text) in elements.iter().enumerate() {
+        let mut first = true;
+        a.for_each_token(text, |term, _, inc| {
+            last += match gaps {
+                PositionGaps::Collapse => inc.min(1) as i64,
+                PositionGaps::Preserve if first && k > 0 => inc as i64 + 99,
+                PositionGaps::Preserve => inc as i64,
+            };
+            first = false;
+            f(term, last as u32);
+        });
     }
 }
 
@@ -420,5 +471,69 @@ mod tests {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod positions {
+    use super::*;
+    use crate::{PositionGaps, TextValue};
+
+    fn tokens(a: &Analyzer, text: &str) -> Vec<(String, u32)> {
+        let mut out = Vec::new();
+        a.for_each_token(text, |t, _, inc| out.push((t.to_string(), inc)));
+        out
+    }
+
+    fn placed(a: &Analyzer, gaps: PositionGaps, v: TextValue) -> Vec<(String, u32)> {
+        let mut out = Vec::new();
+        field_tokens(a, gaps, v, |t, p| out.push((t.to_string(), p)));
+        out
+    }
+
+    fn own(v: &[(&str, u32)]) -> Vec<(String, u32)> {
+        v.iter().map(|&(t, p)| (t.to_string(), p)).collect()
+    }
+
+    #[test]
+    fn literal() {
+        let a: Analyzer = "standard stem=english stop=english".parse().unwrap();
+        assert_eq!(a.terms("the running"), ["run"]);
+        let l = a.literal();
+        assert_eq!(l.terms("The Running Café"), ["the", "running", "cafe"]);
+        let long = "x".repeat(300);
+        assert_eq!(l.terms(&long), [long.clone()]);
+        assert_eq!(Analyzer::default().terms(&long).len(), 2, "the field's own analyzer still splits");
+        assert_eq!(Analyzer::default().max_token(), Some(256));
+        assert_eq!(Analyzer::whitespace().max_token(), None);
+    }
+
+    #[test]
+    fn increments() {
+        let a: Analyzer = "standard stop=english".parse().unwrap();
+        assert_eq!(tokens(&a, "the cat of the hat"), own(&[("cat", 2), ("hat", 3)]));
+        assert_eq!(tokens(&a, "cat hat"), own(&[("cat", 1), ("hat", 1)]));
+        // a word maxtoken splits is several tokens, one position each
+        let m: Analyzer = "whitespace maxtoken=4".parse().unwrap();
+        assert_eq!(tokens(&m, "abcdefgh ij"), own(&[("abcd", 1), ("efgh", 1), ("ij", 1)]));
+        // the terms are today's, increments aside
+        let terms: Vec<String> = tokens(&a, "the cat of the hat").into_iter().map(|t| t.0).collect();
+        assert_eq!(terms, a.terms("the cat of the hat"));
+    }
+
+    #[test]
+    fn field_tokens_places() {
+        let a: Analyzer = "standard stop=english".parse().unwrap();
+        let one = TextValue::One("the cat of hat");
+        assert_eq!(placed(&a, PositionGaps::Collapse, one), own(&[("cat", 0), ("hat", 1)]));
+        assert_eq!(placed(&a, PositionGaps::Preserve, one), own(&[("cat", 1), ("hat", 3)]));
+        let many = TextValue::Many(&["a b", "c"]);
+        let w = Analyzer::whitespace();
+        assert_eq!(placed(&w, PositionGaps::Collapse, many), own(&[("a", 0), ("b", 1), ("c", 2)]));
+        assert_eq!(placed(&w, PositionGaps::Preserve, many), own(&[("a", 0), ("b", 1), ("c", 101)]));
+        // Collapse over one string is today's stream: positions 0..len
+        let t = "x y z y";
+        let got: Vec<u32> = placed(&w, PositionGaps::Collapse, TextValue::One(t)).into_iter().map(|p| p.1).collect();
+        assert_eq!(got, [0, 1, 2, 3]);
     }
 }
