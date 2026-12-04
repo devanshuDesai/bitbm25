@@ -852,6 +852,9 @@ pub(crate) struct Ext {
     bools: (bool, bool),                                                 // any TRUE, any FALSE
     buckets: std::collections::HashMap<Vec<u8>, (u64, Value<'static>, u64)>, // Facet: lowest id, its value, rows
     vals: Vec<Value<'static>>,                                           // Percentile: the inputs
+    code_counts: std::collections::HashMap<(u32, u64), u64>,             // Facet over dictionary codes: (part, code) → rows
+    code_seen: std::collections::HashSet<(u32, u64)>,                    // count(DISTINCT) over dictionary codes
+    row_codes: Vec<u64>,                                                 // a row's distinct codes (reused)
     items: Vec<(crate::SortTuple, Value<'static>)>,                      // Collect: order tuple, value
 }
 
@@ -932,6 +935,78 @@ impl Acc {
                 Some(b)
             }
             _ => None,
+        }
+    }
+
+    /// `Facet(c)` or `CountDistinct(c)` over a dictionary-coded column: the row's codes in part
+    /// `part`, counted by code (settled into values by `settle`). None when `codes` says the column
+    /// isn't dictionary-coded there (the value path then).
+    pub(crate) fn take_codes(&mut self, a: &Agg, part: u32, codes: &mut dyn FnMut(&mut dyn FnMut(Option<u64>)) -> Option<bool>) -> Option<isize> {
+        let (e, mut kept) = self.ext();
+        let mut row = std::mem::take(&mut e.row_codes);
+        row.clear();
+        let present = codes(&mut |k| {
+            if let Some(k) = k {
+                row.push(k);
+            }
+        });
+        let Some(present) = present else {
+            self.ext.as_mut().expect("made above").row_codes = row;
+            return None;
+        };
+        let e = self.ext.as_mut().expect("made above");
+        match a {
+            Agg::Facet(_) => {
+                if present {
+                    self.count += 1;
+                    row.sort_unstable();
+                    row.dedup(); // an array row counts once per distinct element
+                    for &k in &row {
+                        let n = e.code_counts.entry((part, k)).or_insert_with(|| {
+                            kept += 48;
+                            0
+                        });
+                        *n += 1;
+                    }
+                } else {
+                    let c = canon(&Value::Null);
+                    let b = e.buckets.entry(c).or_insert_with(|| {
+                        kept += 64;
+                        (u64::MAX, Value::Null, 0)
+                    });
+                    b.2 += 1;
+                }
+            }
+            _ => {
+                // count(DISTINCT): a scalar column's code, NULLs skipped
+                for &k in &row {
+                    if e.code_seen.insert((part, k)) {
+                        kept += 48;
+                    }
+                }
+            }
+        }
+        e.row_codes = row;
+        Some(kept)
+    }
+
+    /// Codes counted by `take_codes` as values: each (part, code) decoded once and merged by its
+    /// canonical bytes into the value path's state.
+    fn settle(&mut self, a: &Agg, col: u16, decode: &dyn Fn(u32, u16, u64) -> Value<'static>) {
+        let Some(e) = self.ext.as_mut() else { return };
+        for ((part, k), n) in std::mem::take(&mut e.code_counts) {
+            let v = decode(part, col, k);
+            let b = e.buckets.entry(canon(&v)).or_insert_with(|| (u64::MAX, v, 0));
+            b.2 += n;
+        }
+        let mut new = 0;
+        for (part, k) in std::mem::take(&mut e.code_seen) {
+            if e.seen.insert(canon(&decode(part, col, k))) {
+                new += 1;
+            }
+        }
+        if matches!(a, Agg::CountDistinct(_)) {
+            self.count += new;
         }
     }
 
@@ -1252,7 +1327,7 @@ pub(crate) fn canon(v: &Value) -> Vec<u8> {
     b
 }
 
-fn canon_into(v: &Value, b: &mut Vec<u8>) {
+pub(crate) fn canon_into(v: &Value, b: &mut Vec<u8>) {
     match v {
         Value::Float(f) if f.is_nan() => Value::Float(f64::NAN).encode(b),
         Value::Float(f) if *f == 0.0 => Value::Float(0.0).encode(b),
@@ -1423,6 +1498,13 @@ struct Entry {
     accs: Vec<Acc>,
 }
 
+/// A row's group key as `Groups::add` takes it: its values, or (every key of a kind whose equal
+/// values are one value) its canonical bytes and how to make the values for a new group.
+pub(crate) enum KeyIn<'k> {
+    Values(&'k mut Vec<Value<'static>>),
+    Bytes(&'k [u8], &'k dyn Fn() -> Vec<Value<'static>>),
+}
+
 /// Groups and their accumulators while `Search::aggregate_by` runs, every byte they keep charged
 /// against a budget.
 pub(crate) struct Groups {
@@ -1462,7 +1544,7 @@ impl Groups {
     /// Adds row `id`, whose group key is `key` and whose column values `value` reads; fails
     /// (`agg-memory-exceeded`) once the states pass the budget.
     /// `key` is taken (left empty, its buffer kept for the next row).
-    pub(crate) fn add(&mut self, id: u64, key: &mut Vec<Value<'static>>, value: &dyn Fn(u16) -> Value<'static>, pass: &dyn Fn(usize) -> bool, score: &dyn Fn(u64) -> f32) -> io::Result<()> {
+    pub(crate) fn add(&mut self, id: u64, part: u32, key: KeyIn, value: &dyn Fn(u16) -> Value<'static>, pass: &dyn Fn(usize) -> bool, score: &dyn Fn(u64) -> f32, codes: &dyn Fn(u16, &mut dyn FnMut(Option<u64>)) -> Option<bool>) -> io::Result<()> {
         let n = self.aggs.len();
         let mut grew: isize = 0;
         let g = if !self.keyed {
@@ -1472,32 +1554,57 @@ impl Groups {
             }
             self.single.get_or_insert_with(|| Entry { id, key: Vec::new(), rows: 0, accs: vec![Acc::default(); n] })
         } else {
-            // the key's canonical bytes into a reused buffer (one key: no tuple framing); a new
-            // group's copied out
-            self.scratch.clear();
-            match &key[..] {
-                [one] => canon_into(one, &mut self.scratch),
-                _ => tuple_into(key, &mut self.scratch),
+            // the key's canonical bytes into a reused buffer (one key: no tuple framing), or as
+            // given; a new group's copied out
+            let (bytes, values): (&[u8], Option<&dyn Fn() -> Vec<Value<'static>>>) = match &key {
+                KeyIn::Values(key) => {
+                    self.scratch.clear();
+                    match &key[..] {
+                        [one] => canon_into(one, &mut self.scratch),
+                        _ => tuple_into(key, &mut self.scratch),
+                    }
+                    (&self.scratch, None)
+                }
+                KeyIn::Bytes(b, make) => (b, Some(*make)),
+            };
+            if !self.map.contains_key(bytes) {
+                let made = match (&key, values) {
+                    (KeyIn::Values(key), _) => (*key).clone(),
+                    (_, Some(make)) => make(),
+                    _ => unreachable!("one of the two"),
+                };
+                // charged before it is kept
+                let need = self.group_bytes + 2 * bytes.len() + made.iter().map(|v| std::mem::size_of::<Value>() + heap(v)).sum::<usize>();
+                let bytes = bytes.to_vec();
+                self.reserve(need)?;
+                self.map.insert(bytes.clone(), Entry { id, key: made, rows: 0, accs: vec![Acc::default(); n] });
+                self.map.get_mut(&bytes[..]).expect("just put")
+            } else {
+                let bytes = match &key {
+                    KeyIn::Values(_) => &self.scratch[..],
+                    KeyIn::Bytes(b, _) => b,
+                };
+                self.map.get_mut(bytes).expect("just found")
             }
-            if !self.map.contains_key(&self.scratch[..]) {
-                // charged before it is made
-                self.reserve(self.group_bytes + 2 * self.scratch.len() + key.iter().map(|v| std::mem::size_of::<Value>() + heap(v)).sum::<usize>())?;
-                self.map.insert(self.scratch.clone(), Entry { id, key: key.clone(), rows: 0, accs: vec![Acc::default(); n] });
-            }
-            self.map.get_mut(&self.scratch[..]).expect("just found or put")
         };
         if id < g.id {
             g.id = id;
-            g.key.clone_from(key);
+            // the lowest id's key (a key given as bytes is of kinds whose equal values are one)
+            if let KeyIn::Values(key) = &key {
+                g.key.clone_from(key);
+            }
         }
-        key.clear();
+        if let KeyIn::Values(key) = key {
+            key.clear();
+        }
         g.rows += 1;
         for (i, ((a, acc), &scale)) in self.aggs.iter().zip(&mut g.accs).zip(&self.scales).enumerate() {
             match a {
                 // 0a's aggregates, straight (the common case)
                 Agg::Count(None) => acc.count += 1,
                 Agg::Count(Some(c)) | Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => grew += acc.add(id, &value(*c), scale),
-
+                // a dictionary-coded column: counted by code
+                Agg::Facet(c) | Agg::CountDistinct(c) if acc.take_codes(a, part, &mut |f| codes(*c, f)).map(|k| grew += k).is_some() => {}
                 a if pass(i) => {
                     let sort = |k: &crate::SortKey| match *k {
                         crate::SortKey::Score => crate::SortValue::Score(score(id)),
@@ -1523,7 +1630,15 @@ impl Groups {
     }
 
     /// The output: without a key one group even over no rows; groups sorted by `cmp_tuple`.
-    pub(crate) fn finish(mut self) -> io::Result<AggOutput> {
+    pub(crate) fn finish(mut self, decode: &dyn Fn(u32, u16, u64) -> Value<'static>) -> io::Result<AggOutput> {
+        let aggs = self.aggs.clone();
+        for e in self.single.iter_mut().chain(self.map.values_mut()) {
+            for (a, acc) in aggs.iter().zip(&mut e.accs) {
+                if let Agg::Facet(c) | Agg::CountDistinct(c) = a {
+                    acc.settle(a, *c, decode);
+                }
+            }
+        }
         if !self.keyed {
             let one = self.single.take().unwrap_or_else(|| Entry { id: 0, key: vec![], rows: 0, accs: vec![Acc::default(); self.aggs.len()] });
             self.map.insert(Vec::new(), one);

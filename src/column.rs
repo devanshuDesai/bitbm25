@@ -1046,6 +1046,54 @@ impl ColumnData {
         self.rows
     }
 
+    /// A `DICT` column's row `row` as codes: each element's (one for a scalar; None: a NULL
+    /// element) to `f`, and whether the row is non-NULL; None if the column isn't `DICT`.
+    pub(crate) fn dict_codes(&self, row: usize, f: &mut dyn FnMut(Option<u64>)) -> Option<bool> {
+        let c = self.code.as_ref().filter(|c| c.dict.is_some())?;
+        if !self.spec.multi {
+            return Some(match self.code_at(c, row) {
+                Some(k) => {
+                    f(Some(k));
+                    true
+                }
+                None => false,
+            });
+        }
+        Some(match self.elements(c, row) {
+            Some(r) => {
+                r.for_each(|i| f(self.code_at(c, i)));
+                true
+            }
+            None => false,
+        })
+    }
+
+    /// Whether this is a `DICT` column.
+    pub(crate) fn is_dict(&self) -> bool {
+        self.code.as_ref().is_some_and(|c| c.dict.is_some())
+    }
+
+    /// A `DICT` column's keyword of code `k` (NULL past its dictionary).
+    pub(crate) fn dict_value(&self, k: u64) -> Value<'static> {
+        match self.code.as_ref().and_then(|c| c.dict) {
+            Some(d) => self.entry(&d, k as usize).map_or(Value::Null, |e| Value::Keyword(Cow::Owned(e.into_owned()))),
+            None => Value::Null,
+        }
+    }
+
+    /// A `DICT` column's canonical key bytes for code `k` (a keyword's encoding).
+    pub(crate) fn dict_canon(&self, k: u64, out: &mut Vec<u8>) -> bool {
+        match self.code.as_ref().and_then(|c| c.dict).and_then(|d| self.entry(&d, k as usize)) {
+            Some(e) => {
+                out.push(11);
+                out.extend((e.len() as u32).to_le_bytes());
+                out.extend_from_slice(&e);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Whether the column is encoded (not `PLAIN`).
     #[inline]
     pub(crate) fn coded(&self) -> bool {
@@ -1542,6 +1590,16 @@ impl ColumnData {
     #[inline]
     fn bounds(&self, c: &Value) -> Option<(u128, u128)> {
         let coded = self.code.as_ref()?;
+        // codes are the column's: a constant of another kind (or numeric scale) has none here
+        let same = match (&self.spec.kind, c) {
+            (ColumnKind::Int, Value::Int(_)) | (ColumnKind::Float, Value::Float(_)) | (ColumnKind::Date, Value::Date(_)) | (ColumnKind::Keyword, Value::Keyword(_)) => true,
+            (ColumnKind::Timestamp | ColumnKind::TimestampTz, Value::Time(_)) => true,
+            (ColumnKind::Numeric { scale }, Value::Numeric(Decimal::Finite { scale: s, .. })) => s == scale,
+            _ => false,
+        };
+        if !same {
+            return None;
+        }
         Some(match (c, &coded.dict) {
             (Value::Keyword(k), Some(d)) => match self.find(d, k) {
                 Ok(i) => (i as u128, i as u128 + 1),
@@ -1564,9 +1622,10 @@ impl ColumnData {
     pub(crate) fn cmp_few(&self, b: u32, op: crate::CmpOp, value: &Value, want: u64) -> Option<(u64, u64)> {
         use crate::CmpOp;
         let c = self.code.as_ref().filter(|c| c.scalar_packed)?;
-        let k = match *value {
-            Value::Float(x) if x == 0.0 => return None, // both zeros: `code_filter`
-            ref v => code_of(v)?,
+        // the constant's code through `bounds` (which checks its kind): one code, or decline
+        let k = match self.bounds(value)? {
+            (lo, hi) if hi == lo + 1 => u64::try_from(lo).ok()?,
+            _ => return None, // both float zeros
         };
         let h = self.head(&c.elems, &self.vals, 0, b as usize)?;
         let w = h.width as usize;
@@ -2502,6 +2561,31 @@ mod tests {
         let t = std::time::Instant::now();
         let _ = super::merge_column(&spec, false, &[Some(&bad)], &[(0, 0, 0), (0, 0, 1)], None, "t");
         assert!(t.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    /// Security review: a constant of another kind (or numeric scale) than the column's never
+    /// takes the code paths (whose code spaces are the column's): they decline, and the row path
+    /// answers as for PLAIN.
+    #[test]
+    fn code_paths_refuse_other_kinds() {
+        use crate::{CmpOp, Filter};
+        let ints: Vec<Value<'static>> = (0..200).map(|i| Value::Int(i * 3)).collect();
+        let col = super::ColumnData::build(ColumnSpec::new(K::Int, false), false, &ints);
+        assert_eq!(col.tags()[1], super::PACKED);
+        let dec = |d: i128, sc: i16| Value::Numeric(crate::Decimal::Finite { digits: d, scale: sc });
+        let nums: Vec<Value<'static>> = (0..200).map(|i| dec(i * 7, 2)).collect();
+        let num = super::ColumnData::build(ColumnSpec::new(K::Numeric { scale: 2 }, false), false, &nums);
+        assert_eq!(num.tags()[1], super::PACKED);
+        for (c, v) in [(&col, Value::Float(100.0)), (&col, Value::Time(100)), (&col, dec(100, 0)), (&num, dec(100, 0)), (&num, dec(1000, 3)), (&num, Value::Int(5))] {
+            for op in [CmpOp::Eq, CmpOp::Lt, CmpOp::Ge] {
+                assert_eq!(c.cmp_few(0, op, &v, 0xff), None, "{v:?}");
+                let f = Filter::Cmp { col: 0, op, value: v.clone() };
+                assert_eq!(c.code_filter(0, &f, !0), None, "{v:?}");
+            }
+        }
+        // the same kind and scale do take them
+        assert!(col.cmp_few(0, CmpOp::Lt, &Value::Int(30), 0xff).is_some());
+        assert!(num.cmp_few(0, CmpOp::Lt, &dec(30, 2), 0xff).is_some());
     }
 
     #[test]
