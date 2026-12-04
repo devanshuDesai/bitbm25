@@ -1,6 +1,6 @@
 # Piece 3: Query shape (boosts, AT LEAST, several indexes, arrays, joins)
 
-Date: 2026-12-04. Revision 4 (after Grok rounds 1 and 3 and a Claude stand-in round 2; changes at the end). Builds on `2026-12-03-parity-foundation-design.md` (revision 4; "the
+Date: 2026-12-04. Revision 5 (after Grok rounds 1 and 3 and Claude stand-in rounds 2 and 4; changes at the end). Builds on `2026-12-03-parity-foundation-design.md` (revision 4; "the
 foundation" below) and the wave-2 specs `2026-12-03-query-language-design.md` (revision 8, "QL"),
 `2026-12-03-analysis-design.md` and `2026-12-03-covering-design.md`, whose names it uses. Where the
 built branches differ from their specs, the code wins for names: `found-engine-0a` (0a, head
@@ -101,7 +101,9 @@ the primary as `apple~2^3`.
 [lead-book] boost.md: "TIN collects scoring terms from the whole query and adds their weights when
 a term occurs in multiple branches", and Lead's `collect_score_terms` pushes one entry per scoring
 occurrence with the product of the boosts above it, which `compile_scoring_terms` sums per term.
-This piece makes that the engine's rule for every leaf:
+This piece makes that the engine's rule for every leaf **once foundation revision 5 carries it**
+(see "Foundation amendment requested"; until then 0a's first-occurrence rule stays, and every use of
+"the additive rule" below, in the tests and the SQL oracle, reads as the first-occurrence rule):
 
 > A leaf's weight for a distinct positive term `t` is the sum, over the positive scoring
 > occurrences of `t` in the leaf's query (QL's scoring list: plain terms and phrase words wherever
@@ -253,9 +255,14 @@ replaces a NULL-query leaf; the engine then returns the NULL-field rows too. A c
 known at planning: empty folds to `FALSE`, non-empty plans normally.
 A `^=c` inside an element is `tinql-constant-not-whole-query` (the leaf has one weighting).
 
-`ALL (..)` is not a TIN form. It stays a residual atom evaluated by Postgres: its `==>` calls run
-through the analysis-bound operator below ("Query text from another relation"), element by element,
-as SQL evaluates `ALL`. The array is evaluated once per execution like any query text (a
+`ALL (..)` is not a TIN form, and an `ANY` whose array references a relation column (another
+relation's, a join clause, or this row's) can't be a scan-level leaf. Postgres's
+`SupportRequestSimplify` never sees a `ScalarArrayOpExpr` (`eval_const_expressions` handles it
+without calling the support function), so neither can become `match_bound` below; the tree builder
+refuses both at planning with `query-array-form-unsupported`, whose page gives the forms that work:
+`EXISTS (SELECT 1 FROM unnest(arr) AS q(t) WHERE col ==> q.t)` for `ANY` (exactly `= ANY`'s TRUE
+rows) and the `NOT EXISTS (.. WHERE NOT (col ==> q.t))` form for `ALL`, with its NULL-element
+difference stated. A scan-level `ANY` array is evaluated once per execution like any query text (a
 Const, a Param, or a stable expression); its element count is limited only by `query-too-many-terms`
 and `query-too-many-patterns` after expansion.
 
@@ -328,7 +335,10 @@ residual unless another bitbm25 index covers it: then that index joins the sourc
 **filter source** (no leaves; its search is the filter subtree, unscored), which is the
 foundation's "covering without rebuilding the text index" ("Feature cost and switches": a second
 bitbm25 index over only the covered columns, combined with the text index by id).
-`leaves-on-several-indexes` is retired.
+The same filter source is also offered **beside** the single-index plan when one index covers every
+leaf but another bitbm25 index covers a top-level filter the leaf index doesn't (the foundation's
+own example: a text-only index plus a filter-only index over `price`), so that case doesn't depend
+on a bitmap scan bitbm25 doesn't offer. `leaves-on-several-indexes` is retired.
 
 **Bitmap sources.** A residual atom (0b's `Residual`) that is a top-level conjunct, or a positive
 atom under an `OR` (union form, below), becomes a *bitmap source* when it has one of these shapes
@@ -360,7 +370,11 @@ offers one of two forms (beside 0b's plan when one bitbm25 index covers every le
 form (0b's `PlanPred`):
 
 **Intersect** (the tree is an `AND` with at least one top-level conjunct homogeneous in a source).
-The planner picks a non-empty **driving set** `D` of sources that own top-level conjuncts. Each
+The planner picks a non-empty **driving set** `D` of sources that own top-level conjuncts; a
+bitbm25 source whose index does not hold every row (text-only) may join `D` only if none of its
+top-level conjuncts is a `Not` over an array leaf whose array is not a non-empty constant (the
+conservative array rule above), since an empty array would make that conjunct TRUE on rows the
+index doesn't hold. Each
 bitbm25 source `i ∈ D` searches `Pred_i = And(T_i ∪ {Or(R_i ∪ {True})})`, where `T_i` is its
 top-level conjuncts and `R_i` its other leaves (each kept as a reporter, 0b's `Or(x, True)` pattern,
 so `Cursor::leaves` reports it); the `Or` is omitted when `R_i` is empty. A bitmap source in `D`
@@ -413,10 +427,11 @@ default searches keep 0a's hit lists unchanged: every 0a path computes each cont
 and adds it to an `f64` accumulator per row (`scan.rs`'s fast-path `score`, `rank_tree`'s `acc`);
 with leaf scores on, it keeps one accumulator per leaf. The host walks the logical tree as 0a's
 oracle scores (`Eval::score`): a TRUE leaf adds its `f64` score; `And`, `Or`, `Not` recurse; a
-`DisMax` with tie-breaker `t` adds `(1 − t)·max + t·Σ` over its children holding a TRUE leaf (each
-child's walk value; `t = 0` is the best child, 0a's `Eval::score`), the formula the single-source
-rewrite above computes; then it rounds once. A single-source dis-max scored by the engine's rewrite
-and by this walk agree within 0a's contract (the rewrite folds the weights per term). This differs from one
+`DisMax` adds only its best child holding a TRUE leaf (exactly 0a's `Eval::score`); then it rounds
+once. The walk runs over the **rewritten** `PlanPred` (the tie-breaker's weighted copies are its
+leaves, with their weights already in their `leaf_scores`), so it yields `(1 − t)·max + t·Σ` without
+applying `t` again; the engine scores the same rewritten tree for a single source, and the two agree
+within 0a's contract (the engine folds the weights per term). This differs from one
 multi-field index's per-term accumulation only in how `f64` additions associate, which changes the
 `f32` result only when the sum lies within `2^-52` relative of an `f32` rounding boundary; tests
 compare it with the multi-field index within 0a's contract (`check_ranking_mass`) and report rows
@@ -430,10 +445,13 @@ scan reads the sources' cursors best first, round-robin, and outputs rows by Fag
 rules:
 
 NRA and TA are used when the logical tree has no `DisMax` whose children lie in different sources
-and every leaf weight is non-negative (so a row's total is monotone in each source's score and at
+and every leaf weight and constant score is non-negative (so a row's total is monotone in each source's score and at
 most their sum); otherwise the scan collects every candidate and Postgres sorts above it. Before any
 row is output, every streaming source yields its first row (or is exhausted), so each has a *last*
-score (the sum of its `leaf_scores`, as `f64`). A bound adds the sources' `f64`s, then multiplies by
+score (its last row's `f32` score). A cursor orders by `(f32 score, id)`, so a later row can tie the
+last one in `f32` with a larger `f64` sum; a source's contribution to a bound is therefore the
+`f64` value of `next_up(last)`, the top of that `f32` rounding interval. A bound adds those, then
+multiplies by
 `1 + (n + 1)·2^-52` (`n` the plan's leaf count; the walk associates the same non-negative terms
 differently, which moves an `f64` sum by less than that) and is rounded toward `+∞` to `f32`, so a
 bound is never below the rounded score of any row it bounds; a loose bound only delays output. Only upper bounds are used (a seen score is exact, and
@@ -441,18 +459,17 @@ no lower bound is needed, so negative weights cannot make one wrong):
 
 - *Intersect* uses NRA ("no random access"). A row seen in some driving sources is complete once
   seen in every driving source; its exact score is then known. An incomplete row's upper bound is
-  its seen sum plus, per driving source that hasn't yielded it, that source's last score (a cursor
-  is best first, so it yields nothing better later); if such a source is exhausted, the row cannot
+  its seen sum plus, per driving source that hasn't yielded it, that source's contribution above
+  (a cursor is best first, so it yields nothing above that later); if such a source is exhausted, the row cannot
   be accepted (it is in every driving source or rejected) and is dropped. A row never seen is
-  bounded by the sum of the driving sources' last scores, or excluded entirely once any driving
+  bounded by the sum of the driving sources' contributions, or excluded entirely once any driving
   source is exhausted. No probe is needed.
 - *Union* uses TA (with random access). A row may be absent from a source, so when a source first
   yields a row, every other bitbm25 source is probed for it (the probe of intersect: `Matcher`
   values and a batch search with that source's statistics, which scores the row exactly as that
   source's cursor would, since 0a scores a `Pred` alike on every path), so every seen row is
-  complete. A row never seen is bounded by the sum over non-exhausted sources of `max(last, 0)`
-  (a row a source never yields contributes 0 from it; one it yields later contributes at most
-  `last`).
+  complete. A row never seen is bounded by the sum over non-exhausted sources of their contributions
+  (all non-negative here; a row a source never yields contributes 0 from it).
 
 Bitmap sources have no order: in intersect form a bitmap in `D` is read first and filters the
 bitbm25 sources' rows before they count; in union form its rows are probed when read (it is read
@@ -523,9 +540,13 @@ than filtering its results afterwards", [ps-shapes]).
   - **An operator that evaluates anywhere.** A planner support function on `==>`'s functions
     (`SupportRequestSimplify`, attached by `ALTER FUNCTION .. SUPPORT` in this piece's
     `pg/src/scan/shape.rs`, as Lead's `tin_text_support` binds analysis to `==>`) rewrites a `==>`
-    whose right side references another relation, or a Var of its own relation, into
+    whose right side holds a Var of this query level (`varlevelsup = 0`, by `pull_varnos`, as 0b's
+    `leaf()` tests; an outer-level Var is a `LATERAL` reference, which becomes a `PARAM_EXEC` and
+    stays an ordinary leaf) of another relation or of its own, into
     `bitbm25.match_bound(left, right, index oid, field int2)` when an eligible index matches the left
-    side (0b's eligibility rules; with none, `==>` keeps raising `operator-without-index`, the
+    side (decided from the catalog, as piece 4's highlight support function finds its index: the
+    relation's bitbm25 indexes, `retired` skipped, partial indexes only when `root` is set and their
+    predicate is implied by the query's quals) (0b's eligibility rules; with none, `==>` keeps raising `operator-without-index`, the
     foundation's rule). `match_bound` (`STABLE`) evaluates with the field's analyzers through
     `Matcher::matches_value`, exactly as 0b's per-row leaf evaluation does. So a join node, a
     seqscan filter or `ALL (..)` evaluates it with the index's analysis, and Postgres can always plan
@@ -544,9 +565,13 @@ than filtering its results afterwards", [ps-shapes]).
     join with the searched relation on the preserved side, a join order it rejects), the unparameterized
     plan above runs. A `bitbm25.score` on the relation then needs the parameterized scan: if the plan
     chose another, it raises 0b's `score-unbound`, whose page gives the `LATERAL` form.
-  - Selectivity: `==>` gets a `JOIN` estimator, `bitbm25_match_joinsel` returning
-    `DEFAULT_MATCH_SEL` (0.005, 0b's constant), set with `ALTER OPERATOR .. SET (JOIN = ..)` in
+  - Selectivity and cost: `match_bound` has a support function answering
+    `SupportRequestSelectivity` with `DEFAULT_MATCH_SEL` (0.005, 0b's constant) and
+    `SupportRequestCost` with the cost of an analysis per call (`C_PROBE`), so the parameterized scan
+    wins on cost where it applies and `score-unbound` doesn't hinge on a default cost. Both live in
     `shape.rs`, so no edit to piece 4's `pg/src/sql.rs`.
+  - A relation with `lateral_relids` gets every path parameterized by at least them, its local-leaf
+    paths included (Postgres requires it of every path of such a relation).
 - **Query text from the same relation** (`body ==> q_col`): the same `match_bound` form, a residual
   atom evaluated per row (0b's `in_tree = false` treatment); no index narrowing, as the text differs
   per row.
@@ -595,7 +620,7 @@ nil (weights are computed once per leaf at plan time).
   against counting.
 - Multi-source plans: every leaf value Postgres reads equals SQL's evaluation of that `==>` on the
   row (the two proofs above); every accepted row's score is the oracle's walk over its sources'
-  leaf scores (sums, dis-max's best child), rounded once.
+  leaf scores over the rewritten tree (sums, dis-max's best child), rounded once.
 - Arrays follow SQL's `= ANY` three-valued rules; a parameterized scan returns, per outer
   row, what the same statement with that row's value as a constant returns.
 
@@ -609,10 +634,11 @@ New ids, each with its page in `pg/docs/errors/<id>.md` and a row in 0b's `ENGIN
 | `tinql-boost-out-of-range` | 42601 | `^N` with `|N| > 10000` or not finite | TIN's range is 0 to 10000 (negative down to -10000 here); write a smaller factor. DETAIL: the factor as written |
 | `tinql-constant-not-whole-query` | 42601 | `^=c` anywhere but around the whole query | wrap the whole query: `'(..)^=c'`; for a constant part, split it into its own `==>` |
 | `tinql-at-least-too-wide` | 42601 | span-context `AT LEAST` past 64 combinations or the disjoint-form limit | DETAIL: the combination count; move the `AT LEAST` outside the span, or shorten the list |
+| `query-array-form-unsupported` | 0A000 | `==> ALL (..)`, or `==> ANY (..)` whose array references a relation column | rewrite with `unnest`: the page gives the `EXISTS` form for `ANY` and the `ALL` form with its NULL-element caveat |
 | `dismax-tie-breaker-out-of-range` | 22023 | `tie_breaker` not a constant in `[0, 1]` | give a constant between 0 and 1 |
 
-(`tinql-syntax` is QL's name, as its ruling 1 uses it; 0b maps the engine's `tinql-syntax-error` to
-`query-syntax`.) `tinql-unsupported-construct` keeps its page (other refusals may use it later); `leaves-on-several-
+(The engine's id for a TINQL syntax error is QL's `tinql-syntax-error`, which 0b maps to
+`query-syntax`; "`tinql-syntax`" in this spec means that id.) `tinql-unsupported-construct` keeps its page (other refusals may use it later); `leaves-on-several-
 indexes` and `query-unsupported`'s "query text from another table" case are retired (the
 `match_bound` form evaluates every join and same-relation query text), and their pages
 say since which version they are no longer raised.
@@ -670,11 +696,13 @@ measured and reported (it now plans the beside-it multi-source paths).
   union, intersect probes, EvalPlanQual), including an empty parameter array (matcher plan on a
   text-only index; `False` leaf at execution on an index holding every row, NULL-field rows
   returned); a join clause and a `LATERAL` subquery equal to the per-row constant
-  queries, for two- and three-relation joins, `LEFT JOIN .. ON p.body ==> a.topics` (unparameterized,
-  exact rows, `score-unbound` for its score) and `FULL JOIN`, never "could not devise a query plan";
+  queries, for two- and three-relation joins, `posts p LEFT JOIN authors a ON p.body ==> a.topics`
+  (posts preserved: unparameterized, exact rows, `score-unbound` for its score) and `authors a LEFT
+  JOIN posts p ON ..` (posts nullable: the parameterized inner scan) and `FULL JOIN`, never "could not devise a query plan";
   `body ==> q_col` from the same row; bitmap sources with lossy pages (tiny `work_mem`); partial-index
-  sources; a filter-only bitbm25 index as a filter source; dis-max across two indexes (scores the
-  oracle's best child, plan without NRA); implied leaves only in driving sources (a probed source's
+  sources; a filter-only bitbm25 index as a filter source; dis-max across two indexes, with and without
+  a tie-breaker (scores the oracle's walk over the rewritten tree, plan without NRA); a text-only
+  source with `NOT .. ANY($1)` kept out of the driving set; `query-array-form-unsupported`; implied leaves only in driving sources (a probed source's
   leaf stays in the quals and filters rows; EvalPlanQual agrees); the conservative array rule (a
   `NOT .. ANY($1)` on a text-only index plans the matcher; with `$1 = '{}'` it returns NULL-text
   rows).
@@ -722,7 +750,7 @@ their lowering), `src/msm.rs` (new, one `mod` line in `src/lib.rs`), `tests/quer
 in `pg/`: `src/scan/pred.rs`, `src/scan/plan.rs`, `src/scan/exec.rs`, `src/scan/matcher.rs`,
 `src/scan/cost.rs`, `src/tinql.rs`, `src/scan/shape.rs` (new: `bitbm25.alias`,
 `bitbm25.disjunction_max`, `bitbm25.match_bound`, the support function on `==>` and its
-`ALTER FUNCTION .. SUPPORT`, the `JOIN` estimator and its `ALTER OPERATOR`, the two GUCs, registered
+`ALTER FUNCTION .. SUPPORT`, `match_bound`'s selectivity and cost support function, the two GUCs, registered
 from one line in `src/lib.rs`),
 `src/shape_tests.rs` (new), `t/030_lead_compat.pl`, `t/lead_queries.txt`, `t/032_lead_shapes.pl`
 (new), `specs/epq.spec`, the docs pages of its ids, its rows in `src/diag.rs`'s `ENGINE_IDS`; in
@@ -838,3 +866,17 @@ text-only case keeps the matcher plan); parameterized paths unite `rel->lateral_
 a relative margin and round toward `+∞`. Minors: pinning decided on the parsed query, the
 unparameterized fallback described, `create_index_path`, `tinql-at-least-too-wide` as 42601, the
 test list's empty-array wording.
+
+## Revision 5: what changed and why
+
+Claude stand-in round 4 (NOT ALIGNED, 4 blocking): a source's contribution to an NRA/TA bound is
+`next_up` of its last `f32` score (a tied later row can hold a larger `f64`), and NRA also needs
+non-negative constants; a text-only source joins the driving set only without a negated non-constant
+array conjunct; the host's dis-max walk is 0a's `Eval::score` over the rewritten tree, so the
+tie-breaker applies once; `ALL (..)` and relation-dependent `ANY` arrays are refused with
+`query-array-form-unsupported` and an `unnest` rewrite, since `SupportRequestSimplify` never sees a
+`ScalarArrayOpExpr`. Minors: filter sources beside the single-index plan (the foundation's
+covering-without-rebuild case), the additive rule marked conditional throughout, `match_bound` only
+for Vars of the query's own level (so `LATERAL` stays a leaf) with its selectivity and cost from its
+support function (the dead `JOIN` estimator dropped), every path of a `lateral_relids` relation
+parameterized, index eligibility at simplify time, the syntax id, the `LEFT JOIN` tests.
