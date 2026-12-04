@@ -920,3 +920,32 @@ mod review {
         assert!(matches!(diagnostic(&e), Some(Diagnostic::Refused { id: "agg-memory-exceeded", .. })));
     }
 }
+
+/// Security review: count(DISTINCT) and facets under a FILTER count only the rows it holds TRUE,
+/// over DICT and PLAIN columns alike.
+mod filtered_codes {
+    use super::groups::same;
+    use super::*;
+    use bitbm25::{agg_reference_by, force_plain_columns, Agg, AllVisible, CmpOp, Filter, GroupKey};
+
+    #[test]
+    fn filters_gate_code_counts() {
+        let s = schema(&[(K::Keyword, false), (K::Keyword, true), (K::Int, false)]);
+        let kw = |x: String| Value::Keyword(Cow::Owned(x.into_bytes()));
+        let rows: Vec<Row> = (0..3_000u64)
+            .map(|i| Row { id: i, texts: vec![Some(vec!["x".into()])], values: vec![kw(format!("k{}", i % 13)), Value::Multi(Cow::Owned(vec![kw(format!("t{}", i % 7)), kw(format!("t{}", i % 5))])), Value::Int(i as i64 % 10)], excluded: false })
+            .collect();
+        let only = Pred::Filter(Filter::Cmp { col: 2, op: CmpOp::Lt, value: Value::Int(3) });
+        let aggs = [Agg::Filtered(Box::new(Agg::CountDistinct(0)), only.clone()), Agg::Filtered(Box::new(Agg::Facet(1)), only.clone()), Agg::Filtered(Box::new(Agg::Facet(0)), only), Agg::CountDistinct(0)];
+        let want = agg_reference_by(&rows, &s, &Pred::True, &aggs, &[GroupKey::Column(2)]).unwrap();
+        for plain in [false, true] {
+            force_plain_columns(plain);
+            let part = build_rows(&s, &rows);
+            force_plain_columns(false);
+            let got = Search::new(vec![part], Pred::True).unwrap().aggregate_by(&aggs, &[GroupKey::Column(2)], usize::MAX, &mut AllVisible).unwrap();
+            assert!(same(&got, &want), "plain {plain}\n got {got:?}\nwant {want:?}");
+            // groups the FILTER excludes count nothing
+            assert!(got.groups.iter().filter(|g| matches!(g.key[0], Value::Int(k) if k >= 3)).all(|g| g.states[0].distinct == Some(0) && g.states[1].buckets.is_empty()));
+        }
+    }
+}

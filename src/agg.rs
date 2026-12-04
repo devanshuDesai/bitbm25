@@ -1604,7 +1604,8 @@ impl Groups {
                 Agg::Count(None) => acc.count += 1,
                 Agg::Count(Some(c)) | Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => grew += acc.add(id, &value(*c), scale),
                 // a dictionary-coded column: counted by code
-                Agg::Facet(c) | Agg::CountDistinct(c) if acc.take_codes(a, part, &mut |f| codes(*c, f)).map(|k| grew += k).is_some() => {}
+                // (a FILTERed one is `Agg::Filtered`, below; `pass` guards this arm anyway)
+                Agg::Facet(c) | Agg::CountDistinct(c) if pass(i) && acc.take_codes(a, part, &mut |f| codes(*c, f)).map(|k| grew += k).is_some() => {}
                 a if pass(i) => {
                     let sort = |k: &crate::SortKey| match *k {
                         crate::SortKey::Score => crate::SortValue::Score(score(id)),
