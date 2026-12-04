@@ -1,0 +1,265 @@
+//! The analyzer's text form, which hosts store: `<tokenizer> key=value ...`, whitespace-separated.
+//! Parsing takes keys in any order and refuses unknown, duplicate, inapplicable and bad ones;
+//! printing writes the canonical form (fixed key order, a key only when it isn't its default,
+//! except `case`, `accents` and `maxtoken`, which are always written).
+
+use std::fmt;
+use std::io;
+
+use unicode_normalization::UnicodeNormalization;
+
+use super::lang::{self, LANGUAGES};
+use super::{Accents, Filters, Graphemes, Long, Tokenizer};
+use crate::{Analyzer, Diagnostic};
+
+/// Longest a term may be under `maxtoken=`, in bytes, and the shortest limit allowed.
+pub(crate) const MAX_TOKEN_BYTES: std::ops::RangeInclusive<usize> = 4..=2692;
+/// `stoplist=`'s caps: encoded bytes and words.
+const STOPLIST_BYTES: usize = 64 << 10;
+const STOPLIST_WORDS: usize = 10_000;
+/// More keys than any analyzer has (a bound on parsing crafted forms).
+const MAX_KEYS: usize = 40;
+
+/// A refused text form: `analyzer-config-invalid`, naming the option and value when there is one.
+pub(crate) fn invalid(config: &str, key: Option<&str>, value: Option<&str>, why: &str) -> io::Error {
+    let mut values = Vec::new();
+    values.extend(key.map(|k| ("option", k.to_string())));
+    values.extend(value.map(|v| ("value", v.chars().take(200).collect())));
+    let construct = format!("bad analyzer config {:?}: {why}", config.chars().take(300).collect::<String>());
+    io::Error::new(io::ErrorKind::InvalidInput, Diagnostic::Refused { id: "analyzer-config-invalid", construct, span: None, values })
+}
+
+/// The keys of a text form, each taken once; what is left at the end is refused.
+struct Keys<'c> {
+    config: &'c str,
+    keys: Vec<(&'c str, &'c str)>,
+}
+
+impl<'c> Keys<'c> {
+    fn take(&mut self, key: &str) -> Option<&'c str> {
+        let i = self.keys.iter().position(|k| k.0 == key)?;
+        Some(self.keys.remove(i).1)
+    }
+
+    fn bad(&self, key: &str, value: &str, why: &str) -> io::Error {
+        invalid(self.config, Some(key), Some(value), why)
+    }
+
+    /// A `key=on|off` flag.
+    fn flag(&mut self, key: &str) -> io::Result<Option<bool>> {
+        match self.take(key) {
+            None => Ok(None),
+            Some("on") => Ok(Some(true)),
+            Some("off") => Ok(Some(false)),
+            Some(v) => Err(self.bad(key, v, "expected on or off")),
+        }
+    }
+}
+
+pub(crate) fn parse(config: &str) -> io::Result<Analyzer> {
+    let mut words = config.split_ascii_whitespace();
+    let name = words.next().ok_or_else(|| invalid(config, None, None, "no tokenizer"))?;
+    let mut keys = Keys { config, keys: Vec::new() };
+    for w in words {
+        if keys.keys.len() == MAX_KEYS {
+            return Err(invalid(config, None, None, "more keys than there are options"));
+        }
+        let (key, value) = w.split_once('=').ok_or_else(|| invalid(config, Some(w), None, "expected key=value"))?;
+        if keys.keys.iter().any(|k| k.0 == key) {
+            return Err(invalid(config, Some(key), Some(value), "a key given twice"));
+        }
+        keys.keys.push((key, value));
+    }
+    let (tok, mut f) = match name {
+        "standard" => (Tokenizer::Standard, Filters::tin()),
+        "whitespace" => {
+            // today's bare form: text that is already terms stays as it is
+            let f = Filters { case_fold: false, accents: Accents::Preserve, max_token: None, ..Filters::tin() };
+            (Tokenizer::Whitespace, f)
+        }
+        _ => return Err(invalid(config, Some("tokenizer"), Some(name), "unknown tokenizer")),
+    };
+    let fold = |keys: &Keys, key: &str, v: &str| match v {
+        "fold" => Ok(true),
+        "preserve" => Ok(false),
+        _ => Err(keys.bad(key, v, "expected fold or preserve")),
+    };
+    if let Some(v) = keys.take("case") {
+        f.case_fold = fold(&keys, "case", v)?;
+    }
+    if let Some(v) = keys.take("accents") {
+        f.accents = match v {
+            "ascii" => Accents::Ascii,
+            v if fold(&keys, "accents", v)? => Accents::Fold,
+            _ => Accents::Preserve,
+        };
+    }
+    if let Some(v) = keys.take("stem") {
+        let i = lang::by_name(v).filter(|&i| LANGUAGES[i].stem.is_some()).ok_or_else(|| keys.bad("stem", v, "no stemmer for this language"))?;
+        if !f.case_fold {
+            return Err(keys.bad("stem", v, "stem= needs case=fold"));
+        }
+        f.stem = Some(i);
+    }
+    if let Some(v) = keys.take("stop") {
+        for name in v.split(',') {
+            let i = lang::by_name(name).filter(|&i| LANGUAGES[i].stop).ok_or_else(|| keys.bad("stop", v, "no stopword list for this language"))?;
+            f.stop.push(i);
+        }
+        f.stop.sort_unstable();
+        f.stop.dedup();
+    }
+    if let Some(v) = keys.take("stoplist") {
+        f.stoplist = stoplist(&keys, v, f.case_fold)?;
+    }
+    if let Some(v) = keys.take("mintoken") {
+        f.min_token = v.parse().ok().filter(|n| *n <= *MAX_TOKEN_BYTES.end()).ok_or_else(|| keys.bad("mintoken", v, "expected 0 to 2692"))?;
+    }
+    if let Some(v) = keys.take("maxtoken") {
+        f.max_token = match v {
+            "none" => None,
+            _ => Some(v.parse().ok().filter(|n| MAX_TOKEN_BYTES.contains(n)).ok_or_else(|| keys.bad("maxtoken", v, "expected 4 to 2692 or none"))?),
+        };
+    }
+    if let Some(v) = keys.take("long") {
+        f.long = match v {
+            "split" => Long::Split,
+            "truncate" => Long::Truncate,
+            "discard" => Long::Discard,
+            _ => return Err(keys.bad("long", v, "expected split, truncate or discard")),
+        };
+    }
+    if let Some(v) = keys.take("graphemes") {
+        if tok != Tokenizer::Standard {
+            return Err(keys.bad("graphemes", v, "graphemes= applies to the standard (unicode) tokenizer only"));
+        }
+        f.graphemes = match v {
+            "emoji" => Graphemes::Emoji,
+            "retain" => Graphemes::Retain,
+            "discard" => Graphemes::Discard,
+            _ => return Err(keys.bad("graphemes", v, "expected emoji, retain or discard")),
+        };
+    }
+    f.alnum_only = keys.flag("alnum_only")?.unwrap_or(false);
+    f.trim = keys.flag("trim")?.unwrap_or(false);
+    if let Some(&(key, value)) = keys.keys.first() {
+        return Err(keys.bad(key, value, "unknown key, or one this tokenizer doesn't take"));
+    }
+    f.gather_stops();
+    Ok(Analyzer { tok, f })
+}
+
+/// `stoplist=`'s words, canonical: NFC, case-folded when `case_fold`, deduplicated, sorted.
+fn stoplist(keys: &Keys, v: &str, case_fold: bool) -> io::Result<Vec<String>> {
+    if v.len() > STOPLIST_BYTES {
+        return Err(keys.bad("stoplist", v, "longer than 64 KiB"));
+    }
+    let text = pct_decode(v).ok_or_else(|| keys.bad("stoplist", v, "bad percent-encoding"))?;
+    let mut words: Vec<String> = text
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|w| !w.is_empty())
+        .map(|w| if case_fold { w.chars().flat_map(char::to_lowercase).nfc().collect() } else { w.nfc().collect() })
+        .collect();
+    words.sort_unstable();
+    words.dedup();
+    if words.is_empty() || words.len() > STOPLIST_WORDS {
+        return Err(keys.bad("stoplist", v, "expected 1 to 10000 words"));
+    }
+    Ok(words)
+}
+
+pub(crate) fn write(a: &Analyzer, out: &mut fmt::Formatter) -> fmt::Result {
+    let f = &a.f;
+    out.write_str(match a.tok {
+        Tokenizer::Standard => "standard",
+        Tokenizer::Whitespace => "whitespace",
+    })?;
+    let accents = match f.accents {
+        Accents::Fold => "fold",
+        Accents::Preserve => "preserve",
+        Accents::Ascii => "ascii",
+    };
+    write!(out, " case={} accents={accents}", if f.case_fold { "fold" } else { "preserve" })?;
+    if let Some(i) = f.stem {
+        write!(out, " stem={}", LANGUAGES[i].name)?;
+    }
+    if !f.stop.is_empty() {
+        let names: Vec<&str> = f.stop.iter().map(|&i| LANGUAGES[i].name).collect();
+        write!(out, " stop={}", names.join(","))?;
+    }
+    if !f.stoplist.is_empty() {
+        write!(out, " stoplist={}", pct_encode(&f.stoplist.join(" ")))?;
+    }
+    if f.min_token > 0 {
+        write!(out, " mintoken={}", f.min_token)?;
+    }
+    match f.max_token {
+        Some(n) => write!(out, " maxtoken={n}")?,
+        None => out.write_str(" maxtoken=none")?,
+    }
+    match f.long {
+        Long::Split => {}
+        Long::Truncate => out.write_str(" long=truncate")?,
+        Long::Discard => out.write_str(" long=discard")?,
+    }
+    match f.graphemes {
+        Graphemes::Emoji => {}
+        Graphemes::Retain => out.write_str(" graphemes=retain")?,
+        Graphemes::Discard => out.write_str(" graphemes=discard")?,
+    }
+    if f.alnum_only {
+        out.write_str(" alnum_only=on")?;
+    }
+    if f.trim {
+        out.write_str(" trim=on")?;
+    }
+    Ok(())
+}
+
+/// RFC 3986 percent-encoding: unreserved characters kept, every other byte `%XX` (upper-case hex).
+pub(crate) fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The text `pct_encode` made: `None` for a malformed escape or bytes that aren't UTF-8.
+pub(crate) fn pct_decode(s: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(s.len());
+    let mut it = s.bytes();
+    while let Some(b) = it.next() {
+        if b == b'%' {
+            let hex = [it.next()?, it.next()?];
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            bytes.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+        } else {
+            bytes.push(b);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent() {
+        for s in ["", "a b", "x=y%z", "café 東京", "\\w+[a-z]{2,}"] {
+            assert_eq!(pct_decode(&pct_encode(s)).as_deref(), Some(s));
+            assert!(!pct_encode(s).contains([' ', '=']));
+        }
+        assert_eq!(pct_encode("é "), "%C3%A9%20");
+        for bad in ["%", "%z1", "%4", "%ff", "%C3", "%+f"] {
+            assert_eq!(pct_decode(bad), None, "{bad}");
+        }
+    }
+}

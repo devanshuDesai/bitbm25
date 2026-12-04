@@ -48,6 +48,7 @@ mod scan;
 mod seg;
 mod value;
 pub use agg::{Agg, AggOutput, AggState, BigSum, Group, Sum};
+pub use analysis::lang::analysis_language;
 pub use analyzer::{field_tokens, Analyzer, ANALYSIS_VERSION};
 pub use collection::Collection;
 pub use exclusion::Exclusion;

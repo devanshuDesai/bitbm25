@@ -2,135 +2,228 @@
 //! Every tokenizer is a generic function and the chain is one concrete type, so each analyzer's
 //! path is monomorphic: no per-token dynamic dispatch, and scratch buffers are reused per value.
 
+pub(crate) mod ascii_fold;
+pub(crate) mod fold;
+pub(crate) mod form;
+pub(crate) mod lang;
+pub(crate) mod long;
 pub(crate) mod unicode;
 
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
-use rust_stemmers::{Algorithm, Stemmer};
-use unicode_normalization::char::is_combining_mark;
-use unicode_normalization::UnicodeNormalization;
-
-/// What a tokenizer hands the filters.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Kind {
-    /// A word: every filter applies.
-    Word,
-    /// A non-word grapheme the tokenizer kept (an emoji): only accent folding and the long policy.
-    Grapheme,
-}
+use unicode_normalization::{is_nfc, UnicodeNormalization};
 
 /// How text is split before filtering.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum Tokenizer {
-    /// UAX #29 words, and the emoji between them (`standard`).
+    /// UAX #29 words, and the graphemes between them that `graphemes` keeps (`standard`).
     Standard,
     /// Runs of non-whitespace.
     Whitespace,
 }
 
-/// The filters every token goes through, in the spec's order.
+/// What `long` does with a term longer than `max_token` bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Long {
+    /// Cut it into pieces at grapheme boundaries, each a term at the next position.
+    Split,
+    /// Keep its longest whole-grapheme prefix.
+    Truncate,
+    /// Drop it.
+    Discard,
+}
+
+/// Which non-word graphemes the `standard` tokenizer keeps.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Graphemes {
+    Emoji,
+    Retain,
+    Discard,
+}
+
+/// How accents fold.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Accents {
+    /// TIN's: canonical decomposition, combining marks dropped, recomposed.
+    Fold,
+    Preserve,
+    /// Lucene's ASCII folding table (`ß` to `ss`, ligatures, fullwidth and circled forms).
+    Ascii,
+}
+
+/// The filters every token goes through, in the spec's order, and what the text form says of them.
 #[derive(Clone)]
 pub(crate) struct Filters {
+    pub(crate) trim: bool,
     pub(crate) case_fold: bool,
-    pub(crate) accent_fold: bool,
+    pub(crate) accents: Accents,
+    /// An index into `lang::LANGUAGES`.
+    pub(crate) stem: Option<usize>,
+    /// Indexes into `lang::LANGUAGES`, ascending.
+    pub(crate) stop: Vec<usize>,
+    /// Custom stopwords, canonical: NFC, case-folded under `case_fold`, deduplicated, sorted.
+    pub(crate) stoplist: Vec<String>,
+    /// Every stopword source's words, lowercase (unless custom under `case=preserve`) and NFC.
+    pub(crate) stops: Arc<HashSet<Box<str>>>,
+    pub(crate) alnum_only: bool,
+    pub(crate) min_token: usize,
     pub(crate) max_token: Option<usize>,
-    pub(crate) stem: Option<Algorithm>,
-    pub(crate) stops: Arc<HashSet<&'static str>>,
+    pub(crate) long: Long,
+    pub(crate) graphemes: Graphemes,
+}
+
+impl Filters {
+    /// The defaults of every tokenizer but `whitespace`: TIN's.
+    pub(crate) fn tin() -> Filters {
+        Filters {
+            trim: false,
+            case_fold: true,
+            accents: Accents::Fold,
+            stem: None,
+            stop: Vec::new(),
+            stoplist: Vec::new(),
+            stops: Arc::default(),
+            alnum_only: false,
+            min_token: 0,
+            max_token: Some(256),
+            long: Long::Split,
+            graphemes: Graphemes::Emoji,
+        }
+    }
+
+    /// Rebuilds `stops` from `stop` and `stoplist`.
+    pub(crate) fn gather_stops(&mut self) {
+        let mut set: HashSet<Box<str>> = HashSet::new();
+        for &i in &self.stop {
+            set.extend(lang::stopwords(i).iter().map(|w| w.chars().flat_map(char::to_lowercase).nfc().collect::<String>().into()));
+        }
+        set.extend(self.stoplist.iter().map(|w| w.as_str().into()));
+        self.stops = Arc::new(set);
+    }
 }
 
 /// One value's run through the filters: the pending position increment and reused buffers.
 pub(crate) struct Chain<'a, F> {
     f: &'a Filters,
-    stemmer: Option<Stemmer>,
+    stemmer: Option<lang::Stemming>,
+    /// Only case and `Fold` accents, no stemmer, stopwords or drop filters: one folding pass.
+    plain: bool,
     inc: u32,
-    lower: String,
-    folded: String,
+    buf: String,
+    tmp: String,
     out: F,
 }
 
 impl<'a, F: FnMut(&str, Range<usize>, u32)> Chain<'a, F> {
     pub(crate) fn new(f: &'a Filters, out: F) -> Self {
-        Chain { f, stemmer: f.stem.map(Stemmer::create), inc: 1, lower: String::new(), folded: String::new(), out }
+        let plain = f.stem.is_none() && f.stops.is_empty() && !f.trim && f.accents != Accents::Ascii && !f.alnum_only && f.min_token == 0;
+        let stemmer = f.stem.and_then(|i| lang::LANGUAGES[i].stem).map(lang::Stem::create);
+        Chain { f, stemmer, plain, inc: 1, buf: String::new(), tmp: String::new(), out }
     }
 
-    /// Runs `word` (the bytes `span` of the value) through the filters and emits what is left.
+    /// Runs `word` (the bytes `span` of the value) through the filters and emits what is left. A
+    /// word that leaves nothing is a dropped token: the next term's increment counts it.
     #[inline]
-    pub(crate) fn push(&mut self, word: &str, span: Range<usize>, kind: Kind) {
+    pub(crate) fn push(&mut self, word: &str, span: Range<usize>) {
         let f = self.f;
-        if kind == Kind::Grapheme {
-            if f.accent_fold && !word.is_ascii() {
-                fold_into(word, &mut self.folded);
-                let term = std::mem::take(&mut self.folded);
-                self.emit(&term, span);
-                self.folded = term;
+        let mut term = std::mem::take(&mut self.buf);
+        if self.plain && !f.case_fold && f.accents == Accents::Preserve {
+            // nothing to change (the whitespace tokenizer's default): no copy
+            self.emit(word, span);
+            return;
+        }
+        if self.plain {
+            fold::fold_into(word, f.case_fold, f.accents == Accents::Fold, &mut term);
+            if term.is_empty() {
+                self.inc += 1;
             } else {
-                self.emit(word, span);
+                self.emit(&term, span);
             }
-            return;
-        }
-        self.lower.clear();
-        if word.is_ascii() {
-            self.lower.push_str(word);
-            if f.case_fold {
-                self.lower.make_ascii_lowercase();
-            }
-        } else if f.case_fold {
-            self.lower.push_str(&word.to_lowercase());
-        } else {
-            self.lower.push_str(word);
-        }
-        if !f.stops.is_empty() && f.stops.contains(self.lower.as_str()) {
-            self.inc += 1;
-            return;
-        }
-        let mut term = std::mem::take(&mut self.lower);
-        if let Some(s) = &self.stemmer {
-            if let std::borrow::Cow::Owned(stemmed) = s.stem(&term) {
-                term = stemmed;
-            }
-        }
-        if f.accent_fold && !term.is_ascii() {
-            fold_into(&term, &mut self.folded);
-            let folded = std::mem::take(&mut self.folded);
-            self.emit(&folded, span);
-            self.folded = folded;
-        } else {
+        } else if self.filter(word, &mut term) {
             self.emit(&term, span);
+        } else {
+            self.inc += 1;
         }
-        self.lower = term;
+        self.buf = term;
     }
 
-    /// `term` as `maxtoken` cuts it: its pieces, the first with `span`, the rest empty at its end.
-    fn emit(&mut self, term: &str, span: Range<usize>) {
-        if term.is_empty() {
-            return;
+    /// Every filter but the long policy, in order; whether a term is left (in `term`).
+    #[inline(never)]
+    fn filter(&mut self, word: &str, term: &mut String) -> bool {
+        let f = self.f;
+        let word = if f.trim { word.trim_matches(char::is_whitespace) } else { word };
+        fold::fold_into(word, f.case_fold, false, term);
+        if term.is_empty() || !f.stops.is_empty() && self.is_stop(term) {
+            return false;
         }
-        let Some(max) = self.f.max_token else {
-            let inc = std::mem::replace(&mut self.inc, 1);
-            return (self.out)(term, span, inc);
-        };
-        let (mut rest, mut span) = (term, span);
-        while !rest.is_empty() {
-            let mut cut = rest.len().min(max);
-            while !rest.is_char_boundary(cut) {
-                cut -= 1;
+        if let Some(stemmer) = &self.stemmer {
+            if !term.is_ascii() && !is_nfc(term) {
+                self.tmp.clear();
+                self.tmp.extend(term.nfc());
+                std::mem::swap(term, &mut self.tmp);
             }
-            let inc = std::mem::replace(&mut self.inc, 1);
-            (self.out)(&rest[..cut], span.clone(), inc);
-            rest = &rest[cut..];
-            span = span.end..span.end;
+            if let std::borrow::Cow::Owned(stemmed) = stemmer.stem(term) {
+                *term = stemmed;
+            }
+        }
+        if !term.is_ascii() {
+            match f.accents {
+                Accents::Preserve => {}
+                Accents::Fold => {
+                    fold::fold_into(term, false, true, &mut self.tmp);
+                    std::mem::swap(term, &mut self.tmp);
+                }
+                Accents::Ascii => {
+                    ascii_fold::fold_into(term, &mut self.tmp);
+                    std::mem::swap(term, &mut self.tmp);
+                }
+            }
+        }
+        if f.alnum_only && !term.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return false;
+        }
+        !term.is_empty() && term.len() >= f.min_token
+    }
+
+    /// Whether `term`'s NFC form is a stopword.
+    fn is_stop(&mut self, term: &str) -> bool {
+        if term.is_ascii() || is_nfc(term) {
+            return self.f.stops.contains(term);
+        }
+        self.tmp.clear();
+        self.tmp.extend(term.nfc());
+        self.f.stops.contains(self.tmp.as_str())
+    }
+
+    /// `term` under the long-token policy, at the pending increment.
+    fn emit(&mut self, term: &str, span: Range<usize>) {
+        let max = match self.f.max_token {
+            Some(max) if term.len() > max => max,
+            _ => {
+                let inc = std::mem::replace(&mut self.inc, 1);
+                return (self.out)(term, span, inc);
+            }
+        };
+        match self.f.long {
+            Long::Discard => self.inc += 1,
+            Long::Truncate => match long::truncate_end(term, max) {
+                0 => self.inc += 1,
+                end => {
+                    let inc = std::mem::replace(&mut self.inc, 1);
+                    (self.out)(&term[..end], span, inc);
+                }
+            },
+            Long::Split => {
+                let mut span = span;
+                let (out, inc) = (&mut self.out, &mut self.inc);
+                long::split(term, max, |chunk| {
+                    out(chunk, span.clone(), std::mem::replace(inc, 1));
+                    span = span.end..span.end;
+                });
+            }
         }
     }
 }
 
-/// `text` without its accents (canonically decomposed, combining marks dropped, recomposed),
-/// written over `out`.
-pub(crate) fn fold_into(text: &str, out: &mut String) {
-    out.clear();
-    out.extend(text.nfd().filter(|c| !is_combining_mark(*c)).nfc());
-}
-
-#[cfg(test)]
-mod tests;

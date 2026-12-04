@@ -92,15 +92,18 @@ mod text {
 
     #[test]
     fn analyzer_text_forms() {
-        for form in [TIN_UNICODE, TIN_WHITESPACE, "standard case=fold accents=fold stem=english stop=english maxtoken=256"] {
+        // every filter applies to every tokenizer now, so `whitespace stop=english` is valid
+        let ws_stop = "whitespace case=preserve accents=preserve stop=english maxtoken=none";
+        for form in [TIN_UNICODE, TIN_WHITESPACE, "standard case=fold accents=fold stem=english stop=english maxtoken=256", ws_stop] {
             let a: Analyzer = form.parse().unwrap();
             assert_eq!(a.to_string(), form);
             assert_eq!(a.to_string().parse::<Analyzer>().unwrap(), a);
         }
-        for bad in ["", "standard case=maybe", "standard maxtoken=1", "whitespace stop=english", "standard case=preserve stem=english"] {
+        for bad in ["", "standard case=maybe", "standard maxtoken=1", "whitespace stop=klingon", "standard case=preserve stem=english"] {
             assert_eq!(bad.parse::<Analyzer>().unwrap_err().kind(), std::io::ErrorKind::InvalidInput, "{bad}");
         }
-        assert_eq!(bitbm25::ANALYSIS_VERSION, 1);
+        // 2: TIN's case folding, NFC before stemming, grapheme long tokens (analysis spec, "TIN's options")
+        assert_eq!(bitbm25::ANALYSIS_VERSION, 2);
     }
 
     #[test]

@@ -1,0 +1,282 @@
+//! Analysis conformance: Lead's terms and positions for TIN's options (fixtures/tin-analysis),
+//! ParadeDB's tokens for its tokenizers and filters (fixtures/pdb-analysis), text forms, and
+//! degenerate input for every tokenizer.
+
+use std::collections::HashMap;
+
+use bitbm25::{field_tokens, Analyzer, PositionGaps, TextValue};
+
+fn fixture_lines(path: &str) -> Vec<serde_json::Value> {
+    let path = format!("{}/fixtures/{path}", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(&path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+/// Our text form for a Lead option set of `matrix.jsonl`.
+fn lead_form(o: &serde_json::Value) -> String {
+    let tok = match o["tokenizer"].as_str().unwrap() {
+        "unicode" => "standard",
+        t => t,
+    };
+    let mut form = format!("{tok} case=fold accents=fold");
+    if let Some(stem) = o["stemmer"].as_str() {
+        let name = match stem {
+            "en" => "english",
+            "fr" => "french",
+            s => panic!("no name for stemmer {s}"),
+        };
+        form += &format!(" stem={name}");
+    }
+    form += &format!(" maxtoken={}", o["max_token_bytes"]);
+    match o["long_tokens"].as_str().unwrap() {
+        "split" => {}
+        long => form += &format!(" long={long}"),
+    }
+    match o["graphemes"].as_str().unwrap() {
+        "emoji" => {}
+        _ if tok == "whitespace" => {}
+        g => form += &format!(" graphemes={g}"),
+    }
+    form
+}
+
+fn gaps(o: &serde_json::Value) -> PositionGaps {
+    match o["gaps"].as_str().unwrap() {
+        "preserve" => PositionGaps::Preserve,
+        _ => PositionGaps::Collapse,
+    }
+}
+
+#[test]
+fn lead_matrix() {
+    let mut wrong = Vec::new();
+    let mut sets = HashMap::new();
+    for o in fixture_lines("tin-analysis/matrix.jsonl") {
+        let form = lead_form(&o);
+        let text = o["text"].as_str().unwrap();
+        *sets.entry((form.clone(), o["gaps"].to_string())).or_insert(0) += 1;
+        let a: Analyzer = match form.parse() {
+            Ok(a) => a,
+            Err(e) => {
+                wrong.push(format!("{form}: {e}"));
+                continue;
+            }
+        };
+        let want: Vec<&str> = o["terms"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect();
+        let mut placed = Vec::new();
+        field_tokens(&a, gaps(&o), TextValue::One(text), |t, p| placed.push((t.to_string(), p)));
+        let got: Vec<&str> = placed.iter().map(|t| t.0.as_str()).collect();
+        if got != want {
+            wrong.push(format!("{form} {:?}: {text:?}: got {got:?}, Lead {want:?}", o["gaps"]));
+            continue;
+        }
+        for (term, first) in o["first"].as_object().unwrap() {
+            let Some(first) = first.as_u64() else { continue };
+            let ours = placed.iter().find(|t| t.0 == *term).map(|t| t.1 as u64);
+            if ours != Some(first) {
+                wrong.push(format!("{form} {:?}: {text:?}: {term:?} first at {ours:?}, Lead {first}", o["gaps"]));
+            }
+        }
+    }
+    assert_eq!(sets.len(), 76, "the matrix covers every option set");
+    assert!(wrong.is_empty(), "{} fixture lines differ from Lead, first 30:\n{}", wrong.len(), wrong[..wrong.len().min(30)].join("\n"));
+}
+
+fn an(form: &str) -> Analyzer {
+    form.parse().unwrap_or_else(|e| panic!("{form}: {e}"))
+}
+
+/// (term, range, increment) of each token.
+fn tokens(form: &str, text: &str) -> Vec<(String, std::ops::Range<usize>, u32)> {
+    let mut out = Vec::new();
+    an(form).for_each_token(text, |t, r, inc| out.push((t.to_string(), r, inc)));
+    out
+}
+
+fn tok(t: &str, r: std::ops::Range<usize>, inc: u32) -> (String, std::ops::Range<usize>, u32) {
+    (t.to_string(), r, inc)
+}
+
+#[test]
+fn case_fold_is_per_character() {
+    assert_eq!(an("standard").terms("ΟΔΟΣ σΣ"), ["οδοσ", "σσ"]);
+    assert_eq!(an("whitespace case=fold").terms("ΟΔΟΣ"), ["οδοσ"]);
+}
+
+#[test]
+fn nfc_before_stemming_only() {
+    let fr = an("standard stem=french");
+    assert_eq!(fr.terms("été"), fr.terms("e\u{301}te\u{301}"));
+    assert_eq!(an("standard accents=preserve").terms("e\u{301}te\u{301}"), ["e\u{301}te\u{301}"]);
+}
+
+#[test]
+fn long_tokens_policies() {
+    assert_eq!(tokens("standard maxtoken=4", "abcdefghij x"), [tok("abcd", 0..10, 1), tok("efgh", 10..10, 1), tok("ij", 10..10, 1), tok("x", 11..12, 1)]);
+    let c = "e\u{301}\u{302}\u{303}"; // one 7-byte cluster, folds to `e`; keep it with accents
+    assert_eq!(an("standard accents=preserve maxtoken=4").terms(c), ["e\u{301}", "\u{302}\u{303}"]);
+    assert_eq!(tokens("standard maxtoken=4 long=truncate", "abcdefghij x"), [tok("abcd", 0..10, 1), tok("x", 11..12, 1)]);
+    let family = "👩\u{200d}👩\u{200d}👧\u{200d}👦";
+    assert_eq!(tokens("standard maxtoken=4 long=truncate", &format!("{family} x")), [tok("x", family.len() + 1..family.len() + 2, 2)]);
+    assert_eq!(tokens("standard maxtoken=4 long=discard", "abcdefghij x"), [tok("x", 11..12, 2)]);
+}
+
+#[test]
+fn graphemes_policies() {
+    let text = "a © ℃ ™ ← ✓ … ¿ \u{200b} $ 🍕 b";
+    assert_eq!(an("standard").terms(text), ["a", "©", "™", "🍕", "b"]);
+    assert_eq!(an("standard graphemes=retain").terms(text), ["a", "©", "℃", "™", "←", "✓", "$", "🍕", "b"]);
+    assert_eq!(an("standard graphemes=discard").terms(text), ["a", "b"]);
+    assert!("whitespace graphemes=retain".parse::<Analyzer>().is_err());
+}
+
+#[test]
+fn combining_mark_words() {
+    // U+0363 is Alphabetic, so ` \u{363}\u{364}` is a word: its space is trimmed under every policy
+    for g in ["", " graphemes=retain", " graphemes=discard"] {
+        assert_eq!(tokens(&format!("standard{g}"), "x \u{363}\u{364} y"), [tok("x", 0..1, 1), tok("y", 7..8, 2)], "{g}");
+        assert_eq!(tokens(&format!("standard accents=preserve{g}"), "x \u{363}\u{364} y"), [tok("x", 0..1, 1), tok("\u{363}\u{364}", 2..6, 1), tok("y", 7..8, 1)], "{g}");
+    }
+}
+
+fn refusal(form: &str) -> (String, Vec<(&'static str, String)>) {
+    let e = form.parse::<Analyzer>().expect_err(form);
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{form}");
+    match bitbm25::diagnostic(&e) {
+        Some(bitbm25::Diagnostic::Refused { id, values, .. }) => (id.to_string(), values.clone()),
+        d => panic!("{form}: {d:?}"),
+    }
+}
+
+#[test]
+fn stopwords_before_stemming() {
+    // `this` stems to `thi`, which no list holds: stopwords are matched before stemming
+    assert_eq!(an("standard stem=english stop=english").terms("this is running"), ["run"]);
+    assert_eq!(an("standard stop=english,french").terms("the les chat cat"), ["chat", "cat"]);
+    assert_eq!(an("whitespace stop=english").terms("the cat"), ["cat"]);
+    assert_eq!(an("whitespace case=fold stop=english").terms("The cat"), ["cat"]);
+    // the comparison is on the NFC, case-folded form: `été` is a French stopword, decomposed too
+    assert_eq!(an("standard stop=french").terms("ÉTÉ e\u{301}te\u{301} chat"), ["chat"]);
+    // with case=preserve the match is exact-case
+    assert_eq!(an("standard case=preserve stop=english").terms("The the"), ["The"]);
+    // a dropped stopword leaves a gap
+    assert_eq!(tokens("standard stop=english", "the cat"), [tok("cat", 4..7, 2)]);
+}
+
+#[test]
+fn stoplist_canonical() {
+    let a = an("standard stoplist=Zebra%2C%20apple%20%20%C3%89T%C3%89%20zebra");
+    assert_eq!(a.to_string(), "standard case=fold accents=fold stoplist=apple%20zebra%20%C3%A9t%C3%A9 maxtoken=256"); // sorted bytewise
+    assert_eq!(a.terms("Apple pie été ZEBRA"), ["pie"]);
+    let b = an("standard stop=english stoplist=pie");
+    assert_eq!(b.terms("the apple pie"), ["apple"]);
+    let p = an("standard case=preserve stoplist=Pie");
+    assert_eq!(p.terms("pie Pie"), ["pie"]);
+    assert_eq!(an("whitespace stoplist=a%3Db").terms("a=b c"), ["c"]);
+}
+
+#[test]
+fn czech_and_polish() {
+    use tantivy_stemmers::algorithms::{czech_dolamic_aggressive as cs, polish_yarovoy as pl};
+    for w in ["hrady", "městech", "ženami"] {
+        assert_eq!(an("standard accents=preserve stem=czech").terms(w), [cs(w).into_owned()], "{w}");
+    }
+    for w in ["książkami", "miastach", "kobietami"] {
+        assert_eq!(an("standard accents=preserve stem=polish").terms(w), [pl(w).into_owned()], "{w}");
+    }
+    assert_eq!(an("standard stop=czech").terms("a pes"), ["pes"]);
+    assert_eq!(an("standard stop=polish").terms("i kot"), ["kot"]);
+}
+
+#[test]
+fn ascii_folding() {
+    assert_eq!(an("standard accents=ascii").terms("Straße ﬁn ① café"), ["strasse", "fin", "1", "cafe"]);
+    assert_eq!(an("standard case=preserve accents=ascii").terms("Ａ"), ["A"]);
+    assert_eq!(an("standard").terms("Straße ﬁn"), ["straße", "ﬁn"]);
+}
+
+#[test]
+fn drop_filters() {
+    assert_eq!(an("standard accents=preserve alnum_only=on").terms("café cafe x1"), ["cafe", "x1"]);
+    assert_eq!(an("standard alnum_only=on").terms("café"), ["cafe"]);
+    assert_eq!(tokens("standard mintoken=3", "ab abc"), [tok("abc", 3..6, 2)]);
+    assert_eq!(an("whitespace trim=on").terms("x"), ["x"]);
+}
+
+/// Each value of each key, to cross.
+const KEY_VALUES: &[&[&str]] = &[
+    &["", " case=fold", " case=preserve"],
+    &["", " accents=fold", " accents=preserve", " accents=ascii"],
+    &["", " stem=english", " stem=czech"],
+    &["", " stop=french", " stop=german,english,german", " stop=hinglish"],
+    &["", " stoplist=b%20a", " stoplist=x%3Dy%25%20%C3%A9"],
+    &["", " mintoken=3", " mintoken=0"],
+    &["", " maxtoken=4", " maxtoken=2692", " maxtoken=none"],
+    &["", " long=truncate", " long=split"],
+    &["", " graphemes=retain"],
+    &["", " alnum_only=on", " trim=on alnum_only=off"],
+];
+
+#[test]
+fn text_forms_round_trip_every_option() {
+    let mut forms = vec![String::new()];
+    for values in KEY_VALUES {
+        forms = forms.iter().flat_map(|f| values.iter().map(move |v| format!("{f}{v}"))).collect();
+    }
+    let mut ok = 0;
+    for tok in ["standard", "whitespace"] {
+        for keys in &forms {
+            let form = format!("{tok}{keys}");
+            match form.parse::<Analyzer>() {
+                Ok(a) => {
+                    let canonical = a.to_string();
+                    let again: Analyzer = canonical.parse().unwrap_or_else(|e| panic!("{form} -> {canonical}: {e}"));
+                    assert_eq!(again, a, "{form}");
+                    assert_eq!(again.to_string(), canonical, "{form}");
+                    ok += 1;
+                }
+                Err(_) => {
+                    let (id, _) = refusal(&form);
+                    assert_eq!(id, "analyzer-config-invalid");
+                    // the only refusals in this cross: a stemmer without case folding, graphemes off standard
+                    let preserve = keys.contains("case=preserve") || tok == "whitespace" && !keys.contains("case=fold");
+                    assert!(preserve && keys.contains("stem=") || tok != "standard" && keys.contains("graphemes"), "{form}");
+                }
+            }
+        }
+    }
+    assert!(ok > 10_000, "{ok}");
+    assert_eq!(Analyzer::default().to_string(), "standard case=fold accents=fold maxtoken=256");
+    assert_eq!(an("standard stop=german,english,german").to_string(), "standard case=fold accents=fold stop=english,german maxtoken=256");
+    for (bad, key) in [
+        ("standard color=red", "color"),
+        ("standard case=fold case=fold", "case"),
+        ("standard case=preserve stem=english", "stem"),
+        ("standard stem=albanian", "stem"),
+        ("standard stop=klingon", "stop"),
+        ("standard stoplist=%zz", "stoplist"),
+        ("standard stoplist=%ff", "stoplist"),
+        ("standard stoplist=%2C", "stoplist"),
+        ("standard mintoken=2693", "mintoken"),
+        ("standard maxtoken=3", "maxtoken"),
+        ("standard trim=yes", "trim"),
+        ("fancy", "tokenizer"),
+    ] {
+        let (id, values) = refusal(bad);
+        assert_eq!(id, "analyzer-config-invalid", "{bad}");
+        assert_eq!(values.first().map(|v| (v.0, v.1.as_str())), Some(("option", key)), "{bad}");
+    }
+    let big = format!("standard stoplist={}", "a".repeat(65 << 10));
+    assert_eq!(refusal(&big).0, "analyzer-config-invalid");
+    // 10,001 short distinct words, under the byte cap: the word cap refuses them
+    let words: Vec<String> = (0..10_001).map(|i| format!("{i:x}")).collect();
+    let many = format!("standard stoplist={}", words.join(","));
+    assert!(many.len() < 64 << 10);
+    let (id, values) = refusal(&many);
+    assert_eq!((id.as_str(), values[0].1.as_str()), ("analyzer-config-invalid", "stoplist"));
+    assert!(format!("{}", many.parse::<Analyzer>().unwrap_err()).contains("10000 words"));
+    // a crafted form with very many keys is refused at once, not parsed quadratically
+    let keys = format!("standard {}", (0..100_000).map(|i| format!("k{i}=x")).collect::<Vec<_>>().join(" "));
+    let t = std::time::Instant::now();
+    assert_eq!(refusal(&keys).0, "analyzer-config-invalid");
+    assert!(t.elapsed() < std::time::Duration::from_millis(100));
+}

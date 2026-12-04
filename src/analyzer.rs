@@ -1,75 +1,43 @@
 //! Text to terms, the same way at index time and at query time. The host stores the analyzer's
 //! text form (`Display` / `FromStr`) with its index, and `ANALYSIS_VERSION` next to it.
 
-use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::ops::Range;
 use std::str::FromStr;
-use std::sync::Arc;
 
-use rust_stemmers::Algorithm;
-
-use crate::analysis::{self, Chain, Filters, Tokenizer};
+use crate::analysis::{self, Accents, Chain, Filters, Tokenizer};
 use crate::{PositionGaps, TextValue};
-
-/// Languages for `stem=` and `stop=`: the Snowball stemmers, with their NLTK stopword list codes.
-const LANGUAGES: [(&str, Algorithm, &str); 18] = [
-    ("arabic", Algorithm::Arabic, "ar"),
-    ("danish", Algorithm::Danish, "da"),
-    ("dutch", Algorithm::Dutch, "nl"),
-    ("english", Algorithm::English, "en"),
-    ("finnish", Algorithm::Finnish, "fi"),
-    ("french", Algorithm::French, "fr"),
-    ("german", Algorithm::German, "de"),
-    ("greek", Algorithm::Greek, "el"),
-    ("hungarian", Algorithm::Hungarian, "hu"),
-    ("italian", Algorithm::Italian, "it"),
-    ("norwegian", Algorithm::Norwegian, "no"),
-    ("portuguese", Algorithm::Portuguese, "pt"),
-    ("romanian", Algorithm::Romanian, "ro"),
-    ("russian", Algorithm::Russian, "ru"),
-    ("spanish", Algorithm::Spanish, "es"),
-    ("swedish", Algorithm::Swedish, "sv"),
-    ("tamil", Algorithm::Tamil, "ta"),
-    ("turkish", Algorithm::Turkish, "tr"),
-];
 
 /// Bumped whenever any analyzer's output for any text changes, so a host that stored terms made by
 /// another version can tell (and rebuild) instead of searching them with different terms.
-pub const ANALYSIS_VERSION: u32 = 1;
-
-/// Longest a term may be under `maxtoken=`, in bytes, and the shortest limit allowed.
-const MAX_TOKEN_BYTES: std::ops::RangeInclusive<usize> = 4..=2692;
+pub const ANALYSIS_VERSION: u32 = 2;
 
 /// How text becomes terms. Its text form (`FromStr`, `Display`) is what a host stores:
 ///
-/// `<standard|whitespace> [case=fold|preserve] [accents=fold|preserve] [stem=<language>]
-/// [stop=<language>] [maxtoken=<4..2692>|none]`
+/// `<tokenizer> [<tokenizer's keys>] case=fold|preserve accents=fold|preserve|ascii
+/// [stem=<language>] [stop=<language>,...] [stoplist=<words>] [mintoken=<n>]
+/// maxtoken=<4..2692>|none [long=truncate|discard] [graphemes=retain|discard] [alnum_only=on]
+/// [trim=on]` (the analysis spec's "Storage and format"; `src/analysis/form.rs`).
 ///
-/// - `whitespace` splits on Unicode whitespace. Its defaults are `case=preserve
-///   accents=preserve maxtoken=none`: text that is already terms stays as it is.
-/// - `standard` splits into Unicode words (UAX #29), and keeps each emoji (an emoji form in the
-///   Unicode emoji data, alone or as a sequence) as a term of its own. Its defaults are `case=fold
-///   accents=fold maxtoken=256`, TIN's default analysis. `stop=` drops stopwords and `stem=`
-///   stems (Snowball); both need `standard`, and `stem=` needs `case=fold`.
-/// - `case=fold` lowercases; `accents=fold` removes combining marks (canonical decomposition,
-///   marks dropped, recomposed), so compatibility forms such as `ﬁ` or fullwidth letters stay.
-///   Stemming comes before accent folding, since the stemmers expect accented input.
-/// - `maxtoken=N` splits a longer term into pieces of at most N bytes, on character boundaries;
-///   each piece is a term.
+/// - `whitespace` splits on Unicode whitespace; its bare form's defaults are `case=preserve
+///   accents=preserve maxtoken=none`, so text that is already terms stays as it is. Every other
+///   tokenizer's defaults are TIN's: `case=fold accents=fold maxtoken=256`.
+/// - `standard` splits into Unicode words (UAX #29) and keeps the graphemes between them that
+///   `graphemes=` says (emoji by default).
+/// - The filters run in this order: `trim`, case folding (per character), stopwords (`stop=`
+///   lists and `stoplist=`, matched on the NFC form), with a stemmer NFC and stemming, accent
+///   folding, `alnum_only`, `mintoken`, and the long-token policy (`long=`, at grapheme
+///   boundaries). A token a filter drops leaves a gap a `preserve` field keeps.
 #[derive(Clone)]
 pub struct Analyzer {
     pub(crate) tok: Tokenizer,
     pub(crate) f: Filters,
-    stem: Option<usize>, // index into LANGUAGES
-    stop: Option<usize>,
 }
 
 impl Analyzer {
     pub fn whitespace() -> Analyzer {
-        let f = Filters { case_fold: false, accent_fold: false, max_token: None, stem: None, stops: Arc::default() };
-        Analyzer { tok: Tokenizer::Whitespace, f, stem: None, stop: None }
+        "whitespace".parse().expect("the bare whitespace form")
     }
 
     /// The terms of `text`, in order, repeats included. A row's length is how many there are.
@@ -81,19 +49,27 @@ impl Analyzer {
 
     /// Whether this changes characters (case or accents) at all, so a pattern must be normalized.
     pub(crate) fn folds(&self) -> bool {
-        self.f.case_fold || self.f.accent_fold
+        self.f.case_fold || self.f.accents != Accents::Preserve
     }
 
     /// `text` lowercased if this folds case.
     pub(crate) fn lower(&self, text: &str) -> String {
-        if self.f.case_fold { text.to_lowercase() } else { text.to_string() }
+        let mut out = String::new();
+        analysis::fold::fold_into(text, self.f.case_fold, false, &mut out);
+        out
     }
 
     /// `text` with its characters as terms have them: lowercased and accents folded as configured.
     /// Nothing is split, dropped or stemmed, so this suits a query pattern, which names part of a term.
     pub(crate) fn normalize(&self, text: &str) -> String {
-        let lower = self.lower(text);
-        if self.f.accent_fold { fold(&lower) } else { lower }
+        let mut out = String::new();
+        analysis::fold::fold_into(text, self.f.case_fold, self.f.accents == Accents::Fold, &mut out);
+        if self.f.accents == Accents::Ascii {
+            let mut ascii = String::new();
+            analysis::ascii_fold::fold_into(&out, &mut ascii);
+            return ascii;
+        }
+        out
     }
 
     pub(crate) fn for_each_term(&self, text: &str, mut f: impl FnMut(&str)) {
@@ -114,17 +90,27 @@ impl Analyzer {
     pub fn for_each_token(&self, text: &str, f: impl FnMut(&str, Range<usize>, u32)) {
         let mut chain = Chain::new(&self.f, f);
         match self.tok {
-            Tokenizer::Standard => analysis::unicode::standard(text, |w, span, kind| chain.push(w, span, kind)),
-            Tokenizer::Whitespace => analysis::unicode::whitespace(text, |w, span, kind| chain.push(w, span, kind)),
+            Tokenizer::Standard => analysis::unicode::standard(text, self.f.graphemes, |w, span| chain.push(w, span)),
+            Tokenizer::Whitespace => analysis::unicode::whitespace(text, |w, span| chain.push(w, span)),
         }
     }
 
-    /// This analyzer without stemming, stopwords or `maxtoken` (same tokenizer and folding): how
-    /// query literals that TIN never stems (wildcards, fuzzy, ranges) are tokenized.
+    /// This analyzer without stemming, any stopword source, `mintoken` or the long-token policy
+    /// (same tokenizer and folding): how query literals that TIN never stems (wildcards, fuzzy,
+    /// ranges) are tokenized; a literal fragment is part of a term, so it is never dropped or cut.
     #[allow(dead_code)] // for wave 2's query language (piece 1+2)
     pub(crate) fn literal(&self) -> Analyzer {
-        let f = Filters { max_token: None, stem: None, stops: Arc::default(), ..self.f.clone() };
-        Analyzer { f, stem: None, stop: None, ..self.clone() }
+        let mut f = Filters { max_token: None, min_token: 0, stem: None, ..self.without_stop().f };
+        f.gather_stops();
+        Analyzer { f, ..self.clone() }
+    }
+
+    /// This analyzer with every stopword source (`stop=`, `stoplist=`) off and nothing else changed.
+    #[allow(dead_code)] // for wave 2's query language (piece 1+2) and synonyms
+    pub(crate) fn without_stop(&self) -> Analyzer {
+        let mut f = Filters { stop: Vec::new(), stoplist: Vec::new(), ..self.f.clone() };
+        f.gather_stops();
+        Analyzer { f, ..self.clone() }
     }
 
     /// The longest term in bytes, if `maxtoken` cuts longer ones.
@@ -162,17 +148,9 @@ fn place(a: &Analyzer, gaps: PositionGaps, elements: &[&str], mut f: impl FnMut(
     }
 }
 
-/// `text` without its accents: canonically decomposed (NFD), combining marks dropped, recomposed.
-fn fold(text: &str) -> String {
-    let mut out = String::new();
-    analysis::fold_into(text, &mut out);
-    out
-}
-
 impl Default for Analyzer {
     fn default() -> Analyzer {
-        let w = Analyzer::whitespace();
-        Analyzer { tok: Tokenizer::Standard, f: Filters { case_fold: true, accent_fold: true, max_token: Some(256), ..w.f }, ..w }
+        Analyzer { tok: Tokenizer::Standard, f: Filters::tin() }
     }
 }
 
@@ -180,63 +158,13 @@ impl FromStr for Analyzer {
     type Err = io::Error;
 
     fn from_str(config: &str) -> io::Result<Analyzer> {
-        let bad = || crate::refuse("analyzer-config-invalid", format!("bad analyzer config {config:?}"));
-        let mut words = config.split_ascii_whitespace();
-        let mut a = match words.next() {
-            Some("whitespace") => Analyzer::whitespace(),
-            Some("standard") => Analyzer::default(),
-            _ => return Err(bad()),
-        };
-        let mut seen = HashSet::new();
-        for w in words {
-            let (key, value) = w.split_once('=').ok_or_else(bad)?;
-            if !seen.insert(key) {
-                return Err(bad());
-            }
-            let fold = |v: &str| match v {
-                "fold" => Ok(true),
-                "preserve" => Ok(false),
-                _ => Err(bad()),
-            };
-            match key {
-                "case" => a.f.case_fold = fold(value)?,
-                "accents" => a.f.accent_fold = fold(value)?,
-                "maxtoken" if value == "none" => a.f.max_token = None,
-                "maxtoken" => a.f.max_token = Some(value.parse().ok().filter(|n| MAX_TOKEN_BYTES.contains(n)).ok_or_else(bad)?),
-                "stem" | "stop" if a.tok == Tokenizer::Standard => {
-                    let i = LANGUAGES.iter().position(|l| l.0 == value).ok_or_else(bad)?;
-                    *if key == "stem" { &mut a.stem } else { &mut a.stop } = Some(i);
-                }
-                _ => return Err(bad()),
-            }
-        }
-        if a.stem.is_some() && !a.f.case_fold {
-            return Err(crate::refuse("analyzer-config-invalid", format!("bad analyzer config {config:?}: stem= needs case=fold")));
-        }
-        if let Some(i) = a.stop {
-            let list = stop_words::lookup(LANGUAGES[i].2).ok_or_else(bad)?;
-            a.f.stops = Arc::new(list.iter().copied().collect());
-        }
-        a.f.stem = a.stem.map(|i| LANGUAGES[i].1);
-        Ok(a)
+        analysis::form::parse(config)
     }
 }
 
 impl fmt::Display for Analyzer {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let fold = |on: bool| if on { "fold" } else { "preserve" };
-        f.write_str(if self.tok == Tokenizer::Standard { "standard" } else { "whitespace" })?;
-        write!(f, " case={} accents={}", fold(self.f.case_fold), fold(self.f.accent_fold))?;
-        if let Some(i) = self.stem {
-            write!(f, " stem={}", LANGUAGES[i].0)?;
-        }
-        if let Some(i) = self.stop {
-            write!(f, " stop={}", LANGUAGES[i].0)?;
-        }
-        match self.f.max_token {
-            Some(n) => write!(f, " maxtoken={n}"),
-            None => f.write_str(" maxtoken=none"),
-        }
+        analysis::form::write(self, f)
     }
 }
 
@@ -441,6 +369,25 @@ mod positions {
         assert_eq!(l.terms(&long), [long.clone()]);
         assert_eq!(Analyzer::default().terms(&long).len(), 2, "the field's own analyzer still splits");
         assert_eq!(Analyzer::default().max_token(), Some(256));
+        // every stopword source, mintoken and the long policy are off; folding stays
+        let custom: Analyzer = "standard stop=english stoplist=cat mintoken=5 maxtoken=4 long=discard".parse().unwrap();
+        assert_eq!(custom.literal().terms("The Cat abcdefgh"), ["the", "cat", "abcdefgh"]);
+        // without_stop: stopwords back, stemming, mintoken and the long policy still on
+        let w = custom.without_stop();
+        assert_eq!(w.to_string(), "standard case=fold accents=fold mintoken=5 maxtoken=4 long=discard");
+        assert!(w.terms("the cat").is_empty());
+        let en: Analyzer = "standard stem=english stop=english".parse().unwrap();
+        assert_eq!(en.without_stop().terms("the running"), ["the", "run"]);
+    }
+
+    #[test]
+    fn normalize_follows_accents() {
+        // query patterns are normalized as terms are folded
+        let a: Analyzer = "standard case=preserve accents=ascii".parse().unwrap();
+        assert!(a.folds());
+        assert_eq!((a.normalize("ß"), a.normalize("ﬁ"), a.normalize("É")), ("ss".into(), "fi".into(), "E".into()));
+        let d = Analyzer::default();
+        assert_eq!((d.normalize("ΟΔΟΣ"), d.normalize("Été"), d.lower("Été")), ("οδοσ".into(), "ete".into(), "été".into()));
         assert_eq!(Analyzer::whitespace().max_token(), None);
     }
 
