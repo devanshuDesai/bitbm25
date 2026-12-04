@@ -128,3 +128,9 @@ jieba	56	max-token-cap
 jieba_no_search	56	max-token-cap
 jieba_t2s	56	max-token-cap
 chinese_compatible_t2s	56	max-token-cap
+lindera_zh	56	max-token-cap
+lindera_zh_ws	56	max-token-cap
+lindera_ja	56	max-token-cap
+lindera_ja_nfkc	56	max-token-cap
+lindera_ja_reading	56	max-token-cap
+lindera_ko	56	max-token-cap

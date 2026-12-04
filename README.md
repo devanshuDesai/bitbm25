@@ -320,7 +320,19 @@ make test fixtures.
 | Jieba (`jieba-rs`) and its embedded dictionary (from Python jieba) | `jieba` (feature `jieba`) | MIT | `jieba-MIT.txt` |
 | OpenCC's conversion dictionaries, through `opencc-jieba-rs` | `convert=` (feature `chinese-convert`) | Apache-2.0 (dictionaries), MIT (the crate) | `opencc-dictionaries-Apache-2.0.txt`, `opencc-jieba-rs-MIT.txt` |
 
+| Lindera (`lindera`, `lindera-analysis`) | `lindera_zh`, `lindera_ja`, `lindera_ko` (features `lindera-zh`, `lindera-ja`, `lindera-ko`) | MIT | `lindera-MIT.txt` |
+| IPADIC (mecab-ipadic 2.7.0) | `lindera_ja` | IPADIC's own permissive licence | `ipadic.txt` |
+| mecab-ko-dic 2.1.1 | `lindera_ko` | Apache-2.0 | `ko-dic.txt` |
+| **CC-CEDICT** | `lindera_zh` | **CC BY-SA 4.0** | `cc-cedict-CC-BY-SA-4.0.txt` |
+
 Features that pull in large data are off by default; release packages enable them.
+
+**CC-CEDICT is share-alike.** A build or package that enables `lindera-zh` embeds CC-CEDICT
+(© MDBG, https://cc-cedict.org/, licensed under Creative Commons Attribution-ShareAlike 4.0
+International, https://creativecommons.org/licenses/by-sa/4.0/), and must carry this attribution
+and that licence for the dictionary data; changes to the data must be shared under the same
+licence. The code is not affected. Leave `lindera-zh` out to ship without it: `jieba` and `icu`
+also cover Chinese.
 
 ## License
 

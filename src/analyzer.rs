@@ -104,6 +104,10 @@ impl Analyzer {
             }
             #[cfg(not(feature = "chinese-convert"))]
             Tokenizer::ChineseCompatible { convert: Some(_) } => unreachable!("convert= is refused without chinese-convert"),
+            #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+            Tokenizer::Lindera { lang, nfkc, reading, keep_ws } => {
+                analysis::lindera::lindera(text, lang, nfkc, keep_ws, reading, |w, span| chain.push(w, span))
+            }
             #[cfg(feature = "icu")]
             Tokenizer::Icu => analysis::cjk::icu(text, |w, span| chain.push(w, span)),
             #[cfg(feature = "jieba")]

@@ -17,6 +17,22 @@ pub(crate) struct SourceMap {
 }
 
 impl SourceMap {
+    /// `text` rewritten grapheme cluster by grapheme cluster by `f` (which appends a cluster's
+    /// rewriting to the buffer it is given).
+    #[cfg_attr(not(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko")), allow(dead_code))]
+    pub(crate) fn rewrite(text: &str, mut f: impl FnMut(&str, &mut String)) -> SourceMap {
+        let (mut out, mut chars, mut buf) = (String::with_capacity(text.len()), Vec::new(), String::new());
+        for (at, g) in text.grapheme_indices(true) {
+            buf.clear();
+            f(g, &mut buf);
+            for (i, _) in buf.char_indices() {
+                chars.push((out.len() + i, at..at + g.len()));
+            }
+            out.push_str(&buf);
+        }
+        SourceMap { text: out, chars }
+    }
+
     /// `text` folded (case, then accents as configured), grapheme cluster by grapheme cluster.
     pub(crate) fn fold(text: &str, case: bool, accents: Accents) -> SourceMap {
         let (mut out, mut chars, mut buf, mut tmp) = (String::with_capacity(text.len()), Vec::new(), String::new(), String::new());
@@ -40,7 +56,7 @@ impl SourceMap {
     }
 
     /// The source bytes of the bytes `r` of `text` (a token's range in the rewritten text).
-    #[cfg_attr(not(feature = "chinese-convert"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "chinese-convert", feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko")), allow(dead_code))]
     pub(crate) fn source_of(&self, r: Range<usize>) -> Range<usize> {
         let from = self.chars.partition_point(|c| c.0 < r.start);
         let to = self.chars.partition_point(|c| c.0 < r.end);

@@ -48,6 +48,19 @@ pub(crate) fn not_built(tokenizer: &str, feature: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, Diagnostic::Refused { id: "analyzer-not-built", construct, span: None, values })
 }
 
+/// A Lindera tokenizer's keys; `reading_form=on` is refused for Chinese, whose dictionary has no
+/// readings.
+#[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+fn lindera(keys: &mut Keys, lang: super::Lindera) -> io::Result<(Tokenizer, Filters)> {
+    let nfkc = keys.flag("nfkc")?.unwrap_or(false);
+    let reading = keys.flag("reading_form")?.unwrap_or(false);
+    let keep_ws = keys.flag("keep_whitespace")?.unwrap_or(false);
+    if reading && lang == super::Lindera::Zh {
+        return Err(keys.bad("reading_form", "on", "CC-CEDICT has no readings: reading_form applies to lindera_ja and lindera_ko"));
+    }
+    Ok((Tokenizer::Lindera { lang, nfkc, reading, keep_ws }, Filters::tin()))
+}
+
 /// `convert=`, for the tokenizers that take it.
 fn convert(keys: &mut Keys) -> io::Result<Option<super::cjk::Convert>> {
     let Some(v) = keys.take("convert") else { return Ok(None) };
@@ -111,6 +124,12 @@ pub(crate) fn parse(config: &str) -> io::Result<Analyzer> {
         "chinese_compatible" => (Tokenizer::ChineseCompatible { convert: convert(&mut keys)? }, Filters::tin()),
         #[cfg(feature = "icu")]
         "icu" => (Tokenizer::Icu, Filters::tin()),
+        #[cfg(feature = "lindera-zh")]
+        "lindera_zh" => lindera(&mut keys, super::Lindera::Zh)?,
+        #[cfg(feature = "lindera-ja")]
+        "lindera_ja" => lindera(&mut keys, super::Lindera::Ja)?,
+        #[cfg(feature = "lindera-ko")]
+        "lindera_ko" => lindera(&mut keys, super::Lindera::Ko)?,
         #[cfg(feature = "jieba")]
         "jieba" => {
             let search = keys.flag("search_mode")?.unwrap_or(true);
@@ -265,6 +284,19 @@ pub(crate) fn write(a: &Analyzer, out: &mut fmt::Formatter) -> fmt::Result {
         }
         #[cfg(feature = "icu")]
         Tokenizer::Icu => out.write_str("icu")?,
+        #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+        Tokenizer::Lindera { lang, nfkc, reading, keep_ws } => {
+            out.write_str(match lang {
+                super::Lindera::Zh => "lindera_zh",
+                super::Lindera::Ja => "lindera_ja",
+                super::Lindera::Ko => "lindera_ko",
+            })?;
+            for (on, key) in [(*nfkc, " nfkc=on"), (*reading, " reading_form=on"), (*keep_ws, " keep_whitespace=on")] {
+                if on {
+                    out.write_str(key)?;
+                }
+            }
+        }
         #[cfg(feature = "jieba")]
         Tokenizer::Jieba { search, convert } => {
             out.write_str("jieba")?;

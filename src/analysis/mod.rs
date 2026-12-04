@@ -7,6 +7,8 @@ pub(crate) mod cjk;
 pub(crate) mod fold;
 pub(crate) mod form;
 pub(crate) mod lang;
+#[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+pub(crate) mod lindera;
 pub(crate) mod long;
 pub(crate) mod ngram;
 pub(crate) mod unicode;
@@ -41,10 +43,23 @@ pub(crate) enum Tokenizer {
     /// Jieba's words; in search mode a long word's sub-words too, stacked on it.
     #[cfg(feature = "jieba")]
     Jieba { search: bool, convert: Option<cjk::Convert> },
+    /// Lindera's morphological analysis.
+    #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+    Lindera { lang: Lindera, nfkc: bool, reading: bool, keep_ws: bool },
     /// Character n-grams of the whole folded value, stacked by start.
     Ngram { min: u8, max: u8, prefix_only: bool },
     /// Prefixes of words, stacked by word.
     EdgeNgram { min: u8, max: u8, chars: ngram::TokenChars },
+}
+
+/// Lindera's languages (dictionaries).
+#[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code)] // a build may have one language's dictionary only
+pub(crate) enum Lindera {
+    Zh,
+    Ja,
+    Ko,
 }
 
 /// What `long` does with a term longer than `max_token` bytes.
