@@ -410,6 +410,7 @@ dependencies = [
  "crc32fast",
  "pgrx",
  "pgrx-tests",
+ "serde_json",
 ]
 
 [[package]]
