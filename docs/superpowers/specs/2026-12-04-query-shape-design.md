@@ -739,7 +739,8 @@ Piece 4 (Functions, same wave) edits none of these, except its `mod` lines in `s
 `exec.rs` and `src/lib.rs` in its part B, which runs after this piece merges (piece 4's spec). In
 piece 4's `src/highlight.rs` this piece adds one arm for its new `Query` variant in `leaves()`,
 walking `AtLeast`'s kids as an `OR` (so it is never taken for a pattern by the catch-all); piece 4
-owns the behaviour and replaces it (in its part B).
+owns the file, and keeps this arm (every child marks, Lead's rule). This piece edits nothing in
+`src/span.rs`, which piece 4 owns in wave 3.
 
 ## Left to the builder
 
