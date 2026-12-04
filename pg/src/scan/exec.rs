@@ -355,6 +355,46 @@ impl Inner {
     }
 }
 
+/// The engine's predicate for `tree` under `desc` (`schema` its engine schema), with `values` the
+/// evaluated custom_exprs: unknown leaves (NULL query text among the engine's, or a jsonb path
+/// the descriptor doesn't hold) False with a NOT above them, impure typed jsonb filters True, every
+/// residual True. Returns it with the unknown leaves and each leaf's index among the engine's.
+/// Each engine leaf's text is parsed here first, so that an error points into its own text
+/// (`carets`, by custom_exprs index).
+pub(crate) fn engine_pred(
+    tree: &crate::scan::pred::Tree,
+    values: &[Option<(pg_sys::Datum, pg_sys::Oid)>],
+    desc: &Descriptor,
+    schema: &bitbm25::Schema,
+    impure: &BTreeSet<u16>,
+    carets: &[i32],
+    relation: Option<(pg_sys::Oid, pg_sys::Oid)>,
+) -> (bitbm25::Pred, BTreeSet<u16>, Vec<Option<usize>>) {
+    let text_of = |i: usize| {
+        // SAFETY: an evaluated text datum.
+        values[tree.leaves[i].query as usize].map(|(d, _)| unsafe { <&str as FromDatum>::from_polymorphic_datum(d, false, pg_sys::TEXTOID) }.unwrap_or("").to_owned())
+    };
+    let analyzer_of = |f: u16| {
+        let f = &schema.fields[f as usize];
+        f.search_analyzer.clone().unwrap_or_else(|| f.analyzer.clone())
+    };
+    let unknown: BTreeSet<u16> = tree.leaves.iter().enumerate().filter(|(_, l)| (l.in_tree && values[l.query as usize].is_none()) || Inner::field_of(desc, &l.target).is_none()).map(|(i, _)| i as u16).collect();
+    let cand = tree.pred.candidate(impure, &unknown);
+    let engine_idx = tree.engine_leaf_indexes(&cand);
+    for (i, l) in tree.leaves.iter().enumerate() {
+        if engine_idx[i].is_some() {
+            let text = text_of(i).unwrap_or_default();
+            if let Err(e) = bitbm25::Query::parse_tin(&analyzer_of(Inner::field_of(desc, &l.target).unwrap()), &text) {
+                raise_engine(e, EngineAt::Query { text: &text, cursor: carets[l.query as usize], relation });
+            }
+        }
+    }
+    let field_of = |t: &LeafTarget| Inner::field_of(desc, t);
+    let inputs = crate::scan::pred::Inputs { values, desc, field_of: &field_of, analyzer_of: &analyzer_of };
+    let pred = crate::scan::pred::to_engine(&cand, tree, &inputs).unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
+    (pred, unknown, engine_idx)
+}
+
 /// Starts the search: the expressions evaluated, the index's view, the candidate tree as the
 /// engine's predicate, the mode chosen.
 unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
@@ -368,24 +408,9 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         let desc = view.desc.clone();
         let schema = Arc::new(desc.engine_schema());
         (inner.desc, inner.schema) = (Some(desc.clone()), Some(schema.clone()));
-        inner.unknown = inner.unknown_leaves(&desc);
-        let tree = &inner.private.tree;
-        let cand = tree.pred.candidate(&view.impure, &inner.unknown);
-        inner.engine_idx = tree.engine_leaf_indexes(&cand);
-        // each leaf's text parsed here first, so that an error points into its own text
-        for i in 0..tree.leaves.len() {
-            if inner.engine_idx[i].is_some() {
-                let field = Inner::field_of(&desc, &tree.leaves[i].target).unwrap();
-                let text = inner.query_of(i).unwrap_or_default();
-                if let Err(e) = bitbm25::Query::parse_tin(&inner.search_analyzer(field), &text) {
-                    raise_engine(e, inner.at(&text, i));
-                }
-            }
-        }
-        let field_of = |t: &LeafTarget| Inner::field_of(&desc, t);
-        let analyzer_of = |f: u16| inner.search_analyzer(f);
-        let inputs = crate::scan::pred::Inputs { values: inner.values.as_ref().unwrap(), desc: &desc, field_of: &field_of, analyzer_of: &analyzer_of };
-        let pred = crate::scan::pred::to_engine(&cand, tree, &inputs).unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
+        let relation = Some(((*inner.heap).rd_id, (*inner.index).rd_id));
+        let (pred, unknown, engine_idx) = engine_pred(&inner.private.tree, inner.values.as_ref().unwrap(), &desc, &schema, &view.impure, &inner.carets, relation);
+        (inner.unknown, inner.engine_idx) = (unknown, engine_idx);
         fn raise<T>(e: std::io::Error) -> T {
             raise_engine(e, EngineAt::Other)
         }

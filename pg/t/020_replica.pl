@@ -130,6 +130,22 @@ is($s->(q{SELECT count(*) FROM j WHERE body ==> 'apple'}), '1500', 'and the retr
 like($err, qr/ERROR:\s+40001/, 'count on standby, a flush: cancelled with 40001');
 is($s->(q{SELECT count(*) FROM k WHERE body ==> 'apple'}), '1500', 'and the retry is exact');
 
+# an aggregate on the standby during replayed VACUUM: exact, or 40001
+$p->(qq{
+	CREATE TABLE ka (id int, body text, v int) WITH (vacuum_truncate = off);
+	INSERT INTO ka SELECT g, 'apple ' || g, g FROM generate_series(1, 2000) g;
+	CREATE INDEX ka_idx ON ka USING bitbm25 (body, v) WITH (tokenizer = 'whitespace', dead_percent_threshold = 1);
+});
+$p->('VACUUM ka');
+$p->('DELETE FROM ka WHERE id % 4 = 0');
+$primary->wait_for_replay_catchup($standby);
+my $agg = paused('bitbm25-count-before-vm', "\\set VERBOSITY sqlstate\nSELECT sum(v), count(*) FROM ka WHERE body ==> 'apple'");
+$p->('VACUUM ka');
+$primary->wait_for_replay_catchup($standby);
+($out, $err) = resumed($agg, 'bitbm25-count-before-vm');
+my $want = $s->(q{SELECT sum(v) || '|' || count(*) FROM (SELECT v FROM ka WHERE body ==> 'apple' OFFSET 0) x});
+ok($err =~ /ERROR:\s+40001/ || "$out" eq $want, "aggregate on standby during VACUUM: exact or 40001 ($out$err vs $want)");
+
 # A claim in flight on the primary when the standby takes over. Extending a file is not in the
 # WAL: the claimed blocks, never written, are past the end of the standby's file, though its
 # metapage has them handed out.

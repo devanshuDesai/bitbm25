@@ -13,10 +13,14 @@ setup
 	CREATE TABLE j (id int, body text) WITH (vacuum_truncate = off);
 	INSERT INTO j SELECT g, 'apple ' || g FROM generate_series(1, 2000) g;
 	CREATE INDEX j_idx ON j USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+	CREATE TABLE ka (id int, body text, v int) WITH (vacuum_truncate = off);
+	INSERT INTO ka SELECT g, 'apple ' || g, g FROM generate_series(1, 2000) g;
+	CREATE INDEX ka_idx ON ka USING bitbm25 (body, v) WITH (tokenizer = 'whitespace', dead_percent_threshold = 1);
 }
 setup		{ VACUUM k; }
 setup		{ VACUUM j; }
-teardown	{ DROP TABLE k, j; }
+setup		{ VACUUM ka; }
+teardown	{ DROP TABLE k, j, ka; }
 
 session s1
 setup
@@ -27,6 +31,10 @@ setup
 }
 step s1_count_k	{ SELECT count(*) FROM k WHERE body ==> 'apple'; }
 step s1_count_j	{ SELECT count(*) FROM j WHERE body ==> 'apple'; }
+step s1_sum_ka	{ SELECT sum(v), count(*) FROM ka WHERE body ==> 'apple'; }
+# (with count(*): min and max alone become ordered row scans, Postgres's min/max optimization)
+step s1_min_ka	{ SELECT min(v), max(v), count(*) FROM ka WHERE body ==> 'apple'; }
+step s1_truth_ka	{ SELECT sum(v), count(*), min(v), max(v) FROM (SELECT v FROM ka WHERE body ==> 'apple' OFFSET 0) s; }
 step s1_work	{ SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches; }
 teardown	{ SELECT injection_points_detach('bitbm25-count-before-vm'); }
 
@@ -37,6 +45,9 @@ step s2_delete_j	{ DELETE FROM j WHERE id % 4 = 0; }
 step s2_vacuum_j	{ VACUUM j; }
 # rows that die while still pending
 step s2_churn_k	{ INSERT INTO k SELECT g, 'apple ' || g FROM generate_series(3001, 3100) g; DELETE FROM k WHERE id > 3000; }
+step s2_delete_ka	{ DELETE FROM ka WHERE id % 4 = 0; }
+step s2_vacuum_ka	{ VACUUM ka; }
+step s2_churn_ka	{ INSERT INTO ka SELECT g, 'apple ' || g, g FROM generate_series(3001, 3100) g; DELETE FROM ka WHERE id > 3000; }
 step s2_segments	{ SELECT bitbm25.test_segments('k_idx'::regclass) AS k_segments, bitbm25.test_excluded('k_idx'::regclass) AS k_excluded, bitbm25.test_excluded('j_idx'::regclass) AS j_excluded; }
 
 session s3
@@ -48,3 +59,8 @@ permutation s2_delete_k s1_count_k s2_vacuum_k s3_wake s1_work s2_segments
 permutation s2_delete_j s1_count_j s2_vacuum_j s3_wake s1_work s2_segments
 # flush_by_vacuum
 permutation s2_churn_k s1_count_k s2_vacuum_k s3_wake s1_work s2_segments
+# aggregates: sum while VACUUM excludes rows (subtract), min while it does (run again), sum across
+# a flush (run again); each equals the snapshot's answer (s1_truth_ka)
+permutation s2_delete_ka s1_sum_ka s2_vacuum_ka s3_wake s1_work s1_truth_ka
+permutation s2_delete_ka s1_min_ka s2_vacuum_ka s3_wake s1_work s1_truth_ka
+permutation s2_churn_ka s1_sum_ka s2_vacuum_ka s3_wake s1_work s1_truth_ka
