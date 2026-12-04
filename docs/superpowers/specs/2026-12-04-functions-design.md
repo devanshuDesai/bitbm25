@@ -1,6 +1,6 @@
 # Piece 4: Functions (highlights, snippets, tokenize, scoring controls, inspection)
 
-Date: 2026-12-04. Revision 1. Builds on `2026-12-03-parity-foundation-design.md` (revision 4; "the
+Date: 2026-12-04. Revision 2 (after Grok round 1; changes at the end). Builds on `2026-12-03-parity-foundation-design.md` (revision 4; "the
 foundation"), the wave-2 specs `2026-12-03-query-language-design.md` ("QL"),
 `2026-12-03-analysis-design.md` ("Analysis") and `2026-12-03-covering-design.md`, and on its wave-3
 sibling `2026-12-04-query-shape-design.md` ("Query shape"). Names come from the built branches where
@@ -77,22 +77,29 @@ bitbm25.highlight_ansi(document text, wrap_to integer DEFAULT NULL, query text D
 
 TIN's signatures ([ps-hl]); `text[]` returns each element highlighted. Semantics:
 
-- **Which text is marked.** Exactly the words that produced the match ([ps-hl]: "For `a BEFORE
-  b`, only the `b` occurrences that satisfy the relation are wrapped"), following Lead's
-  `collect_highlight_matches`: a term marks its occurrences; a pattern, fuzzy term or range marks the
-  occurrences of the terms it expanded to (TIN marks `email*`); `AND`, `ALL OF` and `AtLeast` mark
-  what their matching children mark, `OR` and lists only their matching children; `NOT` and the
-  excluded side of a negated relation mark nothing; a span marks its **witnesses**, the slot
+- **Which text is marked.** In a row the query matches, the words its positive parts produced
+  ([ps-hl]: "For `a BEFORE b`, only the `b` occurrences that satisfy the relation are wrapped"),
+  following Lead's `collect_highlight_matches` (`eval.rs`) and 0a's and QL's `highlight` (its test
+  `t0 OR (t1 AND t9)` on `t0 t1` marks both words): a term marks its occurrences; a pattern, fuzzy
+  term or range marks the occurrences of the terms it expanded to (TIN marks `email*`); `AND`, `OR`,
+  lists, `ALL OF` and `AtLeast` mark what each of their children marks, whether or not that child
+  matches by itself; `NOT` and the excluded side of a negated relation mark nothing; a span marks its
+  **witnesses**, the slot
   occurrences of every chain that makes one of its minimal intervals (QL's table: the chain
   Boldi-Vigna's AND< reports for `Ordered`, the chosen intervals for `Unordered`, the interval of
   the kept side and the witnessing intervals of the other side for `ENCLOSES`, `ENCLOSED BY`,
   `OVERLAPPING`, `BEFORE`, `AFTER`, only the kept side for their negations, the inner witnesses for
   `WITHIN`, gap filters and positional filters). A row that doesn't match gets no marks. Marks are
   ranges of the document's bytes from the analyzer's tokens (0a's `for_each_token`), so a stemmed
-  match wraps the whole original word (TIN's `runs` highlights `running`).
+  match wraps the whole original word (TIN's `runs` highlights `running`). Witnesses come from
+  `span::witnesses` (new in `src/span.rs`), which returns, for each minimal interval `span::intervals`
+  yields, the slot occurrences of the chain behind it, built on the same pass (`span::intervals` is
+  QL's, unused until now), so the marks and `span::eval` can't disagree.
 - **Which query.** `query` when given. When NULL, the statement's `==>` predicates on the same
-  expression (see "Binding the statement's query"). Standalone, with no such predicate and no
-  `query`, it raises `highlight-no-query`.
+  expression, each parsed on its own and combined with `OR` at the query level (Lead parses each text
+  and ORs the trees, `operator.rs`; a `^=c` text is parsed whole, its constant ignored for marks);
+  see "Binding the statement's query". With no such predicate and no `query`, it raises
+  `highlight-no-query`.
 - **Which analysis.** For a document bound to an index field: that field's index analyzer for the
   document and its search analyzer for the query (as the scan parses it), its `position_gaps`, and
   for `text[]` its array placement (0a's `field_tokens`). Standalone: the named analysis options,
@@ -106,7 +113,8 @@ TIN's signatures ([ps-hl]); `text[]` returns each element highlighted. Semantics
   touching marks merge into one, whose placeholders list every part involved, space-separated, so
   tags never nest ([ps-hl]). The document text itself is not escaped (TIN doesn't); the docs say to
   escape before display.
-- `highlight_ansi` wraps marks in `ESC[1m`/`ESC[22m` (bold on, off) and, with `wrap_to > 0`,
+- `highlight_ansi` takes the analysis options too (a superset of TIN's signature, for standalone
+  calls), and wraps marks in `ESC[1m`/`ESC[22m` (bold on, off) and, with `wrap_to > 0`,
   rewraps the text at whitespace to that many characters (Unicode scalar values) before marking;
   marks never split.
 
@@ -119,7 +127,8 @@ bool, read_bytes: usize }` (`Mark { range: Range<usize>, parts: Vec<u16> }`). At
   jsonb` returns `{"marks": [[start, end, ["part", ..]], ..], "parts": [..], "truncated": bool,
   "read_bytes": n, "document_bytes": n}` (byte offsets into the document, half-open);
 - every text-returning highlight and snippet function, when a call truncated, raises one NOTICE per
-  statement (a per-backend flag cleared at `ExecutorEnd`), id `highlight-truncated`: DETAIL "only
+  top-level statement (a per-backend flag cleared when the top-level `ExecutorEnd` runs, nesting
+  level 0, so SPI inside the statement doesn't clear it), id `highlight-truncated`: DETAIL "only
   the first <read_bytes> of <document_bytes> bytes of a document were highlighted (the field's
   analyzer stacks tokens)", HINT "use `bitbm25.highlight_info` to see where; highlight an
   expression column with a non-stacking analysis, e.g. `bitbm25.alias(body, 'plain')`".
@@ -128,8 +137,7 @@ bool, read_bytes: usize }` (`Mark { range: Range<usize>, parts: Vec<u16> }`). At
 
 ```sql
 bitbm25.snippet(document text, start_tag text DEFAULT '<b>', end_tag text DEFAULT '</b>',
-                max_num_chars int DEFAULT 150, "limit" int DEFAULT NULL, "offset" int DEFAULT NULL,
-                query text DEFAULT NULL) RETURNS text
+                max_num_chars int DEFAULT 150, query text DEFAULT NULL) RETURNS text
 bitbm25.snippets(document text, start_tag, end_tag, max_num_chars int DEFAULT 150,
                  "limit" int DEFAULT 5, "offset" int DEFAULT 0, sort_by text DEFAULT 'score',
                  query text DEFAULT NULL) RETURNS text[]
@@ -137,41 +145,59 @@ bitbm25.snippet_positions(document text, "limit" int DEFAULT NULL, "offset" int 
                           query text DEFAULT NULL) RETURNS int[][]
 ```
 
-ParadeDB's names and defaults ([pdb-sqlfn]); the query and analysis rules are `highlight`'s.
+ParadeDB's names; the defaults of `snippets` are its highlighting page's ([pdb-hl]: `limit` 5,
+`offset` 0), which its function table lists as NULL; `snippet`'s `limit`/`offset` columns in that
+table have no documented meaning and are left out. The query and analysis rules are `highlight`'s.
+Snippets follow pg_search's actual behaviour, Tantivy's `snippet/mod.rs`, where it differs from
+TIN's highlight rules:
 
-- **Fragments** follow Tantivy's `FragmentAccumulator`: a fragment runs from the start of one
-  token to the end of another and spans at most `max_num_chars` characters (not bytes); a
-  fragment's score is the sum over its marks of `1 / (1 + df)`, `df` the marked term's document
-  frequency in the bound field (Tantivy's `terms_text` weight), or 1 per mark when the call is
-  standalone. `snippet` returns the best fragment (ties: the earliest), with the marks it holds
-  tagged; text that fits whole is returned whole; a document with no mark returns `''` (0a's
-  `snippet`). `snippets` returns non-overlapping fragments, best first (`sort_by => 'score'`) or in
-  document order (`'position'`), then `"offset"` and `"limit"`. `snippet_positions` returns the
-  marks' byte ranges `{start, end}` (half-open, as ParadeDB's example `{{14,19}}`), in document
-  order, after `"offset"` and `"limit"`.
-- ParadeDB does not highlight fuzzy matches ([pdb-hl]); this piece does (TIN's rule above), a
-  superset.
+- **Marks** are the highlight's marks before TIN's merge: only overlapping marks merge, summing
+  their scores (`merge_highlighted`: `last.end > range.start`), so adjacent matches stay two marks.
+  Each mark scores `1 / (1 + df)`, `df` its term's document frequency in the bound field (Tantivy's
+  `terms_text` weight), or 1 when the call is standalone.
+- **Fragments** follow `FragmentAccumulator`: a fragment runs from the start of one token to the end
+  of another, and a token is added while `token.end − fragment.start ≤ max_num_chars` measured in
+  **bytes** of the document, as Tantivy compares its byte offsets (ParadeDB's page says characters;
+  pg_search does bytes, and parity is with what pg_search returns). A fragment's score is the sum of
+  its marks' scores. `snippet` returns the best fragment (ties: the earliest), its marks tagged; text
+  that fits whole is returned whole; a document with no mark returns `''` (0a's `snippet`).
+  `snippets` returns non-overlapping fragments, best first (`sort_by => 'score'`) or in document
+  order (`'position'`), then `"offset"` and `"limit"`. `snippet_positions` returns the marks'
+  byte ranges `{start, end}` (half-open, as [pdb-hl]'s `{{14,19}}`), in document order, after
+  `"offset"` and `"limit"`.
+- ParadeDB does not highlight fuzzy matches ([pdb-hl]); this piece does (TIN's rule), a superset.
 
 ### Binding the statement's query
 
 A highlight or snippet call with `query` NULL finds its query through a planner support function
-(`SUPPORT bitbm25_highlight_support`, `SupportRequestSimplify`, as Lead's `tin_text_support`
-does for `==>`): during planning, when `document` is an expression of one relation, the function
-reads `root->parse`'s `WHERE` quals and collects every `==>` whose left side is `equal()` to
-`document` after `RelabelType`s are stripped, and that does not sit under a `NOT` (Lead: search
-expressions under a `NOT` "contribute neither scoring terms nor highlight marks"). When `document`
-is a Var of a subquery or CTE range-table entry, it follows the Var into that query's target list
-and searches that query's quals the same way (a highlight over a subquery's output finds the `==>`
-inside it); when nothing is found it tries the enclosing levels through `root->parent_root`, with
-outer Vars (`varlevelsup`) matched against their own level. It rewrites the call in place,
-setting `query` to their right sides joined as `(q1) OR (q2)` (a text concatenation expression, so
-Params and stable expressions stay evaluated by Postgres) and appending the index and field as two
-internal arguments (`bitbm25.highlight_bound(document, .., query, index oid, field int2)`), so the
-call's analysis is the field's. DML `RETURNING` is covered because its target list is planned with
-the same `root` ([ps-hl] lists `RETURNING`, `MERGE`, `ON CONFLICT`); a call with no such predicate is
-left alone and raises `highlight-no-query` when run. The index is the one 0b's index choice would
-pick for that leaf (the same eligibility and `retired` rules); `index-settings-conflict` applies as
-there. This needs no edit to `pg/src/scan/plan.rs`.
+(`SUPPORT bitbm25_highlight_support`, `SupportRequestSimplify`, the mechanism Lead's `score_support`
+uses to bind `tin.score`), run when the planner simplifies the call. It returns the call unchanged
+when `req->root` is NULL or `query` is not a NULL constant. Otherwise:
+
+1. **The document's identity.** `strip_implicit_coercions(document)`; a plain `Var` (after clearing
+   `varnullingrels`) is identified by `(varno, varattno, varlevelsup)`, as Lead's `same_operand`
+   does; any other expression by `equal()` (Postgres's `equal` ignores parse locations).
+2. **Where the `==>` may be.** At the call's query level (`root->parse`): the `WHERE` quals, every
+   inner join's `ON` quals, and the `ON` quals of outer joins on the side that can null the
+   document's relation (Lead's `collect_restrictions`); `MERGE`'s action quals
+   (`mergeActionList`, and `mergeJoinCondition` on Postgres 17+) and `ON CONFLICT .. WHERE`
+   (`onConflict->onConflictWhere`) when the statement has them. If the document is a `Var` of a
+   subquery or CTE range-table entry, the search follows it into that query's target list and
+   repeats steps 1 and 2 there. If nothing is found, it repeats at `root->parent_root`, the document's
+   `varlevelsup` reduced by one.
+3. **Which `==>`.** Every `==>` (either operator of 0b) whose left side matches the document and
+   that is not under a `NOT` (Lead: such predicates "contribute neither scoring terms nor highlight
+   marks").
+4. **The rewrite.** The call becomes `bitbm25.highlight_bound(document, begin_tag, end_tag,
+   ARRAY[q1, q2, ..], index oid, field int2, ..)` (and the snippet functions' `_bound` forms): the
+   right sides as an array, each parsed by itself and ORed (step "Which query"), so Params and stable
+   expressions stay Postgres's to evaluate; the index is the one 0b's index choice picks for that leaf
+   (same eligibility, `retired` and `index-settings-conflict` rules).
+
+`RETURNING` lists are planned with the statement's `root`, so a `RETURNING tin.highlight(body)`
+finds the `UPDATE`'s `WHERE`. A call that finds nothing is left alone and raises
+`highlight-no-query` when run. This needs no edit to `pg/src/scan/plan.rs`. Tests cover each place
+in step 2.
 
 ### `tokenize` and `maybe_quote` (TIN)
 
@@ -186,14 +212,15 @@ bitbm25.maybe_quote(term text) RETURNS text
   increments of 0 for stacked tokens and preserved gaps show) and byte ranges (Analysis's source
   map). With `index`, the named field's index analyzer (its search analyzer with `search => true`);
   `field` names an index column or a `bitbm25.alias` name, and `path` a jsonb sub-field; `field` is
-  required when the index has several text fields (`tokenize-field-ambiguous`, whose HINT lists
-  them). With no index, TIN's named options and defaults (`tokenizer`, `case_folding`,
+  required when the index has several text fields (`field-ambiguous`, whose HINT lists them; the
+  same rule and id apply to `explain_query`, `score_inspect` and `more_like_this`). With no index, TIN's named options and defaults (`tokenizer`, `case_folding`,
   `accent_folding`, `long_tokens`, `max_token_bytes`, `graphemes`, `position_gaps`, `stemmer`
   unset) plus Analysis's options, resolved by 0b's and Analysis's text-field option resolution in
   `pg/src/options.rs`; options beside `index` raise `tokenize-options-with-index`. TIN returns
   `setof text`; the first column here is the token, so `SELECT token FROM bitbm25.tokenize(..)`
   gives TIN's output.
-- `maybe_quote` returns `term` unchanged when QL's parser reads it as one plain term with the same
+- `maybe_quote` returns `''` for `''` (which matches nothing, as TIN says of empty input), and
+  otherwise returns `term` unchanged when QL's parser reads it as one plain term with the same
   text, and otherwise `"..."` with `\` before every `"`, `\`, `_`, `[`, `]` (QL's phrase escapes),
   so `bitbm25.maybe_quote('AND')` is `"AND"` as in TIN ([ps-functions]).
 
@@ -215,8 +242,9 @@ returning the same content as indented text for people:
   agent can call it on any text.
 - **`bitbm25.index_info(index)`**: the options as stored and as built (0b's descriptor and
   metapage: per field its analyzers, k1, b, positions, gaps; per column its kind, type, typmod,
-  collation; the order field; discovered jsonb paths), the extension version that built it,
-  `retired`, the generation, segments (count; per segment rows, excluded rows, bytes and schema
+  collation; the order field), the extension version that built it,
+  `retired`, the discovered jsonb paths (the first 1,000 and their count; piece 7's discovery
+  limits bound them), the generation, segments (count; per segment rows, excluded rows, bytes and schema
   identity, the first 64 listed and totals for the rest), the pending list (rows, bytes, against
   `max_mutable_segment_size`), merge debt (excluded fraction against `dead_percent_threshold`),
   metapage claims against capacity, and the cache files (bytes, count). 0b's `test_*` counters it
@@ -229,14 +257,144 @@ returning the same content as indented text for people:
   `include_str!` from `pg/docs/errors/<id>.md`, so it matches the installed version (rustc's
   `--explain`); an unknown id returns the list of ids.
 
-### More like this (ParadeDB)
+### Docs for agents
+
+`pg/docs/llms.txt` indexes every docs page (README sections, one line per error page, one per
+function) as ParadeDB's `llms.txt` does; `pg/docs/agent-skill/SKILL.md` teaches TINQL (with the
+tsquery table), the switches, the error catalog and the inspection functions, with "when results
+look wrong, run `explain_query`; when a query is slow, run `EXPLAIN (ANALYZE)` and `index_info`".
+A regression test checks every function in the extension has a docs page and every page is listed.
+
+## Part B (after Query shape merges)
+
+The foundation puts query-time k1/b, elision and `max_score` in this piece and says Functions "only
+adds SQL functions and highlight", so that it can run beside Query shape, which owns
+`pg/src/scan/exec.rs`. These controls need the scan (a score is bound to it), so part B runs after
+Query shape merges and before piece 5 starts: the reason for the rule (no two pieces editing
+`exec.rs` at once) holds, and part B edits only the named functions listed under "File ownership".
+
+### Scoring controls (TIN)
+
+`bitbm25.score` gains TIN's named arguments ([ps-scoring]); the declaration in `pg/src/sql.rs`
+(part A's file) is replaced by the one below, and 0b's lookup of it, `score_function()` in
+`pg/src/scan/mod.rs`, which `is_score_of` and `bind_scores` call, looks up the new argument list:
+
+```sql
+bitbm25.score(tid, dense_ratio real DEFAULT NULL, k1 real DEFAULT NULL, b real DEFAULT NULL,
+              term_add text[] DEFAULT NULL, term_replace text[] DEFAULT NULL) RETURNS real
+bitbm25.max_score(tid) RETURNS real
+bitbm25.explain_score(tid) RETURNS jsonb
+bitbm25.score_inspect(index regclass, query text, dense_ratio real DEFAULT NULL,
+                      term_add text[] DEFAULT NULL, term_replace text[] DEFAULT NULL,
+                      field text DEFAULT NULL, path text[] DEFAULT NULL)
+  RETURNS TABLE (term text, weight real)
+```
+
+**The relation's scoring policy.** TIN keeps `dense_ratio`, `term_add` and `term_replace`
+identical across the `tin.score` calls on one relation and lets only `k1` and `b` differ
+([ps-scoring]: "must be written identically in every call"), refuses `tin.score` beside
+`tin.full_score` on one relation, and gives `tin.max_score(tid)` the relation's policy with the
+index's `k1` and `b` (Lead's `score_support`). Here likewise: every `score` call bound to one scan
+has the same `dense_ratio`, `term_add` and `term_replace` (all NULL is the default policy, TIN's
+`full_score` rule), else `score-options-differ`; `k1` and `b` may differ per call; `max_score` and
+`explain_score` follow the policy with the fields' own `k1` and `b`.
+
+- `dense_ratio` (finite, `≥ 0`): a term is dense when `df_f ≥ dense_ratio × N_f` in its field
+  (statistics over every part, as the score uses); a dense term contributes nothing unless pinned
+  (Query shape's `Query::pinned_terms`: an explicit `^`, "`^1.0` counts") or named by `term_add`.
+  With `dense_ratio` given, the index's `score_stop_words` also apply (below); `dense_ratio > 1`
+  disables elision but keeps stop words, as TIN's does. `bitbm25.score(ctid, dense_ratio => 0.1)`
+  is TIN's default `tin.score`. A row with no scored term scores exactly 0.
+- `k1`, `b`: the BM25 parameters for this call (TIN's domains: `k1 ∈ [0, 10000]`, `b ∈ [0, 1]`),
+  applied to every field the call scores; NULL inherits the field's.
+- `term_add`, `term_replace` follow Lead's `compile_scoring_terms` once per scoring group, which here
+  is a field (Lead's group is an index, and its `==>` predicates share one term set): each listed
+  text is analyzed with the field's index analyzer; a term in `score_stop_words` (when the policy
+  applies them) is skipped; with `term_add`, a term already scored by a leaf on that field keeps its
+  weight and is pinned, and an absent one is added with weight 1, pinned; with `term_replace`, the
+  field's leaves score only these terms, weight 1, pinned. An added or replacing term contributes
+  once per row per field, where some leaf on that field is TRUE (an extra pseudo-leaf per field, so
+  two TRUE leaves don't count it twice). Matching is unchanged. The two together raise
+  `score-option-conflict`.
+- Out-of-domain values raise `score-option-out-of-range`. Options are constants or parameters
+  (TIN: "statement-constant"), evaluated once per execution.
+
+**How it runs.** `bind_scores` (0b, `plan.rs`) binds every call as it binds `score` today; a call
+with any option non-NULL is bound to `bitbm25.score_variant_bound(tid, K, V)`, `V` indexing a new
+`Private.variants: Vec<Variant>` (each option a `custom_exprs` index), and `max_score(tid)` to
+`bitbm25.max_score_bound(tid, K)`. Two cases:
+
+- *The policy drives the scan* when it has `dense_ratio` and neither `term_add` nor `term_replace`.
+  The scan's `Search` is built with the dense and stop-word terms' weights set to 0 by a new
+  `Search::without_scoring(self, drop: impl Fn(u16, &str) -> bool) -> Search` (`src/lib.rs`):
+  matching is unchanged and every bound is recomputed with the dropped terms at 0, so pruning stays
+  exact and the scan gets the speed TIN's elision is for. `is_score_of` accepts that variant's bound
+  call as the score pathkey. Calls of that policy with the fields' own `k1`/`b` read the scan's
+  score; calls with other `k1`/`b` are rescored.
+- *Otherwise* (term edits, or `k1`/`b` overrides) each variant is **rescored** per returned row and
+  stored by TID beside the score (0b's `above` map), so a call above a Sort or Limit reads it as
+  `score_bound` reads scores; ordering by it sorts above the scan (unpruned, execution class).
+
+`src/rescore.rs` (new) rescores a row: it walks the scan's engine `Pred` as 0a's oracle scores
+(`Eval::score` in `src/oracle.rs`): a TRUE leaf adds its contributions, `And`, `Or` and `Not` recurse,
+a `DisMax` adds only its best child holding a TRUE leaf, scored apart; leaf truths are the scan's for
+the row. A leaf's contributions are, over its weighted terms after the policy, `w·idf·tf·(k1+1)/(tf
++ k1·(1 − b + b·len/avglen))` from the row's text in that field (the indexed expression evaluated on
+the returned slot: `text` as is, `text[]` as its elements, a jsonb sub-field as `#>>` of its path,
+each analyzed by `field_tokens` with the field's index analyzer, giving `tf` and the length), the
+index's `CollectionStats` taken once at scan start (`Search::stats`), and the call's `k1`/`b`; a
+constant leaf adds its constant; the per-field pseudo-leaf adds its terms. All go into one `f64`,
+rounded once to `f32`, in the oracle's order.
+
+**`max_score`** ([ps-scoring]): the highest score of the relation's policy (fields' own `k1`/`b`)
+among rows the snapshot sees where the scan's candidate predicate is TRUE (Lead takes it over the
+documents its `==>` searches match, not other quals). Computed once per execution, on first call:
+when the scan's `Search` computes that score (the default policy, or a policy that drives the scan),
+by a best-first `cursor()` over a clone of the scan's `Search` (`Search` is `Clone`), fetching each
+row under the snapshot until the first visible one; otherwise, or in Query shape's multi-source
+plans, by scoring every candidate. NULL when there is no candidate.
+
+**`explain_score`** ([pdb-score] `pdb.explain_score`): bound like `score`; returns, for the row,
+`{"value": <the score>, "leaves": [{"field", "query", "weighting", "truth", "terms": [{"term",
+"weight", "tf", "length", "avglen", "n", "df", "idf", "k1", "b", "contribution"}], "sum"}], "sum":
+.., "arithmetic": "f64 reference"}` from `rescore`'s numbers, dis-max children marked as taken or
+not. Keys are documented and may grow, as ParadeDB says of its own.
+
+**`score_inspect`** ([ps-scoring] `tin.score_inspect`): the terms a `score` call with this policy
+would score for `query` on that field and their weights (Query shape's additive rule; minus stop
+words and dense terms when `dense_ratio` is given; then `term_add`/`term_replace` as above, which
+never re-add a stop word), without scanning, in term order. TIN's default `dense_ratio` is 0.10
+because `tin.score` elides by default; here it is NULL, matching `bitbm25.score`'s default (call 4),
+and the docs page says so.
+
+**`score_stop_words`** ([ps-indexes]): an index-level option (`WITH (score_stop_words = 'the,a')`),
+comma-separated stored terms, never analyzed, applied when the policy has `dense_ratio` (TIN applies
+them in `tin.score`, not `tin.full_score`). Matching, counting and phrases are unaffected. It is
+parsed in `pg/src/options.rs` and read from the index's reloptions at query time; it is never written
+into 0b's descriptor (`descriptor.rs`'s `encode` writes only what it lists, as it leaves out
+`retired`), so the fingerprint `check_built_with` compares doesn't change and `ALTER INDEX .. SET
+(score_stop_words = ..)` takes effect on the next statement without a rebuild.
+
+### Function markers
+
+| Functions | Volatility | Parallel |
+|---|---|---|
+| `highlight`, `highlight_ansi`, `highlight_info`, `tokenize` (no `index`), `maybe_quote` | `IMMUTABLE` | `SAFE` |
+| `highlight_bound` and the snippet `_bound` forms, `snippet*` (they read `df`), `tokenize` (with `index`), `explain_query*`, `index_info*`, `more_like_this`, `score_inspect`, `explain_error` | `STABLE` | `SAFE` (read-only reads of the index; `index_info` `RESTRICTED`, it reads the cache directory of the leader's data directory view) |
+| `score`, `score_bound`, `score_variant_bound`, `max_score`, `max_score_bound`, `explain_score` | `STABLE` | `UNSAFE` (they read the scan's state in this backend; piece 5 revisits them when it moves scores into the scan's output columns) |
+| `verify`, `cache_bytes` | `VOLATILE` | `UNSAFE` |
+
+The support function is attached with `SUPPORT` and is never called at execution.
+
+### More like this (ParadeDB; part B, since its text uses Query shape's boosts)
 
 ```sql
 bitbm25.more_like_this(index regclass, document text, field text DEFAULT NULL,
                        path text[] DEFAULT NULL, min_term_frequency int DEFAULT 1,
                        min_doc_frequency int DEFAULT 1, max_doc_frequency int DEFAULT NULL,
                        max_query_terms int DEFAULT 25, min_word_length int DEFAULT 0,
-                       max_word_length int DEFAULT NULL, stopwords text[] DEFAULT NULL) RETURNS text
+                       max_word_length int DEFAULT NULL, boost_factor real DEFAULT 1.0,
+                       stopwords text[] DEFAULT NULL) RETURNS text
 ```
 
 It returns TINQL, so the search is an ordinary `==>`, as TINQL is the only query language:
@@ -254,111 +412,19 @@ ORDER BY bitbm25.score(ctid) DESC LIMIT 10;
   `stopwords`; each is scored `tf × idf`, `idf` BM25's (Tantivy's `idf` in `bm25.rs`, which its
   `MoreLikeThis` uses); the best `max_query_terms` (ties: the term's bytes ascending) are kept.
   ParadeDB's defaults ([pdb-mlt]: no frequency or length exclusions, 25 terms).
-- Text: a list `[w1 w2 ..]` (any of, ParadeDB's matching rule "at least one term"), each `w` the
-  first source word in the document that produced the term, quoted with `maybe_quote`, kept only if
-  the search analyzer turns it back into exactly that one term (checked; a word that doesn't, as
-  under n-grams, is replaced by the next candidate). So the `==>` matches the rows holding any kept
-  term and scores them by BM25. No terms: `''`, which matches nothing.
+- Text: a list `[w1^b1 w2^b2 ..]` (any of, ParadeDB's matching rule "at least one term"), each `w`
+  the first source word in the document that produced the term, quoted with `maybe_quote`, kept
+  only if the search analyzer turns it back into exactly that one term (checked; a word that
+  doesn't, as under n-grams, is replaced by the next candidate), and each boosted `bi = score_i ×
+  boost_factor / best_score` (Tantivy's `create_query`: a boosted `Should` per term), written as
+  Query shape's `^` with the shortest decimal that parses back to the same `f32`; `boost_factor =>
+  NULL` writes no boosts. The leaf then scores `Σ bi·BM25(ti)` over the kept terms the row holds,
+  which is what Tantivy's boolean query of boosted term queries scores. No terms: `''`, which
+  matches nothing.
+- `field` is required when the index has several text fields (`field-ambiguous`).
 - ParadeDB's form by key (`pdb.more_like_this(3)`) and its JSON document map to a subquery and to one
   call per field joined by `OR` (documented). It is `STABLE` (it reads the index's statistics), so
   the planner evaluates it once per execution as a stable right side (0b).
-
-### Docs for agents
-
-`pg/docs/llms.txt` indexes every docs page (README sections, one line per error page, one per
-function) as ParadeDB's `llms.txt` does; `pg/docs/agent-skill/SKILL.md` teaches TINQL (with the
-tsquery table), the switches, the error catalog and the inspection functions, with "when results
-look wrong, run `explain_query`; when a query is slow, run `EXPLAIN (ANALYZE)` and `index_info`".
-A regression test checks every function in the extension has a docs page and every page is listed.
-
-## Part B (after Query shape merges)
-
-### Scoring controls (TIN)
-
-`bitbm25.score` gains TIN's named arguments ([ps-scoring]), replacing 0b's one-argument
-declaration in `pg/src/sql.rs`:
-
-```sql
-bitbm25.score(tid, dense_ratio real DEFAULT NULL, k1 real DEFAULT NULL, b real DEFAULT NULL,
-              term_add text[] DEFAULT NULL, term_replace text[] DEFAULT NULL) RETURNS real
-bitbm25.max_score(tid, ...the same arguments...) RETURNS real
-bitbm25.explain_score(tid) RETURNS jsonb
-bitbm25.score_inspect(index regclass, query text, dense_ratio real DEFAULT NULL,
-                      term_add text[] DEFAULT NULL, term_replace text[] DEFAULT NULL,
-                      field text DEFAULT NULL, path text[] DEFAULT NULL)
-  RETURNS TABLE (term text, weight real)
-```
-
-With every option NULL, `score` is today's: the scan's pruned score, `tin.full_score`'s rule. A
-non-NULL option makes a **variant**; TIN's arguments and meaning:
-
-- `dense_ratio`: a term is dense when its `df_f ≥ dense_ratio × N_f` in its field (statistics over
-  every part, as the score uses), and a dense term contributes nothing unless pinned (Query shape's
-  `Query::pinned_terms`: an explicit `^`, "`^1.0` counts") or added by `term_add`; with
-  `dense_ratio` given, the index's `score_stop_words` also apply (below). `dense_ratio > 1` disables
-  elision but keeps stop words, as TIN's does. `bitbm25.score(ctid, dense_ratio => 0.1)` is TIN's
-  default `tin.score`. A row with no scored term scores exactly 0.
-- `k1`, `b`: the BM25 parameters for this call (TIN's domains: `k1 ∈ [0, 10000]`, `b ∈ [0, 1]`,
-  else `score-option-out-of-range`), applied to every field the call scores; NULL inherits the
-  field's.
-- `term_add`: terms added to each TRUE leaf's scored set, analyzed with that leaf's field's index
-  analyzer (Lead's `TermSetEdit::analyzed_with`), pinned, weight 1 (added to a term already
-  present). `term_replace`: the scored set becomes these terms, pinned, weight 1. Both are TIN's;
-  together they raise `score-option-conflict`. Matching is unchanged by either.
-- Options must be constants or parameters (TIN: "statement-constant"), evaluated once per
-  execution; different calls in one statement may differ (TIN: "`k1` and `b` may differ between
-  `tin.score` calls").
-
-**How variants run.** `bind_scores` (0b, `pg/src/scan/plan.rs`) binds a variant call to its scan as
-it binds `score`, to `bitbm25.score_variant_bound(tid, K, V)`, `V` indexing a new
-`Private.variants: Vec<Variant>` (each option a `custom_exprs` index). The scan computes each
-variant for every row it returns and stores it by TID beside the score (0b's `above` map), so a
-call above a Sort or Limit reads it as `score_bound` reads scores. A variant is computed by
-`src/rescore.rs` (new): for each leaf TRUE on the row (the scan's leaf values), the row's text in
-that field (the indexed expression on the returned slot, analyzed by `field_tokens` with the field's
-index analyzer, giving `tf` and the length), the index's `CollectionStats` taken once at scan start
-(`Search::stats`), the leaf's weights (`positive_weighted`, then elision, stop words, `term_add`,
-`term_replace`), and the variant's k1 and b. Each contribution is `w·idf·tf·(k1+1)/(tf +
-k1·(1 − b + b·len/avglen))`, added depth-first to one `f64` accumulator, rounded once to `f32`:
-0a's oracle formula and order (`oracle::Searcher::score`). A constant leaf contributes its constant.
-Variants are unpruned: ordering by one sorts above the scan, so its cost grows with the matches
-(execution class, reported).
-
-**One variant can drive the scan.** When the statement orders by `score_variant_bound(ctid, K, V)`
-(the pathkey test `is_score_of` in `plan.rs` accepts it), and `V` has only `dense_ratio` (and so stop
-words) with the fields' own k1 and b and neither `term_add` nor `term_replace`, the scan's `Search`
-is built with those terms' weights set to 0, by a new `Search::without_scoring(self, drop:
-impl Fn(u16, &str) -> bool) -> Search` (`src/lib.rs`): matching is unchanged and every bound is
-recomputed with the dropped terms at 0, so pruning stays exact and gets the speed TIN's elision is
-for. The default `score` in the same statement is then computed by `rescore` with no options.
-Pruned equals unpruned: the variant's order is the engine's order over the same weights.
-
-**`max_score`** ([ps-scoring]): the highest score of the call's kind (default or variant) among rows
-the snapshot sees where the scan's candidate predicate is TRUE (Lead takes it over the documents its
-`==>` searches match, not other quals). It is computed once per execution, on first call: for the
-default score, by a best-first `cursor()` over a clone of the scan's `Search` (the same parts and
-predicate), fetching each row under the snapshot until the first visible one, whose score it is
-(usually one fetch); for a variant, or in a multi-source plan (Query shape), by scoring every
-candidate. NULL when there is no candidate.
-
-**`explain_score`** ([pdb-score] `pdb.explain_score`): bound like `score`; returns, for the row,
-`{"value": <the scan's score>, "leaves": [{"field", "query", "weighting", "truth", "terms": [{"term",
-"weight", "tf", "length", "avglen", "n", "df", "idf", "k1", "b", "contribution"}], "sum"}]}`, the
-same numbers `rescore` uses (so its `sum` may differ from `value` in the last bits; it says
-`"arithmetic": "f64 reference"`). Keys are documented and may grow, as ParadeDB says of its own.
-
-**`score_inspect`** ([ps-scoring] `tin.score_inspect`): the terms a `score` call with these options
-would score for `query` on that field and their weights (Query shape's additive rule; minus stop
-words and dense terms when `dense_ratio` is given; plus pinned and added terms), without scanning,
-in term order. TIN's default `dense_ratio` is 0.10 because TIN's `tin.score` elides by default; here
-it is NULL, matching `bitbm25.score`'s default (call 4).
-
-**`score_stop_words`** ([ps-indexes]): an index-level option (`WITH (score_stop_words = 'the,a')`),
-comma-separated stored terms, never analyzed, left out of a variant's sum when `dense_ratio` is given
-(TIN applies them in `tin.score`, not `tin.full_score`). Matching, counting and phrases are
-unaffected. It is read at query time, so `ALTER INDEX .. SET (score_stop_words = ..)` takes effect on
-the next statement without a rebuild; 0b's `check_built_with` (`plan.rs`) skips it as it skips
-`retired`, and it is outside the schema fingerprint.
 
 ## Storage and format
 
@@ -372,8 +438,8 @@ None. `score_stop_words` is a catalog option read at query time, not stored in i
 - Variants (`dense_ratio`, `k1`, `b`, `term_add`, `term_replace`): **execution class**. The switch
   is the argument itself, per call (TIN's surface), rather than a GUC: a variant costs nothing unless
   written, and a GUC would change scores of statements that don't ask (call 3). Unpruned variants
-  cost an analysis per returned row and a Sort; a `dense_ratio` variant that drives the scan is
-  pruned.
+  cost an analysis per returned row and a Sort; a policy with `dense_ratio` and no term edits
+  drives the scan and is pruned.
 - `score_stop_words`: an index option with no stored bytes and no cost unless a variant uses it.
 
 ## Exactness
@@ -383,10 +449,11 @@ None. `score_stop_words` is a catalog option read at query time, not stored in i
   each node's witnesses from QL's `span::brute` and the boolean rules above); a row that the scan
   returns always has its match marked, because the highlight evaluates the query with the same
   `Matcher` the recheck uses.
-- Variants: `rescore` equals the oracle's arithmetic bit for bit (same formula, same accumulation
-  order, tested on random leaves and options); a `dense_ratio` variant that drives the scan is
-  pruned equal to unpruned (0a's rule) and equal to `rescore` within the score contract's tolerance
-  (`max(1e-5·|s|, GAMMA·Σ|contributions|)`, 0a's `check_ranking_mass`).
+- Variants: `rescore` equals 0a's oracle (`Eval::score`, dis-max included) bit for bit given the
+  same leaf truths and weights (same formula, same accumulation order; tested on random predicates
+  and options); a policy that drives the scan is pruned equal to unpruned (0a's rule) and equal to
+  `rescore` within the score contract (`max(1e-5·max(|s|, 1), GAMMA·mass)`, 0a's
+  `check_ranking_mass`).
 - `max_score` equals the maximum of the same score over the candidate rows visible to the snapshot.
 - `explain_query` and `score_inspect` report what the scan does: they parse with the same search
   analyzer, expand with the same `expand`, weigh with the same functions.
@@ -397,24 +464,27 @@ Ids with a page each in `pg/docs/errors/<id>.md`:
 
 | Id | SQLSTATE | When | HINT |
 |---|---|---|---|
-| `highlight-no-query` | 42P10 | a highlight or snippet call with no `query` and no `==>` on the same expression | pass `query => '<tinql>'`, or call it on the column the `==>` searches |
+| `highlight-no-query` | 42601 | a highlight or snippet call with no `query` and no `==>` on the same expression | pass `query => '<tinql>'`, or call it on the column the `==>` searches |
 | `highlight-options-conflict` | 22023 | analysis options on a bound call differ from the field's | drop the options; the field's analysis applies |
 | `highlight-truncated` | (NOTICE) | a stacking analyzer's input was cut | see "Truncation" |
-| `tokenize-field-ambiguous` | 42P10 | `index` with several text fields and no `field` | DETAIL lists the fields; pass `field => '<name>'` |
+| `field-ambiguous` | 42702 | `index` with several text fields and no `field` (`tokenize`, `explain_query`, `score_inspect`, `more_like_this`) | DETAIL lists the fields; pass `field => '<name>'` |
 | `tokenize-options-with-index` | 22023 | analysis options beside `index` | drop the options or the index |
 | `score-option-out-of-range` | 22023 | `k1`, `b` or `dense_ratio` outside its domain | DETAIL: the domain |
 | `score-option-conflict` | 22023 | `term_add` with `term_replace` | keep one |
+| `score-options-differ` | 42601 | two `score` calls on one relation with different `dense_ratio`, `term_add` or `term_replace` | DETAIL: the two calls' options; write them identically (only `k1` and `b` may differ) |
 | `snippet-option-invalid` | 22023 | `max_num_chars < 1`, negative `limit`/`offset`, `sort_by` not `score` or `position` | DETAIL: the valid values |
 | `mlt-option-invalid` | 22023 | a negative count or `min_doc_frequency > max_doc_frequency` | DETAIL: the values |
 
-`score-unbound` (0b) covers `max_score`, variants and `explain_score` outside a scan.
+`score-unbound` (0b) covers `max_score`, variants and `explain_score` outside a scan. Every HINT
+ends with `See bitbm25 error <id>.`, which 0b's `Diag` appends.
 
 ## Speed risks and gate workloads
 
 Risks: none on default paths (every function is called explicitly; part B's `bind_scores` change
 adds one comparison per bound call at planning, and the scan computes variants only when a plan has
-some). Per-piece gate: the foundation's workloads on the instruction-count instrument, each within
-0.5% of `main` at the branch point; the wave's wall-clock container gate is piece 5's. Added
+some). Per-piece gate: as piece 5's spec (`2026-12-04-execution-scale-design.md`, section 1)
+defines it for every piece from wave 3 on (instructions retired, each foundation workload within
+1.005× of `main` at the branch point); the wave's wall-clock gate is piece 5's per-wave run. Added
 workloads (top 10, 1 and 8 clients, Wikipedia) against pg_search where it has the feature:
 
 | Ours | pg_search |
@@ -426,22 +496,28 @@ workloads (top 10, 1 and 8 clients, Wikipedia) against pg_search where it has th
 | `more_like_this` then top 10 | `pdb.more_like_this(id)` top 10 |
 | `ORDER BY bitbm25.score(ctid, dense_ratio => 0.1) LIMIT 10` (pruned) and `k1 => 2` (unpruned) | none; reported against our default score |
 | `bitbm25.tokenize` of a 10 kB text | `paradedb.tokenize` |
+| top 10 with `bitbm25.score(ctid) / bitbm25.max_score(ctid)` | none (TIN only) |
+| `bitbm25.score_inspect` of a 20-term query; `highlight_ansi(body, 80)` on top 10 | none (TIN only) |
 
 ## Tests
 
 - `tests/functions.rs` (engine): highlight marks against `highlight::brute` on random TINQL over
   random rows (both gap modes, arrays, stacked tokens); `$QUERY_PART` rendering; truncation flags
   past `2^20` stacked tokens; fragments and their scores against a direct implementation of
-  Tantivy's rule; `rescore` against the oracle bit for bit with and without options; `without_scoring`
+  Tantivy's rule (byte limits, overlap-only merges, multibyte text); `rescore` against the oracle
+  bit for bit with and without options, dis-max included; `without_scoring`
   pruned equal to exhaustive and equal to `rescore` within the contract.
 - `pg/src/functions_tests.rs` (new): every function's SQL surface; bound and standalone highlights
-  (subquery, CTE, `RETURNING`, `NOT` excluded, several `==>` on one column, `text[]`, jsonb
-  sub-field, `bitbm25.alias` field); `highlight-no-query`; snippets' `limit`, `offset`, `sort_by`;
+  (subquery, CTE, `RETURNING`, `MERGE` actions, `ON CONFLICT .. WHERE`, inner `JOIN .. ON`, the
+  nullable side of an outer join, `NOT` excluded, several `==>` on one column, a `^=c` text,
+  `text[]`, jsonb sub-field, `bitbm25.alias` field, `t0 OR (t1 AND t9)` marking both words); `highlight-no-query`; snippets' `limit`, `offset`, `sort_by`;
   `explain_query` on every node kind and on a syntax error; `index_info` against `test_*` counters;
   `verify(deep => false)`; `explain_error` for every id in the catalog; `more_like_this` returning
-  text that re-parses to the chosen terms; variants (each option, NULL options, two variants and the
-  default in one statement, above a Sort and a Limit, a variant driving the scan and EXPLAIN showing
-  its pathkey), `max_score` (default, variant, multi-source), `explain_score`, `score_inspect`,
+  text that re-parses to the chosen terms and boosts; variants (each option, NULL options, two
+  `k1`/`b` variants of one policy in one statement, `score-options-differ`, term edits on two TRUE
+  leaves of one field counted once, a stop word in `term_add` not re-added, above a Sort and a Limit,
+  a policy driving the scan and EXPLAIN showing its pathkey), `max_score` (default policy, elided
+  policy, multi-source), `explain_score`, `score_inspect`,
   `score_stop_words` changed by `ALTER INDEX` without REINDEX.
 - **SQL oracle** (open-search-bench): variant scores (k1/b overrides, dense elision, stop words,
   `term_add`, `term_replace`) from its own BM25 over the heap's texts, compared within the contract;
@@ -458,7 +534,7 @@ workloads (top 10, 1 and 8 clients, Wikipedia) against pg_search where it has th
 
 - From 0a: `Analyzer::for_each_token`, `field_tokens`, `TextValue`, `PositionGaps`, `Query`,
   `Matcher`, `expand`, `Search::stats`/`cursor`/`in_schema`, `CollectionStats`, `Segment::verify`,
-  `Segment::verify_deep`, `oracle::Searcher::score` (the formula and order `rescore` follows),
+  `Segment::verify_deep`, the oracle's `Eval::score` (the formula and order `rescore` follows),
   `highlight::{highlight, snippet}`.
 - From QL: `span::intervals`, `span::brute`, QL's escapes and keyword table (for `maybe_quote`),
   `Query::parse_tin_field`, `pg/src/tinql.rs`'s `parse`.
@@ -466,58 +542,83 @@ workloads (top 10, 1 and 8 clients, Wikipedia) against pg_search where it has th
   options and their resolution in `pg/src/options.rs`.
 - From Query shape (part B): `Query::positive_weighted` (additive), `Query::pinned_terms`,
   `Query::parse_tin_leaf`, multi-source plans (for `max_score`).
-- From 0b: `bind_scores`, `Private`, `is_score_of`, `check_built_with`, `Inner` (`above`, `last`,
+- From 0b: `bind_scores`, `Private`, `is_score_of`, `score_function` (`pg/src/scan/mod.rs`),
+  `descriptor.rs`'s `encode` (which `score_stop_words` stays out of), `Inner` (`above`, `last`,
   `slot`, `evaluate_leaf`), `score_bound`, `view::open_view`, the descriptor and metapage readers,
   `verify::verify`, `cache::index_dir`, `am::open_bitbm25_index`, `diag::Diag`, `raise_engine`.
 
 ## File ownership (wave 3)
 
 Part A owns: `src/highlight.rs` (QL and Analysis edited it in wave 2; this piece now owns it; Query
-shape adds only a compile arm for `AtLeast`), `src/span.rs`'s new `span::witnesses` function only,
+shape adds only an arm for `AtLeast`, which part B replaces with the witness-aware rule once both
+have merged), `src/span.rs`'s new `span::witnesses` function only,
 `src/explain.rs` (new: `explain_query`'s engine half over `expand` and `Search::stats`, one `mod`
 line in `src/lib.rs`), `tests/functions.rs`; in `pg/`: `src/sql.rs` (0b's declarations of `verify`,
-`cache_bytes`, `score` move or change here), `src/functions.rs` (new: highlights, snippets,
-`tokenize`, `maybe_quote`, `more_like_this`, the support function; one `mod` line in
+`cache_bytes` change here; part B replaces `score`'s), `src/functions.rs` (new: highlights,
+snippets, `tokenize`, `maybe_quote`, the support function, and in part B `more_like_this`; one `mod`
+line in
 `src/lib.rs`), `src/inspect.rs` (new: `explain_query`, `index_info`, `explain_error`),
 `src/functions_tests.rs` (new), `t/033_lead_functions.pl` (new), `docs/llms.txt`,
 `docs/agent-skill/`, the pages of its ids, its rows in `src/diag.rs`; in open-search-bench, a new
 `bench/sql_oracle_scores.py` and its workload files.
 
 Part B owns: `src/rescore.rs` (new, one `mod` line), and edits only these in other pieces' files:
-in `src/lib.rs`, the new `Search::without_scoring`; in `pg/src/scan/plan.rs`, `bind_scores`,
-`is_score_of`, `check_built_with` and `Private`'s new `variants` field; in `pg/src/scan/exec.rs`,
-the per-row variant store beside `above`, `max_score` and the `Search` the scan builds when a
-variant drives it; in `pg/src/options.rs`, the `score_stop_words` option.
+in `src/lib.rs`, the new `Search::without_scoring`; in `src/highlight.rs`, the `AtLeast` arm; in
+`pg/src/scan/mod.rs`, `score_function`'s argument list; in `pg/src/scan/plan.rs`, `bind_scores`,
+`is_score_of` and `Private`'s new `variants` field; in `pg/src/scan/exec.rs`, the per-row variant
+store beside `above`, `max_score` and the `Search` the scan builds when a policy drives it; in
+`pg/src/options.rs`, the `score_stop_words` option (parsed, never encoded into the descriptor).
 
-Query shape edits none of part A's files; part B starts from Query shape's merged `plan.rs` and
+Query shape edits none of part A's files except one arm in `highlight.rs`'s `leaves()` for its new
+`Query::AtLeast` (walking the kids as an `OR`), which part A replaces with the witness rule; part B starts from Query shape's merged `plan.rs` and
 `exec.rs`, and piece 5 starts after part B merges.
 
 ## Left to the builder
 
 The witness extraction inside `span::witnesses`; fragment-building details beyond Tantivy's rule;
 `highlight_ansi`'s wrapping algorithm; the layout of the `_text` twins; the order of keys in the
-`jsonb` outputs; how the support function walks enclosing query levels; message wording.
+`jsonb` outputs; message wording.
 
 ## Calls made without the user
 
-1. **Highlights mark only children that matched** (Lead's `collect_highlight_matches`), where 0a's
-   `highlight` marks every positive term of an `OR` part; and fuzzy matches are marked, which
-   ParadeDB doesn't do.
-2. **Snippet fragments are scored as Tantivy scores them** (`1/(1+df)` per mark), so ParadeDB users
-   see the same best fragment; standalone calls count marks.
+1. **Highlights follow Lead and 0a** (every positive part marks, matched or not, inside a matching
+   row; spans mark witnesses); fuzzy matches are marked, which ParadeDB doesn't do.
+2. **Snippets follow what pg_search does, Tantivy's code**: windows in bytes (ParadeDB's docs say
+   characters), overlap-only merges, `1/(1+df)` per mark; standalone calls count marks.
 3. **Scoring variants are per-call arguments, not GUCs**: the foundation's table names a GUC as the
    execution-class switch; here the argument is the switch, because it is per statement in TIN and a
    GUC would change the scores of statements that don't ask.
 4. **`score_inspect`'s default `dense_ratio` is NULL** (our `score`'s default), not TIN's 0.10.
-5. **Variants are unpruned except a `dense_ratio`-only variant that orders the scan**, which runs
-   pruned with dense terms weighted 0.
+4a. **One scoring policy per relation**, as TIN: `dense_ratio`, `term_add`, `term_replace` equal in
+   every `score` call on a relation (only `k1`/`b` vary); term edits apply once per field, where
+   Lead's group is an index.
+5. **Variants are unpruned except a policy with `dense_ratio` and no term edits**, which drives the
+   scan pruned with dense and stop-word terms weighted 0.
 6. **`max_score` ignores heap-only quals**: it is the best among the index predicate's visible
    matches, as Lead computes it, so `score / max_score` can stay below 1 when a residual drops the
    best row.
-7. **`more_like_this` returns TINQL** (a list of surface words), not a query object, and works per
-   text field; non-text columns are left to SQL.
+7. **`more_like_this` returns TINQL** (a boosted list of surface words, Tantivy's boosts), not a
+   query object, and works per text field; non-text columns are left to SQL; it lands in part B
+   because its text uses Query shape's `^`.
 8. **The highlight's statement query comes from a planner support function**, which binds `==>`
    predicates at the same or an enclosing query level by equal expressions; a highlight in a query
    level that cannot see the `==>` needs `query =>`.
 9. **Inspection functions return `jsonb` and a `_text` twin**, and `explain_query` returns parse
    errors as data rather than raising.
+
+## Revision 2: what changed and why
+
+Grok round 1 (NOT ALIGNED, 10 blocking): highlights mark every positive part, as Lead's
+`collect_highlight_matches` and 0a do; term edits follow Lead's `compile_scoring_terms` once per
+field, keep existing weights and skip stop words; one scoring policy per relation and
+`max_score(tid)` with TIN's signature, following the policy; `rescore` walks the `Pred` as the
+oracle's `Eval::score` does (dis-max included), with the contract's real tolerance; the statement
+query's search is specified (identity by `varno`/`varattno` after `strip_implicit_coercions`, `JOIN
+.. ON`, outer-join sides, `MERGE`, `ON CONFLICT`, texts kept as an array, NULL `root`); snippets
+follow Tantivy's code (byte windows, overlap-only merges); `more_like_this` gets Tantivy's boosts and
+moves to part B; part B's edits named in full (`score_function` in `scan/mod.rs`; `score_stop_words`
+kept out of the descriptor, so `check_built_with` needs no change) and justified against the
+foundation's wave rule; volatility and parallel markers for every function; SQLSTATEs `42601` and
+`42702`. Minors: `dense_ratio`'s domain, HINT suffix, `snippets` defaults, jsonb paths capped in
+`index_info`, `field-ambiguous` for every function, `maybe_quote('')`, more workloads, the NOTICE flag
+at nesting level 0, `span::witnesses` built on `span::intervals`.
