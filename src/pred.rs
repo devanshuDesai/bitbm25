@@ -310,6 +310,11 @@ pub(crate) fn collapse(p: Pred) -> (Pred, Collapsed) {
         Pred::Or(ps) => (false, ps),
         _ => return (p, Collapsed::No),
     };
+    // nothing to fold (an empty OR stays, matching nothing), or more leaves than `Cursor::leaves`
+    // numbers without the general path
+    if !(2..=64).contains(&ps.len()) {
+        return (p, Collapsed::No);
+    }
     // Under OR a row can hold a leaf's terms without the leaf matching (a phrase, an AND), and
     // only matching leaves score: folded, those terms would score. So OR folds only leaves that
     // match exactly where they hold one of their terms.
@@ -339,7 +344,7 @@ pub(crate) fn collapse(p: Pred) -> (Pred, Collapsed) {
     fn flat(q: Query, and: bool, out: &mut Vec<Query>) {
         match q {
             Query::And(mut qs) | Query::Or(mut qs) if qs.len() == 1 => flat(qs.pop().expect("one"), and, out),
-            Query::And(qs) if and => qs.into_iter().for_each(|q| flat(q, and, out)),
+            Query::And(qs) if and && !qs.is_empty() => qs.into_iter().for_each(|q| flat(q, and, out)),
             Query::Or(qs) if !and => qs.into_iter().for_each(|q| flat(q, and, out)),
             q => out.push(q),
         }

@@ -1403,6 +1403,70 @@ mod fused {
         }
     }
 
+    /// Review C1: rows holding no term score a constant; once the heap is full they must still
+    /// be read, to win ties by id. The later part holds the lower ids.
+    #[test]
+    fn constant_rows_tie_across_parts() {
+        let (s, mut rows, _) = setup();
+        rows.truncate(400);
+        for (i, r) in rows.iter_mut().enumerate() {
+            r.id = if i < 200 { 1_000 + i as u64 } else { i as u64 - 200 };
+            r.texts[0] = Some(vec!["w".into()]);
+            r.excluded = false;
+        }
+        let parts: Vec<Part> = rows.chunks(200).map(|c| build_rows(&s, c)).collect();
+        let all = Pred::Leaf { field: 0, query: Query::All, weight: Weighting::Constant(1.0) };
+        for p in [all.clone(), Pred::Or(vec![all, leaf(1, t("t1"))])] {
+            let search = Search::new(parts.clone(), p.clone()).unwrap();
+            let want = oracle::search(&rows, &s, &p, &[]);
+            for k in [1, 5, 50] {
+                let got = search.top_k(k).unwrap();
+                assert_eq!(got, oracle::top_k_exhaustive(&search, k).unwrap(), "{p:?} k={k}");
+                oracle::check_ranking(&got, &want, k).unwrap_or_else(|e| panic!("{p:?}: {e}"));
+            }
+        }
+    }
+
+    /// Review I1, I2: empty ANDs and ORs fold to what they mean, not to a panic or to rows.
+    #[test]
+    fn empty_folds() {
+        let (s, rows, parts) = setup();
+        for p in [Pred::Or(vec![]), Pred::Or(vec![Pred::Or(vec![])]), Pred::And(vec![leaf(0, t("t1")), leaf(0, Query::And(vec![]))]), Pred::Or(vec![leaf(0, t("t1")), leaf(0, Query::Or(vec![Query::And(vec![])]))])] {
+            let search = Search::new(parts.clone(), p.clone()).unwrap();
+            assert_eq!(search.count(&mut AllVisible).unwrap(), oracle::search(&rows, &s, &p, &[]).len() as u64, "{p:?}");
+        }
+    }
+
+    /// Review M1: an AND fold of more than 64 leaves still numbers every leaf.
+    #[test]
+    fn wide_and_fold_numbers_every_leaf() {
+        let (s, _, _) = setup();
+        let words: Vec<String> = (0..70).map(|i| format!("w{i}")).collect();
+        let row = bitbm25::oracle::Row { id: 7, texts: vec![Some(words.clone()), None], values: vec![Value::Null, Value::Null], excluded: false };
+        let part = build_rows(&s, std::slice::from_ref(&row));
+        let p = Pred::And(words.iter().map(|w| leaf(0, t(w))).collect());
+        let search = Search::new(vec![part], p).unwrap();
+        let mut cur = search.cursor();
+        assert!(cur.next().is_some());
+        assert_eq!(cur.leaves().len(), 70);
+    }
+
+    /// Review M2: a fold that would nest one level too deep runs unfolded, not refused.
+    #[test]
+    fn fold_never_deepens_past_the_limit() {
+        let (s, rows, parts) = setup();
+        // an OR-rooted query 64 deep: Or[t1, And[t2, Or[t1, And[t2, ...]]]]
+        let mut q = t("t1");
+        for d in 0..62 {
+            q = if d % 2 == 0 { Query::And(vec![t("t2"), q]) } else { Query::Or(vec![t("t1"), q]) };
+        }
+        let deep = Query::Or(vec![t("t3"), q]);
+        let p = Pred::And(vec![leaf(0, deep.clone()), leaf(0, t("t9"))]);
+        Search::new(parts.clone(), Pred::Leaf { field: 0, query: deep, weight: Weighting::Bm25 }).expect("the leaf alone is accepted");
+        let search = Search::new(parts, p.clone()).expect("so is the AND of it");
+        assert_eq!(search.count(&mut AllVisible).unwrap(), oracle::search(&rows, &s, &p, &[]).len() as u64);
+    }
+
     #[test]
     fn same_field_leaves() {
         let (s, rows, parts) = setup();

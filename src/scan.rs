@@ -1253,9 +1253,12 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
     *s.leaf_tri.get_mut() = vec![Tri::default(); plan.leaves.len()];
     let (idx, blocks) = (seg.idx, seg.idx.blocks());
     let field_of: Vec<u16> = plan.terms.iter().map(|t| t.0).collect();
-    let mut any = [0u64; WINDOW as usize];
+    // (the window shrinks so these stay within 4 MB however many terms the query has)
+    let present = seg.terms.iter().flatten().count().max(1) + plan.leaves.len();
+    let window = (WINDOW as usize).min((4 << 20) / (8 * present)).max(64) as u32;
+    let mut any = vec![0u64; window as usize];
     // per leaf, each block's bound in the window, then the tree's: skips blocks before any lookup
-    let mut leaf_bounds = vec![vec![0f64; WINDOW as usize]; plan.leaves.len()];
+    let mut leaf_bounds = vec![vec![0f64; window as usize]; plan.leaves.len()];
     let windowed = prune && matches!(ranker, Ranker::Score(_)) && plan.upper > 0.0;
     // MaxScore: per term the most it adds to a row here, and the constants a row may get with no
     // term; once the heap is full, rows holding only the terms whose sums can't reach the
@@ -1275,14 +1278,14 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
         }
     }
     // each term's rows in the window's blocks: read once, so a block's terms aren't looked up
-    let mut rows_of = vec![vec![0u64; WINDOW.min(blocks) as usize]; seg.terms.len()];
+    let mut rows_of: Vec<Vec<u64>> = seg.terms.iter().map(|t| if t.is_some() { vec![0u64; window.min(blocks) as usize] } else { Vec::new() }).collect();
     let mut by_most: Vec<usize> = (0..seg.terms.len()).filter(|&j| seg.terms[j].is_some()).collect();
     by_most.sort_by(|&a, &b| most[a].total_cmp(&most[b]));
-    for b0 in (0..blocks).step_by(WINDOW as usize) {
+    for b0 in (0..blocks).step_by(window as usize) {
         if (seg.stop)() {
             return;
         }
-        let b1 = (b0 + WINDOW).min(blocks);
+        let b1 = (b0 + window).min(blocks);
         let n = (b1 - b0) as usize;
         let any = &mut any[..n];
         // the whole window first, from the terms' stretch bytes: often nothing in it can qualify
@@ -1325,7 +1328,9 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
                 t.p.or_into(b0, &mut w[..n]);
             }
         }
-        let lazy = plan.needs_term || theta.is_some();
+        // rows holding no essential term are skipped only if what they can score without one
+        // (the constants and the other terms) misses the threshold: `essential` checks the sum
+        let lazy = plan.needs_term || theta.is_some_and(|t| floor * (1.0 + 1e-5) < t);
         if lazy {
             any.fill(0);
             for &j in essential {
@@ -1370,7 +1375,7 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
                 }
             }
             for (j, w) in rows_of.iter().enumerate() {
-                let m = w[(b - b0) as usize];
+                let m = w.get((b - b0) as usize).copied().unwrap_or(0);
                 s.cur[j] = (m != 0).then_some((m, UNKNOWN));
                 s.masks[j] = m;
             }

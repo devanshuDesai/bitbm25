@@ -350,7 +350,11 @@ impl Search {
         let k1p1 = |f: u16| views.iter().find_map(|(s, _)| s.fields.get(f as usize)).map_or(2.2, |fd| fd.stats.params.k1 + 1.0);
         let original = pred::simplify(pred);
         // leaves on one field under one AND or OR: one leaf, the fast path, when that is exact
-        let (simple, collapsed) = pred::collapse(original.clone());
+        let (simple, collapsed) = match pred::collapse(original.clone()) {
+            // folded one level deeper than the limit: run it unfolded
+            (Pred::Leaf { query, .. }, c) if c != pred::Collapsed::No && query.check().is_err() => (original.clone(), pred::Collapsed::No),
+            folded => folded,
+        };
         // one BM25 leaf ANDed with column filters: the leaf's path, the filters fused in
         let (simple, filters): (Pred, Vec<Filter>) = match simple {
             Pred::And(ps) if ps.iter().filter(|p| matches!(p, Pred::Leaf { weight: Weighting::Bm25, .. })).count() == 1 && ps.iter().all(|p| matches!(p, Pred::Leaf { weight: Weighting::Bm25, .. } | Pred::Filter(_))) => {
