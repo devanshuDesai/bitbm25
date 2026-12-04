@@ -87,7 +87,7 @@ From 0a's stub commit `3bee086` on `found-engine-0a` (`src/lib.rs`, `src/value.r
 
 Asks to 0a (Task 0), with what 0a's plan already answers:
 - (a) Statistics for a predicate without running it: answered by `Search::in_schema(..).stats()`.
-- (b) A leaf's matching fraction under term independence (`Query::estimate(&CollectionStats, field) -> f64`): not in 0a's plan. Fallback: the extension treats the leaf as an OR of its terms, `1 − Π(1 − df/N)`, and the README notes the over-estimate for AND.
+- (b) A leaf's matching fraction: 0a declined `Query::estimate`. 0b computes it in `scan/cost.rs` from the public `Query` enum and `CollectionStats.fields[f]` (`rows`, `df`): Term `df/N`, And the product, Or `1 − Π(1 − p)`, Not `1 − p`, Boost the inner query, Phrase the AND product (an upper bound), All 1, and a pattern the OR over its matching df keys.
 - (c) Rechecking multi-valued text the way the index does: answered by `Matcher::matches_value`.
 - (d) Threshold and cursor semantics: answered by `Cursor::tuple()` and the trait `SharedThreshold`. `bounded()` follows the cursor's own refill rules, plus the host's threshold, which comes only from k accepted rows (0a's Task 12). In one backend, with the Limit directly above the scan, the threshold changes nothing; it exists for piece 5's parallel workers.
 - (e) Per-row leaf values: answered by `Cursor::leaves()`.
@@ -869,7 +869,7 @@ This task is tests only. It pins the spec's "Statistics and scoring" from the ho
 - Test: `pg/src/plan_tests.rs`
 
 **Interfaces:**
-- Consumes: `Search::stats()` and `Query::estimate` (or fallback (b)).
+- Consumes: `Search::stats()` and the independence estimate of answer (b).
 - Produces:
   - `bitbm25_match_sel(internal, oid, internal, int4) RETURNS float8`. When the left side matches an eligible index's field and the right side is a Const:
     - it uses a per-backend statistics cache keyed by (index relfilelocator, generation of the segments). It opens the segments' parts only on a miss, and never builds the pending segment: pending rows count toward N with no terms;
@@ -920,7 +920,6 @@ This task is tests only. It pins the spec's "Statistics and scoring" from the ho
     - R3's float bound and the intermediate-overflow case;
     - the sign of a zero in min/max and in group keys;
     - the order-field choice (R2);
-    - fallback (b) if in use.
 - [ ] **Step 2: Run** `cargo test -p pg_bitbm25 every_error_id_has_page`. Expected: PASS.
 - [ ] **Step 3: Commit.** `git commit -m "pg: README for the index shape, switches and agents"`
 
