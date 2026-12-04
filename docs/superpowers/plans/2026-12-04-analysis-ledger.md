@@ -13,6 +13,7 @@
 | 8 ICU, Jieba, OpenCC | a3d72d0 | done | jieba-rs pinned to 0.10.3 (ParadeDB 0.26.6's, found in its binary); all ParadeDB cases match |
 | 10 Synonyms | 6402a38 | done | brute-force check on 500 random rule sets |
 | 9 Lindera | (this commit) | done | lindera 6.2.0 (ParadeDB 0.26.6's); OpenCC moved to ParadeDB's fork (rev 9dd99ec): crates.io 0.9.0 pins rayon =1.10, Lindera needs ^1.12. With every feature all 71 ParadeDB cases run and match but for listed differences |
+| 11 Speed | (this commit) | done | instruction-count gate PASSED (below); analysis_bench numbers in README |
 | 10 fix (security review) | 21b1361, ba5a650 | done | synonym alternatives deduplicated with a set on load; oversized runs refused before building; 4097-alternative cap per left side |
 
 ## Findings and rulings during execution
@@ -35,3 +36,25 @@ Verdict NOT READY (3 blocking); all fixed in the fix-pass commit:
 5. Major: unmatched tokens of one word (`wi-fi`, `東京`) stay one quoted word, which TINQL reads as a phrase as it reads the typed word.
 Minors fixed: `convert=` is `analyzer-not-built` only on the tokenizers that take it; Lindera dictionaries are checked at parse; `trim=on` shrinks ranges; README table; `SourceMap::fold` via `rewrite`; tighter round-trip test; Lindera forms in the degenerate-text test with a no-overlap property for the word tokenizers. Merge order: piece 1+2 (520e04f) before this piece, or `main` gets `parses_patterns` red.
 Rulings recorded: `stoplist=` caps (64 KiB canonical, 10,000 words), regex window, synonym left side 256 words.
+
+## Parent rulings
+
+- **Per-piece speed gate by instruction counts** (parent, 2026-12-04, as for piece 1+2): `scripts/engine-instr.py` compares `7b39232` with this head, five alternating runs, medians, for whitespace (today's gate configuration) and `standard case=fold accents=fold maxtoken=256`: the build (`/usr/bin/time -l` instructions retired) and the gate's query workloads (or, and, phrase x top10, count; counted in process, open and verify left out, `examples/bench.rs` from piece 1+2's 80a21c4). Pass: queries <= +1.0%, build <= +3%. The wall-clock paired gate runs once per wave on the stacked branches.
+- **No dataset downloads**: CJK and Thai numbers use the multilingual fixture corpus repeated; Wikipedia samples are a follow-up for the user.
+- **Merge order**: piece 1+2 before this piece (`parses_patterns`).
+- **Task 12 (pg/) waits for 0b.**
+
+## Task 11 results
+
+Instruction-count gate (`/Volumes/ExternalData/gate-an/instr.log`), 250k docs, 5 alternating runs, medians, candidate / 7b39232 (spread is the min..max of the per-run ratios):
+
+| Config | build | and/count | and/top10 | or/count | or/top10 | phrase/count | phrase/top10 |
+|---|---|---|---|---|---|---|---|
+| whitespace | 1.0167 (1.0147..1.0177) | 0.9985 | 0.9985 | 0.9993 | 0.9996 | 0.9997 | 0.9996 |
+| standard | 0.4059 (0.4056..0.4059) | 1.0030 | 0.9977 | 0.9997 | 0.9857 | 1.0003 | 1.0019 |
+
+Every workload passes (queries <= 1.010, build <= 1.03); segments are byte-identical for both configurations. The whitespace build's +1.7% is the pipeline's per-token bookkeeping (increments, the plain-path checks) over a no-copy word.
+
+bench_v2 (wall clock, one pass each, two pairs in opposite order): per-workload ratios swing 0.85..1.25 with run order, so they are noise: the query code is unchanged by this piece. Files: `/Volumes/ExternalData/gate-an/v2-*.txt`.
+
+Binary size: `examples/bench` 3.58 MB against 3.13 MB at 7b39232 (+0.44 MB: the stopwords-iso lists, Lucene's folding table, general-category tables, tantivy-stemmers); with every analysis feature the analysis example is 170 MB (debuginfo included), almost all dictionaries.

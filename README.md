@@ -305,6 +305,35 @@ Not yet:
 - **Background merging:** merges run inside `commit` and block adds, though not queries.
 - **Query language:** proximity and slop, fields, boosts, ranges, facets; TIN's dense-term elision.
 
+## Analysis speed
+
+Measured on an M4 laptop with other builds running (`examples/analysis_bench`, the median of three
+passes; wall clock, so noisy). Tokens per second through `for_each_token`, and the bytes of a segment
+built without positions:
+
+| Corpus | Analyzer | MB/s | M tokens/s | Segment bytes |
+|---|---|---|---|---|
+| English Wikipedia, 100k docs | `standard` (TIN's default) | 204 | 34.5 | 24.4 M |
+| | `whitespace` | 312 | 52.8 | 24.4 M |
+| | `standard stem=english stop=english` | 40 | 4.0 | 19.7 M |
+| | `simple`, `source_code` | 282-291 | 48-49 | 24.4 M |
+| | `regex` (`\w+`) | 125 | 21.2 | 24.4 M |
+| | `ngram ngram=3,3` | 65 | 65.3 | 52.7 M |
+| | `edge_ngram ngram=2,10` | 104 | 67.8 | 80.3 M |
+| | `icu` | 167 | 28.2 | 24.4 M |
+| CJK and Thai lines, 100k | `standard` | 56 | 13.9 | 1.17 M |
+| | `chinese_compatible` | 30 | 4.8 | 1.01 M |
+| | `icu` | 4.9 | 0.6 | 1.00 M |
+| | `jieba` (search mode) / `search_mode=off` | 34 / 55 | 9.8 / 14.9 | 1.49 M / 1.29 M |
+| | `chinese_compatible convert=t2s` | 14 | 2.2 | 1.01 M |
+| | `lindera_zh` / `lindera_ja` / `lindera_ko` | 33 / 25 / 24 | 3.7 / 3.5 / 3.7 | 0.93 / 0.98 / 1.06 M |
+
+Against the engine before this analysis work (`7b39232`), by instructions retired (five alternating
+runs, medians; `scripts/engine-instr.py`): building a 250k-document segment with the default
+`standard` analyzer takes 0.41x the instructions, with `whitespace` 1.017x; every query workload is
+within 0.986-1.003x. Segment bytes are identical for this corpus. pg_search comparisons for the same
+features come with the extension's options.
+
 ## Analysis data licences
 
 Analysis code and data from other projects, each under its own licence; full texts are in

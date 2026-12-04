@@ -9,7 +9,9 @@
 //!                                                       (best of $REPS passes, default 1),
 //!                                                       appended to <dump> as kind, mode, query, ms
 //!
-//! Query lines are `kind<TAB>words`, kind `or`, `and` or `phrase`.
+//! Query lines are `kind<TAB>words`, kind `or`, `and` or `phrase`. `MODE=top10|count` runs one
+//! mode only and `WARM=0` skips the untimed pass: the instruction-count gate runs each workload
+//! alone under `/usr/bin/time -l`.
 
 use std::io::{BufRead, BufReader, Write};
 use std::sync::Arc;
@@ -78,8 +80,8 @@ fn run(seg: &str, queries: &str, dump: &str) -> std::io::Result<()> {
         }
     }
     let searches: Vec<(String, Vec<Search>)> = sets.into_iter().map(|(k, qs)| (k, qs.into_iter().filter_map(|q| Search::new(parts.clone(), q).ok()).collect())).collect();
-    // one untimed pass: page cache and allocator warm
-    for (_, ss) in &searches {
+    // one untimed pass: page cache and allocator warm (WARM=0 skips it, for instruction counts)
+    for (_, ss) in searches.iter().filter(|_| std::env::var("WARM").map_or(true, |w| w != "0")) {
         for s in ss {
             std::hint::black_box(s.top_k(10)?);
             std::hint::black_box(s.count(&mut AllVisible)?);
@@ -89,7 +91,9 @@ fn run(seg: &str, queries: &str, dump: &str) -> std::io::Result<()> {
     let reps: usize = std::env::var("REPS").ok().and_then(|r| r.parse().ok()).unwrap_or(1);
     let mut out = String::new();
     for (kind, ss) in &searches {
-        for mode in ["top10", "count"] {
+        // MODE=top10 or MODE=count runs one of the two (for instruction counts per workload)
+        for mode in ["top10", "count"].into_iter().filter(|m| std::env::var("MODE").map_or(true, |w| w == *m)) {
+            let before = instructions();
             for (i, s) in ss.iter().enumerate() {
                 let mut best = f64::INFINITY;
                 for _ in 0..reps {
@@ -103,7 +107,28 @@ fn run(seg: &str, queries: &str, dump: &str) -> std::io::Result<()> {
                 }
                 out.push_str(&format!("{kind}\t{mode}\t{i}\t{best:.6}\n"));
             }
+            // the workload's instructions alone (the segment's open and verify left out)
+            if let (Some(a), Some(b)) = (before, instructions()) {
+                println!("instructions\t{kind}/{mode}\t{}", b - a);
+            }
         }
     }
     std::fs::OpenOptions::new().create(true).append(true).open(dump)?.write_all(out.as_bytes())
+}
+
+/// Instructions this process has retired so far (macOS `proc_pid_rusage`, `ri_instructions`).
+#[cfg(target_os = "macos")]
+fn instructions() -> Option<u64> {
+    extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+    }
+    let mut info = [0u64; 64]; // rusage_info_v4 is 296 bytes; its ri_instructions is word 31
+    // SAFETY: the buffer is larger than rusage_info_v4 (flavor 4)
+    let ok = unsafe { proc_pid_rusage(std::process::id() as i32, 4, info.as_mut_ptr()) } == 0;
+    ok.then_some(info[31])
+}
+
+#[cfg(not(target_os = "macos"))]
+fn instructions() -> Option<u64> {
+    None
 }
