@@ -532,29 +532,57 @@ impl Dict {
     }
 }
 
+/// The entries of a dictionary of `n` entries (strictly ascending), `entry(i)` giving each:
+/// with `w`, written; without, their length and the index of every 16th computed. Front coding
+/// shares a prefix with the entry before only when both are at most `BIG_ENTRY` bytes. Only the
+/// entry before is held.
+pub(crate) fn write_dict<'e>(n: usize, entry: &dyn Fn(usize) -> io::Result<Cow<'e, [u8]>>, mut w: Option<&mut dyn Write>) -> io::Result<(usize, Vec<u64>)> {
+    let (mut body, mut idx) = (0usize, Vec::with_capacity(if w.is_none() { n.div_ceil(16) } else { 0 }));
+    let mut prev: Option<Cow<[u8]>> = None;
+    let body_bytes = |w: &mut Option<&mut dyn Write>, b: &[u8], body: &mut usize| -> io::Result<()> {
+        if let Some(w) = w.as_deref_mut() {
+            w.write_all(b)?;
+        }
+        *body += b.len();
+        Ok(())
+    };
+    for i in 0..n {
+        let e = entry(i)?;
+        if i % 16 == 0 {
+            idx.push(body as u64);
+            body_bytes(&mut w, &(e.len() as u32).to_le_bytes(), &mut body)?;
+            body_bytes(&mut w, &e, &mut body)?;
+        } else {
+            let p = prev.as_deref().unwrap_or(&[]);
+            let shared = if e.len() > BIG_ENTRY || p.len() > BIG_ENTRY { 0 } else { e.iter().zip(p).take_while(|(a, b)| a == b).count() };
+            body_bytes(&mut w, &(shared as u32).to_le_bytes(), &mut body)?;
+            body_bytes(&mut w, &((e.len() - shared) as u32).to_le_bytes(), &mut body)?;
+            body_bytes(&mut w, &e[shared..], &mut body)?;
+        }
+        prev = Some(e);
+    }
+    Ok((body, idx))
+}
+
+/// A dictionary's whole bytes, header included, for `n` entries.
+pub(crate) fn dict_len(n: usize, body: usize) -> usize {
+    16 + n.div_ceil(16) * 8 + body
+}
+
+/// Writes a planned dictionary: header, index, then the entries.
+pub(crate) fn write_planned_dict<'e>(n: usize, body: usize, index: &[u64], entry: &dyn Fn(usize) -> io::Result<Cow<'e, [u8]>>, w: &mut dyn Write) -> io::Result<()> {
+    w.write_all(&(n as u64).to_le_bytes())?;
+    w.write_all(&(body as u64).to_le_bytes())?;
+    index.iter().try_for_each(|x| w.write_all(&x.to_le_bytes()))?;
+    write_dict(n, entry, Some(w)).map(drop)
+}
+
 /// The bytes of a dictionary of `entries` (strictly ascending).
 pub(crate) fn dict_bytes<E: AsRef<[u8]>>(entries: &[E]) -> Vec<u8> {
-    let mut body = Vec::new();
-    let mut index = Vec::with_capacity(entries.len().div_ceil(16) * 8);
-    for (i, e) in entries.iter().enumerate() {
-        let e = e.as_ref();
-        if i % 16 == 0 {
-            index.extend((body.len() as u64).to_le_bytes());
-            body.extend((e.len() as u32).to_le_bytes());
-            body.extend_from_slice(e);
-            continue;
-        }
-        let prev = entries[i - 1].as_ref();
-        let shared = if e.len() > BIG_ENTRY || prev.len() > BIG_ENTRY { 0 } else { e.iter().zip(prev).take_while(|(a, b)| a == b).count() };
-        body.extend((shared as u32).to_le_bytes());
-        body.extend(((e.len() - shared) as u32).to_le_bytes());
-        body.extend_from_slice(&e[shared..]);
-    }
-    let mut out = Vec::with_capacity(16 + index.len() + body.len());
-    out.extend((entries.len() as u64).to_le_bytes());
-    out.extend((body.len() as u64).to_le_bytes());
-    out.extend(index);
-    out.extend(body);
+    let entry = |i: usize| Ok(Cow::Borrowed(entries[i].as_ref()));
+    let (body, index) = write_dict(entries.len(), &entry, None).expect("in memory");
+    let mut out = Vec::with_capacity(dict_len(entries.len(), body));
+    write_planned_dict(entries.len(), body, &index, &entry, &mut out).expect("in memory");
     out
 }
 
@@ -586,10 +614,12 @@ pub(crate) enum Pick {
     Tag(u16),
 }
 
-/// A keyword column's dictionary as an encoder takes it: its bytes, and each keyword's code.
+/// A keyword column's dictionary as an encoder takes it: its length in bytes, how to write it,
+/// and the code of element `j` (0 for a scalar) of row `i`, whose bytes are given.
 pub(crate) struct DictPlan<'d> {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) code: &'d dyn Fn(&[u8]) -> Option<u64>,
+    pub(crate) len: usize,
+    pub(crate) write: &'d dyn Fn(&mut dyn Write) -> io::Result<()>,
+    pub(crate) code: &'d dyn Fn(usize, usize, &[u8]) -> Option<u64>,
 }
 
 /// Writes column `spec` of `src`'s values into its four sections (offsets, values, summary
@@ -599,10 +629,10 @@ pub(crate) fn encode(spec: &ColumnSpec, src: &dyn Source, dict: Option<&DictPlan
     let [w_offs, w_vals, w_soffs, w_sums] = out;
     let rows = src.len();
     let tag = coded_tag(&spec.kind).filter(|_| !forced_plain() || pick != Pick::Smallest);
-    // a value's code: a dictionary's, or its kind's
-    let code = |v: &Value| -> Option<u64> {
+    // element `j` of row `i`'s code: a dictionary's, or its kind's
+    let code = |i: usize, j: usize, v: &Value| -> Option<u64> {
         match (v, dict) {
-            (Value::Keyword(k), Some(d)) => (d.code)(k),
+            (Value::Keyword(k), Some(d)) => (d.code)(i, j, k),
             (Value::Keyword(_), None) => None,
             (v, _) => code_of(v),
         }
@@ -623,8 +653,8 @@ pub(crate) fn encode(spec: &ColumnSpec, src: &dyn Source, dict: Option<&DictPlan
         match (&v, spec.multi) {
             (Value::Multi(els), true) => {
                 starts.push(Some(total));
-                for e in els.iter() {
-                    let c = if *e == Value::Null { None } else { code(e) };
+                for (j, e) in els.iter().enumerate() {
+                    let c = if *e == Value::Null { None } else { code(i, j, e) };
                     codable &= c.is_some() || *e == Value::Null;
                     elems.push(c);
                 }
@@ -633,7 +663,7 @@ pub(crate) fn encode(spec: &ColumnSpec, src: &dyn Source, dict: Option<&DictPlan
             (Value::Null, true) => starts.push(Some(total)),
             (Value::Null, false) => elems.push(None),
             (v, _) => {
-                let c = code(v);
+                let c = code(i, 0, v);
                 codable &= c.is_some();
                 elems.push(c);
             }
@@ -649,7 +679,7 @@ pub(crate) fn encode(spec: &ColumnSpec, src: &dyn Source, dict: Option<&DictPlan
     let values_tag = match (pick, tag) {
         (Pick::Tag(t), _) => t,
         (_, Some(t)) if codable => {
-            let dict_size = dict.map_or(0, |d| 8 + d.bytes.len());
+            let dict_size = dict.map_or(0, |d| 8 + d.len);
             let coded = elems.size() + dict_size + if spec.multi { starts.size() + rows.div_ceil(64) * 8 } else { 0 };
             // a reader decodes no row into more keyword bytes than the values section holds
             // (`ColumnData::value`), so a dictionary row past that stays PLAIN
@@ -662,12 +692,11 @@ pub(crate) fn encode(spec: &ColumnSpec, src: &dyn Source, dict: Option<&DictPlan
     }
     // pass 2: the bytes
     let mut sum_off = 0u64;
-    let mut summary = Vec::new();
     let mut nulls = vec![0u64; if spec.multi && values_tag != PLAIN { rows.div_ceil(64) } else { 0 }];
     let mut writers = if values_tag != PLAIN {
         if let (DICT, Some(d)) = (values_tag, dict) {
-            w_vals.write_all(&(d.bytes.len() as u64).to_le_bytes())?;
-            w_vals.write_all(&d.bytes)?;
+            w_vals.write_all(&(d.len as u64).to_le_bytes())?;
+            (d.write)(w_vals)?;
         }
         let e = SeqWriter::new(&elems, w_vals)?;
         let s = if spec.multi { Some(SeqWriter::new(&starts, w_offs)?) } else { None };
@@ -676,7 +705,7 @@ pub(crate) fn encode(spec: &ColumnSpec, src: &dyn Source, dict: Option<&DictPlan
         None
     };
     let (mut off, mut total) = (0u64, 0u64);
-    let mut block: Vec<Value> = Vec::with_capacity(64);
+    let mut sum = Summ::new(matches!(spec.kind, ColumnKind::Range(_)));
     for i in 0..rows {
         let v = src.get(i);
         match &mut writers {
@@ -687,8 +716,8 @@ pub(crate) fn encode(spec: &ColumnSpec, src: &dyn Source, dict: Option<&DictPlan
             Some((e, s)) => match (&v, s) {
                 (Value::Multi(els), Some(s)) => {
                     s.push(Some(total), w_offs)?;
-                    for x in els.iter() {
-                        e.push(if *x == Value::Null { None } else { code(x) }, w_vals)?;
+                    for (j, x) in els.iter().enumerate() {
+                        e.push(if *x == Value::Null { None } else { code(i, j, x) }, w_vals)?;
                     }
                     total += els.len() as u64;
                 }
@@ -697,17 +726,13 @@ pub(crate) fn encode(spec: &ColumnSpec, src: &dyn Source, dict: Option<&DictPlan
                     nulls[i / 64] |= 1 << (i % 64);
                 }
                 (Value::Null, None) => e.push(None, w_vals)?,
-                (v, None) => e.push(code(v), w_vals)?,
+                (v, None) => e.push(code(i, 0, v), w_vals)?,
             },
         }
-        block.push(v);
-        if block.len() == 64 || i + 1 == rows {
+        sum.add(v);
+        if i % 64 == 63 || i + 1 == rows {
             w_soffs.write_all(&sum_off.to_le_bytes())?;
-            summary.clear();
-            summarize(&block, matches!(spec.kind, ColumnKind::Range(_)), &mut summary);
-            w_sums.write_all(&summary)?;
-            sum_off += summary.len() as u64;
-            block.clear();
+            sum_off += sum.write(w_sums)? as u64;
         }
     }
     w_soffs.write_all(&sum_off.to_le_bytes())?;
@@ -723,45 +748,63 @@ pub(crate) fn encode(spec: &ColumnSpec, src: &dyn Source, dict: Option<&DictPlan
     Ok([offs_tag, values_tag, PLAIN, PLAIN])
 }
 
-/// A block's summary bytes: NULL rows, flags, the least and greatest non-NULL value (elements of
-/// arrays apart; none for ranges, whose filters go row by row).
-fn summarize(block: &[Value], ranges: bool, out: &mut Vec<u8>) {
-    let (mut nulls, mut flags) = (0u8, 0u8);
-    let (mut min, mut max): (Option<&Value>, Option<&Value>) = (None, None);
-    let mut seen: Vec<&Value> = Vec::new();
-    for v in block {
+/// A block's summary as its rows come: NULL rows, flags, the least and greatest non-NULL value
+/// (elements of arrays apart; none for ranges, whose filters go row by row). Only those two values
+/// are held, as they were read.
+struct Summ<'a> {
+    nulls: u8,
+    flags: u8,
+    min: Option<Value<'a>>,
+    max: Option<Value<'a>>,
+    ranges: bool,
+}
+
+impl<'a> Summ<'a> {
+    fn new(ranges: bool) -> Summ<'a> {
+        Summ { nulls: 0, flags: 0, min: None, max: None, ranges }
+    }
+
+    fn one(&mut self, v: Value<'a>) {
+        if matches!(v, Value::Float(f) if f.is_nan()) || v == Value::Numeric(Decimal::NaN) {
+            self.flags |= HAS_NAN;
+        }
+        if self.ranges {
+            return;
+        }
+        // the first of equal values, in row order
+        if self.max.as_ref().is_none_or(|m| pg_cmp(&v, m) == Some(std::cmp::Ordering::Greater)) {
+            self.max = Some(v.clone());
+        }
+        if self.min.as_ref().is_none_or(|m| pg_cmp(&v, m) == Some(std::cmp::Ordering::Less)) {
+            self.min = Some(v);
+        }
+    }
+
+    fn add(&mut self, v: Value<'a>) {
         match v {
-            Value::Null => nulls += 1,
+            Value::Null => self.nulls += 1,
             Value::Multi(els) => {
                 if els.is_empty() {
-                    flags |= HAS_EMPTY;
+                    self.flags |= HAS_EMPTY;
                 }
-                for e in els.iter() {
+                for e in els.into_owned() {
                     match e {
-                        Value::Null => flags |= HAS_NULL_ELEMENT,
-                        e => seen.push(e),
+                        Value::Null => self.flags |= HAS_NULL_ELEMENT,
+                        e => self.one(e),
                     }
                 }
             }
-            v => seen.push(v),
+            v => self.one(v),
         }
     }
-    for v in seen {
-        if matches!(v, Value::Float(f) if f.is_nan()) || *v == Value::Numeric(Decimal::NaN) {
-            flags |= HAS_NAN;
-        }
-        if !ranges {
-            if min.is_none_or(|m| pg_cmp(v, m) == Some(std::cmp::Ordering::Less)) {
-                min = Some(v);
-            }
-            if max.is_none_or(|m| pg_cmp(v, m) == Some(std::cmp::Ordering::Greater)) {
-                max = Some(v);
-            }
-        }
+
+    /// Writes the block's summary and starts the next; returns its length.
+    fn write(&mut self, w: &mut dyn Write) -> io::Result<usize> {
+        w.write_all(&[self.nulls, self.flags])?;
+        let n = 2 + self.min.take().unwrap_or(Value::Null).write_to(w)? + self.max.take().unwrap_or(Value::Null).write_to(w)?;
+        (self.nulls, self.flags) = (0, 0);
+        Ok(n)
     }
-    out.extend([nulls, flags]);
-    min.unwrap_or(&Value::Null).encode(out);
-    max.unwrap_or(&Value::Null).encode(out);
 }
 
 /// A writer that checks the bytes written equal `want`, as `check_deep` compares a column
@@ -802,8 +845,10 @@ impl ColumnData {
     pub(crate) fn build(spec: ColumnSpec, impure: bool, values: &[Value<'static>]) -> ColumnData {
         let mut secs: [Vec<u8>; 4] = Default::default();
         let entries = if spec.kind == ColumnKind::Keyword { dict_of(values) } else { Vec::new() };
-        let find = |k: &[u8]| entries.binary_search_by(|e| e.as_slice().cmp(k)).ok().map(|i| i as u64);
-        let plan = (spec.kind == ColumnKind::Keyword).then(|| DictPlan { bytes: dict_bytes(&entries), code: &find });
+        let find = |_: usize, _: usize, k: &[u8]| entries.binary_search_by(|e| e.as_slice().cmp(k)).ok().map(|i| i as u64);
+        let bytes = dict_bytes(&entries);
+        let write = |w: &mut dyn Write| w.write_all(&bytes);
+        let plan = (spec.kind == ColumnKind::Keyword).then(|| DictPlan { len: bytes.len(), write: &write, code: &find });
         let [a, b, c, d] = &mut secs;
         let tags = encode(&spec, &Values(values), plan.as_ref(), Pick::Smallest, [a, b, c, d]).expect("writing to memory");
         ColumnData::from_sections(spec, impure, tags, secs, values.len()).expect("a column encodes to what it reads")
@@ -1018,8 +1063,10 @@ impl ColumnData {
             None if self.spec.kind == ColumnKind::Keyword => Vec::new(),
             None => Vec::new(),
         };
-        let find = |k: &[u8]| entries.binary_search_by(|e| e.as_slice().cmp(k)).ok().map(|i| i as u64);
-        let plan = (self.tags[1] == DICT).then(|| DictPlan { bytes: dict_bytes(&entries), code: &find });
+        let find = |_: usize, _: usize, k: &[u8]| entries.binary_search_by(|e| e.as_slice().cmp(k)).ok().map(|i| i as u64);
+        let bytes = dict_bytes(&entries);
+        let write = |w: &mut dyn Write| w.write_all(&bytes);
+        let plan = (self.tags[1] == DICT).then(|| DictPlan { len: bytes.len(), write: &write, code: &find });
         let [a, b, c, d] = self.sections();
         let mut sinks = [Same { want: a, at: 0, ok: true }, Same { want: b, at: 0, ok: true }, Same { want: c, at: 0, ok: true }, Same { want: d, at: 0, ok: true }];
         let [w, x, y, z] = &mut sinks;
@@ -1209,6 +1256,316 @@ impl ColumnData {
                 Some((rows(&|x| lo <= x && x < hi), nulls))
             }
             _ => None,
+        }
+    }
+}
+
+impl ColumnData {
+    /// Row `row`'s value as `value` reads it, keywords borrowed from the column's bytes (a
+    /// front-coded dictionary entry rebuilt: at most `BIG_ENTRY` bytes).
+    pub(crate) fn value_ref(&self, row: usize) -> Value<'_> {
+        match &self.code {
+            None => Value::decode_ref(&mut ColumnData::slice(&self.vals, &self.offs, row)).unwrap_or(Value::Null),
+            Some(c) if self.spec.multi => match self.elements(c, row) {
+                None => Value::Null,
+                Some(r) => {
+                    let (mut out, mut bytes) = (Vec::with_capacity(r.len()), 0usize);
+                    for i in r {
+                        let e = self.element_ref(c, i);
+                        bytes += if let Value::Keyword(k) = &e { k.len() } else { 0 };
+                        if bytes > self.vals.len() {
+                            return Value::Null; // as `value`: no row decodes past the column's bytes
+                        }
+                        out.push(e);
+                    }
+                    Value::Multi(Cow::Owned(out))
+                }
+            },
+            Some(c) => self.element_ref(c, row),
+        }
+    }
+
+    fn element_ref(&self, c: &Coded, i: usize) -> Value<'_> {
+        match (c.elems.get(&self.vals, i), &c.dict) {
+            (None, _) => Value::Null,
+            (Some(code), Some(d)) => d.entry(&self.vals, code as usize).map_or(Value::Null, Value::Keyword),
+            (Some(code), None) => value_of(&self.spec.kind, code).shorten(),
+        }
+    }
+
+    /// A `DICT` column's code of element `j` (0 for a scalar) of row `row`.
+    fn input_code(&self, row: usize, j: usize) -> Option<u64> {
+        let c = self.code.as_ref()?;
+        let i = if self.spec.multi { self.elements(c, row)?.start + j } else { row };
+        c.elems.get(&self.vals, i)
+    }
+
+    /// Keyword element `j` (0 for a scalar) of row `row`, borrowed (or rebuilt from a front-coded
+    /// dictionary entry); None if NULL or not a keyword.
+    fn keyword_at(&self, row: usize, j: usize) -> Option<Cow<'_, [u8]>> {
+        if let Some(c) = &self.code {
+            let code = self.input_code(row, j)?;
+            return c.dict.as_ref()?.entry(&self.vals, code as usize);
+        }
+        // PLAIN: walk the row's bytes to element `j`, decoding only that one
+        let mut b = ColumnData::slice(&self.vals, &self.offs, row);
+        if self.spec.multi {
+            let (&tag, rest) = b.split_first()?;
+            let n = half(rest, 0)?;
+            if tag != 13 || j >= n {
+                return None;
+            }
+            b = &rest[4..];
+            for _ in 0..j {
+                match b.first()? {
+                    11 => b = b.get(5 + half(b, 1)?..)?,
+                    0 => b = &b[1..],
+                    _ => return None,
+                }
+            }
+        }
+        match Value::decode_ref(&mut b).ok()? {
+            Value::Keyword(k) => Some(k),
+            _ => None,
+        }
+    }
+
+    /// How many elements row `row` has (0 for NULL; 1 for a scalar).
+    fn width(&self, row: usize) -> usize {
+        match (&self.code, self.spec.multi) {
+            (_, false) => 1,
+            (Some(c), true) => self.elements(c, row).map_or(0, |r| r.len()),
+            (None, true) => ColumnData::slice(&self.vals, &self.offs, row).get(1..5).map_or(0, |b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize),
+        }
+    }
+}
+
+/// A column a merge wrote: in memory, or as four section files (path, length, checksum).
+pub(crate) enum Out {
+    Mem(ColumnData),
+    /// The files live in `_dir`, removed when the last column of the merge goes.
+    File { spec: ColumnSpec, impure: bool, tags: [u16; 4], files: [(std::path::PathBuf, u64, u32); 4], _dir: std::sync::Arc<crate::seg::TempDir> },
+}
+
+impl Out {
+    pub(crate) fn spec(&self) -> &ColumnSpec {
+        match self {
+            Out::Mem(c) => &c.spec,
+            Out::File { spec, .. } => spec,
+        }
+    }
+
+    pub(crate) fn impure(&self) -> bool {
+        match self {
+            Out::Mem(c) => c.impure,
+            Out::File { impure, .. } => *impure,
+        }
+    }
+
+    pub(crate) fn tags(&self) -> [u16; 4] {
+        match self {
+            Out::Mem(c) => c.tags(),
+            Out::File { tags, .. } => *tags,
+        }
+    }
+}
+
+/// A section file being written: its length and checksum as it goes.
+struct FileSink {
+    w: io::BufWriter<std::fs::File>,
+    len: u64,
+    crc: crc32fast::Hasher,
+}
+
+impl Write for FileSink {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let n = self.w.write(b)?;
+        self.crc.update(&b[..n]);
+        self.len += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.w.flush()
+    }
+}
+
+/// Each write buffer of a merge's column sections: four per column, one column at a time.
+pub(crate) const MERGE_BUFFER: usize = 256 << 10;
+
+/// The heap a merge's column part holds at its height, beyond the values' bytes, for inputs of
+/// `columns` (each part's, or None) over `live` output rows: the four write buffers, the
+/// sequences' block statistics, the dictionary's input maps (4 bytes and a bit per input entry, 12
+/// bytes per output entry) and the reference sort of `PLAIN` keyword inputs (12 bytes per
+/// element), two rebuilt entries, and a block of summaries.
+pub(crate) fn merge_column_needs(columns: &[Option<&ColumnData>], live: usize) -> usize {
+    let elements: usize = columns.iter().flatten().map(|c| match &c.code {
+        Some(k) if c.spec.multi => k.elems.n,
+        _ if c.spec.multi => (0..c.rows).map(|r| c.width(r)).sum(),
+        _ => c.rows,
+    }).sum();
+    let stats = (live / 64 + elements / 64 + 4) * 2 * std::mem::size_of::<Stat>();
+    let dict = if columns.iter().flatten().any(|c| c.spec.kind == ColumnKind::Keyword) {
+        let entries: usize = columns.iter().flatten().map(|c| c.code.as_ref().and_then(|k| k.dict).map_or(0, |d| d.n)).sum();
+        let plain: usize = columns.iter().flatten().filter(|c| c.code.is_none()).map(|c| if c.spec.multi { (0..c.rows).map(|r| c.width(r)).sum() } else { c.rows }).sum();
+        entries * 5 + (entries + plain) * 12 + plain * 12 + 2 * BIG_ENTRY
+    } else {
+        0
+    };
+    4 * MERGE_BUFFER + stats + dict + 64 * 64
+}
+
+/// Column `spec` of a merge: output row `i` is row `rows[i].2` of part `rows[i].1`, whose column
+/// is `inputs[part]` (None: a part built before the column existed, NULL). Values are read in
+/// place from the parts and written through buffers into files under `dir` (named from `name`),
+/// or into memory without one; a keyword dictionary is merged from the inputs' (a `PLAIN` input's
+/// keywords sorted by reference). The output equals a fresh build of the same rows.
+pub(crate) fn merge_column(spec: &ColumnSpec, impure: bool, inputs: &[Option<&ColumnData>], rows: &[(u32, u32, u32)], dir: Option<&std::sync::Arc<crate::seg::TempDir>>, name: &str) -> io::Result<Out> {
+    struct Merged<'a> {
+        inputs: &'a [Option<&'a ColumnData>],
+        rows: &'a [(u32, u32, u32)],
+    }
+    impl Source for Merged<'_> {
+        fn len(&self) -> usize {
+            self.rows.len()
+        }
+        fn get(&self, i: usize) -> Value<'_> {
+            let (_, s, r) = self.rows[i];
+            self.inputs[s as usize].map_or(Value::Null, |c| c.value_ref(r as usize))
+        }
+    }
+    let src = Merged { inputs, rows };
+    let corrupt = || invalid("a merge input's keyword column is corrupt");
+    // a keyword column's dictionary: each part's live keywords in order, merged
+    enum Feed {
+        Dict { live: Vec<u64>, remap: Vec<u32> },
+        Plain { refs: Vec<(u32, u32, u32)> }, // (row, element, code)
+        Absent,
+    }
+    let keyword = spec.kind == ColumnKind::Keyword;
+    let mut feeds: Vec<Feed> = inputs
+        .iter()
+        .map(|c| match c.map(|c| c.code.as_ref().and_then(|k| k.dict)) {
+            _ if !keyword => Feed::Absent,
+            Some(Some(d)) => Feed::Dict { live: vec![0; d.n.div_ceil(64)], remap: vec![u32::MAX; d.n] },
+            Some(None) => Feed::Plain { refs: Vec::new() },
+            None => Feed::Absent,
+        })
+        .collect();
+    let mut entries: Vec<(u32, u32, u32)> = Vec::new(); // (part, entry or row, element)
+    if keyword {
+        for &(_, s, r) in rows {
+            let (Some(c), feed) = (inputs[s as usize], &mut feeds[s as usize]) else { continue };
+            for j in 0..c.width(r as usize) {
+                match feed {
+                    Feed::Dict { live, .. } => {
+                        if let Some(k) = c.input_code(r as usize, j) {
+                            *live.get_mut(k as usize / 64).ok_or_else(corrupt)? |= 1 << (k % 64);
+                        }
+                    }
+                    Feed::Plain { refs } => {
+                        if c.keyword_at(r as usize, j).is_some() {
+                            refs.push((r, j as u32, 0));
+                        }
+                    }
+                    Feed::Absent => {}
+                }
+            }
+        }
+        for (s, feed) in feeds.iter_mut().enumerate() {
+            if let (Feed::Plain { refs }, Some(c)) = (feed, inputs[s]) {
+                refs.sort_by(|a, b| c.keyword_at(a.0 as usize, a.1 as usize).cmp(&c.keyword_at(b.0 as usize, b.1 as usize)));
+            }
+        }
+        // the k-way merge: each feed's next keyword, the least taken, every equal one coded alike
+        let mut at = vec![0usize; feeds.len()];
+        let head = |s: usize, at: usize, feeds: &[Feed]| -> Option<Cow<[u8]>> {
+            let c = inputs[s]?;
+            match &feeds[s] {
+                Feed::Dict { live, .. } => (at < c.code.as_ref()?.dict?.n && live[at / 64] >> (at % 64) & 1 == 1).then(|| c.code.as_ref()?.dict?.entry(&c.vals, at)).flatten(),
+                Feed::Plain { refs } => refs.get(at).and_then(|r| c.keyword_at(r.0 as usize, r.1 as usize)),
+                Feed::Absent => None,
+            }
+        };
+        let skip_dead = |s: usize, at: &mut usize, feeds: &[Feed]| {
+            if let (Feed::Dict { live, .. }, Some(d)) = (&feeds[s], inputs[s].and_then(|c| c.code.as_ref()?.dict)) {
+                while *at < d.n && live[*at / 64] >> (*at % 64) & 1 == 0 {
+                    *at += 1;
+                }
+            }
+        };
+        loop {
+            for s in 0..feeds.len() {
+                skip_dead(s, &mut at[s], &feeds);
+            }
+            let heads: Vec<Option<Cow<[u8]>>> = (0..feeds.len()).map(|s| head(s, at[s], &feeds)).collect();
+            let Some(least) = heads.iter().flatten().min().cloned() else { break };
+            let code = entries.len() as u32;
+            let mut first = None;
+            for s in 0..feeds.len() {
+                while head(s, at[s], &feeds).as_deref() == Some(&least) {
+                    match &mut feeds[s] {
+                        Feed::Dict { remap, .. } => {
+                            *remap.get_mut(at[s]).ok_or_else(corrupt)? = code;
+                            first.get_or_insert((s as u32, at[s] as u32, 0));
+                        }
+                        Feed::Plain { refs } => {
+                            refs[at[s]].2 = code;
+                            first.get_or_insert((s as u32, refs[at[s]].0, refs[at[s]].1 | 1 << 31));
+                        }
+                        Feed::Absent => {}
+                    }
+                    at[s] += 1;
+                    skip_dead(s, &mut at[s], &feeds);
+                }
+            }
+            entries.push(first.expect("the least head is some feed's"));
+        }
+        for feed in &mut feeds {
+            if let Feed::Plain { refs } = feed {
+                refs.sort_unstable_by_key(|r| (r.0, r.1));
+            }
+        }
+    }
+    let entry = |k: usize| -> io::Result<Cow<[u8]>> {
+        let (s, a, b) = entries[k];
+        let c = inputs[s as usize].ok_or_else(corrupt)?;
+        if b & 1 << 31 != 0 {
+            c.keyword_at(a as usize, (b & !(1 << 31)) as usize).ok_or_else(corrupt)
+        } else {
+            c.code.as_ref().and_then(|k| k.dict).and_then(|d| d.entry(&c.vals, a as usize)).ok_or_else(corrupt)
+        }
+    };
+    let code = |i: usize, j: usize, _: &[u8]| -> Option<u64> {
+        let (_, s, r) = rows[i];
+        let c = inputs[s as usize]?;
+        match &feeds[s as usize] {
+            Feed::Dict { remap, .. } => remap.get(c.input_code(r as usize, j)? as usize).map(|&x| x as u64),
+            Feed::Plain { refs } => refs.binary_search_by_key(&(r, j as u32), |x| (x.0, x.1)).ok().map(|at| refs[at].2 as u64),
+            Feed::Absent => None,
+        }
+    };
+    let (body, index) = if keyword { write_dict(entries.len(), &entry, None)? } else { (0, Vec::new()) };
+    let write = |w: &mut dyn Write| write_planned_dict(entries.len(), body, &index, &entry, w);
+    let plan = keyword.then(|| DictPlan { len: dict_len(entries.len(), body), write: &write, code: &code });
+    match dir {
+        None => {
+            let mut secs: [Vec<u8>; 4] = Default::default();
+            let [a, b, c, d] = &mut secs;
+            let tags = encode(spec, &src, plan.as_ref(), Pick::Smallest, [a, b, c, d])?;
+            Ok(Out::Mem(ColumnData::from_sections(spec.clone(), impure, tags, secs, rows.len())?))
+        }
+        Some(dir) => {
+            let paths: Vec<std::path::PathBuf> = (0..4).map(|k| dir.0.join(format!("{name}.{k}"))).collect();
+            let mut sinks = paths.iter().map(|p| Ok(FileSink { w: io::BufWriter::with_capacity(MERGE_BUFFER, std::fs::File::create(p)?), len: 0, crc: crc32fast::Hasher::new() })).collect::<io::Result<Vec<_>>>()?;
+            let [a, b, c, d] = &mut sinks[..] else { unreachable!("four sections") };
+            let tags = encode(spec, &src, plan.as_ref(), Pick::Smallest, [a, b, c, d])?;
+            let mut files = Vec::with_capacity(4);
+            for (sink, path) in sinks.into_iter().zip(paths) {
+                let FileSink { mut w, len, crc } = sink;
+                w.flush()?;
+                files.push((path, len, crc.finalize()));
+            }
+            Ok(Out::File { spec: spec.clone(), impure, tags, files: files.try_into().map_err(|_| invalid("four sections"))?, _dir: dir.clone() })
         }
     }
 }
@@ -1537,8 +1894,10 @@ mod tests {
         assert_eq!(super::ColumnData::build(spec.clone(), false, &values).tags()[1], super::PLAIN);
         // forced (as a crafted segment would be): the row reads as NULL, and check refuses it
         let entries = super::dict_of(&values);
-        let find = |k: &[u8]| entries.binary_search_by(|e| e.as_slice().cmp(k)).ok().map(|i| i as u64);
-        let plan = super::DictPlan { bytes: super::dict_bytes(&entries), code: &find };
+        let find = |_: usize, _: usize, k: &[u8]| entries.binary_search_by(|e| e.as_slice().cmp(k)).ok().map(|i| i as u64);
+        let dict = super::dict_bytes(&entries);
+        let write = |w: &mut dyn std::io::Write| w.write_all(&dict);
+        let plan = super::DictPlan { len: dict.len(), write: &write, code: &find };
         let mut secs: [Vec<u8>; 4] = Default::default();
         let [a, b, c, d] = &mut secs;
         let tags = super::encode(&spec, &super::Values(&values), Some(&plan), super::Pick::Tag(super::DICT), [a, b, c, d]).unwrap();
@@ -1548,6 +1907,61 @@ mod tests {
         assert_eq!(col.value(0), Value::Null);
         assert_eq!(bytes(&col.value(1)), bytes(&values[1]));
         assert!(col.check().is_err());
+    }
+
+    /// A merge through a scratch directory streams each column; its sections equal a fresh build
+    /// of the live rows byte for byte, from encoded and from PLAIN inputs alike, under a schema
+    /// that gained a column after the first part was built.
+    #[test]
+    fn streaming_merge_equals_build() {
+        let mut s = schema();
+        s.columns.push(ColumnSpec::new(K::Range(Box::new(K::NumericAny)), false));
+        let mut old = s.clone();
+        old.columns.pop();
+        let mut rows = random_rows(43, &s, 3_000);
+        rows[..900].iter_mut().for_each(|r| *r.values.last_mut().unwrap() = Value::Null); // built before the column
+        let dir = std::env::temp_dir().join(format!("bitbm25-cv-merge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for plain in [false, true] {
+            super::force_plain_columns(plain);
+            let part = |s: &Schema, rs: &[Row]| {
+                let seg = build(s, rs);
+                let ex = seg.exclude(None, |id| id % 5 == 0).unwrap();
+                Part::new(seg, Some(ex))
+            };
+            let mut trimmed: Vec<Row> = rows[..900].to_vec();
+            trimmed.iter_mut().for_each(|r| drop(r.values.pop()));
+            let parts = vec![part(&old, &trimmed), part(&s, &rows[900..2000]), part(&s, &rows[2000..])];
+            super::force_plain_columns(false);
+            let mut out = Vec::new();
+            crate::Merge::in_schema(Arc::new(s.clone()), parts.clone()).unwrap().scratch(&dir).write_to(&mut out).unwrap();
+            let words: Vec<u64> = out.chunks(8).map(|c| { let mut w = [0u8; 8]; w[..c.len()].copy_from_slice(c); u64::from_le_bytes(w) }).collect();
+            struct W(Vec<u64>, usize);
+            impl AsRef<[u8]> for W {
+                fn as_ref(&self) -> &[u8] {
+                    &crate::as_bytes(&self.0)[..self.1]
+                }
+            }
+            let merged = Segment::from_bytes(Arc::new(W(words, out.len()))).unwrap();
+            merged.verify_deep().unwrap();
+            let live: Vec<Row> = rows.iter().filter(|r| r.id % 5 != 0).cloned().collect();
+            let mut by_order: Vec<Row> = live.clone();
+            // a fresh build orders rows as the merge does (by the order field's length), so compare
+            // each column's values by id, and its sections against a build of the merged order
+            let idx = merged.index();
+            let order: std::collections::HashMap<u64, usize> = (0..idx.rows()).map(|r| (idx.id(r), r)).collect();
+            by_order.sort_by_key(|r| order[&r.id]);
+            for (c, col) in idx.columns.iter().enumerate() {
+                let vals: Vec<Value<'static>> = by_order.iter().map(|r| r.values[c].clone()).collect();
+                let fresh = super::ColumnData::build(s.columns[c].clone(), false, &vals);
+                assert_eq!(col.tags(), fresh.tags(), "column {c} plain inputs {plain}");
+                assert!(col.sections() == fresh.sections(), "column {c} plain inputs {plain}: merged sections differ from a fresh build");
+            }
+            assert_eq!(values(idx), want(&live));
+        }
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert!(left.is_empty(), "the merge left files behind: {left:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -2546,7 +2546,7 @@ pub(crate) struct Assembler {
     meta: SegMeta,
     enc: Encoder,
     inputs: Vec<FieldInput>,
-    columns: Vec<ColumnData>,
+    columns: Vec<crate::column::Out>,
     ids: Vec<u64>,
     post: Words,
     pos: Vec<Option<Words>>, // per field, if it stores them
@@ -2588,7 +2588,7 @@ impl Drop for TempDir {
 }
 
 impl Assembler {
-    pub(crate) fn new(order: Order, meta: SegMeta, inputs: Vec<FieldInput>, columns: Vec<ColumnData>, ids: Vec<u64>) -> Self {
+    pub(crate) fn new(order: Order, meta: SegMeta, inputs: Vec<FieldInput>, columns: Vec<crate::column::Out>, ids: Vec<u64>) -> Self {
         let fields: Vec<FieldEnc> = inputs
             .iter()
             .map(|f| {
@@ -2724,7 +2724,14 @@ impl Assembler {
             post: words(self.post).into(),
             ids: Column::new(self.ids.iter().copied(), 4),
             fields,
-            columns: self.columns,
+            columns: self
+                .columns
+                .into_iter()
+                .map(|c| match c {
+                    crate::column::Out::Mem(c) => c,
+                    crate::column::Out::File { .. } => unreachable!("an assembler with column files is finished with finish_file"),
+                })
+                .collect(),
             n_terms: self.lex.n,
             order: self.order,
             meta: self.meta,
@@ -2787,14 +2794,18 @@ impl Assembler {
             }
         }
         for (i, c) in self.columns.iter().enumerate() {
-            let [offs, vals, sum_offs, sums] = c.sections();
             let i = i as u16;
-            parts.extend([(S_COL_OFFS, i, Part::Bytes(offs)), (S_COL_VALS, i, Part::Bytes(vals)), (S_COL_SUM_OFFS, i, Part::Bytes(sum_offs)), (S_COL_SUMS, i, Part::Bytes(sums))]);
+            let secs: [Part; 4] = match c {
+                crate::column::Out::Mem(c) => c.sections().map(Part::Bytes),
+                crate::column::Out::File { files, .. } => [0, 1, 2, 3].map(|k| Part::File(&files[k].0, files[k].1, files[k].2)),
+            };
+            let [offs, vals, sum_offs, sums] = secs;
+            parts.extend([(S_COL_OFFS, i, offs), (S_COL_VALS, i, vals), (S_COL_SUM_OFFS, i, sum_offs), (S_COL_SUMS, i, sums)]);
         }
         debug_assert_eq!(parts.len(), self.section_count());
         let secs: Vec<(u16, u16, u64, u32)> = parts.iter().map(|(k, i, p)| (*k, *i, p.len_crc().0, p.len_crc().1)).collect();
         let heads: Vec<FieldHead> = arrays.iter().zip(&self.inputs).map(|((dl, _, _, _, st), f)| FieldHead { cfg: &f.cfg, dl_code: dl.code(), rows: st.n as u64, total_len: st.total_len, avgdl: st.avgdl }).collect();
-        let cols: Vec<(&ColumnSpec, bool, [u16; 4])> = self.columns.iter().map(|c| (&c.spec, c.impure, c.tags())).collect();
+        let cols: Vec<(&ColumnSpec, bool, [u16; 4])> = self.columns.iter().map(|c| (c.spec(), c.impure(), c.tags())).collect();
         let h = header(self.order, ids.code(), self.ids.len() as u64, self.lex.n as u64, &self.meta, &heads, &cols, &secs);
         write_parts(&mut w, parts.into_iter().map(|(_, _, p)| p).collect())?;
         let mut f = w.into_inner().map_err(|e| e.into_error())?;
@@ -3203,7 +3214,7 @@ impl Builder {
             .collect();
         let positions: Vec<bool> = fields.iter().map(|f| f.cfg.positions).collect();
         let multi = fields.len() > 1;
-        let columns = columns.into_iter().map(|(spec, impure, vals)| ColumnData::build(spec, impure, &by_new.iter().map(|&r| vals[r as usize].clone()).collect::<Vec<_>>())).collect();
+        let columns = columns.into_iter().map(|(spec, impure, vals)| crate::column::Out::Mem(ColumnData::build(spec, impure, &by_new.iter().map(|&r| vals[r as usize].clone()).collect::<Vec<_>>()))).collect();
         let mut asm = Assembler::new(order, meta, inputs, columns, by_new.iter().map(|&r| ids[r as usize]).collect());
         let mut names: Vec<(Vec<u8>, u32)> = terms.into_iter().collect();
         names.sort_unstable();

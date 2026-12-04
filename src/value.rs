@@ -337,10 +337,15 @@ impl Value<'_> {
     /// a column holds (an array of ranges of scalars), so corrupt bytes can't exhaust the stack, and
     /// no array is allocated for more elements than there are bytes left.
     pub(crate) fn decode(b: &mut &[u8]) -> io::Result<Value<'static>> {
+        Value::decode_at(b, 2).map(Value::into_owned)
+    }
+
+    /// `decode`, keywords borrowed from `b`.
+    pub(crate) fn decode_ref<'b>(b: &mut &'b [u8]) -> io::Result<Value<'b>> {
         Value::decode_at(b, 2)
     }
 
-    fn decode_at(b: &mut &[u8], depth: u32) -> io::Result<Value<'static>> {
+    fn decode_at<'b>(b: &mut &'b [u8], depth: u32) -> io::Result<Value<'b>> {
         fn take<'b>(b: &mut &'b [u8], n: usize) -> io::Result<&'b [u8]> {
             if b.len() < n {
                 return Err(bad_input("truncated value bytes"));
@@ -366,7 +371,7 @@ impl Value<'_> {
             10 => Value::Time(i64::from_le_bytes(arr(b)?)),
             11 => {
                 let n = u32::from_le_bytes(arr(b)?) as usize;
-                Value::Keyword(Cow::Owned(take(b, n)?.to_vec()))
+                Value::Keyword(Cow::Borrowed(take(b, n)?))
             }
             12 | 13 if depth == 0 => return Err(bad_input("value bytes nested too deep")),
             12 => {

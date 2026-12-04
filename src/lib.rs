@@ -2118,7 +2118,11 @@ fn merge_needs(segs: &[SegView], threads: usize) -> usize {
         batch_bytes += name.len() + postings * ENCODED_POSTING + positions * ENCODED_POSITION;
         largest_batch = largest_batch.max(batch_bytes);
     }
-    rows * PER_ROW + lexicon + threads * largest + held * largest_batch + FIXED
+    // the column part: one column at a time, streamed (`column::merge_column_needs`)
+    let live: usize = segs.iter().map(|(s, del)| s.rows() - del.iter().map(|w| w.count_ones() as usize).sum::<usize>()).sum();
+    let ncols = segs.iter().map(|s| s.0.columns.len()).max().unwrap_or(0);
+    let columns = (0..ncols).map(|c| column::merge_column_needs(&segs.iter().map(|s| s.0.columns.get(c)).collect::<Vec<_>>(), live)).max().unwrap_or(0);
+    rows * PER_ROW + lexicon + threads * largest + held * largest_batch + FIXED + columns
 }
 
 /// Terms of about this many bytes of input are merged as one batch.
@@ -2132,7 +2136,7 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path)
             Some(s) => (
                 seg::SegMeta { schema: s.id, order_field: s.order_field.or((!s.fields.is_empty()).then_some(0)) },
                 s.fields.iter().map(|f| field(seg::FieldCfg::of(f))).collect(),
-                s.columns.iter().map(|c| crate::column::ColumnData::build(c.clone(), false, &[])).collect(),
+                s.columns.iter().map(|c| crate::column::Out::Mem(crate::column::ColumnData::build(c.clone(), false, &[]))).collect(),
             ),
             None => {
                 let cfg = seg::FieldCfg { params: Params::default(), positions: true, gaps: PositionGaps::Collapse, analyzer: String::new(), search_analyzer: String::new() };
@@ -2212,6 +2216,10 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path)
         return Err(bad_input("segments with different columns merge only under the index's current schema: Merge::in_schema"));
     }
     let mut columns = Vec::with_capacity(nc);
+    let dir = match file {
+        Some((scratch, _)) if nc > 0 => Some(Arc::new(seg::TempDir::new_in(scratch, "columns")?)),
+        _ => None,
+    };
     for c in 0..nc {
         let spec = match (segs.iter().find_map(|s| s.0.columns.get(c)), schema) {
             (Some(col), _) => col.spec.clone(),
@@ -2222,8 +2230,13 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path)
             return Err(bad_input(format!("segments whose column {c} differs in kind can't be merged")));
         }
         let impure = segs.iter().any(|s| s.0.columns.get(c).is_some_and(|col| col.impure));
-        let values: Vec<Value<'static>> = rows.iter().map(|&(_, s, r)| segs[s as usize].0.columns.get(c).map_or(Value::Null, |col| col.value(r as usize))).collect();
-        columns.push(column::ColumnData::build(spec, impure, &values));
+        // streamed: read in place from the parts, written through buffers (into the scratch
+        // directory when there is one), one column at a time
+        let inputs: Vec<Option<&column::ColumnData>> = segs.iter().map(|s| s.0.columns.get(c)).collect();
+        columns.push(column::merge_column(&spec, impure, &inputs, &rows, dir.as_ref(), &format!("column-{c}"))?);
+        if stop() {
+            return Err(interrupted());
+        }
     }
     let mut asm = seg::Assembler::new(order, meta, inputs, columns, ids);
     if let Some((scratch, path)) = file {
