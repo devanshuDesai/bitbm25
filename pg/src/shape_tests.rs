@@ -28,16 +28,12 @@ mod tests {
         Spi::run("INSERT INTO d VALUES ('pear')").unwrap();
     }
 
-    /// An index of a refused shape that exists anyway (made by a build that allowed it) takes
-    /// inserts (they convert every shape since Task 5) but refuses scans before reading a datum.
-    #[pg_test(error = "bitbm25 indexes on more than one column are not supported yet")]
-    fn scan_of_refused_shape() {
-        Spi::run("CREATE TABLE d (title text, body text)").unwrap();
-        Spi::run("SELECT bitbm25.test_allow_any_shape(true)").unwrap();
-        Spi::run("CREATE INDEX ON d USING bitbm25 (title, body)").unwrap();
-        Spi::run("SELECT bitbm25.test_allow_any_shape(false)").unwrap();
-        Spi::run("INSERT INTO d VALUES ('apple', 'pie')").unwrap();
-        Spi::run("SELECT * FROM d WHERE title ==> 'apple'").unwrap();
+    /// A two-column index takes inserts and answers scans of either field (since Task 11).
+    #[pg_test]
+    fn scan_of_two_columns() {
+        Spi::run("CREATE TABLE d (title text, body text); CREATE INDEX ON d USING bitbm25 (title, body); INSERT INTO d VALUES ('apple', 'pie'), ('pear', 'apple')").unwrap();
+        assert_eq!(Spi::get_one::<String>("SELECT body FROM d WHERE title ==> 'apple'").unwrap().as_deref(), Some("pie"));
+        assert_eq!(Spi::get_one::<String>("SELECT title FROM d WHERE body ==> 'apple'").unwrap().as_deref(), Some("pear"));
     }
 
     // A `==>` is answered only from the index field it names (security review of Task 6): an

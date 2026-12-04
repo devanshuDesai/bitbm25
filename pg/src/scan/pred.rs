@@ -788,7 +788,7 @@ impl Tree {
         let mut order = Vec::new();
         fn visit(p: &PlanPred, order: &mut Vec<u16>) {
             match p {
-                PlanPred::Leaf(i) => order.push(*i),
+                PlanPred::Leaf(i) | PlanPred::Absent(i) => order.push(*i),
                 PlanPred::And(v) | PlanPred::Or(v) => v.iter().for_each(|c| visit(c, order)),
                 PlanPred::Not(c) => visit(c, order),
                 _ => {}

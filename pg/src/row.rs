@@ -35,13 +35,13 @@ fn row_error(what: String) -> ! {
 }
 
 /// A text datum of a text-like type (text, varchar, citext), detoasted.
-unsafe fn text_of(d: pg_sys::Datum) -> String {
+pub(crate) unsafe fn text_of(d: pg_sys::Datum) -> String {
     // SAFETY: a varlena of a text-like type; the copy owns its bytes.
     unsafe { <&str as FromDatum>::from_polymorphic_datum(d, false, pg_sys::TEXTOID).unwrap_or("").to_owned() }
 }
 
 /// The elements of a one-dimensional text array, NULLs left out.
-unsafe fn text_array(d: pg_sys::Datum) -> Vec<String> {
+pub(crate) unsafe fn text_array(d: pg_sys::Datum) -> Vec<String> {
     // SAFETY: a text[] datum.
     unsafe { pgrx::Array::<&str>::from_polymorphic_datum(d, false, pg_sys::TEXTARRAYOID) }.map(|a| a.iter().flatten().map(str::to_owned).collect()).unwrap_or_default()
 }

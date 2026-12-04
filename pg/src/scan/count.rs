@@ -242,7 +242,7 @@ unsafe fn count(s: *mut CountState) -> u64 {
         let snapshot = (*(*ps).state).es_snapshot;
         pg_sys::PredicateLockRelation((*s).heap, snapshot); // a no-op unless SERIALIZABLE
         let rel = PgRelation::from_pg((*s).index);
-        let text = crate::scan::exec::query_text((*s).query, (*ps).ps_ExprContext);
+        let text = crate::scan::exec::query_text((*s).query, (*ps).ps_ExprContext).unwrap_or_default();
         let at = || EngineAt::Query { text: &text, cursor: (*s).cursor, relation: Some(((*(*s).heap).rd_id, (*(*s).index).rd_id)) };
         let parse = |view: &View| bitbm25::Query::parse_tin(&view.options.analyzer, &text).unwrap_or_else(|e| raise_engine(e, at()));
         let run = |parts: Vec<Part>, q: bitbm25::Query, vis: &mut dyn FnMut(&Search) -> std::io::Result<u64>| {
