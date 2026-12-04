@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use std::borrow::Cow;
 
-use bitbm25::{oracle, Agg, AllVisible, Analyzer, BuildOptions, Builder, CollectionStats, Decimal, FieldSpec, FieldStats, Part, Pred, RangeFlags, RangeValue, Schema, SchemaId, Search, Segment, SharedThreshold, SortKey, SortTuple, SortValue, TextValue, Truth, Value, Visibility, Weighting};
+use bitbm25::{oracle, Agg, AllVisible, Analyzer, BuildOptions, Builder, CollectionStats, Decimal, FieldSpec, FieldStats, Part, Pred, RangeFlags, RangeValue, Schema, SchemaId, Search, Segment, SharedThreshold, SortKey, SortTuple, SortValue, Truth, Value, Visibility, Weighting};
 
 fn segment(docs: &[String]) -> Segment {
     let mut o = BuildOptions::default();
@@ -54,13 +54,8 @@ mod stubs {
         unsupported(s().order(vec![SortKey::Column { col: 0, desc: false, nulls_first: false }]).map(drop));
         unsupported(s().aggregate(&[Agg::Count(None)], &[], &mut AllVisible).map(drop));
         unsupported(s().bounded(10, Arc::new(Never)).next().unwrap().map(drop));
-        let mut b = Builder::new(BuildOptions::default()).unwrap();
-        unsupported(b.add_row(1, &[Some(TextValue::One("a")), None], &[]));
         let two = || Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::default()), FieldSpec::new(Analyzer::default())], vec![]);
         unsupported(Search::in_schema(Arc::new(two()), parts.clone(), bitbm25::Query::Term("t0".into())).map(drop));
-        let mut o = BuildOptions::default();
-        o.schema = Some(two());
-        unsupported(Builder::new(o).map(drop));
         assert!(s().order(vec![SortKey::Score]).is_ok());
         let mut c = s().cursor();
         assert!(c.next().is_some());

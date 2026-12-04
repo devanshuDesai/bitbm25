@@ -106,6 +106,7 @@ pub(crate) struct Meta {
     n_big: u32,             // postings whose tf is in the table
     inline: [(u32, u32); 2], // (row, tf) when df <= 2
     pos: u64,               // first word of its positions in `pos`; when df <= 2, where each row's are in the lexicon
+    pub(crate) field: u16,  // the text field it is a term of (its key's first two bytes, if several)
 }
 
 fn put_varint(out: &mut Vec<u8>, mut v: u64) {
@@ -172,8 +173,8 @@ impl Meta {
         }
     }
 
-    fn read(bytes: &[u8], pos: &mut usize, positions: bool) -> Meta {
-        let mut m = Meta { df: get_varint(bytes, pos) as u32, ..Default::default() };
+    fn read(bytes: &[u8], pos: &mut usize, positions: bool, field: u16) -> Meta {
+        let mut m = Meta { df: get_varint(bytes, pos) as u32, field, ..Default::default() };
         if m.df <= 2 {
             for i in 0..m.df as usize {
                 m.inline[i] = (get_varint(bytes, pos) as u32, get_varint(bytes, pos) as u32);
@@ -983,14 +984,14 @@ fn stretches(kind: u8, n_rows: usize, l: u32) -> Option<(usize, u32)> {
 }
 
 /// Appends a term's positions (each posting's, back to back, in posting order) to `out`.
-fn write_positions(rows: &[u32], tfs: &[u32], positions: &[u32], dl: &[u32], out: &mut Vec<u64>) {
+fn write_positions(rows: &[u32], tfs: &[u32], positions: &[u32], wid: &[u32], out: &mut Vec<u64>) {
     let chunks = out.len();
     out.resize(chunks + rows.len().div_ceil(64), 0);
     let (data, mut bits, mut at) = (out.len(), 0usize, 0usize); // first data word; bits written; positions consumed
     for (c, (rows, tfs)) in rows.chunks(64).zip(tfs.chunks(64)).enumerate() {
         // wide enough for any position in the chunk's widest row, and for Elias-Fano's split of
         // its largest tf (equal positions can make a tf exceed the extent)
-        let longest = rows.iter().map(|&r| dl[r as usize]).max().expect("chunks are not empty");
+        let longest = rows.iter().map(|&r| wid[r as usize]).max().expect("chunks are not empty");
         let most = tfs.iter().max().expect("chunks are not empty");
         let width = (32 - (longest.max(2) - 1).leading_zeros()).max(1).max(most.ilog2());
         out[chunks + c] = bits as u64 | (width as u64) << 56;
@@ -1052,17 +1053,58 @@ pub struct Index {
     lex_heads: Arr<u32>,
     lex: Arr<u8>,
     post: Arr<u64>,
-    dl: Column,               // exact length of each row
-    ids: Column,              // each row's id
-    pub(crate) blen: Arr<u8>, // per block, the length class of its shortest row
-    pos: Option<Arr<u64>>,    // positions, if stored
+    ids: Column, // each row's id
+    pub(crate) fields: Vec<FieldData>,
     n_terms: usize,
     order: Order,
-    pub(crate) stats: Stats,
     pub(crate) meta: SegMeta,
     table: Option<Vec<(u64, u64, u32)>>, // each section's offset, bytes and crc, when opened from a file
     header_crc: std::sync::OnceLock<u32>,  // the checksum of its file header: what names it (`identity`)
-    buf: Option<Buf>,                                // the bytes it was opened from, if any
+    buf: Option<Buf>,                      // the bytes it was opened from, if any
+}
+
+/// One text field of a segment: per row its length and whether it is NULL, per block the length
+/// class of its shortest non-NULL row, its positions, and its statistics.
+pub(crate) struct FieldData {
+    dl: Column,                     // exact length of each row (0 where NULL)
+    pub(crate) blen: Arr<u8>,       // per block, the length class of its shortest non-NULL row (255: none)
+    pos: Option<Arr<u64>>,          // positions, if stored
+    nulls: Option<Arr<u64>>,        // a bit per row, set where NULL; absent if none is
+    ext: Option<(Arr<u32>, Arr<u32>)>, // rows (ascending) whose extent passes their length, and those extents
+    pub(crate) stats: Stats,        // over its non-NULL rows
+    pub(crate) cfg: FieldCfg,
+}
+
+impl FieldData {
+    /// Row `row`'s exact length.
+    #[inline]
+    pub(crate) fn dl(&self, row: usize) -> u32 {
+        self.dl.get(row) as u32
+    }
+
+    pub(crate) fn is_null(&self, row: usize) -> bool {
+        self.nulls.as_ref().is_some_and(|n| n[row / 64] >> (row % 64) & 1 == 1)
+    }
+
+    /// The field's NULL rows of block `b`, as a mask.
+    #[allow(dead_code)] // the predicate evaluation (foundation task 9) reads it
+    pub(crate) fn nulls_in(&self, b: u32) -> u64 {
+        self.nulls.as_ref().map_or(0, |n| n[b as usize])
+    }
+
+    pub(crate) fn has_positions(&self) -> bool {
+        self.pos.is_some()
+    }
+
+    pub(crate) fn has_nulls(&self) -> bool {
+        self.nulls.is_some()
+    }
+
+    /// Row `row`'s positions' extent, if it passes its length.
+    pub(crate) fn extent(&self, row: usize) -> Option<u32> {
+        let (rows, ext) = self.ext.as_ref()?;
+        rows.binary_search(&(row as u32)).ok().map(|i| ext[i])
+    }
 }
 
 /// An immutable segment: a set of rows, each the host's id and the terms of its text. Opened from
@@ -1272,7 +1314,8 @@ const COLUMN_BYTES: usize = 8;
 const SECTION_BYTES: usize = 32;
 
 // Section kinds. Per segment: lexicon group heads, lexicon, postings, ids; per field (the table
-// says which): lengths, block length classes, positions, and the analyzers' text forms.
+// says which): lengths, block length classes, positions, the analyzers' text forms, the NULL rows,
+// and the rows whose positions reach past their length with those extents.
 const S_LEX_HEADS: u16 = 1;
 const S_LEX: u16 = 2;
 const S_POST: u16 = 3;
@@ -1281,31 +1324,48 @@ const S_LENGTHS: u16 = 5;
 const S_BLEN: u16 = 6;
 const S_POS: u16 = 7;
 const S_TEXTS: u16 = 8;
+const S_NULLS: u16 = 9;
+const S_EXT_ROWS: u16 = 10;
+const S_EXT: u16 = 11;
 const PLAIN: u16 = 1; // the one encoding of every section so far
 
-/// Where a format 7 header's section table and checksum are, from its counts.
+/// Most text fields, covered columns and sections a segment may have: far past any real index,
+/// and small enough that a header's size can't overflow.
+pub(crate) const MAX_FIELDS: usize = 1 << 12;
+const MAX_COLUMNS: usize = 1 << 12;
+const MAX_SECTIONS: usize = 1 << 16;
+
+/// Where a format 7 header's section table and checksum are, from its counts (within the limits
+/// above, so nothing overflows).
 pub(crate) fn header_layout(fields: usize, columns: usize, sections: usize) -> (usize, usize) {
     let table = FIELDS_AT + FIELD_BYTES * fields + COLUMN_BYTES * columns;
     (table, table + SECTION_BYTES * sections)
 }
 
-/// What a segment records about itself beyond its rows and terms: the schema it was built under,
-/// the field ordering its rows, its field's position gaps and analyzers.
+/// What a segment records about itself beyond its rows, fields and terms.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SegMeta {
     pub(crate) schema: SchemaId,
     pub(crate) order_field: Option<u16>,
+}
+
+/// A text field's configuration, as its segments record it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FieldCfg {
+    pub(crate) params: Params,
+    pub(crate) positions: bool,
     pub(crate) gaps: PositionGaps,
     pub(crate) analyzer: String,
     pub(crate) search_analyzer: String, // empty: the index analyzer
 }
 
-impl SegMeta {
-    pub(crate) fn new(analyzer: &Analyzer) -> SegMeta {
-        SegMeta { schema: SchemaId::default(), order_field: Some(0), gaps: PositionGaps::Collapse, analyzer: analyzer.to_string(), search_analyzer: String::new() }
+impl FieldCfg {
+    pub(crate) fn of(f: &crate::FieldSpec) -> FieldCfg {
+        let search_analyzer = f.search_analyzer.as_ref().map_or_else(String::new, |a| a.to_string());
+        FieldCfg { params: f.params, positions: f.positions, gaps: f.gaps, analyzer: f.analyzer.to_string(), search_analyzer }
     }
 
-    /// The field-texts section: per field, its analyzers' text forms, each a u32 length and bytes.
+    /// The field-texts section: its analyzers' text forms, each a u32 length and bytes.
     fn texts(&self) -> Vec<u8> {
         let mut b = Vec::new();
         for t in [&self.analyzer, &self.search_analyzer] {
@@ -1317,10 +1377,8 @@ impl SegMeta {
 }
 
 /// One field's entry in the header.
-struct FieldHead {
-    params: Params,
-    positions: bool,
-    gaps: PositionGaps,
+struct FieldHead<'a> {
+    cfg: &'a FieldCfg,
     dl_code: u32,
     rows: u64,
     total_len: u64,
@@ -1328,9 +1386,9 @@ struct FieldHead {
 }
 
 /// The header of a segment file whose sections, in file order, are `secs` (kind, index, length,
-/// crc), and where each starts.
-fn header(order: Order, ids_code: u32, rows: u64, terms: u64, meta: &SegMeta, field: &FieldHead, secs: &[(u16, u16, u64, u32)]) -> Vec<u8> {
-    let (table, crc_at) = header_layout(1, 0, secs.len());
+/// crc), up to its checksum's end.
+fn header(order: Order, ids_code: u32, rows: u64, terms: u64, meta: &SegMeta, fields: &[FieldHead], secs: &[(u16, u16, u64, u32)]) -> Vec<u8> {
+    let (table, crc_at) = header_layout(fields.len(), 0, secs.len());
     let data_at = (crc_at + 4).next_multiple_of(8);
     let mut h = Vec::with_capacity(data_at);
     h.extend_from_slice(MAGIC);
@@ -1342,19 +1400,23 @@ fn header(order: Order, ids_code: u32, rows: u64, terms: u64, meta: &SegMeta, fi
     h.extend_from_slice(&terms.to_le_bytes());
     h.extend_from_slice(&meta.schema.base.to_le_bytes());
     h.extend_from_slice(&meta.schema.paths.to_le_bytes());
-    h.extend_from_slice(&1u16.to_le_bytes()); // fields
+    h.extend_from_slice(&(fields.len() as u16).to_le_bytes());
     h.extend_from_slice(&0u16.to_le_bytes()); // columns
     h.extend_from_slice(&meta.order_field.unwrap_or(u16::MAX).to_le_bytes());
     h.resize(FIELDS_AT, 0);
-    h.extend_from_slice(&field.params.k1.to_le_bytes());
-    h.extend_from_slice(&field.params.b.to_le_bytes());
-    let flags = field.positions as u32 | ((field.gaps == PositionGaps::Preserve) as u32) << 1 | field.dl_code << 2;
-    h.extend_from_slice(&flags.to_le_bytes());
-    h.extend_from_slice(&[0; 4]);
-    h.extend_from_slice(&field.rows.to_le_bytes());
-    h.extend_from_slice(&field.total_len.to_le_bytes());
-    h.extend_from_slice(&field.avgdl.to_le_bytes());
-    h.resize(table, 0);
+    for f in fields {
+        let at = h.len();
+        h.extend_from_slice(&f.cfg.params.k1.to_le_bytes());
+        h.extend_from_slice(&f.cfg.params.b.to_le_bytes());
+        let flags = f.cfg.positions as u32 | ((f.cfg.gaps == PositionGaps::Preserve) as u32) << 1 | f.dl_code << 2;
+        h.extend_from_slice(&flags.to_le_bytes());
+        h.extend_from_slice(&[0; 4]);
+        h.extend_from_slice(&f.rows.to_le_bytes());
+        h.extend_from_slice(&f.total_len.to_le_bytes());
+        h.extend_from_slice(&f.avgdl.to_le_bytes());
+        h.resize(at + FIELD_BYTES, 0);
+    }
+    debug_assert_eq!(h.len(), table);
     let mut off = data_at as u64;
     for &(kind, index, len, crc) in secs {
         h.extend_from_slice(&kind.to_le_bytes());
@@ -1368,8 +1430,12 @@ fn header(order: Order, ids_code: u32, rows: u64, terms: u64, meta: &SegMeta, fi
         off = (off + len).next_multiple_of(8);
     }
     h.extend_from_slice(&crc32fast::hash(&h).to_le_bytes());
-    h.resize(data_at, 0);
     h
+}
+
+/// The text field a lexicon key belongs to: its first two bytes in a segment of several fields.
+pub(crate) fn key_field(key: &[u8], multi: bool) -> u16 {
+    if multi { u16::from_be_bytes([key[0], key[1]]) } else { 0 }
 }
 
 impl Index {
@@ -1386,11 +1452,11 @@ impl Index {
 
     /// Number of rows, deleted or not.
     pub fn rows(&self) -> usize {
-        self.dl.len()
+        self.ids.len()
     }
 
     pub(crate) fn blocks(&self) -> u32 {
-        self.dl.len().div_ceil(64) as u32
+        self.ids.len().div_ceil(64) as u32
     }
 
     /// Row `row`'s id: how a host maps rows back to its own ids.
@@ -1399,23 +1465,35 @@ impl Index {
         self.ids.get(row)
     }
 
-    /// Row `row`'s exact length.
+    /// Row `row`'s exact length in field 0.
     #[inline]
     pub(crate) fn dl(&self, row: usize) -> u32 {
-        self.dl.get(row) as u32
+        self.fields[0].dl(row)
     }
 
+    /// Field 0's k1 and b.
     pub fn params(&self) -> Params {
-        self.stats.params
+        self.fields[0].stats.params
+    }
+
+    /// Whether the lexicon's keys start with their field (several fields).
+    pub(crate) fn multi(&self) -> bool {
+        self.fields.len() > 1
+    }
+
+    /// A term's text without its field.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn term_text<'k>(&self, key: &'k [u8]) -> &'k [u8] {
+        if self.multi() { &key[2..] } else { key }
     }
 
     pub fn order(&self) -> Order {
         self.order
     }
 
-    /// Whether positions are stored, which phrase queries need.
+    /// Whether field 0 stores positions, which phrase queries need.
     pub fn has_positions(&self) -> bool {
-        self.pos.is_some()
+        self.fields[0].pos.is_some()
     }
 
     /// The first term of group `g`.
@@ -1439,18 +1517,42 @@ impl Index {
         lo
     }
 
-    /// Where `term`'s postings are, if the segment has it.
+    /// Where field 0's `term`'s postings are, if the segment has it.
     pub(crate) fn lookup(&self, term: &[u8]) -> Option<Meta> {
+        self.lookup_in(0, term)
+    }
+
+    /// Where `term`'s postings in field `field` are, if the segment has them.
+    pub(crate) fn lookup_in(&self, field: u16, term: &[u8]) -> Option<Meta> {
+        if field as usize >= self.fields.len() {
+            return None;
+        }
+        if !self.multi() {
+            return self.lookup_key(term);
+        }
+        let mut key = Vec::with_capacity(term.len() + 2);
+        key.extend_from_slice(&field.to_be_bytes());
+        key.extend_from_slice(term);
+        self.lookup_key(&key)
+    }
+
+    /// Where the term with lexicon key `term` is.
+    fn lookup_key(&self, term: &[u8]) -> Option<Meta> {
         // The last group whose first term is <= `term`, then its entries in order. `matched` is how
         // many leading bytes of `term` the previous (smaller) entry shares with it.
         let g = self.groups_upto(term).checked_sub(1)?;
-        let (mut pos, mut matched) = (self.lex_heads[g] as usize, 0);
+        let (mut pos, mut matched, mut head) = (self.lex_heads[g] as usize, 0, [0u8; 2]);
         for _ in 0..LEX_GROUP.min(self.n_terms - g * LEX_GROUP) {
             let shared = get_varint(&self.lex, &mut pos) as usize;
             let len = get_varint(&self.lex, &mut pos) as usize;
             let suffix = &self.lex[pos..pos + len];
             pos += len;
-            let meta = Meta::read(&self.lex, &mut pos, self.pos.is_some());
+            // the entry's field: its key's first two bytes, from the entries before where shared
+            for (i, h) in head.iter_mut().enumerate().skip(shared.min(2)) {
+                *h = suffix.get(i - shared).copied().unwrap_or(0);
+            }
+            let field = if self.multi() { u16::from_be_bytes(head) } else { 0 };
+            let meta = Meta::read(&self.lex, &mut pos, self.fields.get(field as usize).is_some_and(|f| f.pos.is_some()), field);
             if shared < matched {
                 return None; // this entry already differs from `term` where the last one agreed
             }
@@ -1508,13 +1610,14 @@ impl Index {
     /// A term's postings, and the words its rows, frequencies and summary take in `post`.
     pub(crate) fn postings_sized(&self, m: &Meta) -> (Postings<'_>, [usize; 3]) {
         let df = m.df as usize;
+        let f = &self.fields[m.field as usize];
         if df <= 2 {
             let (rows, tfs) = ([m.inline[0].0, m.inline[1].0], [m.inline[0].1, m.inline[1].1]);
-            let positions = match &self.pos {
+            let positions = match &f.pos {
                 Some(_) => Positions::Inline { lex: &self.lex, at: [m.pos as u32 as usize, (m.pos >> 32) as usize] },
                 None => Positions::None,
             };
-            let byte = |&(row, tf): &(u32, u32)| bound_byte(tf, self.dl(row as usize), self.stats.avgdl, self.stats.params);
+            let byte = |&(row, tf): &(u32, u32)| bound_byte(tf, f.dl(row as usize), f.stats.avgdl, f.stats.params);
             let top = m.inline[..df].iter().map(byte).max().unwrap_or(0);
             return (Postings { df, rows: Rows::Inline(rows), tfs: Tfs::Inline(tfs), bounds: None, top, segs: None, positions }, [0; 3]);
         }
@@ -1549,7 +1652,7 @@ impl Index {
         let after_tfs = w.len();
         let bounds = (m.kind & BOUNDS != 0).then(|| take(w, blocks.div_ceil(8)));
         let segs = stretches.map(|(n, shift)| (bits::as_u8(take(w, n.div_ceil(8))), shift));
-        let positions = match &self.pos {
+        let positions = match &f.pos {
             Some(pos) => {
                 let (chunks, data) = pos[m.pos as usize..].split_at(df.div_ceil(64));
                 Positions::Packed { chunks, data }
@@ -1573,17 +1676,16 @@ impl Index {
     fn file_parts(&self) -> (Vec<u8>, Vec<(u16, u16, Part<'_>)>) {
         let parts = self.parts();
         let secs: Vec<(u16, u16, u64, u32)> = parts.iter().map(|(k, i, p)| (*k, *i, p.len_crc().0, p.len_crc().1)).collect();
-        let field = FieldHead { params: self.stats.params, positions: self.pos.is_some(), gaps: self.meta.gaps, dl_code: self.dl.code(), rows: self.dl.len() as u64, total_len: self.stats.total_len, avgdl: self.stats.avgdl };
-        let mut h = header(self.order, self.ids.code(), self.dl.len() as u64, self.n_terms as u64, &self.meta, &field, &secs);
-        h.truncate(header_layout(1, 0, secs.len()).1 + 4);
+        let fields: Vec<FieldHead> = self.fields.iter().map(|f| FieldHead { cfg: &f.cfg, dl_code: f.dl.code(), rows: f.stats.n as u64, total_len: f.stats.total_len, avgdl: f.stats.avgdl }).collect();
+        let h = header(self.order, self.ids.code(), self.rows() as u64, self.n_terms as u64, &self.meta, &fields, &secs);
         (h, parts)
     }
 
-    /// The sections in file order: positions and postings first (a file assembled on disk writes
-    /// the first non-empty of them in place), then the rest.
+    /// The sections in file order: field 0's positions and the postings first (a file assembled on
+    /// disk writes the first non-empty of them in place), then the rest.
     fn parts(&self) -> Vec<(u16, u16, Part<'_>)> {
-        let mut p = Vec::with_capacity(8);
-        if let Some(pos) = &self.pos {
+        let mut p = Vec::with_capacity(8 + 6 * self.fields.len());
+        if let Some(pos) = &self.fields[0].pos {
             p.push((S_POS, 0, Part::Bytes(as_bytes(pos))));
         }
         p.extend([
@@ -1591,10 +1693,20 @@ impl Index {
             (S_LEX_HEADS, 0, Part::Bytes(as_bytes(&self.lex_heads))),
             (S_LEX, 0, Part::Bytes(&self.lex)),
             (S_IDS, 0, Part::Bytes(self.ids.bytes())),
-            (S_LENGTHS, 0, Part::Bytes(self.dl.bytes())),
-            (S_BLEN, 0, Part::Bytes(&self.blen)),
-            (S_TEXTS, 0, Part::Owned(self.meta.texts())),
         ]);
+        for (i, f) in self.fields.iter().enumerate() {
+            let i = i as u16;
+            if let (Some(pos), true) = (&f.pos, i > 0) {
+                p.push((S_POS, i, Part::Bytes(as_bytes(pos))));
+            }
+            p.extend([(S_LENGTHS, i, Part::Bytes(f.dl.bytes())), (S_BLEN, i, Part::Bytes(&f.blen)), (S_TEXTS, i, Part::Owned(f.cfg.texts()))]);
+            if let Some(n) = &f.nulls {
+                p.push((S_NULLS, i, Part::Bytes(as_bytes(n))));
+            }
+            if let Some((rows, ext)) = &f.ext {
+                p.extend([(S_EXT_ROWS, i, Part::Bytes(as_bytes(rows))), (S_EXT, i, Part::Bytes(as_bytes(ext)))]);
+            }
+        }
         p
     }
 
@@ -1612,13 +1724,14 @@ impl Index {
     /// Size of the index's arrays, which is also its file size less a few hundred bytes of header.
     #[cfg_attr(not(any(test, feature = "lab")), allow(dead_code))]
     pub fn size_bytes(&self) -> usize {
-        self.sections().iter().map(|s| s.len()).sum()
+        self.parts().iter().map(|(_, _, p)| p.len_crc().0 as usize).sum()
     }
 
-    /// Every array as bytes, in file order.
+    /// Field 0's arrays and the shared ones as bytes, as format 6 had them: what tests pin.
     pub(crate) fn sections(&self) -> [&[u8]; SECTIONS] {
-        let pos = self.pos.as_deref().unwrap_or(&[]);
-        [as_bytes(&self.lex_heads), as_bytes(&self.lex), as_bytes(&self.post), self.dl.bytes(), self.ids.bytes(), as_bytes(&self.blen), as_bytes(pos)]
+        let f = &self.fields[0];
+        let pos = f.pos.as_deref().unwrap_or(&[]);
+        [as_bytes(&self.lex_heads), as_bytes(&self.lex), as_bytes(&self.post), f.dl.bytes(), self.ids.bytes(), as_bytes(&f.blen), as_bytes(pos)]
     }
 
     /// Writes the index to `path`, atomically: it goes to `path.tmp`, is synced, then renamed, so a
@@ -1666,23 +1779,24 @@ impl Index {
         if version != VERSION {
             return Err(crate::incompatible("segment", version, crate::SEGMENT_FORMATS));
         }
+        // The counts decide where everything else is, so they are checked before anything is read
+        // past the first 64 bytes: within the limits, and the header long enough for what they say.
         let (n_secs, shift, flags) = (u32_at(12) as usize, u32_at(16), u32_at(20));
         let (n_fields, n_cols) = (u16_at(52) as usize, u16_at(54) as usize);
+        if !(1..=MAX_FIELDS).contains(&n_fields) || n_cols > MAX_COLUMNS || n_secs > MAX_SECTIONS {
+            return Err(invalid(format!("index header counts out of range: {n_fields} fields, {n_cols} columns, {n_secs} sections")));
+        }
         let (table, crc_at) = header_layout(n_fields, n_cols, n_secs);
-        if n_secs > 1 << 16 || h.len() < (crc_at + 4).next_multiple_of(8) {
+        if h.len() < (crc_at + 4).next_multiple_of(8) {
             return Err(invalid("index header is truncated"));
         }
         if u32_at(crc_at) != crc32fast::hash(&h[..crc_at]) {
             return Err(invalid("index header is corrupt (checksum mismatch)"));
         }
-        let f = FIELDS_AT;
-        let params = Params { k1: f64::from_bits(u64_at(f)), b: f64::from_bits(u64_at(f + 8)) };
-        let fflags = u32_at(f + 16);
-        if n_fields != 1 || n_cols != 0 || shift != SHIFT || flags & !0x31 != 0 || fflags >> 4 != 0 || !params.valid() {
-            return Err(invalid(format!("index built with {n_fields} fields, {n_cols} columns, {params:?}, block shift {shift}, flags {flags}, {fflags}")));
+        if n_cols != 0 || shift != SHIFT || flags & !0x31 != 0 {
+            return Err(invalid(format!("index built with {n_cols} columns, block shift {shift}, flags {flags}")));
         }
         let (rows, n_terms) = (u64_at(ROWS_AT), u64_at(32) as usize);
-        let total_len = u64_at(f + 32);
         let mut entries = Vec::with_capacity(n_secs);
         for k in 0..n_secs {
             let e = table + SECTION_BYTES * k;
@@ -1691,57 +1805,85 @@ impl Index {
             }
             entries.push(((u16_at(e), u16_at(e + 2)), (u64_at(e + 8), u64_at(e + 16), u32_at(e + 24))));
         }
-        let sec = |kind: u16| entries.iter().find(|e| e.0 == (kind, 0)).map(|e| (e.1 .0, e.1 .1));
-        let need = |kind: u16| sec(kind).ok_or_else(|| invalid(format!("index lacks section kind {kind}")));
+        let sec = |kind: u16, i: usize| entries.iter().find(|e| e.0 == (kind, i as u16)).map(|e| (e.1 .0, e.1 .1));
+        let need = |kind: u16, i: usize| sec(kind, i).ok_or_else(|| invalid(format!("index lacks section kind {kind} of field {i}")));
         macro_rules! arr {
-            ($k:expr) => {{
-                let (off, bytes) = need($k)?;
-                Arr::mapped(&map, off, bytes)?
+            ($kind:expr, $i:expr) => {{
+                let (off, bytes) = need($kind, $i)?;
+                Arr::mapped(&map, off, bytes)
             }};
         }
-        let meta = {
-            let mut b = match sec(S_TEXTS) {
-                Some((off, len)) => h.get(off as usize..(off + len) as usize).ok_or_else(|| invalid("field texts out of bounds"))?,
-                None => &[][..],
-            };
-            let mut text = || -> io::Result<String> {
-                let (n, rest) = b.split_first_chunk::<4>().ok_or_else(|| invalid("field texts are truncated"))?;
-                let n = u32::from_le_bytes(*n) as usize;
-                let t = rest.get(..n).ok_or_else(|| invalid("field texts are truncated"))?;
-                b = &rest[n..];
-                String::from_utf8(t.to_vec()).map_err(|_| invalid("field texts are not UTF-8"))
-            };
-            let (analyzer, search_analyzer) = if sec(S_TEXTS).is_some() { (text()?, text()?) } else { Default::default() };
-            let order_field = match u16_at(56) {
-                u16::MAX => None,
-                f => Some(f),
+        let blocks = (rows as usize).div_ceil(64);
+        let mut fields = Vec::with_capacity(n_fields);
+        for i in 0..n_fields {
+            let f = FIELDS_AT + FIELD_BYTES * i;
+            let params = Params { k1: f64::from_bits(u64_at(f)), b: f64::from_bits(u64_at(f + 8)) };
+            let fflags = u32_at(f + 16);
+            if fflags >> 4 != 0 || !params.valid() {
+                return Err(invalid(format!("field {i} built with {params:?}, flags {fflags}")));
+            }
+            let (n, total_len) = (u64_at(f + 24), u64_at(f + 32));
+            let (analyzer, search_analyzer) = match sec(S_TEXTS, i) {
+                Some((off, len)) => {
+                    let mut b = h.get(off as usize..off.saturating_add(len) as usize).ok_or_else(|| invalid("field texts out of bounds"))?;
+                    let mut text = || -> io::Result<String> {
+                        let (n, rest) = b.split_first_chunk::<4>().ok_or_else(|| invalid("field texts are truncated"))?;
+                        let n = u32::from_le_bytes(*n) as usize;
+                        let t = rest.get(..n).ok_or_else(|| invalid("field texts are truncated"))?;
+                        b = &rest[n..];
+                        String::from_utf8(t.to_vec()).map_err(|_| invalid("field texts are not UTF-8"))
+                    };
+                    (text()?, text()?)
+                }
+                None => Default::default(),
             };
             let gaps = if fflags & 2 != 0 { PositionGaps::Preserve } else { PositionGaps::Collapse };
-            SegMeta { schema: SchemaId { base: u64_at(40), paths: u32_at(48) }, order_field, gaps, analyzer, search_analyzer }
+            let cfg = FieldCfg { params, positions: fflags & 1 != 0, gaps, analyzer, search_analyzer };
+            let ext = match sec(S_EXT_ROWS, i) {
+                Some(_) => Some((arr!(S_EXT_ROWS, i)?, arr!(S_EXT, i)?)),
+                None => None,
+            };
+            let fd = FieldData {
+                dl: Column::mapped(&map, need(S_LENGTHS, i)?, rows, fflags >> 2 & 3)?,
+                blen: arr!(S_BLEN, i)?,
+                pos: if cfg.positions { Some(arr!(S_POS, i)?) } else { None },
+                nulls: match sec(S_NULLS, i) {
+                    Some(_) => Some(arr!(S_NULLS, i)?),
+                    None => None,
+                },
+                ext,
+                stats: Stats::new(n as usize, total_len, params),
+                cfg,
+            };
+            let fits = fd.blen.len() == blocks
+                && fd.nulls.as_ref().is_none_or(|n| n.len() == blocks)
+                && fd.ext.as_ref().is_none_or(|(r, e)| r.len() == e.len() && r.windows(2).all(|w| w[0] < w[1]) && r.last().is_none_or(|&r| (r as u64) < rows));
+            if !fits {
+                return Err(invalid(format!("field {i}'s sections have inconsistent sizes")));
+            }
+            fields.push(fd);
+        }
+        let order_field = match u16_at(56) {
+            u16::MAX => None,
+            f if (f as usize) < n_fields => Some(f),
+            f => return Err(invalid(format!("order field {f} of {n_fields}"))),
         };
         let idx = Index {
-            lex_heads: arr!(S_LEX_HEADS),
-            lex: arr!(S_LEX),
-            post: arr!(S_POST),
-            dl: Column::mapped(&map, need(S_LENGTHS)?, rows, fflags >> 2 & 3)?,
-            ids: Column::mapped(&map, need(S_IDS)?, rows, flags >> 4 & 3)?,
-            blen: arr!(S_BLEN),
-            pos: if fflags & 1 != 0 { Some(arr!(S_POS)) } else { None },
+            lex_heads: arr!(S_LEX_HEADS, 0)?,
+            lex: arr!(S_LEX, 0)?,
+            post: arr!(S_POST, 0)?,
+            ids: Column::mapped(&map, need(S_IDS, 0)?, rows, flags >> 4 & 3)?,
+            fields,
             n_terms,
             order: if flags & 1 == 0 { Order::Length } else { Order::Added },
-            stats: Stats::new(rows as usize, total_len, params),
-            meta,
+            meta: SegMeta { schema: SchemaId { base: u64_at(40), paths: u32_at(48) }, order_field },
             table: Some(entries.iter().map(|e| e.1).collect()),
             header_crc: Default::default(),
             buf: None,
         };
         let _ = idx.header_crc.set(u32_at(crc_at));
         let idx = Index { buf: Some(map.clone()), ..idx };
-        let consistent = idx.dl.len() as u64 == rows
-            && idx.ids.len() == idx.dl.len()
-            && idx.blen.len() == idx.dl.len().div_ceil(64)
-            && idx.lex_heads.len() == n_terms.div_ceil(LEX_GROUP);
-        if !consistent {
+        if idx.ids.len() as u64 != rows || idx.lex_heads.len() != n_terms.div_ceil(LEX_GROUP) {
             return Err(invalid("index sections have inconsistent sizes"));
         }
         Ok(idx)
@@ -1760,7 +1902,7 @@ impl Index {
         }
         // The bytes no checksum covers: everything that is neither the checksummed header nor a
         // section (the header's tail, each section's padding) must be zero.
-        let crc_at = header_layout(1, 0, table.len()).1;
+        let crc_at = header_layout(self.fields.len(), 0, table.len()).1;
         let mut covered: Vec<(usize, usize)> = table.iter().map(|&(o, l, _)| (o as usize, (o + l) as usize)).collect();
         covered.push((0, crc_at + 4));
         covered.sort_unstable();
@@ -1802,7 +1944,8 @@ impl TermIter<'_> {
         self.term.truncate(shared);
         self.term.extend_from_slice(&lex[self.pos..self.pos + len]);
         self.pos += len;
-        Some(Meta::read(lex, &mut self.pos, self.idx.pos.is_some()))
+        let field = key_field(&self.term, self.idx.multi());
+        Some(Meta::read(lex, &mut self.pos, self.idx.fields.get(field as usize).is_some_and(|f| f.pos.is_some()), field))
     }
 
     pub(crate) fn term(&self) -> &[u8] {
@@ -1895,22 +2038,29 @@ fn write_parts(w: &mut impl Write, parts: Vec<Part>) -> io::Result<()> {
     Ok(())
 }
 
-/// What terms are encoded against: a segment's rows, in their final order, and its parameters.
-/// Cheap to clone, so that several threads can encode terms for one assembler.
-#[derive(Clone)]
-pub(crate) struct Encoder {
+/// What one field's terms are encoded against: its rows' lengths in their final order, and its
+/// parameters.
+struct FieldEnc {
     params: Params,
-    avgdl: f64, // of the segment's rows: what its bound bytes are computed under
-    dl: Arc<[u32]>,
+    avgdl: f64,     // of its non-NULL rows: what its bound bytes are computed under
+    dl: Arc<[u32]>, // per row
+    wid: Arc<[u32]>, // per row, the larger of its length and its positions' extent
     positions: bool,
 }
 
+/// What terms are encoded against: a segment's fields. Cheap to clone, so that several threads can
+/// encode terms for one assembler.
+#[derive(Clone)]
+pub(crate) struct Encoder {
+    fields: Arc<[FieldEnc]>,
+}
+
 /// Terms an `Encoder` encoded, in ascending order, for an assembler to append. Offsets in their
-/// metas count from the start of `post` and `pos` here.
+/// metas count from the start of `post` and of their field's `pos` here.
 #[derive(Default)]
 pub(crate) struct Encoded {
     post: Vec<u64>,
-    pos: Vec<u64>,
+    pos: Vec<Vec<u64>>, // per field
     names: Vec<u8>,
     inline: Vec<u32>, // positions of the terms in at most 2 rows, which the lexicon holds
     terms: Vec<(Meta, usize, usize)>, // each term's meta, and where its name and its inline positions end
@@ -1919,7 +2069,7 @@ pub(crate) struct Encoded {
 impl Encoded {
     pub(crate) fn clear(&mut self) {
         self.post.clear();
-        self.pos.clear();
+        self.pos.iter_mut().for_each(Vec::clear);
         self.names.clear();
         self.inline.clear();
         self.terms.clear();
@@ -1927,14 +2077,21 @@ impl Encoded {
 }
 
 impl Encoder {
-    /// Encodes a term: its rows ascending, a tf for each and, if the segment stores positions, each
-    /// row's positions ascending, back to back. Terms must come in ascending order.
+    /// Encodes a term, `name` being its lexicon key: its rows ascending, a tf for each and, if its
+    /// field stores positions, each row's positions ascending, back to back. Terms must come in
+    /// ascending order.
     pub(crate) fn term(&self, out: &mut Encoded, name: &[u8], rows: &[u32], tfs: &[u32], positions: &[u32]) {
-        let mut meta = write_term(rows, tfs, &self.dl, self.avgdl, self.params, &mut out.post);
-        if self.positions {
+        let field = key_field(name, self.fields.len() > 1);
+        let f = &self.fields[field as usize];
+        let mut meta = write_term(rows, tfs, &f.dl, f.avgdl, f.params, &mut out.post);
+        meta.field = field;
+        if f.positions {
             if rows.len() > 2 {
-                meta.pos = out.pos.len() as u64;
-                write_positions(rows, tfs, positions, &self.dl, &mut out.pos);
+                if out.pos.len() <= field as usize {
+                    out.pos.resize_with(field as usize + 1, Vec::new);
+                }
+                meta.pos = out.pos[field as usize].len() as u64;
+                write_positions(rows, tfs, positions, &f.wid, &mut out.pos[field as usize]);
             } else {
                 out.inline.extend_from_slice(positions);
             }
@@ -1944,16 +2101,25 @@ impl Encoder {
     }
 }
 
+/// One field's rows for an assembler, in their final order.
+pub(crate) struct FieldInput {
+    pub(crate) cfg: FieldCfg,
+    pub(crate) dl: Vec<u32>,
+    pub(crate) nulls: Option<Vec<bool>>,
+    pub(crate) ext: Vec<(u32, u32)>, // (row, extent), rows ascending, where the extent passes the length
+}
+
 /// Puts a segment together from its rows (already in their final order) and then each term's
 /// postings, terms in ascending order.
 pub(crate) struct Assembler {
     order: Order,
     meta: SegMeta,
     enc: Encoder,
+    inputs: Vec<FieldInput>,
     ids: Vec<u64>,
     post: Words,
-    pos: Option<Words>, // positions, if the segment stores them
-    scratch: Encoded,   // the term being added by `term`
+    pos: Vec<Option<Words>>, // per field, if it stores them
+    scratch: Encoded,        // the term being added by `term`
     lex: LexWriter,
     file: Option<SegFile>,
 }
@@ -1991,16 +2157,27 @@ impl Drop for TempDir {
 }
 
 impl Assembler {
-    pub(crate) fn new(params: Params, order: Order, positions: bool, dl: Vec<u32>, ids: Vec<u64>, meta: SegMeta) -> Self {
-        let avgdl = Stats::new(dl.len(), dl.iter().map(|&d| d as u64).sum(), params).avgdl;
-        let (post, pos) = (Words::Mem(Vec::new()), positions.then(|| Words::Mem(Vec::new())));
-        let enc = Encoder { params, avgdl, dl: dl.into(), positions };
-        Assembler { order, meta, enc, ids, post, pos, scratch: Encoded::default(), lex: LexWriter::default(), file: None }
+    pub(crate) fn new(order: Order, meta: SegMeta, inputs: Vec<FieldInput>, ids: Vec<u64>) -> Self {
+        let fields: Vec<FieldEnc> = inputs
+            .iter()
+            .map(|f| {
+                let null = |r: usize| f.nulls.as_ref().is_some_and(|n| n[r]);
+                let n = (0..f.dl.len()).filter(|&r| !null(r)).count();
+                let avgdl = Stats::new(n, f.dl.iter().map(|&d| d as u64).sum(), f.cfg.params).avgdl;
+                let mut wid = f.dl.clone();
+                f.ext.iter().for_each(|&(r, e)| wid[r as usize] = wid[r as usize].max(e));
+                FieldEnc { params: f.cfg.params, avgdl, dl: f.dl.clone().into(), wid: wid.into(), positions: f.cfg.positions }
+            })
+            .collect();
+        let pos = inputs.iter().map(|f| f.cfg.positions.then(|| Words::Mem(Vec::new()))).collect();
+        let enc = Encoder { fields: fields.into() };
+        Assembler { order, meta, enc, inputs, ids, post: Words::Mem(Vec::new()), pos, scratch: Encoded::default(), lex: LexWriter::default(), file: None }
     }
 
     /// Assembles the segment as a file at `path` (written atomically, as `Index::save` does, by
     /// `finish_file`) rather than in memory, with temporary files in `scratch`. Call before adding
-    /// terms.
+    /// terms. Field 0's positions, or else the postings, go straight into the file; other fields'
+    /// positions are held in memory.
     pub(crate) fn to_file(mut self, scratch: &Path, path: &Path) -> io::Result<Self> {
         let spill = TempDir::new_in(scratch, "merge")?;
         let mut tmp = path.as_os_str().to_owned();
@@ -2011,11 +2188,10 @@ impl Assembler {
             w.write_all(&vec![0; skip])?; // the header's place, filled in at the end
             Ok::<_, io::Error>(Words::File { w, path: path.to_path_buf(), words: 0, crc: crc32fast::Hasher::new() })
         };
-        // the header's place: its size follows from the sections, which are known now
-        let n_secs = 7 + self.pos.is_some() as usize;
-        let first = file(&tmp, (header_layout(1, 0, n_secs).1 + 4).next_multiple_of(8))?;
-        if self.pos.is_some() {
-            self.pos = Some(first);
+        // the header's size follows from the sections, which are known now
+        let first = file(&tmp, (header_layout(self.inputs.len(), 0, self.section_count()).1 + 4).next_multiple_of(8))?;
+        if self.pos[0].is_some() {
+            self.pos[0] = Some(first);
             self.post = file(&spill.0.join("post"), 0)?;
         } else {
             self.post = first;
@@ -2024,13 +2200,19 @@ impl Assembler {
         Ok(self)
     }
 
+    /// How many sections the segment will have (`Index::parts` lists them).
+    fn section_count(&self) -> usize {
+        4 + self.inputs.iter().map(|f| 3 + f.cfg.positions as usize + f.nulls.is_some() as usize + 2 * !f.ext.is_empty() as usize).sum::<usize>()
+    }
+
     /// What encodes terms for this segment, on any thread, for `append`.
     pub(crate) fn encoder(&self) -> Encoder {
         self.enc.clone()
     }
 
-    /// Adds a term: its rows ascending, a tf for each and, if the segment stores positions, each
-    /// row's positions ascending, back to back. Terms must be added in ascending order.
+    /// Adds a term (`name` its lexicon key): its rows ascending, a tf for each and, if its field
+    /// stores positions, each row's positions ascending, back to back. Terms must be added in
+    /// ascending order.
     pub(crate) fn term(&mut self, name: &[u8], rows: &[u32], tfs: &[u32], positions: &[u32]) -> io::Result<()> {
         let mut e = std::mem::take(&mut self.scratch);
         e.clear();
@@ -2042,45 +2224,75 @@ impl Assembler {
 
     /// Adds encoded terms, which must follow every term added so far.
     pub(crate) fn append(&mut self, e: &Encoded) -> io::Result<()> {
-        let (post, pos) = (self.post.len(), self.pos.as_ref().map_or(0, Words::len));
+        let post = self.post.len();
+        let pos: Vec<u64> = self.pos.iter().map(|p| p.as_ref().map_or(0, Words::len)).collect();
         self.post.put(&e.post)?;
-        if let Some(out) = self.pos.as_mut() {
-            out.put(&e.pos)?;
+        for (out, more) in self.pos.iter_mut().zip(&e.pos) {
+            if let Some(out) = out {
+                out.put(more)?;
+            }
         }
         let (mut name, mut inline) = (0, 0);
         for &(mut meta, name_end, inline_end) in &e.terms {
             if meta.df > 2 {
-                (meta.off, meta.pos) = (meta.off + post, meta.pos + pos);
+                (meta.off, meta.pos) = (meta.off + post, meta.pos + pos[meta.field as usize]);
             }
-            let positions = self.pos.as_ref().map(|_| &e.inline[inline..inline_end]);
+            let positions = self.pos[meta.field as usize].as_ref().map(|_| &e.inline[inline..inline_end]);
             self.lex.push(&e.names[name..name_end], &meta, positions)?;
             (name, inline) = (name_end, inline_end);
         }
         Ok(())
     }
 
-    fn block_lengths(&self) -> Vec<u8> {
-        self.enc.dl.chunks(64).map(|c| len_class(*c.iter().min().expect("chunks are not empty"))).collect()
+    /// Each field's arrays: lengths, block length classes (of the shortest non-NULL row; 255 for
+    /// a block with none), NULL bits, extents, and statistics.
+    fn field_arrays(&self) -> Vec<(Column, Vec<u8>, Option<Vec<u64>>, Option<(Vec<u32>, Vec<u32>)>, Stats)> {
+        self.inputs
+            .iter()
+            .map(|f| {
+                let null = |r: usize| f.nulls.as_ref().is_some_and(|n| n[r]);
+                let blen = (0..f.dl.len().div_ceil(64))
+                    .map(|b| (b * 64..(b * 64 + 64).min(f.dl.len())).filter(|&r| !null(r)).map(|r| f.dl[r]).min().map_or(255, len_class))
+                    .collect();
+                let nulls = f.nulls.as_ref().map(|n| {
+                    let mut w = vec![0u64; n.len().div_ceil(64)];
+                    n.iter().enumerate().filter(|x| *x.1).for_each(|(r, _)| w[r / 64] |= 1 << (r % 64));
+                    w
+                });
+                let ext = (!f.ext.is_empty()).then(|| f.ext.iter().copied().unzip());
+                let n = f.dl.len() - f.nulls.as_ref().map_or(0, |n| n.iter().filter(|&&x| x).count());
+                (Column::new(f.dl.iter().map(|&d| d as u64), 2), blen, nulls, ext, Stats::new(n, f.dl.iter().map(|&d| d as u64).sum(), f.cfg.params))
+            })
+            .collect()
     }
 
     /// The segment, in memory. Only for an assembler not made `to_file`.
     pub(crate) fn finish(self) -> Index {
-        let dl = &self.enc.dl;
-        let total_len = dl.iter().map(|&d| d as u64).sum();
-        let blen = self.block_lengths();
         let words = |w: Words| match w {
             Words::Mem(v) => v,
             Words::File { .. } => unreachable!("an assembler made to_file is finished with finish_file"),
         };
+        let arrays = self.field_arrays();
+        let fields = arrays
+            .into_iter()
+            .zip(self.pos)
+            .zip(&self.inputs)
+            .map(|(((dl, blen, nulls, ext, stats), pos), f)| FieldData {
+                dl,
+                blen: blen.into(),
+                pos: pos.map(|p| words(p).into()),
+                nulls: nulls.map(Into::into),
+                ext: ext.map(|(r, e): (Vec<u32>, Vec<u32>)| (r.into(), e.into())),
+                stats,
+                cfg: f.cfg.clone(),
+            })
+            .collect();
         Index {
             lex_heads: self.lex.heads.into(),
             lex: self.lex.bytes.into(),
             post: words(self.post).into(),
-            stats: Stats::new(dl.len(), total_len, self.enc.params),
-            dl: Column::new(dl.iter().map(|&d| d as u64), 2),
             ids: Column::new(self.ids.iter().copied(), 4),
-            blen: blen.into(),
-            pos: self.pos.map(|p| words(p).into()),
+            fields,
             n_terms: self.lex.n,
             order: self.order,
             meta: self.meta,
@@ -2094,57 +2306,79 @@ impl Assembler {
     /// place, then the header at the start; then it is synced and renamed into place.
     pub(crate) fn finish_file(mut self) -> io::Result<()> {
         let SegFile { tmp, path, _spill } = self.file.take().expect("finish_file is for an assembler made to_file");
-        let blen = self.block_lengths();
-        let total_len = self.enc.dl.iter().map(|&d| d as u64).sum();
-        let (dl, ids) = (Column::new(self.enc.dl.iter().map(|&d| d as u64), 2), Column::new(self.ids.iter().copied(), 4));
-        let has_pos = self.pos.is_some();
+        let arrays = self.field_arrays();
+        let ids = Column::new(self.ids.iter().copied(), 4);
         // The section written in place keeps its writer; the copied one is closed.
         let mut w = None;
-        let mut close = |words: Option<Words>| -> io::Result<(Option<(PathBuf, u64, u32)>, bool)> {
+        let mut close = |words: Option<Words>| -> io::Result<Closed> {
             match words {
-                None | Some(Words::Mem(_)) => Ok((None, false)),
+                None => Ok(Closed::None),
+                Some(Words::Mem(v)) => Ok(Closed::Mem(v)),
                 Some(Words::File { w: out, path, words, crc }) if path == tmp => {
                     w = Some(out);
-                    Ok((Some((path, words * 8, crc.finalize())), true))
+                    Ok(Closed::InPlace(words * 8, crc.finalize()))
                 }
                 Some(Words::File { w: out, path, words, crc }) => {
                     out.into_inner().map_err(|e| e.into_error())?;
-                    Ok((Some((path, words * 8, crc.finalize())), false))
+                    Ok(Closed::File(path, words * 8, crc.finalize()))
                 }
             }
         };
-        let (post, pos) = (close(Some(self.post))?, close(self.pos)?);
+        let post = close(Some(std::mem::replace(&mut self.post, Words::Mem(Vec::new()))))?;
+        let pos: Vec<Closed> = std::mem::take(&mut self.pos).into_iter().map(&mut close).collect::<io::Result<_>>()?;
         let mut w = w.expect("one section is written in place");
-        fn part(closed: &(Option<(PathBuf, u64, u32)>, bool)) -> Part<'_> {
-            match closed {
-                (Some((_, len, crc)), true) => Part::Written(*len, *crc),
-                (Some((path, len, crc)), false) => Part::File(path, *len, *crc),
-                (None, _) => Part::Bytes(&[]),
-            }
-        }
         // the order `Index::parts` writes them in
-        let mut parts: Vec<(u16, Part)> = Vec::with_capacity(8);
-        if has_pos {
-            parts.push((S_POS, part(&pos)));
+        let mut parts: Vec<(u16, u16, Part)> = Vec::new();
+        if !matches!(pos[0], Closed::None) {
+            parts.push((S_POS, 0, pos[0].part()));
         }
         parts.extend([
-            (S_POST, part(&post)),
-            (S_LEX_HEADS, Part::Bytes(as_bytes(&self.lex.heads))),
-            (S_LEX, Part::Bytes(&self.lex.bytes)),
-            (S_IDS, Part::Bytes(ids.bytes())),
-            (S_LENGTHS, Part::Bytes(dl.bytes())),
-            (S_BLEN, Part::Bytes(&blen)),
-            (S_TEXTS, Part::Owned(self.meta.texts())),
+            (S_POST, 0, post.part()),
+            (S_LEX_HEADS, 0, Part::Bytes(as_bytes(&self.lex.heads))),
+            (S_LEX, 0, Part::Bytes(&self.lex.bytes)),
+            (S_IDS, 0, Part::Bytes(ids.bytes())),
         ]);
-        let secs: Vec<(u16, u16, u64, u32)> = parts.iter().map(|(k, p)| (*k, 0, p.len_crc().0, p.len_crc().1)).collect();
-        let stats = Stats::new(self.enc.dl.len(), total_len, self.enc.params);
-        let field = FieldHead { params: self.enc.params, positions: has_pos, gaps: self.meta.gaps, dl_code: dl.code(), rows: self.enc.dl.len() as u64, total_len, avgdl: stats.avgdl };
-        let h = header(self.order, ids.code(), self.enc.dl.len() as u64, self.lex.n as u64, &self.meta, &field, &secs);
-        write_parts(&mut w, parts.into_iter().map(|(_, p)| p).collect())?;
+        for (i, ((dl, blen, nulls, ext, _), f)) in arrays.iter().zip(&self.inputs).enumerate() {
+            let i = i as u16;
+            if i > 0 && !matches!(pos[i as usize], Closed::None) {
+                parts.push((S_POS, i, pos[i as usize].part()));
+            }
+            parts.extend([(S_LENGTHS, i, Part::Bytes(dl.bytes())), (S_BLEN, i, Part::Bytes(blen)), (S_TEXTS, i, Part::Owned(f.cfg.texts()))]);
+            if let Some(n) = nulls {
+                parts.push((S_NULLS, i, Part::Bytes(as_bytes(n))));
+            }
+            if let Some((rows, e)) = ext {
+                parts.extend([(S_EXT_ROWS, i, Part::Bytes(as_bytes(rows))), (S_EXT, i, Part::Bytes(as_bytes(e)))]);
+            }
+        }
+        debug_assert_eq!(parts.len(), self.section_count());
+        let secs: Vec<(u16, u16, u64, u32)> = parts.iter().map(|(k, i, p)| (*k, *i, p.len_crc().0, p.len_crc().1)).collect();
+        let heads: Vec<FieldHead> = arrays.iter().zip(&self.inputs).map(|((dl, _, _, _, st), f)| FieldHead { cfg: &f.cfg, dl_code: dl.code(), rows: st.n as u64, total_len: st.total_len, avgdl: st.avgdl }).collect();
+        let h = header(self.order, ids.code(), self.ids.len() as u64, self.lex.n as u64, &self.meta, &heads, &secs);
+        write_parts(&mut w, parts.into_iter().map(|(_, _, p)| p).collect())?;
         let mut f = w.into_inner().map_err(|e| e.into_error())?;
         f.seek(SeekFrom::Start(0))?;
         f.write_all(&h)?;
         publish(f, &tmp, &path) // the copied file goes with its directory
+    }
+}
+
+/// A section an assembler held, once its writer is closed.
+enum Closed {
+    None,
+    Mem(Vec<u64>),
+    InPlace(u64, u32),
+    File(PathBuf, u64, u32),
+}
+
+impl Closed {
+    fn part(&self) -> Part<'_> {
+        match self {
+            Closed::None => Part::Bytes(&[]),
+            Closed::Mem(v) => Part::Bytes(as_bytes(v)),
+            Closed::InPlace(len, crc) => Part::Written(*len, *crc),
+            Closed::File(path, len, crc) => Part::File(path, *len, *crc),
+        }
     }
 }
 
@@ -2160,41 +2394,69 @@ struct BuildTerm {
 pub struct Builder {
     stop: Option<Box<dyn Fn() -> bool + Send>>, // the host's interrupt check
     meta: SegMeta,
-    held: usize,                                 // heap bytes of the term names and postings held
-    params: Params,
+    held: usize, // heap bytes of the term names and postings held
     order: Order,
-    positions: bool,
-    analyzer: Analyzer,
-    text: String,                       // one doc's terms, back to back, reused
-    spans: Vec<std::ops::Range<usize>>, // each term's place in `text`, in order of position
-    by_text: Vec<u32>,                  // positions, sorted by their term
-    terms: std::collections::HashMap<Vec<u8>, u32>,
+    fields: Vec<FieldBuild>,
+    text: String,                         // one row's terms, back to back, reused
+    spans: Vec<(std::ops::Range<usize>, u32, u16)>, // each term's place in `text`, its position and field
+    by_text: Vec<u32>,                    // the row's terms, sorted by field, term and position
+    terms: std::collections::HashMap<Vec<u8>, u32>, // by lexicon key (the field first if several)
     postings: Vec<BuildTerm>,
-    dl: Vec<u32>,
     ids: Vec<u64>,
+}
+
+/// One text field while building: its configuration, analyzer and per-row figures.
+struct FieldBuild {
+    cfg: FieldCfg,
+    analyzer: Analyzer,
+    dl: Vec<u32>,
+    nulls: Vec<u64>,        // one bit per row, set for NULL; empty while none is
+    ext: Vec<(u32, u32)>,  // (row, extent) for rows whose extent passes their length
+}
+
+impl FieldBuild {
+    fn new(cfg: FieldCfg, analyzer: Analyzer) -> FieldBuild {
+        FieldBuild { cfg, analyzer, dl: Vec::new(), nulls: Vec::new(), ext: Vec::new() }
+    }
 }
 
 impl Builder {
     /// A builder for a segment as `o` says. Fails on k1 outside [0, 1000], b outside [0, 1], or
     /// tuning it doesn't know.
     pub fn new(o: BuildOptions) -> io::Result<Builder> {
-        let mut o = o;
-        let mut meta = None;
-        if let Some(mut schema) = o.schema.take() {
-            if schema.fields.len() != 1 || !schema.columns.is_empty() || schema.order_field.is_some_and(|f| f != 0) {
-                return Err(crate::unbuilt("several fields and covered columns", 7));
-            }
-            let f = schema.fields.pop().expect("one field");
-            let search_analyzer = f.search_analyzer.as_ref().map_or_else(String::new, |a| a.to_string());
-            meta = Some(SegMeta { schema: schema.id, order_field: Some(0), gaps: f.gaps, analyzer: f.analyzer.to_string(), search_analyzer });
-            (o.analyzer, o.params, o.positions) = (f.analyzer, f.params, f.positions);
-        }
         let order = parse_tuning(&o.tuning)?;
-        let mut b = Builder::raw(o.params, o.analyzer)?.order(order).positions(o.positions);
-        if let Some(meta) = meta {
-            b.meta = meta;
+        let Some(schema) = o.schema else { return Ok(Builder::raw(o.params, o.analyzer)?.order(order).positions(o.positions)) };
+        if !schema.columns.is_empty() {
+            return Err(crate::unbuilt("covered columns", 9));
         }
-        Ok(b)
+        if schema.fields.is_empty() || schema.fields.len() > MAX_FIELDS {
+            return Err(bad_input(format!("a segment holds 1 to {MAX_FIELDS} text fields, not {}", schema.fields.len())));
+        }
+        if schema.order_field.is_some_and(|f| f as usize >= schema.fields.len()) {
+            return Err(bad_input(format!("order field {:?} is not one of the {} fields", schema.order_field, schema.fields.len())));
+        }
+        if let Some(f) = schema.fields.iter().find(|f| !f.params.valid()) {
+            return Err(bad_input(format!("k1 must be in [0, 1000] and b in [0, 1]; got {:?}", f.params)));
+        }
+        let fields = schema.fields.iter().map(|f| FieldBuild::new(FieldCfg::of(f), f.analyzer.clone())).collect();
+        let meta = SegMeta { schema: schema.id, order_field: schema.order_field };
+        Ok(Builder { meta, order, fields, ..Builder::empty() })
+    }
+
+    fn empty() -> Builder {
+        Builder {
+            stop: None,
+            meta: SegMeta { schema: SchemaId::default(), order_field: None },
+            held: 0,
+            order: Order::default(),
+            fields: Vec::new(),
+            text: String::new(),
+            spans: Vec::new(),
+            by_text: Vec::new(),
+            terms: Default::default(),
+            postings: Vec::new(),
+            ids: Vec::new(),
+        }
     }
 
     /// Calls `f` between bounded pieces of work in `add`, `finish` and `write_to`, which then fail
@@ -2215,9 +2477,10 @@ impl Builder {
     /// goes down while rows are added.
     pub fn memory_bytes(&self) -> usize {
         use std::mem::size_of;
-        let rows = self.dl.capacity() * size_of::<u32>() + self.ids.capacity() * size_of::<u64>();
+        let fields: usize = self.fields.iter().map(|f| f.dl.capacity() * 4 + f.nulls.capacity() * 8 + f.ext.capacity() * 8).sum();
+        let rows = fields + self.ids.capacity() * size_of::<u64>();
         let terms = self.terms.capacity() * (size_of::<(Vec<u8>, u32)>() + 1) + self.postings.capacity() * size_of::<BuildTerm>();
-        let scratch = self.text.capacity() + self.spans.capacity() * size_of::<std::ops::Range<usize>>() + self.by_text.capacity() * 4;
+        let scratch = self.text.capacity() + self.spans.capacity() * size_of::<(std::ops::Range<usize>, u32, u16)>() + self.by_text.capacity() * 4;
         rows + terms + scratch + self.held
     }
 
@@ -2239,27 +2502,15 @@ impl Builder {
         self.assemble().expect("only an interrupt fails a build")
     }
 
-    /// A builder for a segment scored with `params`, turning text into terms with `analyzer`.
+    /// A builder for a one-field segment scored with `params`, turning text into terms with
+    /// `analyzer`, positions kept.
     pub(crate) fn raw(params: Params, analyzer: Analyzer) -> io::Result<Builder> {
         if !params.valid() {
             return Err(bad_input(format!("k1 must be in [0, 1000] and b in [0, 1]; got {params:?}")));
         }
-        Ok(Builder {
-            stop: None,
-            meta: SegMeta::new(&analyzer),
-            held: 0,
-            params,
-            order: Order::default(),
-            positions: true,
-            analyzer,
-            text: String::new(),
-            spans: Vec::new(),
-            by_text: Vec::new(),
-            terms: Default::default(),
-            postings: Vec::new(),
-            dl: Vec::new(),
-            ids: Vec::new(),
-        })
+        let cfg = FieldCfg { params, positions: true, gaps: PositionGaps::Collapse, analyzer: analyzer.to_string(), search_analyzer: String::new() };
+        let meta = SegMeta { schema: SchemaId::default(), order_field: Some(0) };
+        Ok(Builder { meta, fields: vec![FieldBuild::new(cfg, analyzer)], ..Builder::empty() })
     }
 
     /// How the segment will number its rows (`Order::Length` unless set).
@@ -2268,62 +2519,142 @@ impl Builder {
         self
     }
 
-    /// Whether to store positions (they are unless turned off). Without them the index is about
-    /// half the size and phrase queries are refused.
+    /// Whether a one-field builder stores positions (it does unless turned off). Without them the
+    /// index is about half the size and phrase queries are refused.
     pub(crate) fn positions(mut self, positions: bool) -> Builder {
-        self.positions = positions;
+        self.fields[0].cfg.positions = positions;
         self
     }
 
-    /// Adds `text` as a row with the host's `id`. Fails, changing nothing, past a segment's limits:
-    /// 2^32 - 1 rows, terms in a row, or distinct terms.
+    /// Adds `text` as a row with the host's `id`, in a one-field segment (`add_row` with one text).
+    /// Fails, changing nothing, past a segment's limits: 2^32 - 1 rows, terms in a row, or
+    /// distinct terms.
     pub fn add(&mut self, id: u64, text: &str) -> io::Result<()> {
-        if self.dl.len().is_multiple_of(1024) {
-            self.interrupted()?;
+        self.add_row(id, &[Some(TextValue::One(text))], &[])
+    }
+
+    /// Adds a row with the host's `id`: `texts` holds each text field's value in schema order
+    /// (`None` is NULL; missing trailing ones are NULL), `values` each covered column's. Fails,
+    /// changing nothing, on more texts than fields or past a segment's limits.
+    pub fn add_row(&mut self, id: u64, texts: &[Option<TextValue>], values: &[Value]) -> io::Result<()> {
+        if !values.is_empty() {
+            return Err(crate::unbuilt("covered columns", 9));
         }
-        if self.dl.len() >= NONE as usize {
-            return Err(bad_input("a segment holds at most 2^32 - 1 rows"));
+        if texts.len() > self.fields.len() {
+            return Err(bad_input(format!("a row of {} texts for {} text fields", texts.len(), self.fields.len())));
         }
         let (buf, spans) = (&mut self.text, &mut self.spans);
         buf.clear();
         spans.clear();
-        self.analyzer.for_each_term(text, |t| {
+        for (f, (field, text)) in self.fields.iter().zip(texts).enumerate() {
+            if let Some(v) = text {
+                crate::analyzer::field_tokens(&field.analyzer, field.cfg.gaps, *v, |t, p| {
+                    buf.push_str(t);
+                    spans.push((buf.len() - t.len()..buf.len(), p, f as u16));
+                });
+            }
+        }
+        self.commit(id, texts)
+    }
+
+    /// `add_row` with terms already placed: `(term, position)` of field `field`, the other fields
+    /// NULL. For tests of what analyzers can't emit yet (several terms at one position).
+    #[cfg(test)]
+    pub(crate) fn add_placed(&mut self, id: u64, field: u16, terms: &[(&str, u32)]) -> io::Result<()> {
+        let (buf, spans) = (&mut self.text, &mut self.spans);
+        buf.clear();
+        spans.clear();
+        for &(t, p) in terms {
             buf.push_str(t);
-            spans.push(buf.len() - t.len()..buf.len());
-        });
-        let len = u32::try_from(spans.len()).map_err(|_| bad_input("a row holds at most 2^32 - 1 terms"))?;
+            spans.push((buf.len() - t.len()..buf.len(), p, field));
+        }
+        let texts: Vec<Option<TextValue>> = (0..self.fields.len()).map(|f| (f == field as usize).then_some(TextValue::One(""))).collect();
+        self.commit(id, &texts)
+    }
+
+    /// Adds the row whose terms are in `text` and `spans`; `texts` says which fields are NULL.
+    fn commit(&mut self, id: u64, texts: &[Option<TextValue>]) -> io::Result<()> {
+        if self.ids.len().is_multiple_of(1024) {
+            self.interrupted()?;
+        }
+        if self.ids.len() >= NONE as usize {
+            return Err(bad_input("a segment holds at most 2^32 - 1 rows"));
+        }
+        let multi = self.fields.len() > 1;
         let (buf, spans) = (&self.text, &self.spans);
-        // positions grouped by term, ascending within each
+        let key = |i: u32, k: &mut Vec<u8>| {
+            let (r, _, f) = &spans[i as usize];
+            k.clear();
+            if multi {
+                k.extend_from_slice(&f.to_be_bytes());
+            }
+            k.extend_from_slice(buf[r.clone()].as_bytes());
+        };
+        // terms grouped by field and term, positions ascending within each
         let by_text = &mut self.by_text;
         by_text.clear();
-        by_text.extend(0..len);
-        by_text.sort_unstable_by(|&a, &b| buf[spans[a as usize].clone()].cmp(&buf[spans[b as usize].clone()]).then(a.cmp(&b)));
-        let same = |a: &u32, b: &u32| buf[spans[*a as usize].clone()] == buf[spans[*b as usize].clone()];
-        let new_terms = by_text.chunk_by(same).filter(|r| !self.terms.contains_key(buf[spans[r[0] as usize].clone()].as_bytes())).count();
+        by_text.extend(0..spans.len() as u32);
+        by_text.sort_unstable_by(|&a, &b| {
+            let (x, y) = (&spans[a as usize], &spans[b as usize]);
+            x.2.cmp(&y.2).then_with(|| buf[x.0.clone()].cmp(&buf[y.0.clone()])).then(x.1.cmp(&y.1)).then(a.cmp(&b))
+        });
+        let same = |a: &u32, b: &u32| {
+            let (x, y) = (&spans[*a as usize], &spans[*b as usize]);
+            x.2 == y.2 && buf[x.0.clone()] == buf[y.0.clone()]
+        };
+        let mut lens = vec![0u32; self.fields.len()];
+        let mut ext = vec![0u32; self.fields.len()];
+        for (_, p, f) in spans.iter() {
+            lens[*f as usize] = lens[*f as usize].checked_add(1).ok_or_else(|| bad_input("a row holds at most 2^32 - 1 terms"))?;
+            ext[*f as usize] = ext[*f as usize].max(p.saturating_add(1));
+        }
+        let mut k = Vec::new();
+        let new_terms = by_text
+            .chunk_by(same)
+            .filter(|r| {
+                key(r[0], &mut k);
+                !self.terms.contains_key(&k)
+            })
+            .count();
         if self.postings.len() + new_terms > NONE as usize {
             return Err(bad_input("a segment holds at most 2^32 - 1 distinct terms"));
         }
-        let row = self.dl.len() as u32;
-        self.dl.push(len);
+        let row = self.ids.len() as u32;
         self.ids.push(id);
+        for (f, field) in self.fields.iter_mut().enumerate() {
+            let null = texts.get(f).is_none_or(Option::is_none);
+            if null && field.nulls.is_empty() {
+                field.nulls = vec![0; (row as usize + 1).div_ceil(64)];
+            }
+            if !field.nulls.is_empty() {
+                field.nulls.resize((row as usize + 1).div_ceil(64), 0);
+                field.nulls[row as usize / 64] |= (null as u64) << (row % 64);
+            }
+            field.dl.push(lens[f]);
+            if ext[f] > lens[f] {
+                field.ext.push((row, ext[f]));
+            }
+        }
         for run in by_text.chunk_by(same) {
-            let name = buf[spans[run[0] as usize].clone()].as_bytes();
-            let term = match self.terms.get(name) {
+            key(run[0], &mut k);
+            let term = match self.terms.get(&k) {
                 Some(&t) => t,
                 None => {
                     self.postings.push(BuildTerm { bytes: Vec::new(), last: NONE });
-                    self.terms.insert(name.to_vec(), self.postings.len() as u32 - 1);
-                    self.held += name.len();
+                    self.held += k.len();
+                    self.terms.insert(k.clone(), self.postings.len() as u32 - 1);
                     self.postings.len() as u32 - 1
                 }
             };
+            let positions = self.fields[spans[run[0] as usize].2 as usize].cfg.positions;
             let p = &mut self.postings[term as usize];
             let cap = p.bytes.capacity();
             put_varint(&mut p.bytes, if p.last == NONE { row } else { row - p.last } as u64);
             put_varint(&mut p.bytes, run.len() as u64);
-            if self.positions {
+            if positions {
                 let mut last = 0;
-                for &at in run {
+                for &i in run {
+                    let at = spans[i as usize].1;
                     put_varint(&mut p.bytes, (at - last) as u64);
                     last = at;
                 }
@@ -2334,15 +2665,6 @@ impl Builder {
         Ok(())
     }
 
-    /// Adds a row with the host's `id`: `texts` holds each text field's value in schema order
-    /// (`None` is NULL; missing trailing ones are NULL), `values` each covered column's.
-    pub fn add_row(&mut self, id: u64, texts: &[Option<TextValue>], values: &[Value]) -> io::Result<()> {
-        match (texts, values) {
-            ([Some(TextValue::One(t))], []) => self.add(id, t),
-            _ => Err(crate::unbuilt("rows with several fields, NULLs, arrays or columns", 7)),
-        }
-    }
-
     /// Records that typed column `col` saw a value not of its kind (a jsonb path that isn't
     /// type-pure), which the host passed as `Null`. The segment reports it (`SegmentInfo::impure`).
     pub fn mark_impure(&mut self, _col: u16) {
@@ -2351,27 +2673,39 @@ impl Builder {
 
     /// Rows added so far.
     pub fn rows(&self) -> usize {
-        self.dl.len()
+        self.ids.len()
     }
 
     fn assemble(self) -> io::Result<Index> {
         self.interrupted()?;
-        let Builder { stop, meta, params, order, positions, terms, mut postings, dl, ids, .. } = self;
+        let Builder { stop, mut meta, order, fields, terms, mut postings, ids, .. } = self;
+        // The field that orders rows: the schema's, else (a first build) the longest on average.
+        let avg = |f: &FieldBuild| {
+            let n = f.dl.len() - f.nulls.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+            f.dl.iter().map(|&d| d as f64).sum::<f64>() / n.max(1) as f64
+        };
+        let by = meta.order_field.map_or_else(|| (0..fields.len()).max_by(|&a, &b| avg(&fields[a]).total_cmp(&avg(&fields[b])).then(b.cmp(&a))).unwrap_or(0), |f| f as usize);
+        meta.order_field = Some(by as u16);
         // Final row of each added row: by length (ties in the order added), or as added.
-        let mut by_new: Vec<u32> = (0..dl.len() as u32).collect();
+        let mut by_new: Vec<u32> = (0..ids.len() as u32).collect();
         if order == Order::Length {
-            by_new.sort_by_key(|&r| dl[r as usize]);
+            by_new.sort_by_key(|&r| fields[by].dl[r as usize]);
         }
-        let mut new_of = vec![0u32; dl.len()];
+        let mut new_of = vec![0u32; ids.len()];
         by_new.iter().enumerate().for_each(|(new, &old)| new_of[old as usize] = new as u32);
-        let mut asm = Assembler::new(
-            params,
-            order,
-            positions,
-            by_new.iter().map(|&r| dl[r as usize]).collect(),
-            by_new.iter().map(|&r| ids[r as usize]).collect(),
-            meta,
-        );
+        let inputs = fields
+            .iter()
+            .map(|f| {
+                let null = |r: u32| f.nulls.get(r as usize / 64).is_some_and(|w| w >> (r % 64) & 1 == 1);
+                let nulls = (!f.nulls.is_empty()).then(|| by_new.iter().map(|&r| null(r)).collect());
+                let mut ext: Vec<(u32, u32)> = f.ext.iter().map(|&(r, e)| (new_of[r as usize], e)).collect();
+                ext.sort_unstable();
+                FieldInput { cfg: f.cfg.clone(), dl: by_new.iter().map(|&r| f.dl[r as usize]).collect(), nulls, ext }
+            })
+            .collect();
+        let positions: Vec<bool> = fields.iter().map(|f| f.cfg.positions).collect();
+        let multi = fields.len() > 1;
+        let mut asm = Assembler::new(order, meta, inputs, by_new.iter().map(|&r| ids[r as usize]).collect());
         let mut names: Vec<(Vec<u8>, u32)> = terms.into_iter().collect();
         names.sort_unstable();
         // One term's postings as (new row, tf, where its positions start in `at`), then in row order.
@@ -2381,6 +2715,7 @@ impl Builder {
             if i % 1024 == 1023 && stop.as_ref().is_some_and(|f| f()) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
             }
+            let positions = positions[key_field(&name, multi) as usize];
             let bytes = std::mem::take(&mut postings[t as usize].bytes); // freed after this term
             let (mut pos, mut row) = (0, 0u32);
             entries.clear();
@@ -2536,7 +2871,12 @@ mod tests {
                     out
                 })
                 .collect();
-            let mut asm = Assembler::new(Params::default(), Order::Added, true, dl, (0..n_rows as u64).collect(), SegMeta::new(&Analyzer::whitespace()));
+            let mut asm = Assembler::new(
+                Order::Added,
+                SegMeta { schema: SchemaId::default(), order_field: Some(0) },
+                vec![FieldInput { cfg: FieldCfg { params: Params::default(), positions: true, gaps: PositionGaps::Collapse, analyzer: String::new(), search_analyzer: String::new() }, dl, nulls: None, ext: Vec::new() }],
+                (0..n_rows as u64).collect(),
+            );
             for (i, (rows, tfs)) in cases.iter().enumerate() {
                 asm.term(format!("term{i:03}").as_bytes(), rows, tfs, &positions[i]).unwrap();
             }
@@ -2663,6 +3003,40 @@ mod v7 {
         assert_eq!((inc.what, inc.found), ("segment", 6));
     }
 
+    /// A format 7 header with these counts, `len` bytes long, its checksum made to match where
+    /// the counts put it (if it fits).
+    fn header_with(fields: u16, cols: u16, secs: u32, len: usize) -> Vec<u64> {
+        let mut h = vec![0u8; len.next_multiple_of(8)];
+        h[..8].copy_from_slice(MAGIC);
+        h[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        h[12..16].copy_from_slice(&secs.to_le_bytes());
+        h[16..20].copy_from_slice(&SHIFT.to_le_bytes());
+        h[52..54].copy_from_slice(&fields.to_le_bytes());
+        h[54..56].copy_from_slice(&cols.to_le_bytes());
+        let crc_at = FIELDS_AT as u64 + 64 * fields as u64 + 8 * cols as u64 + 32 * secs as u64;
+        if crc_at + 4 <= h.len() as u64 {
+            let crc = crc32fast::hash(&h[..crc_at as usize]);
+            h[crc_at as usize..crc_at as usize + 4].copy_from_slice(&crc.to_le_bytes());
+        }
+        h.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
+    }
+
+    #[test]
+    fn bad_headers_are_errors() {
+        for (fields, cols, secs, len, what) in [
+            (0, 0, 0, 72, "zero fields"),
+            (1, 0, 0, 72, "truncated in the field table"),
+            (1, 0, 3, 128 + 8, "truncated in the section table"),
+            (u16::MAX, u16::MAX, u32::MAX, 4096, "huge counts"),
+            (1, 0, u32::MAX, 200, "a section count that overflows"),
+            (2, 0, 0, 200, "two fields and nothing else"),
+        ] {
+            let r = std::panic::catch_unwind(|| reopen(header_with(fields, cols, secs, len)).map(drop));
+            let r = r.unwrap_or_else(|_| panic!("{what}: panicked"));
+            assert!(r.is_err(), "{what}: opened");
+        }
+    }
+
     #[test]
     fn inline_positions_skip() {
         // a term in one row, a thousand times: its positions sit in the lexicon
@@ -2677,5 +3051,248 @@ mod v7 {
         let (mut out, mut at) = (Vec::new(), PosCursor::default());
         idx.postings(&m).positions(0, 1_000, &mut at, &mut out);
         assert_eq!(out, (0..1_000).collect::<Vec<u32>>());
+    }
+}
+
+#[cfg(test)]
+mod fields {
+    use super::*;
+    use crate::{oracle, FieldSpec, Part};
+
+    fn schema(n: usize, gaps: PositionGaps, positions: bool, order_field: Option<u16>) -> Schema {
+        let mut f = FieldSpec::new(Analyzer::whitespace());
+        (f.gaps, f.positions) = (gaps, positions);
+        let mut s = Schema::new(SchemaId { base: 77, paths: 0 }, vec![f; n], vec![]);
+        s.order_field = order_field;
+        s
+    }
+
+    fn builder(s: Schema) -> Builder {
+        let mut o = BuildOptions::default();
+        o.schema = Some(s);
+        Builder::new(o).unwrap()
+    }
+
+    type Doc = (u64, Option<String>, Option<String>);
+
+    fn docs(n: usize, seed: u64) -> Vec<Doc> {
+        let (titles, bodies) = (oracle::corpus(n, seed, 6), oracle::corpus(n, seed + 1, 40));
+        (0..n)
+            .map(|i| {
+                let title = match i % 20 {
+                    0 | 1 => None,
+                    2 => Some(String::new()),
+                    _ => Some(titles[i].clone()),
+                };
+                (i as u64 * 3, title, Some(bodies[i].clone()))
+            })
+            .collect()
+    }
+
+    fn build(s: &Schema, d: &[Doc]) -> Segment {
+        let mut b = builder(s.clone());
+        for (id, t, body) in d {
+            b.add_row(*id, &[t.as_deref().map(TextValue::One), body.as_deref().map(TextValue::One)], &[]).unwrap();
+        }
+        b.finish().unwrap()
+    }
+
+    /// Per row (by id): each field's length or None, and each field's terms with their positions.
+    fn rows_of(idx: &Index) -> Vec<(u64, Vec<Option<u32>>, Vec<Vec<(String, u32)>>)> {
+        let nf = idx.fields.len();
+        let mut out: Vec<(u64, Vec<Option<u32>>, Vec<Vec<(String, u32)>>)> = (0..idx.rows())
+            .map(|r| (idx.id(r), (0..nf).map(|f| (!idx.fields[f].is_null(r)).then(|| idx.fields[f].dl(r))).collect(), vec![Vec::new(); nf]))
+            .collect();
+        let mut terms = idx.terms();
+        while let Some(m) = terms.next() {
+            let (f, name) = (m.field as usize, String::from_utf8(idx.term_text(terms.term()).to_vec()).unwrap());
+            let p = idx.postings(&m);
+            let (mut cur, mut buf) = (PosCursor::default(), Vec::new());
+            p.for_each(idx.blocks(), |row, tf, i| {
+                p.positions(i, tf, &mut cur, &mut buf);
+                assert_eq!(buf.len() as u32, if idx.fields[f].pos.is_some() { tf } else { 0 });
+                for &x in &buf {
+                    out[row as usize].2[f].push((name.clone(), x));
+                }
+            });
+        }
+        for r in &mut out {
+            r.2.iter_mut().for_each(|t| t.sort());
+        }
+        out.sort_by_key(|r| r.0);
+        out
+    }
+
+    fn want_rows(s: &Schema, d: &[Doc]) -> Vec<(u64, Vec<Option<u32>>, Vec<Vec<(String, u32)>>)> {
+        let mut out: Vec<_> = d
+            .iter()
+            .map(|(id, t, b)| {
+                let mut lens = Vec::new();
+                let mut terms = Vec::new();
+                for (f, text) in [t, b].into_iter().enumerate() {
+                    let mut toks = Vec::new();
+                    if let Some(text) = text {
+                        crate::analyzer::field_tokens(&s.fields[f].analyzer, s.fields[f].gaps, TextValue::One(text), |w, p| toks.push((w.to_string(), p)));
+                    }
+                    lens.push(text.as_ref().map(|_| toks.len() as u32));
+                    toks.sort();
+                    terms.push(toks);
+                }
+                (*id, lens, terms)
+            })
+            .collect();
+        out.sort_by_key(|r| r.0);
+        out
+    }
+
+    #[test]
+    fn two_field_build() {
+        let s = schema(2, PositionGaps::Collapse, true, None);
+        let d = docs(5_000, 3);
+        let seg = build(&s, &d);
+        let idx = seg.index();
+        assert_eq!(idx.fields.len(), 2);
+        assert_eq!(seg.info().order_field, Some(1), "bodies are longer");
+        assert_eq!(rows_of(idx), want_rows(&s, &d));
+        let nonnull = d.iter().filter(|r| r.1.is_some()).count();
+        assert_eq!(idx.fields[0].stats.n as usize, nonnull);
+        assert_eq!(idx.fields[1].stats.n as usize, d.len());
+        // the same word in two fields is two lexicon entries
+        let t0 = idx.lookup_in(0, b"t0").unwrap();
+        let t1 = idx.lookup_in(1, b"t0").unwrap();
+        assert_ne!(t0.df, t1.df);
+        // and a reopened file says the same
+        let mut bytes = Vec::new();
+        idx.write_to(&mut bytes).unwrap();
+        let words: Vec<u64> = bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        let again = Index::from_bytes(Arc::new(Words8(words))).unwrap();
+        again.verify().unwrap();
+        assert_eq!(rows_of(&again), want_rows(&s, &d));
+        assert_eq!(again.fields[0].stats.n, idx.fields[0].stats.n);
+    }
+
+    struct Words8(Vec<u64>);
+    impl AsRef<[u8]> for Words8 {
+        fn as_ref(&self) -> &[u8] {
+            as_bytes(&self.0)
+        }
+    }
+
+    #[test]
+    fn one_field_add_row_is_add() {
+        let docs = oracle::corpus(2_000, 5, 30);
+        let mut a = Builder::raw(Params::default(), Analyzer::whitespace()).unwrap();
+        let mut b = Builder::raw(Params::default(), Analyzer::whitespace()).unwrap();
+        for (i, d) in docs.iter().enumerate() {
+            a.add(i as u64, d).unwrap();
+            b.add_row(i as u64, &[Some(TextValue::One(d))], &[]).unwrap();
+        }
+        let (mut x, mut y) = (Vec::new(), Vec::new());
+        a.finish_index().write_to(&mut x).unwrap();
+        b.finish_index().write_to(&mut y).unwrap();
+        assert!(x == y);
+    }
+
+    #[test]
+    fn merge_equals_rebuild() {
+        let s = schema(2, PositionGaps::Preserve, true, Some(1));
+        let d = docs(3_000, 9);
+        let parts: Vec<Segment> = d.chunks(1_000).map(|c| build(&s, c)).collect();
+        // leave out every seventh row of each part
+        let gone = |id: u64| id % 7 == 0;
+        let views: Vec<Part> = parts.iter().map(|p| Part::new(p.clone(), Some(p.exclude(None, |id| gone(id)).unwrap()))).collect();
+        let segs: Vec<crate::SegView> = views.iter().map(|p| (p.segment.index(), &p.exclusion.as_ref().unwrap().bits[..])).collect();
+        let merged = crate::merge(&segs).unwrap();
+        let live: Vec<Doc> = d.iter().filter(|r| !gone(r.0)).cloned().collect();
+        assert_eq!(rows_of(&merged), want_rows(&s, &live));
+        assert_eq!(merged.fields[0].stats.n, build(&s, &live).index().fields[0].stats.n);
+    }
+
+    #[test]
+    fn refusals() {
+        let mut b = builder(schema(2, PositionGaps::Collapse, false, None));
+        let e = b.add_row(1, &[None, None, Some(TextValue::One("x"))], &[]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(b.rows(), 0);
+        b.add_row(2, &[Some(TextValue::One("a"))], &[]).unwrap(); // a missing trailing field is NULL
+        let idx = b.finish_index();
+        assert!(idx.fields[1].is_null(0) && !idx.fields[0].is_null(0));
+    }
+
+    #[test]
+    fn order_field_kept() {
+        let s = schema(2, PositionGaps::Collapse, false, None);
+        let first = build(&s, &docs(500, 1));
+        assert_eq!(first.info().order_field, Some(1));
+        // now titles are the longer field, but the index orders by field 1
+        let flipped: Vec<Doc> = docs(500, 2).into_iter().map(|(id, t, b)| (id, b, t)).collect();
+        let mut s1 = s.clone();
+        s1.order_field = Some(1);
+        let later = build(&s1, &flipped);
+        assert_eq!(later.info().order_field, Some(1));
+        let idx = later.index();
+        let lens: Vec<u32> = (0..idx.rows()).map(|r| idx.fields[1].dl(r)).collect();
+        assert!(lens.windows(2).all(|w| w[0] <= w[1]), "rows follow field 1's lengths");
+    }
+
+    #[test]
+    fn equal_positions() {
+        // one token callback can't emit increment 0 yet (piece 6's analyzers do), so the builder's
+        // position input is driven directly: the same term four times at position 0, and a term in
+        // three rows with repeated positions
+        let mut b = builder(schema(1, PositionGaps::Collapse, true, None));
+        b.add_placed(1, 0, &[("x", 0), ("x", 0), ("x", 0), ("x", 0), ("y", 1)]).unwrap();
+        for id in 2..5 {
+            b.add_placed(id, 0, &[("z", 0), ("z", 0), ("z", 3), ("z", 3), ("w", 7)]).unwrap();
+        }
+        let idx = b.finish_index();
+        let got = rows_of(&idx);
+        assert_eq!(got[0].2[0], [("x".into(), 0), ("x".into(), 0), ("x".into(), 0), ("x".into(), 0), ("y".into(), 1)]);
+        for r in &got[1..] {
+            assert_eq!(r.2[0], [("w".into(), 7), ("z".into(), 0), ("z".into(), 0), ("z".into(), 3), ("z".into(), 3)]);
+        }
+        let mut bytes = Vec::new();
+        idx.write_to(&mut bytes).unwrap();
+        let again = Index::from_bytes(Arc::new(Words8(bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()))).unwrap();
+        assert_eq!(rows_of(&again), got);
+        assert_eq!(rows_of(&crate::merge(&[(&idx, &[]), (&again, &[])]).unwrap()).len(), 8);
+    }
+
+    #[test]
+    fn gaps_and_extents() {
+        let stop: Analyzer = "standard stop=english".parse().unwrap();
+        for gaps in [PositionGaps::Collapse, PositionGaps::Preserve] {
+            let mut f = FieldSpec::new(stop.clone());
+            (f.gaps, f.positions) = (gaps, true);
+            let s = Schema::new(SchemaId::default(), vec![f], vec![]);
+            let mut b = builder(s.clone());
+            b.add_row(1, &[Some(TextValue::One("the cat of the hat"))], &[]).unwrap();
+            b.add_row(2, &[Some(TextValue::Many(&["a b", "c"]))], &[]).unwrap();
+            // a term in many rows whose extents are far past their lengths
+            let long = format!("{} cat {} hat", "the of ".repeat(300), "and ".repeat(200));
+            for id in 3..80 {
+                b.add_row(id, &[Some(TextValue::Many(&[&long, "cat", &long]))], &[]).unwrap();
+            }
+            let seg = b.finish().unwrap();
+            let idx = seg.index();
+            let want = |id: u64, v: TextValue| {
+                let mut toks = Vec::new();
+                crate::analyzer::field_tokens(&stop, gaps, v, |w, p| toks.push((w.to_string(), p)));
+                toks.sort();
+                (id, toks)
+            };
+            let got: Vec<(u64, Vec<(String, u32)>)> = rows_of(idx).into_iter().map(|r| (r.0, r.2[0].clone())).collect();
+            assert_eq!(got[0], want(1, TextValue::One("the cat of the hat")));
+            assert_eq!(got[1], want(2, TextValue::Many(&["a b", "c"])));
+            assert_eq!(got[5], want(6, TextValue::Many(&[&long, "cat", &long])));
+            let merged = crate::merge(&[(idx, &[]), (idx, &[])]).unwrap();
+            assert_eq!(rows_of(&merged).iter().filter(|r| r.0 == 6).count(), 2);
+            assert!(rows_of(&merged).iter().filter(|r| r.0 == 6).all(|r| r.2[0] == want(6, TextValue::Many(&[&long, "cat", &long])).1));
+            // phrases through a search
+            let search = |q: &str| crate::Search::new(vec![Part::new(seg.clone(), None)], crate::Query::parse(&stop, q).unwrap()).unwrap().count(&mut crate::AllVisible).unwrap();
+            let collapse = gaps == PositionGaps::Collapse;
+            assert_eq!(search("\"cat hat\"") > 0, collapse, "{gaps:?}");
+            assert_eq!(search("\"b c\"") > 0, collapse, "{gaps:?}");
+        }
     }
 }

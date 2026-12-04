@@ -336,7 +336,7 @@ impl Search {
         let segs = views(&self.parts);
         let mut st = FieldStats {
             rows: segs.iter().map(|(s, _)| s.rows() as u64).sum(),
-            total_len: segs.iter().map(|(s, _)| s.stats.total_len).sum(),
+            total_len: segs.iter().map(|(s, _)| s.fields[0].stats.total_len).sum(),
             ..Default::default()
         };
         for t in self.q.positive_terms() {
@@ -970,7 +970,7 @@ fn prepare<'q, 'a>(segs: &'a [SegView<'a>], q: &'q Query, ext: Option<&Collectio
     let (all, df) = match ext {
         None => {
             let rows = segs.iter().map(|(s, _)| s.rows()).sum();
-            (Stats::new(rows, segs.iter().map(|(s, _)| s.stats.total_len).sum(), first.params()), df)
+            (Stats::new(rows, segs.iter().map(|(s, _)| s.fields[0].stats.total_len).sum(), first.params()), df)
         }
         Some(ext) => {
             let ext = ext.fields.get(&0).ok_or_else(|| bad_input("the collection statistics lack field 0"))?;
@@ -1212,7 +1212,7 @@ fn merge_needs(segs: &[SegView], threads: usize) -> usize {
         for s in 0..segs.len() {
             let Some(meta) = heads[s].filter(|_| iters[s].term() == &name[..]) else { continue };
             postings += meta.df as usize;
-            if segs[s].0.has_positions() {
+            if segs[s].0.fields[meta.field as usize].has_positions() {
                 segs[s].0.postings(&meta).for_each(segs[s].0.blocks(), |_, tf, _| positions += tf as usize);
             }
             heads[s] = iters[s].next();
@@ -1231,19 +1231,41 @@ fn merge_needs(segs: &[SegView], threads: usize) -> usize {
 const MERGE_BATCH: u64 = 16 << 20;
 
 fn merged(segs: &[SegView], file: Option<(&Path, &Path)>, threads: usize, stop: &dyn Fn() -> bool) -> io::Result<seg::Assembler> {
-    let params = segs.first().map_or_else(Params::default, |s| s.0.params());
-    if segs.iter().any(|s| s.0.params() != params) {
-        return Err(bad_input("segments built with different k1/b can't be merged"));
+    let Some(&(first, _)) = segs.first() else {
+        let cfg = seg::FieldCfg { params: Params::default(), positions: true, gaps: PositionGaps::Collapse, analyzer: String::new(), search_analyzer: String::new() };
+        let input = seg::FieldInput { cfg, dl: Vec::new(), nulls: None, ext: Vec::new() };
+        let asm = seg::Assembler::new(Order::default(), seg::SegMeta { schema: SchemaId::default(), order_field: Some(0) }, vec![input], Vec::new());
+        return match file {
+            Some((scratch, path)) => asm.to_file(scratch, path),
+            None => Ok(asm),
+        };
+    };
+    let nf = first.fields.len();
+    if segs.iter().any(|s| s.0.fields.len() != nf) {
+        // ponytail: parts of one schema with different discovered fields merge once foundation task 8
+        // gives merges the current schema
+        return Err(bad_input("segments with different text fields can't be merged yet"));
+    }
+    for f in 0..nf {
+        let cfg = &first.fields[f].cfg;
+        if segs.iter().any(|s| s.0.fields[f].cfg.params != cfg.params) {
+            return Err(bad_input("segments built with different k1/b can't be merged"));
+        }
+        if segs.iter().any(|s| s.0.fields[f].has_positions() != cfg.positions) {
+            return Err(bad_input("segments with and without positions can't be merged: phrases would stop working"));
+        }
     }
     if segs.iter().any(|(s, del)| !del.is_empty() && del.len() != s.rows().div_ceil(64)) {
         return Err(bad_input("an excluded-rows bitset needs one bit per row: rows.div_ceil(64) words, or none"));
     }
-    let order = segs.first().map_or_else(Order::default, |s| s.0.order());
-    // Every live row as (length, segment, row), in its new order.
+    let order = first.order();
+    let meta = first.meta.clone();
+    let by = meta.order_field.unwrap_or(0) as usize;
+    // Every live row as (length in the order field, segment, row), in its new order.
     let live = |del: &[u64], row: usize| del.get(row >> SHIFT).is_none_or(|w| w >> (row & 63) & 1 == 0);
     let mut rows: Vec<(u32, u32, u32)> = Vec::new();
     for (s, &(idx, del)) in segs.iter().enumerate() {
-        rows.extend((0..idx.rows()).filter(|&r| live(del, r)).map(|r| (idx.dl(r), s as u32, r as u32)));
+        rows.extend((0..idx.rows()).filter(|&r| live(del, r)).map(|r| (idx.fields[by].dl(r), s as u32, r as u32)));
     }
     if rows.len() >= u32::MAX as usize {
         return Err(bad_input("a segment holds at most 2^32 - 1 rows"));
@@ -1255,12 +1277,15 @@ fn merged(segs: &[SegView], file: Option<(&Path, &Path)>, threads: usize, stop: 
     let mut new_of: Vec<Vec<u32>> = segs.iter().map(|s| vec![GONE; s.0.rows()]).collect();
     rows.iter().enumerate().for_each(|(new, &(_, s, r))| new_of[s as usize][r as usize] = new as u32);
     let ids = rows.iter().map(|&(_, s, r)| segs[s as usize].0.id(r as usize)).collect();
-    let positions = segs.iter().any(|s| s.0.has_positions());
-    if segs.iter().any(|s| s.0.has_positions() != positions) {
-        return Err(bad_input("segments with and without positions can't be merged: phrases would stop working"));
-    }
-    let meta = segs.first().map_or_else(|| seg::SegMeta::new(&Analyzer::default()), |s| s.0.meta.clone());
-    let mut asm = seg::Assembler::new(params, order, positions, rows.iter().map(|r| r.0).collect(), ids, meta);
+    let inputs = (0..nf)
+        .map(|f| {
+            let at = |&(_, s, _): &(u32, u32, u32)| &segs[s as usize].0.fields[f];
+            let nulls = segs.iter().any(|s| s.0.fields[f].has_nulls()).then(|| rows.iter().map(|x| at(x).is_null(x.2 as usize)).collect());
+            let ext = rows.iter().enumerate().filter_map(|(new, x)| at(x).extent(x.2 as usize).map(|e| (new as u32, e))).collect();
+            seg::FieldInput { cfg: first.fields[f].cfg.clone(), dl: rows.iter().map(|x| at(x).dl(x.2 as usize)).collect(), nulls, ext }
+        })
+        .collect();
+    let mut asm = seg::Assembler::new(order, meta, inputs, ids);
     if let Some((scratch, path)) = file {
         asm = asm.to_file(scratch, path)?;
     }
@@ -1290,6 +1315,7 @@ fn merged(segs: &[SegView], file: Option<(&Path, &Path)>, threads: usize, stop: 
             for s in 0..segs.len() {
                 let Some(meta) = heads[s].filter(|_| iters[s].term() == &name[..]) else { continue };
                 let (p, mut cursor) = (segs[s].0.postings(&meta), seg::PosCursor::default());
+                let positions = segs[s].0.fields[meta.field as usize].has_positions();
                 p.for_each(segs[s].0.blocks(), |row, tf, i| {
                     if new_of[s][row as usize] != GONE {
                         pairs.push((new_of[s][row as usize], tf, at.len()));
@@ -1310,6 +1336,7 @@ fn merged(segs: &[SegView], file: Option<(&Path, &Path)>, threads: usize, stop: 
             term_rows.clear();
             tfs.clear();
             sorted.clear();
+            let positions = segs[0].0.fields[seg::key_field(&name, nf > 1) as usize].has_positions();
             for &(row, tf, start) in &pairs {
                 term_rows.push(row);
                 tfs.push(tf);
@@ -2509,7 +2536,7 @@ mod tests {
                 let mut b = Builder::raw(Params::default(), Analyzer::whitespace()).unwrap().order(order);
                 docs.iter().enumerate().for_each(|(i, d)| b.add(i as u64, d).unwrap());
                 let idx = b.finish_index();
-                let st = &idx.stats;
+                let st = &idx.fields[0].stats;
                 let mut terms = idx.terms();
                 while let Some(meta) = terms.next() {
                     let p = idx.postings(&meta);
@@ -2518,7 +2545,7 @@ mod tests {
                         let bound = match p.bound(b) {
                             Some(byte) => idf * byte as f32 * (st.k1p1 / 255.0),
                             None => {
-                                let (tf, len) = (p.block_tf(b, rows, i) as f32, seg::EDGES[idx.blen[b as usize] as usize] as f32);
+                                let (tf, len) = (p.block_tf(b, rows, i) as f32, seg::EDGES[idx.fields[0].blen[b as usize] as usize] as f32);
                                 idf * st.k1p1 * tf / (tf + st.c0 + st.c1 * len)
                             }
                         };

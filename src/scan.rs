@@ -266,7 +266,7 @@ impl<'a, 's> Scan<'a, 's> {
         let norm = std::array::from_fn(|c| st.c0 + st.c1 * EDGES[c] as f32);
         // Bound bytes were computed under the segment's own average length. A larger one now raises
         // every tf_part by at most the ratio, so the bytes are scaled by it.
-        let unit = (st.params.k1 + 1.0) / 255.0 * (st.avgdl / seg.idx.stats.avgdl).max(1.0) * (1.0 + 1e-6);
+        let unit = (st.params.k1 + 1.0) / 255.0 * (st.avgdl / seg.idx.fields[0].stats.avgdl).max(1.0) * (1.0 + 1e-6);
         // No term scores more than k1 + 1 times its idf, however far the scaling took its bytes.
         let cap = ((st.params.k1 + 1.0) * (1.0 + 1e-6) / unit).ceil().min(255.0) as u8;
         let n = seg.terms.len();
@@ -415,7 +415,7 @@ impl<'a, 's> Scan<'a, 's> {
         }
         let (m, first) = self.cur[j].expect("only asked for terms in the block");
         let tf = if self.lists[j].is_some() { self.tf[j] } else { t.p.block_tf(b, m, first) } as f32;
-        t.idf * self.seg.st.k1p1 * tf / (tf + self.norm[self.seg.idx.blen[b as usize] as usize])
+        t.idf * self.seg.st.k1p1 * tf / (tf + self.norm[self.seg.idx.fields[0].blen[b as usize] as usize])
     }
 
     /// Ranked OR or tree.
@@ -462,7 +462,7 @@ impl<'a, 's> Scan<'a, 's> {
                         let ones: [u16; 256] = std::array::from_fn(|c| (scale / (1.0 + norm[c])).ceil() as u16);
                         t.p.for_each_bounded(b0..b1, |b, m, first, tf| {
                             list.push((b, m, first, tf));
-                            let c = idx.blen[b as usize] as usize;
+                            let c = idx.fields[0].blen[b as usize] as usize;
                             let units = if tf == 1 { ones[c] } else { (scale * tf as f32 / (tf as f32 + norm[c])).ceil() as u16 };
                             let a = &mut acc[(b - b0) as usize];
                             *a = a.saturating_add(units);
@@ -591,7 +591,7 @@ impl<'a, 's> Scan<'a, 's> {
     /// some value (found from the block's shortest row, with no division per row): rows with less
     /// are dropped with a compare.
     fn enough_tf(&self, b: u32, mut rows: u64, theta: f32) -> u64 {
-        let (st, norm) = (self.seg.st, self.norm[self.seg.idx.blen[b as usize] as usize]);
+        let (st, norm) = (self.seg.st, self.norm[self.seg.idx.fields[0].blen[b as usize] as usize]);
         let term = |j: usize| self.seg.terms[j].as_ref().expect("a scoring term of this segment");
         let total: f64 = self.later.iter().map(|&(j, _)| self.bound(j, term(j), b) as f64).sum();
         for &(j, _) in &self.later {
