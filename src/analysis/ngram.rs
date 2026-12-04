@@ -19,12 +19,11 @@ pub(crate) struct SourceMap {
 impl SourceMap {
     /// `text` rewritten grapheme cluster by grapheme cluster by `f` (which appends a cluster's
     /// rewriting to the buffer it is given).
-    #[cfg_attr(not(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko")), allow(dead_code))]
     pub(crate) fn rewrite(text: &str, mut f: impl FnMut(&str, &mut String)) -> SourceMap {
         let (mut out, mut chars, mut buf) = (String::with_capacity(text.len()), Vec::new(), String::new());
         for (at, g) in text.grapheme_indices(true) {
             buf.clear();
-            f(g, &mut buf);
+            f(g, &mut buf); // `fold_into` clears its output too, so `f` may overwrite
             for (i, _) in buf.char_indices() {
                 chars.push((out.len() + i, at..at + g.len()));
             }
@@ -35,19 +34,14 @@ impl SourceMap {
 
     /// `text` folded (case, then accents as configured), grapheme cluster by grapheme cluster.
     pub(crate) fn fold(text: &str, case: bool, accents: Accents) -> SourceMap {
-        let (mut out, mut chars, mut buf, mut tmp) = (String::with_capacity(text.len()), Vec::new(), String::new(), String::new());
-        for (at, g) in text.grapheme_indices(true) {
-            fold::fold_into(g, case, accents == Accents::Fold, &mut buf);
-            if accents == Accents::Ascii && !buf.is_ascii() {
-                ascii_fold::fold_into(&buf, &mut tmp);
-                std::mem::swap(&mut buf, &mut tmp);
+        let mut tmp = String::new();
+        Self::rewrite(text, |g, out| {
+            fold::fold_into(g, case, accents == Accents::Fold, out);
+            if accents == Accents::Ascii && !out.is_ascii() {
+                ascii_fold::fold_into(out, &mut tmp);
+                std::mem::swap(out, &mut tmp);
             }
-            for (i, _) in buf.char_indices() {
-                chars.push((out.len() + i, at..at + g.len()));
-            }
-            out.push_str(&buf);
-        }
-        SourceMap { text: out, chars }
+        })
     }
 
     /// The source bytes of the characters `from..to` of `text` (character indexes).

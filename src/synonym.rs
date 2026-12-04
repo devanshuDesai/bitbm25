@@ -201,7 +201,7 @@ pub fn expand_synonyms(
     // each left side's analyzed terms: what its rules give (distinct, in rule order), and whether
     // they list the typed words
     let mut by_left: HashMap<Vec<String>, Entry> = HashMap::new();
-    let mut longest = 0;
+    let mut lengths: Vec<usize> = Vec::new(); // every left side's length
     for (i, text) in rules.iter().enumerate() {
         let Some(text) = text else { continue };
         for rule in parse(text, i + 1)? {
@@ -213,7 +213,14 @@ pub fn expand_synonyms(
             let lefts: Vec<Alt> = lefts.iter().map(|t| analyze(analyzer, &without_stop, t, n)).collect::<io::Result<_>>()?;
             let rights: Vec<Alt> = rights.iter().map(|t| analyze(analyzer, &without_stop, t, n)).collect::<io::Result<_>>()?;
             for left in lefts {
-                longest = longest.max(left.terms.len());
+                if left.terms.len() > SIDE_TERMS {
+                    return Err(error(
+                        "synonym-rule-invalid",
+                        format!("synonym rule {n}'s left side {:?} has {} words; a left side may have at most {SIDE_TERMS}", left.text, left.terms.len()),
+                        vec![("rule", n.to_string()), ("word", left.text.clone())],
+                    ));
+                }
+                lengths.push(left.terms.len());
                 let lists = same || rights.iter().any(|r| r.terms == left.terms);
                 let entry = by_left.entry(left.terms).or_default();
                 for r in &rights {
@@ -223,20 +230,33 @@ pub fn expand_synonyms(
             }
         }
     }
-    let mut tokens: Vec<(String, Range<usize>)> = Vec::new();
-    analyzer.for_each_token(words, |t, r, _| tokens.push((t.to_string(), r)));
+    lengths.sort_unstable_by(|a, b| b.cmp(a));
+    lengths.dedup();
+    let (mut terms, mut tokens): (Vec<String>, Vec<Range<usize>>) = (Vec::new(), Vec::new());
+    analyzer.for_each_token(words, |t, r, _| {
+        terms.push(t.to_string());
+        tokens.push(r);
+    });
     let mut runs: Vec<String> = Vec::new();
+    // unmatched tokens with nothing but non-space between them (`wi-fi`, `東京`) are one quoted
+    // word, which TINQL reads as a phrase, as it reads the typed word
+    let mut word: Option<Range<usize>> = None;
+    let flush = |word: &mut Option<Range<usize>>, runs: &mut Vec<String>| {
+        if let Some(w) = word.take() {
+            runs.push(quote(&words[w]));
+        }
+    };
     let mut at = 0;
     while at < tokens.len() {
         let mut matched = None;
-        for len in (1..=longest.min(tokens.len() - at)).rev() {
-            let key: Vec<String> = tokens[at..at + len].iter().map(|t| t.0.clone()).collect();
-            let Some(entry) = by_left.get(&key) else { continue };
-            let typed = Alt { terms: key, text: words[tokens[at].1.start..tokens[at + len - 1].1.end].to_string() };
+        // only the lengths some left side has, longest first; looked up by slice, nothing cloned
+        for &len in lengths.iter().filter(|&&len| len <= tokens.len() - at) {
+            let Some(entry) = by_left.get(&terms[at..at + len]) else { continue };
+            let typed = Alt { terms: terms[at..at + len].to_vec(), text: words[tokens[at].start..tokens[at + len - 1].end].to_string() };
             // the typed words first (their text wins), then the rules' distinct alternatives
             let in_rules = entry.seen.contains(&typed.terms);
             let n = entry.alts.len() + (entry.lists && !in_rules) as usize;
-            if n == 1 && (entry.lists || entry.alts[0].terms == typed.terms) && (in_rules || entry.alts.is_empty()) {
+            if n == 1 && in_rules {
                 continue; // only the typed words: a no-op, try a shorter match
             }
             if entry.overflow || n > max_alternatives {
@@ -261,13 +281,20 @@ pub fn expand_synonyms(
             break;
         }
         let Some((len, _, mut union)) = matched else {
-            let (_, r) = &tokens[at];
+            let r = tokens[at].clone();
             if !r.is_empty() {
-                runs.push(quote(&words[r.clone()]));
+                match &mut word {
+                    Some(w) if w.end <= r.start && !words[w.end..r.start].contains(char::is_whitespace) => w.end = r.end,
+                    _ => {
+                        flush(&mut word, &mut runs);
+                        word = Some(r);
+                    }
+                }
             }
             at += 1;
             continue;
         };
+        flush(&mut word, &mut runs);
         if !positions {
             if let Some(alt) = union.iter().find(|a| a.terms.len() > 1) {
                 return Err(argument(
@@ -281,6 +308,7 @@ pub fn expand_synonyms(
         runs.push(format!("[{}]", alts.join(" ")));
         at += len;
     }
+    flush(&mut word, &mut runs);
     Ok(match mode {
         SynonymMode::All => runs.join(" "),
         SynonymMode::Any => format!("[{}]", runs.join(" ")),

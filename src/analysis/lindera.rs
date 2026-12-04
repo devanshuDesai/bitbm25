@@ -43,6 +43,12 @@ fn tokenizer(lang: Lang, keep_ws: bool, reading: bool) -> Option<Arc<Tokenizer>>
         .clone()
 }
 
+/// Whether `lang`'s embedded dictionary loads (checked when an analyzer naming it is parsed, so
+/// a broken build is refused up front rather than indexing nothing).
+pub(crate) fn loads(lang: Lang) -> bool {
+    tokenizer(lang, false, false).is_some()
+}
+
 /// Each token Lindera gives `text` (nothing for text that is only whitespace), with its bytes.
 pub(crate) fn lindera(text: &str, lang: Lang, nfkc: bool, keep_ws: bool, reading: bool, mut emit: impl FnMut(&str, Range<usize>)) {
     if text.trim().is_empty() {
@@ -53,13 +59,17 @@ pub(crate) fn lindera(text: &str, lang: Lang, nfkc: bool, keep_ws: bool, reading
     let Some(t) = tokenizer(lang, keep_ws, reading) else { return };
     if nfkc {
         let map = super::ngram::SourceMap::rewrite(text, |g, out| out.extend(unicode_normalization::UnicodeNormalization::nfkc(g)));
-        if let Ok(tokens) = t.tokenize(&map.text) {
-            for tok in tokens {
-                emit(&tok.surface, map.source_of(tok.byte_start..tok.byte_end));
-            }
+        let tokens = t.tokenize(&map.text);
+        debug_assert!(tokens.is_ok(), "Lindera failed on {:?}", map.text);
+        for tok in tokens.into_iter().flatten() {
+            emit(&tok.surface, map.source_of(tok.byte_start..tok.byte_end));
         }
-    } else if let Ok(tokens) = t.tokenize(text) {
-        for tok in tokens {
+    } else {
+        // ponytail: Lindera's tokenize fails only on a dictionary error, which `loads` rules out
+        // at parse; were it to fail, the value would have no terms (no error path from here)
+        let tokens = t.tokenize(text);
+        debug_assert!(tokens.is_ok(), "Lindera failed on {text:?}");
+        for tok in tokens.into_iter().flatten() {
             emit(&tok.surface, tok.byte_start..tok.byte_end);
         }
     }

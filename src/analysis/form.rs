@@ -58,6 +58,14 @@ fn lindera(keys: &mut Keys, lang: super::Lindera) -> io::Result<(Tokenizer, Filt
     if reading && lang == super::Lindera::Zh {
         return Err(keys.bad("reading_form", "on", "CC-CEDICT has no readings: reading_form applies to lindera_ja and lindera_ko"));
     }
+    if !super::lindera::loads(lang) {
+        let feature = match lang {
+            super::Lindera::Zh => "lindera-zh",
+            super::Lindera::Ja => "lindera-ja",
+            super::Lindera::Ko => "lindera-ko",
+        };
+        return Err(not_built(&format!("{lang:?} Lindera dictionary (it doesn't load)"), feature));
+    }
     Ok((Tokenizer::Lindera { lang, nfkc, reading, keep_ws }, Filters::tin()))
 }
 
@@ -108,7 +116,7 @@ pub(crate) fn parse(config: &str) -> io::Result<Analyzer> {
         }
         keys.keys.push((key, value));
     }
-    if !cfg!(feature = "chinese-convert") && keys.keys.iter().any(|k| k.0 == "convert") {
+    if !cfg!(feature = "chinese-convert") && matches!(name, "chinese_compatible" | "jieba") && keys.keys.iter().any(|k| k.0 == "convert") {
         return Err(not_built("chinese_convert", "chinese-convert"));
     }
     let (tok, mut f) = match name {
@@ -250,7 +258,7 @@ pub(crate) fn parse(config: &str) -> io::Result<Analyzer> {
 
 /// `stoplist=`'s words, canonical: NFC, case-folded when `case_fold`, deduplicated, sorted.
 fn stoplist(keys: &Keys, v: &str, case_fold: bool) -> io::Result<Vec<String>> {
-    if v.len() > STOPLIST_BYTES {
+    if v.len() > 3 * STOPLIST_BYTES {
         return Err(keys.bad("stoplist", v, "longer than 64 KiB"));
     }
     let text = pct_decode(v).ok_or_else(|| keys.bad("stoplist", v, "bad percent-encoding"))?;
@@ -263,6 +271,11 @@ fn stoplist(keys: &Keys, v: &str, case_fold: bool) -> io::Result<Vec<String>> {
     words.dedup();
     if words.is_empty() || words.len() > STOPLIST_WORDS {
         return Err(keys.bad("stoplist", v, "expected 1 to 10000 words"));
+    }
+    // the cap is on the canonical form (what is stored and parsed back), which can be longer
+    // than what was given: commas become %20, and folding can grow a word
+    if pct_encode(&words.join(" ")).len() > STOPLIST_BYTES {
+        return Err(keys.bad("stoplist", v, "longer than 64 KiB once written canonically"));
     }
     Ok(words)
 }

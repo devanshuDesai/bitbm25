@@ -24,3 +24,14 @@
 - **OpenCC conversion runs phrase by phrase** in chunks under the crate's 5,000-byte parallel threshold, so no rayon thread starts inside a host; each converted character's range is its phrase's source bytes (the spec's "a converted phrase remembers the source byte range").
 - **Security review of the synonym union (MEDIUM, quadratic dedup):** fixed in 21b1361. Rules and alternatives per left side are not capped by count, since the spec applies every rule passed. Each side's stored distinct alternatives are capped at 4097: past that no `max_alternatives` (at most 4096) could take the run, so it is refused as `synonym-too-many-alternatives` with needed "more than 4096".
 - **CC-CEDICT:** `licenses/analysis/cc-cedict-CC-BY-SA-4.0.txt` is the dictionary's own notice (attribution, and the CC BY-SA 4.0 link). The licence's full legal code is not checked in. A package that enables `lindera-zh` must add it. That's a call for the user (spec "Calls" 9).
+
+## Whole-branch review (Claude Opus, fresh context) and the fix pass
+
+Verdict NOT READY (3 blocking); all fixed in the fix-pass commit:
+1. **Overlapping ranges at increment 1** (`ngram` min = max, `convert=` phrases, NFKC) reached `snippet` unpartitioned and could panic: `words` now partitions whenever ranges overlap, not only when tokens stack. Tests: `bc OR cd` on `ngram=2,2`, `漢字` under `convert=t2s`, snippets at every size.
+2. **Regex tokenizer quadratic** for crafted patterns (`.*[^A-Z]|[A-Z]`): searches run in windows of 1024 bytes (regex-automata's `Input::range`, whole text as look-around context); a match reaching a window's end is searched again from its start. Ruling: a match longer than half a window can be cut. 1 MB of `A` under that pattern: linear.
+3. **Synonym matching O(n·L²)**: a left side is capped at 256 analyzed words (`synonym-rule-invalid`); lookups borrow slices of the words' terms; only lengths some left side has are tried.
+4. Major: `stoplist=` cap now on the canonical form, so whatever parses writes a form that parses back.
+5. Major: unmatched tokens of one word (`wi-fi`, `東京`) stay one quoted word, which TINQL reads as a phrase as it reads the typed word.
+Minors fixed: `convert=` is `analyzer-not-built` only on the tokenizers that take it; Lindera dictionaries are checked at parse; `trim=on` shrinks ranges; README table; `SourceMap::fold` via `rewrite`; tighter round-trip test; Lindera forms in the degenerate-text test with a no-overlap property for the word tokenizers. Merge order: piece 1+2 (520e04f) before this piece, or `main` gets `parses_patterns` red.
+Rulings recorded: `stoplist=` caps (64 KiB canonical, 10,000 words), regex window, synonym left side 256 words.

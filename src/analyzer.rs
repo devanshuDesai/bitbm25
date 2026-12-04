@@ -325,7 +325,9 @@ mod tests {
                         for max in ["", " maxtoken=4", " maxtoken=256", " maxtoken=2692", " maxtoken=none"] {
                             let form = format!("{tok}{case}{accents}{extra}{max}");
                             let Ok(a) = form.parse::<Analyzer>() else {
-                                assert!(tok == "whitespace" && !extra.is_empty() || case == " case=preserve" && extra.contains("stem"), "{form}");
+                                // refused only for a stemmer without case folding (whitespace's default)
+                                let preserve = case == " case=preserve" || tok == "whitespace" && case.is_empty();
+                                assert!(preserve && extra.contains("stem"), "{form}");
                                 continue;
                             };
                             let canonical = a.to_string();

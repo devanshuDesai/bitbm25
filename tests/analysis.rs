@@ -267,6 +267,14 @@ fn text_forms_round_trip_every_option() {
     }
     let big = format!("standard stoplist={}", "a".repeat(65 << 10));
     assert_eq!(refusal(&big).0, "analyzer-config-invalid");
+    // what parses writes a form that parses back: the cap is on the canonical form
+    let words: Vec<String> = (0..10_000).map(|i| format!("w{i:04}")).collect();
+    let commas = format!("standard stoplist={}", words.join(","));
+    match commas.parse::<Analyzer>() {
+        Ok(a) => assert_eq!(a.to_string().parse::<Analyzer>().unwrap(), a),
+        Err(_) => assert_eq!(refusal(&commas).1[0].1, "stoplist"),
+    }
+    assert_eq!(refusal("standard convert=t2s").0, "analyzer-config-invalid");
     // 10,001 short distinct words, under the byte cap: the word cap refuses them
     let words: Vec<String> = (0..10_001).map(|i| format!("{i:x}")).collect();
     let many = format!("standard stoplist={}", words.join(","));
@@ -290,7 +298,7 @@ fn simple_runs() {
 fn literal_whole_value() {
     let lit = "literal case=preserve accents=preserve maxtoken=2692";
     assert_eq!(tokens(lit, "New York"), [tok("New York", 0..8, 1)]);
-    assert_eq!(an("literal trim=on").terms("  x  "), ["x"]);
+    assert_eq!(tokens("literal trim=on", "  x  "), [tok("x", 2..3, 1)]);
     assert!(an("literal trim=on").terms("   ").is_empty());
     // an element that emits nothing adds nothing: the next sits at the ordinary preserve gap
     let mut placed = Vec::new();
@@ -309,6 +317,17 @@ fn regex_matches() {
     let t = std::time::Instant::now();
     assert_eq!(an("regex regex=%28a%2B%29%2B%24").terms(&text).len(), 0);
     assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
+    // a pattern whose every search would scan to the end of the text: windowed, so linear
+    let text = "A".repeat(1 << 20);
+    let t = std::time::Instant::now();
+    assert_eq!(an("regex regex=.%2A%5B%5EA-Z%5D%7C%5BA-Z%5D case=preserve").terms(&text).len(), 1 << 20);
+    assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
+    // a match longer than a window is cut at the window's end; others are found whole, also
+    // across window edges
+    let long = format!("{} {} {}", "a".repeat(1500), "b".repeat(500), "c".repeat(300));
+    assert_eq!(an("regex regex=%5Cw%2B maxtoken=none").terms(&long).iter().map(String::len).collect::<Vec<_>>(), [1024, 476, 500, 300]);
+    let spaced = format!("{}{}", " ".repeat(1000), "x".repeat(400));
+    assert_eq!(an("regex regex=x%2B maxtoken=none").terms(&spaced).iter().map(String::len).collect::<Vec<_>>(), [400]);
     // ParadeDB's documented kind of pattern compiles under the limits
     an("regex regex=%5B%5Cw-%5D%7B2%2C10%7D");
     let long = format!("regex regex={}", "a".repeat(4097));
@@ -338,6 +357,9 @@ fn every_tokenizer() -> Vec<&'static str> {
     all.extend(if cfg!(feature = "jieba") { vec!["jieba", "jieba search_mode=off"] } else { vec![] });
     all.extend(cfg!(feature = "chinese-convert").then_some("chinese_compatible convert=t2s"));
     all.extend(if cfg!(all(feature = "jieba", feature = "chinese-convert")) { vec!["jieba convert=s2twp"] } else { vec![] });
+    all.extend(cfg!(feature = "lindera-zh").then_some("lindera_zh"));
+    all.extend(if cfg!(feature = "lindera-ja") { vec!["lindera_ja", "lindera_ja nfkc=on reading_form=on"] } else { vec![] });
+    all.extend(cfg!(feature = "lindera-ko").then_some("lindera_ko"));
     all
 }
 
@@ -363,9 +385,15 @@ fn every_tokenizer_survives_degenerate_text() {
     for tok in every_tokenizer() {
         for extra in ["", " stop=english trim=on mintoken=2", " graphemes=retain long=truncate maxtoken=4"] {
             let Ok(a) = format!("{tok}{extra}").parse::<Analyzer>() else { continue };
+            // these tokenizers' ranges ascend without overlapping; n-grams, Jieba's search mode
+            // and rewritten text (convert=, nfkc=on) may overlap
+            let ascending = ["standard", "whitespace", "simple", "literal", "regex", "source_code", "chinese_compatible"].contains(&tok.split(' ').next().unwrap())
+                && !tok.contains("convert=");
             for text in texts {
-                let mut first = true;
+                let (mut first, mut end) = (true, 0);
                 a.for_each_token(text, |t, r, inc| {
+                    assert!(!ascending || r.is_empty() || r.start >= end, "{tok}{extra}: {r:?} overlaps in {:?}", &text[..text.len().min(40)]);
+                    end = end.max(r.end);
                     assert!(r.start <= r.end && r.end <= text.len() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end), "{tok}{extra}: {r:?}");
                     assert!(!t.is_empty());
                     assert!(!first || inc >= 1, "{tok}{extra}: first increment {inc}");
@@ -554,6 +582,13 @@ fn convert_ranges() {
     // 漢字 converts to 汉字 as one phrase: each character's range is the phrase's source bytes
     assert_eq!(tokens("chinese_compatible convert=t2s", "漢字 x"), [tok("汉", 0..6, 1), tok("字", 0..6, 1), tok("x", 7..8, 1)]);
     assert_eq!(an("chinese_compatible convert=t2s").to_string(), "chinese_compatible convert=t2s case=fold accents=fold maxtoken=256");
+    // overlapping ranges at increment 1: highlights merge them, snippets don't panic
+    let a = an("chinese_compatible convert=t2s");
+    let q = bitbm25::Query::parse(&a, "漢字").unwrap();
+    assert_eq!(bitbm25::highlight(&a, &q, "漢字 x"), [0..6]);
+    for max in 0..10 {
+        bitbm25::snippet(&a, &q, "x 漢字 y", max, "[", "]");
+    }
 }
 
 #[cfg(feature = "lindera-ja")]
@@ -689,6 +724,29 @@ mod synonyms {
         let same: Vec<String> = (0..300).map(|_| format!("a => {}", (0..10).map(|i| format!("y{i}")).collect::<Vec<_>>().join(", "))).collect();
         let same: Vec<Option<&str>> = same.iter().map(|r| Some(r.as_str())).collect();
         assert_eq!(expand_synonyms(&an("standard"), true, "a", &same, SynonymMode::All, 10).unwrap().matches('"').count(), 20);
+    }
+
+    #[test]
+    fn words_split_by_the_analyzer_stay_one_phrase() {
+        // `wi-fi` and `東京` are several tokens of one word: unmatched, they stay one quoted word
+        assert_eq!(ex("standard", "wi-fi 東京 x", &["y, z"]), r#""wi-fi" "東京" "x""#);
+        // a matched run in between splits them
+        assert_eq!(ex("standard", "wi-fi", &["wi, wireless"]), r#"["wi" "wireless"] "fi""#);
+    }
+
+    #[test]
+    fn long_left_sides_are_bounded() {
+        // a left side of more than 256 words is refused; matching tries only lengths that exist
+        let long = vec!["w"; 257].join(" ");
+        let (id, _) = err("standard", true, "w", &[&format!("{long}, x")], 32);
+        assert_eq!(id, "synonym-rule-invalid");
+        let side = vec!["w"; 256].join(" ");
+        let rule = format!("{side}, x");
+        let words = vec!["w"; 20_000].join(" ");
+        let t = std::time::Instant::now();
+        let out = expand_synonyms(&an("standard"), true, &words, &[Some(rule.as_str())], SynonymMode::All, 32).unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_secs(3), "{:?}", t.elapsed());
+        assert_eq!(out.matches("[").count(), 20_000 / 256);
     }
 
     #[test]

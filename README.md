@@ -319,7 +319,6 @@ make test fixtures.
 | ICU4X word segmentation and its dictionaries, `icu_segmenter` | `icu` (cargo feature `icu`) | Unicode-3.0 | `icu4x-Unicode-3.0.txt` |
 | Jieba (`jieba-rs`) and its embedded dictionary (from Python jieba) | `jieba` (feature `jieba`) | MIT | `jieba-MIT.txt` |
 | OpenCC's conversion dictionaries, through `opencc-jieba-rs` | `convert=` (feature `chinese-convert`) | Apache-2.0 (dictionaries), MIT (the crate) | `opencc-dictionaries-Apache-2.0.txt`, `opencc-jieba-rs-MIT.txt` |
-
 | Lindera (`lindera`, `lindera-analysis`) | `lindera_zh`, `lindera_ja`, `lindera_ko` (features `lindera-zh`, `lindera-ja`, `lindera-ko`) | MIT | `lindera-MIT.txt` |
 | IPADIC (mecab-ipadic 2.7.0) | `lindera_ja` | IPADIC's own permissive licence | `ipadic.txt` |
 | mecab-ko-dic 2.1.1 | `lindera_ko` | Apache-2.0 | `ko-dic.txt` |

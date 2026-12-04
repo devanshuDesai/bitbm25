@@ -55,6 +55,7 @@ dependencies = [
  "opencc-jieba-rs",
  "pyo3",
  "regex",
+ "regex-automata",
  "regex-syntax",
  "rust-stemmers",
  "serde_json",

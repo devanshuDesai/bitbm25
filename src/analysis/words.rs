@@ -33,7 +33,7 @@ pub(crate) fn literal(text: &str, mut emit: impl FnMut(&str, Range<usize>)) {
 #[derive(Clone, Debug)]
 pub(crate) struct Pattern {
     pub(crate) source: String,
-    pub(crate) re: Arc<regex::Regex>,
+    pub(crate) re: Arc<regex_automata::meta::Regex>,
 }
 
 impl PartialEq for Pattern {
@@ -44,34 +44,61 @@ impl PartialEq for Pattern {
 
 impl Eq for Pattern {}
 
-/// Longest pattern accepted, in bytes, and the compiled program's limits: the `regex` crate runs
-/// in time linear in the text, and these bound its memory.
+/// Longest pattern accepted, in bytes. The engine (the `regex` crate's) runs in time linear in
+/// what it scans; the compiled program's size is capped.
 pub(crate) const PATTERN_BYTES: usize = 4096;
+/// Each search scans a window of this many bytes, so a value costs at most its length times this
+/// whatever the pattern (an unbounded search per match can be quadratic: a pattern like
+/// `.*[^A-Z]|[A-Z]` scans to the end of the text for every one-byte match). A match that reaches
+/// a window's end is searched again from its start, so only a match longer than a window is cut.
+pub(crate) const MATCH_BYTES: usize = 1024;
 
 impl Pattern {
     pub(crate) fn new(source: &str) -> Result<Pattern, String> {
+        use regex_automata::meta::{Config, Regex};
         if source.len() > PATTERN_BYTES {
             return Err(format!("a pattern longer than {PATTERN_BYTES} bytes"));
         }
-        let re = regex::RegexBuilder::new(source).size_limit(8 << 20).dfa_size_limit(2 << 20).build().map_err(|e| match e {
-            regex::Error::CompiledTooBig(_) => "a pattern that compiles too big".to_string(),
-            e => format!("not a regular expression: {}", e.to_string().lines().last().unwrap_or("")),
+        let config = Config::new().nfa_size_limit(Some(8 << 20)).onepass_size_limit(Some(2 << 20)).dfa_size_limit(Some(2 << 20)).hybrid_cache_capacity(2 << 20);
+        let re = Regex::builder().configure(config).build(source).map_err(|e| match e.size_limit() {
+            Some(_) => "a pattern that compiles too big".to_string(),
+            None => format!("not a regular expression: {}", e.to_string().lines().last().unwrap_or("")),
         })?;
         Ok(Pattern { source: source.to_string(), re: Arc::new(re) })
     }
 }
 
-/// Every non-overlapping leftmost-first match of the pattern; an empty match is skipped and the
-/// scan resumes one character later.
+/// Every non-overlapping leftmost-first match of the pattern (cut at `MATCH_BYTES`); an empty
+/// match is skipped and the scan resumes one character later.
 pub(crate) fn regex(text: &str, p: &Pattern, mut emit: impl FnMut(&str, Range<usize>)) {
     let mut at = 0;
     while at <= text.len() {
-        let Some(m) = p.re.find_at(text, at) else { break };
+        let mut end = (at + MATCH_BYTES).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        // the window keeps the whole text as context for anchors and word boundaries
+        let Some(m) = p.re.search(&regex_automata::Input::new(text).range(at..end)) else {
+            if end == text.len() {
+                break;
+            }
+            // nothing starts in this window's first half: the next window starts at its middle
+            let mut next = (at + MATCH_BYTES / 2).max(at + 1);
+            while !text.is_char_boundary(next) {
+                next += 1;
+            }
+            at = next;
+            continue;
+        };
         if m.is_empty() {
             at = m.start() + text[m.start()..].chars().next().map_or(1, char::len_utf8);
             continue;
         }
-        emit(m.as_str(), m.range());
+        if m.end() == end && end < text.len() && m.start() > at {
+            at = m.start(); // it may go on past the window: search again from where it starts
+            continue;
+        }
+        emit(&text[m.range()], m.range());
         at = m.end();
     }
 }

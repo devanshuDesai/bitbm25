@@ -71,9 +71,13 @@ fn words(analyzer: &Analyzer, q: &Query, text: &str) -> (Vec<Range<usize>>, Vec<
     // ponytail: a String per word, so a call holds about 100 bytes per word of the text; ids for the
     // row's distinct terms would hold less, if hosts pass texts of many megabytes.
     let (mut terms, mut spans, mut at) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut pos, mut stacked) = (-1i64, false);
+    let (mut pos, mut stacked, mut overlap, mut end) = (-1i64, false, false, 0);
     analyzer.for_each_token(text, |term, span, inc| {
         stacked |= inc == 0;
+        // ranges can overlap without stacking: `ngram` with min = max, the characters of one
+        // converted phrase (`convert=`), one grapheme NFKC makes two tokens of
+        overlap |= !span.is_empty() && span.start < end;
+        end = end.max(span.end);
         pos += inc.min(1) as i64; // collapsed, as `matches` places a row's terms
         terms.push(term.to_string());
         spans.push(span);
@@ -117,7 +121,7 @@ fn words(analyzer: &Analyzer, q: &Query, text: &str) -> (Vec<Range<usize>>, Vec<
             }
         }
     }
-    if !stacked {
+    if !stacked && !overlap {
         return (spans, lit);
     }
     partition(&spans, &lit)
@@ -388,10 +392,13 @@ mod tests {
         assert!(hl(edge, "\"world hello\"", "say hello world").is_empty());
         assert_eq!(hl(edge, "he*", "hello there"), ["hello"]);
         assert_eq!(hl(edge, "hel", "hello there"), ["hel"]);
+        // overlapping ranges at increment 1 (ngram with min = max): two lit grams that overlap
+        // merge, and snippets don't cut backwards
+        assert_eq!(hl("ngram ngram=2,2", "bc OR cd", "abcdef"), ["bcd"]);
         // snippets over overlapping ranges never panic nor cut a character
-        for form in ["ngram ngram=1,3", "ngram ngram=2,2", edge] {
+        for form in ["ngram ngram=1,3", "ngram ngram=2,2", "ngram ngram=3,3", edge] {
             let a: Analyzer = form.parse().unwrap();
-            for (q, text) in [("bcd", "abcdef"), ("βγ", "αβγδεζ"), ("he*", "hello there"), ("\"hello world\"", "say hello world")] {
+            for (q, text) in [("bcd", "abcdef"), ("bc OR cd", "abcdef"), ("βγ", "αβγδεζ"), ("he*", "hello there"), ("\"hello world\"", "say hello world")] {
                 let q = Query::parse(&search, q).unwrap();
                 for max in 0..=16 {
                     let got = snippet(&a, &q, text, max, "[", "]");

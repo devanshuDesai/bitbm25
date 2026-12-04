@@ -184,7 +184,7 @@ impl<'a, F: FnMut(&str, Range<usize>, u32)> Chain<'a, F> {
                 self.emit_next(&term, span);
             }
         } else if self.filter(word, &mut term) {
-            self.emit_next(&term, span);
+            self.emit_next(&term, trimmed(f.trim, word, span));
         } else {
             self.inc += 1;
         }
@@ -277,7 +277,7 @@ impl<'a, F: FnMut(&str, Range<usize>, u32)> Chain<'a, F> {
         let mut term = std::mem::take(&mut self.buf);
         if self.filter(word, &mut term) {
             let inc = if self.group_emitted { 0 } else { self.inc };
-            if self.emit(&term, span, inc, 0) && !self.group_emitted {
+            if self.emit(&term, trimmed(self.f.trim, word, span), inc, 0) && !self.group_emitted {
                 (self.group_emitted, self.inc) = (true, 1);
             }
         }
@@ -324,3 +324,14 @@ impl<'a, F: FnMut(&str, Range<usize>, u32)> Chain<'a, F> {
     }
 }
 
+
+/// `span` (the bytes of `word`) without the whitespace `trim=on` removes from the word's ends;
+/// unchanged when the word was rewritten (its bytes aren't the span's).
+fn trimmed(trim: bool, word: &str, span: Range<usize>) -> Range<usize> {
+    if !trim || span.len() != word.len() {
+        return span;
+    }
+    let lead = word.len() - word.trim_start_matches(char::is_whitespace).len();
+    let kept = word.trim_matches(char::is_whitespace).len();
+    span.start + lead..span.start + lead + kept
+}
