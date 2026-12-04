@@ -9,7 +9,8 @@ use bitbm25::{FieldStats, Query};
 use pgrx::prelude::*;
 use pgrx::{PgList, PgRelation};
 
-/// `DEFAULT_TS_MATCH_SEL`'s value: a `==>` whose query isn't known at planning.
+/// `DEFAULT_TS_MATCH_SEL`'s value: a `==>` whose query isn't known at planning, or whose index
+/// statistics the user may not see.
 pub(crate) const DEFAULT_MATCH_SEL: f64 = 0.005;
 
 /// Statistics read from an index's segments for estimates (for tests: a cache hit reads none).
@@ -95,6 +96,42 @@ unsafe fn selectivity(rel: *mut pg_sys::RelOptInfo, left: *mut pg_sys::Node, tex
     }
 }
 
+/// Whether the planner may use statistics of `rel`'s rows for `left`: no security quals on it,
+/// row-level security not enabled for the user, and SELECT on the table or on every column `left`
+/// reads (Postgres's own rule for its statistics, examine_variable's `acl_ok`).
+unsafe fn stats_visible(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, relid: i32, left: *mut pg_sys::Node) -> bool {
+    // SAFETY: the planner's range table and catalog checks.
+    unsafe {
+        let rte = *(*root).simple_rte_array.add(relid as usize);
+        if rte.is_null() || !(*rte).securityQuals.is_null() {
+            return false;
+        }
+        let table = (*rte).relid;
+        let user = if (*rel).userid != pg_sys::InvalidOid { (*rel).userid } else { pg_sys::GetUserId() };
+        if pg_sys::check_enable_rls(table, user, true) == pg_sys::CheckEnableRlsResult::RLS_ENABLED as i32 {
+            return false;
+        }
+        if pg_sys::pg_class_aclcheck(table, user, pg_sys::ACL_SELECT as pg_sys::AclMode) == pg_sys::AclResult::ACLCHECK_OK {
+            return true;
+        }
+        let mut attrs: *mut pg_sys::Bitmapset = std::ptr::null_mut();
+        pg_sys::pull_varattnos(left, relid as pg_sys::Index, &mut attrs);
+        let mut col = -1;
+        let mut any = false;
+        loop {
+            col = pg_sys::bms_next_member(attrs, col);
+            if col < 0 {
+                return any;
+            }
+            let attno = (col + pg_sys::FirstLowInvalidHeapAttributeNumber) as pg_sys::AttrNumber;
+            if attno <= 0 || pg_sys::pg_attribute_aclcheck(table, attno, user, pg_sys::ACL_SELECT as pg_sys::AclMode) != pg_sys::AclResult::ACLCHECK_OK {
+                return false;
+            }
+            any = true;
+        }
+    }
+}
+
 /// `bitbm25_match_sel(internal, oid, internal, int4)`: `==>`'s restriction selectivity.
 pub(crate) unsafe fn match_sel(root: *mut pg_sys::PlannerInfo, args: *mut pg_sys::List, var_relid: i32) -> f64 {
     // SAFETY: the planner's arguments to a restriction estimator.
@@ -119,6 +156,12 @@ pub(crate) unsafe fn match_sel(root: *mut pg_sys::PlannerInfo, args: *mut pg_sys
         }
         let rel = *(*root).simple_rel_array.add(relid as usize);
         if rel.is_null() {
+            return DEFAULT_MATCH_SEL;
+        }
+        // the index's statistics only for a user who may see every row they count (as
+        // examine_variable's acl_ok): else estimates would tell whether a term occurs in rows
+        // row-level security or column privileges hide (the CVE-2017-7484 class)
+        if !stats_visible(root, rel, relid, left) {
             return DEFAULT_MATCH_SEL;
         }
         let text = <&str as FromDatum>::from_polymorphic_datum((*c).constvalue, false, pg_sys::TEXTOID).unwrap_or("");

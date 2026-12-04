@@ -265,4 +265,27 @@ mod tests {
         assert_eq!(opens(), o1, "the second planning read no statistics");
         assert!(o1 > o0, "the first one did");
     }
+
+    /// Under row-level security the estimate tells nothing about hidden rows (the CVE-2017-7484
+    /// class): a term only hidden rows hold and a term no row holds estimate alike; the owner
+    /// still gets the real estimate.
+    #[pg_test]
+    fn estimates_respect_row_security() {
+        Spi::run(
+            "CREATE TABLE h (id int, body text, secret bool);
+             INSERT INTO h SELECT i, CASE WHEN i % 10 = 0 THEN 'hiddenterm common' ELSE 'common' END, i % 10 = 0 FROM generate_series(1, 5000) i;
+             CREATE INDEX h_idx ON h USING bitbm25 (body);
+             ANALYZE h;
+             ALTER TABLE h ENABLE ROW LEVEL SECURITY; CREATE POLICY open ON h USING (NOT secret);
+             CREATE ROLE bitbm25_est; GRANT SELECT ON h TO bitbm25_est",
+        )
+        .unwrap();
+        let (owner_hidden, _) = node_estimate("SELECT * FROM h WHERE body ==> 'hiddenterm'", "Custom Scan");
+        let (owner_absent, _) = node_estimate("SELECT * FROM h WHERE body ==> 'absentterm'", "Custom Scan");
+        assert!(owner_hidden > 5.0 * owner_absent, "the owner sees the real estimate: {owner_hidden} vs {owner_absent}");
+        Spi::run("SET ROLE bitbm25_est").unwrap();
+        let (hidden, _) = node_estimate("SELECT * FROM h WHERE body ==> 'hiddenterm'", "Custom Scan");
+        let (absent, _) = node_estimate("SELECT * FROM h WHERE body ==> 'absentterm'", "Custom Scan");
+        assert_eq!(hidden, absent, "a hidden-only term and an absent one estimate alike");
+    }
 }
