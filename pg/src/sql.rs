@@ -15,10 +15,50 @@ fn bitbm25_match(_document: &str, _query: &str) -> bool {
         .raise()
 }
 
+/// `text[] ==> text`: an array of texts as one field (elements separated as the field's
+/// `position_gaps` says). Answered only by a bitbm25 scan, as `text ==> text`.
+#[pg_operator(stable, parallel_unsafe)]
+#[opname(==>)]
+fn bitbm25_match_array(_document: pgrx::Array<&str>, _query: &str) -> bool {
+    crate::diag::Diag::new("operator-without-index", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "==> can only be used with a bitbm25 index scan")
+        .hint("Use ==> in a WHERE clause on a column a bitbm25 index covers: CREATE INDEX ON <table> USING bitbm25 (<column>).")
+        .raise()
+}
+
+/// The opclass parameters of a text field (opclass support function 1).
+#[pg_extern(immutable, parallel_safe)]
+fn bitbm25_text_options(relopts: pgrx::Internal) {
+    if let Some(d) = relopts.unwrap() {
+        // SAFETY: Postgres passes the local_relopts it is building.
+        unsafe { crate::options::text_field_options(d.cast_mut_ptr()) }
+    }
+}
+
+/// Keyword, typed and jsonb columns take no opclass parameters (opclass support function 1).
+#[pg_extern(immutable, parallel_safe)]
+fn bitbm25_column_options(relopts: pgrx::Internal) {
+    if let Some(d) = relopts.unwrap() {
+        // SAFETY: as above.
+        unsafe { crate::options::column_options(d.cast_mut_ptr()) }
+    }
+}
+
+// One opclass per kind (spec "The index shape"). Keyword and typed columns are declared for any
+// type and checked at build; `varchar` and `citext` resolve to the text opclass, being
+// binary-coercible to text.
 extension_sql!(
-    "CREATE OPERATOR CLASS bitbm25_text_ops DEFAULT FOR TYPE text USING bitbm25 AS OPERATOR 1 ==> (text, text);",
+    "CREATE OPERATOR CLASS bitbm25_text_ops DEFAULT FOR TYPE text USING bitbm25 AS
+         OPERATOR 1 ==> (text, text), FUNCTION 1 bitbm25_text_options(internal);
+     CREATE OPERATOR CLASS bitbm25_text_array_ops DEFAULT FOR TYPE text[] USING bitbm25 AS
+         OPERATOR 1 ==> (text[], text), FUNCTION 1 bitbm25_text_options(internal);
+     CREATE OPERATOR CLASS bitbm25_keyword_ops FOR TYPE anyelement USING bitbm25 AS
+         FUNCTION 1 bitbm25_column_options(internal);
+     CREATE OPERATOR CLASS bitbm25_column_ops DEFAULT FOR TYPE anyelement USING bitbm25 AS
+         FUNCTION 1 bitbm25_column_options(internal);
+     CREATE OPERATOR CLASS bitbm25_json_ops DEFAULT FOR TYPE jsonb USING bitbm25 AS
+         FUNCTION 1 bitbm25_column_options(internal);",
     name = "bitbm25_text_ops",
-    requires = [bitbm25_handler, bitbm25_match]
+    requires = [bitbm25_handler, bitbm25_match, bitbm25_match_array, bitbm25_text_options, bitbm25_column_options]
 );
 
 // Everyone may call bitbm25.score (and the planner looks it up as the querying role); verify reads

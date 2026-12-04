@@ -6,7 +6,7 @@ mod tests {
     use pgrx::PgRelation;
 
     use crate::ids::{pack, page_ids, unpack};
-    use crate::options::{from_relation, IndexOptions};
+    use crate::options::{field_options, from_relation, IndexOptions};
 
     fn opts(with: &str) -> IndexOptions {
         Spi::run("CREATE TABLE IF NOT EXISTS t (body text)").unwrap();
@@ -85,7 +85,6 @@ mod tests {
         };
     }
     refused!(refuse_score_stop_words, "WITH (score_stop_words = 'on')", "index option score_stop_words is not supported yet");
-    refused!(refuse_position_gaps, "WITH (position_gaps = 'preserve')", "index option position_gaps is not supported yet");
     refused!(refuse_initial_segment_count, "WITH (initial_segment_count = '4')", "index option initial_segment_count is not supported yet");
     refused!(refuse_target_segment_count, "WITH (target_segment_count = '4')", "index option target_segment_count is not supported yet");
     refused!(refuse_max_merged_segment_size, "WITH (max_merged_segment_size = '1000')", "index option max_merged_segment_size is not supported yet");
@@ -106,6 +105,91 @@ mod tests {
     #[pg_test(error = "unknown tuning \"nope=1\": the knobs are order=length and order=added")]
     fn engine_tuning_validated() {
         create("WITH (engine_tuning = 'nope=1')");
+    }
+
+    /// Opens index `name`.
+    fn index(name: &str) -> PgRelation {
+        unsafe { PgRelation::open_with_name(name).unwrap() }
+    }
+
+    #[pg_test]
+    fn per_field_options_override() {
+        Spi::run("CREATE TABLE d (title text, body text)").unwrap();
+        Spi::run("CREATE INDEX d_idx ON d USING bitbm25 (title bitbm25_text_ops (tokenizer = 'whitespace'), body bitbm25_text_ops (stemmer = 'en', k1 = 2.0)) WITH (k1 = 1.5, case_folding = 'fold')").unwrap();
+        let (t, b) = (field_options(&index("d_idx"), 1), field_options(&index("d_idx"), 2));
+        assert_eq!(t.params.k1, 1.5);
+        assert_eq!(t.analyzer.to_string(), "whitespace case=fold accents=fold maxtoken=256");
+        assert_eq!(b.params.k1, 2.0);
+        assert_eq!(b.params.b, 0.75);
+        assert_eq!(b.analyzer.to_string(), "standard case=fold accents=fold stem=english maxtoken=256");
+    }
+
+    #[pg_test]
+    fn search_analyzer_resolves() {
+        Spi::run("CREATE TABLE d (title text, body text)").unwrap();
+        Spi::run("CREATE INDEX d_idx ON d USING bitbm25 (title bitbm25_text_ops (search_tokenizer = 'whitespace'), body)").unwrap();
+        let (t, b) = (field_options(&index("d_idx"), 1), field_options(&index("d_idx"), 2));
+        assert_eq!(t.search_analyzer.map(|a| a.to_string()).as_deref(), Some("whitespace case=fold accents=fold maxtoken=256"));
+        assert_eq!(t.analyzer.to_string(), "standard case=fold accents=fold maxtoken=256");
+        assert!(b.search_analyzer.is_none());
+    }
+
+    #[pg_test]
+    fn positions_and_gaps_options() {
+        Spi::run("CREATE TABLE d (title text, body text)").unwrap();
+        Spi::run("CREATE INDEX d_idx ON d USING bitbm25 (title bitbm25_text_ops (positions = false), body) WITH (position_gaps = 'preserve')").unwrap();
+        let (t, b) = (field_options(&index("d_idx"), 1), field_options(&index("d_idx"), 2));
+        assert!(!t.positions && b.positions, "positions default on, off by opclass parameter");
+        assert_eq!(t.gaps, bitbm25::PositionGaps::Preserve);
+        assert_eq!(b.gaps, bitbm25::PositionGaps::Preserve);
+    }
+
+    #[pg_test(error = "invalid value for index option \"position_gaps\": \"x\"")]
+    fn position_gaps_invalid() {
+        create("WITH (position_gaps = 'x')");
+    }
+
+    #[pg_test(error = "invalid value for index option \"stopwords\": \"english\"")]
+    fn stopwords_refused() {
+        Spi::run("CREATE TABLE d (body text)").unwrap();
+        Spi::run("CREATE INDEX d_idx ON d USING bitbm25 (body bitbm25_text_ops (stopwords = 'english'))").unwrap();
+    }
+
+    #[pg_test]
+    fn retired_settable_without_rebuild() {
+        create("");
+        let before: pg_sys::Oid = Spi::get_one("SELECT relfilenode FROM pg_class WHERE relname = 't_idx'").unwrap().unwrap();
+        Spi::run("ALTER INDEX t_idx SET (retired = true)").unwrap();
+        let after: pg_sys::Oid = Spi::get_one("SELECT relfilenode FROM pg_class WHERE relname = 't_idx'").unwrap().unwrap();
+        assert_eq!(before, after);
+        assert!(crate::options::is_retired(&index("t_idx")));
+        assert!(!from_relation(&index("t_idx")).order_field.is_some());
+    }
+
+    #[pg_test]
+    fn order_field_option() {
+        Spi::run("CREATE TABLE d (title text, body text)").unwrap();
+        Spi::run("CREATE INDEX d_idx ON d USING bitbm25 (title, body) WITH (order_field = 'title')").unwrap();
+        assert_eq!(from_relation(&index("d_idx")).order_field.as_deref(), Some("title"));
+    }
+
+    #[pg_test]
+    fn opclass_defaults() {
+        Spi::run("CREATE TABLE d (body text, tags text[], meta jsonb, price int4, v varchar)").unwrap();
+        Spi::run("CREATE INDEX d_idx ON d USING bitbm25 (body, tags, meta, price, v)").unwrap();
+        let names: String = Spi::get_one(
+            "SELECT string_agg(o.opcname::text, ',' ORDER BY k.i) FROM pg_index x, unnest(x.indclass::oid[]) WITH ORDINALITY k(c, i), pg_opclass o \
+             WHERE x.indexrelid = 'd_idx'::regclass AND o.oid = k.c",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(names, "bitbm25_text_ops,bitbm25_text_array_ops,bitbm25_json_ops,bitbm25_column_ops,bitbm25_text_ops");
+    }
+
+    #[pg_test]
+    fn array_operator_resolves() {
+        Spi::run("CREATE TABLE d (tags text[]); CREATE INDEX d_idx ON d USING bitbm25 (tags)").unwrap();
+        Spi::run("EXPLAIN SELECT * FROM d WHERE tags ==> 'a'").unwrap();
     }
 
     #[pg_test]

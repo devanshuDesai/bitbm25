@@ -6,24 +6,37 @@ pub(crate) mod plan;
 
 use pgrx::prelude::*;
 
-/// The `==>` operator's oid, if the extension is installed in this database: strategy 1 of the
-/// access method's default operator class for text. Not looked up by name: the search path need
-/// not hold the extension's schema (a schema-qualified `OPERATOR(...)`, a function with its own
-/// search_path, a materialized view's refresh).
-pub(crate) fn match_operator() -> Option<pg_sys::Oid> {
+/// The two `==>` operators (`text ==> text`, `text[] ==> text`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MatchOps(pub(crate) [pg_sys::Oid; 2]);
+
+impl MatchOps {
+    pub(crate) fn has(&self, op: pg_sys::Oid) -> bool {
+        op != pg_sys::InvalidOid && self.0.contains(&op)
+    }
+}
+
+/// The `==>` operators' oids, if the extension is installed in this database: strategy 1 of the
+/// access method's default operator classes for `text` and `text[]`. Not looked up by name: the
+/// search path need not hold the extension's schema (a schema-qualified `OPERATOR(...)`, a
+/// function with its own search_path, a materialized view's refresh).
+pub(crate) fn match_operators() -> Option<MatchOps> {
     // SAFETY: catalog lookups that return InvalidOid for what isn't there.
-    let oid = unsafe {
+    unsafe {
         let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
         if am == pg_sys::InvalidOid {
             return None;
         }
-        let class = pg_sys::GetDefaultOpClass(pg_sys::TEXTOID, am);
-        if class == pg_sys::InvalidOid {
-            return None;
-        }
-        pg_sys::get_opfamily_member(pg_sys::get_opclass_family(class), pg_sys::TEXTOID, pg_sys::TEXTOID, 1)
-    };
-    (oid != pg_sys::InvalidOid).then_some(oid)
+        let op = |ty: pg_sys::Oid| {
+            let class = pg_sys::GetDefaultOpClass(ty, am);
+            if class == pg_sys::InvalidOid {
+                return pg_sys::InvalidOid;
+            }
+            pg_sys::get_opfamily_member(pg_sys::get_opclass_family(class), ty, pg_sys::TEXTOID, 1)
+        };
+        let text = op(pg_sys::TEXTOID);
+        (text != pg_sys::InvalidOid).then(|| MatchOps([text, op(pg_sys::TEXTARRAYOID)]))
+    }
 }
 
 /// `bitbm25.score(tid)`'s oid; None for a role that may not use schema bitbm25 (it cannot call

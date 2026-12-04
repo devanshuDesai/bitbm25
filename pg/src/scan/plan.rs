@@ -8,7 +8,7 @@ use std::ffi::{c_void, CStr};
 use pgrx::prelude::*;
 use pgrx::{PgList, PgRelation};
 
-use super::{match_operator, score_function};
+use super::{match_operators, score_function, MatchOps};
 
 pub(crate) static mut PATH_METHODS: pg_sys::CustomPathMethods =
     pg_sys::CustomPathMethods { CustomName: c"bitbm25".as_ptr(), PlanCustomPath: Some(plan_custom_path), ReparameterizeCustomPathByChild: None };
@@ -62,19 +62,19 @@ unsafe fn tag(n: *const pg_sys::Node) -> pg_sys::NodeTag {
 }
 
 /// Whether `c` is `x ==> y` itself.
-unsafe fn is_match(c: *mut pg_sys::Node, op: pg_sys::Oid) -> bool {
+unsafe fn is_match(c: *mut pg_sys::Node, op: MatchOps) -> bool {
     // SAFETY: a node; an OpExpr's fields when it is one.
-    unsafe { !c.is_null() && tag(c) == pg_sys::NodeTag::T_OpExpr && (*c.cast::<pg_sys::OpExpr>()).opno == op }
+    unsafe { !c.is_null() && tag(c) == pg_sys::NodeTag::T_OpExpr && op.has((*c.cast::<pg_sys::OpExpr>()).opno) }
 }
 
 #[pg_guard]
 unsafe extern "C-unwind" fn contains_walker(node: *mut pg_sys::Node, op: *mut c_void) -> bool {
-    // SAFETY: Postgres's expression walker protocol; `op` points at the operator's oid.
+    // SAFETY: Postgres's expression walker protocol; `op` points at the operators.
     unsafe {
         if node.is_null() {
             return false;
         }
-        if is_match(node, *op.cast::<pg_sys::Oid>()) {
+        if is_match(node, *op.cast::<MatchOps>()) {
             return true;
         }
         pg_sys::expression_tree_walker_impl(node, Some(contains_walker), op)
@@ -82,10 +82,10 @@ unsafe extern "C-unwind" fn contains_walker(node: *mut pg_sys::Node, op: *mut c_
 }
 
 /// Whether `==>` appears anywhere in `node`.
-unsafe fn contains(node: *mut pg_sys::Node, op: pg_sys::Oid) -> bool {
+unsafe fn contains(node: *mut pg_sys::Node, op: MatchOps) -> bool {
     let mut op = op;
     // SAFETY: as in `contains_walker`.
-    unsafe { contains_walker(node, (&mut op as *mut pg_sys::Oid).cast()) }
+    unsafe { contains_walker(node, (&mut op as *mut MatchOps).cast()) }
 }
 
 #[pg_guard]
@@ -185,7 +185,7 @@ fn name_of(oid: pg_sys::Oid) -> String {
 
 /// The hook's work for one base relation (called after any previous hook).
 pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, rte: *mut pg_sys::RangeTblEntry) {
-    let Some(op) = match_operator() else { return };
+    let Some(op) = match_operators() else { return };
     // SAFETY: the planner's structures for this relation, read as the planner leaves them.
     unsafe {
         if (*rte).rtekind != pg_sys::RTEKind::RTE_RELATION || (*rel).reloptkind != pg_sys::RelOptKind::RELOPT_BASEREL {
@@ -330,7 +330,7 @@ unsafe extern "C-unwind" fn plan_custom_path(
     clauses: *mut pg_sys::List,
     _custom_plans: *mut pg_sys::List,
 ) -> *mut pg_sys::Plan {
-    let op = match_operator().expect("planned with the operator");
+    let op = match_operators().expect("planned with the operator");
     // SAFETY: the planner's arguments; a CustomScan node made as makeNode makes it.
     unsafe {
         let cs = pg_sys::palloc0(std::mem::size_of::<pg_sys::CustomScan>()).cast::<pg_sys::CustomScan>();
