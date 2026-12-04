@@ -15,12 +15,13 @@ pub(crate) fn bitbm25_handler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<pg_sys
     // SAFETY: a zeroed node of the right tag, as makeNode makes it.
     let mut am = unsafe { PgBox::<pg_sys::IndexAmRoutine>::alloc_node(pg_sys::NodeTag::T_IndexAmRoutine) };
     am.amstrategies = 1;
-    am.amsupport = 0;
+    am.amsupport = 1;
+    am.amoptsprocnum = 1;
     am.amcanorder = false;
     am.amcanorderbyop = false;
     am.amcanbackward = false;
     am.amcanunique = false;
-    am.amcanmulticol = false;
+    am.amcanmulticol = true;
     am.amoptionalkey = false;
     am.amsearcharray = false;
     am.amsearchnulls = false;
