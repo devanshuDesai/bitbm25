@@ -348,7 +348,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
 
         (*rel).pathlist = std::ptr::null_mut();
         (*rel).partial_pathlist = std::ptr::null_mut();
-        let rows = ((*rel).tuples * 0.01).max(1.0); // ponytail: a fixed fraction until Task 15's estimates
+        let est = crate::scan::cost::estimate(root, rel, index, tree_restrictions(rel, &built.tree));
         let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, scores, scan_key: next_key(), tree: built.tree.clone() };
         for (text, rule) in residual_reasons(&built.tree) {
             warn(format!("{text} is not pushed down: {}", rule.message()));
@@ -363,17 +363,16 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             warn("the index can't narrow this query: a matcher scan tests every row".into());
             // until Task 15's formula: a seq scan's cost plus cpu_operator_cost x 100 per row
             let all = (*rel).tuples.max(1.0);
-            let cost = (*rel).pages as f64 * pg_sys::seq_page_cost + all * (pg_sys::cpu_tuple_cost + 100.0 * pg_sys::cpu_operator_cost);
-            add_path(rel, Private { mode: Mode::Matcher, ..base }, &built, std::ptr::null_mut(), all, cost);
+            add_path(rel, Private { mode: Mode::Matcher, ..base }, &built, std::ptr::null_mut(), all, (0.0, crate::scan::cost::matcher(rel)));
             return;
         }
-        add_path(rel, base.clone(), &built, std::ptr::null_mut(), rows, rows * 0.01 + 1.0);
+        add_path(rel, base.clone(), &built, std::ptr::null_mut(), est.matches, crate::scan::cost::row_scan(&est, false));
         if let Some((keys, names, pathkeys)) = supported_pathkeys(root, rel, index, &desc) {
             let k = limit_hint(root, &pathkeys);
             if k < 0 && (*root).limit_tuples > 0.0 {
                 warn("the LIMIT can't stop the scan early here (a join, a lock, DISTINCT or a partial order sits between them)".into());
             }
-            add_path(rel, Private { keys, key_names: names, k, ..base }, &built, pathkeys, rows, rows * 0.01 + 1.0);
+            add_path(rel, Private { keys, key_names: names, k, ..base }, &built, pathkeys, est.matches, crate::scan::cost::row_scan(&est, true));
         }
     }
 }
@@ -404,24 +403,38 @@ unsafe fn filter_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Re
                 continue;
             }
             (*(*root).glob).relationOids = pg_sys::lappend_oid((*(*root).glob).relationOids, (*i).indexoid);
-            // ponytail: a provisional cost above a sequential scan's until Task 15's estimates, so
-            // a filter-only scan never wins on a guess
-            let seq = (*rel).pages as f64 + (*rel).tuples * 0.02 + 1.0;
-            let rows = (*rel).rows.max(1.0);
+            let est = crate::scan::cost::estimate(root, rel, i, tree_restrictions(rel, &built.tree));
             let base = Private { index: (*i).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, scores: bind_scores(root, rel), scan_key: next_key(), tree: built.tree.clone() };
-            add_path(rel, base.clone(), &built, std::ptr::null_mut(), rows, seq * 2.0);
+            add_path(rel, base.clone(), &built, std::ptr::null_mut(), est.matches, crate::scan::cost::row_scan(&est, false));
             if let Some((keys, names, pathkeys)) = supported_pathkeys(root, rel, i, &desc) {
                 let k = limit_hint(root, &pathkeys);
-                add_path(rel, Private { keys, key_names: names, k, ..base }, &built, pathkeys, rows, seq * 2.0);
+                add_path(rel, Private { keys, key_names: names, k, ..base }, &built, pathkeys, est.matches, crate::scan::cost::row_scan(&est, true));
             }
             return;
         }
     }
 }
 
+/// The restrictions the tree holds (not wholly residual), for the estimate; the tree's top-level
+/// And lists them in `baserestrictinfo`'s order.
+pub(crate) unsafe fn tree_restrictions(rel: *mut pg_sys::RelOptInfo, tree: &Tree) -> *mut pg_sys::List {
+    // SAFETY: the planner's restrictions for this relation.
+    unsafe {
+        let PlanPred::And(top) = &tree.pred else { return (*rel).baserestrictinfo };
+        let all = PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo);
+        let mut kept = PgList::<pg_sys::RestrictInfo>::new();
+        for (r, p) in all.iter_ptr().zip(top) {
+            if !matches!(p, PlanPred::Residual { .. }) {
+                kept.push(r);
+            }
+        }
+        kept.into_pg()
+    }
+}
+
 /// Adds one of our paths: `private`, then the tree's expressions, then its leaves' `==>`
 /// expressions (for the qual rewrite) in `custom_private`.
-unsafe fn add_path(rel: *mut pg_sys::RelOptInfo, private: Private, built: &crate::scan::pred::Built, pathkeys: *mut pg_sys::List, rows: f64, total: f64) {
+unsafe fn add_path(rel: *mut pg_sys::RelOptInfo, private: Private, built: &crate::scan::pred::Built, pathkeys: *mut pg_sys::List, rows: f64, (startup, total): (f64, f64)) {
     // SAFETY: a CustomPath made as makeNode makes it.
     unsafe {
         let p = pg_sys::palloc0(std::mem::size_of::<pg_sys::CustomPath>()).cast::<pg_sys::CustomPath>();
@@ -430,7 +443,7 @@ unsafe fn add_path(rel: *mut pg_sys::RelOptInfo, private: Private, built: &crate
         (*p).path.parent = rel;
         (*p).path.pathtarget = (*rel).reltarget;
         (*p).path.rows = rows;
-        (*p).path.startup_cost = 0.0;
+        (*p).path.startup_cost = startup;
         (*p).path.total_cost = total;
         (*p).path.pathkeys = pathkeys;
         let mut l = PgList::<pg_sys::Node>::from_pg(private.to_list());

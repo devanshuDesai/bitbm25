@@ -201,6 +201,17 @@ mod bitbm25 {
         (segs + meta.pending.rows) as i64
     }
 
+    /// Pending segments built in this backend, and segment statistics read for estimates.
+    #[pg_extern]
+    fn test_pending_builds() -> i64 {
+        crate::view::PENDING_BUILDS.load(std::sync::atomic::Ordering::Relaxed) as i64
+    }
+
+    #[pg_extern]
+    fn test_part_opens() -> i64 {
+        crate::scan::cost::PART_OPENS.load(std::sync::atomic::Ordering::Relaxed) as i64
+    }
+
     /// How many segments the index has.
     #[pg_extern]
     fn test_segments(index: pg_sys::Oid) -> i64 {

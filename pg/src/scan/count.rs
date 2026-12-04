@@ -226,9 +226,11 @@ pub(crate) unsafe fn create_upper_paths(root: *mut pg_sys::PlannerInfo, stage: p
         (*p).path.parent = output;
         (*p).path.pathtarget = target;
         (*p).path.rows = if group.is_some() { (*input).rows.max(1.0).sqrt() } else { 1.0 };
-        // the scan's own cost: the Aggregate over the scan costs that and more
-        (*p).path.startup_cost = (*scan).total_cost;
-        (*p).path.total_cost = (*scan).total_cost;
+        let info = PgList::<pg_sys::IndexOptInfo>::from_pg((*input).indexlist).iter_ptr().find(|&i| (*i).indexoid == private.index).unwrap();
+        let est = crate::scan::cost::estimate(root, input, info, crate::scan::plan::tree_restrictions(input, &private.tree));
+        let cost = crate::scan::cost::count(&est, input);
+        (*p).path.startup_cost = cost;
+        (*p).path.total_cost = cost;
         (private.keys, private.scores) = (Vec::new(), Vec::new());
         let mut list = PgList::<pg_sys::Node>::from_pg(private.to_list());
         list.push(pg_sys::makeInteger((*rte).relid.to_u32() as i64 as _).cast());

@@ -107,7 +107,7 @@ mod tests {
         fill(3_000);
         Spi::run("CREATE TABLE other AS SELECT id FROM t WHERE id % 2 = 0").unwrap();
         let q = "t3 OR t4";
-        let got = run(&format!("SELECT p.ctid, bitbm25.score(p.ctid) AS score FROM t p JOIN other o USING (id) WHERE p.body ==> '{q}' ORDER BY 2 DESC"));
+        let got = run(&format!("SELECT p.ctid, bitbm25.score(p.ctid) AS score FROM t p JOIN other o USING (id) WHERE p.body ==> '{q}' ORDER BY 2 DESC, 1"));
         let even: std::collections::HashSet<u64> = run("SELECT ctid, 0::real AS score FROM t WHERE id % 2 = 0").into_iter().map(|h| h.0).collect();
         let want: Vec<(u64, f64)> = oracle(q).into_iter().filter(|w| even.contains(&w.0)).collect();
         bitbm25::oracle::check_ranking(&got, &want, want.len()).unwrap();

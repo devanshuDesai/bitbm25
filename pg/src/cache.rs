@@ -99,7 +99,9 @@ pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Se
         }
         match build(rel, e, &path) {
             Ok(()) => continue, // renamed into place: open it
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue, // the cache was wiped meanwhile
+            // the cache was wiped meanwhile (a sweep removing the directory between mkdir and its
+            // check reads as AlreadyExists)
+            Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists) => continue,
             Err(err) => crate::diag::raise_io(&format!("build bitbm25 cache file {}", path.display()), err),
         }
     }

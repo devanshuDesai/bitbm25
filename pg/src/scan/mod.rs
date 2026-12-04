@@ -1,5 +1,6 @@
 //! The custom scan: planning (`plan`) and execution (`exec`, from Task 18).
 
+pub(crate) mod cost;
 pub(crate) mod count;
 pub(crate) mod exec;
 pub(crate) mod matcher;
