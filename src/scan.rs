@@ -1109,7 +1109,14 @@ impl<'a> FieldScan<'a> {
 /// contributions (`score_node`), and with `prune` a block is skipped when its composed bound can't
 /// reach a positive threshold. `fields[f]` scores field f (None where the segment lacks it);
 /// `truths`, if given, gets each pushed row's leaf results.
-pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], top: &mut TopK, prune: bool, mut truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>) {
+/// Where `rank_tree` puts rows: a top-k by score, or by full sort tuples (strictly after `after`,
+/// and none strictly after `floor`: what a cursor has yielded, and a bounded cursor's threshold).
+pub(crate) enum Ranker<'r> {
+    Score(&'r mut TopK),
+    Tuples { top: &'r mut crate::TupleTop, after: Option<&'r crate::SortTuple>, floor: Option<&'r crate::SortTuple> },
+}
+
+pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], mut ranker: Ranker, prune: bool, mut truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>) {
     let shape = Shape::Any;
     let mut s = Scan::new(seg, &shape);
     *s.leaf_tri.get_mut() = vec![Tri::default(); plan.leaves.len()];
@@ -1131,9 +1138,16 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
                 continue;
             }
             s.locate_terms(b);
-            if prune && top.heap.len() == top.k && top.threshold() > 0.0 {
-                let bound = s.node_bound(b, &plan.root, plan, fields, &field_of);
-                if bound * (1.0 + 1e-5) < top.threshold() as f64 {
+            if prune {
+                let bound = || s.node_bound(b, &plan.root, plan, fields, &field_of);
+                let skip = match &ranker {
+                    Ranker::Score(top) => top.heap.len() == top.k && top.threshold() > 0.0 && bound() * (1.0 + 1e-5) < top.threshold() as f64,
+                    Ranker::Tuples { top, floor, .. } => {
+                        let limit = top.kth().or(*floor);
+                        limit.is_some_and(|l| s.block_after(b, &top.keys, l, plan.upper > 0.0, &bound))
+                    }
+                };
+                if skip {
                     continue;
                 }
             }
@@ -1144,8 +1158,30 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
                 let mut acc = 0f64;
                 s.score_node(b, r, &plan.root, plan, fields, &field_of, &mut acc);
                 let id = idx.id((b << SHIFT | r) as usize);
-                if top.takes(id, acc as f32) {
-                    top.push(id, acc as f32);
+                let kept = match &mut ranker {
+                    Ranker::Score(top) => {
+                        let take = top.takes(id, acc as f32);
+                        if take {
+                            top.push(id, acc as f32);
+                        }
+                        take
+                    }
+                    Ranker::Tuples { top, after, floor } => {
+                        let row = (b << SHIFT | r) as usize;
+                        let keys = top.keys.iter().map(|k| match k {
+                            crate::SortKey::Score => crate::SortValue::Score(acc as f32),
+                            crate::SortKey::Column { col, .. } => crate::SortValue::Value(idx.columns.get(*col as usize).map_or(Value::Null, |c| c.value(row))),
+                        });
+                        let t = crate::SortTuple { keys: keys.collect(), id };
+                        let later = |x: &crate::SortTuple| crate::cmp_tuples(&top.keys, &t, x).is_gt();
+                        let keep = after.is_none_or(later) && !floor.is_some_and(later);
+                        if keep {
+                            top.push(t, acc as f32);
+                        }
+                        keep
+                    }
+                };
+                if kept {
                     if let Some(t) = truths.as_deref_mut() {
                         let lt = s.leaf_tri.borrow();
                         t.insert(id, lt.iter().map(|x| if x.t >> r & 1 == 1 { crate::Truth::True } else if x.u >> r & 1 == 1 { crate::Truth::Unknown } else { crate::Truth::False }).collect());
@@ -1157,6 +1193,22 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
 }
 
 impl Scan<'_, '_> {
+    /// Whether every row of block `b` sorts strictly after `limit` under `keys`, as far as the
+    /// first key tells: the block's best possible first value (its score bound, or its column's
+    /// best non-NULL value or NULL where NULLs come first) against `limit`'s.
+    fn block_after(&self, b: u32, keys: &[crate::SortKey], limit: &crate::SortTuple, scored: bool, bound: &dyn Fn() -> f64) -> bool {
+        match (keys.first(), limit.keys.first()) {
+            (Some(crate::SortKey::Score), Some(crate::SortValue::Score(l))) => scored && *l > 0.0 && bound() * (1.0 + 1e-5) < *l as f64,
+            (Some(&crate::SortKey::Column { col, desc, nulls_first }), Some(crate::SortValue::Value(l))) => {
+                let Some(c) = self.seg.idx.columns.get(col as usize) else { return false };
+                let s = c.summary(b);
+                let best = if (s.nulls > 0 && nulls_first) || s.min == Value::Null { Value::Null } else if desc { s.max } else { s.min };
+                crate::cmp_values(&best, l, desc, nulls_first).is_gt()
+            }
+            _ => false,
+        }
+    }
+
     /// Term `j`'s score in row `r` of block `b` (whose terms `cur` holds), with its field's
     /// statistics, as `score` computes one term: in f32.
     fn term_score(&self, j: usize, b: u32, r: u32, fs: &FieldScan) -> Option<f32> {

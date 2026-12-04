@@ -199,6 +199,11 @@ pub struct Row {
     pub excluded: bool,
 }
 
+/// `v`'s bytes, for comparing values in tests (NaN equal to NaN).
+pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
+    v.encode(out)
+}
+
 /// SQL's three truth values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tv {

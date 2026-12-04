@@ -38,21 +38,12 @@ mod stubs {
         assert!(hit >= 10, "only {hit} queries matched: a weak test");
     }
 
-    struct Never;
-    impl SharedThreshold for Never {
-        fn get(&self) -> Option<SortTuple> {
-            None
-        }
-    }
-
     #[test]
     fn unbuilt_is_unsupported() {
         let parts = vec![Part::new(segment(&oracle::corpus(100, 1, 10)), None)];
         let unsupported = |r: io::Result<()>| assert_eq!(r.unwrap_err().kind(), io::ErrorKind::Unsupported);
         let s = || Search::new(parts.clone(), bitbm25::Query::Term("t0".into())).unwrap();
-        unsupported(s().order(vec![SortKey::Column { col: 0, desc: false, nulls_first: false }]).map(drop));
         unsupported(s().aggregate(&[Agg::Count(None)], &[], &mut AllVisible).map(drop));
-        unsupported(s().bounded(10, Arc::new(Never)).next().unwrap().map(drop));
         assert!(s().order(vec![SortKey::Score]).is_ok());
         let mut c = s().cursor();
         assert!(c.next().is_some());
@@ -859,5 +850,165 @@ mod scoring {
             n += 1;
         }
         assert_eq!(n, oracle::search(&rows, &s, &p, &[]).len());
+    }
+}
+
+mod order {
+    use super::*;
+    use bitbm25::{oracle::Row, ColumnKind as K, ColumnSpec, Query, SortValue};
+    use std::sync::Mutex;
+
+    fn schema() -> Schema {
+        let mut f = FieldSpec::new(Analyzer::whitespace());
+        f.positions = true;
+        Schema::new(SchemaId::default(), vec![f; 2], [K::Int, K::Float, K::Keyword, K::Date].into_iter().map(|k| ColumnSpec::new(k, false)).collect())
+    }
+
+    fn col(c: u16, desc: bool, nulls_first: bool) -> SortKey {
+        SortKey::Column { col: c, desc, nulls_first }
+    }
+
+    /// The whole stream of `s`'s cursor.
+    fn stream(s: Search) -> Vec<(u64, f32)> {
+        s.cursor().map(|h| h.unwrap()).collect()
+    }
+
+    /// `got` is `want`'s order: ids exact, except rows whose every key before a score key is equal
+    /// and whose oracle scores tie within check_ranking's tolerance may swap.
+    fn same_order(rows: &[Row], keys: &[SortKey], got: &[(u64, f32)], want: &[(u64, f64)]) {
+        assert_eq!(got.len(), want.len());
+        let score_at = keys.iter().position(|k| *k == SortKey::Score);
+        let row = |id: u64| rows.iter().find(|r| r.id == id).unwrap();
+        let prefix = |id: u64| -> Vec<Vec<u8>> {
+            keys[..score_at.unwrap_or(keys.len())].iter().filter_map(|k| if let SortKey::Column { col, .. } = k { let mut b = Vec::new(); bitbm25::oracle::encode_value(&row(id).values[*col as usize], &mut b); Some(b) } else { None }).collect()
+        };
+        let tol = |s: f64| 1e-5 * s.abs().max(1.0);
+        let by_id: std::collections::HashMap<u64, f64> = want.iter().copied().collect();
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            if g.0 == w.0 {
+                continue;
+            }
+            let (a, b) = (by_id[&g.0], w.1);
+            assert!(score_at.is_some() && prefix(g.0) == prefix(w.0) && (a - b).abs() <= tol(b), "position {i}: got {g:?}, want {w:?} ({keys:?})");
+        }
+    }
+
+    #[test]
+    fn random_orders() {
+        let s = schema();
+        let rows = oracle::random_rows(71, &s, 3_000);
+        let parts: Vec<Part> = rows.chunks(1_100).map(|c| build_rows(&s, c)).collect();
+        let vocab: Vec<String> = (0..30).map(|i| format!("t{i}")).collect();
+        let key_sets: Vec<Vec<SortKey>> = vec![
+            vec![col(0, false, false)],
+            vec![col(1, true, true), SortKey::Score],
+            vec![SortKey::Score, col(2, false, true)],
+            vec![col(3, true, false), col(0, false, true), SortKey::Score],
+            vec![col(2, false, false), col(1, false, false)],
+        ];
+        for seed in 0..300 {
+            let p = oracle::random_pred(seed, &s, &vocab);
+            let keys = &key_sets[seed as usize % key_sets.len()];
+            let search = Search::new(parts.clone(), p.clone()).unwrap().order(keys.clone()).unwrap();
+            let want = oracle::search(&rows, &s, &p, keys);
+            same_order(&rows, keys, &stream(search.clone()), &want);
+            let k = 10.min(want.len());
+            let top = search.top_k(10).unwrap();
+            assert_eq!(top, oracle::top_k_exhaustive(&search, 10).unwrap(), "{p:?} {keys:?}");
+            same_order(&rows, keys, &top, &want[..k]);
+        }
+    }
+
+    #[test]
+    fn exact_score_tie_column() {
+        // equal texts: bit-identical scores; the column decides
+        let s = schema();
+        let rows: Vec<Row> = (0..300u64).map(|i| Row { id: i, texts: vec![Some(vec!["a b".into()]), None], values: vec![Value::Int((i * 7919 % 300) as i64), Value::Null, Value::Null, Value::Null], excluded: false }).collect();
+        let parts = vec![build_rows(&s, &rows)];
+        let keys = vec![SortKey::Score, col(0, true, false)];
+        let p = Pred::Leaf { field: 0, query: Query::Term("a".into()), weight: Weighting::Bm25 };
+        let got: Vec<u64> = stream(Search::new(parts, p.clone()).unwrap().order(keys.clone()).unwrap()).into_iter().map(|h| h.0).collect();
+        let want: Vec<u64> = oracle::search(&rows, &s, &p, &keys).into_iter().map(|h| h.0).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn search_after_ties() {
+        let s = schema();
+        let rows: Vec<Row> = (0..1_000u64).map(|i| Row { id: i * 3 + 1, texts: vec![Some(vec!["a".into()]), None], values: vec![Value::Int(5), Value::Null, Value::Null, Value::Null], excluded: false }).collect();
+        let parts: Vec<Part> = rows.chunks(300).map(|c| build_rows(&s, c)).collect();
+        for keys in [vec![], vec![col(0, false, false)], vec![col(0, true, true), SortKey::Score]] {
+            let got: Vec<u64> = stream(Search::new(parts.clone(), Pred::True).unwrap().order(keys.clone()).unwrap()).into_iter().map(|h| h.0).collect();
+            assert_eq!(got, rows.iter().map(|r| r.id).collect::<Vec<_>>(), "{keys:?}");
+        }
+    }
+
+    /// A threshold the test raises.
+    struct Shared(Mutex<Option<SortTuple>>);
+    impl SharedThreshold for Shared {
+        fn get(&self) -> Option<SortTuple> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    #[test]
+    fn bounded_threshold() {
+        let s = schema();
+        let rows = oracle::random_rows(72, &s, 3_000);
+        let parts: Vec<Part> = rows.chunks(1_000).map(|c| build_rows(&s, c)).collect();
+        for keys in [vec![], vec![col(0, false, true), SortKey::Score]] {
+            let p = Pred::Or(vec![Pred::Leaf { field: 0, query: Query::Term("t1".into()), weight: Weighting::Bm25 }, Pred::Leaf { field: 1, query: Query::Term("t2".into()), weight: Weighting::Bm25 }]);
+            let search = Search::new(parts.clone(), p).unwrap().order(keys.clone()).unwrap();
+            let all = stream(search.clone());
+            let shared = Arc::new(Shared(Mutex::new(None)));
+            let mut cur = search.bounded(10, shared.clone());
+            let mut got = Vec::new();
+            let mut tenth = None;
+            while let Some(h) = cur.next() {
+                got.push(h.unwrap());
+                if got.len() == 10 {
+                    tenth = cur.tuple().cloned();
+                    *shared.0.lock().unwrap() = tenth.clone();
+                }
+            }
+            let tenth = tenth.expect("ten rows");
+            // everything up to the 10th, and every row that ties with it, and nothing past it
+            let until = all.iter().position(|h| h.0 == tenth.id).unwrap();
+            assert_eq!(got, all[..=until], "{keys:?}");
+            assert!(matches!(tenth.keys.last(), Some(SortValue::Score(_))) || !keys.is_empty());
+        }
+    }
+
+    #[test]
+    fn nulls_and_nan() {
+        let s = schema();
+        let v = |i: u64| match i % 5 {
+            0 => Value::Null,
+            1 => Value::Float(f64::NAN),
+            2 => Value::Float(-0.0),
+            3 => Value::Float(1.0),
+            _ => Value::Float(f64::NEG_INFINITY),
+        };
+        let rows: Vec<Row> = (0..200u64).map(|i| Row { id: i, texts: vec![Some(vec!["w".into()]), None], values: vec![if i < 64 { if i % 2 == 0 { Value::Null } else { Value::Int(1) } } else { Value::Int(10) }, v(i), Value::Keyword(if i % 3 == 0 { b"\xff".to_vec() } else { b"a".to_vec() }.into()), Value::Null], excluded: false }).collect();
+        let mut o = BuildOptions::default();
+        o.schema = Some(s.clone());
+        o.tuning = "order=added".into();
+        let mut b = Builder::new(o).unwrap();
+        for r in &rows {
+            b.add_row(r.id, &[Some(bitbm25::TextValue::One("w"))], &r.values).unwrap();
+        }
+        let parts = vec![Part::new(b.finish().unwrap(), None)];
+        for keys in [vec![col(1, false, false)], vec![col(1, true, true)], vec![col(2, false, true), col(1, false, false)], vec![col(0, false, false)], vec![col(0, true, true)]] {
+            let search = Search::new(parts.clone(), Pred::True).unwrap().order(keys.clone()).unwrap();
+            let want: Vec<u64> = oracle::search(&rows, &s, &Pred::True, &keys).into_iter().map(|h| h.0).collect();
+            assert_eq!(stream(search.clone()).into_iter().map(|h| h.0).collect::<Vec<_>>(), want, "{keys:?}");
+            // a block {NULL, 1} beside a block of 10s keeps its 1 under ascending NULLS LAST
+            assert_eq!(search.top_k(5).unwrap().into_iter().map(|h| h.0).collect::<Vec<_>>(), want[..5]);
+        }
+        // refusals
+        let base = || Search::new(parts.clone(), Pred::True).unwrap();
+        assert!(base().order(vec![col(0, false, false), col(0, true, false)]).is_err());
+        assert!(base().order(vec![col(9, false, false)]).is_err());
+        assert!(base().order(vec![SortKey::Score, col(0, false, false), col(1, false, false), col(2, false, false)]).is_err());
     }
 }
