@@ -1,6 +1,6 @@
 # Piece 3: Query shape (boosts, AT LEAST, several indexes, arrays, joins)
 
-Date: 2026-12-04. Revision 3 (after Grok round 1 and a Claude stand-in round 2; changes at the end). Builds on `2026-12-03-parity-foundation-design.md` (revision 4; "the
+Date: 2026-12-04. Revision 4 (after Grok rounds 1 and 3 and a Claude stand-in round 2; changes at the end). Builds on `2026-12-03-parity-foundation-design.md` (revision 4; "the
 foundation" below) and the wave-2 specs `2026-12-03-query-language-design.md` (revision 8, "QL"),
 `2026-12-03-analysis-design.md` and `2026-12-03-covering-design.md`, whose names it uses. Where the
 built branches differ from their specs, the code wins for names: `found-engine-0a` (0a, head
@@ -246,7 +246,11 @@ text-only index skips rows whose text fields are all NULL), a `Not` over an arra
 not a non-empty constant counts as admitting every row in 0b's `narrows()`, because an empty array
 would make it TRUE on rows the index doesn't hold. Such a tree plans 0b's matcher scan (heap scan,
 exact for every array), so no chosen plan (ordered, bounded, count, aggregate, multi-source) can
-miss them. A constant array is known at planning: empty folds to `FALSE`, non-empty plans normally.
+miss them. On an index that holds every row (any keyword, typed or jsonb column), the rows exist in
+the index, so no plan change is needed: at execution an empty array makes the leaf constant FALSE,
+and `candidate()` replaces it with `False` (so `Not` of it is `True`) for that execution, as 0b
+replaces a NULL-query leaf; the engine then returns the NULL-field rows too. A constant array is
+known at planning: empty folds to `FALSE`, non-empty plans normally.
 A `^=c` inside an element is `tinql-constant-not-whole-query` (the leaf has one weighting).
 
 `ALL (..)` is not a TIN form. It stays a residual atom evaluated by Postgres: its `==>` calls run
@@ -280,8 +284,10 @@ a parameter is refused too, as its page says). A non-`ArrayExpr` argument is sho
 
 0b's `PlanPred` gains `DisMax(Vec<PlanPred>)`, and `LeafEntry` a per-occurrence `weight: f32`
 (default 1) that `to_engine` applies to the leaf: `Weighting::Constant(c·w)` for a constant leaf,
-else the leaf's weights scaled by `w` through a `Pred::Leaf` built with `Query::Boost(query, w)`
-marked as a rewrite boost (`Query::pinned_terms` ignores it, so piece 4's elision is unchanged). With `t = 0` the node is `Pred::DisMax(children)`. With
+else the leaf's weights scaled by `w` through a `Pred::Leaf` built with `Query::Boost(query, w)`.
+Pinning is decided on the query as parsed, before `to_engine` wraps it (piece 4 calls
+`Query::pinned_terms` on the leaf's parsed query, not on the engine's `Pred`), so the rewrite's
+boosts never pin a term. With `t = 0` the node is `Pred::DisMax(children)`. With
 `0 < t ≤ 1` it is `Or([DisMax(children with every leaf weighted 1 − t), children with every leaf
 weighted t])` (the copies are separate registry entries with weights `1 − t` and `t`), which
 matches the same rows and scores `(1 − t)·max + t·Σ` (Elasticsearch's and
@@ -407,7 +413,10 @@ default searches keep 0a's hit lists unchanged: every 0a path computes each cont
 and adds it to an `f64` accumulator per row (`scan.rs`'s fast-path `score`, `rank_tree`'s `acc`);
 with leaf scores on, it keeps one accumulator per leaf. The host walks the logical tree as 0a's
 oracle scores (`Eval::score`): a TRUE leaf adds its `f64` score; `And`, `Or`, `Not` recurse; a
-`DisMax` adds only its best child holding a TRUE leaf; then it rounds once. This differs from one
+`DisMax` with tie-breaker `t` adds `(1 − t)·max + t·Σ` over its children holding a TRUE leaf (each
+child's walk value; `t = 0` is the best child, 0a's `Eval::score`), the formula the single-source
+rewrite above computes; then it rounds once. A single-source dis-max scored by the engine's rewrite
+and by this walk agree within 0a's contract (the rewrite folds the weights per term). This differs from one
 multi-field index's per-term accumulation only in how `f64` additions associate, which changes the
 `f32` result only when the sum lies within `2^-52` relative of an `f32` rounding boundary; tests
 compare it with the multi-field index within 0a's contract (`check_ranking_mass`) and report rows
@@ -424,8 +433,10 @@ NRA and TA are used when the logical tree has no `DisMax` whose children lie in 
 and every leaf weight is non-negative (so a row's total is monotone in each source's score and at
 most their sum); otherwise the scan collects every candidate and Postgres sorts above it. Before any
 row is output, every streaming source yields its first row (or is exhausted), so each has a *last*
-score (the sum of its `leaf_scores`, as `f64`). Bounds add the sources' `f64`s in the same order as
-the final sum and are rounded to `f32` the same way, so a bound is never below the score it bounds. Only upper bounds are used (a seen score is exact, and
+score (the sum of its `leaf_scores`, as `f64`). A bound adds the sources' `f64`s, then multiplies by
+`1 + (n + 1)·2^-52` (`n` the plan's leaf count; the walk associates the same non-negative terms
+differently, which moves an `f64` sum by less than that) and is rounded toward `+∞` to `f32`, so a
+bound is never below the rounded score of any row it bounds; a loose bound only delays output. Only upper bounds are used (a seen score is exact, and
 no lower bound is needed, so negative weights cannot make one wrong):
 
 - *Intersect* uses NRA ("no random access"). A row seen in some driving sources is complete once
@@ -518,12 +529,17 @@ than filtering its results afterwards", [ps-shapes]).
     foundation's rule). `match_bound` (`STABLE`) evaluates with the field's analyzers through
     `Matcher::matches_value`, exactly as 0b's per-row leaf evaluation does. So a join node, a
     seqscan filter or `ALL (..)` evaluates it with the index's analysis, and Postgres can always plan
-    the join (seq scan plus join filter); such a row has no score.
+    the join (with the relation's other paths, 0b's when local leaves exist, else Postgres's own, and
+    the `match_bound` join filter); such a row has no score.
   - **Parameterized paths for speed and scores.** The tree also takes those join clauses (in their
     `match_bound` form) as leaves, and the hook adds **parameterized** paths
-    (`get_baserel_parampathinfo`, the referenced relations as `required_outer`, the clauses as
-    `ppi_clauses`); `create_customscan_plan` replaces the outer Vars with nestloop parameters, and
-    each outer row rescans. Postgres uses them where its join search allows (a nested loop with the
+    (`get_baserel_parampathinfo(root, rel, required_outer)` with `required_outer` the referenced
+    relations united with `rel->lateral_relids`, which it requires; it fills `ppi_clauses` from
+    `joininfo` itself). 0b's refusal of a relation with `lateral_relids` (`plan.rs`) goes. Every leaf
+    query expression of a parameterized path is placed in the plan's `custom_exprs` by
+    `plan_custom_path` (0b already moves the path's expressions there), never left in
+    `custom_private`, because `create_customscan_plan` replaces outer Vars with nestloop parameters
+    only in `custom_exprs` and the quals; each outer row rescans. Postgres uses them where its join search allows (a nested loop with the
     referenced relations outside, as for any parameterized index path); where it doesn't (an outer
     join with the searched relation on the preserved side, a join order it rejects), the unparameterized
     plan above runs. A `bitbm25.score` on the relation then needs the parameterized scan: if the plan
@@ -592,7 +608,7 @@ New ids, each with its page in `pg/docs/errors/<id>.md` and a row in 0b's `ENGIN
 |---|---|---|---|
 | `tinql-boost-out-of-range` | 42601 | `^N` with `|N| > 10000` or not finite | TIN's range is 0 to 10000 (negative down to -10000 here); write a smaller factor. DETAIL: the factor as written |
 | `tinql-constant-not-whole-query` | 42601 | `^=c` anywhere but around the whole query | wrap the whole query: `'(..)^=c'`; for a constant part, split it into its own `==>` |
-| `tinql-at-least-too-wide` | 54000 | span-context `AT LEAST` past 64 combinations or the disjoint-form limit | DETAIL: the combination count; move the `AT LEAST` outside the span, or shorten the list |
+| `tinql-at-least-too-wide` | 42601 | span-context `AT LEAST` past 64 combinations or the disjoint-form limit | DETAIL: the combination count; move the `AT LEAST` outside the span, or shorten the list |
 | `dismax-tie-breaker-out-of-range` | 22023 | `tie_breaker` not a constant in `[0, 1]` | give a constant between 0 and 1 |
 
 (`tinql-syntax` is QL's name, as its ruling 1 uses it; 0b maps the engine's `tinql-syntax-error` to
@@ -605,7 +621,7 @@ say since which version they are no longer raised.
 
 Risks: the additive rule (none: one walk at plan time); `AtLeast` row counting on wide lists; NRA
 bookkeeping; probe analysis per candidate; bitmap source discovery at planning (one
-`create_index_paths` call per residual atom in a multi-source tree); a rescan per outer row.
+`create_index_path` per index column a bitmap-source atom names); a rescan per outer row.
 
 Per-piece gate: as piece 5's spec (`2026-12-04-execution-scale-design.md`, section 1) defines it
 for every piece from wave 3 on, a dependency of this spec: the foundation's workloads by instructions
@@ -651,8 +667,9 @@ measured and reported (it now plans the beside-it multi-source paths).
   plan on an equivalent multi-field index (rows equal, scores within one `f32` ulp); NRA top-k equal
   to the exhaustive merge bit for bit, including ties at the cut and negative boosts; arrays with
   NULL elements and empty arrays under `NOT`, `IS FALSE` and `IS UNKNOWN`, on every path (row scan,
-  union, intersect probes, EvalPlanQual), including an empty parameter array that switches to the
-  matcher mode; a join clause and a `LATERAL` subquery equal to the per-row constant
+  union, intersect probes, EvalPlanQual), including an empty parameter array (matcher plan on a
+  text-only index; `False` leaf at execution on an index holding every row, NULL-field rows
+  returned); a join clause and a `LATERAL` subquery equal to the per-row constant
   queries, for two- and three-relation joins, `LEFT JOIN .. ON p.body ==> a.topics` (unparameterized,
   exact rows, `score-unbound` for its score) and `FULL JOIN`, never "could not devise a query plan";
   `body ==> q_col` from the same row; bitmap sources with lossy pages (tiny `work_mem`); partial-index
@@ -739,10 +756,10 @@ each term once, but not for one that repeats a term (`apple apple` scores twice 
 foundation says a piece that must change what it freezes "comes back here first", so this spec asks
 for revision 5 of the foundation to add, under "Weights and constant scores": *a leaf's weight for a
 term is the sum over its positive scoring occurrences of the product of the boosts above each (TIN's
-rule, Lead's `compile_scoring_terms`); a query that names each term once scores as today.* Until the
-user decides, the builder implements the additive rule behind nothing (it is the rule TIN parity
-needs); if the user declines, the fallback is 0a's first-occurrence rule, with these differences
-from TIN listed in the README: `"craft beer"^3 OR (craft NEAR/5 beer)` weighs 3, not 4;
+rule, Lead's `compile_scoring_terms`); a query that names each term once scores as today.* The
+builder implements the additive rule only once revision 5 carries it; until then, and if the user
+declines, `positive_weighted` keeps 0a's first-occurrence rule (the frozen one), everything else in
+this spec is unchanged, and these differences from TIN go to the README: `"craft beer"^3 OR (craft NEAR/5 beer)` weighs 3, not 4;
 `"to be or not to be"^2` weighs `to` 2, not 4; `ANY (ARRAY['apple', 'apple pie'])` weighs `apple` 1.
 
 ## Calls made without the user
@@ -750,8 +767,8 @@ from TIN listed in the README: `"craft beer"^3 OR (craft NEAR/5 beer)` weighs 3,
 1. **TIN's additive weights replace first-occurrence weights** for every leaf, including the
    Python host's `Query::parse`: a term written twice weighs twice. This follows TIN and Lead (and
    Lucene's summing of clauses) and leaves every query that names each term once unchanged. It
-   changes today's scores for queries that repeat a term, so it needs the foundation amendment above
-   (the user's decision).
+   changes today's scores for queries that repeat a term, so it waits for the foundation amendment
+   above (the user's decision); until then 0a's first-occurrence rule stays.
 2. **Negative boosts are TINQL `^-N`** (down to -10000), a superset of TIN; factors above 10000
    stay an error, as in TIN.
 3. **Constant score is TINQL `^=c` around the whole query**, Lucene's syntax, a superset of TIN;
@@ -808,3 +825,15 @@ without cross-source dis-max or negative weights, bounds in the final sum's orde
 bitbm25 indexes as filter sources (the foundation's covering-without-rebuild), lossy pages, `^=` in
 `ANY` elements, rewrite boosts not pinned, dis-max warnings, `implied` and row-scan wording, 0b's
 cost function names, id→score maps for column keys, multi-source path methods.
+
+## Revision 4: what changed and why
+
+Grok round 3 (NOT ALIGNED, 5 blocking): the host's dis-max walk applies the tie-breaker
+(`(1 − t)·max + t·Σ`), so a cross-source dis-max scores as the single-source rewrite does; the
+additive rule waits for foundation revision 5 and 0a's first-occurrence rule stays until then; an
+empty parameter array on an index holding every row becomes a `False` leaf at execution (the
+text-only case keeps the matcher plan); parameterized paths unite `rel->lateral_relids` into
+`required_outer`, drop 0b's lateral refusal and keep leaf queries in `custom_exprs`; NRA/TA bounds get
+a relative margin and round toward `+∞`. Minors: pinning decided on the parsed query, the
+unparameterized fallback described, `create_index_path`, `tinql-at-least-too-wide` as 42601, the
+test list's empty-array wording.
