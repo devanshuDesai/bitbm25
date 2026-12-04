@@ -1,6 +1,6 @@
 # Piece 3: Query shape (boosts, AT LEAST, several indexes, arrays, joins)
 
-Date: 2026-12-04. Revision 1. Builds on `2026-12-03-parity-foundation-design.md` (revision 4; "the
+Date: 2026-12-04. Revision 2 (after Grok round 1; changes at the end). Builds on `2026-12-03-parity-foundation-design.md` (revision 4; "the
 foundation" below) and the wave-2 specs `2026-12-03-query-language-design.md` (revision 8, "QL"),
 `2026-12-03-analysis-design.md` and `2026-12-03-covering-design.md`, whose names it uses. Where the
 built branches differ from their specs, the code wins for names: `found-engine-0a` (0a, head
@@ -36,7 +36,8 @@ TIN SQL shape works here with TIN's rows, and every ParadeDB relevance control h
 
 1. TINQL is complete: `^N` and `AT LEAST n OF` / `AT LEAST n% OF` parse and match as in TIN and
    Lead; with QL, every TIN query text is accepted with TIN's rows or refused where TIN refuses it.
-2. Every shape on [ps-shapes] and [ps-operator] runs: several `==>` on separate indexes of one
+2. Every shape on [ps-shapes] and [ps-operator] runs (the relative-score shape's `max_score` is
+   piece 4's): several `==>` on separate indexes of one
    table under `AND`/`OR`; `==>` beside other Postgres indexes under `AND` and `OR`; query text
    from another relation (joins and `LATERAL`); `==> ANY (..)`; a score per side of a join.
 3. ParadeDB's relevance controls have a form: boosts including negative, constant scores,
@@ -72,7 +73,8 @@ Parsing is in `src/tin.rs` (QL's parser; this piece adds two productions), lower
 Grammar (QL's `primary := base [ "^" number ]`, now accepted). Lexical rules from [lead-book]
 boost.md and QL: `^` touches the expression before it (`beer ^2` is `tinql-syntax`) and its number
 (`beer^ 2` is `tinql-syntax`); `number` is digits with an optional `.digits` and an optional
-`e[+-]digits`, or (this piece's only extension of TIN's number) a leading `-` (`^-2`). Placement
+`e[+-]digits`, or (this piece's only extension of TIN's number) the same with a leading `-` (`^-2`,
+`^-0.5`); `^+2` and `^-.5` are `tinql-syntax`, as `^.5` is in Lead's grammar. Placement
 follows [lead-book] boost.md: terms, phrases, fuzzy terms (`beer~2^3`, fuzzy first), sloppy phrases
 (`"big bad"~2^1.5`), lists, parentheses, operands inside phrases and spans (`"craft [beer^2 ale]"`,
 `ipa^3 NEAR/5 hoppy`), and split words (`wi-fi^2` boosts the phrase it becomes). Precedence: level
@@ -142,15 +144,17 @@ Semantics from [lead-book] alternatives.md and Lead's `resolve_threshold`:
   `len` the number of list items as written (repeats count, `AT LEAST 2 OF [beer beer wine]`
   matches a row with only `beer`), computed in `u64`. A count above the list's length matches
   nothing (also when the `u64` count exceeds `u32`; Lead truncates it with `as u32`, a difference no
-  `t/030` line exercises). `AT LEAST 0 OF [..]` matches every row whose field is not NULL, empty
-  text included (Lead's boolean evaluation counts zero matched children as enough).
+  `t/030` line exercises). `AT LEAST 0 OF [..]` matches every row whose field holds at least one
+  term: Lead's `evaluate` returns a miss for a document with no tokens before any node runs
+  (`eval.rs`), so empty text never matches, as for `*` (QL's `AnyTerm`).
 - Items dropped by QL's rules (a stopword-only word drops out; an item emptied by a separator
   comma is dropped) leave the list before `len` is counted, as Lead lowers the list it parsed.
 - **Boolean context** lowers to `Query::AtLeast { min: u32, kids: Vec<Query> }` (new variant,
   `#[non_exhaustive]` kept): TRUE where at least `min` kids match. Every positive term of every
   kid scores where present (the foundation's leaf rule; Lead's `collect_score_terms` walks every
   child of `AtLeast`), weighted by the additive rule. `min = 1` lowers to `Or`, `min = len` to
-  `And`, `min = 0` stays `AtLeast` (no `Query::All`, which 0a allows only as a whole leaf).
+  `And`, `min = 0` stays `AtLeast` (TRUE where the row's length is above 0, read through 0a's
+  `positional` and `field_len` as QL's `AnyTerm` is; no `Query::All`, which also admits empty text).
 - **Span context** (an `AT LEAST` operand of a proximity, relation, positional filter or phrase
   slot) lowers as Lead's `at_least_query`: `min = 0` or `min > len` is `Span::Empty`; `min = 1` is
   `Or`; `min = len` is `Unordered`; otherwise `Or` over the `Unordered` of every `min`-combination
@@ -163,14 +167,17 @@ Semantics from [lead-book] alternatives.md and Lead's `resolve_threshold`:
 The foundation asks for `AT LEAST` "its own pruned iterator". Inside 0a's general path
 (`rank_tree`, `Node::eval`), an `AtLeast` node is evaluated by three functions in `src/msm.rs`:
 
-- `msm::block_may_match(present: &[bool], min: u32) -> bool`: a block is read only when at least
-  `min` kids have a plan term occurring in it (0a's per-term block presence, already read for
-  candidate blocks); any other block cannot hold a matching row, so skipping it is exact.
+- `msm::block_may_match(present: &[bool], free: u32, min: u32) -> bool`: a block is read only when
+  the kids with a plan term occurring in it (0a's per-term block presence, already read for
+  candidate blocks), plus `free`, the kids that need no term (`Node::needs_term` false: `*`,
+  `AT LEAST 0`, a kid whose own `AtLeast` needs none), number at least `min`. A row matches only if
+  `min` kids match, and a kid that needs a term matches only in a block holding one of its terms, so
+  any other block holds no matching row and skipping it is exact.
 - `msm::rows(masks: &[u64], min: u32) -> u64`: the rows of a 64-row word where at least `min` kid
   masks are set, by a bit-sliced counter (`⌈log2(len+1)⌉` adders over the masks, then one compare),
   so the cost per word is `O(len · log len)` word operations, independent of how many rows match.
 - `msm::needs_term(kids_need: &[bool], min: u32) -> bool`: `min > ` the number of kids that need no
-  term (0a's `Node::needs_term` rule, QL's arm pattern).
+  term (0a's `Node::needs_term` rule, QL's arm pattern); for `min = 0` it is false.
 
 Bounds stay the foundation's composed bounds (`Σ max(0, w)·bound(term)` over the leaf's positive
 terms per block); `AtLeast` adds no bound rule, so pruning stays exact. `Query::leaf_path` answers
@@ -215,16 +222,24 @@ group: Lead binds every search on one index to one scoring group, so `ANY (ARRAY
 pie'])` weighs `apple` 2 by the additive rule wherever the leaf is TRUE. Three-valued as SQL's
 `= ANY`:
 
-- a NULL array makes the leaf UNKNOWN on every row (0b's `unknown` leaves); a NULL field makes it
-  UNKNOWN on that row (the foundation's leaf rule), when the array is not empty;
-- a NULL element is dropped from the engine's query, and then every FALSE becomes UNKNOWN (no
-  element was TRUE and one was NULL). The host applies this in `Inner::store` (0b) and in
-  `candidate()`: such a leaf is never FALSE, so `Not(leaf)` is `False` in the candidate tree;
-- an empty array is FALSE on every row, NULL fields included (SQL never calls the operator). A
-  constant empty array is folded at planning (the atom is `FALSE`). One that arrives through a
-  parameter makes the leaf FALSE everywhere; where a `NOT` above it would then admit rows the index
-  does not hold (a text-only index skips rows whose text fields are all NULL), the scan raises
-  `query-empty-array-negated`, whose HINT adds `cardinality($n) > 0 AND` to the statement.
+- a NULL array makes the leaf UNKNOWN on every row (0b's `unknown` leaves);
+- an empty array makes it FALSE on every row, NULL fields included (SQL never calls the operator);
+- otherwise its value on a row is TRUE where the engine's query (the `Or` of the non-NULL elements)
+  is TRUE; where not TRUE, UNKNOWN if the row's field is NULL or the array holds a NULL element, else
+  FALSE. This is `ArrayLeaf::value(not_true_on_row, field_is_null) -> Truth`, the one rule every path
+  applies to a not-TRUE answer: `Inner::store` to the engine's FALSE, `Inner::evaluate_leaf` (EvalPlanQual,
+  residual atoms, probes) to the `Matcher`'s false, and the multi-source union rule below to a row a
+  source did not return. It is per row (the field's NULL test is the row's), never 0b's row-independent
+  `unknown` set.
+- In `candidate()`, an empty array's leaf is `False` and `Not` of it `True`; a leaf whose array holds
+  a NULL element stays a narrowing `Leaf` (its TRUE rows are the engine's), and `Not` of it is
+  `False` (never TRUE).
+
+Where a `NOT` over an empty array (from a parameter, known only at execution) would admit rows the
+index does not hold (a text-only index skips rows whose text fields are all NULL), `start()` runs the
+scan in 0b's matcher mode for that execution (a heap scan with batch searches, already a mode of the
+same custom scan node), so the rows are exactly the constant query's; EXPLAIN ANALYZE says so. A
+constant empty array is folded at planning, where the same rule picks the matcher plan.
 
 `ALL (..)` is not a TIN form and stays a residual atom (its `==>` calls are `in_tree = false`
 leaves, evaluated by `Matcher`). The array is evaluated once per execution like any query text (a
@@ -254,7 +269,9 @@ take a maximum of. `tie_breaker` must be a constant in `[0, 1]`
 (`dismax-tie-breaker-out-of-range`). With `t = 0` the node is `Pred::DisMax(children)`. With
 `0 < t ≤ 1` it is `Or([DisMax(children with every leaf weighted 1 − t), children with every leaf
 weighted t])`, which matches the same rows and scores `(1 − t)·max + t·Σ` (Elasticsearch's and
-ParadeDB's tie-breaker); a leaf's weight is applied as `Boost(query, w)` or `Constant(c·w)`, and a
+ParadeDB's tie-breaker when some child scores at least 0; Tantivy's combiner starts its maximum at
+0, so when every matching child scores below 0 it gives `max(0, ..)`-based values where this gives
+the true maximum, a documented difference); a leaf's weight is applied as `Boost(query, w)` or `Constant(c·w)`, and a
 leaf's value for `bitbm25.leaf` comes from its first copy (`engine_leaf_indexes` maps the
 ordinal to the first). With `t = 1` it is the plain `Or`.
 
@@ -273,8 +290,10 @@ ordinal to the first). With `t = 1` it is the plain `Or`.
 
 ### Index choice
 
-0b's rule stands when one eligible index covers every leaf: that index wins, and the plan is
-today's. Otherwise (0b raised `leaves-on-several-indexes`) the planner chooses a **cover**: each
+0b's rule stands when one eligible index covers every leaf: that index wins, and that index's
+plan (0b's row, ordered, count, aggregate or matcher plan) is offered as today. When the tree also
+has residual atoms that other Postgres indexes can answer, the multi-source plans below are offered
+**beside** it, and the cheaper wins; a tree with no such atom plans exactly as today. Otherwise (0b raised `leaves-on-several-indexes`) the planner chooses a **cover**: each
 leaf is assigned to one eligible bitbm25 index (0b's per-leaf eligibility: `match_index_to_operand`,
 `retired` skipped, `predOK` for partial indexes, `index-settings-conflict` for disagreeing
 analyzers of the same expression), choosing the fewest indexes (greedy: the index covering the most
@@ -283,13 +302,21 @@ candidates). Each pushed filter goes to an index of the cover that covers its co
 the index that holds leaves of the same top-level conjunct; a filter no cover index covers stays a
 residual. `leaves-on-several-indexes` is retired.
 
-**Bitmap sources.** A residual atom (0b's `Residual`) that is a top-level conjunct, or an atom of
-an `OR` in a union plan (below), becomes a *bitmap source* when Postgres can answer it with a
-bitmap index path: the planner calls Postgres's own `create_index_paths` on a copy of the base
-relation whose `baserestrictinfo` is that atom alone (and whose `joininfo` and `pathlist` are
-empty), and takes the cheapest `BitmapHeapPath` it adds. That path's plan becomes a child of the
-custom scan (`custom_paths`; at execution only its `bitmapqual` subtree is initialized and run with
-`MultiExecProcNode`, giving a `TIDBitmap`). This is TIN's "index probe" ([ps-settings]
+**Bitmap sources.** A residual atom (0b's `Residual`) that is a top-level conjunct, or a positive
+atom under an `OR` (union form, below), becomes a *bitmap source* when it has one of these shapes
+over a plain index column of a non-bitbm25 index of the relation whose access method has
+`amgetbitmap`: `col op c` or `c op col` with `op` a member of that column's operator family
+(`get_op_opfamily_strategy`), `c` a Const, a Param or a stable expression without Vars of the
+relation (Postgres's own rules for an index qual); `col = ANY (array)` where the access method has
+`amsearcharray`; `col IS [NOT] NULL` where it has `amsearchnulls`; or an `OR` of such atoms. For each
+such atom the planner builds an `IndexClause` itself and asks Postgres's exported constructors for
+the paths: `create_index_path` (bitmap scan of that index, no ordering), `create_bitmap_or_path`
+for an `OR`, then `create_bitmap_heap_path`, and keeps the cheapest per atom; it never edits the
+relation's `IndexOptInfo` or restriction lists. Partial indexes need `predOK`. The
+`BitmapHeapPath` goes in the custom path's `custom_paths`, so `create_customscan_plan` plans it
+(`create_plan_recurse`) and hands it to `PlanCustomPath` in `custom_plans`; at execution only the
+child's `bitmapqual` subtree (its `lefttree`) is initialized and run with `MultiExecProcNode`,
+giving a `TIDBitmap`. This is TIN's "index probe" ([ps-settings]
 `tin.debug_disable_index_probe`; [ps-ops]: `work_mem` dedups row identifiers "when a query combines
 several predicates, for example an `OR` between a text predicate and a btree lookup"). The atom
 stays in the qual list, so lossy bitmap pages and every bitmap row are rechecked by Postgres.
@@ -298,8 +325,8 @@ stays in the qual list, so lossy bitmap pages and every bitmap row are rechecked
 
 A plan's **sources** are the cover's indexes and its bitmap sources. A tree is **homogeneous** in
 a source when every atom under it belongs to that source; leaves and filters belong to their
-index, a bitmap atom to its bitmap. The planner keeps 0b's single-index plan when there is one
-source. With several, it plans one of two forms, decided from the logical tree in negation normal
+index, a bitmap atom to its bitmap. With one source the plan is 0b's. With several, the planner
+offers one of two forms (beside 0b's plan when one bitbm25 index covers every leaf), decided from the logical tree in negation normal
 form (0b's `PlanPred`):
 
 **Intersect** (the tree is an `AND` with at least one top-level conjunct homogeneous in a source).
@@ -324,9 +351,12 @@ every leaf, and every accepted row has exact scores.
 bitmap atom) narrows; `Not(atom)` and `True` don't; `And` narrows if a child does; `Or` if all do.
 Each bitbm25 source searches `Pred_i = Or(every leaf of i, every positive filter atom of i)`, each
 leaf a separate `Pred::Leaf`; each bitmap source yields its TIDs; candidates are the union. Leaf
-values: a row in source `i`'s rows takes `Cursor::leaves`; a row not in them has every leaf of `i`
-not TRUE, and its value is UNKNOWN where the leaf's indexed expression is NULL on the row (or the
-leaf is in 0b's `unknown` set), else FALSE, read from the heap row without analysis.
+values: a row in source `i`'s rows takes `Cursor::leaves` (an array leaf's through
+`ArrayLeaf::value`); a row not in them has every leaf of `i` not TRUE, and its value is the
+not-TRUE value of the leaf on that row: UNKNOWN if the leaf is in 0b's `unknown` set or its indexed
+expression is NULL on the row, else FALSE, and for an array leaf `ArrayLeaf::value` (so an empty
+array gives FALSE on a NULL field and a NULL element gives UNKNOWN), all read from the heap row
+without analysis.
 
 *Why it is exact.* Union-narrowing means every accepted row has a TRUE positive atom (induction over
 `And`/`Or`), and that atom's source returns the row. A source's rows are exactly the rows where one
@@ -337,32 +367,53 @@ it returns nothing.
 A tree that is neither (for example `body ==> 'x' OR note = 'y'` with no index on `note`) keeps
 0b's matcher scan, now with one batch search per bitbm25 source.
 
-**Scores across sources.** A row's score is the sum of its sources' scores, each the source's
-`f32` from `Cursor`, added in source order in `f64` and rounded once to `f32`: Lead's
-`sum_group_scores` ("Sums per-index scores ... exactly, rounding once"). It can differ from the
-same query on one multi-field index by one `f32` rounding (call 7). Probed sources contribute their
-batch search's `f32` the same way.
+**Scores across sources.** The foundation's arithmetic holds: every contribution of a row goes
+into `f64` and the row's score is rounded to `f32` once. Each source reports its row's unrounded
+`f64` sum through a new `Cursor::raw_score(&self) -> Option<f64>` (`src/lib.rs`): every 0a path
+computes each contribution in `f32`, adds it to an `f64` accumulator and rounds once (`scan.rs`'s
+fast-path `score`, `rank_tree`'s `acc`), and this piece keeps that `f64` beside the `f32` in the
+cursor's hit list, so `raw_score` is the row last yielded's sum before rounding; the host adds the sources' `f64`s in leaf order of their first leaves
+and rounds once. This differs from one multi-field index's accumulation only in how the `f64`
+additions associate, which can change the `f32` result only when the `f64` sum lies within `2^-52`
+relative of an `f32` rounding boundary; tests compare it with the multi-field index's score within
+0a's contract tolerance (`check_ranking_mass`) and report how many rows differ in any bit (expected
+none). Lead sums per-index `f32` scores instead (`sum_group_scores`), which rounds twice; this piece
+does not. Probed sources contribute their batch search's `raw_score` the same way. Ordering and
+thresholds compare these rounded `f32` totals, so pruned equals unpruned bit for bit within a plan.
 
 **Top-k.** With pathkeys `score DESC` and every scored source streaming (in `D` for intersect), the
 scan reads the sources' cursors best first, round-robin, and outputs rows by Fagin's threshold
 rules:
 
-- *Intersect* uses NRA ("no random access"). A row seen in some driving sources has a lower bound
-  (its seen scores) and an upper bound (plus, per driving source not yet seen, that source's last
-  yielded score, which bounds anything it yields later); it is complete once seen in every driving
-  source. A row never seen is bounded by the sum of the sources' last scores. A row absent from one
-  driving source is never accepted, and its upper bound falls below the threshold as that source
-  advances, so no probe is needed.
+Before any row is output, every streaming source yields its first row (or is exhausted), so each
+has a *last* score (`raw_score`, as `f64`). Only upper bounds are used (a seen score is exact, and
+no lower bound is needed, so negative weights cannot make one wrong):
+
+- *Intersect* uses NRA ("no random access"). A row seen in some driving sources is complete once
+  seen in every driving source; its exact score is then known. An incomplete row's upper bound is
+  its seen sum plus, per driving source that hasn't yielded it, that source's last score (a cursor
+  is best first, so it yields nothing better later); if such a source is exhausted, the row cannot
+  be accepted (it is in every driving source or rejected) and is dropped. A row never seen is
+  bounded by the sum of the driving sources' last scores, or excluded entirely once any driving
+  source is exhausted. No probe is needed.
 - *Union* uses TA (with random access). A row may be absent from a source, so when a source first
-  yields a row, every other source is probed for it (the probe of intersect: `Matcher` values and
-  a batch search with that source's statistics, which scores the row exactly as that source's
-  cursor would, since 0a scores a `Pred` alike on every path), so every seen row is complete. A row
-  never seen is bounded by the sum over sources of `max(last yielded score, 0)`.
+  yields a row, every other bitbm25 source is probed for it (the probe of intersect: `Matcher`
+  values and a batch search with that source's statistics, which scores the row exactly as that
+  source's cursor would, since 0a scores a `Pred` alike on every path), so every seen row is
+  complete. A row never seen is bounded by the sum over non-exhausted sources of `max(last, 0)`
+  (a row a source never yields contributes 0 from it; one it yields later contributes at most
+  `last`).
+
+Bitmap sources have no order: in intersect form a bitmap in `D` is read first and filters the
+bitbm25 sources' rows before they count; in union form its rows are probed when read (it is read
+whole once the bound of unseen rows reaches 0, since a bitmap row with no TRUE leaf scores exactly
+0 and any row with one appears in that leaf's source).
 
 The best complete row is output once its full tuple `(score, id)` is strictly better than every
-bound (rows never seen, and incomplete rows); a tie at a bound waits, since a row with a lower id
-may still appear. Every row output is the one the exhaustive merge returns at that place, bit for
-bit (the same per-source `f32`s, summed in the same order). With a probed scored source in
+bound (rows never seen, and incomplete rows' upper bounds, compared after rounding to `f32`); a tie
+at a bound waits, since a row with a lower id may still appear. Every row output is the one the
+exhaustive merge returns at that place, bit for bit (the same per-source `f64`s, summed in the same
+order, rounded once). With a probed scored source in
 intersect form, or column keys whose columns don't all belong to one driving source, the scan
 collects every candidate and Postgres sorts above it (no pathkeys). With column keys all in one
 driving bitbm25 source `s` (intersect only), `s` streams in key order (0b's ordered cursor) and the
@@ -376,13 +427,17 @@ exhaustive cursors (`cursor()`), which stop lazily when the scan stops.
 heap fetched only where a qual or visibility needs it, as 0b's row scan does).
 
 **Cost and choice.** For each form and each driving set, the cost is the sum of each streamed
-source's 0b `Estimate` (segments, blocks, matches), each bitmap source's own path cost, the
-candidates' heap fetches (`index_pages_fetched` over the estimated candidate count), and for each
+source's 0b `Estimate` (segments, blocks, matches), each bitmap source's bitmap cost (its
+`BitmapHeapPath`'s `indexTotalCost` part only, not the heap part), the candidates' heap fetches
+(`index_pages_fetched` over the estimated candidate count, counted once), and for each
 probed source `candidates × C_PROBE`, `C_PROBE = 200 × cpu_operator_cost` per probed leaf (an
 analysis of the row's field; piece 5 calibrates it, as it does 0b's `C_SEGMENT`, `C_BLOCK`,
 `C_ROW`). Candidate counts multiply selectivities (independence, 0b's answer (b)) for intersect and
 add them (capped at the table's rows) for union. The cheapest plan wins; the matcher scan competes
 only where neither form applies (0b's rule).
+
+**Join clauses and outer references** (below) may be leaves of any of these trees: a `==>` with an
+outer reference under an `OR` with a local clause is a leaf like any other, in a parameterized path.
 
 **EXPLAIN** names each source (`Source: docs_title_idx (leaves 0, 2)`, `Source: docs_author_btree
 (bitmap: author_id = 42)`), the form (`Combine: intersect` / `union`), the driving set, probed
@@ -433,13 +488,17 @@ the field it defines is an ordinary expression column (0b).
 
 ## Feature class and switches
 
-Every construct here is **query-only** in the foundation's table: no stored bytes, no branch on any
-path a query without it takes. The single-index planner path is unchanged: the cover and bitmap
-source search run only when 0b would have raised `leaves-on-several-indexes` or when a residual
-atom exists in a multi-source tree. Two GUCs (`PGC_USERSET`, as 0b's):
+The TINQL constructs, arrays, aliases, dis-max and parameterized scans are **query-only** in the
+foundation's table: no stored bytes, no branch on any path a query without them takes. The
+multi-source plans are **execution class**: plan choices that cost something when chosen and
+compete on cost. Planning work is added only for a tree with leaves on several indexes, or with a
+residual atom of a bitmap-source shape (one `create_index_path` per index column it names); a
+query with neither plans exactly as today. Two GUCs (`PGC_USERSET`, as 0b's):
 
-- `bitbm25.enable_index_probe` (bool, on): when off, residual atoms never become bitmap sources
-  (TIN's `tin.debug_disable_index_probe`).
+- `bitbm25.enable_index_probe` (bool, on): the execution-class switch for bitmap sources; when off,
+  residual atoms never become bitmap sources (TIN's `tin.debug_disable_index_probe`) and the plans
+  are 0b's. On by default because they only compete on cost; the gate's planning-time workloads
+  decide (a default that fails ships off).
 - `bitbm25.debug_multi_index` (enum `auto | intersect | union | matcher`, `auto`): forces a form
   where it applies, for tests and comparisons (TIN's `tin.debug_force_boolean_family`); a forced
   form that does not apply is ignored with a NOTICE.
@@ -472,7 +531,6 @@ New ids, each with its page in `pg/docs/errors/<id>.md` and a row in 0b's `ENGIN
 | `tinql-at-least-too-wide` | 54000 | span-context `AT LEAST` past 64 combinations or the disjoint-form limit | DETAIL: the combination count; move the `AT LEAST` outside the span, or shorten the list |
 | `dismax-tie-breaker-out-of-range` | 22023 | `tie_breaker` not a constant in `[0, 1]` | give a constant between 0 and 1 |
 | `query-join-unsupported` | 0A000 | a `==>` join clause that can't be parameterized (`FULL JOIN`) | rewrite with `CROSS JOIN LATERAL (SELECT .. WHERE col ==> outer.q ..)` |
-| `query-empty-array-negated` | 0A000 | a parameter's empty array under `NOT` on an index that skips rows | add `cardinality($n) > 0 AND` before the predicate, or cover a column so the index holds every row |
 
 `tinql-unsupported-construct` keeps its page (other refusals may use it later); `leaves-on-several-
 indexes` and `query-unsupported`'s "query text from another table" case are retired, and their pages
@@ -484,10 +542,11 @@ Risks: the additive rule (none: one walk at plan time); `AtLeast` row counting o
 bookkeeping; probe analysis per candidate; bitmap source discovery at planning (one
 `create_index_paths` call per residual atom in a multi-source tree); a rescan per outer row.
 
-Per-piece gate: the foundation's workloads on the instruction-count instrument QL and Analysis used
-(`bench_v2` in-process instruction counts, open and verify left out), every one within 0.5% of
-`main` at this piece's branch point; the decisive wall-clock container gate for wave 3 is piece 5's
-(see its spec). Added workloads, top 10 and count, 1 and 8 clients, on the Wikipedia corpus, against
+Per-piece gate: as piece 5's spec (`2026-12-04-execution-scale-design.md`, section 1) defines it
+for every piece from wave 3 on, a dependency of this spec: the foundation's workloads by instructions
+retired (engine: `examples/bench.rs`, `examples/bench_v2.rs`, `scripts/engine-instr.py`; extension:
+`bench/gate.py --instr`), each within 1.005× of `main` at this piece's branch point; the decisive
+wall-clock gate for wave 3 is piece 5's per-wave run. Added workloads, top 10 and count, 1 and 8 clients, on the Wikipedia corpus, against
 pg_search where it has the feature (ratios below 1.0 go to the README and the user with this spec's
 recommendation: ship, since each is query-only):
 
@@ -522,7 +581,9 @@ Single-index workloads must show no planning-time change (planning instructions 
   `bitbm25.debug_multi_index` and through cost) equal to the matcher scan and to the single-index
   plan on an equivalent multi-field index (rows equal, scores within one `f32` ulp); NRA top-k equal
   to the exhaustive merge bit for bit, including ties at the cut and negative boosts; arrays with
-  NULL elements and empty arrays under `NOT`; a join clause and a `LATERAL` subquery equal to the per-row constant
+  NULL elements and empty arrays under `NOT`, `IS FALSE` and `IS UNKNOWN`, on every path (row scan,
+  union, intersect probes, EvalPlanQual), including an empty parameter array that switches to the
+  matcher mode; a join clause and a `LATERAL` subquery equal to the per-row constant
   queries; `FULL JOIN` raising `query-join-unsupported`; bitmap sources with lossy pages (tiny
   `work_mem`); partial-index sources.
 - Isolation (`pg/specs/epq.spec`): EvalPlanQual on a two-index intersect plan and a union plan with a
@@ -576,10 +637,11 @@ slots, `AtLeast` arms in `Node::new`, `Node::eval`, `Node::needs_term`) and `exp
 arm; in `src/scan.rs`, `rank_tree`'s block selection calls `msm::block_may_match`; in
 `src/oracle.rs`, `expand_in`'s `AtLeast` and `Boost`-in-slot arms.
 
-Piece 4 (Functions, same wave) edits none of these, except two named functions in `plan.rs` and
-`exec.rs` in its part B, which runs after this piece merges (piece 4's spec). Piece 4's
-`src/highlight.rs` gets this piece's new `Query` variant only as a compile arm, which this piece
-adds (`AtLeast` highlights what its kids do; piece 4 owns the behaviour).
+Piece 4 (Functions, same wave) edits none of these, except named functions in `plan.rs`,
+`exec.rs` and `src/lib.rs` in its part B, which runs after this piece merges (piece 4's spec). In
+piece 4's `src/highlight.rs` this piece adds one arm for its new `Query` variant in `leaves()`,
+walking `AtLeast`'s kids as an `OR` (so it is never taken for a pattern by the catch-all); piece 4
+owns the behaviour and replaces it. In `src/lib.rs` this piece also adds `Cursor::raw_score`.
 
 ## Left to the builder
 
@@ -604,11 +666,29 @@ given.
    one leaf per element; scores therefore differ from writing the elements as separate `==>`.
 6. **Several analyses of one column are expression columns over `bitbm25.alias(col, name)`**, not a
    cast type and not planner rules.
-7. **Scores across indexes are summed from per-index `f32` scores** (Lead's `sum_group_scores`),
-   which can differ by one `f32` rounding from one multi-field index's score.
+7. **Scores across indexes are summed from per-index unrounded `f64` sums and rounded once** (the
+   foundation's rule), not Lead's per-index `f32` sum; they can still differ from one multi-field
+   index's score in the last bit when `f64` association moves a sum across an `f32` boundary.
 8. **`AT LEAST` inside a span is limited** to 64 combinations (and QL's disjoint-form limit), where
    Lead has none; past it the query is refused with a rewrite.
-9. **`AT LEAST 0 OF [..]` matches empty text** (Lead's boolean rule), unlike `*`.
-10. **Probing other Postgres indexes is on by default** (`bitbm25.enable_index_probe`), as in TIN.
+9. **`AT LEAST 0 OF [..]` matches every row with at least one term**, as Lead's `evaluate` does
+   (it never matches empty text), though Lead's book says "every document".
+10. **Probing other Postgres indexes is on by default** (`bitbm25.enable_index_probe`), as in TIN,
+    and only for atoms of the plain index-qual shapes listed; other residuals stay quals.
 11. **Multi-source plans don't use bounded cursors or count/aggregate modes**; they stop lazily and
     leave aggregates to Postgres.
+
+## Revision 2: what changed and why
+
+Grok round 1 (NOT ALIGNED, 7 blocking): scores across sources are now the sources' unrounded `f64`
+sums (new `Cursor::raw_score`) added and rounded once, the foundation's arithmetic, instead of
+Lead's per-index `f32` sum; an empty parameter array under `NOT` switches that execution to the
+matcher mode instead of raising (the hint was wrong); array leaves get one per-row not-TRUE rule
+(`ArrayLeaf::value`) applied on every path, never 0b's row-independent `unknown` set;
+`msm::block_may_match` counts kids that need no term as present; NRA and TA use only upper bounds,
+start after every source's first yield and treat exhausted sources; bitmap sources are built from
+`IndexClause`s through Postgres's exported path constructors (not `create_index_paths` on a copied
+relation), offered beside the single-index plan, and classed execution with their GUC; `AT LEAST 0`
+matches only rows with a term, as Lead's `evaluate`. Minors: the all-negative dis-max edge against
+Tantivy, the `highlight.rs` arm, `^+2`/`^-.5`, bitmap cost counted once, join leaves under `OR`, the
+relative-score shape left to piece 4, the gate cited from piece 5's spec.
