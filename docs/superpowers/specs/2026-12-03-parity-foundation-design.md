@@ -1,7 +1,8 @@
 # Parity foundation: the shape every gap-closing piece builds on
 
-Date: 2026-12-03. Revision 4 (after builder check and three review rounds by Codex and Grok, and the
-user's directions; changes listed at the end). Applies to the engine crate (`src/`) and the Postgres extension (`pg/`). Gap
+Date: 2026-12-03. Revision 5 (2026-12-05: additive term weights, approved by the user; revision 4
+after builder check and three review rounds by Codex and Grok, and the user's directions; changes
+listed at the end). Applies to the engine crate (`src/`) and the Postgres extension (`pg/`). Gap
 evidence: `open-search-bench/research/fts/competitor-features.md` (ParadeDB pg_search and PlanetScale
 TIN, cited). Builds on `2026-11-25-engine-contract-design.md` (the host API) and
 `2026-11-20-postgres-extension-design.md` (the extension, whose "Road to parity" this replaces).
@@ -325,7 +326,11 @@ holding only pending rows, is refused with the REINDEX error.
   An AND or OR node's bound is the sum of its children's bounds; a disjunction-max node contributes
   the max of its children's bounds once. Every bound is non-negative and negative contributions are
   never subtracted at any level, so a bound composed inside an OR can never fall below a row the OR
-  admits through another branch. When the best possible score of the whole search
+  admits through another branch.
+  - **Revision 5:** a leaf's weight for a term is the sum, over its positive scoring occurrences,
+    of the product of the boosts above each (TIN's rule, Lead's `compile_scoring_terms`). A query
+    that names each term once scores as today. A term written twice counts twice: `apple apple`
+    weighs `apple` 2, and `"craft beer"^3 OR (craft NEAR/5 beer)` weighs `craft` 4. When the best possible score of the whole search
   is ≤ 0 or it has no scored term (negative-only, constant 0, match-all), pruning is off and the
   search enumerates every match in id order with exact scores. Today's rejection of searches without
   positive terms (`src/lib.rs` `prepare`) is lifted for these cases only.
@@ -381,7 +386,7 @@ collation is deterministic.
 |---|---|---|
 | `Int` (int2/4/8) | i64, original type kept | integer |
 | `Float` (float4/8) | f64, original type kept; `-0.0` kept as is; all NaNs as one NaN | Postgres's: NaN = NaN, NaN above +Infinity, `-0.0` = `0.0` |
-| `Numeric(scale)` | finite values as i128 digits × 10^(−scale), scale signed (Postgres allows −1000..1000, so `numeric(1,-100)` holds `1e100`); `NaN`, `+Infinity`, `-Infinity` as flagged specials | Postgres's: exact decimal, `-Infinity` < finite < `+Infinity` < `NaN`, `NaN = NaN` |
+| `Numeric(scale)` | finite values as i128 digits × 10^(−scale), scale signed (Postgres allows −1000..1000, so `numeric(1,-100)` holds `1e100`); `NaN`, `+Infinity`, `-Infinity` as flagged specials; values whose digits at the scale pass an i128 as `WideNumeric`, order-preserving bytes of any precision Postgres holds (`2026-12-05-wide-numeric-design.md`) | Postgres's: exact decimal at any precision, narrow and wide compared exactly, `-Infinity` < finite < `+Infinity` < `NaN`, `NaN = NaN` |
 | `Bool` | bit | false < true |
 | `Uuid` | 16 bytes | bytewise |
 | `Date` | i32 days; ±infinity as i32 extremes (Postgres's own values) | integer |
@@ -405,7 +410,7 @@ pub struct FieldSpec { pub analyzer: Analyzer, pub search_analyzer: Option<Analy
                        pub positions: bool, pub gaps: PositionGaps }
 pub struct ColumnSpec { pub kind: ColumnKind, pub multi: bool }
 // BuildOptions gains: fields, columns, order_field, schema: SchemaId { base: u64, paths: u32 }
-pub enum Value<'a> { Null, Int(i64), Float(f64), Numeric(Decimal), Bool(bool), Uuid([u8; 16]),
+pub enum Value<'a> { Null, Int(i64), Float(f64), Numeric(Decimal), WideNumeric(Cow<'a, [u8]>), Bool(bool), Uuid([u8; 16]),
                      Date(i32), Time(i64), Keyword(&'a [u8]), Range(..), Multi(&'a [Value<'a>]) }
 pub enum Decimal { Finite { digits: i128, scale: i16 }, NaN, PosInf, NegInf } // value = digits × 10^(−scale)
 impl Builder { pub fn add_row(&mut self, id: u64, texts: &[Option<TextValue>], values: &[Value]) -> io::Result<()>; }
@@ -683,6 +688,15 @@ Every row of the competitor matrix (`competitor-features.md` §2) and its owner:
 - jsonb `::numeric` casts never pushed down; typed jsonb sub-columns only for type-pure paths.
 - Sharding and Postgres 15/16 are non-goals this round.
 - Format 6 dropped without a reader.
+
+## Revision 5: what changed and why
+
+The user approved additive term weights on 2026-12-05, asked for by the Query shape spec
+(`specs-wave34` 394e91a, "Foundation amendment"). It replaces 0a's first-occurrence rule in
+`Query::positive_weighted` (and so `Query::Boost`'s doc). Repeated terms fold into one term with
+the summed weight, on the one-leaf fast path as everywhere, so there is no speed cost. "One `==>`
+on a one-field index scores exactly as today" now holds for every query that names each term once;
+a query that repeats a term scores the repeat.
 
 ## Revision 4: what changed and why
 
