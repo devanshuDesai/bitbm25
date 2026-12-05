@@ -770,7 +770,7 @@ Edits only these elsewhere: in `src/lib.rs`, the `Node` arms (`Node::new` looks 
 slots, `AtLeast` arms in `Node::new` and `Node::needs_term`) and `expand`'s `AtLeast`
 arm, and `Cursor::contributions` with `Search::with_contributions` (kept only when asked); in
 `src/scan.rs`, `Node::eval`'s `AtLeast` arm, `rank_tree`'s block selection (the composed may-match
-test) and its recording of contributions; in `src/span.rs` (piece 4's in wave 3), `shape` only
+test) and its recording of contributions; in `src/span.rs`, `shape` only
 (ignoring `Boost`); in
 `src/oracle.rs`, `expand_in`'s `AtLeast` and `Boost`-in-slot arms.
 
@@ -779,8 +779,8 @@ Piece 4 (Functions, same wave) edits none of these, except its `mod` lines in `s
 `exec.rs` and `src/lib.rs` in its part B, which runs after this piece merges (piece 4's spec). In
 piece 4's `src/highlight.rs` this piece adds one arm for its new `Query` variant in `leaves()`,
 walking `AtLeast`'s kids as an `OR` (so it is never taken for a pattern by the catch-all); piece 4
-owns the file, and keeps this arm (every child marks, Lead's rule). In `src/span.rs`, which piece 4
-owns in wave 3, this piece edits only `span::shape`.
+owns the file, and keeps this arm (every child marks, Lead's rule). In `src/span.rs` (QL's; piece 4
+doesn't edit it) this piece edits only `span::shape`.
 
 ## Left to the builder
 

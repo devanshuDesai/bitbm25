@@ -1,6 +1,6 @@
 # Piece 4: Functions (highlights, snippets, tokenize, scoring controls, inspection)
 
-Date: 2026-12-04. Revision 4 (after Grok rounds 1 to 3; changes at the end). Builds on `2026-12-03-parity-foundation-design.md` (revision 4; "the
+Date: 2026-12-04. Revision 5 (after Grok rounds 1 to 3 and Codex round 4; changes at the end). Builds on `2026-12-03-parity-foundation-design.md` (revision 4; "the
 foundation"), the wave-2 specs `2026-12-03-query-language-design.md` ("QL"),
 `2026-12-03-analysis-design.md` ("Analysis") and `2026-12-03-covering-design.md`, and on its wave-3
 sibling `2026-12-04-query-shape-design.md` ("Query shape"). Names come from the built branches where
@@ -83,31 +83,24 @@ TIN's signatures ([ps-hl]); `text[]` returns each element highlighted. Semantics
   `t0 OR (t1 AND t9)` on `t0 t1` marks both words): a term marks its occurrences; a pattern, fuzzy
   term or range marks the occurrences of the terms it expanded to (TIN marks `email*`); `AND`, `OR`,
   lists, `ALL OF` and `AtLeast` mark what each of their children marks, whether or not that child
-  matches by itself; `NOT` and the excluded side of a negated relation mark nothing; a span marks its
-  **witnesses**, the slot
-  occurrences of every chain that makes one of its minimal intervals (QL's table: the chain
-  Boldi-Vigna's AND< reports for `Ordered`, the chosen intervals for `Unordered`, the interval of
-  the kept side and the witnessing intervals of the other side for `ENCLOSES`, `ENCLOSED BY`,
-  `OVERLAPPING`, `BEFORE`, `AFTER`, only the kept side for their negations, the inner witnesses for
-  `WITHIN`, gap filters and positional filters). A row that doesn't match gets no marks. Marks are
-  ranges of the document's bytes from the analyzer's tokens (0a's `for_each_token`), so a stemmed
-  match wraps the whole original word (TIN's `runs` highlights `running`). Witnesses come from
-  `span::witnesses(prog, pos, len, extent) -> Vec<(slot, position)>` (new in `src/span.rs`).
-  `span::intervals` yields only `(start, end)` pairs, which hold neither the chain behind an
-  interval nor the other side of a relation, so `witnesses` carries them: QL's per-node evaluation
-  becomes generic over a payload carried with each interval (nothing for `span::eval` and
-  `span::intervals`, which compile to today's code; the supporting slot occurrences for
-  `witnesses`), so one code path computes every node's antichain. The payload of a node's interval is
-  the union of its children's payloads that make it: for `Ordered`, the reported chain's (QL's table:
-  the chain AND< reports); for `Unordered`, the chosen intervals'; for a gap, width or positional
-  filter, the inner interval's; for `Or`, the child's; for `ENCLOSES`, `ENCLOSED BY`, `OVERLAPPING`,
-  `BEFORE`, `AFTER`, the kept interval's plus every other-side interval that satisfies the relation
-  with it (Lead marks the witnessing `b`s of `a BEFORE b`, [ps-hl]); for the negated relations, the
-  kept interval's only; for the disjoint form QL builds for a gap-read `Unordered` (`NEAR`; an `Or`
-  over `Ordered`s), the `Ordered` chain's; for `AllAt` (stacked tokens at one position), every one
-  of its terms at that position; for `*`'s whole-row interval (QL's `Whole`), none (`*` marks
-  nothing, as it scores nothing). `highlight::brute` (below) computes the same by enumeration and
-  checks it.
+  matches by itself; `NOT` and the excluded side of a negated relation mark nothing. A span marks
+  what Lead's `collect_span_marks` marks (`eval.rs`): descending through gap, width and positional
+  filters to the node they wrap while carrying the whole filtered expression as the *participating*
+  query, it marks, at a term, `Ordered`, `Unordered` (and its disjoint form) or `Or`, every interval
+  `span::intervals` yields for the participating query, **as a whole interval** (`"a _ b"` on `a x b`
+  marks `a x b`, Lead's `[0, 2]`); at `BEFORE`, `AFTER`, `ENCLOSES`, `ENCLOSED BY` and `OVERLAPPING`
+  it marks the kept side under the same participating query and the other side under the witness
+  query Lead builds (`b BEFORE a` becomes `After(b, participating)`, `ENCLOSES`'s little side
+  `ContainedBy(little, participating)`, and so on), so only the other side's intervals that satisfy
+  the relation are marked ([ps-hl]'s `a BEFORE b`); at the negated relations, the kept side only;
+  `*` marks nothing. QL's `Span` has every one of those relation nodes, so this needs only
+  `span::intervals` (QL's, unused until now) over Span trees `highlight.rs` builds; `src/span.rs` is
+  not edited. An interval `[s, e]` of inclusive positions marks the bytes from the start of the
+  first token at position `s` to the end of the last token at position `e` (Lead's
+  `match_positions.rs` spans), so the text between is inside the mark. A row that doesn't match gets
+  no marks. Marks are ranges of the document's bytes from the analyzer's tokens (0a's
+  `for_each_token`), so a stemmed match wraps the whole original word (TIN's `runs` highlights
+  `running`). `highlight::brute` (below) computes the same by enumeration and checks it.
 - **Which query.** `query` when given. When NULL, the statement's `==>` predicates on the same
   expression, each parsed on its own and combined with `OR` at the query level (Lead parses each text
   and ORs the trees, `operator.rs`; a `^=c` text is parsed whole, its constant ignored for marks);
@@ -169,12 +162,15 @@ TIN's highlight rules:
   their scores (`merge_highlighted`: `last.end > range.start`), so adjacent matches stay two marks.
   Each mark scores `1 / (1 + df)`, `df` its term's document frequency in the bound field (Tantivy's
   `terms_text` weight), or 1 when the call is standalone.
-- **Fragments** follow `FragmentAccumulator`: a fragment runs from the start of one token to the end
-  of another, and a token is added while `token.end − fragment.start ≤ max_num_chars` measured in
-  **bytes** of the document, as Tantivy compares its byte offsets (ParadeDB's page says characters;
-  pg_search does bytes, and parity is with what pg_search returns). A fragment's score is the sum of
-  its marks' scores. `snippet` returns the best fragment (ties: the earliest), its marks tagged; text
-  that fits whole is returned whole; a document with no mark returns `''` (0a's `snippet`).
+- **Fragments** are Tantivy's, computed and rendered exactly as `snippet/mod.rs` does, so the text
+  returned is pg_search's: `FragmentAccumulator` opens the first fragment at byte 0 and each later one
+  at the start of the token that opened it, extends a fragment to the end of the last token it took,
+  admits a token while `token.end − fragment.start ≤ max_num_chars` in **bytes** (ParadeDB's page
+  says characters; pg_search compares byte offsets), and gives a token longer than the window a
+  fragment of its own; a fragment's score is the sum of its marks' scores; the best fragment is
+  Tantivy's choice (`select_best_fragment_combination`), rendered from those offsets with the tags
+  around its marks. 0a's `snippet` rules (word-boundary trimming, whole text when it fits) are not
+  used here.
   `snippets` returns non-overlapping fragments, best first (`sort_by => 'score'`) or in document
   order (`'position'`), then `"offset"` and `"limit"`. `snippet_positions` returns the marks'
   byte ranges `{start, end}` (half-open, as [pdb-hl]'s `{{14,19}}`), in document order, after
@@ -186,15 +182,22 @@ TIN's highlight rules:
 A highlight or snippet call with `query` NULL finds its query through a planner support function
 (`SUPPORT bitbm25_highlight_support`, `SupportRequestSimplify`, the mechanism Lead's `score_support`
 uses to bind `tin.score`), run when the planner simplifies the call. It returns the call unchanged
-when `req->root` is NULL or `query` is not a NULL constant. Otherwise:
+when `req->root` is NULL. With `query` given, it only binds the analysis: when the document is an
+index field (steps 1 and 4), the call becomes the `_bound` form with `ARRAY[query]`, so an explicit
+query is analyzed as the field's search analyzer does (TIN: calls on a searched column use that
+index's analysis); a document that is no index field keeps the standalone options. With `query`
+NULL:
 
 1. **The document's identity.** `strip_implicit_coercions(document)`, then `varnullingrels`
    cleared on every Var in it (Lead's `same_operand` and its expression case do both). A plain `Var`
-   is identified by its base table and attribute (`rte->relid`, `varattno`), so the same column of
-   the same table matches in any query level or subquery; any other expression by `equal()` after
-   the same normalization (Postgres's `equal` ignores parse locations). A jsonb sub-field
-   (`meta->>'k'`, `meta #>> '{a,b}'`, a `->` chain) is identified by its column and path, recognized
-   by 0b's `leaf_matches` path rule (`pg/src/scan/pred.rs`, called, not edited).
+   is identified by its row source: its range-table entry and query level (`varno`, `varattno`,
+   `varlevelsup`), as Postgres and Lead's `score_support` identify it, so two aliases of one table are
+   two documents; a reference through a subquery or CTE output is followed into that query's target
+   list to the expression it stands for, and identified there. Any other expression by `equal()`
+   after the same normalization (Postgres's `equal` ignores parse locations). A jsonb sub-field
+   (`meta->>'k'`, `meta #>> '{a,b}'`, a `->` chain of constant keys) is identified by its column and
+   path, recognized by this piece's own catalog-time parser of those shapes (the same rule as 0b's
+   `leaf_matches`, which needs an `IndexOptInfo` and so can't be called here).
 2. **Where the `==>` may be.** In the whole statement, as TIN does ("found anywhere in the same
    statement, including subqueries, CTEs, and DML"): starting at the call's query (`root->parse`,
    then up through `root->parent_root` to the top), every query level's `WHERE` quals, every inner
@@ -206,7 +209,11 @@ when `req->root` is NULL or `query` is not a NULL constant. Otherwise:
    `ctelevelsup`), and `SubLink`s (`EXISTS`, `IN`, scalar subqueries) inside the quals.
 3. **Which `==>`.** Every `==>` (either operator of 0b) whose left side matches the document and
    that is not under a `NOT` (Lead: such predicates "contribute neither scoring terms nor highlight
-   marks").
+   marks"), and whose right side can be evaluated at the call's level: a Const, a Param, or an
+   expression whose Vars all belong to the call's level or an enclosing one (copied with
+   `varlevelsup` adjusted, `IncrementVarSublevelsUp`); a right side with Vars of a level below the
+   call's can't be lifted, so that predicate is skipped, and if none is left the call raises
+   `highlight-no-query`, whose HINT says to pass `query =>`.
 4. **The rewrite.** The call becomes `bitbm25.highlight_bound(document, begin_tag, end_tag,
    ARRAY[q1, q2, ..], index oid, field int2, ..)` (and the snippet functions' `_bound` forms): the
    right sides as an array, each parsed by itself and ORed (step "Which query"), so Params and stable
@@ -380,7 +387,11 @@ the row. A leaf's contributions are, over its weighted terms after the policy, `
 + k1·(1 − b + b·len/avglen))` from the row's text in that field (the indexed expression evaluated on
 the returned slot: `text` as is, `text[]` as its elements, a jsonb sub-field as `#>>` of its path,
 each analyzed by `field_tokens` with the field's index analyzer, giving `tf` and the length), the
-index's `CollectionStats` taken once at scan start (`Search::stats`), and the call's `k1`/`b`; a
+index's `CollectionStats` for the union of the scored terms and every field's edit terms, taken
+once at scan start from a statistics-only `Search` over the scan's parts whose predicate adds each
+field's edit terms as an `Or` leaf on that field (`Search::stats` reports `df` only for a
+predicate's own terms, so the scan's search alone can't give `df` of an added term), and the call's
+`k1`/`b`; a
 constant leaf adds its constant; the per-field pseudo-leaf adds its terms. All go into one `f64`,
 rounded once to `f32`, in the oracle's order.
 
@@ -389,7 +400,8 @@ among rows the snapshot sees where the scan's candidate predicate (its leaves an
 residuals as `True`) is TRUE (Lead takes it over the
 documents its `==>` searches match, not other quals). Computed once per execution, on first call:
 when the scan's `Search` computes that score (the default policy, or a policy that drives the scan),
-by a best-first `cursor()` over a clone of the scan's `Search` (`Search` is `Clone`), fetching each
+by a best-first `cursor()` over a clone of the scan's `Search` (`Search` is `Clone`) reordered by
+score (`.order(vec![SortKey::Score])`, since the scan's own may be column-ordered), fetching each
 row under the snapshot until the first visible one; otherwise, or in Query shape's multi-source
 plans, by scoring every candidate. NULL when there is no candidate.
 
@@ -419,9 +431,9 @@ into 0b's descriptor (`descriptor.rs`'s `encode` writes only what it lists, as i
 
 | Functions | Volatility | Parallel |
 |---|---|---|
-| `tokenize` (no `index`), `maybe_quote` | `IMMUTABLE` | `SAFE` |
+| `maybe_quote` | `IMMUTABLE` | `SAFE` |
 | `highlight`, `highlight_ansi`, `highlight_info` (`STABLE`, not `IMMUTABLE`, so a constant call isn't folded at planning, where its truncation NOTICE would fire once for a prepared statement) | `STABLE` | `SAFE` |
-| `highlight_bound` and the snippet `_bound` forms, `snippet*` (they read `df`), `tokenize` (with `index`), `explain_query*`, `index_info*`, `more_like_this`, `score_inspect`, `explain_error` | `STABLE` | `SAFE` (read-only reads of the index; `index_info` `RESTRICTED`, it reads the cache directory of the leader's data directory view) |
+| `highlight_bound` and the snippet `_bound` forms, `snippet*` (they read `df`), `tokenize` (one signature, which may read an index), `explain_query*`, `index_info*`, `more_like_this`, `score_inspect`, `explain_error` | `STABLE` | `SAFE` (read-only reads of the index; `index_info` `RESTRICTED`, it reads the cache directory of the leader's data directory view) |
 | `score`, `score_bound`, `score_variant_bound`, `max_score`, `max_score_bound`, `explain_score` | `STABLE` | `UNSAFE` (they read the scan's state in this backend; piece 5 revisits them when it moves scores into the scan's output columns) |
 | `verify`, `cache_bytes` | `VOLATILE` | `UNSAFE` |
 
@@ -457,16 +469,26 @@ ORDER BY bitbm25.score(ctid) DESC LIMIT 10;
   ParadeDB's defaults ([pdb-mlt]: no frequency or length exclusions, 25 terms).
 - Text: a list `[w1^b1 w2^b2 ..]` (any of, ParadeDB's matching rule "at least one term"), each `w`
   the first source word in the document that produced the term, quoted with `maybe_quote`, kept
-  only if the search analyzer turns it back into exactly that one term (checked; a word that
-  doesn't, as under n-grams, is replaced by the next candidate), and each boosted `bi = score_i ×
-  boost_factor / best_score` (Tantivy's `create_query`: a boosted `Should` per term), written as
-  Query shape's `^` with the shortest decimal that parses back to the same `f32`; `boost_factor =>
-  NULL` writes no boosts. The leaf then scores `Σ bi·BM25(ti)` over the kept terms the row holds,
-  which is what Tantivy's boolean query of boosted term queries scores. No terms: `''`, which
-  matches nothing.
+  only if the field's search analyzer turns it back into exactly that one term (checked), each
+  boosted `bi = score_i × boost_factor / best_score` (Tantivy's `create_query`), written as Query
+  shape's `^` with the shortest decimal that parses back to the same `f32`; `boost_factor => NULL`
+  writes no boosts. TINQL has no scored form for a pre-analyzed term (`MATCHES` is unscored), so a
+  selected term no source word reproduces (a field with a different search analyzer, or variable
+  n-grams) can't be written; it is replaced by the next candidate, and the call raises one NOTICE,
+  `mlt-terms-dropped`, with the count and the reason (call 8). No terms: `''`, which matches
+  nothing.
+- Scores differ from pg_search's: Tantivy's `MoreLikeThis` builds its term queries with
+  `IndexRecordOption::Basic`, which scores every matching row as if `tf = 1`; here the leaf scores
+  the foundation's BM25 with each row's real `tf`. Rows are the same for the same terms (call 8).
+- Several fields, selected together as Tantivy selects across fields:
+  `bitbm25.more_like_this(index regclass, document jsonb, <the same options>) RETURNS jsonb` takes
+  `{"field": "text", ..}` (field names as for `field`), analyzes each with its field's index
+  analyzer into one term-frequency map keyed by `(field, term)`, selects the best `max_query_terms`
+  over all of them, normalizes boosts by the one best score, and returns `{"field": "<tinql>", ..}`
+  for the fields that kept a term, to be used as `title ==> m->>'title' OR body ==> m->>'body'`.
 - `field` is required when the index has several text fields (`field-ambiguous`).
-- ParadeDB's form by key (`pdb.more_like_this(3)`) and its JSON document map to a subquery and to one
-  call per field joined by `OR` (documented). It is `STABLE` (it reads the index's statistics), so
+- ParadeDB's form by key (`pdb.more_like_this(3)`) maps to a subquery giving the document (or a
+  `jsonb_build_object` of its fields for the several-field form). It is `STABLE` (it reads the index's statistics), so
   the planner evaluates it once per execution as a stable right side (0b).
 
 ## Storage and format
@@ -490,7 +512,7 @@ None. `score_stop_words` is a catalog option read at query time, not stored in i
 - Highlights: the marks are a function of the row's text, the field's analysis and the query, and
   equal a brute reference (`highlight::brute`, behind `oracle` and `cfg(test)`, which enumerates
   every chain of every node over the row's positions, keeps the minimal intervals as QL's table
-  says, and collects their witnesses by the rules above, sharing no code with `span::witnesses`); a row that the scan
+  says, and marks as Lead's rules above say, through QL's `span::brute`, never `span::intervals`); a row that the scan
   returns always has its match marked, because the highlight evaluates the query with the same
   `Matcher` the recheck uses.
 - Variants: `rescore` equals 0a's oracle (`Eval::score`, dis-max included) bit for bit given the
@@ -517,10 +539,11 @@ Ids with a page each in `pg/docs/errors/<id>.md`:
 | `field-ambiguous` | 42702 | `index` with several text fields and no `field` (`tokenize`, `explain_query`, `score_inspect`, `more_like_this`) | DETAIL lists the fields; pass `field => '<name>'` |
 | `tokenize-options-with-index` | 22023 | analysis options beside `index` | drop the options or the index |
 | `score-option-out-of-range` | 22023 | `k1`, `b` or `dense_ratio` outside its domain | DETAIL: the domain |
-| `score-option-conflict` | 22023 | `term_add` with `term_replace` | keep one |
+| `score-option-conflict` | 22023 | `term_add` with `term_replace`, or either beside a `DisMax` in the scan's predicate | keep one; term edits can't be combined with `bitbm25.disjunction_max` |
 | `score-option-not-constant` | 42601 | a score option that is not a constant or an external parameter | pass a literal or a `$n` parameter |
 | `score-options-differ` | 42601 | two `score` calls on one relation with different `dense_ratio`, `term_add` or `term_replace` | DETAIL: the two calls' options; write them identically (only `k1` and `b` may differ) |
 | `snippet-option-invalid` | 22023 | `max_num_chars < 1`, negative `limit`/`offset`, `sort_by` not `score` or `position` | DETAIL: the valid values |
+| `mlt-terms-dropped` | (NOTICE) | selected terms no source word reproduces through the search analyzer | DETAIL: how many and why; the docs page explains the analyzer cases |
 | `mlt-option-invalid` | 22023 | a negative count or `min_doc_frequency > max_doc_frequency` | DETAIL: the values |
 
 `score-unbound` (0b) covers `max_score`, variants and `explain_score` outside a scan. Every HINT
@@ -599,8 +622,7 @@ workloads (top 10, 1 and 8 clients, Wikipedia) against pg_search where it has th
 
 Part A owns: `src/highlight.rs` (QL and Analysis edited it in wave 2; this piece now owns it; Query
 shape adds only an arm for `AtLeast`, marking every child as `OR` does, which is the rule this piece
-wants and stays), `src/span.rs` (QL's, merged; Query shape edits only `span::shape`, to ignore `Boost`): the per-node
-evaluation made generic over a carried payload, and `span::witnesses`,
+wants and stays),
 `src/explain.rs` (new: `explain_query`'s engine half over `expand` and `Search::stats`),
 `tests/functions.rs`, and one `mod` line each in `src/lib.rs` and `pg/src/lib.rs` per new module
 (trivial merges, as wave 2's pieces added theirs); in `pg/`: `src/sql.rs` (0b's declarations of `verify`,
@@ -638,7 +660,7 @@ How the payload is represented inside `span.rs`'s evaluation; fragment-building 
 ## Calls made without the user
 
 1. **Highlights follow Lead and 0a** (every positive part marks, matched or not, inside a matching
-   row; spans mark witnesses); fuzzy matches are marked, which ParadeDB doesn't do.
+   row; spans mark Lead's intervals); fuzzy matches are marked, which ParadeDB doesn't do.
 2. **Snippets follow what pg_search does, Tantivy's code**: windows in bytes (ParadeDB's docs say
    characters), overlap-only merges, `1/(1+df)` per mark; standalone calls count marks.
 3. **Scoring variants are per-call arguments, not GUCs**: the foundation's table names a GUC as the
@@ -661,6 +683,11 @@ How the payload is represented inside `span.rs`'s evaluation; fragment-building 
    highlight whose `==>` lies outside the places listed there needs `query =>`.
 10. **Inspection functions return `jsonb` and a `_text` twin**, and `explain_query` returns parse
    errors as data rather than raising.
+11. **`more_like_this` writes surface words**, so a selected term that no word reproduces through a
+    different search analyzer is dropped with a NOTICE, and its scores use real `tf` where
+    pg_search's use `tf = 1`; rows match for the same terms.
+12. **Span highlights mark Lead's whole intervals** (the gap words of `"a _ b"` included), not only
+    the matched words.
 
 ## Revision 2: what changed and why
 
@@ -706,3 +733,16 @@ reads the scan only when it equals every scored field's, decided at binding. Min
 function's markers, the oracle test's overrides through field params, 0b's refusal of
 `score_stop_words` removed, `score-option-not-constant` as 42601, `read_bytes` as Analysis's prefix,
 pseudo-leaves listed in `explain_score`.
+
+## Revision 5: what changed and why
+
+Codex round 4 (NOT ALIGNED, 8 blocking): an explicit `query` on an index field is bound to the
+field's analysis too; a document is identified by its row source (range-table entry and level),
+references follow subquery and CTE outputs, and a right side is used only when it can be evaluated at
+the call's level; span marks are Lead's `collect_span_marks` (whole participating intervals, witness
+queries for relations, built from `span::intervals`, so `src/span.rs` isn't edited); `rescore` takes
+statistics for the edit terms from a statistics-only search; `more_like_this` gets a several-field
+form with joint selection, a NOTICE for terms it can't write, and its `tf` difference from pg_search
+stated (calls 11 and 12); snippets are Tantivy's fragments exactly. Minors: `tokenize`'s one marker,
+`max_score`'s cursor reordered by score, a catalog-time jsonb path parser, `score-option-conflict`'s
+`DisMax` case.
