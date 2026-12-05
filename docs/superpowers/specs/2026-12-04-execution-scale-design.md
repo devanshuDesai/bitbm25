@@ -627,7 +627,8 @@ Every default must pass the per-wave gate; one that doesn't ships off, with its 
 
 DETAIL carries the facts (the column and its kind; the two indexes and the differing setting). Each
 id has its page in `pg/docs/errors/<id>.md`; HINTs end with `See bitbm25 error <id>.` (0b's `Diag`).
-A bad `prewarm` argument raises 0b's `not-a-bitbm25-index` through `open_bitbm25_index`.
+A bad `prewarm` index raises 0b's `not-a-bitbm25-index` through `open_bitbm25_index`; a `mode`
+other than `cache` or `all` raises 0b's `invalid-input`.
 
 ## Speed risks and gate workloads
 
@@ -722,8 +723,8 @@ exact whatever the grouping, only pruning depends on it); retrieving workers' co
 
 1. **Per-piece gates count instructions; the wall-clock gate runs once per wave** on a dedicated
    Linux host when one exists (else the paused laptop, marked as such).
-2. **Count, aggregate and multi-source plans stay serial**, and so do partitioned plans that use
-   scores; parallel aggregates come from Postgres's own partial aggregation over our parallel row
+2. **Count, aggregate and multi-source plans stay serial**, and so do partitioned plans and joins
+   that use scores; parallel aggregates come from Postgres's own partial aggregation over our parallel row
    scan, and counts over partitioned tables run Postgres's Aggregate over the Append.
 3. **Per-partition statistics by default** (TIN's), global as an option.
 4. **`partition_by` instead of a per-column value index** for 0a's selective-filter follow-up: it
