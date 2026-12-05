@@ -105,9 +105,8 @@ the primary as `apple~2^3`.
 [lead-book] boost.md: "TIN collects scoring terms from the whole query and adds their weights when
 a term occurs in multiple branches", and Lead's `collect_score_terms` pushes one entry per scoring
 occurrence with the product of the boosts above it, which `compile_scoring_terms` sums per term.
-This piece makes that the engine's rule for every leaf **once foundation revision 5 carries it**
-(see "Foundation amendment requested"; until then 0a's first-occurrence rule stays, and every use of
-"the additive rule" below, in the tests and the SQL oracle, reads as the first-occurrence rule):
+This is the engine's rule for every leaf (foundation revision 5, approved by the user on 2026-12-05;
+see "Foundation amendment"):
 
 > A leaf's weight for a distinct positive term `t` is the sum, over the positive scoring
 > occurrences of `t` in the leaf's query (QL's scoring list: plain terms and phrase words wherever
@@ -789,7 +788,7 @@ bitmap TIDs and id lists are merged (sorted merge or hash); the probe batch size
 which `BitmapHeapPath` to take when several tie; the greedy cover's tie handling beyond the order
 given.
 
-## Foundation amendment requested
+## Foundation amendment (approved by the user, 2026-12-05)
 
 The additive weight rule changes one outcome the foundation states: "One `==>` on a one-field index
 scores exactly as today" ("Statistics and scoring", Consequences) holds for every query that names
@@ -797,19 +796,18 @@ each term once, but not for one that repeats a term (`apple apple` scores twice 
 foundation says a piece that must change what it freezes "comes back here first", so this spec asks
 for revision 5 of the foundation to add, under "Weights and constant scores": *a leaf's weight for a
 term is the sum over its positive scoring occurrences of the product of the boosts above each (TIN's
-rule, Lead's `compile_scoring_terms`); a query that names each term once scores as today.* The
-builder implements the additive rule only once revision 5 carries it; until then, and if the user
-declines, `positive_weighted` keeps 0a's first-occurrence rule (the frozen one), everything else in
-this spec is unchanged, and these differences from TIN go to the README: `"craft beer"^3 OR (craft NEAR/5 beer)` weighs 3, not 4;
-`"to be or not to be"^2` weighs `to` 2, not 4; `ANY (ARRAY['apple', 'apple pie'])` weighs `apple` 1.
+rule, Lead's `compile_scoring_terms`); a query that names each term once scores as today.* The user
+approved it on 2026-12-05 ("a term written twice counts twice"). The engine change lands in 0a's
+`positive_weighted`/one-leaf fast path, where repeated terms fold into one term with the summed weight,
+so it costs no speed; examples: `"craft beer"^3 OR (craft NEAR/5 beer)` weighs `craft` 4, and
+`"to be or not to be"^2` weighs `to` 4.
 
 ## Calls made without the user
 
 1. **TIN's additive weights replace first-occurrence weights** for every leaf, including the
    Python host's `Query::parse`: a term written twice weighs twice. This follows TIN and Lead (and
    Lucene's summing of clauses) and leaves every query that names each term once unchanged. It
-   changes today's scores for queries that repeat a term, so it waits for the foundation amendment
-   above (the user's decision); until then 0a's first-occurrence rule stays.
+   changes today's scores for queries that repeat a term; approved by the user on 2026-12-05.
 2. **Negative boosts are TINQL `^-N`** (down to -10000), a superset of TIN; factors above 10000
    stay an error, as in TIN.
 3. **Constant score is TINQL `^=c` around the whole query**, Lucene's syntax, a superset of TIN;
