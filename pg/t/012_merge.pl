@@ -6,6 +6,7 @@ use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
+use File::Path qw(rmtree);
 
 my $node = PostgreSQL::Test::Cluster->new('merge');
 $node->init;
@@ -49,6 +50,13 @@ is(scalar(@files), $segments, "retired_cache_files_deleted: $segments segments, 
 my @scratch = glob($node->data_dir . '/base/pgsql_tmp/*bitbm25*');
 is(scalar(@scratch), 0, 'scratch_dir_empty_after');
 check('after a large merge');
+
+# vacuum_merge_seeds_cache: a merge writes its output's cache file, before any query
+rmtree($node->data_dir . '/bitbm25_cache');
+$sql->("INSERT INTO t SELECT $rows FROM generate_series(150001, 160000) g; VACUUM t;");
+my @seeded = glob($node->data_dir . '/bitbm25_cache/*/*/*/*.seg');
+cmp_ok(scalar(@seeded), '>=', 1, 'vacuum_merge_seeds_cache: the merged segment is mapped without a query');
+check('after a seeded merge');
 
 # over_budget_merge_skipped
 $sql->("INSERT INTO t SELECT $rows FROM generate_series(200001, 240000) g;");

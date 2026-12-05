@@ -102,7 +102,6 @@ pub(crate) fn open_view(rel: &PgRelation) -> View {
 }
 
 fn open(rel: &PgRelation, with_pending: bool) -> View {
-    cache::check_stamp_file();
     let meta = read_meta(rel);
     let desc = crate::descriptor::read_descriptor(rel, &meta); // refuses another analysis version
     let m = read_manifest(rel, &meta);

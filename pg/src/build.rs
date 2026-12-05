@@ -275,5 +275,6 @@ pub(crate) fn publish(index: &PgRelation, path: &PathBuf, seg: &Segment) {
     let (chain, crc, claims) = w.finish().unwrap_or_else(|e| crate::diag::raise_io("write a bitbm25 segment chain", e));
     let info = seg.info();
     let entry = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
-    swap(index, Delta::AddSegment { seg: entry, flushed: None, claims });
+    swap(index, Delta::AddSegment { seg: entry.clone(), flushed: None, claims });
+    crate::cache::seed(index, &entry, Some(path)); // the first query maps it, builds nothing
 }

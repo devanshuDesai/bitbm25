@@ -87,7 +87,10 @@ impl<W: Write> Write for Crc<W> {
 }
 
 /// The segment, mapped from its cache file, built from its pages first if there is none.
+/// (The stamp is checked here, where a file is read or made, not at every view: a backend
+/// whose segments are all mapped touches no file.)
 pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Segment {
+    check_stamp_file();
     let path = segment_path(rel, incarnation, e);
     for _ in 0..8 {
         match Segment::open(&path) {
@@ -108,21 +111,53 @@ pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Se
     crate::diag::raise_io(&format!("build bitbm25 cache file {}", path.display()), io::Error::other("it kept disappearing"))
 }
 
+/// Writes a just-published segment's cache file, so that no first query builds it: copied from
+/// `src`, a local file of the same bytes (a build's), or else from the pages. Best effort: `ensure`
+/// builds whatever this leaves, and a cache file is never needed for correctness.
+pub(crate) fn seed(rel: &PgRelation, e: &SegmentEntry, src: Option<&Path>) {
+    check_stamp_file();
+    let incarnation = crate::page::meta::read_meta(rel).incarnation;
+    let path = segment_path(rel, incarnation, e);
+    if path.exists() {
+        return;
+    }
+    let _ = match src {
+        Some(src) => copy_in(src, &path),
+        None => build(rel, e, &path),
+    };
+}
+
+/// A temporary name beside `path`, removed on drop unless renamed.
+struct Temp(PathBuf);
+impl Temp {
+    fn beside(path: &Path) -> Temp {
+        let mut rand = [0u8; 4];
+        // SAFETY: a buffer of the size asked for.
+        unsafe { pg_sys::pg_strong_random(rand.as_mut_ptr().cast(), 4) };
+        Temp(PathBuf::from(format!("{}.tmp.{}.{:08x}", path.display(), std::process::id(), u32::from_le_bytes(rand))))
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Copies `src` (APFS clones it, Linux copies in the kernel) and renames it into place, synced.
+fn copy_in(src: &Path, path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path.parent().expect("a file in a directory"))?;
+    let tmp = Temp::beside(path);
+    fs::copy(src, &tmp.0)?;
+    File::open(&tmp.0)?.sync_all()?;
+    fs::rename(&tmp.0, path)
+}
+
 /// Copies the segment's pages into a temporary file, checks it, syncs it, renames it into place.
 fn build(rel: &PgRelation, e: &SegmentEntry, path: &Path) -> io::Result<()> {
     fs::create_dir_all(path.parent().expect("a file in a directory"))?;
-    let mut rand = [0u8; 4];
-    // SAFETY: a buffer of the size asked for.
-    unsafe { pg_sys::pg_strong_random(rand.as_mut_ptr().cast(), 4) };
-    let tmp = PathBuf::from(format!("{}.tmp.{}.{:08x}", path.display(), std::process::id(), u32::from_le_bytes(rand)));
     // removed however the build ends (a cancel unwinds through here), unless it was renamed
-    struct Temp<'a>(&'a Path);
-    impl Drop for Temp<'_> {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(self.0);
-        }
-    }
-    let _temp = Temp(&tmp);
+    let temp = Temp::beside(path);
+    let tmp = &temp.0;
     (|| {
         let mut w = Crc(BufWriter::new(File::create(&tmp)?), crc32fast::Hasher::new());
         match copy_chain(rel, &e.chain, Kind::Segment, &mut w) {

@@ -63,14 +63,14 @@ mod tests {
     fn cache_bytes_counts_the_cache_files() {
         let idx = index(3000);
         let meta = crate::page::meta::read_meta(&idx);
-        assert_eq!(Spi::get_one::<i64>("SELECT bitbm25.cache_bytes('t_idx'::regclass)").unwrap(), Some(0), "nothing mapped yet");
-        let _ = open_view(&idx); // maps every segment, making its cache file
-        let files: u64 = crate::testing::manifest_of("t_idx")
-            .segments
-            .iter()
-            .map(|e| std::fs::metadata(crate::cache::segment_path(&idx, meta.incarnation, e)).unwrap().len())
-            .sum();
+        // the build wrote every segment's cache file: no first query builds one
+        let paths: Vec<_> = crate::testing::manifest_of("t_idx").segments.iter().map(|e| crate::cache::segment_path(&idx, meta.incarnation, e)).collect();
+        let files: u64 = paths.iter().map(|p| std::fs::metadata(p).expect("seeded by the build").len()).sum();
         assert!(files > 0);
+        assert_eq!(Spi::get_one::<i64>("SELECT bitbm25.cache_bytes('t_idx'::regclass)").unwrap(), Some(files as i64));
+        // a missing one is built on demand, as before
+        std::fs::remove_file(&paths[0]).unwrap();
+        let _ = open_view(&idx);
         assert_eq!(Spi::get_one::<i64>("SELECT bitbm25.cache_bytes('t_idx'::regclass)").unwrap(), Some(files as i64));
     }
 
