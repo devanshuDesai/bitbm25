@@ -689,6 +689,12 @@ How the payload is represented inside `span.rs`'s evaluation; fragment-building 
 12. **Span highlights mark Lead's whole intervals** (the gap words of `"a _ b"` included), not only
     the matched words.
 
+## Revision history
+
+The sections below record each round's changes; where a later revision replaced a mechanism (the
+witness payload in `span.rs`, replaced by Lead's interval marks in revision 5), the body above is
+current.
+
 ## Revision 2: what changed and why
 
 Grok round 1 (NOT ALIGNED, 10 blocking): highlights mark every positive part, as Lead's
