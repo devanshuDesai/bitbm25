@@ -929,6 +929,31 @@ mod order {
         assert_eq!(got, want);
     }
 
+    /// A cursor's batches end with their last group of the first key whole, plus the row after it
+    /// (one pass for a host that sorts groups, `LIMIT` above an Incremental Sort): every pull is
+    /// still a prefix of the order, across parts, NULLs, either direction and later keys.
+    #[test]
+    fn grouped_batches_are_prefixes() {
+        let s = schema();
+        let rows: Vec<Row> = (0..3_000u64)
+            .map(|i| {
+                let text = if i % 3 == 0 { "a b" } else { "a" };
+                let v = if i % 41 == 0 { Value::Null } else { Value::Int((i * 7 % 37) as i64) };
+                Row { id: i * 2 + 1, texts: vec![Some(text.split(' ').map(String::from).collect()), None], values: vec![v, Value::Null, Value::Null, Value::Null], excluded: i % 97 == 0 }
+            })
+            .collect();
+        let parts: Vec<Part> = rows.chunks(1_100).map(|c| build_rows(&s, c)).collect();
+        let p = Pred::Leaf { field: 0, query: Query::Or(vec![Query::Term("a".into()), Query::Term("b".into())]), weight: Weighting::Bm25 };
+        for keys in [vec![col(0, false, false)], vec![col(0, true, true)], vec![col(0, false, true), SortKey::Score], vec![SortKey::Score, col(0, false, false)]] {
+            let search = Search::new(parts.clone(), p.clone()).unwrap().order(keys.clone()).unwrap();
+            let want = oracle::search(&rows, &s, &p, &keys);
+            for n in [1, 10, 11, 80, 91, 200, 1_000, usize::MAX] {
+                let got: Vec<(u64, f32)> = search.clone().cursor().take(n).map(|h| h.unwrap()).collect();
+                same_order(&rows, &keys, &got, &want[..n.min(want.len())]);
+            }
+        }
+    }
+
     #[test]
     fn search_after_ties() {
         let s = schema();

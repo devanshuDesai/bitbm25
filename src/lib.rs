@@ -532,7 +532,7 @@ impl Search {
             check_ext(ext, self.alt(), &views(&self.parts))?;
         }
         if !self.keys.is_empty() {
-            return Ok(self.ranked_tuples(k, prune, None, None, truths)?.into_iter().map(|(t, s)| (t.id, s)).collect());
+            return Ok(self.ranked_tuples(k, prune, None, None, truths, false)?.into_iter().map(|(t, s)| (t.id, s)).collect());
         }
         let latch = self.latch();
         latch.check()?;
@@ -605,7 +605,7 @@ impl Search {
 
     /// The best `k` rows by full sort tuple, strictly after `after` and none strictly after
     /// `floor`, with their scores (and the general path's leaf results into `truths`).
-    fn ranked_tuples(&self, k: usize, prune: bool, after: Option<&SortTuple>, floor: Option<&SortTuple>, truths: Option<&mut HashMap<u64, Vec<Truth>>>) -> io::Result<Vec<(SortTuple, f32)>> {
+    fn ranked_tuples(&self, k: usize, prune: bool, after: Option<&SortTuple>, floor: Option<&SortTuple>, truths: Option<&mut HashMap<u64, Vec<Truth>>>, group: bool) -> io::Result<Vec<(SortTuple, f32)>> {
         if let Some(ext) = &self.ext {
             check_ext(ext, self.alt(), &views(&self.parts))?;
         }
@@ -614,7 +614,7 @@ impl Search {
         }
         let latch = self.latch();
         latch.check()?;
-        let mut top = TupleTop::new(self.sort_keys(), k);
+        let mut top = if group { TupleTop::grouped(self.sort_keys(), k) } else { TupleTop::new(self.sort_keys(), k) };
         search_tree(&views(&self.parts), self.alt(), prune, self.ext.as_deref(), truths, &|| latch.stopped(), &mut |seg, plan, fields, prune, truths| {
             scan::rank_tree(seg, plan, fields, scan::Ranker::Tuples { top: &mut top, after, floor }, prune, truths)
         })?;
@@ -1004,11 +1004,17 @@ fn search_tree(
     Ok(())
 }
 
-/// The best `k` rows by full sort tuple (`cmp_tuples`).
+/// The best `k` rows by full sort tuple (`cmp_tuples`). With `group`, a cursor's batch: also
+/// every other row whose first key equals the k-th's, and the first row after those, so a host
+/// sorting groups of the first key (Postgres's Incremental Sort) finds its first group whole, and
+/// knows it ended, in one pass. Either way the rows are a prefix of the order.
 pub(crate) struct TupleTop {
     pub(crate) keys: Arc<[SortKey]>,
     k: usize,
     heap: BinaryHeap<Ranked>, // the worst on top
+    group: bool,
+    tied: Vec<Ranked>,    // with `group`: rows not in `heap` whose first key is the k-th's
+    next: Option<Ranked>, // with `group`: the best row whose first key comes after the k-th's
 }
 
 struct Ranked(SortTuple, f32, Arc<[SortKey]>);
@@ -1032,12 +1038,26 @@ impl Ord for Ranked {
 
 impl TupleTop {
     fn new(keys: Arc<[SortKey]>, k: usize) -> TupleTop {
-        TupleTop { keys, k, heap: BinaryHeap::new() }
+        TupleTop { keys, k, heap: BinaryHeap::new(), group: false, tied: Vec::new(), next: None }
     }
 
-    /// The k-th tuple, once there are k.
+    /// `new` for a cursor's batch (see `group`).
+    fn grouped(keys: Arc<[SortKey]>, k: usize) -> TupleTop {
+        TupleTop { group: true, ..TupleTop::new(keys, k) }
+    }
+
+    /// The tuple no row strictly after (by its first key) can enter: the k-th, once there are k
+    /// (with `group`, the first row after the k-th's group, once there is one).
     pub(crate) fn kth(&self) -> Option<&SortTuple> {
-        self.heap.peek().filter(|_| self.heap.len() == self.k).map(|r| &r.0)
+        match self.group {
+            false => self.heap.peek().filter(|_| self.heap.len() == self.k).map(|r| &r.0),
+            true => self.next.as_ref().map(|r| &r.0),
+        }
+    }
+
+    /// Whether `a` and `b` have the same first key.
+    fn same_first(&self, a: &Ranked, b: &Ranked) -> bool {
+        self.keys.first().zip(a.0.keys.first().zip(b.0.keys.first())).is_some_and(|(k, (x, y))| cmp_key(k, x, y).is_eq())
     }
 
     pub(crate) fn push(&mut self, t: SortTuple, score: f32) {
@@ -1047,14 +1067,39 @@ impl TupleTop {
         let r = Ranked(t, score, self.keys.clone());
         if self.heap.len() < self.k {
             self.heap.push(r);
-        } else if self.heap.peek().is_some_and(|worst| r < *worst) {
-            self.heap.pop();
+            return;
+        }
+        let worst = self.heap.peek().expect("k rows");
+        if r < *worst {
+            let out = self.heap.pop().expect("k rows");
             self.heap.push(r);
+            if !self.group {
+                return;
+            }
+            let kth = self.heap.peek().expect("k rows");
+            if self.same_first(&out, kth) {
+                self.tied.push(out);
+            } else {
+                // the k-th's first key moved up: the old group now lies after it, and its best
+                // row comes before any row after that group
+                let best = self.tied.drain(..).chain([out]).min().expect("one at least");
+                self.next = Some(best);
+            }
+        } else if self.group {
+            if self.same_first(&r, worst) {
+                self.tied.push(r);
+            } else if self.next.as_ref().is_none_or(|n| r < *n) {
+                self.next = Some(r);
+            }
         }
     }
 
     fn into_sorted(self) -> Vec<(SortTuple, f32)> {
-        self.heap.into_sorted_vec().into_iter().map(|Ranked(t, s, _)| (t, s)).collect()
+        let mut all = self.heap.into_vec();
+        all.extend(self.tied);
+        all.extend(self.next);
+        all.sort_unstable();
+        all.into_iter().map(|Ranked(t, s, _)| (t, s)).collect()
     }
 }
 
@@ -1076,16 +1121,21 @@ pub(crate) fn cmp_values(a: &Value, b: &Value, desc: bool, nulls_first: bool) ->
 /// sorts first.
 pub(crate) fn cmp_tuples(keys: &[SortKey], a: &SortTuple, b: &SortTuple) -> Ordering {
     for (k, (x, y)) in keys.iter().zip(a.keys.iter().zip(&b.keys)) {
-        let o = match (k, x, y) {
-            (SortKey::Score, SortValue::Score(x), SortValue::Score(y)) => y.total_cmp(x),
-            (&SortKey::Column { desc, nulls_first, .. }, SortValue::Value(x), SortValue::Value(y)) => cmp_values(x, y, desc, nulls_first),
-            _ => Ordering::Equal,
-        };
+        let o = cmp_key(k, x, y);
         if o.is_ne() {
             return o;
         }
     }
     a.id.cmp(&b.id)
+}
+
+/// Two rows' values under one sort key: Less sorts first.
+fn cmp_key(k: &SortKey, x: &SortValue, y: &SortValue) -> Ordering {
+    match (k, x, y) {
+        (SortKey::Score, SortValue::Score(x), SortValue::Score(y)) => y.total_cmp(x),
+        (&SortKey::Column { desc, nulls_first, .. }, SortValue::Value(x), SortValue::Value(y)) => cmp_values(x, y, desc, nulls_first),
+        _ => Ordering::Equal,
+    }
 }
 
 /// The range of scores `p` can give, composed by the spec's bound rules in f64 over `rows` rows (a
@@ -1540,12 +1590,16 @@ impl Cursor {
             let floor = self.shared.as_ref().and_then(|s| s.get());
             self.truths.clear();
             let truths = (self.s.tree.is_some() || matches!(self.s.collapsed, pred::Collapsed::Or(_))).then_some(&mut self.truths);
-            match self.s.ranked_tuples(self.k, true, self.last_tuple.as_ref(), floor.as_ref(), truths) {
+            // Unbounded (no LIMIT to go by): each batch with its last group of the first key whole
+            // and the row after it (`TupleTop::grouped`), batches growing eightfold, so pulling n
+            // rows costs few passes. Bounded: k rows, as the LIMIT says, then doubling.
+            let unbounded = self.shared.is_none();
+            match self.s.ranked_tuples(self.k, true, self.last_tuple.as_ref(), floor.as_ref(), truths, unbounded) {
                 Ok(got) => {
                     self.exhausted = got.len() < self.k;
                     (self.hits, self.tuples) = got.into_iter().map(|(t, s)| ((t.id, s), t)).unzip();
                     self.pos = 0;
-                    self.k = self.k.saturating_mul(2);
+                    self.k = self.k.saturating_mul(if unbounded { 8 } else { 2 });
                 }
                 Err(e) => {
                     self.done = true;

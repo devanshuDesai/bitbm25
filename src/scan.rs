@@ -1511,6 +1511,18 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
             while rows != 0 {
                 let r = rows.trailing_zeros();
                 rows &= rows - 1;
+                // ordered by a column first: a row whose value there sorts after the limit's can't
+                // enter (nor be the row past a cursor batch's group), so it isn't scored
+                if let Ranker::Tuples { top, floor, .. } = &ranker {
+                    if let (Some(&crate::SortKey::Column { col, desc, nulls_first }), Some(limit)) = (top.keys.first(), top.kth().or(*floor)) {
+                        if let Some(crate::SortValue::Value(l)) = limit.keys.first() {
+                            let v = idx.columns.get(col as usize).map_or(Value::Null, |c| c.value((b << SHIFT | r) as usize));
+                            if crate::cmp_values(&v, l, desc, nulls_first).is_gt() {
+                                continue;
+                            }
+                        }
+                    }
+                }
                 let mut acc = 0f64;
                 s.score_node(b, r, &plan.root, plan, fields, &field_of, &mut acc);
                 let id = idx.id((b << SHIFT | r) as usize);
