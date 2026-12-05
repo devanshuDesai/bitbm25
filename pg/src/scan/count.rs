@@ -976,10 +976,24 @@ unsafe fn read_vm(heap: pg_sys::Relation, blocks: u32) -> Vec<u32> {
     let mut words = vec![0u32; blocks.div_ceil(32) as usize];
     // SAFETY: the caller's open heap; a map page is read under its share lock.
     unsafe {
-        if blocks == 0 || !pg_sys::smgrexists(pg_sys::RelationGetSmgr(heap), pg_sys::ForkNumber::VISIBILITYMAP_FORKNUM) {
+        // the map's size as vm_readbuf learns it: smgrexists only while the size isn't cached
+        // (it closes and reopens the fork, a file open per count)
+        let smgr = pg_sys::RelationGetSmgr(heap);
+        let vm = pg_sys::ForkNumber::VISIBILITYMAP_FORKNUM as usize;
+        if (*smgr).smgr_cached_nblocks[vm] == pg_sys::InvalidBlockNumber {
+            if pg_sys::smgrexists(smgr, pg_sys::ForkNumber::VISIBILITYMAP_FORKNUM) {
+                pg_sys::smgrnblocks(smgr, pg_sys::ForkNumber::VISIBILITYMAP_FORKNUM);
+            } else {
+                (*smgr).smgr_cached_nblocks[vm] = 0;
+            }
+        }
+        let mut pages = (*smgr).smgr_cached_nblocks[vm];
+        if pages > 0 && pages < blocks.div_ceil(VM_BLOCKS_PER_PAGE) {
+            pages = pg_sys::smgrnblocks(smgr, pg_sys::ForkNumber::VISIBILITYMAP_FORKNUM); // grown since
+        }
+        if blocks == 0 || pages == 0 {
             return words; // no map yet: nothing is all-visible
         }
-        let pages = pg_sys::RelationGetNumberOfBlocksInFork(heap, pg_sys::ForkNumber::VISIBILITYMAP_FORKNUM);
         let per_page = VM_BLOCKS_PER_PAGE as usize / 32; // words a map page fills
         for p in 0..pages.min(blocks.div_ceil(VM_BLOCKS_PER_PAGE)) {
             let buf = pg_sys::ReadBufferExtended(heap, pg_sys::ForkNumber::VISIBILITYMAP_FORKNUM, p, pg_sys::ReadBufferMode::RBM_NORMAL, std::ptr::null_mut());
