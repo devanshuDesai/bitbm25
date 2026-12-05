@@ -620,7 +620,8 @@ dependency); exact message wording; the internal shape of `PosNode::Span`.
 4. **Where TIN's public page and Lead disagree, Lead wins, or the superset of the two.** Lead is the
    only executable TIN reference we have, and `t/030` can only see Lead.
    - `IN WORDS a TO b` counts words from 1 (Lead's code and comment); TIN's page says positions are
-     0-based `[X, Y]`. This changes rows; the user should confirm.
+     0-based `[X, Y]`. Decided by the user on 2026-12-05: 1-based, to match Postgres's `tsvector`
+     positions (and `substring`, array subscripts) and Lead, unlike TIN's docs.
    - A boundary-spanning fuzzy literal (`wi-fi~2`) is a phrase (Lead's book); TIN's page calls it
      an error. Accepting is a superset.
    - `*` as a span operand is the whole-row interval; TIN's page uses `* NOT ENCLOSES spam`, Lead

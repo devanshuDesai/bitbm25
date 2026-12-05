@@ -171,7 +171,8 @@ field (`parse_tin` is the `collapse`, default-options form): booleans (juxtaposi
 `OR`, `AND NOT`, lists, `ALL OF`, `CONTAINS`), phrases with `_` gaps, `[...]` slots and `~N` slop,
 split words (`wi-fi` is the phrase `wi fi`), `NEAR/N`, `THEN/N`, `WITHIN N`, `ENCLOSES`,
 `ENCLOSED BY`, `OVERLAPPING` (and their `NOT` forms), `BEFORE`, `AFTER`, positional filters
-(`IN FIRST 3 WORDS`, `IN LAST 25%`, `IN MIDDLE 50%`, `IN WORDS 2 TO 4`), wildcards, fuzzy terms
+(`IN FIRST 3 WORDS`, `IN LAST 25%`, `IN MIDDLE 50%`, `IN WORDS 2 TO 4`: word 1 is the first word,
+as Postgres numbers `tsvector` positions and as Lead does; TIN's docs count from 0), wildcards, fuzzy terms
 (`t~N`, `t~P:N`; a swap costs 2 unless `TinqlOptions::fuzzy_transpositions`), `MATCHES re`,
 ranges `A TO B` and match-all `*`, with TIN's meaning (`docs/superpowers/specs/2026-12-03-query-language-design.md`).
 Boosts `^N` and `AT LEAST` are refused (`tinql-unsupported-construct`). Spans evaluate by
