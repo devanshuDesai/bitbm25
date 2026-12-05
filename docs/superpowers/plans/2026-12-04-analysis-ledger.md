@@ -43,6 +43,8 @@ Rulings recorded: `stoplist=` caps (64 KiB canonical, 10,000 words), regex windo
 - **No dataset downloads**: CJK and Thai numbers use the multilingual fixture corpus repeated; Wikipedia samples are a follow-up for the user.
 - **Merge order**: piece 1+2 before this piece (`parses_patterns`).
 - **Task 12 (pg/) waits for 0b.**
+- **CC-CEDICT stays out of release packages** (user decision, 2026-12-05): spec "Calls" 9 and README updated; `lindera-zh` remains an opt-in feature.
+- **For piece 5 (packaging):** release feature set = default + `icu` + `jieba` + `chinese-convert` + `lindera-ja` + `lindera-ko`, not `lindera-zh`.
 
 ## Task 11 results
 

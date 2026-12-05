@@ -353,14 +353,14 @@ make test fixtures.
 | mecab-ko-dic 2.1.1 | `lindera_ko` | Apache-2.0 | `ko-dic.txt` |
 | **CC-CEDICT** | `lindera_zh` | **CC BY-SA 4.0** | `cc-cedict-CC-BY-SA-4.0.txt` |
 
-Features that pull in large data are off by default; release packages enable them.
+Features that pull in large data are off by default; release packages enable all of them but `lindera-zh` (the user's decision of 2026-12-05).
 
-**CC-CEDICT is share-alike.** A build or package that enables `lindera-zh` embeds CC-CEDICT
-(© MDBG, https://cc-cedict.org/, licensed under Creative Commons Attribution-ShareAlike 4.0
-International, https://creativecommons.org/licenses/by-sa/4.0/), and must carry this attribution
-and that licence for the dictionary data; changes to the data must be shared under the same
-licence. The code is not affected. Leave `lindera-zh` out to ship without it: `jieba` and `icu`
-also cover Chinese.
+**Release packages exclude `lindera-zh`; CC-CEDICT is share-alike.** Chinese in release builds is
+covered by `jieba` and `icu`. `lindera-zh` stays an opt-in cargo feature: a build that enables it
+embeds CC-CEDICT (© MDBG, https://cc-cedict.org/, licensed under Creative Commons
+Attribution-ShareAlike 4.0 International, https://creativecommons.org/licenses/by-sa/4.0/), so it
+adds CC BY-SA 4.0 data and must carry this attribution and that licence for the dictionary data;
+changes to the data must be shared under the same licence. The code is not affected.
 
 ## License
 

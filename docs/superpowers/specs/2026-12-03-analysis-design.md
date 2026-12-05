@@ -477,9 +477,10 @@ embedding; exact messages.
 7. **Several analyses of one column in one index are deferred** to a field-selection form in
    piece 3; an expression column (`(body || '')`) meanwhile.
 8. **Option defaults never depend on the tokenizer** (TIN's rule).
-9. **CC-CEDICT (CC BY-SA 4.0) ships in release packages that enable `lindera-zh`**, with its
-   notice. The alternative is leaving `lindera_zh` out of the packages (Jieba and ICU still cover
-   Chinese). The user should confirm.
+9. **CC-CEDICT (CC BY-SA 4.0) stays out of release packages** (decided by the user on
+   2026-12-05): `lindera-zh` remains an opt-in cargo feature, and release packages leave it out;
+   Jieba and ICU cover Chinese there. A build that enables `lindera-zh` adds CC BY-SA 4.0 data and
+   must carry its attribution and share-alike notice.
 
 ## Revision 2: what changed and why
 
