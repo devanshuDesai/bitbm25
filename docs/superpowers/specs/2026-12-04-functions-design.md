@@ -493,7 +493,7 @@ ORDER BY bitbm25.score(ctid) DESC LIMIT 10;
   written term: `''`, which matches nothing.
 - Scores differ from pg_search's: Tantivy's `MoreLikeThis` builds its term queries with
   `IndexRecordOption::Basic`, which scores every matching row as if `tf = 1`; here the leaf scores
-  the foundation's BM25 with each row's real `tf`. Rows are the same for the same terms (call 8).
+  the foundation's BM25 with each row's real `tf`. Rows are the same for the same terms (call 11).
 - Several fields, selected together as Tantivy selects across fields:
   `bitbm25.more_like_this(index regclass, document jsonb, <the same options>) RETURNS jsonb` takes
   `{"field": "text", ..}` (field names as for `field`), analyzes each with its field's index
