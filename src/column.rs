@@ -1402,14 +1402,22 @@ impl ColumnData {
     }
 
     /// Row `row`'s value.
+    #[inline(always)]
     pub(crate) fn value(&self, row: usize) -> Value<'static> {
         #[cfg(test)]
         VALUE_READS.with(|n| n.set(n.get() + 1));
+        if self.code.is_none() {
+            let mut b = ColumnData::slice(&self.vals, &self.offs, row);
+            return Value::decode(&mut b).unwrap_or(Value::Null); // checked by `verify`; a corrupt value reads NULL
+        }
+        self.coded_value(row)
+    }
+
+    /// `value` of an encoded column: out of line, so the PLAIN path inlines as it did.
+    #[inline(never)]
+    fn coded_value(&self, row: usize) -> Value<'static> {
         match &self.code {
-            None => {
-                let mut b = ColumnData::slice(&self.vals, &self.offs, row);
-                Value::decode(&mut b).unwrap_or(Value::Null) // checked by `verify`; a corrupt value reads NULL
-            }
+            None => Value::Null,
             Some(c) if self.spec.multi => match self.elements(c, row) {
                 None => Value::Null,
                 Some(r) => match self.elements_of(c, r, true) {
@@ -1622,10 +1630,14 @@ impl ColumnData {
     pub(crate) fn cmp_few(&self, b: u32, op: crate::CmpOp, value: &Value, want: u64) -> Option<(u64, u64)> {
         use crate::CmpOp;
         let c = self.code.as_ref().filter(|c| c.scalar_packed)?;
-        // the constant's code through `bounds` (which checks its kind): one code, or decline
-        let k = match self.bounds(value)? {
-            (lo, hi) if hi == lo + 1 => u64::try_from(lo).ok()?,
-            _ => return None, // both float zeros
+        // the constant's code, only for a constant of the column's kind and scale (its code
+        // space); both float zeros, a NaN of other bits, wide digits: decline
+        let k = match (&self.spec.kind, value) {
+            (ColumnKind::Int, Value::Int(i)) | (ColumnKind::Timestamp | ColumnKind::TimestampTz, Value::Time(i)) => *i as u64 ^ SIGN,
+            (ColumnKind::Date, Value::Date(d)) => *d as i64 as u64 ^ SIGN,
+            (ColumnKind::Numeric { scale }, Value::Numeric(Decimal::Finite { digits, scale: s })) if s == scale => i64::try_from(*digits).ok()? as u64 ^ SIGN,
+            (ColumnKind::Float, Value::Float(x)) if *x != 0.0 && (!x.is_nan() || x.to_bits() == f64::NAN.to_bits()) => float_key(*x),
+            _ => return None,
         };
         let h = self.head(&c.elems, &self.vals, 0, b as usize)?;
         let w = h.width as usize;
