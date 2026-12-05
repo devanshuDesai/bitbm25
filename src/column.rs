@@ -1406,11 +1406,15 @@ impl ColumnData {
     pub(crate) fn value(&self, row: usize) -> Value<'static> {
         #[cfg(test)]
         VALUE_READS.with(|n| n.set(n.get() + 1));
-        if self.code.is_none() {
-            let mut b = ColumnData::slice(&self.vals, &self.offs, row);
-            return Value::decode(&mut b).unwrap_or(Value::Null); // checked by `verify`; a corrupt value reads NULL
+        match &self.code {
+            None => {
+                let mut b = ColumnData::slice(&self.vals, &self.offs, row);
+                Value::decode(&mut b).unwrap_or(Value::Null) // checked by `verify`; a corrupt value reads NULL
+            }
+            // a packed number: its code, inline (sorts and aggregates read these per row)
+            Some(c) if c.scalar_packed => self.code_at(c, row).map_or(Value::Null, |k| value_of(&self.spec.kind, k)),
+            Some(_) => self.coded_value(row),
         }
-        self.coded_value(row)
     }
 
     /// `value` of an encoded column: out of line, so the PLAIN path inlines as it did.
