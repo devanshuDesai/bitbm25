@@ -64,9 +64,9 @@ pub(crate) struct BaseDescriptor {
     pub(crate) order_option: Option<i16>,
     pub(crate) tuning: String,
     pub(crate) indexes_every_row: bool,
-    /// The analyzer of jsonb text sub-fields (the index-level options; jsonb columns take no
-    /// opclass parameters); empty without jsonb columns.
-    pub(crate) json_analyzer: String,
+    /// The settings of every jsonb text sub-field (the index-level options, resolved at build:
+    /// jsonb columns take no opclass parameters); None without jsonb columns.
+    pub(crate) json: Option<FieldDesc>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -181,6 +181,57 @@ fn opclass_of(index: &PgRelation, i: usize) -> Opclass {
     }
 }
 
+impl FieldDesc {
+    /// Index column `column`'s field settings: its opclass parameters over the index's options.
+    fn resolve(index: &PgRelation, column: i16) -> FieldDesc {
+        let f = crate::options::field_options(index, column);
+        FieldDesc {
+            column,
+            analyzer: f.analyzer.to_string(),
+            search_analyzer: f.search_analyzer.map(|a| a.to_string()).unwrap_or_default(),
+            analysis_version: bitbm25::ANALYSIS_VERSION,
+            k1: f.params.k1,
+            b: f.params.b,
+            positions: f.positions,
+            gaps: f.gaps,
+        }
+    }
+
+    fn encode(&self, w: &mut Out) {
+        w.i16(self.column);
+        w.str(&self.analyzer);
+        w.str(&self.search_analyzer);
+        w.u32(self.analysis_version);
+        w.u64(self.k1.to_bits());
+        w.u64(self.b.to_bits());
+        w.u8(self.positions as u8);
+        w.u8(matches!(self.gaps, PositionGaps::Preserve) as u8);
+    }
+
+    fn decode(r: &mut In) -> FieldDesc {
+        FieldDesc {
+            column: r.i16(),
+            analyzer: r.str(),
+            search_analyzer: r.str(),
+            analysis_version: r.u32(),
+            k1: f64::from_bits(r.u64()),
+            b: f64::from_bits(r.u64()),
+            positions: r.u8() != 0,
+            gaps: if r.u8() != 0 { PositionGaps::Preserve } else { PositionGaps::Collapse },
+        }
+    }
+
+    /// The engine's spec of a field with these settings.
+    fn spec(&self) -> FieldSpec {
+        let parse = |a: &str| a.parse::<bitbm25::Analyzer>().unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        let mut s = FieldSpec::new(parse(&self.analyzer));
+        s.search_analyzer = (!self.search_analyzer.is_empty()).then(|| parse(&self.search_analyzer));
+        s.params = Params { k1: self.k1, b: self.b };
+        (s.positions, s.gaps) = (self.positions, self.gaps);
+        s
+    }
+}
+
 impl BaseDescriptor {
     /// Resolves an index's definition: one field per text column, one column per keyword or
     /// typed column, and the jsonb columns (refusing what bitbm25 can't cover).
@@ -199,19 +250,7 @@ impl BaseDescriptor {
             let column = i as i16 + 1;
             names.push(name.clone());
             match opclass_of(index, i) {
-                Opclass::Text => {
-                    let f = crate::options::field_options(index, column);
-                    fields.push(FieldDesc {
-                        column,
-                        analyzer: f.analyzer.to_string(),
-                        search_analyzer: f.search_analyzer.map(|a| a.to_string()).unwrap_or_default(),
-                        analysis_version: bitbm25::ANALYSIS_VERSION,
-                        k1: f.params.k1,
-                        b: f.params.b,
-                        positions: f.positions,
-                        gaps: f.gaps,
-                    });
-                }
+                Opclass::Text => fields.push(FieldDesc::resolve(index, column)),
                 Opclass::Json => json_columns.push(column),
                 Opclass::Keyword => {
                     let multi = match t {
@@ -241,8 +280,8 @@ impl BaseDescriptor {
             }
         });
         let indexes_every_row = !columns.is_empty() || !json_columns.is_empty();
-        let json_analyzer = if json_columns.is_empty() { String::new() } else { o.analyzer.to_string() };
-        BaseDescriptor { fields, columns, json_columns, order_option, tuning: o.tuning, indexes_every_row, json_analyzer }
+        let json = (!json_columns.is_empty()).then(|| FieldDesc::resolve(index, 0));
+        BaseDescriptor { fields, columns, json_columns, order_option, tuning: o.tuning, indexes_every_row, json }
     }
 
     /// The base fingerprint: FNV-1a 64 over the encoding (std has no stable hash).
@@ -256,14 +295,7 @@ impl BaseDescriptor {
         let mut w = Out(o);
         w.u32(self.fields.len() as u32);
         for f in &self.fields {
-            w.i16(f.column);
-            w.str(&f.analyzer);
-            w.str(&f.search_analyzer);
-            w.u32(f.analysis_version);
-            w.u64(f.k1.to_bits());
-            w.u64(f.b.to_bits());
-            w.u8(f.positions as u8);
-            w.u8(matches!(f.gaps, PositionGaps::Preserve) as u8);
+            f.encode(&mut w);
         }
         w.u32(self.columns.len() as u32);
         for c in &self.columns {
@@ -281,22 +313,14 @@ impl BaseDescriptor {
         w.i16(self.order_option.unwrap_or(0));
         w.str(&self.tuning);
         w.u8(self.indexes_every_row as u8);
-        w.str(&self.json_analyzer);
+        w.u8(self.json.is_some() as u8);
+        if let Some(f) = &self.json {
+            f.encode(&mut w);
+        }
     }
 
     fn decode(r: &mut In) -> BaseDescriptor {
-        let fields = (0..r.u32())
-            .map(|_| FieldDesc {
-                column: r.i16(),
-                analyzer: r.str(),
-                search_analyzer: r.str(),
-                analysis_version: r.u32(),
-                k1: f64::from_bits(r.u64()),
-                b: f64::from_bits(r.u64()),
-                positions: r.u8() != 0,
-                gaps: if r.u8() != 0 { PositionGaps::Preserve } else { PositionGaps::Collapse },
-            })
-            .collect();
+        let fields = (0..r.u32()).map(|_| FieldDesc::decode(r)).collect();
         let columns = (0..r.u32())
             .map(|_| ColumnDesc {
                 column: r.i16(),
@@ -311,8 +335,8 @@ impl BaseDescriptor {
         let order_option = Some(r.i16()).filter(|&c| c != 0);
         let tuning = r.str();
         let indexes_every_row = r.u8() != 0;
-        let json_analyzer = r.str();
-        BaseDescriptor { fields, columns, json_columns, order_option, tuning, indexes_every_row, json_analyzer }
+        let json = (r.u8() != 0).then(|| FieldDesc::decode(r));
+        BaseDescriptor { fields, columns, json_columns, order_option, tuning, indexes_every_row, json }
     }
 }
 
@@ -477,20 +501,10 @@ impl Descriptor {
 
     /// The engine's schema: every field and column, the order field, and the identity.
     pub(crate) fn engine_schema(&self) -> bitbm25::Schema {
-        let parse = |a: &str| a.parse::<bitbm25::Analyzer>().unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
-        let mut fields: Vec<FieldSpec> = self
-            .base
-            .fields
-            .iter()
-            .map(|f| {
-                let mut s = FieldSpec::new(parse(&f.analyzer));
-                s.search_analyzer = (!f.search_analyzer.is_empty()).then(|| parse(&f.search_analyzer));
-                s.params = Params { k1: f.k1, b: f.b };
-                (s.positions, s.gaps) = (f.positions, f.gaps);
-                s
-            })
-            .collect();
-        fields.extend(self.paths.iter().map(|_| FieldSpec::new(parse(&self.base.json_analyzer))));
+        let mut fields: Vec<FieldSpec> = self.base.fields.iter().map(FieldDesc::spec).collect();
+        if let Some(j) = &self.base.json {
+            fields.extend(self.paths.iter().map(|_| j.spec()));
+        }
         let mut columns: Vec<ColumnSpec> = self.base.columns.iter().map(|c| ColumnSpec::new(c.kind.clone(), c.multi)).collect();
         columns.extend(self.paths.iter().flat_map(|p| Self::path_columns(p).into_iter().map(|k| ColumnSpec::new(k, false))));
         let mut s = bitbm25::Schema::new(self.id(), fields, columns);
@@ -584,7 +598,7 @@ pub(crate) fn read_descriptor(rel: &PgRelation, meta: &crate::page::meta::Meta) 
     crate::testing::count_descriptor_read();
     let bytes = crate::page::chain::read_chain(rel, &meta.schema, crate::page::stamp::Kind::Schema).unwrap_or_else(|e| crate::page::chain::stamp_mismatch_error(e));
     let d = Arc::new(Descriptor::decode(bytes.as_ref()));
-    if d.base.fields.iter().any(|f| f.analysis_version != bitbm25::ANALYSIS_VERSION) {
+    if d.base.fields.iter().chain(&d.base.json).any(|f| f.analysis_version != bitbm25::ANALYSIS_VERSION) {
         crate::view::reindex_needed();
     }
     CACHE.with(|c| {

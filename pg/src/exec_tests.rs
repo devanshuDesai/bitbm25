@@ -609,6 +609,27 @@ mod tests {
         }
     }
 
+    /// Codex r5 blocking 3: a jsonb text sub-field takes the index's k1, b and analysis, stored
+    /// with the index: its scores equal a text index's with the same options, and changing k1
+    /// needs REINDEX.
+    #[pg_test(error = "run REINDEX after changing k1, b or analysis options")]
+    fn json_fields_take_index_options() {
+        Spi::run(
+            "CREATE TABLE jo (id int, meta jsonb, body text);
+             INSERT INTO jo SELECT i, jsonb_build_object('t', repeat('pad ', i % 7) || CASE WHEN i % 3 = 0 THEN 'apple' ELSE 'pear' END), repeat('pad ', i % 7) || CASE WHEN i % 3 = 0 THEN 'apple' ELSE 'pear' END FROM generate_series(1, 60) i;
+             CREATE INDEX jo_j ON jo USING bitbm25 (meta) WITH (k1 = 0.4, b = 0.1);
+             CREATE TABLE tx AS SELECT id, body FROM jo; CREATE INDEX tx_t ON tx USING bitbm25 (body) WITH (k1 = 0.4, b = 0.1)",
+        )
+        .unwrap();
+        let scores = |sql: &str| -> Vec<String> { Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect()) };
+        let json = scores("SELECT id || ':' || bitbm25.score(ctid) FROM jo WHERE meta->>'t' ==> 'apple' ORDER BY bitbm25.score(ctid) DESC, id");
+        let text = scores("SELECT id || ':' || bitbm25.score(ctid) FROM tx WHERE body ==> 'apple' ORDER BY bitbm25.score(ctid) DESC, id");
+        assert!(!json.is_empty());
+        assert_eq!(json, text, "the sub-field scores with k1 = 0.4, b = 0.1");
+        Spi::run("ALTER INDEX jo_j SET (k1 = 0.9)").unwrap();
+        Spi::run("SELECT id FROM jo WHERE meta->>'t' ==> 'apple'").unwrap();
+    }
+
     #[pg_test]
     fn text_array_field() {
         Spi::run(
@@ -650,6 +671,16 @@ mod tests {
         Spi::run("CREATE FUNCTION label_of(i int) RETURNS text VOLATILE LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT label FROM lt WHERE id = i); END $$").unwrap();
         assert_eq!(ids_of("SELECT id FROM lt WHERE body ==> 'fruit' AND (body ==> label_of(id)) IS TRUE ORDER BY id"), want);
         assert_eq!(ids_of("SELECT id FROM lt WHERE body ==> 'fruit' AND body ==> label_of(1) ORDER BY id"), ids_of("SELECT id FROM lt WHERE position(label_of(1) IN body) > 0 ORDER BY id"), "a volatile query isn't pushed");
+    }
+
+    /// Codex r5 blocking 1: two equal occurrences of a per-row `==>` keep one ordinal each, so a
+    /// volatile query is evaluated once per occurrence, as Postgres would (`x`, then `y`).
+    #[pg_test]
+    fn equal_volatile_leaves_distinct() {
+        Spi::run("CREATE TABLE vt (id int, body text); INSERT INTO vt VALUES (1, 'y fruit'); CREATE INDEX ON vt USING bitbm25 (body); CREATE SEQUENCE vs").unwrap();
+        Spi::run("CREATE FUNCTION xy() RETURNS text VOLATILE LANGUAGE sql AS $$ SELECT CASE WHEN nextval('vs') % 2 = 1 THEN 'x' ELSE 'y' END $$").unwrap();
+        let n = Spi::get_one::<i64>("SELECT count(*) FROM vt WHERE body ==> 'fruit' AND (COALESCE(body ==> xy(), false) OR (body ==> xy()) IS TRUE)").unwrap().unwrap();
+        assert_eq!(n, 1, "the second occurrence calls xy() again and matches y");
     }
 
     /// Each outer row's query reaches the inner scan: as a parameter of a lateral subquery
@@ -755,6 +786,20 @@ mod tests {
         let mut want: Vec<(String, f64)> = leaf_rows.clone();
         want.extend(note.iter().filter(|c| !leaf_rows.iter().any(|r| &r.0 == *c)).map(|c| (c.clone(), 0.0)));
         same(&got(q), &want, true);
+    }
+
+    /// Codex r5 blocking 2: the matcher would compute index expressions on rows row-level
+    /// security hides (here a division by zero); it is refused instead.
+    #[pg_test(error = "a matcher scan over an expression index under row-level security is not supported yet")]
+    fn matcher_refused_on_expression_index_under_rls() {
+        Spi::run(
+            "CREATE TABLE rx (n int, note text); INSERT INTO rx SELECT i % 5, 'n' FROM generate_series(1, 50) i;
+             CREATE INDEX rx_idx ON rx USING bitbm25 (((100 / n)::text)) WHERE n <> 0;
+             ALTER TABLE rx ENABLE ROW LEVEL SECURITY; CREATE POLICY nz ON rx USING (n <> 0);
+             CREATE ROLE bitbm25_rx; GRANT SELECT ON rx TO bitbm25_rx; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_rx; SET ROLE bitbm25_rx",
+        )
+        .unwrap();
+        Spi::run("SELECT count(*) FROM rx WHERE ((100 / n)::text ==> '25') OR note = 'x'").unwrap();
     }
 
     #[pg_test]

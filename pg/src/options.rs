@@ -405,13 +405,14 @@ pub(crate) unsafe fn column_options(relopts: *mut pg_sys::local_relopts) {
 
 /// The text field at index column `attno` (1-based): its opclass parameters over the index's
 /// `WITH` options.
+/// (attno 0: the index-level options alone, as jsonb sub-fields take them)
 pub(crate) fn field_options(index: &PgRelation, attno: i16) -> FieldOptions {
     let o = from_relation(index);
     let r = index_raw(index);
     // SAFETY: the index's per-column options, built by our options procs (or null).
     let field = unsafe {
         let all = pg_sys::RelationGetIndexAttOptions(index.as_ptr(), false);
-        if all.is_null() { std::ptr::null() } else { (*all.add(attno as usize - 1)).cast::<FieldRaw>().cast_const() }
+        if all.is_null() || attno == 0 { std::ptr::null() } else { (*all.add(attno as usize - 1)).cast::<FieldRaw>().cast_const() }
     };
     let fstr = |offset: fn(&FieldRaw) -> i32| -> Option<&str> {
         if field.is_null() {
