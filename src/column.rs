@@ -718,7 +718,11 @@ pub(crate) struct DictPlan<'d> {
 pub(crate) fn encode(spec: &ColumnSpec, src: &dyn Source, dict: Option<&DictPlan>, pick: Pick, out: [&mut dyn Write; 4]) -> io::Result<[u16; 4]> {
     let [w_offs, w_vals, w_soffs, w_sums] = out;
     let rows = src.len();
-    let tag = coded_tag(&spec.kind).filter(|_| !forced_plain() || pick != Pick::Smallest);
+    // by speed as well as size: a scalar int, date, timestamp or numeric column stays PLAIN by
+    // choice (its fixed-stride reads beat a packed one's per row in sorts and aggregates by about
+    // 3%); arrays, floats and keywords encode when smaller (no read they serve is slower)
+    let slower = !spec.multi && coded_tag(&spec.kind) == Some(PACKED);
+    let tag = coded_tag(&spec.kind).filter(|_| (!forced_plain() && !slower) || pick != Pick::Smallest);
     // element `j` of row `i`'s code: a dictionary's, or its kind's; a keyword the dictionary
     // lacks is corrupt input (a merge's), never coded as another
     let missing = std::cell::Cell::new(false);
@@ -1155,9 +1159,10 @@ impl ColumnData {
         }
         let p = (r - (h.nulls & ((1u64 << r) - 1)).count_ones() as usize) * w;
         let (j, sh) = (p / 64, p % 64);
-        let mut v = word(b, h.at + j * 8)? >> sh;
+        let ws = b.get(h.at + j * 8..)?;
+        let mut v = u64::from_le_bytes(*ws.first_chunk::<8>()?) >> sh;
         if sh + w > 64 {
-            v |= word(b, h.at + j * 8 + 8)? << (64 - sh);
+            v |= u64::from_le_bytes(*ws.get(8..)?.first_chunk::<8>()?) << (64 - sh);
         }
         let v = if w == 64 { v } else { v & ((1 << w) - 1) };
         Some(h.min.wrapping_add(seq.gcd.wrapping_mul(v)))
@@ -1418,6 +1423,7 @@ impl ColumnData {
     fn coded_value(&self, row: usize) -> Value<'static> {
         match &self.code {
             None => Value::Null,
+            Some(c) if c.scalar_packed => self.code_at(c, row).map_or(Value::Null, |k| value_of(&self.spec.kind, k)),
             Some(c) if self.spec.multi => match self.elements(c, row) {
                 None => Value::Null,
                 Some(r) => match self.elements_of(c, r, true) {
@@ -2274,6 +2280,14 @@ mod tests {
         assert_eq!(kind(raw(2, vec![0, 0, 10], two.clone(), vec![0, s.len() as u64], s.clone())), Some(InvalidData));
     }
 
+    /// A column built under `tag` (a scalar number column builders keep PLAIN, packed here).
+    fn build_tagged(spec: &ColumnSpec, values: &[Value<'static>], tag: u16) -> super::ColumnData {
+        let mut secs: [Vec<u8>; 4] = Default::default();
+        let [a, b, c, d] = &mut secs;
+        let tags = super::encode(spec, &super::Values(values), None, super::Pick::Tag(tag), [a, b, c, d]).unwrap();
+        super::ColumnData::from_sections(spec.clone(), false, tags, secs, values.len()).unwrap()
+    }
+
     fn kw(x: &[u8]) -> Value<'static> {
         Value::Keyword(std::borrow::Cow::Owned(x.to_vec()))
     }
@@ -2314,7 +2328,12 @@ mod tests {
     #[test]
     fn encodings_round_trip_edges() {
         for (spec, values, tag) in edge_columns() {
-            let enc = super::ColumnData::build(spec.clone(), false, &values);
+            // a scalar number column: builders keep it PLAIN (by speed); PACKED still reads
+            let scalar_number = !spec.multi && super::coded_tag(&spec.kind) == Some(super::PACKED);
+            if scalar_number {
+                assert_eq!(super::ColumnData::build(spec.clone(), false, &values).tags()[1], super::PLAIN, "{spec:?}");
+            }
+            let enc = if scalar_number && tag == super::PACKED { build_tagged(&spec, &values, super::PACKED) } else { super::ColumnData::build(spec.clone(), false, &values) };
             super::force_plain_columns(true);
             let plain = super::ColumnData::build(spec.clone(), false, &values);
             super::force_plain_columns(false);
@@ -2340,8 +2359,8 @@ mod tests {
 
     #[test]
     fn segments_carry_tags() {
-        let s = Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(K::Timestamp, false), ColumnSpec::new(K::Keyword, true)]);
-        let rows: Vec<Row> = (0..3000u64).map(|i| Row { id: i, texts: vec![Some(vec!["x".into()])], values: vec![Value::Time(i as i64 * 1_000_000), arr(vec![kw(&[b'a' + (i % 5) as u8])])], excluded: false }).collect();
+        let s = Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(K::Float, false), ColumnSpec::new(K::Keyword, true)]);
+        let rows: Vec<Row> = (0..3000u64).map(|i| Row { id: i, texts: vec![Some(vec!["x".into()])], values: vec![Value::Float(i as f64 * 0.5), arr(vec![kw(&[b'a' + (i % 5) as u8])])], excluded: false }).collect();
         let seg = build(&s, &rows);
         let mut b = Vec::new();
         seg.index().write_to(&mut b).unwrap();
@@ -2354,7 +2373,7 @@ mod tests {
         }
         let again = Segment::from_bytes(Arc::new(W(words.clone(), b.len()))).unwrap();
         again.verify_deep().unwrap();
-        assert_eq!(again.index().columns[0].tags(), [super::PLAIN, super::PACKED, super::PLAIN, super::PLAIN]);
+        assert_eq!(again.index().columns[0].tags(), [super::PLAIN, super::FLOAT_PACKED, super::PLAIN, super::PLAIN]);
         assert_eq!(again.index().columns[1].tags(), [super::PACKED, super::DICT, super::PLAIN, super::PLAIN]);
         assert_eq!(values(again.index()), want(&rows));
         // an unknown tag on a column section is Incompatible, on another section too
@@ -2378,7 +2397,7 @@ mod tests {
         let multi: Vec<Value<'static>> = (0..200).map(|i| if i % 9 == 0 { Value::Null } else { arr(vec![kw(&[b'a' + (i % 13) as u8]), Value::Null]) }).collect();
         let ints: Vec<Value<'static>> = (0..200).map(|i| if i % 9 == 0 { Value::Null } else { Value::Int(i * 1000) }).collect();
         for (spec, values) in [(ColumnSpec::new(K::Keyword, true), multi), (ColumnSpec::new(K::Int, false), ints)] {
-            let good = super::ColumnData::build(spec.clone(), false, &values);
+            let good = if spec.multi { super::ColumnData::build(spec.clone(), false, &values) } else { build_tagged(&spec, &values, super::PACKED) };
             assert_ne!(good.tags()[1], super::PLAIN);
             let secs: Vec<Vec<u8>> = good.sections().iter().map(|s| s.to_vec()).collect();
             let tags = good.tags();
@@ -2414,14 +2433,14 @@ mod tests {
     #[test]
     fn packed_filter_reads_no_values() {
         use crate::{CmpOp, Filter, Pred};
-        let s = Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(K::Int, false), ColumnSpec::new(K::Keyword, false), ColumnSpec::new(K::Float, false)]);
-        let rows: Vec<Row> = (0..5000u64).map(|i| Row { id: i, texts: vec![Some(vec!["x".into()])], values: vec![if i % 11 == 0 { Value::Null } else { Value::Int(i as i64 % 700) }, kw(&[b'a' + (i % 7) as u8]), Value::Float((i % 9) as f64 - 4.0)], excluded: false }).collect();
+        let s = Schema::new(SchemaId::default(), vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(K::Float, false), ColumnSpec::new(K::Keyword, false), ColumnSpec::new(K::Float, false)]);
+        let rows: Vec<Row> = (0..5000u64).map(|i| Row { id: i, texts: vec![Some(vec!["x".into()])], values: vec![if i % 11 == 0 { Value::Null } else { Value::Float((i % 700) as f64) }, kw(&[b'a' + (i % 7) as u8]), Value::Float((i % 9) as f64 - 4.0)], excluded: false }).collect();
         let seg = build(&s, &rows);
-        assert_eq!(seg.index().columns[0].tags()[1], super::PACKED);
+        assert_eq!(seg.index().columns[0].tags()[1], super::FLOAT_PACKED);
         let parts = vec![Part::new(seg, None)];
         for f in [
-            Filter::Cmp { col: 0, op: CmpOp::Lt, value: Value::Int(300) },
-            Filter::Cmp { col: 0, op: CmpOp::Ne, value: Value::Int(5) },
+            Filter::Cmp { col: 0, op: CmpOp::Lt, value: Value::Float(300.0) },
+            Filter::Cmp { col: 0, op: CmpOp::Ne, value: Value::Float(5.0) },
             Filter::In { col: 1, values: vec![kw(b"b"), kw(b"zz")] },
             Filter::Prefix { col: 1, prefix: b"c".to_vec() },
             Filter::Cmp { col: 2, op: CmpOp::Ge, value: Value::Float(-0.0) },
@@ -2582,11 +2601,11 @@ mod tests {
     fn code_paths_refuse_other_kinds() {
         use crate::{CmpOp, Filter};
         let ints: Vec<Value<'static>> = (0..200).map(|i| Value::Int(i * 3)).collect();
-        let col = super::ColumnData::build(ColumnSpec::new(K::Int, false), false, &ints);
+        let col = build_tagged(&ColumnSpec::new(K::Int, false), &ints, super::PACKED);
         assert_eq!(col.tags()[1], super::PACKED);
         let dec = |d: i128, sc: i16| Value::Numeric(crate::Decimal::Finite { digits: d, scale: sc });
         let nums: Vec<Value<'static>> = (0..200).map(|i| dec(i * 7, 2)).collect();
-        let num = super::ColumnData::build(ColumnSpec::new(K::Numeric { scale: 2 }, false), false, &nums);
+        let num = build_tagged(&ColumnSpec::new(K::Numeric { scale: 2 }, false), &nums, super::PACKED);
         assert_eq!(num.tags()[1], super::PACKED);
         for (c, v) in [(&col, Value::Float(100.0)), (&col, Value::Time(100)), (&col, dec(100, 0)), (&num, dec(100, 0)), (&num, dec(1000, 3)), (&num, Value::Int(5))] {
             for op in [CmpOp::Eq, CmpOp::Lt, CmpOp::Ge] {

@@ -347,6 +347,7 @@ impl Value<'_> {
 
     /// The value at the front of `b`, each keyword's bytes kept as `kw` makes them (copied, or
     /// borrowed from `b`).
+    #[inline(never)] // as 7b39232's (recursive): callers' inlining stays as it was
     fn decode_at<'b, 'o, K: Fn(&'b [u8]) -> Cow<'o, [u8]> + Copy>(b: &mut &'b [u8], depth: u32, kw: K) -> io::Result<Value<'o>> {
         fn take<'b>(b: &mut &'b [u8], n: usize) -> io::Result<&'b [u8]> {
             if b.len() < n {
