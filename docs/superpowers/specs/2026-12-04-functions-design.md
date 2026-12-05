@@ -692,7 +692,8 @@ How the payload is represented inside `span.rs`'s evaluation; fragment-building 
    matches (leaves and pushed filters), as Lead computes it over its `==>` matches, so `score /
    max_score` can stay below 1 when a heap-only qual drops the best row.
 8. **`more_like_this` returns TINQL** (a boosted list of surface words, Tantivy's boosts), not a
-   query object, and works per text field; non-text columns are left to SQL; it lands in part B
+   query object, per text field or jointly over several (its `jsonb` form); non-text columns are
+   left to SQL; it lands in part B
    because its text uses Query shape's `^`.
 9. **The highlight's statement query comes from a planner support function**, which binds `==>`
    predicates found by the search in "Binding the statement's query" (Lead's identity rule); a
