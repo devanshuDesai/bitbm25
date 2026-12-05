@@ -816,14 +816,13 @@ this spec is unchanged, and these differences from TIN go to the README: `"craft
    nested constants are refused rather than given a new engine rule.
 4. **Disjunction-max is one SQL marker function over an array of predicates**, the only function
    this piece adds to the query surface; its tie-breaker is a rewrite into frozen `Pred` nodes.
-5. **`ANY` arrays are one leaf** whose terms weigh by the additive rule (TIN's grouping), not
+5. **`ANY` arrays are one leaf** whose terms weigh by the leaf's weight rule (TIN's grouping), not
    one leaf per element; scores therefore differ from writing the elements as separate `==>`.
 6. **Several analyses of one column are expression columns over `bitbm25.alias(col, name)`**, not a
    cast type and not planner rules.
-7. **Scores across indexes are combined from per-leaf unrounded `f64` scores and rounded once**
-   (the foundation's rule, dis-max included), not Lead's per-index `f32` sum; they can still differ
-   from one multi-field index's score in the last bit when `f64` association moves a sum across an
-   `f32` boundary.
+7. **Scores across indexes replay every source's ordered contributions in the oracle's order and
+   round once** (the foundation's rule, dis-max included), not Lead's per-index `f32` sum; sources
+   keep those contributions only when a multi-source plan asks (`Search::with_contributions`).
 8. **`AT LEAST` inside a span is limited** to 64 combinations (and QL's disjoint-form limit), where
    Lead has none; past it the query is refused with a rewrite.
 9. **`AT LEAST 0 OF [..]` matches every row with at least one term**, as Lead's `evaluate` does
