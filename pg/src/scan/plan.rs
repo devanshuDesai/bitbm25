@@ -244,7 +244,7 @@ unsafe fn field_settings(index: *mut pg_sys::IndexOptInfo, left: *mut pg_sys::No
         let col = (0..(*index).nkeycolumns).find(|&c| pg_sys::match_index_to_operand(left, c, index)).map(|c| c as i16 + 1);
         match col.and_then(|c| d.base.fields.iter().find(|f| f.column == c)) {
             Some(f) => (f.analyzer.clone(), f.search_analyzer.clone(), f.k1.to_bits(), f.b.to_bits()),
-            None => (d.base.json_analyzer.clone(), String::new(), 0, 0),
+            None => d.base.json.as_ref().map_or_else(Default::default, |f| (f.analyzer.clone(), f.search_analyzer.clone(), f.k1.to_bits(), f.b.to_bits())),
         }
     }
 }
@@ -390,6 +390,13 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
                     .detail("Every row may match: a restriction the index doesn't evaluate sits beside a ==> under OR (or the only ==> is inside such a restriction).")
                     .hint("SET bitbm25.enable_matcher_scan = on (a heap scan that tests each row), or rewrite the OR so each branch has a ==> or a covered column.")
                     .raise();
+            }
+            // the matcher builds each heap row's index values before any qual runs: an index
+            // expression would run on rows row-level security hides (an error, or a leak through
+            // a non-leakproof function) — Codex r5 blocking 2
+            // ponytail: refused; evaluating the security quals before FormIndexDatum would allow it
+            if !(*rte).securityQuals.is_null() && !(*index).indexprs.is_null() {
+                unsupported("a matcher scan over an expression index under row-level security");
             }
             warn("the index can't narrow this query: a matcher scan tests every row".into());
             // until Task 15's formula: a seq scan's cost plus cpu_operator_cost x 100 per row
@@ -742,10 +749,13 @@ fn check_built_with(index: pg_sys::Oid) {
     }
 }
 
-/// Replaces each `==>` of `node` that is one of the scan's leaves by `bitbm25.leaf(S, i)`.
-unsafe fn rewrite_leaves(node: *mut pg_sys::Node, leaves: &[*mut pg_sys::Node], scan_key: i64, leaf_fn: pg_sys::Oid) -> *mut pg_sys::Node {
+/// Replaces each `==>` of `node` that is one of the scan's leaves by `bitbm25.leaf(S, i)`, each
+/// occurrence by its own ordinal (`used`: the ordinals taken, the implied ones first): two equal
+/// per-row `==>`s are two evaluations, as a volatile query needs.
+unsafe fn rewrite_leaves(node: *mut pg_sys::Node, leaves: &[*mut pg_sys::Node], used: Vec<bool>, scan_key: i64, leaf_fn: pg_sys::Oid) -> *mut pg_sys::Node {
     struct Cx<'a> {
         leaves: &'a [*mut pg_sys::Node],
+        used: std::cell::RefCell<Vec<bool>>,
         scan_key: i64,
         leaf_fn: pg_sys::Oid,
     }
@@ -758,7 +768,12 @@ unsafe fn rewrite_leaves(node: *mut pg_sys::Node, leaves: &[*mut pg_sys::Node], 
             }
             let c = &*cx.cast::<Cx>();
             if tag(node) == pg_sys::NodeTag::T_OpExpr {
-                if let Some(i) = c.leaves.iter().position(|&l| pg_sys::equal(l.cast(), node.cast())) {
+                let equal = |i: &usize| pg_sys::equal(c.leaves[*i].cast(), node.cast());
+                let mut used = c.used.borrow_mut();
+                let free = (0..c.leaves.len()).filter(|i| !used[*i]).find(equal);
+                if let Some(i) = free.or_else(|| (0..c.leaves.len()).find(equal)) {
+                    used[i] = true;
+                    drop(used);
                     let s = pg_sys::makeConst(pg_sys::INT8OID, -1, pg_sys::InvalidOid, 8, pg_sys::Datum::from(c.scan_key), false, true);
                     let n = pg_sys::makeConst(pg_sys::INT4OID, -1, pg_sys::InvalidOid, 4, pg_sys::Datum::from(i as i32), false, true);
                     let mut args = PgList::<pg_sys::Node>::new();
@@ -770,7 +785,7 @@ unsafe fn rewrite_leaves(node: *mut pg_sys::Node, leaves: &[*mut pg_sys::Node], 
             pg_sys::expression_tree_mutator_impl(node, Some(mutate), cx)
         }
     }
-    let cx = Cx { leaves, scan_key, leaf_fn };
+    let cx = Cx { leaves, used: std::cell::RefCell::new(used), scan_key, leaf_fn };
     // SAFETY: as above.
     unsafe { mutate(node, (&cx as *const Cx).cast_mut().cast()) }
 }
@@ -812,7 +827,11 @@ unsafe extern "C-unwind" fn plan_custom_path(
         let mut quals = pg_sys::extract_actual_clauses(rest.into_pg(), false).cast::<pg_sys::Node>();
         if !leaves.is_empty() && !matches_in(quals, op).is_empty() {
             let leaf_fn = super::leaf_function().expect("bitbm25.leaf exists with the extension");
-            quals = rewrite_leaves(quals, &leaves, private.scan_key, leaf_fn);
+            let mut used = vec![false; leaves.len()];
+            for &i in &private.tree.implied {
+                used[i as usize] = true;
+            }
+            quals = rewrite_leaves(quals, &leaves, used, private.scan_key, leaf_fn);
         }
         (*cs).scan.plan.qual = quals.cast();
         (*cs).custom_exprs = exprs.cast();
