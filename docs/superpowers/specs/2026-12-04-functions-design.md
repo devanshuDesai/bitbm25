@@ -1,6 +1,6 @@
 # Piece 4: Functions (highlights, snippets, tokenize, scoring controls, inspection)
 
-Date: 2026-12-04. Revision 5 (after Grok rounds 1 to 3 and Codex round 4; changes at the end). Builds on `2026-12-03-parity-foundation-design.md` (revision 4; "the
+Date: 2026-12-04. Revision 6 (after Grok rounds 1 to 3 and 5 and Codex round 4; changes at the end). Builds on `2026-12-03-parity-foundation-design.md` (revision 4; "the
 foundation"), the wave-2 specs `2026-12-03-query-language-design.md` ("QL"),
 `2026-12-03-analysis-design.md` ("Analysis") and `2026-12-03-covering-design.md`, and on its wave-3
 sibling `2026-12-04-query-shape-design.md` ("Query shape"). Names come from the built branches where
@@ -86,18 +86,24 @@ TIN's signatures ([ps-hl]); `text[]` returns each element highlighted. Semantics
   matches by itself; `NOT` and the excluded side of a negated relation mark nothing. A span marks
   what Lead's `collect_span_marks` marks (`eval.rs`): descending through gap, width and positional
   filters to the node they wrap while carrying the whole filtered expression as the *participating*
-  query, it marks, at a term, `Ordered`, `Unordered` (and its disjoint form) or `Or`, every interval
+  query, it marks, at a term, an `AllAt` (stacked tokens at one position), `Ordered`, `Unordered`
+  (and its disjoint form) or `Or`, every interval
   `span::intervals` yields for the participating query, **as a whole interval** (`"a _ b"` on `a x b`
-  marks `a x b`, Lead's `[0, 2]`); at `BEFORE`, `AFTER`, `ENCLOSES`, `ENCLOSED BY` and `OVERLAPPING`
-  it marks the kept side under the same participating query and the other side under the witness
-  query Lead builds (`b BEFORE a` becomes `After(b, participating)`, `ENCLOSES`'s little side
-  `ContainedBy(little, participating)`, and so on), so only the other side's intervals that satisfy
-  the relation are marked ([ps-hl]'s `a BEFORE b`); at the negated relations, the kept side only;
+  marks `a x b`, Lead's `[0, 2]`); at a relation it marks the kept (left) side under the same
+  participating query and the other side under the witness query Lead builds, the other side first
+  and the participating query second: for `a BEFORE b`, `b` under `After(b, participating)`; for `a
+  AFTER b`, `Before(b, participating)`; for `big ENCLOSES little`, `ContainedBy(little,
+  participating)`; for `little ENCLOSED BY big`, `Containing(big, participating)`; for `a
+  OVERLAPPING b`, `Overlapping(b, participating)`. So only the other side's intervals that satisfy
+  the relation are marked: [ps-hl]'s `highlight('b a b', query => 'a BEFORE b')` marks `a` and the
+  last `b`; at the negated relations, the kept side only;
   `*` marks nothing. QL's `Span` has every one of those relation nodes, so this needs only
   `span::intervals` (QL's, unused until now) over Span trees `highlight.rs` builds; `src/span.rs` is
   not edited. An interval `[s, e]` of inclusive positions marks the bytes from the start of the
   first token at position `s` to the end of the last token at position `e` (Lead's
-  `match_positions.rs` spans), so the text between is inside the mark. A row that doesn't match gets
+  `match_positions.rs` spans; where several tokens share a position, the smallest start and the
+  largest end among them, so a stacked or stemmed word is wrapped whole), so the text between is
+  inside the mark. A row that doesn't match gets
   no marks. Marks are ranges of the document's bytes from the analyzer's tokens (0a's
   `for_each_token`), so a stemmed match wraps the whole original word (TIN's `runs` highlights
   `running`). `highlight::brute` (below) computes the same by enumeration and checks it.
@@ -191,18 +197,24 @@ NULL:
 1. **The document's identity.** `strip_implicit_coercions(document)`, then `varnullingrels`
    cleared on every Var in it (Lead's `same_operand` and its expression case do both). A plain `Var`
    is identified by its row source: its range-table entry and query level (`varno`, `varattno`,
-   `varlevelsup`), as Postgres and Lead's `score_support` identify it, so two aliases of one table are
-   two documents; a reference through a subquery or CTE output is followed into that query's target
-   list to the expression it stands for, and identified there. Any other expression by `equal()`
+   `varlevelsup`), as Postgres and Lead's `score_support` identify it, so two aliases of one table
+   (or of one CTE) are two documents. A join-alias Var (a `USING` column) is first expanded to its
+   base Var (`flatten_join_alias_vars`). Identity always stays the outer range-table entry: a `==>`
+   inside a subquery or CTE counts only when the search reached that query **through the
+   document's own range-table entry** (the entry's `subquery`, or the CTE it names), and there the
+   document's column is translated through that query's target list to the expression it stands for;
+   a `==>` reached through another entry (another alias of the same CTE) never counts. Any other expression by `equal()`
    after the same normalization (Postgres's `equal` ignores parse locations). A jsonb sub-field
    (`meta->>'k'`, `meta #>> '{a,b}'`, a `->` chain of constant keys) is identified by its column and
    path, recognized by this piece's own catalog-time parser of those shapes (the same rule as 0b's
    `leaf_matches`, which needs an `IndexOptInfo` and so can't be called here).
 2. **Where the `==>` may be.** In the whole statement, as TIN does ("found anywhere in the same
    statement, including subqueries, CTEs, and DML"): starting at the call's query (`root->parse`,
-   then up through `root->parent_root` to the top), every query level's `WHERE` quals, every inner
-   join's `ON` quals, and the `ON` quals of an outer join on its nullable side only (a `FULL JOIN`'s
-   on neither side), as Lead's `collect_restrictions` keeps them; `MERGE`'s action quals
+   then up through `root->parent_root` to the top), every query level's `WHERE` and `HAVING` quals,
+   every inner join's `ON` quals, the `ON` quals of an outer join on its nullable side only (a `FULL
+   JOIN`'s on neither side), and the quals of a semi-join (`JOIN_SEMI`, which `pull_up_sublinks`
+   makes of an `EXISTS` or `IN` before any support function runs) for its preserved side, as Lead's
+   `collect_restrictions` keeps them; `MERGE`'s action quals
    (`mergeActionList`, and `mergeJoinCondition` on Postgres 17+); `ON CONFLICT .. WHERE`
    (`onConflict->onConflictWhere`); and, recursively, every subquery reachable from those: subquery
    range-table entries, CTEs (`cteList` of the level that defines them, found by `ctename` and
@@ -225,8 +237,9 @@ NULL:
    renumbering its Vars to varno 1 (`ChangeVarNodes`) and the normalization of step 1, compared with
    the index's expression (`RelationGetIndexExpressions`); a jsonb sub-field by its column. A partial
    index counts only when its predicate is implied by the collected quals, tested as Lead does:
-   the quals through `canonicalize_qual` with nulling removed, the predicate renumbered from varno 1,
-   then `predicate_implied_by`. Two candidate indexes with different field settings raise 0b's
+   the quals through `eval_const_expressions` and `canonicalize_qual` with nulling removed, the
+   predicate renumbered from varno 1 to the document's (`ChangeVarNodes(predicate, 1, varno)`), then
+   `predicate_implied_by`. Two candidate indexes with different field settings raise 0b's
    `index-settings-conflict`.
 
 `RETURNING` lists are planned with the statement's `root`, so a `RETURNING tin.highlight(body)`
@@ -467,16 +480,17 @@ ORDER BY bitbm25.score(ctid) DESC LIMIT 10;
   and the term is not in `stopwords` (compared with the analyzed term, as Tantivy does); each is scored `tf × idf`, `idf` BM25's (Tantivy's `idf` in `bm25.rs`, which its
   `MoreLikeThis` uses); the best `max_query_terms` (ties: the term's bytes ascending) are kept.
   ParadeDB's defaults ([pdb-mlt]: no frequency or length exclusions, 25 terms).
-- Text: a list `[w1^b1 w2^b2 ..]` (any of, ParadeDB's matching rule "at least one term"), each `w`
-  the first source word in the document that produced the term, quoted with `maybe_quote`, kept
-  only if the field's search analyzer turns it back into exactly that one term (checked), each
-  boosted `bi = score_i × boost_factor / best_score` (Tantivy's `create_query`), written as Query
-  shape's `^` with the shortest decimal that parses back to the same `f32`; `boost_factor => NULL`
-  writes no boosts. TINQL has no scored form for a pre-analyzed term (`MATCHES` is unscored), so a
-  selected term no source word reproduces (a field with a different search analyzer, or variable
-  n-grams) can't be written; it is replaced by the next candidate, and the call raises one NOTICE,
-  `mlt-terms-dropped`, with the count and the reason (call 8). No terms: `''`, which matches
-  nothing.
+- Text: a list `[w1^b1 w2^b2 ..]` (any of, ParadeDB's matching rule "at least one term") of the
+  selected terms that can be written: each `w` the first source word in the document that produced
+  the term, quoted with `maybe_quote`, written only if the field's search analyzer turns it back into
+  exactly that one term (checked). TINQL has no scored form for a pre-analyzed term (`MATCHES` is
+  unscored), so a selected term no source word reproduces (a field with a different search analyzer,
+  or variable n-grams) is dropped, never replaced by a term the ranking rejected, and the call raises
+  one NOTICE, `mlt-terms-dropped`, with the count and the reason (call 11). Each written term is
+  boosted `bi = score_i × boost_factor / best`, `best` the best score among the **written** terms
+  (Tantivy's `create_query` normalization over the terms it queries), as Query shape's `^` with the
+  shortest decimal that parses back to the same `f32`; `boost_factor => NULL` writes no boosts. No
+  written term: `''`, which matches nothing.
 - Scores differ from pg_search's: Tantivy's `MoreLikeThis` builds its term queries with
   `IndexRecordOption::Basic`, which scores every matching row as if `tf = 1`; here the leaf scores
   the foundation's BM25 with each row's real `tf`. Rows are the same for the same terms (call 8).
@@ -579,8 +593,10 @@ workloads (top 10, 1 and 8 clients, Wikipedia) against pg_search where it has th
   bit for bit with and without options, dis-max included; `without_scoring`
   pruned equal to exhaustive and equal to `rescore` within the contract.
 - `pg/src/functions_tests.rs` (new): every function's SQL surface; bound and standalone highlights
-  (subquery, CTE, `RETURNING`, `MERGE` actions, `ON CONFLICT .. WHERE`, inner `JOIN .. ON`, the
-  nullable side of an outer join, `NOT` excluded, several `==>` on one column, a `^=c` text,
+  (subquery, CTE, two aliases of one CTE kept apart, `EXISTS` and `IN` pulled up into semi-joins,
+  `HAVING`, a `JOIN .. USING` column, `RETURNING`, `MERGE` actions, `ON CONFLICT .. WHERE`, inner
+  `JOIN .. ON`, the nullable side of an outer join, `a BEFORE b` on `b a b`, a stacked one-position
+  phrase, `NOT` excluded, several `==>` on one column, a `^=c` text,
   `text[]`, jsonb sub-field, `bitbm25.alias` field, `t0 OR (t1 AND t9)` marking both words); `highlight-no-query`; snippets' `limit`, `offset`, `sort_by`;
   `explain_query` on every node kind and on a syntax error; `index_info` against `test_*` counters;
   `verify(deep => false)`; `explain_error` for every id in the catalog; `more_like_this` returning
@@ -684,8 +700,8 @@ How the payload is represented inside `span.rs`'s evaluation; fragment-building 
 10. **Inspection functions return `jsonb` and a `_text` twin**, and `explain_query` returns parse
    errors as data rather than raising.
 11. **`more_like_this` writes surface words**, so a selected term that no word reproduces through a
-    different search analyzer is dropped with a NOTICE, and its scores use real `tf` where
-    pg_search's use `tf = 1`; rows match for the same terms.
+    different search analyzer is dropped with a NOTICE (boosts normalized over the written terms),
+    and its scores use real `tf` where pg_search's use `tf = 1`; rows match for the same terms.
 12. **Span highlights mark Lead's whole intervals** (the gap words of `"a _ b"` included), not only
     the matched words.
 
@@ -752,3 +768,13 @@ form with joint selection, a NOTICE for terms it can't write, and its `tf` diffe
 stated (calls 11 and 12); snippets are Tantivy's fragments exactly. Minors: `tokenize`'s one marker,
 `max_score`'s cursor reordered by score, a catalog-time jsonb path parser, `score-option-conflict`'s
 `DisMax` case.
+
+## Revision 6: what changed and why
+
+Grok round 5 (NOT ALIGNED, 4 blocking; the round cap): semi-join quals (pulled-up `EXISTS` and
+`IN`) and `HAVING` are searched, and a document's identity stays its own range-table entry (a
+subquery or CTE is entered only through it, so two aliases of one CTE stay apart; `USING` columns
+expanded); relation witness queries put the other side first (`a BEFORE b` marks `b` under `After(b,
+participating)`); `AllAt` is a marking point; `more_like_this` drops unwritable selected terms
+without replacing them and normalizes boosts over the written ones. Minors: Lead's partial-index
+predicate direction and constant folding, stacked positions' byte ranges.
