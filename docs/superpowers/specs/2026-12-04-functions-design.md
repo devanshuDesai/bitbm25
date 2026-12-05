@@ -599,7 +599,7 @@ workloads (top 10, 1 and 8 clients, Wikipedia) against pg_search where it has th
 
 Part A owns: `src/highlight.rs` (QL and Analysis edited it in wave 2; this piece now owns it; Query
 shape adds only an arm for `AtLeast`, marking every child as `OR` does, which is the rule this piece
-wants and stays), `src/span.rs` (QL's, merged; Query shape edits nothing in it): the per-node
+wants and stays), `src/span.rs` (QL's, merged; Query shape edits only `span::shape`, to ignore `Boost`): the per-node
 evaluation made generic over a carried payload, and `span::witnesses`,
 `src/explain.rs` (new: `explain_query`'s engine half over `expand` and `Search::stats`),
 `tests/functions.rs`, and one `mod` line each in `src/lib.rs` and `pg/src/lib.rs` per new module

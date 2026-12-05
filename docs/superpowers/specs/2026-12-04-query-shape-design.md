@@ -1,6 +1,6 @@
 # Piece 3: Query shape (boosts, AT LEAST, several indexes, arrays, joins)
 
-Date: 2026-12-04. Revision 5 (after Grok rounds 1 and 3 and Claude stand-in rounds 2 and 4; changes at the end). Builds on `2026-12-03-parity-foundation-design.md` (revision 4; "the
+Date: 2026-12-04. Revision 6 (after Grok rounds 1 and 3, Claude stand-in rounds 2 and 4, Codex round 5; changes at the end). Builds on `2026-12-03-parity-foundation-design.md` (revision 4; "the
 foundation" below) and the wave-2 specs `2026-12-03-query-language-design.md` (revision 8, "QL"),
 `2026-12-03-analysis-design.md` and `2026-12-03-covering-design.md`, whose names it uses. Where the
 built branches differ from their specs, the code wins for names: `found-engine-0a` (0a, head
@@ -91,7 +91,11 @@ the primary as `apple~2^3`.
 - **Lowering.** `x^N` is `Query::Boost(Box<x>, N)` (0a's variant). A boost on an operand inside a
   span or phrase slot wraps that slot's query (`Span::Slot(Query::Boost(..))`); `Span` gets no new
   variant. The slot compiler in `Node::new` (`src/lib.rs`) and the oracle's `expand_in` look
-  through `Boost` for positions and expansion. A boost over a whole span, `(A NEAR/0 B)^3`, is
+  through `Boost` for positions and expansion, and a boost never changes what matches: QL's
+  structural grouping of repeated `Unordered` operands (`span::shape`, which already ignores
+  `Unscored` sources) also ignores `Boost` wrappers, so `(a^2 AND a) WITHIN 2` needs two `a`s as
+  `(a AND a) WITHIN 2` does (Lead strips boosts from its matching tree, `lower.rs`), and QL's
+  `slot_like` (`src/query.rs`) accepts a boosted slot. A boost over a whole span, `(A NEAR/0 B)^3`, is
   `Boost(Span(..))` and multiplies every positive operand ([lead-book]). A boost on the excluded
   side of `NOT ENCLOSES`, `NOT ENCLOSED BY`, `NOT OVERLAPPING` or `AND NOT` weighs nothing, since
   that side never scores (QL's "Which terms score").
@@ -371,10 +375,12 @@ form (0b's `PlanPred`):
 
 **Intersect** (the tree is an `AND` with at least one top-level conjunct homogeneous in a source).
 The planner picks a non-empty **driving set** `D` of sources that own top-level conjuncts; a
-bitbm25 source whose index does not hold every row (text-only) may join `D` only if none of its
-top-level conjuncts is a `Not` over an array leaf whose array is not a non-empty constant (the
-conservative array rule above), since an empty array would make that conjunct TRUE on rows the
-index doesn't hold. Each
+bitbm25 source whose index does not hold every row (text-only) may join `D` only if every one of
+its top-level conjuncts still narrows by 0b's recursive `narrows()` after each array leaf whose
+array is not a non-empty constant is replaced by "may be TRUE on any row" (its `Not` by `True`,
+anywhere in the conjunct, under `And` or `Or`), since an empty array would make such a part TRUE on
+rows the index doesn't hold (`(NOT (title ==> ANY($1)) OR title ==> 'x')` doesn't narrow under this
+rule, so `title` can't drive). Each
 bitbm25 source `i ∈ D` searches `Pred_i = And(T_i ∪ {Or(R_i ∪ {True})})`, where `T_i` is its
 top-level conjuncts and `R_i` its other leaves (each kept as a reporter, 0b's `Or(x, True)` pattern,
 so `Cursor::leaves` reports it); the `Or` is omitted when `R_i` is empty. A bitmap source in `D`
@@ -418,27 +424,25 @@ it returns nothing.
 A tree that is neither (for example `body ==> 'x' OR note = 'y'` with no index on `note`) keeps
 0b's matcher scan, now with one batch search per bitbm25 source.
 
-**Scores across sources.** The foundation's arithmetic holds: every contribution of a row goes
-into `f64` and the score is rounded to `f32` once, and dis-max takes the best child. Each source
-reports, for the row it last yielded, the unrounded `f64` score of each of its `Pred::Leaf`s
-(depth-first, 0 for a leaf not TRUE) through a new `Cursor::leaf_scores(&self) -> &[f64]`
-(`src/lib.rs`), which a `Search` computes only when asked (`Search::with_leaf_scores(self)`, new), so
-default searches keep 0a's hit lists unchanged: every 0a path computes each contribution in `f32`
-and adds it to an `f64` accumulator per row (`scan.rs`'s fast-path `score`, `rank_tree`'s `acc`);
-with leaf scores on, it keeps one accumulator per leaf. The host walks the logical tree as 0a's
-oracle scores (`Eval::score`): a TRUE leaf adds its `f64` score; `And`, `Or`, `Not` recurse; a
-`DisMax` adds only its best child holding a TRUE leaf (exactly 0a's `Eval::score`); then it rounds
-once. The walk runs over the **rewritten** `PlanPred` (the tie-breaker's weighted copies are its
-leaves, with their weights already in their `leaf_scores`), so it yields `(1 − t)·max + t·Σ` without
-applying `t` again; the engine scores the same rewritten tree for a single source, and the two agree
-within 0a's contract (the engine folds the weights per term). This differs from one
-multi-field index's per-term accumulation only in how `f64` additions associate, which changes the
-`f32` result only when the sum lies within `2^-52` relative of an `f32` rounding boundary; tests
-compare it with the multi-field index within 0a's contract (`check_ranking_mass`) and report rows
-differing in any bit (expected none). Lead sums per-index `f32` scores instead (`sum_group_scores`),
-rounding twice; this piece does not. Probed sources contribute their batch search's leaf scores the
-same way. Ordering and thresholds compare these rounded totals, so pruned equals unpruned bit for
-bit within a plan.
+**Scores across sources.** The foundation's arithmetic holds exactly: a row's score is its
+contributions added one by one, depth-first, into one `f64` and rounded to `f32` once, and dis-max
+takes the best child. A per-leaf subtotal can't reproduce that (with negative weights `L + (−L + s)`
+loses `s` that `(L − L) + s` keeps), so each source reports, for the row it last yielded, every
+contribution of each of its `Pred::Leaf`s in the engine's order (each term's `f32` contribution, a
+constant leaf's constant; empty for a leaf not TRUE) through a new `Cursor::contributions(&self)
+-> &[&[f32]]` (`src/lib.rs`, one slice per leaf, depth-first), which a `Search` keeps only when
+asked (`Search::with_contributions(self)`, new), so default searches keep 0a's hit lists unchanged.
+The host replays the oracle's walk (`Eval::score`) over the logical tree: each TRUE leaf's
+contributions added in order to one accumulator, `And`, `Or`, `Not` recursing, a `DisMax` adding
+only its best child holding a TRUE leaf (each child accumulated apart, as `Eval::score` does), then
+one rounding. The walk runs over the **rewritten** `PlanPred` (the tie-breaker's weighted copies are
+its leaves, weights already in their contributions), so it yields `(1 − t)·max + t·Σ` without
+applying `t` again. That is 0a's oracle order for the same `Pred`, so a multi-source score equals the
+oracle's, and the engine's on one multi-field index wherever 0a's paths equal its oracle (0a: "every
+path scores a query alike, bit for bit"); tests compare bit for bit and report any difference.
+Lead sums per-index `f32` scores instead (`sum_group_scores`), rounding twice; this piece does not.
+Probed sources contribute their batch search's contributions the same way. Ordering and thresholds
+compare these rounded totals, so pruned equals unpruned bit for bit within a plan.
 
 **Top-k.** With pathkeys `score DESC` and every scored source streaming (in `D` for intersect), the
 scan reads the sources' cursors best first, round-robin, and outputs rows by Fagin's threshold
@@ -479,12 +483,14 @@ whole once the bound of unseen rows reaches 0, since a bitmap row with no TRUE l
 The best complete row is output once its full tuple `(score, id)` is strictly better than every
 bound (rows never seen, and incomplete rows' upper bounds, compared after rounding to `f32`); a tie
 at a bound waits, since a row with a lower id may still appear. Every row output is the one the
-exhaustive merge returns at that place, bit for bit (the same per-source `f64`s, summed in the same
+exhaustive merge returns at that place, bit for bit (the same contributions, replayed in the same
 order, rounded once). With a probed scored source in
 intersect form, or column keys whose columns don't all belong to one driving source, the scan
 collects every candidate and Postgres sorts above it (no pathkeys). With column keys all in one
-driving bitbm25 source `s` (intersect only), `s` streams in key order (0b's ordered cursor) and the
-other driving sources are read first into id→leaf-scores maps (a later score key needs them).
+driving bitbm25 source `s` (intersect only), `s` streams in key order (0b's ordered cursor), the
+other driving sources are read first into id sets, and the scan advertises only those column keys:
+a later `score` key is the combined score, which `s`'s own order doesn't follow, so Postgres's
+Incremental Sort orders each group of equal column values by it.
 
 **Bounded.** 0b's `bounded(k)` is used only in a single-index plan. Multi-source plans use
 exhaustive cursors (`cursor()`), which stop lazily when the scan stops.
@@ -548,10 +554,14 @@ than filtering its results afterwards", [ps-shapes]).
     relation's bitbm25 indexes, `retired` skipped, partial indexes only when `root` is set and their
     predicate is implied by the query's quals) (0b's eligibility rules; with none, `==>` keeps raising `operator-without-index`, the
     foundation's rule). `match_bound` (`STABLE`) evaluates with the field's analyzers through
-    `Matcher::matches_value`, exactly as 0b's per-row leaf evaluation does. So a join node, a
-    seqscan filter or `ALL (..)` evaluates it with the index's analysis, and Postgres can always plan
-    the join (with the relation's other paths, 0b's when local leaves exist, else Postgres's own, and
-    the `match_bound` join filter); such a row has no score.
+    `Matcher::matches_value`, exactly as 0b's per-row leaf evaluation does. So a join node or a
+    seqscan filter evaluates it with the index's analysis, and Postgres can plan every join shape it
+    supports for a non-equality condition (nested loop with the `match_bound` join filter, over the
+    relation's other paths: 0b's when local leaves exist, else Postgres's own); such a row has no
+    score. A `FULL JOIN` whose only join condition is a `==>` has no merge- or hash-joinable
+    condition, which Postgres refuses for any operator ("FULL JOIN is only supported with
+    merge-joinable or hash-joinable join conditions", `joinrels.c`), so it stays Postgres's error and
+    the docs give the `LEFT JOIN .. UNION ALL` rewrite.
   - **Parameterized paths for speed and scores.** The tree also takes those join clauses (in their
     `match_bound` form) as leaves, and the hook adds **parameterized** paths
     (`get_baserel_parampathinfo(root, rel, required_outer)` with `required_outer` the referenced
@@ -698,7 +708,8 @@ measured and reported (it now plans the beside-it multi-source paths).
   returned); a join clause and a `LATERAL` subquery equal to the per-row constant
   queries, for two- and three-relation joins, `posts p LEFT JOIN authors a ON p.body ==> a.topics`
   (posts preserved: unparameterized, exact rows, `score-unbound` for its score) and `authors a LEFT
-  JOIN posts p ON ..` (posts nullable: the parameterized inner scan) and `FULL JOIN`, never "could not devise a query plan";
+  JOIN posts p ON ..` (posts nullable: the parameterized inner scan), never "could not devise a
+  query plan", and a `FULL JOIN` on `==>` alone giving Postgres's own refusal;
   `body ==> q_col` from the same row; bitmap sources with lossy pages (tiny `work_mem`); partial-index
   sources; a filter-only bitbm25 index as a filter source; dis-max across two indexes, with and without
   a tie-breaker (scores the oracle's walk over the rewritten tree, plan without NRA); a text-only
@@ -757,9 +768,10 @@ from one line in `src/lib.rs`),
 open-search-bench, `bench/sql_oracle.py`'s `leaf_rows` and `random_stmt`, and its workload files.
 Edits only these elsewhere: in `src/lib.rs`, the `Node` arms (`Node::new` looks through `Boost` in
 slots, `AtLeast` arms in `Node::new` and `Node::needs_term`) and `expand`'s `AtLeast`
-arm, and `Cursor::leaf_scores` with `Search::with_leaf_scores` (per-leaf `f64` accumulators kept
-only when asked); in `src/scan.rs`, `Node::eval`'s `AtLeast` arm, `rank_tree`'s block selection (the
-composed may-match test) and its per-leaf accumulators; in
+arm, and `Cursor::contributions` with `Search::with_contributions` (kept only when asked); in
+`src/scan.rs`, `Node::eval`'s `AtLeast` arm, `rank_tree`'s block selection (the composed may-match
+test) and its recording of contributions; in `src/span.rs` (piece 4's in wave 3), `shape` only
+(ignoring `Boost`); in
 `src/oracle.rs`, `expand_in`'s `AtLeast` and `Boost`-in-slot arms.
 
 Piece 4 (Functions, same wave) edits none of these, except its `mod` lines in `src/lib.rs` and
@@ -767,8 +779,8 @@ Piece 4 (Functions, same wave) edits none of these, except its `mod` lines in `s
 `exec.rs` and `src/lib.rs` in its part B, which runs after this piece merges (piece 4's spec). In
 piece 4's `src/highlight.rs` this piece adds one arm for its new `Query` variant in `leaves()`,
 walking `AtLeast`'s kids as an `OR` (so it is never taken for a pattern by the catch-all); piece 4
-owns the file, and keeps this arm (every child marks, Lead's rule). This piece edits nothing in
-`src/span.rs`, which piece 4 owns in wave 3.
+owns the file, and keeps this arm (every child marks, Lead's rule). In `src/span.rs`, which piece 4
+owns in wave 3, this piece edits only `span::shape`.
 
 ## Left to the builder
 
@@ -820,9 +832,16 @@ this spec is unchanged, and these differences from TIN go to the README: `"craft
     and only for atoms of the plain index-qual shapes listed; other residuals stay quals.
 11. **Multi-source plans don't use bounded cursors or count/aggregate modes**; they stop lazily and
     leave aggregates to Postgres; NRA/TA top-k only without cross-source dis-max and negative weights.
-12. **`==>` evaluates anywhere once an index matches its left side** (`match_bound`), so joins,
-    `ALL (..)` and per-row query text work as Postgres filters; only the parameterized scan scores.
+12. **`==>` evaluates anywhere once an index matches its left side** (`match_bound`), so joins and
+    per-row query text work as Postgres filters; only the parameterized scan scores; `ALL (..)` and
+    relation-dependent `ANY` arrays are refused with an `unnest` rewrite.
 13. **Arrays not known at planning, negated on a text-only index, plan the matcher scan.**
+
+## Revision history
+
+The sections below record each round's changes; where a later revision replaced a mechanism
+(`Cursor::raw_score`, then `leaf_scores`, then `contributions`; the execution-time matcher switch,
+then the planning rule), the body above is current.
 
 ## Revision 2: what changed and why
 
@@ -880,3 +899,13 @@ covering-without-rebuild case), the additive rule marked conditional throughout,
 for Vars of the query's own level (so `LATERAL` stays a leaf) with its selectivity and cost from its
 support function (the dead `JOIN` estimator dropped), every path of a `lateral_relids` relation
 parameterized, index eligibility at simplify time, the syntax id, the `LEFT JOIN` tests.
+
+## Revision 6: what changed and why
+
+Codex round 5 (NOT ALIGNED, 5 blocking; the round cap): sources report each leaf's ordered
+contributions (`Cursor::contributions`), which the host replays in the oracle's order, so negative
+weights can't lose a term to a per-leaf subtotal; a boost never changes span matching (`span::shape`
+ignores `Boost`, `slot_like` accepts it); a text-only source drives only if each of its conjuncts
+narrows with unknown arrays treated as possibly TRUE, recursively; a combined-score key after
+column keys is left to Incremental Sort; a `FULL JOIN` on `==>` alone is Postgres's own refusal, with
+a documented rewrite. Minors: stale `ALL` claims removed, revision history marked.
