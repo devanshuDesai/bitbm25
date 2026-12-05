@@ -180,6 +180,27 @@ impl Big {
         Big { neg: v < 0, mag: Big::trim((0..4).map(|k| (m >> (32 * k)) as u32).collect()) }
     }
 
+    /// Wide numeric bytes as an integer at scale `scale`: d₁…dₙ × 10^(exp − n + scale); None if
+    /// a digit lies below the scale (values fit their column's: `fits` and `verify` check).
+    fn of_wide(w: &[u8], scale: i16) -> Option<Big> {
+        let (neg, digits, exp, _) = crate::value::wide_parts(w)?;
+        let zeros = usize::try_from(exp as i64 - digits.len() as i64 + scale as i64).ok()?;
+        let mut b = Big::default();
+        // nine digits at a time
+        let first = match digits.len() % 9 { 0 => 9, r => r };
+        for chunk in std::iter::once(&digits[..first]).chain(digits[first..].chunks(9)) {
+            let v: u32 = std::str::from_utf8(chunk).ok()?.parse().ok()?;
+            b.mul_small(10u32.pow(chunk.len() as u32));
+            b.add(&Big::of_i128(v as i128));
+        }
+        for _ in 0..zeros / 9 {
+            b.mul_small(1_000_000_000);
+        }
+        b.mul_small(10u32.pow((zeros % 9) as u32));
+        b.neg = neg && !b.mag.is_empty();
+        Some(b)
+    }
+
     fn mul_small(&mut self, k: u32) {
         let mut carry = 0u64;
         for l in &mut self.mag {
@@ -284,6 +305,11 @@ impl Acc {
                     for _ in s..scale {
                         b.mul_small(10);
                     }
+                    self.big.add(&b);
+                }
+            }
+            Value::WideNumeric(ref w) => {
+                if let Some(b) = Big::of_wide(w, scale) {
                     self.big.add(&b);
                 }
             }
@@ -466,6 +492,17 @@ fn canon(v: &Value) -> Vec<u8> {
             b.extend_from_slice(&d.to_le_bytes());
             b.extend_from_slice(&s.to_le_bytes());
         }
+        // a wide value a Decimal holds (trailing zeros dropped) groups with that Decimal; any other
+        // takes its order key after two 0xFF bytes. A Decimal's bytes above are 20 long and end
+        // in 00 00 or FF FF (an i16-sized scale); 20-byte wide ones end in a digit and its
+        // terminator, never those: no wide key meets a Decimal's
+        Value::WideNumeric(w) => match crate::value::wide_as_decimal(w) {
+            Some((d, s)) => return canon(&Value::Numeric(Decimal::Finite { digits: d, scale: s })),
+            None => {
+                b.extend([0xFF, 0xFF]);
+                b.extend_from_slice(&w[..w.len().saturating_sub(2)]);
+            }
+        },
         v => v.encode(&mut b),
     }
     b

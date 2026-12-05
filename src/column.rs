@@ -50,6 +50,7 @@ fn of_kind(kind: &ColumnKind, v: &Value) -> bool {
         (ColumnKind::Int, Value::Int(_)) | (ColumnKind::Float, Value::Float(_)) | (ColumnKind::Bool, Value::Bool(_)) | (ColumnKind::Uuid, Value::Uuid(_)) => true,
         (ColumnKind::Date, Value::Date(_)) | (ColumnKind::Timestamp | ColumnKind::TimestampTz, Value::Time(_)) | (ColumnKind::Keyword, Value::Keyword(_)) => true,
         (ColumnKind::Numeric { scale }, Value::Numeric(d)) => !matches!(d, Decimal::Finite { scale: s, .. } if s != scale),
+        (ColumnKind::Numeric { scale }, Value::WideNumeric(b)) => crate::value::wide_fits(b, *scale),
         (ColumnKind::Range(inner), Value::Range(r)) => {
             let bound = |v: &Value, inf: bool| (inf && *v == Value::Null) || (!inf && of_kind(inner, v)) || r.flags.empty;
             bound(&r.lower, r.flags.lower_inf) && bound(&r.upper, r.flags.upper_inf)
