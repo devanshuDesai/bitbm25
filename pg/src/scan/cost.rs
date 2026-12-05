@@ -20,7 +20,7 @@ type Key = (u32, u32, u32, u64, u64); // relfilelocator, incarnation, generation
 
 thread_local! {
     /// Per index state: its segments' count, and each (field, query text)'s matching fraction.
-    static CACHE: RefCell<HashMap<Key, (u64, HashMap<(u16, String), f64>)>> = RefCell::new(HashMap::new());
+    static CACHE: RefCell<HashMap<Key, (u64, HashMap<(u16, String), (f64, f64)>)>> = RefCell::new(HashMap::new());
 }
 
 /// The fraction of a field's rows `q` matches, from its statistics, the terms independent (plan
@@ -42,6 +42,20 @@ pub(crate) fn fraction(q: &Query, f: &FieldStats, n: f64) -> f64 {
     p.clamp(0.0, 1.0)
 }
 
+/// The postings `q` reads, as a fraction of the field's rows: every term's df/N, whatever
+/// combines them (an AND of common terms matches few rows and reads many postings).
+pub(crate) fn postings(q: &Query, f: &FieldStats, n: f64) -> f64 {
+    let df = |t: &str| f.df.get(t).copied().unwrap_or(0) as f64 / n;
+    match q {
+        Query::Term(t) => df(t),
+        Query::Phrase(ts) => ts.iter().map(|t| df(t)).sum(),
+        Query::And(qs) | Query::Or(qs) => qs.iter().map(|q| postings(q, f, n)).sum(),
+        Query::Not(q) => postings(q, f, n),
+        Query::Prefix(p) => f.df.iter().filter(|(t, _)| t.starts_with(p.as_str())).map(|(_, &d)| d as f64 / n).sum(),
+        _ => f.df.values().map(|&d| d as f64 / n).sum(),
+    }
+}
+
 /// The engine field `left` is in `index` (an index column that is a text field), if any.
 unsafe fn field_of(index: *mut pg_sys::IndexOptInfo, desc: &crate::descriptor::Descriptor, left: *mut pg_sys::Node) -> Option<u16> {
     // SAFETY: the planner's index info.
@@ -51,9 +65,9 @@ unsafe fn field_of(index: *mut pg_sys::IndexOptInfo, desc: &crate::descriptor::D
     }
 }
 
-/// `==>`'s selectivity for `left ==> text` on `rel`, when an eligible bitbm25 index holds
-/// `left`; None to use the default.
-unsafe fn selectivity(rel: *mut pg_sys::RelOptInfo, left: *mut pg_sys::Node, text: &str) -> Option<f64> {
+/// `==>`'s selectivity and postings fraction for `left ==> text` on `rel`, when an eligible
+/// bitbm25 index holds `left`; None to use the default.
+unsafe fn selectivity(rel: *mut pg_sys::RelOptInfo, left: *mut pg_sys::Node, text: &str) -> Option<(f64, f64)> {
     // SAFETY: the planner's structures for the relation.
     unsafe {
         let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
@@ -84,7 +98,7 @@ unsafe fn selectivity(rel: *mut pg_sys::RelOptInfo, left: *mut pg_sys::Node, tex
             let st = bitbm25::Search::in_schema(schema.clone(), parts, pred).and_then(|s| s.stats()).ok()?;
             let fs = st.fields.get(&field).cloned().unwrap_or_default();
             let n = (fs.rows + meta.pending.rows) as f64;
-            let p = if n < 1.0 { 0.0 } else { fraction(&q, &fs, n).clamp(1.0 / n, 1.0) };
+            let p = if n < 1.0 { (0.0, 0.0) } else { (fraction(&q, &fs, n).clamp(1.0 / n, 1.0), postings(&q, &fs, n).max(1.0 / n)) };
             CACHE.with(|c| {
                 let mut c = c.borrow_mut();
                 c.retain(|k, _| (k.0, k.1, k.2) != (key.0, key.1, key.2) || *k == key);
@@ -135,37 +149,60 @@ unsafe fn stats_visible(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOpt
 /// `bitbm25_match_sel(internal, oid, internal, int4)`: `==>`'s restriction selectivity.
 pub(crate) unsafe fn match_sel(root: *mut pg_sys::PlannerInfo, args: *mut pg_sys::List, var_relid: i32) -> f64 {
     // SAFETY: the planner's arguments to a restriction estimator.
+    unsafe { leaf_estimate(root, args, var_relid).0 }
+}
+
+/// A `==>`'s (selectivity, postings fraction); the default for both when the query isn't known
+/// at planning or the user may not see the statistics.
+unsafe fn leaf_estimate(root: *mut pg_sys::PlannerInfo, args: *mut pg_sys::List, var_relid: i32) -> (f64, f64) {
+    const DEFAULT: (f64, f64) = (DEFAULT_MATCH_SEL, DEFAULT_MATCH_SEL);
+    // SAFETY: the planner's arguments to a restriction estimator.
     unsafe {
         let a = PgList::<pg_sys::Node>::from_pg(args);
-        let (Some(left), Some(right)) = (a.get_ptr(0), a.get_ptr(1)) else { return DEFAULT_MATCH_SEL };
+        let (Some(left), Some(right)) = (a.get_ptr(0), a.get_ptr(1)) else { return DEFAULT };
         let right = pg_sys::estimate_expression_value(root, right);
         if (*right).type_ != pg_sys::NodeTag::T_Const {
-            return DEFAULT_MATCH_SEL;
+            return DEFAULT;
         }
         let c = right.cast::<pg_sys::Const>();
         if (*c).constisnull {
-            return 0.0;
+            return (0.0, 0.0);
         }
         let relids = pg_sys::pull_varnos(root, left);
         let mut relid = var_relid;
         if relid == 0 && pg_sys::bms_get_singleton_member(relids, &mut relid) == false {
-            return DEFAULT_MATCH_SEL;
+            return DEFAULT;
         }
         if relid <= 0 || relid >= (*root).simple_rel_array_size {
-            return DEFAULT_MATCH_SEL;
+            return DEFAULT;
         }
         let rel = *(*root).simple_rel_array.add(relid as usize);
         if rel.is_null() {
-            return DEFAULT_MATCH_SEL;
+            return DEFAULT;
         }
         // the index's statistics only for a user who may see every row they count (as
         // examine_variable's acl_ok): else estimates would tell whether a term occurs in rows
         // row-level security or column privileges hide (the CVE-2017-7484 class)
         if !stats_visible(root, rel, relid, left) {
-            return DEFAULT_MATCH_SEL;
+            return DEFAULT;
         }
         let text = <&str as FromDatum>::from_polymorphic_datum((*c).constvalue, false, pg_sys::TEXTOID).unwrap_or("");
-        selectivity(rel, left, text).unwrap_or(DEFAULT_MATCH_SEL)
+        selectivity(rel, left, text).unwrap_or(DEFAULT)
+    }
+}
+
+/// The postings fraction the `==>`s under `node` read (0 without one).
+unsafe fn node_postings(root: *mut pg_sys::PlannerInfo, relid: i32, node: *mut pg_sys::Node, ops: &crate::scan::MatchOps) -> f64 {
+    // SAFETY: planner expression nodes, read by tag.
+    unsafe {
+        if node.is_null() {
+            return 0.0;
+        }
+        match (*node).type_ {
+            pg_sys::NodeTag::T_OpExpr if ops.0.contains(&(*node.cast::<pg_sys::OpExpr>()).opno) => leaf_estimate(root, (*node.cast::<pg_sys::OpExpr>()).args, relid).1,
+            pg_sys::NodeTag::T_BoolExpr => PgList::<pg_sys::Node>::from_pg((*node.cast::<pg_sys::BoolExpr>()).args).iter_ptr().map(|a| node_postings(root, relid, a, ops)).sum(),
+            _ => 0.0,
+        }
     }
 }
 
@@ -185,8 +222,10 @@ fn c_row() -> f64 {
 pub(crate) struct Estimate {
     pub(crate) matches: f64,
     pub(crate) segments: f64,
-    pub(crate) blocks: f64,
     pub(crate) heap_pages: f64,
+    /// The postings the search reads, and their blocks: an index search's work.
+    pub(crate) postings: f64,
+    pub(crate) posting_blocks: f64,
 }
 
 /// The estimate for the rows `restrictions` (the tree's non-residual ones) select.
@@ -211,9 +250,16 @@ pub(crate) unsafe fn estimate(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::
             n
         });
         let segments = n as f64 + if meta.pending.rows > 0 { 1.0 } else { 0.0 };
-        let blocks = ((*index).pages as f64).min(matches).max(1.0);
         let heap_pages = pg_sys::index_pages_fetched(matches, (*rel).pages, (*rel).pages as f64, root);
-        Estimate { matches, segments: segments.max(1.0), blocks, heap_pages }
+        // the postings the ==>s read (a filter-only tree reads its matches' column values)
+        let ops = crate::scan::match_operators();
+        let frac: f64 = match (&ops, restrictions.is_null()) {
+            (Some(ops), false) => PgList::<pg_sys::RestrictInfo>::from_pg(restrictions).iter_ptr().map(|r| node_postings(root, (*rel).relid as i32, (*r).clause.cast(), ops)).sum(),
+            _ => 0.0,
+        };
+        let postings = if frac > 0.0 { ((*rel).tuples * frac).max(1.0) } else { matches };
+        let posting_blocks = ((*index).pages as f64).min(postings).max(1.0);
+        Estimate { matches, segments: segments.max(1.0), heap_pages, postings, posting_blocks }
     }
 }
 
@@ -221,7 +267,7 @@ pub(crate) unsafe fn estimate(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::
 pub(crate) fn row_scan(e: &Estimate, ordered: bool) -> (f64, f64) {
     // SAFETY: plain reads of the planner's cost GUCs.
     let (cpu_tuple, random_page) = unsafe { (pg_sys::cpu_tuple_cost, pg_sys::random_page_cost) };
-    let search = e.blocks * c_block() + e.matches * c_row();
+    let search = e.posting_blocks * c_block() + e.postings * c_row();
     // an ordered scan scores every match before its first row, so a LIMIT
     // above it pays for the whole search: the cost grows with the matches,
     // and a generic plan (the default selectivity) is not dearer than a
@@ -236,7 +282,8 @@ pub(crate) fn count(e: &Estimate, rel: *mut pg_sys::RelOptInfo) -> f64 {
     // SAFETY: the planner's relation and cost GUCs.
     unsafe {
         let per_page = ((*rel).tuples / ((*rel).pages as f64).max(1.0)).max(1.0);
-        e.segments * c_segment() + e.blocks * c_block() + e.matches * (1.0 - (*rel).allvisfrac) * (pg_sys::cpu_tuple_cost + pg_sys::random_page_cost / per_page)
+        // the postings read (as the ordered scan's search), then the visibility of the matches
+        e.segments * c_segment() + e.posting_blocks * c_block() + e.postings * c_row() + e.matches * (1.0 - (*rel).allvisfrac) * (pg_sys::cpu_tuple_cost + pg_sys::random_page_cost / per_page)
     }
 }
 

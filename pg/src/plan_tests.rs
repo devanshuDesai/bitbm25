@@ -261,6 +261,20 @@ mod tests {
         assert!(generic > 0, "a prepared top-k settles on its cached plan, as a btree one does");
     }
 
+    /// The coordinator's ruling: a count costs the postings it reads, so a selective AND of common
+    /// terms (few matches, many postings) is no cheaper custom than generic, and a prepared count
+    /// settles on its cached plan after Postgres's five custom tries.
+    #[pg_test]
+    fn prepared_selective_count_keeps_generic_plan() {
+        fill_sel();
+        Spi::run("PREPARE c(text) AS SELECT count(*) FROM s WHERE body ==> $1").unwrap();
+        for _ in 0..6 {
+            Spi::run("EXECUTE c('common rare')").unwrap();
+        }
+        let generic = Spi::get_one::<i64>("SELECT generic_plans FROM pg_prepared_statements WHERE name = 'c'").unwrap().unwrap();
+        assert_eq!(generic, 1, "the sixth execution uses the generic plan");
+    }
+
     #[pg_test]
     fn planning_reads_no_pending() {
         fill_sel();
