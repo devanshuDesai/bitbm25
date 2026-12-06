@@ -67,24 +67,34 @@ mod order {
     }
 
     #[test]
-    fn numeric_any_only_inside_a_range() {
-        // a bare NumericAny column is refused with the schema (no segment could be read back)
-        let s = schema(&[(K::NumericAny, false), (K::Range(Box::new(K::NumericAny)), false)]);
-        let mut o = BuildOptions::default();
-        o.schema = Some(s);
-        assert!(Builder::new(o).is_err());
-        let mut o = BuildOptions::default();
-        o.schema = Some(schema(&[(K::Range(Box::new(K::Range(Box::new(K::Int)))), false)]));
-        assert!(Builder::new(o).is_err(), "a range of ranges could not be read back");
-        let s = schema(&[(K::Range(Box::new(K::NumericAny)), false)]);
+    fn numeric_any_kinds() {
+        // unconstrained numeric is a column kind of its own, scalar or multi; only a range of
+        // ranges is refused with the schema
+        let s = schema(&[(K::NumericAny, false), (K::NumericAny, true), (K::Range(Box::new(K::NumericAny)), false)]);
         let mut o = BuildOptions::default();
         o.schema = Some(s);
         let mut b = Builder::new(o).unwrap();
+        let mut o = BuildOptions::default();
+        o.schema = Some(schema(&[(K::Range(Box::new(K::Range(Box::new(K::Int)))), false)]));
+        assert!(Builder::new(o).is_err(), "a range of ranges could not be read back");
         let one = Value::Numeric(Decimal::Finite { digits: 15, scale: 1 });
-        assert!(b.add_row(1, &[None], &[one.clone()]).is_err(), "a bare numeric in a numrange column is refused");
-        let r = Value::Range(Box::new(bitbm25::RangeValue { lower: one, upper: Value::Numeric(Decimal::Finite { digits: 200, scale: 2 }), flags: Default::default() }));
-        b.add_row(1, &[None], &[r]).unwrap();
-        let _ = Cow::<[u8]>::Borrowed(&[]);
+        let wide = Value::numeric_from_text(&format!("1{}.5", "0".repeat(60)), None).unwrap();
+        assert!(matches!(wide, Value::WideNumeric(_)));
+        let arr = Value::Multi(Cow::Owned(vec![one.clone(), Value::Null, wide.clone()]));
+        let r = Value::Range(Box::new(bitbm25::RangeValue { lower: one.clone(), upper: wide.clone(), flags: Default::default() }));
+        b.add_row(1, &[None], &[one.clone(), arr, r.clone()]).unwrap();
+        b.add_row(2, &[None], &[wide, Value::Null, Value::Null]).unwrap();
+        assert!(b.add_row(3, &[None], &[Value::Null, Value::Null, one]).is_err(), "a bare numeric in a numrange column is refused");
+        assert!(b.add_row(3, &[None], &[r, Value::Null, Value::Null]).is_err(), "a range in a numeric column is refused");
+        // a display scale is never negative, nor past Postgres's 16383
+        let neg_wide = Value::numeric_from_text(&format!("1{}", "0".repeat(60)), Some(-5)).unwrap();
+        assert!(matches!(neg_wide, Value::WideNumeric(_)));
+        for v in [Value::Numeric(Decimal::Finite { digits: 1, scale: -2 }), Value::Numeric(Decimal::Finite { digits: 1, scale: 16_384 }), neg_wide] {
+            assert!(b.add_row(4, &[None], &[v.clone(), Value::Null, Value::Null]).is_err(), "{v:?}");
+            assert!(b.add_row(4, &[None], &[Value::Null, Value::Multi(Cow::Owned(vec![v.clone()])), Value::Null]).is_err(), "{v:?}");
+        }
+        b.add_row(4, &[None], &[Value::Numeric(Decimal::Finite { digits: 1, scale: 16_383 }), Value::Null, Value::Null]).unwrap();
+        b.finish().unwrap().verify_deep().unwrap();
     }
 }
 
@@ -967,10 +977,15 @@ mod zero_fields {
         }
     }
 
-    fn written(s: &Schema, rows: &[Row]) -> Vec<u8> {
+    pub(super) fn written(s: &Schema, rows: &[Row]) -> Vec<u8> {
         let mut out = Vec::new();
         builder_of(s, rows).write_to(&mut out).unwrap();
         out
+    }
+
+    /// A segment read back from its bytes (word-aligned, as a host maps them).
+    pub(super) fn reopen(bytes: &[u8]) -> Segment {
+        Segment::from_bytes(Arc::new(Aligned(bytes.chunks(8).map(|c| { let mut w = [0u8; 8]; w[..c.len()].copy_from_slice(c); u64::from_le_bytes(w) }).collect(), bytes.len()))).unwrap()
     }
 
     #[test]
@@ -985,7 +1000,7 @@ mod zero_fields {
         let row = |id, text: Option<&str>, kw: Option<&str>| Row { id, texts: vec![text.map(|t| vec![t.to_string()])], values: vec![kw.map_or(Value::Null, |k| Value::Keyword(Cow::Owned(k.as_bytes().to_vec())))], excluded: false };
         let rows: Vec<Row> = (1..=5).map(|id| row(id, None, None)).chain([row(6, Some("a b"), Some("x")), row(7, Some("a"), Some("y")), row(8, Some("c"), None)]).collect();
         let bytes = written(&none, &rows[..5]);
-        let seg = Segment::from_bytes(Arc::new(Aligned(bytes.chunks(8).map(|c| { let mut w = [0u8; 8]; w[..c.len()].copy_from_slice(c); u64::from_le_bytes(w) }).collect(), bytes.len()))).unwrap();
+        let seg = reopen(&bytes);
         seg.verify().unwrap();
         seg.verify_deep().unwrap();
         assert_eq!((seg.info().rows, seg.info().fields, seg.info().columns, seg.info().order_field), (5, 0, 0, None));
@@ -1013,5 +1028,378 @@ mod zero_fields {
         let mut merged = Vec::new();
         Merge::in_schema(sc.clone(), parts.clone()).unwrap().write_to(&mut merged).unwrap();
         assert!(merged == written(&s, &rows), "the merge differs from a fresh build");
+    }
+}
+
+/// Task 17: unconstrained numerics (`NumericAny`) as columns of their own, scalar and multi:
+/// narrow and wide values at display scales 0 to 451, the specials, the edges of i128, NULLs.
+mod numeric_any {
+    use super::groups::same;
+    use super::zero_fields::{reopen, written};
+    use super::*;
+    use bitbm25::{agg_reference_by, diagnostic, Agg, AggState, AllVisible, ArrayOp, BigSum, CmpOp, Diagnostic, Filter, GroupKey, Query, RangeOp, Sum, Weighting};
+
+    fn num(t: &str) -> Value<'static> {
+        Value::numeric_from_text(t, None).unwrap_or_else(|| panic!("{t}"))
+    }
+
+    const P127: &str = "170141183460469231731687303715884105728"; // 2^127
+
+    fn z(n: usize) -> String {
+        "0".repeat(n)
+    }
+
+    /// The values' texts, each with whether it casts to float8 (`percentile_cont`'s input).
+    fn texts() -> Vec<(String, bool)> {
+        let mut v: Vec<(String, bool)> = ["1.0", "1.00", "1.5", "-2.25", "3", "0", "NaN", "Infinity", "-Infinity", "170141183460469231731687303715884105727", P127, "-170141183460469231731687303715884105728", "-170141183460469231731687303715884105729"].iter().map(|t| (t.to_string(), true)).collect();
+        v.push((format!("-{}.5", "9".repeat(60)), true));
+        v.extend([format!("1{}", z(400)), format!("0.{}1", z(399)), format!("-0.{}1{}1", z(399), z(50)), "9".repeat(1000)].map(|t| (t, false)));
+        v
+    }
+
+    /// Two blocks of narrow values alone, then every value mixed; arrays of up to three of them.
+    fn rows() -> Vec<Row> {
+        let vals: Vec<(Value<'static>, bool)> = texts().iter().map(|(t, f)| (num(t), *f)).collect();
+        let n = vals.len() as u64;
+        (0..420u64)
+            .map(|i| {
+                let (v, floats) = match i {
+                    _ if i % 9 == 4 => (Value::Null, true),
+                    _ if i < 128 => vals[(i % 6) as usize].clone(),
+                    _ => vals[(i * 7 % n) as usize].clone(),
+                };
+                let arr = match i % 13 {
+                    0 => Value::Null,
+                    k => Value::Multi(Cow::Owned((0..k % 4).map(|j| if (i + j) % 10 == 0 { Value::Null } else { vals[((i * 3 + j * 5) % n) as usize].0.clone() }).collect())),
+                };
+                Row { id: i + 1, texts: vec![Some(vec![format!("t{}", i % 3)])], values: vec![v, arr, Value::Int((i % 3) as i64), Value::Bool(floats)], excluded: i % 17 == 5 }
+            })
+            .collect()
+    }
+
+    fn sorted(mut v: Vec<u64>) -> Vec<u64> {
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn numeric_any_columns() {
+        // narrow wherever an i128 holds the digits at the display scale
+        let wide = |t: &str| matches!(num(t), Value::WideNumeric(_));
+        let edges = ["170141183460469231731687303715884105727", P127, "-170141183460469231731687303715884105728", "-170141183460469231731687303715884105729"];
+        assert_eq!(edges.map(wide), [false, true, false, true]);
+        assert_eq!([format!("1{}", z(400)), format!("0.{}1", z(399)), format!("-0.{}1{}1", z(399), z(50)), "9".repeat(1000)].map(|t| wide(&t)), [true, false, true, true]);
+        let s = schema(&[(K::NumericAny, false), (K::NumericAny, true), (K::Int, false), (K::Bool, false)]);
+        let rows = rows();
+        let live: Vec<Row> = rows.iter().filter(|r| !r.excluded).cloned().collect();
+        let parts: Vec<Part> = rows.chunks(150).map(|c| build_rows(&s, c)).collect();
+        // one segment written, read back and checked
+        let seg = reopen(&written(&s, &rows));
+        seg.verify().unwrap();
+        seg.verify_deep().unwrap();
+        let ex = seg.exclude(None, |id| rows.iter().any(|r| r.id == id && r.excluded)).unwrap();
+        let one = vec![Part::new(seg, Some(ex))];
+
+        // filters: every comparison, IN, the array operators, under NOT
+        let consts: Vec<Value<'static>> = ["1.5", "1.50", "1", "0", "-2.25", P127, "-170141183460469231731687303715884105729", "170141183460469231731687303715884105727", &*format!("1{}", z(400)), &*format!("0.{}1", z(399)), &*"9".repeat(1000), "NaN", "Infinity", "-Infinity", &*format!("1.{}1", z(50))].iter().map(|t| num(t)).chain([Value::Null]).collect();
+        let mut filters = vec![Filter::IsNull(0), Filter::IsNull(1)];
+        for c in &consts {
+            for op in [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge] {
+                filters.extend([Filter::Cmp { col: 0, op, value: c.clone() }, Filter::Cmp { col: 1, op, value: c.clone() }, Filter::ArrayAll { col: 1, op, value: c.clone() }]);
+            }
+        }
+        for k in 0..consts.len() {
+            let list: Vec<Value<'static>> = (0..3).map(|j| consts[(k + j * 5) % consts.len()].clone()).collect();
+            filters.extend([Filter::In { col: 0, values: list.clone() }, Filter::In { col: 1, values: list.clone() }]);
+            let vals: Vec<Value<'static>> = list.into_iter().filter(|v| *v != Value::Null).collect();
+            for op in [ArrayOp::Contains, ArrayOp::ContainedBy, ArrayOp::Equals] {
+                filters.push(Filter::ArrayOp { col: 1, op, values: Some(vals.clone()) });
+            }
+            filters.push(Filter::RangeOp { col: 1, op: RangeOp::Overlaps, value: Value::Multi(Cow::Owned(vals)) });
+        }
+        let mut matched = 0;
+        for f in &filters {
+            for p in [Pred::Filter(f.clone()), Pred::Not(Box::new(Pred::Filter(f.clone())))] {
+                let want = sorted(oracle::search(&live, &s, &p, &[]).into_iter().map(|x| x.0).collect());
+                for ps in [&parts, &one] {
+                    let search = Search::new(ps.clone(), p.clone()).unwrap();
+                    assert_eq!(sorted(search.clone().cursor().map(|r| r.unwrap().0).collect()), want, "{p:?}");
+                    assert_eq!(search.count(&mut AllVisible).unwrap(), want.len() as u64, "{p:?}");
+                }
+                matched += !want.is_empty() as usize;
+            }
+        }
+        assert!(matched > filters.len(), "only {matched} predicates match anything");
+
+        // ORDER BY the column, alone and after another key, whole and bounded
+        for (desc, nulls_first) in [(false, false), (false, true), (true, false), (true, true)] {
+            let key = SortKey::Column { col: 0, desc, nulls_first };
+            for keys in [vec![key], vec![SortKey::Column { col: 2, desc: false, nulls_first: false }, key]] {
+                let want: Vec<u64> = oracle::search(&live, &s, &Pred::True, &keys).into_iter().map(|x| x.0).collect();
+                for ps in [&parts, &one] {
+                    let got: Vec<(u64, f32)> = Search::new(ps.clone(), Pred::True).unwrap().order(keys.clone()).unwrap().cursor().map(|r| r.unwrap()).collect();
+                    assert_eq!(ids(&got), want, "{keys:?}");
+                    let top: Vec<(u64, f32)> = Search::new(ps.clone(), Pred::True).unwrap().order(keys.clone()).unwrap().bounded(10, Arc::new(Never)).take(10).map(|r| r.unwrap()).collect();
+                    assert_eq!(ids(&top), want[..10], "{keys:?}");
+                }
+            }
+        }
+
+        // aggregates and keys over the columns
+        let floats = Pred::Filter(Filter::Cmp { col: 3, op: CmpOp::Eq, value: Value::Bool(true) });
+        let fr = vec![0.0, 0.3, 0.5, 0.99, 1.0];
+        let by = |col: u16, desc: bool| SortKey::Column { col, desc, nulls_first: false };
+        let aggs = vec![
+            Agg::Count(None),
+            Agg::Count(Some(0)),
+            Agg::Count(Some(1)),
+            Agg::Sum(0),
+            Agg::Avg(0),
+            Agg::SumDistinct(0),
+            Agg::AvgDistinct(0),
+            Agg::CountDistinct(0),
+            Agg::Moments(0),
+            Agg::Min(0),
+            Agg::Max(0),
+            Agg::Percentile { col: 0, fractions: fr.clone(), cont: false },
+            Agg::Filtered(Box::new(Agg::Percentile { col: 0, fractions: fr, cont: true }), floats.clone()),
+            Agg::Filtered(Box::new(Agg::Moments(0)), floats),
+            Agg::Collect { col: 0, order: vec![by(0, true)], limit: Some(7) },
+            Agg::Collect { col: 1, order: vec![by(0, false)], limit: None },
+        ];
+        let preds = [Pred::True, Pred::Leaf { field: 0, query: Query::Term("t1".into()), weight: Weighting::Bm25 }, Pred::Filter(Filter::Cmp { col: 0, op: CmpOp::Gt, value: num("1.0") })];
+        let keysets = [vec![], vec![GroupKey::Column(2)], vec![GroupKey::Column(0)], vec![GroupKey::Column(1)], vec![GroupKey::Column(2), GroupKey::Column(0)], vec![GroupKey::Coalesce(Box::new(GroupKey::Column(0)), num("-1.50"))]];
+        for p in &preds {
+            for keys in &keysets {
+                let want = agg_reference_by(&rows, &s, p, &aggs, keys).unwrap();
+                for ps in [&parts, &one] {
+                    let got = Search::new(ps.clone(), p.clone()).unwrap().aggregate_by(&aggs, keys, usize::MAX, &mut AllVisible).unwrap();
+                    assert!(same(&got, &want), "{p:?} {keys:?}\n got {got:?}\nwant {want:?}");
+                }
+            }
+        }
+    }
+
+    fn one_col(kind: K, vals: Vec<Value<'static>>) -> (Schema, Vec<Row>, Search) {
+        let s = schema(&[(kind, false)]);
+        let rows: Vec<Row> = vals.into_iter().enumerate().map(|(i, v)| Row { id: i as u64 + 1, texts: vec![Some(vec!["x".into()])], values: vec![v], excluded: false }).collect();
+        let search = Search::new(vec![build_rows(&s, &rows)], Pred::True).unwrap();
+        (s, rows, search)
+    }
+
+    fn any_col(texts: &[&str]) -> (Schema, Vec<Row>, Search) {
+        one_col(K::NumericAny, texts.iter().map(|t| num(t)).collect())
+    }
+
+    fn states(c: &(Schema, Vec<Row>, Search), aggs: &[Agg]) -> Vec<AggState> {
+        let got = c.2.aggregate_by(aggs, &[], usize::MAX, &mut AllVisible).unwrap();
+        assert!(same(&got, &agg_reference_by(&c.1, &c.0, &Pred::True, aggs, &[]).unwrap()));
+        got.groups[0].states.clone()
+    }
+
+    /// A decimal integer's big-endian bytes, no leading zeros.
+    fn magnitude(digits: &str) -> Vec<u8> {
+        let mut m: Vec<u8> = Vec::new();
+        for d in digits.bytes() {
+            let mut carry = (d - b'0') as u32;
+            for b in m.iter_mut().rev() {
+                let x = *b as u32 * 10 + carry;
+                (*b, carry) = (x as u8, x >> 8);
+            }
+            if carry > 0 {
+                m.insert(0, carry as u8);
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn running_scale_sums() {
+        // the sum's display scale is the largest of its inputs', as Postgres's
+        let c = any_col(&["1.5", "2.25", "3"]);
+        let st = states(&c, &[Agg::Sum(0), Agg::Avg(0), Agg::SumDistinct(0)]);
+        let want = Sum::Exact(BigSum { negative: false, magnitude: magnitude("675"), scale: 2, fixed_scale: false, ..Default::default() });
+        assert!(st.iter().all(|s| s.sum == Some(want.clone())), "{st:?}");
+        // removing rows could lower that scale: such sums don't subtract
+        let mut all = c.2.aggregate_by(&[Agg::Sum(0)], &[], usize::MAX, &mut AllVisible).unwrap();
+        let gone = any_col(&["2.25"]).2.aggregate_by(&[Agg::Sum(0)], &[], usize::MAX, &mut AllVisible).unwrap();
+        assert_eq!(all.subtract(&gone).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        // a wide value raises the scale of what came before; specials alone leave scale 0
+        let c = any_col(&["1.5", &*format!("1{}.125", z(50)), "-0.5"]);
+        let st = states(&c, &[Agg::Sum(0)]);
+        assert_eq!(st[0].sum, Some(Sum::Exact(BigSum { magnitude: magnitude(&format!("1{}1125", z(49))), scale: 3, ..Default::default() })));
+        let st = states(&any_col(&["NaN", "Infinity"]), &[Agg::Sum(0)]);
+        assert_eq!(st[0].sum, Some(Sum::Exact(BigSum { scale: 0, nan: 1, pos_inf: 1, ..Default::default() })));
+    }
+
+    #[test]
+    fn moments_at_mixed_scales() {
+        // Σx at the largest display scale (2), Σx² at twice it; Postgres's maxScaleCount, the
+        // finite inputs at the largest scale
+        let st = states(&any_col(&["1.5", "2.25", "1.00", "NaN"]), &[Agg::Moments(0)]);
+        let (sx, sxx) = st[0].moments.clone().unwrap();
+        assert_eq!(sx, Sum::Exact(BigSum { magnitude: magnitude("475"), scale: 2, nan: 1, ..Default::default() }));
+        assert_eq!(sxx, Sum::Exact(BigSum { magnitude: magnitude("83125"), scale: 4, nan: 1, ..Default::default() }));
+        assert_eq!(st[0].max_scale_count, 2);
+        // a wide value, then a narrow one at a larger scale
+        let st = states(&any_col(&[&*format!("-1{}", z(45)), "0.125", "0.5"]), &[Agg::Moments(0)]);
+        let (sx, sxx) = st[0].moments.clone().unwrap();
+        assert_eq!(sx, Sum::Exact(BigSum { negative: true, magnitude: magnitude(&format!("99999{}375", "9".repeat(40))), scale: 3, ..Default::default() }));
+        assert_eq!(sxx, Sum::Exact(BigSum { magnitude: magnitude(&format!("1{}265625", z(90))), scale: 6, ..Default::default() }));
+        assert_eq!(st[0].max_scale_count, 1);
+        // a fixed-scale column counts every finite input
+        let c = one_col(K::Numeric { scale: 2 }, vec![Value::numeric_from_text("1.50", Some(2)).unwrap(), Value::Numeric(Decimal::NaN), Value::numeric_from_text("2", Some(2)).unwrap()]);
+        assert_eq!(states(&c, &[Agg::Moments(0)])[0].max_scale_count, 2);
+    }
+
+    #[test]
+    fn fixed_scale_moments_take_wide_values() {
+        let big = Value::numeric_from_text(&format!("1{}.00", z(40)), Some(2)).unwrap(); // 1e40 at scale 2
+        assert!(matches!(big, Value::WideNumeric(_)));
+        let c = one_col(K::Numeric { scale: 2 }, vec![Value::numeric_from_text("1.50", Some(2)).unwrap(), big]);
+        let (sx, sxx) = states(&c, &[Agg::Moments(0)])[0].moments.clone().unwrap();
+        // Σx = 1e40 + 1.50 at scale 2, Σx² = 1e80 + 2.25 at scale 4: exact
+        assert_eq!(sx, Sum::Exact(BigSum { magnitude: magnitude(&format!("1{}150", z(39))), scale: 2, fixed_scale: true, ..Default::default() }));
+        assert_eq!(sxx, Sum::Exact(BigSum { magnitude: magnitude(&format!("1{}22500", z(79))), scale: 4, fixed_scale: true, ..Default::default() }));
+        // the reference fails on a value its column's scale can't take, as the engine does
+        let bad = vec![Row { id: 1, texts: vec![Some(vec!["x".into()])], values: vec![Value::Numeric(Decimal::Finite { digits: 15, scale: 3 })], excluded: false }];
+        for a in [Agg::Sum(0), Agg::Moments(0)] {
+            assert!(agg_reference_by(&bad, &c.0, &Pred::True, &[a.clone()], &[]).is_err(), "{a:?}");
+        }
+    }
+
+    /// `percentile_cont`'s cast is `numeric_float8`, through `float8in`: correctly rounded;
+    /// infinite, or zero from a nonzero value, is 22003 naming the text.
+    #[test]
+    fn percentile_cont_casts_as_float8in() {
+        for t in [format!("1{}", z(400)), format!("0.{}1", z(399)), format!("-0.{}1{}1", z(399), z(50)), "9".repeat(1000), format!("-1{}", z(309))] {
+            let (_, _, search) = any_col(&[&t, "1"]);
+            let e = search.aggregate_by(&[Agg::Percentile { col: 0, fractions: vec![0.5], cont: true }], &[], usize::MAX, &mut AllVisible).unwrap_err();
+            match diagnostic(&e) {
+                Some(Diagnostic::Refused { id: "pushed-expression-error", values, .. }) => {
+                    assert!(values.contains(&("cause", "float-out-of-range".to_string())), "{values:?}");
+                    assert!(values.contains(&("value", t.clone())), "{t}: {values:?}");
+                }
+                d => panic!("{t}: {d:?}"),
+            }
+        }
+        for t in [format!("1{}.5", z(60)), format!("0.{}5", z(320)), format!("0.{}5{}1", z(320), z(40)), P127.to_string()] {
+            let st = states(&any_col(&[&t]), &[Agg::Percentile { col: 0, fractions: vec![0.5], cont: true }]);
+            assert_eq!(st[0].percentiles, [Value::Float(t.parse::<f64>().unwrap())], "{t}");
+        }
+    }
+
+    /// Wide values held by a state (percentile inputs) are charged by their bytes; percentile_cont
+    /// holds each input as the double it casts to.
+    #[test]
+    fn wide_values_are_charged() {
+        let (_, _, search) = any_col(&vec![&*"9".repeat(1000); 200]);
+        let e = search.aggregate_by(&[Agg::Percentile { col: 0, fractions: vec![0.5], cont: false }], &[], 64 << 10, &mut AllVisible).unwrap_err();
+        assert!(matches!(diagnostic(&e), Some(Diagnostic::Refused { id: "agg-memory-exceeded", .. })), "{e:?}");
+        let (_, _, search) = any_col(&vec![&*"9".repeat(200); 2000]);
+        let got = search.aggregate_by(&[Agg::Percentile { col: 0, fractions: vec![0.5], cont: true }], &[], 64 << 10, &mut AllVisible).unwrap();
+        assert_eq!(got.groups[0].states[0].percentiles, [Value::Float("9".repeat(200).parse().unwrap())]);
+    }
+
+    /// Moments at a large running scale cost each value its own digits: 50,000 values of 1.5 after
+    /// one at scale 16,383 (Σx at 16,383, Σx² at 32,766), exact.
+    #[test]
+    fn moments_at_a_large_running_scale() {
+        let tiny = format!("0.{}1", z(16382));
+        let texts: Vec<&str> = std::iter::once(tiny.as_str()).chain(std::iter::repeat_n("1.5", 50_000)).collect();
+        let (_, _, search) = any_col(&texts);
+        let t = std::time::Instant::now();
+        let got = search.aggregate_by(&[Agg::Sum(0), Agg::Moments(0)], &[], usize::MAX, &mut AllVisible).unwrap();
+        let took = t.elapsed();
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        // 75,000 + 10^−16383 and 112,500 + 10^−32766
+        let sx = Sum::Exact(BigSum { magnitude: magnitude(&format!("75000{}1", z(16382))), scale: 16383, ..Default::default() });
+        let sxx = Sum::Exact(BigSum { magnitude: magnitude(&format!("112500{}1", z(32765))), scale: 32766, ..Default::default() });
+        let st = &got.groups[0].states;
+        assert!(st[0].sum == Some(sx.clone()), "Σx differs");
+        assert!(st[1].moments == Some((sx, sxx)), "Σx² differs");
+        assert_eq!((st[1].count, st[1].max_scale_count), (50_001, 1));
+    }
+
+    /// A signed decimal integer by the test's own arithmetic (not `Acc`'s, which the reference
+    /// shares): sign, then base-10 digits little-endian, no high zeros.
+    type Dec = (bool, Vec<u8>);
+
+    fn dec_norm(mut d: Dec) -> Dec {
+        while d.1.last() == Some(&0) {
+            d.1.pop();
+        }
+        d.0 &= !d.1.is_empty();
+        d
+    }
+
+    /// A numeric's text times 10^`s` (`s` at least its display scale).
+    fn dec_at(t: &str, s: usize) -> Dec {
+        let (neg, t) = t.strip_prefix('-').map_or((false, t), |r| (true, r));
+        let (int, frac) = t.split_once('.').unwrap_or((t, ""));
+        dec_norm((neg, format!("{int}{frac}{}", z(s - frac.len())).bytes().rev().map(|c| c - b'0').collect()))
+    }
+
+    fn dec_add(a: &Dec, b: &Dec) -> Dec {
+        let ge = a.1.len().cmp(&b.1.len()).then_with(|| a.1.iter().rev().cmp(b.1.iter().rev())).is_ge();
+        let (big, small) = if ge { (a, b) } else { (b, a) };
+        let sign = if a.0 == b.0 { 1 } else { -1 };
+        let (mut out, mut carry) = (Vec::new(), 0i32);
+        for (i, &d) in big.1.iter().enumerate() {
+            let x = d as i32 + sign * *small.1.get(i).unwrap_or(&0) as i32 + carry;
+            out.push(x.rem_euclid(10) as u8);
+            carry = x.div_euclid(10);
+        }
+        out.push(carry as u8);
+        dec_norm((big.0, out))
+    }
+
+    fn dec_mul(a: &Dec, b: &Dec) -> Dec {
+        let mut out = vec![0u32; a.1.len() + b.1.len() + 1];
+        for (i, &x) in a.1.iter().enumerate() {
+            for (j, &y) in b.1.iter().enumerate() {
+                out[i + j] += x as u32 * y as u32;
+            }
+        }
+        let mut carry = 0;
+        for d in &mut out {
+            (*d, carry) = ((*d + carry) % 10, (*d + carry) / 10);
+        }
+        dec_norm((a.0 != b.0, out.into_iter().map(|d| d as u8).collect()))
+    }
+
+    fn dec_text(d: &Dec) -> String {
+        d.1.iter().rev().map(|&c| (b'0' + c) as char).collect()
+    }
+
+    /// Running-scale sums and moments, the engine's and the reference's, against decimal text:
+    /// negative totals, rescales by fewer than nine digits (a limb), exactly nine and more, wide
+    /// values and i128's edges, NaN; each set in both orders (the largest scale first and last).
+    #[test]
+    fn running_scale_sums_by_decimal_text() {
+        let sets: Vec<Vec<String>> = vec![
+            ["-12.5", "3", "-0.125", "0.0000000000001", "-7.0000000000000", "1.5", "-0.000000000000000000000000000001", "-98765432109876543210987654321098765432109876.5", "0.12"].map(String::from).to_vec(),
+            vec![format!("0.{}1", z(40)), "-5".into(), "2.5".into(), format!("-1{}.25", z(50))],
+            ["1", "-0.000000001", "0.000000000000000001", "-2", "0.5"].map(String::from).to_vec(),
+            ["-0.5", "-0.25", "-0.0000000000000000000125", "NaN", "-170141183460469231731687303715884105728", "-170141183460469231731687303715884105729.5", P127].map(String::from).to_vec(),
+        ];
+        let scale_of = |t: &str| t.split_once('.').map_or(0, |(_, f)| f.len());
+        for texts in sets.iter().flat_map(|t| [t.clone(), t.iter().rev().cloned().collect()]) {
+            let finite: Vec<&str> = texts.iter().map(String::as_str).filter(|t| *t != "NaN").collect();
+            let s = finite.iter().map(|t| scale_of(t)).max().unwrap();
+            let xs: Vec<Dec> = finite.iter().map(|t| dec_at(t, s)).collect();
+            let sum = xs.iter().fold((false, vec![]), |a, x| dec_add(&a, x));
+            let squares = xs.iter().fold((false, vec![]), |a, x| dec_add(&a, &dec_mul(x, x)));
+            let nan = (texts.len() - finite.len()) as u64;
+            let exact = |d: &Dec, scale: usize| Sum::Exact(BigSum { negative: d.0, magnitude: magnitude(&dec_text(d)), scale: scale as i16, nan, ..Default::default() });
+            let c = any_col(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+            let aggs = [Agg::Sum(0), Agg::Moments(0)];
+            for got in [c.2.aggregate_by(&aggs, &[], usize::MAX, &mut AllVisible).unwrap(), agg_reference_by(&c.1, &c.0, &Pred::True, &aggs, &[]).unwrap()] {
+                let st = &got.groups[0].states;
+                assert_eq!(st[0].sum, Some(exact(&sum, s)), "{texts:?}");
+                assert_eq!(st[1].moments, Some((exact(&sum, s), exact(&squares, 2 * s))), "{texts:?}");
+                assert_eq!(st[1].max_scale_count, finite.iter().filter(|t| scale_of(t) == s).count() as u64, "{texts:?}");
+            }
+        }
     }
 }

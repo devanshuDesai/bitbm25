@@ -99,7 +99,9 @@ fn of_kind(kind: &ColumnKind, v: &Value) -> bool {
         (ColumnKind::Date, Value::Date(_)) | (ColumnKind::Timestamp | ColumnKind::TimestampTz, Value::Time(_)) | (ColumnKind::Keyword, Value::Keyword(_)) => true,
         (ColumnKind::Numeric { scale }, Value::Numeric(d)) => !matches!(d, Decimal::Finite { scale: s, .. } if s != scale),
         (ColumnKind::Numeric { scale }, Value::WideNumeric(b)) => crate::value::wide_fits(b, *scale),
-        (ColumnKind::NumericAny, Value::Numeric(_)) => true,
+        // unconstrained: each value at its own display scale, never negative (Postgres's)
+        (ColumnKind::NumericAny, Value::Numeric(d)) => !matches!(d, Decimal::Finite { scale, .. } if !(0..=16_383).contains(scale)),
+        (ColumnKind::NumericAny, Value::WideNumeric(b)) => crate::value::wide_parse(b).is_some() && i16::from_be_bytes([b[b.len() - 2], b[b.len() - 1]]) >= 0,
         (ColumnKind::Range(inner), Value::Range(r)) => {
             let bound = |v: &Value, inf: bool| (inf && *v == Value::Null) || (!inf && of_kind(inner, v)) || r.flags.empty;
             bound(&r.lower, r.flags.lower_inf) && bound(&r.upper, r.flags.upper_inf)
@@ -114,7 +116,6 @@ pub(crate) fn fits(spec: &ColumnSpec, v: &Value) -> bool {
     match (spec.multi, v) {
         (_, Value::Null) => true,
         (true, Value::Multi(els)) => els.iter().all(|e| *e == Value::Null || of_kind(&spec.kind, e)),
-        (false, _) if spec.kind == ColumnKind::NumericAny => false, // only inside a range
         (false, v) => of_kind(&spec.kind, v),
         (true, _) => false,
     }
@@ -158,7 +159,8 @@ pub(crate) fn kind_of(tag: u16, scale: i16) -> io::Result<ColumnKind> {
         7 => ColumnKind::Timestamp,
         8 => ColumnKind::TimestampTz,
         9 => ColumnKind::Keyword,
-        t @ 17..=26 => ColumnKind::Range(Box::new(if t == 26 { ColumnKind::NumericAny } else { kind_of(t - 16, scale)? })),
+        10 => ColumnKind::NumericAny,
+        t @ 17..=26 => ColumnKind::Range(Box::new(kind_of(t - 16, scale)?)),
         t => return Err(invalid(format!("column kind tag {t} is not one this build reads"))),
     })
 }
@@ -1419,6 +1421,52 @@ impl ColumnData {
         self.coded_value(row)
     }
 
+    /// Block `b` of an encoded scalar column of numeric codes (not a dictionary's): the codes of
+    /// its rows among `want` into `out` (by row in the block), and which of those aren't NULL,
+    /// each read as `code_at` reads it but with the block's header looked up once. None for any
+    /// other column. `code_value` turns a code into the row's value.
+    #[inline]
+    pub(crate) fn block_codes(&self, b: u32, want: u64, out: &mut [u64; 64]) -> Option<u64> {
+        let c = self.code.as_ref().filter(|c| c.scalar_packed)?;
+        let Some(h) = self.head(&c.elems, &self.vals, 0, b as usize).filter(|h| h.width <= 64) else { return Some(0) }; // corrupt: NULL
+        let rows = match c.elems.n.saturating_sub(b as usize * 64) {
+            k if k >= 64 => !0u64,
+            k => (1u64 << k) - 1,
+        };
+        let present = want & rows & !h.nulls;
+        let w = h.width as usize;
+        let mask = if w == 64 { !0 } else { (1u64 << w) - 1 };
+        let ws = self.vals.get(h.at..).unwrap_or(&[]);
+        let word = |i: usize| ws.get(i * 8..i * 8 + 8).map(|x| u64::from_le_bytes(x.try_into().expect("8 bytes")));
+        let (mut ok, mut m) = (present, present);
+        while m != 0 {
+            let r = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let x = if w == 0 {
+                Some(0)
+            } else {
+                let bit = (r - (h.nulls & ((1u64 << r) - 1)).count_ones() as usize) * w;
+                let (i, sh) = (bit >> 6, bit & 63);
+                match (word(i), sh + w > 64) {
+                    (Some(lo), false) => Some(lo >> sh & mask),
+                    (Some(lo), true) => word(i + 1).map(|hi| (lo >> sh | hi << (64 - sh)) & mask),
+                    (None, _) => None,
+                }
+            };
+            match x {
+                Some(x) => out[r] = h.min.wrapping_add(c.elems.gcd.wrapping_mul(x)),
+                None => ok &= !(1u64 << r), // its bytes are cut short: NULL, as `code_at` reads it
+            }
+        }
+        Some(ok)
+    }
+
+    /// The value of code `k` of an encoded scalar column (from `block_codes`).
+    #[inline]
+    pub(crate) fn code_value(&self, k: u64) -> Value<'static> {
+        value_of(&self.spec.kind, k)
+    }
+
     /// `value` of an encoded column: out of line, so the PLAIN path inlines as it did.
     #[inline(never)]
     fn coded_value(&self, row: usize) -> Value<'static> {
@@ -2130,12 +2178,11 @@ impl Source for ColumnData {
     }
 }
 
-/// Refuses a schema with a column no segment could be read back with: a bare `NumericAny`
-/// (only a range's bound kind).
+/// Refuses a schema with a column no segment could be read back with: a range of ranges.
 pub(crate) fn check_kinds(columns: &[ColumnSpec]) -> io::Result<()> {
-    let unreadable = |k: &ColumnKind| matches!(k, ColumnKind::NumericAny) || matches!(k, ColumnKind::Range(inner) if matches!(**inner, ColumnKind::Range(_)));
+    let unreadable = |k: &ColumnKind| matches!(k, ColumnKind::Range(inner) if matches!(**inner, ColumnKind::Range(_)));
     match columns.iter().position(|c| unreadable(&c.kind)) {
-        Some(i) => Err(crate::refuse("column-kind-unsupported", format!("column {i} is {:?}: a bare NumericAny (only a range's bound kind) or a range of ranges", columns[i].kind))),
+        Some(i) => Err(crate::refuse("column-kind-unsupported", format!("column {i} is {:?}: a range of ranges", columns[i].kind))),
         None => Ok(()),
     }
 }
@@ -2347,6 +2394,22 @@ mod tests {
             for (r, v) in values.iter().enumerate() {
                 assert_eq!(bytes(&enc.value(r)), bytes(v), "{spec:?} row {r}");
                 assert_eq!(enc.is_null(r), *v == Value::Null);
+            }
+            // a block's codes unpacked at once (an aggregate's reads) read as each row does: every
+            // row, and every third; rows past the column none
+            for b in 0..values.len().div_ceil(64) {
+                for want in [!0u64, 0x9249_2492_4924_9249] {
+                    let mut out = [0u64; 64];
+                    let ok = enc.block_codes(b as u32, want, &mut out);
+                    assert_eq!(ok.is_some(), !spec.multi && (tag == super::FLOAT_PACKED || tag == super::PACKED), "{spec:?}");
+                    let Some(ok) = ok else { continue };
+                    for r in 0..64 {
+                        match values.get(b * 64 + r).filter(|_| want >> r & 1 == 1) {
+                            Some(v) => assert_eq!(bytes(&if ok >> r & 1 == 1 { enc.code_value(out[r]) } else { Value::Null }), bytes(v), "{spec:?} row {}", b * 64 + r),
+                            None => assert_eq!(ok >> r & 1, 0, "{spec:?} block {b} row {r}"),
+                        }
+                    }
+                }
             }
             for b in 0..values.len().div_ceil(64) as u32 {
                 let (x, y) = (enc.summary(b), plain.summary(b));

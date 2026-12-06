@@ -40,6 +40,7 @@ teardown	{ SELECT injection_points_detach('bitbm25-count-before-vm'); }
 
 session s2
 step s2_delete_fa	{ DELETE FROM fa WHERE id % 4 = 0; }
+step s2_delete_c0	{ DELETE FROM fa WHERE cat = 'c0'; }
 step s2_vacuum_fa	{ VACUUM fa; }
 step s2_delete_fm	{ DELETE FROM fm WHERE id % 4 = 0; }
 step s2_vacuum_fm	{ VACUUM fm; }
@@ -54,6 +55,10 @@ permutation s2_delete_fa s1_count_fa s2_vacuum_fa s3_wake s1_work s1_truth_fa s2
 permutation s2_delete_fa s1_distinct_fa s2_vacuum_fa s3_wake s1_work s1_truth_fa
 # facets: subtracted (one pass)
 permutation s2_delete_fa s1_facet_fa s2_vacuum_fa s3_wake s1_work s1_truth_facet_fa
+# every row of group c0, and of facet bucket c0, removed: the subtraction drops the group and the
+# bucket (one pass)
+permutation s2_delete_c0 s1_count_fa s2_vacuum_fa s3_wake s1_work s1_truth_fa
+permutation s2_delete_c0 s1_facet_fa s2_vacuum_fa s3_wake s1_work s1_truth_facet_fa
 # merge: VACUUM rewrites fm's segment without its deleted quarter; everything runs again
 permutation s2_delete_fm s1_all_fm s2_vacuum_fm s3_wake s1_work s1_truth_fm s2_segments
 # dead_row_raises_not: the NaN row (id 8) is deleted; the stale run reads it as all-visible and

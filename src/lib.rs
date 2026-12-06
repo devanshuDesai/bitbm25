@@ -747,7 +747,7 @@ impl Search {
                 return Err(refuse("group-key-unsupported", format!("group key {k:?} doesn't fit column {}, which is {:?}{}", k.col(), sp.kind, if sp.multi { "[]" } else { "" })));
             }
         }
-        let mut groups = agg::Groups::new(aggs.to_vec(), &|c| column::scale_of(&self.columns[c as usize].kind), !keys.is_empty(), budget_bytes);
+        let mut groups = agg::Groups::new(aggs.to_vec(), &|c| agg::sum_scale(&self.columns[c as usize].kind), !keys.is_empty(), budget_bytes);
         let views = views(&self.parts);
         let seg_of = |idx: &Index| views.iter().position(|(s, _)| std::ptr::eq(*s, idx)).expect("one of the parts");
         // FILTER predicates: each one's TRUE rows, a bit per row per part, charged to the budget
@@ -777,18 +777,39 @@ impl Search {
         // keys whose equal values are one value (no -0.0, 1.0 vs 1.00, ...): their canonical bytes
         // stand for them, a dictionary-coded keyword's taken from its code (memoized per part)
         let exact = keys.iter().all(|k| matches!(k, GroupKey::Column(c) if !self.columns[*c as usize].multi && matches!(self.columns[*c as usize].kind, ColumnKind::Int | ColumnKind::Bool | ColumnKind::Uuid | ColumnKind::Date | ColumnKind::Timestamp | ColumnKind::TimestampTz | ColumnKind::Keyword)));
+        let dict_keys: Vec<bool> = views.iter().map(|(idx, _)| exact && keys.iter().any(|k| idx.columns.get(k.col() as usize).is_some_and(column::ColumnData::is_dict))).collect(); // per part
         let memo: std::cell::RefCell<Vec<Option<Vec<Option<Box<[u8]>>>>>> = std::cell::RefCell::new(vec![None; views.len() * keys.len()]);
         let key_bytes: std::cell::RefCell<Vec<u8>> = Default::default();
-        let add = |groups: &mut agg::Groups, idx: &Index, part: usize, row: usize| {
+        // encoded scalar columns the aggregates and keys read: each block's codes unpacked at once
+        // (its header read once, not per row), `value` reading its rows' codes from them
+        let mut coded: Vec<u16> = aggs.iter().filter_map(agg::input).chain(keys.iter().map(GroupKey::col)).collect();
+        coded.sort_unstable();
+        coded.dedup();
+        let unpack = |blk: &mut Vec<(u16, u64, [u64; 64])>, buf: &mut [u64; 64], idx: &Index, b: u32, m: u64| {
+            blk.clear();
+            for &c in &coded {
+                if let Some(ok) = idx.columns.get(c as usize).and_then(|col| col.block_codes(b, m, buf)) {
+                    blk.push((c, ok, *buf));
+                }
+            }
+        };
+        let (mut blk, mut buf) = (Vec::new(), [0u64; 64]);
+        let add = |groups: &mut agg::Groups, idx: &Index, part: usize, row: usize, blk: &[(u16, u64, [u64; 64])]| {
             if failed.borrow().is_some() {
                 return;
             }
-            let value = |c: u16| idx.columns.get(c as usize).map_or(Value::Null, |col| col.value(row));
+            let value = |c: u16| match blk.iter().find(|x| x.0 == c) {
+                // a row of a block `unpack` read: its code, or NULL
+                Some((_, ok, codes)) => match ok >> (row & 63) & 1 {
+                    1 => idx.columns[c as usize].code_value(codes[row & 63]),
+                    _ => Value::Null,
+                },
+                None => idx.columns.get(c as usize).map_or(Value::Null, |col| col.value(row)),
+            };
             let pass = |i: usize| per_agg[i].iter().all(|&f| masks[f][part][row >> 6] >> (row & 63) & 1 == 1);
             let score = |id: u64| scores.get(&id).copied().unwrap_or(0.0);
             let codes = |c: u16, f: &mut dyn FnMut(Option<u64>)| idx.columns.get(c as usize).and_then(|col| col.dict_codes(row, f));
-            let dict_key = exact && keys.iter().any(|k| idx.columns.get(k.col() as usize).is_some_and(column::ColumnData::is_dict));
-            let r = if dict_key {
+            let r = if dict_keys[part] {
                 let mut bytes = key_bytes.borrow_mut();
                 bytes.clear();
                 let mut memo = memo.borrow_mut();
@@ -850,7 +871,15 @@ impl Search {
             None => groups.finish(&decode),
         };
         if vis.sees_everything() {
-            self.visit(&views, &mut Sink::Blocks(&mut |idx, b, m| { let part = seg_of(idx); rows_of(b, m, &mut |r| add(&mut groups, idx, part, r)) }), &stop)?;
+            self.visit(
+                &views,
+                &mut Sink::Blocks(&mut |idx, b, m| {
+                    let part = seg_of(idx);
+                    unpack(&mut blk, &mut buf, idx, b, m);
+                    rows_of(b, m, &mut |r| add(&mut groups, idx, part, r, &blk))
+                }),
+                &stop,
+            )?;
             if let Some(e) = failed.borrow_mut().take() {
                 return Err(e);
             }
@@ -878,7 +907,8 @@ impl Search {
                 if yes {
                     ranges.push((lo, hi));
                     let part = seg_of(idx);
-                    rows_of(b, m, &mut |r| add(&mut groups, idx, part, r));
+                    unpack(&mut blk, &mut buf, idx, b, m);
+                    rows_of(b, m, &mut |r| add(&mut groups, idx, part, r, &blk));
                 } else {
                     pending.push((seg_of(idx), b, m));
                 }
@@ -904,7 +934,7 @@ impl Search {
             rows_of(b, m, &mut |r| {
                 let id = idx.id(r);
                 if covered(id) {
-                    add(&mut groups, idx, s, r);
+                    add(&mut groups, idx, s, r, &[]);
                 } else {
                     rest.push((id, s, r));
                 }
@@ -926,7 +956,7 @@ impl Search {
             }
             for (&(_, s, r), &yes) in chunk.iter().zip(&answers) {
                 if yes {
-                    add(&mut groups, views[s].0, s, r);
+                    add(&mut groups, views[s].0, s, r, &[]);
                 }
             }
             if failed.borrow().is_some() {

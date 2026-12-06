@@ -56,5 +56,17 @@ my ($got, $fetches) = split /\n/, $node->safe_psql('postgres', q{SELECT count(*)
 is($got, $node->safe_psql('postgres', q{SELECT count(*) FROM s WHERE body LIKE 'w1%'}), 'spread rows: the count is exact');
 my $on_page = $node->safe_psql('postgres', q{SELECT count(*) FROM s WHERE (ctid::text::point)[0] = 0 AND body LIKE 'w1%'});
 cmp_ok($fetches, '<=', $on_page + 1, "spread rows: only the changed page's rows are fetched");
+# a grouped aggregate's estimated state counts each row's visibility on pages not all-visible
+# (covering_tests::estimate_counts_visibility): once VACUUM has made every page all-visible, the
+# aggregate is computed in the index under 64kB of work_mem
+$node->safe_psql('postgres', q{
+	CREATE TABLE g (id int, body text, cat text COLLATE "C");
+	INSERT INTO g SELECT g, 'x', 'c' || (g % 5) FROM generate_series(1, 50000) g;
+	CREATE INDEX g_idx ON g USING bitbm25 (body, id, cat bitbm25_keyword_ops);
+	VACUUM ANALYZE g;
+});
+my $grouped = q{SELECT cat, count(*), sum(id) FROM g WHERE body ==> 'x' GROUP BY cat ORDER BY cat};
+like($node->safe_psql('postgres', "SET work_mem = '64kB'; EXPLAIN $grouped"), qr/Custom Scan \(bitbm25 count\)/, 'all-visible: the grouped aggregate is computed in the index');
+is($node->safe_psql('postgres', "SET work_mem = '64kB'; $grouped"), $node->safe_psql('postgres', "SET bitbm25.enable_aggregate_scan = off; $grouped"), 'all-visible: and equals Postgres\'s');
 $node->stop;
 done_testing();

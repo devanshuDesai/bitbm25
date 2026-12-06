@@ -380,6 +380,15 @@ mod bitbm25 {
         planned_tree(sql).display()
     }
 
+    /// Plans `sql` (EXPLAIN) and returns the engine aggregates of its aggregate scan (Debug text;
+    /// empty without one).
+    #[pg_extern]
+    fn test_aggs(sql: &str) -> String {
+        crate::scan::agg::LAST_AGGS.with(|l| l.borrow_mut().clear());
+        Spi::run(&format!("EXPLAIN (COSTS OFF) {sql}")).unwrap();
+        crate::scan::agg::LAST_AGGS.with(|l| l.borrow().clone())
+    }
+
     /// The candidate tree (no impure column, no unknown leaf) and whether it narrows.
     #[pg_extern]
     fn test_candidate(sql: &str) -> String {
