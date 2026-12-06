@@ -103,9 +103,10 @@ pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Se
         }
         match build(rel, e, &path) {
             Ok(()) => continue, // renamed into place: open it
-            // the cache was wiped meanwhile, by another backend's sweep (removing the directory
-            // between mkdir and its check reads as AlreadyExists; a create or rename in it as it
-            // goes, as NotFound: `vanished`)
+            // the cache was wiped meanwhile (a new cluster history's stamp, a file system
+            // cleanup; removing the directory between mkdir and its check reads as AlreadyExists,
+            // a create or rename in it as it goes as NotFound: `vanished`). A sweep never removes
+            // a directory a live transaction may use (`relfilenumber_in_use`).
             Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists) => last = Some(err),
             Err(err) => crate::diag::raise_io(&format!("build bitbm25 cache file {}", path.display()), err),
         }
@@ -220,14 +221,34 @@ pub(crate) fn file_crc(path: &Path) -> Option<io::Result<u32>> {
     }
 }
 
-unsafe extern "C-unwind" {
-    fn RelidByRelfilenumber(reltablespace: pg_sys::Oid, relfilenumber: pg_sys::RelFileNumber) -> pg_sys::Oid;
+/// Whether some relation of tablespace `spc` (InvalidOid: the database's default) has or may have
+/// relfilenumber `relnum`: `pg_class` read under a dirty snapshot, which also sees the rows of
+/// transactions still in progress (a relation created or given a new relfilenumber, not yet
+/// committed, whose files Postgres keeps until that transaction aborts; a drop not yet
+/// committed). A relation whose creator aborted, or whose drop committed, is not seen.
+fn relfilenumber_in_use(spc: pg_sys::Oid, relnum: u32) -> bool {
+    // SAFETY: a scan of pg_class by its (reltablespace, relfilenode) index, closed before return.
+    unsafe {
+        let class = pg_sys::table_open(pg_sys::RelationRelationId, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        let mut dirty: pg_sys::SnapshotData = std::mem::zeroed();
+        dirty.snapshot_type = pg_sys::SnapshotType::SNAPSHOT_DIRTY;
+        let mut keys: [pg_sys::ScanKeyData; 2] = std::mem::zeroed();
+        let eq = pg_sys::Oid::from(pg_sys::F_OIDEQ);
+        pg_sys::ScanKeyInit(&mut keys[0], pg_sys::Anum_pg_class_reltablespace as i16, pg_sys::BTEqualStrategyNumber as u16, eq, spc.into());
+        pg_sys::ScanKeyInit(&mut keys[1], pg_sys::Anum_pg_class_relfilenode as i16, pg_sys::BTEqualStrategyNumber as u16, eq, pg_sys::Oid::from(relnum).into());
+        let scan = pg_sys::systable_beginscan(class, pg_sys::Oid::from(pg_sys::ClassTblspcRelfilenodeIndexId), true, &mut dirty, 2, keys.as_mut_ptr());
+        let found = !pg_sys::systable_getnext(scan).is_null();
+        pg_sys::systable_endscan(scan);
+        pg_sys::table_close(class, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        found
+    }
 }
 
 /// Removes this database's cache files nobody will use again: final files of this index absent
 /// from its manifest, temporary files of processes no longer running, and directories of old
-/// incarnations or of relations that no longer exist. At most once a minute per backend unless
-/// forced. Best effort: whatever it can't remove waits for the next sweep.
+/// incarnations or of relations no transaction has or may still have (`relfilenumber_in_use`).
+/// At most once a minute per backend unless forced. Best effort: whatever it can't remove waits
+/// for the next sweep.
 pub(crate) fn sweep(rel: &PgRelation, incarnation: u64, keep: &[PathBuf], force: bool) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static LAST: AtomicU64 = AtomicU64::new(0);
@@ -260,9 +281,7 @@ pub(crate) fn sweep(rel: &PgRelation, incarnation: u64, keep: &[PathBuf], force:
             continue;
         }
         let spc = if l.spcOid == default_spc { pg_sys::InvalidOid } else { l.spcOid };
-        // SAFETY: a catalog lookup by relfilenumber; InvalidOid if no relation has it.
-        let alive = relnum == l.relNumber.to_u32() || unsafe { pgrx::pg_sys::ffi::pg_guard_ffi_boundary(|| RelidByRelfilenumber(spc, pg_sys::RelFileNumber::from(relnum))) } != pg_sys::InvalidOid;
-        if relnum == l.relNumber.to_u32() || !alive {
+        if relnum == l.relNumber.to_u32() || !relfilenumber_in_use(spc, relnum) {
             let _ = fs::remove_dir_all(&dir); // another incarnation of this index, or a dropped one
         }
     }
@@ -284,9 +303,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use std::sync::Arc;
 
-    /// Another backend's sweep removes an index's cache directory (a relation it can't see: one
-    /// another transaction hasn't committed) while this backend creates its temporary file there
-    /// or renames it into place. APFS fails either with EINVAL, not ENOENT, and the query raised
+    /// The cache directory is removed (a wipe; before cleanup-1 item 11, another backend's sweep
+    /// of a relation it couldn't see) while this backend creates its temporary file there or
+    /// renames it into place. APFS fails either with EINVAL, not ENOENT, and the query raised
     /// 58030 (`could not build bitbm25 cache file`, os error 22: `create`, then `rename`). Both
     /// must read as the directory vanishing (NotFound), which `ensure` retries.
     #[test]

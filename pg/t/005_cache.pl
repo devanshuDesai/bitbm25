@@ -54,5 +54,42 @@ for my $round (1 .. 5) {
 	}
 }
 $_->quit for @readers, $sweeper;
+
+# a relation another transaction hasn't committed: its cache directory is in use, and another
+# backend's sweep leaves it (cleanup-1 item 11; it removed it, and the creator's next build could
+# lose the race eight times: "it kept disappearing"); once the creator aborts, a sweep removes it
+my $creator = $node->background_psql('postgres');
+$sweeper = $node->background_psql('postgres');
+my $sweep = q{SELECT bitbm25.test_sweep('t_idx'::regclass)};
+my $uq = q{SELECT bitbm25.test_search('u_idx'::regclass, 'word3 other2', 20)};
+$creator->query_safe(q{
+	BEGIN;
+	CREATE TABLE u (id int, body text);
+	INSERT INTO u SELECT id, body FROM t;
+	CREATE INDEX u_idx ON u USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+});
+my $unode = $creator->query_safe(q{SELECT pg_relation_filenode('u_idx')});
+my $ugot = $creator->query_safe($uq);
+like($ugot, qr/\d/, 'an uncommitted index answers');
+my @udirs = glob("$cache/*/*/$unode-*");
+is(scalar(@udirs), 1, 'and has its cache directory');
+$sweeper->query_safe($sweep);
+ok(-d $udirs[0], "another backend's sweep leaves an uncommitted relation's directory");
+is($creator->query_safe($uq), $ugot, 'its creator still answers');
+$creator->query_safe('ROLLBACK');
+$sweeper->query_safe($sweep);
+ok(!-e $udirs[0], 'once the creator aborted, a sweep removes it');
+# a committed index's directory stays, until the index is dropped
+$creator->query_safe(q{CREATE TABLE v AS SELECT * FROM t; CREATE INDEX v_idx ON v USING bitbm25 (body) WITH (tokenizer = 'whitespace')});
+my $vnode = $creator->query_safe(q{SELECT pg_relation_filenode('v_idx')});
+$creator->query_safe(q{SELECT bitbm25.test_search('v_idx'::regclass, 'word3 other2', 20)});
+my @vdirs = glob("$cache/*/*/$vnode-*");
+is(scalar(@vdirs), 1, 'a committed index has its cache directory');
+$sweeper->query_safe($sweep);
+ok(-d $vdirs[0], 'which a sweep leaves');
+$creator->query_safe('DROP TABLE v');
+$sweeper->query_safe($sweep);
+ok(!-e $vdirs[0], 'until the index is dropped');
+$_->quit for $creator, $sweeper;
 $node->stop;
 done_testing();
