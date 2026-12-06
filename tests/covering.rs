@@ -7,8 +7,8 @@ use std::sync::Arc;
 use bitbm25::oracle::{self, Row};
 use bitbm25::{Analyzer, BuildOptions, Builder, ColumnKind as K, ColumnSpec, Decimal, FieldSpec, Part, Pred, Schema, SchemaId, Search, SharedThreshold, SortKey, SortTuple, Value};
 
-/// A segment of `rows` under `s`, and its part with the rows marked excluded left out.
-fn build_rows(s: &Schema, rows: &[Row]) -> Part {
+/// A builder holding `rows` under `s`.
+fn builder_of(s: &Schema, rows: &[Row]) -> Builder {
     let mut o = BuildOptions::default();
     o.schema = Some(s.clone());
     let mut b = Builder::new(o).unwrap();
@@ -17,7 +17,12 @@ fn build_rows(s: &Schema, rows: &[Row]) -> Part {
         let texts: Vec<Option<bitbm25::TextValue>> = r.texts.iter().take(s.fields.len()).zip(&els).map(|(t, e)| t.as_ref().map(|_| bitbm25::TextValue::Many(e))).collect();
         b.add_row(r.id, &texts, &r.values[..s.columns.len().min(r.values.len())]).unwrap();
     }
-    let seg = b.finish().unwrap();
+    b
+}
+
+/// A segment of `rows` under `s`, and its part with the rows marked excluded left out.
+fn build_rows(s: &Schema, rows: &[Row]) -> Part {
+    let seg = builder_of(s, rows).finish().unwrap();
     let ex = seg.exclude(None, |id| rows.iter().any(|r| r.id == id && r.excluded)).unwrap();
     Part::new(seg, Some(ex))
 }
@@ -947,5 +952,66 @@ mod filtered_codes {
             // groups the FILTER excludes count nothing
             assert!(got.groups.iter().filter(|g| matches!(g.key[0], Value::Int(k) if k >= 3)).all(|g| g.states[0].distinct == Some(0) && g.states[1].buckets.is_empty()));
         }
+    }
+}
+
+mod zero_fields {
+    use super::*;
+    use bitbm25::{agg_reference_by, Agg, AllVisible, Filter, GroupKey, Merge, Query, Segment, Weighting};
+
+    struct Aligned(Vec<u64>, usize);
+    impl AsRef<[u8]> for Aligned {
+        fn as_ref(&self) -> &[u8] {
+            // SAFETY: the words hold at least .1 bytes
+            unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast::<u8>(), self.1) }
+        }
+    }
+
+    fn written(s: &Schema, rows: &[Row]) -> Vec<u8> {
+        let mut out = Vec::new();
+        builder_of(s, rows).write_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn zero_field_segments() {
+        // a jsonb-only index before its first path: no text field, no column; then the path
+        // brings one text field and one keyword column
+        let none = Schema::new(SchemaId { base: 7, paths: 0 }, vec![], vec![]);
+        // positions and k1/b of its own, which a part without the field has none of
+        let mut f = FieldSpec::new(Analyzer::whitespace());
+        (f.positions, f.params) = (true, bitbm25::Params { k1: 2.0, b: 0.5 });
+        let s = Schema::new(SchemaId { base: 7, paths: 1 }, vec![f], vec![ColumnSpec::new(K::Keyword, false)]);
+        let row = |id, text: Option<&str>, kw: Option<&str>| Row { id, texts: vec![text.map(|t| vec![t.to_string()])], values: vec![kw.map_or(Value::Null, |k| Value::Keyword(Cow::Owned(k.as_bytes().to_vec())))], excluded: false };
+        let rows: Vec<Row> = (1..=5).map(|id| row(id, None, None)).chain([row(6, Some("a b"), Some("x")), row(7, Some("a"), Some("y")), row(8, Some("c"), None)]).collect();
+        let bytes = written(&none, &rows[..5]);
+        let seg = Segment::from_bytes(Arc::new(Aligned(bytes.chunks(8).map(|c| { let mut w = [0u8; 8]; w[..c.len()].copy_from_slice(c); u64::from_le_bytes(w) }).collect(), bytes.len()))).unwrap();
+        seg.verify().unwrap();
+        seg.verify_deep().unwrap();
+        assert_eq!((seg.info().rows, seg.info().fields, seg.info().columns, seg.info().order_field), (5, 0, 0, None));
+        let parts = vec![Part::new(seg, None), build_rows(&s, &rows[5..])];
+        let sc = Arc::new(s.clone());
+        let found = |p: Pred| -> Vec<u64> {
+            let mut v: Vec<u64> = Search::in_schema(sc.clone(), parts.clone(), p).unwrap().cursor().map(|r| r.unwrap().0).collect();
+            v.sort_unstable();
+            v
+        };
+        let is_null = || Pred::Filter(Filter::IsNull(0));
+        let leaf = || Pred::Leaf { field: 0, query: Query::Term("a".into()), weight: Weighting::Bm25 };
+        assert_eq!(found(is_null()), [1, 2, 3, 4, 5, 8]);
+        assert_eq!(found(Pred::Not(Box::new(is_null()))), [6, 7]);
+        assert_eq!(found(leaf()), [6, 7]);
+        for p in [Pred::True, is_null(), Pred::Not(Box::new(is_null())), leaf()] {
+            let search = Search::in_schema(sc.clone(), parts.clone(), p.clone()).unwrap();
+            assert_eq!(search.count(&mut AllVisible).unwrap(), oracle::search(&rows, &s, &p, &[]).len() as u64, "{p:?}");
+            let (aggs, keys) = ([Agg::Count(None), Agg::Count(Some(0))], [GroupKey::Column(0)]);
+            let got = search.aggregate_by(&aggs, &keys, usize::MAX, &mut AllVisible).unwrap();
+            let want = agg_reference_by(&rows, &s, &p, &aggs, &keys).unwrap();
+            assert_eq!(format!("{got:?}"), format!("{want:?}"), "{p:?}");
+        }
+        // merged under the schema: byte for byte a fresh build of the same rows
+        let mut merged = Vec::new();
+        Merge::in_schema(sc.clone(), parts.clone()).unwrap().write_to(&mut merged).unwrap();
+        assert!(merged == written(&s, &rows), "the merge differs from a fresh build");
     }
 }

@@ -2095,11 +2095,13 @@ impl Merge {
         if let Some(p) = parts.iter().find(|p| p.exclusion.as_ref().is_some_and(|e| !e.belongs_to(p.segment.index()))) {
             return Err(refuse("exclusion-foreign", format!("a part's exclusion belongs to another segment than its own ({} rows)", p.segment.index().rows())));
         }
-        if let Some(first) = parts.first().map(|p| p.segment.index()) {
-            if parts.iter().any(|p| p.segment.index().params() != first.params()) {
+        // a part without a text field has no k1/b or positions to disagree on
+        let mut texts = parts.iter().map(|p| p.segment.index()).filter(|i| !i.fields.is_empty());
+        if let Some(first) = texts.next() {
+            if texts.clone().any(|i| i.params() != first.params()) {
                 return Err(refuse("params-mismatch", "segments built with different k1/b can't be merged"));
             }
-            if parts.iter().any(|p| p.segment.index().has_positions() != first.has_positions()) {
+            if texts.any(|i| i.has_positions() != first.has_positions()) {
                 return Err(bad_input("segments with and without positions can't be merged: phrases would stop working"));
             }
         }
@@ -2283,9 +2285,12 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path)
     if segs.iter().any(|(s, del)| !del.is_empty() && del.len() != s.rows().div_ceil(64)) {
         return Err(bad_input("an excluded-rows bitset needs one bit per row: rows.div_ceil(64) words, or none"));
     }
-    let order = first.order();
+    // order and order field: the first part's that a field ordered (one without a field, or merged
+    // only from such, is in the order added because it had nothing to order by)
+    let lead = segs.iter().map(|s| s.0).find(|s| s.meta.order_field.is_some()).unwrap_or(first);
+    let order = lead.order();
     let meta = match schema {
-        Some(s) => seg::SegMeta { schema: s.id, order_field: s.order_field.or(first.meta.order_field) },
+        Some(s) => seg::SegMeta { schema: s.id, order_field: s.order_field.or(lead.meta.order_field) },
         None => first.meta.clone(),
     };
     let by = meta.order_field.unwrap_or(0) as usize;

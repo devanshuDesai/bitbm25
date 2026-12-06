@@ -73,8 +73,6 @@ pub(crate) enum Delta {
     ReplaceSegments { inputs: Vec<u64>, output: Option<SegmentEntry>, claims: Vec<Claim> },
     Recycle,
     ReclaimInFlight,
-    /// A flush that built no segment (nothing to index yet): the entries just leave the list.
-    Flushed(Flushed),
     /// A new schema descriptor chain (written on the claim's pages) in place of the current one.
     ReplaceSchema { chain: ChainRef, claim: Claim },
 }
@@ -274,13 +272,6 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
             }
             m.free = now.iter().fold(m.free, |free, r| free.union(&r.pages));
             recycled = now;
-        }
-        Delta::Flushed(f) => {
-            retire_pages(&mut m, Runs::from_pages(f.pages), None);
-            for c in &f.overflow {
-                retire(rel, &mut m, c, Kind::Overflow);
-            }
-            moved = Some((f.head, f.rows, f.bytes));
         }
         Delta::ReplaceSchema { chain, claim } => {
             if meta.schema.pages > 0 {

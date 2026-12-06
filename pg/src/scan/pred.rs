@@ -30,7 +30,6 @@ pub(crate) enum Rule {
     MultiValuedColumn,
     NotOverResidual,
     OtherIndex,
-    JsonIsNull,
     Unrecognized,
     AggregateUnsupported,
     GroupKeyUnsupported,
@@ -53,7 +52,6 @@ impl Rule {
             Rule::MultiValuedColumn => "array operator not pushed down",
             Rule::NotOverResidual => "NOT over a restriction that isn't pushed down",
             Rule::OtherIndex => "==> on a column of another index",
-            Rule::JsonIsNull => "IS NULL on a jsonb path (rows from before the path was discovered aren't in the index)",
             Rule::Unrecognized => "expression the index doesn't evaluate",
             Rule::AggregateUnsupported => "aggregate not computed in the index",
             Rule::GroupKeyUnsupported => "GROUP BY key not computed in the index",
@@ -63,7 +61,7 @@ impl Rule {
 
     fn from_u8(b: u8) -> Rule {
         use Rule::*;
-        [UncoveredColumn, VolatileExpression, SubLink, SecurityQual, NonDefaultOperator, CrossTypeOperand, NondeterministicCollation, KeywordOrderNeedsCCollation, NumericJsonCast, NumericConstantNotAtScale, MultiValuedColumn, NotOverResidual, OtherIndex, JsonIsNull, Unrecognized, AggregateUnsupported, GroupKeyUnsupported, JsonPathNotIndexed]
+        [UncoveredColumn, VolatileExpression, SubLink, SecurityQual, NonDefaultOperator, CrossTypeOperand, NondeterministicCollation, KeywordOrderNeedsCCollation, NumericJsonCast, NumericConstantNotAtScale, MultiValuedColumn, NotOverResidual, OtherIndex, Unrecognized, AggregateUnsupported, GroupKeyUnsupported, JsonPathNotIndexed]
             .get(b as usize - 1)
             .copied()
             .unwrap_or(Unrecognized)
@@ -643,17 +641,12 @@ impl Ctx<'_> {
                 Ok(c) => c,
                 Err(rule) => return self.residual(n, rule),
             };
+            // a jsonb path's sub-columns hold every row's `#>>` value (a row converted before the
+            // path existed never had it); a typed one's impurity is True and rechecked
             let not_null = (*t).nulltesttype == pg_sys::NullTestType::IS_NOT_NULL;
-            if self.is_json_column(c.col) && !not_null {
-                return self.residual(n, Rule::JsonIsNull);
-            }
             let f = PlanPred::Filter { kind: FilterKind::IsNull, col: c.col, arg: u16::MAX, json_typed: c.json_typed };
             if not_null { PlanPred::Not(Box::new(f)) } else { f }
         }
-    }
-
-    fn is_json_column(&self, col: u16) -> bool {
-        col as usize >= self.desc.base.columns.len()
     }
 
     /// A bare bool column (`WHERE flag`), as `flag = true`.

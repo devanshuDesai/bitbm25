@@ -97,14 +97,12 @@ impl Batches {
                 pg_sys::MemoryContextReset((*econtext).ecxt_per_tuple_memory);
                 let id = pack((*self.slot).tts_tid);
                 // every row, one the index wouldn't hold too: its NULL fields make its leaves UNKNOWN
-                if let Some(b) = builder.as_mut() {
-                    row.add_to(b, id).unwrap_or_else(raise);
-                }
+                row.add_to(&mut builder, id).unwrap_or_else(raise);
                 ids.push(id);
             }
             let mut found: HashMap<u64, (f32, Vec<Truth>)> = HashMap::new();
-            if let (Some(b), false) = (builder, ids.is_empty()) {
-                let seg = b.finish().unwrap_or_else(raise);
+            if !ids.is_empty() {
+                let seg = builder.finish().unwrap_or_else(raise);
                 let search = Search::in_schema(self.schema.clone(), vec![Part::new(seg, None)], self.pred.clone()).unwrap_or_else(raise).with_stats(self.stats.clone());
                 let mut c = search.cursor();
                 while let Some(h) = c.next() {

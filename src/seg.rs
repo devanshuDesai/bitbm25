@@ -1865,7 +1865,7 @@ impl Index {
         // past the first 64 bytes: within the limits, and the header long enough for what they say.
         let (n_secs, shift, flags) = (u32_at(12) as usize, u32_at(16), u32_at(20));
         let (n_fields, n_cols) = (u16_at(52) as usize, u16_at(54) as usize);
-        if n_fields + n_cols == 0 || n_fields > MAX_FIELDS || n_cols > MAX_COLUMNS || n_secs > MAX_SECTIONS {
+        if n_fields > MAX_FIELDS || n_cols > MAX_COLUMNS || n_secs > MAX_SECTIONS {
             return Err(invalid(format!("index header counts out of range: {n_fields} fields, {n_cols} columns, {n_secs} sections")));
         }
         let (table, crc_at) = header_layout(n_fields, n_cols, n_secs);
@@ -2887,8 +2887,8 @@ impl Builder {
         let order = parse_tuning(&o.tuning)?;
         let Some(schema) = o.schema else { return Ok(Builder::raw(o.params, o.analyzer)?.order(order).positions(o.positions)) };
         crate::column::check_kinds(&schema.columns)?;
-        if schema.fields.len() > MAX_FIELDS || schema.columns.len() > MAX_COLUMNS || schema.fields.len() + schema.columns.len() == 0 {
-            return Err(bad_input(format!("a segment holds up to {MAX_FIELDS} text fields and {MAX_COLUMNS} columns, at least one in all; not {} and {}", schema.fields.len(), schema.columns.len())));
+        if schema.fields.len() > MAX_FIELDS || schema.columns.len() > MAX_COLUMNS {
+            return Err(bad_input(format!("a segment holds up to {MAX_FIELDS} text fields and {MAX_COLUMNS} columns; not {} and {}", schema.fields.len(), schema.columns.len())));
         }
         if schema.order_field.is_some_and(|f| f as usize >= schema.fields.len()) {
             return Err(bad_input(format!("order field {:?} is not one of the {} fields", schema.order_field, schema.fields.len())));
@@ -3525,6 +3525,7 @@ mod v7 {
         h[16..20].copy_from_slice(&SHIFT.to_le_bytes());
         h[52..54].copy_from_slice(&fields.to_le_bytes());
         h[54..56].copy_from_slice(&cols.to_le_bytes());
+        h[56..58].copy_from_slice(&u16::MAX.to_le_bytes()); // no order field
         let crc_at = FIELDS_AT as u64 + 64 * fields as u64 + 8 * cols as u64 + 32 * secs as u64;
         if crc_at + 4 <= h.len() as u64 {
             let crc = crc32fast::hash(&h[..crc_at as usize]);
@@ -3764,7 +3765,7 @@ mod v7 {
     #[test]
     fn bad_headers_are_errors() {
         for (fields, cols, secs, len, what) in [
-            (0, 0, 0, 72, "zero fields"),
+            (0, 0, 0, 72, "zero fields and no sections"),
             (1, 0, 0, 72, "truncated in the field table"),
             (1, 0, 3, 128 + 8, "truncated in the section table"),
             (u16::MAX, u16::MAX, u32::MAX, 4096, "huge counts"),

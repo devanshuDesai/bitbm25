@@ -99,7 +99,7 @@ mod tests {
         assert_eq!(t("body ==> 'a' AND (meta->>'a')::bigint > 1"), "And(Leaf 0, Filter Cmp(Gt) col 8 json)");
         assert!(t("body ==> 'a' AND (meta->>'a')::numeric > 1").contains("Residual(NumericJsonCast"));
         assert_eq!(t("meta->>'nope' ==> 'x'"), "And(Absent 0)");
-        assert!(t("body ==> 'a' AND meta->>'color' IS NULL").contains("Residual(JsonIsNull"));
+        assert_eq!(t("body ==> 'a' AND meta->>'color' IS NULL"), "And(Leaf 0, Filter IsNull col 10)");
     }
 
     #[pg_test]

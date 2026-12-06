@@ -507,4 +507,97 @@ mod tests {
         // an indexed path still searches
         assert_eq!(ids("SELECT id FROM j WHERE meta->>'a0000' ==> 'v'"), vec![2]);
     }
+
+    // ---- Task 15: a jsonb-only index keeps its rows from before any path; JSON-path IS NULL ----
+
+    fn flush(index: &str) {
+        let rel = crate::testing::open_named(index);
+        let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
+        crate::pending::flush_all(&rel, &guard);
+    }
+
+    /// `w` over `t`'s rows where `base` holds, through the index (the count scan when `counted`,
+    /// else never; the bitbm25 row scan with nothing left unpushed), equals Postgres's evaluation
+    /// over a fenced row scan.
+    fn json_fenced(t: &str, base: &str, w: &str, counted: bool) {
+        let direct = format!("SELECT count(*) FROM {t} WHERE {base} AND {w}");
+        let plan = plan_of(&direct);
+        assert_eq!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), counted, "{direct}: {plan}");
+        let fenced = format!("FROM (SELECT * FROM {t} WHERE {base} OFFSET 0) s WHERE {w}");
+        assert_eq!(count(&direct), count(&format!("SELECT count(*) {fenced}")), "{direct}");
+        let rows = format!("SELECT id FROM {t} WHERE {base} AND {w}");
+        let plan = plan_of(&rows);
+        assert!(plan.contains("Custom Scan (bitbm25)") && !plan.contains("Not Pushed Down"), "{rows}: {plan}");
+        assert_eq!(ids(&rows), ids(&format!("SELECT id {fenced}")), "{rows}");
+    }
+
+    /// Rows inserted before a jsonb-only index has any path are held (ids only), so `IS NULL` on a
+    /// path found later counts them, through the flush (pending list) and the build.
+    #[pg_test]
+    fn jsonb_only_rows_before_discovery_kept() {
+        Spi::run("SET LOCAL enable_seqscan = off; CREATE TABLE j (id int, meta jsonb); CREATE INDEX j_idx ON j USING bitbm25 (meta) WITH (positions = true)").unwrap();
+        let before = r#"INSERT INTO j VALUES (1, NULL), (2, '{}'), (3, '[1]'), (4, '"s"')"#;
+        let after = r#"INSERT INTO j VALUES (5, '{"k": "a"}'), (6, '{"k": null}')"#;
+        let check = |rows: i64| {
+            assert_eq!(count("SELECT bitbm25.test_indexed_rows('j_idx'::regclass)"), rows);
+            assert_eq!(count("SELECT count(*) FROM j WHERE meta->>'k' IS NULL"), 5);
+            for w in ["meta->>'k' IS NULL", "meta->>'k' IS NOT NULL", "meta->>'k' = 'a'"] {
+                json_fenced("j", "true", w, true);
+            }
+        };
+        Spi::run(before).unwrap();
+        assert_eq!(ids("SELECT id FROM j WHERE meta->>'k' ==> 'a'"), Vec::<i32>::new(), "no path yet: the pending rows read");
+        flush("j_idx");
+        assert_eq!(count("SELECT bitbm25.test_segments('j_idx'::regclass)"), 1, "a segment of ids only");
+        Spi::run(after).unwrap();
+        check(6);
+        // the build: rows without paths, then an insert with one
+        Spi::run(&format!("TRUNCATE j; {before}; REINDEX INDEX j_idx; {after}")).unwrap();
+        assert_eq!(count("SELECT bitbm25.test_segments('j_idx'::regclass)"), 1);
+        check(6);
+        // VACUUM's flush and merge: the ids-only segment and one with the path become one (once
+        // the newer rows are as many as its)
+        Spi::run(r#"INSERT INTO j VALUES (7, '{"k": "b"}'), (8, '{"k": "c"}')"#).unwrap();
+        let index = crate::testing::open_named("j_idx");
+        let mut info = pg_sys::IndexVacuumInfo { index: index.as_ptr(), ..Default::default() };
+        // SAFETY: the arguments VACUUM passes: the open index and no earlier result.
+        unsafe { crate::vacuum::cleanup(&mut info, std::ptr::null_mut()) };
+        assert_eq!(count("SELECT bitbm25.test_segments('j_idx'::regclass)"), 1, "merged");
+        check(8);
+    }
+
+    /// `IS NULL` on a jsonb path is pushed: a keyword sub-column's exactly (the count scan too), a
+    /// typed one's as a json filter (impure rows: True and rechecked, never the count scan).
+    #[pg_test]
+    fn json_is_null_pushed() {
+        Spi::run(
+            r#"CREATE TABLE jn (id int, body text, meta jsonb);
+               INSERT INTO jn VALUES (1, 'x', NULL), (2, 'x', '{}');
+               CREATE INDEX jn_idx ON jn USING bitbm25 (body, meta);
+               INSERT INTO jn VALUES (3, 'x', '{"k": "a", "n": 1}'), (4, 'x', '{"k": null, "n": null}'), (5, 'x', '[1]'), (6, 'y', '{"n": 3}')"#,
+        )
+        .unwrap();
+        flush("jn_idx");
+        Spi::run(r#"INSERT INTO jn VALUES (7, 'x', '{"k": {"z": 1}, "n": 1e3}'), (8, 'x', '"s"'), (9, 'x', '{"k": ""}')"#).unwrap();
+        let q = |w: &str| format!("SELECT id FROM jn WHERE body ==> 'x' AND {w}");
+        // paths in discovery order: k (keyword 0), n (keyword 1, int 2, float 3), k.z (4, 5, 6)
+        assert_eq!(tree(&q("meta->>'k' IS NULL")), "And(Leaf 0, Filter IsNull col 0)");
+        assert_eq!(tree(&q("(meta->>'n')::bigint IS NULL")), "And(Leaf 0, Filter IsNull col 2 json)");
+        assert_eq!(tree(&q("(meta->>'n')::bigint IS NOT NULL")), "And(Leaf 0, Not(Filter IsNull col 2 json))");
+        for w in ["meta->>'k' IS NULL", "meta->>'k' IS NOT NULL", "NOT (meta->>'k' IS NULL)", "meta #>> '{k,z}' IS NULL", "meta->'k'->>'z' IS NOT NULL"] {
+            json_fenced("jn", "body ==> 'x'", w, true);
+        }
+        for w in ["(meta->>'n')::bigint IS NULL", "(meta->>'n')::bigint IS NOT NULL", "(meta->>'n')::float8 IS NULL"] {
+            json_fenced("jn", "body ==> 'x'", w, false);
+        }
+        // a value the typed sub-column can't hold: Postgres's cast raises for it, through the index
+        // (the impure filter is True, the heap qual rechecks) as over the fenced scan
+        Spi::run(r#"INSERT INTO jn VALUES (10, 'x', '{"n": "abc"}')"#).unwrap();
+        for w in ["(meta->>'n')::bigint IS NULL", "(meta->>'n')::bigint IS NOT NULL"] {
+            let direct = fields(&q(w));
+            assert_eq!(direct[0], "22P02", "{w}: {direct:?}");
+            assert_eq!(direct[..2], fields(&format!("SELECT id FROM (SELECT * FROM jn WHERE body ==> 'x' OFFSET 0) s WHERE {w}"))[..2], "{w}");
+            assert!(!plan_of(&format!("SELECT count(*) FROM jn WHERE body ==> 'x' AND {w}")).contains("bitbm25 count"), "{w}");
+        }
+    }
 }

@@ -79,8 +79,9 @@ pub(crate) struct Descriptor {
 }
 
 /// 2: the jsonb sub-fields' settings (`json`) replaced `json_analyzer`. 3: keyword arrays keep
-/// their NULL elements; numrange columns (kind tag 11).
-pub(crate) const VERSION: u32 = 3;
+/// their NULL elements; numrange columns (kind tag 11). 4: a jsonb-only index holds its rows from
+/// before its first path (segments with no field and no column).
+pub(crate) const VERSION: u32 = 4;
 
 // ---- catalog resolution ----
 
@@ -514,14 +515,11 @@ impl Descriptor {
         s
     }
 
-    /// A builder for a segment of this descriptor, or None while it has no field and no column
-    /// (a jsonb-only index before any path is discovered: there is nothing to index).
-    pub(crate) fn builder(&self) -> Option<bitbm25::Builder> {
-        if self.field_count() + self.column_count() == 0 {
-            return None;
-        }
+    /// A builder for a segment of this descriptor (a jsonb-only index's before any path is
+    /// discovered has no field and no column: its rows are ids only, NULL on every path found later).
+    pub(crate) fn builder(&self) -> bitbm25::Builder {
         let b = bitbm25::Builder::new(self.build_options()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
-        Some(b.interrupt(crate::diag::engine_interrupt))
+        b.interrupt(crate::diag::engine_interrupt)
     }
 
     /// The options every segment of the index is built with.
