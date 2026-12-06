@@ -912,6 +912,35 @@ mod tests {
         assert_eq!(runs("SELECT bitbm25.highlight(body, query => 'apple') FROM pt"), "<b>apple</b> pie");
     }
 
+    /// The `_bound` twins are callable by anyone with any index: a caller who couldn't read the
+    /// rows (no SELECT, or row-level security) gets the standalone scoring, never the index's df
+    /// (security review 3, the dispatcher's ruling); through a view the marks stay right.
+    #[pg_test]
+    fn bound_twins_without_select_score_standalone() {
+        Spi::run(
+            "CREATE TABLE sd (id int, body text); INSERT INTO sd SELECT g, 'common filler' FROM generate_series(1, 99) g;
+             INSERT INTO sd VALUES (100, 'common xxxxxxxxxx yyyyyyyyyy rare'); CREATE INDEX sd_idx ON sd USING bitbm25 (body);
+             CREATE VIEW sdv AS SELECT * FROM sd;
+             CREATE ROLE fn_twin; GRANT USAGE ON SCHEMA public TO fn_twin; GRANT SELECT ON sdv TO fn_twin",
+        )
+        .unwrap();
+        let doc = "'common xxxxxxxxxx yyyyyyyyyy rare'";
+        let twin = format!("SELECT bitbm25.snippet_bound({doc}, '<b>', '</b>', 10, ARRAY['rare OR common'], 'sd_idx'::regclass, 1::int2, NULL)");
+        let standalone = format!("SELECT bitbm25.snippet({doc}, max_num_chars => 10, query => 'rare OR common')");
+        let nulls = ["NULL"; 23].join(", ");
+        let hl_twin = format!("SELECT bitbm25.highlight_bound({doc}, '<b>', '</b>', ARRAY['rare OR common'], 'sd_idx'::regclass, 1::int2, NULL, {nulls})");
+        let hl_standalone = format!("SELECT bitbm25.highlight({doc}, query => 'rare OR common')");
+        let via_view = "SELECT bitbm25.snippet(body, max_num_chars => 10, query => 'rare OR common') FROM sdv ORDER BY id DESC LIMIT 1";
+        assert_eq!(runs(&twin), "<b>rare</b>", "the owner scores with df");
+        assert_eq!(runs(via_view), "<b>rare</b>");
+        Spi::run("SET ROLE fn_twin").unwrap();
+        assert_eq!(runs(&twin), runs(&standalone), "no SELECT on sd: the twin scores as the standalone function");
+        assert_eq!(runs(&standalone), "<b>common</b>");
+        assert_eq!(runs(&hl_twin), runs(&hl_standalone));
+        assert_eq!(runs(via_view), "<b>common</b>", "through the view: right marks, standalone scoring");
+        Spi::run("RESET ROLE").unwrap();
+    }
+
     /// A plain statement's plan is what it was before this piece (the binding key masked).
     #[pg_test]
     fn plain_plan_unchanged() {

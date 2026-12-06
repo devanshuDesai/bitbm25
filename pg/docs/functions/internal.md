@@ -9,6 +9,8 @@ These functions of schema `bitbm25` are written by the planner or used by tests;
 - `bitbm25.highlight_bound`, `bitbm25.highlight_ansi_bound`, `bitbm25.highlight_info_bound`, `bitbm25.snippet_bound`, `bitbm25.snippets_bound`, `bitbm25.snippet_positions_bound`: a highlight or snippet call bound by the planner support function to the statement's `==>` texts (`queries text[]`), the index (`index oid`), its column (`attno int2`) and a jsonb path (`path text[]`).
 - `bitbm25.test_*`: present only in test builds (`pg_test`, `injection_points`).
 
+The `_bound` twins can be called by anyone, with any index: they read only the index's definition and field settings (public, as `pg_get_indexdef` shows them). Anything derived from the rows (each term's document frequency, the list of discovered jsonb paths) is used only for a caller who may `SELECT` the field's column (or the table) and whom row-level security doesn't restrict. Anyone else, whether calling a twin directly or reading through a view the planner looked through, gets the standalone function's scoring (each term counting as `df = 1`). That changes only which snippet fragment ranks first, never what is marked. A jsonb path written in the query still resolves, through the index-level settings every jsonb sub-field shares.
+
 ## Arguments
 
 The planner fills them in; see the public function each one stands for.

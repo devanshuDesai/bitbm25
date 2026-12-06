@@ -545,20 +545,24 @@ fn spec_of(f: &crate::descriptor::FieldDesc) -> bitbm25::FieldSpec {
 }
 
 /// The field a bound call names (index column `attno`, a jsonb column's `path`), resolved from
-/// the index's descriptor at execution (a path discovered after planning resolves). No `SELECT` is
-/// checked here: the call reads only the analysis, and the executor has checked the statement's
-/// tables (through a view, as the view's owner).
-pub(crate) fn bound_field(index: pg_sys::Oid, attno: i16, path: Option<Vec<String>>) -> BoundField {
+/// the index's descriptor at execution (a path discovered after planning resolves). The `_bound`
+/// twins are callable by anyone with any index, so nothing derived from rows is read here: the
+/// index's definition and field settings are public (`pg_get_indexdef`). Only a `trusted` caller
+/// (who may read the field and whom row-level security doesn't restrict) has a jsonb path looked
+/// up among the discovered ones (whose list comes from every row); for anyone else a path takes
+/// the jsonb sub-fields' shared settings, the same analysis, and no field to read statistics of.
+pub(crate) fn bound_field(index: pg_sys::Oid, attno: i16, path: Option<Vec<String>>, trusted: bool) -> BoundField {
     let rel = crate::am::open_bitbm25_index(index);
     let d = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
     let schema = crate::descriptor::engine_schema_of(&d);
     let found = match &path {
-        Some(p) => d.paths.iter().position(|pd| pd.column == attno && pd.path == *p).map(|i| d.path_field(i)),
+        Some(p) if trusted => d.paths.iter().position(|pd| pd.column == attno && pd.path == *p).map(|i| d.path_field(i)),
+        Some(_) => None,
         None => d.base.fields.iter().position(|f| f.column == attno).map(|i| i as u16),
     };
     match found {
         Some(f) => BoundField { index, heap: heap_of(&rel), attno, path, field: f, spec: schema.fields[f as usize].clone() },
-        // a path no row has had: the jsonb sub-fields' shared settings (it can mark nothing new)
+        // a path not looked up, or no row has had: the jsonb sub-fields' shared settings
         None if path.is_some() && d.base.json.is_some() => {
             BoundField { index, heap: heap_of(&rel), attno, path, field: u16::MAX, spec: spec_of(d.base.json.as_ref().unwrap()) }
         }
@@ -592,9 +596,13 @@ fn bound(fcinfo: pg_sys::FunctionCallInfo, to: Bound, args: AnalysisArgs) -> &'s
     let (index, attno) = (index.unwrap_or(pg_sys::InvalidOid), attno.unwrap_or(0));
     let key = Key::Bound { queries: queries.clone(), index, attno, path: path.clone(), args: args.clone() };
     site(fcinfo, key, || {
-        let b = bound_field(index, attno, path.clone());
+        // decided once per call site: df and discovered paths count every row, so only for a
+        // caller who may read the field and whom row-level security doesn't restrict (anyone
+        // else, a direct caller of a twin or a reader through a view, scores as standalone)
+        let rel = crate::am::open_bitbm25_index(index);
+        let trusted = !rls_applies(&rel) && may_select(&rel, &[attno]);
+        let b = bound_field(index, attno, path.clone(), trusted);
         if args.any() {
-            let rel = crate::am::open_bitbm25_index(index);
             let (a, gaps) = crate::options::analysis_from_args(Some((&rel, if path.is_some() { 0 } else { attno })), &args.pairs());
             if a.to_string() != b.spec.analyzer.to_string() || gaps != b.spec.gaps {
                 Diag::new("highlight-options-conflict", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("the analysis options given differ from those of the field of index \"{}\" this call highlights", rel.name()))
@@ -606,11 +614,7 @@ fn bound(fcinfo: pg_sys::FunctionCallInfo, to: Bound, args: AnalysisArgs) -> &'s
         }
         let qs: Vec<bitbm25::Query> = queries.iter().flatten().map(|q| parse_or_raise(&b.spec, q, Some((b.heap, index)))).collect();
         let hl = bitbm25::Highlighter::new(&qs).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
-        // df counts every row: only for a caller who may read the field and whom row-level
-        // security doesn't restrict (else snippets score as standalone ones)
-        let rel = crate::am::open_bitbm25_index(index);
-        let uses_df = !rls_applies(&rel) && may_select(&rel, &[attno]);
-        Prepared { field: b.spec.clone(), hl, bound: Some(b), uses_df }
+        Prepared { field: b.spec.clone(), hl, bound: Some(b), uses_df: trusted }
     })
 }
 
