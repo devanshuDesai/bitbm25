@@ -10,7 +10,7 @@ jsonb path {a,b} is past the index's discovery limits (depth 20, 1,000 paths)
 
 ## Causes
 
-A `==>` searches a jsonb path the index never holds: deeper than 20 keys, or not discovered before the index held its 1,000 paths. Past either limit a path is never added, so there is nothing to search. A filter on such a path is not an error: Postgres evaluates it, and EXPLAIN shows it not pushed down (rule `JsonPathNotIndexed`).
+A `==>` searches a jsonb path the index never holds: deeper than 20 keys, or not discovered before the index held its 1,000 paths. Past either limit a path is never added, so there is nothing to search. The error comes at planning, or at execution for a plan made before the index filled up (a prepared statement's generic plan). A filter on such a path is not an error: Postgres evaluates it, and EXPLAIN shows it not pushed down (rule `JsonPathNotIndexed`).
 
 ## Diagnose
 

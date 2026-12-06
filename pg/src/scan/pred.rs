@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use bitbm25::{CmpOp, ColumnKind, Filter, Pred, RangeOp, Value, Weighting};
+use bitbm25::{ArrayOp, CmpOp, ColumnKind, Filter, Pred, RangeOp, RangeTest, Value, Weighting};
 use pgrx::prelude::*;
 use pgrx::PgList;
 
@@ -32,6 +32,9 @@ pub(crate) enum Rule {
     OtherIndex,
     JsonIsNull,
     Unrecognized,
+    AggregateUnsupported,
+    GroupKeyUnsupported,
+    JsonPathNotIndexed,
 }
 
 impl Rule {
@@ -46,25 +49,30 @@ impl Rule {
             Rule::NondeterministicCollation => "nondeterministic collation",
             Rule::KeywordOrderNeedsCCollation => "keyword order needs the C or POSIX collation",
             Rule::NumericJsonCast => "::numeric casts on jsonb are never pushed down",
-            Rule::NumericConstantNotAtScale => "numeric constant not exact at the column's scale",
-            Rule::MultiValuedColumn => "array column comparisons are not pushed down yet",
+            Rule::NumericConstantNotAtScale => "numeric constant not representable in the index (not at the column's scale, or over 38 digits)",
+            Rule::MultiValuedColumn => "array operator not pushed down",
             Rule::NotOverResidual => "NOT over a restriction that isn't pushed down",
             Rule::OtherIndex => "==> on a column of another index",
             Rule::JsonIsNull => "IS NULL on a jsonb path (rows from before the path was discovered aren't in the index)",
             Rule::Unrecognized => "expression the index doesn't evaluate",
+            Rule::AggregateUnsupported => "aggregate not computed in the index",
+            Rule::GroupKeyUnsupported => "GROUP BY key not computed in the index",
+            Rule::JsonPathNotIndexed => "jsonb path past the discovery limits (depth 20, 1,000 paths)",
         }
     }
 
     fn from_u8(b: u8) -> Rule {
         use Rule::*;
-        [UncoveredColumn, VolatileExpression, SubLink, SecurityQual, NonDefaultOperator, CrossTypeOperand, NondeterministicCollation, KeywordOrderNeedsCCollation, NumericJsonCast, NumericConstantNotAtScale, MultiValuedColumn, NotOverResidual, OtherIndex, JsonIsNull, Unrecognized]
+        [UncoveredColumn, VolatileExpression, SubLink, SecurityQual, NonDefaultOperator, CrossTypeOperand, NondeterministicCollation, KeywordOrderNeedsCCollation, NumericJsonCast, NumericConstantNotAtScale, MultiValuedColumn, NotOverResidual, OtherIndex, JsonIsNull, Unrecognized, AggregateUnsupported, GroupKeyUnsupported, JsonPathNotIndexed]
             .get(b as usize - 1)
             .copied()
             .unwrap_or(Unrecognized)
     }
 }
 
-/// What a filter tests.
+/// What a filter tests. On an array column `Cmp` is `ANY` (the engine's own reading), `All` is
+/// `ALL`, and `Range(Overlaps)` is `&&`; `Bound` is `lower(col)`/`upper(col)` compared, `Test` a
+/// range's `isempty`/`lower_inf`/`upper_inf`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FilterKind {
     Cmp(CmpOp),
@@ -72,6 +80,10 @@ pub(crate) enum FilterKind {
     Prefix,
     IsNull,
     Range(RangeOp),
+    All(CmpOp),
+    Array(ArrayOp),
+    Bound { upper: bool, op: CmpOp },
+    Test(RangeTest),
 }
 
 /// The logical tree: NNF, with `Not` only directly above an atom.
@@ -133,6 +145,21 @@ struct Ctx<'a> {
     desc: &'a Descriptor,
     ops: MatchOps,
     out: Built,
+}
+
+/// A covered column an expression is: its engine column, its kind (an array's element kind; a
+/// bound's element kind), the Postgres type it compares as (text for keywords, the array type of
+/// an array, the element type of a bound), its collation, and its shape.
+#[derive(Clone)]
+struct Col {
+    col: u16,
+    kind: ColumnKind,
+    json_typed: bool,
+    ty: pg_sys::Oid,
+    collation: pg_sys::Oid,
+    multi: bool,
+    /// `lower(col)` (Some(false)) or `upper(col)` (Some(true)) of a range column.
+    bound: Option<bool>,
 }
 
 unsafe fn tag(n: *const pg_sys::Node) -> pg_sys::NodeTag {
@@ -247,11 +274,18 @@ impl Ctx<'_> {
                 pg_sys::NodeTag::T_ScalarArrayOpExpr => self.in_filter(n),
                 pg_sys::NodeTag::T_NullTest => self.null_test(n),
                 pg_sys::NodeTag::T_Var => self.column_filter(n, FilterKind::Cmp(CmpOp::Eq), None, Some(true)),
-                _ => {
-                    self.register_nested_leaves(n);
-                    self.residual(n, if pg_sys::contain_subplans(n) { Rule::SubLink } else { Rule::Unrecognized })
-                }
+                pg_sys::NodeTag::T_FuncExpr => self.range_test(n),
+                _ => self.unrecognized(n),
             }
+        }
+    }
+
+    /// An atom the index doesn't evaluate.
+    unsafe fn unrecognized(&mut self, n: *mut pg_sys::Node) -> PlanPred {
+        // SAFETY: as above.
+        unsafe {
+            self.register_nested_leaves(n);
+            self.residual(n, if pg_sys::contain_subplans(n) { Rule::SubLink } else { Rule::Unrecognized })
         }
     }
 
@@ -285,6 +319,7 @@ impl Ctx<'_> {
                 return self.residual(n, Rule::OtherIndex);
             };
             let absent = match &target {
+                LeafTarget::Path(col, path) if past_limits(self.desc, *col, path) => path_not_indexed(path),
                 LeafTarget::Path(col, path) => !self.desc.paths.iter().any(|p| p.column == *col && &p.path == path),
                 LeafTarget::Field(_) => false,
             };
@@ -315,6 +350,11 @@ impl Ctx<'_> {
                             None => cx.json_path(left).map(|(c, p)| LeafTarget::Path(c, p)),
                         };
                         if let Some(target) = target {
+                            if let LeafTarget::Path(col, path) = &target {
+                                if past_limits(cx.desc, *col, path) {
+                                    path_not_indexed(path);
+                                }
+                            }
                             let (query, key) = (cx.expr(right), cx.expr(left));
                             cx.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: false });
                             cx.out.leaf_exprs.push(node);
@@ -328,9 +368,10 @@ impl Ctx<'_> {
         unsafe { walk(n, (self as *mut Ctx).cast()) };
     }
 
-    /// The covered column (engine column number and its kind, and whether it's a jsonb typed
-    /// sub-column) that `n` is, if any; `cast` is the type a jsonb path is cast to.
-    unsafe fn covered(&self, n: *mut pg_sys::Node) -> Result<(u16, ColumnKind, bool, pg_sys::Oid, pg_sys::Oid), Rule> {
+    /// The covered column `n` is, if any: an index column under `bitbm25_column_ops` or
+    /// `bitbm25_keyword_ops` (arrays too: `multi`), a jsonb path's sub-column (keyword, or typed
+    /// through a cast), or `lower(col)`/`upper(col)` of a covered range column (`bound`).
+    unsafe fn covered(&self, n: *mut pg_sys::Node) -> Result<Col, Rule> {
         // SAFETY: as above.
         unsafe {
             let n = strip(n);
@@ -339,14 +380,26 @@ impl Ctx<'_> {
                 return match self.desc.base.columns.iter().position(|d| d.column == col) {
                     Some(j) => {
                         let d = &self.desc.base.columns[j];
-                        if d.multi {
-                            return Err(Rule::MultiValuedColumn);
-                        }
-                        // a keyword column compares with text's operators (varchar has none)
-                        let ty = if d.kind == ColumnKind::Keyword { pg_sys::TEXTOID } else { d.pg_type };
-                        Ok((j as u16, d.kind.clone(), false, ty, d.collation))
+                        // a keyword column compares with text's operators (varchar has none); a
+                        // keyword array is text[]
+                        let ty = if d.kind == ColumnKind::Keyword && !d.multi { pg_sys::TEXTOID } else { d.pg_type };
+                        Ok(Col { col: j as u16, kind: d.kind.clone(), json_typed: false, ty, collation: d.collation, multi: d.multi, bound: None })
                     }
                     None => Err(Rule::UncoveredColumn),
+                };
+            }
+            if tag(n) == pg_sys::NodeTag::T_FuncExpr {
+                let f = n.cast::<pg_sys::FuncExpr>();
+                let upper = match (*f).funcid.to_u32() {
+                    pg_sys::F_LOWER_ANYRANGE => false,
+                    pg_sys::F_UPPER_ANYRANGE => true,
+                    _ => return Err(Rule::UncoveredColumn),
+                };
+                let args = PgList::<pg_sys::Node>::from_pg((*f).args);
+                let c = self.covered(args.get_ptr(0).ok_or(Rule::Unrecognized)?)?;
+                return match c.kind {
+                    ColumnKind::Range(inner) if !c.multi && c.bound.is_none() => Ok(Col { kind: *inner, ty: (*f).funcresulttype, bound: Some(upper), ..c }),
+                    _ => Err(Rule::Unrecognized),
                 };
             }
             // jsonb: `col ->> 'k'` (keyword), or `(col ->> 'k')::int8|float8|bool` (typed)
@@ -356,7 +409,9 @@ impl Ctx<'_> {
                 (n, None)
             };
             let Some((col, path)) = self.json_path(inner) else { return Err(Rule::UncoveredColumn) };
-            let Some(at) = self.desc.paths.iter().position(|p| p.column == col && p.path == path) else { return Err(Rule::UncoveredColumn) };
+            let Some(at) = self.desc.paths.iter().position(|p| p.column == col && p.path == path) else {
+                return Err(if past_limits(self.desc, col, &path) { Rule::JsonPathNotIndexed } else { Rule::UncoveredColumn });
+            };
             let (kind, ty) = match cast {
                 None => (ColumnKind::Keyword, pg_sys::TEXTOID),
                 Some(pg_sys::INT8OID) => (ColumnKind::Int, pg_sys::INT8OID),
@@ -366,13 +421,49 @@ impl Ctx<'_> {
                 Some(_) => return Err(Rule::Unrecognized),
             };
             match self.desc.path_column(at, &kind) {
-                Some(c) => Ok((c, kind, cast.is_some(), ty, pg_sys::exprCollation(inner))),
+                Some(c) => Ok(Col { col: c, kind, json_typed: cast.is_some(), ty, collation: pg_sys::exprCollation(inner), multi: false, bound: None }),
                 None => Err(Rule::UncoveredColumn),
             }
         }
     }
 
-    /// A comparison `col op value` (either side), `col LIKE 'p%'`, or a range operator.
+    /// The filter `kind` on `c` with value `val`, or a residual when `val` is a constant the index
+    /// can't represent (a numeric not at the column's scale, a numrange bound over 38 digits).
+    unsafe fn push_filter(&mut self, n: *mut pg_sys::Node, kind: FilterKind, c: &Col, val: *mut pg_sys::Node) -> PlanPred {
+        let f = PlanPred::Filter { kind, col: c.col, arg: 0, json_typed: c.json_typed };
+        // SAFETY: a planner expression.
+        if unsafe { const_converts(&f, val, self.desc) } == Some(false) {
+            return self.residual(n, Rule::NumericConstantNotAtScale);
+        }
+        PlanPred::Filter { kind, col: c.col, arg: self.expr(val), json_typed: c.json_typed }
+    }
+
+    /// The comparison `op` (column side on its left, `val` on its right) on `c`, if it is the
+    /// column type's default btree operator on a value of its type (integers of any width), and
+    /// for keywords under a deterministic collation (`C`/`POSIX` for an order).
+    unsafe fn compare(&self, n: *mut pg_sys::Node, c: &Col, op: pg_sys::Oid, val: *mut pg_sys::Node) -> Result<CmpOp, Rule> {
+        // SAFETY: as above.
+        unsafe {
+            let cmp = btree_cmp(op, c.ty).ok_or(Rule::NonDefaultOperator)?;
+            let vt = pg_sys::exprType(strip(val));
+            if vt != c.ty && !(c.kind == ColumnKind::Int && is_int(vt)) {
+                return Err(Rule::CrossTypeOperand);
+            }
+            if c.kind == ColumnKind::Keyword {
+                let coll = pg_sys::exprInputCollation(n);
+                if !deterministic(coll) {
+                    return Err(Rule::NondeterministicCollation);
+                }
+                if !matches!(cmp, CmpOp::Eq | CmpOp::Ne) && !is_c_collation(coll) {
+                    return Err(Rule::KeywordOrderNeedsCCollation);
+                }
+            }
+            Ok(cmp)
+        }
+    }
+
+    /// A comparison `col op value` (either side; `lower(col)`/`upper(col)` too), `col LIKE 'p%'`,
+    /// a range operator, or an array operator.
     unsafe fn op_filter(&mut self, n: *mut pg_sys::Node) -> PlanPred {
         // SAFETY: as above.
         unsafe {
@@ -380,7 +471,7 @@ impl Ctx<'_> {
             let opno = (*n.cast::<pg_sys::OpExpr>()).opno;
             // the covered side, the value side, and the operator as if the column were on the left
             let (col_side, val_side, op) = if self.covered(l).is_ok() || self.covered(r).is_err() { (l, r, opno) } else { (r, l, pg_sys::get_commutator(opno)) };
-            let (col, kind, json_typed, ty, collation) = match self.covered(col_side) {
+            let c = match self.covered(col_side) {
                 Ok(c) => c,
                 Err(rule) => {
                     self.register_nested_leaves(n);
@@ -391,92 +482,153 @@ impl Ctx<'_> {
                 return self.residual(n, rule);
             }
             let func = pg_sys::get_opcode(op).to_u32();
+            if c.multi {
+                return self.array_op(n, &c, func, val_side);
+            }
             let range = match func {
                 pg_sys::F_RANGE_OVERLAPS => Some(RangeOp::Overlaps),
                 pg_sys::F_RANGE_CONTAINS | pg_sys::F_RANGE_CONTAINS_ELEM => Some(RangeOp::Contains),
                 pg_sys::F_RANGE_CONTAINED_BY => Some(RangeOp::ContainedBy),
+                pg_sys::F_RANGE_BEFORE => Some(RangeOp::Left),
+                pg_sys::F_RANGE_AFTER => Some(RangeOp::Right),
+                pg_sys::F_RANGE_OVERLEFT => Some(RangeOp::NotRight),
+                pg_sys::F_RANGE_OVERRIGHT => Some(RangeOp::NotLeft),
+                pg_sys::F_RANGE_ADJACENT => Some(RangeOp::Adjacent),
                 _ => None,
             };
             if let Some(rop) = range {
-                if !matches!(kind, ColumnKind::Range(_)) {
+                if !matches!(c.kind, ColumnKind::Range(_)) || c.bound.is_some() {
                     return self.residual(n, Rule::NonDefaultOperator);
                 }
                 // the value: a range of the column's type, or (for @>) an element of its subtype
                 let vt = pg_sys::exprType(val_side);
-                if vt != ty && !(rop == RangeOp::Contains && func == pg_sys::F_RANGE_CONTAINS_ELEM) {
+                if vt != c.ty && !(rop == RangeOp::Contains && func == pg_sys::F_RANGE_CONTAINS_ELEM) {
                     return self.residual(n, Rule::CrossTypeOperand);
                 }
-                let arg = self.expr(val_side);
-                return PlanPred::Filter { kind: FilterKind::Range(rop), col, arg, json_typed };
+                return self.push_filter(n, FilterKind::Range(rop), &c, val_side);
             }
             if func == pg_sys::F_TEXTLIKE {
                 // a byte prefix is LIKE's answer only under a deterministic collation (PG18's LIKE
                 // under a nondeterministic one compares by it), the expression's own
-                let input = pg_sys::exprInputCollation(n);
-                let deterministic = input == pg_sys::InvalidOid || pg_sys::get_collation_isdeterministic(input);
-                if kind != ColumnKind::Keyword || !is_c_collation(collation) || !deterministic {
+                if c.kind != ColumnKind::Keyword || !is_c_collation(c.collation) || !deterministic(pg_sys::exprInputCollation(n)) {
                     return self.residual(n, Rule::KeywordOrderNeedsCCollation);
                 }
                 let Some(pattern) = const_text(val_side) else { return self.residual(n, Rule::Unrecognized) };
                 let Some(prefix) = pattern.strip_suffix('%').filter(|p| !p.contains(['%', '_', '\\'])) else { return self.residual(n, Rule::Unrecognized) };
                 let arg = self.expr(make_text_const(prefix));
-                return PlanPred::Filter { kind: FilterKind::Prefix, col, arg, json_typed };
+                return PlanPred::Filter { kind: FilterKind::Prefix, col: c.col, arg, json_typed: c.json_typed };
             }
-            let Some(cmp) = btree_cmp(op, ty) else { return self.residual(n, Rule::NonDefaultOperator) };
-            let vt = pg_sys::exprType(strip(val_side));
-            if vt != ty && !(kind == ColumnKind::Int && is_int(vt)) {
-                return self.residual(n, Rule::CrossTypeOperand);
-            }
-            if kind == ColumnKind::Keyword {
-                let c = pg_sys::exprInputCollation(n);
-                if c != pg_sys::InvalidOid && !pg_sys::get_collation_isdeterministic(c) {
-                    return self.residual(n, Rule::NondeterministicCollation);
-                }
-                if !matches!(cmp, CmpOp::Eq | CmpOp::Ne) && !is_c_collation(c) {
-                    return self.residual(n, Rule::KeywordOrderNeedsCCollation);
-                }
-            }
-            if let (ColumnKind::Numeric { scale }, Some(v)) = (&kind, const_numeric(val_side)) {
-                if crate::row::rescale(&v, *scale).is_none() {
-                    return self.residual(n, Rule::NumericConstantNotAtScale);
-                }
-            }
-            let arg = self.expr(val_side);
-            PlanPred::Filter { kind: FilterKind::Cmp(cmp), col, arg, json_typed }
+            let cmp = match self.compare(n, &c, op, val_side) {
+                Ok(cmp) => cmp,
+                Err(rule) => return self.residual(n, rule),
+            };
+            let kind = match c.bound {
+                Some(upper) => FilterKind::Bound { upper, op: cmp },
+                None => FilterKind::Cmp(cmp),
+            };
+            self.push_filter(n, kind, &c, val_side)
         }
     }
 
-    /// `col = ANY(array)`.
+    /// `col && c`, `col @> c`, `col <@ c`, `col = c`, `col <> c` on an array column (`func`, the
+    /// operator's as if the column were on the left), with `c` of the column's array type.
+    unsafe fn array_op(&mut self, n: *mut pg_sys::Node, c: &Col, func: u32, val: *mut pg_sys::Node) -> PlanPred {
+        let kind = match func {
+            pg_sys::F_ARRAYOVERLAP => FilterKind::Range(RangeOp::Overlaps),
+            pg_sys::F_ARRAYCONTAINS => FilterKind::Array(ArrayOp::Contains),
+            pg_sys::F_ARRAYCONTAINED => FilterKind::Array(ArrayOp::ContainedBy),
+            pg_sys::F_ARRAY_EQ | pg_sys::F_ARRAY_NE => FilterKind::Array(ArrayOp::Equals),
+            _ => return self.residual(n, Rule::MultiValuedColumn),
+        };
+        // SAFETY: planner nodes and catalog lookups.
+        unsafe {
+            if pg_sys::exprType(val) != c.ty {
+                return self.residual(n, Rule::CrossTypeOperand);
+            }
+            // element equality under the expression's collation
+            if c.kind == ColumnKind::Keyword && !deterministic(pg_sys::exprInputCollation(n)) {
+                return self.residual(n, Rule::NondeterministicCollation);
+            }
+        }
+        // SAFETY: as above.
+        match unsafe { self.push_filter(n, kind, c, val) } {
+            f @ PlanPred::Filter { .. } if func == pg_sys::F_ARRAY_NE => PlanPred::Not(Box::new(f)),
+            f => f,
+        }
+    }
+
+    /// `col = ANY(array)` on a scalar column; `c op ANY(col)` and `c op ALL(col)` on an array
+    /// column.
     unsafe fn in_filter(&mut self, n: *mut pg_sys::Node) -> PlanPred {
         // SAFETY: as above.
         unsafe {
             let s = n.cast::<pg_sys::ScalarArrayOpExpr>();
             let l = PgList::<pg_sys::Node>::from_pg((*s).args);
             let (Some(left), Some(right)) = (l.get_ptr(0), l.get_ptr(1)) else { return self.residual(n, Rule::Unrecognized) };
+            if let Ok(c) = self.covered(right) {
+                if c.multi {
+                    return self.any_all(n, s, left, c);
+                }
+            }
             if !(*s).useOr {
                 return self.residual(n, Rule::Unrecognized);
             }
-            let (col, kind, json_typed, ty, _) = match self.covered(left) {
+            let c = match self.covered(left) {
+                Ok(c) if c.multi => return self.residual(n, Rule::MultiValuedColumn),
+                Ok(c) if c.bound.is_some() => return self.residual(n, Rule::Unrecognized),
                 Ok(c) => c,
                 Err(rule) => return self.residual(n, rule),
             };
-            if btree_cmp((*s).opno, ty) != Some(CmpOp::Eq) {
+            if btree_cmp((*s).opno, c.ty) != Some(CmpOp::Eq) {
                 return self.residual(n, Rule::NonDefaultOperator);
             }
             if let Err(rule) = self.is_value(right) {
                 return self.residual(n, rule);
             }
-            if pg_sys::get_element_type(pg_sys::exprType(right)) != ty {
+            if pg_sys::get_element_type(pg_sys::exprType(right)) != c.ty {
                 return self.residual(n, Rule::CrossTypeOperand);
             }
-            if kind == ColumnKind::Keyword {
-                let c = pg_sys::exprInputCollation(n);
-                if c != pg_sys::InvalidOid && !pg_sys::get_collation_isdeterministic(c) {
-                    return self.residual(n, Rule::NondeterministicCollation);
-                }
+            if c.kind == ColumnKind::Keyword && !deterministic(pg_sys::exprInputCollation(n)) {
+                return self.residual(n, Rule::NondeterministicCollation);
             }
             let arg = self.expr(right);
-            PlanPred::Filter { kind: FilterKind::In, col, arg, json_typed }
+            PlanPred::Filter { kind: FilterKind::In, col: c.col, arg, json_typed: c.json_typed }
+        }
+    }
+
+    /// `val op ANY(col)` / `val op ALL(col)` on array column `c`: the operator compares `val`
+    /// with an element, so the filter (element first) takes it mirrored.
+    unsafe fn any_all(&mut self, n: *mut pg_sys::Node, s: *mut pg_sys::ScalarArrayOpExpr, val: *mut pg_sys::Node, c: Col) -> PlanPred {
+        // SAFETY: as above.
+        unsafe {
+            if let Err(rule) = self.is_value(val) {
+                return self.residual(n, rule);
+            }
+            let element = Col { ty: pg_sys::get_element_type(c.ty), ..c.clone() };
+            let cmp = match self.compare(n, &element, (*s).opno, val) {
+                Ok(cmp) => mirror(cmp),
+                Err(rule) => return self.residual(n, rule),
+            };
+            self.push_filter(n, if (*s).useOr { FilterKind::Cmp(cmp) } else { FilterKind::All(cmp) }, &c, val)
+        }
+    }
+
+    /// `isempty(col)`, `lower_inf(col)`, `upper_inf(col)` on a covered range column.
+    unsafe fn range_test(&mut self, n: *mut pg_sys::Node) -> PlanPred {
+        // SAFETY: as above.
+        unsafe {
+            let f = n.cast::<pg_sys::FuncExpr>();
+            let test = match (*f).funcid.to_u32() {
+                pg_sys::F_ISEMPTY_ANYRANGE => RangeTest::IsEmpty,
+                pg_sys::F_LOWER_INF_ANYRANGE => RangeTest::LowerInf,
+                pg_sys::F_UPPER_INF_ANYRANGE => RangeTest::UpperInf,
+                _ => return self.unrecognized(n),
+            };
+            let arg = PgList::<pg_sys::Node>::from_pg((*f).args).get_ptr(0);
+            match arg.map(|a| self.covered(a)) {
+                Some(Ok(c)) if matches!(c.kind, ColumnKind::Range(_)) && !c.multi && c.bound.is_none() => PlanPred::Filter { kind: FilterKind::Test(test), col: c.col, arg: u16::MAX, json_typed: false },
+                _ => self.unrecognized(n),
+            }
         }
     }
 
@@ -485,15 +637,17 @@ impl Ctx<'_> {
         // SAFETY: as above.
         unsafe {
             let t = n.cast::<pg_sys::NullTest>();
-            let (col, _, json_typed, _, _) = match self.covered((*t).arg.cast()) {
+            let c = match self.covered((*t).arg.cast()) {
+                // `lower(col) IS NULL` isn't the column's NULL
+                Ok(c) if c.bound.is_some() => return self.residual(n, Rule::Unrecognized),
                 Ok(c) => c,
                 Err(rule) => return self.residual(n, rule),
             };
             let not_null = (*t).nulltesttype == pg_sys::NullTestType::IS_NOT_NULL;
-            if self.is_json_column(col) && !not_null {
+            if self.is_json_column(c.col) && !not_null {
                 return self.residual(n, Rule::JsonIsNull);
             }
-            let f = PlanPred::Filter { kind: FilterKind::IsNull, col, arg: u16::MAX, json_typed };
+            let f = PlanPred::Filter { kind: FilterKind::IsNull, col: c.col, arg: u16::MAX, json_typed: c.json_typed };
             if not_null { PlanPred::Not(Box::new(f)) } else { f }
         }
     }
@@ -507,9 +661,9 @@ impl Ctx<'_> {
         // SAFETY: as above.
         unsafe {
             match self.covered(n) {
-                Ok((col, ColumnKind::Bool, json_typed, _, _)) => {
+                Ok(c) if c.kind == ColumnKind::Bool && !c.multi && c.bound.is_none() => {
                     let arg = self.expr(make_bool_const(value.unwrap_or(true)));
-                    PlanPred::Filter { kind, col, arg, json_typed }
+                    PlanPred::Filter { kind, col: c.col, arg, json_typed: c.json_typed }
                 }
                 Ok(_) => self.residual(n, Rule::Unrecognized),
                 Err(rule) => self.residual(n, rule),
@@ -558,6 +712,56 @@ fn is_int(t: pg_sys::Oid) -> bool {
 
 fn is_c_collation(c: pg_sys::Oid) -> bool {
     c == pg_sys::C_COLLATION_OID || c == pg_sys::Oid::from(951) // POSIX
+}
+
+fn deterministic(c: pg_sys::Oid) -> bool {
+    // SAFETY: a catalog lookup of a collation the expression names.
+    c == pg_sys::InvalidOid || unsafe { pg_sys::get_collation_isdeterministic(c) }
+}
+
+/// `c op e` as `e op' c`.
+fn mirror(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+        op => op,
+    }
+}
+
+/// Whether a jsonb path of index column `col` is past the discovery limits of `desc` (spec "jsonb
+/// discovery limits"): deeper than `MAX_JSON_DEPTH` keys, or not held while the descriptor holds
+/// `MAX_JSON_PATHS` paths. Either way the index never holds it.
+pub(crate) fn past_limits(desc: &Descriptor, col: i16, path: &[String]) -> bool {
+    path.len() > crate::row::MAX_JSON_DEPTH || (desc.paths.len() >= crate::row::MAX_JSON_PATHS && !desc.paths.iter().any(|p| p.column == col && p.path == path))
+}
+
+/// `==>` on a path past the limits (ruling A5): there is nothing to search, and Postgres can't
+/// evaluate `==>` per row.
+pub(crate) fn path_not_indexed(path: &[String]) -> ! {
+    crate::diag::Diag::new("json-path-not-indexed", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("jsonb path {{{}}} is past the index's discovery limits (depth 20, 1,000 paths)", path.join(",")))
+        .hint("Index the expression ((meta->>'k')) as its own column.")
+        .raise()
+}
+
+/// Whether filter `f`'s value `e` converts as the scan will convert it (`filter`), when `e` is a
+/// `Const`; None when it isn't (its value comes at execution). Only numeric constants can fail: not
+/// at the column's scale, or a numrange bound over 38 digits.
+pub(crate) unsafe fn const_converts(f: &PlanPred, e: *mut pg_sys::Node, desc: &Descriptor) -> Option<bool> {
+    let PlanPred::Filter { kind, col, .. } = f else { return Some(true) };
+    // SAFETY: a planner expression read by its tag.
+    unsafe {
+        let e = strip(e);
+        if tag(e) != pg_sys::NodeTag::T_Const {
+            return None;
+        }
+        let c = e.cast::<pg_sys::Const>();
+        let values = [(!(*c).constisnull).then(|| ((*c).constvalue, (*c).consttype))];
+        let analyzer_of = |_: u16| -> bitbm25::Analyzer { unreachable!("a filter parses no query") };
+        let inp = Inputs { values: &values, desc, field_of: &|_| None, analyzer_of: &analyzer_of };
+        Some(filter(&PlanPred::Filter { kind: *kind, col: *col, arg: 0, json_typed: false }, &inp).is_some())
+    }
 }
 
 /// The comparison `op` is, if it is a member of the default btree opfamily of type `ty` (or, for
@@ -614,17 +818,6 @@ unsafe fn const_text_array(n: *mut pg_sys::Node) -> Option<Vec<String>> {
         }
         let a = pgrx::Array::<&str>::from_polymorphic_datum((*c).constvalue, false, pg_sys::TEXTARRAYOID)?;
         a.iter().map(|e| e.map(str::to_owned)).collect()
-    }
-}
-
-unsafe fn const_numeric(n: *mut pg_sys::Node) -> Option<String> {
-    // SAFETY: a Const numeric, printed by numeric_out.
-    unsafe {
-        let n = strip(n);
-        if tag(n) != pg_sys::NodeTag::T_Const || (*n.cast::<pg_sys::Const>()).consttype != pg_sys::NUMERICOID || (*n.cast::<pg_sys::Const>()).constisnull {
-            return None;
-        }
-        pgrx::direct_function_call::<&std::ffi::CStr>(pg_sys::numeric_out, &[Some((*n.cast::<pg_sys::Const>()).constvalue)]).map(|c| c.to_string_lossy().into_owned())
     }
 }
 
@@ -860,6 +1053,10 @@ impl Tree {
                         FilterKind::Prefix => (2, 0),
                         FilterKind::IsNull => (3, 0),
                         FilterKind::Range(r) => (4, *r as u8),
+                        FilterKind::All(c) => (5, *c as u8),
+                        FilterKind::Array(a) => (6, *a as u8),
+                        FilterKind::Bound { upper, op } => (7, *op as u8 | (*upper as u8) << 4),
+                        FilterKind::Test(t) => (8, *t as u8),
                     };
                     o.extend_from_slice(&[k, sub, *json_typed as u8]);
                     o.extend_from_slice(&col.to_le_bytes());
@@ -945,13 +1142,17 @@ impl Tree {
                 6 => {
                     let (k, sub, json_typed) = (r.u8(), r.u8(), r.u8() != 0);
                     let cmp = [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge];
-                    let rng = [RangeOp::Overlaps, RangeOp::Contains, RangeOp::ContainedBy];
+                    let rng = [RangeOp::Overlaps, RangeOp::Contains, RangeOp::ContainedBy, RangeOp::Left, RangeOp::Right, RangeOp::NotRight, RangeOp::NotLeft, RangeOp::Adjacent];
                     let kind = match k {
                         0 => FilterKind::Cmp(cmp[sub as usize]),
                         1 => FilterKind::In,
                         2 => FilterKind::Prefix,
                         3 => FilterKind::IsNull,
-                        _ => FilterKind::Range(rng[sub as usize]),
+                        4 => FilterKind::Range(rng[sub as usize]),
+                        5 => FilterKind::All(cmp[sub as usize]),
+                        6 => FilterKind::Array([ArrayOp::Contains, ArrayOp::ContainedBy, ArrayOp::Equals][sub as usize]),
+                        7 => FilterKind::Bound { upper: sub & 0x10 != 0, op: cmp[(sub & 0xf) as usize] },
+                        _ => FilterKind::Test([RangeTest::IsEmpty, RangeTest::LowerInf, RangeTest::UpperInf][sub as usize]),
                     };
                     let (col, arg) = (r.u16(), r.u16());
                     PlanPred::Filter { kind, col, arg, json_typed }
@@ -1043,15 +1244,43 @@ pub(crate) fn to_engine(cand: &PlanPred, tree: &Tree, inp: &Inputs) -> std::io::
 fn filter(f: &PlanPred, inp: &Inputs) -> Option<Pred> {
     let PlanPred::Filter { kind, col, arg, .. } = f else { return None };
     let k = inp.desc.column_kind(*col);
+    let multi = inp.desc.base.columns.get(*col as usize).is_some_and(|c| c.multi);
     let input = |arg: u16| inp.values.get(arg as usize).copied().flatten();
+    // a value of the column's kind (an element's, for an array column), NULL as Null
+    let scalar = |k: &ColumnKind| match input(*arg) {
+        // SAFETY: an evaluated datum of the type recorded with it.
+        Some((d, t)) => unsafe { crate::row::value_exact(d, t, k) },
+        None => Some(Value::Null),
+    };
     // SAFETY: evaluated datums of the types recorded with them.
     let f = unsafe {
         match kind {
             FilterKind::IsNull => Filter::IsNull(*col),
-            FilterKind::Cmp(op) => Filter::Cmp { col: *col, op: *op, value: match input(*arg) {
-                Some((d, t)) => crate::row::value_exact(d, t, &k)?,
+            FilterKind::Cmp(op) => Filter::Cmp { col: *col, op: *op, value: scalar(&k)? },
+            FilterKind::All(op) => Filter::ArrayAll { col: *col, op: *op, value: scalar(&k)? },
+            // `&&` on an array column: the constant's elements
+            FilterKind::Range(RangeOp::Overlaps) if multi => Filter::RangeOp { col: *col, op: RangeOp::Overlaps, value: match input(*arg) {
+                Some((d, _)) => Value::Multi(crate::row::array_values(d, &k)?.0.into()),
                 None => Value::Null,
             } },
+            FilterKind::Array(op) => {
+                let values = match input(*arg) {
+                    Some((d, _)) => match crate::row::array_values(d, &k)? {
+                        // array_eq against another shape (more dimensions, a lower bound other
+                        // than 1) is FALSE for every stored array: FALSE for a non-NULL row and
+                        // UNKNOWN for a NULL one, as `@> '{NULL}'` is
+                        (_, false) if *op == ArrayOp::Equals => return Some(Pred::Filter(Filter::ArrayOp { col: *col, op: ArrayOp::Contains, values: Some(vec![Value::Null]) })),
+                        (vs, _) => Some(vs),
+                    },
+                    None => None,
+                };
+                Filter::ArrayOp { col: *col, op: *op, values }
+            }
+            FilterKind::Bound { upper, op } => {
+                let ColumnKind::Range(inner) = &k else { return None };
+                Filter::RangeBound { col: *col, upper: *upper, op: *op, value: scalar(inner)? }
+            }
+            FilterKind::Test(test) => Filter::RangeTest { col: *col, test: *test },
             FilterKind::Range(op) => {
                 let ColumnKind::Range(inner) = &k else { return None };
                 let value = match input(*arg) {
@@ -1067,7 +1296,7 @@ fn filter(f: &PlanPred, inp: &Inputs) -> Option<Pred> {
                 Filter::Prefix { col: *col, prefix: s.as_bytes().to_vec() }
             }
             FilterKind::In => Filter::In { col: *col, values: match input(*arg) {
-                Some((d, _)) => crate::row::array_exact(d, &k)?,
+                Some((d, _)) => crate::row::array_values(d, &k)?.0,
                 None => Vec::new(),
             } },
         }

@@ -134,9 +134,10 @@ unsafe fn agg_of(index: pg_sys::Relation, desc: &Descriptor, relid: u32, a: *mut
     }
 }
 
-/// Whether every filter on a numeric or numrange column has a constant value the index holds
-/// exactly (at the column's scale; numrange bounds within 38 digits): the engine's tree is then
-/// exact without a heap recheck.
+/// Whether every filter whose value's conversion can fail (on a numeric column, a numeric array, a
+/// numrange: a value not at the column's scale, a bound over 38 digits) has a `Const` value that
+/// converts as the scan converts it (`pred::const_converts`): the engine's tree is then exact
+/// without a heap recheck. Other kinds take any value expression.
 unsafe fn exact_filters(p: &crate::scan::pred::PlanPred, index: pg_sys::Oid, exprs: &PgList<pg_sys::Node>) -> bool {
     use crate::scan::pred::{FilterKind, PlanPred};
     // SAFETY: the planner's expressions; the index's descriptor.
@@ -146,28 +147,17 @@ unsafe fn exact_filters(p: &crate::scan::pred::PlanPred, index: pg_sys::Oid, exp
             PlanPred::Not(c) => exact_filters(c, index, exprs),
             PlanPred::Filter { kind, col, arg, .. } => {
                 let rel = PgRelation::with_lock(index, pg_sys::NoLock as pg_sys::LOCKMODE);
-                let k = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel)).column_kind(*col);
+                let desc = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
+                let k = desc.column_kind(*col);
                 let elem = match &k {
                     ColumnKind::Range(inner) => &**inner,
                     k => k,
                 };
-                if !matches!(elem, ColumnKind::Numeric { .. } | ColumnKind::NumericAny) || matches!(kind, FilterKind::IsNull) {
+                // (IsNull and the range tests have no value)
+                if !matches!(elem, ColumnKind::Numeric { .. } | ColumnKind::NumericAny) || matches!(kind, FilterKind::IsNull | FilterKind::Test(_)) {
                     return true;
                 }
-                let Some(e) = exprs.get_ptr(*arg as usize) else { return false };
-                if tag(e) != pg_sys::NodeTag::T_Const {
-                    return false;
-                }
-                let c = e.cast::<pg_sys::Const>();
-                if (*c).constisnull {
-                    return true;
-                }
-                match kind {
-                    FilterKind::In => crate::row::array_exact((*c).constvalue, &k).is_some(),
-                    // `@>` an element: a value of the subtype (as `pred::filter` converts it)
-                    FilterKind::Range(_) if !pg_sys::type_is_range((*c).consttype) => crate::row::value_exact((*c).constvalue, (*c).consttype, elem).is_some(),
-                    _ => crate::row::value_exact((*c).constvalue, (*c).consttype, &k).is_some(),
-                }
+                exprs.get_ptr(*arg as usize).is_some_and(|e| crate::scan::pred::const_converts(p, e, &desc) == Some(true))
             }
             _ => true,
         }

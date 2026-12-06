@@ -575,7 +575,7 @@ unsafe fn supported_pathkeys(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::R
                 let Some(c) = (0..(*index).nkeycolumns).find(|&c| pg_sys::match_index_to_operand(e, c, index)) else { continue };
                 let Some(j) = desc.base.columns.iter().position(|d| d.column == c as i16 + 1) else { continue };
                 let d = &desc.base.columns[j];
-                if d.multi || matches!(d.kind, bitbm25::ColumnKind::Range(_)) {
+                if d.multi {
                     continue;
                 }
                 let ty = if d.kind == bitbm25::ColumnKind::Keyword { pg_sys::TEXTOID } else { d.pg_type };

@@ -78,7 +78,8 @@ mod tests {
         assert_eq!(t("category_c LIKE 'ab%'"), "And(Leaf 0, Filter Prefix col 3)");
         assert!(t("category_c LIKE 'a_b%'").contains("Residual("));
         assert_eq!(t("during && tstzrange(now(), now() + interval '1 day')"), "And(Leaf 0, Filter Range(Overlaps) col 4)");
-        assert!(t("nums @> '{1}'").contains("Residual(MultiValuedColumn"));
+        assert_eq!(t("nums @> '{1}'"), "And(Leaf 0, Filter Array(Contains) col 5)");
+        assert!(t("nums < '{1}'").contains("Residual(MultiValuedColumn"));
         assert_eq!(t("flag"), "And(Leaf 0, Filter Cmp(Eq) col 6)");
         assert_eq!(t("price IS NULL"), "And(Leaf 0, Filter IsNull col 0)");
         assert_eq!(t("price IS NOT NULL"), "And(Leaf 0, Not(Filter IsNull col 0))");

@@ -125,9 +125,10 @@ pub(crate) unsafe fn value_exact(d: pg_sys::Datum, t: pg_sys::Oid, kind: &Column
     }
 }
 
-/// The elements of an array datum as values of kind `kind` (an `IN` list); None when one can't
-/// be represented exactly.
-pub(crate) unsafe fn array_exact(d: pg_sys::Datum, kind: &ColumnKind) -> Option<Vec<Value<'static>>> {
+/// The elements of an array datum (a constant: an `IN` list, an array operator's operand), NULLs
+/// kept, as values of kind `kind`, and whether the array has a shape a column stores (one
+/// dimension from 1, or none); None when an element can't be represented exactly.
+pub(crate) unsafe fn array_values(d: pg_sys::Datum, kind: &ColumnKind) -> Option<(Vec<Value<'static>>, bool)> {
     // SAFETY: an array datum.
     unsafe {
         let a = pg_sys::pg_detoast_datum(d.cast_mut_ptr()).cast::<pg_sys::ArrayType>();
@@ -136,7 +137,17 @@ pub(crate) unsafe fn array_exact(d: pg_sys::Datum, kind: &ColumnKind) -> Option<
         pg_sys::get_typlenbyvalalign(elem, &mut len, &mut byval, &mut align);
         let (mut datums, mut nulls, mut n) = (std::ptr::null_mut(), std::ptr::null_mut(), 0);
         pg_sys::deconstruct_array(a, elem, len as i32, byval, align, &mut datums, &mut nulls, &mut n);
-        (0..n as usize).map(|i| if *nulls.add(i) { Some(Value::Null) } else { value_exact(*datums.add(i), elem, kind) }).collect()
+        let values = (0..n as usize).map(|i| if *nulls.add(i) { Some(Value::Null) } else { value_exact(*datums.add(i), elem, kind) }).collect::<Option<_>>()?;
+        Some((values, stored_shape(a)))
+    }
+}
+
+/// Whether array `a` is one-dimensional from 1, or has no dimension (`'{}'`).
+unsafe fn stored_shape(a: *const pg_sys::ArrayType) -> bool {
+    // SAFETY: a detoasted array; ARR_LBOUND(a)[0] follows the header and the ndim lengths.
+    unsafe {
+        let ndim = (*a).ndim;
+        ndim == 0 || (ndim == 1 && *a.cast::<u8>().add(std::mem::size_of::<pg_sys::ArrayType>()).cast::<i32>().add(1) == 1)
     }
 }
 
@@ -204,9 +215,7 @@ unsafe fn multi(d: pg_sys::Datum, kind: &ColumnKind, column: i16) -> Value<'stat
     // SAFETY: an array datum; deconstructed with its element type's own storage parameters.
     unsafe {
         let a = pg_sys::pg_detoast_datum(d.cast_mut_ptr()).cast::<pg_sys::ArrayType>();
-        // ARR_LBOUND(a)[0]: the lower bounds follow the header and the ndim lengths
-        let ndim = (*a).ndim;
-        if ndim > 1 || (ndim == 1 && *a.cast::<u8>().add(std::mem::size_of::<pg_sys::ArrayType>()).cast::<i32>().add(1) != 1) {
+        if !stored_shape(a) {
             crate::diag::Diag::new("array-shape-unsupported", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("array value of column {column} is not one-dimensional from 1"))
                 .hint("Store a one-dimensional array starting at 1 (array_cat('{}', col) normalizes), or don't index the column.")
                 .raise();
