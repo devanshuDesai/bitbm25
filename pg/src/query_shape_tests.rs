@@ -1187,7 +1187,7 @@ mod tests {
              CREATE INDEX ON d (author_id); CREATE INDEX ON d (id); CREATE INDEX ON d (n); CREATE INDEX ON d (created_at);
              CREATE INDEX d_m_pos ON d (m) WHERE m > 0;
              CREATE INDEX d_b ON d USING bitbm25 (body);
-             ANALYZE d",
+             ANALYZE d; SET bitbm25.enable_index_probe = on",
         )
         .unwrap();
     }
@@ -1278,13 +1278,13 @@ mod tests {
         assert_eq!(got, ids("SELECT id FROM d WHERE body ~ '(^| )x( |$)' AND n < 10000"));
     }
 
-    /// Task 18: with `bitbm25.enable_index_probe` off, 0b's single-index row scan: the restriction
-    /// a filter, no multi path.
+    /// Task 18: with `bitbm25.enable_index_probe` off (the default, plan ruling 23), 0b's
+    /// single-index row scan: the restriction a filter, no multi path.
     #[pg_test]
     fn enable_index_probe_off() {
         d_table();
-        assert_eq!(Spi::get_one::<String>("SHOW bitbm25.enable_index_probe").unwrap().unwrap(), "on");
-        Spi::run("SET bitbm25.enable_index_probe = off").unwrap();
+        Spi::run("RESET bitbm25.enable_index_probe").unwrap();
+        assert_eq!(Spi::get_one::<String>("SHOW bitbm25.enable_index_probe").unwrap().unwrap(), "off");
         let e = explain("SELECT id FROM d WHERE body ==> 'x' AND author_id = 42");
         assert!(e.contains("Custom Scan (bitbm25) on d") && e.contains("Filter: (author_id = 42)") && !e.contains("bitbm25 multi"), "{e}");
         assert!(last_paths().iter().all(|p| p.starts_with("bitbm25 ") && !p.starts_with("bitbm25 multi")), "{:?}", last_paths());
@@ -1337,7 +1337,7 @@ mod tests {
              CREATE INDEX rl_k ON rl (k leaky_ops); CREATE INDEX rl_k2 ON rl (k); CREATE INDEX rl_b ON rl USING bitbm25 (body);
              ALTER TABLE rl ENABLE ROW LEVEL SECURITY; CREATE POLICY even ON rl USING (k % 2 = 0);
              CREATE ROLE bitbm25_rl; GRANT SELECT ON rl TO bitbm25_rl; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_rl; ANALYZE rl;
-             SET bitbm25.debug_multi_index = 'intersect'",
+             SET bitbm25.debug_multi_index = 'intersect'; SET bitbm25.enable_index_probe = on",
         )
         .unwrap();
         let q = "SELECT id FROM rl WHERE body ==> 'w' AND k === 4";

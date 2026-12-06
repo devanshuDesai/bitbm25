@@ -39,7 +39,7 @@ step s1_multi	{ UPDATE e3 SET n = n + 1 WHERE title ==> 'red' AND body ==> 'appl
 step s1_multi_for_update	{ SELECT id, round(bitbm25.score(ctid)::numeric, 4) AS score FROM e3 WHERE title ==> 'red' OR body ==> 'apple' ORDER BY id FOR UPDATE; }
 step s1_show_e3	{ SELECT id, n, title, body FROM e3 ORDER BY id; }
 step s1_multi_and_for_update	{ SET bitbm25.debug_multi_index = 'intersect'; SELECT id, round(bitbm25.score(ctid)::numeric, 4) AS score FROM e3 WHERE title ==> 'red' AND body ==> 'apple' ORDER BY id FOR UPDATE; RESET bitbm25.debug_multi_index; }
-step s1_multi_bitmap	{ SET bitbm25.debug_multi_index = 'union'; UPDATE e3 SET n = n + 1 WHERE body ==> 'apple' OR id = 4; RESET bitbm25.debug_multi_index; }
+step s1_multi_bitmap	{ SET bitbm25.debug_multi_index = 'union'; SET bitbm25.enable_index_probe = on; UPDATE e3 SET n = n + 1 WHERE body ==> 'apple' OR id = 4; RESET bitbm25.debug_multi_index; RESET bitbm25.enable_index_probe; }
 step s1_any_null	{ UPDATE e SET n = n + 1 WHERE (body ==> ANY (ARRAY['apple', NULL])) IS NOT FALSE; }
 step s1_matcher_generic	{ DEALLOCATE ALL; SET plan_cache_mode = force_generic_plan; PREPARE m(text) AS UPDATE e SET n = -1 WHERE NOT (body ==> $1) OR n > 5; EXECUTE m(NULL); }
 

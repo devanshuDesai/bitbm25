@@ -88,10 +88,15 @@ bitbm25 index.
   `Driving:`; another index's leaves are probed per candidate, `Probed:`), an `OR` unites every
   index's rows (`Combine: union`), each before any heap fetch; every leaf is answered under its
   own index's analysis and statistics, the score the sum over the whole tree as one index would
-  give it. A restriction another Postgres index answers (a btree's `author_id = 42`, an `IN`
-  list, `IS NULL`, an `OR` of such) is read as that index's bitmap in the same scan (`Source:
-  author_idx (bitmap: author_id = 42)`; `bitbm25.enable_index_probe = off` leaves it a filter);
-  under row-level security only a leakproof one, as Postgres's own index scans. `ORDER BY
+  give it. With `SET bitbm25.enable_index_probe = on` (off by default), a restriction another
+  Postgres index answers (a btree's `author_id = 42`, an `IN` list, `IS NULL`, an `OR` of such)
+  is read as that index's bitmap in the same scan (`Source: author_idx (bitmap: author_id =
+  42)`); under row-level security only a leakproof one, as Postgres's own index scans. It is off
+  because pricing it costs every such plan, and the planner can pick it where it loses: on 100,000
+  Wikipedia rows (instructions per statement, on against off), `body ==> 'x' AND author_id = 42`
+  (0.01%) costs 0.12x for the top 10 and 0.14x for a count, but `author_id < 5000` (50%) costs
+  1.26x for the top 10 (the same plan: pricing the bitmap alone) and 1.86x for a count (the
+  planner takes the bitmap, which loses where the heap is cached). `ORDER BY
   bitbm25.score(ctid) DESC LIMIT k` over several indexes reads each index best first and stops
   once the k-th row is certain (NRA for an intersect, TA for a union), exact to the tie; column
   keys all held by one driving index stream in its order (Postgres sorts each group by score). A

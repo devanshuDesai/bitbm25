@@ -292,7 +292,7 @@ id| score
 starting permutation: s2_begin s2_multi_still s1_multi_bitmap s2_commit s1_show_e3
 step s2_begin: BEGIN;
 step s2_multi_still: UPDATE e3 SET body = 'apple crumble' WHERE id = 1;
-step s1_multi_bitmap: SET bitbm25.debug_multi_index = 'union'; UPDATE e3 SET n = n + 1 WHERE body ==> 'apple' OR id = 4; RESET bitbm25.debug_multi_index; <waiting ...>
+step s1_multi_bitmap: SET bitbm25.debug_multi_index = 'union'; SET bitbm25.enable_index_probe = on; UPDATE e3 SET n = n + 1 WHERE body ==> 'apple' OR id = 4; RESET bitbm25.debug_multi_index; RESET bitbm25.enable_index_probe; <waiting ...>
 step s2_commit: COMMIT;
 step s1_multi_bitmap: <... completed>
 step s1_show_e3: SELECT id, n, title, body FROM e3 ORDER BY id;
@@ -308,7 +308,7 @@ id|n|title|body
 starting permutation: s2_begin s2_multi_gone s1_multi_bitmap s2_commit s1_show_e3
 step s2_begin: BEGIN;
 step s2_multi_gone: UPDATE e3 SET body = 'peach' WHERE id = 1;
-step s1_multi_bitmap: SET bitbm25.debug_multi_index = 'union'; UPDATE e3 SET n = n + 1 WHERE body ==> 'apple' OR id = 4; RESET bitbm25.debug_multi_index; <waiting ...>
+step s1_multi_bitmap: SET bitbm25.debug_multi_index = 'union'; SET bitbm25.enable_index_probe = on; UPDATE e3 SET n = n + 1 WHERE body ==> 'apple' OR id = 4; RESET bitbm25.debug_multi_index; RESET bitbm25.enable_index_probe; <waiting ...>
 step s2_commit: COMMIT;
 step s1_multi_bitmap: <... completed>
 step s1_show_e3: SELECT id, n, title, body FROM e3 ORDER BY id;
