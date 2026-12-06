@@ -48,3 +48,7 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [column-type-unsupported](column-type-unsupported.md) | 22023 | A column type the index can't cover |
 | [keyword-citext](keyword-citext.md) | 22023 | A citext column under bitbm25_keyword_ops |
 | [leaf-unbound](leaf-unbound.md) | 0A000 | bitbm25.leaf called outside the quals of the scan the planner wrote it into |
+| [analyzer-not-built](analyzer-not-built.md) | 0A000 | The index names a tokenizer whose cargo feature this build lacks |
+| [synonym-rule-invalid](synonym-rule-invalid.md) | 22023 | A synonym rule doesn't parse, or a term has a word the field's search analyzer drops |
+| [synonym-argument-invalid](synonym-argument-invalid.md) | 22023 / 42501 | bitbm25.expand_synonyms got a field, mode, max_alternatives or index it can't use |
+| [synonym-too-many-alternatives](synonym-too-many-alternatives.md) | 54000 | A run has more synonym alternatives than max_alternatives |

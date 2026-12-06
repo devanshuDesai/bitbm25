@@ -41,6 +41,18 @@ impl Diag {
         Diag { id, code, message: message.into(), detail: None, hint: None, detail_log: None, relation: None, query: None }
     }
 
+    /// The error's id (for tests).
+    #[allow(dead_code)]
+    pub(crate) fn id(&self) -> &'static str {
+        self.id
+    }
+
+    /// The error's message (for tests).
+    #[allow(dead_code)]
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+
     pub(crate) fn detail(mut self, d: impl Into<String>) -> Diag {
         self.detail = Some(d.into());
         self
@@ -237,6 +249,12 @@ pub(crate) const ENGINE_IDS: &[(&str, &str, PgSqlErrorCode, &str)] = {
         ("interrupted", "query-canceled", ERRCODE_QUERY_CANCELED, "The statement was canceled; run it again."),
         ("merge-memory-budget", "merge-memory-budget", ERRCODE_OUT_OF_MEMORY, "Raise maintenance_work_mem (SET maintenance_work_mem = '1GB') and run the statement again."),
         ("analyzer-config-invalid", "option-invalid", ERRCODE_INVALID_PARAMETER_VALUE, "Check the index's analyzer options; the message names the one refused."),
+        // the analysis piece: a tokenizer behind a cargo feature this build lacks (the HINT names
+        // the feature: `raise_engine`), and the synonym functions' refusals
+        ("analyzer-not-built", "analyzer-not-built", ERRCODE_FEATURE_NOT_SUPPORTED, "Install a pg_bitbm25 built with the cargo feature the detail names, or choose another tokenizer."),
+        ("synonym-rule-invalid", "synonym-rule-invalid", ERRCODE_INVALID_PARAMETER_VALUE, "Fix the rule the detail names: write a, b, c or x, y => p, q r, with \\, for a comma in a term."),
+        ("synonym-argument-invalid", "synonym-argument-invalid", ERRCODE_INVALID_PARAMETER_VALUE, "Pass the arguments the message asks for."),
+        ("synonym-too-many-alternatives", "synonym-too-many-alternatives", ERRCODE_PROGRAM_LIMIT_EXCEEDED, "Call it again with max_alternatives set to the needed number the detail gives."),
         // the extension keeps no engine Collection, so a collection lock is a bug
         ("collection-locked", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
         // a span whose expanded children regroup differently: an engine bug
@@ -271,6 +289,11 @@ pub(crate) fn raise_engine(e: io::Error, at: EngineAt) -> ! {
                 unsafe { pg_sys::ProcessInterrupts() };
             }
             let (code, ours, hint) = engine_mapping(id, query);
+            let feature = values.iter().find(|v| v.0 == "feature" && *id == "analyzer-not-built");
+            let hint = match feature {
+                Some((_, f)) => format!("Install a pg_bitbm25 built with the cargo feature {f} (release packages have every analysis feature but lindera-zh), or choose another tokenizer."),
+                None => hint.to_string(),
+            };
             let mut d = Diag::new(ours, code, construct.clone()).hint(hint);
             // the engine's leaf number is its own numbering (EXPLAIN's `Leaf i` is ours): the log's
             if let Some((_, n)) = values.iter().find(|(k, _)| *k == "leaf") {

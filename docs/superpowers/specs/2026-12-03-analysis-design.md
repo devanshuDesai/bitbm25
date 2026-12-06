@@ -281,10 +281,12 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
 - Arguments: `field` names a field the way `pg_attribute` names the index's column (`body`, or
   `expr`, `expr1`, ... for expression columns), and a jsonb text sub-field as `<column> #>>
   '{path}'` (e.g. `meta #>> '{a,b}'`); DETAIL lists the index's valid names. An unknown `field`, a
-  NULL `field` on a multi-field index, a `mode` other than `all` or `any`, an index that is not
-  bitbm25, a field whose search analyzer stacks tokens (n-grams, Jieba's search mode: synonym runs
-  over stacked tokens are undefined), or a multi-word alternative on a field without positions
-  raise `synonym-argument-invalid` (22023). Matching runs over the token sequence and ignores
+  NULL `field` on a multi-field index, a `mode` other than `all` or `any`, a field whose search
+  analyzer stacks tokens (n-grams, Jieba's search mode: synonym runs over stacked tokens are
+  undefined), or a multi-word alternative on a field without positions raise
+  `synonym-argument-invalid` (22023). An index that is not bitbm25 raises the foundation's
+  `not-a-bitbm25-index` (42809), as every other pg_bitbm25 function does (amended 2026-12-05,
+  analysis Task 12 ruling 4). Matching runs over the token sequence and ignores
   `preserve` gaps.
 - The function is `STABLE` and `PARALLEL SAFE` (so 0b's leaf rule, which refuses volatile right
   sides, accepts it) and not `STRICT` (`field` may be NULL); a NULL `words` returns NULL (so `==>`
@@ -450,7 +452,7 @@ Every HINT ends with its id (foundation, "Diagnostics").
 |---|---|---|---|
 | `option-invalid` (0b's) | 22023 | bad value or combination | the corrected opclass clause |
 | `analyzer-not-built` | 0A000 | tokenizer feature missing, at create or open | the package or cargo feature that has it |
-| `synonym-argument-invalid` | 22023 | bad `field`, `mode` or index | the valid values |
+| `synonym-argument-invalid` | 22023 | bad `field` or `mode` (a non-bitbm25 index is 0b's `not-a-bitbm25-index`, 42809) | the valid values |
 | `synonym-rule-invalid` | 22023 | a rule doesn't parse; or a rule word is dropped by the analyzer | parse: the rule's index, offset and the expected form; dropped word: remove that word from the rule, or use a field whose search analyzer keeps it (DETAIL names the word and why) |
 | `synonym-too-many-alternatives` | 54000 | more alternatives in a run than `max_alternatives` | the same call with `max_alternatives` set to the needed number, which DETAIL also states |
 | `reindex-required` (0b's) | 55000 | analysis version or text form differs | `REINDEX INDEX CONCURRENTLY ...` |
@@ -477,9 +479,10 @@ embedding; exact messages.
 7. **Several analyses of one column in one index are deferred** to a field-selection form in
    piece 3; an expression column (`(body || '')`) meanwhile.
 8. **Option defaults never depend on the tokenizer** (TIN's rule).
-9. **CC-CEDICT (CC BY-SA 4.0) ships in release packages that enable `lindera-zh`**, with its
-   notice. The alternative is leaving `lindera_zh` out of the packages (Jieba and ICU still cover
-   Chinese). The user should confirm.
+9. **CC-CEDICT (CC BY-SA 4.0) stays out of release packages** (decided by the user on
+   2026-12-05): `lindera-zh` remains an opt-in cargo feature, and release packages leave it out;
+   Jieba and ICU cover Chinese there. A build that enables `lindera-zh` adds CC BY-SA 4.0 data and
+   must carry its attribution and share-alike notice.
 
 ## Revision 2: what changed and why
 

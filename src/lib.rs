@@ -29,6 +29,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod agg;
+mod analysis;
 mod analyzer;
 mod bits;
 mod collection;
@@ -46,9 +47,13 @@ mod tin;
 mod scan;
 mod seg;
 mod span;
+mod synonym;
 mod value;
 pub use agg::{Agg, AggOutput, AggState, BigSum, Group, Sum};
-pub use analyzer::{Analyzer, ANALYSIS_VERSION};
+pub use analysis::lang::analysis_language;
+/// An analyzer text-form value (`regex=`, `stoplist=`) percent-encoded, for hosts that write text forms.
+pub use analysis::form::pct_encode as encode_analyzer_value;
+pub use analyzer::{field_tokens, Analyzer, ANALYSIS_VERSION};
 pub use collection::Collection;
 pub use exclusion::Exclusion;
 pub use highlight::{highlight, snippet};
@@ -57,6 +62,7 @@ pub use query::{Matcher, Query};
 pub use span::{PosFilter, Span};
 pub use tin::TinqlOptions;
 pub use seg::{BuildOptions, Builder, Segment, SegmentInfo};
+pub use synonym::{check_synonym_rule, expand_synonyms, SynonymMode};
 pub use value::{ColumnKind, ColumnSpec, Decimal, Diagnostic, FieldSpec, PositionGaps, RangeFlags, RangeValue, Schema, SchemaId, TextValue, Truth, Value};
 pub(crate) use seg::{Index, Order};
 

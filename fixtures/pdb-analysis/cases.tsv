@@ -1,0 +1,72 @@
+case	paradedb	ours	feature
+simple	pdb.simple	simple case=fold accents=preserve maxtoken=2692	
+whitespace	pdb.whitespace	whitespace case=fold accents=preserve maxtoken=2692	
+unicode_words	pdb.unicode_words	standard case=fold accents=preserve maxtoken=2692	
+unicode_words_no_emoji	pdb.unicode_words('remove_emojis=true')	standard case=fold accents=preserve maxtoken=2692 graphemes=discard	
+literal	pdb.literal	literal case=preserve accents=preserve maxtoken=2692	
+literal_normalized	pdb.literal_normalized	literal case=fold accents=preserve maxtoken=2692	
+literal_trim	pdb.literal_normalized('trim=true')	literal case=fold accents=preserve maxtoken=2692 trim=on	
+regex	pdb.regex_pattern('\w+')	regex regex=%5Cw%2B case=fold accents=preserve maxtoken=2692	
+ngram_3_3	pdb.ngram(3,3)	ngram ngram=3,3 case=fold accents=preserve maxtoken=2692	
+ngram_2_5_prefix	pdb.ngram(2,5,'prefix_only=true')	ngram ngram=2,5 prefix_only=on case=fold accents=preserve maxtoken=2692	
+edge_ngram_2_5	pdb.edge_ngram(2,5)	edge_ngram ngram=2,5 case=fold accents=preserve maxtoken=2692	
+edge_ngram_2_5_punct	pdb.edge_ngram(2,5,'token_chars=letter,digit,punctuation')	edge_ngram ngram=2,5 token_chars=letter,digit,punctuation case=fold accents=preserve maxtoken=2692	
+source_code	pdb.source_code	source_code case=fold accents=ascii maxtoken=2692	
+chinese_compatible	pdb.chinese_compatible	chinese_compatible case=fold accents=preserve maxtoken=2692	
+chinese_compatible_t2s	pdb.chinese_compatible('chinese_convert=t2s')	chinese_compatible convert=t2s case=fold accents=preserve maxtoken=2692	chinese-convert
+jieba	pdb.jieba	jieba case=fold accents=preserve maxtoken=2692	jieba
+jieba_no_search	pdb.jieba('search_mode=false')	jieba search_mode=off case=fold accents=preserve maxtoken=2692	jieba
+jieba_t2s	pdb.jieba('chinese_convert=t2s')	jieba convert=t2s case=fold accents=preserve maxtoken=2692	jieba,chinese-convert
+lindera_zh	pdb.lindera(chinese)	lindera_zh case=fold accents=preserve maxtoken=2692	lindera-zh
+lindera_zh_ws	pdb.lindera(chinese,'keep_whitespace=true')	lindera_zh keep_whitespace=on case=fold accents=preserve maxtoken=2692	lindera-zh
+lindera_ja	pdb.lindera(japanese)	lindera_ja case=fold accents=preserve maxtoken=2692	lindera-ja
+lindera_ja_nfkc	pdb.lindera(japanese,'nfkc=true','lowercase=false')	lindera_ja nfkc=on case=preserve accents=preserve maxtoken=2692	lindera-ja
+lindera_ja_reading	pdb.lindera(japanese,'reading_form=true','lowercase=false')	lindera_ja reading_form=on case=preserve accents=preserve maxtoken=2692	lindera-ja
+lindera_ko	pdb.lindera(korean)	lindera_ko case=fold accents=preserve maxtoken=2692	lindera-ko
+icu	pdb.icu	icu case=fold accents=preserve maxtoken=2692	icu
+stem_arabic	pdb.simple('stemmer=arabic')	simple stem=arabic case=fold accents=preserve maxtoken=2692	
+stop_arabic	pdb.simple('stopwords_language=Arabic')	simple stop=arabic case=fold accents=preserve maxtoken=2692	
+stem_czech	pdb.simple('stemmer=czech')	simple stem=czech case=fold accents=preserve maxtoken=2692	
+stop_czech	pdb.simple('stopwords_language=Czech')	simple stop=czech case=fold accents=preserve maxtoken=2692	
+stem_danish	pdb.simple('stemmer=danish')	simple stem=danish case=fold accents=preserve maxtoken=2692	
+stop_danish	pdb.simple('stopwords_language=Danish')	simple stop=danish case=fold accents=preserve maxtoken=2692	
+stem_dutch	pdb.simple('stemmer=dutch')	simple stem=dutch case=fold accents=preserve maxtoken=2692	
+stop_dutch	pdb.simple('stopwords_language=Dutch')	simple stop=dutch case=fold accents=preserve maxtoken=2692	
+stem_english	pdb.simple('stemmer=english')	simple stem=english case=fold accents=preserve maxtoken=2692	
+stop_english	pdb.simple('stopwords_language=English')	simple stop=english case=fold accents=preserve maxtoken=2692	
+stem_finnish	pdb.simple('stemmer=finnish')	simple stem=finnish case=fold accents=preserve maxtoken=2692	
+stop_finnish	pdb.simple('stopwords_language=Finnish')	simple stop=finnish case=fold accents=preserve maxtoken=2692	
+stem_french	pdb.simple('stemmer=french')	simple stem=french case=fold accents=preserve maxtoken=2692	
+stop_french	pdb.simple('stopwords_language=French')	simple stop=french case=fold accents=preserve maxtoken=2692	
+stem_german	pdb.simple('stemmer=german')	simple stem=german case=fold accents=preserve maxtoken=2692	
+stop_german	pdb.simple('stopwords_language=German')	simple stop=german case=fold accents=preserve maxtoken=2692	
+stem_greek	pdb.simple('stemmer=greek')	simple stem=greek case=fold accents=preserve maxtoken=2692	
+stop_greek	pdb.simple('stopwords_language=Greek')	simple stop=greek case=fold accents=preserve maxtoken=2692	
+stem_hungarian	pdb.simple('stemmer=hungarian')	simple stem=hungarian case=fold accents=preserve maxtoken=2692	
+stop_hungarian	pdb.simple('stopwords_language=Hungarian')	simple stop=hungarian case=fold accents=preserve maxtoken=2692	
+stem_italian	pdb.simple('stemmer=italian')	simple stem=italian case=fold accents=preserve maxtoken=2692	
+stop_italian	pdb.simple('stopwords_language=Italian')	simple stop=italian case=fold accents=preserve maxtoken=2692	
+stem_norwegian	pdb.simple('stemmer=norwegian')	simple stem=norwegian case=fold accents=preserve maxtoken=2692	
+stop_norwegian	pdb.simple('stopwords_language=Norwegian')	simple stop=norwegian case=fold accents=preserve maxtoken=2692	
+stem_polish	pdb.simple('stemmer=polish')	simple stem=polish case=fold accents=preserve maxtoken=2692	
+stop_polish	pdb.simple('stopwords_language=Polish')	simple stop=polish case=fold accents=preserve maxtoken=2692	
+stem_portuguese	pdb.simple('stemmer=portuguese')	simple stem=portuguese case=fold accents=preserve maxtoken=2692	
+stop_portuguese	pdb.simple('stopwords_language=Portuguese')	simple stop=portuguese case=fold accents=preserve maxtoken=2692	
+stem_romanian	pdb.simple('stemmer=romanian')	simple stem=romanian case=fold accents=preserve maxtoken=2692	
+stop_romanian	pdb.simple('stopwords_language=Romanian')	simple stop=romanian case=fold accents=preserve maxtoken=2692	
+stem_russian	pdb.simple('stemmer=russian')	simple stem=russian case=fold accents=preserve maxtoken=2692	
+stop_russian	pdb.simple('stopwords_language=Russian')	simple stop=russian case=fold accents=preserve maxtoken=2692	
+stem_spanish	pdb.simple('stemmer=spanish')	simple stem=spanish case=fold accents=preserve maxtoken=2692	
+stop_spanish	pdb.simple('stopwords_language=Spanish')	simple stop=spanish case=fold accents=preserve maxtoken=2692	
+stem_swedish	pdb.simple('stemmer=swedish')	simple stem=swedish case=fold accents=preserve maxtoken=2692	
+stop_swedish	pdb.simple('stopwords_language=Swedish')	simple stop=swedish case=fold accents=preserve maxtoken=2692	
+stem_tamil	pdb.simple('stemmer=tamil')	simple stem=tamil case=fold accents=preserve maxtoken=2692	
+stop_tamil	pdb.simple('stopwords_language=Tamil')	simple stop=tamil case=fold accents=preserve maxtoken=2692	
+stem_turkish	pdb.simple('stemmer=turkish')	simple stem=turkish case=fold accents=preserve maxtoken=2692	
+stop_turkish	pdb.simple('stopwords_language=Turkish')	simple stop=turkish case=fold accents=preserve maxtoken=2692	
+stop_english_french	pdb.simple('stopwords_language=English,French')	simple stop=english,french case=fold accents=preserve maxtoken=2692	
+ascii_folding	pdb.simple('ascii_folding=true')	simple case=fold accents=ascii maxtoken=2692	
+alpha_num_only	pdb.simple('alpha_num_only=true')	simple alnum_only=on case=fold accents=preserve maxtoken=2692	
+remove_short_3	pdb.simple('remove_short=3')	simple mintoken=3 case=fold accents=preserve maxtoken=2692	
+remove_long_10	pdb.simple('remove_long=10')	simple case=fold accents=preserve maxtoken=10 long=discard	
+no_lowercase	pdb.simple('lowercase=false')	simple case=preserve accents=preserve maxtoken=2692	

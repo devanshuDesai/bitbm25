@@ -1,0 +1,57 @@
+{"text": "The quick brown fox jumps over the lazy dog.", "tokens": ["th", "the", "the ", "the q"]}
+{"text": "I am running; they ran, he runs, she will run tomorrow!", "tokens": ["i ", "i a", "i am", "i am "]}
+{"text": "This is the house that Jack built, and these are its rooms.", "tokens": ["th", "thi", "this", "this "]}
+{"text": "Café naïve coöperate résumé déjà-vu Straße ﬁnance Œuvre", "tokens": ["ca", "caf", "café", "café "]}
+{"text": "The café at 9pm! Price: $9.99, 50% off (limited).", "tokens": ["th", "the", "the ", "the c"]}
+{"text": "  token with whitespace   ", "tokens": ["  ", "  t", "  to", "  tok"]}
+{"text": "A supersupersuperlong token and an a I x", "tokens": ["a ", "a s", "a su", "a sup"]}
+{"text": "Hello world! Hello, WORLD? hello-world hello_world", "tokens": ["he", "hel", "hell", "hello"]}
+{"text": "wi-fi l'amour can't 3.14 1,000 a.b x:y foo_bar U.S.A. e-mail@example.com", "tokens": ["wi", "wi-", "wi-f", "wi-fi"]}
+{"text": "Les étés français étaient là, où ça ? Le chat et le renard.", "tokens": ["le", "les", "les ", "les é"]}
+{"text": "Der schnelle braune Fuchs springt über den faulen Hund. Häuser Bäume", "tokens": ["de", "der", "der ", "der s"]}
+{"text": "Rychlá hnědá liška skáče přes líného psa. Hrady městech ženami", "tokens": ["ry", "ryc", "rych", "rychl"]}
+{"text": "Szybki brązowy lis przeskakuje nad leniwym psem. Książkami miastach", "tokens": ["sz", "szy", "szyb", "szybk"]}
+{"text": "Быстрая коричневая лиса прыгает через ленивую собаку. Дома", "tokens": ["бы", "быс", "быст", "быстр"]}
+{"text": "Η γρήγορη καφέ αλεπού πηδά πάνω από τον τεμπέλη σκύλο. ΟΔΟΣ", "tokens": ["η ", "η γ", "η γρ", "η γρή"]}
+{"text": "El rápido zorro marrón salta sobre el perro perezoso. Niños", "tokens": ["el", "el ", "el r", "el rá"]}
+{"text": "O rápido raposo castanho salta sobre o cão preguiçoso.", "tokens": ["o ", "o r", "o rá", "o ráp"]}
+{"text": "La volpe marrone veloce salta sopra il cane pigro.", "tokens": ["la", "la ", "la v", "la vo"]}
+{"text": "De snelle bruine vos springt over de luie hond. Huizen", "tokens": ["de", "de ", "de s", "de sn"]}
+{"text": "Den snabba bruna räven hoppar över den lata hunden.", "tokens": ["de", "den", "den ", "den s"]}
+{"text": "Den raske brune reven hopper over den late hunden.", "tokens": ["de", "den", "den ", "den r"]}
+{"text": "Den hurtige brune ræv springer over den dovne hund.", "tokens": ["de", "den", "den ", "den h"]}
+{"text": "Nopea ruskea kettu hyppää laiskan koiran yli. Taloissa", "tokens": ["no", "nop", "nope", "nopea"]}
+{"text": "A gyors barna róka átugrik a lusta kutyán. Házakban", "tokens": ["a ", "a g", "a gy", "a gyo"]}
+{"text": "Vulpea maro rapidă sare peste câinele leneș.", "tokens": ["vu", "vul", "vulp", "vulpe"]}
+{"text": "Hızlı kahverengi tilki tembel köpeğin üzerinden atlar. Evlerde", "tokens": ["hı", "hız", "hızl", "hızlı"]}
+{"text": "الثعلب البني السريع يقفز فوق الكلب الكسول", "tokens": ["ال", "الث", "الثع", "الثعل"]}
+{"text": "விரைவான பழுப்பு நரி சோம்பேறி நாயின் மேல் குதிக்கிறது", "tokens": ["வி", "விர", "விரை", "விரைவ"]}
+{"text": "中华人民共和国成立于1949年。我来到北京清华大学", "tokens": ["中华", "中华人", "中华人民", "中华人民共"]}
+{"text": "我们中出了一个叛徒，南京市长江大桥", "tokens": ["我们", "我们中", "我们中出", "我们中出了"]}
+{"text": "漢字簡化 繁體中文 臺灣 計算機 软件 鼠标", "tokens": ["漢字", "漢字簡", "漢字簡化", "漢字簡化 "]}
+{"text": "東京都に住んでいます。すもももももももものうち", "tokens": ["東京", "東京都", "東京都に", "東京都に住"]}
+{"text": "ｶﾀｶﾅ ﾃｽﾄ ＡＢＣ　全角スペース", "tokens": ["ｶﾀ", "ｶﾀｶ", "ｶﾀｶﾅ", "ｶﾀｶﾅ "]}
+{"text": "日本語の形態素解析を行うことができます。関西国際空港", "tokens": ["日本", "日本語", "日本語の", "日本語の形"]}
+{"text": "한국어 형태소 분석기 테스트입니다. 서울특별시", "tokens": ["한국", "한국어", "한국어 ", "한국어 형"]}
+{"text": "아버지가방에들어가신다", "tokens": ["아버", "아버지", "아버지가", "아버지가방"]}
+{"text": "ภาษาไทยง่ายนิดเดียว สวัสดีครับ", "tokens": ["ภา", "ภาษ", "ภาษา", "ภาษาไ"]}
+{"text": "ພາສາລາວ ສະບາຍດີ", "tokens": ["ພາ", "ພາສ", "ພາສາ", "ພາສາລ"]}
+{"text": "PigCaféFactory2 HTTPServer getX2y snake_case_identifier kebab-case-name", "tokens": ["pi", "pig", "pigc", "pigca"]}
+{"text": "fn main() { let x_value = parseJSON(inputStr); return HTTP2Client::new(); }", "tokens": ["fn", "fn ", "fn m", "fn ma"]}
+{"text": "XMLHttpRequest iOS16 v2Beta camelCaseWord SCREAMING_SNAKE", "tokens": ["xm", "xml", "xmlh", "xmlht"]}
+{"text": "I ❤️ 🍕 pizza 👩‍💻 coder 🇯🇵 flag ⭐️ © ®", "tokens": ["i ", "i ❤", "i ❤️", "i ❤️ "]}
+{"text": "emoji at end 🎉 and 😀😃😄 in a row", "tokens": ["em", "emo", "emoj", "emoji"]}
+{"text": "a b c　d e f", "tokens": ["a ", "a b", "a b ", "a b c"]}
+{"text": "x ́y z ͣͤ w", "tokens": ["x ", "x ́", "x ́y", "x ́y "]}
+{"text": "Ⓜ ① ½ ﬁ ß ẞ Æ œ ŉ", "tokens": ["ⓜ ", "ⓜ ①", "ⓜ ① ", "ⓜ ① ½"]}
+{"text": "c++ c# .net node.js f(x)=y+1 a+b 3+4=7", "tokens": ["c+", "c++", "c++ ", "c++ c"]}
+{"text": "!!! ... --- ??? ***", "tokens": ["!!", "!!!", "!!! ", "!!! ."]}
+{"text": "", "tokens": []}
+{"text": "   ", "tokens": ["  ", "   "]}
+{"text": "short ab abc abcd abcde", "tokens": ["sh", "sho", "shor", "short"]}
+{"text": "UPPER lower MiXeD Title", "tokens": ["up", "upp", "uppe", "upper"]}
+{"text": "123 456.789 1st 2nd 3rd 4th", "tokens": ["12", "123", "123 ", "123 4"]}
+{"text": "über-cool naïveté façade jalapeño", "tokens": ["üb", "übe", "über", "über-"]}
+{"text": "Hello\tTab\\nNewline", "tokens": ["he", "hel", "hell", "hello"]}
+{"text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "tokens": ["xx", "xxx", "xxxx", "xxxxx"]}
+{"text": "word yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy end", "tokens": ["wo", "wor", "word", "word "]}

@@ -798,8 +798,10 @@ mod tests {
 
     #[test]
     fn table_examples() {
+        // typed: a dependency's PartialEq impls (tantivy-stemmers' precis-core) make a bare [] ambiguous
+        let none: [(u32, u32); 0] = [];
         // "t1 _ t3" on t1 t1 t3: Ordered's only minimal interval is [1, 2], with no gap
-        assert_eq!(on(&gaps(1, 1, Ordered(vec![t("t1"), t("t3")])), "t1 t1 t3"), []);
+        assert_eq!(on(&gaps(1, 1, Ordered(vec![t("t1"), t("t3")])), "t1 t1 t3"), none);
         assert_eq!(on(&gaps(1, 1, Ordered(vec![t("t1"), t("t3")])), "t1 x t3"), [(0, 2)]);
         // t1 NEAR/0 [t1 t2] on t1 t2: the disjoint form
         assert_eq!(on(&gaps(0, 0, Unordered(vec![t("t1"), Or(vec![t("t1"), t("t2")])])), "t1 t2"), [(0, 1)]);
@@ -807,37 +809,37 @@ mod tests {
         // "a _ b __ c", left-nested
         let s = gaps(2, 2, Ordered(vec![gaps(1, 1, Ordered(vec![t("a"), t("b")])), t("c")]));
         assert_eq!(on(&s, "a x b x x c"), [(0, 5)]);
-        assert_eq!(on(&s, "a x b x c"), []);
+        assert_eq!(on(&s, "a x b x c"), none);
         // "a _ b"~1: one shared budget with a floor
         let s = gaps(1, 2, Ordered(vec![t("a"), t("b")]));
-        assert_eq!(on(&s, "a b"), []);
+        assert_eq!(on(&s, "a b"), none);
         assert_eq!(on(&s, "a x x b"), [(0, 3)]);
-        assert_eq!(on(&s, "a x x x b"), []);
+        assert_eq!(on(&s, "a x x x b"), none);
         // Unordered may overlap; structurally equal children take distinct intervals
         assert_eq!(on(&Unordered(vec![t("a"), Or(vec![t("a"), t("b")])]), "a"), [(0, 0)]);
-        assert_eq!(on(&Unordered(vec![t("a"), t("a")]), "a"), []);
+        assert_eq!(on(&Unordered(vec![t("a"), t("a")]), "a"), none);
         assert_eq!(on(&Unordered(vec![t("a"), t("a")]), "a x a"), [(0, 2)]);
         // relations
         let ab = || gaps(0, 5, Unordered(vec![t("a"), t("b")]));
         assert_eq!(on(&Containing(b(ab()), b(t("c"))), "a c b"), [(0, 2)]);
-        assert_eq!(on(&NotContaining(b(ab()), b(t("c"))), "a c b"), []);
+        assert_eq!(on(&NotContaining(b(ab()), b(t("c"))), "a c b"), none);
         assert_eq!(on(&ContainedBy(b(t("c")), b(ab())), "a c b c"), [(1, 1)]);
         assert_eq!(on(&NotContainedBy(b(t("c")), b(ab())), "a c b c"), [(3, 3)]);
         assert_eq!(on(&Overlapping(b(ab()), b(gaps(0, 5, Unordered(vec![t("c"), t("d")])))), "a c b d"), [(0, 2)]);
         assert_eq!(on(&NonOverlapping(b(t("a")), b(t("b"))), "a b"), [(0, 0)]);
         assert_eq!(on(&Before(b(t("a")), b(t("b"))), "a b"), [(0, 0)]);
-        assert_eq!(on(&Before(b(t("a")), b(t("b"))), "b a"), []);
+        assert_eq!(on(&Before(b(t("a")), b(t("b"))), "b a"), none);
         assert_eq!(on(&After(b(t("a")), b(t("b"))), "b a"), [(1, 1)]);
-        assert_eq!(on(&Before(b(t("a")), b(t("a"))), "a"), []);
+        assert_eq!(on(&Before(b(t("a")), b(t("a"))), "a"), none);
         // `*` covers the extent, gaps included
         assert_eq!(on(&NotContaining(b(Whole), b(t("z"))), "a _ _ b"), [(0, 3)]);
-        assert_eq!(on(&NotContaining(b(Whole), b(t("a"))), "a _ _ b"), []);
+        assert_eq!(on(&NotContaining(b(Whole), b(t("a"))), "a _ _ b"), none);
         assert_eq!(on(&MaxWidth(3, b(ab())), "a x b"), [(0, 2)]);
-        assert_eq!(on(&MaxWidth(2, b(ab())), "a x b"), []);
+        assert_eq!(on(&MaxWidth(2, b(ab())), "a x b"), none);
         assert_eq!(on(&Window(PosFilter::FirstWords(2), b(t("a"))), "x a a"), [(1, 1)]);
         assert_eq!(on(&Window(PosFilter::LastWords(1), b(t("a"))), "x a a"), [(2, 2)]);
         assert_eq!(on(&AllAt(vec![Query::Term("a".into())]), "a"), [(0, 0)]);
-        assert_eq!(on(&Empty, "a"), []);
+        assert_eq!(on(&Empty, "a"), none);
     }
 
     /// Rows holding every child's term: the work grows with the positions, not their product

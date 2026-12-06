@@ -45,6 +45,7 @@ mod page;
 mod options_tests;
 mod scan;
 mod sql;
+mod synonyms;
 mod tinql;
 #[cfg(any(test, feature = "pg_test"))]
 mod tinql_tests;
