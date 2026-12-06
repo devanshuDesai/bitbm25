@@ -1984,3 +1984,54 @@ wave-3 plans and Postgres 18's sources, asked for blocking and minor findings an
   R-numbers) and checked the threshold, index-only, pending-delta, routing and partition-binding
   mechanisms against Postgres 18 and the wave-2 code without finding a silent wrong result. Verdict
   after the fixes: aligned by the author; no sixth round.
+
+## Lead decisions (2026-12-06, after round 5)
+
+These override the plan text where they differ. Builders ledger each one they apply as
+`Ruling (lead N)`.
+
+1. **No branch here ever touches `main`.** The user merges into `main`, at the very end. Wherever
+   the plan says `main`, read the lead's integration branches:
+   - "W3" is the head of `wave3` (= `wave2` + Covering's second merge + Query shape + Functions
+     parts A and B). `wave4` is cut from `wave3`; `piece-es-*` from `wave4` as written.
+   - "`wave4` merges to `main` after D6" becomes "`wave4` is final after D6; the lead asks the user
+     to merge". Nothing is pushed.
+   - Gate sides: `pre` = `main` at `741d794` (before the foundation; unchanged since). For wave 3
+     (G2), `prev` = the final `wave2` head and `head` = the `wave3` head. The lead names the exact
+     hashes at the go.
+2. **The bench lock is a directory.** `/Volumes/ExternalData/bench.lock` is taken with an atomic
+   `mkdir` and released with `rmdir`. Every session and `lab/vec/pg.sh` already use it that way. So
+   `bench/wave.py` uses `os.mkdir` (an existing lock waits, or aborts with a clear message) and
+   `os.rmdir` in a `finally` block, never `fcntl.flock`: a regular file there would block every other
+   session forever. The lead also holds `/Volumes/ExternalData/quiet.lock` during judged runs (other
+   sessions wait while it exists). `wave.py` refuses to start a judged run (any `--pairs` above 1)
+   unless `quiet.lock` exists, and says so.
+3. **G1 runs now; G2 waits for the lead's go.** G1 adds `--clients` (default `1,8`) and allows an
+   empty `--modules`. That lets the lead run the wave-2 gate with the same driver: sides `pre` =
+   `741d794`, `prev` = `found-ext-0b` `348c6ff`, `head` = the final `wave2`. Wave 1 had inconclusive
+   rows at 4 clients, so that rerun uses `--clients 1,4,8`. Name `judged_names`' count in
+   `test_judged_names` in terms of the client list so the test still pins 42 for `[1, 8]`.
+4. **Open item 1 (Docker for pg_search rows): accepted, with a condition.** The run uses only
+   images already on this machine. If `paradedb/paradedb` (or Lead's `planetscale/lead:1.0.6-pg18`)
+   isn't local, the report reads "not run", and the lead asks the user before any pull. The same
+   Docker window runs the Lead TAP tests (`t/030`, `t/031`, `t/032`, `t/033` with `LEAD_PORT`).
+   Docker is stopped afterwards.
+5. **Open item 2 (a Linux host): not now**, as recommended.
+6. **Open item 3 (CI): settled without pushing.** D5 writes the workflow and smoke-tests arm64 on
+   this Mac; nothing is pushed. When the lead asks the user to merge, it also asks whether to push
+   for CI. Publishing stays the user's release step.
+7. **Open item 4 (markers over 0.5% of planning): the recommendation stands.** If the markers cost
+   less than 2% of planning instructions and D6's wall-clock planning-heavy and join workloads pass,
+   ship them `SAFE` (a). Otherwise use (b). The wall-clock wave gate is the decisive one (spec §1).
+   The README states the measured ratio either way. This is the lead's call under the user's standing
+   rule (speed holds, or the feature goes behind a switch), not a user question.
+8. **Open item 5 (a switch that wins wall clock but costs instructions): the recommendation stands.**
+   Turn it on only with at least a 10% wall-clock gain on its own workload and no failed judged
+   workload. The README states both numbers. Not a user question.
+9. **The round-5 fixes were never re-reviewed.** Task C0 re-checks
+   `global_unindexed_leaf_refused` (a foreign-table partition, and `CREATE INDEX ON ONLY` with one
+   leaf left unattached, both pruned and unpruned). Task B0 re-checks the `TEST_NO_DSA` path: rows
+   and scores are bit for bit the serial plan's, and EXPLAIN shows no "Workers Launched". Each gets
+   its own ledger line.
+10. **Pgrx homes.** Part A clones `pgrx-an` (free since Functions part A ended) to `pgrx-es`, unless
+    Functions part B is using it at that point. In that case, ask the lead.
