@@ -166,3 +166,45 @@ Final: after the fix pass: pg18 `cargo pgrx test` 391/391, pg17 390/390, isolati
 Security review 3 (coordinator, after the fix pass), fixed test-first: the `_bound` twins are SQL-callable by anyone with any index oid; after I3 dropped their SELECT check, bound_field reads the descriptor (and, through snippets, df) with no privilege check. Ruling (the dispatcher's, "fall back to standalone"): the index definition and field settings may be read (public via pg_get_indexdef); row-derived data (df, statistics, the discovered jsonb path list) only for a caller who may SELECT the field (column-level) and whom RLS doesn't restrict, decided once per call site (`trusted` in `bound`); an untrusted path resolves through the index-level jsonb settings without consulting discovered paths; the rule is stated on docs/functions/internal.md.
 - bound_twins_without_select_score_standalone: a role with no SELECT on the table calling snippet_bound / highlight_bound directly gets the standalone results; through a view, right marks and standalone scoring; the owner gets the df choice. It passed at once (the I3 fix already gated df on may_select); RED shown by mutation (df gated on RLS alone: FAILED, "<b>rare</b>" vs "<b>common</b>"). The path change is defence in depth (the outcome was already the same analysis either way).
 - functions_tests 63/63 on pg18, 63 on pg17 after the change; every_function_has_page green.
+
+## Merge of wave2 ed045fb (Covering a152663 + "residuals through a view" regression tests)
+- Conflicts: src/lib.rs (pub use lines: ours + Covering's ArrayOp/RangeTest), pg/src/sql.rs (ours + Covering's window_value), pg/docs/errors/README.md (both sets of rows). No code conflict in part A's walks: Query gained no variant.
+- Integration: inspect.rs ERROR_PAGES regenerated (63 pages: Covering's agg-memory-exceeded, array-shape-unsupported, facet-top-invalid, facet-type-unsupported, json-path-not-indexed, numrange-too-wide, pushed-expression-error); docs/functions/facet.md written; internal.md names facet_transfn, facet_finalfn, window_value, and every_function_has_page treats a name internal.md lists as internal; llms.txt regenerated (numrange-unsupported has a page but no README row: summary written by hand).
+- Deferred Covering cases finished: index_info_caps_json_paths_and_lists_kinds (1,100 distinct keys: json_paths.count == MAX_JSON_PATHS == 1000, first 1000; numeric and range columns listed with their kinds) — green.
+- The 0b "bogus varno" planner bug I found arrives fixed with this merge (coordinator: e1707d1).
+Merged branch fc084d6 suites: engine `cargo test` 408/408, `--features oracle` 408/408, `cargo pgrx test` pg18 425/425, pg17 424/424, isolation 9/9 + TAP PASS on 18 and 17 (t/033 skipped: no LEAD_PORT).
+Task A15: baseline ed045fb (wave2 with Covering a152663; Covering's second merge had not landed), head fc084d6.
+
+## A15 gate (baseline wave2 ed045fb = W2 + Covering a152663; head fc084d6). Script /Volumes/ExternalData/gate-fn/gate.sh, outputs there.
+Engine (bench/det ab.py, fixed seeds, no ASLR; 250k-doc gate segment; segment open subtracted). The first pass ran one pass per workload (60-150M instructions against a ~2G-instruction open with +-1.5% noise: pairs spread +-10%, unjudgeable); re-run with REPS=60 (engine-reps.sh), 6 pairs each:
+| workload | B/A median | verdict (<= 1.010) |
+| or/top10 | 1.0002 | pass |
+| or/count | 1.0027 | pass |
+| and/top10 | 1.0005 | pass |
+| and/count | 1.0001 | pass |
+| phrase/top10 | 1.0002 | pass |
+| phrase/count | 1.0002 | pass |
+| build 250k (<= 1.03) | 1.0005 | pass |
+Extension (Query shape's single-user procedure: two copies of the release 18.7, `cargo pgrx install --release` of base and head, 100k Wikipedia docs, every file first through psql ON_ERROR_STOP, `STDIN=<wl>.sql postgres --single`, open file subtracted), 6 pairs:
+| workload | B/A median | verdict |
+| top10-or | 0.9980 | pass (<= 1.010) |
+| top10-and | 1.0115, then 0.9987 (8 pairs), 1.0009, 0.9987 | pass: in the first run every base count sat in a lower mode (633-639M vs 638-641M in every later run, both sides); three reruns agree |
+| count-or | 1.0006 | pass |
+| count-and | 0.9993 | pass |
+| plan-top10-or | 1.0000 | pass (<= 1.010) |
+| plan-top10-and | 1.0000 | pass |
+| plan-count-or | 0.9989 | pass |
+| plan-count-and | 1.0020 | pass |
+| build (REINDEX 100k, <= 1.03) | 1.0006 | pass |
+Task A15: Ruling: the extension gate's tables are one clean 100k Wikipedia table (no churned copy, no two-field/sparse tables) — part A edits no default path; Query shape's fuller tables are its Task 22's — low.
+Task A15: Ruling: the engine query workloads are judged on the REPS=60 rerun (the plan's command with one pass can't resolve 1% under the subtracted open) — none.
+Spec's added workloads (bench/functions.py timed; release server 28900 under bench.lock, head installed; db fn_gate, 250k Wikipedia docs (avg 1,458 bytes), positions on; 50 OR + 50 AND queries; 10 s each), reported against our default top 10 (not judged):
+| workload | 1 client qps (x top 10) | 8 clients qps (x top 10) |
+| top 10 | 14,396 (1.000) | 21,482 (1.000) |
+| + snippet(body) | 845 (0.059) | 4,127 (0.192) |
+| + snippets(body, max_num_chars => 50) | 801 (0.056) | 3,964 (0.185) |
+| + highlight(body) (bound) | 970 (0.067) | 4,980 (0.232) |
+| + highlight_ansi(body, 80) | 834 (0.058) | 4,293 (0.200) |
+| tokenize of a 10 kB text | 3,102 (0.215) | 19,168 (0.892) |
+pg_search counterparts are defined in bench/functions.py (PG_SEARCH) for the per-wave gate (ParadeDB isn't on the release server). The fn_gate database is left on the release server (drop it when convenient).
+Task A15: complete (judged: all pass)
