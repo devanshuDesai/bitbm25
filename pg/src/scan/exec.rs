@@ -556,7 +556,7 @@ impl Inner {
                 // SAFETY: a text datum.
                 unsafe { crate::row::text_of(q) }
             };
-            let parsed = crate::tinql::parse(&schema.fields[field as usize], &text).and_then(|(q, _)| q.matcher());
+            let parsed = crate::tinql::parse(&schema.fields[field as usize], &text).and_then(|(q, _)| crate::tinql::matcher(&schema.fields[field as usize], q));
             self.matchers[i] = Some(parsed.unwrap_or_else(|e| raise_engine(e, self.at(&text, i))));
         }
         let f = &schema.fields[field as usize];
@@ -609,7 +609,7 @@ impl Inner {
                 None => self.values.as_ref().unwrap()[leaf.query as usize].map(|(q, _)| unsafe { array_of(q) }.1.unwrap_or_default()).unwrap_or_default(),
             };
             let f = &schema.fields[field as usize];
-            let parsed = elems.iter().map(|e| crate::tinql::parse_element(f, e)).collect::<std::io::Result<Vec<_>>>().and_then(|qs| bitbm25::Query::Or(qs).matcher());
+            let parsed = elems.iter().map(|e| crate::tinql::parse_element(f, e)).collect::<std::io::Result<Vec<_>>>().and_then(|qs| crate::tinql::matcher(f, bitbm25::Query::Or(qs)));
             self.matchers[i] = Some(parsed.unwrap_or_else(|e| raise_engine(e, EngineAt::Other)));
         }
         let f = &schema.fields[field as usize];
@@ -1686,7 +1686,7 @@ fn nearest(want: impl Fn(&Inner) -> bool) -> Vec<*mut Inner> {
     }
 }
 
-fn unbound(what: &str) -> ! {
+pub(crate) fn unbound(what: &str) -> ! {
     crate::diag::Diag::new("score-unbound", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("{what} can't find the scan it belongs to"))
         .hint("Call bitbm25.score in the select list of the query that has the ==>; for a score per joined row, search inside a LATERAL subquery: .. CROSS JOIN LATERAL (SELECT .., bitbm25.score(ctid) FROM t WHERE col ==> outer.text ..)")
         .raise()

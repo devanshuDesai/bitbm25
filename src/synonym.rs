@@ -179,6 +179,9 @@ fn analyze(a: &Analyzer, without_stop: &Analyzer, text: &str, rule: usize) -> io
 ///   deduplicated by analyzed form (the typed words first, then rule order) and sorted by it;
 ///   an unmatched word becomes a quoted phrase of itself, and a stopword is dropped;
 /// - `All` juxtaposes the runs (AND), `Any` wraps them in one `[...]` (OR).
+///
+/// `interrupt` is asked every 4,096 steps (a rule loaded, a left-side length tried at a word);
+/// when it says true the call fails with `interrupted`.
 pub fn expand_synonyms(
     analyzer: &Analyzer,
     positions: bool,
@@ -186,7 +189,13 @@ pub fn expand_synonyms(
     rules: &[Option<&str>],
     mode: SynonymMode,
     max_alternatives: usize,
+    interrupt: &dyn Fn() -> bool,
 ) -> io::Result<String> {
+    let mut steps = 0u32;
+    let mut stop = || {
+        steps = steps.wrapping_add(1);
+        steps % 4096 == 0 && interrupt()
+    };
     let argument = |why: String, values: Vec<(&'static str, String)>| error("synonym-argument-invalid", why, values);
     if !MAX_ALTERNATIVES.contains(&max_alternatives) {
         return Err(argument(format!("max_alternatives is {max_alternatives}; it must be 1 to 4096"), vec![("max_alternatives", max_alternatives.to_string())]));
@@ -205,6 +214,9 @@ pub fn expand_synonyms(
     for (i, text) in rules.iter().enumerate() {
         let Some(text) = text else { continue };
         for rule in parse(text, i + 1)? {
+            if stop() {
+                return Err(crate::interrupted());
+            }
             let n = i + 1;
             let (lefts, rights, same) = match rule {
                 Rule::Same(terms) => (terms.clone(), terms, true),
@@ -248,9 +260,15 @@ pub fn expand_synonyms(
     };
     let mut at = 0;
     while at < tokens.len() {
+        if stop() {
+            return Err(crate::interrupted());
+        }
         let mut matched = None;
         // only the lengths some left side has, longest first; looked up by slice, nothing cloned
         for &len in lengths.iter().filter(|&&len| len <= tokens.len() - at) {
+            if stop() {
+                return Err(crate::interrupted());
+            }
             let Some(entry) = by_left.get(&terms[at..at + len]) else { continue };
             let typed = Alt { terms: terms[at..at + len].to_vec(), text: words[tokens[at].start..tokens[at + len - 1].end].to_string() };
             // the typed words first (their text wins), then the rules' distinct alternatives

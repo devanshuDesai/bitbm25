@@ -206,6 +206,19 @@ impl Query {
         crate::tin::parse_leaf(analyzer, gaps, text, opts)
     }
 
+    /// Whether the query needs positions: a phrase of other than one term, or a span. A search
+    /// over a field without positions refuses it (`phrase-needs-positions`), and a host matching
+    /// it row by row (`matcher`, which could answer it) refuses it alike.
+    pub fn is_positional(&self) -> bool {
+        match self {
+            Query::Phrase(ts) => ts.len() != 1,
+            Query::Span(_) => true,
+            Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().any(Query::is_positional),
+            Query::Not(q) | Query::Boost(q, _) | Query::Unscored { inner: q, .. } => q.is_positional(),
+            _ => false,
+        }
+    }
+
     /// What tests one row, from its text alone, against this query: the recheck a host runs when
     /// it has a row's text but no index. Its patterns are compiled once, here. It agrees with a
     /// search on every row, given the analyzer the row was indexed with. Fails as `check` does.

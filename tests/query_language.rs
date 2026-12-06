@@ -210,6 +210,30 @@ pub(crate) mod engine {
         assert_eq!(id(&e), "phrase-needs-positions");
     }
 
+    /// `Query::is_positional` is what the tree refuses on a field without positions, so a host
+    /// answering a query row by row refuses it alike (QL ruling 34).
+    #[test]
+    fn is_positional_is_the_positions_refusal() {
+        let (with, without) = (schema(1, PositionGaps::Collapse, true), schema(1, PositionGaps::Collapse, false));
+        let rows = oracle::random_rows(5, &with, 300);
+        let (a, b) = (vec![build_rows(&with, &rows)], vec![build_rows(&without, &rows)]);
+        let phrase = |ts: &[&str]| Query::Phrase(ts.iter().map(|t| t.to_string()).collect());
+        let mut r = Rng(0x9E3779B97F4A7C15);
+        let mut qs: Vec<Query> = (0..400).map(|_| query(&mut r)).collect();
+        qs.extend([phrase(&["t1"]), phrase(&["t1", "t2"]), Query::And(vec![Query::Term("t1".into()), phrase(&["t1", "t2"])]), Query::Boost(Box::new(phrase(&["t1", "t2"])), 2.0)]);
+        let (mut yes, mut no) = (0, 0);
+        for q in qs {
+            let leaf = Pred::Leaf { field: 0, query: q.clone(), weight: Weighting::Bm25 };
+            if Search::new(a.clone(), leaf.clone()).is_err() {
+                continue; // refused for another reason
+            }
+            let refused = Search::new(b.clone(), leaf).err().is_some_and(|e| id(&e) == "phrase-needs-positions");
+            assert_eq!(q.is_positional(), refused, "{q:?}");
+            *(if refused { &mut yes } else { &mut no }) += 1;
+        }
+        assert!(yes > 50 && no > 50, "{yes} positional, {no} not");
+    }
+
     /// Scoring patterns inside spans (hand-built; TINQL makes them unscored): under the additive
     /// rule an earlier pattern's term weighs 0 where a later one matches it again, which must not
     /// split structurally equal children of an `Unordered` into two groups.

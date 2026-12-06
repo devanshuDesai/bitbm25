@@ -242,11 +242,11 @@ pub(crate) fn parse(config: &str) -> io::Result<Analyzer> {
     f.alnum_only = keys.flag("alnum_only")?.unwrap_or(false);
     f.trim = keys.flag("trim")?.unwrap_or(false);
     if matches!(tok, Tokenizer::Ngram { .. } | Tokenizer::EdgeNgram { .. }) {
-        // these act on words; n-gram tokenizers emit grams (some all spaces), never dropped
-        let dropping = [("stop", !f.stop.is_empty()), ("stoplist", !f.stoplist.is_empty()), ("mintoken", f.min_token > 0), ("alnum_only", f.alnum_only), ("trim", f.trim)];
+        // these act on words; n-gram tokenizers emit grams (some all spaces), never dropped or cut
+        let dropping = [("stop", !f.stop.is_empty()), ("stoplist", !f.stoplist.is_empty()), ("mintoken", f.min_token > 0), ("alnum_only", f.alnum_only), ("trim", f.trim), ("long", f.long != Long::Split)];
         let stem = matches!(tok, Tokenizer::Ngram { .. }) && f.stem.is_some();
         if let Some((key, _)) = dropping.iter().find(|d| d.1).or(stem.then_some(&("stem", true))) {
-            return Err(invalid(config, Some(key), None, "n-gram tokenizers take no token-dropping filter (and ngram no stemmer)"));
+            return Err(invalid(config, Some(key), None, "n-gram tokenizers take no token-dropping filter or long-token policy (and ngram no stemmer)"));
         }
     }
     if let Some(&(key, value)) = keys.keys.first() {

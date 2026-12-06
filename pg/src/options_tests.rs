@@ -362,6 +362,9 @@ mod tests {
     field_refused!(search_trim_bad, "(body bitbm25_text_ops (search_trim = 'maybe'))", "invalid value for index option \"search_trim\": \"maybe\"");
     refused!(with_contradiction, "WITH (tokenizer = 'edge_ngram', ngram_min = 2, ngram_max = 3, stopwords = 'en')", "index option \"stopwords\" doesn't apply to tokenizer \"edge_ngram\"");
     refused!(with_ngram_without_ngram_tokenizer, "WITH (ngram_min = 2, ngram_max = 3)", "index option \"ngram_min\" doesn't apply to tokenizer \"unicode\"");
+    // grams are never cut: the long-token options do nothing on an n-gram field (cleanup-1 item 4)
+    refused!(ngram_long_tokens, "WITH (tokenizer = 'ngram', ngram_min = 2, ngram_max = 3, long_tokens = 'truncate')", "index option \"long_tokens\" doesn't apply to tokenizer \"ngram\"");
+    field_refused!(edge_ngram_max_token_bytes, "(body bitbm25_text_ops (tokenizer = 'edge_ngram', ngram_min = 2, ngram_max = 3, max_token_bytes = 100))", "index option \"max_token_bytes\" doesn't apply to tokenizer \"edge_ngram\"");
     refused!(reading_form_not_for_zh, "WITH (tokenizer = 'lindera_zh', lindera_reading_form = true)", "index option \"lindera_reading_form\" doesn't apply to tokenizer \"lindera_zh\"");
     refused!(regex_needs_pattern, "WITH (tokenizer = 'regex')", "tokenizer \"regex\" needs index option \"regex_pattern\"");
     refused!(ngram_needs_bounds, "WITH (tokenizer = 'ngram', ngram_min = 2)", "tokenizer \"ngram\" needs index options \"ngram_min\" and \"ngram_max\"");

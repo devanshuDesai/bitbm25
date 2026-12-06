@@ -2222,21 +2222,7 @@ impl<'q> Plan<'q> {
             Query::And(qs) if leaves(qs) => Shape::All(phrases(qs)),
             q => Shape::Tree(Node::new(q, &mut terms, &mut slot)),
         };
-        fn positional(n: &Node) -> bool {
-            match n {
-                Node::Term(_) | Node::Pos(PosNode::AnyTerm) => false,
-                Node::Pos(_) => true,
-                Node::And(kids) | Node::Or(kids) | Node::AtLeast { kids, .. } => kids.iter().any(positional),
-                Node::Not(kid) => positional(kid),
-                Node::All => false,
-            }
-        }
-        let positional = match &shape {
-            Shape::Any => false,
-            Shape::All(phrases) => !phrases.is_empty(),
-            Shape::Tree(node) => positional(node),
-        };
-        Plan { terms, n_pos, shape, positional }
+        Plan { terms, n_pos, shape, positional: q.is_positional() }
     }
 }
 

@@ -211,7 +211,9 @@ mod tests {
         Spi::run("CREATE TABLE j (id int, meta jsonb); INSERT INTO j SELECT i, jsonb_build_object('k' || i, 'v') FROM generate_series(1, 2000) i").unwrap();
         crate::descriptor::PUBLISHES.store(0, Relaxed);
         crate::build::FILES.store(0, Relaxed);
-        Spi::run("CREATE INDEX j_idx ON j USING bitbm25 (meta)").unwrap();
+        // (1,000 path columns of 2,000 values each are about 64 MB, counted since cleanup-1 item 3:
+        // room for them, so a cut here would be the discovery's)
+        Spi::run("SET LOCAL maintenance_work_mem = '256MB'; CREATE INDEX j_idx ON j USING bitbm25 (meta)").unwrap();
         assert_eq!(desc_of("j_idx").paths.len(), 1000);
         assert_eq!(crate::descriptor::PUBLISHES.load(Relaxed), 1, "the pre-pass's descriptor only");
         assert_eq!(crate::build::FILES.load(Relaxed), 1, "one build file");
@@ -1328,6 +1330,31 @@ mod tests {
             assert_eq!(rows(sql), off, "{sql}");
             Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
         }
+    }
+
+    /// avg(float8) raises 22003 where Postgres's transition (`float8_accum`) does: 1e200 and
+    /// -1e200 average to 0, but their running Σ(x−x̄)² passes f64::MAX; 1e150 and -1e150 don't
+    /// (cleanup-1 item 7).
+    #[pg_test]
+    fn float_avg_overflow_as_postgres() {
+        Spi::run("CREATE TABLE fa (body text, v float8); INSERT INTO fa VALUES ('x', 1e200), ('x', -1e200), ('y', 1e150), ('y', -1e150); CREATE INDEX ON fa USING bitbm25 (body, v)").unwrap();
+        for agg in ["avg(v)", "avg(DISTINCT v)"] {
+            let sql = format!("SELECT {agg} FROM fa WHERE body ==> 'x'");
+            assert!(plan_of(&sql).contains("bitbm25 count"), "{sql}");
+            let on = fields(&sql);
+            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
+            let off = fields(&sql);
+            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = on").unwrap();
+            assert_eq!(off[..2], ["22003", "value out of range: overflow"], "{sql}");
+            assert_eq!(on[..2], off[..2], "{sql}");
+            let sql = format!("SELECT {agg}::text FROM fa WHERE body ==> 'y'");
+            assert_eq!(Spi::get_one::<String>(&sql).unwrap().as_deref(), Some("0"), "{sql}");
+        }
+        // a float sum past f64::MAX from finite inputs overflows in every order (float8pl)
+        Spi::run("INSERT INTO fa VALUES ('z', 1e308), ('z', 1e308)").unwrap();
+        let sql = "SELECT sum(v) FROM fa WHERE body ==> 'z'";
+        assert!(plan_of(sql).contains("bitbm25 count"), "{sql}");
+        assert_eq!(fields(sql)[..2], ["22003", "value out of range: overflow"], "{sql}");
     }
 
     // ---- review fixes ----

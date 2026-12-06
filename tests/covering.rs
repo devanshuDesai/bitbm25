@@ -1233,6 +1233,23 @@ mod numeric_any {
     }
 
     #[test]
+    fn float_sums_carry_their_range() {
+        // a host checks Postgres's float overflow rules (float8pl, float8_accum) against the
+        // inputs' range: min and max in Postgres's order, -Infinity < finite < Infinity < NaN
+        let f = |xs: &[f64]| one_col(K::Float, xs.iter().map(|&x| Value::Float(x)).collect());
+        let range = |st: &AggState| format!("{:?} {:?}", st.min, st.max);
+        for st in states(&f(&[1e200, -1e200, 3.0, 0.0]), &[Agg::Sum(0), Agg::Avg(0), Agg::SumDistinct(0), Agg::AvgDistinct(0)]) {
+            assert_eq!(range(&st), "Some(Float(-1e200)) Some(Float(1e200))");
+        }
+        let st = states(&f(&[1.0, f64::INFINITY, f64::NEG_INFINITY]), &[Agg::Avg(0)]);
+        assert_eq!(range(&st[0]), "Some(Float(-inf)) Some(Float(inf))");
+        let st = states(&f(&[1.0, f64::NAN]), &[Agg::Sum(0)]);
+        assert_eq!(range(&st[0]), "Some(Float(1.0)) Some(Float(NaN))");
+        let st = states(&f(&[f64::INFINITY]), &[Agg::Sum(0)]);
+        assert_eq!(range(&st[0]), "Some(Float(inf)) Some(Float(inf))");
+    }
+
+    #[test]
     fn moments_at_mixed_scales() {
         // Σx at the largest display scale (2), Σx² at twice it; Postgres's maxScaleCount, the
         // finite inputs at the largest scale

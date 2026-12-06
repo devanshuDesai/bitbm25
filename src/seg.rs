@@ -2864,7 +2864,7 @@ struct BuildTerm {
 pub struct Builder {
     stop: Option<Box<dyn Fn() -> bool + Send>>, // the host's interrupt check
     meta: SegMeta,
-    held: usize, // heap bytes of the term names and postings held
+    held: usize, // heap bytes of the term names, postings and column values held
     order: Order,
     fields: Vec<FieldBuild>,
     text: String,                         // one row's terms, back to back, reused
@@ -2959,7 +2959,8 @@ impl Builder {
     pub fn memory_bytes(&self) -> usize {
         use std::mem::size_of;
         let fields: usize = self.fields.iter().map(|f| f.dl.capacity() * 4 + f.nulls.capacity() * 8 + f.ext.capacity() * 8).sum();
-        let rows = fields + self.ids.capacity() * size_of::<u64>();
+        let columns: usize = self.columns.iter().map(|c| c.2.capacity() * size_of::<Value>()).sum();
+        let rows = fields + columns + self.ids.capacity() * size_of::<u64>();
         let terms = self.terms.capacity() * (size_of::<(Vec<u8>, u32)>() + 1) + self.postings.capacity() * size_of::<BuildTerm>();
         let scratch = self.text.capacity() + self.spans.capacity() * size_of::<(std::ops::Range<usize>, u32, u16)>() + self.by_text.capacity() * 4;
         rows + terms + scratch + self.held
@@ -3130,7 +3131,9 @@ impl Builder {
         self.ids.push(id);
         let mut values = std::mem::take(&mut self.pending).into_iter();
         for c in &mut self.columns {
-            c.2.push(values.next().unwrap_or(Value::Null));
+            let v = values.next().unwrap_or(Value::Null);
+            self.held += crate::agg::heap(&v);
+            c.2.push(v);
         }
         for (f, field) in self.fields.iter_mut().enumerate() {
             let null = texts.get(f).is_none_or(Option::is_none);

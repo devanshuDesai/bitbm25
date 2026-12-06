@@ -171,7 +171,7 @@ unsafe fn evaluate(fcinfo: pg_sys::FunctionCallInfo, document: ::bitbm25::TextVa
     let at = match b.matchers.iter().position(|(t, _)| t == query) {
         Some(i) => i,
         None => {
-            let m = crate::tinql::parse(&b.field, query).and_then(|(q, _)| q.matcher());
+            let m = crate::tinql::parse(&b.field, query).and_then(|(q, _)| crate::tinql::matcher(&b.field, q));
             let m = m.unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: -1, relation: Some(b.relation), column: Some(b.leaf_column) }));
             if b.matchers.len() == 16 {
                 b.matchers.pop_back();

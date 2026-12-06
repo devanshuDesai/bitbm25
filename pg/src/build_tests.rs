@@ -60,6 +60,20 @@ mod tests {
         assert_matches_oracle("t", "body", "t_idx", &bitbm25::Query::Term("t1".into()), 50);
     }
 
+    /// A covered column's values count against the build's memory: 20,000 rows of one short word
+    /// and a 200-byte keyword hold 4 MB of keywords, which 1 MB of maintenance_work_mem cuts into
+    /// at least four segments (cleanup-1 item 3).
+    #[pg_test]
+    fn build_cuts_by_covered_values() {
+        Spi::run("CREATE TABLE wk (body text, k text); INSERT INTO wk SELECT 'w', lpad(g::text, 200, '0') FROM generate_series(1, 20000) g").unwrap();
+        Spi::run("SET maintenance_work_mem = '1MB'").unwrap();
+        crate::build::CUTS.store(0, std::sync::atomic::Ordering::Relaxed);
+        Spi::run("CREATE INDEX wk_idx ON wk USING bitbm25 (body, k bitbm25_keyword_ops)").unwrap();
+        let cuts = crate::build::CUTS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(cuts >= 4, "{cuts} cuts");
+        assert_eq!(manifest_of("wk_idx").segments.iter().map(|s| s.rows).sum::<u64>(), 20_000);
+    }
+
     #[pg_test]
     fn rows_added_in_any_order() {
         // ids inserted shuffled: heap order (ctids) is not id order, and no row version is dead

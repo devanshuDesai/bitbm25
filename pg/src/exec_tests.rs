@@ -122,6 +122,15 @@ mod tests {
         Spi::run("SELECT bitbm25.score(ctid) FROM t").unwrap();
     }
 
+    /// An order by the score of a table with no `==>` has nothing to score by: refused while
+    /// planning, whatever plan would run it and whether or not any row comes (cleanup-1 item 8;
+    /// a filter-only scan used to take the sort and raise only when a row came).
+    #[pg_test(error = "bitbm25.score can't find the scan it belongs to")]
+    fn score_order_without_search_refused() {
+        Spi::run("CREATE TABLE s (id int, body text); CREATE INDEX s_idx ON s USING bitbm25 (body, id)").unwrap();
+        Spi::run("EXPLAIN SELECT id FROM s WHERE id > 3 ORDER BY bitbm25.score(ctid) DESC LIMIT 5").unwrap();
+    }
+
     /// (packed ctid, score) rows of a statement returning ctid then score.
     fn direct(sql: &str) -> Vec<(u64, f32)> {
         Spi::connect(|c| {
