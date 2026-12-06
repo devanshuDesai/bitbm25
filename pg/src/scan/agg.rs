@@ -1162,6 +1162,11 @@ unsafe fn base(input: *mut pg_sys::RelOptInfo) -> Option<Base> {
         if private.tree.pred.has_residual() || private.tree.pred.has_json_typed_filter() {
             return None;
         }
+        // part B's scoring (a policy, a variant, max_score, explain_score) runs in the row scan:
+        // this scan's score is the default (a policy's call binds as the plain score_bound)
+        if private.scores.needs_execution() {
+            return None;
+        }
         // a numeric filter whose value isn't a constant exact at the column's scale would be True
         // in the engine's tree (Postgres rechecks it, but this scan has no heap qual): no path
         let exprs: Vec<*mut pg_sys::Node> = PgList::<pg_sys::Node>::from_pg(PgList::<pg_sys::Node>::from_pg((*cp).custom_private).get_ptr(1).unwrap_or(std::ptr::null_mut()).cast()).iter_ptr().collect();

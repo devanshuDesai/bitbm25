@@ -1291,8 +1291,9 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         others: Option<Others>,
         tree: &'a Tree,
         desc: &'a crate::descriptor::Descriptor,
-        /// The one `k1` and `b` every scored field has (NaN: they differ, or a jsonb path or
-        /// another index scores), found for the first call with options.
+        /// The one `k1` and `b` every scored field has (NaN: they differ, a jsonb path or another
+        /// index scores, or a join-bound `==>` may join the tree), found for the first call with
+        /// options.
         own: Option<(f32, f32)>,
         scores: Scores,
         /// The `explain_score_bound` calls bound in this pass: their V is set once every policy
@@ -1302,8 +1303,14 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
     }
     impl Cx<'_> {
         fn own(&mut self) -> (f32, f32) {
-            let (tree, desc) = (self.tree, self.desc);
+            let (tree, desc, rel) = (self.tree, self.desc, self.rel);
             *self.own.get_or_insert_with(|| {
+                // a join-bound ==> joins a parameterized scan's tree (with these scores) on a
+                // field whose k1 and b `tree` doesn't show
+                // SAFETY: the planner's relation.
+                if !unsafe { join_bound_indexes(rel) }.is_empty() {
+                    return (f32::NAN, f32::NAN);
+                }
                 let one = |get: fn(&crate::descriptor::FieldDesc) -> f64| {
                     let mut one = None;
                     for l in &tree.leaves {

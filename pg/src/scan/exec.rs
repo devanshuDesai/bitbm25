@@ -260,18 +260,27 @@ fn pinned_terms(tree: &crate::scan::pred::Tree, engine_idx: &[Option<usize>], va
     out
 }
 
-/// An external parameter's value (None: NULL), as `ExecEvalParamExtern` reads it.
-unsafe fn extern_param(pl: pg_sys::ParamListInfo, id: i32) -> Option<pg_sys::Datum> {
-    // SAFETY: the execution's parameter list.
+/// An external parameter's value (None: NULL), as `ExecEvalParamExtern` reads it: of the
+/// option's type `typ`, or refused as it refuses one (a PL/pgSQL record field's type may change
+/// between runs of a plan).
+unsafe fn extern_param(pl: pg_sys::ParamListInfo, id: i32, typ: pg_sys::Oid) -> Option<pg_sys::Datum> {
+    // SAFETY: the execution's parameter list; the fetch hook may raise, so it runs in a guard.
     unsafe {
         if pl.is_null() || id < 1 || id > (*pl).numParams {
             pgrx::error!("no value found for parameter {id}");
         }
         let mut work: pg_sys::ParamExternData = std::mem::zeroed();
         let prm = match (*pl).paramFetch {
-            Some(fetch) => fetch(pl, id, false, &mut work),
+            Some(fetch) => pg_sys::ffi::pg_guard_ffi_boundary(|| fetch(pl, id, false, &mut work)),
             None => (*pl).params.as_mut_ptr().add(id as usize - 1),
         };
+        if (*prm).ptype == pg_sys::InvalidOid {
+            pgrx::error!("no value found for parameter {id}");
+        }
+        if (*prm).ptype != typ {
+            let name = |t| std::ffi::CStr::from_ptr(pg_sys::format_type_be(t)).to_string_lossy().into_owned();
+            pgrx::ereport!(PgLogLevel::ERROR, PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH, format!("type of parameter {id} ({}) does not match that when preparing the plan ({})", name((*prm).ptype), name(typ)));
+        }
         (!(*prm).isnull).then_some((*prm).value)
     }
 }
@@ -703,7 +712,7 @@ impl Inner {
             let name = pg_sys::get_rel_name((*self.heap).rd_id);
             let table = if name.is_null() { String::new() } else { std::ffi::CStr::from_ptr(name).to_string_lossy().into_owned() };
             let pl = (*self.estate).es_param_list_info;
-            self.private.scores.resolve(&table, &mut |id| extern_param(pl, id))
+            self.private.scores.resolve(&table, &mut |id, typ| extern_param(pl, id, typ))
         }
     }
 

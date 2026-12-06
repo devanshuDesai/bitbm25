@@ -1489,6 +1489,66 @@ mod tests {
         assert!(plain.iter().zip(&got).all(|(a, b)| a.1 != b.1), "y (in 70% of rows) is elided: {plain:?} {got:?}");
     }
 
+    // ---- Final review ----
+
+    /// C1: an option's parameter is checked against the option's type, as ExecEvalParamExtern
+    /// checks one (a PL/pgSQL record field's type changes between runs of a generic plan).
+    #[pg_test]
+    fn option_parameter_type_checked() {
+        bound_tables();
+        Spi::run("SET LOCAL plan_cache_mode = force_generic_plan").unwrap();
+        for (opt, good, bad, typ) in [("k1", "1.5::real", "'abc'::text", "(real)"), ("term_add", "ARRAY['pie']", "'pie'::text", "(text[])")] {
+            let f = fields(&format!(
+                "DO $d$ DECLARE r record; BEGIN FOR i IN 1..2 LOOP
+                   IF i = 1 THEN SELECT {good} AS k INTO r; ELSE SELECT {bad} AS k INTO r; END IF;
+                   PERFORM bitbm25.score(ctid, dense_ratio => NULL, {opt} => r.k) FROM docs WHERE body ==> 'apple';
+                 END LOOP; END $d$"
+            ));
+            assert_eq!(f[0], "42804", "{opt}: {f:?}");
+            assert!(f[1].starts_with("type of parameter ") && f[1].ends_with(&format!("(text) does not match that when preparing the plan {typ}")), "{opt}: {f:?}");
+        }
+    }
+
+    /// I2: an aggregate ordered by a score under a policy is the row scan's (the aggregate scan
+    /// computes the default score).
+    #[pg_test]
+    fn aggregate_order_by_policy_score() {
+        variant_table();
+        Spi::run("CREATE TABLE va AS SELECT * FROM vr; CREATE INDEX va_idx ON va USING bitbm25 (body, id)").unwrap();
+        let agg = |score: &str| format!("SELECT array_agg(id ORDER BY {score} DESC, id)::text FROM va WHERE body ==> '{VQ}'");
+        let policy = agg("bitbm25.score(ctid, dense_ratio => 0.1)");
+        let got = Spi::get_one::<String>(&policy).unwrap();
+        Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
+        let want = Spi::get_one::<String>(&policy).unwrap();
+        assert_eq!(got, want);
+        assert_ne!(Spi::get_one::<String>(&agg("bitbm25.score(ctid)")).unwrap(), want, "the policy reorders");
+    }
+
+    /// I3: a `k1` equal to the relation's own leaves' stays when a join-bound `==>` (on a field
+    /// of another `k1`) joins the parameterized scan's tree: the scores are the inlined query's.
+    #[pg_test]
+    fn own_k1_with_a_join_leaf() {
+        Spi::run(
+            "CREATE TABLE pk (id int, title text, body text);
+             INSERT INTO pk SELECT g, CASE WHEN g % 2 = 0 THEN 'x y' ELSE 'x' END, 'apple' || repeat(' pie', g % 5) || CASE WHEN g % 3 = 0 THEN ' apple' ELSE '' END FROM generate_series(1, 60) g;
+             CREATE INDEX pk_idx ON pk USING bitbm25 (title, body bitbm25_text_ops (k1 = 2.0));
+             CREATE TABLE wq (q text); INSERT INTO wq VALUES ('apple'); ANALYZE pk; ANALYZE wq;
+             SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off",
+        )
+        .unwrap();
+        let bits = |v: Vec<(i32, f32)>| v.into_iter().map(|(i, s)| (i, s.to_bits())).collect::<Vec<_>>();
+        let joined = id_scores("SELECT p.id, bitbm25.score(p.ctid, dense_ratio => NULL, k1 => 1.2) FROM wq JOIN pk p ON p.body ==> wq.q WHERE p.title ==> 'x' ORDER BY p.id");
+        let inlined = id_scores("SELECT p.id, bitbm25.score(p.ctid, dense_ratio => NULL, k1 => 1.2) FROM pk p WHERE p.body ==> 'apple' AND p.title ==> 'x' ORDER BY p.id");
+        assert_eq!(inlined.len(), 60);
+        assert_eq!(bits(joined), bits(inlined));
+    }
+
+    /// Minor 5 (ruling B4): a NULL tid returns NULL, as the STRICT one-argument score does.
+    #[pg_test]
+    fn score_options_null_tid() {
+        assert_eq!(Spi::get_one::<bool>("SELECT bitbm25.score(NULL::tid, dense_ratio => 0.1) IS NULL").unwrap(), Some(true));
+    }
+
     // ---- Security review: max_score counts exactly the rows the query could return ----
 
     /// sec(id, body): row 1 holds the best `apple` score; with `rls`, a policy hides it from role

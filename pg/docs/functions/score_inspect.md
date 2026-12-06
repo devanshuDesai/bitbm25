@@ -35,4 +35,4 @@ SELECT * FROM bitbm25.score_inspect('posts_idx', 'the apple pie', dense_ratio =>
 
 ## Errors
 
-`field-ambiguous`, `field-unknown`, `query-syntax`, `score-option-out-of-range`, `score-option-conflict`.
+`field-ambiguous`, `field-unknown`, `permission-denied` (no SELECT on the field's column; a jsonb path under row-level security), `query-syntax`, `score-option-out-of-range`, `score-option-conflict`.

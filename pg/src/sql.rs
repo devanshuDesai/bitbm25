@@ -145,7 +145,9 @@ mod bitbm25 {
         term_add: default!(Option<pgrx::Array<&str>>, "NULL"),
         term_replace: default!(Option<pgrx::Array<&str>>, "NULL"),
     ) -> Option<f32> {
-        let _ = (tid, dense_ratio, k1, b, term_add, term_replace); // bound by the planner, never read here
+        let _ = (dense_ratio, k1, b, term_add, term_replace); // bound by the planner, never read here
+        // a NULL tid is NULL, as the STRICT one-argument score's (ruling B4)
+        tid?;
         crate::scan::exec::unbound_call("bitbm25.score")
     }
 

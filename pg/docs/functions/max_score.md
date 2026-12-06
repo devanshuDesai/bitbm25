@@ -31,4 +31,4 @@ FROM posts WHERE body ==> 'apple pie' ORDER BY bitbm25.score(ctid) DESC LIMIT 10
 
 ## Errors
 
-`score-unbound` outside a bitbm25 scan of the row's table; `score-without-search` when the table has no `==>`.
+`score-unbound` outside a bitbm25 scan of the row's table; `score-without-search` when the table has no `==>`; `query-unsupported` when its table's `==>` are on several bitbm25 indexes and a filter sits beside them.

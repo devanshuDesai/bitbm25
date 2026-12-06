@@ -170,15 +170,15 @@ impl Scores {
     }
 
     /// The execution's scoring (spec "Scoring controls": parameters are checked when the scan
-    /// starts): each option's value, a parameter's read by `param` (None: NULL); every policy
-    /// written must agree (`score-options-differ`, naming `table`), values within their domains
-    /// (`score-option-out-of-range`), and `term_add` not beside `term_replace`.
-    pub(crate) fn resolve(&self, table: &str, param: &mut dyn FnMut(i32) -> Option<pg_sys::Datum>) -> Resolved {
-        fn num(o: &Opt<f32>, name: &str, param: &mut dyn FnMut(i32) -> Option<pg_sys::Datum>) -> Option<f32> {
+    /// starts): each option's value, a parameter's read by `param` as the option's type (None:
+    /// NULL); every policy written must agree (`score-options-differ`, naming `table`), values
+    /// within their domains (`score-option-out-of-range`), and `term_add` not beside `term_replace`.
+    pub(crate) fn resolve(&self, table: &str, param: &mut dyn FnMut(i32, pg_sys::Oid) -> Option<pg_sys::Datum>) -> Resolved {
+        fn num(o: &Opt<f32>, name: &str, param: &mut dyn FnMut(i32, pg_sys::Oid) -> Option<pg_sys::Datum>) -> Option<f32> {
             let v = match o {
                 Opt::Null => None,
                 Opt::Value(v) => Some(*v),
-                Opt::Param(p) => param(*p).map(real),
+                Opt::Param(p) => param(*p, pg_sys::FLOAT4OID).map(real),
             };
             if let Some(v) = v {
                 check_domain(name, v);
@@ -195,7 +195,7 @@ impl Scores {
                 let v = match o {
                     Opt::Null => None,
                     Opt::Value(v) => Some(v.clone()),
-                    Opt::Param(n) => param(*n).map(texts),
+                    Opt::Param(n) => param(*n, pg_sys::TEXTARRAYOID).map(texts),
                 };
                 if slot == 1 { policies[i].1 = v } else { policies[i].2 = v }
             }
