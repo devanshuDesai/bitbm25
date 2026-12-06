@@ -368,7 +368,7 @@ unsafe fn preds_for(s: *mut CountState, inner: &CountInner, values: &[Option<(pg
     // SAFETY: our node's open relations.
     let relation = unsafe { Some(((*(*s).heap).rd_id, (*(*s).index).rd_id)) };
     let impure = view.impure();
-    let pred_of = |tree: &crate::scan::pred::Tree| crate::scan::exec::engine_pred(tree, values, &view.desc, &schema, &impure, &inner.carets, (*s).css.ss.ps.state, relation);
+    let pred_of = |tree: &crate::scan::pred::Tree| crate::scan::exec::engine_pred(tree, values, &view.desc, &schema, &impure, &inner.carets, (*s).css.ss.ps.state, relation, None);
     let (pred, _, _, texts) = pred_of(&inner.private.tree);
     let aggs = asked
         .iter()

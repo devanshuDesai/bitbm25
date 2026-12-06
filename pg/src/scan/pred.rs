@@ -93,7 +93,8 @@ pub(crate) enum PlanPred {
     Leaf(u16),
     /// A `==>` on a jsonb path not discovered at planning; resolved at execution.
     Absent(u16),
-    Filter { kind: FilterKind, col: u16, arg: u16, json_typed: bool },
+    /// `col` is a column of source `src`'s descriptor (0: the scan's index).
+    Filter { kind: FilterKind, col: u16, arg: u16, json_typed: bool, src: u8 },
     Residual { clause: u16, rule: Rule },
     True,
     False,
@@ -174,6 +175,9 @@ pub(crate) struct Built {
     pub(crate) exprs: Vec<*mut pg_sys::Node>,
     /// Each leaf's `==>` expression, for the qual rewrite (`equal()` matching).
     pub(crate) leaf_exprs: Vec<*mut pg_sys::Node>,
+    /// Each residual's clause (by `Residual.clause`) and its restriction's security level, for
+    /// bitmap sources (planning only).
+    pub(crate) residual_nodes: Vec<(*mut pg_sys::Node, u32)>,
 }
 
 /// The context of a build.
@@ -188,6 +192,8 @@ struct Ctx<'a> {
     out: Built,
     /// dis-max tie-breaker rewrites around the walk now (each copies its subtree)
     tie_depth: u32,
+    /// The security level of the restriction walked now.
+    level: u32,
 }
 
 /// A covered column an expression is: its engine column, its kind (an array's element kind; a
@@ -240,6 +246,16 @@ fn too_many_leaves(n: usize) -> ! {
     crate::diag::Diag::new("query-too-many-leaves", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("a table's restrictions may hold {MAX_LEAVES} ==> leaves (dis-max tie-breaker copies included), not {n}"))
         .hint("Use fewer ==> on the table, or a dis-max with tie_breaker 0 (no copies); several words in one ==> are one leaf.")
         .raise()
+}
+
+/// Source `k` of a scan (its indexes and bitmaps, `n` in all) as a plan number: past 256 is
+/// refused, never wrapped onto another source.
+pub(crate) fn source_number(k: usize, n: usize) -> u8 {
+    u8::try_from(k).unwrap_or_else(|_| {
+        crate::diag::Diag::new("query-too-many-leaves", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("a scan may combine 256 indexes; this table's restrictions need {n}"))
+            .hint("Put the searched columns in fewer bitbm25 indexes: one index holds many columns.")
+            .raise()
+    })
 }
 
 /// `n` as a plan number; one past u16 is refused, never wrapped.
@@ -344,6 +360,7 @@ impl<'a> Ctx<'a> {
         // SAFETY: deparsing a planner expression for display.
         let text = unsafe { deparse(self.root, self.rel, n) };
         self.out.tree.residuals.push(text);
+        self.out.residual_nodes.push((n, self.level));
         PlanPred::Residual { clause: n16(self.out.tree.residuals.len() - 1, "restrictions"), rule }
     }
 
@@ -368,7 +385,7 @@ impl<'a> Ctx<'a> {
                 }
             };
             if let Some(t) = t {
-                found = Some((k as u8, t));
+                found = Some((source_number(k, self.others.len() + 1), t));
                 break;
             }
         }
@@ -379,6 +396,49 @@ impl<'a> Ctx<'a> {
     /// Source `k`'s descriptor.
     fn source_desc(&self, k: u8) -> &'a Descriptor {
         if k == 0 { self.desc } else { self.others[k as usize - 1].1 }
+    }
+
+    /// A filter atom built on the first source whose covered columns hold one of its operands
+    /// (the scan's index first, then the plan's others: leaves on several indexes, filter
+    /// sources), its filters marked with that source.
+    unsafe fn on_source(&mut self, n: *mut pg_sys::Node, build: impl Fn(&mut Self, *mut pg_sys::Node) -> PlanPred) -> PlanPred {
+        if self.others.is_empty() {
+            return build(self, n);
+        }
+        // SAFETY: planner nodes, read by their tags; `covered` only reads.
+        let k = unsafe {
+            let ops: Vec<*mut pg_sys::Node> = match tag(n) {
+                pg_sys::NodeTag::T_OpExpr => PgList::<pg_sys::Node>::from_pg((*n.cast::<pg_sys::OpExpr>()).args).iter_ptr().collect(),
+                pg_sys::NodeTag::T_ScalarArrayOpExpr => PgList::<pg_sys::Node>::from_pg((*n.cast::<pg_sys::ScalarArrayOpExpr>()).args).iter_ptr().take(1).collect(),
+                pg_sys::NodeTag::T_NullTest => vec![(*n.cast::<pg_sys::NullTest>()).arg.cast()],
+                pg_sys::NodeTag::T_FuncExpr => PgList::<pg_sys::Node>::from_pg((*n.cast::<pg_sys::FuncExpr>()).args).iter_ptr().take(1).collect(),
+                _ => vec![n],
+            };
+            let main = (self.index, self.desc);
+            let k = (0..=self.others.len()).find(|&k| {
+                (self.index, self.desc) = if k == 0 { main } else { self.others[k - 1] };
+                ops.iter().any(|&o| self.covered(o).is_ok())
+            });
+            (self.index, self.desc) = main;
+            k.unwrap_or(0)
+        };
+        if k == 0 {
+            return build(self, n);
+        }
+        let main = (self.index, self.desc);
+        (self.index, self.desc) = self.others[k - 1];
+        let mut p = build(self, n);
+        (self.index, self.desc) = main;
+        fn mark(p: &mut PlanPred, k: u8) {
+            match p {
+                PlanPred::Filter { src, .. } => *src = k,
+                PlanPred::And(v) | PlanPred::Or(v) | PlanPred::DisMax(v) => v.iter_mut().for_each(|c| mark(c, k)),
+                PlanPred::Not(c) => mark(c, k),
+                _ => {}
+            }
+        }
+        mark(&mut p, source_number(k, self.others.len() + 1));
+        p
     }
 
     /// Whether `n` is a value the scan can evaluate once at its start: no Var of any level, no
@@ -447,14 +507,14 @@ impl<'a> Ctx<'a> {
             let n = strip(n);
             match tag(n) {
                 pg_sys::NodeTag::T_OpExpr if self.ops.has((*n.cast::<pg_sys::OpExpr>()).opno) => self.leaf(n),
-                pg_sys::NodeTag::T_OpExpr => self.op_filter(n),
+                pg_sys::NodeTag::T_OpExpr => self.on_source(n, |c, n| c.op_filter(n)),
                 pg_sys::NodeTag::T_ScalarArrayOpExpr if self.ops.has((*n.cast::<pg_sys::ScalarArrayOpExpr>()).opno) => self.any_leaf(n),
-                pg_sys::NodeTag::T_ScalarArrayOpExpr => self.in_filter(n),
-                pg_sys::NodeTag::T_NullTest => self.null_test(n),
-                pg_sys::NodeTag::T_Var => self.column_filter(n, FilterKind::Cmp(CmpOp::Eq), None, Some(true)),
+                pg_sys::NodeTag::T_ScalarArrayOpExpr => self.on_source(n, |c, n| c.in_filter(n)),
+                pg_sys::NodeTag::T_NullTest => self.on_source(n, |c, n| c.null_test(n)),
+                pg_sys::NodeTag::T_Var => self.on_source(n, |c, n| c.column_filter(n, FilterKind::Cmp(CmpOp::Eq), None, Some(true))),
                 pg_sys::NodeTag::T_FuncExpr if Some((*n.cast::<pg_sys::FuncExpr>()).funcid) == crate::scan::shape::dismax_oid() => self.dismax(n),
                 pg_sys::NodeTag::T_FuncExpr if crate::scan::shape::match_bound_oids().is_some_and(|m| m.contains(&(*n.cast::<pg_sys::FuncExpr>()).funcid)) => self.bound_leaf(n),
-                pg_sys::NodeTag::T_FuncExpr => self.range_test(n),
+                pg_sys::NodeTag::T_FuncExpr => self.on_source(n, |c, n| c.range_test(n)),
                 _ => self.unrecognized(n),
             }
         }
@@ -749,12 +809,12 @@ impl<'a> Ctx<'a> {
     /// The filter `kind` on `c` with value `val`, or a residual when `val` is a constant the index
     /// can't represent (a numeric not at the column's scale).
     unsafe fn push_filter(&mut self, n: *mut pg_sys::Node, kind: FilterKind, c: &Col, val: *mut pg_sys::Node) -> PlanPred {
-        let f = PlanPred::Filter { kind, col: c.col, arg: 0, json_typed: c.json_typed };
+        let f = PlanPred::Filter { kind, col: c.col, arg: 0, json_typed: c.json_typed, src: 0 };
         // SAFETY: a planner expression.
         if unsafe { const_converts(&f, val, self.desc) } == Some(false) {
             return self.residual(n, Rule::NumericConstantNotAtScale);
         }
-        PlanPred::Filter { kind, col: c.col, arg: self.expr(val), json_typed: c.json_typed }
+        PlanPred::Filter { kind, col: c.col, arg: self.expr(val), json_typed: c.json_typed, src: 0 }
     }
 
     /// The comparison `op` (column side on its left, `val` on its right) on `c`, if it is the
@@ -835,7 +895,7 @@ impl<'a> Ctx<'a> {
                 let Some(pattern) = const_text(val_side) else { return self.residual(n, Rule::Unrecognized) };
                 let Some(prefix) = pattern.strip_suffix('%').filter(|p| !p.contains(['%', '_', '\\'])) else { return self.residual(n, Rule::Unrecognized) };
                 let arg = self.expr(make_text_const(prefix));
-                return PlanPred::Filter { kind: FilterKind::Prefix, col: c.col, arg, json_typed: c.json_typed };
+                return PlanPred::Filter { kind: FilterKind::Prefix, col: c.col, arg, json_typed: c.json_typed, src: 0 };
             }
             let cmp = match self.compare(n, &c, op, val_side) {
                 Ok(cmp) => cmp,
@@ -911,7 +971,7 @@ impl<'a> Ctx<'a> {
                 return self.residual(n, Rule::NondeterministicCollation);
             }
             let arg = self.expr(right);
-            PlanPred::Filter { kind: FilterKind::In, col: c.col, arg, json_typed: c.json_typed }
+            PlanPred::Filter { kind: FilterKind::In, col: c.col, arg, json_typed: c.json_typed, src: 0 }
         }
     }
 
@@ -945,7 +1005,7 @@ impl<'a> Ctx<'a> {
             };
             let arg = PgList::<pg_sys::Node>::from_pg((*f).args).get_ptr(0);
             match arg.map(|a| self.covered(a)) {
-                Some(Ok(c)) if matches!(c.kind, ColumnKind::Range(_)) && !c.multi && c.bound.is_none() => PlanPred::Filter { kind: FilterKind::Test(test), col: c.col, arg: u16::MAX, json_typed: false },
+                Some(Ok(c)) if matches!(c.kind, ColumnKind::Range(_)) && !c.multi && c.bound.is_none() => PlanPred::Filter { kind: FilterKind::Test(test), col: c.col, arg: u16::MAX, json_typed: false, src: 0 },
                 _ => self.unrecognized(n),
             }
         }
@@ -965,7 +1025,7 @@ impl<'a> Ctx<'a> {
             // a jsonb path's sub-columns hold every row's `#>>` value (a row converted before the
             // path existed never had it); a typed one's impurity is True and rechecked
             let not_null = (*t).nulltesttype == pg_sys::NullTestType::IS_NOT_NULL;
-            let f = PlanPred::Filter { kind: FilterKind::IsNull, col: c.col, arg: u16::MAX, json_typed: c.json_typed };
+            let f = PlanPred::Filter { kind: FilterKind::IsNull, col: c.col, arg: u16::MAX, json_typed: c.json_typed, src: 0 };
             if not_null { PlanPred::Not(Box::new(f)) } else { f }
         }
     }
@@ -977,7 +1037,7 @@ impl<'a> Ctx<'a> {
             match self.covered(n) {
                 Ok(c) if c.kind == ColumnKind::Bool && !c.multi && c.bound.is_none() => {
                     let arg = self.expr(make_bool_const(value.unwrap_or(true)));
-                    PlanPred::Filter { kind, col: c.col, arg, json_typed: c.json_typed }
+                    PlanPred::Filter { kind, col: c.col, arg, json_typed: c.json_typed, src: 0 }
                 }
                 Ok(_) => self.residual(n, Rule::Unrecognized),
                 Err(rule) => self.residual(n, rule),
@@ -1085,7 +1145,7 @@ pub(crate) unsafe fn const_converts(f: &PlanPred, e: *mut pg_sys::Node, desc: &D
         let values = [(!(*c).constisnull).then(|| ((*c).constvalue, (*c).consttype))];
         // a filter parses no query: no fields
         let inp = Inputs { values: &values, desc, field_of: &|_| None, fields: &[] };
-        Some(filter(&PlanPred::Filter { kind: *kind, col: *col, arg: 0, json_typed: false }, &inp).is_some())
+        Some(filter(&PlanPred::Filter { kind: *kind, col: *col, arg: 0, json_typed: false, src: 0 }, &inp).is_some())
     }
 }
 
@@ -1113,6 +1173,24 @@ pub(crate) unsafe fn btree_cmp(op: pg_sys::Oid, ty: pg_sys::Oid) -> Option<CmpOp
         };
         Some(cmp)
     }
+}
+
+/// The constant query texts of the tree's leaves (each element of an `==> ANY` array), for
+/// planning's top-k test (`multi::nra_applies`); a text known only at execution is left out.
+pub(crate) unsafe fn const_texts(b: &Built) -> Vec<String> {
+    let mut out = Vec::new();
+    for l in b.tree.leaves.iter().filter(|l| l.in_tree) {
+        let Some(&e) = b.exprs.get(l.query as usize) else { continue };
+        // SAFETY: the tree's own expressions.
+        unsafe {
+            if l.array {
+                out.extend(const_text_array(e).unwrap_or_default());
+            } else {
+                out.extend(const_text(e));
+            }
+        }
+    }
+    out
 }
 
 unsafe fn const_text(n: *mut pg_sys::Node) -> Option<String> {
@@ -1258,8 +1336,8 @@ pub(crate) unsafe fn leaf_matches(index: *mut pg_sys::IndexOptInfo, left: *mut p
 /// The covered column `n` is, resolved as filters resolve it (`Ctx::covered`): for the aggregate
 /// scan's keys and arguments (plan revision A2, B7).
 pub(crate) unsafe fn covered_column(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, n: *mut pg_sys::Node) -> Result<Col, Rule> {
-    let out = Built { tree: Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }, exprs: Vec::new(), leaf_exprs: Vec::new() };
-    let cx = Ctx { root, rel, index, desc, others: &[], ops: MatchOps([pg_sys::InvalidOid; 2]), out, tie_depth: 0 };
+    let out = Built { tree: Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }, exprs: Vec::new(), leaf_exprs: Vec::new(), residual_nodes: Vec::new() };
+    let cx = Ctx { root, rel, index, desc, others: &[], ops: MatchOps([pg_sys::InvalidOid; 2]), out, tie_depth: 0, level: 0 };
     // SAFETY: the planner's structures and an expression of `rel`.
     unsafe { cx.covered(n) }
 }
@@ -1275,13 +1353,14 @@ pub(crate) unsafe fn build(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Rel
 /// `build` over a cover of indexes (leaves on several indexes, Tasks 16-17): each `==>` is a leaf
 /// of the first of `index`, `others` that holds its column.
 pub(crate) unsafe fn build_cover(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, others: &[(*mut pg_sys::IndexOptInfo, &Descriptor)], ops: MatchOps, extra: &[*mut pg_sys::RestrictInfo]) -> Built {
-    let mut cx = Ctx { root, rel, index, desc, others, ops, tie_depth: 0, out: Built { tree: Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }, exprs: Vec::new(), leaf_exprs: Vec::new() } };
+    let mut cx = Ctx { root, rel, index, desc, others, ops, tie_depth: 0, level: 0, out: Built { tree: Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }, exprs: Vec::new(), leaf_exprs: Vec::new(), residual_nodes: Vec::new() } };
     // SAFETY: the planner's restrictions for this relation.
     unsafe {
         let security = (*root).qual_security_level;
         let mut top = Vec::new();
         for r in PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo).iter_ptr() {
             let clause = (*r).clause.cast::<pg_sys::Node>();
+            cx.level = (*r).security_level;
             if security > 0 && (*r).security_level < security {
                 cx.register_nested_leaves(clause);
                 top.push(cx.residual(clause, Rule::SecurityQual));
@@ -1294,6 +1373,7 @@ pub(crate) unsafe fn build_cover(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sy
             top.push(p);
         }
         for &r in extra {
+            cx.level = (*r).security_level;
             top.push(cx.walk((*r).clause.cast()));
         }
         cx.out.tree.pred = PlanPred::And(top);
@@ -1310,8 +1390,8 @@ pub(crate) unsafe fn build_cover(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sy
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn build_filter(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, ops: MatchOps, clause: *mut pg_sys::Node, tree: &mut Tree, exprs: &mut Vec<*mut pg_sys::Node>) -> Result<PlanPred, Rule> {
     let empty = Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() };
-    let out = Built { tree: std::mem::replace(tree, empty), exprs: std::mem::take(exprs), leaf_exprs: Vec::new() };
-    let mut cx = Ctx { root, rel, index, desc, others: &[], ops, out, tie_depth: 0 };
+    let out = Built { tree: std::mem::replace(tree, empty), exprs: std::mem::take(exprs), leaf_exprs: Vec::new(), residual_nodes: Vec::new() };
+    let mut cx = Ctx { root, rel, index, desc, others: &[], ops, out, tie_depth: 0, level: 0 };
     // SAFETY: a planner expression of `rel`.
     let p = unsafe { cx.walk(clause) };
     (*tree, *exprs) = (cx.out.tree, cx.out.exprs);
@@ -1538,7 +1618,7 @@ impl Tree {
                     o.push(if matches!(p, PlanPred::Leaf(_)) { 4 } else { 5 });
                     o.extend_from_slice(&i.to_le_bytes())
                 }
-                PlanPred::Filter { kind, col, arg, json_typed } => {
+                PlanPred::Filter { kind, col, arg, json_typed, src } => {
                     o.push(6);
                     let (k, sub) = match kind {
                         FilterKind::Cmp(c) => (0, *c as u8),
@@ -1551,7 +1631,7 @@ impl Tree {
                         FilterKind::Bound { upper, op } => (7, *op as u8 | (*upper as u8) << 4),
                         FilterKind::Test(t) => (8, *t as u8),
                     };
-                    o.extend_from_slice(&[k, sub, *json_typed as u8]);
+                    o.extend_from_slice(&[k, sub, *json_typed as u8, *src]);
                     o.extend_from_slice(&col.to_le_bytes());
                     o.extend_from_slice(&arg.to_le_bytes());
                 }
@@ -1659,8 +1739,9 @@ impl Tree {
                         7 => FilterKind::Bound { upper: sub & 0x10 != 0, op: cmp[(sub & 0xf) as usize] },
                         _ => FilterKind::Test([RangeTest::IsEmpty, RangeTest::LowerInf, RangeTest::UpperInf][sub as usize]),
                     };
+                    let src = r.u8();
                     let (col, arg) = (r.u16(), r.u16());
-                    PlanPred::Filter { kind, col, arg, json_typed }
+                    PlanPred::Filter { kind, col, arg, json_typed, src }
                 }
                 7 => PlanPred::Residual { clause: r.u16(), rule: Rule::from_u8(r.u8()) },
                 8 => PlanPred::True,
@@ -1706,7 +1787,7 @@ impl Tree {
                 PlanPred::Not(c) => format!("Not({})", d(t, c)),
                 PlanPred::Leaf(i) => format!("Leaf {i}"),
                 PlanPred::Absent(i) => format!("Absent {i}"),
-                PlanPred::Filter { kind, col, json_typed, .. } => format!("Filter {kind:?} col {col}{}", if *json_typed { " json" } else { "" }),
+                PlanPred::Filter { kind, col, json_typed, src, .. } => format!("Filter {kind:?} col {col}{}{}", if *json_typed { " json" } else { "" }, if *src > 0 { format!(" src {src}") } else { String::new() }),
                 PlanPred::Residual { rule, .. } => format!("Residual({rule:?})"),
                 PlanPred::True => "True".into(),
                 PlanPred::False => "False".into(),

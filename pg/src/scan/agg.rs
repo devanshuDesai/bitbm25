@@ -1114,7 +1114,7 @@ unsafe fn note(paths: &[*mut pg_sys::CustomPath], n: NotPushed) {
 }
 
 unsafe fn note_text(paths: &[*mut pg_sys::CustomPath], text: String) {
-    crate::scan::plan::warn(format!("aggregate not pushed down: {text}"));
+    crate::scan::plan::warn(|| format!("aggregate not pushed down: {text}"));
     // SAFETY: our paths' private lists, whose first element is the Private.
     unsafe {
         for &cp in paths {

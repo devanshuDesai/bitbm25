@@ -67,6 +67,9 @@ mod tests {
     #[pg_test]
     fn ordered_top_k() {
         fill(10_000);
+        // the ordered scan's order (ties by id): where the LIMIT covers every match, a Sort over
+        // the unordered scan is as cheap (ruling 23's heap-order pricing) and orders ties its way
+        Spi::run("SET enable_sort = off").unwrap();
         for seed in 0..30 {
             let q = tin(seed, 3);
             let got = run(&format!("SELECT ctid, bitbm25.score(ctid) AS score FROM t WHERE body ==> '{q}' ORDER BY bitbm25.score(ctid) DESC LIMIT 10"));
@@ -132,6 +135,8 @@ mod tests {
     #[pg_test]
     fn param_and_generic_plan() {
         fill(3_000);
+        // one plan for both (the ordered scan: ties by id), whatever each estimate
+        Spi::run("SET enable_sort = off").unwrap();
         let constant = direct("SELECT ctid, bitbm25.score(ctid) AS score FROM t WHERE body ==> 't5 t6' ORDER BY 2 DESC LIMIT 20");
         assert!(!constant.is_empty());
         Spi::run("PREPARE q(text) AS SELECT ctid, bitbm25.score(ctid) AS score FROM t WHERE body ==> $1 ORDER BY 2 DESC LIMIT 20").unwrap();

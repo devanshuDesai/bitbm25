@@ -17,6 +17,7 @@ setup
 	INSERT INTO e3 (id, title, body) VALUES (1, 'red', 'apple one'), (2, 'red', 'apple two'), (3, 'green', 'apple three'), (4, 'red', 'pear');
 	CREATE INDEX e3_t ON e3 USING bitbm25 (title) WITH (tokenizer = 'whitespace');
 	CREATE INDEX e3_b ON e3 USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+	CREATE INDEX e3_id ON e3 (id);
 }
 teardown	{ DROP TABLE e, x, e2, e3; }
 
@@ -37,6 +38,8 @@ step s1_e_n10	{ UPDATE e SET n = 10 WHERE id = 4; }
 step s1_multi	{ UPDATE e3 SET n = n + 1 WHERE title ==> 'red' AND body ==> 'apple'; }
 step s1_multi_for_update	{ SELECT id, round(bitbm25.score(ctid)::numeric, 4) AS score FROM e3 WHERE title ==> 'red' OR body ==> 'apple' ORDER BY id FOR UPDATE; }
 step s1_show_e3	{ SELECT id, n, title, body FROM e3 ORDER BY id; }
+step s1_multi_and_for_update	{ SET bitbm25.debug_multi_index = 'intersect'; SELECT id, round(bitbm25.score(ctid)::numeric, 4) AS score FROM e3 WHERE title ==> 'red' AND body ==> 'apple' ORDER BY id FOR UPDATE; RESET bitbm25.debug_multi_index; }
+step s1_multi_bitmap	{ SET bitbm25.debug_multi_index = 'union'; SET bitbm25.enable_index_probe = on; UPDATE e3 SET n = n + 1 WHERE body ==> 'apple' OR id = 4; RESET bitbm25.debug_multi_index; RESET bitbm25.enable_index_probe; }
 step s1_any_null	{ UPDATE e SET n = n + 1 WHERE (body ==> ANY (ARRAY['apple', NULL])) IS NOT FALSE; }
 step s1_matcher_generic	{ DEALLOCATE ALL; SET plan_cache_mode = force_generic_plan; PREPARE m(text) AS UPDATE e SET n = -1 WHERE NOT (body ==> $1) OR n > 5; EXECUTE m(NULL); }
 
@@ -82,11 +85,18 @@ permutation s2_begin s2_out_n_passes s1_implied s2_commit s1_show_e2
 permutation s2_begin s2_e_out_n_passes s1_matcher_or s2_commit s1_show
 # matcher_null_query_generic: row 4 (n 10 before) gets n = 0 first: NULL OR FALSE, not updated
 permutation s1_e_n10 s2_begin s2_e_n_zero s1_matcher_generic s2_commit s1_show
-# several indexes (the matcher over e3_t and e3_b): the waiting statement rechecks the new
+# several indexes (e3_t and e3_b: intersect for AND, union for OR): the waiting statement rechecks the new
 # version's leaves under each one's analysis; a rechecked row has no score
 permutation s2_begin s2_multi_still s1_multi s2_commit s1_show_e3
 permutation s2_begin s2_multi_gone s1_multi s2_commit s1_show_e3
 permutation s2_begin s2_multi_gone s1_multi_for_update s2_commit
+# the intersect plan's FOR UPDATE: row 1's new body is rechecked under e3_b's analysis
+permutation s2_begin s2_multi_still s1_multi_and_for_update s2_commit
+permutation s2_begin s2_multi_gone s1_multi_and_for_update s2_commit
+# a union with a bitmap source (e3_id answers id = 4): row 1's new version is rechecked by its
+# body; row 4 comes from the bitmap
+permutation s2_begin s2_multi_still s1_multi_bitmap s2_commit s1_show_e3
+permutation s2_begin s2_multi_gone s1_multi_bitmap s2_commit s1_show_e3
 # an ANY with a NULL element: the rechecked version's leaf is UNKNOWN where it doesn't match, so
 # IS NOT FALSE still holds for it (SQL's = ANY)
 permutation s2_begin s2_gone s1_any_null s2_commit s1_show

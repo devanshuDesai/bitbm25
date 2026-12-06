@@ -69,7 +69,7 @@
 - [json-path-not-indexed](errors/json-path-not-indexed.md): `==>` on a jsonb path past the index's discovery limits (depth 20, 1,000 paths)
 - [keyword-citext](errors/keyword-citext.md): A citext column under bitbm25_keyword_ops
 - [leaf-unbound](errors/leaf-unbound.md): bitbm25.leaf called outside the quals of the scan the planner wrote it into
-- [leaves-on-several-indexes](errors/leaves-on-several-indexes.md): Retired: a query over several indexes now plans a matcher scan
+- [leaves-on-several-indexes](errors/leaves-on-several-indexes.md): Retired: a query over several indexes now plans one scan over them
 - [matcher-scan-disabled](errors/matcher-scan-disabled.md): A ==> sits under OR beside a restriction the index doesn't evaluate (or only inside such a restriction), so every row may match, and bitbm25
 - [merge-memory-budget](errors/merge-memory-budget.md): A segment merge needs more memory than maintenance_work_mem
 - [metapage-full](errors/metapage-full.md): Too many page claims of writers that died are still recorded on the metapage
@@ -85,7 +85,7 @@
 - [query-canceled](errors/query-canceled.md): The statement was canceled or timed out while the engine ran
 - [query-syntax](errors/query-syntax.md): The TINQL query text doesn't parse
 - [query-too-deep](errors/query-too-deep.md): The query nests parentheses deeper than the engine allows
-- [query-too-many-leaves](errors/query-too-many-leaves.md): More than 4,096 `==>` leaves on one table, or a tie-breaking dis-max nested three deep
+- [query-too-many-leaves](errors/query-too-many-leaves.md): More than 4,096 `==>` leaves on one table, a tie-breaking dis-max nested three deep, or more than 256 indexes for one scan
 - [query-too-many-patterns](errors/query-too-many-patterns.md): Too many wildcard or fuzzy patterns in one query
 - [query-too-many-terms](errors/query-too-many-terms.md): The query expands to more terms than the engine allows
 - [query-unsupported](errors/query-unsupported.md): A query shape pg_bitbm25 doesn't plan yet (a partitioned table, TABLESAMPLE, ON CONFLICT)

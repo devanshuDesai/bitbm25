@@ -293,6 +293,7 @@ fn main() -> std::io::Result<()> {
     qs("qs-atleast/2-of-3-near10", &|q| w(q, 4).map(|w| format!("(AT LEAST 2 OF [{} {} {}]) NEAR/10 {}", w[0], w[1], w[2], w[3])))?;
     // the comparison shapes, within head (the branch point lacks this piece's workloads)
     qs("qs-cmp/w0-w1", &|q| w(q, 2).map(|w| format!("{} {}", w[0], w[1])))?;
+    qs("qs-cmp/w0", &|q| w(q, 1).map(|w| w[0].clone()))?;
     qs("qs-cmp/or4", &|q| w(q, 4).map(|w| w.join(" OR ")))?;
     covering(&lines, &queries)
 }
