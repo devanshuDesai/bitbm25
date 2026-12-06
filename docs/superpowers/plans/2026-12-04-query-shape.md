@@ -1850,3 +1850,17 @@ def random_stmt(rng, spec) -> str   # + several single-column indexes and btree 
   aligned and its two blocking were gate-procedure defects with mechanical fixes. Verdict after
   the fixes: aligned by the author; no sixth round (the cap). The refresh pass (Task 0) re-checks
   every wave-2 name when wave 2 merges.
+
+## Lead decisions (2026-12-05, after round 5)
+
+These settle the plan's open items. Task 0 applies them before any code is written.
+
+1. **Ruling 26 stands.** `==>` is bound by the planner hook, not by a support function on `==>`. Every query using `==>` keeps its planning cost, and a query never succeeds or fails depending on the join method. The narrowing against spec call 12 is loud, not silent: a `==>` whose query text holds a Var outside the quals (target list, `HAVING`, `ORDER BY`, window, `RETURNING`, a `MERGE` action) raises `operator-without-index`. Task 0 extends that id's HINT and docs page with the rewrite that works: move the match into the quals of a subquery over the searched table, for example `EXISTS (SELECT 1 FROM posts p2 WHERE p2.id = p.id AND p2.body ==> a.topics)` as a select-list column. Task 0 adds a pg test proving that rewrite returns the right rows, and a test pinning the error and its HINT for the select-list form. The docs page lists the shapes that raise it.
+2. **Ruling 10 is overridden. A comma is a separator in every TINQL list, `AT LEAST` included.** A run made only of commas separates items, and empty items are dropped, exactly as QL lexes `ALL OF`/`ANY OF` lists. Lead's `MatchNone` item for a lone comma is a TIN quirk. Following it would make `[t1 , t2]` mean one thing in `AT LEAST` and another in `ALL OF`. The user's standing direction is to follow the least-surprising, Postgres-style reading over TIN fidelity. Superseded:
+   - `T::Comma { alone }` is not added; the lexer keeps QL's `T::Comma`.
+   - The `[, t1]` → `[Nothing, t1]` lowering lines are dropped.
+   - Expected values change: `AT LEAST 100% OF [, t1]` → `AtLeast{1,[t1]}`, which matches `t1` rows; `AT LEAST 67% OF [, t1 t2]` → `AtLeast{2,[t1,t2]}`, which rounds the same way as without the comma; `AT LEAST 1 OF [,]` → the empty-list error QL gives `ALL OF [,]`.
+   - Lead comparison: t/030's manifest marks these lines as a known difference from Lead (`differs`, with the reason), not `same`.
+   - The docs page for `AT LEAST` states the difference.
+3. **`ALL OF [t1 , t2]`** (reported to the lead as a QL difference from Lead) stays as QL lowers it, `t1 AND t2`, for the same reason. Lead comparison records it as a known difference.
+4. **The last review round's fixes are re-checked at Task 0** against the merged wave 2. Those were the gate's setup subtraction and the two-index workload, which must plan the multi-index scan. Task 0 runs the two-index workload's `EXPLAIN` and confirms it shows the multi-index plan before Task 22 measures anything.
