@@ -57,7 +57,7 @@ pub use analysis::form::pct_encode as encode_analyzer_value;
 pub use analyzer::{field_tokens, Analyzer, ANALYSIS_VERSION};
 pub use collection::Collection;
 pub use exclusion::Exclusion;
-pub use explain::{label, quote_term, render};
+pub use explain::{explain, label, quote_term, render, ExplainNode, Expansion, Explained, TermInfo};
 pub use highlight::{best_fragment, fragment_html, fragments, highlight, highlights, mark_scores, merge_touching, render_tags, snippet, top_fragments, Fragment, Highlighter, Highlights, Mark};
 pub use pred::{CmpOp, Filter, Pred, RangeOp, SharedThreshold, SortKey, SortTuple, SortValue, Weighting};
 pub use query::{Matcher, Query};

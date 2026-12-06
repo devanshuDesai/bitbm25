@@ -320,3 +320,145 @@ fn span(out: &mut String, s: &Span, min: u8) {
         out.push(')');
     }
 }
+
+/// What `explain` reports of one leaf: its lowered tree, each pattern's expansion, each scored
+/// term's `df` and weight, and the field's statistics, all as the scan computes them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Explained {
+    pub tree: ExplainNode,
+    pub expansions: Vec<Expansion>,
+    pub terms: Vec<TermInfo>,
+    /// The field's non-NULL rows over every part (excluded rows count, as in every search), and
+    /// their average length.
+    pub rows: u64,
+    pub avglen: f64,
+}
+
+/// One node of a lowered query. `kind` is its variant in snake_case (`term`, `phrase`, `and`,
+/// `or`, `not`, `prefix`, `wildcard`, `fuzzy`, `regex`, `boost`, `all`, `unscored`, `range`,
+/// `any_term`, `span`, and the span nodes `slot`, `all_at`, `whole`, `empty`, `ordered`,
+/// `unordered`, `gaps`, `max_width`, `window`, `containing`, `contained_by`, `not_containing`,
+/// `not_contained_by`, `overlapping`, `non_overlapping`, `before`, `after`), a fuzzy literal's
+/// `Or[Term, Unscored(Fuzzy)]` one `fuzzy` node (R32); `tinql` is `render` of it; `span` an
+/// `Unscored` node's place in the query text (the parser keeps no other).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExplainNode {
+    pub kind: &'static str,
+    pub tinql: String,
+    pub span: Option<std::ops::Range<usize>>,
+    pub kids: Vec<ExplainNode>,
+}
+
+/// One pattern, fuzzy or range node's expansion against the field's terms in the parts (the
+/// scan's `expand_in`): its first 100 terms in term order, and how many there are.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Expansion {
+    pub node: String,
+    pub first: Vec<String>,
+    pub count: usize,
+}
+
+/// One distinct term the leaf scores with, its `df` in the field over every part, and its weight
+/// (`positive_weighted`: additive, foundation revision 5).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TermInfo {
+    pub term: String,
+    pub df: u64,
+    pub weight: f64,
+}
+
+/// Most terms an expansion lists.
+const FIRST: usize = 100;
+
+/// `explain_query`'s engine half for `field ==> q` over `parts` under `schema`: statistics from
+/// `Search::stats` of that leaf, so `df`, `N_f` and `avglen_f` are the scan's. Fails as the
+/// search would (`Search::in_schema`, an expansion past its limits).
+pub fn explain(schema: std::sync::Arc<crate::Schema>, parts: Vec<crate::Part>, field: u16, q: &Query) -> std::io::Result<Explained> {
+    let segs = crate::views(&parts);
+    let mut expansions = Vec::new();
+    patterns(q, &mut |node| {
+        let mut terms = std::collections::BTreeSet::new();
+        expansion_terms(crate::expand_in(&segs, field, node)?.as_ref(), &mut terms);
+        expansions.push(Expansion { node: render(node), count: terms.len(), first: terms.into_iter().take(FIRST).collect() });
+        Ok(())
+    })?;
+    let st = crate::Search::in_schema(schema, parts.clone(), crate::Pred::Leaf { field, query: q.clone(), weight: crate::Weighting::Bm25 })?.stats()?;
+    let fs = st.fields.get(&field).cloned().unwrap_or_default();
+    let terms = q.positive_weighted().into_iter().map(|(t, w)| TermInfo { term: t.to_string(), df: fs.df.get(t).copied().unwrap_or(0), weight: w }).collect();
+    Ok(Explained { tree: node(q), expansions, terms, rows: fs.rows, avglen: if fs.rows == 0 { 0.0 } else { fs.total_len as f64 / fs.rows as f64 } })
+}
+
+/// Calls `f` with each pattern, fuzzy or range node of `q` (a fuzzy literal's `Fuzzy` once), in
+/// walk order.
+fn patterns(q: &Query, f: &mut dyn FnMut(&Query) -> std::io::Result<()>) -> std::io::Result<()> {
+    match q {
+        Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } => f(q),
+        Query::And(qs) | Query::Or(qs) => qs.iter().try_for_each(|q| patterns(q, f)),
+        Query::Not(q) | Query::Boost(q, _) | Query::Unscored { inner: q, .. } => patterns(q, f),
+        Query::Span(s) => s.each_query(&mut |q| patterns(q, f)),
+        Query::Term(_) | Query::Phrase(_) | Query::All | Query::AnyTerm => Ok(()),
+    }
+}
+
+/// The terms an expanded query names.
+fn expansion_terms(q: &Query, out: &mut std::collections::BTreeSet<String>) {
+    match q {
+        Query::Term(t) => {
+            out.insert(t.clone());
+        }
+        Query::Phrase(ts) => out.extend(ts.iter().cloned()),
+        Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| expansion_terms(q, out)),
+        Query::Not(q) | Query::Boost(q, _) | Query::Unscored { inner: q, .. } => expansion_terms(q, out),
+        Query::Span(s) => s.slot_queries().into_iter().for_each(|q| expansion_terms(q, out)),
+        Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } | Query::All | Query::AnyTerm => {}
+    }
+}
+
+fn node(q: &Query) -> ExplainNode {
+    let n = |kind, kids| ExplainNode { kind, tinql: render(q), span: None, kids };
+    let all = |qs: &[Query]| qs.iter().map(node).collect();
+    match q {
+        Query::Term(_) => n("term", vec![]),
+        Query::Phrase(_) => n("phrase", vec![]),
+        Query::Or(qs) if fuzzy_literal(qs).is_some() => n("fuzzy", vec![]),
+        Query::And(qs) => n("and", all(qs)),
+        Query::Or(qs) => n("or", all(qs)),
+        Query::Not(x) => n("not", vec![node(x)]),
+        Query::Prefix(_) => n("prefix", vec![]),
+        Query::Wildcard(_) => n("wildcard", vec![]),
+        Query::Fuzzy { .. } => n("fuzzy", vec![]),
+        Query::Regex(_) => n("regex", vec![]),
+        Query::Boost(x, _) => n("boost", vec![node(x)]),
+        Query::All => n("all", vec![]),
+        Query::Unscored { inner, src } => ExplainNode { span: src.clone(), ..n("unscored", vec![node(inner)]) },
+        Query::Range { .. } => n("range", vec![]),
+        Query::AnyTerm => n("any_term", vec![]),
+        Query::Span(s) => n("span", vec![span_node(s)]),
+    }
+}
+
+fn span_node(s: &Span) -> ExplainNode {
+    let n = |kind, kids| ExplainNode { kind, tinql: render(&Query::Span(Box::new(s.clone()))), span: None, kids };
+    let all = |ks: &[Span]| ks.iter().map(span_node).collect();
+    let two = |a: &Span, b: &Span| vec![span_node(a), span_node(b)];
+    match s {
+        Span::Slot(q) => n("slot", vec![node(q)]),
+        Span::AllAt(qs) => n("all_at", qs.iter().map(node).collect()),
+        Span::Whole => n("whole", vec![]),
+        Span::Empty => n("empty", vec![]),
+        Span::Or(ks) => n("or", all(ks)),
+        Span::Ordered(ks) => n("ordered", all(ks)),
+        Span::Unordered(ks) => n("unordered", all(ks)),
+        Span::Gaps { inner, .. } => n("gaps", vec![span_node(inner)]),
+        Span::MaxWidth(_, x) => n("max_width", vec![span_node(x)]),
+        Span::Window(_, x) => n("window", vec![span_node(x)]),
+        Span::Containing(a, b) => n("containing", two(a, b)),
+        Span::ContainedBy(a, b) => n("contained_by", two(a, b)),
+        Span::NotContaining(a, b) => n("not_containing", two(a, b)),
+        Span::NotContainedBy(a, b) => n("not_contained_by", two(a, b)),
+        Span::Overlapping(a, b) => n("overlapping", two(a, b)),
+        Span::NonOverlapping(a, b) => n("non_overlapping", two(a, b)),
+        Span::Before(a, b) => n("before", two(a, b)),
+        Span::After(a, b) => n("after", two(a, b)),
+    }
+}

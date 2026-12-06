@@ -52,3 +52,6 @@ Task A4: Ruling: a Term part's text is the raw term (Lead's `term.clone()`), whi
 Task A4: Ruling: placeholders are filled in `begin` only (the spec names begin_tag) — an end tag shows `$QUERY_PART` literally — low.
 Task A4: Ruling: render's lossy spellings (stated in its doc): a slop phrase's gaps after its first word, AND inside a span as ALL OF, stacked AllAt as ALL OF [..], a bare Ordered as THEN/4294967295 — QL's lowering keeps no surface form; labels and explain's `tinql` show meaning — cosmetic.
 Task A4: complete (commits dc62ee1..d94c7f9, tests: cargo test --test functions → test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s)
+Task A5: note: Tantivy (bac3b26) merges only true overlaps in to_html despite its doc comment ("adjacent, merged"); touching marks stay two, as the plan says.
+Task A5: Ruling: a mark's score sums 1/(1+df) in f32 per term (Tantivy's Score), and a df of 0 scores 1 (Tantivy leaves a df-0 term unhighlighted; here a marked term is in the row, so df 0 only comes from stale statistics) — low.
+Task A5: complete (commits d94c7f9..75ae3b9, tests: cargo test --test functions → test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s)

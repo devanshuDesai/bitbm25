@@ -2,8 +2,9 @@
 //! rules, their tags, Tantivy's fragments and `explain`, through the public API.
 
 use std::ops::Range;
+use std::sync::Arc;
 
-use bitbm25::{best_fragment, fragment_html, fragments, highlights, label, mark_scores, merge_touching, quote_term, render, render_tags, top_fragments, Analyzer, Fragment, Highlights, Mark, PositionGaps, Query, TextValue, TinqlOptions};
+use bitbm25::{explain, ExplainNode, best_fragment, fragment_html, fragments, highlights, label, mark_scores, merge_touching, quote_term, render, render_tags, top_fragments, Analyzer, Fragment, Highlights, Mark, PositionGaps, Query, TextValue, TinqlOptions};
 
 fn analyzer(form: &str) -> Analyzer {
     form.parse().unwrap_or_else(|e| panic!("{form}: {e}"))
@@ -228,7 +229,7 @@ mod tantivy_ref {
 
     pub fn fragments(events: &[(usize, usize, Option<f32>)], max: usize) -> Vec<Candidate> {
         let (mut frag, mut out) = (Candidate::new(0), Vec::new());
-        let mut keep = |mut f: Candidate, out: &mut Vec<Candidate>| {
+        let keep = |mut f: Candidate, out: &mut Vec<Candidate>| {
             if f.score() > 0.0 {
                 f.merge_highlighted();
                 out.push(f);
@@ -345,4 +346,83 @@ fn top_fragments_order() {
     assert_eq!(scores(top_fragments(&all, 1, 1, true)), [2.0]);
     assert_eq!(scores(top_fragments(&all, 5, 0, false)), [1.0, 3.0, 2.0]);
     assert_eq!(scores(top_fragments(&all, 0, 0, true)), [3.0, 2.0, 1.0]);
+}
+
+// ---- Task A6: explain (the engine half of explain_query) ----
+
+/// An index of one positional whitespace field: `oracle::corpus` rows, and one row holding every
+/// term `t0..t299`.
+fn explain_index() -> (Arc<bitbm25::Schema>, Vec<bitbm25::Part>) {
+    let mut f = bitbm25::FieldSpec::new(Analyzer::whitespace());
+    f.positions = true;
+    let schema = bitbm25::Schema::new(bitbm25::SchemaId::default(), vec![f], vec![]);
+    let mut o = bitbm25::BuildOptions::default();
+    o.schema = Some(schema.clone());
+    let mut b = bitbm25::Builder::new(o).unwrap();
+    let mut rows = bitbm25::oracle::corpus(1_000, 7, 20);
+    rows.push((0..300).map(|i| format!("t{i}")).collect::<Vec<_>>().join(" "));
+    for (i, r) in rows.iter().enumerate() {
+        b.add_row(i as u64, &[Some(TextValue::One(r))], &[]).unwrap();
+    }
+    (Arc::new(schema), vec![bitbm25::Part::new(b.finish().unwrap(), None)])
+}
+
+fn explained(q: &str) -> bitbm25::Explained {
+    let (schema, parts) = explain_index();
+    let mut opts = TinqlOptions::default();
+    opts.positions = true;
+    let q = Query::parse_tin_field(&ws(), PositionGaps::Collapse, q, &opts).unwrap();
+    explain(schema, parts, 0, &q).unwrap()
+}
+
+#[test]
+fn explain_expands_with_counts() {
+    let e = explained("t1*");
+    assert_eq!(e.expansions.len(), 1);
+    let x = &e.expansions[0];
+    assert_eq!(x.count, 111);
+    assert_eq!(x.first.len(), 100);
+    assert!(x.first.windows(2).all(|w| w[0] < w[1]), "{:?}", x.first);
+    assert_eq!(x.node, "MATCHES t1.*");
+}
+
+#[test]
+fn explain_stats_equal_search() {
+    let (schema, parts) = explain_index();
+    let q = Query::parse_tin_field(&ws(), PositionGaps::Collapse, "t3 OR t7", &TinqlOptions::default()).unwrap();
+    let e = explain(schema.clone(), parts.clone(), 0, &q).unwrap();
+    let st = bitbm25::Search::in_schema(schema, parts, bitbm25::Pred::Leaf { field: 0, query: q, weight: bitbm25::Weighting::Bm25 }).unwrap().stats().unwrap();
+    let f = &st.fields[&0];
+    let got: Vec<(String, u64, f64)> = e.terms.iter().map(|t| (t.term.clone(), t.df, t.weight)).collect();
+    assert_eq!(got, [("t3".to_string(), f.df["t3"], 1.0), ("t7".to_string(), f.df["t7"], 1.0)]);
+    assert_eq!(e.rows, f.rows);
+    assert_eq!(e.avglen, f.total_len as f64 / f.rows as f64);
+}
+
+#[test]
+fn explain_weights_additive() {
+    let e = explained("t3 OR (t3 AND t7)");
+    let got: Vec<(String, f64)> = e.terms.iter().map(|t| (t.term.clone(), t.weight)).collect();
+    assert_eq!(got, [("t3".to_string(), 2.0), ("t7".to_string(), 1.0)]);
+}
+
+#[test]
+fn explain_tree_kinds() {
+    let e = explained("\"t1 _ t2\" OR t3~1");
+    assert_eq!(e.tree.kind, "or");
+    let kinds: Vec<&str> = e.tree.kids.iter().map(|k| k.kind).collect();
+    assert_eq!(kinds, ["span", "fuzzy"]);
+    assert_eq!(e.tree.kids[1].tinql, "t3~1");
+    assert!(e.tree.kids[1].kids.is_empty());
+    // every node's tinql is render of it: the root's is the whole query
+    fn walk(n: &ExplainNode, out: &mut usize) {
+        assert!(!n.tinql.is_empty() || n.kind == "empty", "{n:?}");
+        *out += 1;
+        n.kids.iter().for_each(|k| walk(k, out));
+    }
+    let mut n = 0;
+    walk(&e.tree, &mut n);
+    assert!(n >= 6, "{n} nodes");
+    assert_eq!(e.tree.tinql, "\"t1 _ t2\" OR t3~1");
+    assert_eq!(e.expansions.iter().map(|x| x.node.as_str()).collect::<Vec<_>>(), ["t3~1"]);
 }
