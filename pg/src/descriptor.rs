@@ -78,7 +78,8 @@ pub(crate) struct Descriptor {
     pub(crate) paths: Vec<PathDesc>,
 }
 
-pub(crate) const VERSION: u32 = 1;
+/// 2: the jsonb sub-fields' settings (`json`) replaced `json_analyzer`.
+pub(crate) const VERSION: u32 = 2;
 
 // ---- catalog resolution ----
 
@@ -695,8 +696,8 @@ pub(crate) fn extend(index: &PgRelation, new: &[PathDesc]) -> Arc<Descriptor> {
 /// What differs between the descriptor an index was built with and its catalog definition now,
 /// for the REINDEX error's DETAIL.
 pub(crate) fn difference(built: &BaseDescriptor, now: &BaseDescriptor) -> String {
-    for (a, b) in built.fields.iter().zip(&now.fields) {
-        let col = a.column;
+    for (a, b) in built.fields.iter().zip(&now.fields).chain(built.json.iter().zip(&now.json)) {
+        let col = a.column; // (0: the jsonb sub-fields, which take the index's options)
         if a.analyzer != b.analyzer || a.search_analyzer != b.search_analyzer {
             return format!("Index column {col} was built with analysis \"{}\" and its options now say \"{}\".", a.analyzer, b.analyzer);
         }

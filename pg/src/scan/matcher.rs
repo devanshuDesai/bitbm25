@@ -27,6 +27,9 @@ pub(crate) struct Batches {
     scan: pg_sys::TableScanDesc,
     slot: *mut pg_sys::TupleTableSlot,
     info: *mut pg_sys::IndexInfo,
+    /// A partial index's predicate: rows outside it are skipped before their index values are
+    /// computed (as a build skips them; the quals imply it, so none of them is an answer)
+    predicate: *mut pg_sys::ExprState,
     estate: *mut pg_sys::EState,
     desc: Arc<Descriptor>,
     types: Vec<pg_sys::Oid>,
@@ -46,7 +49,8 @@ impl Batches {
             let slot = pg_sys::table_slot_create(heap, std::ptr::null_mut());
             let info = pg_sys::BuildIndexInfo(index);
             let types = crate::row::key_types(&pgrx::PgRelation::from_pg(index));
-            Batches { scan, slot, info, estate, desc, types, schema, pred, stats, out: Vec::new().into_iter(), done: false }
+            let predicate = if (*info).ii_Predicate.is_null() { std::ptr::null_mut() } else { pg_sys::ExecPrepareQual((*info).ii_Predicate, estate) };
+            Batches { scan, slot, info, predicate, estate, desc, types, schema, pred, stats, out: Vec::new().into_iter(), done: false }
         }
     }
 
@@ -79,6 +83,15 @@ impl Batches {
                     break;
                 }
                 (*econtext).ecxt_scantuple = self.slot;
+                if !self.predicate.is_null() {
+                    let old = pg_sys::MemoryContextSwitchTo((*econtext).ecxt_per_tuple_memory);
+                    let (d, isnull) = crate::scan::exec::eval(self.predicate, econtext);
+                    pg_sys::MemoryContextSwitchTo(old);
+                    if isnull || d.value() == 0 {
+                        pg_sys::MemoryContextReset((*econtext).ecxt_per_tuple_memory);
+                        continue;
+                    }
+                }
                 pg_sys::FormIndexDatum(self.info, self.slot, self.estate, values.as_mut_ptr(), isnull.as_mut_ptr());
                 let row = crate::row::OwnedRow::from_datums(&self.desc, values.as_ptr(), isnull.as_ptr(), &self.types);
                 pg_sys::MemoryContextReset((*econtext).ecxt_per_tuple_memory);

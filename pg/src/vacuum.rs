@@ -148,12 +148,8 @@ fn merge_all(index: &PgRelation) {
                 continue;
             };
             injection_point(c"bitbm25-merge-before-swap");
-            let guard = structure_lock(index, true).expect("waited for");
-            swap(index, Delta::ReplaceSegments { inputs, output: output.clone(), claims });
-            drop(guard);
-            if let Some(e) = &output {
-                crate::cache::seed(index, e, None); // from its pages: the first query maps it
-            }
+            let _guard = structure_lock(index, true).expect("waited for");
+            swap(index, Delta::ReplaceSegments { inputs, output, claims });
             merged = true;
         }
         if !merged {

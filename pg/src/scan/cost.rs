@@ -269,9 +269,9 @@ pub(crate) fn row_scan(e: &Estimate, ordered: bool) -> (f64, f64) {
     let (cpu_tuple, random_page) = unsafe { (pg_sys::cpu_tuple_cost, pg_sys::random_page_cost) };
     let search = e.posting_blocks * c_block() + e.postings * c_row();
     // an ordered scan scores every match before its first row, so a LIMIT
-    // above it pays for the whole search: the cost grows with the matches,
-    // and a generic plan (the default selectivity) is not dearer than a
-    // custom one, which keeps prepared statements on their cached plan
+    // above it pays for the whole search: the cost grows with the postings,
+    // and a generic plan (the default selectivity) is dearer than a custom
+    // one only for queries reading under 0.005 of the rows' postings
     let startup = e.segments * c_segment() + if ordered { search } else { 0.0 };
     let total = e.segments * c_segment() + search + e.matches * cpu_tuple + e.heap_pages * random_page;
     (startup, total.max(startup))
