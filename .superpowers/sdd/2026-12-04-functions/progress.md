@@ -78,3 +78,14 @@ Task A8: Ruling: highlight_ansi wraps greedily at whitespace runs (a run at a br
 Task A8: Ruling: highlight(text[]) skips NULL elements when placing (as the index does) and returns them NULL — none.
 Task A8: Ruling: the SQL `highlight(text[])` is the Rust fn `highlight_elements` (pgrx's `<fn>_wrapper` symbol of `highlight_array` collided with the pg_test of that name) — none.
 Task A8: TAP t/034 (pg18, installed with injection_points): 8/8 ok. pg17 functions_tests 21/21.
+Task A8: complete (commits 770fee8..a6770a4, tests: sh -c 'cd pg && cargo pgrx test pg18 functions_tests' → test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 329 filtered out; finished in 10.42s)
+Task A9: Ruling: the support function is a pgrx `#[pg_extern] fn bitbm25_highlight_support(internal) -> internal` (as Lead's score_support), attached by a DO loop over pg_proc in the existing `bitbm25_privileges` finalize block (pgrx allows one finalize) — none.
+Task A9: Ruling: `test_fn_bindings(sql, types text[])` takes type names (resolved with ::regtype) instead of regtype[] — pgrx maps no regtype — none.
+Task A9: Ruling: decisions print right sides as text constants, `$n`, `alias.column` (`^k` for an outer level) — R29's "deparsed" — none.
+Task A9: Ruling: a document that is an expression over a subquery's or CTE's columns (not one column) stays unbound; only plain columns translate through target lists — needs `query =>` there — low.
+Task A9: Ruling: for a document that is an outer reference inside a subquery, outer-join quals there don't count (only WHERE, inner and semi joins) — conservative: unbound rather than a wrong mark — low.
+Task A9: Ruling: right sides holding aggregates, window functions, SubLinks, SubPlans, grouping functions or PlaceHolderVars are skipped (can't be copied to the call) — low.
+Task A9: Ruling: two bound right sides equal by `equal()` are one query — none.
+Task A9: Ruling: a bound jsonb path no row has had at execution uses the jsonb sub-fields' shared settings; a field gone from the index (dropped and recreated with the same oid is impossible; altered layout) raises field-unknown asking to rerun — none.
+Task A9: all "run" places of the plan ran under 0b (plain, GROUP BY, HAVING, inner JOIN ON, nullable side, FROM subquery, MATERIALIZED CTE, UPDATE RETURNING, EXISTS semi-join, $1, outer Var at the call level); none became decision-only. The outer-Var run case adds author (2, 'apple') — 'apple grower' as TINQL needs both words.
+Task A9: plain_plan_unchanged golden captured on this branch (part A changes nothing on that path; checked against W2 at A15).

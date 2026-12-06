@@ -58,3 +58,4 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [tokenize-options-with-index](tokenize-options-with-index.md) | 22023 | `bitbm25.tokenize` got an index and analysis options together |
 | [highlight-no-query](highlight-no-query.md) | 42601 | A highlight or snippet call with no `query` and no `==>` of the statement on the same document |
 | [highlight-truncated](highlight-truncated.md) | 01000 (NOTICE) | A stacking analyzer's input was read only in part by a highlight, snippet or `tokenize` |
+| [highlight-options-conflict](highlight-options-conflict.md) | 22023 | Analysis options on a highlight bound to an index field differ from the field's |

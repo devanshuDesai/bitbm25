@@ -267,4 +267,226 @@ mod tests {
     fn test_fn_hooks_installed() -> bool {
         crate::functions::hooks_installed()
     }
+
+    // ---- Task A9: binding the statement's query ----
+
+    /// `docs` (body stemmed, tags, meta; positions on), `authors` and `src`, one row each.
+    fn bound_tables() {
+        Spi::run(
+            "CREATE TABLE docs (id int PRIMARY KEY, body text, tags text[], meta jsonb);
+             INSERT INTO docs VALUES (1, 'apple pie', '{\"red car\",blue}', '{\"title\": \"Apple pie\"}');
+             CREATE INDEX docs_idx ON docs USING bitbm25 (body bitbm25_text_ops (stemmer = 'en'), tags, meta) WITH (positions = true);
+             CREATE TABLE authors (id int, bio text);
+             INSERT INTO authors VALUES (1, 'apple grower');
+             CREATE INDEX authors_idx ON authors USING bitbm25 (bio);
+             CREATE TABLE src (id int);
+             INSERT INTO src VALUES (1)",
+        )
+        .unwrap();
+    }
+
+    /// The binding decision of the statement's highlight calls (ruling R29): `unbound`, or
+    /// `<queries>|<index>|<attno>|<path>`; one decision, however often planning asked.
+    fn decision(sql: &str) -> String {
+        decision_typed(sql, "{}")
+    }
+
+    fn decision_typed(sql: &str, types: &str) -> String {
+        let q = format!("SELECT tests.test_fn_bindings({}, {})::text", pgrx::spi::quote_literal(sql), pgrx::spi::quote_literal(types));
+        let v: serde_json::Value = serde_json::from_str(&Spi::get_one::<String>(&q).unwrap().unwrap()).unwrap();
+        let mut seen: Vec<String> = v["decisions"].as_array().unwrap().iter().map(|d| match d.as_str() {
+            Some(s) => s.to_string(),
+            None => format!("{}|{}|{}|{}", d["queries"].as_array().unwrap().iter().map(|q| q.as_str().unwrap().to_string()).collect::<Vec<_>>().join(","), d["index"].as_str().unwrap(), d["attno"], d["path"]),
+        }).collect();
+        seen.dedup();
+        assert_eq!(seen.len(), 1, "one decision for {sql}: {seen:?} (error {:?})", v["error"]);
+        seen.pop().unwrap()
+    }
+
+    const BOUND: &str = "apple|docs_idx|1|null";
+
+    fn runs(sql: &str) -> String {
+        text(sql).unwrap_or_else(|| panic!("no row from {sql}"))
+    }
+
+    #[pg_test]
+    fn bound_search_places() {
+        bound_tables();
+        let hl = "bitbm25.highlight";
+        let plain = format!("SELECT {hl}(body) FROM docs WHERE body ==> 'apple'");
+        assert_eq!(decision(&plain), BOUND);
+        assert_eq!(runs(&plain), "<b>apple</b> pie");
+        let grouped = format!("SELECT {hl}(body) FROM docs WHERE body ==> 'apple' GROUP BY body");
+        assert_eq!(decision(&grouped), BOUND);
+        assert_eq!(runs(&grouped), "<b>apple</b> pie");
+        let having = format!("SELECT {hl}(body) FROM docs GROUP BY body HAVING body ==> 'apple'");
+        assert_eq!(decision(&having), BOUND);
+        assert_eq!(runs(&having), "<b>apple</b> pie");
+        let inner = format!("SELECT {hl}(docs.body) FROM docs JOIN authors a ON a.id = docs.id AND docs.body ==> 'apple'");
+        assert_eq!(decision(&inner), BOUND);
+        assert_eq!(runs(&inner), "<b>apple</b> pie");
+        let nullable = format!("SELECT {hl}(a.bio) FROM docs d LEFT JOIN authors a ON a.id = d.id AND a.bio ==> 'apple'");
+        assert_eq!(decision(&nullable), "apple|authors_idx|1|null");
+        assert_eq!(runs(&nullable), "<b>apple</b> grower");
+        assert_eq!(decision(&format!("SELECT {hl}(d.body) FROM docs d LEFT JOIN authors a ON a.id = d.id AND d.body ==> 'apple'")), "unbound", "the preserved side");
+        assert_eq!(decision(&format!("SELECT {hl}(d.body) FROM docs d FULL JOIN authors a ON a.id = d.id AND d.body ==> 'apple'")), "unbound");
+        assert_eq!(decision(&format!("SELECT {hl}(a.bio) FROM docs d FULL JOIN authors a ON a.id = d.id AND a.bio ==> 'apple'")), "unbound");
+        let sub = format!("SELECT {hl}(c.body) FROM (SELECT * FROM docs WHERE body ==> 'apple' OFFSET 0) c");
+        assert_eq!(decision(&sub), BOUND);
+        assert_eq!(runs(&sub), "<b>apple</b> pie");
+        let cte = format!("WITH c AS MATERIALIZED (SELECT * FROM docs WHERE body ==> 'apple') SELECT {hl}(c.body) FROM c");
+        assert_eq!(decision(&cte), BOUND);
+        assert_eq!(runs(&cte), "<b>apple</b> pie");
+        assert_eq!(decision(&format!("WITH c AS MATERIALIZED (SELECT * FROM docs) SELECT {hl}(c1.body) FROM c c1, c c2 WHERE c2.body ==> 'apple'")), "unbound", "two aliases of one CTE");
+        assert_eq!(decision(&format!("WITH c AS MATERIALIZED (SELECT * FROM docs) SELECT {hl}(c2.body) FROM c c1, c c2 WHERE c2.body ==> 'apple'")), BOUND);
+        let aliases = format!("SELECT {hl}(d1.body) FROM docs d1, docs d2 WHERE d2.body ==> 'apple'");
+        assert_eq!(decision(&aliases), "unbound");
+        assert_eq!(id_of(&fields(&aliases)), "highlight-no-query");
+        assert_eq!(decision(&format!("SELECT {hl}(body) FROM docs JOIN authors USING (id) JOIN docs d2 USING (body) WHERE body ==> 'apple'")), BOUND, "a USING column");
+        let update = format!("UPDATE docs SET id = id WHERE body ==> 'apple' RETURNING {hl}(body)");
+        assert_eq!(decision(&update), BOUND);
+        assert_eq!(runs(&update), "<b>apple</b> pie");
+        assert_eq!(decision(&format!("MERGE INTO docs USING src ON docs.id = src.id AND docs.body ==> 'apple' WHEN MATCHED THEN UPDATE SET id = docs.id RETURNING {hl}(docs.body)")), BOUND);
+        assert_eq!(decision(&format!("MERGE INTO docs USING src ON docs.id = src.id AND docs.body ==> 'apple' WHEN MATCHED THEN UPDATE SET id = docs.id WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING {hl}(docs.body)")), BOUND);
+        assert_eq!(decision(&format!("MERGE INTO docs USING src ON docs.id = src.id WHEN MATCHED AND docs.body ==> 'apple' THEN UPDATE SET id = docs.id RETURNING {hl}(docs.body)")), BOUND);
+        assert_eq!(decision(&format!("INSERT INTO docs VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET id = excluded.id WHERE docs.body ==> 'apple' RETURNING {hl}(docs.body)")), BOUND);
+        let exists = format!("SELECT {hl}(body) FROM docs WHERE EXISTS (SELECT 1 FROM authors a WHERE a.id = docs.id AND docs.body ==> 'apple')");
+        assert_eq!(decision(&exists), BOUND);
+        assert_eq!(runs(&exists), "<b>apple</b> pie");
+        assert_eq!(decision(&format!("SELECT {hl}(body) FROM docs WHERE id IN (SELECT a.id FROM authors a WHERE docs.body ==> 'apple')")), BOUND);
+        assert_eq!(decision(&format!("SELECT {hl}(body) FROM docs WHERE EXISTS (SELECT 1 FROM authors a WHERE a.id = docs.id AND docs.body ==> 'apple' OFFSET 0)")), BOUND);
+        assert_eq!(decision(&format!("SELECT {hl}(body) FROM docs WHERE (SELECT docs.body ==> 'apple')")), "unbound");
+    }
+
+    /// Every row a scan returns has its match marked (spec "Exactness": the highlight's Matcher
+    /// is the recheck's).
+    #[pg_test]
+    fn scan_rows_always_marked() {
+        Spi::run("CREATE TABLE sr (id int, body text); INSERT INTO sr SELECT g, (SELECT string_agg('t' || ((g * 7 + k * 13) % 11), ' ') FROM generate_series(1, 8) k) FROM generate_series(1, 300) g; CREATE INDEX sr_idx ON sr USING bitbm25 (body) WITH (positions = true)").unwrap();
+        let mut s = 0x9E3779B97F4A7C15u64;
+        let mut next = |n: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s % n
+        };
+        let (mut rows, mut queries) = (0, 0);
+        for _ in 0..200 {
+            let t = |next: &mut dyn FnMut(u64) -> u64| format!("t{}", next(11));
+            let q = match next(6) {
+                0 => format!("\"{} {}\"", t(&mut next), t(&mut next)),
+                1 => format!("t{}*", next(2)),
+                2 => format!("{} OR {}", t(&mut next), t(&mut next)),
+                3 => format!("{} AND {}", t(&mut next), t(&mut next)),
+                4 => format!("{} NEAR/2 {}", t(&mut next), t(&mut next)),
+                _ => t(&mut next),
+            };
+            let sql = format!("SELECT count(*) FILTER (WHERE bitbm25.highlight(body) = body), count(*) FROM sr WHERE body ==> {}", pgrx::spi::quote_literal(&q));
+            let (unmarked, n) = Spi::get_two::<i64, i64>(&sql).unwrap();
+            assert_eq!(unmarked, Some(0), "{q}: a returned row unmarked");
+            rows += n.unwrap();
+            queries += 1;
+        }
+        assert!(rows > 1_000 && queries == 200, "{rows} rows: a weak test");
+    }
+
+    #[pg_test]
+    fn bound_not_excluded() {
+        bound_tables();
+        assert_eq!(decision("SELECT bitbm25.highlight(body) FROM docs WHERE NOT (body ==> 'pie') AND body ==> 'apple'"), BOUND);
+        assert_eq!(decision("SELECT bitbm25.highlight(body) FROM docs WHERE (body ==> 'apple') IS FALSE"), "unbound");
+        assert_eq!(decision("SELECT bitbm25.highlight(body) FROM docs WHERE NOT EXISTS (SELECT 1 FROM authors a WHERE a.id = docs.id AND docs.body ==> 'apple')"), "unbound");
+    }
+
+    #[pg_test]
+    fn bound_several_or() {
+        bound_tables();
+        assert_eq!(runs("SELECT bitbm25.highlight(body) FROM docs WHERE body ==> 'apple' AND body ==> 'pie'"), "<b>apple</b> <b>pie</b>");
+    }
+
+    #[pg_test]
+    fn bound_array_and_jsonb() {
+        bound_tables();
+        assert_eq!(runs("SELECT bitbm25.highlight(tags)::text FROM docs WHERE tags ==> 'red'"), "{\"<b>red</b> car\",blue}");
+        let j = "SELECT bitbm25.highlight(meta->>'title') FROM docs WHERE meta->>'title' ==> 'apple'";
+        assert_eq!(decision(j), "apple|docs_idx|3|[\"title\"]");
+        assert_eq!(runs(j), "<b>Apple</b> pie");
+    }
+
+    #[pg_test]
+    fn bound_explicit_query_takes_field_analysis() {
+        bound_tables();
+        Spi::run("INSERT INTO docs VALUES (2, 'run')").unwrap();
+        assert_eq!(runs("SELECT bitbm25.highlight(body, query => 'running') FROM docs WHERE id = 2"), "<b>run</b>");
+        assert_eq!(runs("SELECT bitbm25.highlight('run', query => 'running')"), "run");
+    }
+
+    #[pg_test]
+    fn bound_options_conflict() {
+        bound_tables();
+        let f = fields("SELECT bitbm25.highlight(body, stemmer => 'fr') FROM docs WHERE body ==> 'apple'");
+        assert_eq!((f[0].as_str(), id_of(&f)), ("22023", "highlight-options-conflict"), "{f:?}");
+        assert_eq!(runs("SELECT bitbm25.highlight(body, stemmer => 'en') FROM docs WHERE body ==> 'apple'"), "<b>apple</b> pie");
+    }
+
+    #[pg_test]
+    fn bound_right_side_levels() {
+        bound_tables();
+        Spi::run("SET plan_cache_mode = force_generic_plan; PREPARE p(text) AS SELECT bitbm25.highlight(body) FROM docs WHERE body ==> $1").unwrap();
+        assert_eq!(decision_typed("SELECT bitbm25.highlight(body) FROM docs WHERE body ==> $1", "{text}"), "$1|docs_idx|1|null");
+        assert_eq!(runs("EXECUTE p('apple')"), "<b>apple</b> pie");
+        Spi::run("INSERT INTO authors VALUES (2, 'apple')").unwrap();
+        let outer = "SELECT (SELECT bitbm25.highlight(d.body) FROM docs d WHERE d.body ==> a.bio LIMIT 1) FROM authors a WHERE a.id = 2";
+        assert_eq!(decision(outer), "a.bio^1|docs_idx|1|null");
+        assert_eq!(runs(outer), "<b>apple</b> pie");
+        assert_eq!(decision("SELECT (SELECT bitbm25.highlight(d.body)) FROM docs d, authors a WHERE d.body ==> a.bio"), "a.bio^1|docs_idx|1|null", "lifted one level");
+        assert_eq!(decision("SELECT bitbm25.highlight(d.body) FROM docs d WHERE EXISTS (SELECT 1 FROM authors a WHERE d.body ==> a.bio)"), "unbound", "R17 (a)");
+        assert_eq!(decision("SELECT bitbm25.highlight(d.body) FROM docs d JOIN authors a ON d.body ==> a.bio GROUP BY d.body"), "unbound", "R17 (c)");
+        assert_eq!(decision("SELECT bitbm25.highlight(d.body) FROM docs d JOIN authors a ON d.body ==> a.bio GROUP BY d.body, a.bio"), "a.bio|docs_idx|1|null");
+        assert_eq!(decision("SELECT bitbm25.highlight(d.body) FROM src s LEFT JOIN (docs d JOIN authors a ON d.body ==> a.bio) ON s.id = d.id"), "unbound", "R17 (b)");
+    }
+
+    #[pg_test]
+    fn bound_partial_index() {
+        Spi::run("CREATE TABLE pd (id int, body text); INSERT INTO pd VALUES (6, 'apple'); CREATE INDEX pd_idx ON pd USING bitbm25 (body) WHERE id > 0").unwrap();
+        assert_eq!(decision("SELECT bitbm25.highlight(body) FROM pd WHERE body ==> 'apple' AND id > 5"), "apple|pd_idx|1|null");
+        assert_eq!(decision("SELECT bitbm25.highlight(body) FROM pd WHERE body ==> 'apple'"), "unbound");
+    }
+
+    #[pg_test]
+    fn bound_retired_skipped() {
+        Spi::run("CREATE TABLE rt (body text); CREATE INDEX rt_idx ON rt USING bitbm25 (body); ALTER INDEX rt_idx SET (retired = true)").unwrap();
+        assert_eq!(decision("SELECT bitbm25.highlight(body) FROM rt WHERE body ==> 'apple'"), "unbound");
+    }
+
+    #[pg_test]
+    fn bound_null_right_side() {
+        bound_tables();
+        let nulls = ["NULL"; 23].join(", ");
+        let sql = format!("SELECT bitbm25.highlight_bound('apple pie', '<b>', '</b>', ARRAY[NULL::text], 'docs_idx'::regclass, 1::int2, NULL, {nulls})");
+        assert_eq!(runs(&sql), "apple pie");
+    }
+
+    /// A plain statement's plan is what it was before this piece (the binding key masked).
+    #[pg_test]
+    fn plain_plan_unchanged() {
+        bound_tables();
+        let got: String = Spi::connect(|c| c.select("EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM docs WHERE body ==> 'apple' ORDER BY bitbm25.score(ctid) DESC LIMIT 10", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"));
+        // the binding key is a per-backend counter: `'<n>'::bigint`
+        let masked = got.split("score_bound(ctid, '").map(|p| p.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches("'::bigint").to_string()).collect::<Vec<_>>().join("score_bound(ctid, <K>");
+        assert_eq!(masked, PLAIN_PLAN, "{got}");
+    }
+
+    /// The plan at W2 (6dd8b3c): part A edits nothing on this path.
+    const PLAIN_PLAN: &str = "Limit\n  Output: id, (bitbm25.score_bound(ctid, <K>))\n  ->  Result\n        Output: id, bitbm25.score_bound(ctid, <K>)\n        ->  Custom Scan (bitbm25) on public.docs\n              Output: id, ctid\n              Index: docs_idx\n              Predicate: Leaf 0\n              Sort Keys: score DESC\n              Limit Hint: 10";
+
+    /// Plans `sql` (its `$n` typed by `types`, type names) in an internal subtransaction and
+    /// returns the highlight binding decisions planning recorded, and the error if one stopped it
+    /// (ruling R29).
+    #[pg_extern]
+    fn test_fn_bindings(sql: &str, types: default!(Vec<String>, "'{}'")) -> pgrx::JsonB {
+        let oids: Vec<pg_sys::Oid> = types.iter().map(|t| Spi::get_one::<pg_sys::Oid>(&format!("SELECT {}::regtype::oid", pgrx::spi::quote_literal(t))).unwrap().unwrap()).collect();
+        let (decisions, error) = crate::functions::plan_recording(sql, &oids);
+        pgrx::JsonB(serde_json::json!({"decisions": decisions, "error": error}))
+    }
 }

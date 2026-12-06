@@ -3,7 +3,7 @@
 //! function that binds a highlight to its statement's `==>`. The declarations are in `sql.rs`.
 
 use pgrx::prelude::*;
-use pgrx::PgRelation;
+use pgrx::{FromDatum, IntoDatum, PgRelation};
 
 use crate::diag::Diag;
 
@@ -517,6 +517,961 @@ pub(crate) fn highlight_info(fcinfo: pg_sys::FunctionCallInfo, document: Option<
     let document = document?;
     let p = standalone(fcinfo, query.unwrap_or_else(|| no_query()), args);
     Some(pgrx::JsonB(info(p, document)))
+}
+
+// ---- bound calls: the `_bound` twins (R16) ----
+
+/// A FieldDesc's engine spec (as `descriptor.rs` builds it).
+fn spec_of(f: &crate::descriptor::FieldDesc) -> bitbm25::FieldSpec {
+    let parse = |a: &str| a.parse::<bitbm25::Analyzer>().unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+    let mut s = bitbm25::FieldSpec::new(parse(&f.analyzer));
+    s.search_analyzer = (!f.search_analyzer.is_empty()).then(|| parse(&f.search_analyzer));
+    s.params = bitbm25::Params { k1: f.k1, b: f.b };
+    (s.positions, s.gaps) = (f.positions, f.gaps);
+    s
+}
+
+/// The field a bound call names (index column `attno`, a jsonb column's `path`), resolved from
+/// the index's descriptor at execution (a path discovered after planning resolves), after the
+/// caller's `SELECT` is checked (R13).
+pub(crate) fn bound_field(index: pg_sys::Oid, attno: i16, path: Option<Vec<String>>) -> BoundField {
+    let rel = crate::am::open_bitbm25_index(index);
+    let d = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
+    require_select(&rel, &[attno]);
+    let schema = crate::descriptor::engine_schema_of(&d);
+    let found = match &path {
+        Some(p) => d.paths.iter().position(|pd| pd.column == attno && pd.path == *p).map(|i| d.path_field(i)),
+        None => d.base.fields.iter().position(|f| f.column == attno).map(|i| i as u16),
+    };
+    match found {
+        Some(f) => BoundField { index, heap: heap_of(&rel), attno, path, field: f, spec: schema.fields[f as usize].clone() },
+        // a path no row has had: the jsonb sub-fields' shared settings (it can mark nothing new)
+        None if path.is_some() && d.base.json.is_some() => {
+            BoundField { index, heap: heap_of(&rel), attno, path, field: u16::MAX, spec: spec_of(d.base.json.as_ref().unwrap()) }
+        }
+        None => Diag::new("field-unknown", PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN, format!("index \"{}\" no longer has the field of column {attno} the statement was planned with", rel.name()))
+            .hint("Run the statement again (it is planned anew).")
+            .relation(heap_of(&rel), index)
+            .raise(),
+    }
+}
+
+/// A bound call's preparation: its field's analysis (options must equal the field's, R25), its
+/// non-NULL queries parsed with the field's search analyzer (R20, R21), one matcher each.
+fn bound(fcinfo: pg_sys::FunctionCallInfo, queries: Option<pgrx::Array<&str>>, index: Option<pg_sys::Oid>, attno: Option<i16>, path: Option<pgrx::Array<&str>>, args: AnalysisArgs) -> &'static mut Site {
+    let queries: Vec<Option<String>> = queries.map(|a| a.iter().map(|q| q.map(str::to_string)).collect()).unwrap_or_default();
+    let path = path.map(|p| text_elements(&p, "path"));
+    let (index, attno) = (index.unwrap_or(pg_sys::InvalidOid), attno.unwrap_or(0));
+    let key = Key::Bound { queries: queries.clone(), index, attno, path: path.clone(), args: args.clone() };
+    site(fcinfo, key, || {
+        let b = bound_field(index, attno, path.clone());
+        if args.any() {
+            let rel = crate::am::open_bitbm25_index(index);
+            let (a, gaps) = crate::options::analysis_from_args(Some((&rel, if path.is_some() { 0 } else { attno })), &args.pairs());
+            if a.to_string() != b.spec.analyzer.to_string() || gaps != b.spec.gaps {
+                Diag::new("highlight-options-conflict", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("the analysis options given differ from those of the field of index \"{}\" this call highlights", rel.name()))
+                    .detail(format!("The field analyzes as \"{}\" with position_gaps {:?}; with the options it would be \"{a}\" with {gaps:?}.", b.spec.analyzer, b.spec.gaps))
+                    .hint("drop the options; the field's analysis applies")
+                    .relation(b.heap, index)
+                    .raise()
+            }
+        }
+        let qs: Vec<bitbm25::Query> = queries.iter().flatten().map(|q| parse_or_raise(&b.spec, q, Some((b.heap, index)))).collect();
+        let hl = bitbm25::Highlighter::new(&qs).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        Prepared { field: b.spec.clone(), hl, bound: Some(b) }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn highlight_bound(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, begin: Option<&str>, end: Option<&str>, queries: Option<pgrx::Array<&str>>, index: Option<pg_sys::Oid>, attno: Option<i16>, path: Option<pgrx::Array<&str>>, args: AnalysisArgs) -> Option<String> {
+    let (document, begin, end) = (document?, begin?, end?);
+    let site = bound(fcinfo, queries, index, attno, path, args);
+    Some(tagged(site.prepared.as_ref().unwrap(), document, begin, end))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn highlight_bound_array(fcinfo: pg_sys::FunctionCallInfo, document: Option<pgrx::Array<&str>>, begin: Option<&str>, end: Option<&str>, queries: Option<pgrx::Array<&str>>, index: Option<pg_sys::Oid>, attno: Option<i16>, path: Option<pgrx::Array<&str>>, args: AnalysisArgs) -> Option<Vec<Option<String>>> {
+    let (document, begin, end) = (document?, begin?, end?);
+    let site = bound(fcinfo, queries, index, attno, path, args);
+    let elements: Vec<Option<String>> = document.iter().map(|e| e.map(str::to_string)).collect();
+    Some(tagged_array(site.prepared.as_ref().unwrap(), &elements, begin, end))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn highlight_ansi_bound(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, wrap_to: Option<i32>, queries: Option<pgrx::Array<&str>>, index: Option<pg_sys::Oid>, attno: Option<i16>, path: Option<pgrx::Array<&str>>, args: AnalysisArgs) -> Option<String> {
+    let document = document?;
+    let site = bound(fcinfo, queries, index, attno, path, args);
+    Some(ansi(site.prepared.as_ref().unwrap(), document, wrap_to))
+}
+
+pub(crate) fn highlight_info_bound(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, queries: Option<pgrx::Array<&str>>, index: Option<pg_sys::Oid>, attno: Option<i16>, path: Option<pgrx::Array<&str>>, args: AnalysisArgs) -> Option<pgrx::JsonB> {
+    let document = document?;
+    let site = bound(fcinfo, queries, index, attno, path, args);
+    Some(pgrx::JsonB(info(site.prepared.as_ref().unwrap(), document)))
+}
+
+// ---- binding at planning: the support function (spec "Binding the statement's query") ----
+
+use pg_sys::NodeTag as T;
+use pgrx::PgList;
+
+/// The functions bound to their statement's `==>`, and where each takes `query`.
+const BINDABLE: [(&str, usize); 6] = [("highlight", 3), ("highlight_ansi", 2), ("highlight_info", 1), ("snippet", 4), ("snippets", 7), ("snippet_positions", 3)];
+
+#[cfg(any(test, feature = "pg_test"))]
+thread_local! {
+    /// Each binding decision of this backend's planning, for tests (ruling R29).
+    pub(crate) static LAST_BINDINGS: std::cell::RefCell<Vec<serde_json::Value>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record(_d: impl FnOnce() -> serde_json::Value) {
+    #[cfg(any(test, feature = "pg_test"))]
+    LAST_BINDINGS.with(|b| b.borrow_mut().push(_d()));
+}
+
+unsafe fn tag(n: *const pg_sys::Node) -> T {
+    // SAFETY: a node.
+    unsafe { (*n).type_ }
+}
+
+unsafe fn nodes(l: *mut pg_sys::List) -> Vec<*mut pg_sys::Node> {
+    // SAFETY: a List of nodes (or NIL).
+    unsafe { PgList::<pg_sys::Node>::from_pg(l).iter_ptr().collect() }
+}
+
+/// `bitbm25_highlight_support`: a highlight or snippet call becomes its `_bound` twin when its
+/// document is an index field, with `query` given, or with `query` NULL and `==>`s of the
+/// statement found on its document (steps 1-4). Anything else is left unchanged.
+pub(crate) fn highlight_support(request: pgrx::Internal) -> pgrx::Internal {
+    let unchanged = || pgrx::Internal::from(Some(pg_sys::Datum::from(0usize)));
+    // SAFETY: the planner passes a support request node.
+    unsafe {
+        let Some(datum) = request.unwrap() else { return unchanged() };
+        let node = datum.cast_mut_ptr::<pg_sys::Node>();
+        if node.is_null() || tag(node) != T::T_SupportRequestSimplify {
+            return unchanged();
+        }
+        let req = &*node.cast::<pg_sys::SupportRequestSimplify>();
+        if req.root.is_null() || req.fcall.is_null() {
+            return unchanged();
+        }
+        match bind(req.root, req.fcall) {
+            Some(n) => pgrx::Internal::from(Some(pg_sys::Datum::from(n))),
+            None => unchanged(),
+        }
+    }
+}
+
+/// The function `fcall` calls, if it is one of `BINDABLE` in schema `bitbm25`: its name and
+/// where its query argument is.
+unsafe fn bindable(fcall: *mut pg_sys::FuncExpr) -> Option<(&'static str, usize)> {
+    // SAFETY: catalog lookups.
+    unsafe {
+        let ns = pg_sys::get_func_namespace((*fcall).funcid);
+        let nsname = pg_sys::get_namespace_name(ns);
+        if nsname.is_null() || std::ffi::CStr::from_ptr(nsname) != c"bitbm25" {
+            return None;
+        }
+        let name = std::ffi::CStr::from_ptr(pg_sys::get_func_name((*fcall).funcid)).to_str().ok()?;
+        BINDABLE.iter().copied().find(|(n, _)| *n == name)
+    }
+}
+
+unsafe fn bind(root: *mut pg_sys::PlannerInfo, fcall: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::Node> {
+    // SAFETY: the planner's root and call; every node read by its tag.
+    unsafe {
+        let (name, qpos) = bindable(fcall)?;
+        let args = nodes((*fcall).args);
+        if args.len() <= qpos {
+            return None;
+        }
+        let query = args[qpos];
+        let explicit = !(tag(query) == T::T_Const && (*query.cast::<pg_sys::Const>()).constisnull);
+        let Some(doc) = Doc::of(root, args[0]) else {
+            record(|| serde_json::json!("unbound"));
+            return None;
+        };
+        let queries: Vec<*mut pg_sys::Node> = if explicit { vec![pg_sys::copyObjectImpl(query.cast()).cast()] } else { doc.collect_queries(root) };
+        if queries.is_empty() {
+            record(|| serde_json::json!("unbound"));
+            return None;
+        }
+        let Some((index, attno, path)) = doc.find_index() else {
+            record(|| serde_json::json!("unbound"));
+            return None;
+        };
+        record(|| serde_json::json!({"queries": queries.iter().map(|&q| describe(root, q)).collect::<Vec<_>>(), "index": rel_name(index), "attno": attno, "path": path}));
+        // a plan holding the bound call is replanned when the index changes (R36)
+        (*(*root).glob).relationOids = pg_sys::lappend_oid((*(*root).glob).relationOids, index);
+        let mut twin_args = PgList::<pg_sys::Node>::new();
+        let mut types = Vec::new();
+        for (i, &a) in args.iter().enumerate() {
+            if i == qpos {
+                twin_args.push(text_array(&queries));
+                twin_args.push(pg_sys::makeConst(pg_sys::OIDOID, -1, pg_sys::InvalidOid, 4, pg_sys::Datum::from(index), false, true).cast());
+                twin_args.push(pg_sys::makeConst(pg_sys::INT2OID, -1, pg_sys::InvalidOid, 2, pg_sys::Datum::from(attno), false, true).cast());
+                twin_args.push(match &path {
+                    Some(p) => pg_sys::makeConst(pg_sys::TEXTARRAYOID, -1, pg_sys::DEFAULT_COLLATION_OID, -1, p.clone().into_datum().unwrap(), false, false).cast(),
+                    None => pg_sys::makeNullConst(pg_sys::TEXTARRAYOID, -1, pg_sys::DEFAULT_COLLATION_OID).cast(),
+                });
+                types.extend([pg_sys::TEXTARRAYOID, pg_sys::OIDOID, pg_sys::INT2OID, pg_sys::TEXTARRAYOID]);
+            } else {
+                twin_args.push(pg_sys::copyObjectImpl(a.cast()).cast());
+                types.push(pg_sys::exprType(a));
+            }
+        }
+        let twin = twin_function(&format!("{name}_bound"), &types)?;
+        let f = pg_sys::makeFuncExpr(twin, (*fcall).funcresulttype, twin_args.into_pg(), (*fcall).funccollid, (*fcall).inputcollid, pg_sys::CoercionForm::COERCE_EXPLICIT_CALL);
+        (*f).location = (*fcall).location;
+        Some(f.cast())
+    }
+}
+
+/// `bitbm25.<name>(types)`, if it exists.
+unsafe fn twin_function(name: &str, types: &[pg_sys::Oid]) -> Option<pg_sys::Oid> {
+    // SAFETY: catalog lookup; the name strings are copied into the current context.
+    unsafe {
+        let mut names = PgList::<pg_sys::Node>::new();
+        for n in ["bitbm25", name] {
+            let c = std::ffi::CString::new(n).unwrap();
+            names.push(pg_sys::makeString(pg_sys::pstrdup(c.as_ptr())).cast());
+        }
+        let oid = pg_sys::LookupFuncName(names.into_pg(), types.len() as i32, types.as_ptr(), true);
+        (oid != pg_sys::InvalidOid).then_some(oid)
+    }
+}
+
+/// `ARRAY[q1, q2, ..]` of text.
+unsafe fn text_array(qs: &[*mut pg_sys::Node]) -> *mut pg_sys::Node {
+    // SAFETY: a new ArrayExpr node of the given elements.
+    unsafe {
+        let a = pgrx::PgBox::<pg_sys::ArrayExpr>::alloc_node(T::T_ArrayExpr).into_pg();
+        (*a).array_typeid = pg_sys::TEXTARRAYOID;
+        (*a).array_collid = pg_sys::DEFAULT_COLLATION_OID;
+        (*a).element_typeid = pg_sys::TEXTOID;
+        let mut l = PgList::<pg_sys::Node>::new();
+        for &q in qs {
+            l.push(q);
+        }
+        (*a).elements = l.into_pg();
+        (*a).multidims = false;
+        (*a).location = -1;
+        a.cast()
+    }
+}
+
+/// A bound query as the tests' decisions print it: a constant's text, `$n`, `alias.column` (with
+/// `^k` for an outer level), else `expr`.
+unsafe fn describe(root: *mut pg_sys::PlannerInfo, q: *mut pg_sys::Node) -> String {
+    // SAFETY: nodes read by tag; range tables of the root chain.
+    unsafe {
+        let q = pg_sys::strip_implicit_coercions(q);
+        match tag(q) {
+            T::T_Const => {
+                let c = q.cast::<pg_sys::Const>();
+                if (*c).constisnull { "NULL".into() } else { String::from_datum((*c).constvalue, false).unwrap_or_default() }
+            }
+            T::T_Param => format!("${}", (*q.cast::<pg_sys::Param>()).paramid),
+            T::T_Var => {
+                let v = &*q.cast::<pg_sys::Var>();
+                let mut r = root;
+                for _ in 0..v.varlevelsup {
+                    r = (*r).parent_root;
+                }
+                let rte = pg_sys::list_nth((*(*r).parse).rtable, v.varno - 1).cast::<pg_sys::RangeTblEntry>();
+                let eref = (*rte).eref;
+                let alias = std::ffi::CStr::from_ptr((*eref).aliasname).to_string_lossy();
+                let col = nodes((*eref).colnames).get(v.varattno as usize - 1).map_or(String::new(), |&n| std::ffi::CStr::from_ptr((*n.cast::<pg_sys::String>()).sval).to_string_lossy().into_owned());
+                if v.varlevelsup > 0 { format!("{alias}.{col}^{}", v.varlevelsup) } else { format!("{alias}.{col}") }
+            }
+            _ => "expr".into(),
+        }
+    }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn clear_nulling(node: *mut pg_sys::Node, cx: *mut std::ffi::c_void) -> bool {
+    if node.is_null() {
+        return false;
+    }
+    // SAFETY: a node of an expression tree we copied.
+    unsafe {
+        if tag(node) == T::T_Var {
+            (*node.cast::<pg_sys::Var>()).varnullingrels = std::ptr::null_mut();
+            return false;
+        }
+        pg_sys::expression_tree_walker(node, Some(clear_nulling), cx)
+    }
+}
+
+/// `n` as compared (step 1): a copy, join alias Vars and (18) grouped Vars of `q` expanded,
+/// implicit coercions and PlaceHolderVars stripped, nulling marks cleared.
+unsafe fn normalize(q: *mut pg_sys::Query, n: *mut pg_sys::Node) -> *mut pg_sys::Node {
+    // SAFETY: copies of `q`'s expressions.
+    unsafe {
+        let mut n: *mut pg_sys::Node = pg_sys::copyObjectImpl(n.cast()).cast();
+        n = pg_sys::flatten_join_alias_vars(std::ptr::null_mut(), q, n);
+        #[cfg(feature = "pg18")]
+        if (*q).hasGroupRTE {
+            n = pg_sys::flatten_group_exprs(std::ptr::null_mut(), q, n);
+        }
+        loop {
+            n = pg_sys::strip_implicit_coercions(n);
+            if !n.is_null() && tag(n) == T::T_PlaceHolderVar {
+                n = (*n.cast::<pg_sys::PlaceHolderVar>()).phexpr.cast();
+                continue;
+            }
+            break;
+        }
+        clear_nulling(n, std::ptr::null_mut());
+        n
+    }
+}
+
+/// The Vars of an expression (varno, varattno, levelsup), and whether it holds a node no copy
+/// can evaluate elsewhere (an aggregate, window function, SubLink, SubPlan, grouping function).
+#[derive(Default)]
+struct Vars {
+    vars: Vec<(i32, i16, u32)>,
+    unmovable: bool,
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn collect_vars(node: *mut pg_sys::Node, cx: *mut std::ffi::c_void) -> bool {
+    if node.is_null() {
+        return false;
+    }
+    // SAFETY: `cx` is a `Vars`; nodes read by tag.
+    unsafe {
+        let v = &mut *cx.cast::<Vars>();
+        match tag(node) {
+            T::T_Var => {
+                let var = &*node.cast::<pg_sys::Var>();
+                v.vars.push((var.varno, var.varattno, var.varlevelsup));
+                false
+            }
+            T::T_Aggref | T::T_WindowFunc | T::T_SubLink | T::T_SubPlan | T::T_AlternativeSubPlan | T::T_GroupingFunc | T::T_PlaceHolderVar => {
+                v.unmovable = true;
+                false
+            }
+            _ => pg_sys::expression_tree_walker(node, Some(collect_vars), cx),
+        }
+    }
+}
+
+unsafe fn vars_of(n: *mut pg_sys::Node) -> Vars {
+    let mut v = Vars::default();
+    // SAFETY: a walk over an expression.
+    unsafe { collect_vars(n, (&raw mut v).cast()) };
+    v
+}
+
+/// The document of a call (step 1): its expression relative to the query level where its
+/// relation is (`home`, `up` levels above the call), and the chain of subqueries and CTEs its
+/// column is translated through down to a base table (`base`).
+struct Doc {
+    /// `levels[0]` is the call's root, then each parent up to `home`.
+    roots: Vec<*mut pg_sys::PlannerInfo>,
+    /// The document at its home level, Vars at level 0.
+    home: *mut pg_sys::Node,
+    /// Each (query, document in its terms, its level relative to the call) the search enters
+    /// through the document's own range-table entry, ending at the base table's query.
+    chain: Vec<(*mut pg_sys::Query, *mut pg_sys::Node, i32)>,
+    /// The base table: its query (the last of `chain`, or home), its varno and oid, and the
+    /// document over it.
+    base: Option<(*mut pg_sys::Query, i32, pg_sys::Oid, *mut pg_sys::Node)>,
+}
+
+impl Doc {
+    unsafe fn of(root: *mut pg_sys::PlannerInfo, document: *mut pg_sys::Node) -> Option<Doc> {
+        // SAFETY: the planner's root chain and parse trees.
+        unsafe {
+            let doc = normalize((*root).parse, document);
+            let v = vars_of(doc);
+            let up = v.vars.first()?.2;
+            if v.unmovable || v.vars.iter().any(|x| x.2 != up) {
+                return None;
+            }
+            let mut roots = vec![root];
+            for _ in 0..up {
+                let parent = (*roots[roots.len() - 1]).parent_root;
+                if parent.is_null() {
+                    return None;
+                }
+                roots.push(parent);
+            }
+            if up > 0 {
+                pg_sys::IncrementVarSublevelsUp(doc, -(up as i32), 0);
+            }
+            let mut d = Doc { roots, home: doc, chain: Vec::new(), base: None };
+            // follow the document's own range-table entries down to a base table
+            let (mut q, mut e, mut level) = ((*d.roots[up as usize]).parse, doc, -(up as i32));
+            for _ in 0..64 {
+                let v = vars_of(e);
+                let varno = v.vars.first()?.0;
+                if v.unmovable || v.vars.iter().any(|x| x.0 != varno || x.2 != 0) {
+                    return Some(d);
+                }
+                let rte = pg_sys::list_nth((*q).rtable, varno - 1).cast::<pg_sys::RangeTblEntry>();
+                match (*rte).rtekind {
+                    pg_sys::RTEKind::RTE_RELATION => {
+                        d.base = Some((q, varno, (*rte).relid, e));
+                        return Some(d);
+                    }
+                    pg_sys::RTEKind::RTE_SUBQUERY | pg_sys::RTEKind::RTE_CTE if tag(e) == T::T_Var => {
+                        let sub = if (*rte).rtekind == pg_sys::RTEKind::RTE_SUBQUERY { (*rte).subquery } else { cte_query(&d, q, level, rte)? };
+                        let attno = (*e.cast::<pg_sys::Var>()).varattno;
+                        let tle = nodes((*sub).targetList).into_iter().map(|t| t.cast::<pg_sys::TargetEntry>()).find(|&t| (*t).resno == attno && !(*t).resjunk)?;
+                        e = normalize(sub, (*tle).expr.cast());
+                        q = sub;
+                        level += 1;
+                        d.chain.push((q, e, level));
+                    }
+                    _ => return Some(d),
+                }
+            }
+            Some(d)
+        }
+    }
+
+    /// Every positive `==>` on the document in the places of step 2, its right side lifted to
+    /// the call's level (step 3; R17).
+    unsafe fn collect_queries(&self, root: *mut pg_sys::PlannerInfo) -> Vec<*mut pg_sys::Node> {
+        let _ = root;
+        let Some(ops) = crate::scan::match_operators() else { return Vec::new() };
+        let mut out = Vec::new();
+        // SAFETY: parse trees of the root chain and of the chain's queries.
+        unsafe {
+            let up = self.roots.len() - 1;
+            // each level from the call up to the document's home, the document relative to it
+            for k in 0..=up {
+                let q = (*self.roots[k]).parse;
+                let d: *mut pg_sys::Node = pg_sys::copyObjectImpl(self.home.cast()).cast();
+                if up - k > 0 {
+                    pg_sys::IncrementVarSublevelsUp(d, (up - k) as i32, 0);
+                }
+                Search { q, doc: d, offset: -(k as i32), ops, out: &mut out }.query(true);
+            }
+            for &(q, d, level) in &self.chain {
+                Search { q, doc: d, offset: level, ops, out: &mut out }.query(true);
+            }
+        }
+        // one copy of each right side
+        let mut unique: Vec<*mut pg_sys::Node> = Vec::new();
+        for q in out {
+            // SAFETY: two expression trees.
+            if !unique.iter().any(|&u| unsafe { pg_sys::equal(u.cast(), q.cast()) }) {
+                unique.push(q);
+            }
+        }
+        unique
+    }
+
+    /// Step 4: the bitbm25 index of the document's base table holding it (as Lead's
+    /// `find_matching_tin_index`): a plain column by attribute number, an expression by
+    /// `equal()` at varno 1, a jsonb sub-field by its column; retired indexes skipped; a partial
+    /// index only when the quals imply its predicate; two candidates with different settings
+    /// raise `index-settings-conflict`.
+    unsafe fn find_index(&self) -> Option<(pg_sys::Oid, i16, Option<Vec<String>>)> {
+        let (bq, varno, relid, expr) = self.base?;
+        // SAFETY: catalog reads of a table and its indexes, locked as the planner holds them.
+        unsafe {
+            let (doc, path) = match json_path(expr) {
+                Some((col, p)) => (col, Some(p)),
+                None => (expr, None),
+            };
+            let at1: *mut pg_sys::Node = pg_sys::copyObjectImpl(doc.cast()).cast();
+            pg_sys::ChangeVarNodes(at1, varno, 1, 0);
+            let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
+            let heap = pg_sys::table_open(relid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+            let indexes: Vec<pg_sys::Oid> = PgList::<pg_sys::Oid>::from_pg(pg_sys::RelationGetIndexList(heap)).iter_oid().collect();
+            pg_sys::table_close(heap, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+            let mut clauses = None;
+            let mut found: Vec<(pg_sys::Oid, i16, (String, String, u64, u64, bool))> = Vec::new();
+            for oid in indexes {
+                let rel = PgRelation::with_lock(oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+                let r = rel.as_ptr();
+                let ix = &*(*r).rd_index;
+                if (*(*r).rd_rel).relam != am || !ix.indisvalid || !ix.indisready || crate::options::is_retired(&rel) {
+                    continue;
+                }
+                let keys = std::slice::from_raw_parts(ix.indkey.values.as_ptr(), ix.indnkeyatts as usize);
+                let exprs = nodes(pg_sys::RelationGetIndexExpressions(r));
+                let mut next_expr = 0;
+                let mut attno = None;
+                for (k, &key) in keys.iter().enumerate() {
+                    let hit = if key != 0 {
+                        tag(at1) == T::T_Var && (*at1.cast::<pg_sys::Var>()).varattno == key && (*at1.cast::<pg_sys::Var>()).varlevelsup == 0
+                    } else {
+                        let e = exprs.get(next_expr).copied();
+                        next_expr += 1;
+                        path.is_none() && e.is_some_and(|e| pg_sys::equal(at1.cast(), pg_sys::strip_implicit_coercions(e).cast()))
+                    };
+                    // a jsonb path is the jsonb column's; a plain jsonb column is no text field
+                    let is_json = *(*r).rd_opcintype.add(k) == pg_sys::JSONBOID;
+                    if hit && path.is_some() == is_json {
+                        attno = Some(k as i16 + 1);
+                        break;
+                    }
+                }
+                let Some(attno) = attno else { continue };
+                let pred = pg_sys::RelationGetIndexPredicate(r);
+                if !pred.is_null() {
+                    pg_sys::ChangeVarNodes(pred.cast(), 1, varno, 0);
+                    let c = *clauses.get_or_insert_with(|| restriction_clauses(bq, varno));
+                    if !pg_sys::predicate_implied_by(pred, c, false) {
+                        continue;
+                    }
+                }
+                let f = crate::options::field_options(&rel, if path.is_some() { 0 } else { attno });
+                found.push((oid, attno, (f.analyzer.to_string(), f.search_analyzer.map(|a| a.to_string()).unwrap_or_default(), f.params.k1.to_bits(), f.params.b.to_bits(), f.positions)));
+            }
+            let (first, attno, settings) = found.first().cloned()?;
+            if let Some(other) = found.iter().find(|f| f.2 != settings) {
+                let mut names = [rel_name(first), rel_name(other.0)];
+                names.sort();
+                Diag::new("index-settings-conflict", PgSqlErrorCode::ERRCODE_AMBIGUOUS_PARAMETER, format!("bitbm25 indexes {} and {} on {} have different settings for the highlighted document; drop one", names[0], names[1], rel_name(relid)))
+                    .hint(format!("Drop one, or take one out of planning: ALTER INDEX {} SET (retired = true).", names[1]))
+                    .raise()
+            }
+            Some((first, attno, path))
+        }
+    }
+}
+
+/// The query of the CTE `rte` (at `level` in `q`) names: in the `cteList` of the query
+/// `ctelevelsup` levels above `q`, through the chain or the root chain.
+unsafe fn cte_query(d: &Doc, q: *mut pg_sys::Query, level: i32, rte: *mut pg_sys::RangeTblEntry) -> Option<*mut pg_sys::Query> {
+    // SAFETY: parse trees.
+    unsafe {
+        let want = level - (*rte).ctelevelsup as i32;
+        let owner = if want == level {
+            q
+        } else if want <= 0 {
+            (*d.roots[(-want) as usize]).parse
+        } else {
+            d.chain.iter().find(|c| c.2 == want)?.0
+        };
+        let name = std::ffi::CStr::from_ptr((*rte).ctename);
+        nodes((*owner).cteList).into_iter().map(|c| c.cast::<pg_sys::CommonTableExpr>()).find(|&c| std::ffi::CStr::from_ptr((*c).ctename) == name).map(|c| (*c).ctequery.cast())
+    }
+}
+
+/// A jsonb sub-field: `col ->> 'k'`, `col #>> '{a,b}'` or a `->` chain of constant keys ending in
+/// `->>`, over a Var: the Var and the path.
+unsafe fn json_path(n: *mut pg_sys::Node) -> Option<(*mut pg_sys::Node, Vec<String>)> {
+    // SAFETY: nodes read by tag.
+    unsafe {
+        if tag(n) != T::T_OpExpr {
+            return None;
+        }
+        let args = |n: *mut pg_sys::Node| {
+            let a = nodes((*n.cast::<pg_sys::OpExpr>()).args);
+            (a.len() == 2).then(|| (pg_sys::strip_implicit_coercions(a[0]), pg_sys::strip_implicit_coercions(a[1])))
+        };
+        let (mut cur, key) = args(n)?;
+        let mut path = match pg_sys::get_opcode((*n.cast::<pg_sys::OpExpr>()).opno).to_u32() {
+            pg_sys::F_JSONB_OBJECT_FIELD_TEXT => vec![const_text(key)?],
+            pg_sys::F_JSONB_EXTRACT_PATH_TEXT => const_text_array(key)?,
+            _ => return None,
+        };
+        loop {
+            if tag(cur) == T::T_Var {
+                return (pg_sys::exprType(cur) == pg_sys::JSONBOID && !path.is_empty()).then_some((cur, path));
+            }
+            if tag(cur) != T::T_OpExpr || pg_sys::get_opcode((*cur.cast::<pg_sys::OpExpr>()).opno).to_u32() != pg_sys::F_JSONB_OBJECT_FIELD {
+                return None;
+            }
+            let (l, k) = args(cur)?;
+            path.insert(0, const_text(k)?);
+            cur = l;
+        }
+    }
+}
+
+unsafe fn const_text(n: *mut pg_sys::Node) -> Option<String> {
+    // SAFETY: a text Const.
+    unsafe {
+        let c = n.cast::<pg_sys::Const>();
+        if tag(n) != T::T_Const || (*c).constisnull || !matches!((*c).consttype, pg_sys::TEXTOID | pg_sys::VARCHAROID | pg_sys::UNKNOWNOID) {
+            return None;
+        }
+        String::from_polymorphic_datum((*c).constvalue, false, pg_sys::TEXTOID)
+    }
+}
+
+unsafe fn const_text_array(n: *mut pg_sys::Node) -> Option<Vec<String>> {
+    // SAFETY: a text[] Const.
+    unsafe {
+        let c = n.cast::<pg_sys::Const>();
+        if tag(n) != T::T_Const || (*c).constisnull || (*c).consttype != pg_sys::TEXTARRAYOID {
+            return None;
+        }
+        let a = pgrx::Array::<&str>::from_polymorphic_datum((*c).constvalue, false, pg_sys::TEXTARRAYOID)?;
+        a.iter().map(|e| e.map(str::to_string)).collect()
+    }
+}
+
+/// The quals restricting relation `varno` of `q` (Lead's `restriction_clauses`): WHERE and inner
+/// join quals above it, an outer join's ON only on its nullable side, a semi-join's on its
+/// preserved side; nulling removed, simplified as the planner would (no root: no support
+/// function runs again), as an implicit-AND list.
+unsafe fn restriction_clauses(q: *mut pg_sys::Query, varno: i32) -> *mut pg_sys::List {
+    unsafe fn collect(node: *mut pg_sys::Node, varno: i32, out: &mut Vec<*mut pg_sys::Node>) -> bool {
+        // SAFETY: a jointree.
+        unsafe {
+            if node.is_null() {
+                return false;
+            }
+            match tag(node) {
+                T::T_RangeTblRef => (*node.cast::<pg_sys::RangeTblRef>()).rtindex == varno,
+                T::T_FromExpr => {
+                    let f = node.cast::<pg_sys::FromExpr>();
+                    let mut has = false;
+                    for c in nodes((*f).fromlist) {
+                        has |= collect(c, varno, out);
+                    }
+                    if has {
+                        out.push((*f).quals);
+                    }
+                    has
+                }
+                T::T_JoinExpr => {
+                    let j = node.cast::<pg_sys::JoinExpr>();
+                    let (l, r) = (collect((*j).larg, varno, out), collect((*j).rarg, varno, out));
+                    let restricted = match (*j).jointype {
+                        pg_sys::JoinType::JOIN_INNER => l || r,
+                        pg_sys::JoinType::JOIN_LEFT => r,
+                        pg_sys::JoinType::JOIN_RIGHT | pg_sys::JoinType::JOIN_SEMI => l,
+                        _ => false,
+                    };
+                    if restricted {
+                        out.push((*j).quals);
+                    }
+                    l || r
+                }
+                _ => false,
+            }
+        }
+    }
+    // SAFETY: copies of `q`'s quals.
+    unsafe {
+        let mut quals = Vec::new();
+        collect((*q).jointree.cast(), varno, &mut quals);
+        let every = pg_sys::bms_add_range(std::ptr::null_mut(), 1, pg_sys::list_length((*q).rtable).max(1));
+        let mut clauses = std::ptr::null_mut();
+        for qual in quals.into_iter().filter(|q| !q.is_null()) {
+            let mut qual: *mut pg_sys::Node = pg_sys::copyObjectImpl(qual.cast()).cast();
+            if tag(qual) == T::T_List {
+                qual = pg_sys::make_ands_explicit(qual.cast()).cast();
+            }
+            let qual = pg_sys::remove_nulling_relids(qual, every, std::ptr::null());
+            let qual = pg_sys::eval_const_expressions(std::ptr::null_mut(), qual);
+            let qual = pg_sys::canonicalize_qual(qual.cast(), false);
+            clauses = pg_sys::list_concat(clauses, pg_sys::make_ands_implicit(qual));
+        }
+        clauses
+    }
+}
+
+/// The walk of steps 2 and 3 over one query level: `doc` is the document relative to `q`,
+/// `offset` `q`'s level relative to the call (negative above it).
+struct Search<'o> {
+    q: *mut pg_sys::Query,
+    doc: *mut pg_sys::Node,
+    offset: i32,
+    ops: crate::scan::MatchOps,
+    out: &'o mut Vec<*mut pg_sys::Node>,
+}
+
+/// Which side of a join a relation is on.
+unsafe fn rels_in(node: *mut pg_sys::Node, out: &mut Vec<i32>) {
+    // SAFETY: a jointree.
+    unsafe {
+        if node.is_null() {
+            return;
+        }
+        match tag(node) {
+            T::T_RangeTblRef => out.push((*node.cast::<pg_sys::RangeTblRef>()).rtindex),
+            T::T_FromExpr => nodes((*node.cast::<pg_sys::FromExpr>()).fromlist).into_iter().for_each(|c| rels_in(c, out)),
+            T::T_JoinExpr => {
+                let j = node.cast::<pg_sys::JoinExpr>();
+                out.push((*j).rtindex);
+                rels_in((*j).larg, out);
+                rels_in((*j).rarg, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Search<'_> {
+    /// The document's relation at this level, if it is of this level.
+    unsafe fn doc_rel(&self) -> Option<i32> {
+        // SAFETY: an expression.
+        let v = unsafe { vars_of(self.doc) };
+        v.vars.first().filter(|f| f.2 == 0 && v.vars.iter().all(|x| x.0 == f.0 && x.2 == 0)).map(|f| f.0)
+    }
+
+    unsafe fn query(&mut self, positive: bool) {
+        // SAFETY: the query's own nodes.
+        unsafe {
+            let q = self.q;
+            self.jointree((*q).jointree.cast(), positive);
+            self.expr((*q).havingQual, positive);
+            for a in nodes((*q).mergeActionList) {
+                self.expr((*a.cast::<pg_sys::MergeAction>()).qual, positive);
+            }
+            self.expr((*q).mergeJoinCondition, positive);
+            if !(*q).onConflict.is_null() {
+                self.expr((*(*q).onConflict).onConflictWhere, positive);
+            }
+        }
+    }
+
+    unsafe fn jointree(&mut self, node: *mut pg_sys::Node, positive: bool) {
+        // SAFETY: a jointree.
+        unsafe {
+            if node.is_null() {
+                return;
+            }
+            match tag(node) {
+                T::T_FromExpr => {
+                    let f = node.cast::<pg_sys::FromExpr>();
+                    self.expr((*f).quals, positive);
+                    for c in nodes((*f).fromlist) {
+                        self.jointree(c, positive);
+                    }
+                }
+                T::T_JoinExpr => {
+                    let j = node.cast::<pg_sys::JoinExpr>();
+                    let side = |n: *mut pg_sys::Node| {
+                        let mut r = Vec::new();
+                        rels_in(n, &mut r);
+                        self.doc_rel().is_some_and(|d| r.contains(&d))
+                    };
+                    let (in_l, in_r) = (side((*j).larg), side((*j).rarg));
+                    let outer_ref = self.doc_rel().is_none();
+                    let counts = match (*j).jointype {
+                        pg_sys::JoinType::JOIN_INNER => Some(positive),
+                        pg_sys::JoinType::JOIN_LEFT => (in_r && !outer_ref).then_some(positive),
+                        pg_sys::JoinType::JOIN_RIGHT => (in_l && !outer_ref).then_some(positive),
+                        pg_sys::JoinType::JOIN_SEMI => (!in_r).then_some(positive),
+                        pg_sys::JoinType::JOIN_ANTI => Some(!positive),
+                        _ => None,
+                    };
+                    if let Some(p) = counts {
+                        self.expr((*j).quals, p);
+                    }
+                    self.jointree((*j).larg, positive);
+                    let inner = if (*j).jointype == pg_sys::JoinType::JOIN_ANTI { !positive } else { positive };
+                    self.jointree((*j).rarg, inner);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    unsafe fn expr(&mut self, node: *mut pg_sys::Node, positive: bool) {
+        // SAFETY: an expression tree read by tags.
+        unsafe {
+            if node.is_null() {
+                return;
+            }
+            match tag(node) {
+                T::T_List => nodes(node.cast()).into_iter().for_each(|n| self.expr(n, positive)),
+                T::T_RestrictInfo => self.expr((*node.cast::<pg_sys::RestrictInfo>()).clause.cast(), positive),
+                T::T_BoolExpr => {
+                    let b = node.cast::<pg_sys::BoolExpr>();
+                    let p = if (*b).boolop == pg_sys::BoolExprType::NOT_EXPR { !positive } else { positive };
+                    nodes((*b).args).into_iter().for_each(|n| self.expr(n, p));
+                }
+                T::T_BooleanTest => {
+                    let t = node.cast::<pg_sys::BooleanTest>();
+                    use pg_sys::BoolTestType::*;
+                    match (*t).booltesttype {
+                        IS_TRUE | IS_NOT_FALSE => self.expr((*t).arg.cast(), positive),
+                        IS_FALSE | IS_NOT_TRUE => self.expr((*t).arg.cast(), !positive),
+                        _ => {}
+                    }
+                }
+                T::T_OpExpr if positive => {
+                    let o = node.cast::<pg_sys::OpExpr>();
+                    let a = nodes((*o).args);
+                    if self.ops.has((*o).opno) && a.len() == 2 && self.same_doc(a[0]) {
+                        self.take(a[1]);
+                    }
+                }
+                T::T_ScalarArrayOpExpr if positive => {
+                    let o = node.cast::<pg_sys::ScalarArrayOpExpr>();
+                    let a = nodes((*o).args);
+                    if (*o).useOr && self.ops.has((*o).opno) && a.len() == 2 && self.same_doc(a[0]) {
+                        let arr = pg_sys::strip_implicit_coercions(a[1]);
+                        if tag(arr) == T::T_ArrayExpr {
+                            nodes((*arr.cast::<pg_sys::ArrayExpr>()).elements).into_iter().for_each(|e| self.take(e));
+                        } else if let Some(items) = const_text_array(arr) {
+                            for t in items {
+                                let c = pg_sys::makeConst(pg_sys::TEXTOID, -1, pg_sys::DEFAULT_COLLATION_OID, -1, t.into_datum().unwrap(), false, false);
+                                self.out.push(c.cast());
+                            }
+                        }
+                    }
+                }
+                T::T_FuncExpr => {
+                    // Query shape's `bitbm25.disjunction_max(boolean[], real)`: its alternatives
+                    let f = node.cast::<pg_sys::FuncExpr>();
+                    let name = std::ffi::CStr::from_ptr(pg_sys::get_func_name((*f).funcid));
+                    let ns = pg_sys::get_namespace_name(pg_sys::get_func_namespace((*f).funcid));
+                    if name == c"disjunction_max" && !ns.is_null() && std::ffi::CStr::from_ptr(ns) == c"bitbm25" {
+                        if let Some(&arr) = nodes((*f).args).first() {
+                            if tag(arr) == T::T_ArrayExpr {
+                                nodes((*arr.cast::<pg_sys::ArrayExpr>()).elements).into_iter().for_each(|e| self.expr(e, positive));
+                            }
+                        }
+                    }
+                }
+                T::T_SubLink => {
+                    let sub = (*node.cast::<pg_sys::SubLink>()).subselect.cast::<pg_sys::Query>();
+                    if !sub.is_null() && tag(sub.cast()) == T::T_Query {
+                        let d: *mut pg_sys::Node = pg_sys::copyObjectImpl(self.doc.cast()).cast();
+                        pg_sys::IncrementVarSublevelsUp(d, 1, 0);
+                        Search { q: sub, doc: d, offset: self.offset + 1, ops: self.ops, out: self.out }.query(positive);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    unsafe fn same_doc(&self, left: *mut pg_sys::Node) -> bool {
+        // SAFETY: expressions of this level.
+        unsafe { pg_sys::equal(normalize(self.q, left).cast(), self.doc.cast()) }
+    }
+
+    /// A right side, lifted to the call's level when each of its Vars is available there (R17).
+    unsafe fn take(&mut self, right: *mut pg_sys::Node) {
+        // SAFETY: an expression of this level and its query's jointree and grouping.
+        unsafe {
+            let r = normalize(self.q, right);
+            let v = vars_of(r);
+            if v.unmovable {
+                return;
+            }
+            for &(varno, attno, up) in &v.vars {
+                let up = up as i32;
+                // a Var of a level below the call's can't be evaluated at the call
+                if up < self.offset {
+                    return;
+                }
+                if up == 0 && !self.available(varno, attno) {
+                    return;
+                }
+            }
+            if self.offset != 0 {
+                pg_sys::IncrementVarSublevelsUp(r, -self.offset, 0);
+            }
+            self.out.push(r);
+        }
+    }
+
+    /// R17 (a)-(c) for a Var of this level: outside every semi- or anti-join's inner side, not on
+    /// an outer join's nullable side, and, when the level groups, a grouping expression.
+    unsafe fn available(&self, varno: i32, attno: i16) -> bool {
+        // SAFETY: this level's jointree, grouping clauses and target list.
+        unsafe {
+            let q = self.q;
+            let mut hidden = Vec::new();
+            hidden_rels((*q).jointree.cast(), &mut hidden);
+            if hidden.contains(&varno) {
+                return false;
+            }
+            let groups = !(*q).groupClause.is_null() || (*q).hasAggs || !(*q).groupingSets.is_null();
+            if !groups {
+                return true;
+            }
+            if !(*q).groupingSets.is_null() {
+                return false;
+            }
+            let exprs = nodes(pg_sys::get_sortgrouplist_exprs((*q).groupClause, (*q).targetList));
+            exprs.into_iter().any(|e| {
+                let e = normalize(q, e);
+                tag(e) == T::T_Var && (*e.cast::<pg_sys::Var>()).varno == varno && (*e.cast::<pg_sys::Var>()).varattno == attno && (*e.cast::<pg_sys::Var>()).varlevelsup == 0
+            })
+        }
+    }
+}
+
+/// The relations whose columns don't exist (or may be NULL-extended) above their join: the
+/// inner sides of semi- and anti-joins, and the nullable sides of outer joins.
+unsafe fn hidden_rels(node: *mut pg_sys::Node, out: &mut Vec<i32>) {
+    // SAFETY: a jointree.
+    unsafe {
+        if node.is_null() {
+            return;
+        }
+        match tag(node) {
+            T::T_FromExpr => nodes((*node.cast::<pg_sys::FromExpr>()).fromlist).into_iter().for_each(|c| hidden_rels(c, out)),
+            T::T_JoinExpr => {
+                let j = node.cast::<pg_sys::JoinExpr>();
+                match (*j).jointype {
+                    pg_sys::JoinType::JOIN_LEFT | pg_sys::JoinType::JOIN_SEMI | pg_sys::JoinType::JOIN_ANTI => rels_in((*j).rarg, out),
+                    pg_sys::JoinType::JOIN_RIGHT => rels_in((*j).larg, out),
+                    pg_sys::JoinType::JOIN_FULL => {
+                        rels_in((*j).larg, out);
+                        rels_in((*j).rarg, out);
+                    }
+                    _ => {}
+                }
+                hidden_rels((*j).larg, out);
+                hidden_rels((*j).rarg, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Plans `sql` (its `$n` of `types`) in an internal subtransaction, rolled back on an error as
+/// plpgsql's exception blocks do, and returns the binding decisions planning made and the
+/// error's message if one stopped it (ruling R29).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn plan_recording(sql: &str, types: &[pg_sys::Oid]) -> (Vec<serde_json::Value>, Option<String>) {
+    LAST_BINDINGS.with(|b| b.borrow_mut().clear());
+    let c = std::ffi::CString::new(sql).unwrap();
+    // SAFETY: Postgres's parse, analyze and plan entry points inside a subtransaction, the
+    // memory context and resource owner restored either way.
+    let error = unsafe {
+        let cxt = pg_sys::CurrentMemoryContext;
+        let owner = pg_sys::CurrentResourceOwner;
+        pg_sys::BeginInternalSubTransaction(std::ptr::null());
+        pg_sys::MemoryContextSwitchTo(cxt);
+        let types = types.to_vec();
+        PgTryBuilder::new(move || {
+            for raw in PgList::<pg_sys::RawStmt>::from_pg(pg_sys::pg_parse_query(c.as_ptr())).iter_ptr() {
+                let qs = pg_sys::pg_analyze_and_rewrite_fixedparams(raw, c.as_ptr(), types.as_ptr(), types.len() as i32, std::ptr::null_mut());
+                for q in PgList::<pg_sys::Query>::from_pg(qs).iter_ptr() {
+                    if (*q).commandType != pg_sys::CmdType::CMD_UTILITY {
+                        pg_sys::pg_plan_query(q, c.as_ptr(), pg_sys::CURSOR_OPT_PARALLEL_OK as i32, std::ptr::null_mut());
+                    }
+                }
+            }
+            pg_sys::ReleaseCurrentSubTransaction();
+            pg_sys::MemoryContextSwitchTo(cxt);
+            pg_sys::CurrentResourceOwner = owner;
+            None
+        })
+        .catch_others(move |e| {
+            pg_sys::MemoryContextSwitchTo(cxt);
+            pg_sys::RollbackAndReleaseCurrentSubTransaction();
+            pg_sys::MemoryContextSwitchTo(cxt);
+            pg_sys::CurrentResourceOwner = owner;
+            Some(match e {
+                pg_sys::panic::CaughtError::PostgresError(r) | pg_sys::panic::CaughtError::ErrorReport(r) => r.message().to_string(),
+                pg_sys::panic::CaughtError::RustPanic { ereport, .. } => ereport.message().to_string(),
+            })
+        })
+        .execute()
+    };
+    (LAST_BINDINGS.with(|b| std::mem::take(&mut *b.borrow_mut())), error)
 }
 
 // ---- the truncation NOTICE (ruling R10) ----
