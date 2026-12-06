@@ -76,10 +76,13 @@ my %n = (same => 0, refused => 0, error => 0, superset => 0);
 while (my $line = <$qf>) {
 	chomp $line;
 	next if $line =~ /^#/ || $line eq '';
-	my ($expect, $q, $equivalent) = split /\t/, $line, 3;
+	my ($expect, $q, @rest) = split /\t/, $line;
+	my ($only) = map { /^only=(.*)$/ ? $1 : () } @rest;
+	my ($equivalent) = grep { !/^only=/ } @rest;
 	# a fuzzy term (not a phrase's slop) runs under TIN's transposition cost, Lead's only one
 	my $set = $q =~ /[^"\s]~\d/ ? "SET bitbm25.fuzzy_transposition_cost = 2;\n" : '';
 	for my $table ('docs', 'docs_ws', 'docs_pre', 'docs_col') {
+		next if defined $only && !grep { $_ eq $table } split /,/, $only;
 		# how many rows match, and a digest of which
 		my $sql = "SELECT count(*) || ' rows ' || coalesce(md5(string_agg(id::text, ',' ORDER BY id)), '') FROM $table WHERE body ==> :'q'";
 		my ($ret, $ours, $our_err) = $node->psql('postgres', "$set$sql", extra_params => ['-v', "q=$q"]);
@@ -103,7 +106,7 @@ while (my $line = <$qf>) {
 cmp_ok($n{same}, '>=', 4 * 110, "$n{same} comparisons with Lead");
 cmp_ok($n{refused}, '>=', 4 * 3, "$n{refused} refusals");
 cmp_ok($n{error}, '>=', 4 * 7, "$n{error} rejected by both");
-cmp_ok($n{superset}, '>=', 4 * 3, "$n{superset} supersets");
+cmp_ok($n{superset}, '>=', 4 * 2 + 3, "$n{superset} supersets");
 
 # several predicates on one index: pg_bitbm25 has one (title, body) index, Lead one index on each
 # column (title is each row's neighbour's body); AND, OR and NOT over pairs of the supported
@@ -111,7 +114,7 @@ cmp_ok($n{superset}, '>=', 4 * 3, "$n{superset} supersets");
 $node->safe_psql('postgres', qq{
 	CREATE TABLE docs2 AS SELECT id, lag(body, 1, 'none') OVER (ORDER BY id) AS title, body FROM docs;
 	\\copy (SELECT id, title, body FROM docs2 ORDER BY id) TO '$dir/docs2.csv' (FORMAT csv, FORCE_QUOTE *)
-	CREATE INDEX docs2_idx ON docs2 USING bitbm25 (title, body);
+	CREATE INDEX docs2_idx ON docs2 USING bitbm25 (title, body) WITH (positions = true);
 });
 ($out, $err) = lead(qq{
 	DROP TABLE IF EXISTS docs2;
@@ -131,7 +134,13 @@ sub lead2 {
 	return ($o, $e);
 }
 open($qf, '<:encoding(UTF-8)', 't/lead_queries.txt') or die "queries: $!";
-my @supported = map { chomp; my ($e, $q) = split /\t/, $_, 2; ($e // '') eq 'same' ? ($q) : () } grep { !/^#/ && $_ ne "\n" } <$qf>;
+# the same lines that hold on the default tokenizer's table, docs2's
+my @supported = map {
+	chomp;
+	my ($e, $q, @rest) = split /\t/;
+	my ($only) = map { /^only=(.*)$/ ? $1 : () } @rest;
+	($e // '') eq 'same' && (!defined $only || grep { $_ eq 'docs' } split /,/, $only) ? ($q) : ()
+} grep { !/^#/ && $_ ne "\n" } <$qf>;
 my $pairs = 0;
 for my $i (0 .. $#supported - 1) {
 	my ($q1, $q2) = @supported[$i, $i + 1];

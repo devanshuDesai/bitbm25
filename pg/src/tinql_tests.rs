@@ -233,4 +233,59 @@ mod tests {
         let f = fields("SELECT * FROM pp1 WHERE body ==> '\"a b\"'");
         assert!(f[3].starts_with(&format!("This index is on a partition, so it can't be swapped alone: build the partitioned index {nsp}.pp_idx again with positions = true on this field.")), "{}", f[3]);
     }
+
+    /// Every line of t/lead_queries.txt on our side (t/030 compares with Lead, which isn't here):
+    /// on the four tables t/030 builds, a `same` line answers, a `superset` line answers as its
+    /// equivalent does, `refused` lines are tinql-unsupported-construct and `error` lines fail.
+    #[pg_test]
+    fn lead_manifest_here() {
+        let corpus = include_str!("../../fixtures/tin-analysis/corpus.txt");
+        let rows: Vec<String> = corpus.lines().enumerate().map(|(i, l)| format!("({}, {})", i + 1, pgrx::spi::quote_literal(l))).collect();
+        Spi::run(&format!(
+            "CREATE TABLE docs (id int, body text); INSERT INTO docs VALUES {};
+             INSERT INTO docs SELECT 1000 + n, t FROM bitbm25.test_corpus(2000, 41, 40) WITH ORDINALITY AS c(t, n);
+             CREATE TABLE docs_ws AS SELECT * FROM docs; CREATE TABLE docs_pre AS SELECT * FROM docs; CREATE TABLE docs_col AS SELECT * FROM docs;
+             CREATE INDEX docs_idx ON docs USING bitbm25 (body) WITH (positions = true);
+             CREATE INDEX docs_ws_idx ON docs_ws USING bitbm25 (body) WITH (tokenizer = 'whitespace', positions = true);
+             CREATE INDEX docs_pre_idx ON docs_pre USING bitbm25 (body) WITH (positions = true, position_gaps = 'preserve');
+             CREATE INDEX docs_col_idx ON docs_col USING bitbm25 (body) WITH (positions = true, position_gaps = 'collapse');
+             SET bitbm25.fuzzy_transposition_cost = 2;
+             CREATE FUNCTION pg_temp.digest(t text, q text) RETURNS text LANGUAGE plpgsql AS $f$
+             DECLARE r text; s text; m text;
+             BEGIN
+               EXECUTE format($q$SELECT count(*) || ' rows ' || coalesce(md5(string_agg(id::text, ',' ORDER BY id)), '') FROM %I WHERE body ==> %L$q$, t, q) INTO r;
+               RETURN r;
+             EXCEPTION WHEN OTHERS THEN
+               GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE, m = PG_EXCEPTION_HINT;
+               RETURN 'error ' || s || ' ' || m;
+             END $f$",
+            rows.join(", ")
+        ))
+        .unwrap();
+        let digest = |t: &str, q: &str| Spi::get_one::<String>(&format!("SELECT pg_temp.digest({}, {})", pgrx::spi::quote_literal(t), pgrx::spi::quote_literal(q))).unwrap().unwrap();
+        let (mut seen, mut matched) = (std::collections::BTreeMap::<&str, usize>::new(), 0);
+        for line in include_str!("../t/lead_queries.txt").lines().filter(|l| !l.starts_with('#') && !l.is_empty()) {
+            let mut f = line.split('\t');
+            let (kind, q) = (f.next().unwrap(), f.next().unwrap());
+            let rest: Vec<&str> = f.collect();
+            let only = rest.iter().find_map(|r| r.strip_prefix("only="));
+            let equivalent = rest.iter().find(|r| !r.starts_with("only="));
+            for table in ["docs", "docs_ws", "docs_pre", "docs_col"].into_iter().filter(|t| only.is_none_or(|o| o.split(',').any(|x| x == *t))) {
+                let got = digest(table, q);
+                match kind {
+                    "same" => {
+                        assert!(!got.starts_with("error"), "{table}: {q}: {got}");
+                        matched += !got.starts_with("0 rows") as usize;
+                    }
+                    "superset" => assert_eq!(got, digest(table, equivalent.expect("an equivalent")), "{table}: {q} as {equivalent:?}"),
+                    "refused" => assert!(got.ends_with("See bitbm25 error tinql-unsupported-construct."), "{table}: {q}: {got}"),
+                    "error" => assert!(got.starts_with("error"), "{table}: {q}: {got}"),
+                    other => panic!("unknown kind {other}"),
+                }
+            }
+            *seen.entry(kind).or_default() += 1;
+        }
+        assert!(seen["same"] >= 110 && seen["superset"] >= 3 && seen["refused"] >= 3 && seen["error"] >= 7, "{seen:?}");
+        assert!(matched > seen["same"] * 4 / 2, "most same lines match rows: {matched} of {} runs", seen["same"] * 4);
+    }
 }

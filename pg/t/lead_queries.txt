@@ -7,6 +7,8 @@
 #                       query-language spec's calls) with the rows Lead gives the equivalent
 # The corpus is fixtures/tin-analysis/corpus.txt and oracle::corpus rows (terms t0 to t299).
 # Lines with a fuzzy term run under SET bitbm25.fuzzy_transposition_cost = 2 (TIN's, Lead's only).
+# A line may end with only=<table>,...: the tables it applies to (wi-fi~2 splits under the default
+# tokenizer, where Lead rejects it, and is one fuzzy term under whitespace).
 same	t1
 same	T1
 same	t1 t2
@@ -138,4 +140,5 @@ superset	* NOT ENCLOSES t1	* AND NOT t1
 # `*` spans the row's extent: rows of t1 with no third position (strings; arrays under preserve
 # are pinned in tests/query_language.rs)
 superset	(* ENCLOSES t1) IN FIRST 2 WORDS	t1 AND NOT ((MATCHES .*) IN WORDS 3 TO 3)
-superset	wi-fi~2	"wi [fi~2]"
+superset	wi-fi~2	"wi [fi~2]"	only=docs,docs_pre,docs_col
+same	wi-fi~2	only=docs_ws
