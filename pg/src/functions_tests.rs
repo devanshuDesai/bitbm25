@@ -1584,6 +1584,19 @@ mod tests {
                 assert_eq!(bits(id_scores("EXECUTE b2_x(0.75)")), x, "{mode} run {run}");
             }
         }
+        // an initplan's value and an outer query's (PARAM_EXEC) are fixed for an execution too;
+        // the outer one changes per outer row, and the scan, rescanned, takes it
+        Spi::run("SET LOCAL plan_cache_mode = auto").unwrap();
+        assert_eq!(bits(id_scores(&sql("k1 => (SELECT 2::real)"))), k1);
+        let per = |k: &str| Spi::get_one::<String>(&format!("SELECT array_agg(bitbm25.score(ctid, dense_ratio => NULL, k1 => {k}) ORDER BY id)::text FROM vr WHERE body ==> '{VQ}'")).unwrap().unwrap();
+        let outer: Vec<String> = Spi::connect(|c| {
+            c.select(&format!("SELECT (SELECT array_agg(bitbm25.score(ctid, dense_ratio => NULL, k1 => o.k) ORDER BY id)::text FROM vr WHERE body ==> '{VQ}') FROM (VALUES (2::real), (3::real)) o(k) ORDER BY o.k"), None, &[])
+                .unwrap()
+                .map(|r| r.get::<String>(1).unwrap().unwrap())
+                .collect()
+        });
+        assert_eq!(outer, vec![per("2"), per("3")]);
+        assert_ne!(per("2"), per("3"));
         // volatile stays refused
         let f = fields("SELECT bitbm25.score(ctid, dense_ratio => NULL, k1 => (random() + 1)::real) FROM vr WHERE body ==> 't0'");
         assert_eq!(id_of(&f), "score-option-not-constant", "{f:?}");
