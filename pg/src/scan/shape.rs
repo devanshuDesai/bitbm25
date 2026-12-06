@@ -409,18 +409,21 @@ unsafe fn has_match(n: *mut pg_sys::Node, op: MatchOps, same_row: Option<*mut pg
 /// whose document is a column of an eligible bitbm25 index of `rel`, as
 /// `bitbm25.match_bound(document, query, index, column)`, which evaluates anywhere. Only when
 /// such a clause exists (no work otherwise), every bitbm25 index of `rel` joins the plan's
-/// dependencies. Returns how many it bound.
-pub(crate) unsafe fn bind_matches(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, op: MatchOps) -> usize {
+/// dependencies. Returns how many it bound. `base_matches` are the `==>`s of
+/// `rel->baserestrictinfo` (the caller's walk; one walk of the restrictions per plan, Task 22).
+pub(crate) unsafe fn bind_matches(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, op: MatchOps, base_matches: &[*mut pg_sys::Node]) -> usize {
     // SAFETY: the planner's structures for this relation.
     unsafe {
         let joins = PgList::<pg_sys::RestrictInfo>::from_pg((*rel).joininfo);
         let base = PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo);
         let in_joins = joins.iter_ptr().any(|r| has_match((*r).clause.cast(), op, None));
-        if !in_joins && !base.iter_ptr().any(|r| has_match((*r).clause.cast(), op, Some(root))) {
+        // (has_match's same-row test over the found ==>s: an `x ==> q` whose q holds a Var)
+        let same_row = || base_matches.iter().any(|&m| match_args(m, op).is_some_and(|(_, right)| !pg_sys::pull_varnos(root, right).is_null()));
+        if !in_joins && !same_row() {
             return 0;
         }
         let Some(bound) = match_bound_oids() else { return 0 };
-        let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
+        let am = crate::am::bitbm25_am();
         let all: Vec<*mut pg_sys::IndexOptInfo> = PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).iter_ptr().filter(|&i| (*i).relam == am).collect();
         // retired ones included: un-retiring one replans the statement
         for &i in &all {

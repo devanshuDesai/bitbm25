@@ -1172,11 +1172,23 @@ pub(crate) unsafe fn deparse(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::R
             pg_sys::expression_tree_mutator_impl(node, Some(exec_params_as_extern), cx)
         }
     }
-    // SAFETY: deparse_expression over the query's whole range table, of a copy: a parameterized
-    // scan's clauses hold other relations' Vars, named by their own entries (columns prefixed
-    // with their relation then); one relation's alone print as they did, unprefixed.
+    // SAFETY: deparse_expression of a copy. One relation's Vars alone: over that relation as the
+    // only range table entry (a pulled-up subquery leaves it at another index), unprefixed. A
+    // parameterized scan's clauses hold other relations' Vars: over the query's whole range table,
+    // each named by its own entry, columns prefixed with their relation (that context builds a
+    // names hash table, which the one-relation case doesn't need).
     unsafe {
         let n = exec_params_as_extern(n, std::ptr::null_mut());
+        let others = pg_sys::bms_del_member(pg_sys::pull_varnos(root, n), (*rel).relid as i32);
+        if others.is_null() {
+            if (*rel).relid != 1 {
+                pg_sys::ChangeVarNodes(n, (*rel).relid as i32, 1, 0);
+            }
+            let rte = *(*root).simple_rte_array.add((*rel).relid as usize);
+            let cx = pg_sys::deparse_context_for(pg_sys::get_rel_name((*rte).relid), (*rte).relid);
+            let s = pg_sys::deparse_expression(n, cx, false, false);
+            return std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned();
+        }
         let rtable = (*(*root).parse).rtable;
         let mut all: *mut pg_sys::Bitmapset = std::ptr::null_mut();
         for i in 1..=PgList::<pg_sys::Node>::from_pg(rtable).len() {
@@ -1187,8 +1199,7 @@ pub(crate) unsafe fn deparse(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::R
         (*stmt).type_ = pg_sys::NodeTag::T_PlannedStmt;
         (*stmt).rtable = rtable;
         let cx = pg_sys::deparse_context_for_plan_tree(stmt, names);
-        let others = pg_sys::bms_del_member(pg_sys::pull_varnos(root, n), (*rel).relid as i32);
-        let s = pg_sys::deparse_expression(n, cx, !others.is_null(), false);
+        let s = pg_sys::deparse_expression(n, cx, true, false);
         std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned()
     }
 }

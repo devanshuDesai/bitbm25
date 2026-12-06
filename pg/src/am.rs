@@ -93,9 +93,37 @@ pub(crate) unsafe fn has_bitbm25_index(rel: *mut pg_sys::RelOptInfo) -> bool {
 
 /// The access method's oid, if the extension is installed in this database.
 fn am_oid() -> Option<pg_sys::Oid> {
-    // SAFETY: a catalog lookup by name; missing_ok makes it return InvalidOid rather than error.
-    let oid = unsafe { pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true) };
+    let oid = bitbm25_am();
     (oid != pg_sys::InvalidOid).then_some(oid)
+}
+
+thread_local! {
+    /// `bitbm25_am`'s answer while pg_am is unchanged.
+    static AM: std::cell::Cell<Option<pg_sys::Oid>> = const { std::cell::Cell::new(None) };
+    static AM_CALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn am_invalidated(_arg: pg_sys::Datum, _cacheid: std::ffi::c_int, _hash: u32) {
+    AM.with(|a| a.set(None));
+}
+
+/// The bitbm25 access method's oid (InvalidOid if the extension isn't installed here), looked up
+/// once and kept until any pg_am invalidation (the extension dropped or made again, a cache reset)
+/// clears it: the planner asks several times a plan, and those catalog-cache searches by name
+/// cost planning about 2% (Task 22's gate).
+pub(crate) fn bitbm25_am() -> pg_sys::Oid {
+    if let Some(am) = AM.with(|a| a.get()) {
+        return am;
+    }
+    if !AM_CALLBACK.with(|c| c.replace(true)) {
+        // SAFETY: registered once per backend; the callback only clears the cell.
+        unsafe { pg_sys::CacheRegisterSyscacheCallback(pg_sys::SysCacheIdentifier::AMOID as i32, Some(am_invalidated), pg_sys::Datum::from(0)) };
+    }
+    // SAFETY: a catalog lookup by name; missing_ok makes it return InvalidOid rather than error.
+    let am = unsafe { pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true) };
+    AM.with(|a| a.set(Some(am)));
+    am
 }
 
 

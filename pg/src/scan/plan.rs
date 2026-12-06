@@ -298,7 +298,7 @@ pub(crate) unsafe fn check_same_settings(indexes: &[*mut pg_sys::IndexOptInfo], 
 unsafe fn choose_index(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, rte: *mut pg_sys::RangeTblEntry, op: MatchOps, lefts: &[*mut pg_sys::Node]) -> Vec<*mut pg_sys::IndexOptInfo> {
     // SAFETY: the planner's structures for this relation.
     unsafe {
-        let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
+        let am = crate::am::bitbm25_am();
         let all: Vec<*mut pg_sys::IndexOptInfo> = PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).iter_ptr().filter(|&i| (*i).relam == am).collect();
         // every bitbm25 index considered goes into the plan's dependencies: ALTER INDEX ... SET
         // (retired) on any of them replans cached statements
@@ -377,9 +377,14 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         if (*rte).rtekind != pg_sys::RTEKind::RTE_RELATION || (*rel).reloptkind != pg_sys::RelOptKind::RELOPT_BASEREL {
             return;
         }
+        let found = || PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo).iter_ptr().flat_map(|r| matches_in((*r).clause.cast(), op)).collect::<Vec<*mut pg_sys::Node>>();
+        let mut leaves = found();
         // a ==> a join node or a filter may evaluate (query text from another relation or the
-        // same row, any ==> in a join clause) is bound to its index first (ruling 26)
-        crate::scan::shape::bind_matches(root, rel, op);
+        // same row, any ==> in a join clause) is bound to its index first (ruling 26); the bound
+        // ones are match_bound calls then, no longer leaves here
+        if crate::scan::shape::bind_matches(root, rel, op, &leaves) > 0 {
+            leaves = found();
+        }
         // an ==> ANY in a join clause can't be bound (match_bound takes one query text)
         for r in PgList::<pg_sys::RestrictInfo>::from_pg((*rel).joininfo).iter_ptr() {
             for m in matches_in((*r).clause.cast(), op) {
@@ -392,8 +397,6 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
                 }
             }
         }
-        let restrictions = PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo);
-        let leaves: Vec<*mut pg_sys::Node> = restrictions.iter_ptr().flat_map(|r| matches_in((*r).clause.cast(), op)).collect();
         if leaves.is_empty() {
             join_only_paths(root, rel, rte, op);
             filter_only_paths(root, rel, rte, op);
@@ -443,8 +446,9 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         // a join-bound ==> (review I1): a score is only the parameterized scan's, whose tree holds
         // that leaf, and only when every join-bound ==> is on its index; any other path's score
         // would drop a leaf, so there it is score-unbound
+        let joined = !(*rel).joininfo.is_null();
         let bound = join_bound_indexes(rel);
-        let param_scores = if bound.iter().all(|&o| o == (*index).indexoid) { scores.clone() } else { Vec::new() };
+        let param_scores = if joined && bound.iter().all(|&o| o == (*index).indexoid) { scores.clone() } else { Vec::new() };
         let scores = if bound.is_empty() { scores } else { Vec::new() };
 
         (*rel).pathlist = std::ptr::null_mut();
@@ -491,7 +495,9 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             }
             add_path(rel, Private { keys, key_names: names, k: if lateral.is_null() { k } else { -1 }, ..base.clone() }, &built, pathkeys, est.matches, crate::scan::cost::row_scan(&est, true), lateral);
         }
-        param_paths(root, rel, index, &desc, op, &Private { scores: param_scores, ..base.clone() });
+        if joined {
+            param_paths(root, rel, index, &desc, op, &Private { scores: param_scores, ..base.clone() });
+        }
         mark("paths");
         if t0.is_some() {
             pgrx::notice!("bitbm25 planning (us): {}", marks.iter().map(|(n, t)| format!("{n} {t}")).collect::<Vec<_>>().join(", "));
@@ -542,6 +548,11 @@ unsafe fn multi_path(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInf
 /// relations each references (united with `rel`'s lateral references).
 /// The indexes `rel`'s `bitbm25.match_bound` join clauses are bound to.
 unsafe fn join_bound_indexes(rel: *mut pg_sys::RelOptInfo) -> Vec<pg_sys::Oid> {
+    // (no join clauses, nothing to look up: the oid lookups cost every plan, Task 22's gate)
+    // SAFETY: the planner's relation.
+    if unsafe { (*rel).joininfo.is_null() } {
+        return Vec::new();
+    }
     let Some(mb) = crate::scan::shape::match_bound_oids() else { return Vec::new() };
     let mut out = Vec::new();
     // SAFETY: the planner's join clauses of this relation.
@@ -562,6 +573,10 @@ unsafe fn join_bound_indexes(rel: *mut pg_sys::RelOptInfo) -> Vec<pg_sys::Oid> {
 }
 
 unsafe fn join_outers(rel: *mut pg_sys::RelOptInfo, index: pg_sys::Oid) -> Vec<*mut pg_sys::Bitmapset> {
+    // SAFETY: the planner's relation.
+    if unsafe { (*rel).joininfo.is_null() } {
+        return Vec::new();
+    }
     let Some(mb) = crate::scan::shape::match_bound_oids() else { return Vec::new() };
     let mut out: Vec<*mut pg_sys::Bitmapset> = Vec::new();
     // SAFETY: the planner's join clauses of this relation.
@@ -617,7 +632,7 @@ unsafe fn join_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelO
         if (*rte).inh || !(*rte).tablesample.is_null() || (*rel).joininfo.is_null() {
             return;
         }
-        let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
+        let am = crate::am::bitbm25_am();
         let mut live: Vec<*mut pg_sys::IndexOptInfo> = PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist)
             .iter_ptr()
             .filter(|&i| (*i).relam == am && ((*i).indpred.is_null() || (*i).predOK) && !crate::options::is_retired(&PgRelation::with_lock((*i).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE)))
@@ -645,7 +660,7 @@ unsafe fn filter_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Re
         if (*rte).inh || (*rel).baserestrictinfo.is_null() || !(*rte).tablesample.is_null() || !(*rel).lateral_relids.is_null() {
             return;
         }
-        let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
+        let am = crate::am::bitbm25_am();
         for i in PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).iter_ptr() {
             if (*i).relam != am || !((*i).indpred.is_null() || (*i).predOK) {
                 continue;
@@ -971,6 +986,29 @@ fn check_built_with(index: pg_sys::Oid) {
     }
 }
 
+/// Whether `node` holds a node `rewrite_leaves` could replace: a `==>` (or `==> ANY`), or a
+/// `bitbm25.match_bound` call.
+unsafe fn holds_leaf_kind(node: *mut pg_sys::Node, op: MatchOps) -> bool {
+    #[pg_guard]
+    unsafe extern "C-unwind" fn walk(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+        // SAFETY: the walker protocol; `cx` is the MatchOps.
+        unsafe {
+            if node.is_null() {
+                return false;
+            }
+            if is_match(node, *cx.cast::<MatchOps>())
+                || (tag(node) == pg_sys::NodeTag::T_FuncExpr && crate::scan::shape::match_bound_oids().is_some_and(|m| m.contains(&(*node.cast::<pg_sys::FuncExpr>()).funcid)))
+            {
+                return true;
+            }
+            pg_sys::expression_tree_walker_impl(node, Some(walk), cx)
+        }
+    }
+    let mut op = op;
+    // SAFETY: as above.
+    unsafe { walk(node, (&raw mut op).cast()) }
+}
+
 /// Replaces each `==>` of `node` that is one of the scan's leaves by `bitbm25.leaf(S, i)`, each
 /// occurrence by its own ordinal (`used`: the ordinals taken, the implied ones first): two equal
 /// per-row `==>`s are two evaluations, as a volatile query needs.
@@ -1048,7 +1086,9 @@ unsafe extern "C-unwind" fn plan_custom_path(
             rest.push(r);
         }
         let mut quals = pg_sys::extract_actual_clauses(rest.into_pg(), false).cast::<pg_sys::Node>();
-        if !leaves.is_empty() {
+        // (quals with nothing a leaf can be — none left, or only clauses like `id > 3` — have
+        // nothing to rewrite: no copy, no function lookup; Task 22's residual planning)
+        if !leaves.is_empty() && holds_leaf_kind(quals, op) {
             let leaf_fn = super::leaf_function().expect("bitbm25.leaf exists with the extension");
             let mut used = vec![false; leaves.len()];
             for &i in &private.tree.implied {

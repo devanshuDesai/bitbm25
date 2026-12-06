@@ -34,7 +34,7 @@ fn cached(name: &'static std::ffi::CStr, lookup: fn() -> Option<pg_sys::Oid>) ->
         static CACHE: std::cell::RefCell<Vec<(&'static std::ffi::CStr, pg_sys::Oid, pg_sys::Oid, Option<pg_sys::Oid>)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     // SAFETY: a syscache lookup and the current user.
-    let (am, user) = unsafe { (pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true), pg_sys::GetUserId()) };
+    let (am, user) = unsafe { (crate::am::bitbm25_am(), pg_sys::GetUserId()) };
     if let Some(hit) = CACHE.with(|c| c.borrow().iter().find(|e| e.0 == name && e.1 == am && e.2 == user).map(|e| e.3)) {
         return hit;
     }
@@ -55,7 +55,7 @@ pub(crate) fn match_operators() -> Option<MatchOps> {
     }
     // SAFETY: catalog lookups that return InvalidOid for what isn't there.
     unsafe {
-        let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
+        let am = crate::am::bitbm25_am();
         if am == pg_sys::InvalidOid {
             return None;
         }

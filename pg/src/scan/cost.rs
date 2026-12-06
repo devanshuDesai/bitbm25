@@ -148,7 +148,7 @@ unsafe fn field_of(index: *mut pg_sys::IndexOptInfo, desc: &crate::descriptor::D
 unsafe fn selectivity(rel: *mut pg_sys::RelOptInfo, left: *mut pg_sys::Node, text: &str) -> Option<(f64, f64)> {
     // SAFETY: the planner's structures for the relation.
     unsafe {
-        let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
+        let am = crate::am::bitbm25_am();
         for i in PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).iter_ptr() {
             if (*i).relam != am {
                 continue;
