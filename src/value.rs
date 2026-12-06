@@ -765,20 +765,18 @@ impl Decimal {
             c => return c,
         }
         let (Decimal::Finite { digits: a, scale: sa }, Decimal::Finite { digits: b, scale: sb }) = (*self, *o) else { return Ordering::Equal };
-        if a == 0 {
-            return Ordering::Equal; // both zero
-        }
         if sa == sb {
-            return a.cmp(&b); // one scale (a numeric(p, s) column's values): the digits' order, no text
+            return a.cmp(&b);
         }
-        // magnitudes: the decimal exponent of the leading digit, then the digits with trailing zeros
-        // dropped (a prefix sorts first, which is the smaller fraction)
-        let mag = |d: i128, scale: i16| {
-            let s = d.unsigned_abs().to_string();
-            (s.len() as i32 - scale as i32, s.trim_end_matches('0').to_string())
+        // the one of fewer fraction digits brought to the other's scale; both have one sign here
+        // (or are both zero), so where that passes an i128 (10^d alone may) its magnitude is past
+        // the other's and the sign decides
+        let (x, y, swapped) = if sa < sb { (a, b, false) } else { (b, a, true) };
+        let c = match 10i128.checked_pow((sb as i32 - sa as i32).unsigned_abs()).and_then(|p| x.checked_mul(p)) {
+            Some(x) => x.cmp(&y),
+            None => x.signum().cmp(&0),
         };
-        let m = mag(a, sa).cmp(&mag(b, sb));
-        if a < 0 { m.reverse() } else { m }
+        if swapped { c.reverse() } else { c }
     }
 }
 
@@ -980,6 +978,82 @@ mod tests {
     fn range(lower: Option<i64>, upper: Option<i64>, lower_inc: bool, upper_inc: bool) -> RangeValue<'static> {
         let flags = RangeFlags { empty: false, lower_inc, upper_inc, lower_inf: lower.is_none(), upper_inf: upper.is_none() };
         RangeValue { lower: lower.map_or(Value::Null, Value::Int), upper: upper.map_or(Value::Null, Value::Int), flags }
+    }
+
+    /// `Decimal::cmp_pg` as it was through df7eec8: magnitudes compared as decimal text (the
+    /// leading digit's exponent, then the digits less trailing zeros). The reference for the
+    /// allocation-free one.
+    fn cmp_by_text(x: &Decimal, y: &Decimal) -> Ordering {
+        let class = |d: &Decimal| match *d {
+            Decimal::NegInf => 0,
+            Decimal::Finite { digits, .. } => 2 + digits.signum() as i8,
+            Decimal::PosInf => 4,
+            Decimal::NaN => 5,
+        };
+        match class(x).cmp(&class(y)) {
+            Ordering::Equal => {}
+            c => return c,
+        }
+        let (Decimal::Finite { digits: a, scale: sa }, Decimal::Finite { digits: b, scale: sb }) = (*x, *y) else { return Ordering::Equal };
+        if a == 0 {
+            return Ordering::Equal;
+        }
+        let mag = |d: i128, scale: i16| {
+            let s = d.unsigned_abs().to_string();
+            (s.len() as i32 - scale as i32, s.trim_end_matches('0').to_string())
+        };
+        let m = mag(a, sa).cmp(&mag(b, sb));
+        if a < 0 { m.reverse() } else { m }
+    }
+
+    #[test]
+    fn decimal_order_matches_the_text_reference() {
+        let p38 = 10i128.pow(38);
+        let mut digits = vec![0, 1, 7, 10, 99, 100, 1200, 120_000, 123_456_789, 10i128.pow(18), 10i128.pow(18) + 1, p38 / 10, p38 - 1, p38, p38 + 1];
+        digits.extend([i128::MAX, i128::MAX - 1, i128::MAX / 10, 170_141_183_460_469_231_731_687_303_715_884_105, 170_141_183_460_469_231_731_687_303_715_884_100]);
+        digits.extend(digits.clone().into_iter().map(|d| -d));
+        digits.extend([i128::MIN, i128::MIN + 1, i128::MIN / 10]);
+        let scales = [i16::MIN, i16::MIN + 1, -77, -40, -39, -38, -20, -2, -1, 0, 1, 2, 3, 5, 18, 37, 38, 39, 40, 77, i16::MAX - 1, i16::MAX];
+        let mut all: Vec<Decimal> = vec![Decimal::NaN, Decimal::PosInf, Decimal::NegInf];
+        all.extend(digits.iter().flat_map(|&d| scales.iter().map(move |&s| Decimal::Finite { digits: d, scale: s })));
+        let check = |x: &Decimal, y: &Decimal| {
+            let got = x.cmp_pg(y);
+            assert_eq!(got, cmp_by_text(x, y), "{x:?} vs {y:?}");
+            assert_eq!(got, y.cmp_pg(x).reverse(), "{x:?} vs {y:?}: antisymmetric");
+        };
+        for x in &all {
+            for y in &all {
+                check(x, y);
+            }
+        }
+        // random pairs: any magnitude, scales near each other or not, and one value written with
+        // more trailing zeros (equal)
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for _ in 0..200_000 {
+            let mut d = || ((next() as i128) << 64 | next() as i128) >> (next() % 128);
+            let (a, b) = (d(), d());
+            let (sa, sb) = ((next() % 101) as i16 - 50, (next() % 101) as i16 - 50);
+            check(&Decimal::Finite { digits: a, scale: sa }, &Decimal::Finite { digits: b, scale: sb });
+            let k = (next() % 6) as u32;
+            if let (Some(z), Ok(sz)) = (a.checked_mul(10i128.pow(k)), i16::try_from(sa as i32 + k as i32)) {
+                let (x, y) = (Decimal::Finite { digits: a, scale: sa }, Decimal::Finite { digits: z, scale: sz });
+                check(&x, &y);
+                assert_eq!(x.cmp_pg(&y), Ordering::Equal, "{x:?} = {y:?}");
+            }
+        }
+        // Postgres has no negative zero: -0.000 is 0
+        let zero = |t: &str| match Value::numeric_from_text(t, None) {
+            Some(Value::Numeric(d)) => d,
+            v => panic!("{t}: {v:?}"),
+        };
+        assert_eq!(zero("-0.000").cmp_pg(&zero("0")), Ordering::Equal);
+        assert_eq!(zero("-0").cmp_pg(&Decimal::Finite { digits: 0, scale: i16::MIN }), Ordering::Equal);
     }
 
     #[test]
