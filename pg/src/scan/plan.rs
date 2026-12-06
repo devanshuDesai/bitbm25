@@ -336,7 +336,7 @@ unsafe fn choose_index(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptI
         let filters = |i: *mut pg_sys::IndexOptInfo| {
             let r = PgRelation::with_lock((*i).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
             let d = crate::descriptor::read_descriptor(&r, &crate::page::meta::read_meta(&r));
-            count_filters(&crate::scan::pred::build(root, rel, i, &d, op).tree.pred)
+            count_filters(&crate::scan::pred::build(root, rel, i, &d, op, &[]).tree.pred)
         };
         *covering.iter().max_by_key(|&&i| (filters(i), std::cmp::Reverse((*i).pages), std::cmp::Reverse((*i).indexoid.to_u32()))).unwrap()
     }
@@ -377,6 +377,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         let restrictions = PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo);
         let leaves: Vec<*mut pg_sys::Node> = restrictions.iter_ptr().flat_map(|r| matches_in((*r).clause.cast(), op)).collect();
         if leaves.is_empty() {
+            join_only_paths(root, rel, rte, op);
             filter_only_paths(root, rel, rte, op);
             return;
         }
@@ -388,10 +389,6 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         // (the scan would return every match, not the sample)
         if !(*rte).tablesample.is_null() {
             unsupported("==> with TABLESAMPLE");
-        }
-        // (every path of such a rel must be parameterized by its lateral relids; ours isn't)
-        if !(*rel).lateral_relids.is_null() {
-            unsupported("==> in a relation that computes a lateral reference");
         }
         if !(*(*root).parse).onConflict.is_null() {
             unsupported("==> in INSERT ... ON CONFLICT");
@@ -411,7 +408,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         let r = PgRelation::with_lock((*index).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
         let desc = crate::descriptor::read_descriptor(&r, &crate::page::meta::read_meta(&r));
         mark("desc");
-        let built = crate::scan::pred::build(root, rel, index, &desc, op);
+        let built = crate::scan::pred::build(root, rel, index, &desc, op, &[]);
         mark("build");
         #[cfg(any(test, feature = "pg_test"))]
         LAST_TREE.with(|t| *t.borrow_mut() = Some(built.tree.clone()));
@@ -444,21 +441,101 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             warn("the index can't narrow this query: a matcher scan tests every row".into());
             // until Task 15's formula: a seq scan's cost plus cpu_operator_cost x 100 per row
             let all = (*rel).tuples.max(1.0);
-            add_path(rel, Private { mode: Mode::Matcher, ..base }, &built, std::ptr::null_mut(), all, (0.0, crate::scan::cost::matcher(rel)));
+            let lateral = if (*rel).lateral_relids.is_null() { std::ptr::null_mut() } else { pg_sys::get_baserel_parampathinfo(root, rel, (*rel).lateral_relids) };
+            add_path(rel, Private { mode: Mode::Matcher, ..base }, &built, std::ptr::null_mut(), all, (0.0, crate::scan::cost::matcher(rel)), lateral);
             return;
         }
-        add_path(rel, base.clone(), &built, std::ptr::null_mut(), est.matches, crate::scan::cost::row_scan(&est, false));
+        // a relation with lateral references: every path parameterized by at least them
+        let lateral = if (*rel).lateral_relids.is_null() { std::ptr::null_mut() } else { pg_sys::get_baserel_parampathinfo(root, rel, (*rel).lateral_relids) };
+        add_path(rel, base.clone(), &built, std::ptr::null_mut(), est.matches, crate::scan::cost::row_scan(&est, false), lateral);
         if let Some((keys, names, pathkeys)) = supported_pathkeys(root, rel, index, &desc) {
             let k = limit_hint(root, &pathkeys);
             if k < 0 && (*root).limit_tuples > 0.0 {
                 warn("the LIMIT can't stop the scan early here (a join, a lock, DISTINCT or a partial order sits between them)".into());
             }
-            add_path(rel, Private { keys, key_names: names, k, ..base }, &built, pathkeys, est.matches, crate::scan::cost::row_scan(&est, true));
+            add_path(rel, Private { keys, key_names: names, k: if lateral.is_null() { k } else { -1 }, ..base.clone() }, &built, pathkeys, est.matches, crate::scan::cost::row_scan(&est, true), lateral);
         }
+        param_paths(root, rel, index, &desc, op, &base);
         mark("paths");
         if t0.is_some() {
             pgrx::notice!("bitbm25 planning (us): {}", marks.iter().map(|(n, t)| format!("{n} {t}")).collect::<Vec<_>>().join(", "));
         }
+    }
+}
+
+/// The `bitbm25.match_bound` join clauses of `rel` bound to `index`, grouped by the outer
+/// relations each references (united with `rel`'s lateral references).
+unsafe fn join_outers(rel: *mut pg_sys::RelOptInfo, index: pg_sys::Oid) -> Vec<*mut pg_sys::Bitmapset> {
+    let Some(mb) = crate::scan::shape::match_bound_oids() else { return Vec::new() };
+    let mut out: Vec<*mut pg_sys::Bitmapset> = Vec::new();
+    // SAFETY: the planner's join clauses of this relation.
+    unsafe {
+        for r in PgList::<pg_sys::RestrictInfo>::from_pg((*rel).joininfo).iter_ptr() {
+            let c = (*r).clause.cast::<pg_sys::Node>();
+            if tag(c) != pg_sys::NodeTag::T_FuncExpr || !mb.contains(&(*c.cast::<pg_sys::FuncExpr>()).funcid) {
+                continue;
+            }
+            let ix = PgList::<pg_sys::Node>::from_pg((*c.cast::<pg_sys::FuncExpr>()).args).get_ptr(2).unwrap();
+            if tag(ix) != pg_sys::NodeTag::T_Const || pg_sys::Oid::from((*ix.cast::<pg_sys::Const>()).constvalue.value() as u32) != index {
+                continue;
+            }
+            let outer = pg_sys::bms_union(pg_sys::bms_difference((*r).clause_relids, (*rel).relids), (*rel).lateral_relids);
+            if !outer.is_null() && !out.iter().any(|&o| pg_sys::bms_equal(o, outer)) {
+                out.push(outer);
+            }
+        }
+    }
+    out
+}
+
+/// Parameterized paths (Task 15): per set of outer relations the relation's `match_bound` join
+/// clauses on `index` reference, a scan whose tree also holds those clauses as leaves, their
+/// query text the outer row's (a nestloop parameter, re-evaluated on each rescan), so the join's
+/// inner side is searched and scored per outer row.
+unsafe fn param_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &crate::descriptor::Descriptor, op: MatchOps, base: &Private) {
+    // SAFETY: the planner's structures for this relation.
+    unsafe {
+        for outer in join_outers(rel, (*index).indexoid) {
+            let ppi = pg_sys::get_baserel_parampathinfo(root, rel, outer);
+            let extra: Vec<*mut pg_sys::RestrictInfo> = PgList::<pg_sys::RestrictInfo>::from_pg((*ppi).ppi_clauses).iter_ptr().collect();
+            let built = crate::scan::pred::build(root, rel, index, desc, op, &extra);
+            if built.tree.admits_every_row_given(desc.base.indexes_every_row) {
+                continue;
+            }
+            let est = crate::scan::cost::estimate(root, rel, index, tree_restrictions(rel, &built.tree));
+            let private = Private { scan_key: next_key(), tree: built.tree.clone(), ..base.clone() };
+            add_path(rel, private.clone(), &built, std::ptr::null_mut(), est.matches, crate::scan::cost::row_scan(&est, false), ppi);
+            if let Some((keys, names, pathkeys)) = supported_pathkeys(root, rel, index, desc) {
+                add_path(rel, Private { keys, key_names: names, k: -1, ..private }, &built, pathkeys, est.matches, crate::scan::cost::row_scan(&est, true), ppi);
+            }
+        }
+    }
+}
+
+/// A relation with no `==>` of its own but `match_bound` join clauses on one of its bitbm25
+/// indexes: parameterized scans beside Postgres's paths (the lowest-oid live index the calls
+/// name).
+unsafe fn join_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, rte: *mut pg_sys::RangeTblEntry, op: MatchOps) {
+    // SAFETY: the planner's structures for this relation.
+    unsafe {
+        if (*rte).inh || !(*rte).tablesample.is_null() || (*rel).joininfo.is_null() {
+            return;
+        }
+        let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
+        let mut live: Vec<*mut pg_sys::IndexOptInfo> = PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist)
+            .iter_ptr()
+            .filter(|&i| (*i).relam == am && ((*i).indpred.is_null() || (*i).predOK) && !crate::options::is_retired(&PgRelation::with_lock((*i).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE)))
+            .filter(|&i| !join_outers(rel, (*i).indexoid).is_empty())
+            .collect();
+        live.sort_by_key(|&i| (*i).indexoid.to_u32());
+        let Some(&index) = live.first() else { return };
+        check_built_with((*index).indexoid);
+        let r = PgRelation::with_lock((*index).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
+        let desc = crate::descriptor::read_descriptor(&r, &crate::page::meta::read_meta(&r));
+        let built = crate::scan::pred::build(root, rel, index, &desc, op, &[]);
+        let scores = bind_scores(root, rel);
+        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree };
+        param_paths(root, rel, index, &desc, op, &base);
     }
 }
 
@@ -483,7 +560,7 @@ unsafe fn filter_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Re
             if desc.base.columns.is_empty() && desc.paths.is_empty() {
                 continue;
             }
-            let built = crate::scan::pred::build(root, rel, i, &desc, op);
+            let built = crate::scan::pred::build(root, rel, i, &desc, op, &[]);
             if count_filters(&built.tree.pred) == 0 || !built.tree.pred.candidate(&Default::default(), &Default::default()).narrows() {
                 continue;
             }
@@ -491,10 +568,10 @@ unsafe fn filter_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Re
             let est = crate::scan::cost::estimate(root, rel, i, tree_restrictions(rel, &built.tree));
             // (no score binding: with no ==> a score would be 0 or an error depending on the plan)
             let base = Private { index: (*i).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, scores: Vec::new(), scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone() };
-            add_path(rel, base.clone(), &built, std::ptr::null_mut(), est.matches, crate::scan::cost::row_scan(&est, false));
+            add_path(rel, base.clone(), &built, std::ptr::null_mut(), est.matches, crate::scan::cost::row_scan(&est, false), std::ptr::null_mut());
             if let Some((keys, names, pathkeys)) = supported_pathkeys(root, rel, i, &desc) {
                 let k = limit_hint(root, &pathkeys);
-                add_path(rel, Private { keys, key_names: names, k, ..base }, &built, pathkeys, est.matches, crate::scan::cost::row_scan(&est, true));
+                add_path(rel, Private { keys, key_names: names, k, ..base }, &built, pathkeys, est.matches, crate::scan::cost::row_scan(&est, true), std::ptr::null_mut());
             }
             return;
         }
@@ -520,7 +597,7 @@ pub(crate) unsafe fn tree_restrictions(rel: *mut pg_sys::RelOptInfo, tree: &Tree
 
 /// Adds one of our paths: `private`, then the tree's expressions, then its leaves' `==>`
 /// expressions (for the qual rewrite) in `custom_private`.
-unsafe fn add_path(rel: *mut pg_sys::RelOptInfo, private: Private, built: &crate::scan::pred::Built, pathkeys: *mut pg_sys::List, rows: f64, (startup, total): (f64, f64)) {
+unsafe fn add_path(rel: *mut pg_sys::RelOptInfo, private: Private, built: &crate::scan::pred::Built, pathkeys: *mut pg_sys::List, rows: f64, (startup, total): (f64, f64), param: *mut pg_sys::ParamPathInfo) {
     // SAFETY: a CustomPath made as makeNode makes it.
     unsafe {
         let p = pg_sys::palloc0(std::mem::size_of::<pg_sys::CustomPath>()).cast::<pg_sys::CustomPath>();
@@ -532,6 +609,10 @@ unsafe fn add_path(rel: *mut pg_sys::RelOptInfo, private: Private, built: &crate
         (*p).path.startup_cost = startup;
         (*p).path.total_cost = total;
         (*p).path.pathkeys = pathkeys;
+        (*p).path.param_info = param;
+        if !param.is_null() {
+            (*p).path.rows = (*param).ppi_rows.min(rows).max(1.0);
+        }
         let mut l = PgList::<pg_sys::Node>::from_pg(private.to_list());
         let mut exprs = PgList::<pg_sys::Node>::new();
         built.exprs.iter().for_each(|&e| exprs.push(e));
@@ -810,7 +891,8 @@ unsafe fn rewrite_leaves(node: *mut pg_sys::Node, leaves: &[*mut pg_sys::Node], 
                 return node;
             }
             let c = &*cx.cast::<Cx>();
-            if matches!(tag(node), pg_sys::NodeTag::T_OpExpr | pg_sys::NodeTag::T_ScalarArrayOpExpr) {
+            let bound = tag(node) == pg_sys::NodeTag::T_FuncExpr && crate::scan::shape::match_bound_oids().is_some_and(|m| m.contains(&(*node.cast::<pg_sys::FuncExpr>()).funcid));
+            if matches!(tag(node), pg_sys::NodeTag::T_OpExpr | pg_sys::NodeTag::T_ScalarArrayOpExpr) || bound {
                 let equal = |i: &usize| pg_sys::equal(c.leaves[*i].cast(), node.cast());
                 let mut used = c.used.borrow_mut();
                 let free = (0..c.leaves.len()).filter(|i| !used[*i]).find(equal);
@@ -868,7 +950,7 @@ unsafe extern "C-unwind" fn plan_custom_path(
             rest.push(r);
         }
         let mut quals = pg_sys::extract_actual_clauses(rest.into_pg(), false).cast::<pg_sys::Node>();
-        if !leaves.is_empty() && !matches_in(quals, op).is_empty() {
+        if !leaves.is_empty() {
             let leaf_fn = super::leaf_function().expect("bitbm25.leaf exists with the extension");
             let mut used = vec![false; leaves.len()];
             for &i in &private.tree.implied {

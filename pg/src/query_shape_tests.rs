@@ -651,8 +651,32 @@ mod tests {
     #[pg_test]
     fn lateral_top3_per_outer_row() {
         join_tables();
+        let opens = || crate::scan::exec::VIEW_OPENS.load(std::sync::atomic::Ordering::Relaxed);
+        let before = opens();
         let got = triples("SELECT a.id, s.id, s.score FROM authors a CROSS JOIN LATERAL (SELECT p.id, bitbm25.score(p.ctid) AS score FROM posts p WHERE p.body ==> a.topics ORDER BY 2 DESC, 1 LIMIT 3) s");
+        assert_eq!(opens() - before, 1, "one view over the 50 rescans");
         assert_eq!(got, per_author_scores(Some(3)));
+    }
+
+    #[pg_test]
+    fn two_and_three_relation_joins_score() {
+        join_tables();
+        Spi::run("SET enable_hashjoin = off; SET enable_mergejoin = off").unwrap();
+        let expected = per_author_scores(None);
+        for q in [
+            "SELECT a.id, p.id, bitbm25.score(p.ctid) FROM authors a, posts p WHERE p.body ==> a.topics",
+            "SELECT a.id, p.id, bitbm25.score(p.ctid) FROM posts p, authors a WHERE p.body ==> a.topics",
+        ] {
+            assert_eq!(triples(q), expected, "{q}");
+        }
+        // a third relation on a plain clause: each (author, post) once, its score unchanged
+        let q = "SELECT a.id, p.id, bitbm25.score(p.ctid) FROM authors a, posts p, tags t WHERE p.body ==> a.topics AND t.id = p.author";
+        assert_eq!(triples(q), expected.iter().copied().filter(|t| (1..=30).contains(&(t.1 % 60))).collect::<Vec<_>>());
+        // a LATERAL placeholder over these tables (the subquery's output holds the outer column)
+        let q = "SELECT a.id, l.id, l.aid FROM authors a LEFT JOIN LATERAL (SELECT p.id, a.id AS aid FROM posts p WHERE p.body ==> 'w1') l ON true";
+        let n = Spi::get_one::<i64>(&format!("SELECT count(*) FROM ({q}) z(a, p, aid) WHERE aid = a")).unwrap().unwrap();
+        let w1 = Spi::get_one::<i64>("SELECT count(*) FROM posts WHERE body ==> 'w1'").unwrap().unwrap();
+        assert_eq!(n, 50 * w1);
     }
 
     #[pg_test]
@@ -663,8 +687,19 @@ mod tests {
         let e = explain(q);
         assert!(e.contains("Nested Loop") && e.contains("Custom Scan (bitbm25)") && e.contains("Predicate: Leaf 0"), "{e}");
         assert_eq!(triples(q), per_author_scores(None));
-        let lq = "SELECT a.id, p.id, bitbm25.score(p.ctid) FROM authors a LEFT JOIN posts p ON p.body ==> a.topics WHERE p.id IS NOT NULL";
-        assert_eq!(triples(lq), per_author_scores(None));
+        let lq = "SELECT a.id, p.id, bitbm25.score(p.ctid) FROM authors a LEFT JOIN posts p ON p.body ==> a.topics";
+        let e = explain(lq);
+        assert!(e.contains("Nested Loop Left Join") && e.contains("Custom Scan (bitbm25)") && e.contains("Predicate: Leaf 0"), "{e}");
+        let rows: Vec<(i32, Option<i32>, Option<f32>)> = Spi::connect(|c| c.select(lq, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<i32>(2).unwrap(), r.get::<f32>(3).unwrap())).collect());
+        let mut matched: Vec<(i32, i32, u32)> = rows.iter().filter_map(|&(a, p, sc)| Some((a, p?, sc.unwrap().to_bits()))).collect();
+        matched.sort_unstable();
+        let expected = per_author_scores(None);
+        assert_eq!(matched, expected);
+        // the null-extended rows: the authors no post matches (and the one with no topics), score NULL
+        let mut unmatched: Vec<i32> = rows.iter().filter(|r| r.1.is_none()).map(|r| { assert!(r.2.is_none()); r.0 }).collect();
+        unmatched.sort_unstable();
+        let hit: std::collections::BTreeSet<i32> = expected.iter().map(|t| t.0).collect();
+        assert_eq!(unmatched, (1..=50).filter(|a| !hit.contains(a)).collect::<Vec<_>>());
     }
 
     #[pg_test]
@@ -702,9 +737,9 @@ mod tests {
         ] {
             let e = verbose(q);
             assert!(!e.contains("bogus"), "{e}");
-            if e.contains("Not Pushed Down") {
-                assert!(e.contains("a.id"), "the outer column by its name: {e}");
-            }
+            // the join clause rides the parameterized inner scan as its residual
+            assert!(e.contains("Custom Scan (bitbm25)") && e.contains("Not Pushed Down"), "{e}");
+            assert!(e.contains("(p.id + a.id) > 3"), "the outer column by its name: {e}");
             assert_eq!(digest(q), digest(&q.replace("p.body ==> a.topics", "pg_temp.body_m(a.id, p.id)")), "{q}");
         }
     }

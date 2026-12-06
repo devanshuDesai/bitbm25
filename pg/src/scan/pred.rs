@@ -419,6 +419,7 @@ impl Ctx<'_> {
                 pg_sys::NodeTag::T_NullTest => self.null_test(n),
                 pg_sys::NodeTag::T_Var => self.column_filter(n, FilterKind::Cmp(CmpOp::Eq), None, Some(true)),
                 pg_sys::NodeTag::T_FuncExpr if Some((*n.cast::<pg_sys::FuncExpr>()).funcid) == crate::scan::shape::dismax_oid() => self.dismax(n),
+                pg_sys::NodeTag::T_FuncExpr if crate::scan::shape::match_bound_oids().is_some_and(|m| m.contains(&(*n.cast::<pg_sys::FuncExpr>()).funcid)) => self.bound_leaf(n),
                 pg_sys::NodeTag::T_FuncExpr => self.range_test(n),
                 _ => self.unrecognized(n),
             }
@@ -473,6 +474,33 @@ impl Ctx<'_> {
             self.out.leaf_exprs.push(n);
             let i = self.leaf_number();
             if absent { PlanPred::Absent(i) } else { PlanPred::Leaf(i) }
+        }
+    }
+
+    /// `bitbm25.match_bound(document, query, index, column)` on this index (a join clause of a
+    /// parameterized path, the query text an outer row's): a leaf like `==>`'s; on another index,
+    /// or with a column that isn't a text field of this one, a residual Postgres evaluates.
+    unsafe fn bound_leaf(&mut self, n: *mut pg_sys::Node) -> PlanPred {
+        // SAFETY: as above.
+        unsafe {
+            let args = PgList::<pg_sys::Node>::from_pg((*n.cast::<pg_sys::FuncExpr>()).args);
+            let (Some(doc), Some(query), Some(ix)) = (args.get_ptr(0), args.get_ptr(1), args.get_ptr(2)) else { return self.unrecognized(n) };
+            let ix = strip(ix);
+            let ours = tag(ix) == pg_sys::NodeTag::T_Const && pg_sys::Oid::from((*ix.cast::<pg_sys::Const>()).constvalue.value() as u32) == (*self.index).indexoid;
+            let target = match self.index_column(strip(doc)).and_then(|c| self.desc.base.fields.iter().position(|f| f.column == c as i16 + 1)) {
+                Some(f) if ours => LeafTarget::Field(f as u16),
+                _ => match self.json_path(doc) {
+                    Some((col, path)) if ours => LeafTarget::Path(col, path),
+                    _ => return self.unrecognized(n),
+                },
+            };
+            if pg_sys::contain_volatile_functions(query) || pg_sys::contain_subplans(query) {
+                return self.unrecognized(n);
+            }
+            let (query, key) = (self.expr(query), self.expr(doc));
+            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: None, array: false, nonempty_const: false });
+            self.out.leaf_exprs.push(n);
+            PlanPred::Leaf(self.leaf_number())
         }
     }
 
@@ -1122,18 +1150,23 @@ pub(crate) unsafe fn deparse(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::R
             pg_sys::expression_tree_mutator_impl(node, Some(exec_params_as_extern), cx)
         }
     }
-    // SAFETY: deparse_expression over the query's range table, of a copy.
+    // SAFETY: deparse_expression over the query's whole range table, of a copy: a parameterized
+    // scan's clauses hold other relations' Vars, named by their own entries (columns prefixed
+    // with their relation then); one relation's alone print as they did, unprefixed.
     unsafe {
         let n = exec_params_as_extern(n, std::ptr::null_mut());
-        // the context below has the rel as its only range table entry (a pulled-up subquery
-        // leaves it at another index)
-        if (*rel).relid != 1 {
-            pg_sys::ChangeVarNodes(n, (*rel).relid as i32, 1, 0);
+        let rtable = (*(*root).parse).rtable;
+        let mut all: *mut pg_sys::Bitmapset = std::ptr::null_mut();
+        for i in 1..=PgList::<pg_sys::Node>::from_pg(rtable).len() {
+            all = pg_sys::bms_add_member(all, i as i32);
         }
-        let rte = *(*root).simple_rte_array.add((*rel).relid as usize);
-        let name = pg_sys::get_rel_name((*rte).relid);
-        let cx = pg_sys::deparse_context_for(name, (*rte).relid);
-        let s = pg_sys::deparse_expression(n, cx, false, false);
+        let names = pg_sys::select_rtable_names_for_explain(rtable, all);
+        let stmt = pg_sys::palloc0(std::mem::size_of::<pg_sys::PlannedStmt>()).cast::<pg_sys::PlannedStmt>();
+        (*stmt).type_ = pg_sys::NodeTag::T_PlannedStmt;
+        (*stmt).rtable = rtable;
+        let cx = pg_sys::deparse_context_for_plan_tree(stmt, names);
+        let others = pg_sys::bms_del_member(pg_sys::pull_varnos(root, n), (*rel).relid as i32);
+        let s = pg_sys::deparse_expression(n, cx, !others.is_null(), false);
         std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned()
     }
 }
@@ -1199,7 +1232,9 @@ pub(crate) unsafe fn covered_column(root: *mut pg_sys::PlannerInfo, rel: *mut pg
 }
 
 /// Builds `rel`'s tree from its restrictions, for `index` whose descriptor is `desc`.
-pub(crate) unsafe fn build(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, ops: MatchOps) -> Built {
+/// `extra`: a parameterized path's join clauses (`ppi_clauses`), whose `match_bound` calls on
+/// `index` are leaves whose query text is the outer row's (never implied).
+pub(crate) unsafe fn build(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, ops: MatchOps, extra: &[*mut pg_sys::RestrictInfo]) -> Built {
     let mut cx = Ctx { root, rel, index, desc, ops, tie_depth: 0, out: Built { tree: Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }, exprs: Vec::new(), leaf_exprs: Vec::new() } };
     // SAFETY: the planner's restrictions for this relation.
     unsafe {
@@ -1217,6 +1252,9 @@ pub(crate) unsafe fn build(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Rel
                 cx.out.tree.implied.push(i);
             }
             top.push(p);
+        }
+        for &r in extra {
+            top.push(cx.walk((*r).clause.cast()));
         }
         cx.out.tree.pred = PlanPred::And(top);
     }

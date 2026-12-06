@@ -91,6 +91,8 @@ pub(crate) struct Inner {
     stored_at: u64,
     threshold: Option<Arc<HostThreshold>>,
     accepted: HashSet<u64>,
+    /// The index's view, kept across rescans while it is current (`view::current`).
+    view: Option<crate::view::View>,
     /// Whether this scan's quals are being evaluated now, on `slot` (what `leaf` answers for).
     in_quals: bool,
     slot: *mut pg_sys::TupleTableSlot,
@@ -169,6 +171,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
             stored_at: 0,
             threshold: None,
             accepted: HashSet::new(),
+            view: None,
             in_quals: false,
             slot: std::ptr::null_mut(),
             last: None,
@@ -596,9 +599,21 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         };
         inner.values();
         mark("values");
-        let view = crate::view::open_view(&PgRelation::from_pg(inner.index));
+        // the view kept across rescans while the index is unchanged (a LATERAL's inner scan)
+        let rel = PgRelation::from_pg(inner.index);
+        let view = match inner.view.take() {
+            Some(v) if crate::view::current(&rel, &v) => v,
+            _ => {
+                #[cfg(any(test, feature = "pg_test"))]
+                VIEW_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::view::open_view(&rel)
+            }
+        };
         mark("view");
+        let parts = view.all_parts();
+        let impure = if inner.private.tree.pred.has_json_typed_filter() { view.impure() } else { BTreeSet::new() };
         let desc = view.desc.clone();
+        inner.view = Some(view);
         let schema = crate::descriptor::engine_schema_of(&desc);
         (inner.desc, inner.schema) = (Some(desc.clone()), Some(schema.clone()));
         fn raise<T>(e: std::io::Error) -> T {
@@ -611,7 +626,7 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
                 return;
             };
             let (query, weight) = crate::tinql::parse(&schema.fields[0], &text).unwrap_or_else(|e| raise_engine(e, inner.at(&text, 0)));
-            let search = Search::new(view.all_parts(), bitbm25::Pred::Leaf { field: 0, query, weight }).unwrap_or_else(|e| match crate::diag::query_leaf(&e) {
+            let search = Search::new(parts, bitbm25::Pred::Leaf { field: 0, query, weight }).unwrap_or_else(|e| match crate::diag::query_leaf(&e) {
                 Some(_) => raise_engine(e, inner.at(&text, 0)),
                 None => raise(e),
             });
@@ -624,7 +639,7 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
             return;
         }
         let relation = Some(((*inner.heap).rd_id, (*inner.index).rd_id));
-        let impure = &if inner.private.tree.pred.has_json_typed_filter() { view.impure() } else { BTreeSet::new() };
+        let impure = &impure;
         mark("schema");
         let (pred, unknown, engine_idx, texts) = engine_pred(&inner.private.tree, inner.values.as_ref().unwrap(), &desc, &schema, impure, &inner.carets, inner.estate, relation);
         mark("pred");
@@ -632,11 +647,11 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         inner.arrays = (0..inner.private.tree.leaves.len()).map(|i| array_state(&inner.private.tree, inner.values.as_ref().unwrap(), i)).collect();
         if inner.private.mode == crate::scan::plan::Mode::Matcher {
             // the index's statistics for the leaves, taken once; each batch is scored with them
-            let stats = Search::in_schema(schema.clone(), view.all_parts(), pred.clone()).and_then(|s| s.stats()).unwrap_or_else(|e| texts.raise(e));
+            let stats = Search::in_schema(schema.clone(), parts, pred.clone()).and_then(|s| s.stats()).unwrap_or_else(|e| texts.raise(e));
             inner.mode = Some(Mode::Matcher(Box::new(crate::scan::matcher::Batches::new(heap, inner.index, estate, desc, schema, pred, stats))));
             return;
         }
-        let search = Search::in_schema(schema, view.all_parts(), pred).unwrap_or_else(|e| texts.raise(e)).interrupt(crate::diag::engine_interrupt);
+        let search = Search::in_schema(schema, parts, pred).unwrap_or_else(|e| texts.raise(e)).interrupt(crate::diag::engine_interrupt);
         mark("in_schema");
         let p = &inner.private;
         inner.mode = Some(if p.ordered() {
@@ -837,6 +852,10 @@ unsafe extern "C-unwind" fn end(node: *mut pg_sys::CustomScanState) {
     }
 }
 
+/// Views the scans opened (tests: a rescan keeps its view while the index is unchanged).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) static VIEW_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[pg_guard]
 unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {
     // SAFETY: our node; the next fetch starts over (the query may have new parameters).
@@ -884,7 +903,7 @@ fn nearest(want: impl Fn(&Inner) -> bool) -> Vec<*mut Inner> {
 
 fn unbound(what: &str) -> ! {
     crate::diag::Diag::new("score-unbound", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("{what} can't find the scan it belongs to"))
-        .hint("Call bitbm25.score in the select list of the query that has the ==>.")
+        .hint("Call bitbm25.score in the select list of the query that has the ==>; for a score per joined row, search inside a LATERAL subquery: .. CROSS JOIN LATERAL (SELECT .., bitbm25.score(ctid) FROM t WHERE col ==> outer.text ..)")
         .raise()
 }
 
