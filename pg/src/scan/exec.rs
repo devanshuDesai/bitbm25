@@ -106,6 +106,8 @@ pub(crate) struct Inner {
     pub(crate) above: Option<HashMap<u64, Option<f32>>>,
     /// Part B's scoring this execution (None: the default score alone).
     scoring: Option<Box<Scoring>>,
+    /// The quals `max_score` applies to a candidate (`max_qual`; NULL: none), when it is bound.
+    max_qual: *mut pg_sys::ExprState,
 }
 
 /// Part B's scoring for one execution (spec "How it runs", "`max_score`"): the policy's
@@ -116,8 +118,10 @@ struct Scoring {
     rescore: Option<bitbm25::Rescore>,
     /// The scan's own score is the policy's: the default, or a policy that drives the scan.
     own_is_policy: bool,
-    /// A matcher scan under a policy: its own score is rescored per row.
+    /// A matcher scan under a policy: its own score is rescored per row, when first read.
     rescore_own: bool,
+    /// The row returned last still has the matcher's score, not yet the policy's (`resolve_own`).
+    own_pending: bool,
     variants: Vec<(Option<f64>, Option<f64>)>,
     /// Each scored engine field and its indexed expression (custom_exprs index): a row's text.
     fields: Vec<(u16, u16)>,
@@ -178,34 +182,6 @@ fn pinned_terms(tree: &crate::scan::pred::Tree, engine_idx: &[Option<usize>], va
         }
     }
     out
-}
-
-/// A row's truth under a several-index scan's candidate predicate (its leaves' values, residuals
-/// TRUE), SQL's three-valued logic: what `max_score` counts there. A filter isn't evaluated by the
-/// matcher's sources, so `max_score` over one is refused.
-fn candidate_truth(p: &crate::scan::pred::PlanPred, truths: &[Truth]) -> Truth {
-    use crate::scan::pred::PlanPred;
-    match p {
-        PlanPred::Leaf(i) | PlanPred::Absent(i) => truths.get(*i as usize).copied().unwrap_or(Truth::Unknown),
-        PlanPred::And(v) => {
-            let t: Vec<Truth> = v.iter().map(|c| candidate_truth(c, truths)).collect();
-            if t.contains(&Truth::False) { Truth::False } else if t.iter().all(|x| *x == Truth::True) { Truth::True } else { Truth::Unknown }
-        }
-        PlanPred::Or(v) | PlanPred::DisMax(v) => {
-            let t: Vec<Truth> = v.iter().map(|c| candidate_truth(c, truths)).collect();
-            if t.contains(&Truth::True) { Truth::True } else if t.iter().all(|x| *x == Truth::False) { Truth::False } else { Truth::Unknown }
-        }
-        PlanPred::Not(c) => match candidate_truth(c, truths) {
-            Truth::True => Truth::False,
-            Truth::False => Truth::True,
-            Truth::Unknown => Truth::Unknown,
-        },
-        PlanPred::True | PlanPred::Residual { .. } => Truth::True,
-        PlanPred::False => Truth::False,
-        PlanPred::Filter { .. } => crate::diag::Diag::new("query-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "bitbm25.max_score over leaves on several indexes with a filter beside them is not supported")
-            .hint("Search one index (an index over every column the ==> names), or leave the filter out of max_score's query.")
-            .raise(),
-    }
 }
 
 /// An external parameter's value (None: NULL), as `ExecEvalParamExtern` reads it.
@@ -271,6 +247,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
         let above = private.score_used().then(HashMap::new);
         let plan = (*node).ss.ps.plan;
         let econtext = (*node).ss.ps.ps_ExprContext;
+        let max_qual = if private.scores.max { max_qual(node) } else { std::ptr::null_mut() };
         let inner = Box::into_raw(Box::new(Inner {
             private,
             plan,
@@ -303,6 +280,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
             last: None,
             above,
             scoring: None,
+            max_qual,
         }));
         (*s).inner = inner;
         (*&raw mut SCANS).push((inner, (*estate).es_query_cxt));
@@ -581,7 +559,7 @@ impl Inner {
 impl Scoring {
     fn new(rescore: Option<bitbm25::Rescore>, own_is_policy: bool, rescore_own: bool, variants: Vec<(Option<f64>, Option<f64>)>, fields: Vec<(u16, u16)>) -> Scoring {
         let current = vec![None; variants.len()];
-        Scoring { rescore, own_is_policy, rescore_own, variants, fields, truths: Vec::new(), current, above: HashMap::new(), max: None, max_from: None }
+        Scoring { rescore, own_is_policy, rescore_own, own_pending: false, variants, fields, truths: Vec::new(), current, above: HashMap::new(), max: None, max_from: None }
     }
 }
 
@@ -686,9 +664,55 @@ impl Inner {
         self.scoring.as_deref_mut().unwrap().above.insert(id, vals);
     }
 
+    /// The policy's own score of the row returned last, for a matcher scan under a policy: its
+    /// first reading rescores it. Every reading follows the security quals (a scoring call isn't
+    /// leakproof), so no index expression runs on a row they reject.
+    fn resolve_own(&mut self) {
+        if !self.scoring.as_ref().is_some_and(|s| s.own_pending) {
+            return;
+        }
+        self.scoring.as_deref_mut().unwrap().own_pending = false;
+        if let Some((id, Some(_))) = self.last {
+            // SAFETY: the scan's slot holds the row it returned last; the scan's per-row memory.
+            let x = unsafe { self.rescore_row(self.slot, None, None, (*self.econtext).ecxt_per_tuple_memory) };
+            self.last = Some((id, Some(x)));
+        }
+    }
+
+    /// Whether the candidate in `slot` (its engine leaves, the scan's own score) is a row the
+    /// query could return: the scan's quals as ExecScan applies them to a row it returns (the
+    /// plan's order, security quals first; `max_qual`), in `econtext`, the scan's current row put
+    /// back after. If it is, its score under the policy (`rescore`: rescored, only now).
+    unsafe fn counted(&mut self, econtext: *mut pg_sys::ExprContext, slot: *mut pg_sys::TupleTableSlot, own: f32, leaves: &[Truth], rescore: bool) -> Option<f32> {
+        // SAFETY: the scan's executor state; a row of its heap in `slot`.
+        unsafe {
+            let saved = (self.econtext, self.slot, self.in_quals, self.last, self.truths.clone(), self.stored_at);
+            let s = self.scoring.as_deref_mut().expect("a scoring scan");
+            let n = s.variants.len();
+            let saved_s = (std::mem::replace(&mut s.truths, leaves.to_vec()), std::mem::replace(&mut s.current, vec![None; n]), s.own_pending);
+            s.own_pending = s.rescore_own;
+            self.store(leaves);
+            (self.econtext, self.slot, self.in_quals, self.last) = (econtext, slot, true, Some((pack((*slot).tts_tid), Some(own))));
+            (*econtext).ecxt_scantuple = slot;
+            let pass = self.max_qual.is_null() || {
+                let old = pg_sys::MemoryContextSwitchTo((*econtext).ecxt_per_tuple_memory);
+                let (d, isnull) = eval(self.max_qual, econtext);
+                pg_sys::MemoryContextSwitchTo(old);
+                !isnull && d.value() != 0
+            };
+            let x = pass.then(|| if rescore { self.rescore_row(slot, None, None, (*econtext).ecxt_per_tuple_memory) } else { own });
+            (self.econtext, self.slot, self.in_quals, self.last, self.truths, self.stored_at) = saved;
+            let s = self.scoring.as_deref_mut().unwrap();
+            (s.truths, s.current, s.own_pending) = saved_s;
+            x
+        }
+    }
+
     /// `max_score` (spec): the highest score of the policy (the fields' own `k1`, `b`) among the
-    /// rows the snapshot sees where the candidate predicate is TRUE; None without one. Best first
-    /// over the search when its score is the policy's, else every candidate scored.
+    /// rows the query could return: each candidate the snapshot sees, fetched as the scan fetches
+    /// it, that passes the scan's quals (`counted`: row-level security's first; every qual but
+    /// one reading `max_score` itself); None without one. Best first over the search when its
+    /// score is the policy's, else every candidate.
     unsafe fn compute_max(&mut self) -> Option<f32> {
         // SAFETY: the scan's heap, snapshot and executor state, open while it runs.
         unsafe {
@@ -700,67 +724,51 @@ impl Inner {
             fn raise<T>(e: std::io::Error) -> T {
                 raise_engine(e, EngineAt::Other)
             }
-            let cxt = pg_sys::AllocSetContextCreateExtended(pg_sys::CurrentMemoryContext, c"bitbm25 max_score".as_ptr(), 0, 1024, 8 * 1024 * 1024);
+            let old = pg_sys::MemoryContextSwitchTo((*self.estate).es_query_cxt);
+            let econtext = pg_sys::CreateExprContext(self.estate);
             let slot = pg_sys::table_slot_create(heap, std::ptr::null_mut());
+            pg_sys::MemoryContextSwitchTo(old);
             let saved_truths = std::mem::take(&mut self.scoring.as_deref_mut().unwrap().truths);
             let mut best: Option<f32> = None;
-            let mut keep = |x: f32| {
-                if best.is_none_or(|b| x > b) {
-                    best = Some(x);
-                }
-            };
             match from {
-                MaxFrom::Search(search) if own_is_policy => {
-                    // best first: the first candidate the snapshot sees
-                    let mut c = search.order(vec![bitbm25::SortKey::Score]).unwrap_or_else(raise).cursor();
+                MaxFrom::Search(search) => {
+                    // the scan's own score is the policy's: best first, the first row counted;
+                    // else (a term-edit policy) every candidate counted is rescored
+                    let fetch = (*(*heap).rd_tableam).index_fetch_begin.expect("heap AM fetches")(heap);
+                    let fetch_tuple = (*(*heap).rd_tableam).index_fetch_tuple.expect("heap AM fetches");
+                    let mut c = if own_is_policy { search.order(vec![bitbm25::SortKey::Score]).unwrap_or_else(raise).cursor() } else { search.cursor() };
                     while let Some(h) = c.next() {
                         pgrx::check_for_interrupts();
                         let (id, score) = h.unwrap_or_else(raise);
-                        let (mut tid, mut all_dead) = (unpack(id), false);
-                        if pg_sys::table_index_fetch_tuple_check(heap, &mut tid, snapshot, &mut all_dead) {
-                            keep(score);
-                            break;
-                        }
-                    }
-                }
-                MaxFrom::Search(search) => {
-                    // a term-edit policy: every candidate the snapshot sees, rescored
-                    let fetch = (*(*heap).rd_tableam).index_fetch_begin.expect("heap AM fetches")(heap);
-                    let fetch_tuple = (*(*heap).rd_tableam).index_fetch_tuple.expect("heap AM fetches");
-                    let mut c = search.cursor();
-                    while let Some(h) = c.next() {
-                        pgrx::check_for_interrupts();
-                        let (id, _) = h.unwrap_or_else(raise);
                         let (mut tid, mut call_again, mut all_dead) = (unpack(id), false, false);
-                        if pg_sys::ffi::pg_guard_ffi_boundary(|| fetch_tuple(fetch, &mut tid, snapshot, slot, &mut call_again, &mut all_dead)) {
-                            self.scoring.as_deref_mut().unwrap().truths = c.leaves().to_vec();
-                            keep(self.rescore_row(slot, None, None, cxt));
-                            pg_sys::MemoryContextReset(cxt);
+                        if !pg_sys::ffi::pg_guard_ffi_boundary(|| fetch_tuple(fetch, &mut tid, snapshot, slot, &mut call_again, &mut all_dead)) {
+                            continue;
+                        }
+                        let leaves = c.leaves().to_vec();
+                        let x = self.counted(econtext, slot, score, &leaves, !own_is_policy);
+                        pg_sys::MemoryContextReset((*econtext).ecxt_per_tuple_memory);
+                        if let Some(x) = x {
+                            best = Some(best.map_or(x, |b| b.max(x)));
+                            if own_is_policy {
+                                break;
+                            }
                         }
                     }
                     (*(*heap).rd_tableam).index_fetch_end.expect("heap AM fetches")(fetch);
                 }
                 MaxFrom::Batches(srcs, tree) => {
-                    // the matcher's rows (the snapshot's), each candidate scored
+                    // the matcher's rows (the snapshot's), as the scan returns them
                     let fetch_version = (*(*heap).rd_tableam).tuple_fetch_row_version.expect("heap AM fetches versions");
-                    let mut b = crate::scan::matcher::Batches::new(heap, self.estate, srcs, tree.clone());
+                    let mut b = crate::scan::matcher::Batches::new(heap, self.estate, srcs, tree);
                     while let Some((id, score, leaves)) = b.next() {
-                        let candidate = match &tree {
-                            None => !leaves.is_empty(),
-                            Some(t) => candidate_truth(&t.pred, &leaves) == Truth::True,
-                        };
-                        if !candidate {
-                            continue;
-                        }
-                        if !rescore_own {
-                            keep(score);
-                            continue;
-                        }
                         let mut tid = unpack(id);
-                        if pg_sys::ffi::pg_guard_ffi_boundary(|| fetch_version(heap, &mut tid, snapshot, slot)) {
-                            self.scoring.as_deref_mut().unwrap().truths = leaves;
-                            keep(self.rescore_row(slot, None, None, cxt));
-                            pg_sys::MemoryContextReset(cxt);
+                        if !pg_sys::ffi::pg_guard_ffi_boundary(|| fetch_version(heap, &mut tid, snapshot, slot)) {
+                            continue;
+                        }
+                        let x = self.counted(econtext, slot, score, &leaves, rescore_own);
+                        pg_sys::MemoryContextReset((*econtext).ecxt_per_tuple_memory);
+                        if let Some(x) = x {
+                            best = Some(best.map_or(x, |b| b.max(x)));
                         }
                     }
                     b.close();
@@ -768,9 +776,43 @@ impl Inner {
             }
             self.scoring.as_deref_mut().unwrap().truths = saved_truths;
             pg_sys::ExecDropSingleTupleTableSlot(slot);
-            pg_sys::MemoryContextDelete(cxt);
+            pg_sys::FreeExprContext(econtext, true);
             best
         }
+    }
+}
+
+/// The scan's quals as `max_score` applies them to a candidate: every qual but one that reads
+/// `max_score` itself (it can't decide its own rows), in the plan's order (security quals first);
+/// the node's own when none does.
+unsafe fn max_qual(node: *mut pg_sys::CustomScanState) -> *mut pg_sys::ExprState {
+    #[pg_guard]
+    unsafe extern "C-unwind" fn reads(n: *mut pg_sys::Node, cx: *mut std::ffi::c_void) -> bool {
+        // SAFETY: a plan expression; `cx` the function's oid.
+        unsafe {
+            if n.is_null() {
+                return false;
+            }
+            if (*n).type_ == pg_sys::NodeTag::T_FuncExpr && (*n.cast::<pg_sys::FuncExpr>()).funcid == *cx.cast::<pg_sys::Oid>() {
+                return true;
+            }
+            pg_sys::expression_tree_walker_impl(n, Some(reads), cx)
+        }
+    }
+    // SAFETY: our node during ExecInitNode, its quals initialized.
+    unsafe {
+        let ps = &raw mut (*node).ss.ps;
+        let Some(mut f) = crate::scan::max_score_bound_function() else { return (*ps).qual };
+        let quals = pgrx::PgList::<pg_sys::Node>::from_pg((*(*ps).plan).qual);
+        let kept: Vec<*mut pg_sys::Node> = quals.iter_ptr().filter(|&q| !reads(q, (&raw mut f).cast())).collect();
+        if kept.len() == quals.len() {
+            return (*ps).qual;
+        }
+        let mut list = pgrx::PgList::<pg_sys::Node>::new();
+        for q in kept {
+            list.push(q);
+        }
+        pg_sys::ExecInitQual(list.into_pg(), ps)
     }
 }
 
@@ -1145,13 +1187,13 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             });
             if found {
                 let returned = pack((*slot).tts_tid);
-                let mut score = score;
+                let score = score;
                 if let Some(s) = inner.scoring.as_deref_mut() {
                     s.truths.clone_from(&leaves);
                     s.current.iter_mut().for_each(|v| *v = None);
-                    if s.rescore_own {
-                        score = inner.rescore_row(slot, None, None, (*inner.econtext).ecxt_per_tuple_memory);
-                    }
+                    // the policy's own score waits for the quals before the first reading of it (the
+                    // security quals come first): no index expression runs on a row they reject
+                    s.own_pending = s.rescore_own;
                 }
                 let score = inner.private.score_used().then_some(score);
                 inner.last = Some((returned, score)); // the quals see it; `exec` keeps it once they pass
@@ -1235,6 +1277,7 @@ unsafe extern "C-unwind" fn exec(node: *mut pg_sys::CustomScanState) -> *mut pg_
             inner.forget_row();
             return slot;
         }
+        inner.resolve_own();
         if let (Some(m), Some((id, s))) = (&mut inner.above, inner.last) {
             m.insert(id, s);
         }
@@ -1428,7 +1471,9 @@ pub(crate) fn score_bound(tid: pg_sys::ItemPointerData, k: i64) -> Option<f32> {
     let found = nearest(|i| i.private.scores.contains(&k));
     let Some(&inner) = found.last() else { unbound("bitbm25.score") };
     // SAFETY: a registered scan, alive while its query runs.
-    score_of(unsafe { &*inner }, tid)
+    let inner = unsafe { &mut *inner };
+    inner.resolve_own();
+    score_of(inner, tid)
 }
 
 /// `bitbm25.leaf(s, i)`: the current row's value of leaf `i` of the scan with key `s`, answered

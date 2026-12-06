@@ -1450,6 +1450,87 @@ mod tests {
         assert_eq!(one(&format!("SELECT bitbm25.max_score(ctid) FROM mm WHERE {w} LIMIT 1")).to_bits(), max.to_bits());
     }
 
+    // ---- Security review: max_score counts exactly the rows the query could return ----
+
+    /// sec(id, body): row 1 holds the best `apple` score; with `rls`, a policy hides it from role
+    /// fn_sec (the session's role from then on).
+    fn hidden_best_table(rls: bool) {
+        Spi::run(
+            "CREATE TABLE sec (id int, body text);
+             INSERT INTO sec VALUES (1, 'apple apple apple'), (2, 'apple pie and more words here'), (3, 'apple tart with other words'), (4, 'pear');
+             INSERT INTO sec SELECT g, 'filler words ' || g FROM generate_series(5, 60) g;
+             CREATE INDEX sec_idx ON sec USING bitbm25 (body)",
+        )
+        .unwrap();
+        if rls {
+            Spi::run(
+                "ALTER TABLE sec ENABLE ROW LEVEL SECURITY; CREATE POLICY not_one ON sec USING (id <> 1);
+                 CREATE ROLE fn_sec; GRANT SELECT ON sec TO fn_sec; GRANT USAGE ON SCHEMA bitbm25 TO fn_sec; SET ROLE fn_sec",
+            )
+            .unwrap();
+        }
+    }
+
+    /// Every row's `(score, max_score)` for `wh` on sec; asserts max_score is the returned rows' best.
+    fn assert_max_of_returned(score: &str, wh: &str, n: usize) {
+        let sql = format!("SELECT id, {score}, bitbm25.max_score(ctid) FROM sec WHERE {wh}");
+        let rows: Vec<(i32, f32, f32)> = Spi::connect(|c| c.select(&sql, None, &[]).unwrap().map(|r| (r.get(1).unwrap().unwrap(), r.get(2).unwrap().unwrap(), r.get(3).unwrap().unwrap())).collect());
+        assert_eq!(rows.len(), n, "{sql}: {rows:?}");
+        assert!(rows.iter().all(|r| r.0 != 1), "{sql}: {rows:?}");
+        let max = rows.iter().map(|r| r.1).fold(f32::MIN, f32::max);
+        assert!(rows.iter().all(|r| r.2.to_bits() == max.to_bits()), "{sql}: max_score {} against the returned rows' {max}", rows[0].2);
+    }
+
+    #[pg_test]
+    fn max_score_skips_hidden_rows() {
+        hidden_best_table(true);
+        let scores = ["bitbm25.score(ctid)", "bitbm25.score(ctid, dense_ratio => 0.9)", "bitbm25.score(ctid, dense_ratio => NULL, term_add => ARRAY['pie'])"];
+        for score in scores {
+            assert_max_of_returned(score, "body ==> 'apple'", 2);
+        }
+        // the matcher scan (the index can't narrow an OR with a residual)
+        assert!(plan_of("SELECT id FROM sec WHERE body ==> 'apple' OR id > 1000").contains("Mode: matcher"));
+        for score in scores {
+            assert_max_of_returned(score, "body ==> 'apple' OR id > 1000", 2);
+        }
+    }
+
+    #[pg_test]
+    fn max_score_respects_residuals() {
+        hidden_best_table(false);
+        let scores = ["bitbm25.score(ctid)", "bitbm25.score(ctid, dense_ratio => NULL, term_add => ARRAY['pie'])"];
+        for score in scores {
+            assert_max_of_returned(score, "(body ==> 'apple' AND id <> 1) OR body ==> 'zzz'", 2);
+        }
+        assert!(plan_of("SELECT id FROM sec WHERE (body ==> 'apple' AND id <> 1) OR id > 1000").contains("Mode: matcher"));
+        for score in scores {
+            assert_max_of_returned(score, "(body ==> 'apple' AND id <> 1) OR id > 1000", 2);
+        }
+        // a qual reading max_score itself is the one qual max_score doesn't apply
+        let n = Spi::get_one::<i64>("SELECT count(*) FROM sec WHERE body ==> 'apple' AND bitbm25.score(ctid) >= bitbm25.max_score(ctid)").unwrap().unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[pg_test]
+    fn max_score_rescoring_reads_no_hidden_row() {
+        Spi::run(
+            "CREATE FUNCTION fn_seen(t text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$
+               BEGIN PERFORM set_config('fntest.seen', coalesce(current_setting('fntest.seen', true), '') || '|' || t, false); RETURN t; END $$;
+             CREATE TABLE sx (id int, body text);
+             INSERT INTO sx VALUES (1, 'apple secret'), (2, 'apple pie'), (3, 'apple tart');
+             INSERT INTO sx SELECT g, 'filler ' || g FROM generate_series(4, 40) g;
+             CREATE INDEX sx_idx ON sx USING bitbm25 ((fn_seen(body)));
+             ALTER TABLE sx ENABLE ROW LEVEL SECURITY; CREATE POLICY not_one ON sx USING (id <> 1);
+             CREATE ROLE fn_sx; GRANT SELECT ON sx TO fn_sx; GRANT USAGE ON SCHEMA bitbm25 TO fn_sx;
+             SELECT set_config('fntest.seen', '', false); SET ROLE fn_sx",
+        )
+        .unwrap();
+        let n = Spi::connect(|c| c.select("SELECT bitbm25.score(ctid, dense_ratio => NULL, term_add => ARRAY['pie']), bitbm25.max_score(ctid) FROM sx WHERE fn_seen(body) ==> 'apple'", None, &[]).unwrap().len());
+        assert_eq!(n, 2);
+        let seen = Spi::get_one::<String>("SELECT current_setting('fntest.seen')").unwrap().unwrap();
+        assert!(!seen.contains("secret"), "the index expression ran on the hidden row: {seen}");
+    }
+
     #[pg_test]
     fn max_score_null_without_candidate() {
         variant_table();

@@ -14,9 +14,11 @@ STABLE, PARALLEL UNSAFE.
 
 ## Returns
 
-The highest score of the relation's scoring policy (its `score` calls' `dense_ratio`, `term_add` and `term_replace`, with the fields' own `k1` and `b`) among the rows the snapshot sees that the scan's `==>` predicate matches (other quals aren't applied, as in TIN). The same value for every row of one execution; NULL when no row matches. `score(ctid) / max_score(ctid)` gives a score in [0, 1].
+The highest score of the relation's scoring policy (its `score` calls' `dense_ratio`, `term_add` and `term_replace`, with the fields' own `k1` and `b`) among the rows the scan could return to you: the rows the snapshot sees that pass every condition on the table, row-level security's policies first, as `count(*)` counts them. A condition that reads `max_score` itself (`score(ctid) >= 0.5 * max_score(ctid)`) is the one it doesn't apply, since it can't decide its own rows. The same value for every row of one execution; NULL when no row qualifies. `score(ctid) / max_score(ctid)` gives a score in [0, 1].
 
-Computed once per execution, on the first call: best-first from the index when the scan computes the policy's score (the default policy, or `dense_ratio` alone), else by scoring every matching row.
+This differs from TIN, whose `tin.max_score` reads every row the `==>` matches: here a row a policy hides, or another condition rejects, never counts, and no expression of the index is evaluated on a row before its security policies pass.
+
+Computed once per execution, on the first call: best-first from the index when the scan computes the policy's score (the default policy, or `dense_ratio` alone), the first row that qualifies; else by scoring every row that qualifies.
 
 ## Example
 
