@@ -298,6 +298,19 @@ positions-on lost the top-10 term workloads at 0.86 to 0.92 of the qps with a p9
 times higher, against 0.85 to 0.94 without them, and its cold first query took p99 1,481 ms against
 379 ms. So `positions` defaults to `false`: phrases need an index built with `positions = true`.
 
+What query shape (boosts, `AT LEAST`, `ANY`, dis-max, joins, several indexes) costs queries that
+don't use it, by instructions retired against the code before it (`ed045fb`; `postgres --single`
+over 100,000-row tables, six alternating pairs, medians, setup subtracted): top 10 and count of OR
+and AND on clean and churned heaps, two-field and sparse workloads 0.980-1.000x; planning them
+0.991-0.994x, and a residual beside a `==>` 1.001x; `REINDEX` 1.001x. Planning is below 1.0 because
+the access method's oid is now cached per backend (reset by a syscache invalidation), a lookup the
+code before made several times a plan; without that, query shape's own planning work is under 2%
+of a plan. Using it (instructions per top-10 statement, against the plain query): `'a^2 b'` 1.77x
+`'a b'`, `'(a b)^-0.5'` 2.49x, `'a^=1'` 3.74x `'a'`, `AT LEAST 2 OF [a b c d]` 2.62x their `OR`.
+Wall clock, one client: `title ==> 'x' OR body ==> 'x'` takes 1.8 ms on one index over both
+columns and 3.9 s on two indexes (the matcher reads every row); a `LATERAL` top 3 for each of
+1,000 authors 15 ms.
+
 ## TINQL equivalents of tsquery operators
 
 | tsquery | TINQL |
