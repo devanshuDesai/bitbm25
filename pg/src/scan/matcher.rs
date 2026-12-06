@@ -25,6 +25,7 @@ fn raise<T>(e: std::io::Error) -> T {
 }
 
 /// One index a matcher scan searches each batch under (leaves on several indexes: one per index).
+#[derive(Clone)]
 pub(crate) struct BatchSource {
     pub(crate) index: pg_sys::Relation,
     pub(crate) desc: Arc<Descriptor>,

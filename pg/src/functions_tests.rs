@@ -1085,7 +1085,6 @@ mod tests {
     }
 
     #[pg_test]
-    #[ignore = "first run in Task B6 (needs score's options)"]
     fn score_stop_words_alter_without_reindex() {
         stop_words_table();
         Spi::run("ALTER INDEX sw_idx SET (score_stop_words = 'zebra')").unwrap();
@@ -1294,6 +1293,223 @@ mod tests {
         assert!(p.contains("Sort Keys: score DESC") && !p.contains("->  Sort"), "{p}");
         let p = plan_of("SELECT id FROM docs WHERE body ==> 'apple' ORDER BY bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) DESC LIMIT 10");
         assert!(p.contains("->  Sort") && !p.contains("Sort Keys: score DESC"), "{p}");
+    }
+
+    // ---- Part B, Task B6: execution ----
+
+    /// 400 rows whose terms run from dense (t0, t1) to rare, and their index.
+    fn variant_table() {
+        let docs = bitbm25::oracle::corpus(400, 23, 12);
+        let rows: Vec<String> = docs.iter().enumerate().map(|(i, d)| format!("({}, '{d}')", i + 1)).collect();
+        Spi::run(&format!("CREATE TABLE vr (id int, body text); INSERT INTO vr VALUES {}; CREATE INDEX vr_idx ON vr USING bitbm25 (body)", rows.join(","))).unwrap();
+    }
+
+    const VQ: &str = "t0 OR t7 OR t31";
+
+    fn id_scores(sql: &str) -> Vec<(i32, f32)> {
+        Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap())).collect())
+    }
+
+    /// `(id, score, f64 sum, mass)` of every row of vr matching `query`, by `Rescore` over vr_idx's
+    /// parts as a scan builds it; `mass` sums the contributions' magnitudes.
+    fn rescored(query: &str, policy: &bitbm25::Policy, k1: Option<f64>, b: Option<f64>) -> Vec<(i32, f32, f64, f64)> {
+        let rel = crate::testing::open_named("vr_idx");
+        let view = crate::view::open_view(&rel);
+        let schema = crate::descriptor::engine_schema_of(&view.desc);
+        let (q, w) = crate::tinql::parse(&schema.fields[0], query).unwrap();
+        let pinned: Vec<std::collections::HashSet<String>> = vec![q.pinned_terms().into_iter().map(str::to_string).collect()];
+        let search = bitbm25::Search::new(view.all_parts(), bitbm25::Pred::Leaf { field: 0, query: q, weight: w }).unwrap();
+        let r = bitbm25::Rescore::new(&search, &schema, policy, &pinned).unwrap();
+        let rows: Vec<(i32, String)> = Spi::connect(|c| c.select(&format!("SELECT id, body FROM vr WHERE body ==> '{query}' ORDER BY id"), None, &[]).unwrap().map(|r| (r.get(1).unwrap().unwrap(), r.get(2).unwrap().unwrap())).collect());
+        rows.iter()
+            .map(|(id, body)| {
+                let text = |f: u16| (f == 0).then_some(bitbm25::TextValue::One(body));
+                let e = r.explain(&[bitbm25::Truth::True], &text, k1, b).unwrap();
+                let mass = e.leaves.iter().flat_map(|l| &l.terms).map(|t| t.contribution.abs()).sum();
+                (*id, r.score(&[bitbm25::Truth::True], &text, k1, b).unwrap(), e.sum, mass)
+            })
+            .collect()
+    }
+
+    fn policy(dense_ratio: Option<f32>, edit: Option<bitbm25::TermEdit>) -> bitbm25::Policy {
+        bitbm25::Policy { dense_ratio: dense_ratio.map(f64::from), stop_words: Vec::new(), edit }
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn assert_same_bits(got: &[(i32, f32)], want: &[(i32, f32, f64, f64)], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}");
+        assert!(!got.is_empty(), "{what}");
+        for (g, w) in got.iter().zip(want) {
+            assert_eq!((g.0, g.1.to_bits()), (w.0, w.1.to_bits()), "{what}: {} against {}", g.1, w.1);
+        }
+    }
+
+    #[pg_test]
+    fn variant_scores_equal_rescore() {
+        use bitbm25::TermEdit::{Add, Replace};
+        variant_table();
+        for (opts, policy, k1, b) in [
+            ("dense_ratio => NULL, k1 => 2", policy(None, None), Some(2.0), None),
+            ("dense_ratio => NULL, b => 0.3", policy(None, None), None, Some(f64::from(0.3f32))),
+            ("dense_ratio => 0.1, k1 => 0.5", policy(Some(0.1), None), Some(0.5), None),
+            ("dense_ratio => NULL, term_add => ARRAY['t2', 't7']", policy(None, Some(Add(strings(&["t2", "t7"])))), None, None),
+            ("dense_ratio => NULL, term_replace => ARRAY['t2']", policy(None, Some(Replace(strings(&["t2"])))), None, None),
+            ("dense_ratio => 0.1, k1 => 3, b => 0.5, term_add => ARRAY['t3']", policy(Some(0.1), Some(Add(strings(&["t3"])))), Some(3.0), Some(0.5)),
+        ] {
+            let got = id_scores(&format!("SELECT id, bitbm25.score(ctid, {opts}) FROM vr WHERE body ==> '{VQ}' ORDER BY id"));
+            assert_same_bits(&got, &rescored(VQ, &policy, k1, b), opts);
+        }
+    }
+
+    #[pg_test]
+    fn two_k1_variants_one_statement() {
+        variant_table();
+        let rows: Vec<(i32, f32, f32)> = Spi::connect(|c| {
+            c.select(&format!("SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => 2), bitbm25.score(ctid, dense_ratio => NULL, k1 => 3) FROM vr WHERE body ==> '{VQ}' ORDER BY id"), None, &[])
+                .unwrap()
+                .map(|r| (r.get(1).unwrap().unwrap(), r.get(2).unwrap().unwrap(), r.get(3).unwrap().unwrap()))
+                .collect()
+        });
+        let two: Vec<(i32, f32)> = rows.iter().map(|r| (r.0, r.1)).collect();
+        let three: Vec<(i32, f32)> = rows.iter().map(|r| (r.0, r.2)).collect();
+        assert_same_bits(&two, &rescored(VQ, &policy(None, None), Some(2.0), None), "k1 => 2");
+        assert_same_bits(&three, &rescored(VQ, &policy(None, None), Some(3.0), None), "k1 => 3");
+    }
+
+    #[pg_test]
+    fn variant_above_sort_and_limit() {
+        variant_table();
+        let want = rescored(VQ, &policy(None, None), Some(2.0), None);
+        let call = "bitbm25.score(ctid, dense_ratio => NULL, k1 => 2)";
+        // read above the Sort and the Limit (Postgres postpones a costly target past them)
+        let sql = format!("SELECT id, {call} FROM vr WHERE body ==> '{VQ}' ORDER BY id DESC LIMIT 5");
+        let p = plan_of(&sql);
+        let output_of = |node: &str| p.lines().skip_while(|l| !l.contains(node)).nth(1).unwrap_or("").to_string();
+        assert!(output_of("Limit").contains("score_variant_bound") && !output_of("Custom Scan").contains("score_variant_bound"), "{p}");
+        let got = id_scores(&sql);
+        let mut w: Vec<_> = want.iter().rev().take(5).cloned().collect();
+        w.sort_by_key(|x| std::cmp::Reverse(x.0));
+        assert_same_bits(&got, &w, "ordered by id");
+        // ordered by the variant itself: the sort runs above the scan
+        let got = id_scores(&format!("SELECT id, {call} FROM vr WHERE body ==> '{VQ}' ORDER BY {call} DESC, id LIMIT 5"));
+        let mut w = want.clone();
+        w.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        w.truncate(5);
+        assert_same_bits(&got, &w, "ordered by the variant");
+    }
+
+    #[pg_test]
+    fn driving_policy_equals_rescore() {
+        variant_table();
+        let sql = format!("SELECT id, bitbm25.score(ctid, dense_ratio => 0.1) FROM vr WHERE body ==> '{VQ}' ORDER BY bitbm25.score(ctid, dense_ratio => 0.1) DESC LIMIT 10");
+        let p = plan_of(&sql);
+        assert!(p.contains("Sort Keys: score DESC") && !p.contains("->  Sort"), "pruned: {p}");
+        let got: Vec<(u64, f32)> = id_scores(&sql).into_iter().map(|(id, s)| (id as u64, s)).collect();
+        let mut want: Vec<(u64, f64, f64)> = rescored(VQ, &policy(Some(0.1), None), None, None).into_iter().map(|(id, _, sum, mass)| (id as u64, sum, mass)).collect();
+        want.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        bitbm25::oracle::check_ranking_mass(&got, &want, 10).unwrap();
+        // the policy elides something here: some row's score differs from the plain one
+        let plain = id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM vr WHERE body ==> '{VQ}' ORDER BY id"));
+        let elided = id_scores(&format!("SELECT id, bitbm25.score(ctid, dense_ratio => 0.1) FROM vr WHERE body ==> '{VQ}' ORDER BY id"));
+        assert!(plain.iter().zip(&elided).any(|(a, b)| a.1 != b.1), "nothing was dense");
+    }
+
+    #[pg_test]
+    fn max_score_is_max() {
+        variant_table();
+        let one = |sql: &str| Spi::get_one::<f32>(sql).unwrap().unwrap();
+        // the default policy: the scan's own score
+        let max = one(&format!("SELECT max(bitbm25.score(ctid)) FROM vr WHERE body ==> '{VQ}'"));
+        assert_eq!(one(&format!("SELECT bitbm25.max_score(ctid) FROM vr WHERE body ==> '{VQ}' LIMIT 1")).to_bits(), max.to_bits());
+        // an elided policy, and a term-edit policy (every candidate rescored)
+        for opts in ["dense_ratio => 0.1", "dense_ratio => NULL, term_add => ARRAY['t2']"] {
+            let rows: Vec<(f32, f32)> = Spi::connect(|c| {
+                c.select(&format!("SELECT bitbm25.score(ctid, {opts}), bitbm25.max_score(ctid) FROM vr WHERE body ==> '{VQ}'"), None, &[]).unwrap().map(|r| (r.get(1).unwrap().unwrap(), r.get(2).unwrap().unwrap())).collect()
+            });
+            let max = rows.iter().map(|r| r.0).fold(f32::MIN, f32::max);
+            assert!(rows.iter().all(|r| r.1.to_bits() == max.to_bits()), "{opts}: {max} against {:?}", rows.first());
+        }
+        // a row the snapshot doesn't see isn't a candidate
+        let top = Spi::get_one::<i32>(&format!("SELECT id FROM vr WHERE body ==> '{VQ}' ORDER BY bitbm25.score(ctid) DESC LIMIT 1")).unwrap().unwrap();
+        Spi::run(&format!("DELETE FROM vr WHERE id = {top}")).unwrap();
+        let max = one(&format!("SELECT max(bitbm25.score(ctid)) FROM vr WHERE body ==> '{VQ}'"));
+        assert_eq!(one(&format!("SELECT bitbm25.max_score(ctid) FROM vr WHERE body ==> '{VQ}' LIMIT 1")).to_bits(), max.to_bits());
+        // leaves on several indexes: every candidate scored
+        Spi::run(
+            "CREATE TABLE mm (id int, title text, body text);
+             INSERT INTO mm SELECT g, 'w' || g % 7 || ' w' || (g * 3) % 11, 'w' || g % 5 || ' w' || (g * 7) % 13 FROM generate_series(1, 500) g;
+             CREATE INDEX mm_t ON mm USING bitbm25 (title); CREATE INDEX mm_b ON mm USING bitbm25 (body); ANALYZE mm",
+        )
+        .unwrap();
+        let w = "title ==> 'w1 OR w3' OR body ==> 'w2'";
+        assert!(plan_of(&format!("SELECT id FROM mm WHERE {w}")).contains("Sources:"));
+        let max = one(&format!("SELECT max(bitbm25.score(ctid)) FROM mm WHERE {w}"));
+        assert_eq!(one(&format!("SELECT bitbm25.max_score(ctid) FROM mm WHERE {w} LIMIT 1")).to_bits(), max.to_bits());
+    }
+
+    #[pg_test]
+    fn max_score_null_without_candidate() {
+        variant_table();
+        // max_score is called for a returned row, a visible candidate, so it is NULL only where
+        // nothing is returned
+        assert_eq!(runs("SELECT count(*)::text FROM vr WHERE body ==> 'nope'"), "0");
+        assert_eq!(runs("SELECT (max(m) IS NULL)::text FROM (SELECT bitbm25.max_score(ctid) m FROM vr WHERE body ==> 'nope') s"), "true");
+    }
+
+    #[pg_test]
+    fn no_scored_term_scores_zero() {
+        variant_table();
+        for opts in ["dense_ratio => NULL, term_replace => ARRAY['nope']", "dense_ratio => 0"] {
+            let got = floats(&format!("SELECT bitbm25.score(ctid, {opts}) FROM vr WHERE body ==> '{VQ}'"));
+            assert!(!got.is_empty() && got.iter().all(|s| s.to_bits() == 0), "{opts}: {:?}", &got[..got.len().min(5)]);
+        }
+    }
+
+    #[pg_test]
+    fn new_functions_unbound() {
+        bound_tables();
+        for call in ["bitbm25.max_score(d.ctid)", "bitbm25.explain_score(d.ctid)::text", "bitbm25.score(d.ctid, dense_ratio => NULL, k1 => 2)"] {
+            let f = fields(&format!("SELECT (SELECT {call} FROM src) FROM docs d WHERE body ==> 'apple'"));
+            assert_eq!(id_of(&f), "score-unbound", "{call}: {f:?}");
+        }
+    }
+
+    #[pg_test]
+    fn param_option_out_of_range() {
+        bound_tables();
+        Spi::run("SET plan_cache_mode = force_generic_plan; PREPARE p(real) AS SELECT bitbm25.score(ctid, dense_ratio => NULL, k1 => $1) FROM docs WHERE body ==> 'apple'").unwrap();
+        let f = fields("EXECUTE p(20000)");
+        assert_eq!((f[0].as_str(), id_of(&f)), ("22023", "score-option-out-of-range"), "{f:?}");
+        assert!(f[2].contains("between 0 and 10000"), "{f:?}");
+        Spi::run("EXECUTE p(2)").unwrap();
+    }
+
+    #[pg_test]
+    fn param_options_differ() {
+        bound_tables();
+        Spi::run("SET plan_cache_mode = force_generic_plan; PREPARE q(real, real) AS SELECT bitbm25.score(ctid, dense_ratio => $1), bitbm25.score(ctid, dense_ratio => $2) FROM docs WHERE body ==> 'apple'").unwrap();
+        let f = fields("EXECUTE q(0.1, 0.2)");
+        assert_eq!((f[0].as_str(), id_of(&f)), ("42601", "score-options-differ"), "{f:?}");
+        assert!(f[2].contains("0.1") && f[2].contains("0.2"), "{f:?}");
+        Spi::run("EXECUTE q(0.1, 0.1)").unwrap();
+    }
+
+    #[pg_test]
+    fn dense_ratio_above_one() {
+        variant_table();
+        // no stop words: elision off, the plain score bit for bit
+        let plain = id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM vr WHERE body ==> '{VQ}' ORDER BY id"));
+        let two = id_scores(&format!("SELECT id, bitbm25.score(ctid, dense_ratio => 2) FROM vr WHERE body ==> '{VQ}' ORDER BY id"));
+        assert_eq!(plain.iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>(), two.iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>());
+        // stop words kept: zebra's contribution is gone ('the' is the default analyzer's stop word)
+        stop_words_table();
+        let q = |opts: &str| floats(&format!("SELECT bitbm25.score(ctid{opts}) FROM sw WHERE body ==> 'zebra cat' ORDER BY id"));
+        let (plain, two) = (q(""), q(", dense_ratio => 2"));
+        assert_eq!(plain.len(), two.len());
+        assert!(plain.iter().zip(&two).all(|(p, t)| t < p), "{plain:?} {two:?}");
     }
 
     /// Plans `sql` (its `$n` typed by `types`, type names) in an internal subtransaction and

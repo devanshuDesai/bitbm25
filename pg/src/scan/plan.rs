@@ -1004,6 +1004,9 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
                         c.scores = super::variants::recall(k).unwrap_or_else(|| Scores { keys: vec![k], ..Default::default() });
                     }
                 }
+                if o.is_some_and(|o| is(o.max_bound)) {
+                    c.scores.max = true;
+                }
             } else if !c.rebind {
             } else if func == c.score {
                 if !c.scores.policies.contains(&Variant::default()) {
@@ -1023,6 +1026,7 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
                     c.rebind(f, o.variant.expect("score_variant_bound exists with the extension"), Some(i));
                 }
             } else if let Some(o) = o.filter(|o| is(o.max)) {
+                c.scores.max = true;
                 c.rebind(f, o.max_bound.expect("max_score_bound exists with the extension"), None);
             } else if let Some(o) = o.filter(|o| is(o.explain)) {
                 c.rebind(f, o.explain_bound.expect("explain_score_bound exists with the extension"), Some(-1));
@@ -1097,7 +1101,7 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
                 (*c).constvalue = pg_sys::Datum::from(v);
             }
         }
-        if scores.policy() != Variant::default() || !scores.variants.is_empty() {
+        if scores.needs_execution() {
             super::variants::remember(&scores); // a plain binding needs nothing recalled
         }
         scores

@@ -145,8 +145,8 @@ mod bitbm25 {
         term_add: default!(Option<pgrx::Array<&str>>, "NULL"),
         term_replace: default!(Option<pgrx::Array<&str>>, "NULL"),
     ) -> Option<f32> {
-        let _ = (dense_ratio, k1, b, term_add, term_replace); // bound by the planner, never read here
-        crate::scan::exec::score(tid?)
+        let _ = (tid, dense_ratio, k1, b, term_add, term_replace); // bound by the planner, never read here
+        crate::scan::exec::unbound_call("bitbm25.score")
     }
 
     /// `bitbm25.score(t.ctid)` bound by the planner to the scan of `t` (key `k`): internal; the
@@ -160,27 +160,27 @@ mod bitbm25 {
     /// scan's variant `v`: internal.
     #[pg_extern(stable, parallel_unsafe)]
     fn score_variant_bound(tid: pg_sys::ItemPointerData, k: i64, v: i32) -> Option<f32> {
-        let _ = (k, v);
-        crate::scan::exec::score(tid) // nothing binds it yet (Task B5)
+        crate::scan::exec::score_variant_bound(tid, k, v)
     }
 
     /// The highest score of the relation's scoring policy among the rows its `==>` matches.
     #[pg_extern(stable, parallel_unsafe)]
     fn max_score(tid: pg_sys::ItemPointerData) -> Option<f32> {
-        crate::scan::exec::score(tid) // bound from Task B5
+        let _ = tid;
+        crate::scan::exec::unbound_call("bitbm25.max_score")
     }
 
     /// `bitbm25.max_score(t.ctid)` bound to the scan of `t` (key `k`): internal.
     #[pg_extern(stable, parallel_unsafe)]
     fn max_score_bound(tid: pg_sys::ItemPointerData, k: i64) -> Option<f32> {
-        let _ = k;
-        crate::scan::exec::score(tid) // nothing binds it yet (Task B6)
+        crate::scan::exec::max_score_bound(tid, k)
     }
 
     /// How the row's score adds up: each leaf's terms with their BM25 inputs and contributions.
     #[pg_extern(stable, parallel_unsafe)]
     fn explain_score(tid: pg_sys::ItemPointerData) -> Option<pgrx::JsonB> {
-        crate::scan::exec::score(tid).map(|_| unreachable!()) // bound from Task B5
+        let _ = tid;
+        crate::scan::exec::unbound_call("bitbm25.explain_score")
     }
 
     /// `bitbm25.explain_score(t.ctid)` bound to the scan of `t` (key `k`), the policy of variant

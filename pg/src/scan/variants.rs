@@ -137,6 +137,18 @@ pub(crate) struct Scores {
     pub(crate) policies: Vec<Variant>,
     /// What `score_variant_bound(tid, K, V)` and `explain_score_bound(tid, K, V)` read.
     pub(crate) variants: Vec<Variant>,
+    /// A `max_score` call is bound to the scan.
+    pub(crate) max: bool,
+}
+
+/// The relation's scoring this execution: its policy (parameters read, every check done) and each
+/// variant's `k1` and `b` (None: each field's own).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Resolved {
+    pub(crate) dense_ratio: Option<f32>,
+    pub(crate) edit: Option<bitbm25::TermEdit>,
+    pub(crate) variants: Vec<(Option<f64>, Option<f64>)>,
+    pub(crate) max: bool,
 }
 
 impl Scores {
@@ -146,6 +158,67 @@ impl Scores {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.keys.is_empty()
+    }
+
+    /// Whether the scan does anything for its scoring calls beyond the default score: a policy
+    /// (a parameter's may turn out NULL), a variant, or `max_score`.
+    pub(crate) fn needs_execution(&self) -> bool {
+        self.max || !self.variants.is_empty() || self.policies.iter().any(|p| *p != Variant::default())
+    }
+
+    /// The execution's scoring (spec "Scoring controls": parameters are checked when the scan
+    /// starts): each option's value, a parameter's read by `param` (None: NULL); every policy
+    /// written must agree (`score-options-differ`, naming `table`), values within their domains
+    /// (`score-option-out-of-range`), and `term_add` not beside `term_replace`.
+    pub(crate) fn resolve(&self, table: &str, param: &mut dyn FnMut(i32) -> Option<pg_sys::Datum>) -> Resolved {
+        fn num(o: &Opt<f32>, name: &str, param: &mut dyn FnMut(i32) -> Option<pg_sys::Datum>) -> Option<f32> {
+            let v = match o {
+                Opt::Null => None,
+                Opt::Value(v) => Some(*v),
+                Opt::Param(p) => param(*p).map(real),
+            };
+            if let Some(v) = v {
+                check_domain(name, v);
+            }
+            v
+        }
+        let mut policies: Vec<(Option<f32>, Option<Vec<String>>, Option<Vec<String>>)> = Vec::new();
+        for p in &self.policies {
+            let dense = num(&p.dense_ratio, "dense_ratio", param);
+            policies.push((dense, None, None));
+        }
+        for (i, p) in self.policies.iter().enumerate() {
+            for (o, slot) in [(&p.term_add, 1), (&p.term_replace, 2)] {
+                let v = match o {
+                    Opt::Null => None,
+                    Opt::Value(v) => Some(v.clone()),
+                    Opt::Param(n) => param(*n).map(texts),
+                };
+                if slot == 1 { policies[i].1 = v } else { policies[i].2 = v }
+            }
+        }
+        let shown = |p: &(Option<f32>, Option<Vec<String>>, Option<Vec<String>>)| Variant {
+            dense_ratio: p.0.map_or(Opt::Null, Opt::Value),
+            term_add: p.1.clone().map_or(Opt::Null, Opt::Value),
+            term_replace: p.2.clone().map_or(Opt::Null, Opt::Value),
+            ..Variant::default()
+        };
+        if let Some(first) = policies.first() {
+            if let Some(other) = policies.iter().find(|p| *p != first) {
+                differ(table, &shown(first), &shown(other));
+            }
+        }
+        let (dense_ratio, add, replace) = policies.into_iter().next().unwrap_or_default();
+        if add.is_some() && replace.is_some() {
+            conflict(true);
+        }
+        let edit = match (add, replace) {
+            (Some(a), _) => Some(bitbm25::TermEdit::Add(a)),
+            (_, Some(r)) => Some(bitbm25::TermEdit::Replace(r)),
+            _ => None,
+        };
+        let variants = self.variants.iter().map(|v| (num(&v.k1, "k1", param).map(f64::from), num(&v.b, "b", param).map(f64::from))).collect();
+        Resolved { dense_ratio, edit, variants, max: self.max }
     }
 
     /// The relation's policy as written (the first; the others agree or are refused at start).
@@ -164,6 +237,7 @@ impl Scores {
                 v.encode(o);
             }
         }
+        o.push(self.max as u8);
     }
 
     pub(crate) fn decode<'a>(take: &mut impl FnMut(usize) -> &'a [u8]) -> Scores {
@@ -173,7 +247,7 @@ impl Scores {
         let policies = (0..n).map(|_| Variant::decode(take)).collect();
         let n = u16::from_le_bytes(take(2).try_into().unwrap());
         let variants = (0..n).map(|_| Variant::decode(take)).collect();
-        Scores { keys, policies, variants }
+        Scores { keys, policies, variants, max: take(1)[0] != 0 }
     }
 
     /// Adds `v` to the variants (once) and returns its index.
