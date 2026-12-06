@@ -241,6 +241,8 @@ for part B). Task A0 (and B0, C0, D0 for later merges) checks each name against 
    ≤ 1.03 (the parent's, stricter than the spec's 1.05), planning of untouched queries ≤ 1.005.
    Noise rule (spec §1): a side whose runs spread more than 0.5% reruns to ten pairs; still spread,
    or a median past the threshold by less than the spread, is "inconclusive" and goes to the user.
+   Every part's gate judges against W3, the wave's branch point (spec §1), never against the previous
+   part, so four parts can't compound past the threshold.
 2. **The per-piece gate is `bench/det`**, not the spec's `scripts/engine-instr.py --bench-v2` and
    `bench/gate.py --instr`, which wave 3 never built: engine binaries under `ab.py` with
    `REPS=60` and the segment open subtracted (each workload billions of instructions), and the
@@ -263,9 +265,13 @@ for part B). Task A0 (and B0, C0, D0 for later merges) checks each name against 
    into `rel->reltarget` (single-relation queries only, spec §3) and are evaluated by the scan
    node's projection in the participant, where `SCANS` holds that participant's scan; Postgres's
    setrefs turn every upper reference into a Var of the Gather's output. That holds only where the
-   call survives into the scan/join target: `make_group_input_target` and
-   `make_window_input_target` flatten an Aggref's or WindowFunc's arguments to Vars, so a bound call
-   inside one (or in `HAVING`) would run above Gather; such a query gets no partial paths (B2). The spec's
+   call survives into the scan/join target. `make_group_input_target` flattens every column that is
+   not a grouping key, `make_window_input_target` every column that is not a window partition or
+   order key, and `make_sort_input_target` postpones volatile, set-returning or expensive columns
+   above the sort; each would leave the call to run above Gather, in the leader. So a relation with
+   bound calls gets no partial paths when the query has aggregates, `GROUP BY`, grouping sets,
+   `HAVING` or window functions, or when a target entry holding a bound call is volatile,
+   set-returning or costs more than 10 × `cpu_operator_cost` (B2). The spec's
    `custom_scan_tlist` and virtual slot are needed only for index-only output (A6), where the scan
    fills the bound values itself. Same effect, less code; a call evaluated anywhere else still
    raises 0b's `score-unbound`.
@@ -357,8 +363,10 @@ for part B). Task A0 (and B0, C0, D0 for later merges) checks each name against 
     inheritance parent it raises `query-unsupported` ("global partition statistics over an
     inheritance parent"): such children have no partitioned index to sum over. Global statistics
     are read at execution start (a cached plan follows `SET`); planning uses the GUC only to
-    withhold partial paths. Per-execution cache: keyed by `(es_query_cxt, top parent oid)`, freed by a
-    reset callback on `es_query_cxt`.
+    withhold partial paths. Per-execution cache: keyed by `(es_query_cxt, top parent oid, the
+    sorted (field, term) set the predicate scores)`, so two searches of one parent in a statement and
+    a rescan with a new query text each get their own sums; freed by a reset callback on
+    `es_query_cxt`.
 30. **Range routing compares with the engine's Postgres order:** `Value::pg_cmp(&self, &Value) ->
     Option<Ordering>` (public wrapper of the crate-private `pg_cmp`), valid for every `partition_by`
     kind (keyword only under `C`/`POSIX`, NaN greatest).
@@ -458,9 +466,11 @@ this piece's workloads); `bench/sql_oracle.py` and its tests (C7); `bench/writes
 
 **Files:**
 - Create: `bench/wave.py`, `tests/test_wave.py`, `bench/cloud/setup.sh`
-- Modify: `bench/functions.py` and `bench/qs_det.py` (a `WAVE_WORKLOADS` list each, from their
-  reported workloads: named additions), `bench/gate.py` (`_con(dsn: str | None = None)`; `_setup(side, docs, cfg, pg_search: bool = True)`:
-  its pg_search tables only when `pg_search`; defaults keep the docker gate as it is)
+- Modify: `bench/functions.py` and `bench/qs_det.py` (a `WAVE_WORKLOADS` list and a `WAVE_SETUP`
+  each, from their reported workloads and tables: named additions), `bench/gate.py`
+  (`_con(dsn: str | None = None)`; `_setup(side, docs, cfg, pg_search: bool = True, post_foundation:
+  bool | None = None)`: its pg_search tables only when `pg_search`; the two-field and sparse tables when
+  `post_foundation`, which defaults to `side == "candidate"`, so the docker gate is unchanged)
 
 **Interfaces:**
 ```python
@@ -477,6 +487,8 @@ def stop(side: Side) -> None
 def judged_names(clients: list[int], extra: list[tuple[str, str]]) -> list[str]
     # f"{table}:{mode}:{kind}:c{c}:{prep}", steady, cold, two-field, sparse, then each extra (module) workload
 def report(n: int, verdicts: dict, facts: dict, path: pathlib.Path) -> None
+# each module: WAVE_SETUP(con, docs, side: str) -> None builds its tables on that side (idempotent);
+# WAVE_WORKLOADS: list[tuple[str, str]]; optional COLD_WORKLOADS, PG_SEARCH
 def main(argv: list[str]) -> int
 ```
 `uv run python -m bench.wave <n> --dataset <name> --side pre=<pg>:<data>:<commit> --side prev=… --side
@@ -488,7 +500,10 @@ eight (`top10`/`count` × `or`/`and` × clean/churned) at 1 and 8 clients, prepa
 (`gate.PREPARE`), steady insert and `cold:restart` against both baselines; two-field
 (`order`, `other`) and sparse judged against `prev`, reported against `pre` (0b's ruling R4); each
 `--modules` module's `WAVE_WORKLOADS: list[tuple[str, str]]` (name, SQL with `%s` for a query)
-judged against `prev` where `prev` can run it (its SQL succeeds there) and reported against `pre`
+judged against `prev` where `prev` can run it and reported against `pre`. Each side runs
+`gate._setup(.., pg_search=False, post_foundation=side != "pre")` and every module's `WAVE_SETUP`
+first. A setup or workload that fails on `head` fails the gate; one that fails on `pre` or `prev` makes
+that comparison "reported (baseline can't run it)", with the error in the report
 and, with `--pg-search-docker`, against the module's `PG_SEARCH` counterpart; a module's
 `COLD_WORKLOADS: list[tuple[str, str]]` (name, setup SQL run after `gate._restart_cold`, before
 timing, e.g. a `prewarm`) are judged like `cold:restart`. Verdicts through `gate.paired_verdict` (mean ≥ 0.98, 95% BCa lower bound > 0.95, p99 ≤
@@ -501,6 +516,8 @@ the corpus; written, not run (R4).
   - `test_judged_names`: `judged_names([1, 8], [])` holds 38 names: 32 term workloads (2 tables × 2
     modes × 2 kinds × 2 client counts × 2 prepare modes), `steady:top10`, `steady:count`,
     `cold:restart`, `two-field:order`, `two-field:other`, `sparse`; with one module workload, 39.
+  - `test_failure_attribution`: a fake runner whose workload raises on `head` → the gate's verdict is
+    `fail`; raising only on `prev` → that row reads `reported (baseline can't run it)` with the error.
   - `test_report_lines`: a synthetic verdict dict → the markdown has one row per workload with
     `ratio`, `95% CI`, `p99`, `verdict`, a header naming the machine `laptop`, the dataset and the
     three commits, and a pg_search column reading `not run` when absent.
@@ -531,8 +548,8 @@ the corpus; written, not run (R4).
 
 ### Task A0: Pre-flight (the refresh pass)
 
-- [ ] **Step 1:** When the parent reports W3 merged, cut `piece-es-a` from `main` into
-  `/Volumes/ExternalData/repos/bitbm25-es`; make `pgrx-es` (Global Constraints). Record W3's hash in
+- [ ] **Step 1:** When the parent reports W3 merged, cut `wave4` from `main` and `piece-es-a` from
+  `wave4` into `/Volumes/ExternalData/repos/bitbm25-es`; make `pgrx-es` (Global Constraints). Record W3's hash in
   the ledger: Part A's gate baseline.
 - [ ] **Step 2:** Check every item of "Interfaces assumed" against the merged code (`grep` the names).
   Ledger each difference as `Ruling (refresh): <assumed> is <actual>` and use the actual name. In
@@ -729,7 +746,9 @@ modes: the callback pulls hits from the cursor while `queue.len() < window` and
 `cursor.buffered() > 0` (so read-ahead never forces a refill); `window` starts at 1 and doubles to
 `effective_io_concurrency` (≥ 1). When the stream returns `InvalidBuffer` and the queue is empty,
 the scan itself calls `cursor.next()` (which may refill), queues that hit, `read_stream_reset`s and
-goes on; a `None` from the cursor ends the scan. Each buffer: `heap_page_prune_opt` on a new block, `LockBuffer(SHARE)`,
+goes on; a `None` from the cursor ends the scan. Consecutive hits on one block take one buffer (the
+callback yields the block once and the scan keeps the pin, as heapam's `xs_cbuf`, so the pin count
+never blocks `heap_page_prune_opt`'s cleanup lock). Each buffer: `heap_page_prune_opt` on a new block, `LockBuffer(SHARE)`,
 `heap_hot_search_buffer` under the snapshot (its predicate locking included), then
 `ExecStoreBufferHeapTuple`. The row's score, tuple and leaves come from its `Queued` entry (the
 threshold and `leaf()` read the accepted row's). The matcher keeps 0b's `tuple_fetch_row_version`.
@@ -748,8 +767,9 @@ threshold and `leaf()` read the accepted row's). The matcher keeps 0b's `tuple_f
   - `read_ahead_within_buffered`: `ORDER BY score DESC LIMIT 10` → `Searches: 1` with the switch on.
   - `read_stream_io_concurrency_zero`: `SET effective_io_concurrency = 0` → rows equal.
 - [ ] **Step 2: Run** → fails. **Step 3: Implement.**
-- [ ] **Step 4: Run** the tests on 18 and 17; `./check.sh 18` (its `serializable` and `epq` specs
-  must pass with the stream on) → pass.
+- [ ] **Step 4: Run** the tests on 18 and 17; `./check.sh 18`, then again with
+  `PGOPTIONS='-c bitbm25.enable_read_stream=on'` (its `serializable` and `epq` specs must pass with the
+  stream on) → pass. From A6 on, the second run sets every `enable_*` switch built so far.
 - [ ] **Step 5: Commit** `pg: heap fetches through a read stream (bitbm25.enable_read_stream)`.
 
 ### Task A6 (pg): Index-only output
@@ -781,7 +801,8 @@ Then
 `custom_scan_tlist` = the needed Vars then each `score_bound(ctid, K)`, `Private.index_only` describes
 them, `create_state` picks `TTSOpsVirtual`, and EXPLAIN shows `Output From Index: <names>`.
 Execution: the scan opens its search `with_locations`; per hit, the queued hits' all-visible bits
-(`visibilitymap_get_status` with a kept VM buffer), then `meta.generation` once per batch (R9): equal
+(`visibilitymap_get_status` with a kept VM buffer), then `meta.generation` once per batch (R9; with
+the read stream off the batch is one hit: its bit, then the generation): equal
 → values from `Cursor::values`/`values_at` (pending rows from the pending part) into the virtual slot
 through `datum_of`, `tts_tableOid` set, no fetch (the stream's callback yields no block for such
 a hit; `Mode::Sorted` takes locations from `for_each_at` or `Cursor::row_ref`); else (bit clear, or the generation moved — then for
@@ -884,7 +905,8 @@ reads `read_pending(rel, &PendingRef { head: base_tail, tail, .. })`.
 - [ ] **Step 1: Write the failing tests** (`max_mutable_segment_size = 64MB`, so nothing flushes on
   its own; `SET bitbm25.enable_pending_reuse = on`):
   - `pending_delta_equals_fresh`: after each of five batches of 50 inserts, 20 queries' (id, score
-    bits) equal a freshly built index over a copy of the table (`CREATE TABLE c2 AS ..; CREATE INDEX
+    bits), each `ORDER BY bitbm25.score(ctid) DESC, id` with no `LIMIT` (ctids differ in the copy, so a
+    cut inside a tie could differ), equal a freshly built index over a copy of the table (`CREATE TABLE c2 AS ..; CREATE INDEX
     ..`). Per batch (R12), `PENDING_BUILDS` rises by 1, 0, 1, 0, 0 and `PENDING_DELTA_BUILDS` by 0, 1,
     0, 1, 1 (batch 3's delta of 100 rows would exceed the 50-row base, so the base is rebuilt at 150).
   - `pending_delta_across_flush`: a flush (`pending::flush_all` under `structure_lock`, which moves the
@@ -920,9 +942,10 @@ pub(crate) fn read_through(path: &std::path::Path) -> std::io::Result<u64>;
     `prewarm(idx)` returns the same and the file exists again.
   - `prewarm_refusals`: `mode => 'x'` → 22023 `invalid-input`; a btree index → `not-a-bitbm25-index`;
     a role without `EXECUTE` → 42501; a granted role without `SELECT` → `permission-denied`.
-  - `t/043_prewarm.pl`: primary with a 20,000-row index, restart, `prewarm`, then `EXPLAIN ANALYZE`
-    of a top 10 shows `Cache Files Built: 0`; a streaming standby runs `prewarm` and returns the
-    same bytes.
+  - `t/043_prewarm.pl`: primary with a 20,000-row index; stop, remove the data directory's
+    `bitbm25_cache`, start; without `prewarm` the first top 10's `EXPLAIN ANALYZE` shows `Cache Files
+    Built` ≥ 1; again stop, remove, start, `prewarm`, then the top 10 shows `Cache Files Built: 0` and
+    `Cache Files Mapped` ≥ 1; a streaming standby runs `prewarm` and returns the same bytes.
 - [ ] **Step 2: Run** → fails. **Step 3: Implement.** **Step 4: Run** on 18 and 17 and
   `./check.sh 18` → pass; `every_function_has_page` → pass.
 - [ ] **Step 5: Commit** `pg: bitbm25.prewarm`.
@@ -958,7 +981,7 @@ output, the join hint, pending reuse, prewarm with a `pg_cron` job and a startup
 
 ### Task B0: Refresh
 
-- [ ] Cut `piece-es-b` from `main` after Part A merged; re-check Part A's names and Functions B's
+- [ ] Cut `piece-es-b` from `wave4` after Part A merged into it; re-check Part A's names and Functions B's
   bound calls; suites green; ledger; commit `ledger: part B pre-flight`.
 
 ### Task B1 (pg): Maintenance options
@@ -1015,7 +1038,9 @@ pub(crate) fn partial_row_scan(e: &Estimate, ordered: bool, workers: i32) -> (f6
 pub(crate) unsafe fn partial_matcher(rel: *mut pg_sys::RelOptInfo, workers: i32) -> (f64, f64, f64);
 // plan.rs
 unsafe fn add_partial_paths(root, rel, base: &Private, built: &Built, est: &Estimate, ordered: Option<(Vec<SortKey>, Vec<String>, *mut pg_sys::List)>);
-/// Whether a bound call of `rel` stands inside an Aggref or WindowFunc argument or in HAVING (R6).
+/// R6: the query has aggregates, GROUP BY, grouping sets, HAVING or window functions, or a target
+/// entry holding one of `keys`' bound calls is volatile, set-returning or costs more than
+/// 10 × cpu_operator_cost (make_sort_input_target would postpone it).
 unsafe fn bound_call_flattened(root: *mut pg_sys::PlannerInfo, keys: &[i64]) -> bool;
 ```
 ```python
@@ -1026,9 +1051,8 @@ unsafe fn bound_call_flattened(root: *mut pg_sys::PlannerInfo, keys: &[i64]) -> 
 ```
 Offered (spec §3) for a single-index `Row` or `Matcher` scan when `(*rel).consider_parallel`,
 `est.matches ≥ PARALLEL_MIN_MATCHES` (matcher: `rel->tuples`), `worker_cap() > 0`; never for count
-and aggregate modes, `Mode::Multi`, parameterized paths, `max_score` (R14), a bound call inside an
-Aggref or WindowFunc argument or in `HAVING` (`bound_call_flattened`, R6), filter-only paths beside
-a plain plan, or (from C1) partition children with scores or global statistics. Workers: row scan
+and aggregate modes, `Mode::Multi`, parameterized paths, `max_score` (R14), a relation with bound
+calls in a query R6 names (`bound_call_flattened`), filter-only paths beside a plain plan, or (from C1) partition children with scores or global statistics. Workers: row scan
 `min(est.segments − 1, worker_cap())` (none below 1); matcher `compute_parallel_worker(rel,
 rel->pages, -1, max_parallel_workers_per_gather)` capped by `worker_cap()`. Bound calls: when the
 relation has any and `bms_membership(root->all_baserels) == BMS_SINGLETON`, each goes into
@@ -1053,7 +1077,10 @@ partial paths. Until B3, executing a parallel-aware scan raises `not-supported-y
     JOIN authors a .. ORDER BY bitbm25.score(p.ctid)`; `array_agg(id ORDER BY bitbm25.score(ctid))`,
     `percentile_cont(0.5) WITHIN GROUP (ORDER BY bitbm25.score(ctid))`, `count(DISTINCT
     bitbm25.score(ctid))`, `sum(bitbm25.score(ctid)) OVER ()`, `.. GROUP BY n HAVING
-    max(bitbm25.score(ctid)) > 1` — each also run and equal to the serial answer.
+    max(bitbm25.score(ctid)) > 1`, the pagination query `SELECT id, bitbm25.score(ctid) s, count(*)
+    OVER () FROM t WHERE body ==> 'w1' ORDER BY s DESC LIMIT 10`, `SELECT id, bitbm25.score(ctid) FROM
+    t WHERE body ==> 'w1' GROUP BY id` (a primary key), `SELECT bitbm25.score(ctid) + random() ..
+    ORDER BY 1` — each also run and equal to the serial answer.
   - `plain_plans_unchanged`: at Postgres's default `max_parallel_workers_per_gather = 2` (with
     `bitbm25.max_parallel_workers = 0`, the registered default), `EXPLAIN (COSTS OFF)` of the default
     top 10, count and filter queries on one table equals W3's text (pinned strings); the same for a
@@ -1061,7 +1088,7 @@ partial paths. Until B3, executing a parallel-aware scan raises `not-supported-y
     to D6's FK-join workload, not silently accepted).
 - [ ] **Step 2: Run** → fails. **Step 3: Implement.** **Step 4: Run** on 18, 17 → pass.
 - [ ] **Step 5: Planning under a postmaster** (R36, parent's go): `bench/det/backend_ab.py 6` with the
-  part-A `wave4` install against this commit's, both at the default `max_parallel_workers_per_gather =
+  W3 install against this commit's, both at the default `max_parallel_workers_per_gather =
   2` and `bitbm25.max_parallel_workers = 0`, over A10's `plan-*.sql` files and a `posts JOIN authors`
   EXPLAIN file (5,000 statements each) → ≤ 1.005, else R36's fallback (markers `UNSAFE`,
   `bitbm25.parallel_markers`, its page, the README's cost) before going on.
@@ -1076,7 +1103,7 @@ state, part claiming, the ordered merge, the shared threshold), `pg/src/view.rs`
 **Interfaces:**
 ```rust
 // scale.rs
-pub(crate) static PARALLEL_PENDING_BYTES: pgrx::GucSetting<i32>;   // bitbm25.parallel_pending_bytes, bytes, 64MB, Userset
+pub(crate) static PARALLEL_PENDING_BYTES: pgrx::GucSetting<i32>;   // bitbm25.parallel_pending_bytes, bytes, 64MB, 0..(1 GB − 1) (dsa_allocate's limit without DSA_ALLOC_HUGE), Userset
 // manifest.rs (R13)
 pub(crate) fn entries_to_bytes(e: &[SegmentEntry]) -> Vec<u8>;
 pub(crate) fn entries_from_bytes(b: &[u8]) -> Vec<SegmentEntry>;
@@ -1162,6 +1189,7 @@ injection points), `scale.rs` (`BUILD_SUMMARY_MIN_DURATION`); Create
 #[repr(C)] struct BuildShared {
     heap: pg_sys::Oid, index: pg_sys::Oid, concurrent: bool, budget: u64,   // maintenance_work_mem / participants, ≥ 32 MB
     restart: AtomicU32, participants: u32,
+    broken_hot_chain: AtomicBool,   // any participant's ii_BrokenHotChain; the leader ORs it into (*info).ii_BrokenHotChain
     desc_len: u32, scratch_len: u32, paths_len: u32,  // descriptor bytes, scratch path, reported jsonb paths follow (R16)
 }   // then (rows, heap_tuples) AtomicU64 slots for nworkers + 1 participants; the layout is the builder's
 #[no_mangle] #[pg_guard]
@@ -1184,7 +1212,11 @@ the scratch files, publishes the reported paths (`descriptor::extend`), logs
 `parallel-build-restarted` (R32) and runs 0b's serial `build`. The leader calls
 `WaitForParallelWorkersToFinish`, `DestroyParallelContext` and `ExitParallelMode` before it merges,
 publishes, extends the descriptor or restarts; workers write into the leader's directory by path and
-never own a `TempDir` (its `Drop` deletes the directory). Injection points
+never own a `TempDir` (its `Drop` deletes the directory). The leader participates as a scanner, so it
+sets and obeys the restart flag too; with no worker launched it runs the serial build instead (as
+`_bt_begin_parallel`); under CIC it unregisters the snapshot it registered. Every participant's
+`ii_BrokenHotChain` reaches the leader's `IndexInfo` (Postgres then sets `indcheckxmin`), as
+nbtsort's shared flag does. Injection points
 `bitbm25-parallel-build-before-publish` and `bitbm25-parallel-build-restart`. A build of at least
 `build_summary_min_duration` ends with `NOTICE: bitbm25 build: <rows> rows, <segments> segments,
 <bytes> bytes, <workers> workers, <seconds> s`.
@@ -1219,7 +1251,10 @@ count 4 workers vs serial at 5M rows; `CREATE INDEX` with 1, 2, 4 workers), `pg/
   a wait injection point `bitbm25-parallel-after-dsm` holds the leader after it wrote the DSA, a
   flush and a merge commit meanwhile, then the query returns the rows of the view it wrote; (c)
   crash at `bitbm25-parallel-build-before-publish` during `CREATE INDEX` → after restart the index is
-  absent; during `CREATE INDEX CONCURRENTLY` → left `indisvalid = false`, dropped and rebuilt; at
+  absent; during `CREATE INDEX CONCURRENTLY` → left `indisvalid = false`, dropped and rebuilt; (e)
+  a `REPEATABLE READ` session open, a HOT update of a covered column, then a parallel `CREATE INDEX`
+  (two workers) → `pg_index.indcheckxmin` true, and the old session's query plans without the new
+  index and answers as before; at
   `bitbm25-parallel-build-restart` → the same; a build without a crash → whole (`verify`); (d) the
   restart under `CREATE INDEX CONCURRENTLY` with 2 workers: a session inserts a row with a new jsonb
   key after the pre-pass (a wait injection point `bitbm25-parallel-build-after-prepass` holds the
@@ -1240,7 +1275,7 @@ count 4 workers vs serial at 5M rows; `CREATE INDEX` with 1, 2, 4 workers), `pg/
 
 ### Task C0: Refresh
 
-- [ ] Cut `piece-es-c` after Part B merged; re-check B's names; suites green; ledger. Pin the
+- [ ] Cut `piece-es-c` from `wave4` after Part B merged into it; re-check B's names; suites green; ledger. Pin the
   descriptor fingerprint of `CREATE INDEX ON t USING bitbm25 (body)` (default options) for C5's
   `descriptor_v4_unchanged`. Commit `ledger: part C pre-flight`.
 
@@ -1324,6 +1359,9 @@ is `tableoid`. `max_score` over a partitioned parent → `query-unsupported` (R1
   - `variant_scores_over_partitions`: `bitbm25.score(ctid, k1 => 2)` → `score_variant_bound_part`,
     equal to each partition's own variant.
   - `max_score_over_partitions_refused`: `query-unsupported`.
+  - `highlight_over_partitions`: Functions' rule stands (its final review M4: partitioned indexes are
+    skipped): `bitbm25.highlight(body, query => 'w1')` over `docs_p` marks as standalone; with no
+    `query`, `highlight-no-query`, never `not-a-bitbm25-index`.
   - `no_partial_paths_for_scored_children`: `force_parallel(4)` with a score → no `Parallel Custom
     Scan`; without a score → `Parallel Append` over parallel children.
 - [ ] **Step 2: Run** → fails. **Step 3: Implement** (`#[cfg(feature = "pg18")]` for
@@ -1344,8 +1382,12 @@ pub(crate) static PARTITION_STATISTICS: pgrx::GucSetting<PartitionStatistics>;  
 /// Every leaf partition's index statistics for `pred`'s scored fields, summed (pruned partitions
 /// included; their indexes opened AccessShareLock through the partitioned index's inheritors);
 /// fields matched by (index column, jsonb path); different analyzers, k1 or b →
-/// partition-statistics-mismatch. Once per (es_query_cxt, top parent) (R29).
+/// partition-statistics-mismatch. Once per (es_query_cxt, top parent, scored (field, term) set) (R29).
 pub(crate) unsafe fn global_stats(estate: *mut pg_sys::EState, top_parent: pg_sys::Oid, index: &PgRelation, pred: &bitbm25::Pred) -> bitbm25::CollectionStats;
+/// Each field of `from` (the scan's own index) as the same (index column, jsonb path) field of `to`
+/// (another partition's index), None where `to` lacks it: `pred` is rewritten into `to`'s numbering
+/// (`Pred` leaves' `field`) to read its statistics, and the result mapped back before summing.
+pub(crate) fn field_map(from: &crate::descriptor::Descriptor, to: &crate::descriptor::Descriptor) -> Vec<Option<u16>>;
 #[cfg(any(test, feature = "pg_test"))] pub(crate) static GLOBAL_STATS_GATHERS: AtomicU64;
 ```
 Spec §4 "Statistics"; an inheritance parent under `global` → `query-unsupported` (R29), and so is a
@@ -1361,6 +1403,12 @@ INDEX ON <parent> ..`, or `ALTER INDEX <parent index> ATTACH PARTITION ..`); EXP
   - `global_follows_set`: a prepared statement under `force_generic_plan`, executed under `partition`
     then after `SET .. global` → scores change accordingly.
   - `global_once_per_execution`: `GLOBAL_STATS_GATHERS` +1 for a five-child query.
+  - `global_two_searches_one_statement`: `(SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==>
+    'w1' OFFSET 0) UNION ALL (SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w2 w3' OFFSET
+    0)` and a `LATERAL` over three query texts → each score equals the one-index copy's;
+    `GLOBAL_STATS_GATHERS` +2 and +3.
+  - `global_field_numbering`: two partitions whose indexes discovered the same jsonb paths in
+    different orders → global scores equal the one-index copy's.
   - `global_inheritance_refused`: C1's inheritance parent → `query-unsupported`; a partition whose index
     was made on it alone (`CREATE INDEX ON ONLY` the parent, never attached) → `query-unsupported`.
 - [ ] **Step 2: Run** → fails. **Step 3: Implement.** **Step 4: Run** on 18, 17 → pass.
@@ -1370,7 +1418,8 @@ INDEX ON <parent> ..`, or `ALTER INDEX <parent index> ATTACH PARTITION ..`); EXP
 
 **Files:** Modify `src/lib.rs` (`ColumnBounds`, `Segment::column_bounds`, `search_tree`), `src/scan.rs`
 (`segment_keep`'s `IsNull`, `In`, `Prefix` arms and NULL-only columns), `src/column.rs` (bounds over
-non-NULL values, once at open), `tests/execution_scale.rs`.
+non-NULL values, computed on first use in a `OnceLock`, as `ColumnData::range`: no work at open),
+`tests/execution_scale.rs`.
 
 **Interfaces:**
 ```rust
@@ -1478,7 +1527,8 @@ fn range_group(r: &crate::descriptor::Ranges, seg: &bitbm25::Segment, first_col:
 Delta::AddSegments { segs: Vec<SegmentEntry>, flushed: Option<Flushed>, claims: Vec<Claim> }
 // pending.rs: injection point bitbm25-flush-ranges-before-swap
 // cost.rs: segments whose key bounds can match the pushed key filters (the tree's top-level filters
-// on key columns whose values are planning-time constants; bounds from the cached view's segments);
+// on key columns whose values are planning-time constants; bounds from the cached view's segments;
+// only when stats_visible holds for the key columns, as leaf_estimate's statistics, else no pruning);
 // postings and posting_blocks scaled by those segments' share of rows; callers without partition_by pass &[]
 pub(crate) unsafe fn estimate(root, rel, index, restrictions, key_filters: &[bitbm25::Filter]) -> Estimate;
 ```
@@ -1512,7 +1562,7 @@ n}, ..]}`, `lower`/`upper` null unless `may_see_stats` over the key columns (R18
 - [ ] **Step 1:** The oracle's `make_table` builds each layout (4 partitions by `id` range; or
   `partition_by` a covered int; or `parallel`: `parallel_workers = 2` on the table, built with
   `max_parallel_maintenance_workers = 2` (two workers asserted from the build NOTICE) and queried with
-  forced workers); its reference scores per partition under
+  forced workers); every layout also runs once with every `enable_*` switch on; its reference scores per partition under
   `partitioned` (each partition's rows alone) and over all rows otherwise. Test: 300 random statements
   per layout, results equal (`compare`).
 - [ ] **Step 2:** t/030 and t/032 run once with `LEAD_LAYOUT=parallel` (forced workers) and once with
@@ -1540,7 +1590,7 @@ n}, ..]}`, `lower`/`upper` null unless `may_see_stats` over the key columns (R18
 
 ### Task D0: Refresh
 
-- [ ] Cut `piece-es-d` after Part C merged; suites green; ledger; commit.
+- [ ] Cut `piece-es-d` from `wave4` after Part C merged into it; suites green; ledger; commit.
 
 ### Task D1: Concurrent builds and a logical subscriber
 
@@ -1566,13 +1616,17 @@ n}, ..]}`, `lower`/`upper` null unless `may_see_stats` over the key columns (R18
 ```python
 def run(dsn: str, minutes: int = 30, writers: int = 8, rate: int = 200, readers: int = 8) -> dict
 # -> {"insert_p50_ms", "insert_p99_ms", "insert_p99_at_flush_ms", "query_p50_ms", "query_p99_ms",
-#     "query_p99_degradation", "merge_debt_max": segments past merge_plan, "flushes": n}
+#     "reference_query_p99_ms", "query_p99_degradation", "debt_max", "flushes": n}
+# reference: the same readers, data and duration with no writers, run first;
+# query_p99_degradation = query_p99_ms / reference_query_p99_ms − 1;
+# debt (sampled every 10 s): the largest excluded fraction of any segment (excluded / rows, from
+# bitbm25.index_info), the unit dead_percent_threshold is in
 ```
 - [ ] **Step 1:** Unit test `test_writes_summary` (synthetic latencies → the dict's fields).
 - [ ] **Step 2: Run** on the parent's go (release server, `bench.lock`, sessions paused): 8 writers at
   a steady rate, 8 query clients, 30 minutes, VACUUM-only merging; ledger the dict.
-- [ ] **Step 3: Decide** (spec §9): insert p99 > 10 × its median at the flush points, or query p99
-  degradation > 10% while merge debt exceeds `dead_percent_threshold` → do D3; else README records the
+- [ ] **Step 3: Decide** (spec §9): `insert_p99_at_flush_ms > 10 × insert_p50_ms`, or
+  `query_p99_degradation > 0.10` in a window where `debt_max > dead_percent_threshold` → do D3; else README records the
   numbers and that VACUUM-driven merging suffices, and D3 is skipped. Commit `bench: write benchmark`.
 
 ### Task D3 (only if D2 calls for it): Background merging
@@ -1583,8 +1637,12 @@ def run(dsn: str, minutes: int = 30, writers: int = 8, rate: int = 200, readers:
 
 **Interfaces:**
 ```rust
-pub(crate) static BACKGROUND_MERGE: pgrx::GucSetting<bool>;   // bitbm25.background_merge, Userset; default by D6
-#[no_mangle] #[pg_guard] pub unsafe extern "C-unwind" fn bitbm25_merge_worker_main(arg: pg_sys::Datum);  // BackgroundWorkerInitializeConnectionByOid; advisory lock per index; merge_all
+pub(crate) static BACKGROUND_MERGE: pgrx::GucSetting<bool>;   // bitbm25.background_merge, Suset; default by D6
+// bgw_extra: database oid, the index's owner (relowner) as the user, the index oid.
+// BackgroundWorkerInitializeConnectionByOid(db, owner); ConditionalLockRelationOid(heap,
+// ShareUpdateExclusiveLock) — what VACUUM takes: one merger per table and no concurrent DROP or
+// VACUUM; busy → exit, VACUUM will merge — then the index RowExclusiveLock, as VACUUM's index side
+#[no_mangle] #[pg_guard] pub unsafe extern "C-unwind" fn bitbm25_merge_worker_main(arg: pg_sys::Datum);
 ```
 `RegisterDynamicBackgroundWorker` with library `pg_bitbm25` (no preload); exhausted
 `max_worker_processes` leaves the merge to VACUUM; never on a standby. TIN's
@@ -1608,9 +1666,14 @@ Per path kind (row unordered, row ordered, count, matcher, multi probe, parallel
 gate corpus at 8 selectivities record the estimate's components (`EXPLAIN (ANALYZE, FORMAT JSON)`:
 segments, blocks, matches, heap pages, probes) and the measured time; the fit gives `c_segment`,
 `c_block`, `c_row`, `C_PROBE`, the matcher's per-row cost and `parallel_min_matches` (where the
-parallel path's measured time crosses the serial one's).
+parallel path's measured time crosses the serial one's). Units: in the same run, Postgres's own
+sequential scan and btree index scan over the corpus table are timed against their EXPLAIN total
+costs; a least-squares fit gives milliseconds per cost unit, every measured time is divided by it
+(so our constants are on the scale the planner compares with its own paths), and the factor is
+ledgered beside the constants.
 - [ ] **Step 1:** `test_nnls` (a known non-negative solution recovered; a negative least-squares
-  coefficient clamped to 0 with the rest refitted) and `test_fit_rounding` (2 significant digits).
+  coefficient clamped to 0 with the rest refitted), `test_fit_rounding` (2 significant digits) and
+  `test_cost_unit` (synthetic Postgres timings at 2 ms per unit → constants divided by 2).
 - [ ] **Step 2: Run** the job on the parent's go (release server, `bench.lock`); write the constants.
 - [ ] **Step 3:** `filter_only_path_competes`, `join_order_uses_estimate`, B2's and C6's plan-choice
   tests, A7's `join_hint_nested_loop_stops` → pass; the extension gate (A10's) → judged ≤ 1.005.
@@ -1638,15 +1701,16 @@ and 18 × x86-64 and arm64; build, smoke, artifacts).
   install, R7), and the driver asserts `proparallel = 's'` on the head side's `==>` functions (or runs
   `bitbm25.parallel_markers(true)` under R36) before any parallel workload. `bench.wave 4` with sides
   `pre`, `prev` = W3, `head` = Part D's head, `--modules
-  bench.functions,bench.qs_det,bench.scale`, each judged workload run twice: every switch at its
-  candidate default, and (for the switches A10 noted) off. Defaults: `bitbm25.max_parallel_workers =
+  bench.functions,bench.qs_det,bench.scale`, run with every switch off, then once per switch with that
+  switch alone on, then with every candidate default on (so a failure is attributed to its switch). Defaults: `bitbm25.max_parallel_workers =
   -1` if the 8-client workloads pass with it, else 0 and the README states the trade (spec §3); each
   `enable_*` on if the judged set passes with it and its own workload gains, else off with its cost in
   the README; `background_merge` likewise (D3 only).
 - [ ] **Step 3:** With Docker started by the user (open item 1): `--pg-search-docker` fills the
   pg_search column. `bench/reports/wave-4.md`.
 - [ ] **Step 4:** Set the defaults in `scale.rs`; the instruction gates (A10's) once more at the
-  defaults → ≤ 1.005.
+  defaults → ≤ 1.005, except a switch that R3 turned on despite its recorded instruction cost, whose
+  ratio the README states beside the wall-clock gain that justified it.
 - [ ] **Step 5: Final review** of the whole piece by a fresh reviewer against the spec; fix blocking
   findings; suites green on 18 and 17; commit `execution and scale D: wave-4 gate, defaults, review fixes`.
 
@@ -1708,3 +1772,23 @@ wave-3 plans and Postgres 18's sources, asked for blocking and minor findings an
   children's filter-only paths (12); the stream loop pulls its own refill (13); an unattached child
   index refused under `global` (14); `ambuildphasename` and the missing helper names (15); the cold
   run after `prewarm` (16).
+- **Round 2: NOT ALIGNED, 5 blocking, 16 minor.** All fixed: (1) Postgres flattens a score call to
+  `ctid` in far more places than Aggref arguments (every non-grouping column of an aggregate query,
+  every non-key column of a window query, postponed sort columns), so R6 now withholds partial paths
+  for any query with aggregates, grouping, `HAVING` or window functions, or a volatile, set-returning
+  or expensive target entry holding a bound call; the pagination `count(*) OVER ()` query and
+  `GROUP BY id` added; (2) the global-statistics cache is keyed by the scored (field, term) set too,
+  with `field_map` remapping jsonb-path field numbers, tests for two searches in one statement and a
+  `LATERAL` over three texts; (3) the parallel build carries `ii_BrokenHotChain` back to the leader
+  (`indcheckxmin`), a t/040 case with an old `REPEATABLE READ` session; (4) the wave gate builds each
+  module's tables (`WAVE_SETUP`), builds two-field and sparse on every post-foundation side
+  (`post_foundation`), and fails on a head-side error instead of calling it "baseline can't run it";
+  (5) D2's reference run and debt unit, D4's milliseconds-per-cost-unit conversion from Postgres's own
+  scans. Minors: parts cut from `wave4` (1); every gate judged against W3 (2); D6's exception for a
+  switch R3 turned on (3); `check.sh` and the oracle rerun with the switches on (4); index-only
+  without the stream is a batch of one (5); t/043 removes the cache first (6); the pruning estimate
+  behind `stats_visible` (7); bounds computed lazily (8); highlight over partitions pinned (9);
+  `field_map` (10); the leader obeys the restart flag, zero launched workers fall back, the CIC
+  snapshot unregistered (11); A8 compares whole ordered results (12); D3's user, locks and `Suset`
+  (13); one buffer for consecutive hits on a block (14); `parallel_pending_bytes` below 1 GB (15);
+  D6 runs one switch at a time (16).
