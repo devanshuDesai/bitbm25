@@ -68,9 +68,9 @@ bitbm25 index.
   `==>` on it, the join's too: under a plan that leaves a join `==>` to the join node (a hash or
   merge join), or with the join `==>` on another index than the table's own, `bitbm25.score`
   raises `score-unbound` rather than a score without it.
-- Several bitbm25 indexes in one query: `==>` on columns no one index holds together plan a
-  matcher scan over each (see below); `bitbm25.debug_multi_index` (`auto`) names a form to force,
-  and a form that doesn't apply (any but the matcher, this round) is ignored with a NOTICE.
+- Several bitbm25 indexes in one query: `==>` on columns no one index holds together plan one
+  scan over each (see below); `bitbm25.debug_multi_index` (`auto`, `intersect`, `union`,
+  `matcher`) names a form to force, and a form that doesn't apply is ignored with a NOTICE.
 - `bitbm25.alias(col, 'name')`: an index column of its own over `col` (its own analysis,
   statistics and positions), for several analyses of one column:
   `CREATE INDEX .. USING bitbm25 (description, (bitbm25.alias(description, 'grams'))
@@ -82,12 +82,28 @@ bitbm25 index.
 - Several `==>` on one index combine with `AND`, `OR`, `NOT` and covered-column filters; the
   index evaluates the whole tree with SQL's three-valued logic, and Postgres rechecks whatever the
   index can't evaluate (EXPLAIN lists it under `Not Pushed Down`). `==>` on columns no one index
-  holds together (several bitbm25 indexes in one query) run as a matcher scan over each index
-  (EXPLAIN: `Sources: ix_t (leaves 0), ix_b (leaves 1)`): every leaf answered under its own
-  index's analysis and statistics, the score the sum over the whole tree as one index would give
-  it (one index over every column is far faster). A tree the index can't narrow (a `==>`
-  under `OR` beside an uncovered column) runs the matcher scan: a heap scan that tests each row,
-  exact and slow (`bitbm25.enable_matcher_scan = off` makes it an error instead).
+  holds together (several bitbm25 indexes in one query) run as one scan over those indexes
+  (EXPLAIN: `Custom Scan (bitbm25 multi)`, `Source: ix_t (leaves 0)`, `Source: ix_b (leaves
+  1)`): an `AND` intersects the indexes that own a top-level conjunct (`Combine: intersect`,
+  `Driving:`; another index's leaves are probed per candidate, `Probed:`), an `OR` unites every
+  index's rows (`Combine: union`), each before any heap fetch; every leaf is answered under its
+  own index's analysis and statistics, the score the sum over the whole tree as one index would
+  give it. A restriction another Postgres index answers (a btree's `author_id = 42`, an `IN`
+  list, `IS NULL`, an `OR` of such) is read as that index's bitmap in the same scan (`Source:
+  author_idx (bitmap: author_id = 42)`); under row-level security only a leakproof one, as
+  Postgres's own index scans (`bitbm25.enable_index_probe`, on by default; off, the restriction
+  is a filter on the scan's rows). The bitmap is priced against the heap it saves: its rows cost
+  their merge into the scan's ids, an unordered scan's heap is priced in heap order as Postgres
+  prices a bitmap heap scan, and a bitmap whose lower bound already loses to the plans in hand is
+  not priced at all. On 100,000 Wikipedia rows (instructions per statement, on against off),
+  `body ==> 'x' AND author_id = 42` (0.01%) costs 0.12x for the top 10 and 0.14x for a count,
+  and `author_id < 5000` (50%) 1.006x and 1.00x (0b's plan, the bitmap never priced). `ORDER BY
+  bitbm25.score(ctid) DESC LIMIT k` over several indexes reads each index best first and stops
+  once the k-th row is certain (NRA for an intersect, TA for a union), exact to the tie; column
+  keys all held by one driving index stream in its order (Postgres sorts each group by score). A
+  tree neither form takes (a `==>` under `OR` beside a column no index answers) runs the matcher
+  scan: a heap scan that tests each row, exact and slow (`bitbm25.enable_matcher_scan = off`
+  makes it an error instead).
 - `bitbm25.score(ctid)` is the sum of the BM25 scores of the leaves a row satisfies, each with its
   own field's statistics; a row that matches only a filter scores 0.
 - `count(*)`, and `count`, `sum`, `avg`, `min` and `max` over covered columns grouped by at most

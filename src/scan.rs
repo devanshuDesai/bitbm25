@@ -1048,6 +1048,12 @@ fn at_least_rows(kids: &[Node], min: u32, masks: &[u64], positional: &dyn Fn(&Po
     if min == 0 {
         return positional(&PosNode::AnyTerm, !0);
     }
+    // (on the stack for the usual few kids: this runs once per block)
+    let mut buf = [0u64; 16];
+    if kids.len() <= buf.len() {
+        buf.iter_mut().zip(kids).for_each(|(m, k)| *m = k.eval(masks, positional));
+        return crate::msm::rows(&buf[..kids.len()], min);
+    }
     crate::msm::rows(&kids.iter().map(|k| k.eval(masks, positional)).collect::<Vec<u64>>(), min)
 }
 
@@ -1084,7 +1090,8 @@ impl Tri {
 /// Runs a `Pred` tree over one segment into an unscored `sink` (count, ids, blocks): every row it
 /// holds TRUE, excluded rows left out. `seg.terms` are the plan's terms as this segment has them.
 pub(crate) fn run_tree(seg: &Seg, plan: &PredPlan, sink: &mut Sink) {
-    if seg.terms.len() > MANY_TERMS {
+    // (an AT LEAST reads its kids' rows in most blocks it visits: a window of them at once)
+    if seg.terms.len() > MANY_TERMS || plan.leaves.iter().any(|l| l.node.has_at_least()) {
         return run_tree_windowed(seg, plan, sink);
     }
     let shape = Shape::Any;

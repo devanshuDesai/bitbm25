@@ -1082,6 +1082,9 @@ pub struct Index {
     table: Option<Vec<(u64, u64, u32)>>, // each section's offset, bytes and crc, when opened from a file
     header_crc: std::sync::OnceLock<u32>,  // the checksum of its file header: what names it (`identity`)
     buf: Option<Buf>,                      // the bytes it was opened from, if any
+    // ponytail: each block's lowest id, made from the ids on first use and kept with the segment
+    // (8 bytes a block); a format section would spare the first query the pass over the ids
+    block_min: std::sync::OnceLock<Box<[u64]>>,
 }
 
 /// One text field of a segment: per row its length and whether it is NULL, per block the length
@@ -1516,6 +1519,16 @@ impl Index {
     #[inline]
     pub fn id(&self, row: usize) -> u64 {
         self.ids.get(row)
+    }
+
+    /// The lowest id of block `b`'s rows (all of them, matching or not), for a top-k whose
+    /// matches all score alike: a block whose lowest id can't beat the k-th kept is passed by.
+    pub(crate) fn block_min_id(&self, b: u32) -> u64 {
+        let mins = self.block_min.get_or_init(|| {
+            let rows = self.ids.len();
+            (0..rows.div_ceil(1 << SHIFT)).map(|b| (b << SHIFT..((b + 1) << SHIFT).min(rows)).map(|r| self.ids.get(r)).min().unwrap_or(u64::MAX)).collect()
+        });
+        mins[b as usize]
     }
 
     /// Row `row`'s exact length in field 0.
@@ -1976,6 +1989,7 @@ impl Index {
             meta: SegMeta { schema: SchemaId { base: u64_at(40), paths: u32_at(48) }, order_field },
             table: Some(entries.iter().map(|e| e.1).collect()),
             header_crc: Default::default(),
+            block_min: Default::default(),
             buf: None,
         };
         let _ = idx.header_crc.set(u32_at(crc_at));
@@ -2737,6 +2751,7 @@ impl Assembler {
             meta: self.meta,
             table: None,
             header_crc: Default::default(),
+            block_min: Default::default(),
             buf: None,
         };
         #[cfg(debug_assertions)]

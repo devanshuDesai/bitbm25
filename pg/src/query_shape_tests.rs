@@ -879,19 +879,9 @@ mod tests {
         }
     }
 
-    /// Rows and scores of `w` over m (several indexes) and m1 (one index over every column):
-    /// the same rows, each score within one f32 ulp.
-    fn same_as_one_index(w: &str) {
-        let got = id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM m WHERE {w}"));
-        let want = id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM m1 WHERE {w}"));
-        assert_eq!(got.iter().map(|x| x.0).collect::<Vec<_>>(), want.iter().map(|x| x.0).collect::<Vec<_>>(), "{w}");
-        for (a, b) in got.iter().zip(&want) {
-            assert!(a.1.to_bits().abs_diff(b.1.to_bits()) <= 1, "{w}: row {} scores {} and {}", a.0, a.1, b.1);
-        }
-    }
-
-    #[pg_test]
-    fn several_indexes_explain() {
+    /// c(id, title, body, note): 100 rows, single-column bitbm25 indexes on title and body and one
+    /// over (title, body).
+    fn c_table() {
         Spi::run(
             "CREATE TABLE c (id int, title text, body text, note text);
              INSERT INTO c SELECT g, 'x' || g % 3, 'y' || g % 5, 'z' || g % 7 FROM generate_series(1, 100) g;
@@ -899,47 +889,273 @@ mod tests {
              CREATE INDEX ix_tb ON c USING bitbm25 (title, body); ANALYZE c",
         )
         .unwrap();
+    }
+
+    fn last_paths() -> Vec<String> {
+        crate::scan::plan::LAST_PATHS.with(|p| p.borrow().clone())
+    }
+
+    /// Task 16: one index covering every leaf wins; else the cover is greedy (the index holding the
+    /// most leaves first), each source named with its leaves.
+    #[pg_test]
+    fn cover_is_greedy() {
+        c_table();
         let e = explain("SELECT id FROM c WHERE title ==> 'x1' OR body ==> 'y1'");
-        assert!(e.contains("Index: ix_tb") && !e.contains("Sources"), "{e}");
+        assert!(e.contains("Custom Scan (bitbm25)") && e.contains("Index: ix_tb") && !e.contains("Source:"), "{e}");
         Spi::run("DROP INDEX ix_tb").unwrap();
         let e = explain("SELECT id FROM c WHERE title ==> 'x1' OR body ==> 'y1'");
-        assert!(e.contains("Mode: matcher") && e.contains("Sources: ix_t (leaves 0), ix_b (leaves 1)"), "{e}");
-        let e = explain("SELECT id FROM c WHERE title ==> 'x1' AND body ==> 'y1'");
-        assert!(e.contains("Sources: ix_t (leaves 0), ix_b (leaves 1)"), "{e}");
-        // the cover is greedy: the index holding the most leaves first
+        assert!(e.contains("Custom Scan (bitbm25 multi)") && e.contains("Combine: union"), "{e}");
+        assert!(e.contains("Source: ix_t (leaves 0)\n") && e.contains("Source: ix_b (leaves 1)"), "{e}");
         Spi::run("CREATE INDEX ix_bn ON c USING bitbm25 (body, note)").unwrap();
         let e = explain("SELECT id FROM c WHERE title ==> 'x1' OR body ==> 'y1' OR note ==> 'z1'");
-        assert!(e.contains("Sources: ix_bn (leaves 1, 2), ix_t (leaves 0)"), "{e}");
+        let (a, b) = (e.find("Source: ix_bn (leaves 1, 2)"), e.find("Source: ix_t (leaves 0)"));
+        assert!(a.is_some() && b.is_some() && a < b, "{e}");
         assert_eq!(count("SELECT count(*) FROM c WHERE title ==> 'x1' OR body ==> 'y1' OR note ==> 'z1'"), count("SELECT count(*) FROM c WHERE title = 'x1' OR body = 'y1' OR note = 'z1'"));
     }
 
+    /// Task 16: AND of leaves on two indexes intersects; OR with a column no index covers is the
+    /// matcher (neither form: the column's restriction is a residual under OR).
+    #[pg_test]
+    fn forms_chosen() {
+        c_table();
+        Spi::run("DROP INDEX ix_tb").unwrap();
+        let e = explain("SELECT id FROM c WHERE title ==> 'x1' AND body ==> 'y1'");
+        assert!(e.contains("Combine: intersect"), "{e}");
+        let e = explain("SELECT id FROM c WHERE title ==> 'x1' OR note = 'z1'");
+        assert!(e.contains("Mode: matcher"), "{e}");
+        let e = explain("SELECT id FROM c WHERE title ==> 'x1' OR body ==> 'y1' OR id % 5 = 0");
+        assert!(e.contains("Custom Scan (bitbm25 multi)") && e.contains("Mode: matcher") && !e.contains("Combine:"), "{e}");
+    }
+
+    /// Task 16: a text-only index can't drive a conjunct an empty array would make TRUE on rows it
+    /// lacks; it is probed.
+    #[pg_test]
+    fn text_only_source_not_driving() {
+        c_table();
+        Spi::run(
+            "DROP INDEX ix_tb; SET plan_cache_mode = force_generic_plan; SET bitbm25.debug_multi_index = 'intersect';
+             PREPARE q(text[]) AS SELECT id FROM c WHERE title ==> 'x1' AND (NOT (body ==> ANY ($1)) OR body ==> 'y1')",
+        )
+        .unwrap();
+        let e = explain("EXECUTE q('{}')");
+        assert!(e.contains("Driving: ix_t\n") && e.contains("Probed: ix_b"), "{e}");
+        assert_eq!(ids("EXECUTE q('{}')"), ids("SELECT id FROM c WHERE title = 'x1' ORDER BY id"));
+        assert_eq!(ids("EXECUTE q('{y2}')"), ids("SELECT id FROM c WHERE title = 'x1' AND body <> 'y2' ORDER BY id"));
+    }
+
+    /// Task 16: implied leaves are the plan's: a probed source's leaf stays in the quals as
+    /// `bitbm25.leaf`; with both sources driving, neither leaf is a qual.
+    #[pg_test]
+    fn implied_per_plan() {
+        c_table();
+        Spi::run("DROP INDEX ix_tb; SET bitbm25.debug_multi_index = 'intersect'").unwrap();
+        crate::scan::multi::FORCE_DRIVING.with(|f| *f.borrow_mut() = Some(vec!["ix_t".into()]));
+        let e = explain("SELECT id FROM c WHERE title ==> 'x1' AND body ==> 'y1'");
+        crate::scan::multi::FORCE_DRIVING.with(|f| *f.borrow_mut() = None);
+        assert!(e.contains("Driving: ix_t\n") && e.contains("Probed: ix_b") && e.contains("bitbm25.leaf("), "{e}");
+        assert!(e.contains("Filter: bitbm25.leaf(") && e.contains(", 1)") && !e.contains(", 0)"), "leaf 1 (body) is the qual: {e}");
+        crate::scan::multi::FORCE_DRIVING.with(|f| *f.borrow_mut() = Some(vec!["ix_t".into(), "ix_b".into()]));
+        let e = explain("SELECT id FROM c WHERE title ==> 'x1' AND body ==> 'y1'");
+        crate::scan::multi::FORCE_DRIVING.with(|f| *f.borrow_mut() = None);
+        assert!(e.contains("Driving: ix_t, ix_b") && !e.contains("Filter:"), "{e}");
+        // unforced, the planner lists both driving sets
+        let _ = explain("SELECT id FROM c WHERE title ==> 'x1' AND body ==> 'y1'");
+        assert!(last_paths().iter().any(|p| p.ends_with("intersect [0, 1]")), "{:?}", last_paths());
+        assert_eq!(ids("SELECT id FROM c WHERE title ==> 'x1' AND body ==> 'y1' ORDER BY id"), ids("SELECT id FROM c WHERE title = 'x1' AND body = 'y1' ORDER BY id"));
+    }
+
+    /// Task 16: `bitbm25.debug_multi_index` forces a form where it applies; else auto.
+    #[pg_test]
+    fn debug_multi_index_forces() {
+        c_table();
+        Spi::run("DROP INDEX ix_tb; SET client_min_messages = warning; SET bitbm25.debug_multi_index = 'union'").unwrap();
+        let e = explain("SELECT id FROM c WHERE title ==> 'x1' AND body ==> 'y1'");
+        assert!(e.contains("Combine: union"), "{e}");
+        assert_eq!(ids("SELECT id FROM c WHERE title ==> 'x1' AND body ==> 'y1' ORDER BY id"), ids("SELECT id FROM c WHERE title = 'x1' AND body = 'y1' ORDER BY id"));
+        Spi::run("SET bitbm25.debug_multi_index = 'intersect'").unwrap();
+        let e = explain("SELECT id FROM c WHERE title ==> 'x1' OR body ==> 'y1'");
+        assert!(e.contains("Combine: union"), "intersect doesn't apply to an OR: {e}");
+        Spi::run("SET bitbm25.debug_multi_index = 'matcher'").unwrap();
+        let e = explain("SELECT id FROM c WHERE title ==> 'x1' OR body ==> 'y1'");
+        assert!(e.contains("Mode: matcher"), "{e}");
+        assert_eq!(ids("SELECT id FROM c WHERE title ==> 'x1' OR body ==> 'y1' ORDER BY id"), ids("SELECT id FROM c WHERE title = 'x1' OR body = 'y1' ORDER BY id"));
+    }
+
+    /// f(id, body, price): a text index on body and a filter-only one on price.
+    fn f_table() {
+        Spi::run(
+            "SELECT bitbm25.test_allow_any_shape(true);
+             CREATE TABLE f (id int, body text, price int);
+             INSERT INTO f SELECT g, 'x' || g % 4 || ' w' || g % 3, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 9 END FROM generate_series(1, 1000) g;
+             CREATE INDEX ix_body ON f USING bitbm25 (body); CREATE INDEX ix_price ON f USING bitbm25 (price);
+             SELECT bitbm25.test_allow_any_shape(false); ANALYZE f",
+        )
+        .unwrap();
+    }
+
+    /// Task 16: another bitbm25 index covering a filter the leaf index doesn't is a filter source,
+    /// offered beside the single-index plan.
+    #[pg_test]
+    fn filter_source_beside_single_index() {
+        f_table();
+        Spi::run("SET bitbm25.debug_multi_index = 'intersect'").unwrap();
+        let e = explain("SELECT id FROM f WHERE body ==> 'x1' AND price > 3");
+        assert!(e.contains("Custom Scan (bitbm25 multi)") && e.contains("Source: ix_price (filters)") && e.contains("Source: ix_body (leaves 0)"), "{e}");
+        Spi::run("RESET bitbm25.debug_multi_index").unwrap();
+        let _ = explain("SELECT id FROM f WHERE body ==> 'x1' AND price > 3");
+        let p = last_paths();
+        assert!(p.iter().any(|x| x.starts_with("bitbm25 Row")) && p.iter().any(|x| x.starts_with("bitbm25 multi Multi intersect")), "{p:?}");
+    }
+
+    /// Task 16: a tree with leaves on one index and no filter source plans as before: only 0b's
+    /// paths, the same EXPLAIN.
+    #[pg_test]
+    fn single_index_plans_unchanged() {
+        Spi::run("CREATE TABLE s (id int, body text, note text); CREATE INDEX s_b ON s USING bitbm25 (body)").unwrap();
+        let mut bad = Vec::new();
+        for (q, want) in [
+            ("SELECT id FROM s WHERE body ==> 'x'", "Custom Scan (bitbm25) on s\n  Index: s_b\n  Predicate: Leaf 0"),
+            ("SELECT id FROM s WHERE body ==> 'x' AND note = 'y'", "Custom Scan (bitbm25) on s\n  Filter: (note = 'y'::text)\n  Index: s_b\n  Predicate: Leaf 0 AND residual (note = 'y'::text)\n  Not Pushed Down: (note = 'y'::text) (column not covered by the index)"),
+            ("SELECT id FROM s WHERE body ==> 'x' ORDER BY bitbm25.score(ctid) DESC LIMIT 10", "Limit\n  ->  Result\n        ->  Custom Scan (bitbm25) on s\n              Index: s_b\n              Predicate: Leaf 0\n              Sort Keys: score DESC\n              Limit Hint: 10"),
+        ] {
+            let e = explain(q);
+            if e != want {
+                bad.push(format!("{q}\n got: {e:?}\nwant: {want:?}"));
+            }
+            assert!(last_paths().iter().all(|p| p.starts_with("bitbm25 ") && !p.starts_with("bitbm25 multi")), "{q}: {:?}", last_paths());
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+        let e = explain("SELECT count(*) FROM s WHERE body ==> 'x'");
+        assert!(e.contains("bitbm25 count") || e.contains("Custom Scan (bitbm25)"), "{e}");
+        assert!(last_paths().iter().all(|p| !p.starts_with("bitbm25 multi")), "{:?}", last_paths());
+    }
+
+    /// Task 16: 0b's `leaves-on-several-indexes` case plans and answers.
+    #[pg_test]
+    fn leaves_on_several_indexes_retired() {
+        multi_tables();
+        let e = explain("SELECT id FROM m WHERE title ==> 'w1' AND body ==> 'w2'");
+        assert!(e.contains("Custom Scan (bitbm25 multi)"), "{e}");
+        assert_eq!(ids("SELECT id FROM m WHERE title ==> 'w1' AND body ==> 'w2' ORDER BY id"), ids("SELECT id FROM m1 WHERE title ==> 'w1' AND body ==> 'w2' ORDER BY id"));
+    }
+
+    /// Task 16: a count over several indexes is Postgres's Aggregate over the multi scan, never a
+    /// count path.
+    #[pg_test]
+    fn multi_paths_not_count_paths() {
+        c_table();
+        Spi::run("DROP INDEX ix_tb").unwrap();
+        let e = explain("SELECT count(*) FROM c WHERE title ==> 'x1' OR body ==> 'y1'");
+        assert!(e.contains("Aggregate") && e.contains("Custom Scan (bitbm25 multi)") && !e.contains("bitbm25 count"), "{e}");
+        assert_eq!(count("SELECT count(*) FROM c WHERE title ==> 'x1' OR body ==> 'y1'"), count("SELECT count(*) FROM c WHERE title = 'x1' OR body = 'y1'"));
+    }
+
+    /// Rows and scores of `w` on m under each form (forced where it applies) against m1's
+    /// single-index plan: the same rows, each score bit for bit when `exact`, else within an ulp.
+    /// Task 19: where `ORDER BY score DESC LIMIT 10` plans no Sort (top-k), its rows equal the
+    /// collected form's, bit for bit, ties in id order. Returns the top-k plans checked.
+    fn every_form_as_one_index(w: &str, exact: bool) -> usize {
+        let want = id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM m1 WHERE {w}"));
+        let mut top_k = 0;
+        for form in ["auto", "intersect", "union", "matcher"] {
+            Spi::run(&format!("SET bitbm25.debug_multi_index = '{form}'")).unwrap();
+            let got = id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM m WHERE {w}"));
+            assert_eq!(got.iter().map(|x| x.0).collect::<Vec<_>>(), want.iter().map(|x| x.0).collect::<Vec<_>>(), "{form}: {w}");
+            for (a, b) in got.iter().zip(&want) {
+                let d = a.1.to_bits().abs_diff(b.1.to_bits());
+                assert!(d == 0 || (!exact && d <= 1), "{form}: {w}: row {} scores {} and {}", a.0, a.1, b.1);
+            }
+            let q = format!("SELECT id, bitbm25.score(ctid) FROM m WHERE {w} ORDER BY 2 DESC LIMIT 10");
+            if !sorted_above(&explain(&q)) {
+                assert_eq!(ordered(&q), ordered(&format!("SELECT id, bitbm25.score(ctid) FROM m WHERE {w} ORDER BY bitbm25.score(ctid) + 0::real DESC, id LIMIT 10")), "{form} top-k: {w}");
+                top_k += 1;
+            }
+        }
+        Spi::run("RESET bitbm25.debug_multi_index").unwrap();
+        top_k
+    }
+
+    /// Tasks 16-17: every form, on the fixed shapes and 200 random trees (seed 31), equals the
+    /// single-index plan over one index (the round's oracle).
     #[pg_test]
     fn several_indexes_equal_one_index() {
         multi_tables();
-        for w in [
-            "title ==> 'w1' AND body ==> 'w2'",
-            "title ==> 'w1' OR body ==> 'w2' OR note ==> 'w3'",
-            "title ==> 'w1^-1' OR body ==> 'w1'",
-            "(title ==> 'w1' OR body ==> 'w2') AND NOT note ==> 'w1'",
-            "(title ==> 'w1' OR body ==> 'w2') AND (title ==> 'w1') IS UNKNOWN",
-            "(title ==> 'w1' OR body ==> 'w2') AND (title ==> 'w1') IS FALSE",
-            "(title ==> ANY (ARRAY['w1', NULL]) OR body ==> 'w2') AND (title ==> ANY (ARRAY['w1', NULL])) IS UNKNOWN",
-            "bitbm25.disjunction_max(ARRAY[title ==> 'w1', body ==> 'w1'], 0)",
-            "bitbm25.disjunction_max(ARRAY[title ==> 'w1', body ==> 'w1'], 0.1)",
-            "bitbm25.disjunction_max(ARRAY[title ==> 'w1', body ==> 'w1'], 1)",
-            "title ==> 'w1' OR id % 5 = 0",
+        Spi::run("SET client_min_messages = warning; SET enable_sort = off").unwrap();
+        let mut top_k = 0;
+        for (w, exact) in [
+            ("title ==> 'w1' AND body ==> 'w2'", true),
+            ("title ==> 'w1' OR body ==> 'w2' OR note ==> 'w3'", true),
+            ("title ==> 'w1^-1' OR body ==> 'w1'", true),
+            ("(title ==> 'w1' OR body ==> 'w2') AND NOT note ==> 'w1'", true),
+            ("(title ==> 'w1' OR body ==> 'w2') AND (title ==> 'w1') IS UNKNOWN", true),
+            ("(title ==> 'w1' OR body ==> 'w2') AND (title ==> 'w1') IS FALSE", true),
+            ("(title ==> ANY (ARRAY['w1', NULL]) OR body ==> 'w2') AND (title ==> ANY (ARRAY['w1', NULL])) IS UNKNOWN", true),
+            ("bitbm25.disjunction_max(ARRAY[title ==> 'w1', body ==> 'w1'], 0)", true),
+            ("bitbm25.disjunction_max(ARRAY[title ==> 'w1', body ==> 'w1'], 0.1)", true),
+            ("bitbm25.disjunction_max(ARRAY[title ==> 'w1', body ==> 'w1'], 1)", true),
+            ("title ==> 'w1' OR id % 5 = 0", true),
+            ("title ==> 'w1' AND (NOT (body ==> ANY ('{}'::text[])) OR body ==> 'w2')", true),
+            ("title ==> 'w1' AND body ==> ANY (ARRAY['w2', NULL]) IS NOT FALSE", true),
         ] {
-            same_as_one_index(w);
+            top_k += every_form_as_one_index(w, exact);
         }
         let mut r = Rng(31);
         let mut n = 0;
         while n < 200 {
             let w = random_where(&mut r, 3);
             if w.contains("==>") {
-                same_as_one_index(&w);
+                top_k += every_form_as_one_index(&w, false);
                 n += 1;
             }
         }
+        assert!(top_k >= 100, "top-k plans checked: {top_k}");
+    }
+
+    /// Task 17: a union's row that a source didn't return has that source's leaves FALSE or
+    /// UNKNOWN by its own field.
+    #[pg_test]
+    fn union_not_true_values() {
+        multi_tables();
+        let unknown = "SELECT id FROM m WHERE (title ==> 'w1' OR body ==> 'w2') AND (title ==> 'w1') IS UNKNOWN ORDER BY id";
+        assert!(explain(unknown).contains("Combine: union"), "{}", explain(unknown));
+        assert_eq!(ids(unknown), ids("SELECT id FROM m WHERE title IS NULL AND body ~ '(^| )w2( |$)' ORDER BY id"));
+        let falses = "SELECT id FROM m WHERE (title ==> 'w1' OR body ==> 'w2') AND (title ==> 'w1') IS FALSE ORDER BY id";
+        assert_eq!(ids(falses), ids("SELECT id FROM m WHERE title IS NOT NULL AND title !~ '(^| )w1( |$)' AND body ~ '(^| )w2( |$)' ORDER BY id"));
+        let nulls = "SELECT id FROM m WHERE (title ==> ANY (ARRAY['w1', NULL]) OR body ==> 'w2') AND (title ==> ANY (ARRAY['w1', NULL])) IS UNKNOWN ORDER BY id";
+        assert_eq!(ids(nulls), ids("SELECT id FROM m WHERE (title IS NULL OR title !~ '(^| )w1( |$)') AND body ~ '(^| )w2( |$)' ORDER BY id"));
+    }
+
+    /// Task 17: a probed source's leaf is decided per candidate, in the quals.
+    #[pg_test]
+    fn intersect_probe_filters() {
+        multi_tables();
+        Spi::run("SET bitbm25.debug_multi_index = 'intersect'").unwrap();
+        crate::scan::multi::FORCE_DRIVING.with(|f| *f.borrow_mut() = Some(vec!["m_t".into()]));
+        let q = "SELECT id, bitbm25.score(ctid) FROM m WHERE title ==> 'w1' AND body ==> 'w2'";
+        let e = explain(q);
+        let got = id_scores(q);
+        crate::scan::multi::FORCE_DRIVING.with(|f| *f.borrow_mut() = None);
+        assert!(e.contains("Probed: m_b") && e.contains("bitbm25.leaf("), "{e}");
+        let want = id_scores("SELECT id, bitbm25.score(ctid) FROM m1 WHERE title ==> 'w1' AND body ==> 'w2'");
+        assert!(!want.is_empty());
+        assert_eq!(got.iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>(), want.iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>());
+        // a row matching only w1 is rejected by the probed leaf
+        let only = count("SELECT count(*) FROM m WHERE title ~ '(^| )w1( |$)' AND (body IS NULL OR body !~ '(^| )w2( |$)')");
+        assert!(only > 0);
+    }
+
+    /// Task 17: a filter source's rows and the single-index plan's scores, bit for bit.
+    #[pg_test]
+    fn filter_source_rows() {
+        f_table();
+        let q = "SELECT id, bitbm25.score(ctid) FROM f WHERE body ==> 'x1' AND price > 3";
+        let want = id_scores(q);
+        Spi::run("SET bitbm25.debug_multi_index = 'intersect'").unwrap();
+        assert!(explain(q).contains("Source: ix_price (filters)"), "{}", explain(q));
+        let got = id_scores(q);
+        assert!(!got.is_empty());
+        assert_eq!(got.iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>(), want.iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>());
+        assert_eq!(got.len() as i64, count("SELECT count(*) FROM f WHERE body ~ '^x1 ' AND price > 3"));
     }
 
     #[pg_test]
@@ -948,13 +1164,411 @@ mod tests {
         let q = |t: &str| format!("SELECT count(*) FROM {t} WHERE title ==> 'w1' OR body ==> 'w2'");
         assert_eq!(count(&q("m")), count(&q("m1")));
         let e = explain(&q("m"));
-        assert!(e.contains("Aggregate") && e.contains("Sources:") && !e.contains("bitbm25 count"), "{e}");
-        // a forced streamed form doesn't apply (the matcher is the one form): planned as auto
-        Spi::run("SET bitbm25.debug_multi_index = 'intersect'").unwrap();
+        assert!(e.contains("Aggregate") && e.contains("Source: m_t") && !e.contains("bitbm25 count"), "{e}");
+        Spi::run("SET bitbm25.enable_matcher_scan = off").unwrap();
+        // the streamed forms need no matcher
         assert_eq!(count(&q("m")), count(&q("m1")));
-        Spi::run("RESET bitbm25.debug_multi_index; SET bitbm25.enable_matcher_scan = off").unwrap();
-        let f = fields("SELECT id FROM m WHERE title ==> 'w1' AND body ==> 'w2'");
+        let f = fields("SELECT id FROM m WHERE title ==> 'w1' OR body ==> 'w2' OR id % 5 = 0");
         assert_eq!(f[0], "0A000", "{f:?}");
         assert!(f[1].contains("several bitbm25 indexes") && f[2].contains("m_t, m_b"), "{f:?}");
+    }
+
+    /// d(id, body, author_id, n, m, created_at, pad): 20,000 rows of about 1,000 bytes (about 7 a
+    /// page, about 2,900 pages); author 42 on rows 10 and 15,001 (row 10 holds `x`); `n` spread over
+    /// every page (half the rows below 10,000); btrees on author_id, id, n and created_at, a
+    /// partial one on m; bitbm25 on body.
+    fn d_table() {
+        Spi::run(
+            "CREATE TABLE d (id int, body text, author_id int, n int, m int, created_at timestamptz, pad text);
+             INSERT INTO d SELECT g, CASE WHEN g % 10 = 0 THEN 'x y' ELSE 'y z' END,
+               CASE WHEN g IN (10, 15001) THEN 42 WHEN g % 97 = 0 THEN NULL ELSE 100 + g % 1000 END,
+               (g * 7919) % 20000, g % 9, now() - (g || ' hours')::interval, repeat('p', 1000)
+             FROM generate_series(1, 20000) g;
+             CREATE INDEX ON d (author_id); CREATE INDEX ON d (id); CREATE INDEX ON d (n); CREATE INDEX ON d (created_at);
+             CREATE INDEX d_m_pos ON d (m) WHERE m > 0;
+             CREATE INDEX d_b ON d USING bitbm25 (body);
+             ANALYZE d; SET bitbm25.enable_index_probe = on",
+        )
+        .unwrap();
+    }
+
+    fn analyze(sql: &str) -> String {
+        Spi::connect(|c| c.select(&format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"))
+    }
+
+    /// Task 18: another Postgres index answers a restriction no bitbm25 index covers, as a
+    /// bitmap source an intersect drives with.
+    #[pg_test]
+    fn bitmap_source_intersect() {
+        d_table();
+        let q = "SELECT id FROM d WHERE body ==> 'x' AND author_id = 42";
+        let e = explain(q);
+        assert!(e.contains("Custom Scan (bitbm25 multi)") && e.contains("Combine: intersect") && e.contains("Source: d_author_id_idx (bitmap: author_id = 42)"), "{e}");
+        let driving = e.lines().find(|l| l.contains("Driving:")).unwrap_or_default();
+        assert!(driving.contains("d_author_id_idx"), "{e}");
+        assert_eq!(ids(q), vec![10]);
+        assert_eq!(ids(q), ids("SELECT id FROM d WHERE body ~ '(^| )x( |$)' AND author_id = 42"));
+        let a = analyze(q);
+        assert!(a.contains("Rows Read: ") && a.contains("d_author_id_idx 2"), "{a}");
+    }
+
+    /// Task 18: a bitmap source in a union: its rows join the candidates, a row only it returns
+    /// scoring 0.
+    #[pg_test]
+    fn bitmap_source_union() {
+        d_table();
+        let q = "SELECT id, bitbm25.score(ctid) FROM d WHERE body ==> 'x' OR id = 7";
+        let e = explain(q);
+        assert!(e.contains("Combine: union") && e.contains("(bitmap: id = 7)"), "{e}");
+        let got = id_scores(q);
+        assert_eq!(got.iter().map(|x| x.0).collect::<Vec<_>>(), ids("SELECT id FROM d WHERE body ~ '(^| )x( |$)' OR id = 7"));
+        assert_eq!(got.iter().find(|x| x.0 == 7).map(|x| x.1), Some(0.0));
+        assert!(got.iter().any(|x| x.1 > 0.0));
+    }
+
+    /// Task 18: the clause shapes a bitmap source answers (commuted, `= ANY`, `IS NULL`, an OR of
+    /// atoms as a BitmapOr, a partial index, a stable expression); an expression no index holds
+    /// stays a filter, and the planner warning names it.
+    #[pg_test]
+    fn bitmap_shapes() {
+        d_table();
+        Spi::run("SET bitbm25.debug_multi_index = 'intersect'").unwrap();
+        for (c, plain) in [
+            ("42 = author_id", "author_id = 42"),
+            ("author_id = ANY ('{42, 43}')", "author_id IN (42, 43)"),
+            ("author_id IS NULL", "author_id IS NULL"),
+            ("(author_id = 42 OR n = 3)", "(author_id = 42 OR n = 3)"),
+            ("m > 5", "m > 5"),
+            ("created_at >= now() - interval '7 days'", "created_at >= now() - interval '7 days'"),
+        ] {
+            let q = format!("SELECT id, bitbm25.score(ctid) FROM d WHERE body ==> 'x' AND {c} ORDER BY 2 DESC, 1 LIMIT 10");
+            let e = explain(&q);
+            assert!(e.contains("(bitmap: "), "{c}: {e}");
+            let want: Vec<i32> = Spi::connect(|cl| cl.select(&format!("SELECT id FROM d WHERE body ~ '(^| )x( |$)' AND {plain}"), None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect());
+            let got = ids(&format!("SELECT id FROM d WHERE body ==> 'x' AND {c}"));
+            let mut want = want;
+            want.sort_unstable();
+            assert_eq!(got, want, "{c}");
+            assert!(!got.is_empty() || c.contains("NULL"), "{c}: no rows");
+        }
+        let e = explain("SELECT id FROM d WHERE body ==> 'x' AND m > 5");
+        assert!(e.contains("Source: d_m_pos (bitmap: m > 5)"), "{e}");
+        Spi::run("RESET bitbm25.debug_multi_index; SET bitbm25.planner_warnings = on").unwrap();
+        crate::scan::plan::WARNINGS.with(|w| w.borrow_mut().clear());
+        let e = explain("SELECT id FROM d WHERE body ==> 'x' AND lower(body) = 'x'");
+        assert!(!e.contains("(bitmap: "), "{e}");
+        let w = crate::scan::plan::WARNINGS.with(|w| w.borrow().clone());
+        assert!(w.iter().any(|x| x == "(lower(body) = 'x'::text) has no index to probe: it stays a filter"), "{w:?}");
+    }
+
+    /// Task 18: a bitmap with lossy pages (work_mem too small for one bit per row) gives every line
+    /// pointer of those pages as candidates; the quals recheck them.
+    #[pg_test]
+    fn bitmap_lossy_pages() {
+        d_table();
+        Spi::run("SET work_mem = '64kB'; SET bitbm25.debug_multi_index = 'intersect'").unwrap();
+        crate::scan::multi::FORCE_DRIVING.with(|f| *f.borrow_mut() = Some(vec!["d_n_idx".into(), "d_b".into()]));
+        let q = "SELECT id FROM d WHERE body ==> 'x' AND n < 10000";
+        let a = analyze(q);
+        let got = ids(q);
+        crate::scan::multi::FORCE_DRIVING.with(|f| *f.borrow_mut() = None);
+        let line = a.lines().find(|l| l.contains("Bitmap: exact ")).unwrap_or_else(|| panic!("{a}"));
+        let lossy: u64 = line.split("lossy ").nth(1).and_then(|s| s.split(' ').next()).and_then(|s| s.parse().ok()).unwrap_or_else(|| panic!("{line}"));
+        assert!(lossy > 0, "{a}");
+        assert_eq!(got, ids("SELECT id FROM d WHERE body ~ '(^| )x( |$)' AND n < 10000"));
+    }
+
+    /// Task 18, ruling 23: `bitbm25.enable_index_probe` is on by default (a selective restriction
+    /// reads its btree's bitmap); off, 0b's single-index row scan: the restriction a filter, no
+    /// multi path.
+    #[pg_test]
+    fn enable_index_probe_on_by_default() {
+        d_table();
+        Spi::run("RESET bitbm25.enable_index_probe").unwrap();
+        assert_eq!(Spi::get_one::<String>("SHOW bitbm25.enable_index_probe").unwrap().unwrap(), "on");
+        let e = explain("SELECT id FROM d WHERE body ==> 'x' AND author_id = 42");
+        assert!(e.contains("Custom Scan (bitbm25 multi)") && e.contains("(bitmap: author_id = 42)"), "{e}");
+        Spi::run("SET bitbm25.enable_index_probe = off").unwrap();
+        let e = explain("SELECT id FROM d WHERE body ==> 'x' AND author_id = 42");
+        assert!(e.contains("Custom Scan (bitbm25) on d") && e.contains("Filter: (author_id = 42)") && !e.contains("bitbm25 multi"), "{e}");
+        assert!(last_paths().iter().all(|p| p.starts_with("bitbm25 ") && !p.starts_with("bitbm25 multi")), "{:?}", last_paths());
+    }
+
+    /// Ruling 23: a bitmap source is priced against the heap it saves. Half the table's rows
+    /// (author_id < 600) as a bitmap cost more than fetching every 'x' row in heap order and
+    /// filtering, so the count and the top 10 keep 0b's plan, and no multi path is even priced
+    /// (the lower bound already loses). A top 10 that only starts in score order (`, id`) prices
+    /// them and still keeps 0b's: no plan reading no bitmap stands in for it, winning a tie on its
+    /// rows. A selective bitmap (author_id = 42) still drives.
+    #[pg_test]
+    fn bitmap_priced_against_the_heap_it_saves() {
+        d_table();
+        let count = "SELECT count(*) FROM d WHERE body ==> 'x' AND author_id < 600";
+        let top = "SELECT id FROM d WHERE body ==> 'x' AND author_id < 600 ORDER BY bitbm25.score(ctid) DESC LIMIT 10";
+        for q in [count, top] {
+            let e = explain(q);
+            assert!(e.contains("Custom Scan (bitbm25) on d") && !e.contains("bitbm25 multi"), "{q}: {e}");
+            assert!(!last_paths().iter().any(|p| p.starts_with("bitbm25 multi")), "{q}: {:?}", last_paths());
+        }
+        let e = explain("SELECT id FROM d WHERE body ==> 'x' AND author_id < 600 ORDER BY bitbm25.score(ctid) DESC, id LIMIT 10");
+        assert!(e.contains("Custom Scan (bitbm25) on d") && !e.contains("bitbm25 multi"), "{e}");
+        assert!(last_paths().iter().filter(|p| p.starts_with("bitbm25 multi")).all(|p| p.contains("[0, 1]") || p.contains("union")), "{:?}", last_paths());
+        assert_eq!(Spi::get_one::<i64>(count).unwrap(), Spi::get_one::<i64>("SELECT count(*) FROM d WHERE body ~ '(^| )x( |$)' AND author_id < 600").unwrap());
+        let e = explain("SELECT count(*) FROM d WHERE body ==> 'x' AND author_id = 42");
+        assert!(e.contains("Custom Scan (bitbm25 multi)") && e.contains("(bitmap: author_id = 42)"), "{e}");
+    }
+
+    /// Review (RLS 1): a probed source's index values are computed from the candidate's heap row
+    /// before any qual runs. Rows outside a partial index's predicate are skipped (else a
+    /// spurious error: here a division by zero on n = 0); under a row-level security policy no
+    /// plan probes an expression or partial index (its expressions would run on rows the policy
+    /// hides): another plan answers, or the refusal is loud.
+    #[pg_test]
+    fn probe_never_computes_index_values_it_must_not() {
+        Spi::run(
+            "CREATE TABLE rq (id int, n int, body text); INSERT INTO rq SELECT i, i % 5, 'w' FROM generate_series(1, 50) i;
+             CREATE INDEX rq_b ON rq USING bitbm25 (body); CREATE INDEX rq_x ON rq USING bitbm25 (((100 / n)::text)) WHERE n <> 0;
+             ALTER TABLE rq ENABLE ROW LEVEL SECURITY; CREATE POLICY nz ON rq USING (n <> 0);
+             CREATE ROLE bitbm25_rq; GRANT SELECT ON rq TO bitbm25_rq; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_rq; ANALYZE rq;
+             SET bitbm25.debug_multi_index = 'intersect'",
+        )
+        .unwrap();
+        let q = "SELECT id, bitbm25.score(ctid) FROM rq WHERE body ==> 'w' AND (100 / n)::text ==> '25' AND n <> 0";
+        let want: Vec<i32> = (1..=50).filter(|i| i % 5 == 4).collect();
+        // the owner (no policy): rq_x probed for rq_b's candidates, the n = 0 rows skipped
+        crate::scan::multi::FORCE_DRIVING.with(|f| *f.borrow_mut() = Some(vec!["rq_b".into()]));
+        let e = explain(q);
+        assert!(e.contains("Probed: rq_x"), "{e}");
+        assert_eq!(id_scores(q).iter().map(|x| x.0).collect::<Vec<_>>(), want);
+        // under the policy: never probed; forced to probe it, the scan is refused instead
+        Spi::run("SET ROLE bitbm25_rq").unwrap();
+        let f = fields(q);
+        assert!(!f[1].contains("division by zero") && f[1].contains("row-level security"), "{f:?}");
+        crate::scan::multi::FORCE_DRIVING.with(|f| *f.borrow_mut() = None);
+        let e = explain(q);
+        assert!(!e.contains("Probed: rq_x"), "{e}");
+        assert_eq!(id_scores(q).iter().map(|x| x.0).collect::<Vec<_>>(), want);
+    }
+
+    /// Review (RLS 2): a bitmap source's index qual runs on index entries of every row, before the
+    /// policy: a clause above the policy's security level becomes one only when it is leakproof
+    /// (Postgres's `restriction_is_securely_promotable`). Here `===` is not (it raises on a hidden
+    /// row's value): it stays a qual, run after the policy, and the rows are exact.
+    #[pg_test]
+    fn bitmap_source_never_promotes_a_leaky_qual() {
+        Spi::run(
+            "CREATE FUNCTION pg_temp.leaky_eq(int, int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS
+               $f$ BEGIN IF $1 % 2 = 1 THEN RAISE EXCEPTION 'saw hidden %', $1; END IF; RETURN $1 = $2; END $f$;
+             CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, FUNCTION = pg_temp.leaky_eq);
+             CREATE OPERATOR CLASS leaky_ops FOR TYPE int USING btree AS OPERATOR 3 ===, FUNCTION 1 btint4cmp(int, int);
+             CREATE TABLE rl (id int, k int, body text); INSERT INTO rl SELECT i, i, 'w' FROM generate_series(1, 40) i;
+             CREATE INDEX rl_k ON rl (k leaky_ops); CREATE INDEX rl_k2 ON rl (k); CREATE INDEX rl_b ON rl USING bitbm25 (body);
+             ALTER TABLE rl ENABLE ROW LEVEL SECURITY; CREATE POLICY even ON rl USING (k % 2 = 0);
+             CREATE ROLE bitbm25_rl; GRANT SELECT ON rl TO bitbm25_rl; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_rl; ANALYZE rl;
+             SET bitbm25.debug_multi_index = 'intersect'; SET bitbm25.enable_index_probe = on",
+        )
+        .unwrap();
+        let q = "SELECT id FROM rl WHERE body ==> 'w' AND k === 4";
+        // the owner (no policy): the operator is a bitmap source
+        assert!(explain(q).contains("(bitmap: k === 4)"), "{}", explain(q));
+        Spi::run("SET ROLE bitbm25_rl").unwrap();
+        let e = explain(q);
+        assert!(!e.contains("(bitmap:"), "{e}");
+        assert_eq!(ids(q), [4]);
+        // a leakproof operator above the policy is still promoted
+        let e = explain("SELECT id FROM rl WHERE body ==> 'w' AND k = 4");
+        assert!(e.contains("(bitmap: k = 4)"), "{e}");
+        assert_eq!(ids("SELECT id FROM rl WHERE body ==> 'w' AND k = 4"), [4]);
+    }
+
+    /// A cover past 256 indexes is refused (54000), never wrapped onto source 0 (`source` is a u8):
+    /// 256 indexes plan and answer; the 257th raises.
+    #[pg_test]
+    fn cover_past_256_indexes_is_refused() {
+        let cols = (0..257).map(|i| format!("c{i} text")).collect::<Vec<_>>().join(", ");
+        Spi::run(&format!("CREATE TABLE wide ({cols}); INSERT INTO wide (c0, c256) VALUES (NULL, 'x'), ('x', NULL)")).unwrap();
+        for i in 0..257 {
+            Spi::run(&format!("CREATE INDEX wide_{i} ON wide USING bitbm25 (c{i})")).unwrap();
+        }
+        let ors = |r: std::ops::Range<usize>| r.map(|i| format!("c{i} ==> 'x'")).collect::<Vec<_>>().join(" OR ");
+        assert_eq!(count(&format!("SELECT count(*) FROM wide WHERE {}", ors(1..257))), 1);
+        let f = fields(&format!("SELECT count(*) FROM wide WHERE {}", ors(0..257)));
+        assert_eq!(f[0], "54000", "{f:?}");
+        assert!(f[1].contains("256") && f[3].ends_with("See bitbm25 error query-too-many-leaves."), "{f:?}");
+    }
+
+    /// A rescan (a LATERAL subquery per outer row) of a several-index scan reads every source
+    /// afresh: rows and scores equal the same statement's run per outer row with constants.
+    #[pg_test]
+    fn several_indexes_rescan_per_outer_row() {
+        multi_tables();
+        Spi::run("CREATE TABLE qo (id int, a text, b text); INSERT INTO qo VALUES (1, 'w1', 'w2'), (2, 'w3', 'w4'), (3, 'w5', NULL), (4, 'w0', 'w6'), (5, 'w1', 'w2')").unwrap();
+        let rows: Vec<(i32, Option<String>, Option<String>)> = Spi::connect(|c| c.select("SELECT id, a, b FROM qo ORDER BY id", None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<String>(2).unwrap(), r.get::<String>(3).unwrap())).collect());
+        let lit = |s: &Option<String>| s.as_deref().map_or("NULL".to_string(), pgrx::spi::quote_literal);
+        // (OFFSET 0 keeps each a subquery run per outer row: pulled up, its ==> would be join clauses)
+        for (op, lim) in [("OR", " OFFSET 0"), ("AND", " OFFSET 0"), ("OR", " ORDER BY 2 DESC, 1 LIMIT 4")] {
+            let mut want = Vec::new();
+            for (o, a, b) in &rows {
+                for (id, sc) in id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM m WHERE title ==> {}::text {op} body ==> {}::text{lim}", lit(a), lit(b))) {
+                    want.push((*o, id, sc.to_bits()));
+                }
+            }
+            let got: Vec<(i32, i32, u32)> = Spi::connect(|c| {
+                c.select(&format!("SELECT o.id, s.id, s.sc FROM qo o CROSS JOIN LATERAL (SELECT id, bitbm25.score(ctid) sc FROM m WHERE title ==> o.a {op} body ==> o.b{lim}) s"), None, &[])
+                    .unwrap()
+                    .map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<i32>(2).unwrap().unwrap(), r.get::<f32>(3).unwrap().unwrap().to_bits()))
+                    .collect()
+            });
+            let (mut got, mut want) = (got, want);
+            got.sort();
+            want.sort();
+            assert_eq!(got, want, "{op}{lim}");
+        }
+    }
+
+    // ---- Task 19: top-k across sources (NRA and TA)
+
+    /// (id, score bits) of `sql`'s rows in the statement's order.
+    fn ordered(sql: &str) -> Vec<(i32, u32)> {
+        Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap().to_bits())).collect())
+    }
+
+    /// Whether a Sort or Incremental Sort runs above the scan.
+    fn sorted_above(e: &str) -> bool {
+        e.lines().any(|l| matches!(l.trim_start().trim_start_matches("->  "), "Sort" | "Incremental Sort"))
+    }
+
+    /// m with 30 rows duplicated (ids + 10000, after the originals in the heap) so scores tie.
+    fn tie_tables() {
+        multi_tables();
+        Spi::run("INSERT INTO m SELECT id + 10000, title, body, note FROM m WHERE id <= 30; ANALYZE m; SET client_min_messages = warning").unwrap();
+    }
+
+    fn top_text(r: &mut Rng) -> String {
+        let k = r.below(13);
+        match r.below(4) {
+            0 => format!("w{k} w{}", r.below(13)),
+            1 => format!("w{k}^2"),
+            2 => format!("w{k}^=1.5"),
+            _ => format!("w{k}"),
+        }
+    }
+
+    /// `op` of a title and a body leaf, 300 queries (seed 37), k in 1, 10, 100: the top-k scan's
+    /// rows and scores equal the collected form's (`ORDER BY score + 0 DESC, id`: no pathkeys, a Sort),
+    /// bit for bit, ties in id order.
+    fn top_k_equals_exhaustive(op: &str, form: &str) {
+        tie_tables();
+        Spi::run(&format!("SET enable_sort = off; SET bitbm25.debug_multi_index = '{form}'")).unwrap();
+        let combine = format!("Combine: {form}");
+        let mut r = Rng(37);
+        for i in 0..300 {
+            let w = format!("title ==> '{}' {op} body ==> '{}'", top_text(&mut r), top_text(&mut r));
+            let k = [1, 10, 100][i % 3];
+            let q = format!("SELECT id, bitbm25.score(ctid) FROM m WHERE {w} ORDER BY 2 DESC LIMIT {k}");
+            let e = explain(&q);
+            assert!(e.contains(&combine) && e.contains("Sort Keys: score DESC") && !sorted_above(&e), "{q}: {e}");
+            let want = ordered(&format!("SELECT id, bitbm25.score(ctid) FROM m WHERE {w} ORDER BY bitbm25.score(ctid) + 0::real DESC, id LIMIT {k}"));
+            assert_eq!(ordered(&q), want, "{q}");
+        }
+    }
+
+    #[pg_test]
+    fn nra_equals_exhaustive() {
+        top_k_equals_exhaustive("AND", "intersect");
+    }
+
+    #[pg_test]
+    fn ta_equals_exhaustive() {
+        top_k_equals_exhaustive("OR", "union");
+    }
+
+    /// A negative boost: a constant text plans the collected form with a Sort above; a parameter
+    /// advertises the order, and the scan collects and sorts itself (ruling 19). Both equal the
+    /// collected form, bit for bit.
+    #[pg_test]
+    fn negative_boost_falls_back() {
+        tie_tables();
+        let want = ordered("SELECT id, bitbm25.score(ctid) FROM m WHERE title ==> 'w1^-1' OR body ==> 'w2' ORDER BY bitbm25.score(ctid) + 0::real DESC, id LIMIT 10");
+        assert!(want.len() == 10);
+        // (`, 1`: a Sort's top-N heap keeps no order among ties)
+        let q = "SELECT id, bitbm25.score(ctid) FROM m WHERE title ==> 'w1^-1' OR body ==> 'w2' ORDER BY 2 DESC, 1 LIMIT 10";
+        let e = explain(q);
+        assert!(sorted_above(&e) && e.contains("Custom Scan (bitbm25 multi)"), "{e}");
+        assert_eq!(ordered(q), want);
+        Spi::run("SET enable_sort = off; SET plan_cache_mode = force_generic_plan; PREPARE q(text) AS SELECT id, bitbm25.score(ctid) FROM m WHERE title ==> $1 OR body ==> 'w2' ORDER BY 2 DESC LIMIT 10").unwrap();
+        let e = explain("EXECUTE q('w1^-1')");
+        assert!(!sorted_above(&e) && e.contains("Sort Keys: score DESC"), "{e}");
+        assert_eq!(ordered("EXECUTE q('w1^-1')"), want);
+        assert_eq!(ordered("EXECUTE q('w1')"), ordered("SELECT id, bitbm25.score(ctid) FROM m WHERE title ==> 'w1' OR body ==> 'w2' ORDER BY bitbm25.score(ctid) + 0::real DESC, id LIMIT 10"));
+    }
+
+    /// 20 identical rows: a tie at the cut keeps the lowest ids.
+    #[pg_test]
+    fn ties_at_the_cut() {
+        Spi::run(
+            "CREATE TABLE tt (id int, title text, body text); INSERT INTO tt SELECT g, 'a', 'b' FROM generate_series(1, 20) g;
+             CREATE INDEX tt_t ON tt USING bitbm25 (title); CREATE INDEX tt_b ON tt USING bitbm25 (body); ANALYZE tt; SET enable_sort = off",
+        )
+        .unwrap();
+        for op in ["AND", "OR"] {
+            let q = format!("SELECT id, bitbm25.score(ctid) FROM tt WHERE title ==> 'a' {op} body ==> 'b' ORDER BY 2 DESC LIMIT 5");
+            assert!(!sorted_above(&explain(&q)), "{}", explain(&q));
+            assert_eq!(ordered(&q).iter().map(|x| x.0).collect::<Vec<_>>(), [1, 2, 3, 4, 5], "{op}");
+        }
+    }
+
+    /// A dis-max across sources isn't bounded by the sources' sum: no top-k, a Sort above.
+    #[pg_test]
+    fn dismax_across_sources_no_nra() {
+        tie_tables();
+        let w = "bitbm25.disjunction_max(ARRAY[title ==> 'w1', body ==> 'w1'], 0.1)";
+        let q = format!("SELECT id, bitbm25.score(ctid) FROM m WHERE {w} ORDER BY 2 DESC, 1 LIMIT 10");
+        let e = explain(&q);
+        assert!(sorted_above(&e) && e.contains("Custom Scan (bitbm25 multi)") && !e.contains("Sort Keys: score"), "{e}");
+        let got = ordered(&q);
+        assert_eq!(got.len(), 10);
+        assert_eq!(got, ordered(&format!("SELECT id, bitbm25.score(ctid) FROM m WHERE {w} ORDER BY bitbm25.score(ctid) + 0::real DESC, id LIMIT 10")));
+    }
+
+    /// Column keys all in one driving source: that source streams in key order and the scan
+    /// advertises the column keys alone (an Incremental Sort orders each group by score).
+    #[pg_test]
+    fn column_keys_in_one_source() {
+        // (n filled at INSERT: an UPDATE before CREATE INDEX in this transaction would leave the
+        // index unusable here, `indcheckxmin`)
+        Spi::run(
+            "CREATE TABLE c (id int, title text, body text, n int);
+             INSERT INTO c SELECT g, 'x' || g % 3, 'y' || g % 5, (g * 7) % 6 FROM generate_series(1, 100) g;
+             CREATE INDEX ix_t ON c USING bitbm25 (title); CREATE INDEX ix_bn ON c USING bitbm25 (body, n);
+             ANALYZE c; SET enable_sort = off; SET client_min_messages = warning",
+        )
+        .unwrap();
+        let q = "SELECT id, bitbm25.score(ctid) FROM c WHERE title ==> 'x1' AND body ==> 'y1' ORDER BY n, 2 DESC, id LIMIT 10";
+        let e = explain(q);
+        assert!(e.contains("Incremental Sort") && e.contains("Custom Scan (bitbm25 multi)") && e.contains("Sort Keys: n"), "{e}");
+        let got = ordered(q);
+        assert!(!got.is_empty());
+        let want = Spi::connect(|c| c.select("SELECT id FROM c WHERE title = 'x1' AND body = 'y1' ORDER BY n, id LIMIT 10", None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect::<Vec<_>>());
+        // one score for every row (each field holds one term), so `2 DESC` orders nothing
+        assert_eq!(got.iter().map(|x| x.0).collect::<Vec<_>>(), want);
+        assert_eq!(got, ordered("SELECT id, bitbm25.score(ctid) FROM c WHERE title ==> 'x1' AND body ==> 'y1' ORDER BY n + 0, 2 DESC, id LIMIT 10"));
+    }
+}
+
+#[cfg(test)]
+mod unit {
+    use crate::scan::multi::bound_of;
+
+    /// The bound is the least f32 at or above the f64 sum of each last score's rounding interval
+    /// top, widened for reassociation.
+    #[test]
+    fn bound_of_cases() {
+        let b = bound_of(&[1.0, 2.0], 2);
+        let x = (f64::from(1.0f32.next_up()) + f64::from(2.0f32.next_up())) * (1.0 + 3.0 * f64::EPSILON);
+        assert!(b >= 3.0 && f64::from(b) >= x && f64::from(b.next_down()) < x, "{b}");
+        assert!(bound_of(&[0.0], 1) > 0.0);
+        assert_eq!(bound_of(&[], 1), 0.0);
+        assert_eq!(bound_of(&[f32::MAX], 1), f32::INFINITY);
     }
 }

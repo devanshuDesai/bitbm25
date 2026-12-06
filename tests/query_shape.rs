@@ -748,3 +748,33 @@ fn pinned_terms_through_tinql() {
     assert_eq!(pinned("\"to be\"^1 or"), set(&["to", "be"]));
     assert_eq!(pinned("AT LEAST 1 OF [a^2 b]"), set(&["a"]));
 }
+
+/// A constant leaf every match holds ranks from the k lowest ids (the uniform-score path) as the
+/// oracle does, its cursor's leaf TRUE; a boosted AND (the flat AND shape, boosts folded into
+/// idf) ranks and counts as the oracle does.
+#[test]
+fn constant_leaf_and_boosted_and_agree() {
+    let s = schema(1, true);
+    let rows = rows_of(&[Some("a b"), Some("a"), None, Some("b a a"), Some("c"), Some("a c b"), Some("b"), Some("a a a b"), Some("c a"), Some("b b a")]);
+    let parts = vec![build_rows(&s, &rows)];
+    for c in [1.0f32, 2.5, 0.0, -1.0] {
+        let p = Pred::Leaf { field: 0, query: t("a"), weight: Weighting::Constant(c) };
+        agree(&parts, &s, &rows, &p);
+        agree_cursor(&parts, &s, &rows, &p);
+        let mut cur = Search::new(parts.clone(), p.clone()).unwrap().cursor();
+        while let Some(h) = cur.next() {
+            assert_eq!(h.unwrap().1, c);
+            assert_eq!(cur.leaves(), &[bitbm25::Truth::True]);
+        }
+    }
+    let boost = |q: Query, w: f32| Query::Boost(Box::new(q), w);
+    for q in [
+        Query::And(vec![boost(t("a"), 2.0), t("b")]),
+        Query::And(vec![boost(boost(t("a"), 2.0), 0.5), boost(t("b"), 3.0), t("a")]),
+        Query::And(vec![boost(Query::Phrase(vec!["a".into(), "b".into()]), 1.5), t("b")]),
+        Query::Or(vec![boost(boost(t("c"), 2.0), 2.0), t("b")]),
+    ] {
+        agree(&parts, &s, &rows, &leaf(q.clone()));
+        agree_cursor(&parts, &s, &rows, &leaf(q));
+    }
+}

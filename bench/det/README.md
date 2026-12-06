@@ -24,6 +24,14 @@ With both fixed, the same group-by's spread fell to about ±0.1%.
   not `/usr/bin/time`: a SIP-protected binary drops `DYLD_*` variables, so the interposer would never
   reach the child.
 - `seed_check.rs`: prints a `HashMap`'s order, to check the interposer works.
+- `detalloc.c`: a dylib that interposes `malloc`, `calloc`, `realloc`, `free`, `posix_memalign`,
+  `aligned_alloc` and `malloc_size` with a size-class allocator (four classes per power of two,
+  LIFO free lists, one mmapped arena; foreign pointers go to the real calls). libmalloc's own
+  instruction count depends on the heap's layout: two builds of the same hot code differed by
+  0.9% on `tin/slop2/top10` (1,200 allocations a query), and `MallocNanoZone=0` moved one
+  binary's ratio to the base by 1.1%. Under `detalloc` those builds agree within 0.15%. Its
+  run-to-run spread is wider (about ±0.4%: the arena's first touches are page faults), so take
+  medians of pairs. Load it after `fixseed`: `DYLD_INSERT_LIBRARIES=fixseed.dylib:detalloc.dylib`.
 - `ab.py`: runs an A/B pair through both.
 
 ## Use

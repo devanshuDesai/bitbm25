@@ -43,7 +43,7 @@ mod tests {
         )
         .unwrap();
         let e = explain("SELECT * FROM d WHERE title ==> 'a' AND body ==> 'b'");
-        assert!(e.contains("Sources: d_t (leaves 0), d_b (leaves 1)"), "{e}");
+        assert!(e.contains("Custom Scan (bitbm25 multi)") && e.contains("Source: d_t (leaves 0)") && e.contains("Source: d_b (leaves 1)"), "{e}");
     }
 
     #[pg_test]
