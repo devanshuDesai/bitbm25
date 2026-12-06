@@ -768,6 +768,9 @@ impl Decimal {
         if a == 0 {
             return Ordering::Equal; // both zero
         }
+        if sa == sb {
+            return a.cmp(&b); // one scale (a numeric(p, s) column's values): the digits' order, no text
+        }
         // magnitudes: the decimal exponent of the leading digit, then the digits with trailing zeros
         // dropped (a prefix sorts first, which is the smaller fraction)
         let mag = |d: i128, scale: i16| {

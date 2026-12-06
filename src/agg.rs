@@ -1722,17 +1722,24 @@ pub(crate) fn heap(v: &Value) -> usize {
 
 /// The output order of groups: key by key, each in Postgres's order with NULLs last; arrays
 /// element by element, then by length (a presentation order: SQL promises none).
+#[inline]
 pub(crate) fn cmp_tuple(a: &[Value], b: &[Value]) -> Ordering {
-    fn one(a: &Value, b: &Value) -> Ordering {
-        match (a, b) {
-            (Value::Null, Value::Null) => Ordering::Equal,
-            (Value::Null, _) => Ordering::Greater,
-            (_, Value::Null) => Ordering::Less,
-            (Value::Multi(x), Value::Multi(y)) => x.iter().zip(y.iter()).map(|(a, b)| one(a, b)).find(|o| o.is_ne()).unwrap_or(x.len().cmp(&y.len())),
-            (x, y) => pg_cmp(x, y).unwrap_or(Ordering::Equal),
-        }
+    if let ([x], [y]) = (a, b) {
+        return cmp_key(x, y); // one key: no tuple walk (a sort of many groups)
     }
-    a.iter().zip(b).map(|(x, y)| one(x, y)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
+    a.iter().zip(b).map(|(x, y)| cmp_key(x, y)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
+}
+
+/// One key's order in `cmp_tuple`.
+#[inline]
+fn cmp_key(a: &Value, b: &Value) -> Ordering {
+    match (a, b) {
+        (Value::Null, Value::Null) => Ordering::Equal,
+        (Value::Null, _) => Ordering::Greater,
+        (_, Value::Null) => Ordering::Less,
+        (Value::Multi(x), Value::Multi(y)) => x.iter().zip(y.iter()).map(|(a, b)| cmp_key(a, b)).find(|o| o.is_ne()).unwrap_or(x.len().cmp(&y.len())),
+        (x, y) => pg_cmp(x, y).unwrap_or(Ordering::Equal),
+    }
 }
 
 /// The numeric scale an aggregate's sums are at: its column's.
@@ -1889,37 +1896,34 @@ impl Groups {
             self.single.get_or_insert_with(|| Entry { id, key: Vec::new(), rows: 0, accs: vec![Acc::default(); n] })
         } else {
             // the key's canonical bytes into a reused buffer (one key: no tuple framing), or as
-            // given; a new group's copied out
-            let (bytes, values): (&[u8], Option<&dyn Fn() -> Vec<Value<'static>>>) = match &key {
+            // given; looked up once, a new group's bytes copied out once
+            let mut scratch = std::mem::take(&mut self.scratch);
+            let bytes: &[u8] = match &key {
                 KeyIn::Values(key) => {
-                    self.scratch.clear();
+                    scratch.clear();
                     match &key[..] {
-                        [one] => canon_into(one, &mut self.scratch),
-                        _ => tuple_into(key, &mut self.scratch),
+                        [one] => canon_into(one, &mut scratch),
+                        _ => tuple_into(key, &mut scratch),
                     }
-                    (&self.scratch, None)
+                    &scratch
                 }
-                KeyIn::Bytes(b, make) => (b, Some(*make)),
+                KeyIn::Bytes(b, _) => b,
             };
-            if !self.map.contains_key(bytes) {
-                let made = match (&key, values) {
-                    (KeyIn::Values(key), _) => (*key).clone(),
-                    (_, Some(make)) => make(),
-                    _ => unreachable!("one of the two"),
-                };
-                // charged before it is kept
-                let need = self.group_bytes + 2 * bytes.len() + made.iter().map(|v| std::mem::size_of::<Value>() + heap(v)).sum::<usize>();
-                let bytes = bytes.to_vec();
-                self.reserve(need)?;
-                self.map.insert(bytes.clone(), Entry { id, key: made, rows: 0, accs: vec![Acc::default(); n] });
-                self.map.get_mut(&bytes[..]).expect("just put")
-            } else {
-                let bytes = match &key {
-                    KeyIn::Values(_) => &self.scratch[..],
-                    KeyIn::Bytes(b, _) => b,
-                };
-                self.map.get_mut(bytes).expect("just found")
-            }
+            let g = match self.map.get_mut(bytes) {
+                Some(g) => g,
+                None => {
+                    let made = match &key {
+                        KeyIn::Values(key) => (*key).clone(),
+                        KeyIn::Bytes(_, make) => make(),
+                    };
+                    // charged before it is kept
+                    let need = self.group_bytes + 2 * bytes.len() + made.iter().map(|v| std::mem::size_of::<Value>() + heap(v)).sum::<usize>();
+                    self.reserve(need)?;
+                    self.map.entry(bytes.to_vec()).or_insert(Entry { id, key: made, rows: 0, accs: vec![Acc::default(); n] })
+                }
+            };
+            self.scratch = scratch;
+            g
         };
         if id < g.id {
             g.id = id;
@@ -1967,11 +1971,12 @@ impl Groups {
 
     /// The output: without a key one group even over no rows; groups sorted by `cmp_tuple`.
     pub(crate) fn finish(mut self, decode: &dyn Fn(u32, u16, u64) -> Value<'static>) -> io::Result<AggOutput> {
-        let aggs = self.aggs.clone();
-        for e in self.single.iter_mut().chain(self.map.values_mut()) {
-            for (a, acc) in aggs.iter().zip(&mut e.accs) {
-                if let Agg::Facet(c) | Agg::CountDistinct(c) = a {
-                    acc.settle(a, *c, decode);
+        if self.aggs.iter().any(|a| matches!(a, Agg::Facet(_) | Agg::CountDistinct(_))) {
+            for e in self.single.iter_mut().chain(self.map.values_mut()) {
+                for (a, acc) in self.aggs.iter().zip(&mut e.accs) {
+                    if let Agg::Facet(c) | Agg::CountDistinct(c) = a {
+                        acc.settle(a, *c, decode);
+                    }
                 }
             }
         }
@@ -1982,15 +1987,20 @@ impl Groups {
         let mut groups: Vec<Entry> = self.map.into_values().collect();
         groups.sort_by(|a, b| cmp_tuple(&a.key, &b.key));
         let (aggs, scales) = (self.aggs, self.scales);
-        let groups = groups
-            .into_iter()
-            .map(|e| Ok(Group { key: e.key, rows: e.rows, states: aggs.iter().zip(e.accs).zip(&scales).map(|((a, acc), &scale)| match acc.is_corrupt(scale) {
+        // each state pushed as it is made (an `AggState` is large: no iterator adapters moving it)
+        let mut out = Vec::with_capacity(groups.len());
+        for e in groups {
+            let mut states = Vec::with_capacity(aggs.len());
+            for ((a, acc), &scale) in aggs.iter().zip(e.accs).zip(&scales) {
                 // a corrupt accumulator is found as the output is built: no pass of its own
-                true => Err(crate::refused(io::ErrorKind::InvalidData, "index-corrupt", "a numeric value doesn't fit its column's scale", None)),
-                false => state(a, acc, scale),
-            }).collect::<io::Result<_>>()? }))
-            .collect::<io::Result<_>>()?;
-        Ok(AggOutput { groups })
+                if acc.is_corrupt(scale) {
+                    return Err(crate::refused(io::ErrorKind::InvalidData, "index-corrupt", "a numeric value doesn't fit its column's scale", None));
+                }
+                states.push(state(a, acc, scale)?);
+            }
+            out.push(Group { key: e.key, rows: e.rows, states });
+        }
+        Ok(AggOutput { groups: out })
     }
 }
 
@@ -2001,21 +2011,25 @@ pub(crate) fn refusal(kind: io::ErrorKind, id: &'static str, msg: String, values
 
 /// An aggregate's state from its accumulator: what the aggregate needs of it.
 pub(crate) fn state(a: &Agg, mut acc: Acc, scale: i16) -> io::Result<AggState> {
-    let ext = acc.ext.take().map(|b| *b).unwrap_or_default();
+    if let Agg::Filtered(inner, _) = a {
+        return state(inner, acc, scale);
+    }
+    // what the aggregates beyond count, sum, min and max kept: none is built for those (an empty
+    // `Ext` seeds four hash tables), per group
+    let kept = acc.ext.take();
+    let ext = move || kept.map(|b| *b).unwrap_or_default();
     Ok(match a {
-        Agg::Filtered(inner, _) => {
-            acc.ext = Some(Box::new(ext));
-            return state(inner, acc, scale);
-        }
-        Agg::Percentile { fractions, cont: false, .. } => AggState { count: acc.count, percentiles: percentiles(ext.vals, fractions, false)?, ..Default::default() },
+        Agg::Filtered(..) => unreachable!("answered above"),
+        Agg::Percentile { fractions, cont: false, .. } => AggState { count: acc.count, percentiles: percentiles(ext().vals, fractions, false)?, ..Default::default() },
         Agg::Percentile { fractions, cont: true, .. } => {
+            let ext = ext();
             if let Some(v) = ext.vals.first() {
                 return Err(to_float(v).expect_err("its cast failed as it was read"));
             }
             AggState { count: acc.count, percentiles: percentiles_cont(ext.floats, fractions)?, ..Default::default() }
         }
         Agg::Collect { order, .. } => {
-            let mut items = ext.items;
+            let mut items = ext().items;
             items.sort_by(|a, b| crate::cmp_tuples(order, &a.0, &b.0));
             if let Agg::Collect { limit: Some(n), .. } = a {
                 items.truncate(*n);
@@ -2030,9 +2044,10 @@ pub(crate) fn state(a: &Agg, mut acc: Acc, scale: i16) -> io::Result<AggState> {
             let sum = if matches!(a, Agg::CountDistinct(_)) { None } else { acc.sum(scale) };
             AggState { count: acc.count, distinct: Some(acc.count), sum, ..Default::default() }
         }
-        Agg::BoolAnd(_) | Agg::BoolOr(_) => AggState { count: acc.count, bools: (acc.count > 0).then_some(ext.bools), ..Default::default() },
+        Agg::BoolAnd(_) | Agg::BoolOr(_) => AggState { count: acc.count, bools: (acc.count > 0).then_some(ext().bools), ..Default::default() },
         Agg::Moments(_) => {
             let (s, fixed_scale) = acc.sum_scale(scale);
+            let ext = ext();
             let square = if scale == RUNNING { ext.run_square.big() } else { ext.square };
             let moments = acc.sum(scale).map(|x| {
                 let sq = BigSum { negative: false, magnitude: square.big_endian(), scale: s.saturating_mul(2), nan: acc.nan, pos_inf: acc.pinf, neg_inf: acc.ninf, fixed_scale };
@@ -2045,7 +2060,7 @@ pub(crate) fn state(a: &Agg, mut acc: Acc, scale: i16) -> io::Result<AggState> {
             AggState { count: acc.count, moments, max_scale_count, ..Default::default() }
         }
         Agg::Facet(_) => {
-            let mut buckets: Vec<(Value<'static>, u64)> = ext.buckets.into_values().map(|(_, v, n)| (v, n)).collect();
+            let mut buckets: Vec<(Value<'static>, u64)> = ext().buckets.into_values().map(|(_, v, n)| (v, n)).collect();
             buckets.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| cmp_tuple(std::slice::from_ref(&x.0), std::slice::from_ref(&y.0))));
             AggState { count: acc.count, buckets, ..Default::default() }
         }

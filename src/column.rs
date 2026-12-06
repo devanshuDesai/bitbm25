@@ -1421,6 +1421,52 @@ impl ColumnData {
         self.coded_value(row)
     }
 
+    /// Block `b` of an encoded scalar column of numeric codes (not a dictionary's): the codes of
+    /// its rows among `want` into `out` (by row in the block), and which of those aren't NULL,
+    /// each read as `code_at` reads it but with the block's header looked up once. None for any
+    /// other column. `code_value` turns a code into the row's value.
+    #[inline]
+    pub(crate) fn block_codes(&self, b: u32, want: u64, out: &mut [u64; 64]) -> Option<u64> {
+        let c = self.code.as_ref().filter(|c| c.scalar_packed)?;
+        let Some(h) = self.head(&c.elems, &self.vals, 0, b as usize).filter(|h| h.width <= 64) else { return Some(0) }; // corrupt: NULL
+        let rows = match c.elems.n.saturating_sub(b as usize * 64) {
+            k if k >= 64 => !0u64,
+            k => (1u64 << k) - 1,
+        };
+        let present = want & rows & !h.nulls;
+        let w = h.width as usize;
+        let mask = if w == 64 { !0 } else { (1u64 << w) - 1 };
+        let ws = self.vals.get(h.at..).unwrap_or(&[]);
+        let word = |i: usize| ws.get(i * 8..i * 8 + 8).map(|x| u64::from_le_bytes(x.try_into().expect("8 bytes")));
+        let (mut ok, mut m) = (present, present);
+        while m != 0 {
+            let r = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let x = if w == 0 {
+                Some(0)
+            } else {
+                let bit = (r - (h.nulls & ((1u64 << r) - 1)).count_ones() as usize) * w;
+                let (i, sh) = (bit >> 6, bit & 63);
+                match (word(i), sh + w > 64) {
+                    (Some(lo), false) => Some(lo >> sh & mask),
+                    (Some(lo), true) => word(i + 1).map(|hi| (lo >> sh | hi << (64 - sh)) & mask),
+                    (None, _) => None,
+                }
+            };
+            match x {
+                Some(x) => out[r] = h.min.wrapping_add(c.elems.gcd.wrapping_mul(x)),
+                None => ok &= !(1u64 << r), // its bytes are cut short: NULL, as `code_at` reads it
+            }
+        }
+        Some(ok)
+    }
+
+    /// The value of code `k` of an encoded scalar column (from `block_codes`).
+    #[inline]
+    pub(crate) fn code_value(&self, k: u64) -> Value<'static> {
+        value_of(&self.spec.kind, k)
+    }
+
     /// `value` of an encoded column: out of line, so the PLAIN path inlines as it did.
     #[inline(never)]
     fn coded_value(&self, row: usize) -> Value<'static> {
@@ -2348,6 +2394,22 @@ mod tests {
             for (r, v) in values.iter().enumerate() {
                 assert_eq!(bytes(&enc.value(r)), bytes(v), "{spec:?} row {r}");
                 assert_eq!(enc.is_null(r), *v == Value::Null);
+            }
+            // a block's codes unpacked at once (an aggregate's reads) read as each row does: every
+            // row, and every third; rows past the column none
+            for b in 0..values.len().div_ceil(64) {
+                for want in [!0u64, 0x9249_2492_4924_9249] {
+                    let mut out = [0u64; 64];
+                    let ok = enc.block_codes(b as u32, want, &mut out);
+                    assert_eq!(ok.is_some(), !spec.multi && (tag == super::FLOAT_PACKED || tag == super::PACKED), "{spec:?}");
+                    let Some(ok) = ok else { continue };
+                    for r in 0..64 {
+                        match values.get(b * 64 + r).filter(|_| want >> r & 1 == 1) {
+                            Some(v) => assert_eq!(bytes(&if ok >> r & 1 == 1 { enc.code_value(out[r]) } else { Value::Null }), bytes(v), "{spec:?} row {}", b * 64 + r),
+                            None => assert_eq!(ok >> r & 1, 0, "{spec:?} block {b} row {r}"),
+                        }
+                    }
+                }
             }
             for b in 0..values.len().div_ceil(64) as u32 {
                 let (x, y) = (enc.summary(b), plain.summary(b));
