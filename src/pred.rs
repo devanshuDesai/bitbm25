@@ -76,6 +76,33 @@ pub enum Filter {
     Prefix { col: u16, prefix: Vec<u8> },
     IsNull(u16),
     RangeOp { col: u16, op: RangeOp, value: Value<'static> },
+    /// `value op ALL(col)` mirrored, so `op` reads element-first: every element `e` has `e op
+    /// value` (TRUE on `'{}'`, even for a NULL `value`).
+    ArrayAll { col: u16, op: CmpOp, value: Value<'static> },
+    /// `col @> c`, `col <@ c`, `col = c` with an array constant `c` (`None`: a NULL constant).
+    /// Postgres's `array_contain_compare` and `array_eq`: a NULL element matches nothing, except
+    /// that `=` holds NULL equal to NULL.
+    ArrayOp { col: u16, op: ArrayOp, values: Option<Vec<Value<'static>>> },
+    /// `lower(col) op value` (`upper(col)` when `upper`): UNKNOWN where the bound is NULL (an
+    /// empty range, an infinite bound).
+    RangeBound { col: u16, upper: bool, op: CmpOp, value: Value<'static> },
+    /// `isempty(col)`, `lower_inf(col)`, `upper_inf(col)`.
+    RangeTest { col: u16, test: RangeTest },
+}
+
+/// The array operators beside `&&` (which is `RangeOp::Overlaps` on an array column).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrayOp {
+    Contains,
+    ContainedBy,
+    Equals,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeTest {
+    IsEmpty,
+    LowerInf,
+    UpperInf,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,12 +115,17 @@ pub enum CmpOp {
     Ge,
 }
 
-/// `&&`, `@>`, `<@`.
+/// `&&`, `@>`, `<@`, `<<`, `>>`, `&<`, `&>`, `-|-`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RangeOp {
     Overlaps,
     Contains,
     ContainedBy,
+    Left,
+    Right,
+    NotRight,
+    NotLeft,
+    Adjacent,
 }
 
 /// One key of a search's order; the id ascending always follows the last.

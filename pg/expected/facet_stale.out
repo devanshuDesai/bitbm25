@@ -1,0 +1,240 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s2_delete_fa s1_count_fa s2_vacuum_fa s3_wake s1_work s1_truth_fa s2_segments
+test_count_passes|test_heap_fetches
+-----------------+-----------------
+                0|                0
+(1 row)
+
+step s2_delete_fa: DELETE FROM fa WHERE id % 4 = 0;
+step s1_count_fa: SELECT cat, count(*) FROM fa WHERE body ==> 'apple' GROUP BY cat ORDER BY cat; <waiting ...>
+step s2_vacuum_fa: VACUUM fa;
+step s3_wake: SELECT injection_points_wakeup('bitbm25-count-before-vm');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s1_count_fa: <... completed>
+cat|count
+---+-----
+c0 |  300
+c1 |  300
+c2 |  300
+c3 |  300
+c4 |  300
+(5 rows)
+
+step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches;
+full_counts|heap_fetches
+-----------+------------
+          1|           0
+(1 row)
+
+step s1_truth_fa: SELECT cat, count(*), count(DISTINCT v), bitbm25.facet(v, 3) FROM (SELECT * FROM fa WHERE body ==> 'apple' OFFSET 0) s GROUP BY cat ORDER BY cat;
+cat|count|count|facet                                                                                                                  
+---+-----+-----+-----------------------------------------------------------------------------------------------------------------------
+c0 |  300|    7|{"null": 0, "other": 171, "buckets": [{"key": "0", "count": 43}, {"key": "1", "count": 43}, {"key": "2", "count": 43}]}
+c1 |  300|    7|{"null": 0, "other": 171, "buckets": [{"key": "0", "count": 43}, {"key": "1", "count": 43}, {"key": "3", "count": 43}]}
+c2 |  300|    7|{"null": 0, "other": 170, "buckets": [{"key": "2", "count": 44}, {"key": "0", "count": 43}, {"key": "1", "count": 43}]}
+c3 |  300|    7|{"null": 0, "other": 170, "buckets": [{"key": "3", "count": 44}, {"key": "2", "count": 43}, {"key": "4", "count": 43}]}
+c4 |  300|    7|{"null": 0, "other": 171, "buckets": [{"key": "0", "count": 43}, {"key": "1", "count": 43}, {"key": "2", "count": 43}]}
+(5 rows)
+
+step s2_segments: SELECT bitbm25.test_segments('fa_idx'::regclass) AS fa_segments, bitbm25.test_excluded('fa_idx'::regclass) AS fa_excluded, bitbm25.test_excluded('fm_idx'::regclass) AS fm_excluded;
+fa_segments|fa_excluded|fm_excluded
+-----------+-----------+-----------
+          1|        500|          0
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: s2_delete_fa s1_distinct_fa s2_vacuum_fa s3_wake s1_work s1_truth_fa
+test_count_passes|test_heap_fetches
+-----------------+-----------------
+                0|                0
+(1 row)
+
+step s2_delete_fa: DELETE FROM fa WHERE id % 4 = 0;
+step s1_distinct_fa: SELECT cat, count(DISTINCT v) FROM fa WHERE body ==> 'apple' GROUP BY cat ORDER BY cat; <waiting ...>
+step s2_vacuum_fa: VACUUM fa;
+step s3_wake: SELECT injection_points_wakeup('bitbm25-count-before-vm');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s1_distinct_fa: <... completed>
+cat|count
+---+-----
+c0 |    7
+c1 |    7
+c2 |    7
+c3 |    7
+c4 |    7
+(5 rows)
+
+step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches;
+full_counts|heap_fetches
+-----------+------------
+          2|           0
+(1 row)
+
+step s1_truth_fa: SELECT cat, count(*), count(DISTINCT v), bitbm25.facet(v, 3) FROM (SELECT * FROM fa WHERE body ==> 'apple' OFFSET 0) s GROUP BY cat ORDER BY cat;
+cat|count|count|facet                                                                                                                  
+---+-----+-----+-----------------------------------------------------------------------------------------------------------------------
+c0 |  300|    7|{"null": 0, "other": 171, "buckets": [{"key": "0", "count": 43}, {"key": "1", "count": 43}, {"key": "2", "count": 43}]}
+c1 |  300|    7|{"null": 0, "other": 171, "buckets": [{"key": "0", "count": 43}, {"key": "1", "count": 43}, {"key": "3", "count": 43}]}
+c2 |  300|    7|{"null": 0, "other": 170, "buckets": [{"key": "2", "count": 44}, {"key": "0", "count": 43}, {"key": "1", "count": 43}]}
+c3 |  300|    7|{"null": 0, "other": 170, "buckets": [{"key": "3", "count": 44}, {"key": "2", "count": 43}, {"key": "4", "count": 43}]}
+c4 |  300|    7|{"null": 0, "other": 171, "buckets": [{"key": "0", "count": 43}, {"key": "1", "count": 43}, {"key": "2", "count": 43}]}
+(5 rows)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: s2_delete_fa s1_facet_fa s2_vacuum_fa s3_wake s1_work s1_truth_facet_fa
+test_count_passes|test_heap_fetches
+-----------------+-----------------
+                0|                0
+(1 row)
+
+step s2_delete_fa: DELETE FROM fa WHERE id % 4 = 0;
+step s1_facet_fa: SELECT bitbm25.facet(cat), bitbm25.facet(v, 3) FROM fa WHERE body ==> 'apple'; <waiting ...>
+step s2_vacuum_fa: VACUUM fa;
+step s3_wake: SELECT injection_points_wakeup('bitbm25-count-before-vm');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s1_facet_fa: <... completed>
+facet                                                                                                                                                                                |facet                                                                                                                     
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------
+{"null": 0, "other": 0, "buckets": [{"key": "c0", "count": 300}, {"key": "c1", "count": 300}, {"key": "c2", "count": 300}, {"key": "c3", "count": 300}, {"key": "c4", "count": 300}]}|{"null": 0, "other": 856, "buckets": [{"key": "2", "count": 215}, {"key": "3", "count": 215}, {"key": "0", "count": 214}]}
+(1 row)
+
+step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches;
+full_counts|heap_fetches
+-----------+------------
+          1|           0
+(1 row)
+
+step s1_truth_facet_fa: SELECT bitbm25.facet(cat), bitbm25.facet(v, 3) FROM (SELECT * FROM fa WHERE body ==> 'apple' OFFSET 0) s;
+facet                                                                                                                                                                                |facet                                                                                                                     
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------
+{"null": 0, "other": 0, "buckets": [{"key": "c0", "count": 300}, {"key": "c1", "count": 300}, {"key": "c2", "count": 300}, {"key": "c3", "count": 300}, {"key": "c4", "count": 300}]}|{"null": 0, "other": 856, "buckets": [{"key": "2", "count": 215}, {"key": "3", "count": 215}, {"key": "0", "count": 214}]}
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: s2_delete_fm s1_all_fm s2_vacuum_fm s3_wake s1_work s1_truth_fm s2_segments
+test_count_passes|test_heap_fetches
+-----------------+-----------------
+                0|                0
+(1 row)
+
+step s2_delete_fm: DELETE FROM fm WHERE id % 4 = 0;
+step s1_all_fm: SELECT cat, count(*), count(DISTINCT v), bitbm25.facet(v, 3) FROM fm WHERE body ==> 'apple' GROUP BY cat ORDER BY cat; <waiting ...>
+step s2_vacuum_fm: VACUUM fm;
+step s3_wake: SELECT injection_points_wakeup('bitbm25-count-before-vm');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s1_all_fm: <... completed>
+cat|count|count|facet                                                                                                                  
+---+-----+-----+-----------------------------------------------------------------------------------------------------------------------
+c0 |  300|    7|{"null": 0, "other": 171, "buckets": [{"key": "0", "count": 43}, {"key": "1", "count": 43}, {"key": "2", "count": 43}]}
+c1 |  300|    7|{"null": 0, "other": 171, "buckets": [{"key": "0", "count": 43}, {"key": "1", "count": 43}, {"key": "3", "count": 43}]}
+c2 |  300|    7|{"null": 0, "other": 170, "buckets": [{"key": "2", "count": 44}, {"key": "0", "count": 43}, {"key": "1", "count": 43}]}
+c3 |  300|    7|{"null": 0, "other": 170, "buckets": [{"key": "3", "count": 44}, {"key": "2", "count": 43}, {"key": "4", "count": 43}]}
+c4 |  300|    7|{"null": 0, "other": 171, "buckets": [{"key": "0", "count": 43}, {"key": "1", "count": 43}, {"key": "2", "count": 43}]}
+(5 rows)
+
+step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches;
+full_counts|heap_fetches
+-----------+------------
+          2|           0
+(1 row)
+
+step s1_truth_fm: SELECT cat, count(*), count(DISTINCT v), bitbm25.facet(v, 3) FROM (SELECT * FROM fm WHERE body ==> 'apple' OFFSET 0) s GROUP BY cat ORDER BY cat;
+cat|count|count|facet                                                                                                                  
+---+-----+-----+-----------------------------------------------------------------------------------------------------------------------
+c0 |  300|    7|{"null": 0, "other": 171, "buckets": [{"key": "0", "count": 43}, {"key": "1", "count": 43}, {"key": "2", "count": 43}]}
+c1 |  300|    7|{"null": 0, "other": 171, "buckets": [{"key": "0", "count": 43}, {"key": "1", "count": 43}, {"key": "3", "count": 43}]}
+c2 |  300|    7|{"null": 0, "other": 170, "buckets": [{"key": "2", "count": 44}, {"key": "0", "count": 43}, {"key": "1", "count": 43}]}
+c3 |  300|    7|{"null": 0, "other": 170, "buckets": [{"key": "3", "count": 44}, {"key": "2", "count": 43}, {"key": "4", "count": 43}]}
+c4 |  300|    7|{"null": 0, "other": 171, "buckets": [{"key": "0", "count": 43}, {"key": "1", "count": 43}, {"key": "2", "count": 43}]}
+(5 rows)
+
+step s2_segments: SELECT bitbm25.test_segments('fa_idx'::regclass) AS fa_segments, bitbm25.test_excluded('fa_idx'::regclass) AS fa_excluded, bitbm25.test_excluded('fm_idx'::regclass) AS fm_excluded;
+fa_segments|fa_excluded|fm_excluded
+-----------+-----------+-----------
+          1|          0|          0
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: s2_delete_fa s1_bucket_fa s2_vacuum_fa s3_wake s1_work s1_truth_bucket_fa
+test_count_passes|test_heap_fetches
+-----------------+-----------------
+                0|                0
+(1 row)
+
+step s2_delete_fa: DELETE FROM fa WHERE id % 4 = 0;
+step s1_bucket_fa: SELECT width_bucket(f, 0, 10, 5), count(*) FROM fa WHERE body ==> 'apple' GROUP BY 1 ORDER BY 1; <waiting ...>
+step s2_vacuum_fa: VACUUM fa;
+step s3_wake: SELECT injection_points_wakeup('bitbm25-count-before-vm');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s1_bucket_fa: <... completed>
+width_bucket|count
+------------+-----
+           1|  300
+           2|  300
+           3|  300
+           4|  300
+           5|  300
+(5 rows)
+
+step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches;
+full_counts|heap_fetches
+-----------+------------
+          2|           0
+(1 row)
+
+step s1_truth_bucket_fa: SELECT width_bucket(f, 0, 10, 5), count(*) FROM (SELECT * FROM fa WHERE body ==> 'apple' OFFSET 0) s GROUP BY 1 ORDER BY 1;
+width_bucket|count
+------------+-----
+           1|  300
+           2|  300
+           3|  300
+           4|  300
+           5|  300
+(5 rows)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+

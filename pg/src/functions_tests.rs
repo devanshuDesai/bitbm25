@@ -764,6 +764,23 @@ mod tests {
         assert_eq!(s["bytes"], serde_json::json!(m.segments.iter().map(|e| e.chain.bytes).sum::<u64>()), "bytes over every segment");
     }
 
+    /// (After Covering: deferred from A12.) jsonb discovery stops at `row::MAX_JSON_PATHS`, so
+    /// index_info's path list never exceeds it; covered numeric and range columns list their kinds.
+    #[pg_test]
+    fn index_info_caps_json_paths_and_lists_kinds() {
+        Spi::run(
+            "CREATE TABLE jp (id int, meta jsonb, price numeric(10,2), span int4range);
+             INSERT INTO jp SELECT g, jsonb_build_object('k' || g, 'v'), g, int4range(g, g + 1) FROM generate_series(1, 1100) g;
+             CREATE INDEX jp_idx ON jp USING bitbm25 (meta, price, span)",
+        )
+        .unwrap();
+        let i = jsonb("SELECT bitbm25.index_info('jp_idx')");
+        assert_eq!(i["json_paths"]["count"], serde_json::json!(crate::row::MAX_JSON_PATHS), "{}", i["json_paths"]["count"]);
+        assert_eq!(i["json_paths"]["first"].as_array().unwrap().len(), crate::row::MAX_JSON_PATHS);
+        let kinds: Vec<String> = i["columns"].as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap().to_string()).collect();
+        assert!(kinds.iter().any(|k| k.starts_with("Numeric")) && kinds.iter().any(|k| k.starts_with("Range")), "{kinds:?}");
+    }
+
     #[pg_test]
     fn verify_regclass() {
         bound_tables();
@@ -829,7 +846,7 @@ mod tests {
         let names: Vec<String> = Spi::connect(|c| c.select("SELECT DISTINCT proname::text FROM pg_proc WHERE pronamespace = 'bitbm25'::regnamespace ORDER BY 1", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
         assert!(names.len() > 20, "{names:?}");
         for n in &names {
-            let is_internal = n.ends_with("_bound") || n == "leaf" || n.starts_with("test_");
+            let is_internal = n.ends_with("_bound") || n == "leaf" || n.starts_with("test_") || internal.contains(&format!("`bitbm25.{n}`"));
             if is_internal {
                 assert!(internal.contains(n.as_str()) || (n.starts_with("test_") && internal.contains("test_*")), "internal.md doesn't name {n}");
                 continue;

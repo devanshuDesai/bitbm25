@@ -78,8 +78,10 @@ pub(crate) struct Descriptor {
     pub(crate) paths: Vec<PathDesc>,
 }
 
-/// 2: the jsonb sub-fields' settings (`json`) replaced `json_analyzer`.
-pub(crate) const VERSION: u32 = 2;
+/// 2: the jsonb sub-fields' settings (`json`) replaced `json_analyzer`. 3: keyword arrays keep
+/// their NULL elements; numrange columns (kind tag 11). 4: a jsonb-only index holds its rows from
+/// before its first path (segments with no field and no column).
+pub(crate) const VERSION: u32 = 4;
 
 // ---- catalog resolution ----
 
@@ -132,11 +134,8 @@ fn column_kind(t: pg_sys::Oid, typmod: i32, column: &str) -> (ColumnKind, bool) 
         DATERANGEOID => Some(ColumnKind::Date),
         TSRANGEOID => Some(ColumnKind::Timestamp),
         TSTZRANGEOID => Some(ColumnKind::TimestampTz),
-        NUMRANGEOID => refuse(
-            "numrange-unsupported",
-            format!("column \"{column}\" is a numrange, which bitbm25 indexes don't cover yet"),
-            format!("Range-of-numeric support arrives with the Covering piece; until then index lower({column}) and upper({column}) as numeric(p,s) expressions."),
-        ),
+        // each bound at its own display scale, up to 38 digits (`row::numeric_any`)
+        NUMRANGEOID => Some(ColumnKind::NumericAny),
         _ => None,
     };
     if let Some(k) = range {
@@ -359,6 +358,7 @@ fn kind_out(w: &mut Out, k: &ColumnKind) {
             w.u8(10);
             kind_out(w, inner)
         }
+        ColumnKind::NumericAny => w.u8(11),
         _ => unreachable!("a kind the descriptor never makes"),
     }
 }
@@ -375,6 +375,7 @@ fn kind_in(r: &mut In) -> ColumnKind {
         8 => ColumnKind::TimestampTz,
         9 => ColumnKind::Keyword,
         10 => ColumnKind::Range(Box::new(kind_in(r))),
+        11 => ColumnKind::NumericAny,
         k => corrupt(format!("unknown column kind {k}")),
     }
 }
@@ -432,11 +433,12 @@ impl Descriptor {
         Descriptor { base, order_field, paths }
     }
 
-    /// Appends the paths not present yet, in the order given.
+    /// Appends the paths not present yet, in the order given, until it holds
+    /// `row::MAX_JSON_PATHS`; the rest are dropped.
     pub(crate) fn with_paths(&self, new: &[PathDesc]) -> Descriptor {
         let mut d = self.clone();
         for p in new {
-            if !d.paths.iter().any(|q| q.column == p.column && q.path == p.path) {
+            if d.paths.len() < crate::row::MAX_JSON_PATHS && !d.paths.iter().any(|q| q.column == p.column && q.path == p.path) {
                 d.paths.push(p.clone());
             }
         }
@@ -513,14 +515,11 @@ impl Descriptor {
         s
     }
 
-    /// A builder for a segment of this descriptor, or None while it has no field and no column
-    /// (a jsonb-only index before any path is discovered: there is nothing to index).
-    pub(crate) fn builder(&self) -> Option<bitbm25::Builder> {
-        if self.field_count() + self.column_count() == 0 {
-            return None;
-        }
+    /// A builder for a segment of this descriptor (a jsonb-only index's before any path is
+    /// discovered has no field and no column: its rows are ids only, NULL on every path found later).
+    pub(crate) fn builder(&self) -> bitbm25::Builder {
         let b = bitbm25::Builder::new(self.build_options()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
-        Some(b.interrupt(crate::diag::engine_interrupt))
+        b.interrupt(crate::diag::engine_interrupt)
     }
 
     /// The options every segment of the index is built with.

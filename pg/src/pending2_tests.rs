@@ -86,9 +86,10 @@ mod tests {
         assert_eq!(rows.len(), 1);
         let r = rel("d_idx");
         let desc = read_descriptor(&r, &read_meta(&r));
-        assert_eq!(desc.paths.len(), 3000);
-        let at = desc.paths.iter().position(|p| p.path == ["k2999"]).unwrap();
-        assert_eq!(rows[0].2.values[desc.path_column(at, &bitbm25::ColumnKind::Int).unwrap() as usize], Value::Int(2999));
+        assert_eq!(desc.paths.len(), crate::row::MAX_JSON_PATHS, "discovery stops at the cap");
+        let at = desc.paths.len() - 1;
+        let k: i64 = desc.paths[at].path[0][1..].parse().unwrap();
+        assert_eq!(rows[0].2.values[desc.path_column(at, &bitbm25::ColumnKind::Int).unwrap() as usize], Value::Int(k));
     }
 
     #[pg_test]

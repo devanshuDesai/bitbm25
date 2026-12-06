@@ -371,4 +371,45 @@ mod tests {
         let ids: Vec<i32> = Spi::connect(|c| c.select("SELECT id FROM k WHERE body ==> 'x' AND cat LIKE 'AB%' COLLATE bench_ci ORDER BY id", None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect());
         assert_eq!(ids, [1, 2]);
     }
+
+    fn ids(sql: &str) -> Vec<i32> {
+        Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect())
+    }
+
+    /// A table read through a view: the pulled-up subquery leaves it at range table index 2, and
+    /// a residual is printed in its own names (found-ext-0b raised "bogus varno: 2" while
+    /// planning `SELECT body FROM dv WHERE id = 1`).
+    #[pg_test]
+    fn residual_through_a_view() {
+        setup();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body); CREATE VIEW dv AS SELECT * FROM t").unwrap();
+        assert_eq!(Spi::get_one::<String>("SELECT body FROM dv WHERE id = 1").unwrap().as_deref(), Some("apple 1"));
+        let p = plan("SELECT id FROM dv WHERE body ==> 'apple' AND id = 1");
+        assert!(p.contains("\"Custom Plan Provider\":\"bitbm25\"") && p.contains("\"Not Pushed Down\":[\"(id = 1) ("), "{p}");
+        assert_eq!(ids("SELECT id FROM dv WHERE body ==> 'apple' AND id = 1"), [1]);
+    }
+
+    /// Another relation in the query: `t` at range table index 2 beside `o` at 1 in a nested loop
+    /// whose join qual stays with the join (the scan's tree is built from `t`'s own restrictions,
+    /// and its paths aren't parameterized), so its residual names only `t`'s columns; and in a
+    /// correlated subquery the outer value is a parameter, printed as one.
+    #[pg_test]
+    fn residual_beside_another_relation() {
+        setup();
+        Spi::run(
+            "CREATE INDEX t_idx ON t USING bitbm25 (body); CREATE TABLE o (x int, y int); INSERT INTO o VALUES (2, 1), (3, 5), (4, 0);
+             SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off",
+        )
+        .unwrap();
+        let join = "SELECT t.id FROM o JOIN t ON t.id = o.x + o.y WHERE t.body ==> 'apple' AND t.id % 2 = 1";
+        let p = plan(join);
+        assert!(p.contains("\"Node Type\":\"Nested Loop\"") && p.contains("\"Custom Plan Provider\":\"bitbm25\""), "{p}");
+        assert!(p.contains("\"Not Pushed Down\":[\"((id % 2) = 1) ("), "{p}");
+        assert!(p.contains("\"Join Filter\":\"((o.x + o.y) = t.id)\""), "the join qual stays with the join: {p}");
+        assert_eq!(ids(join), [3]);
+        let correlated = "SELECT (SELECT count(*) FROM t WHERE t.body ==> 'apple' AND t.id > o.x)::int FROM o ORDER BY o.x";
+        let p = plan(correlated);
+        assert!(p.contains("\"Custom Plan Provider\":\"bitbm25\"") && p.contains("\"Not Pushed Down\":[\"(id > $"), "{p}");
+        assert_eq!(ids(correlated), [8, 7, 6]);
+    }
 }

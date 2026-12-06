@@ -41,7 +41,7 @@ fn pending_segment(rel: &PgRelation, meta: &crate::page::meta::Meta, key: Key) -
         crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
     }
     let desc = crate::descriptor::read_descriptor(rel, meta);
-    let Some(mut b) = desc.builder() else { return None };
+    let mut b = desc.builder();
     PENDING_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     for (id, _, row) in crate::pending::read_pending(rel, p) {
         row.add_to(&mut b, id).unwrap_or_else(raise);
