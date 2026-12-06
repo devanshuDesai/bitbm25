@@ -253,17 +253,22 @@ impl Scores {
                 v.encode(o);
             }
         }
-        o.push(self.max as u8);
-        o.push(self.explain as u8);
-        o.extend_from_slice(&(self.exprs.len() as u16).to_le_bytes());
-        for e in &self.exprs {
-            o.extend_from_slice(&(e.len() as u32).to_le_bytes());
-            o.extend_from_slice(e.as_bytes());
+        // one byte of flags: what most plans have (no option expression, no own k1/b) costs
+        // every plan's decoding nothing more
+        let exprs = !self.exprs.is_empty() || self.base != 0;
+        o.push(self.max as u8 | (self.explain as u8) << 1 | (exprs as u8) << 2 | (self.own.is_some() as u8) << 3);
+        if exprs {
+            o.extend_from_slice(&(self.exprs.len() as u16).to_le_bytes());
+            for e in &self.exprs {
+                o.extend_from_slice(&(e.len() as u32).to_le_bytes());
+                o.extend_from_slice(e.as_bytes());
+            }
+            o.extend_from_slice(&self.base.to_le_bytes());
         }
-        o.extend_from_slice(&self.base.to_le_bytes());
-        let (k1, b) = self.own.unwrap_or((f32::NAN, f32::NAN));
-        o.extend_from_slice(&k1.to_le_bytes());
-        o.extend_from_slice(&b.to_le_bytes());
+        if let Some((k1, b)) = self.own {
+            o.extend_from_slice(&k1.to_le_bytes());
+            o.extend_from_slice(&b.to_le_bytes());
+        }
     }
 
     pub(crate) fn decode<'a>(take: &mut impl FnMut(usize) -> &'a [u8]) -> Scores {
@@ -273,14 +278,18 @@ impl Scores {
         let policies = (0..n).map(|_| Variant::decode(take)).collect();
         let n = u16::from_le_bytes(take(2).try_into().unwrap());
         let variants = (0..n).map(|_| Variant::decode(take)).collect();
-        let max = take(1)[0] != 0;
-        let explain = take(1)[0] != 0;
-        let n = u16::from_le_bytes(take(2).try_into().unwrap());
-        let exprs = (0..n).map(|_| { let len = u32::from_le_bytes(take(4).try_into().unwrap()) as usize; String::from_utf8_lossy(take(len)).into_owned() }).collect();
-        let base = u16::from_le_bytes(take(2).try_into().unwrap());
-        let f = |b: &[u8]| f32::from_le_bytes(b.try_into().unwrap());
-        let own = Some((f(take(4)), f(take(4)))).filter(|o| !(o.0.is_nan() && o.1.is_nan()));
-        Scores { keys, policies, variants, max, explain, exprs, base, own }
+        let flags = take(1)[0];
+        let (mut exprs, mut base, mut own) = (Vec::new(), 0, None);
+        if flags & 4 != 0 {
+            let n = u16::from_le_bytes(take(2).try_into().unwrap());
+            exprs = (0..n).map(|_| { let len = u32::from_le_bytes(take(4).try_into().unwrap()) as usize; String::from_utf8_lossy(take(len)).into_owned() }).collect();
+            base = u16::from_le_bytes(take(2).try_into().unwrap());
+        }
+        if flags & 8 != 0 {
+            let f = |b: &[u8]| f32::from_le_bytes(b.try_into().unwrap());
+            own = Some((f(take(4)), f(take(4))));
+        }
+        Scores { keys, policies, variants, max: flags & 1 != 0, explain: flags & 2 != 0, exprs, base, own }
     }
 
     /// Adds `v` to the variants (once) and returns its index.
