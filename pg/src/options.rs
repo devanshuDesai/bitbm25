@@ -609,7 +609,7 @@ pub(crate) unsafe fn amoptions(reloptions: pg_sys::Datum, validate: bool) -> *mu
             let at = Clause { column: None };
             let string = |off: i32| (off != 0).then(|| unsafe { CStr::from_ptr(raw.cast::<c_char>().add(off as usize)) }.to_str().unwrap_or("\0"));
             // (engine_tuning and position_gaps have defaults, which aren't stored: not counted)
-            let others = [("order_field", string(r.order_field))];
+            let others = [("order_field", string(r.order_field)), ("score_stop_words", string(r.score_stop_words))];
             check_values(&w, &s, &others, 1, &at)?;
             resolve(&Picked::default().over(1, &w), &at)?;
             resolve(&Picked::default().over(1, &w).over(2, &s), &at).map(drop)
