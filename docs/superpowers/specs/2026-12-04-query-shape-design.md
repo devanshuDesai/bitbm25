@@ -153,13 +153,13 @@ Semantics from [lead-book] alternatives.md and Lead's `resolve_threshold`:
   `t/030` line exercises). `AT LEAST 0 OF [..]` matches every row whose field holds at least one
   term: Lead's `evaluate` returns a miss for a document with no tokens before any node runs
   (`eval.rs`), so empty text never matches, as for `*` (QL's `AnyTerm`).
-- `len` counts the items as Lead's parser yields them: an item that analyzes to no token (`,`,
-  `...`, a discarded long token) is match-nothing and **counts** (Lead lowers it to `MatchNone`,
-  then drops it after `min` is set: `lower.rs`, `simplify.rs`'s `normalize_disjunction`,
-  `span_expr.rs`), so `AT LEAST 100% OF [... beer]` needs two and matches nothing; an item emptied
-  by a separator comma is not an item (Lead's parser drops it); an item whose words were all removed
-  by stopwords drops out before counting (QL's rule: as if not written; TIN has no index
-  stopwords, so Lead never sees one).
+- `len` counts the items that analyze to at least one token. An item that analyzes to none drops out
+  before counting, as if not written, whatever the reason: a run of commas, punctuation such as
+  `...`, a discarded long token, or stopwords (QL's rule for every list). So `AT LEAST 100% OF
+  [... beer]` matches `beer` rows, and `[t1 , t2]` means the same in `AT LEAST` as in `ALL OF`.
+  Lead instead counts a no-token item as match-nothing (`MatchNone`: `lower.rs`, `simplify.rs`'s
+  `normalize_disjunction`, `span_expr.rs`); that is a TIN quirk, not followed (amended 2026-12-05,
+  lead decision 2 in the query-shape plan; the docs page states the difference).
 - **Boolean context** lowers to `Query::AtLeast { min: u32, kids: Vec<Query> }` (new variant,
   `#[non_exhaustive]` kept): TRUE where at least `min` kids match. Every positive term of every
   kid scores where present (the foundation's leaf rule; Lead's `collect_score_terms` walks every
@@ -726,10 +726,10 @@ measured and reported (it now plans the beside-it multi-source paths).
   line moves to `same`, plus `t1^2`, `"t1 t2"~2^1.5`, `t1~2^3`, `[t1 t2]^2`, `(t1 NEAR/0 t2)^3`,
   `t1^3 NEAR/5 t2`, `"t1 [t2^2 t3]"`, `wi-fi^2`, `t1^0`, `t1^10000`, `t1^1e3`,
   `AT LEAST 2 OF [t1 t2 t3]`, `AT LEAST 50% OF [t1 t2 t3 t4]`, `AT LEAST 50% OF [t1 t2 t3 t4 t5]`,
-  `AT LEAST 2 OF [t1 t1 t2]`, `AT LEAST 0 OF [t1 t2]` (with an empty-text row), `AT LEAST 100% OF [,
-  t1]` and `AT LEAST 67% OF [, t1 t2]` (no rows: the empty item counts), `AT LEAST 4 OF [t1 t2 t3]`,
+  `AT LEAST 2 OF [t1 t1 t2]`, `AT LEAST 0 OF [t1 t2]` (with an empty-text row), `AT LEAST 4 OF [t1 t2 t3]`,
   `AT LEAST 1 OF ["t1 t2" t3 THEN/0 t4 t5~2]`, `(AT LEAST 2 OF [t1 t2 t3]) NEAR/5 t4`,
-  `t1 AND NOT AT LEAST 2 OF [t2 t3 t4]`; `error` lines `t1^10001`, `t1^1e5`, `t1 ^2`; `superset`
+  `t1 AND NOT AT LEAST 2 OF [t2 t3 t4]`; `differs` lines (a no-token item drops out here, Lead counts it)
+  `AT LEAST 100% OF [, t1]`, `AT LEAST 67% OF [, t1 t2]`, `AT LEAST 100% OF [... t1]`; `error` lines `t1^10001`, `t1^1e5`, `t1 ^2`; `superset`
   lines `t1^-1`, `t1^=2`. A new `pg/t/032_lead_shapes.pl` runs [ps-shapes]'s statements on a Lead
   database and on pg_bitbm25 with the same single-column indexes (and on one multi-field index):
   several `==>` under `AND`/`OR`, `ANY`, the join with a score per side, the `LATERAL` top 3, and
