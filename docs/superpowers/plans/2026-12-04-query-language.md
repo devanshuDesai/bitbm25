@@ -874,7 +874,7 @@ generic HINT stays.
 ### Task 14: the Lead manifest on our side; `t/030` with positions on `docs2`
 
 **Files:**
-- Modify: `pg/src/tinql_tests.rs`, `pg/t/030_lead_compat.pl`
+- Modify: `pg/src/tinql_tests.rs`, `pg/t/030_lead_compat.pl`, `pg/t/lead_queries.txt`
 
 - [ ] **Step 1: Write the test** `lead_manifest_here` (pgrx): four tables as `t/030` builds them
   (default, `tokenizer = 'whitespace'`, `position_gaps = 'preserve'`, `'collapse'`; all
@@ -886,7 +886,10 @@ generic HINT stays.
   `superset`, 3 `refused`, 7 `error` lines are seen.
 - [ ] **Step 2: Run** it — it passes or names the line that doesn't (a failure is a bug in the
   engine or the manifest: fixed at its root, in its own commit).
-- [ ] **Step 3:** `t/030`: `docs2_idx ... WITH (positions = true)` (its pairs now include phrases).
+- [ ] **Step 3:** `t/lead_queries.txt`: the `wi-fi~2` superset line gains `only=docs,docs_pre,docs_col`
+  and a line `same	wi-fi~2	only=docs_ws` is added (ruling 29); the header documents `only=`.
+  `t/030` and `lead_manifest_here` skip a line on tables its `only=` leaves out.
+  `t/030`: `docs2_idx ... WITH (positions = true)` (its pairs now include phrases).
   `perl -c` passes; under `check.sh` the test reports `skipped: set LEAD_PORT to a running Lead
   server to compare with it` (no Lead here).
 - [ ] **Step 4: Commit** `pg: the Lead manifest runs on our side; docs2 has positions`.
