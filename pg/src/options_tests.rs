@@ -469,6 +469,57 @@ mod tests {
         assert_eq!((hits("ac", "title", "datab"), hits("ac", "title", "da")), (1, 2));
     }
 
+    // ---- the analysis features (Task 12.2): each test runs in a build with its feature ----
+
+    /// `f (body text)` with `rows`, indexed with `with`; the field's analyzer text form.
+    #[allow(dead_code)]
+    fn feature_index(rows: &[&str], with: &str) -> String {
+        Spi::run("CREATE TABLE f (body text)").unwrap();
+        for r in rows {
+            Spi::run(&format!("INSERT INTO f VALUES ('{r}')")).unwrap();
+        }
+        Spi::run(&format!("CREATE INDEX f_idx ON f USING bitbm25 (body) WITH ({with})")).unwrap();
+        field_options(&index("f_idx"), 1).analyzer.to_string()
+    }
+
+    #[cfg(feature = "icu")]
+    #[pg_test]
+    fn icu_field() {
+        assert_eq!(feature_index(&["ภาษาไทย, hello!", "other"], "tokenizer = 'icu', accent_folding = 'preserve'"), "icu case=fold accents=preserve maxtoken=256");
+        assert_eq!(hits("f", "body", "ไทย"), 1);
+    }
+
+    #[cfg(feature = "jieba")]
+    #[pg_test]
+    fn jieba_field() {
+        assert_eq!(feature_index(&["南京市长江大桥", "other"], "tokenizer = 'jieba', jieba_search_mode = false"), "jieba search_mode=off case=fold accents=fold maxtoken=256");
+        assert_eq!(hits("f", "body", "长江大桥"), 1);
+    }
+
+    #[cfg(feature = "chinese-convert")]
+    #[pg_test]
+    fn convert_field() {
+        assert_eq!(feature_index(&["漢字", "other"], "tokenizer = 'chinese_compatible', chinese_convert = 't2s'"), "chinese_compatible convert=t2s case=fold accents=fold maxtoken=256");
+        assert_eq!(hits("f", "body", "汉"), 1);
+    }
+
+    #[cfg(feature = "lindera-ja")]
+    #[pg_test]
+    fn lindera_ja_field() {
+        assert_eq!(feature_index(&["東京都に住む", "other"], "tokenizer = 'lindera_ja', accent_folding = 'preserve'"), "lindera_ja case=fold accents=preserve maxtoken=256");
+        assert_eq!(hits("f", "body", "東京"), 1);
+        let rel = index_d("(body bitbm25_text_ops (tokenizer = 'lindera_ja', lindera_nfkc = true, lindera_reading_form = true, lindera_keep_whitespace = true, accent_folding = 'preserve'))");
+        assert_eq!(field(&rel, 1).0, "lindera_ja nfkc=on reading_form=on keep_whitespace=on case=fold accents=preserve maxtoken=256");
+    }
+
+    #[cfg(feature = "lindera-ko")]
+    #[pg_test]
+    fn lindera_ko_field() {
+        assert_eq!(feature_index(&["한국어 형태소 분석기"], "tokenizer = 'lindera_ko'"), "lindera_ko case=fold accents=fold maxtoken=256");
+        let rel = index_d("(body bitbm25_text_ops (tokenizer = 'lindera_ko', lindera_reading_form = true))");
+        assert_eq!(field(&rel, 1).0, "lindera_ko reading_form=on case=fold accents=fold maxtoken=256");
+    }
+
     // ---- without a backend ----
 
     #[cfg(test)]
