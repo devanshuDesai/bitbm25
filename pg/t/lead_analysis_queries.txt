@@ -1,8 +1,9 @@
 # TIN queries run against Lead and pg_bitbm25 under TIN's analysis options (t/031_lead_analysis.pl),
 # one a line, in t/lead_queries.txt's format:
 #   same<TAB>query      both must return the same rows
-#   refused<TAB>query   valid TIN that pg_bitbm25 doesn't support yet (phrases and wildcards
-#                       arrive with the query-language piece): its error must say so
+#   refused<TAB>query   valid TIN that pg_bitbm25 doesn't support yet: refused as
+#                       tinql-unsupported-construct (none today: phrases and wildcards came with
+#                       the query-language piece)
 # The corpus is fixtures/tin-analysis/corpus.txt and oracle::corpus rows (terms t0 to t299); the
 # words pick its graphemes, long words and marks, which the option sets treat differently.
 same	℃
@@ -29,7 +30,7 @@ same	repeated
 same	t1
 same	t1 OR ℃
 same	abcd AND NOT t1
-refused	"℃ celsius"
-refused	"x y"
-refused	ab*
-refused	℃*
+same	"℃ celsius"
+same	"x y"
+same	ab*
+same	℃*

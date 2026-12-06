@@ -20,9 +20,16 @@ pub(crate) fn register_gucs() {
     );
 }
 
+/// The analyzer `field`'s query text is read with: its search analyzer (resolved from the
+/// `search_<option>` settings when the index was built, `options::field_options`), else its
+/// analyzer. TINQL and `bitbm25.expand_synonyms` both read words through it.
+pub(crate) fn search_analyzer(field: &bitbm25::FieldSpec) -> &bitbm25::Analyzer {
+    field.search_analyzer.as_ref().unwrap_or(&field.analyzer)
+}
+
 /// Parses `text` as TINQL for `field` (the engine's spec of it, from the index's descriptor).
 pub(crate) fn parse(field: &bitbm25::FieldSpec, text: &str) -> std::io::Result<bitbm25::Query> {
     let mut o = bitbm25::TinqlOptions::for_field(field);
     o.fuzzy_transpositions = FUZZY_TRANSPOSITION_COST.get() == 1;
-    bitbm25::Query::parse_tin_field(field.search_analyzer.as_ref().unwrap_or(&field.analyzer), field.gaps, text, &o)
+    bitbm25::Query::parse_tin_field(search_analyzer(field), field.gaps, text, &o)
 }

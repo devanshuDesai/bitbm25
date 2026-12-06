@@ -108,8 +108,8 @@ mod tests {
     }
 
     /// Arrays: under `preserve` 100 positions separate elements (the index's placement), under
-    /// `collapse` they follow on. (A regression check: the query side's gaps and positions flag
-    /// can't be told apart until piece 6's analyzers drop or stack tokens.)
+    /// `collapse` they follow on. (A regression check: the query side's gaps show once analysis
+    /// drops tokens, `analysis_options_reach_tinql`.)
     #[pg_test]
     fn preserve_arrays_in_query_and_index() {
         for gaps in ["preserve", "collapse"] {
@@ -122,6 +122,35 @@ mod tests {
             assert_eq!(phrase, if gaps == "preserve" { vec![] } else { vec![1] }, "{gaps}");
             assert_eq!(ids(&format!("SELECT id FROM pa_{gaps} WHERE tags ==> 'w2 NEAR/150 w3'")), [1], "{gaps}");
         }
+    }
+
+    /// The analysis piece's options reach TINQL through the field's resolved analyzers: a word
+    /// removed by stopwords alone drops out, one removed by `min_token_bytes` matches nothing; a
+    /// `search_<option>` changes queries only; in a phrase a dropped word holds its place under
+    /// `preserve` and closes up under `collapse` (the query side placed as the index side).
+    #[pg_test]
+    fn analysis_options_reach_tinql() {
+        let rows = "VALUES (1, 'running a cat'), (2, 'running cat'), (3, 'the dog')";
+        for (t, field, with) in [
+            ("s_pre", "stopwords = 'en', positions = true", "position_gaps = 'preserve'"),
+            ("s_col", "stopwords = 'en', positions = true", "position_gaps = 'collapse'"),
+            ("short", "min_token_bytes = 3", "positions = false"),
+            ("search", "search_stopwords = 'en'", "positions = false"),
+            ("plain", "positions = false", "positions = false"),
+        ] {
+            Spi::run(&format!("CREATE TABLE {t} (id int, body text); INSERT INTO {t} {rows}; CREATE INDEX ON {t} USING bitbm25 (body bitbm25_text_ops ({field})) WITH ({with})")).unwrap();
+        }
+        let q = |t: &str, q: &str| ids(&format!("SELECT id FROM {t} WHERE body ==> {}", pgrx::spi::quote_literal(q)));
+        assert_eq!(q("s_pre", "the cat"), [1, 2]);
+        assert_eq!(q("s_pre", "the"), Vec::<i32>::new());
+        assert_eq!(q("s_pre", "\"running the cat\""), [1]);
+        assert_eq!(q("s_col", "\"running the cat\""), [1, 2]);
+        assert_eq!(q("short", "a cat"), Vec::<i32>::new());
+        assert_eq!(q("short", "a OR cat"), [1, 2]);
+        // the index keeps stopwords, its queries drop them
+        assert_eq!(q("search", "the cat"), [1, 2]);
+        assert_eq!(q("search", "the dog"), [3]);
+        assert_eq!(q("plain", "the cat"), Vec::<i32>::new());
     }
 
     /// Every TINQL error id reaches SQL with its SQLSTATE, its HINT's id, the caret's CONTEXT
@@ -237,19 +266,15 @@ mod tests {
     /// Every line of t/lead_queries.txt on our side (t/030 compares with Lead, which isn't here):
     /// on the four tables t/030 builds, a `same` line answers, a `superset` line answers as its
     /// equivalent does, `refused` lines are tinql-unsupported-construct and `error` lines fail.
-    #[pg_test]
-    fn lead_manifest_here() {
+    /// The Lead tests' corpus as `docs` (the analysis fixtures' lines, then 2,000 oracle::corpus
+    /// rows) and `pg_temp.digest(table, query)`: the rows' count and digest, or the error's
+    /// SQLSTATE and HINT.
+    fn manifest_corpus() {
         let corpus = include_str!("../../fixtures/tin-analysis/corpus.txt");
         let rows: Vec<String> = corpus.lines().enumerate().map(|(i, l)| format!("({}, {})", i + 1, pgrx::spi::quote_literal(l))).collect();
         Spi::run(&format!(
             "CREATE TABLE docs (id int, body text); INSERT INTO docs VALUES {};
              INSERT INTO docs SELECT 1000 + n, t FROM bitbm25.test_corpus(2000, 41, 40) WITH ORDINALITY AS c(t, n);
-             CREATE TABLE docs_ws AS SELECT * FROM docs; CREATE TABLE docs_pre AS SELECT * FROM docs; CREATE TABLE docs_col AS SELECT * FROM docs;
-             CREATE INDEX docs_idx ON docs USING bitbm25 (body) WITH (positions = true);
-             CREATE INDEX docs_ws_idx ON docs_ws USING bitbm25 (body) WITH (tokenizer = 'whitespace', positions = true);
-             CREATE INDEX docs_pre_idx ON docs_pre USING bitbm25 (body) WITH (positions = true, position_gaps = 'preserve');
-             CREATE INDEX docs_col_idx ON docs_col USING bitbm25 (body) WITH (positions = true, position_gaps = 'collapse');
-             SET bitbm25.fuzzy_transposition_cost = 2;
              CREATE FUNCTION pg_temp.digest(t text, q text) RETURNS text LANGUAGE plpgsql AS $f$
              DECLARE r text; s text; m text;
              BEGIN
@@ -262,7 +287,24 @@ mod tests {
             rows.join(", ")
         ))
         .unwrap();
-        let digest = |t: &str, q: &str| Spi::get_one::<String>(&format!("SELECT pg_temp.digest({}, {})", pgrx::spi::quote_literal(t), pgrx::spi::quote_literal(q))).unwrap().unwrap();
+    }
+
+    fn digest(t: &str, q: &str) -> String {
+        Spi::get_one::<String>(&format!("SELECT pg_temp.digest({}, {})", pgrx::spi::quote_literal(t), pgrx::spi::quote_literal(q))).unwrap().unwrap()
+    }
+
+    #[pg_test]
+    fn lead_manifest_here() {
+        manifest_corpus();
+        Spi::run(
+            "CREATE TABLE docs_ws AS SELECT * FROM docs; CREATE TABLE docs_pre AS SELECT * FROM docs; CREATE TABLE docs_col AS SELECT * FROM docs;
+             CREATE INDEX docs_idx ON docs USING bitbm25 (body) WITH (positions = true);
+             CREATE INDEX docs_ws_idx ON docs_ws USING bitbm25 (body) WITH (tokenizer = 'whitespace', positions = true);
+             CREATE INDEX docs_pre_idx ON docs_pre USING bitbm25 (body) WITH (positions = true, position_gaps = 'preserve');
+             CREATE INDEX docs_col_idx ON docs_col USING bitbm25 (body) WITH (positions = true, position_gaps = 'collapse');
+             SET bitbm25.fuzzy_transposition_cost = 2;",
+        )
+        .unwrap();
         let (mut seen, mut matched, mut runs) = (std::collections::BTreeMap::<&str, usize>::new(), 0, 0);
         for line in include_str!("../t/lead_queries.txt").lines().filter(|l| !l.starts_with('#') && !l.is_empty()) {
             let mut f = line.split('\t');
@@ -291,5 +333,42 @@ mod tests {
         }
         assert!(seen["same"] >= 110 && seen["superset"] >= 3 && seen["refused"] >= 3 && seen["error"] >= 7, "{seen:?}");
         assert!(matched > runs / 2, "most same lines match rows: {matched} of {runs} runs");
+    }
+
+    /// Every line of t/lead_analysis_queries.txt on our side (t/031 compares with Lead, which isn't
+    /// here), under t/031's 16 option sets: a `same` line answers, a `refused` one is
+    /// tinql-unsupported-construct.
+    #[pg_test]
+    fn lead_analysis_manifest_here() {
+        manifest_corpus();
+        let mut sets = Vec::new();
+        for long in ["truncate", "discard"] {
+            for graphemes in ["retain", "discard"] {
+                for max in [4, 7] {
+                    for gaps in ["collapse", "preserve"] {
+                        let t = format!("a_{long}_{graphemes}_{max}_{gaps}");
+                        Spi::run(&format!("CREATE TABLE {t} AS SELECT * FROM docs; CREATE INDEX ON {t} USING bitbm25 (body) WITH (long_tokens = '{long}', graphemes = '{graphemes}', max_token_bytes = {max}, position_gaps = '{gaps}', positions = true)")).unwrap();
+                        sets.push(t);
+                    }
+                }
+            }
+        }
+        let (mut runs, mut matched) = (0, 0);
+        for line in include_str!("../t/lead_analysis_queries.txt").lines().filter(|l| !l.starts_with('#') && !l.is_empty()) {
+            let (kind, q) = line.split_once('\t').unwrap();
+            for t in &sets {
+                let got = digest(t, q);
+                match kind {
+                    "same" => {
+                        assert!(!got.starts_with("error"), "{t}: {q}: {got}");
+                        matched += !got.starts_with("0 rows") as usize;
+                        runs += 1;
+                    }
+                    "refused" => assert!(got.ends_with("See bitbm25 error tinql-unsupported-construct."), "{t}: {q}: {got}"),
+                    other => panic!("unknown kind {other}"),
+                }
+            }
+        }
+        assert!(runs >= 300 && matched > 0, "{matched} of {runs} runs match rows");
     }
 }

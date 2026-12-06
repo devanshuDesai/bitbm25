@@ -137,7 +137,7 @@ pub(crate) fn expand(index: Option<PgRelation>, field: Option<&str>, words: Opti
     let max = usize::try_from(max).ok().filter(|&m| m >= 1).unwrap_or_else(|| argument(format!("max_alternatives is {max}; it must be 1 to 4096")).hint("Pass max_alternatives from 1 to 4096.").raise());
     let schema = crate::descriptor::engine_schema_of(&d);
     let spec = &schema.fields[f];
-    let analyzer = spec.search_analyzer.as_ref().unwrap_or(&spec.analyzer);
+    let analyzer = crate::tinql::search_analyzer(spec);
     let rules: Vec<Option<&str>> = rules.as_ref().map(|a| a.iter().collect()).unwrap_or_default();
     let call = format!("bitbm25.expand_synonyms('{}', {}", rel.name(), field.map_or("NULL".to_string(), |n| format!("'{}'", n.replace('\'', "''"))));
     Some(::bitbm25::expand_synonyms(analyzer, spec.positions, words, &rules, mode, max).unwrap_or_else(|e| raise(e, &call)))
@@ -398,16 +398,32 @@ mod tests {
         assert_eq!(props("check_synonym_rule"), "is1", "immutable, parallel safe, strict");
     }
 
-    /// Until piece 1+2's phrases, TINQL refuses the quotes synonym output has (Task 12 ruling
-    /// 12): the call plans as a stable right side, and running it says why. At the merge with
-    /// piece 1+2 this test becomes the row check.
+    /// `==>` over the function's output (Task 12 ruling 12, at the merge with piece 1+2): its
+    /// quoted alternatives are TINQL phrases, so a multi-word one matches where its words stand
+    /// together, in order. On a field without positions one-word alternatives search, and a
+    /// multi-word one is the function's own refusal (`synonym-argument-invalid`), raised from
+    /// the scan's query before TINQL sees it.
     #[pg_test]
-    fn synonyms_search_waits_for_phrases() {
+    fn synonyms_search() {
+        let ids = |sql: &str| -> Vec<i32> {
+            let mut v: Vec<i32> = Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect());
+            v.sort_unstable();
+            v
+        };
+        let rows = "VALUES (1, 'a couch'), (2, 'a sofa'), (3, 'a bed'), (4, 'a settee chair'), (5, 'a chair settee')";
         d("positions = true");
-        Spi::run("INSERT INTO d VALUES (1, 'a couch'), (2, 'a sofa'), (3, 'a bed')").unwrap();
-        let q = "SELECT count(*) FROM d WHERE body ==> bitbm25.expand_synonyms('d_idx', 'body', 'sofa', ARRAY['sofa, couch'])";
-        Spi::run(&format!("EXPLAIN {q}")).unwrap();
-        let f = fields(q);
-        assert_eq!(f[1], r#"phrases ("...") are not supported yet"#, "{f:?}");
+        Spi::run(&format!("INSERT INTO d {rows}")).unwrap();
+        let search = |t: &str, words: &str, rules: &str, more: &str| {
+            ids(&format!("SELECT id FROM {t} WHERE body ==> bitbm25.expand_synonyms('{t}_idx', 'body', '{words}', ARRAY[{rules}]{more})"))
+        };
+        assert_eq!(search("d", "sofa", "'sofa, couch, settee chair'", ""), [1, 2, 4]);
+        assert_eq!(search("d", "couch bed", "'sofa, couch, settee chair'", ", mode => 'any'"), [1, 2, 3, 4]);
+        assert_eq!(search("d", "couch bed", "'sofa, couch, settee chair'", ""), Vec::<i32>::new());
+        Spi::run(&format!("CREATE TABLE n (id int PRIMARY KEY, body text); INSERT INTO n {rows}; CREATE INDEX n_idx ON n USING bitbm25 (body)")).unwrap();
+        assert_eq!(search("n", "sofa", "'sofa, couch'", ""), [1, 2]);
+        let f = fields("SELECT id FROM n WHERE body ==> bitbm25.expand_synonyms('n_idx', 'body', 'sofa', ARRAY['sofa, settee chair'])");
+        assert_eq!(f[0], "22023", "{f:?}");
+        assert_eq!(f[1], r#"the synonym alternative "settee chair" has several words, and the field has no positions to match it as a phrase: index the field with positions"#);
+        assert!(f[3].ends_with("See bitbm25 error synonym-argument-invalid."), "{f:?}");
     }
 }

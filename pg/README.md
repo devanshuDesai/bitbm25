@@ -197,9 +197,6 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
 - `bitbm25.check_synonym_rule(rule text) RETURNS boolean` checks one rule without an index, for a
   rules table: `CREATE TABLE my_synonyms (rule text CHECK (bitbm25.check_synonym_rule(rule)))`
   refuses a bad rule at `INSERT`, saying where it fails.
-- **This round:** the output quotes every alternative, and `==>` refuses quoted phrases until the
-  query-language piece lands, so the function's output is ready but `==>` over it waits for that
-  piece.
 
 ## How it stores and maintains the index
 
