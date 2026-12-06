@@ -305,6 +305,9 @@ mod tests {
     /// `ORDER BY order LIMIT` (both limits) over table `t` through the scan's sort (EXPLAIN's `Sort
     /// Keys: keys`) equals the fenced sort: ids and `col`'s text.
     fn sorted_fenced(t: &str, order: &str, col: &str, keys: &str) {
+        // the shape, not the price: a Sort over the row scan, priced in heap order (ruling 23),
+        // competes with the scan's sort on a small unvacuumed table (as `facets_beside_top_k`)
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
         for limit in [7, 40] {
             let direct = format!("SELECT id, {col}::text AS shown FROM {t} WHERE body ==> 'x' ORDER BY {order} LIMIT {limit}");
             let plan = plan_of(&direct);
@@ -1434,6 +1437,10 @@ mod tests {
     #[pg_test]
     fn window_rescanned_per_outer_row() {
         fill_ag();
+        // the shape, not the price: on this unvacuumed table a Sort over WindowAgg over the row
+        // scan, priced in heap order (ruling 23), competes with the window scan (as
+        // `facets_beside_top_k`)
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
         for sql in [
             "SELECT w, (SELECT count(*) OVER () FROM ag WHERE body ==> w ORDER BY bitbm25.score(ctid) DESC, id LIMIT 1) FROM (VALUES ('a'), ('b'), ('zzz'), ('a')) v(w)",
             "SELECT w, (SELECT (count(*) OVER ())::text || bitbm25.facet(cat, 2) OVER () FROM ag WHERE body ==> w ORDER BY bitbm25.score(ctid) DESC, id LIMIT 1) FROM (VALUES ('a'), ('b'), ('zzz'), ('a')) v(w)",
