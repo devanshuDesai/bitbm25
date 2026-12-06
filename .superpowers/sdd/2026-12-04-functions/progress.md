@@ -209,3 +209,13 @@ Spec's added workloads (bench/functions.py timed; release server 28900 under ben
 pg_search counterparts are defined in bench/functions.py (PG_SEARCH) for the per-wave gate (ParadeDB isn't on the release server). The fn_gate database is left on the release server (drop it when convenient).
 Task A15: complete (judged: all pass)
 Task A16: complete (fresh Opus review; fix pass C1, C2, I1-I4, M4; security fix 3; merge notes; suites green on fc084d6; gate 040987f)
+
+# Part B (branch piece-functions-b from wave3 7df4e28 = W3a: wave2 ed045fb + piece-functions c62a285 + Query shape part 1 56cb611)
+Bench: open-search-bench fnb-bench from wave3-bench 049cda4. B10's gate baseline: W3a 7df4e28. pgrx home pgrx-an (PGPORT 29218/29217), as part A.
+Task B0: interfaces checked against W3a:
+- Query shape: `Query::AtLeast { min, kids }` (query.rs), `Query::pinned_terms(&self) -> HashSet<&str>` (pub), `Query::parse_tin_leaf(..) -> io::Result<(Query, Weighting)>` (pub), `Query::positive_weighted` additive (foundation rev 5); `bitbm25.alias(anyelement, text)`, `bitbm25.match_bound(text, text, oid, int2)` (+ text[] form), `bitbm25.disjunction_max(boolean[], real)` in scan/shape.rs. `tinql::parse(field, text) -> (Query, Weighting)`, `tinql::parse_element`.
+- 0b as Query shape left it: `bind_scores(root, rel) -> Vec<i64>` (plan.rs; called from set_rel_pathlist and join_only_paths), `is_score_of(e, rel)` (also read by agg.rs's collect_order), `Private { index, mode, keys, key_names, k, scores, scan_key, agg_note, tree, sources }` with hand-written `encode`/`decode`, `Inner` (`above`, `last`, `slot`, `evaluate_leaf`, plus `truths`/`engine_idx` per tree leaf), `score_bound`, `score_function()` (mod.rs, `LookupFuncName(bitbm25.score, [tid])`, cached per (am, user)). `plan_custom_path` sets custom_exprs to the tree's exprs.
+- Query shape's plan: multi-index leaves run as one matcher path (`multi_path`, `Private.sources`); part 2 (multi.rs/multi_exec.rs) is in progress on piece-query-shape and merges after this piece.
+- `Search::with_contributions`/`Cursor::contributions` exist (per-leaf contributions, query shape ruling 7).
+- explain_query's `"constant": c` (merger's ruling) fits B7: B7 adds `syntax`, `words`, `terms[].pinned` beside it.
+Task B0: Ruling: `resolve_field` names a `bitbm25.alias(col, 'name')` index column by its alias name (`column_name` reads the index expression), and field lists show it so (DETAIL "body, plain") — the spec's `tokenize(.., field => 'plain')`; synonyms.rs (Analysis's `field_names`) untouched, its names overridden for base fields in `listed` — none.

@@ -984,6 +984,65 @@ mod tests {
     /// The plan at W2 (6dd8b3c): part A edits nothing on this path.
     const PLAIN_PLAN: &str = "Limit\n  Output: id, (bitbm25.score_bound(ctid, <K>))\n  ->  Result\n        Output: id, bitbm25.score_bound(ctid, <K>)\n        ->  Custom Scan (bitbm25) on public.docs\n              Output: id, ctid\n              Index: docs_idx\n              Predicate: Leaf 0\n              Sort Keys: score DESC\n              Limit Hint: 10";
 
+    // ---- Part B, Task B0: part A's cases that need Query shape's surface ----
+
+    #[pg_test]
+    fn highlight_join_query_text() {
+        Spi::run(
+            "CREATE TABLE posts (id int, body text); INSERT INTO posts VALUES (1, 'apple pie and cream'), (2, 'banana bread');
+             CREATE INDEX posts_idx ON posts USING bitbm25 (body);
+             CREATE TABLE writers (id int, topics text); INSERT INTO writers VALUES (1, 'cream OR banana')",
+        )
+        .unwrap();
+        let got: Vec<String> = Spi::connect(|c| c.select("SELECT bitbm25.highlight(p.body) FROM posts p JOIN writers a ON p.body ==> a.topics ORDER BY p.id", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
+        assert_eq!(got, ["apple pie and <b>cream</b>", "<b>banana</b> bread"]);
+    }
+
+    #[pg_test]
+    fn highlight_any_array() {
+        bound_tables();
+        let sql = "SELECT bitbm25.highlight(body) FROM docs WHERE body ==> ANY (ARRAY['apple', 'pie'])";
+        assert_eq!(decision(sql), "apple,pie|docs_idx|1|null");
+        assert_eq!(runs(sql), "<b>apple</b> <b>pie</b>");
+    }
+
+    #[pg_test]
+    fn highlight_alias_field() {
+        Spi::run(
+            "CREATE TABLE al (id int, body text); INSERT INTO al VALUES (1, 'running runs');
+             CREATE INDEX al_idx ON al USING bitbm25 (body bitbm25_text_ops (stemmer = 'en'), (bitbm25.alias(body, 'plain')))",
+        )
+        .unwrap();
+        assert_eq!(runs("SELECT bitbm25.highlight(body) FROM al WHERE body ==> 'running'"), "<b>running</b> <b>runs</b>");
+        assert_eq!(runs("SELECT bitbm25.highlight(bitbm25.alias(body, 'plain')) FROM al WHERE bitbm25.alias(body, 'plain') ==> 'running'"), "<b>running</b> runs");
+        assert_eq!(tokens("SELECT * FROM bitbm25.tokenize('running', 'al_idx', field => 'plain')"), [t("running", 0, 0, 7)]);
+        assert_eq!(tokens("SELECT * FROM bitbm25.tokenize('running', 'al_idx', field => 'body')"), [t("run", 0, 0, 7)]);
+        let f = fields("SELECT * FROM bitbm25.tokenize('running', 'al_idx')");
+        assert_eq!(id_of(&f), "field-ambiguous", "{f:?}");
+        assert!(f[2].contains("body, plain"), "the alias is listed by its name: {f:?}");
+    }
+
+    #[pg_test]
+    fn highlight_constant_score_text() {
+        bound_tables();
+        assert_eq!(runs("SELECT bitbm25.highlight(body) FROM docs WHERE body ==> '(apple pie)^=1'"), "<b>apple</b> <b>pie</b>");
+    }
+
+    #[pg_test]
+    fn highlight_at_least() {
+        Spi::run("CREATE TABLE atl (id int, body text); INSERT INTO atl VALUES (1, 'a b'), (2, 'a x'); CREATE INDEX atl_idx ON atl USING bitbm25 (body)").unwrap();
+        let got: Vec<String> = Spi::connect(|c| c.select("SELECT bitbm25.highlight(body) FROM atl WHERE body ==> 'AT LEAST 2 OF [a, b, c]'", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
+        assert_eq!(got, ["<b>a</b> <b>b</b>"]);
+    }
+
+    #[pg_test]
+    fn explain_query_at_least() {
+        bound_tables();
+        let e = jsonb("SELECT bitbm25.explain_query('docs_idx', 'AT LEAST 2 OF [apple, pie, tart]', 'body')");
+        assert_eq!(e["tree"]["kind"], "at_least", "{e}");
+        assert_eq!(e["tree"]["kids"].as_array().map(Vec::len), Some(3), "{e}");
+    }
+
     /// Plans `sql` (its `$n` typed by `types`, type names) in an internal subtransaction and
     /// returns the highlight binding decisions planning recorded, and the error if one stopped it
     /// (ruling R29).

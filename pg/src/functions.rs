@@ -64,11 +64,39 @@ pub(crate) struct BoundField {
     pub(crate) spec: bitbm25::FieldSpec,
 }
 
-/// Index column `c`'s name (1-based; an expression column's is `expr`, as Postgres names it).
+/// Index column `c`'s name (1-based): a `bitbm25.alias(col, 'name')` column's is its name (Query
+/// shape's alias), another expression column's `expr`, as Postgres names it.
 fn column_name(index: &PgRelation, c: i16) -> String {
+    if let Some(name) = alias_name(index, c) {
+        return name;
+    }
     // SAFETY: an open index's tuple descriptor.
     let att = unsafe { pgrx::PgTupleDesc::from_pg_unchecked((*index.as_ptr()).rd_att) };
     att.get(c as usize - 1).map_or_else(String::new, |a| a.name().to_string())
+}
+
+/// The name of index column `c` when it is `bitbm25.alias(col, 'name')`.
+fn alias_name(index: &PgRelation, c: i16) -> Option<String> {
+    // SAFETY: an open index's pg_index row and its expressions (a copy), read only.
+    unsafe {
+        let ix = (*index.as_ptr()).rd_index;
+        let keys = std::slice::from_raw_parts((*ix).indkey.values.as_ptr(), (*ix).indnatts as usize);
+        if keys.get(c as usize - 1) != Some(&0) {
+            return None;
+        }
+        let k = keys[..c as usize - 1].iter().filter(|&&a| a == 0).count();
+        let e = *nodes(pg_sys::RelationGetIndexExpressions(index.as_ptr())).get(k)?;
+        if tag(e) != T::T_FuncExpr {
+            return None;
+        }
+        let f = e.cast::<pg_sys::FuncExpr>();
+        let name = pg_sys::get_func_name((*f).funcid);
+        let ns = pg_sys::get_namespace_name(pg_sys::get_func_namespace((*f).funcid));
+        if name.is_null() || ns.is_null() || std::ffi::CStr::from_ptr(name) != c"alias" || std::ffi::CStr::from_ptr(ns) != c"bitbm25" {
+            return None;
+        }
+        const_text(*nodes((*f).args).get(1)?)
+    }
 }
 
 fn heap_of(index: &PgRelation) -> pg_sys::Oid {
@@ -160,7 +188,14 @@ fn paths_hidden(index: &PgRelation, d: &crate::descriptor::Descriptor) -> Hidden
 /// `meta #>> '{k}'`); with its paths hidden, each jsonb column is one entry saying why.
 fn listed(index: &PgRelation, d: &crate::descriptor::Descriptor, hidden: Hidden) -> Vec<String> {
     let why = match hidden {
-        Hidden::No => return crate::synonyms::field_names(index, d),
+        Hidden::No => {
+            // Analysis's names, an alias column named by its alias
+            let mut names = crate::synonyms::field_names(index, d);
+            for (n, f) in names.iter_mut().zip(&d.base.fields) {
+                *n = column_name(index, f.column);
+            }
+            return names;
+        }
         Hidden::RowSecurity => "hidden: row-level security",
         Hidden::Privilege => "hidden: needs SELECT on the column",
     };
