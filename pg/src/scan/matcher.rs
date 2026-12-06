@@ -205,6 +205,9 @@ pub(crate) unsafe fn probe_rows(heap: pg_sys::Relation, estate: *mut pg_sys::ESt
         let info = pg_sys::BuildIndexInfo(src.index);
         let types = crate::row::key_types(&pgrx::PgRelation::from_pg(src.index));
         let econtext = if (*estate).es_per_tuple_exprcontext.is_null() { pg_sys::MakePerTupleExprContext(estate) } else { (*estate).es_per_tuple_exprcontext };
+        // a partial index's predicate: rows outside it are skipped before their index values are
+        // computed (the matcher's rule: a build never computes them, and they may raise)
+        let predicate = if (*info).ii_Predicate.is_null() { std::ptr::null_mut() } else { pg_sys::ExecPrepareQual((*info).ii_Predicate, estate) };
         let snapshot = (*estate).es_snapshot;
         let mut b = src.desc.builder();
         let (mut values, mut isnull) = ([pg_sys::Datum::from(0); pg_sys::INDEX_MAX_KEYS as usize], [false; pg_sys::INDEX_MAX_KEYS as usize]);
@@ -218,6 +221,15 @@ pub(crate) unsafe fn probe_rows(heap: pg_sys::Relation, estate: *mut pg_sys::ESt
                 continue;
             }
             (*econtext).ecxt_scantuple = slot;
+            if !predicate.is_null() {
+                let old = pg_sys::MemoryContextSwitchTo((*econtext).ecxt_per_tuple_memory);
+                let (d, null) = crate::scan::exec::eval(predicate, econtext);
+                pg_sys::MemoryContextSwitchTo(old);
+                pg_sys::MemoryContextReset((*econtext).ecxt_per_tuple_memory);
+                if null || d.value() == 0 {
+                    continue;
+                }
+            }
             pg_sys::FormIndexDatum(info, slot, estate, values.as_mut_ptr(), isnull.as_mut_ptr());
             let row = crate::row::OwnedRow::from_datums(&src.desc, values.as_ptr(), isnull.as_ptr(), &types);
             pg_sys::MemoryContextReset((*econtext).ecxt_per_tuple_memory);

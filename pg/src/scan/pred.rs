@@ -175,8 +175,9 @@ pub(crate) struct Built {
     pub(crate) exprs: Vec<*mut pg_sys::Node>,
     /// Each leaf's `==>` expression, for the qual rewrite (`equal()` matching).
     pub(crate) leaf_exprs: Vec<*mut pg_sys::Node>,
-    /// Each residual's clause (by `Residual.clause`), for bitmap sources (planning only).
-    pub(crate) residual_nodes: Vec<*mut pg_sys::Node>,
+    /// Each residual's clause (by `Residual.clause`) and its restriction's security level, for
+    /// bitmap sources (planning only).
+    pub(crate) residual_nodes: Vec<(*mut pg_sys::Node, u32)>,
 }
 
 /// The context of a build.
@@ -191,6 +192,8 @@ struct Ctx<'a> {
     out: Built,
     /// dis-max tie-breaker rewrites around the walk now (each copies its subtree)
     tie_depth: u32,
+    /// The security level of the restriction walked now.
+    level: u32,
 }
 
 /// A covered column an expression is: its engine column, its kind (an array's element kind; a
@@ -357,7 +360,7 @@ impl<'a> Ctx<'a> {
         // SAFETY: deparsing a planner expression for display.
         let text = unsafe { deparse(self.root, self.rel, n) };
         self.out.tree.residuals.push(text);
-        self.out.residual_nodes.push(n);
+        self.out.residual_nodes.push((n, self.level));
         PlanPred::Residual { clause: n16(self.out.tree.residuals.len() - 1, "restrictions"), rule }
     }
 
@@ -1316,7 +1319,7 @@ pub(crate) unsafe fn leaf_matches(index: *mut pg_sys::IndexOptInfo, left: *mut p
 /// scan's keys and arguments (plan revision A2, B7).
 pub(crate) unsafe fn covered_column(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, n: *mut pg_sys::Node) -> Result<Col, Rule> {
     let out = Built { tree: Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }, exprs: Vec::new(), leaf_exprs: Vec::new(), residual_nodes: Vec::new() };
-    let cx = Ctx { root, rel, index, desc, others: &[], ops: MatchOps([pg_sys::InvalidOid; 2]), out, tie_depth: 0 };
+    let cx = Ctx { root, rel, index, desc, others: &[], ops: MatchOps([pg_sys::InvalidOid; 2]), out, tie_depth: 0, level: 0 };
     // SAFETY: the planner's structures and an expression of `rel`.
     unsafe { cx.covered(n) }
 }
@@ -1332,13 +1335,14 @@ pub(crate) unsafe fn build(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Rel
 /// `build` over a cover of indexes (leaves on several indexes, Tasks 16-17): each `==>` is a leaf
 /// of the first of `index`, `others` that holds its column.
 pub(crate) unsafe fn build_cover(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, others: &[(*mut pg_sys::IndexOptInfo, &Descriptor)], ops: MatchOps, extra: &[*mut pg_sys::RestrictInfo]) -> Built {
-    let mut cx = Ctx { root, rel, index, desc, others, ops, tie_depth: 0, out: Built { tree: Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }, exprs: Vec::new(), leaf_exprs: Vec::new(), residual_nodes: Vec::new() } };
+    let mut cx = Ctx { root, rel, index, desc, others, ops, tie_depth: 0, level: 0, out: Built { tree: Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }, exprs: Vec::new(), leaf_exprs: Vec::new(), residual_nodes: Vec::new() } };
     // SAFETY: the planner's restrictions for this relation.
     unsafe {
         let security = (*root).qual_security_level;
         let mut top = Vec::new();
         for r in PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo).iter_ptr() {
             let clause = (*r).clause.cast::<pg_sys::Node>();
+            cx.level = (*r).security_level;
             if security > 0 && (*r).security_level < security {
                 cx.register_nested_leaves(clause);
                 top.push(cx.residual(clause, Rule::SecurityQual));
@@ -1351,6 +1355,7 @@ pub(crate) unsafe fn build_cover(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sy
             top.push(p);
         }
         for &r in extra {
+            cx.level = (*r).security_level;
             top.push(cx.walk((*r).clause.cast()));
         }
         cx.out.tree.pred = PlanPred::And(top);
@@ -1368,7 +1373,7 @@ pub(crate) unsafe fn build_cover(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sy
 pub(crate) unsafe fn build_filter(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, ops: MatchOps, clause: *mut pg_sys::Node, tree: &mut Tree, exprs: &mut Vec<*mut pg_sys::Node>) -> Result<PlanPred, Rule> {
     let empty = Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() };
     let out = Built { tree: std::mem::replace(tree, empty), exprs: std::mem::take(exprs), leaf_exprs: Vec::new(), residual_nodes: Vec::new() };
-    let mut cx = Ctx { root, rel, index, desc, others: &[], ops, out, tie_depth: 0 };
+    let mut cx = Ctx { root, rel, index, desc, others: &[], ops, out, tie_depth: 0, level: 0 };
     // SAFETY: a planner expression of `rel`.
     let p = unsafe { cx.walk(clause) };
     (*tree, *exprs) = (cx.out.tree, cx.out.exprs);

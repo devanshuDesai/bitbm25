@@ -622,14 +622,15 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
                 // (a plan's sources number at most 256: past that a residual stays a filter)
                 let found = if sources.len() < 256 {
                     let node = match group.as_slice() {
-                        [c] => built.residual_nodes[*c as usize],
+                        [c] => built.residual_nodes[*c as usize].0,
                         _ => {
                             let mut l = PgList::<pg_sys::Node>::new();
-                            group.iter().for_each(|&c| l.push(built.residual_nodes[c as usize]));
+                            group.iter().for_each(|&c| l.push(built.residual_nodes[c as usize].0));
                             pg_sys::make_orclause(l.into_pg()).cast()
                         }
                     };
-                    multi::bitmap_source(root, rel, node)
+                    let level = group.iter().map(|&c| built.residual_nodes[c as usize].1).max().unwrap_or(0);
+                    multi::bitmap_source(root, rel, node, level)
                 } else {
                     None
                 };
@@ -671,12 +672,8 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             MultiForm::Matcher => (false, false),
             MultiForm::Auto => (!drivers.is_empty(), union),
         };
-        // a forced form is the plan: 0b's paths beside it go
-        if single && forced != MultiForm::Auto {
-            if forced == MultiForm::Matcher {
-                return false;
-            }
-            (*rel).pathlist = std::ptr::null_mut();
+        if single && forced == MultiForm::Matcher {
+            return false;
         }
         // (0b's paths warned already beside one index)
         if !single {
@@ -722,7 +719,17 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         if union {
             plans.push(MultiPlan { sources: sources.clone(), form: Form::Union, nra: false, key_source: None });
         }
+        // review (RLS 1): a probe computes its source's index values from the candidate's heap
+        // row before any qual runs, the security quals too: under a policy, no plan probes an
+        // expression or partial index (the matcher's rule; scores are what probe)
+        if !(*rte).securityQuals.is_null() && base.score_used() {
+            plans.retain(|m| m.probed(tree).iter().all(|&k| (*indexes[k as usize]).indexprs.is_null() && (*indexes[k as usize]).indpred.is_null()));
+        }
         let added = !plans.is_empty();
+        // a forced form is the plan: 0b's paths beside it go
+        if added && single && forced != MultiForm::Auto {
+            (*rel).pathlist = std::ptr::null_mut();
+        }
         for mut m in plans {
             // the bitmaps this plan reads are its custom_paths, in source order
             let mut children = Vec::new();
@@ -741,7 +748,7 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             }));
             add_path_with(rel, Private { tree, multi: Some(m), ..base.clone() }, &built, std::ptr::null_mut(), rows, (startup, total), lateral, &children);
         }
-        if intersect || union || single {
+        if added || single {
             return added;
         }
         // neither form: the matcher with one batch search per source (the exact form for every tree)

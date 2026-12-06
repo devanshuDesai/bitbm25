@@ -1279,6 +1279,69 @@ mod tests {
         assert!(last_paths().iter().all(|p| p.starts_with("bitbm25 ") && !p.starts_with("bitbm25 multi")), "{:?}", last_paths());
     }
 
+    /// Review (RLS 1): a probed source's index values are computed from the candidate's heap row
+    /// before any qual runs. Rows outside a partial index's predicate are skipped (else a
+    /// spurious error: here a division by zero on n = 0); under a row-level security policy no
+    /// plan probes an expression or partial index (its expressions would run on rows the policy
+    /// hides): another plan answers, or the refusal is loud.
+    #[pg_test]
+    fn probe_never_computes_index_values_it_must_not() {
+        Spi::run(
+            "CREATE TABLE rq (id int, n int, body text); INSERT INTO rq SELECT i, i % 5, 'w' FROM generate_series(1, 50) i;
+             CREATE INDEX rq_b ON rq USING bitbm25 (body); CREATE INDEX rq_x ON rq USING bitbm25 (((100 / n)::text)) WHERE n <> 0;
+             ALTER TABLE rq ENABLE ROW LEVEL SECURITY; CREATE POLICY nz ON rq USING (n <> 0);
+             CREATE ROLE bitbm25_rq; GRANT SELECT ON rq TO bitbm25_rq; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_rq; ANALYZE rq;
+             SET bitbm25.debug_multi_index = 'intersect'",
+        )
+        .unwrap();
+        let q = "SELECT id, bitbm25.score(ctid) FROM rq WHERE body ==> 'w' AND (100 / n)::text ==> '25' AND n <> 0";
+        let want: Vec<i32> = (1..=50).filter(|i| i % 5 == 4).collect();
+        // the owner (no policy): rq_x probed for rq_b's candidates, the n = 0 rows skipped
+        crate::scan::multi::FORCE_DRIVING.with(|f| *f.borrow_mut() = Some(vec!["rq_b".into()]));
+        let e = explain(q);
+        assert!(e.contains("Probed: rq_x"), "{e}");
+        assert_eq!(id_scores(q).iter().map(|x| x.0).collect::<Vec<_>>(), want);
+        // under the policy: never probed; forced to probe it, the scan is refused instead
+        Spi::run("SET ROLE bitbm25_rq").unwrap();
+        let f = fields(q);
+        assert!(!f[1].contains("division by zero") && f[1].contains("row-level security"), "{f:?}");
+        crate::scan::multi::FORCE_DRIVING.with(|f| *f.borrow_mut() = None);
+        let e = explain(q);
+        assert!(!e.contains("Probed: rq_x"), "{e}");
+        assert_eq!(id_scores(q).iter().map(|x| x.0).collect::<Vec<_>>(), want);
+    }
+
+    /// Review (RLS 2): a bitmap source's index qual runs on index entries of every row, before the
+    /// policy: a clause above the policy's security level becomes one only when it is leakproof
+    /// (Postgres's `restriction_is_securely_promotable`). Here `===` is not (it raises on a hidden
+    /// row's value): it stays a qual, run after the policy, and the rows are exact.
+    #[pg_test]
+    fn bitmap_source_never_promotes_a_leaky_qual() {
+        Spi::run(
+            "CREATE FUNCTION pg_temp.leaky_eq(int, int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS
+               $f$ BEGIN IF $1 % 2 = 1 THEN RAISE EXCEPTION 'saw hidden %', $1; END IF; RETURN $1 = $2; END $f$;
+             CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, FUNCTION = pg_temp.leaky_eq);
+             CREATE OPERATOR CLASS leaky_ops FOR TYPE int USING btree AS OPERATOR 3 ===, FUNCTION 1 btint4cmp(int, int);
+             CREATE TABLE rl (id int, k int, body text); INSERT INTO rl SELECT i, i, 'w' FROM generate_series(1, 40) i;
+             CREATE INDEX rl_k ON rl (k leaky_ops); CREATE INDEX rl_k2 ON rl (k); CREATE INDEX rl_b ON rl USING bitbm25 (body);
+             ALTER TABLE rl ENABLE ROW LEVEL SECURITY; CREATE POLICY even ON rl USING (k % 2 = 0);
+             CREATE ROLE bitbm25_rl; GRANT SELECT ON rl TO bitbm25_rl; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_rl; ANALYZE rl;
+             SET bitbm25.debug_multi_index = 'intersect'",
+        )
+        .unwrap();
+        let q = "SELECT id FROM rl WHERE body ==> 'w' AND k === 4";
+        // the owner (no policy): the operator is a bitmap source
+        assert!(explain(q).contains("(bitmap: k === 4)"), "{}", explain(q));
+        Spi::run("SET ROLE bitbm25_rl").unwrap();
+        let e = explain(q);
+        assert!(!e.contains("(bitmap:"), "{e}");
+        assert_eq!(ids(q), [4]);
+        // a leakproof operator above the policy is still promoted
+        let e = explain("SELECT id FROM rl WHERE body ==> 'w' AND k = 4");
+        assert!(e.contains("(bitmap: k = 4)"), "{e}");
+        assert_eq!(ids("SELECT id FROM rl WHERE body ==> 'w' AND k = 4"), [4]);
+    }
+
     /// A cover past 256 indexes is refused (54000), never wrapped onto source 0 (`source` is a u8):
     /// 256 indexes plan and answer; the 257th raises.
     #[pg_test]

@@ -307,10 +307,10 @@ pub(crate) fn bitmap_groups(p: &PlanPred) -> Vec<Vec<u16>> {
 /// other Postgres indexes of `rel` with `amgetbitmap` (spec "Bitmap sources"), and the indexes it
 /// reads; None when none answers it. The relation's `IndexOptInfo` and restriction lists are never
 /// edited.
-pub(crate) unsafe fn bitmap_source(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, clause: *mut pg_sys::Node) -> Option<(*mut pg_sys::Path, Vec<pg_sys::Oid>)> {
+pub(crate) unsafe fn bitmap_source(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, clause: *mut pg_sys::Node, level: u32) -> Option<(*mut pg_sys::Path, Vec<pg_sys::Oid>)> {
     // SAFETY: the planner's structures for this relation.
     unsafe {
-        let qual = bitmap_qual(root, rel, clause)?;
+        let qual = bitmap_qual(root, rel, clause, level)?;
         let mut indexes = Vec::new();
         path_indexes(qual, &mut indexes);
         Some((pg_sys::create_bitmap_heap_path(root, rel, qual, std::ptr::null_mut(), 1.0, 0).cast(), indexes))
@@ -346,17 +346,24 @@ pub(crate) unsafe fn probe_indexes(rel: *mut pg_sys::RelOptInfo) -> bool {
 }
 
 /// The cheapest bitmap qual for `clause`: an index path over one atom, or a BitmapOr of each arm's.
-unsafe fn bitmap_qual(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, clause: *mut pg_sys::Node) -> Option<*mut pg_sys::Path> {
+/// `level`: the security level of the restriction it comes from. An index qual runs on every
+/// row's index entry, before any security qual: an atom above the relation's lowest level must
+/// be leakproof (Postgres's `restriction_is_securely_promotable`), else it stays a filter.
+unsafe fn bitmap_qual(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, clause: *mut pg_sys::Node, level: u32) -> Option<*mut pg_sys::Path> {
     // SAFETY: the planner's structures for this relation.
     unsafe {
         if (*clause).type_ == pg_sys::NodeTag::T_BoolExpr && (*clause.cast::<pg_sys::BoolExpr>()).boolop == pg_sys::BoolExprType::OR_EXPR {
             let mut arms = pgrx::PgList::<pg_sys::Path>::new();
             for a in pgrx::PgList::<pg_sys::Node>::from_pg((*clause.cast::<pg_sys::BoolExpr>()).args).iter_ptr() {
-                arms.push(bitmap_qual(root, rel, a)?);
+                arms.push(bitmap_qual(root, rel, a, level)?);
             }
             return Some(pg_sys::create_bitmap_or_path(root, rel, arms.into_pg()).cast());
         }
-        let rinfo = pg_sys::make_restrictinfo(root, clause.cast(), true, false, false, false, 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        // (make_restrictinfo decides `leakproof` for a level above 0)
+        let rinfo = pg_sys::make_restrictinfo(root, clause.cast(), true, false, false, false, level, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        if !pg_sys::restriction_is_securely_promotable(rinfo, rel) {
+            return None;
+        }
         let am = crate::am::bitbm25_am();
         let mut best: Option<(*mut pg_sys::Path, f64)> = None;
         for index in pgrx::PgList::<pg_sys::IndexOptInfo>::from_pg((*rel).indexlist).iter_ptr() {
