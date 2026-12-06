@@ -977,4 +977,217 @@ mod tests {
             assert_eq!(!at.is_empty(), q.matches(&terms), "{q:?} on {terms:?}");
         }
     }
+
+    // ---- Task A3: the brute reference and the property test ----
+
+    /// The marks `highlights` should give, by enumeration: every token a term or pattern node
+    /// matches (its own loop over the placed tokens), and for spans the witness intervals of
+    /// QL's `span::brute` (never `Prog::intervals`) over the same participating and witness
+    /// spans, turned into bytes by its own loop (R28). Whether the row matches is the
+    /// `Matcher`'s (`Query::matches` ignores `Preserve` gaps).
+    pub(crate) fn brute_marks(analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, q: &Query) -> Vec<(u32, Range<usize>)> {
+        let read = place(analyzer, gaps, value);
+        let toks = &read.toks;
+        if !q.matcher().unwrap().matches_value(analyzer, gaps, TextValue::Many(&read.elements)) {
+            return Vec::new();
+        }
+        let mut out = std::collections::BTreeSet::new();
+        // tokens a slot or leaf query matches, by a loop over every token
+        fn hits(q: &Query, toks: &[Placed]) -> Vec<usize> {
+            let one = |q: &Query, t: &Placed| match q {
+                Query::Term(w) => *w == t.term,
+                p => p.pattern().unwrap().is_some_and(|mut m| m.matches(t.term.as_bytes())),
+            };
+            fn leaves<'q>(q: &'q Query, out: &mut Vec<&'q Query>) {
+                match q {
+                    Query::Or(qs) => qs.iter().for_each(|q| leaves(q, out)),
+                    Query::Unscored { inner, .. } | Query::Boost(inner, _) => leaves(inner, out),
+                    q => out.push(q),
+                }
+            }
+            let mut ls = Vec::new();
+            leaves(q, &mut ls);
+            (0..toks.len()).filter(|&i| ls.iter().any(|l| one(l, &toks[i]))).collect()
+        }
+        fn spans(node: &Span, part: &Span, toks: &[Placed], out: &mut std::collections::BTreeSet<(u32, usize, usize)>) {
+            let w = |f: fn(Box<Span>, Box<Span>) -> Span, other: &Span| f(Box::new(other.clone()), Box::new(part.clone()));
+            match node {
+                Span::Before(a, b) => {
+                    spans(a, part, toks, out);
+                    spans(b, &w(Span::After, b), toks, out);
+                }
+                Span::After(a, b) => {
+                    spans(a, part, toks, out);
+                    spans(b, &w(Span::Before, b), toks, out);
+                }
+                Span::Containing(a, b) => {
+                    spans(a, part, toks, out);
+                    spans(b, &w(Span::ContainedBy, b), toks, out);
+                }
+                Span::ContainedBy(a, b) => {
+                    spans(a, part, toks, out);
+                    spans(b, &w(Span::Containing, b), toks, out);
+                }
+                Span::Overlapping(a, b) => {
+                    spans(a, part, toks, out);
+                    spans(b, &w(Span::Overlapping, b), toks, out);
+                }
+                Span::NotContaining(a, _) | Span::NotContainedBy(a, _) | Span::NonOverlapping(a, _) => spans(a, part, toks, out),
+                Span::Gaps { inner, .. } | Span::MaxWidth(_, inner) | Span::Window(_, inner) => spans(inner, part, toks, out),
+                Span::Whole | Span::Empty => {}
+                Span::Slot(_) | Span::AllAt(_) | Span::Ordered(_) | Span::Unordered(_) | Span::Or(_) => {
+                    let mut n = 0;
+                    let Ok(prog) = part.compile(&mut |_| {
+                        n += 1;
+                        n - 1
+                    }) else {
+                        return;
+                    };
+                    let slot_hits: Vec<Vec<usize>> = part.slot_queries().iter().map(|q| hits(q, toks)).collect();
+                    let lists: Vec<Vec<u32>> = slot_hits.iter().map(|h| {
+                        let mut p: Vec<u32> = h.iter().map(|&i| toks[i].pos).collect();
+                        p.dedup();
+                        p
+                    }).collect();
+                    let matched: HashSet<usize> = slot_hits.into_iter().flatten().collect();
+                    let len = toks.len() as u32;
+                    let extent = toks.last().map_or(0, |t| t.pos + 1).max(len);
+                    for (s, e) in crate::span::brute(&prog, &|k| lists[k].as_slice(), len, extent) {
+                        // per element: its tokens in [s, e]; the ends' bytes from matched tokens there
+                        let mut by_el: std::collections::BTreeMap<u32, Vec<usize>> = Default::default();
+                        for (i, t) in toks.iter().enumerate() {
+                            if s <= t.pos && t.pos <= e {
+                                by_el.entry(t.element).or_default().push(i);
+                            }
+                        }
+                        for (el, idx) in by_el {
+                            let first = idx.iter().map(|&i| toks[i].pos).min().unwrap();
+                            let last = idx.iter().map(|&i| toks[i].pos).max().unwrap();
+                            let pick = |p: u32, edge: bool| {
+                                let all: Vec<usize> = idx.iter().copied().filter(|&i| toks[i].pos == p).collect();
+                                let hit: Vec<usize> = all.iter().copied().filter(|i| matched.contains(i)).collect();
+                                if edge && !hit.is_empty() { hit } else { all }
+                            };
+                            let a = pick(first, first == s).iter().map(|&i| toks[i].range.start).min().unwrap();
+                            let b = pick(last, last == e).iter().map(|&i| toks[i].range.end).max().unwrap();
+                            if a < b {
+                                out.insert((el, a, b));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        fn walk(q: &Query, toks: &[Placed], out: &mut std::collections::BTreeSet<(u32, usize, usize)>) {
+            match q {
+                Query::Term(_) | Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } => {
+                    for i in hits(q, toks) {
+                        if !toks[i].range.is_empty() {
+                            out.insert((toks[i].element, toks[i].range.start, toks[i].range.end));
+                        }
+                    }
+                }
+                Query::Unscored { inner, .. } | Query::Boost(inner, _) => walk(inner, toks, out),
+                Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| walk(q, toks, out)),
+                Query::Not(_) | Query::All | Query::AnyTerm => {}
+                Query::Phrase(ws) if ws.is_empty() => {}
+                Query::Phrase(ws) => {
+                    let s = phrase_span(ws);
+                    spans(&s, &s, toks, out);
+                }
+                Query::Span(s) => spans(s, s, toks, out),
+            }
+        }
+        walk(q, toks, &mut out);
+        out.into_iter().map(|(e, a, b)| (e, a..b)).collect()
+    }
+
+    /// Random TINQL over `t0..t9`: terms, phrases with `_` and slop, wildcards, fuzzy terms,
+    /// ranges, `MATCHES`, `NEAR/n`, `THEN/n`, `WITHIN`, the five relations and the three `NOT`
+    /// forms TINQL has, `IN FIRST/LAST n WORDS`, lists, `ALL OF`, `AND`/`OR`/`AND NOT`, `*`.
+    fn random_tinql(seed: u64, depth: u32) -> String {
+        fn gen(r: &mut Rng, depth: u32, span: bool) -> String {
+            // few words, so relations and phrases often hold in random rows
+            let t = |r: &mut Rng| format!("t{}", r.next(5));
+            if depth == 0 || r.next(3) == 0 {
+                return match r.next(12) {
+                    0 => format!("\"{} {}\"", t(r), t(r)),
+                    1 => format!("\"{} _ {}\"", t(r), t(r)),
+                    2 => format!("\"{} {}\"~{}", t(r), t(r), r.next(3)),
+                    3 => format!("t{}*", r.next(5)),
+                    4 => format!("*{}", r.next(5)),
+                    5 => format!("t?{}", ["", "1"][r.next(2) as usize]),
+                    6 => format!("{}~1", t(r)),
+                    7 => format!("[t{} TO t{}]", r.next(3), 2 + r.next(3)),
+                    8 => format!("MATCHES t[0-{}]", r.next(5)),
+                    9 if !span => "*".to_string(),
+                    _ => t(r),
+                };
+            }
+            let a = gen(r, depth - 1, true);
+            let b = gen(r, depth - 1, true);
+            let n = r.next(4);
+            match r.next(17) {
+                0 => format!("({a} NEAR/{n} {b})"),
+                1 => format!("({a} THEN/{n} {b})"),
+                2 => format!("({a} WITHIN {})", 1 + n),
+                3 => format!("({a} BEFORE {b})"),
+                4 => format!("({a} AFTER {b})"),
+                5 => format!("({a} ENCLOSES {b})"),
+                6 => format!("({a} ENCLOSED BY {b})"),
+                7 => format!("({a} OVERLAPPING {b})"),
+                8 => format!("({a} NOT ENCLOSES {b})"),
+                9 => format!("({a} NOT ENCLOSED BY {b})"),
+                10 => format!("({a} NOT OVERLAPPING {b})"),
+                11 => format!("({a} IN FIRST {} WORDS)", 1 + n),
+                12 => format!("({a} IN LAST {} WORDS)", 1 + n),
+                13 => format!("[{a} {b}]"),
+                14 => format!("ALL OF [{a} {b}]"),
+                15 => format!("({a} AND NOT {b})"),
+                _ => format!("({a} {} {b})", ["AND", "OR"][r.next(2) as usize]),
+            }
+        }
+        let mut r = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+        gen(&mut r, depth, false)
+    }
+
+    /// `highlights`' marks equal `brute`'s on random TINQL over random rows (both gap modes,
+    /// arrays, and stacked n-gram tokens), and so do TIN's merges of them.
+    #[test]
+    fn marks_equal_brute() {
+        let opts = crate::TinqlOptions { positions: true, ..Default::default() };
+        let mut r = Rng(0x853C49E6748FEA9B);
+        let (mut checked, mut skipped, mut marked) = (0, 0, 0);
+        let ngram: Analyzer = "ngram ngram=2,3".parse().unwrap();
+        for i in 0..4_300u64 {
+            let (a, words): (Analyzer, Vec<String>) = if i < 4_000 {
+                (Analyzer::whitespace(), (0..6).map(|k| format!("t{k}")).collect())
+            } else {
+                (ngram.clone(), ["t1", "t12", "t2t", "1t", "t"].iter().map(|s| s.to_string()).collect())
+            };
+            let gaps = if i % 2 == 0 { PositionGaps::Collapse } else { PositionGaps::Preserve };
+            let text = random_tinql(i, 1 + (i % 4) as u32);
+            let q = match Query::parse_tin_field(&a, gaps, &text, &opts) {
+                Ok(q) if q.check().is_ok() => q,
+                _ => {
+                    skipped += 1;
+                    continue;
+                }
+            };
+            let v: Vec<String> = (0..1 + r.next(3)).map(|_| (0..1 + r.next(12)).map(|_| words[r.next(words.len() as u64) as usize].as_str()).collect::<Vec<_>>().join(" ")).collect();
+            let els: Vec<&str> = v.iter().map(String::as_str).collect();
+            let got = highlights(&a, gaps, TextValue::Many(&els), std::slice::from_ref(&q)).unwrap();
+            let got_set: Vec<(u32, Range<usize>)> = got.marks.iter().map(|m| (m.element, m.range.clone())).collect();
+            let want = brute_marks(&a, gaps, TextValue::Many(&els), &q);
+            assert_eq!(got_set, want, "{text:?} -> {q:?} on {v:?} ({gaps:?})");
+            let as_marks = |s: &[(u32, Range<usize>)]| s.iter().map(|(e, r)| Mark { element: *e, range: r.clone(), parts: vec![], terms: vec![] }).collect::<Vec<_>>();
+            let strip = |m: Vec<Mark>| m.into_iter().map(|m| (m.element, m.range)).collect::<Vec<_>>();
+            assert_eq!(strip(merge_touching(&got.marks)), strip(merge_touching(&as_marks(&want))), "{text:?} merged");
+            checked += 1;
+            marked += !want.is_empty() as usize;
+        }
+        assert!(checked >= 3_500, "only {checked} checked ({skipped} skipped)");
+        assert!(marked >= 1_000, "only {marked} rows marked: a weak test");
+    }
+
 }

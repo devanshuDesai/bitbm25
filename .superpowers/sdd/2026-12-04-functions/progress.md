@@ -36,3 +36,12 @@ Spec: docs/superpowers/specs/2026-12-04-functions-design.md (rev 6). Lead decisi
 - Engine `cargo test`: 322 passed, 0 failed (fn-logs/a0-engine.log).
 - `cargo pgrx test pg18` (pgrx-an): 329 passed, 0 failed (fn-logs/a0-pg18.log; built with A1's additive engine code in the tree, which pg does not call).
 Task A0: complete (ledger only; no code)
+Task A1: Ruling: added `Highlighter` (queries + one Matcher each, prepared once) beside the plan's `highlights()` — R31 caches the Matcher per call site, which `highlights(.., &[Query])` alone can't — none if wrong (highlights() is a wrapper).
+Task A1: Ruling: the row's match is `Matcher::matches_value` over the read prefix (analysis runs twice per row: once in place(), once in the matcher) — Row/matches_row are private to query.rs, which part A doesn't own — costs one extra analysis per highlighted row; upgrade: a crate-private matches over placed tokens in query.rs.
+Task A1: Ruling: parts are interned by text (two nodes rendering alike share one part) and numbered for every positive node the walk reaches, matched row or not — Lead dedups matches by part text — none.
+Task A1: Ruling: merge_touching unites terms as a multiset max (a term as often as the mark holding it most has it), since public Marks carry no token ids; highlights() unites equal-range marks exactly by token — affects only merged marks' terms, which nothing scores.
+Task A1: Ruling: marks with an empty byte range (maxtoken's split-off pieces) are dropped — they wrap nothing — none.
+Task A1/A2: TDD note: implementation was written while the pg baseline held the build slot, so the first run was green; RED verified by mutation instead (witness span replaced by the participating span: before_marks_satisfying_side FAILED). The R28 start-rule mutation is not observable on n-grams (grams at one position share their start); the end rule is pinned by stacked_marks_matched_grams.
+Task A2: Ruling: A1's walk has the Phrase/Span arms (no wildcard arm allowed), so A2's code landed in A1's commit; tests in the same commit — none.
+Task A1: complete (commits a1a122c..13e73be, tests: cargo test --test functions → test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s)
+Task A2: complete (commits a1a122c..13e73be, tests: cargo test --lib highlight:: → test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 144 filtered out; finished in 1.63s)
