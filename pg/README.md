@@ -64,8 +64,6 @@ bitbm25 index.
 
 ### Query text
 
-| Syntax | Meaning |
-|---|---|
 Query text is TINQL, TIN's query language: everything but boosts (`^N`) and `AT LEAST n OF`,
 which are refused with `tinql-unsupported-construct`. The engine's README ("Text and queries")
 has the whole language; in short:
@@ -154,7 +152,7 @@ Covered columns are index columns, so an `UPDATE` that changes one is never HOT.
 |---|---|---|---|---|
 | **Query-only** | phrases on an index with positions, wildcards, fuzzy, boosts, `AT LEAST`, highlighting, `tokenize` | none: no stored bytes, no hot-path branch | none | nothing to do |
 | **Storage** | positions, covered columns, extra text fields, jsonb sub-fields, n-grams and other analysis, a separate search analyzer, per-field k1/b | none for indexes that don't declare it: absent sections are absent, and a one-field index without positions or columns stores and reads today's bytes | the index definition (columns, opclass parameters, `WITH` options) | a new index definition, switched over with no error window by the procedure below, or `REINDEX` |
-| **Execution** | matcher scan, opt-in elision, query-time k1/b, parallel scan, fuzzy transposition cost | some, whenever enabled (the transposition cost: none, but it changes which rows a fuzzy term matches) | a GUC (`bitbm25.enable_matcher_scan`, `bitbm25.fuzzy_transposition_cost`, ...), settable per session, role or database; the `bitbm25.` prefix is reserved, so a misspelt setting is an error | `SET`/`ALTER ... SET`; no rebuild |
+| **Execution** | matcher scan, opt-in elision, query-time k1/b, parallel scan, fuzzy transposition cost | some, whenever enabled (the transposition cost: none, but it changes which rows a fuzzy term matches) | a GUC (`bitbm25.enable_matcher_scan`, `bitbm25.fuzzy_transposition_cost`, ...), settable per session, role or database; once the library is loaded (a backend's first bitbm25 index), the `bitbm25.` prefix is reserved and a misspelt setting is an error (set before that, Postgres warns at load and drops it; `session_preload_libraries = 'pg_bitbm25'` loads it at connection) | `SET`/`ALTER ... SET`; no rebuild |
 
 `retired = true` (settable with `ALTER INDEX ... SET`, no rebuild) takes an index out of planning,
 so the switchover never has two conflicting indexes live: create the new index concurrently

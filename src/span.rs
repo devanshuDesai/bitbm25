@@ -157,8 +157,9 @@ fn groups(ks: &[Span]) -> Vec<usize> {
     ks.iter().enumerate().map(|(i, k)| *first.entry(shape(k)).or_insert(i)).collect()
 }
 
-/// A span's structure, without the query-text sources of its `Unscored` parts: two children of an
-/// `Unordered` of the same shape are "structurally equal" and take distinct intervals.
+/// A span's structure, without the query-text sources of its `Unscored` parts and its weights
+/// (`Boost`): two children of an `Unordered` of the same shape are "structurally equal" and take
+/// distinct intervals.
 pub(crate) fn shape(s: &Span) -> String {
     let mut s = s.clone();
     s.clear_src();

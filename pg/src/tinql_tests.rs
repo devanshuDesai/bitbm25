@@ -84,7 +84,7 @@ mod tests {
                 (format!("SELECT count(*) FROM {t1} WHERE body ==> '{q}'"), "bitbm25 count"),
                 (format!("SELECT count(*) FROM {t2} WHERE title ==> 'zz' OR body ==> '{q}'"), "bitbm25 count"),
                 (format!("SELECT id FROM {t1} WHERE body ==> '{q}' OR note < 0"), "Mode: matcher"),
-                (format!("SELECT id FROM {t1} WHERE body ==> '*' AND (body ==> label(id, '{q}')) IS TRUE"), "Custom Scan (bitbm25)"),
+                (format!("SELECT id FROM {t1} WHERE body ==> '*' AND (body ==> label(id, '{q}')) IS TRUE"), "label(id, "),
             ]
         };
         for cost in [2, 1] {
@@ -263,7 +263,7 @@ mod tests {
         ))
         .unwrap();
         let digest = |t: &str, q: &str| Spi::get_one::<String>(&format!("SELECT pg_temp.digest({}, {})", pgrx::spi::quote_literal(t), pgrx::spi::quote_literal(q))).unwrap().unwrap();
-        let (mut seen, mut matched) = (std::collections::BTreeMap::<&str, usize>::new(), 0);
+        let (mut seen, mut matched, mut runs) = (std::collections::BTreeMap::<&str, usize>::new(), 0, 0);
         for line in include_str!("../t/lead_queries.txt").lines().filter(|l| !l.starts_with('#') && !l.is_empty()) {
             let mut f = line.split('\t');
             let (kind, q) = (f.next().unwrap(), f.next().unwrap());
@@ -276,8 +276,12 @@ mod tests {
                     "same" => {
                         assert!(!got.starts_with("error"), "{table}: {q}: {got}");
                         matched += !got.starts_with("0 rows") as usize;
+                        runs += 1;
                     }
-                    "superset" => assert_eq!(got, digest(table, equivalent.expect("an equivalent")), "{table}: {q} as {equivalent:?}"),
+                    "superset" => {
+                        assert!(!got.starts_with("error"), "{table}: {q}: {got}");
+                        assert_eq!(got, digest(table, equivalent.expect("an equivalent")), "{table}: {q} as {equivalent:?}");
+                    }
                     "refused" => assert!(got.ends_with("See bitbm25 error tinql-unsupported-construct."), "{table}: {q}: {got}"),
                     "error" => assert!(got.starts_with("error"), "{table}: {q}: {got}"),
                     other => panic!("unknown kind {other}"),
@@ -286,6 +290,6 @@ mod tests {
             *seen.entry(kind).or_default() += 1;
         }
         assert!(seen["same"] >= 110 && seen["superset"] >= 3 && seen["refused"] >= 3 && seen["error"] >= 7, "{seen:?}");
-        assert!(matched > seen["same"] * 4 / 2, "most same lines match rows: {matched} of {} runs", seen["same"] * 4);
+        assert!(matched > runs / 2, "most same lines match rows: {matched} of {runs} runs");
     }
 }

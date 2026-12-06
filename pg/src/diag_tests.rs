@@ -140,6 +140,10 @@ mod unit {
         let q = switchover(&d, LeafColumn::Text(1));
         assert!(q.contains("pg_catalog.to_regclass('public.\"q''idx_positions_1\"') AND i.indrelid = 'public.\"q t\"'::regclass"), "{q}");
         assert!(q.contains("WITH (retired = 'true')"), "{q}");
+        // a backslash holds under either standard_conforming_strings
+        let mut b = def(vec![column("body x.bitbm25_text_ops", &[], true)], &[]);
+        b.table = "public.\"a\\b\"".into();
+        assert!(switchover(&b, LeafColumn::Text(1)).contains("i.indrelid = E'public.\"a\\\\b\"'::regclass"), "{}", switchover(&b, LeafColumn::Text(1)));
         // the dollar tag avoids the text's own
         d.predicate = Some("(note <> '$swap$')".into());
         assert!(switchover(&d, LeafColumn::Text(1)).contains("DO $swap1$ BEGIN"));

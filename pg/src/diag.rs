@@ -393,7 +393,12 @@ pub(crate) fn switchover(d: &IndexDef, column: LeafColumn) -> String {
         set(&mut with, "'true'");
     }
     with.push(("retired".into(), "'true'".into()));
-    let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    // as quote_literal: E'' when a backslash is there, so it holds under either
+    // standard_conforming_strings
+    let lit = |s: &str| match s.contains('\\') {
+        true => format!("E'{}'", s.replace('\\', "\\\\").replace('\'', "''")),
+        false => format!("'{}'", s.replace('\'', "''")),
+    };
     let new = format!("{}.{}", d.schema, d.new);
     let create = format!(
         "CREATE INDEX CONCURRENTLY {} ON {} USING bitbm25 ({}) WITH ({}){}{};",

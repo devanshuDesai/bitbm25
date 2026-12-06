@@ -210,6 +210,23 @@ pub(crate) mod engine {
         assert_eq!(id(&e), "phrase-needs-positions");
     }
 
+    /// Scoring patterns inside spans (hand-built; TINQL makes them unscored): under the additive
+    /// rule an earlier pattern's term weighs 0 where a later one matches it again, which must not
+    /// split structurally equal children of an `Unordered` into two groups.
+    #[test]
+    fn scoring_patterns_in_spans() {
+        let s = schema(1, PositionGaps::Collapse, true);
+        let rows = oracle::random_rows(8, &s, 2_000);
+        let parts = vec![build_rows(&s, &rows)];
+        let slot = |q: Query| Span::Slot(q);
+        let leaf = |sp: Span| Pred::Leaf { field: 0, query: Query::Span(Box::new(sp)), weight: Weighting::Bm25 };
+        let prefix = || slot(Query::Prefix("t1".into()));
+        for kids in [vec![prefix(), prefix()], vec![slot(Query::Term("t1".into())), prefix()], vec![prefix(), slot(Query::Term("t10".into())), prefix()]] {
+            agree(&parts, &s, &rows, &leaf(Span::Unordered(kids.clone())));
+            agree(&parts, &s, &rows, &leaf(Span::Gaps { lo: 0, hi: 3, inner: Box::new(Span::Unordered(kids)) }));
+        }
+    }
+
     #[test]
     fn unscored_only_in_id_order() {
         let s = schema(1, PositionGaps::Collapse, true);

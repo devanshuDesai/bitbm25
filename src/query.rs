@@ -434,18 +434,26 @@ impl Query {
                 inner.clear_src();
             }
             Query::And(qs) | Query::Or(qs) => qs.iter_mut().for_each(Query::clear_src),
-            Query::Not(q) | Query::Boost(q, _) => q.clear_src(),
+            Query::Not(q) => q.clear_src(),
+            // a weight never changes what matches where: two expansions of one pattern, one of
+            // them weighing 0 (foundation revision 5), keep one shape
+            Query::Boost(q, _) => {
+                *self = std::mem::replace(&mut **q, Query::Or(Vec::new()));
+                self.clear_src();
+            }
             Query::Span(s) => s.clear_src(),
             _ => {}
         }
     }
 
-    /// Whether this can be a span slot's query: a term, a pattern, or an OR of them, unscored or not.
+    /// Whether this can be a span slot's query: a term, a pattern, or an OR of them, unscored or
+    /// weighted or not.
     fn slot_like(&self) -> bool {
         match self {
             Query::Term(_) | Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } => true,
             Query::Or(qs) => qs.iter().all(Query::slot_like),
-            Query::Unscored { inner, .. } => inner.slot_like(),
+            // a weight in a slot (expansion weighs a pattern's repeated terms 0) matches alike
+            Query::Unscored { inner, .. } | Query::Boost(inner, _) => inner.slot_like(),
             _ => false,
         }
     }
