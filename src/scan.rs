@@ -25,6 +25,7 @@ use crate::seg::{FieldData, Index, PosCursor, Postings, EDGES, SHIFT, UNKNOWN};
 use crate::pred::{PNode, PredPlan};
 use crate::value::{pg_cmp, pg_eq, range_op};
 use crate::{CmpOp, Filter, Node, PosNode, RangeOp, Shape, Stats, TopK, Value};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const WINDOW: u32 = 4096; // blocks per window: 8 KB of accumulators
 const SEED: usize = 32; // blocks scored first, best bound first, while the heap is filling
@@ -55,6 +56,62 @@ pub(crate) enum Sink<'s> {
     Blocks(&'s mut dyn FnMut(&Index, u32, u64)),
 }
 
+/// A search's counters (`Search::with_counters`): one cell per `ScanCounters` field, shared by the
+/// search and its cursor, added to per block and per segment, never per row.
+#[derive(Default)]
+pub(crate) struct Cells {
+    pub(crate) segments: AtomicU64,
+    pub(crate) segments_pruned: AtomicU64,
+    pub(crate) blocks_scored: AtomicU64,
+    pub(crate) blocks_skipped_by_bound: AtomicU64,
+    pub(crate) blocks_skipped_by_filter: AtomicU64,
+    pub(crate) rows_scored: AtomicU64,
+    pub(crate) searches: AtomicU64,
+}
+
+impl Cells {
+    pub(crate) fn read(&self) -> crate::ScanCounters {
+        let r = |c: &AtomicU64| c.load(Relaxed);
+        crate::ScanCounters {
+            segments: r(&self.segments),
+            segments_pruned: r(&self.segments_pruned),
+            blocks_scored: r(&self.blocks_scored),
+            blocks_skipped_by_bound: r(&self.blocks_skipped_by_bound),
+            blocks_skipped_by_filter: r(&self.blocks_skipped_by_filter),
+            rows_scored: r(&self.rows_scored),
+            searches: r(&self.searches),
+        }
+    }
+
+    /// A block whose rows (`rows`, a mask) went to the sink: scored, counted or visited.
+    #[inline]
+    pub(crate) fn scored(&self, rows: u64) {
+        self.scored_rows(rows.count_ones() as u64)
+    }
+
+    /// A block of which `n` rows were scored (none: nothing counted).
+    #[inline]
+    pub(crate) fn scored_rows(&self, n: u64) {
+        if n != 0 {
+            self.blocks_scored.fetch_add(1, Relaxed);
+            self.rows_scored.fetch_add(n, Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn bound(&self, blocks: u64) {
+        self.blocks_skipped_by_bound.fetch_add(blocks, Relaxed);
+    }
+}
+
+/// `c`, if the search counts.
+#[inline(always)]
+pub(crate) fn tally(c: Option<&Cells>, f: impl FnOnce(&Cells)) {
+    if let Some(c) = c {
+        f(c)
+    }
+}
+
 /// One segment's share of a query: `terms` are the plan's, the first `n_pos` of them score.
 pub(crate) struct Seg<'a> {
     pub(crate) idx: &'a Index,
@@ -73,6 +130,15 @@ pub(crate) struct Seg<'a> {
     /// Asked before each window of blocks: true ends the scan early (an interrupt, or a host that
     /// has seen enough). The caller tells the two apart.
     pub(crate) stop: &'a dyn Fn() -> bool,
+    /// The search's counters, if it counts (`Search::with_counters`).
+    pub(crate) counters: Option<&'a Cells>,
+}
+
+impl Seg<'_> {
+    #[inline(always)]
+    fn tally(&self, f: impl FnOnce(&Cells)) {
+        tally(self.counters, f)
+    }
 }
 
 /// A saturating u8 sum per row of a block: sixty-four lanes. Terms are added one at a time (the rows
@@ -336,7 +402,11 @@ impl<'a, 's> Scan<'a, 's> {
     fn kept(&self, b: u32, rows: u64) -> u64 {
         let rows = rows & !self.seg.del.get(b as usize).copied().unwrap_or(0);
         match self.seg.keep {
-            Some(keep) if rows != 0 => keep(b, rows),
+            Some(keep) if rows != 0 => {
+                let kept = keep(b, rows);
+                self.seg.tally(|c| if kept == 0 { c.blocks_skipped_by_filter.fetch_add(1, Relaxed); });
+                kept
+            }
             _ => rows,
         }
     }
@@ -534,6 +604,7 @@ impl<'a, 's> Scan<'a, 's> {
     #[cfg_attr(feature = "prof", inline(never))]
     #[cfg_attr(not(feature = "prof"), inline)]
     fn push_rows(&self, b: u32, mut rows: u64, top: &mut TopK) {
+        self.seg.tally(|c| c.scored(rows));
         while rows != 0 {
             let r = rows.trailing_zeros();
             rows &= rows - 1;
@@ -617,6 +688,9 @@ impl<'a, 's> Scan<'a, 's> {
             self.read.fill(0);
             #[cfg(feature = "prof")]
             lap(1);
+            // counted: the window's blocks holding a scoring term that no visit reached were skipped
+            // by their summed bound
+            let (held, mut visited) = (if self.seg.counters.is_some() { acc.iter().filter(|&&a| a != 0).count() } else { 0 }, 0usize);
             // While the heap is filling, score the window's best blocks first: the threshold they set
             // spares most of the rest.
             if prune && top.heap.len() < top.k {
@@ -627,6 +701,7 @@ impl<'a, 's> Scan<'a, 's> {
                     best.truncate(SEED);
                 }
                 best.sort_unstable();
+                visited += best.len();
                 for b in best {
                     self.ranked_block(b, top, prune, &ts);
                     acc[(b - b0) as usize] = 0;
@@ -636,11 +711,13 @@ impl<'a, 's> Scan<'a, 's> {
             let (mut theta, mut min, mut at) = (top.threshold(), need(top), 0);
             while let Some(i) = next_reaching(acc, at, min) {
                 self.ranked_block(b0 + i as u32, top, prune, &ts);
+                visited += 1;
                 if top.threshold() != theta {
                     (theta, min) = (top.threshold(), need(top));
                 }
                 at = i + 1;
             }
+            self.seg.tally(|c| c.bound((held - visited) as u64));
             #[cfg(feature = "prof")]
             lap(2);
         }
@@ -671,6 +748,7 @@ impl<'a, 's> Scan<'a, 's> {
                 }
             }
             rows &= lanes.reaching(200);
+            self.seg.tally(|c| if rows == 0 { c.bound(1) });
         }
         let rows = self.kept(b, rows);
         #[cfg(feature = "prof")]
@@ -718,13 +796,17 @@ impl<'a, 's> Scan<'a, 's> {
             lanes.add(self.cur[j].expect("its bound byte says the term is here").0, u);
             rest -= u as u32;
             if rest < 200 && !lanes.any_reaching((200 - rest) as u8) {
+                self.seg.tally(|c| c.bound(1));
                 return;
             }
         }
-        let mut rows = lanes.reaching(200) & !self.seg.del.get(b as usize).copied().unwrap_or(0);
+        let (reach, del) = (lanes.reaching(200), self.seg.del.get(b as usize).copied().unwrap_or(0));
+        let mut rows = reach & !del;
         if rows.count_ones() > 4 {
             rows = self.enough_tf(b, rows, top.threshold());
         }
+        // (a block whose rows are all excluded is no match, not a skip)
+        self.seg.tally(|c| if rows == 0 && (reach == 0 || reach & !del != 0) { c.bound(1) });
         let rows = self.kept(b, rows); // the column filters last: they read a value per row
         #[cfg(feature = "prof")]
         work(4, rows.count_ones() as u64);
@@ -787,13 +869,16 @@ impl<'a, 's> Scan<'a, 's> {
                 for (b, &rows) in (b0..).zip(any.iter()).filter(|(_, r)| **r != 0) {
                     let rows = rows & !self.seg.del.get(b as usize).copied().unwrap_or(0);
                     if rows != 0 {
-                        **n += keep(b, rows).count_ones() as u64;
+                        let kept = keep(b, rows);
+                        self.seg.tally(|c| if kept == 0 { c.blocks_skipped_by_filter.fetch_add(1, Relaxed); } else { c.scored(kept) });
+                        **n += kept.count_ones() as u64;
                     }
                 }
                 continue;
             }
             if let (Sink::Count(n), Shape::Any, None) = (&mut *sink, self.shape, self.seg.keep) {
                 let del = self.seg.del.get(b0 as usize..b1 as usize);
+                self.seg.tally(|c| any.iter().enumerate().for_each(|(i, a)| c.scored(a & !del.map_or(0, |d| d[i]))));
                 **n += match del {
                     Some(del) => any.iter().zip(del).map(|(a, d)| (a & !d).count_ones() as u64).sum::<u64>(),
                     None => any.iter().map(|a| a.count_ones() as u64).sum::<u64>(),
@@ -812,7 +897,7 @@ impl<'a, 's> Scan<'a, 's> {
                     } // every match holds a scoring term, so it is in such a block
                     _ => self.kept(b, rows),
                 };
-                emit(idx, b, rows, sink);
+                emit(self.seg, b, rows, sink);
             }
         }
     }
@@ -845,6 +930,11 @@ impl<'a, 's> Scan<'a, 's> {
                 // Ranked: can a row of the stretch qualify, every term scoring its most there?
                 let most = |theta: f32| need.iter().map(|&j| byte_bound_in(&self.one, term(j), term(j).p.bound_over(stretch.clone())) as f64).sum::<f64>() * (1.0 + 1e-5) < theta as f64;
                 if theta(sink).is_some_and(most) {
+                    self.seg.tally(|c| {
+                        let mut n = 0;
+                        lead.for_each_block(stretch.clone(), |_, _, _| n += 1);
+                        c.bound(n)
+                    });
                     continue;
                 }
                 lead.for_each_block(stretch, |b, m, first| self.lead_block(b, m, first, &need, phrases, sink));
@@ -873,9 +963,13 @@ impl<'a, 's> Scan<'a, 's> {
                 rows.iter_mut().zip(del).for_each(|(r, d)| *r &= !d);
             }
             if let Some(keep) = seg.keep {
-                (b0..).zip(rows.iter_mut()).filter(|(_, r)| **r != 0).for_each(|(b, r)| *r = keep(b, *r));
+                (b0..).zip(rows.iter_mut()).filter(|(_, r)| **r != 0).for_each(|(b, r)| {
+                    *r = keep(b, *r);
+                    seg.tally(|c| if *r == 0 { c.blocks_skipped_by_filter.fetch_add(1, Relaxed); });
+                });
             }
             if let (Sink::Count(count), true) = (&mut *sink, phrases.is_empty()) {
+                seg.tally(|c| rows.iter().for_each(|&r| c.scored(r)));
                 **count += rows.iter().map(|r| r.count_ones() as u64).sum::<u64>();
                 continue;
             }
@@ -906,6 +1000,7 @@ impl<'a, 's> Scan<'a, 's> {
             others += byte_bound_in(&self.one, t, byte) as f64;
         }
         if theta(sink).is_some_and(|theta| (self.bound_in(&self.one, driver, term(driver), b) as f64 + others) * (1.0 + 1e-5) < theta as f64) {
+            self.seg.tally(|c| if rows != 0 { c.bound(1) });
             return;
         }
         for &j in &need[1..] {
@@ -928,10 +1023,11 @@ impl<'a, 's> Scan<'a, 's> {
         let theta = theta(sink);
         let Sink::Top { top, .. } = &mut *sink else {
             let rows = phrases.iter().fold(rows, |rows, p| self.adjacent(b, rows, p));
-            return emit(idx, b, rows, sink);
+            return emit(seg, b, rows, sink);
         };
         // Every match holds every term, so the block's bound is each term's, summed.
         if theta.is_some_and(|theta| need.iter().map(|&j| self.bound_in(&self.one, j, term(j), b) as f64).sum::<f64>() * (1.0 + 1e-5) < theta as f64) {
+            seg.tally(|c| c.bound(1));
             return;
         }
         // Common words saturate their bounds in every block, so drop the rows whose tfs can't make
@@ -940,11 +1036,13 @@ impl<'a, 's> Scan<'a, 's> {
             self.later.clear();
             self.later.extend(need.iter().map(|&j| (j, 0)));
             rows = self.enough_tf(b, rows, theta);
+            seg.tally(|c| if rows == 0 { c.bound(1) });
         }
         if phrases.is_empty() {
             return self.push_rows(b, rows, top);
         }
         // Score first: positions are read only for rows that would enter the top k.
+        seg.tally(|c| c.scored(rows));
         while rows != 0 {
             let r = rows.trailing_zeros();
             rows &= rows - 1;
@@ -968,7 +1066,9 @@ fn theta(sink: &Sink) -> Option<f32> {
 /// Counts or visits `rows` of block `b`.
 #[cfg_attr(feature = "prof", inline(never))]
 #[cfg_attr(not(feature = "prof"), inline)]
-fn emit(idx: &Index, b: u32, mut rows: u64, sink: &mut Sink) {
+fn emit(seg: &Seg, b: u32, mut rows: u64, sink: &mut Sink) {
+    let idx = seg.idx;
+    seg.tally(|c| c.scored(rows));
     match sink {
         Sink::Count(n) => **n += rows.count_ones() as u64,
         Sink::Each(f) => {
@@ -1096,7 +1196,7 @@ pub(crate) fn run_tree(seg: &Seg, plan: &PredPlan, sink: &mut Sink) {
     }
     let shape = Shape::Any;
     let mut s = Scan::new(seg, &shape);
-    let (idx, blocks) = (seg.idx, seg.idx.blocks());
+    let blocks = seg.idx.blocks();
     let mut any = [0u64; WINDOW as usize];
     for b0 in (0..blocks).step_by(WINDOW as usize) {
         if (seg.stop)() {
@@ -1115,7 +1215,7 @@ pub(crate) fn run_tree(seg: &Seg, plan: &PredPlan, sink: &mut Sink) {
             s.locate_terms(b);
             let rows = s.kept(b, s.tri(b, &plan.root, plan).t);
             if rows != 0 {
-                emit(idx, b, rows, sink);
+                emit(seg, b, rows, sink);
             }
         }
     }
@@ -1131,7 +1231,7 @@ const MANY_TERMS: usize = 64;
 fn run_tree_windowed(seg: &Seg, plan: &PredPlan, sink: &mut Sink) {
     let shape = Shape::Any;
     let mut s = Scan::new(seg, &shape);
-    let (idx, blocks) = (seg.idx, seg.idx.blocks());
+    let blocks = seg.idx.blocks();
     // (the window shrinks so the masks stay within 4 MB however many terms the plan has)
     let present = seg.terms.iter().flatten().count().max(1);
     let window = (WINDOW as usize).min((4 << 20) / (8 * present)).max(1) as u32;
@@ -1163,7 +1263,7 @@ fn run_tree_windowed(seg: &Seg, plan: &PredPlan, sink: &mut Sink) {
             }
             let rows = s.kept(b, s.tri(b, &plan.root, plan).t);
             if rows != 0 {
-                emit(idx, b, rows, sink);
+                emit(seg, b, rows, sink);
             }
         }
     }
@@ -1591,7 +1691,7 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
     if let (Ranker::Score(top), None, Some(w)) = (&mut ranker, &truths, union_weights(plan)) {
         let terms: Vec<Option<QTerm>> = seg.terms.iter().zip(&w).map(|(t, &w)| t.as_ref().map(|t| QTerm { p: t.p, idf: t.idf * w as f32 })).collect();
         let field_of: Vec<u16> = plan.terms.iter().map(|t| t.0).collect();
-        let one = Seg { idx: seg.idx, del: seg.del, st: seg.st, terms: &terms, n_pos: terms.len(), field: 0, keep: None, stop: seg.stop, multi: Some((&field_of, fields)) };
+        let one = Seg { idx: seg.idx, del: seg.del, st: seg.st, terms: &terms, n_pos: terms.len(), field: 0, keep: None, stop: seg.stop, multi: Some((&field_of, fields)), counters: seg.counters };
         return run(&one, &Shape::Any, &mut Sink::Top { top, prune });
     }
     let shape = Shape::Any;
@@ -1652,6 +1752,12 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
                     }
                 };
                 if compose(&plan.root, &over) * (1.0 + 1e-5) < top.threshold() as f64 {
+                    // counted: every block of the window that could hold a match
+                    seg.tally(|c| {
+                        any.fill(if plan.needs_term { 0 } else { !0 });
+                        seg.terms.iter().flatten().for_each(|t| t.p.or_into(b0, any));
+                        c.bound(any.iter().filter(|&&a| a != 0).count() as u64)
+                    });
                     continue;
                 }
             }
@@ -1715,6 +1821,13 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
         }
         for b in b0..b1 {
             if lazy && any[(b - b0) as usize] == 0 {
+                // counted: a block holding only terms that can't reach the threshold (MaxScore)
+                seg.tally(|c| {
+                    let i = (b - b0) as usize;
+                    if theta.is_some() && (!plan.needs_term || rows_of.iter().any(|w| w.get(i).is_some_and(|&m| m != 0))) {
+                        c.bound(1)
+                    }
+                });
                 continue;
             }
             let i = (b - b0) as usize;
@@ -1724,6 +1837,7 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
             if let (true, Ranker::Score(top)) = (windowed, &ranker) {
                 let i = (b - b0) as usize;
                 if top.heap.len() == top.k && top.threshold() > 0.0 && compose(&plan.root, &|l| leaf_bounds[l][i]) * (1.0 + 1e-5) < top.threshold() as f64 {
+                    seg.tally(|c| c.bound(1));
                     continue;
                 }
             }
@@ -1742,6 +1856,7 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
                     }
                 };
                 if skip {
+                    seg.tally(|c| c.bound(1));
                     continue;
                 }
             }
@@ -1768,8 +1883,11 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
                         }
                     }
                     rows &= lanes.reaching(200);
+                    seg.tally(|c| if rows == 0 { c.bound(1) });
                 }
             }
+            // counted: the rows scored (all but those a column-first limit rules out)
+            let (before, mut passed) = (rows, 0u64);
             while rows != 0 {
                 let r = rows.trailing_zeros();
                 rows &= rows - 1;
@@ -1780,6 +1898,7 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
                         if let Some(crate::SortValue::Value(l)) = limit.keys.first() {
                             let v = idx.columns.get(col as usize).map_or(Value::Null, |c| c.value((b << SHIFT | r) as usize));
                             if crate::cmp_values(&v, l, desc, nulls_first).is_gt() {
+                                passed += 1;
                                 continue;
                             }
                         }
@@ -1821,6 +1940,10 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
                     }
                 }
             }
+            seg.tally(|c| match before.count_ones() as u64 - passed {
+                0 if before != 0 => c.bound(1),
+                n => c.scored_rows(n),
+            });
         }
     }
 }
