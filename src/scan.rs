@@ -614,9 +614,10 @@ impl<'a, 's> Scan<'a, 's> {
         score as f32
     }
 
-    /// Scores `rows` of block `b` into `top`.
+    /// Scores `rows` of block `b` into `top`. (Always inlined: its row loop is the hot path of a
+    /// ranked scan, and the counters' and locations' branches made the compiler call it.)
     #[cfg_attr(feature = "prof", inline(never))]
-    #[cfg_attr(not(feature = "prof"), inline)]
+    #[cfg_attr(not(feature = "prof"), inline(always))]
     fn push_rows(&self, b: u32, mut rows: u64, top: &mut TopK) {
         self.seg.tally(|c| c.scored(rows));
         if self.seg.locs.is_some() {
