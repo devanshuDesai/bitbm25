@@ -222,6 +222,9 @@ pub struct Highlights {
     pub truncated: bool,
     /// The bytes read, over all elements (the whole value unless `truncated`).
     pub read_bytes: usize,
+    /// Each token read: its element and byte range in that element, ascending by position
+    /// (what `fragments` cuts at, so the value is analyzed once).
+    pub tokens: Vec<(u32, Range<usize>)>,
 }
 
 /// Marks in `value` for the OR of `qs` (each lowered with the field's search analyzer), the value
@@ -259,13 +262,18 @@ impl Highlighter {
     /// `highlights` of one value.
     pub fn highlights(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue) -> Highlights {
         let read = place(analyzer, gaps, value);
-        let matched = self.matchers.iter().any(|m| m.matches_value(analyzer, gaps, TextValue::Many(&read.elements)));
+        // the matchers read the tokens just placed: `field_tokens` of the elements read
+        let terms = crate::query::Row::of(read.toks.iter().map(|t| (t.term.as_str(), t.pos)));
+        let matched = self.matchers.iter().any(|m| m.matches_row(&terms));
         let row = Row::of(&read.toks);
         let mut w = Walk { row: &row, parts: Vec::new(), raw: Vec::new(), mark: matched };
         for q in &self.queries {
             w.query(q);
         }
-        Highlights { marks: w.finish(), parts: w.parts, truncated: read.truncated, read_bytes: read.read_bytes }
+        let (marks, parts) = (w.finish(), w.parts);
+        drop((terms, row));
+        let tokens = read.toks.into_iter().map(|t| (t.element, t.range)).collect();
+        Highlights { marks, parts, truncated: read.truncated, read_bytes: read.read_bytes, tokens }
     }
 }
 
@@ -374,12 +382,13 @@ pub fn mark_scores(h: &Highlights, df: Option<&dyn Fn(&str) -> u64>) -> Vec<(Ran
 }
 
 /// Tantivy's `FragmentAccumulator` in bytes over one event per mark (its score) and one per
-/// token of `text` that overlaps no mark (no score), in `(start, end)` order (ruling R7): the
+/// token of the text (`tokens`, their byte ranges: `Highlights::tokens` of a one-element value)
+/// that overlaps no mark (no score), in `(start, end)` order (ruling R7): the
 /// first fragment opens at byte 0, each later one at the event that overflowed the one before
 /// (`end − start > max_bytes`), a fragment ends at the largest end it took, and one is kept when
 /// its score is above 0, its marks merged where they overlap (`last.end > start`), scores
 /// summed.
-pub fn fragments(analyzer: &Analyzer, text: &str, marks: &[(Range<usize>, f32)], max_bytes: usize) -> Vec<Fragment> {
+pub fn fragments(tokens: impl IntoIterator<Item = Range<usize>>, marks: &[(Range<usize>, f32)], max_bytes: usize) -> Vec<Fragment> {
     let mut sorted: Vec<&(Range<usize>, f32)> = marks.iter().collect();
     sorted.sort_by_key(|(r, _)| (r.start, r.end));
     let mut events: Vec<(usize, usize, Option<f32>)> = sorted.iter().map(|(r, s)| (r.start, r.end, Some(*s))).collect();
@@ -389,12 +398,12 @@ pub fn fragments(analyzer: &Analyzer, text: &str, marks: &[(Range<usize>, f32)],
         *m = r.end.max(*m);
         Some(*m)
     }).collect();
-    analyzer.for_each_token(text, |_, t, _| {
+    for t in tokens {
         let k = sorted.partition_point(|(r, _)| r.start < t.end);
         if !t.is_empty() && (k == 0 || reach[k - 1] <= t.start) {
             events.push((t.start, t.end, None));
         }
-    });
+    }
     events.sort_by_key(|e| (e.0, e.1));
     let (mut start, mut stop, mut marked) = (0usize, 0usize, Vec::<(Range<usize>, f32)>::new());
     let mut out = Vec::new();
@@ -473,9 +482,7 @@ struct Placed {
 }
 
 /// The prefix of a value read for highlights, and its tokens.
-struct Read<'v> {
-    /// Each element as read (cut short past the cap; empty once the cap is spent).
-    elements: Vec<&'v str>,
+struct Read {
     /// Ascending by position (the index's order).
     toks: Vec<Placed>,
     truncated: bool,
@@ -485,11 +492,11 @@ struct Read<'v> {
 /// `analyzer::place` with byte ranges (ruling R5: `placement_equals_field_tokens` pins it to
 /// `field_tokens`). A stacking analyzer reads at most `STACKED_TOKENS / stack_width()` bytes, as
 /// `words` does, shared by the elements in order (R19).
-fn place<'v>(a: &Analyzer, gaps: PositionGaps, value: TextValue<'v>) -> Read<'v> {
+fn place(a: &Analyzer, gaps: PositionGaps, value: TextValue) -> Read {
     let (elements, truncated, read_bytes) = read_elements(a, value);
     let mut toks = Vec::new();
     place_each(a, gaps, &elements, |term, pos, element, range| toks.push(Placed { term: term.to_string(), pos, element, range }));
-    Read { elements, toks, truncated, read_bytes }
+    Read { toks, truncated, read_bytes }
 }
 
 /// Each element of `value` as highlights read it: whole, unless the analyzer stacks tokens, when
@@ -852,6 +859,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tokens_equal_the_analyzers_over_the_bytes_read() {
+        // `fragments` cuts at `Highlights::tokens`: they must be the analyzer's own tokens of the
+        // prefix read, as a second analysis of it would give (a capped n-gram text included)
+        let mut r = Rng(0x9E3779B97F4A7C15);
+        let forms = ["whitespace", "standard", "standard stop=english", "ngram ngram=2,3", "ngram ngram=1,255"];
+        let hl = Highlighter::new(&[Query::Term("t1".into())]).unwrap();
+        for i in 0..2_000 {
+            let mut text = random_value(&mut r).join(" ");
+            if i % 100 == 0 {
+                text = text.repeat(5_000);
+            }
+            let a: Analyzer = forms[i % forms.len()].parse().unwrap();
+            let h = hl.highlights(&a, PositionGaps::Collapse, TextValue::One(&text));
+            let mut want = Vec::new();
+            a.for_each_token(&text[..h.read_bytes], |_, range, _| want.push((0, range)));
+            assert_eq!(h.tokens, want, "{text:?} {}", forms[i % forms.len()]);
+        }
+    }
+
     /// The words `highlight` should return for a row with these terms, as their numbers: its rules
     /// applied one word at a time.
     fn brute(q: &Query, terms: &[String]) -> Vec<usize> {
@@ -1181,7 +1208,9 @@ mod tests {
     pub(crate) fn brute_marks(analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, q: &Query) -> Vec<(u32, Range<usize>)> {
         let read = place(analyzer, gaps, value);
         let toks = &read.toks;
-        if !q.matcher().unwrap().matches_value(analyzer, gaps, TextValue::Many(&read.elements)) {
+        // the matcher analyzes the elements read itself, apart from `place`
+        let (elements, _, _) = read_elements(analyzer, value);
+        if !q.matcher().unwrap().matches_value(analyzer, gaps, TextValue::Many(&elements)) {
             return Vec::new();
         }
         let mut out = std::collections::BTreeSet::new();

@@ -747,10 +747,9 @@ fn scored(site: &mut Site, h: &bitbm25::Highlights) -> Vec<(std::ops::Range<usiz
 fn fragments_of<'d>(site: &mut Site, document: &'d str, max: usize) -> (Vec<bitbm25::Fragment>, &'d str) {
     let p = site.prepared.as_ref().expect("prepared");
     let h = marks_of(p, bitbm25::TextValue::One(document));
-    let analyzer = p.field.analyzer.clone();
     let marks = scored(site, &h);
-    let text = &document[..h.read_bytes];
-    (bitbm25::fragments(&analyzer, text, &marks, max), text)
+    // the highlight's own tokens: the document is analyzed once
+    (bitbm25::fragments(h.tokens.iter().map(|(_, r)| r.clone()), &marks, max), &document[..h.read_bytes])
 }
 
 /// NULL for text that is empty or only whitespace (pg_search's rule, R9).

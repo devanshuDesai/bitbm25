@@ -318,7 +318,7 @@ fn fragments_equal_tantivy_rule() {
             }
         }
         let max = [1, 5, 20, 150][i % 4];
-        let got = fragments(&a, &text, &marks, max);
+        let got = fragments(toks.iter().cloned(), &marks, max);
         // the events of R7: each mark, and each token outside every mark, in (start, end) order
         let mut events: Vec<(usize, usize, Option<f32>)> = marks.iter().map(|(r, s)| (r.start, r.end, Some(*s))).collect();
         events.extend(toks.iter().filter(|t| !t.is_empty() && !marks.iter().any(|(m, _)| t.start < m.end && m.start < t.end)).map(|t| (t.start, t.end, None)));
@@ -334,29 +334,36 @@ fn fragments_equal_tantivy_rule() {
     assert!(checked == 3_000 && kept > 3_000, "{kept} fragments kept");
 }
 
+/// `fragments` over `text`'s tokens (the ranges `Highlights::tokens` holds for a highlighted value).
+fn frags(a: &Analyzer, text: &str, marks: &[(Range<usize>, f32)], max: usize) -> Vec<Fragment> {
+    let mut toks = Vec::new();
+    a.for_each_token(text, |_, r, _| toks.push(r));
+    fragments(toks, marks, max)
+}
+
 #[test]
 fn window_is_bytes() {
     let a = analyzer("standard");
-    let f = fragments(&a, "éé apple", &[(5..10, 1.0)], 8);
+    let f = frags(&a, "éé apple", &[(5..10, 1.0)], 8);
     assert_eq!(fragment_html("éé apple", best_fragment(&f).unwrap(), "<b>", "</b>"), "<b>apple</b>");
 }
 
 #[test]
 fn html_escapes_five() {
     let text = "a<b &x \"c\" 'd' apple";
-    let f = fragments(&ws(), text, &[(text.len() - 5..text.len(), 1.0)], 150);
+    let f = frags(&ws(), text, &[(text.len() - 5..text.len(), 1.0)], 150);
     assert_eq!(fragment_html(text, best_fragment(&f).unwrap(), "<b>", "</b>"), "a&lt;b &amp;x &quot;c&quot; &#x27;d&#x27; <b>apple</b>");
 }
 
 #[test]
 fn touching_marks_stay_two() {
-    let f = fragments(&ws(), "ab", &[(0..1, 1.0), (1..2, 1.0)], 150);
+    let f = frags(&ws(), "ab", &[(0..1, 1.0), (1..2, 1.0)], 150);
     assert_eq!(fragment_html("ab", best_fragment(&f).unwrap(), "<b>", "</b>"), "<b>a</b><b>b</b>");
 }
 
 #[test]
 fn overlapping_marks_merge_scores() {
-    let f = fragments(&ws(), "abc", &[(0..2, 0.5), (1..3, 0.25)], 150);
+    let f = frags(&ws(), "abc", &[(0..2, 0.5), (1..3, 0.25)], 150);
     assert_eq!(f, [Fragment { range: 0..3, score: 0.75, marks: vec![(0..3, 0.75)] }]);
 }
 
