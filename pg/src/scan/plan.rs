@@ -730,6 +730,23 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         if added && single && forced != MultiForm::Auto {
             (*rel).pathlist = std::ptr::null_mut();
         }
+        // Task 19 (spec "Top-k"): the query's order where a plan supplies it — score descending
+        // by NRA (an intersect with no probed source) or TA (a union), or column keys all in one
+        // driving source (that source streams in their order; Postgres sorts each group by score)
+        let score_pk = PgList::<pg_sys::PathKey>::from_pg((*root).query_pathkeys).get_ptr(0).filter(|&pk| score_desc(pk, rel));
+        let nra_ok = score_pk.is_some() && {
+            let texts = crate::scan::pred::const_texts(&built);
+            multi::nra_applies(tree, &texts.iter().map(|t| Some(t.as_str())).collect::<Vec<_>>())
+        };
+        let column_keys = |k: u8| -> Option<(Vec<SortKey>, Vec<String>, *mut pg_sys::List)> {
+            let (keys, names, pks) = supported_pathkeys(root, rel, indexes[k as usize], &descs[keep[k as usize]])?;
+            let n = keys.iter().position(|k| *k == SortKey::Score).unwrap_or(keys.len());
+            let mut l = PgList::<pg_sys::PathKey>::new();
+            PgList::<pg_sys::PathKey>::from_pg(pks).iter_ptr().take(n).for_each(|p| l.push(p));
+            (n > 0).then(|| (keys[..n].to_vec(), names[..n].to_vec(), l.into_pg()))
+        };
+        // an index a probe may compute values of under a policy (review RLS 1)
+        let plain = |k: u8| (*rte).securityQuals.is_null() || ((*indexes[k as usize]).indexprs.is_null() && (*indexes[k as usize]).indpred.is_null());
         for mut m in plans {
             // the bitmaps this plan reads are its custom_paths, in source order
             let mut children = Vec::new();
@@ -741,11 +758,22 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             }
             let mut tree = tree.clone();
             tree.implied = multi::implied_for(&tree, &m.form, &m.sources);
-            let (startup, total, rows) = crate::scan::cost::multi_cost(root, rel, &tree, &built.leaf_exprs, &m, &indexes, &costs, base.score_used());
+            let (startup, total, rows) = crate::scan::cost::multi_cost(root, rel, &tree, &built.leaf_exprs, &m, &indexes, &costs, false);
             warn(format!("the ==> predicates combine {}: {}", names.join(", "), match &m.form {
                 Form::Intersect { driving } => format!("intersect driven by {}", driving.iter().map(|&k| names[k as usize].clone()).collect::<Vec<_>>().join(", ")),
                 Form::Union => "union".into(),
             }));
+            let ordered = match (&m.form, score_pk) {
+                (Form::Intersect { .. }, Some(pk)) if nra_ok && m.probed(&tree).is_empty() => Some((MultiPlan { nra: true, ..m.clone() }, vec![SortKey::Score], vec!["score DESC".to_string()], list1(pk))),
+                // TA probes every stream for the rows the others return
+                (Form::Union, Some(pk)) if nra_ok && multi::atoms_hold_every_leaf(&tree, &m.sources) && m.streamed(&tree).iter().all(|&k| plain(k)) => Some((MultiPlan { nra: true, ..m.clone() }, vec![SortKey::Score], vec!["score DESC".to_string()], list1(pk))),
+                (Form::Intersect { driving }, None) => driving.iter().copied().filter(|&k| matches!(m.sources[k as usize], Source::Index { .. })).find_map(|k| column_keys(k).map(|(keys, names, pks)| (MultiPlan { key_source: Some(k), ..m.clone() }, keys, names, pks))),
+                _ => None,
+            };
+            if let Some((om, keys, key_names, pks)) = ordered {
+                let (startup, total, rows) = crate::scan::cost::multi_cost(root, rel, &tree, &built.leaf_exprs, &om, &indexes, &costs, true);
+                add_path_with(rel, Private { keys, key_names, tree: tree.clone(), multi: Some(om), ..base.clone() }, &built, pks, rows, (startup, total), lateral, &children);
+            }
             add_path_with(rel, Private { tree, multi: Some(m), ..base.clone() }, &built, std::ptr::null_mut(), rows, (startup, total), lateral, &children);
         }
         if added || single {
@@ -1041,6 +1069,18 @@ pub(crate) unsafe fn is_score_of(e: *mut pg_sys::Node, rel: *mut pg_sys::RelOptI
                 && (*a.cast::<pg_sys::Var>()).varattno == pg_sys::SelfItemPointerAttributeNumber as i16
         })
     }
+}
+
+/// Whether `pk` is this relation's score, descending.
+unsafe fn score_desc(pk: *mut pg_sys::PathKey, rel: *mut pg_sys::RelOptInfo) -> bool {
+    // SAFETY: a planner PathKey and its equivalence class.
+    unsafe { descending(pk) && PgList::<pg_sys::EquivalenceMember>::from_pg((*(*pk).pk_eclass).ec_members).iter_ptr().any(|m| is_score_of((*m).em_expr.cast(), rel)) }
+}
+
+fn list1(pk: *mut pg_sys::PathKey) -> *mut pg_sys::List {
+    let mut l = PgList::<pg_sys::PathKey>::new();
+    l.push(pk);
+    l.into_pg()
 }
 
 /// The prefix of the query's sort keys this scan supplies (at most 3): score descending, or a

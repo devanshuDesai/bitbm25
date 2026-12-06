@@ -337,6 +337,89 @@ unsafe fn path_indexes(p: *mut pg_sys::Path, out: &mut Vec<pg_sys::Oid>) {
     }
 }
 
+/// The least f32 at or above `x`.
+fn round_up(x: f64) -> f32 {
+    let f = x as f32;
+    if f64::from(f) < x { f.next_up() } else { f }
+}
+
+/// Σ f64(next_up(last_s)) over the sources, × (1 + (n + 1)·2^-52), n the plan's leaf count,
+/// rounded toward +∞ to f32: never below the rounded score of any row it bounds (spec "Top-k").
+pub(crate) fn bound_of(lasts: &[f32], n_leaves: usize) -> f32 {
+    let sum: f64 = lasts.iter().map(|&l| f64::from(l.next_up())).sum();
+    round_up(sum * (1.0 + (n_leaves as f64 + 1.0) * f64::EPSILON))
+}
+
+/// Whether a query scores some term with a negative weight (any boost below zero: nested boosts
+/// multiply, and refusing the sign of one factor is the simple safe side).
+fn negative_query(q: &bitbm25::Query) -> bool {
+    use bitbm25::Query;
+    match q {
+        Query::Boost(q, w) => *w < 0.0 || negative_query(q),
+        Query::And(v) | Query::Or(v) | Query::AtLeast { kids: v, .. } => v.iter().any(negative_query),
+        Query::Not(q) => negative_query(q),
+        // terms, patterns and spans (whose slots hold terms) score with the boosts above them;
+        // an unscored query scores nothing
+        _ => false,
+    }
+}
+
+/// Whether an engine predicate holds a leaf scoring below zero: a negative constant or boost
+/// (ruling 19: found at execution, the scan collects and sorts instead of NRA or TA).
+pub(crate) fn negative(p: &bitbm25::Pred) -> bool {
+    use bitbm25::{Pred, Weighting};
+    match p {
+        Pred::Leaf { query, weight, .. } => matches!(weight, Weighting::Constant(c) if *c < 0.0) || negative_query(query),
+        Pred::And(v) | Pred::Or(v) | Pred::DisMax(v) => v.iter().any(negative),
+        Pred::Not(c) => negative(c),
+        _ => false,
+    }
+}
+
+/// Planning (spec "Top-k"): no DisMax whose children lie in different sources, every
+/// LeafEntry.weight ≥ 0, and every constant query text (`const_texts`) parses with no negative
+/// boost or constant (a text that doesn't parse: no; the scan raises its error); a non-constant
+/// text is decided at execution (ruling 19). Texts parse with a whitespace analyzer: a boost is
+/// syntax, and no word it boosts is dropped as a stopword would be.
+pub(crate) fn nra_applies(tree: &Tree, const_texts: &[Option<&str>]) -> bool {
+    fn sources(p: &PlanPred, tree: &Tree, out: &mut Vec<u8>) {
+        match p {
+            PlanPred::Leaf(i) | PlanPred::Absent(i) => out.push(tree.leaves[*i as usize].source),
+            PlanPred::And(v) | PlanPred::Or(v) | PlanPred::DisMax(v) => v.iter().for_each(|c| sources(c, tree, out)),
+            PlanPred::Not(c) => sources(c, tree, out),
+            _ => {}
+        }
+    }
+    fn cross(p: &PlanPred, tree: &Tree) -> bool {
+        match p {
+            PlanPred::DisMax(v) => {
+                let mut s = Vec::new();
+                sources(p, tree, &mut s);
+                s.windows(2).any(|w| w[0] != w[1]) || v.iter().any(|c| cross(c, tree))
+            }
+            PlanPred::And(v) | PlanPred::Or(v) => v.iter().any(|c| cross(c, tree)),
+            PlanPred::Not(c) => cross(c, tree),
+            _ => false,
+        }
+    }
+    let ok = |t: &str| match bitbm25::Query::parse_tin_leaf(&bitbm25::Analyzer::whitespace(), bitbm25::PositionGaps::Collapse, t, &bitbm25::TinqlOptions::default()) {
+        Ok((q, w)) => !negative_query(&q) && !matches!(w, bitbm25::Weighting::Constant(c) if c < 0.0),
+        Err(_) => false,
+    };
+    !cross(&tree.pred, tree) && tree.leaves.iter().all(|l| l.weight >= 0.0) && const_texts.iter().flatten().all(|t| ok(t))
+}
+
+/// Union TA's probes and bounds need every leaf in its source's atoms (a leaf under a NOT of
+/// more than itself isn't one: a row its source doesn't return may hold it TRUE).
+pub(crate) fn atoms_hold_every_leaf(tree: &Tree, sources: &[Source]) -> bool {
+    numbers(sources.len()).all(|k| {
+        let atoms: Vec<PlanPred> = union_atoms(tree, k, sources).collect();
+        let mut all = Vec::new();
+        leaves_of(&tree.pred, tree, k, &mut all);
+        all.iter().all(|l| atoms.contains(l))
+    })
+}
+
 /// Whether `rel` has an index a bitmap source may read: not bitbm25, with bitmap scans, its
 /// predicate (if partial) implied by the query.
 pub(crate) unsafe fn probe_indexes(rel: *mut pg_sys::RelOptInfo) -> bool {

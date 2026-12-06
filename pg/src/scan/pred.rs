@@ -1175,6 +1175,24 @@ pub(crate) unsafe fn btree_cmp(op: pg_sys::Oid, ty: pg_sys::Oid) -> Option<CmpOp
     }
 }
 
+/// The constant query texts of the tree's leaves (each element of an `==> ANY` array), for
+/// planning's top-k test (`multi::nra_applies`); a text known only at execution is left out.
+pub(crate) unsafe fn const_texts(b: &Built) -> Vec<String> {
+    let mut out = Vec::new();
+    for l in b.tree.leaves.iter().filter(|l| l.in_tree) {
+        let Some(&e) = b.exprs.get(l.query as usize) else { continue };
+        // SAFETY: the tree's own expressions.
+        unsafe {
+            if l.array {
+                out.extend(const_text_array(e).unwrap_or_default());
+            } else {
+                out.extend(const_text(e));
+            }
+        }
+    }
+    out
+}
+
 unsafe fn const_text(n: *mut pg_sys::Node) -> Option<String> {
     // SAFETY: a Const of a text-like type.
     unsafe {

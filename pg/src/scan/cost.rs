@@ -354,7 +354,7 @@ pub(crate) unsafe fn source_selectivity(root: *mut pg_sys::PlannerInfo, rel: *mu
 /// candidates multiply the driving selectivities (intersect) or add them, capped at the table's
 /// rows (union). Collected before the first row: startup = total.
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn multi_cost(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, tree: &crate::scan::pred::Tree, leaf_exprs: &[*mut pg_sys::Node], plan: &crate::scan::multi::MultiPlan, indexes: &[*mut pg_sys::IndexOptInfo], costs: &[(f64, f64)], _scored: bool) -> (f64, f64, f64) {
+pub(crate) unsafe fn multi_cost(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, tree: &crate::scan::pred::Tree, leaf_exprs: &[*mut pg_sys::Node], plan: &crate::scan::multi::MultiPlan, indexes: &[*mut pg_sys::IndexOptInfo], costs: &[(f64, f64)], ordered: bool) -> (f64, f64, f64) {
     use crate::scan::multi::Form;
     // SAFETY: the planner's structures and cost GUCs.
     unsafe {
@@ -394,7 +394,15 @@ pub(crate) unsafe fn multi_cost(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys
         let probed: usize = plan.probed(tree).iter().map(|&k| tree.leaves.iter().filter(|l| l.source == k && l.in_tree).count()).sum();
         let heap = pg_sys::index_pages_fetched(cand, (*rel).pages, (*rel).pages as f64, root) * pg_sys::random_page_cost + cand * pg_sys::cpu_tuple_cost;
         let total = search + heap + cand * c_probe() * probed as f64;
-        (total, total, (*rel).rows.clamp(1.0, cand))
+        if !ordered {
+            return (total, total, (*rel).rows.clamp(1.0, cand));
+        }
+        // an ordered plan (Task 19) streams: its first row after one ranked pass of each stream
+        // (a LIMIT pays a fraction of the rest); reading every row takes a pass per refill (the
+        // cursor's batch grows 8x), and a TA probes each row seen in the other streams
+        let passes = 1.0 + (cand / 10.0).max(1.0).log(8.0).ceil();
+        let ta = if matches!(plan.form, Form::Union) { cand * c_probe() * tree.leaves.iter().filter(|l| l.in_tree).count() as f64 } else { 0.0 };
+        (search, search * passes + heap + cand * c_probe() * probed as f64 + ta, (*rel).rows.clamp(1.0, cand))
     }
 }
 

@@ -857,6 +857,10 @@ unsafe fn start_multi(heap: pg_sys::Relation, estate: *mut pg_sys::EState, inner
         let probed = if scores { plan.probed(&tree) } else { Vec::new() };
         let heap_oid = (*inner.heap).rd_id;
         let (mut searched, mut probes) = (Vec::new(), Vec::new());
+        // top-k (Task 19): a union's streams are each probed for the rows the others return; a
+        // negative weight found here makes it collect and sort instead (ruling 19)
+        let union = matches!(plan.form, crate::scan::multi::Form::Union);
+        let (mut ta_probes, mut negative) = (Vec::new(), false);
         let mut all: Vec<u8> = streamed.iter().chain(&probed).copied().collect();
         all.sort();
         for k in all {
@@ -875,9 +879,19 @@ unsafe fn start_multi(heap: pg_sys::Relation, estate: *mut pg_sys::EState, inner
             let sub = crate::scan::pred::Tree { pred, leaves: tree.leaves.clone(), residuals: tree.residuals.clone(), implied: Vec::new() };
             let (pred, _, engine_idx, texts) = engine_pred(&sub, inner.values.as_ref().unwrap(), &desc, &schema, &impure, &inner.carets, inner.estate, Some((heap_oid, (*index).rd_id)), Some(k));
             if streamed.contains(&k) {
+                negative |= crate::scan::multi::negative(&pred);
+                if plan.nra && union {
+                    let sub = crate::scan::pred::Tree { pred: tree.source_pred(k), leaves: tree.leaves.clone(), residuals: tree.residuals.clone(), implied: Vec::new() };
+                    let (ppred, _, pidx, ptexts) = engine_pred(&sub, inner.values.as_ref().unwrap(), &desc, &schema, &impure, &inner.carets, inner.estate, Some((heap_oid, (*index).rd_id)), Some(k));
+                    let stats = Search::in_schema(schema.clone(), parts.clone(), ppred.clone()).and_then(|s| s.stats()).unwrap_or_else(|e| ptexts.raise(e));
+                    ta_probes.push(crate::scan::matcher::BatchSource { index, desc: desc.clone(), schema: schema.clone(), pred: ppred, stats, engine_idx: pidx });
+                }
                 let mut search = Search::in_schema(schema, parts, pred).unwrap_or_else(|e| texts.raise(e)).interrupt(crate::diag::engine_interrupt);
                 if scores {
                     search = search.with_contributions();
+                }
+                if plan.key_source == Some(k) {
+                    search = search.order(inner.private.keys.clone()).unwrap_or_else(|e| texts.raise(e));
                 }
                 searched.push(crate::scan::multi_exec::Searched { src: k, search, engine_idx });
             } else {
@@ -896,7 +910,11 @@ unsafe fn start_multi(heap: pg_sys::Relation, estate: *mut pg_sys::EState, inner
         let n = tree.leaves.len();
         inner.engine_idx = vec![None; n];
         inner.arrays = (0..n).map(|i| array_state(&tree, inner.values.as_ref().unwrap(), i)).collect();
-        let m = crate::scan::multi_exec::merge(heap, estate, &tree, &plan.form, searched, bitmaps, probes, leaves, scores);
+        let m = match plan.key_source {
+            _ if plan.nra && !negative => crate::scan::multi_exec::top_k(heap, estate, &tree, &plan.form, searched, bitmaps, ta_probes),
+            Some(key) => crate::scan::multi_exec::keyed(heap, estate, &tree, key, searched, bitmaps, probes, leaves, scores),
+            None => crate::scan::multi_exec::merge(heap, estate, &tree, &plan.form, searched, bitmaps, probes, leaves, scores, plan.nra),
+        };
         inner.multi_done = Some((m.read.clone(), m.probes, m.pages.clone()));
         inner.mode = Some(Mode::Multi(Box::new(m)));
     }
@@ -1093,6 +1111,10 @@ unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {
             let inner = &mut *(*s).inner;
             if let Some(Mode::Matcher(b)) = &mut inner.mode {
                 b.close();
+            }
+            // a top-k or keyed scan counts its reads as it goes: keep the last scan's
+            if let Some(Mode::Multi(_)) = &inner.mode {
+                inner.multi_done = multi_counts(inner);
             }
             (inner.mode, inner.values, inner.desc, inner.threshold) = (None, None, None, None);
             inner.source_descs.iter_mut().for_each(|d| *d = None);

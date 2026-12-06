@@ -1052,8 +1052,11 @@ mod tests {
 
     /// Rows and scores of `w` on m under each form (forced where it applies) against m1's
     /// single-index plan: the same rows, each score bit for bit when `exact`, else within an ulp.
-    fn every_form_as_one_index(w: &str, exact: bool) {
+    /// Task 19: where `ORDER BY score DESC LIMIT 10` plans no Sort (top-k), its rows equal the
+    /// collected form's, bit for bit, ties in id order. Returns the top-k plans checked.
+    fn every_form_as_one_index(w: &str, exact: bool) -> usize {
         let want = id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM m1 WHERE {w}"));
+        let mut top_k = 0;
         for form in ["auto", "intersect", "union", "matcher"] {
             Spi::run(&format!("SET bitbm25.debug_multi_index = '{form}'")).unwrap();
             let got = id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM m WHERE {w}"));
@@ -1062,8 +1065,14 @@ mod tests {
                 let d = a.1.to_bits().abs_diff(b.1.to_bits());
                 assert!(d == 0 || (!exact && d <= 1), "{form}: {w}: row {} scores {} and {}", a.0, a.1, b.1);
             }
+            let q = format!("SELECT id, bitbm25.score(ctid) FROM m WHERE {w} ORDER BY 2 DESC LIMIT 10");
+            if !sorted_above(&explain(&q)) {
+                assert_eq!(ordered(&q), ordered(&format!("SELECT id, bitbm25.score(ctid) FROM m WHERE {w} ORDER BY bitbm25.score(ctid) + 0::real DESC, id LIMIT 10")), "{form} top-k: {w}");
+                top_k += 1;
+            }
         }
         Spi::run("RESET bitbm25.debug_multi_index").unwrap();
+        top_k
     }
 
     /// Tasks 16-17: every form, on the fixed shapes and 200 random trees (seed 31), equals the
@@ -1071,7 +1080,8 @@ mod tests {
     #[pg_test]
     fn several_indexes_equal_one_index() {
         multi_tables();
-        Spi::run("SET client_min_messages = warning").unwrap();
+        Spi::run("SET client_min_messages = warning; SET enable_sort = off").unwrap();
+        let mut top_k = 0;
         for (w, exact) in [
             ("title ==> 'w1' AND body ==> 'w2'", true),
             ("title ==> 'w1' OR body ==> 'w2' OR note ==> 'w3'", true),
@@ -1087,17 +1097,18 @@ mod tests {
             ("title ==> 'w1' AND (NOT (body ==> ANY ('{}'::text[])) OR body ==> 'w2')", true),
             ("title ==> 'w1' AND body ==> ANY (ARRAY['w2', NULL]) IS NOT FALSE", true),
         ] {
-            every_form_as_one_index(w, exact);
+            top_k += every_form_as_one_index(w, exact);
         }
         let mut r = Rng(31);
         let mut n = 0;
         while n < 200 {
             let w = random_where(&mut r, 3);
             if w.contains("==>") {
-                every_form_as_one_index(&w, false);
+                top_k += every_form_as_one_index(&w, false);
                 n += 1;
             }
         }
+        assert!(top_k >= 100, "top-k plans checked: {top_k}");
     }
 
     /// Task 17: a union's row that a source didn't return has that source's leaves FALSE or
@@ -1385,5 +1396,151 @@ mod tests {
             want.sort();
             assert_eq!(got, want, "{op}{lim}");
         }
+    }
+
+    // ---- Task 19: top-k across sources (NRA and TA)
+
+    /// (id, score bits) of `sql`'s rows in the statement's order.
+    fn ordered(sql: &str) -> Vec<(i32, u32)> {
+        Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap().to_bits())).collect())
+    }
+
+    /// Whether a Sort or Incremental Sort runs above the scan.
+    fn sorted_above(e: &str) -> bool {
+        e.lines().any(|l| matches!(l.trim_start().trim_start_matches("->  "), "Sort" | "Incremental Sort"))
+    }
+
+    /// m with 30 rows duplicated (ids + 10000, after the originals in the heap) so scores tie.
+    fn tie_tables() {
+        multi_tables();
+        Spi::run("INSERT INTO m SELECT id + 10000, title, body, note FROM m WHERE id <= 30; ANALYZE m; SET client_min_messages = warning").unwrap();
+    }
+
+    fn top_text(r: &mut Rng) -> String {
+        let k = r.below(13);
+        match r.below(4) {
+            0 => format!("w{k} w{}", r.below(13)),
+            1 => format!("w{k}^2"),
+            2 => format!("w{k}^=1.5"),
+            _ => format!("w{k}"),
+        }
+    }
+
+    /// `op` of a title and a body leaf, 300 queries (seed 37), k in 1, 10, 100: the top-k scan's
+    /// rows and scores equal the collected form's (`ORDER BY score + 0 DESC, id`: no pathkeys, a Sort),
+    /// bit for bit, ties in id order.
+    fn top_k_equals_exhaustive(op: &str, form: &str) {
+        tie_tables();
+        Spi::run(&format!("SET enable_sort = off; SET bitbm25.debug_multi_index = '{form}'")).unwrap();
+        let combine = format!("Combine: {form}");
+        let mut r = Rng(37);
+        for i in 0..300 {
+            let w = format!("title ==> '{}' {op} body ==> '{}'", top_text(&mut r), top_text(&mut r));
+            let k = [1, 10, 100][i % 3];
+            let q = format!("SELECT id, bitbm25.score(ctid) FROM m WHERE {w} ORDER BY 2 DESC LIMIT {k}");
+            let e = explain(&q);
+            assert!(e.contains(&combine) && e.contains("Sort Keys: score DESC") && !sorted_above(&e), "{q}: {e}");
+            let want = ordered(&format!("SELECT id, bitbm25.score(ctid) FROM m WHERE {w} ORDER BY bitbm25.score(ctid) + 0::real DESC, id LIMIT {k}"));
+            assert_eq!(ordered(&q), want, "{q}");
+        }
+    }
+
+    #[pg_test]
+    fn nra_equals_exhaustive() {
+        top_k_equals_exhaustive("AND", "intersect");
+    }
+
+    #[pg_test]
+    fn ta_equals_exhaustive() {
+        top_k_equals_exhaustive("OR", "union");
+    }
+
+    /// A negative boost: a constant text plans the collected form with a Sort above; a parameter
+    /// advertises the order, and the scan collects and sorts itself (ruling 19). Both equal the
+    /// collected form, bit for bit.
+    #[pg_test]
+    fn negative_boost_falls_back() {
+        tie_tables();
+        let want = ordered("SELECT id, bitbm25.score(ctid) FROM m WHERE title ==> 'w1^-1' OR body ==> 'w2' ORDER BY bitbm25.score(ctid) + 0::real DESC, id LIMIT 10");
+        assert!(want.len() == 10);
+        // (`, 1`: a Sort's top-N heap keeps no order among ties)
+        let q = "SELECT id, bitbm25.score(ctid) FROM m WHERE title ==> 'w1^-1' OR body ==> 'w2' ORDER BY 2 DESC, 1 LIMIT 10";
+        let e = explain(q);
+        assert!(sorted_above(&e) && e.contains("Custom Scan (bitbm25 multi)"), "{e}");
+        assert_eq!(ordered(q), want);
+        Spi::run("SET enable_sort = off; SET plan_cache_mode = force_generic_plan; PREPARE q(text) AS SELECT id, bitbm25.score(ctid) FROM m WHERE title ==> $1 OR body ==> 'w2' ORDER BY 2 DESC LIMIT 10").unwrap();
+        let e = explain("EXECUTE q('w1^-1')");
+        assert!(!sorted_above(&e) && e.contains("Sort Keys: score DESC"), "{e}");
+        assert_eq!(ordered("EXECUTE q('w1^-1')"), want);
+        assert_eq!(ordered("EXECUTE q('w1')"), ordered("SELECT id, bitbm25.score(ctid) FROM m WHERE title ==> 'w1' OR body ==> 'w2' ORDER BY bitbm25.score(ctid) + 0::real DESC, id LIMIT 10"));
+    }
+
+    /// 20 identical rows: a tie at the cut keeps the lowest ids.
+    #[pg_test]
+    fn ties_at_the_cut() {
+        Spi::run(
+            "CREATE TABLE tt (id int, title text, body text); INSERT INTO tt SELECT g, 'a', 'b' FROM generate_series(1, 20) g;
+             CREATE INDEX tt_t ON tt USING bitbm25 (title); CREATE INDEX tt_b ON tt USING bitbm25 (body); ANALYZE tt; SET enable_sort = off",
+        )
+        .unwrap();
+        for op in ["AND", "OR"] {
+            let q = format!("SELECT id, bitbm25.score(ctid) FROM tt WHERE title ==> 'a' {op} body ==> 'b' ORDER BY 2 DESC LIMIT 5");
+            assert!(!sorted_above(&explain(&q)), "{}", explain(&q));
+            assert_eq!(ordered(&q).iter().map(|x| x.0).collect::<Vec<_>>(), [1, 2, 3, 4, 5], "{op}");
+        }
+    }
+
+    /// A dis-max across sources isn't bounded by the sources' sum: no top-k, a Sort above.
+    #[pg_test]
+    fn dismax_across_sources_no_nra() {
+        tie_tables();
+        let w = "bitbm25.disjunction_max(ARRAY[title ==> 'w1', body ==> 'w1'], 0.1)";
+        let q = format!("SELECT id, bitbm25.score(ctid) FROM m WHERE {w} ORDER BY 2 DESC, 1 LIMIT 10");
+        let e = explain(&q);
+        assert!(sorted_above(&e) && e.contains("Custom Scan (bitbm25 multi)") && !e.contains("Sort Keys: score"), "{e}");
+        let got = ordered(&q);
+        assert_eq!(got.len(), 10);
+        assert_eq!(got, ordered(&format!("SELECT id, bitbm25.score(ctid) FROM m WHERE {w} ORDER BY bitbm25.score(ctid) + 0::real DESC, id LIMIT 10")));
+    }
+
+    /// Column keys all in one driving source: that source streams in key order and the scan
+    /// advertises the column keys alone (an Incremental Sort orders each group by score).
+    #[pg_test]
+    fn column_keys_in_one_source() {
+        // (n filled at INSERT: an UPDATE before CREATE INDEX in this transaction would leave the
+        // index unusable here, `indcheckxmin`)
+        Spi::run(
+            "CREATE TABLE c (id int, title text, body text, n int);
+             INSERT INTO c SELECT g, 'x' || g % 3, 'y' || g % 5, (g * 7) % 6 FROM generate_series(1, 100) g;
+             CREATE INDEX ix_t ON c USING bitbm25 (title); CREATE INDEX ix_bn ON c USING bitbm25 (body, n);
+             ANALYZE c; SET enable_sort = off; SET client_min_messages = warning",
+        )
+        .unwrap();
+        let q = "SELECT id, bitbm25.score(ctid) FROM c WHERE title ==> 'x1' AND body ==> 'y1' ORDER BY n, 2 DESC, id LIMIT 10";
+        let e = explain(q);
+        assert!(e.contains("Incremental Sort") && e.contains("Custom Scan (bitbm25 multi)") && e.contains("Sort Keys: n"), "{e}");
+        let got = ordered(q);
+        assert!(!got.is_empty());
+        let want = Spi::connect(|c| c.select("SELECT id FROM c WHERE title = 'x1' AND body = 'y1' ORDER BY n, id LIMIT 10", None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect::<Vec<_>>());
+        // one score for every row (each field holds one term), so `2 DESC` orders nothing
+        assert_eq!(got.iter().map(|x| x.0).collect::<Vec<_>>(), want);
+        assert_eq!(got, ordered("SELECT id, bitbm25.score(ctid) FROM c WHERE title ==> 'x1' AND body ==> 'y1' ORDER BY n + 0, 2 DESC, id LIMIT 10"));
+    }
+}
+
+#[cfg(test)]
+mod unit {
+    use crate::scan::multi::bound_of;
+
+    /// The bound is the least f32 at or above the f64 sum of each last score's rounding interval
+    /// top, widened for reassociation.
+    #[test]
+    fn bound_of_cases() {
+        let b = bound_of(&[1.0, 2.0], 2);
+        let x = (f64::from(1.0f32.next_up()) + f64::from(2.0f32.next_up())) * (1.0 + 3.0 * f64::EPSILON);
+        assert!(b >= 3.0 && f64::from(b) >= x && f64::from(b.next_down()) < x, "{b}");
+        assert!(bound_of(&[0.0], 1) > 0.0);
+        assert_eq!(bound_of(&[], 1), 0.0);
+        assert_eq!(bound_of(&[f32::MAX], 1), f32::INFINITY);
     }
 }
