@@ -517,3 +517,378 @@ from position lists. `Matcher` evaluates the same program over a row's own posit
 - [ ] **Step 4:** `perl -c pg/t/030_lead_compat.pl` passes (the test itself needs `LEAD_PORT`
   and 0b's options; noted in the report).
 - [ ] **Step 5: Commit** `pg: Lead manifest and compat test for TINQL; error pages`.
+
+---
+
+## Addendum (2026-12-05): the Postgres half, after 0b
+
+> Same sub-skill as above. Branch `piece-query-language` rebased onto `found-ext-0b` `df4f7c4`
+> (0b plus 0a through `df7eec8`). This addendum does ruling 10 and the pg rows of ruling 18.
+
+**Goal:** `==>` reads TINQL per field (search analyzer, gaps, positions, max token, the fuzzy GUC);
+every new error id reaches SQL with its SQLSTATE, caret, CONTEXT and HINT, including errors found
+while a search is built; `phrase-needs-positions` names the exact switchover SQL; the SQL oracle
+checks TINQL leaves independently; the Lead manifest runs on our side.
+
+**Global constraints (addendum):** everything in the first part's list, plus:
+- `PGRX_HOME=/Volumes/ExternalData/XDG/pgrx-ql` (servers 29017/29018, tests 33017/33018);
+  `PGPORT=290$v ./check.sh $v` (`check.sh` takes `PGPORT`, commit `e7efe0d`).
+- pg files this addendum edits, per spec "File ownership": `pg/src/tinql.rs` (new),
+  `pg/src/tinql_tests.rs` (new), `pg/src/lib.rs` (two `mod` lines, one call in `_PG_init`),
+  `pg/src/scan/pred.rs` (`Inputs`, `to_engine`'s leaf arm), `pg/src/scan/exec.rs` (the parse sites,
+  `engine_pred`, the `Search::new`/`in_schema` raise sites), `pg/src/scan/count.rs` (the same),
+  `pg/src/scan/cost.rs` (its parse line), `pg/src/diag.rs` (rows, `EngineAt::Query`'s column, the
+  positions HINT), `pg/src/diag_tests.rs` (`engine_ids_mapped`), `pg/docs/errors/*` (this piece's
+  pages and their index rows), `pg/t/030_lead_compat.pl`, `pg/t/031_positions_hint.pl` (new),
+  `pg/README.md` (query text, limits, the GUC). open-search-bench branch `ql-bench` (from
+  `found-gate-0b` `a406ccf`): `bench/tinql.py` (new), `bench/sql_oracle.py` (`leaf_scores`,
+  `tokens`, `Spec`'s two new fields and `load_leaves`' call only), `tests/test_tinql_oracle.py` (new).
+- No engine (`src/`) change is planned. If one becomes necessary, the instruction-count gate runs
+  against `df4f7c4` (queries ≤ +1.0%, builds ≤ +3%). It runs once at the end either way, since the
+  rebase put this piece's engine half on top of 0a's `df7eec8`.
+
+### Rulings (addendum)
+
+19. `Inputs` gains `fields: &[bitbm25::FieldSpec]` (the schema's) and loses `analyzer_of` (its only
+    user was the leaf parse), instead of the spec's `field_spec_of` closure: a slice is the
+    smaller interface for the same data.
+20. `tinql::register_gucs()` is called from `_PG_init` (one line beside the `mod` line; the spec
+    named only the `mod` line, but a GUC is defined at load).
+21. The engine id `tinql-syntax-error` keeps 0b's mapping to our `query-syntax` (0b's Task 8
+    ruling; one id per error at the SQL level). This piece's page `tinql-syntax-error.md` is
+    folded into `query-syntax.md` and removed.
+22. SQLSTATEs as the spec's Errors section gives them: 42601 for every `tinql-*` id but
+    `tinql-unsupported-construct` (0A000, 0b's row); 54000 for limits (0b's rows).
+23. The positions HINT is computed from the catalog with SPI (`pg_get_indexdef(index, k, false)`,
+    `pg_opclass`, `pg_collation`, `attoptions`, `reloptions`, `indpred`, the tablespace), every
+    name quoted by Postgres's `quote_ident` and every option value by `quote_literal`; a jsonb
+    path field (index-level settings) turns the index-level `positions` on and pins the text
+    columns that inherited `false` to `positions = 'false'`, so no other field changes. The new
+    index is named `left(<old>, 50) || '_positions'`. The HINT ends in an SQL comment, so the
+    whole HINT pastes into psql and runs.
+24. The SQL oracle's `leaf_scores` answers every leaf through the new TINQL module (the old
+    two-shape `parse` is TINQL's `a b` / `a OR b` and goes). `Spec` gains `gaps` and
+    `transpositions` (defaults `collapse`, `False`) and `load_leaves` passes them; `random_stmt`,
+    `compare` and `make_table` are untouched (pieces 7's and 0b's).
+25. `t/030` keeps `skip_all` without `LEAD_PORT` (no Lead here); the manifest's own-side checks
+    (every `same`/`superset` line answers, `superset` equals its equivalent, `refused` and `error`
+    lines are refused) run in the pgrx suite instead (`lead_manifest_here`), so the lines are
+    exercised without Lead.
+
+### Task 10: `pg/src/tinql.rs` — the GUC and the per-field parser; parse sites switch
+
+**Files:**
+- Create: `pg/src/tinql.rs`, `pg/src/tinql_tests.rs`
+- Modify: `pg/src/lib.rs` (`mod tinql;`, `#[cfg(any(test, feature = "pg_test"))] mod tinql_tests;`,
+  `tinql::register_gucs();` in `_PG_init`), `pg/src/scan/pred.rs` (`Inputs`, `to_engine`),
+  `pg/src/scan/exec.rs` (`engine_pred`, `Inner::evaluate_leaf`'s two parses, `start`'s plain
+  path; `Inner::search_analyzer` deleted), `pg/src/scan/count.rs` (`count`'s plain path),
+  `pg/src/scan/cost.rs` (`selectivity`'s parse)
+
+**Interfaces:**
+```rust
+// pg/src/tinql.rs
+pub(crate) static FUZZY_TRANSPOSITION_COST: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(2);
+/// bitbm25.fuzzy_transposition_cost: 2 (TIN's, default) or 1 (ParadeDB's transposition_cost_one),
+/// Userset, range 1..=2 (Postgres refuses 3 with its own 22023).
+pub(crate) fn register_gucs();
+/// TINQL for one field: its search analyzer (else its analyzer), its gaps, TinqlOptions::for_field
+/// (index max token, positions) and the GUC's transpositions.
+pub(crate) fn parse(field: &bitbm25::FieldSpec, text: &str) -> std::io::Result<bitbm25::Query>;
+// pg/src/scan/pred.rs
+pub(crate) struct Inputs<'a> {
+    pub(crate) values: &'a [Option<(pg_sys::Datum, pg_sys::Oid)>],
+    pub(crate) desc: &'a Descriptor,
+    pub(crate) field_of: &'a dyn Fn(&LeafTarget) -> Option<u16>,
+    pub(crate) fields: &'a [bitbm25::FieldSpec],
+}
+```
+
+- [ ] **Step 1: Write the failing tests** in `pg/src/tinql_tests.rs` (`#[pgrx::pg_schema] mod tests`,
+  helpers `ids(sql) -> Vec<i32>` and 0b's `fields(sql)` copied from `diag_tests.rs`):
+  - `fuzzy_transposition_guc`: table `f (id int, body text)` rows `(1,'abcd'), (2,'acbd'),
+    (3,'xyz')`, index `WITH (positions = true)`. `SHOW bitbm25.fuzzy_transposition_cost` = `2`.
+    `body ==> 'abcd~1'` → `[1]` (`acbd` is a swap: 2 edits at TIN's cost); after
+    `SET bitbm25.fuzzy_transposition_cost = 1` → `[1, 2]`; `SET … = 3` → error, SQLSTATE `22023`.
+  - `literal_split_from_the_index`: index `WITH (max_token_bytes = 4)`; `body ==> 'abcdefg*'`
+    → SQLSTATE `42601`, HINT ends `See bitbm25 error tinql-literal-split.` (Task 11 adds the row;
+    until then this checks the message `the literal "abcdefg" is 7 bytes; the index cuts terms
+    at 4: shorten it below that`).
+  - `tinql_on_every_path`: table `p (id int, title text, body text, tags text[], note int)`, 60
+    rows (`body` = `'w' || (i % 7) || ' w' || (i % 5)`; `tags` = `ARRAY['w1 w2', 'w3 w4']` on
+    even ids), index `(title, body, tags) WITH (positions = true)`. For each query `"w1 w2"`,
+    `w1 NEAR/1 w2`, `w1*`, `w1 TO w2`, `* AND NOT w3`, `"w2 w3"` (on `tags`: matches under
+    `collapse`), the ids from (a) the row scan `WHERE body ==> q`, (b) `count(*)`, (c) the matcher
+    scan `WHERE body ==> q OR note < 0` (EXPLAIN shows `Mode: matcher`), (d) the per-row leaf
+    `WHERE id > 0 AND (body ==> label(id)) IS TRUE` with a VOLATILE `label` returning q, equal
+    the ids computed in SQL from the row texts by hand-written predicates.
+  - `preserve_arrays_in_query_and_index`: as above with `position_gaps = 'preserve'`:
+    `tags ==> '"w2 w3"'` → `[]` (100 positions apart), `tags ==> 'w2 NEAR/150 w3'` → even ids.
+- [ ] **Step 2: Run** `PGRX_HOME=… cargo pgrx test pg18 tinql_tests` — the GUC tests fail
+  (`unrecognized configuration parameter`), `literal_split_from_the_index` fails (no error: the
+  default options carry no max token).
+- [ ] **Step 3: Implement.** `parse`:
+  ```rust
+  let mut o = bitbm25::TinqlOptions::for_field(field);
+  o.fuzzy_transpositions = FUZZY_TRANSPOSITION_COST.get() == 1;
+  bitbm25::Query::parse_tin_field(field.search_analyzer.as_ref().unwrap_or(&field.analyzer), field.gaps, text, &o)
+  ```
+  Call sites: `to_engine` → `crate::tinql::parse(&inp.fields[field as usize], text)?`;
+  `engine_pred`'s pre-parse → `crate::tinql::parse(&schema.fields[f as usize], &text)` and
+  `Inputs { .., fields: &schema.fields }`; `evaluate_leaf` (both) →
+  `crate::tinql::parse(&self.schema.as_ref().unwrap().fields[field as usize], &text)`; `start`'s
+  plain path and `count`'s plain path → `crate::tinql::parse(&schema.fields[0], text)`; `cost.rs`
+  → `let Ok(q) = crate::tinql::parse(f, text) else { return None };`. `testing.rs`'s test
+  helpers keep `parse_tin` (test-only, index analyzer).
+- [ ] **Step 4: Run** `PGPORT=29018 ./check.sh 18` — all pass.
+- [ ] **Step 5: Commit** `pg: TINQL per field (search analyzer, gaps, positions, max token) and bitbm25.fuzzy_transposition_cost`.
+
+### Task 11: the new ids in `ENGINE_IDS`, their pages and the catalog index
+
+**Files:**
+- Modify: `pg/src/diag.rs` (`ENGINE_IDS`), `pg/src/diag_tests.rs` (`engine_ids_mapped`),
+  `pg/src/tinql_tests.rs`, `pg/docs/errors/README.md`, `pg/docs/errors/query-syntax.md`,
+  `pg/docs/errors/tinql-bad-range-bound.md`; delete `pg/docs/errors/tinql-syntax-error.md`
+
+Rows (engine id = our id; SQLSTATE; HINT):
+| id | SQLSTATE | HINT |
+|---|---|---|
+| `tinql-empty` | 42601 | Remove the empty phrase or list, or put a word inside it. |
+| `tinql-number-out-of-range` | 42601 | Use a number at most 4294967295. |
+| `tinql-wildcard-in-range` | 42601 | Range bounds are plain terms: remove the wildcard, or use MATCHES with a regex over whole terms. |
+| `tinql-bad-range-bound` | 42601 | A range bound must be one term after analysis (the message lists what it became): pick one of those terms as the bound, or use MATCHES with a regex over whole terms. |
+| `tinql-bad-regex` | 42601 | Fix the regex where the message says; MATCHES takes the regex crate's syntax and matches whole terms. |
+| `tinql-literal-split` | 42601 | Shorten the pattern's literal below the index's max_token_bytes. |
+| `tinql-match-all-in-span` | 42601 | * matches documents, not positions: put a term, phrase or list there; to exclude documents write * AND NOT x. |
+| `tinql-unsupported-construct` (row exists; HINT replaced) | 0A000 | Not available in this version: remove ^N; write AT LEAST n OF [...] as an OR of the ALL OF combinations, or drop it. |
+
+- [ ] **Step 1: Write the failing tests:**
+  - `engine_ids_mapped` also collects ids from the engine's `err("<id>"` calls (`src/tin.rs`'s
+    helper) and asserts `(ours, SQLSTATE)` for the seven new rows: `("tinql-empty", "tinql-empty",
+    ERRCODE_SYNTAX_ERROR)`, … `("tinql-match-all-in-span", …, ERRCODE_SYNTAX_ERROR)`.
+  - `tinql_errors_have_ids` (pgrx, `tinql_tests.rs`), table `e (body text)` index
+    `WITH (positions = true, max_token_bytes = 4)`; for each `(query, sqlstate, id, context)`:
+    `'""'` 42601 tinql-empty `character 1: ""`; `'a~4294967296'` 42601
+    tinql-number-out-of-range `character 2: a~4294967296`; `'ab* TO c'` 42601
+    tinql-wildcard-in-range `character 1: ab*`; `'MATCHES ('` 42601 tinql-bad-regex
+    `character 9: MATCHES (`; `'abcdefg*'` 42601 tinql-literal-split `character 1: abcdefg*`;
+    `'a NEAR/3 *'` 42601 tinql-match-all-in-span `character 10: a NEAR/3 *`; `'a^2'` 0A000
+    tinql-unsupported-construct; `'NOT a'` 42601 query-syntax. Each: `f[0]` the SQLSTATE,
+    `f[3]` ends `See bitbm25 error <id>.`, `f[4]` contains the CONTEXT text, `(f[5], f[6])` =
+    `("e", "e_idx")`. `tinql-bad-range-bound` needs a splitting tokenizer: a second index
+    `e2 (body text)` with the default `unicode` tokenizer, `'wi-fi TO z'` → `character 1: wi-fi`.
+- [ ] **Step 2: Run** `cargo pgrx test pg18 engine_ids_mapped tinql_errors_have_ids` — both fail
+  (unmapped ids; ids fall back to `query-syntax`).
+- [ ] **Step 3: Implement** the rows. Pages: index rows in `README.md` for the seven pages
+  (SQLSTATE 42601, one-line summaries); `query-syntax.md` takes `tinql-syntax-error.md`'s causes
+  and fixes (that file is deleted); `tinql-bad-range-bound.md` says the message (not DETAIL) lists
+  the terms and drops the `bitbm25.explain_query` reference (no such function).
+- [ ] **Step 4: Run** `PGPORT=29018 ./check.sh 18` — all pass (`every_error_id_has_page`
+  included).
+- [ ] **Step 5: Commit** `pg: TINQL error ids with their SQLSTATEs, HINTs and pages`.
+
+### Task 12: errors found while a search is built point at their leaf
+
+**Files:**
+- Modify: `pg/src/diag.rs` (`leaf_of`), `pg/src/scan/exec.rs` (`engine_pred` returns the leaves'
+  texts; `start`'s `Search::new` and `Search::in_schema` raise sites), `pg/src/scan/count.rs`
+  (`pred_for`, `count` and `aggregate`'s sites), `pg/src/tinql_tests.rs`
+
+**Interfaces:**
+```rust
+// pg/src/diag.rs
+/// The engine's leaf number an error names (`("leaf", n)` in its values), if any.
+pub(crate) fn leaf_of(e: &std::io::Error) -> Option<usize>;
+// pg/src/scan/exec.rs
+/// The engine leaves' texts by the engine's leaf number, to raise a search's build error at the
+/// text of the leaf it names.
+pub(crate) struct LeafTexts { texts: Vec<(String, i32 /* caret location */, u16 /* field */)>, estate: *mut pg_sys::EState, relation: Option<(pg_sys::Oid, pg_sys::Oid)> }
+impl LeafTexts { pub(crate) fn raise(&self, e: std::io::Error) -> ! }  // EngineAt::Query at the named leaf, else Other
+pub(crate) fn engine_pred(..same arguments..) -> (bitbm25::Pred, BTreeSet<u16>, Vec<Option<usize>>, LeafTexts);
+```
+The texts are the ones `engine_pred` already builds for its pre-parse (no new allocation per
+leaf beyond keeping them); the caret is computed only when raising (0b's rule).
+
+- [ ] **Step 1: Write the failing tests** (`tinql_tests.rs`):
+  - `build_error_at_its_leaf`: `b2 (title text, body text)`, index `(title, body)` (no positions),
+    one row; `fields("SELECT * FROM b2 WHERE title ==> 'x' AND body ==> '\"a b\"'")` → `f[0]`
+    `55000`, `f[4]` contains `bitbm25 query text, character 1: "a b"`, `(f[5], f[6])` =
+    `("b2", "b2_idx")`.
+  - `plain_path_error_at_its_leaf`: one-field `b1 (body text)` without positions:
+    `body ==> '"a b"'` → the same CONTEXT and names (the plain path's `Search::new`).
+  - `expansion_limit_at_its_pattern`: `b3 (body text)`, one row of 70,000 distinct terms
+    (`string_agg('x' || g, ' ')`), index `WITH (tokenizer = 'whitespace')`:
+    `body ==> 'y OR x*'` → SQLSTATE `54000`, id `query-too-many-terms`, CONTEXT
+    `character 6: y OR x*`.
+  - `count_error_at_its_leaf`: `SELECT count(*) FROM b2 WHERE title ==> 'x' AND body ==> '"a b"'`
+    (the count scan) → the same CONTEXT.
+- [ ] **Step 2: Run** — they fail (`f[4]` has no `bitbm25 query text`; no table names).
+- [ ] **Step 3: Implement.** `leaf_of`: `bitbm25::diagnostic(e)` → `Refused { values }` →
+  the `"leaf"` value parsed. `engine_pred` fills `texts[j]` for engine leaf `j =
+  engine_idx[i]`. `start`: plain path `Search::new(..).unwrap_or_else(|e| raise_engine(e,
+  inner.at(&text, 0)))`; general path `Search::in_schema(..)` (row and matcher-stats sites) →
+  `.unwrap_or_else(|e| texts.raise(e))`. `count.rs`: `pred_for` returns the `LeafTexts`; its
+  `in_schema` sites raise through it; the plain path raises at its `at` (`EngineAt` derives
+  `Clone, Copy`).
+- [ ] **Step 4: Run** `PGPORT=29018 ./check.sh 18` — all pass.
+- [ ] **Step 5: Commit** `pg: a search's build errors raised at their leaf's text (caret, CONTEXT, index)`.
+
+### Task 13: `phrase-needs-positions` names the switchover from the catalog
+
+**Files:**
+- Modify: `pg/src/diag.rs` (`LeafColumn`, `EngineAt::Query.column`, `IndexDef`, `switchover`,
+  `positions_hint`, `raise_engine`'s HINT), `pg/src/diag_tests.rs` (unit `switchover_text`),
+  every `EngineAt::Query` construction (`exec.rs` `Inner::at`, `engine_pred`, `LeafTexts::raise`;
+  `count.rs`'s plain path; `testing.rs` with `column: None`), `pg/docs/errors/phrase-needs-positions.md`
+- Create: `pg/t/031_positions_hint.pl`
+
+**Interfaces:**
+```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeafColumn { Text(i16 /* index column, 1-based */), Json }
+pub(crate) enum EngineAt<'a> {
+    Query { text: &'a str, cursor: i32, relation: Option<(pg_sys::Oid, pg_sys::Oid)>, column: Option<LeafColumn> },
+    Other,
+}
+/// An index as the switchover rebuilds it, every name and value quoted by Postgres.
+pub(crate) struct IndexDef {
+    pub(crate) old: String,            // schema-qualified, quoted
+    pub(crate) schema: String,         // quoted
+    pub(crate) new: String,            // quoted, unqualified
+    pub(crate) table: String,          // schema-qualified, quoted
+    pub(crate) columns: Vec<IndexColumn>,
+    pub(crate) options: Vec<(String, String)>, // reloptions: name, quoted value
+    pub(crate) tablespace: Option<String>,
+    pub(crate) predicate: Option<String>,
+}
+pub(crate) struct IndexColumn { pub(crate) def: String /* key, COLLATE, opclass */, pub(crate) options: Vec<(String, String)>, pub(crate) text: bool /* takes `positions` */ }
+pub(crate) fn switchover(d: &IndexDef, column: LeafColumn) -> String;
+pub(crate) fn positions_hint(index: pg_sys::Oid, column: LeafColumn) -> String; // SPI over the catalog, then switchover
+```
+`switchover` output, one line:
+`CREATE INDEX CONCURRENTLY <new> ON <table> USING bitbm25 (<def> [(<k> = <v>, …)], …) WITH (<options but retired>, retired = 'true')[ TABLESPACE <ts>][ WHERE <pred>]; BEGIN; ALTER INDEX <schema>.<new> SET (retired = false); ALTER INDEX <old> SET (retired = true); COMMIT; DROP INDEX CONCURRENTLY <old>; -- a copy of the index with positions on this field, built beside it and swapped in`
+— the target text column's options without `positions`, then `positions = 'true'`; for `Json`,
+`positions = 'true'` among the index options (replacing one) and `positions = 'false'` on every
+`text` column without its own `positions`. Without a relation or column (test helpers), 0b's
+generic HINT stays.
+
+- [ ] **Step 1: Write the failing tests:**
+  - unit `switchover_text` (`diag_tests.rs`, no Postgres): an `IndexDef` with columns
+    `title x.bitbm25_text_ops` and `body x.bitbm25_text_ops` (options `k1 = '2'`,
+    `positions = 'false'`), options `b = '0.5'`, `retired = 'false'`, predicate `(id > 0)`:
+    `switchover(&d, LeafColumn::Text(2))` =
+    `CREATE INDEX CONCURRENTLY pt_idx_positions ON public.pt USING bitbm25 (title x.bitbm25_text_ops, body x.bitbm25_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); BEGIN; ALTER INDEX public.pt_idx_positions SET (retired = false); ALTER INDEX public.pt_idx SET (retired = true); COMMIT; DROP INDEX CONCURRENTLY public.pt_idx; -- a copy of the index with positions on this field, built beside it and swapped in`;
+    and `LeafColumn::Json` gives `title x.bitbm25_text_ops (positions = 'false')`, body's options
+    unchanged, `WITH (b = '0.5', positions = 'true', retired = 'true')`.
+  - pgrx `positions_hint_from_catalog` (`tinql_tests.rs`): `pt (id int, title text, body text)`,
+    index `pt_idx ON pt USING bitbm25 (title, body bitbm25_text_ops (k1 = 2)) WITH (b = 0.5)
+    WHERE id > 0`; `fields("SELECT * FROM pt WHERE id > 0 AND body ==> '\"a b\"'")[3]` starts
+    with `CREATE INDEX CONCURRENTLY pt_idx_positions ON public.pt USING bitbm25 (title ` and
+    contains `body ` … `(k1='2'` or `k1 = '2'` as `attoptions` spells it `, positions = 'true')`,
+    `WITH (b = '0.5', retired = 'true') WHERE (id > 0);` and ends with `swapped in.  See bitbm25
+    error phrase-needs-positions.`
+  - TAP `t/031_positions_hint.pl`: the same table and index with 2 rows (`'a b'`, `'b a'`); the
+    phrase query fails; the HINT (from psql's stderr) runs as given through psql; the query
+    then returns `1`; `pt_idx` no longer exists; `title ==> '"x y"'` still fails with
+    `phrase-needs-positions` (only `body` gained positions).
+- [ ] **Step 2: Run** — the unit test fails to compile, the pgrx test fails (0b's placeholder).
+- [ ] **Step 3: Implement** as above. `raise_engine`: when the mapped id is
+  `phrase-needs-positions` and `at` is `Query { relation: Some((_, index)), column: Some(c), .. }`,
+  `d.hint(positions_hint(index, c))`. `Inner::at` / `LeafTexts` resolve the leaf's field to its
+  column: `desc.base.fields.get(f).map_or(LeafColumn::Json, |fd| LeafColumn::Text(fd.column))`.
+  The page's Fix shows the generated HINT.
+- [ ] **Step 4: Run** `PGPORT=29018 ./check.sh 18` (TAP 031 included) — all pass.
+- [ ] **Step 5: Commit** `pg: phrase-needs-positions names the switchover for the field, from the catalog`.
+
+### Task 14: the Lead manifest on our side; `t/030` with positions on `docs2`
+
+**Files:**
+- Modify: `pg/src/tinql_tests.rs`, `pg/t/030_lead_compat.pl`
+
+- [ ] **Step 1: Write the test** `lead_manifest_here` (pgrx): four tables as `t/030` builds them
+  (default, `tokenizer = 'whitespace'`, `position_gaps = 'preserve'`, `'collapse'`; all
+  `positions = true`) over `fixtures/tin-analysis/corpus.txt` (`include_str!`) plus
+  `bitbm25.test_corpus(2000, 41, 40)`; for every line of `t/lead_queries.txt` (`include_str!`)
+  on every table: `same` → the count query succeeds; `superset` → its row digest equals its
+  equivalent's; `refused` → error id `tinql-unsupported-construct`; `error` → an error. Fuzzy
+  lines under `SET LOCAL bitbm25.fuzzy_transposition_cost = 2`. At least 110 `same`, 3
+  `superset`, 3 `refused`, 7 `error` lines are seen.
+- [ ] **Step 2: Run** it — it passes or names the line that doesn't (a failure is a bug in the
+  engine or the manifest: fixed at its root, in its own commit).
+- [ ] **Step 3:** `t/030`: `docs2_idx ... WITH (positions = true)` (its pairs now include phrases).
+  `perl -c` passes; under `check.sh` the test reports `skipped: set LEAD_PORT to a running Lead
+  server to compare with it` (no Lead here).
+- [ ] **Step 4: Commit** `pg: the Lead manifest runs on our side; docs2 has positions`.
+
+### Task 15: the SQL oracle reads TINQL (open-search-bench `ql-bench`)
+
+**Files:**
+- Create: `bench/tinql.py`, `tests/test_tinql_oracle.py`
+- Modify: `bench/sql_oracle.py` (`leaf_scores`, `tokens` → positions, `Spec`, `load_leaves`' call)
+
+**Interfaces:**
+```python
+# bench/tinql.py — written from the spec (Syntax, Semantics, the span table), sharing no code
+# with the engine; whitespace analysis with case folding (the oracle tables' tokenizer)
+def parse(text: str) -> Node                      # the spec's grammar (no escapes: NotImplementedError)
+def lower(node: Node) -> Leaf                     # boolean tree over span trees
+def positions(value, gaps: str) -> dict[str, list[int]]  # field_tokens' rule: arrays +100 under preserve
+def matches(leaf: Leaf, row: Row, lexicon: list[str], transpositions: bool) -> bool
+def scoring_terms(leaf: Leaf) -> set[str]          # positive plain terms and fuzzy literals
+def antichain(span, row) -> list[tuple[int, int, int]]   # (s, e, gaps), by brute enumeration
+# bench/sql_oracle.py
+def leaf_scores(values: dict, query: str | None, gaps: str = "collapse", transpositions: bool = False) -> dict
+@dataclass class Spec: name; rows; icu; gaps: str = "collapse"; transpositions: bool = False
+```
+Brute per the table: `Ordered` = every chain (DFS with `e_i < s_{i+1}`), minimal, each with the
+spec's reported chain (last child's interval ending at `e_n` starting latest, then backwards the
+latest-starting interval ending before the next chosen start) and gap count `width − Σ widths`;
+`Unordered` = every choice (distinct intervals for equal children), minimal; gap-read
+`Unordered` = the `Or` of `Ordered` over distinct orders; `Or` = union, minimal, equal intervals
+keep the smallest gap count; filters and relations per their rows; `Whole` = `[0, extent−1]`.
+
+- [ ] **Step 1: Write the failing tests** (`tests/test_tinql_oracle.py`, no server):
+  `test_span_table` — `"t1 _ t3"` on `t1 t1 t3` → no; `t1 NEAR/0 [t1 t2]` on `t1 t2` → yes;
+  `(t1 AND t2) NEAR/3 t3` on `t1 x t2 t3` → yes, on `t1 x x x x t3 t2` → no;
+  `"a _ b __ c"` on `a x b x x c` → yes; `"a _ b"~1` on `a x x b` → yes, on `a b` → no;
+  `t1 BEFORE t2` on `t2 t1` → no; `* NOT ENCLOSES t1` on the preserve array `["t2", "t1"]` → no;
+  `(* ENCLOSES t1) IN FIRST 2 WORDS` on `t1 t2` → yes and on the preserve array `["t1", "t2"]` →
+  no; each `IN` filter at its spec formulas on a 7-word row; `IN WORDS 1 TO 1` = `IN FIRST 1 WORDS`.
+  `test_terms` — `abc~1` matches `abc`, `abx`, `abcd`, `ab`, not `acb` (a swap: 2 edits) unless
+  transpositions (then `acb` too); never `bbc` (first character locked); `ab~0:2` matches `ba`;
+  `w1 TO w2` byte order; `MATCHES w1.*` unfolded and whole; `w?1`, `*1`, `w1*`.
+  `test_scores` — `(apple NEAR/5 pie) NOT ENCLOSES apple` scores `{apple, pie}`;
+  `x AND NOT y` scores `{x}`; `colour~2` scores `{colour}`; `appl*` scores nothing.
+  `test_leaf_scores_compat` — 0b's `test_leaf_oracle_matches_bench_oracle` and
+  `test_leaf_three_values` still pass.
+- [ ] **Step 2: Run** `uv run pytest tests/test_tinql_oracle.py` — fails (no module).
+- [ ] **Step 3: Implement.** Server test `test_tinql_against_extension` (skipped when
+  `BENCH_PG_DSN` is unreachable): for `gaps` in collapse, preserve and cost in 2, 1:
+  `make_table` (3,000 rows), `ALTER INDEX … SET (positions = true, position_gaps = …)`, `REINDEX`,
+  `SET bitbm25.fuzzy_transposition_cost`; 60 statements from `random_stmt` with each leaf's text
+  replaced by `random_tinql(rng)` (every construct over `VOCAB[:40]`, depth ≤ 3, no text an error),
+  each through `compare`.
+- [ ] **Step 4: Run** the unit tests, then the server test against the pgrx pg18 server (port
+  29018, database `sqloracle`, extension from this branch): all pass.
+- [ ] **Step 5: Commit** (open-search-bench `ql-bench`) `sql oracle: TINQL leaves, written from the query-language spec`.
+
+### Task 16: README (pg) — query text, limits, the GUC
+
+**Files:** Modify `pg/README.md`: "Query text" (TINQL but boosts and `AT LEAST`, a table of the
+new forms, positions needed for spans, link to the root README's TINQL section), "TINQL
+equivalents of tsquery operators" (`a <N> b` → `"a _ b"` with N−1 `_`; `a:*` → `a*`), the
+Execution row and a line for `bitbm25.fuzzy_transposition_cost`, "Limits this round" (drop the
+pattern line; the CJK line: a phrase, needing positions; `IN LAST`/percentages count terms),
+the planned order (positions and term expansion done).
+- [ ] **Step 1:** Edit; **Step 2: Commit** `pg: README for TINQL`.
+
+### Task 17: measurements
+
+- [ ] **Step 1:** Engine instruction gate (the method of ruling 13 / ledger line 13): `bench`
+  built at `df4f7c4` and at the head in `/Volumes/ExternalData/gate-ql`, 250k docs, ≥ 5
+  alternating runs, medians: queries ≤ +1.0%, build ≤ +3%.
+- [ ] **Step 2:** pgbench smoke on the release server (lock `bench.lock`, port 28900, extension
+  built `--release`), measured only: a 100k-row positions-on table; 1 client, 10 s each:
+  `w0` (term), `"w0 w1"`, `w0 NEAR/5 w1`, `w0*`, `w0~1`, top 10 by score and `count(*)`.
+  Stop the server and remove the lock.
+- [ ] **Step 3:** Record in the ledger and the report.
