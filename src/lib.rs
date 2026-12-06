@@ -45,6 +45,7 @@ pub mod oracle;
 mod pred;
 mod msm;
 mod query;
+mod rescore;
 mod tin;
 mod scan;
 mod seg;
@@ -66,6 +67,7 @@ pub use explain::{explain, label, quote_term, render, ExplainNode, Expansion, Ex
 pub use highlight::{best_fragment, fragment_html, fragments, highlight, highlights, mark_scores, merge_touching, placed_tokens, render_tags, snippet, top_fragments, Fragment, Highlighter, Highlights, Mark};
 pub use pred::{ArrayOp, CmpOp, Filter, Pred, RangeOp, RangeTest, SharedThreshold, SortKey, SortTuple, SortValue, Weighting};
 pub use query::{Matcher, Query};
+pub use rescore::{check_params, LeafExplain, Policy, Rescore, ScoreExplain, TermEdit, TermExplain};
 pub use span::{PosFilter, Span};
 pub use tin::TinqlOptions;
 pub use seg::{BuildOptions, Builder, Segment, SegmentInfo};
