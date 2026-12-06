@@ -479,6 +479,8 @@ fn value_out(o: &mut Vec<u8>, v: &Value) {
                 value_out(o, v);
             }
         }
+        // never made here: unconstrained numeric columns are refused until piece 7 (Covering)
+        Value::WideNumeric(_) => row_error("a wide numeric value, which no pg_bitbm25 column holds yet".into()),
         _ => row_error("a value kind the encoding doesn't know".into()),
     }
 }
