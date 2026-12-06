@@ -424,11 +424,6 @@ impl Acc {
         let big = joined.as_ref().unwrap_or(&self.big);
         Some(Sum::Exact(BigSum { negative: big.neg, magnitude: big.big_endian(), scale, nan: self.nan, pos_inf: self.pinf, neg_inf: self.ninf, fixed_scale: true }))
     }
-
-    /// Whether a value couldn't be summed (`Groups::finish` fails then).
-    pub(crate) fn corrupt(&self) -> bool {
-        self.corrupt
-    }
 }
 
 
@@ -619,9 +614,6 @@ impl Groups {
     /// The output: without a key one group even over no rows; groups sorted by key, NULL last.
     /// Fails if a value couldn't be summed at its column's scale (only bytes `verify` refuses).
     pub(crate) fn finish(mut self) -> io::Result<AggOutput> {
-        if self.map.values().any(|g| g.3.iter().any(Acc::corrupt)) {
-            return Err(crate::refused(io::ErrorKind::InvalidData, "index-corrupt", "a numeric value doesn't fit its column's scale", None));
-        }
         if !self.keyed && self.map.is_empty() {
             self.map.insert(Vec::new(), (0, Value::Null, 0, vec![Acc::default(); self.aggs.len()]));
         }
@@ -633,14 +625,15 @@ impl Groups {
             (x, y) => pg_cmp(x, y).unwrap_or(Ordering::Equal),
         });
         let (aggs, scales, keyed) = (self.aggs, self.scales, self.keyed);
+        // a corrupt accumulator is found as the output is built: no pass of its own
+        let state = |((a, acc), &scale): ((&Agg, Acc), &i16)| match acc.corrupt {
+            true => Err(crate::refused(io::ErrorKind::InvalidData, "index-corrupt", "a numeric value doesn't fit its column's scale", None)),
+            false => Ok(state(a, acc, scale)),
+        };
         let groups = groups
             .into_iter()
-            .map(|(_, key, rows, accs)| Group {
-                key: if keyed { vec![key] } else { vec![] },
-                rows,
-                states: aggs.iter().zip(accs).zip(&scales).map(|((a, acc), &scale)| state(a, acc, scale)).collect(),
-            })
-            .collect();
+            .map(|(_, key, rows, accs)| Ok(Group { key: if keyed { vec![key] } else { vec![] }, rows, states: aggs.iter().zip(accs).zip(&scales).map(state).collect::<io::Result<_>>()? }))
+            .collect::<io::Result<_>>()?;
         Ok(AggOutput { groups })
     }
 }
