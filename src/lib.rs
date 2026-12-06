@@ -69,6 +69,7 @@ pub use pred::{ArrayOp, CmpOp, Filter, Pred, RangeOp, RangeTest, SharedThreshold
 pub use query::{Matcher, Query};
 pub use rescore::{check_params, LeafExplain, Policy, Rescore, ScoreExplain, TermEdit, TermExplain};
 pub use span::{PosFilter, Span};
+pub use tin::outline::{outline, Outline, OutlineNode, Word as OutlineWord};
 pub use tin::TinqlOptions;
 pub use seg::{BuildOptions, Builder, Segment, SegmentInfo};
 pub use synonym::{check_synonym_rule, expand_synonyms, SynonymMode};

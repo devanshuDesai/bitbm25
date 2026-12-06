@@ -187,8 +187,7 @@ mod bitbm25 {
     /// `v` (-1: the default policy): internal.
     #[pg_extern(stable, parallel_unsafe)]
     fn explain_score_bound(tid: pg_sys::ItemPointerData, k: i64, v: i32) -> Option<pgrx::JsonB> {
-        let _ = (k, v);
-        crate::scan::exec::score(tid).map(|_| unreachable!()) // nothing binds it yet (Task B7)
+        crate::scan::exec::explain_score_bound(tid, k, v)
     }
 
     /// The terms a `score` call with these options would score for `query` on the field, and their
@@ -203,8 +202,7 @@ mod bitbm25 {
         field: default!(Option<&str>, "NULL"),
         path: default!(Option<pgrx::Array<&str>>, "NULL"),
     ) -> TableIterator<'static, (name!(term, String), name!(weight, f32))> {
-        let _ = (index, query, dense_ratio, term_add, term_replace, field, path);
-        crate::functions::not_supported_yet("bitbm25.score_inspect") // Task B7
+        TableIterator::new(crate::functions::score_inspect(index, query, dense_ratio, term_add, term_replace, field, path))
     }
 
     /// A TINQL query of the document's most characteristic terms (ParadeDB's `more_like_this`).

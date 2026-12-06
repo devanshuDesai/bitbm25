@@ -1866,3 +1866,43 @@ unsafe extern "C-unwind" fn process_utility(
         }
     })
 }
+
+/// `bitbm25.score_inspect` (spec): the terms a `score` call with this policy would score for
+/// `query` on the field, and their weights (`Rescore::weights`: `positive_weighted`'s, minus stop
+/// words and dense unpinned terms when `dense_ratio` is given, then the term edits), in term
+/// order, without scanning. NULL elements of `term_add`/`term_replace` are skipped, as `score`'s.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn score_inspect(
+    index: PgRelation,
+    query: &str,
+    dense_ratio: Option<f32>,
+    term_add: Option<pgrx::Array<&str>>,
+    term_replace: Option<pgrx::Array<&str>>,
+    field: Option<&str>,
+    path: Option<pgrx::Array<&str>>,
+) -> Vec<(String, f32)> {
+    let path = path.map(|p| text_elements(&p, "path"));
+    let b = resolve_field(index.oid(), field, path.as_deref());
+    if let Some(d) = dense_ratio {
+        crate::scan::variants::check_domain("dense_ratio", d);
+    }
+    let elements = |a: Option<pgrx::Array<&str>>| a.map(|a| a.iter().flatten().map(str::to_string).collect::<Vec<_>>());
+    let edit = match (elements(term_add), elements(term_replace)) {
+        (Some(_), Some(_)) => crate::scan::variants::conflict(true),
+        (Some(a), None) => Some(bitbm25::TermEdit::Add(a)),
+        (None, Some(r)) => Some(bitbm25::TermEdit::Replace(r)),
+        (None, None) => None,
+    };
+    let at = || crate::diag::EngineAt::Query { text: query, cursor: 0, relation: Some((b.heap, b.index)), column: None };
+    let (q, weight) = crate::tinql::parse(&b.spec, query).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
+    let rel = crate::am::open_bitbm25_index(b.index);
+    let stop_words = if dense_ratio.is_some() { crate::options::score_stop_words(&rel) } else { Vec::new() };
+    let policy = bitbm25::Policy { dense_ratio: dense_ratio.map(f64::from), stop_words, edit };
+    let pinned = vec![q.pinned_terms().into_iter().map(str::to_string).collect::<std::collections::HashSet<String>>()];
+    let view = crate::view::open_view(&rel);
+    let schema = crate::descriptor::engine_schema_of(&view.desc);
+    let rescore = bitbm25::Search::in_schema(schema.clone(), view.all_parts(), bitbm25::Pred::Leaf { field: b.field, query: q, weight })
+        .and_then(|s| bitbm25::Rescore::new(&s, &schema, &policy, &pinned))
+        .unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
+    rescore.weights().into_iter().map(|(_, t, w)| (t.to_string(), w as f32)).collect()
+}

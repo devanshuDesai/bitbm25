@@ -139,6 +139,8 @@ pub(crate) struct Scores {
     pub(crate) variants: Vec<Variant>,
     /// A `max_score` call is bound to the scan.
     pub(crate) max: bool,
+    /// An `explain_score` call is bound to the scan.
+    pub(crate) explain: bool,
 }
 
 /// The relation's scoring this execution: its policy (parameters read, every check done) and each
@@ -149,6 +151,7 @@ pub(crate) struct Resolved {
     pub(crate) edit: Option<bitbm25::TermEdit>,
     pub(crate) variants: Vec<(Option<f64>, Option<f64>)>,
     pub(crate) max: bool,
+    pub(crate) explain: bool,
 }
 
 impl Scores {
@@ -161,9 +164,9 @@ impl Scores {
     }
 
     /// Whether the scan does anything for its scoring calls beyond the default score: a policy
-    /// (a parameter's may turn out NULL), a variant, or `max_score`.
+    /// (a parameter's may turn out NULL), a variant, `max_score` or `explain_score`.
     pub(crate) fn needs_execution(&self) -> bool {
-        self.max || !self.variants.is_empty() || self.policies.iter().any(|p| *p != Variant::default())
+        self.max || self.explain || !self.variants.is_empty() || self.policies.iter().any(|p| *p != Variant::default())
     }
 
     /// The execution's scoring (spec "Scoring controls": parameters are checked when the scan
@@ -218,7 +221,7 @@ impl Scores {
             _ => None,
         };
         let variants = self.variants.iter().map(|v| (num(&v.k1, "k1", param).map(f64::from), num(&v.b, "b", param).map(f64::from))).collect();
-        Resolved { dense_ratio, edit, variants, max: self.max }
+        Resolved { dense_ratio, edit, variants, max: self.max, explain: self.explain }
     }
 
     /// The relation's policy as written (the first; the others agree or are refused at start).
@@ -238,6 +241,7 @@ impl Scores {
             }
         }
         o.push(self.max as u8);
+        o.push(self.explain as u8);
     }
 
     pub(crate) fn decode<'a>(take: &mut impl FnMut(usize) -> &'a [u8]) -> Scores {
@@ -247,7 +251,8 @@ impl Scores {
         let policies = (0..n).map(|_| Variant::decode(take)).collect();
         let n = u16::from_le_bytes(take(2).try_into().unwrap());
         let variants = (0..n).map(|_| Variant::decode(take)).collect();
-        Scores { keys, policies, variants, max: take(1)[0] != 0 }
+        let max = take(1)[0] != 0;
+        Scores { keys, policies, variants, max, explain: take(1)[0] != 0 }
     }
 
     /// Adds `v` to the variants (once) and returns its index.

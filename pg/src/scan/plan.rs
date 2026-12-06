@@ -1007,6 +1007,9 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
                 if o.is_some_and(|o| is(o.max_bound)) {
                     c.scores.max = true;
                 }
+                if o.is_some_and(|o| is(o.explain_bound)) {
+                    c.scores.explain = true;
+                }
             } else if !c.rebind {
             } else if func == c.score {
                 if !c.scores.policies.contains(&Variant::default()) {
@@ -1029,6 +1032,7 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
                 c.scores.max = true;
                 c.rebind(f, o.max_bound.expect("max_score_bound exists with the extension"), None);
             } else if let Some(o) = o.filter(|o| is(o.explain)) {
+                c.scores.explain = true;
                 c.rebind(f, o.explain_bound.expect("explain_score_bound exists with the extension"), Some(-1));
                 c.explains.push(f);
             }

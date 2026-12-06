@@ -1593,6 +1593,128 @@ mod tests {
         assert!(plain.iter().zip(&two).all(|(p, t)| t < p), "{plain:?} {two:?}");
     }
 
+    // ---- Part B, Task B7: explain_score, score_inspect, explain_query's syntax and pinning ----
+
+    fn id_json(sql: &str) -> Vec<(i32, f32, serde_json::Value)> {
+        Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap(), r.get::<pgrx::JsonB>(3).unwrap().unwrap().0)).collect())
+    }
+
+    /// The spec's keys; `sum` is `value` before rounding; the leaves taken add up to `sum`.
+    fn assert_explained(score: f32, e: &serde_json::Value) {
+        assert_eq!(e["arithmetic"], "f64 reference", "{e}");
+        let (value, sum) = (e["value"].as_f64().unwrap() as f32, e["sum"].as_f64().unwrap());
+        assert_eq!(value.to_bits(), score.to_bits(), "{e}");
+        assert!((sum - value as f64).abs() <= 4.0 * f64::from(f32::EPSILON) * sum.abs(), "sum {sum} against value {value}: {e}");
+        let leaves = e["leaves"].as_array().unwrap();
+        assert!(!leaves.is_empty(), "{e}");
+        let mut total = 0.0;
+        for l in leaves {
+            for k in ["field", "truth", "terms", "sum"] {
+                assert!(l.get(k).is_some(), "{k} in {l}");
+            }
+            if l.get("pseudo").is_none() {
+                assert!(l.get("query").is_some() && l.get("weighting").is_some(), "{l}");
+            }
+            for t in l["terms"].as_array().unwrap() {
+                for k in ["term", "weight", "tf", "length", "avglen", "n", "df", "idf", "k1", "b", "contribution"] {
+                    assert!(t.get(k).is_some(), "{k} in {t}");
+                }
+            }
+            if l["truth"] == true && l.get("taken") != Some(&serde_json::json!(false)) {
+                total += l["sum"].as_f64().unwrap();
+            }
+        }
+        assert!((total - sum).abs() <= 1e-9 * sum.abs().max(1.0), "{total} against {sum}: {e}");
+    }
+
+    #[pg_test]
+    fn explain_score_keys() {
+        variant_table();
+        // in the scan's projection, and above a Sort and a Limit (read back by TID)
+        for sql in [
+            format!("SELECT id, bitbm25.score(ctid), bitbm25.explain_score(ctid) FROM vr WHERE body ==> '{VQ}' ORDER BY id"),
+            format!("SELECT id, bitbm25.score(ctid), bitbm25.explain_score(ctid) FROM vr WHERE body ==> '{VQ}' ORDER BY 2 DESC, id LIMIT 5"),
+        ] {
+            let rows = id_json(&sql);
+            assert!(!rows.is_empty(), "{sql}");
+            for (_, s, e) in &rows {
+                assert_explained(*s, e);
+                assert_eq!(e["leaves"][0]["query"], VQ, "{e}");
+                assert_eq!(e["leaves"][0]["field"], "body", "{e}");
+            }
+        }
+        // a policy's: dense terms contribute nothing, and the value is that score
+        for (_, s, e) in id_json(&format!("SELECT id, bitbm25.score(ctid, dense_ratio => 0.3), bitbm25.explain_score(ctid) FROM vr WHERE body ==> '{VQ}' ORDER BY id")) {
+            assert_explained(s, &e);
+        }
+        // dis-max children: each marked taken or not
+        let rows = id_json("SELECT id, bitbm25.score(ctid), bitbm25.explain_score(ctid) FROM vr WHERE bitbm25.disjunction_max(ARRAY[body ==> 't0', body ==> 't7']) ORDER BY id");
+        assert!(rows.iter().any(|(_, _, e)| e["leaves"].as_array().unwrap().iter().any(|l| l["taken"] == false)), "a child not taken");
+        for (_, s, e) in &rows {
+            assert_explained(*s, e);
+            assert!(e["leaves"].as_array().unwrap().iter().filter(|l| l["truth"] == true).all(|l| l["taken"].is_boolean()), "{e}");
+        }
+        // a term edit's pseudo-leaf, listed as a leaf of its own
+        let rows = id_json(&format!("SELECT id, bitbm25.score(ctid, dense_ratio => NULL, term_add => ARRAY['t5']), bitbm25.explain_score(ctid) FROM vr WHERE body ==> '{VQ}' ORDER BY id"));
+        for (_, s, e) in &rows {
+            assert_explained(*s, e);
+            let pseudo: Vec<&serde_json::Value> = e["leaves"].as_array().unwrap().iter().filter(|l| l["pseudo"] == true).collect();
+            assert_eq!(pseudo.len(), 1, "{e}");
+            assert_eq!(pseudo[0]["field"], "body", "{e}");
+            assert_eq!(pseudo[0]["terms"][0]["term"], "t5", "{e}");
+        }
+        assert!(rows.iter().any(|(_, _, e)| e["leaves"].as_array().unwrap().iter().any(|l| l["pseudo"] == true && l["sum"].as_f64().unwrap() > 0.0)), "t5 scores somewhere");
+    }
+
+    fn inspect(sql: &str) -> Vec<(String, f32)> {
+        Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<String>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap())).collect())
+    }
+
+    #[pg_test]
+    fn score_inspect_policies() {
+        variant_table();
+        let q = "t0 t7^2 t31 t7";
+        let rel = crate::testing::open_named("vr_idx");
+        let schema = crate::descriptor::engine_schema_of(&crate::view::open_view(&rel).desc);
+        let (parsed, _) = crate::tinql::parse(&schema.fields[0], q).unwrap();
+        let want: Vec<(String, f32)> = parsed.positive_weighted().into_iter().map(|(t, w)| (t.to_string(), w as f32)).collect();
+        assert_eq!(want.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["t0", "t7", "t31"]);
+        assert_eq!(inspect(&format!("SELECT * FROM bitbm25.score_inspect('vr_idx', '{q}')")), want);
+        // dense terms gone (t0 is in most rows), the pinned t7^2 kept
+        let dense = inspect(&format!("SELECT * FROM bitbm25.score_inspect('vr_idx', '{q}', dense_ratio => 0.3)"));
+        assert_eq!(dense.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["t7", "t31"], "{dense:?}");
+        // the added term at weight 1, after the query's
+        let add = inspect(&format!("SELECT * FROM bitbm25.score_inspect('vr_idx', '{q}', term_add => ARRAY['t5'])"));
+        assert_eq!(add.last(), Some(&("t5".to_string(), 1.0)), "{add:?}");
+        assert_eq!(add[..add.len() - 1], want[..]);
+        // only the replacements
+        let rep = inspect(&format!("SELECT * FROM bitbm25.score_inspect('vr_idx', '{q}', term_replace => ARRAY['t5', 't9'])"));
+        assert_eq!(rep, [("t5".to_string(), 1.0), ("t9".to_string(), 1.0)]);
+        // stop words only with dense_ratio, and never re-added
+        stop_words_table();
+        let sw = |opts: &str| inspect(&format!("SELECT * FROM bitbm25.score_inspect('sw_idx', 'zebra cat'{opts})")).into_iter().map(|w| w.0).collect::<Vec<_>>();
+        assert_eq!(sw(""), ["zebra", "cat"]);
+        assert_eq!(sw(", dense_ratio => 2"), ["cat"]);
+        assert_eq!(sw(", dense_ratio => 2, term_add => ARRAY['zebra', 'dog']"), ["cat", "dog"]);
+        let e = fields("SELECT * FROM bitbm25.score_inspect('vr_idx', 't0', dense_ratio => -1)");
+        assert_eq!(id_of(&e), "score-option-out-of-range", "{e:?}");
+    }
+
+    #[pg_test]
+    fn explain_query_part_b() {
+        Spi::run("CREATE TABLE eq (body text); INSERT INTO eq VALUES ('apple pie'), ('fuji pie'); CREATE INDEX eq_idx ON eq USING bitbm25 (body bitbm25_text_ops (stopwords = 'en')) WITH (positions = true)").unwrap();
+        let e = jsonb("SELECT bitbm25.explain_query('eq_idx', 'apple^1.0 the \"fuji pie\"', 'body')");
+        assert_eq!(e["syntax"]["kind"], "and", "{e}");
+        assert_eq!(e["syntax"]["span"], serde_json::json!([0, 24]), "{e}");
+        let kids: Vec<&str> = e["syntax"]["kids"].as_array().unwrap().iter().map(|k| k["kind"].as_str().unwrap()).collect();
+        assert_eq!(kids, ["boost", "word", "phrase"], "{e}");
+        let words: Vec<(&str, &str)> = e["words"].as_array().unwrap().iter().map(|w| (w["text"].as_str().unwrap(), w["became"].as_str().unwrap())).collect();
+        assert_eq!(words, [("apple", "term"), ("the", "dropped"), ("fuji", "phrase"), ("pie", "phrase")], "{e}");
+        // (the terms as analyzed: apple, fuji, pie; `the` drops out)
+        let pinned: Vec<bool> = e["terms"].as_array().unwrap().iter().map(|t| t["pinned"].as_bool().unwrap()).collect();
+        assert_eq!(pinned, [true, false, false], "{e}");
+    }
+
     /// Plans `sql` (its `$n` typed by `types`, type names) in an internal subtransaction and
     /// returns the highlight binding decisions planning recorded, and the error if one stopped it
     /// (ruling R29).

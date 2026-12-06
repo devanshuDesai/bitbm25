@@ -22,7 +22,7 @@ How the row's score (the relation's scoring policy, with the fields' own `k1` an
              "avglen", "n", "df", "idf", "k1", "b", "contribution"}], "sum"}, ..]}
 ```
 
-One entry per leaf of the scan's predicate, in its order: a constant-score leaf has `"constant"` and no terms; a `bitbm25.disjunction_max` child says `"taken"` (only the best child holding a TRUE leaf counts); `term_add`/`term_replace` terms are a leaf of their own (`"pseudo": true`). `sum` is the sum of what is shown, computed in `f64` and rounded once to `value`. Keys may be added, as ParadeDB says of its own.
+One entry per leaf of the scan's predicate, in its order: a constant-score leaf has `"constant"` and no terms; a `bitbm25.disjunction_max` child says `"taken"` (only the best child holding a TRUE leaf counts); `term_add`/`term_replace` terms are a leaf of their own (`"pseudo": true`). `query` is the leaf's text as written (an `ANY`'s elements joined by ` | `); `weighting` is `bm25` or `constant`; `truth` is true, false or null (UNKNOWN). `sum` is the sum of what is shown, computed in `f64`; `value` is the score the row gets, which can differ from `sum` rounded to `real` in the last place (the scan sums in `real`). Keys may be added, as ParadeDB says of its own.
 
 ## Example
 

@@ -131,8 +131,20 @@ struct Scoring {
     above: HashMap<u64, Vec<Option<f32>>>,
     max: Option<Option<f32>>,
     max_from: Option<MaxFrom>,
+    /// `explain_score` is bound: what it shows of the leaves, and the rows explained.
+    explain: Option<Box<Explaining>>,
 }
 
+/// `explain_score`'s state: each engine field's name and each engine leaf's query as written, the
+/// current row's explanation, and those of the rows that passed, by TID, for calls above the scan.
+struct Explaining {
+    /// The scan's own score is the policy's (its `value` is that, the f64 `sum` beside it).
+    own: bool,
+    names: Vec<String>,
+    queries: Vec<String>,
+    current: Option<serde_json::Value>,
+    above: HashMap<u64, serde_json::Value>,
+}
 
 /// Where `max_score` looks: a clone of the scan's search, or every heap row through the
 /// matcher's sources (and the tree, leaves on several indexes).
@@ -148,8 +160,8 @@ enum RowText {
     Many(Vec<String>),
 }
 
-/// `r`'s score of a row: `truths` its engine leaves, `texts` its fields' values.
-fn rescore_with(r: &bitbm25::Rescore, truths: &[Truth], texts: &[(u16, RowText)], k1: Option<f64>, b: Option<f64>) -> f32 {
+/// `run` with a row's fields' values (`texts`) as `Rescore` reads them.
+fn with_text<R>(texts: &[(u16, RowText)], run: impl for<'a> FnOnce(&'a dyn Fn(u16) -> Option<TextValue<'a>>) -> R) -> R {
     let many: Vec<Vec<&str>> = texts.iter().map(|(_, t)| if let RowText::Many(v) = t { v.iter().map(String::as_str).collect() } else { Vec::new() }).collect();
     let text = |f: u16| {
         let i = texts.iter().position(|t| t.0 == f)?;
@@ -159,7 +171,50 @@ fn rescore_with(r: &bitbm25::Rescore, truths: &[Truth], texts: &[(u16, RowText)]
             RowText::Many(_) => Some(TextValue::Many(&many[i])),
         }
     };
-    r.score(truths, &text, k1, b).unwrap_or_else(|e| raise_engine(e, EngineAt::Other))
+    run(&text)
+}
+
+/// `r`'s score of a row: `truths` its engine leaves, `texts` its fields' values.
+fn rescore_with(r: &bitbm25::Rescore, truths: &[Truth], texts: &[(u16, RowText)], k1: Option<f64>, b: Option<f64>) -> f32 {
+    with_text(texts, |t| r.score(truths, t, k1, b)).unwrap_or_else(|e| raise_engine(e, EngineAt::Other))
+}
+
+/// `explain_score`'s document (spec): the row's value, each leaf's terms and numbers (dis-max
+/// children marked `taken`, term-edit pseudo-leaves `"pseudo": true`), and the f64 sum.
+fn explain_json(e: &bitbm25::ScoreExplain, value: f32, x: &Explaining) -> serde_json::Value {
+    use serde_json::json;
+    let truth = |t: Truth| match t {
+        Truth::True => json!(true),
+        Truth::False => json!(false),
+        Truth::Unknown => serde_json::Value::Null,
+    };
+    let leaves: Vec<serde_json::Value> = e
+        .leaves
+        .iter()
+        .map(|l| {
+            let mut o = json!({"field": x.names.get(l.field as usize).cloned().unwrap_or_default(), "truth": truth(l.truth), "sum": l.sum});
+            match l.leaf {
+                Some(j) => {
+                    o["query"] = json!(x.queries.get(j).cloned().unwrap_or_default());
+                    o["weighting"] = json!(if l.constant.is_some() { "constant" } else { "bm25" });
+                }
+                None => o["pseudo"] = json!(true),
+            }
+            if let Some(c) = l.constant {
+                o["constant"] = json!(c);
+            }
+            if let Some(t) = l.taken {
+                o["taken"] = json!(t);
+            }
+            o["terms"] = l
+                .terms
+                .iter()
+                .map(|t| json!({"term": t.term, "weight": t.weight, "tf": t.tf, "length": t.length, "avglen": t.avglen, "n": t.n, "df": t.df, "idf": t.idf, "k1": t.k1, "b": t.b, "contribution": t.contribution}))
+                .collect();
+            o
+        })
+        .collect();
+    json!({"value": value, "leaves": leaves, "sum": e.sum, "arithmetic": "f64 reference"})
 }
 
 /// Each engine leaf's pinned terms (`Query::pinned_terms`: an explicit `^`), as `Rescore` takes
@@ -559,7 +614,7 @@ impl Inner {
 impl Scoring {
     fn new(rescore: Option<bitbm25::Rescore>, own_is_policy: bool, rescore_own: bool, variants: Vec<(Option<f64>, Option<f64>)>, fields: Vec<(u16, u16)>) -> Scoring {
         let current = vec![None; variants.len()];
-        Scoring { rescore, own_is_policy, rescore_own, own_pending: false, variants, fields, truths: Vec::new(), current, above: HashMap::new(), max: None, max_from: None }
+        Scoring { rescore, own_is_policy, rescore_own, own_pending: false, variants, fields, truths: Vec::new(), current, above: HashMap::new(), max: None, max_from: None, explain: None }
     }
 }
 
@@ -590,7 +645,7 @@ impl Inner {
         let default = policy == bitbm25::Policy::default();
         let drives = policy.dense_ratio.is_some() && policy.edit.is_none();
         let tree = &self.private.tree;
-        let rescore = (!default || !r.variants.is_empty()).then(|| {
+        let rescore = (!default || !r.variants.is_empty() || r.explain).then(|| {
             let pinned = pinned_terms(tree, &self.engine_idx, self.values.as_ref().unwrap(), desc, schema);
             bitbm25::Rescore::new(search, schema, &policy, &pinned).unwrap_or_else(|e| raise_engine(e, EngineAt::Other))
         });
@@ -602,7 +657,15 @@ impl Inner {
                 }
             }
         }
-        Scoring::new(rescore, !matcher && (default || drives), matcher && !default, r.variants, fields)
+        let mut s = Scoring::new(rescore, !matcher && (default || drives), matcher && !default, r.variants, fields);
+        if r.explain {
+            // SAFETY: the scan's index, open while it runs.
+            let names = crate::synonyms::field_names(&unsafe { PgRelation::from_pg(self.index) }, desc);
+            // a matcher's own score is the policy's: the default's, or rescored (`rescore_own`)
+            let own = matcher || default || drives;
+            s.explain = Some(Box::new(Explaining { own, names, queries: Vec::new(), current: None, above: HashMap::new() }));
+        }
+        s
     }
 
     /// The row in `slot`: each scored field's value, its indexed expression evaluated with the
@@ -654,14 +717,44 @@ impl Inner {
         x
     }
 
-    /// Keeps the variants of the row that just passed the quals by its TID, for calls above the
-    /// scan (a Sort's, a Limit's) to read.
+    /// `explain_score` of the row the scan returned last (explained once): the policy with the
+    /// fields' own `k1` and `b`; its `value` the row's score (the scan's own when that is the
+    /// policy's), `sum` the f64 reference.
+    unsafe fn explain_row(&mut self) -> serde_json::Value {
+        if self.scoring.as_ref().and_then(|s| s.explain.as_ref()).is_some_and(|x| x.current.is_none() && x.own) {
+            self.resolve_own();
+        }
+        let s = self.scoring.as_deref().expect("a scoring scan");
+        let x = s.explain.as_deref().expect("an explaining scan");
+        if let Some(v) = &x.current {
+            return v.clone();
+        }
+        // SAFETY: the scan's slot holds the row it returned last; the scan's per-row memory.
+        let texts = unsafe { self.row_texts(&s.fields, self.slot, (*self.econtext).ecxt_per_tuple_memory) };
+        let r = s.rescore.as_ref().expect("explain_score's rescore");
+        let e = with_text(&texts, |t| r.explain(&s.truths, t, None, None)).unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
+        let value = match self.last {
+            Some((_, Some(own))) if x.own => own,
+            _ => e.value,
+        };
+        let v = explain_json(&e, value, x);
+        self.scoring.as_deref_mut().unwrap().explain.as_deref_mut().unwrap().current = Some(v.clone());
+        v
+    }
+
+    /// Keeps the variants (and explanation) of the row that just passed the quals by its TID, for
+    /// calls above the scan (a Sort's, a Limit's) to read.
     fn keep_variants(&mut self) {
         let Some((id, score)) = self.last else { return };
         let n = self.scoring.as_ref().map_or(0, |s| s.variants.len());
         // SAFETY: the scan's slot holds the row it returned last.
         let vals: Vec<Option<f32>> = (0..n).map(|v| if score.is_some() { unsafe { self.variant(v) } } else { None }).collect();
         self.scoring.as_deref_mut().unwrap().above.insert(id, vals);
+        if score.is_some() && self.scoring.as_ref().is_some_and(|s| s.explain.is_some()) {
+            // SAFETY: as above.
+            let v = unsafe { self.explain_row() };
+            self.scoring.as_deref_mut().unwrap().explain.as_deref_mut().unwrap().above.insert(id, v);
+        }
     }
 
     /// The policy's own score of the row returned last, for a matcher scan under a policy: its
@@ -689,6 +782,7 @@ impl Inner {
             let saved = (self.econtext, self.slot, self.in_quals, self.last, self.truths.clone(), self.stored_at);
             let s = self.scoring.as_deref_mut().expect("a scoring scan");
             let n = s.variants.len();
+            let explained = s.explain.as_deref_mut().and_then(|x| x.current.take());
             let saved_s = (std::mem::replace(&mut s.truths, leaves.to_vec()), std::mem::replace(&mut s.current, vec![None; n]), s.own_pending);
             s.own_pending = s.rescore_own;
             self.store(leaves);
@@ -704,6 +798,9 @@ impl Inner {
             (self.econtext, self.slot, self.in_quals, self.last, self.truths, self.stored_at) = saved;
             let s = self.scoring.as_deref_mut().unwrap();
             (s.truths, s.current, s.own_pending) = saved_s;
+            if let Some(x) = s.explain.as_deref_mut() {
+                x.current = explained;
+            }
             x
         }
     }
@@ -1083,6 +1180,9 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
             if let Some(r) = resolved {
                 // a policy rescores the matcher's own score per row; max_score reads every row
                 let mut s = inner.scoring_for(r.clone(), &search, &desc, &schema, true);
+                if let Some(x) = s.explain.as_deref_mut() {
+                    x.queries = texts.texts.iter().map(|t| t.0.clone()).collect();
+                }
                 let one = crate::scan::matcher::BatchSource { index: inner.index, desc: desc.clone(), schema: schema.clone(), pred: pred.clone(), stats: stats.clone(), engine_idx: Vec::new() };
                 s.max_from = r.max.then(|| MaxFrom::Batches(vec![one], None));
                 inner.scoring = Some(Box::new(s));
@@ -1095,6 +1195,9 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         if let Some(r) = resolved {
             // a policy that drives the scan weighs its elided terms 0 (pruning stays exact)
             let mut s = inner.scoring_for(r.clone(), &search, &desc, &schema, false);
+            if let Some(x) = s.explain.as_deref_mut() {
+                x.queries = texts.texts.iter().map(|t| t.0.clone()).collect();
+            }
             if let Some(rs) = s.rescore.as_ref().filter(|_| s.own_is_policy) {
                 search = search.without_scoring(|f, t| rs.elided(f, t));
             }
@@ -1187,10 +1290,12 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             });
             if found {
                 let returned = pack((*slot).tts_tid);
-                let score = score;
                 if let Some(s) = inner.scoring.as_deref_mut() {
                     s.truths.clone_from(&leaves);
                     s.current.iter_mut().for_each(|v| *v = None);
+                    if let Some(x) = s.explain.as_deref_mut() {
+                        x.current = None;
+                    }
                     // the policy's own score waits for the quals before the first reading of it (the
                     // security quals come first): no index expression runs on a row they reject
                     s.own_pending = s.rescore_own;
@@ -1281,7 +1386,7 @@ unsafe extern "C-unwind" fn exec(node: *mut pg_sys::CustomScanState) -> *mut pg_
         if let (Some(m), Some((id, s))) = (&mut inner.above, inner.last) {
             m.insert(id, s);
         }
-        if inner.scoring.as_ref().is_some_and(|s| !s.variants.is_empty()) {
+        if inner.scoring.as_ref().is_some_and(|s| !s.variants.is_empty() || s.explain.is_some()) {
             inner.keep_variants();
         }
         // a bounded cursor may skip what sorts after the k-th distinct row that passed
@@ -1447,6 +1552,35 @@ pub(crate) fn score_variant_bound(tid: pg_sys::ItemPointerData, k: i64, v: i32) 
         }
     }
     crate::diag::Diag::new("score-without-search", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "bitbm25.score requires a bitbm25 index scan in the same query").hint("Call bitbm25.score(t.ctid) in a query whose WHERE clause has a ==> on table t.").raise()
+}
+
+/// `bitbm25.explain_score_bound(tid, k, v)`: the row's score explained (the policy with the
+/// fields' own `k1` and `b`; `v`, the policy's variant, has no `k1` or `b` of its own), for the row
+/// the scan bound to key `k` returned last, or read back by TID above it.
+pub(crate) fn explain_score_bound(tid: pg_sys::ItemPointerData, k: i64, _v: i32) -> Option<pgrx::JsonB> {
+    let found = nearest(|i| i.private.scores.contains(&k) && i.scoring.as_ref().is_some_and(|s| s.explain.is_some()));
+    let Some(&inner) = found.last() else { unbound("bitbm25.explain_score") };
+    // SAFETY: a registered scan, alive while its query runs.
+    let inner = unsafe { &mut *inner };
+    let id = pack(tid);
+    let current = |inner: &mut Inner| match inner.last {
+        Some((_, None)) => None, // a rechecked version has no score
+        // SAFETY: the scan's slot holds the row it returned last.
+        _ => Some(pgrx::JsonB(unsafe { inner.explain_row() })),
+    };
+    if inner.last.is_some_and(|(last, _)| last == id) {
+        return current(inner);
+    }
+    if let Some(v) = inner.scoring.as_ref().and_then(|s| s.explain.as_ref()).and_then(|x| x.above.get(&id)) {
+        return Some(pgrx::JsonB(v.clone()));
+    }
+    if let Some((last, _)) = inner.last {
+        // SAFETY: the scan's heap, open while the scan is.
+        if pack(unsafe { latest_version(inner.heap, unpack(last)) }) == id {
+            return current(inner);
+        }
+    }
+    crate::diag::Diag::new("score-without-search", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "bitbm25.explain_score requires a bitbm25 index scan in the same query").hint("Call bitbm25.explain_score(t.ctid) in a query whose WHERE clause has a ==> on table t.").raise()
 }
 
 /// `bitbm25.max_score_bound(tid, k)`: the highest score of the policy among the visible
