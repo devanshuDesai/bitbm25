@@ -27,7 +27,10 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [replica-page-reused](replica-page-reused.md) | 40001 | On a standby, replay recycled index pages a running query was reading |
 | [score-without-search](score-without-search.md) | 0A000 | bitbm25 |
 | [table-access-method](table-access-method.md) | 0A000 | The table uses another table access method |
-| [tinql-unsupported-construct](tinql-unsupported-construct.md) | 0A000 | A boost (`^N`) or `AT LEAST n OF`, which the scoring-controls piece adds |
+| [tinql-unsupported-construct](tinql-unsupported-construct.md) | 0A000 | A TINQL construct this version doesn't support (none since query shape) |
+| [tinql-boost-out-of-range](tinql-boost-out-of-range.md) | 42601 | A boost `^N` above 10000 either way, or not finite |
+| [tinql-constant-not-whole-query](tinql-constant-not-whole-query.md) | 42601 | A constant score `^=c` not around the whole query |
+| [tinql-at-least-too-wide](tinql-at-least-too-wide.md) | 42601 | An `AT LEAST` inside a span past 64 combinations |
 | [tinql-empty](tinql-empty.md) | 42601 | An empty phrase `""` or list `[]` in the query |
 | [tinql-number-out-of-range](tinql-number-out-of-range.md) | 22003 | A number in the query (a distance, slop, window or fuzzy prefix) past 4294967295 |
 | [tinql-wildcard-in-range](tinql-wildcard-in-range.md) | 42601 | A wildcard in a bound of `A TO B` |

@@ -1031,7 +1031,8 @@ pub(crate) fn to_engine(cand: &PlanPred, tree: &Tree, inp: &Inputs) -> std::io::
                 Some((d, _)) => unsafe { <&str as FromDatum>::from_polymorphic_datum(d, false, pg_sys::TEXTOID) }.unwrap_or(""),
                 None => "",
             };
-            Pred::Leaf { field, query: crate::tinql::parse(&inp.fields[field as usize], text)?, weight: Weighting::Bm25 }
+            let (query, weight) = crate::tinql::parse(&inp.fields[field as usize], text)?;
+            Pred::Leaf { field, query, weight }
         }
         f @ PlanPred::Filter { .. } => filter(f, inp).unwrap_or(Pred::True),
         PlanPred::Residual { .. } | PlanPred::True => Pred::True,

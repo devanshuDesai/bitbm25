@@ -166,7 +166,7 @@ mod tests {
             ("MATCHES (", "2201B", "tinql-bad-regex", "character 9: MATCHES ("),
             ("abcdefg*", "42601", "tinql-literal-split", "character 1: abcdefg*"),
             ("a NEAR/3 *", "42601", "tinql-match-all-in-span", "character 10: a NEAR/3 *"),
-            ("a^2", "0A000", "tinql-unsupported-construct", "character 2: a^2"),
+            ("a^10001", "42601", "tinql-boost-out-of-range", "character 2: a^10001"),
             ("NOT a", "42601", "query-syntax", "character 1: NOT"),
         ] {
             let f = fields(&format!("SELECT * FROM e WHERE body ==> '{q}'"));
@@ -326,12 +326,15 @@ mod tests {
                     }
                     "refused" => assert!(got.ends_with("See bitbm25 error tinql-unsupported-construct."), "{table}: {q}: {got}"),
                     "error" => assert!(got.starts_with("error"), "{table}: {q}: {got}"),
+                    // a documented difference from Lead (t/030 notes Lead's rows): ours answers
+                    "differs" => assert!(!got.starts_with("error"), "{table}: {q}: {got}"),
                     other => panic!("unknown kind {other}"),
                 }
             }
             *seen.entry(kind).or_default() += 1;
         }
-        assert!(seen["same"] >= 110 && seen["superset"] >= 3 && seen["refused"] >= 3 && seen["error"] >= 7, "{seen:?}");
+        // query shape (piece 3): boosts and AT LEAST moved from refused to same, error and superset
+        assert!(seen["same"] >= 132 && seen["superset"] >= 5 && !seen.contains_key("refused") && seen["error"] >= 10 && seen["differs"] >= 4, "{seen:?}");
         assert!(matched > runs / 2, "most same lines match rows: {matched} of {runs} runs");
     }
 

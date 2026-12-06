@@ -79,4 +79,88 @@ mod tests {
         let all: i64 = Spi::get_one("SELECT count(*) FROM (SELECT a.id, p.id, EXISTS (SELECT 1 FROM posts p2 WHERE p2.id = p.id AND p2.body ==> a.topics) AS m FROM authors a, posts p) s WHERE m").unwrap().unwrap();
         assert_eq!(all, 4);
     }
+
+    fn explain(sql: &str) -> String {
+        Spi::connect(|c| c.select(&format!("EXPLAIN (COSTS OFF) {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"))
+    }
+
+    /// (id, score) of `sql`'s rows, by id.
+    fn id_scores(sql: &str) -> Vec<(i32, f32)> {
+        let mut v: Vec<(i32, f32)> = Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap())).collect());
+        v.sort_by_key(|x| x.0);
+        v
+    }
+
+    fn count(sql: &str) -> i64 {
+        Spi::get_one::<i64>(sql).unwrap().unwrap()
+    }
+
+    /// Task 10: `^N` and `^=c` reach every leaf: the row scan, the count path, the matcher and a
+    /// per-row leaf.
+    #[pg_test]
+    fn boost_and_constant_scores() {
+        Spi::run(
+            "CREATE TABLE b (id int, body text); INSERT INTO b VALUES (1, 'apple pie'), (2, 'apple'), (3, 'pie pie');
+             CREATE INDEX b_idx ON b USING bitbm25 (body) WITH (positions = true);
+             CREATE FUNCTION label(int) RETURNS text LANGUAGE sql VOLATILE AS $$ SELECT 'pie^=3' $$",
+        )
+        .unwrap();
+        let sc = |q: &str| id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM b WHERE body ==> '{q}'"));
+        // both weigh apple 2: bit for bit
+        let (a, b) = (sc("apple^2 pie"), sc("apple apple pie"));
+        assert_eq!(a.iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>(), b.iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>());
+        assert_eq!(sc("pie^=3"), [(1, 3.0), (3, 3.0)]);
+        let (neg, plain) = (sc("(apple)^-0.5"), sc("apple"));
+        assert_eq!(neg.iter().map(|x| x.0).collect::<Vec<_>>(), [1, 2]);
+        for (n, p) in neg.iter().zip(&plain) {
+            assert!(n.1 < 0.0 && (n.1 - -0.5 * p.1).abs() <= f32::EPSILON * p.1.abs(), "{n:?} vs -0.5 x {p:?}");
+        }
+        assert_eq!(sc("*^=0.5"), [(1, 0.5), (2, 0.5), (3, 0.5)]);
+        for (q, want) in [("pie^=3", vec![1, 3]), ("(apple)^-0.5", vec![1, 2]), ("*^=0.5", vec![1, 2, 3]), ("apple^2 pie", vec![1])] {
+            let n = want.len() as i64;
+            let c = format!("SELECT count(*) FROM b WHERE body ==> '{q}'");
+            assert!(explain(&c).contains("bitbm25 count"), "{q}: {}", explain(&c));
+            assert_eq!(count(&c), n, "{q}: count");
+            let m = format!("SELECT id FROM b WHERE body ==> '{q}' OR id < 0");
+            assert!(explain(&m).contains("Mode: matcher"), "{q}: {}", explain(&m));
+            assert_eq!(ids(&m), want, "{q}: matcher");
+        }
+        // a per-row leaf whose text holds a constant: the same rows, no error
+        assert_eq!(ids("SELECT id FROM b WHERE (body ==> label(id)) IS TRUE"), [1, 3]);
+    }
+
+    /// Task 10: the three new TINQL ids reach SQL with their SQLSTATEs, HINTs and carets.
+    #[pg_test]
+    fn tinql_shape_errors_have_ids() {
+        Spi::run("CREATE TABLE e (body text); INSERT INTO e VALUES ('a b'); CREATE INDEX e_idx ON e USING bitbm25 (body) WITH (positions = true)").unwrap();
+        for (q, state, id, context, detail) in [
+            ("a^10001", "42601", "tinql-boost-out-of-range", Some("character 2: a^10001"), Some("factor = 10001")),
+            ("a OR b^=1", "42601", "tinql-constant-not-whole-query", Some("character 6: a OR b^=1"), None),
+            ("(AT LEAST 4 OF [a b c d e f g h i]) WITHIN 20", "42601", "tinql-at-least-too-wide", None, Some("combinations = 126")),
+            ("a ^2", "42601", "query-syntax", None, None),
+        ] {
+            let f = fields(&format!("SELECT * FROM e WHERE body ==> '{q}'"));
+            assert_eq!(f[0], state, "{q}: {f:?}");
+            assert!(f[3].ends_with(&format!("See bitbm25 error {id}.")), "{q}: {f:?}");
+            if let Some(c) = context {
+                assert!(f[4].contains(&format!("bitbm25 query text, {c}")), "{q}: {f:?}");
+            }
+            if let Some(d) = detail {
+                assert!(f[2].contains(d), "{q}: {f:?}");
+            }
+        }
+    }
+
+    /// Task 10: AT LEAST counts repeats; AT LEAST 0 needs a term; the count path agrees.
+    #[pg_test]
+    fn at_least_rows() {
+        Spi::run("CREATE TABLE al (id int, body text); INSERT INTO al VALUES (1, 'beer'), (2, 'beer wine'), (3, 'wine'), (4, ''), (5, NULL); CREATE INDEX al_idx ON al USING bitbm25 (body)").unwrap();
+        assert_eq!(ids("SELECT id FROM al WHERE body ==> 'AT LEAST 2 OF [beer beer wine]'"), [1, 2]);
+        assert_eq!(ids("SELECT id FROM al WHERE body ==> 'AT LEAST 0 OF [t1 t2]'"), [1, 2, 3]);
+        assert_eq!(ids("SELECT id FROM al WHERE body ==> 'AT LEAST 2 OF [beer wine ale]'"), [2]);
+        let c = "SELECT count(*) FROM al WHERE body ==> 'AT LEAST 2 OF [beer wine ale]'";
+        assert!(explain(c).contains("bitbm25 count"), "{}", explain(c));
+        assert_eq!(count(c), 1);
+    }
 }
+

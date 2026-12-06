@@ -2,7 +2,8 @@
 # open-source, TIN-compatible extension; AGPL, run and never copied) and in pg_bitbm25, under
 # TIN's default options, under tokenizer 'whitespace', and under position_gaps 'preserve' and
 # 'collapse' (positions on everywhere). Every `same` query of t/lead_queries.txt returns the same
-# rows from both; `refused` ones are refused as tinql-unsupported-construct; `error` ones are
+# rows from both; `refused` ones are refused as tinql-unsupported-construct; `differs` ones (a
+# documented difference) answer here and Lead's rows are noted; `error` ones are
 # rejected by both; `superset` ones Lead rejects and pg_bitbm25 answers as Lead answers their
 # equivalent. Needs a Lead server: scripts/lead-fixtures.sh shows the image and how it starts;
 # set LEAD_PORT (and LEAD_PASSWORD, default "fixtures") to it.
@@ -40,12 +41,14 @@ for my $i (0 .. $#lines) {
 	print $csv ($i + 1) . ",\"$text\"\n";
 }
 close($csv);
-my $rest = 20000 - @lines;
+# one empty-text row (id 0) among the 20,000: AT LEAST 0 OF [..] never matches empty text
+my $rest = 20000 - @lines - 1;
 $node->safe_psql('postgres', qq{
 	CREATE EXTENSION pg_bitbm25;
 	CREATE TABLE docs (id int, body text);
 	\\copy docs FROM '$dir/fixture.csv' (FORMAT csv)
 	INSERT INTO docs SELECT 1000 + n, t FROM bitbm25.test_corpus($rest, 41, 40) WITH ORDINALITY AS c(t, n);
+	INSERT INTO docs VALUES (0, '');
 	\\copy (SELECT id, body FROM docs ORDER BY id) TO '$dir/docs.csv' (FORMAT csv, FORCE_QUOTE *)
 	CREATE TABLE docs_ws AS SELECT * FROM docs;
 	CREATE TABLE docs_pre AS SELECT * FROM docs;
@@ -72,13 +75,13 @@ my ($out, $err) = lead(qq{
 is($out, '20000', "Lead holds the same 20,000 rows ($err)");
 
 open(my $qf, '<:encoding(UTF-8)', 't/lead_queries.txt') or die "queries: $!";
-my %n = (same => 0, refused => 0, error => 0, superset => 0);
+my %n = (same => 0, refused => 0, error => 0, superset => 0, differs => 0);
 while (my $line = <$qf>) {
 	chomp $line;
 	next if $line =~ /^#/ || $line eq '';
 	my ($expect, $q, @rest) = split /\t/, $line;
 	my ($only) = map { /^only=(.*)$/ ? $1 : () } @rest;
-	my ($equivalent) = grep { !/^only=/ } @rest;
+	my ($equivalent) = grep { !/^only=/ } @rest; # a differs line's reason
 	# a fuzzy term (not a phrase's slop) runs under TIN's transposition cost, Lead's only one
 	my $set = $q =~ /[^"\s]~\d/ ? "SET bitbm25.fuzzy_transposition_cost = 2;\n" : '';
 	for my $table ('docs', 'docs_ws', 'docs_pre', 'docs_col') {
@@ -91,6 +94,10 @@ while (my $line = <$qf>) {
 		} elsif ($expect eq 'error') {
 			my (undef, $their_err) = lead("SET enable_seqscan = off;\n$sql;", $q);
 			ok($ret != 0 && $their_err ne '', "$table: both reject $q ($our_err | $their_err)");
+		} elsif ($expect eq 'differs') {
+			my ($theirs, $their_err) = lead("SET enable_seqscan = off;\n$sql;", $q);
+			is($ret, 0, "$table: $q answers ($our_err)");
+			note("$table: $q differs from Lead ($equivalent): ours $ours, Lead's " . ($their_err eq '' ? $theirs : "error: $their_err"));
 		} elsif ($expect eq 'superset') {
 			my (undef, $their_err) = lead("SET enable_seqscan = off;\n$sql;", $q);
 			isnt($their_err, '', "$table: Lead rejects $q");
@@ -103,10 +110,11 @@ while (my $line = <$qf>) {
 		$n{$expect}++;
 	}
 }
-cmp_ok($n{same}, '>=', 4 * 110, "$n{same} comparisons with Lead");
-cmp_ok($n{refused}, '>=', 4 * 3, "$n{refused} refusals");
-cmp_ok($n{error}, '>=', 4 * 7, "$n{error} rejected by both");
-cmp_ok($n{superset}, '>=', 4 * 2 + 3, "$n{superset} supersets");
+cmp_ok($n{same}, '>=', 4 * 130, "$n{same} comparisons with Lead");
+is($n{refused}, 0, "no line is refused since query shape");
+cmp_ok($n{error}, '>=', 4 * 10, "$n{error} rejected by both");
+cmp_ok($n{superset}, '>=', 4 * 4 + 3, "$n{superset} supersets");
+cmp_ok($n{differs}, '>=', 4 * 3 + 3, "$n{differs} known differences");
 
 # several predicates on one index: pg_bitbm25 has one (title, body) index, Lead one index on each
 # column (title is each row's neighbour's body); AND, OR and NOT over pairs of the supported

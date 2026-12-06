@@ -316,7 +316,7 @@ impl Inner {
                 // SAFETY: a text datum.
                 unsafe { crate::row::text_of(q) }
             };
-            let parsed = crate::tinql::parse(&self.schema.as_ref().unwrap().fields[field as usize], &text).and_then(|q| q.matcher());
+            let parsed = crate::tinql::parse(&self.schema.as_ref().unwrap().fields[field as usize], &text).and_then(|(q, _)| q.matcher());
             self.matchers[i] = Some(parsed.unwrap_or_else(|e| raise_engine(e, self.at(&text, i))));
         }
         let f = &self.schema.as_ref().unwrap().fields[field as usize];
@@ -499,8 +499,8 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
                 inner.mode = Some(Mode::Sorted(Vec::new().into_iter())); // NULL query text: no row
                 return;
             };
-            let q = crate::tinql::parse(&schema.fields[0], &text).unwrap_or_else(|e| raise_engine(e, inner.at(&text, 0)));
-            let search = Search::new(view.all_parts(), q).unwrap_or_else(|e| match crate::diag::query_leaf(&e) {
+            let (query, weight) = crate::tinql::parse(&schema.fields[0], &text).unwrap_or_else(|e| raise_engine(e, inner.at(&text, 0)));
+            let search = Search::new(view.all_parts(), bitbm25::Pred::Leaf { field: 0, query, weight }).unwrap_or_else(|e| match crate::diag::query_leaf(&e) {
                 Some(_) => raise_engine(e, inner.at(&text, 0)),
                 None => raise(e),
             });

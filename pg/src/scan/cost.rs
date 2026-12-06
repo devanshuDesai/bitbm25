@@ -35,6 +35,23 @@ pub(crate) fn fraction(q: &Query, f: &FieldStats, n: f64) -> f64 {
         Query::And(qs) => qs.iter().map(|q| fraction(q, f, n)).product(),
         Query::Or(qs) => or(&mut qs.iter().map(|q| fraction(q, f, n))),
         Query::Not(q) => 1.0 - fraction(q, f, n),
+        Query::Boost(q, _) => fraction(q, f, n),
+        // at least `min` of the kids' independent events, by the O(len · min) recurrence over
+        // "j matched so far" (capped at min); min 0: every row with a term, taken as all
+        Query::AtLeast { min: 0, .. } => 1.0,
+        Query::AtLeast { min, kids } => {
+            let m = (*min as usize).min(kids.len() + 1);
+            let mut at = vec![0f64; m + 1]; // at[j]: P(j kids so far), at[m]: P(at least m)
+            at[0] = 1.0;
+            for k in kids {
+                let p = fraction(k, f, n);
+                for j in (0..=m).rev() {
+                    let stay = if j == m { at[j] } else { at[j] * (1.0 - p) };
+                    at[j] = stay + if j > 0 { at[j - 1] * p } else { 0.0 };
+                }
+            }
+            if *min as usize > kids.len() { 0.0 } else { at[m] }
+        }
         // a pattern: what the statistics list for it is what the search expanded it to
         Query::Prefix(p) => or(&mut f.df.iter().filter(|(t, _)| t.starts_with(p.as_str())).map(|(_, &d)| d as f64 / n)),
         _ => or(&mut f.df.values().map(|&d| d as f64 / n)),
@@ -50,7 +67,8 @@ pub(crate) fn postings(q: &Query, f: &FieldStats, n: f64) -> f64 {
         Query::Term(t) => df(t),
         Query::Phrase(ts) => ts.iter().map(|t| df(t)).sum(),
         Query::And(qs) | Query::Or(qs) => qs.iter().map(|q| postings(q, f, n)).sum(),
-        Query::Not(q) => postings(q, f, n),
+        Query::Not(q) | Query::Boost(q, _) => postings(q, f, n),
+        Query::AtLeast { kids, .. } => kids.iter().map(|q| postings(q, f, n)).sum(),
         Query::Prefix(p) => f.df.iter().filter(|(t, _)| t.starts_with(p.as_str())).map(|(_, &d)| d as f64 / n).sum(),
         _ => f.df.values().map(|&d| d as f64 / n).sum(),
     }
@@ -91,7 +109,7 @@ unsafe fn selectivity(rel: *mut pg_sys::RelOptInfo, left: *mut pg_sys::Node, tex
             // segment: pending rows count toward N, with no terms)
             let schema = std::sync::Arc::new(desc.engine_schema());
             let f = &schema.fields[field as usize];
-            let Ok(q) = crate::tinql::parse(f, text) else { return None };
+            let Ok((q, _)) = crate::tinql::parse(f, text) else { return None };
             PART_OPENS.fetch_add(1, Relaxed);
             let (parts, segments) = crate::view::segment_parts(&r);
             let pred = bitbm25::Pred::Leaf { field, query: q.clone(), weight: bitbm25::Weighting::Bm25 };
@@ -294,5 +312,23 @@ pub(crate) fn matcher(rel: *mut pg_sys::RelOptInfo) -> f64 {
         let seq = (*rel).pages as f64 * pg_sys::seq_page_cost + (*rel).tuples * pg_sys::cpu_tuple_cost;
         let width = (*(*rel).reltarget).width.max(8) as f64;
         seq + (*rel).tuples * width / 8.0 * pg_sys::cpu_operator_cost
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Query shape's forms estimate as the forms they stand for (Task 10).
+    #[test]
+    fn fraction_of_new_forms() {
+        let f = FieldStats { rows: 100, total_len: 1_000, df: [("a", 50), ("b", 50), ("c", 50)].into_iter().map(|(t, d)| (t.to_string(), d)).collect() };
+        let t = |s: &str| Query::Term(s.into());
+        let close = |x: f64, y: f64| (x - y).abs() < 1e-12;
+        assert!(close(fraction(&Query::AtLeast { min: 2, kids: vec![t("a"), t("b"), t("c")] }, &f, 100.0), 0.5));
+        assert!(close(fraction(&Query::AtLeast { min: 0, kids: vec![t("a")] }, &f, 100.0), 1.0));
+        assert!(close(fraction(&Query::AtLeast { min: 4, kids: vec![t("a"), t("b"), t("c")] }, &f, 100.0), 0.0));
+        assert!(close(fraction(&Query::Boost(Box::new(t("a")), 3.0), &f, 100.0), 0.5));
+        assert!(close(postings(&Query::AtLeast { min: 2, kids: vec![t("a"), t("b")] }, &f, 100.0), 1.0));
     }
 }
