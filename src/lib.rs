@@ -681,7 +681,7 @@ impl Search {
                 return Err(refuse("group-key-unsupported", format!("group key {k:?} doesn't fit column {}, which is {:?}{}", k.col(), sp.kind, if sp.multi { "[]" } else { "" })));
             }
         }
-        let mut groups = agg::Groups::new(aggs.to_vec(), &|c| column::scale_of(&self.columns[c as usize].kind), !keys.is_empty(), budget_bytes);
+        let mut groups = agg::Groups::new(aggs.to_vec(), &|c| agg::sum_scale(&self.columns[c as usize].kind), !keys.is_empty(), budget_bytes);
         let views = views(&self.parts);
         let seg_of = |idx: &Index| views.iter().position(|(s, _)| std::ptr::eq(*s, idx)).expect("one of the parts");
         // FILTER predicates: each one's TRUE rows, a bit per row per part, charged to the budget

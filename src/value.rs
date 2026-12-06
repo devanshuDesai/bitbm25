@@ -125,8 +125,8 @@ pub enum ColumnKind {
     Keyword,
     /// A range over a scalar kind.
     Range(Box<ColumnKind>),
-    /// `numeric` with no fixed scale: each value carries its own (`numrange`'s bounds). Only
-    /// inside `Range`; a column of it alone holds nothing but NULLs.
+    /// `numeric` with no fixed scale (unconstrained `numeric`, `numrange`'s bounds): each value
+    /// carries its own display scale, in 0..=16383.
     NumericAny,
 }
 

@@ -99,7 +99,9 @@ fn of_kind(kind: &ColumnKind, v: &Value) -> bool {
         (ColumnKind::Date, Value::Date(_)) | (ColumnKind::Timestamp | ColumnKind::TimestampTz, Value::Time(_)) | (ColumnKind::Keyword, Value::Keyword(_)) => true,
         (ColumnKind::Numeric { scale }, Value::Numeric(d)) => !matches!(d, Decimal::Finite { scale: s, .. } if s != scale),
         (ColumnKind::Numeric { scale }, Value::WideNumeric(b)) => crate::value::wide_fits(b, *scale),
-        (ColumnKind::NumericAny, Value::Numeric(_)) => true,
+        // unconstrained: each value at its own display scale, never negative (Postgres's)
+        (ColumnKind::NumericAny, Value::Numeric(d)) => !matches!(d, Decimal::Finite { scale, .. } if !(0..=16_383).contains(scale)),
+        (ColumnKind::NumericAny, Value::WideNumeric(b)) => crate::value::wide_parse(b).is_some() && i16::from_be_bytes([b[b.len() - 2], b[b.len() - 1]]) >= 0,
         (ColumnKind::Range(inner), Value::Range(r)) => {
             let bound = |v: &Value, inf: bool| (inf && *v == Value::Null) || (!inf && of_kind(inner, v)) || r.flags.empty;
             bound(&r.lower, r.flags.lower_inf) && bound(&r.upper, r.flags.upper_inf)
@@ -114,7 +116,6 @@ pub(crate) fn fits(spec: &ColumnSpec, v: &Value) -> bool {
     match (spec.multi, v) {
         (_, Value::Null) => true,
         (true, Value::Multi(els)) => els.iter().all(|e| *e == Value::Null || of_kind(&spec.kind, e)),
-        (false, _) if spec.kind == ColumnKind::NumericAny => false, // only inside a range
         (false, v) => of_kind(&spec.kind, v),
         (true, _) => false,
     }
@@ -158,7 +159,8 @@ pub(crate) fn kind_of(tag: u16, scale: i16) -> io::Result<ColumnKind> {
         7 => ColumnKind::Timestamp,
         8 => ColumnKind::TimestampTz,
         9 => ColumnKind::Keyword,
-        t @ 17..=26 => ColumnKind::Range(Box::new(if t == 26 { ColumnKind::NumericAny } else { kind_of(t - 16, scale)? })),
+        10 => ColumnKind::NumericAny,
+        t @ 17..=26 => ColumnKind::Range(Box::new(kind_of(t - 16, scale)?)),
         t => return Err(invalid(format!("column kind tag {t} is not one this build reads"))),
     })
 }
@@ -2130,12 +2132,11 @@ impl Source for ColumnData {
     }
 }
 
-/// Refuses a schema with a column no segment could be read back with: a bare `NumericAny`
-/// (only a range's bound kind).
+/// Refuses a schema with a column no segment could be read back with: a range of ranges.
 pub(crate) fn check_kinds(columns: &[ColumnSpec]) -> io::Result<()> {
-    let unreadable = |k: &ColumnKind| matches!(k, ColumnKind::NumericAny) || matches!(k, ColumnKind::Range(inner) if matches!(**inner, ColumnKind::Range(_)));
+    let unreadable = |k: &ColumnKind| matches!(k, ColumnKind::Range(inner) if matches!(**inner, ColumnKind::Range(_)));
     match columns.iter().position(|c| unreadable(&c.kind)) {
-        Some(i) => Err(crate::refuse("column-kind-unsupported", format!("column {i} is {:?}: a bare NumericAny (only a range's bound kind) or a range of ranges", columns[i].kind))),
+        Some(i) => Err(crate::refuse("column-kind-unsupported", format!("column {i} is {:?}: a range of ranges", columns[i].kind))),
         None => Ok(()),
     }
 }
