@@ -222,7 +222,7 @@ An index covers text fields and typed columns, chosen per column by operator cla
 | `bitbm25_text_ops` (default for text) | text, varchar, citext | a searchable text field |
 | `bitbm25_text_array_ops` (default for text[]) | text[] | one text field of the elements (`position_gaps` says whether a phrase may span two) |
 | `bitbm25_json_ops` (default for jsonb) | jsonb | every key path discovered as it is seen: a text sub-field (`meta->>'k' ==> q`) and keyword, integer, float or bool sub-columns for filters |
-| `bitbm25_column_ops` (default for the rest) | integers, floats, `numeric(p,s)` (p ≤ 38), bool, uuid, date, timestamp, timestamptz, their ranges (`numrange` bounds up to 38 digits) and arrays (one-dimensional, from 1) | a covered column for filters, sort keys and aggregates |
+| `bitbm25_column_ops` (default for the rest) | integers, floats, `numeric` of any precision (constrained or not), bool, uuid, date, timestamp, timestamptz, their ranges and arrays (one-dimensional, from 1) | a covered column for filters, sort keys and aggregates |
 | `bitbm25_keyword_ops` | text, varchar, text[] | exact values (`=`, `IN`, `LIKE 'prefix%'`), grouping and `min`/`max` under `C` |
 
 Text fields take per-field options as opclass parameters, e.g. `(title bitbm25_text_ops (k1 = 0.9,
@@ -282,6 +282,15 @@ times higher, against 0.85 to 0.94 without them, and its cold first query took p
   order (Postgres raising where the exact sum is finite) is a difference.
 - `min`, `max` and group keys of a float column may show `-0` where Postgres shows `0` (or the
   reverse): the two are equal, and which one is shown follows the index's order.
+- Equal unconstrained `numeric` values of different display scales (`1.5` and `1.50`, also as
+  `numrange` bounds) are one value, and which one is shown differs: the index keeps the lowest
+  row's (`min`, `max`, group keys), the first it visits (the `DISTINCT` aggregates), the one whose
+  stored form sorts first (ties in `percentile_disc`), and row order among equal values of
+  `array_agg(… ORDER BY …)`; Postgres keeps the later in scan order (`numeric_smaller`,
+  `numeric_larger`) or its sort's choice. The results are equal by value (`trim_scale`), except
+  `avg(DISTINCT x)`, whose result scale comes from the kept values' (`select_div_scale`): over `1`,
+  `1.00000000000000000000`, `2` and `4` it is `2.3333333333333333` or `2.33333333333333333333`.
+  `numeric(p,s)` columns have one scale and agree exactly.
 - The field that orders an index's rows is chosen at build: the `order_field` option, else the only
   text field, else the one with the largest average raw size (ruling R2). It changes speed only,
   never results.

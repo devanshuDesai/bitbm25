@@ -95,23 +95,17 @@ fn refuse(id: &'static str, msg: String, hint: String) -> ! {
 }
 
 /// The scalar kind of `t` (with `typmod`), for a typed column; None for anything else.
-fn scalar_kind(t: pg_sys::Oid, typmod: i32, column: &str) -> Option<ColumnKind> {
+fn scalar_kind(t: pg_sys::Oid, typmod: i32) -> Option<ColumnKind> {
     use pg_sys::*;
     Some(match t {
         INT2OID | INT4OID | INT8OID => ColumnKind::Int,
         FLOAT4OID | FLOAT8OID => ColumnKind::Float,
+        // of any precision: a value whose digits at its scale an i128 holds is narrow, others wide
+        NUMERICOID if typmod < 0 => ColumnKind::NumericAny,
         NUMERICOID => {
-            if typmod < 0 {
-                refuse("numeric-needs-typmod", format!("column \"{column}\" is unconstrained numeric"), format!("Declare it numeric(p,s), or index an expression such as ({column}::numeric(20,4))."));
-            }
-            let precision = ((typmod - VARHDRSZ as i32) >> 16) & 0xffff;
             // numeric's typmod keeps the scale in its low 11 bits, sign-extended (Postgres 15+)
             let raw = (typmod - VARHDRSZ as i32) & 0x7ff;
-            let scale = ((raw ^ 1024) - 1024) as i16;
-            if precision > 38 {
-                refuse("numeric-too-wide", format!("column \"{column}\" is numeric({precision},{scale}), wider than 38 digits"), format!("Use numeric(38,{scale}) or narrower."));
-            }
-            ColumnKind::Numeric { scale }
+            ColumnKind::Numeric { scale: ((raw ^ 1024) - 1024) as i16 }
         }
         BOOLOID => ColumnKind::Bool,
         UUIDOID => ColumnKind::Uuid,
@@ -126,7 +120,7 @@ fn scalar_kind(t: pg_sys::Oid, typmod: i32, column: &str) -> Option<ColumnKind> 
 /// scalars (multi-valued).
 fn column_kind(t: pg_sys::Oid, typmod: i32, column: &str) -> (ColumnKind, bool) {
     use pg_sys::*;
-    if let Some(k) = scalar_kind(t, typmod, column) {
+    if let Some(k) = scalar_kind(t, typmod) {
         return (k, false);
     }
     let range = match t {
@@ -134,7 +128,7 @@ fn column_kind(t: pg_sys::Oid, typmod: i32, column: &str) -> (ColumnKind, bool) 
         DATERANGEOID => Some(ColumnKind::Date),
         TSRANGEOID => Some(ColumnKind::Timestamp),
         TSTZRANGEOID => Some(ColumnKind::TimestampTz),
-        // each bound at its own display scale, up to 38 digits (`row::numeric_any`)
+        // each bound at its own display scale, of any precision
         NUMRANGEOID => Some(ColumnKind::NumericAny),
         _ => None,
     };
@@ -144,14 +138,14 @@ fn column_kind(t: pg_sys::Oid, typmod: i32, column: &str) -> (ColumnKind, bool) 
     // SAFETY: a catalog lookup; InvalidOid for a type that isn't an array.
     let elem = unsafe { get_element_type(t) };
     if elem != InvalidOid && elem != TEXTOID && elem != VARCHAROID {
-        if let Some(k) = scalar_kind(elem, typmod, column) {
+        if let Some(k) = scalar_kind(elem, typmod) {
             return (k, true);
         }
     }
     let hint = match t {
         TEXTOID | TEXTARRAYOID => format!("Text is a searchable field by default; for exact values write ({column} bitbm25_keyword_ops)."),
         VARCHARARRAYOID => format!("Index the expression ({column}::text[]) instead."),
-        _ => "The supported kinds are integers, floats, numeric(p,s), bool, uuid, date, timestamp, timestamptz, their ranges and arrays, text, and jsonb.".to_string(),
+        _ => "The supported kinds are integers, floats, numeric, bool, uuid, date, timestamp, timestamptz, their ranges and arrays, text, and jsonb.".to_string(),
     };
     refuse("column-type-unsupported", format!("bitbm25 can't cover column \"{column}\" of type {}", type_name(t, typmod)), hint)
 }

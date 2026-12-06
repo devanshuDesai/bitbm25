@@ -146,6 +146,11 @@ struct CountInner {
     rows: Option<std::vec::IntoIter<OutRow>>,
     /// Window mode: the aggregates' values, computed once (None: not yet).
     window: Option<Vec<(pg_sys::Datum, bool)>>,
+    /// Each execution's memory, the run's and the window's values: the query's until the first
+    /// rescan, then a child of it that each rescan resets.
+    cx: pg_sys::MemoryContext,
+    /// The moments' finalization calls, made once per scan.
+    calls: crate::scan::agg::Calls,
 }
 
 /// One output row: the keys' values (empty without GROUP BY), each aggregate's state.
@@ -196,17 +201,21 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
         let list = PgList::<pg_sys::Node>::from_pg((*cs).custom_private);
         let heap = pg_sys::Oid::from((*list.get_ptr(1).unwrap().cast::<pg_sys::Integer>()).ival as u32);
         let plan = list.get_ptr(3).unwrap().cast::<pg_sys::Const>();
-        // the plan as planning decided it (nothing re-derived from the target list)
-        let scan = AggScan::decode(<&[u8] as FromDatum>::from_polymorphic_datum((*plan).constvalue, false, pg_sys::BYTEAOID).unwrap_or(&[]));
         let private = Private::from_list((*cs).custom_private);
         (*s).heap = pg_sys::table_open(heap, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
         (*s).index = pg_sys::index_open(private.index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        // the plan as planning decided it (nothing re-derived from the target list), its constants
+        // of their columns' kinds
+        let rel = PgRelation::from_pg((*s).index);
+        let desc = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
+        let scan = AggScan::decode(<&[u8] as FromDatum>::from_polymorphic_datum((*plan).constvalue, false, pg_sys::BYTEAOID).unwrap_or(&[]), &desc);
         let (mut exprs, mut carets) = (Vec::new(), Vec::new());
         for e in PgList::<pg_sys::Expr>::from_pg((*cs).custom_exprs).iter_ptr() {
             exprs.push(pg_sys::ExecInitExpr(e, &mut (*node).ss.ps));
             carets.push(pg_sys::exprLocation(e.cast())); // (a caret only when an error needs one)
         }
-        (*s).inner = Box::into_raw(Box::new(CountInner { private, scan, exprs, carets, rows: None, window: None }));
+        let cx = (*estate).es_query_cxt;
+        (*s).inner = Box::into_raw(Box::new(CountInner { private, scan, exprs, carets, rows: None, window: None, cx, calls: crate::scan::agg::Calls::new(cx) }));
         let cb = pg_sys::MemoryContextAlloc((*estate).es_query_cxt, std::mem::size_of::<pg_sys::MemoryContextCallback>()).cast::<pg_sys::MemoryContextCallback>();
         (*cb).func = Some(free_inner);
         (*cb).arg = s.cast();
@@ -226,26 +235,29 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             return window_next(s, inner, child, slot);
         }
         if inner.rows.is_none() {
-            let groups = run(s, inner);
+            let groups = pgrx::PgMemoryContexts::For(inner.cx).switch_to(|_| run(s, inner));
             inner.rows = Some(groups.into_iter());
         }
         let Some(g) = inner.rows.as_mut().unwrap().next() else { return slot };
-        let (mut keys, mut states) = (g.key.iter(), g.states.iter());
-        for (i, item) in inner.scan.items.iter().enumerate() {
-            let (d, null) = match item {
-                Item::Key(k) => crate::scan::agg::key_datum(k, keys.next().expect("a value per key")),
-                Item::Agg(a) => crate::scan::agg::finalize(a, states.next().expect("a state per aggregate")),
-            };
-            *(*slot).tts_values.add(i) = d;
-            *(*slot).tts_isnull.add(i) = null;
-        }
+        // the row's values in the per-tuple memory ExecScan resets before the next fetch
+        let (mut keys, mut states, calls) = (g.key.iter(), g.states.iter(), &mut inner.calls);
+        pgrx::PgMemoryContexts::For((*(*ss).ps.ps_ExprContext).ecxt_per_tuple_memory).switch_to(|_| {
+            for (i, item) in inner.scan.items.iter().enumerate() {
+                let (d, null) = match item {
+                    Item::Key(k) => crate::scan::agg::key_datum(k, keys.next().expect("a value per key")),
+                    Item::Agg(a) => crate::scan::agg::finalize(a, states.next().expect("a state per aggregate"), calls),
+                };
+                *(*slot).tts_values.add(i) = d;
+                *(*slot).tts_isnull.add(i) = null;
+            }
+        });
         pg_sys::ExecStoreVirtualTuple(slot)
     }
 }
 
 /// Window mode's next row: the child's next row, followed by the window aggregates' values, which
-/// the first row computes over every match (no keys: one group), in the query's context (no row,
-/// nothing computed, as WindowAgg).
+/// the first row computes over every match (no keys: one group), in the execution's memory, as
+/// every row holds them (no row, nothing computed, as WindowAgg).
 unsafe fn window_next(s: *mut CountState, inner: &mut CountInner, child: *mut pg_sys::PlanState, slot: *mut pg_sys::TupleTableSlot) -> *mut pg_sys::TupleTableSlot {
     // SAFETY: our node, its child and its scan slot (the child's columns, then the values).
     unsafe {
@@ -258,9 +270,9 @@ unsafe fn window_next(s: *mut CountState, inner: &mut CountInner, child: *mut pg
             return slot;
         }
         if inner.window.is_none() {
-            let values = pgrx::PgMemoryContexts::For((*(*s).css.ss.ps.state).es_query_cxt).switch_to(|_| {
+            let values = pgrx::PgMemoryContexts::For(inner.cx).switch_to(|_| {
                 let g = run(s, inner).into_iter().next().expect("one row without keys");
-                inner.scan.aggs().iter().zip(&g.states).map(|(a, st)| crate::scan::agg::finalize(a, st)).collect::<Vec<_>>()
+                inner.scan.aggs().iter().zip(&g.states).map(|(a, st)| crate::scan::agg::finalize(a, st, &mut inner.calls)).collect::<Vec<_>>()
             });
             inner.window = Some(values);
         }
@@ -767,7 +779,15 @@ unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {
     unsafe {
         let s = node.cast::<CountState>();
         if !(*s).inner.is_null() {
-            ((*(*s).inner).rows, (*(*s).inner).window) = (None, None);
+            let inner = &mut *(*s).inner;
+            (inner.rows, inner.window) = (None, None);
+            // each execution's memory in a context reset at the next rescan
+            let query = (*(*node).ss.ps.state).es_query_cxt;
+            if inner.cx == query {
+                inner.cx = pg_sys::AllocSetContextCreateExtended(query, c"bitbm25 count run".as_ptr(), 0, 1024, 8 * 1024 * 1024);
+            } else {
+                pg_sys::MemoryContextReset(inner.cx);
+            }
         }
         for c in PgList::<pg_sys::PlanState>::from_pg((*node).custom_ps).iter_ptr() {
             if (*c).chgParam.is_null() {

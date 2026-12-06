@@ -42,9 +42,6 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [leaves-on-several-indexes](leaves-on-several-indexes.md) | 0A000 | The query searches columns that no single bitbm25 index covers together |
 | [not-supported-yet](not-supported-yet.md) | 0A000 | A construct a later version of pg_bitbm25 adds |
 | [merge-memory-budget](merge-memory-budget.md) | 53200 | A segment merge needs more memory than maintenance_work_mem |
-| [numeric-needs-typmod](numeric-needs-typmod.md) | 22023 | A numeric column without numeric(p,s) |
-| [numeric-too-wide](numeric-too-wide.md) | 22023 | A numeric column wider than 38 digits |
-| [numrange-too-wide](numrange-too-wide.md) | 22003 | A numrange bound with more than the 38 digits an index stores |
 | [array-shape-unsupported](array-shape-unsupported.md) | 22023 | A covered array value with more than one dimension or a lower bound other than 1 |
 | [json-path-not-indexed](json-path-not-indexed.md) | 54000 | `==>` on a jsonb path past the index's discovery limits (depth 20, 1,000 paths) |
 | [agg-memory-exceeded](agg-memory-exceeded.md) | 54000 | An aggregate computed in the index needs more memory than its budget, 4 × work_mem |

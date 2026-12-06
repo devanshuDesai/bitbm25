@@ -148,6 +148,12 @@ $primary->wait_for_replay_catchup($standby);
 my $want = $s->(q{SELECT sum(v) || '|' || count(*) FROM (SELECT v FROM ka WHERE body ==> 'apple' OFFSET 0) x});
 ok($err =~ /ERROR:\s+40001/ || "$out" eq $want, "aggregate on standby during VACUUM: exact or 40001 ($out$err vs $want)");
 
+# percentile_cont in the index on the standby, in a new backend: the server's rounding is asked
+# read-only (recovery assigns no transaction id)
+my $pct = q{SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY v) FROM ka WHERE body ==> 'apple'};
+like($s->("EXPLAIN (COSTS OFF) $pct"), qr/bitbm25 count/, 'percentile_cont on the standby is computed in the index');
+is($s->($pct), $s->("SET bitbm25.enable_aggregate_scan = off; $pct"), 'percentile_cont on the standby equals Postgres\'s');
+
 # A claim in flight on the primary when the standby takes over. Extending a file is not in the
 # WAL: the claimed blocks, never written, are past the end of the standby's file, though its
 # metapage has them handed out.
