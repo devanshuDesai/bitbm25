@@ -85,11 +85,6 @@ splits (`wi-fi` under `unicode`) is a phrase in TIN, so it is refused too.
 |---|---|---|
 | `k1` | 0 to 1000 | 1.2 |
 | `b` | 0 to 1 | 0.75 |
-| `tokenizer` | `unicode`, `whitespace` | `unicode` |
-| `case_folding` | `fold`, `preserve` | `fold` |
-| `accent_folding` | `fold`, `preserve` | `fold` |
-| `stemmer` | ar da nl en fi fr de el hu it no pt ro ru es sv ta tr | none |
-| `max_token_bytes` | 4 to 2692 | 256 |
 | `positions` | `true`, `false` (also per field, as an opclass parameter) | `false` |
 | `max_mutable_segment_size` | bytes, at least 131072 | 4194304 |
 | `dead_percent_threshold` | 0 to 1 | 0.2 |
@@ -98,6 +93,97 @@ splits (`wi-fi` under `unicode`) is a phrase in TIN, so it is refused too.
 The defaults are TIN's default analysis. After `ALTER INDEX ... SET` changes `k1`, `b` or an
 analysis option, queries fail with `run REINDEX after changing k1, b or analysis options` until the
 index is rebuilt; inserts and VACUUM go on with the options it was built with.
+
+### Analysis options
+
+Every analysis option is an index option (`WITH (...)`, a default for every text field) and a text
+field's opclass parameter (`body bitbm25_text_ops (stemmer = 'en')`); none is required, and
+defaults never depend on the tokenizer (TIN's rule).
+
+| Option | Values | Default | Applies to |
+|---|---|---|---|
+| `tokenizer` | `unicode`, `whitespace`, `simple`, `literal`, `regex`, `ngram`, `edge_ngram`, `source_code`, `icu`, `chinese_compatible`, `jieba`, `lindera_zh`, `lindera_ja`, `lindera_ko` | `unicode` | |
+| `regex_pattern` | a regex (Rust's `regex` syntax), required | | `regex` |
+| `ngram_min`, `ngram_max` | 1 to 255, `ngram_min <= ngram_max`, required | | `ngram`, `edge_ngram` |
+| `ngram_prefix_only` | `true`, `false` | `false` | `ngram` |
+| `token_chars` | a comma list of `letter`, `digit`, `whitespace`, `punctuation`, `symbol` | `letter,digit` | `edge_ngram` |
+| `jieba_search_mode` | `true`, `false` | `true` | `jieba` |
+| `chinese_convert` | `t2s`, `s2t`, `tw2s`, `tw2sp`, `s2tw`, `s2twp` | none | `jieba`, `chinese_compatible` |
+| `lindera_nfkc`, `lindera_keep_whitespace` | `true`, `false` | `false` | `lindera_*` |
+| `lindera_reading_form` | `true`, `false` | `false` | `lindera_ja`, `lindera_ko` |
+| `case_folding` | `fold`, `preserve` | `fold` | all |
+| `accent_folding` | `fold`, `preserve`, `ascii` (Lucene's ASCII folding) | `fold` | all |
+| `stemmer` | ar cs da de el en es fi fr hu it nl no pl pt ro ru sv ta tr | none | all but `ngram` |
+| `stopwords` | a comma list of language codes: the stemmer's, and sq az eu be bn ca zh he hinglish id kk ne sl tg uz | none | all but the n-gram tokenizers |
+| `stopword_list` | your own words, separated by spaces or commas | none | all but the n-gram tokenizers |
+| `min_token_bytes` | 0 to 2692 (0: off) | 0 | all but the n-gram tokenizers |
+| `max_token_bytes` | 4 to 2692 | 256 | all |
+| `long_tokens` | `split`, `truncate`, `discard` (past `max_token_bytes`) | `split` | all |
+| `graphemes` | `emoji`, `retain`, `discard` (what `unicode` keeps between words) | `emoji` | `unicode` |
+| `alpha_num_only` | `true`, `false` (drop tokens with anything but ASCII letters and digits) | `false` | all but the n-gram tokenizers |
+| `trim` | `true`, `false` | `false` | all but the n-gram tokenizers |
+
+- **Query text** is analyzed by the field's search analyzer: the same options, with any
+  `search_<option>` (`search_tokenizer`, `search_stemmer`, ...) replacing its option, per field
+  or as a `WITH` default. An autocomplete field: `title bitbm25_text_ops (tokenizer =
+  'edge_ngram', ngram_min = 2, ngram_max = 10, search_tokenizer = 'unicode')`.
+- **Which setting wins.** A field's own parameter beats a `WITH` one, on the index side and the
+  search side alike. A `WITH` option a field's own tokenizer doesn't take is skipped for that
+  field (it is only a default: `WITH (stopwords = 'en')` beside an `edge_ngram` field), and so is
+  an index-side option under a search tokenizer that doesn't take it. An option written beside a
+  tokenizer that doesn't take it (in one `WITH`, or in a field's parameters) is refused with the
+  corrected clause; so is a value outside its set (`option-invalid`). `''` clears a `WITH`
+  default of `stemmer`, `stopwords`, `stopword_list` or `chinese_convert` for one field.
+- The analysis options of one `WITH` clause, or of one column's parameters, may hold 1,536 bytes
+  as Postgres stores them (`name=value` each): Postgres keeps them in a catalog row that can't
+  grow past about 2 KB safely. A stopword list longer than that is better given as a language.
+- **Tokenizers with large data** are cargo features, off in a source build: `icu`, `jieba`,
+  `chinese-convert`, `lindera-ja`, `lindera-ko`, `lindera-zh` (`cargo pgrx install --features
+  "jieba icu"`). Release packages carry every feature but `lindera-zh`, whose CC-CEDICT
+  dictionary is CC BY-SA 4.0 (a build that enables it must carry that notice). An index naming a
+  tokenizer the build lacks fails with `analyzer-not-built`, naming the feature.
+- **Known limits.** The n-gram tokenizers emit up to `ngram_max - ngram_min + 1` grams per
+  character of text, so an index grows by that factor; a wildcard or fuzzy pattern on an n-gram
+  field is cut into grams too. For Japanese, use `accent_folding = 'preserve'`: the default
+  folding takes dakuten and handakuten off kana (Unicode decomposes them into combining marks).
+
+## Synonyms
+
+Synonyms apply at query time: `bitbm25.expand_synonyms` rewrites the words a user typed into TINQL
+with the alternatives that rules give, analyzed as the field's queries are.
+
+```sql
+SELECT * FROM docs
+WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
+                                       ARRAY(SELECT rule FROM my_synonyms));
+-- with the rule 'sofa, couch, settee chair':  ["couch" "settee chair" "sofa"] "bed"
+```
+
+- `bitbm25.expand_synonyms(index regclass, field text, words text, rules text[], mode text DEFAULT
+  'all', max_alternatives int DEFAULT 32) RETURNS text`, `STABLE` and `PARALLEL SAFE`.
+- Rules are Solr's format: `a, b, c` (any of them finds all of them) and `x y => p, q r` (`x y`
+  searches `p` or `q r` instead); `\,` puts a comma in a term; `#` comments and blank lines are
+  ignored. At each word the longest matching left side wins, and every rule of that length
+  contributes; rules don't chain. Every rule in the array is applied (ParadeDB reads at most 1,024
+  per key).
+- `field` is an index column's name (`body`, `expr` for an expression) or a jsonb path as
+  `meta #>> '{a,b}'`, and may be NULL for an index with one text field; the error for an unknown
+  one lists the index's fields. On an index with a jsonb column, the caller needs `SELECT` on the
+  table or on that column (its keys name fields).
+- `mode => 'any'` ORs the runs instead of ANDing them. `max_alternatives` caps one run's
+  alternatives; more is an error (`synonym-too-many-alternatives`) that gives the call with the
+  number needed, where ParadeDB drops the rest silently.
+- A NULL `words` (or `index`, `mode`, `max_alternatives`) gives NULL; NULL `rules`, or a NULL
+  element, mean no rule.
+- Alternatives score as ordinary TINQL terms (ParadeDB blends one run into a single term).
+- A multi-word alternative is a phrase, so the field needs `positions = true`; a field whose
+  search analyzer stacks tokens (n-grams, Jieba's search mode) is refused.
+- `bitbm25.check_synonym_rule(rule text) RETURNS boolean` checks one rule without an index, for a
+  rules table: `CREATE TABLE my_synonyms (rule text CHECK (bitbm25.check_synonym_rule(rule)))`
+  refuses a bad rule at `INSERT`, saying where it fails.
+- **This round:** the output quotes every alternative, and `==>` refuses quoted phrases until the
+  query-language piece lands, so the function's output is ready but `==>` over it waits for that
+  piece.
 
 ## How it stores and maintains the index
 
