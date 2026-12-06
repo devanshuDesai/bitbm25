@@ -71,11 +71,6 @@ mod tests {
         Spi::run("SELECT bitbm25.test_allow_any_shape(true); CREATE TABLE d (price numeric(40,2)); CREATE INDEX ON d USING bitbm25 (price)").unwrap();
     }
 
-    #[pg_test(error = "column \"r\" is a numrange, which bitbm25 indexes don't cover yet")]
-    fn refuses_numrange() {
-        Spi::run("SELECT bitbm25.test_allow_any_shape(true); CREATE TABLE d (r numrange); CREATE INDEX ON d USING bitbm25 (r)").unwrap();
-    }
-
     #[pg_test(error = "bitbm25 can't cover column \"v\" of type character varying[]")]
     fn refuses_varchar_array() {
         Spi::run("SELECT bitbm25.test_allow_any_shape(true); CREATE TABLE d (v varchar[]); CREATE INDEX ON d USING bitbm25 (v)").unwrap();

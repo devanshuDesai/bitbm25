@@ -1236,6 +1236,18 @@ fn filter_tri_all(idx: &Index, b: u32, f: &Filter, mask: u64) -> Tri {
                 return t;
             }
         }
+        // an encoded column: its codes, out of line (a PLAIN one pays one test here)
+        if col.coded() {
+            // few rows of a packed comparison: their codes where they are, inline
+            if let Filter::Cmp { op, value, .. } = f {
+                if (valid & mask).count_ones() <= 32 {
+                    if let Some((t, u)) = col.cmp_few(b, *op, value, valid & mask) {
+                        return Tri { t, u };
+                    }
+                }
+            }
+            return coded_tri(col, b, f, valid, mask);
+        }
         // a comparison of a fixed-width number column with a constant: read the numbers in place
         if let (Filter::Cmp { op, value, .. }, false) = (f, col.spec.multi) {
             let c = match value {
@@ -1297,6 +1309,25 @@ fn filter_tri_all(idx: &Index, b: u32, f: &Filter, mask: u64) -> Tri {
     }
 }
 
+/// Filter `f` over block `b` of an encoded column: from its codes when it can, else row by row.
+#[inline(never)]
+fn coded_tri(col: &crate::column::ColumnData, b: u32, f: &Filter, valid: u64, mask: u64) -> Tri {
+    if let Some((t, u)) = col.code_filter(b, f, valid & mask) {
+        return Tri { t, u };
+    }
+    let (mut out, mut rows) = (Tri::default(), valid & mask);
+    while rows != 0 {
+        let r = rows.trailing_zeros();
+        rows &= rows - 1;
+        match filter_row(f, &col.value((b << SHIFT | r) as usize)) {
+            Some(true) => out.t |= 1 << r,
+            None => out.u |= 1 << r,
+            Some(false) => {}
+        }
+    }
+    out
+}
+
 /// Filter `f`'s answer for all of block `b` from its summary, when the summary proves it: no
 /// non-NULL value can pass (the NULL rows are then UNKNOWN, or TRUE for `IS NULL`), or every row
 /// passes. None when only a look at the rows can tell.
@@ -1351,6 +1382,7 @@ fn summarized(b: u32, col: &crate::column::ColumnData, f: &Filter, valid: u64) -
 pub(crate) fn filter_col(f: &Filter) -> u16 {
     match f {
         Filter::Cmp { col, .. } | Filter::In { col, .. } | Filter::Prefix { col, .. } | Filter::RangeOp { col, .. } | Filter::IsNull(col) => *col,
+        Filter::ArrayAll { col, .. } | Filter::ArrayOp { col, .. } | Filter::RangeBound { col, .. } | Filter::RangeTest { col, .. } => *col,
     }
 }
 
@@ -1396,6 +1428,54 @@ fn filter_row(f: &Filter, v: &Value) -> Option<bool> {
         },
         Filter::RangeOp { op, value, .. } => match v {
             Value::Range(r) => Some(range_op(*op, r, value)),
+            _ => None,
+        },
+        // `value op ALL(col)`: NOT (some element is FALSE), three-valued
+        Filter::ArrayAll { op, value, .. } => match v {
+            Value::Multi(els) => {
+                let (mut unknown, mut each) = (false, els.iter());
+                loop {
+                    match each.next() {
+                        None => break Some(!unknown).filter(|t| *t),
+                        Some(Value::Null) => unknown = true,
+                        Some(e) => match cmp(e, *op, value) {
+                            Some(false) => break Some(false),
+                            Some(true) => {}
+                            None => unknown = true,
+                        },
+                    }
+                }
+            }
+            _ => None,
+        },
+        Filter::ArrayOp { values: None, .. } => None,
+        Filter::ArrayOp { op, values: Some(c), .. } => match v {
+            Value::Multi(els) => {
+                // Postgres's array_contain_compare: a NULL element is in nothing
+                let within = |small: &[Value], big: &[Value]| small.iter().all(|x| *x != Value::Null && big.iter().any(|y| *y != Value::Null && pg_eq(x, y)));
+                Some(match op {
+                    crate::ArrayOp::Contains => within(c, els),
+                    crate::ArrayOp::ContainedBy => within(els, c),
+                    // array_eq: NULL equals NULL
+                    crate::ArrayOp::Equals => els.len() == c.len() && els.iter().zip(c).all(|(a, b)| match (a, b) {
+                        (Value::Null, Value::Null) => true,
+                        (Value::Null, _) | (_, Value::Null) => false,
+                        (a, b) => pg_eq(a, b),
+                    }),
+                })
+            }
+            _ => None,
+        },
+        Filter::RangeBound { upper, op, value, .. } => match v {
+            Value::Range(r) => cmp(crate::value::bound_value(r, *upper), *op, value),
+            _ => None,
+        },
+        Filter::RangeTest { test, .. } => match v {
+            Value::Range(r) => Some(match test {
+                crate::RangeTest::IsEmpty => r.flags.empty,
+                crate::RangeTest::LowerInf => !r.flags.empty && r.flags.lower_inf,
+                crate::RangeTest::UpperInf => !r.flags.empty && r.flags.upper_inf,
+            }),
             _ => None,
         },
     }
@@ -1743,6 +1823,9 @@ impl Scan<'_, '_> {
             (Some(crate::SortKey::Score), Some(crate::SortValue::Score(l))) => scored && *l > 0.0 && bound() * (1.0 + 1e-5) < *l as f64,
             (Some(&crate::SortKey::Column { col, desc, nulls_first }), Some(crate::SortValue::Value(l))) => {
                 let Some(c) = self.seg.idx.columns.get(col as usize) else { return false };
+                if matches!(c.spec.kind, crate::ColumnKind::Range(_)) {
+                    return false; // ranges have no block summary: a range sort key prunes nothing
+                }
                 let s = c.summary(b);
                 let best = if (s.nulls > 0 && nulls_first) || s.min == Value::Null { Value::Null } else if desc { s.max } else { s.min };
                 crate::cmp_values(&best, l, desc, nulls_first).is_gt()

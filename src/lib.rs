@@ -49,7 +49,11 @@ mod seg;
 mod span;
 mod synonym;
 mod value;
-pub use agg::{Agg, AggOutput, AggState, BigSum, Group, Sum};
+pub use agg::{agg_fits, key_fits, set_percentile_fma, Agg, AggOutput, AggState, BigSum, Group, GroupKey, IntWidth, Sum, TruncUnit};
+#[cfg(any(test, feature = "oracle"))]
+pub use agg::agg_reference_by;
+#[cfg(any(test, feature = "oracle"))]
+pub use column::force_plain_columns;
 pub use analysis::lang::analysis_language;
 /// An analyzer text-form value (`regex=`, `stoplist=`) percent-encoded, for hosts that write text forms.
 pub use analysis::form::pct_encode as encode_analyzer_value;
@@ -57,7 +61,7 @@ pub use analyzer::{field_tokens, Analyzer, ANALYSIS_VERSION};
 pub use collection::Collection;
 pub use exclusion::Exclusion;
 pub use highlight::{highlight, snippet};
-pub use pred::{CmpOp, Filter, Pred, RangeOp, SharedThreshold, SortKey, SortTuple, SortValue, Weighting};
+pub use pred::{ArrayOp, CmpOp, Filter, Pred, RangeOp, RangeTest, SharedThreshold, SortKey, SortTuple, SortValue, Weighting};
 pub use query::{Matcher, Query};
 pub use span::{PosFilter, Span};
 pub use tin::TinqlOptions;
@@ -632,8 +636,8 @@ impl Search {
         for k in &keys {
             if let SortKey::Column { col, .. } = *k {
                 let spec = self.columns.get(col as usize).ok_or_else(|| refuse("order-unsupported-column", format!("sort column {col} of a schema of {} columns", self.columns.len())))?;
-                if spec.multi || matches!(spec.kind, ColumnKind::Range(_)) {
-                    return Err(refuse("order-unsupported-column", format!("column {col} ({:?}{}) has no order to sort by", spec.kind, if spec.multi { "[]" } else { "" })));
+                if spec.multi {
+                    return Err(refuse("order-unsupported-column", format!("column {col} ({:?}[]) has no order to sort by", spec.kind)));
                 }
                 if !seen.insert(col) {
                     return Err(refuse("order-unsupported-column", format!("column {col} is a sort key twice")));
@@ -680,54 +684,166 @@ impl Search {
     }
 
     /// Aggregates over the matching, unexcluded rows that `vis` says are visible, grouped by the
-    /// values of the `group_by` columns. Rows in ranges `vis.all_visible` approves use the
-    /// segment's values; every other candidate goes through `vis.visible`.
+    /// values of the `group_by` columns: `aggregate_by` with column keys and no budget.
     pub fn aggregate(&self, aggs: &[Agg], group_by: &[u16], vis: &mut impl Visibility) -> io::Result<AggOutput> {
-        if group_by.len() > 1 {
-            return Err(not_yet("grouping by several columns is not supported yet (parity piece 7)"));
+        let keys: Vec<GroupKey> = group_by.iter().map(|&c| GroupKey::Column(c)).collect();
+        self.aggregate_by(aggs, &keys, usize::MAX, vis)
+    }
+
+    /// Aggregates over the matching, unexcluded rows that `vis` says are visible, grouped by
+    /// `keys` (any number; NULLs group together), every group and state charged against
+    /// `budget_bytes`: past it, `agg-memory-exceeded` (`OutOfMemory`) and no output. Rows in
+    /// ranges `vis.all_visible` approves use the segment's values; every other candidate goes
+    /// through `vis.visible`. Keys are computed only for visible rows, so an expression's error
+    /// (`pushed-expression-error`) comes only from a row Postgres would see.
+    pub fn aggregate_by(&self, aggs: &[Agg], keys: &[GroupKey], budget_bytes: usize, vis: &mut impl Visibility) -> io::Result<AggOutput> {
+        // before anything walks them: wrappers and FILTER predicates past their limits are refused
+        const MAX_WRAP: usize = 64;
+        if aggs.iter().any(|a| agg::agg_depth(a) > MAX_WRAP) || keys.iter().any(|k| agg::key_depth(k) > MAX_WRAP) {
+            return Err(refuse("query-too-deep", format!("FILTERs or coalesce nested deeper than {MAX_WRAP}")));
         }
-        let cols = aggs.iter().filter_map(|a| match a {
-            Agg::Count(c) => *c,
-            Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => Some(*c),
-        });
-        for c in cols.chain(group_by.iter().copied()) {
-            let spec = self.columns.get(c as usize).ok_or_else(|| bad_input(format!("column {c} of a schema of {} columns", self.columns.len())))?;
-            if spec.multi || matches!(spec.kind, ColumnKind::Range(_)) {
-                return Err(not_yet(format!("aggregates over array and range columns are not supported yet (parity piece 7): column {c}")));
+        for a in aggs {
+            let mut at = a;
+            while let Agg::Filtered(inner, p) = at {
+                if pred::too_deep(p, pred::MAX_PRED_DEPTH) {
+                    return Err(refuse("query-too-deep", format!("a FILTER predicate nested deeper than {}", pred::MAX_PRED_DEPTH)));
+                }
+                at = inner;
             }
         }
-        let scales = aggs
-            .iter()
-            .map(|a| match a {
-                Agg::Count(_) => 0,
-                Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => column::scale_of(&self.columns[*c as usize].kind),
-            })
-            .collect();
-        let mut groups = agg::Groups::new(aggs.to_vec(), scales, !group_by.is_empty());
-        let key = group_by.first().copied();
-        let add = |groups: &mut agg::Groups, idx: &Index, row: usize| {
+        let spec = |c: u16| self.columns.get(c as usize).ok_or_else(|| bad_input(format!("column {c} of a schema of {} columns", self.columns.len())));
+        for a in aggs {
+            for c in agg::order_columns(a) {
+                if spec(c)?.multi {
+                    return Err(not_yet(format!("{a:?} orders by an array column, which runs in the host")));
+                }
+            }
+            if let Some(c) = agg::input(a) {
+                let sp = spec(c)?;
+                if !agg::agg_fits(a, sp) {
+                    return Err(not_yet(format!("{a:?} over column {c} ({:?}{}) runs in the host", sp.kind, if sp.multi { "[]" } else { "" })));
+                }
+            }
+        }
+        for k in keys {
+            let sp = spec(k.col())?;
+            if !agg::key_fits(k, sp) {
+                return Err(refuse("group-key-unsupported", format!("group key {k:?} doesn't fit column {}, which is {:?}{}", k.col(), sp.kind, if sp.multi { "[]" } else { "" })));
+            }
+        }
+        let mut groups = agg::Groups::new(aggs.to_vec(), &|c| column::scale_of(&self.columns[c as usize].kind), !keys.is_empty(), budget_bytes);
+        let views = views(&self.parts);
+        let seg_of = |idx: &Index| views.iter().position(|(s, _)| std::ptr::eq(*s, idx)).expect("one of the parts");
+        // FILTER predicates: each one's TRUE rows, a bit per row per part, charged to the budget
+        let mut preds: Vec<&Pred> = Vec::new();
+        let per_agg: Vec<Vec<usize>> = aggs.iter().map(|a| agg::filters(a).into_iter().map(|p| preds.iter().position(|q| *q == p).unwrap_or_else(|| { preds.push(p); preds.len() - 1 })).collect()).collect();
+        let mut masks: Vec<Vec<Vec<u64>>> = Vec::with_capacity(preds.len());
+        for p in &preds {
+            let bytes = views.iter().map(|(s, _)| s.rows().div_ceil(64) * 8).sum::<usize>();
+            groups.charge(bytes)?;
+            let mut f = Search::build(self.parts.to_vec(), (*p).clone(), u16::MAX as usize + 1, &self.columns)?;
+            f.stop = self.stop.clone();
+            let mut m: Vec<Vec<u64>> = views.iter().map(|(s, _)| vec![0u64; s.rows().div_ceil(64)]).collect();
+            let fl = f.latch();
+            f.visit(&views, &mut Sink::Blocks(&mut |idx, b, rows| m[seg_of(idx)][b as usize] |= rows), &|| fl.stopped())?;
+            fl.after()?;
+            masks.push(m);
+        }
+        // scores, for a collect ordered by them: one exhaustive ranking of every match
+        let mut scores: HashMap<u64, f32> = HashMap::new();
+        if aggs.iter().any(|a| agg::orders_by_score(a)) {
+            let n = self.count(&mut AllVisible)? as usize;
+            groups.charge(n.saturating_mul(32))?;
+            scores = self.ranked(n, false, None)?.into_iter().collect();
+        }
+        let failed: std::cell::RefCell<Option<io::Error>> = Default::default();
+        let key_buf: std::cell::RefCell<Vec<Value<'static>>> = std::cell::RefCell::new(Vec::with_capacity(keys.len()));
+        // keys whose equal values are one value (no -0.0, 1.0 vs 1.00, ...): their canonical bytes
+        // stand for them, a dictionary-coded keyword's taken from its code (memoized per part)
+        let exact = keys.iter().all(|k| matches!(k, GroupKey::Column(c) if !self.columns[*c as usize].multi && matches!(self.columns[*c as usize].kind, ColumnKind::Int | ColumnKind::Bool | ColumnKind::Uuid | ColumnKind::Date | ColumnKind::Timestamp | ColumnKind::TimestampTz | ColumnKind::Keyword)));
+        let memo: std::cell::RefCell<Vec<Option<Vec<Option<Box<[u8]>>>>>> = std::cell::RefCell::new(vec![None; views.len() * keys.len()]);
+        let key_bytes: std::cell::RefCell<Vec<u8>> = Default::default();
+        let add = |groups: &mut agg::Groups, idx: &Index, part: usize, row: usize| {
+            if failed.borrow().is_some() {
+                return;
+            }
             let value = |c: u16| idx.columns.get(c as usize).map_or(Value::Null, |col| col.value(row));
-            groups.add(idx.id(row), key.map_or(Value::Null, value), &value);
+            let pass = |i: usize| per_agg[i].iter().all(|&f| masks[f][part][row >> 6] >> (row & 63) & 1 == 1);
+            let score = |id: u64| scores.get(&id).copied().unwrap_or(0.0);
+            let codes = |c: u16, f: &mut dyn FnMut(Option<u64>)| idx.columns.get(c as usize).and_then(|col| col.dict_codes(row, f));
+            let dict_key = exact && keys.iter().any(|k| idx.columns.get(k.col() as usize).is_some_and(column::ColumnData::is_dict));
+            let r = if dict_key {
+                let mut bytes = key_bytes.borrow_mut();
+                bytes.clear();
+                let mut memo = memo.borrow_mut();
+                let mut charge = 0usize;
+                for (i, k) in keys.iter().enumerate() {
+                    let at = bytes.len();
+                    if keys.len() > 1 {
+                        bytes.extend([0; 4]);
+                    }
+                    let col = idx.columns.get(k.col() as usize);
+                    let mut code = None;
+                    let dict = col.is_some_and(column::ColumnData::is_dict) && col.and_then(|c| c.dict_codes(row, &mut |x| code = x)).is_some();
+                    match (dict, code) {
+                        (true, Some(x)) => {
+                            let slot = memo[part * keys.len() + i].get_or_insert_with(Vec::new);
+                            if slot.len() <= x as usize {
+                                slot.resize(x as usize + 1, None);
+                            }
+                            let entry = slot[x as usize].get_or_insert_with(|| {
+                                let mut b = Vec::new();
+                                if !col.expect("a dictionary column").dict_canon(x, &mut b) {
+                                    Value::Null.encode(&mut b);
+                                }
+                                charge += b.len() + 32;
+                                b.into_boxed_slice()
+                            });
+                            bytes.extend_from_slice(entry);
+                        }
+                        _ => agg::canon_into(&value(k.col()), &mut bytes),
+                    }
+                    if keys.len() > 1 {
+                        let n = (bytes.len() - at - 4) as u32;
+                        bytes[at..at + 4].copy_from_slice(&n.to_le_bytes());
+                    }
+                }
+                drop(memo);
+                let make = || keys.iter().map(|k| value(k.col())).collect::<Vec<_>>();
+                groups.charge(charge).and_then(|_| groups.add(idx.id(row), part as u32, agg::KeyIn::Bytes(&bytes, &make), &value, &pass, &score, &codes))
+            } else {
+                let mut key = key_buf.borrow_mut();
+                keys.iter().try_for_each(|k| agg::key_value(k, &value).map(|v| key.push(v))).and_then(|_| groups.add(idx.id(row), part as u32, agg::KeyIn::Values(&mut key), &value, &pass, &score, &codes))
+            };
+            if let Err(e) = r {
+                *failed.borrow_mut() = Some(e);
+            }
         };
+        let decode = |part: u32, col: u16, k: u64| views.get(part as usize).and_then(|v| v.0.columns.get(col as usize)).map_or(Value::Null, |c| c.dict_value(k));
         let latch = self.latch();
         latch.check()?;
-        let stop = || latch.stopped();
-        let views = views(&self.parts);
+        let stop = || latch.stopped() || failed.borrow().is_some();
         let rows_of = |b: u32, mut m: u64, f: &mut dyn FnMut(usize)| {
             while m != 0 {
                 f((b << seg::SHIFT | m.trailing_zeros()) as usize);
                 m &= m - 1;
             }
         };
+        let done = |groups: agg::Groups| match failed.borrow_mut().take() {
+            Some(e) => Err(e),
+            None => groups.finish(&decode),
+        };
         if vis.sees_everything() {
-            self.visit(&views, &mut Sink::Blocks(&mut |idx, b, m| rows_of(b, m, &mut |r| add(&mut groups, idx, r))), &stop)?;
+            self.visit(&views, &mut Sink::Blocks(&mut |idx, b, m| { let part = seg_of(idx); rows_of(b, m, &mut |r| add(&mut groups, idx, part, r)) }), &stop)?;
+            if let Some(e) = failed.borrow_mut().take() {
+                return Err(e);
+            }
             latch.after()?;
-            return groups.finish();
+            return done(groups);
         }
         // As `count`: each block with matches is asked about once, over its matching rows' ids;
         // the rows of blocks said true to are used from the segment. Then every other row not in a
         // range said true to goes to `visible`, a bounded chunk at a time, ids ascending.
-        let seg_of = |idx: &Index| views.iter().position(|(s, _)| std::ptr::eq(*s, idx)).expect("one of the parts");
         let (mut ranges, mut pending) = (Vec::new(), Vec::new());
         self.visit(
             &views,
@@ -737,15 +853,25 @@ impl Search {
                     let id = idx.id(r);
                     (lo, hi) = (lo.min(id), hi.max(id));
                 });
-                if vis.all_visible(lo..=hi) {
+                // what is kept for later is charged too (16 bytes a range, 24 a pending block)
+                let yes = vis.all_visible(lo..=hi);
+                if let Err(e) = groups.charge(if yes { 16 } else { 24 }) {
+                    *failed.borrow_mut() = Some(e);
+                    return;
+                }
+                if yes {
                     ranges.push((lo, hi));
-                    rows_of(b, m, &mut |r| add(&mut groups, idx, r));
+                    let part = seg_of(idx);
+                    rows_of(b, m, &mut |r| add(&mut groups, idx, part, r));
                 } else {
                     pending.push((seg_of(idx), b, m));
                 }
             }),
             &stop,
         )?;
+        if let Some(e) = failed.borrow_mut().take() {
+            return Err(e);
+        }
         latch.after()?;
         ranges.sort_unstable();
         let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
@@ -762,11 +888,15 @@ impl Search {
             rows_of(b, m, &mut |r| {
                 let id = idx.id(r);
                 if covered(id) {
-                    add(&mut groups, idx, r);
+                    add(&mut groups, idx, s, r);
                 } else {
                     rest.push((id, s, r));
                 }
             });
+            groups.charge(24 * m.count_ones() as usize)?;
+            if let Some(e) = failed.borrow_mut().take() {
+                return Err(e);
+            }
         }
         rest.sort_unstable();
         let (mut ids, mut answers) = (Vec::new(), Vec::new());
@@ -780,11 +910,14 @@ impl Search {
             }
             for (&(_, s, r), &yes) in chunk.iter().zip(&answers) {
                 if yes {
-                    add(&mut groups, views[s].0, r);
+                    add(&mut groups, views[s].0, s, r);
                 }
             }
+            if failed.borrow().is_some() {
+                break;
+            }
         }
-        groups.finish()
+        done(groups)
     }
 
     /// The matching, unexcluded rows that `vis` says are visible. A matching row whose id lies in
@@ -1341,17 +1474,24 @@ fn planned_at(segs: &[SegView], p: Pred, fields: usize, columns: &[ColumnSpec], 
             let col = scan::filter_col(&f) as usize;
             let spec = columns.get(col).ok_or_else(|| bad_input(format!("column {col} of a schema of {} columns", columns.len())))?;
             let fits = |v: &Value| column::constant_fits(spec, v);
+            let range = matches!(spec.kind, ColumnKind::Range(_)) && !spec.multi;
+            // a range column compares with ranges (range_cmp); elements only under @>
+            let whole = |v: &Value| !range || matches!(v, Value::Range(_) | Value::Null);
+            let element = |v: &Value| !matches!(v, Value::Multi(_) | Value::Range(_)) && fits(v);
             let ok = match &f {
-                Filter::Cmp { value, .. } => fits(value),
-                Filter::In { values, .. } => values.iter().all(fits),
+                Filter::Cmp { value, .. } => fits(value) && whole(value),
+                Filter::In { values, .. } => values.iter().all(|v| fits(v) && whole(v)),
                 Filter::Prefix { .. } => spec.kind == ColumnKind::Keyword,
                 Filter::IsNull(_) => true,
                 Filter::RangeOp { op, value, .. } => match (&spec.kind, spec.multi) {
-                    (_, true) if *op != RangeOp::Overlaps => return Err(not_yet("@> and <@ on array columns are not supported yet (parity piece 7)")),
-                    (_, true) => matches!(value, Value::Multi(_) | Value::Null) && fits(value),
-                    (ColumnKind::Range(_), false) => fits(value),
+                    (_, true) => *op == RangeOp::Overlaps && matches!(value, Value::Multi(_) | Value::Null) && fits(value),
+                    (ColumnKind::Range(_), false) => fits(value) && (matches!(op, RangeOp::Overlaps | RangeOp::Contains | RangeOp::ContainedBy) || whole(value)),
                     _ => false,
                 },
+                Filter::ArrayAll { value, .. } => spec.multi && element(value),
+                Filter::ArrayOp { values, .. } => spec.multi && values.iter().flatten().all(element),
+                Filter::RangeBound { value, .. } => range && element(value),
+                Filter::RangeTest { .. } => range,
             };
             if !ok {
                 return Err(refuse("filter-type-mismatch", format!("{f:?} doesn't fit column {col}, which is {:?}{}", spec.kind, if spec.multi { "[]" } else { "" })));
@@ -2133,21 +2273,25 @@ impl Merge {
         if let Some(p) = parts.iter().find(|p| p.exclusion.as_ref().is_some_and(|e| !e.belongs_to(p.segment.index()))) {
             return Err(refuse("exclusion-foreign", format!("a part's exclusion belongs to another segment than its own ({} rows)", p.segment.index().rows())));
         }
-        if let Some(first) = parts.first().map(|p| p.segment.index()) {
-            if parts.iter().any(|p| p.segment.index().params() != first.params()) {
+        // a part without a text field has no k1/b or positions to disagree on
+        let mut texts = parts.iter().map(|p| p.segment.index()).filter(|i| !i.fields.is_empty());
+        if let Some(first) = texts.next() {
+            if texts.clone().any(|i| i.params() != first.params()) {
                 return Err(refuse("params-mismatch", "segments built with different k1/b can't be merged"));
             }
-            if parts.iter().any(|p| p.segment.index().has_positions() != first.has_positions()) {
+            if texts.any(|i| i.has_positions() != first.has_positions()) {
                 return Err(bad_input("segments with and without positions can't be merged: phrases would stop working"));
             }
         }
         Ok(Merge { parts, threads: 1, memory: None, scratch: None, stop: None, schema: None })
     }
 
-    /// The fewest heap bytes the merge needs: about 80 per input row, the output's lexicon, and
-    /// what the largest term's live postings and positions take while it is merged; never the
-    /// parts' total size. That holds with a scratch directory (`scratch`), where postings and
-    /// positions go while the segment is assembled; without one they are held in memory too.
+    /// The fewest heap bytes the merge needs: about 80 per input row, the output's lexicon, what
+    /// the largest term's live postings and positions take while it is merged, and the largest
+    /// column's streaming state (write buffers, block statistics, dictionary maps; never its
+    /// values' bytes); never the parts' total size. That holds with a scratch directory
+    /// (`scratch`), where postings, positions and columns go while the segment is assembled;
+    /// without one they are held in memory too.
     /// Reads the parts' postings to find their largest term.
     /// `new` under the index's current schema, as `Search::in_schema`; the merged segment
     /// records the schema's identity and order field.
@@ -2261,7 +2405,11 @@ fn merge_needs(segs: &[SegView], threads: usize) -> usize {
         batch_bytes += name.len() + postings * ENCODED_POSTING + positions * ENCODED_POSITION;
         largest_batch = largest_batch.max(batch_bytes);
     }
-    rows * PER_ROW + lexicon + threads * largest + held * largest_batch + FIXED
+    // the column part: one column at a time, streamed (`column::merge_column_needs`)
+    let live: usize = segs.iter().map(|(s, del)| s.rows() - del.iter().map(|w| w.count_ones() as usize).sum::<usize>()).sum();
+    let ncols = segs.iter().map(|s| s.0.columns.len()).max().unwrap_or(0);
+    let columns = (0..ncols).map(|c| column::merge_column_needs(&segs.iter().map(|s| s.0.columns.get(c)).collect::<Vec<_>>(), live)).max().unwrap_or(0);
+    rows * PER_ROW + lexicon + threads * largest + held * largest_batch + FIXED + columns
 }
 
 /// Terms of about this many bytes of input are merged as one batch.
@@ -2275,7 +2423,7 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path)
             Some(s) => (
                 seg::SegMeta { schema: s.id, order_field: s.order_field.or((!s.fields.is_empty()).then_some(0)) },
                 s.fields.iter().map(|f| field(seg::FieldCfg::of(f))).collect(),
-                s.columns.iter().map(|c| crate::column::ColumnData::build(c.clone(), false, &[])).collect(),
+                s.columns.iter().map(|c| crate::column::Out::Mem(crate::column::ColumnData::build(c.clone(), false, &[]))).collect(),
             ),
             None => {
                 let cfg = seg::FieldCfg { params: Params::default(), positions: true, gaps: PositionGaps::Collapse, analyzer: String::new(), search_analyzer: String::new() };
@@ -2315,9 +2463,12 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path)
     if segs.iter().any(|(s, del)| !del.is_empty() && del.len() != s.rows().div_ceil(64)) {
         return Err(bad_input("an excluded-rows bitset needs one bit per row: rows.div_ceil(64) words, or none"));
     }
-    let order = first.order();
+    // order and order field: the first part's that a field ordered (one without a field, or merged
+    // only from such, is in the order added because it had nothing to order by)
+    let lead = segs.iter().map(|s| s.0).find(|s| s.meta.order_field.is_some()).unwrap_or(first);
+    let order = lead.order();
     let meta = match schema {
-        Some(s) => seg::SegMeta { schema: s.id, order_field: s.order_field.or(first.meta.order_field) },
+        Some(s) => seg::SegMeta { schema: s.id, order_field: s.order_field.or(lead.meta.order_field) },
         None => first.meta.clone(),
     };
     let by = meta.order_field.unwrap_or(0) as usize;
@@ -2355,6 +2506,10 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path)
         return Err(bad_input("segments with different columns merge only under the index's current schema: Merge::in_schema"));
     }
     let mut columns = Vec::with_capacity(nc);
+    let dir = match file {
+        Some((scratch, _)) if nc > 0 => Some(Arc::new(seg::TempDir::new_in(scratch, "columns")?)),
+        _ => None,
+    };
     for c in 0..nc {
         let spec = match (segs.iter().find_map(|s| s.0.columns.get(c)), schema) {
             (Some(col), _) => col.spec.clone(),
@@ -2365,8 +2520,13 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path)
             return Err(bad_input(format!("segments whose column {c} differs in kind can't be merged")));
         }
         let impure = segs.iter().any(|s| s.0.columns.get(c).is_some_and(|col| col.impure));
-        let values: Vec<Value<'static>> = rows.iter().map(|&(_, s, r)| segs[s as usize].0.columns.get(c).map_or(Value::Null, |col| col.value(r as usize))).collect();
-        columns.push(column::ColumnData::build(spec, impure, &values));
+        // streamed: read in place from the parts, written through buffers (into the scratch
+        // directory when there is one), one column at a time
+        let inputs: Vec<Option<&column::ColumnData>> = segs.iter().map(|s| s.0.columns.get(c)).collect();
+        columns.push(column::merge_column(&spec, impure, &inputs, &rows, dir.as_ref(), &format!("column-{c}"))?);
+        if stop() {
+            return Err(interrupted());
+        }
     }
     let mut asm = seg::Assembler::new(order, meta, inputs, columns, ids);
     if let Some((scratch, path)) = file {

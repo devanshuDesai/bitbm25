@@ -222,7 +222,7 @@ An index covers text fields and typed columns, chosen per column by operator cla
 | `bitbm25_text_ops` (default for text) | text, varchar, citext | a searchable text field |
 | `bitbm25_text_array_ops` (default for text[]) | text[] | one text field of the elements (`position_gaps` says whether a phrase may span two) |
 | `bitbm25_json_ops` (default for jsonb) | jsonb | every key path discovered as it is seen: a text sub-field (`meta->>'k' ==> q`) and keyword, integer, float or bool sub-columns for filters |
-| `bitbm25_column_ops` (default for the rest) | integers, floats, `numeric(p,s)` (p ≤ 38), bool, uuid, date, timestamp, timestamptz, their ranges (not `numrange` yet) and arrays | a covered column for filters, sort keys and aggregates |
+| `bitbm25_column_ops` (default for the rest) | integers, floats, `numeric(p,s)` (p ≤ 38), bool, uuid, date, timestamp, timestamptz, their ranges (`numrange` bounds up to 38 digits) and arrays (one-dimensional, from 1) | a covered column for filters, sort keys and aggregates |
 | `bitbm25_keyword_ops` | text, varchar, text[] | exact values (`=`, `IN`, `LIKE 'prefix%'`), grouping and `min`/`max` under `C` |
 
 Text fields take per-field options as opclass parameters, e.g. `(title bitbm25_text_ops (k1 = 0.9,

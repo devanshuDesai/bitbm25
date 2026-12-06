@@ -96,12 +96,7 @@ unsafe extern "C-unwind" fn callback(_index: pg_sys::Relation, tid: pg_sys::Item
         if !row.is_indexed(&s.desc) {
             return;
         }
-        if s.builder.is_none() {
-            // None: nothing to index yet (a jsonb-only index with no path)
-            let Some(b) = s.desc.builder() else { return };
-            s.builder = Some(b);
-        }
-        let b = s.builder.as_mut().unwrap();
+        let b = s.builder.get_or_insert_with(|| s.desc.builder());
         row.add_to(b, id).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         s.rows += 1;
         if b.memory_bytes() > s.limit {
