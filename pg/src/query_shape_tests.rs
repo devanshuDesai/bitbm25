@@ -191,5 +191,24 @@ mod tests {
         assert!(explain(c).contains("bitbm25 count"), "{}", explain(c));
         assert_eq!(count(c), 1);
     }
+
+    /// A wide AT LEAST (10,000 items, min 5,000) plans and runs in bounded time: its estimate
+    /// switches to the normal approximation (security review of the selectivity estimate).
+    #[pg_test]
+    fn wide_at_least_plans_quickly() {
+        Spi::run(
+            "CREATE TABLE wq (id int, body text); INSERT INTO wq SELECT g, 'w' || g % 10000 || ' w' || (g * 7) % 10000 FROM generate_series(1, 2000) g;
+             CREATE INDEX wq_idx ON wq USING bitbm25 (body); SET statement_timeout = '30s'",
+        )
+        .unwrap();
+        let list = (0..10_000).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ");
+        let t0 = std::time::Instant::now();
+        let plan = explain(&format!("SELECT id FROM wq WHERE body ==> 'AT LEAST 5000 OF [{list}]'"));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5), "planned in {:?}", t0.elapsed());
+        assert!(plan.contains("Custom Scan (bitbm25)"), "{plan}");
+        // two terms a row: none holds 5,000 of them; two of them, every row
+        assert_eq!(ids(&format!("SELECT id FROM wq WHERE body ==> 'AT LEAST 5000 OF [{list}]'")), Vec::<i32>::new());
+        assert_eq!(count(&format!("SELECT count(*) FROM wq WHERE body ==> 'AT LEAST 2 OF [{list}]'")), 2000);
+    }
 }
 

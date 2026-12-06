@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use bitbm25::{CmpOp, ColumnKind, Filter, Pred, RangeOp, Value, Weighting};
+use bitbm25::{CmpOp, ColumnKind, Filter, Pred, RangeOp, Value};
 use pgrx::prelude::*;
 use pgrx::PgList;
 

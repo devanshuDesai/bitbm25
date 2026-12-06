@@ -36,27 +36,81 @@ pub(crate) fn fraction(q: &Query, f: &FieldStats, n: f64) -> f64 {
         Query::Or(qs) => or(&mut qs.iter().map(|q| fraction(q, f, n))),
         Query::Not(q) => 1.0 - fraction(q, f, n),
         Query::Boost(q, _) => fraction(q, f, n),
-        // at least `min` of the kids' independent events, by the O(len · min) recurrence over
-        // "j matched so far" (capped at min); min 0: every row with a term, taken as all
+        // at least `min` of the kids' independent events; min 0: every row with a term, as all
         Query::AtLeast { min: 0, .. } => 1.0,
         Query::AtLeast { min, kids } => {
-            let m = (*min as usize).min(kids.len() + 1);
-            let mut at = vec![0f64; m + 1]; // at[j]: P(j kids so far), at[m]: P(at least m)
-            at[0] = 1.0;
-            for k in kids {
-                let p = fraction(k, f, n);
-                for j in (0..=m).rev() {
-                    let stay = if j == m { at[j] } else { at[j] * (1.0 - p) };
-                    at[j] = stay + if j > 0 { at[j - 1] * p } else { 0.0 };
-                }
-            }
-            if *min as usize > kids.len() { 0.0 } else { at[m] }
+            let ps: Vec<f64> = kids
+                .iter()
+                .map(|k| {
+                    interrupt();
+                    fraction(k, f, n)
+                })
+                .collect();
+            at_least(&ps, *min as usize)
         }
         // a pattern: what the statistics list for it is what the search expanded it to
         Query::Prefix(p) => or(&mut f.df.iter().filter(|(t, _)| t.starts_with(p.as_str())).map(|(_, &d)| d as f64 / n)),
         _ => or(&mut f.df.values().map(|&d| d as f64 / n)),
     };
     p.clamp(0.0, 1.0)
+}
+
+/// A query cancel or a backend's termination, at a safe point of a long planning loop (a no-op in
+/// the plain unit tests, which run outside Postgres).
+fn interrupt() {
+    #[cfg(not(test))]
+    pgrx::check_for_interrupts();
+}
+
+/// Above this many kid x min steps the exact recurrence gives way to the normal approximation:
+/// an estimate needs no more, and a text of hundreds of thousands of items must plan quickly.
+const AT_LEAST_EXACT_STEPS: usize = 65_536;
+
+/// P(at least `min` of independent events with probabilities `ps`): exact while
+/// `ps.len() x min` is at most `AT_LEAST_EXACT_STEPS`, else the normal approximation.
+fn at_least(ps: &[f64], min: usize) -> f64 {
+    match min {
+        0 => 1.0,
+        m if m > ps.len() => 0.0,
+        m if ps.len().saturating_mul(m) <= AT_LEAST_EXACT_STEPS => at_least_exact(ps, m),
+        m => at_least_normal(ps, m),
+    }
+}
+
+/// The O(len x min) recurrence over "j matched so far" (capped at `min`).
+fn at_least_exact(ps: &[f64], min: usize) -> f64 {
+    let mut at = vec![0f64; min + 1]; // at[j]: P(j so far), at[min]: P(at least min)
+    at[0] = 1.0;
+    for &p in ps {
+        interrupt();
+        for j in (0..=min).rev() {
+            let stay = if j == min { at[j] } else { at[j] * (1.0 - p) };
+            at[j] = stay + if j > 0 { at[j - 1] * p } else { 0.0 };
+        }
+    }
+    at[min]
+}
+
+/// The normal approximation to the Poisson-binomial: mean Σp, variance Σp(1 − p), P[X ≥ min]
+/// with the continuity correction, clamped to [0, 1].
+fn at_least_normal(ps: &[f64], min: usize) -> f64 {
+    let (mean, var) = ps.iter().fold((0.0, 0.0), |(m, v), &p| (m + p, v + p * (1.0 - p)));
+    if var <= 0.0 {
+        return if mean + 0.5 >= min as f64 { 1.0 } else { 0.0 };
+    }
+    let z = (min as f64 - 0.5 - mean) / var.sqrt();
+    (0.5 * erfc(z / std::f64::consts::SQRT_2)).clamp(0.0, 1.0)
+}
+
+/// The complementary error function (Numerical Recipes' `erfcc` Chebyshev fit: fractional error
+/// below 1.2e-7 everywhere), enough for an estimate.
+fn erfc(x: f64) -> f64 {
+    let z = x.abs();
+    let t = 1.0 / (1.0 + 0.5 * z);
+    let poly = -z * z - 1.26551223
+        + t * (1.00002368 + t * (0.37409196 + t * (0.09678418 + t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277))))))));
+    let r = t * poly.exp();
+    if x >= 0.0 { r } else { 2.0 - r }
 }
 
 /// The postings `q` reads, as a fraction of the field's rows: every term's df/N, whatever
@@ -68,7 +122,13 @@ pub(crate) fn postings(q: &Query, f: &FieldStats, n: f64) -> f64 {
         Query::Phrase(ts) => ts.iter().map(|t| df(t)).sum(),
         Query::And(qs) | Query::Or(qs) => qs.iter().map(|q| postings(q, f, n)).sum(),
         Query::Not(q) | Query::Boost(q, _) => postings(q, f, n),
-        Query::AtLeast { kids, .. } => kids.iter().map(|q| postings(q, f, n)).sum(),
+        Query::AtLeast { kids, .. } => kids
+            .iter()
+            .map(|q| {
+                interrupt();
+                postings(q, f, n)
+            })
+            .sum(),
         Query::Prefix(p) => f.df.iter().filter(|(t, _)| t.starts_with(p.as_str())).map(|(_, &d)| d as f64 / n).sum(),
         _ => f.df.values().map(|&d| d as f64 / n).sum(),
     }
@@ -330,5 +390,47 @@ mod tests {
         assert!(close(fraction(&Query::AtLeast { min: 4, kids: vec![t("a"), t("b"), t("c")] }, &f, 100.0), 0.0));
         assert!(close(fraction(&Query::Boost(Box::new(t("a")), 3.0), &f, 100.0), 0.5));
         assert!(close(postings(&Query::AtLeast { min: 2, kids: vec![t("a"), t("b")] }, &f, 100.0), 1.0));
+    }
+
+    /// A wide AT LEAST (10,000 items, min 5,000) estimates in bounded time (no O(kids x min)
+    /// work during planning) with a sane selectivity.
+    #[test]
+    fn wide_at_least_estimates_quickly() {
+        let words: Vec<String> = (0..10_000).map(|i| format!("w{i}")).collect();
+        let f = FieldStats { rows: 1_000, total_len: 10_000, df: words.iter().enumerate().map(|(i, w)| (w.clone(), (i % 1_000) as u64)).collect() };
+        let q = Query::AtLeast { min: 5_000, kids: words.iter().map(|w| Query::Term(w.clone())).collect() };
+        let t0 = std::time::Instant::now();
+        let p = fraction(&q, &f, 1_000.0);
+        assert!(t0.elapsed() < std::time::Duration::from_millis(100), "{:?}", t0.elapsed());
+        // the mean (4,995) sits just below 5,000: about 0.46, as the exact recurrence says
+        let ps: Vec<f64> = (0..10_000).map(|i| (i % 1_000) as f64 / 1_000.0).collect();
+        let exact = at_least_exact(&ps, 5_000);
+        assert!((p - exact).abs() <= 0.02 && (0.4..0.5).contains(&p), "normal {p}, exact {exact}");
+        let q = Query::AtLeast { min: 50, kids: words.iter().map(|w| Query::Term(w.clone())).collect() };
+        let p = fraction(&q, &f, 1_000.0);
+        assert!(p > 0.999, "mean ~4,995 is far above 50: {p}");
+    }
+
+    /// At the threshold (kids x min = 65,536) the normal approximation stays within 0.02 of the
+    /// exact recurrence, on a few mixes of probabilities.
+    #[test]
+    fn at_least_approximation_near_exact() {
+        for (kids, min, mix) in [(256usize, 128u32, 0u64), (256, 120, 1), (512, 128, 2), (1024, 64, 3), (2048, 32, 4)] {
+            let mut x = 0x9E37_79B9_7F4A_7C15 ^ mix;
+            let ps: Vec<f64> = (0..kids)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    match mix % 3 {
+                        0 => 0.5,
+                        1 => (x % 1_000) as f64 / 1_000.0,
+                        _ => ((x % 1_000) as f64 / 1_000.0).powi(3),
+                    }
+                })
+                .collect();
+            let (exact, approx) = (at_least_exact(&ps, min as usize), at_least_normal(&ps, min as usize));
+            assert!((exact - approx).abs() <= 0.02, "{kids} kids, min {min}, mix {mix}: exact {exact}, normal {approx}");
+        }
     }
 }
