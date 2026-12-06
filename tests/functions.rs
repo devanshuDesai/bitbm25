@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use bitbm25::{highlights, merge_touching, Analyzer, Highlights, Mark, PositionGaps, Query, TextValue, TinqlOptions};
+use bitbm25::{highlights, label, merge_touching, quote_term, render, render_tags, Analyzer, Highlights, Mark, PositionGaps, Query, TextValue, TinqlOptions};
 
 fn analyzer(form: &str) -> Analyzer {
     form.parse().unwrap_or_else(|e| panic!("{form}: {e}"))
@@ -138,4 +138,53 @@ fn stacked_marks_matched_grams() {
 #[test]
 fn star_marks_nothing() {
     assert_eq!(ranges(&ws(), "a b", "a OR *"), [0..1]);
+}
+
+// ---- Task A4: labels, placeholders, rendering, quoting ----
+
+/// One text highlighted with these tags: TIN's merge, then the tags.
+fn tagged(a: &Analyzer, text: &str, q: &str, begin: &str, end: &str) -> String {
+    let h = hl(a, TextValue::One(text), q);
+    render_tags(text, &merge_touching(&h.marks), &h.parts, begin, end)
+}
+
+#[test]
+fn query_part_placeholder() {
+    assert_eq!(tagged(&analyzer("standard"), "send email now", "email*", "<b title=\"$QUERY_PART\">", "</b>"), "send <b title=\"MATCHES email.*\">email</b> now");
+}
+
+#[test]
+fn query_label_placeholder() {
+    let got = tagged(&analyzer("standard"), "fuji apple", "apple OR \"fuji apple\"", "<mark class=\"hl-$QUERY_LABEL\">", "</mark>");
+    assert_eq!(got, "<mark class=\"hl-apple -fuji-apple-\">fuji apple</mark>");
+}
+
+#[test]
+fn query_part_is_escaped() {
+    let got = tagged(&analyzer("standard"), "fuji apple", "apple OR \"fuji apple\"", "<b title=\"$QUERY_PART\">", "</b>");
+    assert_eq!(got, "<b title=\"apple &quot;fuji apple&quot;\">fuji apple</b>");
+}
+
+#[test]
+fn label_values() {
+    assert_eq!(label("MATCHES email.*"), "matches-email-");
+    assert_eq!(label("t~2"), "t-2");
+    assert_eq!(label("Apple"), "apple");
+}
+
+#[test]
+fn render_values() {
+    let a = ws();
+    assert_eq!(render(&parse(&a, "\"a _ b\"")), "\"a _ b\"");
+    assert_eq!(render(&parse(&a, "t~2")), "t~2");
+    assert_eq!(render(&parse(&a, "*tion")), "MATCHES .*tion");
+    assert_eq!(render(&parse(&a, "a NEAR/3 b")), "a NEAR/3 b");
+    assert_eq!(render(&parse(&a, "[a TO c]")), "a TO c");
+}
+
+#[test]
+fn quote_term_values() {
+    for (t, q) in [("apple", "apple"), ("", ""), ("AND", "\"AND\""), ("a b", "\"a b\""), ("say \"hi\"", "\"say \\\"hi\\\"\""), ("email*", "\"email*\""), ("t~2", "\"t~2\""), ("x_y[1]", "\"x\\_y\\[1\\]\"")] {
+        assert_eq!(quote_term(t), q, "{t:?}");
+    }
 }

@@ -296,6 +296,64 @@ pub fn merge_touching(marks: &[Mark]) -> Vec<Mark> {
     out
 }
 
+/// `text` (one element) with `begin` and `end` around each of `marks` (merged, ascending, as
+/// `merge_touching` gives them). In `begin`, `$QUERY_PART` becomes the mark's parts' texts
+/// (`parts`), each HTML-escaped (`&`, `<`, `>`, `"`, `'`, as `encode_minimal`), space-separated
+/// in part order, and `$QUERY_LABEL` their labels. The text itself is not escaped (TIN).
+pub fn render_tags(text: &str, marks: &[Mark], parts: &[String], begin: &str, end: &str) -> String {
+    let mut out = String::with_capacity(text.len() + marks.len() * (begin.len() + end.len()));
+    let mut at = 0;
+    for m in marks {
+        if m.range.start < at || m.range.end > text.len() {
+            continue; // not one of `text`'s merged marks
+        }
+        out.push_str(&text[at..m.range.start]);
+        fill(&mut out, begin, m, parts);
+        out.push_str(&text[m.range.clone()]);
+        out.push_str(end);
+        at = m.range.end;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// `tag` with its placeholders filled for mark `m`, in one pass (a part's text can't add one).
+fn fill(out: &mut String, tag: &str, m: &Mark, parts: &[String]) {
+    let mut rest = tag;
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i..];
+        let texts = || m.parts.iter().filter_map(|&p| parts.get(p as usize));
+        if let Some(r) = after.strip_prefix("$QUERY_PART") {
+            out.push_str(&texts().map(|t| html_escape(t)).collect::<Vec<_>>().join(" "));
+            rest = r;
+        } else if let Some(r) = after.strip_prefix("$QUERY_LABEL") {
+            out.push_str(&texts().map(|t| crate::explain::label(t)).collect::<Vec<_>>().join(" "));
+            rest = r;
+        } else {
+            out.push('$');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+}
+
+/// htmlescape 0.3.1's `encode_minimal`, which Tantivy's snippets use: the five entities.
+pub(crate) fn html_escape(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    for c in t.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// A token as the index places it, and where its bytes are: `range` in element `element`.
 #[derive(Clone, Debug)]
 struct Placed {

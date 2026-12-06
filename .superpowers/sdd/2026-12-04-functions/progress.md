@@ -45,3 +45,6 @@ Task A1/A2: TDD note: implementation was written while the pg baseline held the 
 Task A2: Ruling: A1's walk has the Phrase/Span arms (no wildcard arm allowed), so A2's code landed in A1's commit; tests in the same commit — none.
 Task A1: complete (commits a1a122c..13e73be, tests: cargo test --test functions → test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s)
 Task A2: complete (commits a1a122c..13e73be, tests: cargo test --lib highlight:: → test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 144 filtered out; finished in 1.63s)
+Task A3: Ruling: the reference is `brute_marks` (0a's tests module already has a `brute`) — none.
+Task A3: Ruling: random TINQL draws from t0..t4 and rows from t0..t5 (4,000 whitespace cases + 300 ngram 2..3; thresholds 3,500 checked / 1,000 marked) instead of t0..t9 and 2,000+300 — with ten words relations rarely held, and a mutation (ENCLOSED BY's big side marked under the participating span) passed 2,300 cases; with five it fails at once — none (stronger than the plan).
+Task A3: complete (commits 13e73be..dc62ee1, tests: cargo test --lib highlight:: → test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 144 filtered out; finished in 2.00s)
