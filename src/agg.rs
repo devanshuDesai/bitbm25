@@ -583,6 +583,8 @@ pub struct Group {
 pub struct AggState {
     /// Non-NULL inputs.
     pub count: u64,
+    /// `Min` and `Max`'s; a float sum's (`Sum`, `Avg` and their `DISTINCT`) carries both too, in
+    /// Postgres's order (-Infinity < finite < Infinity < NaN), for a host's overflow rules.
     pub min: Option<Value<'static>>,
     pub max: Option<Value<'static>>,
     /// None when there were no non-NULL inputs.
@@ -898,6 +900,7 @@ pub(crate) struct Acc {
     nan: u64,
     pinf: u64,
     ninf: u64,
+    frange: Option<(f64, f64)>, // the least and greatest finite float folded in
     ext: Option<Box<Ext>>, // what the aggregates beyond count, sum, min and max keep
     corrupt: bool, // a value the sum can't take at the column's scale (only from unverified bytes)
 }
@@ -1103,6 +1106,19 @@ impl Acc {
         kept
     }
 
+    /// A float sum's least and greatest input in Postgres's order (-Infinity < finite <
+    /// Infinity < NaN), for a host's overflow checks (`float8pl`, `float8_accum`); none for other
+    /// sums.
+    fn float_range(&self) -> (Option<Value<'static>>, Option<Value<'static>>) {
+        if !self.float || self.count == 0 {
+            return (None, None);
+        }
+        let (lo, hi) = self.frange.unzip();
+        let min = if self.ninf > 0 { f64::NEG_INFINITY } else { lo.unwrap_or(if self.pinf > 0 { f64::INFINITY } else { f64::NAN }) };
+        let max = if self.nan > 0 { f64::NAN } else if self.pinf > 0 { f64::INFINITY } else { hi.unwrap_or(f64::NEG_INFINITY) };
+        (Some(Value::Float(min)), Some(Value::Float(max)))
+    }
+
     /// Non-NULL `v` folded into the sum at `scale` (the column's, or `RUNNING`); returns the heap
     /// bytes the sum grew by.
     fn fold(&mut self, v: &Value<'static>, scale: i16) -> isize {
@@ -1133,6 +1149,10 @@ impl Acc {
             Value::Numeric(Decimal::NegInf) => self.ninf += 1,
             Value::Float(x) => {
                 self.float = true;
+                if x.is_finite() {
+                    let x = x + 0.0; // -0.0 as 0.0: which of equal values a DISTINCT keeps is arbitrary
+                    self.frange = Some(self.frange.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x))));
+                }
                 if x.is_nan() {
                     self.nan += 1;
                 } else if x.is_infinite() {
@@ -1619,8 +1639,9 @@ mod reference {
                                         distinct.push(v);
                                     }
                                 }
-                                let sum = if matches!(base, Agg::CountDistinct(_)) { None } else { acc_of(&distinct)?.sum(sc) };
-                                AggState { count: distinct.len() as u64, distinct: Some(distinct.len() as u64), sum, ..Default::default() }
+                                let acc = acc_of(&distinct)?;
+                                let (sum, (min, max)) = if matches!(base, Agg::CountDistinct(_)) { (None, (None, None)) } else { (acc.sum(sc), acc.float_range()) };
+                                AggState { count: distinct.len() as u64, distinct: Some(distinct.len() as u64), sum, min, max, ..Default::default() }
                             }
                             Agg::BoolAnd(_) | Agg::BoolOr(_) => {
                                 let any = |b: bool| nonnull.iter().any(|v| v.1 == Value::Bool(b));
@@ -2181,12 +2202,15 @@ pub(crate) fn state(a: &Agg, mut acc: Acc, scale: i16) -> io::Result<AggState> {
             AggState { count: acc.count, values: items.into_iter().map(|x| x.1).collect(), ..Default::default() }
         }
         Agg::Count(_) => AggState { count: acc.count, ..Default::default() },
-        Agg::Sum(_) | Agg::Avg(_) => AggState { count: acc.count, sum: acc.sum(scale), ..Default::default() },
+        Agg::Sum(_) | Agg::Avg(_) => {
+            let (min, max) = acc.float_range();
+            AggState { count: acc.count, sum: acc.sum(scale), min, max, ..Default::default() }
+        }
         Agg::Min(_) => AggState { count: acc.count, min: acc.min.map(|m| m.1), ..Default::default() },
         Agg::Max(_) => AggState { count: acc.count, max: acc.max.map(|m| m.1), ..Default::default() },
         Agg::CountDistinct(_) | Agg::SumDistinct(_) | Agg::AvgDistinct(_) => {
-            let sum = if matches!(a, Agg::CountDistinct(_)) { None } else { acc.sum(scale) };
-            AggState { count: acc.count, distinct: Some(acc.count), sum, ..Default::default() }
+            let (sum, (min, max)) = if matches!(a, Agg::CountDistinct(_)) { (None, (None, None)) } else { (acc.sum(scale), acc.float_range()) };
+            AggState { count: acc.count, distinct: Some(acc.count), sum, min, max, ..Default::default() }
         }
         Agg::BoolAnd(_) | Agg::BoolOr(_) => AggState { count: acc.count, bools: (acc.count > 0).then_some(ext().bools), ..Default::default() },
         Agg::Moments(_) => {

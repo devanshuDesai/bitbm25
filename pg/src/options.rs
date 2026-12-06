@@ -131,8 +131,8 @@ fn name(i: usize) -> &'static str {
 }
 
 /// Whether `tokenizer` takes option `option` (the spec's "Applies to"; n-gram tokenizers take no
-/// token-dropping filter, and `ngram` no stemmer). `takes_matches_the_engine` pins it to the
-/// engine's parser.
+/// token-dropping filter or long-token limit, and `ngram` no stemmer). `takes_matches_the_engine`
+/// pins it to the engine's parser.
 pub(crate) fn takes(tokenizer: &str, option: &str) -> bool {
     let ngram = matches!(tokenizer, "ngram" | "edge_ngram");
     match option {
@@ -145,7 +145,7 @@ pub(crate) fn takes(tokenizer: &str, option: &str) -> bool {
         "lindera_nfkc" | "lindera_keep_whitespace" => tokenizer.starts_with("lindera_"),
         "lindera_reading_form" => matches!(tokenizer, "lindera_ja" | "lindera_ko"),
         "graphemes" => tokenizer == "unicode",
-        "stopwords" | "stopword_list" | "min_token_bytes" | "alpha_num_only" | "trim" => !ngram,
+        "stopwords" | "stopword_list" | "min_token_bytes" | "max_token_bytes" | "long_tokens" | "alpha_num_only" | "trim" => !ngram,
         "stemmer" => tokenizer != "ngram",
         _ => true,
     }
@@ -455,9 +455,10 @@ static mut PREV_PROCESS_UTILITY: pg_sys::ProcessUtility_hook_type = None;
 /// Checks the size of a bitbm25 `CREATE INDEX`'s opclass parameters before Postgres stores them:
 /// `index_create` writes `pg_attribute` rows (and rebuilds the index's relcache entry) before it
 /// validates opclass options, so `check_field` comes too late for a row past the TOAST threshold
-/// (an assert build crashed in `index_fetch_heap` on 2,000 bytes of `attoptions`). This hook is
-/// installed when the library loads, so a backend's statement that loads it isn't covered: the
-/// validator still refuses there, after Postgres's own failure. Calls the hook installed before it.
+/// (an upstream bug: `CatalogTuplesMultiInsertWithInfo` indexes the uncompressed tuple, whose
+/// `t_self` was never set; an assert build traps in `index_fetch_heap`). This hook is installed
+/// when the library loads; the statement that loads it is checked by the `ddl_command_start`
+/// event trigger (`bitbm25_check_create_index`). Calls the hook installed before it.
 #[pg_guard]
 unsafe extern "C-unwind" fn process_utility(
     pstmt: *mut pg_sys::PlannedStmt,
@@ -480,7 +481,9 @@ unsafe extern "C-unwind" fn process_utility(
 }
 
 /// Refuses a bitbm25 `IndexStmt` whose column's opclass parameters would take more than
-/// `CLAUSE_BYTES` as Postgres stores them.
+/// `CLAUSE_BYTES` as Postgres stores them, or whose columns' analysis options (over the `WITH`
+/// clause's) can't be resolved: before `DefineIndex`, so `CREATE INDEX CONCURRENTLY` leaves no
+/// INVALID index behind (the build resolves them alike, `field_options`).
 unsafe fn check_index_stmt(node: *mut pg_sys::Node) {
     // SAFETY: a parse tree; an IndexStmt's lists hold IndexElems and DefElems.
     unsafe {
@@ -501,7 +504,88 @@ unsafe fn check_index_stmt(node: *mut pg_sys::Node) {
                 too_long(bytes).raise()
             }
         }
+        let (w, ws) = written((*stmt).options);
+        for elem in pgrx::PgList::<pg_sys::IndexElem>::from_pg((*stmt).indexParams).iter_ptr() {
+            // options are written only beside a named opclass; the text ones take analysis options
+            let Some(opclass) = pgrx::PgList::<pg_sys::String>::from_pg((*elem).opclass).iter_ptr().last() else { continue };
+            let opclass = match CStr::from_ptr((*opclass).sval).to_bytes() {
+                b"bitbm25_text_ops" => "bitbm25_text_ops",
+                b"bitbm25_text_array_ops" => "bitbm25_text_array_ops",
+                _ => continue,
+            };
+            let (f, fs) = written((*elem).opclassopts);
+            let column = (!(*elem).name.is_null()).then(|| (CStr::from_ptr((*elem).name).to_string_lossy().into_owned(), opclass));
+            let at = Clause { column };
+            let index_side = Picked::default().over(1, &w).over(3, &f);
+            let search_side = Picked::default().over(1, &w).over(2, &ws).over(3, &f).over(4, &fs);
+            let search = ws.iter().chain(&fs).any(Option::is_some).then_some(search_side);
+            for p in std::iter::once(index_side).chain(search) {
+                if let Err(e) = resolve(&p, &at) {
+                    e.raise()
+                }
+            }
+        }
     }
+}
+
+/// A clause's analysis options as written (`DefElem`s, as Postgres will store them): its own and
+/// its `search_` ones.
+unsafe fn written<'a>(defs: *mut pg_sys::List) -> (Values<'a>, Values<'a>) {
+    let (mut own, mut search): (Values, Values) = ([None; N], [None; N]);
+    // SAFETY: a parse tree's DefElems; values as `transformRelOptions` writes them.
+    unsafe {
+        for def in pgrx::PgList::<pg_sys::DefElem>::from_pg(defs).iter_ptr() {
+            if !(*def).defnamespace.is_null() {
+                continue;
+            }
+            let name = CStr::from_ptr((*def).defname).to_bytes();
+            let value = if (*def).arg.is_null() { "true" } else { CStr::from_ptr(pg_sys::defGetString(def)).to_str().unwrap_or("\0") };
+            for (i, o) in ANALYSIS.iter().enumerate() {
+                if name.eq_ignore_ascii_case(o.name.to_bytes()) {
+                    own[i] = Some(value);
+                } else if name.eq_ignore_ascii_case(o.search.to_bytes()) {
+                    search[i] = Some(value);
+                }
+            }
+        }
+    }
+    (own, search)
+}
+
+/// The statement that loads this library (a backend's first `CREATE INDEX ... USING bitbm25`, in
+/// `DefineIndex`) has passed `ProcessUtility` already, so the hook above can't see it: an event
+/// trigger on `ddl_command_start` runs the same check before it, loading the library as it is
+/// called. `CREATE SCHEMA` fires it too, so the hook is in place for its elements, which run as
+/// subcommands (no trigger fires for those). Event triggers don't fire in single-user mode or with
+/// `event_triggers = off`.
+mod event_trigger {
+    use pgrx::prelude::*;
+
+    #[no_mangle]
+    #[doc(hidden)]
+    pub extern "C" fn pg_finfo_bitbm25_check_create_index() -> &'static pg_sys::Pg_finfo_record {
+        const V1: pg_sys::Pg_finfo_record = pg_sys::Pg_finfo_record { api_version: 1 };
+        &V1
+    }
+
+    #[no_mangle]
+    #[pg_guard]
+    pub unsafe extern "C-unwind" fn bitbm25_check_create_index(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
+        // SAFETY: an event trigger's call: its context is the EventTriggerData with the statement.
+        unsafe {
+            let cx = (*fcinfo).context;
+            if !cx.is_null() && (*cx).type_ == pg_sys::NodeTag::T_EventTriggerData {
+                super::check_index_stmt((*cx.cast::<pg_sys::EventTriggerData>()).parsetree);
+            }
+        }
+        pg_sys::Datum::from(0)
+    }
+
+    extension_sql!(
+        "CREATE FUNCTION bitbm25.check_create_index() RETURNS event_trigger LANGUAGE c AS 'MODULE_PATHNAME', 'bitbm25_check_create_index';
+         CREATE EVENT TRIGGER bitbm25_check_create_index ON ddl_command_start WHEN TAG IN ('CREATE INDEX', 'CREATE SCHEMA') EXECUTE FUNCTION bitbm25.check_create_index();",
+        name = "bitbm25_check_create_index"
+    );
 }
 
 fn too_long(bytes: usize) -> OptionError {

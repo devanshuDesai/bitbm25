@@ -442,6 +442,11 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             }
         }
         if leaves.is_empty() {
+            // nothing here scores this relation's rows, so an order by its score is refused now,
+            // not left to whichever plan runs (an error, or every score 0 on a filter scan)
+            if join_bound_indexes(rel).is_empty() && orders_by_score(root, rel) {
+                crate::scan::exec::unbound("bitbm25.score");
+            }
             join_only_paths(root, rel, rte, op);
             filter_only_paths(root, rel, rte, op);
             return;
@@ -1170,6 +1175,12 @@ pub(crate) unsafe fn is_score_of(e: *mut pg_sys::Node, rel: *mut pg_sys::RelOptI
                 && (*a.cast::<pg_sys::Var>()).varattno == pg_sys::SelfItemPointerAttributeNumber as i16
         })
     }
+}
+
+/// Whether the query's `ORDER BY` sorts by this relation's score.
+unsafe fn orders_by_score(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> bool {
+    // SAFETY: the planner's pathkeys and their equivalence classes.
+    unsafe { PgList::<pg_sys::PathKey>::from_pg((*root).sort_pathkeys).iter_ptr().any(|pk| PgList::<pg_sys::EquivalenceMember>::from_pg((*(*pk).pk_eclass).ec_members).iter_ptr().any(|m| is_score_of((*m).em_expr.cast(), rel))) }
 }
 
 /// Whether `pk` is this relation's score, descending.

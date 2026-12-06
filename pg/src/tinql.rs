@@ -41,6 +41,17 @@ pub(crate) fn parse(field: &bitbm25::FieldSpec, text: &str) -> std::io::Result<(
     bitbm25::Query::parse_tin_leaf(search_analyzer(field), field.gaps, text, &options(field))
 }
 
+/// The matcher a row-by-row `==>` evaluates `q` with. A positional query on a field without
+/// positions is refused (`phrase-needs-positions`) as the index scan refuses it, so a statement
+/// doesn't answer by plan.
+pub(crate) fn matcher(field: &bitbm25::FieldSpec, q: bitbm25::Query) -> std::io::Result<bitbm25::Matcher> {
+    if !field.positions && q.is_positional() {
+        let refused = bitbm25::Diagnostic::Refused { id: "phrase-needs-positions", construct: "phrase queries need segments that store positions".into(), span: None, values: Vec::new() };
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, refused));
+    }
+    q.matcher()
+}
+
 /// One `==> ANY` element: a query with no weighting of its own (the leaf has one), so `^=c` is
 /// refused (`tinql-constant-not-whole-query`).
 pub(crate) fn parse_element(field: &bitbm25::FieldSpec, text: &str) -> std::io::Result<bitbm25::Query> {

@@ -1690,6 +1690,24 @@ fn checked_float(f: f64, st: &AggState) -> f64 {
     f
 }
 
+/// `avg` over finite floats, after Postgres's rule: `float8_accum` keeps `N`, `Sx` and `Sxx`
+/// (Youngs-Cramer) and raises `value out of range: overflow` when any of them turns infinite from
+/// finite inputs, even where the mean itself is finite (`avg` of 1e200 and -1e200). Which row
+/// overflows depends on the order Postgres reads them, so this raises wherever some order can:
+/// `N * x` or `Sx` past `f64::MAX` (n·max|x|), or a step's `N * x - Sx`, at most (n-1)·(max-min),
+/// past its square root (`Sxx`'s own growth stays under that bound). An infinite or NaN input
+/// never raises (Postgres's `isinf` checks; NaN orders last).
+fn checked_avg(st: &AggState) {
+    let (Some(Value::Float(lo)), Some(Value::Float(hi))) = (&st.min, &st.max) else { return };
+    if !lo.is_finite() || !hi.is_finite() || st.count < 2 {
+        return;
+    }
+    let n = st.count as f64;
+    if n * lo.abs().max(hi.abs()) > f64::MAX || (n - 1.0) * (hi - lo) >= f64::MAX.sqrt() {
+        overflow();
+    }
+}
+
 /// C's `%g` (precision 6), with Postgres's snprintf's NaN and infinities (M2).
 fn fmt_g(x: f64) -> String {
     if x.is_nan() {
@@ -1928,6 +1946,7 @@ pub(crate) unsafe fn finalize(a: &AggPlan, st: &AggState, calls: &mut Calls) -> 
                     Some(Sum::Float(f)) => {
                         let f = checked_float(*f, st);
                         if avg {
+                            checked_avg(st);
                             ((f / st.count as f64).into_datum().unwrap(), false)
                         } else if a.result == pg_sys::FLOAT4OID {
                             let g = f as f32;

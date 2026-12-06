@@ -10,7 +10,7 @@ phrase queries need segments that store positions
 
 ## Causes
 
-A phrase, split word (`wi-fi`), proximity (`NEAR`, `THEN`, `WITHIN`), relation or positional filter (`IN FIRST ...`) on a field the index stores without positions. `positions` defaults to `false`; it is set for the index (`WITH (positions = true)`) or for one text column (`bitbm25_text_ops (positions = true)`), and a jsonb column's paths take the index's setting.
+A phrase, split word (`wi-fi`), proximity (`NEAR`, `THEN`, `WITHIN`), relation or positional filter (`IN FIRST ...`) on a field the index stores without positions. `positions` defaults to `false`; it is set for the index (`WITH (positions = true)`) or for one text column (`bitbm25_text_ops (positions = true)`), and a jsonb column's paths take the index's setting. A `==>` evaluated row by row (its query text from the same row or a volatile function, `==> ANY`, `bitbm25.match_bound`) is refused alike, though it reads the row's own text, so the answer doesn't depend on the plan.
 
 ## Diagnose
 
