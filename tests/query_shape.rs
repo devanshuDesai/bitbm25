@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use bitbm25::oracle::{self, Row};
-use bitbm25::{AllVisible, Analyzer, BuildOptions, Builder, FieldSpec, Part, PositionGaps, Pred, Query, Schema, SchemaId, Search, Weighting};
+use bitbm25::{AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, FieldSpec, Filter, Part, PositionGaps, Pred, Query, Schema, SchemaId, Search, Value, Weighting};
 
 fn schema(fields: usize, positions: bool) -> Schema {
     let mut f = FieldSpec::new(Analyzer::whitespace());
@@ -173,3 +173,91 @@ fn at_least_checks() {
     }
     assert_eq!(id(&q.check().unwrap_err()), "query-too-deep");
 }
+/// The engine agrees with the oracle on `p` through `cursor()` too (every row, in order).
+fn agree_cursor(parts: &[Part], s: &Schema, rows: &[Row], p: &Pred) {
+    let want = oracle::search(rows, s, p, &[]);
+    let got: Vec<(u64, f32)> = Search::new(parts.to_vec(), p.clone()).unwrap().cursor().map(Result::unwrap).collect();
+    oracle::check_ranking(&got, &want, want.len()).unwrap_or_else(|e| panic!("{p:?} cursor: {e}"));
+    assert_eq!(got.len(), want.len(), "{p:?}");
+}
+
+/// A random `Pred` holding `AtLeast` leaves under `Or`, `DisMax` and `Not`, with
+/// `Unscored(AnyTerm)` and `AtLeast{0, ..}` kids, beside filters on column 0.
+fn msm_pred(r: &mut Rng, depth: u32) -> Pred {
+    let word = |r: &mut Rng| t(&format!("t{}", r.next(10)));
+    let kid = |r: &mut Rng| match r.next(8) {
+        0 => Query::Unscored { inner: Box::new(Query::AnyTerm), src: None },
+        1 => at_least(0, vec![word(r), word(r)]),
+        2 => Query::Phrase(vec![format!("t{}", r.next(4)), format!("t{}", r.next(4))]),
+        _ => word(r),
+    };
+    if depth == 0 || r.next(3) == 0 {
+        return match r.next(5) {
+            0 => Pred::Filter(Filter::Cmp { col: 0, op: [CmpOp::Lt, CmpOp::Ge, CmpOp::Eq][r.next(3) as usize], value: Value::Int(r.next(10) as i64) }),
+            1 => leaf(word(r)),
+            _ => {
+                let kids: Vec<Query> = (0..2 + r.next(4)).map(|_| kid(r)).collect();
+                let min = r.next(kids.len() as u64 + 2) as u32;
+                leaf(at_least(min, kids))
+            }
+        };
+    }
+    let kids = |r: &mut Rng| (0..2 + r.next(2)).map(|_| msm_pred(r, depth - 1)).collect::<Vec<_>>();
+    match r.next(5) {
+        0 => Pred::And(kids(r)),
+        1 | 2 => Pred::Or(kids(r)),
+        3 => Pred::DisMax(kids(r)),
+        _ => Pred::And(vec![msm_pred(r, depth - 1), Pred::Not(Box::new(msm_pred(r, depth - 1)))]),
+    }
+}
+
+/// 20,000 rows in blocks of 64: a fifth of the blocks hold one term only (`t<b % 7>`), the rest
+/// words of t0..t9 with NULL and empty rows; column 0 an int in 0..10.
+fn block_rows(s: &Schema) -> Vec<Row> {
+    let mut r = Rng(0x9E37_79B9);
+    (0..20_000u64)
+        .map(|i| {
+            let b = i / 64;
+            let text = match (b % 5, r.next(20)) {
+                (0, _) => Some(vec![format!("t{}", b % 7)]),
+                (_, 0) => None,
+                (_, 1) => Some(vec![String::new()]),
+                _ => Some(vec![(0..1 + r.next(6)).map(|_| format!("t{}", r.next(10))).collect::<Vec<_>>().join(" ")]),
+            };
+            let values = vec![if r.next(10) == 0 { Value::Null } else { Value::Int(r.next(10) as i64) }];
+            Row { id: i, texts: vec![text].into_iter().take(s.fields.len()).collect(), values, excluded: false }
+        })
+        .collect()
+}
+
+#[test]
+fn may_match_never_skips_a_match() {
+    let mut f = FieldSpec::new(Analyzer::whitespace());
+    (f.positions, f.gaps) = (true, PositionGaps::Collapse);
+    let s = Schema::new(SchemaId { base: 12, paths: 0 }, vec![f], vec![ColumnSpec::new(ColumnKind::Int, false)]);
+    let rows = block_rows(&s);
+    let parts = vec![build_rows(&s, &rows)];
+    let mut r = Rng(13);
+    let mut matched = 0;
+    for i in 0..2_000 {
+        let p = msm_pred(&mut r, 3);
+        if Search::new(parts.clone(), p.clone()).is_err() {
+            continue; // a bare NOT and the like
+        }
+        matched += !agree(&parts, &s, &rows, &p).is_empty() as usize;
+        if i % 10 == 0 {
+            agree_cursor(&parts, &s, &rows, &p);
+        }
+    }
+    assert!(matched > 800, "only {matched} matched");
+    // block 3 holds only `d`: its rows come back under an OR with an AT LEAST that can't match there
+    let texts: Vec<Option<&str>> = (0..64 * 6).map(|i| Some(if i / 64 == 3 { "d" } else { ["a b", "c", "a c x", "x"][i % 4] })).collect();
+    let s1 = schema(1, true);
+    let rows = rows_of(&texts);
+    let parts = vec![build_rows(&s1, &rows)];
+    let p = leaf(Query::Or(vec![at_least(2, vec![t("a"), t("b"), t("c")]), t("d")]));
+    let ids = agree(&parts, &s1, &rows, &p);
+    assert!((192..256).all(|i| ids.contains(&i)), "block 3's rows");
+    agree_cursor(&parts, &s1, &rows, &p);
+}
+

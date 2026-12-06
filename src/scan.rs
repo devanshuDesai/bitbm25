@@ -1005,6 +1005,52 @@ impl Node {
             Node::AtLeast { min, kids } => crate::msm::rows(&kids.iter().map(|k| k.eval(masks, adjacent)).collect::<Vec<u64>>(), *min),
         }
     }
+
+    /// Whether a block can hold a matching row, from which plan terms occur in it: a term its
+    /// presence; a phrase all its terms; a span its presence formula's; `*`, `All` and a NOT
+    /// always may; AND all; OR any; AT LEAST `msm::block_may_match` over its kids (a kid needing
+    /// no term may match anywhere).
+    pub(crate) fn may_match(&self, present: &dyn Fn(usize) -> bool) -> bool {
+        match self {
+            Node::Term(j) => present(*j),
+            Node::Pos(PosNode::Phrase(ts)) => ts.iter().all(|&j| present(j)),
+            Node::Pos(PosNode::Span { presence, .. }) => presence.may_match(present),
+            Node::Pos(PosNode::AnyTerm) | Node::Not(_) | Node::All => true,
+            Node::And(ks) => ks.iter().all(|k| k.may_match(present)),
+            Node::Or(ks) => ks.iter().any(|k| k.may_match(present)),
+            Node::AtLeast { min, kids } => {
+                let (mut need, mut free) = (Vec::with_capacity(kids.len()), 0u32);
+                for k in kids {
+                    match k.needs_term() {
+                        true => need.push(k.may_match(present)),
+                        false => free += 1,
+                    }
+                }
+                crate::msm::block_may_match(&need, free, *min)
+            }
+        }
+    }
+
+    /// Whether an `AtLeast` sits anywhere in this node.
+    pub(crate) fn has_at_least(&self) -> bool {
+        match self {
+            Node::AtLeast { .. } => true,
+            Node::And(ks) | Node::Or(ks) => ks.iter().any(Node::has_at_least),
+            Node::Not(k) => k.has_at_least(),
+            Node::Term(_) | Node::Pos(_) | Node::All => false,
+        }
+    }
+}
+
+/// The whole plan's may-match test for a block (query-shape spec, "`msm` inside the plan"): a
+/// leaf's node's; AND all; OR and dis-max any; NOT, filters and `True` always may.
+fn plan_may_match(n: &PNode, plan: &PredPlan, present: &dyn Fn(usize) -> bool) -> bool {
+    match n {
+        PNode::Leaf(i) => plan.leaves[*i].node.may_match(present),
+        PNode::And(ks) => ks.iter().all(|k| plan_may_match(k, plan, present)),
+        PNode::Or(ks) | PNode::DisMax(ks) => ks.iter().any(|k| plan_may_match(k, plan, present)),
+        PNode::Not(_) | PNode::Filter(_) | PNode::True => true,
+    }
 }
 
 /// A block's rows under SQL's three truth values: `t` TRUE, `u` UNKNOWN, the rest FALSE.
@@ -1481,6 +1527,9 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
     // each term's rows in the window's blocks: read once, so a block's terms aren't looked up
     let mut rows_of: Vec<Vec<u64>> = seg.terms.iter().map(|t| if t.is_some() { vec![0u64; window.min(blocks) as usize] } else { Vec::new() }).collect();
     let mut by_most: Vec<usize> = (0..seg.terms.len()).filter(|&j| seg.terms[j].is_some()).collect();
+    // an AT LEAST skips blocks where too few of its kids can match (exact); plans without one
+    // keep the block selection as it was
+    let msm = plan.leaves.iter().any(|l| l.node.has_at_least());
     by_most.sort_by(|&a, &b| most[a].total_cmp(&most[b]));
     for b0 in (0..blocks).step_by(window as usize) {
         if (seg.stop)() {
@@ -1567,6 +1616,10 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
         }
         for b in b0..b1 {
             if lazy && any[(b - b0) as usize] == 0 {
+                continue;
+            }
+            let i = (b - b0) as usize;
+            if msm && !plan_may_match(&plan.root, plan, &|j| rows_of[j].get(i).is_some_and(|&m| m != 0)) {
                 continue;
             }
             if let (true, Ranker::Score(top)) = (windowed, &ranker) {
