@@ -97,7 +97,7 @@ pub fn corpus(n: usize, seed: u64, max_len: u64) -> Vec<String> {
 /// Exhaustive reference over (id, doc, live) rows: statistics count every row, results only live
 /// ones. A row matches by `Query::matches`; it scores the positive terms it contains.
 pub(crate) fn brute_rows(rows: &[(u64, &str, bool)], q: &Query, p: Params, analyzer: &Analyzer) -> Vec<(u64, f64)> {
-    let positive = q.positive_terms();
+    let positive = q.positive_weighted(); // each term once, its occurrences' weights summed
     let owned: Vec<Vec<String>> = rows.iter().map(|r| analyzer.terms(r.1)).collect();
     let toks = &owned;
     let toks: Vec<Vec<&str>> = toks.iter().map(|t| t.iter().map(String::as_str).collect()).collect();
@@ -117,10 +117,10 @@ pub(crate) fn brute_rows(rows: &[(u64, &str, bool)], q: &Query, p: Params, analy
         }
         let score: f64 = positive
             .iter()
-            .map(|t| {
-                let tf = d.iter().filter(|x| *x == t).count() as f64;
+            .map(|&(t, w)| {
+                let tf = d.iter().filter(|x| **x == t).count() as f64;
                 let idf = (1.0 + (n - df(t) + 0.5) / (df(t) + 0.5)).ln();
-                idf * tf * (p.k1 + 1.0) / (tf + p.k1 * (1.0 - p.b + p.b * d.len() as f64 / avgdl))
+                w * idf * tf * (p.k1 + 1.0) / (tf + p.k1 * (1.0 - p.b + p.b * d.len() as f64 / avgdl))
             })
             .sum();
         out.push((r.0, score));
@@ -290,19 +290,32 @@ impl FieldRows {
 }
 
 /// `q` with each pattern replaced by the OR of the field's terms it matches, as a search expands it.
+/// Patterns never add to a term's weight (foundation revision 5): a matched term the query names
+/// plainly, or an earlier scoring pattern matched, is there with weight 0.
 fn expand_in(q: &Query, vocab: &[String]) -> Query {
-    match q {
-        Query::Term(_) | Query::Phrase(_) => q.clone(),
-        Query::And(qs) => Query::And(qs.iter().map(|q| expand_in(q, vocab)).collect()),
-        Query::Or(qs) => Query::Or(qs.iter().map(|q| expand_in(q, vocab)).collect()),
-        Query::Not(q) => Query::Not(Box::new(expand_in(q, vocab))),
-        Query::Boost(q, w) => Query::Boost(Box::new(expand_in(q, vocab)), *w),
-        Query::All => Query::All,
-        pattern => {
-            let mut p = pattern.pattern().expect("a checked query").expect("a pattern node");
-            Query::Or(vocab.iter().filter(|t| p.matches(t.as_bytes())).map(|t| Query::Term(t.clone())).collect())
+    fn walk(q: &Query, vocab: &[String], scoring: bool, plain: &[&str], seen: &mut Vec<String>) -> Query {
+        match q {
+            Query::Term(_) | Query::Phrase(_) => q.clone(),
+            Query::And(qs) => Query::And(qs.iter().map(|q| walk(q, vocab, scoring, plain, seen)).collect()),
+            Query::Or(qs) => Query::Or(qs.iter().map(|q| walk(q, vocab, scoring, plain, seen)).collect()),
+            Query::Not(q) => Query::Not(Box::new(walk(q, vocab, false, plain, seen))),
+            Query::Boost(q, w) => Query::Boost(Box::new(walk(q, vocab, scoring, plain, seen)), *w),
+            Query::All => Query::All,
+            pattern => {
+                let mut p = pattern.pattern().expect("a checked query").expect("a pattern node");
+                let terms = vocab.iter().filter(|t| p.matches(t.as_bytes())).map(|t| {
+                    let weighs = !scoring || (!plain.contains(&t.as_str()) && !seen.contains(t));
+                    if weighs && scoring {
+                        seen.push(t.clone());
+                    }
+                    if weighs { Query::Term(t.clone()) } else { Query::Boost(Box::new(Query::Term(t.clone())), 0.0) }
+                });
+                Query::Or(terms.collect())
+            }
         }
     }
+    let plain = q.positive_terms();
+    walk(q, vocab, true, &plain, &mut Vec::new())
 }
 
 /// Everything about one search the reference computes once.

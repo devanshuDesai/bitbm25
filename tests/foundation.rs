@@ -1826,6 +1826,42 @@ mod fused {
         oracle::check_ranking_mass(&got, &want, 10).unwrap();
     }
 
+    /// Foundation revision 5: a term written twice counts twice. A leaf's weight for a term is
+    /// the sum over its scoring occurrences of the boosts' product above each, on every path:
+    /// `"t1 t2"^3 OR (t1 AND t2)` scores as `(t1 AND t2)^4`, and `t1 t1` as `t1^2`, bit for bit;
+    /// a pattern never adds to a term the query names (`t1 OR t1*` is `t1 OR t10 OR …`).
+    #[test]
+    fn additive_weights() {
+        let (s, rows, parts) = setup();
+        let boost = |q: Query, w: f32| Query::Boost(Box::new(q), w);
+        let both = || Query::And(vec![t("t1"), t("t2")]);
+        let vocab: Vec<String> = (0..30).map(|i| format!("t{i}")).collect();
+        let t1x: Vec<Query> = vocab.iter().filter(|w| w.starts_with("t1")).map(|w| t(w)).collect();
+        for (a, b) in [
+            (Query::Or(vec![boost(Query::Phrase(vec!["t1".into(), "t2".into()]), 3.0), both()]), boost(both(), 4.0)),
+            (Query::Or(vec![t("t1"), t("t1")]), boost(t("t1"), 2.0)),
+            (Query::Or(vec![t("t3"), boost(t("t3"), 0.5), Query::And(vec![t("t3"), Query::Not(Box::new(t("t4")))])]), boost(t("t3"), 2.5)),
+            (Query::Or(vec![t("t1"), Query::Prefix("t1".into())]), Query::Or(t1x.clone())),
+            (Query::Or(vec![Query::Prefix("t1".into()), Query::Prefix("t1".into())]), Query::Or(t1x.clone())),
+        ] {
+            for k in [1, 10, 1_000] {
+                let (x, y) = (Search::new(parts.clone(), leaf(0, a.clone())).unwrap(), Search::new(parts.clone(), leaf(0, b.clone())).unwrap());
+                let got = x.top_k(k).unwrap();
+                assert_eq!(bits(&got), bits(&y.top_k(k).unwrap()), "{a:?} vs {b:?} k={k}");
+                let cur: Vec<(u64, f32)> = x.clone().cursor().take(k).map(Result::unwrap).collect();
+                assert_eq!(bits(&got), bits(&cur), "{a:?}: cursor");
+                let ordered = x.clone().order(vec![SortKey::Score]).unwrap().top_k(k).unwrap();
+                assert_eq!(bits(&got), bits(&ordered), "{a:?}: ordered");
+                oracle::check_ranking(&got, &oracle::search(&rows, &s, &leaf(0, a.clone()), &[]), k).unwrap_or_else(|e| panic!("{a:?}: {e}"));
+                // beside another field's leaf: the tree's paths (general, or the ranked OR's)
+                let beside = |q: &Query| Pred::Or(vec![leaf(0, q.clone()), leaf(1, t("t5"))]);
+                let got = Search::new(parts.clone(), beside(&a)).unwrap().top_k(k).unwrap();
+                assert_eq!(bits(&got), bits(&Search::new(parts.clone(), beside(&b)).unwrap().top_k(k).unwrap()), "{a:?} vs {b:?} k={k}: in a tree");
+                oracle::check_ranking(&got, &oracle::search(&rows, &s, &beside(&a), &[]), k).unwrap_or_else(|e| panic!("{a:?} in a tree: {e}"));
+            }
+        }
+    }
+
     #[test]
     fn same_field_leaves() {
         let (s, rows, parts) = setup();

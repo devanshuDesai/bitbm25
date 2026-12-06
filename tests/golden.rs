@@ -1,7 +1,7 @@
 //! Today's one-field bytes and answers, pinned before format 7 (foundation plan, Task 2). A later
 //! change may move these constants only where the parity foundation spec allows it.
 
-use bitbm25::{oracle, AllVisible, Analyzer, BuildOptions, Builder, Part, Search, Segment};
+use bitbm25::{oracle, AllVisible, Analyzer, BuildOptions, Builder, Part, Query, Search, Segment};
 
 fn segment(positions: bool) -> Segment {
     let mut o = BuildOptions::default();
@@ -27,12 +27,35 @@ fn one_field_bytes() {
     assert_eq!(got, want);
 }
 
+/// Whether `q` names each scoring term once (plain terms and phrase words, never under a NOT).
+fn names_each_once(q: &Query) -> bool {
+    fn walk<'a>(q: &'a Query, out: &mut Vec<&'a str>) {
+        match q {
+            Query::Term(t) => out.push(t),
+            Query::Phrase(ts) => out.extend(ts.iter().map(String::as_str)),
+            Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| walk(q, out)),
+            Query::Boost(q, _) => walk(q, out),
+            _ => {}
+        }
+    }
+    let mut terms = Vec::new();
+    walk(q, &mut terms);
+    let n = terms.len();
+    terms.sort_unstable();
+    terms.dedup();
+    terms.len() == n
+}
+
 #[test]
 fn one_field_answers() {
     let parts = vec![Part::new(segment(true), None)];
-    let (mut h, mut matched) = (0xcbf29ce484222325u64, 0);
+    // `once`: the top-k answers of the queries that name each scoring term once, which revision 5
+    // (additive term weights) leaves bit for bit as they were
+    let (mut h, mut once, mut matched) = (0xcbf29ce484222325u64, 0xcbf29ce484222325u64, 0);
     for seed in 0..200 {
-        let Ok(s) = Search::new(parts.clone(), oracle::random_query(seed, 3)) else {
+        let q = oracle::random_query(seed, 3);
+        let each_once = names_each_once(&q);
+        let Ok(s) = Search::new(parts.clone(), q) else {
             fnv(&mut h, b"refused");
             continue;
         };
@@ -40,6 +63,10 @@ fn one_field_answers() {
             for (id, score) in s.top_k(k).unwrap() {
                 fnv(&mut h, &id.to_le_bytes());
                 fnv(&mut h, &score.to_bits().to_le_bytes());
+                if each_once {
+                    fnv(&mut once, &id.to_le_bytes());
+                    fnv(&mut once, &score.to_bits().to_le_bytes());
+                }
             }
         }
         let n = s.count(&mut AllVisible).unwrap();
@@ -47,5 +74,7 @@ fn one_field_answers() {
         fnv(&mut h, &n.to_le_bytes());
     }
     assert!(matched >= 100, "only {matched} queries matched: a weak pin");
-    assert_eq!(h, 5014905174279639827);
+    assert_eq!(once, 9068145779215905723, "151 queries, pinned before revision 5");
+    // revision 5 moved it: the other 49 queries name a term twice, which now weighs it twice
+    assert_eq!(h, 16615354691727747309);
 }

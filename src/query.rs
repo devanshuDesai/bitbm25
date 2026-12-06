@@ -49,7 +49,8 @@ pub enum Query {
     /// Any term this regular expression (the `regex` crate's syntax) matches whole.
     Regex(String),
     /// The query, each term it scores with weighted by this factor (any finite number; nested
-    /// boosts multiply). A term scores once, with the weight of its first scoring occurrence.
+    /// boosts multiply). A term written twice counts twice: its weight is the sum, over its
+    /// scoring occurrences, of the product of the boosts above each (foundation revision 5).
     Boost(Box<Query>, f32),
     /// Every row whose field is not NULL, whatever its text; it scores nothing. Only the whole of a
     /// leaf's query (optionally under `Boost`): with a constant score, a leaf that holds no terms.
@@ -299,41 +300,44 @@ impl Query {
         out
     }
 
-    /// `positive_terms`, each with its weight: the product of the boosts above its first
-    /// occurrence (1 with none).
+    /// `positive_terms`, each with its weight: the sum, over its scoring occurrences (plain terms
+    /// and phrase words wherever they sit, never under a NOT), of the product of the boosts above
+    /// each (1 with none). A term written once weighs as before; `apple apple` weighs 2
+    /// (foundation revision 5, TIN's rule).
     pub(crate) fn positive_weighted(&self) -> Vec<(&str, f64)> {
-        // terms seen so far: those in `out`, looked up in place while few (a search's usual
-        // handful), then in a set
-        fn first<'a>(t: &'a str, out: &[(&'a str, f64)], seen: &mut HashSet<&'a str>) -> bool {
-            match out.len() < 32 {
-                true => !out.iter().any(|&(x, _)| x == t),
+        // each term's place in `out`: looked up in place while few (a search's usual handful),
+        // then in a map
+        fn add<'a>(t: &'a str, w: f64, out: &mut Vec<(&'a str, f64)>, at: &mut std::collections::HashMap<&'a str, usize>) {
+            let found = match out.len() < 32 {
+                true => out.iter().position(|&(x, _)| x == t),
                 false => {
-                    if seen.is_empty() {
-                        seen.extend(out.iter().map(|&(x, _)| x));
+                    if at.is_empty() {
+                        at.extend(out.iter().enumerate().map(|(i, &(x, _))| (x, i)));
                     }
-                    seen.insert(t)
+                    at.get(t).copied()
+                }
+            };
+            match found {
+                Some(i) => out[i].1 += w,
+                None => {
+                    if out.len() >= 32 {
+                        at.insert(t, out.len());
+                    }
+                    out.push((t, w));
                 }
             }
         }
-        fn walk<'a>(q: &'a Query, w: f64, out: &mut Vec<(&'a str, f64)>, seen: &mut HashSet<&'a str>) {
+        fn walk<'a>(q: &'a Query, w: f64, out: &mut Vec<(&'a str, f64)>, at: &mut std::collections::HashMap<&'a str, usize>) {
             match q {
-                Query::Term(t) => {
-                    if first(t, out, seen) {
-                        out.push((t, w));
-                    }
-                }
-                Query::Phrase(ts) => ts.iter().for_each(|t| {
-                    if first(t, out, seen) {
-                        out.push((t, w));
-                    }
-                }),
-                Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| walk(q, w, out, seen)),
-                Query::Boost(q, b) => walk(q, w * *b as f64, out, seen),
+                Query::Term(t) => add(t, w, out, at),
+                Query::Phrase(ts) => ts.iter().for_each(|t| add(t, w, out, at)),
+                Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| walk(q, w, out, at)),
+                Query::Boost(q, b) => walk(q, w * *b as f64, out, at),
                 _ => {}
             }
         }
         let mut out = Vec::new();
-        walk(self, 1.0, &mut out, &mut HashSet::new());
+        walk(self, 1.0, &mut out, &mut Default::default());
         out
     }
 
@@ -825,6 +829,24 @@ fn join(mut kids: Vec<Query>, kind: fn(Vec<Query>) -> Query) -> Option<Query> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Foundation revision 5: weights add over a term's scoring occurrences.
+    #[test]
+    fn additive_weights() {
+        let t = |w: &str| Query::Term(w.into());
+        let words = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let q = Query::Boost(Box::new(Query::Phrase(words("to be or not to be"))), 2.0);
+        assert_eq!(q.positive_weighted(), vec![("to", 4.0), ("be", 4.0), ("or", 2.0), ("not", 2.0)]);
+        let q = Query::Or(vec![Query::Boost(Box::new(Query::Phrase(words("craft beer"))), 3.0), Query::And(vec![t("craft"), t("beer")])]);
+        assert_eq!(q.positive_weighted(), vec![("craft", 4.0), ("beer", 4.0)]);
+        assert_eq!(Query::Or(vec![t("apple"), t("apple")]).positive_weighted(), vec![("apple", 2.0)]);
+        // a negated occurrence doesn't score
+        let q = Query::And(vec![t("a"), Query::Not(Box::new(t("a")))]);
+        assert_eq!(q.positive_weighted(), vec![("a", 1.0)]);
+        // past the in-place lookup: 40 terms, each twice
+        let many: Vec<Query> = (0..80).map(|i| t(&format!("w{}", i % 40))).collect();
+        assert!(Query::Or(many).positive_weighted().iter().all(|&(_, w)| w == 2.0));
+    }
     use Query::*;
 
     fn t(s: &str) -> Query {

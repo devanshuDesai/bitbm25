@@ -326,14 +326,17 @@ holding only pending rows, is refused with the REINDEX error.
   An AND or OR node's bound is the sum of its children's bounds; a disjunction-max node contributes
   the max of its children's bounds once. Every bound is non-negative and negative contributions are
   never subtracted at any level, so a bound composed inside an OR can never fall below a row the OR
-  admits through another branch.
-  - **Revision 5:** a leaf's weight for a term is the sum, over its positive scoring occurrences,
-    of the product of the boosts above each (TIN's rule, Lead's `compile_scoring_terms`). A query
-    that names each term once scores as today. A term written twice counts twice: `apple apple`
-    weighs `apple` 2, and `"craft beer"^3 OR (craft NEAR/5 beer)` weighs `craft` 4. When the best possible score of the whole search
+  admits through another branch. When the best possible score of the whole search
   is ≤ 0 or it has no scored term (negative-only, constant 0, match-all), pruning is off and the
   search enumerates every match in id order with exact scores. Today's rejection of searches without
   positive terms (`src/lib.rs` `prepare`) is lifted for these cases only.
+  - **Revision 5:** a leaf's weight for a term is the sum, over its positive scoring occurrences,
+    of the product of the boosts above each (TIN's rule, Lead's `compile_scoring_terms`). A query
+    that names each term once scores as today. A term written twice counts twice: `apple apple`
+    weighs `apple` 2, and `"craft beer"^3 OR (craft NEAR/5 beer)` weighs `craft` 4. Patterns
+    never add: a term a prefix, wildcard, fuzzy or regex stands for weighs nothing more where the
+    query names it plainly or an earlier pattern already stood for it (`color OR col*` weighs
+    `color` 1).
 - **Arithmetic.** The leaf sum above is the default (unweighted) case; weights, constant score and
   dis-max (below) replace it where used. All of a row's leaf contributions accumulate in one f64 sum,
   rounded once to the f32 result, as `score` does today.
