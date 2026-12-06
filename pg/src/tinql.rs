@@ -27,9 +27,22 @@ pub(crate) fn search_analyzer(field: &bitbm25::FieldSpec) -> &bitbm25::Analyzer 
     field.search_analyzer.as_ref().unwrap_or(&field.analyzer)
 }
 
-/// Parses `text` as TINQL for `field` (the engine's spec of it, from the index's descriptor).
-pub(crate) fn parse(field: &bitbm25::FieldSpec, text: &str) -> std::io::Result<bitbm25::Query> {
+fn options(field: &bitbm25::FieldSpec) -> bitbm25::TinqlOptions {
     let mut o = bitbm25::TinqlOptions::for_field(field);
     o.fuzzy_transpositions = FUZZY_TRANSPOSITION_COST.get() == 1;
-    bitbm25::Query::parse_tin_field(search_analyzer(field), field.gaps, text, &o)
+    o
+}
+
+/// Parses `text` as TINQL for `field` (the engine's spec of it, from the index's descriptor): the
+/// query and how its leaf scores (`(q)^=c` around the whole text is a constant score). Every
+/// parse site takes the weighting; one that only matches or estimates drops it, so a text is
+/// accepted alike on every path (query-shape ruling 25).
+pub(crate) fn parse(field: &bitbm25::FieldSpec, text: &str) -> std::io::Result<(bitbm25::Query, bitbm25::Weighting)> {
+    bitbm25::Query::parse_tin_leaf(search_analyzer(field), field.gaps, text, &options(field))
+}
+
+/// One `==> ANY` element: a query with no weighting of its own (the leaf has one), so `^=c` is
+/// refused (`tinql-constant-not-whole-query`).
+pub(crate) fn parse_element(field: &bitbm25::FieldSpec, text: &str) -> std::io::Result<bitbm25::Query> {
+    bitbm25::Query::parse_tin_field(search_analyzer(field), field.gaps, text, &options(field))
 }

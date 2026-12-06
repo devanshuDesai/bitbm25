@@ -216,3 +216,66 @@ id|n|body
  4|0|pear         
 (4 rows)
 
+
+starting permutation: s2_begin s2_multi_still s1_multi s2_commit s1_show_e3
+step s2_begin: BEGIN;
+step s2_multi_still: UPDATE e3 SET body = 'apple crumble' WHERE id = 1;
+step s1_multi: UPDATE e3 SET n = n + 1 WHERE title ==> 'red' AND body ==> 'apple'; <waiting ...>
+step s2_commit: COMMIT;
+step s1_multi: <... completed>
+step s1_show_e3: SELECT id, n, title, body FROM e3 ORDER BY id;
+id|n|title|body         
+--+-+-----+-------------
+ 1|1|red  |apple crumble
+ 2|1|red  |apple two    
+ 3|0|green|apple three  
+ 4|0|red  |pear         
+(4 rows)
+
+
+starting permutation: s2_begin s2_multi_gone s1_multi s2_commit s1_show_e3
+step s2_begin: BEGIN;
+step s2_multi_gone: UPDATE e3 SET body = 'peach' WHERE id = 1;
+step s1_multi: UPDATE e3 SET n = n + 1 WHERE title ==> 'red' AND body ==> 'apple'; <waiting ...>
+step s2_commit: COMMIT;
+step s1_multi: <... completed>
+step s1_show_e3: SELECT id, n, title, body FROM e3 ORDER BY id;
+id|n|title|body       
+--+-+-----+-----------
+ 1|0|red  |peach      
+ 2|1|red  |apple two  
+ 3|0|green|apple three
+ 4|0|red  |pear       
+(4 rows)
+
+
+starting permutation: s2_begin s2_multi_gone s1_multi_for_update s2_commit
+step s2_begin: BEGIN;
+step s2_multi_gone: UPDATE e3 SET body = 'peach' WHERE id = 1;
+step s1_multi_for_update: SELECT id, round(bitbm25.score(ctid)::numeric, 4) AS score FROM e3 WHERE title ==> 'red' OR body ==> 'apple' ORDER BY id FOR UPDATE; <waiting ...>
+step s2_commit: COMMIT;
+step s1_multi_for_update: <... completed>
+id| score
+--+------
+ 1|      
+ 2|0.7767
+ 3|0.4890
+ 4|0.2877
+(4 rows)
+
+
+starting permutation: s2_begin s2_gone s1_any_null s2_commit s1_show
+step s2_begin: BEGIN;
+step s2_gone: UPDATE e SET body = 'peach' WHERE id = 1;
+step s1_any_null: UPDATE e SET n = n + 1 WHERE (body ==> ANY (ARRAY['apple', NULL])) IS NOT FALSE; <waiting ...>
+step s2_commit: COMMIT;
+step s1_any_null: <... completed>
+step s1_show: SELECT id, n, body FROM e ORDER BY id;
+id|n|body         
+--+-+-------------
+ 1|1|peach        
+ 2|1|apple two two
+ 3|1|apple three  
+ 4|1|pear         
+(4 rows)
+

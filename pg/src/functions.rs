@@ -369,9 +369,10 @@ pub(crate) fn site(fcinfo: pg_sys::FunctionCallInfo, key: Key, make: impl FnOnce
     site
 }
 
-/// `text` parsed for `field`, its errors raised as the scan raises them (R21).
+/// `text` parsed for `field`, its errors raised as the scan raises them (R21). A `(q)^=c` text's
+/// constant is dropped: it changes scores, never marks (spec "Which query").
 pub(crate) fn parse_or_raise(field: &bitbm25::FieldSpec, text: &str, relation: Option<(pg_sys::Oid, pg_sys::Oid)>) -> bitbm25::Query {
-    crate::tinql::parse(field, text).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text, cursor: 0, relation, column: None }))
+    crate::tinql::parse(field, text).map(|(q, _)| q).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text, cursor: 0, relation, column: None }))
 }
 
 /// A standalone call's preparation: `query` through the option arguments over TIN's defaults.

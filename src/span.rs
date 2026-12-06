@@ -157,9 +157,10 @@ fn groups(ks: &[Span]) -> Vec<usize> {
     ks.iter().enumerate().map(|(i, k)| *first.entry(shape(k)).or_insert(i)).collect()
 }
 
-/// A span's structure, without the query-text sources of its `Unscored` parts and its weights
-/// (`Boost`): two children of an `Unordered` of the same shape are "structurally equal" and take
-/// distinct intervals.
+/// A span's structure, without its `Unscored` and `Boost` wrappers (neither changes which
+/// positions a slot matches): two children of an `Unordered` of the same shape are "structurally
+/// equal" and take distinct intervals, so `(a^2 AND a) WITHIN 2` needs two `a`s, and an `AT
+/// LEAST` copy (unscored) groups with the item it copies.
 pub(crate) fn shape(s: &Span) -> String {
     let mut s = s.clone();
     s.clear_src();

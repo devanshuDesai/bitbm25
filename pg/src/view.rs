@@ -101,6 +101,13 @@ pub(crate) fn open_view(rel: &PgRelation) -> View {
     open(rel, true)
 }
 
+/// Whether `v` still reads as the index does: the metapage's incarnation, generation and pending
+/// list are as they were when `v` was opened (a rescan keeps its view while they are).
+pub(crate) fn current(rel: &PgRelation, v: &View) -> bool {
+    let m = read_meta(rel);
+    (m.incarnation, m.generation, (m.pending.head, m.pending.tail)) == (v.incarnation, v.generation, v.pending_at)
+}
+
 fn open(rel: &PgRelation, with_pending: bool) -> View {
     let meta = read_meta(rel);
     let desc = crate::descriptor::read_descriptor(rel, &meta); // refuses another analysis version

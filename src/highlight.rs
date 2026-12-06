@@ -184,7 +184,8 @@ fn leaves<'q>(q: &'q Query, terms: &mut HashSet<&'q str>, phrases: &mut Vec<&'q 
             terms.insert(t);
         }
         Query::Phrase(ts) => phrases.push(ts),
-        Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| leaves(q, terms, phrases, patterns)),
+        // an AT LEAST marks as an OR: every kid (Lead's rule)
+        Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().for_each(|q| leaves(q, terms, phrases, patterns)),
         Query::Boost(q, _) => leaves(q, terms, phrases, patterns),
         Query::Not(_) | Query::All => {}
         // spans, unscored patterns and `*`: piece 4 highlights them
@@ -567,8 +568,8 @@ impl<'a> Row<'a> {
             Query::Or(qs) => qs.iter().for_each(|q| self.slot_tokens(q, out)),
             Query::Unscored { inner, .. } | Query::Boost(inner, _) => self.slot_tokens(inner, out),
             Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } => self.pattern_tokens(q, out),
-            // not slot queries (QL never puts them in a slot)
-            Query::And(_) | Query::Not(_) | Query::Phrase(_) | Query::Span(_) | Query::All | Query::AnyTerm => {}
+            // not slot queries (QL never puts them in a slot; a span lowers AT LEAST to an OR of spans)
+            Query::And(_) | Query::Not(_) | Query::Phrase(_) | Query::Span(_) | Query::All | Query::AnyTerm | Query::AtLeast { .. } => {}
         }
     }
 
@@ -656,7 +657,8 @@ impl Walk<'_> {
                     self.tokens(p, &toks);
                 }
             }
-            Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| self.query(q)),
+            // an AT LEAST marks as an OR: every kid (Lead's rule)
+            Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().for_each(|q| self.query(q)),
             Query::Not(_) | Query::All | Query::AnyTerm => {}
             Query::Phrase(ws) => {
                 let p = self.part(crate::explain::render(q));
@@ -1279,7 +1281,7 @@ mod tests {
                     }
                 }
                 Query::Unscored { inner, .. } | Query::Boost(inner, _) => walk(inner, toks, out),
-                Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| walk(q, toks, out)),
+                Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().for_each(|q| walk(q, toks, out)),
                 Query::Not(_) | Query::All | Query::AnyTerm => {}
                 Query::Phrase(ws) if ws.is_empty() => {}
                 Query::Phrase(ws) => {

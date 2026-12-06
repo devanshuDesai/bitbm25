@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use bitbm25::{ArrayOp, CmpOp, ColumnKind, Filter, Pred, RangeOp, RangeTest, Value, Weighting};
+use bitbm25::{ArrayOp, CmpOp, ColumnKind, Filter, Pred, RangeOp, RangeTest, Value};
 use pgrx::prelude::*;
 use pgrx::PgList;
 
@@ -97,6 +97,9 @@ pub(crate) enum PlanPred {
     Residual { clause: u16, rule: Rule },
     True,
     False,
+    /// `bitbm25.disjunction_max(ARRAY[..])`: TRUE where any child is (SQL's OR); a row scores its
+    /// best child holding a TRUE leaf (the tie-breaker is rewritten into weighted copies).
+    DisMax(Vec<PlanPred>),
 }
 
 /// Where a leaf searches.
@@ -114,6 +117,44 @@ pub(crate) struct LeafEntry {
     pub(crate) query: u16,
     pub(crate) key: u16,
     pub(crate) in_tree: bool,
+    /// This occurrence's weight (1 unless a dis-max tie-breaker's side), applied by `to_engine`.
+    pub(crate) weight: f32,
+    /// A dis-max tie-breaker's copy: the original leaf it copies (`bitbm25.leaf` reads that one).
+    pub(crate) copy_of: Option<u16>,
+    /// Tie-breakers known only at execution, at most two (a tie-breaking dis-max nests inside at
+    /// most one other): each its custom_exprs index and whether this side weighs `1 - t` (else
+    /// `t`); the factors multiply.
+    pub(crate) tie: Vec<(u16, bool)>,
+    /// `col ==> ANY (array)`: the query is the OR of the array's elements (`query` is the array).
+    pub(crate) array: bool,
+    /// The array is a non-empty constant (an empty one can't make a NOT of it TRUE everywhere).
+    pub(crate) nonempty_const: bool,
+    /// The index answering it: 0 the scan's, k the plan's k-th other source (leaves on several
+    /// indexes, Tasks 16-17); `target` is a field of that index's descriptor.
+    pub(crate) source: u8,
+}
+
+/// What an `==> ANY` leaf's array holds this execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArrayState {
+    Null,
+    Empty,
+    Elements { null_element: bool },
+}
+
+/// SQL's `= ANY` value of an array leaf on a row, from the engine's (or the Matcher's) answer
+/// (query-shape spec, "`==> ANY (..)`"): a NULL array is UNKNOWN; an empty one FALSE, NULL fields
+/// too; otherwise TRUE where the OR of the elements is TRUE, else UNKNOWN if the field is NULL
+/// or an element is NULL, else FALSE. The one rule every path applies.
+pub(crate) fn array_value(state: ArrayState, true_on_row: bool, field_is_null: bool) -> bitbm25::Truth {
+    use bitbm25::Truth;
+    match state {
+        ArrayState::Null => Truth::Unknown,
+        ArrayState::Empty => Truth::False,
+        _ if true_on_row => Truth::True,
+        ArrayState::Elements { null_element } if field_is_null || null_element => Truth::Unknown,
+        ArrayState::Elements { .. } => Truth::False,
+    }
 }
 
 /// A table's tree: the logical tree, its leaves, the expressions it refers to by index, the
@@ -141,8 +182,12 @@ struct Ctx<'a> {
     rel: *mut pg_sys::RelOptInfo,
     index: *mut pg_sys::IndexOptInfo,
     desc: &'a Descriptor,
+    /// The plan's other sources (leaves on several indexes), each with its descriptor.
+    others: &'a [(*mut pg_sys::IndexOptInfo, &'a Descriptor)],
     ops: MatchOps,
     out: Built,
+    /// dis-max tie-breaker rewrites around the walk now (each copies its subtree)
+    tie_depth: u32,
 }
 
 /// A covered column an expression is: its engine column, its kind (an array's element kind; a
@@ -172,6 +217,99 @@ unsafe fn args2(n: *mut pg_sys::Node) -> Option<(*mut pg_sys::Node, *mut pg_sys:
     }
 }
 
+/// A `==>`'s two sides: an OpExpr's arguments, or an `==> ANY`'s (column, array).
+pub(crate) unsafe fn match_args(n: *mut pg_sys::Node) -> Option<(*mut pg_sys::Node, *mut pg_sys::Node)> {
+    // SAFETY: the node's own argument list, by its tag.
+    unsafe {
+        let args = match tag(n) {
+            pg_sys::NodeTag::T_OpExpr => (*n.cast::<pg_sys::OpExpr>()).args,
+            pg_sys::NodeTag::T_ScalarArrayOpExpr => (*n.cast::<pg_sys::ScalarArrayOpExpr>()).args,
+            _ => return None,
+        };
+        let l = PgList::<pg_sys::Node>::from_pg(args);
+        (l.len() == 2).then(|| (l.get_ptr(0).unwrap(), l.get_ptr(1).unwrap()))
+    }
+}
+
+/// Most `==>` leaves one table's tree may hold (dis-max tie-breaker copies included): plan
+/// numbers are u16, and every leaf is a search of its own at execution.
+pub(crate) const MAX_LEAVES: usize = 4096;
+
+/// `query-too-many-leaves` (54000).
+fn too_many_leaves(n: usize) -> ! {
+    crate::diag::Diag::new("query-too-many-leaves", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("a table's restrictions may hold {MAX_LEAVES} ==> leaves (dis-max tie-breaker copies included), not {n}"))
+        .hint("Use fewer ==> on the table, or a dis-max with tie_breaker 0 (no copies); several words in one ==> are one leaf.")
+        .raise()
+}
+
+/// `n` as a plan number; one past u16 is refused, never wrapped.
+fn n16(n: usize, what: &str) -> u16 {
+    u16::try_from(n).unwrap_or_else(|_| {
+        crate::diag::Diag::new("query-too-many-leaves", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("a table's restrictions hold too many {what} for one scan ({n})"))
+            .hint("Split the query.")
+            .raise()
+    })
+}
+
+/// A `bitbm25.disjunction_max(ARRAY[..], ..)` call's elements, if `n` is one.
+unsafe fn dismax_elements(n: *mut pg_sys::Node) -> Option<*mut pg_sys::List> {
+    // SAFETY: a FuncExpr's arguments, by tag.
+    unsafe {
+        if tag(n) != pg_sys::NodeTag::T_FuncExpr || Some((*n.cast::<pg_sys::FuncExpr>()).funcid) != crate::scan::shape::dismax_oid() {
+            return None;
+        }
+        let first = strip(PgList::<pg_sys::Node>::from_pg((*n.cast::<pg_sys::FuncExpr>()).args).get_ptr(0)?);
+        (tag(first) == pg_sys::NodeTag::T_ArrayExpr).then(|| (*first.cast::<pg_sys::ArrayExpr>()).elements)
+    }
+}
+
+/// `dismax-tie-breaker-out-of-range` (22023).
+pub(crate) fn tie_out_of_range(t: Option<f32>) -> ! {
+    let what = t.map_or("a NULL or a value that varies by row".to_string(), |t| t.to_string());
+    crate::diag::Diag::new("dismax-tie-breaker-out-of-range", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("a dis-max tie-breaker must be between 0 and 1, not {what}"))
+        .hint("Give a value between 0 and 1.")
+        .raise()
+}
+
+/// Every leaf ordinal under `p`.
+fn collect_leaves(p: &PlanPred, out: &mut Vec<u16>) {
+    match p {
+        PlanPred::Leaf(i) | PlanPred::Absent(i) => out.push(*i),
+        PlanPred::And(v) | PlanPred::Or(v) | PlanPred::DisMax(v) => v.iter().for_each(|c| collect_leaves(c, out)),
+        PlanPred::Not(c) => collect_leaves(c, out),
+        _ => {}
+    }
+}
+
+/// `p` with each leaf renumbered by `map`.
+fn renumber(p: &PlanPred, map: &std::collections::HashMap<u16, u16>) -> PlanPred {
+    match p {
+        PlanPred::Leaf(i) => PlanPred::Leaf(map[i]),
+        PlanPred::Absent(i) => PlanPred::Absent(map[i]),
+        PlanPred::And(v) => PlanPred::And(v.iter().map(|c| renumber(c, map)).collect()),
+        PlanPred::Or(v) => PlanPred::Or(v.iter().map(|c| renumber(c, map)).collect()),
+        PlanPred::DisMax(v) => PlanPred::DisMax(v.iter().map(|c| renumber(c, map)).collect()),
+        PlanPred::Not(c) => PlanPred::Not(Box::new(renumber(c, map))),
+        other => other.clone(),
+    }
+}
+
+/// `query-array-form-unsupported` (0A000), at planning.
+pub(crate) fn array_form_unsupported(what: &str) -> ! {
+    crate::diag::Diag::new("query-array-form-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("{what}: not supported"))
+        .hint("Rewrite with unnest: EXISTS (SELECT 1 FROM unnest(arr) AS q(t) WHERE col ==> q.t) for ANY; the docs page gives the ALL form and its NULL-element caveat.")
+        .raise()
+}
+
+/// The element count of a constant text[] (NULL elements counted).
+unsafe fn const_text_array_len(n: *mut pg_sys::Node) -> usize {
+    // SAFETY: a non-NULL Const of an array of text.
+    unsafe {
+        let c = n.cast::<pg_sys::Const>();
+        pgrx::Array::<&str>::from_polymorphic_datum((*c).constvalue, false, (*c).consttype).map_or(1, |a| a.len())
+    }
+}
+
 /// Strips binary-compatible relabeling (`varchar` read as `text`).
 pub(crate) unsafe fn strip(mut n: *mut pg_sys::Node) -> *mut pg_sys::Node {
     // SAFETY: a node.
@@ -183,23 +321,64 @@ pub(crate) unsafe fn strip(mut n: *mut pg_sys::Node) -> *mut pg_sys::Node {
     n
 }
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
     fn expr(&mut self, n: *mut pg_sys::Node) -> u16 {
         self.out.exprs.push(n);
-        (self.out.exprs.len() - 1) as u16
+        n16(self.out.exprs.len() - 1, "expressions")
+    }
+
+    /// The number of the leaf just pushed; past `MAX_LEAVES`, `query-too-many-leaves`.
+    fn leaf_number(&self) -> u16 {
+        let n = self.out.tree.leaves.len();
+        if n > MAX_LEAVES {
+            too_many_leaves(n);
+        }
+        n16(n - 1, "leaves")
     }
 
     fn residual(&mut self, n: *mut pg_sys::Node, rule: Rule) -> PlanPred {
+        // every ==> inside it gets a per-row value (`bitbm25.leaf`), whatever kind of atom it is
+        // (`(a ==> q) IS NULL`, `(a ==> q) = true`): never the operator, which raises
+        // SAFETY: a planner expression.
+        unsafe { self.register_nested_leaves(n) };
         // SAFETY: deparsing a planner expression for display.
         let text = unsafe { deparse(self.root, self.rel, n) };
         self.out.tree.residuals.push(text);
-        PlanPred::Residual { clause: (self.out.tree.residuals.len() - 1) as u16, rule }
+        PlanPred::Residual { clause: n16(self.out.tree.residuals.len() - 1, "restrictions"), rule }
     }
 
     /// The index column (0-based) `n` is, if any.
     unsafe fn index_column(&self, n: *mut pg_sys::Node) -> Option<usize> {
         // SAFETY: the planner's index info.
         unsafe { (0..(*self.index).nkeycolumns as usize).find(|&c| pg_sys::match_index_to_operand(n, c as i32, self.index)) }
+    }
+
+    /// The source answering a `==>` on `left` and its target there: the scan's index first, then
+    /// the plan's other sources in order; None when none holds it as a text field or jsonb path.
+    unsafe fn target_of(&mut self, left: *mut pg_sys::Node) -> Option<(u8, LeafTarget)> {
+        let main = (self.index, self.desc);
+        let mut found = None;
+        for k in 0..=self.others.len() {
+            (self.index, self.desc) = if k == 0 { main } else { self.others[k - 1] };
+            // SAFETY: as above, over source k's index.
+            let t = unsafe {
+                match self.index_column(strip(left)).and_then(|c| self.desc.base.fields.iter().position(|f| f.column == c as i16 + 1)) {
+                    Some(f) => Some(LeafTarget::Field(f as u16)),
+                    None => self.json_path(left).map(|(c, p)| LeafTarget::Path(c, p)),
+                }
+            };
+            if let Some(t) = t {
+                found = Some((k as u8, t));
+                break;
+            }
+        }
+        (self.index, self.desc) = main;
+        found
+    }
+
+    /// Source `k`'s descriptor.
+    fn source_desc(&self, k: u8) -> &'a Descriptor {
+        if k == 0 { self.desc } else { self.others[k as usize - 1].1 }
     }
 
     /// Whether `n` is a value the scan can evaluate once at its start: no Var of any level, no
@@ -269,9 +448,12 @@ impl Ctx<'_> {
             match tag(n) {
                 pg_sys::NodeTag::T_OpExpr if self.ops.has((*n.cast::<pg_sys::OpExpr>()).opno) => self.leaf(n),
                 pg_sys::NodeTag::T_OpExpr => self.op_filter(n),
+                pg_sys::NodeTag::T_ScalarArrayOpExpr if self.ops.has((*n.cast::<pg_sys::ScalarArrayOpExpr>()).opno) => self.any_leaf(n),
                 pg_sys::NodeTag::T_ScalarArrayOpExpr => self.in_filter(n),
                 pg_sys::NodeTag::T_NullTest => self.null_test(n),
                 pg_sys::NodeTag::T_Var => self.column_filter(n, FilterKind::Cmp(CmpOp::Eq), None, Some(true)),
+                pg_sys::NodeTag::T_FuncExpr if Some((*n.cast::<pg_sys::FuncExpr>()).funcid) == crate::scan::shape::dismax_oid() => self.dismax(n),
+                pg_sys::NodeTag::T_FuncExpr if crate::scan::shape::match_bound_oids().is_some_and(|m| m.contains(&(*n.cast::<pg_sys::FuncExpr>()).funcid)) => self.bound_leaf(n),
                 pg_sys::NodeTag::T_FuncExpr => self.range_test(n),
                 _ => self.unrecognized(n),
             }
@@ -292,12 +474,12 @@ impl Ctx<'_> {
         // SAFETY: as above.
         unsafe {
             let Some((left, right)) = args2(n) else { return self.residual(n, Rule::Unrecognized) };
+            // a query that can differ per row (a volatile one, or text from a relation the planner
+            // couldn't bind to an index: ruling 26): a residual whose ==> the scan tests per row
             if !pg_sys::pull_varnos(self.root, right).is_null() {
-                crate::diag::Diag::new("query-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "query text from another table is not supported yet")
-                    .hint("Pass the query text as a constant or a parameter; joined query text arrives with the query-shape piece.")
-                    .raise();
+                self.register_nested_leaves(n);
+                return self.residual(n, Rule::Unrecognized);
             }
-            // a query that can differ per row: a residual whose ==> the scan tests per row
             if pg_sys::contain_volatile_functions(right) {
                 self.register_nested_leaves(n);
                 return self.residual(n, Rule::VolatileExpression);
@@ -306,26 +488,164 @@ impl Ctx<'_> {
                 self.register_nested_leaves(n);
                 return self.residual(n, Rule::SubLink);
             }
-            let target = if let Some(c) = self.index_column(strip(left)) {
-                match self.desc.base.fields.iter().position(|f| f.column == c as i16 + 1) {
-                    Some(f) => LeafTarget::Field(f as u16),
-                    None => return self.residual(n, Rule::OtherIndex),
-                }
-            } else if let Some((col, path)) = self.json_path(left) {
-                LeafTarget::Path(col, path)
-            } else {
-                return self.residual(n, Rule::OtherIndex);
-            };
+            let Some((source, target)) = self.target_of(left) else { return self.residual(n, Rule::OtherIndex) };
+            let d = self.source_desc(source);
             let absent = match &target {
-                LeafTarget::Path(col, path) if past_limits(self.desc, *col, path) => path_not_indexed(path),
-                LeafTarget::Path(col, path) => !self.desc.paths.iter().any(|p| p.column == *col && &p.path == path),
+                LeafTarget::Path(col, path) if past_limits(d, *col, path) => path_not_indexed(path),
+                LeafTarget::Path(col, path) => !d.paths.iter().any(|p| p.column == *col && &p.path == path),
                 LeafTarget::Field(_) => false,
             };
             let (query, key) = (self.expr(right), self.expr(left));
-            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true });
+            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: Vec::new(), array: false, nonempty_const: false, source });
             self.out.leaf_exprs.push(n);
-            let i = (self.out.tree.leaves.len() - 1) as u16;
+            let i = self.leaf_number();
             if absent { PlanPred::Absent(i) } else { PlanPred::Leaf(i) }
+        }
+    }
+
+    /// `bitbm25.match_bound(document, query, index, column)` on this index (a join clause of a
+    /// parameterized path, the query text an outer row's): a leaf like `==>`'s; on another index,
+    /// or with a column that isn't a text field of this one, a residual Postgres evaluates.
+    unsafe fn bound_leaf(&mut self, n: *mut pg_sys::Node) -> PlanPred {
+        // SAFETY: as above.
+        unsafe {
+            let args = PgList::<pg_sys::Node>::from_pg((*n.cast::<pg_sys::FuncExpr>()).args);
+            let (Some(doc), Some(query), Some(ix)) = (args.get_ptr(0), args.get_ptr(1), args.get_ptr(2)) else { return self.unrecognized(n) };
+            let ix = strip(ix);
+            let ours = tag(ix) == pg_sys::NodeTag::T_Const && pg_sys::Oid::from((*ix.cast::<pg_sys::Const>()).constvalue.value() as u32) == (*self.index).indexoid;
+            let target = match self.index_column(strip(doc)).and_then(|c| self.desc.base.fields.iter().position(|f| f.column == c as i16 + 1)) {
+                Some(f) if ours => LeafTarget::Field(f as u16),
+                _ => match self.json_path(doc) {
+                    Some((col, path)) if ours => LeafTarget::Path(col, path),
+                    _ => return self.unrecognized(n),
+                },
+            };
+            if pg_sys::contain_volatile_functions(query) || pg_sys::contain_subplans(query) {
+                return self.unrecognized(n);
+            }
+            // query text from this row (a same-row bind, or a join clause mixing both sides): a
+            // residual Postgres evaluates per row, never a leaf read once at the scan's start
+            if pg_sys::bms_is_member((*self.rel).relid as i32, pg_sys::pull_varnos(self.root, query)) {
+                return self.unrecognized(n);
+            }
+            let source = 0;
+            let (query, key) = (self.expr(query), self.expr(doc));
+            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: Vec::new(), array: false, nonempty_const: false, source });
+            self.out.leaf_exprs.push(n);
+            PlanPred::Leaf(self.leaf_number())
+        }
+    }
+
+    /// `bitbm25.disjunction_max(ARRAY[..], t)`: dis-max over the elements' subtrees, each in NNF.
+    /// The tie-breaker (query-shape ruling 24): a Const folds here (`t = 0` dis-max, `t = 1` OR,
+    /// else `Or[DisMax(children weighted 1 - t), children's copies weighted t]`); a Param or stable
+    /// expression is that rewrite with each side's factor applied at execution; anything else, or
+    /// a constant outside [0, 1], is `dismax-tie-breaker-out-of-range`. Any other first argument
+    /// leaves the call a residual.
+    unsafe fn dismax(&mut self, n: *mut pg_sys::Node) -> PlanPred {
+        // SAFETY: as above.
+        unsafe {
+            let Some(elems) = dismax_elements(n) else { return self.unrecognized(n) };
+            let args = PgList::<pg_sys::Node>::from_pg((*n.cast::<pg_sys::FuncExpr>()).args);
+            let tie: Option<*mut pg_sys::Node> = args.get_ptr(1).map(|a| strip(a));
+            // Some(t): known now; None: an expression evaluated at execution
+            let t: Option<f32> = match tie {
+                None => Some(0.0),
+                Some(c) if tag(c) == pg_sys::NodeTag::T_Const => {
+                    let c = c.cast::<pg_sys::Const>();
+                    let v = (!(*c).constisnull).then(|| f32::from_datum((*c).constvalue, false)).flatten();
+                    match v {
+                        Some(v) if (0.0..=1.0).contains(&v) => Some(v),
+                        _ => tie_out_of_range(v),
+                    }
+                }
+                Some(e) => match self.is_value(e) {
+                    Ok(()) => None,
+                    Err(_) => tie_out_of_range(None),
+                },
+            };
+            // a tie-breaker's rewrite copies its subtree: two of them may nest, not more
+            let rewrites = !matches!(t, Some(t) if t == 0.0 || t == 1.0);
+            if rewrites && self.tie_depth >= 2 {
+                crate::diag::Diag::new("query-too-many-leaves", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, "a dis-max with a tie-breaker may nest inside at most one other")
+                    .hint("Flatten the nesting: list the inner predicates in the outer dis-max, or use tie_breaker 0 (or 1) inside.")
+                    .raise();
+            }
+            self.tie_depth += rewrites as u32;
+            let kids: Vec<PlanPred> = PgList::<pg_sys::Node>::from_pg(elems).iter_ptr().map(|e| self.walk(e)).collect();
+            self.tie_depth -= rewrites as u32;
+            match t {
+                Some(t) if t == 0.0 => return PlanPred::DisMax(kids),
+                Some(t) if t == 1.0 => return PlanPred::Or(kids),
+                _ => {}
+            }
+            let tie_expr = match t {
+                None => Some(self.expr(tie.unwrap())),
+                Some(_) => None,
+            };
+            // every leaf below is copied once more: bounded before any copy is made
+            let mut below = Vec::new();
+            kids.iter().for_each(|k| collect_leaves(k, &mut below));
+            if self.out.tree.leaves.len() + below.len() > MAX_LEAVES {
+                too_many_leaves(self.out.tree.leaves.len() + below.len());
+            }
+            // the originals take the 1 - t side, their copies (fresh registry entries) the t side
+            let mut leaves = Vec::new();
+            kids.iter().for_each(|k| collect_leaves(k, &mut leaves));
+            let mut map = std::collections::HashMap::new();
+            for &i in &leaves {
+                let mut copy = self.out.tree.leaves[i as usize].clone();
+                copy.copy_of = Some(i);
+                match (t, tie_expr) {
+                    (Some(t), _) => copy.weight *= t,
+                    (_, e) => copy.tie.extend(e.map(|e| (e, false))),
+                }
+                self.out.tree.leaves.push(copy);
+                self.out.leaf_exprs.push(self.out.leaf_exprs[i as usize]);
+                map.insert(i, self.leaf_number());
+            }
+            for &i in &leaves {
+                let l = &mut self.out.tree.leaves[i as usize];
+                match (t, tie_expr) {
+                    (Some(t), _) => l.weight *= 1.0 - t,
+                    (_, e) => l.tie.extend(e.map(|e| (e, true))),
+                }
+            }
+            let copies: Vec<PlanPred> = kids.iter().map(|k| renumber(k, &map)).collect();
+            let mut or = vec![PlanPred::DisMax(kids)];
+            or.extend(copies);
+            PlanPred::Or(or)
+        }
+    }
+
+    /// `col ==> ANY (array)`: one leaf whose query is the OR of the array's elements (spec
+    /// "`==> ANY (..)`"). `ALL` and an array that references a relation column are refused; a
+    /// constant empty array is FALSE; a volatile one is tested per row.
+    unsafe fn any_leaf(&mut self, n: *mut pg_sys::Node) -> PlanPred {
+        // SAFETY: as above.
+        unsafe {
+            let s = n.cast::<pg_sys::ScalarArrayOpExpr>();
+            if !(*s).useOr {
+                array_form_unsupported("==> ALL (..) isn't a TIN form");
+            }
+            let Some((left, right)) = match_args(n) else { return self.residual(n, Rule::Unrecognized) };
+            if !pg_sys::pull_varnos(self.root, right).is_null() {
+                array_form_unsupported("==> ANY (..) whose array references a column");
+            }
+            if pg_sys::contain_volatile_functions(right) || pg_sys::contain_subplans(right) {
+                self.register_nested_leaves(n);
+                return self.residual(n, if pg_sys::contain_subplans(right) { Rule::SubLink } else { Rule::VolatileExpression });
+            }
+            let r = strip(right);
+            let constant = (tag(r) == pg_sys::NodeTag::T_Const && !(*r.cast::<pg_sys::Const>()).constisnull).then(|| const_text_array_len(r));
+            if constant == Some(0) {
+                return PlanPred::False;
+            }
+            let Some((source, target)) = self.target_of(left) else { return self.residual(n, Rule::OtherIndex) };
+            let (query, key) = (self.expr(right), self.expr(left));
+            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: Vec::new(), array: true, nonempty_const: constant.is_some_and(|k| k > 0), source });
+            self.out.leaf_exprs.push(n);
+            PlanPred::Leaf(self.leaf_number())
         }
     }
 
@@ -341,20 +661,21 @@ impl Ctx<'_> {
                 }
                 let raw = cx;
                 let cx = &mut *raw.cast::<Ctx>();
-                if tag(node) == pg_sys::NodeTag::T_OpExpr && cx.ops.has((*node.cast::<pg_sys::OpExpr>()).opno) {
-                    if let Some((left, right)) = args2(node) {
-                        let target = match cx.index_column(strip(left)).and_then(|c| cx.desc.base.fields.iter().position(|f| f.column == c as i16 + 1)) {
-                            Some(f) => Some(LeafTarget::Field(f as u16)),
-                            None => cx.json_path(left).map(|(c, p)| LeafTarget::Path(c, p)),
-                        };
-                        if let Some(target) = target {
+                let array = tag(node) == pg_sys::NodeTag::T_ScalarArrayOpExpr && cx.ops.has((*node.cast::<pg_sys::ScalarArrayOpExpr>()).opno);
+                if array && !(*node.cast::<pg_sys::ScalarArrayOpExpr>()).useOr {
+                    array_form_unsupported("==> ALL (..) isn't a TIN form");
+                }
+                let known = cx.out.leaf_exprs.iter().any(|&e| std::ptr::eq(e, node));
+                if !known && ((tag(node) == pg_sys::NodeTag::T_OpExpr && cx.ops.has((*node.cast::<pg_sys::OpExpr>()).opno)) || array) {
+                    if let Some((left, right)) = match_args(node) {
+                        if let Some((source, target)) = cx.target_of(left) {
                             if let LeafTarget::Path(col, path) = &target {
-                                if past_limits(cx.desc, *col, path) {
+                                if past_limits(cx.source_desc(source), *col, path) {
                                     path_not_indexed(path);
                                 }
                             }
                             let (query, key) = (cx.expr(right), cx.expr(left));
-                            cx.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: false });
+                            cx.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: false, weight: 1.0, copy_of: None, tie: Vec::new(), array, nonempty_const: false, source });
                             cx.out.leaf_exprs.push(node);
                         }
                     }
@@ -669,6 +990,8 @@ impl Ctx<'_> {
     unsafe fn walk(&mut self, n: *mut pg_sys::Node) -> PlanPred {
         // SAFETY: as above.
         unsafe {
+            pg_sys::check_stack_depth();
+            pgrx::check_for_interrupts();
             if tag(n) == pg_sys::NodeTag::T_BoolExpr {
                 let b = n.cast::<pg_sys::BoolExpr>();
                 let args = PgList::<pg_sys::Node>::from_pg((*b).args);
@@ -677,6 +1000,13 @@ impl Ctx<'_> {
                     pg_sys::BoolExprType::OR_EXPR => return PlanPred::Or(args.iter_ptr().map(|a| self.walk(a)).collect()),
                     _ => {
                         let inner = args.get_ptr(0).unwrap();
+                        // NOT dis-max(a, b) is NOT (a OR b): no score is left to take a maximum of
+                        if let Some(elems) = dismax_elements(strip(inner)) {
+                            let or = pg_sys::makeBoolExpr(pg_sys::BoolExprType::OR_EXPR, elems, -1);
+                            let mut one = PgList::<pg_sys::Node>::new();
+                            one.push(or.cast());
+                            return self.walk(pg_sys::makeBoolExpr(pg_sys::BoolExprType::NOT_EXPR, one.into_pg(), -1).cast());
+                        }
                         let pushed = pg_sys::negate_clause(inner);
                         // negate_clause returns NOT(x) when it can't push further
                         if tag(pushed) == pg_sys::NodeTag::T_BoolExpr && (*pushed.cast::<pg_sys::BoolExpr>()).boolop == pg_sys::BoolExprType::NOT_EXPR {
@@ -687,6 +1017,8 @@ impl Ctx<'_> {
                                     self.residual(n, Rule::NotOverResidual)
                                 }
                                 PlanPred::Not(p) => *p,
+                                PlanPred::False => PlanPred::True,
+                                PlanPred::True => PlanPred::False,
                                 other => other,
                             };
                         }
@@ -840,18 +1172,34 @@ pub(crate) unsafe fn deparse(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::R
             pg_sys::expression_tree_mutator_impl(node, Some(exec_params_as_extern), cx)
         }
     }
-    // SAFETY: deparse_expression over the query's range table, of a copy.
+    // SAFETY: deparse_expression of a copy. One relation's Vars alone: over that relation as the
+    // only range table entry (a pulled-up subquery leaves it at another index), unprefixed. A
+    // parameterized scan's clauses hold other relations' Vars: over the query's whole range table,
+    // each named by its own entry, columns prefixed with their relation (that context builds a
+    // names hash table, which the one-relation case doesn't need).
     unsafe {
         let n = exec_params_as_extern(n, std::ptr::null_mut());
-        // the context below has the rel as its only range table entry (a pulled-up subquery
-        // leaves it at another index)
-        if (*rel).relid != 1 {
-            pg_sys::ChangeVarNodes(n, (*rel).relid as i32, 1, 0);
+        let others = pg_sys::bms_del_member(pg_sys::pull_varnos(root, n), (*rel).relid as i32);
+        if others.is_null() {
+            if (*rel).relid != 1 {
+                pg_sys::ChangeVarNodes(n, (*rel).relid as i32, 1, 0);
+            }
+            let rte = *(*root).simple_rte_array.add((*rel).relid as usize);
+            let cx = pg_sys::deparse_context_for(pg_sys::get_rel_name((*rte).relid), (*rte).relid);
+            let s = pg_sys::deparse_expression(n, cx, false, false);
+            return std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned();
         }
-        let rte = *(*root).simple_rte_array.add((*rel).relid as usize);
-        let name = pg_sys::get_rel_name((*rte).relid);
-        let cx = pg_sys::deparse_context_for(name, (*rte).relid);
-        let s = pg_sys::deparse_expression(n, cx, false, false);
+        let rtable = (*(*root).parse).rtable;
+        let mut all: *mut pg_sys::Bitmapset = std::ptr::null_mut();
+        for i in 1..=PgList::<pg_sys::Node>::from_pg(rtable).len() {
+            all = pg_sys::bms_add_member(all, i as i32);
+        }
+        let names = pg_sys::select_rtable_names_for_explain(rtable, all);
+        let stmt = pg_sys::palloc0(std::mem::size_of::<pg_sys::PlannedStmt>()).cast::<pg_sys::PlannedStmt>();
+        (*stmt).type_ = pg_sys::NodeTag::T_PlannedStmt;
+        (*stmt).rtable = rtable;
+        let cx = pg_sys::deparse_context_for_plan_tree(stmt, names);
+        let s = pg_sys::deparse_expression(n, cx, true, false);
         std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned()
     }
 }
@@ -911,14 +1259,23 @@ pub(crate) unsafe fn leaf_matches(index: *mut pg_sys::IndexOptInfo, left: *mut p
 /// scan's keys and arguments (plan revision A2, B7).
 pub(crate) unsafe fn covered_column(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, n: *mut pg_sys::Node) -> Result<Col, Rule> {
     let out = Built { tree: Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }, exprs: Vec::new(), leaf_exprs: Vec::new() };
-    let cx = Ctx { root, rel, index, desc, ops: MatchOps([pg_sys::InvalidOid; 2]), out };
+    let cx = Ctx { root, rel, index, desc, others: &[], ops: MatchOps([pg_sys::InvalidOid; 2]), out, tie_depth: 0 };
     // SAFETY: the planner's structures and an expression of `rel`.
     unsafe { cx.covered(n) }
 }
 
 /// Builds `rel`'s tree from its restrictions, for `index` whose descriptor is `desc`.
-pub(crate) unsafe fn build(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, ops: MatchOps) -> Built {
-    let mut cx = Ctx { root, rel, index, desc, ops, out: Built { tree: Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }, exprs: Vec::new(), leaf_exprs: Vec::new() } };
+/// `extra`: a parameterized path's join clauses (`ppi_clauses`), whose `match_bound` calls on
+/// `index` are leaves whose query text is the outer row's (never implied).
+pub(crate) unsafe fn build(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, ops: MatchOps, extra: &[*mut pg_sys::RestrictInfo]) -> Built {
+    // SAFETY: as `build_cover`'s.
+    unsafe { build_cover(root, rel, index, desc, &[], ops, extra) }
+}
+
+/// `build` over a cover of indexes (leaves on several indexes, Tasks 16-17): each `==>` is a leaf
+/// of the first of `index`, `others` that holds its column.
+pub(crate) unsafe fn build_cover(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, others: &[(*mut pg_sys::IndexOptInfo, &Descriptor)], ops: MatchOps, extra: &[*mut pg_sys::RestrictInfo]) -> Built {
+    let mut cx = Ctx { root, rel, index, desc, others, ops, tie_depth: 0, out: Built { tree: Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }, exprs: Vec::new(), leaf_exprs: Vec::new() } };
     // SAFETY: the planner's restrictions for this relation.
     unsafe {
         let security = (*root).qual_security_level;
@@ -936,7 +1293,14 @@ pub(crate) unsafe fn build(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Rel
             }
             top.push(p);
         }
+        for &r in extra {
+            top.push(cx.walk((*r).clause.cast()));
+        }
         cx.out.tree.pred = PlanPred::And(top);
+    }
+    // the leaves nested in residuals count too
+    if cx.out.tree.leaves.len() > MAX_LEAVES {
+        too_many_leaves(cx.out.tree.leaves.len());
     }
     cx.out
 }
@@ -947,14 +1311,14 @@ pub(crate) unsafe fn build(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Rel
 pub(crate) unsafe fn build_filter(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, ops: MatchOps, clause: *mut pg_sys::Node, tree: &mut Tree, exprs: &mut Vec<*mut pg_sys::Node>) -> Result<PlanPred, Rule> {
     let empty = Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() };
     let out = Built { tree: std::mem::replace(tree, empty), exprs: std::mem::take(exprs), leaf_exprs: Vec::new() };
-    let mut cx = Ctx { root, rel, index, desc, ops, out };
+    let mut cx = Ctx { root, rel, index, desc, others: &[], ops, out, tie_depth: 0 };
     // SAFETY: a planner expression of `rel`.
     let p = unsafe { cx.walk(clause) };
     (*tree, *exprs) = (cx.out.tree, cx.out.exprs);
     fn residual(p: &PlanPred) -> Option<Rule> {
         match p {
             PlanPred::Residual { rule, .. } => Some(*rule),
-            PlanPred::And(v) | PlanPred::Or(v) => v.iter().find_map(residual),
+            PlanPred::And(v) | PlanPred::Or(v) | PlanPred::DisMax(v) => v.iter().find_map(residual),
             PlanPred::Not(c) => residual(c),
             _ => None,
         }
@@ -969,7 +1333,7 @@ impl PlanPred {
     pub(crate) fn has_residual(&self) -> bool {
         match self {
             PlanPred::Residual { .. } => true,
-            PlanPred::And(v) | PlanPred::Or(v) => v.iter().any(PlanPred::has_residual),
+            PlanPred::And(v) | PlanPred::Or(v) | PlanPred::DisMax(v) => v.iter().any(PlanPred::has_residual),
             PlanPred::Not(p) => p.has_residual(),
             _ => false,
         }
@@ -978,7 +1342,7 @@ impl PlanPred {
     pub(crate) fn has_json_typed_filter(&self) -> bool {
         match self {
             PlanPred::Filter { json_typed, .. } => *json_typed,
-            PlanPred::And(v) | PlanPred::Or(v) => v.iter().any(PlanPred::has_json_typed_filter),
+            PlanPred::And(v) | PlanPred::Or(v) | PlanPred::DisMax(v) => v.iter().any(PlanPred::has_json_typed_filter),
             PlanPred::Not(p) => p.has_json_typed_filter(),
             _ => false,
         }
@@ -989,6 +1353,16 @@ impl PlanPred {
     /// False, together with a NOT directly above them; AND drops True and OR drops False, nothing
     /// else simplified.
     pub(crate) fn candidate(&self, impure: &BTreeSet<u16>, unknown: &BTreeSet<u16>) -> PlanPred {
+        self.candidate_with(impure, unknown, &BTreeSet::new(), &BTreeSet::new())
+    }
+
+    /// `candidate`, with `empty`: `==> ANY` leaves whose array is empty this execution, FALSE on
+    /// every row (NULL fields too), so a NOT over one is TRUE.
+    /// `null_elem`: `==> ANY` leaves whose array holds a NULL element this execution, whose NOT is
+    /// never TRUE (the leaf is TRUE or UNKNOWN): `And(False, leaf)` (review C2).
+    pub(crate) fn candidate_with(&self, impure: &BTreeSet<u16>, unknown: &BTreeSet<u16>, empty: &BTreeSet<u16>, null_elem: &BTreeSet<u16>) -> PlanPred {
+        let is_empty = |p: &PlanPred| matches!(p, PlanPred::Leaf(i) if empty.contains(i));
+        let is_null_elem = |p: &PlanPred| matches!(p, PlanPred::Leaf(i) if null_elem.contains(i));
         let atom_true = |p: &PlanPred| match p {
             PlanPred::Residual { .. } => true,
             PlanPred::Filter { col, json_typed: true, .. } => impure.contains(col),
@@ -997,11 +1371,14 @@ impl PlanPred {
         let atom_false = |p: &PlanPred| matches!(p, PlanPred::Leaf(i) | PlanPred::Absent(i) if unknown.contains(i));
         match self {
             p if atom_true(p) => PlanPred::True,
-            p if atom_false(p) => PlanPred::False,
-            PlanPred::Not(p) if atom_true(p) => PlanPred::True,
+            p if atom_false(p) || is_empty(p) => PlanPred::False,
+            PlanPred::Not(p) if atom_true(p) || is_empty(p) => PlanPred::True,
             PlanPred::Not(p) if atom_false(p) => PlanPred::False,
+            // never TRUE, but the leaf stays in place: it still reports its value and, TRUE, its
+            // contributions (a TRUE leaf under a NOT scores, as the oracle's walk says)
+            PlanPred::Not(p) if is_null_elem(p) => PlanPred::And(vec![PlanPred::False, (**p).clone()]),
             PlanPred::And(v) => {
-                let kids: Vec<PlanPred> = v.iter().map(|c| c.candidate(impure, unknown)).filter(|c| *c != PlanPred::True).collect();
+                let kids: Vec<PlanPred> = v.iter().map(|c| c.candidate_with(impure, unknown, empty, null_elem)).filter(|c| *c != PlanPred::True).collect();
                 if kids.iter().any(|c| *c == PlanPred::False) {
                     // still keep every leaf in the engine's tree, so each reports its value
                     PlanPred::And(kids)
@@ -1011,9 +1388,13 @@ impl PlanPred {
                     PlanPred::And(kids)
                 }
             }
-            PlanPred::Or(v) => {
-                let kids: Vec<PlanPred> = v.iter().map(|c| c.candidate(impure, unknown)).filter(|c| *c != PlanPred::False).collect();
-                if kids.is_empty() { PlanPred::False } else { PlanPred::Or(kids) }
+            PlanPred::Or(v) | PlanPred::DisMax(v) => {
+                let kids: Vec<PlanPred> = v.iter().map(|c| c.candidate_with(impure, unknown, empty, null_elem)).filter(|c| *c != PlanPred::False).collect();
+                match (kids.is_empty(), self) {
+                    (true, _) => PlanPred::False,
+                    (false, PlanPred::DisMax(_)) => PlanPred::DisMax(kids),
+                    (false, _) => PlanPred::Or(kids),
+                }
             }
             other => other.clone(),
         }
@@ -1025,13 +1406,30 @@ impl PlanPred {
         match self {
             PlanPred::True | PlanPred::Residual { .. } => false,
             PlanPred::And(v) => v.iter().any(PlanPred::narrows),
-            PlanPred::Or(v) => !v.is_empty() && v.iter().all(PlanPred::narrows),
+            PlanPred::Or(v) | PlanPred::DisMax(v) => !v.is_empty() && v.iter().all(PlanPred::narrows),
             _ => true,
         }
     }
 }
 
 impl Tree {
+    /// `admits_every_row` on an index that holds every row or not (`holds`): on one that doesn't
+    /// (a text-only index skips rows whose fields are all NULL), a NOT over an `==> ANY` leaf whose
+    /// array isn't a non-empty constant may be TRUE on rows the index lacks (an empty array makes
+    /// it TRUE everywhere), so it counts as admitting every row there (spec "`==> ANY (..)`").
+    pub(crate) fn admits_every_row_given(&self, holds: bool) -> bool {
+        fn loose(p: &PlanPred, t: &Tree) -> PlanPred {
+            match p {
+                PlanPred::Not(c) if matches!(**c, PlanPred::Leaf(i) if t.leaves[i as usize].array && !t.leaves[i as usize].nonempty_const) => PlanPred::True,
+                PlanPred::And(v) => PlanPred::And(v.iter().map(|c| loose(c, t)).collect()),
+                PlanPred::Or(v) => PlanPred::Or(v.iter().map(|c| loose(c, t)).collect()),
+                PlanPred::DisMax(v) => PlanPred::DisMax(v.iter().map(|c| loose(c, t)).collect()),
+                other => other.clone(),
+            }
+        }
+        self.admits_every_row() || (!holds && !loose(&self.pred.candidate(&BTreeSet::new(), &BTreeSet::new()), self).narrows())
+    }
+
     /// Whether the index part admits every row (then only the matcher scan answers).
     pub(crate) fn admits_every_row(&self) -> bool {
         let absent: BTreeSet<u16> = BTreeSet::new();
@@ -1042,6 +1440,65 @@ impl Tree {
         !self.leaves.is_empty()
     }
 
+    /// Leaves on several indexes (Tasks 16-17): source `k`'s tree in the matcher, each of its
+    /// leaves beside `True` (every row comes back with each leaf's value and contributions; the
+    /// scan's quals decide, `multi_score` replays the score over the whole tree).
+    pub(crate) fn source_pred(&self, k: u8) -> PlanPred {
+        fn visit(p: &PlanPred, t: &Tree, k: u8, out: &mut Vec<PlanPred>) {
+            match p {
+                PlanPred::Leaf(i) | PlanPred::Absent(i) if t.leaves[*i as usize].source == k => out.push(p.clone()),
+                PlanPred::And(v) | PlanPred::Or(v) | PlanPred::DisMax(v) => v.iter().for_each(|c| visit(c, t, k, out)),
+                PlanPred::Not(c) => visit(c, t, k, out),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        visit(&self.pred, self, k, &mut out);
+        out.push(PlanPred::True);
+        PlanPred::Or(out)
+    }
+
+    /// The oracle's score walk (`bitbm25::oracle`) over this tree, for a row whose leaves the
+    /// matcher's sources answered (`truths`, `contributions` by leaf): each TRUE leaf's
+    /// contributions into one f64 in order; AND, OR and NOT recurse; a dis-max adds its best child
+    /// that holds a TRUE leaf, each scored apart.
+    pub(crate) fn multi_score(&self, truths: &[Option<bitbm25::Truth>], contributions: &[Vec<f64>]) -> f32 {
+        let true_at = |i: u16| truths.get(i as usize).copied().flatten() == Some(bitbm25::Truth::True);
+        fn holds(p: &PlanPred, true_at: &dyn Fn(u16) -> bool) -> bool {
+            match p {
+                PlanPred::Leaf(i) | PlanPred::Absent(i) => true_at(*i),
+                PlanPred::And(v) | PlanPred::Or(v) | PlanPred::DisMax(v) => v.iter().any(|c| holds(c, true_at)),
+                PlanPred::Not(c) => holds(c, true_at),
+                _ => false,
+            }
+        }
+        fn walk(p: &PlanPred, true_at: &dyn Fn(u16) -> bool, contributions: &[Vec<f64>], acc: &mut f64) {
+            match p {
+                PlanPred::Leaf(i) | PlanPred::Absent(i) if true_at(*i) => contributions.get(*i as usize).into_iter().flatten().for_each(|x| *acc += x),
+                PlanPred::And(v) | PlanPred::Or(v) => v.iter().for_each(|c| walk(c, true_at, contributions, acc)),
+                PlanPred::Not(c) => walk(c, true_at, contributions, acc),
+                PlanPred::DisMax(v) => {
+                    let best = v
+                        .iter()
+                        .filter(|c| holds(c, true_at))
+                        .map(|c| {
+                            let mut a = 0.0;
+                            walk(c, true_at, contributions, &mut a);
+                            a
+                        })
+                        .reduce(|x, y| if y > x { y } else { x });
+                    if let Some(b) = best {
+                        *acc += b;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut acc = 0.0;
+        walk(&self.pred, &true_at, contributions, &mut acc);
+        acc as f32
+    }
+
     /// Each leaf's index among the engine Pred's leaves in depth-first order (the order of
     /// `Cursor::leaves()`), for the candidate `cand`; None for leaves not in it.
     pub(crate) fn engine_leaf_indexes(&self, cand: &PlanPred) -> Vec<Option<usize>> {
@@ -1049,7 +1506,7 @@ impl Tree {
         fn visit(p: &PlanPred, order: &mut Vec<u16>) {
             match p {
                 PlanPred::Leaf(i) | PlanPred::Absent(i) => order.push(*i),
-                PlanPred::And(v) | PlanPred::Or(v) => v.iter().for_each(|c| visit(c, order)),
+                PlanPred::And(v) | PlanPred::Or(v) | PlanPred::DisMax(v) => v.iter().for_each(|c| visit(c, order)),
                 PlanPred::Not(c) => visit(c, order),
                 _ => {}
             }
@@ -1065,12 +1522,17 @@ impl Tree {
             match p {
                 PlanPred::And(v) | PlanPred::Or(v) => {
                     o.push(if matches!(p, PlanPred::And(_)) { 1 } else { 2 });
-                    o.extend_from_slice(&(v.len() as u16).to_le_bytes());
+                    o.extend_from_slice(&n16(v.len(), "plan items").to_le_bytes());
                     v.iter().for_each(|c| pred(o, c));
                 }
                 PlanPred::Not(c) => {
                     o.push(3);
                     pred(o, c)
+                }
+                PlanPred::DisMax(v) => {
+                    o.push(10);
+                    o.extend_from_slice(&n16(v.len(), "plan items").to_le_bytes());
+                    v.iter().for_each(|c| pred(o, c));
                 }
                 PlanPred::Leaf(i) | PlanPred::Absent(i) => {
                     o.push(if matches!(p, PlanPred::Leaf(_)) { 4 } else { 5 });
@@ -1104,7 +1566,7 @@ impl Tree {
         }
         let mut o = Vec::new();
         pred(&mut o, &self.pred);
-        o.extend_from_slice(&(self.leaves.len() as u16).to_le_bytes());
+        o.extend_from_slice(&n16(self.leaves.len(), "plan items").to_le_bytes());
         for l in &self.leaves {
             match &l.target {
                 LeafTarget::Field(f) => {
@@ -1114,7 +1576,7 @@ impl Tree {
                 LeafTarget::Path(c, p) => {
                     o.push(1);
                     o.extend_from_slice(&c.to_le_bytes());
-                    o.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                    o.extend_from_slice(&n16(p.len(), "plan items").to_le_bytes());
                     for k in p {
                         o.extend_from_slice(&(k.len() as u32).to_le_bytes());
                         o.extend_from_slice(k.as_bytes());
@@ -1123,14 +1585,22 @@ impl Tree {
             }
             o.extend_from_slice(&l.query.to_le_bytes());
             o.extend_from_slice(&l.key.to_le_bytes());
-            o.push(l.in_tree as u8);
+            o.push(l.in_tree as u8 | (l.array as u8) << 1 | (l.nonempty_const as u8) << 2);
+            o.push(l.source);
+            o.extend_from_slice(&l.weight.to_bits().to_le_bytes());
+            o.extend_from_slice(&l.copy_of.map_or(u16::MAX, |c| c).to_le_bytes());
+            o.push(l.tie.len() as u8);
+            for &(te, tside) in &l.tie {
+                o.extend_from_slice(&te.to_le_bytes());
+                o.push(tside as u8);
+            }
         }
-        o.extend_from_slice(&(self.residuals.len() as u16).to_le_bytes());
+        o.extend_from_slice(&n16(self.residuals.len(), "plan items").to_le_bytes());
         for r in &self.residuals {
             o.extend_from_slice(&(r.len() as u32).to_le_bytes());
             o.extend_from_slice(r.as_bytes());
         }
-        o.extend_from_slice(&(self.implied.len() as u16).to_le_bytes());
+        o.extend_from_slice(&n16(self.implied.len(), "plan items").to_le_bytes());
         for i in &self.implied {
             o.extend_from_slice(&i.to_le_bytes());
         }
@@ -1168,6 +1638,10 @@ impl Tree {
                     if t == 1 { PlanPred::And(v) } else { PlanPred::Or(v) }
                 }
                 3 => PlanPred::Not(Box::new(p(r))),
+                10 => {
+                    let n = r.u16();
+                    PlanPred::DisMax((0..n).map(|_| p(r)).collect())
+                }
                 4 => PlanPred::Leaf(r.u16()),
                 5 => PlanPred::Absent(r.u16()),
                 6 => {
@@ -1204,7 +1678,17 @@ impl Tree {
                     let n = r.u16();
                     LeafTarget::Path(c, (0..n).map(|_| r.str()).collect())
                 };
-                LeafEntry { target, query: r.u16(), key: r.u16(), in_tree: r.u8() != 0 }
+                let (query, key, flags, source) = (r.u16(), r.u16(), r.u8(), r.u8());
+                let weight = f32::from_bits(u32::from_le_bytes(r.take(4).try_into().unwrap()));
+                let copy_of = Some(r.u16()).filter(|&c| c != u16::MAX);
+                let nt = r.u8();
+                let tie = (0..nt)
+                    .map(|_| {
+                        let te = r.u16();
+                        (te, r.u8() != 0)
+                    })
+                    .collect();
+                LeafEntry { target, query, key, in_tree: flags & 1 != 0, weight, copy_of, tie, array: flags & 2 != 0, nonempty_const: flags & 4 != 0, source }
             })
             .collect();
         let residuals = (0..r.u16()).map(|_| r.str()).collect();
@@ -1218,6 +1702,7 @@ impl Tree {
             match p {
                 PlanPred::And(v) => format!("And({})", v.iter().map(|c| d(t, c)).collect::<Vec<_>>().join(", ")),
                 PlanPred::Or(v) => format!("Or({})", v.iter().map(|c| d(t, c)).collect::<Vec<_>>().join(", ")),
+                PlanPred::DisMax(v) => format!("DisMax({})", v.iter().map(|c| d(t, c)).collect::<Vec<_>>().join(", ")),
                 PlanPred::Not(c) => format!("Not({})", d(t, c)),
                 PlanPred::Leaf(i) => format!("Leaf {i}"),
                 PlanPred::Absent(i) => format!("Absent {i}"),
@@ -1248,6 +1733,7 @@ pub(crate) fn to_engine(cand: &PlanPred, tree: &Tree, inp: &Inputs) -> std::io::
     Ok(match cand {
         PlanPred::And(v) => Pred::And(v.iter().map(|c| to_engine(c, tree, inp)).collect::<Result<_, _>>()?),
         PlanPred::Or(v) => Pred::Or(v.iter().map(|c| to_engine(c, tree, inp)).collect::<Result<_, _>>()?),
+        PlanPred::DisMax(v) => Pred::DisMax(v.iter().map(|c| to_engine(c, tree, inp)).collect::<Result<_, _>>()?),
         PlanPred::Not(c) => match &**c {
             PlanPred::Filter { .. } => match filter(c, inp) {
                 Some(f) => Pred::Not(Box::new(f)),
@@ -1258,12 +1744,39 @@ pub(crate) fn to_engine(cand: &PlanPred, tree: &Tree, inp: &Inputs) -> std::io::
         PlanPred::Leaf(i) | PlanPred::Absent(i) => {
             let l = &tree.leaves[*i as usize];
             let field = (inp.field_of)(&l.target).expect("a resolved leaf");
-            let text = match inp.values[l.query as usize] {
-                // SAFETY: an evaluated text datum.
-                Some((d, _)) => unsafe { <&str as FromDatum>::from_polymorphic_datum(d, false, pg_sys::TEXTOID) }.unwrap_or(""),
-                None => "",
+            let (query, weight) = if l.array {
+                // the OR of the non-NULL elements, one leaf (its weighting BM25)
+                let elems = match inp.values[l.query as usize] {
+                    // SAFETY: an evaluated text[] datum.
+                    Some((d, _)) => unsafe { crate::row::text_array(d) },
+                    None => Vec::new(),
+                };
+                let kids = elems.iter().map(|e| crate::tinql::parse_element(&inp.fields[field as usize], e)).collect::<std::io::Result<Vec<_>>>()?;
+                (bitbm25::Query::Or(kids), bitbm25::Weighting::Bm25)
+            } else {
+                let text = match inp.values[l.query as usize] {
+                    // SAFETY: an evaluated text datum.
+                    Some((d, _)) => unsafe { <&str as FromDatum>::from_polymorphic_datum(d, false, pg_sys::TEXTOID) }.unwrap_or(""),
+                    None => "",
+                };
+                crate::tinql::parse(&inp.fields[field as usize], text)?
             };
-            Pred::Leaf { field, query: crate::tinql::parse(&inp.fields[field as usize], text)?, weight: Weighting::Bm25 }
+            // a dis-max tie-breaker's side: its factor, known at planning or evaluated now
+            let mut w = l.weight;
+            for &(e, one_minus) in &l.tie {
+                // SAFETY: an evaluated real datum.
+                let t = inp.values[e as usize].and_then(|(d, _)| unsafe { f32::from_polymorphic_datum(d, false, pg_sys::FLOAT4OID) });
+                let t = match t {
+                    Some(t) if (0.0..=1.0).contains(&t) => t,
+                    other => tie_out_of_range(other),
+                };
+                w *= if one_minus { 1.0 - t } else { t };
+            }
+            match (w, weight) {
+                (w, weight) if w == 1.0 => Pred::Leaf { field, query, weight },
+                (w, bitbm25::Weighting::Constant(c)) => Pred::Leaf { field, query, weight: bitbm25::Weighting::Constant(c * w) },
+                (w, weight) => Pred::Leaf { field, query: bitbm25::Query::Boost(Box::new(query), w), weight },
+            }
         }
         f @ PlanPred::Filter { .. } => filter(f, inp).unwrap_or(Pred::True),
         PlanPred::Residual { .. } | PlanPred::True => Pred::True,

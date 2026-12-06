@@ -13,8 +13,12 @@ setup
 	CREATE TABLE e2 (id int, n int, body text);
 	INSERT INTO e2 VALUES (1, 10, 'apple one'), (2, 0, 'apple two two'), (3, 0, 'apple three'), (4, 0, 'pear');
 	CREATE INDEX e2_idx ON e2 USING bitbm25 (body, n) WITH (tokenizer = 'whitespace');
+	CREATE TABLE e3 (id int, n int DEFAULT 0, title text, body text);
+	INSERT INTO e3 (id, title, body) VALUES (1, 'red', 'apple one'), (2, 'red', 'apple two'), (3, 'green', 'apple three'), (4, 'red', 'pear');
+	CREATE INDEX e3_t ON e3 USING bitbm25 (title) WITH (tokenizer = 'whitespace');
+	CREATE INDEX e3_b ON e3 USING bitbm25 (body) WITH (tokenizer = 'whitespace');
 }
-teardown	{ DROP TABLE e, x, e2; }
+teardown	{ DROP TABLE e, x, e2, e3; }
 
 session s1
 step s1_update	{ UPDATE e SET n = n + 1 WHERE body ==> 'apple'; }
@@ -30,6 +34,10 @@ step s1_implied	{ UPDATE e2 SET n = n + 1 WHERE body ==> 'apple' AND n >= 0; }
 step s1_show_e2	{ SELECT id, n, body FROM e2 ORDER BY id; }
 step s1_matcher_or	{ UPDATE e SET n = n + 100 WHERE body ==> 'apple' OR n > 5; }
 step s1_e_n10	{ UPDATE e SET n = 10 WHERE id = 4; }
+step s1_multi	{ UPDATE e3 SET n = n + 1 WHERE title ==> 'red' AND body ==> 'apple'; }
+step s1_multi_for_update	{ SELECT id, round(bitbm25.score(ctid)::numeric, 4) AS score FROM e3 WHERE title ==> 'red' OR body ==> 'apple' ORDER BY id FOR UPDATE; }
+step s1_show_e3	{ SELECT id, n, title, body FROM e3 ORDER BY id; }
+step s1_any_null	{ UPDATE e SET n = n + 1 WHERE (body ==> ANY (ARRAY['apple', NULL])) IS NOT FALSE; }
 step s1_matcher_generic	{ DEALLOCATE ALL; SET plan_cache_mode = force_generic_plan; PREPARE m(text) AS UPDATE e SET n = -1 WHERE NOT (body ==> $1) OR n > 5; EXECUTE m(NULL); }
 
 session s2
@@ -43,6 +51,8 @@ step s2_out_n_fails	{ UPDATE e2 SET body = 'peach', n = 0 WHERE id = 1; }
 step s2_n_zero	{ UPDATE e2 SET n = 0 WHERE id = 1; }
 step s2_e_out_n_passes	{ UPDATE e SET body = 'peach', n = 10 WHERE id = 1; }
 step s2_e_n_zero	{ UPDATE e SET n = 0 WHERE id = 4; }
+step s2_multi_still	{ UPDATE e3 SET body = 'apple crumble' WHERE id = 1; }
+step s2_multi_gone	{ UPDATE e3 SET body = 'peach' WHERE id = 1; }
 step s2_commit	{ COMMIT; }
 
 # update_still_matches
@@ -72,3 +82,11 @@ permutation s2_begin s2_out_n_passes s1_implied s2_commit s1_show_e2
 permutation s2_begin s2_e_out_n_passes s1_matcher_or s2_commit s1_show
 # matcher_null_query_generic: row 4 (n 10 before) gets n = 0 first: NULL OR FALSE, not updated
 permutation s1_e_n10 s2_begin s2_e_n_zero s1_matcher_generic s2_commit s1_show
+# several indexes (the matcher over e3_t and e3_b): the waiting statement rechecks the new
+# version's leaves under each one's analysis; a rechecked row has no score
+permutation s2_begin s2_multi_still s1_multi s2_commit s1_show_e3
+permutation s2_begin s2_multi_gone s1_multi s2_commit s1_show_e3
+permutation s2_begin s2_multi_gone s1_multi_for_update s2_commit
+# an ANY with a NULL element: the rechecked version's leaf is UNKNOWN where it doesn't match, so
+# IS NOT FALSE still holds for it (SQL's = ANY)
+permutation s2_begin s2_gone s1_any_null s2_commit s1_show

@@ -1001,7 +1001,64 @@ impl Node {
             Node::Or(kids) => kids.iter().fold(0, |m, k| m | k.eval(masks, adjacent)),
             Node::Not(_) => 0, // only valid under And, handled there (Query::check)
             Node::All => !0,
+            Node::AtLeast { min, kids } => at_least_rows(kids, *min, masks, adjacent),
         }
+    }
+
+    /// Whether a block can hold a matching row, from which plan terms occur in it: a term its
+    /// presence; a phrase all its terms; a span its presence formula's; `*`, `All` and a NOT
+    /// always may; AND all; OR any; AT LEAST `msm::block_may_match` over its kids (a kid needing
+    /// no term may match anywhere).
+    pub(crate) fn may_match(&self, present: &dyn Fn(usize) -> bool) -> bool {
+        match self {
+            Node::Term(j) => present(*j),
+            Node::Pos(PosNode::Phrase(ts)) => ts.iter().all(|&j| present(j)),
+            Node::Pos(PosNode::Span { presence, .. }) => presence.may_match(present),
+            Node::Pos(PosNode::AnyTerm) | Node::Not(_) | Node::All => true,
+            Node::And(ks) => ks.iter().all(|k| k.may_match(present)),
+            Node::Or(ks) => ks.iter().any(|k| k.may_match(present)),
+            Node::AtLeast { min, kids } => {
+                let (mut need, mut free) = (Vec::with_capacity(kids.len()), 0u32);
+                for k in kids {
+                    match k.needs_term() {
+                        true => need.push(k.may_match(present)),
+                        false => free += 1,
+                    }
+                }
+                crate::msm::block_may_match(&need, free, *min)
+            }
+        }
+    }
+
+    /// Whether an `AtLeast` sits anywhere in this node.
+    pub(crate) fn has_at_least(&self) -> bool {
+        match self {
+            Node::AtLeast { .. } => true,
+            Node::And(ks) | Node::Or(ks) => ks.iter().any(Node::has_at_least),
+            Node::Not(k) => k.has_at_least(),
+            Node::Term(_) | Node::Pos(_) | Node::All => false,
+        }
+    }
+}
+
+/// An `AtLeast`'s rows of one block (`min = 0`: the rows holding any term). Out of line: its `Vec`
+/// in `Node::eval`, which recurses once per node per block, cost span queries 2-4% (Task 22's gate).
+#[inline(never)]
+fn at_least_rows(kids: &[Node], min: u32, masks: &[u64], positional: &dyn Fn(&PosNode, u64) -> u64) -> u64 {
+    if min == 0 {
+        return positional(&PosNode::AnyTerm, !0);
+    }
+    crate::msm::rows(&kids.iter().map(|k| k.eval(masks, positional)).collect::<Vec<u64>>(), min)
+}
+
+/// The whole plan's may-match test for a block (query-shape spec, "`msm` inside the plan"): a
+/// leaf's node's; AND all; OR and dis-max any; NOT, filters and `True` always may.
+fn plan_may_match(n: &PNode, plan: &PredPlan, present: &dyn Fn(usize) -> bool) -> bool {
+    match n {
+        PNode::Leaf(i) => plan.leaves[*i].node.may_match(present),
+        PNode::And(ks) => ks.iter().all(|k| plan_may_match(k, plan, present)),
+        PNode::Or(ks) | PNode::DisMax(ks) => ks.iter().any(|k| plan_may_match(k, plan, present)),
+        PNode::Not(_) | PNode::Filter(_) | PNode::True => true,
     }
 }
 
@@ -1517,7 +1574,10 @@ pub(crate) enum Ranker<'r> {
     Tuples { top: &'r mut crate::TupleTop, after: Option<&'r crate::SortTuple>, floor: Option<&'r crate::SortTuple> },
 }
 
-pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], mut ranker: Ranker, prune: bool, mut truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>) {
+/// `contribs`: each kept row's per-leaf contributions (`Scan::contributions_of`), for a search
+/// with `with_contributions`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], mut ranker: Ranker, prune: bool, mut truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>, mut contribs: Option<&mut std::collections::HashMap<u64, Vec<Vec<f64>>>>) {
     // An OR of BM25 leaves that each match where they hold a term: a row's score is the sum over
     // the terms it holds (each weighted by its leaves), whatever their fields, so it ranks as one
     // OR, each term with its own field's constants.
@@ -1559,6 +1619,9 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
     // each term's rows in the window's blocks: read once, so a block's terms aren't looked up
     let mut rows_of: Vec<Vec<u64>> = seg.terms.iter().map(|t| if t.is_some() { vec![0u64; window.min(blocks) as usize] } else { Vec::new() }).collect();
     let mut by_most: Vec<usize> = (0..seg.terms.len()).filter(|&j| seg.terms[j].is_some()).collect();
+    // an AT LEAST skips blocks where too few of its kids can match (exact); plans without one
+    // keep the block selection as it was
+    let msm = plan.leaves.iter().any(|l| l.node.has_at_least());
     by_most.sort_by(|&a, &b| most[a].total_cmp(&most[b]));
     for b0 in (0..blocks).step_by(window as usize) {
         if (seg.stop)() {
@@ -1645,6 +1708,10 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
         }
         for b in b0..b1 {
             if lazy && any[(b - b0) as usize] == 0 {
+                continue;
+            }
+            let i = (b - b0) as usize;
+            if msm && !plan_may_match(&plan.root, plan, &|j| rows_of[j].get(i).is_some_and(|&m| m != 0)) {
                 continue;
             }
             if let (true, Ranker::Score(top)) = (windowed, &ranker) {
@@ -1741,6 +1808,9 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
                     if let Some(t) = truths.as_deref_mut() {
                         let lt = s.leaf_tri.borrow();
                         t.insert(id, lt.iter().map(|x| if x.t >> r & 1 == 1 { crate::Truth::True } else if x.u >> r & 1 == 1 { crate::Truth::Unknown } else { crate::Truth::False }).collect());
+                    }
+                    if let Some(c) = contribs.as_deref_mut() {
+                        s.record_contributions(c, id, b, r, plan, fields);
                     }
                 }
             }
@@ -1893,6 +1963,38 @@ impl Scan<'_, '_> {
             PNode::And(ks) | PNode::Or(ks) | PNode::DisMax(ks) => ks.iter().any(|k| self.holds_leaf(r, k)),
             PNode::Not(k) => self.holds_leaf(r, k),
             PNode::Filter(_) | PNode::True => false,
+        }
+    }
+
+    /// Keeps row `r`'s contributions (`contributions_of`) under `id`. Cold and out of line, so the
+    /// searches that don't ask (all but several-index plans) keep `rank_tree`'s row loop small.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::type_complexity)]
+    fn record_contributions(&self, c: &mut std::collections::HashMap<u64, Vec<Vec<f64>>>, id: u64, b: u32, r: u32, plan: &PredPlan, fields: &[Option<FieldScan>]) {
+        let mut out = Vec::with_capacity(plan.leaves.len());
+        self.contributions_of(b, r, plan, fields, &mut out);
+        c.insert(id, out);
+    }
+
+    /// Row `r`'s contributions, leaf by leaf (`plan.leaves`' order, depth-first): exactly what
+    /// `score_node` adds for each TRUE leaf (each term's `w · s`, or the constant), in its order;
+    /// empty for a leaf not TRUE.
+    fn contributions_of(&self, b: u32, r: u32, plan: &PredPlan, fields: &[Option<FieldScan>], out: &mut Vec<Vec<f64>>) {
+        let lt = self.leaf_tri.borrow();
+        for (i, leaf) in plan.leaves.iter().enumerate() {
+            let mut c = Vec::new();
+            if lt[i].t >> r & 1 == 1 {
+                match leaf.weight {
+                    crate::Weighting::Constant(k) => c.push(k as f64),
+                    _ => {
+                        if let Some(fs) = fields.get(leaf.field as usize).and_then(Option::as_ref) {
+                            c.extend(leaf.positive.iter().filter_map(|&(j, w)| self.term_score(j, b, r, fs, w)));
+                        }
+                    }
+                }
+            }
+            out.push(c);
         }
     }
 

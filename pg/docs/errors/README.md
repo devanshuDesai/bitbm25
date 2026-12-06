@@ -14,6 +14,7 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [metapage-full](metapage-full.md) | 54000 | Too many page claims of writers that died are still recorded on the metapage |
 | [not-a-bitbm25-index](not-a-bitbm25-index.md) | 42809 | A bitbm25 function was given a relation that is not a bitbm25 index |
 | [operator-without-index](operator-without-index.md) | 42704 / 0A000 | `==>` is only answered by a bitbm25 index scan: the column has no bitbm25 index, a partial index doesn't cover the query, or `==>` was used outside a WHERE clause |
+| [index-not-found](index-not-found.md) | 42704 | `bitbm25.match_bound` called with an oid that names nothing |
 | [option-invalid](option-invalid.md) | 22023 | An index option was given a value outside its set, or options that don't combine (a stemmer with case_folding = 'preserve') |
 | [option-unsupported](option-unsupported.md) | 0A000 | A TIN index option or value that pg_bitbm25 doesn't support yet |
 | [phrase-needs-positions](phrase-needs-positions.md) | 55000 | A phrase or proximity query on an index built without positions |
@@ -22,12 +23,18 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [query-too-deep](query-too-deep.md) | 54000 | The query nests parentheses deeper than the engine allows |
 | [query-too-many-patterns](query-too-many-patterns.md) | 54000 | Too many wildcard or fuzzy patterns in one query |
 | [query-too-many-terms](query-too-many-terms.md) | 54000 | The query expands to more terms than the engine allows |
-| [query-unsupported](query-unsupported.md) | 0A000 | A query shape pg_bitbm25 doesn't plan yet (for example query text from another table) |
+| [query-unsupported](query-unsupported.md) | 0A000 | A query shape pg_bitbm25 doesn't plan yet (a partitioned table, TABLESAMPLE, ON CONFLICT) |
+| [query-array-form-unsupported](query-array-form-unsupported.md) | 0A000 | `==> ALL`, or `==> ANY` over a column's array or in a join's `ON` |
+| [dismax-tie-breaker-out-of-range](dismax-tie-breaker-out-of-range.md) | 22023 | `bitbm25.disjunction_max`'s tie-breaker outside [0, 1], NULL, or varying by row |
+| [query-too-many-leaves](query-too-many-leaves.md) | 54000 | More than 4,096 `==>` leaves on one table, or a tie-breaking dis-max nested three deep |
 | [reindex-required](reindex-required.md) | 55000 | The index's stored format or options differ from what this version or its current options need |
 | [replica-page-reused](replica-page-reused.md) | 40001 | On a standby, replay recycled index pages a running query was reading |
 | [score-without-search](score-without-search.md) | 0A000 | bitbm25 |
 | [table-access-method](table-access-method.md) | 0A000 | The table uses another table access method |
-| [tinql-unsupported-construct](tinql-unsupported-construct.md) | 0A000 | A boost (`^N`) or `AT LEAST n OF`, which the scoring-controls piece adds |
+| [tinql-unsupported-construct](tinql-unsupported-construct.md) | 0A000 | A TINQL construct this version doesn't support (none since query shape) |
+| [tinql-boost-out-of-range](tinql-boost-out-of-range.md) | 42601 | A boost `^N` above 10000 either way, or not finite |
+| [tinql-constant-not-whole-query](tinql-constant-not-whole-query.md) | 42601 | A constant score `^=c` not around the whole query |
+| [tinql-at-least-too-wide](tinql-at-least-too-wide.md) | 42601 | An `AT LEAST` inside a span past 64 combinations |
 | [tinql-empty](tinql-empty.md) | 42601 | An empty phrase `""` or list `[]` in the query |
 | [tinql-number-out-of-range](tinql-number-out-of-range.md) | 22003 | A number in the query (a distance, slop, window or fuzzy prefix) past 4294967295 |
 | [tinql-wildcard-in-range](tinql-wildcard-in-range.md) | 42601 | A wildcard in a bound of `A TO B` |
@@ -39,7 +46,7 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [weight-out-of-range](weight-out-of-range.md) | 22003 | A query weight is not finite or out of range |
 | [score-unbound](score-unbound.md) | 0A000 | A bitbm25 |
 | [matcher-scan-disabled](matcher-scan-disabled.md) | 0A000 | A ==> sits under OR beside a restriction the index doesn't evaluate (or only inside such a restriction), so every row may match, and bitbm25 |
-| [leaves-on-several-indexes](leaves-on-several-indexes.md) | 0A000 | The query searches columns that no single bitbm25 index covers together |
+| [leaves-on-several-indexes](leaves-on-several-indexes.md) | 0A000 | Retired: a query over several indexes now plans a matcher scan |
 | [not-supported-yet](not-supported-yet.md) | 0A000 | A construct a later version of pg_bitbm25 adds |
 | [merge-memory-budget](merge-memory-budget.md) | 53200 | A segment merge needs more memory than maintenance_work_mem |
 | [numeric-needs-typmod](numeric-needs-typmod.md) | 22023 | A numeric column without numeric(p,s) |

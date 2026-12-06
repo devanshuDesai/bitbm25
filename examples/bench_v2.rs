@@ -10,7 +10,7 @@
 //!
 //! Then the query language's workloads (piece 1+2), on a one-field index with positions over the
 //! same rows: TINQL built from each query's words (w0, w1, ...), a query skipped where it has too
-//! few words.
+//! few words; then query shape's (piece 3, `qs-*`): boosts, a constant score, AT LEAST.
 //!
 //! Covering (piece 7): a second index with eight covered columns (int, bigint, timestamptz,
 //! float8, numeric(12,2), keyword, keyword[], tstzrange) runs filtered and column-ordered top-k,
@@ -275,6 +275,25 @@ fn main() -> std::io::Result<()> {
     tinql("tin/allof5-near10", &|q| w(q, 4).map(|w| format!("ALL OF [{} {} {} {} {}] NEAR/10 {}", w[0], w[1], w[2], w[3], q[q.len() - 1], w[0])))?;
     tinql("tin/allof4-within20", &|q| w(q, 4).map(|w| format!("(ALL OF [{} {} {} {}]) WITHIN 20", w[0], w[1], w[2], w[3])))?;
     tinql("tin/list5-near10-list3", &|q| w(q, 4).map(|w| format!("[{} {} {}] NEAR/10 [{} {}]", w[0], w[1], w[2], w[3], q[q.len() - 1])))?;
+
+    // query shape's workloads (piece 3): each text read as one leaf, with its weighting
+    let qs = |name: &str, make: &dyn Fn(&[String]) -> Option<String>| -> std::io::Result<()> {
+        let parse = |text: String| Query::parse_tin_leaf(&Analyzer::whitespace(), PositionGaps::Collapse, &text, &TinqlOptions::default());
+        time(name, &one, &|q| match make(q).and_then(|t| parse(t).ok()) {
+            Some((query, weight)) => Pred::Leaf { field: 0, query, weight },
+            None => Pred::Leaf { field: 999, query: Query::Or(vec![]), weight: Weighting::Bm25 },
+        })
+    };
+    let list = |w: &[String]| w.join(" ");
+    qs("qs-boost/w0^2-w1", &|q| w(q, 2).map(|w| format!("{}^2 {}", w[0], w[1])))?;
+    qs("qs-boost/(w0-w1)^-0.5", &|q| w(q, 2).map(|w| format!("({} {})^-0.5", w[0], w[1])))?;
+    qs("qs-const/w0^=1", &|q| w(q, 1).map(|w| format!("{}^=1", w[0])))?;
+    qs("qs-atleast/2-of-4", &|q| w(q, 4).map(|w| format!("AT LEAST 2 OF [{}]", list(&w))))?;
+    qs("qs-atleast/3-of-8", &|q| w(q, 8).map(|w| format!("AT LEAST 3 OF [{}]", list(&w))))?;
+    qs("qs-atleast/2-of-3-near10", &|q| w(q, 4).map(|w| format!("(AT LEAST 2 OF [{} {} {}]) NEAR/10 {}", w[0], w[1], w[2], w[3])))?;
+    // the comparison shapes, within head (the branch point lacks this piece's workloads)
+    qs("qs-cmp/w0-w1", &|q| w(q, 2).map(|w| format!("{} {}", w[0], w[1])))?;
+    qs("qs-cmp/or4", &|q| w(q, 4).map(|w| w.join(" OR ")))?;
     covering(&lines, &queries)
 }
 

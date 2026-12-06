@@ -14,6 +14,7 @@ pub(crate) const ERROR_PAGES: &[(&str, &str)] = &[
     ("builder-limit", include_str!("../docs/errors/builder-limit.md")),
     ("column-type-not-yet-supported", include_str!("../docs/errors/column-type-not-yet-supported.md")),
     ("column-type-unsupported", include_str!("../docs/errors/column-type-unsupported.md")),
+    ("dismax-tie-breaker-out-of-range", include_str!("../docs/errors/dismax-tie-breaker-out-of-range.md")),
     ("facet-top-invalid", include_str!("../docs/errors/facet-top-invalid.md")),
     ("facet-type-unsupported", include_str!("../docs/errors/facet-type-unsupported.md")),
     ("field-ambiguous", include_str!("../docs/errors/field-ambiguous.md")),
@@ -22,6 +23,7 @@ pub(crate) const ERROR_PAGES: &[(&str, &str)] = &[
     ("highlight-options-conflict", include_str!("../docs/errors/highlight-options-conflict.md")),
     ("highlight-truncated", include_str!("../docs/errors/highlight-truncated.md")),
     ("index-corrupted", include_str!("../docs/errors/index-corrupted.md")),
+    ("index-not-found", include_str!("../docs/errors/index-not-found.md")),
     ("index-settings-conflict", include_str!("../docs/errors/index-settings-conflict.md")),
     ("internal", include_str!("../docs/errors/internal.md")),
     ("invalid-input", include_str!("../docs/errors/invalid-input.md")),
@@ -45,9 +47,11 @@ pub(crate) const ERROR_PAGES: &[(&str, &str)] = &[
     ("permission-denied", include_str!("../docs/errors/permission-denied.md")),
     ("phrase-needs-positions", include_str!("../docs/errors/phrase-needs-positions.md")),
     ("pushed-expression-error", include_str!("../docs/errors/pushed-expression-error.md")),
+    ("query-array-form-unsupported", include_str!("../docs/errors/query-array-form-unsupported.md")),
     ("query-canceled", include_str!("../docs/errors/query-canceled.md")),
     ("query-syntax", include_str!("../docs/errors/query-syntax.md")),
     ("query-too-deep", include_str!("../docs/errors/query-too-deep.md")),
+    ("query-too-many-leaves", include_str!("../docs/errors/query-too-many-leaves.md")),
     ("query-too-many-patterns", include_str!("../docs/errors/query-too-many-patterns.md")),
     ("query-too-many-terms", include_str!("../docs/errors/query-too-many-terms.md")),
     ("query-unsupported", include_str!("../docs/errors/query-unsupported.md")),
@@ -60,8 +64,11 @@ pub(crate) const ERROR_PAGES: &[(&str, &str)] = &[
     ("synonym-rule-invalid", include_str!("../docs/errors/synonym-rule-invalid.md")),
     ("synonym-too-many-alternatives", include_str!("../docs/errors/synonym-too-many-alternatives.md")),
     ("table-access-method", include_str!("../docs/errors/table-access-method.md")),
+    ("tinql-at-least-too-wide", include_str!("../docs/errors/tinql-at-least-too-wide.md")),
     ("tinql-bad-range-bound", include_str!("../docs/errors/tinql-bad-range-bound.md")),
     ("tinql-bad-regex", include_str!("../docs/errors/tinql-bad-regex.md")),
+    ("tinql-boost-out-of-range", include_str!("../docs/errors/tinql-boost-out-of-range.md")),
+    ("tinql-constant-not-whole-query", include_str!("../docs/errors/tinql-constant-not-whole-query.md")),
     ("tinql-empty", include_str!("../docs/errors/tinql-empty.md")),
     ("tinql-literal-split", include_str!("../docs/errors/tinql-literal-split.md")),
     ("tinql-match-all-in-span", include_str!("../docs/errors/tinql-match-all-in-span.md")),
@@ -108,13 +115,17 @@ pub(crate) fn explain_query(index: PgRelation, query: &str, field: Option<&str>,
         "b": s.params.b,
     });
     let mut out = json!({"index": rel.name(), "field": field_name, "analysis": analysis, "query": query});
-    let q = match crate::tinql::parse(s, query) {
-        Ok(q) => q,
+    let (q, weight) = match crate::tinql::parse(s, query) {
+        Ok(parsed) => parsed,
         Err(e) => {
             out["error"] = parse_error(&e);
             return pgrx::JsonB(out);
         }
     };
+    // `(q)^=c`: every matching row scores c, whatever its terms (query-shape ruling 25)
+    if let bitbm25::Weighting::Constant(c) = weight {
+        out["constant"] = json!(c);
+    }
     let view = crate::view::open_view(&rel);
     let schema = crate::descriptor::engine_schema_of(&view.desc);
     let ex = bitbm25::explain(schema, view.all_parts(), b.field, &q)

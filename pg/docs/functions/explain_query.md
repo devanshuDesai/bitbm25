@@ -15,7 +15,7 @@ STABLE, PARALLEL SAFE.
 
 ## Returns
 
-What the scan does with the query on that field: `analysis` (index and search analyzers, positions, gaps, k1, b), the lowered `tree` (each node's `kind`, its TINQL, its byte `span` in the query where the parser keeps one, its `kids`), each pattern, fuzzy term or range's `expansions` (the first 100 terms and the count), each scored term's `df` and `weight`, and `stats` (`rows`, `avglen`). A query that fails to parse returns `{"error": {"id", "span", "message", "hint"}}` instead of raising. Under row-level security the expansions' terms, `df` and `stats` are null, with `"hidden": "row-level security"` (`pg_stats`' rule).
+What the scan does with the query on that field: `analysis` (index and search analyzers, positions, gaps, k1, b), the lowered `tree` (each node's `kind`, its TINQL, its byte `span` in the query where the parser keeps one, its `kids`), each pattern, fuzzy term or range's `expansions` (the first 100 terms and the count), each scored term's `df` and `weight`, and `stats` (`rows`, `avglen`). For a constant score `(q)^=c`, `constant` is `c`: every matching row scores it, whatever its terms. A query that fails to parse returns `{"error": {"id", "span", "message", "hint"}}` instead of raising. Under row-level security the expansions' terms, `df` and `stats` are null, with `"hidden": "row-level security"` (`pg_stats`' rule).
 
 ## Example
 

@@ -121,7 +121,7 @@ fn prec(q: &Query) -> u8 {
         Query::Boost(..) => POSTFIX,
         Query::Unscored { inner, .. } => prec(inner),
         Query::Span(s) => span_prec(s),
-        Query::Term(_) | Query::Phrase(_) | Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::All | Query::AnyTerm => PRIMARY,
+        Query::Term(_) | Query::Phrase(_) | Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::All | Query::AnyTerm | Query::AtLeast { .. } => PRIMARY,
     }
 }
 
@@ -189,6 +189,13 @@ fn query(out: &mut String, q: &Query, min: u8) {
             }
         }
         Query::All | Query::AnyTerm => out.push('*'),
+        // `min` as lowered (a percentage resolved, tokenless items dropped), so it reads back
+        // to the same node
+        Query::AtLeast { min, kids } => {
+            out.push_str(&format!("AT LEAST {min} OF ["));
+            join(out, kids, " ", 0, 0);
+            out.push(']');
+        }
         Query::Unscored { inner, .. } => query(out, inner, 0),
         Query::Span(s) => span(out, s, 0),
     }
@@ -336,7 +343,7 @@ pub struct Explained {
 
 /// One node of a lowered query. `kind` is its variant in snake_case (`term`, `phrase`, `and`,
 /// `or`, `not`, `prefix`, `wildcard`, `fuzzy`, `regex`, `boost`, `all`, `unscored`, `range`,
-/// `any_term`, `span`, and the span nodes `slot`, `all_at`, `whole`, `empty`, `ordered`,
+/// `any_term`, `at_least`, `span`, and the span nodes `slot`, `all_at`, `whole`, `empty`, `ordered`,
 /// `unordered`, `gaps`, `max_width`, `window`, `containing`, `contained_by`, `not_containing`,
 /// `not_contained_by`, `overlapping`, `non_overlapping`, `before`, `after`), a fuzzy literal's
 /// `Or[Term, Unscored(Fuzzy)]` one `fuzzy` node (R32); `tinql` is `render` of it; `span` an
@@ -393,7 +400,7 @@ pub fn explain(schema: std::sync::Arc<crate::Schema>, parts: Vec<crate::Part>, f
 fn patterns(q: &Query, f: &mut dyn FnMut(&Query) -> std::io::Result<()>) -> std::io::Result<()> {
     match q {
         Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } => f(q),
-        Query::And(qs) | Query::Or(qs) => qs.iter().try_for_each(|q| patterns(q, f)),
+        Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().try_for_each(|q| patterns(q, f)),
         Query::Not(q) | Query::Boost(q, _) | Query::Unscored { inner: q, .. } => patterns(q, f),
         Query::Span(s) => s.each_query(&mut |q| patterns(q, f)),
         Query::Term(_) | Query::Phrase(_) | Query::All | Query::AnyTerm => Ok(()),
@@ -407,7 +414,7 @@ fn expansion_terms(q: &Query, out: &mut std::collections::BTreeSet<String>) {
             out.insert(t.clone());
         }
         Query::Phrase(ts) => out.extend(ts.iter().cloned()),
-        Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| expansion_terms(q, out)),
+        Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().for_each(|q| expansion_terms(q, out)),
         Query::Not(q) | Query::Boost(q, _) | Query::Unscored { inner: q, .. } => expansion_terms(q, out),
         Query::Span(s) => s.slot_queries().into_iter().for_each(|q| expansion_terms(q, out)),
         Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } | Query::All | Query::AnyTerm => {}
@@ -433,6 +440,7 @@ fn node(q: &Query) -> ExplainNode {
         Query::Unscored { inner, src } => ExplainNode { span: src.clone(), ..n("unscored", vec![node(inner)]) },
         Query::Range { .. } => n("range", vec![]),
         Query::AnyTerm => n("any_term", vec![]),
+        Query::AtLeast { kids, .. } => n("at_least", all(kids)),
         Query::Span(s) => n("span", vec![span_node(s)]),
     }
 }

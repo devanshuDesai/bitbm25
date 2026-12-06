@@ -35,14 +35,15 @@ mod tests {
         assert!(p.contains("Predicate: title ==> $0 AND body ==> $1") || p.contains("Leaf 0") && p.contains("Leaf 1"), "{p}");
     }
 
-    #[pg_test(error = "the ==> predicates on table d need different bitbm25 indexes, which is not supported yet")]
-    fn leaves_on_two_indexes_refused() {
+    #[pg_test]
+    fn leaves_on_two_indexes_planned() {
         Spi::run(
             "SELECT bitbm25.test_allow_any_shape(true);
              CREATE TABLE d (title text, body text); CREATE INDEX d_t ON d USING bitbm25 (title); CREATE INDEX d_b ON d USING bitbm25 (body)",
         )
         .unwrap();
-        explain("SELECT * FROM d WHERE title ==> 'a' AND body ==> 'b'");
+        let e = explain("SELECT * FROM d WHERE title ==> 'a' AND body ==> 'b'");
+        assert!(e.contains("Sources: d_t (leaves 0), d_b (leaves 1)"), "{e}");
     }
 
     #[pg_test]

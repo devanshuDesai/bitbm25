@@ -1,7 +1,9 @@
 # TIN queries run against Lead and against pg_bitbm25 (t/030_lead_compat.pl), one a line:
 #   same<TAB>query      both return the same rows, on every table pair
-#   refused<TAB>query   valid TIN that pg_bitbm25 doesn't support yet (boosts, AT LEAST: piece 3):
-#                       its error is tinql-unsupported-construct
+#   refused<TAB>query   valid TIN that pg_bitbm25 doesn't support yet: its error is
+#                       tinql-unsupported-construct (none since query shape, piece 3)
+#   differs<TAB>query<TAB>reason   a known, documented difference from Lead: pg_bitbm25 answers,
+#                       Lead's rows are only noted
 #   error<TAB>query     text both reject (only that both reject is asserted)
 #   superset<TAB>query<TAB>equivalent   Lead rejects the query, pg_bitbm25 accepts it (the
 #                       query-language spec's calls) with the rows Lead gives the equivalent
@@ -126,9 +128,39 @@ same	"[t1,t2] t3"
 same	t1 TO t2
 # a phrase across the corpus's fold-to-nothing token (preserve and collapse differ inside it)
 # waits for piece 6's increment rule; until then it is not listed
-refused	t1^2
-refused	"t1 t2"~2^1.5
-refused	AT LEAST 2 OF [t1 t2 t3]
+# query shape (piece 3): boosts and AT LEAST; t/030 adds one empty-text row (for AT LEAST 0)
+same	t1^2
+same	"t1 t2"~2^1.5
+same	t1~2^3
+same	[t1 t2]^2
+same	(t1 NEAR/0 t2)^3
+same	t1^3 NEAR/5 t2
+same	"t1 [t2^2 t3]"
+same	wi-fi^2
+same	t1^0
+same	t1^10000
+same	t1^1e3
+same	AT LEAST 2 OF [t1 t2 t3]
+same	AT LEAST 50% OF [t1 t2 t3 t4]
+same	AT LEAST 50% OF [t1 t2 t3 t4 t5]
+same	AT LEAST 2 OF [t1 t1 t2]
+same	AT LEAST 0 OF [t1 t2]
+same	AT LEAST 4 OF [t1 t2 t3]
+same	AT LEAST 1 OF ["t1 t2" t3 THEN/0 t4 t5~2]
+same	(AT LEAST 2 OF [t1 t2 t3]) NEAR/5 t4
+same	t1 AND NOT AT LEAST 2 OF [t2 t3 t4]
+same	AT LEAST 100% OF [... t1]	only=docs_ws
+error	t1^10001
+error	t1^1e5
+error	t1 ^2
+superset	t1^-1	t1
+superset	t1^=2	t1
+# a list item with no token (a run of commas, punctuation) drops out before counting here, as in
+# every TINQL list; Lead counts it as an item matching nothing (lead decision 2)
+differs	AT LEAST 100% OF [, t1]	a comma item drops out here; Lead counts it, so needs 2 of 2
+differs	AT LEAST 67% OF [, t1 t2]	a comma item drops out here (2 of 2); Lead counts it (2 of 3)
+differs	AT LEAST 100% OF [... t1]	punctuation drops out here; Lead counts it	only=docs,docs_pre,docs_col
+differs	ALL OF [t1 , t2]	a spaced comma separates here (t1 AND t2); Lead reads an item matching nothing
 error	t1~
 error	t1 NEAR t2
 error	t1 THEN t2

@@ -243,7 +243,11 @@ pub(crate) enum LeafColumn {
 pub(crate) const ENGINE_IDS: &[(&str, &str, PgSqlErrorCode, &str)] = {
     use PgSqlErrorCode::*;
     &[
-        ("tinql-unsupported-construct", "tinql-unsupported-construct", ERRCODE_FEATURE_NOT_SUPPORTED, "Not available in this version: remove ^N; write AT LEAST n OF [...] as an OR of the ALL OF combinations, or drop it."),
+        ("tinql-unsupported-construct", "tinql-unsupported-construct", ERRCODE_FEATURE_NOT_SUPPORTED, "Rewrite the query without this construct; the error's detail names it and the docs page lists TINQL alternatives."),
+        // query shape (piece 3)
+        ("tinql-boost-out-of-range", "tinql-boost-out-of-range", ERRCODE_SYNTAX_ERROR, "TIN's range is 0 to 10000 (negative down to -10000 here); write a smaller factor."),
+        ("tinql-constant-not-whole-query", "tinql-constant-not-whole-query", ERRCODE_SYNTAX_ERROR, "Wrap the whole query: '(..)^=c'; for a constant part, split it into its own ==>."),
+        ("tinql-at-least-too-wide", "tinql-at-least-too-wide", ERRCODE_SYNTAX_ERROR, "Move the AT LEAST outside the span, or shorten the list."),
         ("tinql-empty", "tinql-empty", ERRCODE_SYNTAX_ERROR, "Remove the empty phrase or list, or put a word inside it."),
         ("tinql-number-out-of-range", "tinql-number-out-of-range", ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "Use a number at most 4294967295."),
         ("tinql-wildcard-in-range", "tinql-wildcard-in-range", ERRCODE_SYNTAX_ERROR, "Range bounds are plain terms: remove the wildcard, or use MATCHES with a regex over whole terms."),

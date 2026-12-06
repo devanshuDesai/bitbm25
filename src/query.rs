@@ -82,6 +82,10 @@ pub enum Query {
     /// Rows whose field holds at least one term (TINQL's `*`): unlike `All`, not empty text. Scores
     /// nothing; needs no positions; may stand anywhere.
     AnyTerm,
+    /// TRUE where at least `min` kids match; `min = 0`: where the field holds at least one term
+    /// (empty text never matches, as `AnyTerm`). Every positive term of every kid scores where
+    /// present (TINQL's `AT LEAST n OF [..]`).
+    AtLeast { min: u32, kids: Vec<Query> },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -105,7 +109,7 @@ impl Query {
             Query::And(qs) | Query::Or(qs) => qs.iter().all(Query::leaf_path),
             Query::Not(q) | Query::Boost(q, _) => q.leaf_path(),
             // the general path: its plan drives every term, scored or not, and positions
-            Query::Span(_) | Query::Unscored { .. } | Query::Range { .. } | Query::AnyTerm => false,
+            Query::Span(_) | Query::Unscored { .. } | Query::Range { .. } | Query::AnyTerm | Query::AtLeast { .. } => false,
         }
     }
 
@@ -180,19 +184,26 @@ impl Query {
 
     /// Reads TINQL (see `tin.rs` and `parse_tin_field`) for a field with `Collapse` gaps and the
     /// default options. A word that yields several terms is a phrase; one removed by stopwords
-    /// alone drops out; one that yields no term otherwise matches nothing. Boosts and `AT LEAST`
-    /// are refused (`tinql-unsupported-construct`). Errors are `InvalidInput`.
+    /// alone drops out; one that yields no term otherwise matches nothing. A constant score
+    /// (`^=c`) is refused (`tinql-constant-not-whole-query`). Errors are `InvalidInput`.
     pub fn parse_tin(analyzer: &Analyzer, text: &str) -> io::Result<Query> {
         Query::parse_tin_field(analyzer, PositionGaps::Collapse, text, &crate::TinqlOptions::default())
     }
 
     /// Reads TINQL for one field: `analyzer` is the field's search analyzer (its
     /// `search_analyzer`, else its `analyzer`), `gaps` its position gaps (phrase positions are
-    /// placed as the index places them). Every TINQL construct but boosts (`^N`) and `AT LEAST`
-    /// means here what it means in TIN; those two are refused (`tinql-unsupported-construct`).
-    /// Errors are `InvalidInput` with a stable id and the span of `text` they are about.
+    /// placed as the index places them). Every TINQL construct means here what it means in TIN,
+    /// plus negative boosts (`^-N`); a constant score (`^=c`) has no place in a bare query and is
+    /// refused (`tinql-constant-not-whole-query`): see `parse_tin_leaf`. Errors are `InvalidInput`
+    /// with a stable id and the span of `text` they are about.
     pub fn parse_tin_field(analyzer: &Analyzer, gaps: PositionGaps, text: &str, opts: &crate::TinqlOptions) -> io::Result<Query> {
         crate::tin::parse(analyzer, gaps, text, opts)
+    }
+
+    /// TINQL for one leaf: the query and how it scores. `(q)^=c` around the whole text scores
+    /// the leaf `c` wherever `q` matches (`Weighting::Constant(c)`); anything else is `Bm25`.
+    pub fn parse_tin_leaf(analyzer: &Analyzer, gaps: PositionGaps, text: &str, opts: &crate::TinqlOptions) -> io::Result<(Query, crate::Weighting)> {
+        crate::tin::parse_leaf(analyzer, gaps, text, opts)
     }
 
     /// What tests one row, from its text alone, against this query: the recheck a host runs when
@@ -218,7 +229,7 @@ impl Query {
     fn each_pattern(&self, f: &mut dyn FnMut(&Query) -> io::Result<()>) -> io::Result<()> {
         match self {
             Query::Term(_) | Query::Phrase(_) | Query::All | Query::AnyTerm => Ok(()),
-            Query::And(qs) | Query::Or(qs) => qs.iter().try_for_each(|q| q.each_pattern(f)),
+            Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().try_for_each(|q| q.each_pattern(f)),
             Query::Not(q) | Query::Boost(q, _) | Query::Unscored { inner: q, .. } => q.each_pattern(f),
             Query::Span(s) => s.each_query(&mut |q| q.each_pattern(f)),
             pattern => f(pattern),
@@ -228,7 +239,7 @@ impl Query {
     /// Calls `f` with each span node, in the order `eval` reaches them.
     fn each_span(&self, f: &mut dyn FnMut(&Span) -> io::Result<()>) -> io::Result<()> {
         match self {
-            Query::And(qs) | Query::Or(qs) => qs.iter().try_for_each(|q| q.each_span(f)),
+            Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().try_for_each(|q| q.each_span(f)),
             Query::Not(q) | Query::Boost(q, _) | Query::Unscored { inner: q, .. } => q.each_span(f),
             Query::Span(s) => f(s),
             _ => Ok(()),
@@ -265,6 +276,14 @@ impl Query {
             Query::Boost(q, _) | Query::Unscored { inner: q, .. } => q.eval(row, pattern, span)?,
             Query::All => true,
             Query::AnyTerm => row.len > 0,
+            // every kid in order, none skipped: patterns and spans are handed out in walk order
+            Query::AtLeast { min, kids } => {
+                let mut n = 0u64;
+                for q in kids {
+                    n += q.eval(row, pattern, span)? as u64;
+                }
+                if *min == 0 { row.len > 0 } else { n >= *min as u64 }
+            }
             Query::Span(s) => {
                 // each slot's positions in the row, then the span over them
                 let prog = span(s)?;
@@ -349,7 +368,7 @@ impl Query {
     pub(crate) fn deeper_than(&self, limit: usize) -> bool {
         match self {
             _ if limit == 0 => true,
-            Query::And(qs) | Query::Or(qs) => qs.iter().any(|q| q.deeper_than(limit - 1)),
+            Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().any(|q| q.deeper_than(limit - 1)),
             Query::Not(q) | Query::Boost(q, _) | Query::Unscored { inner: q, .. } => q.deeper_than(limit - 1),
             Query::Span(s) => s.deeper_than(limit - 1),
             _ => false,
@@ -366,7 +385,7 @@ impl Query {
                 continue;
             }
             match stack.pop().expect("one of the two is not empty") {
-                Query::And(qs) | Query::Or(qs) => stack.extend(qs),
+                Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => stack.extend(qs),
                 Query::Not(q) | Query::Boost(q, _) | Query::Unscored { inner: q, .. } => stack.push(*q),
                 Query::Span(s) => spans.push(*s),
                 _ => {}
@@ -386,7 +405,7 @@ impl Query {
                 match q {
                     Query::All => !root,
                     Query::Boost(q, _) | Query::Unscored { inner: q, .. } => all_inside(q, root),
-                    Query::And(qs) | Query::Or(qs) => qs.iter().any(|q| all_inside(q, false)),
+                    Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().any(|q| all_inside(q, false)),
                     Query::Not(q) => all_inside(q, false),
                     _ => false,
                 }
@@ -416,7 +435,7 @@ impl Query {
             Query::Boost(q, _) => q.check_at(depth + 1, not_ok, build),
             Query::Not(_) if !not_ok => Err(bad_input("NOT must sit in an AND with a positive term")),
             Query::Not(q) => q.check_at(depth + 1, false, build),
-            Query::Or(qs) => qs.iter().try_for_each(|q| q.check_at(depth + 1, false, build)),
+            Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().try_for_each(|q| q.check_at(depth + 1, false, build)),
             Query::And(qs) => {
                 let positive = qs.iter().any(|q| !matches!(q, Query::Not(_)));
                 qs.iter().try_for_each(|q| q.check_at(depth + 1, positive, build))
@@ -426,14 +445,16 @@ impl Query {
         }
     }
 
-    /// This query with every `Unscored` source cleared.
+    /// This query with what never changes where it matches taken off: every `Unscored` and
+    /// `Boost` wrapper, sources with them (`span::shape`'s structure).
     pub(crate) fn clear_src(&mut self) {
         match self {
-            Query::Unscored { inner, src } => {
-                *src = None;
-                inner.clear_src();
+            // an AT LEAST copy (unscored) groups with the item it copies (query-shape ruling 9)
+            Query::Unscored { inner, .. } => {
+                *self = std::mem::replace(&mut **inner, Query::Or(Vec::new()));
+                self.clear_src();
             }
-            Query::And(qs) | Query::Or(qs) => qs.iter_mut().for_each(Query::clear_src),
+            Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter_mut().for_each(Query::clear_src),
             Query::Not(q) => q.clear_src(),
             // a weight never changes what matches where: two expansions of one pattern, one of
             // them weighing 0 (foundation revision 5), keep one shape
@@ -458,6 +479,26 @@ impl Query {
         }
     }
 
+    /// The positive terms with at least one scoring occurrence under an explicit `Boost` (TIN's
+    /// `explicitly_boosted`: `^1.0` counts). Piece 4's elision keeps them.
+    pub fn pinned_terms(&self) -> HashSet<&str> {
+        fn walk<'a>(q: &'a Query, boosted: bool, out: &mut HashSet<&'a str>) {
+            match q {
+                Query::Term(t) if boosted => {
+                    out.insert(t);
+                }
+                Query::Phrase(ts) if boosted => out.extend(ts.iter().map(String::as_str)),
+                Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().for_each(|q| walk(q, boosted, out)),
+                Query::Boost(q, _) => walk(q, true, out),
+                Query::Span(s) => s.each_positive(&mut |q| walk(q, boosted, out)),
+                _ => {} // a NOT, a pattern, `All`, anything `Unscored`
+            }
+        }
+        let mut out = HashSet::new();
+        walk(self, false, &mut out);
+        out
+    }
+
     /// The distinct terms not under a NOT, in order of first appearance: the terms that score. A
     /// pattern has none of its own: a search replaces it by the terms it matches first.
     pub(crate) fn positive_terms(&self) -> Vec<&str> {
@@ -465,7 +506,7 @@ impl Query {
             match q {
                 Query::Term(t) if seen.insert(t) => out.push(t),
                 Query::Phrase(ts) => ts.iter().filter(|t| seen.insert(t)).for_each(|t| out.push(t)),
-                Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| walk(q, out, seen)),
+                Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().for_each(|q| walk(q, out, seen)),
                 Query::Boost(q, _) => walk(q, out, seen),
                 Query::Span(s) => s.each_positive(&mut |q| walk(q, out, seen)),
                 _ => {} // a term already seen, a NOT, a pattern, `All`, anything `Unscored`
@@ -480,7 +521,7 @@ impl Query {
     /// and phrase words wherever they sit, never under a NOT), of the product of the boosts above
     /// each (1 with none). A term written once weighs as before; `apple apple` weighs 2
     /// (foundation revision 5, TIN's rule).
-    pub(crate) fn positive_weighted(&self) -> Vec<(&str, f64)> {
+    pub fn positive_weighted(&self) -> Vec<(&str, f64)> {
         // each term's place in `out`: looked up in place while few (a search's usual handful),
         // then in a map
         fn add<'a>(t: &'a str, w: f64, out: &mut Vec<(&'a str, f64)>, at: &mut std::collections::HashMap<&'a str, usize>) {
@@ -507,7 +548,7 @@ impl Query {
             match q {
                 Query::Term(t) => add(t, w, out, at),
                 Query::Phrase(ts) => ts.iter().for_each(|t| add(t, w, out, at)),
-                Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| walk(q, w, out, at)),
+                Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().for_each(|q| walk(q, w, out, at)),
                 Query::Boost(q, b) => walk(q, w * *b as f64, out, at),
                 Query::Span(s) => s.each_positive(&mut |q| walk(q, w, out, at)),
                 _ => {}
@@ -1683,14 +1724,26 @@ mod tests {
 
     #[test]
     fn tin_unsupported_constructs() {
-        // boosts and AT LEAST arrive with piece 3; every other TIN construct parses
-        for text in ["a^2", "\"a b\"^1.5", "AT LEAST 2 OF [a b c]"] {
-            let e = Query::parse_tin(&Analyzer::default(), text).expect_err(text);
-            assert!(matches!(crate::diagnostic(&e), Some(crate::Diagnostic::Refused { id: "tinql-unsupported-construct", .. })), "{text}: {e}");
-        }
-        for text in ["\"a b\"", "a_b", "a~2", "a*", "p?ach", "a TO c", "MATCHES a.*", "a THEN/1 b", "a NEAR/2 b", "(a b) WITHIN 3", "a ENCLOSES b", "a IN FIRST 3 WORDS", "*"] {
+        // boosts and AT LEAST arrived with piece 3 (query shape): every TIN construct parses
+        for text in ["a^2", "\"a b\"^1.5", "AT LEAST 2 OF [a b c]", "\"a b\"", "a_b", "a~2", "a*", "p?ach", "a TO c", "MATCHES a.*", "a THEN/1 b", "a NEAR/2 b", "(a b) WITHIN 3", "a ENCLOSES b", "a IN FIRST 3 WORDS", "*"] {
             Query::parse_tin(&Analyzer::default(), text).unwrap_or_else(|e| panic!("{text}: {e}"));
         }
+    }
+
+    #[test]
+    fn pinned_terms_cases() {
+        let t = |s: &str| Term(s.into());
+        let b = |q: Query, w: f32| Query::Boost(Box::new(q), w);
+        let set = |v: &[&'static str]| v.iter().copied().collect::<HashSet<&str>>();
+        assert_eq!(Or(vec![b(t("a"), 1.0), t("b")]).pinned_terms(), set(&["a"]));
+        assert_eq!(And(vec![b(Or(vec![t("a"), t("b")]), 2.0), t("c")]).pinned_terms(), set(&["a", "b"]));
+        assert_eq!(Or(vec![b(t("a"), 2.0), t("a")]).pinned_terms(), set(&["a"]));
+        assert_eq!(And(vec![t("x"), Not(Box::new(b(t("y"), 2.0)))]).pinned_terms(), set(&[]));
+        use crate::span::Span as S;
+        let span = Query::Span(Box::new(S::Gaps { lo: 0, hi: 3, inner: Box::new(S::Unordered(vec![S::Slot(b(t("a"), 3.0)), S::Slot(t("c"))])) }));
+        assert_eq!(span.pinned_terms(), set(&["a"]));
+        assert_eq!(b(Phrase(vec!["to".into(), "be".into()]), 1.0).pinned_terms(), set(&["to", "be"]));
+        assert_eq!(Query::AtLeast { min: 2, kids: vec![b(t("a"), 2.0), t("b")] }.pinned_terms(), set(&["a"]));
     }
 
     #[test]

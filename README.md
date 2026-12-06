@@ -175,7 +175,10 @@ split words (`wi-fi` is the phrase `wi fi`), `NEAR/N`, `THEN/N`, `WITHIN N`, `EN
 as Postgres numbers `tsvector` positions and as Lead does; TIN's docs count from 0), wildcards, fuzzy terms
 (`t~N`, `t~P:N`; a swap costs 2 unless `TinqlOptions::fuzzy_transpositions`), `MATCHES re`,
 ranges `A TO B` and match-all `*`, with TIN's meaning (`docs/superpowers/specs/2026-12-03-query-language-design.md`).
-Boosts `^N` and `AT LEAST` are refused (`tinql-unsupported-construct`). Spans evaluate by
+Boosts `^N` (and negative `^-N`) multiply the weights of the terms under them (a term written
+twice weighs the sum, TIN's rule); `AT LEAST n OF [...]` matches n of the list (inside a span
+too); a constant score `(q)^=c` is a whole leaf's weighting, read by `Query::parse_tin_leaf`
+(`parse_tin_field` refuses it: `tinql-constant-not-whole-query`). Spans evaluate by
 minimal-interval semantics (`src/span.rs`). Patterns, ranges, `MATCHES` and `*` don't score; a
 fuzzy term scores its literal where the row holds it. Every error carries a stable id and the span
 of the query text (`bitbm25::diagnostic`). A query with spans needs positions
@@ -201,6 +204,17 @@ TINQL workloads, engine only, one field with positions, 250,000 Wikipedia rows, 
 A query no leaf scores (`inter*`, `*`, ranges) ranks as fast as it counts: every match scores 0,
 so the best k are the k lowest matching ids. Two wide expansions combined (`a* AND b*`, about
 60,000 terms) still cost a scan of every term's rows per block: a known follow-up.
+
+Boosts, constant scores and `AT LEAST` cost queries that don't use them nothing measurable, by
+instructions retired against the engine before them (`ed045fb`, medians of alternating runs):
+`examples/bench.rs`'s six workloads (top 10 and count of OR, AND and phrase, 20 repetitions)
+0.996-1.004x, its build 1.0001x with identical segment bytes; `bench_v2`'s 58 workloads
+0.990-1.010x (two span workloads at 1.0102 and 1.0104, inside their run-to-run spread). Using
+them, at 100,000 rows (instructions per query, top 10 / count): `w0^2 w1` 353k / 577k and
+`(w0 w1)^-0.5` 768k / 578k against `w0 w1`'s 119k / 74k; `w0^=1` 1.20M / 45k; `AT LEAST 2 OF`
+four words 3.05M / 2.10M, `AT LEAST 3 OF` eight 4.20M / 3.70M, against four words' `OR` 517k /
+156k. A boosted count should cost what the plain count does (a count needs no scores): a known
+follow-up.
 
 A row matches a pattern if it holds any term the pattern matches, and scores as the OR of those
 terms: each one it holds adds its own BM25 score, with its own idf. Every matching term of the
@@ -336,7 +350,7 @@ Not yet:
   on the contract (`docs/superpowers/plans/2026-11-25-postgres-extension.md`).
 - **New rows before a commit:** rows become searchable a segment at a time, at `commit`.
 - **Background merging:** merges run inside `commit` and block adds, though not queries.
-- **Query language:** proximity and slop, fields, boosts, ranges, facets; TIN's dense-term elision.
+- **Query language:** fields, facets; TIN's dense-term elision.
 
 ## Analysis speed
 

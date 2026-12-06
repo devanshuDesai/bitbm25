@@ -91,11 +91,16 @@ mod tests {
         assert_eq!(planned("SELECT * FROM t WHERE NOT (body ==> 'apple')"), "And(Not(Leaf 0))");
     }
 
-    #[pg_test(error = "query text from another table is not supported yet")]
-    fn query_from_another_table() {
+    /// Query text from another table plans (query shape: `match_bound`) and returns each text's
+    /// rows as the constant query does.
+    #[pg_test]
+    fn query_from_another_table_plans() {
         setup();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body); CREATE TABLE q (txt text)").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body); CREATE TABLE q (txt text); INSERT INTO q VALUES ('apple'), ('3'), (NULL)").unwrap();
         plan("SELECT * FROM t, q WHERE t.body ==> q.txt");
+        let n = Spi::get_one::<i64>("SELECT count(*) FROM t, q WHERE t.body ==> q.txt").unwrap().unwrap();
+        let want = Spi::get_one::<i64>("SELECT (SELECT count(*) FROM t WHERE body ==> 'apple') + (SELECT count(*) FROM t WHERE body ==> '3')").unwrap().unwrap();
+        assert_eq!((n, want), (11, 11));
     }
 
     /// Two scored scans in one query plan, each with its own binding (Task 7).
@@ -323,11 +328,17 @@ mod tests {
 
     /// Review fix: a base rel computing a lateral value (a PlaceHolderVar) is refused, not planned
     /// with an unparameterized scan.
-    #[pg_test(error = "==> in a relation that computes a lateral reference is not supported yet")]
-    fn lateral_placeholder_refused() {
+    /// Query shape (Task 15): a relation with lateral references plans with every path
+    /// parameterized by them, and returns plain SQL's rows.
+    #[pg_test]
+    fn lateral_placeholder_planned() {
         fill_sel();
         Spi::run("CREATE TABLE o (x int); INSERT INTO o VALUES (1), (2)").unwrap();
-        Spi::run("SELECT * FROM o LEFT JOIN LATERAL (SELECT s.id, o.x AS ox FROM s WHERE s.body ==> 'rare') l ON true").unwrap();
+        let q = "SELECT o.x, l.id, l.ox FROM o LEFT JOIN LATERAL (SELECT s.id, o.x AS ox FROM s WHERE s.body ==> 'rare') l ON true";
+        let n = Spi::get_one::<i64>(&format!("SELECT count(*) FROM ({q}) z")).unwrap().unwrap();
+        let rare = Spi::get_one::<i64>("SELECT count(*) FROM s WHERE body ==> 'rare'").unwrap().unwrap();
+        assert_eq!(n, 2 * rare.max(1));
+        assert!(plan(q).contains("bitbm25"), "{}", plan(q));
     }
 
     /// Review fix: the estimator answers the default for ==> over a non-relation (here a

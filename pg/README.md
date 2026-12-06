@@ -39,16 +39,53 @@ bitbm25 index.
 ## SQL
 
 - `text ==> text`: whether the row's text matches the query. The left side is the indexed column
-  or expression; the right side is query text fixed for the execution (a constant, a parameter, a
-  stable expression). It is answered only by a bitbm25 index scan: with no index on that
-  column the query is an error, never a sequential scan with a guessed analyzer.
+  or expression; the right side is query text: fixed for the execution (a constant, a parameter, a
+  stable expression), or from another relation (`p.body ==> a.topics` in a join's `WHERE` or `ON`)
+  or the same row (`body ==> q_col`). It is answered only by a bitbm25 index: with no index on
+  that column the query is an error, never a sequential scan with a guessed analyzer. The planner
+  binds a `==>` whose text comes from a relation to its index as `bitbm25.match_bound(document,
+  query, index, column)`, which a join node or a filter evaluates with the index's analysis, so
+  every join method plans; such a row has no score. A `FULL JOIN` whose only condition is a `==>`
+  is Postgres's own refusal (no merge- or hash-joinable condition): write it as a `LEFT JOIN ..
+  UNION ALL` of the unmatched rows. A `==>` in a select list, `ORDER BY`, `HAVING` or `RETURNING`
+  raises `operator-without-index`; move the match into a subquery's `WHERE`: `EXISTS (SELECT 1
+  FROM t t2 WHERE t2.id = t.id AND t2.col ==> ..)`.
+- `col ==> ANY (ARRAY[q1, q2, ..])`: one leaf whose query is the `OR` of the elements (each
+  parsed alone), with SQL's `= ANY` three values: a NULL array is UNKNOWN; an empty one FALSE; a
+  NULL element makes a non-match UNKNOWN. The array is fixed for the execution (`ANY ($1)` plans
+  once for every array); `ALL`, or an array built from the row's own columns, is refused
+  (`query-array-form-unsupported`).
+- `bitbm25.disjunction_max(ARRAY[p1, p2, ..], tie_breaker)`: true where any element is; a row
+  scores its best element's score plus `tie_breaker` times the others' (ParadeDB's
+  `disjunction_max`; 0 is pure dis-max, 1 the `OR`'s sum). The tie-breaker is a constant, a
+  parameter or a stable expression, checked to be in [0, 1] (`dismax-tie-breaker-out-of-range`);
+  at most one tie-breaking dis-max nests inside another.
+- Joins: a `LATERAL` subquery searches once per outer row with that row's text and scores it
+  (`CROSS JOIN LATERAL (SELECT .., bitbm25.score(ctid) FROM posts p WHERE p.body ==> a.topics
+  ORDER BY 2 DESC LIMIT 3)`); a join clause `p.body ==> a.topics` plans a parameterized bitbm25
+  scan inside a nested loop (scored per outer row) beside Postgres's own join methods; one
+  `bitbm25.score` per table side (`score(p.ctid) + score(a.ctid)`). A table's score holds every
+  `==>` on it, the join's too: under a plan that leaves a join `==>` to the join node (a hash or
+  merge join), or with the join `==>` on another index than the table's own, `bitbm25.score`
+  raises `score-unbound` rather than a score without it.
+- Several bitbm25 indexes in one query: `==>` on columns no one index holds together plan a
+  matcher scan over each (see below); `bitbm25.debug_multi_index` (`auto`) names a form to force,
+  and a form that doesn't apply (any but the matcher, this round) is ignored with a NOTICE.
+- `bitbm25.alias(col, 'name')`: an index column of its own over `col` (its own analysis,
+  statistics and positions), for several analyses of one column:
+  `CREATE INDEX .. USING bitbm25 (description, (bitbm25.alias(description, 'grams'))
+  bitbm25_text_ops (tokenizer = 'ngram', ngram_min = 3, ngram_max = 3))`, then
+  `WHERE bitbm25.alias(description, 'grams') ==> 'sho'` (ParadeDB's `alias`).
 - `bitbm25.score(ctid)`: the row's exact BM25 score for the `==>` on its table, anywhere above
   that table's scan (select list, `ORDER BY`, joins, subqueries, `RETURNING`). One scored scan a
   query. A row rechecked after a concurrent update (READ COMMITTED) has a NULL score.
 - Several `==>` on one index combine with `AND`, `OR`, `NOT` and covered-column filters; the
   index evaluates the whole tree with SQL's three-valued logic, and Postgres rechecks whatever the
-  index can't evaluate (EXPLAIN lists it under `Not Pushed Down`). `==>` on two different indexes
-  in one query is refused (`leaves-on-several-indexes`). A tree the index can't narrow (a `==>`
+  index can't evaluate (EXPLAIN lists it under `Not Pushed Down`). `==>` on columns no one index
+  holds together (several bitbm25 indexes in one query) run as a matcher scan over each index
+  (EXPLAIN: `Sources: ix_t (leaves 0), ix_b (leaves 1)`): every leaf answered under its own
+  index's analysis and statistics, the score the sum over the whole tree as one index would give
+  it (one index over every column is far faster). A tree the index can't narrow (a `==>`
   under `OR` beside an uncovered column) runs the matcher scan: a heap scan that tests each row,
   exact and slow (`bitbm25.enable_matcher_scan = off` makes it an error instead).
 - `bitbm25.score(ctid)` is the sum of the BM25 scores of the leaves a row satisfies, each with its
@@ -65,8 +102,7 @@ bitbm25 index.
 
 ### Query text
 
-Query text is TINQL, TIN's query language: everything but boosts (`^N`) and `AT LEAST n OF`,
-which are refused with `tinql-unsupported-construct`. The engine's README ("Text and queries")
+Query text is TINQL, TIN's query language, all of it. The engine's README ("Text and queries")
 has the whole language; in short:
 
 | Syntax | Meaning |
@@ -87,6 +123,9 @@ has the whole language; in short:
 | `colour~2`, `colour~0:2` | fuzzy: N edits, the first P characters locked (`~N` locks one) |
 | `apple TO apricot`, `* TO b` | the terms in a range |
 | `*` | every row with a term in the field |
+| `apple^2`, `"craft beer"^3`, `(a b)^-0.5`, `ipa^3 NEAR/5 hoppy` | a boost: each scoring term below it weighs N more (negative down to -10000 here; TIN's range is 0 to 10000) |
+| `(shoes boots)^=1`, `*^=0.5` | around the whole text only: every matching row scores the constant (ParadeDB's `pdb.const`) |
+| `AT LEAST 2 OF [a b c]`, `AT LEAST 50% OF [a b c d]` | at least n (or ceil(n% of the items)) of the items; repeats count; `AT LEAST 0` is every row with a term |
 
 Keywords are upper case; lower-case `and` is a term. Phrases, spans, relations and positional
 filters need the field's positions (`positions = true`); without them the query fails with
@@ -94,6 +133,15 @@ filters need the field's positions (`positions = true`); without them the query 
 `*` never score; a fuzzy term scores its own literal only. A swap of neighbouring characters costs
 two edits, as in TIN; `SET bitbm25.fuzzy_transposition_cost = 1` makes it one (ParadeDB's
 `transposition_cost_one`).
+
+A term's weight is TIN's additive rule: the sum, over its scoring occurrences, of the product of
+the boosts above each, so `apple apple` weighs apple 2 and `"craft beer"^3 OR (craft NEAR/5
+beer)` weighs craft 4. An `AT LEAST` item with no token (a run of commas, punctuation, stopwords)
+drops out before counting, as in every TINQL list (Lead counts it as an item matching nothing:
+`AT LEAST 100% OF [, t1]` matches `t1` rows here, none in Lead). Inside a span (`NEAR`, `THEN`,
+`WITHIN`, a phrase slot, a relation) an `AT LEAST` is the `OR` of its combinations, at most 64
+(`tinql-at-least-too-wide`); one that can match nothing there weighs nothing (Lead still weighs
+its items).
 
 ## Functions
 
@@ -266,6 +314,19 @@ positions-on lost the top-10 term workloads at 0.86 to 0.92 of the qps with a p9
 times higher, against 0.85 to 0.94 without them, and its cold first query took p99 1,481 ms against
 379 ms. So `positions` defaults to `false`: phrases need an index built with `positions = true`.
 
+What query shape (boosts, `AT LEAST`, `ANY`, dis-max, joins, several indexes) costs queries that
+don't use it, by instructions retired against the code before it (`ed045fb`; `postgres --single`
+over 100,000-row tables, six alternating pairs, medians, setup subtracted): top 10 and count of OR
+and AND on clean and churned heaps, two-field and sparse workloads 0.980-1.000x; planning them
+0.991-0.994x, and a residual beside a `==>` 1.001x; `REINDEX` 1.001x. Planning is below 1.0 because
+the access method's oid is now cached per backend (reset by a syscache invalidation), a lookup the
+code before made several times a plan; without that, query shape's own planning work is under 2%
+of a plan. Using it (instructions per top-10 statement, against the plain query): `'a^2 b'` 1.77x
+`'a b'`, `'(a b)^-0.5'` 2.49x, `'a^=1'` 3.74x `'a'`, `AT LEAST 2 OF [a b c d]` 2.62x their `OR`.
+Wall clock, one client: `title ==> 'x' OR body ==> 'x'` takes 1.8 ms on one index over both
+columns and 3.9 s on two indexes (the matcher reads every row); a `LATERAL` top 3 for each of
+1,000 authors 15 ms.
+
 ## TINQL equivalents of tsquery operators
 
 | tsquery | TINQL |
@@ -301,14 +362,25 @@ times higher, against 0.85 to 0.94 without them, and its cold first query took p
 - The field that orders an index's rows is chosen at build: the `order_field` option, else the only
   text field, else the one with the largest average raw size (ruling R2). It changes speed only,
   never results.
+- Scores across several indexes are summed exactly (each leaf's contributions in one `f64`, one
+  rounding), as one index over every column would score them; Lead sums each index's `f32` score.
+- A span-context `AT LEAST` (inside `NEAR`, `THEN`, a phrase slot) that matches nothing weighs
+  nothing; Lead still counts its items' weights.
+- `bitbm25.disjunction_max` over elements whose scores are all negative (negative boosts) takes
+  the largest, as SQL's `greatest`; Tantivy's dis-max starts from 0 and so scores such a row 0.
 
 ## Limits this round
 
-- No boosts or `AT LEAST n OF` (the scoring-controls piece), no highlighting.
 - Positional filters (`IN LAST`, percentages) count the field's terms, as Lead does: under
   `position_gaps = 'preserve'` or across `text[]` elements (100 positions apart) a span can lie
   past the term count and outside an `IN LAST` window.
-- Query text can't come from another table (a join clause); a lateral subquery's parameter works.
+- Query text from another table under a hash or merge join, or an outer join with the searched
+  table outside, is evaluated by `bitbm25.match_bound` at the join (rows exact, no score); a
+  `LATERAL` subquery, or a nested loop's parameterized scan, scores per outer row.
+- Several bitbm25 indexes in one query run as the matcher (a heap scan that analyzes each row
+  under every index, O(table)): the streamed forms (intersecting or uniting each index's
+  postings), other indexes as bitmap sources, and early-stopping top-k across indexes are not
+  built. One index over every column searched is the fast plan.
 - Heap tables only. Builds and scans are single-threaded.
 - A partitioned table or an inheritance parent is refused by `==>`; search each partition (or
   `ONLY parent`) by name.
@@ -338,9 +410,9 @@ times higher, against 0.85 to 0.94 without them, and its cold first query took p
   an index, logical replication.
 - Not yet measured: write throughput under load, memory.
 
-The order planned for the rest: query shape (`AT LEAST n OF`, boosts, several `==>` per table); functions
-(highlighting, `tokenize`, k1 and b at query time); scale (parallel build and scan, partitioned
-tables).
+The order planned for the rest: streamed plans over several `==>` indexes; the scoring
+functions (k1 and b at query time, `explain_score`, `more_like_this`); scale (parallel build and
+scan, partitioned tables).
 
 ## Tests
 

@@ -46,6 +46,8 @@ mod plan_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod plan7_tests;
 #[cfg(any(test, feature = "pg_test"))]
+mod query_shape_tests;
+#[cfg(any(test, feature = "pg_test"))]
 mod tree_tests;
 mod page;
 #[cfg(any(test, feature = "pg_test"))]
@@ -80,6 +82,7 @@ pub extern "C-unwind" fn _PG_init() {
     scan::plan::register_gucs();
     facet::register_guc();
     tinql::register_gucs();
+    scan::shape::register_gucs();
     // every bitbm25 setting is defined above: a misspelt one is an error, not a silent no-op
     // SAFETY: a static NUL-terminated prefix, in _PG_init after the definitions.
     unsafe { pg_sys::MarkGUCPrefixReserved(c"bitbm25".as_ptr()) };
