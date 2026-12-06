@@ -128,6 +128,9 @@ pub(crate) struct LeafEntry {
     pub(crate) array: bool,
     /// The array is a non-empty constant (an empty one can't make a NOT of it TRUE everywhere).
     pub(crate) nonempty_const: bool,
+    /// The index answering it: 0 the scan's, k the plan's k-th other source (leaves on several
+    /// indexes, Tasks 16-17); `target` is a field of that index's descriptor.
+    pub(crate) source: u8,
 }
 
 /// What an `==> ANY` leaf's array holds this execution.
@@ -178,6 +181,8 @@ struct Ctx<'a> {
     rel: *mut pg_sys::RelOptInfo,
     index: *mut pg_sys::IndexOptInfo,
     desc: &'a Descriptor,
+    /// The plan's other sources (leaves on several indexes), each with its descriptor.
+    others: &'a [(*mut pg_sys::IndexOptInfo, &'a Descriptor)],
     ops: MatchOps,
     out: Built,
     /// dis-max tie-breaker rewrites around the walk now (each copies its subtree)
@@ -315,7 +320,7 @@ pub(crate) unsafe fn strip(mut n: *mut pg_sys::Node) -> *mut pg_sys::Node {
     n
 }
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
     fn expr(&mut self, n: *mut pg_sys::Node) -> u16 {
         self.out.exprs.push(n);
         n16(self.out.exprs.len() - 1, "expressions")
@@ -345,6 +350,34 @@ impl Ctx<'_> {
     unsafe fn index_column(&self, n: *mut pg_sys::Node) -> Option<usize> {
         // SAFETY: the planner's index info.
         unsafe { (0..(*self.index).nkeycolumns as usize).find(|&c| pg_sys::match_index_to_operand(n, c as i32, self.index)) }
+    }
+
+    /// The source answering a `==>` on `left` and its target there: the scan's index first, then
+    /// the plan's other sources in order; None when none holds it as a text field or jsonb path.
+    unsafe fn target_of(&mut self, left: *mut pg_sys::Node) -> Option<(u8, LeafTarget)> {
+        let main = (self.index, self.desc);
+        let mut found = None;
+        for k in 0..=self.others.len() {
+            (self.index, self.desc) = if k == 0 { main } else { self.others[k - 1] };
+            // SAFETY: as above, over source k's index.
+            let t = unsafe {
+                match self.index_column(strip(left)).and_then(|c| self.desc.base.fields.iter().position(|f| f.column == c as i16 + 1)) {
+                    Some(f) => Some(LeafTarget::Field(f as u16)),
+                    None => self.json_path(left).map(|(c, p)| LeafTarget::Path(c, p)),
+                }
+            };
+            if let Some(t) = t {
+                found = Some((k as u8, t));
+                break;
+            }
+        }
+        (self.index, self.desc) = main;
+        found
+    }
+
+    /// Source `k`'s descriptor.
+    fn source_desc(&self, k: u8) -> &'a Descriptor {
+        if k == 0 { self.desc } else { self.others[k as usize - 1].1 }
     }
 
     /// Whether `n` is a value the scan can evaluate once at its start: no Var of any level, no
@@ -454,23 +487,15 @@ impl Ctx<'_> {
                 self.register_nested_leaves(n);
                 return self.residual(n, Rule::SubLink);
             }
-            let target = if let Some(c) = self.index_column(strip(left)) {
-                match self.desc.base.fields.iter().position(|f| f.column == c as i16 + 1) {
-                    Some(f) => LeafTarget::Field(f as u16),
-                    None => return self.residual(n, Rule::OtherIndex),
-                }
-            } else if let Some((col, path)) = self.json_path(left) {
-                LeafTarget::Path(col, path)
-            } else {
-                return self.residual(n, Rule::OtherIndex);
-            };
+            let Some((source, target)) = self.target_of(left) else { return self.residual(n, Rule::OtherIndex) };
+            let d = self.source_desc(source);
             let absent = match &target {
-                LeafTarget::Path(col, path) if past_limits(self.desc, *col, path) => path_not_indexed(path),
-                LeafTarget::Path(col, path) => !self.desc.paths.iter().any(|p| p.column == *col && &p.path == path),
+                LeafTarget::Path(col, path) if past_limits(d, *col, path) => path_not_indexed(path),
+                LeafTarget::Path(col, path) => !d.paths.iter().any(|p| p.column == *col && &p.path == path),
                 LeafTarget::Field(_) => false,
             };
             let (query, key) = (self.expr(right), self.expr(left));
-            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: None, array: false, nonempty_const: false });
+            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: None, array: false, nonempty_const: false, source });
             self.out.leaf_exprs.push(n);
             let i = self.leaf_number();
             if absent { PlanPred::Absent(i) } else { PlanPred::Leaf(i) }
@@ -497,8 +522,9 @@ impl Ctx<'_> {
             if pg_sys::contain_volatile_functions(query) || pg_sys::contain_subplans(query) {
                 return self.unrecognized(n);
             }
+            let source = 0;
             let (query, key) = (self.expr(query), self.expr(doc));
-            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: None, array: false, nonempty_const: false });
+            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: None, array: false, nonempty_const: false, source });
             self.out.leaf_exprs.push(n);
             PlanPred::Leaf(self.leaf_number())
         }
@@ -609,15 +635,9 @@ impl Ctx<'_> {
             if constant == Some(0) {
                 return PlanPred::False;
             }
-            let target = match self.index_column(strip(left)).and_then(|c| self.desc.base.fields.iter().position(|f| f.column == c as i16 + 1)) {
-                Some(f) => LeafTarget::Field(f as u16),
-                None => match self.json_path(left) {
-                    Some((col, path)) => LeafTarget::Path(col, path),
-                    None => return self.residual(n, Rule::OtherIndex),
-                },
-            };
+            let Some((source, target)) = self.target_of(left) else { return self.residual(n, Rule::OtherIndex) };
             let (query, key) = (self.expr(right), self.expr(left));
-            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: None, array: true, nonempty_const: constant.is_some_and(|k| k > 0) });
+            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: None, array: true, nonempty_const: constant.is_some_and(|k| k > 0), source });
             self.out.leaf_exprs.push(n);
             PlanPred::Leaf(self.leaf_number())
         }
@@ -642,18 +662,14 @@ impl Ctx<'_> {
                 let known = cx.out.leaf_exprs.iter().any(|&e| std::ptr::eq(e, node));
                 if !known && ((tag(node) == pg_sys::NodeTag::T_OpExpr && cx.ops.has((*node.cast::<pg_sys::OpExpr>()).opno)) || array) {
                     if let Some((left, right)) = match_args(node) {
-                        let target = match cx.index_column(strip(left)).and_then(|c| cx.desc.base.fields.iter().position(|f| f.column == c as i16 + 1)) {
-                            Some(f) => Some(LeafTarget::Field(f as u16)),
-                            None => cx.json_path(left).map(|(c, p)| LeafTarget::Path(c, p)),
-                        };
-                        if let Some(target) = target {
+                        if let Some((source, target)) = cx.target_of(left) {
                             if let LeafTarget::Path(col, path) = &target {
-                                if past_limits(cx.desc, *col, path) {
+                                if past_limits(cx.source_desc(source), *col, path) {
                                     path_not_indexed(path);
                                 }
                             }
                             let (query, key) = (cx.expr(right), cx.expr(left));
-                            cx.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: false, weight: 1.0, copy_of: None, tie: None, array, nonempty_const: false });
+                            cx.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: false, weight: 1.0, copy_of: None, tie: None, array, nonempty_const: false, source });
                             cx.out.leaf_exprs.push(node);
                         }
                     }
@@ -1226,7 +1242,7 @@ pub(crate) unsafe fn leaf_matches(index: *mut pg_sys::IndexOptInfo, left: *mut p
 /// scan's keys and arguments (plan revision A2, B7).
 pub(crate) unsafe fn covered_column(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, n: *mut pg_sys::Node) -> Result<Col, Rule> {
     let out = Built { tree: Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }, exprs: Vec::new(), leaf_exprs: Vec::new() };
-    let cx = Ctx { root, rel, index, desc, ops: MatchOps([pg_sys::InvalidOid; 2]), out, tie_depth: 0 };
+    let cx = Ctx { root, rel, index, desc, others: &[], ops: MatchOps([pg_sys::InvalidOid; 2]), out, tie_depth: 0 };
     // SAFETY: the planner's structures and an expression of `rel`.
     unsafe { cx.covered(n) }
 }
@@ -1235,7 +1251,14 @@ pub(crate) unsafe fn covered_column(root: *mut pg_sys::PlannerInfo, rel: *mut pg
 /// `extra`: a parameterized path's join clauses (`ppi_clauses`), whose `match_bound` calls on
 /// `index` are leaves whose query text is the outer row's (never implied).
 pub(crate) unsafe fn build(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, ops: MatchOps, extra: &[*mut pg_sys::RestrictInfo]) -> Built {
-    let mut cx = Ctx { root, rel, index, desc, ops, tie_depth: 0, out: Built { tree: Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }, exprs: Vec::new(), leaf_exprs: Vec::new() } };
+    // SAFETY: as `build_cover`'s.
+    unsafe { build_cover(root, rel, index, desc, &[], ops, extra) }
+}
+
+/// `build` over a cover of indexes (leaves on several indexes, Tasks 16-17): each `==>` is a leaf
+/// of the first of `index`, `others` that holds its column.
+pub(crate) unsafe fn build_cover(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, others: &[(*mut pg_sys::IndexOptInfo, &Descriptor)], ops: MatchOps, extra: &[*mut pg_sys::RestrictInfo]) -> Built {
+    let mut cx = Ctx { root, rel, index, desc, others, ops, tie_depth: 0, out: Built { tree: Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }, exprs: Vec::new(), leaf_exprs: Vec::new() } };
     // SAFETY: the planner's restrictions for this relation.
     unsafe {
         let security = (*root).qual_security_level;
@@ -1271,7 +1294,7 @@ pub(crate) unsafe fn build(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Rel
 pub(crate) unsafe fn build_filter(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, ops: MatchOps, clause: *mut pg_sys::Node, tree: &mut Tree, exprs: &mut Vec<*mut pg_sys::Node>) -> Result<PlanPred, Rule> {
     let empty = Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() };
     let out = Built { tree: std::mem::replace(tree, empty), exprs: std::mem::take(exprs), leaf_exprs: Vec::new() };
-    let mut cx = Ctx { root, rel, index, desc, ops, out, tie_depth: 0 };
+    let mut cx = Ctx { root, rel, index, desc, others: &[], ops, out, tie_depth: 0 };
     // SAFETY: a planner expression of `rel`.
     let p = unsafe { cx.walk(clause) };
     (*tree, *exprs) = (cx.out.tree, cx.out.exprs);
@@ -1394,6 +1417,65 @@ impl Tree {
         !self.leaves.is_empty()
     }
 
+    /// Leaves on several indexes (Tasks 16-17): source `k`'s tree in the matcher, each of its
+    /// leaves beside `True` (every row comes back with each leaf's value and contributions; the
+    /// scan's quals decide, `multi_score` replays the score over the whole tree).
+    pub(crate) fn source_pred(&self, k: u8) -> PlanPred {
+        fn visit(p: &PlanPred, t: &Tree, k: u8, out: &mut Vec<PlanPred>) {
+            match p {
+                PlanPred::Leaf(i) | PlanPred::Absent(i) if t.leaves[*i as usize].source == k => out.push(p.clone()),
+                PlanPred::And(v) | PlanPred::Or(v) | PlanPred::DisMax(v) => v.iter().for_each(|c| visit(c, t, k, out)),
+                PlanPred::Not(c) => visit(c, t, k, out),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        visit(&self.pred, self, k, &mut out);
+        out.push(PlanPred::True);
+        PlanPred::Or(out)
+    }
+
+    /// The oracle's score walk (`bitbm25::oracle`) over this tree, for a row whose leaves the
+    /// matcher's sources answered (`truths`, `contributions` by leaf): each TRUE leaf's
+    /// contributions into one f64 in order; AND, OR and NOT recurse; a dis-max adds its best child
+    /// that holds a TRUE leaf, each scored apart.
+    pub(crate) fn multi_score(&self, truths: &[Option<bitbm25::Truth>], contributions: &[Vec<f64>]) -> f32 {
+        let true_at = |i: u16| truths.get(i as usize).copied().flatten() == Some(bitbm25::Truth::True);
+        fn holds(p: &PlanPred, true_at: &dyn Fn(u16) -> bool) -> bool {
+            match p {
+                PlanPred::Leaf(i) | PlanPred::Absent(i) => true_at(*i),
+                PlanPred::And(v) | PlanPred::Or(v) | PlanPred::DisMax(v) => v.iter().any(|c| holds(c, true_at)),
+                PlanPred::Not(c) => holds(c, true_at),
+                _ => false,
+            }
+        }
+        fn walk(p: &PlanPred, true_at: &dyn Fn(u16) -> bool, contributions: &[Vec<f64>], acc: &mut f64) {
+            match p {
+                PlanPred::Leaf(i) | PlanPred::Absent(i) if true_at(*i) => contributions.get(*i as usize).into_iter().flatten().for_each(|x| *acc += x),
+                PlanPred::And(v) | PlanPred::Or(v) => v.iter().for_each(|c| walk(c, true_at, contributions, acc)),
+                PlanPred::Not(c) => walk(c, true_at, contributions, acc),
+                PlanPred::DisMax(v) => {
+                    let best = v
+                        .iter()
+                        .filter(|c| holds(c, true_at))
+                        .map(|c| {
+                            let mut a = 0.0;
+                            walk(c, true_at, contributions, &mut a);
+                            a
+                        })
+                        .reduce(|x, y| if y > x { y } else { x });
+                    if let Some(b) = best {
+                        *acc += b;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut acc = 0.0;
+        walk(&self.pred, &true_at, contributions, &mut acc);
+        acc as f32
+    }
+
     /// Each leaf's index among the engine Pred's leaves in depth-first order (the order of
     /// `Cursor::leaves()`), for the candidate `cand`; None for leaves not in it.
     pub(crate) fn engine_leaf_indexes(&self, cand: &PlanPred) -> Vec<Option<usize>> {
@@ -1481,6 +1563,7 @@ impl Tree {
             o.extend_from_slice(&l.query.to_le_bytes());
             o.extend_from_slice(&l.key.to_le_bytes());
             o.push(l.in_tree as u8 | (l.array as u8) << 1 | (l.nonempty_const as u8) << 2);
+            o.push(l.source);
             o.extend_from_slice(&l.weight.to_bits().to_le_bytes());
             o.extend_from_slice(&l.copy_of.map_or(u16::MAX, |c| c).to_le_bytes());
             let (te, tside) = l.tie.map_or((u16::MAX, false), |t| t);
@@ -1570,12 +1653,12 @@ impl Tree {
                     let n = r.u16();
                     LeafTarget::Path(c, (0..n).map(|_| r.str()).collect())
                 };
-                let (query, key, flags) = (r.u16(), r.u16(), r.u8());
+                let (query, key, flags, source) = (r.u16(), r.u16(), r.u8(), r.u8());
                 let weight = f32::from_bits(u32::from_le_bytes(r.take(4).try_into().unwrap()));
                 let copy_of = Some(r.u16()).filter(|&c| c != u16::MAX);
                 let (te, tside) = (r.u16(), r.u8() != 0);
                 let tie = (te != u16::MAX).then_some((te, tside));
-                LeafEntry { target, query, key, in_tree: flags & 1 != 0, weight, copy_of, tie, array: flags & 2 != 0, nonempty_const: flags & 4 != 0 }
+                LeafEntry { target, query, key, in_tree: flags & 1 != 0, weight, copy_of, tie, array: flags & 2 != 0, nonempty_const: flags & 4 != 0, source }
             })
             .collect();
         let residuals = (0..r.u16()).map(|_| r.str()).collect();

@@ -1,6 +1,10 @@
 # leaves-on-several-indexes
 
-## Message
+Retired: no longer raised. A query whose `==>` predicates need different bitbm25 indexes plans
+a matcher scan over each of them (`EXPLAIN` shows `Sources:`); with `bitbm25.enable_matcher_scan`
+off it raises [matcher-scan-disabled](matcher-scan-disabled.md) instead.
+
+## Message (older versions)
 
 the ==> predicates on table <t> need different bitbm25 indexes, which is not supported yet
 
@@ -8,21 +12,6 @@ the ==> predicates on table <t> need different bitbm25 indexes, which is not sup
 
 0A000
 
-## Causes
-
-The query searches columns that no single bitbm25 index covers together.
-
-## Diagnose
-
-\d <table> lists the indexes and their columns.
-
-## Fix
+## Fix (older versions)
 
 Create one bitbm25 index over every column the query searches: CREATE INDEX ON <table> USING bitbm25 (<col1>, <col2>, ...).
-
-## Example
-
-```
-ERROR:  the ==> predicates on table d need different bitbm25 indexes, which is not supported yet
-HINT:  Create one bitbm25 index over every column ...  See bitbm25 error leaves-on-several-indexes.
-```

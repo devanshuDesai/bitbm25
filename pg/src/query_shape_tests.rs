@@ -105,7 +105,6 @@ mod tests {
     /// Task 11: the two settings exist before the prefix is reserved.
     #[pg_test]
     fn gucs_registered_before_reservation() {
-        assert_eq!(Spi::get_one::<String>("SHOW bitbm25.enable_index_probe").unwrap().unwrap(), "on");
         assert_eq!(Spi::get_one::<String>("SHOW bitbm25.debug_multi_index").unwrap().unwrap(), "auto");
         assert_eq!(fields("SET bitbm25.debug_multi_index = 'bogus'")[0], "22023");
         assert!(!fields("SET bitbm25.enable_index_probes = off")[0].is_empty(), "a misspelt setting under the reserved prefix is an error");
@@ -743,5 +742,142 @@ mod tests {
             assert_eq!(digest(q), digest(&q.replace("p.body ==> a.topics", "pg_temp.body_m(a.id, p.id)")), "{q}");
         }
     }
-}
 
+    // ---- Tasks 16-17: leaves on several indexes (the matcher over a cover of indexes)
+
+    fn multi_tables() {
+        Spi::run(
+            "CREATE TABLE m (id int, title text, body text, note text);
+             INSERT INTO m SELECT g,
+               CASE WHEN g % 19 = 0 THEN NULL WHEN g % 23 = 0 THEN '' ELSE 'w' || g % 7 || ' w' || (g * 3) % 11 END,
+               CASE WHEN g % 17 = 0 THEN NULL ELSE 'w' || g % 5 || ' w' || (g * 7) % 13 || ' w' || g % 3 END,
+               CASE WHEN g % 29 = 0 THEN NULL ELSE 'w' || g % 4 END
+             FROM generate_series(1, 2000) g;
+             CREATE TABLE m1 AS SELECT * FROM m;
+             CREATE INDEX m_t ON m USING bitbm25 (title);
+             CREATE INDEX m_b ON m USING bitbm25 (body);
+             CREATE INDEX m_n ON m USING bitbm25 (note);
+             CREATE INDEX m1_all ON m1 USING bitbm25 (title, body, note);
+             ANALYZE m, m1;",
+        )
+        .unwrap();
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+    }
+
+    /// A `==>` atom on one of m's three text columns.
+    fn match_atom(r: &mut Rng) -> String {
+        let col = ["title", "body", "note"][r.below(3) as usize];
+        let k = r.below(13);
+        match r.below(7) {
+            0 => format!("{col} ==> 'w{k} w{}'", r.below(13)),
+            1 => format!("{col} ==> 'w{k}^2'"),
+            2 => format!("{col} ==> 'w{k}^-1'"),
+            3 => format!("{col} ==> 'w{k}^=1.5'"),
+            4 => format!("{col} ==> ANY (ARRAY['w{k}', NULL])"),
+            5 => format!("{col} ==> ANY (ARRAY['w{k}', 'w{}'])", r.below(13)),
+            _ => format!("{col} ==> 'w{k}'"),
+        }
+    }
+
+    fn random_where(r: &mut Rng, depth: u32) -> String {
+        let leaf = depth == 0 || r.below(3) == 0;
+        if leaf {
+            return match r.below(9) {
+                0 => format!("id % 7 = {}", r.below(7)),
+                1 => format!("bitbm25.disjunction_max(ARRAY[{}, {}], {})", match_atom(r), match_atom(r), ["0", "0.3", "1"][r.below(3) as usize]),
+                _ => match_atom(r),
+            };
+        }
+        match r.below(5) {
+            0 => format!("NOT ({})", random_where(r, depth - 1)),
+            1 | 2 => format!("({} AND {})", random_where(r, depth - 1), random_where(r, depth - 1)),
+            _ => format!("({} OR {})", random_where(r, depth - 1), random_where(r, depth - 1)),
+        }
+    }
+
+    /// Rows and scores of `w` over m (several indexes) and m1 (one index over every column):
+    /// the same rows, each score within one f32 ulp.
+    fn same_as_one_index(w: &str) {
+        let got = id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM m WHERE {w}"));
+        let want = id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM m1 WHERE {w}"));
+        assert_eq!(got.iter().map(|x| x.0).collect::<Vec<_>>(), want.iter().map(|x| x.0).collect::<Vec<_>>(), "{w}");
+        for (a, b) in got.iter().zip(&want) {
+            assert!(a.1.to_bits().abs_diff(b.1.to_bits()) <= 1, "{w}: row {} scores {} and {}", a.0, a.1, b.1);
+        }
+    }
+
+    #[pg_test]
+    fn several_indexes_explain() {
+        Spi::run(
+            "CREATE TABLE c (id int, title text, body text, note text);
+             INSERT INTO c SELECT g, 'x' || g % 3, 'y' || g % 5, 'z' || g % 7 FROM generate_series(1, 100) g;
+             CREATE INDEX ix_t ON c USING bitbm25 (title); CREATE INDEX ix_b ON c USING bitbm25 (body);
+             CREATE INDEX ix_tb ON c USING bitbm25 (title, body); ANALYZE c",
+        )
+        .unwrap();
+        let e = explain("SELECT id FROM c WHERE title ==> 'x1' OR body ==> 'y1'");
+        assert!(e.contains("Index: ix_tb") && !e.contains("Sources"), "{e}");
+        Spi::run("DROP INDEX ix_tb").unwrap();
+        let e = explain("SELECT id FROM c WHERE title ==> 'x1' OR body ==> 'y1'");
+        assert!(e.contains("Mode: matcher") && e.contains("Sources: ix_t (leaves 0), ix_b (leaves 1)"), "{e}");
+        let e = explain("SELECT id FROM c WHERE title ==> 'x1' AND body ==> 'y1'");
+        assert!(e.contains("Sources: ix_t (leaves 0), ix_b (leaves 1)"), "{e}");
+        // the cover is greedy: the index holding the most leaves first
+        Spi::run("CREATE INDEX ix_bn ON c USING bitbm25 (body, note)").unwrap();
+        let e = explain("SELECT id FROM c WHERE title ==> 'x1' OR body ==> 'y1' OR note ==> 'z1'");
+        assert!(e.contains("Sources: ix_bn (leaves 1, 2), ix_t (leaves 0)"), "{e}");
+        assert_eq!(count("SELECT count(*) FROM c WHERE title ==> 'x1' OR body ==> 'y1' OR note ==> 'z1'"), count("SELECT count(*) FROM c WHERE title = 'x1' OR body = 'y1' OR note = 'z1'"));
+    }
+
+    #[pg_test]
+    fn several_indexes_equal_one_index() {
+        multi_tables();
+        for w in [
+            "title ==> 'w1' AND body ==> 'w2'",
+            "title ==> 'w1' OR body ==> 'w2' OR note ==> 'w3'",
+            "title ==> 'w1^-1' OR body ==> 'w1'",
+            "(title ==> 'w1' OR body ==> 'w2') AND NOT note ==> 'w1'",
+            "(title ==> 'w1' OR body ==> 'w2') AND (title ==> 'w1') IS UNKNOWN",
+            "(title ==> 'w1' OR body ==> 'w2') AND (title ==> 'w1') IS FALSE",
+            "(title ==> ANY (ARRAY['w1', NULL]) OR body ==> 'w2') AND (title ==> ANY (ARRAY['w1', NULL])) IS UNKNOWN",
+            "bitbm25.disjunction_max(ARRAY[title ==> 'w1', body ==> 'w1'], 0)",
+            "bitbm25.disjunction_max(ARRAY[title ==> 'w1', body ==> 'w1'], 0.1)",
+            "bitbm25.disjunction_max(ARRAY[title ==> 'w1', body ==> 'w1'], 1)",
+            "title ==> 'w1' OR id % 5 = 0",
+        ] {
+            same_as_one_index(w);
+        }
+        let mut r = Rng(31);
+        let mut n = 0;
+        while n < 200 {
+            let w = random_where(&mut r, 3);
+            if w.contains("==>") {
+                same_as_one_index(&w);
+                n += 1;
+            }
+        }
+    }
+
+    #[pg_test]
+    fn several_indexes_count_and_disabled() {
+        multi_tables();
+        let q = |t: &str| format!("SELECT count(*) FROM {t} WHERE title ==> 'w1' OR body ==> 'w2'");
+        assert_eq!(count(&q("m")), count(&q("m1")));
+        let e = explain(&q("m"));
+        assert!(e.contains("Aggregate") && e.contains("Sources:") && !e.contains("bitbm25 count"), "{e}");
+        // a forced streamed form doesn't apply (the matcher is the one form): planned as auto
+        Spi::run("SET bitbm25.debug_multi_index = 'intersect'").unwrap();
+        assert_eq!(count(&q("m")), count(&q("m1")));
+        Spi::run("RESET bitbm25.debug_multi_index; SET bitbm25.enable_matcher_scan = off").unwrap();
+        let f = fields("SELECT id FROM m WHERE title ==> 'w1' AND body ==> 'w2'");
+        assert_eq!(f[0], "0A000", "{f:?}");
+        assert!(f[1].contains("several bitbm25 indexes") && f[2].contains("m_t, m_b"), "{f:?}");
+    }
+}

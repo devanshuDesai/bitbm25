@@ -46,7 +46,7 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [weight-out-of-range](weight-out-of-range.md) | 22003 | A query weight is not finite or out of range |
 | [score-unbound](score-unbound.md) | 0A000 | A bitbm25 |
 | [matcher-scan-disabled](matcher-scan-disabled.md) | 0A000 | A ==> sits under OR beside a restriction the index doesn't evaluate (or only inside such a restriction), so every row may match, and bitbm25 |
-| [leaves-on-several-indexes](leaves-on-several-indexes.md) | 0A000 | The query searches columns that no single bitbm25 index covers together |
+| [leaves-on-several-indexes](leaves-on-several-indexes.md) | 0A000 | Retired: a query over several indexes now plans a matcher scan |
 | [not-supported-yet](not-supported-yet.md) | 0A000 | A construct a later version of pg_bitbm25 adds |
 | [merge-memory-budget](merge-memory-budget.md) | 53200 | A segment merge needs more memory than maintenance_work_mem |
 | [numeric-needs-typmod](numeric-needs-typmod.md) | 22023 | A numeric column without numeric(p,s) |
