@@ -3696,6 +3696,58 @@ mod v7 {
         assert_eq!(seg.verify().err().map(|e| e.kind()), Some(io::ErrorKind::InvalidData));
     }
 
+    /// Wide numerics in a covered column: blocks whose summaries mix narrow and wide (a narrow
+    /// min and a wide max, and the reverse) filter exactly whatever the constant (on, between and
+    /// past them); wide bytes made unreadable, every checksum recomputed, fail `verify` with
+    /// InvalidData and never panic a search.
+    #[test]
+    fn wide_numeric_columns() {
+        use crate::{CmpOp, ColumnKind, ColumnSpec, Filter, Pred, Query};
+        let schema = Schema::new(SchemaId::default(), vec![crate::FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(ColumnKind::Numeric { scale: 2 }, false)]);
+        let num = |t: &str| Value::numeric_from_text(t, Some(2)).unwrap();
+        let huge = |k: usize, neg: bool| num(&format!("{}{k}{}", if neg { "-" } else { "" }, "0".repeat(45)));
+        // block 0: narrow, one wide max; block 1: wide, one narrow min; block 2: narrow; block 3: wide negatives
+        let values: Vec<Value<'static>> = (0..256usize)
+            .map(|i| match i / 64 {
+                0 if i == 10 => huge(5, false),
+                0 => num(&format!("{i}.25")),
+                1 if i == 70 => num("-3.50"),
+                1 => huge(i % 9 + 1, false),
+                2 => num(&format!("-{i}")),
+                _ => huge(i % 7 + 1, true),
+            })
+            .collect();
+        let mut o = BuildOptions::default();
+        (o.schema, o.analyzer) = (Some(schema.clone()), Analyzer::whitespace());
+        let mut b = Builder::new(o).unwrap();
+        for (i, v) in values.iter().enumerate() {
+            b.add_row(i as u64, &[Some(TextValue::One("a"))], std::slice::from_ref(v)).unwrap();
+        }
+        let seg = b.finish().unwrap();
+        let rows: Vec<oracle::Row> = values.iter().enumerate().map(|(i, v)| oracle::Row { id: i as u64, texts: vec![Some(vec!["a".into()])], values: vec![v.clone()], excluded: false }).collect();
+        let consts = [num("-3.50"), num("10.25"), num("0"), huge(5, false), huge(1, false), huge(9, false), num(&format!("9{}", "9".repeat(60))), huge(1, true), huge(7, true), num("-200")];
+        for c in &consts {
+            for op in [CmpOp::Lt, CmpOp::Le, CmpOp::Eq, CmpOp::Ge, CmpOp::Gt, CmpOp::Ne] {
+                let p = Pred::And(vec![Pred::Leaf { field: 0, query: Query::Term("a".into()), weight: crate::Weighting::Bm25 }, Pred::Filter(Filter::Cmp { col: 0, op, value: c.clone() })]);
+                let got = Search::new(vec![Part::new(seg.clone(), None)], p.clone()).unwrap().count(&mut AllVisible).unwrap();
+                assert_eq!(got, oracle::search(&rows, &schema, &p, &[]).len() as u64, "{op:?} {c:?}");
+            }
+        }
+        // the first wide value's exponent set past Postgres's limit, checksums recomputed
+        let mut w = bytes_of(&seg);
+        let (off, len) = sections_of(&w, &[S_COL_VALS])[0];
+        let bytes = bytemuck_bytes(&mut w);
+        let at = (off..off + len).find(|&i| bytes[i] == 14).expect("a wide value");
+        bytes[at + 6..at + 10].copy_from_slice(&((i32::MAX as u32) ^ 0x8000_0000).to_be_bytes());
+        reseal(&mut w);
+        let bad = reopen(w).expect("opening reads no value");
+        assert_eq!(bad.verify().err().map(|e| e.kind()), Some(io::ErrorKind::InvalidData));
+        assert!(bad.verify_deep().is_err());
+        let p = Pred::Filter(Filter::Cmp { col: 0, op: CmpOp::Gt, value: num("0") });
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Search::new(vec![Part::new(bad.clone(), None)], p).unwrap().count(&mut AllVisible)));
+        assert!(r.is_ok(), "a search over the unverified bytes panicked");
+    }
+
     /// `verify` is what runs on open: checksums and columns, no work per term or posting (a fixed
     /// budget: no term walked, no varint read), while `verify_deep` walks every term.
     #[test]

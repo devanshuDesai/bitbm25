@@ -530,7 +530,7 @@ mod aggs {
         let num = one_col(K::Numeric { scale: 2 }, false, vec![Value::Numeric(Decimal::Finite { digits: 100, scale: 2 }), Value::Numeric(Decimal::Finite { digits: 100, scale: 2 }), Value::Numeric(Decimal::Finite { digits: 250, scale: 2 })]);
         let st = state(&num, Agg::SumDistinct(0));
         assert_eq!((st.count, st.distinct), (2, Some(2)));
-        assert_eq!(st.sum, Some(Sum::Exact(BigSum { negative: false, magnitude: vec![0x01, 0x5e], scale: 2, ..Default::default() })));
+        assert_eq!(st.sum, Some(Sum::Exact(BigSum { negative: false, magnitude: vec![0x01, 0x5e], scale: 2, fixed_scale: true, ..Default::default() })));
     }
 
     #[test]
@@ -540,14 +540,14 @@ mod aggs {
         assert_eq!(st.count, 3);
         let (sx, sxx) = st.moments.unwrap();
         let big = |x: u128| x.to_be_bytes().iter().copied().skip_while(|b| *b == 0).collect::<Vec<u8>>();
-        assert_eq!(sx, Sum::Exact(BigSum { magnitude: big(2 * i64::MAX as u128 - 1), ..Default::default() }));
+        assert_eq!(sx, Sum::Exact(BigSum { magnitude: big(2 * i64::MAX as u128 - 1), fixed_scale: true, ..Default::default() }));
         // 2·(2^63 − 1)² + 1
         let sq: u128 = 2 * (i64::MAX as u128) * (i64::MAX as u128) + 1;
-        assert_eq!(sxx, Sum::Exact(BigSum { magnitude: big(sq), ..Default::default() }));
+        assert_eq!(sxx, Sum::Exact(BigSum { magnitude: big(sq), fixed_scale: true, ..Default::default() }));
         let n = one_col(K::Numeric { scale: 2 }, false, vec![Value::Numeric(Decimal::Finite { digits: -150, scale: 2 }), Value::Numeric(Decimal::NaN)]);
         let (sx, sxx) = state(&n, Agg::Moments(0)).moments.unwrap();
-        assert_eq!(sx, Sum::Exact(BigSum { negative: true, magnitude: vec![150], scale: 2, nan: 1, ..Default::default() }));
-        assert_eq!(sxx, Sum::Exact(BigSum { negative: false, magnitude: vec![0x57, 0xe4], scale: 4, nan: 1, ..Default::default() }));
+        assert_eq!(sx, Sum::Exact(BigSum { negative: true, magnitude: vec![150], scale: 2, nan: 1, fixed_scale: true, ..Default::default() }));
+        assert_eq!(sxx, Sum::Exact(BigSum { negative: false, magnitude: vec![0x57, 0xe4], scale: 4, nan: 1, fixed_scale: true, ..Default::default() }));
     }
 
     #[test]

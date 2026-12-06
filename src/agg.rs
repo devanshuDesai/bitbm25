@@ -621,6 +621,10 @@ pub struct BigSum {
     pub nan: u64,
     pub pos_inf: u64,
     pub neg_inf: u64,
+    /// The scale is the column's (integers, `numeric(p,s)`), not the data's: only such sums
+    /// subtract. False by default, so a sum built elsewhere refuses to subtract rather than show
+    /// another display scale.
+    pub fixed_scale: bool,
 }
 
 impl AggOutput {
@@ -654,12 +658,15 @@ impl AggOutput {
                     if a.scale != b.scale {
                         return Err(bad_input("subtracting sums of another scale"));
                     }
+                    if !a.fixed_scale || !b.fixed_scale {
+                        return Err(bad_input("a sum whose scale comes from its values doesn't subtract: compute it again"));
+                    }
                     let mut big = a.big();
                     let mut minus = b.big();
                     minus.neg = !minus.neg && !minus.mag.is_empty();
                     big.add(&minus);
                     let sub = |x: u64, y: u64| x.checked_sub(y).ok_or_else(|| bad_input("subtracting more specials than a sum has"));
-                    *a = BigSum { negative: big.neg, magnitude: big.big_endian(), scale: a.scale, nan: sub(a.nan, b.nan)?, pos_inf: sub(a.pos_inf, b.pos_inf)?, neg_inf: sub(a.neg_inf, b.neg_inf)? };
+                    *a = BigSum { negative: big.neg, magnitude: big.big_endian(), scale: a.scale, nan: sub(a.nan, b.nan)?, pos_inf: sub(a.pos_inf, b.pos_inf)?, neg_inf: sub(a.neg_inf, b.neg_inf)?, fixed_scale: true };
                 }
                 if s.count == 0 {
                     s.sum = None;
@@ -837,11 +844,73 @@ pub(crate) struct Acc {
     min: Option<(u64, Value<'static>)>,
     max: Option<(u64, Value<'static>)>,
     big: Big,
+    wide: Option<Box<WideSum>>, // wide numerics' share of the sum, once one arrives
     float: bool,
     nan: u64,
     pinf: u64,
     ninf: u64,
     ext: Option<Box<Ext>>, // what the aggregates beyond count, sum, min and max keep
+    corrupt: bool, // a value the sum can't take at the column's scale (only from unverified bytes)
+}
+
+/// Wide numerics' share of a sum: base-10⁹ limbs at the column's scale, little-endian. A value
+/// adds at most ±(10⁹ − 1) to each limb, so the limbs carry only when the sum is read, or every
+/// 9 × 10⁹ adds (9 × 10⁹ × 10⁹ < i64::MAX): linear in each value's digits whatever the signs.
+#[derive(Clone, Debug, Default)]
+struct WideSum {
+    limbs: Vec<i64>,
+    adds: u64,
+}
+
+impl WideSum {
+    const POW10: [i64; 9] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000];
+
+    /// Adds ±(ASCII `digits`) × 10^`zeros`.
+    fn add(&mut self, neg: bool, digits: &[u8], zeros: usize) {
+        let top = (zeros + digits.len() - 1) / 9;
+        if self.limbs.len() <= top {
+            self.limbs.resize(top + 1, 0);
+        }
+        // from the least significant digit, a limb's digits summed before it is touched
+        let sign = if neg { -1 } else { 1 };
+        let (mut pos, mut limb, mut part) = (zeros, zeros / 9, 0i64);
+        for &c in digits.iter().rev() {
+            if pos / 9 != limb {
+                self.limbs[limb] += sign * part;
+                (limb, part) = (pos / 9, 0);
+            }
+            part += (c - b'0') as i64 * Self::POW10[pos % 9];
+            pos += 1;
+        }
+        self.limbs[limb] += sign * part;
+        self.adds += 1;
+        if self.adds >= 9_000_000_000 {
+            self.normalize();
+        }
+    }
+
+    /// Carries: every limb but the top one back in [0, 10⁹).
+    fn normalize(&mut self) {
+        let mut carry = 0i64;
+        for l in &mut self.limbs {
+            let v = *l + carry;
+            (*l, carry) = (v.rem_euclid(1_000_000_000), v.div_euclid(1_000_000_000));
+        }
+        if carry != 0 {
+            self.limbs.push(carry); // the top limb keeps the sign, and any size an i64 holds
+        }
+        self.adds = 0;
+    }
+
+    /// The sum as a binary integer, once (O(m²) in its digits).
+    fn big(&self) -> Big {
+        let mut b = Big::default();
+        for &l in self.limbs.iter().rev() {
+            b.mul_small(1_000_000_000);
+            b.add(&Big::of_i128(l as i128));
+        }
+        b
+    }
 }
 
 /// The states of the aggregates beyond count, sum, min and max.
@@ -859,9 +928,10 @@ pub(crate) struct Ext {
 }
 
 impl Acc {
-    /// Adds `v` (row `id`'s); returns how the heap bytes the state keeps changed (a new min or max
-    /// replacing the old).
-    pub(crate) fn add(&mut self, id: u64, v: &Value<'static>, scale: i16) -> isize {
+    /// Adds `v` (row `id`): counted, compared for min and max, and with `sum` (the column's
+    /// scale, for the aggregates that sum) folded into the sum; returns how the heap bytes the
+    /// state keeps changed (a new min or max replacing the old).
+    pub(crate) fn add(&mut self, id: u64, v: &Value<'static>, sum: Option<i16>) -> isize {
         if *v == Value::Null {
             return 0;
         }
@@ -881,18 +951,22 @@ impl Acc {
             kept += heap(v) as isize - self.max.as_ref().map_or(0, |m| heap(&m.1)) as isize;
             self.max = Some((id, v.clone()));
         }
+        let Some(scale) = sum else { return kept };
         match *v {
             Value::Int(i) => self.big.add(&Big::of_i128(i as i128)),
             Value::Numeric(Decimal::Finite { digits, scale: s }) => {
-                // values fit their column's scale (`verify` checks stored ones)
+                // values fit their column's scale (`fits`, `verify`); one that doesn't is an error
                 if s <= scale {
                     let mut b = Big::of_i128(digits);
                     for _ in s..scale {
                         b.mul_small(10);
                     }
                     self.big.add(&b);
+                } else {
+                    self.corrupt = true;
                 }
             }
+            Value::WideNumeric(ref w) => self.add_wide(w, scale),
             Value::Numeric(Decimal::NaN) => self.nan += 1,
             Value::Numeric(Decimal::PosInf) => self.pinf += 1,
             Value::Numeric(Decimal::NegInf) => self.ninf += 1,
@@ -1018,7 +1092,8 @@ impl Acc {
                 self.count += 1;
                 0
             }
-            Agg::Count(Some(_)) | Agg::Sum(_) | Agg::Min(_) | Agg::Max(_) | Agg::Avg(_) => self.add(id, v, scale),
+            Agg::Count(Some(_)) | Agg::Min(_) | Agg::Max(_) => self.add(id, v, None),
+            Agg::Sum(_) | Agg::Avg(_) => self.add(id, v, Some(scale)),
             Agg::Filtered(inner, _) => self.take(inner, id, v, scale, sort),
             Agg::Collect { order, limit, .. } => {
                 self.count += (*v != Value::Null) as u64;
@@ -1052,7 +1127,7 @@ impl Acc {
                 }
                 kept += c.len() as isize + 48;
                 e.seen.insert(c);
-                kept + self.add(id, v, scale)
+                kept + self.add(id, v, (!matches!(a, Agg::CountDistinct(_))).then_some(scale))
             }
             Agg::BoolAnd(_) | Agg::BoolOr(_) => {
                 self.count += 1;
@@ -1063,7 +1138,7 @@ impl Acc {
                 kept
             }
             Agg::Moments(_) => {
-                let kept = self.add(id, v, scale);
+                let kept = self.add(id, v, Some(scale));
                 let (e, more) = self.ext();
                 if let Some(x) = Acc::exact(v, scale) {
                     let mut sq = std::mem::take(&mut e.square);
@@ -1106,6 +1181,19 @@ impl Acc {
         }
     }
 
+    /// A wide numeric's share of the sum, out of line so narrow sums keep `add` small.
+    #[cold]
+    #[inline(never)]
+    fn add_wide(&mut self, w: &[u8], scale: i16) {
+        match crate::value::wide_parts(w) {
+            Some((neg, digits, exp, _)) => match usize::try_from(exp as i64 - digits.len() as i64 + scale as i64) {
+                Ok(zeros) => self.wide.get_or_insert_default().add(neg, &digits, zeros),
+                Err(_) => self.corrupt = true,
+            },
+            None => self.corrupt = true,
+        }
+    }
+
     pub(crate) fn sum(&self, scale: i16) -> Option<Sum> {
         if self.count == 0 {
             return None;
@@ -1122,7 +1210,14 @@ impl Acc {
             };
             return Some(Sum::Float(v));
         }
-        Some(Sum::Exact(BigSum { negative: self.big.neg, magnitude: self.big.big_endian(), scale, nan: self.nan, pos_inf: self.pinf, neg_inf: self.ninf }))
+        // the wide share, if any, joins a copy; narrow-only sums read the accumulator as is
+        let joined = self.wide.as_ref().map(|w| {
+            let mut big = self.big.clone();
+            big.add(&w.big());
+            big
+        });
+        let big = joined.as_ref().unwrap_or(&self.big);
+        Some(Sum::Exact(BigSum { negative: big.neg, magnitude: big.big_endian(), scale, nan: self.nan, pos_inf: self.pinf, neg_inf: self.ninf, fixed_scale: true }))
     }
 }
 
@@ -1194,7 +1289,8 @@ mod reference {
                         let nonnull: Vec<&(u64, Value<'static>)> = vals.iter().filter(|v| v.1 != Value::Null).collect();
                         let acc_of = |vs: &[&(u64, Value<'static>)]| {
                             let mut acc = Acc::default();
-                            vs.iter().for_each(|(id, v)| { acc.add(*id, v, sc); });
+                            let summing = matches!(base, Agg::Sum(_) | Agg::Avg(_) | Agg::SumDistinct(_) | Agg::AvgDistinct(_) | Agg::Moments(_));
+                            vs.iter().for_each(|(id, v)| { acc.add(*id, v, summing.then_some(sc)); });
                             acc
                         };
                         Ok(match base {
@@ -1235,7 +1331,7 @@ mod reference {
                                         sq.add(&x.mul(&x));
                                     }
                                 }
-                                let moments = acc.sum(sc).map(|x| (x, Sum::Exact(BigSum { negative: false, magnitude: sq.big_endian(), scale: sc * 2, nan: acc.nan, pos_inf: acc.pinf, neg_inf: acc.ninf })));
+                                let moments = acc.sum(sc).map(|x| (x, Sum::Exact(BigSum { negative: false, magnitude: sq.big_endian(), scale: sc * 2, nan: acc.nan, pos_inf: acc.pinf, neg_inf: acc.ninf, fixed_scale: true })));
                                 AggState { count: nonnull.len() as u64, moments, ..Default::default() }
                             }
                             Agg::Facet(_) => {
@@ -1285,7 +1381,7 @@ mod reference {
 
         fn fsum(xs: &[f64]) -> f64 {
                 let mut a = Acc::default();
-                xs.iter().for_each(|&x| { a.add(0, &Value::Float(x), 0); });
+                xs.iter().for_each(|&x| { a.add(0, &Value::Float(x), Some(0)); });
                 match a.sum(0) {
                     Some(Sum::Float(v)) => v,
                     s => panic!("{s:?}"),
@@ -1327,22 +1423,35 @@ pub(crate) fn canon(v: &Value) -> Vec<u8> {
     b
 }
 
+/// A finite decimal's group bytes: tag 3, then digits and scale with trailing zeros dropped (zero
+/// at scale 0).
+fn canon_decimal(digits: i128, scale: i32, b: &mut Vec<u8>) {
+    let (mut d, mut s) = (digits, scale);
+    while d != 0 && d % 10 == 0 {
+        (d, s) = (d / 10, s - 1);
+    }
+    if d == 0 {
+        s = 0;
+    }
+    b.push(3);
+    b.extend_from_slice(&d.to_le_bytes());
+    b.extend_from_slice(&s.to_le_bytes());
+}
+
 pub(crate) fn canon_into(v: &Value, b: &mut Vec<u8>) {
     match v {
         Value::Float(f) if f.is_nan() => Value::Float(f64::NAN).encode(b),
         Value::Float(f) if *f == 0.0 => Value::Float(0.0).encode(b),
-        Value::Numeric(Decimal::Finite { digits, scale }) => {
-            let (mut d, mut s) = (*digits, *scale as i32);
-            while d != 0 && d % 10 == 0 {
-                (d, s) = (d / 10, s - 1);
+        Value::Numeric(Decimal::Finite { digits, scale }) => canon_decimal(*digits, *scale as i32, b),
+        // A wide value a Decimal holds (trailing zeros dropped) groups with that Decimal; any other
+        // takes its order key after two 0xFF bytes, which no tag (a decimal's is 3) starts with.
+        Value::WideNumeric(w) => match crate::value::wide_as_decimal(w) {
+            Some((d, s)) => canon_decimal(d, s, b),
+            None => {
+                b.extend([0xFF, 0xFF]);
+                b.extend_from_slice(&w[..w.len().saturating_sub(2)]);
             }
-            if d == 0 {
-                s = 0;
-            }
-            b.push(3);
-            b.extend_from_slice(&d.to_le_bytes());
-            b.extend_from_slice(&s.to_le_bytes());
-        }
+        },
         Value::Range(r) if r.flags.empty => b.extend([12, 1]), // every empty range is one
         Value::Range(r) => {
             let f = r.flags;
@@ -1602,7 +1711,8 @@ impl Groups {
             match a {
                 // 0a's aggregates, straight (the common case)
                 Agg::Count(None) => acc.count += 1,
-                Agg::Count(Some(c)) | Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => grew += acc.add(id, &value(*c), scale),
+                Agg::Count(Some(c)) | Agg::Min(c) | Agg::Max(c) => grew += acc.add(id, &value(*c), None),
+                Agg::Sum(c) | Agg::Avg(c) => grew += acc.add(id, &value(*c), Some(scale)),
                 // a dictionary-coded column: counted by code
                 // (a FILTERed one is `Agg::Filtered`, below; `pass` guards this arm anyway)
                 Agg::Facet(c) | Agg::CountDistinct(c) if pass(i) && acc.take_codes(a, part, &mut |f| codes(*c, f)).map(|k| grew += k).is_some() => {}
@@ -1649,7 +1759,11 @@ impl Groups {
         let (aggs, scales) = (self.aggs, self.scales);
         let groups = groups
             .into_iter()
-            .map(|e| Ok(Group { key: e.key, rows: e.rows, states: aggs.iter().zip(e.accs).zip(&scales).map(|((a, acc), &scale)| state(a, acc, scale)).collect::<io::Result<_>>()? }))
+            .map(|e| Ok(Group { key: e.key, rows: e.rows, states: aggs.iter().zip(e.accs).zip(&scales).map(|((a, acc), &scale)| match acc.corrupt {
+                // a corrupt accumulator is found as the output is built: no pass of its own
+                true => Err(crate::refused(io::ErrorKind::InvalidData, "index-corrupt", "a numeric value doesn't fit its column's scale", None)),
+                false => state(a, acc, scale),
+            }).collect::<io::Result<_>>()? }))
             .collect::<io::Result<_>>()?;
         Ok(AggOutput { groups })
     }
@@ -1688,7 +1802,7 @@ pub(crate) fn state(a: &Agg, mut acc: Acc, scale: i16) -> io::Result<AggState> {
         Agg::BoolAnd(_) | Agg::BoolOr(_) => AggState { count: acc.count, bools: (acc.count > 0).then_some(ext.bools), ..Default::default() },
         Agg::Moments(_) => {
             let moments = acc.sum(scale).map(|x| {
-                let sq = BigSum { negative: false, magnitude: ext.square.big_endian(), scale: scale.saturating_mul(2), nan: acc.nan, pos_inf: acc.pinf, neg_inf: acc.ninf };
+                let sq = BigSum { negative: false, magnitude: ext.square.big_endian(), scale: scale.saturating_mul(2), nan: acc.nan, pos_inf: acc.pinf, neg_inf: acc.ninf, fixed_scale: true };
                 (x, Sum::Exact(sq))
             });
             AggState { count: acc.count, moments, ..Default::default() }
@@ -1769,5 +1883,57 @@ impl BigSum {
             mag.push(chunk.iter().fold(0u32, |a, &b| a << 8 | b as u32));
         }
         Big { neg: self.negative, mag: Big::trim(mag) }
+    }
+}
+
+#[cfg(test)]
+mod wide_tests {
+    use super::*;
+
+    fn num(t: &str, scale: i16) -> Value<'static> {
+        Value::numeric_from_text(t, Some(scale)).unwrap()
+    }
+
+    /// A value the sum can't take at its column's scale (only from bytes `verify` refuses) fails
+    /// the aggregate, never drops out of it; `count`, `min` and `max` don't fold at all.
+    #[test]
+    fn unsummable_values_are_errors() {
+        for v in [Value::Numeric(Decimal::Finite { digits: 15, scale: 1 }), num(&format!("1{}.5", "0".repeat(45)), 1)] {
+            let run = |aggs: Vec<Agg>| {
+                let mut g = Groups::new(aggs, &|_| 0, false, usize::MAX);
+                let mut key = Vec::new();
+                g.add(1, 0, KeyIn::Values(&mut key), &|_| v.clone(), &|_| true, &|_| 0.0, &|_, _| None).unwrap();
+                g.finish(&|_, _, _| Value::Null)
+            };
+            assert!(run(vec![Agg::Sum(0)]).is_err(), "{v:?}");
+            assert!(run(vec![Agg::Count(Some(0)), Agg::Min(0), Agg::Max(0)]).is_ok(), "{v:?}");
+        }
+    }
+
+    /// Wide sums carry late: one huge value, then many alternating ±10^40 values, cost each
+    /// value's own digits, and come out exact.
+    #[test]
+    fn wide_sums_with_mixed_signs() {
+        let mut acc = Acc::default();
+        acc.add(0, &num(&format!("1{}", "0".repeat(5_000)), 0), Some(0));
+        for i in 0..2_000u64 {
+            let t = format!("{}1{}", if i % 2 == 0 { "" } else { "-" }, "0".repeat(40));
+            acc.add(i + 1, &num(&t, 0), Some(0));
+        }
+        acc.add(9_999, &num(&format!("-{}", "9".repeat(60)), 0), Some(0));
+        let Some(Sum::Exact(s)) = acc.sum(0) else { panic!() };
+        // 10^5000 − (10^60 − 1)
+        let mut want = Big::of_i128(1);
+        for _ in 0..5_000 {
+            want.mul_small(10);
+        }
+        let mut minus = Big::of_i128(1);
+        for _ in 0..60 {
+            minus.mul_small(10);
+        }
+        minus.add(&Big::of_i128(-1));
+        minus.neg = true;
+        want.add(&minus);
+        assert_eq!((s.negative, s.magnitude), (false, want.big_endian()));
     }
 }
