@@ -38,6 +38,9 @@ python3 bench/det/ab.py 6 'ONLY=covered SEG=/x/v2.seg /x/old corpus.txt 250000 q
                           'ONLY=covered SEG=/x/v2.seg /x/new corpus.txt 250000 q.tsv'
 ```
 
+A leading `STDIN=<path>` word gives the command that file as its standard input (popped like a
+`VAR=value` word, not put in the environment): `'STDIN=w.sql /x/bin/postgres --single -D /x/data gate'`.
+
 `ab.py REPS A B [OPEN_A OPEN_B]`: two more commands, doing only the setup (opening the index,
 say), have their medians subtracted, so a ratio is the workload's own. Build A and B from their own
 commits, copy each binary aside (`cargo` reuses `target/`), and give the commands absolute paths.
