@@ -711,6 +711,7 @@ impl Search {
         // keys whose equal values are one value (no -0.0, 1.0 vs 1.00, ...): their canonical bytes
         // stand for them, a dictionary-coded keyword's taken from its code (memoized per part)
         let exact = keys.iter().all(|k| matches!(k, GroupKey::Column(c) if !self.columns[*c as usize].multi && matches!(self.columns[*c as usize].kind, ColumnKind::Int | ColumnKind::Bool | ColumnKind::Uuid | ColumnKind::Date | ColumnKind::Timestamp | ColumnKind::TimestampTz | ColumnKind::Keyword)));
+        let dict_keys: Vec<bool> = views.iter().map(|(idx, _)| exact && keys.iter().any(|k| idx.columns.get(k.col() as usize).is_some_and(column::ColumnData::is_dict))).collect(); // per part
         let memo: std::cell::RefCell<Vec<Option<Vec<Option<Box<[u8]>>>>>> = std::cell::RefCell::new(vec![None; views.len() * keys.len()]);
         let key_bytes: std::cell::RefCell<Vec<u8>> = Default::default();
         // encoded scalar columns the aggregates and keys read: each block's codes unpacked at once
@@ -742,8 +743,7 @@ impl Search {
             let pass = |i: usize| per_agg[i].iter().all(|&f| masks[f][part][row >> 6] >> (row & 63) & 1 == 1);
             let score = |id: u64| scores.get(&id).copied().unwrap_or(0.0);
             let codes = |c: u16, f: &mut dyn FnMut(Option<u64>)| idx.columns.get(c as usize).and_then(|col| col.dict_codes(row, f));
-            let dict_key = exact && keys.iter().any(|k| idx.columns.get(k.col() as usize).is_some_and(column::ColumnData::is_dict));
-            let r = if dict_key {
+            let r = if dict_keys[part] {
                 let mut bytes = key_bytes.borrow_mut();
                 bytes.clear();
                 let mut memo = memo.borrow_mut();

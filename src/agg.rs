@@ -699,6 +699,8 @@ pub(crate) struct Big {
 }
 
 impl Big {
+    /// |a| + |b| into a new vector (`add_signed`'s reference in tests).
+    #[cfg(test)]
     fn mag_add(a: &[u32], b: &[u32]) -> Vec<u32> {
         let (mut out, mut carry) = (Vec::with_capacity(a.len().max(b.len()) + 1), 0u64);
         for i in 0..a.len().max(b.len()) {
@@ -712,7 +714,8 @@ impl Big {
         out
     }
 
-    /// a - b, given |a| >= |b|.
+    /// a - b, given |a| >= |b| (as `mag_add`).
+    #[cfg(test)]
     fn mag_sub(a: &[u32], b: &[u32]) -> Vec<u32> {
         let (mut out, mut borrow) = (Vec::with_capacity(a.len()), 0i64);
         for i in 0..a.len() {
@@ -738,13 +741,55 @@ impl Big {
     }
 
     fn add(&mut self, o: &Big) {
-        if self.neg == o.neg {
-            self.mag = Big::mag_add(&self.mag, &o.mag);
-        } else if Big::mag_cmp(&self.mag, &o.mag) != Ordering::Less {
-            self.mag = Big::mag_sub(&self.mag, &o.mag);
+        self.add_signed(o.neg, &o.mag);
+    }
+
+    /// Adds `v` (no limbs made for it).
+    fn add_i128(&mut self, v: i128) {
+        let m = v.unsigned_abs();
+        let limbs = [m as u32, (m >> 32) as u32, (m >> 64) as u32, (m >> 96) as u32];
+        let n = 4 - limbs.iter().rev().take_while(|&&l| l == 0).count();
+        self.add_signed(v < 0, &limbs[..n]);
+    }
+
+    /// Adds ±`b` (limbs as `mag`'s) in place: `mag_add` and `mag_sub` without a new vector.
+    fn add_signed(&mut self, neg: bool, b: &[u32]) {
+        let a = &mut self.mag;
+        if self.neg == neg {
+            if a.len() < b.len() {
+                a.resize(b.len(), 0);
+            }
+            let mut carry = 0u64;
+            for (i, x) in a.iter_mut().enumerate() {
+                if i >= b.len() && carry == 0 {
+                    break;
+                }
+                let s = *x as u64 + *b.get(i).unwrap_or(&0) as u64 + carry;
+                (*x, carry) = (s as u32, s >> 32);
+            }
+            if carry > 0 {
+                a.push(carry as u32);
+            }
         } else {
-            self.mag = Big::mag_sub(&o.mag, &self.mag);
-            self.neg = o.neg;
+            // the smaller magnitude from the larger, which gives the sign
+            let flip = Big::mag_cmp(a, b) == Ordering::Less;
+            if flip {
+                a.resize(b.len(), 0);
+                self.neg = neg;
+            }
+            let mut borrow = 0i64;
+            for (i, x) in a.iter_mut().enumerate() {
+                let y = *b.get(i).unwrap_or(&0) as i64;
+                if i >= b.len() && borrow == 0 {
+                    break;
+                }
+                let d = if flip { y - *x as i64 } else { *x as i64 - y } - borrow;
+                borrow = (d < 0) as i64;
+                *x = (d + (borrow << 32)) as u32;
+            }
+            while a.last() == Some(&0) {
+                a.pop();
+            }
         }
         if self.mag.is_empty() {
             self.neg = false;
@@ -1011,37 +1056,73 @@ impl Acc {
     /// Adds `v` (row `id`): counted, compared for min and max, and with `sum` (the column's
     /// scale or `RUNNING`, for the aggregates that sum) folded into the sum; returns how the heap
     /// bytes the state keeps changed (a new min or max replacing the old, a sum's cold share).
+    /// The reference's; the engine keeps only what each aggregate outputs (`keep`, `sum_in`).
+    #[cfg(any(test, feature = "oracle"))]
     pub(crate) fn add(&mut self, id: u64, v: &Value<'static>, sum: Option<i16>) -> isize {
         if *v == Value::Null {
             return 0;
         }
-        let mut kept: isize = 0;
         self.count += 1;
-        // the lowest id's value among equals, whatever order rows come in
-        let better = |cur: &Option<(u64, Value<'static>)>, want: Ordering| cur.as_ref().is_none_or(|(at, c)| match pg_cmp(v, c) {
+        let kept = self.extreme(id, v, Ordering::Less) + self.extreme(id, v, Ordering::Greater);
+        kept + sum.map_or(0, |scale| self.fold(v, scale))
+    }
+
+    /// `add` for `min` (`want` Less) or `max` (Greater): `v` counted and kept only as that one.
+    pub(crate) fn keep(&mut self, id: u64, v: &Value<'static>, want: Ordering) -> isize {
+        if *v == Value::Null {
+            return 0;
+        }
+        self.count += 1;
+        self.extreme(id, v, want)
+    }
+
+    /// `add` for the aggregates that sum: `v` counted and folded into the sum, no min or max kept.
+    pub(crate) fn sum_in(&mut self, v: &Value<'static>, scale: i16) -> isize {
+        if *v == Value::Null {
+            return 0;
+        }
+        self.count += 1;
+        self.fold(v, scale)
+    }
+
+    /// Non-NULL `v` (row `id`) as the min (`want` Less) or the max (Greater) if it is one: the
+    /// lowest id's value among equals, whatever order rows come in. Returns how the heap bytes
+    /// the state keeps changed.
+    fn extreme(&mut self, id: u64, v: &Value<'static>, want: Ordering) -> isize {
+        let cur = if want == Ordering::Less { &mut self.min } else { &mut self.max };
+        let better = cur.as_ref().is_none_or(|(at, c)| match pg_cmp(v, c) {
             Some(o) if o == want => true,
             Some(Ordering::Equal) => id < *at,
             _ => false,
         });
-        if better(&self.min, Ordering::Less) {
-            kept += heap(v) as isize - self.min.as_ref().map_or(0, |m| heap(&m.1)) as isize;
-            self.min = Some((id, v.clone()));
+        if !better {
+            return 0;
         }
-        if better(&self.max, Ordering::Greater) {
-            kept += heap(v) as isize - self.max.as_ref().map_or(0, |m| heap(&m.1)) as isize;
-            self.max = Some((id, v.clone()));
-        }
-        let Some(scale) = sum else { return kept };
+        let kept = heap(v) as isize - cur.as_ref().map_or(0, |m| heap(&m.1)) as isize;
+        *cur = Some((id, v.clone()));
+        kept
+    }
+
+    /// Non-NULL `v` folded into the sum at `scale` (the column's, or `RUNNING`); returns the heap
+    /// bytes the sum grew by.
+    fn fold(&mut self, v: &Value<'static>, scale: i16) -> isize {
+        let mut kept = 0;
         match *v {
-            Value::Int(i) => self.big.add(&Big::of_i128(i as i128)),
+            Value::Int(i) => self.big.add_i128(i as i128),
             Value::Numeric(Decimal::Finite { digits, scale: s }) => {
                 // values fit their column's scale (`fits`, `verify`); one that doesn't is an error
                 if s <= scale {
-                    let mut b = Big::of_i128(digits);
-                    for _ in s..scale {
-                        b.mul_small(10);
+                    // at the sum's scale: in an i128 when it fits (no limbs made), else limb by limb
+                    match 10i128.checked_pow((scale as i32 - s as i32) as u32).and_then(|p| digits.checked_mul(p)) {
+                        Some(x) => self.big.add_i128(x),
+                        None => {
+                            let mut b = Big::of_i128(digits);
+                            for _ in s..scale {
+                                b.mul_small(10);
+                            }
+                            self.big.add(&b);
+                        }
                     }
-                    self.big.add(&b);
                 } else {
                     kept += self.add_running(digits, s, scale);
                 }
@@ -1207,8 +1288,13 @@ impl Acc {
                 self.count += 1;
                 0
             }
-            Agg::Count(Some(_)) | Agg::Min(_) | Agg::Max(_) => self.add(id, v, None),
-            Agg::Sum(_) | Agg::Avg(_) => self.add(id, v, Some(scale)),
+            Agg::Count(Some(_)) => {
+                self.count += (*v != Value::Null) as u64;
+                0
+            }
+            Agg::Min(_) => self.keep(id, v, Ordering::Less),
+            Agg::Max(_) => self.keep(id, v, Ordering::Greater),
+            Agg::Sum(_) | Agg::Avg(_) => self.sum_in(v, scale),
             Agg::Filtered(inner, _) => self.take(inner, id, v, scale, sort),
             Agg::Collect { order, limit, .. } => {
                 self.count += (*v != Value::Null) as u64;
@@ -1258,7 +1344,13 @@ impl Acc {
                 }
                 kept += c.len() as isize + 48;
                 e.seen.insert(c);
-                kept + self.add(id, v, (!matches!(a, Agg::CountDistinct(_))).then_some(scale))
+                kept + match a {
+                    Agg::CountDistinct(_) => {
+                        self.count += 1;
+                        0
+                    }
+                    _ => self.sum_in(v, scale),
+                }
             }
             Agg::BoolAnd(_) | Agg::BoolOr(_) => {
                 self.count += 1;
@@ -1269,7 +1361,7 @@ impl Acc {
                 kept
             }
             Agg::Moments(_) => {
-                let kept = self.add(id, v, Some(scale));
+                let kept = self.sum_in(v, scale);
                 if scale == RUNNING {
                     return kept + self.add_running_square(v);
                 }
@@ -1277,9 +1369,9 @@ impl Acc {
                 let (e, mut more) = self.ext();
                 if let Some(x) = x {
                     let mut sq = std::mem::take(&mut e.square);
-                    let had = sq.mag.len();
+                    let had = sq.mag.capacity(); // its limbs grow in place: what they hold
                     sq.add(&x.mul(&x));
-                    more += 4 * (sq.mag.len() as isize - had as isize);
+                    more += 4 * (sq.mag.capacity() as isize - had as isize);
                     e.square = sq;
                 }
                 kept + more
@@ -1651,8 +1743,19 @@ pub(crate) fn canon(v: &Value) -> Vec<u8> {
 /// at scale 0).
 fn canon_decimal(digits: i128, scale: i32, b: &mut Vec<u8>) {
     let (mut d, mut s) = (digits, scale);
-    while d != 0 && d % 10 == 0 {
-        (d, s) = (d / 10, s - 1);
+    match i64::try_from(d) {
+        // the common width, divided as an i64
+        Ok(mut x) => {
+            while x != 0 && x % 10 == 0 {
+                (x, s) = (x / 10, s - 1);
+            }
+            d = x as i128;
+        }
+        Err(_) => {
+            while d != 0 && d % 10 == 0 {
+                (d, s) = (d / 10, s - 1);
+            }
+        }
     }
     if d == 0 {
         s = 0;
@@ -1734,6 +1837,7 @@ pub(crate) fn cmp_tuple(a: &[Value], b: &[Value]) -> Ordering {
 #[inline]
 fn cmp_key(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
+        (Value::Int(x), Value::Int(y)) => x.cmp(y), // as `pg_cmp`, without its call (a sort of many groups)
         (Value::Null, Value::Null) => Ordering::Equal,
         (Value::Null, _) => Ordering::Greater,
         (_, Value::Null) => Ordering::Less,
@@ -1827,16 +1931,34 @@ pub(crate) fn filters(a: &Agg) -> Vec<&crate::Pred> {
     }
 }
 
-/// The bytes charged per group beyond its key's and states' heap: the map entry, its key bytes
-/// twice (the map's and the tuple's), hash table slack.
+/// The bytes charged per group beyond its key's and states' heap (and its key bytes, charged
+/// twice: kept, and the buffer's slack): its entry, its index slot, table slack.
 const GROUP_BYTES: usize = 128;
 
-/// One group while `Search::aggregate_by` runs: the lowest id seen, its key, rows, states.
+/// One group while `Search::aggregate_by` runs: the lowest id seen, its key, rows, states, and
+/// (an indexed group's) where its key bytes are in `Groups::key_bytes`.
 struct Entry {
     id: u64,
     key: Vec<Value<'static>>,
     rows: u64,
     accs: Vec<Acc>,
+    bytes: std::ops::Range<usize>,
+}
+
+/// `Groups::index`'s hasher: its keys are hashes already (of a key's bytes, hashed once a row).
+#[derive(Default)]
+struct Prehashed(u64);
+
+impl std::hash::Hasher for Prehashed {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("the index hashes only its u64 keys")
+    }
+    fn write_u64(&mut self, h: u64) {
+        self.0 = h;
+    }
 }
 
 /// A row's group key as `Groups::add` takes it: its values, or (every key of a kind whose equal
@@ -1852,7 +1974,14 @@ pub(crate) struct Groups {
     aggs: Vec<Agg>,
     scales: Vec<i16>, // per aggregate, its column's numeric scale
     keyed: bool,
-    map: std::collections::HashMap<Vec<u8>, Entry>,
+    hasher: std::collections::hash_map::RandomState,
+    // the groups by their key's hash, so a new group costs one hash of its bytes, as a row of an
+    // old one does; a key whose hash an earlier group's key has is in `spill`, by its bytes. (The
+    // groups are the maps' values: kept in a Vec, LTO inlined `[Value]`'s drop into `Value`'s,
+    // and every `Value` dropped anywhere, a range filter's per row, cost 4 instructions more.)
+    index: std::collections::HashMap<u64, Entry, std::hash::BuildHasherDefault<Prehashed>>,
+    spill: std::collections::HashMap<Vec<u8>, Entry>,
+    key_bytes: Vec<u8>,    // the indexed groups' key bytes, end to end
     single: Option<Entry>, // the one group without keys
     scratch: Vec<u8>,      // a row's key bytes
     group_bytes: usize,    // what a new group takes beyond its key: entry, states, final outputs
@@ -1866,7 +1995,7 @@ impl Groups {
         // each percentile's output values, one per fraction, per group
         let outputs: usize = aggs.iter().map(|a| match base_agg(a) { Agg::Percentile { fractions, .. } => fractions.len() * std::mem::size_of::<Value>(), _ => 0 }).sum();
         let group_bytes = GROUP_BYTES.saturating_add(aggs.len().saturating_mul(std::mem::size_of::<Acc>())).saturating_add(outputs);
-        Groups { aggs, scales, keyed, map: Default::default(), single: None, scratch: Vec::new(), group_bytes, used: 0, budget }
+        Groups { aggs, scales, keyed, hasher: Default::default(), index: Default::default(), spill: Default::default(), key_bytes: Vec::new(), single: None, scratch: Vec::new(), group_bytes, used: 0, budget }
     }
 
     /// Charges `bytes` kept beside the groups (FILTER masks, scores) to the budget.
@@ -1893,10 +2022,10 @@ impl Groups {
             if self.single.is_none() {
                 self.reserve(self.group_bytes)?;
             }
-            self.single.get_or_insert_with(|| Entry { id, key: Vec::new(), rows: 0, accs: vec![Acc::default(); n] })
+            self.single.get_or_insert_with(|| Entry { id, key: Vec::new(), rows: 0, accs: vec![Acc::default(); n], bytes: 0..0 })
         } else {
             // the key's canonical bytes into a reused buffer (one key: no tuple framing), or as
-            // given; looked up once, a new group's bytes copied out once
+            // given; hashed once, a new group's bytes copied out once
             let mut scratch = std::mem::take(&mut self.scratch);
             let bytes: &[u8] = match &key {
                 KeyIn::Values(key) => {
@@ -1909,17 +2038,31 @@ impl Groups {
                 }
                 KeyIn::Bytes(b, _) => b,
             };
-            let g = match self.map.get_mut(bytes) {
-                Some(g) => g,
-                None => {
+            let h = std::hash::BuildHasher::hash_one(&self.hasher, bytes);
+            // its group: under its hash, in `spill` (another key has that hash), or none yet
+            let g = match self.index.get_mut(&h) {
+                Some(e) if self.key_bytes[e.bytes.clone()] == *bytes => e,
+                other if other.is_some() && self.spill.contains_key(bytes) => self.spill.get_mut(bytes).expect("found"),
+                other => {
+                    let collided = other.is_some();
                     let made = match &key {
                         KeyIn::Values(key) => (*key).clone(),
                         KeyIn::Bytes(_, make) => make(),
                     };
-                    // charged before it is kept
-                    let need = self.group_bytes + 2 * bytes.len() + made.iter().map(|v| std::mem::size_of::<Value>() + heap(v)).sum::<usize>();
+                    // charged before it is kept (a key whose hash another has: its bytes again, in `spill`)
+                    let spilled = if collided { GROUP_BYTES + bytes.len() } else { 0 };
+                    let need = self.group_bytes + 2 * bytes.len() + made.iter().map(|v| std::mem::size_of::<Value>() + heap(v)).sum::<usize>() + spilled;
                     self.reserve(need)?;
-                    self.map.entry(bytes.to_vec()).or_insert(Entry { id, key: made, rows: 0, accs: vec![Acc::default(); n] })
+                    let mut e = Entry { id, key: made, rows: 0, accs: vec![Acc::default(); n], bytes: 0..0 };
+                    match collided {
+                        true => self.spill.entry(bytes.to_vec()).or_insert(e),
+                        false => {
+                            let at = self.key_bytes.len();
+                            self.key_bytes.extend_from_slice(bytes);
+                            e.bytes = at..self.key_bytes.len();
+                            self.index.entry(h).or_insert(e)
+                        }
+                    }
                 }
             };
             self.scratch = scratch;
@@ -1938,10 +2081,12 @@ impl Groups {
         g.rows += 1;
         for (i, ((a, acc), &scale)) in self.aggs.iter().zip(&mut g.accs).zip(&self.scales).enumerate() {
             match a {
-                // 0a's aggregates, straight (the common case)
+                // 0a's aggregates, straight (the common case), each keeping only what it outputs
                 Agg::Count(None) => acc.count += 1,
-                Agg::Count(Some(c)) | Agg::Min(c) | Agg::Max(c) => grew += acc.add(id, &value(*c), None),
-                Agg::Sum(c) | Agg::Avg(c) => grew += acc.add(id, &value(*c), Some(scale)),
+                Agg::Count(Some(c)) => acc.count += (value(*c) != Value::Null) as u64,
+                Agg::Min(c) => grew += acc.keep(id, &value(*c), Ordering::Less),
+                Agg::Max(c) => grew += acc.keep(id, &value(*c), Ordering::Greater),
+                Agg::Sum(c) | Agg::Avg(c) => grew += acc.sum_in(&value(*c), scale),
                 // a dictionary-coded column: counted by code
                 // (a FILTERed one is `Agg::Filtered`, below; `pass` guards this arm anyway)
                 Agg::Facet(c) | Agg::CountDistinct(c) if pass(i) && acc.take_codes(a, part, &mut |f| codes(*c, f)).map(|k| grew += k).is_some() => {}
@@ -1972,7 +2117,7 @@ impl Groups {
     /// The output: without a key one group even over no rows; groups sorted by `cmp_tuple`.
     pub(crate) fn finish(mut self, decode: &dyn Fn(u32, u16, u64) -> Value<'static>) -> io::Result<AggOutput> {
         if self.aggs.iter().any(|a| matches!(a, Agg::Facet(_) | Agg::CountDistinct(_))) {
-            for e in self.single.iter_mut().chain(self.map.values_mut()) {
+            for e in self.single.iter_mut().chain(self.index.values_mut()).chain(self.spill.values_mut()) {
                 for (a, acc) in self.aggs.iter().zip(&mut e.accs) {
                     if let Agg::Facet(c) | Agg::CountDistinct(c) = a {
                         acc.settle(a, *c, decode);
@@ -1980,11 +2125,10 @@ impl Groups {
                 }
             }
         }
+        let mut groups: Vec<Entry> = self.index.into_values().chain(self.spill.into_values()).collect();
         if !self.keyed {
-            let one = self.single.take().unwrap_or_else(|| Entry { id: 0, key: vec![], rows: 0, accs: vec![Acc::default(); self.aggs.len()] });
-            self.map.insert(Vec::new(), one);
+            groups.push(self.single.take().unwrap_or_else(|| Entry { id: 0, key: vec![], rows: 0, accs: vec![Acc::default(); self.aggs.len()], bytes: 0..0 }));
         }
-        let mut groups: Vec<Entry> = self.map.into_values().collect();
         groups.sort_by(|a, b| cmp_tuple(&a.key, &b.key));
         let (aggs, scales) = (self.aggs, self.scales);
         // each state pushed as it is made (an `AggState` is large: no iterator adapters moving it)
@@ -2191,6 +2335,75 @@ mod wide_tests {
 
     fn num(t: &str, scale: i16) -> Value<'static> {
         Value::numeric_from_text(t, Some(scale)).unwrap()
+    }
+
+    /// `Big::add` (in place) and `add_i128` give what the allocating `mag_add` and `mag_sub` gave,
+    /// sign and limbs: up to five limbs, either sign, zero, carries and borrows through each limb.
+    #[test]
+    fn big_adds_in_place() {
+        let old = |a: &Big, o: &Big| {
+            let mut r = a.clone();
+            if r.neg == o.neg {
+                r.mag = Big::mag_add(&r.mag, &o.mag);
+            } else if Big::mag_cmp(&r.mag, &o.mag) != Ordering::Less {
+                r.mag = Big::mag_sub(&r.mag, &o.mag);
+            } else {
+                (r.mag, r.neg) = (Big::mag_sub(&o.mag, &r.mag), o.neg);
+            }
+            r.neg &= !r.mag.is_empty();
+            (r.neg, r.mag)
+        };
+        let limbs = [0u32, 1, 7, 0x8000_0000, u32::MAX];
+        let mut vals = Vec::new();
+        for n in 0..=5 {
+            for &l in &limbs {
+                for &top in &limbs[1..] {
+                    for neg in [false, true] {
+                        let mut mag = vec![l; n];
+                        if let Some(t) = mag.last_mut() {
+                            *t = top;
+                        }
+                        vals.push(Big { neg: neg && n > 0, mag });
+                    }
+                }
+            }
+        }
+        for a in &vals {
+            for b in &vals {
+                let mut got = a.clone();
+                got.add(b);
+                assert_eq!((got.neg, got.mag), old(a, b), "{a:?} + {b:?}");
+            }
+            for v in [0, 1, -1, 7 << 40, -(1 << 64), 1 << 96, u32::MAX as i128, i128::MAX, i128::MIN, i128::MIN + 1] {
+                let mut got = a.clone();
+                got.add_i128(v);
+                assert_eq!((got.neg, got.mag), old(a, &Big::of_i128(v)), "{a:?} + {v}");
+            }
+        }
+    }
+
+    /// Keys whose hashes collide stay two groups: the later one is found by its bytes (`spill`).
+    #[test]
+    fn colliding_key_hashes_stay_apart() {
+        let mut g = Groups::new(vec![Agg::Count(None)], &|_| 0, true, usize::MAX);
+        let add = |g: &mut Groups, id: u64, k: i64| g.add(id, 0, KeyIn::Values(&mut vec![Value::Int(k)]), &|_| Value::Null, &|_| true, &|_| 0.0, &|_, _| None).unwrap();
+        let hash = |g: &Groups, k: i64| {
+            let mut b = Vec::new();
+            canon_into(&Value::Int(k), &mut b);
+            std::hash::BuildHasher::hash_one(&g.hasher, &b[..])
+        };
+        add(&mut g, 1, 10);
+        add(&mut g, 2, 99);
+        // 99's group under 20's hash, as if theirs were one
+        let e = g.index.remove(&hash(&g, 99)).unwrap();
+        g.index.insert(hash(&g, 20), e);
+        for (id, k) in [(3, 20), (4, 20), (5, 10)] {
+            add(&mut g, id, k);
+        }
+        assert_eq!(g.spill.len(), 1);
+        let out = g.finish(&|_, _, _| Value::Null).unwrap();
+        let got: Vec<_> = out.groups.iter().map(|x| (x.key.clone(), x.rows)).collect();
+        assert_eq!(got, [(vec![Value::Int(10)], 2), (vec![Value::Int(20)], 2), (vec![Value::Int(99)], 1)]);
     }
 
     /// A value the sum can't take at its column's scale (only from bytes `verify` refuses) fails
