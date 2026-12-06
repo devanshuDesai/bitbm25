@@ -149,7 +149,7 @@ mod tests {
         assert!(n > 0 && n <= want, "{n} vs {want}");
     }
 
-    #[pg_test(error = "phrases (\"...\") are not supported yet")]
+    #[pg_test(error = "phrase queries need segments that store positions")]
     fn error_mapping_phrase() {
         fill(10);
         Spi::run("SELECT * FROM t WHERE body ==> '\"t1 t2\"'").unwrap();
