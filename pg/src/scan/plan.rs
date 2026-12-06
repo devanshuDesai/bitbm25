@@ -515,6 +515,7 @@ unsafe fn multi_path(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInf
     // SAFETY: the planner's structures for this relation.
     unsafe {
         let names = || cover.iter().map(|&i| name_of((*i).indexoid)).collect::<Vec<_>>().join(", ");
+        crate::scan::pred::source_number(cover.len() - 1, cover.len());
         if !ENABLE_MATCHER_SCAN.get() {
             crate::diag::Diag::new("matcher-scan-disabled", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "the matcher scan is turned off, and this query's ==> predicates need several bitbm25 indexes")
                 .detail(format!("The ==> predicates on table {} are answered by {}; a query over several indexes runs as a matcher scan.", name_of((*rte).relid), names()))

@@ -957,4 +957,49 @@ mod tests {
         assert_eq!(f[0], "0A000", "{f:?}");
         assert!(f[1].contains("several bitbm25 indexes") && f[2].contains("m_t, m_b"), "{f:?}");
     }
+
+    /// A cover past 256 indexes is refused (54000), never wrapped onto source 0 (`source` is a u8):
+    /// 256 indexes plan and answer; the 257th raises.
+    #[pg_test]
+    fn cover_past_256_indexes_is_refused() {
+        let cols = (0..257).map(|i| format!("c{i} text")).collect::<Vec<_>>().join(", ");
+        Spi::run(&format!("CREATE TABLE wide ({cols}); INSERT INTO wide (c0, c256) VALUES (NULL, 'x'), ('x', NULL)")).unwrap();
+        for i in 0..257 {
+            Spi::run(&format!("CREATE INDEX wide_{i} ON wide USING bitbm25 (c{i})")).unwrap();
+        }
+        let ors = |r: std::ops::Range<usize>| r.map(|i| format!("c{i} ==> 'x'")).collect::<Vec<_>>().join(" OR ");
+        assert_eq!(count(&format!("SELECT count(*) FROM wide WHERE {}", ors(1..257))), 1);
+        let f = fields(&format!("SELECT count(*) FROM wide WHERE {}", ors(0..257)));
+        assert_eq!(f[0], "54000", "{f:?}");
+        assert!(f[1].contains("256") && f[3].ends_with("See bitbm25 error query-too-many-leaves."), "{f:?}");
+    }
+
+    /// A rescan (a LATERAL subquery per outer row) of a several-index scan reads every source
+    /// afresh: rows and scores equal the same statement's run per outer row with constants.
+    #[pg_test]
+    fn several_indexes_rescan_per_outer_row() {
+        multi_tables();
+        Spi::run("CREATE TABLE qo (id int, a text, b text); INSERT INTO qo VALUES (1, 'w1', 'w2'), (2, 'w3', 'w4'), (3, 'w5', NULL), (4, 'w0', 'w6'), (5, 'w1', 'w2')").unwrap();
+        let rows: Vec<(i32, Option<String>, Option<String>)> = Spi::connect(|c| c.select("SELECT id, a, b FROM qo ORDER BY id", None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<String>(2).unwrap(), r.get::<String>(3).unwrap())).collect());
+        let lit = |s: &Option<String>| s.as_deref().map_or("NULL".to_string(), pgrx::spi::quote_literal);
+        // (OFFSET 0 keeps each a subquery run per outer row: pulled up, its ==> would be join clauses)
+        for (op, lim) in [("OR", " OFFSET 0"), ("AND", " OFFSET 0"), ("OR", " ORDER BY 2 DESC, 1 LIMIT 4")] {
+            let mut want = Vec::new();
+            for (o, a, b) in &rows {
+                for (id, sc) in id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM m WHERE title ==> {}::text {op} body ==> {}::text{lim}", lit(a), lit(b))) {
+                    want.push((*o, id, sc.to_bits()));
+                }
+            }
+            let got: Vec<(i32, i32, u32)> = Spi::connect(|c| {
+                c.select(&format!("SELECT o.id, s.id, s.sc FROM qo o CROSS JOIN LATERAL (SELECT id, bitbm25.score(ctid) sc FROM m WHERE title ==> o.a {op} body ==> o.b{lim}) s"), None, &[])
+                    .unwrap()
+                    .map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<i32>(2).unwrap().unwrap(), r.get::<f32>(3).unwrap().unwrap().to_bits()))
+                    .collect()
+            });
+            let (mut got, mut want) = (got, want);
+            got.sort();
+            want.sort();
+            assert_eq!(got, want, "{op}{lim}");
+        }
+    }
 }

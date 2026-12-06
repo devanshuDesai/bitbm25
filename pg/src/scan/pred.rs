@@ -242,6 +242,16 @@ fn too_many_leaves(n: usize) -> ! {
         .raise()
 }
 
+/// Source `k` of a scan (its indexes and bitmaps, `n` in all) as a plan number: past 256 is
+/// refused, never wrapped onto another source.
+pub(crate) fn source_number(k: usize, n: usize) -> u8 {
+    u8::try_from(k).unwrap_or_else(|_| {
+        crate::diag::Diag::new("query-too-many-leaves", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("a scan may combine 256 indexes; this table's restrictions need {n}"))
+            .hint("Put the searched columns in fewer bitbm25 indexes: one index holds many columns.")
+            .raise()
+    })
+}
+
 /// `n` as a plan number; one past u16 is refused, never wrapped.
 fn n16(n: usize, what: &str) -> u16 {
     u16::try_from(n).unwrap_or_else(|_| {
@@ -368,7 +378,7 @@ impl<'a> Ctx<'a> {
                 }
             };
             if let Some(t) = t {
-                found = Some((k as u8, t));
+                found = Some((source_number(k, self.others.len() + 1), t));
                 break;
             }
         }
