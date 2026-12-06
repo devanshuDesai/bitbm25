@@ -120,3 +120,46 @@ Task A13: complete (commits 1f62f3c..860876f, tests: sh -c 'cd pg && cargo pgrx 
 Task A14: t/033_lead_functions.pl written (in 1f62f3c; perl -c clean; skips without LEAD_PORT, as 030 does). NOT RUN: Lead runs in Docker (scripts/lead-fixtures.sh, planetscale/lead:1.0.6-pg18) and the Docker daemon is down on this machine; starting Docker Desktop (an 8 GB VM) is left to the user (memory: the laptop goes down under swap). So "fix our side toward Lead" is open: labels, rendering, tokenize and maybe_quote equality against Lead are unverified.
 Task A14: Ruling: the Lead tables use position_gaps 'preserve' (R34: TIN's standalone default, so bound and Lead's highlights place alike); highlights compare the first 200 matches per query and table, with default tags and with both placeholders; tokenize compares 12 option sets over 500 texts; maybe_quote ~200 words without the empty one (R33) — none.
 Task A14: complete (test written; run deferred to a session with LEAD_PORT)
+
+## Merge notes (for the agent merging part A with Query shape; A16 step 3)
+- Query::AtLeast arms to add (no wildcard arms in these matches): src/highlight.rs `Walk::query` (mark every kid, as Or), `Row::slot_tokens` (not a slot query: no positions), and in its tests `brute_marks`' `walk` (as Or); src/explain.rs `prec` (PRIMARY: renders `AT LEAST n OF [..]`), `query` (render), `node` (kind "at_least", kids), `patterns` and `expansion_terms` (recurse kids).
+- tinql::parse's signature change (ruling 25: returns the weighting): call sites pg/src/functions.rs `parse_or_raise`, pg/src/inspect.rs `explain_query`, pg/src/functions_tests.rs `explain_query_syntax_error_is_data`.
+- Pages for Query shape's functions and GUCs (`alias`, `match_bound`, `disjunction_max`, ...) in pg/docs/functions/ and lines in pg/docs/llms.txt (every_function_has_page fails otherwise; match_bound may go on internal.md, which then must name it).
+- Its error pages: a row each in pg/src/inspect.rs `ERROR_PAGES` (explain_error_pages) and in llms.txt (every_function_has_page checks every page is listed).
+- plain_plan_unchanged's golden (pg/src/functions_tests.rs PLAIN_PLAN) re-pinned if Query shape changes the plain plan's EXPLAIN text.
+- The support function already reads `bitbm25.disjunction_max(boolean[], real)` by name and `==> ANY (array)` (ScalarArrayOpExpr useOr); resolve_field doesn't know `bitbm25.alias` names yet (B0's highlight_alias_field).
+- Query shape's ruling 26 binds `==>` to match_bound in set_rel_pathlist, after expression preprocessing, so the support function never meets match_bound (R17); if that order changes, `Search::expr` needs a match_bound arm.
+
+## Final review (fresh Opus reviewer, read-only, base 6dd8b3c..3461ab2): NOT READY, 2 Critical, 4 Important, 11 Minor
+Before the review the suites were green: engine `cargo test` 360, `--features oracle` 360, pg18 386, pg17 385, isolation 8/8 + TAP PASS on 17 (and on 18 at A12).
+Final: fixed C1 (bound right sides lost their implicit casts: a `name` Const went into the text[] array; a bus error that restarts the server, from `body ==> 'postgres'::name`) — right sides now keep their casts (join aliases/group Vars expanded, nulling cleared, coerced to text if not text); the test-only `describe` prints Consts through their type's output function — review_bound_right_side_keeps_casts RED (bus error)→GREEN.
+Final: fixed C2 (translation through a set operation's or a data-modifying CTE's target list bound the document to another column's field and query) — a non-SELECT or setop query stops the translation (unbound) — review_setops_and_dml_ctes_unbound RED→GREEN.
+Final: fixed I1 (CTE levels: a CTE referenced from an unflattened subquery panicked on `roots[1]`; a CTE chain was left unbound) — query places are now `Loc { anc, lift }`: each query's ancestors and, per ancestor, its level above the call when the call is inside it; CTE owners by `ctelevelsup` along ancestors; right-side Vars lifted only to queries the call is inside — review_cte_levels RED (panic / unbound)→GREEN.
+Final: fixed I2 (previous executor/utility hooks were called as raw pointers: an ERROR longjmped over `nested()`'s finally, leaving the nesting level up, so the NOTICE stopped after the first failing utility statement) — every prev hook call goes through `pg_guard_ffi_boundary` — t/034 "and so does the one after it" RED (not ok 11)→GREEN.
+Final: fixed I3 (bound twins checked SELECT as the session user: reading through a view failed with permission-denied) — highlight twins check nothing (they read only the analysis; the executor checked the statement's tables, through a view as its owner); snippets score with df only when the caller may SELECT the field and RLS doesn't restrict it — review_bound_through_view RED (permission denied for table docs)→GREEN.
+Final: fixed I4 (explain_query's expansion counts under RLS reveal hidden rows' terms) — `count` is null under RLS — rls_hides_explain_query_statistics extended, RED→GREEN.
+Final: fixed M4, re-graded Important (a partitioned table's bitbm25 index is relkind 'I': every highlight on a partitioned table, explicit query too, bound to it and failed with not-a-bitbm25-index) — find_index skips non-RELKIND_INDEX indexes; an explicit query stays standalone, a NULL one is highlight-no-query — review_partitioned_index_skipped RED→GREEN.
+Final: found in 0b (foundation), not this piece's: `SELECT body FROM <view over a bitbm25-indexed table> WHERE id = 1` fails planning with "bogus varno: 2" (pred.rs `deparse` uses deparse_context_for, a one-relation context, for a rel whose relid isn't 1). Reported; the view test avoids a WHERE.
+Final: minor (deferred): M1 R17 availability is checked only for Vars of the `==>`'s own level; a SubLink's Var lifted to the call from a nullable/semi-inner relation can make setrefs raise a planner ERROR.
+Final: minor (deferred): M2 SubLink polarity ignores subLinkType (`<> ALL (... ==> q)` counts as positive; rows that don't match q get no marks anyway).
+Final: minor (deferred): M3 a jsonb sub-field document never matches an expression index on ((meta->>'k')): unbound, highlight-no-query.
+Final: minor (deferred): M5 the index-settings key omits position_gaps and the first index by oid wins, not the scan's choice: two indexes on one column differing only in gaps could leave a returned row unmarked.
+Final: minor (deferred): M6 highlight_ansi's wrap is O(units x marks) with no interrupt check.
+Final: minor (deferred): M7 Rust-heap memory per highlighted/tokenized document is ~15-25x its bytes outside palloc accounting (as 0a's `words`).
+Final: minor (deferred): M8 tests: no named raw-mark tests for the ENCLOSED BY / OVERLAPPING witnesses; Mark.parts/terms not property-checked against brute.
+Final: minor (deferred): M9 an explicit `query => $1` that is NULL at run: bound, the document comes back unmarked (R20); unbound, highlight-no-query.
+Final: minor (deferred): M10 Hidden::Privilege needs SELECT on every jsonb column to name any path.
+Final: minor (deferred): M11 highlight_info also raises the NOTICE (R36 says it reports truncation in its data instead).
+Final: Ruling: Lead equality unjudged (t/033 never ran) — stands as ledgered at A14: needs Docker/LEAD_PORT — labels/tokenize/maybe_quote could differ from Lead until run.
+Final: Ruling: RETURNING/MERGE/ON CONFLICT places bound as spec step 2 mandates — the spec's places — none.
+Final: Ruling: OR'd `==>`s and parts that mark without matching alone — spec ("combined with OR", every positive part marks) — none.
+Final: Ruling: a witness span that fails to compile marks nothing — Lead's behaviour — low.
+Final: Ruling: R28 (matched tokens at interval ends) over the spec's "all tokens at the position" — the plan's reasoned ruling (anti-goal 1) — low.
+Final: Ruling: snippet events (a span interval one event; phrase words marked only inside intervals, where pg_search marks every term) — spec "Marks" and R7 — snippets can differ from pg_search on phrase queries.
+Final: Ruling: score()/==> statistics include RLS-hidden rows; index_info counts visible under RLS — dispatcher's ruling and A12's — documented in the README.
+Final: Ruling: index_info maps segment cache files — A12's ruling — low.
+Final: Ruling: index-settings-conflict raised at planning for explicit-query calls — spec step 4 — none.
+Final: Ruling: decision-only places 0b can't execute at W2 — R29 (all plan "run" places did run) — none.
+Final: Ruling: double negation inside anti-join quals counts as positive — R17's polarity rules — low.
+Final: Ruling: the gate (A15) not yet run — waits for the Covering merge (the dispatcher's baseline) — see A15.
+Final: after the fix pass: pg18 `cargo pgrx test` 391/391, pg17 390/390, isolation 8/8 + TAP PASS on 18 and 17 (t/033 skipped without LEAD_PORT). Engine unchanged by the fix pass (360 + 360 with oracle, before it).

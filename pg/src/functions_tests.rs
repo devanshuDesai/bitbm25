@@ -684,6 +684,7 @@ mod tests {
         let e = jsonb("SELECT bitbm25.explain_query('ri', 'sec* OR open', 'body')");
         assert_eq!(e["hidden"], "row-level security", "{e}");
         assert!(e["expansions"][0]["first"].is_null() && e["terms"][0]["df"].is_null() && e["stats"].is_null(), "{e}");
+        assert!(e["expansions"][0]["count"].is_null(), "I4: the count says which hidden terms exist: {e}");
         Spi::run("RESET ROLE").unwrap();
         let e = jsonb("SELECT bitbm25.explain_query('ri', 'sec* OR open', 'body')");
         assert!(e["hidden"].is_null() && e["expansions"][0]["first"].is_array(), "the owner sees them: {e}");
@@ -857,6 +858,58 @@ mod tests {
         }
         let skill = std::fs::read_to_string(root.join("docs/agent-skill/SKILL.md")).unwrap();
         assert!(skill.contains("when results look wrong, run `explain_query`; when a query is slow, run `EXPLAIN (ANALYZE)` and `index_info`") || skill.contains("When results look wrong, run `explain_query`; when a query is slow, run `EXPLAIN (ANALYZE)` and `index_info`"));
+    }
+
+    // ---- final review fixes ----
+
+    /// C1: a right side behind an implicit cast (`name` to text) keeps its cast; the bound array
+    /// holds text.
+    #[pg_test]
+    fn review_bound_right_side_keeps_casts() {
+        bound_tables();
+        Spi::run("INSERT INTO docs VALUES (5, 'postgres pie')").unwrap();
+        assert_eq!(runs("SELECT bitbm25.highlight(body) FROM docs WHERE body ==> 'postgres'::name AND id = 5"), "<b>postgres</b> pie");
+    }
+
+    /// C2: a set operation's or a data-modifying CTE's output is not a plain target list: unbound.
+    #[pg_test]
+    fn review_setops_and_dml_ctes_unbound() {
+        bound_tables();
+        assert_eq!(decision("SELECT bitbm25.highlight(u.t) FROM (SELECT bio t FROM authors WHERE bio ==> 'apple' UNION ALL SELECT body FROM docs WHERE body ==> 'pie') u"), "unbound");
+        assert_eq!(decision("WITH u AS (UPDATE docs SET body = body WHERE body ==> 'apple' RETURNING id, tags) SELECT bitbm25.highlight(u.tags) FROM u"), "unbound");
+    }
+
+    /// I1: a CTE reached from a subquery that isn't pulled up, and a chain of CTEs.
+    #[pg_test]
+    fn review_cte_levels() {
+        bound_tables();
+        let sub = "WITH c AS MATERIALIZED (SELECT * FROM docs WHERE body ==> 'apple') SELECT (SELECT bitbm25.highlight(c.body) FROM c LIMIT 1)";
+        assert_eq!(decision(sub), BOUND);
+        assert_eq!(runs(sub), "<b>apple</b> pie");
+        let chain = "WITH z AS MATERIALIZED (SELECT * FROM docs WHERE body ==> 'apple'), a AS MATERIALIZED (SELECT * FROM z), b AS MATERIALIZED (SELECT * FROM a) SELECT bitbm25.highlight(b.body) FROM b";
+        assert_eq!(decision(chain), BOUND);
+        assert_eq!(runs(chain), "<b>apple</b> pie");
+    }
+
+    /// I3: a role reading through a view gets bound highlights and snippets (the executor checks
+    /// the view's table as the view's owner).
+    #[pg_test]
+    fn review_bound_through_view() {
+        bound_tables();
+        // (no WHERE: 0b's planner fails a covered filter on a view's table with "bogus varno",
+        // its own deparse context naming one relation; reported, not this piece's)
+        Spi::run("CREATE VIEW dv AS SELECT * FROM docs; CREATE ROLE fn_view; GRANT USAGE ON SCHEMA public TO fn_view; GRANT SELECT ON dv TO fn_view; SET ROLE fn_view").unwrap();
+        assert_eq!(runs("SELECT bitbm25.highlight(body, query => 'apple') FROM dv"), "<b>apple</b> pie");
+        assert_eq!(runs("SELECT bitbm25.snippet(body, query => 'apple') FROM dv"), "<b>apple</b> pie");
+        Spi::run("RESET ROLE").unwrap();
+    }
+
+    /// M4 (re-graded Important): a partitioned table's index is not a bitbm25 index a call can
+    /// read: an explicit query stays standalone instead of failing.
+    #[pg_test]
+    fn review_partitioned_index_skipped() {
+        Spi::run("CREATE TABLE pt (id int, body text) PARTITION BY RANGE (id); CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (100); INSERT INTO pt VALUES (1, 'apple pie'); CREATE INDEX pt_idx ON pt USING bitbm25 (body)").unwrap();
+        assert_eq!(runs("SELECT bitbm25.highlight(body, query => 'apple') FROM pt"), "<b>apple</b> pie");
     }
 
     /// A plain statement's plan is what it was before this piece (the binding key masked).

@@ -545,12 +545,12 @@ fn spec_of(f: &crate::descriptor::FieldDesc) -> bitbm25::FieldSpec {
 }
 
 /// The field a bound call names (index column `attno`, a jsonb column's `path`), resolved from
-/// the index's descriptor at execution (a path discovered after planning resolves), after the
-/// caller's `SELECT` is checked (R13).
+/// the index's descriptor at execution (a path discovered after planning resolves). No `SELECT` is
+/// checked here: the call reads only the analysis, and the executor has checked the statement's
+/// tables (through a view, as the view's owner).
 pub(crate) fn bound_field(index: pg_sys::Oid, attno: i16, path: Option<Vec<String>>) -> BoundField {
     let rel = crate::am::open_bitbm25_index(index);
     let d = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
-    require_select(&rel, &[attno]);
     let schema = crate::descriptor::engine_schema_of(&d);
     let found = match &path {
         Some(p) => d.paths.iter().position(|pd| pd.column == attno && pd.path == *p).map(|i| d.path_field(i)),
@@ -606,7 +606,10 @@ fn bound(fcinfo: pg_sys::FunctionCallInfo, to: Bound, args: AnalysisArgs) -> &'s
         }
         let qs: Vec<bitbm25::Query> = queries.iter().flatten().map(|q| parse_or_raise(&b.spec, q, Some((b.heap, index)))).collect();
         let hl = bitbm25::Highlighter::new(&qs).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
-        let uses_df = !rls_applies(&crate::am::open_bitbm25_index(index));
+        // df counts every row: only for a caller who may read the field and whom row-level
+        // security doesn't restrict (else snippets score as standalone ones)
+        let rel = crate::am::open_bitbm25_index(index);
+        let uses_df = !rls_applies(&rel) && may_select(&rel, &[attno]);
         Prepared { field: b.spec.clone(), hl, bound: Some(b), uses_df }
     })
 }
@@ -924,8 +927,14 @@ unsafe fn describe(root: *mut pg_sys::PlannerInfo, q: *mut pg_sys::Node) -> Stri
         let q = pg_sys::strip_implicit_coercions(q);
         match tag(q) {
             T::T_Const => {
+                // through the type's output function: a constant under a cast need not be text
                 let c = q.cast::<pg_sys::Const>();
-                if (*c).constisnull { "NULL".into() } else { String::from_datum((*c).constvalue, false).unwrap_or_default() }
+                if (*c).constisnull {
+                    return "NULL".into();
+                }
+                let (mut out, mut varlena) = (pg_sys::InvalidOid, false);
+                pg_sys::getTypeOutputInfo((*c).consttype, &mut out, &mut varlena);
+                std::ffi::CStr::from_ptr(pg_sys::OidOutputFunctionCall(out, (*c).constvalue)).to_string_lossy().into_owned()
             }
             T::T_Param => format!("${}", (*q.cast::<pg_sys::Param>()).paramid),
             T::T_Var => {
@@ -1022,19 +1031,50 @@ unsafe fn vars_of(n: *mut pg_sys::Node) -> Vars {
     v
 }
 
+/// Where a query sits relative to the call: `anc[0]` is the query, `anc[v]` the one `v` levels
+/// above it (its parent through a subquery, CTE or SubLink); `lift[v]` is that query's level above
+/// the call when it is the call's own query or an ancestor of it (so its Vars can be evaluated at
+/// the call, `lift[v]` levels up), else None (a subquery, CTE or SubLink the call is not inside).
+#[derive(Clone)]
+struct Loc {
+    anc: Vec<*mut pg_sys::Query>,
+    lift: Vec<Option<u32>>,
+}
+
+impl Loc {
+    /// The query `k` levels above the call (0: the call's own).
+    fn root(roots: &[*mut pg_sys::PlannerInfo], k: usize) -> Loc {
+        // SAFETY: planner roots of this planning.
+        let anc = roots[k..].iter().map(|&r| unsafe { (*r).parse }).collect();
+        Loc { anc, lift: (k..roots.len()).map(|i| Some(i as u32)).collect() }
+    }
+
+    /// A query nested in this one (a subquery, a SubLink's), or in the query `up` levels above it
+    /// (a CTE of `ctelevelsup` = `up`).
+    fn child(&self, up: usize, q: *mut pg_sys::Query) -> Option<Loc> {
+        let (anc, lift) = (self.anc.get(up..)?, self.lift.get(up..)?);
+        Some(Loc { anc: std::iter::once(q).chain(anc.iter().copied()).collect(), lift: std::iter::once(None).chain(lift.iter().copied()).collect() })
+    }
+
+    fn q(&self) -> *mut pg_sys::Query {
+        self.anc[0]
+    }
+}
+
 /// The document of a call (step 1): its expression relative to the query level where its
-/// relation is (`home`, `up` levels above the call), and the chain of subqueries and CTEs its
-/// column is translated through down to a base table (`base`).
+/// relation is (`home`), and the chain of subqueries and CTEs its column is translated through
+/// down to a base table (`base`).
 struct Doc {
-    /// `levels[0]` is the call's root, then each parent up to `home`.
+    /// The call's root, then each parent to the top.
     roots: Vec<*mut pg_sys::PlannerInfo>,
+    /// How many levels above the call the document's home is.
+    up: usize,
     /// The document at its home level, Vars at level 0.
     home: *mut pg_sys::Node,
-    /// Each (query, document in its terms, its level relative to the call) the search enters
-    /// through the document's own range-table entry, ending at the base table's query.
-    chain: Vec<(*mut pg_sys::Query, *mut pg_sys::Node, i32)>,
-    /// The base table: its query (the last of `chain`, or home), its varno and oid, and the
-    /// document over it.
+    /// Each (query's place, document in its terms) the search enters through the document's own
+    /// range-table entry, ending at the base table's query.
+    chain: Vec<(Loc, *mut pg_sys::Node)>,
+    /// The base table: its query, its varno and oid, and the document over it.
     base: Option<(*mut pg_sys::Query, i32, pg_sys::Oid, *mut pg_sys::Node)>,
 }
 
@@ -1044,47 +1084,57 @@ impl Doc {
         unsafe {
             let doc = normalize((*root).parse, document);
             let v = vars_of(doc);
-            let up = v.vars.first()?.2;
-            if v.unmovable || v.vars.iter().any(|x| x.2 != up) {
+            let up = v.vars.first()?.2 as usize;
+            if v.unmovable || v.vars.iter().any(|x| x.2 as usize != up) {
                 return None;
             }
             let mut roots = vec![root];
-            for _ in 0..up {
-                let parent = (*roots[roots.len() - 1]).parent_root;
-                if parent.is_null() {
-                    return None;
-                }
-                roots.push(parent);
+            while !(*roots[roots.len() - 1]).parent_root.is_null() {
+                roots.push((*roots[roots.len() - 1]).parent_root);
+            }
+            if up >= roots.len() {
+                return None;
             }
             if up > 0 {
                 pg_sys::IncrementVarSublevelsUp(doc, -(up as i32), 0);
             }
-            let mut d = Doc { roots, home: doc, chain: Vec::new(), base: None };
+            let mut d = Doc { roots, up, home: doc, chain: Vec::new(), base: None };
             // follow the document's own range-table entries down to a base table
-            let (mut q, mut e, mut level) = ((*d.roots[up as usize]).parse, doc, -(up as i32));
+            let (mut loc, mut e) = (Loc::root(&d.roots, up), doc);
             for _ in 0..64 {
+                let q = loc.q();
                 let v = vars_of(e);
                 let varno = v.vars.first()?.0;
                 if v.unmovable || v.vars.iter().any(|x| x.0 != varno || x.2 != 0) {
                     return Some(d);
                 }
                 let rte = pg_sys::list_nth((*q).rtable, varno - 1).cast::<pg_sys::RangeTblEntry>();
-                match (*rte).rtekind {
+                let (sub, sub_loc) = match (*rte).rtekind {
                     pg_sys::RTEKind::RTE_RELATION => {
                         d.base = Some((q, varno, (*rte).relid, e));
                         return Some(d);
                     }
-                    pg_sys::RTEKind::RTE_SUBQUERY | pg_sys::RTEKind::RTE_CTE if tag(e) == T::T_Var => {
-                        let sub = if (*rte).rtekind == pg_sys::RTEKind::RTE_SUBQUERY { (*rte).subquery } else { cte_query(&d, q, level, rte)? };
-                        let attno = (*e.cast::<pg_sys::Var>()).varattno;
-                        let tle = nodes((*sub).targetList).into_iter().map(|t| t.cast::<pg_sys::TargetEntry>()).find(|&t| (*t).resno == attno && !(*t).resjunk)?;
-                        e = normalize(sub, (*tle).expr.cast());
-                        q = sub;
-                        level += 1;
-                        d.chain.push((q, e, level));
+                    pg_sys::RTEKind::RTE_SUBQUERY if tag(e) == T::T_Var => ((*rte).subquery, loc.child(0, (*rte).subquery)?),
+                    pg_sys::RTEKind::RTE_CTE if tag(e) == T::T_Var => {
+                        let up = (*rte).ctelevelsup as usize;
+                        let owner = *loc.anc.get(up)?;
+                        let name = std::ffi::CStr::from_ptr((*rte).ctename);
+                        let cte = nodes((*owner).cteList).into_iter().map(|c| c.cast::<pg_sys::CommonTableExpr>()).find(|&c| std::ffi::CStr::from_ptr((*c).ctename) == name)?;
+                        let sub = (*cte).ctequery.cast::<pg_sys::Query>();
+                        (sub, loc.child(up, sub)?)
                     }
                     _ => return Some(d),
+                };
+                // only a plain SELECT's target list says what its columns are: a set operation's
+                // names its leftmost input's, a data-modifying query's output is its RETURNING
+                if sub.is_null() || !(*sub).setOperations.is_null() || (*sub).commandType != pg_sys::CmdType::CMD_SELECT {
+                    return Some(d);
                 }
+                let attno = (*e.cast::<pg_sys::Var>()).varattno;
+                let tle = nodes((*sub).targetList).into_iter().map(|t| t.cast::<pg_sys::TargetEntry>()).find(|&t| (*t).resno == attno && !(*t).resjunk)?;
+                e = normalize(sub, (*tle).expr.cast());
+                loc = sub_loc;
+                d.chain.push((loc.clone(), e));
             }
             Some(d)
         }
@@ -1098,18 +1148,16 @@ impl Doc {
         let mut out = Vec::new();
         // SAFETY: parse trees of the root chain and of the chain's queries.
         unsafe {
-            let up = self.roots.len() - 1;
             // each level from the call up to the document's home, the document relative to it
-            for k in 0..=up {
-                let q = (*self.roots[k]).parse;
+            for k in 0..=self.up {
                 let d: *mut pg_sys::Node = pg_sys::copyObjectImpl(self.home.cast()).cast();
-                if up - k > 0 {
-                    pg_sys::IncrementVarSublevelsUp(d, (up - k) as i32, 0);
+                if self.up - k > 0 {
+                    pg_sys::IncrementVarSublevelsUp(d, (self.up - k) as i32, 0);
                 }
-                Search { q, doc: d, offset: -(k as i32), ops, out: &mut out }.query(true);
+                Search { at: Loc::root(&self.roots, k), doc: d, ops, out: &mut out }.query(true);
             }
-            for &(q, d, level) in &self.chain {
-                Search { q, doc: d, offset: level, ops, out: &mut out }.query(true);
+            for (loc, d) in &self.chain {
+                Search { at: loc.clone(), doc: *d, ops, out: &mut out }.query(true);
             }
         }
         // one copy of each right side
@@ -1148,7 +1196,8 @@ impl Doc {
                 let rel = PgRelation::with_lock(oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
                 let r = rel.as_ptr();
                 let ix = &*(*r).rd_index;
-                if (*(*r).rd_rel).relam != am || !ix.indisvalid || !ix.indisready || crate::options::is_retired(&rel) {
+                // a partitioned table's index holds no rows of its own (its partitions' do)
+                if (*(*r).rd_rel).relam != am || (*(*r).rd_rel).relkind != pg_sys::RELKIND_INDEX as std::ffi::c_char || !ix.indisvalid || !ix.indisready || crate::options::is_retired(&rel) {
                     continue;
                 }
                 let keys = std::slice::from_raw_parts(ix.indkey.values.as_ptr(), ix.indnkeyatts as usize);
@@ -1192,24 +1241,6 @@ impl Doc {
             }
             Some((first, attno, path))
         }
-    }
-}
-
-/// The query of the CTE `rte` (at `level` in `q`) names: in the `cteList` of the query
-/// `ctelevelsup` levels above `q`, through the chain or the root chain.
-unsafe fn cte_query(d: &Doc, q: *mut pg_sys::Query, level: i32, rte: *mut pg_sys::RangeTblEntry) -> Option<*mut pg_sys::Query> {
-    // SAFETY: parse trees.
-    unsafe {
-        let want = level - (*rte).ctelevelsup as i32;
-        let owner = if want == level {
-            q
-        } else if want <= 0 {
-            (*d.roots[(-want) as usize]).parse
-        } else {
-            d.chain.iter().find(|c| c.2 == want)?.0
-        };
-        let name = std::ffi::CStr::from_ptr((*rte).ctename);
-        nodes((*owner).cteList).into_iter().map(|c| c.cast::<pg_sys::CommonTableExpr>()).find(|&c| std::ffi::CStr::from_ptr((*c).ctename) == name).map(|c| (*c).ctequery.cast())
     }
 }
 
@@ -1330,12 +1361,11 @@ unsafe fn restriction_clauses(q: *mut pg_sys::Query, varno: i32) -> *mut pg_sys:
     }
 }
 
-/// The walk of steps 2 and 3 over one query level: `doc` is the document relative to `q`,
-/// `offset` `q`'s level relative to the call (negative above it).
+/// The walk of steps 2 and 3 over one query: `doc` is the document relative to it, `at` where it
+/// sits relative to the call.
 struct Search<'o> {
-    q: *mut pg_sys::Query,
+    at: Loc,
     doc: *mut pg_sys::Node,
-    offset: i32,
     ops: crate::scan::MatchOps,
     out: &'o mut Vec<*mut pg_sys::Node>,
 }
@@ -1372,7 +1402,7 @@ impl Search<'_> {
     unsafe fn query(&mut self, positive: bool) {
         // SAFETY: the query's own nodes.
         unsafe {
-            let q = self.q;
+            let q = self.at.q();
             self.jointree((*q).jointree.cast(), positive);
             self.expr((*q).havingQual, positive);
             for a in nodes((*q).mergeActionList) {
@@ -1491,7 +1521,8 @@ impl Search<'_> {
                     if !sub.is_null() && tag(sub.cast()) == T::T_Query {
                         let d: *mut pg_sys::Node = pg_sys::copyObjectImpl(self.doc.cast()).cast();
                         pg_sys::IncrementVarSublevelsUp(d, 1, 0);
-                        Search { q: sub, doc: d, offset: self.offset + 1, ops: self.ops, out: self.out }.query(positive);
+                        let at = self.at.child(0, sub).expect("a child of this level");
+                        Search { at, doc: d, ops: self.ops, out: self.out }.query(positive);
                     }
                 }
                 _ => {}
@@ -1501,30 +1532,50 @@ impl Search<'_> {
 
     unsafe fn same_doc(&self, left: *mut pg_sys::Node) -> bool {
         // SAFETY: expressions of this level.
-        unsafe { pg_sys::equal(normalize(self.q, left).cast(), self.doc.cast()) }
+        unsafe { pg_sys::equal(normalize(self.at.q(), left).cast(), self.doc.cast()) }
     }
 
     /// A right side, lifted to the call's level when each of its Vars is available there (R17).
+    /// Its implicit casts stay (a `name` behind its cast to text is no text); only join alias and
+    /// grouped Vars are expanded and nulling marks cleared.
     unsafe fn take(&mut self, right: *mut pg_sys::Node) {
         // SAFETY: an expression of this level and its query's jointree and grouping.
         unsafe {
-            let r = normalize(self.q, right);
+            let q = self.at.q();
+            let mut r: *mut pg_sys::Node = pg_sys::copyObjectImpl(right.cast()).cast();
+            r = pg_sys::flatten_join_alias_vars(std::ptr::null_mut(), q, r);
+            #[cfg(feature = "pg18")]
+            if (*q).hasGroupRTE {
+                r = pg_sys::flatten_group_exprs(std::ptr::null_mut(), q, r);
+            }
+            clear_nulling(r, std::ptr::null_mut());
+            if pg_sys::exprType(r) != pg_sys::TEXTOID {
+                r = pg_sys::coerce_to_target_type(std::ptr::null_mut(), r, pg_sys::exprType(r), pg_sys::TEXTOID, -1, pg_sys::CoercionContext::COERCION_IMPLICIT, pg_sys::CoercionForm::COERCE_IMPLICIT_CAST, -1);
+                if r.is_null() {
+                    return;
+                }
+            }
             let v = vars_of(r);
             if v.unmovable {
                 return;
             }
+            // each Var's level, from this query's, to the call's: one shift for all (levels above
+            // the call stand in one line)
+            let mut shift = None;
             for &(varno, attno, up) in &v.vars {
-                let up = up as i32;
-                // a Var of a level below the call's can't be evaluated at the call
-                if up < self.offset {
-                    return;
-                }
+                // a Var of a query the call is not inside can't be evaluated at the call
+                let Some(Some(at)) = self.at.lift.get(up as usize) else { return };
                 if up == 0 && !self.available(varno, attno) {
                     return;
                 }
+                let d = *at as i32 - up as i32;
+                if shift.is_some_and(|s| s != d) {
+                    return;
+                }
+                shift = Some(d);
             }
-            if self.offset != 0 {
-                pg_sys::IncrementVarSublevelsUp(r, -self.offset, 0);
+            if let Some(d) = shift.filter(|&d| d != 0) {
+                pg_sys::IncrementVarSublevelsUp(r, d, 0);
             }
             self.out.push(r);
         }
@@ -1535,7 +1586,7 @@ impl Search<'_> {
     unsafe fn available(&self, varno: i32, attno: i16) -> bool {
         // SAFETY: this level's jointree, grouping clauses and target list.
         unsafe {
-            let q = self.q;
+            let q = self.at.q();
             let mut hidden = Vec::new();
             hidden_rels((*q).jointree.cast(), &mut hidden);
             if hidden.contains(&varno) {
@@ -1702,7 +1753,7 @@ unsafe extern "C-unwind" fn executor_start(qd: *mut pg_sys::QueryDesc, eflags: s
             RAISED = false;
         }
         match PREV_START {
-            Some(prev) => prev(qd, eflags),
+            Some(prev) => pg_sys::ffi::pg_guard_ffi_boundary(|| prev(qd, eflags)),
             None => pg_sys::standard_ExecutorStart(qd, eflags),
         }
     }
@@ -1714,7 +1765,7 @@ unsafe extern "C-unwind" fn executor_run(qd: *mut pg_sys::QueryDesc, dir: pg_sys
     // SAFETY: as above.
     nested(|| unsafe {
         match PREV_RUN {
-            Some(prev) => prev(qd, dir, count, once),
+            Some(prev) => pg_sys::ffi::pg_guard_ffi_boundary(|| prev(qd, dir, count, once)),
             None => pg_sys::standard_ExecutorRun(qd, dir, count, once),
         }
     })
@@ -1726,7 +1777,7 @@ unsafe extern "C-unwind" fn executor_run(qd: *mut pg_sys::QueryDesc, dir: pg_sys
     // SAFETY: as above.
     nested(|| unsafe {
         match PREV_RUN {
-            Some(prev) => prev(qd, dir, count),
+            Some(prev) => pg_sys::ffi::pg_guard_ffi_boundary(|| prev(qd, dir, count)),
             None => pg_sys::standard_ExecutorRun(qd, dir, count),
         }
     })
@@ -1737,7 +1788,7 @@ unsafe extern "C-unwind" fn executor_finish(qd: *mut pg_sys::QueryDesc) {
     // SAFETY: as above.
     nested(|| unsafe {
         match PREV_FINISH {
-            Some(prev) => prev(qd),
+            Some(prev) => pg_sys::ffi::pg_guard_ffi_boundary(|| prev(qd)),
             None => pg_sys::standard_ExecutorFinish(qd),
         }
     })
@@ -1763,7 +1814,7 @@ unsafe extern "C-unwind" fn process_utility(
     }
     nested(|| unsafe {
         match PREV_UTILITY {
-            Some(prev) => prev(pstmt, query, read_only, context, params, env, dest, qc),
+            Some(prev) => pg_sys::ffi::pg_guard_ffi_boundary(|| prev(pstmt, query, read_only, context, params, env, dest, qc)),
             None => pg_sys::standard_ProcessUtility(pstmt, query, read_only, context, params, env, dest, qc),
         }
     })

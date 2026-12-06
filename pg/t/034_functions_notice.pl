@@ -48,6 +48,15 @@ like($err, qr/division by zero/, 'the statement failed after truncating');
 ($n) = run("SELECT length($hl) FROM big");
 is($n, 1, 'the statement after a failed one still raises its NOTICE');
 
+# a failing utility statement after the hooks are in (0b's ProcessUtility hook re-throws): the
+# nesting level comes back, and the next statement still raises its NOTICE
+($n, $err) = run("DROP TABLE nope");
+like($err, qr/does not exist/, 'the utility statement failed');
+($n) = run("SELECT length($hl) FROM big");
+is($n, 1, 'the statement after a failed utility statement still raises its NOTICE');
+($n) = run("SELECT length($hl) FROM big");
+is($n, 1, 'and so does the one after it (the nesting level came back)');
+
 $s->quit;
 $node->stop;
 done_testing();

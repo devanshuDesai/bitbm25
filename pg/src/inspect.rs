@@ -113,7 +113,9 @@ pub(crate) fn explain_query(index: PgRelation, query: &str, field: Option<&str>,
     let ex = bitbm25::explain(schema, view.all_parts(), b.field, &q)
         .unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: Some((b.heap, b.index)), column: None }));
     out["tree"] = node(&ex.tree);
-    out["expansions"] = ex.expansions.iter().map(|x| json!({"node": x.node, "first": if hidden { Value::Null } else { json!(x.first) }, "count": x.count})).collect();
+    // under row-level security even how many terms a pattern matches says which hidden rows'
+    // terms exist
+    out["expansions"] = ex.expansions.iter().map(|x| json!({"node": x.node, "first": if hidden { Value::Null } else { json!(x.first) }, "count": if hidden { Value::Null } else { json!(x.count) }})).collect();
     out["terms"] = ex.terms.iter().map(|t| json!({"term": t.term, "df": if hidden { Value::Null } else { json!(t.df) }, "weight": t.weight})).collect();
     out["stats"] = if hidden { Value::Null } else { json!({"rows": ex.rows, "avglen": ex.avglen}) };
     if hidden {
