@@ -105,6 +105,8 @@ impl Batches {
             let mut found: HashMap<u64, (f32, Vec<Truth>)> = HashMap::new();
             if let (Some(b), false) = (builder, ids.is_empty()) {
                 let seg = b.finish().unwrap_or_else(raise);
+                // a leaf's build error was raised at its text by `start`'s statistics search, over
+                // the same predicate and schema, before any batch runs
                 let search = Search::in_schema(self.schema.clone(), vec![Part::new(seg, None)], self.pred.clone()).unwrap_or_else(raise).with_stats(self.stats.clone());
                 let mut c = search.cursor();
                 while let Some(h) = c.next() {

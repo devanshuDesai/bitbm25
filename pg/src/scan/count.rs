@@ -507,12 +507,12 @@ unsafe fn values(s: *mut CountState, inner: &CountInner) -> Vec<Option<(pg_sys::
 }
 
 /// The engine's predicate over `view`, under its descriptor.
-unsafe fn pred_for(s: *mut CountState, inner: &CountInner, values: &[Option<(pg_sys::Datum, pg_sys::Oid)>], view: &View) -> (bitbm25::Pred, std::sync::Arc<bitbm25::Schema>) {
+unsafe fn pred_for(s: *mut CountState, inner: &CountInner, values: &[Option<(pg_sys::Datum, pg_sys::Oid)>], view: &View) -> (bitbm25::Pred, std::sync::Arc<bitbm25::Schema>, crate::scan::exec::LeafTexts) {
     let schema = crate::descriptor::engine_schema_of(&view.desc);
     // SAFETY: our node's open relations.
     let relation = unsafe { Some(((*(*s).heap).rd_id, (*(*s).index).rd_id)) };
-    let (pred, _, _) = crate::scan::exec::engine_pred(&inner.private.tree, values, &view.desc, &schema, &view.impure(), &inner.carets, (*s).css.ss.ps.state, relation);
-    (pred, schema)
+    let (pred, _, _, texts) = crate::scan::exec::engine_pred(&inner.private.tree, values, &view.desc, &schema, &view.impure(), &inner.carets, (*s).css.ss.ps.state, relation);
+    (pred, schema, texts)
 }
 
 fn raise<T>(e: std::io::Error) -> T {
@@ -548,10 +548,14 @@ unsafe fn count(s: *mut CountState, inner: &CountInner) -> u64 {
                 let schema = crate::descriptor::engine_schema_of(&view.desc);
                 let at = EngineAt::Query { text, cursor: cursor_position((*s).css.ss.ps.state, inner.carets[leaf.query as usize]), relation: Some(((*(*s).heap).rd_id, (*(*s).index).rd_id)) };
                 let q = crate::tinql::parse(&schema.fields[0], text).unwrap_or_else(|e| raise_engine(e, at));
-                return Some(Search::new(parts, q).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt));
+                let search = Search::new(parts, q).unwrap_or_else(|e| match crate::diag::query_leaf(&e) {
+                    Some(_) => raise_engine(e, at),
+                    None => raise(e),
+                });
+                return Some(search.interrupt(crate::diag::engine_interrupt));
             }
-            let (pred, schema) = pred_for(s, inner, &values, view);
-            Some(Search::in_schema(schema, parts, pred).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt))
+            let (pred, schema, texts) = pred_for(s, inner, &values, view);
+            Some(Search::in_schema(schema, parts, pred).unwrap_or_else(|e| texts.raise(e)).interrupt(crate::diag::engine_interrupt))
         };
         for attempt in 0..3 {
             let view = crate::view::open_view(&rel);
@@ -602,8 +606,8 @@ unsafe fn aggregate(s: *mut CountState, inner: &CountInner, aggs: &[Agg]) -> Agg
         let values = values(s, inner);
         let group: Vec<u16> = inner.group.map(|g| g.0).into_iter().collect();
         let search = |parts: Vec<Part>, view: &View| {
-            let (pred, schema) = pred_for(s, inner, &values, view);
-            Search::in_schema(schema, parts, pred).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt)
+            let (pred, schema, texts) = pred_for(s, inner, &values, view);
+            Search::in_schema(schema, parts, pred).unwrap_or_else(|e| texts.raise(e)).interrupt(crate::diag::engine_interrupt)
         };
         let subtractable = |view: &View| {
             aggs.iter().all(|a| match a {

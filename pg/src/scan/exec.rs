@@ -370,7 +370,7 @@ pub(crate) fn engine_pred(
     carets: &[i32],
     estate: *mut pg_sys::EState,
     relation: Option<(pg_sys::Oid, pg_sys::Oid)>,
-) -> (bitbm25::Pred, BTreeSet<u16>, Vec<Option<usize>>) {
+) -> (bitbm25::Pred, BTreeSet<u16>, Vec<Option<usize>>, LeafTexts) {
     let text_of = |i: usize| {
         // SAFETY: an evaluated text datum.
         values[tree.leaves[i].query as usize].map(|(d, _)| unsafe { <&str as FromDatum>::from_polymorphic_datum(d, false, pg_sys::TEXTOID) }.unwrap_or("").to_owned())
@@ -378,20 +378,44 @@ pub(crate) fn engine_pred(
     let unknown: BTreeSet<u16> = tree.leaves.iter().enumerate().filter(|(_, l)| (l.in_tree && values[l.query as usize].is_none()) || Inner::field_of(desc, &l.target).is_none()).map(|(i, _)| i as u16).collect();
     let cand = tree.pred.candidate(impure, &unknown);
     let engine_idx = tree.engine_leaf_indexes(&cand);
+    let mut texts = LeafTexts { texts: vec![(String::new(), -1); engine_idx.iter().flatten().count()], estate, relation };
     for (i, l) in tree.leaves.iter().enumerate() {
-        if engine_idx[i].is_some() {
+        if let Some(j) = engine_idx[i] {
             let text = text_of(i).unwrap_or_default();
             if let Err(e) = crate::tinql::parse(&schema.fields[Inner::field_of(desc, &l.target).unwrap() as usize], &text) {
                 // SAFETY: the caller's executor state.
                 let cursor = unsafe { cursor_position(estate, carets[l.query as usize]) };
                 raise_engine(e, EngineAt::Query { text: &text, cursor, relation });
             }
+            texts.texts[j] = (text, carets[l.query as usize]);
         }
     }
     let field_of = |t: &LeafTarget| Inner::field_of(desc, t);
     let inputs = crate::scan::pred::Inputs { values, desc, field_of: &field_of, fields: &schema.fields };
     let pred = crate::scan::pred::to_engine(&cand, tree, &inputs).unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
-    (pred, unknown, engine_idx)
+    (pred, unknown, engine_idx, texts)
+}
+
+/// The engine leaves' query texts and caret locations, by the engine's leaf number (`("leaf", n)`
+/// in its errors), to raise an error found while a search is built at its leaf's text.
+pub(crate) struct LeafTexts {
+    texts: Vec<(String, i32)>,
+    estate: *mut pg_sys::EState,
+    relation: Option<(pg_sys::Oid, pg_sys::Oid)>,
+}
+
+impl LeafTexts {
+    /// Raises `e` at the leaf it names (caret, CONTEXT, index), else as `EngineAt::Other`.
+    pub(crate) fn raise(&self, e: std::io::Error) -> ! {
+        match crate::diag::query_leaf(&e).and_then(|n| self.texts.get(n)) {
+            Some((text, location)) => {
+                // SAFETY: the executor state of the scan that built the search, still running.
+                let cursor = unsafe { cursor_position(self.estate, *location) };
+                raise_engine(e, EngineAt::Query { text, cursor, relation: self.relation })
+            }
+            None => raise_engine(e, EngineAt::Other),
+        }
+    }
 }
 
 /// The plain case's mode, as before the tree: best first by score, or every match in heap order
@@ -467,7 +491,11 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
                 return;
             };
             let q = crate::tinql::parse(&schema.fields[0], &text).unwrap_or_else(|e| raise_engine(e, inner.at(&text, 0)));
-            let search = Search::new(view.all_parts(), q).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt);
+            let search = Search::new(view.all_parts(), q).unwrap_or_else(|e| match crate::diag::query_leaf(&e) {
+                Some(_) => raise_engine(e, inner.at(&text, 0)),
+                None => raise(e),
+            });
+            let search = search.interrupt(crate::diag::engine_interrupt);
             mark("plain");
             inner.mode = Some(start_mode(search, inner.private.ordered(), inner.private.score_used(), false));
             if timing.is_some() {
@@ -478,16 +506,16 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         let relation = Some(((*inner.heap).rd_id, (*inner.index).rd_id));
         let impure = &if inner.private.tree.pred.has_json_typed_filter() { view.impure() } else { BTreeSet::new() };
         mark("schema");
-        let (pred, unknown, engine_idx) = engine_pred(&inner.private.tree, inner.values.as_ref().unwrap(), &desc, &schema, impure, &inner.carets, inner.estate, relation);
+        let (pred, unknown, engine_idx, texts) = engine_pred(&inner.private.tree, inner.values.as_ref().unwrap(), &desc, &schema, impure, &inner.carets, inner.estate, relation);
         mark("pred");
         (inner.unknown, inner.engine_idx) = (unknown, engine_idx);
         if inner.private.mode == crate::scan::plan::Mode::Matcher {
             // the index's statistics for the leaves, taken once; each batch is scored with them
-            let stats = Search::in_schema(schema.clone(), view.all_parts(), pred.clone()).and_then(|s| s.stats()).unwrap_or_else(raise);
+            let stats = Search::in_schema(schema.clone(), view.all_parts(), pred.clone()).and_then(|s| s.stats()).unwrap_or_else(|e| texts.raise(e));
             inner.mode = Some(Mode::Matcher(Box::new(crate::scan::matcher::Batches::new(heap, inner.index, estate, desc, schema, pred, stats))));
             return;
         }
-        let search = Search::in_schema(schema, view.all_parts(), pred).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt);
+        let search = Search::in_schema(schema, view.all_parts(), pred).unwrap_or_else(|e| texts.raise(e)).interrupt(crate::diag::engine_interrupt);
         mark("in_schema");
         let p = &inner.private;
         inner.mode = Some(if p.ordered() {

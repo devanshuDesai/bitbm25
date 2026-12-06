@@ -147,4 +147,60 @@ mod tests {
             assert_eq!((f[5].as_str(), f[6].as_str()), ("e", "e_idx"), "{q}: {f:?}");
         }
     }
+
+    /// b1: one field without positions; b2: two fields without positions, `note` not covered;
+    /// b4: two fields and a covered `note`; b3: one row of 70,000 distinct terms.
+    fn fill_build_errors() {
+        Spi::run(
+            "CREATE TABLE b1 (id int, body text); INSERT INTO b1 SELECT i, 'a b' FROM generate_series(1, 50) i;
+             CREATE INDEX b1_idx ON b1 USING bitbm25 (body);
+             CREATE TABLE b2 (id int, title text, body text, note int); INSERT INTO b2 SELECT i, 'x', 'a b', i FROM generate_series(1, 50) i;
+             CREATE INDEX b2_idx ON b2 USING bitbm25 (title, body);
+             CREATE TABLE b4 (id int, title text, body text, note int); INSERT INTO b4 SELECT i, 'x', 'a b', i FROM generate_series(1, 50) i;
+             CREATE INDEX b4_idx ON b4 USING bitbm25 (title, body, note);
+             ANALYZE b1, b2, b4",
+        )
+        .unwrap();
+    }
+
+    /// An error found while the search was built, raised at its leaf: caret, CONTEXT, the table
+    /// and index, and no engine leaf number in DETAIL.
+    fn at_leaf(sql: &str, table: &str, context: &str) {
+        let f = fields(sql);
+        assert!(f[4].contains(context), "{sql}: {f:?}");
+        assert_eq!((f[5].as_str(), f[6].as_str()), (table, format!("{table}_idx").as_str()), "{sql}: {f:?}");
+        assert!(!f[2].contains("leaf"), "{sql}: {f:?}");
+    }
+
+    #[pg_test]
+    fn build_error_at_its_leaf() {
+        fill_build_errors();
+        let phrase = "bitbm25 query text, character 1: \"a b\"";
+        for (sql, table, shape) in [
+            ("SELECT id FROM b2 WHERE title ==> 'x' AND body ==> '\"a b\"'", "b2", "Predicate:"),
+            ("SELECT id FROM b1 WHERE body ==> '\"a b\"'", "b1", "Predicate: Leaf 0"),
+            ("SELECT count(*) FROM b1 WHERE body ==> '\"a b\"'", "b1", "bitbm25 count"),
+            ("SELECT count(*) FROM b2 WHERE title ==> 'x' AND body ==> '\"a b\"'", "b2", "bitbm25 count"),
+            ("SELECT id FROM b2 WHERE body ==> '\"a b\"' OR note < 0", "b2", "Mode: matcher"),
+            ("SELECT count(*), sum(note) FROM b4 WHERE title ==> 'x' AND body ==> '\"a b\"'", "b4", "bitbm25 count"),
+        ] {
+            assert!(explain(sql).contains(shape), "{sql}: {}", explain(sql));
+            assert_eq!(fields(sql)[0], "55000", "{sql}");
+            at_leaf(sql, table, phrase);
+        }
+    }
+
+    #[pg_test]
+    fn expansion_limit_at_its_pattern() {
+        Spi::run(
+            "CREATE TABLE b3 (body text); INSERT INTO b3 SELECT string_agg('x' || g, ' ') FROM generate_series(1, 70000) g;
+             CREATE INDEX b3_idx ON b3 USING bitbm25 (body) WITH (tokenizer = 'whitespace')",
+        )
+        .unwrap();
+        let sql = "SELECT * FROM b3 WHERE body ==> 'y OR x*'";
+        let f = fields(sql);
+        assert_eq!(f[0], "54000", "{f:?}");
+        assert!(f[3].ends_with("See bitbm25 error query-too-many-terms."), "{f:?}");
+        at_leaf(sql, "b3", "bitbm25 query text, character 6: y OR x*");
+    }
 }

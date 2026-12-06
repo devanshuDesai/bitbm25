@@ -188,6 +188,7 @@ unsafe extern "C-unwind" fn extra_fields(arg: *mut c_void) {
 
 /// Where an engine error came from: the query text a user wrote (with the caret's position in
 /// the statement, 0 for none), or anything else.
+#[derive(Clone, Copy)]
 pub(crate) enum EngineAt<'a> {
     Query { text: &'a str, cursor: i32, relation: Option<(pg_sys::Oid, pg_sys::Oid)> },
     Other,
@@ -262,7 +263,11 @@ pub(crate) fn raise_engine(e: io::Error, at: EngineAt) -> ! {
             }
             let (code, ours, hint) = engine_mapping(id, query);
             let mut d = Diag::new(ours, code, construct.clone()).hint(hint);
-            let facts: Vec<String> = values.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+            // the engine's leaf number is its own numbering (EXPLAIN's `Leaf i` is ours): the log's
+            if let Some((_, n)) = values.iter().find(|(k, _)| *k == "leaf") {
+                d = d.detail_log(format!("engine leaf {n}"));
+            }
+            let facts: Vec<String> = values.iter().filter(|(k, _)| *k != "leaf").map(|(k, v)| format!("{k} = {v}")).collect();
             let mut detail = facts.join(", ");
             if ours == "internal" {
                 detail = format!("engine error {id}{}{detail}", if detail.is_empty() { "" } else { ": " });
@@ -279,6 +284,15 @@ pub(crate) fn raise_engine(e: io::Error, at: EngineAt) -> ! {
             d.raise()
         }
         _ => raise_kind(e, at),
+    }
+}
+
+/// The engine's leaf number an error found while a search was built names (`("leaf", n)`), when
+/// the error is about that leaf's query: not for `invalid-input`, a host inconsistency.
+pub(crate) fn query_leaf(e: &io::Error) -> Option<usize> {
+    match bitbm25::diagnostic(e)? {
+        bitbm25::Diagnostic::Refused { id, values, .. } if *id != "invalid-input" => values.iter().find(|(k, _)| *k == "leaf")?.1.parse().ok(),
+        _ => None,
     }
 }
 
