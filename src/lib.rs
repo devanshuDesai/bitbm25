@@ -42,6 +42,7 @@ pub mod lab;
 #[cfg(any(test, feature = "oracle"))]
 pub mod oracle;
 mod pred;
+mod msm;
 mod query;
 mod tin;
 mod scan;
