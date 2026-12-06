@@ -112,19 +112,17 @@ pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Se
 }
 
 /// Writes a just-published segment's cache file, so that no first query builds it: copied from
-/// `src`, a local file of the same bytes (a build's), or else from the pages. Best effort: `ensure`
-/// builds whatever this leaves, and a cache file is never needed for correctness.
-pub(crate) fn seed(rel: &PgRelation, e: &SegmentEntry, src: Option<&Path>) {
+/// `src`, a local file of the same bytes (a build's). Best effort: `ensure` builds whatever this
+/// leaves, and a cache file is never needed for correctness. (A VACUUM merge needs no seed: its
+/// next round's view maps the output before VACUUM returns.)
+pub(crate) fn seed(rel: &PgRelation, e: &SegmentEntry, src: &Path) {
     check_stamp_file();
     let incarnation = crate::page::meta::read_meta(rel).incarnation;
     let path = segment_path(rel, incarnation, e);
     if path.exists() {
         return;
     }
-    let _ = match src {
-        Some(src) => copy_in(src, &path),
-        None => build(rel, e, &path),
-    };
+    let _ = copy_in(src, &path);
 }
 
 /// A temporary name beside `path`, removed on drop unless renamed.

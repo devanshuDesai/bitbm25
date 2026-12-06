@@ -790,7 +790,7 @@ mod tests {
 
     /// Codex r5 blocking 2: the matcher would compute index expressions on rows row-level
     /// security hides (here a division by zero); it is refused instead.
-    #[pg_test(error = "a matcher scan over an expression index under row-level security is not supported yet")]
+    #[pg_test(error = "a matcher scan over an expression or partial index under row-level security is not supported yet")]
     fn matcher_refused_on_expression_index_under_rls() {
         Spi::run(
             "CREATE TABLE rx (n int, note text); INSERT INTO rx SELECT i % 5, 'n' FROM generate_series(1, 50) i;
@@ -800,6 +800,19 @@ mod tests {
         )
         .unwrap();
         Spi::run("SELECT count(*) FROM rx WHERE ((100 / n)::text ==> '25') OR note = 'x'").unwrap();
+    }
+
+    /// Review: rows outside a partial index's predicate are skipped before the matcher computes
+    /// their index values (a build never computes them: here a division by zero).
+    #[pg_test]
+    fn matcher_skips_rows_outside_partial_predicate() {
+        Spi::run(
+            "CREATE TABLE rp (n int, note text); INSERT INTO rp SELECT i % 5, 'n' FROM generate_series(1, 50) i;
+             CREATE INDEX rp_idx ON rp USING bitbm25 (((100 / n)::text)) WHERE n <> 0",
+        )
+        .unwrap();
+        let n = Spi::get_one::<i64>("SELECT count(*) FROM rp WHERE n <> 0 AND (((100 / n)::text ==> '25') OR note = 'x')").unwrap().unwrap();
+        assert_eq!(n, 10, "the rows with n = 4");
     }
 
     #[pg_test]

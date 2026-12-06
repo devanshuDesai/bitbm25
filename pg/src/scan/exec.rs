@@ -191,7 +191,7 @@ pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg
 }
 
 /// Evaluates `e` in `econtext` (through pgrx's guard: it may call a function that raises).
-unsafe fn eval(e: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> (pg_sys::Datum, bool) {
+pub(crate) unsafe fn eval(e: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> (pg_sys::Datum, bool) {
     // SAFETY: an initialized expression and its context.
     unsafe {
         let mut isnull = false;

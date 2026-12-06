@@ -395,8 +395,9 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             // expression would run on rows row-level security hides (an error, or a leak through
             // a non-leakproof function) — Codex r5 blocking 2
             // ponytail: refused; evaluating the security quals before FormIndexDatum would allow it
-            if !(*rte).securityQuals.is_null() && !(*index).indexprs.is_null() {
-                unsupported("a matcher scan over an expression index under row-level security");
+            // (a partial index's predicate too: the matcher tests it on every row)
+            if !(*rte).securityQuals.is_null() && (!(*index).indexprs.is_null() || !(*index).indpred.is_null()) {
+                unsupported("a matcher scan over an expression or partial index under row-level security");
             }
             warn("the index can't narrow this query: a matcher scan tests every row".into());
             // until Task 15's formula: a seq scan's cost plus cpu_operator_cost x 100 per row
