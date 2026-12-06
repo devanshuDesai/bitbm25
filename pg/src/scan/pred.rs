@@ -180,6 +180,8 @@ struct Ctx<'a> {
     desc: &'a Descriptor,
     ops: MatchOps,
     out: Built,
+    /// dis-max tie-breaker rewrites around the walk now (each copies its subtree)
+    tie_depth: u32,
 }
 
 /// A covered column an expression is: its engine column, its kind (an array's element kind; a
@@ -221,6 +223,26 @@ pub(crate) unsafe fn match_args(n: *mut pg_sys::Node) -> Option<(*mut pg_sys::No
         let l = PgList::<pg_sys::Node>::from_pg(args);
         (l.len() == 2).then(|| (l.get_ptr(0).unwrap(), l.get_ptr(1).unwrap()))
     }
+}
+
+/// Most `==>` leaves one table's tree may hold (dis-max tie-breaker copies included): plan
+/// numbers are u16, and every leaf is a search of its own at execution.
+pub(crate) const MAX_LEAVES: usize = 4096;
+
+/// `query-too-many-leaves` (54000).
+fn too_many_leaves(n: usize) -> ! {
+    crate::diag::Diag::new("query-too-many-leaves", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("a table's restrictions may hold {MAX_LEAVES} ==> leaves (dis-max tie-breaker copies included), not {n}"))
+        .hint("Use fewer ==> on the table, or a dis-max with tie_breaker 0 (no copies); several words in one ==> are one leaf.")
+        .raise()
+}
+
+/// `n` as a plan number; one past u16 is refused, never wrapped.
+fn n16(n: usize, what: &str) -> u16 {
+    u16::try_from(n).unwrap_or_else(|_| {
+        crate::diag::Diag::new("query-too-many-leaves", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("a table's restrictions hold too many {what} for one scan ({n})"))
+            .hint("Split the query.")
+            .raise()
+    })
 }
 
 /// A `bitbm25.disjunction_max(ARRAY[..], ..)` call's elements, if `n` is one.
@@ -296,7 +318,16 @@ pub(crate) unsafe fn strip(mut n: *mut pg_sys::Node) -> *mut pg_sys::Node {
 impl Ctx<'_> {
     fn expr(&mut self, n: *mut pg_sys::Node) -> u16 {
         self.out.exprs.push(n);
-        (self.out.exprs.len() - 1) as u16
+        n16(self.out.exprs.len() - 1, "expressions")
+    }
+
+    /// The number of the leaf just pushed; past `MAX_LEAVES`, `query-too-many-leaves`.
+    fn leaf_number(&self) -> u16 {
+        let n = self.out.tree.leaves.len();
+        if n > MAX_LEAVES {
+            too_many_leaves(n);
+        }
+        n16(n - 1, "leaves")
     }
 
     fn residual(&mut self, n: *mut pg_sys::Node, rule: Rule) -> PlanPred {
@@ -307,7 +338,7 @@ impl Ctx<'_> {
         // SAFETY: deparsing a planner expression for display.
         let text = unsafe { deparse(self.root, self.rel, n) };
         self.out.tree.residuals.push(text);
-        PlanPred::Residual { clause: (self.out.tree.residuals.len() - 1) as u16, rule }
+        PlanPred::Residual { clause: n16(self.out.tree.residuals.len() - 1, "restrictions"), rule }
     }
 
     /// The index column (0-based) `n` is, if any.
@@ -440,7 +471,7 @@ impl Ctx<'_> {
             let (query, key) = (self.expr(right), self.expr(left));
             self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: None, array: false, nonempty_const: false });
             self.out.leaf_exprs.push(n);
-            let i = (self.out.tree.leaves.len() - 1) as u16;
+            let i = self.leaf_number();
             if absent { PlanPred::Absent(i) } else { PlanPred::Leaf(i) }
         }
     }
@@ -473,7 +504,16 @@ impl Ctx<'_> {
                     Err(_) => tie_out_of_range(None),
                 },
             };
+            // a tie-breaker's rewrite copies its subtree: two of them may nest, not more
+            let rewrites = !matches!(t, Some(t) if t == 0.0 || t == 1.0);
+            if rewrites && self.tie_depth >= 2 {
+                crate::diag::Diag::new("query-too-many-leaves", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, "a dis-max with a tie-breaker may nest inside at most one other")
+                    .hint("Flatten the nesting: list the inner predicates in the outer dis-max, or use tie_breaker 0 (or 1) inside.")
+                    .raise();
+            }
+            self.tie_depth += rewrites as u32;
             let kids: Vec<PlanPred> = PgList::<pg_sys::Node>::from_pg(elems).iter_ptr().map(|e| self.walk(e)).collect();
+            self.tie_depth -= rewrites as u32;
             match t {
                 Some(t) if t == 0.0 => return PlanPred::DisMax(kids),
                 Some(t) if t == 1.0 => return PlanPred::Or(kids),
@@ -483,6 +523,12 @@ impl Ctx<'_> {
                 None => Some(self.expr(tie.unwrap())),
                 Some(_) => None,
             };
+            // every leaf below is copied once more: bounded before any copy is made
+            let mut below = Vec::new();
+            kids.iter().for_each(|k| collect_leaves(k, &mut below));
+            if self.out.tree.leaves.len() + below.len() > MAX_LEAVES {
+                too_many_leaves(self.out.tree.leaves.len() + below.len());
+            }
             // the originals take the 1 - t side, their copies (fresh registry entries) the t side
             let mut leaves = Vec::new();
             kids.iter().for_each(|k| collect_leaves(k, &mut leaves));
@@ -496,7 +542,7 @@ impl Ctx<'_> {
                 }
                 self.out.tree.leaves.push(copy);
                 self.out.leaf_exprs.push(self.out.leaf_exprs[i as usize]);
-                map.insert(i, (self.out.tree.leaves.len() - 1) as u16);
+                map.insert(i, self.leaf_number());
             }
             for &i in &leaves {
                 let l = &mut self.out.tree.leaves[i as usize];
@@ -545,7 +591,7 @@ impl Ctx<'_> {
             let (query, key) = (self.expr(right), self.expr(left));
             self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: None, array: true, nonempty_const: constant.is_some_and(|k| k > 0) });
             self.out.leaf_exprs.push(n);
-            PlanPred::Leaf((self.out.tree.leaves.len() - 1) as u16)
+            PlanPred::Leaf(self.leaf_number())
         }
     }
 
@@ -894,6 +940,8 @@ impl Ctx<'_> {
     unsafe fn walk(&mut self, n: *mut pg_sys::Node) -> PlanPred {
         // SAFETY: as above.
         unsafe {
+            pg_sys::check_stack_depth();
+            pgrx::check_for_interrupts();
             if tag(n) == pg_sys::NodeTag::T_BoolExpr {
                 let b = n.cast::<pg_sys::BoolExpr>();
                 let args = PgList::<pg_sys::Node>::from_pg((*b).args);
@@ -1145,14 +1193,14 @@ pub(crate) unsafe fn leaf_matches(index: *mut pg_sys::IndexOptInfo, left: *mut p
 /// scan's keys and arguments (plan revision A2, B7).
 pub(crate) unsafe fn covered_column(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, n: *mut pg_sys::Node) -> Result<Col, Rule> {
     let out = Built { tree: Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }, exprs: Vec::new(), leaf_exprs: Vec::new() };
-    let cx = Ctx { root, rel, index, desc, ops: MatchOps([pg_sys::InvalidOid; 2]), out };
+    let cx = Ctx { root, rel, index, desc, ops: MatchOps([pg_sys::InvalidOid; 2]), out, tie_depth: 0 };
     // SAFETY: the planner's structures and an expression of `rel`.
     unsafe { cx.covered(n) }
 }
 
 /// Builds `rel`'s tree from its restrictions, for `index` whose descriptor is `desc`.
 pub(crate) unsafe fn build(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, ops: MatchOps) -> Built {
-    let mut cx = Ctx { root, rel, index, desc, ops, out: Built { tree: Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }, exprs: Vec::new(), leaf_exprs: Vec::new() } };
+    let mut cx = Ctx { root, rel, index, desc, ops, tie_depth: 0, out: Built { tree: Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }, exprs: Vec::new(), leaf_exprs: Vec::new() } };
     // SAFETY: the planner's restrictions for this relation.
     unsafe {
         let security = (*root).qual_security_level;
@@ -1172,6 +1220,10 @@ pub(crate) unsafe fn build(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Rel
         }
         cx.out.tree.pred = PlanPred::And(top);
     }
+    // the leaves nested in residuals count too
+    if cx.out.tree.leaves.len() > MAX_LEAVES {
+        too_many_leaves(cx.out.tree.leaves.len());
+    }
     cx.out
 }
 
@@ -1181,7 +1233,7 @@ pub(crate) unsafe fn build(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Rel
 pub(crate) unsafe fn build_filter(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, ops: MatchOps, clause: *mut pg_sys::Node, tree: &mut Tree, exprs: &mut Vec<*mut pg_sys::Node>) -> Result<PlanPred, Rule> {
     let empty = Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() };
     let out = Built { tree: std::mem::replace(tree, empty), exprs: std::mem::take(exprs), leaf_exprs: Vec::new() };
-    let mut cx = Ctx { root, rel, index, desc, ops, out };
+    let mut cx = Ctx { root, rel, index, desc, ops, out, tie_depth: 0 };
     // SAFETY: a planner expression of `rel`.
     let p = unsafe { cx.walk(clause) };
     (*tree, *exprs) = (cx.out.tree, cx.out.exprs);
@@ -1327,7 +1379,7 @@ impl Tree {
             match p {
                 PlanPred::And(v) | PlanPred::Or(v) => {
                     o.push(if matches!(p, PlanPred::And(_)) { 1 } else { 2 });
-                    o.extend_from_slice(&(v.len() as u16).to_le_bytes());
+                    o.extend_from_slice(&n16(v.len(), "plan items").to_le_bytes());
                     v.iter().for_each(|c| pred(o, c));
                 }
                 PlanPred::Not(c) => {
@@ -1336,7 +1388,7 @@ impl Tree {
                 }
                 PlanPred::DisMax(v) => {
                     o.push(10);
-                    o.extend_from_slice(&(v.len() as u16).to_le_bytes());
+                    o.extend_from_slice(&n16(v.len(), "plan items").to_le_bytes());
                     v.iter().for_each(|c| pred(o, c));
                 }
                 PlanPred::Leaf(i) | PlanPred::Absent(i) => {
@@ -1371,7 +1423,7 @@ impl Tree {
         }
         let mut o = Vec::new();
         pred(&mut o, &self.pred);
-        o.extend_from_slice(&(self.leaves.len() as u16).to_le_bytes());
+        o.extend_from_slice(&n16(self.leaves.len(), "plan items").to_le_bytes());
         for l in &self.leaves {
             match &l.target {
                 LeafTarget::Field(f) => {
@@ -1381,7 +1433,7 @@ impl Tree {
                 LeafTarget::Path(c, p) => {
                     o.push(1);
                     o.extend_from_slice(&c.to_le_bytes());
-                    o.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                    o.extend_from_slice(&n16(p.len(), "plan items").to_le_bytes());
                     for k in p {
                         o.extend_from_slice(&(k.len() as u32).to_le_bytes());
                         o.extend_from_slice(k.as_bytes());
@@ -1397,12 +1449,12 @@ impl Tree {
             o.extend_from_slice(&te.to_le_bytes());
             o.push(tside as u8);
         }
-        o.extend_from_slice(&(self.residuals.len() as u16).to_le_bytes());
+        o.extend_from_slice(&n16(self.residuals.len(), "plan items").to_le_bytes());
         for r in &self.residuals {
             o.extend_from_slice(&(r.len() as u32).to_le_bytes());
             o.extend_from_slice(r.as_bytes());
         }
-        o.extend_from_slice(&(self.implied.len() as u16).to_le_bytes());
+        o.extend_from_slice(&n16(self.implied.len(), "plan items").to_le_bytes());
         for i in &self.implied {
             o.extend_from_slice(&i.to_le_bytes());
         }

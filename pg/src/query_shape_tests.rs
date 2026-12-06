@@ -592,5 +592,121 @@ mod tests {
         assert_eq!(Spi::get_one::<bool>("SELECT bitbm25.disjunction_max(ARRAY[false, NULL])").unwrap(), None);
         assert_eq!(Spi::get_one::<bool>("SELECT bitbm25.disjunction_max(ARRAY[false, true, NULL])").unwrap(), Some(true));
     }
+
+    /// Security review of the tie-breaker rewrite: nesting and size are bounded before any copy
+    /// is made (query-too-many-leaves), never a wrapped leaf number or a blow-up.
+    #[pg_test]
+    fn dismax_rewrite_is_bounded() {
+        dismax_table();
+        let dm = |a: &str, b: &str| format!("bitbm25.disjunction_max(ARRAY[{a}, {b}], 0.5)");
+        let deep = dm(&dm(&dm("title ==> 'a'", "body ==> 'b'"), "body ==> 'c'"), "title ==> 'd'");
+        let f = fields(&format!("EXPLAIN SELECT id FROM docs WHERE {deep}"));
+        assert_eq!(f[0], "54000", "{f:?}");
+        assert!(f[3].ends_with("See bitbm25 error query-too-many-leaves."), "{f:?}");
+        let wide = (0..2_100).map(|i| format!("body ==> 'w{i}'")).collect::<Vec<_>>().join(", ");
+        let f = fields(&format!("EXPLAIN SELECT id FROM docs WHERE bitbm25.disjunction_max(ARRAY[{wide}], 0.5)"));
+        assert_eq!(f[0], "54000", "{f:?}");
+        assert!(f[3].ends_with("See bitbm25 error query-too-many-leaves."), "{f:?}");
+        // two deep is allowed, and scores as the formula over the one-leaf scores
+        let q = format!("SELECT id, bitbm25.score(ctid) FROM docs WHERE {}", dm(&dm("title ==> 'shoes'", "body ==> 'shoes'"), "body ==> 'boots'"));
+        let one = |sql: &str| id_scores(sql).into_iter().map(|(i, s)| (i, s as f64)).collect::<std::collections::HashMap<i32, f64>>();
+        let (t, b, c) = (one("SELECT id, bitbm25.score(ctid) FROM docs WHERE title ==> 'shoes'"), one("SELECT id, bitbm25.score(ctid) FROM docs WHERE body ==> 'shoes'"), one("SELECT id, bitbm25.score(ctid) FROM docs WHERE body ==> 'boots'"));
+        let got = id_scores(&q);
+        assert_eq!(got.iter().map(|x| x.0).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        for (id, s) in got {
+            let inner: Vec<f64> = [t.get(&id), b.get(&id)].into_iter().flatten().copied().collect();
+            let mut outer: Vec<f64> = Vec::new();
+            if !inner.is_empty() {
+                outer.push(0.5 * inner.iter().copied().fold(f64::MIN, f64::max) + 0.5 * inner.iter().sum::<f64>());
+            }
+            outer.extend(c.get(&id).copied());
+            let want = 0.5 * outer.iter().copied().fold(f64::MIN, f64::max) + 0.5 * outer.iter().sum::<f64>();
+            assert!((s as f64 - want).abs() <= 1e-5 * want.abs().max(1.0), "row {id}: {s} vs {want}");
+        }
+    }
+
+    // ---- Task 15: parameterized paths and LATERAL ----
+
+    /// (author, post, score) of a constant query per author, from its own scan.
+    fn per_author_scores(limit: Option<usize>) -> Vec<(i32, i32, u32)> {
+        let rows: Vec<(i32, Option<String>)> = Spi::connect(|c| c.select("SELECT id, topics FROM authors ORDER BY id", None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<String>(2).unwrap())).collect());
+        let mut out = Vec::new();
+        for (a, t) in rows {
+            let Some(t) = t else { continue };
+            let lim = limit.map_or(String::new(), |k| format!(" ORDER BY 2 DESC, 1 LIMIT {k}"));
+            for (p, sc) in id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM posts WHERE body ==> {}{lim}", pgrx::spi::quote_literal(&t))) {
+                out.push((a, p, sc.to_bits()));
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    fn triples(sql: &str) -> Vec<(i32, i32, u32)> {
+        let mut v: Vec<(i32, i32, u32)> = Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<i32>(2).unwrap().unwrap(), r.get::<f32>(3).unwrap().unwrap().to_bits())).collect());
+        v.sort_unstable();
+        v
+    }
+
+    #[pg_test]
+    fn lateral_top3_per_outer_row() {
+        join_tables();
+        let got = triples("SELECT a.id, s.id, s.score FROM authors a CROSS JOIN LATERAL (SELECT p.id, bitbm25.score(p.ctid) AS score FROM posts p WHERE p.body ==> a.topics ORDER BY 2 DESC, 1 LIMIT 3) s");
+        assert_eq!(got, per_author_scores(Some(3)));
+    }
+
+    #[pg_test]
+    fn join_clause_parameterized_scores() {
+        join_tables();
+        let q = "SELECT a.id, p.id, bitbm25.score(p.ctid) FROM authors a JOIN posts p ON p.body ==> a.topics";
+        Spi::run("SET enable_hashjoin = off; SET enable_mergejoin = off").unwrap();
+        let e = explain(q);
+        assert!(e.contains("Nested Loop") && e.contains("Custom Scan (bitbm25)") && e.contains("Predicate: Leaf 0"), "{e}");
+        assert_eq!(triples(q), per_author_scores(None));
+        let lq = "SELECT a.id, p.id, bitbm25.score(p.ctid) FROM authors a LEFT JOIN posts p ON p.body ==> a.topics WHERE p.id IS NOT NULL";
+        assert_eq!(triples(lq), per_author_scores(None));
+    }
+
+    #[pg_test]
+    fn left_joins() {
+        join_tables();
+        assert_eq!(digest("SELECT p.id, a.id FROM posts p LEFT JOIN authors a ON p.body ==> a.topics"), digest("SELECT p.id, a.id FROM posts p LEFT JOIN authors a ON pg_temp.body_m(a.id, p.id)"));
+        let f = fields("SELECT p.id, a.id, bitbm25.score(p.ctid) FROM posts p LEFT JOIN authors a ON p.body ==> a.topics");
+        assert_eq!(f[0], "0A000", "{f:?}");
+        assert!(f[3].contains("LATERAL") && f[3].ends_with("See bitbm25 error score-unbound."), "{f:?}");
+    }
+
+    #[pg_test]
+    fn score_per_side_of_a_join() {
+        join_tables();
+        Spi::run("CREATE INDEX authors_topics ON authors USING bitbm25 (topics); SET enable_hashjoin = off; SET enable_mergejoin = off").unwrap();
+        let q = "SELECT p.id, a.id, bitbm25.score(p.ctid) + bitbm25.score(a.ctid) FROM posts p JOIN authors a ON p.author = a.id WHERE p.body ==> 'w1' AND a.topics ==> 'w1'";
+        let ps: std::collections::HashMap<i32, f32> = id_scores("SELECT id, bitbm25.score(ctid) FROM posts WHERE body ==> 'w1'").into_iter().collect();
+        let as_: std::collections::HashMap<i32, f32> = id_scores("SELECT id, bitbm25.score(ctid) FROM authors WHERE topics ==> 'w1'").into_iter().collect();
+        let got = triples(q);
+        assert!(!got.is_empty());
+        for (p, a, s) in got {
+            assert_eq!(s, (ps[&p] + as_[&a]).to_bits(), "post {p} author {a}");
+        }
+    }
+
+    /// The deparse context is the query's whole range table: a parameterized scan's residual that
+    /// references the outer relation prints its columns by name, the outer one at varno 1 or 2.
+    #[pg_test]
+    fn residual_with_outer_columns_deparses() {
+        join_tables();
+        Spi::run("SET enable_hashjoin = off; SET enable_mergejoin = off").unwrap();
+        for q in [
+            "SELECT a.id, p.id FROM authors a JOIN posts p ON p.body ==> a.topics AND p.id + a.id > 3",
+            "SELECT a.id, p.id FROM posts p JOIN authors a ON p.body ==> a.topics AND p.id + a.id > 3",
+        ] {
+            let e = verbose(q);
+            assert!(!e.contains("bogus"), "{e}");
+            if e.contains("Not Pushed Down") {
+                assert!(e.contains("a.id"), "the outer column by its name: {e}");
+            }
+            assert_eq!(digest(q), digest(&q.replace("p.body ==> a.topics", "pg_temp.body_m(a.id, p.id)")), "{q}");
+        }
+    }
 }
 
