@@ -546,9 +546,8 @@ unsafe fn count(s: *mut CountState, inner: &CountInner) -> u64 {
                 let Some((d, _)) = values[leaf.query as usize] else { return None };
                 let text = <&str as FromDatum>::from_polymorphic_datum(d, false, pg_sys::TEXTOID).unwrap_or("");
                 let schema = crate::descriptor::engine_schema_of(&view.desc);
-                let f = &schema.fields[0];
                 let at = EngineAt::Query { text, cursor: cursor_position((*s).css.ss.ps.state, inner.carets[leaf.query as usize]), relation: Some(((*(*s).heap).rd_id, (*(*s).index).rd_id)) };
-                let q = bitbm25::Query::parse_tin(f.search_analyzer.as_ref().unwrap_or(&f.analyzer), text).unwrap_or_else(|e| raise_engine(e, at));
+                let q = crate::tinql::parse(&schema.fields[0], text).unwrap_or_else(|e| raise_engine(e, at));
                 return Some(Search::new(parts, q).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt));
             }
             let (pred, schema) = pred_for(s, inner, &values, view);

@@ -91,7 +91,7 @@ unsafe fn selectivity(rel: *mut pg_sys::RelOptInfo, left: *mut pg_sys::Node, tex
             // segment: pending rows count toward N, with no terms)
             let schema = std::sync::Arc::new(desc.engine_schema());
             let f = &schema.fields[field as usize];
-            let Ok(q) = Query::parse_tin(f.search_analyzer.as_ref().unwrap_or(&f.analyzer), text) else { return None };
+            let Ok(q) = crate::tinql::parse(f, text) else { return None };
             PART_OPENS.fetch_add(1, Relaxed);
             let (parts, segments) = crate::view::segment_parts(&r);
             let pred = bitbm25::Pred::Leaf { field, query: q.clone(), weight: bitbm25::Weighting::Bm25 };

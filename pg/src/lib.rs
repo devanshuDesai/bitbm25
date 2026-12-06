@@ -45,6 +45,9 @@ mod page;
 mod options_tests;
 mod scan;
 mod sql;
+mod tinql;
+#[cfg(any(test, feature = "pg_test"))]
+mod tinql_tests;
 mod vacuum;
 #[cfg(any(test, feature = "pg_test"))]
 mod vacuum_tests;
@@ -67,6 +70,10 @@ pub extern "C-unwind" fn _PG_init() {
     scan::plan::register();
     scan::count::register();
     scan::plan::register_gucs();
+    tinql::register_gucs();
+    // every bitbm25 setting is defined above: a misspelt one is an error, not a silent no-op
+    // SAFETY: a static NUL-terminated prefix, in _PG_init after the definitions.
+    unsafe { pg_sys::MarkGUCPrefixReserved(c"bitbm25".as_ptr()) };
     // SAFETY: _PG_init runs once per backend, before any planning that could call the hooks.
     unsafe {
         PREV_SET_REL_PATHLIST = pg_sys::set_rel_pathlist_hook;

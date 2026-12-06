@@ -1,0 +1,126 @@
+//! TINQL through Postgres (query-language plan, addendum Tasks 10-14): the per-field parser and
+//! its GUC on every parse site, the error ids, errors at their leaf, the positions HINT, and the
+//! Lead manifest on our side.
+
+#[pgrx::pg_schema]
+mod tests {
+    use pgrx::prelude::*;
+
+    fn ids(sql: &str) -> Vec<i32> {
+        let mut v: Vec<i32> = Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect());
+        v.sort_unstable();
+        v
+    }
+
+    fn one(sql: &str) -> i64 {
+        Spi::get_one::<i64>(sql).unwrap().unwrap()
+    }
+
+    fn explain(sql: &str) -> String {
+        Spi::connect(|c| c.select(&format!("EXPLAIN (COSTS OFF, VERBOSE) {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"))
+    }
+
+    /// Runs `sql` in a PL/pgSQL block that catches its error and returns the error's fields:
+    /// SQLSTATE, message, detail, hint, context, table, constraint.
+    fn fields(sql: &str) -> Vec<String> {
+        let block = format!(
+            "CREATE OR REPLACE FUNCTION pg_temp.diag() RETURNS text[] LANGUAGE plpgsql AS $f$
+             DECLARE s text; m text; d text; h text; c text; t text; k text;
+             BEGIN
+               EXECUTE {};
+               RETURN NULL;
+             EXCEPTION WHEN OTHERS THEN
+               GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE, m = MESSAGE_TEXT, d = PG_EXCEPTION_DETAIL,
+                 h = PG_EXCEPTION_HINT, c = PG_EXCEPTION_CONTEXT, t = TABLE_NAME, k = CONSTRAINT_NAME;
+               RETURN ARRAY[s, m, d, h, c, t, k];
+             END $f$",
+            pgrx::spi::quote_literal(sql)
+        );
+        Spi::run(&block).unwrap();
+        Spi::get_one::<Vec<Option<String>>>("SELECT pg_temp.diag()").unwrap().unwrap_or_else(|| panic!("no error from {sql}")).into_iter().map(|f| f.unwrap_or_default()).collect()
+    }
+
+    #[pg_test]
+    fn fuzzy_transposition_guc() {
+        Spi::run("CREATE TABLE f (id int, body text); INSERT INTO f VALUES (1, 'abcd'), (2, 'acbd'), (3, 'xyz'); CREATE INDEX f_idx ON f USING bitbm25 (body) WITH (positions = true)").unwrap();
+        assert_eq!(Spi::get_one::<String>("SHOW bitbm25.fuzzy_transposition_cost").unwrap().unwrap(), "2");
+        assert_eq!(ids("SELECT id FROM f WHERE body ==> 'abcd~1'"), [1], "a swap is two edits at TIN's cost");
+        Spi::run("SET bitbm25.fuzzy_transposition_cost = 1").unwrap();
+        assert_eq!(ids("SELECT id FROM f WHERE body ==> 'abcd~1'"), [1, 2]);
+        assert_eq!(fields("SET bitbm25.fuzzy_transposition_cost = 3")[0], "22023");
+        let f = fields("SET bitbm25.fuzzy_transposition_costs = 1");
+        assert!(f[1].contains("bitbm25.fuzzy_transposition_costs"), "a misspelt setting is refused: {f:?}");
+    }
+
+    /// The tables of `options_reach_every_parse_site`: `p1` (one field) and `p2` (two fields),
+    /// each also as `p1m`/`p2m` with `max_token_bytes = 4`. Rows 1 `abcd`, 2 `acbd`, then 200 of
+    /// `xyz`; `note` is never covered.
+    fn fill_paths() {
+        for (t, cols, extra) in [("p1", "(body)", ""), ("p2", "(title, body)", ""), ("p1m", "(body)", ", max_token_bytes = 4"), ("p2m", "(title, body)", ", max_token_bytes = 4")] {
+            Spi::run(&format!(
+                "CREATE TABLE {t} (id int, title text, body text, note int);
+                 INSERT INTO {t} VALUES (1, 't', 'abcd', 1), (2, 't', 'acbd', 2);
+                 INSERT INTO {t} SELECT i, 't', 'xyz', i FROM generate_series(3, 202) i;
+                 CREATE INDEX {t}_idx ON {t} USING bitbm25 {cols} WITH (positions = true{extra});
+                 ANALYZE {t}"
+            ))
+            .unwrap();
+        }
+        Spi::run("CREATE FUNCTION label(i int, q text) RETURNS text VOLATILE LANGUAGE plpgsql AS $$ BEGIN RETURN q; END $$").unwrap();
+    }
+
+    /// Every parse site reads the field's options and the GUC: the plain and general row scans,
+    /// the plain and tree counts, the matcher, and the per-row leaf (whose parse the EvalPlanQual
+    /// recheck shares). `abcd~1` finds the swap `acbd` only at cost 1; `abcdefg*` is longer than
+    /// the index keeps a term on the `m` tables.
+    #[pg_test]
+    fn options_reach_every_parse_site() {
+        fill_paths();
+        let paths = |t1: &str, t2: &str, q: &str| -> Vec<(String, &'static str)> {
+            let q = q.replace('\'', "''");
+            vec![
+                (format!("SELECT id FROM {t1} WHERE body ==> '{q}'"), "Predicate: Leaf 0"),
+                (format!("SELECT id FROM {t2} WHERE title ==> 'zz' OR body ==> '{q}'"), "Predicate: (Leaf 0 OR Leaf 1)"),
+                (format!("SELECT count(*) FROM {t1} WHERE body ==> '{q}'"), "bitbm25 count"),
+                (format!("SELECT count(*) FROM {t2} WHERE title ==> 'zz' OR body ==> '{q}'"), "bitbm25 count"),
+                (format!("SELECT id FROM {t1} WHERE body ==> '{q}' OR note < 0"), "Mode: matcher"),
+                (format!("SELECT id FROM {t1} WHERE body ==> '*' AND (body ==> label(id, '{q}')) IS TRUE"), "Custom Scan (bitbm25)"),
+            ]
+        };
+        for cost in [2, 1] {
+            Spi::run(&format!("SET bitbm25.fuzzy_transposition_cost = {cost}")).unwrap();
+            let want: &[i32] = if cost == 1 { &[1, 2] } else { &[1] };
+            for (sql, shape) in paths("p1", "p2", "abcd~1") {
+                assert!(explain(&sql).contains(shape), "{sql}: {}", explain(&sql));
+                if sql.starts_with("SELECT count") {
+                    assert_eq!(one(&sql), want.len() as i64, "{sql} at cost {cost}");
+                } else {
+                    assert_eq!(ids(&sql), want, "{sql} at cost {cost}");
+                }
+            }
+        }
+        for (sql, shape) in paths("p1m", "p2m", "abcdefg*") {
+            assert!(explain(&sql).contains(shape), "{sql}: {}", explain(&sql));
+            let f = fields(&sql);
+            assert_eq!(f[0], "42601", "{sql}: {f:?}");
+            assert_eq!(f[1], "the literal \"abcdefg\" is 7 bytes; the index cuts terms at 4: shorten it below that", "{sql}: {f:?}");
+        }
+    }
+
+    /// Arrays: under `preserve` 100 positions separate elements (the index's placement), under
+    /// `collapse` they follow on. (A regression check: the query side's gaps and positions flag
+    /// can't be told apart until piece 6's analyzers drop or stack tokens.)
+    #[pg_test]
+    fn preserve_arrays_in_query_and_index() {
+        for gaps in ["preserve", "collapse"] {
+            Spi::run(&format!(
+                "CREATE TABLE pa_{gaps} (id int, tags text[]); INSERT INTO pa_{gaps} VALUES (1, ARRAY['w1 w2', 'w3 w4']), (2, ARRAY['w9']);
+                 CREATE INDEX pa_{gaps}_idx ON pa_{gaps} USING bitbm25 (tags) WITH (positions = true, position_gaps = '{gaps}')"
+            ))
+            .unwrap();
+            let phrase = ids(&format!("SELECT id FROM pa_{gaps} WHERE tags ==> '\"w2 w3\"'"));
+            assert_eq!(phrase, if gaps == "preserve" { vec![] } else { vec![1] }, "{gaps}");
+            assert_eq!(ids(&format!("SELECT id FROM pa_{gaps} WHERE tags ==> 'w2 NEAR/150 w3'")), [1], "{gaps}");
+        }
+    }
+}

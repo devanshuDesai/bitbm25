@@ -273,12 +273,6 @@ impl Inner {
         self.private.tree.leaves.iter().enumerate().filter(|(_, l)| (l.in_tree && values[l.query as usize].is_none()) || Self::field_of(desc, &l.target).is_none()).map(|(i, _)| i as u16).collect()
     }
 
-    /// The analyzer a field's queries are parsed with.
-    fn search_analyzer(&self, field: u16) -> bitbm25::Analyzer {
-        let f = &self.schema.as_ref().unwrap().fields[field as usize];
-        f.search_analyzer.clone().unwrap_or_else(|| f.analyzer.clone())
-    }
-
     /// Where errors in leaf `i`'s query text point.
     fn at<'a>(&self, text: &'a str, i: usize) -> EngineAt<'a> {
         // SAFETY: the scan's relations, open.
@@ -306,22 +300,23 @@ impl Inner {
         if isnull {
             return Truth::Unknown;
         }
-        if !leaf.in_tree {
-            // its query may depend on the row: evaluated and parsed for this row, never kept
-            self.matchers[i] = None;
-            // SAFETY: the scan's expression and context, the row in `slot`.
-            let (q, qnull) = unsafe { eval(self.exprs[leaf.query as usize], self.econtext) };
-            if qnull {
-                return Truth::Unknown;
-            }
-            // SAFETY: a text datum.
-            let text = unsafe { crate::row::text_of(q) };
-            let parsed = bitbm25::Query::parse_tin(&self.search_analyzer(field), &text).and_then(|q| q.matcher());
+        if !leaf.in_tree || self.matchers[i].is_none() {
+            // an in-tree leaf's query is the scan's, parsed once; another's may depend on the
+            // row: evaluated and parsed for this row, never kept
+            let text = if leaf.in_tree {
+                self.query_of(i).unwrap_or_default()
+            } else {
+                self.matchers[i] = None;
+                // SAFETY: the scan's expression and context, the row in `slot`.
+                let (q, qnull) = unsafe { eval(self.exprs[leaf.query as usize], self.econtext) };
+                if qnull {
+                    return Truth::Unknown;
+                }
+                // SAFETY: a text datum.
+                unsafe { crate::row::text_of(q) }
+            };
+            let parsed = crate::tinql::parse(&self.schema.as_ref().unwrap().fields[field as usize], &text).and_then(|q| q.matcher());
             self.matchers[i] = Some(parsed.unwrap_or_else(|e| raise_engine(e, self.at(&text, i))));
-        } else if self.matchers[i].is_none() {
-            let text = self.query_of(i).unwrap_or_default();
-            let q = bitbm25::Query::parse_tin(&self.search_analyzer(field), &text).unwrap_or_else(|e| raise_engine(e, self.at(&text, i)));
-            self.matchers[i] = Some(q.matcher().unwrap_or_else(|e| raise_engine(e, self.at(&text, i))));
         }
         let f = &self.schema.as_ref().unwrap().fields[field as usize];
         let m = self.matchers[i].as_ref().unwrap();
@@ -380,17 +375,13 @@ pub(crate) fn engine_pred(
         // SAFETY: an evaluated text datum.
         values[tree.leaves[i].query as usize].map(|(d, _)| unsafe { <&str as FromDatum>::from_polymorphic_datum(d, false, pg_sys::TEXTOID) }.unwrap_or("").to_owned())
     };
-    let analyzer_of = |f: u16| {
-        let f = &schema.fields[f as usize];
-        f.search_analyzer.clone().unwrap_or_else(|| f.analyzer.clone())
-    };
     let unknown: BTreeSet<u16> = tree.leaves.iter().enumerate().filter(|(_, l)| (l.in_tree && values[l.query as usize].is_none()) || Inner::field_of(desc, &l.target).is_none()).map(|(i, _)| i as u16).collect();
     let cand = tree.pred.candidate(impure, &unknown);
     let engine_idx = tree.engine_leaf_indexes(&cand);
     for (i, l) in tree.leaves.iter().enumerate() {
         if engine_idx[i].is_some() {
             let text = text_of(i).unwrap_or_default();
-            if let Err(e) = bitbm25::Query::parse_tin(&analyzer_of(Inner::field_of(desc, &l.target).unwrap()), &text) {
+            if let Err(e) = crate::tinql::parse(&schema.fields[Inner::field_of(desc, &l.target).unwrap() as usize], &text) {
                 // SAFETY: the caller's executor state.
                 let cursor = unsafe { cursor_position(estate, carets[l.query as usize]) };
                 raise_engine(e, EngineAt::Query { text: &text, cursor, relation });
@@ -398,7 +389,7 @@ pub(crate) fn engine_pred(
         }
     }
     let field_of = |t: &LeafTarget| Inner::field_of(desc, t);
-    let inputs = crate::scan::pred::Inputs { values, desc, field_of: &field_of, analyzer_of: &analyzer_of };
+    let inputs = crate::scan::pred::Inputs { values, desc, field_of: &field_of, fields: &schema.fields };
     let pred = crate::scan::pred::to_engine(&cand, tree, &inputs).unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
     (pred, unknown, engine_idx)
 }
@@ -475,8 +466,7 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
                 inner.mode = Some(Mode::Sorted(Vec::new().into_iter())); // NULL query text: no row
                 return;
             };
-            let f = &schema.fields[0];
-            let q = bitbm25::Query::parse_tin(f.search_analyzer.as_ref().unwrap_or(&f.analyzer), &text).unwrap_or_else(|e| raise_engine(e, inner.at(&text, 0)));
+            let q = crate::tinql::parse(&schema.fields[0], &text).unwrap_or_else(|e| raise_engine(e, inner.at(&text, 0)));
             let search = Search::new(view.all_parts(), q).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt);
             mark("plain");
             inner.mode = Some(start_mode(search, inner.private.ordered(), inner.private.score_used(), false));

@@ -1000,15 +1000,15 @@ impl Tree {
 }
 
 /// What `to_engine` needs from the scan: each custom_exprs value evaluated at scan start (None
-/// for NULL), with its type, and how to resolve a leaf's field and analyzer.
+/// for NULL), with its type, how to resolve a leaf's field, and the schema's fields.
 pub(crate) struct Inputs<'a> {
     pub(crate) values: &'a [Option<(pg_sys::Datum, pg_sys::Oid)>],
     pub(crate) desc: &'a Descriptor,
     pub(crate) field_of: &'a dyn Fn(&LeafTarget) -> Option<u16>,
-    pub(crate) analyzer_of: &'a dyn Fn(u16) -> bitbm25::Analyzer,
+    pub(crate) fields: &'a [bitbm25::FieldSpec],
 }
 
-/// The engine's `Pred` for candidate `cand`: leaves parsed with their field's search analyzer
+/// The engine's `Pred` for candidate `cand`: leaves parsed as TINQL for their field
 /// from evaluated query texts, filters with their evaluated values converted to the column's
 /// kind. A filter whose value can't be represented exactly (a numeric not exact at the column's
 /// scale) becomes True, with a NOT directly above it: Postgres decides it from the heap.
@@ -1031,7 +1031,7 @@ pub(crate) fn to_engine(cand: &PlanPred, tree: &Tree, inp: &Inputs) -> std::io::
                 Some((d, _)) => unsafe { <&str as FromDatum>::from_polymorphic_datum(d, false, pg_sys::TEXTOID) }.unwrap_or(""),
                 None => "",
             };
-            Pred::Leaf { field, query: bitbm25::Query::parse_tin(&(inp.analyzer_of)(field), text)?, weight: Weighting::Bm25 }
+            Pred::Leaf { field, query: crate::tinql::parse(&inp.fields[field as usize], text)?, weight: Weighting::Bm25 }
         }
         f @ PlanPred::Filter { .. } => filter(f, inp).unwrap_or(Pred::True),
         PlanPred::Residual { .. } | PlanPred::True => Pred::True,
