@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use bitbm25::{ArrayOp, CmpOp, ColumnKind, Filter, Pred, RangeOp, RangeTest, Value, Weighting};
+use bitbm25::{ArrayOp, CmpOp, ColumnKind, Filter, Pred, RangeOp, RangeTest, Value};
 use pgrx::prelude::*;
 use pgrx::PgList;
 
@@ -114,6 +114,33 @@ pub(crate) struct LeafEntry {
     pub(crate) query: u16,
     pub(crate) key: u16,
     pub(crate) in_tree: bool,
+    /// `col ==> ANY (array)`: the query is the OR of the array's elements (`query` is the array).
+    pub(crate) array: bool,
+    /// The array is a non-empty constant (an empty one can't make a NOT of it TRUE everywhere).
+    pub(crate) nonempty_const: bool,
+}
+
+/// What an `==> ANY` leaf's array holds this execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArrayState {
+    Null,
+    Empty,
+    Elements { null_element: bool },
+}
+
+/// SQL's `= ANY` value of an array leaf on a row, from the engine's (or the Matcher's) answer
+/// (query-shape spec, "`==> ANY (..)`"): a NULL array is UNKNOWN; an empty one FALSE, NULL fields
+/// too; otherwise TRUE where the OR of the elements is TRUE, else UNKNOWN if the field is NULL
+/// or an element is NULL, else FALSE. The one rule every path applies.
+pub(crate) fn array_value(state: ArrayState, true_on_row: bool, field_is_null: bool) -> bitbm25::Truth {
+    use bitbm25::Truth;
+    match state {
+        ArrayState::Null => Truth::Unknown,
+        ArrayState::Empty => Truth::False,
+        _ if true_on_row => Truth::True,
+        ArrayState::Elements { null_element } if field_is_null || null_element => Truth::Unknown,
+        ArrayState::Elements { .. } => Truth::False,
+    }
 }
 
 /// A table's tree: the logical tree, its leaves, the expressions it refers to by index, the
@@ -169,6 +196,36 @@ unsafe fn args2(n: *mut pg_sys::Node) -> Option<(*mut pg_sys::Node, *mut pg_sys:
     unsafe {
         let l = PgList::<pg_sys::Node>::from_pg((*n.cast::<pg_sys::OpExpr>()).args);
         (l.len() == 2).then(|| (l.get_ptr(0).unwrap(), l.get_ptr(1).unwrap()))
+    }
+}
+
+/// A `==>`'s two sides: an OpExpr's arguments, or an `==> ANY`'s (column, array).
+pub(crate) unsafe fn match_args(n: *mut pg_sys::Node) -> Option<(*mut pg_sys::Node, *mut pg_sys::Node)> {
+    // SAFETY: the node's own argument list, by its tag.
+    unsafe {
+        let args = match tag(n) {
+            pg_sys::NodeTag::T_OpExpr => (*n.cast::<pg_sys::OpExpr>()).args,
+            pg_sys::NodeTag::T_ScalarArrayOpExpr => (*n.cast::<pg_sys::ScalarArrayOpExpr>()).args,
+            _ => return None,
+        };
+        let l = PgList::<pg_sys::Node>::from_pg(args);
+        (l.len() == 2).then(|| (l.get_ptr(0).unwrap(), l.get_ptr(1).unwrap()))
+    }
+}
+
+/// `query-array-form-unsupported` (0A000), at planning.
+pub(crate) fn array_form_unsupported(what: &str) -> ! {
+    crate::diag::Diag::new("query-array-form-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("{what}: not supported"))
+        .hint("Rewrite with unnest: EXISTS (SELECT 1 FROM unnest(arr) AS q(t) WHERE col ==> q.t) for ANY; the docs page gives the ALL form and its NULL-element caveat.")
+        .raise()
+}
+
+/// The element count of a constant text[] (NULL elements counted).
+unsafe fn const_text_array_len(n: *mut pg_sys::Node) -> usize {
+    // SAFETY: a non-NULL Const of an array of text.
+    unsafe {
+        let c = n.cast::<pg_sys::Const>();
+        pgrx::Array::<&str>::from_polymorphic_datum((*c).constvalue, false, (*c).consttype).map_or(1, |a| a.len())
     }
 }
 
@@ -269,6 +326,7 @@ impl Ctx<'_> {
             match tag(n) {
                 pg_sys::NodeTag::T_OpExpr if self.ops.has((*n.cast::<pg_sys::OpExpr>()).opno) => self.leaf(n),
                 pg_sys::NodeTag::T_OpExpr => self.op_filter(n),
+                pg_sys::NodeTag::T_ScalarArrayOpExpr if self.ops.has((*n.cast::<pg_sys::ScalarArrayOpExpr>()).opno) => self.any_leaf(n),
                 pg_sys::NodeTag::T_ScalarArrayOpExpr => self.in_filter(n),
                 pg_sys::NodeTag::T_NullTest => self.null_test(n),
                 pg_sys::NodeTag::T_Var => self.column_filter(n, FilterKind::Cmp(CmpOp::Eq), None, Some(true)),
@@ -322,10 +380,47 @@ impl Ctx<'_> {
                 LeafTarget::Field(_) => false,
             };
             let (query, key) = (self.expr(right), self.expr(left));
-            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true });
+            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, array: false, nonempty_const: false });
             self.out.leaf_exprs.push(n);
             let i = (self.out.tree.leaves.len() - 1) as u16;
             if absent { PlanPred::Absent(i) } else { PlanPred::Leaf(i) }
+        }
+    }
+
+    /// `col ==> ANY (array)`: one leaf whose query is the OR of the array's elements (spec
+    /// "`==> ANY (..)`"). `ALL` and an array that references a relation column are refused; a
+    /// constant empty array is FALSE; a volatile one is tested per row.
+    unsafe fn any_leaf(&mut self, n: *mut pg_sys::Node) -> PlanPred {
+        // SAFETY: as above.
+        unsafe {
+            let s = n.cast::<pg_sys::ScalarArrayOpExpr>();
+            if !(*s).useOr {
+                array_form_unsupported("==> ALL (..) isn't a TIN form");
+            }
+            let Some((left, right)) = match_args(n) else { return self.residual(n, Rule::Unrecognized) };
+            if !pg_sys::pull_varnos(self.root, right).is_null() {
+                array_form_unsupported("==> ANY (..) whose array references a column");
+            }
+            if pg_sys::contain_volatile_functions(right) || pg_sys::contain_subplans(right) {
+                self.register_nested_leaves(n);
+                return self.residual(n, if pg_sys::contain_subplans(right) { Rule::SubLink } else { Rule::VolatileExpression });
+            }
+            let r = strip(right);
+            let constant = (tag(r) == pg_sys::NodeTag::T_Const && !(*r.cast::<pg_sys::Const>()).constisnull).then(|| const_text_array_len(r));
+            if constant == Some(0) {
+                return PlanPred::False;
+            }
+            let target = match self.index_column(strip(left)).and_then(|c| self.desc.base.fields.iter().position(|f| f.column == c as i16 + 1)) {
+                Some(f) => LeafTarget::Field(f as u16),
+                None => match self.json_path(left) {
+                    Some((col, path)) => LeafTarget::Path(col, path),
+                    None => return self.residual(n, Rule::OtherIndex),
+                },
+            };
+            let (query, key) = (self.expr(right), self.expr(left));
+            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, array: true, nonempty_const: constant.is_some_and(|k| k > 0) });
+            self.out.leaf_exprs.push(n);
+            PlanPred::Leaf((self.out.tree.leaves.len() - 1) as u16)
         }
     }
 
@@ -341,8 +436,12 @@ impl Ctx<'_> {
                 }
                 let raw = cx;
                 let cx = &mut *raw.cast::<Ctx>();
-                if tag(node) == pg_sys::NodeTag::T_OpExpr && cx.ops.has((*node.cast::<pg_sys::OpExpr>()).opno) {
-                    if let Some((left, right)) = args2(node) {
+                let array = tag(node) == pg_sys::NodeTag::T_ScalarArrayOpExpr && cx.ops.has((*node.cast::<pg_sys::ScalarArrayOpExpr>()).opno);
+                if array && !(*node.cast::<pg_sys::ScalarArrayOpExpr>()).useOr {
+                    array_form_unsupported("==> ALL (..) isn't a TIN form");
+                }
+                if (tag(node) == pg_sys::NodeTag::T_OpExpr && cx.ops.has((*node.cast::<pg_sys::OpExpr>()).opno)) || array {
+                    if let Some((left, right)) = match_args(node) {
                         let target = match cx.index_column(strip(left)).and_then(|c| cx.desc.base.fields.iter().position(|f| f.column == c as i16 + 1)) {
                             Some(f) => Some(LeafTarget::Field(f as u16)),
                             None => cx.json_path(left).map(|(c, p)| LeafTarget::Path(c, p)),
@@ -354,7 +453,7 @@ impl Ctx<'_> {
                                 }
                             }
                             let (query, key) = (cx.expr(right), cx.expr(left));
-                            cx.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: false });
+                            cx.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: false, array, nonempty_const: false });
                             cx.out.leaf_exprs.push(node);
                         }
                     }
@@ -687,6 +786,8 @@ impl Ctx<'_> {
                                     self.residual(n, Rule::NotOverResidual)
                                 }
                                 PlanPred::Not(p) => *p,
+                                PlanPred::False => PlanPred::True,
+                                PlanPred::True => PlanPred::False,
                                 other => other,
                             };
                         }
@@ -989,6 +1090,13 @@ impl PlanPred {
     /// False, together with a NOT directly above them; AND drops True and OR drops False, nothing
     /// else simplified.
     pub(crate) fn candidate(&self, impure: &BTreeSet<u16>, unknown: &BTreeSet<u16>) -> PlanPred {
+        self.candidate_with(impure, unknown, &BTreeSet::new())
+    }
+
+    /// `candidate`, with `empty`: `==> ANY` leaves whose array is empty this execution, FALSE on
+    /// every row (NULL fields too), so a NOT over one is TRUE.
+    pub(crate) fn candidate_with(&self, impure: &BTreeSet<u16>, unknown: &BTreeSet<u16>, empty: &BTreeSet<u16>) -> PlanPred {
+        let is_empty = |p: &PlanPred| matches!(p, PlanPred::Leaf(i) if empty.contains(i));
         let atom_true = |p: &PlanPred| match p {
             PlanPred::Residual { .. } => true,
             PlanPred::Filter { col, json_typed: true, .. } => impure.contains(col),
@@ -997,11 +1105,11 @@ impl PlanPred {
         let atom_false = |p: &PlanPred| matches!(p, PlanPred::Leaf(i) | PlanPred::Absent(i) if unknown.contains(i));
         match self {
             p if atom_true(p) => PlanPred::True,
-            p if atom_false(p) => PlanPred::False,
-            PlanPred::Not(p) if atom_true(p) => PlanPred::True,
+            p if atom_false(p) || is_empty(p) => PlanPred::False,
+            PlanPred::Not(p) if atom_true(p) || is_empty(p) => PlanPred::True,
             PlanPred::Not(p) if atom_false(p) => PlanPred::False,
             PlanPred::And(v) => {
-                let kids: Vec<PlanPred> = v.iter().map(|c| c.candidate(impure, unknown)).filter(|c| *c != PlanPred::True).collect();
+                let kids: Vec<PlanPred> = v.iter().map(|c| c.candidate_with(impure, unknown, empty)).filter(|c| *c != PlanPred::True).collect();
                 if kids.iter().any(|c| *c == PlanPred::False) {
                     // still keep every leaf in the engine's tree, so each reports its value
                     PlanPred::And(kids)
@@ -1012,7 +1120,7 @@ impl PlanPred {
                 }
             }
             PlanPred::Or(v) => {
-                let kids: Vec<PlanPred> = v.iter().map(|c| c.candidate(impure, unknown)).filter(|c| *c != PlanPred::False).collect();
+                let kids: Vec<PlanPred> = v.iter().map(|c| c.candidate_with(impure, unknown, empty)).filter(|c| *c != PlanPred::False).collect();
                 if kids.is_empty() { PlanPred::False } else { PlanPred::Or(kids) }
             }
             other => other.clone(),
@@ -1032,6 +1140,22 @@ impl PlanPred {
 }
 
 impl Tree {
+    /// `admits_every_row` on an index that holds every row or not (`holds`): on one that doesn't
+    /// (a text-only index skips rows whose fields are all NULL), a NOT over an `==> ANY` leaf whose
+    /// array isn't a non-empty constant may be TRUE on rows the index lacks (an empty array makes
+    /// it TRUE everywhere), so it counts as admitting every row there (spec "`==> ANY (..)`").
+    pub(crate) fn admits_every_row_given(&self, holds: bool) -> bool {
+        fn loose(p: &PlanPred, t: &Tree) -> PlanPred {
+            match p {
+                PlanPred::Not(c) if matches!(**c, PlanPred::Leaf(i) if t.leaves[i as usize].array && !t.leaves[i as usize].nonempty_const) => PlanPred::True,
+                PlanPred::And(v) => PlanPred::And(v.iter().map(|c| loose(c, t)).collect()),
+                PlanPred::Or(v) => PlanPred::Or(v.iter().map(|c| loose(c, t)).collect()),
+                other => other.clone(),
+            }
+        }
+        self.admits_every_row() || (!holds && !loose(&self.pred.candidate(&BTreeSet::new(), &BTreeSet::new()), self).narrows())
+    }
+
     /// Whether the index part admits every row (then only the matcher scan answers).
     pub(crate) fn admits_every_row(&self) -> bool {
         let absent: BTreeSet<u16> = BTreeSet::new();
@@ -1123,7 +1247,7 @@ impl Tree {
             }
             o.extend_from_slice(&l.query.to_le_bytes());
             o.extend_from_slice(&l.key.to_le_bytes());
-            o.push(l.in_tree as u8);
+            o.push(l.in_tree as u8 | (l.array as u8) << 1 | (l.nonempty_const as u8) << 2);
         }
         o.extend_from_slice(&(self.residuals.len() as u16).to_le_bytes());
         for r in &self.residuals {
@@ -1204,7 +1328,8 @@ impl Tree {
                     let n = r.u16();
                     LeafTarget::Path(c, (0..n).map(|_| r.str()).collect())
                 };
-                LeafEntry { target, query: r.u16(), key: r.u16(), in_tree: r.u8() != 0 }
+                let (query, key, flags) = (r.u16(), r.u16(), r.u8());
+                LeafEntry { target, query, key, in_tree: flags & 1 != 0, array: flags & 2 != 0, nonempty_const: flags & 4 != 0 }
             })
             .collect();
         let residuals = (0..r.u16()).map(|_| r.str()).collect();
@@ -1263,6 +1388,16 @@ pub(crate) fn to_engine(cand: &PlanPred, tree: &Tree, inp: &Inputs) -> std::io::
                 Some((d, _)) => unsafe { <&str as FromDatum>::from_polymorphic_datum(d, false, pg_sys::TEXTOID) }.unwrap_or(""),
                 None => "",
             };
+            if l.array {
+                // the OR of the non-NULL elements, one leaf (its weighting BM25)
+                let elems = match inp.values[l.query as usize] {
+                    // SAFETY: an evaluated text[] datum.
+                    Some((d, _)) => unsafe { crate::row::text_array(d) },
+                    None => Vec::new(),
+                };
+                let kids = elems.iter().map(|e| crate::tinql::parse_element(&inp.fields[field as usize], e)).collect::<std::io::Result<Vec<_>>>()?;
+                return Ok(Pred::Leaf { field, query: bitbm25::Query::Or(kids), weight: bitbm25::Weighting::Bm25 });
+            }
             let (query, weight) = crate::tinql::parse(&inp.fields[field as usize], text)?;
             Pred::Leaf { field, query, weight }
         }

@@ -139,6 +139,8 @@ mod tests {
             "SELECT * FROM d WHERE NOT (body ==> 'a' OR price > 3)",
             "SELECT * FROM d WHERE title ==> 'b' AND (body ==> 'a' OR note = 'x')",
             "SELECT * FROM d WHERE body ==> 'a' AND category_c LIKE 'ab%' AND during && tstzrange(now(), now())",
+            // query shape: an ==> ANY leaf (array flags) and a NOT over one
+            "SELECT * FROM d WHERE body ==> ANY(ARRAY['a', 'b']) AND NOT (title ==> ANY(ARRAY['c']))",
         ] {
             assert_eq!(Spi::get_one::<bool>(&format!("SELECT bitbm25.test_tree_round_trip({})", pgrx::spi::quote_literal(q))).unwrap(), Some(true), "{q}");
         }

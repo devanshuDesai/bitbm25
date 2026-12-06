@@ -24,6 +24,7 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [query-too-many-patterns](query-too-many-patterns.md) | 54000 | Too many wildcard or fuzzy patterns in one query |
 | [query-too-many-terms](query-too-many-terms.md) | 54000 | The query expands to more terms than the engine allows |
 | [query-unsupported](query-unsupported.md) | 0A000 | A query shape pg_bitbm25 doesn't plan yet (a partitioned table, TABLESAMPLE, ON CONFLICT) |
+| [query-array-form-unsupported](query-array-form-unsupported.md) | 0A000 | `==> ALL`, or `==> ANY` over a column's array or in a join's `ON` |
 | [reindex-required](reindex-required.md) | 55000 | The index's stored format or options differ from what this version or its current options need |
 | [replica-page-reused](replica-page-reused.md) | 40001 | On a standby, replay recycled index pages a running query was reading |
 | [score-without-search](score-without-search.md) | 0A000 | bitbm25 |

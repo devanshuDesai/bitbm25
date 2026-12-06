@@ -185,17 +185,24 @@ unsafe fn tag(n: *const pg_sys::Node) -> pg_sys::NodeTag {
     unsafe { (*n).type_ }
 }
 
-/// Whether `c` is `x ==> y` itself.
+/// Whether `c` is `x ==> y` itself, or `x ==> ANY (array)`.
 unsafe fn is_match(c: *mut pg_sys::Node, op: MatchOps) -> bool {
-    // SAFETY: a node; an OpExpr's fields when it is one.
-    unsafe { !c.is_null() && tag(c) == pg_sys::NodeTag::T_OpExpr && op.has((*c.cast::<pg_sys::OpExpr>()).opno) }
+    // SAFETY: a node; an OpExpr's or a ScalarArrayOpExpr's fields when it is one.
+    unsafe {
+        !c.is_null()
+            && match tag(c) {
+                pg_sys::NodeTag::T_OpExpr => op.has((*c.cast::<pg_sys::OpExpr>()).opno),
+                pg_sys::NodeTag::T_ScalarArrayOpExpr => op.has((*c.cast::<pg_sys::ScalarArrayOpExpr>()).opno),
+                _ => false,
+            }
+    }
 }
 
 /// Every `==>` in `node`.
-unsafe fn matches_in(node: *mut pg_sys::Node, op: MatchOps) -> Vec<*mut pg_sys::OpExpr> {
+unsafe fn matches_in(node: *mut pg_sys::Node, op: MatchOps) -> Vec<*mut pg_sys::Node> {
     struct Cx {
         op: MatchOps,
-        out: Vec<*mut pg_sys::OpExpr>,
+        out: Vec<*mut pg_sys::Node>,
     }
     #[pg_guard]
     unsafe extern "C-unwind" fn walk(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
@@ -355,8 +362,20 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         // a ==> a join node or a filter may evaluate (query text from another relation or the
         // same row, any ==> in a join clause) is bound to its index first (ruling 26)
         crate::scan::shape::bind_matches(root, rel, op);
+        // an ==> ANY in a join clause can't be bound (match_bound takes one query text)
+        for r in PgList::<pg_sys::RestrictInfo>::from_pg((*rel).joininfo).iter_ptr() {
+            for m in matches_in((*r).clause.cast(), op) {
+                if tag(m) == pg_sys::NodeTag::T_ScalarArrayOpExpr {
+                    let (_, arr) = crate::scan::pred::match_args(m).expect("two arguments");
+                    if pg_sys::pull_varnos(root, arr).is_null() {
+                        crate::scan::pred::array_form_unsupported("==> ANY (..) in a join's ON clause or a NOT EXISTS isn't supported: write it as an OR of ==>, or move it to WHERE");
+                    }
+                    crate::scan::pred::array_form_unsupported("==> ANY (..) whose array references a column");
+                }
+            }
+        }
         let restrictions = PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo);
-        let leaves: Vec<*mut pg_sys::OpExpr> = restrictions.iter_ptr().flat_map(|r| matches_in((*r).clause.cast(), op)).collect();
+        let leaves: Vec<*mut pg_sys::Node> = restrictions.iter_ptr().flat_map(|r| matches_in((*r).clause.cast(), op)).collect();
         if leaves.is_empty() {
             filter_only_paths(root, rel, rte, op);
             return;
@@ -377,7 +396,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         if !(*(*root).parse).onConflict.is_null() {
             unsupported("==> in INSERT ... ON CONFLICT");
         }
-        let lefts: Vec<*mut pg_sys::Node> = leaves.iter().map(|&o| PgList::<pg_sys::Node>::from_pg((*o).args).get_ptr(0).unwrap()).collect();
+        let lefts: Vec<*mut pg_sys::Node> = leaves.iter().filter_map(|&o| crate::scan::pred::match_args(o).map(|a| a.0)).collect();
         let t0 = DEBUG_TIMING.get().then(std::time::Instant::now);
         let mut marks: Vec<(&str, u128)> = Vec::new();
         let mut mark = |n: &'static str| {
@@ -407,7 +426,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         for (text, rule) in residual_reasons(&built.tree) {
             warn(format!("{text} is not pushed down: {}", rule.message()));
         }
-        if built.tree.admits_every_row() {
+        if built.tree.admits_every_row_given(desc.base.indexes_every_row) {
             if !ENABLE_MATCHER_SCAN.get() {
                 crate::diag::Diag::new("matcher-scan-disabled", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "the matcher scan is turned off, and the index can't narrow this query")
                     .detail("Every row may match: a restriction the index doesn't evaluate sits beside a ==> under OR (or the only ==> is inside such a restriction).")
@@ -791,7 +810,7 @@ unsafe fn rewrite_leaves(node: *mut pg_sys::Node, leaves: &[*mut pg_sys::Node], 
                 return node;
             }
             let c = &*cx.cast::<Cx>();
-            if tag(node) == pg_sys::NodeTag::T_OpExpr {
+            if matches!(tag(node), pg_sys::NodeTag::T_OpExpr | pg_sys::NodeTag::T_ScalarArrayOpExpr) {
                 let equal = |i: &usize| pg_sys::equal(c.leaves[*i].cast(), node.cast());
                 let mut used = c.used.borrow_mut();
                 let free = (0..c.leaves.len()).filter(|i| !used[*i]).find(equal);

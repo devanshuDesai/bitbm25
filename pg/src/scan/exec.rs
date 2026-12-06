@@ -80,6 +80,8 @@ pub(crate) struct Inner {
     schema: Option<Arc<bitbm25::Schema>>,
     /// Leaves UNKNOWN in every row (NULL query text, or a jsonb path still absent).
     unknown: BTreeSet<u16>,
+    /// Each `==> ANY` leaf's array this execution (None: not an array leaf, or one tested per row).
+    arrays: Vec<Option<crate::scan::pred::ArrayState>>,
     /// Each leaf's index among the engine's leaves (None: not in the engine's tree).
     engine_idx: Vec<Option<usize>>,
     /// Each leaf's query as a test of one row's value, made when first needed.
@@ -160,6 +162,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
             desc: None,
             schema: None,
             unknown: BTreeSet::new(),
+            arrays: Vec::new(),
             engine_idx: vec![None; n],
             matchers: vec![None; n],
             truths: vec![None; n],
@@ -297,6 +300,10 @@ impl Inner {
         }
         let desc = self.desc();
         let leaf = self.private.tree.leaves[i].clone();
+        if leaf.array {
+            // SAFETY: as below.
+            return unsafe { self.evaluate_array_leaf(i, slot) };
+        }
         let field = Self::field_of(&desc, &leaf.target).expect("a known leaf's field");
         // SAFETY: the scan's expression and context, the row in `slot`.
         let (d, isnull) = unsafe {
@@ -339,11 +346,68 @@ impl Inner {
         if hit { Truth::True } else { Truth::False }
     }
 
+    /// An `==> ANY` leaf's value for the row in `slot`: SQL's `= ANY` (`pred::array_value`) over
+    /// the Matcher of the OR of its elements; the array is this execution's, or (a volatile one)
+    /// evaluated for this row.
+    unsafe fn evaluate_array_leaf(&mut self, i: usize, slot: *mut pg_sys::TupleTableSlot) -> Truth {
+        use crate::scan::pred::ArrayState;
+        let desc = self.desc();
+        let leaf = self.private.tree.leaves[i].clone();
+        let field = Self::field_of(&desc, &leaf.target).expect("a known leaf's field");
+        // SAFETY: the scan's expressions and context, the row in `slot`.
+        unsafe { (*self.econtext).ecxt_scantuple = slot };
+        let (state, elems) = match self.arrays.get(i).copied().flatten() {
+            Some(s) => (s, None),
+            None => {
+                // SAFETY: as above.
+                let (q, qnull) = unsafe { eval(self.exprs[leaf.query as usize], self.econtext) };
+                self.matchers[i] = None;
+                // SAFETY: a text[] datum.
+                if qnull { (ArrayState::Null, None) } else { unsafe { array_of(q) } }
+            }
+        };
+        if matches!(state, ArrayState::Null | ArrayState::Empty) {
+            return crate::scan::pred::array_value(state, false, false);
+        }
+        // SAFETY: as above.
+        let (d, isnull) = unsafe { eval(self.exprs[leaf.key as usize], self.econtext) };
+        if isnull {
+            return crate::scan::pred::array_value(state, false, true);
+        }
+        if self.matchers[i].is_none() {
+            let elems = match elems {
+                Some(e) => e,
+                // SAFETY: the execution's evaluated array.
+                None => self.values.as_ref().unwrap()[leaf.query as usize].map(|(q, _)| unsafe { array_of(q) }.1.unwrap_or_default()).unwrap_or_default(),
+            };
+            let f = &self.schema.as_ref().unwrap().fields[field as usize];
+            let parsed = elems.iter().map(|e| crate::tinql::parse_element(f, e)).collect::<std::io::Result<Vec<_>>>().and_then(|qs| bitbm25::Query::Or(qs).matcher());
+            self.matchers[i] = Some(parsed.unwrap_or_else(|e| raise_engine(e, EngineAt::Other)));
+        }
+        let f = &self.schema.as_ref().unwrap().fields[field as usize];
+        let m = self.matchers[i].as_ref().unwrap();
+        // SAFETY: a text or text[] datum of the indexed expression's type.
+        let hit = unsafe {
+            if self.types[leaf.key as usize] == pg_sys::TEXTARRAYOID {
+                let items = crate::row::text_array(d);
+                let refs: Vec<&str> = items.iter().map(String::as_str).collect();
+                m.matches_value(&f.analyzer, f.gaps, TextValue::Many(&refs))
+            } else {
+                m.matches_value(&f.analyzer, f.gaps, TextValue::One(&crate::row::text_of(d)))
+            }
+        };
+        crate::scan::pred::array_value(state, hit, false)
+    }
+
     /// Stores the leaves' values for the row just fetched: the engine's for leaves in its tree,
     /// UNKNOWN for unknown leaves, the others evaluated when `leaf` first asks.
     fn store(&mut self, engine: &[Truth]) {
         for (i, t) in self.truths.iter_mut().enumerate() {
             *t = if self.unknown.contains(&(i as u16)) { Some(Truth::Unknown) } else { self.engine_idx[i].and_then(|j| engine.get(j).copied()) };
+            // an ANY with a NULL element: not TRUE is UNKNOWN (SQL's = ANY); a NULL field already is
+            if *t == Some(Truth::False) && self.arrays.get(i).copied().flatten() == Some(crate::scan::pred::ArrayState::Elements { null_element: true }) {
+                *t = Some(Truth::Unknown);
+            }
         }
         self.stored_at = STORES.fetch_add(1, Relaxed) + 1;
     }
@@ -382,15 +446,32 @@ pub(crate) fn engine_pred(
         values[tree.leaves[i].query as usize].map(|(d, _)| unsafe { <&str as FromDatum>::from_polymorphic_datum(d, false, pg_sys::TEXTOID) }.unwrap_or("").to_owned())
     };
     let unknown: BTreeSet<u16> = tree.leaves.iter().enumerate().filter(|(_, l)| (l.in_tree && values[l.query as usize].is_none()) || Inner::field_of(desc, &l.target).is_none()).map(|(i, _)| i as u16).collect();
-    let cand = tree.pred.candidate(impure, &unknown);
+    let empty: BTreeSet<u16> = (0..tree.leaves.len() as u16).filter(|&i| array_state(tree, values, i as usize) == Some(crate::scan::pred::ArrayState::Empty)).collect();
+    let cand = tree.pred.candidate_with(impure, &unknown, &empty);
     let engine_idx = tree.engine_leaf_indexes(&cand);
     let mut texts = LeafTexts { texts: vec![(String::new(), -1, LeafColumn::Json); engine_idx.iter().flatten().count()], estate, relation };
     for (i, l) in tree.leaves.iter().enumerate() {
         if let Some(j) = engine_idx[i] {
-            let text = text_of(i).unwrap_or_default();
             let field = Inner::field_of(desc, &l.target).unwrap();
             let column = leaf_column(desc, field);
-            if let Err(e) = crate::tinql::parse(&schema.fields[field as usize], &text) {
+            // an ANY's elements, each parsed alone (`^=c` is the whole leaf's, refused there)
+            let (text, parsed) = match l.array {
+                true => {
+                    // SAFETY: an evaluated text[] datum.
+                    let elems = values[l.query as usize].map(|(d, _)| unsafe { crate::row::text_array(d) }).unwrap_or_default();
+                    let bad = elems.iter().find_map(|e| crate::tinql::parse_element(&schema.fields[field as usize], e).err().map(|err| (e.clone(), err)));
+                    match bad {
+                        Some((e, err)) => (e, Err(err)),
+                        None => (elems.join(" | "), Ok(())),
+                    }
+                }
+                false => {
+                    let text = text_of(i).unwrap_or_default();
+                    let r = crate::tinql::parse(&schema.fields[field as usize], &text).map(drop);
+                    (text, r)
+                }
+            };
+            if let Err(e) = parsed {
                 // SAFETY: the caller's executor state.
                 let cursor = unsafe { cursor_position(estate, carets[l.query as usize]) };
                 raise_engine(e, EngineAt::Query { text: &text, cursor, relation, column: Some(column) });
@@ -402,6 +483,30 @@ pub(crate) fn engine_pred(
     let inputs = crate::scan::pred::Inputs { values, desc, field_of: &field_of, fields: &schema.fields };
     let pred = crate::scan::pred::to_engine(&cand, tree, &inputs).unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
     (pred, unknown, engine_idx, texts)
+}
+
+/// A text[] datum's state and its non-NULL elements.
+unsafe fn array_of(d: pg_sys::Datum) -> (crate::scan::pred::ArrayState, Option<Vec<String>>) {
+    use crate::scan::pred::ArrayState;
+    // SAFETY: a non-NULL text[] datum.
+    let a = unsafe { pgrx::Array::<&str>::from_polymorphic_datum(d, false, pg_sys::TEXTARRAYOID) };
+    let Some(a) = a else { return (ArrayState::Null, None) };
+    let all: Vec<Option<&str>> = a.iter().collect();
+    let state = if all.is_empty() { ArrayState::Empty } else { ArrayState::Elements { null_element: all.iter().any(Option::is_none) } };
+    (state, Some(all.into_iter().flatten().map(str::to_owned).collect()))
+}
+
+/// Leaf `i`'s array this execution, if it is an `==> ANY` leaf whose array is evaluated once.
+fn array_state(tree: &crate::scan::pred::Tree, values: &[Option<(pg_sys::Datum, pg_sys::Oid)>], i: usize) -> Option<crate::scan::pred::ArrayState> {
+    let l = &tree.leaves[i];
+    if !l.array || !l.in_tree {
+        return None;
+    }
+    Some(match values[l.query as usize] {
+        None => crate::scan::pred::ArrayState::Null,
+        // SAFETY: an evaluated text[] datum.
+        Some((d, _)) => unsafe { array_of(d) }.0,
+    })
 }
 
 /// The index column field `f` of `desc` comes from, for the positions HINT.
@@ -466,6 +571,7 @@ fn start_mode(search: Search, ordered: bool, score_used: bool, _leaves: bool) ->
 pub(crate) fn plain(tree: &crate::scan::pred::Tree, desc: &Descriptor) -> bool {
     use crate::scan::pred::PlanPred;
     tree.leaves.len() == 1
+        && !tree.leaves[0].array
         && tree.implied == [0]
         && matches!(&tree.pred, PlanPred::And(v) if v.as_slice() == [PlanPred::Leaf(0)])
         && tree.leaves[0].target == LeafTarget::Field(0)
@@ -523,6 +629,7 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         let (pred, unknown, engine_idx, texts) = engine_pred(&inner.private.tree, inner.values.as_ref().unwrap(), &desc, &schema, impure, &inner.carets, inner.estate, relation);
         mark("pred");
         (inner.unknown, inner.engine_idx) = (unknown, engine_idx);
+        inner.arrays = (0..inner.private.tree.leaves.len()).map(|i| array_state(&inner.private.tree, inner.values.as_ref().unwrap(), i)).collect();
         if inner.private.mode == crate::scan::plan::Mode::Matcher {
             // the index's statistics for the leaves, taken once; each batch is scored with them
             let stats = Search::in_schema(schema.clone(), view.all_parts(), pred.clone()).and_then(|s| s.stats()).unwrap_or_else(|e| texts.raise(e));
@@ -641,6 +748,7 @@ unsafe extern "C-unwind" fn recheck(ss: *mut pg_sys::ScanState, slot: *mut pg_sy
         inner.values();
         let desc = inner.desc();
         inner.unknown = inner.unknown_leaves(&desc);
+        inner.arrays = (0..inner.private.tree.leaves.len()).map(|i| array_state(&inner.private.tree, inner.values.as_ref().unwrap(), i)).collect();
         // only the implied leaves now (the scan's own answer); every other leaf is evaluated
         // when the quals reach its leaf() call, after the row-level security quals before it,
         // so no user code in a leaf's query sees a version those quals hide

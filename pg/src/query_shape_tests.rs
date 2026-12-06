@@ -397,5 +397,103 @@ mod tests {
         assert!(Spi::get_one::<bool>("SELECT bitbm25.match_bound('a', 'a', 'posts_body'::regclass::oid, 1::int2)").unwrap().unwrap());
         assert!(!Spi::get_one::<bool>("SELECT bitbm25.match_bound('a', 'b', 'posts_body'::regclass::oid, 1::int2)").unwrap().unwrap());
     }
+
+    // ---- Task 12: ==> ANY (..) ----
+
+    /// a: text-only index on body; ak: body plus a keyword column (holds every row).
+    fn any_tables() {
+        Spi::run(
+            "CREATE TABLE a (id int, body text, note int); INSERT INTO a VALUES (1, 'apple pie', NULL), (2, 'apple', NULL), (3, 'pie', NULL), (4, '', NULL), (5, NULL, NULL);
+             CREATE INDEX a_idx ON a USING bitbm25 (body);
+             CREATE TABLE ak (id int, body text, tag text, note int); INSERT INTO ak SELECT id, body, 't', NULL FROM a;
+             CREATE INDEX ak_idx ON ak USING bitbm25 (body, tag bitbm25_keyword_ops)",
+        )
+        .unwrap();
+    }
+
+    #[pg_test]
+    fn any_rows_and_scores() {
+        any_tables();
+        let q = "SELECT id, bitbm25.score(ctid) FROM a WHERE body ==> ANY(ARRAY['apple', 'apple pie'])";
+        assert_eq!(id_scores(q).iter().map(|x| x.0).collect::<Vec<_>>(), [1, 2]);
+        let want = id_scores("SELECT id, bitbm25.score(ctid) FROM a WHERE body ==> 'apple OR (apple pie)'");
+        assert_eq!(id_scores(q).iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>(), want.iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>());
+        assert!(explain("SELECT id FROM a WHERE body ==> ANY(ARRAY['apple', 'apple pie'])").contains("Custom Scan (bitbm25)"));
+    }
+
+    #[pg_test]
+    fn any_three_values() {
+        any_tables();
+        // SQL's own = ANY over the five rows, per array: TRUE / FALSE / UNKNOWN
+        let cases: [(&str, [&[i32]; 3]); 4] = [
+            ("ARRAY['apple']", [&[1, 2], &[3, 4], &[5]]),
+            ("ARRAY['apple', NULL]", [&[1, 2], &[], &[3, 4, 5]]),
+            ("'{}'::text[]", [&[], &[1, 2, 3, 4, 5], &[]]),
+            ("NULL::text[]", [&[], &[], &[1, 2, 3, 4, 5]]),
+        ];
+        for t in ["a", "ak"] {
+            for (arr, [tr, fa, un]) in cases {
+                let leaf = format!("(body ==> ANY({arr}))");
+                for (test, want) in [("IS TRUE", tr), ("IS FALSE", fa), ("IS UNKNOWN", un)] {
+                    assert_eq!(ids(&format!("SELECT id FROM {t} WHERE {leaf} {test}")), want.to_vec(), "{t}: {leaf} {test}");
+                    // the matcher
+                    assert_eq!(ids(&format!("SELECT id FROM {t} WHERE {leaf} {test} OR note < 0")), want.to_vec(), "{t} matcher: {leaf} {test}");
+                }
+                assert_eq!(ids(&format!("SELECT id FROM {t} WHERE {leaf}")), tr.to_vec(), "{t}: {leaf}");
+                assert_eq!(count(&format!("SELECT count(*) FROM {t} WHERE {leaf}")), tr.len() as i64, "{t} count: {leaf}");
+                assert_eq!(ids(&format!("SELECT id FROM {t} WHERE NOT {leaf}")), fa.to_vec(), "{t}: NOT {leaf}");
+            }
+            // a parameter, generic plan
+            Spi::run(&format!("SET plan_cache_mode = force_generic_plan; PREPARE p{t}(text[]) AS SELECT id FROM {t} WHERE (body ==> ANY($1)) IS UNKNOWN")).unwrap();
+            assert_eq!(ids(&format!("EXECUTE p{t}(ARRAY['apple', NULL])")), [3, 4, 5], "{t} generic");
+            Spi::run("RESET plan_cache_mode").unwrap();
+        }
+    }
+
+    #[pg_test]
+    fn empty_parameter_array_plans() {
+        any_tables();
+        Spi::run("SET plan_cache_mode = force_generic_plan; PREPARE ea(text[]) AS SELECT id FROM a WHERE NOT (body ==> ANY($1)); PREPARE eak(text[]) AS SELECT id FROM ak WHERE NOT (body ==> ANY($1))").unwrap();
+        assert!(explain("EXECUTE ea('{}')").contains("Mode: matcher"), "{}", explain("EXECUTE ea('{}')"));
+        assert_eq!(ids("EXECUTE ea('{}')"), [1, 2, 3, 4, 5]);
+        assert!(!explain("EXECUTE eak('{}')").contains("Mode: matcher"), "{}", explain("EXECUTE eak('{}')"));
+        assert_eq!(ids("EXECUTE eak('{}')"), [1, 2, 3, 4, 5]);
+        assert_eq!(ids("EXECUTE eak(ARRAY['apple'])"), [3, 4]);
+    }
+
+    #[pg_test]
+    fn any_const_folding() {
+        any_tables();
+        assert_eq!(ids("SELECT id FROM a WHERE body ==> ANY('{}'::text[])"), Vec::<i32>::new());
+        assert!(explain("SELECT id FROM a WHERE body ==> ANY('{}'::text[])").contains("Predicate: false"), "{}", explain("SELECT id FROM a WHERE body ==> ANY('{}'::text[])"));
+        assert_eq!(ids("SELECT id FROM a WHERE NOT (body ==> ANY('{}'::text[]))"), [1, 2, 3, 4, 5]);
+    }
+
+    #[pg_test]
+    fn array_forms_refused() {
+        any_tables();
+        Spi::run("ALTER TABLE a ADD COLUMN arr text[]; CREATE TABLE qa (id int, arr text[])").unwrap();
+        for q in [
+            "SELECT id FROM a WHERE body ==> ALL(ARRAY['a'])",
+            "SELECT id FROM a WHERE (body ==> ALL(ARRAY['a'])) IS FALSE",
+            "SELECT a.id FROM a, qa WHERE a.body ==> ANY(qa.arr)",
+            "SELECT id FROM a WHERE body ==> ANY(arr)",
+        ] {
+            let f = fields(&format!("EXPLAIN {q}"));
+            assert_eq!(f[0], "0A000", "{q}: {f:?}");
+            assert!(f[3].ends_with("See bitbm25 error query-array-form-unsupported."), "{q}: {f:?}");
+        }
+        let f = fields("SELECT id FROM a WHERE body ==> ANY(ARRAY['a^=1'])");
+        assert_eq!(f[0], "42601", "{f:?}");
+        assert!(f[3].ends_with("See bitbm25 error tinql-constant-not-whole-query."), "{f:?}");
+    }
+
+    #[pg_test]
+    fn volatile_array_per_row() {
+        any_tables();
+        Spi::run("CREATE FUNCTION pick() RETURNS text[] LANGUAGE sql VOLATILE AS $$ SELECT ARRAY['apple', NULL] $$").unwrap();
+        assert_eq!(ids("SELECT id FROM a WHERE (body ==> ANY(pick())) IS TRUE"), [1, 2]);
+        assert_eq!(ids("SELECT id FROM a WHERE (body ==> ANY(pick())) IS UNKNOWN"), [3, 4, 5]);
+    }
 }
 
