@@ -1043,6 +1043,58 @@ mod tests {
         assert_eq!(e["tree"]["kids"].as_array().map(Vec::len), Some(3), "{e}");
     }
 
+    // ---- Part B, Task B3: score_stop_words (catalog only) ----
+
+    /// 30 rows: every row holding `cat` holds `zebra`; `zebra dog` rows hold no `cat`. (`the`, the
+    /// plan's word, is a stop word of the default analyzer: never indexed.)
+    fn stop_words_table() {
+        Spi::run(
+            "CREATE TABLE sw (id int, body text);
+             INSERT INTO sw SELECT i, CASE i % 3 WHEN 0 THEN 'zebra cat sat' WHEN 1 THEN 'zebra dog' ELSE 'yak cat and zebra hat' END FROM generate_series(1, 30) i;
+             CREATE INDEX sw_idx ON sw USING bitbm25 (body) WITH (score_stop_words = 'zebra,yak')",
+        )
+        .unwrap();
+    }
+
+    fn floats(sql: &str) -> Vec<f32> {
+        Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| r.get::<f32>(1).unwrap().unwrap()).collect())
+    }
+
+    #[pg_test]
+    fn score_stop_words_parsed() {
+        stop_words_table();
+        let words = || crate::options::score_stop_words(&crate::testing::open_named("sw_idx"));
+        assert_eq!(words(), ["zebra", "yak"]);
+        Spi::run("ALTER INDEX sw_idx SET (score_stop_words = ' zebra ')").unwrap();
+        assert_eq!(runs("SELECT count(*)::text FROM sw WHERE body ==> 'cat'"), "20", "no reindex-required");
+        assert_eq!(words(), ["zebra"]);
+        Spi::run("ALTER INDEX sw_idx RESET (score_stop_words)").unwrap();
+        assert!(words().is_empty());
+    }
+
+    #[pg_test]
+    fn score_stop_words_plain_score_unaffected() {
+        stop_words_table();
+        let q = |t: &str| floats(&format!("SELECT bitbm25.score(ctid) FROM {t} WHERE body ==> 'zebra cat' ORDER BY id"));
+        let with = q("sw");
+        assert_eq!(with.len(), 20, "the default operator is AND");
+        Spi::run("ALTER INDEX sw_idx RESET (score_stop_words)").unwrap();
+        assert_eq!(q("sw"), with);
+        Spi::run("CREATE TABLE sw2 AS SELECT * FROM sw; CREATE INDEX sw2_idx ON sw2 USING bitbm25 (body)").unwrap();
+        assert_eq!(q("sw2"), with, "the same as an index without the option");
+    }
+
+    #[pg_test]
+    #[ignore = "first run in Task B6 (needs score's options)"]
+    fn score_stop_words_alter_without_reindex() {
+        stop_words_table();
+        Spi::run("ALTER INDEX sw_idx SET (score_stop_words = 'zebra')").unwrap();
+        let the_cat = floats("SELECT bitbm25.score(ctid, dense_ratio => 2) FROM sw WHERE body ==> 'zebra cat' ORDER BY id");
+        let cat = floats("SELECT bitbm25.score(ctid) FROM sw WHERE body ==> 'cat' ORDER BY id");
+        assert_eq!(the_cat.len(), 20);
+        assert_eq!(the_cat, cat);
+    }
+
     /// Plans `sql` (its `$n` typed by `types`, type names) in an internal subtransaction and
     /// returns the highlight binding decisions planning recorded, and the error if one stopped it
     /// (ruling R29).

@@ -109,7 +109,6 @@ mod tests {
             }
         };
     }
-    refused!(refuse_score_stop_words, "WITH (score_stop_words = 'on')", "index option score_stop_words is not supported yet");
     refused!(refuse_initial_segment_count, "WITH (initial_segment_count = '4')", "index option initial_segment_count is not supported yet");
     refused!(refuse_target_segment_count, "WITH (target_segment_count = '4')", "index option target_segment_count is not supported yet");
     refused!(refuse_max_merged_segment_size, "WITH (max_merged_segment_size = '1000')", "index option max_merged_segment_size is not supported yet");

@@ -23,6 +23,6 @@ Leave the option out.
 ## Example
 
 ```
-ERROR:  index option score_stop_words is not supported yet
+ERROR:  index option initial_segment_count is not supported yet
 HINT:  Leave the option out; ...  See bitbm25 error option-unsupported.
 ```
