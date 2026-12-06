@@ -154,4 +154,35 @@ mod tests {
         assert!(!f[2].contains("secret") && !f[2].contains("public") && f[2].contains("hidden: row-level security"), "{f:?}");
         Spi::run("RESET ROLE").unwrap();
     }
+
+    /// A role with SELECT on the text column only learns no jsonb path from a field error
+    /// (security review: the field list is built after the privilege check).
+    #[pg_test]
+    fn field_errors_hide_paths_without_select() {
+        rls_table();
+        Spi::run("ALTER TABLE r DISABLE ROW LEVEL SECURITY; CREATE ROLE fn_body; GRANT USAGE ON SCHEMA public TO fn_body; GRANT SELECT (body) ON r TO fn_body; SET ROLE fn_body").unwrap();
+        let f = fields_as("fn_body", "SELECT * FROM bitbm25.tokenize('x', 'ri', field => 'nope')");
+        assert_eq!(id_of(&f), "field-unknown", "{f:?}");
+        assert!(!f[3].contains("secret") && !f[3].contains("public") && f[3].contains("hidden"), "{f:?}");
+        let f = fields_as("fn_body", "SELECT * FROM bitbm25.tokenize('x', 'ri')");
+        assert_eq!(id_of(&f), "field-ambiguous", "{f:?}");
+        assert!(!f[2].contains("secret") && !f[2].contains("public"), "{f:?}");
+        let f = fields_as("fn_body", "SELECT * FROM bitbm25.tokenize('x', 'ri', path => '{nothere}')");
+        assert_eq!(id_of(&f), "permission-denied", "naming a path needs SELECT on its column before any lookup: {f:?}");
+        assert_eq!(tokens("SELECT * FROM bitbm25.tokenize('x', 'ri', 'body')"), [t("x", 0, 0, 1)]);
+        Spi::run("RESET ROLE").unwrap();
+    }
+
+    /// A stacking analyzer tokenizes at most the prefix highlights read (security review: no
+    /// unbounded result).
+    #[pg_test]
+    fn tokenize_stacked_is_capped() {
+        Spi::run("SET client_min_messages = warning").unwrap();
+        let sql = "SELECT count(*), max(end_byte) FROM bitbm25.tokenize(repeat('x', 400000) || ' needle', tokenizer => 'ngram', ngram_min => 1, ngram_max => 3)";
+        let (n, end) = Spi::get_two::<i64, i32>(sql).unwrap();
+        assert!(n.unwrap() <= 1 << 20, "{n:?} tokens");
+        assert_eq!(end.unwrap(), 349_525, "the prefix ends at the cap");
+        let n = Spi::get_one::<i64>("SELECT count(*) FROM bitbm25.tokenize(repeat('x ', 300000) || 'needle', tokenizer => 'whitespace') WHERE token = 'needle'").unwrap();
+        assert_eq!(n, Some(1), "a non-stacking analyzer reads everything");
+    }
 }

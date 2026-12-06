@@ -485,6 +485,16 @@ struct Read<'v> {
 /// `field_tokens`). A stacking analyzer reads at most `STACKED_TOKENS / stack_width()` bytes, as
 /// `words` does, shared by the elements in order (R19).
 fn place<'v>(a: &Analyzer, gaps: PositionGaps, value: TextValue<'v>) -> Read<'v> {
+    let (elements, truncated, read_bytes) = read_elements(a, value);
+    let mut toks = Vec::new();
+    place_each(a, gaps, &elements, |term, pos, element, range| toks.push(Placed { term: term.to_string(), pos, element, range }));
+    Read { elements, toks, truncated, read_bytes }
+}
+
+/// Each element of `value` as highlights read it: whole, unless the analyzer stacks tokens, when
+/// the elements share `STACKED_TOKENS / stack_width()` bytes in order (each cut on a character
+/// boundary; empty once they are spent). Also whether that cut anything, and the bytes read.
+fn read_elements<'v>(a: &Analyzer, value: TextValue<'v>) -> (Vec<&'v str>, bool, usize) {
     let all: Vec<&'v str> = match value {
         TextValue::One(t) => vec![t],
         TextValue::Many(ts) => ts.to_vec(),
@@ -497,19 +507,18 @@ fn place<'v>(a: &Analyzer, gaps: PositionGaps, value: TextValue<'v>) -> Read<'v>
         (read_bytes, total) = (read_bytes + p.len(), total + t.len());
         elements.push(p);
     }
-    let mut toks = Vec::new();
-    place_each(a, gaps, &elements, |term, pos, element, range| toks.push(Placed { term: term.to_string(), pos, element, range }));
-    Read { elements, toks, truncated: read_bytes < total, read_bytes }
+    (elements, read_bytes < total, read_bytes)
 }
 
 /// Calls `f` with each token of `value` as the index places it (`field_tokens`: positions with
 /// increment-0 stacking and, under `Preserve`, kept gaps), its array element and its byte range in
-/// that element. Every token is read (`tokenize`'s; highlights cap a stacking analyzer's input).
-pub fn placed_tokens(a: &Analyzer, gaps: PositionGaps, value: TextValue, f: impl FnMut(&str, u32, u32, Range<usize>)) {
-    match value {
-        TextValue::One(t) => place_each(a, gaps, &[t], f),
-        TextValue::Many(ts) => place_each(a, gaps, ts, f),
-    }
+/// that element, over the prefix highlights read (a stacking analyzer's input is capped, so the
+/// tokens are bounded whatever the text). Returns whether the cap cut the value, and the bytes
+/// read.
+pub fn placed_tokens(a: &Analyzer, gaps: PositionGaps, value: TextValue, f: impl FnMut(&str, u32, u32, Range<usize>)) -> (bool, usize) {
+    let (elements, truncated, read_bytes) = read_elements(a, value);
+    place_each(a, gaps, &elements, f);
+    (truncated, read_bytes)
 }
 
 /// `analyzer::place`, with each token's element and byte range.

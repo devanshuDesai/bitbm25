@@ -92,12 +92,12 @@ pub(crate) fn rls_applies(index: &PgRelation) -> bool {
     unsafe { pg_sys::check_enable_rls(heap_of(index), pg_sys::InvalidOid, true) == pg_sys::CheckEnableRlsResult::RLS_ENABLED as i32 }
 }
 
-/// `SELECT` on the index's table, or on each of `columns` (index column numbers mapped to the
-/// table's; an expression column needs the table), else `permission-denied` (ruling R13).
-pub(crate) fn require_select(index: &PgRelation, columns: &[i16]) {
+/// Whether the caller has `SELECT` on the index's table, or on each of `columns` (index column
+/// numbers mapped to the table's; an expression column needs the table).
+fn may_select(index: &PgRelation, columns: &[i16]) -> bool {
     let heap = heap_of(index);
     // SAFETY: an open index's pg_index row; catalog lookups for the current user.
-    let ok = unsafe {
+    unsafe {
         let user = pg_sys::GetUserId();
         let ix = (*index.as_ptr()).rd_index;
         let keys = std::slice::from_raw_parts((*ix).indkey.values.as_ptr(), (*ix).indnkeyatts as usize);
@@ -106,8 +106,14 @@ pub(crate) fn require_select(index: &PgRelation, columns: &[i16]) {
                 let attnum = keys.get(c as usize - 1).copied().unwrap_or(0);
                 attnum != 0 && pg_sys::pg_attribute_aclcheck(heap, attnum, user, pg_sys::ACL_SELECT as pg_sys::AclMode) == pg_sys::AclResult::ACLCHECK_OK
             })
-    };
-    if !ok {
+    }
+}
+
+/// `SELECT` on the index's table, or on each of `columns` (index column numbers mapped to the
+/// table's; an expression column needs the table), else `permission-denied` (ruling R13).
+pub(crate) fn require_select(index: &PgRelation, columns: &[i16]) {
+    if !may_select(index, columns) {
+        let heap = heap_of(index);
         let table = rel_name(heap);
         Diag::new("permission-denied", PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE, format!("permission denied for table {table}"))
             .detail(format!("Reading index \"{}\" needs SELECT on table \"{table}\", or on each column the call reads.", index.name()))
@@ -117,14 +123,39 @@ pub(crate) fn require_select(index: &PgRelation, columns: &[i16]) {
     }
 }
 
-/// The index's text fields as functions name them (Analysis's `field_names`: `body`, `expr`,
-/// `meta #>> '{k}'`); under row-level security each jsonb column is one hidden entry.
-fn listed(index: &PgRelation, d: &crate::descriptor::Descriptor, rls: bool) -> Vec<String> {
-    if !rls {
-        return crate::synonyms::field_names(index, d);
+/// Why a caller may not see an index's jsonb paths (which come from every row): row-level
+/// security restricts it (R38, `pg_stats`' rule), or it lacks `SELECT` on the jsonb columns.
+#[derive(Clone, Copy, PartialEq)]
+enum Hidden {
+    No,
+    RowSecurity,
+    Privilege,
+}
+
+/// Whether, and why, the index's jsonb paths are hidden from the caller: checked before any
+/// list of fields is built, so no error text names a path the caller may not read.
+fn paths_hidden(index: &PgRelation, d: &crate::descriptor::Descriptor) -> Hidden {
+    if d.base.json_columns.is_empty() {
+        Hidden::No
+    } else if rls_applies(index) {
+        Hidden::RowSecurity
+    } else if !may_select(index, &d.base.json_columns) {
+        Hidden::Privilege
+    } else {
+        Hidden::No
     }
+}
+
+/// The index's text fields as functions name them (Analysis's `field_names`: `body`, `expr`,
+/// `meta #>> '{k}'`); with its paths hidden, each jsonb column is one entry saying why.
+fn listed(index: &PgRelation, d: &crate::descriptor::Descriptor, hidden: Hidden) -> Vec<String> {
+    let why = match hidden {
+        Hidden::No => return crate::synonyms::field_names(index, d),
+        Hidden::RowSecurity => "hidden: row-level security",
+        Hidden::Privilege => "hidden: needs SELECT on the column",
+    };
     let mut names: Vec<String> = d.base.fields.iter().map(|f| column_name(index, f.column)).collect();
-    names.extend(d.base.json_columns.iter().map(|&c| format!("{} #>> '{{…}}' (hidden: row-level security)", column_name(index, c))));
+    names.extend(d.base.json_columns.iter().map(|&c| format!("{} #>> '{{…}}' ({why})", column_name(index, c))));
     names
 }
 
@@ -132,13 +163,15 @@ fn listed(index: &PgRelation, d: &crate::descriptor::Descriptor, rls: bool) -> V
 /// column): an index column's name (`expr` for an expression), a jsonb column with `path` (or
 /// `path` alone when the index has one jsonb column), or a discovered path's full name. No
 /// `field` with several text fields is `field-ambiguous` (DETAIL lists them); a name that is no
-/// text field, `field-unknown` (HINT lists them). Under row-level security, naming a jsonb path is
+/// text field, `field-unknown` (HINT lists them). Privileges come first: under row-level
+/// security, or without `SELECT` on the jsonb columns, no list names a path and naming one is
 /// `permission-denied` (R38).
 pub(crate) fn resolve_field(index: pg_sys::Oid, field: Option<&str>, path: Option<&[String]>) -> BoundField {
     let rel = crate::am::open_bitbm25_index(index);
     let d = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
-    let rls = rls_applies(&rel);
-    let names = listed(&rel, &d, rls);
+    let hidden = paths_hidden(&rel, &d);
+    let hide = hidden != Hidden::No;
+    let names = listed(&rel, &d, hidden);
     let list = names.join(", ");
     let unknown = |what: String| -> ! {
         let hint = if names.is_empty() { "Pass an index with a text field.".to_string() } else { format!("Name one of the index's text fields: {list}.") };
@@ -151,7 +184,10 @@ pub(crate) fn resolve_field(index: pg_sys::Oid, field: Option<&str>, path: Optio
         BoundField { index, heap: heap_of(&rel), attno, path, field: f, spec: schema.fields[f as usize].clone() }
     };
     if let Some(p) = path {
-        if rls {
+        if hidden == Hidden::Privilege {
+            require_select(&rel, &d.base.json_columns)
+        }
+        if hidden == Hidden::RowSecurity {
             let table = rel_name(heap_of(&rel));
             Diag::new("permission-denied", PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE, format!("row-level security hides rows of table \"{table}\" from you, and a jsonb path of index \"{}\" comes from every row", rel.name()))
                 .hint("Call it as a role row-level security doesn't restrict, or name a field that is not a jsonb path.")
@@ -178,7 +214,7 @@ pub(crate) fn resolve_field(index: pg_sys::Oid, field: Option<&str>, path: Optio
                 return bound(d.base.fields[i].column, None, i as u16);
             }
             // a discovered path by its full name (`meta #>> '{k}'`), as `expand_synonyms` takes it
-            match (rls, names.iter().position(|n| n == name)) {
+            match (hide, names.iter().position(|n| n == name)) {
                 (false, Some(i)) if i >= base.len() => {
                     let p = &d.paths[i - base.len()];
                     bound(p.column, Some(p.path.clone()), d.path_field(i - base.len()))
@@ -187,12 +223,12 @@ pub(crate) fn resolve_field(index: pg_sys::Oid, field: Option<&str>, path: Optio
             }
         }
         None => {
-            // under row-level security a jsonb column counts as a field whatever it holds, so the
-            // answer says nothing of its paths
-            let others = if rls { json_cols.len() } else { d.paths.len() };
+            // with paths hidden a jsonb column counts as a field whatever it holds, so the answer
+            // says nothing of its paths
+            let others = if hide { json_cols.len() } else { d.paths.len() };
             match (base.len(), others) {
                 (1, 0) => bound(d.base.fields[0].column, None, 0),
-                (0, 1) if !rls => {
+                (0, 1) if !hide => {
                     let p = &d.paths[0];
                     bound(p.column, Some(p.path.clone()), d.path_field(0))
                 }
@@ -259,6 +295,154 @@ pub(crate) fn tokenize(document: Option<&str>, index: Option<PgRelation>, field:
     };
     let Some(document) = document else { return Vec::new() };
     let mut out = Vec::new();
-    bitbm25::placed_tokens(&analyzer, gaps, bitbm25::TextValue::One(document), |t, pos, _, r| out.push((t.to_string(), pos as i32, r.start as i32, r.end as i32)));
+    // a stacking analyzer reads the prefix highlights read, so the rows are bounded
+    let (truncated, read) = bitbm25::placed_tokens(&analyzer, gaps, bitbm25::TextValue::One(document), |t, pos, _, r| {
+        if out.len() % 4096 == 4095 {
+            pgrx::check_for_interrupts();
+        }
+        out.push((t.to_string(), pos as i32, r.start as i32, r.end as i32))
+    });
+    if truncated {
+        notice_truncated(read, document.len(), "tokenized");
+    }
     out
+}
+
+// ---- the truncation NOTICE (ruling R10) ----
+
+/// Per backend: whether this top-level statement has raised `highlight-truncated`, whether the
+/// hooks are in, and the executor nesting level (`pg_stat_statements`' count).
+static mut RAISED: bool = false;
+static mut HOOKED: bool = false;
+static mut NESTING: u32 = 0;
+static mut PREV_START: pg_sys::ExecutorStart_hook_type = None;
+static mut PREV_RUN: pg_sys::ExecutorRun_hook_type = None;
+static mut PREV_FINISH: pg_sys::ExecutorFinish_hook_type = None;
+static mut PREV_UTILITY: pg_sys::ProcessUtility_hook_type = None;
+
+/// Raises `highlight-truncated` once per top-level statement: only the first `read_bytes` of
+/// `document_bytes` were `done` (highlighted, tokenized) because the analyzer stacks tokens.
+/// The hooks that clear the statement's flag go in on the first truncation of a backend, never
+/// before, so backends that never truncate pay nothing.
+pub(crate) fn notice_truncated(read_bytes: usize, document_bytes: usize, done: &str) {
+    // SAFETY: backend-local state, on the backend's one thread.
+    unsafe {
+        if !HOOKED {
+            install_hooks();
+        }
+        if RAISED {
+            return;
+        }
+        RAISED = true;
+    }
+    Diag::new("highlight-truncated", PgSqlErrorCode::ERRCODE_WARNING, format!("a document was {done} only in part"))
+        .detail(format!("only the first {read_bytes} of {document_bytes} bytes of a document were {done} (the field's analyzer stacks tokens)"))
+        .hint("use bitbm25.highlight_info to see where; highlight an expression column with a non-stacking analysis, e.g. bitbm25.alias(body, 'plain')")
+        .notice()
+}
+
+/// Whether the truncation NOTICE's hooks are installed in this backend (for tests).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn hooks_installed() -> bool {
+    // SAFETY: backend-local state.
+    unsafe { HOOKED }
+}
+
+unsafe fn install_hooks() {
+    // SAFETY: the backend's hook chain, each hook calling the one installed before it.
+    unsafe {
+        PREV_START = pg_sys::ExecutorStart_hook;
+        pg_sys::ExecutorStart_hook = Some(executor_start);
+        PREV_RUN = pg_sys::ExecutorRun_hook;
+        pg_sys::ExecutorRun_hook = Some(executor_run);
+        PREV_FINISH = pg_sys::ExecutorFinish_hook;
+        pg_sys::ExecutorFinish_hook = Some(executor_finish);
+        PREV_UTILITY = pg_sys::ProcessUtility_hook;
+        pg_sys::ProcessUtility_hook = Some(process_utility);
+        HOOKED = true;
+    }
+}
+
+/// Runs `f` one nesting level down, the level restored however it ends.
+fn nested(f: impl FnOnce()) {
+    // SAFETY: backend-local state.
+    unsafe { NESTING += 1 };
+    PgTryBuilder::new(std::panic::AssertUnwindSafe(f)).finally(|| unsafe { NESTING -= 1 }).execute()
+}
+
+/// A top-level statement starts: its NOTICE is still to come (cleared on entry, as a statement
+/// that fails never reaches ExecutorEnd).
+#[pg_guard]
+unsafe extern "C-unwind" fn executor_start(qd: *mut pg_sys::QueryDesc, eflags: std::ffi::c_int) {
+    // SAFETY: Postgres's arguments, passed on.
+    unsafe {
+        if NESTING == 0 {
+            RAISED = false;
+        }
+        match PREV_START {
+            Some(prev) => prev(qd, eflags),
+            None => pg_sys::standard_ExecutorStart(qd, eflags),
+        }
+    }
+}
+
+#[cfg(feature = "pg17")]
+#[pg_guard]
+unsafe extern "C-unwind" fn executor_run(qd: *mut pg_sys::QueryDesc, dir: pg_sys::ScanDirection::Type, count: u64, once: bool) {
+    // SAFETY: as above.
+    nested(|| unsafe {
+        match PREV_RUN {
+            Some(prev) => prev(qd, dir, count, once),
+            None => pg_sys::standard_ExecutorRun(qd, dir, count, once),
+        }
+    })
+}
+
+#[cfg(feature = "pg18")]
+#[pg_guard]
+unsafe extern "C-unwind" fn executor_run(qd: *mut pg_sys::QueryDesc, dir: pg_sys::ScanDirection::Type, count: u64) {
+    // SAFETY: as above.
+    nested(|| unsafe {
+        match PREV_RUN {
+            Some(prev) => prev(qd, dir, count),
+            None => pg_sys::standard_ExecutorRun(qd, dir, count),
+        }
+    })
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn executor_finish(qd: *mut pg_sys::QueryDesc) {
+    // SAFETY: as above.
+    nested(|| unsafe {
+        match PREV_FINISH {
+            Some(prev) => prev(qd),
+            None => pg_sys::standard_ExecutorFinish(qd),
+        }
+    })
+}
+
+#[pg_guard]
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C-unwind" fn process_utility(
+    pstmt: *mut pg_sys::PlannedStmt,
+    query: *const std::ffi::c_char,
+    read_only: bool,
+    context: pg_sys::ProcessUtilityContext::Type,
+    params: pg_sys::ParamListInfo,
+    env: *mut pg_sys::QueryEnvironment,
+    dest: *mut pg_sys::DestReceiver,
+    qc: *mut pg_sys::QueryCompletion,
+) {
+    // SAFETY: as above.
+    unsafe {
+        if NESTING == 0 {
+            RAISED = false;
+        }
+    }
+    nested(|| unsafe {
+        match PREV_UTILITY {
+            Some(prev) => prev(pstmt, query, read_only, context, params, env, dest, qc),
+            None => pg_sys::standard_ProcessUtility(pstmt, query, read_only, context, params, env, dest, qc),
+        }
+    })
 }
