@@ -208,3 +208,4 @@ Spec's added workloads (bench/functions.py timed; release server 28900 under ben
 | tokenize of a 10 kB text | 3,102 (0.215) | 19,168 (0.892) |
 pg_search counterparts are defined in bench/functions.py (PG_SEARCH) for the per-wave gate (ParadeDB isn't on the release server). The fn_gate database is left on the release server (drop it when convenient).
 Task A15: complete (judged: all pass)
+Task A16: complete (fresh Opus review; fix pass C1, C2, I1-I4, M4; security fix 3; merge notes; suites green on fc084d6; gate 040987f)
