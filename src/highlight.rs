@@ -1297,7 +1297,7 @@ mod tests {
 
     /// Random TINQL over `t0..t9`: terms, phrases with `_` and slop, wildcards, fuzzy terms,
     /// ranges, `MATCHES`, `NEAR/n`, `THEN/n`, `WITHIN`, the five relations and the three `NOT`
-    /// forms TINQL has, `IN FIRST/LAST n WORDS`, lists, `ALL OF`, `AND`/`OR`/`AND NOT`, `*`.
+    /// forms TINQL has, `IN FIRST/LAST n WORDS`, lists, `ALL OF`, `AT LEAST n OF`, `AND`/`OR`/`AND NOT`, `*`.
     fn random_tinql(seed: u64, depth: u32) -> String {
         fn gen(r: &mut Rng, depth: u32, span: bool) -> String {
             // few words, so relations and phrases often hold in random rows
@@ -1320,7 +1320,7 @@ mod tests {
             let a = gen(r, depth - 1, true);
             let b = gen(r, depth - 1, true);
             let n = r.next(4);
-            match r.next(17) {
+            match r.next(18) {
                 0 => format!("({a} NEAR/{n} {b})"),
                 1 => format!("({a} THEN/{n} {b})"),
                 2 => format!("({a} WITHIN {})", 1 + n),
@@ -1337,6 +1337,8 @@ mod tests {
                 13 => format!("[{a} {b}]"),
                 14 => format!("ALL OF [{a} {b}]"),
                 15 => format!("({a} AND NOT {b})"),
+                // n of 0..3: every row with a term, OR, AND, and nothing (a span lowers it to combinations)
+                16 => format!("AT LEAST {n} OF [{a} {b}]"),
                 _ => format!("({a} {} {b})", ["AND", "OR"][r.next(2) as usize]),
             }
         }

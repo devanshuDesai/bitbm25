@@ -636,6 +636,8 @@ mod tests {
             ("a NOT ENCLOSED BY b", &["span", "not_contained_by"]),
             ("a NOT OVERLAPPING b", &["span", "non_overlapping"]),
             ("a IN FIRST 3 WORDS", &["span", "window"]),
+            ("AT LEAST 2 OF [apple pie tart]", &["at_least", "term"]),
+            ("apple^2", &["boost", "term"]),
         ] {
             let e = jsonb(&format!("SELECT bitbm25.explain_query('docs_idx', {}, 'body')", pgrx::spi::quote_literal(q)));
             let mut got = Vec::new();
@@ -644,6 +646,17 @@ mod tests {
                 assert!(got.iter().any(|g| g == k), "{q}: no {k} in {got:?}");
             }
         }
+    }
+
+    /// `(q)^=c` (Query shape's constant score) shows as `constant`; a plain query has none.
+    #[pg_test]
+    fn explain_query_reports_a_constant_score() {
+        bound_tables();
+        let e = jsonb("SELECT bitbm25.explain_query('docs_idx', '(apple OR pie)^=2.5', 'body')");
+        assert_eq!(e["constant"], serde_json::json!(2.5), "{e}");
+        assert_eq!(e["tree"]["kind"], "or", "{e}");
+        let e = jsonb("SELECT bitbm25.explain_query('docs_idx', 'apple', 'body')");
+        assert!(e.get("constant").is_none(), "{e}");
     }
 
     #[pg_test]

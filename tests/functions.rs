@@ -183,6 +183,37 @@ fn render_values() {
     assert_eq!(render(&parse(&a, "[a TO c]")), "a TO c");
 }
 
+// ---- wave-3 merge with Query shape: `AT LEAST` (merge notes, A16 step 3) ----
+
+/// `AT LEAST` renders with its lowered count, and the text reads back to the same node.
+#[test]
+fn at_least_renders_and_reads_back() {
+    let a = ws();
+    for (q, want) in [("AT LEAST 2 OF [a b c]", "AT LEAST 2 OF [a b c]"), ("AT LEAST 50% OF [a b c d]", "AT LEAST 2 OF [a b c d]"), ("AT LEAST 0 OF [a b]", "AT LEAST 0 OF [a b]"), ("AT LEAST 2 OF [a (b OR c) d]", "AT LEAST 2 OF [a b OR c d]"), ("x AND AT LEAST 2 OF [a b c]^2", "x AND AT LEAST 2 OF [a b c]^2")] {
+        let parsed = parse(&a, q);
+        assert_eq!(render(&parsed), want, "{q}");
+        assert_eq!(parse(&a, want), parsed, "{q}");
+    }
+}
+
+/// Every kid of an `AT LEAST` marks, as an `OR`'s do (Lead's rule), in a row that matches.
+#[test]
+fn at_least_marks_every_kid() {
+    let a = Analyzer::whitespace();
+    assert_eq!(ranges(&a, "a b c d", "AT LEAST 2 OF [a c z]"), [0..1, 4..5]);
+    assert!(ranges(&a, "a b d", "AT LEAST 2 OF [a c z]").is_empty());
+}
+
+#[test]
+fn explain_at_least_node() {
+    let e = explained("AT LEAST 2 OF [t1 t2* t3]");
+    assert_eq!(e.tree.kind, "at_least");
+    assert_eq!(e.tree.tinql, "AT LEAST 2 OF [t1 MATCHES t2.* t3]");
+    assert_eq!(e.tree.kids.iter().map(|k| k.kind).collect::<Vec<_>>(), ["term", "unscored", "term"]);
+    assert_eq!(e.expansions.iter().map(|x| x.node.as_str()).collect::<Vec<_>>(), ["MATCHES t2.*"]);
+    assert_eq!(e.terms.iter().map(|t| t.term.as_str()).collect::<Vec<_>>(), ["t1", "t3"]);
+}
+
 #[test]
 fn quote_term_values() {
     for (t, q) in [("apple", "apple"), ("", ""), ("AND", "\"AND\""), ("a b", "\"a b\""), ("say \"hi\"", "\"say \\\"hi\\\"\""), ("email*", "\"email*\""), ("t~2", "\"t~2\""), ("x_y[1]", "\"x\\_y\\[1\\]\"")] {
