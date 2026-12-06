@@ -66,18 +66,35 @@ bitbm25 index.
 
 | Syntax | Meaning |
 |---|---|
-| `apple`, `CONTAINS apple` | a term, analyzed like the index |
+Query text is TINQL, TIN's query language: everything but boosts (`^N`) and `AT LEAST n OF`,
+which are refused with `tinql-unsupported-construct`. The engine's README ("Text and queries")
+has the whole language; in short:
+
+| Syntax | Meaning |
+|---|---|
+| `apple`, `CONTAINS apple` | a term, analyzed like the index (with the field's search analyzer) |
 | `apple grape`, `apple AND grape` | both |
 | `apple OR grape` | either |
 | `apple AND NOT grape` | the first without the second |
 | `( ... )` | grouping |
 | `[mango plum pear]`, `[mango, plum]` | any of the terms |
 | `ALL OF [a b c]` | all of the terms |
+| `"big bad wolf"`, `"big _ wolf"`, `"big wolf"~2`, `"big [bad mean] wolf"` | a phrase; `_` a word's gap; `~N` slop; `[...]` alternatives in one place |
+| `wi-fi` | a word the tokenizer splits: the phrase `"wi fi"` |
+| `a NEAR/5 b`, `a THEN/3 b`, `(a NEAR/5 b) WITHIN 8` | within N words in any order, in order; a span at most N words wide |
+| `a ENCLOSES b`, `ENCLOSED BY`, `OVERLAPPING`, their `NOT` forms, `BEFORE`, `AFTER` | span relations; `* NOT ENCLOSES spam` is `* AND NOT spam` |
+| `a IN FIRST 10 WORDS`, `IN LAST 20%`, `IN MIDDLE 50%`, `IN WORDS 2 TO 5` | where in the field (words count from 1, as `tsvector` positions) |
+| `appl*`, `*tion`, `t?st`, `MATCHES colou?r` | patterns over the field's terms (`MATCHES`: a regex matched whole, unfolded) |
+| `colour~2`, `colour~0:2` | fuzzy: N edits, the first P characters locked (`~N` locks one) |
+| `apple TO apricot`, `* TO b` | the terms in a range |
+| `*` | every row with a term in the field |
 
-Keywords are upper case; lower-case `and` is a term. Every other TIN construct (phrases, wildcards,
-fuzzy terms, ranges, `NEAR`, boosts) is refused with an error that names it and says `not supported
-yet`: a valid TIN query either means what it means in TIN or is refused. A word the tokenizer
-splits (`wi-fi` under `unicode`) is a phrase in TIN, so it is refused too.
+Keywords are upper case; lower-case `and` is a term. Phrases, spans, relations and positional
+filters need the field's positions (`positions = true`); without them the query fails with
+`phrase-needs-positions`, whose HINT is the switchover SQL for that field. Patterns, ranges and
+`*` never score; a fuzzy term scores its own literal only. A swap of neighbouring characters costs
+two edits, as in TIN; `SET bitbm25.fuzzy_transposition_cost = 1` makes it one (ParadeDB's
+`transposition_cost_one`).
 
 ## Index options
 
@@ -137,7 +154,7 @@ Covered columns are index columns, so an `UPDATE` that changes one is never HOT.
 |---|---|---|---|---|
 | **Query-only** | phrases on an index with positions, wildcards, fuzzy, boosts, `AT LEAST`, highlighting, `tokenize` | none: no stored bytes, no hot-path branch | none | nothing to do |
 | **Storage** | positions, covered columns, extra text fields, jsonb sub-fields, n-grams and other analysis, a separate search analyzer, per-field k1/b | none for indexes that don't declare it: absent sections are absent, and a one-field index without positions or columns stores and reads today's bytes | the index definition (columns, opclass parameters, `WITH` options) | a new index definition, switched over with no error window by the procedure below, or `REINDEX` |
-| **Execution** | matcher scan, opt-in elision, query-time k1/b, parallel scan | some, whenever enabled | a GUC (`bitbm25.enable_matcher_scan`, ...), settable per session, role or database | `SET`/`ALTER ... SET`; no rebuild |
+| **Execution** | matcher scan, opt-in elision, query-time k1/b, parallel scan, fuzzy transposition cost | some, whenever enabled (the transposition cost: none, but it changes which rows a fuzzy term matches) | a GUC (`bitbm25.enable_matcher_scan`, `bitbm25.fuzzy_transposition_cost`, ...), settable per session, role or database; the `bitbm25.` prefix is reserved, so a misspelt setting is an error | `SET`/`ALTER ... SET`; no rebuild |
 
 `retired = true` (settable with `ALTER INDEX ... SET`, no rebuild) takes an index out of planning,
 so the switchover never has two conflicting indexes live: create the new index concurrently
@@ -159,8 +176,8 @@ times higher, against 0.85 to 0.94 without them, and its cold first query took p
 | `a \| b` | `a OR b` |
 | `!a` | `AND NOT a` (beside a positive term) |
 | `a <-> b` | `"a b"` (needs `positions = true`) |
-| `a <N> b` | not yet (piece 1: `NEAR`) |
-| `a:*` | not yet (piece 2: prefix terms) |
+| `a <N> b` | `"a _ b"` with N−1 `_` (`a <3> b` is `"a __ b"`) |
+| `a:*` | `a*` (patterns don't score) |
 | weights `A`–`D` | separate text fields: one `==>` a field, combined with `OR` |
 
 ## For agents
@@ -189,7 +206,10 @@ times higher, against 0.85 to 0.94 without them, and its cold first query took p
 
 ## Limits this round
 
-- No prefix, wildcard, fuzzy or range terms, no highlighting.
+- No boosts or `AT LEAST n OF` (the scoring-controls piece), no highlighting.
+- Positional filters (`IN LAST`, percentages) count the field's terms, as Lead does: under
+  `position_gaps = 'preserve'` or across `text[]` elements (100 positions apart) a span can lie
+  past the term count and outside an `IN LAST` window.
 - Query text can't come from another table (a join clause); a lateral subquery's parameter works.
 - Heap tables only. Builds and scans are single-threaded.
 - A partitioned table or an inheritance parent is refused by `==>`; search each partition (or
@@ -209,15 +229,14 @@ times higher, against 0.85 to 0.94 without them, and its cold first query took p
 - BM25 statistics count every row of the table, as any index's statistics do: under row-level
   security, scores still reflect the terms of rows the policy hides.
 - Under `unicode`, a run of CJK ideographs is split into single ideographs, so a multi-ideograph
-  word is a phrase and is refused; `whitespace` keeps it whole.
+  word is a phrase and needs positions; `whitespace` keeps it whole.
 - A writer that runs out of room to record its pages (very many crashed writers since the last
   VACUUM) fails with `bitbm25 metapage is full`; VACUUM clears it.
 - Untested this round: temporary tables, `pg_upgrade`, databases created from a template that has
   an index, logical replication.
 - Not yet measured: write throughput under load, memory.
 
-The order planned for the rest: positions (phrases, `NEAR`, spans); term expansion (prefix,
-wildcard, fuzzy, ranges); query shape (`AT LEAST n OF`, boosts, several `==>` per table); functions
+The order planned for the rest: query shape (`AT LEAST n OF`, boosts, several `==>` per table); functions
 (highlighting, `tokenize`, k1 and b at query time); scale (parallel build and scan, partitioned
 tables).
 
@@ -278,5 +297,6 @@ The churn took 168 s on pg_search and 245 s on pg_bitbm25. Below 1.000 top-10 co
 churn is the statistics rule above: replaced row versions count in BM25 statistics until VACUUM
 rewrites their segments, so scores drift slightly from a reference computed on live rows only.
 
-Phrases are not supported yet, so the phrase workloads are pg_search's alone. Reproduce with
+These numbers predate phrases; the phrase and TINQL workloads against pg_search are measured at the
+wave gate. Reproduce with
 `uv run bench run paradedb-wikipedia --engines paradedb,bitbm25-pg --clients 1,8 [--churn 0.1]`.
