@@ -73,3 +73,8 @@ Security review (coordinator, after A7), both Important, fixed test-first:
 - Fix 2: tokenize collected every token unbounded. `placed_tokens` now reads the prefix highlights read (STACKED_TOKENS / stack_width for a stacking analyzer), tokenize raises highlight-truncated (DETAIL "...were tokenized") once per statement when cut, and checks for interrupts every 4,096 tokens — tokenize_stacked_is_capped RED→GREEN. Rows are still collected in a Vec (bounded: ~2^20 for stacking analyzers, the document's tokens otherwise); streaming would need an iterator API over the analyzer's callback.
 Ruling: this brings A8's NOTICE machinery (Diag::notice R30, hooks R10) forward into the fix commit; A8 tests it — none.
 Ruling: tokenize past the cap returns the prefix's tokens with a NOTICE (the highlighters' behaviour), not an error — a caller sees what was read and why — low.
+Task A8: Ruling: the NOTICE's message is "a document was highlighted only in part" (tokenize: "tokenized"), SQLSTATE 01000; the spec gives DETAIL and HINT only — cosmetic.
+Task A8: Ruling: highlight_ansi wraps greedily at whitespace runs (a run at a break becomes one "\n"; a run holding a newline resets the line; a mark joins the words it spans into one unit; a unit longer than wrap_to stands on its own line) — the spec leaves the algorithm to the builder — cosmetic.
+Task A8: Ruling: highlight(text[]) skips NULL elements when placing (as the index does) and returns them NULL — none.
+Task A8: Ruling: the SQL `highlight(text[])` is the Rust fn `highlight_elements` (pgrx's `<fn>_wrapper` symbol of `highlight_array` collided with the pg_test of that name) — none.
+Task A8: TAP t/034 (pg18, installed with injection_points): 8/8 ok. pg17 functions_tests 21/21.

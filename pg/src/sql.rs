@@ -164,6 +164,152 @@ mod bitbm25 {
         TableIterator::new(crate::functions::tokenize(document, index, field, path, search, args))
     }
 
+    /// `document` with `begin_tag` and `end_tag` around the text that produced the match (TIN's
+    /// `tin.highlight`): of `query`, or, when NULL, of the statement's `==>` on this document
+    /// (bound at planning by `bitbm25_highlight_support`).
+    #[pg_extern(stable, parallel_safe)]
+    #[allow(clippy::too_many_arguments)]
+    fn highlight(
+        document: Option<&str>,
+        begin_tag: default!(Option<&str>, "'<b>'"),
+        end_tag: default!(Option<&str>, "'</b>'"),
+        query: default!(Option<&str>, "NULL"),
+        tokenizer: default!(Option<&str>, "NULL"),
+        case_folding: default!(Option<&str>, "NULL"),
+        accent_folding: default!(Option<&str>, "NULL"),
+        long_tokens: default!(Option<&str>, "NULL"),
+        max_token_bytes: default!(Option<i32>, "NULL"),
+        graphemes: default!(Option<&str>, "NULL"),
+        position_gaps: default!(Option<&str>, "NULL"),
+        stemmer: default!(Option<&str>, "NULL"),
+        regex_pattern: default!(Option<&str>, "NULL"),
+        ngram_min: default!(Option<i32>, "NULL"),
+        ngram_max: default!(Option<i32>, "NULL"),
+        ngram_prefix_only: default!(Option<bool>, "NULL"),
+        token_chars: default!(Option<&str>, "NULL"),
+        jieba_search_mode: default!(Option<bool>, "NULL"),
+        chinese_convert: default!(Option<&str>, "NULL"),
+        lindera_nfkc: default!(Option<bool>, "NULL"),
+        lindera_reading_form: default!(Option<bool>, "NULL"),
+        lindera_keep_whitespace: default!(Option<bool>, "NULL"),
+        stopwords: default!(Option<&str>, "NULL"),
+        stopword_list: default!(Option<&str>, "NULL"),
+        min_token_bytes: default!(Option<i32>, "NULL"),
+        alpha_num_only: default!(Option<bool>, "NULL"),
+        trim: default!(Option<bool>, "NULL"),
+        fcinfo: pg_sys::FunctionCallInfo,
+    ) -> Option<String> {
+        crate::functions::highlight(fcinfo, document, begin_tag, end_tag, query, crate::functions::AnalysisArgs([tokenizer.map(|v| v.to_string()), case_folding.map(|v| v.to_string()), accent_folding.map(|v| v.to_string()), long_tokens.map(|v| v.to_string()), max_token_bytes.map(|v| v.to_string()), graphemes.map(|v| v.to_string()), position_gaps.map(|v| v.to_string()), stemmer.map(|v| v.to_string()), regex_pattern.map(|v| v.to_string()), ngram_min.map(|v| v.to_string()), ngram_max.map(|v| v.to_string()), ngram_prefix_only.map(|v| v.to_string()), token_chars.map(|v| v.to_string()), jieba_search_mode.map(|v| v.to_string()), chinese_convert.map(|v| v.to_string()), lindera_nfkc.map(|v| v.to_string()), lindera_reading_form.map(|v| v.to_string()), lindera_keep_whitespace.map(|v| v.to_string()), stopwords.map(|v| v.to_string()), stopword_list.map(|v| v.to_string()), min_token_bytes.map(|v| v.to_string()), alpha_num_only.map(|v| v.to_string()), trim.map(|v| v.to_string())]))
+    }
+
+    /// `highlight` of each element of an array (one field, elements placed as the index places
+    /// them); NULL elements stay NULL.
+    #[pg_extern(stable, parallel_safe, name = "highlight")]
+    #[allow(clippy::too_many_arguments)]
+    fn highlight_elements(
+        document: Option<pgrx::Array<&str>>,
+        begin_tag: default!(Option<&str>, "'<b>'"),
+        end_tag: default!(Option<&str>, "'</b>'"),
+        query: default!(Option<&str>, "NULL"),
+        tokenizer: default!(Option<&str>, "NULL"),
+        case_folding: default!(Option<&str>, "NULL"),
+        accent_folding: default!(Option<&str>, "NULL"),
+        long_tokens: default!(Option<&str>, "NULL"),
+        max_token_bytes: default!(Option<i32>, "NULL"),
+        graphemes: default!(Option<&str>, "NULL"),
+        position_gaps: default!(Option<&str>, "NULL"),
+        stemmer: default!(Option<&str>, "NULL"),
+        regex_pattern: default!(Option<&str>, "NULL"),
+        ngram_min: default!(Option<i32>, "NULL"),
+        ngram_max: default!(Option<i32>, "NULL"),
+        ngram_prefix_only: default!(Option<bool>, "NULL"),
+        token_chars: default!(Option<&str>, "NULL"),
+        jieba_search_mode: default!(Option<bool>, "NULL"),
+        chinese_convert: default!(Option<&str>, "NULL"),
+        lindera_nfkc: default!(Option<bool>, "NULL"),
+        lindera_reading_form: default!(Option<bool>, "NULL"),
+        lindera_keep_whitespace: default!(Option<bool>, "NULL"),
+        stopwords: default!(Option<&str>, "NULL"),
+        stopword_list: default!(Option<&str>, "NULL"),
+        min_token_bytes: default!(Option<i32>, "NULL"),
+        alpha_num_only: default!(Option<bool>, "NULL"),
+        trim: default!(Option<bool>, "NULL"),
+        fcinfo: pg_sys::FunctionCallInfo,
+    ) -> Option<Vec<Option<String>>> {
+        crate::functions::highlight_array(fcinfo, document, begin_tag, end_tag, query, crate::functions::AnalysisArgs([tokenizer.map(|v| v.to_string()), case_folding.map(|v| v.to_string()), accent_folding.map(|v| v.to_string()), long_tokens.map(|v| v.to_string()), max_token_bytes.map(|v| v.to_string()), graphemes.map(|v| v.to_string()), position_gaps.map(|v| v.to_string()), stemmer.map(|v| v.to_string()), regex_pattern.map(|v| v.to_string()), ngram_min.map(|v| v.to_string()), ngram_max.map(|v| v.to_string()), ngram_prefix_only.map(|v| v.to_string()), token_chars.map(|v| v.to_string()), jieba_search_mode.map(|v| v.to_string()), chinese_convert.map(|v| v.to_string()), lindera_nfkc.map(|v| v.to_string()), lindera_reading_form.map(|v| v.to_string()), lindera_keep_whitespace.map(|v| v.to_string()), stopwords.map(|v| v.to_string()), stopword_list.map(|v| v.to_string()), min_token_bytes.map(|v| v.to_string()), alpha_num_only.map(|v| v.to_string()), trim.map(|v| v.to_string())]))
+    }
+
+    /// `highlight` for a terminal: marks in bold (ESC[1m .. ESC[22m), the text rewrapped at
+    /// whitespace to `wrap_to` characters first, marks never split (TIN's `tin.highlight_ansi`).
+    #[pg_extern(stable, parallel_safe)]
+    #[allow(clippy::too_many_arguments)]
+    fn highlight_ansi(
+        document: Option<&str>,
+        wrap_to: default!(Option<i32>, "NULL"),
+        query: default!(Option<&str>, "NULL"),
+        tokenizer: default!(Option<&str>, "NULL"),
+        case_folding: default!(Option<&str>, "NULL"),
+        accent_folding: default!(Option<&str>, "NULL"),
+        long_tokens: default!(Option<&str>, "NULL"),
+        max_token_bytes: default!(Option<i32>, "NULL"),
+        graphemes: default!(Option<&str>, "NULL"),
+        position_gaps: default!(Option<&str>, "NULL"),
+        stemmer: default!(Option<&str>, "NULL"),
+        regex_pattern: default!(Option<&str>, "NULL"),
+        ngram_min: default!(Option<i32>, "NULL"),
+        ngram_max: default!(Option<i32>, "NULL"),
+        ngram_prefix_only: default!(Option<bool>, "NULL"),
+        token_chars: default!(Option<&str>, "NULL"),
+        jieba_search_mode: default!(Option<bool>, "NULL"),
+        chinese_convert: default!(Option<&str>, "NULL"),
+        lindera_nfkc: default!(Option<bool>, "NULL"),
+        lindera_reading_form: default!(Option<bool>, "NULL"),
+        lindera_keep_whitespace: default!(Option<bool>, "NULL"),
+        stopwords: default!(Option<&str>, "NULL"),
+        stopword_list: default!(Option<&str>, "NULL"),
+        min_token_bytes: default!(Option<i32>, "NULL"),
+        alpha_num_only: default!(Option<bool>, "NULL"),
+        trim: default!(Option<bool>, "NULL"),
+        fcinfo: pg_sys::FunctionCallInfo,
+    ) -> Option<String> {
+        crate::functions::highlight_ansi(fcinfo, document, wrap_to, query, crate::functions::AnalysisArgs([tokenizer.map(|v| v.to_string()), case_folding.map(|v| v.to_string()), accent_folding.map(|v| v.to_string()), long_tokens.map(|v| v.to_string()), max_token_bytes.map(|v| v.to_string()), graphemes.map(|v| v.to_string()), position_gaps.map(|v| v.to_string()), stemmer.map(|v| v.to_string()), regex_pattern.map(|v| v.to_string()), ngram_min.map(|v| v.to_string()), ngram_max.map(|v| v.to_string()), ngram_prefix_only.map(|v| v.to_string()), token_chars.map(|v| v.to_string()), jieba_search_mode.map(|v| v.to_string()), chinese_convert.map(|v| v.to_string()), lindera_nfkc.map(|v| v.to_string()), lindera_reading_form.map(|v| v.to_string()), lindera_keep_whitespace.map(|v| v.to_string()), stopwords.map(|v| v.to_string()), stopword_list.map(|v| v.to_string()), min_token_bytes.map(|v| v.to_string()), alpha_num_only.map(|v| v.to_string()), trim.map(|v| v.to_string())]))
+    }
+
+    /// What `highlight` marks, as data: `{"marks": [[start, end, [part, ..]], ..], "parts": [..],
+    /// "truncated": bool, "read_bytes": n, "document_bytes": n}`, byte offsets, half-open.
+    #[pg_extern(stable, parallel_safe)]
+    #[allow(clippy::too_many_arguments)]
+    fn highlight_info(
+        document: Option<&str>,
+        query: default!(Option<&str>, "NULL"),
+        tokenizer: default!(Option<&str>, "NULL"),
+        case_folding: default!(Option<&str>, "NULL"),
+        accent_folding: default!(Option<&str>, "NULL"),
+        long_tokens: default!(Option<&str>, "NULL"),
+        max_token_bytes: default!(Option<i32>, "NULL"),
+        graphemes: default!(Option<&str>, "NULL"),
+        position_gaps: default!(Option<&str>, "NULL"),
+        stemmer: default!(Option<&str>, "NULL"),
+        regex_pattern: default!(Option<&str>, "NULL"),
+        ngram_min: default!(Option<i32>, "NULL"),
+        ngram_max: default!(Option<i32>, "NULL"),
+        ngram_prefix_only: default!(Option<bool>, "NULL"),
+        token_chars: default!(Option<&str>, "NULL"),
+        jieba_search_mode: default!(Option<bool>, "NULL"),
+        chinese_convert: default!(Option<&str>, "NULL"),
+        lindera_nfkc: default!(Option<bool>, "NULL"),
+        lindera_reading_form: default!(Option<bool>, "NULL"),
+        lindera_keep_whitespace: default!(Option<bool>, "NULL"),
+        stopwords: default!(Option<&str>, "NULL"),
+        stopword_list: default!(Option<&str>, "NULL"),
+        min_token_bytes: default!(Option<i32>, "NULL"),
+        alpha_num_only: default!(Option<bool>, "NULL"),
+        trim: default!(Option<bool>, "NULL"),
+        fcinfo: pg_sys::FunctionCallInfo,
+    ) -> Option<pgrx::JsonB> {
+        crate::functions::highlight_info(fcinfo, document, query, crate::functions::AnalysisArgs([tokenizer.map(|v| v.to_string()), case_folding.map(|v| v.to_string()), accent_folding.map(|v| v.to_string()), long_tokens.map(|v| v.to_string()), max_token_bytes.map(|v| v.to_string()), graphemes.map(|v| v.to_string()), position_gaps.map(|v| v.to_string()), stemmer.map(|v| v.to_string()), regex_pattern.map(|v| v.to_string()), ngram_min.map(|v| v.to_string()), ngram_max.map(|v| v.to_string()), ngram_prefix_only.map(|v| v.to_string()), token_chars.map(|v| v.to_string()), jieba_search_mode.map(|v| v.to_string()), chinese_convert.map(|v| v.to_string()), lindera_nfkc.map(|v| v.to_string()), lindera_reading_form.map(|v| v.to_string()), lindera_keep_whitespace.map(|v| v.to_string()), stopwords.map(|v| v.to_string()), stopword_list.map(|v| v.to_string()), min_token_bytes.map(|v| v.to_string()), alpha_num_only.map(|v| v.to_string()), trim.map(|v| v.to_string())]))
+    }
+
     /// `term` as TINQL: unchanged when it reads as one plain term, else quoted (TIN's
     /// `tin.maybe_quote`).
     #[pg_extern(immutable, parallel_safe, strict)]

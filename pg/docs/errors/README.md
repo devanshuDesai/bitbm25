@@ -56,3 +56,5 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [field-unknown](field-unknown.md) | 42703 | `field` or `path` names no text field of the index |
 | [permission-denied](permission-denied.md) | 42501 | The caller lacks `SELECT` on the index's table (or the columns read), or names a jsonb path under row-level security |
 | [tokenize-options-with-index](tokenize-options-with-index.md) | 22023 | `bitbm25.tokenize` got an index and analysis options together |
+| [highlight-no-query](highlight-no-query.md) | 42601 | A highlight or snippet call with no `query` and no `==>` of the statement on the same document |
+| [highlight-truncated](highlight-truncated.md) | 01000 (NOTICE) | A stacking analyzer's input was read only in part by a highlight, snippet or `tokenize` |

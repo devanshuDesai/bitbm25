@@ -185,4 +185,86 @@ mod tests {
         let n = Spi::get_one::<i64>("SELECT count(*) FROM bitbm25.tokenize(repeat('x ', 300000) || 'needle', tokenizer => 'whitespace') WHERE token = 'needle'").unwrap();
         assert_eq!(n, Some(1), "a non-stacking analyzer reads everything");
     }
+
+    // ---- Task A8: standalone highlights, the truncation NOTICE ----
+
+    #[pg_test]
+    fn highlight_tin_examples() {
+        assert_eq!(text("SELECT bitbm25.highlight('run runs running runner', query => 'runs', stemmer => 'en')").unwrap(), "<b>run</b> <b>runs</b> <b>running</b> runner");
+        assert_eq!(text("SELECT bitbm25.highlight('send email now', '<b title=\"$QUERY_PART\">', '</b>', 'email*')").unwrap(), "send <b title=\"MATCHES email.*\">email</b> now");
+        assert_eq!(text("SELECT bitbm25.highlight('b a b', query => 'a BEFORE b')").unwrap(), "b <b>a</b> <b>b</b>");
+        assert_eq!(text("SELECT bitbm25.highlight('a x b', query => '\"a _ b\"')").unwrap(), "<b>a x b</b>");
+        assert_eq!(text("SELECT bitbm25.highlight('t0 t1', query => 't0 OR (t1 AND t9)', tokenizer => 'whitespace')").unwrap(), "<b>t0</b> <b>t1</b>");
+    }
+
+    #[pg_test]
+    fn highlight_not_excluded() {
+        assert_eq!(text("SELECT bitbm25.highlight('a b c', query => 'a OR (b AND NOT c)', tokenizer => 'whitespace')").unwrap(), "<b>a</b> <b>b</b> c");
+    }
+
+    #[pg_test]
+    fn highlight_one_position_phrase() {
+        let got = text("SELECT bitbm25.highlight('abcd', query => '\"abc\"', tokenizer => 'edge_ngram', ngram_min => 1, ngram_max => 3)");
+        assert_eq!(got.unwrap(), "<b>abc</b>d");
+    }
+
+    #[pg_test]
+    fn highlight_stacked_phrase() {
+        let got = text("SELECT bitbm25.highlight('xabcx', query => '\"abc\"', tokenizer => 'ngram', ngram_min => 1, ngram_max => 3)");
+        assert_eq!(got.unwrap(), "x<b>abc</b>x");
+    }
+
+    #[pg_test]
+    fn highlight_array() {
+        let got = text("SELECT bitbm25.highlight(ARRAY['a b', NULL, 'c a'], query => 'a', tokenizer => 'whitespace')::text");
+        assert_eq!(got.unwrap(), "{\"<b>a</b> b\",NULL,\"c <b>a</b>\"}");
+    }
+
+    #[pg_test]
+    fn highlight_null_inputs() {
+        for sql in [
+            "SELECT bitbm25.highlight(NULL::text, query => 'a')",
+            "SELECT bitbm25.highlight('a', NULL, '</b>', 'a')",
+            "SELECT bitbm25.highlight('a', '<b>', NULL, 'a')",
+            "SELECT bitbm25.highlight_ansi(NULL, query => 'a')",
+            "SELECT bitbm25.highlight_info(NULL, query => 'a')::text",
+            "SELECT bitbm25.highlight(NULL::text[], query => 'a')::text",
+        ] {
+            assert_eq!(text(sql), None, "{sql}");
+        }
+    }
+
+    #[pg_test]
+    fn highlight_no_query() {
+        let f = fields("SELECT bitbm25.highlight('a')");
+        assert_eq!((f[0].as_str(), id_of(&f)), ("42601", "highlight-no-query"), "{f:?}");
+    }
+
+    #[pg_test]
+    fn highlight_ansi_bold() {
+        assert_eq!(text("SELECT bitbm25.highlight_ansi('a b', query => 'b', tokenizer => 'whitespace')").unwrap(), "a \x1b[1mb\x1b[22m");
+        assert_eq!(text("SELECT bitbm25.highlight_ansi('aa bb cc', wrap_to => 3, query => 'bb')").unwrap(), "aa\n\x1b[1mbb\x1b[22m\ncc");
+    }
+
+    #[pg_test]
+    fn highlight_info_keys() {
+        let got = Spi::get_one::<pgrx::JsonB>("SELECT bitbm25.highlight_info('fuji apple', query => 'apple OR \"fuji apple\"')").unwrap().unwrap().0;
+        let want = serde_json::json!({"marks": [[0, 10, ["apple", "\"fuji apple\""]]], "parts": ["apple", "\"fuji apple\""], "truncated": false, "read_bytes": 10, "document_bytes": 10});
+        assert_eq!(got, want);
+    }
+
+    #[pg_test]
+    fn no_hooks_until_truncation() {
+        assert_eq!(text("SELECT bitbm25.highlight('a b', query => 'a')").unwrap(), "<b>a</b> b");
+        assert!(!Spi::get_one::<bool>("SELECT tests.test_fn_hooks_installed()").unwrap().unwrap(), "a highlight that doesn't truncate installs nothing");
+        Spi::run("SET client_min_messages = warning").unwrap();
+        Spi::run("SELECT bitbm25.highlight(repeat('x', 400000) || ' needle', query => 'nee', tokenizer => 'ngram', ngram_min => 1, ngram_max => 3)").unwrap();
+        assert!(Spi::get_one::<bool>("SELECT tests.test_fn_hooks_installed()").unwrap().unwrap(), "a truncation installs the hooks");
+    }
+
+    /// Whether the truncation NOTICE's hooks are installed in this backend (ruling R10).
+    #[pg_extern]
+    fn test_fn_hooks_installed() -> bool {
+        crate::functions::hooks_installed()
+    }
 }

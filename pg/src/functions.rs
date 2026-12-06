@@ -308,6 +308,217 @@ pub(crate) fn tokenize(document: Option<&str>, index: Option<PgRelation>, field:
     out
 }
 
+// ---- highlights (spec "Highlighting") ----
+
+/// What a call site prepares once for its query texts (ruling R31): the field it analyzes with,
+/// the highlighter of its queries, and for a bound call the index field it reads statistics of.
+pub(crate) struct Prepared {
+    pub(crate) field: bitbm25::FieldSpec,
+    pub(crate) hl: bitbm25::Highlighter,
+    pub(crate) bound: Option<BoundField>,
+}
+
+/// What a call site's cache was prepared for.
+#[derive(Clone, PartialEq)]
+pub(crate) enum Key {
+    Standalone(String, AnalysisArgs),
+    Bound { queries: Vec<Option<String>>, index: pg_sys::Oid, attno: i16, path: Option<Vec<String>>, args: AnalysisArgs },
+}
+
+/// One call site's cache, in `flinfo->fn_extra` (Postgres's per-call-site cache, in `fn_mcxt`).
+#[derive(Default)]
+pub(crate) struct Site {
+    key: Option<Key>,
+    prepared: Option<Prepared>,
+    /// For snippets: each term's `df` in the bound field, looked up once (R31).
+    pub(crate) df: std::collections::HashMap<String, u64>,
+}
+
+/// The call site's cache, prepared for `key` (by `make`, when it was prepared for another key or
+/// not yet).
+pub(crate) fn site(fcinfo: pg_sys::FunctionCallInfo, key: Key, make: impl FnOnce() -> Prepared) -> &'static mut Site {
+    // SAFETY: the function's own call info; fn_extra is ours, allocated in fn_mcxt (freed with it,
+    // the Site dropped then).
+    let site = unsafe {
+        let fl = (*fcinfo).flinfo;
+        if (*fl).fn_extra.is_null() {
+            let p = pgrx::PgMemoryContexts::For((*fl).fn_mcxt).leak_and_drop_on_delete(Site::default());
+            (*fl).fn_extra = p.cast();
+        }
+        &mut *(*fl).fn_extra.cast::<Site>()
+    };
+    if site.key.as_ref() != Some(&key) {
+        (site.key, site.prepared) = (None, None);
+        site.df.clear();
+        site.prepared = Some(make());
+        site.key = Some(key);
+    }
+    site
+}
+
+/// `text` parsed for `field`, its errors raised as the scan raises them (R21).
+pub(crate) fn parse_or_raise(field: &bitbm25::FieldSpec, text: &str, relation: Option<(pg_sys::Oid, pg_sys::Oid)>) -> bitbm25::Query {
+    crate::tinql::parse(field, text).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text, cursor: 0, relation, column: None }))
+}
+
+/// A standalone call's preparation: `query` through the option arguments over TIN's defaults.
+fn standalone(fcinfo: pg_sys::FunctionCallInfo, query: &str, args: AnalysisArgs) -> &'static Prepared {
+    let key = Key::Standalone(query.to_string(), args.clone());
+    let site = site(fcinfo, key, || {
+        let field = standalone_field(&args);
+        let q = parse_or_raise(&field, query, None);
+        let hl = bitbm25::Highlighter::new(&[q]).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None }));
+        Prepared { field, hl, bound: None }
+    });
+    site.prepared.as_ref().expect("prepared")
+}
+
+/// `highlight-no-query`: a call with no `query` that the planner bound to no `==>`.
+pub(crate) fn no_query() -> ! {
+    Diag::new("highlight-no-query", PgSqlErrorCode::ERRCODE_SYNTAX_ERROR, "no query to highlight: query is NULL and no ==> of the statement searches this document")
+        .hint("pass query => '<tinql>', or call it on the column the ==> searches")
+        .raise()
+}
+
+/// The marks of one value, the NOTICE raised when they stopped early.
+pub(crate) fn marks_of(p: &Prepared, value: bitbm25::TextValue) -> bitbm25::Highlights {
+    let total = match value {
+        bitbm25::TextValue::One(t) => t.len(),
+        bitbm25::TextValue::Many(ts) => ts.iter().map(|t| t.len()).sum(),
+    };
+    let h = p.hl.highlights(&p.field.analyzer, p.field.gaps, value);
+    if h.truncated {
+        notice_truncated(h.read_bytes, total, "highlighted");
+    }
+    h
+}
+
+/// `document` with TIN's tags around its merged marks.
+pub(crate) fn tagged(p: &Prepared, document: &str, begin: &str, end: &str) -> String {
+    let h = marks_of(p, bitbm25::TextValue::One(document));
+    bitbm25::render_tags(document, &bitbm25::merge_touching(&h.marks), &h.parts, begin, end)
+}
+
+/// Each element tagged (NULL ones stay NULL), the elements placed as the field places an array.
+pub(crate) fn tagged_array(p: &Prepared, document: &[Option<String>], begin: &str, end: &str) -> Vec<Option<String>> {
+    let present: Vec<&str> = document.iter().flatten().map(String::as_str).collect();
+    let h = marks_of(p, bitbm25::TextValue::Many(&present));
+    let merged = bitbm25::merge_touching(&h.marks);
+    let mut k = 0;
+    document
+        .iter()
+        .map(|e| {
+            e.as_ref().map(|t| {
+                let mine: Vec<bitbm25::Mark> = merged.iter().filter(|m| m.element == k).cloned().collect();
+                k += 1;
+                bitbm25::render_tags(t, &mine, &h.parts, begin, end)
+            })
+        })
+        .collect()
+}
+
+/// `document` with marks in bold (`ESC[1m`, `ESC[22m`), rewrapped first, with `wrap_to > 0`, at
+/// whitespace to lines of at most that many characters where words allow; a mark is never split.
+pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String {
+    let h = marks_of(p, bitbm25::TextValue::One(document));
+    let marks: Vec<std::ops::Range<usize>> = bitbm25::merge_touching(&h.marks).into_iter().map(|m| m.range).collect();
+    // the whitespace runs that become line breaks
+    let mut breaks: Vec<std::ops::Range<usize>> = Vec::new();
+    if let Some(width) = wrap_to.filter(|&w| w > 0).map(|w| w as usize) {
+        // units: maximal non-whitespace runs, those a mark joins counted as one
+        let mut units: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut at = None;
+        for (i, c) in document.char_indices().chain([(document.len(), ' ')]) {
+            match (c.is_whitespace(), at) {
+                (false, None) => at = Some(i),
+                (true, Some(s)) => {
+                    units.push(s..i);
+                    at = None;
+                }
+                _ => {}
+            }
+        }
+        let mut joined: Vec<std::ops::Range<usize>> = Vec::new();
+        for u in units {
+            match joined.last_mut() {
+                Some(last) if marks.iter().any(|m| m.start < last.end && m.end > u.start) => last.end = u.end,
+                _ => joined.push(u),
+            }
+        }
+        let chars = |r: std::ops::Range<usize>| document[r].chars().count();
+        let mut line = 0usize;
+        let mut prev_end = 0usize;
+        for (n, u) in joined.iter().enumerate() {
+            let gap = prev_end..u.start;
+            let gap_text = &document[gap.clone()];
+            let w = chars(u.clone());
+            if let Some(nl) = gap_text.rfind('\n') {
+                line = chars(gap.start + nl + 1..gap.end) + w;
+            } else if n > 0 && line + chars(gap.clone()) + w > width && line > 0 {
+                breaks.push(gap);
+                line = w;
+            } else {
+                line += chars(gap) + w;
+            }
+            prev_end = u.end;
+        }
+    }
+    let mut out = String::with_capacity(document.len() + marks.len() * 9);
+    let mut at = 0;
+    let mut events: Vec<(usize, u8, usize)> = marks.iter().flat_map(|m| [(m.start, 1, m.start), (m.end, 0, m.end)]).collect();
+    events.extend(breaks.iter().map(|b| (b.start, 2, b.end)));
+    events.sort();
+    for (pos, kind, to) in events {
+        out.push_str(&document[at..pos]);
+        match kind {
+            1 => out.push_str("\x1b[1m"),
+            0 => out.push_str("\x1b[22m"),
+            _ => out.push('\n'),
+        }
+        at = to;
+    }
+    out.push_str(&document[at..]);
+    out
+}
+
+/// `highlight_info`'s value: the merged marks (byte offsets, half-open, with their parts' texts),
+/// the parts, whether the analyzer stopped early, the bytes read and the document's bytes.
+pub(crate) fn info(p: &Prepared, document: &str) -> serde_json::Value {
+    let h = marks_of(p, bitbm25::TextValue::One(document));
+    let marks: Vec<serde_json::Value> = bitbm25::merge_touching(&h.marks)
+        .iter()
+        .map(|m| serde_json::json!([m.range.start, m.range.end, m.parts.iter().map(|&i| h.parts[i as usize].clone()).collect::<Vec<_>>()]))
+        .collect();
+    serde_json::json!({"marks": marks, "parts": h.parts, "truncated": h.truncated, "read_bytes": h.read_bytes, "document_bytes": document.len()})
+}
+
+/// The standalone highlight functions' bodies: NULL for a NULL document or tag, the call's query
+/// or `highlight-no-query`.
+pub(crate) fn highlight(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, begin: Option<&str>, end: Option<&str>, query: Option<&str>, args: AnalysisArgs) -> Option<String> {
+    let (document, begin, end) = (document?, begin?, end?);
+    let p = standalone(fcinfo, query.unwrap_or_else(|| no_query()), args);
+    Some(tagged(p, document, begin, end))
+}
+
+pub(crate) fn highlight_array(fcinfo: pg_sys::FunctionCallInfo, document: Option<pgrx::Array<&str>>, begin: Option<&str>, end: Option<&str>, query: Option<&str>, args: AnalysisArgs) -> Option<Vec<Option<String>>> {
+    let (document, begin, end) = (document?, begin?, end?);
+    let p = standalone(fcinfo, query.unwrap_or_else(|| no_query()), args);
+    let elements: Vec<Option<String>> = document.iter().map(|e| e.map(str::to_string)).collect();
+    Some(tagged_array(p, &elements, begin, end))
+}
+
+pub(crate) fn highlight_ansi(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, wrap_to: Option<i32>, query: Option<&str>, args: AnalysisArgs) -> Option<String> {
+    let document = document?;
+    let p = standalone(fcinfo, query.unwrap_or_else(|| no_query()), args);
+    Some(ansi(p, document, wrap_to))
+}
+
+pub(crate) fn highlight_info(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, query: Option<&str>, args: AnalysisArgs) -> Option<pgrx::JsonB> {
+    let document = document?;
+    let p = standalone(fcinfo, query.unwrap_or_else(|| no_query()), args);
+    Some(pgrx::JsonB(info(p, document)))
+}
+
 // ---- the truncation NOTICE (ruling R10) ----
 
 /// Per backend: whether this top-level statement has raised `highlight-truncated`, whether the
