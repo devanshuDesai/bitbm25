@@ -20,7 +20,7 @@ STABLE, PARALLEL UNSAFE.
 - `term_add`: texts analyzed with each scored field's index analyzer; a term a leaf already scores keeps its weight and is pinned, any other is added with weight 1, counted once per row where some leaf on that field holds.
 - `term_replace`: the same texts in place of the field's own scored terms.
 
-Options are constants or `$n` parameters, evaluated once per execution. `dense_ratio`, `term_add` and `term_replace` must be written identically in every `score` call on one relation (they are its scoring policy); `k1` and `b` may differ per call. Matching never changes: only the score does.
+Options are constants, `$n` parameters or expressions of them (`$1::real`, `least($1, 0.5)`; no column, volatile function or subquery), evaluated once per execution as an index scan's runtime keys are. `dense_ratio`, `term_add` and `term_replace` must be written identically in every `score` call on one relation (they are its scoring policy); `k1` and `b` may differ per call. Matching never changes: only the score does.
 
 ## Returns
 

@@ -136,6 +136,11 @@ struct Scoring {
     fields: Vec<(u16, u16)>,
     /// The current row's engine leaves and its variants scored so far.
     truths: Vec<Truth>,
+    /// Where the current row stands in the index (None: a matcher's row), what `rescore_row`
+    /// reads its term frequencies and lengths from instead of its text; `located` holds each
+    /// row of a Sorted scan's, for a scan whose search keeps them (`with_rows`).
+    at: Option<bitbm25::RowAt>,
+    located: Option<HashMap<u64, bitbm25::RowAt>>,
     current: Vec<Option<Option<f32>>>,
     above: HashMap<u64, Vec<Option<f32>>>,
     max: Option<Option<f32>>,
@@ -258,31 +263,6 @@ fn pinned_terms(tree: &crate::scan::pred::Tree, engine_idx: &[Option<usize>], va
         }
     }
     out
-}
-
-/// An external parameter's value (None: NULL), as `ExecEvalParamExtern` reads it: of the
-/// option's type `typ`, or refused as it refuses one (a PL/pgSQL record field's type may change
-/// between runs of a plan).
-unsafe fn extern_param(pl: pg_sys::ParamListInfo, id: i32, typ: pg_sys::Oid) -> Option<pg_sys::Datum> {
-    // SAFETY: the execution's parameter list; the fetch hook may raise, so it runs in a guard.
-    unsafe {
-        if pl.is_null() || id < 1 || id > (*pl).numParams {
-            pgrx::error!("no value found for parameter {id}");
-        }
-        let mut work: pg_sys::ParamExternData = std::mem::zeroed();
-        let prm = match (*pl).paramFetch {
-            Some(fetch) => pg_sys::ffi::pg_guard_ffi_boundary(|| fetch(pl, id, false, &mut work)),
-            None => (*pl).params.as_mut_ptr().add(id as usize - 1),
-        };
-        if (*prm).ptype == pg_sys::InvalidOid {
-            pgrx::error!("no value found for parameter {id}");
-        }
-        if (*prm).ptype != typ {
-            let name = |t| std::ffi::CStr::from_ptr(pg_sys::format_type_be(t)).to_string_lossy().into_owned();
-            pgrx::ereport!(PgLogLevel::ERROR, PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH, format!("type of parameter {id} ({}) does not match that when preparing the plan ({})", name((*prm).ptype), name(typ)));
-        }
-        (!(*prm).isnull).then_some((*prm).value)
-    }
 }
 
 /// The scans running now, each with its query's memory context: what `score_bound` and `leaf`
@@ -699,20 +679,28 @@ impl Inner {
 impl Scoring {
     fn new(rescore: Option<bitbm25::Rescore>, own_is_policy: bool, rescore_own: bool, variants: Vec<(Option<f64>, Option<f64>)>, fields: Vec<(u16, u16)>) -> Scoring {
         let current = vec![None; variants.len()];
-        Scoring { rescore, own_is_policy, rescore_own, own_pending: false, variants, fields, truths: Vec::new(), current, above: HashMap::new(), max: None, max_from: None, explain: None }
+        Scoring { rescore, own_is_policy, rescore_own, own_pending: false, variants, fields, truths: Vec::new(), at: None, located: None, current, above: HashMap::new(), max: None, max_from: None, explain: None }
     }
 }
 
 impl Inner {
-    /// The scoring calls' options this execution (`Scores::resolve`), parameters from the
-    /// execution's list.
-    unsafe fn resolve(&self) -> crate::scan::variants::Resolved {
+    /// The scoring calls' options this execution (`Scores::resolve`), an expression's value
+    /// among the scan's custom_exprs evaluated once (`values`), of the option's type.
+    unsafe fn resolve(&mut self) -> crate::scan::variants::Resolved {
         // SAFETY: the scan's heap and executor state.
         unsafe {
             let name = pg_sys::get_rel_name((*self.heap).rd_id);
             let table = if name.is_null() { String::new() } else { std::ffi::CStr::from_ptr(name).to_string_lossy().into_owned() };
-            let pl = (*self.estate).es_param_list_info;
-            self.private.scores.resolve(&table, &mut |id, typ| extern_param(pl, id, typ))
+            let base = self.private.scores.base as usize;
+            let values = if self.exprs.len() > base { self.values()[base..].to_vec() } else { Vec::new() };
+            self.private.scores.resolve(&table, &mut |i, typ| {
+                let (d, t) = values.get(i as usize).copied().unwrap_or_else(|| pgrx::error!("bitbm25: score option expression {i} is not in the plan"))?;
+                if t != typ {
+                    let name = |t| std::ffi::CStr::from_ptr(pg_sys::format_type_be(t)).to_string_lossy().into_owned();
+                    pgrx::ereport!(PgLogLevel::ERROR, PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH, format!("a score option's value is of type {}, not {}", name(t), name(typ)));
+                }
+                Some(d)
+            })
         }
     }
 
@@ -746,7 +734,7 @@ impl Inner {
         if r.explain {
             // SAFETY: the scan's index, open while it runs.
             let index = unsafe { PgRelation::from_pg(self.index) };
-            let names = crate::synonyms::field_names(&index, desc);
+            let names = crate::functions::field_names(&index, desc);
             // a matcher's own score is the policy's: the default's, or rescored (`rescore_own`)
             let own = matcher || default || drives;
             let hidden = crate::functions::rls_applies(&index);
@@ -784,11 +772,18 @@ impl Inner {
     }
 
     /// The current row (in `slot`, its engine leaves stored) under the policy with `k1`, `b`.
+    /// A row the index holds (`at`) is read from it, its text never analyzed.
     unsafe fn rescore_row(&self, slot: *mut pg_sys::TupleTableSlot, k1: Option<f64>, b: Option<f64>, cxt: pg_sys::MemoryContext) -> f32 {
         let s = self.scoring.as_deref().expect("a scoring scan");
+        let r = s.rescore.as_ref().expect("a policy or a variant");
+        if let Some(at) = s.at {
+            return r.score_at(&s.truths, at, k1, b).unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
+        }
+        #[cfg(any(test, feature = "pg_test"))]
+        TEXT_RESCORES.fetch_add(1, Relaxed);
         // SAFETY: as `row_texts`.
         let texts = unsafe { self.row_texts(&s.fields, slot, cxt) };
-        rescore_with(s.rescore.as_ref().expect("a policy or a variant"), &s.truths, &texts, k1, b)
+        rescore_with(r, &s.truths, &texts, k1, b)
     }
 
     /// Variant `v` of the row the scan returned last (scored once).
@@ -798,6 +793,11 @@ impl Inner {
             return x;
         }
         let (k1, b) = s.variants[v];
+        if k1.is_none() && b.is_none() && s.own_is_policy {
+            // options evaluated to the fields' own: the scan's own score, as planning binds a
+            // constant's (`score_bound`)
+            return self.last.and_then(|l| l.1);
+        }
         // SAFETY: the scan's slot holds the row it returned last; the scan's per-row memory.
         let x = Some(unsafe { self.rescore_row(self.slot, k1, b, (*self.econtext).ecxt_per_tuple_memory) });
         self.scoring.as_deref_mut().unwrap().current[v] = Some(x);
@@ -816,10 +816,16 @@ impl Inner {
         if let Some(v) = &x.current {
             return v.clone();
         }
-        // SAFETY: the scan's slot holds the row it returned last; the scan's per-row memory.
-        let texts = unsafe { self.row_texts(&s.fields, self.slot, (*self.econtext).ecxt_per_tuple_memory) };
         let r = s.rescore.as_ref().expect("explain_score's rescore");
-        let e = with_text(&texts, |t| r.explain(&s.truths, t, None, None)).unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
+        let e = match s.at {
+            Some(at) => r.explain_at(&s.truths, at, None, None),
+            None => {
+                // SAFETY: the scan's slot holds the row it returned last; the scan's per-row memory.
+                let texts = unsafe { self.row_texts(&s.fields, self.slot, (*self.econtext).ecxt_per_tuple_memory) };
+                with_text(&texts, |t| r.explain(&s.truths, t, None, None))
+            }
+        }
+        .unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
         let value = match self.last {
             Some((_, Some(own))) if x.own => own,
             _ => e.value,
@@ -863,14 +869,14 @@ impl Inner {
     /// query could return: the scan's quals as ExecScan applies them to a row it returns (the
     /// plan's order, security quals first; `max_qual`), in `econtext`, the scan's current row put
     /// back after. If it is, its score under the policy (`rescore`: rescored, only now).
-    unsafe fn counted(&mut self, econtext: *mut pg_sys::ExprContext, slot: *mut pg_sys::TupleTableSlot, own: f32, leaves: &[Truth], rescore: bool) -> Option<f32> {
+    unsafe fn counted(&mut self, econtext: *mut pg_sys::ExprContext, slot: *mut pg_sys::TupleTableSlot, own: f32, leaves: &[Truth], at: Option<bitbm25::RowAt>, rescore: bool) -> Option<f32> {
         // SAFETY: the scan's executor state; a row of its heap in `slot`.
         unsafe {
             let saved = (self.econtext, self.slot, self.in_quals, self.last, self.truths.clone(), self.stored_at);
             let s = self.scoring.as_deref_mut().expect("a scoring scan");
             let n = s.variants.len();
             let explained = s.explain.as_deref_mut().and_then(|x| x.current.take());
-            let saved_s = (std::mem::replace(&mut s.truths, leaves.to_vec()), std::mem::replace(&mut s.current, vec![None; n]), s.own_pending);
+            let saved_s = (std::mem::replace(&mut s.truths, leaves.to_vec()), std::mem::replace(&mut s.current, vec![None; n]), s.own_pending, std::mem::replace(&mut s.at, at));
             s.own_pending = s.rescore_own;
             self.store(leaves);
             (self.econtext, self.slot, self.in_quals, self.last) = (econtext, slot, true, Some((pack((*slot).tts_tid), Some(own))));
@@ -884,7 +890,7 @@ impl Inner {
             let x = pass.then(|| if rescore { self.rescore_row(slot, None, None, (*econtext).ecxt_per_tuple_memory) } else { own });
             (self.econtext, self.slot, self.in_quals, self.last, self.truths, self.stored_at) = saved;
             let s = self.scoring.as_deref_mut().unwrap();
-            (s.truths, s.current, s.own_pending) = saved_s;
+            (s.truths, s.current, s.own_pending, s.at) = saved_s;
             if let Some(x) = s.explain.as_deref_mut() {
                 x.current = explained;
             }
@@ -929,7 +935,7 @@ impl Inner {
                             continue;
                         }
                         let leaves = c.leaves().to_vec();
-                        let x = self.counted(econtext, slot, score, &leaves, !own_is_policy);
+                        let x = self.counted(econtext, slot, score, &leaves, c.row(), !own_is_policy);
                         pg_sys::MemoryContextReset((*econtext).ecxt_per_tuple_memory);
                         if let Some(x) = x {
                             best = Some(best.map_or(x, |b| b.max(x)));
@@ -949,7 +955,7 @@ impl Inner {
                         if !pg_sys::ffi::pg_guard_ffi_boundary(|| fetch_version(heap, &mut tid, snapshot, slot)) {
                             continue;
                         }
-                        let x = self.counted(econtext, slot, score, &leaves, rescore_own);
+                        let x = self.counted(econtext, slot, score, &leaves, None, rescore_own);
                         pg_sys::MemoryContextReset((*econtext).ecxt_per_tuple_memory);
                         if let Some(x) = x {
                             best = Some(best.map_or(x, |b| b.max(x)));
@@ -1300,6 +1306,12 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
             if let Some(rs) = s.rescore.as_ref().filter(|_| s.own_is_policy) {
                 search = search.without_scoring(|f, t| rs.elided(f, t));
             }
+            // a row rescored (a variant, explain_score, a policy the scan's score isn't) is read
+            // from the index, where the search left it: its text is never analyzed again
+            if s.rescore.is_some() && (!s.variants.is_empty() || s.explain.is_some() || !s.own_is_policy) {
+                search = search.with_rows();
+                s.located = Some(HashMap::new());
+            }
             s.max_from = r.max.then(|| MaxFrom::Search(search.clone()));
             inner.scoring = Some(Box::new(s));
         }
@@ -1318,9 +1330,13 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
             let mut hits = Vec::new();
             if p.score_used() || inner.leaves_in_quals() {
                 let mut c = search.cursor();
+                let mut located = inner.scoring.as_deref_mut().and_then(|s| s.located.as_mut());
                 while let Some(h) = c.next() {
                     let (id, score) = h.unwrap_or_else(raise);
                     hits.push((id, score, c.leaves().to_vec()));
+                    if let (Some(m), Some(at)) = (located.as_deref_mut(), c.row()) {
+                        m.insert(id, at);
+                    }
                 }
             } else {
                 search
@@ -1451,10 +1467,11 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             // the previous row passed (exec kept what it needed) or failed its quals: nothing of
             // it stays readable
             inner.forget_row();
-            let mut multi_row = None;
+            let (mut multi_row, mut at) = (None, None);
             let hit = match inner.mode.as_mut().unwrap() {
                 Mode::Ordered(c) => c.next().map(|h| {
                     let (id, score) = h.unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
+                    at = c.row();
                     (id, score, if want_leaves { c.leaves().to_vec() } else { Vec::new() })
                 }),
                 Mode::Sorted(it) => it.next(),
@@ -1489,6 +1506,7 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
                 let returned = pack((*slot).tts_tid);
                 if let Some(s) = inner.scoring.as_deref_mut() {
                     s.truths.clone_from(&leaves);
+                    s.at = at.or_else(|| s.located.as_ref().and_then(|m| m.get(&id).copied()));
                     s.current.iter_mut().for_each(|v| *v = None);
                     if let Some(x) = s.explain.as_deref_mut() {
                         x.current = None;
@@ -1626,6 +1644,9 @@ unsafe extern "C-unwind" fn end(node: *mut pg_sys::CustomScanState) {
 /// Views the scans opened (tests: a rescan keeps its view while the index is unchanged).
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) static VIEW_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Rows rescored from their text (none the index holds; tests).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) static TEXT_RESCORES: AtomicU64 = AtomicU64::new(0);
 
 #[pg_guard]
 unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {

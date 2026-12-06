@@ -98,7 +98,7 @@
 - [reindex-required](errors/reindex-required.md): The index's stored format or options differ from what this version or its current options need
 - [replica-page-reused](errors/replica-page-reused.md): On a standby, replay recycled index pages a running query was reading
 - [score-option-conflict](errors/score-option-conflict.md): `term_add` with `term_replace`, or either while the scan's predicate holds `bitbm25.disjunction_max`
-- [score-option-not-constant](errors/score-option-not-constant.md): A `score` option that is neither a constant nor a `$n` parameter
+- [score-option-not-constant](errors/score-option-not-constant.md): A `score` option that varies by row (a column, a volatile function, a subquery)
 - [score-option-out-of-range](errors/score-option-out-of-range.md): A `score` call's `k1` outside [0, 10000], `b` outside [0, 1], or `dense_ratio` negative or not finite
 - [score-options-differ](errors/score-options-differ.md): Two `score` calls on one relation differ in `dense_ratio`, `term_add` or `term_replace` (only `k1` and `b` may differ)
 - [score-unbound](errors/score-unbound.md): A bitbm25

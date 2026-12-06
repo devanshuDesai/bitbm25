@@ -1380,10 +1380,11 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             // SAFETY: the call's argument list.
             let args = unsafe { PgList::<pg_sys::Node>::from_pg((*f).args) };
             // SAFETY: as above.
-            let opt = |i: usize| unsafe { option_node(i, args.get_ptr(i + 1).unwrap_or(std::ptr::null_mut())) };
+            let opts: Vec<Opt<pg_sys::Datum>> = (0..5).map(|i| unsafe { option_node(i, args.get_ptr(i + 1).unwrap_or(std::ptr::null_mut()), &mut self.scores.exprs) }).collect();
+            let opt = |i: usize| opts[i].clone();
             let num = |i: usize, own: f32| match opt(i) {
                 Opt::Null => Opt::Null,
-                Opt::Param(p) => Opt::Param(p),
+                Opt::Expr(e) => Opt::Expr(e),
                 Opt::Value(d) => {
                     let v = real(d);
                     check_domain(super::variants::NAMES[i], v);
@@ -1392,7 +1393,7 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             };
             let list = |i: usize| match opt(i) {
                 Opt::Null => Opt::Null,
-                Opt::Param(p) => Opt::Param(p),
+                Opt::Expr(e) => Opt::Expr(e),
                 Opt::Value(d) => Opt::Value(texts(d)),
             };
             Variant { dense_ratio: num(0, f32::NAN), k1: num(1, own.0), b: num(2, own.1), term_add: list(3), term_replace: list(4) }
@@ -1495,6 +1496,9 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         let mut scores = cx.scores;
         if scores.keys.is_empty() {
             return scores;
+        }
+        if let Some(o) = cx.own.filter(|o| !(o.0.is_nan() && o.1.is_nan())) {
+            scores.own = Some(o);
         }
         // one policy per relation; the term edits' conflicts; constants now, parameters at start
         let ps = &scores.policies;
@@ -1774,6 +1778,20 @@ unsafe extern "C-unwind" fn plan_custom_path(
             quals = rewrite_leaves(quals, &leaves, used, private.scan_key, leaf_fn);
         }
         (*cs).scan.plan.qual = quals.cast();
+        // the score options' expressions follow the tree's: setrefs fixes them as it does the
+        // others, and the scan evaluates them with them, once per execution
+        let mut private = private;
+        let exprs = if private.scores.exprs.is_empty() {
+            exprs
+        } else {
+            let mut l = PgList::<pg_sys::Node>::from_pg(pg_sys::list_copy(exprs.cast()));
+            private.scores.base = l.len() as u16;
+            for e in std::mem::take(&mut private.scores.exprs) {
+                let c = std::ffi::CString::new(e).expect("nodeToString has no NUL");
+                l.push(pg_sys::stringToNode(c.as_ptr()).cast());
+            }
+            l.into_pg().cast()
+        };
         (*cs).custom_exprs = exprs.cast();
         (*cs).custom_private = private.to_list();
         // bitmap sources: each BitmapHeapScan's bitmap qual (its index scans) is the child the
