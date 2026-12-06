@@ -109,7 +109,6 @@ mod tests {
             }
         };
     }
-    refused!(refuse_score_stop_words, "WITH (score_stop_words = 'on')", "index option score_stop_words is not supported yet");
     refused!(refuse_initial_segment_count, "WITH (initial_segment_count = '4')", "index option initial_segment_count is not supported yet");
     refused!(refuse_target_segment_count, "WITH (target_segment_count = '4')", "index option target_segment_count is not supported yet");
     refused!(refuse_max_merged_segment_size, "WITH (max_merged_segment_size = '1000')", "index option max_merged_segment_size is not supported yet");
@@ -382,6 +381,26 @@ mod tests {
     refused!(bad_min_token_bytes, "WITH (min_token_bytes = 2693)", "invalid value for index option \"min_token_bytes\": \"2693\"");
     refused!(bad_trim, "WITH (trim = 'maybe')", "invalid value for index option \"trim\": \"maybe\"");
     refused!(stemmer_without_stemmer, "WITH (stemmer = 'sq')", "invalid value for index option \"stemmer\": \"sq\"");
+
+    /// Security review: `score_stop_words` counts toward the clause's cap as `order_field` does
+    /// (1600 bytes of value: 24 + (4 + 16 + 1 + 1600) padded to 4).
+    #[pg_test(error = "index options of one clause hold 1648 bytes, more than 1536")]
+    fn score_stop_words_over_cap() {
+        create(&format!("WITH (score_stop_words = '{}')", "w,".repeat(800)));
+    }
+
+    /// The same cap when `ALTER INDEX` sets it (Postgres validates the merged options).
+    #[pg_test(error = "index options of one clause hold 1648 bytes, more than 1536")]
+    fn score_stop_words_over_cap_alter() {
+        create("");
+        Spi::run(&format!("ALTER INDEX t_idx SET (score_stop_words = '{}')", "w,".repeat(800))).unwrap();
+    }
+
+    /// The error `score_stop_words_over_cap` must match (24 + (4 + 11 + 1 + 1600)).
+    #[pg_test(error = "index options of one clause hold 1640 bytes, more than 1536")]
+    fn order_field_over_cap() {
+        create(&format!("WITH (order_field = '{}')", "w".repeat(1600)));
+    }
 
     /// Two lists of 1000 and 600 bytes: over the clause's 1536 together (as Postgres stores them).
     #[pg_test(error = "index options of one clause hold 1672 bytes, more than 1536")]

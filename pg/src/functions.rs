@@ -64,11 +64,39 @@ pub(crate) struct BoundField {
     pub(crate) spec: bitbm25::FieldSpec,
 }
 
-/// Index column `c`'s name (1-based; an expression column's is `expr`, as Postgres names it).
+/// Index column `c`'s name (1-based): a `bitbm25.alias(col, 'name')` column's is its name (Query
+/// shape's alias), another expression column's `expr`, as Postgres names it.
 fn column_name(index: &PgRelation, c: i16) -> String {
+    if let Some(name) = alias_name(index, c) {
+        return name;
+    }
     // SAFETY: an open index's tuple descriptor.
     let att = unsafe { pgrx::PgTupleDesc::from_pg_unchecked((*index.as_ptr()).rd_att) };
     att.get(c as usize - 1).map_or_else(String::new, |a| a.name().to_string())
+}
+
+/// The name of index column `c` when it is `bitbm25.alias(col, 'name')`.
+fn alias_name(index: &PgRelation, c: i16) -> Option<String> {
+    // SAFETY: an open index's pg_index row and its expressions (a copy), read only.
+    unsafe {
+        let ix = (*index.as_ptr()).rd_index;
+        let keys = std::slice::from_raw_parts((*ix).indkey.values.as_ptr(), (*ix).indnatts as usize);
+        if keys.get(c as usize - 1) != Some(&0) {
+            return None;
+        }
+        let k = keys[..c as usize - 1].iter().filter(|&&a| a == 0).count();
+        let e = *nodes(pg_sys::RelationGetIndexExpressions(index.as_ptr())).get(k)?;
+        if tag(e) != T::T_FuncExpr {
+            return None;
+        }
+        let f = e.cast::<pg_sys::FuncExpr>();
+        let name = pg_sys::get_func_name((*f).funcid);
+        let ns = pg_sys::get_namespace_name(pg_sys::get_func_namespace((*f).funcid));
+        if name.is_null() || ns.is_null() || std::ffi::CStr::from_ptr(name) != c"alias" || std::ffi::CStr::from_ptr(ns) != c"bitbm25" {
+            return None;
+        }
+        const_text(*nodes((*f).args).get(1)?)
+    }
 }
 
 fn heap_of(index: &PgRelation) -> pg_sys::Oid {
@@ -160,7 +188,14 @@ fn paths_hidden(index: &PgRelation, d: &crate::descriptor::Descriptor) -> Hidden
 /// `meta #>> '{k}'`); with its paths hidden, each jsonb column is one entry saying why.
 fn listed(index: &PgRelation, d: &crate::descriptor::Descriptor, hidden: Hidden) -> Vec<String> {
     let why = match hidden {
-        Hidden::No => return crate::synonyms::field_names(index, d),
+        Hidden::No => {
+            // Analysis's names, an alias column named by its alias
+            let mut names = crate::synonyms::field_names(index, d);
+            for (n, f) in names.iter_mut().zip(&d.base.fields) {
+                *n = column_name(index, f.column);
+            }
+            return names;
+        }
         Hidden::RowSecurity => "hidden: row-level security",
         Hidden::Privilege => "hidden: needs SELECT on the column",
     };
@@ -712,10 +747,9 @@ fn scored(site: &mut Site, h: &bitbm25::Highlights) -> Vec<(std::ops::Range<usiz
 fn fragments_of<'d>(site: &mut Site, document: &'d str, max: usize) -> (Vec<bitbm25::Fragment>, &'d str) {
     let p = site.prepared.as_ref().expect("prepared");
     let h = marks_of(p, bitbm25::TextValue::One(document));
-    let analyzer = p.field.analyzer.clone();
     let marks = scored(site, &h);
-    let text = &document[..h.read_bytes];
-    (bitbm25::fragments(&analyzer, text, &marks, max), text)
+    // the highlight's own tokens: the document is analyzed once
+    (bitbm25::fragments(h.tokens.iter().map(|(_, r)| r.clone()), &marks, max), &document[..h.read_bytes])
 }
 
 /// NULL for text that is empty or only whitespace (pg_search's rule, R9).
@@ -1823,4 +1857,249 @@ unsafe extern "C-unwind" fn process_utility(
             None => pg_sys::standard_ProcessUtility(pstmt, query, read_only, context, params, env, dest, qc),
         }
     })
+}
+
+/// `bitbm25.score_inspect` (spec): the terms a `score` call with this policy would score for
+/// `query` on the field, and their weights (`Rescore::weights`: `positive_weighted`'s, minus stop
+/// words and dense unpinned terms when `dense_ratio` is given, then the term edits), in term
+/// order, without scanning. NULL elements of `term_add`/`term_replace` are skipped, as `score`'s.
+/// Under row-level security nothing derived from the rows is shown (R38): the policy runs over no
+/// parts, so no pattern can expand (TINQL patterns score nothing anyway) and a term its density
+/// would decide (`dense_ratio` given, not pinned or added) lists without a weight, marked `hidden`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn score_inspect(
+    index: PgRelation,
+    query: &str,
+    dense_ratio: Option<f32>,
+    term_add: Option<pgrx::Array<&str>>,
+    term_replace: Option<pgrx::Array<&str>>,
+    field: Option<&str>,
+    path: Option<pgrx::Array<&str>>,
+) -> Vec<(String, Option<f32>, Option<String>)> {
+    let path = path.map(|p| text_elements(&p, "path"));
+    let b = resolve_field(index.oid(), field, path.as_deref());
+    if let Some(d) = dense_ratio {
+        crate::scan::variants::check_domain("dense_ratio", d);
+    }
+    let elements = |a: Option<pgrx::Array<&str>>| a.map(|a| a.iter().flatten().map(str::to_string).collect::<Vec<_>>());
+    let edit = match (elements(term_add), elements(term_replace)) {
+        (Some(_), Some(_)) => crate::scan::variants::conflict(true),
+        (Some(a), None) => Some(bitbm25::TermEdit::Add(a)),
+        (None, Some(r)) => Some(bitbm25::TermEdit::Replace(r)),
+        (None, None) => None,
+    };
+    let at = || crate::diag::EngineAt::Query { text: query, cursor: 0, relation: Some((b.heap, b.index)), column: None };
+    let (q, weight) = crate::tinql::parse(&b.spec, query).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
+    let rel = crate::am::open_bitbm25_index(b.index);
+    let stop_words = if dense_ratio.is_some() { crate::options::score_stop_words(&rel) } else { Vec::new() };
+    let policy = bitbm25::Policy { dense_ratio: dense_ratio.map(f64::from), stop_words, edit };
+    let pinned = vec![q.pinned_terms().into_iter().map(str::to_string).collect::<std::collections::HashSet<String>>()];
+    let view = crate::view::open_view(&rel);
+    let schema = crate::descriptor::engine_schema_of(&view.desc);
+    // under row-level security, no parts: no pattern expands and no term occurs, so every term
+    // `dense_ratio` could elide is elided, whatever the hidden rows hold
+    let hidden = rls_applies(&index);
+    let parts = if hidden { Vec::new() } else { view.all_parts() };
+    let stop = |t: &str| dense_ratio.is_some() && policy.stop_words.iter().any(|s| s == t);
+    let rescore = bitbm25::Search::in_schema(schema.clone(), parts, bitbm25::Pred::Leaf { field: b.field, query: q.clone(), weight })
+        .and_then(|s| bitbm25::Rescore::new(&s, &schema, &policy, &pinned))
+        .unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
+    let weights = rescore.weights();
+    if !hidden {
+        return weights.into_iter().map(|(_, t, w)| (t.to_string(), Some(w as f32), None)).collect();
+    }
+    let why = || Some("row-level security".to_string());
+    let mut out: Vec<(String, Option<f32>, Option<String>)> = Vec::new();
+    // the query's own terms in order: a dense candidate hidden, the rest with their weights
+    for (t, _) in q.positive_weighted() {
+        if rescore.elided(b.field, t) && !stop(t) {
+            out.push((t.to_string(), None, why()));
+        } else if let Some(&(_, _, w)) = weights.iter().find(|x| x.1 == t) {
+            out.push((t.to_string(), Some(w as f32), None));
+        }
+    }
+    // then the edits' terms (weight 1)
+    for (_, t, w) in weights {
+        if !out.iter().any(|o| o.0 == t) {
+            out.push((t.to_string(), Some(w as f32), None));
+        }
+    }
+    out
+}
+
+/// How many selected terms the last `more_like_this` dropped, and its DETAIL (tests only: a
+/// NOTICE doesn't reach SPI).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) static MLT_NOTICES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(any(test, feature = "pg_test"))]
+thread_local! {
+    pub(crate) static MLT_LAST_DETAIL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// `more_like_this`'s options (spec "More like this"; ParadeDB's defaults where NULL).
+pub(crate) struct MltOptions {
+    pub(crate) min_term_frequency: Option<i32>,
+    pub(crate) min_doc_frequency: Option<i32>,
+    pub(crate) max_doc_frequency: Option<i32>,
+    pub(crate) max_query_terms: Option<i32>,
+    pub(crate) min_word_length: Option<i32>,
+    pub(crate) max_word_length: Option<i32>,
+    pub(crate) boost_factor: Option<f32>,
+    pub(crate) stopwords: Option<Vec<String>>,
+}
+
+/// `MltOptions` checked: counts as bounds, NULLs as the defaults.
+struct Mlt {
+    min_tf: u64,
+    df: (u64, u64),
+    max_terms: usize,
+    len: (usize, usize),
+    boost: Option<f32>,
+    stop: Vec<String>,
+}
+
+fn mlt_invalid(msg: String, detail: String) -> ! {
+    Diag::new("mlt-option-invalid", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, msg).detail(detail).hint("Pass the values the detail allows.").raise()
+}
+
+impl MltOptions {
+    fn checked(self) -> Mlt {
+        let counts = [
+            ("min_term_frequency", self.min_term_frequency),
+            ("min_doc_frequency", self.min_doc_frequency),
+            ("max_doc_frequency", self.max_doc_frequency),
+            ("max_query_terms", self.max_query_terms),
+            ("min_word_length", self.min_word_length),
+            ("max_word_length", self.max_word_length),
+        ];
+        for (name, v) in counts {
+            if let Some(v) = v.filter(|v| *v < 0) {
+                mlt_invalid(format!("more_like_this's {name} is {v}"), format!("{name} is a count: 0 or more."));
+            }
+        }
+        for (lo, hi) in [(counts[1], counts[2]), (counts[4], counts[5])] {
+            if let (Some(a), Some(b)) = (lo.1, hi.1) {
+                if a > b {
+                    mlt_invalid(format!("more_like_this's {} is above {}", lo.0, hi.0), format!("{} is {a}, {} {b}.", lo.0, hi.0));
+                }
+            }
+        }
+        // the best boost is written as TINQL's `^`, whose range is 0 to 10000
+        if let Some(b) = self.boost_factor.filter(|b| !(0.0..=10_000.0).contains(b)) {
+            mlt_invalid(format!("more_like_this's boost_factor is {b}"), "boost_factor is between 0 and 10000 (NULL: no boosts).".into());
+        }
+        let count = |v: Option<i32>, default: u64| v.map_or(default, |v| v as u64);
+        Mlt {
+            min_tf: count(self.min_term_frequency, 1),
+            df: (count(self.min_doc_frequency, 1), count(self.max_doc_frequency, u64::MAX)),
+            max_terms: count(self.max_query_terms, 25) as usize,
+            len: (count(self.min_word_length, 0) as usize, count(self.max_word_length, u64::MAX) as usize),
+            boost: self.boost_factor,
+            stop: self.stopwords.unwrap_or_default(),
+        }
+    }
+}
+
+/// `more_like_this` over `docs` (each a field of `index` and its text), selected together: for
+/// each doc that kept a written term, its TINQL list (spec "More like this").
+fn more_like(index: &PgRelation, docs: &[(BoundField, &str)], o: Mlt) -> Vec<Option<String>> {
+    if rls_applies(index) {
+        let table = rel_name(heap_of(index));
+        Diag::new("permission-denied", PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE, format!("row-level security hides rows of table \"{table}\" from you, and more_like_this selects terms by their frequency over every row"))
+            .hint("Call it as a role row-level security doesn't restrict.")
+            .relation(heap_of(index), index.oid())
+            .raise()
+    }
+    let rel = crate::am::open_bitbm25_index(index.oid());
+    let view = crate::view::open_view(&rel);
+    let schema = crate::descriptor::engine_schema_of(&view.desc);
+    // (doc, term, tf × idf, the first word that produced it)
+    let mut picked: Vec<(usize, String, f32, std::ops::Range<usize>)> = Vec::new();
+    for (i, (b, text)) in docs.iter().enumerate() {
+        let mut tf: std::collections::BTreeMap<String, (u64, std::ops::Range<usize>)> = std::collections::BTreeMap::new();
+        b.spec.analyzer.for_each_token(text, |t, span, _| tf.entry(t.to_string()).or_insert((0, span)).0 += 1);
+        tf.retain(|t, (n, _)| *n >= o.min_tf && (o.len.0..=o.len.1).contains(&t.len()) && !o.stop.iter().any(|s| s == t));
+        if tf.is_empty() {
+            continue;
+        }
+        let q = bitbm25::Query::Or(tf.keys().cloned().map(bitbm25::Query::Term).collect());
+        let st = bitbm25::Search::in_schema(schema.clone(), view.all_parts(), bitbm25::Pred::Leaf { field: b.field, query: q, weight: bitbm25::Weighting::Bm25 })
+            .and_then(|s| s.stats())
+            .unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        let fs = st.fields.get(&b.field).cloned().unwrap_or_default();
+        for (t, (n, span)) in tf {
+            let df = fs.df.get(&t).copied().unwrap_or(0);
+            if df == 0 || !(o.df.0..=o.df.1).contains(&df) {
+                continue;
+            }
+            // BM25's idf (Tantivy's `idf`, which its `MoreLikeThis` uses)
+            let idf = (1.0 + (fs.rows as f64 - df as f64 + 0.5) / (df as f64 + 0.5)).ln() as f32;
+            picked.push((i, t, n as f32 * idf, span));
+        }
+    }
+    picked.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.1.cmp(&b.1)).then_with(|| a.0.cmp(&b.0)));
+    picked.truncate(o.max_terms);
+    // written: the first source word, if the field's search analyzer turns it back into the term
+    let selected = picked.len();
+    picked.retain(|(i, t, _, span)| {
+        let (b, text) = &docs[*i];
+        crate::tinql::search_analyzer(&b.spec).terms(&text[span.clone()]) == [t.as_str()]
+    });
+    let dropped = selected - picked.len();
+    if dropped > 0 {
+        let detail = format!("{dropped} of {selected} selected terms have no word in the document that the field's search analyzer turns back into that term.");
+        #[cfg(any(test, feature = "pg_test"))]
+        {
+            MLT_NOTICES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            MLT_LAST_DETAIL.with(|d| *d.borrow_mut() = detail.clone());
+        }
+        Diag::new("mlt-terms-dropped", PgSqlErrorCode::ERRCODE_WARNING, format!("more_like_this dropped {dropped} of its selected terms"))
+            .detail(detail)
+            .hint("Use a field whose index and search analyzers agree, or raise max_query_terms.")
+            .notice();
+    }
+    // boosts normalized over the written terms (Tantivy's `create_query`)
+    let best = picked.first().map_or(1.0, |p| p.2);
+    let mut out: Vec<Vec<String>> = vec![Vec::new(); docs.len()];
+    for (i, _, s, span) in picked {
+        let word = bitbm25::quote_term(&docs[i].1[span]);
+        out[i].push(match o.boost {
+            Some(bf) => format!("{word}^{}", s / best * bf),
+            None => word,
+        });
+    }
+    out.into_iter().map(|w| (!w.is_empty()).then(|| format!("[{}]", w.join(" ")))).collect()
+}
+
+/// `bitbm25.more_like_this` (text): the TINQL list of `document`'s most characteristic terms on
+/// the field; `''` when none is written.
+pub(crate) fn more_like_this(index: PgRelation, document: &str, field: Option<&str>, path: Option<pgrx::Array<&str>>, o: MltOptions) -> String {
+    let path = path.map(|p| text_elements(&p, "path"));
+    let o = o.checked();
+    let b = resolve_field(index.oid(), field, path.as_deref());
+    more_like(&index, &[(b, document)], o).pop().flatten().unwrap_or_default()
+}
+
+/// `bitbm25.more_like_this` (jsonb): `{"field": "text", ..}` selected together; the fields that
+/// kept a term, each with its TINQL list.
+pub(crate) fn more_like_this_json(index: PgRelation, document: serde_json::Value, field: Option<&str>, path: Option<pgrx::Array<&str>>, o: MltOptions) -> serde_json::Value {
+    if field.is_some() || path.is_some() {
+        mlt_invalid("more_like_this's jsonb form takes no field or path".into(), "The document's keys name the fields.".into());
+    }
+    let o = o.checked();
+    let serde_json::Value::Object(m) = document else {
+        mlt_invalid("more_like_this's jsonb document is not an object".into(), "The document is {\"field\": \"text\", ..}.".into())
+    };
+    let mut docs: Vec<(BoundField, &str)> = Vec::new();
+    let mut keys = Vec::new();
+    for (k, v) in &m {
+        let Some(text) = v.as_str() else {
+            mlt_invalid(format!("more_like_this's document field \"{k}\" is not a string"), format!("\"{k}\" is {v}; each field's value is its text."))
+        };
+        // jsonb keys are distinct and a name resolves to one field, so no field comes twice
+        docs.push((resolve_field(index.oid(), Some(k), None), text));
+        keys.push(k.clone());
+    }
+    let lists = more_like(&index, &docs, o);
+    serde_json::Value::Object(keys.into_iter().zip(lists).filter_map(|(k, l)| Some((k, serde_json::Value::String(l?)))).collect())
 }

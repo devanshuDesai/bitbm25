@@ -263,6 +263,8 @@ pub(crate) const ENGINE_IDS: &[(&str, &str, PgSqlErrorCode, &str)] = {
         ("schema-mismatch", "reindex-required", ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, "Run REINDEX INDEX on the index (rebuilds every row; blocks writes while it runs)."),
         ("value-out-of-range", "value-out-of-range", ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "Use a value within the range the detail gives."),
         ("weight-out-of-range", "weight-out-of-range", ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "Use a finite weight within the range the detail gives."),
+        // piece 4 part B: `rescore` refuses term edits beside a DisMax, and the two edits together
+        ("score-option-conflict", "score-option-conflict", ERRCODE_INVALID_PARAMETER_VALUE, "Keep one of term_add and term_replace; term edits can't be combined with bitbm25.disjunction_max."),
         ("builder-limit", "builder-limit", ERRCODE_PROGRAM_LIMIT_EXCEEDED, "The detail names the limit and what exceeded it."),
         ("exclusion-foreign", "index-corrupted", ERRCODE_INDEX_CORRUPTED, "Run REINDEX INDEX on the index."),
         ("filter-type-mismatch", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),

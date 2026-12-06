@@ -45,6 +45,7 @@ pub mod oracle;
 mod pred;
 mod msm;
 mod query;
+mod rescore;
 mod tin;
 mod scan;
 mod seg;
@@ -66,7 +67,9 @@ pub use explain::{explain, label, quote_term, render, ExplainNode, Expansion, Ex
 pub use highlight::{best_fragment, fragment_html, fragments, highlight, highlights, mark_scores, merge_touching, placed_tokens, render_tags, snippet, top_fragments, Fragment, Highlighter, Highlights, Mark};
 pub use pred::{ArrayOp, CmpOp, Filter, Pred, RangeOp, RangeTest, SharedThreshold, SortKey, SortTuple, SortValue, Weighting};
 pub use query::{Matcher, Query};
+pub use rescore::{check_params, LeafExplain, Policy, Rescore, ScoreExplain, TermEdit, TermExplain};
 pub use span::{PosFilter, Span};
+pub use tin::outline::{outline, Outline, OutlineNode, Word as OutlineWord};
 pub use tin::TinqlOptions;
 pub use seg::{BuildOptions, Builder, Segment, SegmentInfo};
 pub use synonym::{check_synonym_rule, expand_synonyms, SynonymMode};
@@ -579,6 +582,32 @@ impl Search {
     pub fn with_contributions(mut self) -> Search {
         self.contributions = true;
         self
+    }
+
+    /// The same matches, with every term `drop(field, term)` holds weighted 0 in every BM25 leaf
+    /// and every bound recomputed, so pruning stays exact (piece 4's elision: `dense_ratio`,
+    /// `score_stop_words`). The general path's plan of the search's whole predicate (leaves
+    /// numbered as `Cursor::leaves` numbers them); with nothing to drop, the search as it is.
+    pub fn without_scoring(self, drop: impl Fn(u16, &str) -> bool) -> Search {
+        let base = self.alt();
+        let drops = |l: &pred::LeafPlan| l.weight == Weighting::Bm25 && l.positive.iter().any(|&(j, w)| w != 0.0 && drop(l.field, &base.terms[j].1));
+        if !base.leaves.iter().any(drops) {
+            return self;
+        }
+        let mut plan = base.clone();
+        for l in plan.leaves.iter_mut().filter(|l| l.weight == Weighting::Bm25) {
+            for (j, w) in &mut l.positive {
+                if drop(l.field, &plan.terms[*j].1) {
+                    *w = 0.0;
+                }
+            }
+        }
+        let views = views(&self.parts);
+        let rows: usize = views.iter().map(|(s, _)| s.rows()).sum();
+        let k1p1 = |f: u16| views.iter().find_map(|(s, _)| s.fields.get(f as usize)).map_or(2.2, |fd| fd.stats.params.k1 + 1.0);
+        plan.upper = plan_range(&plan.root, &plan, score_idf(rows), &k1p1).0;
+        let plan = Arc::new(plan);
+        Search { tree: Some(plan.clone()), alt: Arc::new(Alt::Ready(plan)), q: Arc::new(Query::Or(vec![])), field: 0, weights: None, filters: NO_FILTERS.clone(), collapsed: pred::Collapsed::No, ..self }
     }
 
     fn interrupted(&self) -> bool {
@@ -1461,26 +1490,29 @@ fn check_ext(ext: &CollectionStats, plan: &pred::PredPlan, segs: &[SegView]) -> 
     let rows = ext.fields.values().map(|st| st.rows).max().unwrap_or(0) as f64;
     let idf = (1.0 + (rows + 0.5) / 0.5).ln();
     let k1p1 = |f: u16| segs.iter().find_map(|(s, _)| s.fields.get(f as usize)).map_or(2.2, |fd| fd.stats.params.k1 + 1.0);
-    fn range(n: &pred::PNode, plan: &pred::PredPlan, idf: f64, k1p1: &dyn Fn(u16) -> f64) -> (f64, f64) {
-        match n {
-            pred::PNode::Leaf(i) => {
-                let leaf = &plan.leaves[*i];
-                match leaf.weight {
-                    Weighting::Constant(c) => ((c as f64).max(0.0), (c as f64).min(0.0)),
-                    _ => leaf.positive.iter().fold((0.0, 0.0), |(hi, lo), &(_, w)| match w * idf * k1p1(leaf.field) {
-                        x if !x.is_finite() => (f64::INFINITY, f64::NEG_INFINITY),
-                        x => (hi + x.max(0.0), lo + x.min(0.0)),
-                    }),
-                }
-            }
-            pred::PNode::And(ks) | pred::PNode::Or(ks) => ks.iter().map(|k| range(k, plan, idf, k1p1)).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1)),
-            pred::PNode::Not(k) => range(k, plan, idf, k1p1),
-            pred::PNode::DisMax(ks) => ks.iter().map(|k| range(k, plan, idf, k1p1)).fold((0.0, 0.0), |a, b| (a.0.max(b.0), a.1.min(b.1))),
-            _ => (0.0, 0.0),
-        }
-    }
-    let (hi, lo) = range(&plan.root, plan, idf, &k1p1);
+    let (hi, lo) = plan_range(&plan.root, plan, idf, &k1p1);
     range_ok(hi, lo).map(drop)
+}
+
+/// A plan's score range under `n` (`score_range`'s composition over the plan's leaves), each term
+/// scoring at most `idf` times its field's k1 + 1.
+fn plan_range(n: &pred::PNode, plan: &pred::PredPlan, idf: f64, k1p1: &dyn Fn(u16) -> f64) -> (f64, f64) {
+    match n {
+        pred::PNode::Leaf(i) => {
+            let leaf = &plan.leaves[*i];
+            match leaf.weight {
+                Weighting::Constant(c) => ((c as f64).max(0.0), (c as f64).min(0.0)),
+                _ => leaf.positive.iter().fold((0.0, 0.0), |(hi, lo), &(_, w)| match w * idf * k1p1(leaf.field) {
+                    x if !x.is_finite() => (f64::INFINITY, f64::NEG_INFINITY),
+                    x => (hi + x.max(0.0), lo + x.min(0.0)),
+                }),
+            }
+        }
+        pred::PNode::And(ks) | pred::PNode::Or(ks) => ks.iter().map(|k| plan_range(k, plan, idf, k1p1)).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1)),
+        pred::PNode::Not(k) => plan_range(k, plan, idf, k1p1),
+        pred::PNode::DisMax(ks) => ks.iter().map(|k| plan_range(k, plan, idf, k1p1)).fold((0.0, 0.0), |a, b| (a.0.max(b.0), a.1.min(b.1))),
+        _ => (0.0, 0.0),
+    }
 }
 
 /// Runs a `Pred` tree's plan over every segment into an unscored sink.

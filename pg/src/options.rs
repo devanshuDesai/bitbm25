@@ -384,7 +384,7 @@ pub(crate) fn resolve(p: &Picked, at: &Clause) -> Result<Analyzer, OptionError> 
 // ---- registration and layout ----
 
 /// TIN's index options this round refuses, whatever their value.
-const REFUSED: [&str; 4] = ["score_stop_words", "initial_segment_count", "target_segment_count", "max_merged_segment_size"];
+const REFUSED: [&str; 3] = ["initial_segment_count", "target_segment_count", "max_merged_segment_size"];
 
 /// The index's `max_mutable_segment_size` alone (every insert asks; the rest needn't be decoded).
 pub(crate) fn flush_bytes(index: &PgRelation) -> u64 {
@@ -407,7 +407,8 @@ struct Raw {
     order_field: i32,
     positions: bool,
     retired: bool,
-    refused: [i32; 4],
+    score_stop_words: i32,
+    refused: [i32; 3],
     analysis: [i32; N],
     search: [i32; N],
 }
@@ -440,6 +441,8 @@ pub(crate) fn register() {
         pg_sys::add_bool_reloption(kind, c"positions".as_ptr(), c"store term positions (phrases need them)".as_ptr(), false, LOCK);
         // Takes the index out of planning with no rebuild (spec "Index choice"); reads may go on.
         pg_sys::add_bool_reloption(kind, c"retired".as_ptr(), c"leave this index out of planning".as_ptr(), false, pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE);
+        // Read by `score`'s options at each scan, never stored in the index: no rebuild either.
+        pg_sys::add_string_reloption(kind, c"score_stop_words".as_ptr(), c"terms score(dense_ratio => ...) leaves out, comma-separated".as_ptr(), std::ptr::null(), None, pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE);
         for (name, check) in REFUSED.iter().zip(REFUSED_CHECKS) {
             let name = std::ffi::CString::new(*name).unwrap();
             string(&name, c"not supported yet", None, check);
@@ -550,11 +553,10 @@ check!(check_gaps, |v| if !matches!(v, "collapse" | "preserve") {
 check!(check_bool_text, |v| if parse_bool(v).is_none() {
     invalid_option("positions", v, "true and false")
 });
-check!(refuse_0, |_v| unsupported_option("index option score_stop_words"));
 check!(refuse_2, |_v| unsupported_option("index option initial_segment_count"));
 check!(refuse_3, |_v| unsupported_option("index option target_segment_count"));
 check!(refuse_4, |_v| unsupported_option("index option max_merged_segment_size"));
-const REFUSED_CHECKS: [pg_sys::validate_string_relopt; 4] = [Some(refuse_0), Some(refuse_2), Some(refuse_3), Some(refuse_4)];
+const REFUSED_CHECKS: [pg_sys::validate_string_relopt; 3] = [Some(refuse_2), Some(refuse_3), Some(refuse_4)];
 
 /// The analysis values of a reloptions struct at `base`, whose string fields are offsets into it
 /// (0: unset). Text that isn't UTF-8 reads as `"\0"`, which every kind refuses.
@@ -588,8 +590,9 @@ pub(crate) unsafe fn amoptions(reloptions: pg_sys::Datum, validate: bool) -> *mu
         elt(c"order_field", RELOPT_TYPE_STRING, offset_of!(Raw, order_field)),
         elt(c"positions", RELOPT_TYPE_BOOL, offset_of!(Raw, positions)),
         elt(c"retired", RELOPT_TYPE_BOOL, offset_of!(Raw, retired)),
+        elt(c"score_stop_words", RELOPT_TYPE_STRING, offset_of!(Raw, score_stop_words)),
     ];
-    for (i, name) in [c"score_stop_words", c"initial_segment_count", c"target_segment_count", c"max_merged_segment_size"].into_iter().enumerate() {
+    for (i, name) in [c"initial_segment_count", c"target_segment_count", c"max_merged_segment_size"].into_iter().enumerate() {
         elts.push(elt(name, RELOPT_TYPE_STRING, offset_of!(Raw, refused) + 4 * i));
     }
     for (i, o) in ANALYSIS.iter().enumerate() {
@@ -606,7 +609,7 @@ pub(crate) unsafe fn amoptions(reloptions: pg_sys::Datum, validate: bool) -> *mu
             let at = Clause { column: None };
             let string = |off: i32| (off != 0).then(|| unsafe { CStr::from_ptr(raw.cast::<c_char>().add(off as usize)) }.to_str().unwrap_or("\0"));
             // (engine_tuning and position_gaps have defaults, which aren't stored: not counted)
-            let others = [("order_field", string(r.order_field))];
+            let others = [("order_field", string(r.order_field)), ("score_stop_words", string(r.score_stop_words))];
             check_values(&w, &s, &others, 1, &at)?;
             resolve(&Picked::default().over(1, &w), &at)?;
             resolve(&Picked::default().over(1, &w).over(2, &s), &at).map(drop)
@@ -847,6 +850,18 @@ fn index_raw(index: &PgRelation) -> Option<*const Raw> {
     // SAFETY: rd_options of a bitbm25 index is the Raw our amoptions built, or null.
     let raw = unsafe { (*index.as_ptr()).rd_options };
     (!raw.is_null()).then(|| raw.cast_const().cast())
+}
+
+/// The index's `score_stop_words`: stored terms, comma-separated, each trimmed (never analyzed).
+pub(crate) fn score_stop_words(index: &PgRelation) -> Vec<String> {
+    let Some(raw) = index_raw(index) else { return vec![] };
+    // SAFETY: as in `index_raw`; a string field is an offset into the struct (0: unset).
+    let off = unsafe { (*raw).score_stop_words };
+    if off == 0 {
+        return vec![];
+    }
+    let text = unsafe { CStr::from_ptr(raw.cast::<c_char>().add(off as usize)) }.to_string_lossy();
+    text.split(',').map(str::trim).filter(|w| !w.is_empty()).map(String::from).collect()
 }
 
 /// Whether `ALTER INDEX ... SET (retired = true)` took the index out of planning.

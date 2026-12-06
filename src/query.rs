@@ -629,7 +629,7 @@ impl Matcher {
         self.matches_row(&Row::of(terms.iter().map(|(t, p)| (t.as_str(), *p))))
     }
 
-    fn matches_row(&self, row: &Row) -> bool {
+    pub(crate) fn matches_row(&self, row: &Row) -> bool {
         let mut built = self.patterns.iter();
         // a pattern's state (fuzzy rows) is per row, so each row gets fresh copies; nothing compiles
         let mut spans = self.spans.iter();
@@ -641,10 +641,10 @@ impl Matcher {
 /// One row's terms, each with its positions, ascending; and, when no two terms share a position,
 /// the terms in position order with `""` standing for each run of empty positions (no term is
 /// empty), so a phrase is found in linear time.
-struct Row<'a>(HashMap<&'a str, Vec<u32>>, Option<Vec<&'a str>>, RowSize);
+pub(crate) struct Row<'a>(HashMap<&'a str, Vec<u32>>, Option<Vec<&'a str>>, RowSize);
 
 /// A row's length (terms) and position extent (past its last position).
-struct RowSize {
+pub(crate) struct RowSize {
     len: u32,
     extent: u32,
 }
@@ -658,7 +658,7 @@ impl<'a> std::ops::Deref for Row<'a> {
 
 impl<'a> Row<'a> {
     /// `terms` in ascending order of position (as `field_tokens` gives them).
-    fn of(terms: impl Iterator<Item = (&'a str, u32)>) -> Row<'a> {
+    pub(crate) fn of(terms: impl Iterator<Item = (&'a str, u32)>) -> Row<'a> {
         let (mut m, mut seq, mut last): (HashMap<&str, Vec<u32>>, Option<Vec<&str>>, Option<u32>) = (HashMap::new(), Some(Vec::new()), None);
         let mut len = 0u32;
         for (t, p) in terms {

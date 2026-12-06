@@ -27,7 +27,7 @@ pub(crate) fn search_analyzer(field: &bitbm25::FieldSpec) -> &bitbm25::Analyzer 
     field.search_analyzer.as_ref().unwrap_or(&field.analyzer)
 }
 
-fn options(field: &bitbm25::FieldSpec) -> bitbm25::TinqlOptions {
+pub(crate) fn options(field: &bitbm25::FieldSpec) -> bitbm25::TinqlOptions {
     let mut o = bitbm25::TinqlOptions::for_field(field);
     o.fuzzy_transpositions = FUZZY_TRANSPOSITION_COST.get() == 1;
     o

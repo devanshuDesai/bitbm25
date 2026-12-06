@@ -365,13 +365,15 @@ pub struct Expansion {
     pub count: usize,
 }
 
-/// One distinct term the leaf scores with, its `df` in the field over every part, and its weight
-/// (`positive_weighted`: additive, foundation revision 5).
+/// One distinct term the leaf scores with, its `df` in the field over every part, its weight
+/// (`positive_weighted`: additive, foundation revision 5), and whether it is pinned (an explicit
+/// `^` above it, `Query::pinned_terms`: a dense term so marked still scores).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TermInfo {
     pub term: String,
     pub df: u64,
     pub weight: f64,
+    pub pinned: bool,
 }
 
 /// Most terms an expansion lists.
@@ -391,7 +393,8 @@ pub fn explain(schema: std::sync::Arc<crate::Schema>, parts: Vec<crate::Part>, f
     })?;
     let st = crate::Search::in_schema(schema, parts.clone(), crate::Pred::Leaf { field, query: q.clone(), weight: crate::Weighting::Bm25 })?.stats()?;
     let fs = st.fields.get(&field).cloned().unwrap_or_default();
-    let terms = q.positive_weighted().into_iter().map(|(t, w)| TermInfo { term: t.to_string(), df: fs.df.get(t).copied().unwrap_or(0), weight: w }).collect();
+    let pinned = q.pinned_terms();
+    let terms = q.positive_weighted().into_iter().map(|(t, w)| TermInfo { term: t.to_string(), df: fs.df.get(t).copied().unwrap_or(0), weight: w, pinned: pinned.contains(t) }).collect();
     Ok(Explained { tree: node(q), expansions, terms, rows: fs.rows, avglen: if fs.rows == 0 { 0.0 } else { fs.total_len as f64 / fs.rows as f64 } })
 }
 

@@ -11,6 +11,8 @@
 use std::io;
 use std::ops::Range;
 
+pub(crate) mod outline;
+
 use crate::span::{PosFilter, Span};
 use crate::{Analyzer, Diagnostic, PositionGaps, Query, TextValue, Weighting};
 
@@ -655,7 +657,8 @@ enum Ast {
     AndNot(Box<Ast>, Vec<Ast>),
     List { all: bool, items: Vec<Ast> },
     Word(Word, Range<usize>),
-    Phrase { parts: Vec<PPart>, slop: Option<u32> },
+    /// `at` spans the phrase token, its quotes and slop included.
+    Phrase { parts: Vec<PPart>, slop: Option<u32>, at: Range<usize> },
     Matches(String, Range<usize>),
     Star(Range<usize>),
     Range(Bound, Bound, Range<usize>),
@@ -955,7 +958,7 @@ impl Parser {
                         p => Ok(p),
                     })
                     .collect::<io::Result<Vec<PPart>>>()?;
-                Ok(Ast::Phrase { parts, slop })
+                Ok(Ast::Phrase { parts, slop, at: span })
             }
             Some(T::Kw(Kw::Matches)) => {
                 self.at += 1;
@@ -1198,7 +1201,7 @@ impl Lower<'_> {
             Ast::Star(_) if left => Some(Span::Whole),
             Ast::Star(span) => return Err(err("tinql-match-all-in-span", "* matches documents, not positions: put a term, phrase or list here; to exclude documents use * AND NOT x", span.clone())),
             Ast::Word(w, span) => self.word(w, span)?,
-            Ast::Phrase { parts, slop } => Some(self.phrase(parts, *slop)?),
+            Ast::Phrase { parts, slop, .. } => Some(self.phrase(parts, *slop)?),
             Ast::Matches(re, span) => {
                 self.pattern_at(span)?;
                 let q = Query::Regex(re.clone());
@@ -1716,7 +1719,7 @@ mod tests {
                     Some((_, d)) => format!("{}~{d}", w.raw),
                     None => w.raw.clone(),
                 },
-                Ast::Phrase { parts, slop } => {
+                Ast::Phrase { parts, slop, .. } => {
                     let parts: Vec<String> = parts
                         .iter()
                         .map(|p| match p {

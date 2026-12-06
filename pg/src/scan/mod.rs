@@ -10,6 +10,7 @@ pub(crate) mod multi_exec;
 pub(crate) mod plan;
 pub(crate) mod pred;
 pub(crate) mod shape;
+pub(crate) mod variants;
 
 use std::ffi::CStr;
 
@@ -139,6 +140,34 @@ pub(crate) fn score_bound_function() -> Option<pg_sys::Oid> {
 
 fn score_bound_function_uncached() -> Option<pg_sys::Oid> {
     bitbm25_function(c"score_bound", &[pg_sys::TIDOID, pg_sys::INT8OID], true)
+}
+
+/// Part B's scoring functions and their bound forms (`score(tid, real, real, real, text[],
+/// text[])`, `score_variant_bound(tid, bigint, int)`, `max_score(tid)`, `max_score_bound(tid,
+/// bigint)`, `explain_score(tid)`, `explain_score_bound(tid, bigint, int)`), looked up as
+/// `score_bound` is.
+pub(crate) fn score_options_function() -> Option<pg_sys::Oid> {
+    cached(c"score_options_function", || bitbm25_function(c"score", &[pg_sys::TIDOID, pg_sys::FLOAT4OID, pg_sys::FLOAT4OID, pg_sys::FLOAT4OID, pg_sys::TEXTARRAYOID, pg_sys::TEXTARRAYOID], true))
+}
+
+pub(crate) fn score_variant_bound_function() -> Option<pg_sys::Oid> {
+    cached(c"score_variant_bound_function", || bitbm25_function(c"score_variant_bound", &[pg_sys::TIDOID, pg_sys::INT8OID, pg_sys::INT4OID], true))
+}
+
+pub(crate) fn max_score_function() -> Option<pg_sys::Oid> {
+    cached(c"max_score_function", || bitbm25_function(c"max_score", &[pg_sys::TIDOID], true))
+}
+
+pub(crate) fn max_score_bound_function() -> Option<pg_sys::Oid> {
+    cached(c"max_score_bound_function", || bitbm25_function(c"max_score_bound", &[pg_sys::TIDOID, pg_sys::INT8OID], true))
+}
+
+pub(crate) fn explain_score_function() -> Option<pg_sys::Oid> {
+    cached(c"explain_score_function", || bitbm25_function(c"explain_score", &[pg_sys::TIDOID], true))
+}
+
+pub(crate) fn explain_score_bound_function() -> Option<pg_sys::Oid> {
+    cached(c"explain_score_bound_function", || bitbm25_function(c"explain_score_bound", &[pg_sys::TIDOID, pg_sys::INT8OID, pg_sys::INT4OID], true))
 }
 
 /// `bitbm25.leaf(bigint, int)`: a `==>`'s per-row value from its scan. The planner writes it into

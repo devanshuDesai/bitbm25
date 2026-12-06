@@ -98,8 +98,8 @@ pub(crate) struct Private {
     pub(crate) key_names: Vec<String>,
     /// LIMIT + OFFSET when the scan may stop by them (`bounded`), else -1.
     pub(crate) k: i64,
-    /// The binding keys of the `bitbm25.score` calls bound to this scan.
-    pub(crate) scores: Vec<i64>,
+    /// The `bitbm25.score` calls bound to this scan: their binding key, policy and variants.
+    pub(crate) scores: super::variants::Scores,
     /// This scan's key, for `bitbm25.leaf(S, i)` in its quals.
     pub(crate) scan_key: i64,
     /// Why the statement's aggregates over this scan stay with Postgres (empty: they don't, or
@@ -140,10 +140,7 @@ impl Private {
             o.extend_from_slice(name.as_bytes());
         }
         o.extend_from_slice(&self.k.to_le_bytes());
-        o.extend_from_slice(&(self.scores.len() as u16).to_le_bytes());
-        for s in &self.scores {
-            o.extend_from_slice(&s.to_le_bytes());
-        }
+        self.scores.encode(&mut o);
         o.extend_from_slice(&self.scan_key.to_le_bytes());
         o.extend_from_slice(&(self.agg_note.len() as u32).to_le_bytes());
         o.extend_from_slice(self.agg_note.as_bytes());
@@ -186,8 +183,7 @@ impl Private {
             key_names.push(String::from_utf8_lossy(take(len)).into_owned());
         }
         let k = i64::from_le_bytes(take(8).try_into().unwrap());
-        let ns = u16::from_le_bytes(take(2).try_into().unwrap());
-        let scores = (0..ns).map(|_| i64::from_le_bytes(take(8).try_into().unwrap())).collect();
+        let scores = super::variants::Scores::decode(&mut take);
         let scan_key = i64::from_le_bytes(take(8).try_into().unwrap());
         let len = u32::from_le_bytes(take(4).try_into().unwrap()) as usize;
         let agg_note = String::from_utf8_lossy(take(len)).into_owned();
@@ -487,15 +483,15 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         mark("build");
         #[cfg(any(test, feature = "pg_test"))]
         LAST_TREE.with(|t| *t.borrow_mut() = Some(built.tree.clone()));
-        let scores = bind_scores(root, rel);
+        let scores = bind_scores(root, rel, &built.tree, &desc);
         mark("bind");
         // a join-bound ==> (review I1): a score is only the parameterized scan's, whose tree holds
         // that leaf, and only when every join-bound ==> is on its index; any other path's score
         // would drop a leaf, so there it is score-unbound
         let joined = !(*rel).joininfo.is_null();
         let bound = join_bound_indexes(rel);
-        let param_scores = if joined && bound.iter().all(|&o| o == (*index).indexoid) { scores.clone() } else { Vec::new() };
-        let scores = if bound.is_empty() { scores } else { Vec::new() };
+        let param_scores = if joined && bound.iter().all(|&o| o == (*index).indexoid) { scores.clone() } else { Default::default() };
+        let scores = if bound.is_empty() { scores } else { Default::default() };
 
         (*rel).pathlist = std::ptr::null_mut();
         (*rel).partial_pathlist = std::ptr::null_mut();
@@ -581,11 +577,17 @@ fn instructions() -> u64 {
 /// offered): then multi paths come only with a filter source (another bitbm25 index covering a
 /// filter that index doesn't) and compete beside 0b's. Otherwise the cover's: intersect per
 /// driving set and union, each where it applies; the matcher over every source only where
-/// neither does.
+/// neither does. Part B's scoring (a policy, a variant, `max_score`, `explain_score`) runs on
+/// 0b's paths and the matcher only: with it, no multi path beside one index, and over several
+/// the matcher alone.
 #[allow(clippy::too_many_arguments)]
-unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, rte: *mut pg_sys::RangeTblEntry, op: MatchOps, cover: &[*mut pg_sys::IndexOptInfo], live: &[*mut pg_sys::IndexOptInfo], cover_built: &crate::scan::pred::Built, single: bool, scores: Vec<i64>) -> bool {
+unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, rte: *mut pg_sys::RangeTblEntry, op: MatchOps, cover: &[*mut pg_sys::IndexOptInfo], live: &[*mut pg_sys::IndexOptInfo], cover_built: &crate::scan::pred::Built, single: bool, scores: super::variants::Scores) -> bool {
     use crate::scan::multi::{self, Form, MultiPlan, Source};
     use crate::scan::shape::MultiForm;
+    let scoring = scores.needs_execution();
+    if single && scoring {
+        return false;
+    }
     // SAFETY: the planner's structures for this relation.
     unsafe {
         // filter sources: live bitbm25 indexes outside the cover, when a restriction stays a
@@ -704,6 +706,7 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         }
         let forced = if applies { forced } else { MultiForm::Auto };
         let (intersect, union) = match forced {
+            _ if scoring => (false, false),
             MultiForm::Intersect => (true, false),
             MultiForm::Union => (false, true),
             MultiForm::Matcher => (false, false),
@@ -1000,9 +1003,9 @@ unsafe fn join_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelO
         let r = PgRelation::with_lock((*index).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
         let desc = crate::descriptor::read_descriptor(&r, &crate::page::meta::read_meta(&r));
         let built = crate::scan::pred::build(root, rel, index, &desc, op, &[]);
-        let scores = bind_scores(root, rel);
+        let scores = bind_scores(root, rel, &built.tree, &desc);
         // as in set_rel_pathlist (review I1): no score that drops a join-bound leaf on another index
-        let scores = if join_bound_indexes(rel).iter().all(|&o| o == (*index).indexoid) { scores } else { Vec::new() };
+        let scores = if join_bound_indexes(rel).iter().all(|&o| o == (*index).indexoid) { scores } else { Default::default() };
         let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree, sources: Vec::new(), multi: None };
         param_paths(root, rel, index, &desc, op, &base);
     }
@@ -1036,7 +1039,7 @@ unsafe fn filter_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Re
             (*(*root).glob).relationOids = pg_sys::lappend_oid((*(*root).glob).relationOids, (*i).indexoid);
             let est = crate::scan::cost::estimate(root, rel, i, tree_restrictions(rel, &built.tree));
             // (no score binding: with no ==> a score would be 0 or an error depending on the plan)
-            let base = Private { index: (*i).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, scores: Vec::new(), scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None };
+            let base = Private { index: (*i).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, scores: Default::default(), scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None };
             add_path(rel, base.clone(), &built, std::ptr::null_mut(), est.matches, crate::scan::cost::row_scan(&est, false), std::ptr::null_mut());
             if let Some((keys, names, pathkeys)) = supported_pathkeys(root, rel, i, &desc) {
                 let k = limit_hint(root, &pathkeys);
@@ -1254,48 +1257,193 @@ unsafe fn limit_hint(root: *mut pg_sys::PlannerInfo, pathkeys: &*mut pg_sys::Lis
     }
 }
 
-/// Binds `rel`'s `bitbm25.score(ctid)` calls to this scan in place: each becomes
-/// `bitbm25.score_bound(ctid, K)` with one K per relation, in every list the planner holds them
-/// in (target lists, quals, equivalence classes, PlaceHolderVars, append-rel translations), so
-/// the planner's copies stay `equal()`. Returns the relation's K (none without a score call).
-unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> Vec<i64> {
-    let (Some(score), Some(bound)) = (super::score_function(), super::score_bound_function()) else { return Vec::new() };
-    struct Cx {
+/// Binds `rel`'s scoring calls to this scan in place, one K per relation, in every list the
+/// planner holds them in (target lists, quals, equivalence classes, PlaceHolderVars, append-rel
+/// translations), so the planner's copies stay `equal()`:
+/// - `bitbm25.score(ctid)` becomes `bitbm25.score_bound(ctid, K)` when its options are all NULL,
+///   or when the relation's policy drives the scan (`dense_ratio`, no term edits) and it scores
+///   with the fields' own `k1` and `b`; any other becomes `score_variant_bound(ctid, K, V)`, its
+///   options variant V of the scan (spec "Scoring controls"). A constant `k1` (or `b`) equal to
+///   every scored field's own is dropped first.
+/// - `max_score(ctid)` becomes `max_score_bound(ctid, K)`; `explain_score(ctid)` becomes
+///   `explain_score_bound(ctid, K, V)`, V the policy's variant (-1: the default policy).
+///
+/// The bound call's arguments replace the call's. Constant options are checked here (domain,
+/// one policy per relation, conflicts); parameters when the scan starts. Returns what the
+/// relation's calls bound (no key without a scoring call).
+unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, tree: &Tree, desc: &crate::descriptor::Descriptor) -> super::variants::Scores {
+    use super::variants::{Opt, Scores, Variant};
+    let (Some(score), Some(bound)) = (super::score_function(), super::score_bound_function()) else { return Scores::default() };
+    /// Part B's other functions, looked up when a call on the relation's ctid isn't a score.
+    #[derive(Clone, Copy)]
+    struct Others {
+        options: Option<pg_sys::Oid>,
+        variant: Option<pg_sys::Oid>,
+        max: Option<pg_sys::Oid>,
+        max_bound: Option<pg_sys::Oid>,
+        explain: Option<pg_sys::Oid>,
+        explain_bound: Option<pg_sys::Oid>,
+    }
+    struct Cx<'a> {
         rel: *mut pg_sys::RelOptInfo,
         score: pg_sys::Oid,
         bound: pg_sys::Oid,
-        key: Option<i64>,
+        others: Option<Others>,
+        tree: &'a Tree,
+        desc: &'a crate::descriptor::Descriptor,
+        /// The one `k1` and `b` every scored field has (NaN: they differ, a jsonb path or another
+        /// index scores, or a join-bound `==>` may join the tree), found for the first call with
+        /// options.
+        own: Option<(f32, f32)>,
+        scores: Scores,
+        /// The `explain_score_bound` calls bound in this pass: their V is set once every policy
+        /// is known.
+        explains: Vec<*mut pg_sys::FuncExpr>,
         rebind: bool,
     }
-    #[pg_guard]
-    unsafe extern "C-unwind" fn walk(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
-        // SAFETY: the walker protocol; `cx` is a Cx; a FuncExpr changed in place.
-        unsafe {
-            if node.is_null() {
-                return false;
-            }
-            let c = &mut *cx.cast::<Cx>();
-            if tag(node) == pg_sys::NodeTag::T_RestrictInfo {
-                return walk((*node.cast::<pg_sys::RestrictInfo>()).clause.cast(), cx);
-            }
-            if is_score_of(node, c.rel) {
-                let f = node.cast::<pg_sys::FuncExpr>();
-                if (*f).funcid == c.bound {
-                    if let Some(k) = PgList::<pg_sys::Node>::from_pg((*f).args).get_ptr(1) {
-                        c.key.get_or_insert((*k.cast::<pg_sys::Const>()).constvalue.value() as i64);
-                    }
-                } else if c.rebind && (*f).funcid == c.score {
-                    let k = *c.key.get_or_insert_with(next_key);
-                    let konst = pg_sys::makeConst(pg_sys::INT8OID, -1, pg_sys::InvalidOid, 8, pg_sys::Datum::from(k), false, true);
-                    (*f).funcid = c.bound;
-                    (*f).args = pg_sys::lappend((*f).args, konst.cast());
+    impl Cx<'_> {
+        fn own(&mut self) -> (f32, f32) {
+            let (tree, desc, rel) = (self.tree, self.desc, self.rel);
+            *self.own.get_or_insert_with(|| {
+                // a join-bound ==> joins a parameterized scan's tree (with these scores) on a
+                // field whose k1 and b `tree` doesn't show
+                // SAFETY: the planner's relation.
+                if !unsafe { join_bound_indexes(rel) }.is_empty() {
+                    return (f32::NAN, f32::NAN);
                 }
-                return false;
+                let one = |get: fn(&crate::descriptor::FieldDesc) -> f64| {
+                    let mut one = None;
+                    for l in &tree.leaves {
+                        let x = match (&l.target, l.source) {
+                            (super::pred::LeafTarget::Field(f), 0) => desc.base.fields.get(*f as usize).map(|d| get(d) as f32),
+                            (super::pred::LeafTarget::Path(..), 0) => desc.base.json.as_ref().map(|d| get(d) as f32),
+                            _ => None,
+                        };
+                        match (x, one) {
+                            (None, _) => return f32::NAN,
+                            (Some(x), Some(y)) if x != y => return f32::NAN,
+                            (x, _) => one = x,
+                        }
+                    }
+                    one.unwrap_or(f32::NAN)
+                };
+                (one(|d| d.k1), one(|d| d.b))
+            })
+        }
+        fn others(&mut self) -> Others {
+            *self.others.get_or_insert_with(|| Others {
+                options: super::score_options_function(),
+                variant: super::score_variant_bound_function(),
+                max: super::max_score_function(),
+                max_bound: super::max_score_bound_function(),
+                explain: super::explain_score_function(),
+                explain_bound: super::explain_score_bound_function(),
+            })
+        }
+        fn key(&mut self) -> i64 {
+            if self.scores.keys.is_empty() {
+                self.scores.keys.push(next_key());
             }
-            pg_sys::expression_tree_walker_impl(node, Some(walk), cx)
+            self.scores.keys[0]
+        }
+        /// Rewrites `f` in place as `func(tid, K[, V])`.
+        unsafe fn rebind(&mut self, f: *mut pg_sys::FuncExpr, func: pg_sys::Oid, v: Option<i32>) {
+            let k = self.key();
+            // SAFETY: a planner FuncExpr whose first argument is the relation's ctid.
+            unsafe {
+                let tid = PgList::<pg_sys::Node>::from_pg((*f).args).get_ptr(0).expect("a tid argument");
+                let mut args = PgList::<pg_sys::Node>::new();
+                args.push(tid);
+                args.push(pg_sys::makeConst(pg_sys::INT8OID, -1, pg_sys::InvalidOid, 8, pg_sys::Datum::from(k), false, true).cast());
+                if let Some(v) = v {
+                    args.push(pg_sys::makeConst(pg_sys::INT4OID, -1, pg_sys::InvalidOid, 4, pg_sys::Datum::from(v), false, true).cast());
+                }
+                (*f).funcid = func;
+                (*f).args = args.into_pg();
+            }
+        }
+        /// A `score` call's options, checked and with an own `k1`/`b` dropped.
+        unsafe fn options(&mut self, f: *mut pg_sys::FuncExpr) -> Variant {
+            let own = self.own();
+            use super::variants::{check_domain, option_node, real, texts};
+            // SAFETY: the call's argument list.
+            let args = unsafe { PgList::<pg_sys::Node>::from_pg((*f).args) };
+            // SAFETY: as above.
+            let opt = |i: usize| unsafe { option_node(i, args.get_ptr(i + 1).unwrap_or(std::ptr::null_mut())) };
+            let num = |i: usize, own: f32| match opt(i) {
+                Opt::Null => Opt::Null,
+                Opt::Param(p) => Opt::Param(p),
+                Opt::Value(d) => {
+                    let v = real(d);
+                    check_domain(super::variants::NAMES[i], v);
+                    if v == own { Opt::Null } else { Opt::Value(v) }
+                }
+            };
+            let list = |i: usize| match opt(i) {
+                Opt::Null => Opt::Null,
+                Opt::Param(p) => Opt::Param(p),
+                Opt::Value(d) => Opt::Value(texts(d)),
+            };
+            Variant { dense_ratio: num(0, f32::NAN), k1: num(1, own.0), b: num(2, own.1), term_add: list(3), term_replace: list(4) }
         }
     }
-    // SAFETY: the planner's lists, walked (and their score calls changed) in place.
+    /// One of the relation's ctid calls, in the walk's order (`c.rebind`: the second pass).
+    unsafe fn visit(c: &mut Cx<'_>, f: *mut pg_sys::FuncExpr) {
+        // SAFETY: a planner FuncExpr whose first argument is the relation's ctid, changed in place.
+        unsafe {
+            let func = (*f).funcid;
+            let o = if func == c.score || func == c.bound { None } else { Some(c.others()) };
+            let is = |x: Option<pg_sys::Oid>| x == Some(func);
+            if o.is_some_and(|o| ![o.options, o.variant, o.max, o.max_bound, o.explain, o.explain_bound].contains(&Some(func))) {
+                // not ours: the calls in its arguments
+                for g in ctid_calls(&[f.cast()], c.rel, true) {
+                    visit(c, g);
+                }
+                return;
+            }
+            if func == c.bound || o.is_some_and(|o| is(o.variant) || is(o.max_bound) || is(o.explain_bound)) {
+                // bound before: planning the relation again keeps its K and what it bound
+                if let Some(k) = PgList::<pg_sys::Node>::from_pg((*f).args).get_ptr(1) {
+                    let k = (*k.cast::<pg_sys::Const>()).constvalue.value() as i64;
+                    if c.scores.keys.is_empty() {
+                        c.scores = super::variants::recall(k).unwrap_or_else(|| Scores { keys: vec![k], ..Default::default() });
+                    }
+                }
+                if o.is_some_and(|o| is(o.max_bound)) {
+                    c.scores.max = true;
+                }
+                if o.is_some_and(|o| is(o.explain_bound)) {
+                    c.scores.explain = true;
+                }
+            } else if !c.rebind {
+            } else if func == c.score {
+                if !c.scores.policies.contains(&Variant::default()) {
+                    c.scores.policies.push(Variant::default());
+                }
+                c.rebind(f, c.bound, None);
+            } else if let Some(o) = o.filter(|o| is(o.options)) {
+                let v = c.options(f);
+                let p = v.policy();
+                if !c.scores.policies.contains(&p) {
+                    c.scores.policies.push(p.clone());
+                }
+                if v == Variant::default() || (v.k1 == Opt::Null && v.b == Opt::Null && p.drives()) {
+                    c.rebind(f, c.bound, None);
+                } else {
+                    let i = c.scores.variant(v);
+                    c.rebind(f, o.variant.expect("score_variant_bound exists with the extension"), Some(i));
+                }
+            } else if let Some(o) = o.filter(|o| is(o.max)) {
+                c.scores.max = true;
+                c.rebind(f, o.max_bound.expect("max_score_bound exists with the extension"), None);
+            } else if let Some(o) = o.filter(|o| is(o.explain)) {
+                c.scores.explain = true;
+                c.rebind(f, o.explain_bound.expect("explain_score_bound exists with the extension"), Some(-1));
+                c.explains.push(f);
+            }
+        }
+    }
+    // SAFETY: the planner's lists, walked (and their scoring calls changed) in place.
     unsafe {
         let parse = (*root).parse;
         let mut lists: Vec<*mut pg_sys::Node> = vec![(*root).processed_tlist.cast(), (*parse).targetList.cast(), (*parse).returningList.cast(), (*parse).havingQual, (*parse).jointree.cast()];
@@ -1320,16 +1468,136 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         for ph in PgList::<pg_sys::PlaceHolderInfo>::from_pg((*root).placeholder_list).iter_ptr() {
             lists.push((*ph).ph_var.cast());
         }
+        let calls = ctid_calls(&lists, rel, false);
+        if calls.is_empty() {
+            return Scores::default();
+        }
         // first an existing binding (planning the relation again keeps its K), then bind the rest
-        let mut cx = Cx { rel, score, bound, key: None, rebind: false };
-        for l in &lists {
-            walk(*l, (&mut cx as *mut Cx).cast());
+        let mut cx = Cx { rel, score, bound, others: None, tree, desc, own: None, scores: Scores::default(), explains: Vec::new(), rebind: false };
+        for &f in &calls {
+            visit(&mut cx, f);
         }
         cx.rebind = true;
-        for l in &lists {
-            walk(*l, (&mut cx as *mut Cx).cast());
+        for &f in &calls {
+            visit(&mut cx, f);
         }
-        cx.key.into_iter().collect()
+        let mut scores = cx.scores;
+        if scores.keys.is_empty() {
+            return scores;
+        }
+        // one policy per relation; the term edits' conflicts; constants now, parameters at start
+        let ps = &scores.policies;
+        for (i, a) in ps.iter().enumerate() {
+            if let Some(b) = ps[i + 1..].iter().find(|b| super::variants::surely_differ(a, b)) {
+                let name = pg_sys::get_rel_name((*(*root).simple_rte_array.add((*rel).relid as usize)).as_ref().map_or(pg_sys::InvalidOid, |r| r.relid));
+                let name = if name.is_null() { String::new() } else { CStr::from_ptr(name).to_string_lossy().into_owned() };
+                super::variants::differ(&name, a, b);
+            }
+        }
+        let policy = scores.policy();
+        if matches!((&policy.term_add, &policy.term_replace), (Opt::Value(_), Opt::Value(_))) {
+            super::variants::conflict(true);
+        }
+        let edits = matches!(policy.term_add, Opt::Value(_)) || matches!(policy.term_replace, Opt::Value(_));
+        if edits && has_dismax(&tree.pred) {
+            super::variants::conflict(false);
+        }
+        // leaves on several indexes score through the matcher's sources: no policy there yet
+        if tree.leaves.iter().any(|l| l.source != 0) && (policy != Variant::default() || !scores.variants.is_empty() || !cx.explains.is_empty()) {
+            unsupported("bitbm25.score's options, and explain_score, on a scan whose leaves are on several indexes");
+        }
+        if !cx.explains.is_empty() && policy != Variant::default() {
+            let v = scores.variant(policy);
+            for f in cx.explains {
+                let c = PgList::<pg_sys::Node>::from_pg((*f).args).get_ptr(2).expect("a variant argument").cast::<pg_sys::Const>();
+                (*c).constvalue = pg_sys::Datum::from(v);
+            }
+        }
+        if scores.needs_execution() {
+            super::variants::remember(&scores); // a plain binding needs nothing recalled
+        }
+        scores
+    }
+}
+
+/// `rel`'s ctid calls under `nodes` (each node itself too, unless `inside`), in the walker's
+/// order, not looking inside one. The walk runs unguarded inside one guard: pgrx's guard on each
+/// `pg_sys` call (a sigsetjmp) and on each `#[pg_guard]` callback, twice per node, cost every
+/// `==>` statement's planning more than the walk itself (B10's planning gate). Nothing in the walk
+/// raises or unwinds (it reads nodes and pushes pointers); an ERROR the walker raises (stack
+/// depth) longjmps over its plain frames to the guard, which panics here.
+unsafe fn ctid_calls(nodes: &[*mut pg_sys::Node], rel: *mut pg_sys::RelOptInfo, inside: bool) -> Vec<*mut pg_sys::FuncExpr> {
+    struct Found {
+        rel: *mut pg_sys::RelOptInfo,
+        calls: Vec<*mut pg_sys::FuncExpr>,
+    }
+    unsafe extern "C-unwind" {
+        /// pgrx's binding of it guards each call; this one doesn't.
+        #[link_name = "expression_tree_walker_impl"]
+        fn walker(node: *mut pg_sys::Node, walker: pg_sys::tree_walker_callback, context: *mut c_void) -> bool;
+    }
+    unsafe extern "C-unwind" fn find(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+        // SAFETY: the walker protocol; `cx` is a Found.
+        unsafe {
+            if node.is_null() {
+                return false;
+            }
+            let f = &mut *cx.cast::<Found>();
+            if tag(node) == pg_sys::NodeTag::T_RestrictInfo {
+                return find((*node.cast::<pg_sys::RestrictInfo>()).clause.cast(), cx);
+            }
+            if is_ctid_call(node, f.rel) {
+                f.calls.push(node.cast());
+                return false;
+            }
+            walker(node, Some(find), cx)
+        }
+    }
+    let mut found = Found { rel, calls: Vec::new() };
+    let cx = (&raw mut found).cast::<c_void>();
+    // SAFETY: planner nodes, read only.
+    unsafe {
+        pg_sys::ffi::pg_guard_ffi_boundary(|| {
+            for &n in nodes {
+                if inside {
+                    walker(n, Some(find), cx);
+                } else {
+                    find(n, cx);
+                }
+            }
+        });
+    }
+    found.calls
+}
+
+/// Whether `n` is a function call whose first argument is `rel`'s ctid (a scoring call's shape).
+/// Plain reads (no `pg_sys` call, no panic): `ctid_calls` runs it unguarded.
+unsafe fn is_ctid_call(n: *mut pg_sys::Node, rel: *mut pg_sys::RelOptInfo) -> bool {
+    // SAFETY: planner nodes; a List's `elements` holds `length` cells.
+    unsafe {
+        if n.is_null() || tag(n) != pg_sys::NodeTag::T_FuncExpr {
+            return false;
+        }
+        let args = (*n.cast::<pg_sys::FuncExpr>()).args;
+        if args.is_null() || (*args).length < 1 {
+            return false;
+        }
+        let a = (*(*args).elements).ptr_value.cast::<pg_sys::Node>();
+        !a.is_null()
+            && tag(a) == pg_sys::NodeTag::T_Var
+            && (*a.cast::<pg_sys::Var>()).varno as u32 == (*rel).relid
+            && (*a.cast::<pg_sys::Var>()).varlevelsup == 0
+            && (*a.cast::<pg_sys::Var>()).varattno == pg_sys::SelfItemPointerAttributeNumber as i16
+    }
+}
+
+/// Whether the predicate holds a dis-max.
+fn has_dismax(p: &PlanPred) -> bool {
+    match p {
+        PlanPred::DisMax(_) => true,
+        PlanPred::And(v) | PlanPred::Or(v) => v.iter().any(has_dismax),
+        PlanPred::Not(x) => has_dismax(x),
+        _ => false,
     }
 }
 
