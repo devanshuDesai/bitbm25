@@ -2,7 +2,7 @@
 
 ## Message
 
-score option <name> is not a constant or a parameter
+score option <name> is not fixed for the execution
 
 ## SQLSTATE
 
@@ -10,7 +10,7 @@ score option <name> is not a constant or a parameter
 
 ## Causes
 
-A `bitbm25.score` option (`dense_ratio`, `k1`, `b`, `term_add`, `term_replace`) is an expression that can vary by row or that the planner can't reduce to a constant: a column, a subquery, a volatile function. The options are evaluated once per execution (TIN: "statement-constant"), as Lead requires.
+A `bitbm25.score` option (`dense_ratio`, `k1`, `b`, `term_add`, `term_replace`) is an expression that can vary by row: it reads a column, calls a volatile function (`random()`), or holds a subquery, an aggregate or a set-returning function. The options are evaluated once per execution (TIN: "statement-constant"), as Lead requires, the way Postgres evaluates an index scan's runtime keys: a literal, a `$n` parameter, or an expression of those and non-volatile functions (`$1::real`, `least($1, 0.5)`) is accepted, in a generic plan as in a custom one.
 
 ## Diagnose
 
@@ -18,11 +18,11 @@ The message names the option.
 
 ## Fix
 
-Pass a literal, an expression of literals and immutable functions (the planner folds it), or a `$n` parameter of a prepared statement.
+Pass a literal, a `$n` parameter of a prepared statement, or an expression of them; compute a per-row or random value outside the query.
 
 ## Example
 
 ```
-ERROR:  score option k1 is not a constant or a parameter
-HINT:  Pass a literal or a $n parameter.  See bitbm25 error score-option-not-constant.
+ERROR:  score option k1 is not fixed for the execution
+HINT:  Pass a literal, a $n parameter or an expression of them; no column, volatile function or subquery.  See bitbm25 error score-option-not-constant.
 ```

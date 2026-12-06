@@ -1,6 +1,6 @@
 //! `bitbm25.score`'s options (piece 4 part B, spec "Scoring controls"): how the planner records a
 //! call's options for its scan, and the checks shared by planning (constants) and scan start
-//! (parameters).
+//! (expressions over parameters).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -10,14 +10,16 @@ use pgrx::FromDatum;
 
 use crate::diag::Diag;
 
-/// A `score` option as the call wrote it: absent (NULL), a constant, or an external parameter
-/// (`$n`), whose value the scan reads when it starts.
+/// A `score` option as the call wrote it: absent (NULL), a constant, or an expression the
+/// planner left (one over parameters: `$1`, `$1::real`), `Scores::exprs[i]`, evaluated once
+/// when the scan starts as one of its `custom_exprs` (as Postgres evaluates an index scan's
+/// runtime keys).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum Opt<T> {
     #[default]
     Null,
     Value(T),
-    Param(i32),
+    Expr(u16),
 }
 
 /// One `score` call's options: a variant of the relation's score, or (`k1`, `b` NULL) a policy.
@@ -51,7 +53,7 @@ impl Variant {
             match o {
                 Opt::Null => {}
                 Opt::Value(v) => out.push(format!("{name} => {v:?}")),
-                Opt::Param(p) => out.push(format!("{name} => ${p}")),
+                Opt::Expr(_) => out.push(format!("{name} => (an expression)")),
             }
         }
         let mut out = Vec::new();
@@ -71,9 +73,9 @@ impl Variant {
                     o.push(1);
                     o.extend_from_slice(&v.to_le_bytes());
                 }
-                Opt::Param(p) => {
+                Opt::Expr(i) => {
                     o.push(2);
-                    o.extend_from_slice(&p.to_le_bytes());
+                    o.extend_from_slice(&i.to_le_bytes());
                 }
             }
         }
@@ -88,9 +90,9 @@ impl Variant {
                         o.extend_from_slice(s.as_bytes());
                     }
                 }
-                Opt::Param(p) => {
+                Opt::Expr(i) => {
                     o.push(2);
-                    o.extend_from_slice(&p.to_le_bytes());
+                    o.extend_from_slice(&i.to_le_bytes());
                 }
             }
         }
@@ -109,7 +111,7 @@ impl Variant {
             match take(1)[0] {
                 0 => Opt::Null,
                 1 => Opt::Value(f32::from_le_bytes(take(4).try_into().unwrap())),
-                _ => Opt::Param(i32::from_le_bytes(take(4).try_into().unwrap())),
+                _ => Opt::Expr(u16::from_le_bytes(take(2).try_into().unwrap())),
             }
         }
         fn texts<'a>(take: &mut impl FnMut(usize) -> &'a [u8]) -> Opt<Vec<String>> {
@@ -119,7 +121,7 @@ impl Variant {
                     let n = u32_(take);
                     Opt::Value((0..n).map(|_| { let len = u32_(take) as usize; String::from_utf8_lossy(take(len)).into_owned() }).collect())
                 }
-                _ => Opt::Param(i32::from_le_bytes(take(4).try_into().unwrap())),
+                _ => Opt::Expr(u16::from_le_bytes(take(2).try_into().unwrap())),
             }
         }
         Variant { dense_ratio: num(take), k1: num(take), b: num(take), term_add: texts(take), term_replace: texts(take) }
@@ -141,6 +143,13 @@ pub(crate) struct Scores {
     pub(crate) max: bool,
     /// An `explain_score` call is bound to the scan.
     pub(crate) explain: bool,
+    /// Each `Opt::Expr` option's expression (`nodeToString`), until `plan_custom_path` puts it in
+    /// the plan's `custom_exprs` from index `base` on.
+    pub(crate) exprs: Vec<String>,
+    pub(crate) base: u16,
+    /// The one `k1` and `b` every scored field has (NaN or None: none), what an evaluated option
+    /// equal to it is dropped for, as a constant's is at planning.
+    pub(crate) own: Option<(f32, f32)>,
 }
 
 /// The relation's scoring this execution: its policy (parameters read, every check done) and each
@@ -169,16 +178,17 @@ impl Scores {
         self.max || self.explain || !self.variants.is_empty() || self.policies.iter().any(|p| *p != Variant::default())
     }
 
-    /// The execution's scoring (spec "Scoring controls": parameters are checked when the scan
-    /// starts): each option's value, a parameter's read by `param` as the option's type (None:
-    /// NULL); every policy written must agree (`score-options-differ`, naming `table`), values
-    /// within their domains (`score-option-out-of-range`), and `term_add` not beside `term_replace`.
-    pub(crate) fn resolve(&self, table: &str, param: &mut dyn FnMut(i32, pg_sys::Oid) -> Option<pg_sys::Datum>) -> Resolved {
-        fn num(o: &Opt<f32>, name: &str, param: &mut dyn FnMut(i32, pg_sys::Oid) -> Option<pg_sys::Datum>) -> Option<f32> {
+    /// The execution's scoring (spec "Scoring controls": an expression's value is checked when
+    /// the scan starts): each option's value, an expression's read by `value` (its index in
+    /// `exprs`, the option's type; None: NULL); every policy written must agree
+    /// (`score-options-differ`, naming `table`), values within their domains
+    /// (`score-option-out-of-range`), and `term_add` not beside `term_replace`.
+    pub(crate) fn resolve(&self, table: &str, value: &mut dyn FnMut(u16, pg_sys::Oid) -> Option<pg_sys::Datum>) -> Resolved {
+        fn num(o: &Opt<f32>, name: &str, value: &mut dyn FnMut(u16, pg_sys::Oid) -> Option<pg_sys::Datum>) -> Option<f32> {
             let v = match o {
                 Opt::Null => None,
                 Opt::Value(v) => Some(*v),
-                Opt::Param(p) => param(*p, pg_sys::FLOAT4OID).map(real),
+                Opt::Expr(i) => value(*i, pg_sys::FLOAT4OID).map(real),
             };
             if let Some(v) = v {
                 check_domain(name, v);
@@ -187,7 +197,7 @@ impl Scores {
         }
         let mut policies: Vec<(Option<f32>, Option<Vec<String>>, Option<Vec<String>>)> = Vec::new();
         for p in &self.policies {
-            let dense = num(&p.dense_ratio, "dense_ratio", param);
+            let dense = num(&p.dense_ratio, "dense_ratio", value);
             policies.push((dense, None, None));
         }
         for (i, p) in self.policies.iter().enumerate() {
@@ -195,7 +205,7 @@ impl Scores {
                 let v = match o {
                     Opt::Null => None,
                     Opt::Value(v) => Some(v.clone()),
-                    Opt::Param(n) => param(*n, pg_sys::TEXTARRAYOID).map(texts),
+                    Opt::Expr(n) => value(*n, pg_sys::TEXTARRAYOID).map(texts),
                 };
                 if slot == 1 { policies[i].1 = v } else { policies[i].2 = v }
             }
@@ -220,7 +230,10 @@ impl Scores {
             (_, Some(r)) => Some(bitbm25::TermEdit::Replace(r)),
             _ => None,
         };
-        let variants = self.variants.iter().map(|v| (num(&v.k1, "k1", param).map(f64::from), num(&v.b, "b", param).map(f64::from))).collect();
+        // an own k1 or b is dropped, as planning drops a constant's
+        let mut own = |o: &Opt<f32>, name: &str, x: f32| num(o, name, value).filter(|&v| v != x).map(f64::from);
+        let (k1, b) = self.own.unwrap_or((f32::NAN, f32::NAN));
+        let variants = self.variants.iter().map(|v| (own(&v.k1, "k1", k1), own(&v.b, "b", b))).collect();
         Resolved { dense_ratio, edit, variants, max: self.max, explain: self.explain }
     }
 
@@ -242,6 +255,15 @@ impl Scores {
         }
         o.push(self.max as u8);
         o.push(self.explain as u8);
+        o.extend_from_slice(&(self.exprs.len() as u16).to_le_bytes());
+        for e in &self.exprs {
+            o.extend_from_slice(&(e.len() as u32).to_le_bytes());
+            o.extend_from_slice(e.as_bytes());
+        }
+        o.extend_from_slice(&self.base.to_le_bytes());
+        let (k1, b) = self.own.unwrap_or((f32::NAN, f32::NAN));
+        o.extend_from_slice(&k1.to_le_bytes());
+        o.extend_from_slice(&b.to_le_bytes());
     }
 
     pub(crate) fn decode<'a>(take: &mut impl FnMut(usize) -> &'a [u8]) -> Scores {
@@ -252,7 +274,13 @@ impl Scores {
         let n = u16::from_le_bytes(take(2).try_into().unwrap());
         let variants = (0..n).map(|_| Variant::decode(take)).collect();
         let max = take(1)[0] != 0;
-        Scores { keys, policies, variants, max, explain: take(1)[0] != 0 }
+        let explain = take(1)[0] != 0;
+        let n = u16::from_le_bytes(take(2).try_into().unwrap());
+        let exprs = (0..n).map(|_| { let len = u32::from_le_bytes(take(4).try_into().unwrap()) as usize; String::from_utf8_lossy(take(len)).into_owned() }).collect();
+        let base = u16::from_le_bytes(take(2).try_into().unwrap());
+        let f = |b: &[u8]| f32::from_le_bytes(b.try_into().unwrap());
+        let own = Some((f(take(4)), f(take(4)))).filter(|o| !(o.0.is_nan() && o.1.is_nan()));
+        Scores { keys, policies, variants, max, explain, exprs, base, own }
     }
 
     /// Adds `v` to the variants (once) and returns its index.
@@ -289,25 +317,38 @@ pub(crate) fn recall(k: i64) -> Option<Scores> {
     BOUND.with(|b| b.borrow().get(&k).cloned())
 }
 
-/// A call's option `i` (0: `dense_ratio` .. 4: `term_replace`) as the planner left it: a Const
-/// or an external parameter; anything else raises `score-option-not-constant`.
-pub(crate) unsafe fn option_node(i: usize, n: *mut pg_sys::Node) -> Opt<pg_sys::Datum> {
+/// A call's option `i` (0: `dense_ratio` .. 4: `term_replace`) as the planner left it: a Const,
+/// or an expression fixed for the execution (no column, no volatile function, no subquery,
+/// aggregate or set-returning function: `$1`, `$1::real`, `least($1, 0.4)`), kept in `exprs`
+/// (once); anything else raises `score-option-not-constant`.
+pub(crate) unsafe fn option_node(i: usize, n: *mut pg_sys::Node, exprs: &mut Vec<String>) -> Opt<pg_sys::Datum> {
     // SAFETY: a planner expression node.
     unsafe {
         if n.is_null() {
             return Opt::Null;
         }
-        match (*n).type_ {
-            pg_sys::NodeTag::T_Const => {
-                let c = n.cast::<pg_sys::Const>();
-                if (*c).constisnull { Opt::Null } else { Opt::Value((*c).constvalue) }
-            }
-            pg_sys::NodeTag::T_Param if (*n.cast::<pg_sys::Param>()).paramkind == pg_sys::ParamKind::PARAM_EXTERN => Opt::Param((*n.cast::<pg_sys::Param>()).paramid),
-            _ => Diag::new("score-option-not-constant", PgSqlErrorCode::ERRCODE_SYNTAX_ERROR, format!("score option {} is not a constant or a parameter", NAMES[i]))
-                .detail("The options are evaluated once per execution: a literal, an expression of literals, or a $n parameter of a prepared statement.")
-                .hint("Pass a literal or a $n parameter.")
-                .raise(),
+        if (*n).type_ == pg_sys::NodeTag::T_Const {
+            let c = n.cast::<pg_sys::Const>();
+            return if (*c).constisnull { Opt::Null } else { Opt::Value((*c).constvalue) };
         }
+        let fixed = !pg_sys::contain_var_clause(n)
+            && !pg_sys::contain_volatile_functions(n)
+            && !pg_sys::contain_subplans(n)
+            && !pg_sys::contain_agg_clause(n)
+            && !pg_sys::contain_window_function(n)
+            && !pg_sys::expression_returns_set(n);
+        if !fixed {
+            Diag::new("score-option-not-constant", PgSqlErrorCode::ERRCODE_SYNTAX_ERROR, format!("score option {} is not fixed for the execution", NAMES[i]))
+                .detail("The options are evaluated once per execution: a literal, a $n parameter, or an expression of those and non-volatile functions.")
+                .hint("Pass a literal, a $n parameter or an expression of them; no column, volatile function or subquery.")
+                .raise()
+        }
+        let text = std::ffi::CStr::from_ptr(pg_sys::nodeToString(n.cast())).to_string_lossy().into_owned();
+        let at = exprs.iter().position(|e| *e == text).unwrap_or_else(|| {
+            exprs.push(text);
+            exprs.len() - 1
+        });
+        Opt::Expr(at as u16)
     }
 }
 
@@ -354,10 +395,10 @@ pub(crate) fn differ(table: &str, a: &Variant, b: &Variant) -> ! {
         .raise()
 }
 
-/// Whether two policies surely differ (a parameter's value is known only at scan start).
+/// Whether two policies surely differ (an expression's value is known only at scan start).
 pub(crate) fn surely_differ(a: &Variant, b: &Variant) -> bool {
     fn one<T: PartialEq>(x: &Opt<T>, y: &Opt<T>) -> bool {
-        !matches!((x, y), (Opt::Param(_), _) | (_, Opt::Param(_))) && x != y
+        !matches!((x, y), (Opt::Expr(_), _) | (_, Opt::Expr(_))) && x != y
     }
     one(&a.dense_ratio, &b.dense_ratio) || one(&a.term_add, &b.term_add) || one(&a.term_replace, &b.term_replace)
 }

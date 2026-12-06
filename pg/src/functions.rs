@@ -184,6 +184,12 @@ fn paths_hidden(index: &PgRelation, d: &crate::descriptor::Descriptor) -> Hidden
     }
 }
 
+/// Analysis's `field_names` with an alias column named by its alias: how `explain_score` names
+/// a leaf's field.
+pub(crate) fn field_names(index: &PgRelation, d: &crate::descriptor::Descriptor) -> Vec<String> {
+    listed(index, d, Hidden::No)
+}
+
 /// The index's text fields as functions name them (Analysis's `field_names`: `body`, `expr`,
 /// `meta #>> '{k}'`); with its paths hidden, each jsonb column is one entry saying why.
 fn listed(index: &PgRelation, d: &crate::descriptor::Descriptor, hidden: Hidden) -> Vec<String> {
