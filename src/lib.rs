@@ -50,6 +50,8 @@ mod synonym;
 mod value;
 pub use agg::{Agg, AggOutput, AggState, BigSum, Group, Sum};
 pub use analysis::lang::analysis_language;
+/// An analyzer text-form value (`regex=`, `stoplist=`) percent-encoded, for hosts that write text forms.
+pub use analysis::form::pct_encode as encode_analyzer_value;
 pub use analyzer::{field_tokens, Analyzer, ANALYSIS_VERSION};
 pub use collection::Collection;
 pub use exclusion::Exclusion;

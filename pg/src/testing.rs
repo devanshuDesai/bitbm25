@@ -76,7 +76,7 @@ pub(crate) fn assert_matches_oracle(table: &str, column: &str, index: &str, q: &
             .collect()
     });
     let refs: Vec<(u64, &str, bool)> = rows.iter().map(|(id, t)| (*id, t.as_str(), false)).collect();
-    let want = ::bitbm25::oracle::score(&refs, q, o.params, &o.analyzer);
+    let want = ::bitbm25::oracle::score(&refs, q, o.params, &crate::options::field_options(&open_named(index), 0).analyzer);
     let s = ::bitbm25::Search::new(parts_of(index), q.clone()).unwrap();
     ::bitbm25::oracle::check_ranking(&s.top_k(k).unwrap(), &want, k).unwrap_or_else(|e| panic!("{q:?}: {e}"));
     assert_eq!(s.count(&mut ::bitbm25::AllVisible).unwrap(), want.len() as u64, "count {q:?}");
@@ -244,9 +244,10 @@ mod bitbm25 {
         let rows: Vec<(u64, String)> =
             Spi::connect(|c| c.select(&format!("SELECT ctid, {column} FROM {table} WHERE {column} IS NOT NULL"), None, &[]).unwrap().map(|r| (id(&r), r.get::<String>(2).unwrap().unwrap())).collect());
         let o = crate::options::from_relation(&rel);
-        let q = ::bitbm25::Query::parse_tin(&o.analyzer, query).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None }));
+        let a = crate::options::field_options(&rel, 0).analyzer;
+        let q = ::bitbm25::Query::parse_tin(&a, query).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None }));
         let refs: Vec<(u64, &str, bool)> = rows.iter().map(|(i, t)| (*i, t.as_str(), false)).collect();
-        let mut want: Vec<u64> = ::bitbm25::oracle::score(&refs, &q, o.params, &o.analyzer).into_iter().map(|w| w.0).collect();
+        let mut want: Vec<u64> = ::bitbm25::oracle::score(&refs, &q, o.params, &a).into_iter().map(|w| w.0).collect();
         want.sort_unstable();
 
         let text = query.replace('\'', "''");
@@ -473,7 +474,7 @@ mod bitbm25 {
     fn test_search(index: pg_sys::Oid, query: &str, k: i32) -> String {
         let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
         let v = crate::view::open_view(&rel);
-        let q = ::bitbm25::Query::parse_tin(&v.options.analyzer, query).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None }));
+        let q = ::bitbm25::Query::parse_tin(&crate::options::field_options(&rel, 0).analyzer, query).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None }));
         let s = ::bitbm25::Search::new(v.all_parts(), q).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None }));
         let hits = s.top_k(k as usize).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         hits.iter().map(|h| h.0.to_string()).collect::<Vec<_>>().join(",")

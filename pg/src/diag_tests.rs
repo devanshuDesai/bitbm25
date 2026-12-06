@@ -45,24 +45,38 @@ mod unit {
     /// mapping; an id the table doesn't know is `invalid-input`.
     #[test]
     fn engine_ids_mapped() {
-        let engine = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src");
         let mut ids = std::collections::BTreeSet::new();
-        for e in std::fs::read_dir(&engine).unwrap() {
-            let p = e.unwrap().path();
-            if p.extension().is_some_and(|x| x == "rs") {
+        let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src")];
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    dirs.push(p);
+                    continue;
+                }
+                if !p.extension().is_some_and(|x| x == "rs") {
+                    continue;
+                }
                 let text = std::fs::read_to_string(&p).unwrap();
+                let mut lits = Vec::new();
                 for (i, _) in text.match_indices("refuse") {
                     let rest = &text[i + 6..];
                     // refuse(<id literal>, …) or refused(io::ErrorKind::Kind, <id literal>, …); others pass a variable
-                    let lit = rest.strip_prefix("(\"").or_else(|| rest.strip_prefix("d(io::ErrorKind::").and_then(|r| r.split_once(", \"")).map(|(_, r)| r));
-                    if let Some(lit) = lit {
-                        let id = &lit[..lit.find('"').unwrap()];
-                        if id.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
-                            ids.insert(id.to_string());
-                        }
+                    lits.extend(rest.strip_prefix("(\"").or_else(|| rest.strip_prefix("d(io::ErrorKind::").and_then(|r| r.split_once(", \"")).map(|(_, r)| r)));
+                }
+                // Refused { id: <id literal>, … } and error(<id literal>, …) (the analysis piece's)
+                lits.extend(text.match_indices("Refused { id: \"").map(|(i, m)| &text[i + m.len()..]));
+                lits.extend(text.match_indices("error(").filter_map(|(i, m)| text[i + m.len()..].trim_start().strip_prefix('"')));
+                for lit in lits {
+                    let id = &lit[..lit.find('"').unwrap()];
+                    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+                        ids.insert(id.to_string());
                     }
                 }
             }
+        }
+        for id in ["analyzer-config-invalid", "analyzer-not-built", "synonym-rule-invalid", "synonym-argument-invalid", "synonym-too-many-alternatives"] {
+            assert!(ids.contains(id), "the scanner finds {id}");
         }
         assert!(ids.len() > 20, "found {ids:?}");
         for id in &ids {
@@ -77,6 +91,10 @@ mod unit {
             ("merge-memory-budget", "merge-memory-budget", ERRCODE_OUT_OF_MEMORY),
             ("analyzer-config-invalid", "option-invalid", ERRCODE_INVALID_PARAMETER_VALUE),
             ("collection-locked", "internal", ERRCODE_INTERNAL_ERROR),
+            ("analyzer-not-built", "analyzer-not-built", ERRCODE_FEATURE_NOT_SUPPORTED),
+            ("synonym-rule-invalid", "synonym-rule-invalid", ERRCODE_INVALID_PARAMETER_VALUE),
+            ("synonym-argument-invalid", "synonym-argument-invalid", ERRCODE_INVALID_PARAMETER_VALUE),
+            ("synonym-too-many-alternatives", "synonym-too-many-alternatives", ERRCODE_PROGRAM_LIMIT_EXCEEDED),
         ] {
             let (c, o, _) = crate::diag::engine_mapping(id, true);
             assert_eq!((o, c as i32), (ours, code as i32), "{id}");
@@ -87,12 +105,12 @@ mod unit {
 }
 
 #[pgrx::pg_schema]
-mod tests {
+pub(crate) mod tests {
     use pgrx::prelude::*;
 
     /// Runs `sql` in a PL/pgSQL block that catches its error and returns the error's fields:
     /// SQLSTATE, message, detail, hint, context, table, constraint.
-    fn fields(sql: &str) -> Vec<String> {
+    pub(crate) fn fields(sql: &str) -> Vec<String> {
         let block = format!(
             "CREATE OR REPLACE FUNCTION pg_temp.diag() RETURNS text[] LANGUAGE plpgsql AS $f$
              DECLARE s text; m text; d text; h text; c text; t text; k text;

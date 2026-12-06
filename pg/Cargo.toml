@@ -16,6 +16,14 @@ pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
 pg_test = ["bitbm25/oracle"]
 # Calls Postgres's injection points (and adds test-only SQL); needs a server built with them.
 injection_points = ["bitbm25/oracle"]
+# The analysis piece's tokenizers with large data, off by default (spec "Build features"); release
+# packages enable all but lindera-zh (CC-CEDICT is CC BY-SA 4.0: a build with it carries the notice).
+icu = ["bitbm25/icu"]
+jieba = ["bitbm25/jieba"]
+chinese-convert = ["bitbm25/chinese-convert"]
+lindera-zh = ["bitbm25/lindera-zh"]
+lindera-ja = ["bitbm25/lindera-ja"]
+lindera-ko = ["bitbm25/lindera-ko"]
 
 [dependencies]
 bitbm25 = { path = ".." }
