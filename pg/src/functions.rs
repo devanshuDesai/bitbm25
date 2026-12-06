@@ -316,6 +316,9 @@ pub(crate) struct Prepared {
     pub(crate) field: bitbm25::FieldSpec,
     pub(crate) hl: bitbm25::Highlighter,
     pub(crate) bound: Option<BoundField>,
+    /// Whether snippets score by the field's `df`: a bound call whose caller row-level security
+    /// doesn't restrict (the index's df counts every row, hidden ones too: `pg_stats`' rule).
+    pub(crate) uses_df: bool,
 }
 
 /// What a call site's cache was prepared for.
@@ -368,7 +371,7 @@ fn standalone(fcinfo: pg_sys::FunctionCallInfo, query: &str, args: AnalysisArgs)
         let field = standalone_field(&args);
         let q = parse_or_raise(&field, query, None);
         let hl = bitbm25::Highlighter::new(&[q]).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None }));
-        Prepared { field, hl, bound: None }
+        Prepared { field, hl, bound: None, uses_df: false }
     });
     site.prepared.as_ref().expect("prepared")
 }
@@ -593,7 +596,8 @@ fn bound(fcinfo: pg_sys::FunctionCallInfo, to: Bound, args: AnalysisArgs) -> &'s
         }
         let qs: Vec<bitbm25::Query> = queries.iter().flatten().map(|q| parse_or_raise(&b.spec, q, Some((b.heap, index)))).collect();
         let hl = bitbm25::Highlighter::new(&qs).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
-        Prepared { field: b.spec.clone(), hl, bound: Some(b) }
+        let uses_df = !rls_applies(&crate::am::open_bitbm25_index(index));
+        Prepared { field: b.spec.clone(), hl, bound: Some(b), uses_df }
     })
 }
 
@@ -650,7 +654,7 @@ fn standalone_site(fcinfo: pg_sys::FunctionCallInfo, query: &str) -> &'static mu
         let field = standalone_field(&args);
         let q = parse_or_raise(&field, query, None);
         let hl = bitbm25::Highlighter::new(&[q]).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None }));
-        Prepared { field, hl, bound: None }
+        Prepared { field, hl, bound: None, uses_df: false }
     })
 }
 
@@ -663,9 +667,10 @@ fn snippet_site(fcinfo: pg_sys::FunctionCallInfo, query: Option<&str>, bound_to:
 }
 
 /// Each mark's score (R7): standalone, each term counts as `df = 1`; bound, `1/(1+df)` of the
-/// field's terms over every part, each term looked up once per call site (R31).
+/// field's terms over every part, each term looked up once per call site (R31); bound under
+/// row-level security, as standalone (the df would count hidden rows).
 fn scored(site: &mut Site, h: &bitbm25::Highlights) -> Vec<(std::ops::Range<usize>, f32)> {
-    let Some(b) = site.prepared.as_ref().and_then(|p| p.bound.clone()) else { return bitbm25::mark_scores(h, None) };
+    let Some(b) = site.prepared.as_ref().filter(|p| p.uses_df).and_then(|p| p.bound.clone()) else { return bitbm25::mark_scores(h, None) };
     let mut missing: Vec<String> = h.marks.iter().flat_map(|m| &m.terms).filter(|t| !site.df.contains_key(*t)).cloned().collect();
     missing.sort();
     missing.dedup();

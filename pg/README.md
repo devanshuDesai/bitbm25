@@ -309,7 +309,11 @@ times higher, against 0.85 to 0.94 without them, and its cold first query took p
 - A backend lets go of the cache files of merged-away segments when it next opens the index, so
   idle pooled connections can hold deleted files' disk space.
 - BM25 statistics count every row of the table, as any index's statistics do: under row-level
-  security, scores still reflect the terms of rows the policy hides.
+  security, scores still reflect the terms of rows the policy hides. `bitbm25.score()` and
+  `==>` ranking use these whole-index statistics (df, average length), including RLS-hidden rows,
+  as other Postgres search indexes do; functions that print or choose by statistics
+  (`explain_query`, `index_info`, snippets' fragment choice) hide them under row-level security,
+  following `pg_stats`.
 - Under `unicode`, a run of CJK ideographs is split into single ideographs, so a multi-ideograph
   word is a phrase and needs positions; `whitespace` keeps it whole.
 - A writer that runs out of room to record its pages (very many crashed writers since the last

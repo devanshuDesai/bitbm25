@@ -549,6 +549,19 @@ mod bitbm25 {
         crate::functions::snippet_positions(fcinfo, document, limit, offset, None, Some(crate::functions::Bound::of(queries, index, attno, path)))
     }
 
+    /// What the scan does with `query` on one field of `index`: the analysis, the lowered TINQL
+    /// tree, expansions, each term's `df` and weight, statistics; a parse failure as data.
+    #[pg_extern(stable, parallel_safe)]
+    fn explain_query(index: pgrx::PgRelation, query: &str, field: default!(Option<&str>, "NULL"), path: default!(Option<pgrx::Array<&str>>, "NULL")) -> pgrx::JsonB {
+        crate::inspect::explain_query(index, query, field, path)
+    }
+
+    /// The docs page of error `id` (as installed); for an unknown id, every id.
+    #[pg_extern(stable, parallel_safe, strict)]
+    fn explain_error(id: &str) -> String {
+        crate::inspect::explain_error(id)
+    }
+
     /// `term` as TINQL: unchanged when it reads as one plain term, else quoted (TIN's
     /// `tin.maybe_quote`).
     #[pg_extern(immutable, parallel_safe, strict)]
@@ -556,3 +569,12 @@ mod bitbm25 {
         bitbm25::quote_term(term)
     }
 }
+
+// `explain_query`'s twin for people: the same content as indented text (ruling R27).
+extension_sql!(
+    "CREATE FUNCTION bitbm25.explain_query_text(index regclass, query text, field text DEFAULT NULL, path text[] DEFAULT NULL)
+       RETURNS text STABLE PARALLEL SAFE LANGUAGE sql
+       AS 'SELECT jsonb_pretty(bitbm25.explain_query($1, $2, $3, $4))';",
+    name = "explain_query_text",
+    requires = [explain_query]
+);

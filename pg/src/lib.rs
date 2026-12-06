@@ -27,6 +27,7 @@ mod functions_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod shape_tests;
 mod ids;
+mod inspect;
 mod inject;
 mod options;
 mod pending;

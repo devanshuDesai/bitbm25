@@ -1,6 +1,27 @@
 //! Piece 4, part A (`docs/superpowers/specs/2026-12-04-functions-design.md`): the SQL functions'
 //! surface: tokenize and maybe_quote, highlights (standalone and bound), snippets, inspection.
 
+#[cfg(test)]
+mod unit {
+    /// `explain_error`'s pages are exactly the files of `docs/errors` (README aside), each with
+    /// the file's text.
+    #[test]
+    fn explain_error_pages() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/errors");
+        let mut files: Vec<(String, String)> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "md") && p.file_name().unwrap() != "README.md")
+            .map(|p| (p.file_stem().unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&p).unwrap()))
+            .collect();
+        files.sort();
+        let mut pages: Vec<(String, String)> = crate::inspect::ERROR_PAGES.iter().map(|(i, t)| (i.to_string(), t.to_string())).collect();
+        pages.sort();
+        assert_eq!(pages.iter().map(|p| &p.0).collect::<Vec<_>>(), files.iter().map(|f| &f.0).collect::<Vec<_>>());
+        assert_eq!(pages, files);
+    }
+}
+
 #[pgrx::pg_schema]
 mod tests {
     use pgrx::prelude::*;
@@ -512,6 +533,33 @@ mod tests {
         assert_eq!(runs("SELECT bitbm25.snippet('common xxxxxxxxxx yyyyyyyyyy rare', max_num_chars => 10, query => 'rare OR common')"), "<b>common</b>", "standalone: equal scores, the first");
     }
 
+    /// Under row-level security a bound snippet scores as a standalone one (`df = 1` per term):
+    /// the index's df counts rows the caller can't see (security review, the dispatcher's
+    /// ruling).
+    #[pg_test]
+    fn snippet_rls_scores_without_df() {
+        Spi::run(
+            "CREATE TABLE sh (id int, body text);
+             INSERT INTO sh SELECT g, 'common filler' FROM generate_series(1, 99) g;
+             INSERT INTO sh VALUES (100, 'common xxxxxxxxxx yyyyyyyyyy rare');
+             CREATE INDEX sh_idx ON sh USING bitbm25 (body);
+             ALTER TABLE sh ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY sh_one ON sh FOR SELECT USING (id = 100);
+             CREATE ROLE fn_sh; GRANT USAGE ON SCHEMA public TO fn_sh; GRANT SELECT ON sh TO fn_sh",
+        )
+        .unwrap();
+        let bound = "SELECT bitbm25.snippet(body, max_num_chars => 10) FROM sh WHERE body ==> 'rare OR common' AND id = 100";
+        let positions = "SELECT bitbm25.snippet_positions(body)::text FROM sh WHERE body ==> 'rare OR common' AND id = 100";
+        assert_eq!(runs(bound), "<b>rare</b>", "the owner scores with df");
+        Spi::run("SET ROLE fn_sh").unwrap();
+        let standalone = runs("SELECT bitbm25.snippet(body, max_num_chars => 10, query => 'rare OR common') FROM sh WHERE id = 100");
+        assert_eq!(standalone, "<b>common</b>");
+        assert_eq!(runs(bound), standalone, "hidden rows' df choose nothing");
+        let standalone_pos = runs("SELECT bitbm25.snippet_positions(body, query => 'rare OR common')::text FROM sh WHERE id = 100");
+        assert_eq!(runs(positions), standalone_pos);
+        Spi::run("RESET ROLE").unwrap();
+    }
+
     #[pg_test]
     fn snippet_option_invalid() {
         for sql in [
@@ -528,6 +576,117 @@ mod tests {
     #[pg_test]
     fn snippet_fuzzy_marked() {
         assert_eq!(text("SELECT bitbm25.snippet('apple', query => 'aple~1')").unwrap(), "<b>apple</b>");
+    }
+
+    // ---- Task A11: explain_query, explain_error ----
+
+    fn jsonb(sql: &str) -> serde_json::Value {
+        Spi::get_one::<pgrx::JsonB>(sql).unwrap().unwrap().0
+    }
+
+    /// Every `kind` in an explain_query tree.
+    fn kinds(n: &serde_json::Value, out: &mut Vec<String>) {
+        out.push(n["kind"].as_str().unwrap().to_string());
+        for k in n["kids"].as_array().unwrap() {
+            kinds(k, out);
+        }
+    }
+
+    #[pg_test]
+    fn explain_query_keys() {
+        bound_tables();
+        Spi::run("INSERT INTO docs VALUES (2, 'applesauce'), (3, 'apply now and apples'), (4, 'banana')").unwrap();
+        let e = jsonb("SELECT bitbm25.explain_query('docs_idx', 'apple OR appl*', 'body')");
+        let rel = crate::testing::open_named("docs_idx");
+        let d = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
+        assert_eq!(e["analysis"]["index_analyzer"], serde_json::json!(d.base.fields[0].analyzer), "{e}");
+        assert_eq!(e["tree"]["kind"], "or", "{e}");
+        let x = e["expansions"].as_array().unwrap();
+        assert_eq!(x.len(), 1, "{e}");
+        let want = Spi::get_one::<i64>("SELECT count(DISTINCT token) FROM docs, bitbm25.tokenize(body, 'docs_idx', 'body') WHERE token LIKE 'appl%'").unwrap().unwrap();
+        assert_eq!(x[0]["count"], serde_json::json!(want), "{e}");
+        let df = Spi::get_one::<i64>("SELECT count(*) FROM docs WHERE body ==> 'apple'").unwrap().unwrap();
+        assert_eq!(e["terms"][0]["df"], serde_json::json!(df), "{e}");
+        for k in ["index", "field", "query", "stats"] {
+            assert!(!e[k].is_null(), "{k}: {e}");
+        }
+    }
+
+    #[pg_test]
+    fn explain_query_every_node_kind() {
+        bound_tables();
+        for (q, want) in [
+            ("apple", &["term"][..]),
+            ("\"fuji apple\"", &["phrase"]),
+            ("apple~1", &["fuzzy"]),
+            ("inter*", &["unscored", "prefix"]),
+            ("*tion", &["unscored", "regex"]),
+            ("MATCHES ap.*", &["unscored", "regex"]),
+            ("[a TO c]", &["unscored", "range"]),
+            ("*", &["unscored", "any_term"]),
+            ("a NEAR/3 b", &["span", "gaps", "unordered"]),
+            ("a THEN/3 b", &["span", "gaps", "ordered"]),
+            ("(a THEN/1 b) WITHIN 5", &["span", "max_width"]),
+            ("a BEFORE b", &["span", "before"]),
+            ("a AFTER b", &["span", "after"]),
+            ("a ENCLOSES b", &["span", "containing"]),
+            ("a ENCLOSED BY b", &["span", "contained_by"]),
+            ("a OVERLAPPING b", &["span", "overlapping"]),
+            ("a NOT ENCLOSES b", &["span", "not_containing"]),
+            ("a NOT ENCLOSED BY b", &["span", "not_contained_by"]),
+            ("a NOT OVERLAPPING b", &["span", "non_overlapping"]),
+            ("a IN FIRST 3 WORDS", &["span", "window"]),
+        ] {
+            let e = jsonb(&format!("SELECT bitbm25.explain_query('docs_idx', {}, 'body')", pgrx::spi::quote_literal(q)));
+            let mut got = Vec::new();
+            kinds(&e["tree"], &mut got);
+            for k in want {
+                assert!(got.iter().any(|g| g == k), "{q}: no {k} in {got:?}");
+            }
+        }
+    }
+
+    #[pg_test]
+    fn explain_query_syntax_error_is_data() {
+        bound_tables();
+        let e = jsonb("SELECT bitbm25.explain_query('docs_idx', 'apple AND )', 'body')");
+        let b = crate::functions::resolve_field(Spi::get_one::<pg_sys::Oid>("SELECT 'docs_idx'::regclass::oid").unwrap().unwrap(), Some("body"), None);
+        let err = crate::tinql::parse(&b.spec, "apple AND )").unwrap_err();
+        let Some(bitbm25::Diagnostic::Refused { span: Some(span), .. }) = bitbm25::diagnostic(&err) else { panic!("{err}") };
+        assert_eq!(e["error"]["id"], "query-syntax", "{e}");
+        assert_eq!(e["error"]["span"], serde_json::json!([span.start, span.end]), "{e}");
+        assert!(e["error"]["message"].is_string() && e["error"]["hint"].is_string(), "{e}");
+    }
+
+    #[pg_test]
+    fn explain_query_text_twin() {
+        bound_tables();
+        let (a, b) = Spi::get_two::<String, String>("SELECT bitbm25.explain_query_text('docs_idx', 'apple', 'body'), jsonb_pretty(bitbm25.explain_query('docs_idx', 'apple', 'body'))").unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[pg_test]
+    fn explain_error_values() {
+        let page = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/errors/highlight-no-query.md")).unwrap();
+        assert_eq!(text("SELECT bitbm25.explain_error('highlight-no-query')").unwrap(), page);
+        let list = text("SELECT bitbm25.explain_error('nope')").unwrap();
+        let ids: Vec<&str> = list.lines().collect();
+        let mut sorted = ids.clone();
+        sorted.sort();
+        assert_eq!(ids, sorted);
+        assert!(ids.contains(&"highlight-no-query") && ids.contains(&"query-syntax"), "{list}");
+    }
+
+    #[pg_test]
+    fn rls_hides_explain_query_statistics() {
+        rls_table();
+        Spi::run("SET ROLE fn_rls").unwrap();
+        let e = jsonb("SELECT bitbm25.explain_query('ri', 'sec* OR open', 'body')");
+        assert_eq!(e["hidden"], "row-level security", "{e}");
+        assert!(e["expansions"][0]["first"].is_null() && e["terms"][0]["df"].is_null() && e["stats"].is_null(), "{e}");
+        Spi::run("RESET ROLE").unwrap();
+        let e = jsonb("SELECT bitbm25.explain_query('ri', 'sec* OR open', 'body')");
+        assert!(e["hidden"].is_null() && e["expansions"][0]["first"].is_array(), "the owner sees them: {e}");
     }
 
     /// A plain statement's plan is what it was before this piece (the binding key masked).
