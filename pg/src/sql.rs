@@ -5,13 +5,17 @@ use pgrx::prelude::*;
 #[allow(unused_imports)] // named in `requires` below
 use crate::am::bitbm25_handler;
 
+/// The operator's HINT when something calls it: an index answers `==>` only in a WHERE clause
+/// (or a join's ON), so a match wanted elsewhere moves into a subquery's WHERE.
+const OUTSIDE_QUALS_HINT: &str = "Use ==> in a WHERE clause on a column a bitbm25 index covers: CREATE INDEX ON <table> USING bitbm25 (<column>). For a match outside WHERE (a select-list column, ORDER BY, HAVING, RETURNING), search in a subquery's WHERE instead: EXISTS (SELECT 1 FROM t t2 WHERE t2.id = t.id AND t2.col ==> <query>).";
+
 /// `text ==> text`: whether the text matches the query. It is answered only by a bitbm25 scan,
 /// which the planner hook makes the only plan for it; called anywhere else, it is an error.
 #[pg_operator(stable, parallel_unsafe)]
 #[opname(==>)]
 fn bitbm25_match(_document: &str, _query: &str) -> bool {
     crate::diag::Diag::new("operator-without-index", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "==> can only be used with a bitbm25 index scan")
-        .hint("Use ==> in a WHERE clause on a column a bitbm25 index covers: CREATE INDEX ON <table> USING bitbm25 (<column>).")
+        .hint(OUTSIDE_QUALS_HINT)
         .raise()
 }
 
@@ -21,7 +25,7 @@ fn bitbm25_match(_document: &str, _query: &str) -> bool {
 #[opname(==>)]
 fn bitbm25_match_array(_document: pgrx::Array<&str>, _query: &str) -> bool {
     crate::diag::Diag::new("operator-without-index", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "==> can only be used with a bitbm25 index scan")
-        .hint("Use ==> in a WHERE clause on a column a bitbm25 index covers: CREATE INDEX ON <table> USING bitbm25 (<column>).")
+        .hint(OUTSIDE_QUALS_HINT)
         .raise()
 }
 

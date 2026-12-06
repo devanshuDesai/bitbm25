@@ -39,6 +39,8 @@ mod plan_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod plan7_tests;
 #[cfg(any(test, feature = "pg_test"))]
+mod query_shape_tests;
+#[cfg(any(test, feature = "pg_test"))]
 mod tree_tests;
 mod page;
 #[cfg(any(test, feature = "pg_test"))]
