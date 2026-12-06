@@ -467,6 +467,69 @@ mod tests {
         assert_eq!(runs(&sql), "apple pie");
     }
 
+    // ---- Task A10: snippets ----
+
+    #[pg_test]
+    fn snippet_window_and_escape() {
+        let got = text("SELECT bitbm25.snippet('a < b ' || repeat('x ', 100) || 'apple', max_num_chars => 20, query => 'apple')");
+        assert_eq!(got.unwrap(), "x x x <b>apple</b>");
+        assert_eq!(text("SELECT bitbm25.snippet('<i>apple</i>', query => 'apple')").unwrap(), "&lt;i&gt;<b>apple</b>&lt;/i");
+    }
+
+    #[pg_test]
+    fn snippet_null_when_unmatched() {
+        assert_eq!(text("SELECT bitbm25.snippet('pear', query => 'apple')"), None);
+        assert_eq!(text("SELECT bitbm25.snippet_positions('pear', query => 'apple')::text"), None);
+        assert_eq!(text("SELECT bitbm25.snippets('pear', query => 'apple')::text").unwrap(), "{}");
+    }
+
+    #[pg_test]
+    fn snippets_limit_offset_sort() {
+        // 600 bytes: apple at 0, 200 and 400 (`apple apple` there)
+        let doc = "'apple ' || repeat('y', 193) || ' apple ' || repeat('z', 192) || ' apple apple ' || repeat('w', 186)";
+        let all: Vec<Option<String>> = Spi::get_one(&format!("SELECT bitbm25.snippets({doc}, max_num_chars => 50, query => 'apple')")).unwrap().unwrap();
+        assert_eq!(all.len(), 3, "{all:?}");
+        assert_eq!(all[0].as_deref(), Some("<b>apple</b> <b>apple</b>"), "the best (two marks) first: {all:?}");
+        let by_pos: Vec<Option<String>> = Spi::get_one(&format!("SELECT bitbm25.snippets({doc}, max_num_chars => 50, sort_by => 'position', query => 'apple')")).unwrap().unwrap();
+        assert_eq!(by_pos[2], all[0], "text order: {by_pos:?}");
+        let second: Vec<Option<String>> = Spi::get_one(&format!("SELECT bitbm25.snippets({doc}, max_num_chars => 50, \"offset\" => 1, \"limit\" => 1, query => 'apple')")).unwrap().unwrap();
+        assert_eq!(second, all[1..2], "the second best only");
+    }
+
+    #[pg_test]
+    fn snippet_positions_values() {
+        assert_eq!(text("SELECT bitbm25.snippet_positions('I like apples and apple pie', query => 'apple')::text").unwrap(), "{{18,23}}");
+        bound_tables();
+        Spi::run("INSERT INTO docs VALUES (3, 'I like apples and apple pie')").unwrap();
+        assert_eq!(runs("SELECT bitbm25.snippet_positions(body)::text FROM docs WHERE body ==> 'apple' AND id = 3"), "{{7,13},{18,23}}");
+        assert_eq!(runs("SELECT bitbm25.snippet_positions(body, \"offset\" => 1)::text FROM docs WHERE body ==> 'apple' AND id = 3"), "{{18,23}}");
+    }
+
+    #[pg_test]
+    fn snippet_bound_uses_df() {
+        Spi::run("CREATE TABLE sd (id int, body text); INSERT INTO sd SELECT g, 'common filler' FROM generate_series(1, 99) g; INSERT INTO sd VALUES (100, 'common xxxxxxxxxx yyyyyyyyyy rare'); CREATE INDEX sd_idx ON sd USING bitbm25 (body)").unwrap();
+        assert_eq!(runs("SELECT bitbm25.snippet(body, max_num_chars => 10) FROM sd WHERE body ==> 'rare OR common' AND id = 100"), "<b>rare</b>");
+        assert_eq!(runs("SELECT bitbm25.snippet('common xxxxxxxxxx yyyyyyyyyy rare', max_num_chars => 10, query => 'rare OR common')"), "<b>common</b>", "standalone: equal scores, the first");
+    }
+
+    #[pg_test]
+    fn snippet_option_invalid() {
+        for sql in [
+            "SELECT bitbm25.snippet('apple', max_num_chars => 0, query => 'apple')",
+            "SELECT bitbm25.snippets('apple', \"limit\" => -1, query => 'apple')",
+            "SELECT bitbm25.snippets('apple', sort_by => 'x', query => 'apple')",
+        ] {
+            let f = fields(sql);
+            assert_eq!((f[0].as_str(), id_of(&f)), ("22023", "snippet-option-invalid"), "{sql}: {f:?}");
+            assert!(!f[2].is_empty(), "the DETAIL names the valid values: {f:?}");
+        }
+    }
+
+    #[pg_test]
+    fn snippet_fuzzy_marked() {
+        assert_eq!(text("SELECT bitbm25.snippet('apple', query => 'aple~1')").unwrap(), "<b>apple</b>");
+    }
+
     /// A plain statement's plan is what it was before this piece (the binding key masked).
     #[pg_test]
     fn plain_plan_unchanged() {

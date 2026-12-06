@@ -361,7 +361,7 @@ mod bitbm25 {
         trim: Option<bool>,
         fcinfo: pg_sys::FunctionCallInfo,
     ) -> Option<String> {
-        crate::functions::highlight_bound(fcinfo, document, begin_tag, end_tag, queries, index, attno, path, crate::functions::AnalysisArgs([tokenizer.map(|v| v.to_string()), case_folding.map(|v| v.to_string()), accent_folding.map(|v| v.to_string()), long_tokens.map(|v| v.to_string()), max_token_bytes.map(|v| v.to_string()), graphemes.map(|v| v.to_string()), position_gaps.map(|v| v.to_string()), stemmer.map(|v| v.to_string()), regex_pattern.map(|v| v.to_string()), ngram_min.map(|v| v.to_string()), ngram_max.map(|v| v.to_string()), ngram_prefix_only.map(|v| v.to_string()), token_chars.map(|v| v.to_string()), jieba_search_mode.map(|v| v.to_string()), chinese_convert.map(|v| v.to_string()), lindera_nfkc.map(|v| v.to_string()), lindera_reading_form.map(|v| v.to_string()), lindera_keep_whitespace.map(|v| v.to_string()), stopwords.map(|v| v.to_string()), stopword_list.map(|v| v.to_string()), min_token_bytes.map(|v| v.to_string()), alpha_num_only.map(|v| v.to_string()), trim.map(|v| v.to_string())]))
+        crate::functions::highlight_bound(fcinfo, document, begin_tag, end_tag, crate::functions::Bound::of(queries, index, attno, path), crate::functions::AnalysisArgs([tokenizer.map(|v| v.to_string()), case_folding.map(|v| v.to_string()), accent_folding.map(|v| v.to_string()), long_tokens.map(|v| v.to_string()), max_token_bytes.map(|v| v.to_string()), graphemes.map(|v| v.to_string()), position_gaps.map(|v| v.to_string()), stemmer.map(|v| v.to_string()), regex_pattern.map(|v| v.to_string()), ngram_min.map(|v| v.to_string()), ngram_max.map(|v| v.to_string()), ngram_prefix_only.map(|v| v.to_string()), token_chars.map(|v| v.to_string()), jieba_search_mode.map(|v| v.to_string()), chinese_convert.map(|v| v.to_string()), lindera_nfkc.map(|v| v.to_string()), lindera_reading_form.map(|v| v.to_string()), lindera_keep_whitespace.map(|v| v.to_string()), stopwords.map(|v| v.to_string()), stopword_list.map(|v| v.to_string()), min_token_bytes.map(|v| v.to_string()), alpha_num_only.map(|v| v.to_string()), trim.map(|v| v.to_string())]))
     }
 
     #[pg_extern(stable, parallel_safe, name = "highlight_bound")]
@@ -399,7 +399,7 @@ mod bitbm25 {
         trim: Option<bool>,
         fcinfo: pg_sys::FunctionCallInfo,
     ) -> Option<Vec<Option<String>>> {
-        crate::functions::highlight_bound_array(fcinfo, document, begin_tag, end_tag, queries, index, attno, path, crate::functions::AnalysisArgs([tokenizer.map(|v| v.to_string()), case_folding.map(|v| v.to_string()), accent_folding.map(|v| v.to_string()), long_tokens.map(|v| v.to_string()), max_token_bytes.map(|v| v.to_string()), graphemes.map(|v| v.to_string()), position_gaps.map(|v| v.to_string()), stemmer.map(|v| v.to_string()), regex_pattern.map(|v| v.to_string()), ngram_min.map(|v| v.to_string()), ngram_max.map(|v| v.to_string()), ngram_prefix_only.map(|v| v.to_string()), token_chars.map(|v| v.to_string()), jieba_search_mode.map(|v| v.to_string()), chinese_convert.map(|v| v.to_string()), lindera_nfkc.map(|v| v.to_string()), lindera_reading_form.map(|v| v.to_string()), lindera_keep_whitespace.map(|v| v.to_string()), stopwords.map(|v| v.to_string()), stopword_list.map(|v| v.to_string()), min_token_bytes.map(|v| v.to_string()), alpha_num_only.map(|v| v.to_string()), trim.map(|v| v.to_string())]))
+        crate::functions::highlight_bound_array(fcinfo, document, begin_tag, end_tag, crate::functions::Bound::of(queries, index, attno, path), crate::functions::AnalysisArgs([tokenizer.map(|v| v.to_string()), case_folding.map(|v| v.to_string()), accent_folding.map(|v| v.to_string()), long_tokens.map(|v| v.to_string()), max_token_bytes.map(|v| v.to_string()), graphemes.map(|v| v.to_string()), position_gaps.map(|v| v.to_string()), stemmer.map(|v| v.to_string()), regex_pattern.map(|v| v.to_string()), ngram_min.map(|v| v.to_string()), ngram_max.map(|v| v.to_string()), ngram_prefix_only.map(|v| v.to_string()), token_chars.map(|v| v.to_string()), jieba_search_mode.map(|v| v.to_string()), chinese_convert.map(|v| v.to_string()), lindera_nfkc.map(|v| v.to_string()), lindera_reading_form.map(|v| v.to_string()), lindera_keep_whitespace.map(|v| v.to_string()), stopwords.map(|v| v.to_string()), stopword_list.map(|v| v.to_string()), min_token_bytes.map(|v| v.to_string()), alpha_num_only.map(|v| v.to_string()), trim.map(|v| v.to_string())]))
     }
 
     #[pg_extern(stable, parallel_safe)]
@@ -436,7 +436,7 @@ mod bitbm25 {
         trim: Option<bool>,
         fcinfo: pg_sys::FunctionCallInfo,
     ) -> Option<String> {
-        crate::functions::highlight_ansi_bound(fcinfo, document, wrap_to, queries, index, attno, path, crate::functions::AnalysisArgs([tokenizer.map(|v| v.to_string()), case_folding.map(|v| v.to_string()), accent_folding.map(|v| v.to_string()), long_tokens.map(|v| v.to_string()), max_token_bytes.map(|v| v.to_string()), graphemes.map(|v| v.to_string()), position_gaps.map(|v| v.to_string()), stemmer.map(|v| v.to_string()), regex_pattern.map(|v| v.to_string()), ngram_min.map(|v| v.to_string()), ngram_max.map(|v| v.to_string()), ngram_prefix_only.map(|v| v.to_string()), token_chars.map(|v| v.to_string()), jieba_search_mode.map(|v| v.to_string()), chinese_convert.map(|v| v.to_string()), lindera_nfkc.map(|v| v.to_string()), lindera_reading_form.map(|v| v.to_string()), lindera_keep_whitespace.map(|v| v.to_string()), stopwords.map(|v| v.to_string()), stopword_list.map(|v| v.to_string()), min_token_bytes.map(|v| v.to_string()), alpha_num_only.map(|v| v.to_string()), trim.map(|v| v.to_string())]))
+        crate::functions::highlight_ansi_bound(fcinfo, document, wrap_to, crate::functions::Bound::of(queries, index, attno, path), crate::functions::AnalysisArgs([tokenizer.map(|v| v.to_string()), case_folding.map(|v| v.to_string()), accent_folding.map(|v| v.to_string()), long_tokens.map(|v| v.to_string()), max_token_bytes.map(|v| v.to_string()), graphemes.map(|v| v.to_string()), position_gaps.map(|v| v.to_string()), stemmer.map(|v| v.to_string()), regex_pattern.map(|v| v.to_string()), ngram_min.map(|v| v.to_string()), ngram_max.map(|v| v.to_string()), ngram_prefix_only.map(|v| v.to_string()), token_chars.map(|v| v.to_string()), jieba_search_mode.map(|v| v.to_string()), chinese_convert.map(|v| v.to_string()), lindera_nfkc.map(|v| v.to_string()), lindera_reading_form.map(|v| v.to_string()), lindera_keep_whitespace.map(|v| v.to_string()), stopwords.map(|v| v.to_string()), stopword_list.map(|v| v.to_string()), min_token_bytes.map(|v| v.to_string()), alpha_num_only.map(|v| v.to_string()), trim.map(|v| v.to_string())]))
     }
 
     #[pg_extern(stable, parallel_safe)]
@@ -472,7 +472,81 @@ mod bitbm25 {
         trim: Option<bool>,
         fcinfo: pg_sys::FunctionCallInfo,
     ) -> Option<pgrx::JsonB> {
-        crate::functions::highlight_info_bound(fcinfo, document, queries, index, attno, path, crate::functions::AnalysisArgs([tokenizer.map(|v| v.to_string()), case_folding.map(|v| v.to_string()), accent_folding.map(|v| v.to_string()), long_tokens.map(|v| v.to_string()), max_token_bytes.map(|v| v.to_string()), graphemes.map(|v| v.to_string()), position_gaps.map(|v| v.to_string()), stemmer.map(|v| v.to_string()), regex_pattern.map(|v| v.to_string()), ngram_min.map(|v| v.to_string()), ngram_max.map(|v| v.to_string()), ngram_prefix_only.map(|v| v.to_string()), token_chars.map(|v| v.to_string()), jieba_search_mode.map(|v| v.to_string()), chinese_convert.map(|v| v.to_string()), lindera_nfkc.map(|v| v.to_string()), lindera_reading_form.map(|v| v.to_string()), lindera_keep_whitespace.map(|v| v.to_string()), stopwords.map(|v| v.to_string()), stopword_list.map(|v| v.to_string()), min_token_bytes.map(|v| v.to_string()), alpha_num_only.map(|v| v.to_string()), trim.map(|v| v.to_string())]))
+        crate::functions::highlight_info_bound(fcinfo, document, crate::functions::Bound::of(queries, index, attno, path), crate::functions::AnalysisArgs([tokenizer.map(|v| v.to_string()), case_folding.map(|v| v.to_string()), accent_folding.map(|v| v.to_string()), long_tokens.map(|v| v.to_string()), max_token_bytes.map(|v| v.to_string()), graphemes.map(|v| v.to_string()), position_gaps.map(|v| v.to_string()), stemmer.map(|v| v.to_string()), regex_pattern.map(|v| v.to_string()), ngram_min.map(|v| v.to_string()), ngram_max.map(|v| v.to_string()), ngram_prefix_only.map(|v| v.to_string()), token_chars.map(|v| v.to_string()), jieba_search_mode.map(|v| v.to_string()), chinese_convert.map(|v| v.to_string()), lindera_nfkc.map(|v| v.to_string()), lindera_reading_form.map(|v| v.to_string()), lindera_keep_whitespace.map(|v| v.to_string()), stopwords.map(|v| v.to_string()), stopword_list.map(|v| v.to_string()), min_token_bytes.map(|v| v.to_string()), alpha_num_only.map(|v| v.to_string()), trim.map(|v| v.to_string())]))
+    }
+
+    /// The best fragment of `document` with `start_tag`/`end_tag` around its marks, HTML-escaped
+    /// as pg_search's `pdb.snippet` (Tantivy's fragments, `max_num_chars` in bytes); NULL when
+    /// nothing matches.
+    #[pg_extern(stable, parallel_safe)]
+    fn snippet(
+        document: Option<&str>,
+        start_tag: default!(Option<&str>, "'<b>'"),
+        end_tag: default!(Option<&str>, "'</b>'"),
+        max_num_chars: default!(Option<i32>, 150),
+        query: default!(Option<&str>, "NULL"),
+        fcinfo: pg_sys::FunctionCallInfo,
+    ) -> Option<String> {
+        crate::functions::snippet(fcinfo, document, start_tag, end_tag, max_num_chars, query, None)
+    }
+
+    /// `snippet`'s fragments, best first (`sort_by => 'score'`) or in document order
+    /// (`'position'`), then `offset` and `limit` (`limit => 0`: all), as `pdb.snippets`.
+    #[pg_extern(stable, parallel_safe)]
+    #[allow(clippy::too_many_arguments)]
+    fn snippets(
+        document: Option<&str>,
+        start_tag: default!(Option<&str>, "'<b>'"),
+        end_tag: default!(Option<&str>, "'</b>'"),
+        max_num_chars: default!(Option<i32>, 150),
+        limit: default!(Option<i32>, 5),
+        offset: default!(Option<i32>, 0),
+        sort_by: default!(Option<&str>, "'score'"),
+        query: default!(Option<&str>, "NULL"),
+        fcinfo: pg_sys::FunctionCallInfo,
+    ) -> Option<Vec<String>> {
+        crate::functions::snippets(fcinfo, document, start_tag, end_tag, max_num_chars, limit, offset, sort_by, query, None)
+    }
+
+    /// Every mark of `document` as `{{start, end}, ..}` byte offsets (half-open), after `offset`
+    /// and `limit`; NULL with none.
+    #[pg_extern(sql = "CREATE FUNCTION bitbm25.snippet_positions(document text, \"limit\" int DEFAULT NULL, \"offset\" int DEFAULT NULL, query text DEFAULT NULL) RETURNS int[] STABLE PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', '@FUNCTION_NAME@';")]
+    fn snippet_positions(document: Option<&str>, limit: Option<i32>, offset: Option<i32>, query: Option<&str>, fcinfo: pg_sys::FunctionCallInfo) -> Option<pgrx::AnyArray> {
+        crate::functions::snippet_positions(fcinfo, document, limit, offset, query, None)
+    }
+
+    /// `snippet` bound to the statement's `==>` (internal).
+    #[pg_extern(stable, parallel_safe)]
+    #[allow(clippy::too_many_arguments)]
+    fn snippet_bound(document: Option<&str>, start_tag: Option<&str>, end_tag: Option<&str>, max_num_chars: Option<i32>, queries: Option<pgrx::Array<&str>>, index: Option<pg_sys::Oid>, attno: Option<i16>, path: Option<pgrx::Array<&str>>, fcinfo: pg_sys::FunctionCallInfo) -> Option<String> {
+        crate::functions::snippet(fcinfo, document, start_tag, end_tag, max_num_chars, None, Some(crate::functions::Bound::of(queries, index, attno, path)))
+    }
+
+    /// `snippets` bound to the statement's `==>` (internal).
+    #[pg_extern(stable, parallel_safe)]
+    #[allow(clippy::too_many_arguments)]
+    fn snippets_bound(
+        document: Option<&str>,
+        start_tag: Option<&str>,
+        end_tag: Option<&str>,
+        max_num_chars: Option<i32>,
+        limit: Option<i32>,
+        offset: Option<i32>,
+        sort_by: Option<&str>,
+        queries: Option<pgrx::Array<&str>>,
+        index: Option<pg_sys::Oid>,
+        attno: Option<i16>,
+        path: Option<pgrx::Array<&str>>,
+        fcinfo: pg_sys::FunctionCallInfo,
+    ) -> Option<Vec<String>> {
+        crate::functions::snippets(fcinfo, document, start_tag, end_tag, max_num_chars, limit, offset, sort_by, None, Some(crate::functions::Bound::of(queries, index, attno, path)))
+    }
+
+    /// `snippet_positions` bound to the statement's `==>` (internal).
+    #[pg_extern(sql = "CREATE FUNCTION bitbm25.snippet_positions_bound(document text, \"limit\" int, \"offset\" int, queries text[], index oid, attno int2, path text[]) RETURNS int[] STABLE PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', '@FUNCTION_NAME@';")]
+    #[allow(clippy::too_many_arguments)]
+    fn snippet_positions_bound(document: Option<&str>, limit: Option<i32>, offset: Option<i32>, queries: Option<pgrx::Array<&str>>, index: Option<pg_sys::Oid>, attno: Option<i16>, path: Option<pgrx::Array<&str>>, fcinfo: pg_sys::FunctionCallInfo) -> Option<pgrx::AnyArray> {
+        crate::functions::snippet_positions(fcinfo, document, limit, offset, None, Some(crate::functions::Bound::of(queries, index, attno, path)))
     }
 
     /// `term` as TINQL: unchanged when it reads as one plain term, else quoted (TIN's

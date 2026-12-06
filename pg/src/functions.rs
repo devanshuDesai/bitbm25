@@ -556,11 +556,26 @@ pub(crate) fn bound_field(index: pg_sys::Oid, attno: i16, path: Option<Vec<Strin
     }
 }
 
+/// A `_bound` twin's binding arguments: the statement's query texts, and the index column (and
+/// jsonb path) the document is.
+pub(crate) struct Bound {
+    pub(crate) queries: Vec<Option<String>>,
+    pub(crate) index: Option<pg_sys::Oid>,
+    pub(crate) attno: Option<i16>,
+    pub(crate) path: Option<Vec<String>>,
+}
+
+impl Bound {
+    pub(crate) fn of(queries: Option<pgrx::Array<&str>>, index: Option<pg_sys::Oid>, attno: Option<i16>, path: Option<pgrx::Array<&str>>) -> Bound {
+        let queries = queries.map(|a| a.iter().map(|q| q.map(str::to_string)).collect()).unwrap_or_default();
+        Bound { queries, index, attno, path: path.map(|p| text_elements(&p, "path")) }
+    }
+}
+
 /// A bound call's preparation: its field's analysis (options must equal the field's, R25), its
 /// non-NULL queries parsed with the field's search analyzer (R20, R21), one matcher each.
-fn bound(fcinfo: pg_sys::FunctionCallInfo, queries: Option<pgrx::Array<&str>>, index: Option<pg_sys::Oid>, attno: Option<i16>, path: Option<pgrx::Array<&str>>, args: AnalysisArgs) -> &'static mut Site {
-    let queries: Vec<Option<String>> = queries.map(|a| a.iter().map(|q| q.map(str::to_string)).collect()).unwrap_or_default();
-    let path = path.map(|p| text_elements(&p, "path"));
+fn bound(fcinfo: pg_sys::FunctionCallInfo, to: Bound, args: AnalysisArgs) -> &'static mut Site {
+    let Bound { queries, index, attno, path } = to;
     let (index, attno) = (index.unwrap_or(pg_sys::InvalidOid), attno.unwrap_or(0));
     let key = Key::Bound { queries: queries.clone(), index, attno, path: path.clone(), args: args.clone() };
     site(fcinfo, key, || {
@@ -583,31 +598,157 @@ fn bound(fcinfo: pg_sys::FunctionCallInfo, queries: Option<pgrx::Array<&str>>, i
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn highlight_bound(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, begin: Option<&str>, end: Option<&str>, queries: Option<pgrx::Array<&str>>, index: Option<pg_sys::Oid>, attno: Option<i16>, path: Option<pgrx::Array<&str>>, args: AnalysisArgs) -> Option<String> {
+pub(crate) fn highlight_bound(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, begin: Option<&str>, end: Option<&str>, to: Bound, args: AnalysisArgs) -> Option<String> {
     let (document, begin, end) = (document?, begin?, end?);
-    let site = bound(fcinfo, queries, index, attno, path, args);
+    let site = bound(fcinfo, to, args);
     Some(tagged(site.prepared.as_ref().unwrap(), document, begin, end))
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn highlight_bound_array(fcinfo: pg_sys::FunctionCallInfo, document: Option<pgrx::Array<&str>>, begin: Option<&str>, end: Option<&str>, queries: Option<pgrx::Array<&str>>, index: Option<pg_sys::Oid>, attno: Option<i16>, path: Option<pgrx::Array<&str>>, args: AnalysisArgs) -> Option<Vec<Option<String>>> {
+pub(crate) fn highlight_bound_array(fcinfo: pg_sys::FunctionCallInfo, document: Option<pgrx::Array<&str>>, begin: Option<&str>, end: Option<&str>, to: Bound, args: AnalysisArgs) -> Option<Vec<Option<String>>> {
     let (document, begin, end) = (document?, begin?, end?);
-    let site = bound(fcinfo, queries, index, attno, path, args);
+    let site = bound(fcinfo, to, args);
     let elements: Vec<Option<String>> = document.iter().map(|e| e.map(str::to_string)).collect();
     Some(tagged_array(site.prepared.as_ref().unwrap(), &elements, begin, end))
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn highlight_ansi_bound(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, wrap_to: Option<i32>, queries: Option<pgrx::Array<&str>>, index: Option<pg_sys::Oid>, attno: Option<i16>, path: Option<pgrx::Array<&str>>, args: AnalysisArgs) -> Option<String> {
+pub(crate) fn highlight_ansi_bound(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, wrap_to: Option<i32>, to: Bound, args: AnalysisArgs) -> Option<String> {
     let document = document?;
-    let site = bound(fcinfo, queries, index, attno, path, args);
+    let site = bound(fcinfo, to, args);
     Some(ansi(site.prepared.as_ref().unwrap(), document, wrap_to))
 }
 
-pub(crate) fn highlight_info_bound(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, queries: Option<pgrx::Array<&str>>, index: Option<pg_sys::Oid>, attno: Option<i16>, path: Option<pgrx::Array<&str>>, args: AnalysisArgs) -> Option<pgrx::JsonB> {
+pub(crate) fn highlight_info_bound(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, to: Bound, args: AnalysisArgs) -> Option<pgrx::JsonB> {
     let document = document?;
-    let site = bound(fcinfo, queries, index, attno, path, args);
+    let site = bound(fcinfo, to, args);
     Some(pgrx::JsonB(info(site.prepared.as_ref().unwrap(), document)))
+}
+
+// ---- snippets (spec "Snippets (ParadeDB)") ----
+
+fn snippet_option(message: String, valid: &str) -> ! {
+    Diag::new("snippet-option-invalid", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, message).detail(valid.to_string()).hint("Pass a value the detail allows").raise()
+}
+
+fn check_count(name: &str, v: Option<i32>) -> Option<usize> {
+    v.map(|n| usize::try_from(n).unwrap_or_else(|_| snippet_option(format!("\"{name}\" is {n}"), &format!("\"{name}\" is 0 or more (NULL: the default)."))))
+}
+
+fn check_max(max: i32) -> usize {
+    if max < 1 {
+        snippet_option(format!("max_num_chars is {max}"), "max_num_chars is 1 or more: the fragment's length in bytes.")
+    }
+    max as usize
+}
+
+/// One standalone site's preparation (no analysis options: the snippet functions take none).
+fn standalone_site(fcinfo: pg_sys::FunctionCallInfo, query: &str) -> &'static mut Site {
+    let args = AnalysisArgs::default();
+    let key = Key::Standalone(query.to_string(), args.clone());
+    site(fcinfo, key, || {
+        let field = standalone_field(&args);
+        let q = parse_or_raise(&field, query, None);
+        let hl = bitbm25::Highlighter::new(&[q]).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None }));
+        Prepared { field, hl, bound: None }
+    })
+}
+
+
+fn snippet_site(fcinfo: pg_sys::FunctionCallInfo, query: Option<&str>, bound_to: Option<Bound>) -> &'static mut Site {
+    match bound_to {
+        Some(to) => bound(fcinfo, to, AnalysisArgs::default()),
+        None => standalone_site(fcinfo, query.unwrap_or_else(|| no_query())),
+    }
+}
+
+/// Each mark's score (R7): standalone, each term counts as `df = 1`; bound, `1/(1+df)` of the
+/// field's terms over every part, each term looked up once per call site (R31).
+fn scored(site: &mut Site, h: &bitbm25::Highlights) -> Vec<(std::ops::Range<usize>, f32)> {
+    let Some(b) = site.prepared.as_ref().and_then(|p| p.bound.clone()) else { return bitbm25::mark_scores(h, None) };
+    let mut missing: Vec<String> = h.marks.iter().flat_map(|m| &m.terms).filter(|t| !site.df.contains_key(*t)).cloned().collect();
+    missing.sort();
+    missing.dedup();
+    if !missing.is_empty() && b.field != u16::MAX {
+        let rel = crate::am::open_bitbm25_index(b.index);
+        let view = crate::view::open_view(&rel);
+        let schema = crate::descriptor::engine_schema_of(&view.desc);
+        let leaf = bitbm25::Pred::Leaf { field: b.field, query: bitbm25::Query::Or(missing.iter().map(|t| bitbm25::Query::Term(t.clone())).collect()), weight: bitbm25::Weighting::Bm25 };
+        let st = bitbm25::Search::in_schema(schema, view.all_parts(), leaf).and_then(|s| s.stats()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        let fs = st.fields.get(&b.field);
+        for t in missing {
+            let df = fs.and_then(|f| f.df.get(&t)).copied().unwrap_or(0);
+            site.df.insert(t, df);
+        }
+    }
+    let df = &site.df;
+    bitbm25::mark_scores(h, Some(&|t: &str| df.get(t).copied().unwrap_or(1)))
+}
+
+/// The fragments of `document` for the site's query: over the prefix the marks were read from.
+fn fragments_of<'d>(site: &mut Site, document: &'d str, max: usize) -> (Vec<bitbm25::Fragment>, &'d str) {
+    let p = site.prepared.as_ref().expect("prepared");
+    let h = marks_of(p, bitbm25::TextValue::One(document));
+    let analyzer = p.field.analyzer.clone();
+    let marks = scored(site, &h);
+    let text = &document[..h.read_bytes];
+    (bitbm25::fragments(&analyzer, text, &marks, max), text)
+}
+
+/// NULL for text that is empty or only whitespace (pg_search's rule, R9).
+fn visible(s: String) -> Option<String> {
+    (!s.trim().is_empty()).then_some(s)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn snippet(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, start: Option<&str>, end: Option<&str>, max: Option<i32>, query: Option<&str>, bound_to: Option<Bound>) -> Option<String> {
+    let (document, start, end) = (document?, start?, end?);
+    let max = check_max(max.unwrap_or(150));
+    let site = snippet_site(fcinfo, query, bound_to);
+    let (f, text) = fragments_of(site, document, max);
+    visible(bitbm25::fragment_html(text, bitbm25::best_fragment(&f)?, start, end))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn snippets(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, start: Option<&str>, end: Option<&str>, max: Option<i32>, limit: Option<i32>, offset: Option<i32>, sort_by: Option<&str>, query: Option<&str>, bound_to: Option<Bound>) -> Option<Vec<String>> {
+    let (document, start, end) = (document?, start?, end?);
+    let max = check_max(max.unwrap_or(150));
+    let (limit, offset) = (check_count("limit", limit).unwrap_or(5), check_count("offset", offset).unwrap_or(0));
+    let by_score = match sort_by.unwrap_or("score") {
+        "score" => true,
+        "position" => false,
+        other => snippet_option(format!("sort_by is \"{other}\""), "sort_by is 'score' (best first) or 'position' (document order)."),
+    };
+    let site = snippet_site(fcinfo, query, bound_to);
+    let (f, text) = fragments_of(site, document, max);
+    Some(bitbm25::top_fragments(&f, limit, offset, by_score).into_iter().filter_map(|f| visible(bitbm25::fragment_html(text, f, start, end))).collect())
+}
+
+/// `snippet_positions`: every mark (overlapping ones merged, Tantivy's rule) as `{start, end}`
+/// document byte offsets, in document order, after `offset` and `limit` (R37); NULL with none.
+pub(crate) fn snippet_positions(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, limit: Option<i32>, offset: Option<i32>, query: Option<&str>, bound_to: Option<Bound>) -> Option<pgrx::AnyArray> {
+    let document = document?;
+    let (limit, offset) = (check_count("limit", limit), check_count("offset", offset).unwrap_or(0));
+    let site = snippet_site(fcinfo, query, bound_to);
+    let h = marks_of(site.prepared.as_ref().expect("prepared"), bitbm25::TextValue::One(document));
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
+    for m in &h.marks {
+        match merged.last_mut() {
+            Some(last) if last.end > m.range.start => last.end = last.end.max(m.range.end),
+            _ => merged.push(m.range.clone()),
+        }
+    }
+    let picked: Vec<std::ops::Range<usize>> = merged.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).collect();
+    if picked.is_empty() {
+        return None;
+    }
+    let mut elems: Vec<pg_sys::Datum> = picked.iter().flat_map(|r| [pg_sys::Datum::from(r.start as i32), pg_sys::Datum::from(r.end as i32)]).collect();
+    let (mut dims, mut lbs) = ([picked.len() as i32, 2], [1, 1]);
+    // SAFETY: a two-dimensional int4 array of `elems`, palloc'd in the current context.
+    unsafe {
+        let a = pg_sys::construct_md_array(elems.as_mut_ptr(), std::ptr::null_mut(), 2, dims.as_mut_ptr(), lbs.as_mut_ptr(), pg_sys::INT4OID, 4, true, b'i' as std::ffi::c_char);
+        pgrx::AnyArray::from_polymorphic_datum(pg_sys::Datum::from(a), false, pg_sys::INT4ARRAYOID)
+    }
 }
 
 // ---- binding at planning: the support function (spec "Binding the statement's query") ----

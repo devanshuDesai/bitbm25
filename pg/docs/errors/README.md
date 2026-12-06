@@ -59,3 +59,4 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [highlight-no-query](highlight-no-query.md) | 42601 | A highlight or snippet call with no `query` and no `==>` of the statement on the same document |
 | [highlight-truncated](highlight-truncated.md) | 01000 (NOTICE) | A stacking analyzer's input was read only in part by a highlight, snippet or `tokenize` |
 | [highlight-options-conflict](highlight-options-conflict.md) | 22023 | Analysis options on a highlight bound to an index field differ from the field's |
+| [snippet-option-invalid](snippet-option-invalid.md) | 22023 | A snippet function got max_num_chars below 1, a negative limit or offset, or an unknown sort_by |
