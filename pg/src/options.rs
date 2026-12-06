@@ -259,6 +259,9 @@ impl Clause {
 
 /// `v` cut to 100 characters, for messages.
 fn short(v: &str) -> String {
+    if v.contains('\0') {
+        return "<not UTF-8>".into();
+    }
     match v.char_indices().nth(100) {
         Some((at, _)) => format!("{}...", &v[..at]),
         None => v.to_string(),
@@ -274,8 +277,10 @@ fn bad_value(i: usize, level: u8, v: &str, detail: String, at: &Clause) -> Optio
     invalid(i, level, v, detail, format!("Use a valid value: {}.", at.with(level, &[(Clause::shown(i, level), "<value>")])))
 }
 
-/// Each set value of `values` (at `level`) checked by its kind, and the clause's encoded bytes.
-fn check_values(values: &Values, search: &Values, level: u8, at: &Clause) -> Result<(), OptionError> {
+/// Each set value of `values` (at `level`) checked by its kind, and the bytes the clause takes as
+/// Postgres stores it: a text[] of `name=value` elements (24 bytes of header, each element 4 bytes
+/// of length and padded to 4: an upper bound), `others` being the clause's other string options.
+fn check_values(values: &Values, search: &Values, others: &[(&str, Option<&str>)], level: u8, at: &Clause) -> Result<(), OptionError> {
     for (l, vals) in [(level, values), (level + 1, search)] {
         for (i, v) in vals.iter().enumerate() {
             if let Some(v) = v {
@@ -283,14 +288,13 @@ fn check_values(values: &Values, search: &Values, level: u8, at: &Clause) -> Res
             }
         }
     }
-    let written = |o: &CStr, v: &Option<&str>| v.map_or(0, |v| o.to_bytes().len() + 1 + v.len());
-    let bytes: usize = ANALYSIS.iter().zip(values).map(|(o, v)| written(o.name, v)).sum::<usize>() + ANALYSIS.iter().zip(search).map(|(o, v)| written(o.search, v)).sum::<usize>();
+    let stored = |name: &[u8], v: &Option<&str>| v.map_or(0, |v| (4 + name.len() + 1 + v.len()).next_multiple_of(4));
+    let bytes: usize = 24
+        + ANALYSIS.iter().zip(values).map(|(o, v)| stored(o.name.to_bytes(), v)).sum::<usize>()
+        + ANALYSIS.iter().zip(search).map(|(o, v)| stored(o.search.to_bytes(), v)).sum::<usize>()
+        + others.iter().map(|(n, v)| stored(n.as_bytes(), v)).sum::<usize>();
     if bytes > CLAUSE_BYTES {
-        return Err(OptionError::Ours(
-            Diag::new("option-invalid", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("index options of one clause hold {bytes} bytes, more than {CLAUSE_BYTES}"))
-                .detail(format!("The analysis options of one WITH clause or one column's parameters may hold {CLAUSE_BYTES} bytes as Postgres stores them (name=value each): it keeps them in a catalog row that can't grow past that safely."))
-                .hint("Shorten them; a long stopword list is better given as a language (stopwords = 'en')."),
-        ));
+        return Err(too_long(bytes));
     }
     Ok(())
 }
@@ -441,7 +445,71 @@ pub(crate) fn register() {
             string(&name, c"not supported yet", None, check);
             std::mem::forget(name); // the registry keeps the pointer for the backend's life
         }
+        PREV_PROCESS_UTILITY = pg_sys::ProcessUtility_hook;
+        pg_sys::ProcessUtility_hook = Some(process_utility);
     }
+}
+
+static mut PREV_PROCESS_UTILITY: pg_sys::ProcessUtility_hook_type = None;
+
+/// Checks the size of a bitbm25 `CREATE INDEX`'s opclass parameters before Postgres stores them:
+/// `index_create` writes `pg_attribute` rows (and rebuilds the index's relcache entry) before it
+/// validates opclass options, so `check_field` comes too late for a row past the TOAST threshold
+/// (an assert build crashed in `index_fetch_heap` on 2,000 bytes of `attoptions`). This hook is
+/// installed when the library loads, so a backend's statement that loads it isn't covered: the
+/// validator still refuses there, after Postgres's own failure. Calls the hook installed before it.
+#[pg_guard]
+unsafe extern "C-unwind" fn process_utility(
+    pstmt: *mut pg_sys::PlannedStmt,
+    query: *const c_char,
+    read_only: bool,
+    context: pg_sys::ProcessUtilityContext::Type,
+    params: pg_sys::ParamListInfo,
+    env: *mut pg_sys::QueryEnvironment,
+    dest: *mut pg_sys::DestReceiver,
+    qc: *mut pg_sys::QueryCompletion,
+) {
+    // SAFETY: Postgres's arguments, passed on; the statement tree is read only.
+    unsafe {
+        check_index_stmt((*pstmt).utilityStmt);
+        match PREV_PROCESS_UTILITY {
+            Some(prev) => prev(pstmt, query, read_only, context, params, env, dest, qc),
+            None => pg_sys::standard_ProcessUtility(pstmt, query, read_only, context, params, env, dest, qc),
+        }
+    }
+}
+
+/// Refuses a bitbm25 `IndexStmt` whose column's opclass parameters would take more than
+/// `CLAUSE_BYTES` as Postgres stores them.
+unsafe fn check_index_stmt(node: *mut pg_sys::Node) {
+    // SAFETY: a parse tree; an IndexStmt's lists hold IndexElems and DefElems.
+    unsafe {
+        if node.is_null() || (*node).type_ != pg_sys::NodeTag::T_IndexStmt {
+            return;
+        }
+        let stmt = node.cast::<pg_sys::IndexStmt>();
+        if (*stmt).accessMethod.is_null() || CStr::from_ptr((*stmt).accessMethod) != c"bitbm25" {
+            return;
+        }
+        for elem in pgrx::PgList::<pg_sys::IndexElem>::from_pg((*stmt).indexParams).iter_ptr() {
+            let mut bytes = 24;
+            for def in pgrx::PgList::<pg_sys::DefElem>::from_pg((*elem).opclassopts).iter_ptr() {
+                let value = if (*def).arg.is_null() { 4 } else { CStr::from_ptr(pg_sys::defGetString(def)).to_bytes().len() };
+                bytes += (4 + CStr::from_ptr((*def).defname).to_bytes().len() + 1 + value).next_multiple_of(4);
+            }
+            if bytes > CLAUSE_BYTES {
+                too_long(bytes).raise()
+            }
+        }
+    }
+}
+
+fn too_long(bytes: usize) -> OptionError {
+    OptionError::Ours(
+        Diag::new("option-invalid", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("index options of one clause hold {bytes} bytes, more than {CLAUSE_BYTES}"))
+            .detail(format!("The options of one WITH clause or one column's parameters may take {CLAUSE_BYTES} bytes as Postgres stores them (a text[] of name=value): it keeps them in a catalog row that can't grow past that safely."))
+            .hint("Shorten them; a long stopword list is better given as a language (stopwords = 'en')."),
+    )
 }
 
 /// A string option's value, if set.
@@ -495,8 +563,12 @@ unsafe fn values<'a>(base: *const c_char, offsets: &[i32; N]) -> Values<'a> {
     offsets.map(|off| (off != 0).then(|| unsafe { CStr::from_ptr(base.add(off as usize)) }.to_str().unwrap_or("\0")))
 }
 
+/// Calls of `amoptions` (for tests: the default options are parsed once per backend).
+pub(crate) static AMOPTIONS_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// `amoptions`: parses (and with `validate`, checks) an index's reloptions.
 pub(crate) unsafe fn amoptions(reloptions: pg_sys::Datum, validate: bool) -> *mut pg_sys::bytea {
+    AMOPTIONS_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let elt = |name: &'static CStr, opttype, offset: usize| pg_sys::relopt_parse_elt {
         optname: name.as_ptr(),
         opttype,
@@ -532,7 +604,10 @@ pub(crate) unsafe fn amoptions(reloptions: pg_sys::Datum, validate: bool) -> *mu
             let r = unsafe { &*raw.cast::<Raw>() };
             let (w, s) = unsafe { (values(raw.cast(), &r.analysis), values(raw.cast(), &r.search)) };
             let at = Clause { column: None };
-            check_values(&w, &s, 1, &at)?;
+            let string = |off: i32| (off != 0).then(|| unsafe { CStr::from_ptr(raw.cast::<c_char>().add(off as usize)) }.to_str().unwrap_or("\0"));
+            // (engine_tuning and position_gaps have defaults, which aren't stored: not counted)
+            let others = [("order_field", string(r.order_field))];
+            check_values(&w, &s, &others, 1, &at)?;
             resolve(&Picked::default().over(1, &w), &at)?;
             resolve(&Picked::default().over(1, &w).over(2, &s), &at).map(drop)
         });
@@ -546,8 +621,21 @@ pub(crate) unsafe fn amoptions(reloptions: pg_sys::Datum, validate: bool) -> *mu
 /// The options of an open bitbm25 index (the defaults where none were given). No analyzer is
 /// built here (every scan and estimate calls this): `field_options` resolves analysis.
 pub(crate) fn from_relation(index: &PgRelation) -> IndexOptions {
-    // SAFETY: as in `index_raw`.
-    unsafe { decode(index_raw(index)) }.unwrap_or_else(|e| e.raise())
+    thread_local! {
+        /// The options of an index with no `WITH` clause, decoded once per backend.
+        static DEFAULT: std::cell::OnceCell<IndexOptions> = const { std::cell::OnceCell::new() };
+    }
+    match index_raw(index) {
+        // SAFETY: as in `index_raw`.
+        Some(raw) => unsafe { decode(raw) }.unwrap_or_else(|e| e.raise()),
+        None => DEFAULT.with(|d| {
+            d.get_or_init(|| {
+                // SAFETY: an empty reloptions Datum gives every default, in a palloc'd Raw.
+                unsafe { decode(amoptions(pg_sys::Datum::from(0), false).cast()) }.unwrap_or_else(|e| e.raise())
+            })
+            .clone()
+        }),
+    }
 }
 
 /// Why an index's options can't be used.
@@ -590,13 +678,13 @@ fn gaps_of(v: &str) -> PositionGaps {
     if v == "preserve" { PositionGaps::Preserve } else { PositionGaps::Collapse }
 }
 
-/// An opclass's parameters for a text field, as `build_local_reloptions` lays them out: strings
-/// as offsets (0 when unset), numbers with -1 for unset.
+/// An opclass's parameters for a text field, as `build_local_reloptions` lays them out: every one
+/// a string (offset, 0 when unset), so unset is exact and every byte Postgres stores is counted.
 #[repr(C)]
 struct FieldRaw {
     vl_len_: i32,
-    k1: f64,
-    b: f64,
+    k1: i32,
+    b: i32,
     positions: i32,
     position_gaps: i32,
     analysis: [i32; N],
@@ -610,11 +698,11 @@ pub(crate) unsafe fn text_field_options(relopts: *mut pg_sys::local_relopts) {
     // SAFETY: Postgres's local options being declared; names and descriptions are static.
     unsafe {
         pg_sys::init_local_reloptions(relopts, std::mem::size_of::<FieldRaw>());
-        pg_sys::add_local_real_reloption(relopts, c"k1".as_ptr(), c"BM25 k1 for this field".as_ptr(), -1.0, -1.0, 1000.0, offset_of!(FieldRaw, k1) as i32);
-        pg_sys::add_local_real_reloption(relopts, c"b".as_ptr(), c"BM25 b for this field".as_ptr(), -1.0, -1.0, 1.0, offset_of!(FieldRaw, b) as i32);
         let string = |name: &CStr, desc: &CStr, check: pg_sys::validate_string_relopt, offset: usize| {
             pg_sys::add_local_string_reloption(relopts, name.as_ptr(), desc.as_ptr(), std::ptr::null(), check, None, offset as i32)
         };
+        string(c"k1", c"BM25 k1 for this field", None, offset_of!(FieldRaw, k1));
+        string(c"b", c"BM25 b for this field", None, offset_of!(FieldRaw, b));
         string(c"positions", c"store term positions", Some(check_bool_text), offset_of!(FieldRaw, positions));
         string(c"position_gaps", c"collapse or preserve", Some(check_gaps), offset_of!(FieldRaw, position_gaps));
         for (i, o) in ANALYSIS.iter().enumerate() {
@@ -633,7 +721,18 @@ unsafe extern "C-unwind" fn check_field(parsed: *mut std::ffi::c_void, _vals: *m
     // SAFETY: `parsed` is the FieldRaw build_local_reloptions filled.
     let r = unsafe { &*parsed.cast::<FieldRaw>() };
     let (f, s) = unsafe { (values(parsed.cast(), &r.analysis), values(parsed.cast(), &r.search)) };
-    if let Err(e) = check_values(&f, &s, 3, &Clause { column: None }) {
+    let other = |off: i32| (off != 0).then(|| unsafe { CStr::from_ptr(parsed.cast::<c_char>().add(off as usize)) }.to_str().unwrap_or("\0"));
+    let others = [("k1", other(r.k1)), ("b", other(r.b)), ("positions", other(r.positions)), ("position_gaps", other(r.position_gaps))];
+    let at = Clause { column: None };
+    for (name, hi, v) in [("k1", 1000.0, others[0].1), ("b", 1.0, others[1].1)] {
+        if let Some(v) = v.filter(|v| !v.trim().parse::<f64>().is_ok_and(|x| (0.0..=hi).contains(&x))) {
+            Diag::new("option-invalid", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("invalid value for index option \"{name}\": \"{}\"", short(v)))
+                .detail(format!("The valid values are numbers from 0 to {hi}."))
+                .hint(format!("Use a valid value: {}.", at.with(3, &[(name.to_string(), "<value>")])))
+                .raise()
+        }
+    }
+    if let Err(e) = check_values(&f, &s, &others, 3, &at) {
         e.raise()
     }
 }
@@ -647,22 +746,22 @@ pub(crate) unsafe fn column_options(relopts: *mut pg_sys::local_relopts) {
 /// The text field at index column `attno` (1-based): its opclass parameters over the index's
 /// `WITH` options. (attno 0: the index-level options alone, as jsonb sub-fields take them.)
 pub(crate) fn field_options(index: &PgRelation, attno: i16) -> FieldOptions {
-    let o = from_relation(index);
-    let r = index_raw(index);
-    // SAFETY: the index's per-column options, built by our options procs (or null).
+    // SAFETY: the index's per-column options, built by our options procs (or null); read before
+    // rd_options is, since fetching them may process invalidations that rebuild rd_options.
     let field = unsafe {
         let all = pg_sys::RelationGetIndexAttOptions(index.as_ptr(), false);
         if all.is_null() || attno == 0 { std::ptr::null() } else { (*all.add(attno as usize - 1)).cast::<FieldRaw>().cast_const() }
     };
+    let o = from_relation(index);
     // SAFETY: the index-level Raw and the field's FieldRaw (when not null); offsets into each.
-    let (w, ws) = unsafe { (values(r.cast(), &(*r).analysis), values(r.cast(), &(*r).search)) };
+    let (w, ws) = match index_raw(index) {
+        Some(r) => unsafe { (values(r.cast(), &(*r).analysis), values(r.cast(), &(*r).search)) },
+        None => ([None; N], [None; N]),
+    };
     let (f, fs) = if field.is_null() { ([None; N], [None; N]) } else { unsafe { (values(field.cast(), &(*field).analysis), values(field.cast(), &(*field).search)) } };
     let at = Clause { column: (attno > 0).then(|| column_of(index, attno)) };
     let index_side = Picked::default().over(1, &w).over(3, &f);
     let search_side = Picked::default().over(1, &w).over(2, &ws).over(3, &f).over(4, &fs);
-    let real = |v: Option<f64>, default: f64| v.filter(|v| *v >= 0.0).unwrap_or(default);
-    let k1 = real((!field.is_null()).then(|| unsafe { (*field).k1 }), o.params.k1);
-    let b = real((!field.is_null()).then(|| unsafe { (*field).b }), o.params.b);
     let fstr = |off: fn(&FieldRaw) -> i32| -> Option<&str> {
         if field.is_null() {
             return None;
@@ -674,6 +773,9 @@ pub(crate) fn field_options(index: &PgRelation, attno: i16) -> FieldOptions {
         }
     };
     let result = (|| -> Result<FieldOptions, OptionError> {
+        // k1 and b were checked by `check_field`
+        let k1 = fstr(|f| f.k1).and_then(|v| v.trim().parse().ok()).unwrap_or(o.params.k1);
+        let b = fstr(|f| f.b).and_then(|v| v.trim().parse().ok()).unwrap_or(o.params.b);
         let analyzer = resolve(&index_side, &at)?;
         let search = if ws.iter().chain(&fs).any(Option::is_some) { Some(resolve(&search_side, &at)?).filter(|s| *s != analyzer) } else { None };
         Ok(FieldOptions {
@@ -700,19 +802,16 @@ fn column_of(index: &PgRelation, attno: i16) -> (String, &'static str) {
 }
 
 /// The index's `Raw` options (the defaults when none were given).
-fn index_raw(index: &PgRelation) -> *const Raw {
+/// The index's `Raw` options; None when it was created with none (every default: nothing is
+/// parsed again for it, as every scan, plan and estimate asks).
+fn index_raw(index: &PgRelation) -> Option<*const Raw> {
     // SAFETY: rd_options of a bitbm25 index is the Raw our amoptions built, or null.
     let raw = unsafe { (*index.as_ptr()).rd_options };
-    if raw.is_null() {
-        // SAFETY: an empty reloptions Datum gives every default.
-        unsafe { amoptions(pg_sys::Datum::from(0), false).cast_const().cast() }
-    } else {
-        raw.cast_const().cast()
-    }
+    (!raw.is_null()).then(|| raw.cast_const().cast())
 }
 
 /// Whether `ALTER INDEX ... SET (retired = true)` took the index out of planning.
 pub(crate) fn is_retired(index: &PgRelation) -> bool {
     // SAFETY: as in `index_raw`.
-    unsafe { (*index_raw(index)).retired }
+    index_raw(index).is_some_and(|r| unsafe { (*r).retired })
 }

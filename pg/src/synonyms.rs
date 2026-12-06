@@ -23,7 +23,7 @@ pub(crate) fn field_names(index: &PgRelation, d: &Descriptor) -> Vec<String> {
 /// `path` as a Postgres text[] literal: `{a,b}`, an element quoted when Postgres would need it.
 fn path_literal(path: &[String]) -> String {
     let element = |k: &String| {
-        let plain = !k.is_empty() && !k.eq_ignore_ascii_case("NULL") && !k.chars().any(|c| c.is_ascii_whitespace() || "{}\",\\".contains(c));
+        let plain = !k.is_empty() && !k.eq_ignore_ascii_case("NULL") && !k.chars().any(|c| c.is_ascii_whitespace() || "\x0b{}\",\\".contains(c));
         if plain { k.clone() } else { format!("\"{}\"", k.replace('\\', "\\\\").replace('"', "\\\"")) }
     };
     format!("{{{}}}", path.iter().map(element).collect::<Vec<_>>().join(","))
@@ -73,7 +73,9 @@ fn raise(e: std::io::Error, call: &str) -> ! {
 }
 
 /// Raises Postgres's own `permission denied` unless the caller may read the index's jsonb
-/// columns (whose keys name fields): `SELECT` on the table, or on each such column.
+/// columns (whose keys name fields): `SELECT` on the table, or on each such column; and refuses
+/// when row-level security hides rows from the caller, since the paths come from every row (as
+/// `pg_stats` hides a table under row-level security).
 fn check_select(index: &PgRelation, d: &Descriptor) {
     if d.base.json_columns.is_empty() {
         return;
@@ -83,16 +85,24 @@ fn check_select(index: &PgRelation, d: &Descriptor) {
         let ix = (*index.as_ptr()).rd_index;
         let heap = (*ix).indrelid;
         let user = pg_sys::GetUserId();
-        if pg_sys::pg_class_aclcheck(heap, user, pg_sys::ACL_SELECT as pg_sys::AclMode) == pg_sys::AclResult::ACLCHECK_OK {
-            return;
-        }
+        let table_ok = pg_sys::pg_class_aclcheck(heap, user, pg_sys::ACL_SELECT as pg_sys::AclMode) == pg_sys::AclResult::ACLCHECK_OK;
         let keys = std::slice::from_raw_parts((*ix).indkey.values.as_ptr(), (*ix).indnkeyatts as usize);
-        let columns_ok = d.base.json_columns.iter().all(|&c| {
+        let columns_ok = table_ok || d.base.json_columns.iter().all(|&c| {
             let attnum = keys[c as usize - 1];
             attnum != 0 && pg_sys::pg_attribute_aclcheck(heap, attnum, user, pg_sys::ACL_SELECT as pg_sys::AclMode) == pg_sys::AclResult::ACLCHECK_OK
         });
         if !columns_ok {
             pg_sys::aclcheck_error(pg_sys::AclResult::ACLCHECK_NO_PRIV, pg_sys::ObjectType::OBJECT_TABLE, pg_sys::get_rel_name(heap));
+        }
+    }
+    // SAFETY: as above.
+    unsafe {
+        let heap = (*(*index.as_ptr()).rd_index).indrelid;
+        if pg_sys::check_enable_rls(heap, pg_sys::InvalidOid, true) == pg_sys::CheckEnableRlsResult::RLS_ENABLED as i32 {
+            let table = std::ffi::CStr::from_ptr(pg_sys::get_rel_name(heap)).to_string_lossy();
+            Diag::new("synonym-argument-invalid", PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE, format!("row-level security hides rows of table \"{table}\" from you, and index \"{}\" names jsonb fields from every row", index.name()))
+                .hint("Call it as a role row-level security doesn't restrict, or use an index without jsonb columns.")
+                .raise()
         }
     }
 }
@@ -274,6 +284,27 @@ mod tests {
         let got = ex(r#"'e_idx', 'meta #>> ''{secret_key}''', 'x', NULL"#);
         Spi::run("RESET ROLE").unwrap();
         assert_eq!(got.unwrap(), r#""x""#);
+    }
+
+    /// Row-level security hides rows, and the jsonb fields come from every row: refused.
+    #[pg_test]
+    fn expand_refused_under_row_security() {
+        Spi::run(
+            r#"CREATE TABLE e (id int, meta jsonb); INSERT INTO e VALUES (1, '{"mine": "y"}'), (2, '{"ssn": "z"}');
+               CREATE INDEX e_idx ON e USING bitbm25 (meta); CREATE ROLE syn_rls;
+               GRANT SELECT ON e TO syn_rls; ALTER TABLE e ENABLE ROW LEVEL SECURITY;
+               CREATE POLICY own ON e FOR SELECT USING (id = 1)"#,
+        )
+        .unwrap();
+        Spi::run("SET ROLE syn_rls").unwrap();
+        let f = fields("SELECT bitbm25.expand_synonyms('e_idx', 'meta #>> ''{ssn}''', 'x', NULL)");
+        let g = fields("SELECT bitbm25.expand_synonyms('e_idx', 'nope', 'x', NULL)");
+        Spi::run("RESET ROLE").unwrap();
+        for f in [f, g] {
+            assert_eq!(f[0], "42501", "{f:?}");
+            assert!(!f[2].contains("ssn") && !f[1].contains("ssn"), "no hidden key shown: {f:?}");
+            assert!(f[3].ends_with("See bitbm25 error synonym-argument-invalid."), "{f:?}");
+        }
     }
 
     #[pg_test]

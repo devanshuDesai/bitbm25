@@ -134,9 +134,10 @@ defaults never depend on the tokenizer (TIN's rule).
   tokenizer that doesn't take it (in one `WITH`, or in a field's parameters) is refused with the
   corrected clause; so is a value outside its set (`option-invalid`). `''` clears a `WITH`
   default of `stemmer`, `stopwords`, `stopword_list` or `chinese_convert` for one field.
-- The analysis options of one `WITH` clause, or of one column's parameters, may hold 1,536 bytes
-  as Postgres stores them (`name=value` each): Postgres keeps them in a catalog row that can't
-  grow past about 2 KB safely. A stopword list longer than that is better given as a language.
+- The options of one `WITH` clause, or of one column's parameters, may take 1,536 bytes as
+  Postgres stores them (a `text[]` of `name=value`): Postgres keeps them in a catalog row that
+  can't grow past about 2 KB safely. A stopword list longer than that is better given as a
+  language. Per-field `k1` and `b` are checked like the analysis options (0 to 1000, 0 to 1).
 - **Tokenizers with large data** are cargo features, off in a source build: `icu`, `jieba`,
   `chinese-convert`, `lindera-ja`, `lindera-ko`, `lindera-zh` (`cargo pgrx install --features
   "jieba icu"`). Release packages carry every feature but `lindera-zh`, whose CC-CEDICT

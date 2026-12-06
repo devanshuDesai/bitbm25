@@ -56,11 +56,11 @@ analyzer", "Synonyms (query-time)", "Build features", "Errors", "Tests".
    (`amoptions(validate)`, which also resolves the `WITH` analyzers) and one registered with
    `register_reloptions_validator` on a field's opclass options (so `CREATE INDEX CONCURRENTLY`
    refuses a typo in its first phase, before an INVALID index exists); what needs both levels
-   (`takes`, needs) is checked when `field_options` resolves the field at build. Option text that   isn't UTF-8 is a bad value. The encoded options of one clause (`stopword_list`,
-   `regex_pattern` and their `search_` twins) are capped at 4096 bytes together, as written
+   (`takes`, needs) is checked when `field_options` resolves the field at build. Option text that   isn't UTF-8 is a bad value. The options of one clause are capped at 1536 bytes as Postgres stores them (a
+   text[] of `name=value`; built as 4096 encoded bytes, lowered after a crash, see the ledger)
    (`option-invalid`): Postgres keeps opclass options in `pg_attribute.attoptions` and `WITH`
    options in `pg_class.reloptions`, rows without TOAST, so the engine's 64 KiB list could only
-   fail as Postgres's id-less `row is too big`. Messages quote at most 100 characters of a value. An empty `regex_pattern` is refused (it would
+   fail inside Postgres. Messages quote at most 100 characters of a value. An empty `regex_pattern` is refused (it would
    index nothing). Cost if wrong: `max_token_bytes = 3` now says
    `invalid value for index option "max_token_bytes": "3"` (ours, 22023, with an id) instead of
    Postgres's `value 3 out of bounds`; 0b's `token_bytes_range` test changes with it.

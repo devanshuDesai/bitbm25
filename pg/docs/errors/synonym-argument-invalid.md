@@ -5,11 +5,12 @@
 The message names the argument: an unknown field, no field on an index with several, a `mode`
 other than `all` or `any`, `max_alternatives` outside 1 to 4096, a field whose search analyzer
 stacks tokens, a multi-word alternative on a field without positions, or an index with no text
-field.
+field; or (42501) an index with jsonb columns on a table whose row-level security hides rows from
+the caller (its jsonb fields are named after keys from every row).
 
 ## SQLSTATE
 
-22023
+22023 / 42501
 
 ## Causes
 

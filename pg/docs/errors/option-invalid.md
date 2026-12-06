@@ -10,7 +10,7 @@ or: tokenizer "<tokenizer>" needs index option "<name>"
 
 or: stemmer needs case_folding = 'fold'
 
-or: index options of one clause hold <n> bytes of stopword lists and patterns, more than 4096
+or: index options of one clause hold <n> bytes, more than 1536
 
 ## SQLSTATE
 
@@ -23,8 +23,8 @@ was given with a tokenizer that doesn't take it, at the tokenizer's own level or
 (a `WITH` default a field's own tokenizer doesn't take is skipped instead); a tokenizer misses an
 option it needs (`regex` needs `regex_pattern`, `ngram` and `edge_ngram` need `ngram_min` and
 `ngram_max`); options don't combine (a stemmer with `case_folding = 'preserve'`, `ngram_min`
-above `ngram_max`); or the stopword lists and patterns of one clause are longer than Postgres can
-keep in a catalog row.
+above `ngram_max`); or the options of one clause take more than 1,536 bytes as Postgres stores
+them (a long `stopword_list`), past what its catalog row can safely hold.
 
 ## Diagnose
 

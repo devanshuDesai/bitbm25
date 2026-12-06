@@ -383,8 +383,8 @@ mod tests {
     refused!(bad_trim, "WITH (trim = 'maybe')", "invalid value for index option \"trim\": \"maybe\"");
     refused!(stemmer_without_stemmer, "WITH (stemmer = 'sq')", "invalid value for index option \"stemmer\": \"sq\"");
 
-    /// Two lists of 1000 and 600 bytes: over the clause's 1536 together (as `name=value`).
-    #[pg_test(error = "index options of one clause hold 1635 bytes, more than 1536")]
+    /// Two lists of 1000 and 600 bytes: over the clause's 1536 together (as Postgres stores them).
+    #[pg_test(error = "index options of one clause hold 1672 bytes, more than 1536")]
     fn long_clause() {
         let (a, b) = ("a ".repeat(500), "b ".repeat(300));
         index_d(&format!("(body bitbm25_text_ops (stopword_list = '{a}', search_stopword_list = '{b}'))"));
@@ -393,7 +393,7 @@ mod tests {
     /// Near the cap, an index builds and opens (2,000 bytes of attoptions crashed the backend).
     #[pg_test]
     fn long_list_under_the_cap() {
-        let a = "a ".repeat(750);
+        let a = "a ".repeat(740);
         let rel = index_d(&format!("(body bitbm25_text_ops (stopword_list = '{a}')) WITH (stopword_list = '{a}')"));
         assert_eq!(field(&rel, 1).0, "standard case=fold accents=fold stoplist=a maxtoken=256");
         Spi::run("INSERT INTO d (body) VALUES ('a b'); SELECT count(*) FROM d WHERE body ==> 'b'").unwrap();
@@ -468,6 +468,33 @@ mod tests {
         .unwrap();
         assert_eq!((hits("ac", "title", "datab"), hits("ac", "title", "da")), (1, 2));
     }
+
+    /// The options of an index with no WITH clause are never parsed again: every scan, plan and
+    /// estimate reads them (whole-branch review: 57 options parsed per call).
+    #[pg_test]
+    fn default_options_not_reparsed() {
+        create("");
+        let rel = index("t_idx");
+        let before = crate::options::AMOPTIONS_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..10 {
+            from_relation(&rel);
+            crate::options::is_retired(&rel);
+            field_options(&rel, 1);
+        }
+        assert_eq!(crate::options::AMOPTIONS_CALLS.load(std::sync::atomic::Ordering::Relaxed), before);
+    }
+
+    /// The cap counts what Postgres stores: every option of the column, padded k1 included (a
+    /// padded number would otherwise slip past it into an oversized pg_attribute row).
+    #[pg_test(error = "index options of one clause hold 1952 bytes, more than 1536")]
+    fn cap_counts_every_option() {
+        let pad = " ".repeat(1900);
+        index_d(&format!("(body bitbm25_text_ops (k1 = '{pad}1.2', stemmer = 'en'))"));
+    }
+
+    // per-field k1 and b are checked as every option is (a negative value was ignored)
+    field_refused!(negative_k1, "(body bitbm25_text_ops (k1 = -0.5))", "invalid value for index option \"k1\": \"-0.5\"");
+    field_refused!(b_over_one, "(body bitbm25_text_ops (b = 1.5))", "invalid value for index option \"b\": \"1.5\"");
 
     // ---- the analysis features (Task 12.2): each test runs in a build with its feature ----
 
