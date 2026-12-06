@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use bitbm25::{highlights, label, merge_touching, quote_term, render, render_tags, Analyzer, Highlights, Mark, PositionGaps, Query, TextValue, TinqlOptions};
+use bitbm25::{best_fragment, fragment_html, fragments, highlights, label, mark_scores, merge_touching, quote_term, render, render_tags, top_fragments, Analyzer, Fragment, Highlights, Mark, PositionGaps, Query, TextValue, TinqlOptions};
 
 fn analyzer(form: &str) -> Analyzer {
     form.parse().unwrap_or_else(|e| panic!("{form}: {e}"))
@@ -187,4 +187,162 @@ fn quote_term_values() {
     for (t, q) in [("apple", "apple"), ("", ""), ("AND", "\"AND\""), ("a b", "\"a b\""), ("say \"hi\"", "\"say \\\"hi\\\"\""), ("email*", "\"email*\""), ("t~2", "\"t~2\""), ("x_y[1]", "\"x\\_y\\[1\\]\"")] {
         assert_eq!(quote_term(t), q, "{t:?}");
     }
+}
+
+// ---- Task A5: fragments (Tantivy's rule) ----
+
+/// Tantivy's `snippet/mod.rs`, transcribed over events `(start, end, score)` in order:
+/// `FragmentAccumulator::{observe, keep, finish}`, `merge_highlighted`, and
+/// `select_best_fragment_combination`'s choice.
+mod tantivy_ref {
+    use std::ops::Range;
+
+    pub struct Candidate {
+        pub start: usize,
+        pub stop: usize,
+        pub highlighted: Vec<(Range<usize>, f32)>,
+    }
+
+    impl Candidate {
+        fn new(start: usize) -> Candidate {
+            Candidate { start, stop: start, highlighted: vec![] }
+        }
+        pub fn score(&self) -> f32 {
+            self.highlighted.iter().map(|(_, s)| s).sum()
+        }
+        fn merge_highlighted(&mut self) {
+            self.highlighted.sort_by_key(|(r, _)| (r.start, r.end));
+            let mut merged: Vec<(Range<usize>, f32)> = Vec::new();
+            for (range, score) in self.highlighted.drain(..) {
+                match merged.last_mut() {
+                    Some((last, last_score)) if last.end > range.start => {
+                        last.end = last.end.max(range.end);
+                        *last_score += score;
+                    }
+                    _ => merged.push((range, score)),
+                }
+            }
+            self.highlighted = merged;
+        }
+    }
+
+    pub fn fragments(events: &[(usize, usize, Option<f32>)], max: usize) -> Vec<Candidate> {
+        let (mut frag, mut out) = (Candidate::new(0), Vec::new());
+        let mut keep = |mut f: Candidate, out: &mut Vec<Candidate>| {
+            if f.score() > 0.0 {
+                f.merge_highlighted();
+                out.push(f);
+            }
+        };
+        for &(from, to, score) in events {
+            if to - frag.start > max {
+                let full = std::mem::replace(&mut frag, Candidate::new(from));
+                keep(full, &mut out);
+            }
+            frag.stop = frag.stop.max(to);
+            if let Some(s) = score {
+                frag.highlighted.push((from..to, s));
+            }
+        }
+        keep(frag, &mut out);
+        out
+    }
+
+    pub fn best(f: &[Candidate]) -> Option<&Candidate> {
+        f.iter().max_by(|l, r| match l.score().partial_cmp(&r.score()).unwrap_or(std::cmp::Ordering::Equal) {
+            std::cmp::Ordering::Equal => (r.start, r.stop).cmp(&(l.start, l.stop)),
+            c => c,
+        })
+    }
+}
+
+#[test]
+fn fragments_equal_tantivy_rule() {
+    let mut s = 0x9E3779B97F4A7C15u64;
+    let mut next = |n: u64| {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s % n
+    };
+    let a = analyzer("standard");
+    let words = ["apple", "é", "日本", "pie", "x", "fuji", "señor"];
+    let (mut checked, mut kept) = (0, 0);
+    for i in 0..3_000 {
+        let text: String = (0..1 + next(40)).map(|_| words[next(words.len() as u64) as usize]).collect::<Vec<_>>().join([" ", ", ", "  "][next(3) as usize]);
+        let mut toks = Vec::new();
+        a.for_each_token(&text, |_, r, _| toks.push(r));
+        // marks over random tokens, some two-token intervals, never overlapping each other
+        let mut marks: Vec<(Range<usize>, f32)> = Vec::new();
+        let mut k = 0;
+        while k < toks.len() {
+            if next(3) == 0 {
+                let two = k + 1 < toks.len() && next(4) == 0;
+                let r = toks[k].start..toks[k + two as usize].end;
+                marks.push((r, [0.5, 0.25, 1.0 / 3.0, 0.1][next(4) as usize]));
+                k += 1 + two as usize;
+            } else {
+                k += 1;
+            }
+        }
+        let max = [1, 5, 20, 150][i % 4];
+        let got = fragments(&a, &text, &marks, max);
+        // the events of R7: each mark, and each token outside every mark, in (start, end) order
+        let mut events: Vec<(usize, usize, Option<f32>)> = marks.iter().map(|(r, s)| (r.start, r.end, Some(*s))).collect();
+        events.extend(toks.iter().filter(|t| !t.is_empty() && !marks.iter().any(|(m, _)| t.start < m.end && m.start < t.end)).map(|t| (t.start, t.end, None)));
+        events.sort_by_key(|e| (e.0, e.1));
+        let want = tantivy_ref::fragments(&events, max);
+        let want_f: Vec<Fragment> = want.iter().map(|c| Fragment { range: c.start..c.stop, score: c.score(), marks: c.highlighted.clone() }).collect();
+        assert_eq!(got, want_f, "{text:?} max {max}");
+        let best = tantivy_ref::best(&want).map(|c| c.start..c.stop);
+        assert_eq!(best_fragment(&got).map(|f| f.range.clone()), best);
+        checked += 1;
+        kept += got.len();
+    }
+    assert!(checked == 3_000 && kept > 3_000, "{kept} fragments kept");
+}
+
+#[test]
+fn window_is_bytes() {
+    let a = analyzer("standard");
+    let f = fragments(&a, "éé apple", &[(5..10, 1.0)], 8);
+    assert_eq!(fragment_html("éé apple", best_fragment(&f).unwrap(), "<b>", "</b>"), "<b>apple</b>");
+}
+
+#[test]
+fn html_escapes_five() {
+    let text = "a<b &x \"c\" 'd' apple";
+    let f = fragments(&ws(), text, &[(text.len() - 5..text.len(), 1.0)], 150);
+    assert_eq!(fragment_html(text, best_fragment(&f).unwrap(), "<b>", "</b>"), "a&lt;b &amp;x &quot;c&quot; &#x27;d&#x27; <b>apple</b>");
+}
+
+#[test]
+fn touching_marks_stay_two() {
+    let f = fragments(&ws(), "ab", &[(0..1, 1.0), (1..2, 1.0)], 150);
+    assert_eq!(fragment_html("ab", best_fragment(&f).unwrap(), "<b>", "</b>"), "<b>a</b><b>b</b>");
+}
+
+#[test]
+fn overlapping_marks_merge_scores() {
+    let f = fragments(&ws(), "abc", &[(0..2, 0.5), (1..3, 0.25)], 150);
+    assert_eq!(f, [Fragment { range: 0..3, score: 0.75, marks: vec![(0..3, 0.75)] }]);
+}
+
+#[test]
+fn standalone_scores_count_terms() {
+    let h = hl(&ws(), TextValue::One("a b a"), "a OR b");
+    assert_eq!(mark_scores(&h, None), [(0..1, 0.5), (2..3, 0.5), (4..5, 0.5)]);
+    let df = |t: &str| if t == "a" { 3 } else { 1 };
+    assert_eq!(mark_scores(&h, Some(&df)), [(0..1, 0.25), (2..3, 0.5), (4..5, 0.25)]);
+}
+
+#[test]
+fn top_fragments_order() {
+    let f = |start: usize, score: f32| Fragment { range: start..start + 1, score, marks: vec![(start..start + 1, score)] };
+    let all = [f(0, 1.0), f(10, 3.0), f(20, 2.0)];
+    let scores = |v: Vec<&Fragment>| v.iter().map(|f| f.score).collect::<Vec<_>>();
+    assert_eq!(scores(top_fragments(&all, 5, 0, true)), [3.0, 2.0, 1.0]);
+    assert_eq!(scores(top_fragments(&all, 1, 1, true)), [2.0]);
+    assert_eq!(scores(top_fragments(&all, 5, 0, false)), [1.0, 3.0, 2.0]);
+    assert_eq!(scores(top_fragments(&all, 0, 0, true)), [3.0, 2.0, 1.0]);
 }

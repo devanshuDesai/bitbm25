@@ -48,3 +48,7 @@ Task A2: complete (commits a1a122c..13e73be, tests: cargo test --lib highlight::
 Task A3: Ruling: the reference is `brute_marks` (0a's tests module already has a `brute`) — none.
 Task A3: Ruling: random TINQL draws from t0..t4 and rows from t0..t5 (4,000 whitespace cases + 300 ngram 2..3; thresholds 3,500 checked / 1,000 marked) instead of t0..t9 and 2,000+300 — with ten words relations rarely held, and a mutation (ENCLOSED BY's big side marked under the participating span) passed 2,300 cases; with five it fails at once — none (stronger than the plan).
 Task A3: complete (commits 13e73be..dc62ee1, tests: cargo test --lib highlight:: → test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 144 filtered out; finished in 2.00s)
+Task A4: Ruling: a Term part's text is the raw term (Lead's `term.clone()`), while render() of a term inside a larger query escapes `*`/`?` (Lead's fmt_expr) — labels equal Lead's — none.
+Task A4: Ruling: placeholders are filled in `begin` only (the spec names begin_tag) — an end tag shows `$QUERY_PART` literally — low.
+Task A4: Ruling: render's lossy spellings (stated in its doc): a slop phrase's gaps after its first word, AND inside a span as ALL OF, stacked AllAt as ALL OF [..], a bare Ordered as THEN/4294967295 — QL's lowering keeps no surface form; labels and explain's `tinql` show meaning — cosmetic.
+Task A4: complete (commits dc62ee1..d94c7f9, tests: cargo test --test functions → test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s)

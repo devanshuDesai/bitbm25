@@ -354,6 +354,114 @@ pub(crate) fn html_escape(t: &str) -> String {
     out
 }
 
+// ---- Tantivy's fragments (pg_search's snippets) over the marks ----
+
+/// One candidate snippet: the bytes `range` of the text, its score (the sum of its marks'), and
+/// its marks (document byte ranges, overlapping ones merged, scores summed).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fragment {
+    pub range: Range<usize>,
+    pub score: f32,
+    pub marks: Vec<(Range<usize>, f32)>,
+}
+
+/// Each mark's range and score (ruling R7): `Σ 1/(1+df(t))` over its terms, in `f32` as
+/// Tantivy's `terms_text` weights; `df` None (a standalone call) counts each term as `df = 1`.
+pub fn mark_scores(h: &Highlights, df: Option<&dyn Fn(&str) -> u64>) -> Vec<(Range<usize>, f32)> {
+    let weight = |t: &str| 1.0 / (1.0 + df.map_or(1, |df| df(t)) as f32);
+    h.marks.iter().map(|m| (m.range.clone(), m.terms.iter().map(|t| weight(t)).sum())).collect()
+}
+
+/// Tantivy's `FragmentAccumulator` in bytes over one event per mark (its score) and one per
+/// token of `text` that overlaps no mark (no score), in `(start, end)` order (ruling R7): the
+/// first fragment opens at byte 0, each later one at the event that overflowed the one before
+/// (`end − start > max_bytes`), a fragment ends at the largest end it took, and one is kept when
+/// its score is above 0, its marks merged where they overlap (`last.end > start`), scores
+/// summed.
+pub fn fragments(analyzer: &Analyzer, text: &str, marks: &[(Range<usize>, f32)], max_bytes: usize) -> Vec<Fragment> {
+    let mut sorted: Vec<&(Range<usize>, f32)> = marks.iter().collect();
+    sorted.sort_by_key(|(r, _)| (r.start, r.end));
+    let mut events: Vec<(usize, usize, Option<f32>)> = sorted.iter().map(|(r, s)| (r.start, r.end, Some(*s))).collect();
+    // a token is an event of its own unless it overlaps a mark: some mark starting before the
+    // token ends ends after it starts (the largest end among the marks starting before it)
+    let reach: Vec<usize> = sorted.iter().scan(0, |m, (r, _)| {
+        *m = r.end.max(*m);
+        Some(*m)
+    }).collect();
+    analyzer.for_each_token(text, |_, t, _| {
+        let k = sorted.partition_point(|(r, _)| r.start < t.end);
+        if !t.is_empty() && (k == 0 || reach[k - 1] <= t.start) {
+            events.push((t.start, t.end, None));
+        }
+    });
+    events.sort_by_key(|e| (e.0, e.1));
+    let (mut start, mut stop, mut marked) = (0usize, 0usize, Vec::<(Range<usize>, f32)>::new());
+    let mut out = Vec::new();
+    let keep = |start: usize, stop: usize, mut marked: Vec<(Range<usize>, f32)>, out: &mut Vec<Fragment>| {
+        if marked.iter().map(|(_, s)| s).sum::<f32>() > 0.0 {
+            marked.sort_by_key(|(r, _)| (r.start, r.end));
+            let mut merged: Vec<(Range<usize>, f32)> = Vec::with_capacity(marked.len());
+            for (r, s) in marked {
+                match merged.last_mut() {
+                    Some((last, ls)) if last.end > r.start => {
+                        last.end = last.end.max(r.end);
+                        *ls += s;
+                    }
+                    _ => merged.push((r, s)),
+                }
+            }
+            out.push(Fragment { range: start..stop, score: merged.iter().map(|(_, s)| s).sum(), marks: merged });
+        }
+    };
+    for (from, to, score) in events {
+        if to - start > max_bytes {
+            keep(start, stop, std::mem::take(&mut marked), &mut out);
+            (start, stop) = (from, from);
+        }
+        stop = stop.max(to);
+        if let Some(s) = score {
+            marked.push((from..to, s));
+        }
+    }
+    keep(start, stop, marked, &mut out);
+    out
+}
+
+/// The highest score; of equal ones the smaller `(start, end)` (Tantivy's
+/// `select_best_fragment_combination`).
+pub fn best_fragment(f: &[Fragment]) -> Option<&Fragment> {
+    f.iter().max_by(|l, r| match l.score.partial_cmp(&r.score).unwrap_or(std::cmp::Ordering::Equal) {
+        std::cmp::Ordering::Equal => (r.range.start, r.range.end).cmp(&(l.range.start, l.range.end)),
+        c => c,
+    })
+}
+
+/// Best first (`by_score`, ties to the earlier start) or in text order, then `offset` skipped,
+/// then at most `limit` kept, all when `limit` is 0 (Tantivy's `select_top_fragments`).
+pub fn top_fragments(f: &[Fragment], limit: usize, offset: usize, by_score: bool) -> Vec<&Fragment> {
+    let mut all: Vec<&Fragment> = f.iter().collect();
+    if by_score {
+        all.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then(a.range.start.cmp(&b.range.start)));
+    } else {
+        all.sort_by_key(|f| f.range.start);
+    }
+    all.into_iter().skip(offset).take(if limit > 0 { limit } else { usize::MAX }).collect()
+}
+
+/// Tantivy's `Snippet::to_html`: the fragment's text HTML-escaped (`encode_minimal`'s five
+/// entities, R8), `start` and `end` around each mark; marks that only touch stay two.
+pub fn fragment_html(text: &str, f: &Fragment, start: &str, end: &str) -> String {
+    let mut out = String::new();
+    let mut at = f.range.start;
+    for (r, _) in &f.marks {
+        out.push_str(&html_escape(&text[at..r.start]));
+        out.extend([start, &html_escape(&text[r.clone()]), end]);
+        at = r.end;
+    }
+    out.push_str(&html_escape(&text[at..f.range.end]));
+    out
+}
+
 /// A token as the index places it, and where its bytes are: `range` in element `element`.
 #[derive(Clone, Debug)]
 struct Placed {
