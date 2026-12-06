@@ -183,7 +183,8 @@ fn leaves<'q>(q: &'q Query, terms: &mut HashSet<&'q str>, phrases: &mut Vec<&'q 
             terms.insert(t);
         }
         Query::Phrase(ts) => phrases.push(ts),
-        Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| leaves(q, terms, phrases, patterns)),
+        // an AT LEAST marks as an OR: every kid (Lead's rule)
+        Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().for_each(|q| leaves(q, terms, phrases, patterns)),
         Query::Boost(q, _) => leaves(q, terms, phrases, patterns),
         Query::Not(_) | Query::All => {}
         // spans, unscored patterns and `*`: piece 4 highlights them

@@ -1001,6 +1001,8 @@ impl Node {
             Node::Or(kids) => kids.iter().fold(0, |m, k| m | k.eval(masks, adjacent)),
             Node::Not(_) => 0, // only valid under And, handled there (Query::check)
             Node::All => !0,
+            Node::AtLeast { min: 0, .. } => positional(&PosNode::AnyTerm, !0),
+            Node::AtLeast { min, kids } => crate::msm::rows(&kids.iter().map(|k| k.eval(masks, adjacent)).collect::<Vec<u64>>(), *min),
         }
     }
 }

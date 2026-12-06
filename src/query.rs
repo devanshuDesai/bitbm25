@@ -82,6 +82,10 @@ pub enum Query {
     /// Rows whose field holds at least one term (TINQL's `*`): unlike `All`, not empty text. Scores
     /// nothing; needs no positions; may stand anywhere.
     AnyTerm,
+    /// TRUE where at least `min` kids match; `min = 0`: where the field holds at least one term
+    /// (empty text never matches, as `AnyTerm`). Every positive term of every kid scores where
+    /// present (TINQL's `AT LEAST n OF [..]`).
+    AtLeast { min: u32, kids: Vec<Query> },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -105,7 +109,7 @@ impl Query {
             Query::And(qs) | Query::Or(qs) => qs.iter().all(Query::leaf_path),
             Query::Not(q) | Query::Boost(q, _) => q.leaf_path(),
             // the general path: its plan drives every term, scored or not, and positions
-            Query::Span(_) | Query::Unscored { .. } | Query::Range { .. } | Query::AnyTerm => false,
+            Query::Span(_) | Query::Unscored { .. } | Query::Range { .. } | Query::AnyTerm | Query::AtLeast { .. } => false,
         }
     }
 
@@ -218,7 +222,7 @@ impl Query {
     fn each_pattern(&self, f: &mut dyn FnMut(&Query) -> io::Result<()>) -> io::Result<()> {
         match self {
             Query::Term(_) | Query::Phrase(_) | Query::All | Query::AnyTerm => Ok(()),
-            Query::And(qs) | Query::Or(qs) => qs.iter().try_for_each(|q| q.each_pattern(f)),
+            Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().try_for_each(|q| q.each_pattern(f)),
             Query::Not(q) | Query::Boost(q, _) | Query::Unscored { inner: q, .. } => q.each_pattern(f),
             Query::Span(s) => s.each_query(&mut |q| q.each_pattern(f)),
             pattern => f(pattern),
@@ -228,7 +232,7 @@ impl Query {
     /// Calls `f` with each span node, in the order `eval` reaches them.
     fn each_span(&self, f: &mut dyn FnMut(&Span) -> io::Result<()>) -> io::Result<()> {
         match self {
-            Query::And(qs) | Query::Or(qs) => qs.iter().try_for_each(|q| q.each_span(f)),
+            Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().try_for_each(|q| q.each_span(f)),
             Query::Not(q) | Query::Boost(q, _) | Query::Unscored { inner: q, .. } => q.each_span(f),
             Query::Span(s) => f(s),
             _ => Ok(()),
@@ -265,6 +269,14 @@ impl Query {
             Query::Boost(q, _) | Query::Unscored { inner: q, .. } => q.eval(row, pattern, span)?,
             Query::All => true,
             Query::AnyTerm => row.len > 0,
+            // every kid in order, none skipped: patterns and spans are handed out in walk order
+            Query::AtLeast { min, kids } => {
+                let mut n = 0u64;
+                for q in kids {
+                    n += q.eval(row, pattern, span)? as u64;
+                }
+                if *min == 0 { row.len > 0 } else { n >= *min as u64 }
+            }
             Query::Span(s) => {
                 // each slot's positions in the row, then the span over them
                 let prog = span(s)?;
@@ -349,7 +361,7 @@ impl Query {
     pub(crate) fn deeper_than(&self, limit: usize) -> bool {
         match self {
             _ if limit == 0 => true,
-            Query::And(qs) | Query::Or(qs) => qs.iter().any(|q| q.deeper_than(limit - 1)),
+            Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().any(|q| q.deeper_than(limit - 1)),
             Query::Not(q) | Query::Boost(q, _) | Query::Unscored { inner: q, .. } => q.deeper_than(limit - 1),
             Query::Span(s) => s.deeper_than(limit - 1),
             _ => false,
@@ -366,7 +378,7 @@ impl Query {
                 continue;
             }
             match stack.pop().expect("one of the two is not empty") {
-                Query::And(qs) | Query::Or(qs) => stack.extend(qs),
+                Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => stack.extend(qs),
                 Query::Not(q) | Query::Boost(q, _) | Query::Unscored { inner: q, .. } => stack.push(*q),
                 Query::Span(s) => spans.push(*s),
                 _ => {}
@@ -386,7 +398,7 @@ impl Query {
                 match q {
                     Query::All => !root,
                     Query::Boost(q, _) | Query::Unscored { inner: q, .. } => all_inside(q, root),
-                    Query::And(qs) | Query::Or(qs) => qs.iter().any(|q| all_inside(q, false)),
+                    Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().any(|q| all_inside(q, false)),
                     Query::Not(q) => all_inside(q, false),
                     _ => false,
                 }
@@ -416,7 +428,7 @@ impl Query {
             Query::Boost(q, _) => q.check_at(depth + 1, not_ok, build),
             Query::Not(_) if !not_ok => Err(bad_input("NOT must sit in an AND with a positive term")),
             Query::Not(q) => q.check_at(depth + 1, false, build),
-            Query::Or(qs) => qs.iter().try_for_each(|q| q.check_at(depth + 1, false, build)),
+            Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().try_for_each(|q| q.check_at(depth + 1, false, build)),
             Query::And(qs) => {
                 let positive = qs.iter().any(|q| !matches!(q, Query::Not(_)));
                 qs.iter().try_for_each(|q| q.check_at(depth + 1, positive, build))
@@ -433,7 +445,7 @@ impl Query {
                 *src = None;
                 inner.clear_src();
             }
-            Query::And(qs) | Query::Or(qs) => qs.iter_mut().for_each(Query::clear_src),
+            Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter_mut().for_each(Query::clear_src),
             Query::Not(q) => q.clear_src(),
             // a weight never changes what matches where: two expansions of one pattern, one of
             // them weighing 0 (foundation revision 5), keep one shape
@@ -465,7 +477,7 @@ impl Query {
             match q {
                 Query::Term(t) if seen.insert(t) => out.push(t),
                 Query::Phrase(ts) => ts.iter().filter(|t| seen.insert(t)).for_each(|t| out.push(t)),
-                Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| walk(q, out, seen)),
+                Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().for_each(|q| walk(q, out, seen)),
                 Query::Boost(q, _) => walk(q, out, seen),
                 Query::Span(s) => s.each_positive(&mut |q| walk(q, out, seen)),
                 _ => {} // a term already seen, a NOT, a pattern, `All`, anything `Unscored`
@@ -507,7 +519,7 @@ impl Query {
             match q {
                 Query::Term(t) => add(t, w, out, at),
                 Query::Phrase(ts) => ts.iter().for_each(|t| add(t, w, out, at)),
-                Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| walk(q, w, out, at)),
+                Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().for_each(|q| walk(q, w, out, at)),
                 Query::Boost(q, b) => walk(q, w * *b as f64, out, at),
                 Query::Span(s) => s.each_positive(&mut |q| walk(q, w, out, at)),
                 _ => {}

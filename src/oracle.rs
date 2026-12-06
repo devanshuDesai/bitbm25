@@ -305,6 +305,7 @@ fn expand_in(q: &Query, vocab: &[String]) -> Query {
             Query::Term(_) | Query::Phrase(_) => q.clone(),
             Query::And(qs) => Query::And(qs.iter().map(|q| walk(q, cx, scoring)).collect()),
             Query::Or(qs) => Query::Or(qs.iter().map(|q| walk(q, cx, scoring)).collect()),
+            Query::AtLeast { min, kids } => Query::AtLeast { min: *min, kids: kids.iter().map(|q| walk(q, cx, scoring)).collect() },
             Query::Not(q) => Query::Not(Box::new(walk(q, cx, false))),
             Query::Boost(q, w) => Query::Boost(Box::new(walk(q, cx, scoring)), *w),
             Query::All => Query::All,

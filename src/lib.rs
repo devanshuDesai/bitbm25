@@ -1562,6 +1562,7 @@ pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::R
             Query::Term(_) | Query::Phrase(_) | Query::All | Query::AnyTerm => q.clone(),
             Query::And(qs) => Query::And(qs.iter().map(|q| walk(w, q, at)).collect::<io::Result<_>>()?),
             Query::Or(qs) => or(w, qs, at)?,
+            Query::AtLeast { min, kids } => Query::AtLeast { min: *min, kids: kids.iter().map(|q| walk(w, q, at)).collect::<io::Result<_>>()? },
             Query::Not(q) => Query::Not(Box::new(walk(w, q, &excluded)?)),
             Query::Boost(q, b) => Query::Boost(Box::new(walk(w, q, at)?), *b),
             Query::Unscored { inner, src } => {
@@ -1788,6 +1789,8 @@ enum Node {
     Or(Vec<Node>),
     Not(Box<Node>),
     All, // every row (its field's NULL rows are left out by the leaf)
+    /// At least `min` kids (`min = 0`: the row holds a term), counted by `msm::rows`.
+    AtLeast { min: u32, kids: Vec<Node> },
 }
 
 /// A node that matches by its terms' positions (or, for `AnyTerm`, its rows' lengths).
@@ -1872,6 +1875,7 @@ impl Node {
             Query::And(qs) => Node::And(qs.iter().map(|q| Node::new(q, terms, slot)).collect()),
             Query::Or(qs) => Node::Or(qs.iter().map(|q| Node::new(q, terms, slot)).collect()),
             Query::Not(q) => Node::Not(Box::new(Node::new(q, terms, slot))),
+            Query::AtLeast { min, kids } => Node::AtLeast { min: *min, kids: kids.iter().map(|q| Node::new(q, terms, slot)).collect() },
             Query::Boost(q, _) | Query::Unscored { inner: q, .. } => Node::new(q, terms, slot),
             Query::All => Node::All,
             Query::AnyTerm => Node::Pos(PosNode::AnyTerm),
@@ -1906,6 +1910,7 @@ impl Node {
             Node::Or(ks) => Node::Or(ks.iter().map(|k| k.remap(to)).collect()),
             Node::Not(k) => Node::Not(Box::new(k.remap(to))),
             Node::All => Node::All,
+            Node::AtLeast { min, kids } => Node::AtLeast { min: *min, kids: kids.iter().map(|k| k.remap(to)).collect() },
         }
     }
 
@@ -1919,6 +1924,7 @@ impl Node {
             Node::And(ks) => ks.iter().any(Node::needs_term),
             Node::Or(ks) => ks.iter().all(Node::needs_term),
             Node::Not(_) | Node::All => false,
+            Node::AtLeast { min, kids } => msm::needs_term(&kids.iter().map(Node::needs_term).collect::<Vec<_>>(), *min),
         }
     }
 }
@@ -1951,7 +1957,7 @@ impl<'q> Plan<'q> {
             match n {
                 Node::Term(_) | Node::Pos(PosNode::AnyTerm) => false,
                 Node::Pos(_) => true,
-                Node::And(kids) | Node::Or(kids) => kids.iter().any(positional),
+                Node::And(kids) | Node::Or(kids) | Node::AtLeast { kids, .. } => kids.iter().any(positional),
                 Node::Not(kid) => positional(kid),
                 Node::All => false,
             }
@@ -3180,6 +3186,18 @@ mod tests {
 
     /// `q` with each pattern replaced by the OR of the words of `vocab` it matches, every word
     /// tested the plain way above: the reference for `expand`.
+    #[test]
+    fn at_least_needs_term() {
+        let needs = |q: Query| {
+            let (mut terms, mut slot) = (Vec::new(), HashMap::new());
+            Node::new(&q, &mut terms, &mut slot).needs_term()
+        };
+        let t = |s: &str| Query::Term(s.into());
+        assert!(needs(Query::AtLeast { min: 2, kids: vec![t("a"), Query::AnyTerm, t("b")] }), "2 > 1 free");
+        assert!(!needs(Query::AtLeast { min: 1, kids: vec![t("a"), Query::AnyTerm] }));
+        assert!(!needs(Query::AtLeast { min: 0, kids: vec![t("a")] }));
+    }
+
     fn expanded_by_hand(q: &Query, vocab: &[String]) -> Query {
         // patterns never add to a term's weight (foundation revision 5): a matched term the query
         // names plainly, or an earlier scoring pattern matched, is there with weight 0
@@ -3218,6 +3236,7 @@ mod tests {
                 Query::Range { lower, upper } => or(&|w| lower.as_deref().is_none_or(|l| w >= l) && upper.as_deref().is_none_or(|u| w <= u)),
                 Query::Unscored { inner, src } => Query::Unscored { inner: Box::new(walk(inner, vocab, false, plain, seen)), src: src.clone() },
                 Query::AnyTerm => Query::AnyTerm,
+                Query::AtLeast { min, kids } => Query::AtLeast { min: *min, kids: kids.iter().map(|q| walk(q, vocab, scoring, plain, seen)).collect() },
                 Query::Span(_) => unreachable!("the pattern tests build no spans"),
             }
         }
