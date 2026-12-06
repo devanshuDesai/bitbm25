@@ -1100,8 +1100,11 @@ mod tests {
     #[pg_test]
     fn score_signature() {
         let has = |sig: &str| runs(&format!("SELECT (to_regprocedure('{sig}') IS NOT NULL)::text")) == "true";
+        // two forms that never share an arity (Lead decision 2): the options form needs dense_ratio
         assert!(has("bitbm25.score(tid,real,real,real,text[],text[])"));
-        assert!(!has("bitbm25.score(tid)"), "one signature: a plain score(ctid) takes the defaults");
+        assert!(has("bitbm25.score(tid)"));
+        let required = runs("SELECT pronargdefaults::text FROM pg_proc WHERE oid = 'bitbm25.score(tid,real,real,real,text[],text[])'::regprocedure");
+        assert_eq!(required, "4", "dense_ratio has no default");
         for sig in [
             "bitbm25.score_bound(tid,bigint)",
             "bitbm25.score_variant_bound(tid,bigint,integer)",
@@ -1115,7 +1118,7 @@ mod tests {
         ] {
             assert!(has(sig), "{sig}");
         }
-        // a plain call is bound with its defaults dropped: score_bound(ctid, K), two arguments
+        // a plain call is the one-argument form, bound as score_bound(ctid, K)
         bound_tables();
         let plan: String = Spi::connect(|c| c.select("EXPLAIN (VERBOSE, COSTS OFF) SELECT bitbm25.score(ctid) FROM docs WHERE body ==> 'apple'", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"));
         assert!(plan.contains("bitbm25.score_bound(ctid, '") && plan.contains("'::bigint)"), "{plan}");

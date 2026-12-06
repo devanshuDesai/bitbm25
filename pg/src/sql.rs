@@ -126,13 +126,20 @@ mod bitbm25 {
     }
 
     /// The row's exact BM25 score for the `==>` on its table; only valid in a bitbm25 scan, and NULL
-    /// for a row rechecked after a concurrent update. The options (TIN's) score it under another
-    /// policy: dense terms elided, other `k1`/`b`, terms added or replaced. One signature: a plain
-    /// `score(ctid)` takes the defaults, which the planner drops when it binds the call.
+    /// for a row rechecked after a concurrent update.
     #[pg_extern(stable, parallel_unsafe)]
-    fn score(
+    fn score(tid: pg_sys::ItemPointerData) -> Option<f32> {
+        crate::scan::exec::score(tid)
+    }
+
+    /// The row's score under another policy (TIN's options): dense terms elided, other `k1`/`b`,
+    /// terms added or replaced. `dense_ratio` has no default, so a plain `score(ctid)` resolves to
+    /// the one-argument form alone and its planning never expands five defaults (Lead decision 2:
+    /// the defaults cost +11% of a top 10's planning instructions).
+    #[pg_extern(name = "score", stable, parallel_unsafe)]
+    fn score_options(
         tid: Option<pg_sys::ItemPointerData>,
-        dense_ratio: default!(Option<f32>, "NULL"),
+        dense_ratio: Option<f32>,
         k1: default!(Option<f32>, "NULL"),
         b: default!(Option<f32>, "NULL"),
         term_add: default!(Option<pgrx::Array<&str>>, "NULL"),

@@ -887,20 +887,10 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
                         c.key.get_or_insert((*k.cast::<pg_sys::Const>()).constvalue.value() as i64);
                     }
                 } else if c.rebind && (*f).funcid == c.score {
-                    // the planner expanded the five options' defaults into the arguments: a call
-                    // whose options are all NULL is the plain score, bound as `score_bound(tid, K)`
-                    let args = PgList::<pg_sys::Node>::from_pg((*f).args);
-                    let plain = args.iter_ptr().skip(1).all(|a| tag(a) == pg_sys::NodeTag::T_Const && (*a.cast::<pg_sys::Const>()).constisnull);
-                    if !plain {
-                        crate::functions::not_supported_yet("bitbm25.score with scoring options"); // Task B5
-                    }
                     let k = *c.key.get_or_insert_with(next_key);
                     let konst = pg_sys::makeConst(pg_sys::INT8OID, -1, pg_sys::InvalidOid, 8, pg_sys::Datum::from(k), false, true);
-                    let mut bound = PgList::<pg_sys::Node>::new();
-                    bound.push(args.get_ptr(0).unwrap_or(std::ptr::null_mut()));
-                    bound.push(konst.cast());
                     (*f).funcid = c.bound;
-                    (*f).args = bound.into_pg();
+                    (*f).args = pg_sys::lappend((*f).args, konst.cast());
                 }
                 return false;
             }
