@@ -996,8 +996,9 @@ mod tests {
         )
         .unwrap();
         // a collect of every row is over the estimate; its top three slice holds three rows (the
-        // run's budget, 1 MB, holds the rows' visibility, 24 bytes each, but not every id)
-        Spi::run("SET LOCAL work_mem = '256kB'").unwrap();
+        // estimate holds the rows' visibility, 24 bytes each on these pages not all-visible, but
+        // not every id beside it)
+        Spi::run("SET LOCAL work_mem = '1MB'").unwrap();
         let plan = plan_of("SELECT array_agg(id) FROM mb WHERE body ==> 'x'");
         assert!(plan.contains("Aggregate Not Pushed Down: estimated state of "), "{plan}");
         let top = "SELECT (array_agg(id ORDER BY id DESC))[1:3] FROM mb WHERE body ==> 'x'";
@@ -1008,7 +1009,8 @@ mod tests {
         let plan = plan_of(sql);
         assert!(plan.contains("Aggregate") && !plan.contains("bitbm25 count"), "{plan}");
         assert!(plan.contains("Aggregate Not Pushed Down: estimated state of ") && plan.contains(" bytes exceeds work_mem (aggregate not computed in the index)"), "{plan}");
-        Spi::run("ALTER TABLE mb ALTER id SET (n_distinct = 1); ANALYZE mb").unwrap();
+        // statistics that lie: one distinct id, every page all-visible (the map's bits lost since)
+        Spi::run("ALTER TABLE mb ALTER id SET (n_distinct = 1); ANALYZE mb; UPDATE pg_class SET relallvisible = relpages WHERE oid = 'mb'::regclass").unwrap();
         let plan = plan_of(sql);
         assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{plan}");
         let f = fields(sql);
@@ -1294,6 +1296,158 @@ mod tests {
             assert!(plan_of(sql).contains("bitbm25 count"), "{sql}");
             assert_eq!(rows(sql), off, "{sql}");
             Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
+        }
+    }
+
+    // ---- review fixes ----
+
+    /// `coalesce` over a numeric array key (C1): a constant whose elements are at the column's
+    /// scale is pushed; one written at another scale stays with Postgres, which shows it as
+    /// written (the CoalesceExpr has no typmod).
+    #[pg_test]
+    fn coalesce_numeric_array_constant() {
+        fill_ar();
+        for (c, pushed) in [("'{1.5}'", false), ("'{1.50}'", true), ("'{NaN,NULL,-2.00}'", true), ("'{2.25,1}'", false)] {
+            let select = format!("coalesce(na, {c}), count(*)");
+            let direct = format!("SELECT {select} FROM ar WHERE body ==> 'x' GROUP BY 1");
+            let want = rows(&format!("SELECT {select} FROM (SELECT * FROM ar WHERE body ==> 'x' OFFSET 0) s GROUP BY 1"));
+            assert_eq!(rows(&direct), want, "{c}");
+            let plan = plan_of(&direct);
+            assert_eq!(plan.contains("bitbm25 count"), pushed, "{c}: {plan}");
+            assert!(pushed || plan.contains("(GROUP BY key not computed in the index)"), "{c}: {plan}");
+        }
+    }
+
+    /// The state estimate counts what the engine charges beside the groups (I1): 24 bytes a row
+    /// on pages not all-visible, so an unvacuumed table's aggregate stays with Postgres under a
+    /// small work_mem rather than passing the run's budget (pushed once VACUUM has made the pages
+    /// all-visible: t/008_count.pl); a small one is still pushed.
+    #[pg_test]
+    fn estimate_counts_visibility() {
+        Spi::run(
+            "CREATE TABLE ev (id int, body text, cat text COLLATE \"C\"); INSERT INTO ev SELECT g, 'x', 'c' || (g % 5) FROM generate_series(1, 50000) g;
+             CREATE INDEX ev_idx ON ev USING bitbm25 (body, id, cat bitbm25_keyword_ops); ANALYZE ev;
+             CREATE TABLE es (LIKE ev); INSERT INTO es SELECT * FROM ev WHERE id <= 1000;
+             CREATE INDEX es_idx ON es USING bitbm25 (body, id, cat bitbm25_keyword_ops); ANALYZE es;
+             SET LOCAL work_mem = '64kB'",
+        )
+        .unwrap();
+        let sql = "SELECT cat, count(*), sum(id) FROM ev WHERE body ==> 'x' GROUP BY cat";
+        assert_eq!(rows(sql), rows("SELECT cat, count(*), sum(id) FROM (SELECT * FROM ev WHERE body ==> 'x' OFFSET 0) s GROUP BY cat"));
+        let plan = plan_of(sql);
+        assert!(plan.contains("Aggregate Not Pushed Down: estimated state of ") && !plan.contains("bitbm25 count"), "{plan}");
+        let (got, want) = both("cat, count(*), sum(id)", "es", "body ==> 'x'", "GROUP BY cat");
+        assert_eq!(got, want);
+    }
+
+    /// Without statistics estimate_num_groups guesses (200 groups): the memory check takes the
+    /// input rows for the groups instead (I2), so 100,000 distinct ids stay with Postgres (whose
+    /// HashAggregate spills) rather than passing the run's budget; a small table never analyzed is
+    /// still pushed.
+    #[pg_test]
+    fn no_statistics_groups() {
+        Spi::run(
+            "CREATE TABLE ns (id int, body text); INSERT INTO ns SELECT g, 'x' FROM generate_series(1, 100000) g;
+             CREATE INDEX ns_idx ON ns USING bitbm25 (body, id);
+             CREATE TABLE nt (id int, body text); INSERT INTO nt SELECT g, 'x' FROM generate_series(1, 100) g;
+             CREATE INDEX nt_idx ON nt USING bitbm25 (body, id);
+             SET LOCAL work_mem = '4MB'",
+        )
+        .unwrap();
+        let sql = "SELECT id, count(*) FROM ns WHERE body ==> 'x' GROUP BY id";
+        assert_eq!(rows(sql), rows("SELECT id, count(*) FROM (SELECT * FROM ns WHERE body ==> 'x' OFFSET 0) s GROUP BY id"));
+        let plan = plan_of(sql);
+        assert!(plan.contains("Aggregate Not Pushed Down: estimated state of ") && !plan.contains("bitbm25 count"), "{plan}");
+        let (got, want) = both("id, count(*)", "nt", "body ==> 'x'", "GROUP BY id");
+        assert_eq!(got, want);
+    }
+
+    /// The percentile probe reads the server read-only (I3): it assigns no transaction id, so it
+    /// runs on a standby (t/020_replica.pl) and in parallel mode. (A pg_test's backend is new: the
+    /// probe runs here.)
+    #[pg_test]
+    fn percentile_probe_assigns_no_xid() {
+        let xid = || Spi::connect(|c| c.select("SELECT pg_current_xact_id_if_assigned()::text", None, &[]).unwrap().first().get_one::<String>().unwrap());
+        assert_eq!(xid(), None);
+        crate::scan::agg::round_percentiles_as_server();
+        assert_eq!(xid(), None, "the probe assigned a transaction id");
+    }
+
+    /// Each output row is finalized in the scan's per-tuple memory (I4): a cursor over 51,000
+    /// groups, each with moments' results and a facet, keeps its executor's memory flat.
+    #[pg_test]
+    fn finalization_memory_is_per_row() {
+        Spi::run(
+            "CREATE TABLE pm (id int, body text, i int, cat text COLLATE \"C\");
+             INSERT INTO pm SELECT g, 'x', g % 100, 'c' || (g % 7) FROM generate_series(1, 51000) g;
+             CREATE INDEX pm_idx ON pm USING bitbm25 (body, id, i, cat bitbm25_keyword_ops); ANALYZE pm;
+             SET LOCAL work_mem = '64MB'; SET LOCAL cursor_tuple_fraction = 1",
+        )
+        .unwrap();
+        let sql = "SELECT id, stddev(i), var_pop(i), bitbm25.facet(cat) FROM pm WHERE body ==> 'x' GROUP BY id";
+        // (one statement a call: the cursor registers the snapshot SPI would advance between them)
+        Spi::run(&format!("DECLARE pc CURSOR FOR {sql}")).unwrap();
+        Spi::run("FETCH 1000 FROM pc").unwrap();
+        // SAFETY: the open cursor's portal, its plan and its executor state.
+        let query = || unsafe { *(*pg_sys::GetPortalByName(c"pc".as_ptr())).queryDesc };
+        // SAFETY: as above.
+        assert_eq!(unsafe { (*(*query().plannedstmt).planTree).type_ }, pg_sys::NodeTag::T_CustomScan, "the cursor runs the aggregate scan");
+        // SAFETY: as above.
+        let held = || unsafe { pg_sys::MemoryContextMemAllocated((*query().estate).es_query_cxt, true) };
+        let before = held();
+        Spi::run("MOVE 50000 IN pc").unwrap();
+        let grown = held().saturating_sub(before);
+        assert!(grown < 2 << 20, "the executor's memory grew by {grown} bytes over 50,000 rows");
+        assert_eq!(Spi::connect(|c| c.select("FETCH 10 FROM pc", None, &[]).unwrap().len()), 0, "every row was read");
+    }
+
+    /// The window node scanned again (test gap): correlated subqueries whose ==> takes the outer
+    /// row's word, run per outer row, equal to WindowAgg's; and a grouped one, equal to Aggregate's.
+    #[pg_test]
+    fn window_rescanned_per_outer_row() {
+        fill_ag();
+        for sql in [
+            "SELECT w, (SELECT count(*) OVER () FROM ag WHERE body ==> w ORDER BY bitbm25.score(ctid) DESC, id LIMIT 1) FROM (VALUES ('a'), ('b'), ('zzz'), ('a')) v(w)",
+            "SELECT w, (SELECT (count(*) OVER ())::text || bitbm25.facet(cat, 2) OVER () FROM ag WHERE body ==> w ORDER BY bitbm25.score(ctid) DESC, id LIMIT 1) FROM (VALUES ('a'), ('b'), ('zzz'), ('a')) v(w)",
+        ] {
+            let plan = plan_of(sql);
+            assert!(plan.contains("bitbm25 count") && !plan.contains("WindowAgg"), "{sql}: {plan}");
+            let on = ordered_rows(sql);
+            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
+            assert!(plan_of(sql).contains("WindowAgg"), "{sql}");
+            let off = ordered_rows(sql);
+            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = on").unwrap();
+            assert_eq!(on, off, "{sql}");
+            assert_eq!(on.len(), 4, "{on:?}");
+        }
+        // a grouped aggregate per outer row: each run's memory is reset at the next rescan, the
+        // moments' calls are the scan's
+        let sql = "SELECT w, (SELECT max(cat) || ' ' || sum(i) || ' ' || stddev(i) FROM ag WHERE body ==> w) FROM (VALUES ('a'), ('b'), ('zzz'), ('a')) v(w)";
+        assert!(plan_of(sql).contains("bitbm25 count"), "{}", plan_of(sql));
+        let on = ordered_rows(sql);
+        Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
+        assert_eq!(on, ordered_rows(sql));
+        Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = on").unwrap();
+    }
+
+    /// A negative facet top raises only for a group that aggregated a row (test gap): over `id`,
+    /// which has no NULL, a FILTER that passes no row of any group raises nothing; one that passes
+    /// one group's rows raises Postgres's error.
+    #[pg_test]
+    fn negative_facet_top_only_for_groups_with_rows() {
+        fill_ag();
+        for (filter, raises) in [("id < 0", false), ("cat = 'k2'", true)] {
+            let select = format!("cat, bitbm25.facet(id, -1) FILTER (WHERE {filter})");
+            let direct = format!("SELECT {select} FROM ag WHERE body ==> 'a' GROUP BY cat");
+            assert!(plan_of(&direct).contains("bitbm25 count"), "{}", plan_of(&direct));
+            let fenced = format!("SELECT {select} FROM (SELECT * FROM ag WHERE body ==> 'a' OFFSET 0) s GROUP BY cat");
+            if raises {
+                let (got, want) = (fields(&direct), fields(&fenced));
+                assert_eq!(got[..2], want[..2], "{filter}");
+                assert!(got[3].ends_with("See bitbm25 error facet-top-invalid."), "{got:?}");
+            } else {
+                assert_eq!(rows(&direct), rows(&fenced), "{filter}");
+            }
         }
     }
 }

@@ -938,23 +938,30 @@ fn fin_of(f: u32, distinct: bool) -> Option<Fin> {
 }
 
 /// `coalesce(key, c)`'s constant as a value of the key's output: of the column's kind for a
-/// column (a numeric only at the column's display scale, M4; an array of the stored shape), the
-/// key expression's otherwise. None when it can't be represented exactly.
+/// column (a numeric only at the column's display scale, M4, an array's every element too; an
+/// array of the stored shape), the key expression's otherwise. None when it can't be represented
+/// exactly. (The CoalesceExpr has no typmod: Postgres shows the constant as written.)
 unsafe fn coalesce_value(k: &GroupKey, col: &Col, c: *mut pg_sys::Const) -> Option<Value<'static>> {
     // SAFETY: a non-NULL Const of the key's type.
     unsafe {
         let (d, t) = ((*c).constvalue, (*c).consttype);
         match k {
-            GroupKey::Column(_) if col.multi => crate::row::array_values(d, &col.kind).filter(|v| v.1).map(|v| Value::Multi(v.0.into())),
             GroupKey::Column(_) => {
                 if let ColumnKind::Numeric { scale } = col.kind {
-                    let text = pgrx::direct_function_call::<&std::ffi::CStr>(pg_sys::numeric_out, &[Some(d)])?.to_string_lossy().into_owned();
-                    let frac = text.split_once('.').map_or(0, |(_, f)| f.len());
-                    if !matches!(text.as_str(), "NaN" | "Infinity" | "-Infinity") && frac != scale.max(0) as usize {
+                    let at_scale = |n: pgrx::AnyNumeric| {
+                        let text = n.to_string(); // numeric_out's
+                        matches!(text.as_str(), "NaN" | "Infinity" | "-Infinity") || text.split_once('.').map_or(0, |(_, f)| f.len()) == scale.max(0) as usize
+                    };
+                    let exact = if col.multi { pgrx::Array::<pgrx::AnyNumeric>::from_polymorphic_datum(d, false, t)?.iter().flatten().all(at_scale) } else { at_scale(pgrx::AnyNumeric::from_polymorphic_datum(d, false, t)?) };
+                    if !exact {
                         return None;
                     }
                 }
-                crate::row::value_exact(d, t, &col.kind)
+                if col.multi {
+                    crate::row::array_values(d, &col.kind).filter(|v| v.1).map(|v| Value::Multi(v.0.into()))
+                } else {
+                    crate::row::value_exact(d, t, &col.kind)
+                }
             }
             GroupKey::DateBin { .. } | GroupKey::DateTrunc { .. } => Some(Value::Time(d.value() as i64)),
             GroupKey::ToDate(_) => Some(Value::Date(d.value() as i32)),
@@ -1173,7 +1180,10 @@ unsafe fn agg_plans(cx: &Cx, aggrefs: &[(*mut pg_sys::Aggref, Option<usize>)], t
 }
 
 /// The groups `keys` make of `input`'s rows (1 without keys), and the bytes the scan's state takes
-/// by Postgres's own group estimates and column widths; a note when it exceeds work_mem.
+/// by Postgres's own group estimates and column widths, with what the engine keeps beside the
+/// groups (`Search::aggregate_by`'s charges, I1); a note when it exceeds work_mem. A group count
+/// estimated without statistics is a guess (I2): the memory check takes the input rows for it, an
+/// upper bound, while the path's rows keep the guess.
 unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOptInfo, keys: &[*mut pg_sys::Node], scan: &AggScan, agg_args: &[Option<*mut pg_sys::Node>]) -> Result<f64, NotPushed> {
     // SAFETY: the planner's structures and expressions of the rel.
     unsafe {
@@ -1184,25 +1194,49 @@ unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::Rel
             let w = if tag(s) == pg_sys::NodeTag::T_Var && (*s.cast::<pg_sys::Var>()).varno as u32 == (*input).relid { pg_sys::get_attavgwidth((*rte).relid, (*s.cast::<pg_sys::Var>()).varattno) } else { 0 };
             (if w > 0 { w } else { pg_sys::get_typavgwidth(pg_sys::exprType(e), pg_sys::exprTypmod(e)) }) as f64
         };
-        let groups_of = |exprs: &[*mut pg_sys::Node]| if exprs.is_empty() { 1.0 } else { pg_sys::estimate_num_groups(root, node_list(exprs), rows, std::ptr::null_mut(), std::ptr::null_mut()).max(1.0) };
-        let groups = groups_of(keys);
-        let mut bytes = groups * (96.0 + keys.iter().map(|&k| width(k)).sum::<f64>());
+        // (the estimate, the groups the memory check takes)
+        let groups_of = |exprs: &[*mut pg_sys::Node]| -> (f64, f64) {
+            if exprs.is_empty() {
+                return (1.0, 1.0);
+            }
+            let mut info = pg_sys::EstimationInfo::default();
+            let g = pg_sys::estimate_num_groups(root, node_list(exprs), rows, std::ptr::null_mut(), &mut info).max(1.0);
+            (g, if info.flags & pg_sys::SELFLAG_USED_DEFAULT != 0 { rows } else { g })
+        };
+        let (groups, held) = groups_of(keys);
+        let mut bytes = held * (96.0 + keys.iter().map(|&k| width(k)).sum::<f64>());
         for (plan, arg) in scan.aggs().iter().zip(agg_args) {
             bytes += match (&plan.fin, arg) {
                 (Fin::CountDistinct | Fin::SumDistinct | Fin::AvgDistinct | Fin::Facet { .. }, Some(arg)) => {
                     let mut by = keys.to_vec();
                     by.push(*arg);
-                    groups_of(&by) * (width(*arg) + 48.0)
+                    groups_of(&by).1 * (width(*arg) + 48.0)
                 }
                 (Fin::ArrayAgg | Fin::StringAgg { .. }, Some(arg)) => {
-                    let held = if let Agg::Collect { limit: Some(n), .. } = plan.agg { groups * n as f64 } else { rows };
-                    rows.min(held) * (width(*arg) + 32.0)
+                    let kept = if let Agg::Collect { limit: Some(n), .. } = plan.agg { held * n as f64 } else { rows };
+                    rows.min(kept) * (width(*arg) + 32.0)
                 }
                 (Fin::Percentile { cont: true, .. }, _) => rows * 24.0,
                 (Fin::Percentile { cont: false, .. }, Some(arg)) => rows * (width(*arg) + 24.0),
-                _ => groups * 64.0,
+                _ => held * 64.0,
             };
         }
+        // beside the groups: each distinct FILTER's bitmap, a bit per row of the index; for a
+        // collect ordered by score, 32 bytes a match; the rows' visibility, 24 bytes a match on
+        // pages not all-visible and 16 to 24 a block of 64 rows with matches
+        let tuples = (*input).tuples.max(rows);
+        let mut filters: Vec<&PlanPred> = Vec::new();
+        for f in scan.aggs().iter().filter_map(|a| a.filter.as_ref()) {
+            if !filters.contains(&f) {
+                filters.push(f);
+            }
+        }
+        bytes += filters.len() as f64 * tuples / 8.0;
+        if scan.aggs().iter().any(|a| matches!(&a.agg, Agg::Collect { order, .. } if order.contains(&SortKey::Score))) {
+            bytes += rows * 32.0;
+        }
+        let hidden = 1.0 - (*input).allvisfrac;
+        bytes += rows * hidden * 24.0 + rows.min((tuples / 64.0).ceil()) * (16.0 + 8.0 * hidden);
         if bytes > pg_sys::work_mem as f64 * 1024.0 {
             return Err(NotPushed { rule: Rule::AggregateUnsupported, what: format!("estimated state of {} bytes exceeds work_mem", bytes as u64) });
         }
@@ -1654,14 +1688,16 @@ pub(crate) fn round_percentiles_as_server() {
         return;
     }
     // 0.3 of nine 0s and twenty-one 1s is the interpolation's proportion; 0.1 of (0.1, 0.2) is
-    // float8_lerp's sum
+    // float8_lerp's sum (every name qualified: no search_path shadows them)
     let ones = (0..30).map(|g| if g >= 9 { "1" } else { "0" }).collect::<Vec<_>>().join(",");
     let sql = format!(
-        "SELECT pg_catalog.percentile_cont(0.3::float8) WITHIN GROUP (ORDER BY x),
-                (SELECT pg_catalog.percentile_cont(0.1::float8) WITHIN GROUP (ORDER BY y) FROM pg_catalog.unnest('{{0.1,0.2}}'::float8[]) y)
-           FROM pg_catalog.unnest('{{{ones}}}'::float8[]) x"
+        "SELECT pg_catalog.percentile_cont(0.3::pg_catalog.float8) WITHIN GROUP (ORDER BY x),
+                (SELECT pg_catalog.percentile_cont(0.1::pg_catalog.float8) WITHIN GROUP (ORDER BY y) FROM pg_catalog.unnest('{{0.1,0.2}}'::pg_catalog.float8[]) y)
+           FROM pg_catalog.unnest('{{{ones}}}'::pg_catalog.float8[]) x"
     );
-    let probe = Spi::get_two::<f64, f64>(&sql).ok();
+    // read-only SPI (Spi::get_two's is writable: it assigns a transaction id, which a standby
+    // and parallel mode refuse)
+    let probe = Spi::connect(|c| c.select(&sql, Some(1), &[])?.first().get_two::<f64, f64>()).ok();
     let (proportion, lerp) = match probe {
         Some((Some(p), Some(l))) if [0.6999999999999997, 0.6999999999999993].contains(&p) && [0.11, 0.11000000000000001].contains(&l) => (p == 0.6999999999999997, l == 0.11),
         other => Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("percentile_cont rounds neither with nor without fused multiply-adds here: {other:?}")).raise(),
@@ -1731,17 +1767,42 @@ fn moments_state(poly: bool, st: &AggState, scale: i16) -> Vec<u8> {
     o
 }
 
-/// `finalfn(deserial(state))` through one hand-built call whose context is a zeroed `AggState`
-/// node (the deserializers check only that); None when the final function returns NULL.
-unsafe fn deserialize_and_finalize(deserial: pg_sys::Oid, finalfn: pg_sys::Oid, state: pg_sys::Datum) -> Option<pg_sys::Datum> {
-    // SAFETY: palloc'd nodes the size Postgres's are; builtins called with arguments of their types.
+/// The moments' finalization calls (A9), made once per scan in `cx`, the scan's query memory: one
+/// hand-built call whose context is a zeroed `AggState` node (the deserializers check only that),
+/// and each function's FmgrInfo.
+pub(crate) struct Calls {
+    cx: pg_sys::MemoryContext,
+    call: Option<(*mut pg_sys::AggState, *mut pg_sys::FunctionCallInfoBaseData)>,
+    fns: Vec<(pg_sys::Oid, *mut pg_sys::FmgrInfo)>,
+}
+
+impl Calls {
+    pub(crate) fn new(cx: pg_sys::MemoryContext) -> Calls {
+        Calls { cx, call: None, fns: Vec::new() }
+    }
+}
+
+/// `finalfn(deserial(state))` through the scan's call; None when the final function returns NULL.
+unsafe fn deserialize_and_finalize(calls: &mut Calls, deserial: pg_sys::Oid, finalfn: pg_sys::Oid, state: pg_sys::Datum) -> Option<pg_sys::Datum> {
+    // SAFETY: nodes the size Postgres's are, in the scan's memory; builtins called with arguments
+    // of their types.
     unsafe {
-        let agg = pg_sys::palloc0(std::mem::size_of::<pg_sys::AggState>()).cast::<pg_sys::AggState>();
-        (*agg).ss.ps.type_ = pg_sys::NodeTag::T_AggState;
-        let fcinfo = pg_sys::palloc0(std::mem::size_of::<pg_sys::FunctionCallInfoBaseData>() + 2 * std::mem::size_of::<pg_sys::NullableDatum>()).cast::<pg_sys::FunctionCallInfoBaseData>();
-        let call = |f: pg_sys::Oid, arg: pg_sys::Datum, nargs: i16| -> Option<pg_sys::Datum> {
-            let flinfo = pg_sys::palloc0(std::mem::size_of::<pg_sys::FmgrInfo>()).cast::<pg_sys::FmgrInfo>();
-            pg_sys::fmgr_info(f, flinfo);
+        let cx = calls.cx;
+        let (agg, fcinfo) = *calls.call.get_or_insert_with(|| {
+            let agg = pg_sys::MemoryContextAllocZero(cx, std::mem::size_of::<pg_sys::AggState>()).cast::<pg_sys::AggState>();
+            (*agg).ss.ps.type_ = pg_sys::NodeTag::T_AggState;
+            (agg, pg_sys::MemoryContextAllocZero(cx, std::mem::size_of::<pg_sys::FunctionCallInfoBaseData>() + 2 * std::mem::size_of::<pg_sys::NullableDatum>()).cast())
+        });
+        let mut call = |f: pg_sys::Oid, arg: pg_sys::Datum, nargs: i16| -> Option<pg_sys::Datum> {
+            let flinfo = match calls.fns.iter().find(|x| x.0 == f) {
+                Some(&(_, flinfo)) => flinfo,
+                None => {
+                    let flinfo = pg_sys::MemoryContextAllocZero(cx, std::mem::size_of::<pg_sys::FmgrInfo>()).cast::<pg_sys::FmgrInfo>();
+                    pg_sys::fmgr_info_cxt(f, flinfo, cx);
+                    calls.fns.push((f, flinfo));
+                    flinfo
+                }
+            };
             (*fcinfo).flinfo = flinfo;
             (*fcinfo).context = agg.cast();
             (*fcinfo).fncollation = pg_sys::InvalidOid;
@@ -1762,8 +1823,9 @@ unsafe fn deserialize_and_finalize(deserial: pg_sys::Oid, finalfn: pg_sys::Oid, 
 
 /// Aggregate `a`'s value from its state: (datum, is NULL). The counts come first (zero included,
 /// M6), then what a group of NULL inputs still gives (array_agg's `{NULL,...}`, a percentile's
-/// error); any other aggregate of no input is NULL.
-pub(crate) unsafe fn finalize(a: &AggPlan, st: &AggState) -> (pg_sys::Datum, bool) {
+/// error); any other aggregate of no input is NULL. The value is the current memory context's;
+/// the moments' calls are the scan's.
+pub(crate) unsafe fn finalize(a: &AggPlan, st: &AggState, calls: &mut Calls) -> (pg_sys::Datum, bool) {
     // SAFETY: Postgres's own functions over datums of their types.
     unsafe {
         let null = (pg_sys::Datum::from(0), true);
@@ -1812,7 +1874,7 @@ pub(crate) unsafe fn finalize(a: &AggPlan, st: &AggState) -> (pg_sys::Datum, boo
             }
             Fin::Moments { deserial, finalfn, scale } => {
                 let state = moments_state(deserial.to_u32() == pg_sys::F_NUMERIC_POLY_DESERIALIZE, st, *scale);
-                deserialize_and_finalize(*deserial, *finalfn, state.as_slice().into_datum().unwrap()).map_or(null, |d| (d, false))
+                deserialize_and_finalize(calls, *deserial, *finalfn, state.as_slice().into_datum().unwrap()).map_or(null, |d| (d, false))
             }
             Fin::Sum | Fin::Avg | Fin::SumDistinct | Fin::AvgDistinct => {
                 let avg = matches!(a.fin, Fin::Avg | Fin::AvgDistinct);
