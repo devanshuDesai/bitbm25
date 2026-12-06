@@ -565,8 +565,10 @@ checks TINQL leaves independently; the Lead manifest runs on our side.
     path field (index-level settings) turns the index-level `positions` on and pins the text
     columns that inherited `false` to `positions = 'false'`, so no other field changes. A text
     column is one whose opclass's options function is `bitbm25_text_options` (text and text[]).
-    The new index and the retired old one get names free in the schema when the HINT is made
-    (`left(<old>, 50) || '_positions'` / `'_retired'`, a number appended until free). The swap is
+    The new index and the retired old one are named `left(<old>, 40) || '_positions_' || <old
+    oid>` and `left(<old>, 40) || '_retired_' || <old oid>` (no other relation takes those names
+    by accident; a rerun after a failure finds its own leftover and stops). The catalog SQL is
+    schema-qualified (`pg_catalog.`), as Postgres's own internal queries are. The swap is
     one `DO` block (one transaction): it raises unless the new index exists on the table, is
     valid and is retired (so a stopped `CREATE INDEX CONCURRENTLY` or a name taken meanwhile
     changes nothing), then sets `retired` on both and renames the old index to its retired name;
@@ -576,6 +578,18 @@ checks TINQL leaves independently; the Lead manifest runs on our side.
 26. A build error is raised at its leaf's text only when it names a leaf and its id is not
     `invalid-input` (a host inconsistency such as an exclusion bitset of the wrong size, which
     stays `EngineAt::Other`: `invalid-input`, 22023, as 0b raises it today).
+27. The pg_search ratios of the spec's workload table (top 10 and count, 1 and 8 clients,
+    Wikipedia) belong to the parent's wave gate (its standing instruction: per-piece gates are
+    instruction counts; the pg paths get a pgbench smoke, measured only). Task 17's smoke runs
+    our side alone. Cost if wrong: ratios below 1.0 surface at the wave gate, not here.
+28. `Inner::evaluate_leaf` parses through one code path for both the per-row and the in-tree
+    (EvalPlanQual recheck) leaf, so the per-row tests cover the recheck's parse too.
+29. A manifest line may end with `only=<table>,…`: the tables it applies to (`wi-fi~2` is a
+    `superset` line on the splitting tokenizer's tables and a `same` line on `docs_ws`, where
+    nothing splits).
+30. The positions HINT keeps 0b's generic text for an index on a partition (`relispartition`):
+    its partitioned parent requires it, so the final `DROP` would fail; the HINT names the parent
+    index instead.
 24. The SQL oracle's `leaf_scores` answers every leaf through the new TINQL module (the old
     two-shape `parse` is TINQL's `a b` / `a OR b` and goes). `Spec` gains `gaps` and
     `transpositions` (defaults `collapse`, `False`) and `load_leaves` passes them; `random_stmt`,
@@ -632,19 +646,20 @@ pub(crate) struct Inputs<'a> {
     body text, note int)` with a two-field index, both `WITH (positions = true)` and the
     `max_token_bytes = 4` variants `p1m`, `p2m`; rows 1 `abcd`, 2 `acbd`, 3 `xyz` (title `t` on
     p2). Each path, its plan shape asserted with `EXPLAIN (COSTS OFF)` first:
-    (a) plain row scan `SELECT id FROM p1 WHERE body ==> q` (`Custom Scan (bitbm25)`, no
-    `Predicate` tree); (b) general row scan `SELECT id FROM p2 WHERE title ==> 'zz' OR body ==> q`
-    (a `Predicate` with two leaves); (c) plain count `SELECT count(*) FROM p1 WHERE body ==> q`
+    (a) plain row scan `SELECT id FROM p1 WHERE body ==> q` (`Custom Scan (bitbm25)`,
+    `Predicate: Leaf 0`); (b) general row scan `SELECT id FROM p2 WHERE title ==> 'zz' OR body ==> q`
+    (`Predicate: (Leaf 0 OR Leaf 1)`); (c) plain count `SELECT count(*) FROM p1 WHERE body ==> q`
     (`bitbm25 count`); (d) tree count on p2 as (b) (`bitbm25 count`); (e) matcher
-    `SELECT id FROM p1 WHERE body ==> q OR note < 0` (`Mode: matcher`); (f) a leaf left in the
-    quals, evaluated row by row by the in-tree `evaluate_leaf` parse:
-    `SELECT id FROM p2 WHERE title ==> 't' AND (body ==> q) IS NOT FALSE` (EXPLAIN VERBOSE shows
-    `bitbm25.leaf(`); (g) the per-row leaf `SELECT id FROM p1 WHERE id > 0 AND (body ==>
+    `SELECT id FROM p1 WHERE body ==> q OR note < 0` (`Mode: matcher`); (g) the per-row leaf `SELECT id FROM p1 WHERE id > 0 AND (body ==>
     label(id)) IS TRUE` with a VOLATILE `label(int)` returning q. Expected ids: `[1, 2]` at cost 1,
     `[1]` at cost 2, and the literal-split error on the `m` tables, on every path. (`cost.rs`'s
-    parse changes only an estimate and has no row-level test; it is the one-line switch.)
-  - `preserve_arrays_in_query_and_index`: as above with `position_gaps = 'preserve'`:
-    `tags ==> '"w2 w3"'` → `[]` (100 positions apart), `tags ==> 'w2 NEAR/150 w3'` → even ids.
+    parse changes only an estimate and has no row-level test; it is the one-line switch. The
+    EvalPlanQual recheck shares (g)'s parse, ruling 28.)
+  - `preserve_arrays_in_query_and_index` (a regression check; it passes before the change: the
+    query-side gaps and positions flag can't be observed until piece 6's analyzers drop or stack
+    tokens): table `pa (id int, tags text[])` rows `(1, ARRAY['w1 w2', 'w3 w4'])`, index
+    `WITH (positions = true, position_gaps = 'preserve')`: `tags ==> '"w2 w3"'` → `[]` (100
+    positions apart), `tags ==> 'w2 NEAR/150 w3'` → `[1]`; under `collapse` both `[1]`.
 - [ ] **Step 2: Run** `PGRX_HOME=… cargo pgrx test pg18 tinql_tests` — the GUC tests fail
   (`unrecognized configuration parameter`), `literal_split_from_the_index` and every path of
   `options_reach_every_parse_site` fail (no error and no cost-1 swap: the default options).
@@ -657,7 +672,9 @@ pub(crate) struct Inputs<'a> {
   Call sites: `to_engine` → `crate::tinql::parse(&inp.fields[field as usize], text)?`;
   `engine_pred`'s pre-parse → `crate::tinql::parse(&schema.fields[f as usize], &text)` and
   `Inputs { .., fields: &schema.fields }`; `evaluate_leaf` (both) →
-  `crate::tinql::parse(&self.schema.as_ref().unwrap().fields[field as usize], &text)`; `start`'s
+  `crate::tinql::parse(&self.schema.as_ref().unwrap().fields[field as usize], &text)` through one
+  code path (ruling 28: the text is the row's for a per-row leaf, the scan's for an in-tree one,
+  and an in-tree leaf's matcher is still kept across rows); `start`'s
   plain path and `count`'s plain path → `crate::tinql::parse(&schema.fields[0], text)`; `cost.rs`
   → `let Ok(q) = crate::tinql::parse(f, text) else { return None };`. `testing.rs`'s test
   helpers keep `parse_tin` (test-only, index analyzer).
@@ -703,7 +720,9 @@ Rows (engine id = our id; SQLSTATE; HINT):
 - [ ] **Step 3: Implement** the rows. Pages: index rows in `README.md` for the seven pages
   (SQLSTATE 42601, one-line summaries); `query-syntax.md` takes `tinql-syntax-error.md`'s causes
   and fixes (that file is deleted); `tinql-bad-range-bound.md` says the message (not DETAIL) lists
-  the terms and drops the `bitbm25.explain_query` reference (no such function).
+  the terms and drops the `bitbm25.explain_query` reference (no such function); every page's
+  Example shows the row's HINT; `tinql-unsupported-construct.md` lists only `^N` and `AT LEAST`
+  (phrases and the rest are supported now).
 - [ ] **Step 4: Run** `PGPORT=29018 ./check.sh 18` — all pass (`every_error_id_has_page`
   included).
 - [ ] **Step 5: Commit** `pg: TINQL error ids with their SQLSTATEs, HINTs and pages`.
@@ -711,7 +730,7 @@ Rows (engine id = our id; SQLSTATE; HINT):
 ### Task 12: errors found while a search is built point at their leaf
 
 **Files:**
-- Modify: `pg/src/diag.rs` (`leaf_of`), `pg/src/scan/exec.rs` (`engine_pred` returns the leaves'
+- Modify: `pg/src/diag.rs` (`query_leaf`), `pg/src/scan/matcher.rs` (a comment), `pg/src/scan/exec.rs` (`engine_pred` returns the leaves'
   texts; `start`'s `Search::new` and `Search::in_schema` raise sites), `pg/src/scan/count.rs`
   (`pred_for`, `count` and `aggregate`'s sites), `pg/src/tinql_tests.rs`
 
@@ -745,6 +764,10 @@ leaf beyond keeping them); the caret is computed only when raising (0b's rule).
     `character 6: y OR x*`.
   - `count_error_at_its_leaf`: `SELECT count(*) FROM b2 WHERE title ==> 'x' AND body ==> '"a b"'`
     (EXPLAIN shows `bitbm25 count`) → the same CONTEXT.
+  - `matcher_and_aggregate_errors_at_their_leaf`: `b2` with a `note int` column (not covered):
+    `SELECT * FROM b2 WHERE body ==> '"a b"' OR note < 0` (`Mode: matcher`: the statistics
+    search) and `SELECT count(*), sum(note) FROM b2 WHERE title ==> 'x' AND body ==> '"a b"'`
+    with `note` covered in a second table `b4` (the aggregate scan) → the same CONTEXT.
 - [ ] **Step 2: Run** — they fail (`f[4]` has no `bitbm25 query text`; no table names).
 - [ ] **Step 3: Implement.** `query_leaf`: `bitbm25::diagnostic(e)` → `Refused { id, values }`
   with `id != "invalid-input"` → the `"leaf"` value parsed. `engine_pred` fills `texts[j]` for
@@ -760,7 +783,7 @@ leaf beyond keeping them); the caret is computed only when raising (0b's rule).
 ### Task 13: `phrase-needs-positions` names the switchover from the catalog
 
 **Files:**
-- Modify: `pg/src/diag.rs` (`LeafColumn`, `EngineAt::Query.column`, `IndexDef`, `switchover`,
+- Modify: `pg/src/testing.rs` (`column: None` on its three `EngineAt::Query`), `pg/src/diag.rs` (`LeafColumn`, `EngineAt::Query.column`, `IndexDef`, `switchover`,
   `positions_hint`, `raise_engine`'s HINT), `pg/src/diag_tests.rs` (unit `switchover_text`),
   every `EngineAt::Query` construction (`exec.rs` `Inner::at`, `engine_pred`, `LeafTexts::raise`;
   `count.rs`'s plain path; `testing.rs` with `column: None`), `pg/docs/errors/phrase-needs-positions.md`
@@ -789,11 +812,11 @@ pub(crate) struct IndexColumn { pub(crate) def: String /* key, COLLATE, opclass 
 // IndexDef also holds `retired: String` (the old index's retired name, quoted, unqualified, free
 // when the HINT is made); `new` is free likewise.
 pub(crate) fn switchover(d: &IndexDef, column: LeafColumn) -> String;
-pub(crate) fn positions_hint(index: pg_sys::Oid, column: LeafColumn) -> String; // SPI over the catalog, then switchover
+pub(crate) fn positions_hint(index: pg_sys::Oid, column: LeafColumn) -> Option<String>; // SPI over the catalog, then switchover; None for a partition's index (ruling 30)
 ```
 `switchover` output, one line (the `DO` tag is `$swap$`, `$swap1$`, … whichever the text
 doesn't contain):
-`CREATE INDEX CONCURRENTLY <new> ON <table> USING bitbm25 (<def> [(<k> = <v>, …)], …) WITH (<options but retired>, retired = 'true')[ TABLESPACE <ts>][ WHERE <pred>]; DO $swap$ BEGIN IF NOT EXISTS (SELECT FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indexrelid = '<schema>.<new>'::regclass AND i.indrelid = '<table>'::regclass AND i.indisvalid AND 'retired=true' = ANY (c.reloptions)) THEN RAISE EXCEPTION 'the new index is missing, not valid or not retired: drop it if it exists, then run the CREATE again'; END IF; ALTER INDEX <schema>.<new> SET (retired = false); ALTER INDEX <old> SET (retired = true); ALTER INDEX <old> RENAME TO <retired>; END $swap$; DROP INDEX CONCURRENTLY <schema>.<retired>; -- a copy of the index with positions on this field, built beside it and swapped in`
+`CREATE INDEX CONCURRENTLY <new> ON <table> USING bitbm25 (<def> [(<k> = <v>, …)], …) WITH (<options but retired>, retired = 'true')[ TABLESPACE <ts>][ WHERE <pred>]; DO $swap$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid WHERE i.indexrelid = pg_catalog.to_regclass('<schema>.<new>') AND i.indrelid = '<table>'::regclass AND i.indisvalid AND 'retired=true' = ANY (c.reloptions)) THEN RAISE EXCEPTION 'the new index is missing, not valid or not retired: drop it if it exists, then run the CREATE again'; END IF; ALTER INDEX <schema>.<new> SET (retired = false); ALTER INDEX <old> SET (retired = true); ALTER INDEX <old> RENAME TO <retired>; END $swap$; DROP INDEX CONCURRENTLY <schema>.<retired>; -- a copy of the index with positions on this field, built beside it and swapped in`
 (the regclass literals are the quoted names, `'` doubled).
 Catalog reads (one SPI query a column, `k` 1-based): the key from `pg_get_indexdef(i, k, false)`
 (the column name or expression only); ` COLLATE <nsp>.<name>` when `indcollation[k-1]` (oidvector,
@@ -811,7 +834,10 @@ generic HINT stays.
     `title x.bitbm25_text_ops` and `body x.bitbm25_text_ops` (options `k1 = '2'`,
     `positions = 'false'`), options `b = '0.5'`, `retired = 'false'`, predicate `(id > 0)`:
     `switchover(&d, LeafColumn::Text(2))` =
-    `CREATE INDEX CONCURRENTLY pt_idx_positions ON public.pt USING bitbm25 (title x.bitbm25_text_ops, body x.bitbm25_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); DO $swap$ BEGIN IF NOT EXISTS (SELECT FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indexrelid = 'public.pt_idx_positions'::regclass AND i.indrelid = 'public.pt'::regclass AND i.indisvalid AND 'retired=true' = ANY (c.reloptions)) THEN RAISE EXCEPTION 'the new index is missing, not valid or not retired: drop it if it exists, then run the CREATE again'; END IF; ALTER INDEX public.pt_idx_positions SET (retired = false); ALTER INDEX public.pt_idx SET (retired = true); ALTER INDEX public.pt_idx RENAME TO pt_idx_retired; END $swap$; DROP INDEX CONCURRENTLY public.pt_idx_retired; -- a copy of the index with positions on this field, built beside it and swapped in`;
+    (`new` = `pt_idx_positions_16384`, `retired` = `pt_idx_retired_16384`)
+    `CREATE INDEX CONCURRENTLY pt_idx_positions_16384 ON public.pt USING bitbm25 (title x.bitbm25_text_ops, body x.bitbm25_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); DO $swap$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid WHERE i.indexrelid = pg_catalog.to_regclass('public.pt_idx_positions_16384') AND i.indrelid = 'public.pt'::regclass AND i.indisvalid AND 'retired=true' = ANY (c.reloptions)) THEN RAISE EXCEPTION 'the new index is missing, not valid or not retired: drop it if it exists, then run the CREATE again'; END IF; ALTER INDEX public.pt_idx_positions_16384 SET (retired = false); ALTER INDEX public.pt_idx SET (retired = true); ALTER INDEX public.pt_idx RENAME TO pt_idx_retired_16384; END $swap$; DROP INDEX CONCURRENTLY public.pt_idx_retired_16384; -- a copy of the index with positions on this field, built beside it and swapped in`;
+    and a quoting case: table `"q t"`, index `"q'idx"`: the regclass literals read
+    `'public."q t"'::regclass` and `pg_catalog.to_regclass('public."q''idx_positions_1"')`.
     and `LeafColumn::Json` gives `title x.bitbm25_text_ops (positions = 'false')`, body's options
     unchanged, `WITH (b = '0.5', positions = 'true', retired = 'true')`.
   - pgrx `positions_hint_from_catalog` (`tinql_tests.rs`): `pt (id int, title text, body text)`
@@ -821,7 +847,10 @@ generic HINT stays.
     with `CREATE INDEX CONCURRENTLY pt_idx_positions ON public.pt USING bitbm25 (title ` and
     contains `body ` … `(k1='2'` or `k1 = '2'` as `attoptions` spells it `, positions = 'true')`,
     `WITH (b = '0.5', retired = 'true') WHERE (id > 0);` and ends with `swapped in.  See bitbm25
-    error phrase-needs-positions.`
+    error phrase-needs-positions.`; a jsonb case: `pj (id int, title text, meta jsonb)` index
+    `(title, meta)` with a row `{"c": "a b"}`, `meta->>'c' ==> '"a b"'` → the HINT has
+    `title <nsp>.bitbm25_text_ops (positions = 'false')` and `positions = 'true'` among the
+    `WITH` options; a partition's index → 0b's generic HINT naming the parent index.
   - TAP `t/031_positions_hint.pl`: the same table and index with 2 rows (`'a b'`, `'b a'`); the
     phrase query fails; the HINT (from psql's stderr) runs as given through psql with
     `on_error_stop => 0` (a user's default); the query then returns `1`; `pt_idx` no longer
@@ -831,7 +860,8 @@ generic HINT stays.
     CREATE fails, the `DO` raises (wrong table), the DROP finds no retired index, the old index
     still answers; (ii) the new name made meanwhile on the same table `WITH (retired = true)`,
     then marked `indisvalid = false` by hand (a stopped concurrent build's state): the `DO` raises
-    (not valid) and the old index still answers.
+    (not valid) and the old index still answers; (iii) the jsonb case end to end (the
+    `meta` path gains positions, `title` doesn't); (iv) names with a space and a `'`.
 - [ ] **Step 2: Run** — the unit test fails to compile, the pgrx test fails (0b's placeholder).
 - [ ] **Step 3: Implement** as above. `raise_engine`: when the mapped id is
   `phrase-needs-positions` and `at` is `Query { relation: Some((_, index)), column: Some(c), .. }`,
