@@ -10,7 +10,7 @@ use bitbm25::{Cursor, Search, SharedThreshold, SortTuple, TextValue, Truth};
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
-use crate::diag::{cursor_position, raise_engine, EngineAt};
+use crate::diag::{cursor_position, raise_engine, EngineAt, LeafColumn};
 use crate::ids::{pack, unpack};
 use crate::descriptor::Descriptor;
 use crate::scan::plan::Private;
@@ -279,7 +279,8 @@ impl Inner {
         let relation = unsafe { Some(((*self.heap).rd_id, (*self.index).rd_id)) };
         // SAFETY: the scan's executor state, alive while it runs.
         let cursor = unsafe { cursor_position(self.estate, self.carets[self.private.tree.leaves[i].query as usize]) };
-        EngineAt::Query { text, cursor, relation }
+        let column = self.desc.as_ref().and_then(|d| Self::field_of(d, &self.private.tree.leaves[i].target).map(|f| leaf_column(d, f)));
+        EngineAt::Query { text, cursor, relation, column }
     }
 
     /// Leaf `i`'s value for the row in `slot`, tested on the row itself: the indexed expression
@@ -378,16 +379,18 @@ pub(crate) fn engine_pred(
     let unknown: BTreeSet<u16> = tree.leaves.iter().enumerate().filter(|(_, l)| (l.in_tree && values[l.query as usize].is_none()) || Inner::field_of(desc, &l.target).is_none()).map(|(i, _)| i as u16).collect();
     let cand = tree.pred.candidate(impure, &unknown);
     let engine_idx = tree.engine_leaf_indexes(&cand);
-    let mut texts = LeafTexts { texts: vec![(String::new(), -1); engine_idx.iter().flatten().count()], estate, relation };
+    let mut texts = LeafTexts { texts: vec![(String::new(), -1, LeafColumn::Json); engine_idx.iter().flatten().count()], estate, relation };
     for (i, l) in tree.leaves.iter().enumerate() {
         if let Some(j) = engine_idx[i] {
             let text = text_of(i).unwrap_or_default();
-            if let Err(e) = crate::tinql::parse(&schema.fields[Inner::field_of(desc, &l.target).unwrap() as usize], &text) {
+            let field = Inner::field_of(desc, &l.target).unwrap();
+            let column = leaf_column(desc, field);
+            if let Err(e) = crate::tinql::parse(&schema.fields[field as usize], &text) {
                 // SAFETY: the caller's executor state.
                 let cursor = unsafe { cursor_position(estate, carets[l.query as usize]) };
-                raise_engine(e, EngineAt::Query { text: &text, cursor, relation });
+                raise_engine(e, EngineAt::Query { text: &text, cursor, relation, column: Some(column) });
             }
-            texts.texts[j] = (text, carets[l.query as usize]);
+            texts.texts[j] = (text, carets[l.query as usize], column);
         }
     }
     let field_of = |t: &LeafTarget| Inner::field_of(desc, t);
@@ -396,10 +399,16 @@ pub(crate) fn engine_pred(
     (pred, unknown, engine_idx, texts)
 }
 
-/// The engine leaves' query texts and caret locations, by the engine's leaf number (`("leaf", n)`
-/// in its errors), to raise an error found while a search is built at its leaf's text.
+/// The index column field `f` of `desc` comes from, for the positions HINT.
+pub(crate) fn leaf_column(desc: &Descriptor, f: u16) -> LeafColumn {
+    desc.base.fields.get(f as usize).map_or(LeafColumn::Json, |fd| LeafColumn::Text(fd.column))
+}
+
+/// The engine leaves' query texts, caret locations and columns, by the engine's leaf number
+/// (`("leaf", n)` in its errors), to raise an error found while a search is built at its leaf's
+/// text.
 pub(crate) struct LeafTexts {
-    texts: Vec<(String, i32)>,
+    texts: Vec<(String, i32, LeafColumn)>,
     estate: *mut pg_sys::EState,
     relation: Option<(pg_sys::Oid, pg_sys::Oid)>,
 }
@@ -408,10 +417,10 @@ impl LeafTexts {
     /// Raises `e` at the leaf it names (caret, CONTEXT, index), else as `EngineAt::Other`.
     pub(crate) fn raise(&self, e: std::io::Error) -> ! {
         match crate::diag::query_leaf(&e).and_then(|n| self.texts.get(n)) {
-            Some((text, location)) => {
+            Some((text, location, column)) => {
                 // SAFETY: the executor state of the scan that built the search, still running.
                 let cursor = unsafe { cursor_position(self.estate, *location) };
-                raise_engine(e, EngineAt::Query { text, cursor, relation: self.relation })
+                raise_engine(e, EngineAt::Query { text, cursor, relation: self.relation, column: Some(*column) })
             }
             None => raise_engine(e, EngineAt::Other),
         }

@@ -203,4 +203,34 @@ mod tests {
         assert!(f[3].ends_with("See bitbm25 error query-too-many-terms."), "{f:?}");
         at_leaf(sql, "b3", "bitbm25 query text, character 6: y OR x*");
     }
+
+    /// The positions HINT from the catalog: the index's columns, opclasses and options, the field
+    /// with positions on, a jsonb path's case, and a partition's.
+    #[pg_test]
+    fn positions_hint_from_catalog() {
+        Spi::run(
+            "CREATE TABLE pt (id int, title text, body text, meta jsonb); INSERT INTO pt VALUES (1, 'x', 'a b', '{\"c\": \"a b\"}');
+             CREATE INDEX pt_idx ON pt USING bitbm25 (title, body bitbm25_text_ops (k1 = 2)) WITH (b = 0.5) WHERE id > 0;
+             CREATE TABLE pj (id int, title text, meta jsonb); INSERT INTO pj VALUES (1, 'x', '{\"c\": \"a b\"}');
+             CREATE INDEX pj_idx ON pj USING bitbm25 (title, meta)",
+        )
+        .unwrap();
+        let q = |sql: &str| Spi::get_one::<String>(sql).unwrap().unwrap();
+        let (oid, nsp, ops) = (q("SELECT 'pt_idx'::regclass::oid::text"), q("SELECT quote_ident(relnamespace::regnamespace::text) FROM pg_class WHERE relname = 'pt'"), q("SELECT quote_ident(n.nspname) FROM pg_opclass o JOIN pg_namespace n ON n.oid = o.opcnamespace WHERE opcname = 'bitbm25_text_ops'"));
+        let f = fields("SELECT * FROM pt WHERE id > 0 AND body ==> '\"a b\"'");
+        assert_eq!(f[0], "55000", "{f:?}");
+        let want = format!("CREATE INDEX CONCURRENTLY pt_idx_positions_{oid} ON {nsp}.pt USING bitbm25 (title {ops}.bitbm25_text_ops, body {ops}.bitbm25_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); DO $swap$");
+        assert!(f[3].starts_with(&want), "{}\n{want}", f[3]);
+        assert!(f[3].ends_with(&format!("DROP INDEX CONCURRENTLY {nsp}.pt_idx_retired_{oid}; -- a copy of the index with positions on this field, built beside it and swapped in.  See bitbm25 error phrase-needs-positions.")), "{}", f[3]);
+        let f = fields("SELECT * FROM pj WHERE meta->>'c' ==> '\"a b\"'");
+        assert_eq!(f[0], "55000", "{f:?}");
+        assert!(f[3].contains(&format!("(title {ops}.bitbm25_text_ops (positions = 'false'), meta {ops}.bitbm25_json_ops) WITH (positions = 'true', retired = 'true');")), "{}", f[3]);
+        Spi::run(
+            "CREATE TABLE pp (id int, body text) PARTITION BY RANGE (id); CREATE TABLE pp1 PARTITION OF pp FOR VALUES FROM (0) TO (100);
+             INSERT INTO pp VALUES (1, 'a b'); CREATE INDEX pp_idx ON pp USING bitbm25 (body)",
+        )
+        .unwrap();
+        let f = fields("SELECT * FROM pp1 WHERE body ==> '\"a b\"'");
+        assert!(f[3].starts_with(&format!("This index is on a partition, so it can't be swapped alone: build the partitioned index {nsp}.pp_idx again with positions = true on this field.")), "{}", f[3]);
+    }
 }

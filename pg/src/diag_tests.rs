@@ -97,6 +97,56 @@ mod unit {
         assert_eq!(crate::diag::engine_mapping("no-such-id", false).1, "invalid-input");
         assert_eq!(crate::diag::engine_mapping("no-such-id", true).1, "query-syntax");
     }
+
+    fn def(columns: Vec<crate::diag::IndexColumn>, options: &[(&str, &str)]) -> crate::diag::IndexDef {
+        let opts = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        crate::diag::IndexDef {
+            old: "public.pt_idx".into(),
+            schema: "public".into(),
+            new: "pt_idx_positions_16384".into(),
+            retired: "pt_idx_retired_16384".into(),
+            table: "public.pt".into(),
+            columns,
+            options: opts(options),
+            tablespace: None,
+            predicate: Some("(id > 0)".into()),
+            partition_of: None,
+        }
+    }
+
+    fn column(d: &str, options: &[(&str, &str)], text: bool) -> crate::diag::IndexColumn {
+        crate::diag::IndexColumn { def: d.into(), options: options.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), text }
+    }
+
+    /// The positions HINT's switchover, from an index's definition (ruling 23).
+    #[test]
+    fn switchover_text() {
+        use crate::diag::{switchover, LeafColumn};
+        let d = def(vec![column("title x.bitbm25_text_ops", &[], true), column("body x.bitbm25_text_ops", &[("k1", "'2'"), ("positions", "'false'")], true)], &[("b", "'0.5'"), ("retired", "'false'")]);
+        assert_eq!(
+            switchover(&d, LeafColumn::Text(2)),
+            "CREATE INDEX CONCURRENTLY pt_idx_positions_16384 ON public.pt USING bitbm25 (title x.bitbm25_text_ops, body x.bitbm25_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); \
+             DO $swap$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid WHERE i.indexrelid = pg_catalog.to_regclass('public.pt_idx_positions_16384') AND i.indrelid = 'public.pt'::regclass AND i.indisvalid AND 'retired=true' = ANY (c.reloptions)) THEN RAISE EXCEPTION 'the new index is missing, not valid or not retired: drop it if it exists, then run the CREATE again'; END IF; \
+             ALTER INDEX public.pt_idx_positions_16384 SET (retired = false); ALTER INDEX public.pt_idx SET (retired = true); ALTER INDEX public.pt_idx RENAME TO pt_idx_retired_16384; END $swap$; \
+             DROP INDEX CONCURRENTLY public.pt_idx_retired_16384; -- a copy of the index with positions on this field, built beside it and swapped in"
+        );
+        // a jsonb path's field takes the index-level positions; text columns that inherited false keep it
+        let d = def(vec![column("title x.bitbm25_text_ops", &[], true), column("tags x.bitbm25_text_array_ops", &[("k1", "'2'")], true), column("meta x.bitbm25_json_ops", &[], false)], &[("b", "'0.5'"), ("positions", "'false'")]);
+        let json = switchover(&d, LeafColumn::Json);
+        assert!(json.contains("USING bitbm25 (title x.bitbm25_text_ops (positions = 'false'), tags x.bitbm25_text_array_ops (k1 = '2', positions = 'false'), meta x.bitbm25_json_ops) WITH (b = '0.5', positions = 'true', retired = 'true')"), "{json}");
+        // names that need quoting stay quoted in the regclass literals
+        let mut d = def(vec![column("body x.bitbm25_text_ops", &[], true)], &[]);
+        (d.old, d.new, d.table) = ("public.\"q'idx\"".into(), "\"q'idx_positions_1\"".into(), "public.\"q t\"".into());
+        let q = switchover(&d, LeafColumn::Text(1));
+        assert!(q.contains("pg_catalog.to_regclass('public.\"q''idx_positions_1\"') AND i.indrelid = 'public.\"q t\"'::regclass"), "{q}");
+        assert!(q.contains("WITH (retired = 'true')"), "{q}");
+        // the dollar tag avoids the text's own
+        d.predicate = Some("(note <> '$swap$')".into());
+        assert!(switchover(&d, LeafColumn::Text(1)).contains("DO $swap1$ BEGIN"));
+        // a partition's index can't be swapped alone
+        d.partition_of = Some("public.p_idx".into());
+        assert_eq!(switchover(&d, LeafColumn::Text(1)), "This index is on a partition, so it can't be swapped alone: build the partitioned index public.p_idx again with positions = true on this field.");
+    }
 }
 
 #[pgrx::pg_schema]

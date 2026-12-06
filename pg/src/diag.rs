@@ -190,8 +190,17 @@ unsafe extern "C-unwind" fn extra_fields(arg: *mut c_void) {
 /// the statement, 0 for none), or anything else.
 #[derive(Clone, Copy)]
 pub(crate) enum EngineAt<'a> {
-    Query { text: &'a str, cursor: i32, relation: Option<(pg_sys::Oid, pg_sys::Oid)> },
+    /// `column`: the index column the query's field is, for the positions HINT.
+    Query { text: &'a str, cursor: i32, relation: Option<(pg_sys::Oid, pg_sys::Oid)>, column: Option<LeafColumn> },
     Other,
+}
+
+/// The index column a leaf's field comes from: a text column (1-based), or a jsonb column's path,
+/// whose settings are the index-level options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeafColumn {
+    Text(i16),
+    Json,
 }
 
 /// Engine `Refused` ids: (engine id, our id, SQLSTATE, hint). Ids a user can act on are ours
@@ -275,10 +284,13 @@ pub(crate) fn raise_engine(e: io::Error, at: EngineAt) -> ! {
             if !detail.is_empty() {
                 d = d.detail(detail);
             }
-            if let EngineAt::Query { text, cursor, relation } = at {
+            if let EngineAt::Query { text, cursor, relation, column } = at {
                 d = d.query_span(text, span.clone().unwrap_or(0..text.len()), cursor);
                 if let Some((heap, index)) = relation {
                     d = d.relation(heap, index);
+                    if let (Some(c), "phrase-needs-positions") = (column, ours) {
+                        d = d.hint(positions_hint(index, c));
+                    }
                 }
             }
             d.raise()
@@ -313,10 +325,158 @@ fn raise_kind(e: io::Error, at: EngineAt) -> ! {
         _ => raise_io("bitbm25 engine I/O", e),
     };
     match at {
-        EngineAt::Query { text, cursor, relation: Some((heap, index)) } => d.query_span(text, 0..text.len(), cursor).relation(heap, index).raise(),
-        EngineAt::Query { text, cursor, relation: None } => d.query_span(text, 0..text.len(), cursor).raise(),
+        EngineAt::Query { text, cursor, relation: Some((heap, index)), .. } => d.query_span(text, 0..text.len(), cursor).relation(heap, index).raise(),
+        EngineAt::Query { text, cursor, relation: None, .. } => d.query_span(text, 0..text.len(), cursor).raise(),
         EngineAt::Other => d.raise(),
     }
+}
+
+/// An index's definition as the positions switchover rebuilds it, every name quoted and every
+/// option value quoted by Postgres.
+pub(crate) struct IndexDef {
+    /// The index, schema-qualified.
+    pub(crate) old: String,
+    pub(crate) schema: String,
+    /// The new index's and the retired old one's names (unqualified, free when the HINT is made).
+    pub(crate) new: String,
+    pub(crate) retired: String,
+    /// The table, schema-qualified.
+    pub(crate) table: String,
+    pub(crate) columns: Vec<IndexColumn>,
+    /// The index's `WITH` options: name, quoted value.
+    pub(crate) options: Vec<(String, String)>,
+    pub(crate) tablespace: Option<String>,
+    pub(crate) predicate: Option<String>,
+    /// For an index on a partition: the partitioned index it belongs to.
+    pub(crate) partition_of: Option<String>,
+}
+
+/// One key column: its key with COLLATE and opclass, its opclass options, and whether that
+/// opclass takes `positions` (a text field's).
+pub(crate) struct IndexColumn {
+    pub(crate) def: String,
+    pub(crate) options: Vec<(String, String)>,
+    pub(crate) text: bool,
+}
+
+/// The switchover that gives `column`'s field positions (query-language spec, "Storage and
+/// format"; plan ruling 23): a copy of the index with positions on that field, built concurrently
+/// and retired; one `DO` block that checks the copy is there, valid and retired, then swaps
+/// `retired` and renames the old index aside; then the old one dropped under its new name, which
+/// exists only if the swap committed. A failed step leaves the old index serving. For an index
+/// on a partition, which can't be swapped alone, what to do instead.
+pub(crate) fn switchover(d: &IndexDef, column: LeafColumn) -> String {
+    if let Some(parent) = &d.partition_of {
+        return format!("This index is on a partition, so it can't be swapped alone: build the partitioned index {parent} again with positions = true on this field.");
+    }
+    let list = |o: &[(String, String)]| o.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", ");
+    let set = |o: &mut Vec<(String, String)>, v: &str| {
+        o.retain(|(k, _)| k != "positions");
+        o.push(("positions".into(), v.into()));
+    };
+    let columns: Vec<String> = d
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(k, c)| {
+            let mut o = c.options.clone();
+            match column {
+                LeafColumn::Text(n) if n as usize == k + 1 => set(&mut o, "'true'"),
+                LeafColumn::Json if c.text && !o.iter().any(|(k, _)| k == "positions") => set(&mut o, "'false'"),
+                _ => {}
+            }
+            if o.is_empty() { c.def.clone() } else { format!("{} ({})", c.def, list(&o)) }
+        })
+        .collect();
+    let mut with: Vec<(String, String)> = d.options.iter().filter(|(k, _)| k != "retired").cloned().collect();
+    if column == LeafColumn::Json {
+        set(&mut with, "'true'");
+    }
+    with.push(("retired".into(), "'true'".into()));
+    let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let new = format!("{}.{}", d.schema, d.new);
+    let create = format!(
+        "CREATE INDEX CONCURRENTLY {} ON {} USING bitbm25 ({}) WITH ({}){}{};",
+        d.new,
+        d.table,
+        columns.join(", "),
+        list(&with),
+        d.tablespace.as_ref().map_or(String::new(), |t| format!(" TABLESPACE {t}")),
+        d.predicate.as_ref().map_or(String::new(), |p| format!(" WHERE {p}")),
+    );
+    let body = format!(
+        " BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid WHERE i.indexrelid = pg_catalog.to_regclass({}) AND i.indrelid = {}::regclass AND i.indisvalid AND 'retired=true' = ANY (c.reloptions)) THEN RAISE EXCEPTION 'the new index is missing, not valid or not retired: drop it if it exists, then run the CREATE again'; END IF; \
+         ALTER INDEX {new} SET (retired = false); ALTER INDEX {old} SET (retired = true); ALTER INDEX {old} RENAME TO {retired}; END ",
+        lit(&new),
+        lit(&d.table),
+        old = d.old,
+        retired = d.retired,
+    );
+    let all = format!("{create}{body}");
+    let tag = (0..).map(|n| if n == 0 { "$swap$".to_string() } else { format!("$swap{n}$") }).find(|t| !all.contains(t.as_str())).expect("a free tag");
+    format!("{create} DO {tag}{body}{tag}; DROP INDEX CONCURRENTLY {}.{}; -- a copy of the index with positions on this field, built beside it and swapped in", d.schema, d.retired)
+}
+
+/// The positions HINT for `index`'s `column`, from the catalog.
+pub(crate) fn positions_hint(index: pg_sys::Oid, column: LeafColumn) -> String {
+    switchover(&index_def(index), column)
+}
+
+/// `index`'s definition from the catalog, through SPI (read-only).
+fn index_def(index: pg_sys::Oid) -> IndexDef {
+    let oid = index.to_u32();
+    // name=value, the value quoted
+    let opts = |v: Option<Vec<String>>| v.unwrap_or_default().into_iter().map(|o| { let (k, v) = o.split_once('=').unwrap_or((&o, "")); (k.to_string(), pgrx::spi::quote_literal(v)) }).collect::<Vec<_>>();
+    Spi::connect(|c| {
+        let head = c
+            .select(&format!(
+                "SELECT pg_catalog.quote_ident(n.nspname), x.relname::text, pg_catalog.quote_ident(tn.nspname) || '.' || pg_catalog.quote_ident(t.relname),
+                        x.reloptions, (SELECT pg_catalog.quote_ident(spcname) FROM pg_catalog.pg_tablespace WHERE oid = x.reltablespace),
+                        pg_catalog.pg_get_expr(i.indpred, i.indrelid),
+                        (SELECT pg_catalog.quote_ident(pn.nspname) || '.' || pg_catalog.quote_ident(p.relname) FROM pg_catalog.pg_inherits h
+                           JOIN pg_catalog.pg_class p ON p.oid = h.inhparent JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace WHERE h.inhrelid = x.oid)
+                 FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class x ON x.oid = i.indexrelid JOIN pg_catalog.pg_namespace n ON n.oid = x.relnamespace
+                   JOIN pg_catalog.pg_class t ON t.oid = i.indrelid JOIN pg_catalog.pg_namespace tn ON tn.oid = t.relnamespace
+                 WHERE i.indexrelid = {oid}"
+            ), None, &[])
+            .expect("the index's catalog row")
+            .first();
+        let get = |k: usize| head.get::<String>(k).expect("a text column");
+        let (schema, name) = (get(1).expect("a schema"), get(2).expect("a name"));
+        // the old name clipped to 40 bytes on a character boundary, so the suffixes fit in NAMEDATALEN
+        let mut cut = name.len().min(40);
+        while !name.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let named = |suffix: &str| pgrx::spi::quote_identifier(format!("{}_{suffix}_{oid}", &name[..cut]));
+        let columns = c
+            .select(&format!(
+                "SELECT pg_catalog.pg_get_indexdef(i.indexrelid, k, false)
+                        || coalesce(' COLLATE ' || (SELECT pg_catalog.quote_ident(cn.nspname) || '.' || pg_catalog.quote_ident(co.collname) FROM pg_catalog.pg_collation co
+                              JOIN pg_catalog.pg_namespace cn ON cn.oid = co.collnamespace WHERE co.oid = i.indcollation[k - 1] AND co.oid <> 100), '')
+                        || ' ' || (SELECT pg_catalog.quote_ident(cn.nspname) || '.' || pg_catalog.quote_ident(oc.opcname) FROM pg_catalog.pg_opclass oc
+                              JOIN pg_catalog.pg_namespace cn ON cn.oid = oc.opcnamespace WHERE oc.oid = i.indclass[k - 1]),
+                        (SELECT a.attoptions FROM pg_catalog.pg_attribute a WHERE a.attrelid = i.indexrelid AND a.attnum = k),
+                        EXISTS (SELECT FROM pg_catalog.pg_opclass oc JOIN pg_catalog.pg_amproc ap ON ap.amprocfamily = oc.opcfamily
+                              JOIN pg_catalog.pg_proc pr ON pr.oid = ap.amproc WHERE oc.oid = i.indclass[k - 1] AND pr.proname = 'bitbm25_text_options')
+                 FROM pg_catalog.pg_index i, pg_catalog.generate_series(1, i.indnkeyatts) k WHERE i.indexrelid = {oid} ORDER BY k"
+            ), None, &[])
+            .expect("the index's columns")
+            .map(|r| IndexColumn { def: r.get::<String>(1).unwrap().unwrap_or_default(), options: opts(r.get::<Vec<String>>(2).unwrap()), text: r.get::<bool>(3).unwrap().unwrap_or(false) })
+            .collect();
+        IndexDef {
+            old: format!("{schema}.{}", pgrx::spi::quote_identifier(&name)),
+            new: named("positions"),
+            retired: named("retired"),
+            table: get(3).expect("a table"),
+            columns,
+            options: opts(head.get::<Vec<String>>(4).expect("reloptions")),
+            tablespace: get(5),
+            predicate: get(6),
+            partition_of: get(7),
+            schema,
+        }
+    })
 }
 
 /// A file error (cache files, build scratch files): Postgres's file-access SQLSTATEs.
