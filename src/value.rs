@@ -345,8 +345,13 @@ impl Value<'_> {
 
 // ---- Wide numerics: docs/superpowers/specs/2026-12-05-wide-numeric-design.md
 
-/// Most digits a wide numeric holds: Postgres's own (131,072 before the point, 16,383 after).
-pub(crate) const MAX_WIDE_DIGITS: usize = 147_456;
+/// Postgres's numeric limits, which bound every wide value: digits before the point (the
+/// exponent), digits after it, and the display scale.
+const MAX_WIDE_EXP: i64 = 131_072;
+const MAX_WIDE_FRACTION: i64 = 16_383;
+const WIDE_DSCALE: std::ops::RangeInclusive<i64> = -1000..=16_383;
+/// Most digits a wide numeric holds: 131,072 before the point and 16,383 after.
+pub(crate) const MAX_WIDE_DIGITS: usize = 147_455;
 /// Most bytes one takes: sign, exponent, digits, terminator, display scale.
 pub(crate) const MAX_WIDE_BYTES: usize = MAX_WIDE_DIGITS + 8;
 
@@ -363,7 +368,11 @@ pub(crate) fn wide_bytes(neg: bool, digits: &[u8], exp: i32, dscale: i16) -> Vec
     b
 }
 
-/// Well-formed wide bytes: their sign and digit count, else None.
+/// Wide bytes as the format allows them: their sign and digit count, else None. Well formed
+/// (sign, digit bytes, no leading or trailing zero digit, terminator), within Postgres's limits
+/// (the exponent, the fraction digits, the display scale, which shows every digit), and
+/// canonical: the integer at the display scale passes an i128 of its sign, so a value has one
+/// form. Every way wide bytes come in (decode, insert, `verify`) goes through here.
 pub(crate) fn wide_parse(b: &[u8]) -> Option<(bool, usize)> {
     let n = b.len().checked_sub(8)?;
     if n == 0 || n > MAX_WIDE_DIGITS {
@@ -377,8 +386,25 @@ pub(crate) fn wide_parse(b: &[u8]) -> Option<(bool, usize)> {
     let flip = |x: u8| if neg { !x } else { x };
     let digits = &b[5..5 + n];
     // digit bytes 1..=10 (0..9), the first and last not a zero, then the terminator
-    let ok = flip(b[5 + n]) == 0 && digits.iter().all(|&x| (1..=10).contains(&flip(x))) && flip(digits[0]) != 1 && flip(digits[n - 1]) != 1;
-    ok.then_some((neg, n))
+    let formed = flip(b[5 + n]) == 0 && digits.iter().all(|&x| (1..=10).contains(&flip(x))) && flip(digits[0]) != 1 && flip(digits[n - 1]) != 1;
+    if !formed {
+        return None;
+    }
+    let exp = (u32::from_be_bytes([b[1], b[2], b[3], b[4]].map(flip)) ^ 0x8000_0000) as i32 as i64;
+    let dscale = i16::from_be_bytes([b[6 + n], b[7 + n]]) as i64;
+    let within = exp <= MAX_WIDE_EXP && n as i64 - exp <= MAX_WIDE_FRACTION && WIDE_DSCALE.contains(&dscale) && dscale >= n as i64 - exp;
+    // canonical: the integer at the display scale has exp + dscale digits; 39 of them are
+    // compared with i128's bound for the sign (−2^127 is narrow, 2^127 wide)
+    let canonical = match exp + dscale {
+        ..=38 => false,
+        39 => {
+            let bound = if neg { b"170141183460469231731687303715884105728" } else { b"170141183460469231731687303715884105727" };
+            let digit = |i: usize| digits.get(i).map_or(0, |&x| flip(x) - 1);
+            (0..39).map(digit).cmp(bound.iter().map(|c| c - b'0')).is_gt()
+        }
+        _ => true,
+    };
+    (within && canonical).then_some((neg, n))
 }
 
 /// The part of well-formed wide bytes that orders them (all but the display scale).
@@ -395,47 +421,70 @@ pub(crate) fn wide_parts(b: &[u8]) -> Option<(bool, Vec<u8>, i32, i16)> {
     Some((neg, digits, exp, i16::from_be_bytes([b[6 + n], b[7 + n]])))
 }
 
-/// A finite, nonzero `Decimal`'s order key, as wide bytes would hold it.
-fn decimal_key(digits: i128, scale: i16) -> Vec<u8> {
-    let s = digits.unsigned_abs().to_string();
-    let exp = s.len() as i32 - scale as i32;
-    let mut b = wide_bytes(digits < 0, s.trim_end_matches('0').as_bytes(), exp, 0);
-    b.truncate(b.len() - 2);
-    b
-}
-
-/// A narrow numeric against a wide one: by class (−Infinity, negative, zero, positive,
-/// +Infinity, NaN), then within a sign by the order keys.
+/// A narrow numeric against a wide one, with no allocation: by class (−Infinity, negative,
+/// zero, positive, +Infinity, NaN); within a sign, at the wide value's own display scale the wide
+/// value is the larger in magnitude (its canonical form passes every i128); else by the order
+/// keys: the narrow value's sign and exponent bytes first, its digits only when those tie.
 fn cmp_narrow_wide(a: &Decimal, w: &[u8]) -> Ordering {
-    let wide_class = if w.first() == Some(&0x01) { 1 } else { 3 };
+    let neg = w.first() == Some(&0x01);
     let class = match *a {
         Decimal::NegInf => 0,
         Decimal::Finite { digits, .. } => 2 + digits.signum() as i8,
         Decimal::PosInf => 4,
         Decimal::NaN => 5,
     };
-    match (class.cmp(&wide_class), *a) {
-        (Ordering::Equal, Decimal::Finite { digits, scale }) => decimal_key(digits, scale)[..].cmp(wide_key(w)),
-        (c, _) => c,
+    let Decimal::Finite { digits, scale } = *a else { return class.cmp(&if neg { 1 } else { 3 }) };
+    match class.cmp(&if neg { 1 } else { 3 }) {
+        Ordering::Equal => {}
+        c => return c,
     }
+    let flip = |x: u8| if neg { !x } else { x };
+    let dscale = w.len().checked_sub(2).and_then(|at| w.get(at..)).map(|d| i16::from_be_bytes([d[0], d[1]]));
+    if dscale == Some(scale) {
+        return if neg { Ordering::Greater } else { Ordering::Less };
+    }
+    // the narrow key in a stack buffer: sign, exponent; digits (trailing zeros dropped) and the
+    // terminator only on a tie
+    let m = digits.unsigned_abs();
+    let exp = m.ilog10() as i32 + 1 - scale as i32;
+    let mut key = [0u8; 45];
+    key[0] = w[0];
+    key[1..5].copy_from_slice(&((exp as u32) ^ 0x8000_0000).to_be_bytes().map(flip));
+    match key[..5].cmp(w.get(..5).unwrap_or(&[])) {
+        Ordering::Equal => {}
+        c => return c,
+    }
+    let mut ds = [0u8; 39];
+    let (mut v, mut at) = (m, 39);
+    while v > 0 {
+        at -= 1;
+        ds[at] = (v % 10) as u8;
+        v /= 10;
+    }
+    let ds = &ds[at..];
+    let ds = &ds[..ds.iter().rposition(|&d| d != 0).map_or(0, |p| p + 1)];
+    for (k, &d) in key[5..].iter_mut().zip(ds) {
+        *k = flip(d + 1);
+    }
+    key[5 + ds.len()] = flip(0);
+    key[5..6 + ds.len()].cmp(wide_key(w).get(5..).unwrap_or(&[]))
 }
 
-/// Whether wide bytes are a value of a `Numeric { scale }` column: well formed, at that display
-/// scale, exact there, and too wide for a `Decimal` there (so each value has one form).
+/// Whether wide bytes are a value of a `Numeric { scale }` column: as the format allows them
+/// (`wide_parse`), at that display scale.
 pub(crate) fn wide_fits(b: &[u8], scale: i16) -> bool {
-    let Some((neg, digits, exp, dscale)) = wide_parts(b) else { return false };
-    let n = digits.len() as i64;
-    // the integer at the scale: the digits, then exp − n + scale zeros; exp + scale digits long
-    let (zeros, len) = (exp as i64 - n + scale as i64, exp as i64 + scale as i64);
-    let narrow = || len <= 38 || (len == 39 && format!("{}{}{}", if neg { "-" } else { "" }, String::from_utf8_lossy(&digits), "0".repeat(zeros as usize)).parse::<i128>().is_ok());
-    dscale == scale && zeros >= 0 && !narrow()
+    wide_parse(b).is_some() && b.len() >= 2 && i16::from_be_bytes([b[b.len() - 2], b[b.len() - 1]]) == scale
 }
 
-/// Wide bytes whose value, trailing zeros dropped, a `Decimal` holds: its digits and scale.
-pub(crate) fn wide_as_decimal(b: &[u8]) -> Option<(i128, i16)> {
+/// Wide bytes whose value, trailing zeros dropped, a `Decimal` holds: its digits and scale (in
+/// i32, as `canon` computes scales).
+pub(crate) fn wide_as_decimal(b: &[u8]) -> Option<(i128, i32)> {
+    if wide_parse(b)?.1 > 39 {
+        return None; // more digits than an i128 holds: no digit string is built
+    }
     let (neg, digits, exp, _) = wide_parts(b)?;
     let d: i128 = format!("{}{}", if neg { "-" } else { "" }, std::str::from_utf8(&digits).ok()?).parse().ok()?;
-    Some((d, i16::try_from(digits.len() as i64 - exp as i64).ok()?))
+    Some((d, digits.len() as i32 - exp))
 }
 
 impl Value<'static> {
@@ -484,11 +533,12 @@ impl Value<'static> {
             }
         }
         let sig = all.trim_end_matches('0');
-        if sig.len() > MAX_WIDE_DIGITS {
-            return None;
+        let exp = all.len() as i64 - scale as i64;
+        if sig.len() > MAX_WIDE_DIGITS || exp > MAX_WIDE_EXP || sig.len() as i64 - exp > MAX_WIDE_FRACTION || !WIDE_DSCALE.contains(&(scale as i64)) {
+            return None; // past Postgres's limits
         }
-        let exp = i32::try_from(all.len() as i64 - scale as i64).ok()?;
-        Some(Value::WideNumeric(Cow::Owned(wide_bytes(neg, sig.as_bytes(), exp, scale))))
+        let w = wide_bytes(neg, sig.as_bytes(), exp as i32, scale);
+        wide_parse(&w).map(|_| Value::WideNumeric(Cow::Owned(w)))
     }
 }
 
@@ -502,11 +552,11 @@ impl Value<'_> {
             Value::Numeric(Decimal::NegInf) => return Some("-Infinity".into()),
             Value::Numeric(Decimal::Finite { digits, scale }) => (*digits < 0, digits.unsigned_abs().to_string(), *scale as i64),
             Value::WideNumeric(b) => {
+                // within the bounds (`wide_parse`): the display scale shows every digit, and the
+                // zeros after them are at most Postgres's 131,072 + 16,383
                 let (neg, digits, exp, dscale) = wide_parts(b)?;
-                // at least the digits it holds, if its display scale shows fewer
-                let scale = (dscale as i64).max(digits.len() as i64 - exp as i64);
-                let zeros = exp as i64 - digits.len() as i64 + scale;
-                (neg, format!("{}{}", String::from_utf8(digits).ok()?, "0".repeat(zeros as usize)), scale)
+                let zeros = usize::try_from(exp as i64 - digits.len() as i64 + dscale as i64).ok()?;
+                (neg, format!("{}{}", String::from_utf8(digits).ok()?, "0".repeat(zeros)), dscale as i64)
             }
             _ => return None,
         };
@@ -891,9 +941,21 @@ mod tests {
         for bad in ["", "-", ".", "1e5", "1.2.3", "+1", " 1", "1-", "--1", "0x10"] {
             assert_eq!(Value::numeric_from_text(bad, None), None, "{bad:?}");
         }
-        let long = "9".repeat(MAX_WIDE_DIGITS + 1);
-        assert_eq!(Value::numeric_from_text(&long, None), None, "past Postgres's digits");
-        assert!(Value::numeric_from_text(&long[1..], None).is_some());
+        // Postgres's bounds: 131,072 digits before the point, 16,383 after
+        assert!(Value::numeric_from_text(&"9".repeat(131_072), None).is_some());
+        assert_eq!(Value::numeric_from_text(&"9".repeat(131_073), None), None, "past Postgres's integer digits");
+        assert!(Value::numeric_from_text(&format!("0.{}", "9".repeat(16_383)), None).is_some());
+        assert_eq!(Value::numeric_from_text(&format!("0.{}", "9".repeat(16_384)), None), None, "past Postgres's fraction digits");
+        assert_eq!(Value::numeric_from_text(&format!("1{}", "0".repeat(131_073)), None), None, "one digit, but past the point's limit");
+        // i128 isn't symmetric: −2^127 is narrow, 2^127 wide
+        assert!(matches!(num("-170141183460469231731687303715884105728"), Value::Numeric(_)));
+        assert!(matches!(num("170141183460469231731687303715884105728"), Value::WideNumeric(_)));
+        assert!(matches!(num("-170141183460469231731687303715884105729"), Value::WideNumeric(_)));
+        // a narrow value equals its wide form at another display scale
+        let (one, wide_one) = (num("1.0"), num(&format!("1.{}", "0".repeat(40))));
+        assert!(matches!(wide_one, Value::WideNumeric(_)));
+        assert_eq!(pg_cmp(&one, &wide_one), Some(Equal));
+        assert_eq!(pg_cmp(&num("-1.0"), &num(&format!("-1.{}", "0".repeat(40)))), Some(Equal));
     }
 
     #[test]
@@ -929,12 +991,27 @@ mod tests {
         each(&|b| b.truncate(7));
         each(&|b| b.clear());
         each(&|b| b.push(0)); // bytes past the display scale
+        // the bounds: the exponent, the fraction digits, the display scale
+        each(&|b| b[1..5].copy_from_slice(&((i32::MAX as u32) ^ 0x8000_0000).to_be_bytes()));
+        each(&|b| b[1..5].copy_from_slice(&((131_073u32) ^ 0x8000_0000).to_be_bytes()));
+        each(&|b| { let n = b.len(); b[n - 2..].copy_from_slice(&0i16.to_be_bytes()); }); // a digit below the display scale
+        each(&|b| { let n = b.len(); b[n - 2..].copy_from_slice(&16_384i16.to_be_bytes()); });
+        each(&|b| { let n = b.len(); b[n - 2..].copy_from_slice(&(-1001i16).to_be_bytes()); });
         for b in &bad {
             assert!(decodes(&frame(b, b.len() as u32)).is_err(), "{b:?}");
             assert!(!crate::column::fits(&crate::ColumnSpec::new(crate::ColumnKind::Numeric { scale: 1 }, false), &Value::WideNumeric(Cow::Borrowed(b))), "{b:?}");
         }
-        // well formed but not wide (it fits a Decimal at its scale), or at another scale
+        // too many fraction digits, though few digits
+        let tiny = wide_bytes(false, b"1", -16_383, 16_384);
+        assert!(decodes(&frame(&tiny, tiny.len() as u32)).is_err());
+        // well formed but not wide (it fits a Decimal at its scale): refused everywhere, so a
+        // value has one form; −2^127 is narrow, 2^127 wide
         let narrow = wide_bytes(false, b"15", 2, 1);
+        assert!(decodes(&frame(&narrow, narrow.len() as u32)).is_err());
+        let min = wide_bytes(true, b"170141183460469231731687303715884105728", 39, 0);
+        assert!(decodes(&frame(&min, min.len() as u32)).is_err(), "−2^127 has no wide form");
+        let past = wide_bytes(false, b"170141183460469231731687303715884105728", 39, 0);
+        assert!(decodes(&frame(&past, past.len() as u32)).is_ok(), "2^127 is wide");
         assert!(!crate::column::fits(&crate::ColumnSpec::new(crate::ColumnKind::Numeric { scale: 1 }, false), &Value::WideNumeric(Cow::Owned(narrow))));
         assert!(crate::column::fits(&crate::ColumnSpec::new(crate::ColumnKind::Numeric { scale: 1 }, false), &Value::WideNumeric(Cow::Owned(good.clone()))));
         assert!(!crate::column::fits(&crate::ColumnSpec::new(crate::ColumnKind::Numeric { scale: 2 }, false), &Value::WideNumeric(Cow::Owned(good))));

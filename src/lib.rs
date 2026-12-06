@@ -665,7 +665,7 @@ impl Search {
         if vis.sees_everything() {
             self.visit(&views, &mut Sink::Blocks(&mut |idx, b, m| rows_of(b, m, &mut |r| add(&mut groups, idx, r))), &stop)?;
             latch.after()?;
-            return Ok(groups.finish());
+            return groups.finish();
         }
         // As `count`: each block with matches is asked about once, over its matching rows' ids;
         // the rows of blocks said true to are used from the segment. Then every other row not in a
@@ -727,7 +727,7 @@ impl Search {
                 }
             }
         }
-        Ok(groups.finish())
+        groups.finish()
     }
 
     /// The matching, unexcluded rows that `vis` says are visible. A matching row whose id lies in

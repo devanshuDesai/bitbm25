@@ -1247,6 +1247,123 @@ mod agg {
         }
     }
 
+    /// A signed decimal at scale 2 as (negative, integer digits at that scale).
+    fn at_scale2(t: &str) -> (bool, String) {
+        let (neg, body) = t.strip_prefix('-').map_or((false, t), |b| (true, b));
+        let (i, f) = body.split_once('.').unwrap_or((body, ""));
+        let digits = format!("{i}{f:0<2}").trim_start_matches('0').to_string();
+        (neg && !digits.is_empty(), digits)
+    }
+
+    /// `a + b` on (negative, digits) integers, in decimal text: independent of the engine's.
+    fn text_add(a: (bool, String), b: (bool, String)) -> (bool, String) {
+        fn cmp(x: &str, y: &str) -> std::cmp::Ordering {
+            x.len().cmp(&y.len()).then_with(|| x.cmp(y))
+        }
+        fn add(x: &str, y: &str) -> String {
+            let (x, y): (Vec<u8>, Vec<u8>) = (x.bytes().rev().collect(), y.bytes().rev().collect());
+            let (mut out, mut carry) = (Vec::new(), 0);
+            for i in 0..x.len().max(y.len()) {
+                let s = x.get(i).map_or(0, |c| c - b'0') + y.get(i).map_or(0, |c| c - b'0') + carry;
+                out.push(b'0' + s % 10);
+                carry = s / 10;
+            }
+            if carry > 0 {
+                out.push(b'0' + carry);
+            }
+            String::from_utf8(out.into_iter().rev().collect()).unwrap().trim_start_matches('0').to_string()
+        }
+        fn sub(x: &str, y: &str) -> String {
+            // x ≥ y
+            let (x, y): (Vec<u8>, Vec<u8>) = (x.bytes().rev().collect(), y.bytes().rev().collect());
+            let (mut out, mut borrow) = (Vec::new(), 0i8);
+            for i in 0..x.len() {
+                let mut d = (x[i] - b'0') as i8 - y.get(i).map_or(0, |c| (c - b'0') as i8) - borrow;
+                borrow = (d < 0) as i8;
+                if d < 0 {
+                    d += 10;
+                }
+                out.push(b'0' + d as u8);
+            }
+            String::from_utf8(out.into_iter().rev().collect()).unwrap().trim_start_matches('0').to_string()
+        }
+        let r = match (a.0 == b.0, cmp(&a.1, &b.1)) {
+            (true, _) => (a.0, add(&a.1, &b.1)),
+            (false, std::cmp::Ordering::Less) => (b.0, sub(&b.1, &a.1)),
+            (false, _) => (a.0, sub(&a.1, &b.1)),
+        };
+        (r.0 && !r.1.is_empty(), r.1)
+    }
+
+    /// A `BigSum`'s magnitude bytes (big-endian) in decimal text.
+    fn decimal(mag: &[u8]) -> String {
+        let (mut n, mut out) = (mag.to_vec(), Vec::new());
+        while n.iter().any(|&b| b != 0) {
+            let mut rem = 0u32;
+            for b in n.iter_mut() {
+                let cur = rem * 256 + *b as u32;
+                *b = (cur / 10) as u8;
+                rem = cur % 10;
+            }
+            out.push(b'0' + rem as u8);
+        }
+        String::from_utf8(out.into_iter().rev().collect()).unwrap()
+    }
+
+    /// Wide numerics (more digits than an i128 holds) mixed with narrow ones: sums equal a
+    /// decimal-text sum written here (independent of the engine's big integers) whatever the
+    /// signs and sizes; min, max and count over a scale-2 column don't fold; grouping by the
+    /// column agrees with the oracle; a sum built with defaults refuses to subtract.
+    #[test]
+    fn wide_numerics() {
+        let s = schema();
+        let texts: Vec<String> = (0..400usize)
+            .map(|i| match i % 5 {
+                0 => format!("{}{}.{:02}", i % 9 + 1, "7".repeat(40 + i % 13), i % 100),
+                1 => format!("-{}{}.{:02}", i % 7 + 1, "3".repeat(45), i * 7 % 100),
+                2 => format!("{i}.{:02}", i % 100),
+                3 => format!("-{i}.5"),
+                _ => format!("1{}", "0".repeat(100 + i % 50)),
+            })
+            .collect();
+        let rows: Vec<Row> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let mut values = vec![Value::Null; 6];
+                values[2] = Value::numeric_from_text(t, Some(2)).unwrap();
+                values[3] = Value::Keyword(Cow::Owned(vec![b'a' + (i % 3) as u8]));
+                Row { id: i as u64, texts: vec![Some(vec!["a".into()])], values, excluded: false }
+            })
+            .collect();
+        assert!(rows.iter().any(|r| matches!(r.values[2], Value::WideNumeric(_))));
+        let parts: Vec<Part> = rows.chunks(150).map(|c| build_rows(&s, c)).collect();
+        let search = Search::new(parts.clone(), Pred::True).unwrap();
+        let aggs = [Agg::Sum(2), Agg::Count(Some(2)), Agg::Min(2), Agg::Max(2)];
+        let got = search.aggregate(&aggs, &[3], &mut AllVisible).unwrap();
+        assert!(same(&got, &oracle::aggregate(&rows, &s, &Pred::True, &aggs, &[3])));
+        for g in &got.groups {
+            let want = rows.iter().filter(|r| r.values[3] == g.key[0]).fold((false, String::new()), |acc, r| text_add(acc, at_scale2(&texts[r.id as usize])));
+            match &g.states[0].sum {
+                Some(Sum::Exact(b)) => {
+                    assert_eq!((b.negative, decimal(&b.magnitude), b.scale), (want.0, want.1.clone(), 2), "group {:?}", g.key);
+                    assert!(b.fixed_scale);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // grouped by the numeric column itself: wide keys
+        let by = search.aggregate(&[Agg::Count(None)], &[2], &mut AllVisible).unwrap();
+        assert!(same(&by, &oracle::aggregate(&rows, &s, &Pred::True, &[Agg::Count(None)], &[2])));
+        // a sum not marked as at its column's scale doesn't subtract
+        let mut a = search.aggregate(&[Agg::Sum(2)], &[], &mut AllVisible).unwrap();
+        let mut b = a.clone();
+        if let Some(Sum::Exact(x)) = &mut b.groups[0].states[0].sum {
+            x.fixed_scale = false;
+        }
+        assert!(a.subtract(&b).is_err());
+    }
+
     #[test]
     fn subtract() {
         let s = schema();

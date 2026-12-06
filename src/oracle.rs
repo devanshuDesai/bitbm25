@@ -485,6 +485,11 @@ fn domain(kind: &crate::ColumnKind) -> Vec<Value<'static>> {
             let s = *scale;
             let mut v = vec![dec(0, s), dec(1, s), dec(-1, s), dec(25, s), dec(i128::MAX / 2, s), dec(-(i128::MAX / 2), s)];
             v.extend([Decimal::NaN, Decimal::PosInf, Decimal::NegInf].map(Value::Numeric));
+            // wide values (more digits than an i128 holds at the scale), mixed with the narrow ones
+            // in blocks, summaries, filters, sorts and sums; texts not exact at the scale are left out
+            let big = "170141183460469231731687303715884105728"; // 2^127
+            let wide = [format!("1{}", "0".repeat(40)), format!("-1{}", "0".repeat(40)), big.to_string(), format!("-{big}9"), "123456789".repeat(6), format!("-{}", "987654321".repeat(5)), format!("3{}.5", "0".repeat(45))];
+            v.extend(wide.iter().filter_map(|t| Value::numeric_from_text(t, Some(s))));
             v
         }
         K::Bool => vec![Value::Bool(false), Value::Bool(true)],
