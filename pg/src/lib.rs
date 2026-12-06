@@ -109,7 +109,9 @@ unsafe extern "C-unwind" fn create_upper_paths(
         if let Some(prev) = PREV_CREATE_UPPER_PATHS {
             prev(root, stage, input, output, extra);
         }
-        scan::count::create_upper_paths(root, stage, input, output);
+        if stage == pg_sys::UpperRelationKind::UPPERREL_GROUP_AGG {
+            scan::agg::create_group_paths(root, input, output);
+        }
     }
 }
 

@@ -105,7 +105,7 @@ impl GroupKey {
 
 /// Whether key `k` applies to a column of `spec`: an expression's input kind, and a `Coalesce`
 /// constant of the key's output kind.
-pub(crate) fn key_fits(k: &GroupKey, spec: &crate::ColumnSpec) -> bool {
+pub fn key_fits(k: &GroupKey, spec: &crate::ColumnSpec) -> bool {
     use crate::ColumnKind as K;
     let scalar = !spec.multi;
     match k {
@@ -1526,7 +1526,7 @@ pub(crate) fn input(a: &Agg) -> Option<u16> {
 }
 
 /// Whether aggregate `a` runs in the engine over a column of `spec`.
-pub(crate) fn agg_fits(a: &Agg, spec: &crate::ColumnSpec) -> bool {
+pub fn agg_fits(a: &Agg, spec: &crate::ColumnSpec) -> bool {
     use crate::ColumnKind as K;
     let scalar = !spec.multi && !matches!(spec.kind, K::Range(_));
     match a {

@@ -46,7 +46,7 @@ mod tin;
 mod scan;
 mod seg;
 mod value;
-pub use agg::{Agg, AggOutput, AggState, BigSum, Group, GroupKey, IntWidth, Sum, TruncUnit};
+pub use agg::{agg_fits, key_fits, Agg, AggOutput, AggState, BigSum, Group, GroupKey, IntWidth, Sum, TruncUnit};
 #[cfg(any(test, feature = "oracle"))]
 pub use agg::agg_reference_by;
 #[cfg(any(test, feature = "oracle"))]

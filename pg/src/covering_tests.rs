@@ -600,4 +600,334 @@ mod tests {
             assert!(!plan_of(&format!("SELECT count(*) FROM jn WHERE body ==> 'x' AND {w}")).contains("bitbm25 count"), "{w}");
         }
     }
+
+    // ---- Task 13 (part A): the aggregate scan: keys, key expressions, DISTINCT and bools ----
+
+    /// `select` over table `from` under `where_` (and `tail`), through the index's aggregate scan
+    /// (asserted: no Aggregate node), and through the row scan and Postgres's Aggregate over a
+    /// fenced subquery: rows as sorted text (count_tests's `both`).
+    fn both(select: &str, from: &str, where_: &str, tail: &str) -> (Vec<String>, Vec<String>) {
+        let rows = |sql: String| -> Vec<String> {
+            let mut v: Vec<String> = Spi::connect(|c| c.select(&format!("SELECT x::text FROM ({sql}) x"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap_or_default()).collect());
+            v.sort();
+            v
+        };
+        let direct = format!("SELECT {select} FROM {from} WHERE {where_} {tail}");
+        let plan = plan_of(&direct);
+        assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{direct}: {plan}");
+        (rows(direct), rows(format!("SELECT {select} FROM (SELECT * FROM {from} WHERE {where_} OFFSET 0) s {tail}")))
+    }
+
+    /// A float field's zero sign is a display exception (the group's representative row).
+    fn zero_sign(v: Vec<String>) -> Vec<String> {
+        v.into_iter().map(|s| s.replace("(-0,", "(0,").replace(",-0,", ",0,").replace(",-0)", ",0)")).collect()
+    }
+
+    /// Table `ag`: every covered kind, with NULLs, NaN, signed zeros, infinities, numeric NaN,
+    /// timestamps around century and millennium boundaries and BC, arrays and ranges; half the
+    /// rows before the index (the build), half after (the pending list).
+    fn fill_ag() {
+        let insert = |from: i32, to: i32| {
+            format!(
+                "INSERT INTO ag SELECT g,
+                   CASE g % 3 WHEN 0 THEN 'a b' WHEN 1 THEN 'a' ELSE 'b' END,
+                   CASE WHEN g % 19 = 0 THEN NULL ELSE (g * 37 % 200 - 100) END::int2,
+                   CASE WHEN g % 17 = 0 THEN NULL ELSE (g * 7) % 1000 - 500 END,
+                   CASE WHEN g % 23 = 0 THEN NULL ELSE g::int8 * 1000000007 - 300000000000 END,
+                   CASE WHEN g % 29 = 0 THEN 'NaN'::numeric WHEN g % 31 = 0 THEN NULL ELSE (g % 50) * 1.25 END::numeric(12,3),
+                   CASE g % 20 WHEN 0 THEN 'NaN'::float8 WHEN 1 THEN '-0'::float8 WHEN 2 THEN '0'::float8 WHEN 3 THEN 'Infinity'::float8
+                        WHEN 4 THEN '-Infinity'::float8 WHEN 5 THEN NULL ELSE ((g % 40) / 4.0 - 3)::float8 END,
+                   CASE WHEN g % 13 = 0 THEN NULL ELSE (g % 9) * 0.5 END::float4,
+                   CASE WHEN g % 37 = 0 THEN NULL ELSE date '2020-01-01' + (g % 40) END,
+                   CASE g % 47 WHEN 0 THEN 'infinity'::timestamp WHEN 1 THEN '-infinity'::timestamp WHEN 2 THEN NULL
+                        WHEN 3 THEN '0044-03-15 12:00 BC'::timestamp WHEN 4 THEN '2000-06-01'::timestamp WHEN 5 THEN '2001-01-01'::timestamp
+                        WHEN 6 THEN '1900-12-31 23:59:59.999999'::timestamp WHEN 7 THEN '0001-01-01 BC'::timestamp
+                        ELSE timestamp '2020-01-01' + g * interval '7 hours 13 minutes 17.123456 seconds' END,
+                   CASE g % 43 WHEN 0 THEN 'infinity'::timestamptz WHEN 1 THEN NULL
+                        ELSE timestamptz '2020-01-01 00:00+00' + g * interval '5 hours 1 minute' END,
+                   CASE WHEN g % 5 = 0 THEN NULL ELSE g % 2 = 0 END,
+                   CASE WHEN g % 11 = 0 THEN NULL ELSE md5((g % 30)::text)::uuid END,
+                   CASE WHEN g % 13 = 0 THEN NULL ELSE 'k' || (g % 4) END,
+                   CASE WHEN g % 7 = 0 THEN NULL ELSE 'v' || (g % 6) END,
+                   (ARRAY['{{}}', '{{1}}', '{{1,2}}', '{{NULL}}', '{{2,1}}', '{{1,NULL}}', NULL, '{{1}}'])[g % 8 + 1]::int4[],
+                   (ARRAY['{{}}', '{{a}}', '{{a,b}}', '{{NULL}}', NULL, '{{b,a}}', '{{a}}'])[g % 7 + 1]::text[],
+                   (ARRAY['empty', '[1,5)', '(,3)', '[3,)', NULL, '[1,4]', '(,)'])[g % 7 + 1]::int4range,
+                   (ARRAY['[1.0,2)', '[1.00,2.0)', 'empty', NULL, '(,1.5]', '[NaN,NaN]', '[-Infinity,0)', '[1,2)'])[g % 8 + 1]::numrange
+                 FROM generate_series({from}, {to}) g"
+            )
+        };
+        Spi::run(&format!(
+            "CREATE TABLE ag (id int, body text, s int2, i int4, b int8, n numeric(12,3), f float8, f4 float4, d date, ts timestamp,
+                              tz timestamptz, ok bool, u uuid, cat text COLLATE \"C\", k text, ia int4[], ta text[] COLLATE \"C\",
+                              ir int4range, nr numrange);
+             {};
+             CREATE INDEX ag_idx ON ag USING bitbm25 (body, s, i, b, n, f, f4, d, ts, tz, ok, u, cat bitbm25_keyword_ops,
+                                                      k bitbm25_keyword_ops, ia, ta bitbm25_keyword_ops, ir, nr);
+             {}",
+            insert(1, 300),
+            insert(301, 600)
+        ))
+        .unwrap();
+    }
+
+    /// Every key form of the plan's table, alone and three at a time: the aggregate scan, equal to
+    /// Postgres's grouping (a float key's zero sign excepted; numrange keys by range `=`).
+    #[pg_test]
+    fn group_keys_equal_postgres() {
+        fill_ag();
+        let units = ["microseconds", "milliseconds", "second", "minute", "hour", "day", "week", "month", "quarter", "year", "decade", "century", "MILLENNIUM", "weeks"];
+        let mut keys: Vec<String> = units.iter().map(|u| format!("date_trunc('{u}', ts)")).collect();
+        keys.extend(
+            [
+                "date_bin('1 hour 30 minutes', ts, '2031-01-01 00:07:00')",
+                "date_bin('2 days 3 hours', tz, '2031-01-01 00:00+00')",
+                "date_bin('15 minutes', ts, '2000-01-01')",
+                "ts::date",
+                "date(ts)",
+                "floor((f - 3) / 7) * 7 + 3",
+                "floor((f - 3) / 7)",
+                "floor(f / 7)",
+                "floor(f / 7) * 7",
+                "floor((i::float8 - 3) / 7) * 7 + 3",
+                "floor(i::float8 / 7)",
+                "floor(f4::float8 / 0.5)",
+                "i / 7",
+                "(b - 3) / 5",
+                "s / 2",
+                "(s - 1::int2) / 3::int2",
+                "(i - 3::int8) / 5",
+                "coalesce(cat, 'none')",
+                "coalesce(date_trunc('month', ts), '2000-01-01')",
+                "coalesce(i / 7, -1)",
+                "ia",
+                "ta",
+                "ir",
+                "s",
+                "b",
+                "n",
+                "f",
+                "f4",
+                "d",
+                "tz",
+                "ok",
+                "u",
+                "k",
+            ]
+            .map(String::from),
+        );
+        for key in &keys {
+            let (got, want) = both(&format!("{key}, count(*), sum(i)"), "ag", "body ==> 'a'", "GROUP BY 1");
+            assert_eq!(zero_sign(got), zero_sign(want), "GROUP BY {key}");
+        }
+        // width_bucket raises on a NaN operand (Postgres too): those rows left out
+        for key in ["width_bucket(f, 0, 10, 4)", "width_bucket(f, 10, -3, 7)", "width_bucket(i::float8, -500, 500, 10)", "width_bucket(f4, 0, 5, 3)", "width_bucket(s, -50, 50, 4)"] {
+            let (got, want) = both(&format!("{key}, count(*)"), "ag", "body ==> 'a' AND f <> 'NaN'", "GROUP BY 1");
+            assert_eq!(got, want, "GROUP BY {key}");
+        }
+        // several keys at once, a key not among the targets, a target reordered (B2)
+        for (select, tail) in [
+            ("cat, ok, i / 100, count(*), sum(i)", "GROUP BY 1, 2, 3"),
+            ("ia, ir, cat, count(*)", "GROUP BY 1, 2, 3"),
+            ("date_trunc('day', ts), coalesce(cat, 'none'), floor(f / 7), count(*)", "GROUP BY 1, 2, 3"),
+            ("count(*), sum(i)", "GROUP BY date_trunc('day', ts), cat"),
+            ("count(i), cat", "GROUP BY cat"),
+        ] {
+            let (got, want) = both(select, "ag", "body ==> 'a' AND i > 0", tail);
+            assert_eq!(zero_sign(got), zero_sign(want), "{select} {tail}");
+        }
+        // numrange keys: equal by range `=` (1.0 and 1.00 group together; the display scale is the
+        // group's representative's), so compared through trim_scale, computed above the scan
+        let (got, want) = both("trim_scale(lower(nr)), trim_scale(upper(nr)), lower_inc(nr), upper_inc(nr), isempty(nr), count(*)", "ag", "body ==> 'a'", "GROUP BY nr");
+        assert_eq!(got, want, "GROUP BY nr");
+    }
+
+    /// HAVING is the scan's filter and any expression over keys and aggregates is computed above
+    /// it (ruling A1).
+    #[pg_test]
+    fn having_and_expressions_over_aggregates() {
+        fill_ag();
+        let select = "cat, sum(i) + 1, count(*) * 2, upper(cat) || count(i)";
+        let tail = "GROUP BY cat HAVING count(*) > 2 AND max(i) < 900";
+        let plan = plan_of(&format!("SELECT {select} FROM ag WHERE body ==> 'a' {tail}"));
+        assert!(plan.contains("Filter:") && plan.contains("bitbm25 count"), "{plan}");
+        let (got, want) = both(select, "ag", "body ==> 'a'", tail);
+        assert_eq!(got, want);
+        let (got, want) = both(select, "ag", "body ==> 'a'", &format!("{tail} ORDER BY 2 DESC, 1 LIMIT 3"));
+        assert_eq!(got, want);
+        let (got, want) = both("count(*), sum(i)", "ag", "body ==> 'a'", "HAVING sum(i) > 0");
+        assert_eq!(got, want);
+        let (got, want) = both("count(*)", "ag", "body ==> 'a'", "HAVING sum(i) > 1000000");
+        assert_eq!((got.len(), &got), (0, &want));
+        let (got, want) = both("date_trunc('day', ts) + interval '1 hour', count(*) * 0 + count(i)", "ag", "body ==> 'a'", "GROUP BY date_trunc('day', ts) HAVING min(f) < 1");
+        assert_eq!(got, want);
+    }
+
+    /// Part A's aggregates (counts of every kind, DISTINCT forms, bools) under no, one and three
+    /// keys, with and without a filter beside the search.
+    #[pg_test]
+    fn aggregates_equal_postgres() {
+        fill_ag();
+        let aggs = "count(*), count(i), count(f), count(ia), count(ta), count(ir), count(nr), count(u), \
+                    count(DISTINCT i), count(DISTINCT s), count(DISTINCT b), count(DISTINCT n), count(DISTINCT f), count(DISTINCT f4), \
+                    count(DISTINCT d), count(DISTINCT ts), count(DISTINCT tz), count(DISTINCT ok), count(DISTINCT u), count(DISTINCT cat), count(DISTINCT k), \
+                    sum(DISTINCT s), sum(DISTINCT i), sum(DISTINCT b), sum(DISTINCT n), sum(DISTINCT f), sum(DISTINCT f4), \
+                    avg(DISTINCT s), avg(DISTINCT i), avg(DISTINCT b), avg(DISTINCT n), avg(DISTINCT f), avg(DISTINCT f4), \
+                    bool_and(ok), bool_or(ok), every(ok), sum(i), avg(n), min(cat), max(ts), min(f), max(d)";
+        for (keys, tail) in [("", ""), ("cat, ", "GROUP BY cat"), ("cat, ok, i / 100, ", "GROUP BY 1, 2, 3")] {
+            for where_ in ["body ==> 'a'", "body ==> 'a' AND i > 0", "body ==> 'zzz'"] {
+                let (got, want) = both(&format!("{keys}{aggs}"), "ag", where_, tail);
+                assert_eq!(zero_sign(got), zero_sign(want), "{tail} where {where_}");
+            }
+        }
+    }
+
+    /// A pushed key expression raises Postgres's own SQLSTATE and message for the row Postgres
+    /// raises on, with the id's HINT.
+    #[pg_test]
+    fn pushed_expression_errors_match_postgres() {
+        Spi::run(
+            "CREATE TABLE er (id int, body text, f float8, s int2, i int4, b int8, ts timestamp);
+             INSERT INTO er VALUES (1, 'x', 1.5, -5, 5, 1, '2020-01-01 10:00'), (2, 'x', 1e10, 7, 0, 2, '2020-01-02 11:00'),
+                                   (3, 'nan', 'NaN', 1, 1, 1, '2020-01-01'), (4, 'big', 1.5, 1, 1, -9223372036854775808, '2020-01-01');
+             CREATE INDEX er_idx ON er USING bitbm25 (body, f, s, i, b, ts)",
+        )
+        .unwrap();
+        for (search, key, state) in [
+            ("x", "width_bucket(f, 0, 0, 3)", "2201G"),
+            ("x", "width_bucket(f, 0, 1, 0)", "2201G"),
+            ("nan", "width_bucket(f, 0, 1, 3)", "2201G"),
+            ("x", "width_bucket(f, 0, 'Infinity', 3)", "2201G"),
+            ("x", "width_bucket(f, 0, 1, 2147483647)", "22003"),
+            ("x", "floor(f / 0.0)", "22012"),
+            ("x", "floor(f / 1e-300) * 1e-300", "22003"),
+            ("x", "i / 0", "22012"),
+            ("x", "(s - 32767::int2) / 1::int2", "22003"),
+            ("big", "(b - 1) / 1", "22003"),
+            ("x", "date_bin('-1 hour', ts, '2020-01-01')", "22008"),
+            ("x", "date_bin('1 hour', ts, 'infinity')", "22008"),
+        ] {
+            let direct = format!("SELECT {key}, count(*) FROM er WHERE body ==> '{search}' GROUP BY 1");
+            let plan = plan_of(&direct);
+            assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{key}: {plan}");
+            let pushed = fields(&direct);
+            let fenced = fields(&format!("SELECT {key}, count(*) FROM (SELECT * FROM er WHERE body ==> '{search}' OFFSET 0) s GROUP BY 1"));
+            assert_eq!(pushed[..2], fenced[..2], "{key}");
+            assert_eq!(pushed[0], state, "{key}");
+            assert!(pushed[3].ends_with("See bitbm25 error pushed-expression-error."), "{key}: {pushed:?}");
+        }
+    }
+
+    /// A deleted row the index still holds never reaches a key expression (B6): its NaN raises
+    /// nowhere.
+    #[pg_test]
+    fn dead_rows_never_raise() {
+        Spi::run(
+            "CREATE TABLE dr (id int, body text, f float8);
+             INSERT INTO dr VALUES (1, 'x', 1.5), (2, 'x', 'NaN'), (3, 'x', 7);
+             CREATE INDEX dr_idx ON dr USING bitbm25 (body, f);
+             INSERT INTO dr VALUES (4, 'x', 'NaN'), (5, 'x', 9.5);
+             DELETE FROM dr WHERE id IN (2, 4)",
+        )
+        .unwrap();
+        let (got, want) = both("width_bucket(f, 0, 10, 5), count(*)", "dr", "body ==> 'x'", "GROUP BY 1");
+        assert_eq!(got, want);
+        assert_eq!(got.len(), 3);
+    }
+
+    /// The estimate keeps a state over work_mem to Postgres (with the rule in EXPLAIN); an
+    /// estimate low by more than four times raises `agg-memory-exceeded` with the size needed.
+    #[pg_test]
+    fn agg_memory_budget() {
+        Spi::run(
+            "CREATE TABLE mb (id int, body text); INSERT INTO mb SELECT g, 'x' FROM generate_series(1, 20000) g;
+             CREATE INDEX mb_idx ON mb USING bitbm25 (body, id); ANALYZE mb; SET LOCAL work_mem = '64kB'",
+        )
+        .unwrap();
+        let sql = "SELECT count(DISTINCT id) FROM mb WHERE body ==> 'x'";
+        let plan = plan_of(sql);
+        assert!(plan.contains("Aggregate") && !plan.contains("bitbm25 count"), "{plan}");
+        assert!(plan.contains("Aggregate Not Pushed Down: estimated state of ") && plan.contains(" bytes exceeds work_mem (aggregate not computed in the index)"), "{plan}");
+        Spi::run("ALTER TABLE mb ALTER id SET (n_distinct = 1); ANALYZE mb").unwrap();
+        let plan = plan_of(sql);
+        assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{plan}");
+        let f = fields(sql);
+        assert_eq!(f[..2], ["54000", "bitbm25 aggregate needs more memory than its budget of 262144 bytes (4 × work_mem)"], "{f:?}");
+        let used: u64 = f[2].strip_suffix(" bytes in use when the budget was passed").and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{f:?}"));
+        assert!(used > 262144, "{f:?}");
+        assert_eq!(f[3], format!("SET work_mem = '{}kB' or more, or SET bitbm25.enable_aggregate_scan = off.  See bitbm25 error agg-memory-exceeded.", used.div_ceil(4096)));
+    }
+
+    /// Whatever stays with Postgres names the part of the statement and the rule, in EXPLAIN on
+    /// the bitbm25 scan below the Aggregate, and as a NOTICE under planner_warnings.
+    #[pg_test]
+    fn not_pushed_names_the_rule() {
+        fill_ag();
+        let mut cases = vec![
+            ("SELECT stddev(f) FROM ag WHERE body ==> 'a'", "stddev(f) (aggregate not computed in the index)"),
+            ("SELECT mode() WITHIN GROUP (ORDER BY i) FROM ag WHERE body ==> 'a'", "mode() WITHIN GROUP (ORDER BY i) (aggregate not computed in the index)"),
+            ("SELECT date_trunc('day', tz), count(*) FROM ag WHERE body ==> 'a' GROUP BY 1", "date_trunc('day'::text, tz) (GROUP BY key not computed in the index)"),
+            ("SELECT i + 1, count(*) FROM ag WHERE body ==> 'a' GROUP BY 1", "(i + 1) (GROUP BY key not computed in the index)"),
+            ("SELECT count(DISTINCT ia) FROM ag WHERE body ==> 'a'", "count(DISTINCT ia) (aggregate not computed in the index)"),
+            // a pulled-up subquery leaves the table at range table index 2
+            ("SELECT stddev(f) FROM (SELECT * FROM ag WHERE body ==> 'a') s", "stddev(f) (aggregate not computed in the index)"),
+        ];
+        if Spi::get_one::<bool>("SELECT EXISTS (SELECT FROM pg_collation WHERE collprovider = 'i')").unwrap().unwrap() {
+            Spi::run(
+                "CREATE COLLATION nd (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+                 CREATE TABLE kn (id int, body text, k text COLLATE nd); INSERT INTO kn VALUES (1, 'a', 'x'), (2, 'a', 'X');
+                 CREATE INDEX ON kn USING bitbm25 (body, k bitbm25_keyword_ops)",
+            )
+            .unwrap();
+            cases.push(("SELECT count(DISTINCT k) FROM kn WHERE body ==> 'a'", "count(DISTINCT k) (nondeterministic collation)"));
+            cases.push(("SELECT k, count(*) FROM kn WHERE body ==> 'a' GROUP BY k", "k (nondeterministic collation)"));
+        }
+        Spi::run("SET LOCAL bitbm25.planner_warnings = on").unwrap();
+        for (sql, note) in cases {
+            let before = crate::scan::plan::NOTICES.load(Relaxed);
+            let plan = plan_of(sql);
+            assert!(plan.contains("Aggregate") && plan.contains("Custom Scan (bitbm25)") && !plan.contains("bitbm25 count"), "{sql}: {plan}");
+            assert!(plan.contains(&format!("Aggregate Not Pushed Down: {note}")), "{sql}: {plan}");
+            assert!(crate::scan::plan::NOTICES.load(Relaxed) > before, "{sql}: no NOTICE");
+        }
+    }
+
+    /// Keyword jsonb sub-columns are keys and arguments (B7), rows from before the path existed
+    /// included; typed sub-columns stay with Postgres.
+    #[pg_test]
+    fn jsonb_keys_and_arguments() {
+        Spi::run(
+            r#"CREATE TABLE jm (id int, body text, meta jsonb);
+               INSERT INTO jm VALUES (1, 'x', NULL), (2, 'x', '{}'), (3, 'x', '{"n": 1}');
+               CREATE INDEX jm_idx ON jm USING bitbm25 (body, meta);
+               INSERT INTO jm SELECT g, 'x', jsonb_build_object('color', (ARRAY['red', 'blue', NULL])[g % 3 + 1], 'a', jsonb_build_object('b', 'v' || (g % 2)), 'n', g)
+                 FROM generate_series(4, 20) g"#,
+        )
+        .unwrap();
+        flush("jm_idx");
+        Spi::run(r#"INSERT INTO jm SELECT g, 'x', jsonb_build_object('color', (ARRAY['red', 'green'])[g % 2 + 1]) FROM generate_series(21, 30) g"#).unwrap();
+        for (select, tail) in [
+            ("meta->>'color', count(*)", "GROUP BY 1"),
+            ("count(DISTINCT meta->>'color'), count(meta->>'color'), count(*)", ""),
+            ("meta #>> '{a,b}', count(*)", "GROUP BY 1"),
+            ("meta -> 'a' ->> 'b', meta->>'color', count(DISTINCT meta->>'color'), count(*)", "GROUP BY 1, 2"),
+            ("coalesce(meta->>'color', 'none'), count(*)", "GROUP BY 1"),
+        ] {
+            let (got, want) = both(select, "jm", "body ==> 'x'", tail);
+            assert_eq!(got, want, "{select} {tail}");
+        }
+        for (sql, note) in [
+            ("SELECT (meta->>'n')::bigint, count(*) FROM jm WHERE body ==> 'x' GROUP BY 1", "typed jsonb sub-column (GROUP BY key not computed in the index)"),
+            ("SELECT sum((meta->>'n')::bigint) FROM jm WHERE body ==> 'x'", "typed jsonb sub-column (aggregate not computed in the index)"),
+        ] {
+            let plan = plan_of(sql);
+            assert!(plan.contains(&format!("Aggregate Not Pushed Down: {note}")), "{sql}: {plan}");
+            let fenced = sql.replace("FROM jm WHERE body ==> 'x'", "FROM (SELECT * FROM jm WHERE body ==> 'x' OFFSET 0) s");
+            let rows = |q: &str| -> Vec<String> {
+                let mut v: Vec<String> = Spi::connect(|c| c.select(&format!("SELECT x::text FROM ({q}) x"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap_or_default()).collect());
+                v.sort();
+                v
+            };
+            assert_eq!(rows(sql), rows(&fenced), "{sql}");
+        }
+    }
 }

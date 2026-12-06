@@ -149,15 +149,15 @@ struct Ctx<'a> {
 /// bound's element kind), the Postgres type it compares as (text for keywords, the array type of
 /// an array, the element type of a bound), its collation, and its shape.
 #[derive(Clone)]
-struct Col {
-    col: u16,
-    kind: ColumnKind,
-    json_typed: bool,
-    ty: pg_sys::Oid,
-    collation: pg_sys::Oid,
-    multi: bool,
+pub(crate) struct Col {
+    pub(crate) col: u16,
+    pub(crate) kind: ColumnKind,
+    pub(crate) json_typed: bool,
+    pub(crate) ty: pg_sys::Oid,
+    pub(crate) collation: pg_sys::Oid,
+    pub(crate) multi: bool,
     /// `lower(col)` (Some(false)) or `upper(col)` (Some(true)) of a range column.
-    bound: Option<bool>,
+    pub(crate) bound: Option<bool>,
 }
 
 unsafe fn tag(n: *const pg_sys::Node) -> pg_sys::NodeTag {
@@ -173,7 +173,7 @@ unsafe fn args2(n: *mut pg_sys::Node) -> Option<(*mut pg_sys::Node, *mut pg_sys:
 }
 
 /// Strips binary-compatible relabeling (`varchar` read as `text`).
-unsafe fn strip(mut n: *mut pg_sys::Node) -> *mut pg_sys::Node {
+pub(crate) unsafe fn strip(mut n: *mut pg_sys::Node) -> *mut pg_sys::Node {
     // SAFETY: a node.
     unsafe {
         while !n.is_null() && tag(n) == pg_sys::NodeTag::T_RelabelType {
@@ -703,11 +703,11 @@ fn is_int(t: pg_sys::Oid) -> bool {
     matches!(t, pg_sys::INT2OID | pg_sys::INT4OID | pg_sys::INT8OID)
 }
 
-fn is_c_collation(c: pg_sys::Oid) -> bool {
+pub(crate) fn is_c_collation(c: pg_sys::Oid) -> bool {
     c == pg_sys::C_COLLATION_OID || c == pg_sys::Oid::from(951) // POSIX
 }
 
-fn deterministic(c: pg_sys::Oid) -> bool {
+pub(crate) fn deterministic(c: pg_sys::Oid) -> bool {
     // SAFETY: a catalog lookup of a collation the expression names.
     c == pg_sys::InvalidOid || unsafe { pg_sys::get_collation_isdeterministic(c) }
 }
@@ -759,7 +759,7 @@ pub(crate) unsafe fn const_converts(f: &PlanPred, e: *mut pg_sys::Node, desc: &D
 
 /// The comparison `op` is, if it is a member of the default btree opfamily of type `ty` (or, for
 /// integers, of `integer_ops`), or the negator of its `=`.
-unsafe fn btree_cmp(op: pg_sys::Oid, ty: pg_sys::Oid) -> Option<CmpOp> {
+pub(crate) unsafe fn btree_cmp(op: pg_sys::Oid, ty: pg_sys::Oid) -> Option<CmpOp> {
     // SAFETY: catalog lookups.
     unsafe {
         let class = pg_sys::GetDefaultOpClass(ty, pg_sys::BTREE_AM_OID);
@@ -825,7 +825,7 @@ unsafe fn make_bool_const(b: bool) -> *mut pg_sys::Node {
 }
 
 /// An expression as SQL text, for EXPLAIN and the planner warnings.
-unsafe fn deparse(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, n: *mut pg_sys::Node) -> String {
+pub(crate) unsafe fn deparse(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, n: *mut pg_sys::Node) -> String {
     // A PARAM_EXEC (an outer query's value) is printed by ruleutils from the plan that sets it,
     // and at planning there is none (it reads a NULL plan): printed as $n, an external one.
     #[pg_guard]
@@ -843,6 +843,11 @@ unsafe fn deparse(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, 
     // SAFETY: deparse_expression over the query's range table, of a copy.
     unsafe {
         let n = exec_params_as_extern(n, std::ptr::null_mut());
+        // the context below has the rel as its only range table entry (a pulled-up subquery
+        // leaves it at another index)
+        if (*rel).relid != 1 {
+            pg_sys::ChangeVarNodes(n, (*rel).relid as i32, 1, 0);
+        }
         let rte = *(*root).simple_rte_array.add((*rel).relid as usize);
         let name = pg_sys::get_rel_name((*rte).relid);
         let cx = pg_sys::deparse_context_for(name, (*rte).relid);
@@ -900,6 +905,15 @@ pub(crate) unsafe fn leaf_matches(index: *mut pg_sys::IndexOptInfo, left: *mut p
             cur = l;
         }
     }
+}
+
+/// The covered column `n` is, resolved as filters resolve it (`Ctx::covered`): for the aggregate
+/// scan's keys and arguments (plan revision A2, B7).
+pub(crate) unsafe fn covered_column(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, n: *mut pg_sys::Node) -> Result<Col, Rule> {
+    let out = Built { tree: Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }, exprs: Vec::new(), leaf_exprs: Vec::new() };
+    let cx = Ctx { root, rel, index, desc, ops: MatchOps([pg_sys::InvalidOid; 2]), out };
+    // SAFETY: the planner's structures and an expression of `rel`.
+    unsafe { cx.covered(n) }
 }
 
 /// Builds `rel`'s tree from its restrictions, for `index` whose descriptor is `desc`.

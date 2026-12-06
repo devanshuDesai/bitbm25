@@ -1,20 +1,20 @@
 //! `count(*)` and aggregates in the index (spec "Count", "Aggregates and MVCC"): for one table
 //! whose restrictions the index's tree holds entirely, one custom scan returns `count(*)`, or the
-//! aggregates it computes exactly, grouped by at most one covered column. The engine reads
-//! visibility through `HeapVisibility`: a range of ids on pages the visibility map marks
-//! all-visible needs no heap read; other ids are fetched under the query's snapshot.
+//! keys and aggregates `scan::agg` recognized, computed by the engine over any number of keys.
+//! The engine reads visibility through `HeapVisibility`: a range of ids on pages the visibility
+//! map marks all-visible needs no heap read; other ids are fetched under the query's snapshot.
 
 use std::io;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use bitbm25::{Agg, AggOutput, AggState, BigSum, ColumnKind, Decimal, Group, Part, Search, Sum, Value, Visibility};
+use bitbm25::{Agg, AggOutput, AggState, Group, GroupKey, Part, Search, Value, Visibility};
 use pgrx::prelude::*;
 use pgrx::{PgList, PgRelation};
 
-use crate::descriptor::Descriptor;
 use crate::diag::{cursor_position, raise_engine, EngineAt};
 use crate::ids::unpack;
+use crate::scan::agg::{AggScan, Item};
 use crate::scan::plan::Private;
 use crate::view::View;
 
@@ -23,7 +23,7 @@ pub(crate) static HEAP_FETCHES: AtomicU64 = AtomicU64::new(0);
 /// Full counts this backend's count scans made (for tests).
 pub(crate) static PASSES: AtomicU64 = AtomicU64::new(0);
 
-static mut PATH_METHODS: pg_sys::CustomPathMethods =
+pub(crate) static mut PATH_METHODS: pg_sys::CustomPathMethods =
     pg_sys::CustomPathMethods { CustomName: c"bitbm25 count".as_ptr(), PlanCustomPath: Some(plan), ReparameterizeCustomPathByChild: None };
 
 static mut SCAN_METHODS: pg_sys::CustomScanMethods = pg_sys::CustomScanMethods { CustomName: c"bitbm25 count".as_ptr(), CreateCustomScanState: Some(create_state) };
@@ -49,247 +49,10 @@ pub(crate) fn register() {
     unsafe { pg_sys::RegisterCustomScanMethods(&raw const SCAN_METHODS) }
 }
 
-fn tag(n: *const pg_sys::Node) -> pg_sys::NodeTag {
-    // SAFETY: a node pointer from the planner.
-    unsafe { (*n).type_ }
-}
-
-/// What one aggregate the index answers needs: the engine's aggregate, and how to finalize it.
-#[derive(Clone)]
-struct AggSpec {
-    agg: Agg,
-    name: String,
-    /// The aggregate's result type, and its input column's type (InvalidOid for count(*)).
-    result: pg_sys::Oid,
-    input: pg_sys::Oid,
-}
-
-/// One target of the count scan's tuple: the group key, an aggregate, or a NULL (what Postgres
-/// leaves of a subquery's target nothing reads).
-#[derive(Clone)]
-enum Item {
-    Key,
-    Agg(AggSpec),
-    Null,
-}
-
-/// The engine column a Var of `relid` is (any rel when 0: the plan's one table, its range table
-/// index offset by setrefs), for `index` under `desc`.
-unsafe fn column_of(index: pg_sys::Relation, desc: &Descriptor, relid: u32, n: *mut pg_sys::Node) -> Option<u16> {
-    // SAFETY: planner or plan nodes read by tag; the index's catalog row.
-    unsafe {
-        let mut n = n;
-        while !n.is_null() && tag(n) == pg_sys::NodeTag::T_RelabelType {
-            n = (*n.cast::<pg_sys::RelabelType>()).arg.cast();
-        }
-        if n.is_null() || tag(n) != pg_sys::NodeTag::T_Var {
-            return None;
-        }
-        let v = n.cast::<pg_sys::Var>();
-        if (*v).varlevelsup != 0 || (relid != 0 && (*v).varno as u32 != relid) || (*v).varattno <= 0 {
-            return None;
-        }
-        let ix = (*index).rd_index;
-        let keys = std::slice::from_raw_parts((*ix).indkey.values.as_ptr(), (*ix).indnkeyatts as usize);
-        let c = keys.iter().position(|&a| a == (*v).varattno)? as i16 + 1;
-        desc.base.columns.iter().position(|d| d.column == c).map(|j| j as u16)
-    }
-}
-
-/// The engine's aggregate for `a`, if the index answers it exactly (plan "Aggregate mode").
-unsafe fn agg_of(index: pg_sys::Relation, desc: &Descriptor, relid: u32, a: *mut pg_sys::Aggref) -> Option<AggSpec> {
-    // SAFETY: an Aggref from the planner or the plan.
-    unsafe {
-        if !(*a).aggfilter.is_null() || !(*a).aggdistinct.is_null() || !(*a).aggorder.is_null() || (*a).agglevelsup != 0 || (*a).aggkind != pg_sys::AGGKIND_NORMAL as std::ffi::c_char {
-            return None;
-        }
-        if pg_sys::get_func_namespace((*a).aggfnoid) != pg_sys::Oid::from(pg_sys::PG_CATALOG_NAMESPACE) {
-            return None;
-        }
-        let name = std::ffi::CStr::from_ptr(pg_sys::get_func_name((*a).aggfnoid)).to_string_lossy().into_owned();
-        let spec = |agg, input| Some(AggSpec { agg, name: name.clone(), result: (*a).aggtype, input });
-        if name == "count" && (*a).aggstar {
-            return spec(Agg::Count(None), pg_sys::InvalidOid);
-        }
-        let args = PgList::<pg_sys::TargetEntry>::from_pg((*a).args);
-        if args.len() != 1 {
-            return None;
-        }
-        let col = column_of(index, desc, relid, (*args.get_ptr(0)?).expr.cast())?;
-        let d = &desc.base.columns[col as usize];
-        if d.multi {
-            return None;
-        }
-        let collation_c = (*a).inputcollid == pg_sys::C_COLLATION_OID || (*a).inputcollid == pg_sys::Oid::from(951u32); // POSIX
-        match (name.as_str(), &d.kind) {
-            ("count", k) if !matches!(k, ColumnKind::Range(_)) => spec(Agg::Count(Some(col)), d.pg_type),
-            ("sum", ColumnKind::Int | ColumnKind::Float | ColumnKind::Numeric { .. }) => spec(Agg::Sum(col), d.pg_type),
-            ("avg", ColumnKind::Int | ColumnKind::Float | ColumnKind::Numeric { .. }) => spec(Agg::Avg(col), d.pg_type),
-            ("min" | "max", ColumnKind::Int | ColumnKind::Float | ColumnKind::Numeric { .. } | ColumnKind::Date | ColumnKind::Timestamp | ColumnKind::TimestampTz) => {
-                spec(if name == "min" { Agg::Min(col) } else { Agg::Max(col) }, d.pg_type)
-            }
-            ("min" | "max", ColumnKind::Keyword) if collation_c => spec(if name == "min" { Agg::Min(col) } else { Agg::Max(col) }, d.pg_type),
-            _ => None,
-        }
-    }
-}
-
-/// Whether every filter whose value's conversion can fail (on a numeric column, a numeric array, a
-/// numrange: a value not at the column's scale, a bound over 38 digits) has a `Const` value that
-/// converts as the scan converts it (`pred::const_converts`): the engine's tree is then exact
-/// without a heap recheck. Other kinds take any value expression.
-unsafe fn exact_filters(p: &crate::scan::pred::PlanPred, index: pg_sys::Oid, exprs: &PgList<pg_sys::Node>) -> bool {
-    use crate::scan::pred::{FilterKind, PlanPred};
-    // SAFETY: the planner's expressions; the index's descriptor.
-    unsafe {
-        match p {
-            PlanPred::And(v) | PlanPred::Or(v) => v.iter().all(|c| exact_filters(c, index, exprs)),
-            PlanPred::Not(c) => exact_filters(c, index, exprs),
-            PlanPred::Filter { kind, col, arg, .. } => {
-                let rel = PgRelation::with_lock(index, pg_sys::NoLock as pg_sys::LOCKMODE);
-                let desc = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
-                let k = desc.column_kind(*col);
-                let elem = match &k {
-                    ColumnKind::Range(inner) => &**inner,
-                    k => k,
-                };
-                // (IsNull and the range tests have no value)
-                if !matches!(elem, ColumnKind::Numeric { .. } | ColumnKind::NumericAny) || matches!(kind, FilterKind::IsNull | FilterKind::Test(_)) {
-                    return true;
-                }
-                exprs.get_ptr(*arg as usize).is_some_and(|e| crate::scan::pred::const_converts(p, e, &desc) == Some(true))
-            }
-            _ => true,
-        }
-    }
-}
-
-/// Whether a column of this kind groups exactly as Postgres's equality does.
-fn groupable(d: &crate::descriptor::ColumnDesc) -> bool {
-    // SAFETY: a catalog lookup of the column's collation.
-    let deterministic = || d.collation == pg_sys::InvalidOid || unsafe { pg_sys::get_collation_isdeterministic(d.collation) };
-    !d.multi
-        && match d.kind {
-            ColumnKind::Int | ColumnKind::Float | ColumnKind::Numeric { .. } | ColumnKind::Bool | ColumnKind::Date | ColumnKind::Timestamp | ColumnKind::TimestampTz | ColumnKind::Uuid => true,
-            ColumnKind::Keyword => deterministic(),
-            _ => false,
-        }
-}
-
-/// The count scan's targets, from the target expressions: the group key (if `group` is Some) and
-/// aggregates the index answers; None if any target is something else.
-unsafe fn items_of(index: pg_sys::Relation, desc: &Descriptor, relid: u32, exprs: &[*mut pg_sys::Node], group: Option<*mut pg_sys::Node>) -> Option<Vec<Item>> {
-    // SAFETY: planner or plan nodes read by tag.
-    unsafe {
-        exprs
-            .iter()
-            .map(|&e| {
-                if tag(e) == pg_sys::NodeTag::T_Aggref {
-                    agg_of(index, desc, relid, e.cast()).map(Item::Agg)
-                } else if group.is_some_and(|g| pg_sys::equal(e.cast(), g.cast())) {
-                    Some(Item::Key)
-                } else if tag(e) == pg_sys::NodeTag::T_Const && (*e.cast::<pg_sys::Const>()).constisnull {
-                    Some(Item::Null)
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-}
-
-/// The `create_upper_paths_hook`'s work: beside the Aggregate, a count or aggregate path that the
-/// index answers whole, when the query is one table whose restrictions the tree holds entirely (no
-/// residual: row-level security's quals are residuals; no typed jsonb filter, whose cast error an
-/// impurity found at execution couldn't keep), its targets aggregates the index computes exactly
-/// and at most one covered column it groups by.
-pub(crate) unsafe fn create_upper_paths(root: *mut pg_sys::PlannerInfo, stage: pg_sys::UpperRelationKind::Type, input: *mut pg_sys::RelOptInfo, output: *mut pg_sys::RelOptInfo) {
-    if stage != pg_sys::UpperRelationKind::UPPERREL_GROUP_AGG {
-        return;
-    }
-    // SAFETY: the planner's structures, read as the planner leaves them.
-    unsafe {
-        let parse = (*root).parse;
-        if (*parse).commandType != pg_sys::CmdType::CMD_SELECT
-            || !(*parse).groupingSets.is_null()
-            || !(*parse).havingQual.is_null()
-            || !(*parse).distinctClause.is_null()
-            || (*parse).hasWindowFuncs
-            || (*parse).hasTargetSRFs
-            || (*input).reloptkind != pg_sys::RelOptKind::RELOPT_BASEREL
-        {
-            return;
-        }
-        let rte = *(*root).simple_rte_array.add((*input).relid as usize);
-        if (*rte).inh {
-            return;
-        }
-        let paths = PgList::<pg_sys::Path>::from_pg((*input).pathlist);
-        let Some(scan) = paths.iter_ptr().find(|&p| {
-            tag(p.cast()) == pg_sys::NodeTag::T_CustomPath
-                && (*p.cast::<pg_sys::CustomPath>()).methods == &raw const crate::scan::plan::PATH_METHODS
-                && Private::from_list((*p.cast::<pg_sys::CustomPath>()).custom_private).mode == crate::scan::plan::Mode::Row
-        }) else {
-            return;
-        };
-        let cp = scan.cast::<pg_sys::CustomPath>();
-        let mut private = Private::from_list((*cp).custom_private);
-        if private.tree.pred.has_residual() || private.tree.pred.has_json_typed_filter() {
-            return;
-        }
-        // a numeric filter whose value isn't a constant exact at the column's scale would be True
-        // in the engine's tree (Postgres rechecks it, but this scan has no heap qual): no path
-        let scan_exprs = PgList::<pg_sys::Node>::from_pg(PgList::<pg_sys::Node>::from_pg((*cp).custom_private).get_ptr(1).unwrap_or(std::ptr::null_mut()).cast());
-        if !exact_filters(&private.tree.pred, private.index, &scan_exprs) {
-            return;
-        }
-        let groups = PgList::<pg_sys::SortGroupClause>::from_pg((*parse).groupClause);
-        if groups.len() > 1 {
-            return;
-        }
-        let index = pg_sys::index_open(private.index, pg_sys::NoLock as pg_sys::LOCKMODE);
-        let rel = PgRelation::from_pg(index);
-        let desc = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
-        let relid = (*input).relid;
-        let group = groups.get_ptr(0).map(|g| pg_sys::get_sortgroupclause_expr(g, (*parse).targetList).cast::<pg_sys::Node>());
-        let target = (*root).upper_targets[pg_sys::UpperRelationKind::UPPERREL_GROUP_AGG as usize];
-        let exprs: Vec<*mut pg_sys::Node> = PgList::<pg_sys::Node>::from_pg((*target).exprs).iter_ptr().collect();
-        let ok = group.is_none_or(|g| column_of(index, &desc, relid, g).is_some_and(|c| groupable(&desc.base.columns[c as usize])))
-            && items_of(index, &desc, relid, &exprs, group).is_some_and(|items| !items.is_empty());
-        pg_sys::index_close(index, pg_sys::NoLock as pg_sys::LOCKMODE);
-        if !ok {
-            return;
-        }
-        let p = pg_sys::palloc0(std::mem::size_of::<pg_sys::CustomPath>()).cast::<pg_sys::CustomPath>();
-        (*p).path.type_ = pg_sys::NodeTag::T_CustomPath;
-        (*p).path.pathtype = pg_sys::NodeTag::T_CustomScan;
-        (*p).path.parent = output;
-        (*p).path.pathtarget = target;
-        (*p).path.rows = if group.is_some() { (*input).rows.max(1.0).sqrt() } else { 1.0 };
-        let info = PgList::<pg_sys::IndexOptInfo>::from_pg((*input).indexlist).iter_ptr().find(|&i| (*i).indexoid == private.index).unwrap();
-        let est = crate::scan::cost::estimate(root, input, info, crate::scan::plan::tree_restrictions(input, &private.tree));
-        let cost = crate::scan::cost::count(&est, input);
-        (*p).path.startup_cost = cost;
-        (*p).path.total_cost = cost;
-        (private.keys, private.scores) = (Vec::new(), Vec::new());
-        let mut list = PgList::<pg_sys::Node>::from_pg(private.to_list());
-        list.push(pg_sys::makeInteger((*rte).relid.to_u32() as i64 as _).cast());
-        list.push(pg_sys::makeInteger(relid as i64 as _).cast());
-        // the scan's expressions, the indexed ones (never evaluated here: this scan reads no row)
-        // replaced by NULLs, so that only values reach the plan
-        let keys: std::collections::BTreeSet<u16> = private.tree.leaves.iter().map(|l| l.key).collect();
-        let scan_exprs = PgList::<pg_sys::Node>::from_pg(PgList::<pg_sys::Node>::from_pg((*cp).custom_private).get_ptr(1).unwrap_or(std::ptr::null_mut()).cast());
-        let mut values = PgList::<pg_sys::Node>::new();
-        for (i, e) in scan_exprs.iter_ptr().enumerate() {
-            values.push(if keys.contains(&(i as u16)) { pg_sys::makeNullConst(pg_sys::TEXTOID, -1, pg_sys::InvalidOid).cast() } else { e });
-        }
-        list.push(values.into_pg().cast());
-        (*p).custom_private = list.into_pg();
-        (*p).methods = &raw const PATH_METHODS;
-        pg_sys::add_path(output, p.cast());
-    }
-}
-
+/// The aggregate scan's plan from its path (`agg::create_group_paths` laid out its private list:
+/// the Private, the heap, the rel, the `AggScan`, the tuple's expressions, HAVING, the values):
+/// the tuple is the keys and aggregates (ruling A1); setrefs points the target list and the
+/// HAVING qual at it.
 #[pg_guard]
 unsafe extern "C-unwind" fn plan(
     _root: *mut pg_sys::PlannerInfo,
@@ -301,19 +64,22 @@ unsafe extern "C-unwind" fn plan(
 ) -> *mut pg_sys::Plan {
     // SAFETY: the planner's arguments; a CustomScan node made as makeNode makes it.
     unsafe {
+        let all = PgList::<pg_sys::Node>::from_pg((*best).custom_private);
+        let at = |i: usize| all.get_ptr(i).unwrap_or(std::ptr::null_mut());
         let cs = pg_sys::palloc0(std::mem::size_of::<pg_sys::CustomScan>()).cast::<pg_sys::CustomScan>();
         (*cs).scan.plan.type_ = pg_sys::NodeTag::T_CustomScan;
         (*cs).scan.plan.targetlist = tlist;
-        (*cs).scan.scanrelid = 0; // no relation scanned: the tuple is the group key and aggregates
-        // the scan's tuple is the targets themselves; setrefs points the target list at it
-        (*cs).custom_scan_tlist = pg_sys::copyObjectImpl(tlist.cast()).cast();
-        let all = PgList::<pg_sys::Node>::from_pg((*best).custom_private);
-        let mut private = PgList::<pg_sys::Node>::new();
-        for i in 0..all.len() - 1 {
-            private.push(all.get_ptr(i).unwrap());
+        (*cs).scan.scanrelid = 0; // no relation scanned
+        let mut scan_tlist = PgList::<pg_sys::TargetEntry>::new();
+        for (i, e) in PgList::<pg_sys::Node>::from_pg(at(4).cast()).iter_ptr().enumerate() {
+            scan_tlist.push(pg_sys::makeTargetEntry(pg_sys::copyObjectImpl(e.cast()).cast(), (i + 1) as i16, std::ptr::null_mut(), false));
         }
+        (*cs).custom_scan_tlist = scan_tlist.into_pg();
+        (*cs).scan.plan.qual = pg_sys::copyObjectImpl(at(5).cast()).cast();
+        let mut private = PgList::<pg_sys::Node>::new();
+        (0..4).for_each(|i| private.push(at(i)));
         (*cs).custom_private = private.into_pg();
-        (*cs).custom_exprs = all.get_ptr(all.len() - 1).unwrap().cast();
+        (*cs).custom_exprs = at(6).cast();
         (*cs).flags = (*best).flags;
         (*cs).methods = &raw const SCAN_METHODS;
         cs.cast()
@@ -330,19 +96,16 @@ struct CountState {
 
 struct CountInner {
     private: Private,
-    items: Vec<Item>,
-    /// The group key's engine column and its Postgres type.
-    group: Option<(u16, pg_sys::Oid)>,
+    scan: AggScan,
     exprs: Vec<*mut pg_sys::ExprState>,
     carets: Vec<i32>,
     /// The output rows still to return (None: not computed yet).
     rows: Option<std::vec::IntoIter<OutRow>>,
 }
 
-/// One output row: the group key (empty without GROUP BY), the rows, each aggregate's state.
+/// One output row: the keys' values (empty without GROUP BY), each aggregate's state.
 struct OutRow {
     key: Vec<Value<'static>>,
-    rows: u64,
     states: Vec<AggState>,
 }
 
@@ -380,31 +143,19 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
         let s = node.cast::<CountState>();
         let cs = (*node).ss.ps.plan.cast::<pg_sys::CustomScan>();
         let list = PgList::<pg_sys::Node>::from_pg((*cs).custom_private);
-        let int = |i: usize| (*list.get_ptr(i).unwrap().cast::<pg_sys::Integer>()).ival as u32;
-        // (the Vars' range table index changed with setrefs: the plan scans one table)
-        let (heap, relid) = (pg_sys::Oid::from(int(1)), 0);
+        let heap = pg_sys::Oid::from((*list.get_ptr(1).unwrap().cast::<pg_sys::Integer>()).ival as u32);
+        let plan = list.get_ptr(3).unwrap().cast::<pg_sys::Const>();
+        // the plan as planning decided it (nothing re-derived from the target list)
+        let scan = AggScan::decode(<&[u8] as FromDatum>::from_polymorphic_datum((*plan).constvalue, false, pg_sys::BYTEAOID).unwrap_or(&[]));
         let private = Private::from_list((*cs).custom_private);
         (*s).heap = pg_sys::table_open(heap, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
         (*s).index = pg_sys::index_open(private.index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
-        let rel = PgRelation::from_pg((*s).index);
-        let desc = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
-        // the targets as the planner chose them (their Vars still name the table's columns)
-        let tlist: Vec<*mut pg_sys::Node> = PgList::<pg_sys::TargetEntry>::from_pg((*cs).custom_scan_tlist).iter_ptr().map(|t| (*t).expr.cast()).collect();
-        let group_expr = tlist.iter().copied().find(|&e| !matches!(tag(e), pg_sys::NodeTag::T_Aggref | pg_sys::NodeTag::T_Const));
-        let items = items_of((*s).index, &desc, relid, &tlist, group_expr).unwrap_or_else(|| {
-            let shown: Vec<String> = tlist.iter().map(|&e| std::ffi::CStr::from_ptr(pg_sys::nodeToString(e.cast())).to_string_lossy().chars().take(400).collect()).collect();
-            crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "a bitbm25 count scan's targets changed since planning").detail(shown.join(" | ")).raise()
-        });
-        let group = group_expr.map(|g| {
-            let c = column_of((*s).index, &desc, relid, g).expect("the planned group key");
-            (c, desc.base.columns[c as usize].pg_type)
-        });
         let (mut exprs, mut carets) = (Vec::new(), Vec::new());
         for e in PgList::<pg_sys::Expr>::from_pg((*cs).custom_exprs).iter_ptr() {
             exprs.push(pg_sys::ExecInitExpr(e, &mut (*node).ss.ps));
             carets.push(pg_sys::exprLocation(e.cast())); // (a caret only when an error needs one)
         }
-        (*s).inner = Box::into_raw(Box::new(CountInner { private, items, group, exprs, carets, rows: None }));
+        (*s).inner = Box::into_raw(Box::new(CountInner { private, scan, exprs, carets, rows: None }));
         let cb = pg_sys::MemoryContextAlloc((*estate).es_query_cxt, std::mem::size_of::<pg_sys::MemoryContextCallback>()).cast::<pg_sys::MemoryContextCallback>();
         (*cb).func = Some(free_inner);
         (*cb).arg = s.cast();
@@ -414,7 +165,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
 
 #[pg_guard]
 unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::TupleTableSlot {
-    // SAFETY: called by ExecScan with our node; the scan slot holds the targets.
+    // SAFETY: called by ExecScan with our node; the scan slot holds the tuple: keys, aggregates.
     unsafe {
         let s = ss.cast::<CountState>();
         let inner = &mut *(*s).inner;
@@ -425,11 +176,11 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             inner.rows = Some(groups.into_iter());
         }
         let Some(g) = inner.rows.as_mut().unwrap().next() else { return slot };
-        for (i, item) in inner.items.iter().enumerate() {
+        let (mut keys, mut states) = (g.key.iter(), g.states.iter());
+        for (i, item) in inner.scan.items.iter().enumerate() {
             let (d, null) = match item {
-                Item::Key => value_datum(&g.key[0], inner.group.unwrap().1),
-                Item::Agg(a) => finalize(a, &g.states[agg_index(&inner.items, i)], g.rows),
-                Item::Null => (pg_sys::Datum::from(0), true),
+                Item::Key(k) => crate::scan::agg::key_datum(k, keys.next().expect("a value per key")),
+                Item::Agg(a) => crate::scan::agg::finalize(a, states.next().expect("a state per aggregate")),
             };
             *(*slot).tts_values.add(i) = d;
             *(*slot).tts_isnull.add(i) = null;
@@ -438,35 +189,30 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
     }
 }
 
-/// The position among the aggregates of item `i` (an aggregate).
-fn agg_index(items: &[Item], i: usize) -> usize {
-    items[..i].iter().filter(|x| matches!(x, Item::Agg(_))).count()
-}
-
 /// The output groups: one row without GROUP BY (zero rows included), one per group with it.
 unsafe fn run(s: *mut CountState, inner: &mut CountInner) -> Vec<OutRow> {
-    let aggs: Vec<Agg> = inner.items.iter().filter_map(|x| if let Item::Agg(a) = x { Some(a.agg.clone()) } else { None }).collect();
+    let keys = inner.scan.keys();
+    let plans = inner.scan.aggs();
+    let aggs: Vec<Agg> = plans.iter().map(|a| a.agg.clone()).collect();
     // count mode: count(*) alone, the count path and its protocol
-    if inner.group.is_none() && aggs == [Agg::Count(None)] {
+    if keys.is_empty() && aggs == [Agg::Count(None)] {
         // SAFETY: our node.
         let n = unsafe { count(s, inner) };
         let mut st = AggState::default();
         st.count = n;
-        return vec![OutRow { key: Vec::new(), rows: n, states: vec![st] }];
+        return vec![OutRow { key: Vec::new(), states: vec![st] }];
     }
-    // a float sum's overflow is told from its inputs' range: min and max asked for too
+    // a float sum's overflow is told from its inputs' range: min and max asked for too (M5)
     let mut asked = aggs.clone();
     let mut ranges = Vec::new();
-    for (k, a) in aggs.iter().enumerate() {
-        if let (Agg::Sum(c) | Agg::Avg(c), Some(Item::Agg(spec))) = (a, inner.items.iter().filter(|x| matches!(x, Item::Agg(_))).nth(k)) {
-            if spec.input == pg_sys::FLOAT4OID || spec.input == pg_sys::FLOAT8OID {
-                ranges.push((k, asked.len()));
-                asked.extend([Agg::Min(*c), Agg::Max(*c)]);
-            }
+    for (k, a) in plans.iter().enumerate() {
+        if let (Agg::Sum(c) | Agg::Avg(c) | Agg::SumDistinct(c) | Agg::AvgDistinct(c), true) = (&a.agg, a.input == pg_sys::FLOAT4OID || a.input == pg_sys::FLOAT8OID) {
+            ranges.push((k, asked.len()));
+            asked.extend([Agg::Min(*c), Agg::Max(*c)]);
         }
     }
     // SAFETY: our node.
-    let out = unsafe { aggregate(s, inner, &asked) };
+    let out = unsafe { aggregate(s, inner, &asked, &keys) };
     let mut groups: Vec<OutRow> = out
         .groups
         .into_iter()
@@ -476,11 +222,11 @@ unsafe fn run(s: *mut CountState, inner: &mut CountInner) -> Vec<OutRow> {
                 (states[k].min, states[k].max) = (states[at].min.clone(), states[at + 1].max.clone());
             }
             states.truncate(aggs.len());
-            OutRow { key: g.key, rows: g.rows, states }
+            OutRow { key: g.key, states }
         })
         .collect();
-    if inner.group.is_none() && groups.is_empty() {
-        groups.push(OutRow { key: Vec::new(), rows: 0, states: vec![AggState::default(); aggs.len()] });
+    if keys.is_empty() && groups.is_empty() {
+        groups.push(OutRow { key: Vec::new(), states: vec![AggState::default(); aggs.len()] });
     }
     groups
 }
@@ -589,8 +335,12 @@ unsafe fn stale_on_replica() {
 /// "Aggregates and MVCC"): when only exclusions changed, the rows excluded meanwhile are
 /// aggregated with the visibility map captured at the start and subtracted if every aggregate
 /// subtracts exactly (counts, integer and numeric sums); otherwise, and after a flush or merge, the
-/// run is made again, at most three times, then with every row checked in the heap.
-unsafe fn aggregate(s: *mut CountState, inner: &CountInner, aggs: &[Agg]) -> AggOutput {
+/// run is made again, at most three times, then with every row checked in the heap. A pushed
+/// expression's error from a run whose view went stale may come from a row VACUUM removed meanwhile
+/// (B6): that run is made again too, as is a failed subtraction; the last, heap-checked run sees
+/// only rows its snapshot sees, and raises its error as is.
+unsafe fn aggregate(s: *mut CountState, inner: &CountInner, aggs: &[Agg], keys: &[GroupKey]) -> AggOutput {
+    let budget = crate::scan::agg::budget();
     // SAFETY: an initialized scan node and its executor state.
     unsafe {
         let ps = &raw mut (*s).css.ss.ps;
@@ -598,17 +348,9 @@ unsafe fn aggregate(s: *mut CountState, inner: &CountInner, aggs: &[Agg]) -> Agg
         pg_sys::PredicateLockRelation((*s).heap, snapshot);
         let rel = PgRelation::from_pg((*s).index);
         let values = values(s, inner);
-        let group: Vec<u16> = inner.group.map(|g| g.0).into_iter().collect();
         let search = |parts: Vec<Part>, view: &View| {
             let (pred, schema) = pred_for(s, inner, &values, view);
             Search::in_schema(schema, parts, pred).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt)
-        };
-        let subtractable = |view: &View| {
-            aggs.iter().all(|a| match a {
-                Agg::Count(_) => true,
-                Agg::Sum(c) | Agg::Avg(c) => matches!(view.desc.base.columns[*c as usize].kind, ColumnKind::Int | ColumnKind::Numeric { .. }),
-                _ => false,
-            })
         };
         for attempt in 0..3 {
             let view = crate::view::open_view(&rel);
@@ -617,177 +359,33 @@ unsafe fn aggregate(s: *mut CountState, inner: &CountInner, aggs: &[Agg]) -> Agg
             }
             let mut vis = HeapVisibility::new((*s).heap, snapshot, true);
             PASSES.fetch_add(1, Relaxed);
-            let mut out = search(view.all_parts(), &view).aggregate(aggs, &group, &mut vis).unwrap_or_else(raise);
-            if crate::page::meta::read_meta(&rel).generation == view.generation {
-                return out;
-            }
+            let run = search(view.all_parts(), &view).aggregate_by(aggs, keys, budget, &mut vis);
+            let current = crate::page::meta::read_meta(&rel).generation == view.generation;
+            let mut out = match run {
+                Ok(out) if current => return out,
+                Err(e) if current || !crate::scan::agg::expression_error(&e) => crate::scan::agg::raise_aggregate_error(e),
+                Ok(out) => Some(out),
+                Err(_) => None,
+            };
             match newly_excluded(&view, &crate::view::open_view(&rel)) {
-                Some(grown) if subtractable(&view) => {
-                    if !grown.is_empty() {
-                        let over = search(grown, &view).aggregate(aggs, &group, &mut MapOnly(&vis)).unwrap_or_else(raise);
-                        out.subtract(&over).unwrap_or_else(raise);
+                Some(grown) if out.is_some() && aggs.iter().all(|a| crate::scan::agg::subtractable(a, &view.desc)) => {
+                    if grown.is_empty() {
+                        return out.take().unwrap();
                     }
-                    return out;
+                    let mut out = out.take().unwrap();
+                    let over = search(grown, &view).aggregate_by(aggs, keys, budget, &mut MapOnly(&vis));
+                    if over.and_then(|over| out.subtract(&over)).is_ok() {
+                        return out;
+                    }
                 }
-                Some(_) => {} // run again: min, max and float sums don't subtract
+                Some(_) => {} // run again: min, max, float sums and the rest don't subtract
                 None => stale_on_replica(),
             }
         }
         let view = crate::view::open_view(&rel);
         let mut vis = HeapVisibility::new((*s).heap, snapshot, false);
         PASSES.fetch_add(1, Relaxed);
-        search(view.all_parts(), &view).aggregate(aggs, &group, &mut vis).unwrap_or_else(raise)
-    }
-}
-
-// ---- finalization: Postgres's own types and rules ----
-
-fn overflow() -> ! {
-    pgrx::ereport!(PgLogLevel::ERROR, PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "value out of range: overflow");
-    unreachable!()
-}
-
-/// An exact sum's decimal text (Postgres's numeric input), with NaN and infinities by its rules.
-fn big_text(b: &BigSum) -> String {
-    if b.nan > 0 || (b.pos_inf > 0 && b.neg_inf > 0) {
-        return "NaN".into();
-    }
-    if b.pos_inf > 0 {
-        return "Infinity".into();
-    }
-    if b.neg_inf > 0 {
-        return "-Infinity".into();
-    }
-    // the magnitude's decimal digits: repeated division by 10 (sums are short)
-    let mut m = b.magnitude.clone();
-    let mut digits = Vec::new();
-    while m.iter().any(|&x| x != 0) {
-        let mut rem = 0u32;
-        for x in m.iter_mut() {
-            let cur = rem * 256 + *x as u32;
-            *x = (cur / 10) as u8;
-            rem = cur % 10;
-        }
-        digits.push(b'0' + rem as u8);
-    }
-    if digits.is_empty() {
-        digits.push(b'0');
-    }
-    digits.reverse();
-    let mut s = String::from_utf8(digits).unwrap();
-    if b.scale > 0 {
-        let sc = b.scale as usize;
-        if s.len() <= sc {
-            s = format!("{}{s}", "0".repeat(sc - s.len() + 1));
-        }
-        s.insert(s.len() - sc, '.');
-    } else if b.scale < 0 && s != "0" {
-        s.push_str(&"0".repeat((-b.scale) as usize));
-    }
-    if b.negative && s.trim_start_matches(['0', '.']).is_empty() == false {
-        s.insert(0, '-');
-    }
-    s
-}
-
-unsafe fn call(f: unsafe fn(pg_sys::FunctionCallInfo) -> pg_sys::Datum, args: &[pg_sys::Datum]) -> pg_sys::Datum {
-    // SAFETY: a builtin called with arguments of its types.
-    unsafe { pgrx::direct_function_call_as_datum(f, &args.iter().map(|&d| Some(d)).collect::<Vec<_>>()).expect("a non-NULL result") }
-}
-
-unsafe fn numeric_of(text: &str) -> pg_sys::Datum {
-    let c = std::ffi::CString::new(text).unwrap();
-    // SAFETY: numeric_in(cstring, oid, typmod).
-    unsafe { call(pg_sys::numeric_in, &[pg_sys::Datum::from(c.as_ptr()), pg_sys::Datum::from(pg_sys::InvalidOid), pg_sys::Datum::from(-1i32)]) }
-}
-
-/// A float aggregate result, after Postgres's overflow rule: an infinite result from finite
-/// inputs raises `value out of range: overflow`.
-fn checked_float(f: f64, st: &AggState) -> f64 {
-    let finite = |v: &Option<Value>| matches!(v, Some(Value::Float(x)) if x.is_finite());
-    if f.is_infinite() && finite(&st.min) && finite(&st.max) {
-        overflow();
-    }
-    f
-}
-
-/// Aggregate `a`'s value from its state: (datum, is NULL).
-unsafe fn finalize(a: &AggSpec, st: &AggState, rows: u64) -> (pg_sys::Datum, bool) {
-    // SAFETY: Postgres's own functions over datums of their types.
-    unsafe {
-        let null = (pg_sys::Datum::from(0), true);
-        match a.agg {
-            Agg::Count(None) => (pg_sys::Datum::from(rows as i64), false),
-            Agg::Count(Some(_)) => (pg_sys::Datum::from(st.count as i64), false),
-            _ if st.count == 0 => null,
-            Agg::Sum(_) | Agg::Avg(_) => {
-                let is_avg = a.name == "avg";
-                match st.sum.as_ref() {
-                    None => null,
-                    Some(Sum::Exact(b)) => {
-                        let n = numeric_of(&big_text(b));
-                        if is_avg {
-                            let count = call(pg_sys::int8_numeric, &[pg_sys::Datum::from(st.count as i64)]);
-                            (call(pg_sys::numeric_div, &[n, count]), false)
-                        } else if a.result == pg_sys::INT8OID {
-                            (call(pg_sys::numeric_int8, &[n]), false)
-                        } else {
-                            (n, false)
-                        }
-                    }
-                    Some(Sum::Float(f)) => {
-                        let f = checked_float(*f, st);
-                        if is_avg {
-                            ((f / st.count as f64).into_datum().unwrap(), false)
-                        } else if a.result == pg_sys::FLOAT4OID {
-                            let g = f as f32;
-                            if g.is_infinite() && f.is_finite() {
-                                overflow();
-                            }
-                            (g.into_datum().unwrap(), false)
-                        } else {
-                            (f.into_datum().unwrap(), false)
-                        }
-                    }
-                }
-            }
-            Agg::Min(_) => st.min.as_ref().map_or(null, |v| value_datum(v, a.input)),
-            Agg::Max(_) => st.max.as_ref().map_or(null, |v| value_datum(v, a.input)),
-            _ => null, // (agg_of makes no other)
-        }
-    }
-}
-
-/// An engine value as a datum of Postgres type `t` (the column's): (datum, is NULL).
-unsafe fn value_datum(v: &Value, t: pg_sys::Oid) -> (pg_sys::Datum, bool) {
-    // SAFETY: datums built as their types' input would.
-    unsafe {
-        let d = match (v, t) {
-            (Value::Null, _) => return (pg_sys::Datum::from(0), true),
-            (Value::Int(i), pg_sys::INT2OID) => pg_sys::Datum::from(*i as i16),
-            (Value::Int(i), pg_sys::INT4OID) => pg_sys::Datum::from(*i as i32),
-            (Value::Int(i), _) => pg_sys::Datum::from(*i),
-            (Value::Float(f), pg_sys::FLOAT4OID) => (*f as f32).into_datum().unwrap(),
-            (Value::Float(f), _) => f.into_datum().unwrap(),
-            (Value::Numeric(d), _) => numeric_of(&match d {
-                Decimal::NaN => "NaN".to_string(),
-                Decimal::PosInf => "Infinity".to_string(),
-                Decimal::NegInf => "-Infinity".to_string(),
-                Decimal::Finite { digits, scale } => {
-                    let b = BigSum { negative: *digits < 0, magnitude: digits.unsigned_abs().to_be_bytes().iter().copied().skip_while(|&x| x == 0).collect(), scale: *scale, ..Default::default() };
-                    big_text(&b)
-                }
-            }),
-            (Value::Bool(b), _) => pg_sys::Datum::from(*b),
-            (Value::Date(d), _) => pg_sys::Datum::from(*d),
-            (Value::Time(t), _) => pg_sys::Datum::from(*t),
-            (Value::Uuid(u), _) => pgrx::Uuid::from_bytes(*u).into_datum().unwrap(),
-            (Value::Keyword(k), _) => String::from_utf8_lossy(k).as_ref().into_datum().unwrap(),
-            // (no column of an index holds one until piece 7 lifts the unconstrained-numeric refusal)
-            (Value::WideNumeric(_), _) => crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "a wide numeric aggregate value, which no pg_bitbm25 column holds yet").raise(),
-            _ => crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("an aggregate value {v:?} of no column type")).raise(),
-        };
-        (d, false)
+        search(view.all_parts(), &view).aggregate_by(aggs, keys, budget, &mut vis).unwrap_or_else(|e| crate::scan::agg::raise_aggregate_error(e))
     }
 }
 

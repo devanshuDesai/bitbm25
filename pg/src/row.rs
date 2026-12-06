@@ -492,7 +492,7 @@ fn read_bytes<'a>(r: &mut &'a [u8]) -> Option<&'a [u8]> {
     take(r, n)
 }
 
-fn value_out(o: &mut Vec<u8>, v: &Value) {
+pub(crate) fn value_out(o: &mut Vec<u8>, v: &Value) {
     match v {
         Value::Null => o.push(0),
         Value::Int(i) => {
@@ -550,7 +550,7 @@ fn value_out(o: &mut Vec<u8>, v: &Value) {
     }
 }
 
-fn value_in(r: &mut &[u8], depth: u32) -> Option<Value<'static>> {
+pub(crate) fn value_in(r: &mut &[u8], depth: u32) -> Option<Value<'static>> {
     if depth > 4 {
         return None;
     }
