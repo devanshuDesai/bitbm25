@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use bitbm25::oracle::{self, Row};
-use bitbm25::{AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, FieldSpec, Filter, Part, PositionGaps, Pred, Query, Schema, SchemaId, Search, Value, Weighting};
+use bitbm25::{AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, FieldSpec, Filter, Part, PositionGaps, Pred, Query, Schema, SchemaId, Search, Span, Value, Weighting};
 
 fn schema(fields: usize, positions: bool) -> Schema {
     let mut f = FieldSpec::new(Analyzer::whitespace());
@@ -261,3 +261,135 @@ fn may_match_never_skips_a_match() {
     agree_cursor(&parts, &s1, &rows, &p);
 }
 
+/// A span slot's query: a term (skewed low), an unscored pattern, or a fuzzy literal.
+fn slot(r: &mut Rng) -> Query {
+    let w = |r: &mut Rng| format!("t{}", r.next(12));
+    let unscored = |q: Query| Query::Unscored { inner: Box::new(q), src: None };
+    match r.next(10) {
+        0 => unscored(Query::Prefix(format!("t{}", 1 + r.next(3)))),
+        1 => {
+            let lit = w(r);
+            Query::Or(vec![Query::Term(lit.clone()), unscored(Query::Fuzzy { term: lit, distance: 1, prefix: 1, transpositions: false })])
+        }
+        _ => Query::Term(w(r)),
+    }
+}
+
+/// A random span: NEAR, THEN, phrases with slots, relations, WITHIN and IN.
+fn span(r: &mut Rng, depth: u32) -> Span {
+    use bitbm25::PosFilter;
+    use Span::*;
+    if depth == 0 || r.next(3) == 0 {
+        return match r.next(10) {
+            0 => AllAt(vec![slot(r), slot(r)]),
+            _ => Slot(slot(r)),
+        };
+    }
+    let b = |r: &mut Rng| Box::new(span(r, depth - 1));
+    let kids = |r: &mut Rng| (0..1 + r.next(3)).map(|_| span(r, depth - 1)).collect::<Vec<_>>();
+    let n = r.next(5) as u32;
+    match r.next(10) {
+        0 => Or(kids(r)),
+        1 | 2 => Gaps { lo: 0, hi: n, inner: Box::new(if r.next(2) == 0 { Ordered(kids(r)) } else { Unordered(kids(r)) }) },
+        3 => Gaps { lo: 0, hi: 0, inner: Box::new(Ordered(kids(r))) },
+        4 => MaxWidth(1 + n, b(r)),
+        5 => Window(PosFilter::FirstWords(n + 1), b(r)),
+        6 => Containing(b(r), b(r)),
+        7 => NotContaining(b(r), b(r)),
+        8 => Before(b(r), b(r)),
+        _ => Unordered(kids(r)),
+    }
+}
+
+/// `s` with each slot's query (and `AllAt` member) boosted by one of `factors`, at random.
+fn boosted(s: &Span, r: &mut Rng) -> Span {
+    use Span::*;
+    let q = |q: &Query, r: &mut Rng| match r.next(2) {
+        0 => q.clone(),
+        _ => Query::Boost(Box::new(q.clone()), [2.0, 0.0, -1.5, 1e-7][r.next(4) as usize]),
+    };
+    let b = |k: &Span, r: &mut Rng| Box::new(boosted(k, r));
+    let all = |ks: &[Span], r: &mut Rng| ks.iter().map(|k| boosted(k, r)).collect::<Vec<_>>();
+    match s {
+        Slot(x) => Slot(q(x, r)),
+        AllAt(xs) => AllAt(xs.iter().map(|x| q(x, r)).collect()),
+        Whole => Whole,
+        Empty => Empty,
+        Or(ks) => Or(all(ks, r)),
+        Ordered(ks) => Ordered(all(ks, r)),
+        Unordered(ks) => Unordered(all(ks, r)),
+        Gaps { lo, hi, inner } => Gaps { lo: *lo, hi: *hi, inner: b(inner, r) },
+        MaxWidth(n, k) => MaxWidth(*n, b(k, r)),
+        Window(f, k) => Window(*f, b(k, r)),
+        Containing(x, y) => Containing(b(x, r), b(y, r)),
+        ContainedBy(x, y) => ContainedBy(b(x, r), b(y, r)),
+        NotContaining(x, y) => NotContaining(b(x, r), b(y, r)),
+        NotContainedBy(x, y) => NotContainedBy(b(x, r), b(y, r)),
+        Overlapping(x, y) => Overlapping(b(x, r), b(y, r)),
+        NonOverlapping(x, y) => NonOverlapping(b(x, r), b(y, r)),
+        Before(x, y) => Before(b(x, r), b(y, r)),
+        After(x, y) => After(b(x, r), b(y, r)),
+        _ => unreachable!("every span variant is above"),
+    }
+}
+
+/// The rows a leaf of `q` matches by the index, by the `Matcher` row by row, and by the oracle.
+fn three_ways(parts: &[Part], s: &Schema, rows: &[Row], q: &Query) -> [BTreeSet<u64>; 3] {
+    let p = leaf(q.clone());
+    let mut index = BTreeSet::new();
+    Search::new(parts.to_vec(), p.clone())
+        .unwrap_or_else(|e| panic!("{q:?}: {e}"))
+        .for_each(|id| {
+            index.insert(id);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    let m = q.matcher().unwrap();
+    let f = &s.fields[0];
+    let matcher = rows
+        .iter()
+        .filter(|r| !r.excluded)
+        .filter(|r| r.texts[0].as_ref().is_some_and(|t| m.matches_value(&f.analyzer, f.gaps, bitbm25::TextValue::Many(&t.iter().map(String::as_str).collect::<Vec<_>>()))))
+        .map(|r| r.id)
+        .collect();
+    let oracle = oracle::search(rows, s, &p, &[]).into_iter().map(|h| h.0).collect();
+    [index, matcher, oracle]
+}
+
+#[test]
+fn boost_in_slot_matches_as_unboosted() {
+    let s = schema(1, true);
+    let rows = oracle::random_rows(17, &s, 2_000);
+    let parts = vec![build_rows(&s, &rows)];
+    let mut r = Rng(17);
+    let (mut tried, mut matched) = (0, 0);
+    for _ in 0..500 {
+        let depth = 1 + r.next(3) as u32;
+        let sp = span(&mut r, depth);
+        let plain = Query::Span(Box::new(sp.clone()));
+        if plain.check().is_err() {
+            continue;
+        }
+        tried += 1;
+        let want = three_ways(&parts, &s, &rows, &plain);
+        assert!(want[0] == want[1] && want[1] == want[2], "{plain:?}");
+        let b = Query::Span(Box::new(boosted(&sp, &mut r)));
+        assert_eq!(three_ways(&parts, &s, &rows, &b), want, "{b:?}");
+        matched += !want[0].is_empty() as usize;
+    }
+    assert!(tried > 400 && matched > 150, "{tried} tried, {matched} matched");
+}
+
+#[test]
+fn boosted_repeats_group_as_written() {
+    let s = schema(1, true);
+    let rows = rows_of(&[Some("a a"), Some("a"), Some("a x x a"), Some("x a a y")]);
+    let parts = vec![build_rows(&s, &rows)];
+    let two = |first: Query| Query::Span(Box::new(Span::MaxWidth(2, Box::new(Span::Unordered(vec![Span::Slot(first), Span::Slot(t("a"))])))));
+    let want = three_ways(&parts, &s, &rows, &two(t("a")));
+    assert_eq!(want[0], BTreeSet::from([0, 3]));
+    for first in [Query::Boost(Box::new(t("a")), 2.0), Query::Unscored { inner: Box::new(t("a")), src: Some(0..1) }] {
+        let got = three_ways(&parts, &s, &rows, &two(first.clone()));
+        assert_eq!(got, [want[0].clone(), want[0].clone(), want[0].clone()], "{first:?}");
+    }
+}

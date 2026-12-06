@@ -438,12 +438,14 @@ impl Query {
         }
     }
 
-    /// This query with every `Unscored` source cleared.
+    /// This query with what never changes where it matches taken off: every `Unscored` and
+    /// `Boost` wrapper, sources with them (`span::shape`'s structure).
     pub(crate) fn clear_src(&mut self) {
         match self {
-            Query::Unscored { inner, src } => {
-                *src = None;
-                inner.clear_src();
+            // an AT LEAST copy (unscored) groups with the item it copies (query-shape ruling 9)
+            Query::Unscored { inner, .. } => {
+                *self = std::mem::replace(&mut **inner, Query::Or(Vec::new()));
+                self.clear_src();
             }
             Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter_mut().for_each(Query::clear_src),
             Query::Not(q) => q.clear_src(),
@@ -468,6 +470,26 @@ impl Query {
             Query::Unscored { inner, .. } | Query::Boost(inner, _) => inner.slot_like(),
             _ => false,
         }
+    }
+
+    /// The positive terms with at least one scoring occurrence under an explicit `Boost` (TIN's
+    /// `explicitly_boosted`: `^1.0` counts). Piece 4's elision keeps them.
+    pub fn pinned_terms(&self) -> HashSet<&str> {
+        fn walk<'a>(q: &'a Query, boosted: bool, out: &mut HashSet<&'a str>) {
+            match q {
+                Query::Term(t) if boosted => {
+                    out.insert(t);
+                }
+                Query::Phrase(ts) if boosted => out.extend(ts.iter().map(String::as_str)),
+                Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().for_each(|q| walk(q, boosted, out)),
+                Query::Boost(q, _) => walk(q, true, out),
+                Query::Span(s) => s.each_positive(&mut |q| walk(q, boosted, out)),
+                _ => {} // a NOT, a pattern, `All`, anything `Unscored`
+            }
+        }
+        let mut out = HashSet::new();
+        walk(self, false, &mut out);
+        out
     }
 
     /// The distinct terms not under a NOT, in order of first appearance: the terms that score. A
@@ -1703,6 +1725,22 @@ mod tests {
         for text in ["\"a b\"", "a_b", "a~2", "a*", "p?ach", "a TO c", "MATCHES a.*", "a THEN/1 b", "a NEAR/2 b", "(a b) WITHIN 3", "a ENCLOSES b", "a IN FIRST 3 WORDS", "*"] {
             Query::parse_tin(&Analyzer::default(), text).unwrap_or_else(|e| panic!("{text}: {e}"));
         }
+    }
+
+    #[test]
+    fn pinned_terms_cases() {
+        let t = |s: &str| Term(s.into());
+        let b = |q: Query, w: f32| Query::Boost(Box::new(q), w);
+        let set = |v: &[&'static str]| v.iter().copied().collect::<HashSet<&str>>();
+        assert_eq!(Or(vec![b(t("a"), 1.0), t("b")]).pinned_terms(), set(&["a"]));
+        assert_eq!(And(vec![b(Or(vec![t("a"), t("b")]), 2.0), t("c")]).pinned_terms(), set(&["a", "b"]));
+        assert_eq!(Or(vec![b(t("a"), 2.0), t("a")]).pinned_terms(), set(&["a"]));
+        assert_eq!(And(vec![t("x"), Not(Box::new(b(t("y"), 2.0)))]).pinned_terms(), set(&[]));
+        use crate::span::Span as S;
+        let span = Query::Span(Box::new(S::Gaps { lo: 0, hi: 3, inner: Box::new(S::Unordered(vec![S::Slot(b(t("a"), 3.0)), S::Slot(t("c"))])) }));
+        assert_eq!(span.pinned_terms(), set(&["a"]));
+        assert_eq!(b(Phrase(vec!["to".into(), "be".into()]), 1.0).pinned_terms(), set(&["to", "be"]));
+        assert_eq!(Query::AtLeast { min: 2, kids: vec![b(t("a"), 2.0), t("b")] }.pinned_terms(), set(&["a"]));
     }
 
     #[test]
