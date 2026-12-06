@@ -50,36 +50,40 @@ analyzer", "Synonyms (query-time)", "Build features", "Errors", "Tests".
    parse as `i32`. This replaces 0b's typed or defaulted registrations of `tokenizer`,
    `case_folding`, `accent_folding`, `stemmer`, `graphemes`, `long_tokens` and `max_token_bytes`
    (index level: defaults `unicode`, `fold`, `fold`, none, `emoji`, `split`, 256; per field:
-   `max_token_bytes` int with -1 for unset). Values are checked by kind with the option's own name
-   (`search_trim`, not `trim`) where Postgres parses them: a validator on the `WITH` options
+   `max_token_bytes` int with -1 for unset). Values are checked by kind with the option's own name   (`search_trim`, not `trim`; sets and booleans case-insensitive, booleans with Postgres's
+   `parse_bool` spellings and prefixes, as Postgres's enum and bool reloptions) where Postgres
+   parses them: a validator on the `WITH` options
    (`amoptions(validate)`, which also resolves the `WITH` analyzers) and one registered with
    `register_reloptions_validator` on a field's opclass options (so `CREATE INDEX CONCURRENTLY`
    refuses a typo in its first phase, before an INVALID index exists); what needs both levels
-   (`takes`, needs) is checked when `field_options` resolves the field at build. Option text that
-   isn't UTF-8 is a bad value. `stopword_list` and `regex_pattern` are capped at 4096 bytes as
-   written (`option-invalid`): Postgres keeps opclass options in `pg_attribute.attoptions` and
-   `WITH` options in `pg_class.reloptions`, rows without TOAST, so the engine's 64 KiB list could
-   only fail as Postgres's id-less `row is too big`. An empty `regex_pattern` is refused (it would
+   (`takes`, needs) is checked when `field_options` resolves the field at build. Option text that   isn't UTF-8 is a bad value. The encoded options of one clause (`stopword_list`,
+   `regex_pattern` and their `search_` twins) are capped at 4096 bytes together, as written
+   (`option-invalid`): Postgres keeps opclass options in `pg_attribute.attoptions` and `WITH`
+   options in `pg_class.reloptions`, rows without TOAST, so the engine's 64 KiB list could only
+   fail as Postgres's id-less `row is too big`. Messages quote at most 100 characters of a value. An empty `regex_pattern` is refused (it would
    index nothing). Cost if wrong: `max_token_bytes = 3` now says
    `invalid value for index option "max_token_bytes": "3"` (ours, 22023, with an id) instead of
    Postgres's `value 3 out of bounds`; 0b's `token_bytes_range` test changes with it.
-2. **Levels.** An analyzer's options come from levels 0 (built-in default), 1 (`WITH`), 2 (the
-   field's opclass parameter), 3 (`WITH`'s `search_` option), 4 (the field's `search_`
-   parameter); the highest set level wins (the index analyzer uses 0–2). Let *T* be
-   the resolved tokenizer and *L(T)* its level. An option set at level *l* that *T* doesn't take
-   (`takes(T, option)` below) is **skipped when l < L(T)** (it is a default from below the level
-   that chose the tokenizer: the spec's `WITH (stopwords = 'en')` on an `edge_ngram` field, and the
-   index side's `ngram_min` under `search_tokenizer = 'unicode'`) and **refused when l >= L(T)**
-   (written at or above the tokenizer's own level, so the user asked for both: `(tokenizer =
-   'whitespace', graphemes = 'retain')`, or both in one `WITH`). The built-in tokenizer is level
-   0, so the `WITH` options alone must make a valid analyzer (they are also the jsonb sub-fields'
-   analysis): `WITH (ngram_min = 2, ngram_max = 3)` without an n-gram `WITH` tokenizer is refused
-   rather than kept as a default no field may take; likewise `WITH`'s search options alone, over
-   `WITH`'s analyzer, must resolve. The search analyzer starts from the index analyzer's resolved
-   options (after its skips), overlays levels 3 and 4, and resolves again; a field has a search
-   analyzer when any level 3 or 4 option is set. `''` ("none") is taken by every tokenizer. Cost if
-   wrong: an all-`WITH` contradiction errors where a reading of "only a default" would skip, and
-   n-gram options are written per n-gram field, not once in `WITH`.
+2. **Levels and scopes.** An option is written at one of four levels: 1 `WITH`, 2 `WITH`'s
+   `search_` option, 3 the field's opclass parameter, 4 the field's `search_` parameter; each
+   level is a (scope, side) pair, scope `WITH` < field and side index < search. The index analyzer
+   takes levels 1 and 3, the search analyzer 1 to 4; the highest set level wins, so a field's own
+   setting beats a `WITH` one on either side (a field's `tokenizer = 'jieba'` isn't overridden for
+   its queries by `WITH (search_tokenizer = 'whitespace')`). Let *T* be the resolved tokenizer at
+   level *L(T)* (0 for the built-in `unicode`, below everything). An option at level *l* that *T*
+   doesn't take (`takes`, ruling 3) is **refused when l is at least L(T) in both scope and side**
+   (written as narrowly as the tokenizer: `(tokenizer = 'whitespace', graphemes = 'retain')`, both
+   in one `WITH`, a field's `graphemes` under a `WITH` `whitespace`, `search_ngram_prefix_only`
+   on a `unicode` field) and **skipped otherwise** (a default from a wider scope, or an index-side
+   option inherited by a search tokenizer: the spec's `WITH (stopwords = 'en')` on an
+   `edge_ngram` field, `WITH (search_graphemes = 'retain')` on a `whitespace` field, and
+   `ngram_min` under `search_tokenizer = 'unicode'` in either scope). The `WITH` options alone
+   must make a valid analyzer and search analyzer (they are the jsonb sub-fields'): `WITH
+   (ngram_min = 2, ngram_max = 3)` without an n-gram `WITH` tokenizer is refused rather than kept
+   as a default no field may take. A field has a search analyzer when a level 2 or 4 option is
+   set and it differs from the index analyzer. `''` ("none") is taken by every tokenizer. Cost if
+   wrong: an all-`WITH` contradiction errors where "only a default" could skip, n-gram options
+   are written per n-gram field, and a `WITH` search default yields to a field's own setting.
 3. **`takes(tokenizer, option)`** is a table in `options.rs`: `regex_pattern` regex;
    `ngram_min`/`ngram_max` ngram, edge_ngram; `ngram_prefix_only` ngram; `token_chars` edge_ngram;
    `jieba_search_mode` jieba; `chinese_convert` jieba, chinese_compatible; `lindera_nfkc`,
@@ -120,10 +124,11 @@ analyzer", "Synonyms (query-time)", "Build features", "Errors", "Tests".
     discovered jsonb path, `<attribute> #>> '{k1,k2}'` with each key quoted as a Postgres array
     element when needed (empty, `NULL`, whitespace or any of `{}",\`; `"` and `\` escaped by `\`)
     and the literal's `'` doubled. Matched exactly; DETAIL lists every valid name. Discovery adds
-    every object key path, intermediate objects included (`row.rs` `json_paths`), so `{"a":
-    {"b": 1}}` gives `meta #>> '{a}'` and `meta #>> '{a,b}'`. The caller needs `SELECT` on the
-    index's table (`pg_class_aclcheck`, else Postgres's own `permission denied for table`,
-    42501): field names hold jsonb keys, which are data.
+    every object key path, intermediate objects included (`row.rs` `json_paths`), so `{"a":    {"b": 1}}` gives `meta #>> '{a}'` and `meta #>> '{a,b}'`. jsonb keys are data, so on an index
+    with a jsonb column the caller needs `SELECT` on the table or on each jsonb column (an
+    expression column: the table), as Postgres's `pg_stats` takes column grants; else Postgres's
+    own `permission denied for table`, 42501. An index with no text field (keyword or typed
+    columns only, or jsonb before any path) is `synonym-argument-invalid` ("has no text field").
 12. **Synonym output and today's TINQL.** `expand_synonyms` quotes every alternative (spec), and
     0b's TINQL refuses `"` (`tinql-unsupported-construct`, "phrases are not supported yet") until
     piece 1+2 merges (merge order already ruled: piece 1+2 first). The SQL function, its errors and
@@ -138,8 +143,17 @@ analyzer", "Synonyms (query-time)", "Build features", "Errors", "Tests".
 15. **No per-scan analysis.** `IndexOptions` loses `analyzer`: `from_relation` (every view open
     and estimate) decodes numbers and strings only, and the `WITH` analyzers are resolved where
     options are validated (`amoptions(validate)`) and at build (`field_options`). `testing.rs`
-    reads `field_options(rel, 0).analyzer` where it read `from_relation(rel).analyzer`. The
-    default path gets cheaper than 0b's (which parsed the analyzer per scan).
+    reads `field_options(rel, 0).analyzer` where it read `from_relation(rel).analyzer`. The    default path gets cheaper than 0b's (which parsed the analyzer per scan). `options_tests`'s
+    `opts` keeps returning `IndexOptions`; tests that read an analyzer use a helper
+    `analyzer(with) = field_options(&rel, 1)` (0b's `defaults`, `tin_whitespace_maps_to_folding`,
+    `switches_override`, `stemmer_codes`, `tin_defaults_accepted` move to it).
+16. **`mode => 'any'` with no run** (empty or all-stopword `words`) returns `''`, as `'all'`
+    does, not `[]`, which TINQL refuses (`tin.rs` "empty [ ]"): a one-line fix in
+    `src/synonym.rs` with its engine test.
+17. **Outside the owned files** (ledgered): `pg/src/testing.rs` (ruling 15),
+    `pg/docs/errors/option-invalid.md`, `diag_tests`'s `fields()`/`mod tests` made `pub(crate)`,
+    `raise_engine`'s HINT for `analyzer-not-built` built from its `feature` value (the spec wants
+    the HINT itself to name it), and a CIC check in `t/031` (pgrx tests run in a transaction).
 
 ---
 
@@ -169,7 +183,7 @@ const TOKENIZERS: [&str; 14];            // unicode ... lindera_ko (spec table)
 const LANGUAGES: [&str; 35]; const STEMMERS: [&str; 20];
 fn takes(tokenizer: &str, option: &str) -> bool;
 /// One analyzer's options in effect: each value and the level that set it (ruling 2: 1 WITH,
-/// 2 field, 3 WITH search_, 4 field search_).
+/// 2 WITH search_, 3 field, 4 field search_).
 #[derive(Clone, Copy)] struct Picked<'a>([Option<(&'a str, u8)>; 22]);
 fn overlay<'a>(p: Picked<'a>, level: u8, values: [Option<&'a str>; 22]) -> Picked<'a>;
 /// Where options are written, for HINTs: `CREATE INDEX ... WITH (...)` or `<attribute> <opclass> (...)`.
@@ -200,9 +214,10 @@ then the text form `<tokenizer>` (`unicode` → `standard`) and `key=value` per 
 maps back to the option that wrote it (`OptionError::Ours`), anything else is
 `OptionError::Engine`.
 
-**Messages** (`<shown>` is the option's name, `search_`-prefixed at levels 3 and 4; `<clause>` is
-`CREATE INDEX ... WITH (<pairs>)` at levels 1 and 3, `<attribute> <opclass> (<pairs>)` at 2 and
-4; values in a clause have `'` doubled):
+**Messages** (`<shown>` is the option's name, `search_`-prefixed at levels 2 and 4; `<clause>` is
+`CREATE INDEX ... WITH (<pairs>)` at levels 1 and 2, `<attribute> <opclass> (<pairs>)` at 3 and
+4, except for bad values raised by the field validator, which knows no column: `<column>
+bitbm25_text_ops (<pairs>)`; values in a clause have `'` doubled):
 
 | Case | Message | DETAIL | HINT (before ` See bitbm25 error option-invalid.`) |
 |---|---|---|---|
@@ -212,7 +227,7 @@ maps back to the option that wrote it (`OptionError::Ours`), anything else is
 | bounds | `invalid value for index option "<shown max>": "<v>"` | `The valid values are integers from <min> (<shown min>) to 255.` | as bad value |
 | stemmer | `stemmer needs case_folding = 'fold'` (0b's) | 0b's | 0b's |
 | engine | `invalid value for index option "<shown>": "<v>"` | the engine's message | `Use a value the detail allows: <clause>.` |
-| not built | the engine's: `the jieba tokenizer is not in this build: build with the cargo feature jieba, or use a package that has it` (0A000) | `tokenizer = jieba, feature = jieba` | `Install a pg_bitbm25 built with the cargo feature the detail names, or choose another tokenizer.  See bitbm25 error analyzer-not-built.` |
+| not built | the engine's: `the jieba tokenizer is not in this build: build with the cargo feature jieba, or use a package that has it` (0A000) | `tokenizer = jieba, feature = jieba` | `Install a pg_bitbm25 built with the cargo feature jieba (release packages have every feature but lindera-zh), or choose another tokenizer.  See bitbm25 error analyzer-not-built.` |
 
 - [ ] **Step 1: Write the failing tests** (`options_tests.rs`, pgrx; existing tests kept unless named):
   - `every_option_reaches_the_text_form`: `opts(with).analyzer.to_string()` for each row:
@@ -237,9 +252,15 @@ maps back to the option that wrote it (`OptionError::Ours`), anything else is
     'en', search_max_token_bytes = 64)`: title analyzer `edge_ngram ngram=2,10 case=fold
     accents=fold maxtoken=256`, search `standard case=fold accents=fold maxtoken=256`; body
     analyzer `standard case=fold accents=fold maxtoken=256`, search `standard case=fold
-    accents=fold stop=english maxtoken=64`; `WITH (search_tokenizer = 'whitespace')` gives every
-    field and `field_options(index, 0)` (jsonb) the search analyzer `whitespace case=fold
-    accents=fold maxtoken=256`, and a field's own `search_tokenizer` wins over it.
+    accents=fold stop=english maxtoken=64`; on its own index, `WITH (search_tokenizer = 'whitespace')`
+    gives a plain field and `field_options(index, 0)` (jsonb) the search analyzer `whitespace
+    case=fold accents=fold maxtoken=256`, a field's own `search_tokenizer` wins over it, and a
+    field's own `tokenizer = 'simple'` wins over it too (search analyzer: none, ruling 2).
+  - `scopes_skip_and_refuse` (ruling 2's cases): `(title bitbm25_text_ops (tokenizer =
+    'whitespace'), body) WITH (search_graphemes = 'retain')`: title has no search analyzer, body's
+    is `standard ... graphemes=retain`; `WITH (tokenizer = 'edge_ngram', ngram_min = 2, ngram_max =
+    10, search_tokenizer = 'unicode')`: `field_options(index, 0)` search analyzer `standard
+    case=fold accents=fold maxtoken=256`.
   - `index_defaults_skipped_where_not_taken`: `(a bitbm25_text_ops (tokenizer = 'edge_ngram',
     ngram_min = 2, ngram_max = 4), b) WITH (stopwords = 'en', graphemes = 'retain', stemmer =
     'en')`: a → `edge_ngram ngram=2,4 case=fold accents=fold stem=english maxtoken=256` (edge
@@ -260,14 +281,13 @@ maps back to the option that wrote it (`OptionError::Ours`), anything else is
     "regex_pattern"`); `search_regex_needs_pattern` (`(search_tokenizer = 'regex')` → `tokenizer
     "regex" needs index option "search_regex_pattern"`); `ngram_needs_bounds` (`WITH (tokenizer =
     'ngram', ngram_min = 2)` → `tokenizer "ngram" needs index options "ngram_min" and
-    "ngram_max"`); `ngram_bounds_order` (`ngram_min = 4, ngram_max = 3` → `invalid value for index
-    option "ngram_max": "3"`); `bad_regex` (`regex_pattern = '('` → `invalid value for index option
-    "regex_pattern": "("`); `empty_regex` (`regex_pattern = ''` → `invalid value for index option
+    "ngram_max"`); `ngram_bounds_order` (`tokenizer = 'ngram', ngram_min = 4, ngram_max = 3` → `invalid value
+    for index option "ngram_max": "3"`); `bad_regex` (`tokenizer = 'regex', regex_pattern = '('` → `invalid value for index option
+    "regex_pattern": "("`); `empty_regex` (`tokenizer = 'regex', regex_pattern = ''` → `invalid value for index option
     "regex_pattern": ""`); `long_stopword_list` (4097 bytes → `invalid value for index option
     "stopword_list"` ...); `empty_stopword_list` (`stopword_list = ' , '` → `invalid value for
-    index option "stopword_list": " , "`, the engine's "expected 1 to 10000 words");
-    `concurrently_refuses_before_build` (`CREATE INDEX CONCURRENTLY ... (body bitbm25_text_ops
-    (trim = 'maybe'))` raises, and no INVALID index is left in `pg_index`).
+    index option "stopword_list": " , "`, the engine's "expected 1 to 10000 words");    `long_clause` (a 3000-byte `stopword_list` with a 2000-byte `search_stopword_list` → the
+    clause cap's message).
   - `bad_values` (one `#[pg_test(error)]` per row; message `invalid value for index option
     "<o>": "<v>"`): tokenizer `nope`; accent_folding `x`; stopwords `en,xx`; stopwords `en,`;
     token_chars `letter,nope`; chinese_convert `x`; long_tokens `x`; graphemes `x`; ngram_min `0`;
@@ -279,11 +299,14 @@ maps back to the option that wrote it (`OptionError::Ours`), anything else is
     takes it: body bitbm25_text_ops (tokenizer = 'unicode', graphemes = 'retain').  See bitbm25
     error option-invalid.`; for `WITH (tokenizer = 'regex')`: HINT `Give it: CREATE INDEX ... WITH
     (tokenizer = 'regex', regex_pattern = '<value>').  See bitbm25 error option-invalid.`; on a
-    `text[]` column the clause names `bitbm25_text_array_ops`.
+    `text[]` column the clause names `bitbm25_text_array_ops`.  - `not_built_at_open`: a `Descriptor` whose field analyzer is `jieba case=fold accents=fold
+    maxtoken=256`, built in a no-jieba build, raises 0A000 `analyzer-not-built` from
+    `engine_schema()` (the open path), not `index-corrupted`.
+  - `bool_and_case_spellings`: `trim = 'TR'`, `alpha_num_only = 'Of'`, `tokenizer = 'Whitespace'`
+    are accepted as Postgres's own reloptions accept them.
   - `not_built_names_the_feature` (`#[cfg(not(feature = "jieba"))]`; and per absent feature
     `icu`, `lindera-ja` (`tokenizer = 'lindera_ja'`), and `chinese-convert` (`chinese_convert =
-    't2s'` with `chinese_compatible`)): SQLSTATE 0A000,
-    DETAIL `tokenizer = jieba, feature = jieba`, HINT ending `See bitbm25 error
+    't2s'` with `chinese_compatible`)): SQLSTATE 0A000,    DETAIL `tokenizer = jieba, feature = jieba`, HINT naming `jieba` and ending `See bitbm25 error
     analyzer-not-built.`
   - `analysis_takes_effect` (end to end, one table each): `WITH (stopwords = 'en')` rows `the
     cat`, `a dog`: `==> 'the'` 0 rows, `==> 'cat'` 1; `WITH (stopword_list = 'cat')`: `==>
@@ -378,8 +401,8 @@ rows carry the same ids, SQLSTATEs and a static HINT for any other path):
 
 | Id | SQLSTATE | When | HINT |
 |---|---|---|---|
-| `synonym-argument-invalid` | 22023 | unknown `field` (DETAIL: `The index's fields are title, body.`); NULL `field` on a multi-field index; `mode` not `all`/`any`; `max_alternatives` outside 1..=4096; a stacking search analyzer; a multi-word alternative without positions | per cause: `Name one of the fields the detail lists: bitbm25.expand_synonyms('<index>', '<first name>', ...)`; `Pass mode => 'all' or mode => 'any'.`; `Pass max_alternatives from 1 to 4096.`; `Recreate the index with search_tokenizer set on this field (an autocomplete field's usual 'unicode'), or use another field.`; `Index the field with positions (WITH (positions = true), or the field's opclass parameter positions = true) and rebuild the index.` |
-| `synonym-rule-invalid` | 22023 | a rule doesn't parse (DETAIL `rule = <i>, offset = <b>`); a rule word the analyzer drops (DETAIL `rule = <i>, word = <w>`) | parse: `Fix rule <i> at byte <b>: write a, b, c or x, y => p, q r, with \, for a comma in a term.`; dropped: `Remove "<w>" from rule <i>, or use a field whose search analyzer keeps it.` |
+| `synonym-argument-invalid` | 22023 | unknown `field` (DETAIL: `The index's fields are title, body.`); NULL `field` on a multi-field index; `mode` not `all`/`any`; `max_alternatives` outside 1..=4096; a stacking search analyzer; a multi-word alternative without positions | per cause: `Name one of the fields the detail lists: bitbm25.expand_synonyms('<index>', '<first name>', ...)`; `Pass mode => 'all' or mode => 'any'.`; `Pass max_alternatives from 1 to 4096.`; `Recreate the index with a search analyzer that doesn't stack: search_tokenizer = 'unicode' for an n-gram field, search_jieba_search_mode = false for Jieba; or use another field.`; no text field: `Pass an index with a text field.`; `Index the field with positions (WITH (positions = true), or the field's opclass parameter positions = true) and rebuild the index.` |
+| `synonym-rule-invalid` | 22023 | a rule doesn't parse (DETAIL `rule = <i>, offset = <b>`); a rule word the analyzer drops (DETAIL `rule = <i>, word = <w>`) | parse: `Fix rule <i> at byte <b>: write a, b, c or x, y => p, q r, with \, for a comma in a term.`; word (a dropped word, or a left side over 256 words): `Rule <i> can't use "<w>", as the message says: change that term, or use a field whose search analyzer keeps its words.` |
 | `synonym-too-many-alternatives` | 54000 | a run has more alternatives than `max_alternatives` (DETAIL `run = <text>, needed = <n>, max_alternatives = <m>`) | `Call it again with max_alternatives => <n>: bitbm25.expand_synonyms('<index>', <field>, ..., max_alternatives => <n>).`; for `needed = more than 4096`: `No max_alternatives takes more than 4096 alternatives: split the rules.` |
 
 - [ ] **Step 1: Write the failing tests** (`synonyms.rs` `mod tests`; table `d (id int, body
@@ -408,9 +431,11 @@ rows carry the same ids, SQLSTATEs and a static HINT for any other path):
     22023 with the DETAIL below;
     `'meta #>> ''{a,b}'''` works; NULL field raises `synonym-argument-invalid`; an expression
     index `((body || ''))` takes `'expr'`. (DETAIL in schema order with intermediate paths: `The
-    index's fields are title, body, meta #>> '{a}', meta #>> '{a,b}', meta #>> '{"c d"}'.`)
-  - `expand_needs_select`: a role without `SELECT` on `e` gets 42501 `permission denied for
-    table e`.
+    index's fields are title, body, meta #>> '{a}', meta #>> '{a,b}', meta #>> '{"c d"}'.`)  - `expand_needs_select`: a role without `SELECT` on `e` gets 42501 `permission denied for
+    table e`; with `GRANT SELECT (meta) ON e` it works.
+  - `expand_no_text_field`: an index on `(n int4)` only → `synonym-argument-invalid`.
+  - `expand_any_empty`: `mode => 'any'` with words `the` on a `stopwords = 'en'` field, and with
+    words `''`, returns `''` (ruling 16); `'all'` likewise.
   - Errors, `#[pg_test(error = ...)]`: `expand_mode_invalid` (`mode => 'some'` → `mode is "some";
     it must be all or any`); `expand_not_bitbm25` (a btree index → `"d_pkey" is not a bitbm25
     index`); `expand_stacked` (an `edge_ngram` field without `search_tokenizer` → the engine's
@@ -459,6 +484,10 @@ rows carry the same ids, SQLSTATEs and a static HINT for any other path):
 - `lead_analysis_queries.txt` (030's format): `same` for `℃`, `celsius`, `™`, `©`, `←`, `✓`, `∑`,
   `‰`, `§`, `ⓜ`, `abc`, `abcd`, `abcdefg`, `hijklmnopq`, `ñññññ`, `é̂̃`, `omega`, `x`, `y`, `start`,
   `repeated`, `t1`, `t1 OR ℃`, `abcd AND NOT t1`; `refused` for `"℃ celsius"`, `"x y"`, `ab*`, `℃*`.
+- Before the `LEAD_PORT` skip (so it always runs): `CREATE INDEX CONCURRENTLY ... (body
+  bitbm25_text_ops (trim = 'maybe'))` through psql fails with `invalid value for index option
+  "trim"` and `SELECT count(*) FROM pg_index WHERE NOT indisvalid` is 0 (the field validator runs
+  in `index_create`, CIC's first phase).
 - [ ] **Step 1:** write both; `perl -c t/031_lead_analysis.pl` (with `PERL5LIB` as `check.sh`
   sets it) passes; `PGPORT=29218 ./check.sh 18` shows it skipped.
 - [ ] **Step 2: Commit** `tests: Lead comparison under long_tokens, graphemes, max_token_bytes and gaps (t/031)`.
@@ -520,8 +549,14 @@ makes combining marks); the features and release set); every new docs page has `
 - [ ] pgbench smoke (measured, not judged): release builds of `348c6ff` and this head installed
   in turn into pg-bench 18.7 (port 28900, lock `/Volumes/ExternalData/bench.lock`, server stopped
   after), a default-analysis index on 100k gate-corpus rows, top-10 OR and count AND, 3 rounds ABA.
+- [ ] `.so` size: release `pg_bitbm25.so` of `348c6ff` and of this head (default features, from
+  the smoke's builds). Every-feature release `.so` and the cold workload with every feature (the
+  outline's Task 11 Step 3) need one all-features release build, heavier than this machine's
+  one-feature-at-a-time rule allows beside other agents: a follow-up, with the per-feature debug
+  builds' sizes as an indication.
 - [ ] Follow-ups listed: pg_search side-by-side workloads, Wikipedia samples (download: the
-  user's call), Lead runs of 030/031, `==>` over synonym output after piece 1+2.
+  user's call), Lead runs of 030/031, `==>` over synonym output after piece 1+2, the
+  every-feature `.so` and cold workload.
 
 ## Review log
 
@@ -535,3 +570,12 @@ makes combining marks); the features and release set); every new docs page has `
   not-built and active values; rule 9 reported as a spec amendment; `search_<option>` in `WITH`
   too (spec table); HINTs that can be followed; README limits; Lindera options in tests; no
   per-scan analyzer parse; the bench worktree step and `same_ordered` imported; small fixes.
+- **Round 2** (Claude Opus, fresh context): NOT READY, 2 blocking (down from 3), both fixed:
+  levels as (scope, side) pairs, so a `WITH` search default is skipped, not refused, on a field
+  that sets its own tokenizer, and a field's own setting beats a `WITH` search one; the CIC check
+  moved to `t/031` (pgrx tests run inside a transaction). Minors taken: `opts`/`analyzer` helpers,
+  the validator's clause form, the not-built HINT names the feature and a test at open, one cap
+  per clause and short values in messages, test specs fixed, `mode => 'any'` with no run returns
+  `''`, synonym HINTs per cause, column-grant `SELECT` and no-text-field indexes, ledgered edits
+  outside the owned files, `.so` size, Postgres's bool and case spellings. Stopped here: blocking
+  counts fell 3 → 2, both fixed; what remains is minor.
