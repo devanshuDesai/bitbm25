@@ -50,6 +50,24 @@ bitbm25 index.
   UNION ALL` of the unmatched rows. A `==>` in a select list, `ORDER BY`, `HAVING` or `RETURNING`
   raises `operator-without-index`; move the match into a subquery's `WHERE`: `EXISTS (SELECT 1
   FROM t t2 WHERE t2.id = t.id AND t2.col ==> ..)`.
+- `col ==> ANY (ARRAY[q1, q2, ..])`: one leaf whose query is the `OR` of the elements (each
+  parsed alone), with SQL's `= ANY` three values: a NULL array is UNKNOWN; an empty one FALSE; a
+  NULL element makes a non-match UNKNOWN. The array is fixed for the execution (`ANY ($1)` plans
+  once for every array); `ALL`, or an array built from the row's own columns, is refused
+  (`query-array-form-unsupported`).
+- `bitbm25.disjunction_max(ARRAY[p1, p2, ..], tie_breaker)`: true where any element is; a row
+  scores its best element's score plus `tie_breaker` times the others' (ParadeDB's
+  `disjunction_max`; 0 is pure dis-max, 1 the `OR`'s sum). The tie-breaker is a constant, a
+  parameter or a stable expression, checked to be in [0, 1] (`dismax-tie-breaker-out-of-range`);
+  at most one tie-breaking dis-max nests inside another.
+- Joins: a `LATERAL` subquery searches once per outer row with that row's text and scores it
+  (`CROSS JOIN LATERAL (SELECT .., bitbm25.score(ctid) FROM posts p WHERE p.body ==> a.topics
+  ORDER BY 2 DESC LIMIT 3)`); a join clause `p.body ==> a.topics` plans a parameterized bitbm25
+  scan inside a nested loop (scored per outer row) beside Postgres's own join methods; one
+  `bitbm25.score` per table side (`score(p.ctid) + score(a.ctid)`).
+- Several bitbm25 indexes in one query: `==>` on columns no one index holds together plan a
+  matcher scan over each (see below); `bitbm25.debug_multi_index` (`auto`) names a form to force,
+  and a form that doesn't apply (any but the matcher, this round) is ignored with a NOTICE.
 - `bitbm25.alias(col, 'name')`: an index column of its own over `col` (its own analysis,
   statistics and positions), for several analyses of one column:
   `CREATE INDEX .. USING bitbm25 (description, (bitbm25.alias(description, 'grams'))
@@ -60,8 +78,11 @@ bitbm25 index.
   query. A row rechecked after a concurrent update (READ COMMITTED) has a NULL score.
 - Several `==>` on one index combine with `AND`, `OR`, `NOT` and covered-column filters; the
   index evaluates the whole tree with SQL's three-valued logic, and Postgres rechecks whatever the
-  index can't evaluate (EXPLAIN lists it under `Not Pushed Down`). `==>` on two different indexes
-  in one query is refused (`leaves-on-several-indexes`). A tree the index can't narrow (a `==>`
+  index can't evaluate (EXPLAIN lists it under `Not Pushed Down`). `==>` on columns no one index
+  holds together (several bitbm25 indexes in one query) run as a matcher scan over each index
+  (EXPLAIN: `Sources: ix_t (leaves 0), ix_b (leaves 1)`): every leaf answered under its own
+  index's analysis and statistics, the score the sum over the whole tree as one index would give
+  it (one index over every column is far faster). A tree the index can't narrow (a `==>`
   under `OR` beside an uncovered column) runs the matcher scan: a heap scan that tests each row,
   exact and slow (`bitbm25.enable_matcher_scan = off` makes it an error instead).
 - `bitbm25.score(ctid)` is the sum of the BM25 scores of the leaves a row satisfies, each with its
@@ -309,6 +330,12 @@ times higher, against 0.85 to 0.94 without them, and its cold first query took p
 - The field that orders an index's rows is chosen at build: the `order_field` option, else the only
   text field, else the one with the largest average raw size (ruling R2). It changes speed only,
   never results.
+- Scores across several indexes are summed exactly (each leaf's contributions in one `f64`, one
+  rounding), as one index over every column would score them; Lead sums each index's `f32` score.
+- A span-context `AT LEAST` (inside `NEAR`, `THEN`, a phrase slot) that matches nothing weighs
+  nothing; Lead still counts its items' weights.
+- `bitbm25.disjunction_max` over elements whose scores are all negative (negative boosts) takes
+  the largest, as SQL's `greatest`; Tantivy's dis-max starts from 0 and so scores such a row 0.
 
 ## Limits this round
 
@@ -316,9 +343,13 @@ times higher, against 0.85 to 0.94 without them, and its cold first query took p
 - Positional filters (`IN LAST`, percentages) count the field's terms, as Lead does: under
   `position_gaps = 'preserve'` or across `text[]` elements (100 positions apart) a span can lie
   past the term count and outside an `IN LAST` window.
-- Query text from another table is evaluated by `bitbm25.match_bound` at the join (rows exact, no
-  score); a `LATERAL` subquery (`CROSS JOIN LATERAL (SELECT .. WHERE p.body ==> a.topics ORDER BY
-  bitbm25.score(p.ctid) DESC LIMIT 3)`) scores per outer row.
+- Query text from another table under a hash or merge join, or an outer join with the searched
+  table outside, is evaluated by `bitbm25.match_bound` at the join (rows exact, no score); a
+  `LATERAL` subquery, or a nested loop's parameterized scan, scores per outer row.
+- Several bitbm25 indexes in one query run as the matcher (a heap scan that analyzes each row
+  under every index, O(table)): the streamed forms (intersecting or uniting each index's
+  postings), other indexes as bitmap sources, and early-stopping top-k across indexes are not
+  built. One index over every column searched is the fast plan.
 - Heap tables only. Builds and scans are single-threaded.
 - A partitioned table or an inheritance parent is refused by `==>`; search each partition (or
   `ONLY parent`) by name.
@@ -344,7 +375,7 @@ times higher, against 0.85 to 0.94 without them, and its cold first query took p
   an index, logical replication.
 - Not yet measured: write throughput under load, memory.
 
-The order planned for the rest: query shape (several `==>` indexes per table, `==> ANY`, dis-max); functions
+The order planned for the rest: streamed plans over several `==>` indexes; functions
 (highlighting, `tokenize`, k1 and b at query time); scale (parallel build and scan, partitioned
 tables).
 
