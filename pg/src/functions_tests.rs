@@ -1807,6 +1807,157 @@ mod tests {
         }
     }
 
+    // ---- Part B, Task B8: more_like_this ----
+
+    /// The terms and boosts `more_like_this` should write for vr's row `id` (vr_idx's analyzer
+    /// keeps `tN` as is): tf × BM25 idf over vr, the best `n` (ties by bytes), boosted × `bf` / best.
+    fn mlt_expected(id: i32, n: usize, bf: f32) -> Vec<(String, f32)> {
+        let body = Spi::get_one::<String>(&format!("SELECT body FROM vr WHERE id = {id}")).unwrap().unwrap();
+        let mut tf: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
+        for w in body.split_whitespace() {
+            *tf.entry(w).or_default() += 1;
+        }
+        let rows = 400.0f64;
+        let mut scored: Vec<(f32, String)> = tf
+            .iter()
+            .map(|(t, f)| {
+                let df = Spi::get_one::<i64>(&format!("SELECT count(*) FROM vr WHERE body ==> '{t}'")).unwrap().unwrap() as f64;
+                (*f as f32 * (1.0 + (rows - df + 0.5) / (df + 0.5)).ln() as f32, t.to_string())
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.truncate(n);
+        let best = scored[0].0;
+        scored.into_iter().map(|(s, t)| (t, s / best * bf)).collect()
+    }
+
+    /// `explain_query`'s scored terms and weights of `query` on vr_idx.
+    fn reparsed(query: &str) -> Vec<(String, f32)> {
+        let e = jsonb(&format!("SELECT bitbm25.explain_query('vr_idx', {})", pgrx::spi::quote_literal(query)));
+        e["terms"].as_array().unwrap_or_else(|| panic!("{e}")).iter().map(|t| (t["term"].as_str().unwrap().to_string(), t["weight"].as_f64().unwrap() as f32)).collect()
+    }
+
+    #[pg_test]
+    fn mlt_reparses() {
+        variant_table();
+        for (id, n, bf) in [(3, 25, 1.0f32), (17, 5, 2.5)] {
+            let m = runs(&format!("SELECT bitbm25.more_like_this('vr_idx', (SELECT body FROM vr WHERE id = {id}), max_query_terms => {n}, boost_factor => {bf})"));
+            assert!(m.starts_with('[') && m.ends_with(']'), "{m}");
+            let got = reparsed(&m);
+            assert_eq!(got, mlt_expected(id, n, bf), "{m}");
+            assert_eq!(got[0].1, bf, "{m}");
+        }
+    }
+
+    #[pg_test]
+    fn mlt_ties_by_bytes() {
+        Spi::run(
+            "CREATE TABLE tie (id int, body text);
+             INSERT INTO tie VALUES (1, 'b a c'), (2, 'c b a'), (3, 'x y'), (4, 'y z');
+             CREATE INDEX tie_idx ON tie USING bitbm25 (body)",
+        )
+        .unwrap();
+        assert_eq!(runs("SELECT bitbm25.more_like_this('tie_idx', 'c b a', max_query_terms => 2, boost_factor => NULL)"), "[a b]");
+        assert_eq!(runs("SELECT bitbm25.more_like_this('tie_idx', 'c b a', max_query_terms => 3)"), "[a^1 b^1 c^1]");
+    }
+
+    #[pg_test]
+    fn mlt_no_boosts() {
+        variant_table();
+        let m = runs("SELECT bitbm25.more_like_this('vr_idx', (SELECT body FROM vr WHERE id = 3), boost_factor => NULL)");
+        assert!(m.len() > 2 && !m.contains('^'), "{m}");
+        assert_eq!(reparsed(&m).into_iter().map(|t| t.0).collect::<Vec<_>>(), mlt_expected(3, 25, 1.0).into_iter().map(|t| t.0).collect::<Vec<_>>());
+        // no term written: '', which matches nothing
+        assert_eq!(runs("SELECT bitbm25.more_like_this('vr_idx', 'nothing here')"), "");
+        assert_eq!(runs("SELECT count(*)::text FROM vr WHERE body ==> bitbm25.more_like_this('vr_idx', 'nothing here')"), "0");
+    }
+
+    #[pg_test]
+    fn mlt_drops_unwritable() {
+        Spi::run(
+            "CREATE TABLE dr (id int, body text);
+             INSERT INTO dr VALUES (1, 'running fast'), (2, 'running dogs'), (3, 'fast cars'), (4, 'slow boats'), (5, 'red cars');
+             CREATE INDEX dr_idx ON dr USING bitbm25 (body bitbm25_text_ops (search_stemmer = 'en'))",
+        )
+        .unwrap();
+        // indexed unstemmed, searched stemmed: running -> run and cars -> car can't be written
+        let before = crate::functions::MLT_NOTICES.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(runs("SELECT bitbm25.more_like_this('dr_idx', 'running fast cars', boost_factor => 3)"), "[fast^3]");
+        assert_eq!(crate::functions::MLT_NOTICES.load(std::sync::atomic::Ordering::Relaxed) - before, 1, "one NOTICE");
+        assert_eq!(crate::functions::MLT_LAST_DETAIL.with(|d| d.borrow().clone()), "2 of 3 selected terms have no word in the document that the field's search analyzer turns back into that term.");
+    }
+
+    #[pg_test]
+    fn mlt_jsonb_joint() {
+        Spi::run(
+            "CREATE TABLE two (id int, title text, body text);
+             INSERT INTO two SELECT g, 'common title', CASE WHEN g = 1 THEN 'rare1 rare2 common' ELSE 'common body ' || g END FROM generate_series(1, 30) g;
+             CREATE INDEX two_idx ON two USING bitbm25 (title, body)",
+        )
+        .unwrap();
+        // the two rare body terms beat every title term: only body kept a term
+        let m = jsonb("SELECT bitbm25.more_like_this('two_idx', '{\"title\": \"common title\", \"body\": \"rare1 rare2 common\"}'::jsonb, max_query_terms => 2)");
+        assert_eq!(m, serde_json::json!({"body": "[rare1^1 rare2^1]"}), "{m}");
+        // with more terms, title keeps one too, boosted by the one best (a rare body term's)
+        let m = jsonb("SELECT bitbm25.more_like_this('two_idx', '{\"title\": \"title zzz\", \"body\": \"rare1\"}'::jsonb)");
+        let obj = m.as_object().unwrap();
+        assert_eq!(obj.keys().collect::<Vec<_>>(), ["body", "title"], "{m}");
+        assert_eq!(obj["body"], "[rare1^1]", "{m}");
+        let t = obj["title"].as_str().unwrap();
+        assert!(t.starts_with("[title^") && !t.contains("title^1]"), "{m}");
+        // the rows of the fields' ==>s
+        let n = Spi::get_one::<i64>("SELECT count(*) FROM two, LATERAL (SELECT bitbm25.more_like_this('two_idx', '{\"body\": \"rare1\"}'::jsonb) m) s WHERE body ==> (m->>'body')").unwrap().unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[pg_test]
+    fn mlt_option_invalid() {
+        variant_table();
+        for opts in ["min_doc_frequency => 5, max_doc_frequency => 2", "max_query_terms => -1", "min_term_frequency => -3", "min_word_length => 4, max_word_length => 2", "boost_factor => -1", "boost_factor => 'NaN'", "boost_factor => 10001"] {
+            let f = fields(&format!("SELECT bitbm25.more_like_this('vr_idx', 't1 t2', {opts})"));
+            assert_eq!(f[0], "22023", "{opts}: {f:?}");
+            assert_eq!(id_of(&f), "mlt-option-invalid", "{opts}: {f:?}");
+        }
+        // the jsonb form: its keys name the fields, each value is text
+        for doc in ["'{\"body\": \"t1\"}'::jsonb, field => 'body'", "'{\"body\": 3}'::jsonb", "'[\"t1\"]'::jsonb"] {
+            let f = fields(&format!("SELECT bitbm25.more_like_this('vr_idx', {doc})"));
+            assert_eq!(id_of(&f), "mlt-option-invalid", "{doc}: {f:?}");
+        }
+        assert_eq!(text("SELECT bitbm25.more_like_this('vr_idx', NULL::text)"), None);
+        assert_eq!(text("SELECT bitbm25.more_like_this('vr_idx', NULL::jsonb)::text"), None);
+    }
+
+    #[pg_test]
+    fn mlt_refused_under_rls() {
+        rls_role();
+        rls_split_table("rm", true);
+        // the owner: `common` and `zebra` are selected by frequencies over every row
+        assert!(runs("SELECT bitbm25.more_like_this('rm_idx', 'common zebra fish')").contains("zebra"));
+        Spi::run("SET ROLE fn_rl").unwrap();
+        let f = fields("SELECT bitbm25.more_like_this('rm_idx', 'common zebra fish')");
+        assert_eq!((f[0].as_str(), id_of(&f)), ("42501", "permission-denied"), "{f:?}");
+    }
+
+    #[pg_test]
+    fn mlt_rows_match_terms() {
+        variant_table();
+        let m = runs("SELECT bitbm25.more_like_this('vr_idx', (SELECT body FROM vr WHERE id = 3), max_query_terms => 6)");
+        let terms: Vec<String> = reparsed(&m).into_iter().map(|t| t.0).collect();
+        let ids = |sql: &str| Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect::<Vec<_>>());
+        let got = ids(&format!("SELECT id FROM vr WHERE body ==> {} ORDER BY id", pgrx::spi::quote_literal(&m)));
+        let want = ids(&format!("SELECT id FROM vr WHERE body ==> ANY (ARRAY[{}]) ORDER BY id", terms.iter().map(|t| pgrx::spi::quote_literal(t)).collect::<Vec<_>>().join(",")));
+        assert!(!got.is_empty());
+        assert_eq!(got, want);
+    }
+
+    #[pg_test]
+    fn mlt_field_ambiguous() {
+        Spi::run("CREATE TABLE two (id int, title text, body text); CREATE INDEX two_idx ON two USING bitbm25 (title, body)").unwrap();
+        let f = fields("SELECT bitbm25.more_like_this('two_idx', 'a b')");
+        assert_eq!(id_of(&f), "field-ambiguous", "{f:?}");
+        assert_eq!(runs("SELECT bitbm25.more_like_this('two_idx', 'a b', field => 'body')"), "");
+    }
+
     /// Plans `sql` (its `$n` typed by `types`, type names) in an internal subtransaction and
     /// returns the highlight binding decisions planning recorded, and the error if one stopped it
     /// (ruling R29).

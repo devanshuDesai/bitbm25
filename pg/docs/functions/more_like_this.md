@@ -22,8 +22,10 @@ STABLE, PARALLEL SAFE.
 - `min_doc_frequency`, `max_doc_frequency`: the bounds of its document frequency in the index (a term the index doesn't hold is never kept).
 - `max_query_terms`: how many terms to keep, best `tf × idf` first (ties: the term's bytes ascending).
 - `min_word_length`, `max_word_length`: the bounds of the analyzed term's length in bytes.
-- `boost_factor`: the best written term's boost; NULL writes no boosts.
-- `stopwords`: analyzed terms never kept.
+- `boost_factor`: the best written term's boost, 0 to 10000 (TINQL's boost range); NULL writes no boosts.
+- `stopwords`: analyzed terms never kept (NULL elements are skipped).
+
+A NULL `document` returns NULL. In the jsonb form the document's keys name the fields, so `field` and `path` must be NULL; each value must be a string.
 
 ParadeDB's defaults: no frequency or length exclusions, 25 terms.
 
@@ -43,4 +45,4 @@ ORDER BY bitbm25.score(ctid) DESC LIMIT 10;
 
 ## Errors
 
-`field-ambiguous`, `field-unknown`, `mlt-option-invalid`; the NOTICE `mlt-terms-dropped` when a selected term no word of the document reproduces is dropped.
+`field-ambiguous`, `field-unknown`, `mlt-option-invalid`, `permission-denied` (also when row-level security restricts the caller: the selection reads every row's frequencies); the NOTICE `mlt-terms-dropped` when a selected term no word of the document reproduces is dropped.

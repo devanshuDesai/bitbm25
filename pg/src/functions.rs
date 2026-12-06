@@ -7,13 +7,6 @@ use pgrx::{FromDatum, IntoDatum, PgRelation};
 
 use crate::diag::Diag;
 
-/// A part-B function or form whose body lands in a later task.
-pub(crate) fn not_supported_yet(what: &str) -> ! {
-    Diag::new("not-supported-yet", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("{what} is not supported yet"))
-        .hint("Rewrite the statement without the construct the message names.")
-        .raise()
-}
-
 /// The analysis options a function takes as arguments (ruling R24), in their argument order:
 /// TIN's `tin.tokenize` options, then Analysis's.
 pub(crate) const ANALYSIS_ARGS: [&str; 23] = [
@@ -1933,4 +1926,181 @@ pub(crate) fn score_inspect(
         }
     }
     out
+}
+
+/// How many selected terms the last `more_like_this` dropped, and its DETAIL (tests only: a
+/// NOTICE doesn't reach SPI).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) static MLT_NOTICES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(any(test, feature = "pg_test"))]
+thread_local! {
+    pub(crate) static MLT_LAST_DETAIL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// `more_like_this`'s options (spec "More like this"; ParadeDB's defaults where NULL).
+pub(crate) struct MltOptions {
+    pub(crate) min_term_frequency: Option<i32>,
+    pub(crate) min_doc_frequency: Option<i32>,
+    pub(crate) max_doc_frequency: Option<i32>,
+    pub(crate) max_query_terms: Option<i32>,
+    pub(crate) min_word_length: Option<i32>,
+    pub(crate) max_word_length: Option<i32>,
+    pub(crate) boost_factor: Option<f32>,
+    pub(crate) stopwords: Option<Vec<String>>,
+}
+
+/// `MltOptions` checked: counts as bounds, NULLs as the defaults.
+struct Mlt {
+    min_tf: u64,
+    df: (u64, u64),
+    max_terms: usize,
+    len: (usize, usize),
+    boost: Option<f32>,
+    stop: Vec<String>,
+}
+
+fn mlt_invalid(msg: String, detail: String) -> ! {
+    Diag::new("mlt-option-invalid", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, msg).detail(detail).hint("Pass the values the detail allows.").raise()
+}
+
+impl MltOptions {
+    fn checked(self) -> Mlt {
+        let counts = [
+            ("min_term_frequency", self.min_term_frequency),
+            ("min_doc_frequency", self.min_doc_frequency),
+            ("max_doc_frequency", self.max_doc_frequency),
+            ("max_query_terms", self.max_query_terms),
+            ("min_word_length", self.min_word_length),
+            ("max_word_length", self.max_word_length),
+        ];
+        for (name, v) in counts {
+            if let Some(v) = v.filter(|v| *v < 0) {
+                mlt_invalid(format!("more_like_this's {name} is {v}"), format!("{name} is a count: 0 or more."));
+            }
+        }
+        for (lo, hi) in [(counts[1], counts[2]), (counts[4], counts[5])] {
+            if let (Some(a), Some(b)) = (lo.1, hi.1) {
+                if a > b {
+                    mlt_invalid(format!("more_like_this's {} is above {}", lo.0, hi.0), format!("{} is {a}, {} {b}.", lo.0, hi.0));
+                }
+            }
+        }
+        // the best boost is written as TINQL's `^`, whose range is 0 to 10000
+        if let Some(b) = self.boost_factor.filter(|b| !(0.0..=10_000.0).contains(b)) {
+            mlt_invalid(format!("more_like_this's boost_factor is {b}"), "boost_factor is between 0 and 10000 (NULL: no boosts).".into());
+        }
+        let count = |v: Option<i32>, default: u64| v.map_or(default, |v| v as u64);
+        Mlt {
+            min_tf: count(self.min_term_frequency, 1),
+            df: (count(self.min_doc_frequency, 1), count(self.max_doc_frequency, u64::MAX)),
+            max_terms: count(self.max_query_terms, 25) as usize,
+            len: (count(self.min_word_length, 0) as usize, count(self.max_word_length, u64::MAX) as usize),
+            boost: self.boost_factor,
+            stop: self.stopwords.unwrap_or_default(),
+        }
+    }
+}
+
+/// `more_like_this` over `docs` (each a field of `index` and its text), selected together: for
+/// each doc that kept a written term, its TINQL list (spec "More like this").
+fn more_like(index: &PgRelation, docs: &[(BoundField, &str)], o: Mlt) -> Vec<Option<String>> {
+    if rls_applies(index) {
+        let table = rel_name(heap_of(index));
+        Diag::new("permission-denied", PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE, format!("row-level security hides rows of table \"{table}\" from you, and more_like_this selects terms by their frequency over every row"))
+            .hint("Call it as a role row-level security doesn't restrict.")
+            .relation(heap_of(index), index.oid())
+            .raise()
+    }
+    let rel = crate::am::open_bitbm25_index(index.oid());
+    let view = crate::view::open_view(&rel);
+    let schema = crate::descriptor::engine_schema_of(&view.desc);
+    // (doc, term, tf × idf, the first word that produced it)
+    let mut picked: Vec<(usize, String, f32, std::ops::Range<usize>)> = Vec::new();
+    for (i, (b, text)) in docs.iter().enumerate() {
+        let mut tf: std::collections::BTreeMap<String, (u64, std::ops::Range<usize>)> = std::collections::BTreeMap::new();
+        b.spec.analyzer.for_each_token(text, |t, span, _| tf.entry(t.to_string()).or_insert((0, span)).0 += 1);
+        tf.retain(|t, (n, _)| *n >= o.min_tf && (o.len.0..=o.len.1).contains(&t.len()) && !o.stop.iter().any(|s| s == t));
+        if tf.is_empty() {
+            continue;
+        }
+        let q = bitbm25::Query::Or(tf.keys().cloned().map(bitbm25::Query::Term).collect());
+        let st = bitbm25::Search::in_schema(schema.clone(), view.all_parts(), bitbm25::Pred::Leaf { field: b.field, query: q, weight: bitbm25::Weighting::Bm25 })
+            .and_then(|s| s.stats())
+            .unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        let fs = st.fields.get(&b.field).cloned().unwrap_or_default();
+        for (t, (n, span)) in tf {
+            let df = fs.df.get(&t).copied().unwrap_or(0);
+            if df == 0 || !(o.df.0..=o.df.1).contains(&df) {
+                continue;
+            }
+            // BM25's idf (Tantivy's `idf`, which its `MoreLikeThis` uses)
+            let idf = (1.0 + (fs.rows as f64 - df as f64 + 0.5) / (df as f64 + 0.5)).ln() as f32;
+            picked.push((i, t, n as f32 * idf, span));
+        }
+    }
+    picked.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.1.cmp(&b.1)).then_with(|| a.0.cmp(&b.0)));
+    picked.truncate(o.max_terms);
+    // written: the first source word, if the field's search analyzer turns it back into the term
+    let selected = picked.len();
+    picked.retain(|(i, t, _, span)| {
+        let (b, text) = &docs[*i];
+        crate::tinql::search_analyzer(&b.spec).terms(&text[span.clone()]) == [t.as_str()]
+    });
+    let dropped = selected - picked.len();
+    if dropped > 0 {
+        let detail = format!("{dropped} of {selected} selected terms have no word in the document that the field's search analyzer turns back into that term.");
+        #[cfg(any(test, feature = "pg_test"))]
+        {
+            MLT_NOTICES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            MLT_LAST_DETAIL.with(|d| *d.borrow_mut() = detail.clone());
+        }
+        Diag::new("mlt-terms-dropped", PgSqlErrorCode::ERRCODE_WARNING, format!("more_like_this dropped {dropped} of its selected terms"))
+            .detail(detail)
+            .hint("Use a field whose index and search analyzers agree, or raise max_query_terms.")
+            .notice();
+    }
+    // boosts normalized over the written terms (Tantivy's `create_query`)
+    let best = picked.first().map_or(1.0, |p| p.2);
+    let mut out: Vec<Vec<String>> = vec![Vec::new(); docs.len()];
+    for (i, _, s, span) in picked {
+        let word = bitbm25::quote_term(&docs[i].1[span]);
+        out[i].push(match o.boost {
+            Some(bf) => format!("{word}^{}", s / best * bf),
+            None => word,
+        });
+    }
+    out.into_iter().map(|w| (!w.is_empty()).then(|| format!("[{}]", w.join(" ")))).collect()
+}
+
+/// `bitbm25.more_like_this` (text): the TINQL list of `document`'s most characteristic terms on
+/// the field; `''` when none is written.
+pub(crate) fn more_like_this(index: PgRelation, document: &str, field: Option<&str>, path: Option<pgrx::Array<&str>>, o: MltOptions) -> String {
+    let path = path.map(|p| text_elements(&p, "path"));
+    let o = o.checked();
+    let b = resolve_field(index.oid(), field, path.as_deref());
+    more_like(&index, &[(b, document)], o).pop().flatten().unwrap_or_default()
+}
+
+/// `bitbm25.more_like_this` (jsonb): `{"field": "text", ..}` selected together; the fields that
+/// kept a term, each with its TINQL list.
+pub(crate) fn more_like_this_json(index: PgRelation, document: serde_json::Value, field: Option<&str>, path: Option<pgrx::Array<&str>>, o: MltOptions) -> serde_json::Value {
+    if field.is_some() || path.is_some() {
+        mlt_invalid("more_like_this's jsonb form takes no field or path".into(), "The document's keys name the fields.".into());
+    }
+    let o = o.checked();
+    let serde_json::Value::Object(m) = document else {
+        mlt_invalid("more_like_this's jsonb document is not an object".into(), "The document is {\"field\": \"text\", ..}.".into())
+    };
+    let mut docs: Vec<(BoundField, &str)> = Vec::new();
+    let mut keys = Vec::new();
+    for (k, v) in &m {
+        let Some(text) = v.as_str() else {
+            mlt_invalid(format!("more_like_this's document field \"{k}\" is not a string"), format!("\"{k}\" is {v}; each field's value is its text."))
+        };
+        // jsonb keys are distinct and a name resolves to one field, so no field comes twice
+        docs.push((resolve_field(index.oid(), Some(k), None), text));
+        keys.push(k.clone());
+    }
+    let lists = more_like(&index, &docs, o);
+    serde_json::Value::Object(keys.into_iter().zip(lists).filter_map(|(k, l)| Some((k, serde_json::Value::String(l?)))).collect())
 }

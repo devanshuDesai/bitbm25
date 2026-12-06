@@ -222,8 +222,8 @@ mod bitbm25 {
         boost_factor: default!(Option<f32>, 1.0),
         stopwords: default!(Option<pgrx::Array<&str>>, "NULL"),
     ) -> Option<String> {
-        let _ = (index, document, field, path, min_term_frequency, min_doc_frequency, max_doc_frequency, max_query_terms, min_word_length, max_word_length, boost_factor, stopwords);
-        crate::functions::not_supported_yet("bitbm25.more_like_this") // Task B8
+        let o = crate::functions::MltOptions { min_term_frequency, min_doc_frequency, max_doc_frequency, max_query_terms, min_word_length, max_word_length, boost_factor, stopwords: stopwords.map(|s| s.iter().flatten().map(str::to_string).collect()) };
+        Some(crate::functions::more_like_this(index, document?, field, path, o))
     }
 
     /// `more_like_this` over several fields: `{"field": "text", ..}` in, `{"field": "<tinql>", ..}`
@@ -244,8 +244,8 @@ mod bitbm25 {
         boost_factor: default!(Option<f32>, 1.0),
         stopwords: default!(Option<pgrx::Array<&str>>, "NULL"),
     ) -> Option<pgrx::JsonB> {
-        let _ = (index, document, field, path, min_term_frequency, min_doc_frequency, max_doc_frequency, max_query_terms, min_word_length, max_word_length, boost_factor, stopwords);
-        crate::functions::not_supported_yet("bitbm25.more_like_this") // Task B8
+        let o = crate::functions::MltOptions { min_term_frequency, min_doc_frequency, max_doc_frequency, max_query_terms, min_word_length, max_word_length, boost_factor, stopwords: stopwords.map(|s| s.iter().flatten().map(str::to_string).collect()) };
+        Some(pgrx::JsonB(crate::functions::more_like_this_json(index, document?.0, field, path, o)))
     }
 
     /// A `==>`'s value for the current row of the scan with key `s` (leaf `i`): internal; the
