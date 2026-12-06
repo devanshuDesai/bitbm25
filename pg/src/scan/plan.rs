@@ -345,7 +345,7 @@ unsafe fn choose_index(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptI
 fn count_filters(p: &PlanPred) -> usize {
     match p {
         PlanPred::Filter { .. } => 1,
-        PlanPred::And(v) | PlanPred::Or(v) => v.iter().map(count_filters).sum(),
+        PlanPred::And(v) | PlanPred::Or(v) | PlanPred::DisMax(v) => v.iter().map(count_filters).sum(),
         PlanPred::Not(c) => count_filters(c),
         _ => 0,
     }
@@ -550,7 +550,7 @@ fn residual_reasons(t: &Tree) -> Vec<(String, crate::scan::pred::Rule)> {
     fn walk(p: &PlanPred, t: &Tree, out: &mut Vec<(String, crate::scan::pred::Rule)>) {
         match p {
             PlanPred::Residual { clause, rule } => out.push((t.residuals[*clause as usize].clone(), *rule)),
-            PlanPred::And(v) | PlanPred::Or(v) => v.iter().for_each(|c| walk(c, t, out)),
+            PlanPred::And(v) | PlanPred::Or(v) | PlanPred::DisMax(v) => v.iter().for_each(|c| walk(c, t, out)),
             PlanPred::Not(c) => walk(c, t, out),
             _ => {}
         }
@@ -906,6 +906,7 @@ fn predicate_text(p: &Private) -> String {
         match p {
             PlanPred::And(v) => v.iter().map(|c| d(t, c)).collect::<Vec<_>>().join(" AND "),
             PlanPred::Or(v) => format!("({})", v.iter().map(|c| d(t, c)).collect::<Vec<_>>().join(" OR ")),
+            PlanPred::DisMax(v) => format!("dis-max({})", v.iter().map(|c| d(t, c)).collect::<Vec<_>>().join(", ")),
             PlanPred::Not(c) => format!("NOT {}", d(t, c)),
             PlanPred::Leaf(i) => format!("Leaf {i}"),
             PlanPred::Absent(i) => format!("Leaf {i} (path not discovered yet)"),

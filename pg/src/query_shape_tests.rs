@@ -495,5 +495,102 @@ mod tests {
         assert_eq!(ids("SELECT id FROM a WHERE (body ==> ANY(pick())) IS TRUE"), [1, 2]);
         assert_eq!(ids("SELECT id FROM a WHERE (body ==> ANY(pick())) IS UNKNOWN"), [3, 4, 5]);
     }
+
+    // ---- Task 13: bitbm25.disjunction_max ----
+
+    fn dismax_table() {
+        Spi::run(
+            "CREATE TABLE docs (id int, title text, body text, flags bool[]); INSERT INTO docs VALUES (1, 'shoes', 'shoes shoes', NULL), (2, 'shoes', 'boots', NULL), (3, 'boots', 'shoes', NULL), (4, NULL, 'shoes', NULL);
+             CREATE INDEX docs_tb ON docs USING bitbm25 (title, body)",
+        )
+        .unwrap();
+    }
+
+    fn dm(t: &str) -> String {
+        format!("SELECT id, bitbm25.score(ctid) FROM docs WHERE bitbm25.disjunction_max(ARRAY[title ==> 'shoes', body ==> 'shoes'], {t})")
+    }
+
+    #[pg_test]
+    fn dismax_scores() {
+        dismax_table();
+        let one = |c: &str| id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM docs WHERE {c} ==> 'shoes'")).into_iter().collect::<std::collections::HashMap<i32, f32>>();
+        let (t, b) = (one("title"), one("body"));
+        let got = id_scores(&dm("0"));
+        assert_eq!(got.iter().map(|x| x.0).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        for (id, s) in &got {
+            let want = t.get(id).copied().unwrap_or(f32::MIN).max(b.get(id).copied().unwrap_or(f32::MIN));
+            assert_eq!(s.to_bits(), want.to_bits(), "row {id}");
+        }
+        let or = id_scores("SELECT id, bitbm25.score(ctid) FROM docs WHERE title ==> 'shoes' OR body ==> 'shoes'");
+        assert_eq!(id_scores(&dm("1")).iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>(), or.iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>());
+        for (id, s) in id_scores(&dm("0.1")) {
+            let (x, y) = (t.get(&id).copied().unwrap_or(0.0) as f64, b.get(&id).copied().unwrap_or(0.0) as f64);
+            let want = 0.9 * x.max(y) + 0.1 * (x + y);
+            assert!((s as f64 - want).abs() <= 1e-6 * want, "row {id}: {s} vs {want}");
+        }
+    }
+
+    #[pg_test]
+    fn dismax_negated_and_residual() {
+        dismax_table();
+        assert_eq!(ids("SELECT id FROM docs WHERE NOT bitbm25.disjunction_max(ARRAY[title ==> 'shoes', body ==> 'shoes'])"), ids("SELECT id FROM docs WHERE NOT (title ==> 'shoes' OR body ==> 'shoes')"));
+        let q = "SELECT id FROM docs WHERE title ==> 'shoes' AND bitbm25.disjunction_max(flags)";
+        let e = explain(q);
+        assert!(e.contains("Custom Scan (bitbm25)") && e.contains("Not Pushed Down"), "{e}");
+        assert_eq!(ids(q), Vec::<i32>::new());
+    }
+
+    #[pg_test]
+    fn dismax_tie_breaker_checked() {
+        dismax_table();
+        for t in ["1.5", "-0.1", "NULL"] {
+            let f = fields(&format!("EXPLAIN {}", dm(t)));
+            assert_eq!(f[0], "22023", "{t}: {f:?}");
+            assert!(f[3].ends_with("See bitbm25 error dismax-tie-breaker-out-of-range."), "{t}: {f:?}");
+        }
+        explain(&dm("0"));
+        explain(&dm("1"));
+        let want = id_scores(&dm("0.1"));
+        for mode in ["force_generic_plan", "force_custom_plan"] {
+            Spi::run(&format!("SET plan_cache_mode = {mode}; PREPARE dmp(real) AS {}", dm("$1"))).unwrap();
+            for _ in 0..6 {
+                let got = id_scores("EXECUTE dmp(0.1)");
+                assert_eq!(got.iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>(), want.iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>(), "{mode}");
+            }
+            let f = fields("EXECUTE dmp(2)");
+            assert_eq!(f[0], "22023", "{mode}: {f:?}");
+            Spi::run("DEALLOCATE dmp").unwrap();
+        }
+        Spi::run("RESET plan_cache_mode").unwrap();
+        let f = fields(&format!("EXPLAIN {}", dm("id::real")));
+        assert_eq!(f[0], "22023", "{f:?}");
+    }
+
+    #[pg_test]
+    fn dismax_count_with_inexact_filter() {
+        Spi::run("CREATE TABLE dn (id int, body text, price numeric(10,2)); INSERT INTO dn SELECT g, CASE WHEN g % 2 = 0 THEN 'x' ELSE 'y' END, g / 100.0 FROM generate_series(1, 300) g; CREATE INDEX dn_idx ON dn USING bitbm25 (body, price)").unwrap();
+        let q = "SELECT count(*) FROM dn WHERE bitbm25.disjunction_max(ARRAY[body ==> 'x', price > 1.234])";
+        let want = count("SELECT count(*) FROM (SELECT * FROM dn OFFSET 0) d WHERE body = 'x' OR price > 1.234");
+        assert_eq!(count(q), want);
+        assert!(!explain(q).contains("bitbm25 count"), "{}", explain(q));
+        Spi::run("SET plan_cache_mode = force_generic_plan; PREPARE dnp(numeric) AS SELECT count(*) FROM dn WHERE bitbm25.disjunction_max(ARRAY[body ==> 'x', price > $1])").unwrap();
+        assert_eq!(count("EXECUTE dnp(1.234)"), want);
+    }
+
+    #[pg_test]
+    fn dismax_over_residual_on_text_only() {
+        Spi::run("CREATE TABLE dt (id int, title text, price int); INSERT INTO dt VALUES (1, NULL, 5), (2, 'y', 1); CREATE INDEX dt_idx ON dt USING bitbm25 (title)").unwrap();
+        let q = "SELECT id FROM dt WHERE bitbm25.disjunction_max(ARRAY[title ==> 'x', price > 3])";
+        assert_eq!(ids(q), [1]);
+        assert!(explain(q).contains("Mode: matcher"), "{}", explain(q));
+    }
+
+    #[pg_test]
+    fn dismax_leaf_values() {
+        dismax_table();
+        assert_eq!(ids("SELECT id FROM docs WHERE bitbm25.disjunction_max(ARRAY[title ==> 'shoes', body ==> 'x'], 0.5) IS NULL"), [4]);
+        assert_eq!(Spi::get_one::<bool>("SELECT bitbm25.disjunction_max(ARRAY[false, NULL])").unwrap(), None);
+        assert_eq!(Spi::get_one::<bool>("SELECT bitbm25.disjunction_max(ARRAY[false, true, NULL])").unwrap(), Some(true));
+    }
 }
 

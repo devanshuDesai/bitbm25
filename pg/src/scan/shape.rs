@@ -61,6 +61,24 @@ mod bitbm25 {
         value
     }
 
+    /// SQL's `OR` of `preds` (TRUE if any is TRUE, else NULL if any is NULL or the array is, else
+    /// FALSE), which Postgres's recheck evaluates; the planner reads a call whose first argument
+    /// is `ARRAY[..]` as dis-max over the elements: a row scores its best element's score plus
+    /// `tie_breaker` times the others' (ParadeDB's `disjunction_max`).
+    #[pg_extern(immutable, parallel_safe)]
+    fn disjunction_max(preds: Option<pgrx::Array<bool>>, tie_breaker: pgrx::default!(Option<f32>, 0.0)) -> Option<bool> {
+        let _ = tie_breaker; // a scoring setting: the value is the OR whatever it is
+        let mut unknown = false;
+        for p in preds?.iter() {
+            match p {
+                Some(true) => return Some(true),
+                None => unknown = true,
+                Some(false) => {}
+            }
+        }
+        if unknown { None } else { Some(false) }
+    }
+
     /// `document ==> query` evaluated as `index`'s key column `column` (1-based) analyzes it:
     /// the form the planner gives a `==>` whose query text comes from another relation or the
     /// same row, so a join node or a filter evaluates it (query-shape ruling 26). Callable by
@@ -93,6 +111,11 @@ mod bitbm25 {
             pgrx::Internal::from(Some(pg_sys::Datum::from(out)))
         }
     }
+}
+
+/// `bitbm25.disjunction_max(boolean[], real)`, looked up once per backend.
+pub(crate) fn dismax_oid() -> Option<pg_sys::Oid> {
+    crate::scan::cached(c"disjunction_max", || crate::scan::bitbm25_function(c"disjunction_max", &[pg_sys::BOOLARRAYOID, pg_sys::FLOAT4OID], false))
 }
 
 /// `bitbm25.match_bound`'s two overloads (`text`, `text[]` document), looked up once per backend.

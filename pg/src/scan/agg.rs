@@ -1044,7 +1044,8 @@ pub(crate) unsafe fn exact_filters(p: &crate::scan::pred::PlanPred, index: pg_sy
     // SAFETY: the planner's expressions; the index's descriptor.
     unsafe {
         match p {
-            PlanPred::And(v) | PlanPred::Or(v) => v.iter().all(|c| exact_filters(c, index, exprs)),
+            // a dis-max too: every child must be exact (to_engine makes an inexact filter True)
+            PlanPred::And(v) | PlanPred::Or(v) | PlanPred::DisMax(v) => v.iter().all(|c| exact_filters(c, index, exprs)),
             PlanPred::Not(c) => exact_filters(c, index, exprs),
             PlanPred::Filter { kind, col, arg, .. } => {
                 let rel = PgRelation::with_lock(index, pg_sys::NoLock as pg_sys::LOCKMODE);

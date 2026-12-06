@@ -97,6 +97,9 @@ pub(crate) enum PlanPred {
     Residual { clause: u16, rule: Rule },
     True,
     False,
+    /// `bitbm25.disjunction_max(ARRAY[..])`: TRUE where any child is (SQL's OR); a row scores its
+    /// best child holding a TRUE leaf (the tie-breaker is rewritten into weighted copies).
+    DisMax(Vec<PlanPred>),
 }
 
 /// Where a leaf searches.
@@ -114,6 +117,13 @@ pub(crate) struct LeafEntry {
     pub(crate) query: u16,
     pub(crate) key: u16,
     pub(crate) in_tree: bool,
+    /// This occurrence's weight (1 unless a dis-max tie-breaker's side), applied by `to_engine`.
+    pub(crate) weight: f32,
+    /// A dis-max tie-breaker's copy: the original leaf it copies (`bitbm25.leaf` reads that one).
+    pub(crate) copy_of: Option<u16>,
+    /// A tie-breaker known only at execution: its custom_exprs index, and whether this side
+    /// weighs `1 - t` (else `t`).
+    pub(crate) tie: Option<(u16, bool)>,
     /// `col ==> ANY (array)`: the query is the OR of the array's elements (`query` is the array).
     pub(crate) array: bool,
     /// The array is a non-empty constant (an empty one can't make a NOT of it TRUE everywhere).
@@ -213,6 +223,49 @@ pub(crate) unsafe fn match_args(n: *mut pg_sys::Node) -> Option<(*mut pg_sys::No
     }
 }
 
+/// A `bitbm25.disjunction_max(ARRAY[..], ..)` call's elements, if `n` is one.
+unsafe fn dismax_elements(n: *mut pg_sys::Node) -> Option<*mut pg_sys::List> {
+    // SAFETY: a FuncExpr's arguments, by tag.
+    unsafe {
+        if tag(n) != pg_sys::NodeTag::T_FuncExpr || Some((*n.cast::<pg_sys::FuncExpr>()).funcid) != crate::scan::shape::dismax_oid() {
+            return None;
+        }
+        let first = strip(PgList::<pg_sys::Node>::from_pg((*n.cast::<pg_sys::FuncExpr>()).args).get_ptr(0)?);
+        (tag(first) == pg_sys::NodeTag::T_ArrayExpr).then(|| (*first.cast::<pg_sys::ArrayExpr>()).elements)
+    }
+}
+
+/// `dismax-tie-breaker-out-of-range` (22023).
+pub(crate) fn tie_out_of_range(t: Option<f32>) -> ! {
+    let what = t.map_or("a NULL or a value that varies by row".to_string(), |t| t.to_string());
+    crate::diag::Diag::new("dismax-tie-breaker-out-of-range", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("a dis-max tie-breaker must be between 0 and 1, not {what}"))
+        .hint("Give a value between 0 and 1.")
+        .raise()
+}
+
+/// Every leaf ordinal under `p`.
+fn collect_leaves(p: &PlanPred, out: &mut Vec<u16>) {
+    match p {
+        PlanPred::Leaf(i) | PlanPred::Absent(i) => out.push(*i),
+        PlanPred::And(v) | PlanPred::Or(v) | PlanPred::DisMax(v) => v.iter().for_each(|c| collect_leaves(c, out)),
+        PlanPred::Not(c) => collect_leaves(c, out),
+        _ => {}
+    }
+}
+
+/// `p` with each leaf renumbered by `map`.
+fn renumber(p: &PlanPred, map: &std::collections::HashMap<u16, u16>) -> PlanPred {
+    match p {
+        PlanPred::Leaf(i) => PlanPred::Leaf(map[i]),
+        PlanPred::Absent(i) => PlanPred::Absent(map[i]),
+        PlanPred::And(v) => PlanPred::And(v.iter().map(|c| renumber(c, map)).collect()),
+        PlanPred::Or(v) => PlanPred::Or(v.iter().map(|c| renumber(c, map)).collect()),
+        PlanPred::DisMax(v) => PlanPred::DisMax(v.iter().map(|c| renumber(c, map)).collect()),
+        PlanPred::Not(c) => PlanPred::Not(Box::new(renumber(c, map))),
+        other => other.clone(),
+    }
+}
+
 /// `query-array-form-unsupported` (0A000), at planning.
 pub(crate) fn array_form_unsupported(what: &str) -> ! {
     crate::diag::Diag::new("query-array-form-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("{what}: not supported"))
@@ -247,6 +300,10 @@ impl Ctx<'_> {
     }
 
     fn residual(&mut self, n: *mut pg_sys::Node, rule: Rule) -> PlanPred {
+        // every ==> inside it gets a per-row value (`bitbm25.leaf`), whatever kind of atom it is
+        // (`(a ==> q) IS NULL`, `(a ==> q) = true`): never the operator, which raises
+        // SAFETY: a planner expression.
+        unsafe { self.register_nested_leaves(n) };
         // SAFETY: deparsing a planner expression for display.
         let text = unsafe { deparse(self.root, self.rel, n) };
         self.out.tree.residuals.push(text);
@@ -330,6 +387,7 @@ impl Ctx<'_> {
                 pg_sys::NodeTag::T_ScalarArrayOpExpr => self.in_filter(n),
                 pg_sys::NodeTag::T_NullTest => self.null_test(n),
                 pg_sys::NodeTag::T_Var => self.column_filter(n, FilterKind::Cmp(CmpOp::Eq), None, Some(true)),
+                pg_sys::NodeTag::T_FuncExpr if Some((*n.cast::<pg_sys::FuncExpr>()).funcid) == crate::scan::shape::dismax_oid() => self.dismax(n),
                 pg_sys::NodeTag::T_FuncExpr => self.range_test(n),
                 _ => self.unrecognized(n),
             }
@@ -380,10 +438,77 @@ impl Ctx<'_> {
                 LeafTarget::Field(_) => false,
             };
             let (query, key) = (self.expr(right), self.expr(left));
-            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, array: false, nonempty_const: false });
+            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: None, array: false, nonempty_const: false });
             self.out.leaf_exprs.push(n);
             let i = (self.out.tree.leaves.len() - 1) as u16;
             if absent { PlanPred::Absent(i) } else { PlanPred::Leaf(i) }
+        }
+    }
+
+    /// `bitbm25.disjunction_max(ARRAY[..], t)`: dis-max over the elements' subtrees, each in NNF.
+    /// The tie-breaker (query-shape ruling 24): a Const folds here (`t = 0` dis-max, `t = 1` OR,
+    /// else `Or[DisMax(children weighted 1 - t), children's copies weighted t]`); a Param or stable
+    /// expression is that rewrite with each side's factor applied at execution; anything else, or
+    /// a constant outside [0, 1], is `dismax-tie-breaker-out-of-range`. Any other first argument
+    /// leaves the call a residual.
+    unsafe fn dismax(&mut self, n: *mut pg_sys::Node) -> PlanPred {
+        // SAFETY: as above.
+        unsafe {
+            let Some(elems) = dismax_elements(n) else { return self.unrecognized(n) };
+            let args = PgList::<pg_sys::Node>::from_pg((*n.cast::<pg_sys::FuncExpr>()).args);
+            let tie: Option<*mut pg_sys::Node> = args.get_ptr(1).map(|a| strip(a));
+            // Some(t): known now; None: an expression evaluated at execution
+            let t: Option<f32> = match tie {
+                None => Some(0.0),
+                Some(c) if tag(c) == pg_sys::NodeTag::T_Const => {
+                    let c = c.cast::<pg_sys::Const>();
+                    let v = (!(*c).constisnull).then(|| f32::from_datum((*c).constvalue, false)).flatten();
+                    match v {
+                        Some(v) if (0.0..=1.0).contains(&v) => Some(v),
+                        _ => tie_out_of_range(v),
+                    }
+                }
+                Some(e) => match self.is_value(e) {
+                    Ok(()) => None,
+                    Err(_) => tie_out_of_range(None),
+                },
+            };
+            let kids: Vec<PlanPred> = PgList::<pg_sys::Node>::from_pg(elems).iter_ptr().map(|e| self.walk(e)).collect();
+            match t {
+                Some(t) if t == 0.0 => return PlanPred::DisMax(kids),
+                Some(t) if t == 1.0 => return PlanPred::Or(kids),
+                _ => {}
+            }
+            let tie_expr = match t {
+                None => Some(self.expr(tie.unwrap())),
+                Some(_) => None,
+            };
+            // the originals take the 1 - t side, their copies (fresh registry entries) the t side
+            let mut leaves = Vec::new();
+            kids.iter().for_each(|k| collect_leaves(k, &mut leaves));
+            let mut map = std::collections::HashMap::new();
+            for &i in &leaves {
+                let mut copy = self.out.tree.leaves[i as usize].clone();
+                copy.copy_of = Some(i);
+                match (t, tie_expr) {
+                    (Some(t), _) => copy.weight *= t,
+                    (_, e) => copy.tie = e.map(|e| (e, false)),
+                }
+                self.out.tree.leaves.push(copy);
+                self.out.leaf_exprs.push(self.out.leaf_exprs[i as usize]);
+                map.insert(i, (self.out.tree.leaves.len() - 1) as u16);
+            }
+            for &i in &leaves {
+                let l = &mut self.out.tree.leaves[i as usize];
+                match (t, tie_expr) {
+                    (Some(t), _) => l.weight *= 1.0 - t,
+                    (_, e) => l.tie = e.map(|e| (e, true)),
+                }
+            }
+            let copies: Vec<PlanPred> = kids.iter().map(|k| renumber(k, &map)).collect();
+            let mut or = vec![PlanPred::DisMax(kids)];
+            or.extend(copies);
+            PlanPred::Or(or)
         }
     }
 
@@ -418,7 +543,7 @@ impl Ctx<'_> {
                 },
             };
             let (query, key) = (self.expr(right), self.expr(left));
-            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, array: true, nonempty_const: constant.is_some_and(|k| k > 0) });
+            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: None, array: true, nonempty_const: constant.is_some_and(|k| k > 0) });
             self.out.leaf_exprs.push(n);
             PlanPred::Leaf((self.out.tree.leaves.len() - 1) as u16)
         }
@@ -440,7 +565,8 @@ impl Ctx<'_> {
                 if array && !(*node.cast::<pg_sys::ScalarArrayOpExpr>()).useOr {
                     array_form_unsupported("==> ALL (..) isn't a TIN form");
                 }
-                if (tag(node) == pg_sys::NodeTag::T_OpExpr && cx.ops.has((*node.cast::<pg_sys::OpExpr>()).opno)) || array {
+                let known = cx.out.leaf_exprs.iter().any(|&e| std::ptr::eq(e, node));
+                if !known && ((tag(node) == pg_sys::NodeTag::T_OpExpr && cx.ops.has((*node.cast::<pg_sys::OpExpr>()).opno)) || array) {
                     if let Some((left, right)) = match_args(node) {
                         let target = match cx.index_column(strip(left)).and_then(|c| cx.desc.base.fields.iter().position(|f| f.column == c as i16 + 1)) {
                             Some(f) => Some(LeafTarget::Field(f as u16)),
@@ -453,7 +579,7 @@ impl Ctx<'_> {
                                 }
                             }
                             let (query, key) = (cx.expr(right), cx.expr(left));
-                            cx.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: false, array, nonempty_const: false });
+                            cx.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: false, weight: 1.0, copy_of: None, tie: None, array, nonempty_const: false });
                             cx.out.leaf_exprs.push(node);
                         }
                     }
@@ -776,6 +902,13 @@ impl Ctx<'_> {
                     pg_sys::BoolExprType::OR_EXPR => return PlanPred::Or(args.iter_ptr().map(|a| self.walk(a)).collect()),
                     _ => {
                         let inner = args.get_ptr(0).unwrap();
+                        // NOT dis-max(a, b) is NOT (a OR b): no score is left to take a maximum of
+                        if let Some(elems) = dismax_elements(strip(inner)) {
+                            let or = pg_sys::makeBoolExpr(pg_sys::BoolExprType::OR_EXPR, elems, -1);
+                            let mut one = PgList::<pg_sys::Node>::new();
+                            one.push(or.cast());
+                            return self.walk(pg_sys::makeBoolExpr(pg_sys::BoolExprType::NOT_EXPR, one.into_pg(), -1).cast());
+                        }
                         let pushed = pg_sys::negate_clause(inner);
                         // negate_clause returns NOT(x) when it can't push further
                         if tag(pushed) == pg_sys::NodeTag::T_BoolExpr && (*pushed.cast::<pg_sys::BoolExpr>()).boolop == pg_sys::BoolExprType::NOT_EXPR {
@@ -1055,7 +1188,7 @@ pub(crate) unsafe fn build_filter(root: *mut pg_sys::PlannerInfo, rel: *mut pg_s
     fn residual(p: &PlanPred) -> Option<Rule> {
         match p {
             PlanPred::Residual { rule, .. } => Some(*rule),
-            PlanPred::And(v) | PlanPred::Or(v) => v.iter().find_map(residual),
+            PlanPred::And(v) | PlanPred::Or(v) | PlanPred::DisMax(v) => v.iter().find_map(residual),
             PlanPred::Not(c) => residual(c),
             _ => None,
         }
@@ -1070,7 +1203,7 @@ impl PlanPred {
     pub(crate) fn has_residual(&self) -> bool {
         match self {
             PlanPred::Residual { .. } => true,
-            PlanPred::And(v) | PlanPred::Or(v) => v.iter().any(PlanPred::has_residual),
+            PlanPred::And(v) | PlanPred::Or(v) | PlanPred::DisMax(v) => v.iter().any(PlanPred::has_residual),
             PlanPred::Not(p) => p.has_residual(),
             _ => false,
         }
@@ -1079,7 +1212,7 @@ impl PlanPred {
     pub(crate) fn has_json_typed_filter(&self) -> bool {
         match self {
             PlanPred::Filter { json_typed, .. } => *json_typed,
-            PlanPred::And(v) | PlanPred::Or(v) => v.iter().any(PlanPred::has_json_typed_filter),
+            PlanPred::And(v) | PlanPred::Or(v) | PlanPred::DisMax(v) => v.iter().any(PlanPred::has_json_typed_filter),
             PlanPred::Not(p) => p.has_json_typed_filter(),
             _ => false,
         }
@@ -1119,9 +1252,13 @@ impl PlanPred {
                     PlanPred::And(kids)
                 }
             }
-            PlanPred::Or(v) => {
+            PlanPred::Or(v) | PlanPred::DisMax(v) => {
                 let kids: Vec<PlanPred> = v.iter().map(|c| c.candidate_with(impure, unknown, empty)).filter(|c| *c != PlanPred::False).collect();
-                if kids.is_empty() { PlanPred::False } else { PlanPred::Or(kids) }
+                match (kids.is_empty(), self) {
+                    (true, _) => PlanPred::False,
+                    (false, PlanPred::DisMax(_)) => PlanPred::DisMax(kids),
+                    (false, _) => PlanPred::Or(kids),
+                }
             }
             other => other.clone(),
         }
@@ -1133,7 +1270,7 @@ impl PlanPred {
         match self {
             PlanPred::True | PlanPred::Residual { .. } => false,
             PlanPred::And(v) => v.iter().any(PlanPred::narrows),
-            PlanPred::Or(v) => !v.is_empty() && v.iter().all(PlanPred::narrows),
+            PlanPred::Or(v) | PlanPred::DisMax(v) => !v.is_empty() && v.iter().all(PlanPred::narrows),
             _ => true,
         }
     }
@@ -1150,6 +1287,7 @@ impl Tree {
                 PlanPred::Not(c) if matches!(**c, PlanPred::Leaf(i) if t.leaves[i as usize].array && !t.leaves[i as usize].nonempty_const) => PlanPred::True,
                 PlanPred::And(v) => PlanPred::And(v.iter().map(|c| loose(c, t)).collect()),
                 PlanPred::Or(v) => PlanPred::Or(v.iter().map(|c| loose(c, t)).collect()),
+                PlanPred::DisMax(v) => PlanPred::DisMax(v.iter().map(|c| loose(c, t)).collect()),
                 other => other.clone(),
             }
         }
@@ -1173,7 +1311,7 @@ impl Tree {
         fn visit(p: &PlanPred, order: &mut Vec<u16>) {
             match p {
                 PlanPred::Leaf(i) | PlanPred::Absent(i) => order.push(*i),
-                PlanPred::And(v) | PlanPred::Or(v) => v.iter().for_each(|c| visit(c, order)),
+                PlanPred::And(v) | PlanPred::Or(v) | PlanPred::DisMax(v) => v.iter().for_each(|c| visit(c, order)),
                 PlanPred::Not(c) => visit(c, order),
                 _ => {}
             }
@@ -1195,6 +1333,11 @@ impl Tree {
                 PlanPred::Not(c) => {
                     o.push(3);
                     pred(o, c)
+                }
+                PlanPred::DisMax(v) => {
+                    o.push(10);
+                    o.extend_from_slice(&(v.len() as u16).to_le_bytes());
+                    v.iter().for_each(|c| pred(o, c));
                 }
                 PlanPred::Leaf(i) | PlanPred::Absent(i) => {
                     o.push(if matches!(p, PlanPred::Leaf(_)) { 4 } else { 5 });
@@ -1248,6 +1391,11 @@ impl Tree {
             o.extend_from_slice(&l.query.to_le_bytes());
             o.extend_from_slice(&l.key.to_le_bytes());
             o.push(l.in_tree as u8 | (l.array as u8) << 1 | (l.nonempty_const as u8) << 2);
+            o.extend_from_slice(&l.weight.to_bits().to_le_bytes());
+            o.extend_from_slice(&l.copy_of.map_or(u16::MAX, |c| c).to_le_bytes());
+            let (te, tside) = l.tie.map_or((u16::MAX, false), |t| t);
+            o.extend_from_slice(&te.to_le_bytes());
+            o.push(tside as u8);
         }
         o.extend_from_slice(&(self.residuals.len() as u16).to_le_bytes());
         for r in &self.residuals {
@@ -1292,6 +1440,10 @@ impl Tree {
                     if t == 1 { PlanPred::And(v) } else { PlanPred::Or(v) }
                 }
                 3 => PlanPred::Not(Box::new(p(r))),
+                10 => {
+                    let n = r.u16();
+                    PlanPred::DisMax((0..n).map(|_| p(r)).collect())
+                }
                 4 => PlanPred::Leaf(r.u16()),
                 5 => PlanPred::Absent(r.u16()),
                 6 => {
@@ -1329,7 +1481,11 @@ impl Tree {
                     LeafTarget::Path(c, (0..n).map(|_| r.str()).collect())
                 };
                 let (query, key, flags) = (r.u16(), r.u16(), r.u8());
-                LeafEntry { target, query, key, in_tree: flags & 1 != 0, array: flags & 2 != 0, nonempty_const: flags & 4 != 0 }
+                let weight = f32::from_bits(u32::from_le_bytes(r.take(4).try_into().unwrap()));
+                let copy_of = Some(r.u16()).filter(|&c| c != u16::MAX);
+                let (te, tside) = (r.u16(), r.u8() != 0);
+                let tie = (te != u16::MAX).then_some((te, tside));
+                LeafEntry { target, query, key, in_tree: flags & 1 != 0, weight, copy_of, tie, array: flags & 2 != 0, nonempty_const: flags & 4 != 0 }
             })
             .collect();
         let residuals = (0..r.u16()).map(|_| r.str()).collect();
@@ -1343,6 +1499,7 @@ impl Tree {
             match p {
                 PlanPred::And(v) => format!("And({})", v.iter().map(|c| d(t, c)).collect::<Vec<_>>().join(", ")),
                 PlanPred::Or(v) => format!("Or({})", v.iter().map(|c| d(t, c)).collect::<Vec<_>>().join(", ")),
+                PlanPred::DisMax(v) => format!("DisMax({})", v.iter().map(|c| d(t, c)).collect::<Vec<_>>().join(", ")),
                 PlanPred::Not(c) => format!("Not({})", d(t, c)),
                 PlanPred::Leaf(i) => format!("Leaf {i}"),
                 PlanPred::Absent(i) => format!("Absent {i}"),
@@ -1373,6 +1530,7 @@ pub(crate) fn to_engine(cand: &PlanPred, tree: &Tree, inp: &Inputs) -> std::io::
     Ok(match cand {
         PlanPred::And(v) => Pred::And(v.iter().map(|c| to_engine(c, tree, inp)).collect::<Result<_, _>>()?),
         PlanPred::Or(v) => Pred::Or(v.iter().map(|c| to_engine(c, tree, inp)).collect::<Result<_, _>>()?),
+        PlanPred::DisMax(v) => Pred::DisMax(v.iter().map(|c| to_engine(c, tree, inp)).collect::<Result<_, _>>()?),
         PlanPred::Not(c) => match &**c {
             PlanPred::Filter { .. } => match filter(c, inp) {
                 Some(f) => Pred::Not(Box::new(f)),
@@ -1383,12 +1541,7 @@ pub(crate) fn to_engine(cand: &PlanPred, tree: &Tree, inp: &Inputs) -> std::io::
         PlanPred::Leaf(i) | PlanPred::Absent(i) => {
             let l = &tree.leaves[*i as usize];
             let field = (inp.field_of)(&l.target).expect("a resolved leaf");
-            let text = match inp.values[l.query as usize] {
-                // SAFETY: an evaluated text datum.
-                Some((d, _)) => unsafe { <&str as FromDatum>::from_polymorphic_datum(d, false, pg_sys::TEXTOID) }.unwrap_or(""),
-                None => "",
-            };
-            if l.array {
+            let (query, weight) = if l.array {
                 // the OR of the non-NULL elements, one leaf (its weighting BM25)
                 let elems = match inp.values[l.query as usize] {
                     // SAFETY: an evaluated text[] datum.
@@ -1396,10 +1549,31 @@ pub(crate) fn to_engine(cand: &PlanPred, tree: &Tree, inp: &Inputs) -> std::io::
                     None => Vec::new(),
                 };
                 let kids = elems.iter().map(|e| crate::tinql::parse_element(&inp.fields[field as usize], e)).collect::<std::io::Result<Vec<_>>>()?;
-                return Ok(Pred::Leaf { field, query: bitbm25::Query::Or(kids), weight: bitbm25::Weighting::Bm25 });
+                (bitbm25::Query::Or(kids), bitbm25::Weighting::Bm25)
+            } else {
+                let text = match inp.values[l.query as usize] {
+                    // SAFETY: an evaluated text datum.
+                    Some((d, _)) => unsafe { <&str as FromDatum>::from_polymorphic_datum(d, false, pg_sys::TEXTOID) }.unwrap_or(""),
+                    None => "",
+                };
+                crate::tinql::parse(&inp.fields[field as usize], text)?
+            };
+            // a dis-max tie-breaker's side: its factor, known at planning or evaluated now
+            let mut w = l.weight;
+            if let Some((e, one_minus)) = l.tie {
+                // SAFETY: an evaluated real datum.
+                let t = inp.values[e as usize].and_then(|(d, _)| unsafe { f32::from_polymorphic_datum(d, false, pg_sys::FLOAT4OID) });
+                let t = match t {
+                    Some(t) if (0.0..=1.0).contains(&t) => t,
+                    other => tie_out_of_range(other),
+                };
+                w *= if one_minus { 1.0 - t } else { t };
             }
-            let (query, weight) = crate::tinql::parse(&inp.fields[field as usize], text)?;
-            Pred::Leaf { field, query, weight }
+            match (w, weight) {
+                (w, weight) if w == 1.0 => Pred::Leaf { field, query, weight },
+                (w, bitbm25::Weighting::Constant(c)) => Pred::Leaf { field, query, weight: bitbm25::Weighting::Constant(c * w) },
+                (w, weight) => Pred::Leaf { field, query: bitbm25::Query::Boost(Box::new(query), w), weight },
+            }
         }
         f @ PlanPred::Filter { .. } => filter(f, inp).unwrap_or(Pred::True),
         PlanPred::Residual { .. } | PlanPred::True => Pred::True,
