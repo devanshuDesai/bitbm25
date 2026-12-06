@@ -521,7 +521,7 @@ impl Query {
     /// and phrase words wherever they sit, never under a NOT), of the product of the boosts above
     /// each (1 with none). A term written once weighs as before; `apple apple` weighs 2
     /// (foundation revision 5, TIN's rule).
-    pub(crate) fn positive_weighted(&self) -> Vec<(&str, f64)> {
+    pub fn positive_weighted(&self) -> Vec<(&str, f64)> {
         // each term's place in `out`: looked up in place while few (a search's usual handful),
         // then in a map
         fn add<'a>(t: &'a str, w: f64, out: &mut Vec<(&'a str, f64)>, at: &mut std::collections::HashMap<&'a str, usize>) {

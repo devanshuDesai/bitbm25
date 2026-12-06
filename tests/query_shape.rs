@@ -493,3 +493,258 @@ fn contributions_of_constant_and_untrue() {
     }
     assert_eq!(seen, 1);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Task 8: conformance against the oracle and Lead's weight walk
+
+/// A TINQL syntax tree for the conformance tests: printed to text (`print`), and walked as Lead
+/// walks the written query (`lead_walk`), independent of lowering.
+#[derive(Clone, Debug)]
+enum Gen {
+    Word(String),
+    Fuzzy(String),
+    Pattern(String),
+    Star,
+    /// words, an optional slot of words after them, slop
+    Phrase(Vec<String>, Option<Vec<Gen>>, Option<u32>),
+    Boost(Box<Gen>, f32),
+    And(Vec<Gen>),
+    Or(Vec<Gen>),
+    List(Vec<Gen>),
+    AndNot(Box<Gen>, Box<Gen>),
+    Near(Box<Gen>, Box<Gen>, u32, bool),
+    Rel(Box<Gen>, Box<Gen>, bool),
+    Within(Box<Gen>, u32),
+    AtLeast(u32, bool, Vec<Gen>),
+}
+
+const FACTORS: [f32; 7] = [2.0, 0.5, -1.0, 0.0, 3.0, 1.5, -0.25];
+
+/// A random tree; `span`: an operand of a positional construct (no `*` there).
+fn gen(r: &mut Rng, depth: u32, span: bool) -> Gen {
+    let w = |r: &mut Rng| format!("t{}", r.next(21));
+    if depth == 0 || r.next(4) == 0 {
+        return match r.next(12) {
+            0 => Gen::Fuzzy(w(r)),
+            1 => Gen::Pattern(format!("t{}", 1 + r.next(2))),
+            2 if !span => Gen::Star,
+            3 => {
+                let words = (0..1 + r.next(2)).map(|_| w(r)).collect();
+                let slot = (r.next(3) == 0).then(|| (0..1 + r.next(2)).map(|_| if r.next(3) == 0 { Gen::Boost(Box::new(Gen::Word(w(r))), FACTORS[r.next(7) as usize]) } else { Gen::Word(w(r)) }).collect());
+                Gen::Phrase(words, slot, (r.next(3) == 0).then(|| r.next(3) as u32))
+            }
+            _ => Gen::Word(w(r)),
+        };
+    }
+    let kids = |r: &mut Rng, n: u64, span: bool| (0..2 + r.next(n)).map(|_| gen(r, depth - 1, span)).collect::<Vec<_>>();
+    let b = |r: &mut Rng, span: bool| Box::new(gen(r, depth - 1, span));
+    match r.next(13) {
+        0 | 1 => Gen::Boost(b(r, span), FACTORS[r.next(7) as usize]),
+        2 => Gen::And(kids(r, 2, span)),
+        3 => Gen::Or(kids(r, 2, span)),
+        4 => Gen::List(kids(r, 2, span)),
+        5 => Gen::AndNot(b(r, span), b(r, span)),
+        6 => Gen::Near(b(r, true), b(r, true), r.next(6) as u32, r.next(2) == 0),
+        7 => Gen::Rel(b(r, true), b(r, true), r.next(2) == 0),
+        8 => Gen::Within(b(r, true), 1 + r.next(8) as u32),
+        _ => {
+            let items = (0..2 + r.next(4)).map(|_| gen(r, depth - 1, span)).collect::<Vec<_>>();
+            let pct = r.next(3) == 0;
+            let n = if pct { [0, 34, 50, 67, 100, 150][r.next(6) as usize] } else { r.next(items.len() as u64 + 2) as u32 };
+            Gen::AtLeast(n, pct, items)
+        }
+    }
+}
+
+fn print(g: &Gen) -> String {
+    let p = |g: &Gen| format!("({})", print(g));
+    let join = |v: &[Gen], op: &str| v.iter().map(p).collect::<Vec<_>>().join(op);
+    match g {
+        Gen::Word(w) => w.clone(),
+        Gen::Fuzzy(w) => format!("{w}~1"),
+        Gen::Pattern(w) => format!("{w}*"),
+        Gen::Star => "*".into(),
+        Gen::Phrase(words, slot, slop) => {
+            let slot = slot.as_ref().map_or(String::new(), |s| format!(" [{}]", s.iter().map(print).collect::<Vec<_>>().join(" ")));
+            format!("\"{}{slot}\"{}", words.join(" "), slop.map_or(String::new(), |n| format!("~{n}")))
+        }
+        Gen::Boost(x, f) => format!("{}^{f}", p(x)),
+        Gen::And(v) => join(v, " AND "),
+        Gen::Or(v) => join(v, " OR "),
+        Gen::List(v) => format!("[{}]", join(v, " ")),
+        Gen::AndNot(x, y) => format!("{} AND NOT {}", p(x), p(y)),
+        Gen::Near(x, y, n, then) => format!("{} {}/{n} {}", p(x), if *then { "THEN" } else { "NEAR" }, p(y)),
+        Gen::Rel(x, y, not) => format!("{} {}ENCLOSES {}", p(x), if *not { "NOT " } else { "" }, p(y)),
+        Gen::Within(x, n) => format!("{} WITHIN {n}", p(x)),
+        Gen::AtLeast(n, pct, items) => format!("AT LEAST {n}{} OF [{}]", if *pct { "%" } else { "" }, join(items, " ")),
+    }
+}
+
+/// Lead's scoring walk over the written tree (its `collect_score_terms`, `for_each_term`): each
+/// scoring occurrence with the product of the boosts above it, `f32` factors widened and
+/// multiplied in `f64` from the root down (ruling 13), summed per term in first-occurrence
+/// order; nothing for patterns, `*` and excluded sides; a boolean AT LEAST walks every item, a
+/// span-context one each item once, and nothing when it lowers to the empty span (Task 6's
+/// documented difference: min 0, or above the items that can match).
+fn lead_walk(g: &Gen) -> Vec<(String, f64)> {
+    fn add(t: &str, w: f64, out: &mut Vec<(String, f64)>) {
+        match out.iter_mut().find(|(x, _)| x == t) {
+            Some(e) => e.1 += w,
+            None => out.push((t.to_string(), w)),
+        }
+    }
+    fn walk(g: &Gen, w: f64, span: bool, out: &mut Vec<(String, f64)>) {
+        match g {
+            Gen::Word(t) | Gen::Fuzzy(t) => add(t, w, out),
+            Gen::Pattern(_) | Gen::Star => {}
+            Gen::Phrase(words, slot, _) => {
+                words.iter().for_each(|t| add(t, w, out));
+                slot.iter().flatten().for_each(|g| walk(g, w, true, out));
+            }
+            Gen::Boost(x, f) => walk(x, w * *f as f64, span, out),
+            Gen::And(v) | Gen::Or(v) | Gen::List(v) => v.iter().for_each(|g| walk(g, w, span, out)),
+            Gen::AndNot(x, _) => walk(x, w, span, out),
+            Gen::Near(x, y, ..) => {
+                walk(x, w, true, out);
+                walk(y, w, true, out);
+            }
+            Gen::Rel(x, y, not) => {
+                walk(x, w, true, out);
+                if !*not {
+                    walk(y, w, true, out);
+                }
+            }
+            Gen::Within(x, _) => walk(x, w, true, out),
+            Gen::AtLeast(_, _, items) => {
+                if !(span && empty(g)) {
+                    items.iter().for_each(|g| walk(g, w, span, out));
+                }
+            }
+        }
+    }
+    /// Whether `g` in span context lowers to the empty span: an AT LEAST whose `min` is 0 or above
+    /// its items that can match (an item that is itself empty counts, then can't match), a boost
+    /// of one, or a group of one such item.
+    fn empty(g: &Gen) -> bool {
+        match g {
+            Gen::AtLeast(n, pct, items) => {
+                let len = items.len() as u64;
+                let min = if *pct { (*n as u64 * len).div_ceil(100) } else { *n as u64 };
+                min == 0 || min > items.iter().filter(|i| !empty(i)).count() as u64
+            }
+            Gen::Boost(x, _) => empty(x),
+            Gen::And(v) | Gen::Or(v) | Gen::List(v) => v.len() == 1 && empty(&v[0]),
+            _ => false,
+        }
+    }
+    let mut out = Vec::new();
+    walk(g, 1.0, false, &mut out);
+    out
+}
+
+/// `text` as one leaf: the query and how it scores (whitespace analyzer, positions on).
+fn tin_leaf(text: &str) -> std::io::Result<(Query, Weighting)> {
+    let mut o = bitbm25::TinqlOptions::default();
+    o.positions = true;
+    Query::parse_tin_leaf(&Analyzer::whitespace(), PositionGaps::Collapse, text, &o)
+}
+
+#[test]
+fn tinql_weights_equal_lead_walk() {
+    let mut r = Rng(29);
+    let (mut parsed, mut refused) = (0, 0);
+    for _ in 0..10_000 {
+        let g = gen(&mut r, 4, false);
+        let text = print(&g);
+        let q = match tin_leaf(&text) {
+            Ok((q, _)) => q,
+            Err(e) => {
+                assert!(matches!(id(&e), "tinql-at-least-too-wide" | "query-too-many-patterns" | "invalid-input"), "{text}: {e}");
+                refused += 1;
+                continue;
+            }
+        };
+        parsed += 1;
+        let want = lead_walk(&g);
+        let got: Vec<(String, f64)> = q.positive_weighted().into_iter().map(|(t, w)| (t.to_string(), w)).collect();
+        let bits = |v: &[(String, f64)]| v.iter().map(|(t, w)| (t.clone(), w.to_bits())).collect::<Vec<_>>();
+        assert_eq!(bits(&got), bits(&want), "{text}\n{got:?}\n{want:?}");
+    }
+    assert!(parsed > 9_000, "{parsed} parsed, {refused} refused");
+}
+
+#[test]
+fn random_tinql_with_shape_equals_oracle() {
+    let s = schema(1, true);
+    let rows = oracle::random_rows(29, &s, 3_000);
+    let parts = vec![build_rows(&s, &rows)];
+    let mut r = Rng(31);
+    let (mut tried, mut matched) = (0, 0);
+    for _ in 0..2_000 {
+        let text = print(&gen(&mut r, 3, false));
+        let Ok((query, weight)) = tin_leaf(&text) else { continue };
+        let p = Pred::Leaf { field: 0, query, weight };
+        if Search::new(parts.clone(), p.clone()).is_err() {
+            continue; // a bare NOT the lowering leaves (`(* AND NOT x)` alone is fine; a NOT kid of an AT LEAST isn't)
+        }
+        tried += 1;
+        matched += !agree(&parts, &s, &rows, &p).is_empty() as usize;
+    }
+    assert!(tried > 1_500 && matched > 500, "{tried} tried, {matched} matched");
+}
+
+#[test]
+fn dismax_tie_breaker_engine_equals_oracle() {
+    // every leaf of `p` weighted by `w`: a BM25 leaf's query boosted, a constant leaf's constant scaled
+    fn weighted(p: &Pred, w: f32) -> Pred {
+        match p {
+            Pred::Leaf { field, query, weight: Weighting::Bm25 } => Pred::Leaf { field: *field, query: Query::Boost(Box::new(query.clone()), w), weight: Weighting::Bm25 },
+            Pred::Leaf { field, query, weight: Weighting::Constant(c) } => Pred::Leaf { field: *field, query: query.clone(), weight: Weighting::Constant(c * w) },
+            Pred::And(v) => Pred::And(v.iter().map(|p| weighted(p, w)).collect()),
+            Pred::Or(v) => Pred::Or(v.iter().map(|p| weighted(p, w)).collect()),
+            other => other.clone(),
+        }
+    }
+    let s = schema(2, true);
+    let rows = oracle::random_rows(37, &s, 3_000);
+    let parts = vec![build_rows(&s, &rows)];
+    let mut r = Rng(37);
+    let mut checked = 0;
+    for _ in 0..150 {
+        let child = |r: &mut Rng| {
+            let field = r.next(2) as u16;
+            let q = Query::Or(vec![t(&format!("t{}", r.next(12))), t(&format!("t{}", r.next(12)))]);
+            // leaves only: a child is TRUE exactly where it holds a TRUE leaf, as dis-max reads it
+            match r.next(4) {
+                0 => Pred::Leaf { field, query: q, weight: Weighting::Constant([2.5, 0.5][r.next(2) as usize]) },
+                1 => Pred::Leaf { field, query: Query::And(vec![q, t(&format!("t{}", r.next(6)))]), weight: Weighting::Bm25 },
+                _ => Pred::Leaf { field, query: q, weight: Weighting::Bm25 },
+            }
+        };
+        let children: Vec<Pred> = (0..2 + r.next(2)).map(|_| child(&mut r)).collect();
+        for tb in [0.1f32, 0.5, 0.9] {
+            let mut or = vec![Pred::DisMax(children.iter().map(|c| weighted(c, 1.0 - tb)).collect())];
+            or.extend(children.iter().map(|c| weighted(c, tb)));
+            let p = Pred::Or(or);
+            agree(&parts, &s, &rows, &p);
+            // (1 − t)·max + t·Σ over the children holding the row (all scores ≥ 0 here)
+            let each: Vec<std::collections::HashMap<u64, f64>> = children.iter().map(|c| oracle::search(&rows, &s, c, &[]).into_iter().collect()).collect();
+            for (id, got) in Search::new(parts.clone(), p.clone()).unwrap().top_k(20).unwrap() {
+                let held: Vec<f64> = each.iter().filter_map(|m| m.get(&id).copied()).collect();
+                let want = (1.0 - tb as f64) * held.iter().copied().fold(f64::MIN, f64::max) + tb as f64 * held.iter().sum::<f64>();
+                assert!((got as f64 - want).abs() <= 1e-6 * want.abs().max(1.0), "{p:?} row {id}: {got} vs {want}");
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 1_000, "{checked}");
+}
+
+#[test]
+fn pinned_terms_through_tinql() {
+    let pinned = |text: &str| tin_leaf(text).unwrap().0.pinned_terms().into_iter().map(str::to_string).collect::<BTreeSet<String>>();
+    let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<BTreeSet<String>>();
+    assert_eq!(pinned("a^1.0 b"), set(&["a"]));
+    assert_eq!(pinned("\"to be\"^1 or"), set(&["to", "be"]));
+    assert_eq!(pinned("AT LEAST 1 OF [a^2 b]"), set(&["a"]));
+}

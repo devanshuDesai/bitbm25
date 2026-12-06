@@ -2019,6 +2019,85 @@ mod tests {
         assert_eq!(weights("t1 AND NOT t2^2"), w(&[("t1", 1.0)]));
     }
 
+    /// `(AT LEAST n OF [..]) NEAR/k x` lowers to the `Or` of the `Unordered` of every
+    /// `n`-combination in Lead's order, each item's copies after its first unscored, and its
+    /// program finds what `span::brute` finds on random rows (the copies group with their items).
+    #[test]
+    fn span_at_least_equals_brute() {
+        use crate::span::{brute, Scratch};
+        struct R(u64);
+        impl R {
+            fn next(&mut self, n: u64) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0 % n
+            }
+        }
+        let mut r = R(41);
+        let mut scratch = Scratch::default();
+        let mut hits = 0;
+        for _ in 0..500 {
+            let n = 2 + r.next(4) as usize;
+            let min = 2 + r.next(n as u64 - 1) as usize; // 2..=n
+            let items: Vec<String> = (0..n).map(|_| format!("w{}", r.next(3))).collect();
+            let k = r.next(5);
+            let text = format!("(AT LEAST {min} OF [{}]) NEAR/{k} x", items.join(" "));
+            let q = parse(&ws(), PositionGaps::Collapse, &text, &TinqlOptions { positions: true, ..Default::default() }).unwrap();
+            // the hand-built span: combinations in lexicographic order, copies unscored
+            let start = text.find('[').unwrap() + 1;
+            let mut spans = Vec::new();
+            let mut at = start;
+            for w in &items {
+                spans.push(at..at + w.len());
+                at += w.len() + 1;
+            }
+            let mut seen = vec![false; n];
+            let mut alts = Vec::new();
+            let mut idx: Vec<usize> = (0..min).collect();
+            loop {
+                alts.push(Span::Unordered(idx.iter().map(|&i| match std::mem::replace(&mut seen[i], true) {
+                    false => sl(&items[i]),
+                    true => Span::Slot(un(t(&items[i]), spans[i].clone())),
+                }).collect()));
+                let Some(j) = (0..min).rev().find(|&j| idx[j] < n - min + j) else { break };
+                idx[j] += 1;
+                for m in j + 1..min {
+                    idx[m] = idx[m - 1] + 1;
+                }
+            }
+            let al = if alts.len() == 1 { alts.pop().unwrap() } else { Span::Or(alts) };
+            let want = Span::Gaps { lo: 0, hi: k as u32, inner: Box::new(Span::Unordered(vec![al, sl("x")])) };
+            assert_eq!(q, Query::Span(Box::new(want)), "{text}");
+            let Query::Span(s) = &q else { unreachable!() };
+            let names = ["w0", "w1", "w2", "x"];
+            let p = s.compile(&mut |q| {
+                let mut q = q;
+                while let Query::Unscored { inner, .. } = q {
+                    q = inner;
+                }
+                let Query::Term(t) = q else { panic!("terms only: {q:?}") };
+                names.iter().position(|n| n == t).unwrap()
+            }).unwrap();
+            for _ in 0..200 {
+                let extent = 1 + r.next(10) as u32;
+                let mut lists = vec![Vec::new(); 4];
+                for pos in 0..extent {
+                    lists[r.next(4) as usize].push(pos);
+                }
+                let pos = |k: usize| lists[k].as_slice();
+                let got = p.eval(&mut scratch, &pos, extent, extent);
+                assert_eq!(got, !brute(&p, &pos, extent, extent).is_empty(), "{text} {lists:?}");
+                hits += got as usize;
+            }
+        }
+        assert!(hits > 5_000, "only {hits} rows matched");
+        // two distinct `a`s for the combination {0, 2}
+        let m = tin("(AT LEAST 2 OF [a b a]) NEAR/5 x").matcher().unwrap();
+        assert!(!m.matches(&ws(), "a x"));
+        assert!(m.matches(&ws(), "a a x"));
+    }
+
     #[test]
     fn numbers_and_suffixes() {
         let fz = |d: u32, p: u32, at| Or(vec![t("t"), un(Fuzzy { term: "t".into(), distance: d, prefix: p, transpositions: false }, at)]);
