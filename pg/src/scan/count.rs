@@ -785,6 +785,8 @@ unsafe fn value_datum(v: &Value, t: pg_sys::Oid) -> (pg_sys::Datum, bool) {
             (Value::Time(t), _) => pg_sys::Datum::from(*t),
             (Value::Uuid(u), _) => pgrx::Uuid::from_bytes(*u).into_datum().unwrap(),
             (Value::Keyword(k), _) => String::from_utf8_lossy(k).as_ref().into_datum().unwrap(),
+            // (no column of an index holds one until piece 7 lifts the unconstrained-numeric refusal)
+            (Value::WideNumeric(_), _) => crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "a wide numeric aggregate value, which no pg_bitbm25 column holds yet").raise(),
             _ => crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("an aggregate value {v:?} of no column type")).raise(),
         };
         (d, false)

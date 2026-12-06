@@ -97,7 +97,7 @@ pub fn corpus(n: usize, seed: u64, max_len: u64) -> Vec<String> {
 /// Exhaustive reference over (id, doc, live) rows: statistics count every row, results only live
 /// ones. A row matches by `Query::matches`; it scores the positive terms it contains.
 pub(crate) fn brute_rows(rows: &[(u64, &str, bool)], q: &Query, p: Params, analyzer: &Analyzer) -> Vec<(u64, f64)> {
-    let positive = q.positive_terms();
+    let positive = q.positive_weighted(); // each term once, its occurrences' weights summed
     let owned: Vec<Vec<String>> = rows.iter().map(|r| analyzer.terms(r.1)).collect();
     let toks = &owned;
     let toks: Vec<Vec<&str>> = toks.iter().map(|t| t.iter().map(String::as_str).collect()).collect();
@@ -117,10 +117,10 @@ pub(crate) fn brute_rows(rows: &[(u64, &str, bool)], q: &Query, p: Params, analy
         }
         let score: f64 = positive
             .iter()
-            .map(|t| {
-                let tf = d.iter().filter(|x| *x == t).count() as f64;
+            .map(|&(t, w)| {
+                let tf = d.iter().filter(|x| **x == t).count() as f64;
                 let idf = (1.0 + (n - df(t) + 0.5) / (df(t) + 0.5)).ln();
-                idf * tf * (p.k1 + 1.0) / (tf + p.k1 * (1.0 - p.b + p.b * d.len() as f64 / avgdl))
+                w * idf * tf * (p.k1 + 1.0) / (tf + p.k1 * (1.0 - p.b + p.b * d.len() as f64 / avgdl))
             })
             .sum();
         out.push((r.0, score));
@@ -290,52 +290,72 @@ impl FieldRows {
 }
 
 /// `q` with each pattern replaced by the OR of the field's terms it matches, as a search expands it.
+/// Patterns never add to a term's weight (foundation revision 5): a matched term the query names
+/// plainly, or an earlier scoring pattern matched, is there with weight 0.
 fn expand_in(q: &Query, vocab: &[String]) -> Query {
-    match q {
-        Query::Term(_) | Query::Phrase(_) => q.clone(),
-        Query::And(qs) => Query::And(qs.iter().map(|q| expand_in(q, vocab)).collect()),
-        Query::Or(qs) => Query::Or(qs.iter().map(|q| expand_in(q, vocab)).collect()),
-        Query::Not(q) => Query::Not(Box::new(expand_in(q, vocab))),
-        Query::Boost(q, w) => Query::Boost(Box::new(expand_in(q, vocab)), *w),
-        Query::All => Query::All,
-        Query::AnyTerm => Query::AnyTerm,
-        Query::Unscored { inner, src } => Query::Unscored { inner: Box::new(expand_in(inner, vocab)), src: src.clone() },
-        Query::Span(s) => Query::Span(Box::new(expand_span(s, vocab))),
-        pattern => {
-            let mut p = pattern.pattern().expect("a checked query").expect("a pattern node");
-            Query::Or(vocab.iter().filter(|t| p.matches(t.as_bytes())).map(|t| Query::Term(t.clone())).collect())
+    /// The walk's context: whether what it reaches scores, the query's plain scoring terms, the
+    /// terms a scoring pattern already matched.
+    struct Cx<'a> {
+        vocab: &'a [String],
+        plain: Vec<&'a str>,
+        seen: Vec<String>,
+    }
+    fn walk(q: &Query, cx: &mut Cx, scoring: bool) -> Query {
+        match q {
+            Query::Term(_) | Query::Phrase(_) => q.clone(),
+            Query::And(qs) => Query::And(qs.iter().map(|q| walk(q, cx, scoring)).collect()),
+            Query::Or(qs) => Query::Or(qs.iter().map(|q| walk(q, cx, scoring)).collect()),
+            Query::Not(q) => Query::Not(Box::new(walk(q, cx, false))),
+            Query::Boost(q, w) => Query::Boost(Box::new(walk(q, cx, scoring)), *w),
+            Query::All => Query::All,
+            Query::AnyTerm => Query::AnyTerm,
+            // unscored expansions weigh nothing anyway
+            Query::Unscored { inner, src } => Query::Unscored { inner: Box::new(walk(inner, cx, false)), src: src.clone() },
+            Query::Span(s) => Query::Span(Box::new(span(s, cx, scoring))),
+            pattern => {
+                let mut p = pattern.pattern().expect("a checked query").expect("a pattern node");
+                let mut terms = Vec::new();
+                for t in cx.vocab.iter().filter(|t| p.matches(t.as_bytes())) {
+                    let weighs = !scoring || (!cx.plain.contains(&t.as_str()) && !cx.seen.contains(t));
+                    if weighs && scoring {
+                        cx.seen.push(t.clone());
+                    }
+                    terms.push(if weighs { Query::Term(t.clone()) } else { Query::Boost(Box::new(Query::Term(t.clone())), 0.0) });
+                }
+                Query::Or(terms)
+            }
         }
     }
-}
-
-/// `s` with each slot's patterns expanded.
-fn expand_span(s: &Span, vocab: &[String]) -> Span {
-    let b = |s: &Span| Box::new(expand_span(s, vocab));
-    let each = |ks: &[Span]| ks.iter().map(|k| expand_span(k, vocab)).collect();
-    match s {
-        Span::Slot(q) => Span::Slot(expand_in(q, vocab)),
-        Span::AllAt(qs) => Span::AllAt(qs.iter().map(|q| expand_in(q, vocab)).collect()),
-        Span::Whole => Span::Whole,
-        Span::Empty => Span::Empty,
-        Span::Or(ks) => Span::Or(each(ks)),
-        Span::Ordered(ks) => Span::Ordered(each(ks)),
-        Span::Unordered(ks) => {
-            let mut kids = each(ks);
-            crate::span::keep_groups(ks, &mut kids).expect("a checked span keeps its groups");
-            Span::Unordered(kids)
+    /// `s` with each slot's patterns expanded (a negated relation's excluded side scores nothing).
+    fn span(s: &Span, cx: &mut Cx, scoring: bool) -> Span {
+        let b = |s: &Span, cx: &mut Cx, scoring: bool| Box::new(span(s, cx, scoring));
+        match s {
+            Span::Slot(q) => Span::Slot(walk(q, cx, scoring)),
+            Span::AllAt(qs) => Span::AllAt(qs.iter().map(|q| walk(q, cx, scoring)).collect()),
+            Span::Whole => Span::Whole,
+            Span::Empty => Span::Empty,
+            Span::Or(ks) => Span::Or(ks.iter().map(|k| span(k, cx, scoring)).collect()),
+            Span::Ordered(ks) => Span::Ordered(ks.iter().map(|k| span(k, cx, scoring)).collect()),
+            Span::Unordered(ks) => {
+                let mut kids: Vec<Span> = ks.iter().map(|k| span(k, cx, scoring)).collect();
+                crate::span::keep_groups(ks, &mut kids).expect("a checked span keeps its groups");
+                Span::Unordered(kids)
+            }
+            Span::Gaps { lo, hi, inner } => Span::Gaps { lo: *lo, hi: *hi, inner: b(inner, cx, scoring) },
+            Span::MaxWidth(w, k) => Span::MaxWidth(*w, b(k, cx, scoring)),
+            Span::Window(f, k) => Span::Window(*f, b(k, cx, scoring)),
+            Span::Containing(x, y) => Span::Containing(b(x, cx, scoring), b(y, cx, scoring)),
+            Span::ContainedBy(x, y) => Span::ContainedBy(b(x, cx, scoring), b(y, cx, scoring)),
+            Span::NotContaining(x, y) => Span::NotContaining(b(x, cx, scoring), b(y, cx, false)),
+            Span::NotContainedBy(x, y) => Span::NotContainedBy(b(x, cx, scoring), b(y, cx, false)),
+            Span::Overlapping(x, y) => Span::Overlapping(b(x, cx, scoring), b(y, cx, scoring)),
+            Span::NonOverlapping(x, y) => Span::NonOverlapping(b(x, cx, scoring), b(y, cx, false)),
+            Span::Before(x, y) => Span::Before(b(x, cx, scoring), b(y, cx, scoring)),
+            Span::After(x, y) => Span::After(b(x, cx, scoring), b(y, cx, scoring)),
         }
-        Span::Gaps { lo, hi, inner } => Span::Gaps { lo: *lo, hi: *hi, inner: b(inner) },
-        Span::MaxWidth(w, k) => Span::MaxWidth(*w, b(k)),
-        Span::Window(f, k) => Span::Window(*f, b(k)),
-        Span::Containing(x, y) => Span::Containing(b(x), b(y)),
-        Span::ContainedBy(x, y) => Span::ContainedBy(b(x), b(y)),
-        Span::NotContaining(x, y) => Span::NotContaining(b(x), b(y)),
-        Span::NotContainedBy(x, y) => Span::NotContainedBy(b(x), b(y)),
-        Span::Overlapping(x, y) => Span::Overlapping(b(x), b(y)),
-        Span::NonOverlapping(x, y) => Span::NonOverlapping(b(x), b(y)),
-        Span::Before(x, y) => Span::Before(b(x), b(y)),
-        Span::After(x, y) => Span::After(b(x), b(y)),
     }
+    let mut cx = Cx { vocab, plain: q.positive_terms(), seen: Vec::new() };
+    walk(q, &mut cx, true)
 }
 
 /// Everything about one search the reference computes once.
@@ -518,6 +538,11 @@ fn domain(kind: &crate::ColumnKind) -> Vec<Value<'static>> {
             let s = *scale;
             let mut v = vec![dec(0, s), dec(1, s), dec(-1, s), dec(25, s), dec(i128::MAX / 2, s), dec(-(i128::MAX / 2), s)];
             v.extend([Decimal::NaN, Decimal::PosInf, Decimal::NegInf].map(Value::Numeric));
+            // wide values (more digits than an i128 holds at the scale), mixed with the narrow ones
+            // in blocks, summaries, filters, sorts and sums; texts not exact at the scale are left out
+            let big = "170141183460469231731687303715884105728"; // 2^127
+            let wide = [format!("1{}", "0".repeat(40)), format!("-1{}", "0".repeat(40)), big.to_string(), format!("-{big}9"), "123456789".repeat(6), format!("-{}", "987654321".repeat(5)), format!("3{}.5", "0".repeat(45))];
+            v.extend(wide.iter().filter_map(|t| Value::numeric_from_text(t, Some(s))));
             v
         }
         K::Bool => vec![Value::Bool(false), Value::Bool(true)],

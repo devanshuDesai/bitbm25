@@ -21,7 +21,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::ops::{ControlFlow, Deref, RangeInclusive};
@@ -258,14 +258,21 @@ fn one_leaf(q: &Query) -> io::Result<()> {
 #[cfg(any(test, feature = "lab"))]
 pub(crate) fn top_k(segs: &[SegView], q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
     one_leaf(q)?;
-    search(segs, 0, &*expand(segs, q)?, &[], k, true, None, None, NEVER)
+    let q = expand(segs, q)?;
+    search(segs, 0, &q, &[], k, true, None, folded(&q.positive_weighted()).as_deref(), NEVER)
 }
 
 /// `top_k` scoring every match instead of stopping early: the same answer, slowly. For checking.
 #[cfg(any(test, feature = "lab"))]
 pub(crate) fn top_k_exhaustive(segs: &[SegView], q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
     one_leaf(q)?;
-    search(segs, 0, &*expand(segs, q)?, &[], k, false, None, None, NEVER)
+    let q = expand(segs, q)?;
+    search(segs, 0, &q, &[], k, false, None, folded(&q.positive_weighted()).as_deref(), NEVER)
+}
+
+/// The terms' weights (`positive_weighted`) to fold into idf, in plan order; None when every one is 1.
+fn folded(w: &[(&str, f64)]) -> Option<Vec<f32>> {
+    w.iter().any(|&(_, w)| w != 1.0).then(|| w.iter().map(|&(_, w)| w as f32).collect())
 }
 
 /// Exact number of matching rows.
@@ -434,7 +441,7 @@ impl Search {
                 let q = expand_in(&views, field, &query).map_err(leaf_err)?.into_owned();
                 let w = q.positive_weighted();
                 if !w.is_empty() && w.iter().all(|&(_, w)| (2f64.powi(-20)..=2f64.powi(20)).contains(&w)) {
-                    let weights = w.iter().any(|&(_, w)| w != 1.0).then(|| w.iter().map(|&(_, w)| w as f32).collect());
+                    let weights = folded(&w).map(Arc::from);
                     let (hi, lo) = leaf_range(&w, score_idf(rows) * k1p1(field));
                     let upper = range_ok(hi, lo)?.0; // filters add nothing to it
                     drop(w);
@@ -709,7 +716,7 @@ impl Search {
         if vis.sees_everything() {
             self.visit(&views, &mut Sink::Blocks(&mut |idx, b, m| rows_of(b, m, &mut |r| add(&mut groups, idx, r))), &stop)?;
             latch.after()?;
-            return Ok(groups.finish());
+            return groups.finish();
         }
         // As `count`: each block with matches is asked about once, over its matching rows' ids;
         // the rows of blocks said true to are used from the segment. Then every other row not in a
@@ -771,7 +778,7 @@ impl Search {
                 }
             }
         }
-        Ok(groups.finish())
+        groups.finish()
     }
 
     /// The matching, unexcluded rows that `vis` says are visible. A matching row whose id lies in
@@ -1471,30 +1478,44 @@ pub(crate) fn expand<'q>(segs: &[SegView], q: &'q Query) -> io::Result<Cow<'q, Q
 
 /// `expand` against the terms of text field `field`.
 pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::Result<Cow<'q, Query>> {
-    /// How many more terms the query's patterns may stand for: scored ones, and unscored ones.
-    struct Left {
+    /// The walk's state: how many more terms the patterns may stand for (scored ones, and
+    /// unscored ones); the query's plain scoring terms; the terms a scoring pattern already stood
+    /// for.
+    struct Walk<'s> {
+        segs: &'s [SegView<'s>],
+        field: u16,
         scored: usize,
         unscored: usize,
+        plain: HashSet<String>,
+        seen: HashSet<String>,
     }
-    /// Where the walk is: under `Unscored` (and that one's place in the query text) or not.
+    /// Where the walk is: under `Unscored` (and that one's place in the query text) or not, and
+    /// whether what it reaches scores (not under a NOT or a negated relation's excluded side).
     #[derive(Clone)]
     struct At {
         unscored: bool,
         src: Option<std::ops::Range<usize>>,
+        scoring: bool,
     }
-    /// The OR of `qs`, its patterns replaced by the terms they match.
-    fn or(segs: &[SegView], field: u16, qs: &[Query], left: &mut Left, at: &At) -> io::Result<Query> {
-        let (mut kids, mut found) = (Vec::new(), BTreeSet::new());
+    /// The OR of `qs`, its patterns replaced by the terms they match. Each new term is charged as
+    /// found to the budget every pattern of the query shares. A term a scoring pattern stands for
+    /// weighs nothing (`Boost(term, 0)`) where the query names it plainly, or an earlier scoring
+    /// pattern stood for it: patterns never add to a term's weight (foundation revision 5), and a
+    /// term only patterns reach weighs as its first one does. Unscored patterns weigh nothing
+    /// anyway.
+    fn or(w: &mut Walk, qs: &[Query], at: &At) -> io::Result<Query> {
+        let (mut kids, mut found, mut pats) = (Vec::new(), BTreeSet::new(), Vec::new());
         for q in qs {
             let Some(mut pattern) = q.pattern()? else {
-                kids.push(walk(segs, field, q, left, at)?);
+                kids.push(walk(w, q, at)?);
                 continue;
             };
-            for (idx, _) in segs.iter().filter(|(idx, _)| (field as usize) < idx.fields.len()) {
+            let mut matches = BTreeSet::new();
+            for (idx, _) in w.segs.iter().filter(|(idx, _)| (w.field as usize) < idx.fields.len()) {
                 // the lexicon is sorted, so the field's terms starting with the pattern's prefix
                 // are a run of it, from where the first match could be
                 let skip = if idx.multi() { 2 } else { 0 };
-                let mut from = if idx.multi() { field.to_be_bytes().to_vec() } else { Vec::new() };
+                let mut from = if idx.multi() { w.field.to_be_bytes().to_vec() } else { Vec::new() };
                 let mut start = from.clone();
                 from.extend_from_slice(pattern.prefix());
                 start.extend_from_slice(pattern.seek());
@@ -1507,8 +1528,8 @@ pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::R
                     if pattern.matches(term) {
                         // a term is UTF-8 unless the file is corrupt; each new one is charged as found,
                         // to the budget every pattern of the query shares
-                        if std::str::from_utf8(term).is_ok_and(|t| found.insert(t.to_string())) {
-                            let room = if at.unscored { &mut left.unscored } else { &mut left.scored };
+                        if std::str::from_utf8(term).is_ok_and(|t| !found.contains(t) && matches.insert(t.to_string())) {
+                            let room = if at.unscored { &mut w.unscored } else { &mut w.scored };
                             *room = room.checked_sub(1).ok_or_else(|| {
                                 let limit = if at.unscored { MAX_UNSCORED_TERMS } else { MAX_TERMS };
                                 refused(io::ErrorKind::InvalidInput, "query-too-many-terms", format!("{q:?} takes the query's patterns past {limit} terms"), at.src.clone())
@@ -1519,60 +1540,70 @@ pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::R
                     }
                 }
             }
+            for t in matches {
+                let weighs = at.unscored || !at.scoring || (!w.plain.contains(&t) && w.seen.insert(t.clone()));
+                pats.push(if weighs { Query::Term(t.clone()) } else { Query::Boost(Box::new(Query::Term(t.clone())), 0.0) });
+                found.insert(t);
+            }
         }
-        kids.extend(found.into_iter().map(Query::Term));
+        kids.extend(pats);
         Ok(Query::Or(kids))
     }
-    fn walk(segs: &[SegView], field: u16, q: &Query, left: &mut Left, at: &At) -> io::Result<Query> {
+    fn walk(w: &mut Walk, q: &Query, at: &At) -> io::Result<Query> {
+        let excluded = At { scoring: false, ..at.clone() }; // an excluded side scores nothing
         Ok(match q {
             Query::Term(_) | Query::Phrase(_) | Query::All | Query::AnyTerm => q.clone(),
-            Query::And(qs) => Query::And(qs.iter().map(|q| walk(segs, field, q, left, at)).collect::<io::Result<_>>()?),
-            Query::Or(qs) => or(segs, field, qs, left, at)?,
-            Query::Not(q) => Query::Not(Box::new(walk(segs, field, q, left, at)?)),
-            Query::Boost(q, w) => Query::Boost(Box::new(walk(segs, field, q, left, at)?), *w),
+            Query::And(qs) => Query::And(qs.iter().map(|q| walk(w, q, at)).collect::<io::Result<_>>()?),
+            Query::Or(qs) => or(w, qs, at)?,
+            Query::Not(q) => Query::Not(Box::new(walk(w, q, &excluded)?)),
+            Query::Boost(q, b) => Query::Boost(Box::new(walk(w, q, at)?), *b),
             Query::Unscored { inner, src } => {
-                let inside = At { unscored: true, src: src.clone().or_else(|| at.src.clone()) };
-                Query::Unscored { inner: Box::new(walk(segs, field, inner, left, &inside)?), src: src.clone() }
+                let inside = At { unscored: true, src: src.clone().or_else(|| at.src.clone()), scoring: false };
+                Query::Unscored { inner: Box::new(walk(w, inner, &inside)?), src: src.clone() }
             }
-            Query::Span(sp) => Query::Span(Box::new(span(segs, field, sp, left, at)?)),
-            pattern => or(segs, field, std::slice::from_ref(pattern), left, at)?,
+            Query::Span(sp) => Query::Span(Box::new(span(w, sp, at)?)),
+            pattern => or(w, std::slice::from_ref(pattern), at)?,
         })
     }
     /// A span with each slot's patterns expanded.
-    fn span(segs: &[SegView], field: u16, s: &Span, left: &mut Left, at: &At) -> io::Result<Span> {
-        let b = |s: &Span, left: &mut Left| span(segs, field, s, left, at).map(Box::new);
+    fn span(w: &mut Walk, s: &Span, at: &At) -> io::Result<Span> {
+        let excluded = At { scoring: false, ..at.clone() };
+        let b = |w: &mut Walk, s: &Span, at: &At| span(w, s, at).map(Box::new);
         Ok(match s {
-            Span::Slot(q) => Span::Slot(walk(segs, field, q, left, at)?),
-            Span::AllAt(qs) => Span::AllAt(qs.iter().map(|q| walk(segs, field, q, left, at)).collect::<io::Result<_>>()?),
+            Span::Slot(q) => Span::Slot(walk(w, q, at)?),
+            Span::AllAt(qs) => Span::AllAt(qs.iter().map(|q| walk(w, q, at)).collect::<io::Result<_>>()?),
             Span::Whole => Span::Whole,
             Span::Empty => Span::Empty,
-            Span::Or(ks) => Span::Or(ks.iter().map(|k| span(segs, field, k, left, at)).collect::<io::Result<_>>()?),
-            Span::Ordered(ks) => Span::Ordered(ks.iter().map(|k| span(segs, field, k, left, at)).collect::<io::Result<_>>()?),
+            Span::Or(ks) => Span::Or(ks.iter().map(|k| span(w, k, at)).collect::<io::Result<_>>()?),
+            Span::Ordered(ks) => Span::Ordered(ks.iter().map(|k| span(w, k, at)).collect::<io::Result<_>>()?),
             Span::Unordered(ks) => {
-                let mut kids: Vec<Span> = ks.iter().map(|k| span(segs, field, k, left, at)).collect::<io::Result<_>>()?;
+                let mut kids: Vec<Span> = ks.iter().map(|k| span(w, k, at)).collect::<io::Result<_>>()?;
                 crate::span::keep_groups(ks, &mut kids)?;
                 Span::Unordered(kids)
             }
-            Span::Gaps { lo, hi, inner } => Span::Gaps { lo: *lo, hi: *hi, inner: b(inner, left)? },
-            Span::MaxWidth(w, k) => Span::MaxWidth(*w, b(k, left)?),
-            Span::Window(f, k) => Span::Window(*f, b(k, left)?),
-            Span::Containing(x, y) => Span::Containing(b(x, left)?, b(y, left)?),
-            Span::ContainedBy(x, y) => Span::ContainedBy(b(x, left)?, b(y, left)?),
-            Span::NotContaining(x, y) => Span::NotContaining(b(x, left)?, b(y, left)?),
-            Span::NotContainedBy(x, y) => Span::NotContainedBy(b(x, left)?, b(y, left)?),
-            Span::Overlapping(x, y) => Span::Overlapping(b(x, left)?, b(y, left)?),
-            Span::NonOverlapping(x, y) => Span::NonOverlapping(b(x, left)?, b(y, left)?),
-            Span::Before(x, y) => Span::Before(b(x, left)?, b(y, left)?),
-            Span::After(x, y) => Span::After(b(x, left)?, b(y, left)?),
+            Span::Gaps { lo, hi, inner } => Span::Gaps { lo: *lo, hi: *hi, inner: b(w, inner, at)? },
+            Span::MaxWidth(n, k) => Span::MaxWidth(*n, b(w, k, at)?),
+            Span::Window(f, k) => Span::Window(*f, b(w, k, at)?),
+            Span::Containing(x, y) => Span::Containing(b(w, x, at)?, b(w, y, at)?),
+            Span::ContainedBy(x, y) => Span::ContainedBy(b(w, x, at)?, b(w, y, at)?),
+            Span::NotContaining(x, y) => Span::NotContaining(b(w, x, at)?, b(w, y, &excluded)?),
+            Span::NotContainedBy(x, y) => Span::NotContainedBy(b(w, x, at)?, b(w, y, &excluded)?),
+            Span::Overlapping(x, y) => Span::Overlapping(b(w, x, at)?, b(w, y, at)?),
+            Span::NonOverlapping(x, y) => Span::NonOverlapping(b(w, x, at)?, b(w, y, &excluded)?),
+            Span::Before(x, y) => Span::Before(b(w, x, at)?, b(w, y, at)?),
+            Span::After(x, y) => Span::After(b(w, x, at)?, b(w, y, at)?),
         })
     }
     // The walks recurse, which is safe once the depth is known to be bounded; they build each
     // pattern, refusing a bad one, so it is compiled once.
     q.check_shape()?;
-    let mut left = Left { scored: MAX_TERMS, unscored: MAX_UNSCORED_TERMS };
     match q.pattern_count() {
         0 => Ok(Cow::Borrowed(q)),
-        _ => Ok(Cow::Owned(walk(segs, field, q, &mut left, &At { unscored: false, src: None })?)),
+        _ => {
+            let plain = q.positive_terms().into_iter().map(str::to_string).collect();
+            let mut w = Walk { segs, field, scored: MAX_TERMS, unscored: MAX_UNSCORED_TERMS, plain, seen: HashSet::new() };
+            Ok(Cow::Owned(walk(&mut w, q, &At { unscored: false, src: None, scoring: true })?))
+        }
     }
 }
 
@@ -1890,7 +1921,8 @@ impl<'q> Plan<'q> {
         let mut terms = q.positive_terms();
         let n_pos = terms.len();
         let mut slot: HashMap<&str, usize> = terms.iter().enumerate().map(|(i, &t)| (t, i)).collect();
-        let flat = |qs: &[Query]| qs.iter().all(|q| matches!(q, Query::Term(_)));
+        // an OR of terms, boosted or not, is flat: boosts are the terms' weights, folded into idf
+        let flat = |qs: &[Query]| qs.iter().all(|q| matches!(q, Query::Term(_)) || matches!(q, Query::Boost(b, _) if matches!(**b, Query::Term(_))));
         // Terms and phrases (of at least one term) ANDed: one AND of every term, plus adjacency.
         let leaves = |qs: &[Query]| qs.iter().all(|q| matches!(q, Query::Term(_)) || matches!(q, Query::Phrase(ts) if !ts.is_empty()));
         let phrases = |qs: &[Query]| {
@@ -3142,32 +3174,47 @@ mod tests {
     /// `q` with each pattern replaced by the OR of the words of `vocab` it matches, every word
     /// tested the plain way above: the reference for `expand`.
     fn expanded_by_hand(q: &Query, vocab: &[String]) -> Query {
-        let chars = |s: &str| s.chars().collect::<Vec<char>>();
-        let or = |keep: &dyn Fn(&str) -> bool| Query::Or(vocab.iter().filter(|w| keep(w)).cloned().map(Query::Term).collect());
-        let each = |qs: &[Query]| qs.iter().map(|q| expanded_by_hand(q, vocab)).collect();
-        match q {
-            Query::Term(_) | Query::Phrase(_) => q.clone(),
-            Query::And(qs) => Query::And(each(qs)),
-            Query::Or(qs) => Query::Or(each(qs)),
-            Query::Not(q) => Query::Not(Box::new(expanded_by_hand(q, vocab))),
-            Query::Boost(q, w) => Query::Boost(Box::new(expanded_by_hand(q, vocab)), *w),
-            Query::All => Query::All,
-            Query::Prefix(start) => or(&|w| w.starts_with(start.as_str())),
-            Query::Wildcard(pattern) => or(&|w| wild(&chars(pattern), &chars(w))),
-            Query::Fuzzy { term, distance, prefix, transpositions } => {
-                let term = chars(term);
-                let locked = &term[..term.len().min(*prefix as usize)];
-                or(&|w| chars(w).starts_with(locked) && edits(&term, &chars(w), *transpositions) <= *distance as usize)
+        // patterns never add to a term's weight (foundation revision 5): a matched term the query
+        // names plainly, or an earlier scoring pattern matched, is there with weight 0
+        fn walk(q: &Query, vocab: &[String], scoring: bool, plain: &[&str], seen: &mut Vec<String>) -> Query {
+            let chars = |s: &str| s.chars().collect::<Vec<char>>();
+            let mut or = |keep: &dyn Fn(&str) -> bool| {
+                let term = |w: &String| match scoring && (plain.contains(&w.as_str()) || seen.contains(w)) {
+                    true => Query::Boost(Box::new(Query::Term(w.clone())), 0.0),
+                    false => {
+                        if scoring {
+                            seen.push(w.clone());
+                        }
+                        Query::Term(w.clone())
+                    }
+                };
+                Query::Or(vocab.iter().filter(|w| keep(w)).map(term).collect())
+            };
+            match q {
+                Query::Term(_) | Query::Phrase(_) => q.clone(),
+                Query::And(qs) => Query::And(qs.iter().map(|q| walk(q, vocab, scoring, plain, seen)).collect()),
+                Query::Or(qs) => Query::Or(qs.iter().map(|q| walk(q, vocab, scoring, plain, seen)).collect()),
+                Query::Not(q) => Query::Not(Box::new(walk(q, vocab, false, plain, seen))),
+                Query::Boost(q, w) => Query::Boost(Box::new(walk(q, vocab, scoring, plain, seen)), *w),
+                Query::All => Query::All,
+                Query::Prefix(start) => or(&|w| w.starts_with(start.as_str())),
+                Query::Wildcard(pattern) => or(&|w| wild(&chars(pattern), &chars(w))),
+                Query::Fuzzy { term, distance, prefix, transpositions } => {
+                    let term = chars(term);
+                    let locked = &term[..term.len().min(*prefix as usize)];
+                    or(&|w| chars(w).starts_with(locked) && edits(&term, &chars(w), *transpositions) <= *distance as usize)
+                }
+                Query::Regex(pattern) => {
+                    let whole = regex::Regex::new(&format!("^(?:{pattern})$")).unwrap();
+                    or(&|w| whole.is_match(w))
+                }
+                Query::Range { lower, upper } => or(&|w| lower.as_deref().is_none_or(|l| w >= l) && upper.as_deref().is_none_or(|u| w <= u)),
+                Query::Unscored { inner, src } => Query::Unscored { inner: Box::new(walk(inner, vocab, false, plain, seen)), src: src.clone() },
+                Query::AnyTerm => Query::AnyTerm,
+                Query::Span(_) => unreachable!("the pattern tests build no spans"),
             }
-            Query::Regex(pattern) => {
-                let whole = regex::Regex::new(&format!("^(?:{pattern})$")).unwrap();
-                or(&|w| whole.is_match(w))
-            }
-            Query::Range { lower, upper } => or(&|w| lower.as_deref().is_none_or(|l| w >= l) && upper.as_deref().is_none_or(|u| w <= u)),
-            Query::Unscored { inner, src } => Query::Unscored { inner: Box::new(expanded_by_hand(inner, vocab)), src: src.clone() },
-            Query::AnyTerm => Query::AnyTerm,
-            Query::Span(_) => unreachable!("the pattern tests build no spans"),
         }
+        walk(q, vocab, true, &q.positive_terms(), &mut Vec::new())
     }
 
     /// `p` under an AND, an OR and a NOT, next to the terms `a` and `b` and the pattern `other`.
