@@ -121,9 +121,10 @@ pub(crate) struct LeafEntry {
     pub(crate) weight: f32,
     /// A dis-max tie-breaker's copy: the original leaf it copies (`bitbm25.leaf` reads that one).
     pub(crate) copy_of: Option<u16>,
-    /// A tie-breaker known only at execution: its custom_exprs index, and whether this side
-    /// weighs `1 - t` (else `t`).
-    pub(crate) tie: Option<(u16, bool)>,
+    /// Tie-breakers known only at execution, at most two (a tie-breaking dis-max nests inside at
+    /// most one other): each its custom_exprs index and whether this side weighs `1 - t` (else
+    /// `t`); the factors multiply.
+    pub(crate) tie: Vec<(u16, bool)>,
     /// `col ==> ANY (array)`: the query is the OR of the array's elements (`query` is the array).
     pub(crate) array: bool,
     /// The array is a non-empty constant (an empty one can't make a NOT of it TRUE everywhere).
@@ -495,7 +496,7 @@ impl<'a> Ctx<'a> {
                 LeafTarget::Field(_) => false,
             };
             let (query, key) = (self.expr(right), self.expr(left));
-            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: None, array: false, nonempty_const: false, source });
+            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: Vec::new(), array: false, nonempty_const: false, source });
             self.out.leaf_exprs.push(n);
             let i = self.leaf_number();
             if absent { PlanPred::Absent(i) } else { PlanPred::Leaf(i) }
@@ -522,9 +523,14 @@ impl<'a> Ctx<'a> {
             if pg_sys::contain_volatile_functions(query) || pg_sys::contain_subplans(query) {
                 return self.unrecognized(n);
             }
+            // query text from this row (a same-row bind, or a join clause mixing both sides): a
+            // residual Postgres evaluates per row, never a leaf read once at the scan's start
+            if pg_sys::bms_is_member((*self.rel).relid as i32, pg_sys::pull_varnos(self.root, query)) {
+                return self.unrecognized(n);
+            }
             let source = 0;
             let (query, key) = (self.expr(query), self.expr(doc));
-            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: None, array: false, nonempty_const: false, source });
+            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: Vec::new(), array: false, nonempty_const: false, source });
             self.out.leaf_exprs.push(n);
             PlanPred::Leaf(self.leaf_number())
         }
@@ -592,7 +598,7 @@ impl<'a> Ctx<'a> {
                 copy.copy_of = Some(i);
                 match (t, tie_expr) {
                     (Some(t), _) => copy.weight *= t,
-                    (_, e) => copy.tie = e.map(|e| (e, false)),
+                    (_, e) => copy.tie.extend(e.map(|e| (e, false))),
                 }
                 self.out.tree.leaves.push(copy);
                 self.out.leaf_exprs.push(self.out.leaf_exprs[i as usize]);
@@ -602,7 +608,7 @@ impl<'a> Ctx<'a> {
                 let l = &mut self.out.tree.leaves[i as usize];
                 match (t, tie_expr) {
                     (Some(t), _) => l.weight *= 1.0 - t,
-                    (_, e) => l.tie = e.map(|e| (e, true)),
+                    (_, e) => l.tie.extend(e.map(|e| (e, true))),
                 }
             }
             let copies: Vec<PlanPred> = kids.iter().map(|k| renumber(k, &map)).collect();
@@ -637,7 +643,7 @@ impl<'a> Ctx<'a> {
             }
             let Some((source, target)) = self.target_of(left) else { return self.residual(n, Rule::OtherIndex) };
             let (query, key) = (self.expr(right), self.expr(left));
-            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: None, array: true, nonempty_const: constant.is_some_and(|k| k > 0), source });
+            self.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: true, weight: 1.0, copy_of: None, tie: Vec::new(), array: true, nonempty_const: constant.is_some_and(|k| k > 0), source });
             self.out.leaf_exprs.push(n);
             PlanPred::Leaf(self.leaf_number())
         }
@@ -669,7 +675,7 @@ impl<'a> Ctx<'a> {
                                 }
                             }
                             let (query, key) = (cx.expr(right), cx.expr(left));
-                            cx.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: false, weight: 1.0, copy_of: None, tie: None, array, nonempty_const: false, source });
+                            cx.out.tree.leaves.push(LeafEntry { target, query, key, in_tree: false, weight: 1.0, copy_of: None, tie: Vec::new(), array, nonempty_const: false, source });
                             cx.out.leaf_exprs.push(node);
                         }
                     }
@@ -1336,13 +1342,16 @@ impl PlanPred {
     /// False, together with a NOT directly above them; AND drops True and OR drops False, nothing
     /// else simplified.
     pub(crate) fn candidate(&self, impure: &BTreeSet<u16>, unknown: &BTreeSet<u16>) -> PlanPred {
-        self.candidate_with(impure, unknown, &BTreeSet::new())
+        self.candidate_with(impure, unknown, &BTreeSet::new(), &BTreeSet::new())
     }
 
     /// `candidate`, with `empty`: `==> ANY` leaves whose array is empty this execution, FALSE on
     /// every row (NULL fields too), so a NOT over one is TRUE.
-    pub(crate) fn candidate_with(&self, impure: &BTreeSet<u16>, unknown: &BTreeSet<u16>, empty: &BTreeSet<u16>) -> PlanPred {
+    /// `null_elem`: `==> ANY` leaves whose array holds a NULL element this execution, whose NOT is
+    /// never TRUE (the leaf is TRUE or UNKNOWN): `And(False, leaf)` (review C2).
+    pub(crate) fn candidate_with(&self, impure: &BTreeSet<u16>, unknown: &BTreeSet<u16>, empty: &BTreeSet<u16>, null_elem: &BTreeSet<u16>) -> PlanPred {
         let is_empty = |p: &PlanPred| matches!(p, PlanPred::Leaf(i) if empty.contains(i));
+        let is_null_elem = |p: &PlanPred| matches!(p, PlanPred::Leaf(i) if null_elem.contains(i));
         let atom_true = |p: &PlanPred| match p {
             PlanPred::Residual { .. } => true,
             PlanPred::Filter { col, json_typed: true, .. } => impure.contains(col),
@@ -1354,8 +1363,11 @@ impl PlanPred {
             p if atom_false(p) || is_empty(p) => PlanPred::False,
             PlanPred::Not(p) if atom_true(p) || is_empty(p) => PlanPred::True,
             PlanPred::Not(p) if atom_false(p) => PlanPred::False,
+            // never TRUE, but the leaf stays in place: it still reports its value and, TRUE, its
+            // contributions (a TRUE leaf under a NOT scores, as the oracle's walk says)
+            PlanPred::Not(p) if is_null_elem(p) => PlanPred::And(vec![PlanPred::False, (**p).clone()]),
             PlanPred::And(v) => {
-                let kids: Vec<PlanPred> = v.iter().map(|c| c.candidate_with(impure, unknown, empty)).filter(|c| *c != PlanPred::True).collect();
+                let kids: Vec<PlanPred> = v.iter().map(|c| c.candidate_with(impure, unknown, empty, null_elem)).filter(|c| *c != PlanPred::True).collect();
                 if kids.iter().any(|c| *c == PlanPred::False) {
                     // still keep every leaf in the engine's tree, so each reports its value
                     PlanPred::And(kids)
@@ -1366,7 +1378,7 @@ impl PlanPred {
                 }
             }
             PlanPred::Or(v) | PlanPred::DisMax(v) => {
-                let kids: Vec<PlanPred> = v.iter().map(|c| c.candidate_with(impure, unknown, empty)).filter(|c| *c != PlanPred::False).collect();
+                let kids: Vec<PlanPred> = v.iter().map(|c| c.candidate_with(impure, unknown, empty, null_elem)).filter(|c| *c != PlanPred::False).collect();
                 match (kids.is_empty(), self) {
                     (true, _) => PlanPred::False,
                     (false, PlanPred::DisMax(_)) => PlanPred::DisMax(kids),
@@ -1566,9 +1578,11 @@ impl Tree {
             o.push(l.source);
             o.extend_from_slice(&l.weight.to_bits().to_le_bytes());
             o.extend_from_slice(&l.copy_of.map_or(u16::MAX, |c| c).to_le_bytes());
-            let (te, tside) = l.tie.map_or((u16::MAX, false), |t| t);
-            o.extend_from_slice(&te.to_le_bytes());
-            o.push(tside as u8);
+            o.push(l.tie.len() as u8);
+            for &(te, tside) in &l.tie {
+                o.extend_from_slice(&te.to_le_bytes());
+                o.push(tside as u8);
+            }
         }
         o.extend_from_slice(&n16(self.residuals.len(), "plan items").to_le_bytes());
         for r in &self.residuals {
@@ -1656,8 +1670,13 @@ impl Tree {
                 let (query, key, flags, source) = (r.u16(), r.u16(), r.u8(), r.u8());
                 let weight = f32::from_bits(u32::from_le_bytes(r.take(4).try_into().unwrap()));
                 let copy_of = Some(r.u16()).filter(|&c| c != u16::MAX);
-                let (te, tside) = (r.u16(), r.u8() != 0);
-                let tie = (te != u16::MAX).then_some((te, tside));
+                let nt = r.u8();
+                let tie = (0..nt)
+                    .map(|_| {
+                        let te = r.u16();
+                        (te, r.u8() != 0)
+                    })
+                    .collect();
                 LeafEntry { target, query, key, in_tree: flags & 1 != 0, weight, copy_of, tie, array: flags & 2 != 0, nonempty_const: flags & 4 != 0, source }
             })
             .collect();
@@ -1733,7 +1752,7 @@ pub(crate) fn to_engine(cand: &PlanPred, tree: &Tree, inp: &Inputs) -> std::io::
             };
             // a dis-max tie-breaker's side: its factor, known at planning or evaluated now
             let mut w = l.weight;
-            if let Some((e, one_minus)) = l.tie {
+            for &(e, one_minus) in &l.tie {
                 // SAFETY: an evaluated real datum.
                 let t = inp.values[e as usize].and_then(|(d, _)| unsafe { f32::from_polymorphic_datum(d, false, pg_sys::FLOAT4OID) });
                 let t = match t {

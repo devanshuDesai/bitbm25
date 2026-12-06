@@ -440,6 +440,12 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         LAST_TREE.with(|t| *t.borrow_mut() = Some(built.tree.clone()));
         let scores = bind_scores(root, rel);
         mark("bind");
+        // a join-bound ==> (review I1): a score is only the parameterized scan's, whose tree holds
+        // that leaf, and only when every join-bound ==> is on its index; any other path's score
+        // would drop a leaf, so there it is score-unbound
+        let bound = join_bound_indexes(rel);
+        let param_scores = if bound.iter().all(|&o| o == (*index).indexoid) { scores.clone() } else { Vec::new() };
+        let scores = if bound.is_empty() { scores } else { Vec::new() };
 
         (*rel).pathlist = std::ptr::null_mut();
         (*rel).partial_pathlist = std::ptr::null_mut();
@@ -485,7 +491,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             }
             add_path(rel, Private { keys, key_names: names, k: if lateral.is_null() { k } else { -1 }, ..base.clone() }, &built, pathkeys, est.matches, crate::scan::cost::row_scan(&est, true), lateral);
         }
-        param_paths(root, rel, index, &desc, op, &base);
+        param_paths(root, rel, index, &desc, op, &Private { scores: param_scores, ..base.clone() });
         mark("paths");
         if t0.is_some() {
             pgrx::notice!("bitbm25 planning (us): {}", marks.iter().map(|(n, t)| format!("{n} {t}")).collect::<Vec<_>>().join(", "));
@@ -534,6 +540,27 @@ unsafe fn multi_path(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInf
 
 /// The `bitbm25.match_bound` join clauses of `rel` bound to `index`, grouped by the outer
 /// relations each references (united with `rel`'s lateral references).
+/// The indexes `rel`'s `bitbm25.match_bound` join clauses are bound to.
+unsafe fn join_bound_indexes(rel: *mut pg_sys::RelOptInfo) -> Vec<pg_sys::Oid> {
+    let Some(mb) = crate::scan::shape::match_bound_oids() else { return Vec::new() };
+    let mut out = Vec::new();
+    // SAFETY: the planner's join clauses of this relation.
+    unsafe {
+        for r in PgList::<pg_sys::RestrictInfo>::from_pg((*rel).joininfo).iter_ptr() {
+            let c = (*r).clause.cast::<pg_sys::Node>();
+            if tag(c) != pg_sys::NodeTag::T_FuncExpr || !mb.contains(&(*c.cast::<pg_sys::FuncExpr>()).funcid) {
+                continue;
+            }
+            match PgList::<pg_sys::Node>::from_pg((*c.cast::<pg_sys::FuncExpr>()).args).get_ptr(2) {
+                Some(ix) if tag(ix) == pg_sys::NodeTag::T_Const => out.push(pg_sys::Oid::from((*ix.cast::<pg_sys::Const>()).constvalue.value() as u32)),
+                // an index not known at planning: no path holds the leaf
+                _ => out.push(pg_sys::InvalidOid),
+            }
+        }
+    }
+    out
+}
+
 unsafe fn join_outers(rel: *mut pg_sys::RelOptInfo, index: pg_sys::Oid) -> Vec<*mut pg_sys::Bitmapset> {
     let Some(mb) = crate::scan::shape::match_bound_oids() else { return Vec::new() };
     let mut out: Vec<*mut pg_sys::Bitmapset> = Vec::new();
@@ -603,6 +630,8 @@ unsafe fn join_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelO
         let desc = crate::descriptor::read_descriptor(&r, &crate::page::meta::read_meta(&r));
         let built = crate::scan::pred::build(root, rel, index, &desc, op, &[]);
         let scores = bind_scores(root, rel);
+        // as in set_rel_pathlist (review I1): no score that drops a join-bound leaf on another index
+        let scores = if join_bound_indexes(rel).iter().all(|&o| o == (*index).indexoid) { scores } else { Vec::new() };
         let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree, sources: Vec::new() };
         param_paths(root, rel, index, &desc, op, &base);
     }

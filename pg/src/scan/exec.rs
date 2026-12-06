@@ -481,7 +481,8 @@ pub(crate) fn engine_pred(
     };
     let unknown: BTreeSet<u16> = tree.leaves.iter().enumerate().filter(|(_, l)| (l.in_tree && values[l.query as usize].is_none()) || Inner::field_of(desc, &l.target).is_none()).map(|(i, _)| i as u16).collect();
     let empty: BTreeSet<u16> = (0..tree.leaves.len() as u16).filter(|&i| array_state(tree, values, i as usize) == Some(crate::scan::pred::ArrayState::Empty)).collect();
-    let cand = tree.pred.candidate_with(impure, &unknown, &empty);
+    let null_elem: BTreeSet<u16> = (0..tree.leaves.len() as u16).filter(|&i| array_state(tree, values, i as usize) == Some(crate::scan::pred::ArrayState::Elements { null_element: true })).collect();
+    let cand = tree.pred.candidate_with(impure, &unknown, &empty, &null_elem);
     let engine_idx = tree.engine_leaf_indexes(&cand);
     let mut texts = LeafTexts { texts: vec![(String::new(), -1, LeafColumn::Json); engine_idx.iter().flatten().count()], estate, relation };
     for (i, l) in tree.leaves.iter().enumerate() {

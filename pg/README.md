@@ -64,7 +64,10 @@ bitbm25 index.
   (`CROSS JOIN LATERAL (SELECT .., bitbm25.score(ctid) FROM posts p WHERE p.body ==> a.topics
   ORDER BY 2 DESC LIMIT 3)`); a join clause `p.body ==> a.topics` plans a parameterized bitbm25
   scan inside a nested loop (scored per outer row) beside Postgres's own join methods; one
-  `bitbm25.score` per table side (`score(p.ctid) + score(a.ctid)`).
+  `bitbm25.score` per table side (`score(p.ctid) + score(a.ctid)`). A table's score holds every
+  `==>` on it, the join's too: under a plan that leaves a join `==>` to the join node (a hash or
+  merge join), or with the join `==>` on another index than the table's own, `bitbm25.score`
+  raises `score-unbound` rather than a score without it.
 - Several bitbm25 indexes in one query: `==>` on columns no one index holds together plan a
   matcher scan over each (see below); `bitbm25.debug_multi_index` (`auto`) names a form to force,
   and a form that doesn't apply (any but the matcher, this round) is ignored with a NOTICE.

@@ -311,6 +311,34 @@ mod tests {
         assert!(verbose("SELECT id FROM sr WHERE body ==> q").contains("match_bound"));
     }
 
+    /// Review C1: a same-row query text beside another leaf, or a covered filter, is a per-row
+    /// residual (its text read from the row), never a leaf read once at the scan's start.
+    #[pg_test]
+    fn same_row_query_text_beside_leaves() {
+        Spi::run(
+            "CREATE TABLE sr2 (id int, body text, q text, year int); INSERT INTO sr2 SELECT g, 'w' || g % 5 || ' w' || g % 7, 'w' || g % 3, 2018 + g % 4 FROM generate_series(1, 60) g;
+             INSERT INTO sr2 VALUES (61, 'w1', NULL, 2020), (62, NULL, 'w1', 2020);
+             CREATE INDEX sr2_idx ON sr2 USING bitbm25 (body, year)",
+        )
+        .unwrap();
+        let mut own = Vec::new();
+        for (id, q) in Spi::connect(|c| c.select("SELECT id, q FROM sr2 WHERE q IS NOT NULL", None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<String>(2).unwrap().unwrap())).collect::<Vec<_>>()) {
+            own.extend(ids(&format!("SELECT id FROM sr2 WHERE id = {id} AND body ==> {}", pgrx::spi::quote_literal(&q))));
+        }
+        let w1 = ids("SELECT id FROM sr2 WHERE body ==> 'w1'");
+        let y = ids("SELECT id FROM sr2 WHERE year = 2020");
+        let and = |a: &[i32], b: &[i32]| a.iter().copied().filter(|x| b.contains(x)).collect::<Vec<_>>();
+        let mut or: Vec<i32> = own.iter().chain(&w1).copied().collect();
+        or.sort_unstable();
+        or.dedup();
+        assert_eq!(ids("SELECT id FROM sr2 WHERE body ==> q AND body ==> 'w1'"), and(&own, &w1));
+        assert_eq!(ids("SELECT id FROM sr2 WHERE body ==> q OR body ==> 'w1'"), or);
+        assert_eq!(ids("SELECT id FROM sr2 WHERE body ==> q AND year = 2020"), and(&own, &y));
+        Spi::run("SET enable_seqscan = off").unwrap();
+        assert_eq!(ids("SELECT id FROM sr2 WHERE body ==> q AND year = 2020"), and(&own, &y));
+        assert_eq!(ids("SELECT id FROM sr2 WHERE body ==> q AND body ==> 'w1'"), and(&own, &w1));
+    }
+
     #[pg_test]
     fn no_rewrite_without_vars() {
         join_tables();
@@ -441,10 +469,15 @@ mod tests {
                 assert_eq!(ids(&format!("SELECT id FROM {t} WHERE {leaf}")), tr.to_vec(), "{t}: {leaf}");
                 assert_eq!(count(&format!("SELECT count(*) FROM {t} WHERE {leaf}")), tr.len() as i64, "{t} count: {leaf}");
                 assert_eq!(ids(&format!("SELECT id FROM {t} WHERE NOT {leaf}")), fa.to_vec(), "{t}: NOT {leaf}");
+                // review C2: a count answered in the index applies the same three values
+                assert_eq!(count(&format!("SELECT count(*) FROM {t} WHERE NOT {leaf}")), fa.len() as i64, "{t} count: NOT {leaf}");
             }
             // a parameter, generic plan
             Spi::run(&format!("SET plan_cache_mode = force_generic_plan; PREPARE p{t}(text[]) AS SELECT id FROM {t} WHERE (body ==> ANY($1)) IS UNKNOWN")).unwrap();
             assert_eq!(ids(&format!("EXECUTE p{t}(ARRAY['apple', NULL])")), [3, 4, 5], "{t} generic");
+            Spi::run(&format!("PREPARE c{t}(text[]) AS SELECT count(*) FROM {t} WHERE NOT (body ==> ANY($1))")).unwrap();
+            assert_eq!(count(&format!("EXECUTE c{t}(ARRAY['apple', NULL])")), 0, "{t} generic count");
+            assert_eq!(count(&format!("EXECUTE c{t}(ARRAY['apple'])")), 2, "{t} generic count");
             Spi::run("RESET plan_cache_mode").unwrap();
         }
     }
@@ -507,6 +540,22 @@ mod tests {
 
     fn dm(t: &str) -> String {
         format!("SELECT id, bitbm25.score(ctid) FROM docs WHERE bitbm25.disjunction_max(ARRAY[title ==> 'shoes', body ==> 'shoes'], {t})")
+    }
+
+    /// Review C3: two nested dis-maxes whose tie-breakers are both parameters score as their
+    /// constants do (each leaf carries both factors).
+    #[pg_test]
+    fn nested_dismax_parameter_tie_breakers() {
+        dismax_table();
+        let inner = |t1: &str, t2: &str| format!("SELECT id, bitbm25.score(ctid) FROM docs WHERE bitbm25.disjunction_max(ARRAY[bitbm25.disjunction_max(ARRAY[title ==> 'shoes', body ==> 'shoes'], {t1}), body ==> 'boots'], {t2})");
+        let want = id_scores(&inner("0.3", "0.5"));
+        Spi::run(&format!("SET plan_cache_mode = force_generic_plan; PREPARE nd(real, real) AS {}", inner("$1", "$2"))).unwrap();
+        let bits = |v: Vec<(i32, f32)>| v.into_iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>();
+        assert_eq!(bits(id_scores("EXECUTE nd(0.3, 0.5)")), bits(want.clone()));
+        // one constant, one parameter, either way round
+        Spi::run(&format!("PREPARE nd1(real) AS {}; PREPARE nd2(real) AS {}", inner("0.3", "$1"), inner("$1", "0.5"))).unwrap();
+        assert_eq!(bits(id_scores("EXECUTE nd1(0.5)")), bits(want.clone()));
+        assert_eq!(bits(id_scores("EXECUTE nd2(0.3)")), bits(want));
     }
 
     #[pg_test]
@@ -676,6 +725,34 @@ mod tests {
         let n = Spi::get_one::<i64>(&format!("SELECT count(*) FROM ({q}) z(a, p, aid) WHERE aid = a")).unwrap().unwrap();
         let w1 = Spi::get_one::<i64>("SELECT count(*) FROM posts WHERE body ==> 'w1'").unwrap().unwrap();
         assert_eq!(n, 50 * w1);
+    }
+
+    /// Review I1: a table with its own ==> and a join-bound one: the score is the parameterized
+    /// scan's (both leaves, one index); under a plan that leaves the join leaf to the join, or with
+    /// the join leaf on another index, a score is score-unbound, never one that drops a leaf.
+    #[pg_test]
+    fn score_with_local_and_join_leaves() {
+        join_tables();
+        Spi::run("CREATE TABLE pj AS SELECT * FROM posts; CREATE INDEX pj_tb ON pj USING bitbm25 (title, body); ANALYZE pj").unwrap();
+        let q = |t: &str| format!("SELECT p.id, a.id, bitbm25.score(p.ctid) FROM {t} p JOIN authors a ON p.author = a.id AND p.body ==> a.topics WHERE p.title ==> 'w1'");
+        let unbound = |sql: &str| {
+            let f = fields(sql);
+            assert_eq!(f[0], "0A000", "{f:?}");
+            assert!(f[3].ends_with("See bitbm25 error score-unbound."), "{f:?}");
+        };
+        Spi::run("SET enable_hashjoin = off; SET enable_mergejoin = off").unwrap();
+        let got: Vec<(i32, i32, f32)> = Spi::connect(|c| c.select(&q("pj"), None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<i32>(2).unwrap().unwrap(), r.get::<f32>(3).unwrap().unwrap())).collect());
+        assert!(!got.is_empty());
+        for (p, a, s) in got {
+            let topics = Spi::get_one::<String>(&format!("SELECT topics FROM authors WHERE id = {a}")).unwrap().unwrap();
+            let want = Spi::get_one::<f32>(&format!("SELECT bitbm25.score(ctid) FROM pj WHERE title ==> 'w1' AND body ==> {} AND id = {p}", pgrx::spi::quote_literal(&topics))).unwrap().unwrap();
+            assert_eq!(s.to_bits(), want.to_bits(), "post {p} author {a}");
+        }
+        // posts: the local leaf on posts_title, the join leaf on posts_body
+        unbound(&q("posts"));
+        assert_eq!(count(&format!("SELECT count(*) FROM ({}) z", q("posts").replace(", bitbm25.score(p.ctid)", ""))), count(&format!("SELECT count(*) FROM ({}) z", q("pj").replace(", bitbm25.score(p.ctid)", ""))));
+        Spi::run("RESET enable_hashjoin; RESET enable_mergejoin; SET enable_nestloop = off").unwrap();
+        unbound(&q("pj"));
     }
 
     #[pg_test]
