@@ -16,9 +16,9 @@ use crate::diag::{raise_engine, Diag, EngineAt};
 use crate::scan::plan::Private;
 use crate::scan::pred::{btree_cmp, covered_column, deparse, deterministic, is_c_collation, strip, Col, PlanPred, Rule, Tree};
 
-/// Whether the aggregate scan may be planned (`bitbm25.enable_aggregate_scan`, Task 14).
+/// Whether the aggregate scan may be planned (`bitbm25.enable_aggregate_scan`).
 pub(crate) fn enabled() -> bool {
-    true
+    crate::facet::ENABLE_AGGREGATE_SCAN.get()
 }
 
 /// One entry of the aggregate scan's tuple (ruling A1).
@@ -68,6 +68,9 @@ pub(crate) enum Fin {
     Percentile { cont: bool, array: bool, fractions: Option<Vec<Option<f64>>> },
     ArrayAgg,
     StringAgg { delimiter: String },
+    /// `bitbm25.facet`'s buckets through `facet::render`; `top` as given (None: NULL or omitted;
+    /// a negative one raises for a group with rows, M11).
+    Facet { top: Option<i32> },
 }
 
 const FINS: [Fin; 11] = [Fin::Rows, Fin::Count, Fin::Sum, Fin::Avg, Fin::Min, Fin::Max, Fin::CountDistinct, Fin::SumDistinct, Fin::AvgDistinct, Fin::BoolAnd, Fin::BoolOr];
@@ -190,6 +193,10 @@ fn fin_out(o: &mut Vec<u8>, f: &Fin) {
             o.extend_from_slice(&(delimiter.len() as u32).to_le_bytes());
             o.extend_from_slice(delimiter.as_bytes());
         }
+        Fin::Facet { top } => {
+            o.extend_from_slice(&[15, top.is_some() as u8]);
+            o.extend_from_slice(&top.unwrap_or(0).to_le_bytes());
+        }
         f => o.push(FINS.iter().position(|x| x == f).expect("a fin without data") as u8),
     }
 }
@@ -210,6 +217,7 @@ fn agg_out(o: &mut Vec<u8>, a: &Agg) {
         Agg::Moments(c) => (11, Some(c)),
         Agg::Percentile { col, .. } => (12, Some(col)),
         Agg::Collect { col, .. } => (13, Some(col)),
+        Agg::Facet(c) => (14, Some(c)),
         a => unreachable!("an aggregate recognition never makes: {a:?}"),
     };
     o.push(tag);
@@ -302,6 +310,7 @@ fn agg_in(r: &mut R) -> Agg {
             let (col, cont, n) = (r.u16(), r.u8() != 0, r.u32());
             Agg::Percentile { col, cont, fractions: (0..n).map(|_| r.f64()).collect() }
         }
+        14 => Agg::Facet(r.u16()),
         _ => {
             let col = r.u16();
             let order = (0..r.u16()).map(|_| if r.u8() == 0 { SortKey::Score } else { SortKey::Column { col: r.u16(), desc: r.u8() != 0, nulls_first: r.u8() != 0 } }).collect();
@@ -323,6 +332,11 @@ fn fin_in(r: &mut R) -> Fin {
         14 => {
             let n = r.u32() as usize;
             Fin::StringAgg { delimiter: String::from_utf8_lossy(r.take(n)).into_owned() }
+        }
+        15 => {
+            let has = r.u8() != 0;
+            let top = r.u32() as i32;
+            Fin::Facet { top: has.then_some(top) }
         }
         t => FINS[t as usize].clone(),
     }
@@ -693,13 +707,14 @@ impl Cx<'_> {
                 _ => None,
             };
             let collect = matches!(f, F_ARRAY_AGG_ANYNONARRAY | F_STRING_AGG_TEXT_TEXT);
+            let facet = crate::scan::facet_functions().contains(&Some((*a).aggfnoid));
             let kind = if percentile.is_some() { AGGKIND_ORDERED_SET } else { AGGKIND_NORMAL };
             // (an ORDER BY only where the order is the result's; no DISTINCT for those)
             if (*a).aggkind != kind as std::ffi::c_char
                 || (*a).agglevelsup != 0
                 || (!(*a).aggorder.is_null() && percentile.is_none() && !collect)
                 || (!(*a).aggdirectargs.is_null() && percentile.is_none())
-                || (distinct && (collect || percentile.is_some()))
+                || (distinct && (collect || facet || percentile.is_some()))
             {
                 return Err(no(Rule::AggregateUnsupported));
             }
@@ -744,6 +759,25 @@ impl Cx<'_> {
                 let given: Vec<f64> = fractions.iter().flatten().flatten().copied().collect();
                 let agg = if !given.is_empty() && given.iter().all(|p| (0.0..=1.0).contains(p)) { Agg::Percentile { col: c.col, fractions: given, cont } } else { Agg::Count(Some(c.col)) };
                 return done(agg, Fin::Percentile { cont, array, fractions });
+            }
+            if facet {
+                // bitbm25.facet(col[, top]): a type the SQL aggregate counts (keywords by bytes,
+                // whatever the collation), `top` a Const (A3)
+                let top = match rest {
+                    [] => None,
+                    [t] if tag(strip(*t)) == NodeTag::T_Const => {
+                        let k = strip(*t).cast::<Const>();
+                        (!(*k).constisnull).then(|| (*k).constvalue.value() as i32)
+                    }
+                    _ => return Err(no(Rule::AggregateUnsupported)),
+                };
+                if crate::facet::input_kind(input).is_none() {
+                    return Err(no(Rule::AggregateUnsupported));
+                }
+                let c = self.column(arg, whole, Rule::AggregateUnsupported)?;
+                let agg = Agg::Facet(c.col);
+                fits(&agg, &c)?;
+                return done(agg, Fin::Facet { top });
             }
             if collect {
                 let c = self.column(arg, whole, Rule::AggregateUnsupported)?;
@@ -1051,7 +1085,11 @@ unsafe fn row_paths(rel: *mut pg_sys::RelOptInfo) -> Vec<*mut pg_sys::CustomPath
 
 /// The note `n` in every Row-mode path's `Private` (EXPLAIN prints it) and as a planner warning.
 unsafe fn note(paths: &[*mut pg_sys::CustomPath], n: NotPushed) {
-    let text = format!("{} ({})", n.what, n.rule.message());
+    // SAFETY: our paths.
+    unsafe { note_text(paths, format!("{} ({})", n.what, n.rule.message())) }
+}
+
+unsafe fn note_text(paths: &[*mut pg_sys::CustomPath], text: String) {
     crate::scan::plan::warn(format!("aggregate not pushed down: {text}"));
     // SAFETY: our paths' private lists, whose first element is the Private.
     unsafe {
@@ -1074,10 +1112,151 @@ unsafe fn node_list(v: &[*mut pg_sys::Node]) -> *mut pg_sys::List {
     l.into_pg()
 }
 
+/// What both hooks start from: the rel's Row-mode bitbm25 paths, and the scan they share (its
+/// Private, its values, its index and descriptor).
+struct Base {
+    paths: Vec<*mut pg_sys::CustomPath>,
+    private: Private,
+    exprs: Vec<*mut pg_sys::Node>,
+    info: *mut pg_sys::IndexOptInfo,
+    desc: std::sync::Arc<Descriptor>,
+}
+
+/// `input`'s scan, when its tree holds every restriction entirely and exactly (no residual:
+/// row-level security's quals are residuals; no typed jsonb filter; constants exact) and the
+/// setting is on (off: the note says so). None: no aggregate path.
+unsafe fn base(input: *mut pg_sys::RelOptInfo) -> Option<Base> {
+    // SAFETY: the planner's structures, read as the planner leaves them.
+    unsafe {
+        let paths = row_paths(input);
+        let &cp = paths.first()?;
+        if !enabled() {
+            note_text(&paths, "bitbm25.enable_aggregate_scan is off".into());
+            return None;
+        }
+        let private = Private::from_list((*cp).custom_private);
+        if private.tree.pred.has_residual() || private.tree.pred.has_json_typed_filter() {
+            return None;
+        }
+        // a numeric filter whose value isn't a constant exact at the column's scale would be True
+        // in the engine's tree (Postgres rechecks it, but this scan has no heap qual): no path
+        let exprs: Vec<*mut pg_sys::Node> = PgList::<pg_sys::Node>::from_pg(PgList::<pg_sys::Node>::from_pg((*cp).custom_private).get_ptr(1).unwrap_or(std::ptr::null_mut()).cast()).iter_ptr().collect();
+        if !exact_filters(&private.tree.pred, private.index, &exprs) {
+            return None;
+        }
+        let info = PgList::<pg_sys::IndexOptInfo>::from_pg((*input).indexlist).iter_ptr().find(|&i| (*i).indexoid == private.index)?;
+        let rel = PgRelation::with_lock(private.index, pg_sys::NoLock as pg_sys::LOCKMODE);
+        let desc = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
+        Some(Base { paths, private, exprs, info, desc })
+    }
+}
+
+/// Each aggregate's plan, its FILTER's tree (its leaves and values joining `tree`, `exprs`: B3), and
+/// its argument.
+unsafe fn agg_plans(cx: &Cx, aggrefs: &[(*mut pg_sys::Aggref, Option<usize>)], tree: &mut Tree, exprs: &mut Vec<*mut pg_sys::Node>) -> Result<(Vec<AggPlan>, Vec<Option<*mut pg_sys::Node>>), NotPushed> {
+    // SAFETY: Aggrefs of the statement.
+    unsafe {
+        let (mut plans, mut agg_args) = (Vec::new(), Vec::new());
+        for &(a, limit) in aggrefs {
+            let (mut plan, arg) = cx.agg_plan(a)?;
+            if let (Agg::Collect { limit: l, .. }, Fin::ArrayAgg) = (&mut plan.agg, &plan.fin) {
+                *l = limit;
+            }
+            if !(*a).aggfilter.is_null() {
+                plan.filter = Some(cx.filter(a, tree, exprs)?);
+            }
+            plans.push(plan);
+            agg_args.push(arg);
+        }
+        Ok((plans, agg_args))
+    }
+}
+
+/// The groups `keys` make of `input`'s rows (1 without keys), and the bytes the scan's state takes
+/// by Postgres's own group estimates and column widths; a note when it exceeds work_mem.
+unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOptInfo, keys: &[*mut pg_sys::Node], scan: &AggScan, agg_args: &[Option<*mut pg_sys::Node>]) -> Result<f64, NotPushed> {
+    // SAFETY: the planner's structures and expressions of the rel.
+    unsafe {
+        let rows = (*input).rows.max(1.0);
+        let rte = *(*root).simple_rte_array.add((*input).relid as usize);
+        let width = |e: *mut pg_sys::Node| -> f64 {
+            let s = strip(e);
+            let w = if tag(s) == pg_sys::NodeTag::T_Var && (*s.cast::<pg_sys::Var>()).varno as u32 == (*input).relid { pg_sys::get_attavgwidth((*rte).relid, (*s.cast::<pg_sys::Var>()).varattno) } else { 0 };
+            (if w > 0 { w } else { pg_sys::get_typavgwidth(pg_sys::exprType(e), pg_sys::exprTypmod(e)) }) as f64
+        };
+        let groups_of = |exprs: &[*mut pg_sys::Node]| if exprs.is_empty() { 1.0 } else { pg_sys::estimate_num_groups(root, node_list(exprs), rows, std::ptr::null_mut(), std::ptr::null_mut()).max(1.0) };
+        let groups = groups_of(keys);
+        let mut bytes = groups * (96.0 + keys.iter().map(|&k| width(k)).sum::<f64>());
+        for (plan, arg) in scan.aggs().iter().zip(agg_args) {
+            bytes += match (&plan.fin, arg) {
+                (Fin::CountDistinct | Fin::SumDistinct | Fin::AvgDistinct | Fin::Facet { .. }, Some(arg)) => {
+                    let mut by = keys.to_vec();
+                    by.push(*arg);
+                    groups_of(&by) * (width(*arg) + 48.0)
+                }
+                (Fin::ArrayAgg | Fin::StringAgg { .. }, Some(arg)) => {
+                    let held = if let Agg::Collect { limit: Some(n), .. } = plan.agg { groups * n as f64 } else { rows };
+                    rows.min(held) * (width(*arg) + 32.0)
+                }
+                (Fin::Percentile { cont: true, .. }, _) => rows * 24.0,
+                (Fin::Percentile { cont: false, .. }, Some(arg)) => rows * (width(*arg) + 24.0),
+                _ => groups * 64.0,
+            };
+        }
+        if bytes > pg_sys::work_mem as f64 * 1024.0 {
+            return Err(NotPushed { rule: Rule::AggregateUnsupported, what: format!("estimated state of {} bytes exceeds work_mem", bytes as u64) });
+        }
+        Ok(groups)
+    }
+}
+
+/// The aggregate scan's `custom_private`: the scan's Private (no keys, no scores, no limit; `tree`
+/// with the FILTERs' leaves), the heap, the rel, the plan, the tuple's expressions, HAVING, and the
+/// scan's values (indexed expressions NULLed: this scan reads no row).
+unsafe fn agg_private(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOptInfo, mut private: Private, tree: Tree, scan: &AggScan, tuple: &[*mut pg_sys::Node], having: *mut pg_sys::Node, exprs: &[*mut pg_sys::Node]) -> *mut pg_sys::List {
+    // SAFETY: nodes of the planner's memory.
+    unsafe {
+        let rte = *(*root).simple_rte_array.add((*input).relid as usize);
+        (private.keys, private.key_names, private.scores, private.k, private.tree) = (Vec::new(), Vec::new(), Vec::new(), -1, tree);
+        let mut list = PgList::<pg_sys::Node>::from_pg(private.to_list());
+        list.push(pg_sys::makeInteger((*rte).relid.to_u32() as i64 as _).cast());
+        list.push(pg_sys::makeInteger((*input).relid as i64 as _).cast());
+        let bytes = scan.encode();
+        list.push(pg_sys::makeConst(pg_sys::BYTEAOID, -1, pg_sys::InvalidOid, -1, bytes.as_slice().into_datum().unwrap(), false, false).cast());
+        list.push(node_list(tuple).cast());
+        list.push(pg_sys::copyObjectImpl(having.cast()).cast());
+        let leaf_keys: std::collections::BTreeSet<u16> = private.tree.leaves.iter().map(|l| l.key).collect();
+        let values: Vec<*mut pg_sys::Node> = exprs.iter().enumerate().map(|(i, &e)| if leaf_keys.contains(&(i as u16)) { pg_sys::makeNullConst(pg_sys::TEXTOID, -1, pg_sys::InvalidOid).cast() } else { e }).collect();
+        list.push(node_list(&values).cast());
+        list.into_pg()
+    }
+}
+
+/// A count node's path in `output`.
+unsafe fn add_count_path(output: *mut pg_sys::RelOptInfo, target: *mut pg_sys::PathTarget, rows: f64, (startup, total): (f64, f64), private: *mut pg_sys::List, child: Option<*mut pg_sys::CustomPath>) {
+    // SAFETY: a CustomPath made as makeNode makes it.
+    unsafe {
+        let p = pg_sys::palloc0(std::mem::size_of::<pg_sys::CustomPath>()).cast::<pg_sys::CustomPath>();
+        (*p).path.type_ = pg_sys::NodeTag::T_CustomPath;
+        (*p).path.pathtype = pg_sys::NodeTag::T_CustomScan;
+        (*p).path.parent = output;
+        (*p).path.pathtarget = target;
+        (*p).path.rows = rows;
+        (*p).path.startup_cost = startup;
+        (*p).path.total_cost = total;
+        if let Some(c) = child {
+            (*p).path.pathkeys = (*c).path.pathkeys;
+            (*p).custom_paths = node_list(&[c.cast()]);
+        }
+        (*p).custom_private = private;
+        (*p).methods = &raw const crate::scan::count::PATH_METHODS;
+        pg_sys::add_path(output, p.cast());
+    }
+}
+
 /// The `create_upper_paths_hook`'s work at `UPPERREL_GROUP_AGG`: beside Postgres's aggregation, an
 /// aggregate scan that computes the statement's keys and aggregates in the index, when the query
-/// is one table whose restrictions the tree holds entirely and exactly (no residual: row-level
-/// security's quals are residuals; no typed jsonb filter; constants exact), and every key and
+/// is one table whose restrictions the tree holds entirely and exactly, and every key and
 /// aggregate is one the engine computes as Postgres does. Otherwise the note says why.
 pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOptInfo, output: *mut pg_sys::RelOptInfo) {
     // SAFETY: the planner's structures, read as the planner leaves them.
@@ -1090,30 +1269,15 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
             || (*parse).hasTargetSRFs
             || (*input).reloptkind != pg_sys::RelOptKind::RELOPT_BASEREL
             || (*(*(*root).simple_rte_array.add((*input).relid as usize))).inh
-            || !enabled()
         {
             return;
         }
-        let paths = row_paths(input);
-        let Some(&cp) = paths.first() else { return };
-        let mut private = Private::from_list((*cp).custom_private);
-        if private.tree.pred.has_residual() || private.tree.pred.has_json_typed_filter() {
-            return;
-        }
-        // a numeric filter whose value isn't a constant exact at the column's scale would be True
-        // in the engine's tree (Postgres rechecks it, but this scan has no heap qual): no path
-        let mut exprs: Vec<*mut pg_sys::Node> = PgList::<pg_sys::Node>::from_pg(PgList::<pg_sys::Node>::from_pg((*cp).custom_private).get_ptr(1).unwrap_or(std::ptr::null_mut()).cast()).iter_ptr().collect();
-        if !exact_filters(&private.tree.pred, private.index, &exprs) {
-            return;
-        }
-        let Some(info) = PgList::<pg_sys::IndexOptInfo>::from_pg((*input).indexlist).iter_ptr().find(|&i| (*i).indexoid == private.index) else { return };
-        let rel = PgRelation::with_lock(private.index, pg_sys::NoLock as pg_sys::LOCKMODE);
-        let desc = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
+        let Some(Base { paths, private, mut exprs, info, desc }) = base(input) else { return };
         let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_schema().columns, scores: private.scores.clone() };
         // the FILTER trees' leaves and values join the scan's (B3)
         let mut tree = private.tree.clone();
         let target = (*root).upper_targets[pg_sys::UpperRelationKind::UPPERREL_GROUP_AGG as usize];
-        let planned = (|| -> Result<Option<(AggScan, Vec<*mut pg_sys::Node>, Vec<Option<*mut pg_sys::Node>>)>, NotPushed> {
+        let planned = (|| -> Result<Option<(AggScan, Vec<*mut pg_sys::Node>, Vec<Option<*mut pg_sys::Node>>, f64)>, NotPushed> {
             // 1. the keys, in GROUP BY order
             let (mut items, mut key_exprs) = (Vec::new(), Vec::new());
             for sgc in PgList::<pg_sys::SortGroupClause>::from_pg((*parse).groupClause).iter_ptr() {
@@ -1129,88 +1293,188 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
                 return Ok(None); // a degenerate grouping: nothing to compute
             }
             // 3. each aggregate, its slice's limit and its FILTER
-            let mut agg_args = Vec::new();
-            for &(a, limit) in &aggrefs {
-                let (mut plan, arg) = cx.agg_plan(a)?;
-                if let (Agg::Collect { limit: l, .. }, Fin::ArrayAgg) = (&mut plan.agg, &plan.fin) {
-                    *l = limit;
-                }
-                if !(*a).aggfilter.is_null() {
-                    plan.filter = Some(cx.filter(a, &mut tree, &mut exprs)?);
-                }
-                items.push(Item::Agg(plan));
-                agg_args.push(arg);
-            }
+            let (plans, agg_args) = agg_plans(&cx, &aggrefs, &mut tree, &mut exprs)?;
+            items.extend(plans.into_iter().map(Item::Agg));
+            let scan = AggScan { items };
+            // 4. memory: Postgres's own group estimates and column widths
+            let groups = state_estimate(root, input, &key_exprs, &scan, &agg_args)?;
             let mut tuple = key_exprs;
             tuple.extend(aggrefs.iter().map(|&(a, _)| a.cast::<pg_sys::Node>()));
-            Ok(Some((AggScan { items }, tuple, agg_args)))
+            Ok(Some((scan, tuple, agg_args, groups)))
         })();
-        let (scan, tuple, agg_args) = match planned {
+        let (scan, tuple, _, groups) = match planned {
             Ok(Some(p)) => p,
             Ok(None) => return,
             Err(n) => return note(&paths, n),
         };
-        let nkeys = scan.keys().len();
-        // 4. cost and memory: Postgres's own group estimates and column widths
-        let rows = (*input).rows.max(1.0);
-        let rte = *(*root).simple_rte_array.add((*input).relid as usize);
-        let width = |e: *mut pg_sys::Node| -> f64 {
-            let s = strip(e);
-            let w = if tag(s) == pg_sys::NodeTag::T_Var && (*s.cast::<pg_sys::Var>()).varno as u32 == (*input).relid { pg_sys::get_attavgwidth((*rte).relid, (*s.cast::<pg_sys::Var>()).varattno) } else { 0 };
-            (if w > 0 { w } else { pg_sys::get_typavgwidth(pg_sys::exprType(e), pg_sys::exprTypmod(e)) }) as f64
-        };
-        let groups_of = |exprs: &[*mut pg_sys::Node]| if exprs.is_empty() { 1.0 } else { pg_sys::estimate_num_groups(root, node_list(exprs), rows, std::ptr::null_mut(), std::ptr::null_mut()).max(1.0) };
-        let groups = groups_of(&tuple[..nkeys]);
-        let mut bytes = groups * (96.0 + tuple[..nkeys].iter().map(|&k| width(k)).sum::<f64>());
-        for (plan, arg) in scan.aggs().iter().zip(&agg_args) {
-            bytes += match (&plan.fin, arg) {
-                (Fin::CountDistinct | Fin::SumDistinct | Fin::AvgDistinct, Some(arg)) => {
-                    let mut by = tuple[..nkeys].to_vec();
-                    by.push(*arg);
-                    groups_of(&by) * (width(*arg) + 48.0)
-                }
-                (Fin::ArrayAgg | Fin::StringAgg { .. }, Some(arg)) => {
-                    let held = if let Agg::Collect { limit: Some(n), .. } = plan.agg { groups * n as f64 } else { rows };
-                    rows.min(held) * (width(*arg) + 32.0)
-                }
-                (Fin::Percentile { cont: true, .. }, _) => rows * 24.0,
-                (Fin::Percentile { cont: false, .. }, Some(arg)) => rows * (width(*arg) + 24.0),
-                _ => groups * 64.0,
-            };
-        }
-        if bytes > pg_sys::work_mem as f64 * 1024.0 {
-            return note(&paths, NotPushed { rule: Rule::AggregateUnsupported, what: format!("estimated state of {} bytes exceeds work_mem", bytes as u64) });
-        }
         let est = crate::scan::cost::estimate(root, input, info, crate::scan::plan::tree_restrictions(input, &private.tree));
         // (no per-row charge for the aggregates and keys: Postgres's Agg charges its transition
         // and grouping work per row above its scan, and the engine's replaces it, so the same
         // charge here would only tie this path with the row scan where no page is all-visible)
         let cost = crate::scan::cost::count(&est, input) + groups * pg_sys::cpu_tuple_cost;
-        // 5. the path: the scan's Private (no keys, no scores), the heap, the rel, the plan, the
-        // tuple's expressions, HAVING, and the scan's values (indexed expressions NULLed: this
-        // scan reads no row)
-        let p = pg_sys::palloc0(std::mem::size_of::<pg_sys::CustomPath>()).cast::<pg_sys::CustomPath>();
-        (*p).path.type_ = pg_sys::NodeTag::T_CustomPath;
-        (*p).path.pathtype = pg_sys::NodeTag::T_CustomScan;
-        (*p).path.parent = output;
-        (*p).path.pathtarget = target;
-        (*p).path.rows = if nkeys == 0 { 1.0 } else { groups };
-        (*p).path.startup_cost = cost;
-        (*p).path.total_cost = cost;
-        (private.keys, private.key_names, private.scores, private.k, private.tree) = (Vec::new(), Vec::new(), Vec::new(), -1, tree);
-        let mut list = PgList::<pg_sys::Node>::from_pg(private.to_list());
-        list.push(pg_sys::makeInteger((*rte).relid.to_u32() as i64 as _).cast());
-        list.push(pg_sys::makeInteger((*input).relid as i64 as _).cast());
-        let bytes = scan.encode();
-        list.push(pg_sys::makeConst(pg_sys::BYTEAOID, -1, pg_sys::InvalidOid, -1, bytes.as_slice().into_datum().unwrap(), false, false).cast());
-        list.push(node_list(&tuple).cast());
-        list.push(pg_sys::copyObjectImpl((*parse).havingQual.cast()).cast());
-        let leaf_keys: std::collections::BTreeSet<u16> = private.tree.leaves.iter().map(|l| l.key).collect();
-        let values: Vec<*mut pg_sys::Node> = exprs.iter().enumerate().map(|(i, &e)| if leaf_keys.contains(&(i as u16)) { pg_sys::makeNullConst(pg_sys::TEXTOID, -1, pg_sys::InvalidOid).cast() } else { e }).collect();
-        list.push(node_list(&values).cast());
-        (*p).custom_private = list.into_pg();
-        (*p).methods = &raw const crate::scan::count::PATH_METHODS;
-        pg_sys::add_path(output, p.cast());
+        // 5. the path
+        let rows = if scan.keys().is_empty() { 1.0 } else { groups };
+        let list = agg_private(root, input, private, tree, &scan, &tuple, (*parse).havingQual, &exprs);
+        add_count_path(output, target, rows, (cost, cost), list, None);
+    }
+}
+
+/// LIMIT + OFFSET when both are constants, neither negative, and their sum an i64 (M10; a NULL
+/// OFFSET is 0); None otherwise, and for no LIMIT or `WITH TIES`.
+unsafe fn limit_and_offset(parse: *mut pg_sys::Query) -> Option<i64> {
+    // SAFETY: the statement's LIMIT and OFFSET, folded to Consts by the planner when constant.
+    unsafe {
+        let int8 = |n: *mut pg_sys::Node| -> Option<Option<i64>> {
+            let c = (tag(n) == pg_sys::NodeTag::T_Const).then(|| n.cast::<pg_sys::Const>())?;
+            Some((!(*c).constisnull).then(|| (*c).constvalue.value() as i64))
+        };
+        if (*parse).limitCount.is_null() || (*parse).limitOption != pg_sys::LimitOption::LIMIT_OPTION_COUNT {
+            return None;
+        }
+        let limit = int8((*parse).limitCount)??;
+        let offset = if (*parse).limitOffset.is_null() { 0 } else { int8((*parse).limitOffset)?.unwrap_or(0) };
+        (limit >= 0 && offset >= 0).then(|| limit.checked_add(offset)).flatten()
+    }
+}
+
+/// The distinct `WindowFunc`s of `roots` (by `equal()`).
+unsafe fn window_funcs(roots: &[*mut pg_sys::Node]) -> Vec<*mut pg_sys::WindowFunc> {
+    #[pg_guard]
+    unsafe extern "C-unwind" fn walk(node: *mut pg_sys::Node, cx: *mut std::ffi::c_void) -> bool {
+        // SAFETY: the walker protocol; `cx` is the Vec.
+        unsafe {
+            if node.is_null() {
+                return false;
+            }
+            if tag(node) == pg_sys::NodeTag::T_WindowFunc {
+                let found = &mut *cx.cast::<Vec<*mut pg_sys::WindowFunc>>();
+                if !found.iter().any(|&f| pg_sys::equal(f.cast(), node.cast())) {
+                    found.push(node.cast());
+                }
+                return false;
+            }
+            pg_sys::expression_tree_walker_impl(node, Some(walk), cx)
+        }
+    }
+    let mut found = Vec::new();
+    for &r in roots {
+        // SAFETY: as above.
+        unsafe { walk(r, (&mut found as *mut Vec<*mut pg_sys::WindowFunc>).cast()) };
+    }
+    found
+}
+
+/// A window aggregate as the `Aggref` of the same call (M10): its arguments, `*` and FILTER, so the
+/// one recognizer reads both.
+unsafe fn aggref_of(f: *mut pg_sys::WindowFunc) -> *mut pg_sys::Aggref {
+    // SAFETY: an Aggref node made as makeNode makes it, over the WindowFunc's own expressions.
+    unsafe {
+        let a = pg_sys::palloc0(std::mem::size_of::<pg_sys::Aggref>()).cast::<pg_sys::Aggref>();
+        (*a).xpr.type_ = pg_sys::NodeTag::T_Aggref;
+        (*a).aggfnoid = (*f).winfnoid;
+        (*a).aggtype = (*f).wintype;
+        (*a).aggcollid = (*f).wincollid;
+        (*a).inputcollid = (*f).inputcollid;
+        // (ruleutils names the function by its argument types, for the notes)
+        let (mut tes, mut types) = (PgList::<pg_sys::TargetEntry>::new(), std::ptr::null_mut());
+        for (i, e) in args((*f).args).into_iter().enumerate() {
+            tes.push(pg_sys::makeTargetEntry(e.cast(), (i + 1) as i16, std::ptr::null_mut(), false));
+            types = pg_sys::lappend_oid(types, pg_sys::exprType(e));
+        }
+        (*a).args = tes.into_pg();
+        (*a).aggargtypes = types;
+        (*a).aggfilter = (*f).aggfilter;
+        (*a).aggstar = (*f).winstar;
+        (*a).aggkind = pg_sys::AGGKIND_NORMAL as std::ffi::c_char;
+        (*a).location = (*f).location;
+        a
+    }
+}
+
+/// The `create_upper_paths_hook`'s work at `UPPERREL_WINDOW` (ruling A11; B1, B2, M10, N1): window
+/// aggregates `OVER ()` beside an ordered LIMIT, over one table whose tree holds every restriction
+/// exactly. A count node computes them once, over every match (the frame of an empty window is
+/// the whole result, as WindowAgg's), and returns its child's rows, the ordered scan's stopped at
+/// LIMIT + OFFSET, each followed by their values. Not offered with GROUP BY or aggregates (the
+/// window runs over groups), a partition, an order or a frame, or without LIMIT (nothing gained).
+pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOptInfo, output: *mut pg_sys::RelOptInfo) {
+    use pg_sys::UpperRelationKind::{UPPERREL_FINAL, UPPERREL_WINDOW};
+    // SAFETY: the planner's structures, read as the planner leaves them.
+    unsafe {
+        let parse = (*root).parse;
+        // (nothing above projects the window functions: the plan's placeholders stand for the
+        // final targets' own, N1)
+        let target = (*root).upper_targets[UPPERREL_WINDOW as usize];
+        if (*parse).commandType != pg_sys::CmdType::CMD_SELECT
+            || !(*parse).groupClause.is_null()
+            || !(*parse).groupingSets.is_null()
+            || (*parse).hasAggs
+            || !(*parse).havingQual.is_null()
+            || !(*parse).distinctClause.is_null()
+            || (*parse).hasTargetSRFs
+            || !(*parse).rowMarks.is_null()
+            || target != (*root).upper_targets[UPPERREL_FINAL as usize]
+            || (*input).reloptkind != pg_sys::RelOptKind::RELOPT_BASEREL
+            || (*(*(*root).simple_rte_array.add((*input).relid as usize))).inh
+            || pg_sys::bms_membership((*root).all_baserels) != pg_sys::BMS_Membership::BMS_SINGLETON
+        {
+            return;
+        }
+        // every window empty: no partition, no order, the default frame
+        let windows = PgList::<pg_sys::WindowClause>::from_pg((*parse).windowClause);
+        if windows.iter_ptr().any(|w| !(*w).partitionClause.is_null() || !(*w).orderClause.is_null() || (*w).frameOptions != pg_sys::FRAMEOPTION_DEFAULTS as i32) {
+            return;
+        }
+        let Some(k) = limit_and_offset(parse) else { return };
+        let Some(Base { paths, private, mut exprs, info, desc }) = base(input) else { return };
+        // the ordered path that gives the statement's whole order (B2: under its projection)
+        let Some(&ordered) = paths.iter().find(|&&p| Private::from_list((*p).custom_private).ordered() && pg_sys::compare_pathkeys((*p).path.pathkeys, (*root).sort_pathkeys) == pg_sys::PathKeysComparison::PATHKEYS_EQUAL) else { return };
+        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_schema().columns, scores: private.scores.clone() };
+        let mut tree = private.tree.clone();
+        let funcs = window_funcs(&args((*target).exprs));
+        let planned = (|| -> Result<(AggScan, f64), NotPushed> {
+            let mut aggrefs = Vec::new();
+            for &f in &funcs {
+                let a = aggref_of(f);
+                if !(*f).winagg || !(*f).runCondition.is_null() {
+                    return Err(cx.no(Rule::AggregateUnsupported, a.cast()));
+                }
+                aggrefs.push((a, None));
+            }
+            let (plans, agg_args) = agg_plans(&cx, &aggrefs, &mut tree, &mut exprs)?;
+            // (a collect without its own order would take the scan's id order, where WindowAgg
+            // takes its input's: left to it)
+            if let Some(i) = plans.iter().position(|p| matches!(p.fin, Fin::ArrayAgg | Fin::StringAgg { .. } | Fin::Percentile { .. })) {
+                return Err(cx.no(Rule::AggregateUnsupported, aggrefs[i].0.cast()));
+            }
+            let scan = AggScan { items: plans.into_iter().map(Item::Agg).collect() };
+            let groups = state_estimate(root, input, &[], &scan, &agg_args)?;
+            Ok((scan, groups))
+        })();
+        let (scan, groups) = match planned {
+            Ok(p) => p,
+            Err(n) => return note(&paths, n),
+        };
+        // the child: the ordered path stopped at LIMIT + OFFSET, emitting the window's input (the
+        // rel's target since apply_scanjoin_target_to_paths), its cost bounded by k (M10)
+        let child = pg_sys::palloc(std::mem::size_of::<pg_sys::CustomPath>()).cast::<pg_sys::CustomPath>();
+        *child = *ordered;
+        let mut bounded = Private::from_list((*ordered).custom_private);
+        bounded.k = k;
+        let mut list = PgList::<pg_sys::Node>::from_pg(bounded.to_list());
+        PgList::<pg_sys::Node>::from_pg((*ordered).custom_private).iter_ptr().skip(1).for_each(|n| list.push(n));
+        (*child).custom_private = list.into_pg();
+        (*child).path.pathtarget = (*input).reltarget;
+        let all = (*child).path.rows.max(1.0);
+        let fraction = (k as f64 / all).min(1.0);
+        (*child).path.rows = (k as f64).min((*child).path.rows).max(1.0);
+        (*child).path.total_cost = (*child).path.startup_cost + ((*child).path.total_cost - (*child).path.startup_cost) * fraction;
+        // the window aggregates: one group over every match
+        let est = crate::scan::cost::estimate(root, input, info, crate::scan::plan::tree_restrictions(input, &private.tree));
+        let cost = crate::scan::cost::count(&est, input) + groups * pg_sys::cpu_tuple_cost;
+        let tuple: Vec<*mut pg_sys::Node> = funcs.iter().map(|&f| f.cast()).collect();
+        let list = agg_private(root, input, private, tree, &scan, &tuple, std::ptr::null_mut(), &exprs);
+        add_count_path(output, target, (*child).path.rows, ((*child).path.startup_cost + cost, (*child).path.total_cost + cost), list, Some(child));
     }
 }
 
@@ -1505,6 +1769,22 @@ pub(crate) unsafe fn finalize(a: &AggPlan, st: &AggState) -> (pg_sys::Datum, boo
         let null = (pg_sys::Datum::from(0), true);
         match &a.fin {
             Fin::Rows | Fin::Count | Fin::CountDistinct => (pg_sys::Datum::from(st.count as i64), false),
+            // before any NULL rule: no row is no bucket, NULL rows are "null" (m3)
+            Fin::Facet { top } => {
+                let (mut buckets, mut nulls) = (Vec::with_capacity(st.buckets.len()), 0);
+                for (v, n) in &st.buckets {
+                    match crate::facet::FacetKey::of_value(v) {
+                        Some(k) => buckets.push((k, *n)),
+                        None => nulls += n,
+                    }
+                }
+                let top = match *top {
+                    Some(t) if t < 0 && st.count + nulls > 0 => crate::facet::negative_top(t),
+                    t => t.map(|t| t.max(0) as u32),
+                };
+                let (elem, _) = crate::facet::input_kind(a.input).expect("recognized over a type facet counts");
+                (crate::facet::render(buckets, nulls, top, elem), false)
+            }
             // NULL only for a group with no input rows (M6)
             Fin::ArrayAgg if st.values.is_empty() => null,
             Fin::ArrayAgg => datum_of(a.result, &Value::Multi(st.values.clone().into())),

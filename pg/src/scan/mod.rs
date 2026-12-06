@@ -148,3 +148,18 @@ pub(crate) fn leaf_function() -> Option<pg_sys::Oid> {
 fn leaf_function_uncached() -> Option<pg_sys::Oid> {
     bitbm25_function(c"leaf", &[pg_sys::INT8OID, pg_sys::INT4OID], false)
 }
+
+/// `bitbm25.facet(anyelement)` and `bitbm25.facet(anyelement, int)`, the aggregates the aggregate
+/// scan computes as facets.
+pub(crate) fn facet_functions() -> [Option<pg_sys::Oid>; 2] {
+    [
+        cached(c"facet_function", || bitbm25_function(c"facet", &[pg_sys::ANYELEMENTOID], false)),
+        cached(c"facet_top_function", || bitbm25_function(c"facet", &[pg_sys::ANYELEMENTOID, pg_sys::INT4OID], false)),
+    ]
+}
+
+/// `bitbm25.window_value(int, anyelement)`: the placeholder the window path's plan writes in place
+/// of each window aggregate (its scan fills the value).
+pub(crate) fn window_value_function() -> Option<pg_sys::Oid> {
+    cached(c"window_value_function", || bitbm25_function(c"window_value", &[pg_sys::INT4OID, pg_sys::ANYELEMENTOID], false))
+}

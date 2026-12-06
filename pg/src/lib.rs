@@ -10,6 +10,7 @@ use pgrx::prelude::*;
 mod am;
 mod build;
 mod descriptor;
+mod facet;
 #[cfg(any(test, feature = "pg_test"))]
 mod descriptor_tests;
 mod diag;
@@ -69,6 +70,7 @@ pub extern "C-unwind" fn _PG_init() {
     scan::plan::register();
     scan::count::register();
     scan::plan::register_gucs();
+    facet::register_guc();
     // SAFETY: _PG_init runs once per backend, before any planning that could call the hooks.
     unsafe {
         PREV_SET_REL_PATHLIST = pg_sys::set_rel_pathlist_hook;
@@ -95,7 +97,7 @@ unsafe extern "C-unwind" fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel
     }
 }
 
-/// The planner's hook for upper relations (aggregates); counts are planned here in Task 19.
+/// The planner's hook for upper relations: aggregates and window aggregates in the index.
 #[pg_guard]
 unsafe extern "C-unwind" fn create_upper_paths(
     root: *mut pg_sys::PlannerInfo,
@@ -109,8 +111,10 @@ unsafe extern "C-unwind" fn create_upper_paths(
         if let Some(prev) = PREV_CREATE_UPPER_PATHS {
             prev(root, stage, input, output, extra);
         }
-        if stage == pg_sys::UpperRelationKind::UPPERREL_GROUP_AGG {
-            scan::agg::create_group_paths(root, input, output);
+        match stage {
+            pg_sys::UpperRelationKind::UPPERREL_GROUP_AGG => scan::agg::create_group_paths(root, input, output),
+            pg_sys::UpperRelationKind::UPPERREL_WINDOW => scan::agg::create_window_paths(root, input, output),
+            _ => {}
         }
     }
 }

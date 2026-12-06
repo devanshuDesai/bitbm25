@@ -1077,6 +1077,7 @@ mod tests {
             ("meta #>> '{a,b}', count(*)", "GROUP BY 1"),
             ("meta -> 'a' ->> 'b', meta->>'color', count(DISTINCT meta->>'color'), count(*)", "GROUP BY 1, 2"),
             ("coalesce(meta->>'color', 'none'), count(*)", "GROUP BY 1"),
+            ("bitbm25.facet(meta->>'color'), count(*)", ""),
         ] {
             let (got, want) = both(select, "jm", "body ==> 'x'", tail);
             assert_eq!(got, want, "{select} {tail}");
@@ -1094,6 +1095,205 @@ mod tests {
                 v
             };
             assert_eq!(rows(sql), rows(&fenced), "{sql}");
+        }
+    }
+
+    // ---- Task 14: bitbm25.facet, enable_aggregate_scan, facets beside a top-k ----
+
+    /// `sql`'s one value equals `want` as jsonb (compared as jsonb's text).
+    fn facet_is(sql: &str, want: &str) {
+        let got = Spi::get_one::<String>(&format!("SELECT ({sql})::text")).unwrap().unwrap_or_default();
+        let want = Spi::get_one::<String>(&format!("SELECT {}::jsonb::text", pgrx::spi::quote_literal(want))).unwrap().unwrap();
+        assert_eq!(got, want, "{sql}");
+    }
+
+    /// The SQL aggregate, without an index: buckets by count then key (the type's order, text by
+    /// bytes), `top` and "other", "null", arrays by distinct element, the kinds it counts, errors.
+    #[pg_test]
+    fn facet_aggregate_table() {
+        Spi::run("SET LOCAL TimeZone = 'UTC'").unwrap();
+        let v = "FROM (VALUES ('b'), ('a'), ('a'), (NULL)) v(x)";
+        facet_is(&format!("SELECT bitbm25.facet(x) {v}"), r#"{"buckets": [{"key": "a", "count": 2}, {"key": "b", "count": 1}], "other": 0, "null": 1}"#);
+        facet_is(&format!("SELECT bitbm25.facet(x, 1) {v}"), r#"{"buckets": [{"key": "a", "count": 2}], "other": 1, "null": 1}"#);
+        facet_is(&format!("SELECT bitbm25.facet(x, 0) {v}"), r#"{"buckets": [], "other": 3, "null": 1}"#);
+        facet_is(&format!("SELECT bitbm25.facet(x, NULL) {v}"), r#"{"buckets": [{"key": "a", "count": 2}, {"key": "b", "count": 1}], "other": 0, "null": 1}"#);
+        facet_is(&format!("SELECT bitbm25.facet(x, 9) {v}"), r#"{"buckets": [{"key": "a", "count": 2}, {"key": "b", "count": 1}], "other": 0, "null": 1}"#);
+        // no row at all, and a group of NULL rows
+        facet_is(&format!("SELECT bitbm25.facet(x) {v} WHERE false"), r#"{"buckets": [], "other": 0, "null": 0}"#);
+        facet_is(&format!("SELECT bitbm25.facet(x) {v} WHERE x IS NULL"), r#"{"buckets": [], "other": 0, "null": 1}"#);
+        // arrays: each distinct non-NULL element once per row; '{}' and '{NULL}' add nothing; a
+        // multi-dimensional array or one not based at 1 counts every element
+        facet_is("SELECT bitbm25.facet(x) FROM (VALUES ('{a,a,b}'::text[]), ('{a}'), (NULL), ('{}'), ('{NULL}')) v(x)", r#"{"buckets": [{"key": "a", "count": 2}, {"key": "b", "count": 1}], "other": 0, "null": 1}"#);
+        facet_is("SELECT bitbm25.facet(x) FROM (VALUES ('{{a,b},{a,c}}'::text[]), ('[0:1]={c,d}')) v(x)", r#"{"buckets": [{"key": "c", "count": 2}, {"key": "a", "count": 1}, {"key": "b", "count": 1}, {"key": "d", "count": 1}], "other": 0, "null": 0}"#);
+        // each kind in its own order, keys as its output text
+        for (values, want) in [
+            ("(10), (9), (10), (9), (100)", r#"[{"key": "9", "count": 2}, {"key": "10", "count": 2}, {"key": "100", "count": 1}]"#),
+            ("(2::int2), (-3::int2)", r#"[{"key": "-3", "count": 1}, {"key": "2", "count": 1}]"#),
+            ("(9223372036854775807::int8), ('-9223372036854775808'::int8)", r#"[{"key": "-9223372036854775808", "count": 1}, {"key": "9223372036854775807", "count": 1}]"#),
+            ("(true), (false), (true)", r#"[{"key": "t", "count": 2}, {"key": "f", "count": 1}]"#),
+            ("('2020-01-02'::date), ('infinity'), ('2020-01-01'), ('-infinity')", r#"[{"key": "-infinity", "count": 1}, {"key": "2020-01-01", "count": 1}, {"key": "2020-01-02", "count": 1}, {"key": "infinity", "count": 1}]"#),
+            ("('2020-01-01 10:00'::timestamp), ('2019-12-31 23:00')", r#"[{"key": "2019-12-31 23:00:00", "count": 1}, {"key": "2020-01-01 10:00:00", "count": 1}]"#),
+            ("('2020-01-01 10:00+02'::timestamptz), ('2020-01-01 09:00+00')", r#"[{"key": "2020-01-01 08:00:00+00", "count": 1}, {"key": "2020-01-01 09:00:00+00", "count": 1}]"#),
+            ("('b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid), ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')", r#"[{"key": "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "count": 1}, {"key": "b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "count": 1}]"#),
+            ("('x'::varchar), ('y'), ('x')", r#"[{"key": "x", "count": 2}, {"key": "y", "count": 1}]"#),
+            // text by bytes whatever the collation; a key's quotes and backslashes escaped
+            ("('a'::text COLLATE \"en-x-icu\"), ('B'), ('b')", r#"[{"key": "B", "count": 1}, {"key": "a", "count": 1}, {"key": "b", "count": 1}]"#),
+            (r#"('say "hi"\'), ('x')"#, r#"[{"key": "say \"hi\"\\", "count": 1}, {"key": "x", "count": 1}]"#),
+            ("('{1,2}'::int8[]), ('{2}')", r#"[{"key": "2", "count": 2}, {"key": "1", "count": 1}]"#),
+        ] {
+            let values = if values.contains("en-x-icu") && !Spi::get_one::<bool>("SELECT EXISTS (SELECT FROM pg_collation WHERE collname = 'en-x-icu')").unwrap().unwrap() { values.replace(" COLLATE \"en-x-icu\"", "") } else { values.to_string() };
+            facet_is(&format!("SELECT bitbm25.facet(x) FROM (VALUES {values}) v(x)"), &format!(r#"{{"buckets": {want}, "other": 0, "null": 0}}"#));
+        }
+        // under Postgres's grouping and windows
+        assert_eq!(
+            rows("SELECT g, bitbm25.facet(x) FROM (VALUES (1, 'a'), (1, 'b'), (2, 'a'), (2, NULL)) v(g, x) GROUP BY g"),
+            [r#"(1,"{""null"": 0, ""other"": 0, ""buckets"": [{""key"": ""a"", ""count"": 1}, {""key"": ""b"", ""count"": 1}]}")"#, r#"(2,"{""null"": 1, ""other"": 0, ""buckets"": [{""key"": ""a"", ""count"": 1}]}")"#]
+        );
+        assert_eq!(
+            rows("SELECT g, bitbm25.facet(x, 1) OVER () FROM (VALUES (1, 'a'), (2, 'b'), (3, 'a')) v(g, x)"),
+            (1..=3).map(|g| format!(r#"({g},"{{""null"": 0, ""other"": 1, ""buckets"": [{{""key"": ""a"", ""count"": 2}}]}}")"#)).collect::<Vec<_>>()
+        );
+        // a negative top raises once a row is aggregated; a top that changes raises
+        for sql in ["SELECT bitbm25.facet(x, -1) FROM (VALUES (1)) v(x)", "SELECT bitbm25.facet(x, -1) FROM (VALUES (NULL::int)) v(x)", "SELECT bitbm25.facet(x, t) FROM (VALUES (1, 2), (2, 3)) v(x, t)", "SELECT bitbm25.facet(x, t) FROM (VALUES (1, 2), (2, NULL)) v(x, t)"] {
+            let f = fields(sql);
+            assert_eq!(f[0], "22023", "{sql}: {f:?}");
+            assert!(f[1].starts_with("bitbm25.facet's top must be ") && f[3].ends_with("See bitbm25 error facet-top-invalid."), "{sql}: {f:?}");
+        }
+        facet_is("SELECT bitbm25.facet(x, -1) FROM (VALUES (1)) v(x) WHERE false", r#"{"buckets": [], "other": 0, "null": 0}"#);
+        // another type
+        for ty in ["float8", "numeric", "int4range", "float8[]", "jsonb"] {
+            let f = fields(&format!("SELECT bitbm25.facet(x) FROM (VALUES (NULL::{ty})) v(x)"));
+            assert_eq!(f[0], "0A000", "{ty}: {f:?}");
+            assert!(f[3] == "bitbm25.facet counts keyword, integer, bool, date, timestamp, timestamptz and uuid values and arrays of them.  See bitbm25 error facet-type-unsupported.", "{ty}: {f:?}");
+        }
+    }
+
+    /// The facet computed in the index equals the SQL aggregate over the heap, for every kind,
+    /// with keys, a FILTER, `top`, and no match; a negative `top` raises for a group with rows.
+    #[pg_test]
+    fn facet_in_index_equals_aggregate() {
+        fill_ag();
+        for (select, tail) in [
+            ("cat, bitbm25.facet(k), bitbm25.facet(ta, 3)", "GROUP BY cat"),
+            (
+                "bitbm25.facet(cat), bitbm25.facet(s), bitbm25.facet(i, 5), bitbm25.facet(b, 2), bitbm25.facet(ok), bitbm25.facet(d, 4), \
+                 bitbm25.facet(ts, 3), bitbm25.facet(tz, 3), bitbm25.facet(u, 3), bitbm25.facet(ia), bitbm25.facet(ta, 0), bitbm25.facet(k, NULL), count(*)",
+                "",
+            ),
+            ("ok, bitbm25.facet(cat) FILTER (WHERE i > 0), bitbm25.facet(ia, 1), bitbm25.facet(cat, 2) FILTER (WHERE ia @> '{1}')", "GROUP BY ok"),
+            ("i / 100, bitbm25.facet(cat, 1), count(*)", "GROUP BY 1"),
+            ("cat, bitbm25.facet(cat)", "GROUP BY cat"),
+        ] {
+            for where_ in ["body ==> 'a'", "body ==> 'a' AND i > 0", "body ==> 'zzz'"] {
+                let (got, want) = both(select, "ag", where_, tail);
+                assert_eq!(got, want, "{select} {tail} where {where_}");
+            }
+        }
+        // a negative top: an error for a group with rows (in both), none without
+        for (where_, tail) in [("body ==> 'a'", ""), ("body ==> 'a'", "GROUP BY cat"), ("body ==> 'zzz'", ""), ("body ==> 'a' AND i > 10000", "")] {
+            let direct = format!("SELECT bitbm25.facet(cat, -2) FROM ag WHERE {where_} {tail}");
+            assert!(plan_of(&direct).contains("bitbm25 count"), "{}", plan_of(&direct));
+            let fenced = format!("SELECT bitbm25.facet(cat, -2) FROM (SELECT * FROM ag WHERE {where_} OFFSET 0) s {tail}");
+            if where_ == "body ==> 'a'" {
+                let (got, want) = (fields(&direct), fields(&fenced));
+                assert_eq!(got[..2], want[..2], "{where_} {tail}");
+                assert!(got[3].ends_with("See bitbm25 error facet-top-invalid."), "{got:?}");
+            } else {
+                assert_eq!(rows(&direct), rows(&fenced), "{where_} {tail}");
+            }
+        }
+        // a top that isn't a constant, a type the SQL aggregate refuses: Postgres's aggregate
+        for (sql, note) in [
+            ("SELECT bitbm25.facet(cat, i) FROM ag WHERE body ==> 'a' AND i = 3", "bitbm25.facet(cat, i) (aggregate not computed in the index)"),
+            ("SELECT bitbm25.facet(f) FROM ag WHERE body ==> 'a'", "bitbm25.facet(f) (aggregate not computed in the index)"),
+        ] {
+            let plan = plan_of(sql);
+            assert!(plan.contains(&format!("Aggregate Not Pushed Down: {note}")), "{sql}: {plan}");
+        }
+    }
+
+    /// Rows of `sql` as text, in its order.
+    fn ordered_rows(sql: &str) -> Vec<String> {
+        Spi::connect(|c| c.select(&format!("SELECT x::text FROM ({sql}) x"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap_or_default()).collect())
+    }
+
+    /// `OVER ()` aggregates beside an ordered LIMIT: the count node computes them once over every
+    /// match while its child, the ordered scan, stops at LIMIT + OFFSET; the rows equal Postgres's
+    /// WindowAgg's. Not offered with a partition, without a LIMIT, with a residual or GROUP BY.
+    #[pg_test]
+    fn facets_beside_top_k() {
+        fill_ag();
+        let same_off = |sql: &str| {
+            let on = ordered_rows(sql);
+            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
+            let plan = plan_of(sql);
+            assert!(plan.contains("WindowAgg"), "{sql}: {plan}");
+            let off = ordered_rows(sql);
+            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = on").unwrap();
+            assert_eq!(on, off, "{sql}");
+            on
+        };
+        let sql = "SELECT id, count(*) OVER () AS total, bitbm25.facet(cat) OVER () AS f FROM ag WHERE body ==> 'a' AND i > 0 ORDER BY bitbm25.score(ctid) DESC, id LIMIT 10";
+        let plan = plan_of(sql);
+        assert!(plan.starts_with("Limit") && plan.contains("Custom Scan (bitbm25 count)") && plan.contains("Custom Scan (bitbm25) on ag") && plan.contains("Limit Hint: 10"), "{plan}");
+        assert!(!plan.contains("WindowAgg") && !plan.contains("Sort Key:") && !plan.contains("Incremental Sort"), "{plan}");
+        let verbose = Spi::connect(|c| c.select(&format!("EXPLAIN (VERBOSE, COSTS OFF) {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"));
+        assert!(verbose.contains("bitbm25.window_value(") && !verbose.contains("WindowAgg"), "{verbose}");
+        let got = same_off(sql);
+        assert_eq!(got.len(), 10);
+        let total = count("SELECT count(*) FROM (SELECT * FROM ag WHERE body ==> 'a' AND i > 0 OFFSET 0) s");
+        assert!(got.iter().all(|r| r.contains(&format!(",{total},"))), "{got:?}");
+        // more aggregates, an expression over one, OFFSET, a named window, a column order, no match
+        for (sql, hint) in [
+            ("SELECT id, sum(i) OVER (), avg(n) OVER (), min(cat) OVER (), max(ts) OVER (), count(*) FILTER (WHERE ok) OVER (), count(*) OVER () + 1, bitbm25.facet(ia, 2) OVER () FROM ag WHERE body ==> 'a' ORDER BY id LIMIT 7", 7),
+            ("SELECT id, count(i) OVER w, bitbm25.facet(k, 2) OVER w, bool_or(ok) OVER w FROM ag WHERE body ==> 'b' WINDOW w AS () ORDER BY bitbm25.score(ctid) DESC, id LIMIT 5 OFFSET 3", 8),
+            ("SELECT id, count(*) OVER (), bitbm25.facet(cat) OVER () FROM ag WHERE body ==> 'a' AND i > 100000 ORDER BY bitbm25.score(ctid) DESC, id LIMIT 5", 5),
+            // count(*) alone: the node's count mode
+            ("SELECT id, count(*) OVER () FROM ag WHERE body ==> 'b' ORDER BY id LIMIT 4", 4),
+        ] {
+            let plan = plan_of(sql);
+            assert!(plan.contains("Custom Scan (bitbm25 count)") && plan.contains(&format!("Limit Hint: {hint}")) && !plan.contains("WindowAgg"), "{sql}: {plan}");
+            same_off(sql);
+        }
+        // not offered: WindowAgg stays
+        for sql in [
+            "SELECT id, count(*) OVER (PARTITION BY cat) FROM ag WHERE body ==> 'a' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 10",
+            "SELECT id, count(*) OVER () FROM ag WHERE body ==> 'a' ORDER BY bitbm25.score(ctid) DESC, id",
+            "SELECT id, count(*) OVER () FROM ag WHERE body ==> 'a' AND lower(k) = 'v1' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 10",
+            "SELECT cat, count(*) OVER () FROM ag WHERE body ==> 'a' GROUP BY cat ORDER BY cat LIMIT 3",
+            "SELECT id, count(*) OVER (ORDER BY id) FROM ag WHERE body ==> 'a' ORDER BY id LIMIT 10",
+            "SELECT id, array_agg(id) OVER () FROM ag WHERE body ==> 'a' ORDER BY id LIMIT 3",
+            "SELECT id, count(*) OVER () FROM ag WHERE body ==> 'a' ORDER BY id FETCH FIRST 3 ROWS WITH TIES",
+        ] {
+            let plan = plan_of(sql);
+            assert!(plan.contains("WindowAgg"), "{sql}: {plan}");
+            let on = ordered_rows(sql);
+            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
+            let off = ordered_rows(sql);
+            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = on").unwrap();
+            assert_eq!(on, off, "{sql}");
+        }
+    }
+
+    /// With the setting off every aggregate and facet runs in Postgres, and EXPLAIN says why.
+    #[pg_test]
+    fn enable_aggregate_scan_off() {
+        fill_ag();
+        assert_eq!(Spi::get_one::<String>("SHOW bitbm25.enable_aggregate_scan").unwrap().unwrap(), "on");
+        Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
+        for sql in [
+            "SELECT cat, count(*), sum(i) FROM ag WHERE body ==> 'a' GROUP BY cat",
+            "SELECT count(*) FROM ag WHERE body ==> 'a'",
+            "SELECT bitbm25.facet(cat) FROM ag WHERE body ==> 'a' AND i > 0",
+        ] {
+            let plan = plan_of(sql);
+            assert!(plan.contains("Aggregate") && plan.contains("Custom Scan (bitbm25)") && !plan.contains("bitbm25 count"), "{sql}: {plan}");
+            assert!(plan.contains("Aggregate Not Pushed Down: bitbm25.enable_aggregate_scan is off"), "{sql}: {plan}");
+            let off = rows(sql);
+            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = on").unwrap();
+            assert!(plan_of(sql).contains("bitbm25 count"), "{sql}");
+            assert_eq!(rows(sql), off, "{sql}");
+            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
         }
     }
 }

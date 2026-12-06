@@ -45,3 +45,5 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [column-type-unsupported](column-type-unsupported.md) | 22023 | A column type the index can't cover |
 | [keyword-citext](keyword-citext.md) | 22023 | A citext column under bitbm25_keyword_ops |
 | [leaf-unbound](leaf-unbound.md) | 0A000 | bitbm25.leaf called outside the quals of the scan the planner wrote it into |
+| [facet-top-invalid](facet-top-invalid.md) | 22023 | `bitbm25.facet`'s `top` is negative, or differs between rows |
+| [facet-type-unsupported](facet-type-unsupported.md) | 0A000 | `bitbm25.facet` over a type it doesn't count (floats, numeric, ranges, jsonb, ...) |

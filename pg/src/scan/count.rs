@@ -53,7 +53,9 @@ pub(crate) fn register() {
 /// The aggregate scan's plan from its path (`agg::create_group_paths` laid out its private list:
 /// the Private, the heap, the rel, the `AggScan`, the tuple's expressions, HAVING, the values):
 /// the tuple is the keys and aggregates (ruling A1); setrefs points the target list and the
-/// HAVING qual at it.
+/// HAVING qual at it. In window mode (`agg::create_window_paths`: one child plan, the tuple's
+/// expressions the `WindowFunc`s) the tuple is the child's columns, then one placeholder per
+/// window aggregate, which replaces it in the target list too (N1).
 #[pg_guard]
 unsafe extern "C-unwind" fn plan(
     _root: *mut pg_sys::PlannerInfo,
@@ -61,7 +63,7 @@ unsafe extern "C-unwind" fn plan(
     best: *mut pg_sys::CustomPath,
     tlist: *mut pg_sys::List,
     _clauses: *mut pg_sys::List,
-    _custom_plans: *mut pg_sys::List,
+    custom_plans: *mut pg_sys::List,
 ) -> *mut pg_sys::Plan {
     // SAFETY: the planner's arguments; a CustomScan node made as makeNode makes it.
     unsafe {
@@ -71,8 +73,17 @@ unsafe extern "C-unwind" fn plan(
         (*cs).scan.plan.type_ = pg_sys::NodeTag::T_CustomScan;
         (*cs).scan.plan.targetlist = tlist;
         (*cs).scan.scanrelid = 0; // no relation scanned
+        let mut tuple: Vec<*mut pg_sys::Node> = PgList::<pg_sys::Node>::from_pg(at(4).cast()).iter_ptr().collect();
+        if let Some(child) = PgList::<pg_sys::Plan>::from_pg(custom_plans).get_ptr(0) {
+            let funcs = std::mem::take(&mut tuple);
+            tuple = PgList::<pg_sys::TargetEntry>::from_pg((*child).targetlist).iter_ptr().map(|t| (*t).expr.cast()).collect();
+            let values: Vec<*mut pg_sys::Node> = funcs.iter().enumerate().map(|(i, &f)| window_value(i, f.cast())).collect();
+            (*cs).scan.plan.targetlist = replace_nodes(tlist.cast(), &funcs, &values).cast();
+            tuple.extend(values);
+            (*cs).custom_plans = custom_plans;
+        }
         let mut scan_tlist = PgList::<pg_sys::TargetEntry>::new();
-        for (i, e) in PgList::<pg_sys::Node>::from_pg(at(4).cast()).iter_ptr().enumerate() {
+        for (i, e) in tuple.into_iter().enumerate() {
             scan_tlist.push(pg_sys::makeTargetEntry(pg_sys::copyObjectImpl(e.cast()).cast(), (i + 1) as i16, std::ptr::null_mut(), false));
         }
         (*cs).custom_scan_tlist = scan_tlist.into_pg();
@@ -85,6 +96,37 @@ unsafe extern "C-unwind" fn plan(
         (*cs).methods = &raw const SCAN_METHODS;
         cs.cast()
     }
+}
+
+/// `bitbm25.window_value(slot, NULL::type)`, the placeholder for window aggregate `slot` (`f`).
+unsafe fn window_value(slot: usize, f: *mut pg_sys::WindowFunc) -> *mut pg_sys::Node {
+    // SAFETY: nodes made as their make functions make them.
+    unsafe {
+        let mut args = PgList::<pg_sys::Node>::new();
+        args.push(pg_sys::makeConst(pg_sys::INT4OID, -1, pg_sys::InvalidOid, 4, pg_sys::Datum::from(slot as i32), false, true).cast());
+        args.push(pg_sys::makeNullConst((*f).wintype, -1, (*f).wincollid).cast());
+        let func = crate::scan::window_value_function().expect("bitbm25.window_value exists with the extension");
+        pg_sys::makeFuncExpr(func, (*f).wintype, args.into_pg(), (*f).wincollid, (*f).wincollid, pg_sys::CoercionForm::COERCE_EXPLICIT_CALL).cast()
+    }
+}
+
+/// `node` with each subexpression `equal()` to `from[i]` replaced by a copy of `to[i]`.
+unsafe fn replace_nodes(node: *mut pg_sys::Node, from: &[*mut pg_sys::Node], to: &[*mut pg_sys::Node]) -> *mut pg_sys::Node {
+    struct Cx<'a>(&'a [*mut pg_sys::Node], &'a [*mut pg_sys::Node]);
+    #[pg_guard]
+    unsafe extern "C-unwind" fn mutate(node: *mut pg_sys::Node, cx: *mut std::ffi::c_void) -> *mut pg_sys::Node {
+        // SAFETY: the mutator protocol; `cx` is a Cx.
+        unsafe {
+            let c = &*cx.cast::<Cx>();
+            if let Some(i) = (!node.is_null()).then(|| c.0.iter().position(|&f| pg_sys::equal(f.cast(), node.cast()))).flatten() {
+                return pg_sys::copyObjectImpl(c.1[i].cast()).cast();
+            }
+            pg_sys::expression_tree_mutator_impl(node, Some(mutate), cx)
+        }
+    }
+    let cx = Cx(from, to);
+    // SAFETY: as above.
+    unsafe { mutate(node, (&cx as *const Cx).cast_mut().cast()) }
 }
 
 #[repr(C)]
@@ -102,6 +144,8 @@ struct CountInner {
     carets: Vec<i32>,
     /// The output rows still to return (None: not computed yet).
     rows: Option<std::vec::IntoIter<OutRow>>,
+    /// Window mode: the aggregates' values, computed once (None: not yet).
+    window: Option<Vec<(pg_sys::Datum, bool)>>,
 }
 
 /// One output row: the keys' values (empty without GROUP BY), each aggregate's state.
@@ -138,11 +182,17 @@ unsafe extern "C-unwind" fn free_inner(arg: *mut std::ffi::c_void) {
 unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *mut pg_sys::EState, eflags: std::ffi::c_int) {
     // SAFETY: our node, as `create_state` made it, during ExecInitNode.
     unsafe {
+        let cs = (*node).ss.ps.plan.cast::<pg_sys::CustomScan>();
+        // window mode: the child, EXPLAIN's too
+        if let Some(child) = PgList::<pg_sys::Plan>::from_pg((*cs).custom_plans).get_ptr(0) {
+            let mut l = PgList::<pg_sys::PlanState>::new();
+            l.push(pg_sys::ExecInitNode(child, estate, eflags));
+            (*node).custom_ps = l.into_pg();
+        }
         if eflags & pg_sys::EXEC_FLAG_EXPLAIN_ONLY as i32 != 0 {
             return;
         }
         let s = node.cast::<CountState>();
-        let cs = (*node).ss.ps.plan.cast::<pg_sys::CustomScan>();
         let list = PgList::<pg_sys::Node>::from_pg((*cs).custom_private);
         let heap = pg_sys::Oid::from((*list.get_ptr(1).unwrap().cast::<pg_sys::Integer>()).ival as u32);
         let plan = list.get_ptr(3).unwrap().cast::<pg_sys::Const>();
@@ -156,7 +206,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
             exprs.push(pg_sys::ExecInitExpr(e, &mut (*node).ss.ps));
             carets.push(pg_sys::exprLocation(e.cast())); // (a caret only when an error needs one)
         }
-        (*s).inner = Box::into_raw(Box::new(CountInner { private, scan, exprs, carets, rows: None }));
+        (*s).inner = Box::into_raw(Box::new(CountInner { private, scan, exprs, carets, rows: None, window: None }));
         let cb = pg_sys::MemoryContextAlloc((*estate).es_query_cxt, std::mem::size_of::<pg_sys::MemoryContextCallback>()).cast::<pg_sys::MemoryContextCallback>();
         (*cb).func = Some(free_inner);
         (*cb).arg = s.cast();
@@ -172,6 +222,9 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
         let inner = &mut *(*s).inner;
         let slot = (*ss).ss_ScanTupleSlot;
         pg_sys::ExecClearTuple(slot);
+        if let Some(child) = PgList::<pg_sys::PlanState>::from_pg((*s).css.custom_ps).get_ptr(0) {
+            return window_next(s, inner, child, slot);
+        }
         if inner.rows.is_none() {
             let groups = run(s, inner);
             inner.rows = Some(groups.into_iter());
@@ -185,6 +238,39 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             };
             *(*slot).tts_values.add(i) = d;
             *(*slot).tts_isnull.add(i) = null;
+        }
+        pg_sys::ExecStoreVirtualTuple(slot)
+    }
+}
+
+/// Window mode's next row: the child's next row, followed by the window aggregates' values, which
+/// the first row computes over every match (no keys: one group), in the query's context (no row,
+/// nothing computed, as WindowAgg).
+unsafe fn window_next(s: *mut CountState, inner: &mut CountInner, child: *mut pg_sys::PlanState, slot: *mut pg_sys::TupleTableSlot) -> *mut pg_sys::TupleTableSlot {
+    // SAFETY: our node, its child and its scan slot (the child's columns, then the values).
+    unsafe {
+        // (ExecProcNode, an inline function)
+        if !(*child).chgParam.is_null() {
+            pg_sys::ExecReScan(child);
+        }
+        let row = (*child).ExecProcNode.expect("an initialized node")(child);
+        if row.is_null() || (*row).tts_flags & pg_sys::TTS_FLAG_EMPTY as u16 != 0 {
+            return slot;
+        }
+        if inner.window.is_none() {
+            let values = pgrx::PgMemoryContexts::For((*(*s).css.ss.ps.state).es_query_cxt).switch_to(|_| {
+                let g = run(s, inner).into_iter().next().expect("one row without keys");
+                inner.scan.aggs().iter().zip(&g.states).map(|(a, st)| crate::scan::agg::finalize(a, st)).collect::<Vec<_>>()
+            });
+            inner.window = Some(values);
+        }
+        pg_sys::slot_getallattrs(row);
+        let n = (*(*row).tts_tupleDescriptor).natts as usize;
+        std::ptr::copy_nonoverlapping((*row).tts_values, (*slot).tts_values, n);
+        std::ptr::copy_nonoverlapping((*row).tts_isnull, (*slot).tts_isnull, n);
+        for (j, &(d, null)) in inner.window.as_ref().unwrap().iter().enumerate() {
+            *(*slot).tts_values.add(n + j) = d;
+            *(*slot).tts_isnull.add(n + j) = null;
         }
         pg_sys::ExecStoreVirtualTuple(slot)
     }
@@ -660,6 +746,7 @@ unsafe extern "C-unwind" fn end(node: *mut pg_sys::CustomScanState) {
     // SAFETY: our node; what `begin` opened.
     unsafe {
         let s = node.cast::<CountState>();
+        PgList::<pg_sys::PlanState>::from_pg((*node).custom_ps).iter_ptr().for_each(|c| pg_sys::ExecEndNode(c));
         if !(*s).heap.is_null() {
             pg_sys::index_close((*s).index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
             pg_sys::table_close((*s).heap, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
@@ -671,11 +758,17 @@ unsafe extern "C-unwind" fn end(node: *mut pg_sys::CustomScanState) {
 
 #[pg_guard]
 unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {
-    // SAFETY: our node; the count is made again (the query may have new parameters).
+    // SAFETY: our node; the count is made again (the query may have new parameters), and the
+    // child scanned again (B1; one with changed parameters is at its next call).
     unsafe {
         let s = node.cast::<CountState>();
         if !(*s).inner.is_null() {
-            (*(*s).inner).rows = None;
+            ((*(*s).inner).rows, (*(*s).inner).window) = (None, None);
+        }
+        for c in PgList::<pg_sys::PlanState>::from_pg((*node).custom_ps).iter_ptr() {
+            if (*c).chgParam.is_null() {
+                pg_sys::ExecReScan(c);
+            }
         }
         pg_sys::ExecScanReScan(&mut (*node).ss);
     }
