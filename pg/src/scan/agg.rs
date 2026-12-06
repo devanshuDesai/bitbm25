@@ -1218,7 +1218,7 @@ unsafe fn agg_private(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOpt
     // SAFETY: nodes of the planner's memory.
     unsafe {
         let rte = *(*root).simple_rte_array.add((*input).relid as usize);
-        (private.keys, private.key_names, private.scores, private.k, private.tree) = (Vec::new(), Vec::new(), Vec::new(), -1, tree);
+        (private.keys, private.key_names, private.scores, private.k, private.tree) = (Vec::new(), Vec::new(), Default::default(), -1, tree);
         let mut list = PgList::<pg_sys::Node>::from_pg(private.to_list());
         list.push(pg_sys::makeInteger((*rte).relid.to_u32() as i64 as _).cast());
         list.push(pg_sys::makeInteger((*input).relid as i64 as _).cast());
@@ -1274,7 +1274,7 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
             return;
         }
         let Some(Base { paths, private, mut exprs, info, desc }) = base(input) else { return };
-        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_schema().columns, scores: private.scores.clone() };
+        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_schema().columns, scores: private.scores.keys.clone() };
         // the FILTER trees' leaves and values join the scan's (B3)
         let mut tree = private.tree.clone();
         let target = (*root).upper_targets[pg_sys::UpperRelationKind::UPPERREL_GROUP_AGG as usize];
@@ -1430,7 +1430,7 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
         let Some(Base { paths, private, mut exprs, info, desc }) = base(input) else { return };
         // the ordered path that gives the statement's whole order (B2: under its projection)
         let Some(&ordered) = paths.iter().find(|&&p| Private::from_list((*p).custom_private).ordered() && pg_sys::compare_pathkeys((*p).path.pathkeys, (*root).sort_pathkeys) == pg_sys::PathKeysComparison::PATHKEYS_EQUAL) else { return };
-        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_schema().columns, scores: private.scores.clone() };
+        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_schema().columns, scores: private.scores.keys.clone() };
         let mut tree = private.tree.clone();
         let funcs = window_funcs(&args((*target).exprs));
         let planned = (|| -> Result<(AggScan, f64), NotPushed> {

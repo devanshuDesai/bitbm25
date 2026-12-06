@@ -1125,6 +1125,177 @@ mod tests {
         assert_eq!(floats("SELECT bitbm25.score(ctid) FROM docs WHERE body ==> 'apple'").len(), 1);
     }
 
+    // ---- Part B, Task B5: binding ----
+
+    /// A fixed xorshift stream, for the golden table and queries.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        /// A word, skewed toward low numbers (a few dense terms, many rare).
+        fn word(&mut self) -> String {
+            let a = self.below(200);
+            format!("w{}", a * self.below(200) / 200)
+        }
+    }
+
+    /// The golden table (5,000 rows) as SQL, and 200 TINQL queries: both fixed.
+    fn golden_inputs() -> (String, Vec<String>) {
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+        let rows: Vec<String> = (1..=5000)
+            .map(|id| {
+                let n = 3 + r.below(28);
+                let body: Vec<String> = (0..n).map(|_| r.word()).collect();
+                format!("({id}, '{}')", body.join(" "))
+            })
+            .collect();
+        let setup = format!(
+            "CREATE TABLE gold (id int, body text);\nINSERT INTO gold VALUES {};\nCREATE INDEX gold_idx ON gold USING bitbm25 (body) WITH (positions = true);\n",
+            rows.join(",\n")
+        );
+        let mut queries = Vec::new();
+        for _ in 0..200 {
+            let (a, b, c) = (r.word(), r.word(), r.word());
+            queries.push(match r.below(9) {
+                0 => a,
+                1 => format!("{a} {b}"),
+                2 => format!("{a} OR {b}"),
+                3 => format!("{a} OR {b} OR {c}"),
+                4 => format!("{a} AND NOT {b}"),
+                5 => format!("\"{a} {b}\""),
+                6 => format!("{a}^2 OR {b}^0.5"),
+                7 => format!("({a} OR {b}) {c}"),
+                _ => format!("{a} OR ({b} AND NOT {c})"),
+            });
+        }
+        (setup, queries)
+    }
+
+    /// One query's top 10 as `q<TAB>id<TAB>score bits` lines (the same SQL pinned the golden file
+    /// at W3a through psql).
+    fn golden_sql(i: usize, q: &str) -> String {
+        format!("SELECT {i}, id, encode(float4send(bitbm25.score(ctid)), 'hex') FROM gold WHERE body ==> '{q}' ORDER BY bitbm25.score(ctid) DESC LIMIT 10;")
+    }
+
+    /// The default score of 200 queries' top 10 is W3a's, bit for bit (anti-goal 1). With
+    /// `BITBM25_PIN=<dir>` the test writes the SQL that pinned it (`gold-setup.sql`,
+    /// `gold-queries.sql`), run at W3a with `psql -At -F '\t'` into `pg/src/golden/default_scores.tsv`.
+    #[pg_test]
+    fn default_score_unchanged() {
+        let (setup, queries) = golden_inputs();
+        if let Ok(dir) = std::env::var("BITBM25_PIN") {
+            std::fs::write(format!("{dir}/gold-setup.sql"), &setup).unwrap();
+            let all: Vec<String> = queries.iter().enumerate().map(|(i, q)| golden_sql(i, q)).collect();
+            std::fs::write(format!("{dir}/gold-queries.sql"), all.join("\n") + "\n").unwrap();
+        }
+        Spi::run(&setup).unwrap();
+        let mut got = Vec::new();
+        for (i, q) in queries.iter().enumerate() {
+            Spi::connect(|c| {
+                for r in c.select(&golden_sql(i, q), None, &[]).unwrap() {
+                    got.push(format!("{}\t{}\t{}", r.get::<i32>(1).unwrap().unwrap(), r.get::<i32>(2).unwrap().unwrap(), r.get::<String>(3).unwrap().unwrap()));
+                }
+            });
+        }
+        let want: Vec<&str> = include_str!("golden/default_scores.tsv").lines().collect();
+        assert!(want.len() > 1000, "{} golden rows", want.len());
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(&want) {
+            assert_eq!(g, w);
+        }
+    }
+
+    fn plan_of(sql: &str) -> String {
+        Spi::connect(|c| c.select(&format!("EXPLAIN (VERBOSE, COSTS OFF) {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"))
+    }
+
+    #[pg_test]
+    fn own_k1_binds_plain_score() {
+        bound_tables();
+        // an options call whose options are all NULL, or the fields' own k1 and b, is the plain score
+        for opts in ["", ", k1 => 1.2", ", b => 0.75", ", k1 => 1.2, b => 0.75"] {
+            let p = plan_of(&format!("SELECT bitbm25.score(ctid, dense_ratio => NULL{opts}) FROM docs WHERE body ==> 'apple'"));
+            assert!(p.contains("bitbm25.score_bound(ctid, '") && !p.contains("variant"), "{opts}: {p}");
+        }
+        let p = plan_of("SELECT bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) FROM docs WHERE body ==> 'apple'");
+        assert!(p.contains("bitbm25.score_variant_bound(ctid, '") && p.contains("'::bigint, 0)"), "{p}");
+        // the same options are one variant; others another
+        let p = plan_of("SELECT bitbm25.score(ctid, dense_ratio => NULL, k1 => 2), bitbm25.score(ctid, dense_ratio => NULL, k1 => 2), bitbm25.score(ctid, dense_ratio => NULL, k1 => 3, b => 0.5) FROM docs WHERE body ==> 'apple'");
+        assert_eq!(p.matches("'::bigint, 0)").count(), 2, "{p}");
+        assert_eq!(p.matches("'::bigint, 1)").count(), 1, "{p}");
+    }
+
+    #[pg_test]
+    fn bind_max_and_explain() {
+        bound_tables();
+        let p = plan_of("SELECT bitbm25.max_score(ctid), bitbm25.explain_score(ctid) FROM docs WHERE body ==> 'apple'");
+        assert!(p.contains("bitbm25.max_score_bound(ctid, '") && p.contains("bitbm25.explain_score_bound(ctid, '") && p.contains("'::bigint, '-1'::integer)"), "{p}");
+        // under a policy, explain_score is its variant
+        let p = plan_of("SELECT bitbm25.score(ctid, dense_ratio => 0.5), bitbm25.explain_score(ctid) FROM docs WHERE body ==> 'apple'");
+        assert!(p.contains("bitbm25.score_bound(ctid, '") && p.contains("bitbm25.explain_score_bound(ctid, '") && p.contains("'::bigint, 0)"), "{p}");
+    }
+
+    #[pg_test]
+    fn score_options_differ() {
+        bound_tables();
+        let f = fields("SELECT bitbm25.score(ctid, dense_ratio => 0.1), bitbm25.score(ctid, dense_ratio => 0.2) FROM docs WHERE body ==> 'apple'");
+        assert_eq!((f[0].as_str(), id_of(&f)), ("42601", "score-options-differ"), "{f:?}");
+        assert!(f[2].contains("dense_ratio => 0.1") && f[2].contains("dense_ratio => 0.2"), "{f:?}");
+        let f = fields("SELECT bitbm25.score(ctid), bitbm25.score(ctid, dense_ratio => NULL, term_add => ARRAY['pie']) FROM docs WHERE body ==> 'apple'");
+        assert_eq!(id_of(&f), "score-options-differ", "{f:?}");
+        // k1 and b may differ
+        plan_of("SELECT bitbm25.score(ctid, dense_ratio => NULL, k1 => 2), bitbm25.score(ctid, dense_ratio => NULL, k1 => 3), bitbm25.score(ctid) FROM docs WHERE body ==> 'apple'");
+    }
+
+    #[pg_test]
+    fn score_option_not_constant() {
+        bound_tables();
+        let f = fields("SELECT bitbm25.score(ctid, dense_ratio => NULL, k1 => random()::real) FROM docs WHERE body ==> 'apple'");
+        assert_eq!((f[0].as_str(), id_of(&f)), ("42601", "score-option-not-constant"), "{f:?}");
+        assert!(f[1].contains("k1"), "{f:?}");
+        let f = fields("SELECT bitbm25.score(ctid, dense_ratio => NULL, term_add => ARRAY[body]) FROM docs WHERE body ==> 'apple'");
+        assert_eq!(id_of(&f), "score-option-not-constant", "{f:?}");
+    }
+
+    #[pg_test]
+    fn score_option_out_of_range() {
+        bound_tables();
+        for (opt, domain) in [("dense_ratio => NULL, k1 => 10001", "between 0 and 10000"), ("dense_ratio => NULL, b => 1.5", "between 0 and 1"), ("dense_ratio => -1", "at least 0"), ("dense_ratio => 'NaN'", "finite")] {
+            let f = fields(&format!("SELECT bitbm25.score(ctid, {opt}) FROM docs WHERE body ==> 'apple'"));
+            assert_eq!((f[0].as_str(), id_of(&f)), ("22023", "score-option-out-of-range"), "{opt}: {f:?}");
+            assert!(f[2].contains(domain), "{opt}: {f:?}");
+        }
+        plan_of("SELECT bitbm25.score(ctid, dense_ratio => 0, k1 => 10000, b => 0) FROM docs WHERE body ==> 'apple'");
+    }
+
+    #[pg_test]
+    fn score_option_conflict() {
+        bound_tables();
+        let f = fields("SELECT bitbm25.score(ctid, dense_ratio => NULL, term_add => ARRAY['a'], term_replace => ARRAY['b']) FROM docs WHERE body ==> 'apple'");
+        assert_eq!((f[0].as_str(), id_of(&f)), ("22023", "score-option-conflict"), "{f:?}");
+        let f = fields("SELECT bitbm25.score(ctid, dense_ratio => NULL, term_add => ARRAY['a']) FROM docs WHERE bitbm25.disjunction_max(ARRAY[body ==> 'apple', body ==> 'pie'])");
+        assert_eq!((f[0].as_str(), id_of(&f)), ("22023", "score-option-conflict"), "{f:?}");
+        assert!(f[1].contains("dis-max"), "{f:?}");
+        // dense_ratio, k1 and b are fine beside a dis-max
+        plan_of("SELECT bitbm25.score(ctid, dense_ratio => 0.5, k1 => 2) FROM docs WHERE bitbm25.disjunction_max(ARRAY[body ==> 'apple', body ==> 'pie'])");
+    }
+
+    #[pg_test]
+    fn policy_drives_scan() {
+        bound_tables();
+        let p = plan_of("SELECT id FROM docs WHERE body ==> 'apple' ORDER BY bitbm25.score(ctid, dense_ratio => 0.1) DESC LIMIT 10");
+        assert!(p.contains("Sort Keys: score DESC") && !p.contains("->  Sort"), "{p}");
+        let p = plan_of("SELECT id FROM docs WHERE body ==> 'apple' ORDER BY bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) DESC LIMIT 10");
+        assert!(p.contains("->  Sort") && !p.contains("Sort Keys: score DESC"), "{p}");
+    }
+
     /// Plans `sql` (its `$n` typed by `types`, type names) in an internal subtransaction and
     /// returns the highlight binding decisions planning recorded, and the error if one stopped it
     /// (ruling R29).
