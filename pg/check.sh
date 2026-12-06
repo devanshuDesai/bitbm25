@@ -10,4 +10,4 @@ pc=$(ls -d "$PGRX_HOME"/$v.*/pgrx-install/bin/pg_config)
 cargo pgrx test "pg$v"
 cargo pgrx install --features "pg$v injection_points" --no-default-features --pg-config "$pc"
 cargo pgrx start "pg$v"
-make installcheck PG_CONFIG="$pc" PGPORT=288$v PGHOST=localhost
+make installcheck PG_CONFIG="$pc" PGPORT=${PGPORT:-288$v} PGHOST=localhost
