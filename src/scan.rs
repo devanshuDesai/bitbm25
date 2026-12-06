@@ -1001,8 +1001,7 @@ impl Node {
             Node::Or(kids) => kids.iter().fold(0, |m, k| m | k.eval(masks, adjacent)),
             Node::Not(_) => 0, // only valid under And, handled there (Query::check)
             Node::All => !0,
-            Node::AtLeast { min: 0, .. } => positional(&PosNode::AnyTerm, !0),
-            Node::AtLeast { min, kids } => crate::msm::rows(&kids.iter().map(|k| k.eval(masks, adjacent)).collect::<Vec<u64>>(), *min),
+            Node::AtLeast { min, kids } => at_least_rows(kids, *min, masks, adjacent),
         }
     }
 
@@ -1040,6 +1039,16 @@ impl Node {
             Node::Term(_) | Node::Pos(_) | Node::All => false,
         }
     }
+}
+
+/// An `AtLeast`'s rows of one block (`min = 0`: the rows holding any term). Out of line: its `Vec`
+/// in `Node::eval`, which recurses once per node per block, cost span queries 2-4% (Task 22's gate).
+#[inline(never)]
+fn at_least_rows(kids: &[Node], min: u32, masks: &[u64], positional: &dyn Fn(&PosNode, u64) -> u64) -> u64 {
+    if min == 0 {
+        return positional(&PosNode::AnyTerm, !0);
+    }
+    crate::msm::rows(&kids.iter().map(|k| k.eval(masks, positional)).collect::<Vec<u64>>(), min)
 }
 
 /// The whole plan's may-match test for a block (query-shape spec, "`msm` inside the plan"): a
@@ -1801,9 +1810,7 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
                         t.insert(id, lt.iter().map(|x| if x.t >> r & 1 == 1 { crate::Truth::True } else if x.u >> r & 1 == 1 { crate::Truth::Unknown } else { crate::Truth::False }).collect());
                     }
                     if let Some(c) = contribs.as_deref_mut() {
-                        let mut out = Vec::with_capacity(plan.leaves.len());
-                        s.contributions_of(b, r, plan, fields, &mut out);
-                        c.insert(id, out);
+                        s.record_contributions(c, id, b, r, plan, fields);
                     }
                 }
             }
@@ -1957,6 +1964,17 @@ impl Scan<'_, '_> {
             PNode::Not(k) => self.holds_leaf(r, k),
             PNode::Filter(_) | PNode::True => false,
         }
+    }
+
+    /// Keeps row `r`'s contributions (`contributions_of`) under `id`. Cold and out of line, so the
+    /// searches that don't ask (all but several-index plans) keep `rank_tree`'s row loop small.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::type_complexity)]
+    fn record_contributions(&self, c: &mut std::collections::HashMap<u64, Vec<Vec<f64>>>, id: u64, b: u32, r: u32, plan: &PredPlan, fields: &[Option<FieldScan>]) {
+        let mut out = Vec::with_capacity(plan.leaves.len());
+        self.contributions_of(b, r, plan, fields, &mut out);
+        c.insert(id, out);
     }
 
     /// Row `r`'s contributions, leaf by leaf (`plan.leaves`' order, depth-first): exactly what
