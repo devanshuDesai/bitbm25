@@ -48,7 +48,7 @@ impl Rule {
             Rule::NondeterministicCollation => "nondeterministic collation",
             Rule::KeywordOrderNeedsCCollation => "keyword order needs the C or POSIX collation",
             Rule::NumericJsonCast => "::numeric casts on jsonb are never pushed down",
-            Rule::NumericConstantNotAtScale => "numeric constant not representable in the index (not at the column's scale, or over 38 digits)",
+            Rule::NumericConstantNotAtScale => "numeric constant not representable in the index (not at the column's scale)",
             Rule::MultiValuedColumn => "array operator not pushed down",
             Rule::NotOverResidual => "NOT over a restriction that isn't pushed down",
             Rule::OtherIndex => "==> on a column of another index",
@@ -426,7 +426,7 @@ impl Ctx<'_> {
     }
 
     /// The filter `kind` on `c` with value `val`, or a residual when `val` is a constant the index
-    /// can't represent (a numeric not at the column's scale, a numrange bound over 38 digits).
+    /// can't represent (a numeric not at the column's scale).
     unsafe fn push_filter(&mut self, n: *mut pg_sys::Node, kind: FilterKind, c: &Col, val: *mut pg_sys::Node) -> PlanPred {
         let f = PlanPred::Filter { kind, col: c.col, arg: 0, json_typed: c.json_typed };
         // SAFETY: a planner expression.
@@ -740,7 +740,7 @@ pub(crate) fn path_not_indexed(path: &[String]) -> ! {
 
 /// Whether filter `f`'s value `e` converts as the scan will convert it (`filter`), when `e` is a
 /// `Const`; None when it isn't (its value comes at execution). Only numeric constants can fail: not
-/// at the column's scale, or a numrange bound over 38 digits.
+/// at a numeric(p,s) column's scale.
 pub(crate) unsafe fn const_converts(f: &PlanPred, e: *mut pg_sys::Node, desc: &Descriptor) -> Option<bool> {
     let PlanPred::Filter { kind, col, .. } = f else { return Some(true) };
     // SAFETY: a planner expression read by its tag.

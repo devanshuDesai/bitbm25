@@ -222,8 +222,8 @@ pub(crate) const ENGINE_IDS: &[(&str, &str, PgSqlErrorCode, &str)] = {
         ("analyzer-config-invalid", "option-invalid", ERRCODE_INVALID_PARAMETER_VALUE, "Check the index's analyzer options; the message names the one refused."),
         // the extension keeps no engine Collection, so a collection lock is a bug
         ("collection-locked", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
-        // the descriptor never builds a bare NumericAny or a range of ranges, nor recognition a key
-        // the engine can't group by
+        // the descriptor never builds a range of ranges, nor recognition a key the engine can't
+        // group by
         ("column-kind-unsupported", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
         ("group-key-unsupported", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
         // fallbacks: the aggregate scan raises both with their own SQLSTATEs and HINTs

@@ -201,11 +201,14 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
         let list = PgList::<pg_sys::Node>::from_pg((*cs).custom_private);
         let heap = pg_sys::Oid::from((*list.get_ptr(1).unwrap().cast::<pg_sys::Integer>()).ival as u32);
         let plan = list.get_ptr(3).unwrap().cast::<pg_sys::Const>();
-        // the plan as planning decided it (nothing re-derived from the target list)
-        let scan = AggScan::decode(<&[u8] as FromDatum>::from_polymorphic_datum((*plan).constvalue, false, pg_sys::BYTEAOID).unwrap_or(&[]));
         let private = Private::from_list((*cs).custom_private);
         (*s).heap = pg_sys::table_open(heap, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
         (*s).index = pg_sys::index_open(private.index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        // the plan as planning decided it (nothing re-derived from the target list), its constants
+        // of their columns' kinds
+        let rel = PgRelation::from_pg((*s).index);
+        let desc = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
+        let scan = AggScan::decode(<&[u8] as FromDatum>::from_polymorphic_datum((*plan).constvalue, false, pg_sys::BYTEAOID).unwrap_or(&[]), &desc);
         let (mut exprs, mut carets) = (Vec::new(), Vec::new());
         for e in PgList::<pg_sys::Expr>::from_pg((*cs).custom_exprs).iter_ptr() {
             exprs.push(pg_sys::ExecInitExpr(e, &mut (*node).ss.ps));
