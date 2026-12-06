@@ -1,0 +1,34 @@
+# bitbm25.score_inspect
+
+## Signature
+
+```sql
+bitbm25.score_inspect(index regclass, query text, dense_ratio real DEFAULT NULL,
+                      term_add text[] DEFAULT NULL, term_replace text[] DEFAULT NULL,
+                      field text DEFAULT NULL, path text[] DEFAULT NULL)
+  RETURNS TABLE (term text, weight real)
+```
+
+STABLE, PARALLEL SAFE.
+
+## Arguments
+
+- `index`: a bitbm25 index.
+- `query`: TINQL, as a `==>` on the field would take it.
+- `dense_ratio`, `term_add`, `term_replace`: as `bitbm25.score` takes them.
+- `field`: the index field (a column name or `bitbm25.alias` name); required when the index has several text fields.
+- `path`: a jsonb sub-field's path, for a jsonb column.
+
+## Returns
+
+The terms a `score` call with these options would score for `query` on that field, and their weights, in term order, without scanning: the query's scored terms and weights, minus `score_stop_words` and dense terms when `dense_ratio` is given (pinned terms stay), then `term_add`/`term_replace`, which never re-add a stop word. TIN's `tin.score_inspect` defaults `dense_ratio` to 0.10 because `tin.score` elides by default; here the default is NULL, as `bitbm25.score`'s is.
+
+## Example
+
+```sql
+SELECT * FROM bitbm25.score_inspect('posts_idx', 'the apple pie', dense_ratio => 0.1);
+```
+
+## Errors
+
+`field-ambiguous`, `field-unknown`, `query-syntax`, `score-option-out-of-range`, `score-option-conflict`.

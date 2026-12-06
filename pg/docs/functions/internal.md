@@ -5,6 +5,9 @@ These functions of schema `bitbm25` are written by the planner or used by tests;
 ## Signature
 
 - `bitbm25.score_bound(tid, bigint)`: `bitbm25.score(ctid)` bound to one scan (`EXPLAIN VERBOSE` shows it).
+- `bitbm25.score_variant_bound(tid, bigint, int)`: `bitbm25.score(ctid, <options>)` bound to one scan, the last argument its variant (the call's options, kept by the scan).
+- `bitbm25.max_score_bound(tid, bigint)`: `bitbm25.max_score(ctid)` bound to one scan.
+- `bitbm25.explain_score_bound(tid, bigint, int)`: `bitbm25.explain_score(ctid)` bound to one scan; the last argument is the relation's policy's variant, `-1` for the default policy.
 - `bitbm25.leaf(bigint, int)`: a `==>`'s value for the scan's current row, where it stays in the scan's quals.
 - `bitbm25.highlight_bound`, `bitbm25.highlight_ansi_bound`, `bitbm25.highlight_info_bound`, `bitbm25.snippet_bound`, `bitbm25.snippets_bound`, `bitbm25.snippet_positions_bound`: a highlight or snippet call bound by the planner support function to the statement's `==>` texts (`queries text[]`), the index (`index oid`), its column (`attno int2`) and a jsonb path (`path text[]`).
 - `bitbm25.facet_transfn`, `bitbm25.facet_finalfn`: `bitbm25.facet`'s transition and final functions.
@@ -31,4 +34,4 @@ EXPLAIN (VERBOSE, COSTS OFF) SELECT bitbm25.highlight(body) FROM posts WHERE bod
 
 ## Errors
 
-`score-unbound`, `leaf-unbound` when called outside the plan the planner wrote them into. `index-not-found` when `match_bound` gets an oid that names nothing; `not-a-bitbm25-index` when it names another relation.
+`score-unbound` (the score twins), `leaf-unbound` when called outside the plan the planner wrote them into. `index-not-found` when `match_bound` gets an oid that names nothing; `not-a-bitbm25-index` when it names another relation.

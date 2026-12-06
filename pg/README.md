@@ -157,6 +157,11 @@ Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
   ranges.
 - `bitbm25.explain_query(index, query, field)`, `bitbm25.index_info(index)` (and `_text` twins),
   `bitbm25.explain_error(id)`: inspection for people and agents.
+- `bitbm25.score(ctid, dense_ratio, k1, b, term_add, term_replace)`: TIN's scoring controls
+  (dense and stop-word terms elided, per-call BM25 parameters, terms added or replaced); matching
+  never changes. `bitbm25.max_score(ctid)`, `bitbm25.explain_score(ctid)` and
+  `bitbm25.score_inspect(index, query)` follow the relation's scoring policy.
+- `bitbm25.more_like_this(index, document)`: ParadeDB's, as TINQL for a `==>`.
 
 ## Index options
 
@@ -168,6 +173,7 @@ Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
 | `max_mutable_segment_size` | bytes, at least 131072 | 4194304 |
 | `dead_percent_threshold` | 0 to 1 | 0.2 |
 | `engine_tuning` | the engine's build knobs, for experiments | empty |
+| `score_stop_words` | comma-separated terms `score(ctid, dense_ratio => ..)` leaves out (stored terms, never analyzed; `ALTER INDEX ... SET` takes effect without a rebuild) | none |
 
 The defaults are TIN's default analysis. After `ALTER INDEX ... SET` changes `k1`, `b` or an
 analysis option, queries fail with `run REINDEX after changing k1, b or analysis options` until the

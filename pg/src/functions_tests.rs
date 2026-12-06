@@ -1095,6 +1095,33 @@ mod tests {
         assert_eq!(the_cat, cat);
     }
 
+    // ---- Part B, Task B4: declarations ----
+
+    #[pg_test]
+    fn score_signature() {
+        let has = |sig: &str| runs(&format!("SELECT (to_regprocedure('{sig}') IS NOT NULL)::text")) == "true";
+        assert!(has("bitbm25.score(tid,real,real,real,text[],text[])"));
+        assert!(!has("bitbm25.score(tid)"), "one signature: a plain score(ctid) takes the defaults");
+        for sig in [
+            "bitbm25.score_bound(tid,bigint)",
+            "bitbm25.score_variant_bound(tid,bigint,integer)",
+            "bitbm25.max_score(tid)",
+            "bitbm25.max_score_bound(tid,bigint)",
+            "bitbm25.explain_score(tid)",
+            "bitbm25.explain_score_bound(tid,bigint,integer)",
+            "bitbm25.score_inspect(regclass,text,real,text[],text[],text,text[])",
+            "bitbm25.more_like_this(regclass,text,text,text[],integer,integer,integer,integer,integer,integer,real,text[])",
+            "bitbm25.more_like_this(regclass,jsonb,text,text[],integer,integer,integer,integer,integer,integer,real,text[])",
+        ] {
+            assert!(has(sig), "{sig}");
+        }
+        // a plain call is bound with its defaults dropped: score_bound(ctid, K), two arguments
+        bound_tables();
+        let plan: String = Spi::connect(|c| c.select("EXPLAIN (VERBOSE, COSTS OFF) SELECT bitbm25.score(ctid) FROM docs WHERE body ==> 'apple'", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"));
+        assert!(plan.contains("bitbm25.score_bound(ctid, '") && plan.contains("'::bigint)"), "{plan}");
+        assert_eq!(floats("SELECT bitbm25.score(ctid) FROM docs WHERE body ==> 'apple'").len(), 1);
+    }
+
     /// Plans `sql` (its `$n` typed by `types`, type names) in an internal subtransaction and
     /// returns the highlight binding decisions planning recorded, and the error if one stopped it
     /// (ruling R29).

@@ -126,10 +126,20 @@ mod bitbm25 {
     }
 
     /// The row's exact BM25 score for the `==>` on its table; only valid in a bitbm25 scan, and NULL
-    /// for a row rechecked after a concurrent update.
+    /// for a row rechecked after a concurrent update. The options (TIN's) score it under another
+    /// policy: dense terms elided, other `k1`/`b`, terms added or replaced. One signature: a plain
+    /// `score(ctid)` takes the defaults, which the planner drops when it binds the call.
     #[pg_extern(stable, parallel_unsafe)]
-    fn score(tid: pg_sys::ItemPointerData) -> Option<f32> {
-        crate::scan::exec::score(tid)
+    fn score(
+        tid: Option<pg_sys::ItemPointerData>,
+        dense_ratio: default!(Option<f32>, "NULL"),
+        k1: default!(Option<f32>, "NULL"),
+        b: default!(Option<f32>, "NULL"),
+        term_add: default!(Option<pgrx::Array<&str>>, "NULL"),
+        term_replace: default!(Option<pgrx::Array<&str>>, "NULL"),
+    ) -> Option<f32> {
+        let _ = (dense_ratio, k1, b, term_add, term_replace); // bound by the planner, never read here
+        crate::scan::exec::score(tid?)
     }
 
     /// `bitbm25.score(t.ctid)` bound by the planner to the scan of `t` (key `k`): internal; the
@@ -137,6 +147,100 @@ mod bitbm25 {
     #[pg_extern(stable, parallel_unsafe)]
     fn score_bound(tid: pg_sys::ItemPointerData, k: i64) -> Option<f32> {
         crate::scan::exec::score_bound(tid, k)
+    }
+
+    /// `bitbm25.score(t.ctid, <options>)` bound to the scan of `t` (key `k`), its options the
+    /// scan's variant `v`: internal.
+    #[pg_extern(stable, parallel_unsafe)]
+    fn score_variant_bound(tid: pg_sys::ItemPointerData, k: i64, v: i32) -> Option<f32> {
+        let _ = (k, v);
+        crate::scan::exec::score(tid) // nothing binds it yet (Task B5)
+    }
+
+    /// The highest score of the relation's scoring policy among the rows its `==>` matches.
+    #[pg_extern(stable, parallel_unsafe)]
+    fn max_score(tid: pg_sys::ItemPointerData) -> Option<f32> {
+        crate::scan::exec::score(tid) // bound from Task B5
+    }
+
+    /// `bitbm25.max_score(t.ctid)` bound to the scan of `t` (key `k`): internal.
+    #[pg_extern(stable, parallel_unsafe)]
+    fn max_score_bound(tid: pg_sys::ItemPointerData, k: i64) -> Option<f32> {
+        let _ = k;
+        crate::scan::exec::score(tid) // nothing binds it yet (Task B6)
+    }
+
+    /// How the row's score adds up: each leaf's terms with their BM25 inputs and contributions.
+    #[pg_extern(stable, parallel_unsafe)]
+    fn explain_score(tid: pg_sys::ItemPointerData) -> Option<pgrx::JsonB> {
+        crate::scan::exec::score(tid).map(|_| unreachable!()) // bound from Task B5
+    }
+
+    /// `bitbm25.explain_score(t.ctid)` bound to the scan of `t` (key `k`), the policy of variant
+    /// `v` (-1: the default policy): internal.
+    #[pg_extern(stable, parallel_unsafe)]
+    fn explain_score_bound(tid: pg_sys::ItemPointerData, k: i64, v: i32) -> Option<pgrx::JsonB> {
+        let _ = (k, v);
+        crate::scan::exec::score(tid).map(|_| unreachable!()) // nothing binds it yet (Task B7)
+    }
+
+    /// The terms a `score` call with these options would score for `query` on the field, and their
+    /// weights, without scanning.
+    #[pg_extern(stable, parallel_safe)]
+    fn score_inspect(
+        index: pgrx::PgRelation,
+        query: &str,
+        dense_ratio: default!(Option<f32>, "NULL"),
+        term_add: default!(Option<pgrx::Array<&str>>, "NULL"),
+        term_replace: default!(Option<pgrx::Array<&str>>, "NULL"),
+        field: default!(Option<&str>, "NULL"),
+        path: default!(Option<pgrx::Array<&str>>, "NULL"),
+    ) -> TableIterator<'static, (name!(term, String), name!(weight, f32))> {
+        let _ = (index, query, dense_ratio, term_add, term_replace, field, path);
+        crate::functions::not_supported_yet("bitbm25.score_inspect") // Task B7
+    }
+
+    /// A TINQL query of the document's most characteristic terms (ParadeDB's `more_like_this`).
+    #[pg_extern(stable, parallel_safe, name = "more_like_this")]
+    #[allow(clippy::too_many_arguments)]
+    fn more_like_this_text(
+        index: pgrx::PgRelation,
+        document: Option<&str>,
+        field: default!(Option<&str>, "NULL"),
+        path: default!(Option<pgrx::Array<&str>>, "NULL"),
+        min_term_frequency: default!(Option<i32>, 1),
+        min_doc_frequency: default!(Option<i32>, 1),
+        max_doc_frequency: default!(Option<i32>, "NULL"),
+        max_query_terms: default!(Option<i32>, 25),
+        min_word_length: default!(Option<i32>, 0),
+        max_word_length: default!(Option<i32>, "NULL"),
+        boost_factor: default!(Option<f32>, 1.0),
+        stopwords: default!(Option<pgrx::Array<&str>>, "NULL"),
+    ) -> Option<String> {
+        let _ = (index, document, field, path, min_term_frequency, min_doc_frequency, max_doc_frequency, max_query_terms, min_word_length, max_word_length, boost_factor, stopwords);
+        crate::functions::not_supported_yet("bitbm25.more_like_this") // Task B8
+    }
+
+    /// `more_like_this` over several fields: `{"field": "text", ..}` in, `{"field": "<tinql>", ..}`
+    /// out, the terms selected together.
+    #[pg_extern(stable, parallel_safe, name = "more_like_this")]
+    #[allow(clippy::too_many_arguments)]
+    fn more_like_this_jsonb(
+        index: pgrx::PgRelation,
+        document: Option<pgrx::JsonB>,
+        field: default!(Option<&str>, "NULL"),
+        path: default!(Option<pgrx::Array<&str>>, "NULL"),
+        min_term_frequency: default!(Option<i32>, 1),
+        min_doc_frequency: default!(Option<i32>, 1),
+        max_doc_frequency: default!(Option<i32>, "NULL"),
+        max_query_terms: default!(Option<i32>, 25),
+        min_word_length: default!(Option<i32>, 0),
+        max_word_length: default!(Option<i32>, "NULL"),
+        boost_factor: default!(Option<f32>, 1.0),
+        stopwords: default!(Option<pgrx::Array<&str>>, "NULL"),
+    ) -> Option<pgrx::JsonB> {
+        let _ = (index, document, field, path, min_term_frequency, min_doc_frequency, max_doc_frequency, max_query_terms, min_word_length, max_word_length, boost_factor, stopwords);
+        crate::functions::not_supported_yet("bitbm25.more_like_this") // Task B8
     }
 
     /// A `==>`'s value for the current row of the scan with key `s` (leaf `i`): internal; the

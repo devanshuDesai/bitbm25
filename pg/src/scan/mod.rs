@@ -78,8 +78,9 @@ pub(crate) fn match_operators() -> Option<MatchOps> {
     }
 }
 
-/// `bitbm25.score(tid)`'s oid; None for a role that may not use schema bitbm25 (it cannot call
-/// the function, and the qualified lookup would raise "permission denied" for its every query).
+/// `bitbm25.score(tid, real, real, real, text[], text[])`'s oid; None for a role that may not use
+/// schema bitbm25 (it cannot call the function, and the qualified lookup would raise "permission
+/// denied" for its every query).
 pub(crate) fn score_function() -> Option<pg_sys::Oid> {
     cached(c"score_function", score_function_uncached)
 }
@@ -96,8 +97,8 @@ fn score_function_uncached() -> Option<pg_sys::Oid> {
         let mut names = pgrx::PgList::<pg_sys::Node>::new();
         names.push(pg_sys::makeString(c"bitbm25".as_ptr() as *mut _).cast());
         names.push(pg_sys::makeString(c"score".as_ptr() as *mut _).cast());
-        let mut tid = pg_sys::TIDOID;
-        pg_sys::LookupFuncName(names.as_ptr(), 1, &mut tid, true)
+        let args = [pg_sys::TIDOID, pg_sys::FLOAT4OID, pg_sys::FLOAT4OID, pg_sys::FLOAT4OID, pg_sys::TEXTARRAYOID, pg_sys::TEXTARRAYOID];
+        pg_sys::LookupFuncName(names.as_ptr(), args.len() as i32, args.as_ptr(), true)
     };
     (oid != pg_sys::InvalidOid).then_some(oid)
 }

@@ -1,0 +1,35 @@
+# bitbm25.explain_score
+
+## Signature
+
+```sql
+bitbm25.explain_score(tid) RETURNS jsonb
+```
+
+STABLE, PARALLEL UNSAFE.
+
+## Arguments
+
+- `tid`: the row's `ctid`, of a table a `==>` searches.
+
+## Returns
+
+How the row's score (the relation's scoring policy, with the fields' own `k1` and `b`) adds up:
+
+```
+{"value": <the score>, "sum": <the f64 sum>, "arithmetic": "f64 reference",
+ "leaves": [{"field", "query", "weighting", "truth", "terms": [{"term", "weight", "tf", "length",
+             "avglen", "n", "df", "idf", "k1", "b", "contribution"}], "sum"}, ..]}
+```
+
+One entry per leaf of the scan's predicate, in its order: a constant-score leaf has `"constant"` and no terms; a `bitbm25.disjunction_max` child says `"taken"` (only the best child holding a TRUE leaf counts); `term_add`/`term_replace` terms are a leaf of their own (`"pseudo": true`). `sum` is the sum of what is shown, computed in `f64` and rounded once to `value`. Keys may be added, as ParadeDB says of its own.
+
+## Example
+
+```sql
+SELECT id, bitbm25.explain_score(ctid) FROM posts WHERE body ==> 'apple pie' ORDER BY bitbm25.score(ctid) DESC LIMIT 3;
+```
+
+## Errors
+
+`score-unbound` outside a bitbm25 scan of the row's table; `score-without-search` when the table has no `==>`.

@@ -7,6 +7,13 @@ use pgrx::{FromDatum, IntoDatum, PgRelation};
 
 use crate::diag::Diag;
 
+/// A part-B function or form whose body lands in a later task.
+pub(crate) fn not_supported_yet(what: &str) -> ! {
+    Diag::new("not-supported-yet", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("{what} is not supported yet"))
+        .hint("Rewrite the statement without the construct the message names.")
+        .raise()
+}
+
 /// The analysis options a function takes as arguments (ruling R24), in their argument order:
 /// TIN's `tin.tokenize` options, then Analysis's.
 pub(crate) const ANALYSIS_ARGS: [&str; 23] = [

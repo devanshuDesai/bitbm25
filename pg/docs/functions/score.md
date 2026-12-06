@@ -3,7 +3,8 @@
 ## Signature
 
 ```sql
-bitbm25.score(tid) RETURNS real
+bitbm25.score(tid, dense_ratio real DEFAULT NULL, k1 real DEFAULT NULL, b real DEFAULT NULL,
+              term_add text[] DEFAULT NULL, term_replace text[] DEFAULT NULL) RETURNS real
 ```
 
 STABLE, PARALLEL UNSAFE.
@@ -11,17 +12,27 @@ STABLE, PARALLEL UNSAFE.
 ## Arguments
 
 - `tid`: the row's `ctid`, of a table a `==>` searches.
+- `dense_ratio` (finite, at least 0): a term is dense when its document frequency in its field is at least `dense_ratio` times the field's rows; a dense term contributes nothing unless the query pins it (an explicit `^`, `^1.0` included) or `term_add` names it. With `dense_ratio` given, the index's `score_stop_words` contribute nothing either. `dense_ratio > 1` elides nothing but the stop words. `bitbm25.score(ctid, dense_ratio => 0.1)` is TIN's default `tin.score`; NULL (the default) elides nothing, TIN's `tin.full_score`.
+- `k1` (0 to 10000), `b` (0 to 1): BM25's parameters for this call, for every field it scores; NULL takes each field's own.
+- `term_add`: texts analyzed with each scored field's index analyzer; a term a leaf already scores keeps its weight and is pinned, any other is added with weight 1, counted once per row where some leaf on that field holds.
+- `term_replace`: the same texts in place of the field's own scored terms.
+
+Options are constants or `$n` parameters, evaluated once per execution. `dense_ratio`, `term_add` and `term_replace` must be written identically in every `score` call on one relation (they are its scoring policy); `k1` and `b` may differ per call. Matching never changes: only the score does.
 
 ## Returns
 
-The row's exact BM25 score for the `==>` on its table: the sum of the BM25 scores of the leaves the row satisfies, each with its own field's statistics (the whole index's, rows hidden by row-level security included). NULL for a row rechecked after a concurrent update (READ COMMITTED).
+The row's exact BM25 score for the `==>` on its table: the sum of the BM25 scores of the leaves the row satisfies, each with its own field's statistics (the whole index's, rows hidden by row-level security included). NULL for a row rechecked after a concurrent update (READ COMMITTED). A row with no scored term left scores exactly 0.
+
+A plain call and a `dense_ratio`-only call with the fields' own `k1` and `b` are the scan's own score: `ORDER BY` it is pruned (the index stops early). Other options rescore each returned row (an analysis of its text) and sort above the scan.
 
 ## Example
 
 ```sql
 SELECT id, bitbm25.score(ctid) AS s FROM posts WHERE body ==> 'apple pie' ORDER BY s DESC LIMIT 10;
+SELECT id FROM posts WHERE body ==> 'the apple pie' ORDER BY bitbm25.score(ctid, dense_ratio => 0.1) DESC LIMIT 10;
+SELECT id, bitbm25.score(ctid, k1 => 2.0) FROM posts WHERE body ==> 'apple pie';
 ```
 
 ## Errors
 
-`score-unbound` outside a bitbm25 scan of the row's table; `score-without-search` when the table has no `==>`.
+`score-unbound` outside a bitbm25 scan of the row's table; `score-without-search` when the table has no `==>`; `score-option-out-of-range`, `score-option-conflict` (`term_add` with `term_replace`, or either beside `bitbm25.disjunction_max`), `score-option-not-constant`, `score-options-differ`.
