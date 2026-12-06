@@ -223,7 +223,7 @@ impl FieldDesc {
     }
 
     /// The engine's spec of a field with these settings.
-    fn spec(&self) -> FieldSpec {
+    pub(crate) fn spec(&self) -> FieldSpec {
         let parse = |a: &str| a.parse::<bitbm25::Analyzer>().unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         let mut s = FieldSpec::new(parse(&self.analyzer));
         s.search_analyzer = (!self.search_analyzer.is_empty()).then(|| parse(&self.search_analyzer));

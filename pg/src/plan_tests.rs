@@ -91,11 +91,16 @@ mod tests {
         assert_eq!(planned("SELECT * FROM t WHERE NOT (body ==> 'apple')"), "And(Not(Leaf 0))");
     }
 
-    #[pg_test(error = "query text from another table is not supported yet")]
-    fn query_from_another_table() {
+    /// Query text from another table plans (query shape: `match_bound`) and returns each text's
+    /// rows as the constant query does.
+    #[pg_test]
+    fn query_from_another_table_plans() {
         setup();
-        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body); CREATE TABLE q (txt text)").unwrap();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body); CREATE TABLE q (txt text); INSERT INTO q VALUES ('apple'), ('3'), (NULL)").unwrap();
         plan("SELECT * FROM t, q WHERE t.body ==> q.txt");
+        let n = Spi::get_one::<i64>("SELECT count(*) FROM t, q WHERE t.body ==> q.txt").unwrap().unwrap();
+        let want = Spi::get_one::<i64>("SELECT (SELECT count(*) FROM t WHERE body ==> 'apple') + (SELECT count(*) FROM t WHERE body ==> '3')").unwrap().unwrap();
+        assert_eq!((n, want), (11, 11));
     }
 
     /// Two scored scans in one query plan, each with its own binding (Task 7).

@@ -249,6 +249,23 @@ unsafe fn field_settings(index: *mut pg_sys::IndexOptInfo, left: *mut pg_sys::No
     }
 }
 
+/// Raises `index-settings-conflict` unless every index of `indexes` holds `left` with the same
+/// settings (a `==>` bound to one of them must mean what it means on any).
+pub(crate) unsafe fn check_same_settings(indexes: &[*mut pg_sys::IndexOptInfo], left: *mut pg_sys::Node) {
+    // SAFETY: the planner's index infos.
+    unsafe {
+        let Some(&first) = indexes.first() else { return };
+        let s = field_settings(first, left);
+        if let Some(&other) = indexes.iter().find(|&&i| field_settings(i, left) != s) {
+            let mut names = [name_of((*first).indexoid), name_of((*other).indexoid)];
+            names.sort();
+            crate::diag::Diag::new("index-settings-conflict", PgSqlErrorCode::ERRCODE_AMBIGUOUS_PARAMETER, format!("bitbm25 indexes {} and {} hold the searched column with different settings; drop one", names[0], names[1]))
+                .hint(format!("Drop one, or take one out of planning: ALTER INDEX {} SET (retired = true).", names[1]))
+                .raise();
+        }
+    }
+}
+
 /// The index every `==>` of `rel` is answered by (spec "Index choice"): retired indexes and
 /// partial ones whose predicate isn't implied are left out; candidates must agree on each field's
 /// settings; the winner covers every leaf, then the most filters, then the fewest pages, then the
@@ -328,10 +345,9 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         if (*rte).rtekind != pg_sys::RTEKind::RTE_RELATION || (*rel).reloptkind != pg_sys::RelOptKind::RELOPT_BASEREL {
             return;
         }
-        let joins = PgList::<pg_sys::RestrictInfo>::from_pg((*rel).joininfo);
-        if joins.iter_ptr().any(|r| !matches_in((*r).clause.cast(), op).is_empty()) {
-            unsupported("query text from another table");
-        }
+        // a ==> a join node or a filter may evaluate (query text from another relation or the
+        // same row, any ==> in a join clause) is bound to its index first (ruling 26)
+        crate::scan::shape::bind_matches(root, rel, op);
         let restrictions = PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo);
         let leaves: Vec<*mut pg_sys::OpExpr> = restrictions.iter_ptr().flat_map(|r| matches_in((*r).clause.cast(), op)).collect();
         if leaves.is_empty() {

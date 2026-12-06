@@ -14,6 +14,7 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [metapage-full](metapage-full.md) | 54000 | Too many page claims of writers that died are still recorded on the metapage |
 | [not-a-bitbm25-index](not-a-bitbm25-index.md) | 42809 | A bitbm25 function was given a relation that is not a bitbm25 index |
 | [operator-without-index](operator-without-index.md) | 42704 / 0A000 | `==>` is only answered by a bitbm25 index scan: the column has no bitbm25 index, a partial index doesn't cover the query, or `==>` was used outside a WHERE clause |
+| [index-not-found](index-not-found.md) | 42704 | `bitbm25.match_bound` called with an oid that names nothing |
 | [option-invalid](option-invalid.md) | 22023 | An index option was given a value outside its set, or options that don't combine (a stemmer with case_folding = 'preserve') |
 | [option-unsupported](option-unsupported.md) | 0A000 | A TIN index option or value that pg_bitbm25 doesn't support yet |
 | [phrase-needs-positions](phrase-needs-positions.md) | 55000 | A phrase or proximity query on an index built without positions |
@@ -22,7 +23,7 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [query-too-deep](query-too-deep.md) | 54000 | The query nests parentheses deeper than the engine allows |
 | [query-too-many-patterns](query-too-many-patterns.md) | 54000 | Too many wildcard or fuzzy patterns in one query |
 | [query-too-many-terms](query-too-many-terms.md) | 54000 | The query expands to more terms than the engine allows |
-| [query-unsupported](query-unsupported.md) | 0A000 | A query shape pg_bitbm25 doesn't plan yet (for example query text from another table) |
+| [query-unsupported](query-unsupported.md) | 0A000 | A query shape pg_bitbm25 doesn't plan yet (a partitioned table, TABLESAMPLE, ON CONFLICT) |
 | [reindex-required](reindex-required.md) | 55000 | The index's stored format or options differ from what this version or its current options need |
 | [replica-page-reused](replica-page-reused.md) | 40001 | On a standby, replay recycled index pages a running query was reading |
 | [score-without-search](score-without-search.md) | 0A000 | bitbm25 |

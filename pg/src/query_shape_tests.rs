@@ -210,5 +210,192 @@ mod tests {
         assert_eq!(ids(&format!("SELECT id FROM wq WHERE body ==> 'AT LEAST 5000 OF [{list}]'")), Vec::<i32>::new());
         assert_eq!(count(&format!("SELECT count(*) FROM wq WHERE body ==> 'AT LEAST 2 OF [{list}]'")), 2000);
     }
+
+    // ---- Task 14: ==> with query text from a relation (match_bound) ----
+
+    /// authors (50, topics TINQL; the last NULL), posts (2,000; body, title, note) with bitbm25 on
+    /// body and on title, tags (30, label) with bitbm25 on label; ANALYZEd.
+    fn join_tables() {
+        Spi::run(
+            "CREATE TABLE authors (id int, topics text);
+             INSERT INTO authors SELECT g, CASE WHEN g = 50 THEN NULL WHEN g % 3 = 0 THEN 'w' || g % 13 || ' OR w' || g % 7 ELSE 'w' || g % 13 END FROM generate_series(1, 50) g;
+             CREATE TABLE posts (id int, author int, body text, title text, note text);
+             INSERT INTO posts SELECT g, g % 60, CASE WHEN g % 97 = 0 THEN NULL ELSE 'w' || g % 17 || ' w' || (g * 7) % 23 || ' w' || (g * 13) % 31 END, 'w' || g % 11, 'w1' FROM generate_series(1, 2000) g;
+             CREATE INDEX posts_body ON posts USING bitbm25 (body);
+             CREATE INDEX posts_title ON posts USING bitbm25 (title);
+             CREATE TABLE tags (id int, label text);
+             INSERT INTO tags SELECT g, 'w' || g % 11 FROM generate_series(1, 30) g;
+             CREATE INDEX tags_label ON tags USING bitbm25 (label);
+             ANALYZE authors, posts, tags;
+             CREATE TEMP TABLE pm AS SELECT 0 AS a, 0 AS p WHERE false;
+             CREATE TEMP TABLE tm AS SELECT 0 AS t, 0 AS p WHERE false;",
+        )
+        .unwrap();
+        // the reference: each author's text and each tag's label as a constant query
+        let rows: Vec<(i32, Option<String>)> = Spi::connect(|c| c.select("SELECT id, topics FROM authors", None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<String>(2).unwrap())).collect());
+        for (a, t) in rows {
+            if let Some(t) = t {
+                Spi::run(&format!("INSERT INTO pm SELECT {a}, id FROM posts WHERE body ==> {}", pgrx::spi::quote_literal(&t))).unwrap();
+            }
+        }
+        let tags: Vec<(i32, String)> = Spi::connect(|c| c.select("SELECT id, label FROM tags", None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<String>(2).unwrap().unwrap())).collect());
+        for (t, l) in tags {
+            Spi::run(&format!("INSERT INTO tm SELECT {t}, id FROM posts WHERE title ==> {}", pgrx::spi::quote_literal(&l))).unwrap();
+        }
+        // SQL's value of each ==> from the reference: NULL where either side is NULL
+        Spi::run(
+            "CREATE FUNCTION pg_temp.body_m(a int, p int) RETURNS bool LANGUAGE sql STABLE AS
+               $$ SELECT CASE WHEN (SELECT topics FROM authors WHERE id = a) IS NULL OR (SELECT body FROM posts WHERE id = p) IS NULL THEN NULL
+                              ELSE EXISTS (SELECT 1 FROM pm WHERE pm.a = $1 AND pm.p = $2) END $$;
+             CREATE FUNCTION pg_temp.title_m(t int, p int) RETURNS bool LANGUAGE sql STABLE AS
+               $$ SELECT EXISTS (SELECT 1 FROM tm WHERE tm.t = $1 AND tm.p = $2) $$;
+             CREATE FUNCTION pg_temp.title_w1(p int) RETURNS bool LANGUAGE sql STABLE AS
+               $$ SELECT (SELECT title FROM posts WHERE id = p) IN ('w1') $$;",
+        )
+        .unwrap();
+    }
+
+    /// A digest of a query's rows (any columns, NULLs included), order-independent.
+    fn digest(sql: &str) -> String {
+        Spi::get_one::<String>(&format!("SELECT count(*) || ':' || coalesce(md5(string_agg(x::text, ',' ORDER BY x::text)), '') FROM ({sql}) x")).unwrap().unwrap()
+    }
+
+    fn verbose(sql: &str) -> String {
+        Spi::connect(|c| c.select(&format!("EXPLAIN (VERBOSE, COSTS OFF) {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"))
+    }
+
+    #[pg_test]
+    fn join_clause_evaluates_anywhere() {
+        join_tables();
+        for (q, reference) in [
+            ("SELECT a.id, p.id FROM authors a, posts p WHERE p.body ==> a.topics", "SELECT a, p FROM pm"),
+            ("SELECT a.id, p.id FROM authors a JOIN posts p ON p.body ==> a.topics AND p.author = a.id", "SELECT pm.a, pm.p FROM pm JOIN posts ON posts.id = pm.p AND posts.author = pm.a"),
+        ] {
+            assert!(digest(q).starts_with(|c: char| c != '0'), "{q} matches rows");
+            assert_eq!(digest(q), digest(reference), "{q}");
+            assert!(!verbose(q).contains(" ==> "), "{q}: {}", verbose(q));
+        }
+    }
+
+    #[pg_test]
+    fn three_relation_join() {
+        join_tables();
+        let q = "SELECT a.id, p.id, t.id FROM authors a, posts p, tags t WHERE p.body ==> a.topics AND t.label ==> p.title";
+        // t.label ==> p.title: the post's title as the query on the tag's label
+        Spi::run("CREATE TEMP TABLE lm AS SELECT 0 AS t, 0 AS p WHERE false").unwrap();
+        let titles: Vec<String> = Spi::connect(|c| c.select("SELECT DISTINCT title FROM posts", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
+        for t in titles {
+            let lit = pgrx::spi::quote_literal(&t);
+            Spi::run(&format!("INSERT INTO lm SELECT tags.id, posts.id FROM tags, posts WHERE posts.title = {lit} AND tags.id IN (SELECT id FROM tags WHERE label ==> {lit})")).unwrap();
+        }
+        assert_eq!(digest(q), digest("SELECT pm.a, pm.p, lm.t FROM pm JOIN lm ON lm.p = pm.p"));
+        assert!(!verbose(q).contains(" ==> "), "{}", verbose(q));
+    }
+
+    #[pg_test]
+    fn same_row_query_text() {
+        Spi::run(
+            "CREATE TABLE sr (id int, body text, q text); INSERT INTO sr SELECT g, 'w' || g % 5 || ' w' || g % 7, 'w' || g % 3 FROM generate_series(1, 60) g;
+             INSERT INTO sr VALUES (61, 'w1', NULL), (62, NULL, 'w1');
+             CREATE INDEX sr_idx ON sr USING bitbm25 (body)",
+        )
+        .unwrap();
+        let mut want = Vec::new();
+        for (id, q) in Spi::connect(|c| c.select("SELECT id, q FROM sr WHERE q IS NOT NULL", None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<String>(2).unwrap().unwrap())).collect::<Vec<_>>()) {
+            want.extend(ids(&format!("SELECT id FROM sr WHERE id = {id} AND body ==> {}", pgrx::spi::quote_literal(&q))));
+        }
+        want.sort_unstable();
+        assert!(!want.is_empty());
+        assert_eq!(ids("SELECT id FROM sr WHERE body ==> q"), want);
+        Spi::run("SET bitbm25.enable_matcher_scan = off").unwrap();
+        assert_eq!(ids("SELECT id FROM sr WHERE body ==> q"), want);
+        assert!(verbose("SELECT id FROM sr WHERE body ==> q").contains("match_bound"));
+    }
+
+    #[pg_test]
+    fn no_rewrite_without_vars() {
+        join_tables();
+        Spi::run("PREPARE nb(text) AS SELECT id FROM posts WHERE body ==> $1").unwrap();
+        for q in [
+            "SELECT id FROM posts WHERE body ==> 'w1'",
+            "EXECUTE nb('w1')",
+            "SELECT a.id, s.id FROM authors a CROSS JOIN LATERAL (SELECT p.id FROM posts p WHERE p.body ==> a.topics ORDER BY p.id LIMIT 3) s",
+        ] {
+            assert!(!verbose(q).contains("match_bound"), "{q}: {}", verbose(q));
+        }
+    }
+
+    #[pg_test]
+    fn join_clauses_under_every_join_method() {
+        join_tables();
+        for (q, reference) in [
+            ("SELECT p.id, a.id FROM posts p LEFT JOIN authors a ON (p.body ==> a.topics OR p.title ==> 'w1')", "SELECT p.id, a.id FROM posts p LEFT JOIN authors a ON (pg_temp.body_m(a.id, p.id) OR pg_temp.title_w1(p.id))"),
+            ("SELECT p.id, a.id FROM posts p JOIN authors a ON (p.body ==> a.topics OR p.title ==> 'w1')", "SELECT p.id, a.id FROM posts p JOIN authors a ON (pg_temp.body_m(a.id, p.id) OR pg_temp.title_w1(p.id))"),
+            ("SELECT p.id, a.id FROM posts p LEFT JOIN authors a ON a.id = p.author AND p.title ==> 'w1'", "SELECT p.id, a.id FROM posts p LEFT JOIN authors a ON a.id = p.author AND pg_temp.title_w1(p.id)"),
+            ("SELECT p.id FROM posts p WHERE NOT EXISTS (SELECT 1 FROM authors a WHERE a.id = p.author AND p.title ==> 'w1')", "SELECT p.id FROM posts p WHERE NOT EXISTS (SELECT 1 FROM authors a WHERE a.id = p.author AND pg_temp.title_w1(p.id))"),
+            ("SELECT a.id, p.id FROM authors a LEFT JOIN posts p ON (p.body ==> a.topics) IS NOT FALSE", "SELECT a.id, p.id FROM authors a LEFT JOIN posts p ON pg_temp.body_m(a.id, p.id) IS NOT FALSE"),
+            ("SELECT a.id, p.id FROM authors a LEFT JOIN posts p ON CASE WHEN a.id > 10 THEN p.body ==> a.topics END", "SELECT a.id, p.id FROM authors a LEFT JOIN posts p ON CASE WHEN a.id > 10 THEN pg_temp.body_m(a.id, p.id) END"),
+            ("SELECT a.id, p.id, t.id FROM authors a LEFT JOIN posts p ON p.author = a.id LEFT JOIN tags t ON p.title ==> t.label", "SELECT a.id, p.id, t.id FROM authors a LEFT JOIN posts p ON p.author = a.id LEFT JOIN tags t ON pg_temp.title_m(t.id, p.id)"),
+            ("SELECT a.id, p.id FROM authors a LEFT JOIN posts p ON p.author = a.id WHERE p.id IS NULL OR p.body ==> a.topics", "SELECT a.id, p.id FROM authors a LEFT JOIN posts p ON p.author = a.id WHERE p.id IS NULL OR pg_temp.body_m(a.id, p.id)"),
+        ] {
+            let want = digest(reference);
+            for off in ["enable_nestloop", "enable_hashjoin", "enable_mergejoin"] {
+                Spi::run(&format!("SET {off} = off")).unwrap();
+                assert_eq!(digest(q), want, "{off} off: {q}");
+                assert!(!verbose(q).contains(" ==> "), "{off} off: {q}: {}", verbose(q));
+                Spi::run(&format!("RESET {off}")).unwrap();
+            }
+        }
+    }
+
+    #[pg_test]
+    fn without_index_still_raises() {
+        join_tables();
+        let f = fields("SELECT a.id, p.id FROM authors a, posts p WHERE p.note ==> a.topics");
+        assert!(f[3].ends_with("See bitbm25 error operator-without-index."), "{f:?}");
+    }
+
+    #[pg_test]
+    fn cached_plan_replans() {
+        join_tables();
+        Spi::run("SET plan_cache_mode = force_generic_plan; PREPARE cj AS SELECT a.id, p.id FROM authors a, posts p WHERE p.body ==> a.topics").unwrap();
+        Spi::run("EXECUTE cj").unwrap();
+        Spi::run("ALTER INDEX posts_body SET (retired = true)").unwrap();
+        let f = fields("EXECUTE cj");
+        assert!(f[3].ends_with("See bitbm25 error operator-without-index."), "{f:?}");
+    }
+
+    #[pg_test]
+    fn full_join_is_postgres_refusal() {
+        join_tables();
+        let f = fields("SELECT * FROM posts p FULL JOIN authors a ON p.body ==> a.topics");
+        assert_eq!(f[0], "0A000", "{f:?}");
+        assert!(f[1].contains("FULL JOIN is only supported with merge-joinable or hash-joinable join conditions"), "{f:?}");
+    }
+
+    #[pg_test]
+    fn match_bound_estimates() {
+        join_tables();
+        let plan = Spi::get_one::<pgrx::Json>("EXPLAIN (FORMAT JSON) SELECT a.id, p.id FROM authors a, posts p WHERE p.body ==> a.topics").unwrap().unwrap().0;
+        let rows = plan[0]["Plan"]["Plan Rows"].as_f64().unwrap();
+        assert_eq!(rows, (50.0f64 * 2000.0 * 0.005).round(), "{plan}");
+    }
+
+    #[pg_test]
+    fn match_bound_called_directly() {
+        join_tables();
+        Spi::run("CREATE INDEX posts_id ON posts (id)").unwrap();
+        let call = |oid: &str, col: i32| fields(&format!("SELECT bitbm25.match_bound('a', 'a', {oid}, {col}::int2)"));
+        let f = call("'posts_id'::regclass::oid", 1);
+        assert!(f[3].ends_with("See bitbm25 error not-a-bitbm25-index."), "{f:?}");
+        let f = call("0::oid", 1);
+        assert_eq!(f[0], "42704", "{f:?}");
+        assert!(f[3].ends_with("See bitbm25 error index-not-found."), "{f:?}");
+        let f = call("'posts_body'::regclass::oid", 9);
+        assert_eq!(f[0], "22023", "{f:?}");
+        assert!(f[3].ends_with("See bitbm25 error invalid-input."), "{f:?}");
+        assert!(Spi::get_one::<bool>("SELECT bitbm25.match_bound('a', 'a', 'posts_body'::regclass::oid, 1::int2)").unwrap().unwrap());
+        assert!(!Spi::get_one::<bool>("SELECT bitbm25.match_bound('a', 'b', 'posts_body'::regclass::oid, 1::int2)").unwrap().unwrap());
+    }
 }
 

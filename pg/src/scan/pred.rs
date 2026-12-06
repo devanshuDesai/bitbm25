@@ -260,12 +260,12 @@ impl Ctx<'_> {
         // SAFETY: as above.
         unsafe {
             let Some((left, right)) = args2(n) else { return self.residual(n, Rule::Unrecognized) };
+            // a query that can differ per row (a volatile one, or text from a relation the planner
+            // couldn't bind to an index: ruling 26): a residual whose ==> the scan tests per row
             if !pg_sys::pull_varnos(self.root, right).is_null() {
-                crate::diag::Diag::new("query-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "query text from another table is not supported yet")
-                    .hint("Pass the query text as a constant or a parameter; joined query text arrives with the query-shape piece.")
-                    .raise();
+                self.register_nested_leaves(n);
+                return self.residual(n, Rule::Unrecognized);
             }
-            // a query that can differ per row: a residual whose ==> the scan tests per row
             if pg_sys::contain_volatile_functions(right) {
                 self.register_nested_leaves(n);
                 return self.residual(n, Rule::VolatileExpression);
