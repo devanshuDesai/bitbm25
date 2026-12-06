@@ -132,12 +132,26 @@ pub(crate) struct Seg<'a> {
     pub(crate) stop: &'a dyn Fn() -> bool,
     /// The search's counters, if it counts (`Search::with_counters`).
     pub(crate) counters: Option<&'a Cells>,
+    /// With `Search::with_locations`: this segment's part, and where each row that enters a top k
+    /// is recorded.
+    pub(crate) locs: Option<(u32, &'a Locs)>,
 }
+
+/// Where each row that entered a ranking lies, by id (`Search::with_locations`).
+pub(crate) type Locs = std::cell::RefCell<std::collections::HashMap<u64, crate::RowRef>>;
 
 impl Seg<'_> {
     #[inline(always)]
     fn tally(&self, f: impl FnOnce(&Cells)) {
         tally(self.counters, f)
+    }
+
+    /// Records where row `row` (id `id`), which entered a ranking, lies: with locations.
+    #[inline(always)]
+    fn locate(&self, id: u64, row: u32) {
+        if let Some((part, l)) = self.locs {
+            l.borrow_mut().insert(id, crate::RowRef { part, row });
+        }
     }
 }
 
@@ -605,10 +619,27 @@ impl<'a, 's> Scan<'a, 's> {
     #[cfg_attr(not(feature = "prof"), inline)]
     fn push_rows(&self, b: u32, mut rows: u64, top: &mut TopK) {
         self.seg.tally(|c| c.scored(rows));
+        if self.seg.locs.is_some() {
+            return self.push_located(b, rows, top);
+        }
         while rows != 0 {
             let r = rows.trailing_zeros();
             rows &= rows - 1;
             top.push(self.seg.idx.id((b << SHIFT | r) as usize), self.score(b, r));
+        }
+    }
+
+    /// `push_rows`, recording where each row that enters the top k lies.
+    #[inline(never)]
+    fn push_located(&self, b: u32, mut rows: u64, top: &mut TopK) {
+        while rows != 0 {
+            let row = b << SHIFT | rows.trailing_zeros();
+            rows &= rows - 1;
+            let (id, score) = (self.seg.idx.id(row as usize), self.score(b, row & 63));
+            if top.takes(id, score) {
+                self.seg.locate(id, row);
+                top.push(id, score);
+            }
         }
     }
 
@@ -1048,6 +1079,7 @@ impl<'a, 's> Scan<'a, 's> {
             rows &= rows - 1;
             let (id, score) = (idx.id((b << SHIFT | r) as usize), self.score(b, r));
             if top.takes(id, score) && phrases.iter().all(|p| self.adjacent(b, 1 << r, p) != 0) {
+                seg.locate(id, b << SHIFT | r);
                 top.push(id, score);
             }
         }
@@ -1691,7 +1723,7 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
     if let (Ranker::Score(top), None, Some(w)) = (&mut ranker, &truths, union_weights(plan)) {
         let terms: Vec<Option<QTerm>> = seg.terms.iter().zip(&w).map(|(t, &w)| t.as_ref().map(|t| QTerm { p: t.p, idf: t.idf * w as f32 })).collect();
         let field_of: Vec<u16> = plan.terms.iter().map(|t| t.0).collect();
-        let one = Seg { idx: seg.idx, del: seg.del, st: seg.st, terms: &terms, n_pos: terms.len(), field: 0, keep: None, stop: seg.stop, multi: Some((&field_of, fields)), counters: seg.counters };
+        let one = Seg { idx: seg.idx, del: seg.del, st: seg.st, terms: &terms, n_pos: terms.len(), field: 0, keep: None, stop: seg.stop, multi: Some((&field_of, fields)), counters: seg.counters, locs: seg.locs };
         return run(&one, &Shape::Any, &mut Sink::Top { top, prune });
     }
     let shape = Shape::Any;
@@ -1931,6 +1963,7 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
                     }
                 };
                 if kept {
+                    seg.locate(id, b << SHIFT | r);
                     if let Some(t) = truths.as_deref_mut() {
                         let lt = s.leaf_tri.borrow();
                         t.insert(id, lt.iter().map(|x| if x.t >> r & 1 == 1 { crate::Truth::True } else if x.u >> r & 1 == 1 { crate::Truth::Unknown } else { crate::Truth::False }).collect());

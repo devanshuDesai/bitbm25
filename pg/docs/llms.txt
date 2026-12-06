@@ -121,6 +121,7 @@
 - [tinql-wildcard-in-range](errors/tinql-wildcard-in-range.md): A wildcard in a bound of `A TO B`
 - [tokenize-options-with-index](errors/tokenize-options-with-index.md): `bitbm25.tokenize` got an index and analysis options together
 - [value-out-of-range](errors/value-out-of-range.md): A value is outside the range its kind holds
+- [values-without-locations](errors/values-without-locations.md): Covered values asked of a cursor whose search keeps no row locations: a bug in pg_bitbm25
 - [weight-out-of-range](errors/weight-out-of-range.md): A query weight is not finite or out of range
 
 ## Agent skill

@@ -2,8 +2,13 @@
 //! the engine's accessors for the host — scan counters, a cursor's buffered hits and sized first
 //! refill, row locations and covered values — through the public API.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::ops::ControlFlow;
+use std::sync::Arc;
+
 use bitbm25::oracle;
-use bitbm25::{AllVisible, Agg, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, FieldSpec, Filter, Part, Pred, Query, ScanCounters, Schema, SchemaId, Search, Segment, TextValue, Value, Weighting};
+use bitbm25::{AllVisible, Agg, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, Decimal, FieldSpec, Filter, Part, Pred, Query, RowRef, ScanCounters, Schema, SchemaId, Search, Segment, SortKey, TextValue, Value, Weighting};
 
 fn schema() -> Schema {
     let mut f = FieldSpec::new(Analyzer::whitespace());
@@ -130,5 +135,234 @@ mod counters {
             ran += 1;
         }
         assert!(ran >= 40, "{ran} of 50 queries ran");
+    }
+}
+
+mod accessors {
+    use super::*;
+
+    /// `n` rows all matching `a`, lengths varying so scores differ, `n` = the id mod 97.
+    fn many(n: usize) -> Vec<Part> {
+        let texts: Vec<String> = (0..n).map(|i| format!("a{}", " x".repeat(i % 7))).collect();
+        let rows: Vec<(&str, Option<i64>)> = texts.iter().enumerate().map(|(i, t)| (t.as_str(), Some(i as i64 % 97))).collect();
+        vec![part(seg(&rows))]
+    }
+
+    fn a() -> Query {
+        Query::Term("a".into())
+    }
+
+    #[test]
+    fn buffered_never_refills() {
+        let mut c = Search::new(many(1000), a()).unwrap().with_counters().cursor();
+        for _ in 0..3 {
+            c.next().unwrap().unwrap();
+        }
+        assert_eq!(c.buffered(), 7);
+        assert_eq!(c.counters().searches, 1);
+        assert_eq!(c.buffered(), 7, "asking twice reads nothing");
+        assert_eq!(c.counters().searches, 1);
+    }
+
+    #[test]
+    fn cursor_from_first_refill() {
+        let pull = |c: bitbm25::Cursor, n: usize| -> (Vec<(u64, f32)>, u64) {
+            let mut c = c;
+            let hits: Vec<(u64, f32)> = c.by_ref().take(n).map(|r| r.unwrap()).collect();
+            (hits, c.counters().searches)
+        };
+        let search = || Search::new(many(1000), a()).unwrap().with_counters();
+        let (plain, n) = pull(search().cursor(), 100);
+        assert_eq!(n, 5, "10, 20, 40, 80, 160");
+        let (sized, n) = pull(search().cursor_from(100), 100);
+        assert_eq!(n, 1);
+        assert_eq!(bits(&plain), bits(&sized));
+        let (more, n) = pull(search().cursor_from(100), 101);
+        assert_eq!(n, 2);
+        assert_eq!(bits(&more[..100]), bits(&plain));
+        // a column-ordered cursor (refills by tuple)
+        let ordered = || search().order(vec![SortKey::Column { col: 0, desc: false, nulls_first: false }]).unwrap();
+        let (by_col, n) = pull(ordered().cursor_from(100), 100);
+        assert_eq!(n, 1);
+        let (want, _) = pull(ordered().cursor(), 100);
+        assert_eq!(bits(&by_col), bits(&want));
+        // a first refill of 0 still yields
+        assert_eq!(pull(search().cursor_from(0), 3).0.len(), 3);
+    }
+
+    fn typed_schema(cols: usize) -> Schema {
+        let kinds = [ColumnKind::Int, ColumnKind::Keyword, ColumnKind::Float, ColumnKind::Numeric { scale: 2 }, ColumnKind::Bool, ColumnKind::Date, ColumnKind::Timestamp, ColumnKind::Uuid];
+        Schema::new(SchemaId { base: 9, paths: cols as u32 }, vec![FieldSpec::new(Analyzer::whitespace())], kinds[..cols].iter().map(|k| ColumnSpec::new(k.clone(), false)).collect())
+    }
+
+    fn typed_row(i: u64) -> Vec<Value<'static>> {
+        let null = |v: Value<'static>| if i % 5 == 4 { Value::Null } else { v };
+        let float = match i % 7 {
+            0 => -0.0,
+            1 => f64::NAN,
+            2 => f64::INFINITY,
+            _ => i as f64 / 3.0,
+        };
+        vec![
+            null(Value::Int(i as i64 - 50)),
+            null(Value::Keyword(Cow::Owned(format!("k{}", i % 13).into_bytes()))),
+            null(Value::Float(float)),
+            null(Value::Numeric(Decimal::Finite { digits: i as i128 * 7 - 300, scale: 2 })),
+            null(Value::Bool(i % 2 == 0)),
+            null(Value::Date(i as i32 * 30 - 1000)),
+            null(Value::Time(i as i64 * 3_600_000_000)),
+            null(Value::Uuid([i as u8; 16])),
+        ]
+    }
+
+    fn typed_part(s: &Schema, ids: std::ops::Range<u64>) -> Part {
+        let mut o = BuildOptions::default();
+        o.schema = Some(s.clone());
+        let mut b = Builder::new(o).unwrap();
+        for i in ids {
+            let text = format!("a{}", " x".repeat(i as usize % 5));
+            b.add_row(i, &[Some(TextValue::One(&text))], &typed_row(i)[..s.columns.len()]).unwrap();
+        }
+        part(b.finish().unwrap())
+    }
+
+    /// Equal as stored: floats by bits (`-0.0` kept), any NaN as the one NaN.
+    fn same(got: &Value<'static>, want: &Value<'static>) -> bool {
+        match (got, want) {
+            (Value::Float(g), Value::Float(w)) if w.is_nan() => g.is_nan(),
+            (Value::Float(g), Value::Float(w)) => g.to_bits() == w.to_bits(),
+            _ => got == want,
+        }
+    }
+
+    fn check(id: u64, got: &[Value<'static>], want: &[Value<'static>]) {
+        assert_eq!(got.len(), want.len(), "row {id}");
+        for (c, (g, w)) in got.iter().zip(want).enumerate() {
+            assert!(same(g, w), "row {id} column {c}: {g:?}, want {w:?}");
+        }
+    }
+
+    const ALL: [u16; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+
+    #[test]
+    fn values_equal_rows() {
+        let s = typed_schema(8);
+        let mut c = Search::new(vec![typed_part(&s, 0..300)], a()).unwrap().with_locations().cursor();
+        let mut n = 0;
+        while let Some(hit) = c.next() {
+            let (id, _) = hit.unwrap();
+            check(id, &c.values(&ALL).unwrap(), &typed_row(id));
+            let at = c.row_ref().expect("a location");
+            check(id, &c.values_at(at, &ALL).unwrap(), &typed_row(id));
+            check(id, &c.values(&[6, 0]).unwrap(), &[typed_row(id)[6].clone(), typed_row(id)[0].clone()]);
+            n += 1;
+        }
+        assert_eq!(n, 300, "every row, through several refills");
+    }
+
+    #[test]
+    fn values_across_parts() {
+        // the older part was built before column 1 existed
+        let (old, new) = (typed_schema(1), typed_schema(2));
+        let parts = vec![typed_part(&old, 0..100), typed_part(&new, 100..200)];
+        let mut c = Search::in_schema(Arc::new(new), parts, a()).unwrap().with_locations().cursor();
+        let mut n = 0;
+        while let Some(hit) = c.next() {
+            let (id, _) = hit.unwrap();
+            let want = if id < 100 { vec![typed_row(id)[0].clone(), Value::Null] } else { typed_row(id)[..2].to_vec() };
+            check(id, &c.values(&[0, 1]).unwrap(), &want);
+            n += 1;
+        }
+        assert_eq!(n, 200);
+    }
+
+    #[test]
+    fn values_without_locations_refused() {
+        let mut c = Search::new(many(20), a()).unwrap().cursor();
+        c.next().unwrap().unwrap();
+        let e = c.values(&[0]).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        match bitbm25::diagnostic(&e) {
+            Some(bitbm25::Diagnostic::Refused { id, .. }) => assert_eq!(*id, "values-without-locations"),
+            d => panic!("{d:?}"),
+        }
+        assert_eq!(c.row_ref(), None);
+    }
+
+    #[test]
+    fn for_each_at_locations() {
+        let s = typed_schema(8);
+        let parts = vec![typed_part(&s, 0..150), typed_part(&s, 150..300)];
+        let search = Search::new(parts, Pred::And(vec![leaf("a"), Pred::Filter(Filter::Cmp { col: 4, op: CmpOp::Eq, value: Value::Bool(true) })])).unwrap();
+        let mut seen: HashMap<u64, RowRef> = HashMap::new();
+        search
+            .for_each_at(|id, at| {
+                assert!(seen.insert(id, at).is_none(), "{id} twice");
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(seen.len() as u64, search.count(&mut AllVisible).unwrap());
+        let mut c = search.clone().with_locations().cursor();
+        while let Some(hit) = c.next() {
+            let (id, _) = hit.unwrap();
+            check(id, &search.values_at(seen[&id], &ALL).unwrap(), &typed_row(id));
+            check(id, &c.values(&ALL).unwrap(), &typed_row(id));
+        }
+        // Break stops it
+        let mut n = 0;
+        search
+            .for_each_at(|_, _| {
+                n += 1;
+                if n == 5 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+            })
+            .unwrap();
+        assert_eq!(n, 5);
+    }
+
+    #[test]
+    fn locations_leave_answers() {
+        let docs = oracle::corpus(5000, 7, 30);
+        let build = |range: std::ops::Range<usize>| {
+            let mut o = BuildOptions::default();
+            o.schema = Some(schema());
+            let mut b = Builder::new(o).unwrap();
+            for i in range {
+                b.add_row(i as u64, &[Some(TextValue::One(&docs[i]))], &[Value::Int(i as i64 % 17)]).unwrap();
+            }
+            part(b.finish().unwrap())
+        };
+        let parts = vec![build(0..2500), build(2500..5000)];
+        let mut ran = 0;
+        for q in 0..50 {
+            let query = oracle::random_query(11 + q, 2);
+            let one = Pred::Leaf { field: 0, query: query.clone(), weight: Weighting::Bm25 };
+            // the general path: an OR with a filter is no fused leaf
+            let tree = Pred::Or(vec![one.clone(), Pred::Filter(Filter::Cmp { col: 0, op: CmpOp::Eq, value: Value::Int(3) })]);
+            for (p, ordered) in [(one, false), (tree.clone(), false), (tree, true)] {
+                let Ok(plain) = Search::new(parts.clone(), p.clone()) else { continue };
+                let order = |s: Search| if ordered { s.order(vec![SortKey::Column { col: 0, desc: true, nulls_first: false }, SortKey::Score]).unwrap() } else { s };
+                let take = |s: Search| -> Vec<(u64, f32)> { order(s).cursor().take(30).map(|r| r.unwrap()).collect() };
+                let located = Search::new(parts.clone(), p.clone()).unwrap().with_locations();
+                assert_eq!(bits(&take(plain)), bits(&take(located.clone())), "{p:?} ordered {ordered}");
+                let mut c = order(located).cursor();
+                for _ in 0..30 {
+                    let Some(hit) = c.next() else { break };
+                    let (id, _) = hit.unwrap();
+                    assert_eq!(c.values(&[0]).unwrap(), vec![Value::Int(id as i64 % 17)], "{p:?} row {id}");
+                }
+                ran += 1;
+            }
+        }
+        assert!(ran >= 120, "{ran} of 150 searches ran");
+        // every match scores alike (a constant leaf and a filter): the lowest ids, kept unranked
+        let word = docs[3].split_whitespace().next().unwrap().to_string();
+        let uniform = || Pred::And(vec![Pred::Leaf { field: 0, query: Query::Term(word.clone()), weight: Weighting::Constant(1.0) }, Pred::Filter(Filter::Cmp { col: 0, op: CmpOp::Eq, value: Value::Int(3) })]);
+        let want: Vec<(u64, f32)> = Search::new(parts.clone(), uniform()).unwrap().cursor().take(40).map(|r| r.unwrap()).collect();
+        assert!(!want.is_empty());
+        let mut c = Search::new(parts.clone(), uniform()).unwrap().with_locations().cursor();
+        for &(id, score) in &want {
+            assert_eq!(c.next().unwrap().unwrap(), (id, score));
+            assert_eq!(c.values(&[0]).unwrap(), vec![Value::Int(3)], "row {id}");
+        }
     }
 }
