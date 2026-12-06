@@ -1472,3 +1472,11 @@ Adversarial plan reviews by fresh subagents (Opus 5.5), each given the plan, the
   - pins refreshed (Analysis `eb77bb3`, Covering `e1707d1`).
 
 **Where this leaves the plan.** Blocking findings per round: 7, 4, 3, 1, 3. The round-5 findings were a new class (row-level security) and two part-B details. They were fixed but not re-reviewed. What remains open is the review of those three fixes, and the refresh pass when wave 2 merges (Task A0) and when Query shape merges (Task B0).
+
+## Lead decisions (2026-12-05, after round 5)
+
+These close the plan's open items; none went to the user (the user's standing direction: follow Postgres conventions over competitor syntax, and features that cost speed go behind switches or don't ship).
+
+1. **R37 stands.** `snippet_positions` returns every mark in document byte offsets. The docs page states that pg_search returns only the best fragment's marks, relative to that fragment's start, and that the two agree on texts shorter than one fragment.
+2. **B4's planning-cost check does not go to the user.** If the six-argument `score` costs more than +1.0% in planning instructions, keep a separate `score(tid)` alongside the scoring-options form, declared so that a plain `score(ctid)` resolves to exactly one function (the options form takes its first option without a default, so the two arities never overlap). Ledger the measured ratio either way.
+3. **The three round-5 fixes are reviewed at Task A0.** A0's refresh pass checks R38 (`rls_hides_paths_and_terms`), the separate `k1`/`b` rescore options (`k1_only_keeps_each_b`) and the golden-pinned `default_score_unchanged` against the merged wave 2, before any part-A code is written.
