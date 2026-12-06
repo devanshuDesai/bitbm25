@@ -79,6 +79,9 @@ pub(crate) struct Private {
     pub(crate) scores: Vec<i64>,
     /// This scan's key, for `bitbm25.leaf(S, i)` in its quals.
     pub(crate) scan_key: i64,
+    /// Why the statement's aggregates over this scan stay with Postgres (empty: they don't, or
+    /// there are none), for EXPLAIN.
+    pub(crate) agg_note: String,
     pub(crate) tree: Tree,
 }
 
@@ -114,6 +117,8 @@ impl Private {
             o.extend_from_slice(&s.to_le_bytes());
         }
         o.extend_from_slice(&self.scan_key.to_le_bytes());
+        o.extend_from_slice(&(self.agg_note.len() as u32).to_le_bytes());
+        o.extend_from_slice(self.agg_note.as_bytes());
         o.extend_from_slice(&self.tree.encode());
         o
     }
@@ -139,8 +144,10 @@ impl Private {
         let ns = u16::from_le_bytes(take(2).try_into().unwrap());
         let scores = (0..ns).map(|_| i64::from_le_bytes(take(8).try_into().unwrap())).collect();
         let scan_key = i64::from_le_bytes(take(8).try_into().unwrap());
+        let len = u32::from_le_bytes(take(4).try_into().unwrap()) as usize;
+        let agg_note = String::from_utf8_lossy(take(len)).into_owned();
         let tree = Tree::decode(&b[at..]);
-        Private { index, mode, keys, key_names, k, scores, scan_key, tree }
+        Private { index, mode, keys, key_names, k, scores, scan_key, agg_note, tree }
     }
 
     /// A one-element list holding the encoding as a `bytea` Const.
@@ -228,7 +235,7 @@ fn next_key() -> i64 {
 /// Planner NOTICEs emitted in this backend (tests).
 pub(crate) static NOTICES: AtomicU64 = AtomicU64::new(0);
 
-fn warn(what: String) {
+pub(crate) fn warn(what: String) {
     if PLANNER_WARNINGS.get() {
         NOTICES.fetch_add(1, Relaxed);
         pgrx::notice!("bitbm25: {what}");
@@ -396,7 +403,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         (*rel).partial_pathlist = std::ptr::null_mut();
         let est = crate::scan::cost::estimate(root, rel, index, tree_restrictions(rel, &built.tree));
         mark("estimate");
-        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, scores, scan_key: next_key(), tree: built.tree.clone() };
+        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone() };
         for (text, rule) in residual_reasons(&built.tree) {
             warn(format!("{text} is not pushed down: {}", rule.message()));
         }
@@ -464,7 +471,7 @@ unsafe fn filter_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Re
             (*(*root).glob).relationOids = pg_sys::lappend_oid((*(*root).glob).relationOids, (*i).indexoid);
             let est = crate::scan::cost::estimate(root, rel, i, tree_restrictions(rel, &built.tree));
             // (no score binding: with no ==> a score would be 0 or an error depending on the plan)
-            let base = Private { index: (*i).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, scores: Vec::new(), scan_key: next_key(), tree: built.tree.clone() };
+            let base = Private { index: (*i).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, scores: Vec::new(), scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone() };
             add_path(rel, base.clone(), &built, std::ptr::null_mut(), est.matches, crate::scan::cost::row_scan(&est, false));
             if let Some((keys, names, pathkeys)) = supported_pathkeys(root, rel, i, &desc) {
                 let k = limit_hint(root, &pathkeys);
@@ -546,7 +553,7 @@ unsafe fn descending(pk: *mut pg_sys::PathKey) -> bool {
 }
 
 /// Whether `e` is `bitbm25.score(<rel>.ctid)` or its bound form.
-unsafe fn is_score_of(e: *mut pg_sys::Node, rel: *mut pg_sys::RelOptInfo) -> bool {
+pub(crate) unsafe fn is_score_of(e: *mut pg_sys::Node, rel: *mut pg_sys::RelOptInfo) -> bool {
     // SAFETY: planner nodes.
     unsafe {
         if e.is_null() || tag(e) != pg_sys::NodeTag::T_FuncExpr {
@@ -591,7 +598,7 @@ unsafe fn supported_pathkeys(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::R
                 let Some(c) = (0..(*index).nkeycolumns).find(|&c| pg_sys::match_index_to_operand(e, c, index)) else { continue };
                 let Some(j) = desc.base.columns.iter().position(|d| d.column == c as i16 + 1) else { continue };
                 let d = &desc.base.columns[j];
-                if d.multi || matches!(d.kind, bitbm25::ColumnKind::Range(_)) {
+                if d.multi {
                     continue;
                 }
                 let ty = if d.kind == bitbm25::ColumnKind::Keyword { pg_sys::TEXTOID } else { d.pg_type };
@@ -920,6 +927,9 @@ pub(crate) unsafe extern "C-unwind" fn explain(node: *mut pg_sys::CustomScanStat
                 l.push(pg_sys::pstrdup(CString::new(format!("{t} ({})", rule.message()).replace('\0', " ")).unwrap().as_ptr()));
             }
             pg_sys::ExplainPropertyList(c"Not Pushed Down".as_ptr(), l.into_pg(), es);
+        }
+        if !p.agg_note.is_empty() {
+            text(c"Aggregate Not Pushed Down", p.agg_note);
         }
     }
 }

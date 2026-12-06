@@ -37,6 +37,29 @@ pub enum Value<'a> {
     Multi(Cow<'a, [Value<'a>]>),
 }
 
+impl Value<'static> {
+    /// This owned value under any lifetime (`Value` is invariant in it): no bytes are copied.
+    pub(crate) fn shorten<'a>(self) -> Value<'a> {
+        match self {
+            Value::Null => Value::Null,
+            Value::Int(v) => Value::Int(v),
+            Value::Float(v) => Value::Float(v),
+            Value::Numeric(v) => Value::Numeric(v),
+            Value::WideNumeric(v) => Value::WideNumeric(Cow::Owned(v.into_owned())),
+            Value::Bool(v) => Value::Bool(v),
+            Value::Uuid(v) => Value::Uuid(v),
+            Value::Date(v) => Value::Date(v),
+            Value::Time(v) => Value::Time(v),
+            Value::Keyword(v) => Value::Keyword(Cow::Owned(v.into_owned())),
+            Value::Range(r) => {
+                let RangeValue { lower, upper, flags } = *r;
+                Value::Range(Box::new(RangeValue { lower: lower.shorten(), upper: upper.shorten(), flags }))
+            }
+            Value::Multi(vs) => Value::Multi(Cow::Owned(vs.into_owned().into_iter().map(Value::shorten).collect())),
+        }
+    }
+}
+
 impl Value<'_> {
     pub fn into_owned(self) -> Value<'static> {
         match self {
@@ -102,6 +125,9 @@ pub enum ColumnKind {
     Keyword,
     /// A range over a scalar kind.
     Range(Box<ColumnKind>),
+    /// `numeric` with no fixed scale: each value carries its own (`numrange`'s bounds). Only
+    /// inside `Range`; a column of it alone holds nothing but NULLs.
+    NumericAny,
 }
 
 /// How a covered column is declared at build.
@@ -276,14 +302,65 @@ impl Value<'_> {
         }
     }
 
+    /// How many bytes `encode` writes.
+    pub(crate) fn encoded_len(&self) -> usize {
+        match self {
+            Value::Null | Value::Numeric(Decimal::NaN | Decimal::PosInf | Decimal::NegInf) => 1,
+            Value::Int(_) | Value::Float(_) | Value::Time(_) => 9,
+            Value::Numeric(Decimal::Finite { .. }) => 19,
+            Value::Bool(_) => 2,
+            Value::Uuid(_) => 17,
+            Value::Date(_) => 5,
+            Value::Keyword(k) => 5 + k.len(),
+            Value::WideNumeric(w) => 5 + w.len(),
+            Value::Range(r) => 2 + r.lower.encoded_len() + r.upper.encoded_len(),
+            Value::Multi(vs) => 5 + vs.iter().map(Value::encoded_len).sum::<usize>(),
+        }
+    }
+
+    /// `encode` into a writer, a keyword's bytes passed straight through; returns the length.
+    pub(crate) fn write_to(&self, w: &mut dyn io::Write) -> io::Result<usize> {
+        match self {
+            Value::Keyword(k) => {
+                w.write_all(&[11])?;
+                w.write_all(&(k.len() as u32).to_le_bytes())?;
+                w.write_all(k)?;
+                Ok(5 + k.len())
+            }
+            Value::Multi(vs) => {
+                w.write_all(&[13])?;
+                w.write_all(&(vs.len() as u32).to_le_bytes())?;
+                let mut n = 5;
+                for v in vs.iter() {
+                    n += v.write_to(w)?;
+                }
+                Ok(n)
+            }
+            v => {
+                let mut b = Vec::with_capacity(32);
+                v.encode(&mut b);
+                w.write_all(&b)?;
+                Ok(b.len())
+            }
+        }
+    }
+
     /// Reads a value `encode` wrote from the front of `b`, advancing it. Nesting is bounded by what
     /// a column holds (an array of ranges of scalars), so corrupt bytes can't exhaust the stack, and
     /// no array is allocated for more elements than there are bytes left.
     pub(crate) fn decode(b: &mut &[u8]) -> io::Result<Value<'static>> {
-        Value::decode_at(b, 2)
+        Value::decode_at(b, 2, |k: &[u8]| Cow::Owned(k.to_vec()))
     }
 
-    fn decode_at(b: &mut &[u8], depth: u32) -> io::Result<Value<'static>> {
+    /// `decode`, keywords borrowed from `b`.
+    pub(crate) fn decode_ref<'b>(b: &mut &'b [u8]) -> io::Result<Value<'b>> {
+        Value::decode_at(b, 2, Cow::Borrowed)
+    }
+
+    /// The value at the front of `b`, each keyword's bytes kept as `kw` makes them (copied, or
+    /// borrowed from `b`).
+    #[inline(never)] // as 7b39232's (recursive): callers' inlining stays as it was
+    fn decode_at<'b, 'o, K: Fn(&'b [u8]) -> Cow<'o, [u8]> + Copy>(b: &mut &'b [u8], depth: u32, kw: K) -> io::Result<Value<'o>> {
         fn take<'b>(b: &mut &'b [u8], n: usize) -> io::Result<&'b [u8]> {
             if b.len() < n {
                 return Err(bad_input("truncated value bytes"));
@@ -309,13 +386,13 @@ impl Value<'_> {
             10 => Value::Time(i64::from_le_bytes(arr(b)?)),
             11 => {
                 let n = u32::from_le_bytes(arr(b)?) as usize;
-                Value::Keyword(Cow::Owned(take(b, n)?.to_vec()))
+                Value::Keyword(kw(take(b, n)?))
             }
             12 | 13 if depth == 0 => return Err(bad_input("value bytes nested too deep")),
             12 => {
                 let f = take(b, 1)?[0];
                 let flags = RangeFlags { empty: f & 1 != 0, lower_inc: f & 2 != 0, upper_inc: f & 4 != 0, lower_inf: f & 8 != 0, upper_inf: f & 16 != 0 };
-                let (lower, upper) = (Value::decode_at(b, depth - 1)?, Value::decode_at(b, depth - 1)?);
+                let (lower, upper) = (Value::decode_at(b, depth - 1, kw)?, Value::decode_at(b, depth - 1, kw)?);
                 Value::Range(Box::new(RangeValue { lower, upper, flags }))
             }
             13 => {
@@ -323,10 +400,10 @@ impl Value<'_> {
                 if n > b.len() {
                     return Err(bad_input("value bytes claim more elements than they hold"));
                 }
-                let vs = (0..n).map(|_| Value::decode_at(b, depth - 1)).collect::<io::Result<Vec<_>>>()?;
+                let vs = (0..n).map(|_| Value::decode_at(b, depth - 1, kw)).collect::<io::Result<Vec<_>>>()?;
                 Value::Multi(Cow::Owned(vs))
             }
-            14 => decode_wide(b)?,
+            14 => decode_wide(b)?.shorten(),
             t => return Err(bad_input(format!("unknown value tag {t}"))),
         })
     }
@@ -598,8 +675,8 @@ impl Value<'_> {
 
 /// SQL order of two non-NULL values of the same kind, as Postgres's default btree operators give
 /// it (the spec's frozen table): NaN equals NaN and sorts above every other float, `-0.0` equals
-/// `0.0`; numerics are exact, `-Infinity` < finite < `+Infinity` < `NaN`; keywords bytewise. None
-/// for NULL, for values of different kinds, and for ranges and arrays (no order pushed down).
+/// `0.0`; numerics are exact, `-Infinity` < finite < `+Infinity` < `NaN`; keywords bytewise;
+/// ranges by `range_cmp`. None for NULL, for values of different kinds, and for arrays.
 pub(crate) fn pg_cmp(a: &Value, b: &Value) -> Option<Ordering> {
     Some(match (a, b) {
         (Value::Int(a), Value::Int(b)) => a.cmp(b),
@@ -616,8 +693,56 @@ pub(crate) fn pg_cmp(a: &Value, b: &Value) -> Option<Ordering> {
         (Value::Date(a), Value::Date(b)) => a.cmp(b),
         (Value::Time(a), Value::Time(b)) => a.cmp(b),
         (Value::Keyword(a), Value::Keyword(b)) => a.cmp(b),
+        (Value::Range(a), Value::Range(b)) => range_cmp(a, b),
         _ => return None,
     })
+}
+
+/// One bound of a range, as `rangetypes.c` compares them.
+pub(crate) struct Bound<'a, 'v> {
+    pub(crate) val: &'a Value<'v>,
+    pub(crate) inf: bool,
+    pub(crate) inc: bool,
+    pub(crate) lower: bool,
+}
+
+pub(crate) fn lower<'a, 'v>(r: &'a RangeValue<'v>) -> Bound<'a, 'v> {
+    Bound { val: &r.lower, inf: r.flags.lower_inf, inc: r.flags.lower_inc, lower: true }
+}
+
+pub(crate) fn upper<'a, 'v>(r: &'a RangeValue<'v>) -> Bound<'a, 'v> {
+    Bound { val: &r.upper, inf: r.flags.upper_inf, inc: r.flags.upper_inc, lower: false }
+}
+
+/// `range_cmp_bounds`: an infinite lower bound first, an infinite upper last; at equal values an
+/// inclusive lower before an exclusive one, an exclusive upper before an inclusive one.
+pub(crate) fn cmp_bounds(a: &Bound, b: &Bound) -> Ordering {
+    let side = |x: &Bound| if x.lower { Ordering::Less } else { Ordering::Greater };
+    match (a.inf, b.inf) {
+        (true, true) => return if a.lower == b.lower { Ordering::Equal } else { side(a) },
+        (true, false) => return side(a),
+        (false, true) => return side(b).reverse(),
+        _ => {}
+    }
+    match cmp(a.val, b.val) {
+        Ordering::Equal => match (a.inc, b.inc) {
+            (false, false) if a.lower == b.lower => Ordering::Equal,
+            (false, false) | (false, true) => side(a).reverse(),
+            (true, false) => side(b),
+            (true, true) => Ordering::Equal,
+        },
+        o => o,
+    }
+}
+
+/// `range_cmp`: empty ranges first, then by lower bound, then by upper bound.
+pub(crate) fn range_cmp(a: &RangeValue, b: &RangeValue) -> Ordering {
+    match (a.flags.empty, b.flags.empty) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        _ => cmp_bounds(&lower(a), &lower(b)).then_with(|| cmp_bounds(&upper(a), &upper(b))),
+    }
 }
 
 /// `pg_cmp` says equal.
@@ -664,7 +789,31 @@ pub(crate) fn range_op(op: crate::RangeOp, col: &RangeValue, arg: &Value) -> boo
         (RangeOp::Contains, Value::Range(r)) => contains(col, r),
         (RangeOp::ContainedBy, Value::Range(r)) => contains(r, col),
         (RangeOp::Contains, x) => !col.flags.empty && lower_at_most(col, x) && upper_at_least(col, x),
+        (_, Value::Range(r)) if col.flags.empty || r.flags.empty => false,
+        (RangeOp::Left, Value::Range(r)) => cmp_bounds(&upper(col), &lower(r)).is_lt(),
+        (RangeOp::Right, Value::Range(r)) => cmp_bounds(&lower(col), &upper(r)).is_gt(),
+        (RangeOp::NotRight, Value::Range(r)) => cmp_bounds(&upper(col), &upper(r)).is_le(),
+        (RangeOp::NotLeft, Value::Range(r)) => cmp_bounds(&lower(col), &lower(r)).is_ge(),
+        (RangeOp::Adjacent, Value::Range(r)) => adjacent(&upper(col), &lower(r)) || adjacent(&upper(r), &lower(col)),
         _ => false,
+    }
+}
+
+/// `bounds_adjacent` for stored ranges: an upper and a lower bound at the same finite value,
+/// exactly one inclusive (discrete kinds are canonical `[)`, so nothing lies between them either).
+fn adjacent(up: &Bound, lo: &Bound) -> bool {
+    !up.inf && !lo.inf && cmp(up.val, lo.val).is_eq() && up.inc != lo.inc
+}
+
+/// `lower(r)` or `upper(r)`: NULL for an empty range or an infinite bound.
+pub(crate) fn bound_value<'a, 'v>(r: &'a RangeValue<'v>, upper: bool) -> &'a Value<'v> {
+    let inf = if upper { r.flags.upper_inf } else { r.flags.lower_inf };
+    if r.flags.empty || inf {
+        &Value::Null
+    } else if upper {
+        &r.upper
+    } else {
+        &r.lower
     }
 }
 
@@ -757,6 +906,7 @@ pub(crate) fn filter_truth(f: &crate::Filter, row_values: &[Value]) -> Option<bo
     };
     let col = match f {
         Filter::Cmp { col, .. } | Filter::In { col, .. } | Filter::Prefix { col, .. } | Filter::RangeOp { col, .. } | Filter::IsNull(col) => *col,
+        Filter::ArrayAll { col, .. } | Filter::ArrayOp { col, .. } | Filter::RangeBound { col, .. } | Filter::RangeTest { col, .. } => *col,
     };
     let v = row_values.get(col as usize).unwrap_or(&Value::Null);
     match f {
@@ -775,6 +925,39 @@ pub(crate) fn filter_truth(f: &crate::Filter, row_values: &[Value]) -> Option<bo
         },
         Filter::RangeOp { op, value, .. } => match v {
             Value::Range(r) if *value != Value::Null => Some(range_op(*op, r, value)),
+            _ => None,
+        },
+        // ALL: FALSE if an element is, else UNKNOWN if one is NULL or UNKNOWN, else TRUE
+        Filter::ArrayAll { op, value, .. } => match v {
+            Value::Multi(els) => els.iter().fold(Some(true), |t, e| match (t, if *e == Value::Null { None } else { cmp_one(e, *op, value) }) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            }),
+            _ => None,
+        },
+        Filter::ArrayOp { op, values: Some(c), .. } => match v {
+            Value::Multi(els) => {
+                let has = |set: &[Value], e: &Value| *e != Value::Null && set.iter().any(|x| pg_eq(x, e));
+                Some(match op {
+                    crate::ArrayOp::Contains => c.iter().all(|x| has(els, x)),
+                    crate::ArrayOp::ContainedBy => els.iter().all(|e| has(c, e)),
+                    crate::ArrayOp::Equals => els.len() == c.len() && els.iter().zip(c).all(|(a, b)| (*a == Value::Null && *b == Value::Null) || pg_eq(a, b)),
+                })
+            }
+            _ => None,
+        },
+        Filter::ArrayOp { values: None, .. } => None,
+        Filter::RangeBound { upper, op, value, .. } => match v {
+            Value::Range(r) => cmp_one(bound_value(r, *upper), *op, value),
+            _ => None,
+        },
+        Filter::RangeTest { test, .. } => match v {
+            Value::Range(r) => Some(match test {
+                crate::RangeTest::IsEmpty => r.flags.empty,
+                crate::RangeTest::LowerInf => !r.flags.empty && r.flags.lower_inf,
+                crate::RangeTest::UpperInf => !r.flags.empty && r.flags.upper_inf,
+            }),
             _ => None,
         },
     }
@@ -832,8 +1015,27 @@ mod tests {
         // across kinds, and kinds without an order the engine pushes down
         assert_eq!(pg_cmp(&Value::Int(1), &Value::Date(1)), None);
         assert_eq!(pg_cmp(&Value::Null, &Value::Null), None);
-        let r = Value::Range(Box::new(range(Some(1), Some(2), true, false)));
-        assert_eq!(pg_cmp(&r, &r), None);
+        let a = Value::Multi(vec![Value::Int(1)].into());
+        assert_eq!(pg_cmp(&a, &a), None);
+    }
+
+    #[test]
+    fn range_order() {
+        let r = |lo: Option<i64>, hi: Option<i64>, li: bool, ui: bool| Value::Range(Box::new(range(lo, hi, li, ui)));
+        let empty = Value::Range(Box::new(RangeValue { lower: Value::Null, upper: Value::Null, flags: RangeFlags { empty: true, ..Default::default() } }));
+        let lt = |a: &Value, b: &Value| assert_eq!(pg_cmp(a, b), Some(Less), "{a:?} < {b:?}");
+        lt(&empty, &r(None, None, false, false));
+        lt(&r(None, Some(1), false, false), &r(Some(0), Some(1), true, false));
+        lt(&r(Some(1), Some(2), true, false), &r(Some(1), Some(2), false, false));
+        lt(&r(Some(1), Some(2), true, false), &r(Some(1), Some(2), true, true));
+        lt(&r(Some(1), Some(5), true, true), &r(Some(1), None, true, false));
+        lt(&r(Some(1), Some(5), false, false), &r(Some(2), Some(3), true, false));
+        assert_eq!(pg_cmp(&empty, &empty), Some(Equal));
+        let x = r(Some(1), Some(2), true, false);
+        assert_eq!(pg_cmp(&x, &x), Some(Equal));
+        let num = |lo: Value<'static>, hi: Value<'static>| Value::Range(Box::new(RangeValue { lower: lo, upper: hi, flags: RangeFlags { lower_inc: true, ..Default::default() } }));
+        assert_eq!(pg_cmp(&num(dec(10, 1), dec(2, 0)), &num(dec(100, 2), dec(20, 1))), Some(Equal));
+        lt(&num(dec(10, 1), dec(2, 0)), &num(dec(10, 1), Value::Numeric(Decimal::PosInf)));
     }
 
     #[test]

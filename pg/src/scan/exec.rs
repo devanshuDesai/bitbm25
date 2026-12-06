@@ -259,11 +259,16 @@ impl Inner {
         self.values.as_ref().unwrap()[q].map(|(d, _)| unsafe { <&str as FromDatum>::from_polymorphic_datum(d, false, pg_sys::TEXTOID) }.unwrap_or("").to_owned())
     }
 
-    /// The engine field leaf `i` searches, if its target is in the descriptor.
+    /// The engine field leaf `i` searches, if its target is in the descriptor; a path past the
+    /// discovery limits (a plan made before the descriptor filled) raises `json-path-not-indexed`.
     fn field_of(desc: &Descriptor, t: &LeafTarget) -> Option<u16> {
         match t {
             LeafTarget::Field(f) => Some(*f),
-            LeafTarget::Path(col, path) => desc.paths.iter().position(|p| p.column == *col && &p.path == path).map(|i| desc.path_field(i)),
+            LeafTarget::Path(col, path) => match desc.paths.iter().position(|p| p.column == *col && &p.path == path) {
+                Some(i) => Some(desc.path_field(i)),
+                None if crate::scan::pred::past_limits(desc, *col, path) => crate::scan::pred::path_not_indexed(path),
+                None => None,
+            },
         }
     }
 

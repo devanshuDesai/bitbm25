@@ -126,4 +126,15 @@ mod bitbm25 {
     fn leaf(s: i64, i: i32) -> Option<bool> {
         crate::scan::exec::leaf(s, i)
     }
+
+    /// Window aggregate `slot` of a bitbm25 count scan beside a top-k (`typ`: a NULL of its type):
+    /// internal; the planner writes it in place of the `WindowFunc` in the scan's output, which the
+    /// scan fills, so it is never evaluated.
+    #[pg_extern(stable, parallel_unsafe)]
+    fn window_value(slot: i32, typ: Option<pgrx::AnyElement>) -> Option<pgrx::AnyElement> {
+        let _ = typ;
+        crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("bitbm25.window_value({slot}) was evaluated"))
+            .hint("bitbm25.window_value is written by the planner into a bitbm25 count scan's output; it isn't called directly.")
+            .raise()
+    }
 }

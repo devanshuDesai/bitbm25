@@ -180,10 +180,7 @@ pub(crate) fn flush_all(index: &PgRelation, _guard: &StructureGuard) {
     let desc = crate::descriptor::read_descriptor(index, &meta);
     let rows = decode_rows(index, &desc, &s.rows);
     let bytes_flushed = s.rows.iter().map(|r| r.2.len() as u64).sum();
-    let Some(mut b) = desc.builder() else {
-        // nothing to index yet (a jsonb-only index with no path): the entries just leave the list
-        return flush_empty(index, &p, s, bytes_flushed);
-    };
+    let mut b = desc.builder();
     for (id, _, row) in &rows {
         row.add_to(&mut b, *id).unwrap_or_else(raise);
     }
@@ -194,12 +191,6 @@ pub(crate) fn flush_all(index: &PgRelation, _guard: &StructureGuard) {
     let seg = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: claimed.pages.clone() };
     let flushed = Flushed { head: p.tail, rows: s.rows.len() as u64, bytes: bytes_flushed, pages: s.pages, overflow: s.overflow };
     swap(index, Delta::AddSegment { seg, flushed: Some(flushed), claims: vec![claimed] });
-}
-
-/// A flush with nothing to build: the entries leave the list in a swap of their own.
-fn flush_empty(index: &PgRelation, p: &PendingRef, s: Scanned, bytes: u64) {
-    let flushed = Flushed { head: p.tail, rows: s.rows.len() as u64, bytes, pages: s.pages, overflow: s.overflow };
-    crate::page::manifest::swap(index, Delta::Flushed(flushed));
 }
 
 /// The entries' rows, decoded under the current descriptor (an entry written under fewer jsonb

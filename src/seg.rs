@@ -1426,7 +1426,7 @@ struct FieldHead<'a> {
 
 /// The header of a segment file whose sections, in file order, are `secs` (kind, index, length,
 /// crc), up to its checksum's end.
-fn header(order: Order, ids_code: u32, rows: u64, terms: u64, meta: &SegMeta, fields: &[FieldHead], columns: &[(&ColumnSpec, bool)], secs: &[(u16, u16, u64, u32)]) -> Vec<u8> {
+fn header(order: Order, ids_code: u32, rows: u64, terms: u64, meta: &SegMeta, fields: &[FieldHead], columns: &[(&ColumnSpec, bool, [u16; 4])], secs: &[(u16, u16, u64, u32)]) -> Vec<u8> {
     let (table, crc_at) = header_layout(fields.len(), columns.len(), secs.len());
     let data_at = (crc_at + 4).next_multiple_of(8);
     let mut h = Vec::with_capacity(data_at);
@@ -1455,7 +1455,7 @@ fn header(order: Order, ids_code: u32, rows: u64, terms: u64, meta: &SegMeta, fi
         h.extend_from_slice(&f.avgdl.to_le_bytes());
         h.resize(at + FIELD_BYTES, 0);
     }
-    for &(c, impure) in columns {
+    for &(c, impure, _) in columns {
         h.extend_from_slice(&crate::column::kind_tag(&c.kind).to_le_bytes());
         h.extend_from_slice(&[c.multi as u8, impure as u8]);
         h.extend_from_slice(&crate::column::scale_of(&c.kind).to_le_bytes());
@@ -1466,7 +1466,12 @@ fn header(order: Order, ids_code: u32, rows: u64, terms: u64, meta: &SegMeta, fi
     for &(kind, index, len, crc) in secs {
         h.extend_from_slice(&kind.to_le_bytes());
         h.extend_from_slice(&index.to_le_bytes());
-        h.extend_from_slice(&PLAIN.to_le_bytes());
+        // a column section's tag is its column's; every other section's PLAIN
+        let enc = match kind {
+            S_COL_OFFS..=S_COL_SUMS => columns.get(index as usize).map_or(PLAIN, |c| c.2[(kind - S_COL_OFFS) as usize]),
+            _ => PLAIN,
+        };
+        h.extend_from_slice(&enc.to_le_bytes());
         h.extend_from_slice(&[0; 2]);
         h.extend_from_slice(&off.to_le_bytes());
         h.extend_from_slice(&len.to_le_bytes());
@@ -1747,7 +1752,7 @@ impl Index {
         let parts = self.parts();
         let secs: Vec<(u16, u16, u64, u32)> = parts.iter().map(|(k, i, p)| (*k, *i, p.len_crc().0, p.len_crc().1)).collect();
         let fields: Vec<FieldHead> = self.fields.iter().map(|f| FieldHead { cfg: &f.cfg, dl_code: f.dl.code(), rows: f.stats.n as u64, total_len: f.stats.total_len, avgdl: f.stats.avgdl }).collect();
-        let cols: Vec<(&ColumnSpec, bool)> = self.columns.iter().map(|c| (&c.spec, c.impure)).collect();
+        let cols: Vec<(&ColumnSpec, bool, [u16; 4])> = self.columns.iter().map(|c| (&c.spec, c.impure, c.tags())).collect();
         let h = header(self.order, self.ids.code(), self.rows() as u64, self.n_terms as u64, &self.meta, &fields, &cols, &secs);
         (h, parts)
     }
@@ -1860,7 +1865,7 @@ impl Index {
         // past the first 64 bytes: within the limits, and the header long enough for what they say.
         let (n_secs, shift, flags) = (u32_at(12) as usize, u32_at(16), u32_at(20));
         let (n_fields, n_cols) = (u16_at(52) as usize, u16_at(54) as usize);
-        if n_fields + n_cols == 0 || n_fields > MAX_FIELDS || n_cols > MAX_COLUMNS || n_secs > MAX_SECTIONS {
+        if n_fields > MAX_FIELDS || n_cols > MAX_COLUMNS || n_secs > MAX_SECTIONS {
             return Err(invalid(format!("index header counts out of range: {n_fields} fields, {n_cols} columns, {n_secs} sections")));
         }
         let (table, crc_at) = header_layout(n_fields, n_cols, n_secs);
@@ -1877,10 +1882,13 @@ impl Index {
         let mut entries = Vec::with_capacity(n_secs);
         for k in 0..n_secs {
             let e = table + SECTION_BYTES * k;
-            if u16_at(e + 4) != PLAIN {
-                return Err(invalid(format!("section {k} has an encoding this build doesn't read")));
+            // column sections may carry the column encodings; every other section is PLAIN
+            let (kind, enc) = (u16_at(e), u16_at(e + 4));
+            let known = if (S_COL_OFFS..=S_COL_SUMS).contains(&kind) { (crate::column::PLAIN..=crate::column::FLOAT_PACKED).contains(&enc) } else { enc == PLAIN };
+            if !known {
+                return Err(crate::incompatible("column encoding", enc as u32, PLAIN as u32..=crate::column::FLOAT_PACKED as u32));
             }
-            entries.push(((u16_at(e), u16_at(e + 2)), (u64_at(e + 8), u64_at(e + 16), u32_at(e + 24))));
+            entries.push(((kind, u16_at(e + 2)), (u64_at(e + 8), u64_at(e + 16), u32_at(e + 24)), enc));
         }
         let sec = |kind: u16, i: usize| entries.iter().find(|e| e.0 == (kind, i as u16)).map(|e| (e.1 .0, e.1 .1));
         let need = |kind: u16, i: usize| sec(kind, i).ok_or_else(|| invalid(format!("index lacks section kind {kind} of field {i}")));
@@ -1945,7 +1953,11 @@ impl Index {
             let c = FIELDS_AT + FIELD_BYTES * n_fields + COLUMN_BYTES * i;
             let kind = crate::column::kind_of(u16_at(c), i16::from_le_bytes([h[c + 4], h[c + 5]]))?;
             let spec = ColumnSpec::new(kind, h[c + 2] != 0);
-            columns.push(ColumnData::open(spec, h[c + 3] != 0, arr!(S_COL_OFFS, i)?, arr!(S_COL_VALS, i)?, arr!(S_COL_SUM_OFFS, i)?, arr!(S_COL_SUMS, i)?, rows as usize)?);
+            let tag = |kind: u16| entries.iter().find(|e| e.0 == (kind, i as u16)).map_or(PLAIN, |e| e.2);
+            let tags = [tag(S_COL_OFFS), tag(S_COL_VALS), tag(S_COL_SUM_OFFS), tag(S_COL_SUMS)];
+            let offs = if tags[0] == PLAIN { arr!(S_COL_OFFS, i)? } else { Arr::from(Vec::new()) };
+            let raw_offs = if tags[0] == PLAIN { Arr::from(Vec::new()) } else { arr!(S_COL_OFFS, i)? };
+            columns.push(ColumnData::open(spec, h[c + 3] != 0, tags, offs, raw_offs, arr!(S_COL_VALS, i)?, arr!(S_COL_SUM_OFFS, i)?, arr!(S_COL_SUMS, i)?, rows as usize)?);
         }
         let order_field = match u16_at(56) {
             u16::MAX => None,
@@ -2534,7 +2546,7 @@ pub(crate) struct Assembler {
     meta: SegMeta,
     enc: Encoder,
     inputs: Vec<FieldInput>,
-    columns: Vec<ColumnData>,
+    columns: Vec<crate::column::Out>,
     ids: Vec<u64>,
     post: Words,
     pos: Vec<Option<Words>>, // per field, if it stores them
@@ -2576,7 +2588,7 @@ impl Drop for TempDir {
 }
 
 impl Assembler {
-    pub(crate) fn new(order: Order, meta: SegMeta, inputs: Vec<FieldInput>, columns: Vec<ColumnData>, ids: Vec<u64>) -> Self {
+    pub(crate) fn new(order: Order, meta: SegMeta, inputs: Vec<FieldInput>, columns: Vec<crate::column::Out>, ids: Vec<u64>) -> Self {
         let fields: Vec<FieldEnc> = inputs
             .iter()
             .map(|f| {
@@ -2712,7 +2724,14 @@ impl Assembler {
             post: words(self.post).into(),
             ids: Column::new(self.ids.iter().copied(), 4),
             fields,
-            columns: self.columns,
+            columns: self
+                .columns
+                .into_iter()
+                .map(|c| match c {
+                    crate::column::Out::Mem(c) => c,
+                    crate::column::Out::File { .. } => unreachable!("an assembler with column files is finished with finish_file"),
+                })
+                .collect(),
             n_terms: self.lex.n,
             order: self.order,
             meta: self.meta,
@@ -2775,14 +2794,18 @@ impl Assembler {
             }
         }
         for (i, c) in self.columns.iter().enumerate() {
-            let [offs, vals, sum_offs, sums] = c.sections();
             let i = i as u16;
-            parts.extend([(S_COL_OFFS, i, Part::Bytes(offs)), (S_COL_VALS, i, Part::Bytes(vals)), (S_COL_SUM_OFFS, i, Part::Bytes(sum_offs)), (S_COL_SUMS, i, Part::Bytes(sums))]);
+            let secs: [Part; 4] = match c {
+                crate::column::Out::Mem(c) => c.sections().map(Part::Bytes),
+                crate::column::Out::File { files, .. } => [0, 1, 2, 3].map(|k| Part::File(&files[k].0, files[k].1, files[k].2)),
+            };
+            let [offs, vals, sum_offs, sums] = secs;
+            parts.extend([(S_COL_OFFS, i, offs), (S_COL_VALS, i, vals), (S_COL_SUM_OFFS, i, sum_offs), (S_COL_SUMS, i, sums)]);
         }
         debug_assert_eq!(parts.len(), self.section_count());
         let secs: Vec<(u16, u16, u64, u32)> = parts.iter().map(|(k, i, p)| (*k, *i, p.len_crc().0, p.len_crc().1)).collect();
         let heads: Vec<FieldHead> = arrays.iter().zip(&self.inputs).map(|((dl, _, _, _, st), f)| FieldHead { cfg: &f.cfg, dl_code: dl.code(), rows: st.n as u64, total_len: st.total_len, avgdl: st.avgdl }).collect();
-        let cols: Vec<(&ColumnSpec, bool)> = self.columns.iter().map(|c| (&c.spec, c.impure)).collect();
+        let cols: Vec<(&ColumnSpec, bool, [u16; 4])> = self.columns.iter().map(|c| (c.spec(), c.impure(), c.tags())).collect();
         let h = header(self.order, ids.code(), self.ids.len() as u64, self.lex.n as u64, &self.meta, &heads, &cols, &secs);
         write_parts(&mut w, parts.into_iter().map(|(_, _, p)| p).collect())?;
         let mut f = w.into_inner().map_err(|e| e.into_error())?;
@@ -2863,8 +2886,9 @@ impl Builder {
     pub fn new(o: BuildOptions) -> io::Result<Builder> {
         let order = parse_tuning(&o.tuning)?;
         let Some(schema) = o.schema else { return Ok(Builder::raw(o.params, o.analyzer)?.order(order).positions(o.positions)) };
-        if schema.fields.len() > MAX_FIELDS || schema.columns.len() > MAX_COLUMNS || schema.fields.len() + schema.columns.len() == 0 {
-            return Err(bad_input(format!("a segment holds up to {MAX_FIELDS} text fields and {MAX_COLUMNS} columns, at least one in all; not {} and {}", schema.fields.len(), schema.columns.len())));
+        crate::column::check_kinds(&schema.columns)?;
+        if schema.fields.len() > MAX_FIELDS || schema.columns.len() > MAX_COLUMNS {
+            return Err(bad_input(format!("a segment holds up to {MAX_FIELDS} text fields and {MAX_COLUMNS} columns; not {} and {}", schema.fields.len(), schema.columns.len())));
         }
         if schema.order_field.is_some_and(|f| f as usize >= schema.fields.len()) {
             return Err(bad_input(format!("order field {:?} is not one of the {} fields", schema.order_field, schema.fields.len())));
@@ -3191,7 +3215,7 @@ impl Builder {
             .collect();
         let positions: Vec<bool> = fields.iter().map(|f| f.cfg.positions).collect();
         let multi = fields.len() > 1;
-        let columns = columns.into_iter().map(|(spec, impure, vals)| ColumnData::build(spec, impure, &by_new.iter().map(|&r| vals[r as usize].clone()).collect::<Vec<_>>())).collect();
+        let columns = columns.into_iter().map(|(spec, impure, vals)| crate::column::Out::Mem(ColumnData::build(spec, impure, &by_new.iter().map(|&r| vals[r as usize].clone()).collect::<Vec<_>>()))).collect();
         let mut asm = Assembler::new(order, meta, inputs, columns, by_new.iter().map(|&r| ids[r as usize]).collect());
         let mut names: Vec<(Vec<u8>, u32)> = terms.into_iter().collect();
         names.sort_unstable();
@@ -3501,6 +3525,7 @@ mod v7 {
         h[16..20].copy_from_slice(&SHIFT.to_le_bytes());
         h[52..54].copy_from_slice(&fields.to_le_bytes());
         h[54..56].copy_from_slice(&cols.to_le_bytes());
+        h[56..58].copy_from_slice(&u16::MAX.to_le_bytes()); // no order field
         let crc_at = FIELDS_AT as u64 + 64 * fields as u64 + 8 * cols as u64 + 32 * secs as u64;
         if crc_at + 4 <= h.len() as u64 {
             let crc = crc32fast::hash(&h[..crc_at as usize]);
@@ -3740,7 +3765,7 @@ mod v7 {
     #[test]
     fn bad_headers_are_errors() {
         for (fields, cols, secs, len, what) in [
-            (0, 0, 0, 72, "zero fields"),
+            (0, 0, 0, 72, "zero fields and no sections"),
             (1, 0, 0, 72, "truncated in the field table"),
             (1, 0, 3, 128 + 8, "truncated in the section table"),
             (u16::MAX, u16::MAX, u32::MAX, 4096, "huge counts"),

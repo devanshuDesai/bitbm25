@@ -48,7 +48,11 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [merge-memory-budget](merge-memory-budget.md) | 53200 | A segment merge needs more memory than maintenance_work_mem |
 | [numeric-needs-typmod](numeric-needs-typmod.md) | 22023 | A numeric column without numeric(p,s) |
 | [numeric-too-wide](numeric-too-wide.md) | 22023 | A numeric column wider than 38 digits |
-| [numrange-unsupported](numrange-unsupported.md) | 22023 | A numrange column, not covered until the Covering piece |
+| [numrange-too-wide](numrange-too-wide.md) | 22003 | A numrange bound with more than the 38 digits an index stores |
+| [array-shape-unsupported](array-shape-unsupported.md) | 22023 | A covered array value with more than one dimension or a lower bound other than 1 |
+| [json-path-not-indexed](json-path-not-indexed.md) | 54000 | `==>` on a jsonb path past the index's discovery limits (depth 20, 1,000 paths) |
+| [agg-memory-exceeded](agg-memory-exceeded.md) | 54000 | An aggregate computed in the index needs more memory than its budget, 4 × work_mem |
+| [pushed-expression-error](pushed-expression-error.md) | 22012 / 2201G / 22008 / 22003 / 22000 | A key expression or aggregate argument computed in the index raised an error on a stored value |
 | [column-type-unsupported](column-type-unsupported.md) | 22023 | A column type the index can't cover |
 | [keyword-citext](keyword-citext.md) | 22023 | A citext column under bitbm25_keyword_ops |
 | [leaf-unbound](leaf-unbound.md) | 0A000 | bitbm25.leaf called outside the quals of the scan the planner wrote it into |
@@ -56,3 +60,5 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [synonym-rule-invalid](synonym-rule-invalid.md) | 22023 | A synonym rule doesn't parse, or a term has a word the field's search analyzer drops |
 | [synonym-argument-invalid](synonym-argument-invalid.md) | 22023 / 42501 | bitbm25.expand_synonyms got a field, mode, max_alternatives or index it can't use |
 | [synonym-too-many-alternatives](synonym-too-many-alternatives.md) | 54000 | A run has more synonym alternatives than max_alternatives |
+| [facet-top-invalid](facet-top-invalid.md) | 22023 | `bitbm25.facet`'s `top` is negative, or differs between rows |
+| [facet-type-unsupported](facet-type-unsupported.md) | 0A000 | `bitbm25.facet` over a type it doesn't count (floats, numeric, ranges, jsonb, ...) |
