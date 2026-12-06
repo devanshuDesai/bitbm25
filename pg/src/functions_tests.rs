@@ -816,6 +816,49 @@ mod tests {
         Spi::run("RESET ROLE").unwrap();
     }
 
+    // ---- Task A13: docs for agents ----
+
+    /// Every function of schema `bitbm25` has its page (internal ones named on `internal.md`)
+    /// and a line in `llms.txt`; every page and README section is listed there.
+    #[pg_test]
+    fn every_function_has_page() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let llms = std::fs::read_to_string(root.join("docs/llms.txt")).unwrap();
+        let internal = std::fs::read_to_string(root.join("docs/functions/internal.md")).unwrap();
+        let names: Vec<String> = Spi::connect(|c| c.select("SELECT DISTINCT proname::text FROM pg_proc WHERE pronamespace = 'bitbm25'::regnamespace ORDER BY 1", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
+        assert!(names.len() > 20, "{names:?}");
+        for n in &names {
+            let is_internal = n.ends_with("_bound") || n == "leaf" || n.starts_with("test_");
+            if is_internal {
+                assert!(internal.contains(n.as_str()) || (n.starts_with("test_") && internal.contains("test_*")), "internal.md doesn't name {n}");
+                continue;
+            }
+            assert!(root.join(format!("docs/functions/{n}.md")).exists(), "no page for bitbm25.{n}");
+            assert!(llms.contains(&format!("(functions/{n}.md)")), "llms.txt doesn't list {n}");
+        }
+        for dir in ["docs/functions", "docs/errors"] {
+            for e in std::fs::read_dir(root.join(dir)).unwrap() {
+                let f = e.unwrap().file_name().to_string_lossy().into_owned();
+                if f != "README.md" && f.ends_with(".md") {
+                    let link = format!("({}/{f})", dir.trim_start_matches("docs/"));
+                    assert!(llms.contains(&link), "llms.txt doesn't list {dir}/{f}");
+                }
+            }
+        }
+        let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+        for sec in readme.lines().filter_map(|l| l.strip_prefix("## ")) {
+            assert!(llms.contains(&format!("[{sec}]")), "llms.txt doesn't list the README's {sec}");
+        }
+        for page in std::fs::read_dir(root.join("docs/functions")).unwrap() {
+            let t = std::fs::read_to_string(page.unwrap().path()).unwrap();
+            for section in ["## Signature", "## Arguments", "## Returns", "## Example", "## Errors"] {
+                assert!(t.contains(section), "a page lacks {section}: {}", &t[..40.min(t.len())]);
+            }
+        }
+        let skill = std::fs::read_to_string(root.join("docs/agent-skill/SKILL.md")).unwrap();
+        assert!(skill.contains("when results look wrong, run `explain_query`; when a query is slow, run `EXPLAIN (ANALYZE)` and `index_info`") || skill.contains("When results look wrong, run `explain_query`; when a query is slow, run `EXPLAIN (ANALYZE)` and `index_info`"));
+    }
+
     /// A plain statement's plan is what it was before this piece (the binding key masked).
     #[pg_test]
     fn plain_plan_unchanged() {

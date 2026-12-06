@@ -111,3 +111,8 @@ Task A12: Ruling: index_info_matches_counters runs VACUUM's index side through `
 Task A12: DEFERRED for Covering: index_info_caps_lists' jsonb half (MAX_JSON_PATHS = 1000) and column kinds beyond W2's.
 Task A12: verify_regclass flips the segment's own cache file (segment_path), not the first file of the directory (a rolled-back test's index can leave files under a reused relfilenode).
 Task A12: full `cargo pgrx test pg18` 385/385 after the fix; isolation 8/8 and TAP (t/001-034, 030 skipped without LEAD_PORT) PASS on pg18.
+Task A12: complete (commits b720440..1f62f3c, tests: true → (no output))
+Task A12/A13/A14: note: commit 1f62f3c (A12) also carries A13's pages, llms.txt, SKILL.md and the README "Functions" section, and A14's t/033 (staged together by `git add pg`); A13's test lands next.
+Task A13: Ruling: pg/README.md gains a "## Functions" section and verify's new signature (needed by llms.txt's README listing and the coordinator's security note) — the plan's A13 file list doesn't name README — none.
+Task A13: Ruling: internal functions (`*_bound`, `score_bound`, `leaf`, `test_*`) are named on internal.md (test_* as a pattern); `llms.txt` lists README sections by heading, every function page, every error page (summaries from docs/errors/README.md) and SKILL.md — none.
+Task A13: RED by mutation: a function page dropped from llms.txt fails every_function_has_page ("llms.txt doesn't list snippets").
