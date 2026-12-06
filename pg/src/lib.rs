@@ -21,6 +21,9 @@ mod count_tests;
 mod exec_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod build_tests;
+mod functions;
+#[cfg(any(test, feature = "pg_test"))]
+mod functions_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod shape_tests;
 mod ids;

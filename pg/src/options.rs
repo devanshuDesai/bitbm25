@@ -789,6 +789,45 @@ pub(crate) fn field_options(index: &PgRelation, attno: i16) -> FieldOptions {
     result.unwrap_or_else(|e| e.raise())
 }
 
+/// Analysis options given as a function's arguments (`bitbm25.tokenize`, the highlight
+/// functions; piece 4's ruling R14), by name, NULL ones `None`: each set at the field level, over
+/// TIN's defaults (`field` None) or over field `attno` of `index` as `field_options` resolves it
+/// (0: a jsonb sub-field, the index-level options), and resolved as `CREATE INDEX` resolves
+/// them (`option-invalid`, `analyzer-not-built`). The position gaps are the `position_gaps`
+/// argument, else the field's, else TIN's `preserve`.
+pub(crate) fn analysis_from_args(field: Option<(&PgRelation, i16)>, args: &[(&str, Option<String>)]) -> (Analyzer, PositionGaps) {
+    let mut given: Values = [None; N];
+    let mut gaps = None;
+    for (key, v) in args {
+        let Some(v) = v.as_deref() else { continue };
+        if *key == "position_gaps" {
+            if !matches!(v, "collapse" | "preserve") {
+                invalid_option("position_gaps", v, "'collapse' and 'preserve'")
+            }
+            gaps = Some(gaps_of(v));
+            continue;
+        }
+        let i = (0..N).find(|&i| name(i) == *key).unwrap_or_else(|| panic!("{key} is an analysis option"));
+        given[i] = Some(v);
+    }
+    let (picked, at, own) = match field {
+        None => (Picked::default().over(3, &given), Clause { column: None }, PositionGaps::Preserve),
+        Some((index, attno)) => {
+            // SAFETY: as in `field_options`.
+            let raw = unsafe {
+                let all = pg_sys::RelationGetIndexAttOptions(index.as_ptr(), false);
+                if all.is_null() || attno == 0 { std::ptr::null() } else { (*all.add(attno as usize - 1)).cast::<FieldRaw>().cast_const() }
+            };
+            let w = index_raw(index).map_or([None; N], |r| unsafe { values(r.cast(), &(*r).analysis) });
+            let f = if raw.is_null() { [None; N] } else { unsafe { values(raw.cast(), &(*raw).analysis) } };
+            let at = Clause { column: (attno > 0).then(|| column_of(index, attno)) };
+            (Picked::default().over(1, &w).over(3, &f).over(3, &given), at, field_options(index, attno).gaps)
+        }
+    };
+    let analyzer = resolve(&picked, &at).unwrap_or_else(|e| e.raise());
+    (analyzer, gaps.unwrap_or(own))
+}
+
 /// Index column `attno`'s name and the opclass its parameters are written with.
 fn column_of(index: &PgRelation, attno: i16) -> (String, &'static str) {
     // SAFETY: an open index's tuple descriptor and opclass input types, one per key column.

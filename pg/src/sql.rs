@@ -122,4 +122,52 @@ mod bitbm25 {
     fn leaf(s: i64, i: i32) -> Option<bool> {
         crate::scan::exec::leaf(s, i)
     }
+
+    // ---- piece 4: functions over text (bodies in `functions.rs`) ----
+
+    /// The tokens of `document` (TIN's `tin.tokenize`, with positions and byte ranges): through
+    /// the field `index`, `field` and `path` name (its search analyzer with `search`), or through
+    /// the analysis options without an index (TIN's defaults where NULL).
+    #[pg_extern(stable, parallel_safe)]
+    #[allow(clippy::too_many_arguments)]
+    fn tokenize(
+        document: Option<&str>,
+        index: default!(Option<pgrx::PgRelation>, "NULL"),
+        field: default!(Option<&str>, "NULL"),
+        path: default!(Option<pgrx::Array<&str>>, "NULL"),
+        search: default!(Option<bool>, false),
+        tokenizer: default!(Option<&str>, "NULL"),
+        case_folding: default!(Option<&str>, "NULL"),
+        accent_folding: default!(Option<&str>, "NULL"),
+        long_tokens: default!(Option<&str>, "NULL"),
+        max_token_bytes: default!(Option<i32>, "NULL"),
+        graphemes: default!(Option<&str>, "NULL"),
+        position_gaps: default!(Option<&str>, "NULL"),
+        stemmer: default!(Option<&str>, "NULL"),
+        regex_pattern: default!(Option<&str>, "NULL"),
+        ngram_min: default!(Option<i32>, "NULL"),
+        ngram_max: default!(Option<i32>, "NULL"),
+        ngram_prefix_only: default!(Option<bool>, "NULL"),
+        token_chars: default!(Option<&str>, "NULL"),
+        jieba_search_mode: default!(Option<bool>, "NULL"),
+        chinese_convert: default!(Option<&str>, "NULL"),
+        lindera_nfkc: default!(Option<bool>, "NULL"),
+        lindera_reading_form: default!(Option<bool>, "NULL"),
+        lindera_keep_whitespace: default!(Option<bool>, "NULL"),
+        stopwords: default!(Option<&str>, "NULL"),
+        stopword_list: default!(Option<&str>, "NULL"),
+        min_token_bytes: default!(Option<i32>, "NULL"),
+        alpha_num_only: default!(Option<bool>, "NULL"),
+        trim: default!(Option<bool>, "NULL"),
+    ) -> TableIterator<'static, (name!(token, String), name!(position, i32), name!(start_byte, i32), name!(end_byte, i32))> {
+        let args = crate::functions::AnalysisArgs([tokenizer.map(|v| v.to_string()), case_folding.map(|v| v.to_string()), accent_folding.map(|v| v.to_string()), long_tokens.map(|v| v.to_string()), max_token_bytes.map(|v| v.to_string()), graphemes.map(|v| v.to_string()), position_gaps.map(|v| v.to_string()), stemmer.map(|v| v.to_string()), regex_pattern.map(|v| v.to_string()), ngram_min.map(|v| v.to_string()), ngram_max.map(|v| v.to_string()), ngram_prefix_only.map(|v| v.to_string()), token_chars.map(|v| v.to_string()), jieba_search_mode.map(|v| v.to_string()), chinese_convert.map(|v| v.to_string()), lindera_nfkc.map(|v| v.to_string()), lindera_reading_form.map(|v| v.to_string()), lindera_keep_whitespace.map(|v| v.to_string()), stopwords.map(|v| v.to_string()), stopword_list.map(|v| v.to_string()), min_token_bytes.map(|v| v.to_string()), alpha_num_only.map(|v| v.to_string()), trim.map(|v| v.to_string())]);
+        TableIterator::new(crate::functions::tokenize(document, index, field, path, search, args))
+    }
+
+    /// `term` as TINQL: unchanged when it reads as one plain term, else quoted (TIN's
+    /// `tin.maybe_quote`).
+    #[pg_extern(immutable, parallel_safe, strict)]
+    fn maybe_quote(term: &str) -> String {
+        bitbm25::quote_term(term)
+    }
 }

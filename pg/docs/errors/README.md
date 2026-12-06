@@ -52,3 +52,7 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [synonym-rule-invalid](synonym-rule-invalid.md) | 22023 | A synonym rule doesn't parse, or a term has a word the field's search analyzer drops |
 | [synonym-argument-invalid](synonym-argument-invalid.md) | 22023 / 42501 | bitbm25.expand_synonyms got a field, mode, max_alternatives or index it can't use |
 | [synonym-too-many-alternatives](synonym-too-many-alternatives.md) | 54000 | A run has more synonym alternatives than max_alternatives |
+| [field-ambiguous](field-ambiguous.md) | 42702 | A function reading one text field of an index got an index with several and no `field` |
+| [field-unknown](field-unknown.md) | 42703 | `field` or `path` names no text field of the index |
+| [permission-denied](permission-denied.md) | 42501 | The caller lacks `SELECT` on the index's table (or the columns read), or names a jsonb path under row-level security |
+| [tokenize-options-with-index](tokenize-options-with-index.md) | 22023 | `bitbm25.tokenize` got an index and analysis options together |

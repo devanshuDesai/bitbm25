@@ -1,0 +1,157 @@
+//! Piece 4, part A (`docs/superpowers/specs/2026-12-04-functions-design.md`): the SQL functions'
+//! surface: tokenize and maybe_quote, highlights (standalone and bound), snippets, inspection.
+
+#[pgrx::pg_schema]
+mod tests {
+    use pgrx::prelude::*;
+
+    use crate::diag_tests::tests::fields;
+
+    /// `fields` as the current role, through a function of its own (`fields`' is the first
+    /// caller's, which another role can't replace).
+    fn fields_as(role: &str, sql: &str) -> Vec<String> {
+        let block = format!(
+            "CREATE OR REPLACE FUNCTION pg_temp.diag_{role}() RETURNS text[] LANGUAGE plpgsql AS $f$
+             DECLARE s text; m text; d text; h text;
+             BEGIN
+               EXECUTE {};
+               RETURN NULL;
+             EXCEPTION WHEN OTHERS THEN
+               GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE, m = MESSAGE_TEXT, d = PG_EXCEPTION_DETAIL, h = PG_EXCEPTION_HINT;
+               RETURN ARRAY[s, m, d, h];
+             END $f$",
+            pgrx::spi::quote_literal(sql)
+        );
+        Spi::run(&block).unwrap();
+        Spi::get_one::<Vec<Option<String>>>(&format!("SELECT pg_temp.diag_{role}()")).unwrap().expect("the statement raised no error").into_iter().map(|f| f.unwrap_or_default()).collect()
+    }
+
+    /// `(token, position, start_byte, end_byte)` rows of a `tokenize` call.
+    fn tokens(sql: &str) -> Vec<(String, i32, i32, i32)> {
+        Spi::connect(|c| {
+            c.select(sql, None, &[])
+                .unwrap()
+                .map(|r| (r.get::<String>(1).unwrap().unwrap(), r.get::<i32>(2).unwrap().unwrap(), r.get::<i32>(3).unwrap().unwrap(), r.get::<i32>(4).unwrap().unwrap()))
+                .collect()
+        })
+    }
+
+    fn t(token: &str, p: i32, s: i32, e: i32) -> (String, i32, i32, i32) {
+        (token.to_string(), p, s, e)
+    }
+
+    fn text(sql: &str) -> Option<String> {
+        Spi::get_one::<String>(sql).unwrap()
+    }
+
+    /// The error id at the end of a HINT (`See bitbm25 error <id>.`).
+    fn id_of(f: &[String]) -> &str {
+        f[3].rsplit("See bitbm25 error ").next().unwrap_or("").trim_end_matches('.')
+    }
+
+    // ---- Task A7: tokenize, maybe_quote, field resolution ----
+
+    #[pg_test]
+    fn tokenize_defaults() {
+        assert_eq!(tokens("SELECT * FROM bitbm25.tokenize('Hello, World')"), [t("hello", 0, 0, 5), t("world", 1, 7, 12)]);
+    }
+
+    #[pg_test]
+    fn tokenize_preserved_gaps() {
+        let got = tokens("SELECT * FROM bitbm25.tokenize('the cat of hat', stopwords => 'en', position_gaps => 'preserve')");
+        assert_eq!(got, [t("cat", 1, 4, 7), t("hat", 3, 11, 14)]);
+    }
+
+    #[pg_test]
+    fn tokenize_stacked_positions() {
+        let got = tokens("SELECT * FROM bitbm25.tokenize('abc', tokenizer => 'ngram', ngram_min => 1, ngram_max => 2)");
+        assert!(got.len() >= 5, "{got:?}");
+        let mut stacked = 0;
+        for w in got.windows(2) {
+            if w[1].1 == w[0].1 {
+                stacked += 1;
+                assert!(w[1].2 < w[0].3 && w[0].2 < w[1].3, "stacked tokens overlap: {got:?}");
+            }
+        }
+        assert!(stacked >= 2, "{got:?}");
+    }
+
+    fn two_fields() {
+        Spi::run("CREATE TABLE t (title text, body text); CREATE INDEX i ON t USING bitbm25 (title, body bitbm25_text_ops (stemmer = 'en'))").unwrap();
+    }
+
+    #[pg_test]
+    fn tokenize_index_field() {
+        two_fields();
+        assert_eq!(tokens("SELECT * FROM bitbm25.tokenize('running', 'i', 'body')"), [t("run", 0, 0, 7)]);
+        let f = fields("SELECT * FROM bitbm25.tokenize('running', 'i')");
+        assert_eq!((f[0].as_str(), id_of(&f)), ("42702", "field-ambiguous"), "{f:?}");
+        assert!(f[2].contains("title, body"), "{f:?}");
+        let f = fields("SELECT * FROM bitbm25.tokenize('running', 'i', field => 'nope')");
+        assert_eq!((f[0].as_str(), id_of(&f)), ("42703", "field-unknown"), "{f:?}");
+        assert!(f[3].contains("title") && f[3].contains("body"), "the HINT lists the fields: {f:?}");
+    }
+
+    #[pg_test]
+    fn tokenize_options_with_index() {
+        two_fields();
+        let f = fields("SELECT * FROM bitbm25.tokenize('x', 'i', 'body', stemmer => 'en')");
+        assert_eq!((f[0].as_str(), id_of(&f)), ("22023", "tokenize-options-with-index"), "{f:?}");
+    }
+
+    #[pg_test]
+    fn tokenize_not_bitbm25() {
+        Spi::run("CREATE TABLE b (x text); CREATE INDEX b_idx ON b (x)").unwrap();
+        let f = fields("SELECT * FROM bitbm25.tokenize('x', 'b_idx')");
+        assert_eq!(id_of(&f), "not-a-bitbm25-index", "{f:?}");
+    }
+
+    #[pg_test]
+    fn maybe_quote_values() {
+        for (w, q) in [("AND", "\"AND\""), ("apple", "apple"), ("", ""), ("a b", "\"a b\"")] {
+            assert_eq!(text(&format!("SELECT bitbm25.maybe_quote({})", pgrx::spi::quote_literal(w))).as_deref(), Some(q), "{w:?}");
+        }
+        assert_eq!(text("SELECT bitbm25.maybe_quote(NULL)"), None);
+    }
+
+    #[pg_test]
+    fn permission_denied_without_select() {
+        two_fields();
+        Spi::run("CREATE ROLE fn_reader; GRANT USAGE ON SCHEMA public TO fn_reader; SET ROLE fn_reader").unwrap();
+        let f = fields("SELECT * FROM bitbm25.tokenize('x', 'i', 'body')");
+        assert_eq!((f[0].as_str(), id_of(&f)), ("42501", "permission-denied"), "{f:?}");
+        assert!(f[3].contains("GRANT SELECT ON"), "{f:?}");
+        Spi::run("RESET ROLE; GRANT SELECT (body) ON t TO fn_reader; SET ROLE fn_reader").unwrap();
+        assert_eq!(tokens("SELECT * FROM bitbm25.tokenize('x', 'i', 'body')"), [t("x", 0, 0, 1)]);
+        Spi::run("RESET ROLE").unwrap();
+    }
+
+    /// A table with a jsonb column whose row with key `secret` row-level security hides from
+    /// `fn_rls` (ruling R38).
+    fn rls_table() {
+        Spi::run(
+            "CREATE TABLE r (id int, body text, meta jsonb);
+             INSERT INTO r VALUES (1, 'open', '{\"public\": \"apple\"}'), (2, 'hidden', '{\"secret\": \"apple\"}');
+             CREATE INDEX ri ON r USING bitbm25 (body, meta) WITH (positions = true);
+             ALTER TABLE r ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY r_open ON r FOR SELECT USING (id = 1);
+             CREATE ROLE fn_rls; GRANT USAGE ON SCHEMA public TO fn_rls; GRANT SELECT ON r TO fn_rls",
+        )
+        .unwrap();
+    }
+
+    #[pg_test]
+    fn rls_hides_paths_and_terms() {
+        rls_table();
+        // the owner sees the paths
+        let f = fields("SELECT * FROM bitbm25.tokenize('x', 'ri')");
+        assert!(f[2].contains("secret"), "{f:?}");
+        Spi::run("SET ROLE fn_rls").unwrap();
+        let f = fields_as("fn_rls", "SELECT * FROM bitbm25.tokenize('x', 'ri', path => '{secret}')");
+        assert_eq!((f[0].as_str(), id_of(&f)), ("42501", "permission-denied"), "{f:?}");
+        let f = fields_as("fn_rls", "SELECT * FROM bitbm25.tokenize('x', 'ri')");
+        assert_eq!(id_of(&f), "field-ambiguous", "{f:?}");
+        assert!(!f[2].contains("secret") && !f[2].contains("public") && f[2].contains("hidden: row-level security"), "{f:?}");
+        Spi::run("RESET ROLE").unwrap();
+    }
+}

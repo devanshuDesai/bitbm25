@@ -497,7 +497,24 @@ fn place<'v>(a: &Analyzer, gaps: PositionGaps, value: TextValue<'v>) -> Read<'v>
         (read_bytes, total) = (read_bytes + p.len(), total + t.len());
         elements.push(p);
     }
-    let (mut toks, mut last) = (Vec::new(), -1i64);
+    let mut toks = Vec::new();
+    place_each(a, gaps, &elements, |term, pos, element, range| toks.push(Placed { term: term.to_string(), pos, element, range }));
+    Read { elements, toks, truncated: read_bytes < total, read_bytes }
+}
+
+/// Calls `f` with each token of `value` as the index places it (`field_tokens`: positions with
+/// increment-0 stacking and, under `Preserve`, kept gaps), its array element and its byte range in
+/// that element. Every token is read (`tokenize`'s; highlights cap a stacking analyzer's input).
+pub fn placed_tokens(a: &Analyzer, gaps: PositionGaps, value: TextValue, f: impl FnMut(&str, u32, u32, Range<usize>)) {
+    match value {
+        TextValue::One(t) => place_each(a, gaps, &[t], f),
+        TextValue::Many(ts) => place_each(a, gaps, ts, f),
+    }
+}
+
+/// `analyzer::place`, with each token's element and byte range.
+fn place_each(a: &Analyzer, gaps: PositionGaps, elements: &[&str], mut f: impl FnMut(&str, u32, u32, Range<usize>)) {
+    let mut last = -1i64;
     for (k, text) in elements.iter().enumerate() {
         let mut first = true;
         a.for_each_token(text, |term, range, inc| {
@@ -507,10 +524,9 @@ fn place<'v>(a: &Analyzer, gaps: PositionGaps, value: TextValue<'v>) -> Read<'v>
                 PositionGaps::Preserve => inc as i64,
             };
             first = false;
-            toks.push(Placed { term: term.to_string(), pos: last as u32, element: k as u32, range });
+            f(term, last as u32, k as u32, range);
         });
     }
-    Read { elements, toks, truncated: read_bytes < total, read_bytes }
 }
 
 /// A row's tokens indexed for marking.
