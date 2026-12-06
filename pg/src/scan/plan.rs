@@ -39,8 +39,9 @@ pub(crate) fn register() {
 pub(crate) static ENABLE_MATCHER_SCAN: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(true);
 pub(crate) static PLANNER_WARNINGS: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
 pub(crate) static DEBUG_TIMING: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
-// off by default (plan ruling 23: at 50% selectivity it cost more than with it off; README)
-pub(crate) static ENABLE_INDEX_PROBE: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
+// on by default (Lead, ruling 23: a bitmap is priced against the heap it saves, and not at all
+// when a lower bound on it already loses; README)
+pub(crate) static ENABLE_INDEX_PROBE: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(true);
 
 /// Registers the planner's settings, in `_PG_init`.
 pub(crate) fn register_gucs() {
@@ -289,8 +290,10 @@ fn next_key() -> i64 {
 /// Planner NOTICEs emitted in this backend (tests).
 pub(crate) static NOTICES: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn warn(what: String) {
+pub(crate) fn warn(what: impl FnOnce() -> String) {
+    // (made only when shown: planning formats nothing it doesn't print)
     if PLANNER_WARNINGS.get() {
+        let what = what();
         NOTICES.fetch_add(1, Relaxed);
         pgrx::notice!("bitbm25: {what}");
         #[cfg(any(test, feature = "pg_test"))]
@@ -456,11 +459,11 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             unsupported("==> in INSERT ... ON CONFLICT");
         }
         let lefts: Vec<*mut pg_sys::Node> = leaves.iter().filter_map(|&o| crate::scan::pred::match_args(o).map(|a| a.0)).collect();
-        let t0 = DEBUG_TIMING.get().then(std::time::Instant::now);
-        let mut marks: Vec<(&str, u128)> = Vec::new();
+        let t0 = DEBUG_TIMING.get().then(|| (std::time::Instant::now(), instructions()));
+        let mut marks: Vec<(&str, u128, u64)> = Vec::new();
         let mut mark = |n: &'static str| {
-            if let Some(t) = t0 {
-                marks.push((n, t.elapsed().as_micros()));
+            if let Some((t, i)) = t0 {
+                marks.push((n, t.elapsed().as_micros(), instructions().saturating_sub(i)));
             }
         };
         #[cfg(any(test, feature = "pg_test"))]
@@ -503,8 +506,10 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         let est = crate::scan::cost::estimate(root, rel, index, tree_restrictions(rel, &built.tree));
         mark("estimate");
         let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None };
-        for (text, rule) in residual_reasons(&built.tree) {
-            warn(format!("{text} is not pushed down: {}", rule.message()));
+        if PLANNER_WARNINGS.get() {
+            for (text, rule) in residual_reasons(&built.tree) {
+                warn(|| format!("{text} is not pushed down: {}", rule.message()));
+            }
         }
         if built.tree.admits_every_row_given(desc.base.indexes_every_row) {
             // a streamed form over the index and bitmap sources: the matcher competes only where
@@ -526,7 +531,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             if !(*rte).securityQuals.is_null() && (!(*index).indexprs.is_null() || !(*index).indpred.is_null()) {
                 unsupported("a matcher scan over an expression or partial index under row-level security");
             }
-            warn("the index can't narrow this query: a matcher scan tests every row".into());
+            warn(|| "the index can't narrow this query: a matcher scan tests every row".into());
             // until Task 15's formula: a seq scan's cost plus cpu_operator_cost x 100 per row
             let all = (*rel).tuples.max(1.0);
             let lateral = if (*rel).lateral_relids.is_null() { std::ptr::null_mut() } else { pg_sys::get_baserel_parampathinfo(root, rel, (*rel).lateral_relids) };
@@ -539,19 +544,36 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         if let Some((keys, names, pathkeys)) = supported_pathkeys(root, rel, index, &desc) {
             let k = limit_hint(root, &pathkeys);
             if k < 0 && (*root).limit_tuples > 0.0 {
-                warn("the LIMIT can't stop the scan early here (a join, a lock, DISTINCT or a partial order sits between them)".into());
+                warn(|| "the LIMIT can't stop the scan early here (a join, a lock, DISTINCT or a partial order sits between them)".into());
             }
             add_path(rel, Private { keys, key_names: names, k: if lateral.is_null() { k } else { -1 }, ..base.clone() }, &built, pathkeys, est.matches, crate::scan::cost::row_scan(&est, true), lateral);
         }
         if joined {
             param_paths(root, rel, index, &desc, op, &Private { scores: param_scores, ..base.clone() });
         }
-        multi_paths(root, rel, rte, op, &cover, &live, &built, true, base.scores.clone());
         mark("paths");
+        multi_paths(root, rel, rte, op, &cover, &live, &built, true, base.scores.clone());
+        mark("multi");
         if t0.is_some() {
-            pgrx::notice!("bitbm25 planning (us): {}", marks.iter().map(|(n, t)| format!("{n} {t}")).collect::<Vec<_>>().join(", "));
+            pgrx::notice!("bitbm25 planning (us, instructions since the first): {}", marks.iter().map(|(n, t, i)| format!("{n} {t} {i}")).collect::<Vec<_>>().join(", "));
         }
     }
+}
+
+/// Instructions this process has retired (`proc_pid_rusage`; 0 off macOS), for `debug_timing`.
+fn instructions() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+        }
+        let mut info = [0u64; 64]; // rusage_info_v4 is 296 bytes; ri_instructions is word 31
+        // SAFETY: the buffer is larger than rusage_info_v4 (flavor 4).
+        if unsafe { proc_pid_rusage(std::process::id() as i32, 4, info.as_mut_ptr()) } == 0 {
+            return info[31];
+        }
+    }
+    0
 }
 
 /// Multi-source paths (spec "Several indexes and other Postgres indexes in one scan") over the
@@ -589,6 +611,18 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         if single && candidates.is_empty() && !probe {
             return false;
         }
+        // beside one index, bitmap sources are the only reason for a plan here: none is priced
+        // when none can be chosen (ruling 23)
+        if single && candidates.is_empty() && crate::scan::shape::DEBUG_MULTI_INDEX.get() == MultiForm::Auto && bitmaps_cannot_win(root, rel, cover_built) {
+            return false;
+        }
+        // (bitbm25.debug_timing: each stage's instructions since here)
+        let i0 = DEBUG_TIMING.get().then(instructions);
+        let note = |n: &str| {
+            if let Some(i) = i0 {
+                pgrx::notice!("bitbm25 multi planning (instructions): {n} {}", instructions().saturating_sub(i));
+            }
+        };
         let read = |i: *mut pg_sys::IndexOptInfo| {
             let r = PgRelation::with_lock((*i).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
             crate::descriptor::read_descriptor(&r, &crate::page::meta::read_meta(&r))
@@ -617,6 +651,7 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         // each source's (cost, selectivity) and path when it is a bitmap
         let mut costs: Vec<(f64, f64)> = vec![(0.0, 1.0); sources.len()];
         let mut bitmap_paths: Vec<*mut pg_sys::Path> = vec![std::ptr::null_mut(); sources.len()];
+        note("tree");
         if probe {
             for group in multi::bitmap_groups(&built.tree.pred) {
                 let texts: Vec<String> = group.iter().map(|&c| built.tree.residuals[c as usize].clone()).collect();
@@ -636,7 +671,7 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
                     None
                 };
                 let Some((path, ixs)) = found else {
-                    warn(format!("{} has no index to probe: it stays a filter", texts.join(" OR ")));
+                    warn(|| format!("{} has no index to probe: it stays a filter", texts.join(" OR ")));
                     continue;
                 };
                 let (mut c, mut sel) = (0.0, 0.0);
@@ -648,6 +683,7 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
                 bitmap_paths.push(path);
             }
         }
+        note("bitmaps");
         if single && sources.len() == 1 {
             return false;
         }
@@ -679,7 +715,7 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         // (0b's paths warned already beside one index)
         if !single {
             for (text, rule) in residual_reasons(tree) {
-                warn(format!("{text} is not pushed down: {}", rule.message()));
+                warn(|| format!("{text} is not pushed down: {}", rule.message()));
             }
         }
         let lateral = if (*rel).lateral_relids.is_null() { std::ptr::null_mut() } else { pg_sys::get_baserel_parampathinfo(root, rel, (*rel).lateral_relids) };
@@ -726,6 +762,12 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         if !(*rte).securityQuals.is_null() && base.score_used() {
             plans.retain(|m| m.probed(tree).iter().all(|&k| (*indexes[k as usize]).indexprs.is_null() && (*indexes[k as usize]).indpred.is_null()));
         }
+        // beside one index and no filter source, a plan reading no bitmap is 0b's plan again (and
+        // would win its ties on rows alone): not offered unless forced (ruling 23)
+        if single && candidates.is_empty() && forced == MultiForm::Auto {
+            plans.retain(|m| !m.bitmaps().is_empty());
+        }
+        note("plans");
         let added = !plans.is_empty();
         // a forced form is the plan: 0b's paths beside it go
         if added && single && forced != MultiForm::Auto {
@@ -760,7 +802,7 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             let mut tree = tree.clone();
             tree.implied = multi::implied_for(&tree, &m.form, &m.sources);
             let (startup, total, rows) = crate::scan::cost::multi_cost(root, rel, &tree, &built.leaf_exprs, &m, &indexes, &costs, false);
-            warn(format!("the ==> predicates combine {}: {}", names.join(", "), match &m.form {
+            warn(|| format!("the ==> predicates combine {}: {}", names.join(", "), match &m.form {
                 Form::Intersect { driving } => format!("intersect driven by {}", driving.iter().map(|&k| names[k as usize].clone()).collect::<Vec<_>>().join(", ")),
                 Form::Union => "union".into(),
             }));
@@ -777,6 +819,7 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             }
             add_path_with(rel, Private { tree, multi: Some(m), ..base.clone() }, &built, std::ptr::null_mut(), rows, (startup, total), lateral, &children);
         }
+        note("paths");
         if added || single {
             return added;
         }
@@ -791,12 +834,69 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         if !(*rte).securityQuals.is_null() && indexes.iter().any(|&i| !(*i).indexprs.is_null() || !(*i).indpred.is_null()) {
             unsupported("a matcher scan over an expression or partial index under row-level security");
         }
-        warn(format!("the ==> predicates need several bitbm25 indexes ({}): a matcher scan tests every row", names.join(", ")));
+        warn(|| format!("the ==> predicates need several bitbm25 indexes ({}): a matcher scan tests every row", names.join(", ")));
         let mut tree = tree.clone();
         tree.implied.clear();
         let all = (*rel).tuples.max(1.0);
         add_path(rel, Private { mode: Mode::Matcher, tree, ..base }, &built, std::ptr::null_mut(), all, (0.0, crate::scan::cost::matcher(rel) * indexes.len() as f64), lateral);
         true
+    }
+}
+
+/// Whether no plan reading a bitmap source could be chosen over the paths `rel` has, by a lower
+/// bound on its cost (ruling 23): the bitmap it reads, at least `c_bitmap_row()` for each row its
+/// clause selects (`rel`'s own estimate of the restriction, cached in its RestrictInfo), before its
+/// first row; then `rel`'s rows fetched, in heap order or as an ordered plan prices them, whichever
+/// is cheaper. Under a LIMIT on this relation alone (the query's only one) a path in the query's
+/// order costs what the Limit above it will (the fraction it reads): the bound losing to that is
+/// final, whatever sorts above the plan; else the paths are judged as `add_path` would
+/// (`add_path_precheck`). Plans reading no bitmap aren't offered beside one index. Unbounded (no
+/// skip): an OR of residuals, a residual inside an OR, LATERAL. A lower bound while the plan's
+/// candidates (its sources' selectivities multiplied) are no fewer than `rel`'s rows: only
+/// extended statistics across two bitmap columns can make them fewer (ledger, ruling 23).
+unsafe fn bitmaps_cannot_win(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, built: &crate::scan::pred::Built) -> bool {
+    // SAFETY: the planner's structures for this relation.
+    unsafe {
+        if !(*rel).lateral_relids.is_null() {
+            return false;
+        }
+        let restrictions = PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo);
+        // the cheapest bitmap any plan reads
+        let mut rows = f64::INFINITY;
+        for group in crate::scan::multi::bitmap_groups(&built.tree.pred) {
+            let [c] = group.as_slice() else { return false };
+            let node = built.residual_nodes[*c as usize].0;
+            let Some(r) = restrictions.iter_ptr().find(|&r| (*r).clause.cast::<pg_sys::Node>() == node) else { return false };
+            let sel = pg_sys::clause_selectivity(root, r.cast(), 0, pg_sys::JoinType::JOIN_INNER, std::ptr::null_mut());
+            rows = rows.min(sel * (*rel).tuples);
+        }
+        if !rows.is_finite() {
+            return false;
+        }
+        let startup = rows * crate::scan::cost::c_bitmap_row();
+        let (rows_out, pages) = ((*rel).rows, (*rel).pages);
+        let heap = crate::scan::cost::heap_in_order(rows_out, pages as f64).min(pg_sys::index_pages_fetched(rows_out, pages, pages as f64, root) * pg_sys::random_page_cost);
+        let total = startup + heap + rows_out * pg_sys::cpu_tuple_cost;
+        if (*root).limit_tuples >= 1.0 && pg_sys::bms_membership((*root).all_baserels) == pg_sys::BMS_Membership::BMS_SINGLETON {
+            // a path in the query's order: its Limit's cost (adjust_limit_rows_costs); a plan
+            // reading a bitmap can't return a row before it has read it
+            let best = PgList::<pg_sys::Path>::from_pg((*rel).pathlist)
+                .iter_ptr()
+                .filter(|&p| (*p).param_info.is_null() && pg_sys::pathkeys_contained_in((*root).query_pathkeys, (*p).pathkeys))
+                .map(|p| (*p).startup_cost + ((*root).limit_tuples / (*p).rows.max(1.0)).min(1.0) * ((*p).total_cost - (*p).startup_cost))
+                .fold(f64::INFINITY, f64::min);
+            if startup > best * 1.01 {
+                return true; // (STD_FUZZ_FACTOR)
+            }
+        }
+        let score = PgList::<pg_sys::PathKey>::from_pg((*root).query_pathkeys).get_ptr(0).filter(|&pk| score_desc(pk, rel)).map(list1);
+        let accepted = |pathkeys: *mut pg_sys::List| {
+            #[cfg(feature = "pg18")]
+            return pg_sys::add_path_precheck(rel, 0, startup, total, pathkeys, std::ptr::null_mut());
+            #[cfg(feature = "pg17")]
+            return pg_sys::add_path_precheck(rel, startup, total, pathkeys, std::ptr::null_mut());
+        };
+        !accepted(std::ptr::null_mut()) && score.is_none_or(|pk| !accepted(pk))
     }
 }
 

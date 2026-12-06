@@ -1278,16 +1278,44 @@ mod tests {
         assert_eq!(got, ids("SELECT id FROM d WHERE body ~ '(^| )x( |$)' AND n < 10000"));
     }
 
-    /// Task 18: with `bitbm25.enable_index_probe` off (the default, plan ruling 23), 0b's
-    /// single-index row scan: the restriction a filter, no multi path.
+    /// Task 18, ruling 23: `bitbm25.enable_index_probe` is on by default (a selective restriction
+    /// reads its btree's bitmap); off, 0b's single-index row scan: the restriction a filter, no
+    /// multi path.
     #[pg_test]
-    fn enable_index_probe_off() {
+    fn enable_index_probe_on_by_default() {
         d_table();
         Spi::run("RESET bitbm25.enable_index_probe").unwrap();
-        assert_eq!(Spi::get_one::<String>("SHOW bitbm25.enable_index_probe").unwrap().unwrap(), "off");
+        assert_eq!(Spi::get_one::<String>("SHOW bitbm25.enable_index_probe").unwrap().unwrap(), "on");
+        let e = explain("SELECT id FROM d WHERE body ==> 'x' AND author_id = 42");
+        assert!(e.contains("Custom Scan (bitbm25 multi)") && e.contains("(bitmap: author_id = 42)"), "{e}");
+        Spi::run("SET bitbm25.enable_index_probe = off").unwrap();
         let e = explain("SELECT id FROM d WHERE body ==> 'x' AND author_id = 42");
         assert!(e.contains("Custom Scan (bitbm25) on d") && e.contains("Filter: (author_id = 42)") && !e.contains("bitbm25 multi"), "{e}");
         assert!(last_paths().iter().all(|p| p.starts_with("bitbm25 ") && !p.starts_with("bitbm25 multi")), "{:?}", last_paths());
+    }
+
+    /// Ruling 23: a bitmap source is priced against the heap it saves. Half the table's rows
+    /// (author_id < 600) as a bitmap cost more than fetching every 'x' row in heap order and
+    /// filtering, so the count and the top 10 keep 0b's plan, and no multi path is even priced
+    /// (the lower bound already loses). A top 10 that only starts in score order (`, id`) prices
+    /// them and still keeps 0b's: no plan reading no bitmap stands in for it, winning a tie on its
+    /// rows. A selective bitmap (author_id = 42) still drives.
+    #[pg_test]
+    fn bitmap_priced_against_the_heap_it_saves() {
+        d_table();
+        let count = "SELECT count(*) FROM d WHERE body ==> 'x' AND author_id < 600";
+        let top = "SELECT id FROM d WHERE body ==> 'x' AND author_id < 600 ORDER BY bitbm25.score(ctid) DESC LIMIT 10";
+        for q in [count, top] {
+            let e = explain(q);
+            assert!(e.contains("Custom Scan (bitbm25) on d") && !e.contains("bitbm25 multi"), "{q}: {e}");
+            assert!(!last_paths().iter().any(|p| p.starts_with("bitbm25 multi")), "{q}: {:?}", last_paths());
+        }
+        let e = explain("SELECT id FROM d WHERE body ==> 'x' AND author_id < 600 ORDER BY bitbm25.score(ctid) DESC, id LIMIT 10");
+        assert!(e.contains("Custom Scan (bitbm25) on d") && !e.contains("bitbm25 multi"), "{e}");
+        assert!(last_paths().iter().filter(|p| p.starts_with("bitbm25 multi")).all(|p| p.contains("[0, 1]") || p.contains("union")), "{:?}", last_paths());
+        assert_eq!(Spi::get_one::<i64>(count).unwrap(), Spi::get_one::<i64>("SELECT count(*) FROM d WHERE body ~ '(^| )x( |$)' AND author_id < 600").unwrap());
+        let e = explain("SELECT count(*) FROM d WHERE body ==> 'x' AND author_id = 42");
+        assert!(e.contains("Custom Scan (bitbm25 multi)") && e.contains("(bitmap: author_id = 42)"), "{e}");
     }
 
     /// Review (RLS 1): a probed source's index values are computed from the candidate's heap row

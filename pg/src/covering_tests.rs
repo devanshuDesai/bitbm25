@@ -1223,6 +1223,9 @@ mod tests {
     #[pg_test]
     fn facets_beside_top_k() {
         fill_ag();
+        // the shape, not the price: on this unvacuumed table the count's visibility fetches every
+        // match, as the row scan does in heap order (ruling 23), so a Sort over it competes
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
         let same_off = |sql: &str| {
             let on = ordered_rows(sql);
             Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();

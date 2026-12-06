@@ -301,6 +301,31 @@ pub(crate) fn c_probe() -> f64 {
     200.0 * unsafe { pg_sys::cpu_operator_cost }
 }
 
+/// A bitmap source's cost per row it returns, past its index paths' (`cost_bitmap_tree_node`):
+/// the bitmap's iteration into ids and their merge with the other sources'. Calibrated (ruling
+/// 23) on a cached 100,000-row table: `body ==> w AND author_id < X` counts ran faster by 0b's
+/// search-then-filter than by the intersect from X = 2,000-3,000 (20-30% of the rows) for
+/// 'history' (13% of the rows) and 'war' (7%); 50 puts both cost crossovers in that range (from
+/// 0.111 to 0.158 a row did). It weighs the bitmap against heap pages priced as reads, so a
+/// large bitmap loses to fetching more cached rows; piece 5 calibrates it with the rest.
+pub(crate) fn c_bitmap_row() -> f64 {
+    BITMAP_ROW_OPS * unsafe { pg_sys::cpu_operator_cost }
+}
+const BITMAP_ROW_OPS: f64 = 50.0;
+
+/// The heap cost of `tuples` rows fetched in heap order from a table of `pages` pages, as Postgres
+/// prices a bitmap heap scan (`compute_bitmap_pages`, `cost_bitmap_heap_scan`): Mackert and
+/// Lohman's pages for one scan with no re-reads, each from random_page_cost down toward
+/// seq_page_cost as the share of the table read grows.
+pub(crate) fn heap_in_order(tuples: f64, pages: f64) -> f64 {
+    // SAFETY: plain reads of the planner's cost GUCs.
+    let (random, seq) = unsafe { (pg_sys::random_page_cost, pg_sys::seq_page_cost) };
+    let t = pages.max(1.0);
+    let fetched = (2.0 * t * tuples / (2.0 * t + tuples)).ceil().min(t);
+    let per_page = if fetched >= 2.0 { random - (random - seq) * (fetched / t).sqrt() } else { random };
+    fetched * per_page
+}
+
 /// The fraction of `rel`'s rows source `k`'s search returns (spec "Cost and choice"): intersect,
 /// its top-level conjuncts' selectivity (`clauselist_selectivity`); union, the OR of its atoms
 /// (each `==>` by its own selectivity, a filter by Postgres's default for an inequality); a bitmap
@@ -349,8 +374,9 @@ pub(crate) unsafe fn source_selectivity(root: *mut pg_sys::PlannerInfo, rel: *mu
 }
 
 /// (startup, total, rows) of a multi-source plan: each streamed source's search (its segments,
-/// and the postings its leaves read), each bitmap read (its index paths' cost only, `costs`), the
-/// candidates' heap fetches (counted once), and each probed leaf's `c_probe()` per candidate;
+/// and the postings its leaves read), each bitmap read (its index paths' cost, `costs`, and
+/// `c_bitmap_row()` per row), the candidates' heap fetches (counted once; in heap order unless
+/// the plan is ordered), and each probed leaf's `c_probe()` per candidate;
 /// candidates multiply the driving selectivities (intersect) or add them, capped at the table's
 /// rows (union). Collected before the first row: startup = total.
 #[allow(clippy::too_many_arguments)]
@@ -381,9 +407,10 @@ pub(crate) unsafe fn multi_cost(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys
             let blocks = ((*index).pages as f64).min(postings).max(1.0);
             search += segments(index) * c_segment() + blocks * c_block() + postings * c_row();
         }
+        // each bitmap: its index paths, then its rows iterated into ids and merged
         for k in plan.bitmaps() {
             let (cost, sel) = costs[k as usize];
-            search += cost;
+            search += cost + sel * n * c_bitmap_row();
             sels.push(sel);
         }
         let cand = match plan.form {
@@ -392,11 +419,12 @@ pub(crate) unsafe fn multi_cost(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys
         }
         .max(1.0);
         let probed: usize = plan.probed(tree).iter().map(|&k| tree.leaves.iter().filter(|l| l.source == k && l.in_tree).count()).sum();
-        let heap = pg_sys::index_pages_fetched(cand, (*rel).pages, (*rel).pages as f64, root) * pg_sys::random_page_cost + cand * pg_sys::cpu_tuple_cost;
-        let total = search + heap + cand * c_probe() * probed as f64;
         if !ordered {
+            // the candidates are fetched in heap order
+            let total = search + heap_in_order(cand, (*rel).pages as f64) + cand * (pg_sys::cpu_tuple_cost + c_probe() * probed as f64);
             return (total, total, (*rel).rows.clamp(1.0, cand));
         }
+        let heap = pg_sys::index_pages_fetched(cand, (*rel).pages, (*rel).pages as f64, root) * pg_sys::random_page_cost + cand * pg_sys::cpu_tuple_cost;
         // an ordered plan (Task 19) streams: its first row after one ranked pass of each stream
         // (a LIMIT pays a fraction of the rest); reading every row takes a pass per refill (the
         // cursor's batch grows 8x), and a TA probes each row seen in the other streams
@@ -432,7 +460,10 @@ unsafe fn segments(index: *mut pg_sys::IndexOptInfo) -> f64 {
 pub(crate) struct Estimate {
     pub(crate) matches: f64,
     pub(crate) segments: f64,
+    /// The heap pages the matches are on (fetched in score order: random reads).
     pub(crate) heap_pages: f64,
+    /// The heap's cost when the matches are fetched in heap order (`heap_in_order`).
+    pub(crate) heap_in_order: f64,
     /// The postings the search reads, and their blocks: an index search's work.
     pub(crate) postings: f64,
     pub(crate) posting_blocks: f64,
@@ -469,11 +500,12 @@ pub(crate) unsafe fn estimate(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::
         };
         let postings = if frac > 0.0 { ((*rel).tuples * frac).max(1.0) } else { matches };
         let posting_blocks = ((*index).pages as f64).min(postings).max(1.0);
-        Estimate { matches, segments: segments.max(1.0), heap_pages, postings, posting_blocks }
+        Estimate { matches, segments: segments.max(1.0), heap_pages, heap_in_order: heap_in_order(matches, (*rel).pages as f64), postings, posting_blocks }
     }
 }
 
-/// (startup, total) of a row scan, unordered or ordered.
+/// (startup, total) of a row scan, unordered (its matches fetched in heap order) or ordered (in
+/// score or column order: random reads).
 pub(crate) fn row_scan(e: &Estimate, ordered: bool) -> (f64, f64) {
     // SAFETY: plain reads of the planner's cost GUCs.
     let (cpu_tuple, random_page) = unsafe { (pg_sys::cpu_tuple_cost, pg_sys::random_page_cost) };
@@ -483,7 +515,8 @@ pub(crate) fn row_scan(e: &Estimate, ordered: bool) -> (f64, f64) {
     // and a generic plan (the default selectivity) is dearer than a custom
     // one only for queries reading under 0.005 of the rows' postings
     let startup = e.segments * c_segment() + if ordered { search } else { 0.0 };
-    let total = e.segments * c_segment() + search + e.matches * cpu_tuple + e.heap_pages * random_page;
+    let heap = if ordered { e.heap_pages * random_page } else { e.heap_in_order };
+    let total = e.segments * c_segment() + search + e.matches * cpu_tuple + heap;
     (startup, total.max(startup))
 }
 
@@ -492,8 +525,12 @@ pub(crate) fn count(e: &Estimate, rel: *mut pg_sys::RelOptInfo) -> f64 {
     // SAFETY: the planner's relation and cost GUCs.
     unsafe {
         let per_page = ((*rel).tuples / ((*rel).pages as f64).max(1.0)).max(1.0);
-        // the postings read (as the ordered scan's search), then the visibility of the matches
-        e.segments * c_segment() + e.posting_blocks * c_block() + e.postings * c_row() + e.matches * (1.0 - (*rel).allvisfrac) * (pg_sys::cpu_tuple_cost + pg_sys::random_page_cost / per_page)
+        // the postings read (as the ordered scan's search), then the visibility of the matches on
+        // pages not all-visible: a page read for each page's worth of them, at most what fetching
+        // them in id order costs (the unordered row scan's heap, `heap_in_order`; ruling 23)
+        let unseen = e.matches * (1.0 - (*rel).allvisfrac);
+        let pages = (unseen * pg_sys::random_page_cost / per_page).min(heap_in_order(unseen, (*rel).pages as f64));
+        e.segments * c_segment() + e.posting_blocks * c_block() + e.postings * c_row() + pages + unseen * pg_sys::cpu_tuple_cost
     }
 }
 
