@@ -537,7 +537,8 @@ checks TINQL leaves independently; the Lead manifest runs on our side.
   `pg/src/tinql_tests.rs` (new), `pg/src/lib.rs` (two `mod` lines, one call in `_PG_init`),
   `pg/src/scan/pred.rs` (`Inputs`, `to_engine`'s leaf arm), `pg/src/scan/exec.rs` (the parse sites,
   `engine_pred`, the `Search::new`/`in_schema` raise sites), `pg/src/scan/count.rs` (the same),
-  `pg/src/scan/cost.rs` (its parse line), `pg/src/diag.rs` (rows, `EngineAt::Query`'s column, the
+  `pg/src/scan/cost.rs` (its parse line), `pg/src/scan/matcher.rs` (a comment), `pg/src/testing.rs`
+  (`column: None`), `pg/src/diag.rs` (rows, `EngineAt::Query`'s column, the
   positions HINT), `pg/src/diag_tests.rs` (`engine_ids_mapped`), `pg/docs/errors/*` (this piece's
   pages and their index rows), `pg/t/030_lead_compat.pl`, `pg/t/031_positions_hint.pl` (new),
   `pg/README.md` (query text, limits, the GUC). open-search-bench branch `ql-bench` (from
@@ -565,8 +566,8 @@ checks TINQL leaves independently; the Lead manifest runs on our side.
     path field (index-level settings) turns the index-level `positions` on and pins the text
     columns that inherited `false` to `positions = 'false'`, so no other field changes. A text
     column is one whose opclass's options function is `bitbm25_text_options` (text and text[]).
-    The new index and the retired old one are named `left(<old>, 40) || '_positions_' || <old
-    oid>` and `left(<old>, 40) || '_retired_' || <old oid>` (no other relation takes those names
+    The new index and the retired old one are named `<old, 40 bytes> || '_positions_' || <old
+    oid>` and `<old, 40 bytes> || '_retired_' || <old oid>` (ruling 33; no other relation takes those names
     by accident; a rerun after a failure finds its own leftover and stops). The catalog SQL is
     schema-qualified (`pg_catalog.`), as Postgres's own internal queries are. The swap is
     one `DO` block (one transaction): it raises unless the new index exists on the table, is
@@ -587,9 +588,16 @@ checks TINQL leaves independently; the Lead manifest runs on our side.
 29. A manifest line may end with `only=<table>,…`: the tables it applies to (`wi-fi~2` is a
     `superset` line on the splitting tokenizer's tables and a `same` line on `docs_ws`, where
     nothing splits).
-30. The positions HINT keeps 0b's generic text for an index on a partition (`relispartition`):
-    its partitioned parent requires it, so the final `DROP` would fail; the HINT names the parent
-    index instead.
+30. For an index on a partition (`relispartition`) the positions HINT is not runnable SQL: its
+    partitioned parent requires it, so it can't be swapped alone; the HINT says to build the
+    partitioned index (named) again with positions on this field.
+31. The engine's `("leaf", n)` is internal numbering (EXPLAIN's `Leaf i` is the host's): it goes
+    to the server log (`detail_log`), never to DETAIL.
+32. `_PG_init` reserves the `bitbm25` GUC prefix (`MarkGUCPrefixReserved`) after every bitbm25
+    GUC is defined, so a misspelled setting that would change rows (`SET
+    bitbm25.fuzzy_transposition_costs = 1`) is Postgres's error, not a silent no-op.
+33. Names in the positions HINT: the old name clipped to 40 bytes on a character boundary, then
+    `_positions_<oid>` / `_retired_<oid>`, quoted with `quote_identifier` (pgrx).
 24. The SQL oracle's `leaf_scores` answers every leaf through the new TINQL module (the old
     two-shape `parse` is TINQL's `a b` / `a OR b` and goes). `Spec` gains `gaps` and
     `transpositions` (defaults `collapse`, `False`) and `load_leaves` passes them; `random_stmt`,
@@ -633,7 +641,8 @@ pub(crate) struct Inputs<'a> {
   - `fuzzy_transposition_guc`: table `f (id int, body text)` rows `(1,'abcd'), (2,'acbd'),
     (3,'xyz')`, index `WITH (positions = true)`. `SHOW bitbm25.fuzzy_transposition_cost` = `2`.
     `body ==> 'abcd~1'` → `[1]` (`acbd` is a swap: 2 edits at TIN's cost); after
-    `SET bitbm25.fuzzy_transposition_cost = 1` → `[1, 2]`; `SET … = 3` → error, SQLSTATE `22023`.
+    `SET bitbm25.fuzzy_transposition_cost = 1` → `[1, 2]`; `SET … = 3` → error, SQLSTATE `22023`;
+    `SET bitbm25.fuzzy_transposition_costs = 1` (misspelt) → an error (ruling 32).
   - `literal_split_from_the_index`: index `WITH (max_token_bytes = 4)`; `body ==> 'abcdefg*'`
     → SQLSTATE `42601`, HINT ends `See bitbm25 error tinql-literal-split.` (Task 11 adds the row;
     until then this checks the message `the literal "abcdefg" is 7 bytes; the index cuts terms
@@ -744,7 +753,8 @@ pub(crate) fn query_leaf(e: &std::io::Error) -> Option<usize>;
 // pg/src/scan/exec.rs
 /// The engine leaves' texts by the engine's leaf number, to raise a search's build error at the
 /// text of the leaf it names.
-pub(crate) struct LeafTexts { texts: Vec<(String, i32 /* caret location */, Option<LeafColumn> /* Task 13; None until then */)>, estate: *mut pg_sys::EState, relation: Option<(pg_sys::Oid, pg_sys::Oid)> }
+pub(crate) struct LeafTexts { texts: Vec<(String, i32 /* caret location */)>, estate: *mut pg_sys::EState, relation: Option<(pg_sys::Oid, pg_sys::Oid)> }
+// Task 13 adds each leaf's `LeafColumn` to the tuple.
 impl LeafTexts { pub(crate) fn raise(&self, e: std::io::Error) -> ! }  // EngineAt::Query at the named leaf, else Other
 pub(crate) fn engine_pred(..same arguments..) -> (bitbm25::Pred, BTreeSet<u16>, Vec<Option<usize>>, LeafTexts);
 ```
@@ -755,9 +765,10 @@ leaf beyond keeping them); the caret is computed only when raising (0b's rule).
   - `build_error_at_its_leaf`: `b2 (title text, body text)`, index `(title, body)` (no positions),
     one row; `fields("SELECT * FROM b2 WHERE title ==> 'x' AND body ==> '\"a b\"'")` → `f[0]`
     `55000`, `f[4]` contains `bitbm25 query text, character 1: "a b"`, `(f[5], f[6])` =
-    `("b2", "b2_idx")`.
+    `("b2", "b2_idx")`, `f[2]` holds no `leaf` (ruling 31).
   - `plain_path_error_at_its_leaf`: one-field `b1 (body text)` without positions:
-    `body ==> '"a b"'` → the same CONTEXT and names (the plain path's `Search::new`).
+    `body ==> '"a b"'` → the same CONTEXT and names (the plain path's `Search::new`); the same for
+    `SELECT count(*) FROM b1 WHERE body ==> '"a b"'` (EXPLAIN `bitbm25 count`, plain count path).
   - `expansion_limit_at_its_pattern`: `b3 (body text)`, one row of 70,000 distinct terms
     (`string_agg('x' || g, ' ')`), index `WITH (tokenizer = 'whitespace')`:
     `body ==> 'y OR x*'` → SQLSTATE `54000`, id `query-too-many-terms`, CONTEXT
@@ -766,10 +777,11 @@ leaf beyond keeping them); the caret is computed only when raising (0b's rule).
     (EXPLAIN shows `bitbm25 count`) → the same CONTEXT.
   - `matcher_and_aggregate_errors_at_their_leaf`: `b2` with a `note int` column (not covered):
     `SELECT * FROM b2 WHERE body ==> '"a b"' OR note < 0` (`Mode: matcher`: the statistics
-    search) and `SELECT count(*), sum(note) FROM b2 WHERE title ==> 'x' AND body ==> '"a b"'`
-    with `note` covered in a second table `b4` (the aggregate scan) → the same CONTEXT.
+    search), and a second table `b4 (title text, body text, note int)` with `note` covered by its
+    index: `SELECT count(*), sum(note) FROM b4 WHERE title ==> 'x' AND body ==> '"a b"'` (the
+    aggregate scan) → the same CONTEXT.
 - [ ] **Step 2: Run** — they fail (`f[4]` has no `bitbm25 query text`; no table names).
-- [ ] **Step 3: Implement.** `query_leaf`: `bitbm25::diagnostic(e)` → `Refused { id, values }`
+- [ ] **Step 3: Implement.** `raise_engine` moves `("leaf", _)` from DETAIL to `detail_log`. `query_leaf`: `bitbm25::diagnostic(e)` → `Refused { id, values }`
   with `id != "invalid-input"` → the `"leaf"` value parsed. `engine_pred` fills `texts[j]` for
   engine leaf `j = engine_idx[i]`. `start`: plain path `Search::new(..)` raises at `inner.at(&text,
   0)` when `query_leaf(&e).is_some()`, else `Other`; general path `Search::in_schema(..)` (row and matcher-stats sites) →
@@ -844,13 +856,15 @@ generic HINT stays.
     with the row `(1, 'x', 'a b')` (an empty index raises nothing: `validate` sees no segment),
     index `pt_idx ON pt USING bitbm25 (title, body bitbm25_text_ops (k1 = 2)) WITH (b = 0.5)
     WHERE id > 0`; `fields("SELECT * FROM pt WHERE id > 0 AND body ==> '\"a b\"'")[3]` starts
-    with `CREATE INDEX CONCURRENTLY pt_idx_positions ON public.pt USING bitbm25 (title ` and
+    with `CREATE INDEX CONCURRENTLY pt_idx_positions_<'pt_idx'::regclass::oid> ON public.pt USING bitbm25 (title ` and
     contains `body ` … `(k1='2'` or `k1 = '2'` as `attoptions` spells it `, positions = 'true')`,
     `WITH (b = '0.5', retired = 'true') WHERE (id > 0);` and ends with `swapped in.  See bitbm25
     error phrase-needs-positions.`; a jsonb case: `pj (id int, title text, meta jsonb)` index
     `(title, meta)` with a row `{"c": "a b"}`, `meta->>'c' ==> '"a b"'` → the HINT has
     `title <nsp>.bitbm25_text_ops (positions = 'false')` and `positions = 'true'` among the
-    `WITH` options; a partition's index → 0b's generic HINT naming the parent index.
+    `WITH` options; a partition's index → `This index is on a partition, so it can't be swapped
+    alone: build the partitioned index <parent> again with positions = true on this field.`
+    (ruling 30).
   - TAP `t/031_positions_hint.pl`: the same table and index with 2 rows (`'a b'`, `'b a'`); the
     phrase query fails; the HINT (from psql's stderr) runs as given through psql with
     `on_error_stop => 0` (a user's default); the query then returns `1`; `pt_idx` no longer
@@ -888,7 +902,9 @@ generic HINT stays.
   engine or the manifest: fixed at its root, in its own commit).
 - [ ] **Step 3:** `t/lead_queries.txt`: the `wi-fi~2` superset line gains `only=docs,docs_pre,docs_col`
   and a line `same	wi-fi~2	only=docs_ws` is added (ruling 29); the header documents `only=`.
-  `t/030` and `lead_manifest_here` skip a line on tables its `only=` leaves out.
+  `t/030` and `lead_manifest_here` skip a line on tables its `only=` leaves out; `t/030`'s
+  thresholds count table runs (`superset` ≥ 4·2 + 3) and its docs2 pairs take only the `same`
+  lines whose `only=` admits `docs` (the `only=` field split off before the query is used).
   `t/030`: `docs2_idx ... WITH (positions = true)` (its pairs now include phrases).
   `perl -c` passes; under `check.sh` the test reports `skipped: set LEAD_PORT to a running Lead
   server to compare with it` (no Lead here).
