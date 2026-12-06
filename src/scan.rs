@@ -1485,7 +1485,10 @@ pub(crate) enum Ranker<'r> {
     Tuples { top: &'r mut crate::TupleTop, after: Option<&'r crate::SortTuple>, floor: Option<&'r crate::SortTuple> },
 }
 
-pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], mut ranker: Ranker, prune: bool, mut truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>) {
+/// `contribs`: each kept row's per-leaf contributions (`Scan::contributions_of`), for a search
+/// with `with_contributions`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], mut ranker: Ranker, prune: bool, mut truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>, mut contribs: Option<&mut std::collections::HashMap<u64, Vec<Vec<f64>>>>) {
     // An OR of BM25 leaves that each match where they hold a term: a row's score is the sum over
     // the terms it holds (each weighted by its leaves), whatever their fields, so it ranks as one
     // OR, each term with its own field's constants.
@@ -1717,6 +1720,11 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
                         let lt = s.leaf_tri.borrow();
                         t.insert(id, lt.iter().map(|x| if x.t >> r & 1 == 1 { crate::Truth::True } else if x.u >> r & 1 == 1 { crate::Truth::Unknown } else { crate::Truth::False }).collect());
                     }
+                    if let Some(c) = contribs.as_deref_mut() {
+                        let mut out = Vec::with_capacity(plan.leaves.len());
+                        s.contributions_of(b, r, plan, fields, &mut out);
+                        c.insert(id, out);
+                    }
                 }
             }
         }
@@ -1865,6 +1873,27 @@ impl Scan<'_, '_> {
             PNode::And(ks) | PNode::Or(ks) | PNode::DisMax(ks) => ks.iter().any(|k| self.holds_leaf(r, k)),
             PNode::Not(k) => self.holds_leaf(r, k),
             PNode::Filter(_) | PNode::True => false,
+        }
+    }
+
+    /// Row `r`'s contributions, leaf by leaf (`plan.leaves`' order, depth-first): exactly what
+    /// `score_node` adds for each TRUE leaf (each term's `w · s`, or the constant), in its order;
+    /// empty for a leaf not TRUE.
+    fn contributions_of(&self, b: u32, r: u32, plan: &PredPlan, fields: &[Option<FieldScan>], out: &mut Vec<Vec<f64>>) {
+        let lt = self.leaf_tri.borrow();
+        for (i, leaf) in plan.leaves.iter().enumerate() {
+            let mut c = Vec::new();
+            if lt[i].t >> r & 1 == 1 {
+                match leaf.weight {
+                    crate::Weighting::Constant(k) => c.push(k as f64),
+                    _ => {
+                        if let Some(fs) = fields.get(leaf.field as usize).and_then(Option::as_ref) {
+                            c.extend(leaf.positive.iter().filter_map(|&(j, w)| self.term_score(j, b, r, fs, w)));
+                        }
+                    }
+                }
+            }
+            out.push(c);
         }
     }
 

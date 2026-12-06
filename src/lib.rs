@@ -380,6 +380,7 @@ pub struct Search {
     columns: Arc<[ColumnSpec]>,        // the schema's columns, which `order` checks keys against
     stop: Option<Interrupt>,
     ext: Option<Arc<CollectionStats>>, // statistics from outside (`with_stats`)
+    contributions: bool,               // a cursor keeps each row's per-leaf contributions (`with_contributions`)
 }
 
 impl Search {
@@ -480,7 +481,7 @@ impl Search {
                         }
                     };
                     let alt = Alt::Lazy { pred: leaf, upper, plan: std::sync::OnceLock::new() };
-                    return Ok(Search { parts: parts.into(), q: Arc::new(inner), field, tree: None, weights, filters: shared(filters, &NO_FILTERS), collapsed, alt: Arc::new(alt), keys: NO_KEYS.clone(), columns: shared(columns.to_vec(), &NO_COLUMNS), stop: None, ext: None });
+                    return Ok(Search { parts: parts.into(), q: Arc::new(inner), field, tree: None, weights, filters: shared(filters, &NO_FILTERS), collapsed, alt: Arc::new(alt), keys: NO_KEYS.clone(), columns: shared(columns.to_vec(), &NO_COLUMNS), stop: None, ext: None, contributions: false });
                 }
                 let leaf = if collapsed == pred::Collapsed::No { Pred::Leaf { field, query, weight: Weighting::Bm25 } } else { original() };
                 if filters.is_empty() { leaf } else { Pred::And(std::iter::once(leaf).chain(filters.iter().cloned().map(Pred::Filter)).collect()) }
@@ -495,7 +496,7 @@ impl Search {
         let mut plan = pred::PredPlan::new(&tree);
         plan.upper = upper;
         let plan = Arc::new(plan);
-        Ok(Search { parts: parts.into(), q: Arc::new(Query::Or(vec![])), field: 0, tree: Some(plan.clone()), weights: None, filters: NO_FILTERS.clone(), collapsed: pred::Collapsed::No, alt: Arc::new(Alt::Ready(plan)), keys: NO_KEYS.clone(), columns: shared(columns.to_vec(), &NO_COLUMNS), stop: None, ext: None })
+        Ok(Search { parts: parts.into(), q: Arc::new(Query::Or(vec![])), field: 0, tree: Some(plan.clone()), weights: None, filters: NO_FILTERS.clone(), collapsed: pred::Collapsed::No, alt: Arc::new(Alt::Ready(plan)), keys: NO_KEYS.clone(), columns: shared(columns.to_vec(), &NO_COLUMNS), stop: None, ext: None, contributions: false })
     }
 
 
@@ -548,6 +549,15 @@ impl Search {
         self
     }
 
+    /// Keep, for each row a cursor yields, every contribution of each `Pred::Leaf` in the order
+    /// the engine adds them (`Cursor::contributions`), so a host can replay a score across
+    /// searches in the oracle's order. Off by default; a search with it ranks on the general path
+    /// (query-shape ruling 7).
+    pub fn with_contributions(mut self) -> Search {
+        self.contributions = true;
+        self
+    }
+
     fn interrupted(&self) -> bool {
         self.stop.as_ref().is_some_and(|f| f())
     }
@@ -570,7 +580,7 @@ impl Search {
             check_ext(ext, self.alt(), &views(&self.parts))?;
         }
         if !self.keys.is_empty() {
-            return Ok(self.ranked_tuples(k, prune, None, None, truths, false)?.into_iter().map(|(t, s)| (t.id, s)).collect());
+            return Ok(self.ranked_tuples(k, prune, None, None, truths, None, false)?.into_iter().map(|(t, s)| (t.id, s)).collect());
         }
         let latch = self.latch();
         latch.check()?;
@@ -601,7 +611,7 @@ impl Search {
             Some(plan) => {
                 let mut top = TopK { k, heap: BinaryHeap::with_capacity(k.saturating_add(1).min(1 << 16)) };
                 if k > 0 {
-                    search_tree(&views, plan, prune, self.ext.as_deref(), truths, &stop, &mut |seg, plan, fields, prune, truths| scan::rank_tree(seg, plan, fields, scan::Ranker::Score(&mut top), prune, truths))?;
+                    search_tree(&views, plan, prune, self.ext.as_deref(), truths, &stop, &mut |seg, plan, fields, prune, truths| scan::rank_tree(seg, plan, fields, scan::Ranker::Score(&mut top), prune, truths, None))?;
                 }
                 top.into_sorted()
             }
@@ -612,7 +622,9 @@ impl Search {
     /// Every match, best first, for as long as the caller reads (a host that drops rows after the
     /// index can't know k up front). It owns its search.
     pub fn cursor(self) -> Cursor {
-        Cursor { by_tuple: !self.keys.is_empty() || matches!(self.collapsed, pred::Collapsed::Or(_)), k: if self.keys.is_empty() && !matches!(self.collapsed, pred::Collapsed::Or(_)) { 0 } else { 10 }, s: self, hits: Vec::new(), pos: 0, done: false, err: None, truths: HashMap::new(), last: None, tuples: Vec::new(), last_tuple: None, shared: None, exhausted: false }
+        // contributions are recorded on the general path, which refills by tuple
+        let by_tuple = !self.keys.is_empty() || matches!(self.collapsed, pred::Collapsed::Or(_)) || self.contributions;
+        Cursor { by_tuple, k: if by_tuple { 10 } else { 0 }, s: self, hits: Vec::new(), pos: 0, done: false, err: None, truths: HashMap::new(), contribs: HashMap::new(), last: None, tuples: Vec::new(), last_tuple: None, shared: None, exhausted: false }
     }
 
     /// `new` under the index's current schema: parts with another base fingerprint or more
@@ -663,7 +675,8 @@ impl Search {
 
     /// The best `k` rows by full sort tuple, strictly after `after` and none strictly after
     /// `floor`, with their scores (and the general path's leaf results into `truths`).
-    fn ranked_tuples(&self, k: usize, prune: bool, after: Option<&SortTuple>, floor: Option<&SortTuple>, truths: Option<&mut HashMap<u64, Vec<Truth>>>, group: bool) -> io::Result<Vec<(SortTuple, f32)>> {
+    #[allow(clippy::too_many_arguments)]
+    fn ranked_tuples(&self, k: usize, prune: bool, after: Option<&SortTuple>, floor: Option<&SortTuple>, truths: Option<&mut HashMap<u64, Vec<Truth>>>, mut contribs: Option<&mut HashMap<u64, Vec<Vec<f64>>>>, group: bool) -> io::Result<Vec<(SortTuple, f32)>> {
         if let Some(ext) = &self.ext {
             check_ext(ext, self.alt(), &views(&self.parts))?;
         }
@@ -674,7 +687,7 @@ impl Search {
         latch.check()?;
         let mut top = if group { TupleTop::grouped(self.sort_keys(), k) } else { TupleTop::new(self.sort_keys(), k) };
         search_tree(&views(&self.parts), self.alt(), prune, self.ext.as_deref(), truths, &|| latch.stopped(), &mut |seg, plan, fields, prune, truths| {
-            scan::rank_tree(seg, plan, fields, scan::Ranker::Tuples { top: &mut top, after, floor }, prune, truths)
+            scan::rank_tree(seg, plan, fields, scan::Ranker::Tuples { top: &mut top, after, floor }, prune, truths, contribs.as_deref_mut())
         })?;
         latch.after()?;
         Ok(top.into_sorted())
@@ -1653,6 +1666,7 @@ pub struct Cursor {
     done: bool,
     err: Option<io::Error>, // yielded first, then the cursor ends
     truths: HashMap<u64, Vec<Truth>>, // the general path's leaf results of the hits at hand
+    contribs: HashMap<u64, Vec<Vec<f64>>>, // with `with_contributions`: each hit's, per leaf
     last: Option<u64>,                // the id last yielded
     by_tuple: bool,                   // refills by full sort tuple, strictly after the last yielded
     tuples: Vec<SortTuple>,           // with `by_tuple`: each hit's tuple
@@ -1666,6 +1680,13 @@ impl Cursor {
     /// threshold.
     pub fn tuple(&self) -> Option<&SortTuple> {
         self.last_tuple.as_ref()
+    }
+
+    /// The row last yielded's contributions, one `Vec` per `Pred::Leaf` numbered depth-first (as
+    /// `leaves`): each scoring term's `w · score` (or the leaf's constant), in the order the engine
+    /// adds them; empty for a leaf not TRUE. `[]` for a search without `with_contributions`.
+    pub fn contributions(&self) -> &[Vec<f64>] {
+        self.last.and_then(|id| self.contribs.get(&id)).map_or(&[], Vec::as_slice)
     }
 
     /// The row last yielded's result for each `Pred::Leaf` of the search, numbered depth-first:
@@ -1733,12 +1754,14 @@ impl Cursor {
             }
             let floor = self.shared.as_ref().and_then(|s| s.get());
             self.truths.clear();
-            let truths = (self.s.tree.is_some() || matches!(self.s.collapsed, pred::Collapsed::Or(_))).then_some(&mut self.truths);
+            self.contribs.clear();
+            let truths = (self.s.tree.is_some() || matches!(self.s.collapsed, pred::Collapsed::Or(_)) || self.s.contributions).then_some(&mut self.truths);
+            let contribs = self.s.contributions.then_some(&mut self.contribs);
             // Unbounded (no LIMIT to go by): each batch with its last group of the first key whole
             // and the row after it (`TupleTop::grouped`), batches growing eightfold, so pulling n
             // rows costs few passes. Bounded: k rows, as the LIMIT says, then doubling.
             let unbounded = self.shared.is_none();
-            match self.s.ranked_tuples(self.k, true, self.last_tuple.as_ref(), floor.as_ref(), truths, unbounded) {
+            match self.s.ranked_tuples(self.k, true, self.last_tuple.as_ref(), floor.as_ref(), truths, contribs, unbounded) {
                 Ok(got) => {
                     self.exhausted = got.len() < self.k;
                     (self.hits, self.tuples) = got.into_iter().map(|(t, s)| ((t.id, s), t)).unzip();

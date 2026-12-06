@@ -393,3 +393,103 @@ fn boosted_repeats_group_as_written() {
         assert_eq!(got, [want[0].clone(), want[0].clone(), want[0].clone()], "{first:?}");
     }
 }
+
+/// The oracle's walk over `p` from a row's leaf values and contributions (leaves numbered
+/// depth-first): each TRUE leaf's contributions added in order to one `f64`; a dis-max adds the
+/// best of its children holding a TRUE leaf, each accumulated apart. Returns whether a leaf
+/// under `p` is TRUE.
+fn replay(p: &Pred, leaves: &[bitbm25::Truth], contribs: &[Vec<f64>], next: &mut usize, acc: &mut f64) -> bool {
+    match p {
+        Pred::Leaf { .. } => {
+            let i = *next;
+            *next += 1;
+            let on = leaves[i] == bitbm25::Truth::True;
+            if on {
+                contribs[i].iter().for_each(|c| *acc += c);
+            }
+            on
+        }
+        Pred::And(v) | Pred::Or(v) => v.iter().fold(false, |any, k| replay(k, leaves, contribs, next, acc) | any),
+        Pred::Not(k) => replay(k, leaves, contribs, next, acc),
+        Pred::DisMax(v) => {
+            let mut best: Option<f64> = None;
+            for k in v {
+                let mut a = 0.0;
+                if replay(k, leaves, contribs, next, &mut a) {
+                    best = Some(best.map_or(a, |b: f64| b.max(a)));
+                }
+            }
+            if let Some(b) = best {
+                *acc += b;
+            }
+            best.is_some()
+        }
+        _ => false,
+    }
+}
+
+/// `p` with its boosts swapped for the contribution tests' factors (1e30 → 3e7, and 0.5 → 1e-7
+/// on odd seeds), so both the folded and the unfolded weights are exercised.
+fn reweighed(p: Pred, odd: bool) -> Pred {
+    match p {
+        Pred::Leaf { field, query: Query::Boost(q, w), weight } => {
+            let w = if w == 1e30 { 3e7 } else if w == 0.5 && odd { 1e-7 } else { w };
+            Pred::Leaf { field, query: Query::Boost(q, w), weight }
+        }
+        Pred::And(v) => Pred::And(v.into_iter().map(|p| reweighed(p, odd)).collect()),
+        Pred::Or(v) => Pred::Or(v.into_iter().map(|p| reweighed(p, odd)).collect()),
+        Pred::DisMax(v) => Pred::DisMax(v.into_iter().map(|p| reweighed(p, odd)).collect()),
+        Pred::Not(k) => Pred::Not(Box::new(reweighed(*k, odd))),
+        p => p,
+    }
+}
+
+#[test]
+fn contributions_replay_to_the_score() {
+    let mut f = FieldSpec::new(Analyzer::whitespace());
+    (f.positions, f.gaps) = (true, PositionGaps::Collapse);
+    let s = std::sync::Arc::new(Schema::new(SchemaId { base: 13, paths: 0 }, vec![f.clone(), f], vec![ColumnSpec::new(ColumnKind::Int, false)]));
+    let rows = oracle::random_rows(23, &s, 3_000);
+    let parts = vec![build_rows(&s, &rows)];
+    let vocab: Vec<String> = (0..30).map(|i| format!("t{i}")).collect();
+    let (mut tried, mut rows_seen) = (0, 0);
+    for seed in 0..1_000u64 {
+        let p = reweighed(oracle::random_pred(seed, &s, &vocab), seed % 2 == 1);
+        let Ok(search) = Search::in_schema(s.clone(), parts.clone(), p.clone()) else { continue };
+        tried += 1;
+        for keys in [vec![bitbm25::SortKey::Score], vec![bitbm25::SortKey::Column { col: 0, desc: false, nulls_first: false }]] {
+            let mut cur = search.clone().with_contributions().order(keys.clone()).unwrap().cursor();
+            let mut plain = search.clone().order(keys.clone()).unwrap().cursor();
+            while let Some(hit) = cur.next() {
+                let (id, score) = hit.unwrap();
+                let (pid, pscore) = plain.next().expect("as many rows").unwrap();
+                assert_eq!((id, score.to_bits()), (pid, pscore.to_bits()), "{p:?} {keys:?}: with and without contributions");
+                assert!(plain.contributions().is_empty(), "off by default");
+                let (mut next, mut acc) = (0, 0.0);
+                replay(&p, cur.leaves(), cur.contributions(), &mut next, &mut acc);
+                assert_eq!(cur.contributions().len(), next, "{p:?}: one Vec per leaf");
+                assert_eq!((acc as f32).to_bits(), score.to_bits(), "{p:?} {keys:?} row {id}: replayed {acc} vs {score}");
+                rows_seen += 1;
+            }
+            assert!(plain.next().is_none(), "{p:?} {keys:?}: as many rows");
+        }
+    }
+    assert!(tried > 800 && rows_seen > 50_000, "{tried} searches, {rows_seen} rows");
+}
+
+#[test]
+fn contributions_of_constant_and_untrue() {
+    let s = schema(1, true);
+    let rows = rows_of(&[Some("a"), Some("b c")]);
+    let parts = vec![build_rows(&s, &rows)];
+    let p = Pred::Or(vec![Pred::Leaf { field: 0, query: t("a"), weight: Weighting::Constant(2.5) }, leaf(t("b"))]);
+    let mut cur = Search::new(parts, p).unwrap().with_contributions().cursor();
+    let mut seen = 0;
+    while let Some(hit) = cur.next() {
+        if hit.unwrap().0 == 0 {
+            assert_eq!(cur.contributions(), &[vec![2.5], vec![]]);
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 1);
+}
