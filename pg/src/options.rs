@@ -366,12 +366,12 @@ pub(crate) fn resolve(p: &Picked, at: &Clause) -> Result<Analyzer, OptionError> 
     }
     form.parse::<Analyzer>().map_err(|e| {
         // a refusal naming a key goes back to the option that wrote it
-        let key = match bitbm25::diagnostic(&e) {
-            Some(bitbm25::Diagnostic::Refused { id: "analyzer-config-invalid", values, .. }) => values.iter().find(|v| v.0 == "option").map(|v| v.1.clone()),
-            _ => None,
+        let (key, why) = match bitbm25::diagnostic(&e) {
+            Some(bitbm25::Diagnostic::Refused { id: "analyzer-config-invalid", values, construct, .. }) => (values.iter().find(|v| v.0 == "option").map(|v| v.1.clone()), construct.clone()),
+            _ => (None, String::new()),
         };
         match key.and_then(|k| (1..N).find(|&i| ANALYSIS[i].key == k)).and_then(|i| p.0[i].map(|(v, l)| (i, v, l))) {
-            Some((i, v, l)) => invalid(i, l, v, e.to_string(), format!("Use a value the detail allows: {}.", at.with(l, &[(Clause::shown(i, l), "<value>")]))),
+            Some((i, v, l)) => invalid(i, l, v, why, format!("Use a value the detail allows: {}.", at.with(l, &[(Clause::shown(i, l), "<value>")]))),
             None => OptionError::Engine(e),
         }
     })

@@ -311,6 +311,8 @@ pub fn expand_synonyms(
     flush(&mut word, &mut runs);
     Ok(match mode {
         SynonymMode::All => runs.join(" "),
+        // no run: the empty query, as `All` gives (`[]` is a TINQL error)
+        SynonymMode::Any if runs.is_empty() => String::new(),
         SynonymMode::Any => format!("[{}]", runs.join(" ")),
     })
 }

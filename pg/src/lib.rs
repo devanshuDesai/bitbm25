@@ -45,6 +45,7 @@ mod page;
 mod options_tests;
 mod scan;
 mod sql;
+mod synonyms;
 mod vacuum;
 #[cfg(any(test, feature = "pg_test"))]
 mod vacuum_tests;

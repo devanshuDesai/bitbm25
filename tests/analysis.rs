@@ -645,6 +645,16 @@ mod synonyms {
     }
 
     #[test]
+    fn no_run_is_empty_in_both_modes() {
+        // `[]` would be TINQL's "empty [ ]" error: words with no run give the empty query
+        for words in ["", "the a", "  "] {
+            for mode in [SynonymMode::All, SynonymMode::Any] {
+                assert_eq!(expand_synonyms(&an("standard stop=english"), true, words, &[Some("sofa, couch")], mode, 32).unwrap(), "", "{words:?} {mode:?}");
+            }
+        }
+    }
+
+    #[test]
     fn longest_match_and_union() {
         let rules = ["new york, ny", "new york => big apple", "new, fresh"];
         // the two-word rules win over `new`, and both contribute
