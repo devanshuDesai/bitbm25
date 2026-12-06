@@ -597,9 +597,18 @@ checks TINQL leaves independently; the Lead manifest runs on our side.
     to the server log (`detail_log`), never to DETAIL.
 32. `_PG_init` reserves the `bitbm25` GUC prefix (`MarkGUCPrefixReserved`) after every bitbm25
     GUC is defined, so a misspelled setting that would change rows (`SET
-    bitbm25.fuzzy_transposition_costs = 1`) is Postgres's error, not a silent no-op.
+    bitbm25.fuzzy_transposition_costs = 1`) is Postgres's error, not a silent no-op, once the
+    library is loaded (a backend's first bitbm25 index); one set before that draws Postgres's
+    WARNING at load and is dropped (`session_preload_libraries` loads it at connection).
 33. Names in the positions HINT: the old name clipped to 40 bytes on a character boundary, then
     `_positions_<oid>` / `_retired_<oid>`, quoted with `quote_identifier` (pgrx).
+34. Deferred (whole-branch review minor): a `==>` evaluated row by row outside the engine's tree
+    (a volatile query text) answers a phrase on a field without positions through the matcher,
+    where the same text in the tree is refused `phrase-needs-positions`. No wrong rows; refusing
+    it alike needs a public `Query::is_positional` in the engine.
+35. Span shapes (the `Unordered` grouping) ignore `Boost`: with additive weights a repeated
+    scoring pattern's terms expand to `Boost(term, 0)`, which must not split equal children; a
+    slot may hold a weighted query (whole-branch review, merge finding).
 24. The SQL oracle's `leaf_scores` answers every leaf through the new TINQL module (the old
     two-shape `parse` is TINQL's `a b` / `a OR b` and goes). `Spec` gains `gaps` and
     `transpositions` (defaults `collapse`, `False`) and `load_leaves` passes them; `random_stmt`,
