@@ -909,6 +909,27 @@ mod tests {
                 None => assert_eq!(rows(&direct), rows(&fenced), "{select}"),
             }
         }
+        // the [0.5] stand-in for a fraction the final function raises on (or NULL) is a numeric
+        // operand's, whose cast can raise first; an int or float operand's percentile is a count
+        for (select, raises) in [
+            ("percentile_cont(1.5) WITHIN GROUP (ORDER BY f)", true),
+            ("percentile_cont(ARRAY[0.5, 2]) WITHIN GROUP (ORDER BY s)", true),
+            ("percentile_cont(NULL) WITHIN GROUP (ORDER BY i)", false),
+            ("percentile_cont(NULL::float8[]) WITHIN GROUP (ORDER BY b)", false),
+        ] {
+            let direct = format!("SELECT {select} FROM er WHERE body ==> 'x'");
+            assert!(aggs_of(&direct).starts_with("[Count(Some("), "{select}: {}", aggs_of(&direct));
+            let fenced = format!("SELECT {select} FROM (SELECT * FROM er WHERE body ==> 'x' OFFSET 0) s");
+            match raises {
+                true => assert_eq!(fields(&direct)[..2], fields(&fenced)[..2], "{select}"),
+                false => assert_eq!(rows(&direct), rows(&fenced), "{select}"),
+            }
+        }
+    }
+
+    /// The engine aggregates `sql`'s aggregate scan is planned with.
+    fn aggs_of(sql: &str) -> String {
+        Spi::get_one::<String>(&format!("SELECT bitbm25.test_aggs({})", pgrx::spi::quote_literal(sql))).unwrap().unwrap_or_default()
     }
 
     /// Moments are Postgres's digits (A9): the state serialized as its deserializer reads it and
@@ -1664,12 +1685,28 @@ mod tests {
                 let direct = format!("SELECT {select} FROM wv WHERE body ==> 'x' AND un = {value} {tail}");
                 let plan = plan_of(&direct);
                 assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{select}: {plan}");
+                assert!(aggs_of(&direct).contains("Percentile {"), "{select}: {}", aggs_of(&direct));
                 let (pushed, want) = (fields(&direct), fields(&format!("SELECT {select} FROM (SELECT * FROM wv WHERE body ==> 'x' AND un = {value} OFFSET 0) s {tail}")));
                 assert_eq!(pushed[..2], want[..2], "{select} over {value:.20}");
                 assert_eq!(pushed[..2], ["22003".to_string(), format!("\"{text}\" is out of range for type double precision")], "{select}");
                 assert!(pushed[3].ends_with("See bitbm25 error pushed-expression-error."), "{pushed:.300?}");
             }
         }
+    }
+
+    /// percentile_cont holds each input as the double it casts to: 2,000 unconstrained values of
+    /// 200 digits under work_mem 64kB are pushed and equal Postgres's, where their bytes would pass
+    /// the run's budget (the estimate takes 24 bytes a row).
+    #[pg_test]
+    fn percentile_cont_holds_doubles() {
+        Spi::run(
+            "CREATE TABLE pc (id int, body text, un numeric); INSERT INTO pc SELECT g, 'x', (g::text || repeat('7', 199))::numeric FROM generate_series(1, 2000) g;
+             CREATE INDEX pc_idx ON pc USING bitbm25 (body, un); ANALYZE pc; UPDATE pg_class SET relallvisible = relpages WHERE oid = 'pc'::regclass;
+             SET LOCAL work_mem = '64kB'",
+        )
+        .unwrap();
+        let (got, want) = both("percentile_cont(0.5) WITHIN GROUP (ORDER BY un)", "pc", "body ==> 'x'", "");
+        assert_eq!(got, want);
     }
 
     /// Unconstrained numeric and numeric(p > 38, s) columns index, and a numrange bound of any

@@ -183,6 +183,15 @@ times higher, against 0.85 to 0.94 without them, and its cold first query took p
   order (Postgres raising where the exact sum is finite) is a difference.
 - `min`, `max` and group keys of a float column may show `-0` where Postgres shows `0` (or the
   reverse): the two are equal, and which one is shown follows the index's order.
+- Equal unconstrained `numeric` values of different display scales (`1.5` and `1.50`, also as
+  `numrange` bounds) are one value, and which one is shown differs: the index keeps the lowest
+  row's (`min`, `max`, group keys), the first it visits (the `DISTINCT` aggregates), the one whose
+  stored form sorts first (ties in `percentile_disc`), and row order among equal values of
+  `array_agg(… ORDER BY …)`; Postgres keeps the later in scan order (`numeric_smaller`,
+  `numeric_larger`) or its sort's choice. The results are equal by value (`trim_scale`), except
+  `avg(DISTINCT x)`, whose result scale comes from the kept values' (`select_div_scale`): over `1`,
+  `1.00000000000000000000`, `2` and `4` it is `2.3333333333333333` or `2.33333333333333333333`.
+  `numeric(p,s)` columns have one scale and agree exactly.
 - The field that orders an index's rows is chosen at build: the `order_field` option, else the only
   text field, else the one with the largest average raw size (ruling R2). It changes speed only,
   never results.

@@ -764,12 +764,13 @@ impl Cx<'_> {
                 };
                 // the engine computes in-range fractions; for a NULL argument (NULL in every group) or
                 // one out of range (raised by `finalize` as Postgres's final function raises it) only
-                // the count is needed, and of `cont` the cast of every input too, which Postgres
-                // makes before (it may raise: 1e400 past float8)
+                // the count is needed, and of `cont` over a numeric the cast of every input too,
+                // which Postgres makes before (it may raise: 1e400 past float8; an int's or a
+                // float's can't)
                 let given: Vec<f64> = fractions.iter().flatten().flatten().copied().collect();
                 let agg = if !given.is_empty() && given.iter().all(|p| (0.0..=1.0).contains(p)) {
                     Agg::Percentile { col: c.col, fractions: given, cont }
-                } else if cont {
+                } else if cont && matches!(c.kind, ColumnKind::Numeric { .. } | ColumnKind::NumericAny) {
                     Agg::Percentile { col: c.col, fractions: vec![0.5], cont }
                 } else {
                     Agg::Count(Some(c.col))
@@ -1259,6 +1260,13 @@ unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::Rel
     }
 }
 
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+thread_local! {
+    /// The engine aggregates of the last aggregate scan planned in this backend, as Debug text
+    /// (tests: `bitbm25.test_aggs`).
+    pub(crate) static LAST_AGGS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
 /// The aggregate scan's `custom_private`: the scan's Private (no keys, no scores, no limit; `tree`
 /// with the FILTERs' leaves), the heap, the rel, the plan, the tuple's expressions, HAVING, and the
 /// scan's values (indexed expressions NULLed: this scan reads no row).
@@ -1271,6 +1279,8 @@ unsafe fn agg_private(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOpt
         list.push(pg_sys::makeInteger((*rte).relid.to_u32() as i64 as _).cast());
         list.push(pg_sys::makeInteger((*input).relid as i64 as _).cast());
         let bytes = scan.encode();
+        #[cfg(any(test, feature = "pg_test"))]
+        LAST_AGGS.with(|l| *l.borrow_mut() = format!("{:?}", scan.aggs().iter().map(|a| &a.agg).collect::<Vec<_>>()));
         list.push(pg_sys::makeConst(pg_sys::BYTEAOID, -1, pg_sys::InvalidOid, -1, bytes.as_slice().into_datum().unwrap(), false, false).cast());
         list.push(node_list(tuple).cast());
         list.push(pg_sys::copyObjectImpl(having.cast()).cast());

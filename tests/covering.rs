@@ -1289,11 +1289,117 @@ mod numeric_any {
         }
     }
 
-    /// Wide values held by a state (percentile inputs) are charged by their bytes.
+    /// Wide values held by a state (percentile inputs) are charged by their bytes; percentile_cont
+    /// holds each input as the double it casts to.
     #[test]
     fn wide_values_are_charged() {
         let (_, _, search) = any_col(&vec![&*"9".repeat(1000); 200]);
         let e = search.aggregate_by(&[Agg::Percentile { col: 0, fractions: vec![0.5], cont: false }], &[], 64 << 10, &mut AllVisible).unwrap_err();
         assert!(matches!(diagnostic(&e), Some(Diagnostic::Refused { id: "agg-memory-exceeded", .. })), "{e:?}");
+        let (_, _, search) = any_col(&vec![&*"9".repeat(200); 2000]);
+        let got = search.aggregate_by(&[Agg::Percentile { col: 0, fractions: vec![0.5], cont: true }], &[], 64 << 10, &mut AllVisible).unwrap();
+        assert_eq!(got.groups[0].states[0].percentiles, [Value::Float("9".repeat(200).parse().unwrap())]);
+    }
+
+    /// Moments at a large running scale cost each value its own digits: 50,000 values of 1.5 after
+    /// one at scale 16,383 (Σx at 16,383, Σx² at 32,766), exact.
+    #[test]
+    fn moments_at_a_large_running_scale() {
+        let tiny = format!("0.{}1", z(16382));
+        let texts: Vec<&str> = std::iter::once(tiny.as_str()).chain(std::iter::repeat_n("1.5", 50_000)).collect();
+        let (_, _, search) = any_col(&texts);
+        let t = std::time::Instant::now();
+        let got = search.aggregate_by(&[Agg::Sum(0), Agg::Moments(0)], &[], usize::MAX, &mut AllVisible).unwrap();
+        let took = t.elapsed();
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        // 75,000 + 10^−16383 and 112,500 + 10^−32766
+        let sx = Sum::Exact(BigSum { magnitude: magnitude(&format!("75000{}1", z(16382))), scale: 16383, ..Default::default() });
+        let sxx = Sum::Exact(BigSum { magnitude: magnitude(&format!("112500{}1", z(32765))), scale: 32766, ..Default::default() });
+        let st = &got.groups[0].states;
+        assert!(st[0].sum == Some(sx.clone()), "Σx differs");
+        assert!(st[1].moments == Some((sx, sxx)), "Σx² differs");
+        assert_eq!((st[1].count, st[1].max_scale_count), (50_001, 1));
+    }
+
+    /// A signed decimal integer by the test's own arithmetic (not `Acc`'s, which the reference
+    /// shares): sign, then base-10 digits little-endian, no high zeros.
+    type Dec = (bool, Vec<u8>);
+
+    fn dec_norm(mut d: Dec) -> Dec {
+        while d.1.last() == Some(&0) {
+            d.1.pop();
+        }
+        d.0 &= !d.1.is_empty();
+        d
+    }
+
+    /// A numeric's text times 10^`s` (`s` at least its display scale).
+    fn dec_at(t: &str, s: usize) -> Dec {
+        let (neg, t) = t.strip_prefix('-').map_or((false, t), |r| (true, r));
+        let (int, frac) = t.split_once('.').unwrap_or((t, ""));
+        dec_norm((neg, format!("{int}{frac}{}", z(s - frac.len())).bytes().rev().map(|c| c - b'0').collect()))
+    }
+
+    fn dec_add(a: &Dec, b: &Dec) -> Dec {
+        let ge = a.1.len().cmp(&b.1.len()).then_with(|| a.1.iter().rev().cmp(b.1.iter().rev())).is_ge();
+        let (big, small) = if ge { (a, b) } else { (b, a) };
+        let sign = if a.0 == b.0 { 1 } else { -1 };
+        let (mut out, mut carry) = (Vec::new(), 0i32);
+        for (i, &d) in big.1.iter().enumerate() {
+            let x = d as i32 + sign * *small.1.get(i).unwrap_or(&0) as i32 + carry;
+            out.push(x.rem_euclid(10) as u8);
+            carry = x.div_euclid(10);
+        }
+        out.push(carry as u8);
+        dec_norm((big.0, out))
+    }
+
+    fn dec_mul(a: &Dec, b: &Dec) -> Dec {
+        let mut out = vec![0u32; a.1.len() + b.1.len() + 1];
+        for (i, &x) in a.1.iter().enumerate() {
+            for (j, &y) in b.1.iter().enumerate() {
+                out[i + j] += x as u32 * y as u32;
+            }
+        }
+        let mut carry = 0;
+        for d in &mut out {
+            (*d, carry) = ((*d + carry) % 10, (*d + carry) / 10);
+        }
+        dec_norm((a.0 != b.0, out.into_iter().map(|d| d as u8).collect()))
+    }
+
+    fn dec_text(d: &Dec) -> String {
+        d.1.iter().rev().map(|&c| (b'0' + c) as char).collect()
+    }
+
+    /// Running-scale sums and moments, the engine's and the reference's, against decimal text:
+    /// negative totals, rescales by fewer than nine digits (a limb), exactly nine and more, wide
+    /// values and i128's edges, NaN; each set in both orders (the largest scale first and last).
+    #[test]
+    fn running_scale_sums_by_decimal_text() {
+        let sets: Vec<Vec<String>> = vec![
+            ["-12.5", "3", "-0.125", "0.0000000000001", "-7.0000000000000", "1.5", "-0.000000000000000000000000000001", "-98765432109876543210987654321098765432109876.5", "0.12"].map(String::from).to_vec(),
+            vec![format!("0.{}1", z(40)), "-5".into(), "2.5".into(), format!("-1{}.25", z(50))],
+            ["1", "-0.000000001", "0.000000000000000001", "-2", "0.5"].map(String::from).to_vec(),
+            ["-0.5", "-0.25", "-0.0000000000000000000125", "NaN", "-170141183460469231731687303715884105728", "-170141183460469231731687303715884105729.5", P127].map(String::from).to_vec(),
+        ];
+        let scale_of = |t: &str| t.split_once('.').map_or(0, |(_, f)| f.len());
+        for texts in sets.iter().flat_map(|t| [t.clone(), t.iter().rev().cloned().collect()]) {
+            let finite: Vec<&str> = texts.iter().map(String::as_str).filter(|t| *t != "NaN").collect();
+            let s = finite.iter().map(|t| scale_of(t)).max().unwrap();
+            let xs: Vec<Dec> = finite.iter().map(|t| dec_at(t, s)).collect();
+            let sum = xs.iter().fold((false, vec![]), |a, x| dec_add(&a, x));
+            let squares = xs.iter().fold((false, vec![]), |a, x| dec_add(&a, &dec_mul(x, x)));
+            let nan = (texts.len() - finite.len()) as u64;
+            let exact = |d: &Dec, scale: usize| Sum::Exact(BigSum { negative: d.0, magnitude: magnitude(&dec_text(d)), scale: scale as i16, nan, ..Default::default() });
+            let c = any_col(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+            let aggs = [Agg::Sum(0), Agg::Moments(0)];
+            for got in [c.2.aggregate_by(&aggs, &[], usize::MAX, &mut AllVisible).unwrap(), agg_reference_by(&c.1, &c.0, &Pred::True, &aggs, &[]).unwrap()] {
+                let st = &got.groups[0].states;
+                assert_eq!(st[0].sum, Some(exact(&sum, s)), "{texts:?}");
+                assert_eq!(st[1].moments, Some((exact(&sum, s), exact(&squares, 2 * s))), "{texts:?}");
+                assert_eq!(st[1].max_scale_count, finite.iter().filter(|t| scale_of(t) == s).count() as u64, "{texts:?}");
+            }
+        }
     }
 }
