@@ -10,7 +10,7 @@
 use std::io::{BufRead, BufReader};
 use std::time::Instant;
 
-use bitbm25::{AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, FieldSpec, Filter, Part, Pred, Query, Schema, SchemaId, Search, SortKey, TextValue, Value, Weighting};
+use bitbm25::{Agg, AllVisible, Analyzer, BuildOptions, Builder, CmpOp, ColumnKind, ColumnSpec, Decimal, FieldSpec, Filter, Part, Pred, Query, Schema, SchemaId, Search, Segment, SortKey, TextValue, Value, Weighting};
 
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -27,8 +27,19 @@ fn main() -> std::io::Result<()> {
         .collect();
     let mut f = FieldSpec::new(Analyzer::whitespace());
     f.positions = true;
-    let schema = Schema::new(SchemaId::default(), vec![f.clone(), f], vec![ColumnSpec::new(ColumnKind::Int, false)]);
+    // columns: i % 1000; a price, numeric(12,2), narrow; i % 50000, for many groups
+    let int = ColumnSpec::new(ColumnKind::Int, false);
+    let schema = Schema::new(SchemaId::default(), vec![f.clone(), f], vec![int.clone(), ColumnSpec::new(ColumnKind::Numeric { scale: 2 }, false), int]);
+    let price = |i: usize| Value::Numeric(Decimal::Finite { digits: (i * 7919 % 100_000) as i128, scale: 2 });
+    // SEG=<file>: the two-field index read from the file, written there first if it isn't yet
+    // (so instruction counts of the workloads aren't the build's)
     let build = |sparse: bool| -> std::io::Result<Vec<Part>> {
+        let seg = std::env::var("SEG").ok().filter(|_| !sparse);
+        if let Some(path) = &seg {
+            if std::path::Path::new(path).exists() {
+                return Ok(vec![Part::new(Segment::open(path)?, None)]);
+            }
+        }
         let mut o = BuildOptions::default();
         o.schema = Some(schema.clone());
         let mut b = Builder::new(o)?;
@@ -37,9 +48,15 @@ fn main() -> std::io::Result<()> {
             let half = |odd: usize| ws.iter().skip(odd).step_by(2).copied().collect::<Vec<&str>>().join(" ");
             let (a, c) = (half(0), half(1));
             let second = (!sparse || i % 10 == 0).then_some(TextValue::One(&c));
-            b.add_row(i as u64, &[Some(TextValue::One(&a)), second], &[Value::Int((i % 1000) as i64)])?;
+            b.add_row(i as u64, &[Some(TextValue::One(&a)), second], &[Value::Int((i % 1000) as i64), price(i), Value::Int((i % 50_000) as i64)])?;
         }
-        Ok(vec![Part::new(b.finish()?, None)])
+        match seg {
+            Some(path) => {
+                b.write_to(&mut std::io::BufWriter::new(std::fs::File::create(&path)?))?;
+                Ok(vec![Part::new(Segment::open(&path)?, None)])
+            }
+            None => Ok(vec![Part::new(b.finish()?, None)]),
+        }
     };
     let leaf = |field: u16, q: &[String]| Pred::Leaf { field, query: Query::Or(q.iter().cloned().map(Query::Term).collect()), weight: Weighting::Bm25 };
     let time = |name: &str, parts: &[Part], make: &dyn Fn(&[String]) -> Pred| -> std::io::Result<()> {
@@ -76,7 +93,7 @@ fn main() -> std::io::Result<()> {
     // ORDER BY the column (ties: i % 1000) LIMIT 10: with the LIMIT as a hint (top_k), and without
     // it under an Incremental Sort, which pulls the cursor until the 10th row's group of the column
     // ends, and one row past it
-    if std::env::var("ONLY").map_or(true, |o| "ordered/limit10".contains(&o) || o.contains("ordered")) {
+    if std::env::var("ONLY").map_or(true, |o| o.contains("ordered")) {
         let by = vec![SortKey::Column { col: 0, desc: false, nulls_first: false }];
         let searches: Vec<Search> = queries.iter().filter_map(|q| Search::new(two.clone(), leaf(0, q)).and_then(|s| s.order(by.clone())).ok()).collect();
         let group_pull = |s: &Search| -> std::io::Result<usize> {
@@ -127,11 +144,42 @@ fn main() -> std::io::Result<()> {
             println!("ordered/heaviest: {m} matches, hinted {h:.3} ms, group pull {p:.3} ms ({:.2}x) for {n} rows", p / h);
         }
     }
-    if std::env::var("ONLY").is_ok_and(|o| o.contains("ordered")) {
+    // covered numeric (narrow): a filter, IN, an order, aggregates, and many groups
+    let price_lt = |v: i128| Pred::Filter(Filter::Cmp { col: 1, op: CmpOp::Lt, value: Value::Numeric(Decimal::Finite { digits: v, scale: 2 }) });
+    time("covered/price<100.00", &two, &|q| Pred::And(vec![leaf(0, q), price_lt(10_000)]))?;
+    let list: Vec<Value<'static>> = (0..20).map(|k| Value::Numeric(Decimal::Finite { digits: k * 4_999, scale: 2 })).collect();
+    time("covered/price-in", &two, &|q| Pred::And(vec![leaf(0, q), Pred::Filter(Filter::In { col: 1, values: list.clone() })]))?;
+    let aggregate = |name: &str, aggs: &[Agg], group_by: &[u16], ordered: bool| -> std::io::Result<()> {
+        if std::env::var("ONLY").is_ok_and(|o| !name.contains(&o)) {
+            return Ok(());
+        }
+        let passes: usize = std::env::var("LOOP").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+        let by = vec![SortKey::Column { col: 1, desc: false, nulls_first: false }];
+        let t0 = Instant::now();
+        let mut n = 0;
+        for q in queries.iter().cycle().take(queries.len() * passes) {
+            let s = Search::new(two.clone(), leaf(0, q))?;
+            n += match ordered {
+                true => s.order(by.clone())?.top_k(10)?.len(),
+                false => s.aggregate(aggs, group_by, &mut AllVisible)?.groups.len(),
+            };
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1e3 / (queries.len() * passes) as f64;
+        println!("{name:<24} {:>5} queries {ms:>10.3} ms mean  ({n} results)", queries.len() * passes);
+        Ok(())
+    };
+    aggregate("covered/order-by-price", &[], &[], true)?;
+    aggregate("covered/sum-min-max", &[Agg::Sum(1), Agg::Min(1), Agg::Max(1), Agg::Count(Some(1)), Agg::Avg(1)], &[], false)?;
+    aggregate("covered/group-by-int", &[Agg::Sum(1), Agg::Count(None)], &[2], false)?;
+    aggregate("covered/group-by-price", &[Agg::Count(None)], &[1], false)?;
+    if std::env::var("ONLY").is_ok_and(|o| o.contains("ordered") || o.contains("covered")) {
         return Ok(());
     }
-    let sparse = build(true)?;
-    time("sparse-field", &sparse, &|q| leaf(1, q))?;
+    // the sparse index only when its workload runs
+    if std::env::var("ONLY").map_or(true, |o| "sparse-field".contains(&o)) {
+        let sparse = build(true)?;
+        time("sparse-field", &sparse, &|q| leaf(1, q))?;
+    }
     let filter = |v: i64| Pred::Filter(Filter::Cmp { col: 0, op: CmpOp::Lt, value: Value::Int(v) });
     time("filtered/leaf-and-int<100", &two, &|q| Pred::And(vec![leaf(0, q), filter(100)]))?;
     time("filtered/leaf-and-int<1000", &two, &|q| Pred::And(vec![leaf(0, q), filter(1000)]))?;

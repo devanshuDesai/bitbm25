@@ -326,24 +326,31 @@ impl Value<'_> {
                 let vs = (0..n).map(|_| Value::decode_at(b, depth - 1)).collect::<io::Result<Vec<_>>>()?;
                 Value::Multi(Cow::Owned(vs))
             }
-            14 => {
-                // checked against the limit and the bytes left before anything is copied
-                let n = u32::from_le_bytes(arr(b)?) as usize;
-                if n > MAX_WIDE_BYTES || n > b.len() {
-                    return Err(bad_input("wide numeric bytes too long"));
-                }
-                let w = take(b, n)?;
-                if wide_parse(w).is_none() {
-                    return Err(bad_input("malformed wide numeric bytes"));
-                }
-                Value::WideNumeric(Cow::Owned(w.to_vec()))
-            }
+            14 => decode_wide(b)?,
             t => return Err(bad_input(format!("unknown value tag {t}"))),
         })
     }
 }
 
 // ---- Wide numerics: docs/superpowers/specs/2026-12-05-wide-numeric-design.md
+
+/// Decodes a wide numeric (after its tag): out of line, so narrow decoding stays as it was. The
+/// length is checked against the limit and the bytes left before anything is copied.
+#[cold]
+#[inline(never)]
+fn decode_wide(b: &mut &[u8]) -> io::Result<Value<'static>> {
+    let (len, rest) = b.split_first_chunk::<4>().ok_or_else(|| bad_input("truncated value bytes"))?;
+    let n = u32::from_le_bytes(*len) as usize;
+    if n > MAX_WIDE_BYTES || n > rest.len() {
+        return Err(bad_input("wide numeric bytes too long"));
+    }
+    let (w, rest) = rest.split_at(n);
+    if wide_parse(w).is_none() {
+        return Err(bad_input("malformed wide numeric bytes"));
+    }
+    *b = rest;
+    Ok(Value::WideNumeric(Cow::Owned(w.to_vec())))
+}
 
 /// Postgres's numeric limits, which bound every wide value: digits before the point (the
 /// exponent), digits after it, and the display scale.
@@ -419,6 +426,18 @@ pub(crate) fn wide_parts(b: &[u8]) -> Option<(bool, Vec<u8>, i32, i16)> {
     let exp = (u32::from_be_bytes([b[1], b[2], b[3], b[4]].map(flip)) ^ 0x8000_0000) as i32;
     let digits = b[5..5 + n].iter().map(|&x| flip(x) - 1 + b'0').collect();
     Some((neg, digits, exp, i16::from_be_bytes([b[6 + n], b[7 + n]])))
+}
+
+/// `pg_cmp` where a wide numeric takes part: out of line, so the narrow arms stay as they were.
+#[cold]
+#[inline(never)]
+fn cmp_wide(a: &Value, b: &Value) -> Option<Ordering> {
+    Some(match (a, b) {
+        (Value::WideNumeric(a), Value::WideNumeric(b)) => wide_key(a).cmp(wide_key(b)),
+        (Value::Numeric(a), Value::WideNumeric(b)) => cmp_narrow_wide(a, b),
+        (Value::WideNumeric(a), Value::Numeric(b)) => cmp_narrow_wide(b, a).reverse(),
+        _ => return None,
+    })
 }
 
 /// A narrow numeric against a wide one, with no allocation: by class (−Infinity, negative,
@@ -591,9 +610,7 @@ pub(crate) fn pg_cmp(a: &Value, b: &Value) -> Option<Ordering> {
             (false, false) => a.partial_cmp(b).expect("neither is NaN"),
         },
         (Value::Numeric(a), Value::Numeric(b)) => a.cmp_pg(b),
-        (Value::WideNumeric(a), Value::WideNumeric(b)) => wide_key(a).cmp(wide_key(b)),
-        (Value::Numeric(a), Value::WideNumeric(b)) => cmp_narrow_wide(a, b),
-        (Value::WideNumeric(a), Value::Numeric(b)) => cmp_narrow_wide(b, a).reverse(),
+        (Value::WideNumeric(_), _) | (_, Value::WideNumeric(_)) => return cmp_wide(a, b),
         (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
         (Value::Uuid(a), Value::Uuid(b)) => a.cmp(b),
         (Value::Date(a), Value::Date(b)) => a.cmp(b),

@@ -361,13 +361,7 @@ impl Acc {
                     self.corrupt = true;
                 }
             }
-            Value::WideNumeric(ref w) => match crate::value::wide_parts(w) {
-                Some((neg, digits, exp, _)) => match usize::try_from(exp as i64 - digits.len() as i64 + scale as i64) {
-                    Ok(zeros) => self.wide.get_or_insert_default().add(neg, &digits, zeros),
-                    Err(_) => self.corrupt = true,
-                },
-                None => self.corrupt = true,
-            },
+            Value::WideNumeric(ref w) => self.add_wide(w, scale),
             Value::Numeric(Decimal::NaN) => self.nan += 1,
             Value::Numeric(Decimal::PosInf) => self.pinf += 1,
             Value::Numeric(Decimal::NegInf) => self.ninf += 1,
@@ -392,6 +386,19 @@ impl Acc {
         }
     }
 
+    /// A wide numeric's share of the sum, out of line so narrow sums keep `add` small.
+    #[cold]
+    #[inline(never)]
+    fn add_wide(&mut self, w: &[u8], scale: i16) {
+        match crate::value::wide_parts(w) {
+            Some((neg, digits, exp, _)) => match usize::try_from(exp as i64 - digits.len() as i64 + scale as i64) {
+                Ok(zeros) => self.wide.get_or_insert_default().add(neg, &digits, zeros),
+                Err(_) => self.corrupt = true,
+            },
+            None => self.corrupt = true,
+        }
+    }
+
     pub(crate) fn sum(&self, scale: i16) -> Option<Sum> {
         if self.count == 0 {
             return None;
@@ -408,10 +415,13 @@ impl Acc {
             };
             return Some(Sum::Float(v));
         }
-        let mut big = self.big.clone();
-        if let Some(w) = &self.wide {
+        // the wide share, if any, joins a copy; narrow-only sums read the accumulator as is
+        let joined = self.wide.as_ref().map(|w| {
+            let mut big = self.big.clone();
             big.add(&w.big());
-        }
+            big
+        });
+        let big = joined.as_ref().unwrap_or(&self.big);
         Some(Sum::Exact(BigSum { negative: big.neg, magnitude: big.big_endian(), scale, nan: self.nan, pos_inf: self.pinf, neg_inf: self.ninf, fixed_scale: true }))
     }
 
