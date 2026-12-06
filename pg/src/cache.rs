@@ -88,31 +88,39 @@ impl<W: Write> Write for Crc<W> {
 
 /// The segment, mapped from its cache file, built from its pages first if there is none.
 /// (The stamp is checked here, where a file is read or made, not at every view: a backend
-/// whose segments are all mapped touches no file.)
+/// whose segments are all mapped touches no file.) Only a file or directory gone (NotFound,
+/// `vanished`) is retried, up to 8 rounds; the file system's other errors raise at once (`io-error`,
+/// DETAIL the step and the OS error), and a file whose bytes are damaged is rebuilt from the pages,
+/// as Postgres rebuilds its relcache init file.
 pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Segment {
     check_stamp_file();
     let path = segment_path(rel, incarnation, e);
+    let fail = |what: &str, err: io::Error| -> ! { crate::diag::raise_io(&format!("{what} bitbm25 cache file {}", path.display()), err) };
     let mut last = None;
     for _ in 0..8 {
-        match Segment::open(&path) {
+        match Segment::open(&path).map_err(|err| vanished(&path, err)) {
             Ok(s) => return s,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => {
-                let _ = fs::remove_file(&path); // a damaged copy: rebuilt from the pages
+            // none yet, or wiped meanwhile (a new cluster history's stamp, a file system cleanup;
+            // a sweep never removes a directory a live transaction may use: `relfilenumber_in_use`)
+            Err(err) if err.kind() == io::ErrorKind::NotFound => last = Some(step("open", err)),
+            // the file system refused it (permissions, open files): nothing to rebuild
+            Err(err) if err.raw_os_error().is_some() => fail("open", step("open", err)),
+            Err(err) => {
+                pgrx::log!("bitbm25: rebuilding damaged cache file {}: {err}", path.display());
+                match fs::remove_file(&path) {
+                    Err(rm) if rm.kind() != io::ErrorKind::NotFound => fail("remove", step("remove", rm)),
+                    _ => last = Some(step("open", err)),
+                }
             }
         }
         match build(rel, e, &path) {
             Ok(()) => continue, // renamed into place: open it
-            // the cache was wiped meanwhile (a new cluster history's stamp, a file system
-            // cleanup; removing the directory between mkdir and its check reads as AlreadyExists,
-            // a create or rename in it as it goes as NotFound: `vanished`). A sweep never removes
-            // a directory a live transaction may use (`relfilenumber_in_use`).
-            Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists) => last = Some(err),
-            Err(err) => crate::diag::raise_io(&format!("build bitbm25 cache file {}", path.display()), err),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => last = Some(err),
+            Err(err) => fail("build", err),
         }
     }
-    let last = last.map_or_else(String::new, |e| format!(": {e}"));
-    crate::diag::raise_io(&format!("build bitbm25 cache file {}", path.display()), io::Error::other(format!("it kept disappearing{last}")))
+    let last = last.map_or_else(String::new, |e| format!(", the last: {e}"));
+    fail("build", io::Error::other(format!("8 attempts failed{last}")))
 }
 
 /// Writes a just-published segment's cache file, so that no first query builds it: copied from
@@ -159,25 +167,32 @@ fn create_temp(path: &Path) -> io::Result<File> {
     File::create(path).map_err(|e| vanished(path, e))
 }
 
-/// `e`, from adding `path` to its directory, as NotFound (the directory vanishing, which `ensure`
-/// retries) when it is EINVAL and the directory is gone: APFS fails `open(O_CREAT)` and `rename`
-/// with EINVAL, not ENOENT, in a directory being removed (another backend's sweep).
+/// `e`, from using `path` in its directory, as NotFound (the directory vanishing, which `ensure`
+/// retries) when it is EINVAL or AlreadyExists and the directory is gone: APFS fails
+/// `open(O_CREAT)` and `rename` with EINVAL, not ENOENT, in a directory being removed, and
+/// `create_dir_all` reports AlreadyExists when the directory goes between its `mkdir` and check.
 fn vanished(path: &Path, e: io::Error) -> io::Error {
     const EINVAL: i32 = 22; // macOS, Linux and the BSDs alike
     match path.parent() {
-        Some(dir) if e.raw_os_error() == Some(EINVAL) && !dir.exists() => io::Error::new(io::ErrorKind::NotFound, format!("its directory vanished ({e})")),
+        Some(dir) if (e.raw_os_error() == Some(EINVAL) || e.kind() == io::ErrorKind::AlreadyExists) && !dir.exists() => {
+            io::Error::new(io::ErrorKind::NotFound, format!("its directory vanished ({e})"))
+        }
         _ => e,
     }
 }
 
-/// `r`'s error prefixed with the step that failed, its kind kept (`ensure` retries on some kinds).
-fn at<T>(step: &str, r: io::Result<T>) -> io::Result<T> {
-    r.map_err(|e| io::Error::new(e.kind(), format!("{step}: {e}")))
+/// `r`'s error prefixed with the step that failed, its kind kept (`ensure` retries on NotFound).
+fn at<T>(name: &str, r: io::Result<T>) -> io::Result<T> {
+    r.map_err(|e| step(name, e))
+}
+
+fn step(name: &str, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{name}: {e}"))
 }
 
 /// Copies the segment's pages into a temporary file, checks it, syncs it, renames it into place.
 fn build(rel: &PgRelation, e: &SegmentEntry, path: &Path) -> io::Result<()> {
-    at("create the directory", fs::create_dir_all(path.parent().expect("a file in a directory")))?;
+    at("create the directory", fs::create_dir_all(path.parent().expect("a file in a directory")).map_err(|e| vanished(path, e)))?;
     // removed however the build ends (a cancel unwinds through here), unless it was renamed
     let temp = Temp::beside(path);
     let tmp = &temp.0;

@@ -217,14 +217,34 @@ Cost if wrong: hidden rows' text in notices or errors of user functions.
 
 ## Item 10 — `cache.rs` `ensure` retry
 
-Ruling: bounded and loud. `ensure` tries 8 rounds; each opens the cache file and returns it, or
-removes a damaged copy, or builds it from the pages; a build error other than the cache directory
-vanishing (another backend's sweep) raises at once (`io-error`); after 8 rounds it raises
-`io-error` (58030) "could not build bitbm25 cache file <path>" with DETAIL "it kept disappearing:
-<last error>" (cache.rs `ensure`, diag.rs `raise_io`).
+Ruling (first pass): bounded and loud, 8 rounds, `io-error`.
 
-Open: a file that fails to open for another reason every round (removed and rebuilt 8 times)
-ends with "it kept disappearing" and no open error in DETAIL.
+Follow-up (coordinator: a diagnostics bug). Cause: an open that failed for any reason but
+NotFound was taken for a damaged copy: the file was removed (when it could be) and rebuilt, the
+open's own error dropped. A file the file system refused (permissions, open files) ended with
+whatever the build met next (an unreadable directory: "could not build", DETAIL `create:
+Permission denied`), or was silently replaced, or, opening badly after every rebuild, with "it
+kept disappearing" and no error at all.
+
+Fix (`ensure`): only NotFound is retried (a file not built yet, or a directory gone: `vanished`
+now also reads `create_dir_all`'s AlreadyExists-then-gone race, and the open's EINVAL, as
+NotFound). An OS error opening raises at once: `io-error`, "could not open bitbm25 cache file
+<path>", DETAIL `open: <OS error>` (SQLSTATE by kind, 42501 for EACCES, as Postgres's
+`errcode_for_file_access`); one removing a damaged copy, "could not remove ...". A file whose
+bytes are damaged (an engine error, no OS error) is removed and rebuilt from the pages, with a LOG
+line: the cache is a copy, rebuilt as Postgres rebuilds its relcache init file. After 8 rounds,
+DETAIL "8 attempts failed, the last: <step>: <error>".
+
+Test: `t/005_cache.pl`: the index's cache directory `chmod 0` (restored at once and in an `END`
+block); a new connection's query fails with "could not open bitbm25 cache file", DETAIL `open:
+Permission denied (os error 13)`, not "kept disappearing", and the file is left; readable again,
+it answers; a cache file with a damaged header is rebuilt and verifies. RED: "could not build
+...", DETAIL `create: Permission denied (os error 13)` (the open's error dropped; the code had
+tried to remove the file). "It kept disappearing" itself took a file that opens badly after each
+good rebuild, which this test doesn't stage; the same `Err(_) => remove` arm made it.
+
+Cost if wrong: an error that names the wrong cause, or a cache file someone else's permissions
+protect removed and rewritten.
 
 ## Item 11 — the sweep removes a live transaction's cache directory ("it kept disappearing")
 
@@ -265,12 +285,9 @@ concurrent load (or rebuilds its cache files over and over).
 ## Suites
 
 - engine (`cargo test`): 459 passed, 0 failed, 1 ignored.
-- pg18 (18.7): pgrx 514 passed, 2 failed; isolation 9 of 9; TAP 23 files, 402 tests, PASS.
-- pg17 (17.12): pgrx 513 passed, 2 failed; isolation 9 of 9; TAP 23 files, 402 tests, PASS.
+- pg18 (18.7): pgrx 514 passed, 2 failed; isolation 9 of 9; TAP 23 files, 411 tests, PASS.
+- pg17 (17.12): pgrx 513 passed, 2 failed; isolation 9 of 9; TAP 23 files, 411 tests, PASS.
 - The 2 failures (`covering_tests::window_rescanned_per_outer_row`,
   `covering_tests::wide_numeric_filters_and_sorts`) are the base's: both fail at `b84d73a` alone
-  in this worktree (cleanup-1's changes stashed), the same plan shapes the wave-3 merge's first
-  run showed (`qs-check18.log`; they passed in `qs-check18b.log`). The planner picks a Postgres
-  `WindowAgg`, and a `Sort` over the unordered scan, over the scan's own count and sort: a cost
-  choice of the base (which commit not bisected; 7f005f1 changed these costs), not cleanup-1's.
-  Left to its owner.
+  in this worktree (cleanup-1's changes stashed). `b84d73a` merged 7f005f1 without 9e5ab4d, which
+  pins `enable_sort = off` in both; wave3 has it (coordinator).

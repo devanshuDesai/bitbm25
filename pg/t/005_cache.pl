@@ -91,5 +91,30 @@ $creator->query_safe('DROP TABLE v');
 $sweeper->query_safe($sweep);
 ok(!-e $vdirs[0], 'until the index is dropped');
 $_->quit for $creator, $sweeper;
+
+# a cache file the file system won't open (its directory unreadable): the real error at once,
+# never removed and rebuilt (cleanup-1 item 10: the open's error was dropped, the file removed
+# and rebuilt, and the query failed with whatever the build met, or "it kept disappearing")
+$node->safe_psql('postgres', $q);
+my $tnode = $node->safe_psql('postgres', q{SELECT pg_relation_filenode('t_idx')});
+my ($tdir) = glob("$cache/*/*/$tnode-*");
+my @tsegs = glob("$tdir/*.seg");
+ok(@tsegs > 0, 'the index has cache files');
+chmod(0, $tdir) or die "chmod: $!";
+END { chmod(0700, $tdir) if defined $tdir && -d $tdir }
+($ret, $out, $err) = $node->psql('postgres', $q);
+chmod(0700, $tdir) or die "chmod: $!";
+isnt($ret, 0, 'an unreadable cache directory fails the query');
+like($err, qr/could not open bitbm25 cache file/, 'naming the open');
+like($err, qr/DETAIL:\s+open: Permission denied \(os error 13\)/, "with the file system's error");
+unlike($err, qr/kept disappearing|attempts failed/, 'not as a vanishing file');
+ok(-e $tsegs[0], 'and the file is left alone');
+is($node->safe_psql('postgres', $q), $want, 'readable again, it answers');
+
+# a cache file whose bytes are damaged is a copy of the pages: removed and rebuilt from them
+open($fh, '+<', $tsegs[0]) or die; print $fh "XXXXXXXX"; close($fh);
+is($node->safe_psql('postgres', $q), $want, 'a damaged cache file is rebuilt from the pages');
+($ret, $out, $err) = $node->psql('postgres', q{SELECT bitbm25.verify('t_idx'::regclass)});
+is($ret, 0, 'and verifies');
 $node->stop;
 done_testing();
