@@ -975,26 +975,19 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             Variant { dense_ratio: num(0, f32::NAN), k1: num(1, own.0), b: num(2, own.1), term_add: list(3), term_replace: list(4) }
         }
     }
-    #[pg_guard]
-    unsafe extern "C-unwind" fn walk(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
-        // SAFETY: the walker protocol; `cx` is a Cx; a FuncExpr changed in place.
+    /// One of the relation's ctid calls, in the walk's order (`c.rebind`: the second pass).
+    unsafe fn visit(c: &mut Cx<'_>, f: *mut pg_sys::FuncExpr) {
+        // SAFETY: a planner FuncExpr whose first argument is the relation's ctid, changed in place.
         unsafe {
-            if node.is_null() {
-                return false;
-            }
-            let c = &mut *cx.cast::<Cx<'_>>();
-            if tag(node) == pg_sys::NodeTag::T_RestrictInfo {
-                return walk((*node.cast::<pg_sys::RestrictInfo>()).clause.cast(), cx);
-            }
-            if !is_ctid_call(node, c.rel) {
-                return pg_sys::expression_tree_walker_impl(node, Some(walk), cx);
-            }
-            let f = node.cast::<pg_sys::FuncExpr>();
             let func = (*f).funcid;
             let o = if func == c.score || func == c.bound { None } else { Some(c.others()) };
             let is = |x: Option<pg_sys::Oid>| x == Some(func);
             if o.is_some_and(|o| ![o.options, o.variant, o.max, o.max_bound, o.explain, o.explain_bound].contains(&Some(func))) {
-                return pg_sys::expression_tree_walker_impl(node, Some(walk), cx); // not ours
+                // not ours: the calls in its arguments
+                for g in ctid_calls(&[f.cast()], c.rel, true) {
+                    visit(c, g);
+                }
+                return;
             }
             if func == c.bound || o.is_some_and(|o| is(o.variant) || is(o.max_bound) || is(o.explain_bound)) {
                 // bound before: planning the relation again keeps its K and what it bound
@@ -1036,7 +1029,6 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
                 c.rebind(f, o.explain_bound.expect("explain_score_bound exists with the extension"), Some(-1));
                 c.explains.push(f);
             }
-            false
         }
     }
     // SAFETY: the planner's lists, walked (and their scoring calls changed) in place.
@@ -1064,14 +1056,18 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         for ph in PgList::<pg_sys::PlaceHolderInfo>::from_pg((*root).placeholder_list).iter_ptr() {
             lists.push((*ph).ph_var.cast());
         }
+        let calls = ctid_calls(&lists, rel, false);
+        if calls.is_empty() {
+            return Scores::default();
+        }
         // first an existing binding (planning the relation again keeps its K), then bind the rest
         let mut cx = Cx { rel, score, bound, others: None, tree, desc, own: None, scores: Scores::default(), explains: Vec::new(), rebind: false };
-        for l in &lists {
-            walk(*l, (&mut cx as *mut Cx).cast());
+        for &f in &calls {
+            visit(&mut cx, f);
         }
         cx.rebind = true;
-        for l in &lists {
-            walk(*l, (&mut cx as *mut Cx).cast());
+        for &f in &calls {
+            visit(&mut cx, f);
         }
         let mut scores = cx.scores;
         if scores.keys.is_empty() {
@@ -1112,19 +1108,74 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
     }
 }
 
+/// `rel`'s ctid calls under `nodes` (each node itself too, unless `inside`), in the walker's
+/// order, not looking inside one. The walk runs unguarded inside one guard: pgrx's guard on each
+/// `pg_sys` call (a sigsetjmp) and on each `#[pg_guard]` callback, twice per node, cost every
+/// `==>` statement's planning more than the walk itself (B10's planning gate). Nothing in the walk
+/// raises or unwinds (it reads nodes and pushes pointers); an ERROR the walker raises (stack
+/// depth) longjmps over its plain frames to the guard, which panics here.
+unsafe fn ctid_calls(nodes: &[*mut pg_sys::Node], rel: *mut pg_sys::RelOptInfo, inside: bool) -> Vec<*mut pg_sys::FuncExpr> {
+    struct Found {
+        rel: *mut pg_sys::RelOptInfo,
+        calls: Vec<*mut pg_sys::FuncExpr>,
+    }
+    unsafe extern "C-unwind" {
+        /// pgrx's binding of it guards each call; this one doesn't.
+        #[link_name = "expression_tree_walker_impl"]
+        fn walker(node: *mut pg_sys::Node, walker: pg_sys::tree_walker_callback, context: *mut c_void) -> bool;
+    }
+    unsafe extern "C-unwind" fn find(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+        // SAFETY: the walker protocol; `cx` is a Found.
+        unsafe {
+            if node.is_null() {
+                return false;
+            }
+            let f = &mut *cx.cast::<Found>();
+            if tag(node) == pg_sys::NodeTag::T_RestrictInfo {
+                return find((*node.cast::<pg_sys::RestrictInfo>()).clause.cast(), cx);
+            }
+            if is_ctid_call(node, f.rel) {
+                f.calls.push(node.cast());
+                return false;
+            }
+            walker(node, Some(find), cx)
+        }
+    }
+    let mut found = Found { rel, calls: Vec::new() };
+    let cx = (&raw mut found).cast::<c_void>();
+    // SAFETY: planner nodes, read only.
+    unsafe {
+        pg_sys::ffi::pg_guard_ffi_boundary(|| {
+            for &n in nodes {
+                if inside {
+                    walker(n, Some(find), cx);
+                } else {
+                    find(n, cx);
+                }
+            }
+        });
+    }
+    found.calls
+}
+
 /// Whether `n` is a function call whose first argument is `rel`'s ctid (a scoring call's shape).
+/// Plain reads (no `pg_sys` call, no panic): `ctid_calls` runs it unguarded.
 unsafe fn is_ctid_call(n: *mut pg_sys::Node, rel: *mut pg_sys::RelOptInfo) -> bool {
-    // SAFETY: planner nodes.
+    // SAFETY: planner nodes; a List's `elements` holds `length` cells.
     unsafe {
         if n.is_null() || tag(n) != pg_sys::NodeTag::T_FuncExpr {
             return false;
         }
-        PgList::<pg_sys::Node>::from_pg((*n.cast::<pg_sys::FuncExpr>()).args).get_ptr(0).is_some_and(|a| {
-            tag(a) == pg_sys::NodeTag::T_Var
-                && (*a.cast::<pg_sys::Var>()).varno as u32 == (*rel).relid
-                && (*a.cast::<pg_sys::Var>()).varlevelsup == 0
-                && (*a.cast::<pg_sys::Var>()).varattno == pg_sys::SelfItemPointerAttributeNumber as i16
-        })
+        let args = (*n.cast::<pg_sys::FuncExpr>()).args;
+        if args.is_null() || (*args).length < 1 {
+            return false;
+        }
+        let a = (*(*args).elements).ptr_value.cast::<pg_sys::Node>();
+        !a.is_null()
+            && tag(a) == pg_sys::NodeTag::T_Var
+            && (*a.cast::<pg_sys::Var>()).varno as u32 == (*rel).relid
+            && (*a.cast::<pg_sys::Var>()).varlevelsup == 0
+            && (*a.cast::<pg_sys::Var>()).varattno == pg_sys::SelfItemPointerAttributeNumber as i16
     }
 }
 
