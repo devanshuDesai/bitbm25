@@ -74,6 +74,7 @@ pub extern "C-unwind" fn _PG_init() {
     scan::count::register();
     scan::plan::register_gucs();
     tinql::register_gucs();
+    scan::shape::register_gucs();
     // every bitbm25 setting is defined above: a misspelt one is an error, not a silent no-op
     // SAFETY: a static NUL-terminated prefix, in _PG_init after the definitions.
     unsafe { pg_sys::MarkGUCPrefixReserved(c"bitbm25".as_ptr()) };

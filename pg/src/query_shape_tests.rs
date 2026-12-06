@@ -84,6 +84,35 @@ mod tests {
         Spi::connect(|c| c.select(&format!("EXPLAIN (COSTS OFF) {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"))
     }
 
+    /// Task 11: an alias of a column is a field of its own, with its own analysis.
+    #[pg_test]
+    fn alias_is_its_own_field() {
+        Spi::run(
+            "CREATE TABLE items (id int, description text); INSERT INTO items VALUES (1, 'shoes'), (2, 'shop'), (3, 'boots');
+             CREATE INDEX items_idx ON items USING bitbm25 (description, (bitbm25.alias(description, 'grams')) bitbm25_text_ops (tokenizer = 'ngram', ngram_min = 3, ngram_max = 3))",
+        )
+        .unwrap();
+        assert_eq!(ids("SELECT id FROM items WHERE bitbm25.alias(description, 'grams') ==> 'sho'"), [1, 2]);
+        assert_eq!(ids("SELECT id FROM items WHERE description ==> 'sho'"), Vec::<i32>::new());
+        let e = explain("SELECT id FROM items WHERE bitbm25.alias(description, 'grams') ==> 'sho'");
+        assert!(e.contains("Custom Scan (bitbm25)") && e.contains("Predicate: Leaf 0"), "{e}");
+        assert_eq!(Spi::get_one::<String>("SELECT bitbm25.alias('a'::text, 'x')").unwrap().unwrap(), "a");
+        assert!(Spi::get_one::<bool>("SELECT bitbm25.alias(NULL::text, 'x') IS NULL").unwrap().unwrap());
+        let def = Spi::get_one::<String>("SELECT pg_get_indexdef('items_idx'::regclass)").unwrap().unwrap();
+        assert!(def.contains("bitbm25.alias(description, 'grams'::text)"), "{def}");
+    }
+
+    /// Task 11: the two settings exist before the prefix is reserved.
+    #[pg_test]
+    fn gucs_registered_before_reservation() {
+        assert_eq!(Spi::get_one::<String>("SHOW bitbm25.enable_index_probe").unwrap().unwrap(), "on");
+        assert_eq!(Spi::get_one::<String>("SHOW bitbm25.debug_multi_index").unwrap().unwrap(), "auto");
+        assert_eq!(fields("SET bitbm25.debug_multi_index = 'bogus'")[0], "22023");
+        assert!(!fields("SET bitbm25.enable_index_probes = off")[0].is_empty(), "a misspelt setting under the reserved prefix is an error");
+        Spi::run("SET bitbm25.debug_multi_index = 'intersect'").unwrap();
+        assert_eq!(Spi::get_one::<String>("SHOW bitbm25.debug_multi_index").unwrap().unwrap(), "intersect");
+    }
+
     /// (id, score) of `sql`'s rows, by id.
     fn id_scores(sql: &str) -> Vec<(i32, f32)> {
         let mut v: Vec<(i32, f32)> = Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap())).collect());

@@ -6,6 +6,7 @@ pub(crate) mod exec;
 pub(crate) mod matcher;
 pub(crate) mod plan;
 pub(crate) mod pred;
+pub(crate) mod shape;
 
 use std::ffi::CStr;
 
