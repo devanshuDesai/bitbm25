@@ -198,7 +198,14 @@ pub(crate) enum EngineAt<'a> {
 pub(crate) const ENGINE_IDS: &[(&str, &str, PgSqlErrorCode, &str)] = {
     use PgSqlErrorCode::*;
     &[
-        ("tinql-unsupported-construct", "tinql-unsupported-construct", ERRCODE_FEATURE_NOT_SUPPORTED, "Rewrite the query without this construct; the error's detail names it and the docs page lists TINQL alternatives."),
+        ("tinql-unsupported-construct", "tinql-unsupported-construct", ERRCODE_FEATURE_NOT_SUPPORTED, "Not available in this version: remove ^N; write AT LEAST n OF [...] as an OR of the ALL OF combinations, or drop it."),
+        ("tinql-empty", "tinql-empty", ERRCODE_SYNTAX_ERROR, "Remove the empty phrase or list, or put a word inside it."),
+        ("tinql-number-out-of-range", "tinql-number-out-of-range", ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "Use a number at most 4294967295."),
+        ("tinql-wildcard-in-range", "tinql-wildcard-in-range", ERRCODE_SYNTAX_ERROR, "Range bounds are plain terms: remove the wildcard, or use MATCHES with a regex over whole terms."),
+        ("tinql-bad-range-bound", "tinql-bad-range-bound", ERRCODE_SYNTAX_ERROR, "A range bound must be one term after analysis (the message lists what it became): pick one of those terms as the bound, or use MATCHES with a regex over whole terms."),
+        ("tinql-bad-regex", "tinql-bad-regex", ERRCODE_INVALID_REGULAR_EXPRESSION, "Fix the regex where the message says; MATCHES takes the regex crate's syntax and matches whole terms."),
+        ("tinql-literal-split", "tinql-literal-split", ERRCODE_SYNTAX_ERROR, "Shorten the pattern's literal below the index's max_token_bytes."),
+        ("tinql-match-all-in-span", "tinql-match-all-in-span", ERRCODE_SYNTAX_ERROR, "Put a term, phrase or list where the * stands, or write * AND NOT x to exclude documents."),
         ("query-too-many-patterns", "query-too-many-patterns", ERRCODE_PROGRAM_LIMIT_EXCEEDED, "Use fewer wildcard or fuzzy patterns, or make them more specific."),
         ("query-too-many-terms", "query-too-many-terms", ERRCODE_PROGRAM_LIMIT_EXCEEDED, "Split the query, or narrow its patterns."),
         ("query-too-deep", "query-too-deep", ERRCODE_PROGRAM_LIMIT_EXCEEDED, "Flatten the query's nesting of parentheses."),

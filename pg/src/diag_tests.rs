@@ -64,6 +64,12 @@ mod unit {
                 }
             }
         }
+        // and the ids of the TINQL parser's own helper, err("<id>", …)
+        let tin = std::fs::read_to_string(engine.join("tin.rs")).unwrap();
+        for (i, m) in tin.match_indices("err(\"") {
+            let rest = &tin[i + m.len()..];
+            ids.insert(rest[..rest.find('"').unwrap()].to_string());
+        }
         assert!(ids.len() > 20, "found {ids:?}");
         for id in &ids {
             assert!(crate::diag::ENGINE_IDS.iter().any(|m| m.0 == id), "{id} unmapped");
@@ -77,6 +83,13 @@ mod unit {
             ("merge-memory-budget", "merge-memory-budget", ERRCODE_OUT_OF_MEMORY),
             ("analyzer-config-invalid", "option-invalid", ERRCODE_INVALID_PARAMETER_VALUE),
             ("collection-locked", "internal", ERRCODE_INTERNAL_ERROR),
+            ("tinql-empty", "tinql-empty", ERRCODE_SYNTAX_ERROR),
+            ("tinql-number-out-of-range", "tinql-number-out-of-range", ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+            ("tinql-wildcard-in-range", "tinql-wildcard-in-range", ERRCODE_SYNTAX_ERROR),
+            ("tinql-bad-range-bound", "tinql-bad-range-bound", ERRCODE_SYNTAX_ERROR),
+            ("tinql-bad-regex", "tinql-bad-regex", ERRCODE_INVALID_REGULAR_EXPRESSION),
+            ("tinql-literal-split", "tinql-literal-split", ERRCODE_SYNTAX_ERROR),
+            ("tinql-match-all-in-span", "tinql-match-all-in-span", ERRCODE_SYNTAX_ERROR),
         ] {
             let (c, o, _) = crate::diag::engine_mapping(id, true);
             assert_eq!((o, c as i32), (ours, code as i32), "{id}");

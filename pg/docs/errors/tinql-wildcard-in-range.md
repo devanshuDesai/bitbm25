@@ -24,5 +24,6 @@ Bounds are plain terms: `banana TO cat`, `* TO cat`. For a pattern, use the patt
 
 ```
 ERROR:  a range's bounds are plain terms, not the pattern "ban*"
-HINT:  Bounds are plain terms.  See bitbm25 error tinql-wildcard-in-range.
+HINT:  Range bounds are plain terms: remove the wildcard, or use MATCHES with a regex over whole terms.  See bitbm25 error tinql-wildcard-in-range.
+CONTEXT:  bitbm25 query text, character 1: ban*
 ```

@@ -23,6 +23,7 @@ Shorten the literal below `max_token_bytes`, for example a shorter prefix.
 ## Example
 
 ```
-ERROR:  the literal "aaaa..." is 300 bytes; the index cuts terms at 256: shorten it below that
-HINT:  Shorten the literal below max_token_bytes.  See bitbm25 error tinql-literal-split.
+ERROR:  the literal "abcdefg" is 7 bytes; the index cuts terms at 4: shorten it below that
+HINT:  Shorten the pattern's literal below the index's max_token_bytes.  See bitbm25 error tinql-literal-split.
+CONTEXT:  bitbm25 query text, character 1: abcdefg*
 ```

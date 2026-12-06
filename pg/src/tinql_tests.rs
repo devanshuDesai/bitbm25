@@ -123,4 +123,28 @@ mod tests {
             assert_eq!(ids(&format!("SELECT id FROM pa_{gaps} WHERE tags ==> 'w2 NEAR/150 w3'")), [1], "{gaps}");
         }
     }
+
+    /// Every TINQL error id reaches SQL with its SQLSTATE, its HINT's id, the caret's CONTEXT
+    /// and the index.
+    #[pg_test]
+    fn tinql_errors_have_ids() {
+        Spi::run("CREATE TABLE e (body text); INSERT INTO e VALUES ('a b'); CREATE INDEX e_idx ON e USING bitbm25 (body) WITH (positions = true, max_token_bytes = 4)").unwrap();
+        for (q, state, id, context) in [
+            ("\"\"", "42601", "tinql-empty", "character 1: \"\""),
+            ("a~4294967296", "22003", "tinql-number-out-of-range", "character 3: a~4294967296"),
+            ("ab* TO c", "42601", "tinql-wildcard-in-range", "character 1: ab*"),
+            ("wi-fi TO z", "42601", "tinql-bad-range-bound", "character 1: wi-fi"),
+            ("MATCHES (", "2201B", "tinql-bad-regex", "character 9: MATCHES ("),
+            ("abcdefg*", "42601", "tinql-literal-split", "character 1: abcdefg*"),
+            ("a NEAR/3 *", "42601", "tinql-match-all-in-span", "character 10: a NEAR/3 *"),
+            ("a^2", "0A000", "tinql-unsupported-construct", "character 2: a^2"),
+            ("NOT a", "42601", "query-syntax", "character 1: NOT"),
+        ] {
+            let f = fields(&format!("SELECT * FROM e WHERE body ==> '{q}'"));
+            assert_eq!(f[0], state, "{q}: {f:?}");
+            assert!(f[3].ends_with(&format!("See bitbm25 error {id}.")), "{q}: {f:?}");
+            assert!(f[4].contains(&format!("bitbm25 query text, {context}")), "{q}: {f:?}");
+            assert_eq!((f[5].as_str(), f[6].as_str()), ("e", "e_idx"), "{q}: {f:?}");
+        }
+    }
 }

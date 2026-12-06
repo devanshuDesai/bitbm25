@@ -23,6 +23,9 @@ Remove it, or put a word inside.
 ## Example
 
 ```
-ERROR:  empty [ ]: put a word inside, or remove it
-HINT:  Remove it, or put a word inside.  See bitbm25 error tinql-empty.
+ERROR:  empty phrase "": put a word inside, or remove it
+LINE 1: SELECT * FROM t WHERE body ==> '""';
+                                       ^
+HINT:  Remove the empty phrase or list, or put a word inside it.  See bitbm25 error tinql-empty.
+CONTEXT:  bitbm25 query text, character 1: ""
 ```

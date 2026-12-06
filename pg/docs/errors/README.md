@@ -27,7 +27,14 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [replica-page-reused](replica-page-reused.md) | 40001 | On a standby, replay recycled index pages a running query was reading |
 | [score-without-search](score-without-search.md) | 0A000 | bitbm25 |
 | [table-access-method](table-access-method.md) | 0A000 | The table uses another table access method |
-| [tinql-unsupported-construct](tinql-unsupported-construct.md) | 0A000 | The query uses a TINQL construct this version doesn't support |
+| [tinql-unsupported-construct](tinql-unsupported-construct.md) | 0A000 | A boost (`^N`) or `AT LEAST n OF`, which the scoring-controls piece adds |
+| [tinql-empty](tinql-empty.md) | 42601 | An empty phrase `""` or list `[]` in the query |
+| [tinql-number-out-of-range](tinql-number-out-of-range.md) | 22003 | A number in the query (a distance, slop, window or fuzzy prefix) past 4294967295 |
+| [tinql-wildcard-in-range](tinql-wildcard-in-range.md) | 42601 | A wildcard in a bound of `A TO B` |
+| [tinql-bad-range-bound](tinql-bad-range-bound.md) | 42601 | A bound of `A TO B` analyzes to no term or to several |
+| [tinql-bad-regex](tinql-bad-regex.md) | 2201B | The regex after `MATCHES` (or a wildcard's) doesn't compile |
+| [tinql-literal-split](tinql-literal-split.md) | 42601 | A pattern, fuzzy or range literal longer than the index keeps a term (`max_token_bytes`) |
+| [tinql-match-all-in-span](tinql-match-all-in-span.md) | 42601 | `*` inside a positional construct |
 | [value-out-of-range](value-out-of-range.md) | 22003 | A value is outside the range its kind holds |
 | [weight-out-of-range](weight-out-of-range.md) | 22003 | A query weight is not finite or out of range |
 | [score-unbound](score-unbound.md) | 0A000 | A bitbm25 |

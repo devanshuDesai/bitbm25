@@ -23,6 +23,10 @@ Fix the regex at the position the message gives (`regex` crate syntax: no backre
 ## Example
 
 ```
-ERROR:  MATCHES (: regex parse error: unclosed group
-HINT:  Fix the regex at the position the message gives.  See bitbm25 error tinql-bad-regex.
+ERROR:  MATCHES (: bad regex /(/: regex parse error:
+    (
+    ^
+error: unclosed group
+HINT:  Fix the regex where the message says; MATCHES takes the regex crate's syntax and matches whole terms.  See bitbm25 error tinql-bad-regex.
+CONTEXT:  bitbm25 query text, character 9: MATCHES (
 ```

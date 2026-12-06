@@ -14,7 +14,7 @@ A bound of `A TO B` analyzes to no term (punctuation) or to several (the tokeniz
 
 ## Diagnose
 
-The DETAIL lists the terms the bound became; `bitbm25.explain_query` shows the analysis.
+The message lists the terms the bound became; the caret shows the bound.
 
 ## Fix
 
@@ -23,6 +23,7 @@ Pick one of those terms as the bound, or use `MATCHES` with a regex over whole t
 ## Example
 
 ```
-ERROR:  a range bound must be one term after analysis; "wi-fi" became ["wi", "fi"]
-HINT:  Pick one of those terms as the bound, or use MATCHES.  See bitbm25 error tinql-bad-range-bound.
+ERROR:  a range bound must be one term after analysis; "wi-fi" became ["wi", "fi"]: pick one of those, or use MATCHES with a regex over whole terms
+HINT:  A range bound must be one term after analysis (the message lists what it became): pick one of those terms as the bound, or use MATCHES with a regex over whole terms.  See bitbm25 error tinql-bad-range-bound.
+CONTEXT:  bitbm25 query text, character 1: wi-fi
 ```

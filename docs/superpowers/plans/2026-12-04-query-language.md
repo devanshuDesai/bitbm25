@@ -558,8 +558,10 @@ checks TINQL leaves independently; the Lead manifest runs on our side.
 21. The engine id `tinql-syntax-error` keeps 0b's mapping to our `query-syntax` (0b's Task 8
     ruling; one id per error at the SQL level). This piece's page `tinql-syntax-error.md` is
     folded into `query-syntax.md` and removed.
-22. SQLSTATEs as the spec's Errors section gives them: 42601 for every `tinql-*` id but
-    `tinql-unsupported-construct` (0A000, 0b's row); 54000 for limits (0b's rows).
+22. SQLSTATEs: Postgres's own where it has one (the user's rule; this piece's pages already said
+    so): `tinql-number-out-of-range` 22003, `tinql-bad-regex` 2201B (as `'a' ~ '('`); 42601 for
+    the other `tinql-*` ids; `tinql-unsupported-construct` 0A000 (0b's row); 54000 for limits
+    (0b's rows). (The spec's Errors section says 42601 for all; revised here.)
 23. The positions HINT is computed from the catalog with SPI (`pg_get_indexdef(index, k, false)`,
     `pg_opclass`, `pg_collation`, `attoptions`, `reloptions`, `indpred`, the tablespace), every
     name quoted by Postgres's `quote_ident` and every option value by `quote_literal`; a jsonb
@@ -701,10 +703,10 @@ Rows (engine id = our id; SQLSTATE; HINT):
 | id | SQLSTATE | HINT |
 |---|---|---|
 | `tinql-empty` | 42601 | Remove the empty phrase or list, or put a word inside it. |
-| `tinql-number-out-of-range` | 42601 | Use a number at most 4294967295. |
+| `tinql-number-out-of-range` | 22003 | Use a number at most 4294967295. |
 | `tinql-wildcard-in-range` | 42601 | Range bounds are plain terms: remove the wildcard, or use MATCHES with a regex over whole terms. |
 | `tinql-bad-range-bound` | 42601 | A range bound must be one term after analysis (the message lists what it became): pick one of those terms as the bound, or use MATCHES with a regex over whole terms. |
-| `tinql-bad-regex` | 42601 | Fix the regex where the message says; MATCHES takes the regex crate's syntax and matches whole terms. |
+| `tinql-bad-regex` | 2201B | Fix the regex where the message says; MATCHES takes the regex crate's syntax and matches whole terms. |
 | `tinql-literal-split` | 42601 | Shorten the pattern's literal below the index's max_token_bytes. |
 | `tinql-match-all-in-span` | 42601 | * matches documents, not positions: put a term, phrase or list there; to exclude documents write * AND NOT x. |
 | `tinql-unsupported-construct` (row exists; HINT replaced) | 0A000 | Not available in this version: remove ^N; write AT LEAST n OF [...] as an OR of the ALL OF combinations, or drop it. |
@@ -715,9 +717,9 @@ Rows (engine id = our id; SQLSTATE; HINT):
     ERRCODE_SYNTAX_ERROR)`, … `("tinql-match-all-in-span", …, ERRCODE_SYNTAX_ERROR)`.
   - `tinql_errors_have_ids` (pgrx, `tinql_tests.rs`), table `e (body text)` index
     `WITH (positions = true, max_token_bytes = 4)`; for each `(query, sqlstate, id, context)`:
-    `'""'` 42601 tinql-empty `character 1: ""`; `'a~4294967296'` 42601
+    `'""'` 42601 tinql-empty `character 1: ""`; `'a~4294967296'` 22003
     tinql-number-out-of-range `character 3: a~4294967296`; `'ab* TO c'` 42601
-    tinql-wildcard-in-range `character 1: ab*`; `'MATCHES ('` 42601 tinql-bad-regex
+    tinql-wildcard-in-range `character 1: ab*`; `'MATCHES ('` 2201B tinql-bad-regex
     `character 9: MATCHES (`; `'abcdefg*'` 42601 tinql-literal-split `character 1: abcdefg*`;
     `'a NEAR/3 *'` 42601 tinql-match-all-in-span `character 10: a NEAR/3 *`; `'a^2'` 0A000
     tinql-unsupported-construct; `'NOT a'` 42601 query-syntax. Each: `f[0]` the SQLSTATE,

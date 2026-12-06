@@ -24,5 +24,6 @@ Use a number of at most 4294967295. Any larger distance means the same as that o
 
 ```
 ERROR:  4294967296 is past the largest number, 4294967295
-HINT:  Use a number of at most 4294967295.  See bitbm25 error tinql-number-out-of-range.
+HINT:  Use a number at most 4294967295.  See bitbm25 error tinql-number-out-of-range.
+CONTEXT:  bitbm25 query text, character 3: a~4294967296
 ```
