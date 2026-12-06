@@ -76,7 +76,7 @@ fn bitbm25_match_sel(root: pgrx::Internal, _op: pg_sys::Oid, args: pgrx::Interna
 }
 
 extension_sql!(
-    "ALTER OPERATOR ==> (text, text) SET (RESTRICT = bitbm25_match_sel);\nALTER OPERATOR ==> (text[], text) SET (RESTRICT = bitbm25_match_sel);\nGRANT USAGE ON SCHEMA bitbm25 TO PUBLIC;\nREVOKE EXECUTE ON FUNCTION bitbm25.verify(oid) FROM PUBLIC;\nREVOKE EXECUTE ON FUNCTION bitbm25.cache_bytes(oid) FROM PUBLIC;
+    "ALTER OPERATOR ==> (text, text) SET (RESTRICT = bitbm25_match_sel);\nALTER OPERATOR ==> (text[], text) SET (RESTRICT = bitbm25_match_sel);\nGRANT USAGE ON SCHEMA bitbm25 TO PUBLIC;\nREVOKE EXECUTE ON FUNCTION bitbm25.verify(regclass, boolean) FROM PUBLIC;\nREVOKE EXECUTE ON FUNCTION bitbm25.cache_bytes(regclass) FROM PUBLIC;
 DO $$ DECLARE f regprocedure; BEGIN
   FOR f IN SELECT p.oid::regprocedure FROM pg_proc p
            WHERE p.pronamespace = 'bitbm25'::regnamespace
@@ -99,21 +99,26 @@ fn bitbm25_highlight_support(request: pgrx::Internal) -> pgrx::Internal {
 mod bitbm25 {
     use pgrx::prelude::*;
 
-    /// Checks every chain of the index: stamps, the engine's checksums of each segment, the CRC
-    /// of each segment's and exclusion's bytes. Raises `data_corrupted` naming the first bad chain.
+    /// Checks every chain of the index: stamps, the engine's checksums of each segment (`deep`:
+    /// every term re-encoded, about a tenth of a build), the CRC of each segment's and exclusion's
+    /// bytes. Raises `index-corrupted` naming the first bad chain.
     #[pg_extern(volatile, parallel_unsafe)]
-    fn verify(index: pg_sys::Oid) {
-        crate::verify::verify(index)
+    fn verify(index: pgrx::PgRelation, deep: default!(bool, true)) {
+        crate::inspect::verify(index, deep)
     }
 
     /// Bytes of the index's cache files (its segments mapped from the data directory), what the
     /// index takes on disk beside `pg_relation_size`; 0 before any backend has mapped it.
-    #[pg_extern(volatile, parallel_safe)]
-    fn cache_bytes(index: pg_sys::Oid) -> i64 {
-        let rel = crate::am::open_bitbm25_index(index);
-        let dir = crate::cache::index_dir(&rel, crate::page::meta::read_meta(&rel).incarnation);
-        let Ok(entries) = std::fs::read_dir(&dir) else { return 0 };
-        entries.filter_map(|e| e.ok()?.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len() as i64).sum()
+    #[pg_extern(volatile, parallel_unsafe)]
+    fn cache_bytes(index: pgrx::PgRelation) -> i64 {
+        crate::inspect::cache_bytes(index)
+    }
+
+    /// What the index is and holds: options as stored and built, fields, columns, jsonb paths,
+    /// generation, segments, pending list, merge debt, metapage claims, cache files.
+    #[pg_extern(stable, parallel_restricted)]
+    fn index_info(index: pgrx::PgRelation) -> pgrx::JsonB {
+        crate::inspect::index_info(index)
     }
 
     /// The row's exact BM25 score for the `==>` on its table; only valid in a bitbm25 scan, and NULL
@@ -577,4 +582,13 @@ extension_sql!(
        AS 'SELECT jsonb_pretty(bitbm25.explain_query($1, $2, $3, $4))';",
     name = "explain_query_text",
     requires = [explain_query]
+);
+
+// `index_info`'s twin for people (ruling R27).
+extension_sql!(
+    "CREATE FUNCTION bitbm25.index_info_text(index regclass)
+       RETURNS text STABLE PARALLEL RESTRICTED LANGUAGE sql
+       AS 'SELECT jsonb_pretty(bitbm25.index_info($1))';",
+    name = "index_info_text",
+    requires = [index_info]
 );

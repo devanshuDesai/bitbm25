@@ -137,3 +137,116 @@ fn parse_error(e: &std::io::Error) -> Value {
 fn node(n: &bitbm25::ExplainNode) -> Value {
     json!({"kind": n.kind, "tinql": n.tinql, "span": n.span.as_ref().map(|r| json!([r.start, r.end])), "kids": n.kids.iter().map(node).collect::<Vec<_>>()})
 }
+
+/// The first segments `index_info` lists one by one (totals cover them all).
+const SEGMENTS_LISTED: usize = 64;
+/// The most jsonb paths `index_info` lists (piece 7's discovery limits bound them anyway).
+const PATHS_LISTED: usize = 1000;
+
+/// A text[] catalog column of `relation`'s row, by SQL.
+fn text_list(sql: &str) -> Vec<String> {
+    Spi::get_one::<Vec<Option<String>>>(sql).ok().flatten().unwrap_or_default().into_iter().flatten().collect()
+}
+
+/// `bitbm25.index_info`: what the index is and holds (spec "Inspection"): its options as stored
+/// and as built, fields and columns, discovered jsonb paths (hidden under row-level security,
+/// R38), generation, segments, pending list, merge debt, metapage claims and cache files.
+pub(crate) fn index_info(index: PgRelation) -> pgrx::JsonB {
+    let rel = crate::am::open_bitbm25_index(index.oid());
+    // SAFETY: an open index's pg_index row.
+    let (heap, nkeys) = unsafe { ((*(*rel.as_ptr()).rd_index).indrelid, (*(*rel.as_ptr()).rd_index).indnkeyatts) };
+    crate::functions::require_select(&rel, &(1..=nkeys).collect::<Vec<i16>>());
+    let hidden = crate::functions::rls_applies(&rel);
+    let meta = crate::page::meta::read_meta(&rel);
+    let m = crate::page::manifest::read_manifest(&rel, &meta);
+    let d = crate::descriptor::read_descriptor(&rel, &meta);
+    let o = crate::options::from_relation(&rel);
+    let names = crate::synonyms::field_names(&rel, &d);
+    // SAFETY: an open index's tuple descriptor.
+    let att = unsafe { pgrx::PgTupleDesc::from_pg_unchecked((*rel.as_ptr()).rd_att) };
+    let column = |c: i16| att.get(c as usize - 1).map_or_else(String::new, |a| a.name().to_string());
+    let field = |name: String, c: i16, f: &crate::descriptor::FieldDesc| {
+        json!({"name": name, "column": column(c), "analyzer": f.analyzer, "search_analyzer": if f.search_analyzer.is_empty() { &f.analyzer } else { &f.search_analyzer },
+               "k1": f.k1, "b": f.b, "positions": f.positions, "position_gaps": format!("{:?}", f.gaps).to_lowercase()})
+    };
+    let mut fields: Vec<Value> = d.base.fields.iter().enumerate().map(|(i, f)| field(names[i].clone(), f.column, f)).collect();
+    if let Some(j) = &d.base.json {
+        if hidden {
+            fields.extend(d.base.json_columns.iter().map(|&c| field(format!("{} #>> '{{…}}' (hidden: row-level security)", column(c)), c, j)));
+        } else {
+            fields.extend(d.paths.iter().enumerate().map(|(i, p)| field(names[d.base.fields.len() + i].clone(), p.column, j)));
+        }
+    }
+    let columns: Vec<Value> = d.base.columns.iter().map(|c| {
+        // SAFETY: catalog lookups returning palloc'd names (NULL for no collation).
+        let (ty, coll) = unsafe {
+            let ty = std::ffi::CStr::from_ptr(pg_sys::format_type_with_typemod(c.pg_type, c.typmod)).to_string_lossy().into_owned();
+            let n = pg_sys::get_collation_name(c.collation);
+            (ty, if n.is_null() { Value::Null } else { json!(std::ffi::CStr::from_ptr(n).to_string_lossy()) })
+        };
+        json!({"name": column(c.column), "kind": format!("{:?}", c.kind), "type": ty, "typmod": c.typmod, "collation": coll, "array": c.multi})
+    }).collect();
+    let paths: Vec<String> = d.paths.iter().enumerate().map(|(i, _)| names[d.base.fields.len() + i].clone()).collect();
+    let json_paths = if hidden {
+        json!({"count": paths.len(), "first": null, "hidden": "row-level security"})
+    } else {
+        json!({"count": paths.len(), "first": paths.iter().take(PATHS_LISTED).collect::<Vec<_>>()})
+    };
+    let (rows, excluded, bytes) = m.segments.iter().fold((0u64, 0u64, 0u64), |(r, x, b), e| (r + e.rows, x + e.excluded, b + e.chain.bytes));
+    let first: Vec<Value> = m.segments.iter().take(SEGMENTS_LISTED).map(|e| {
+        let schema = crate::cache::ensure(&rel, meta.incarnation, e).info().schema;
+        json!({"rows": e.rows, "excluded": e.excluded, "bytes": e.chain.bytes, "schema": {"base": format!("{:016x}", schema.base), "paths": schema.paths}})
+    }).collect();
+    let dir = crate::cache::index_dir(&rel, meta.incarnation);
+    let files: Vec<u64> = std::fs::read_dir(&dir).map(|es| es.filter_map(|e| e.ok()?.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).collect()).unwrap_or_default();
+    let stored_columns: serde_json::Map<String, Value> = (1..=nkeys)
+        .filter_map(|c| {
+            let opts = text_list(&format!("SELECT attoptions FROM pg_attribute WHERE attrelid = {} AND attnum = {c}", rel.oid().to_u32()));
+            (!opts.is_empty()).then(|| (column(c), json!(opts)))
+        })
+        .collect();
+    let order_field = d.order_field.and_then(|f| names.get(f as usize).cloned());
+    pgrx::JsonB(json!({
+        "index": rel.name(),
+        "table": crate::functions::table_name(heap),
+        "extension_version": env!("CARGO_PKG_VERSION"),
+        "formats": {"layout": meta.layout_version, "descriptor": crate::descriptor::VERSION, "segment": m.segments.iter().map(|e| e.format_version).max()},
+        "retired": crate::options::is_retired(&rel),
+        "options": {
+            "stored": {"index": text_list(&format!("SELECT reloptions FROM pg_class WHERE oid = {}", rel.oid().to_u32())), "columns": stored_columns},
+            "built": {"tuning": d.base.tuning, "indexes_every_row": d.base.indexes_every_row, "order_option": d.base.order_option.map(column)},
+        },
+        "fields": fields,
+        "columns": columns,
+        "order_field": order_field,
+        "json_paths": json_paths,
+        "generation": meta.generation,
+        "segments": {"count": m.segments.len(), "rows": rows, "excluded": excluded, "bytes": bytes, "first": first},
+        "pending": {"rows": meta.pending.rows, "bytes": meta.pending.bytes, "max_mutable_segment_size": o.max_mutable_segment_size},
+        "merge_debt": {"excluded_fraction": if rows == 0 { 0.0 } else { excluded as f64 / rows as f64 }, "dead_percent_threshold": o.dead_percent_threshold},
+        "metapage": {"claims": meta.in_flight.len(), "bytes": crate::page::meta::encoded_len(&meta), "capacity": crate::page::CAPACITY},
+        "cache": {"files": files.len(), "bytes": files.iter().sum::<u64>()},
+    }))
+}
+
+/// `bitbm25.verify`: 0b's checks of every chain (`deep`: every term re-encoded; else checksums
+/// and layout), after the caller's `SELECT` is checked.
+pub(crate) fn verify(index: PgRelation, deep: bool) {
+    let rel = crate::am::open_bitbm25_index(index.oid());
+    // SAFETY: an open index's pg_index row.
+    let nkeys = unsafe { (*(*rel.as_ptr()).rd_index).indnkeyatts };
+    crate::functions::require_select(&rel, &(1..=nkeys).collect::<Vec<i16>>());
+    crate::verify::verify(rel.oid(), deep)
+}
+
+/// `bitbm25.cache_bytes`: the bytes of the index's cache files; 0 before any backend has mapped
+/// it.
+pub(crate) fn cache_bytes(index: PgRelation) -> i64 {
+    let rel = crate::am::open_bitbm25_index(index.oid());
+    // SAFETY: an open index's pg_index row.
+    let nkeys = unsafe { (*(*rel.as_ptr()).rd_index).indnkeyatts };
+    crate::functions::require_select(&rel, &(1..=nkeys).collect::<Vec<i16>>());
+    let dir = crate::cache::index_dir(&rel, crate::page::meta::read_meta(&rel).incarnation);
+    let Ok(entries) = std::fs::read_dir(&dir) else { return 0 };
+    entries.filter_map(|e| e.ok()?.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len() as i64).sum()
+}

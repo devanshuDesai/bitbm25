@@ -76,6 +76,16 @@ fn heap_of(index: &PgRelation) -> pg_sys::Oid {
     unsafe { (*(*index.as_ptr()).rd_index).indrelid }
 }
 
+/// A table's schema-qualified name.
+pub(crate) fn table_name(oid: pg_sys::Oid) -> String {
+    // SAFETY: catalog lookups; NULL for a relation that is gone.
+    unsafe {
+        let ns = pg_sys::get_namespace_name(pg_sys::get_rel_namespace(oid));
+        let ns = if ns.is_null() { String::new() } else { format!("{}.", std::ffi::CStr::from_ptr(ns).to_string_lossy()) };
+        format!("{ns}{}", rel_name(oid))
+    }
+}
+
 fn rel_name(oid: pg_sys::Oid) -> String {
     // SAFETY: a catalog lookup; NULL for a relation that is gone.
     unsafe {

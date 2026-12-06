@@ -28,7 +28,9 @@ impl std::io::Write for Crc {
     }
 }
 
-pub(crate) fn verify(oid: pg_sys::Oid) {
+/// `deep`: the engine's `verify_deep` of each segment (every term re-encoded); else its `verify`
+/// (checksums and layout). The rest is the same either way.
+pub(crate) fn verify(oid: pg_sys::Oid, deep: bool) {
     let index = crate::am::open_bitbm25_index(oid);
     let meta = read_meta(&index);
     let m = read_manifest(&index, &meta);
@@ -57,7 +59,8 @@ pub(crate) fn verify(oid: pg_sys::Oid) {
             _ => {}
         }
         let seg = crate::cache::ensure(&index, meta.incarnation, e);
-        seg.verify_deep().unwrap_or_else(|err| corrupt(&index, "segment", &e.chain, err.to_string()));
+        let checked = if deep { seg.verify_deep() } else { seg.verify() };
+        checked.unwrap_or_else(|err| corrupt(&index, "segment", &e.chain, err.to_string()));
         if let Some(c) = e.exclusion {
             let b = read_chain(&index, &c, Kind::Exclusion).unwrap_or_else(|err| corrupt(&index, "exclusion", &c, format!("{err:?}")));
             if crc32fast::hash(b.as_ref()) != e.exclusion_crc {

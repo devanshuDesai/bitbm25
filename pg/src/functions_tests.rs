@@ -689,6 +689,133 @@ mod tests {
         assert!(e["hidden"].is_null() && e["expansions"][0]["first"].is_array(), "the owner sees them: {e}");
     }
 
+    // ---- Task A12: index_info, verify and cache_bytes on regclass ----
+
+    fn one(sql: &str) -> i64 {
+        Spi::get_one::<i64>(sql).unwrap().unwrap()
+    }
+
+    #[pg_test]
+    fn index_info_matches_counters() {
+        Spi::run(
+            "CREATE TABLE ic (id int, body text);
+             CREATE INDEX ic_idx ON ic USING bitbm25 (body) WITH (max_mutable_segment_size = 131072);
+             INSERT INTO ic SELECT g, repeat('w' || (g % 500) || ' ', 100) FROM generate_series(1, 400) g",
+        )
+        .unwrap();
+        // VACUUM's index side (a pg_test runs in one transaction, where VACUUM can't): rows with
+        // id % 7 = 0 dead
+        let dead: std::collections::HashSet<u64> = Spi::connect(|c| {
+            c.select("SELECT (ctid::text::point)[0]::bigint, (ctid::text::point)[1]::bigint FROM ic WHERE id % 7 = 0", None, &[])
+                .unwrap()
+                .map(|r| ((r.get::<i64>(1).unwrap().unwrap() as u64) << 16) | r.get::<i64>(2).unwrap().unwrap() as u64)
+                .collect()
+        });
+        #[pg_guard]
+        unsafe extern "C-unwind" fn callback(tid: pg_sys::ItemPointer, state: *mut std::ffi::c_void) -> bool {
+            // SAFETY: the TID bulk_delete passes and the test's set.
+            unsafe { (*state.cast::<std::collections::HashSet<u64>>()).contains(&crate::ids::pack(*tid)) }
+        }
+        let index = crate::testing::open_named("ic_idx");
+        let mut info = pg_sys::IndexVacuumInfo { index: index.as_ptr(), ..Default::default() };
+        // SAFETY: the arguments VACUUM passes: the open index, no earlier result, a callback.
+        unsafe { crate::vacuum::bulk_delete(&mut info, std::ptr::null_mut(), Some(callback), (&raw const dead).cast_mut().cast()) };
+        Spi::run("INSERT INTO ic VALUES (1000, 'late row')").unwrap();
+        let i = jsonb("SELECT bitbm25.index_info('ic_idx')");
+        let oid = "'ic_idx'::regclass::oid";
+        assert_eq!(i["generation"], serde_json::json!(one(&format!("SELECT bitbm25.test_generation({oid})"))), "{i}");
+        assert_eq!(i["pending"]["rows"], serde_json::json!(one(&format!("SELECT bitbm25.test_pending_rows({oid})"))), "{i}");
+        assert_eq!(i["segments"]["count"], serde_json::json!(one(&format!("SELECT bitbm25.test_segments({oid})"))), "{i}");
+        assert_eq!(i["segments"]["excluded"], serde_json::json!(one(&format!("SELECT bitbm25.test_excluded({oid})"))), "{i}");
+        assert!(i["segments"]["count"].as_u64().unwrap() >= 2 && i["segments"]["excluded"].as_u64().unwrap() > 0, "a weak setup: {i}");
+        for k in ["index", "table", "extension_version", "formats", "retired", "options", "fields", "columns", "order_field", "json_paths", "merge_debt", "metapage", "cache"] {
+            assert!(i.get(k).is_some(), "{k}: {i}");
+        }
+    }
+
+    #[pg_test]
+    fn index_info_lists_fields_and_columns() {
+        bound_tables();
+        let i = jsonb("SELECT bitbm25.index_info('docs_idx')");
+        let names: Vec<&str> = i["fields"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+        assert!(names.contains(&"body") && names.contains(&"tags") && names.contains(&"meta #>> '{title}'"), "{i}");
+        assert!(i["fields"][0]["analyzer"].as_str().unwrap().contains("stem=english"), "{i}");
+        assert_eq!(i["columns"], serde_json::json!([]), "{i}");
+        assert_eq!(i["json_paths"]["count"], 1, "{i}");
+    }
+
+    #[pg_test]
+    fn index_info_caps_segments() {
+        Spi::run(
+            "CREATE TABLE sg (id int, body text);
+             CREATE INDEX sg_idx ON sg USING bitbm25 (body) WITH (max_mutable_segment_size = 131072);
+             INSERT INTO sg SELECT g, repeat('w' || (g % 997) || ' ', 120) FROM generate_series(1, 16000) g",
+        )
+        .unwrap();
+        let n = one("SELECT bitbm25.test_segments('sg_idx'::regclass::oid)");
+        assert!(n > 64, "{n} segments: a weak setup");
+        let i = jsonb("SELECT bitbm25.index_info('sg_idx')");
+        let s = &i["segments"];
+        assert_eq!(s["count"], serde_json::json!(n));
+        assert_eq!(s["first"].as_array().unwrap().len(), 64);
+        let m = crate::testing::manifest_of("sg_idx");
+        assert_eq!(s["rows"], serde_json::json!(m.segments.iter().map(|e| e.rows).sum::<u64>()), "rows over every segment");
+        assert_eq!(s["bytes"], serde_json::json!(m.segments.iter().map(|e| e.chain.bytes).sum::<u64>()), "bytes over every segment");
+    }
+
+    #[pg_test]
+    fn verify_regclass() {
+        bound_tables();
+        Spi::run("SELECT count(*) FROM docs WHERE body ==> 'apple'; SELECT bitbm25.verify('docs_idx'); SELECT bitbm25.verify('docs_idx', deep => false)").unwrap();
+        let rel = crate::testing::open_named("docs_idx");
+        // the segment's own cache file (the directory may hold files of an earlier index with the
+        // same relfilenode, from a rolled-back test)
+        let meta = crate::page::meta::read_meta(&rel);
+        let m = crate::page::manifest::read_manifest(&rel, &meta);
+        let file = crate::cache::segment_path(&rel, meta.incarnation, &m.segments[0]);
+        let mut bytes = std::fs::read(&file).unwrap();
+        let at = bytes.len() / 2;
+        bytes[at] ^= 0x55;
+        std::fs::write(&file, &bytes).unwrap();
+        for sql in ["SELECT bitbm25.verify('docs_idx')", "SELECT bitbm25.verify('docs_idx', deep => false)"] {
+            assert_eq!(id_of(&fields(sql)), "index-corrupted", "{sql}");
+        }
+        bytes[at] ^= 0x55;
+        std::fs::write(&file, &bytes).unwrap();
+    }
+
+    #[pg_test]
+    fn verify_oid_form_gone() {
+        assert_eq!(text("SELECT to_regprocedure('bitbm25.verify(oid)')::text"), None);
+        assert_eq!(text("SELECT to_regprocedure('bitbm25.cache_bytes(oid)')::text"), None);
+    }
+
+    #[pg_test]
+    fn cache_bytes_regclass() {
+        bound_tables();
+        Spi::run("SELECT count(*) FROM docs WHERE body ==> 'apple'").unwrap();
+        assert!(one("SELECT bitbm25.cache_bytes('docs_idx')") > 0);
+    }
+
+    #[pg_test]
+    fn index_info_needs_select() {
+        bound_tables();
+        Spi::run("CREATE ROLE fn_ii; GRANT USAGE ON SCHEMA public TO fn_ii; SET ROLE fn_ii").unwrap();
+        let f = fields_as("fn_ii", "SELECT bitbm25.index_info('docs_idx')");
+        assert_eq!(id_of(&f), "permission-denied", "{f:?}");
+        Spi::run("RESET ROLE").unwrap();
+    }
+
+    #[pg_test]
+    fn index_info_hides_paths_under_rls() {
+        rls_table();
+        Spi::run("SET ROLE fn_rls").unwrap();
+        let i = jsonb("SELECT bitbm25.index_info('ri')");
+        assert!(i["json_paths"]["first"].is_null() && i["json_paths"]["hidden"] == "row-level security", "{i}");
+        assert!(!i.to_string().contains("secret"), "{i}");
+        Spi::run("RESET ROLE").unwrap();
+    }
+
     /// A plain statement's plan is what it was before this piece (the binding key masked).
     #[pg_test]
     fn plain_plan_unchanged() {
