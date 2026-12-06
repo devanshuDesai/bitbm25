@@ -106,6 +106,29 @@ impl Diag {
         report.report(PgLogLevel::ERROR);
         unreachable!()
     }
+
+    /// The same report at NOTICE (piece 4's ruling R30): the id, the HINT's suffix and the object
+    /// fields as `raise` gives them. A NOTICE returns, so the context callback `raise` leaves for
+    /// the catching frame to unlink is unlinked here, after the report.
+    pub(crate) fn notice(self) {
+        let hint = match &self.hint {
+            Some(h) => format!("{}  See bitbm25 error {}.", h.trim_end_matches('.').to_string() + ".", self.id),
+            None => format!("See bitbm25 error {}.", self.id),
+        };
+        let mut report = ErrorReport::new(self.code, self.message, "bitbm25").set_hint(hint);
+        if let Some(d) = self.detail {
+            report = report.set_detail(d);
+        }
+        // SAFETY: the backend thread; restored below, after errfinish has called the callback.
+        let saved = unsafe { pg_sys::error_context_stack };
+        if self.detail_log.is_some() || self.relation.is_some() || self.query.is_some() {
+            // SAFETY: as in `raise`.
+            unsafe { push_extra(self.detail_log, self.relation, self.query) };
+        }
+        report.report(PgLogLevel::NOTICE);
+        // SAFETY: as above.
+        unsafe { pg_sys::error_context_stack = saved };
+    }
 }
 
 fn floor_char(s: &str, mut i: usize) -> usize {

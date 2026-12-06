@@ -1,0 +1,70 @@
+---
+name: pg-bitbm25
+description: Search, rank, highlight and diagnose full-text queries in Postgres with the pg_bitbm25 extension (bitbm25 indexes, the ==> operator, TINQL query text, bitbm25.score). Use when writing or debugging queries against a bitbm25 index, choosing index options, or reading a bitbm25 error.
+---
+
+# pg_bitbm25 for agents
+
+When results look wrong, run `explain_query`; when a query is slow, run `EXPLAIN (ANALYZE)` and `index_info`.
+
+## Querying
+
+```sql
+CREATE INDEX posts_body_idx ON posts USING bitbm25 (body) WITH (stemmer = 'en', positions = true);
+
+SELECT id, bitbm25.score(ctid) AS s, bitbm25.highlight(body)
+FROM posts WHERE body ==> 'apple pie' ORDER BY s DESC LIMIT 10;
+```
+
+- `column ==> 'tinql'` is answered only by a bitbm25 index scan; the right side is fixed for the execution (a constant, a `$n`, a stable expression).
+- `bitbm25.score(ctid)` is the row's exact BM25 score for the `==>` on its table.
+- `bitbm25.highlight(body)`, `bitbm25.snippet(body)` with no `query =>` bind the statement's `==>` on the same column; elsewhere pass `query => '...'`.
+
+## TINQL in one table
+
+| Want | Write |
+|---|---|
+| both words | `apple pie`, `apple AND pie` |
+| either | `apple OR pie`, `[apple pie]` |
+| without | `apple AND NOT pie` |
+| phrase, gap, slop | `"apple pie"`, `"apple _ pie"`, `"apple pie"~2` |
+| near, in order | `a NEAR/3 b`, `a THEN/3 b` |
+| relations | `a BEFORE b`, `a ENCLOSES b`, `a NOT OVERLAPPING b` |
+| where in the field | `a IN FIRST 10 WORDS` |
+| patterns (don't score) | `appl*`, `*tion`, `MATCHES colou?r`, `a TO c` |
+| fuzzy | `colour~2`, `colour~0:2` |
+| every row with a term | `*` |
+
+Keywords are upper case. Phrases, spans and positional filters need `positions = true`. `bitbm25.maybe_quote(word)` makes any word safe to splice into TINQL.
+
+### From tsquery (no converter: rewrite)
+
+| tsquery | TINQL |
+|---|---|
+| `a & b` | `a b` |
+| `a \| b` | `a OR b` |
+| `!a` | `AND NOT a` (beside a positive term) |
+| `a <-> b` | `"a b"` |
+| `a <N> b` | `"a _ b"` with N−1 `_` |
+| `a:*` | `a*` |
+| weights A–D | one text field each, `==>` per field combined with `OR` |
+
+## Switches
+
+- Index options (`WITH (...)` or per column `bitbm25_text_ops (...)`): `tokenizer`, `stemmer`, `stopwords`, `case_folding`, `accent_folding`, `positions`, `position_gaps`, `k1`, `b`, `max_mutable_segment_size`, `dead_percent_threshold`, `order_field`, `retired` (take an index out of planning without a rebuild); `search_<option>` for the query side.
+- Settings: `bitbm25.enable_matcher_scan` (off: a tree the index can't narrow is an error), `bitbm25.planner_warnings` (on: NOTICEs saying what wasn't pushed down), `bitbm25.fuzzy_transposition_cost` (2, TIN's; 1, ParadeDB's).
+
+## Errors
+
+Every error's HINT ends with `See bitbm25 error <id>.`. `SELECT bitbm25.explain_error('<id>')` returns the page (Message, SQLSTATE, Causes, Diagnose, Fix, Example); `bitbm25.explain_error('')` lists every id. `\set VERBOSITY verbose` shows the SQLSTATE and DETAIL. The `highlight-truncated` NOTICE means a stacking analyzer (n-grams) read only the start of a long text.
+
+## Inspection
+
+- `bitbm25.explain_query(index, query, field)`: the analysis in force, the lowered query tree, each pattern's expansion, each term's `df` and weight, the field's statistics; a query that doesn't parse comes back as `{"error": ...}` instead of raising. `explain_query_text` prints it indented.
+- `bitbm25.index_info(index)`: options as stored and built, fields, columns, jsonb paths, generation, segments, pending rows, merge debt, metapage claims, cache files. `index_info_text` prints it.
+- `bitbm25.tokenize(text, index, field)`: the tokens a field makes of a text, with positions and byte ranges; `search => true` for the query side.
+- `bitbm25.highlight_info(text, query => ...)`: what a highlight marks, as data.
+- `EXPLAIN (VERBOSE)`: the scan's `Predicate`, `Sort Keys`, `Limit Hint`, `Not Pushed Down`; `bitbm25.highlight_bound(...)` where a highlight was bound.
+- `bitbm25.verify(index)`: every chain and checksum (granted like amcheck).
+
+Under row-level security, functions that print or choose by whole-index statistics (`explain_query`'s `df`, `index_info`'s jsonb paths, snippets' fragment choice) hide them, as `pg_stats` does; `score()` still uses them.

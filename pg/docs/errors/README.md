@@ -56,5 +56,13 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [synonym-rule-invalid](synonym-rule-invalid.md) | 22023 | A synonym rule doesn't parse, or a term has a word the field's search analyzer drops |
 | [synonym-argument-invalid](synonym-argument-invalid.md) | 22023 / 42501 | bitbm25.expand_synonyms got a field, mode, max_alternatives or index it can't use |
 | [synonym-too-many-alternatives](synonym-too-many-alternatives.md) | 54000 | A run has more synonym alternatives than max_alternatives |
+| [field-ambiguous](field-ambiguous.md) | 42702 | A function reading one text field of an index got an index with several and no `field` |
+| [field-unknown](field-unknown.md) | 42703 | `field` or `path` names no text field of the index |
+| [permission-denied](permission-denied.md) | 42501 | The caller lacks `SELECT` on the index's table (or the columns read), or names a jsonb path under row-level security |
+| [tokenize-options-with-index](tokenize-options-with-index.md) | 22023 | `bitbm25.tokenize` got an index and analysis options together |
+| [highlight-no-query](highlight-no-query.md) | 42601 | A highlight or snippet call with no `query` and no `==>` of the statement on the same document |
+| [highlight-truncated](highlight-truncated.md) | 01000 (NOTICE) | A stacking analyzer's input was read only in part by a highlight, snippet or `tokenize` |
+| [highlight-options-conflict](highlight-options-conflict.md) | 22023 | Analysis options on a highlight bound to an index field differ from the field's |
+| [snippet-option-invalid](snippet-option-invalid.md) | 22023 | A snippet function got max_num_chars below 1, a negative limit or offset, or an unknown sort_by |
 | [facet-top-invalid](facet-top-invalid.md) | 22023 | `bitbm25.facet`'s `top` is negative, or differs between rows |
 | [facet-type-unsupported](facet-type-unsupported.md) | 0A000 | `bitbm25.facet` over a type it doesn't count (floats, numeric, ranges, jsonb, ...) |

@@ -56,8 +56,9 @@ bitbm25 index.
 - `count(*)`, and `count`, `sum`, `avg`, `min` and `max` over covered columns grouped by at most
   one covered column, are answered in the index when the index holds every restriction: from the
   visibility map where it can, from the heap where it must, exact under every isolation level.
-- `bitbm25.verify(index)` checks every page chain and checksum of an index, and its cache files.
-  `bitbm25.cache_bytes(index)` is the size of the cache files beside `pg_relation_size`.
+- `bitbm25.verify(index, deep => true)` checks every page chain and checksum of an index, and its
+  cache files (`deep => false` skips re-encoding every term). `bitbm25.cache_bytes(index)` is the
+  size of the cache files beside `pg_relation_size`.
 - Works in `UPDATE`, `DELETE`, `SELECT ... FOR UPDATE`, cursors, prepared statements and generic
   plans, under row-level security, with expression indexes and partial indexes, on unlogged
   tables, and on streaming replicas.
@@ -93,6 +94,21 @@ filters need the field's positions (`positions = true`); without them the query 
 `*` never score; a fuzzy term scores its own literal only. A swap of neighbouring characters costs
 two edits, as in TIN; `SET bitbm25.fuzzy_transposition_cost = 1` makes it one (ParadeDB's
 `transposition_cost_one`).
+
+## Functions
+
+Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
+
+- `bitbm25.highlight(body)`, `highlight_ansi`, `highlight_info`: the text that produced the match,
+  tagged (TIN's rules: stemmed words whole, every part of `AND`/`OR`, phrases and spans as whole
+  intervals, a relation's satisfying side, nothing under `NOT`). With no `query =>`, a call binds
+  the statement's `==>` on the same column.
+- `bitbm25.snippet(body)`, `snippets`, `snippet_positions`: pg_search's fragments (Tantivy's rule,
+  windows in bytes, HTML-escaped).
+- `bitbm25.tokenize(text, ...)`, `bitbm25.maybe_quote(word)`: TIN's, with positions and byte
+  ranges.
+- `bitbm25.explain_query(index, query, field)`, `bitbm25.index_info(index)` (and `_text` twins),
+  `bitbm25.explain_error(id)`: inspection for people and agents.
 
 ## Index options
 
@@ -309,7 +325,11 @@ times higher, against 0.85 to 0.94 without them, and its cold first query took p
 - A backend lets go of the cache files of merged-away segments when it next opens the index, so
   idle pooled connections can hold deleted files' disk space.
 - BM25 statistics count every row of the table, as any index's statistics do: under row-level
-  security, scores still reflect the terms of rows the policy hides.
+  security, scores still reflect the terms of rows the policy hides. `bitbm25.score()` and
+  `==>` ranking use these whole-index statistics (df, average length), including RLS-hidden rows,
+  as other Postgres search indexes do; functions that print or choose by statistics
+  (`explain_query`, `index_info`, snippets' fragment choice) hide them under row-level security,
+  following `pg_stats`.
 - Under `unicode`, a run of CJK ideographs is split into single ideographs, so a multi-ideograph
   word is a phrase and needs positions; `whitespace` keeps it whole.
 - A writer that runs out of room to record its pages (very many crashed writers since the last

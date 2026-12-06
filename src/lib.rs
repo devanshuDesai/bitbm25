@@ -35,6 +35,7 @@ mod bits;
 mod collection;
 mod column;
 mod exclusion;
+mod explain;
 mod highlight;
 #[doc(hidden)]
 #[cfg(feature = "lab")]
@@ -60,7 +61,8 @@ pub use analysis::form::pct_encode as encode_analyzer_value;
 pub use analyzer::{field_tokens, Analyzer, ANALYSIS_VERSION};
 pub use collection::Collection;
 pub use exclusion::Exclusion;
-pub use highlight::{highlight, snippet};
+pub use explain::{explain, label, quote_term, render, ExplainNode, Expansion, Explained, TermInfo};
+pub use highlight::{best_fragment, fragment_html, fragments, highlight, highlights, mark_scores, merge_touching, placed_tokens, render_tags, snippet, top_fragments, Fragment, Highlighter, Highlights, Mark};
 pub use pred::{ArrayOp, CmpOp, Filter, Pred, RangeOp, RangeTest, SharedThreshold, SortKey, SortTuple, SortValue, Weighting};
 pub use query::{Matcher, Query};
 pub use span::{PosFilter, Span};

@@ -2,7 +2,9 @@
 
     python3 bench/det/ab.py REPS 'A command' 'B command' [OPEN_A OPEN_B]
 
-Each command is split like a shell line; leading VAR=value words go to its environment. The pair
+Each command is split like a shell line; leading VAR=value words go to its environment, except
+STDIN=<path>, which opens <path> as the command's standard input (a single-user `postgres --single`
+reads its SQL that way). The pair
 runs REPS times in alternating order, after one warm-up run of each command. OPEN_A / OPEN_B (optional) are commands doing only the setup,
 whose median is subtracted. Prints each pair's counts and ratio, then the medians and their ratio.
 """
@@ -14,10 +16,19 @@ DET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "targ
 def instructions(line):
     words = shlex.split(line)
     env = dict(os.environ, DYLD_INSERT_LIBRARIES=os.path.join(DET, "fixseed.dylib"))
+    stdin = None
     while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
         k, v = words.pop(0).split("=", 1)
-        env[k] = v
-    p = subprocess.run([os.path.join(DET, "measure")] + words, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        if k == "STDIN":
+            stdin = v
+        else:
+            env[k] = v
+    f = open(stdin, "rb") if stdin else None  # none given: the command inherits ours, as before
+    try:
+        p = subprocess.run([os.path.join(DET, "measure")] + words, env=env, stdin=f, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    finally:
+        if f:
+            f.close()
     if p.returncode != 0:
         sys.exit(f"{line!r} failed:\n{p.stderr[-2000:]}")
     return int(re.search(r"(\d+) instructions retired", p.stderr).group(1))

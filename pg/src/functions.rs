@@ -1,0 +1,1825 @@
+//! Piece 4's SQL functions over a row's text (`docs/superpowers/specs/2026-12-04-functions-design.md`):
+//! `tokenize`, `maybe_quote`, the highlight and snippet functions, and the planner support
+//! function that binds a highlight to its statement's `==>`. The declarations are in `sql.rs`.
+
+use pgrx::prelude::*;
+use pgrx::{FromDatum, IntoDatum, PgRelation};
+
+use crate::diag::Diag;
+
+/// The analysis options a function takes as arguments (ruling R24), in their argument order:
+/// TIN's `tin.tokenize` options, then Analysis's.
+pub(crate) const ANALYSIS_ARGS: [&str; 23] = [
+    "tokenizer",
+    "case_folding",
+    "accent_folding",
+    "long_tokens",
+    "max_token_bytes",
+    "graphemes",
+    "position_gaps",
+    "stemmer",
+    "regex_pattern",
+    "ngram_min",
+    "ngram_max",
+    "ngram_prefix_only",
+    "token_chars",
+    "jieba_search_mode",
+    "chinese_convert",
+    "lindera_nfkc",
+    "lindera_reading_form",
+    "lindera_keep_whitespace",
+    "stopwords",
+    "stopword_list",
+    "min_token_bytes",
+    "alpha_num_only",
+    "trim",
+];
+
+/// One call's analysis option arguments (R24's order), integers and booleans as text; `None` for
+/// NULL (TIN's default, or the field's on a bound call).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct AnalysisArgs(pub(crate) [Option<String>; 23]);
+
+impl AnalysisArgs {
+    pub(crate) fn any(&self) -> bool {
+        self.0.iter().any(Option::is_some)
+    }
+
+    /// `(name, value)` pairs, for `options::analysis_from_args`.
+    pub(crate) fn pairs(&self) -> Vec<(&'static str, Option<String>)> {
+        ANALYSIS_ARGS.iter().copied().zip(self.0.iter().cloned()).collect()
+    }
+}
+
+/// A text field of a bitbm25 index, as a function names it.
+#[derive(Clone, Debug)]
+pub(crate) struct BoundField {
+    pub(crate) index: pg_sys::Oid,
+    pub(crate) heap: pg_sys::Oid,
+    /// The index column (1-based); for a jsonb sub-field, its jsonb column.
+    pub(crate) attno: i16,
+    pub(crate) path: Option<Vec<String>>,
+    /// The engine field.
+    pub(crate) field: u16,
+    pub(crate) spec: bitbm25::FieldSpec,
+}
+
+/// Index column `c`'s name (1-based; an expression column's is `expr`, as Postgres names it).
+fn column_name(index: &PgRelation, c: i16) -> String {
+    // SAFETY: an open index's tuple descriptor.
+    let att = unsafe { pgrx::PgTupleDesc::from_pg_unchecked((*index.as_ptr()).rd_att) };
+    att.get(c as usize - 1).map_or_else(String::new, |a| a.name().to_string())
+}
+
+fn heap_of(index: &PgRelation) -> pg_sys::Oid {
+    // SAFETY: an open index's pg_index row.
+    unsafe { (*(*index.as_ptr()).rd_index).indrelid }
+}
+
+/// A table's schema-qualified name.
+pub(crate) fn table_name(oid: pg_sys::Oid) -> String {
+    // SAFETY: catalog lookups; NULL for a relation that is gone.
+    unsafe {
+        let ns = pg_sys::get_namespace_name(pg_sys::get_rel_namespace(oid));
+        let ns = if ns.is_null() { String::new() } else { format!("{}.", std::ffi::CStr::from_ptr(ns).to_string_lossy()) };
+        format!("{ns}{}", rel_name(oid))
+    }
+}
+
+fn rel_name(oid: pg_sys::Oid) -> String {
+    // SAFETY: a catalog lookup; NULL for a relation that is gone.
+    unsafe {
+        let n = pg_sys::get_rel_name(oid);
+        if n.is_null() { format!("{}", oid.to_u32()) } else { std::ffi::CStr::from_ptr(n).to_string_lossy().into_owned() }
+    }
+}
+
+/// Whether row-level security restricts what the caller sees of the index's table
+/// (`check_enable_rls`), so data derived from every row (jsonb paths, `df`) is hidden from it, as
+/// `pg_stats` hides a table's statistics (ruling R38).
+pub(crate) fn rls_applies(index: &PgRelation) -> bool {
+    // SAFETY: a catalog check for the current user.
+    unsafe { pg_sys::check_enable_rls(heap_of(index), pg_sys::InvalidOid, true) == pg_sys::CheckEnableRlsResult::RLS_ENABLED as i32 }
+}
+
+/// Whether the caller has `SELECT` on the index's table, or on each of `columns` (index column
+/// numbers mapped to the table's; an expression column needs the table).
+fn may_select(index: &PgRelation, columns: &[i16]) -> bool {
+    let heap = heap_of(index);
+    // SAFETY: an open index's pg_index row; catalog lookups for the current user.
+    unsafe {
+        let user = pg_sys::GetUserId();
+        let ix = (*index.as_ptr()).rd_index;
+        let keys = std::slice::from_raw_parts((*ix).indkey.values.as_ptr(), (*ix).indnkeyatts as usize);
+        pg_sys::pg_class_aclcheck(heap, user, pg_sys::ACL_SELECT as pg_sys::AclMode) == pg_sys::AclResult::ACLCHECK_OK
+            || columns.iter().all(|&c| {
+                let attnum = keys.get(c as usize - 1).copied().unwrap_or(0);
+                attnum != 0 && pg_sys::pg_attribute_aclcheck(heap, attnum, user, pg_sys::ACL_SELECT as pg_sys::AclMode) == pg_sys::AclResult::ACLCHECK_OK
+            })
+    }
+}
+
+/// `SELECT` on the index's table, or on each of `columns` (index column numbers mapped to the
+/// table's; an expression column needs the table), else `permission-denied` (ruling R13).
+pub(crate) fn require_select(index: &PgRelation, columns: &[i16]) {
+    if !may_select(index, columns) {
+        let heap = heap_of(index);
+        let table = rel_name(heap);
+        Diag::new("permission-denied", PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE, format!("permission denied for table {table}"))
+            .detail(format!("Reading index \"{}\" needs SELECT on table \"{table}\", or on each column the call reads.", index.name()))
+            .hint(format!("GRANT SELECT ON {table} TO <role>, or SELECT on the columns the call reads, as the table's owner"))
+            .relation(heap, index.oid())
+            .raise()
+    }
+}
+
+/// Why a caller may not see an index's jsonb paths (which come from every row): row-level
+/// security restricts it (R38, `pg_stats`' rule), or it lacks `SELECT` on the jsonb columns.
+#[derive(Clone, Copy, PartialEq)]
+enum Hidden {
+    No,
+    RowSecurity,
+    Privilege,
+}
+
+/// Whether, and why, the index's jsonb paths are hidden from the caller: checked before any
+/// list of fields is built, so no error text names a path the caller may not read.
+fn paths_hidden(index: &PgRelation, d: &crate::descriptor::Descriptor) -> Hidden {
+    if d.base.json_columns.is_empty() {
+        Hidden::No
+    } else if rls_applies(index) {
+        Hidden::RowSecurity
+    } else if !may_select(index, &d.base.json_columns) {
+        Hidden::Privilege
+    } else {
+        Hidden::No
+    }
+}
+
+/// The index's text fields as functions name them (Analysis's `field_names`: `body`, `expr`,
+/// `meta #>> '{k}'`); with its paths hidden, each jsonb column is one entry saying why.
+fn listed(index: &PgRelation, d: &crate::descriptor::Descriptor, hidden: Hidden) -> Vec<String> {
+    let why = match hidden {
+        Hidden::No => return crate::synonyms::field_names(index, d),
+        Hidden::RowSecurity => "hidden: row-level security",
+        Hidden::Privilege => "hidden: needs SELECT on the column",
+    };
+    let mut names: Vec<String> = d.base.fields.iter().map(|f| column_name(index, f.column)).collect();
+    names.extend(d.base.json_columns.iter().map(|&c| format!("{} #>> '{{…}}' ({why})", column_name(index, c))));
+    names
+}
+
+/// `field`/`path` as one text field of bitbm25 index `index` (after `SELECT` is checked on its
+/// column): an index column's name (`expr` for an expression), a jsonb column with `path` (or
+/// `path` alone when the index has one jsonb column), or a discovered path's full name. No
+/// `field` with several text fields is `field-ambiguous` (DETAIL lists them); a name that is no
+/// text field, `field-unknown` (HINT lists them). Privileges come first: under row-level
+/// security, or without `SELECT` on the jsonb columns, no list names a path and naming one is
+/// `permission-denied` (R38).
+pub(crate) fn resolve_field(index: pg_sys::Oid, field: Option<&str>, path: Option<&[String]>) -> BoundField {
+    let rel = crate::am::open_bitbm25_index(index);
+    let d = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
+    let hidden = paths_hidden(&rel, &d);
+    let hide = hidden != Hidden::No;
+    let names = listed(&rel, &d, hidden);
+    let list = names.join(", ");
+    let unknown = |what: String| -> ! {
+        let hint = if names.is_empty() { "Pass an index with a text field.".to_string() } else { format!("Name one of the index's text fields: {list}.") };
+        Diag::new("field-unknown", PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN, what).hint(hint).relation(heap_of(&rel), rel.oid()).raise()
+    };
+    let json_cols: Vec<(i16, String)> = d.base.json_columns.iter().map(|&c| (c, column_name(&rel, c))).collect();
+    let schema = crate::descriptor::engine_schema_of(&d);
+    let bound = |attno: i16, path: Option<Vec<String>>, f: u16| {
+        require_select(&rel, &[attno]);
+        BoundField { index, heap: heap_of(&rel), attno, path, field: f, spec: schema.fields[f as usize].clone() }
+    };
+    if let Some(p) = path {
+        if hidden == Hidden::Privilege {
+            require_select(&rel, &d.base.json_columns)
+        }
+        if hidden == Hidden::RowSecurity {
+            let table = rel_name(heap_of(&rel));
+            Diag::new("permission-denied", PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE, format!("row-level security hides rows of table \"{table}\" from you, and a jsonb path of index \"{}\" comes from every row", rel.name()))
+                .hint("Call it as a role row-level security doesn't restrict, or name a field that is not a jsonb path.")
+                .relation(heap_of(&rel), rel.oid())
+                .raise()
+        }
+        let col = match field {
+            Some(name) => json_cols.iter().find(|(_, n)| n == name).map(|c| c.0).unwrap_or_else(|| unknown(format!("\"{name}\" is not a jsonb column of index \"{}\"", rel.name()))),
+            None => match json_cols.as_slice() {
+                [(c, _)] => *c,
+                [] => unknown(format!("index \"{}\" has no jsonb column for path {p:?}", rel.name())),
+                _ => ambiguous(&rel, &list),
+            },
+        };
+        let Some(i) = d.paths.iter().position(|pd| pd.column == col && pd.path == p) else {
+            unknown(format!("path {p:?} names no text field of index \"{}\" (no row has had it)", rel.name()))
+        };
+        return bound(col, Some(p.to_vec()), d.path_field(i));
+    }
+    let base: Vec<String> = d.base.fields.iter().map(|f| column_name(&rel, f.column)).collect();
+    match field {
+        Some(name) => {
+            if let Some(i) = base.iter().position(|n| n == name) {
+                return bound(d.base.fields[i].column, None, i as u16);
+            }
+            // a discovered path by its full name (`meta #>> '{k}'`), as `expand_synonyms` takes it
+            match (hide, names.iter().position(|n| n == name)) {
+                (false, Some(i)) if i >= base.len() => {
+                    let p = &d.paths[i - base.len()];
+                    bound(p.column, Some(p.path.clone()), d.path_field(i - base.len()))
+                }
+                _ => unknown(format!("\"{name}\" is not a text field of index \"{}\"", rel.name())),
+            }
+        }
+        None => {
+            // with paths hidden a jsonb column counts as a field whatever it holds, so the answer
+            // says nothing of its paths
+            let others = if hide { json_cols.len() } else { d.paths.len() };
+            match (base.len(), others) {
+                (1, 0) => bound(d.base.fields[0].column, None, 0),
+                (0, 1) if !hide => {
+                    let p = &d.paths[0];
+                    bound(p.column, Some(p.path.clone()), d.path_field(0))
+                }
+                (0, 0) => unknown(format!("index \"{}\" has no text field", rel.name())),
+                _ => ambiguous(&rel, &list),
+            }
+        }
+    }
+}
+
+fn ambiguous(rel: &PgRelation, list: &str) -> ! {
+    Diag::new("field-ambiguous", PgSqlErrorCode::ERRCODE_AMBIGUOUS_COLUMN, format!("index \"{}\" has several text fields: name one", rel.name()))
+        .detail(format!("The index's text fields are {list}."))
+        .hint("Pass field => '<name>' (and path => '{<key>}' for a jsonb field), one of the fields the detail lists.")
+        .relation(heap_of(rel), rel.oid())
+        .raise()
+}
+
+/// The field a standalone call analyzes with: the option arguments over TIN's defaults
+/// (`analysis_from_args(None, ..)`), positions on.
+pub(crate) fn standalone_field(args: &AnalysisArgs) -> bitbm25::FieldSpec {
+    let (a, gaps) = crate::options::analysis_from_args(None, &args.pairs());
+    let mut f = bitbm25::FieldSpec::new(a);
+    (f.positions, f.gaps) = (true, gaps);
+    f
+}
+
+/// A text[] argument's elements; a NULL element is refused (`what` names the argument).
+pub(crate) fn text_elements(a: &pgrx::Array<&str>, what: &str) -> Vec<String> {
+    a.iter()
+        .map(|e| {
+            e.map(str::to_string).unwrap_or_else(|| {
+                Diag::new("field-unknown", PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN, format!("{what} holds a NULL element")).hint(format!("Pass {what} without NULLs.")).raise()
+            })
+        })
+        .collect()
+}
+
+/// `bitbm25.tokenize`: `document`'s tokens with their positions (`field_tokens`: 0 increments
+/// for stacked tokens, preserved gaps) and byte ranges, through the field's index analyzer (its
+/// search analyzer with `search`), or through the option arguments without an index.
+pub(crate) fn tokenize(document: Option<&str>, index: Option<PgRelation>, field: Option<&str>, path: Option<pgrx::Array<&str>>, search: Option<bool>, args: AnalysisArgs) -> Vec<(String, i32, i32, i32)> {
+    let path = path.map(|p| text_elements(&p, "path"));
+    let (analyzer, gaps) = match index {
+        Some(rel) => {
+            if args.any() {
+                let given: Vec<&str> = ANALYSIS_ARGS.iter().zip(&args.0).filter(|(_, v)| v.is_some()).map(|(k, _)| *k).collect();
+                Diag::new("tokenize-options-with-index", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("analysis options ({}) given with an index", given.join(", ")))
+                    .detail("With an index, the field's own analysis applies.")
+                    .hint("Drop the options, or the index.")
+                    .raise()
+            }
+            let b = resolve_field(rel.oid(), field, path.as_deref());
+            let a = if search.unwrap_or(false) { crate::tinql::search_analyzer(&b.spec).clone() } else { b.spec.analyzer.clone() };
+            (a, b.spec.gaps)
+        }
+        None => {
+            if let Some(f) = field.map(str::to_string).or(path.as_ref().map(|p| format!("{p:?}"))) {
+                Diag::new("field-unknown", PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN, format!("field {f} names no index's field: no index was given")).hint("Pass index => '<bitbm25 index>' with field, or drop field and path.").raise()
+            }
+            let f = standalone_field(&args);
+            (f.analyzer, f.gaps)
+        }
+    };
+    let Some(document) = document else { return Vec::new() };
+    let mut out = Vec::new();
+    // a stacking analyzer reads the prefix highlights read, so the rows are bounded
+    let (truncated, read) = bitbm25::placed_tokens(&analyzer, gaps, bitbm25::TextValue::One(document), |t, pos, _, r| {
+        if out.len() % 4096 == 4095 {
+            pgrx::check_for_interrupts();
+        }
+        out.push((t.to_string(), pos as i32, r.start as i32, r.end as i32))
+    });
+    if truncated {
+        notice_truncated(read, document.len(), "tokenized");
+    }
+    out
+}
+
+// ---- highlights (spec "Highlighting") ----
+
+/// What a call site prepares once for its query texts (ruling R31): the field it analyzes with,
+/// the highlighter of its queries, and for a bound call the index field it reads statistics of.
+pub(crate) struct Prepared {
+    pub(crate) field: bitbm25::FieldSpec,
+    pub(crate) hl: bitbm25::Highlighter,
+    pub(crate) bound: Option<BoundField>,
+    /// Whether snippets score by the field's `df`: a bound call whose caller row-level security
+    /// doesn't restrict (the index's df counts every row, hidden ones too: `pg_stats`' rule).
+    pub(crate) uses_df: bool,
+}
+
+/// What a call site's cache was prepared for.
+#[derive(Clone, PartialEq)]
+pub(crate) enum Key {
+    Standalone(String, AnalysisArgs),
+    Bound { queries: Vec<Option<String>>, index: pg_sys::Oid, attno: i16, path: Option<Vec<String>>, args: AnalysisArgs },
+}
+
+/// One call site's cache, in `flinfo->fn_extra` (Postgres's per-call-site cache, in `fn_mcxt`).
+#[derive(Default)]
+pub(crate) struct Site {
+    key: Option<Key>,
+    prepared: Option<Prepared>,
+    /// For snippets: each term's `df` in the bound field, looked up once (R31).
+    pub(crate) df: std::collections::HashMap<String, u64>,
+}
+
+/// The call site's cache, prepared for `key` (by `make`, when it was prepared for another key or
+/// not yet).
+pub(crate) fn site(fcinfo: pg_sys::FunctionCallInfo, key: Key, make: impl FnOnce() -> Prepared) -> &'static mut Site {
+    // SAFETY: the function's own call info; fn_extra is ours, allocated in fn_mcxt (freed with it,
+    // the Site dropped then).
+    let site = unsafe {
+        let fl = (*fcinfo).flinfo;
+        if (*fl).fn_extra.is_null() {
+            let p = pgrx::PgMemoryContexts::For((*fl).fn_mcxt).leak_and_drop_on_delete(Site::default());
+            (*fl).fn_extra = p.cast();
+        }
+        &mut *(*fl).fn_extra.cast::<Site>()
+    };
+    if site.key.as_ref() != Some(&key) {
+        (site.key, site.prepared) = (None, None);
+        site.df.clear();
+        site.prepared = Some(make());
+        site.key = Some(key);
+    }
+    site
+}
+
+/// `text` parsed for `field`, its errors raised as the scan raises them (R21).
+pub(crate) fn parse_or_raise(field: &bitbm25::FieldSpec, text: &str, relation: Option<(pg_sys::Oid, pg_sys::Oid)>) -> bitbm25::Query {
+    crate::tinql::parse(field, text).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text, cursor: 0, relation, column: None }))
+}
+
+/// A standalone call's preparation: `query` through the option arguments over TIN's defaults.
+fn standalone(fcinfo: pg_sys::FunctionCallInfo, query: &str, args: AnalysisArgs) -> &'static Prepared {
+    let key = Key::Standalone(query.to_string(), args.clone());
+    let site = site(fcinfo, key, || {
+        let field = standalone_field(&args);
+        let q = parse_or_raise(&field, query, None);
+        let hl = bitbm25::Highlighter::new(&[q]).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None }));
+        Prepared { field, hl, bound: None, uses_df: false }
+    });
+    site.prepared.as_ref().expect("prepared")
+}
+
+/// `highlight-no-query`: a call with no `query` that the planner bound to no `==>`.
+pub(crate) fn no_query() -> ! {
+    Diag::new("highlight-no-query", PgSqlErrorCode::ERRCODE_SYNTAX_ERROR, "no query to highlight: query is NULL and no ==> of the statement searches this document")
+        .hint("pass query => '<tinql>', or call it on the column the ==> searches")
+        .raise()
+}
+
+/// The marks of one value, the NOTICE raised when they stopped early.
+pub(crate) fn marks_of(p: &Prepared, value: bitbm25::TextValue) -> bitbm25::Highlights {
+    let total = match value {
+        bitbm25::TextValue::One(t) => t.len(),
+        bitbm25::TextValue::Many(ts) => ts.iter().map(|t| t.len()).sum(),
+    };
+    let h = p.hl.highlights(&p.field.analyzer, p.field.gaps, value);
+    if h.truncated {
+        notice_truncated(h.read_bytes, total, "highlighted");
+    }
+    h
+}
+
+/// `document` with TIN's tags around its merged marks.
+pub(crate) fn tagged(p: &Prepared, document: &str, begin: &str, end: &str) -> String {
+    let h = marks_of(p, bitbm25::TextValue::One(document));
+    bitbm25::render_tags(document, &bitbm25::merge_touching(&h.marks), &h.parts, begin, end)
+}
+
+/// Each element tagged (NULL ones stay NULL), the elements placed as the field places an array.
+pub(crate) fn tagged_array(p: &Prepared, document: &[Option<String>], begin: &str, end: &str) -> Vec<Option<String>> {
+    let present: Vec<&str> = document.iter().flatten().map(String::as_str).collect();
+    let h = marks_of(p, bitbm25::TextValue::Many(&present));
+    let merged = bitbm25::merge_touching(&h.marks);
+    let mut k = 0;
+    document
+        .iter()
+        .map(|e| {
+            e.as_ref().map(|t| {
+                let mine: Vec<bitbm25::Mark> = merged.iter().filter(|m| m.element == k).cloned().collect();
+                k += 1;
+                bitbm25::render_tags(t, &mine, &h.parts, begin, end)
+            })
+        })
+        .collect()
+}
+
+/// `document` with marks in bold (`ESC[1m`, `ESC[22m`), rewrapped first, with `wrap_to > 0`, at
+/// whitespace to lines of at most that many characters where words allow; a mark is never split.
+pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String {
+    let h = marks_of(p, bitbm25::TextValue::One(document));
+    let marks: Vec<std::ops::Range<usize>> = bitbm25::merge_touching(&h.marks).into_iter().map(|m| m.range).collect();
+    // the whitespace runs that become line breaks
+    let mut breaks: Vec<std::ops::Range<usize>> = Vec::new();
+    if let Some(width) = wrap_to.filter(|&w| w > 0).map(|w| w as usize) {
+        // units: maximal non-whitespace runs, those a mark joins counted as one
+        let mut units: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut at = None;
+        for (i, c) in document.char_indices().chain([(document.len(), ' ')]) {
+            match (c.is_whitespace(), at) {
+                (false, None) => at = Some(i),
+                (true, Some(s)) => {
+                    units.push(s..i);
+                    at = None;
+                }
+                _ => {}
+            }
+        }
+        let mut joined: Vec<std::ops::Range<usize>> = Vec::new();
+        for u in units {
+            match joined.last_mut() {
+                Some(last) if marks.iter().any(|m| m.start < last.end && m.end > u.start) => last.end = u.end,
+                _ => joined.push(u),
+            }
+        }
+        let chars = |r: std::ops::Range<usize>| document[r].chars().count();
+        let mut line = 0usize;
+        let mut prev_end = 0usize;
+        for (n, u) in joined.iter().enumerate() {
+            let gap = prev_end..u.start;
+            let gap_text = &document[gap.clone()];
+            let w = chars(u.clone());
+            if let Some(nl) = gap_text.rfind('\n') {
+                line = chars(gap.start + nl + 1..gap.end) + w;
+            } else if n > 0 && line + chars(gap.clone()) + w > width && line > 0 {
+                breaks.push(gap);
+                line = w;
+            } else {
+                line += chars(gap) + w;
+            }
+            prev_end = u.end;
+        }
+    }
+    let mut out = String::with_capacity(document.len() + marks.len() * 9);
+    let mut at = 0;
+    let mut events: Vec<(usize, u8, usize)> = marks.iter().flat_map(|m| [(m.start, 1, m.start), (m.end, 0, m.end)]).collect();
+    events.extend(breaks.iter().map(|b| (b.start, 2, b.end)));
+    events.sort();
+    for (pos, kind, to) in events {
+        out.push_str(&document[at..pos]);
+        match kind {
+            1 => out.push_str("\x1b[1m"),
+            0 => out.push_str("\x1b[22m"),
+            _ => out.push('\n'),
+        }
+        at = to;
+    }
+    out.push_str(&document[at..]);
+    out
+}
+
+/// `highlight_info`'s value: the merged marks (byte offsets, half-open, with their parts' texts),
+/// the parts, whether the analyzer stopped early, the bytes read and the document's bytes.
+pub(crate) fn info(p: &Prepared, document: &str) -> serde_json::Value {
+    let h = marks_of(p, bitbm25::TextValue::One(document));
+    let marks: Vec<serde_json::Value> = bitbm25::merge_touching(&h.marks)
+        .iter()
+        .map(|m| serde_json::json!([m.range.start, m.range.end, m.parts.iter().map(|&i| h.parts[i as usize].clone()).collect::<Vec<_>>()]))
+        .collect();
+    serde_json::json!({"marks": marks, "parts": h.parts, "truncated": h.truncated, "read_bytes": h.read_bytes, "document_bytes": document.len()})
+}
+
+/// The standalone highlight functions' bodies: NULL for a NULL document or tag, the call's query
+/// or `highlight-no-query`.
+pub(crate) fn highlight(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, begin: Option<&str>, end: Option<&str>, query: Option<&str>, args: AnalysisArgs) -> Option<String> {
+    let (document, begin, end) = (document?, begin?, end?);
+    let p = standalone(fcinfo, query.unwrap_or_else(|| no_query()), args);
+    Some(tagged(p, document, begin, end))
+}
+
+pub(crate) fn highlight_array(fcinfo: pg_sys::FunctionCallInfo, document: Option<pgrx::Array<&str>>, begin: Option<&str>, end: Option<&str>, query: Option<&str>, args: AnalysisArgs) -> Option<Vec<Option<String>>> {
+    let (document, begin, end) = (document?, begin?, end?);
+    let p = standalone(fcinfo, query.unwrap_or_else(|| no_query()), args);
+    let elements: Vec<Option<String>> = document.iter().map(|e| e.map(str::to_string)).collect();
+    Some(tagged_array(p, &elements, begin, end))
+}
+
+pub(crate) fn highlight_ansi(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, wrap_to: Option<i32>, query: Option<&str>, args: AnalysisArgs) -> Option<String> {
+    let document = document?;
+    let p = standalone(fcinfo, query.unwrap_or_else(|| no_query()), args);
+    Some(ansi(p, document, wrap_to))
+}
+
+pub(crate) fn highlight_info(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, query: Option<&str>, args: AnalysisArgs) -> Option<pgrx::JsonB> {
+    let document = document?;
+    let p = standalone(fcinfo, query.unwrap_or_else(|| no_query()), args);
+    Some(pgrx::JsonB(info(p, document)))
+}
+
+// ---- bound calls: the `_bound` twins (R16) ----
+
+/// A FieldDesc's engine spec (as `descriptor.rs` builds it).
+fn spec_of(f: &crate::descriptor::FieldDesc) -> bitbm25::FieldSpec {
+    let parse = |a: &str| a.parse::<bitbm25::Analyzer>().unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+    let mut s = bitbm25::FieldSpec::new(parse(&f.analyzer));
+    s.search_analyzer = (!f.search_analyzer.is_empty()).then(|| parse(&f.search_analyzer));
+    s.params = bitbm25::Params { k1: f.k1, b: f.b };
+    (s.positions, s.gaps) = (f.positions, f.gaps);
+    s
+}
+
+/// The field a bound call names (index column `attno`, a jsonb column's `path`), resolved from
+/// the index's descriptor at execution (a path discovered after planning resolves). The `_bound`
+/// twins are callable by anyone with any index, so nothing derived from rows is read here: the
+/// index's definition and field settings are public (`pg_get_indexdef`). Only a `trusted` caller
+/// (who may read the field and whom row-level security doesn't restrict) has a jsonb path looked
+/// up among the discovered ones (whose list comes from every row); for anyone else a path takes
+/// the jsonb sub-fields' shared settings, the same analysis, and no field to read statistics of.
+pub(crate) fn bound_field(index: pg_sys::Oid, attno: i16, path: Option<Vec<String>>, trusted: bool) -> BoundField {
+    let rel = crate::am::open_bitbm25_index(index);
+    let d = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
+    let schema = crate::descriptor::engine_schema_of(&d);
+    let found = match &path {
+        Some(p) if trusted => d.paths.iter().position(|pd| pd.column == attno && pd.path == *p).map(|i| d.path_field(i)),
+        Some(_) => None,
+        None => d.base.fields.iter().position(|f| f.column == attno).map(|i| i as u16),
+    };
+    match found {
+        Some(f) => BoundField { index, heap: heap_of(&rel), attno, path, field: f, spec: schema.fields[f as usize].clone() },
+        // a path not looked up, or no row has had: the jsonb sub-fields' shared settings
+        None if path.is_some() && d.base.json.is_some() => {
+            BoundField { index, heap: heap_of(&rel), attno, path, field: u16::MAX, spec: spec_of(d.base.json.as_ref().unwrap()) }
+        }
+        None => Diag::new("field-unknown", PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN, format!("index \"{}\" no longer has the field of column {attno} the statement was planned with", rel.name()))
+            .hint("Run the statement again (it is planned anew).")
+            .relation(heap_of(&rel), index)
+            .raise(),
+    }
+}
+
+/// A `_bound` twin's binding arguments: the statement's query texts, and the index column (and
+/// jsonb path) the document is.
+pub(crate) struct Bound {
+    pub(crate) queries: Vec<Option<String>>,
+    pub(crate) index: Option<pg_sys::Oid>,
+    pub(crate) attno: Option<i16>,
+    pub(crate) path: Option<Vec<String>>,
+}
+
+impl Bound {
+    pub(crate) fn of(queries: Option<pgrx::Array<&str>>, index: Option<pg_sys::Oid>, attno: Option<i16>, path: Option<pgrx::Array<&str>>) -> Bound {
+        let queries = queries.map(|a| a.iter().map(|q| q.map(str::to_string)).collect()).unwrap_or_default();
+        Bound { queries, index, attno, path: path.map(|p| text_elements(&p, "path")) }
+    }
+}
+
+/// A bound call's preparation: its field's analysis (options must equal the field's, R25), its
+/// non-NULL queries parsed with the field's search analyzer (R20, R21), one matcher each.
+fn bound(fcinfo: pg_sys::FunctionCallInfo, to: Bound, args: AnalysisArgs) -> &'static mut Site {
+    let Bound { queries, index, attno, path } = to;
+    let (index, attno) = (index.unwrap_or(pg_sys::InvalidOid), attno.unwrap_or(0));
+    let key = Key::Bound { queries: queries.clone(), index, attno, path: path.clone(), args: args.clone() };
+    site(fcinfo, key, || {
+        // decided once per call site: df and discovered paths count every row, so only for a
+        // caller who may read the field and whom row-level security doesn't restrict (anyone
+        // else, a direct caller of a twin or a reader through a view, scores as standalone)
+        let rel = crate::am::open_bitbm25_index(index);
+        let trusted = !rls_applies(&rel) && may_select(&rel, &[attno]);
+        let b = bound_field(index, attno, path.clone(), trusted);
+        if args.any() {
+            let (a, gaps) = crate::options::analysis_from_args(Some((&rel, if path.is_some() { 0 } else { attno })), &args.pairs());
+            if a.to_string() != b.spec.analyzer.to_string() || gaps != b.spec.gaps {
+                Diag::new("highlight-options-conflict", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("the analysis options given differ from those of the field of index \"{}\" this call highlights", rel.name()))
+                    .detail(format!("The field analyzes as \"{}\" with position_gaps {:?}; with the options it would be \"{a}\" with {gaps:?}.", b.spec.analyzer, b.spec.gaps))
+                    .hint("drop the options; the field's analysis applies")
+                    .relation(b.heap, index)
+                    .raise()
+            }
+        }
+        let qs: Vec<bitbm25::Query> = queries.iter().flatten().map(|q| parse_or_raise(&b.spec, q, Some((b.heap, index)))).collect();
+        let hl = bitbm25::Highlighter::new(&qs).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        Prepared { field: b.spec.clone(), hl, bound: Some(b), uses_df: trusted }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn highlight_bound(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, begin: Option<&str>, end: Option<&str>, to: Bound, args: AnalysisArgs) -> Option<String> {
+    let (document, begin, end) = (document?, begin?, end?);
+    let site = bound(fcinfo, to, args);
+    Some(tagged(site.prepared.as_ref().unwrap(), document, begin, end))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn highlight_bound_array(fcinfo: pg_sys::FunctionCallInfo, document: Option<pgrx::Array<&str>>, begin: Option<&str>, end: Option<&str>, to: Bound, args: AnalysisArgs) -> Option<Vec<Option<String>>> {
+    let (document, begin, end) = (document?, begin?, end?);
+    let site = bound(fcinfo, to, args);
+    let elements: Vec<Option<String>> = document.iter().map(|e| e.map(str::to_string)).collect();
+    Some(tagged_array(site.prepared.as_ref().unwrap(), &elements, begin, end))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn highlight_ansi_bound(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, wrap_to: Option<i32>, to: Bound, args: AnalysisArgs) -> Option<String> {
+    let document = document?;
+    let site = bound(fcinfo, to, args);
+    Some(ansi(site.prepared.as_ref().unwrap(), document, wrap_to))
+}
+
+pub(crate) fn highlight_info_bound(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, to: Bound, args: AnalysisArgs) -> Option<pgrx::JsonB> {
+    let document = document?;
+    let site = bound(fcinfo, to, args);
+    Some(pgrx::JsonB(info(site.prepared.as_ref().unwrap(), document)))
+}
+
+// ---- snippets (spec "Snippets (ParadeDB)") ----
+
+fn snippet_option(message: String, valid: &str) -> ! {
+    Diag::new("snippet-option-invalid", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, message).detail(valid.to_string()).hint("Pass a value the detail allows").raise()
+}
+
+fn check_count(name: &str, v: Option<i32>) -> Option<usize> {
+    v.map(|n| usize::try_from(n).unwrap_or_else(|_| snippet_option(format!("\"{name}\" is {n}"), &format!("\"{name}\" is 0 or more (NULL: the default)."))))
+}
+
+fn check_max(max: i32) -> usize {
+    if max < 1 {
+        snippet_option(format!("max_num_chars is {max}"), "max_num_chars is 1 or more: the fragment's length in bytes.")
+    }
+    max as usize
+}
+
+/// One standalone site's preparation (no analysis options: the snippet functions take none).
+fn standalone_site(fcinfo: pg_sys::FunctionCallInfo, query: &str) -> &'static mut Site {
+    let args = AnalysisArgs::default();
+    let key = Key::Standalone(query.to_string(), args.clone());
+    site(fcinfo, key, || {
+        let field = standalone_field(&args);
+        let q = parse_or_raise(&field, query, None);
+        let hl = bitbm25::Highlighter::new(&[q]).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None }));
+        Prepared { field, hl, bound: None, uses_df: false }
+    })
+}
+
+
+fn snippet_site(fcinfo: pg_sys::FunctionCallInfo, query: Option<&str>, bound_to: Option<Bound>) -> &'static mut Site {
+    match bound_to {
+        Some(to) => bound(fcinfo, to, AnalysisArgs::default()),
+        None => standalone_site(fcinfo, query.unwrap_or_else(|| no_query())),
+    }
+}
+
+/// Each mark's score (R7): standalone, each term counts as `df = 1`; bound, `1/(1+df)` of the
+/// field's terms over every part, each term looked up once per call site (R31); bound under
+/// row-level security, as standalone (the df would count hidden rows).
+fn scored(site: &mut Site, h: &bitbm25::Highlights) -> Vec<(std::ops::Range<usize>, f32)> {
+    let Some(b) = site.prepared.as_ref().filter(|p| p.uses_df).and_then(|p| p.bound.clone()) else { return bitbm25::mark_scores(h, None) };
+    let mut missing: Vec<String> = h.marks.iter().flat_map(|m| &m.terms).filter(|t| !site.df.contains_key(*t)).cloned().collect();
+    missing.sort();
+    missing.dedup();
+    if !missing.is_empty() && b.field != u16::MAX {
+        let rel = crate::am::open_bitbm25_index(b.index);
+        let view = crate::view::open_view(&rel);
+        let schema = crate::descriptor::engine_schema_of(&view.desc);
+        let leaf = bitbm25::Pred::Leaf { field: b.field, query: bitbm25::Query::Or(missing.iter().map(|t| bitbm25::Query::Term(t.clone())).collect()), weight: bitbm25::Weighting::Bm25 };
+        let st = bitbm25::Search::in_schema(schema, view.all_parts(), leaf).and_then(|s| s.stats()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        let fs = st.fields.get(&b.field);
+        for t in missing {
+            let df = fs.and_then(|f| f.df.get(&t)).copied().unwrap_or(0);
+            site.df.insert(t, df);
+        }
+    }
+    let df = &site.df;
+    bitbm25::mark_scores(h, Some(&|t: &str| df.get(t).copied().unwrap_or(1)))
+}
+
+/// The fragments of `document` for the site's query: over the prefix the marks were read from.
+fn fragments_of<'d>(site: &mut Site, document: &'d str, max: usize) -> (Vec<bitbm25::Fragment>, &'d str) {
+    let p = site.prepared.as_ref().expect("prepared");
+    let h = marks_of(p, bitbm25::TextValue::One(document));
+    let analyzer = p.field.analyzer.clone();
+    let marks = scored(site, &h);
+    let text = &document[..h.read_bytes];
+    (bitbm25::fragments(&analyzer, text, &marks, max), text)
+}
+
+/// NULL for text that is empty or only whitespace (pg_search's rule, R9).
+fn visible(s: String) -> Option<String> {
+    (!s.trim().is_empty()).then_some(s)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn snippet(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, start: Option<&str>, end: Option<&str>, max: Option<i32>, query: Option<&str>, bound_to: Option<Bound>) -> Option<String> {
+    let (document, start, end) = (document?, start?, end?);
+    let max = check_max(max.unwrap_or(150));
+    let site = snippet_site(fcinfo, query, bound_to);
+    let (f, text) = fragments_of(site, document, max);
+    visible(bitbm25::fragment_html(text, bitbm25::best_fragment(&f)?, start, end))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn snippets(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, start: Option<&str>, end: Option<&str>, max: Option<i32>, limit: Option<i32>, offset: Option<i32>, sort_by: Option<&str>, query: Option<&str>, bound_to: Option<Bound>) -> Option<Vec<String>> {
+    let (document, start, end) = (document?, start?, end?);
+    let max = check_max(max.unwrap_or(150));
+    let (limit, offset) = (check_count("limit", limit).unwrap_or(5), check_count("offset", offset).unwrap_or(0));
+    let by_score = match sort_by.unwrap_or("score") {
+        "score" => true,
+        "position" => false,
+        other => snippet_option(format!("sort_by is \"{other}\""), "sort_by is 'score' (best first) or 'position' (document order)."),
+    };
+    let site = snippet_site(fcinfo, query, bound_to);
+    let (f, text) = fragments_of(site, document, max);
+    Some(bitbm25::top_fragments(&f, limit, offset, by_score).into_iter().filter_map(|f| visible(bitbm25::fragment_html(text, f, start, end))).collect())
+}
+
+/// `snippet_positions`: every mark (overlapping ones merged, Tantivy's rule) as `{start, end}`
+/// document byte offsets, in document order, after `offset` and `limit` (R37); NULL with none.
+pub(crate) fn snippet_positions(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, limit: Option<i32>, offset: Option<i32>, query: Option<&str>, bound_to: Option<Bound>) -> Option<pgrx::AnyArray> {
+    let document = document?;
+    let (limit, offset) = (check_count("limit", limit), check_count("offset", offset).unwrap_or(0));
+    let site = snippet_site(fcinfo, query, bound_to);
+    let h = marks_of(site.prepared.as_ref().expect("prepared"), bitbm25::TextValue::One(document));
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
+    for m in &h.marks {
+        match merged.last_mut() {
+            Some(last) if last.end > m.range.start => last.end = last.end.max(m.range.end),
+            _ => merged.push(m.range.clone()),
+        }
+    }
+    let picked: Vec<std::ops::Range<usize>> = merged.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).collect();
+    if picked.is_empty() {
+        return None;
+    }
+    let mut elems: Vec<pg_sys::Datum> = picked.iter().flat_map(|r| [pg_sys::Datum::from(r.start as i32), pg_sys::Datum::from(r.end as i32)]).collect();
+    let (mut dims, mut lbs) = ([picked.len() as i32, 2], [1, 1]);
+    // SAFETY: a two-dimensional int4 array of `elems`, palloc'd in the current context.
+    unsafe {
+        let a = pg_sys::construct_md_array(elems.as_mut_ptr(), std::ptr::null_mut(), 2, dims.as_mut_ptr(), lbs.as_mut_ptr(), pg_sys::INT4OID, 4, true, b'i' as std::ffi::c_char);
+        pgrx::AnyArray::from_polymorphic_datum(pg_sys::Datum::from(a), false, pg_sys::INT4ARRAYOID)
+    }
+}
+
+// ---- binding at planning: the support function (spec "Binding the statement's query") ----
+
+use pg_sys::NodeTag as T;
+use pgrx::PgList;
+
+/// The functions bound to their statement's `==>`, and where each takes `query`.
+const BINDABLE: [(&str, usize); 6] = [("highlight", 3), ("highlight_ansi", 2), ("highlight_info", 1), ("snippet", 4), ("snippets", 7), ("snippet_positions", 3)];
+
+#[cfg(any(test, feature = "pg_test"))]
+thread_local! {
+    /// Each binding decision of this backend's planning, for tests (ruling R29).
+    pub(crate) static LAST_BINDINGS: std::cell::RefCell<Vec<serde_json::Value>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record(_d: impl FnOnce() -> serde_json::Value) {
+    #[cfg(any(test, feature = "pg_test"))]
+    LAST_BINDINGS.with(|b| b.borrow_mut().push(_d()));
+}
+
+unsafe fn tag(n: *const pg_sys::Node) -> T {
+    // SAFETY: a node.
+    unsafe { (*n).type_ }
+}
+
+unsafe fn nodes(l: *mut pg_sys::List) -> Vec<*mut pg_sys::Node> {
+    // SAFETY: a List of nodes (or NIL).
+    unsafe { PgList::<pg_sys::Node>::from_pg(l).iter_ptr().collect() }
+}
+
+/// `bitbm25_highlight_support`: a highlight or snippet call becomes its `_bound` twin when its
+/// document is an index field, with `query` given, or with `query` NULL and `==>`s of the
+/// statement found on its document (steps 1-4). Anything else is left unchanged.
+pub(crate) fn highlight_support(request: pgrx::Internal) -> pgrx::Internal {
+    let unchanged = || pgrx::Internal::from(Some(pg_sys::Datum::from(0usize)));
+    // SAFETY: the planner passes a support request node.
+    unsafe {
+        let Some(datum) = request.unwrap() else { return unchanged() };
+        let node = datum.cast_mut_ptr::<pg_sys::Node>();
+        if node.is_null() || tag(node) != T::T_SupportRequestSimplify {
+            return unchanged();
+        }
+        let req = &*node.cast::<pg_sys::SupportRequestSimplify>();
+        if req.root.is_null() || req.fcall.is_null() {
+            return unchanged();
+        }
+        match bind(req.root, req.fcall) {
+            Some(n) => pgrx::Internal::from(Some(pg_sys::Datum::from(n))),
+            None => unchanged(),
+        }
+    }
+}
+
+/// The function `fcall` calls, if it is one of `BINDABLE` in schema `bitbm25`: its name and
+/// where its query argument is.
+unsafe fn bindable(fcall: *mut pg_sys::FuncExpr) -> Option<(&'static str, usize)> {
+    // SAFETY: catalog lookups.
+    unsafe {
+        let ns = pg_sys::get_func_namespace((*fcall).funcid);
+        let nsname = pg_sys::get_namespace_name(ns);
+        if nsname.is_null() || std::ffi::CStr::from_ptr(nsname) != c"bitbm25" {
+            return None;
+        }
+        let name = std::ffi::CStr::from_ptr(pg_sys::get_func_name((*fcall).funcid)).to_str().ok()?;
+        BINDABLE.iter().copied().find(|(n, _)| *n == name)
+    }
+}
+
+unsafe fn bind(root: *mut pg_sys::PlannerInfo, fcall: *mut pg_sys::FuncExpr) -> Option<*mut pg_sys::Node> {
+    // SAFETY: the planner's root and call; every node read by its tag.
+    unsafe {
+        let (name, qpos) = bindable(fcall)?;
+        let args = nodes((*fcall).args);
+        if args.len() <= qpos {
+            return None;
+        }
+        let query = args[qpos];
+        let explicit = !(tag(query) == T::T_Const && (*query.cast::<pg_sys::Const>()).constisnull);
+        let Some(doc) = Doc::of(root, args[0]) else {
+            record(|| serde_json::json!("unbound"));
+            return None;
+        };
+        let queries: Vec<*mut pg_sys::Node> = if explicit { vec![pg_sys::copyObjectImpl(query.cast()).cast()] } else { doc.collect_queries(root) };
+        if queries.is_empty() {
+            record(|| serde_json::json!("unbound"));
+            return None;
+        }
+        let Some((index, attno, path)) = doc.find_index() else {
+            record(|| serde_json::json!("unbound"));
+            return None;
+        };
+        record(|| serde_json::json!({"queries": queries.iter().map(|&q| describe(root, q)).collect::<Vec<_>>(), "index": rel_name(index), "attno": attno, "path": path}));
+        // a plan holding the bound call is replanned when the index changes (R36)
+        (*(*root).glob).relationOids = pg_sys::lappend_oid((*(*root).glob).relationOids, index);
+        let mut twin_args = PgList::<pg_sys::Node>::new();
+        let mut types = Vec::new();
+        for (i, &a) in args.iter().enumerate() {
+            if i == qpos {
+                twin_args.push(text_array(&queries));
+                twin_args.push(pg_sys::makeConst(pg_sys::OIDOID, -1, pg_sys::InvalidOid, 4, pg_sys::Datum::from(index), false, true).cast());
+                twin_args.push(pg_sys::makeConst(pg_sys::INT2OID, -1, pg_sys::InvalidOid, 2, pg_sys::Datum::from(attno), false, true).cast());
+                twin_args.push(match &path {
+                    Some(p) => pg_sys::makeConst(pg_sys::TEXTARRAYOID, -1, pg_sys::DEFAULT_COLLATION_OID, -1, p.clone().into_datum().unwrap(), false, false).cast(),
+                    None => pg_sys::makeNullConst(pg_sys::TEXTARRAYOID, -1, pg_sys::DEFAULT_COLLATION_OID).cast(),
+                });
+                types.extend([pg_sys::TEXTARRAYOID, pg_sys::OIDOID, pg_sys::INT2OID, pg_sys::TEXTARRAYOID]);
+            } else {
+                twin_args.push(pg_sys::copyObjectImpl(a.cast()).cast());
+                types.push(pg_sys::exprType(a));
+            }
+        }
+        let twin = twin_function(&format!("{name}_bound"), &types)?;
+        let f = pg_sys::makeFuncExpr(twin, (*fcall).funcresulttype, twin_args.into_pg(), (*fcall).funccollid, (*fcall).inputcollid, pg_sys::CoercionForm::COERCE_EXPLICIT_CALL);
+        (*f).location = (*fcall).location;
+        Some(f.cast())
+    }
+}
+
+/// `bitbm25.<name>(types)`, if it exists.
+unsafe fn twin_function(name: &str, types: &[pg_sys::Oid]) -> Option<pg_sys::Oid> {
+    // SAFETY: catalog lookup; the name strings are copied into the current context.
+    unsafe {
+        let mut names = PgList::<pg_sys::Node>::new();
+        for n in ["bitbm25", name] {
+            let c = std::ffi::CString::new(n).unwrap();
+            names.push(pg_sys::makeString(pg_sys::pstrdup(c.as_ptr())).cast());
+        }
+        let oid = pg_sys::LookupFuncName(names.into_pg(), types.len() as i32, types.as_ptr(), true);
+        (oid != pg_sys::InvalidOid).then_some(oid)
+    }
+}
+
+/// `ARRAY[q1, q2, ..]` of text.
+unsafe fn text_array(qs: &[*mut pg_sys::Node]) -> *mut pg_sys::Node {
+    // SAFETY: a new ArrayExpr node of the given elements.
+    unsafe {
+        let a = pgrx::PgBox::<pg_sys::ArrayExpr>::alloc_node(T::T_ArrayExpr).into_pg();
+        (*a).array_typeid = pg_sys::TEXTARRAYOID;
+        (*a).array_collid = pg_sys::DEFAULT_COLLATION_OID;
+        (*a).element_typeid = pg_sys::TEXTOID;
+        let mut l = PgList::<pg_sys::Node>::new();
+        for &q in qs {
+            l.push(q);
+        }
+        (*a).elements = l.into_pg();
+        (*a).multidims = false;
+        (*a).location = -1;
+        a.cast()
+    }
+}
+
+/// A bound query as the tests' decisions print it: a constant's text, `$n`, `alias.column` (with
+/// `^k` for an outer level), else `expr`.
+unsafe fn describe(root: *mut pg_sys::PlannerInfo, q: *mut pg_sys::Node) -> String {
+    // SAFETY: nodes read by tag; range tables of the root chain.
+    unsafe {
+        let q = pg_sys::strip_implicit_coercions(q);
+        match tag(q) {
+            T::T_Const => {
+                // through the type's output function: a constant under a cast need not be text
+                let c = q.cast::<pg_sys::Const>();
+                if (*c).constisnull {
+                    return "NULL".into();
+                }
+                let (mut out, mut varlena) = (pg_sys::InvalidOid, false);
+                pg_sys::getTypeOutputInfo((*c).consttype, &mut out, &mut varlena);
+                std::ffi::CStr::from_ptr(pg_sys::OidOutputFunctionCall(out, (*c).constvalue)).to_string_lossy().into_owned()
+            }
+            T::T_Param => format!("${}", (*q.cast::<pg_sys::Param>()).paramid),
+            T::T_Var => {
+                let v = &*q.cast::<pg_sys::Var>();
+                let mut r = root;
+                for _ in 0..v.varlevelsup {
+                    r = (*r).parent_root;
+                }
+                let rte = pg_sys::list_nth((*(*r).parse).rtable, v.varno - 1).cast::<pg_sys::RangeTblEntry>();
+                let eref = (*rte).eref;
+                let alias = std::ffi::CStr::from_ptr((*eref).aliasname).to_string_lossy();
+                let col = nodes((*eref).colnames).get(v.varattno as usize - 1).map_or(String::new(), |&n| std::ffi::CStr::from_ptr((*n.cast::<pg_sys::String>()).sval).to_string_lossy().into_owned());
+                if v.varlevelsup > 0 { format!("{alias}.{col}^{}", v.varlevelsup) } else { format!("{alias}.{col}") }
+            }
+            _ => "expr".into(),
+        }
+    }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn clear_nulling(node: *mut pg_sys::Node, cx: *mut std::ffi::c_void) -> bool {
+    if node.is_null() {
+        return false;
+    }
+    // SAFETY: a node of an expression tree we copied.
+    unsafe {
+        if tag(node) == T::T_Var {
+            (*node.cast::<pg_sys::Var>()).varnullingrels = std::ptr::null_mut();
+            return false;
+        }
+        pg_sys::expression_tree_walker(node, Some(clear_nulling), cx)
+    }
+}
+
+/// `n` as compared (step 1): a copy, join alias Vars and (18) grouped Vars of `q` expanded,
+/// implicit coercions and PlaceHolderVars stripped, nulling marks cleared.
+unsafe fn normalize(q: *mut pg_sys::Query, n: *mut pg_sys::Node) -> *mut pg_sys::Node {
+    // SAFETY: copies of `q`'s expressions.
+    unsafe {
+        let mut n: *mut pg_sys::Node = pg_sys::copyObjectImpl(n.cast()).cast();
+        n = pg_sys::flatten_join_alias_vars(std::ptr::null_mut(), q, n);
+        #[cfg(feature = "pg18")]
+        if (*q).hasGroupRTE {
+            n = pg_sys::flatten_group_exprs(std::ptr::null_mut(), q, n);
+        }
+        loop {
+            n = pg_sys::strip_implicit_coercions(n);
+            if !n.is_null() && tag(n) == T::T_PlaceHolderVar {
+                n = (*n.cast::<pg_sys::PlaceHolderVar>()).phexpr.cast();
+                continue;
+            }
+            break;
+        }
+        clear_nulling(n, std::ptr::null_mut());
+        n
+    }
+}
+
+/// The Vars of an expression (varno, varattno, levelsup), and whether it holds a node no copy
+/// can evaluate elsewhere (an aggregate, window function, SubLink, SubPlan, grouping function).
+#[derive(Default)]
+struct Vars {
+    vars: Vec<(i32, i16, u32)>,
+    unmovable: bool,
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn collect_vars(node: *mut pg_sys::Node, cx: *mut std::ffi::c_void) -> bool {
+    if node.is_null() {
+        return false;
+    }
+    // SAFETY: `cx` is a `Vars`; nodes read by tag.
+    unsafe {
+        let v = &mut *cx.cast::<Vars>();
+        match tag(node) {
+            T::T_Var => {
+                let var = &*node.cast::<pg_sys::Var>();
+                v.vars.push((var.varno, var.varattno, var.varlevelsup));
+                false
+            }
+            T::T_Aggref | T::T_WindowFunc | T::T_SubLink | T::T_SubPlan | T::T_AlternativeSubPlan | T::T_GroupingFunc | T::T_PlaceHolderVar => {
+                v.unmovable = true;
+                false
+            }
+            _ => pg_sys::expression_tree_walker(node, Some(collect_vars), cx),
+        }
+    }
+}
+
+unsafe fn vars_of(n: *mut pg_sys::Node) -> Vars {
+    let mut v = Vars::default();
+    // SAFETY: a walk over an expression.
+    unsafe { collect_vars(n, (&raw mut v).cast()) };
+    v
+}
+
+/// Where a query sits relative to the call: `anc[0]` is the query, `anc[v]` the one `v` levels
+/// above it (its parent through a subquery, CTE or SubLink); `lift[v]` is that query's level above
+/// the call when it is the call's own query or an ancestor of it (so its Vars can be evaluated at
+/// the call, `lift[v]` levels up), else None (a subquery, CTE or SubLink the call is not inside).
+#[derive(Clone)]
+struct Loc {
+    anc: Vec<*mut pg_sys::Query>,
+    lift: Vec<Option<u32>>,
+}
+
+impl Loc {
+    /// The query `k` levels above the call (0: the call's own).
+    fn root(roots: &[*mut pg_sys::PlannerInfo], k: usize) -> Loc {
+        // SAFETY: planner roots of this planning.
+        let anc = roots[k..].iter().map(|&r| unsafe { (*r).parse }).collect();
+        Loc { anc, lift: (k..roots.len()).map(|i| Some(i as u32)).collect() }
+    }
+
+    /// A query nested in this one (a subquery, a SubLink's), or in the query `up` levels above it
+    /// (a CTE of `ctelevelsup` = `up`).
+    fn child(&self, up: usize, q: *mut pg_sys::Query) -> Option<Loc> {
+        let (anc, lift) = (self.anc.get(up..)?, self.lift.get(up..)?);
+        Some(Loc { anc: std::iter::once(q).chain(anc.iter().copied()).collect(), lift: std::iter::once(None).chain(lift.iter().copied()).collect() })
+    }
+
+    fn q(&self) -> *mut pg_sys::Query {
+        self.anc[0]
+    }
+}
+
+/// The document of a call (step 1): its expression relative to the query level where its
+/// relation is (`home`), and the chain of subqueries and CTEs its column is translated through
+/// down to a base table (`base`).
+struct Doc {
+    /// The call's root, then each parent to the top.
+    roots: Vec<*mut pg_sys::PlannerInfo>,
+    /// How many levels above the call the document's home is.
+    up: usize,
+    /// The document at its home level, Vars at level 0.
+    home: *mut pg_sys::Node,
+    /// Each (query's place, document in its terms) the search enters through the document's own
+    /// range-table entry, ending at the base table's query.
+    chain: Vec<(Loc, *mut pg_sys::Node)>,
+    /// The base table: its query, its varno and oid, and the document over it.
+    base: Option<(*mut pg_sys::Query, i32, pg_sys::Oid, *mut pg_sys::Node)>,
+}
+
+impl Doc {
+    unsafe fn of(root: *mut pg_sys::PlannerInfo, document: *mut pg_sys::Node) -> Option<Doc> {
+        // SAFETY: the planner's root chain and parse trees.
+        unsafe {
+            let doc = normalize((*root).parse, document);
+            let v = vars_of(doc);
+            let up = v.vars.first()?.2 as usize;
+            if v.unmovable || v.vars.iter().any(|x| x.2 as usize != up) {
+                return None;
+            }
+            let mut roots = vec![root];
+            while !(*roots[roots.len() - 1]).parent_root.is_null() {
+                roots.push((*roots[roots.len() - 1]).parent_root);
+            }
+            if up >= roots.len() {
+                return None;
+            }
+            if up > 0 {
+                pg_sys::IncrementVarSublevelsUp(doc, -(up as i32), 0);
+            }
+            let mut d = Doc { roots, up, home: doc, chain: Vec::new(), base: None };
+            // follow the document's own range-table entries down to a base table
+            let (mut loc, mut e) = (Loc::root(&d.roots, up), doc);
+            for _ in 0..64 {
+                let q = loc.q();
+                let v = vars_of(e);
+                let varno = v.vars.first()?.0;
+                if v.unmovable || v.vars.iter().any(|x| x.0 != varno || x.2 != 0) {
+                    return Some(d);
+                }
+                let rte = pg_sys::list_nth((*q).rtable, varno - 1).cast::<pg_sys::RangeTblEntry>();
+                let (sub, sub_loc) = match (*rte).rtekind {
+                    pg_sys::RTEKind::RTE_RELATION => {
+                        d.base = Some((q, varno, (*rte).relid, e));
+                        return Some(d);
+                    }
+                    pg_sys::RTEKind::RTE_SUBQUERY if tag(e) == T::T_Var => ((*rte).subquery, loc.child(0, (*rte).subquery)?),
+                    pg_sys::RTEKind::RTE_CTE if tag(e) == T::T_Var => {
+                        let up = (*rte).ctelevelsup as usize;
+                        let owner = *loc.anc.get(up)?;
+                        let name = std::ffi::CStr::from_ptr((*rte).ctename);
+                        let cte = nodes((*owner).cteList).into_iter().map(|c| c.cast::<pg_sys::CommonTableExpr>()).find(|&c| std::ffi::CStr::from_ptr((*c).ctename) == name)?;
+                        let sub = (*cte).ctequery.cast::<pg_sys::Query>();
+                        (sub, loc.child(up, sub)?)
+                    }
+                    _ => return Some(d),
+                };
+                // only a plain SELECT's target list says what its columns are: a set operation's
+                // names its leftmost input's, a data-modifying query's output is its RETURNING
+                if sub.is_null() || !(*sub).setOperations.is_null() || (*sub).commandType != pg_sys::CmdType::CMD_SELECT {
+                    return Some(d);
+                }
+                let attno = (*e.cast::<pg_sys::Var>()).varattno;
+                let tle = nodes((*sub).targetList).into_iter().map(|t| t.cast::<pg_sys::TargetEntry>()).find(|&t| (*t).resno == attno && !(*t).resjunk)?;
+                e = normalize(sub, (*tle).expr.cast());
+                loc = sub_loc;
+                d.chain.push((loc.clone(), e));
+            }
+            Some(d)
+        }
+    }
+
+    /// Every positive `==>` on the document in the places of step 2, its right side lifted to
+    /// the call's level (step 3; R17).
+    unsafe fn collect_queries(&self, root: *mut pg_sys::PlannerInfo) -> Vec<*mut pg_sys::Node> {
+        let _ = root;
+        let Some(ops) = crate::scan::match_operators() else { return Vec::new() };
+        let mut out = Vec::new();
+        // SAFETY: parse trees of the root chain and of the chain's queries.
+        unsafe {
+            // each level from the call up to the document's home, the document relative to it
+            for k in 0..=self.up {
+                let d: *mut pg_sys::Node = pg_sys::copyObjectImpl(self.home.cast()).cast();
+                if self.up - k > 0 {
+                    pg_sys::IncrementVarSublevelsUp(d, (self.up - k) as i32, 0);
+                }
+                Search { at: Loc::root(&self.roots, k), doc: d, ops, out: &mut out }.query(true);
+            }
+            for (loc, d) in &self.chain {
+                Search { at: loc.clone(), doc: *d, ops, out: &mut out }.query(true);
+            }
+        }
+        // one copy of each right side
+        let mut unique: Vec<*mut pg_sys::Node> = Vec::new();
+        for q in out {
+            // SAFETY: two expression trees.
+            if !unique.iter().any(|&u| unsafe { pg_sys::equal(u.cast(), q.cast()) }) {
+                unique.push(q);
+            }
+        }
+        unique
+    }
+
+    /// Step 4: the bitbm25 index of the document's base table holding it (as Lead's
+    /// `find_matching_tin_index`): a plain column by attribute number, an expression by
+    /// `equal()` at varno 1, a jsonb sub-field by its column; retired indexes skipped; a partial
+    /// index only when the quals imply its predicate; two candidates with different settings
+    /// raise `index-settings-conflict`.
+    unsafe fn find_index(&self) -> Option<(pg_sys::Oid, i16, Option<Vec<String>>)> {
+        let (bq, varno, relid, expr) = self.base?;
+        // SAFETY: catalog reads of a table and its indexes, locked as the planner holds them.
+        unsafe {
+            let (doc, path) = match json_path(expr) {
+                Some((col, p)) => (col, Some(p)),
+                None => (expr, None),
+            };
+            let at1: *mut pg_sys::Node = pg_sys::copyObjectImpl(doc.cast()).cast();
+            pg_sys::ChangeVarNodes(at1, varno, 1, 0);
+            let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
+            let heap = pg_sys::table_open(relid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+            let indexes: Vec<pg_sys::Oid> = PgList::<pg_sys::Oid>::from_pg(pg_sys::RelationGetIndexList(heap)).iter_oid().collect();
+            pg_sys::table_close(heap, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+            let mut clauses = None;
+            let mut found: Vec<(pg_sys::Oid, i16, (String, String, u64, u64, bool))> = Vec::new();
+            for oid in indexes {
+                let rel = PgRelation::with_lock(oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+                let r = rel.as_ptr();
+                let ix = &*(*r).rd_index;
+                // a partitioned table's index holds no rows of its own (its partitions' do)
+                if (*(*r).rd_rel).relam != am || (*(*r).rd_rel).relkind != pg_sys::RELKIND_INDEX as std::ffi::c_char || !ix.indisvalid || !ix.indisready || crate::options::is_retired(&rel) {
+                    continue;
+                }
+                let keys = std::slice::from_raw_parts(ix.indkey.values.as_ptr(), ix.indnkeyatts as usize);
+                let exprs = nodes(pg_sys::RelationGetIndexExpressions(r));
+                let mut next_expr = 0;
+                let mut attno = None;
+                for (k, &key) in keys.iter().enumerate() {
+                    let hit = if key != 0 {
+                        tag(at1) == T::T_Var && (*at1.cast::<pg_sys::Var>()).varattno == key && (*at1.cast::<pg_sys::Var>()).varlevelsup == 0
+                    } else {
+                        let e = exprs.get(next_expr).copied();
+                        next_expr += 1;
+                        path.is_none() && e.is_some_and(|e| pg_sys::equal(at1.cast(), pg_sys::strip_implicit_coercions(e).cast()))
+                    };
+                    // a jsonb path is the jsonb column's; a plain jsonb column is no text field
+                    let is_json = *(*r).rd_opcintype.add(k) == pg_sys::JSONBOID;
+                    if hit && path.is_some() == is_json {
+                        attno = Some(k as i16 + 1);
+                        break;
+                    }
+                }
+                let Some(attno) = attno else { continue };
+                let pred = pg_sys::RelationGetIndexPredicate(r);
+                if !pred.is_null() {
+                    pg_sys::ChangeVarNodes(pred.cast(), 1, varno, 0);
+                    let c = *clauses.get_or_insert_with(|| restriction_clauses(bq, varno));
+                    if !pg_sys::predicate_implied_by(pred, c, false) {
+                        continue;
+                    }
+                }
+                let f = crate::options::field_options(&rel, if path.is_some() { 0 } else { attno });
+                found.push((oid, attno, (f.analyzer.to_string(), f.search_analyzer.map(|a| a.to_string()).unwrap_or_default(), f.params.k1.to_bits(), f.params.b.to_bits(), f.positions)));
+            }
+            let (first, attno, settings) = found.first().cloned()?;
+            if let Some(other) = found.iter().find(|f| f.2 != settings) {
+                let mut names = [rel_name(first), rel_name(other.0)];
+                names.sort();
+                Diag::new("index-settings-conflict", PgSqlErrorCode::ERRCODE_AMBIGUOUS_PARAMETER, format!("bitbm25 indexes {} and {} on {} have different settings for the highlighted document; drop one", names[0], names[1], rel_name(relid)))
+                    .hint(format!("Drop one, or take one out of planning: ALTER INDEX {} SET (retired = true).", names[1]))
+                    .raise()
+            }
+            Some((first, attno, path))
+        }
+    }
+}
+
+/// A jsonb sub-field: `col ->> 'k'`, `col #>> '{a,b}'` or a `->` chain of constant keys ending in
+/// `->>`, over a Var: the Var and the path.
+unsafe fn json_path(n: *mut pg_sys::Node) -> Option<(*mut pg_sys::Node, Vec<String>)> {
+    // SAFETY: nodes read by tag.
+    unsafe {
+        if tag(n) != T::T_OpExpr {
+            return None;
+        }
+        let args = |n: *mut pg_sys::Node| {
+            let a = nodes((*n.cast::<pg_sys::OpExpr>()).args);
+            (a.len() == 2).then(|| (pg_sys::strip_implicit_coercions(a[0]), pg_sys::strip_implicit_coercions(a[1])))
+        };
+        let (mut cur, key) = args(n)?;
+        let mut path = match pg_sys::get_opcode((*n.cast::<pg_sys::OpExpr>()).opno).to_u32() {
+            pg_sys::F_JSONB_OBJECT_FIELD_TEXT => vec![const_text(key)?],
+            pg_sys::F_JSONB_EXTRACT_PATH_TEXT => const_text_array(key)?,
+            _ => return None,
+        };
+        loop {
+            if tag(cur) == T::T_Var {
+                return (pg_sys::exprType(cur) == pg_sys::JSONBOID && !path.is_empty()).then_some((cur, path));
+            }
+            if tag(cur) != T::T_OpExpr || pg_sys::get_opcode((*cur.cast::<pg_sys::OpExpr>()).opno).to_u32() != pg_sys::F_JSONB_OBJECT_FIELD {
+                return None;
+            }
+            let (l, k) = args(cur)?;
+            path.insert(0, const_text(k)?);
+            cur = l;
+        }
+    }
+}
+
+unsafe fn const_text(n: *mut pg_sys::Node) -> Option<String> {
+    // SAFETY: a text Const.
+    unsafe {
+        let c = n.cast::<pg_sys::Const>();
+        if tag(n) != T::T_Const || (*c).constisnull || !matches!((*c).consttype, pg_sys::TEXTOID | pg_sys::VARCHAROID | pg_sys::UNKNOWNOID) {
+            return None;
+        }
+        String::from_polymorphic_datum((*c).constvalue, false, pg_sys::TEXTOID)
+    }
+}
+
+unsafe fn const_text_array(n: *mut pg_sys::Node) -> Option<Vec<String>> {
+    // SAFETY: a text[] Const.
+    unsafe {
+        let c = n.cast::<pg_sys::Const>();
+        if tag(n) != T::T_Const || (*c).constisnull || (*c).consttype != pg_sys::TEXTARRAYOID {
+            return None;
+        }
+        let a = pgrx::Array::<&str>::from_polymorphic_datum((*c).constvalue, false, pg_sys::TEXTARRAYOID)?;
+        a.iter().map(|e| e.map(str::to_string)).collect()
+    }
+}
+
+/// The quals restricting relation `varno` of `q` (Lead's `restriction_clauses`): WHERE and inner
+/// join quals above it, an outer join's ON only on its nullable side, a semi-join's on its
+/// preserved side; nulling removed, simplified as the planner would (no root: no support
+/// function runs again), as an implicit-AND list.
+unsafe fn restriction_clauses(q: *mut pg_sys::Query, varno: i32) -> *mut pg_sys::List {
+    unsafe fn collect(node: *mut pg_sys::Node, varno: i32, out: &mut Vec<*mut pg_sys::Node>) -> bool {
+        // SAFETY: a jointree.
+        unsafe {
+            if node.is_null() {
+                return false;
+            }
+            match tag(node) {
+                T::T_RangeTblRef => (*node.cast::<pg_sys::RangeTblRef>()).rtindex == varno,
+                T::T_FromExpr => {
+                    let f = node.cast::<pg_sys::FromExpr>();
+                    let mut has = false;
+                    for c in nodes((*f).fromlist) {
+                        has |= collect(c, varno, out);
+                    }
+                    if has {
+                        out.push((*f).quals);
+                    }
+                    has
+                }
+                T::T_JoinExpr => {
+                    let j = node.cast::<pg_sys::JoinExpr>();
+                    let (l, r) = (collect((*j).larg, varno, out), collect((*j).rarg, varno, out));
+                    let restricted = match (*j).jointype {
+                        pg_sys::JoinType::JOIN_INNER => l || r,
+                        pg_sys::JoinType::JOIN_LEFT => r,
+                        pg_sys::JoinType::JOIN_RIGHT | pg_sys::JoinType::JOIN_SEMI => l,
+                        _ => false,
+                    };
+                    if restricted {
+                        out.push((*j).quals);
+                    }
+                    l || r
+                }
+                _ => false,
+            }
+        }
+    }
+    // SAFETY: copies of `q`'s quals.
+    unsafe {
+        let mut quals = Vec::new();
+        collect((*q).jointree.cast(), varno, &mut quals);
+        let every = pg_sys::bms_add_range(std::ptr::null_mut(), 1, pg_sys::list_length((*q).rtable).max(1));
+        let mut clauses = std::ptr::null_mut();
+        for qual in quals.into_iter().filter(|q| !q.is_null()) {
+            let mut qual: *mut pg_sys::Node = pg_sys::copyObjectImpl(qual.cast()).cast();
+            if tag(qual) == T::T_List {
+                qual = pg_sys::make_ands_explicit(qual.cast()).cast();
+            }
+            let qual = pg_sys::remove_nulling_relids(qual, every, std::ptr::null());
+            let qual = pg_sys::eval_const_expressions(std::ptr::null_mut(), qual);
+            let qual = pg_sys::canonicalize_qual(qual.cast(), false);
+            clauses = pg_sys::list_concat(clauses, pg_sys::make_ands_implicit(qual));
+        }
+        clauses
+    }
+}
+
+/// The walk of steps 2 and 3 over one query: `doc` is the document relative to it, `at` where it
+/// sits relative to the call.
+struct Search<'o> {
+    at: Loc,
+    doc: *mut pg_sys::Node,
+    ops: crate::scan::MatchOps,
+    out: &'o mut Vec<*mut pg_sys::Node>,
+}
+
+/// Which side of a join a relation is on.
+unsafe fn rels_in(node: *mut pg_sys::Node, out: &mut Vec<i32>) {
+    // SAFETY: a jointree.
+    unsafe {
+        if node.is_null() {
+            return;
+        }
+        match tag(node) {
+            T::T_RangeTblRef => out.push((*node.cast::<pg_sys::RangeTblRef>()).rtindex),
+            T::T_FromExpr => nodes((*node.cast::<pg_sys::FromExpr>()).fromlist).into_iter().for_each(|c| rels_in(c, out)),
+            T::T_JoinExpr => {
+                let j = node.cast::<pg_sys::JoinExpr>();
+                out.push((*j).rtindex);
+                rels_in((*j).larg, out);
+                rels_in((*j).rarg, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Search<'_> {
+    /// The document's relation at this level, if it is of this level.
+    unsafe fn doc_rel(&self) -> Option<i32> {
+        // SAFETY: an expression.
+        let v = unsafe { vars_of(self.doc) };
+        v.vars.first().filter(|f| f.2 == 0 && v.vars.iter().all(|x| x.0 == f.0 && x.2 == 0)).map(|f| f.0)
+    }
+
+    unsafe fn query(&mut self, positive: bool) {
+        // SAFETY: the query's own nodes.
+        unsafe {
+            let q = self.at.q();
+            self.jointree((*q).jointree.cast(), positive);
+            self.expr((*q).havingQual, positive);
+            for a in nodes((*q).mergeActionList) {
+                self.expr((*a.cast::<pg_sys::MergeAction>()).qual, positive);
+            }
+            self.expr((*q).mergeJoinCondition, positive);
+            if !(*q).onConflict.is_null() {
+                self.expr((*(*q).onConflict).onConflictWhere, positive);
+            }
+        }
+    }
+
+    unsafe fn jointree(&mut self, node: *mut pg_sys::Node, positive: bool) {
+        // SAFETY: a jointree.
+        unsafe {
+            if node.is_null() {
+                return;
+            }
+            match tag(node) {
+                T::T_FromExpr => {
+                    let f = node.cast::<pg_sys::FromExpr>();
+                    self.expr((*f).quals, positive);
+                    for c in nodes((*f).fromlist) {
+                        self.jointree(c, positive);
+                    }
+                }
+                T::T_JoinExpr => {
+                    let j = node.cast::<pg_sys::JoinExpr>();
+                    let side = |n: *mut pg_sys::Node| {
+                        let mut r = Vec::new();
+                        rels_in(n, &mut r);
+                        self.doc_rel().is_some_and(|d| r.contains(&d))
+                    };
+                    let (in_l, in_r) = (side((*j).larg), side((*j).rarg));
+                    let outer_ref = self.doc_rel().is_none();
+                    let counts = match (*j).jointype {
+                        pg_sys::JoinType::JOIN_INNER => Some(positive),
+                        pg_sys::JoinType::JOIN_LEFT => (in_r && !outer_ref).then_some(positive),
+                        pg_sys::JoinType::JOIN_RIGHT => (in_l && !outer_ref).then_some(positive),
+                        pg_sys::JoinType::JOIN_SEMI => (!in_r).then_some(positive),
+                        pg_sys::JoinType::JOIN_ANTI => Some(!positive),
+                        _ => None,
+                    };
+                    if let Some(p) = counts {
+                        self.expr((*j).quals, p);
+                    }
+                    self.jointree((*j).larg, positive);
+                    let inner = if (*j).jointype == pg_sys::JoinType::JOIN_ANTI { !positive } else { positive };
+                    self.jointree((*j).rarg, inner);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    unsafe fn expr(&mut self, node: *mut pg_sys::Node, positive: bool) {
+        // SAFETY: an expression tree read by tags.
+        unsafe {
+            if node.is_null() {
+                return;
+            }
+            match tag(node) {
+                T::T_List => nodes(node.cast()).into_iter().for_each(|n| self.expr(n, positive)),
+                T::T_RestrictInfo => self.expr((*node.cast::<pg_sys::RestrictInfo>()).clause.cast(), positive),
+                T::T_BoolExpr => {
+                    let b = node.cast::<pg_sys::BoolExpr>();
+                    let p = if (*b).boolop == pg_sys::BoolExprType::NOT_EXPR { !positive } else { positive };
+                    nodes((*b).args).into_iter().for_each(|n| self.expr(n, p));
+                }
+                T::T_BooleanTest => {
+                    let t = node.cast::<pg_sys::BooleanTest>();
+                    use pg_sys::BoolTestType::*;
+                    match (*t).booltesttype {
+                        IS_TRUE | IS_NOT_FALSE => self.expr((*t).arg.cast(), positive),
+                        IS_FALSE | IS_NOT_TRUE => self.expr((*t).arg.cast(), !positive),
+                        _ => {}
+                    }
+                }
+                T::T_OpExpr if positive => {
+                    let o = node.cast::<pg_sys::OpExpr>();
+                    let a = nodes((*o).args);
+                    if self.ops.has((*o).opno) && a.len() == 2 && self.same_doc(a[0]) {
+                        self.take(a[1]);
+                    }
+                }
+                T::T_ScalarArrayOpExpr if positive => {
+                    let o = node.cast::<pg_sys::ScalarArrayOpExpr>();
+                    let a = nodes((*o).args);
+                    if (*o).useOr && self.ops.has((*o).opno) && a.len() == 2 && self.same_doc(a[0]) {
+                        let arr = pg_sys::strip_implicit_coercions(a[1]);
+                        if tag(arr) == T::T_ArrayExpr {
+                            nodes((*arr.cast::<pg_sys::ArrayExpr>()).elements).into_iter().for_each(|e| self.take(e));
+                        } else if let Some(items) = const_text_array(arr) {
+                            for t in items {
+                                let c = pg_sys::makeConst(pg_sys::TEXTOID, -1, pg_sys::DEFAULT_COLLATION_OID, -1, t.into_datum().unwrap(), false, false);
+                                self.out.push(c.cast());
+                            }
+                        }
+                    }
+                }
+                T::T_FuncExpr => {
+                    // Query shape's `bitbm25.disjunction_max(boolean[], real)`: its alternatives
+                    let f = node.cast::<pg_sys::FuncExpr>();
+                    let name = std::ffi::CStr::from_ptr(pg_sys::get_func_name((*f).funcid));
+                    let ns = pg_sys::get_namespace_name(pg_sys::get_func_namespace((*f).funcid));
+                    if name == c"disjunction_max" && !ns.is_null() && std::ffi::CStr::from_ptr(ns) == c"bitbm25" {
+                        if let Some(&arr) = nodes((*f).args).first() {
+                            if tag(arr) == T::T_ArrayExpr {
+                                nodes((*arr.cast::<pg_sys::ArrayExpr>()).elements).into_iter().for_each(|e| self.expr(e, positive));
+                            }
+                        }
+                    }
+                }
+                T::T_SubLink => {
+                    let sub = (*node.cast::<pg_sys::SubLink>()).subselect.cast::<pg_sys::Query>();
+                    if !sub.is_null() && tag(sub.cast()) == T::T_Query {
+                        let d: *mut pg_sys::Node = pg_sys::copyObjectImpl(self.doc.cast()).cast();
+                        pg_sys::IncrementVarSublevelsUp(d, 1, 0);
+                        let at = self.at.child(0, sub).expect("a child of this level");
+                        Search { at, doc: d, ops: self.ops, out: self.out }.query(positive);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    unsafe fn same_doc(&self, left: *mut pg_sys::Node) -> bool {
+        // SAFETY: expressions of this level.
+        unsafe { pg_sys::equal(normalize(self.at.q(), left).cast(), self.doc.cast()) }
+    }
+
+    /// A right side, lifted to the call's level when each of its Vars is available there (R17).
+    /// Its implicit casts stay (a `name` behind its cast to text is no text); only join alias and
+    /// grouped Vars are expanded and nulling marks cleared.
+    unsafe fn take(&mut self, right: *mut pg_sys::Node) {
+        // SAFETY: an expression of this level and its query's jointree and grouping.
+        unsafe {
+            let q = self.at.q();
+            let mut r: *mut pg_sys::Node = pg_sys::copyObjectImpl(right.cast()).cast();
+            r = pg_sys::flatten_join_alias_vars(std::ptr::null_mut(), q, r);
+            #[cfg(feature = "pg18")]
+            if (*q).hasGroupRTE {
+                r = pg_sys::flatten_group_exprs(std::ptr::null_mut(), q, r);
+            }
+            clear_nulling(r, std::ptr::null_mut());
+            if pg_sys::exprType(r) != pg_sys::TEXTOID {
+                r = pg_sys::coerce_to_target_type(std::ptr::null_mut(), r, pg_sys::exprType(r), pg_sys::TEXTOID, -1, pg_sys::CoercionContext::COERCION_IMPLICIT, pg_sys::CoercionForm::COERCE_IMPLICIT_CAST, -1);
+                if r.is_null() {
+                    return;
+                }
+            }
+            let v = vars_of(r);
+            if v.unmovable {
+                return;
+            }
+            // each Var's level, from this query's, to the call's: one shift for all (levels above
+            // the call stand in one line)
+            let mut shift = None;
+            for &(varno, attno, up) in &v.vars {
+                // a Var of a query the call is not inside can't be evaluated at the call
+                let Some(Some(at)) = self.at.lift.get(up as usize) else { return };
+                if up == 0 && !self.available(varno, attno) {
+                    return;
+                }
+                let d = *at as i32 - up as i32;
+                if shift.is_some_and(|s| s != d) {
+                    return;
+                }
+                shift = Some(d);
+            }
+            if let Some(d) = shift.filter(|&d| d != 0) {
+                pg_sys::IncrementVarSublevelsUp(r, d, 0);
+            }
+            self.out.push(r);
+        }
+    }
+
+    /// R17 (a)-(c) for a Var of this level: outside every semi- or anti-join's inner side, not on
+    /// an outer join's nullable side, and, when the level groups, a grouping expression.
+    unsafe fn available(&self, varno: i32, attno: i16) -> bool {
+        // SAFETY: this level's jointree, grouping clauses and target list.
+        unsafe {
+            let q = self.at.q();
+            let mut hidden = Vec::new();
+            hidden_rels((*q).jointree.cast(), &mut hidden);
+            if hidden.contains(&varno) {
+                return false;
+            }
+            let groups = !(*q).groupClause.is_null() || (*q).hasAggs || !(*q).groupingSets.is_null();
+            if !groups {
+                return true;
+            }
+            if !(*q).groupingSets.is_null() {
+                return false;
+            }
+            let exprs = nodes(pg_sys::get_sortgrouplist_exprs((*q).groupClause, (*q).targetList));
+            exprs.into_iter().any(|e| {
+                let e = normalize(q, e);
+                tag(e) == T::T_Var && (*e.cast::<pg_sys::Var>()).varno == varno && (*e.cast::<pg_sys::Var>()).varattno == attno && (*e.cast::<pg_sys::Var>()).varlevelsup == 0
+            })
+        }
+    }
+}
+
+/// The relations whose columns don't exist (or may be NULL-extended) above their join: the
+/// inner sides of semi- and anti-joins, and the nullable sides of outer joins.
+unsafe fn hidden_rels(node: *mut pg_sys::Node, out: &mut Vec<i32>) {
+    // SAFETY: a jointree.
+    unsafe {
+        if node.is_null() {
+            return;
+        }
+        match tag(node) {
+            T::T_FromExpr => nodes((*node.cast::<pg_sys::FromExpr>()).fromlist).into_iter().for_each(|c| hidden_rels(c, out)),
+            T::T_JoinExpr => {
+                let j = node.cast::<pg_sys::JoinExpr>();
+                match (*j).jointype {
+                    pg_sys::JoinType::JOIN_LEFT | pg_sys::JoinType::JOIN_SEMI | pg_sys::JoinType::JOIN_ANTI => rels_in((*j).rarg, out),
+                    pg_sys::JoinType::JOIN_RIGHT => rels_in((*j).larg, out),
+                    pg_sys::JoinType::JOIN_FULL => {
+                        rels_in((*j).larg, out);
+                        rels_in((*j).rarg, out);
+                    }
+                    _ => {}
+                }
+                hidden_rels((*j).larg, out);
+                hidden_rels((*j).rarg, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Plans `sql` (its `$n` of `types`) in an internal subtransaction, rolled back on an error as
+/// plpgsql's exception blocks do, and returns the binding decisions planning made and the
+/// error's message if one stopped it (ruling R29).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn plan_recording(sql: &str, types: &[pg_sys::Oid]) -> (Vec<serde_json::Value>, Option<String>) {
+    LAST_BINDINGS.with(|b| b.borrow_mut().clear());
+    let c = std::ffi::CString::new(sql).unwrap();
+    // SAFETY: Postgres's parse, analyze and plan entry points inside a subtransaction, the
+    // memory context and resource owner restored either way.
+    let error = unsafe {
+        let cxt = pg_sys::CurrentMemoryContext;
+        let owner = pg_sys::CurrentResourceOwner;
+        pg_sys::BeginInternalSubTransaction(std::ptr::null());
+        pg_sys::MemoryContextSwitchTo(cxt);
+        let types = types.to_vec();
+        PgTryBuilder::new(move || {
+            for raw in PgList::<pg_sys::RawStmt>::from_pg(pg_sys::pg_parse_query(c.as_ptr())).iter_ptr() {
+                let qs = pg_sys::pg_analyze_and_rewrite_fixedparams(raw, c.as_ptr(), types.as_ptr(), types.len() as i32, std::ptr::null_mut());
+                for q in PgList::<pg_sys::Query>::from_pg(qs).iter_ptr() {
+                    if (*q).commandType != pg_sys::CmdType::CMD_UTILITY {
+                        pg_sys::pg_plan_query(q, c.as_ptr(), pg_sys::CURSOR_OPT_PARALLEL_OK as i32, std::ptr::null_mut());
+                    }
+                }
+            }
+            pg_sys::ReleaseCurrentSubTransaction();
+            pg_sys::MemoryContextSwitchTo(cxt);
+            pg_sys::CurrentResourceOwner = owner;
+            None
+        })
+        .catch_others(move |e| {
+            pg_sys::MemoryContextSwitchTo(cxt);
+            pg_sys::RollbackAndReleaseCurrentSubTransaction();
+            pg_sys::MemoryContextSwitchTo(cxt);
+            pg_sys::CurrentResourceOwner = owner;
+            Some(match e {
+                pg_sys::panic::CaughtError::PostgresError(r) | pg_sys::panic::CaughtError::ErrorReport(r) => r.message().to_string(),
+                pg_sys::panic::CaughtError::RustPanic { ereport, .. } => ereport.message().to_string(),
+            })
+        })
+        .execute()
+    };
+    (LAST_BINDINGS.with(|b| std::mem::take(&mut *b.borrow_mut())), error)
+}
+
+// ---- the truncation NOTICE (ruling R10) ----
+
+/// Per backend: whether this top-level statement has raised `highlight-truncated`, whether the
+/// hooks are in, and the executor nesting level (`pg_stat_statements`' count).
+static mut RAISED: bool = false;
+static mut HOOKED: bool = false;
+static mut NESTING: u32 = 0;
+static mut PREV_START: pg_sys::ExecutorStart_hook_type = None;
+static mut PREV_RUN: pg_sys::ExecutorRun_hook_type = None;
+static mut PREV_FINISH: pg_sys::ExecutorFinish_hook_type = None;
+static mut PREV_UTILITY: pg_sys::ProcessUtility_hook_type = None;
+
+/// Raises `highlight-truncated` once per top-level statement: only the first `read_bytes` of
+/// `document_bytes` were `done` (highlighted, tokenized) because the analyzer stacks tokens.
+/// The hooks that clear the statement's flag go in on the first truncation of a backend, never
+/// before, so backends that never truncate pay nothing.
+pub(crate) fn notice_truncated(read_bytes: usize, document_bytes: usize, done: &str) {
+    // SAFETY: backend-local state, on the backend's one thread.
+    unsafe {
+        if !HOOKED {
+            install_hooks();
+        }
+        if RAISED {
+            return;
+        }
+        RAISED = true;
+    }
+    Diag::new("highlight-truncated", PgSqlErrorCode::ERRCODE_WARNING, format!("a document was {done} only in part"))
+        .detail(format!("only the first {read_bytes} of {document_bytes} bytes of a document were {done} (the field's analyzer stacks tokens)"))
+        .hint("use bitbm25.highlight_info to see where; highlight an expression column with a non-stacking analysis, e.g. bitbm25.alias(body, 'plain')")
+        .notice()
+}
+
+/// Whether the truncation NOTICE's hooks are installed in this backend (for tests).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn hooks_installed() -> bool {
+    // SAFETY: backend-local state.
+    unsafe { HOOKED }
+}
+
+unsafe fn install_hooks() {
+    // SAFETY: the backend's hook chain, each hook calling the one installed before it.
+    unsafe {
+        PREV_START = pg_sys::ExecutorStart_hook;
+        pg_sys::ExecutorStart_hook = Some(executor_start);
+        PREV_RUN = pg_sys::ExecutorRun_hook;
+        pg_sys::ExecutorRun_hook = Some(executor_run);
+        PREV_FINISH = pg_sys::ExecutorFinish_hook;
+        pg_sys::ExecutorFinish_hook = Some(executor_finish);
+        PREV_UTILITY = pg_sys::ProcessUtility_hook;
+        pg_sys::ProcessUtility_hook = Some(process_utility);
+        HOOKED = true;
+    }
+}
+
+/// Runs `f` one nesting level down, the level restored however it ends.
+fn nested(f: impl FnOnce()) {
+    // SAFETY: backend-local state.
+    unsafe { NESTING += 1 };
+    PgTryBuilder::new(std::panic::AssertUnwindSafe(f)).finally(|| unsafe { NESTING -= 1 }).execute()
+}
+
+/// A top-level statement starts: its NOTICE is still to come (cleared on entry, as a statement
+/// that fails never reaches ExecutorEnd).
+#[pg_guard]
+unsafe extern "C-unwind" fn executor_start(qd: *mut pg_sys::QueryDesc, eflags: std::ffi::c_int) {
+    // SAFETY: Postgres's arguments, passed on.
+    unsafe {
+        if NESTING == 0 {
+            RAISED = false;
+        }
+        match PREV_START {
+            Some(prev) => pg_sys::ffi::pg_guard_ffi_boundary(|| prev(qd, eflags)),
+            None => pg_sys::standard_ExecutorStart(qd, eflags),
+        }
+    }
+}
+
+#[cfg(feature = "pg17")]
+#[pg_guard]
+unsafe extern "C-unwind" fn executor_run(qd: *mut pg_sys::QueryDesc, dir: pg_sys::ScanDirection::Type, count: u64, once: bool) {
+    // SAFETY: as above.
+    nested(|| unsafe {
+        match PREV_RUN {
+            Some(prev) => pg_sys::ffi::pg_guard_ffi_boundary(|| prev(qd, dir, count, once)),
+            None => pg_sys::standard_ExecutorRun(qd, dir, count, once),
+        }
+    })
+}
+
+#[cfg(feature = "pg18")]
+#[pg_guard]
+unsafe extern "C-unwind" fn executor_run(qd: *mut pg_sys::QueryDesc, dir: pg_sys::ScanDirection::Type, count: u64) {
+    // SAFETY: as above.
+    nested(|| unsafe {
+        match PREV_RUN {
+            Some(prev) => pg_sys::ffi::pg_guard_ffi_boundary(|| prev(qd, dir, count)),
+            None => pg_sys::standard_ExecutorRun(qd, dir, count),
+        }
+    })
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn executor_finish(qd: *mut pg_sys::QueryDesc) {
+    // SAFETY: as above.
+    nested(|| unsafe {
+        match PREV_FINISH {
+            Some(prev) => pg_sys::ffi::pg_guard_ffi_boundary(|| prev(qd)),
+            None => pg_sys::standard_ExecutorFinish(qd),
+        }
+    })
+}
+
+#[pg_guard]
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C-unwind" fn process_utility(
+    pstmt: *mut pg_sys::PlannedStmt,
+    query: *const std::ffi::c_char,
+    read_only: bool,
+    context: pg_sys::ProcessUtilityContext::Type,
+    params: pg_sys::ParamListInfo,
+    env: *mut pg_sys::QueryEnvironment,
+    dest: *mut pg_sys::DestReceiver,
+    qc: *mut pg_sys::QueryCompletion,
+) {
+    // SAFETY: as above.
+    unsafe {
+        if NESTING == 0 {
+            RAISED = false;
+        }
+    }
+    nested(|| unsafe {
+        match PREV_UTILITY {
+            Some(prev) => pg_sys::ffi::pg_guard_ffi_boundary(|| prev(pstmt, query, read_only, context, params, env, dest, qc)),
+            None => pg_sys::standard_ProcessUtility(pstmt, query, read_only, context, params, env, dest, qc),
+        }
+    })
+}

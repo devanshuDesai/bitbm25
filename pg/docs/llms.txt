@@ -1,0 +1,113 @@
+# pg_bitbm25
+
+> Exact BM25 full-text search for Postgres 17 and 18 (TINQL queries, Lead's results), with highlights, snippets, covered columns, aggregates and inspection functions. Every error ends its HINT with `See bitbm25 error <id>.`; `bitbm25.explain_error(id)` returns its page.
+
+## README
+
+- [Install](../README.md#install): the README's "Install" section
+- [SQL](../README.md#sql): the README's "SQL" section
+- [Functions](../README.md#functions): the README's "Functions" section
+- [Index options](../README.md#index-options): the README's "Index options" section
+- [Synonyms](../README.md#synonyms): the README's "Synonyms" section
+- [How it stores and maintains the index](../README.md#how-it-stores-and-maintains-the-index): the README's "How it stores and maintains the index" section
+- [Index shape](../README.md#index-shape): the README's "Index shape" section
+- [Feature cost and switches](../README.md#feature-cost-and-switches): the README's "Feature cost and switches" section
+- [TINQL equivalents of tsquery operators](../README.md#tinql-equivalents-of-tsquery-operators): the README's "TINQL equivalents of tsquery operators" section
+- [For agents](../README.md#for-agents): the README's "For agents" section
+- [Documented differences](../README.md#documented-differences): the README's "Documented differences" section
+- [Limits this round](../README.md#limits-this-round): the README's "Limits this round" section
+- [Tests](../README.md#tests): the README's "Tests" section
+- [Benchmark](../README.md#benchmark): the README's "Benchmark" section
+
+## Functions
+
+- [bitbm25.cache_bytes](functions/cache_bytes.md): Bytes of the index's cache files in the data directory, what the index takes on disk beside `pg_relation_size`; 0 before any backend has mapped it
+- [bitbm25.check_synonym_rule](functions/check_synonym_rule.md): True for a valid rule; otherwise raises `synonym-rule-invalid` saying where (for a `CHECK` constraint on a rules table)
+- [bitbm25.expand_synonyms](functions/expand_synonyms.md): TINQL for `words` with each matched run replaced by `[alternative ...]`, for `field ==> ...`
+- [bitbm25.explain_error](functions/explain_error.md): The catalog page of that error (`docs/errors/<id>.md`, compiled in, so it matches the installed version); for an unknown id, every id, one per line, sorted
+- [bitbm25.explain_query](functions/explain_query.md): What the scan does with the query on that field: `analysis` (index and search analyzers, positions, gaps, k1, b), the lowered `tree` (each node's `kind`, its TINQL, its byte `span` in the query where the parser keeps one, its `kids`), each pattern, fuzzy term or range's `expansions` (the first 100 terms and the count), each scored term's `df` and `weight`, and `stats` (`rows`, `avglen`)
+- [bitbm25.explain_query_text](functions/explain_query_text.md): `jsonb_pretty(bitbm25.explain_query(...))`: the same content as indented text, for people
+- [bitbm25.facet](functions/facet.md): `{"buckets": [{"key": <text>, "count": n}, ...], "other": n, "null": n}`: buckets by count descending, then key ascending (text by bytes, whatever the collation), at most `top` of them, `null` the rows whose value is NULL
+- [bitbm25.highlight](functions/highlight.md): The document with tags around the text that produced the match (TIN's `tin.highlight`): a term's occurrences (stemmed words wrapped whole), a pattern's or fuzzy term's expansions, every part of `AND`/`OR` whether or not it matched alone, a phrase or span's whole intervals, a relation's satisfying side (`a BEFORE b` marks only the `b`s after an `a`); nothing under `NOT`
+- [bitbm25.highlight_ansi](functions/highlight_ansi.md): `highlight` for a terminal: marks in bold (`ESC[1m` 
+- [bitbm25.highlight_info](functions/highlight_info.md): What `highlight` marks, as data: `{"marks": [[start, end, [part, ..]], ..], "parts": [..], "truncated": bool, "read_bytes": n, "document_bytes": n}`; byte offsets, half-open; the marks merged as `highlight` wraps them
+- [bitbm25.index_info](functions/index_info.md): What the index is and holds: `index`, `table`, `extension_version` (running), `formats` (`layout`, `descriptor`, `segment`), `retired`, `options` (`stored` as written, `built` from the descriptor), `fields` (name, column, analyzers, k1, b, positions, gaps), `columns` (kind, type, typmod, collation), `order_field`, `json_paths` (`count`, the first 1000; under row-level security `first` is null with `hidden`), `generation`, `segments` (count, rows, excluded, bytes, the first 64 with their schema identity), `pending` (rows, bytes, `max_mutable_segment_size`), `merge_debt` (excluded fraction, `dead_percent_threshold`), `metapage` (claims, bytes, capacity) and `cache` (files, bytes)
+- [bitbm25.index_info_text](functions/index_info_text.md): `jsonb_pretty(bitbm25.index_info(index))`, for people
+- [internal](functions/internal.md): functions the planner writes (`score_bound`, `leaf`, the `_bound` twins, `window_value`), aggregate support functions and test helpers
+- [bitbm25.maybe_quote](functions/maybe_quote.md): `term` unchanged when TINQL reads it as one plain term of the same text; otherwise a quoted phrase with `\` before `" \ _ [ ]` (TIN's `tin.maybe_quote`)
+- [bitbm25.score](functions/score.md): The row's exact BM25 score for the `==>` on its table: the sum of the BM25 scores of the leaves the row satisfies, each with its own field's statistics (the whole index's, rows hidden by row-level security included)
+- [bitbm25.snippet](functions/snippet.md): The best fragment of the document, as pg_search's `pdb.snippet` (Tantivy's fragments): each mark scores `1/(1+df)` of its terms in the bound field (each term 1 in a standalone call, or under row-level security), fragments open where a token overflows the window, the highest score wins (ties to the earlier)
+- [bitbm25.snippet_positions](functions/snippet_positions.md): Every mark as a two-dimensional array `{{start, end}, ..}` of document byte offsets (half-open), overlapping marks merged, after `offset` and `limit`; NULL with no mark
+- [bitbm25.snippets](functions/snippets.md): `snippet`'s fragments, rendered as `snippet` renders the best; blank ones dropped; `{}` when none
+- [bitbm25.tokenize](functions/tokenize.md): The analyzer's tokens in order with their positions as the index places them (0 increments for stacked tokens, kept gaps under `position_gaps = 'preserve'`) and their byte ranges
+- [bitbm25.verify](functions/verify.md): Nothing; raises `index-corrupted` naming the first bad chain
+
+## Errors
+
+- [agg-memory-exceeded](errors/agg-memory-exceeded.md): An aggregate computed in the index needs more memory than its budget, 4 × work_mem
+- [analyzer-not-built](errors/analyzer-not-built.md): The index names a tokenizer whose cargo feature this build lacks
+- [array-shape-unsupported](errors/array-shape-unsupported.md): A covered array value with more than one dimension or a lower bound other than 1
+- [builder-limit](errors/builder-limit.md): A row or segment exceeds one of the engine's fixed limits (the detail names the limit and the value)
+- [column-type-not-yet-supported](errors/column-type-not-yet-supported.md): The index declares a column kind or several columns this build can't read yet
+- [column-type-unsupported](errors/column-type-unsupported.md): A column type the index can't cover
+- [facet-top-invalid](errors/facet-top-invalid.md): `bitbm25.facet`'s `top` is negative, or differs between rows
+- [facet-type-unsupported](errors/facet-type-unsupported.md): `bitbm25.facet` over a type it doesn't count (floats, numeric, ranges, jsonb, ...)
+- [field-ambiguous](errors/field-ambiguous.md): A function reading one text field of an index got an index with several and no `field`
+- [field-unknown](errors/field-unknown.md): `field` or `path` names no text field of the index
+- [highlight-no-query](errors/highlight-no-query.md): A highlight or snippet call with no `query` and no `==>` of the statement on the same document
+- [highlight-options-conflict](errors/highlight-options-conflict.md): Analysis options on a highlight bound to an index field differ from the field's
+- [highlight-truncated](errors/highlight-truncated.md): A stacking analyzer's input was read only in part by a highlight, snippet or `tokenize`
+- [index-corrupted](errors/index-corrupted.md): A page of the index does not hold what its reference says: storage corruption, or a bug
+- [index-settings-conflict](errors/index-settings-conflict.md): Two live bitbm25 indexes cover the same field with different analysis, k1 or b, so the planner can't pick one without changing scores
+- [internal](errors/internal.md): A state the extension never expects: a bug in pg_bitbm25
+- [invalid-input](errors/invalid-input.md): A value given to the engine is outside what it accepts, outside query text (for example engine_tuning)
+- [io-error](errors/io-error.md): A file the index uses outside its pages (cache files, build scratch files) could not be read or written: disk full, permissions, or removal underneath
+- [json-path-not-indexed](errors/json-path-not-indexed.md): `==>` on a jsonb path past the index's discovery limits (depth 20, 1,000 paths)
+- [keyword-citext](errors/keyword-citext.md): A citext column under bitbm25_keyword_ops
+- [leaf-unbound](errors/leaf-unbound.md): bitbm25.leaf called outside the quals of the scan the planner wrote it into
+- [leaves-on-several-indexes](errors/leaves-on-several-indexes.md): The query searches columns that no single bitbm25 index covers together
+- [matcher-scan-disabled](errors/matcher-scan-disabled.md): A ==> sits under OR beside a restriction the index doesn't evaluate (or only inside such a restriction), so every row may match, and bitbm25
+- [merge-memory-budget](errors/merge-memory-budget.md): A segment merge needs more memory than maintenance_work_mem
+- [metapage-full](errors/metapage-full.md): Too many page claims of writers that died are still recorded on the metapage
+- [not-a-bitbm25-index](errors/not-a-bitbm25-index.md): A bitbm25 function was given a relation that is not a bitbm25 index
+- [not-supported-yet](errors/not-supported-yet.md): A construct a later version of pg_bitbm25 adds
+- [numeric-needs-typmod](errors/numeric-needs-typmod.md): A numeric column without numeric(p,s)
+- [numeric-too-wide](errors/numeric-too-wide.md): A numeric column wider than 38 digits
+- [numrange-too-wide](errors/numrange-too-wide.md): A numrange bound with more than the 38 digits an index stores
+- [numrange-unsupported](errors/numrange-unsupported.md): A numrange column the index can't cover
+- [operator-without-index](errors/operator-without-index.md): `==>` is only answered by a bitbm25 index scan: the column has no bitbm25 index, a partial index doesn't cover the query, or `==>` was used outside a WHERE clause
+- [option-invalid](errors/option-invalid.md): An index option was given a value outside its set, or options that don't combine (a stemmer with case_folding = 'preserve')
+- [option-unsupported](errors/option-unsupported.md): A TIN index option or value that pg_bitbm25 doesn't support yet
+- [permission-denied](errors/permission-denied.md): The caller lacks `SELECT` on the index's table (or the columns read), or names a jsonb path under row-level security
+- [phrase-needs-positions](errors/phrase-needs-positions.md): A phrase or proximity query on an index built without positions
+- [pushed-expression-error](errors/pushed-expression-error.md): A key expression or aggregate argument computed in the index raised an error on a stored value
+- [query-canceled](errors/query-canceled.md): The statement was canceled or timed out while the engine ran
+- [query-syntax](errors/query-syntax.md): The TINQL query text doesn't parse
+- [query-too-deep](errors/query-too-deep.md): The query nests parentheses deeper than the engine allows
+- [query-too-many-patterns](errors/query-too-many-patterns.md): Too many wildcard or fuzzy patterns in one query
+- [query-too-many-terms](errors/query-too-many-terms.md): The query expands to more terms than the engine allows
+- [query-unsupported](errors/query-unsupported.md): A query shape pg_bitbm25 doesn't plan yet (for example query text from another table)
+- [reindex-required](errors/reindex-required.md): The index's stored format or options differ from what this version or its current options need
+- [replica-page-reused](errors/replica-page-reused.md): On a standby, replay recycled index pages a running query was reading
+- [score-unbound](errors/score-unbound.md): A bitbm25
+- [score-without-search](errors/score-without-search.md): bitbm25
+- [snippet-option-invalid](errors/snippet-option-invalid.md): A snippet function got max_num_chars below 1, a negative limit or offset, or an unknown sort_by
+- [synonym-argument-invalid](errors/synonym-argument-invalid.md): bitbm25.expand_synonyms got a field, mode, max_alternatives or index it can't use
+- [synonym-rule-invalid](errors/synonym-rule-invalid.md): A synonym rule doesn't parse, or a term has a word the field's search analyzer drops
+- [synonym-too-many-alternatives](errors/synonym-too-many-alternatives.md): A run has more synonym alternatives than max_alternatives
+- [table-access-method](errors/table-access-method.md): The table uses another table access method
+- [tinql-bad-range-bound](errors/tinql-bad-range-bound.md): A bound of `A TO B` analyzes to no term or to several
+- [tinql-bad-regex](errors/tinql-bad-regex.md): The regex after `MATCHES` (or a wildcard's) doesn't compile
+- [tinql-empty](errors/tinql-empty.md): An empty phrase `""` or list `[]` in the query
+- [tinql-literal-split](errors/tinql-literal-split.md): A pattern, fuzzy or range literal longer than the index keeps a term (`max_token_bytes`)
+- [tinql-match-all-in-span](errors/tinql-match-all-in-span.md): `*` inside a positional construct
+- [tinql-number-out-of-range](errors/tinql-number-out-of-range.md): A number in the query (a distance, slop, window or fuzzy prefix) past 4294967295
+- [tinql-unsupported-construct](errors/tinql-unsupported-construct.md): A boost (`^N`) or `AT LEAST n OF`, which the scoring-controls piece adds
+- [tinql-wildcard-in-range](errors/tinql-wildcard-in-range.md): A wildcard in a bound of `A TO B`
+- [tokenize-options-with-index](errors/tokenize-options-with-index.md): `bitbm25.tokenize` got an index and analysis options together
+- [value-out-of-range](errors/value-out-of-range.md): A value is outside the range its kind holds
+- [weight-out-of-range](errors/weight-out-of-range.md): A query weight is not finite or out of range
+
+## Agent skill
+
+- [SKILL.md](agent-skill/SKILL.md): TINQL, the switches, the error catalog and the inspection functions, for agents
