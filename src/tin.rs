@@ -1,5 +1,6 @@
-//! TINQL, TIN's query language (`Query::parse_tin_field`): every construct but boosts (`^N`) and
-//! `AT LEAST`, which piece 3 adds and which are refused here with `tinql-unsupported-construct`.
+//! TINQL, TIN's query language (`Query::parse_tin_field`, `Query::parse_tin_leaf`): every construct,
+//! boosts (`^N`, negative too), a whole query's constant score (`(q)^=c`) and `AT LEAST n[%] OF`
+//! included (piece 3, query shape).
 //!
 //! Text is lexed into tokens with their byte spans, parsed by recursive descent into a syntax tree
 //! (the grammar of `docs/superpowers/specs/2026-12-03-query-language-design.md`, "Syntax"), then
@@ -11,11 +12,14 @@ use std::io;
 use std::ops::Range;
 
 use crate::span::{PosFilter, Span};
-use crate::{Analyzer, PositionGaps, Query, TextValue};
+use crate::{Analyzer, Diagnostic, PositionGaps, Query, TextValue};
 
 /// Deepest nesting of parentheses, lists, phrase slots and proximity chains: deeper is refused
 /// rather than risk the stack.
 const MAX_DEPTH: usize = 60;
+
+/// The largest boost factor either way (TIN's range is 0 to 10000; negative ones are ParadeDB's).
+const MAX_BOOST: f32 = 10_000.0;
 
 /// Options a host passes with TINQL text (`Query::parse_tin_field`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -144,6 +148,9 @@ enum T {
     LBr,
     RBr,
     Comma, // a separator comma in a list
+    /// `^N` or `^=c` touching what it boosts: the factor, whether it is a constant score, and the
+    /// number as written.
+    Boost { factor: f32, constant: bool, text: String },
     Kw(Kw),
     Prox { then: bool, n: u32 },
     Word(Word),
@@ -166,6 +173,8 @@ impl Tok {
             T::LBr => "'['".into(),
             T::RBr => "']'".into(),
             T::Comma => "','".into(),
+            T::Boost { constant: false, text, .. } => format!("'^{text}'"),
+            T::Boost { constant: true, text, .. } => format!("'^={text}'"),
             T::Kw(k) => RESERVED.iter().find(|r| r.1 == *k).map_or("keyword", |r| r.0).into(),
             T::Prox { then: true, n } => format!("THEN/{n}"),
             T::Prox { then: false, n } => format!("NEAR/{n}"),
@@ -256,7 +265,14 @@ impl Lexer<'_> {
                 '"' if slot => return Err(syntax("a phrase slot can't hold a phrase", start..start + 1)),
                 '"' => out.push(self.phrase()?),
                 '~' => return Err(syntax("'~' must follow a term or a phrase directly", start..start + 1)),
-                '^' => return Err(self.boost(start)),
+                '^' => {
+                    // only where it touches what it boosts: a word, `*`, `)`, `]` or a phrase
+                    let touches = out.last().is_some_and(|t| t.span.end == start && matches!(t.t, T::Word(_) | T::Star | T::Close | T::RBr | T::Phrase { .. }));
+                    if !touches {
+                        return Err(syntax("'^' (a boost) must touch the term, phrase, list or parentheses it boosts", start..start + 1));
+                    }
+                    out.push(self.boost(start, stack.last() == Some(&true))?);
+                }
                 ',' if stack.last() == Some(&true) => {
                     self.bump();
                     out.push(one(T::Comma));
@@ -272,32 +288,49 @@ impl Lexer<'_> {
                     continue;
                 }
             }
-            if matches!(out.last().map(|t| &t.t), Some(T::Close | T::RBr | T::Phrase { .. })) && self.peek() == Some('^') {
-                return Err(self.boost(self.at));
-            }
         }
     }
 
-    /// A boost `^number` at `start`: refused as unsupported when well formed, else a syntax error.
-    fn boost(&mut self, start: usize) -> io::Error {
+    /// A boost at `start`: `^` or `^=`, then `-?digits(.digits)?([eE][+-]?digits)?` touching it,
+    /// read as `f32` (round to nearest), finite and at most `MAX_BOOST` either way. What follows
+    /// must end the operand (a space, `)`, `]`, a list's comma, or the end).
+    fn boost(&mut self, start: usize, list: bool) -> io::Result<Tok> {
         self.at = start + 1;
-        let rest = &self.text[self.at..];
+        let constant = self.peek() == Some('=');
+        self.at += constant as usize;
+        let from = self.at;
+        let rest = &self.text[from..];
         let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
-        let mut n = digits(rest);
-        if n > 0 && rest[n..].starts_with('.') && digits(&rest[n + 1..]) > 0 {
-            n += 1 + digits(&rest[n + 1..]);
-        }
-        if n > 0 && rest[n..].starts_with(['e', 'E']) {
-            let sign = rest[n + 1..].starts_with(['+', '-']) as usize;
-            let d = digits(&rest[n + 1 + sign..]);
-            if d > 0 {
-                n += 1 + sign + d;
+        let minus = rest.starts_with('-') as usize;
+        let mut n = digits(&rest[minus..]);
+        if n > 0 {
+            n += minus;
+            if rest[n..].starts_with('.') && digits(&rest[n + 1..]) > 0 {
+                n += 1 + digits(&rest[n + 1..]);
+            }
+            if rest[n..].starts_with(['e', 'E']) {
+                let sign = rest[n + 1..].starts_with(['+', '-']) as usize;
+                let d = digits(&rest[n + 1 + sign..]);
+                if d > 0 {
+                    n += 1 + sign + d;
+                }
             }
         }
-        match n {
-            0 => syntax("'^' must be followed by a number (a boost)", start..start + 1),
-            _ => unsupported("boosts (^N) are", start..start + 1 + n),
+        if n == 0 {
+            return Err(syntax("'^' must be followed by a number with no space: ^2, ^0.5, ^-1, or ^=c for a constant score", start..from));
         }
+        self.at = from + n;
+        let span = start..self.at;
+        if self.peek().is_some_and(|c| !c.is_whitespace() && !matches!(c, ')' | ']') && !(c == ',' && list)) {
+            return Err(syntax("a boost ends its operand: put a space or an operator after it", span.start..self.at + 1));
+        }
+        let text = rest[..n].to_string();
+        let factor: f32 = text.parse().expect("a number by the grammar above");
+        if !factor.is_finite() || factor.abs() > MAX_BOOST {
+            let e = Diagnostic::Refused { id: "tinql-boost-out-of-range", construct: format!("a boost must be finite and between -10000 and 10000, not {text}"), span: Some(span), values: vec![("factor", text)] };
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, e));
+        }
+        Ok(Tok { t: T::Boost { factor, constant, text }, span })
     }
 
     /// A word, keyword, `THEN/N`, `NEAR/N` or lone `*`, with any fuzzy suffix.
@@ -372,9 +405,6 @@ impl Lexer<'_> {
             if self.peek().is_some_and(|c| !breaks(c) && c != ',') {
                 return Err(syntax("a fuzzy suffix ends the word", tilde..self.at));
             }
-        }
-        if self.peek() == Some('^') {
-            return Err(self.boost(self.at));
         }
         Ok(Tok { t: T::Word(Word { text, wild, fuzzy, raw }), span: start..self.at })
     }
@@ -557,6 +587,18 @@ enum Ast {
     Within(u32, Box<Ast>),
     Rel { op: Rel, not: bool, l: Box<Ast>, r: Box<Ast> },
     In(PosFilter, Box<Ast>),
+    /// `x^N`: `at` spans the operand and its suffix.
+    Boost { inner: Box<Ast>, factor: f32, at: Range<usize> },
+    /// `x^=c`: a constant score, only around the whole query.
+    Constant { inner: Box<Ast>, c: f32, at: Range<usize> },
+    /// `AT LEAST n[%] OF [..]`: each item with its span; `at` spans the construct.
+    AtLeast { t: Threshold, items: Vec<(Ast, Range<usize>)>, at: Range<usize> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Threshold {
+    Count(u32),
+    Percent(u32),
 }
 
 struct Parser {
@@ -758,14 +800,27 @@ impl Parser {
         Ok(l)
     }
 
-    /// atomexpr := base ["WITHIN" N]
+    /// atomexpr := primary ["WITHIN" N]
     fn atom_expr(&mut self) -> io::Result<Ast> {
-        let b = self.base()?;
+        let b = self.primary()?;
         if !self.kw(Kw::Within) {
             return Ok(b);
         }
         self.at += 1;
         Ok(Ast::Within(self.num()?, Box::new(b)))
+    }
+
+    /// primary := base [boost]: a boost binds tighter than WITHIN.
+    fn primary(&mut self) -> io::Result<Ast> {
+        let start = self.span().start;
+        let b = self.base()?;
+        let Some(&T::Boost { factor, constant, .. }) = self.peek() else { return Ok(b) };
+        let at = start..self.toks[self.at].span.end;
+        self.at += 1;
+        Ok(match constant {
+            false => Ast::Boost { inner: Box::new(b), factor, at },
+            true => Ast::Constant { inner: Box::new(b), c: factor, at },
+        })
     }
 
     fn base(&mut self) -> io::Result<Ast> {
@@ -793,7 +848,22 @@ impl Parser {
                 }
                 self.list(true)
             }
-            Some(T::Kw(Kw::At)) if self.word_is(1, "LEAST") => Err(unsupported("AT LEAST n OF is", span.start..self.toks[self.at + 1].span.end)),
+            Some(T::Kw(Kw::At)) if self.word_is(1, "LEAST") => {
+                self.at += 2;
+                let t = match self.peek() {
+                    Some(T::Word(w)) if w.raw.ends_with('%') => Threshold::Percent(self.pct()?),
+                    _ => Threshold::Count(self.num()?),
+                };
+                if !self.word_is(0, "OF") {
+                    return Err(self.bad("expected OF in AT LEAST n OF [..]"));
+                }
+                self.at += 1;
+                if self.peek() != Some(&T::LBr) {
+                    return Err(self.bad("AT LEAST n OF needs a [list] after it"));
+                }
+                let items = self.items()?;
+                Ok(Ast::AtLeast { t, items, at: span.start..self.toks[self.at - 1].span.end })
+            }
             Some(T::Phrase { parts, slop }) => {
                 self.at += 1;
                 // each slot's items, parsed one level deeper than the phrase
@@ -869,6 +939,11 @@ impl Parser {
     /// list := "[" item* "]", items separated by whitespace or separator commas, each item
     /// or/and/andnot without juxtaposition.
     fn list(&mut self, all: bool) -> io::Result<Ast> {
+        Ok(Ast::List { all, items: self.items()?.into_iter().map(|(a, _)| a).collect() })
+    }
+
+    /// A list's items, each with its span.
+    fn items(&mut self) -> io::Result<Vec<(Ast, Range<usize>)>> {
         let open = self.span();
         self.at += 1; // `[`
         self.deeper()?;
@@ -881,14 +956,18 @@ impl Parser {
                     break;
                 }
                 None => return Err(syntax("unbalanced '['", open)),
-                _ => items.push(self.or(false)?),
+                _ => {
+                    let start = self.span().start;
+                    let item = self.or(false)?;
+                    items.push((item, start..self.toks[self.at - 1].span.end));
+                }
             }
         }
         self.depth -= 1;
         if items.is_empty() {
             return Err(err("tinql-empty", "empty [ ]: put a word inside, or remove it", open.start..self.toks[self.at - 1].span.end));
         }
-        Ok(Ast::List { all, items })
+        Ok(items)
     }
 }
 
@@ -1067,6 +1146,8 @@ impl Lower<'_> {
                 }
                 (l, r) => l.or(r),
             },
+            Ast::Boost { at, .. } | Ast::Constant { at, .. } => return Err(unsupported("boosts (^N) are", at.clone())),
+            Ast::AtLeast { at, .. } => return Err(unsupported("AT LEAST n OF is", at.clone())),
             Ast::Within(n, x) => self.span(x, false)?.map(|s| Span::MaxWidth(*n, b(s))),
             Ast::In(f, x) => self.span(x, false)?.map(|s| Span::Window(*f, b(s))),
             Ast::Rel { op, not, l, r } => {
@@ -1418,6 +1499,142 @@ mod tests {
         assert_eq!(refusal("MATCHES").0, "tinql-syntax-error");
     }
 
+    /// The syntax tree of `text`, printed compactly: words as written (a fuzzy one with `~N`),
+    /// phrases with their slots, boosts and constants with their factors.
+    fn ast(text: &str) -> io::Result<String> {
+        fn list(v: &[Ast]) -> String {
+            v.iter().map(show).collect::<Vec<_>>().join(", ")
+        }
+        fn show(a: &Ast) -> String {
+            match a {
+                Ast::Or(v) => format!("Or({})", list(v)),
+                Ast::And(v) => format!("And({})", list(v)),
+                Ast::AndNot(p, n) => format!("AndNot({}, [{}])", show(p), list(n)),
+                Ast::List { all, items } => format!("{}[{}]", if *all { "All" } else { "" }, list(items)),
+                Ast::Word(w, _) => match w.fuzzy {
+                    Some((_, d)) => format!("{}~{d}", w.raw),
+                    None => w.raw.clone(),
+                },
+                Ast::Phrase { parts, slop } => {
+                    let parts: Vec<String> = parts
+                        .iter()
+                        .map(|p| match p {
+                            PPart::Words(ws) => ws.iter().map(|w| w.0.clone()).collect::<Vec<_>>().join(" "),
+                            PPart::Gap(n) => "_".repeat(*n as usize),
+                            PPart::Items(items) => format!("[{}]", list(items)),
+                            PPart::Slot(..) => "slot".into(),
+                        })
+                        .collect();
+                    format!("Phrase({}){}", parts.join(" "), slop.map_or(String::new(), |n| format!("~{n}")))
+                }
+                Ast::Matches(re, _) => format!("MATCHES {re}"),
+                Ast::Star(_) => "*".into(),
+                Ast::Range(..) => "Range".into(),
+                Ast::Prox { then, n, l, r } => format!("{}/{n}({}, {})", if *then { "THEN" } else { "NEAR" }, show(l), show(r)),
+                Ast::Within(n, x) => format!("Within({n}, {})", show(x)),
+                Ast::Rel { .. } => "Rel".into(),
+                Ast::In(_, x) => format!("In({})", show(x)),
+                Ast::Boost { inner, factor, .. } => format!("Boost({}, {factor:?})", show(inner)),
+                Ast::Constant { inner, c, .. } => format!("Constant({}, {c:?})", show(inner)),
+                Ast::AtLeast { t, items, .. } => format!("AtLeast({t:?}, [{}])", items.iter().map(|(a, _)| show(a)).collect::<Vec<_>>().join(", ")),
+            }
+        }
+        let toks = Lexer { text, at: 0, depth: 0 }.tokens(false)?;
+        let mut p = Parser { toks, at: 0, end: text.len(), depth: 0 };
+        let a = p.or(true)?;
+        if let Some(t) = p.toks.get(p.at) {
+            return Err(syntax(format!("unexpected {}", t.what()), t.span.clone()));
+        }
+        Ok(show(&a))
+    }
+
+    fn parsed(text: &str) -> String {
+        ast(text).unwrap_or_else(|e| panic!("{text:?}: {e}"))
+    }
+
+    #[test]
+    fn boost_numbers() {
+        for (text, f) in [("t^2", 2.0f32), ("t^1.5", 1.5), ("t^1e3", 1000.0), ("t^-2", -2.0), ("t^0", 0.0), ("t^10000", 10000.0), ("t^-10000", -10000.0), ("t^2E-1", 0.2)] {
+            assert_eq!(parsed(text), format!("Boost(t, {f:?})"), "{text}");
+        }
+        for text in ["t^10001", "t^1e5", "t^-10001", "t^1e39"] {
+            assert_eq!(refusal(text), ("tinql-boost-out-of-range", 1..text.len()), "{text}");
+        }
+        let e = parse(&ws(), PositionGaps::Collapse, "t^10001", &TinqlOptions::default()).unwrap_err();
+        let Some(Diagnostic::Refused { values, construct, .. }) = crate::diagnostic(&e) else { panic!("{e}") };
+        assert_eq!(values, &[("factor", "10001".to_string())]);
+        assert_eq!(construct, "a boost must be finite and between -10000 and 10000, not 10001");
+        for text in ["t ^2", "t^ 2", "t^", "t^+2", "t^-.5", "t^.5", "^2", "t^2^3", "AND^2", "t^2x"] {
+            assert_eq!(refusal(text).0, "tinql-syntax-error", "{text}");
+        }
+    }
+
+    #[test]
+    fn boost_placements() {
+        for (text, want) in [
+            ("beer~2^3", "Boost(beer~2, 3.0)"),
+            ("\"big bad\"~2^1.5", "Boost(Phrase(big bad)~2, 1.5)"),
+            ("[t1 t2]^2", "Boost([t1, t2], 2.0)"),
+            ("(t1 t2)^2", "Boost(And(t1, t2), 2.0)"),
+            ("\"craft [beer^2 ale]\"", "Phrase(craft [Boost(beer, 2.0), ale])"),
+            ("ipa^3 NEAR/5 hoppy", "NEAR/5(Boost(ipa, 3.0), hoppy)"),
+            ("wi-fi^2", "Boost(wi-fi, 2.0)"),
+            ("(A NEAR/0 B)^3", "Boost(NEAR/0(A, B), 3.0)"),
+            ("t1 AND NOT t2^2", "AndNot(t1, [Boost(t2, 2.0)])"),
+            ("t1 NEAR/1 t2^2 WITHIN 3", "NEAR/1(t1, Within(3, Boost(t2, 2.0)))"),
+            ("*^0.5", "Boost(*, 0.5)"),
+            ("[a^2,b]", "[Boost(a, 2.0), b]"),
+        ] {
+            assert_eq!(parsed(text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn constant_forms() {
+        for (text, want) in [("(shoes boots)^=1", "Constant(And(shoes, boots), 1.0)"), ("shoes^=1", "Constant(shoes, 1.0)"), ("*^=0.5", "Constant(*, 0.5)"), ("(a)^=-1", "Constant(a, -1.0)")] {
+            assert_eq!(parsed(text), want, "{text}");
+        }
+        assert_eq!(refusal("a^=1e5"), ("tinql-boost-out-of-range", 1..6));
+        for text in ["a^= 1", "a ^=1"] {
+            assert_eq!(refusal(text).0, "tinql-syntax-error", "{text}");
+        }
+    }
+
+    #[test]
+    fn at_least_forms() {
+        for (text, want) in [
+            ("AT LEAST 2 OF [a b c]", "AtLeast(Count(2), [a, b, c])"),
+            ("AT LEAST 50% OF [a b c d]", "AtLeast(Percent(50), [a, b, c, d])"),
+            ("AT LEAST 4294967295% OF [a]", "AtLeast(Percent(4294967295), [a])"),
+            ("AT LEAST 0 OF [a]", "AtLeast(Count(0), [a])"),
+            // commas separate items as in every list (lead decision 2)
+            ("AT LEAST 1 OF [, t1]", "AtLeast(Count(1), [t1])"),
+            ("AT LEAST 1 OF [t1 , t2]", "AtLeast(Count(1), [t1, t2])"),
+            ("AT LEAST 1 OF [a,b]", "AtLeast(Count(1), [a, b])"),
+            ("AT LEAST 1 OF [a,,b]", "AtLeast(Count(1), [a, b])"),
+            ("AT LEAST 1 OF [beer,]", "AtLeast(Count(1), [beer])"),
+            ("AT LEAST 1 OF [47,000 48,000]", "AtLeast(Count(1), [47,000, 48,000])"),
+            ("at least 2 of [a]", "And(at, least, 2, of, [a])"),
+            ("x AT LEAST 2 OF [a b]^2", "And(x, Boost(AtLeast(Count(2), [a, b]), 2.0))"),
+        ] {
+            assert_eq!(parsed(text), want, "{text}");
+        }
+        for text in ["AT LEAST 2 [a]", "AT LEAST x OF [a]", "AT LEAST 2 OF a", "AT LEAST 2 % OF [a]", "AT LEAST OF [a]"] {
+            assert_eq!(refusal(text).0, "tinql-syntax-error", "{text}");
+        }
+        assert_eq!(refusal("AT LEAST 4294967296 OF [a]"), ("tinql-number-out-of-range", 9..19));
+        assert_eq!(refusal("AT LEAST 1 OF [,]").0, "tinql-empty");
+        assert_eq!(refusal("ALL OF [,]").0, "tinql-empty");
+    }
+
+    #[test]
+    fn shape_error_spans() {
+        assert_eq!(refusal("ü t^10001"), ("tinql-boost-out-of-range", 4..10));
+        assert_eq!(refusal("ü t^=1e5"), ("tinql-boost-out-of-range", 4..9));
+        assert_eq!(refusal("ü t ^2"), ("tinql-syntax-error", 5..6));
+        assert_eq!(refusal("ü AT LEAST 4294967296 OF [a]"), ("tinql-number-out-of-range", 12..22));
+    }
+
     #[test]
     fn numbers_and_suffixes() {
         let fz = |d: u32, p: u32, at| Or(vec![t("t"), un(Fuzzy { term: "t".into(), distance: d, prefix: p, transpositions: false }, at)]);
@@ -1429,9 +1646,10 @@ mod tests {
         }
         assert_eq!(refusal("t~4294967296"), ("tinql-number-out-of-range", 2..12));
         assert_eq!(refusal("a NEAR/4294967296 b").0, "tinql-number-out-of-range");
-        for bad in ["apple^2", "\"x\"^1.5", "\"big bad\"~2^1.5", "(a)^3", "a^1e5", "AT LEAST 2 OF [a b]"] {
-            assert_eq!(refusal(bad).0, "tinql-unsupported-construct", "{bad}");
+        for text in ["apple^2", "\"x\"^1.5", "\"big bad\"~2^1.5", "(a)^3", "AT LEAST 2 OF [a b]"] {
+            ast(text).unwrap_or_else(|e| panic!("{text}: {e}"));
         }
+        assert_eq!(refusal("a^1e5"), ("tinql-boost-out-of-range", 1..5));
         assert_eq!(refusal("apple^").0, "tinql-syntax-error");
     }
 

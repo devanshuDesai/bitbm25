@@ -22,3 +22,5 @@ Task 2: RED = tests/query_shape.rs fails to compile (no `Query::AtLeast`). Full 
 Task 2: complete (commits 0fbd84c..405d3dc, tests: cargo test --test query_shape --lib → test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.46s)
 Task 3: complete (commits 405d3dc..3fe8b2c, tests: cargo test --release --test foundation → test result: ok. 62 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.71s)
 Task 3: also cargo test --test query_shape → 4 passed (may_match_never_skips_a_match green before and after the change)
+Task 4: complete (commits 3fe8b2c..ad184b0, tests: cargo test → test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s)
+Task 4 suites (cargo test): lib 155, analysis 36, contract 50, foundation 62, golden 2, memory 3, query_language 17, query_shape 6, stats 2 — all ok (task-done's tail shows the doctest line only).

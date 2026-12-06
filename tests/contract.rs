@@ -117,7 +117,7 @@ mod text {
         assert_eq!(tin("ALL OF [a b]"), Query::And(vec![t("a"), t("b")]));
         assert_eq!(tin("CONTAINS a"), t("a"));
         assert_eq!(tin(""), Query::Or(vec![]));
-        for bad in ["NOT a", "a^2", "AT LEAST 2 OF [a b]", "[]"] {
+        for bad in ["NOT a", "a^10001", "[]"] {
             assert_eq!(Query::parse_tin(&ws, bad).unwrap_err().kind(), std::io::ErrorKind::InvalidInput, "{bad}");
         }
         // a word the tokenizer splits is a phrase (piece 1+2)
