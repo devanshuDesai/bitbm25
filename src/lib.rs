@@ -286,6 +286,23 @@ pub(crate) fn top_k_exhaustive(segs: &[SegView], q: &Query, k: usize) -> io::Res
     search(segs, 0, &q, &[], k, false, None, folded(&q.positive_weighted()).as_deref(), NEVER)
 }
 
+/// The score every match of `plan` has, when it is one: 0 when no leaf scores (every one BM25
+/// with no scoring term), or `c` for one constant leaf (`^=c`) that every match holds (the whole
+/// tree, or a top-level AND of it and filters): the oracle's sum of one `c`, rounded once. With
+/// whether that one leaf is TRUE on every match.
+fn uniform_score(plan: &pred::PredPlan) -> Option<(f32, bool)> {
+    if plan.leaves.iter().all(|l| l.weight == Weighting::Bm25 && l.positive.is_empty()) {
+        return Some((0.0, false));
+    }
+    let [pred::LeafPlan { weight: Weighting::Constant(c), .. }] = plan.leaves.as_slice() else { return None };
+    let top = match &plan.root {
+        pred::PNode::And(kids) => kids.as_slice(),
+        root => std::slice::from_ref(root),
+    };
+    let held = top.iter().any(|n| matches!(n, pred::PNode::Leaf(0))) && top.iter().all(|n| matches!(n, pred::PNode::Leaf(0) | pred::PNode::Filter(_)));
+    held.then_some(((0.0 + *c as f64) as f32, true))
+}
+
 /// The terms' weights (`positive_weighted`) to fold into idf, in plan order; None when every one is 1.
 fn folded(w: &[(&str, f64)]) -> Option<Vec<f32>> {
     w.iter().any(|&(_, w)| w != 1.0).then(|| w.iter().map(|&(_, w)| w as f32).collect())
@@ -623,25 +640,43 @@ impl Search {
         let views = views(&self.parts);
         let hits = match &self.tree {
             None => search(&views, self.field, &self.q, &self.filters, k, prune, self.ext.as_deref(), self.weights.as_deref(), &stop)?,
-            // No leaf scores (every one is BM25 with no scoring term: patterns, ranges, `*`), so
-            // every match scores 0 and the best k are the k lowest ids: the matches as counted,
-            // the lowest k kept, instead of ranking every block of every expansion term.
-            Some(plan) if truths.is_none() && plan.leaves.iter().all(|l| l.weight == Weighting::Bm25 && l.positive.is_empty()) => {
+            // Every match scores alike (no leaf scores: every one is BM25 with no scoring term,
+            // patterns, ranges, `*`; or one constant leaf every match holds), so the best k are
+            // the k lowest ids: the matches as counted, the lowest k kept, instead of ranking
+            // every block of every expansion term.
+            Some(plan) if uniform_score(plan).is_some_and(|(_, held)| held || truths.is_none()) => {
+                let (score, _) = uniform_score(plan).expect("checked");
                 let mut lowest: BinaryHeap<u64> = BinaryHeap::with_capacity(k.saturating_add(1).min(1 << 16));
                 if k > 0 {
-                    let mut keep = |id: u64| {
-                        if lowest.len() < k {
-                            lowest.push(id);
-                        } else if lowest.peek().is_some_and(|&top| id < top) {
-                            lowest.pop();
-                            lowest.push(id);
+                    // a block's rows at a time, each id compared with the k-th lowest kept so far
+                    let mut top = u64::MAX;
+                    let mut keep = |idx: &Index, b: u32, mut rows: u64| {
+                        if lowest.len() == k && idx.block_min_id(b) >= top {
+                            return;
+                        }
+                        while rows != 0 {
+                            let id = idx.id((b << seg::SHIFT | rows.trailing_zeros()) as usize);
+                            rows &= rows - 1;
+                            if lowest.len() < k || id < top {
+                                lowest.push(id);
+                                if lowest.len() > k {
+                                    lowest.pop();
+                                }
+                                if lowest.len() == k {
+                                    top = *lowest.peek().expect("k kept");
+                                }
+                            }
                         }
                     };
-                    visit_tree(&views, plan, &mut Sink::Each(&mut keep), &stop);
+                    visit_tree(&views, plan, &mut Sink::Blocks(&mut keep), &stop);
                 }
                 let mut ids = lowest.into_vec();
                 ids.sort_unstable();
-                ids.into_iter().map(|id| (id, 0.0)).collect()
+                // (the one constant leaf is TRUE on every match)
+                if let Some(t) = truths {
+                    t.extend(ids.iter().map(|&id| (id, vec![Truth::True])));
+                }
+                ids.into_iter().map(|id| (id, score)).collect()
             }
             Some(plan) => {
                 let mut top = TopK { k, heap: BinaryHeap::with_capacity(k.saturating_add(1).min(1 << 16)) };
@@ -776,7 +811,7 @@ impl Search {
                 return Err(refuse("group-key-unsupported", format!("group key {k:?} doesn't fit column {}, which is {:?}{}", k.col(), sp.kind, if sp.multi { "[]" } else { "" })));
             }
         }
-        let mut groups = agg::Groups::new(aggs.to_vec(), &|c| column::scale_of(&self.columns[c as usize].kind), !keys.is_empty(), budget_bytes);
+        let mut groups = agg::Groups::new(aggs.to_vec(), &|c| agg::sum_scale(&self.columns[c as usize].kind), !keys.is_empty(), budget_bytes);
         let views = views(&self.parts);
         let seg_of = |idx: &Index| views.iter().position(|(s, _)| std::ptr::eq(*s, idx)).expect("one of the parts");
         // FILTER predicates: each one's TRUE rows, a bit per row per part, charged to the budget
@@ -806,18 +841,39 @@ impl Search {
         // keys whose equal values are one value (no -0.0, 1.0 vs 1.00, ...): their canonical bytes
         // stand for them, a dictionary-coded keyword's taken from its code (memoized per part)
         let exact = keys.iter().all(|k| matches!(k, GroupKey::Column(c) if !self.columns[*c as usize].multi && matches!(self.columns[*c as usize].kind, ColumnKind::Int | ColumnKind::Bool | ColumnKind::Uuid | ColumnKind::Date | ColumnKind::Timestamp | ColumnKind::TimestampTz | ColumnKind::Keyword)));
+        let dict_keys: Vec<bool> = views.iter().map(|(idx, _)| exact && keys.iter().any(|k| idx.columns.get(k.col() as usize).is_some_and(column::ColumnData::is_dict))).collect(); // per part
         let memo: std::cell::RefCell<Vec<Option<Vec<Option<Box<[u8]>>>>>> = std::cell::RefCell::new(vec![None; views.len() * keys.len()]);
         let key_bytes: std::cell::RefCell<Vec<u8>> = Default::default();
-        let add = |groups: &mut agg::Groups, idx: &Index, part: usize, row: usize| {
+        // encoded scalar columns the aggregates and keys read: each block's codes unpacked at once
+        // (its header read once, not per row), `value` reading its rows' codes from them
+        let mut coded: Vec<u16> = aggs.iter().filter_map(agg::input).chain(keys.iter().map(GroupKey::col)).collect();
+        coded.sort_unstable();
+        coded.dedup();
+        let unpack = |blk: &mut Vec<(u16, u64, [u64; 64])>, buf: &mut [u64; 64], idx: &Index, b: u32, m: u64| {
+            blk.clear();
+            for &c in &coded {
+                if let Some(ok) = idx.columns.get(c as usize).and_then(|col| col.block_codes(b, m, buf)) {
+                    blk.push((c, ok, *buf));
+                }
+            }
+        };
+        let (mut blk, mut buf) = (Vec::new(), [0u64; 64]);
+        let add = |groups: &mut agg::Groups, idx: &Index, part: usize, row: usize, blk: &[(u16, u64, [u64; 64])]| {
             if failed.borrow().is_some() {
                 return;
             }
-            let value = |c: u16| idx.columns.get(c as usize).map_or(Value::Null, |col| col.value(row));
+            let value = |c: u16| match blk.iter().find(|x| x.0 == c) {
+                // a row of a block `unpack` read: its code, or NULL
+                Some((_, ok, codes)) => match ok >> (row & 63) & 1 {
+                    1 => idx.columns[c as usize].code_value(codes[row & 63]),
+                    _ => Value::Null,
+                },
+                None => idx.columns.get(c as usize).map_or(Value::Null, |col| col.value(row)),
+            };
             let pass = |i: usize| per_agg[i].iter().all(|&f| masks[f][part][row >> 6] >> (row & 63) & 1 == 1);
             let score = |id: u64| scores.get(&id).copied().unwrap_or(0.0);
             let codes = |c: u16, f: &mut dyn FnMut(Option<u64>)| idx.columns.get(c as usize).and_then(|col| col.dict_codes(row, f));
-            let dict_key = exact && keys.iter().any(|k| idx.columns.get(k.col() as usize).is_some_and(column::ColumnData::is_dict));
-            let r = if dict_key {
+            let r = if dict_keys[part] {
                 let mut bytes = key_bytes.borrow_mut();
                 bytes.clear();
                 let mut memo = memo.borrow_mut();
@@ -879,7 +935,15 @@ impl Search {
             None => groups.finish(&decode),
         };
         if vis.sees_everything() {
-            self.visit(&views, &mut Sink::Blocks(&mut |idx, b, m| { let part = seg_of(idx); rows_of(b, m, &mut |r| add(&mut groups, idx, part, r)) }), &stop)?;
+            self.visit(
+                &views,
+                &mut Sink::Blocks(&mut |idx, b, m| {
+                    let part = seg_of(idx);
+                    unpack(&mut blk, &mut buf, idx, b, m);
+                    rows_of(b, m, &mut |r| add(&mut groups, idx, part, r, &blk))
+                }),
+                &stop,
+            )?;
             if let Some(e) = failed.borrow_mut().take() {
                 return Err(e);
             }
@@ -907,7 +971,8 @@ impl Search {
                 if yes {
                     ranges.push((lo, hi));
                     let part = seg_of(idx);
-                    rows_of(b, m, &mut |r| add(&mut groups, idx, part, r));
+                    unpack(&mut blk, &mut buf, idx, b, m);
+                    rows_of(b, m, &mut |r| add(&mut groups, idx, part, r, &blk));
                 } else {
                     pending.push((seg_of(idx), b, m));
                 }
@@ -933,7 +998,7 @@ impl Search {
             rows_of(b, m, &mut |r| {
                 let id = idx.id(r);
                 if covered(id) {
-                    add(&mut groups, idx, s, r);
+                    add(&mut groups, idx, s, r, &[]);
                 } else {
                     rest.push((id, s, r));
                 }
@@ -955,7 +1020,7 @@ impl Search {
             }
             for (&(_, s, r), &yes) in chunk.iter().zip(&answers) {
                 if yes {
-                    add(&mut groups, views[s].0, s, r);
+                    add(&mut groups, views[s].0, s, r, &[]);
                 }
             }
             if failed.borrow().is_some() {
@@ -2131,12 +2196,19 @@ impl<'q> Plan<'q> {
         let mut terms = q.positive_terms();
         let n_pos = terms.len();
         let mut slot: HashMap<&str, usize> = terms.iter().enumerate().map(|(i, &t)| (t, i)).collect();
-        // an OR of terms, boosted or not, is flat: boosts are the terms' weights, folded into idf
-        let flat = |qs: &[Query]| qs.iter().all(|q| matches!(q, Query::Term(_)) || matches!(q, Query::Boost(b, _) if matches!(**b, Query::Term(_))));
+        // boosts are the terms' weights, folded into idf (`positive_weighted`), so a shape sees
+        // what they boost: an OR of terms, boosted or not, is flat, an AND of them is one AND
+        fn bare(mut q: &Query) -> &Query {
+            while let Query::Boost(b, _) = q {
+                q = b;
+            }
+            q
+        }
+        let flat = |qs: &[Query]| qs.iter().all(|q| matches!(bare(q), Query::Term(_)));
         // Terms and phrases (of at least one term) ANDed: one AND of every term, plus adjacency.
-        let leaves = |qs: &[Query]| qs.iter().all(|q| matches!(q, Query::Term(_)) || matches!(q, Query::Phrase(ts) if !ts.is_empty()));
+        let leaves = |qs: &[Query]| qs.iter().all(|q| matches!(bare(q), Query::Term(_)) || matches!(bare(q), Query::Phrase(ts) if !ts.is_empty()));
         let phrases = |qs: &[Query]| {
-            let longer = qs.iter().filter_map(|q| match q {
+            let longer = qs.iter().filter_map(|q| match bare(q) {
                 Query::Phrase(ts) if ts.len() > 1 => Some(ts.iter().map(|t| slot[t.as_str()]).collect()),
                 _ => None,
             });

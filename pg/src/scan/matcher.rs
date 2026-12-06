@@ -18,7 +18,7 @@ use crate::scan::pred::Tree;
 use crate::diag::{raise_engine, EngineAt};
 use crate::ids::pack;
 
-const BATCH: usize = 1024;
+pub(crate) const BATCH: usize = 1024;
 
 fn raise<T>(e: std::io::Error) -> T {
     raise_engine(e, EngineAt::Other)
@@ -188,5 +188,67 @@ impl Batches {
                 self.scan = std::ptr::null_mut();
             }
         }
+    }
+}
+
+/// Each of `ids`' values in probed source `src` (spec "Intersect": a probed source's leaves and
+/// contributions): the heap row at each id (a chain root, fetched through its HOT chain under the
+/// query's snapshot) built into one batch segment under `src`'s schema and searched with its
+/// statistics, exactly as its index would score it (0a: a `Pred` scores alike on every path).
+/// None for an id with no visible row (the scan's own fetch skips it too).
+pub(crate) unsafe fn probe_rows(heap: pg_sys::Relation, estate: *mut pg_sys::EState, src: &BatchSource, ids: &[u64]) -> Vec<Option<(Vec<Truth>, Vec<Vec<f64>>)>> {
+    // SAFETY: the scan's open relations, snapshot and executor state.
+    unsafe {
+        let am = &*(*heap).rd_tableam;
+        let fetch = am.index_fetch_begin.expect("heap AM fetches")(heap);
+        let fetch_tuple = am.index_fetch_tuple.expect("heap AM fetches");
+        let slot = pg_sys::table_slot_create(heap, std::ptr::null_mut());
+        let info = pg_sys::BuildIndexInfo(src.index);
+        let types = crate::row::key_types(&pgrx::PgRelation::from_pg(src.index));
+        let econtext = if (*estate).es_per_tuple_exprcontext.is_null() { pg_sys::MakePerTupleExprContext(estate) } else { (*estate).es_per_tuple_exprcontext };
+        // a partial index's predicate: rows outside it are skipped before their index values are
+        // computed (the matcher's rule: a build never computes them, and they may raise)
+        let predicate = if (*info).ii_Predicate.is_null() { std::ptr::null_mut() } else { pg_sys::ExecPrepareQual((*info).ii_Predicate, estate) };
+        let snapshot = (*estate).es_snapshot;
+        let mut b = src.desc.builder();
+        let (mut values, mut isnull) = ([pg_sys::Datum::from(0); pg_sys::INDEX_MAX_KEYS as usize], [false; pg_sys::INDEX_MAX_KEYS as usize]);
+        let mut any = false;
+        for &id in ids {
+            pgrx::check_for_interrupts();
+            let mut tid = crate::ids::unpack(id);
+            let (mut call_again, mut all_dead) = (false, false);
+            let found = pg_sys::ffi::pg_guard_ffi_boundary(|| fetch_tuple(fetch, &mut tid, snapshot, slot, &mut call_again, &mut all_dead));
+            if !found {
+                continue;
+            }
+            (*econtext).ecxt_scantuple = slot;
+            if !predicate.is_null() {
+                let old = pg_sys::MemoryContextSwitchTo((*econtext).ecxt_per_tuple_memory);
+                let (d, null) = crate::scan::exec::eval(predicate, econtext);
+                pg_sys::MemoryContextSwitchTo(old);
+                pg_sys::MemoryContextReset((*econtext).ecxt_per_tuple_memory);
+                if null || d.value() == 0 {
+                    continue;
+                }
+            }
+            pg_sys::FormIndexDatum(info, slot, estate, values.as_mut_ptr(), isnull.as_mut_ptr());
+            let row = crate::row::OwnedRow::from_datums(&src.desc, values.as_ptr(), isnull.as_ptr(), &types);
+            pg_sys::MemoryContextReset((*econtext).ecxt_per_tuple_memory);
+            row.add_to(&mut b, id).unwrap_or_else(raise);
+            any = true;
+        }
+        am.index_fetch_end.expect("heap AM fetches")(fetch);
+        pg_sys::ExecDropSingleTupleTableSlot(slot);
+        if !any {
+            return vec![None; ids.len()];
+        }
+        let seg = b.finish().unwrap_or_else(raise);
+        let mut c = Search::in_schema(src.schema.clone(), vec![Part::new(seg, None)], src.pred.clone()).unwrap_or_else(raise).with_stats(src.stats.clone()).with_contributions().cursor();
+        let mut got: HashMap<u64, (Vec<Truth>, Vec<Vec<f64>>)> = HashMap::new();
+        while let Some(h) = c.next() {
+            let (id, _) = h.unwrap_or_else(raise);
+            got.insert(id, (c.leaves().to_vec(), c.contributions().to_vec()));
+        }
+        ids.iter().map(|id| got.remove(id)).collect()
     }
 }

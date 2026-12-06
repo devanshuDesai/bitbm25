@@ -92,6 +92,7 @@ impl<W: Write> Write for Crc<W> {
 pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Segment {
     check_stamp_file();
     let path = segment_path(rel, incarnation, e);
+    let mut last = None;
     for _ in 0..8 {
         match Segment::open(&path) {
             Ok(s) => return s,
@@ -102,13 +103,15 @@ pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Se
         }
         match build(rel, e, &path) {
             Ok(()) => continue, // renamed into place: open it
-            // the cache was wiped meanwhile (a sweep removing the directory between mkdir and its
-            // check reads as AlreadyExists)
-            Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists) => continue,
+            // the cache was wiped meanwhile, by another backend's sweep (removing the directory
+            // between mkdir and its check reads as AlreadyExists; a create or rename in it as it
+            // goes, as NotFound: `vanished`)
+            Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists) => last = Some(err),
             Err(err) => crate::diag::raise_io(&format!("build bitbm25 cache file {}", path.display()), err),
         }
     }
-    crate::diag::raise_io(&format!("build bitbm25 cache file {}", path.display()), io::Error::other("it kept disappearing"))
+    let last = last.map_or_else(String::new, |e| format!(": {e}"));
+    crate::diag::raise_io(&format!("build bitbm25 cache file {}", path.display()), io::Error::other(format!("it kept disappearing{last}")))
 }
 
 /// Writes a just-published segment's cache file, so that no first query builds it: copied from
@@ -150,28 +153,54 @@ fn copy_in(src: &Path, path: &Path) -> io::Result<()> {
     fs::rename(&tmp.0, path)
 }
 
+/// Creates the temporary file `path`.
+fn create_temp(path: &Path) -> io::Result<File> {
+    File::create(path).map_err(|e| vanished(path, e))
+}
+
+/// `e`, from adding `path` to its directory, as NotFound (the directory vanishing, which `ensure`
+/// retries) when it is EINVAL and the directory is gone: APFS fails `open(O_CREAT)` and `rename`
+/// with EINVAL, not ENOENT, in a directory being removed (another backend's sweep).
+fn vanished(path: &Path, e: io::Error) -> io::Error {
+    const EINVAL: i32 = 22; // macOS, Linux and the BSDs alike
+    match path.parent() {
+        Some(dir) if e.raw_os_error() == Some(EINVAL) && !dir.exists() => io::Error::new(io::ErrorKind::NotFound, format!("its directory vanished ({e})")),
+        _ => e,
+    }
+}
+
+/// `r`'s error prefixed with the step that failed, its kind kept (`ensure` retries on some kinds).
+fn at<T>(step: &str, r: io::Result<T>) -> io::Result<T> {
+    r.map_err(|e| io::Error::new(e.kind(), format!("{step}: {e}")))
+}
+
 /// Copies the segment's pages into a temporary file, checks it, syncs it, renames it into place.
 fn build(rel: &PgRelation, e: &SegmentEntry, path: &Path) -> io::Result<()> {
-    fs::create_dir_all(path.parent().expect("a file in a directory"))?;
+    at("create the directory", fs::create_dir_all(path.parent().expect("a file in a directory")))?;
     // removed however the build ends (a cancel unwinds through here), unless it was renamed
     let temp = Temp::beside(path);
     let tmp = &temp.0;
     (|| {
-        let mut w = Crc(BufWriter::new(File::create(&tmp)?), crc32fast::Hasher::new());
+        let mut w = Crc(BufWriter::new(at("create", create_temp(tmp))?), crc32fast::Hasher::new());
         match copy_chain(rel, &e.chain, Kind::Segment, &mut w) {
-            Ok(r) => r?,
+            Ok(r) => at("write", r)?,
             Err(stamp) => stamp_mismatch_error(stamp),
         }
-        w.flush()?;
+        at("write", w.flush())?;
         let crc = w.1.finalize();
-        let file = w.0.into_inner().map_err(|e| e.into_error())?;
+        let file = at("write", w.0.into_inner().map_err(|e| e.into_error()))?;
         if crc != e.header_crc {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "the pages' bytes differ from what was written"));
         }
-        Segment::open(&tmp)?.verify()?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)
+        at("verify", at("map", Segment::open(&tmp))?.verify())?;
+        at("sync", file.sync_all())?;
+        at("rename", rename_into(tmp, path))
     })()
+}
+
+/// Renames the finished temporary file `tmp` to `path`, beside it.
+fn rename_into(tmp: &Path, path: &Path) -> io::Result<()> {
+    fs::rename(tmp, path).map_err(|e| vanished(path, e))
 }
 
 /// The CRC32 of a cache file's bytes, if it exists (for `bitbm25.verify`).
@@ -247,4 +276,45 @@ fn running(pid: i32) -> bool {
 unsafe extern "C" {
     #[link_name = "kill"]
     fn libc_kill(pid: i32, sig: i32) -> i32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::Arc;
+
+    /// Another backend's sweep removes an index's cache directory (a relation it can't see: one
+    /// another transaction hasn't committed) while this backend creates its temporary file there
+    /// or renames it into place. APFS fails either with EINVAL, not ENOENT, and the query raised
+    /// 58030 (`could not build bitbm25 cache file`, os error 22: `create`, then `rename`). Both
+    /// must read as the directory vanishing (NotFound), which `ensure` retries.
+    #[test]
+    fn create_in_a_vanishing_directory_reads_as_not_found() {
+        let dir = std::env::temp_dir().join(format!("bitbm25-vanishing-{}", std::process::id()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let sweeper = std::thread::spawn({
+            let (dir, stop) = (dir.clone(), stop.clone());
+            move || {
+                while !stop.load(Relaxed) {
+                    let _ = fs::remove_dir_all(&dir);
+                }
+            }
+        });
+        let (mut vanished, mut other) = (0, Vec::new());
+        for i in 0..20_000 {
+            let _ = fs::create_dir_all(&dir);
+            let tmp = dir.join(format!("3-{i}.seg.tmp"));
+            match create_temp(&tmp).and_then(|_| rename_into(&tmp, &dir.join(format!("3-{i}.seg")))) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => vanished += 1,
+                Err(e) => other.push(e),
+            }
+        }
+        stop.store(true, Relaxed);
+        sweeper.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(other.is_empty(), "{} creates failed otherwise, the first: {:?}", other.len(), other.first());
+        assert!(vanished > 0, "the sweep never removed the directory under a create: the race wasn't run");
+    }
 }

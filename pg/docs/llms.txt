@@ -73,7 +73,7 @@
 - [json-path-not-indexed](errors/json-path-not-indexed.md): `==>` on a jsonb path past the index's discovery limits (depth 20, 1,000 paths)
 - [keyword-citext](errors/keyword-citext.md): A citext column under bitbm25_keyword_ops
 - [leaf-unbound](errors/leaf-unbound.md): bitbm25.leaf called outside the quals of the scan the planner wrote it into
-- [leaves-on-several-indexes](errors/leaves-on-several-indexes.md): Retired: a query over several indexes now plans a matcher scan
+- [leaves-on-several-indexes](errors/leaves-on-several-indexes.md): Retired: a query over several indexes now plans one scan over them
 - [matcher-scan-disabled](errors/matcher-scan-disabled.md): A ==> sits under OR beside a restriction the index doesn't evaluate (or only inside such a restriction), so every row may match, and bitbm25
 - [merge-memory-budget](errors/merge-memory-budget.md): A segment merge needs more memory than maintenance_work_mem
 - [metapage-full](errors/metapage-full.md): Too many page claims of writers that died are still recorded on the metapage
@@ -81,10 +81,6 @@
 - [mlt-terms-dropped](errors/mlt-terms-dropped.md): A NOTICE: `more_like_this` dropped selected terms that no word of the document reproduces through the field's search analyzer
 - [not-a-bitbm25-index](errors/not-a-bitbm25-index.md): A bitbm25 function was given a relation that is not a bitbm25 index
 - [not-supported-yet](errors/not-supported-yet.md): A construct a later version of pg_bitbm25 adds
-- [numeric-needs-typmod](errors/numeric-needs-typmod.md): A numeric column without numeric(p,s)
-- [numeric-too-wide](errors/numeric-too-wide.md): A numeric column wider than 38 digits
-- [numrange-too-wide](errors/numrange-too-wide.md): A numrange bound with more than the 38 digits an index stores
-- [numrange-unsupported](errors/numrange-unsupported.md): A numrange column the index can't cover
 - [operator-without-index](errors/operator-without-index.md): `==>` is only answered by a bitbm25 index scan: the column has no bitbm25 index, a partial index doesn't cover the query, or `==>` was used outside a WHERE clause
 - [option-invalid](errors/option-invalid.md): An index option was given a value outside its set, or options that don't combine (a stemmer with case_folding = 'preserve')
 - [option-unsupported](errors/option-unsupported.md): A TIN index option or value that pg_bitbm25 doesn't support yet
@@ -95,7 +91,7 @@
 - [query-canceled](errors/query-canceled.md): The statement was canceled or timed out while the engine ran
 - [query-syntax](errors/query-syntax.md): The TINQL query text doesn't parse
 - [query-too-deep](errors/query-too-deep.md): The query nests parentheses deeper than the engine allows
-- [query-too-many-leaves](errors/query-too-many-leaves.md): More than 4,096 `==>` leaves on one table, or a tie-breaking dis-max nested three deep
+- [query-too-many-leaves](errors/query-too-many-leaves.md): More than 4,096 `==>` leaves on one table, a tie-breaking dis-max nested three deep, or more than 256 indexes for one scan
 - [query-too-many-patterns](errors/query-too-many-patterns.md): Too many wildcard or fuzzy patterns in one query
 - [query-too-many-terms](errors/query-too-many-terms.md): The query expands to more terms than the engine allows
 - [query-unsupported](errors/query-unsupported.md): A query shape pg_bitbm25 doesn't plan yet (a partitioned table, TABLESAMPLE, ON CONFLICT)

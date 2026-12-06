@@ -26,6 +26,8 @@ One entry per leaf of the scan's predicate, in its order: a constant-score leaf 
 
 Under row-level security, the statistics computed over every row (`df`, `n`, `avglen` and `idf`) are null, and the top level has `"hidden": "row-level security"`, as in `explain_query`. The row's own `tf` and `length`, the weights, `k1`, `b`, each `contribution`, the sums and the score stay. A term's `contribution` is shown because `bitbm25.score` of a query of that term alone returns the same number, so hiding it would protect nothing.
 
+It keeps its table's scan on the one index's own plan, off the plans that combine indexes (intersect, union, bitmap sources); with `==>` on several bitbm25 indexes it is refused (`query-unsupported`).
+
 ## Example
 
 ```sql

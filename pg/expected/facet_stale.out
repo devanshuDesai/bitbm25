@@ -139,6 +139,90 @@ injection_points_detach
 (1 row)
 
 
+starting permutation: s2_delete_c0 s1_count_fa s2_vacuum_fa s3_wake s1_work s1_truth_fa
+test_count_passes|test_heap_fetches
+-----------------+-----------------
+                0|                0
+(1 row)
+
+step s2_delete_c0: DELETE FROM fa WHERE cat = 'c0';
+step s1_count_fa: SELECT cat, count(*) FROM fa WHERE body ==> 'apple' GROUP BY cat ORDER BY cat; <waiting ...>
+step s2_vacuum_fa: VACUUM fa;
+step s3_wake: SELECT injection_points_wakeup('bitbm25-count-before-vm');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s1_count_fa: <... completed>
+cat|count
+---+-----
+c1 |  400
+c2 |  400
+c3 |  400
+c4 |  400
+(4 rows)
+
+step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches;
+full_counts|heap_fetches
+-----------+------------
+          1|           0
+(1 row)
+
+step s1_truth_fa: SELECT cat, count(*), count(DISTINCT v), bitbm25.facet(v, 3) FROM (SELECT * FROM fa WHERE body ==> 'apple' OFFSET 0) s GROUP BY cat ORDER BY cat;
+cat|count|count|facet                                                                                                                  
+---+-----+-----+-----------------------------------------------------------------------------------------------------------------------
+c1 |  400|    7|{"null": 0, "other": 228, "buckets": [{"key": "1", "count": 58}, {"key": "0", "count": 57}, {"key": "2", "count": 57}]}
+c2 |  400|    7|{"null": 0, "other": 228, "buckets": [{"key": "2", "count": 58}, {"key": "0", "count": 57}, {"key": "1", "count": 57}]}
+c3 |  400|    7|{"null": 0, "other": 228, "buckets": [{"key": "3", "count": 58}, {"key": "0", "count": 57}, {"key": "1", "count": 57}]}
+c4 |  400|    7|{"null": 0, "other": 228, "buckets": [{"key": "4", "count": 58}, {"key": "0", "count": 57}, {"key": "1", "count": 57}]}
+(4 rows)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: s2_delete_c0 s1_facet_fa s2_vacuum_fa s3_wake s1_work s1_truth_facet_fa
+test_count_passes|test_heap_fetches
+-----------------+-----------------
+                0|                0
+(1 row)
+
+step s2_delete_c0: DELETE FROM fa WHERE cat = 'c0';
+step s1_facet_fa: SELECT bitbm25.facet(cat), bitbm25.facet(v, 3) FROM fa WHERE body ==> 'apple'; <waiting ...>
+step s2_vacuum_fa: VACUUM fa;
+step s3_wake: SELECT injection_points_wakeup('bitbm25-count-before-vm');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s1_facet_fa: <... completed>
+facet                                                                                                                                                   |facet                                                                                                                     
+--------------------------------------------------------------------------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------
+{"null": 0, "other": 0, "buckets": [{"key": "c1", "count": 400}, {"key": "c2", "count": 400}, {"key": "c3", "count": 400}, {"key": "c4", "count": 400}]}|{"null": 0, "other": 913, "buckets": [{"key": "1", "count": 229}, {"key": "2", "count": 229}, {"key": "3", "count": 229}]}
+(1 row)
+
+step s1_work: SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches;
+full_counts|heap_fetches
+-----------+------------
+          1|           0
+(1 row)
+
+step s1_truth_facet_fa: SELECT bitbm25.facet(cat), bitbm25.facet(v, 3) FROM (SELECT * FROM fa WHERE body ==> 'apple' OFFSET 0) s;
+facet                                                                                                                                                   |facet                                                                                                                     
+--------------------------------------------------------------------------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------
+{"null": 0, "other": 0, "buckets": [{"key": "c1", "count": 400}, {"key": "c2", "count": 400}, {"key": "c3", "count": 400}, {"key": "c4", "count": 400}]}|{"null": 0, "other": 913, "buckets": [{"key": "1", "count": 229}, {"key": "2", "count": 229}, {"key": "3", "count": 229}]}
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
 starting permutation: s2_delete_fm s1_all_fm s2_vacuum_fm s3_wake s1_work s1_truth_fm s2_segments
 test_count_passes|test_heap_fetches
 -----------------+-----------------

@@ -5,6 +5,8 @@ pub(crate) mod cost;
 pub(crate) mod count;
 pub(crate) mod exec;
 pub(crate) mod matcher;
+pub(crate) mod multi;
+pub(crate) mod multi_exec;
 pub(crate) mod plan;
 pub(crate) mod pred;
 pub(crate) mod shape;

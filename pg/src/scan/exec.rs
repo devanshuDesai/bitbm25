@@ -46,6 +46,8 @@ enum Mode {
     Sorted(std::vec::IntoIter<(u64, f32, Vec<Truth>)>),
     /// Every heap row, in batches searched in memory (the tree admits every row).
     Matcher(Box<crate::scan::matcher::Batches>),
+    /// A multi-source plan's candidates, in heap order.
+    Multi(Box<crate::scan::multi_exec::Merge>),
 }
 
 /// A bounded cursor's threshold: the k-th distinct row that passed every qual.
@@ -92,6 +94,9 @@ pub(crate) struct Inner {
     matchers: Vec<Option<bitbm25::Matcher>>,
     /// The leaves' values for the row stored last (None: not evaluated yet), and when it was.
     truths: Vec<Option<Truth>>,
+    /// A multi-source union's leaves known not TRUE on that row (its source didn't return it):
+    /// FALSE or UNKNOWN by the row's own field, when asked.
+    not_true: Vec<bool>,
     stored_at: u64,
     threshold: Option<Arc<HostThreshold>>,
     accepted: HashSet<u64>,
@@ -102,6 +107,10 @@ pub(crate) struct Inner {
     slot: *mut pg_sys::TupleTableSlot,
     /// The row just returned and its score.
     pub(crate) last: Option<(u64, Option<f32>)>,
+    /// The last multi-source execution's counts (EXPLAIN ANALYZE runs after the scan ended).
+    multi_done: Option<MultiCounts>,
+    /// The bitmap sources' bitmap quals, initialized (`custom_ps`, by `Source::Bitmap.plan`).
+    children: Vec<*mut pg_sys::PlanState>,
     /// Every returned row's score, by the TID of the tuple returned, when the query uses scores.
     pub(crate) above: Option<HashMap<u64, Option<f32>>>,
     /// Part B's scoring this execution (None: the default score alone).
@@ -295,6 +304,15 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
         let s = node.cast::<ScanState>();
         let cs = (*node).ss.ps.plan.cast::<pg_sys::CustomScan>();
         let private = Private::from_list((*cs).custom_private);
+        // the bitmap sources' index scans: children EXPLAIN shows, run at the scan's start
+        let mut ps = pgrx::PgList::<pg_sys::PlanState>::new();
+        let mut children = Vec::new();
+        for c in pgrx::PgList::<pg_sys::Plan>::from_pg((*cs).custom_plans).iter_ptr() {
+            let st = pg_sys::ExecInitNode(c, estate, eflags);
+            ps.push(st);
+            children.push(st);
+        }
+        (*node).custom_ps = ps.into_pg();
         if eflags & pg_sys::EXEC_FLAG_EXPLAIN_ONLY as i32 != 0 {
             return; // EXPLAIN without ANALYZE: nothing to open
         }
@@ -338,6 +356,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
             engine_idx: vec![None; n],
             matchers: vec![None; n],
             truths: vec![None; n],
+            not_true: vec![false; n],
             stored_at: 0,
             threshold: None,
             accepted: HashSet::new(),
@@ -345,6 +364,8 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
             in_quals: false,
             slot: std::ptr::null_mut(),
             last: None,
+            multi_done: None,
+            children,
             above,
             scoring: None,
             max_qual,
@@ -610,10 +631,53 @@ impl Inner {
         self.stored_at = STORES.fetch_add(1, Relaxed) + 1;
     }
 
+    /// Stores a multi-source candidate's leaf values (`store`'s rules for unknown leaves and an
+    /// ANY with a NULL element) and which leaves are known not TRUE.
+    fn store_all(&mut self, truths: Vec<Option<Truth>>, not_true: Vec<bool>) {
+        self.truths = truths;
+        self.not_true = not_true;
+        for (i, t) in self.truths.iter_mut().enumerate() {
+            if self.unknown.contains(&(i as u16)) {
+                *t = Some(Truth::Unknown);
+            }
+            if *t == Some(Truth::False) && self.arrays.get(i).copied().flatten() == Some(crate::scan::pred::ArrayState::Elements { null_element: true }) {
+                *t = Some(Truth::Unknown);
+            }
+        }
+        self.stored_at = STORES.fetch_add(1, Relaxed) + 1;
+    }
+
+    /// A leaf known not TRUE on the row in `slot` (spec "Union"): UNKNOWN if the leaf is unknown
+    /// or its indexed expression is NULL on the row, else FALSE; an array leaf by `array_value`.
+    unsafe fn not_true_value(&mut self, i: usize, slot: *mut pg_sys::TupleTableSlot) -> Truth {
+        if self.unknown.contains(&(i as u16)) {
+            return Truth::Unknown;
+        }
+        let leaf = &self.private.tree.leaves[i];
+        match (leaf.array, self.arrays.get(i).copied().flatten()) {
+            // an array evaluated per row: the whole test
+            // SAFETY: as below.
+            (true, None) => unsafe { self.evaluate_array_leaf(i, slot) },
+            (array, state) => {
+                // SAFETY: the scan's expression and context, the row in `slot`.
+                let (_, isnull) = unsafe {
+                    (*self.econtext).ecxt_scantuple = slot;
+                    eval(self.exprs[leaf.key as usize], self.econtext)
+                };
+                match state {
+                    Some(st) if array => crate::scan::pred::array_value(st, false, isnull),
+                    _ if isnull => Truth::Unknown,
+                    _ => Truth::False,
+                }
+            }
+        }
+    }
+
     /// Drops the current row's score and leaf values: it was returned, or failed its quals.
     fn forget_row(&mut self) {
         self.last = None;
         self.truths.iter_mut().for_each(|t| *t = None);
+        self.not_true.iter_mut().for_each(|t| *t = false);
         self.in_quals = false;
     }
 
@@ -942,12 +1006,14 @@ pub(crate) fn engine_pred(
     carets: &[i32],
     estate: *mut pg_sys::EState,
     relation: Option<(pg_sys::Oid, pg_sys::Oid)>,
+    only: Option<u8>,
 ) -> (bitbm25::Pred, BTreeSet<u16>, Vec<Option<usize>>, LeafTexts) {
     let text_of = |i: usize| {
         // SAFETY: an evaluated text datum.
         values[tree.leaves[i].query as usize].map(|(d, _)| unsafe { <&str as FromDatum>::from_polymorphic_datum(d, false, pg_sys::TEXTOID) }.unwrap_or("").to_owned())
     };
-    let unknown: BTreeSet<u16> = tree.leaves.iter().enumerate().filter(|(_, l)| (l.in_tree && values[l.query as usize].is_none()) || Inner::field_of(desc, &l.target).is_none()).map(|(i, _)| i as u16).collect();
+    // (`only`: a multi-source plan's search of one source, whose descriptor holds only its leaves)
+    let unknown: BTreeSet<u16> = tree.leaves.iter().enumerate().filter(|(_, l)| only.is_none_or(|k| l.source == k)).filter(|(_, l)| (l.in_tree && values[l.query as usize].is_none()) || Inner::field_of(desc, &l.target).is_none()).map(|(i, _)| i as u16).collect();
     let empty: BTreeSet<u16> = (0..tree.leaves.len() as u16).filter(|&i| array_state(tree, values, i as usize) == Some(crate::scan::pred::ArrayState::Empty)).collect();
     let null_elem: BTreeSet<u16> = (0..tree.leaves.len() as u16).filter(|&i| array_state(tree, values, i as usize) == Some(crate::scan::pred::ArrayState::Elements { null_element: true })).collect();
     let cand = tree.pred.candidate_with(impure, &unknown, &empty, &null_elem);
@@ -1140,6 +1206,16 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
             }
             return;
         }
+        if inner.private.mode == crate::scan::plan::Mode::Multi {
+            // planning offers part B's scoring no multi-source plan (`multi_paths`): never silently
+            assert!(resolved.is_none(), "bitbm25: a multi-source plan with scoring options");
+            start_multi(heap, estate, inner, parts, desc, schema, impure);
+            mark("multi");
+            if timing.is_some() {
+                pgrx::notice!("bitbm25 timing (us since start, multi): {}", marks.iter().map(|(n, t)| format!("{n} {t}")).collect::<Vec<_>>().join(", "));
+            }
+            return;
+        }
         if !inner.sources.is_empty() {
             // leaves on several indexes (Tasks 16-17): the matcher with one source per index, each
             // searching its own leaves under its own analysis and statistics
@@ -1158,7 +1234,7 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
                     (inner.sources[k - 1], v.all_parts(), d, sc)
                 };
                 let sub = crate::scan::pred::Tree { pred: tree.source_pred(k as u8), leaves: tree.leaves.clone(), residuals: tree.residuals.clone(), implied: Vec::new() };
-                let (pred, u, engine_idx, texts) = engine_pred(&sub, inner.values.as_ref().unwrap(), &desc, &schema, &BTreeSet::new(), &inner.carets, inner.estate, Some((heap_oid, (*index).rd_id)));
+                let (pred, u, engine_idx, texts) = engine_pred(&sub, inner.values.as_ref().unwrap(), &desc, &schema, &BTreeSet::new(), &inner.carets, inner.estate, Some((heap_oid, (*index).rd_id)), Some(k as u8));
                 let mine = |i: usize| tree.leaves[i].source as usize == k;
                 unknown.extend(u.into_iter().filter(|&i| mine(i as usize)));
                 for i in (0..n).filter(|&i| mine(i) && engine_idx[i].is_some()) {
@@ -1183,7 +1259,7 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         let relation = Some(((*inner.heap).rd_id, (*inner.index).rd_id));
         let impure = &impure;
         mark("schema");
-        let (pred, unknown, engine_idx, texts) = engine_pred(&inner.private.tree, inner.values.as_ref().unwrap(), &desc, &schema, impure, &inner.carets, inner.estate, relation);
+        let (pred, unknown, engine_idx, texts) = engine_pred(&inner.private.tree, inner.values.as_ref().unwrap(), &desc, &schema, impure, &inner.carets, inner.estate, relation, None);
         mark("pred");
         (inner.unknown, inner.engine_idx) = (unknown, engine_idx);
         inner.arrays = (0..inner.private.tree.leaves.len()).map(|i| array_state(&inner.private.tree, inner.values.as_ref().unwrap(), i)).collect();
@@ -1255,6 +1331,96 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
     }
 }
 
+/// A multi-source scan's rows read per source, candidates probed, and each bitmap's exact and
+/// lossy pages (EXPLAIN ANALYZE).
+pub(crate) type MultiCounts = (Vec<(u8, u64)>, u64, Vec<(u8, u64, u64)>);
+
+pub(crate) fn multi_counts(inner: &Inner) -> Option<MultiCounts> {
+    match &inner.mode {
+        Some(Mode::Multi(m)) => Some((m.read.clone(), m.probes, m.pages.clone())),
+        _ => inner.multi_done.clone(),
+    }
+}
+
+/// Starts a multi-source scan (spec "Sources and the two plan forms"): each streamed source's
+/// search (`multi::source_pred` through `engine_pred` under its own descriptor, schema and view;
+/// source 0's view is the scan's), the probed sources' statistics when scores are needed, then
+/// the merge.
+#[allow(clippy::too_many_arguments)]
+unsafe fn start_multi(heap: pg_sys::Relation, estate: *mut pg_sys::EState, inner: &mut Inner, parts: Vec<bitbm25::Part>, desc: Arc<Descriptor>, schema: Arc<bitbm25::Schema>, impure: BTreeSet<u16>) {
+    // SAFETY: the scan's open relations and executor state.
+    unsafe {
+        let plan = inner.private.multi.clone().expect("a multi-source plan");
+        let tree = inner.private.tree.clone();
+        let scores = inner.private.score_used();
+        let leaves = inner.leaves_in_quals() || scores;
+        let streamed = plan.streamed(&tree);
+        let probed = if scores { plan.probed(&tree) } else { Vec::new() };
+        let heap_oid = (*inner.heap).rd_id;
+        let (mut searched, mut probes) = (Vec::new(), Vec::new());
+        // top-k (Task 19): a union's streams are each probed for the rows the others return; a
+        // negative weight found here makes it collect and sort instead (ruling 19)
+        let union = matches!(plan.form, crate::scan::multi::Form::Union);
+        let (mut ta_probes, mut negative) = (Vec::new(), false);
+        let mut all: Vec<u8> = streamed.iter().chain(&probed).copied().collect();
+        all.sort();
+        for k in all {
+            let (index, parts, desc, schema, impure) = if k == 0 {
+                (inner.index, parts.clone(), desc.clone(), schema.clone(), impure.clone())
+            } else {
+                // each execution reads the other sources afresh (a rescan's too: ledger round 2)
+                let v = crate::view::open_view(&PgRelation::from_pg(inner.sources[k as usize - 1]));
+                let d = v.desc.clone();
+                let sc = crate::descriptor::engine_schema_of(&d);
+                inner.source_descs[k as usize - 1] = Some((d.clone(), sc.clone()));
+                let imp = if tree.pred.has_json_typed_filter() { v.impure() } else { BTreeSet::new() };
+                (inner.sources[k as usize - 1], v.all_parts(), d, sc, imp)
+            };
+            let pred = if streamed.contains(&k) { crate::scan::multi::source_pred(&tree, k, &plan.form, &plan.sources) } else { tree.source_pred(k) };
+            let sub = crate::scan::pred::Tree { pred, leaves: tree.leaves.clone(), residuals: tree.residuals.clone(), implied: Vec::new() };
+            let (pred, _, engine_idx, texts) = engine_pred(&sub, inner.values.as_ref().unwrap(), &desc, &schema, &impure, &inner.carets, inner.estate, Some((heap_oid, (*index).rd_id)), Some(k));
+            if streamed.contains(&k) {
+                negative |= crate::scan::multi::negative(&pred);
+                if plan.nra && union {
+                    let sub = crate::scan::pred::Tree { pred: tree.source_pred(k), leaves: tree.leaves.clone(), residuals: tree.residuals.clone(), implied: Vec::new() };
+                    let (ppred, _, pidx, ptexts) = engine_pred(&sub, inner.values.as_ref().unwrap(), &desc, &schema, &impure, &inner.carets, inner.estate, Some((heap_oid, (*index).rd_id)), Some(k));
+                    let stats = Search::in_schema(schema.clone(), parts.clone(), ppred.clone()).and_then(|s| s.stats()).unwrap_or_else(|e| ptexts.raise(e));
+                    ta_probes.push(crate::scan::matcher::BatchSource { index, desc: desc.clone(), schema: schema.clone(), pred: ppred, stats, engine_idx: pidx });
+                }
+                let mut search = Search::in_schema(schema, parts, pred).unwrap_or_else(|e| texts.raise(e)).interrupt(crate::diag::engine_interrupt);
+                if scores {
+                    search = search.with_contributions();
+                }
+                if plan.key_source == Some(k) {
+                    search = search.order(inner.private.keys.clone()).unwrap_or_else(|e| texts.raise(e));
+                }
+                searched.push(crate::scan::multi_exec::Searched { src: k, search, engine_idx });
+            } else {
+                let stats = Search::in_schema(schema.clone(), parts, pred.clone()).and_then(|s| s.stats()).unwrap_or_else(|e| texts.raise(e));
+                probes.push(crate::scan::matcher::BatchSource { index, desc, schema, pred, stats, engine_idx });
+            }
+        }
+        // each bitmap source's bitmap, from its index scans (rescanned with the scan)
+        let mut bitmaps = Vec::new();
+        for k in plan.bitmaps() {
+            let crate::scan::multi::Source::Bitmap { plan: at, .. } = &plan.sources[k as usize] else { unreachable!("bitmaps() lists bitmap sources") };
+            let tbm = pg_sys::MultiExecProcNode(inner.children[*at as usize]).cast::<pg_sys::TIDBitmap>();
+            bitmaps.push(crate::scan::multi_exec::bitmap_ids(k, tbm));
+        }
+        inner.unknown = inner.unknown_leaves();
+        let n = tree.leaves.len();
+        inner.engine_idx = vec![None; n];
+        inner.arrays = (0..n).map(|i| array_state(&tree, inner.values.as_ref().unwrap(), i)).collect();
+        let m = match plan.key_source {
+            _ if plan.nra && !negative => crate::scan::multi_exec::top_k(heap, estate, &tree, &plan.form, searched, bitmaps, ta_probes),
+            Some(key) => crate::scan::multi_exec::keyed(heap, estate, &tree, key, searched, bitmaps, probes, leaves, scores),
+            None => crate::scan::multi_exec::merge(heap, estate, &tree, &plan.form, searched, bitmaps, probes, leaves, scores, plan.nra),
+        };
+        inner.multi_done = Some((m.read.clone(), m.probes, m.pages.clone()));
+        inner.mode = Some(Mode::Multi(Box::new(m)));
+    }
+}
+
 #[pg_guard]
 unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::TupleTableSlot {
     // SAFETY: called by ExecScan with our node.
@@ -1276,6 +1442,7 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             // the previous row passed (exec kept what it needed) or failed its quals: nothing of
             // it stays readable
             inner.forget_row();
+            let mut multi_row = None;
             let hit = match inner.mode.as_mut().unwrap() {
                 Mode::Ordered(c) => c.next().map(|h| {
                     let (id, score) = h.unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
@@ -1283,6 +1450,13 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
                 }),
                 Mode::Sorted(it) => it.next(),
                 Mode::Matcher(b) => b.next(),
+                Mode::Multi(m) => match m.next() {
+                    Some(r) => {
+                        multi_row = Some((r.truths, r.not_true));
+                        Some((r.id, r.score, Vec::new()))
+                    }
+                    None => None,
+                },
             };
             let Some((id, score, leaves)) = hit else {
                 return pg_sys::ExecClearTuple(slot);
@@ -1316,7 +1490,9 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
                 }
                 let score = inner.private.score_used().then_some(score);
                 inner.last = Some((returned, score)); // the quals see it; `exec` keeps it once they pass
-                if keep_leaves {
+                if let Some((truths, not_true)) = multi_row {
+                    inner.store_all(truths, not_true);
+                } else if keep_leaves {
                     inner.store(&leaves);
                 }
                 (inner.in_quals, inner.slot) = (true, slot); // ExecScan runs the quals next
@@ -1418,6 +1594,9 @@ unsafe extern "C-unwind" fn end(node: *mut pg_sys::CustomScanState) {
     // SAFETY: our node; its state is freed once (here, or by the memory callback if never ended).
     unsafe {
         let s = node.cast::<ScanState>();
+        for c in pgrx::PgList::<pg_sys::PlanState>::from_pg((*node).custom_ps).iter_ptr() {
+            pg_sys::ExecEndNode(c);
+        }
         if (*s).inner.is_null() {
             return;
         }
@@ -1449,6 +1628,10 @@ unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {
             if let Some(Mode::Matcher(b)) = &mut inner.mode {
                 b.close();
             }
+            // a top-k or keyed scan counts its reads as it goes: keep the last scan's
+            if let Some(Mode::Multi(_)) = &inner.mode {
+                inner.multi_done = multi_counts(inner);
+            }
             (inner.mode, inner.values, inner.desc, inner.threshold, inner.scoring) = (None, None, None, None, None);
             inner.source_descs.iter_mut().for_each(|d| *d = None);
             // each execution's values in a context reset at the next rescan
@@ -1462,6 +1645,15 @@ unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {
             inner.accepted.clear();
             if let Some(m) = &mut inner.above {
                 m.clear();
+            }
+        }
+        // the bitmap sources' index scans start over too (as a BitmapOr's children do)
+        for c in pgrx::PgList::<pg_sys::PlanState>::from_pg((*node).custom_ps).iter_ptr() {
+            if !(*node).ss.ps.chgParam.is_null() {
+                pg_sys::UpdateChangedParamSet(c, (*node).ss.ps.chgParam);
+            }
+            if (*c).chgParam.is_null() {
+                pg_sys::ExecReScan(c);
             }
         }
         pg_sys::ExecScanReScan(&mut (*node).ss);
@@ -1646,10 +1838,11 @@ pub(crate) fn leaf(s: i64, i: i32) -> Option<bool> {
     let t = match inner.truths[i] {
         Some(t) => t,
         None => {
-            // a leaf outside the engine's tree: tested on the row the scan returned
+            // a leaf outside the engine's tree: tested on the row the scan returned (a union
+            // source's leaf known not TRUE there: only FALSE or UNKNOWN is left to tell)
             let slot = inner.slot;
             // SAFETY: the scan's own slot, holding the row its quals are running on.
-            let t = unsafe { inner.evaluate_leaf(i, slot) };
+            let t = unsafe { if inner.not_true.get(i) == Some(&true) { inner.not_true_value(i, slot) } else { inner.evaluate_leaf(i, slot) } };
             inner.truths[i] = Some(t);
             t
         }

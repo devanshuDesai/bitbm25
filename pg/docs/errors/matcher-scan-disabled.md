@@ -10,7 +10,7 @@ the matcher scan is turned off, and the index can't narrow this query
 
 ## Causes
 
-bitbm25.enable_matcher_scan is off, and either a ==> sits under OR beside a restriction the index doesn't evaluate (or only inside such a restriction), so every row may match, or the query's ==> predicates need several bitbm25 indexes (no one index holds every column searched): a query over several indexes runs as a matcher scan.
+bitbm25.enable_matcher_scan is off, and either a ==> sits under OR beside a restriction the index doesn't evaluate (or only inside such a restriction), so every row may match, or the query's ==> predicates need several bitbm25 indexes (no one index holds every column searched) in a tree that neither intersects nor unites them: such a query runs as a matcher scan.
 
 ## Diagnose
 

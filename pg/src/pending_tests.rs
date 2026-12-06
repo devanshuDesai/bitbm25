@@ -59,6 +59,8 @@ mod tests {
     /// Ordered, unordered and count results for `q` equal the oracle's.
     fn check(q: &str, dead: &[&str]) {
         let want = oracle(q, dead);
+        // the ordered scan's order (ties by id), not a Sort's (ruling 23)
+        Spi::run("SET enable_sort = off").unwrap();
         let top = run(&format!("SELECT ctid, bitbm25.score(ctid) AS score FROM t WHERE body ==> '{q}' ORDER BY bitbm25.score(ctid) DESC LIMIT 10"));
         bitbm25::oracle::check_ranking(&top, &want, 10).unwrap_or_else(|e| panic!("{q}: {e}"));
         let mut all: Vec<u64> = run(&format!("SELECT ctid, 0::real AS score FROM t WHERE body ==> '{q}'")).into_iter().map(|h| h.0).collect();

@@ -46,12 +46,6 @@ pub(crate) unsafe fn text_array(d: pg_sys::Datum) -> Vec<String> {
     unsafe { pgrx::Array::<&str>::from_polymorphic_datum(d, false, pg_sys::TEXTARRAYOID) }.map(|a| a.iter().flatten().map(str::to_owned).collect()).unwrap_or_default()
 }
 
-/// `numeric_out`'s text of a numeric datum at the column's scale `scale`, as a Decimal (a stored
-/// value always is exact at its column's scale).
-fn decimal_of(text: &str, scale: i16) -> Decimal {
-    rescale(text, scale).unwrap_or_else(|| row_error(format!("numeric {text} isn't at its column's scale {scale}")))
-}
-
 /// `numeric_out`'s text as a Decimal at `scale`, or None when it isn't exactly representable
 /// there (a digit below the scale, or more than i128 holds).
 pub(crate) fn rescale(text: &str, scale: i16) -> Option<Decimal> {
@@ -82,25 +76,13 @@ pub(crate) fn rescale(text: &str, scale: i16) -> Option<Decimal> {
     Some(Decimal::Finite { digits: if neg { -v } else { v }, scale })
 }
 
-/// `numeric_out`'s text as a Decimal at its own display scale (a numrange bound: plan ruling A10,
-/// the one place a wider Decimal would plug in), or Err with its digit count when it has more
-/// than the 38 significant digits an index stores (leading zeros aren't digits; trailing ones
-/// at the display scale are).
-pub(crate) fn numeric_any(text: &str) -> Result<Decimal, usize> {
-    match text {
-        "NaN" => return Ok(Decimal::NaN),
-        "Infinity" => return Ok(Decimal::PosInf),
-        "-Infinity" => return Ok(Decimal::NegInf),
-        _ => {}
-    }
-    let (neg, body) = text.strip_prefix('-').map_or((false, text), |b| (true, b));
-    let (int, frac) = body.split_once('.').unwrap_or((body, ""));
-    let digits = format!("{int}{frac}");
-    let n = digits.trim_start_matches('0').len();
-    // (Postgres's display scale is at most 16383: it always fits an i16)
-    match (i16::try_from(frac.len()), digits.parse::<i128>()) {
-        (Ok(scale), Ok(v)) if n <= 38 => Ok(Decimal::Finite { digits: if neg { -v } else { v }, scale }),
-        _ => Err(n),
+/// `numeric_out`'s text as a value of numeric kind `kind`: at a `Numeric` column's scale (the
+/// i128 parse first, the narrow path; a wide value past it), at its own display scale for
+/// `NumericAny`; None when it isn't exact there (a digit below the scale).
+fn numeric_at(text: &str, kind: &ColumnKind) -> Option<Value<'static>> {
+    match kind {
+        ColumnKind::Numeric { scale } => rescale(text, *scale).map(Value::Numeric).or_else(|| Value::numeric_from_text(text, Some(*scale))),
+        _ => Value::numeric_from_text(text, None),
     }
 }
 
@@ -111,14 +93,13 @@ unsafe fn numeric_text(d: pg_sys::Datum) -> String {
 }
 
 /// A value datum of type `t` as the engine's value of kind `kind` (a filter's constant), or None
-/// when it can't be represented exactly (a numeric not exact at the column's scale, a numrange
-/// bound over 38 digits): never an error, the planner keeps such a constant to Postgres.
+/// when it can't be represented exactly (a numeric not exact at the column's scale): never an
+/// error, the planner keeps such a constant to Postgres.
 pub(crate) unsafe fn value_exact(d: pg_sys::Datum, t: pg_sys::Oid, kind: &ColumnKind) -> Option<Value<'static>> {
     // SAFETY: a datum of type `t`.
     unsafe {
         match kind {
-            ColumnKind::Numeric { scale } => rescale(&numeric_text(d), *scale).map(Value::Numeric),
-            ColumnKind::NumericAny => numeric_any(&numeric_text(d)).ok().map(Value::Numeric),
+            ColumnKind::Numeric { .. } => numeric_at(&numeric_text(d), kind),
             ColumnKind::Range(inner) => range(d, t, |b, sub| value_exact(b, sub, inner)),
             _ => Some(scalar(d, t, kind)),
         }
@@ -165,18 +146,12 @@ unsafe fn scalar(d: pg_sys::Datum, t: pg_sys::Oid, kind: &ColumnKind) -> Value<'
                 let f = if t == pg_sys::FLOAT4OID { f32::from_bits(d.value() as u32) as f64 } else { f64::from_bits(d.value() as u64) };
                 Value::Float(if f.is_nan() { f64::NAN } else { f })
             }
-            ColumnKind::Numeric { scale } => {
+            ColumnKind::Numeric { .. } | ColumnKind::NumericAny => {
                 // ponytail: through numeric_out's text; read the digit array if the gate's build
                 // check flags numeric-heavy tables
-                Value::Numeric(decimal_of(&numeric_text(d), *scale))
-            }
-            ColumnKind::NumericAny => {
                 let text = numeric_text(d);
-                Value::Numeric(numeric_any(&text).unwrap_or_else(|n| {
-                    crate::diag::Diag::new("numrange-too-wide", PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, format!("numrange bound {text:.40} has {n} digits, more than the 38 a bitbm25 index stores"))
-                        .hint("Index an expression that rounds the bounds, e.g. numrange(round(lower(col), 6), round(upper(col), 6), '[)'), or don't cover the column.")
-                        .raise()
-                }))
+                // (Postgres's own values are always exact at their column's scale)
+                numeric_at(&text, kind).unwrap_or_else(|| row_error(format!("numeric {text:.40} doesn't convert to {kind:?}")))
             }
             ColumnKind::Bool => Value::Bool(d.value() != 0),
             ColumnKind::Uuid => {
@@ -445,7 +420,8 @@ impl OwnedRow {
         }
         for _ in 0..read_varint(r)? {
             let j = read_varint(r)? as usize;
-            *row.values.get_mut(j)? = value_in(r, 0)?;
+            // (a jsonb path's column, past the base columns, holds no numeric, range or array)
+            *row.values.get_mut(j)? = value_in(r, 0, desc.base.columns.get(j).map(|c| &c.kind))?;
         }
         for _ in 0..read_varint(r)? {
             row.impure.push(u16::try_from(read_varint(r)?).ok()?);
@@ -544,13 +520,19 @@ pub(crate) fn value_out(o: &mut Vec<u8>, v: &Value) {
                 value_out(o, v);
             }
         }
-        // never made here: unconstrained numeric columns are refused until piece 7 (Covering)
-        Value::WideNumeric(_) => row_error("a wide numeric value, which no pg_bitbm25 column holds yet".into()),
+        // its text at its display scale (decoded at its column's: `value_in`)
+        Value::WideNumeric(_) => {
+            o.push(14);
+            bytes(o, v.numeric_text().unwrap_or_else(|| row_error(format!("a wide numeric outside Postgres's bounds: {v:.80?}"))).as_bytes())
+        }
         _ => row_error("a value kind the encoding doesn't know".into()),
     }
 }
 
-pub(crate) fn value_in(r: &mut &[u8], depth: u32) -> Option<Value<'static>> {
+/// The value `value_out` wrote, of kind `kind` (an array's element kind for its elements; None for
+/// a jsonb path's column): a wide numeric's text is read at its column's scale (A5's B2). None for
+/// bytes it never writes.
+pub(crate) fn value_in(r: &mut &[u8], depth: u32, kind: Option<&ColumnKind>) -> Option<Value<'static>> {
     if depth > 4 {
         return None;
     }
@@ -575,7 +557,8 @@ pub(crate) fn value_in(r: &mut &[u8], depth: u32) -> Option<Value<'static>> {
         12 => {
             let f = take(r, 1)?[0];
             let flags = RangeFlags { empty: f & 1 != 0, lower_inc: f & 2 != 0, upper_inc: f & 4 != 0, lower_inf: f & 8 != 0, upper_inf: f & 16 != 0 };
-            let (lower, upper) = (value_in(r, depth + 1)?, value_in(r, depth + 1)?);
+            let Some(ColumnKind::Range(inner)) = kind else { return None };
+            let (lower, upper) = (value_in(r, depth + 1, Some(inner))?, value_in(r, depth + 1, Some(inner))?);
             Value::Range(Box::new(RangeValue { lower, upper, flags }))
         }
         13 => {
@@ -583,7 +566,18 @@ pub(crate) fn value_in(r: &mut &[u8], depth: u32) -> Option<Value<'static>> {
             if n > r.len() {
                 return None;
             }
-            Value::Multi(Cow::Owned((0..n).map(|_| value_in(r, depth + 1)).collect::<Option<Vec<_>>>()?))
+            Value::Multi(Cow::Owned((0..n).map(|_| value_in(r, depth + 1, kind)).collect::<Option<Vec<_>>>()?))
+        }
+        14 => {
+            let scale = match kind {
+                Some(ColumnKind::Numeric { scale }) => Some(*scale),
+                Some(ColumnKind::NumericAny) => None,
+                _ => return None,
+            };
+            match Value::numeric_from_text(std::str::from_utf8(read_bytes(r)?).ok()?, scale)? {
+                v @ Value::WideNumeric(_) => v,
+                _ => return None, // (a narrow one is tag 3)
+            }
         }
         _ => return None,
     })

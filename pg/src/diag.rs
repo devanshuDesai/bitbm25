@@ -288,8 +288,8 @@ pub(crate) const ENGINE_IDS: &[(&str, &str, PgSqlErrorCode, &str)] = {
         ("collection-locked", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
         // a span whose expanded children regroup differently: an engine bug
         ("internal-span-groups", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
-        // the descriptor never builds a bare NumericAny or a range of ranges, nor recognition a key
-        // the engine can't group by
+        // the descriptor never builds a range of ranges, nor recognition a key the engine can't
+        // group by
         ("column-kind-unsupported", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
         ("group-key-unsupported", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
         // fallbacks: the aggregate scan raises both with their own SQLSTATEs and HINTs

@@ -107,43 +107,29 @@ mod tests {
         assert_eq!((r.lower, r.upper), (dec(-15, 1), dec(0, 3)), "a zero keeps its scale");
     }
 
+    /// An unconstrained numeric's text at its own display scale (`Value::numeric_from_text(t, None)`):
+    /// narrow where an i128 holds its digits there, wide past it (Task 17).
     #[pg_test]
     fn numeric_any_text() {
-        use crate::row::numeric_any;
-        assert_eq!(numeric_any("1.50"), Ok(Decimal::Finite { digits: 150, scale: 2 }));
-        assert_eq!(numeric_any("-0.001"), Ok(Decimal::Finite { digits: -1, scale: 3 }));
-        assert_eq!(numeric_any("0.000"), Ok(Decimal::Finite { digits: 0, scale: 3 }));
-        assert_eq!(numeric_any("NaN"), Ok(Decimal::NaN));
-        assert_eq!(numeric_any("-Infinity"), Ok(Decimal::NegInf));
-        assert_eq!(numeric_any("Infinity"), Ok(Decimal::PosInf));
-        assert_eq!(numeric_any(&"9".repeat(38)), Ok(Decimal::Finite { digits: 10i128.pow(38) - 1, scale: 0 }));
-        assert_eq!(numeric_any(&"9".repeat(39)), Err(39));
-        assert_eq!(numeric_any(&format!("1.{}", "0".repeat(38))), Err(39), "digits at the display scale");
-        assert_eq!(numeric_any(&format!("-0.{}1", "0".repeat(40))), Ok(Decimal::Finite { digits: -1, scale: 41 }), "leading zeros aren't digits");
+        let any = |t: &str| Value::numeric_from_text(t, None);
+        assert_eq!(any("1.50"), Some(dec(150, 2)));
+        assert_eq!(any("-0.001"), Some(dec(-1, 3)));
+        assert_eq!(any("0.000"), Some(dec(0, 3)));
+        assert_eq!(any("NaN"), Some(Value::Numeric(Decimal::NaN)));
+        assert_eq!(any("-Infinity"), Some(Value::Numeric(Decimal::NegInf)));
+        assert_eq!(any("Infinity"), Some(Value::Numeric(Decimal::PosInf)));
+        assert_eq!(any(&"9".repeat(38)), Some(dec(10i128.pow(38) - 1, 0)));
+        assert_eq!(any(&format!("1.{}", "0".repeat(38))), Some(dec(10i128.pow(38), 38)), "39 digits an i128 holds");
+        for t in ["9".repeat(39), format!("1.{}", "0".repeat(39))] {
+            let v = any(&t).unwrap();
+            assert!(matches!(v, Value::WideNumeric(_)), "{t}: digits at the display scale");
+            assert_eq!(v.numeric_text().unwrap(), t);
+        }
+        assert_eq!(any(&format!("-0.{}1", "0".repeat(40))), Some(dec(-1, 41)), "leading zeros aren't digits");
     }
 
-    #[pg_test]
-    fn numrange_too_wide_refused() {
-        Spi::run("CREATE TABLE r (body text, nr numrange); CREATE INDEX r_idx ON r USING bitbm25 (body, nr); INSERT INTO r VALUES ('a', '[1,2)')").unwrap();
-        let f = fields("INSERT INTO r VALUES ('x', '[123456789012345678901234567890123456789,)')");
-        assert_eq!(f[0], "22003", "{f:?}");
-        assert_eq!(f[1], "numrange bound 123456789012345678901234567890123456789 has 39 digits, more than the 38 a bitbm25 index stores");
-        assert!(f[3].starts_with("Index an expression that rounds the bounds") && f[3].ends_with("See bitbm25 error numrange-too-wide."), "{f:?}");
-        let f = fields(&format!("INSERT INTO r VALUES ('x', '[1,1{})')", "0".repeat(60)));
-        assert_eq!(f[1], format!("numrange bound 1{} has 61 digits, more than the 38 a bitbm25 index stores", "0".repeat(39)), "the bound's text cut at 40 characters");
-        assert_eq!(count("SELECT count(*) FROM r"), 1, "the heap rows were not inserted");
-    }
-
-    #[pg_test]
-    fn numrange_build_refuses_wide() {
-        Spi::run("CREATE TABLE r (body text, nr numrange); INSERT INTO r VALUES ('a', '[1,2)'), ('x', '[123456789012345678901234567890123456789,)')").unwrap();
-        let f = fields("CREATE INDEX r_idx ON r USING bitbm25 (body, nr)");
-        assert_eq!(f[0], "22003", "{f:?}");
-        assert!(f[3].ends_with("See bitbm25 error numrange-too-wide."), "{f:?}");
-    }
-
-    /// A constant the index can't hold (a bound over 38 digits) raises nothing and is decided by
-    /// Postgres: the count path never takes it.
+    /// A wide constant is exact in the index (Task 17): the count path takes it, as Postgres
+    /// counts.
     #[pg_test]
     fn numrange_wide_constant_counts_exactly() {
         Spi::run(
@@ -152,7 +138,9 @@ mod tests {
         )
         .unwrap();
         for w in ["nr && '[1e50,2e50)'", "nr @> 1e50", "nr && (SELECT '[1e50,2e50)'::numrange)", "nr && '(,1e50)'", "nr @> 3.50", "nr && '[2.25,4.0]'", "nr <@ '[0,1e50)'"] {
-            let direct = count(&format!("SELECT count(*) FROM r WHERE body ==> 'apple' AND {w}"));
+            let sql = format!("SELECT count(*) FROM r WHERE body ==> 'apple' AND {w}");
+            assert!(plan_of(&sql).contains("bitbm25 count"), "where {w}: {}", plan_of(&sql));
+            let direct = count(&sql);
             let fenced = count(&format!("SELECT count(*) FROM (SELECT * FROM r WHERE body ==> 'apple' AND {w} OFFSET 0) s"));
             let heap = count(&format!("SELECT count(*) FROM (SELECT * FROM r WHERE body = 'apple' AND {w} OFFSET 0) s"));
             assert_eq!((direct, fenced), (heap, heap), "where {w}");
@@ -283,26 +271,49 @@ mod tests {
     /// `p` and `NOT (p)` over `ar` through the index (the count scan, which has no heap recheck,
     /// and the row scan) equal Postgres's evaluation over a fenced row scan.
     fn equal_fenced(p: &str) {
-        for w in [p.to_string(), format!("NOT ({p})")] {
-            let direct = format!("SELECT count(*) FROM ar WHERE body ==> 'x' AND {w}");
-            let plan = plan_of(&direct);
-            assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "where {w}: not pushed whole: {plan}");
-            let fenced = format!("FROM (SELECT * FROM ar WHERE body ==> 'x' OFFSET 0) s WHERE {w}");
-            assert_eq!(count(&direct), count(&format!("SELECT count(*) {fenced}")), "count where {w}");
-            assert_eq!(ids(&format!("SELECT id FROM ar WHERE body ==> 'x' AND {w}")), ids(&format!("SELECT id {fenced}")), "ids where {w}");
-        }
+        fenced("ar", p, true)
     }
 
     /// The same for a predicate the index can't hold exactly: never the count scan, and the row
     /// scan (Postgres deciding it from the heap) still equal.
     fn equal_fenced_not_counted(p: &str) {
+        fenced("ar", p, false)
+    }
+
+    /// `p` and `NOT (p)` over table `t`'s rows matching `body ==> 'x'`: `fenced_where`.
+    fn fenced(t: &str, p: &str, counted: bool) {
         for w in [p.to_string(), format!("NOT ({p})")] {
-            let direct = format!("SELECT count(*) FROM ar WHERE body ==> 'x' AND {w}");
-            let plan = plan_of(&direct);
+            fenced_where(t, &w, counted);
+        }
+    }
+
+    /// `w` over table `t`'s rows matching `body ==> 'x'`, through the count scan (`counted`; else
+    /// never it) and the row scan, equals Postgres over a fenced row scan.
+    fn fenced_where(t: &str, w: &str, counted: bool) {
+        let direct = format!("SELECT count(*) FROM {t} WHERE body ==> 'x' AND {w}");
+        let plan = plan_of(&direct);
+        if counted {
+            assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "where {w}: not pushed whole: {plan}");
+        } else {
             assert!(!plan.contains("bitbm25 count"), "where {w}: the count scan: {plan}");
-            let fenced = format!("FROM (SELECT * FROM ar WHERE body ==> 'x' OFFSET 0) s WHERE {w}");
-            assert_eq!(count(&direct), count(&format!("SELECT count(*) {fenced}")), "count where {w}");
-            assert_eq!(ids(&format!("SELECT id FROM ar WHERE body ==> 'x' AND {w}")), ids(&format!("SELECT id {fenced}")), "ids where {w}");
+        }
+        let fenced = format!("FROM (SELECT * FROM {t} WHERE body ==> 'x' OFFSET 0) s WHERE {w}");
+        assert_eq!(count(&direct), count(&format!("SELECT count(*) {fenced}")), "count where {w}");
+        assert_eq!(ids(&format!("SELECT id FROM {t} WHERE body ==> 'x' AND {w}")), ids(&format!("SELECT id {fenced}")), "ids where {w}");
+    }
+
+    /// `ORDER BY order LIMIT` (both limits) over table `t` through the scan's sort (EXPLAIN's `Sort
+    /// Keys: keys`) equals the fenced sort: ids and `col`'s text.
+    fn sorted_fenced(t: &str, order: &str, col: &str, keys: &str) {
+        // the shape, not the price: a Sort over the row scan, priced in heap order (ruling 23),
+        // competes with the scan's sort on a small unvacuumed table (as `facets_beside_top_k`)
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
+        for limit in [7, 40] {
+            let direct = format!("SELECT id, {col}::text AS shown FROM {t} WHERE body ==> 'x' ORDER BY {order} LIMIT {limit}");
+            let plan = plan_of(&direct);
+            assert!(plan.contains(&format!("Sort Keys: {keys}")), "{order}: {plan}");
+            let rows = |sql: &str| -> Vec<(i32, Option<String>)> { Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<String>(2).unwrap())).collect()) };
+            assert_eq!(rows(&direct), rows(&format!("SELECT id, {col}::text AS shown FROM (SELECT * FROM {t} WHERE body ==> 'x' OFFSET 0) s ORDER BY {order} LIMIT {limit}")), "{order} LIMIT {limit}");
         }
     }
 
@@ -436,34 +447,30 @@ mod tests {
             ("dr, id", "dr", "dr, id"),
             ("i8r DESC NULLS LAST, id", "i8r", "i8r DESC, id"),
         ] {
-            for limit in [7, 40] {
-                let direct = format!("SELECT id, {col}::text AS shown FROM ar WHERE body ==> 'x' ORDER BY {order} LIMIT {limit}");
-                let plan = plan_of(&direct);
-                assert!(plan.contains(&format!("Sort Keys: {keys}")), "{order}: {plan}");
-                let rows = |sql: &str| -> Vec<(i32, Option<String>)> { Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<String>(2).unwrap())).collect()) };
-                assert_eq!(rows(&direct), rows(&format!("SELECT id, {col}::text AS shown FROM (SELECT * FROM ar WHERE body ==> 'x' OFFSET 0) s ORDER BY {order} LIMIT {limit}")), "{order} LIMIT {limit}");
-            }
+            sorted_fenced("ar", order, col, keys);
         }
     }
 
+    /// A numrange constant of any precision is in the tree, not residual (Task 17).
     #[pg_test]
-    fn numrange_wide_constant_residual() {
+    fn numrange_wide_constant_pushed() {
         fill_ar();
         let w = "nr @> 1234567890123456789012345678901234567890::numeric";
-        assert_eq!(tree(&format!("SELECT id FROM ar WHERE body ==> 'x' AND {w}")), "And(Leaf 0, Residual(NumericConstantNotAtScale))");
-        let p = plan_of(&format!("SELECT id FROM ar WHERE body ==> 'x' AND {w}"));
-        assert!(p.contains("numeric constant not representable in the index (not at the column's scale, or over 38 digits)"), "{p}");
-        equal_fenced_not_counted(w);
+        assert!(!tree(&format!("SELECT id FROM ar WHERE body ==> 'x' AND {w}")).contains("Residual"), "{}", tree(&format!("SELECT id FROM ar WHERE body ==> 'x' AND {w}")));
+        equal_fenced(w);
     }
 
+    /// A numeric array's constant not at the column's scale keeps the count path away; a numrange
+    /// value always converts (its bounds at their own scale, of any precision: Task 17), a
+    /// parameter's too.
     #[pg_test]
     fn count_path_refuses_inexact_array_and_range_constants() {
         fill_ar();
-        for p in [
-            "1.005 = ANY(na)", "na @> '{1.005}'", "na && (SELECT '{1.005}'::numeric[])", "(SELECT 1.005) = ANY(na)", "2.001 < ALL(na)", "(SELECT 1.00) = ANY(na)",
-            "nr @> 1e50", "lower(nr) < (SELECT 1e50)", "nr && (SELECT '[1e50,2e50)'::numrange)", "nr = '[1e50,2e50)'", "nr -|- '[0,1e40)'", "lower(nr) < (SELECT NULL::numeric)",
-        ] {
+        for p in ["1.005 = ANY(na)", "na @> '{1.005}'", "na && (SELECT '{1.005}'::numeric[])", "(SELECT 1.005) = ANY(na)", "2.001 < ALL(na)", "(SELECT 1.00) = ANY(na)"] {
             equal_fenced_not_counted(p);
+        }
+        for p in ["nr @> 1e50", "lower(nr) < (SELECT 1e50)", "nr && (SELECT '[1e50,2e50)'::numrange)", "nr = '[1e50,2e50)'", "nr -|- '[0,1e40)'", "lower(nr) < (SELECT NULL::numeric)"] {
+            equal_fenced(p);
         }
     }
 
@@ -905,6 +912,27 @@ mod tests {
                 None => assert_eq!(rows(&direct), rows(&fenced), "{select}"),
             }
         }
+        // the [0.5] stand-in for a fraction the final function raises on (or NULL) is a numeric
+        // operand's, whose cast can raise first; an int or float operand's percentile is a count
+        for (select, raises) in [
+            ("percentile_cont(1.5) WITHIN GROUP (ORDER BY f)", true),
+            ("percentile_cont(ARRAY[0.5, 2]) WITHIN GROUP (ORDER BY s)", true),
+            ("percentile_cont(NULL) WITHIN GROUP (ORDER BY i)", false),
+            ("percentile_cont(NULL::float8[]) WITHIN GROUP (ORDER BY b)", false),
+        ] {
+            let direct = format!("SELECT {select} FROM er WHERE body ==> 'x'");
+            assert!(aggs_of(&direct).starts_with("[Count(Some("), "{select}: {}", aggs_of(&direct));
+            let fenced = format!("SELECT {select} FROM (SELECT * FROM er WHERE body ==> 'x' OFFSET 0) s");
+            match raises {
+                true => assert_eq!(fields(&direct)[..2], fields(&fenced)[..2], "{select}"),
+                false => assert_eq!(rows(&direct), rows(&fenced), "{select}"),
+            }
+        }
+    }
+
+    /// The engine aggregates `sql`'s aggregate scan is planned with.
+    fn aggs_of(sql: &str) -> String {
+        Spi::get_one::<String>(&format!("SELECT bitbm25.test_aggs({})", pgrx::spi::quote_literal(sql))).unwrap().unwrap_or_default()
     }
 
     /// Moments are Postgres's digits (A9): the state serialized as its deserializer reads it and
@@ -996,8 +1024,9 @@ mod tests {
         )
         .unwrap();
         // a collect of every row is over the estimate; its top three slice holds three rows (the
-        // run's budget, 1 MB, holds the rows' visibility, 24 bytes each, but not every id)
-        Spi::run("SET LOCAL work_mem = '256kB'").unwrap();
+        // estimate holds the rows' visibility, 24 bytes each on these pages not all-visible, but
+        // not every id beside it)
+        Spi::run("SET LOCAL work_mem = '1MB'").unwrap();
         let plan = plan_of("SELECT array_agg(id) FROM mb WHERE body ==> 'x'");
         assert!(plan.contains("Aggregate Not Pushed Down: estimated state of "), "{plan}");
         let top = "SELECT (array_agg(id ORDER BY id DESC))[1:3] FROM mb WHERE body ==> 'x'";
@@ -1008,7 +1037,8 @@ mod tests {
         let plan = plan_of(sql);
         assert!(plan.contains("Aggregate") && !plan.contains("bitbm25 count"), "{plan}");
         assert!(plan.contains("Aggregate Not Pushed Down: estimated state of ") && plan.contains(" bytes exceeds work_mem (aggregate not computed in the index)"), "{plan}");
-        Spi::run("ALTER TABLE mb ALTER id SET (n_distinct = 1); ANALYZE mb").unwrap();
+        // statistics that lie: one distinct id, every page all-visible (the map's bits lost since)
+        Spi::run("ALTER TABLE mb ALTER id SET (n_distinct = 1); ANALYZE mb; UPDATE pg_class SET relallvisible = relpages WHERE oid = 'mb'::regclass").unwrap();
         let plan = plan_of(sql);
         assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{plan}");
         let f = fields(sql);
@@ -1223,6 +1253,9 @@ mod tests {
     #[pg_test]
     fn facets_beside_top_k() {
         fill_ag();
+        // the shape, not the price: on this unvacuumed table the count's visibility fetches every
+        // match, as the row scan does in heap order (ruling 23), so a Sort over it competes
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
         let same_off = |sql: &str| {
             let on = ordered_rows(sql);
             Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
@@ -1295,5 +1328,412 @@ mod tests {
             assert_eq!(rows(sql), off, "{sql}");
             Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
         }
+    }
+
+    // ---- review fixes ----
+
+    /// `coalesce` over a numeric array key (C1): a constant whose elements are at the column's
+    /// scale is pushed; one written at another scale stays with Postgres, which shows it as
+    /// written (the CoalesceExpr has no typmod).
+    #[pg_test]
+    fn coalesce_numeric_array_constant() {
+        fill_ar();
+        for (c, pushed) in [("'{1.5}'", false), ("'{1.50}'", true), ("'{NaN,NULL,-2.00}'", true), ("'{2.25,1}'", false)] {
+            let select = format!("coalesce(na, {c}), count(*)");
+            let direct = format!("SELECT {select} FROM ar WHERE body ==> 'x' GROUP BY 1");
+            let want = rows(&format!("SELECT {select} FROM (SELECT * FROM ar WHERE body ==> 'x' OFFSET 0) s GROUP BY 1"));
+            assert_eq!(rows(&direct), want, "{c}");
+            let plan = plan_of(&direct);
+            assert_eq!(plan.contains("bitbm25 count"), pushed, "{c}: {plan}");
+            assert!(pushed || plan.contains("(GROUP BY key not computed in the index)"), "{c}: {plan}");
+        }
+    }
+
+    /// The state estimate counts what the engine charges beside the groups (I1): 24 bytes a row
+    /// on pages not all-visible, so an unvacuumed table's aggregate stays with Postgres under a
+    /// small work_mem rather than passing the run's budget (pushed once VACUUM has made the pages
+    /// all-visible: t/008_count.pl); a small one is still pushed.
+    #[pg_test]
+    fn estimate_counts_visibility() {
+        Spi::run(
+            "CREATE TABLE ev (id int, body text, cat text COLLATE \"C\"); INSERT INTO ev SELECT g, 'x', 'c' || (g % 5) FROM generate_series(1, 50000) g;
+             CREATE INDEX ev_idx ON ev USING bitbm25 (body, id, cat bitbm25_keyword_ops); ANALYZE ev;
+             CREATE TABLE es (LIKE ev); INSERT INTO es SELECT * FROM ev WHERE id <= 1000;
+             CREATE INDEX es_idx ON es USING bitbm25 (body, id, cat bitbm25_keyword_ops); ANALYZE es;
+             SET LOCAL work_mem = '64kB'",
+        )
+        .unwrap();
+        let sql = "SELECT cat, count(*), sum(id) FROM ev WHERE body ==> 'x' GROUP BY cat";
+        assert_eq!(rows(sql), rows("SELECT cat, count(*), sum(id) FROM (SELECT * FROM ev WHERE body ==> 'x' OFFSET 0) s GROUP BY cat"));
+        let plan = plan_of(sql);
+        assert!(plan.contains("Aggregate Not Pushed Down: estimated state of ") && !plan.contains("bitbm25 count"), "{plan}");
+        let (got, want) = both("cat, count(*), sum(id)", "es", "body ==> 'x'", "GROUP BY cat");
+        assert_eq!(got, want);
+    }
+
+    /// Without statistics estimate_num_groups guesses (200 groups): the memory check takes the
+    /// input rows for the groups instead (I2), so 100,000 distinct ids stay with Postgres (whose
+    /// HashAggregate spills) rather than passing the run's budget; a small table never analyzed is
+    /// still pushed.
+    #[pg_test]
+    fn no_statistics_groups() {
+        Spi::run(
+            "CREATE TABLE ns (id int, body text); INSERT INTO ns SELECT g, 'x' FROM generate_series(1, 100000) g;
+             CREATE INDEX ns_idx ON ns USING bitbm25 (body, id);
+             CREATE TABLE nt (id int, body text); INSERT INTO nt SELECT g, 'x' FROM generate_series(1, 100) g;
+             CREATE INDEX nt_idx ON nt USING bitbm25 (body, id);
+             SET LOCAL work_mem = '4MB'",
+        )
+        .unwrap();
+        let sql = "SELECT id, count(*) FROM ns WHERE body ==> 'x' GROUP BY id";
+        assert_eq!(rows(sql), rows("SELECT id, count(*) FROM (SELECT * FROM ns WHERE body ==> 'x' OFFSET 0) s GROUP BY id"));
+        let plan = plan_of(sql);
+        assert!(plan.contains("Aggregate Not Pushed Down: estimated state of ") && !plan.contains("bitbm25 count"), "{plan}");
+        let (got, want) = both("id, count(*)", "nt", "body ==> 'x'", "GROUP BY id");
+        assert_eq!(got, want);
+    }
+
+    /// The percentile probe reads the server read-only (I3): it assigns no transaction id, so it
+    /// runs on a standby (t/020_replica.pl) and in parallel mode. (A pg_test's backend is new: the
+    /// probe runs here.)
+    #[pg_test]
+    fn percentile_probe_assigns_no_xid() {
+        let xid = || Spi::connect(|c| c.select("SELECT pg_current_xact_id_if_assigned()::text", None, &[]).unwrap().first().get_one::<String>().unwrap());
+        assert_eq!(xid(), None);
+        crate::scan::agg::round_percentiles_as_server();
+        assert_eq!(xid(), None, "the probe assigned a transaction id");
+    }
+
+    /// Each output row is finalized in the scan's per-tuple memory (I4): a cursor over 51,000
+    /// groups, each with moments' results and a facet, keeps its executor's memory flat.
+    #[pg_test]
+    fn finalization_memory_is_per_row() {
+        Spi::run(
+            "CREATE TABLE pm (id int, body text, i int, cat text COLLATE \"C\");
+             INSERT INTO pm SELECT g, 'x', g % 100, 'c' || (g % 7) FROM generate_series(1, 51000) g;
+             CREATE INDEX pm_idx ON pm USING bitbm25 (body, id, i, cat bitbm25_keyword_ops); ANALYZE pm;
+             SET LOCAL work_mem = '64MB'; SET LOCAL cursor_tuple_fraction = 1",
+        )
+        .unwrap();
+        let sql = "SELECT id, stddev(i), var_pop(i), bitbm25.facet(cat) FROM pm WHERE body ==> 'x' GROUP BY id";
+        // (one statement a call: the cursor registers the snapshot SPI would advance between them)
+        Spi::run(&format!("DECLARE pc CURSOR FOR {sql}")).unwrap();
+        Spi::run("FETCH 1000 FROM pc").unwrap();
+        // SAFETY: the open cursor's portal, its plan and its executor state.
+        let query = || unsafe { *(*pg_sys::GetPortalByName(c"pc".as_ptr())).queryDesc };
+        // SAFETY: as above.
+        assert_eq!(unsafe { (*(*query().plannedstmt).planTree).type_ }, pg_sys::NodeTag::T_CustomScan, "the cursor runs the aggregate scan");
+        // SAFETY: as above.
+        let held = || unsafe { pg_sys::MemoryContextMemAllocated((*query().estate).es_query_cxt, true) };
+        let before = held();
+        Spi::run("MOVE 50000 IN pc").unwrap();
+        let grown = held().saturating_sub(before);
+        assert!(grown < 2 << 20, "the executor's memory grew by {grown} bytes over 50,000 rows");
+        assert_eq!(Spi::connect(|c| c.select("FETCH 10 FROM pc", None, &[]).unwrap().len()), 0, "every row was read");
+    }
+
+    /// The window node scanned again (test gap): correlated subqueries whose ==> takes the outer
+    /// row's word, run per outer row, equal to WindowAgg's; and a grouped one, equal to Aggregate's.
+    #[pg_test]
+    fn window_rescanned_per_outer_row() {
+        fill_ag();
+        // the shape, not the price: on this unvacuumed table a Sort over WindowAgg over the row
+        // scan, priced in heap order (ruling 23), competes with the window scan (as
+        // `facets_beside_top_k`)
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
+        for sql in [
+            "SELECT w, (SELECT count(*) OVER () FROM ag WHERE body ==> w ORDER BY bitbm25.score(ctid) DESC, id LIMIT 1) FROM (VALUES ('a'), ('b'), ('zzz'), ('a')) v(w)",
+            "SELECT w, (SELECT (count(*) OVER ())::text || bitbm25.facet(cat, 2) OVER () FROM ag WHERE body ==> w ORDER BY bitbm25.score(ctid) DESC, id LIMIT 1) FROM (VALUES ('a'), ('b'), ('zzz'), ('a')) v(w)",
+        ] {
+            let plan = plan_of(sql);
+            assert!(plan.contains("bitbm25 count") && !plan.contains("WindowAgg"), "{sql}: {plan}");
+            let on = ordered_rows(sql);
+            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
+            assert!(plan_of(sql).contains("WindowAgg"), "{sql}");
+            let off = ordered_rows(sql);
+            Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = on").unwrap();
+            assert_eq!(on, off, "{sql}");
+            assert_eq!(on.len(), 4, "{on:?}");
+        }
+        // a grouped aggregate per outer row: each run's memory is reset at the next rescan, the
+        // moments' calls are the scan's
+        let sql = "SELECT w, (SELECT max(cat) || ' ' || sum(i) || ' ' || stddev(i) FROM ag WHERE body ==> w) FROM (VALUES ('a'), ('b'), ('zzz'), ('a')) v(w)";
+        assert!(plan_of(sql).contains("bitbm25 count"), "{}", plan_of(sql));
+        let on = ordered_rows(sql);
+        Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = off").unwrap();
+        assert_eq!(on, ordered_rows(sql));
+        Spi::run("SET LOCAL bitbm25.enable_aggregate_scan = on").unwrap();
+    }
+
+    /// A negative facet top raises only for a group that aggregated a row (test gap): over `id`,
+    /// which has no NULL, a FILTER that passes no row of any group raises nothing; one that passes
+    /// one group's rows raises Postgres's error.
+    #[pg_test]
+    fn negative_facet_top_only_for_groups_with_rows() {
+        fill_ag();
+        for (filter, raises) in [("id < 0", false), ("cat = 'k2'", true)] {
+            let select = format!("cat, bitbm25.facet(id, -1) FILTER (WHERE {filter})");
+            let direct = format!("SELECT {select} FROM ag WHERE body ==> 'a' GROUP BY cat");
+            assert!(plan_of(&direct).contains("bitbm25 count"), "{}", plan_of(&direct));
+            let fenced = format!("SELECT {select} FROM (SELECT * FROM ag WHERE body ==> 'a' OFFSET 0) s GROUP BY cat");
+            if raises {
+                let (got, want) = (fields(&direct), fields(&fenced));
+                assert_eq!(got[..2], want[..2], "{filter}");
+                assert!(got[3].ends_with("See bitbm25 error facet-top-invalid."), "{got:?}");
+            } else {
+                assert_eq!(rows(&direct), rows(&fenced), "{filter}");
+            }
+        }
+    }
+
+    // ---- Task 17: numerics of any precision ----
+
+    // i128's bounds and the values just past them (A5 minor 8)
+    const I128_MAX: &str = "170141183460469231731687303715884105727";
+    const P127: &str = "170141183460469231731687303715884105728";
+    const I128_MIN: &str = "-170141183460469231731687303715884105728";
+    const M127: &str = "-170141183460469231731687303715884105729";
+
+    fn thousand_digits() -> String {
+        "1234567890".repeat(100)
+    }
+
+    /// Table `wv`: an unconstrained numeric `un` in groups `g` (running scales; values equal at
+    /// several display scales; i128's bounds either side; 1e400, 1e-400, a 1,000-digit value; NaN,
+    /// ±Infinity, NULL), numeric(60,5) `w` and numeric(50,-5) `wn` either side of i128 at their
+    /// scales, numeric[] `ua` and numrange `nr` with wide values. The rows before the index (the
+    /// build, groups 1 to 9) come again after it (the pending list, groups 11 to 19).
+    fn fill_wv() {
+        let un = [
+            (1, "1.5"), (1, "2.25"), (1, "3"),
+            (2, "1.0"), (2, "1.00"), (2, "1"), (2, "ONE39"), (2, "2"),
+            (3, "I128_MAX"), (3, "P127"), (3, "I128_MIN"), (3, "M127"),
+            (4, "1e400"), (4, "1e-400"), (4, "-1e-400"), (4, "THOUSAND"), (4, "0.5"),
+            (5, "NaN"), (5, "Infinity"), (5, "1.5"),
+            (6, "Infinity"), (6, "2.5"),
+            (7, "-Infinity"), (7, "-Infinity"),
+            (8, "NULL"), (8, "NULL"),
+            (9, "12345678901234567890123456789012345678901234567890.123"), (9, "-0.000"), (9, "0"), (9, "7.77"),
+        ];
+        let w = ["NULL", "1.5", "-2.25", "NaN", "0", "1701411834604692317316873037158841.05727", "1701411834604692317316873037158841.05728",
+                 "-1701411834604692317316873037158841.05728", "-1701411834604692317316873037158841.05729", "1234567890123456789012345678901234567890123456789012345.12345", "1.50000"];
+        let wn = ["NULL", "100000", "-1200000", "NaN", "0", "17014118346046923173168730371588410572700000", "17014118346046923173168730371588410572800000",
+                  "-17014118346046923173168730371588410572800000", "-17014118346046923173168730371588410572900000", "12345678901234567890123456789012345678901234500000"];
+        let ua = ["NULL", "{}", "{NULL}", "{1.0,2}", "{1.00,NaN}", "{P127}", "{M127,1.5}", "{1e400,Infinity}", "{-Infinity,0.000}", "{I128_MAX}"];
+        let nr = ["NULL", "empty", "[1.0,2)", "[1.00,2.0)", "[I128_MAX,P127)", "[M127,I128_MIN]", "[1e-400,1)", "(1e400,)", "[NaN,NaN]", "(,1e400]", "[1.5,1e40)", "[0,THOUSAND)"];
+        let (thousand, one39) = (thousand_digits(), format!("1.{}", "0".repeat(39)));
+        let lit = |s: &str| match s {
+            "NULL" => "NULL".to_string(),
+            s => pgrx::spi::quote_literal(&s.replace("I128_MAX", I128_MAX).replace("I128_MIN", I128_MIN).replace("P127", P127).replace("M127", M127).replace("THOUSAND", &thousand).replace("ONE39", &one39)),
+        };
+        let values = |id: i32, g: i32| -> String {
+            let at = |l: &[&str], i: usize| lit(l[i % l.len()]);
+            un.iter().enumerate().map(|(i, (gi, v))| format!("({}, 'x', {}, {}, {}, {}, {}, {})", id + i as i32, g + gi, lit(v), at(&w, i), at(&wn, i), at(&ua, i), at(&nr, i))).collect::<Vec<_>>().join(", ")
+        };
+        Spi::run(&format!(
+            "CREATE TABLE wv (id int, body text, g int, un numeric, w numeric(60,5), wn numeric(50,-5), ua numeric[], nr numrange);
+             INSERT INTO wv VALUES {};
+             CREATE INDEX wv_idx ON wv USING bitbm25 (body, id, g, un, w, wn, ua, nr);
+             INSERT INTO wv VALUES {}",
+            values(1, 0),
+            values(101, 10)
+        ))
+        .unwrap();
+    }
+
+    /// Each value converts to its column's kind, narrow wherever an i128 holds its digits at its
+    /// scale, shows Postgres's own text, and survives the pending entry's byte form (`convert`; A5's
+    /// B2: a wide value decodes at its column's scale, numeric(50,-5)'s too). Then through the build,
+    /// the pending list and a flush, the values the index hands back are the heap's exactly.
+    #[pg_test]
+    fn wide_numerics_round_trip() {
+        let d = setup("body text, un numeric, w numeric(60,5), wn numeric(50,-5), ua numeric[], nr numrange", "body, un, w, wn, ua, nr");
+        let (thousand, one39) = (thousand_digits(), format!("1.{}", "0".repeat(39)));
+        let (e400, em400) = (format!("1{}", "0".repeat(400)), format!("0.{}1", "0".repeat(399)));
+        let w55 = "1234567890123456789012345678901234567890123456789012345.12345";
+        let cases: Vec<(usize, &str, &str, bool)> = vec![
+            (0, "numeric", I128_MAX, false), (0, "numeric", P127, true), (0, "numeric", I128_MIN, false), (0, "numeric", M127, true),
+            (0, "numeric", "1e400", true), (0, "numeric", "-1e-400", false), (0, "numeric", thousand.as_str(), true), (0, "numeric", one39.as_str(), true),
+            (0, "numeric", "1.50", false), (0, "numeric", "-0.000", false), (0, "numeric", "NaN", false), (0, "numeric", "-Infinity", false),
+            (1, "numeric(60,5)", "1701411834604692317316873037158841.05727", false), (1, "numeric(60,5)", "1701411834604692317316873037158841.05728", true),
+            (1, "numeric(60,5)", "-1701411834604692317316873037158841.05728", false), (1, "numeric(60,5)", "-1701411834604692317316873037158841.05729", true),
+            (1, "numeric(60,5)", "1.5", false), (1, "numeric(60,5)", "NaN", false), (1, "numeric(60,5)", w55, true),
+            (2, "numeric(50,-5)", "17014118346046923173168730371588410572700000", false), (2, "numeric(50,-5)", "17014118346046923173168730371588410572800000", true),
+            (2, "numeric(50,-5)", "-17014118346046923173168730371588410572800000", false), (2, "numeric(50,-5)", "-17014118346046923173168730371588410572900000", true),
+            (2, "numeric(50,-5)", "1200000", false), (2, "numeric(50,-5)", "12345678901234567890123456789012345678901234500000", true),
+        ];
+        for (col, ty, v, wide) in cases {
+            let value = format!("{}::{ty}", pgrx::spi::quote_literal(v));
+            let mut cols = ["NULL::numeric".to_string(), "NULL::numeric(60,5)".into(), "NULL::numeric(50,-5)".into()];
+            cols[col] = value.clone();
+            let r = convert(&d, &format!("SELECT 'x'::text, {}, NULL::numeric[], NULL::numrange", cols.join(", ")));
+            assert_eq!(matches!(r.values[col], Value::WideNumeric(_)), wide, "{value:.60}: {:.80?}", r.values[col]);
+            let shown = Spi::get_one::<String>(&format!("SELECT ({value})::text")).unwrap().unwrap();
+            assert_eq!(r.values[col].numeric_text().as_deref(), Some(shown.as_str()), "{value:.60}");
+        }
+        let r = convert(&d, &format!("SELECT 'x'::text, NULL::numeric, NULL::numeric(60,5), NULL::numeric(50,-5), ARRAY['1.0', '{P127}', NULL, '1e400', 'NaN']::numeric[], '[{M127},1e400)'::numrange"));
+        let Value::Multi(a) = &r.values[3] else { panic!("{:?}", r.values[3]) };
+        assert_eq!(a.iter().map(Value::numeric_text).collect::<Vec<_>>(), [Some("1.0".to_string()), Some(P127.to_string()), None, Some(e400.clone()), Some("NaN".to_string())]);
+        assert!(matches!((&a[0], &a[1], &a[3]), (Value::Numeric(_), Value::WideNumeric(_), Value::WideNumeric(_))), "{a:.80?}");
+        let Value::Range(b) = &r.values[4] else { panic!("{:?}", r.values[4]) };
+        assert_eq!((b.lower.numeric_text(), b.upper.numeric_text()), (Some(M127.into()), Some(e400)));
+        let r = convert(&d, &format!("SELECT 'x'::text, NULL::numeric, NULL::numeric(60,5), NULL::numeric(50,-5), NULL::numeric[], numrange('1e-400', '{thousand}')"));
+        let Value::Range(b) = &r.values[4] else { panic!("{:?}", r.values[4]) };
+        assert_eq!((b.lower.numeric_text(), b.upper.numeric_text()), (Some(em400), Some(thousand)));
+
+        // through the index: the build (rows before it) and the pending list, then a flush
+        fill_wv();
+        for stage in ["build and pending list", "flushed"] {
+            let (got, want) = both("array_agg(un ORDER BY id), array_agg(w ORDER BY id), array_agg(wn ORDER BY id), array_agg(nr ORDER BY id), count(ua)", "wv", "body ==> 'x'", "");
+            assert_eq!(got, want, "{stage}");
+            let (got, want) = both("ua, count(*)", "wv", "body ==> 'x'", "GROUP BY ua");
+            assert_eq!(got, want, "{stage}");
+            flush("wv_idx");
+        }
+        Spi::run("SELECT bitbm25.verify('wv_idx'::regclass)").unwrap();
+    }
+
+    /// Filters with narrow and wide constants (and parameters) on every numeric shape, and their
+    /// NOTs, equal Postgres's; a constant not at a fixed scale stays residual. Sorts too.
+    #[pg_test]
+    fn wide_numeric_filters_and_sorts() {
+        fill_wv();
+        let (thousand, one39) = (thousand_digits(), format!("1.{}", "0".repeat(39)));
+        let counted = [
+            "un = 1".to_string(), "un = 1.00".into(), "un <> 1.0".into(), format!("un > {I128_MAX}"), format!("un >= {P127}"), format!("un < {I128_MIN}"), format!("un <= {M127}"),
+            "un = 1e400".into(), "un > 1e-400".into(), "un < 1e-400".into(), "un = -1e-400".into(), "un > 'Infinity'".into(),
+            "un = 'NaN'".into(), "un BETWEEN 1 AND 1e400".into(), format!("un > {thousand}"), format!("un >= {thousand}"), format!("un = {one39}"), "un = (SELECT 1e400)".into(),
+            "un < (SELECT -1e-400)".into(), "un > 12345678901234567890123456789012345678901234567890.1229".into(), "un IS NULL".into(),
+            "w = 1.5".into(), "w > 1701411834604692317316873037158841.05727".into(), "w = 1701411834604692317316873037158841.05728".into(),
+            "w < -1701411834604692317316873037158841.05728".into(), "w <= -1701411834604692317316873037158841.05729".into(),
+            "w > 1e50".into(), "w < 1e54".into(),
+            "wn = 17014118346046923173168730371588410572800000".into(), "wn > 1e43".into(), "wn < -1e43".into(), "wn = 100000".into(), "wn <= 0".into(),
+            format!("ua @> '{{{P127}}}'"), "1.0 = ANY(ua)".into(), "1e400 = ANY(ua)".into(), "ua && '{1.00,1e400}'".into(), "ua = '{1.0,2}'".into(), "ua = '{1.00,2.0}'".into(),
+            format!("ua <@ '{{1,2,NaN,1.5,{M127}}}'"), "'NaN' = ANY(ua)".into(), format!("{M127} < ALL(ua)"), "1e400 > ALL(ua)".into(),
+            "nr @> 1e300".into(), format!("nr @> {I128_MAX}.5"), "nr && '[1e399,1e401)'".into(), format!("lower(nr) > {I128_MAX}"), "upper(nr) <= 1e400".into(),
+            "nr = '[1.0,2)'".into(), "nr = '[1.00,2.0)'".into(), "nr << '[1e400,)'".into(), "nr -|- '[2,3)'".into(), "nr <@ '(-1e400,1e400)'".into(),
+            "nr >> '[-1e400,-1e399)'".into(), "nr @> 1e-400".into(), "nr @> (SELECT 1e50)".into(), "lower(nr) < (SELECT 1e50)".into(),
+        ];
+        for p in &counted {
+            fenced("wv", p, true);
+        }
+        // IN lists (their NOT is Postgres's `<> ALL`, which the scan leaves to it, of any kind)
+        for p in [format!("un IN (1.0, {P127}, 1e400, 'NaN')"), "w IN (1.5, 1701411834604692317316873037158841.05728, 'NaN')".into(), "wn IN (100000, 17014118346046923173168730371588410572700000)".into()] {
+            fenced_where("wv", &p, true);
+            fenced_where("wv", &format!("NOT ({p})"), false);
+        }
+        // not at the column's scale, or a parameter of a fixed-scale column: never the count path
+        for p in ["w = 1.000001", "w IN (1.5, 0.000001)", "wn = 123456", "w = (SELECT 1.50000)", "wn = (SELECT 1e43)"] {
+            fenced("wv", p, false);
+        }
+        for (order, col, keys) in [
+            ("un, id", "un", "un, id"),
+            ("un DESC NULLS LAST, id", "un", "un DESC, id"),
+            ("w, id", "w", "w, id"),
+            ("wn DESC, id", "wn", "wn DESC, id"),
+            ("nr, id", "nr", "nr, id"),
+        ] {
+            sorted_fenced("wv", order, col, keys);
+        }
+    }
+
+    /// Every aggregate over numerics of any precision equals Postgres's (`both`). Display scale
+    /// among equal unconstrained values is unspecified (A5 minor 4: Postgres's pick depends on row
+    /// order, the engine keeps the lowest id's or the first visited), so where such ties can meet
+    /// (min, max, the DISTINCT sums, percentile_disc, a group's key) values compare by trim_scale;
+    /// fixed-scale columns compare exactly.
+    #[pg_test]
+    fn wide_numeric_aggregates() {
+        fill_wv();
+        // a running scale: the largest display scale among the inputs
+        let (got, want) = both("sum(un), avg(un)", "wv", "body ==> 'x' AND g = 1", "");
+        assert_eq!(got, want);
+        assert_eq!(got, ["(6.75,2.2500000000000000)"]);
+        let un = "count(un), count(DISTINCT un), sum(un), avg(un), trim_scale(sum(DISTINCT un)), trim_scale(avg(DISTINCT un)), trim_scale(min(un)), trim_scale(max(un)), \
+                  stddev(un), stddev_pop(un), variance(un), var_pop(un), trim_scale(percentile_disc(0.5) WITHIN GROUP (ORDER BY un)), array_agg(un ORDER BY id), \
+                  count(*) FILTER (WHERE un > 1e300), sum(w) FILTER (WHERE un < 1e-400)";
+        let fixed = |c: &str| {
+            format!(
+                "sum({c}), avg({c}), min({c}), max({c}), count(DISTINCT {c}), sum(DISTINCT {c}), avg(DISTINCT {c}), stddev_samp({c}), var_samp({c}), \
+                 percentile_cont(0.5) WITHIN GROUP (ORDER BY {c}), percentile_cont(ARRAY[0, 0.3, 1]) WITHIN GROUP (ORDER BY {c}), \
+                 percentile_disc(0.5) WITHIN GROUP (ORDER BY {c}), array_agg({c} ORDER BY id)"
+            )
+        };
+        for (keys, tail) in [("", ""), ("g, ", "GROUP BY g")] {
+            for select in [un.to_string(), fixed("w"), fixed("wn")] {
+                let (got, want) = both(&format!("{keys}{select}"), "wv", "body ==> 'x'", tail);
+                assert_eq!(got, want, "{select} {tail}");
+            }
+        }
+        // percentile_cont where every value casts to float8
+        let (got, want) = both("g, percentile_cont(0.5) WITHIN GROUP (ORDER BY un), percentile_cont(ARRAY[0, 0.25, 1]) WITHIN GROUP (ORDER BY un)", "wv", "body ==> 'x' AND g <> 4 AND g <> 14", "GROUP BY g");
+        assert_eq!(got, want);
+        // grouped by each column (an unconstrained key shows its group's representative: by value)
+        for (select, tail) in [
+            ("trim_scale(un), count(*), count(w)", "GROUP BY un"),
+            ("w, count(*), count(un)", "GROUP BY w"),
+            ("wn, count(*), count(un)", "GROUP BY wn"),
+            ("trim_scale(lower(nr)), trim_scale(upper(nr)), lower_inc(nr), upper_inc(nr), isempty(nr), count(*)", "GROUP BY nr"),
+            ("trim_scale(coalesce(un, 1e400)), count(*)", "GROUP BY coalesce(un, 1e400)"),
+            ("coalesce(w, 100000000000000000000000000000000000000000000000000.00000), count(*)", "GROUP BY 1"),
+            ("coalesce(wn, 12345678901234567890123456789012345678901234500000), count(*)", "GROUP BY 1"),
+        ] {
+            let (got, want) = both(select, "wv", "body ==> 'x'", tail);
+            assert_eq!(got, want, "{select} {tail}");
+        }
+        // a value past float8 raises Postgres's own 22003 for percentile_cont's cast (A5's B1),
+        // before any fraction check (its fraction is the final function's)
+        let thousand = thousand_digits();
+        for (value, text) in [("1e400", format!("1{}", "0".repeat(400))), ("1e-400", format!("0.{}1", "0".repeat(399))), (thousand.as_str(), thousand.clone())] {
+            for (select, tail) in [
+                ("percentile_cont(0.5) WITHIN GROUP (ORDER BY un)", ""),
+                ("g, percentile_cont(ARRAY[0.25, 1]) WITHIN GROUP (ORDER BY un)", "GROUP BY g"),
+                ("percentile_cont(1.5) WITHIN GROUP (ORDER BY un)", ""),
+                ("percentile_cont(NULL) WITHIN GROUP (ORDER BY un)", ""),
+                ("percentile_cont(ARRAY[0.5, 2]) WITHIN GROUP (ORDER BY un)", ""),
+            ] {
+                let direct = format!("SELECT {select} FROM wv WHERE body ==> 'x' AND un = {value} {tail}");
+                let plan = plan_of(&direct);
+                assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{select}: {plan}");
+                assert!(aggs_of(&direct).contains("Percentile {"), "{select}: {}", aggs_of(&direct));
+                let (pushed, want) = (fields(&direct), fields(&format!("SELECT {select} FROM (SELECT * FROM wv WHERE body ==> 'x' AND un = {value} OFFSET 0) s {tail}")));
+                assert_eq!(pushed[..2], want[..2], "{select} over {value:.20}");
+                assert_eq!(pushed[..2], ["22003".to_string(), format!("\"{text}\" is out of range for type double precision")], "{select}");
+                assert!(pushed[3].ends_with("See bitbm25 error pushed-expression-error."), "{pushed:.300?}");
+            }
+        }
+    }
+
+    /// percentile_cont holds each input as the double it casts to: 2,000 unconstrained values of
+    /// 200 digits under work_mem 64kB are pushed and equal Postgres's, where their bytes would pass
+    /// the run's budget (the estimate takes 24 bytes a row).
+    #[pg_test]
+    fn percentile_cont_holds_doubles() {
+        Spi::run(
+            "CREATE TABLE pc (id int, body text, un numeric); INSERT INTO pc SELECT g, 'x', (g::text || repeat('7', 199))::numeric FROM generate_series(1, 2000) g;
+             CREATE INDEX pc_idx ON pc USING bitbm25 (body, un); ANALYZE pc; UPDATE pg_class SET relallvisible = relpages WHERE oid = 'pc'::regclass;
+             SET LOCAL work_mem = '64kB'",
+        )
+        .unwrap();
+        let (got, want) = both("percentile_cont(0.5) WITHIN GROUP (ORDER BY un)", "pc", "body ==> 'x'", "");
+        assert_eq!(got, want);
+    }
+
+    /// Unconstrained numeric and numeric(p > 38, s) columns index, and a numrange bound of any
+    /// precision inserts (Task 17 retired numeric-needs-typmod, numeric-too-wide and
+    /// numrange-too-wide).
+    #[pg_test]
+    fn numeric_refusals_gone() {
+        Spi::run(&format!(
+            "CREATE TABLE nf (id int, body text, un numeric, p numeric(50,2), nr numrange);
+             INSERT INTO nf VALUES (1, 'x', 1e400, 123456789012345678901234567890123456789012345678.12, '[123456789012345678901234567890123456789,)');
+             CREATE INDEX nf_idx ON nf USING bitbm25 (body, un, p, nr);
+             INSERT INTO nf VALUES (2, 'x', 1.5, 1.25, '[1,1{})'), (3, 'x', NULL, NULL, '[123456789012345678901234567890123456789,)')",
+            "0".repeat(60)
+        ))
+        .unwrap();
+        assert_eq!(count("SELECT count(*) FROM nf"), 3);
+        assert_eq!(ids("SELECT id FROM nf WHERE body ==> 'x' AND nr @> 123456789012345678901234567890123456790"), [1, 2, 3]);
+        assert_eq!(ids("SELECT id FROM nf WHERE body ==> 'x' AND (un > 1e399 OR p > 1e40)"), [1]);
     }
 }

@@ -26,7 +26,7 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [query-unsupported](query-unsupported.md) | 0A000 | A query shape pg_bitbm25 doesn't plan yet (a partitioned table, TABLESAMPLE, ON CONFLICT) |
 | [query-array-form-unsupported](query-array-form-unsupported.md) | 0A000 | `==> ALL`, or `==> ANY` over a column's array or in a join's `ON` |
 | [dismax-tie-breaker-out-of-range](dismax-tie-breaker-out-of-range.md) | 22023 | `bitbm25.disjunction_max`'s tie-breaker outside [0, 1], NULL, or varying by row |
-| [query-too-many-leaves](query-too-many-leaves.md) | 54000 | More than 4,096 `==>` leaves on one table, or a tie-breaking dis-max nested three deep |
+| [query-too-many-leaves](query-too-many-leaves.md) | 54000 | More than 4,096 `==>` leaves on one table, a tie-breaking dis-max nested three deep, or more than 256 indexes for one scan |
 | [reindex-required](reindex-required.md) | 55000 | The index's stored format or options differ from what this version or its current options need |
 | [replica-page-reused](replica-page-reused.md) | 40001 | On a standby, replay recycled index pages a running query was reading |
 | [score-without-search](score-without-search.md) | 0A000 | bitbm25 |
@@ -46,12 +46,9 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [weight-out-of-range](weight-out-of-range.md) | 22003 | A query weight is not finite or out of range |
 | [score-unbound](score-unbound.md) | 0A000 | A bitbm25 |
 | [matcher-scan-disabled](matcher-scan-disabled.md) | 0A000 | A ==> sits under OR beside a restriction the index doesn't evaluate (or only inside such a restriction), so every row may match, and bitbm25 |
-| [leaves-on-several-indexes](leaves-on-several-indexes.md) | 0A000 | Retired: a query over several indexes now plans a matcher scan |
+| [leaves-on-several-indexes](leaves-on-several-indexes.md) | 0A000 | Retired: a query over several indexes now plans one scan over them |
 | [not-supported-yet](not-supported-yet.md) | 0A000 | A construct a later version of pg_bitbm25 adds |
 | [merge-memory-budget](merge-memory-budget.md) | 53200 | A segment merge needs more memory than maintenance_work_mem |
-| [numeric-needs-typmod](numeric-needs-typmod.md) | 22023 | A numeric column without numeric(p,s) |
-| [numeric-too-wide](numeric-too-wide.md) | 22023 | A numeric column wider than 38 digits |
-| [numrange-too-wide](numrange-too-wide.md) | 22003 | A numrange bound with more than the 38 digits an index stores |
 | [array-shape-unsupported](array-shape-unsupported.md) | 22023 | A covered array value with more than one dimension or a lower bound other than 1 |
 | [json-path-not-indexed](json-path-not-indexed.md) | 54000 | `==>` on a jsonb path past the index's discovery limits (depth 20, 1,000 paths) |
 | [agg-memory-exceeded](agg-memory-exceeded.md) | 54000 | An aggregate computed in the index needs more memory than its budget, 4 × work_mem |

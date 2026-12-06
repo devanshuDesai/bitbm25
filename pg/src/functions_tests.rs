@@ -1195,6 +1195,9 @@ mod tests {
             std::fs::write(format!("{dir}/gold-queries.sql"), all.join("\n") + "\n").unwrap();
         }
         Spi::run(&setup).unwrap();
+        // the scan's top k, as pinned: a Sort over the row scan, priced in heap order (Query
+        // shape's ruling 23), competes with it on this unvacuumed table and orders ties its own way
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
         let mut got = Vec::new();
         for (i, q) in queries.iter().enumerate() {
             Spi::connect(|c| {
@@ -1445,9 +1448,45 @@ mod tests {
         )
         .unwrap();
         let w = "title ==> 'w1 OR w3' OR body ==> 'w2'";
-        assert!(plan_of(&format!("SELECT id FROM mm WHERE {w}")).contains("Sources:"));
+        assert!(plan_of(&format!("SELECT id FROM mm WHERE {w}")).contains("Source: mm_t"));
+        // max_score over several indexes runs on the matcher (no streamed form: the merge's guard)
+        let p = plan_of(&format!("SELECT bitbm25.max_score(ctid) FROM mm WHERE {w} LIMIT 1"));
+        assert!(p.contains("Source: mm_t") && !p.contains("Combine:"), "{p}");
         let max = one(&format!("SELECT max(bitbm25.score(ctid)) FROM mm WHERE {w}"));
         assert_eq!(one(&format!("SELECT bitbm25.max_score(ctid) FROM mm WHERE {w} LIMIT 1")).to_bits(), max.to_bits());
+    }
+
+    /// The merge with Query shape's streamed forms (its rounds 2-3): part B's scoring runs on 0b's
+    /// paths and the matcher only. Beside one index a bitmap source's intersect is the plain
+    /// query's plan here, but a policy, a variant, max_score and explain_score keep 0b's plan, and
+    /// the policy's scores (a multi plan would score the default silently).
+    #[pg_test]
+    fn scoring_keeps_off_multi_plans() {
+        Spi::run(
+            "CREATE TABLE ms (id int, body text, author_id int, pad text);
+             INSERT INTO ms SELECT g, CASE WHEN g % 10 = 0 THEN 'x y' WHEN g % 3 = 0 THEN 'x x x z' ELSE 'y z' END,
+               CASE WHEN g % 1000 = 0 THEN 42 ELSE 100 + g % 1000 END, repeat('p', 1000)
+             FROM generate_series(1, 20000) g;
+             CREATE INDEX ON ms (author_id); CREATE INDEX ms_b ON ms USING bitbm25 (body);
+             ANALYZE ms; SET bitbm25.enable_index_probe = on",
+        )
+        .unwrap();
+        let w = "body ==> 'x OR y' AND author_id = 42";
+        for q in [format!("SELECT id FROM ms WHERE {w}"), format!("SELECT id, bitbm25.score(ctid) FROM ms WHERE {w}")] {
+            let p = plan_of(&q);
+            assert!(p.contains("Combine: intersect"), "{q}: {p}");
+        }
+        for call in ["bitbm25.score(ctid, dense_ratio => 0.5)", "bitbm25.score(ctid, dense_ratio => NULL, k1 => 2)", "bitbm25.max_score(ctid)", "bitbm25.explain_score(ctid)"] {
+            let p = plan_of(&format!("SELECT id, {call} FROM ms WHERE {w}"));
+            assert!(!p.contains("Combine:"), "{call}: {p}");
+        }
+        // the policy's scores: those of the same rows where no bitmap source can form
+        let got = id_scores(&format!("SELECT id, bitbm25.score(ctid, dense_ratio => 0.5) FROM ms WHERE {w} ORDER BY id"));
+        let want = id_scores("SELECT id, bitbm25.score(ctid, dense_ratio => 0.5) FROM ms WHERE body ==> 'x OR y' AND author_id + 0 = 42 ORDER BY id");
+        assert_eq!(got.len(), 20);
+        assert_eq!(got.iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>(), want.iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>());
+        let plain = id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM ms WHERE {w} ORDER BY id"));
+        assert!(plain.iter().zip(&got).all(|(a, b)| a.1 != b.1), "y (in 70% of rows) is elided: {plain:?} {got:?}");
     }
 
     // ---- Security review: max_score counts exactly the rows the query could return ----

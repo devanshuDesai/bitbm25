@@ -7,7 +7,7 @@
 
 use std::io;
 
-use bitbm25::{Agg, AggState, BigSum, CmpOp, ColumnKind, Decimal, GroupKey, IntWidth, SortKey, Sum, TruncUnit, Value};
+use bitbm25::{Agg, AggState, BigSum, CmpOp, ColumnKind, GroupKey, IntWidth, SortKey, Sum, TruncUnit, Value};
 use pgrx::prelude::*;
 use pgrx::{PgList, PgRelation};
 
@@ -61,9 +61,8 @@ pub(crate) enum Fin {
     AvgDistinct,
     BoolAnd,
     BoolOr,
-    /// The aggregate's own deserializer and final function over the moments' state (A9), and the
-    /// column's scale.
-    Moments { deserial: pg_sys::Oid, finalfn: pg_sys::Oid, scale: i16 },
+    /// The aggregate's own deserializer and final function over the moments' state (A9).
+    Moments { deserial: pg_sys::Oid, finalfn: pg_sys::Oid },
     /// The fraction argument (None: NULL) with its elements (None: a NULL element).
     Percentile { cont: bool, array: bool, fractions: Option<Vec<Option<f64>>> },
     ArrayAgg,
@@ -172,11 +171,10 @@ fn sort_out(o: &mut Vec<u8>, k: &SortKey) {
 
 fn fin_out(o: &mut Vec<u8>, f: &Fin) {
     match f {
-        Fin::Moments { deserial, finalfn, scale } => {
+        Fin::Moments { deserial, finalfn } => {
             o.push(11);
             o.extend_from_slice(&deserial.to_u32().to_le_bytes());
             o.extend_from_slice(&finalfn.to_u32().to_le_bytes());
-            o.extend_from_slice(&scale.to_le_bytes());
         }
         Fin::Percentile { cont, array, fractions } => {
             o.extend_from_slice(&[12, *cont as u8, *array as u8, fractions.is_some() as u8]);
@@ -268,7 +266,7 @@ impl R<'_> {
     }
 }
 
-fn key_in(r: &mut R) -> GroupKey {
+fn key_in(r: &mut R, desc: &Descriptor) -> GroupKey {
     match r.u8() {
         0 => GroupKey::Column(r.u16()),
         1 => GroupKey::DateBin { col: r.u16(), stride_us: r.i64(), origin_us: r.i64() },
@@ -286,8 +284,17 @@ fn key_in(r: &mut R) -> GroupKey {
             GroupKey::IntDiv { col, sub: has.then_some(sub), div: r.i64(), width: WIDTHS[r.u8() as usize] }
         }
         _ => {
-            let inner = key_in(r);
-            GroupKey::Coalesce(Box::new(inner), crate::row::value_in(&mut r.0, 0).expect("a constant this encoding wrote"))
+            let inner = key_in(r, desc);
+            // a column's constant is of its kind (a wide numeric at its column's scale: B2)
+            fn column(k: &GroupKey) -> Option<u16> {
+                match k {
+                    GroupKey::Column(c) => Some(*c),
+                    GroupKey::Coalesce(k, _) => column(k),
+                    _ => None,
+                }
+            }
+            let kind = column(&inner).and_then(|c| desc.base.columns.get(c as usize)).map(|c| &c.kind);
+            GroupKey::Coalesce(Box::new(inner), crate::row::value_in(&mut r.0, 0, kind).expect("a constant this encoding wrote"))
         }
     }
 }
@@ -322,7 +329,7 @@ fn agg_in(r: &mut R) -> Agg {
 
 fn fin_in(r: &mut R) -> Fin {
     match r.u8() {
-        11 => Fin::Moments { deserial: r.oid(), finalfn: r.oid(), scale: r.u16() as i16 },
+        11 => Fin::Moments { deserial: r.oid(), finalfn: r.oid() },
         12 => {
             let (cont, array, has) = (r.u8() != 0, r.u8() != 0, r.u8() != 0);
             let fractions: Vec<Option<f64>> = (0..r.u32()).map(|_| (r.u8() != 0, r.f64())).map(|(s, p)| s.then_some(p)).collect();
@@ -371,11 +378,12 @@ impl AggScan {
         o
     }
 
-    pub(crate) fn decode(b: &[u8]) -> AggScan {
+    /// The plan `encode` wrote, for the index of descriptor `desc`.
+    pub(crate) fn decode(b: &[u8], desc: &Descriptor) -> AggScan {
         let mut r = R(b);
         let items = (0..r.u16())
             .map(|_| match r.u8() {
-                0 => Item::Key(KeyPlan { key: key_in(&mut r), ty: pg_sys::Oid::from(r.u32()), typmod: r.u32() as i32 }),
+                0 => Item::Key(KeyPlan { key: key_in(&mut r, desc), ty: pg_sys::Oid::from(r.u32()), typmod: r.u32() as i32 }),
                 _ => {
                     let (agg, fin, result, input, has) = (agg_in(&mut r), fin_in(&mut r), r.oid(), r.oid(), r.u8() != 0);
                     let n = r.u32() as usize;
@@ -536,7 +544,7 @@ impl Cx<'_> {
 
     /// `width_bucket`'s and the floor forms' operand: a Float column, or an Int (or float4)
     /// column cast to float8 (`i2tod`, `i4tod`, `i8tod`, `ftod`; never `numeric_float8`, B4);
-    /// `percentile_cont`'s also a Numeric column through `numeric_float8` (`numeric`).
+    /// `percentile_cont`'s also a numeric column through `numeric_float8` (`numeric`).
     unsafe fn float_operand(&self, n: *mut pg_sys::Node, whole: *mut pg_sys::Node, rule: Rule, numeric: bool) -> Result<Col, NotPushed> {
         // SAFETY: as above.
         unsafe {
@@ -548,7 +556,7 @@ impl Cx<'_> {
                 }
                 Some((pg_sys::F_FLOAT8_NUMERIC, a)) if a.len() == 1 && numeric => {
                     let c = self.column(a[0], whole, rule)?;
-                    if matches!(c.kind, ColumnKind::Numeric { .. }) { Ok(c) } else { Err(no()) }
+                    if matches!(c.kind, ColumnKind::Numeric { .. } | ColumnKind::NumericAny) { Ok(c) } else { Err(no()) }
                 }
                 Some((pg_sys::F_FLOAT8_FLOAT4, a)) if a.len() == 1 => self.column(a[0], whole, rule),
                 Some(_) => Err(no()),
@@ -754,10 +762,19 @@ impl Cx<'_> {
                 } else {
                     Some(vec![Some(f64::from_bits((*k).constvalue.value() as u64))])
                 };
-                // the engine computes in-range fractions; a NULL argument (NULL in every group) or one
-                // out of range (raised by `finalize` as Postgres raises it) needs the count alone
+                // the engine computes in-range fractions; for a NULL argument (NULL in every group) or
+                // one out of range (raised by `finalize` as Postgres's final function raises it) only
+                // the count is needed, and of `cont` over a numeric the cast of every input too,
+                // which Postgres makes before (it may raise: 1e400 past float8; an int's or a
+                // float's can't)
                 let given: Vec<f64> = fractions.iter().flatten().flatten().copied().collect();
-                let agg = if !given.is_empty() && given.iter().all(|p| (0.0..=1.0).contains(p)) { Agg::Percentile { col: c.col, fractions: given, cont } } else { Agg::Count(Some(c.col)) };
+                let agg = if !given.is_empty() && given.iter().all(|p| (0.0..=1.0).contains(p)) {
+                    Agg::Percentile { col: c.col, fractions: given, cont }
+                } else if cont && matches!(c.kind, ColumnKind::Numeric { .. } | ColumnKind::NumericAny) {
+                    Agg::Percentile { col: c.col, fractions: vec![0.5], cont }
+                } else {
+                    Agg::Count(Some(c.col))
+                };
                 return done(agg, Fin::Percentile { cont, array, fractions });
             }
             if facet {
@@ -815,8 +832,7 @@ impl Cx<'_> {
                 }
                 let agg = Agg::Moments(c.col);
                 fits(&agg, &c)?;
-                let scale = if let ColumnKind::Numeric { scale } = c.kind { scale } else { 0 };
-                return done(agg, Fin::Moments { deserial, finalfn, scale });
+                return done(agg, Fin::Moments { deserial, finalfn });
             }
             let Some(fin) = fin_of(f, distinct) else { return Err(no(Rule::AggregateUnsupported)) };
             let c = self.column(arg, whole, Rule::AggregateUnsupported)?;
@@ -938,23 +954,30 @@ fn fin_of(f: u32, distinct: bool) -> Option<Fin> {
 }
 
 /// `coalesce(key, c)`'s constant as a value of the key's output: of the column's kind for a
-/// column (a numeric only at the column's display scale, M4; an array of the stored shape), the
-/// key expression's otherwise. None when it can't be represented exactly.
+/// column (a numeric only at the column's display scale, M4, an array's every element too; an
+/// array of the stored shape), the key expression's otherwise. None when it can't be represented
+/// exactly. (The CoalesceExpr has no typmod: Postgres shows the constant as written.)
 unsafe fn coalesce_value(k: &GroupKey, col: &Col, c: *mut pg_sys::Const) -> Option<Value<'static>> {
     // SAFETY: a non-NULL Const of the key's type.
     unsafe {
         let (d, t) = ((*c).constvalue, (*c).consttype);
         match k {
-            GroupKey::Column(_) if col.multi => crate::row::array_values(d, &col.kind).filter(|v| v.1).map(|v| Value::Multi(v.0.into())),
             GroupKey::Column(_) => {
                 if let ColumnKind::Numeric { scale } = col.kind {
-                    let text = pgrx::direct_function_call::<&std::ffi::CStr>(pg_sys::numeric_out, &[Some(d)])?.to_string_lossy().into_owned();
-                    let frac = text.split_once('.').map_or(0, |(_, f)| f.len());
-                    if !matches!(text.as_str(), "NaN" | "Infinity" | "-Infinity") && frac != scale.max(0) as usize {
+                    let at_scale = |n: pgrx::AnyNumeric| {
+                        let text = n.to_string(); // numeric_out's
+                        matches!(text.as_str(), "NaN" | "Infinity" | "-Infinity") || text.split_once('.').map_or(0, |(_, f)| f.len()) == scale.max(0) as usize
+                    };
+                    let exact = if col.multi { pgrx::Array::<pgrx::AnyNumeric>::from_polymorphic_datum(d, false, t)?.iter().flatten().all(at_scale) } else { at_scale(pgrx::AnyNumeric::from_polymorphic_datum(d, false, t)?) };
+                    if !exact {
                         return None;
                     }
                 }
-                crate::row::value_exact(d, t, &col.kind)
+                if col.multi {
+                    crate::row::array_values(d, &col.kind).filter(|v| v.1).map(|v| Value::Multi(v.0.into()))
+                } else {
+                    crate::row::value_exact(d, t, &col.kind)
+                }
             }
             GroupKey::DateBin { .. } | GroupKey::DateTrunc { .. } => Some(Value::Time(d.value() as i64)),
             GroupKey::ToDate(_) => Some(Value::Date(d.value() as i32)),
@@ -1035,10 +1058,10 @@ unsafe fn tuple_aggrefs(roots: &[*mut pg_sys::Node], keys: &[*mut pg_sys::Node])
     Ok(w.aggs)
 }
 
-/// Whether every filter whose value's conversion can fail (on a numeric column, a numeric array, a
-/// numrange: a value not at the column's scale, a bound over 38 digits) has a `Const` value that
-/// converts as the scan converts it (`pred::const_converts`): the engine's tree is then exact
-/// without a heap recheck. Other kinds take any value expression.
+/// Whether every filter whose value's conversion can fail (on a numeric(p,s) column or array: a
+/// value not at the column's scale) has a `Const` value that converts as the scan converts it
+/// (`pred::const_converts`): the engine's tree is then exact without a heap recheck. Other kinds,
+/// unconstrained numerics and numranges included, take any value expression.
 pub(crate) unsafe fn exact_filters(p: &crate::scan::pred::PlanPred, index: pg_sys::Oid, exprs: &[*mut pg_sys::Node]) -> bool {
     use crate::scan::pred::{FilterKind, PlanPred};
     // SAFETY: the planner's expressions; the index's descriptor.
@@ -1056,7 +1079,7 @@ pub(crate) unsafe fn exact_filters(p: &crate::scan::pred::PlanPred, index: pg_sy
                     k => k,
                 };
                 // (IsNull and the range tests have no value)
-                if !matches!(elem, ColumnKind::Numeric { .. } | ColumnKind::NumericAny) || matches!(kind, FilterKind::IsNull | FilterKind::Test(_)) {
+                if !matches!(elem, ColumnKind::Numeric { .. }) || matches!(kind, FilterKind::IsNull | FilterKind::Test(_)) {
                     return true;
                 }
                 exprs.get(*arg as usize).is_some_and(|&e| crate::scan::pred::const_converts(p, e, &desc) == Some(true))
@@ -1091,7 +1114,7 @@ unsafe fn note(paths: &[*mut pg_sys::CustomPath], n: NotPushed) {
 }
 
 unsafe fn note_text(paths: &[*mut pg_sys::CustomPath], text: String) {
-    crate::scan::plan::warn(format!("aggregate not pushed down: {text}"));
+    crate::scan::plan::warn(|| format!("aggregate not pushed down: {text}"));
     // SAFETY: our paths' private lists, whose first element is the Private.
     unsafe {
         for &cp in paths {
@@ -1174,7 +1197,10 @@ unsafe fn agg_plans(cx: &Cx, aggrefs: &[(*mut pg_sys::Aggref, Option<usize>)], t
 }
 
 /// The groups `keys` make of `input`'s rows (1 without keys), and the bytes the scan's state takes
-/// by Postgres's own group estimates and column widths; a note when it exceeds work_mem.
+/// by Postgres's own group estimates and column widths, with what the engine keeps beside the
+/// groups (`Search::aggregate_by`'s charges, I1); a note when it exceeds work_mem. A group count
+/// estimated without statistics is a guess (I2): the memory check takes the input rows for it, an
+/// upper bound, while the path's rows keep the guess.
 unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOptInfo, keys: &[*mut pg_sys::Node], scan: &AggScan, agg_args: &[Option<*mut pg_sys::Node>]) -> Result<f64, NotPushed> {
     // SAFETY: the planner's structures and expressions of the rel.
     unsafe {
@@ -1185,30 +1211,61 @@ unsafe fn state_estimate(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::Rel
             let w = if tag(s) == pg_sys::NodeTag::T_Var && (*s.cast::<pg_sys::Var>()).varno as u32 == (*input).relid { pg_sys::get_attavgwidth((*rte).relid, (*s.cast::<pg_sys::Var>()).varattno) } else { 0 };
             (if w > 0 { w } else { pg_sys::get_typavgwidth(pg_sys::exprType(e), pg_sys::exprTypmod(e)) }) as f64
         };
-        let groups_of = |exprs: &[*mut pg_sys::Node]| if exprs.is_empty() { 1.0 } else { pg_sys::estimate_num_groups(root, node_list(exprs), rows, std::ptr::null_mut(), std::ptr::null_mut()).max(1.0) };
-        let groups = groups_of(keys);
-        let mut bytes = groups * (96.0 + keys.iter().map(|&k| width(k)).sum::<f64>());
+        // (the estimate, the groups the memory check takes)
+        let groups_of = |exprs: &[*mut pg_sys::Node]| -> (f64, f64) {
+            if exprs.is_empty() {
+                return (1.0, 1.0);
+            }
+            let mut info = pg_sys::EstimationInfo::default();
+            let g = pg_sys::estimate_num_groups(root, node_list(exprs), rows, std::ptr::null_mut(), &mut info).max(1.0);
+            (g, if info.flags & pg_sys::SELFLAG_USED_DEFAULT != 0 { rows } else { g })
+        };
+        let (groups, held) = groups_of(keys);
+        let mut bytes = held * (96.0 + keys.iter().map(|&k| width(k)).sum::<f64>());
         for (plan, arg) in scan.aggs().iter().zip(agg_args) {
             bytes += match (&plan.fin, arg) {
                 (Fin::CountDistinct | Fin::SumDistinct | Fin::AvgDistinct | Fin::Facet { .. }, Some(arg)) => {
                     let mut by = keys.to_vec();
                     by.push(*arg);
-                    groups_of(&by) * (width(*arg) + 48.0)
+                    groups_of(&by).1 * (width(*arg) + 48.0)
                 }
                 (Fin::ArrayAgg | Fin::StringAgg { .. }, Some(arg)) => {
-                    let held = if let Agg::Collect { limit: Some(n), .. } = plan.agg { groups * n as f64 } else { rows };
-                    rows.min(held) * (width(*arg) + 32.0)
+                    let kept = if let Agg::Collect { limit: Some(n), .. } = plan.agg { held * n as f64 } else { rows };
+                    rows.min(kept) * (width(*arg) + 32.0)
                 }
                 (Fin::Percentile { cont: true, .. }, _) => rows * 24.0,
                 (Fin::Percentile { cont: false, .. }, Some(arg)) => rows * (width(*arg) + 24.0),
-                _ => groups * 64.0,
+                _ => held * 64.0,
             };
         }
+        // beside the groups: each distinct FILTER's bitmap, a bit per row of the index; for a
+        // collect ordered by score, 32 bytes a match; the rows' visibility, 24 bytes a match on
+        // pages not all-visible and 16 to 24 a block of 64 rows with matches
+        let tuples = (*input).tuples.max(rows);
+        let mut filters: Vec<&PlanPred> = Vec::new();
+        for f in scan.aggs().iter().filter_map(|a| a.filter.as_ref()) {
+            if !filters.contains(&f) {
+                filters.push(f);
+            }
+        }
+        bytes += filters.len() as f64 * tuples / 8.0;
+        if scan.aggs().iter().any(|a| matches!(&a.agg, Agg::Collect { order, .. } if order.contains(&SortKey::Score))) {
+            bytes += rows * 32.0;
+        }
+        let hidden = 1.0 - (*input).allvisfrac;
+        bytes += rows * hidden * 24.0 + rows.min((tuples / 64.0).ceil()) * (16.0 + 8.0 * hidden);
         if bytes > pg_sys::work_mem as f64 * 1024.0 {
             return Err(NotPushed { rule: Rule::AggregateUnsupported, what: format!("estimated state of {} bytes exceeds work_mem", bytes as u64) });
         }
         Ok(groups)
     }
+}
+
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+thread_local! {
+    /// The engine aggregates of the last aggregate scan planned in this backend, as Debug text
+    /// (tests: `bitbm25.test_aggs`).
+    pub(crate) static LAST_AGGS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// The aggregate scan's `custom_private`: the scan's Private (no keys, no scores, no limit; `tree`
@@ -1223,6 +1280,8 @@ unsafe fn agg_private(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOpt
         list.push(pg_sys::makeInteger((*rte).relid.to_u32() as i64 as _).cast());
         list.push(pg_sys::makeInteger((*input).relid as i64 as _).cast());
         let bytes = scan.encode();
+        #[cfg(any(test, feature = "pg_test"))]
+        LAST_AGGS.with(|l| *l.borrow_mut() = format!("{:?}", scan.aggs().iter().map(|a| &a.agg).collect::<Vec<_>>()));
         list.push(pg_sys::makeConst(pg_sys::BYTEAOID, -1, pg_sys::InvalidOid, -1, bytes.as_slice().into_datum().unwrap(), false, false).cast());
         list.push(node_list(tuple).cast());
         list.push(pg_sys::copyObjectImpl(having.cast()).cast());
@@ -1507,13 +1566,18 @@ pub(crate) fn expression_error(e: &io::Error) -> bool {
 
 const EXPRESSION_HINT: &str = "The pushed GROUP BY expression or aggregate raised this on a stored value, as Postgres would on that row; check the data or the expression.";
 
-/// Postgres's SQLSTATE and primary message for a pushed expression's error, by the engine's cause
-/// and the Postgres function raising it (float.c, int.c, int8.c, timestamp.c, date.c of 17 and 18).
-fn expression_message(cause: &str, function: &str) -> Option<(PgSqlErrorCode, &'static str)> {
+/// Postgres's SQLSTATE and primary message for a pushed expression's error, by the engine's cause,
+/// the Postgres function raising it and the value it names (float.c, int.c, int8.c, timestamp.c,
+/// date.c of 17 and 18).
+fn expression_message(cause: &str, function: &str, value: &str) -> Option<(PgSqlErrorCode, String)> {
     use PgSqlErrorCode::*;
     // (22008 is ERRCODE_DATETIME_VALUE_OUT_OF_RANGE; pgrx names it by its alias)
     let datetime = ERRCODE_DATETIME_FIELD_OVERFLOW;
-    Some(match cause {
+    // numeric_float8 through float8in_internal: past the doubles, or a nonzero value to zero
+    if cause == "float-out-of-range" {
+        return Some((ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, format!("\"{value}\" is out of range for type double precision")));
+    }
+    let (code, message) = match cause {
         "division-by-zero" => (ERRCODE_DIVISION_BY_ZERO, "division by zero"),
         "float-overflow" => (ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "value out of range: overflow"),
         "float-underflow" => (ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "value out of range: underflow"),
@@ -1529,7 +1593,8 @@ fn expression_message(cause: &str, function: &str) -> Option<(PgSqlErrorCode, &'
         "origin-infinite" => (datetime, "origin out of range"),
         "interval-out-of-range" => (datetime, "interval out of range"),
         _ => return None,
-    })
+    };
+    Some((code, message.to_string()))
 }
 
 /// Raises an error of `aggregate_by` as Postgres's: `agg-memory-exceeded` with the size needed,
@@ -1547,7 +1612,7 @@ pub(crate) fn raise_aggregate_error(e: io::Error) -> ! {
                     .raise()
             }
             "pushed-expression-error" => {
-                if let Some((code, message)) = expression_message(value("cause"), value("function")) {
+                if let Some((code, message)) = expression_message(value("cause"), value("function"), value("value")) {
                     Diag::new("pushed-expression-error", code, message).detail(format!("cause = {}, function = {}", value("cause"), value("function"))).hint(EXPRESSION_HINT).raise()
                 }
             }
@@ -1573,23 +1638,22 @@ fn big_text(b: &BigSum) -> String {
     if b.neg_inf > 0 {
         return "-Infinity".into();
     }
-    // the magnitude's decimal digits: repeated division by 10 (sums are short)
-    let mut m = b.magnitude.clone();
-    let mut digits = Vec::new();
-    while m.iter().any(|&x| x != 0) {
-        let mut rem = 0u32;
-        for x in m.iter_mut() {
-            let cur = rem * 256 + *x as u32;
-            *x = (cur / 10) as u8;
-            rem = cur % 10;
+    // the magnitude's decimal digits, nine a pass: its 32-bit words divided by 10^9 (a wide sum
+    // has thousands of digits)
+    let mut words: Vec<u32> = b.magnitude.rchunks(4).rev().map(|c| c.iter().fold(0, |w, &x| w << 8 | x as u32)).collect();
+    let mut groups = Vec::new();
+    while let Some(lead) = words.iter().position(|&w| w != 0) {
+        words.drain(..lead);
+        let mut rem = 0u64;
+        for w in words.iter_mut() {
+            let cur = rem << 32 | *w as u64;
+            *w = (cur / 1_000_000_000) as u32;
+            rem = cur % 1_000_000_000;
         }
-        digits.push(b'0' + rem as u8);
+        groups.push(rem as u32);
     }
-    if digits.is_empty() {
-        digits.push(b'0');
-    }
-    digits.reverse();
-    let mut s = String::from_utf8(digits).unwrap();
+    let mut s = groups.last().map_or("0".to_string(), u32::to_string);
+    groups.iter().rev().skip(1).for_each(|g| s.push_str(&format!("{g:09}")));
     if b.scale > 0 {
         let sc = b.scale as usize;
         if s.len() <= sc {
@@ -1655,14 +1719,16 @@ pub(crate) fn round_percentiles_as_server() {
         return;
     }
     // 0.3 of nine 0s and twenty-one 1s is the interpolation's proportion; 0.1 of (0.1, 0.2) is
-    // float8_lerp's sum
+    // float8_lerp's sum (every name qualified: no search_path shadows them)
     let ones = (0..30).map(|g| if g >= 9 { "1" } else { "0" }).collect::<Vec<_>>().join(",");
     let sql = format!(
-        "SELECT pg_catalog.percentile_cont(0.3::float8) WITHIN GROUP (ORDER BY x),
-                (SELECT pg_catalog.percentile_cont(0.1::float8) WITHIN GROUP (ORDER BY y) FROM pg_catalog.unnest('{{0.1,0.2}}'::float8[]) y)
-           FROM pg_catalog.unnest('{{{ones}}}'::float8[]) x"
+        "SELECT pg_catalog.percentile_cont(0.3::pg_catalog.float8) WITHIN GROUP (ORDER BY x),
+                (SELECT pg_catalog.percentile_cont(0.1::pg_catalog.float8) WITHIN GROUP (ORDER BY y) FROM pg_catalog.unnest('{{0.1,0.2}}'::pg_catalog.float8[]) y)
+           FROM pg_catalog.unnest('{{{ones}}}'::pg_catalog.float8[]) x"
     );
-    let probe = Spi::get_two::<f64, f64>(&sql).ok();
+    // read-only SPI (Spi::get_two's is writable: it assigns a transaction id, which a standby
+    // and parallel mode refuse)
+    let probe = Spi::connect(|c| c.select(&sql, Some(1), &[])?.first().get_two::<f64, f64>()).ok();
     let (proportion, lerp) = match probe {
         Some((Some(p), Some(l))) if [0.6999999999999997, 0.6999999999999993].contains(&p) && [0.11, 0.11000000000000001].contains(&l) => (p == 0.6999999999999997, l == 0.11),
         other => Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("percentile_cont rounds neither with nor without fused multiply-adds here: {other:?}")).raise(),
@@ -1712,37 +1778,65 @@ fn numericvar_out(o: &mut Vec<u8>, b: &BigSum, dscale: i32) {
 
 /// The moments' state as the aggregate's deserializer reads it (A9, M1): `numeric_poly_*` (int2,
 /// int4): N, Σx, Σx²; `numeric_*` (int8, numeric): N (NaN and infinities apart), Σx, Σx², maxScale
-/// and maxScaleCount (every finite value has the column's scale), the NaN, +Inf, −Inf counts.
-fn moments_state(poly: bool, st: &AggState, scale: i16) -> Vec<u8> {
+/// and maxScaleCount, the NaN, +Inf, −Inf counts. Σx and Σx² at their own scales (A5's B4: a
+/// running scale's, the largest display scale among the inputs, and twice it); only the inverse
+/// transition reads maxScale, never the final functions.
+fn moments_state(poly: bool, st: &AggState) -> Vec<u8> {
     let (x, x2) = match &st.moments {
         Some((Sum::Exact(x), Sum::Exact(x2))) => (x.clone(), x2.clone()),
         _ => Default::default(),
     };
     let n = st.count - x.nan - x.pos_inf - x.neg_inf;
-    let s = scale.max(0) as i32; // (a numeric's dscale is never negative)
+    // (a numeric's dscale is never negative: a numeric(p,s) of s < 0 shows none)
+    let (s, s2) = (x.scale.max(0) as i32, x2.scale.max(0) as i32);
     let mut o = (n as i64).to_be_bytes().to_vec();
     numericvar_out(&mut o, &x, s);
-    numericvar_out(&mut o, &x2, 2 * s);
+    numericvar_out(&mut o, &x2, s2);
     if !poly {
         o.extend_from_slice(&(if n > 0 { s } else { 0 }).to_be_bytes());
-        for v in [n, x.nan, x.pos_inf, x.neg_inf] {
+        for v in [st.max_scale_count, x.nan, x.pos_inf, x.neg_inf] {
             o.extend_from_slice(&(v as i64).to_be_bytes());
         }
     }
     o
 }
 
-/// `finalfn(deserial(state))` through one hand-built call whose context is a zeroed `AggState`
-/// node (the deserializers check only that); None when the final function returns NULL.
-unsafe fn deserialize_and_finalize(deserial: pg_sys::Oid, finalfn: pg_sys::Oid, state: pg_sys::Datum) -> Option<pg_sys::Datum> {
-    // SAFETY: palloc'd nodes the size Postgres's are; builtins called with arguments of their types.
+/// The moments' finalization calls (A9), made once per scan in `cx`, the scan's query memory: one
+/// hand-built call whose context is a zeroed `AggState` node (the deserializers check only that),
+/// and each function's FmgrInfo.
+pub(crate) struct Calls {
+    cx: pg_sys::MemoryContext,
+    call: Option<(*mut pg_sys::AggState, *mut pg_sys::FunctionCallInfoBaseData)>,
+    fns: Vec<(pg_sys::Oid, *mut pg_sys::FmgrInfo)>,
+}
+
+impl Calls {
+    pub(crate) fn new(cx: pg_sys::MemoryContext) -> Calls {
+        Calls { cx, call: None, fns: Vec::new() }
+    }
+}
+
+/// `finalfn(deserial(state))` through the scan's call; None when the final function returns NULL.
+unsafe fn deserialize_and_finalize(calls: &mut Calls, deserial: pg_sys::Oid, finalfn: pg_sys::Oid, state: pg_sys::Datum) -> Option<pg_sys::Datum> {
+    // SAFETY: nodes the size Postgres's are, in the scan's memory; builtins called with arguments
+    // of their types.
     unsafe {
-        let agg = pg_sys::palloc0(std::mem::size_of::<pg_sys::AggState>()).cast::<pg_sys::AggState>();
-        (*agg).ss.ps.type_ = pg_sys::NodeTag::T_AggState;
-        let fcinfo = pg_sys::palloc0(std::mem::size_of::<pg_sys::FunctionCallInfoBaseData>() + 2 * std::mem::size_of::<pg_sys::NullableDatum>()).cast::<pg_sys::FunctionCallInfoBaseData>();
-        let call = |f: pg_sys::Oid, arg: pg_sys::Datum, nargs: i16| -> Option<pg_sys::Datum> {
-            let flinfo = pg_sys::palloc0(std::mem::size_of::<pg_sys::FmgrInfo>()).cast::<pg_sys::FmgrInfo>();
-            pg_sys::fmgr_info(f, flinfo);
+        let cx = calls.cx;
+        let (agg, fcinfo) = *calls.call.get_or_insert_with(|| {
+            let agg = pg_sys::MemoryContextAllocZero(cx, std::mem::size_of::<pg_sys::AggState>()).cast::<pg_sys::AggState>();
+            (*agg).ss.ps.type_ = pg_sys::NodeTag::T_AggState;
+            (agg, pg_sys::MemoryContextAllocZero(cx, std::mem::size_of::<pg_sys::FunctionCallInfoBaseData>() + 2 * std::mem::size_of::<pg_sys::NullableDatum>()).cast())
+        });
+        let mut call = |f: pg_sys::Oid, arg: pg_sys::Datum, nargs: i16| -> Option<pg_sys::Datum> {
+            let flinfo = match calls.fns.iter().find(|x| x.0 == f) {
+                Some(&(_, flinfo)) => flinfo,
+                None => {
+                    let flinfo = pg_sys::MemoryContextAllocZero(cx, std::mem::size_of::<pg_sys::FmgrInfo>()).cast::<pg_sys::FmgrInfo>();
+                    pg_sys::fmgr_info_cxt(f, flinfo, cx);
+                    calls.fns.push((f, flinfo));
+                    flinfo
+                }
+            };
             (*fcinfo).flinfo = flinfo;
             (*fcinfo).context = agg.cast();
             (*fcinfo).fncollation = pg_sys::InvalidOid;
@@ -1763,8 +1857,9 @@ unsafe fn deserialize_and_finalize(deserial: pg_sys::Oid, finalfn: pg_sys::Oid, 
 
 /// Aggregate `a`'s value from its state: (datum, is NULL). The counts come first (zero included,
 /// M6), then what a group of NULL inputs still gives (array_agg's `{NULL,...}`, a percentile's
-/// error); any other aggregate of no input is NULL.
-pub(crate) unsafe fn finalize(a: &AggPlan, st: &AggState) -> (pg_sys::Datum, bool) {
+/// error); any other aggregate of no input is NULL. The value is the current memory context's;
+/// the moments' calls are the scan's.
+pub(crate) unsafe fn finalize(a: &AggPlan, st: &AggState, calls: &mut Calls) -> (pg_sys::Datum, bool) {
     // SAFETY: Postgres's own functions over datums of their types.
     unsafe {
         let null = (pg_sys::Datum::from(0), true);
@@ -1811,9 +1906,9 @@ pub(crate) unsafe fn finalize(a: &AggPlan, st: &AggState) -> (pg_sys::Datum, boo
                 let out = parts.join(delimiter.as_bytes());
                 (pg_sys::Datum::from(pg_sys::cstring_to_text_with_len(out.as_ptr().cast(), out.len() as i32)), false)
             }
-            Fin::Moments { deserial, finalfn, scale } => {
-                let state = moments_state(deserial.to_u32() == pg_sys::F_NUMERIC_POLY_DESERIALIZE, st, *scale);
-                deserialize_and_finalize(*deserial, *finalfn, state.as_slice().into_datum().unwrap()).map_or(null, |d| (d, false))
+            Fin::Moments { deserial, finalfn } => {
+                let state = moments_state(deserial.to_u32() == pg_sys::F_NUMERIC_POLY_DESERIALIZE, st);
+                deserialize_and_finalize(calls, *deserial, *finalfn, state.as_slice().into_datum().unwrap()).map_or(null, |d| (d, false))
             }
             Fin::Sum | Fin::Avg | Fin::SumDistinct | Fin::AvgDistinct => {
                 let avg = matches!(a.fin, Fin::Avg | Fin::AvgDistinct);
@@ -1900,22 +1995,12 @@ unsafe fn value_datum(v: &Value, t: pg_sys::Oid) -> (pg_sys::Datum, bool) {
             (Value::Int(i), _) => pg_sys::Datum::from(*i),
             (Value::Float(f), pg_sys::FLOAT4OID) => (*f as f32).into_datum().unwrap(),
             (Value::Float(f), _) => f.into_datum().unwrap(),
-            (Value::Numeric(d), _) => numeric_of(&match d {
-                Decimal::NaN => "NaN".to_string(),
-                Decimal::PosInf => "Infinity".to_string(),
-                Decimal::NegInf => "-Infinity".to_string(),
-                Decimal::Finite { digits, scale } => {
-                    let b = BigSum { negative: *digits < 0, magnitude: digits.unsigned_abs().to_be_bytes().iter().copied().skip_while(|&x| x == 0).collect(), scale: *scale, ..Default::default() };
-                    big_text(&b)
-                }
-            }),
+            (Value::Numeric(_) | Value::WideNumeric(_), _) => numeric_of(&v.numeric_text().unwrap_or_else(|| Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("a numeric aggregate value outside Postgres's bounds: {v:.80?}")).raise())),
             (Value::Bool(b), _) => pg_sys::Datum::from(*b),
             (Value::Date(d), _) => pg_sys::Datum::from(*d),
             (Value::Time(t), _) => pg_sys::Datum::from(*t),
             (Value::Uuid(u), _) => pgrx::Uuid::from_bytes(*u).into_datum().unwrap(),
             (Value::Keyword(k), _) => String::from_utf8_lossy(k).as_ref().into_datum().unwrap(),
-            // (no column of an index holds one until piece 7 lifts the unconstrained-numeric refusal)
-            (Value::WideNumeric(_), _) => Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "a wide numeric aggregate value, which no pg_bitbm25 column holds yet").raise(),
             _ => Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("an aggregate value {v:?} of no column type")).raise(),
         };
         (d, false)

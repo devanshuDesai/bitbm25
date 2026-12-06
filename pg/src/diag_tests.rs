@@ -39,6 +39,17 @@ mod unit {
             }
             assert!(index.contains(&format!("({id}.md)")), "{id} is not listed in docs/errors/README.md");
         }
+        // and every page is an id's, or a retired id's: a page kept so an error from an older
+        // version still finds it (query shape's ruling 21), which nothing raises any more
+        const RETIRED: &[&str] = &["leaves-on-several-indexes"];
+        for r in RETIRED {
+            assert!(!ids.contains(*r), "{r} is raised again: take it off RETIRED");
+        }
+        for e in std::fs::read_dir(root.join("docs/errors")).unwrap() {
+            let name = e.unwrap().file_name().into_string().unwrap();
+            let id = name.strip_suffix(".md").unwrap_or(&name);
+            assert!(id == "README" || ids.contains(id) || RETIRED.contains(&id), "docs/errors/{name} is no error's page");
+        }
     }
 
     /// Every id the engine raises (the literal ids of its `refuse` and `refused` calls) has a

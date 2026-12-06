@@ -28,6 +28,8 @@ The row's exact BM25 score for the `==>` on its table: the sum of the BM25 score
 
 A plain call and a `dense_ratio`-only call with the fields' own `k1` and `b` are the scan's own score: `ORDER BY` it is pruned (the index stops early). Other options rescore each returned row (an analysis of its text) and sort above the scan.
 
+A call with any option keeps its table's scan on the one index's own plan: not a plan that combines indexes (an intersect or union with other indexes as sources, or another Postgres index as a bitmap source), which scores with the defaults. Over several bitbm25 indexes options are refused (`query-unsupported`).
+
 ## Example
 
 ```sql

@@ -20,6 +20,8 @@ This differs from TIN, whose `tin.max_score` reads every row the `==>` matches: 
 
 Computed once per execution, on the first call: best-first from the index when the scan computes the policy's score (the default policy, or `dense_ratio` alone), the first row that qualifies; else by scoring every row that qualifies.
 
+It keeps its table's scan off the plans that combine indexes (intersect, union, bitmap sources): beside one bitbm25 index the index's own plan runs; with `==>` on several, a matcher scan over them, which scores every candidate.
+
 ## Example
 
 ```sql

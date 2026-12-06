@@ -260,12 +260,23 @@ mod bitbm25 {
         if count != want.len() as i64 {
             return format!("'{query}': count {count}, {} match", want.len());
         }
+        // the ordered scan's order (ties by id), not a Sort's: where the LIMIT covers every match a
+        // Sort over the unordered scan is as cheap (ruling 23). Set for this query alone, as
+        // Postgres sets a function's SET clause (no SQL: a standby runs this too)
+        // SAFETY: a GUC nest level opened and closed around the query, as fmgr_security_definer does.
+        let level = unsafe {
+            let level = pg_sys::NewGUCNestLevel();
+            pg_sys::set_config_option(c"enable_sort".as_ptr(), c"off".as_ptr(), pg_sys::GucContext::PGC_USERSET, pg_sys::GucSource::PGC_S_SESSION, pg_sys::GucAction::GUC_ACTION_SAVE, true, 0, false);
+            level
+        };
         let top: Vec<(u64, f32)> = Spi::connect(|c| {
             c.select(&format!("SELECT ctid, bitbm25.score(ctid) FROM {table} WHERE {column} ==> '{text}' ORDER BY bitbm25.score(ctid) DESC LIMIT 10"), None, &[])
                 .unwrap()
                 .map(|r| (id(&r), r.get::<f32>(2).unwrap().unwrap_or(f32::NAN)))
                 .collect()
         });
+        // SAFETY: the level opened above.
+        unsafe { pg_sys::AtEOXact_GUC(true, level) };
         let view = crate::view::open_view(&rel);
         let search = ::bitbm25::Search::new(view.all_parts(), q).unwrap();
         let ranked: Vec<(u64, f64)> = ::bitbm25::oracle::top_k_exhaustive(&search, usize::MAX >> 1).unwrap().into_iter().filter(|h| want.binary_search(&h.0).is_ok()).map(|h| (h.0, h.1 as f64)).collect();
@@ -378,6 +389,15 @@ mod bitbm25 {
     #[pg_extern]
     fn test_tree(sql: &str) -> String {
         planned_tree(sql).display()
+    }
+
+    /// Plans `sql` (EXPLAIN) and returns the engine aggregates of its aggregate scan (Debug text;
+    /// empty without one).
+    #[pg_extern]
+    fn test_aggs(sql: &str) -> String {
+        crate::scan::agg::LAST_AGGS.with(|l| l.borrow_mut().clear());
+        Spi::run(&format!("EXPLAIN (COSTS OFF) {sql}")).unwrap();
+        crate::scan::agg::LAST_AGGS.with(|l| l.borrow().clone())
     }
 
     /// The candidate tree (no impure column, no unknown leaf) and whether it narrows.

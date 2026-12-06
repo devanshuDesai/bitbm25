@@ -61,14 +61,13 @@ mod tests {
         assert_eq!(stored("d2").id(), d.id(), "the same definition, the same identity");
     }
 
-    #[pg_test(error = "column \"price\" is unconstrained numeric")]
-    fn refuses_unconstrained_numeric() {
-        Spi::run("SELECT bitbm25.test_allow_any_shape(true); CREATE TABLE d (price numeric); CREATE INDEX ON d USING bitbm25 (price)").unwrap();
-    }
-
-    #[pg_test(error = "column \"price\" is numeric(40,2), wider than 38 digits")]
-    fn refuses_wide_numeric() {
-        Spi::run("SELECT bitbm25.test_allow_any_shape(true); CREATE TABLE d (price numeric(40,2)); CREATE INDEX ON d USING bitbm25 (price)").unwrap();
+    /// Numerics of any precision (covering Task 17): unconstrained numeric is `NumericAny` (an array
+    /// of it multi), numeric(p > 38, s) a `Numeric` at its scale.
+    #[pg_test]
+    fn numerics_of_any_precision() {
+        Spi::run("CREATE TABLE d (a numeric, b numeric(40,2), c numeric[], e numeric(50,-5)[]); CREATE INDEX d_idx ON d USING bitbm25 (a, b, c, e)").unwrap();
+        let kinds: Vec<(i16, ColumnKind, bool)> = stored("d_idx").base.columns.iter().map(|c| (c.column, c.kind.clone(), c.multi)).collect();
+        assert_eq!(kinds, vec![(1, ColumnKind::NumericAny, false), (2, ColumnKind::Numeric { scale: 2 }, false), (3, ColumnKind::NumericAny, true), (4, ColumnKind::Numeric { scale: -5 }, true)]);
     }
 
     #[pg_test(error = "bitbm25 can't cover column \"v\" of type character varying[]")]
