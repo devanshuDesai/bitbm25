@@ -16,6 +16,7 @@ use crate::diag::{cursor_position, raise_engine, EngineAt};
 use crate::ids::unpack;
 use crate::scan::agg::{AggScan, Item};
 use crate::scan::plan::Private;
+use crate::scan::pred::PlanPred;
 use crate::view::View;
 
 /// Heap rows fetched by counts in this backend (`bitbm25.test_heap_fetches`).
@@ -193,23 +194,28 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
 unsafe fn run(s: *mut CountState, inner: &mut CountInner) -> Vec<OutRow> {
     let keys = inner.scan.keys();
     let plans = inner.scan.aggs();
-    let aggs: Vec<Agg> = plans.iter().map(|a| a.agg.clone()).collect();
+    // each aggregate with its FILTER (made the engine's `Filtered` per run, under its view)
+    let mut asked: Vec<(Agg, Option<PlanPred>)> = plans.iter().map(|a| (a.agg.clone(), a.filter.clone())).collect();
+    let n = asked.len();
     // count mode: count(*) alone, the count path and its protocol
-    if keys.is_empty() && aggs == [Agg::Count(None)] {
+    if keys.is_empty() && asked == [(Agg::Count(None), None)] {
         // SAFETY: our node.
         let n = unsafe { count(s, inner) };
         let mut st = AggState::default();
         st.count = n;
         return vec![OutRow { key: Vec::new(), states: vec![st] }];
     }
-    // a float sum's overflow is told from its inputs' range: min and max asked for too (M5)
-    let mut asked = aggs.clone();
+    // a float sum's overflow is told from its inputs' range: min and max asked for too, under
+    // the same FILTER (M5)
     let mut ranges = Vec::new();
     for (k, a) in plans.iter().enumerate() {
         if let (Agg::Sum(c) | Agg::Avg(c) | Agg::SumDistinct(c) | Agg::AvgDistinct(c), true) = (&a.agg, a.input == pg_sys::FLOAT4OID || a.input == pg_sys::FLOAT8OID) {
             ranges.push((k, asked.len()));
-            asked.extend([Agg::Min(*c), Agg::Max(*c)]);
+            asked.extend([(Agg::Min(*c), a.filter.clone()), (Agg::Max(*c), a.filter.clone())]);
         }
+    }
+    if asked.iter().any(|(a, _)| matches!(a, Agg::Percentile { cont: true, .. })) {
+        crate::scan::agg::round_percentiles_as_server();
     }
     // SAFETY: our node.
     let out = unsafe { aggregate(s, inner, &asked, &keys) };
@@ -221,12 +227,12 @@ unsafe fn run(s: *mut CountState, inner: &mut CountInner) -> Vec<OutRow> {
             for &(k, at) in &ranges {
                 (states[k].min, states[k].max) = (states[at].min.clone(), states[at + 1].max.clone());
             }
-            states.truncate(aggs.len());
+            states.truncate(n);
             OutRow { key: g.key, states }
         })
         .collect();
     if keys.is_empty() && groups.is_empty() {
-        groups.push(OutRow { key: Vec::new(), states: vec![AggState::default(); aggs.len()] });
+        groups.push(OutRow { key: Vec::new(), states: vec![AggState::default(); n] });
     }
     groups
 }
@@ -251,11 +257,28 @@ unsafe fn values(s: *mut CountState, inner: &CountInner) -> Vec<Option<(pg_sys::
 
 /// The engine's predicate over `view`, under its descriptor.
 unsafe fn pred_for(s: *mut CountState, inner: &CountInner, values: &[Option<(pg_sys::Datum, pg_sys::Oid)>], view: &View) -> (bitbm25::Pred, std::sync::Arc<bitbm25::Schema>) {
+    // SAFETY: our node.
+    let (pred, schema, _) = unsafe { preds_for(s, inner, values, view, &[]) };
+    (pred, schema)
+}
+
+/// The engine's predicate over `view`, and the aggregates `asked` with each FILTER the engine's
+/// `Filtered` (a FILTER's tree is the scan's with its own top: the same leaves and values).
+unsafe fn preds_for(s: *mut CountState, inner: &CountInner, values: &[Option<(pg_sys::Datum, pg_sys::Oid)>], view: &View, asked: &[(Agg, Option<PlanPred>)]) -> (bitbm25::Pred, std::sync::Arc<bitbm25::Schema>, Vec<Agg>) {
     let schema = crate::descriptor::engine_schema_of(&view.desc);
     // SAFETY: our node's open relations.
     let relation = unsafe { Some(((*(*s).heap).rd_id, (*(*s).index).rd_id)) };
-    let (pred, _, _) = crate::scan::exec::engine_pred(&inner.private.tree, values, &view.desc, &schema, &view.impure(), &inner.carets, (*s).css.ss.ps.state, relation);
-    (pred, schema)
+    let impure = view.impure();
+    let pred_of = |tree: &crate::scan::pred::Tree| crate::scan::exec::engine_pred(tree, values, &view.desc, &schema, &impure, &inner.carets, (*s).css.ss.ps.state, relation).0;
+    let pred = pred_of(&inner.private.tree);
+    let aggs = asked
+        .iter()
+        .map(|(a, f)| match f {
+            Some(f) => Agg::Filtered(Box::new(a.clone()), pred_of(&crate::scan::pred::Tree { pred: f.clone(), ..inner.private.tree.clone() })),
+            None => a.clone(),
+        })
+        .collect();
+    (pred, schema, aggs)
 }
 
 fn raise<T>(e: std::io::Error) -> T {
@@ -339,7 +362,7 @@ unsafe fn stale_on_replica() {
 /// expression's error from a run whose view went stale may come from a row VACUUM removed meanwhile
 /// (B6): that run is made again too, as is a failed subtraction; the last, heap-checked run sees
 /// only rows its snapshot sees, and raises its error as is.
-unsafe fn aggregate(s: *mut CountState, inner: &CountInner, aggs: &[Agg], keys: &[GroupKey]) -> AggOutput {
+unsafe fn aggregate(s: *mut CountState, inner: &CountInner, asked: &[(Agg, Option<PlanPred>)], keys: &[GroupKey]) -> AggOutput {
     let budget = crate::scan::agg::budget();
     // SAFETY: an initialized scan node and its executor state.
     unsafe {
@@ -349,8 +372,8 @@ unsafe fn aggregate(s: *mut CountState, inner: &CountInner, aggs: &[Agg], keys: 
         let rel = PgRelation::from_pg((*s).index);
         let values = values(s, inner);
         let search = |parts: Vec<Part>, view: &View| {
-            let (pred, schema) = pred_for(s, inner, &values, view);
-            Search::in_schema(schema, parts, pred).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt)
+            let (pred, schema, aggs) = preds_for(s, inner, &values, view, asked);
+            (Search::in_schema(schema, parts, pred).unwrap_or_else(raise).interrupt(crate::diag::engine_interrupt), aggs)
         };
         for attempt in 0..3 {
             let view = crate::view::open_view(&rel);
@@ -359,7 +382,8 @@ unsafe fn aggregate(s: *mut CountState, inner: &CountInner, aggs: &[Agg], keys: 
             }
             let mut vis = HeapVisibility::new((*s).heap, snapshot, true);
             PASSES.fetch_add(1, Relaxed);
-            let run = search(view.all_parts(), &view).aggregate_by(aggs, keys, budget, &mut vis);
+            let (search_all, aggs) = search(view.all_parts(), &view);
+            let run = search_all.aggregate_by(&aggs, keys, budget, &mut vis);
             let current = crate::page::meta::read_meta(&rel).generation == view.generation;
             let mut out = match run {
                 Ok(out) if current => return out,
@@ -373,7 +397,7 @@ unsafe fn aggregate(s: *mut CountState, inner: &CountInner, aggs: &[Agg], keys: 
                         return out.take().unwrap();
                     }
                     let mut out = out.take().unwrap();
-                    let over = search(grown, &view).aggregate_by(aggs, keys, budget, &mut MapOnly(&vis));
+                    let over = search(grown, &view).0.aggregate_by(&aggs, keys, budget, &mut MapOnly(&vis));
                     if over.and_then(|over| out.subtract(&over)).is_ok() {
                         return out;
                     }
@@ -385,7 +409,8 @@ unsafe fn aggregate(s: *mut CountState, inner: &CountInner, aggs: &[Agg], keys: 
         let view = crate::view::open_view(&rel);
         let mut vis = HeapVisibility::new((*s).heap, snapshot, false);
         PASSES.fetch_add(1, Relaxed);
-        search(view.all_parts(), &view).aggregate_by(aggs, keys, budget, &mut vis).unwrap_or_else(|e| crate::scan::agg::raise_aggregate_error(e))
+        let (search_all, aggs) = search(view.all_parts(), &view);
+        search_all.aggregate_by(&aggs, keys, budget, &mut vis).unwrap_or_else(|e| crate::scan::agg::raise_aggregate_error(e))
     }
 }
 

@@ -537,7 +537,7 @@ unsafe fn descending(pk: *mut pg_sys::PathKey) -> bool {
 }
 
 /// Whether `e` is `bitbm25.score(<rel>.ctid)` or its bound form.
-unsafe fn is_score_of(e: *mut pg_sys::Node, rel: *mut pg_sys::RelOptInfo) -> bool {
+pub(crate) unsafe fn is_score_of(e: *mut pg_sys::Node, rel: *mut pg_sys::RelOptInfo) -> bool {
     // SAFETY: planner nodes.
     unsafe {
         if e.is_null() || tag(e) != pg_sys::NodeTag::T_FuncExpr {

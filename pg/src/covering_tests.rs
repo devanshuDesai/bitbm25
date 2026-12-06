@@ -607,20 +607,32 @@ mod tests {
     /// (asserted: no Aggregate node), and through the row scan and Postgres's Aggregate over a
     /// fenced subquery: rows as sorted text (count_tests's `both`).
     fn both(select: &str, from: &str, where_: &str, tail: &str) -> (Vec<String>, Vec<String>) {
-        let rows = |sql: String| -> Vec<String> {
-            let mut v: Vec<String> = Spi::connect(|c| c.select(&format!("SELECT x::text FROM ({sql}) x"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap_or_default()).collect());
-            v.sort();
-            v
-        };
         let direct = format!("SELECT {select} FROM {from} WHERE {where_} {tail}");
         let plan = plan_of(&direct);
         assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{direct}: {plan}");
-        (rows(direct), rows(format!("SELECT {select} FROM (SELECT * FROM {from} WHERE {where_} OFFSET 0) s {tail}")))
+        (rows(&direct), rows(&format!("SELECT {select} FROM (SELECT * FROM {from} WHERE {where_} OFFSET 0) s {tail}")))
     }
 
-    /// A float field's zero sign is a display exception (the group's representative row).
+    /// The rows of `sql` as sorted text.
+    fn rows(sql: &str) -> Vec<String> {
+        let mut v: Vec<String> = Spi::connect(|c| c.select(&format!("SELECT x::text FROM ({sql}) x"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap_or_default()).collect());
+        v.sort();
+        v
+    }
+
+    /// A float field's zero sign is a display exception (the group's representative row; a
+    /// percentile's pick among equal values, M3), in a row and in an array.
     fn zero_sign(v: Vec<String>) -> Vec<String> {
-        v.into_iter().map(|s| s.replace("(-0,", "(0,").replace(",-0,", ",0,").replace(",-0)", ",0)")).collect()
+        let norm = |s: String| {
+            let mut s = s;
+            for (from, to) in [("(-0,", "(0,"), (",-0,", ",0,"), (",-0)", ",0)"), ("{-0,", "{0,"), (",-0}", ",0}"), ("{-0}", "{0}")] {
+                while s.contains(from) {
+                    s = s.replace(from, to);
+                }
+            }
+            s
+        };
+        v.into_iter().map(norm).collect()
     }
 
     /// Table `ag`: every covered kind, with NULLs, NaN, signed zeros, infinities, numeric NaN,
@@ -661,7 +673,7 @@ mod tests {
                               tz timestamptz, ok bool, u uuid, cat text COLLATE \"C\", k text, ia int4[], ta text[] COLLATE \"C\",
                               ir int4range, nr numrange);
              {};
-             CREATE INDEX ag_idx ON ag USING bitbm25 (body, s, i, b, n, f, f4, d, ts, tz, ok, u, cat bitbm25_keyword_ops,
+             CREATE INDEX ag_idx ON ag USING bitbm25 (body, id, s, i, b, n, f, f4, d, ts, tz, ok, u, cat bitbm25_keyword_ops,
                                                       k bitbm25_keyword_ops, ia, ta bitbm25_keyword_ops, ir, nr);
              {}",
             insert(1, 300),
@@ -746,7 +758,7 @@ mod tests {
     #[pg_test]
     fn having_and_expressions_over_aggregates() {
         fill_ag();
-        let select = "cat, sum(i) + 1, count(*) * 2, upper(cat) || count(i)";
+        let select = "cat, sum(i) + 1, count(*) * 2, upper(cat) || count(i), (array_agg(id ORDER BY id))[1:3], (array_agg(i ORDER BY i DESC, id))[1:2]";
         let tail = "GROUP BY cat HAVING count(*) > 2 AND max(i) < 900";
         let plan = plan_of(&format!("SELECT {select} FROM ag WHERE body ==> 'a' {tail}"));
         assert!(plan.contains("Filter:") && plan.contains("bitbm25 count"), "{plan}");
@@ -760,25 +772,75 @@ mod tests {
         assert_eq!((got.len(), &got), (0, &want));
         let (got, want) = both("date_trunc('day', ts) + interval '1 hour', count(*) * 0 + count(i)", "ag", "body ==> 'a'", "GROUP BY date_trunc('day', ts) HAVING min(f) < 1");
         assert_eq!(got, want);
+        // a slice taken of an aggregate also used whole (no limit), and in HAVING
+        for (select, tail) in [
+            ("cat, (array_agg(id ORDER BY id))[1:3], array_agg(id ORDER BY id)", "GROUP BY cat"),
+            ("cat, (array_agg(id ORDER BY id))[1:3]", "GROUP BY cat HAVING (array_agg(id ORDER BY id))[1:1] <> '{1}'"),
+            ("cat, (array_agg(id ORDER BY id))[1:3], (array_agg(id ORDER BY id))[1:5]", "GROUP BY cat"),
+            ("(array_agg(n ORDER BY n DESC NULLS LAST, id))[1:4], (array_agg(ts ORDER BY ts, id))[1:2]", ""),
+        ] {
+            let (got, want) = both(select, "ag", "body ==> 'a'", tail);
+            assert_eq!(got, want, "{select} {tail}");
+        }
+        // the top hits by score (bitbm25.score bound to the scan, descending; ties by heap order)
+        let direct = "SELECT cat, (array_agg(id ORDER BY bitbm25.score(ctid) DESC))[1:3], count(*) FROM ag WHERE body ==> 'a' AND i > 0 GROUP BY cat";
+        let plan = plan_of(direct);
+        assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{plan}");
+        let fenced = "SELECT cat, (array_agg(id ORDER BY sc DESC, c))[1:3], count(*) FROM (SELECT *, ctid AS c, bitbm25.score(ctid) AS sc FROM ag WHERE body ==> 'a' AND i > 0 OFFSET 0) s GROUP BY cat";
+        assert_eq!(rows(direct), rows(fenced));
     }
 
-    /// Part A's aggregates (counts of every kind, DISTINCT forms, bools) under no, one and three
-    /// keys, with and without a filter beside the search.
+    /// Every aggregate of the plan's table (part A's counts, DISTINCT forms and bools; part B's
+    /// moments, percentiles, array_agg and string_agg, FILTER) under no, one, three keys and one
+    /// key of one-row groups, with and without a filter beside the search, and with no match.
     #[pg_test]
     fn aggregates_equal_postgres() {
         fill_ag();
-        let aggs = "count(*), count(i), count(f), count(ia), count(ta), count(ir), count(nr), count(u), \
+        let part_a = "count(*), count(i), count(f), count(ia), count(ta), count(ir), count(nr), count(u), \
                     count(DISTINCT i), count(DISTINCT s), count(DISTINCT b), count(DISTINCT n), count(DISTINCT f), count(DISTINCT f4), \
                     count(DISTINCT d), count(DISTINCT ts), count(DISTINCT tz), count(DISTINCT ok), count(DISTINCT u), count(DISTINCT cat), count(DISTINCT k), \
                     sum(DISTINCT s), sum(DISTINCT i), sum(DISTINCT b), sum(DISTINCT n), sum(DISTINCT f), sum(DISTINCT f4), \
                     avg(DISTINCT s), avg(DISTINCT i), avg(DISTINCT b), avg(DISTINCT n), avg(DISTINCT f), avg(DISTINCT f4), \
                     bool_and(ok), bool_or(ok), every(ok), sum(i), avg(n), min(cat), max(ts), min(f), max(d)";
-        for (keys, tail) in [("", ""), ("cat, ", "GROUP BY cat"), ("cat, ok, i / 100, ", "GROUP BY 1, 2, 3")] {
+        let moments = ["stddev", "stddev_samp", "stddev_pop", "variance", "var_samp", "var_pop"].iter().flat_map(|f| ["s", "i", "b", "n"].map(|c| format!("{f}({c})"))).collect::<Vec<_>>().join(", ");
+        let percentiles = "percentile_cont(0.5) WITHIN GROUP (ORDER BY f), percentile_cont(0) WITHIN GROUP (ORDER BY i), \
+                    percentile_cont(1) WITHIN GROUP (ORDER BY n), percentile_cont(0.25) WITHIN GROUP (ORDER BY f4), \
+                    percentile_cont(0.3) WITHIN GROUP (ORDER BY b), percentile_cont(ARRAY[0, 0.25, NULL, 1]) WITHIN GROUP (ORDER BY s), \
+                    percentile_cont(NULL) WITHIN GROUP (ORDER BY s), percentile_cont(NULL::float8[]) WITHIN GROUP (ORDER BY f), \
+                    percentile_disc(0.5) WITHIN GROUP (ORDER BY cat), percentile_disc(ARRAY[0.25, NULL, 1, 0]) WITHIN GROUP (ORDER BY ts), \
+                    percentile_disc(0.75) WITHIN GROUP (ORDER BY n), percentile_disc(0) WITHIN GROUP (ORDER BY u), \
+                    percentile_disc(1) WITHIN GROUP (ORDER BY f), percentile_disc(0.5) WITHIN GROUP (ORDER BY f), \
+                    percentile_disc('{}'::float8[]) WITHIN GROUP (ORDER BY i), percentile_disc(ARRAY[NULL]::float8[]) WITHIN GROUP (ORDER BY i), \
+                    percentile_disc(0.3) WITHIN GROUP (ORDER BY ir), percentile_disc(0.6) WITHIN GROUP (ORDER BY ok)";
+        let collects = "array_agg(id ORDER BY id), array_agg(cat ORDER BY cat DESC NULLS FIRST, id), array_agg(f ORDER BY f, id), \
+                    array_agg(n ORDER BY id DESC), array_agg(ts ORDER BY ts NULLS FIRST, id), array_agg(u ORDER BY id), array_agg(ir ORDER BY id), \
+                    array_agg(nr ORDER BY id), array_agg(ok ORDER BY ok DESC, id), array_agg(i ORDER BY s DESC NULLS LAST, id), \
+                    array_agg(k ORDER BY d, id), string_agg(cat, ',' ORDER BY id), string_agg(k, ' | ' ORDER BY cat, id DESC)";
+        let filters = "count(*) FILTER (WHERE i > 0), sum(i) FILTER (WHERE f > 0), avg(f) FILTER (WHERE i > 0), sum(f) FILTER (WHERE ok), \
+                    var_samp(i) FILTER (WHERE ok), array_agg(id ORDER BY id) FILTER (WHERE cat = 'k1'), \
+                    percentile_cont(0.5) WITHIN GROUP (ORDER BY f) FILTER (WHERE s > 0), count(DISTINCT cat) FILTER (WHERE NOT ok), \
+                    min(f) FILTER (WHERE ia @> '{1}'), string_agg(cat, ',' ORDER BY id) FILTER (WHERE i IS NULL), \
+                    max(n) FILTER (WHERE n IS NOT NULL AND i < 0), bool_or(ok) FILTER (WHERE ir && '[2,3)'), \
+                    count(*) FILTER (WHERE cat IN ('k1', 'k2') OR i > 400), array_agg(f ORDER BY id) FILTER (WHERE f > 100)";
+        let aggs = format!("{part_a}, {moments}, {percentiles}, {collects}, {filters}");
+        // (400 one-row groups of 127 aggregates: the plan's estimate, 64 bytes an aggregate a
+        // group, is under the engine's accumulators by more than the run's 4 × work_mem)
+        Spi::run("SET LOCAL work_mem = '16MB'").unwrap();
+        for (keys, tail) in [("", ""), ("cat, ", "GROUP BY cat"), ("cat, ok, i / 100, ", "GROUP BY 1, 2, 3"), ("id, ", "GROUP BY id")] {
             for where_ in ["body ==> 'a'", "body ==> 'a' AND i > 0", "body ==> 'zzz'"] {
                 let (got, want) = both(&format!("{keys}{aggs}"), "ag", where_, tail);
                 assert_eq!(zero_sign(got), zero_sign(want), "{tail} where {where_}");
             }
         }
+        // a FILTER with ==>, against an `id IN (SELECT ...)` reference (Postgres's Agg can't
+        // evaluate ==> per row; m4)
+        let direct = "SELECT cat, count(*) FILTER (WHERE body ==> 'b'), sum(i) FILTER (WHERE body ==> 'b' AND i > 0), \
+                      array_agg(id ORDER BY id) FILTER (WHERE NOT body ==> 'b'), count(*) FROM ag WHERE body ==> 'a' GROUP BY cat";
+        let plan = plan_of(direct);
+        assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{plan}");
+        let reference = direct.replace("FILTER (WHERE body ==> 'b'", "FILTER (WHERE id IN (SELECT id FROM ag WHERE body ==> 'b')").replace("FILTER (WHERE NOT body ==> 'b'", "FILTER (WHERE NOT id IN (SELECT id FROM ag WHERE body ==> 'b')");
+        assert_ne!(direct, reference);
+        assert_eq!(rows(direct), rows(&reference));
     }
 
     /// A pushed key expression raises Postgres's own SQLSTATE and message for the row Postgres
@@ -815,6 +877,96 @@ mod tests {
             assert_eq!(pushed[0], state, "{key}");
             assert!(pushed[3].ends_with("See bitbm25 error pushed-expression-error."), "{key}: {pushed:?}");
         }
+        // percentiles: one fraction out of range raises whenever the output has a row (Postgres
+        // checks it before the group's inputs); an array only for a group with inputs
+        for (select, search, tail, raises) in [
+            ("percentile_cont(1.5) WITHIN GROUP (ORDER BY f)", "x", "", Some("percentile value 1.5 is not between 0 and 1")),
+            ("percentile_cont(1.5) WITHIN GROUP (ORDER BY f)", "zzz", "", Some("percentile value 1.5 is not between 0 and 1")),
+            ("s, percentile_cont(1.5) WITHIN GROUP (ORDER BY f)", "zzz", "GROUP BY s", None),
+            ("s, percentile_disc(-2) WITHIN GROUP (ORDER BY i) FILTER (WHERE i > 100)", "x", "GROUP BY s", Some("percentile value -2 is not between 0 and 1")),
+            ("percentile_disc('NaN') WITHIN GROUP (ORDER BY i)", "x", "", Some("percentile value NaN is not between 0 and 1")),
+            ("percentile_cont(ARRAY[0.5, 2]) WITHIN GROUP (ORDER BY f)", "x", "", Some("percentile value 2 is not between 0 and 1")),
+            ("percentile_disc(ARRAY[0.5, -1e-5, 3]) WITHIN GROUP (ORDER BY s)", "x", "", Some("percentile value -1e-05 is not between 0 and 1")),
+            ("percentile_cont(ARRAY[1e20]) WITHIN GROUP (ORDER BY f)", "x", "", Some("percentile value 1e+20 is not between 0 and 1")),
+            ("percentile_cont(ARRAY[0.5, 2]) WITHIN GROUP (ORDER BY f)", "zzz", "", None),
+            ("s, percentile_cont(ARRAY[0.5, 2]) WITHIN GROUP (ORDER BY f) FILTER (WHERE i > 100)", "x", "GROUP BY s", None),
+        ] {
+            let direct = format!("SELECT {select} FROM er WHERE body ==> '{search}' {tail}");
+            let plan = plan_of(&direct);
+            assert!(plan.contains("bitbm25 count") && !plan.contains("Aggregate"), "{select}: {plan}");
+            let fenced = format!("SELECT {select} FROM (SELECT * FROM er WHERE body ==> '{search}' OFFSET 0) s {tail}");
+            match raises {
+                Some(message) => {
+                    let (pushed, want) = (fields(&direct), fields(&fenced));
+                    assert_eq!(pushed[..2], want[..2], "{select}");
+                    assert_eq!(pushed[..2], ["22003", message], "{select}");
+                    assert!(pushed[3].ends_with("See bitbm25 error pushed-expression-error."), "{select}: {pushed:?}");
+                }
+                None => assert_eq!(rows(&direct), rows(&fenced), "{select}"),
+            }
+        }
+    }
+
+    /// Moments are Postgres's digits (A9): the state serialized as its deserializer reads it and
+    /// finalized by its own final functions. int8 near i64::MAX, numeric NaN, a one-row group (the
+    /// samples NULL), an all-NULL group, a group of NaN alone (N = 0), zero variance.
+    #[pg_test]
+    fn moments_are_postgres_digits() {
+        Spi::run(
+            "CREATE TABLE mo (id int, body text, g int, s int2, i int4, b int8, n numeric(12,3));
+             INSERT INTO mo VALUES
+               (1, 'x', 1, 32767, 2147483647, 9223372036854775807, 123456789.123),
+               (2, 'x', 1, -32768, -2147483648, 9223372036854775806, -0.001),
+               (3, 'x', 1, 1, 1, 9223372036854775000, 0),
+               (4, 'x', 2, 7, 7, 7, 'NaN'), (5, 'x', 2, 9, 9, -9223372036854775808, 1.5),
+               (6, 'x', 3, 5, 5, 5, 2.25),
+               (7, 'x', 4, NULL, NULL, NULL, NULL), (8, 'x', 4, NULL, NULL, NULL, NULL),
+               (9, 'x', 5, 0, 0, 0, 0), (10, 'x', 5, 0, 0, 0, 0),
+               (11, 'x', 6, NULL, NULL, NULL, 'NaN');
+             CREATE INDEX mo_idx ON mo USING bitbm25 (body, g, s, i, b, n);
+             INSERT INTO mo SELECT 100 + g, 'x', 7, g % 300 - 150, g * 1000 - 7, g::int8 * 3037000499, g * 1.001 - 77.5 FROM generate_series(1, 300) g",
+        )
+        .unwrap();
+        let moments = ["var_samp", "var_pop", "stddev_samp", "stddev_pop", "variance", "stddev"].iter().flat_map(|f| ["s", "i", "b", "n"].map(|c| format!("{f}({c})"))).collect::<Vec<_>>().join(", ");
+        for (select, where_, tail) in [
+            (format!("g, {moments}"), "body ==> 'x'", "GROUP BY g"),
+            (moments.clone(), "body ==> 'x'", ""),
+            (moments.clone(), "body ==> 'x' AND g = 3", ""),
+            (moments.clone(), "body ==> 'x' AND g = 7", ""),
+            (moments.clone(), "body ==> 'zzz'", ""),
+        ] {
+            let (got, want) = both(&select, "mo", where_, tail);
+            assert_eq!(got, want, "{where_} {tail}");
+        }
+    }
+
+    /// A FILTER passes the scan tree's guards (B3): no residual, no typed jsonb filter, numeric
+    /// values constants that convert; otherwise the aggregate stays with Postgres, with the rule.
+    #[pg_test]
+    fn filter_guards() {
+        fill_ag();
+        for (select, rule) in [
+            ("count(*) FILTER (WHERE n = 1.0005), count(*)", "numeric constant not representable in the index"),
+            ("count(*) FILTER (WHERE lower(k) = 'v1')", "column not covered by the index"),
+        ] {
+            let direct = format!("SELECT {select} FROM ag WHERE body ==> 'a'");
+            let plan = plan_of(&direct);
+            assert!(plan.contains("Aggregate") && !plan.contains("bitbm25 count"), "{select}: {plan}");
+            assert!(plan.contains("Aggregate Not Pushed Down: ") && plan.contains(rule), "{select}: {plan}");
+            assert_eq!(rows(&direct), rows(&format!("SELECT {select} FROM (SELECT * FROM ag WHERE body ==> 'a' OFFSET 0) s")), "{select}");
+        }
+        // a parameter in a generic plan is no constant (A3)
+        Spi::run("PREPARE fp(numeric) AS SELECT count(*) FILTER (WHERE n = $1), count(*) FROM ag WHERE body ==> 'a'; SET LOCAL plan_cache_mode = force_generic_plan").unwrap();
+        let plan = plan_of("EXECUTE fp(1.25)");
+        assert!(plan.contains("Aggregate") && !plan.contains("bitbm25 count"), "{plan}");
+        let got = Spi::get_two::<i64, i64>("EXECUTE fp(1.25)").unwrap();
+        let want = Spi::get_two::<i64, i64>("SELECT count(*) FILTER (WHERE n = 1.25), count(*) FROM (SELECT * FROM ag WHERE body ==> 'a' OFFSET 0) s").unwrap();
+        assert_eq!(got, want);
+        assert!(want.0.unwrap() > 0, "{want:?}");
+        Spi::run("DEALLOCATE fp; SET LOCAL plan_cache_mode = auto").unwrap();
+        // the same FILTER with a constant at the column's scale is pushed
+        let (got, want) = both("count(*) FILTER (WHERE n = 1.25), count(*)", "ag", "body ==> 'a'", "");
+        assert_eq!(got, want);
     }
 
     /// A deleted row the index still holds never reaches a key expression (B6): its NaN raises
@@ -843,6 +995,15 @@ mod tests {
              CREATE INDEX mb_idx ON mb USING bitbm25 (body, id); ANALYZE mb; SET LOCAL work_mem = '64kB'",
         )
         .unwrap();
+        // a collect of every row is over the estimate; its top three slice holds three rows (the
+        // run's budget, 1 MB, holds the rows' visibility, 24 bytes each, but not every id)
+        Spi::run("SET LOCAL work_mem = '256kB'").unwrap();
+        let plan = plan_of("SELECT array_agg(id) FROM mb WHERE body ==> 'x'");
+        assert!(plan.contains("Aggregate Not Pushed Down: estimated state of "), "{plan}");
+        let top = "SELECT (array_agg(id ORDER BY id DESC))[1:3] FROM mb WHERE body ==> 'x'";
+        assert!(plan_of(top).contains("bitbm25 count"), "{}", plan_of(top));
+        assert_eq!(Spi::get_one::<Vec<i32>>(top).unwrap().unwrap(), [20000, 19999, 19998]);
+        Spi::run("SET LOCAL work_mem = '64kB'").unwrap();
         let sql = "SELECT count(DISTINCT id) FROM mb WHERE body ==> 'x'";
         let plan = plan_of(sql);
         assert!(plan.contains("Aggregate") && !plan.contains("bitbm25 count"), "{plan}");
@@ -868,6 +1029,11 @@ mod tests {
             ("SELECT date_trunc('day', tz), count(*) FROM ag WHERE body ==> 'a' GROUP BY 1", "date_trunc('day'::text, tz) (GROUP BY key not computed in the index)"),
             ("SELECT i + 1, count(*) FROM ag WHERE body ==> 'a' GROUP BY 1", "(i + 1) (GROUP BY key not computed in the index)"),
             ("SELECT count(DISTINCT ia) FROM ag WHERE body ==> 'a'", "count(DISTINCT ia) (aggregate not computed in the index)"),
+            // array_agg of an array column (M13), an order Postgres's own, a keyword order not under C
+            ("SELECT array_agg(ia) FROM ag WHERE body ==> 'a'", "array_agg(ia) (aggregate not computed in the index)"),
+            ("SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY i DESC) FROM ag WHERE body ==> 'a'", "percentile_disc('0.5'::double precision) WITHIN GROUP (ORDER BY i DESC) (aggregate not computed in the index)"),
+            ("SELECT string_agg(cat, ',' ORDER BY k) FROM ag WHERE body ==> 'a'", "string_agg(cat, ','::text ORDER BY k) (keyword order needs the C or POSIX collation)"),
+            ("SELECT array_agg(DISTINCT i) FROM ag WHERE body ==> 'a'", "array_agg(DISTINCT i) (aggregate not computed in the index)"),
             // a pulled-up subquery leaves the table at range table index 2
             ("SELECT stddev(f) FROM (SELECT * FROM ag WHERE body ==> 'a') s", "stddev(f) (aggregate not computed in the index)"),
         ];

@@ -11,11 +11,13 @@ bitbm25 aggregate needs more memory than its budget of N bytes (4 × work_mem)
 ## Causes
 
 An aggregate computed in the index (`GROUP BY` groups, `count(DISTINCT)`, `sum(DISTINCT)`,
-`avg(DISTINCT)`, and later percentiles, `array_agg`, `string_agg`, facets) needs more memory for its
-groups and states than its budget: four times `work_mem`. The planner offers the aggregate scan only
-when Postgres's own estimate of the state fits `work_mem` (otherwise the plan's EXPLAIN says
+`avg(DISTINCT)`, percentiles, `array_agg`, `string_agg`, and later facets) needs more memory for
+its groups and states than its budget: four times `work_mem`. The planner offers the aggregate scan
+only when Postgres's own estimate of the state fits `work_mem` (otherwise the plan's EXPLAIN says
 `Aggregate Not Pushed Down: estimated state of N bytes exceeds work_mem`), so this error means the
-estimate was low by more than four times (stale statistics, a skewed column, a faked `n_distinct`).
+estimate was low by more than four times (stale statistics, a skewed column, a faked `n_distinct`,
+or very many aggregates over many groups: the estimate counts 64 bytes an aggregate a group, the
+engine's accumulators take about three times that).
 
 ## Diagnose
 

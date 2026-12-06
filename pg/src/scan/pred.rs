@@ -941,6 +941,30 @@ pub(crate) unsafe fn build(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Rel
     cx.out
 }
 
+/// An aggregate's `FILTER` clause as a tree over `tree`'s leaves and `exprs` (its own leaves and
+/// values appended to them); Err with the rule of a residual in it (no heap qual runs for it).
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn build_filter(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, desc: &Descriptor, ops: MatchOps, clause: *mut pg_sys::Node, tree: &mut Tree, exprs: &mut Vec<*mut pg_sys::Node>) -> Result<PlanPred, Rule> {
+    let empty = Tree { pred: PlanPred::True, leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() };
+    let out = Built { tree: std::mem::replace(tree, empty), exprs: std::mem::take(exprs), leaf_exprs: Vec::new() };
+    let mut cx = Ctx { root, rel, index, desc, ops, out };
+    // SAFETY: a planner expression of `rel`.
+    let p = unsafe { cx.walk(clause) };
+    (*tree, *exprs) = (cx.out.tree, cx.out.exprs);
+    fn residual(p: &PlanPred) -> Option<Rule> {
+        match p {
+            PlanPred::Residual { rule, .. } => Some(*rule),
+            PlanPred::And(v) | PlanPred::Or(v) => v.iter().find_map(residual),
+            PlanPred::Not(c) => residual(c),
+            _ => None,
+        }
+    }
+    match residual(&p) {
+        Some(rule) => Err(rule),
+        None => Ok(p),
+    }
+}
+
 impl PlanPred {
     pub(crate) fn has_residual(&self) -> bool {
         match self {

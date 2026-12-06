@@ -22,6 +22,7 @@ Postgres's own for the cause:
 | `stride-not-positive` | 22008 | stride must be greater than zero |
 | `origin-infinite` | 22008 | origin out of range |
 | `interval-out-of-range` | 22008 | interval out of range |
+| `percentile-out-of-range` | 22003 | percentile value %g is not between 0 and 1 (C's `%g` of the fraction; `NaN`, `Infinity`) |
 
 ## Causes
 
@@ -29,6 +30,11 @@ A `GROUP BY` key expression computed in the index (`width_bucket`, `date_bin`, `
 `::date`, the `floor(...)` histogram forms, integer division) raised an error on a value stored in a
 row the statement sees, as Postgres raises it evaluating the same expression on that row. Rows the
 statement doesn't see (deleted, not yet committed) never reach the expression.
+
+A `percentile_cont` or `percentile_disc` computed in the index has a fraction outside [0, 1] (or
+NaN). As in Postgres, one fraction raises for every output row (even a group whose inputs are all
+NULL, or the one row of a statement without `GROUP BY` that matches nothing); an array of fractions
+raises only for a group with non-NULL inputs, at its first such fraction.
 
 ## Diagnose
 

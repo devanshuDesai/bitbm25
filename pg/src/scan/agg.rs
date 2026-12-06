@@ -7,14 +7,14 @@
 
 use std::io;
 
-use bitbm25::{Agg, AggState, BigSum, ColumnKind, Decimal, GroupKey, IntWidth, Sum, TruncUnit, Value};
+use bitbm25::{Agg, AggState, BigSum, CmpOp, ColumnKind, Decimal, GroupKey, IntWidth, SortKey, Sum, TruncUnit, Value};
 use pgrx::prelude::*;
 use pgrx::{PgList, PgRelation};
 
 use crate::descriptor::Descriptor;
 use crate::diag::{raise_engine, Diag, EngineAt};
 use crate::scan::plan::Private;
-use crate::scan::pred::{covered_column, deparse, deterministic, is_c_collation, strip, Col, Rule};
+use crate::scan::pred::{btree_cmp, covered_column, deparse, deterministic, is_c_collation, strip, Col, PlanPred, Rule, Tree};
 
 /// Whether the aggregate scan may be planned (`bitbm25.enable_aggregate_scan`, Task 14).
 pub(crate) fn enabled() -> bool {
@@ -36,17 +36,19 @@ pub(crate) struct KeyPlan {
     pub(crate) typmod: i32,
 }
 
-/// An aggregate: the engine's, how its state becomes Postgres's value, Postgres's result type,
-/// and its input's type (InvalidOid for `count(*)`).
+/// An aggregate: the engine's (its FILTER, a tree over the scan's leaves and values, made the
+/// engine's `Filtered` at execution), how its state becomes Postgres's value, Postgres's result
+/// type, and its input's type (InvalidOid for `count(*)`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AggPlan {
     pub(crate) agg: Agg,
     pub(crate) fin: Fin,
+    pub(crate) filter: Option<PlanPred>,
     pub(crate) result: pg_sys::Oid,
     pub(crate) input: pg_sys::Oid,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Fin {
     Rows,
     Count,
@@ -59,6 +61,13 @@ pub(crate) enum Fin {
     AvgDistinct,
     BoolAnd,
     BoolOr,
+    /// The aggregate's own deserializer and final function over the moments' state (A9), and the
+    /// column's scale.
+    Moments { deserial: pg_sys::Oid, finalfn: pg_sys::Oid, scale: i16 },
+    /// The fraction argument (None: NULL) with its elements (None: a NULL element).
+    Percentile { cont: bool, array: bool, fractions: Option<Vec<Option<f64>>> },
+    ArrayAgg,
+    StringAgg { delimiter: String },
 }
 
 const FINS: [Fin; 11] = [Fin::Rows, Fin::Count, Fin::Sum, Fin::Avg, Fin::Min, Fin::Max, Fin::CountDistinct, Fin::SumDistinct, Fin::AvgDistinct, Fin::BoolAnd, Fin::BoolOr];
@@ -147,6 +156,44 @@ fn key_out(o: &mut Vec<u8>, k: &GroupKey) {
     }
 }
 
+fn sort_out(o: &mut Vec<u8>, k: &SortKey) {
+    match k {
+        SortKey::Score => o.push(0),
+        SortKey::Column { col, desc, nulls_first } => {
+            o.push(1);
+            o.extend_from_slice(&col.to_le_bytes());
+            o.extend_from_slice(&[*desc as u8, *nulls_first as u8]);
+        }
+    }
+}
+
+fn fin_out(o: &mut Vec<u8>, f: &Fin) {
+    match f {
+        Fin::Moments { deserial, finalfn, scale } => {
+            o.push(11);
+            o.extend_from_slice(&deserial.to_u32().to_le_bytes());
+            o.extend_from_slice(&finalfn.to_u32().to_le_bytes());
+            o.extend_from_slice(&scale.to_le_bytes());
+        }
+        Fin::Percentile { cont, array, fractions } => {
+            o.extend_from_slice(&[12, *cont as u8, *array as u8, fractions.is_some() as u8]);
+            let fractions = fractions.as_deref().unwrap_or_default();
+            o.extend_from_slice(&(fractions.len() as u32).to_le_bytes());
+            for p in fractions {
+                o.push(p.is_some() as u8);
+                o.extend_from_slice(&p.unwrap_or(0.0).to_bits().to_le_bytes());
+            }
+        }
+        Fin::ArrayAgg => o.push(13),
+        Fin::StringAgg { delimiter } => {
+            o.push(14);
+            o.extend_from_slice(&(delimiter.len() as u32).to_le_bytes());
+            o.extend_from_slice(delimiter.as_bytes());
+        }
+        f => o.push(FINS.iter().position(|x| x == f).expect("a fin without data") as u8),
+    }
+}
+
 fn agg_out(o: &mut Vec<u8>, a: &Agg) {
     let (tag, col) = match a {
         Agg::Count(None) => (0, None),
@@ -160,11 +207,28 @@ fn agg_out(o: &mut Vec<u8>, a: &Agg) {
         Agg::AvgDistinct(c) => (8, Some(c)),
         Agg::BoolAnd(c) => (9, Some(c)),
         Agg::BoolOr(c) => (10, Some(c)),
+        Agg::Moments(c) => (11, Some(c)),
+        Agg::Percentile { col, .. } => (12, Some(col)),
+        Agg::Collect { col, .. } => (13, Some(col)),
         a => unreachable!("an aggregate recognition never makes: {a:?}"),
     };
     o.push(tag);
     if let Some(c) = col {
         o.extend_from_slice(&c.to_le_bytes());
+    }
+    match a {
+        Agg::Percentile { fractions, cont, .. } => {
+            o.push(*cont as u8);
+            o.extend_from_slice(&(fractions.len() as u32).to_le_bytes());
+            fractions.iter().for_each(|p| o.extend_from_slice(&p.to_bits().to_le_bytes()));
+        }
+        Agg::Collect { order, limit, .. } => {
+            o.extend_from_slice(&(order.len() as u16).to_le_bytes());
+            order.iter().for_each(|k| sort_out(o, k));
+            o.push(limit.is_some() as u8);
+            o.extend_from_slice(&(limit.unwrap_or(0) as u64).to_le_bytes());
+        }
+        _ => {}
     }
 }
 
@@ -190,6 +254,9 @@ impl R<'_> {
     }
     fn f64(&mut self) -> f64 {
         f64::from_bits(self.i64() as u64)
+    }
+    fn oid(&mut self) -> pg_sys::Oid {
+        pg_sys::Oid::from(self.u32())
     }
 }
 
@@ -229,7 +296,35 @@ fn agg_in(r: &mut R) -> Agg {
         7 => Agg::SumDistinct(r.u16()),
         8 => Agg::AvgDistinct(r.u16()),
         9 => Agg::BoolAnd(r.u16()),
-        _ => Agg::BoolOr(r.u16()),
+        10 => Agg::BoolOr(r.u16()),
+        11 => Agg::Moments(r.u16()),
+        12 => {
+            let (col, cont, n) = (r.u16(), r.u8() != 0, r.u32());
+            Agg::Percentile { col, cont, fractions: (0..n).map(|_| r.f64()).collect() }
+        }
+        _ => {
+            let col = r.u16();
+            let order = (0..r.u16()).map(|_| if r.u8() == 0 { SortKey::Score } else { SortKey::Column { col: r.u16(), desc: r.u8() != 0, nulls_first: r.u8() != 0 } }).collect();
+            let (has, n) = (r.u8() != 0, r.i64() as usize);
+            Agg::Collect { col, order, limit: has.then_some(n) }
+        }
+    }
+}
+
+fn fin_in(r: &mut R) -> Fin {
+    match r.u8() {
+        11 => Fin::Moments { deserial: r.oid(), finalfn: r.oid(), scale: r.u16() as i16 },
+        12 => {
+            let (cont, array, has) = (r.u8() != 0, r.u8() != 0, r.u8() != 0);
+            let fractions: Vec<Option<f64>> = (0..r.u32()).map(|_| (r.u8() != 0, r.f64())).map(|(s, p)| s.then_some(p)).collect();
+            Fin::Percentile { cont, array, fractions: has.then_some(fractions) }
+        }
+        13 => Fin::ArrayAgg,
+        14 => {
+            let n = r.u32() as usize;
+            Fin::StringAgg { delimiter: String::from_utf8_lossy(r.take(n)).into_owned() }
+        }
+        t => FINS[t as usize].clone(),
     }
 }
 
@@ -248,9 +343,14 @@ impl AggScan {
                 Item::Agg(a) => {
                     o.push(1);
                     agg_out(&mut o, &a.agg);
-                    o.push(a.fin as u8);
+                    fin_out(&mut o, &a.fin);
                     o.extend_from_slice(&a.result.to_u32().to_le_bytes());
                     o.extend_from_slice(&a.input.to_u32().to_le_bytes());
+                    // a FILTER as a tree's encoding (its leaves and values are the scan's)
+                    let f = a.filter.as_ref().map(|p| Tree { pred: p.clone(), leaves: Vec::new(), residuals: Vec::new(), implied: Vec::new() }.encode()).unwrap_or_default();
+                    o.push(a.filter.is_some() as u8);
+                    o.extend_from_slice(&(f.len() as u32).to_le_bytes());
+                    o.extend_from_slice(&f);
                 }
             }
         }
@@ -262,7 +362,12 @@ impl AggScan {
         let items = (0..r.u16())
             .map(|_| match r.u8() {
                 0 => Item::Key(KeyPlan { key: key_in(&mut r), ty: pg_sys::Oid::from(r.u32()), typmod: r.u32() as i32 }),
-                _ => Item::Agg(AggPlan { agg: agg_in(&mut r), fin: FINS[r.u8() as usize], result: pg_sys::Oid::from(r.u32()), input: pg_sys::Oid::from(r.u32()) }),
+                _ => {
+                    let (agg, fin, result, input, has) = (agg_in(&mut r), fin_in(&mut r), r.oid(), r.oid(), r.u8() != 0);
+                    let n = r.u32() as usize;
+                    let filter = has.then(|| Tree::decode(r.take(n)).pred);
+                    Item::Agg(AggPlan { agg, fin, filter, result, input })
+                }
             })
             .collect();
         AggScan { items }
@@ -389,6 +494,8 @@ struct Cx<'a> {
     index: *mut pg_sys::IndexOptInfo,
     desc: &'a Descriptor,
     columns: Vec<bitbm25::ColumnSpec>,
+    /// The binding keys of the `bitbm25.score` calls bound to the row scan (plan.rs's `bind_scores`).
+    scores: Vec<i64>,
 }
 
 impl Cx<'_> {
@@ -414,19 +521,24 @@ impl Cx<'_> {
     }
 
     /// `width_bucket`'s and the floor forms' operand: a Float column, or an Int (or float4)
-    /// column cast to float8 (`i2tod`, `i4tod`, `i8tod`, `ftod`; never `numeric_float8`, B4).
-    unsafe fn float_operand(&self, n: *mut pg_sys::Node, whole: *mut pg_sys::Node) -> Result<Col, NotPushed> {
+    /// column cast to float8 (`i2tod`, `i4tod`, `i8tod`, `ftod`; never `numeric_float8`, B4);
+    /// `percentile_cont`'s also a Numeric column through `numeric_float8` (`numeric`).
+    unsafe fn float_operand(&self, n: *mut pg_sys::Node, whole: *mut pg_sys::Node, rule: Rule, numeric: bool) -> Result<Col, NotPushed> {
         // SAFETY: as above.
         unsafe {
-            let no = || self.no(Rule::GroupKeyUnsupported, whole);
+            let no = || self.no(rule, whole);
             match func(n) {
                 Some((pg_sys::F_FLOAT8_INT2 | pg_sys::F_FLOAT8_INT4 | pg_sys::F_FLOAT8_INT8, a)) if a.len() == 1 => {
-                    let c = self.column(a[0], whole, Rule::GroupKeyUnsupported)?;
+                    let c = self.column(a[0], whole, rule)?;
                     if c.kind == ColumnKind::Int { Ok(c) } else { Err(no()) }
                 }
-                Some((pg_sys::F_FLOAT8_FLOAT4, a)) if a.len() == 1 => self.column(a[0], whole, Rule::GroupKeyUnsupported),
+                Some((pg_sys::F_FLOAT8_NUMERIC, a)) if a.len() == 1 && numeric => {
+                    let c = self.column(a[0], whole, rule)?;
+                    if matches!(c.kind, ColumnKind::Numeric { .. }) { Ok(c) } else { Err(no()) }
+                }
+                Some((pg_sys::F_FLOAT8_FLOAT4, a)) if a.len() == 1 => self.column(a[0], whole, rule),
                 Some(_) => Err(no()),
-                None if pg_sys::exprType(n) == pg_sys::FLOAT8OID => self.column(n, whole, Rule::GroupKeyUnsupported),
+                None if pg_sys::exprType(n) == pg_sys::FLOAT8OID => self.column(n, whole, rule),
                 None => Err(no()),
             }
         }
@@ -441,8 +553,8 @@ impl Cx<'_> {
             let Some((pg_sys::F_FLOAT8DIV, num, den)) = a.first().and_then(|&d| op2(d)) else { return Err(no()) };
             let i = const_f64(den).ok_or_else(no)?;
             match op2(num) {
-                Some((pg_sys::F_FLOAT8MI, x, o)) => Ok((self.float_operand(x, whole)?, Some(const_f64(o).ok_or_else(no)?), i)),
-                _ => Ok((self.float_operand(num, whole)?, None, i)),
+                Some((pg_sys::F_FLOAT8MI, x, o)) => Ok((self.float_operand(x, whole, Rule::GroupKeyUnsupported, false)?, Some(const_f64(o).ok_or_else(no)?), i)),
+                _ => Ok((self.float_operand(num, whole, Rule::GroupKeyUnsupported, false)?, None, i)),
             }
         }
     }
@@ -491,7 +603,7 @@ impl Cx<'_> {
                     pg_sys::F_WIDTH_BUCKET_FLOAT8_FLOAT8_FLOAT8_INT4 if a.len() == 4 => {
                         let (low, high) = (const_f64(a[1]).ok_or_else(no)?, const_f64(a[2]).ok_or_else(no)?);
                         let count = constant(a[3]).filter(|&c| (*c).consttype == pg_sys::INT4OID).ok_or_else(no)?;
-                        let c = self.float_operand(a[0], whole)?;
+                        let c = self.float_operand(a[0], whole, Rule::GroupKeyUnsupported, false)?;
                         Ok((GroupKey::WidthBucket { col: c.col, low, high, count: (*count).constvalue.value() as i32 }, c))
                     }
                     pg_sys::F_FLOOR_FLOAT8 => {
@@ -561,24 +673,118 @@ impl Cx<'_> {
         }
     }
 
-    /// The aggregate plan of `a`, and its argument (None for `count(*)`).
+    /// The aggregate plan of `a` (its FILTER apart: `filter`), and its argument (None for
+    /// `count(*)`).
     unsafe fn agg_plan(&self, a: *mut pg_sys::Aggref) -> Result<(AggPlan, Option<*mut pg_sys::Node>), NotPushed> {
         // SAFETY: an Aggref of the statement.
         unsafe {
-            let whole = a.cast::<pg_sys::Node>();
+            use bitbm25::{Agg, ColumnKind, Value};
+            use pg_sys::*;
+            let whole = a.cast::<Node>();
             let no = |rule| self.no(rule, whole);
-            if (*a).aggkind != pg_sys::AGGKIND_NORMAL as std::ffi::c_char || (*a).agglevelsup != 0 || !(*a).aggorder.is_null() || !(*a).aggfilter.is_null() || !(*a).aggdirectargs.is_null() {
-                return Err(no(Rule::AggregateUnsupported));
-            }
             let f = (*a).aggfnoid.to_u32();
             let distinct = !(*a).aggdistinct.is_null();
             let result = (*a).aggtype;
-            if f == pg_sys::F_COUNT_ && (*a).aggstar {
-                return Ok((AggPlan { agg: Agg::Count(None), fin: Fin::Rows, result, input: pg_sys::InvalidOid }, None));
+            let percentile = match f {
+                F_PERCENTILE_CONT_FLOAT8_FLOAT8 => Some((true, false)),
+                F_PERCENTILE_CONT__FLOAT8_FLOAT8 => Some((true, true)),
+                F_PERCENTILE_DISC_FLOAT8_ANYELEMENT => Some((false, false)),
+                F_PERCENTILE_DISC__FLOAT8_ANYELEMENT => Some((false, true)),
+                _ => None,
+            };
+            let collect = matches!(f, F_ARRAY_AGG_ANYNONARRAY | F_STRING_AGG_TEXT_TEXT);
+            let kind = if percentile.is_some() { AGGKIND_ORDERED_SET } else { AGGKIND_NORMAL };
+            // (an ORDER BY only where the order is the result's; no DISTINCT for those)
+            if (*a).aggkind != kind as std::ffi::c_char
+                || (*a).agglevelsup != 0
+                || (!(*a).aggorder.is_null() && percentile.is_none() && !collect)
+                || (!(*a).aggdirectargs.is_null() && percentile.is_none())
+                || (distinct && (collect || percentile.is_some()))
+            {
+                return Err(no(Rule::AggregateUnsupported));
+            }
+            if f == F_COUNT_ && (*a).aggstar {
+                return Ok((AggPlan { agg: Agg::Count(None), fin: Fin::Rows, filter: None, result, input: InvalidOid }, None));
+            }
+            // the inputs (an ORDER BY's own expressions are resjunk entries after them)
+            let inputs: Vec<*mut Node> = PgList::<TargetEntry>::from_pg((*a).args).iter_ptr().filter(|&t| !(*t).resjunk).map(|t| (*t).expr.cast()).collect();
+            let sorts: Vec<*mut SortGroupClause> = PgList::<SortGroupClause>::from_pg((*a).aggorder).iter_ptr().collect();
+            let Some((&arg, rest)) = inputs.split_first() else { return Err(no(Rule::AggregateUnsupported)) };
+            let input = exprType(arg);
+            let fits = |agg: &Agg, c: &Col| if bitbm25::agg_fits(agg, &self.columns[c.col as usize]) { Ok(()) } else { Err(no(Rule::AggregateUnsupported)) };
+            let done = |agg: Agg, fin: Fin| Ok((AggPlan { agg, fin, filter: None, result, input }, Some(arg)));
+            if let Some((cont, array)) = percentile {
+                // ascending (the type's `<`; NULLs are left out wherever they sort)
+                let ([sort], []) = (&sorts[..], rest) else { return Err(no(Rule::AggregateUnsupported)) };
+                if btree_cmp((**sort).sortop, input) != Some(CmpOp::Lt) {
+                    return Err(no(Rule::AggregateUnsupported));
+                }
+                let c = if cont { self.float_operand(arg, whole, Rule::AggregateUnsupported, true)? } else { self.column(arg, whole, Rule::AggregateUnsupported)? };
+                if c.kind == ColumnKind::Keyword && !is_c_collation(exprCollation(arg)) {
+                    return Err(no(Rule::KeywordOrderNeedsCCollation));
+                }
+                fits(&Agg::Percentile { col: c.col, fractions: Vec::new(), cont }, &c)?;
+                // the fractions: a Const (A3), an array one-dimensional from 1 (M2)
+                let [d] = args((*a).aggdirectargs)[..] else { return Err(no(Rule::AggregateUnsupported)) };
+                let d = strip(d);
+                if tag(d) != NodeTag::T_Const {
+                    return Err(no(Rule::AggregateUnsupported));
+                }
+                let k = d.cast::<Const>();
+                let fractions = if (*k).constisnull {
+                    None
+                } else if array {
+                    let Some((vs, true)) = crate::row::array_values((*k).constvalue, &ColumnKind::Float) else { return Err(no(Rule::AggregateUnsupported)) };
+                    Some(vs.iter().map(|v| if let Value::Float(p) = v { Some(*p) } else { None }).collect())
+                } else {
+                    Some(vec![Some(f64::from_bits((*k).constvalue.value() as u64))])
+                };
+                // the engine computes in-range fractions; a NULL argument (NULL in every group) or one
+                // out of range (raised by `finalize` as Postgres raises it) needs the count alone
+                let given: Vec<f64> = fractions.iter().flatten().flatten().copied().collect();
+                let agg = if !given.is_empty() && given.iter().all(|p| (0.0..=1.0).contains(p)) { Agg::Percentile { col: c.col, fractions: given, cont } } else { Agg::Count(Some(c.col)) };
+                return done(agg, Fin::Percentile { cont, array, fractions });
+            }
+            if collect {
+                let c = self.column(arg, whole, Rule::AggregateUnsupported)?;
+                let fin = match rest {
+                    // string_agg(keyword, delimiter): the delimiter a non-NULL Const (A3)
+                    [delim] if f == F_STRING_AGG_TEXT_TEXT && c.kind == ColumnKind::Keyword && !c.multi => match constant(*delim) {
+                        Some(k) => Fin::StringAgg { delimiter: <&str as FromDatum>::from_polymorphic_datum((*k).constvalue, false, TEXTOID).unwrap_or("").to_owned() },
+                        None => return Err(no(Rule::AggregateUnsupported)),
+                    },
+                    // array_agg of a scalar (of an array it's another function, M13)
+                    [] if f == F_ARRAY_AGG_ANYNONARRAY && !c.multi => Fin::ArrayAgg,
+                    _ => return Err(no(Rule::AggregateUnsupported)),
+                };
+                let agg = Agg::Collect { col: c.col, order: self.collect_order(a, &sorts, whole)?, limit: None };
+                fits(&agg, &c)?;
+                return done(agg, fin);
+            }
+            let moments = matches!(
+                f,
+                F_STDDEV_INT2 | F_STDDEV_INT4 | F_STDDEV_INT8 | F_STDDEV_NUMERIC | F_STDDEV_SAMP_INT2 | F_STDDEV_SAMP_INT4 | F_STDDEV_SAMP_INT8 | F_STDDEV_SAMP_NUMERIC
+                    | F_STDDEV_POP_INT2 | F_STDDEV_POP_INT4 | F_STDDEV_POP_INT8 | F_STDDEV_POP_NUMERIC | F_VARIANCE_INT2 | F_VARIANCE_INT4 | F_VARIANCE_INT8
+                    | F_VARIANCE_NUMERIC | F_VAR_SAMP_INT2 | F_VAR_SAMP_INT4 | F_VAR_SAMP_INT8 | F_VAR_SAMP_NUMERIC | F_VAR_POP_INT2 | F_VAR_POP_INT4
+                    | F_VAR_POP_INT8 | F_VAR_POP_NUMERIC
+            );
+            if !rest.is_empty() {
+                return Err(no(Rule::AggregateUnsupported));
+            }
+            if moments {
+                let c = self.column(arg, whole, Rule::AggregateUnsupported)?;
+                // the state's format is its deserializer's (numeric_poly_*: int2, int4; numeric_*:
+                // int8, numeric)
+                let (deserial, finalfn) = aggregate_functions((*a).aggfnoid);
+                if distinct || !matches!(deserial.to_u32(), F_NUMERIC_POLY_DESERIALIZE | F_NUMERIC_DESERIALIZE) {
+                    return Err(no(Rule::AggregateUnsupported));
+                }
+                let agg = Agg::Moments(c.col);
+                fits(&agg, &c)?;
+                let scale = if let ColumnKind::Numeric { scale } = c.kind { scale } else { 0 };
+                return done(agg, Fin::Moments { deserial, finalfn, scale });
             }
             let Some(fin) = fin_of(f, distinct) else { return Err(no(Rule::AggregateUnsupported)) };
-            let args = PgList::<pg_sys::TargetEntry>::from_pg((*a).args);
-            let [arg] = args.iter_ptr().map(|t| (*t).expr.cast::<pg_sys::Node>()).collect::<Vec<_>>()[..] else { return Err(no(Rule::AggregateUnsupported)) };
             let c = self.column(arg, whole, Rule::AggregateUnsupported)?;
             let coll = (*a).inputcollid;
             if c.kind == ColumnKind::Keyword {
@@ -601,13 +807,82 @@ impl Cx<'_> {
                 Fin::AvgDistinct => Agg::AvgDistinct(c.col),
                 Fin::BoolAnd => Agg::BoolAnd(c.col),
                 Fin::BoolOr => Agg::BoolOr(c.col),
-                Fin::Rows => unreachable!("count(*) has no argument"),
+                _ => unreachable!("fin_of gives part A's finalizations"),
             };
-            if !bitbm25::agg_fits(&agg, &self.columns[c.col as usize]) {
-                return Err(no(Rule::AggregateUnsupported));
-            }
-            Ok((AggPlan { agg, fin, result, input: pg_sys::exprType(arg) }, Some(arg)))
+            fits(&agg, &c)?;
+            done(agg, fin)
         }
+    }
+
+    /// A collect's order (array_agg's, string_agg's `ORDER BY`): covered scalar columns in their
+    /// type's btree order (keywords under C or POSIX), and this scan's bound score descending.
+    unsafe fn collect_order(&self, a: *mut pg_sys::Aggref, sorts: &[*mut pg_sys::SortGroupClause], whole: *mut pg_sys::Node) -> Result<Vec<SortKey>, NotPushed> {
+        // SAFETY: the Aggref's sort clauses and target entries.
+        unsafe {
+            let no = |rule| self.no(rule, whole);
+            sorts
+                .iter()
+                .map(|&s| {
+                    let e = pg_sys::get_sortgroupclause_expr(s, (*a).args).cast::<pg_sys::Node>();
+                    let cmp = btree_cmp((*s).sortop, pg_sys::exprType(e));
+                    if crate::scan::plan::is_score_of(e, self.rel) {
+                        // `bitbm25.score_bound(ctid, K)` of this scan, best first
+                        let f = e.cast::<pg_sys::FuncExpr>();
+                        let k = PgList::<pg_sys::Node>::from_pg((*f).args).get_ptr(1).and_then(|k| const_int(k));
+                        let bound = Some((*f).funcid) == crate::scan::score_bound_function() && k.is_some_and(|k| self.scores.contains(&k));
+                        return if bound && cmp == Some(CmpOp::Gt) { Ok(SortKey::Score) } else { Err(no(Rule::AggregateUnsupported)) };
+                    }
+                    let c = self.column(e, whole, Rule::AggregateUnsupported)?;
+                    if c.multi || matches!(c.kind, ColumnKind::Range(_)) {
+                        return Err(no(Rule::AggregateUnsupported));
+                    }
+                    if c.kind == ColumnKind::Keyword && !is_c_collation(pg_sys::exprCollation(e)) {
+                        return Err(no(Rule::KeywordOrderNeedsCCollation));
+                    }
+                    let desc = match cmp {
+                        Some(CmpOp::Lt) => false,
+                        Some(CmpOp::Gt) => true,
+                        _ => return Err(no(Rule::NonDefaultOperator)),
+                    };
+                    Ok(SortKey::Column { col: c.col, desc, nulls_first: (*s).nulls_first })
+                })
+                .collect()
+        }
+    }
+
+    /// `a`'s FILTER as a tree over the scan's leaves and values (`tree`, `exprs`: its own appended),
+    /// passing the scan tree's guards (B3): no residual, no typed jsonb filter, every value whose
+    /// conversion can fail a `Const` that converts.
+    unsafe fn filter(&self, a: *mut pg_sys::Aggref, tree: &mut Tree, exprs: &mut Vec<*mut pg_sys::Node>) -> Result<PlanPred, NotPushed> {
+        // SAFETY: the Aggref's FILTER, a planner expression of the rel.
+        unsafe {
+            let clause = (*a).aggfilter.cast::<pg_sys::Node>();
+            let ops = crate::scan::match_operators().unwrap_or(crate::scan::MatchOps([pg_sys::InvalidOid; 2]));
+            let p = crate::scan::pred::build_filter(self.root, self.rel, self.index, self.desc, ops, clause, tree, exprs).map_err(|rule| self.no(rule, clause))?;
+            if p.has_json_typed_filter() {
+                return Err(NotPushed { rule: Rule::AggregateUnsupported, what: "typed jsonb sub-column".into() });
+            }
+            if !exact_filters(&p, (*self.index).indexoid, exprs) {
+                return Err(self.no(Rule::NumericConstantNotAtScale, clause));
+            }
+            Ok(p)
+        }
+    }
+}
+
+/// Aggregate `f`'s deserialization and final functions (`pg_aggregate`, through its syscache).
+unsafe fn aggregate_functions(f: pg_sys::Oid) -> (pg_sys::Oid, pg_sys::Oid) {
+    // SAFETY: a syscache lookup, released below.
+    unsafe {
+        let t = pg_sys::SearchSysCache1(pg_sys::SysCacheIdentifier::AGGFNOID as i32, pg_sys::Datum::from(f));
+        if t.is_null() {
+            return (pg_sys::InvalidOid, pg_sys::InvalidOid);
+        }
+        let h = (*t).t_data;
+        let form = h.cast::<u8>().add((*h).t_hoff as usize).cast::<pg_sys::FormData_pg_aggregate>();
+        let fns = ((*form).aggdeserialfn, (*form).aggfinalfn);
+        pg_sys::ReleaseSysCache(t);
+        fns
     }
 }
 
@@ -657,13 +932,36 @@ unsafe fn coalesce_value(k: &GroupKey, col: &Col, c: *mut pg_sys::Const) -> Opti
     }
 }
 
+/// `[1:n]` with constants (`n` ≥ 1): n.
+unsafe fn slice_len(r: *mut pg_sys::SubscriptingRef) -> Option<usize> {
+    // SAFETY: a SubscriptingRef's subscript lists (an omitted bound is a NULL entry).
+    unsafe {
+        let (lo, hi) = (args((*r).reflowerindexpr), args((*r).refupperindexpr));
+        let ([l], [h]) = (&lo[..], &hi[..]) else { return None };
+        if !(*r).refassgnexpr.is_null() || l.is_null() || h.is_null() || const_int(*l) != Some(1) {
+            return None;
+        }
+        const_int(*h).filter(|&n| n >= 1).map(|n| n as usize)
+    }
+}
+
 /// The scan's tuple from the statement's targets and HAVING (ruling A1): every `Aggref`, once,
-/// outside the subexpressions equal to a key; Err with the first other column reference.
-unsafe fn tuple_aggrefs(roots: &[*mut pg_sys::Node], keys: &[*mut pg_sys::Node]) -> Result<Vec<*mut pg_sys::Aggref>, *mut pg_sys::Node> {
+/// outside the subexpressions equal to a key, with the largest `n` of its `[1:n]` slices when
+/// every use of it is one (a collect's limit); Err with the first other column reference.
+unsafe fn tuple_aggrefs(roots: &[*mut pg_sys::Node], keys: &[*mut pg_sys::Node]) -> Result<Vec<(*mut pg_sys::Aggref, Option<usize>)>, *mut pg_sys::Node> {
     struct W<'k> {
         keys: &'k [*mut pg_sys::Node],
-        aggs: Vec<*mut pg_sys::Aggref>,
+        aggs: Vec<(*mut pg_sys::Aggref, Option<usize>)>,
         bad: *mut pg_sys::Node,
+    }
+    impl W<'_> {
+        unsafe fn add(&mut self, a: *mut pg_sys::Node, slice: Option<usize>) {
+            // SAFETY: Aggref nodes.
+            match self.aggs.iter_mut().find(|e| unsafe { pg_sys::equal(e.0.cast(), a.cast()) }) {
+                Some(e) => e.1 = e.1.zip(slice).map(|(x, y)| x.max(y)),
+                None => self.aggs.push((a.cast(), slice)),
+            }
+        }
     }
     #[pg_guard]
     unsafe extern "C-unwind" fn walk(node: *mut pg_sys::Node, cx: *mut std::ffi::c_void) -> bool {
@@ -678,9 +976,11 @@ unsafe fn tuple_aggrefs(roots: &[*mut pg_sys::Node], keys: &[*mut pg_sys::Node])
             }
             match tag(node) {
                 pg_sys::NodeTag::T_Aggref => {
-                    if !w.aggs.iter().any(|&a| pg_sys::equal(a.cast(), node.cast())) {
-                        w.aggs.push(node.cast());
-                    }
+                    w.add(node, None);
+                    false
+                }
+                pg_sys::NodeTag::T_SubscriptingRef if tag((*node.cast::<pg_sys::SubscriptingRef>()).refexpr.cast()) == pg_sys::NodeTag::T_Aggref && slice_len(node.cast()).is_some() => {
+                    w.add((*node.cast::<pg_sys::SubscriptingRef>()).refexpr.cast(), slice_len(node.cast()));
                     false
                 }
                 pg_sys::NodeTag::T_Var | pg_sys::NodeTag::T_PlaceHolderVar | pg_sys::NodeTag::T_GroupingFunc | pg_sys::NodeTag::T_WindowFunc => {
@@ -705,7 +1005,7 @@ unsafe fn tuple_aggrefs(roots: &[*mut pg_sys::Node], keys: &[*mut pg_sys::Node])
 /// numrange: a value not at the column's scale, a bound over 38 digits) has a `Const` value that
 /// converts as the scan converts it (`pred::const_converts`): the engine's tree is then exact
 /// without a heap recheck. Other kinds take any value expression.
-pub(crate) unsafe fn exact_filters(p: &crate::scan::pred::PlanPred, index: pg_sys::Oid, exprs: &PgList<pg_sys::Node>) -> bool {
+pub(crate) unsafe fn exact_filters(p: &crate::scan::pred::PlanPred, index: pg_sys::Oid, exprs: &[*mut pg_sys::Node]) -> bool {
     use crate::scan::pred::{FilterKind, PlanPred};
     // SAFETY: the planner's expressions; the index's descriptor.
     unsafe {
@@ -724,7 +1024,7 @@ pub(crate) unsafe fn exact_filters(p: &crate::scan::pred::PlanPred, index: pg_sy
                 if !matches!(elem, ColumnKind::Numeric { .. } | ColumnKind::NumericAny) || matches!(kind, FilterKind::IsNull | FilterKind::Test(_)) {
                     return true;
                 }
-                exprs.get_ptr(*arg as usize).is_some_and(|e| crate::scan::pred::const_converts(p, e, &desc) == Some(true))
+                exprs.get(*arg as usize).is_some_and(|&e| crate::scan::pred::const_converts(p, e, &desc) == Some(true))
             }
             _ => true,
         }
@@ -802,14 +1102,16 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
         }
         // a numeric filter whose value isn't a constant exact at the column's scale would be True
         // in the engine's tree (Postgres rechecks it, but this scan has no heap qual): no path
-        let scan_exprs = PgList::<pg_sys::Node>::from_pg(PgList::<pg_sys::Node>::from_pg((*cp).custom_private).get_ptr(1).unwrap_or(std::ptr::null_mut()).cast());
-        if !exact_filters(&private.tree.pred, private.index, &scan_exprs) {
+        let mut exprs: Vec<*mut pg_sys::Node> = PgList::<pg_sys::Node>::from_pg(PgList::<pg_sys::Node>::from_pg((*cp).custom_private).get_ptr(1).unwrap_or(std::ptr::null_mut()).cast()).iter_ptr().collect();
+        if !exact_filters(&private.tree.pred, private.index, &exprs) {
             return;
         }
         let Some(info) = PgList::<pg_sys::IndexOptInfo>::from_pg((*input).indexlist).iter_ptr().find(|&i| (*i).indexoid == private.index) else { return };
         let rel = PgRelation::with_lock(private.index, pg_sys::NoLock as pg_sys::LOCKMODE);
         let desc = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
-        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_schema().columns };
+        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_schema().columns, scores: private.scores.clone() };
+        // the FILTER trees' leaves and values join the scan's (B3)
+        let mut tree = private.tree.clone();
         let target = (*root).upper_targets[pg_sys::UpperRelationKind::UPPERREL_GROUP_AGG as usize];
         let planned = (|| -> Result<Option<(AggScan, Vec<*mut pg_sys::Node>, Vec<Option<*mut pg_sys::Node>>)>, NotPushed> {
             // 1. the keys, in GROUP BY order
@@ -826,15 +1128,21 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
             if items.is_empty() && aggrefs.is_empty() {
                 return Ok(None); // a degenerate grouping: nothing to compute
             }
-            // 3. each aggregate
+            // 3. each aggregate, its slice's limit and its FILTER
             let mut agg_args = Vec::new();
-            for &a in &aggrefs {
-                let (plan, arg) = cx.agg_plan(a)?;
+            for &(a, limit) in &aggrefs {
+                let (mut plan, arg) = cx.agg_plan(a)?;
+                if let (Agg::Collect { limit: l, .. }, Fin::ArrayAgg) = (&mut plan.agg, &plan.fin) {
+                    *l = limit;
+                }
+                if !(*a).aggfilter.is_null() {
+                    plan.filter = Some(cx.filter(a, &mut tree, &mut exprs)?);
+                }
                 items.push(Item::Agg(plan));
                 agg_args.push(arg);
             }
             let mut tuple = key_exprs;
-            tuple.extend(aggrefs.iter().map(|&a| a.cast::<pg_sys::Node>()));
+            tuple.extend(aggrefs.iter().map(|&(a, _)| a.cast::<pg_sys::Node>()));
             Ok(Some((AggScan { items }, tuple, agg_args)))
         })();
         let (scan, tuple, agg_args) = match planned {
@@ -855,12 +1163,18 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
         let groups = groups_of(&tuple[..nkeys]);
         let mut bytes = groups * (96.0 + tuple[..nkeys].iter().map(|&k| width(k)).sum::<f64>());
         for (plan, arg) in scan.aggs().iter().zip(&agg_args) {
-            bytes += match (plan.fin, arg) {
+            bytes += match (&plan.fin, arg) {
                 (Fin::CountDistinct | Fin::SumDistinct | Fin::AvgDistinct, Some(arg)) => {
                     let mut by = tuple[..nkeys].to_vec();
                     by.push(*arg);
                     groups_of(&by) * (width(*arg) + 48.0)
                 }
+                (Fin::ArrayAgg | Fin::StringAgg { .. }, Some(arg)) => {
+                    let held = if let Agg::Collect { limit: Some(n), .. } = plan.agg { groups * n as f64 } else { rows };
+                    rows.min(held) * (width(*arg) + 32.0)
+                }
+                (Fin::Percentile { cont: true, .. }, _) => rows * 24.0,
+                (Fin::Percentile { cont: false, .. }, Some(arg)) => rows * (width(*arg) + 24.0),
                 _ => groups * 64.0,
             };
         }
@@ -883,7 +1197,7 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
         (*p).path.rows = if nkeys == 0 { 1.0 } else { groups };
         (*p).path.startup_cost = cost;
         (*p).path.total_cost = cost;
-        (private.keys, private.key_names, private.scores, private.k) = (Vec::new(), Vec::new(), Vec::new(), -1);
+        (private.keys, private.key_names, private.scores, private.k, private.tree) = (Vec::new(), Vec::new(), Vec::new(), -1, tree);
         let mut list = PgList::<pg_sys::Node>::from_pg(private.to_list());
         list.push(pg_sys::makeInteger((*rte).relid.to_u32() as i64 as _).cast());
         list.push(pg_sys::makeInteger((*input).relid as i64 as _).cast());
@@ -892,7 +1206,7 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
         list.push(node_list(&tuple).cast());
         list.push(pg_sys::copyObjectImpl((*parse).havingQual.cast()).cast());
         let leaf_keys: std::collections::BTreeSet<u16> = private.tree.leaves.iter().map(|l| l.key).collect();
-        let values: Vec<*mut pg_sys::Node> = scan_exprs.iter_ptr().enumerate().map(|(i, e)| if leaf_keys.contains(&(i as u16)) { pg_sys::makeNullConst(pg_sys::TEXTOID, -1, pg_sys::InvalidOid).cast() } else { e }).collect();
+        let values: Vec<*mut pg_sys::Node> = exprs.iter().enumerate().map(|(i, &e)| if leaf_keys.contains(&(i as u16)) { pg_sys::makeNullConst(pg_sys::TEXTOID, -1, pg_sys::InvalidOid).cast() } else { e }).collect();
         list.push(node_list(&values).cast());
         (*p).custom_private = list.into_pg();
         (*p).methods = &raw const crate::scan::count::PATH_METHODS;
@@ -1047,15 +1361,179 @@ fn checked_float(f: f64, st: &AggState) -> f64 {
     f
 }
 
+/// C's `%g` (precision 6), with Postgres's snprintf's NaN and infinities (M2).
+fn fmt_g(x: f64) -> String {
+    if x.is_nan() {
+        return "NaN".into();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+    let trim = |t: String| if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.').to_string() } else { t };
+    // the exponent the value has once rounded to six significant digits decides the style
+    let e = format!("{x:.5e}");
+    let (mantissa, exp) = e.split_once('e').expect("an exponent");
+    let exp: i32 = exp.parse().expect("an integer exponent");
+    if !(-4..6).contains(&exp) {
+        return format!("{}e{}{:02}", trim(mantissa.to_string()), if exp < 0 { '-' } else { '+' }, exp.abs());
+    }
+    trim(format!("{x:.*}", (5 - exp) as usize))
+}
+
+/// Has the engine round `percentile_cont` as this server's does (`bitbm25::set_percentile_fma`):
+/// asked of the server once per backend, by two statements whose results differ by the rounding.
+pub(crate) fn round_percentiles_as_server() {
+    thread_local! {
+        static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if ASKED.get() {
+        return;
+    }
+    // 0.3 of nine 0s and twenty-one 1s is the interpolation's proportion; 0.1 of (0.1, 0.2) is
+    // float8_lerp's sum
+    let ones = (0..30).map(|g| if g >= 9 { "1" } else { "0" }).collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT pg_catalog.percentile_cont(0.3::float8) WITHIN GROUP (ORDER BY x),
+                (SELECT pg_catalog.percentile_cont(0.1::float8) WITHIN GROUP (ORDER BY y) FROM pg_catalog.unnest('{{0.1,0.2}}'::float8[]) y)
+           FROM pg_catalog.unnest('{{{ones}}}'::float8[]) x"
+    );
+    let probe = Spi::get_two::<f64, f64>(&sql).ok();
+    let (proportion, lerp) = match probe {
+        Some((Some(p), Some(l))) if [0.6999999999999997, 0.6999999999999993].contains(&p) && [0.11, 0.11000000000000001].contains(&l) => (p == 0.6999999999999997, l == 0.11),
+        other => Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("percentile_cont rounds neither with nor without fused multiply-adds here: {other:?}")).raise(),
+    };
+    bitbm25::set_percentile_fma(proportion, lerp);
+    ASKED.set(true);
+}
+
+/// Postgres's percentile error for fraction `p` (orderedsetaggs.c), as a pushed expression's.
+fn percentile_out_of_range(cont: bool, p: f64) -> ! {
+    let function = if cont { "percentile_cont" } else { "percentile_disc" };
+    Diag::new("pushed-expression-error", PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, format!("percentile value {} is not between 0 and 1", fmt_g(p)))
+        .detail(format!("cause = percentile-out-of-range, function = {function}"))
+        .hint(EXPRESSION_HINT)
+        .raise()
+}
+
+/// A base-10000 `NumericVar` as `numericvar_serialize` writes it (big-endian int32 ndigits, weight,
+/// sign, dscale, then int16 digits), normalized (no leading or trailing zero digit; zero is no
+/// digit, weight 0, positive) (M1).
+fn numericvar_out(o: &mut Vec<u8>, b: &BigSum, dscale: i32) {
+    let text = big_text(&BigSum { nan: 0, pos_inf: 0, neg_inf: 0, ..b.clone() });
+    let t = text.trim_start_matches('-');
+    let (int, frac) = t.split_once('.').unwrap_or((t, ""));
+    let int = int.trim_start_matches('0');
+    // whole base-10000 digits on both sides of the point
+    let (lead, tail) = ((4 - int.len() % 4) % 4, (4 - frac.len() % 4) % 4);
+    let padded = format!("{}{int}{frac}{}", "0".repeat(lead), "0".repeat(tail));
+    let mut digits: Vec<i16> = padded.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).unwrap().parse().unwrap()).collect();
+    let mut weight = ((lead + int.len()) / 4) as i32 - 1;
+    let zeros = digits.iter().take_while(|&&d| d == 0).count();
+    digits.drain(..zeros);
+    weight -= zeros as i32;
+    while digits.last() == Some(&0) {
+        digits.pop();
+    }
+    if digits.is_empty() {
+        weight = 0;
+    }
+    // NUMERIC_NEG, NUMERIC_POS (numeric.c)
+    let sign: i32 = if b.negative && !digits.is_empty() { 0x4000 } else { 0 };
+    for v in [digits.len() as i32, weight, sign, dscale] {
+        o.extend_from_slice(&v.to_be_bytes());
+    }
+    digits.iter().for_each(|d| o.extend_from_slice(&d.to_be_bytes()));
+}
+
+/// The moments' state as the aggregate's deserializer reads it (A9, M1): `numeric_poly_*` (int2,
+/// int4): N, Σx, Σx²; `numeric_*` (int8, numeric): N (NaN and infinities apart), Σx, Σx², maxScale
+/// and maxScaleCount (every finite value has the column's scale), the NaN, +Inf, −Inf counts.
+fn moments_state(poly: bool, st: &AggState, scale: i16) -> Vec<u8> {
+    let (x, x2) = match &st.moments {
+        Some((Sum::Exact(x), Sum::Exact(x2))) => (x.clone(), x2.clone()),
+        _ => Default::default(),
+    };
+    let n = st.count - x.nan - x.pos_inf - x.neg_inf;
+    let s = scale.max(0) as i32; // (a numeric's dscale is never negative)
+    let mut o = (n as i64).to_be_bytes().to_vec();
+    numericvar_out(&mut o, &x, s);
+    numericvar_out(&mut o, &x2, 2 * s);
+    if !poly {
+        o.extend_from_slice(&(if n > 0 { s } else { 0 }).to_be_bytes());
+        for v in [n, x.nan, x.pos_inf, x.neg_inf] {
+            o.extend_from_slice(&(v as i64).to_be_bytes());
+        }
+    }
+    o
+}
+
+/// `finalfn(deserial(state))` through one hand-built call whose context is a zeroed `AggState`
+/// node (the deserializers check only that); None when the final function returns NULL.
+unsafe fn deserialize_and_finalize(deserial: pg_sys::Oid, finalfn: pg_sys::Oid, state: pg_sys::Datum) -> Option<pg_sys::Datum> {
+    // SAFETY: palloc'd nodes the size Postgres's are; builtins called with arguments of their types.
+    unsafe {
+        let agg = pg_sys::palloc0(std::mem::size_of::<pg_sys::AggState>()).cast::<pg_sys::AggState>();
+        (*agg).ss.ps.type_ = pg_sys::NodeTag::T_AggState;
+        let fcinfo = pg_sys::palloc0(std::mem::size_of::<pg_sys::FunctionCallInfoBaseData>() + 2 * std::mem::size_of::<pg_sys::NullableDatum>()).cast::<pg_sys::FunctionCallInfoBaseData>();
+        let call = |f: pg_sys::Oid, arg: pg_sys::Datum, nargs: i16| -> Option<pg_sys::Datum> {
+            let flinfo = pg_sys::palloc0(std::mem::size_of::<pg_sys::FmgrInfo>()).cast::<pg_sys::FmgrInfo>();
+            pg_sys::fmgr_info(f, flinfo);
+            (*fcinfo).flinfo = flinfo;
+            (*fcinfo).context = agg.cast();
+            (*fcinfo).fncollation = pg_sys::InvalidOid;
+            (*fcinfo).isnull = false;
+            (*fcinfo).nargs = nargs;
+            let args = (*fcinfo).args.as_mut_slice(2);
+            args[0] = pg_sys::NullableDatum { value: arg, isnull: false };
+            args[1] = pg_sys::NullableDatum { value: pg_sys::Datum::from(0), isnull: false };
+            let fp = (*flinfo).fn_addr.expect("a builtin");
+            let d = pg_sys::ffi::pg_guard_ffi_boundary(|| fp(fcinfo));
+            (!(*fcinfo).isnull).then_some(d)
+        };
+        // (the deserializer's second argument is the unused `internal` one)
+        let state = call(deserial, state, 2)?;
+        call(finalfn, state, 1)
+    }
+}
+
 /// Aggregate `a`'s value from its state: (datum, is NULL). The counts come first (zero included,
-/// M6); any other aggregate of no input is NULL.
+/// M6), then what a group of NULL inputs still gives (array_agg's `{NULL,...}`, a percentile's
+/// error); any other aggregate of no input is NULL.
 pub(crate) unsafe fn finalize(a: &AggPlan, st: &AggState) -> (pg_sys::Datum, bool) {
     // SAFETY: Postgres's own functions over datums of their types.
     unsafe {
         let null = (pg_sys::Datum::from(0), true);
-        match a.fin {
+        match &a.fin {
             Fin::Rows | Fin::Count | Fin::CountDistinct => (pg_sys::Datum::from(st.count as i64), false),
+            // NULL only for a group with no input rows (M6)
+            Fin::ArrayAgg if st.values.is_empty() => null,
+            Fin::ArrayAgg => datum_of(a.result, &Value::Multi(st.values.clone().into())),
+            Fin::Percentile { cont, array, fractions } => {
+                // a NULL argument is NULL; one fraction is checked before the group's inputs, an
+                // array's elements only for a group with inputs (orderedsetaggs.c)
+                let Some(fractions) = fractions else { return null };
+                let bad = fractions.iter().flatten().copied().find(|p| !(0.0..=1.0).contains(p));
+                match bad {
+                    Some(p) if !array => percentile_out_of_range(*cont, p),
+                    _ if st.count == 0 => return null,
+                    Some(p) => percentile_out_of_range(*cont, p),
+                    None => {}
+                }
+                let mut got = st.percentiles.iter();
+                let mut values: Vec<Value> = fractions.iter().map(|p| if p.is_some() { got.next().cloned().expect("a value per fraction") } else { Value::Null }).collect();
+                if *array { datum_of(a.result, &Value::Multi(values.into())) } else { datum_of(a.result, &values.remove(0)) }
+            }
             _ if st.count == 0 => null,
+            Fin::StringAgg { delimiter } => {
+                // the non-NULL inputs in order, the delimiter between them
+                let parts: Vec<&[u8]> = st.values.iter().filter_map(|v| if let Value::Keyword(k) = v { Some(&k[..]) } else { None }).collect();
+                let out = parts.join(delimiter.as_bytes());
+                (pg_sys::Datum::from(pg_sys::cstring_to_text_with_len(out.as_ptr().cast(), out.len() as i32)), false)
+            }
+            Fin::Moments { deserial, finalfn, scale } => {
+                let state = moments_state(deserial.to_u32() == pg_sys::F_NUMERIC_POLY_DESERIALIZE, st, *scale);
+                deserialize_and_finalize(*deserial, *finalfn, state.as_slice().into_datum().unwrap()).map_or(null, |d| (d, false))
+            }
             Fin::Sum | Fin::Avg | Fin::SumDistinct | Fin::AvgDistinct => {
                 let avg = matches!(a.fin, Fin::Avg | Fin::AvgDistinct);
                 match st.sum.as_ref() {
@@ -1095,31 +1573,37 @@ pub(crate) unsafe fn finalize(a: &AggPlan, st: &AggState) -> (pg_sys::Datum, boo
     }
 }
 
-/// A group key's value as a datum of its type: arrays through `construct_md_array` (NULL
-/// elements kept), ranges through `range_serialize` of the type's range info, the rest as their
-/// scalar types.
+/// A group key's value as a datum of its type.
 pub(crate) unsafe fn key_datum(k: &KeyPlan, v: &Value) -> (pg_sys::Datum, bool) {
+    // SAFETY: as datum_of.
+    unsafe { datum_of(k.ty, v) }
+}
+
+/// A value as a datum of type `ty`: arrays through `construct_md_array` (one dimension from 1,
+/// NULL elements kept), ranges through `range_serialize` of the type's range info, the rest as
+/// their scalar types.
+unsafe fn datum_of(ty: pg_sys::Oid, v: &Value) -> (pg_sys::Datum, bool) {
     // SAFETY: datums built as their types' input would.
     unsafe {
         match v {
             Value::Multi(vs) => {
-                let elem = pg_sys::get_element_type(k.ty);
+                let elem = pg_sys::get_element_type(ty);
                 let (mut len, mut byval, mut align) = (0i16, false, 0 as std::ffi::c_char);
                 pg_sys::get_typlenbyvalalign(elem, &mut len, &mut byval, &mut align);
-                let (mut datums, mut nulls): (Vec<pg_sys::Datum>, Vec<bool>) = vs.iter().map(|x| value_datum(x, elem)).unzip();
+                let (mut datums, mut nulls): (Vec<pg_sys::Datum>, Vec<bool>) = vs.iter().map(|x| datum_of(elem, x)).unzip();
                 let (mut dims, mut lbs) = ([vs.len() as i32], [1i32]);
                 let a = pg_sys::construct_md_array(datums.as_mut_ptr(), nulls.as_mut_ptr(), 1, dims.as_mut_ptr(), lbs.as_mut_ptr(), elem, len as i32, byval, align);
                 (pg_sys::Datum::from(a), false)
             }
             Value::Range(r) => {
-                let tc = pg_sys::lookup_type_cache(k.ty, pg_sys::TYPECACHE_RANGE_INFO as i32);
+                let tc = pg_sys::lookup_type_cache(ty, pg_sys::TYPECACHE_RANGE_INFO as i32);
                 let sub = (*(*tc).rngelemtype).type_id;
                 let f = r.flags;
                 let bound = |v: &Value, lower: bool, infinite: bool, inclusive: bool| pg_sys::RangeBound { val: if infinite || f.empty { pg_sys::Datum::from(0) } else { value_datum(v, sub).0 }, infinite, inclusive, lower };
                 let (mut lo, mut hi) = (bound(&r.lower, true, f.lower_inf, f.lower_inc), bound(&r.upper, false, f.upper_inf, f.upper_inc));
                 (pg_sys::Datum::from(pg_sys::range_serialize(tc, &mut lo, &mut hi, f.empty, std::ptr::null_mut())), false)
             }
-            v => value_datum(v, k.ty),
+            v => value_datum(v, ty),
         }
     }
 }

@@ -1837,9 +1837,25 @@ fn to_float(v: &Value) -> io::Result<f64> {
     })
 }
 
+/// How the server's C compiler built `percentile_cont`'s two multiply-adds (orderedsetaggs.c:
+/// `percentile * (n - 1) - first_row`, bit 1, and float8_lerp's `loval + pct * (hival - loval)`,
+/// bit 2): with one rounding where it contracts them into a fused multiply-add (aarch64 builds
+/// do), else two. The host asks its server (`set_percentile_fma`); unset, two roundings.
+static PERCENTILE_FMA: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets how `percentile_cont` rounds, as the server's own does (see `PERCENTILE_FMA`).
+pub fn set_percentile_fma(proportion: bool, lerp: bool) {
+    PERCENTILE_FMA.store(proportion as u8 | (lerp as u8) << 1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// `percentile_cont_float8_final` / `percentile_disc_final` (and their array forms) over the
 /// group's non-NULL inputs `vals`; no inputs, no values.
-pub(crate) fn percentiles(mut vals: Vec<Value<'static>>, fractions: &[f64], cont: bool) -> io::Result<Vec<Value<'static>>> {
+pub(crate) fn percentiles(vals: Vec<Value<'static>>, fractions: &[f64], cont: bool) -> io::Result<Vec<Value<'static>>> {
+    percentiles_rounded(vals, fractions, cont, PERCENTILE_FMA.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// `percentiles` with `percentile_cont`'s roundings `fma` (bits as `PERCENTILE_FMA`).
+fn percentiles_rounded(mut vals: Vec<Value<'static>>, fractions: &[f64], cont: bool, fma: u8) -> io::Result<Vec<Value<'static>>> {
     if vals.is_empty() {
         return Ok(Vec::new());
     }
@@ -1869,7 +1885,8 @@ pub(crate) fn percentiles(mut vals: Vec<Value<'static>>, fractions: &[f64], cont
                 return Value::Float(lo);
             }
             let hi = to_float(&vals[second]).unwrap_or(f64::NAN);
-            Value::Float(lo + (at - first as f64) * (hi - lo))
+            let proportion = if fma & 1 != 0 { p.mul_add((n - 1) as f64, -(first as f64)) } else { at - first as f64 };
+            Value::Float(if fma & 2 != 0 { proportion.mul_add(hi - lo, lo) } else { lo + proportion * (hi - lo) })
         })
         .collect())
 }
@@ -1889,6 +1906,19 @@ impl BigSum {
 #[cfg(test)]
 mod wide_tests {
     use super::*;
+
+    /// `percentile_cont` rounds as the server's build does: 0.3 of 30 rows interpolates by
+    /// 0.6999999999999993 with two roundings and 0.6999999999999997 with one; float8_lerp of
+    /// (0.1, 0.2) at 0.1 is 0.11000000000000001 with two and 0.11 with one.
+    #[test]
+    fn percentile_cont_roundings() {
+        let thirty: Vec<Value<'static>> = (0..30).map(|g| Value::Float((g >= 9) as i64 as f64)).collect();
+        let two = vec![Value::Float(0.1), Value::Float(0.2)];
+        for (fma, proportion, lerp) in [(0, 0.6999999999999993, 0.11000000000000001), (3, 0.6999999999999997, 0.11)] {
+            assert_eq!(percentiles_rounded(thirty.clone(), &[0.3], true, fma).unwrap(), [Value::Float(proportion)]);
+            assert_eq!(percentiles_rounded(two.clone(), &[0.1], true, fma).unwrap(), [Value::Float(lerp)]);
+        }
+    }
 
     fn num(t: &str, scale: i16) -> Value<'static> {
         Value::numeric_from_text(t, Some(scale)).unwrap()
