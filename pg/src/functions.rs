@@ -1871,6 +1871,9 @@ unsafe extern "C-unwind" fn process_utility(
 /// `query` on the field, and their weights (`Rescore::weights`: `positive_weighted`'s, minus stop
 /// words and dense unpinned terms when `dense_ratio` is given, then the term edits), in term
 /// order, without scanning. NULL elements of `term_add`/`term_replace` are skipped, as `score`'s.
+/// Under row-level security nothing derived from the rows is shown (R38): the policy runs over no
+/// parts, so no pattern can expand (TINQL patterns score nothing anyway) and a term its density
+/// would decide (`dense_ratio` given, not pinned or added) lists without a weight, marked `hidden`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn score_inspect(
     index: PgRelation,
@@ -1880,7 +1883,7 @@ pub(crate) fn score_inspect(
     term_replace: Option<pgrx::Array<&str>>,
     field: Option<&str>,
     path: Option<pgrx::Array<&str>>,
-) -> Vec<(String, f32)> {
+) -> Vec<(String, Option<f32>, Option<String>)> {
     let path = path.map(|p| text_elements(&p, "path"));
     let b = resolve_field(index.oid(), field, path.as_deref());
     if let Some(d) = dense_ratio {
@@ -1901,8 +1904,33 @@ pub(crate) fn score_inspect(
     let pinned = vec![q.pinned_terms().into_iter().map(str::to_string).collect::<std::collections::HashSet<String>>()];
     let view = crate::view::open_view(&rel);
     let schema = crate::descriptor::engine_schema_of(&view.desc);
-    let rescore = bitbm25::Search::in_schema(schema.clone(), view.all_parts(), bitbm25::Pred::Leaf { field: b.field, query: q, weight })
+    // under row-level security, no parts: no pattern expands and no term occurs, so every term
+    // `dense_ratio` could elide is elided, whatever the hidden rows hold
+    let hidden = rls_applies(&index);
+    let parts = if hidden { Vec::new() } else { view.all_parts() };
+    let stop = |t: &str| dense_ratio.is_some() && policy.stop_words.iter().any(|s| s == t);
+    let rescore = bitbm25::Search::in_schema(schema.clone(), parts, bitbm25::Pred::Leaf { field: b.field, query: q.clone(), weight })
         .and_then(|s| bitbm25::Rescore::new(&s, &schema, &policy, &pinned))
         .unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
-    rescore.weights().into_iter().map(|(_, t, w)| (t.to_string(), w as f32)).collect()
+    let weights = rescore.weights();
+    if !hidden {
+        return weights.into_iter().map(|(_, t, w)| (t.to_string(), Some(w as f32), None)).collect();
+    }
+    let why = || Some("row-level security".to_string());
+    let mut out: Vec<(String, Option<f32>, Option<String>)> = Vec::new();
+    // the query's own terms in order: a dense candidate hidden, the rest with their weights
+    for (t, _) in q.positive_weighted() {
+        if rescore.elided(b.field, t) && !stop(t) {
+            out.push((t.to_string(), None, why()));
+        } else if let Some(&(_, _, w)) = weights.iter().find(|x| x.1 == t) {
+            out.push((t.to_string(), Some(w as f32), None));
+        }
+    }
+    // then the edits' terms (weight 1)
+    for (_, t, w) in weights {
+        if !out.iter().any(|o| o.0 == t) {
+            out.push((t.to_string(), Some(w as f32), None));
+        }
+    }
+    out
 }

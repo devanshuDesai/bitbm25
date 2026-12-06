@@ -191,7 +191,7 @@ mod bitbm25 {
     }
 
     /// The terms a `score` call with these options would score for `query` on the field, and their
-    /// weights, without scanning.
+    /// weights, without scanning; under row-level security what the rows decide is marked `hidden`.
     #[pg_extern(stable, parallel_safe)]
     fn score_inspect(
         index: pgrx::PgRelation,
@@ -201,7 +201,7 @@ mod bitbm25 {
         term_replace: default!(Option<pgrx::Array<&str>>, "NULL"),
         field: default!(Option<&str>, "NULL"),
         path: default!(Option<pgrx::Array<&str>>, "NULL"),
-    ) -> TableIterator<'static, (name!(term, String), name!(weight, f32))> {
+    ) -> TableIterator<'static, (name!(term, String), name!(weight, Option<f32>), name!(hidden, Option<String>))> {
         TableIterator::new(crate::functions::score_inspect(index, query, dense_ratio, term_add, term_replace, field, path))
     }
 

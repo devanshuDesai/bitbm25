@@ -1715,6 +1715,98 @@ mod tests {
         assert_eq!(pinned, [true, false, false], "{e}");
     }
 
+    // ---- Security review 5: score_inspect and explain_score under row-level security (R38) ----
+
+    /// `name`(id, body): rows 1-10 visible to role fn_rl (`common zebra fish` in row 1, `rare zebra`
+    /// in row 2); rows 11-40 hidden, each holding `common` and `zebrafish` when `loaded`.
+    fn rls_split_table(name: &str, loaded: bool) {
+        Spi::run(&format!(
+            "CREATE TABLE {name} (id int, body text);
+             INSERT INTO {name} SELECT g, CASE g WHEN 1 THEN 'common zebra fish' WHEN 2 THEN 'rare zebra' ELSE 'plain words ' || g END FROM generate_series(1, 10) g;
+             INSERT INTO {name} SELECT g, {} FROM generate_series(11, 40) g;
+             CREATE INDEX {name}_idx ON {name} USING bitbm25 (body);
+             ALTER TABLE {name} ENABLE ROW LEVEL SECURITY; CREATE POLICY low ON {name} USING (id <= 10);
+             GRANT SELECT ON {name} TO fn_rl",
+            if loaded { "'common zebrafish ' || g" } else { "'other stuff ' || g" }
+        ))
+        .unwrap();
+    }
+
+    fn rls_role() {
+        Spi::run("CREATE ROLE fn_rl; GRANT USAGE ON SCHEMA bitbm25 TO fn_rl").unwrap();
+    }
+
+    fn inspect_rows(sql: &str) -> Vec<(String, Option<f32>, Option<String>)> {
+        Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<String>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap(), r.get::<String>(3).unwrap())).collect())
+    }
+
+    #[pg_test]
+    fn score_inspect_hides_expansions_under_rls() {
+        rls_role();
+        rls_split_table("rl", true);
+        // a TINQL pattern matches but scores nothing (it lowers into `Unscored`), so even the
+        // owner sees no expansion; the literal terms keep their weights
+        let want = |q: &str| match q {
+            "zebra*" => vec![],
+            _ => vec![("rare".to_string(), Some(2.0), None)],
+        };
+        for q in ["zebra*", "rare^2 zebra*", "rare^2 zebra~1 zebraf?sh"] {
+            let sql = format!("SELECT * FROM bitbm25.score_inspect('rl_idx', '{q}')");
+            let mut owner = want(q);
+            if q.contains('~') {
+                owner.push(("zebra".to_string(), Some(1.0), None)); // the fuzzy literal itself
+            }
+            assert_eq!(inspect_rows(&sql), owner, "{q}");
+            Spi::run("SET ROLE fn_rl").unwrap();
+            let rows = inspect_rows(&sql);
+            Spi::run("RESET ROLE").unwrap();
+            assert!(!rows.iter().any(|r| r.0.starts_with("zebraf")), "{q}: {rows:?}");
+            assert_eq!(rows, owner, "{q}");
+        }
+    }
+
+    #[pg_test]
+    fn score_inspect_dense_reveals_nothing_under_rls() {
+        rls_role();
+        rls_split_table("ra", true);
+        rls_split_table("rb", false);
+        let q = |t: &str| format!("SELECT * FROM bitbm25.score_inspect('{t}_idx', 'common rare^2', dense_ratio => 0.5)");
+        // the owner: common is dense in ra (31 of 40 rows), not in rb
+        let terms = |rows: Vec<(String, Option<f32>, Option<String>)>| rows.into_iter().map(|r| r.0).collect::<Vec<_>>();
+        assert_eq!(terms(inspect_rows(&q("ra"))), ["rare"]);
+        assert_eq!(terms(inspect_rows(&q("rb"))), ["common", "rare"]);
+        Spi::run("SET ROLE fn_rl").unwrap();
+        let (a, b) = (inspect_rows(&q("ra")), inspect_rows(&q("rb")));
+        assert_eq!(a, b, "the hidden rows change nothing");
+        assert_eq!(a, [("common".to_string(), None, Some("row-level security".to_string())), ("rare".to_string(), Some(2.0), None)]);
+    }
+
+    #[pg_test]
+    fn explain_score_hides_statistics_under_rls() {
+        rls_role();
+        rls_split_table("rc", true);
+        let sql = "SELECT id, bitbm25.score(ctid), bitbm25.explain_score(ctid) FROM rc WHERE body ==> 'zebra OR rare' ORDER BY id";
+        for (_, _, e) in id_json(sql) {
+            assert!(e.get("hidden").is_none(), "{e}");
+            assert!(e["leaves"][0]["terms"][0]["df"].is_number(), "{e}");
+        }
+        Spi::run("SET ROLE fn_rl").unwrap();
+        let rows = id_json(sql);
+        assert_eq!(rows.len(), 2);
+        for (_, s, e) in &rows {
+            assert_eq!(e["hidden"], "row-level security", "{e}");
+            assert_eq!((e["value"].as_f64().unwrap() as f32).to_bits(), s.to_bits(), "{e}");
+            for t in e["leaves"][0]["terms"].as_array().unwrap() {
+                for k in ["df", "n", "avglen", "idf"] {
+                    assert!(t[k].is_null(), "{k}: {e}");
+                }
+                for k in ["tf", "length", "weight", "k1", "b", "contribution"] {
+                    assert!(t[k].is_number(), "{k}: {e}");
+                }
+            }
+        }
+    }
+
     /// Plans `sql` (its `$n` typed by `types`, type names) in an internal subtransaction and
     /// returns the highlight binding decisions planning recorded, and the error if one stopped it
     /// (ruling R29).

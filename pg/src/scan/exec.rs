@@ -140,6 +140,9 @@ struct Scoring {
 struct Explaining {
     /// The scan's own score is the policy's (its `value` is that, the f64 `sum` beside it).
     own: bool,
+    /// Row-level security applies: the statistics of every row (`df`, `n`, `avglen`, `idf`) are
+    /// null (R38).
+    hidden: bool,
     names: Vec<String>,
     queries: Vec<String>,
     current: Option<serde_json::Value>,
@@ -209,12 +212,21 @@ fn explain_json(e: &bitbm25::ScoreExplain, value: f32, x: &Explaining) -> serde_
             o["terms"] = l
                 .terms
                 .iter()
-                .map(|t| json!({"term": t.term, "weight": t.weight, "tf": t.tf, "length": t.length, "avglen": t.avglen, "n": t.n, "df": t.df, "idf": t.idf, "k1": t.k1, "b": t.b, "contribution": t.contribution}))
+                .map(|t| {
+                    // the row's own numbers and its contribution stay: `score` of the term alone
+                    // gives that contribution anyway
+                    let all = |v: f64| if x.hidden { serde_json::Value::Null } else { json!(v) };
+                    json!({"term": t.term, "weight": t.weight, "tf": t.tf, "length": t.length, "avglen": all(t.avglen), "n": all(t.n), "df": all(t.df), "idf": all(t.idf), "k1": t.k1, "b": t.b, "contribution": t.contribution})
+                })
                 .collect();
             o
         })
         .collect();
-    json!({"value": value, "leaves": leaves, "sum": e.sum, "arithmetic": "f64 reference"})
+    let mut out = json!({"value": value, "leaves": leaves, "sum": e.sum, "arithmetic": "f64 reference"});
+    if x.hidden {
+        out["hidden"] = json!("row-level security");
+    }
+    out
 }
 
 /// Each engine leaf's pinned terms (`Query::pinned_terms`: an explicit `^`), as `Rescore` takes
@@ -660,10 +672,12 @@ impl Inner {
         let mut s = Scoring::new(rescore, !matcher && (default || drives), matcher && !default, r.variants, fields);
         if r.explain {
             // SAFETY: the scan's index, open while it runs.
-            let names = crate::synonyms::field_names(&unsafe { PgRelation::from_pg(self.index) }, desc);
+            let index = unsafe { PgRelation::from_pg(self.index) };
+            let names = crate::synonyms::field_names(&index, desc);
             // a matcher's own score is the policy's: the default's, or rescored (`rescore_own`)
             let own = matcher || default || drives;
-            s.explain = Some(Box::new(Explaining { own, names, queries: Vec::new(), current: None, above: HashMap::new() }));
+            let hidden = crate::functions::rls_applies(&index);
+            s.explain = Some(Box::new(Explaining { own, hidden, names, queries: Vec::new(), current: None, above: HashMap::new() }));
         }
         s
     }
