@@ -184,19 +184,26 @@ impl Query {
 
     /// Reads TINQL (see `tin.rs` and `parse_tin_field`) for a field with `Collapse` gaps and the
     /// default options. A word that yields several terms is a phrase; one removed by stopwords
-    /// alone drops out; one that yields no term otherwise matches nothing. Boosts and `AT LEAST`
-    /// are refused (`tinql-unsupported-construct`). Errors are `InvalidInput`.
+    /// alone drops out; one that yields no term otherwise matches nothing. A constant score
+    /// (`^=c`) is refused (`tinql-constant-not-whole-query`). Errors are `InvalidInput`.
     pub fn parse_tin(analyzer: &Analyzer, text: &str) -> io::Result<Query> {
         Query::parse_tin_field(analyzer, PositionGaps::Collapse, text, &crate::TinqlOptions::default())
     }
 
     /// Reads TINQL for one field: `analyzer` is the field's search analyzer (its
     /// `search_analyzer`, else its `analyzer`), `gaps` its position gaps (phrase positions are
-    /// placed as the index places them). Every TINQL construct but boosts (`^N`) and `AT LEAST`
-    /// means here what it means in TIN; those two are refused (`tinql-unsupported-construct`).
-    /// Errors are `InvalidInput` with a stable id and the span of `text` they are about.
+    /// placed as the index places them). Every TINQL construct means here what it means in TIN,
+    /// plus negative boosts (`^-N`); a constant score (`^=c`) has no place in a bare query and is
+    /// refused (`tinql-constant-not-whole-query`): see `parse_tin_leaf`. Errors are `InvalidInput`
+    /// with a stable id and the span of `text` they are about.
     pub fn parse_tin_field(analyzer: &Analyzer, gaps: PositionGaps, text: &str, opts: &crate::TinqlOptions) -> io::Result<Query> {
         crate::tin::parse(analyzer, gaps, text, opts)
+    }
+
+    /// TINQL for one leaf: the query and how it scores. `(q)^=c` around the whole text scores
+    /// the leaf `c` wherever `q` matches (`Weighting::Constant(c)`); anything else is `Bm25`.
+    pub fn parse_tin_leaf(analyzer: &Analyzer, gaps: PositionGaps, text: &str, opts: &crate::TinqlOptions) -> io::Result<(Query, crate::Weighting)> {
+        crate::tin::parse_leaf(analyzer, gaps, text, opts)
     }
 
     /// What tests one row, from its text alone, against this query: the recheck a host runs when
@@ -1717,12 +1724,8 @@ mod tests {
 
     #[test]
     fn tin_unsupported_constructs() {
-        // boosts and AT LEAST arrive with piece 3; every other TIN construct parses
-        for text in ["a^2", "\"a b\"^1.5", "AT LEAST 2 OF [a b c]"] {
-            let e = Query::parse_tin(&Analyzer::default(), text).expect_err(text);
-            assert!(matches!(crate::diagnostic(&e), Some(crate::Diagnostic::Refused { id: "tinql-unsupported-construct", .. })), "{text}: {e}");
-        }
-        for text in ["\"a b\"", "a_b", "a~2", "a*", "p?ach", "a TO c", "MATCHES a.*", "a THEN/1 b", "a NEAR/2 b", "(a b) WITHIN 3", "a ENCLOSES b", "a IN FIRST 3 WORDS", "*"] {
+        // boosts and AT LEAST arrived with piece 3 (query shape): every TIN construct parses
+        for text in ["a^2", "\"a b\"^1.5", "AT LEAST 2 OF [a b c]", "\"a b\"", "a_b", "a~2", "a*", "p?ach", "a TO c", "MATCHES a.*", "a THEN/1 b", "a NEAR/2 b", "(a b) WITHIN 3", "a ENCLOSES b", "a IN FIRST 3 WORDS", "*"] {
             Query::parse_tin(&Analyzer::default(), text).unwrap_or_else(|e| panic!("{text}: {e}"));
         }
     }
