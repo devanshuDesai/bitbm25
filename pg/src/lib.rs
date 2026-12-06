@@ -18,6 +18,8 @@ mod diag_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod count_tests;
 #[cfg(any(test, feature = "pg_test"))]
+mod covering_tests;
+#[cfg(any(test, feature = "pg_test"))]
 mod exec_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod build_tests;

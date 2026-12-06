@@ -82,16 +82,46 @@ pub(crate) fn rescale(text: &str, scale: i16) -> Option<Decimal> {
     Some(Decimal::Finite { digits: if neg { -v } else { v }, scale })
 }
 
+/// `numeric_out`'s text as a Decimal at its own display scale (a numrange bound: plan ruling A10,
+/// the one place a wider Decimal would plug in), or Err with its digit count when it has more
+/// than the 38 significant digits an index stores (leading zeros aren't digits; trailing ones
+/// at the display scale are).
+pub(crate) fn numeric_any(text: &str) -> Result<Decimal, usize> {
+    match text {
+        "NaN" => return Ok(Decimal::NaN),
+        "Infinity" => return Ok(Decimal::PosInf),
+        "-Infinity" => return Ok(Decimal::NegInf),
+        _ => {}
+    }
+    let (neg, body) = text.strip_prefix('-').map_or((false, text), |b| (true, b));
+    let (int, frac) = body.split_once('.').unwrap_or((body, ""));
+    let digits = format!("{int}{frac}");
+    let n = digits.trim_start_matches('0').len();
+    // (Postgres's display scale is at most 16383: it always fits an i16)
+    match (i16::try_from(frac.len()), digits.parse::<i128>()) {
+        (Ok(scale), Ok(v)) if n <= 38 => Ok(Decimal::Finite { digits: if neg { -v } else { v }, scale }),
+        _ => Err(n),
+    }
+}
+
+/// `numeric_out`'s text of a numeric datum.
+unsafe fn numeric_text(d: pg_sys::Datum) -> String {
+    // SAFETY: a numeric datum; numeric_out returns a palloc'd C string.
+    unsafe { pgrx::direct_function_call::<&std::ffi::CStr>(pg_sys::numeric_out, &[Some(d)]).map(|c| c.to_string_lossy().into_owned()).unwrap_or_default() }
+}
+
 /// A value datum of type `t` as the engine's value of kind `kind` (a filter's constant), or None
-/// when it can't be represented exactly (a numeric not exact at the column's scale).
+/// when it can't be represented exactly (a numeric not exact at the column's scale, a numrange
+/// bound over 38 digits): never an error, the planner keeps such a constant to Postgres.
 pub(crate) unsafe fn value_exact(d: pg_sys::Datum, t: pg_sys::Oid, kind: &ColumnKind) -> Option<Value<'static>> {
     // SAFETY: a datum of type `t`.
     unsafe {
-        if let ColumnKind::Numeric { scale } = kind {
-            let text = pgrx::direct_function_call::<&std::ffi::CStr>(pg_sys::numeric_out, &[Some(d)])?.to_string_lossy().into_owned();
-            return rescale(&text, *scale).map(Value::Numeric);
+        match kind {
+            ColumnKind::Numeric { scale } => rescale(&numeric_text(d), *scale).map(Value::Numeric),
+            ColumnKind::NumericAny => numeric_any(&numeric_text(d)).ok().map(Value::Numeric),
+            ColumnKind::Range(inner) => range(d, t, |b, sub| value_exact(b, sub, inner)),
+            _ => Some(scalar(d, t, kind)),
         }
-        Some(scalar(d, t, kind))
     }
 }
 
@@ -127,8 +157,15 @@ unsafe fn scalar(d: pg_sys::Datum, t: pg_sys::Oid, kind: &ColumnKind) -> Value<'
             ColumnKind::Numeric { scale } => {
                 // ponytail: through numeric_out's text; read the digit array if the gate's build
                 // check flags numeric-heavy tables
-                let text = pgrx::direct_function_call::<&std::ffi::CStr>(pg_sys::numeric_out, &[Some(d)]).map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
-                Value::Numeric(decimal_of(&text, *scale))
+                Value::Numeric(decimal_of(&numeric_text(d), *scale))
+            }
+            ColumnKind::NumericAny => {
+                let text = numeric_text(d);
+                Value::Numeric(numeric_any(&text).unwrap_or_else(|n| {
+                    crate::diag::Diag::new("numrange-too-wide", PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, format!("numrange bound {text:.40} has {n} digits, more than the 38 a bitbm25 index stores"))
+                        .hint("Index an expression that rounds the bounds, e.g. numrange(round(lower(col), 6), round(upper(col), 6), '[)'), or don't cover the column.")
+                        .raise()
+                }))
             }
             ColumnKind::Bool => Value::Bool(d.value() != 0),
             ColumnKind::Uuid => {
@@ -138,14 +175,15 @@ unsafe fn scalar(d: pg_sys::Datum, t: pg_sys::Oid, kind: &ColumnKind) -> Value<'
             ColumnKind::Date => Value::Date(d.value() as i32),
             ColumnKind::Timestamp | ColumnKind::TimestampTz => Value::Time(d.value() as i64),
             ColumnKind::Keyword => Value::Keyword(Cow::Owned(text_of(d).into_bytes())),
-            ColumnKind::Range(inner) => range(d, t, inner),
+            ColumnKind::Range(inner) => range(d, t, |b, sub| Some(scalar(b, sub, inner))).expect("stored bounds always convert"),
             _ => row_error(format!("a column kind {kind:?} the descriptor never makes")),
         }
     }
 }
 
-/// A range datum of type `t` over `inner`.
-unsafe fn range(d: pg_sys::Datum, t: pg_sys::Oid, inner: &ColumnKind) -> Value<'static> {
+/// A range datum of type `t`, each finite bound converted by `bound` (with the subtype); None
+/// when a bound doesn't convert.
+unsafe fn range(d: pg_sys::Datum, t: pg_sys::Oid, mut bound: impl FnMut(pg_sys::Datum, pg_sys::Oid) -> Option<Value<'static>>) -> Option<Value<'static>> {
     // SAFETY: a range datum of type `t`; its type cache entry has the range info asked for.
     unsafe {
         let tc = pg_sys::lookup_type_cache(t, pg_sys::TYPECACHE_RANGE_INFO as i32);
@@ -153,17 +191,26 @@ unsafe fn range(d: pg_sys::Datum, t: pg_sys::Oid, inner: &ColumnKind) -> Value<'
         let (mut lower, mut upper, mut empty) = (std::mem::zeroed::<pg_sys::RangeBound>(), std::mem::zeroed::<pg_sys::RangeBound>(), false);
         pg_sys::range_deserialize(tc, r, &mut lower, &mut upper, &mut empty);
         let sub = (*(*tc).rngelemtype).type_id;
-        let bound = |b: &pg_sys::RangeBound| if b.infinite || empty { Value::Null } else { scalar(b.val, sub, inner) };
+        let mut conv = |b: &pg_sys::RangeBound| if b.infinite || empty { Some(Value::Null) } else { bound(b.val, sub) };
         let flags = RangeFlags { empty, lower_inc: lower.inclusive, upper_inc: upper.inclusive, lower_inf: lower.infinite, upper_inf: upper.infinite };
-        Value::Range(Box::new(RangeValue { lower: bound(&lower), upper: bound(&upper), flags }))
+        Some(Value::Range(Box::new(RangeValue { lower: conv(&lower)?, upper: conv(&upper)?, flags })))
     }
 }
 
-/// An array datum of element kind `kind` as a multi-valued Value (NULL elements kept as Null).
-unsafe fn multi(d: pg_sys::Datum, kind: &ColumnKind) -> Value<'static> {
+/// An array datum of index column `column`, element kind `kind`, as a multi-valued Value (NULL
+/// elements kept as Null; for a keyword `text[]` too: plan ruling A4). Only one dimension from 1,
+/// or none (`'{}'`), is stored, so element order is the stored order.
+unsafe fn multi(d: pg_sys::Datum, kind: &ColumnKind, column: i16) -> Value<'static> {
     // SAFETY: an array datum; deconstructed with its element type's own storage parameters.
     unsafe {
         let a = pg_sys::pg_detoast_datum(d.cast_mut_ptr()).cast::<pg_sys::ArrayType>();
+        // ARR_LBOUND(a)[0]: the lower bounds follow the header and the ndim lengths
+        let ndim = (*a).ndim;
+        if ndim > 1 || (ndim == 1 && *a.cast::<u8>().add(std::mem::size_of::<pg_sys::ArrayType>()).cast::<i32>().add(1) != 1) {
+            crate::diag::Diag::new("array-shape-unsupported", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("array value of column {column} is not one-dimensional from 1"))
+                .hint("Store a one-dimensional array starting at 1 (array_cat('{}', col) normalizes), or don't index the column.")
+                .raise();
+        }
         let elem = (*a).elemtype;
         let (mut len, mut byval, mut align) = (0i16, false, 0 as std::ffi::c_char);
         pg_sys::get_typlenbyvalalign(elem, &mut len, &mut byval, &mut align);
@@ -174,8 +221,17 @@ unsafe fn multi(d: pg_sys::Datum, kind: &ColumnKind) -> Value<'static> {
     }
 }
 
-/// The object-key paths of a jsonb value (not into arrays), each with the kind of its value.
+/// The deepest jsonb path discovered, in keys (spec "jsonb discovery limits").
+pub(crate) const MAX_JSON_DEPTH: usize = 20;
+/// The most jsonb paths an index's descriptor holds; past it nothing more is discovered.
+pub(crate) const MAX_JSON_PATHS: usize = 1000;
+
+/// The object-key paths of a jsonb value (not into arrays) of up to `MAX_JSON_DEPTH` keys, each
+/// with the kind of its value.
 fn json_paths(v: &serde_json::Value, prefix: &mut Vec<String>, out: &mut Vec<(Vec<String>, JsonKind)>) {
+    if prefix.len() >= MAX_JSON_DEPTH {
+        return;
+    }
     if let serde_json::Value::Object(m) = v {
         for (k, child) in m {
             prefix.push(k.clone());
@@ -225,8 +281,8 @@ unsafe fn parses_as(text: &str, t: pg_sys::Oid) -> Option<pg_sys::Datum> {
     }
 }
 
-/// The jsonb paths of one row's index Datums that `desc` doesn't hold yet (a build's pre-pass:
-/// discovery only, nothing converted).
+/// The jsonb paths of one row's index Datums that `desc` doesn't hold yet, no more than the cap
+/// leaves room for (a build's pre-pass: discovery only, nothing converted).
 pub(crate) unsafe fn new_paths(desc: &Descriptor, values: *const pg_sys::Datum, isnull: *const bool) -> Vec<PathDesc> {
     let mut out = Vec::new();
     for &jc in &desc.base.json_columns {
@@ -237,6 +293,7 @@ pub(crate) unsafe fn new_paths(desc: &Descriptor, values: *const pg_sys::Datum, 
         json_paths(&doc, &mut Vec::new(), &mut found);
         out.extend(found.into_iter().filter(|(path, _)| !desc.paths.iter().any(|p| p.column == jc && &p.path == path)).map(|(path, kind)| PathDesc { column: jc, path, kind }));
     }
+    out.truncate(MAX_JSON_PATHS.saturating_sub(desc.paths.len()));
     out
 }
 
@@ -265,11 +322,7 @@ impl OwnedRow {
                 }
                 let d = *values.add(c);
                 row.values[j] = if col.multi {
-                    if col.kind == ColumnKind::Keyword {
-                        Value::Multi(Cow::Owned(text_array(d).into_iter().map(|s| Value::Keyword(Cow::Owned(s.into_bytes()))).collect()))
-                    } else {
-                        multi(d, &col.kind)
-                    }
+                    multi(d, &col.kind, col.column)
                 } else {
                     scalar(d, types[c], &col.kind)
                 };
@@ -288,7 +341,10 @@ impl OwnedRow {
                 json_paths(&doc, &mut Vec::new(), &mut found);
                 for (path, kind) in found {
                     let Some(at) = desc.paths.iter().position(|p| p.column == jc && p.path == path) else {
-                        row.new_paths.push(PathDesc { column: jc, path, kind });
+                        // no more than the cap leaves room for: past it, an insert takes no lock
+                        if desc.paths.len() + row.new_paths.len() < MAX_JSON_PATHS {
+                            row.new_paths.push(PathDesc { column: jc, path, kind });
+                        }
                         continue;
                     };
                     let text = extract_text(d, &path);

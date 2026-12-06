@@ -134,8 +134,9 @@ unsafe fn agg_of(index: pg_sys::Relation, desc: &Descriptor, relid: u32, a: *mut
     }
 }
 
-/// Whether every filter on a numeric column has a constant value exact at the column's scale
-/// (the engine's tree is then exact without a heap recheck).
+/// Whether every filter on a numeric or numrange column has a constant value the index holds
+/// exactly (at the column's scale; numrange bounds within 38 digits): the engine's tree is then
+/// exact without a heap recheck.
 unsafe fn exact_filters(p: &crate::scan::pred::PlanPred, index: pg_sys::Oid, exprs: &PgList<pg_sys::Node>) -> bool {
     use crate::scan::pred::{FilterKind, PlanPred};
     // SAFETY: the planner's expressions; the index's descriptor.
@@ -146,7 +147,11 @@ unsafe fn exact_filters(p: &crate::scan::pred::PlanPred, index: pg_sys::Oid, exp
             PlanPred::Filter { kind, col, arg, .. } => {
                 let rel = PgRelation::with_lock(index, pg_sys::NoLock as pg_sys::LOCKMODE);
                 let k = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel)).column_kind(*col);
-                if !matches!(k, ColumnKind::Numeric { .. }) || matches!(kind, FilterKind::IsNull) {
+                let elem = match &k {
+                    ColumnKind::Range(inner) => &**inner,
+                    k => k,
+                };
+                if !matches!(elem, ColumnKind::Numeric { .. } | ColumnKind::NumericAny) || matches!(kind, FilterKind::IsNull) {
                     return true;
                 }
                 let Some(e) = exprs.get_ptr(*arg as usize) else { return false };
@@ -159,6 +164,8 @@ unsafe fn exact_filters(p: &crate::scan::pred::PlanPred, index: pg_sys::Oid, exp
                 }
                 match kind {
                     FilterKind::In => crate::row::array_exact((*c).constvalue, &k).is_some(),
+                    // `@>` an element: a value of the subtype (as `pred::filter` converts it)
+                    FilterKind::Range(_) if !pg_sys::type_is_range((*c).consttype) => crate::row::value_exact((*c).constvalue, (*c).consttype, elem).is_some(),
                     _ => crate::row::value_exact((*c).constvalue, (*c).consttype, &k).is_some(),
                 }
             }

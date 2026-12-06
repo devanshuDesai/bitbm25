@@ -222,6 +222,13 @@ pub(crate) const ENGINE_IDS: &[(&str, &str, PgSqlErrorCode, &str)] = {
         ("analyzer-config-invalid", "option-invalid", ERRCODE_INVALID_PARAMETER_VALUE, "Check the index's analyzer options; the message names the one refused."),
         // the extension keeps no engine Collection, so a collection lock is a bug
         ("collection-locked", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
+        // the descriptor never builds a bare NumericAny or a range of ranges, nor recognition a key
+        // the engine can't group by
+        ("column-kind-unsupported", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
+        ("group-key-unsupported", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
+        // fallbacks: the aggregate scan raises both with their own SQLSTATEs and HINTs
+        ("agg-memory-exceeded", "agg-memory-exceeded", ERRCODE_PROGRAM_LIMIT_EXCEEDED, "SET bitbm25.enable_aggregate_scan = off, or raise work_mem."),
+        ("pushed-expression-error", "pushed-expression-error", ERRCODE_DATA_EXCEPTION, "The pushed GROUP BY expression raised this on a stored value, as Postgres would on that row; check the data or the expression."),
     ]
 };
 

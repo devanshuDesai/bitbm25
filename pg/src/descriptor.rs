@@ -78,8 +78,9 @@ pub(crate) struct Descriptor {
     pub(crate) paths: Vec<PathDesc>,
 }
 
-/// 2: the jsonb sub-fields' settings (`json`) replaced `json_analyzer`.
-pub(crate) const VERSION: u32 = 2;
+/// 2: the jsonb sub-fields' settings (`json`) replaced `json_analyzer`. 3: keyword arrays keep
+/// their NULL elements; numrange columns (kind tag 11).
+pub(crate) const VERSION: u32 = 3;
 
 // ---- catalog resolution ----
 
@@ -132,11 +133,8 @@ fn column_kind(t: pg_sys::Oid, typmod: i32, column: &str) -> (ColumnKind, bool) 
         DATERANGEOID => Some(ColumnKind::Date),
         TSRANGEOID => Some(ColumnKind::Timestamp),
         TSTZRANGEOID => Some(ColumnKind::TimestampTz),
-        NUMRANGEOID => refuse(
-            "numrange-unsupported",
-            format!("column \"{column}\" is a numrange, which bitbm25 indexes don't cover yet"),
-            format!("Range-of-numeric support arrives with the Covering piece; until then index lower({column}) and upper({column}) as numeric(p,s) expressions."),
-        ),
+        // each bound at its own display scale, up to 38 digits (`row::numeric_any`)
+        NUMRANGEOID => Some(ColumnKind::NumericAny),
         _ => None,
     };
     if let Some(k) = range {
@@ -359,6 +357,7 @@ fn kind_out(w: &mut Out, k: &ColumnKind) {
             w.u8(10);
             kind_out(w, inner)
         }
+        ColumnKind::NumericAny => w.u8(11),
         _ => unreachable!("a kind the descriptor never makes"),
     }
 }
@@ -375,6 +374,7 @@ fn kind_in(r: &mut In) -> ColumnKind {
         8 => ColumnKind::TimestampTz,
         9 => ColumnKind::Keyword,
         10 => ColumnKind::Range(Box::new(kind_in(r))),
+        11 => ColumnKind::NumericAny,
         k => corrupt(format!("unknown column kind {k}")),
     }
 }
@@ -432,11 +432,12 @@ impl Descriptor {
         Descriptor { base, order_field, paths }
     }
 
-    /// Appends the paths not present yet, in the order given.
+    /// Appends the paths not present yet, in the order given, until it holds
+    /// `row::MAX_JSON_PATHS`; the rest are dropped.
     pub(crate) fn with_paths(&self, new: &[PathDesc]) -> Descriptor {
         let mut d = self.clone();
         for p in new {
-            if !d.paths.iter().any(|q| q.column == p.column && q.path == p.path) {
+            if d.paths.len() < crate::row::MAX_JSON_PATHS && !d.paths.iter().any(|q| q.column == p.column && q.path == p.path) {
                 d.paths.push(p.clone());
             }
         }
