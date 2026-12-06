@@ -1,11 +1,12 @@
 //! Highlights and snippets: the words of a text that make it match a query, found from the text
 //! alone. The host passes a row's text and the analyzer its index was built with; no index is read.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io;
 use std::ops::Range;
 
 use crate::query::{places, Pattern};
-use crate::{Analyzer, Query};
+use crate::{Analyzer, Matcher, PositionGaps, Query, Span, TextValue};
 
 /// The byte ranges in `text`, ascending, of the words that make it match `q`: one range per word,
 /// none if the text doesn't match (`Query::matches`). In a text that matches:
@@ -192,12 +193,471 @@ fn leaves<'q>(q: &'q Query, terms: &mut HashSet<&'q str>, phrases: &mut Vec<&'q 
     }
 }
 
+// ---- Lead's marks (piece 4): what the SQL highlight and snippet functions show ----
+
+/// One stretch of a field's value that a query marks: in array element `element` (0 for a plain
+/// text), the bytes `range` of that element's text; the query parts (`Highlights::parts`) that
+/// mark it, ascending; and the row term of each token inside it that a part matched, in text
+/// order (what a snippet scores it by).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mark {
+    pub element: u32,
+    pub range: Range<usize>,
+    pub parts: Vec<u32>,
+    pub terms: Vec<String>,
+}
+
+/// What `highlights` found in one value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Highlights {
+    /// One per term occurrence or span interval of each part, ascending by element, start and
+    /// end; marks of equal element and range are one, their parts and terms united. TIN's merge
+    /// of touching marks is `merge_touching`'s.
+    pub marks: Vec<Mark>,
+    /// Each part's text (`$QUERY_PART`), in the order the query walk first reaches it.
+    pub parts: Vec<String>,
+    /// Whether only a prefix of the value was read: a stacking analyzer reads at most
+    /// `STACKED_TOKENS` tokens, shared by the elements in order, and marks nothing past them.
+    pub truncated: bool,
+    /// The bytes read, over all elements (the whole value unless `truncated`).
+    pub read_bytes: usize,
+}
+
+/// Marks in `value` for the OR of `qs` (each lowered with the field's search analyzer), the value
+/// analyzed with the field's index analyzer `analyzer` and placed with `gaps`, as the index places
+/// it. The row matches when some query's `Matcher` matches it (over the prefix read); then every
+/// query marks, as an `Or`'s children do (Lead's `collect_highlight_matches`):
+/// - a term marks its occurrences; a prefix, wildcard, fuzzy term, regex or range the occurrences
+///   of every row term it matches (a fuzzy literal's `Or[Term(t), Unscored(Fuzzy)]` is one part);
+/// - `And` and `Or` mark what each child marks, whether or not it matches by itself; `Not`, `All`
+///   and `*` mark nothing;
+/// - a phrase or span marks, as Lead's `collect_span_marks`, every interval of the participating
+///   span at a marking node, and a relation's other side under its witness span; an interval
+///   marks, in each element it touches, from its first token there to its last, the bytes at its
+///   ends taken from the tokens a slot matched.
+///
+/// Fails as `Query::matcher` fails.
+pub fn highlights(analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, qs: &[Query]) -> io::Result<Highlights> {
+    Ok(Highlighter::new(qs)?.highlights(analyzer, gaps, value))
+}
+
+/// `highlights` for one set of queries, prepared once (their matchers built) for many rows.
+#[derive(Clone)]
+pub struct Highlighter {
+    queries: Vec<Query>,
+    matchers: Vec<Matcher>,
+}
+
+impl Highlighter {
+    /// One matcher per query, so several `==>` texts never add up past one query's limits. Fails
+    /// as `Query::matcher` fails.
+    pub fn new(qs: &[Query]) -> io::Result<Highlighter> {
+        Ok(Highlighter { queries: qs.to_vec(), matchers: qs.iter().map(Query::matcher).collect::<io::Result<_>>()? })
+    }
+
+    /// `highlights` of one value.
+    pub fn highlights(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue) -> Highlights {
+        let read = place(analyzer, gaps, value);
+        let matched = self.matchers.iter().any(|m| m.matches_value(analyzer, gaps, TextValue::Many(&read.elements)));
+        let row = Row::of(&read.toks);
+        let mut w = Walk { row: &row, parts: Vec::new(), raw: Vec::new(), mark: matched };
+        for q in &self.queries {
+            w.query(q);
+        }
+        Highlights { marks: w.finish(), parts: w.parts, truncated: read.truncated, read_bytes: read.read_bytes }
+    }
+}
+
+/// TIN's merge: within one element, marks that overlap or touch (`next.start <= last.end`)
+/// become one, their parts united (ascending) and their terms too (each term as many times as
+/// the mark holding it most often has it). `marks` ascending by element and start.
+pub fn merge_touching(marks: &[Mark]) -> Vec<Mark> {
+    let mut out: Vec<Mark> = Vec::with_capacity(marks.len());
+    for m in marks {
+        match out.last_mut() {
+            Some(last) if last.element == m.element && m.range.start <= last.range.end => {
+                last.range.end = last.range.end.max(m.range.end);
+                last.parts.extend(&m.parts);
+                last.parts.sort_unstable();
+                last.parts.dedup();
+                let mut have: HashMap<&str, usize> = HashMap::new();
+                last.terms.iter().for_each(|t| *have.entry(t.as_str()).or_default() += 1);
+                let mut want: HashMap<&str, usize> = HashMap::new();
+                let add: Vec<String> = m.terms.iter().filter(|t| {
+                    let n = want.entry(t.as_str()).or_default();
+                    *n += 1;
+                    *n > have.get(t.as_str()).copied().unwrap_or(0)
+                }).cloned().collect();
+                last.terms.extend(add);
+            }
+            _ => out.push(m.clone()),
+        }
+    }
+    out
+}
+
+/// A token as the index places it, and where its bytes are: `range` in element `element`.
+#[derive(Clone, Debug)]
+struct Placed {
+    term: String,
+    pos: u32,
+    element: u32,
+    range: Range<usize>,
+}
+
+/// The prefix of a value read for highlights, and its tokens.
+struct Read<'v> {
+    /// Each element as read (cut short past the cap; empty once the cap is spent).
+    elements: Vec<&'v str>,
+    /// Ascending by position (the index's order).
+    toks: Vec<Placed>,
+    truncated: bool,
+    read_bytes: usize,
+}
+
+/// `analyzer::place` with byte ranges (ruling R5: `placement_equals_field_tokens` pins it to
+/// `field_tokens`). A stacking analyzer reads at most `STACKED_TOKENS / stack_width()` bytes, as
+/// `words` does, shared by the elements in order (R19).
+fn place<'v>(a: &Analyzer, gaps: PositionGaps, value: TextValue<'v>) -> Read<'v> {
+    let all: Vec<&'v str> = match value {
+        TextValue::One(t) => vec![t],
+        TextValue::Many(ts) => ts.to_vec(),
+    };
+    let mut budget = if a.stacks() { STACKED_TOKENS / a.stack_width() } else { usize::MAX };
+    let (mut elements, mut read_bytes, mut total) = (Vec::with_capacity(all.len()), 0, 0);
+    for t in all {
+        let p = prefix(t, budget);
+        budget -= p.len();
+        (read_bytes, total) = (read_bytes + p.len(), total + t.len());
+        elements.push(p);
+    }
+    let (mut toks, mut last) = (Vec::new(), -1i64);
+    for (k, text) in elements.iter().enumerate() {
+        let mut first = true;
+        a.for_each_token(text, |term, range, inc| {
+            last += match gaps {
+                PositionGaps::Collapse => inc.min(1) as i64,
+                PositionGaps::Preserve if first && k > 0 => inc as i64 + 99,
+                PositionGaps::Preserve => inc as i64,
+            };
+            first = false;
+            toks.push(Placed { term: term.to_string(), pos: last as u32, element: k as u32, range });
+        });
+    }
+    Read { elements, toks, truncated: read_bytes < total, read_bytes }
+}
+
+/// A row's tokens indexed for marking.
+struct Row<'a> {
+    toks: &'a [Placed],
+    /// The tokens of each term, ascending.
+    at: HashMap<&'a str, Vec<usize>>,
+    /// Terms (tokens) in the row, and the position extent (past the last position, or the
+    /// length if that is more), as the index and `Matcher` count them.
+    len: u32,
+    extent: u32,
+}
+
+impl<'a> Row<'a> {
+    fn of(toks: &'a [Placed]) -> Row<'a> {
+        let mut at: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, t) in toks.iter().enumerate() {
+            at.entry(t.term.as_str()).or_default().push(i);
+        }
+        let len = toks.len() as u32;
+        Row { toks, at, len, extent: toks.last().map_or(0, |t| t.pos + 1).max(len) }
+    }
+
+    /// The tokens a span slot's query matches (a term, a pattern, an OR of them, unscored or
+    /// boosted), appended to `out` unsorted.
+    fn slot_tokens(&self, q: &Query, out: &mut Vec<usize>) {
+        match q {
+            Query::Term(t) => out.extend(self.at.get(t.as_str()).into_iter().flatten()),
+            Query::Or(qs) => qs.iter().for_each(|q| self.slot_tokens(q, out)),
+            Query::Unscored { inner, .. } | Query::Boost(inner, _) => self.slot_tokens(inner, out),
+            Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } => self.pattern_tokens(q, out),
+            // not slot queries (QL never puts them in a slot)
+            Query::And(_) | Query::Not(_) | Query::Phrase(_) | Query::Span(_) | Query::All | Query::AnyTerm => {}
+        }
+    }
+
+    /// The tokens whose term pattern node `q` matches, appended to `out`.
+    fn pattern_tokens(&self, q: &Query, out: &mut Vec<usize>) {
+        // the matcher built every pattern of the query, so this one builds
+        if let Ok(Some(mut m)) = q.pattern() {
+            self.at.iter().filter(|(t, _)| m.matches(t.as_bytes())).for_each(|(_, ts)| out.extend(ts));
+        }
+    }
+}
+
+/// The positions in `row` of a slot query's tokens, ascending without repeats (for the property
+/// test against `Query::matches`).
+#[cfg(test)]
+fn slot_positions(q: &Query, row: &Row, out: &mut Vec<u32>) {
+    let mut ts = Vec::new();
+    row.slot_tokens(q, &mut ts);
+    out.extend(ts.iter().map(|&i| row.toks[i].pos));
+    out.sort_unstable();
+    out.dedup();
+}
+
+/// A mark before parts are joined: one part, and the tokens it holds that a part matched.
+struct RawMark {
+    element: u32,
+    range: Range<usize>,
+    part: u32,
+    toks: Vec<usize>,
+}
+
+/// The query walk: numbers the parts and, in a matching row (`mark`), collects their marks.
+struct Walk<'r> {
+    row: &'r Row<'r>,
+    parts: Vec<String>,
+    raw: Vec<RawMark>,
+    mark: bool,
+}
+
+impl Walk<'_> {
+    fn part(&mut self, text: String) -> u32 {
+        match self.parts.iter().position(|p| *p == text) {
+            Some(i) => i as u32,
+            None => {
+                self.parts.push(text);
+                (self.parts.len() - 1) as u32
+            }
+        }
+    }
+
+    /// One mark per token, for a term or pattern part.
+    fn tokens(&mut self, part: u32, toks: &[usize]) {
+        for &i in toks {
+            let t = &self.row.toks[i];
+            if !t.range.is_empty() {
+                self.raw.push(RawMark { element: t.element, range: t.range.clone(), part, toks: vec![i] });
+            }
+        }
+    }
+
+    fn query(&mut self, q: &Query) {
+        match q {
+            Query::Term(t) => {
+                let p = self.part(t.clone());
+                if self.mark {
+                    let toks = self.row.at.get(t.as_str()).cloned().unwrap_or_default();
+                    self.tokens(p, &toks);
+                }
+            }
+            Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } => {
+                let p = self.part(crate::explain::render(q));
+                if self.mark {
+                    let mut toks = Vec::new();
+                    self.row.pattern_tokens(q, &mut toks);
+                    self.tokens(p, &toks);
+                }
+            }
+            Query::Unscored { inner, .. } | Query::Boost(inner, _) => self.query(inner),
+            Query::Or(qs) if crate::explain::fuzzy_literal(qs).is_some() => {
+                // QL's `t~N`: one part, marking `t` and its expansions
+                let p = self.part(crate::explain::render(q));
+                if self.mark {
+                    let mut toks = Vec::new();
+                    self.row.slot_tokens(q, &mut toks);
+                    self.tokens(p, &toks);
+                }
+            }
+            Query::And(qs) | Query::Or(qs) => qs.iter().for_each(|q| self.query(q)),
+            Query::Not(_) | Query::All | Query::AnyTerm => {}
+            Query::Phrase(ws) => {
+                let p = self.part(crate::explain::render(q));
+                let s = phrase_span(ws);
+                if self.mark && !ws.is_empty() {
+                    self.span(&s, &s, p);
+                }
+            }
+            Query::Span(s) => {
+                let p = self.part(crate::explain::render(q));
+                if self.mark {
+                    self.span(s, s, p);
+                }
+            }
+        }
+    }
+
+    /// Lead's `collect_span_marks`: the marks of span `node` under the participating span `part`.
+    fn span(&mut self, node: &Span, part: &Span, label: u32) {
+        let witness = |w: fn(Box<Span>, Box<Span>) -> Span, other: &Span| w(Box::new(other.clone()), Box::new(part.clone()));
+        match node {
+            Span::Before(a, b) => {
+                self.span(a, part, label);
+                self.span(b, &witness(Span::After, b), label);
+            }
+            Span::After(a, b) => {
+                self.span(a, part, label);
+                self.span(b, &witness(Span::Before, b), label);
+            }
+            Span::Containing(big, little) => {
+                self.span(big, part, label);
+                self.span(little, &witness(Span::ContainedBy, little), label);
+            }
+            Span::ContainedBy(little, big) => {
+                self.span(little, part, label);
+                self.span(big, &witness(Span::Containing, big), label);
+            }
+            Span::Overlapping(a, b) => {
+                self.span(a, part, label);
+                self.span(b, &witness(Span::Overlapping, b), label);
+            }
+            // the excluded side counts by its absence: nothing of it is marked
+            Span::NotContaining(a, _) | Span::NotContainedBy(a, _) | Span::NonOverlapping(a, _) => self.span(a, part, label),
+            // filters: `part` already carries them
+            Span::Gaps { inner, .. } | Span::MaxWidth(_, inner) | Span::Window(_, inner) => self.span(inner, part, label),
+            Span::Slot(_) | Span::AllAt(_) | Span::Ordered(_) | Span::Unordered(_) | Span::Or(_) => self.intervals(part, label),
+            Span::Whole | Span::Empty => {}
+        }
+    }
+
+    /// One mark per interval of `part` (per element it touches).
+    fn intervals(&mut self, part: &Span, label: u32) {
+        let mut n = 0;
+        // a witness span can pass the compile limits its query was checked against: Lead marks
+        // nothing there either
+        let Ok(prog) = part.compile(&mut |_| {
+            n += 1;
+            n - 1
+        }) else {
+            return;
+        };
+        let (lists, matched) = slot_lists(self.row, part);
+        let mut ivs = Vec::new();
+        prog.intervals(&mut crate::span::Scratch::default(), &|k| lists[k].as_slice(), self.row.len, self.row.extent, &mut ivs);
+        for (s, e) in ivs {
+            for m in interval_marks(self.row, &matched, s, e) {
+                self.raw.push(RawMark { part: label, ..m });
+            }
+        }
+    }
+
+    /// The raw marks, those of one element and range joined, ascending.
+    fn finish(&mut self) -> Vec<Mark> {
+        let mut raw = std::mem::take(&mut self.raw);
+        raw.sort_by(|a, b| (a.element, a.range.start, a.range.end).cmp(&(b.element, b.range.start, b.range.end)));
+        let mut out: Vec<(Mark, Vec<usize>)> = Vec::new();
+        for r in raw {
+            match out.last_mut() {
+                Some((m, toks)) if m.element == r.element && m.range == r.range => {
+                    m.parts.push(r.part);
+                    toks.extend(r.toks);
+                }
+                _ => out.push((Mark { element: r.element, range: r.range, parts: vec![r.part], terms: Vec::new() }, r.toks)),
+            }
+        }
+        out.into_iter()
+            .map(|(mut m, mut toks)| {
+                m.parts.sort_unstable();
+                m.parts.dedup();
+                toks.sort_unstable();
+                toks.dedup();
+                m.terms = toks.iter().map(|&i| self.row.toks[i].term.clone()).collect();
+                m
+            })
+            .collect()
+    }
+}
+
+/// A phrase as the span QL collapses into it: its words at consecutive positions.
+fn phrase_span(ws: &[String]) -> Span {
+    Span::Gaps { lo: 0, hi: 0, inner: Box::new(Span::Ordered(ws.iter().map(|w| Span::Slot(Query::Term(w.clone()))).collect())) }
+}
+
+/// Each slot's positions in the row (ascending, no repeats), in the order `compile` numbers the
+/// slots, and every token some slot matched (ascending).
+fn slot_lists(row: &Row, s: &Span) -> (Vec<Vec<u32>>, Vec<usize>) {
+    let (mut lists, mut matched) = (Vec::new(), Vec::new());
+    for q in s.slot_queries() {
+        let mut toks = Vec::new();
+        row.slot_tokens(q, &mut toks);
+        let mut at: Vec<u32> = toks.iter().map(|&i| row.toks[i].pos).collect();
+        at.sort_unstable();
+        at.dedup();
+        lists.push(at);
+        matched.extend(toks);
+    }
+    matched.sort_unstable();
+    matched.dedup();
+    (lists, matched)
+}
+
+/// The marks of interval `[s, e]` (inclusive positions): one per element it touches, from the
+/// element's first token in it to its last (ruling R1). At the interval's own ends the bytes are
+/// those of the tokens there that a slot matched (`matched`, ascending; R28: the smallest start,
+/// the largest end); at an element boundary inside it, of every token at that position. Its
+/// tokens are the matched ones inside. Part 0; the caller sets it.
+fn interval_marks(row: &Row, matched: &[usize], s: u32, e: u32) -> Vec<RawMark> {
+    let toks = row.toks;
+    let (lo, hi) = (toks.partition_point(|t| t.pos < s), toks.partition_point(|t| t.pos <= e));
+    let mut out = Vec::new();
+    let mut g = lo;
+    while g < hi {
+        let element = toks[g].element;
+        let end = g + toks[g..hi].partition_point(|t| t.element == element);
+        let (p0, p1) = (toks[g].pos, toks[end - 1].pos);
+        // the tokens at position p of this element's run, matched ones only at the interval's ends
+        let at = |p: u32, edge: bool| {
+            let all = (g..end).filter(move |&i| toks[i].pos == p);
+            let hit: Vec<usize> = all.clone().filter(|i| matched.binary_search(i).is_ok()).collect();
+            if edge && !hit.is_empty() { hit } else { all.collect() }
+        };
+        let start = at(p0, p0 == s).iter().map(|&i| toks[i].range.start).min().unwrap_or(0);
+        let stop = at(p1, p1 == e).iter().map(|&i| toks[i].range.end).max().unwrap_or(0);
+        if start < stop {
+            let inside: Vec<usize> = (g..end).filter(|i| matched.binary_search(i).is_ok()).collect();
+            out.push(RawMark { element, range: start..stop, part: 0, toks: inside });
+        }
+        g = end;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::{corpus, random_query};
     use crate::{for_each_match, Index};
     use std::cmp::Reverse;
+
+    /// A small deterministic generator (xorshift).
+    pub(super) struct Rng(pub(super) u64);
+    impl Rng {
+        pub(super) fn next(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n.max(1)
+        }
+    }
+
+    /// A random value of 1-3 elements over `t0..t9`, `the`, punctuation and a multibyte word.
+    fn random_value(r: &mut Rng) -> Vec<String> {
+        const WORDS: [&str; 15] = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "the", ",", "é", "Tée", "t1.t2"];
+        (0..1 + r.next(3)).map(|_| (0..r.next(8)).map(|_| WORDS[r.next(WORDS.len() as u64) as usize]).collect::<Vec<_>>().join(["", " ", "  ", " - "][r.next(4) as usize])).collect()
+    }
+
+    #[test]
+    fn placement_equals_field_tokens() {
+        let mut r = Rng(0x2545F4914F6CDD1D);
+        let forms = ["whitespace", "standard", "standard stop=english", "ngram ngram=2,3"];
+        for i in 0..2_000 {
+            let v = random_value(&mut r);
+            let els: Vec<&str> = v.iter().map(String::as_str).collect();
+            let a: Analyzer = forms[i % forms.len()].parse().unwrap();
+            for gaps in [PositionGaps::Collapse, PositionGaps::Preserve] {
+                let mut want = Vec::new();
+                crate::analyzer::field_tokens(&a, gaps, TextValue::Many(&els), |t, p| want.push((t.to_string(), p)));
+                let got: Vec<(String, u32)> = place(&a, gaps, TextValue::Many(&els)).toks.into_iter().map(|t| (t.term, t.pos)).collect();
+                assert_eq!(got, want, "{v:?} {gaps:?} {}", forms[i % forms.len()]);
+            }
+        }
+    }
 
     /// The words `highlight` should return for a row with these terms, as their numbers: its rules
     /// applied one word at a time.
@@ -485,5 +945,36 @@ mod tests {
         let en = "standard stem=english stop=english";
         assert_eq!(sn(en, "mats", "The cat sat on the mat.", 14), "sat on the [mat]");
         assert_eq!(sn(en, "mats", "The cat sat on the mat.", 13), "[mat]");
+    }
+
+    /// A span slot's positions are non-empty exactly when the row matches the slot query.
+    #[test]
+    fn slot_positions_agree_with_matches() {
+        let mut r = Rng(0xDA942042E4DD58B5);
+        fn slot(r: &mut Rng, depth: u32) -> Query {
+            let t = |r: &mut Rng| format!("t{}", r.next(10));
+            let q = match r.next(if depth == 0 { 6 } else { 8 }) {
+                0 => Query::Term(t(r)),
+                1 => Query::Prefix(format!("t{}", r.next(3))),
+                2 => Query::Wildcard(format!("t?{}", ["", "*"][r.next(2) as usize])),
+                3 => Query::Fuzzy { term: t(r), distance: r.next(2) as u32, prefix: 1, transpositions: false },
+                4 => Query::Range { lower: Some(t(r)), upper: [None, Some(t(r))][r.next(2) as usize].clone() },
+                5 => Query::Regex(format!("t[0-{}]", r.next(10))),
+                _ => Query::Or((0..1 + r.next(3)).map(|_| slot(r, depth - 1)).collect()),
+            };
+            match r.next(4) {
+                0 => Query::Unscored { inner: Box::new(q), src: None },
+                _ => q,
+            }
+        }
+        for _ in 0..5_000 {
+            let q = slot(&mut r, 2);
+            let terms: Vec<String> = (0..r.next(8)).map(|_| format!("t{}", r.next(10))).collect();
+            let toks: Vec<Placed> = terms.iter().enumerate().map(|(i, t)| Placed { term: t.clone(), pos: i as u32, element: 0, range: 0..1 }).collect();
+            let row = Row::of(&toks);
+            let mut at = Vec::new();
+            slot_positions(&q, &row, &mut at);
+            assert_eq!(!at.is_empty(), q.matches(&terms), "{q:?} on {terms:?}");
+        }
     }
 }
