@@ -439,9 +439,12 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         }
         if leaves.is_empty() {
             // nothing here scores this relation's rows, so an order by its score is refused now,
-            // not left to whichever plan runs (an error, or every score 0 on a filter scan)
-            if join_bound_indexes(rel).is_empty() && orders_by_score(root, rel) {
-                crate::scan::exec::unbound("bitbm25.score");
+            // not left to whichever plan runs (an error, or every score 0 on a filter scan); any
+            // scoring function, so each raises the same id whatever the plan
+            if join_bound_indexes(rel).is_empty() {
+                if let Some(what) = orders_by_score(root, rel) {
+                    crate::scan::exec::unbound(what);
+                }
             }
             join_only_paths(root, rel, rte, op);
             filter_only_paths(root, rel, rte, op);
@@ -1180,10 +1183,32 @@ pub(crate) unsafe fn is_score_of(e: *mut pg_sys::Node, rel: *mut pg_sys::RelOptI
     }
 }
 
-/// Whether the query's `ORDER BY` sorts by this relation's score.
-unsafe fn orders_by_score(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> bool {
+/// The scoring function the query's `ORDER BY` reads on this relation's rows, if any.
+unsafe fn orders_by_score(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> Option<&'static str> {
     // SAFETY: the planner's pathkeys and their equivalence classes.
-    unsafe { PgList::<pg_sys::PathKey>::from_pg((*root).sort_pathkeys).iter_ptr().any(|pk| PgList::<pg_sys::EquivalenceMember>::from_pg((*(*pk).pk_eclass).ec_members).iter_ptr().any(|m| is_score_of((*m).em_expr.cast(), rel))) }
+    unsafe {
+        PgList::<pg_sys::PathKey>::from_pg((*root).sort_pathkeys).iter_ptr().find_map(|pk| {
+            PgList::<pg_sys::EquivalenceMember>::from_pg((*(*pk).pk_eclass).ec_members).iter_ptr().find_map(|m| {
+                let e = (*m).em_expr.cast::<pg_sys::Node>();
+                // (a column, the usual sort key, holds no call)
+                if e.is_null() || tag(e) == pg_sys::NodeTag::T_Var { None } else { scoring_read(&[e], rel, false) }
+            })
+        })
+    }
+}
+
+/// The planning refusal's test only (`is_score_of` is the order a scan can take): the scoring
+/// function on `rel`'s ctid anywhere in `nodes` — `score` with or without options, `max_score`,
+/// `explain_score` — also inside another call on the ctid.
+unsafe fn scoring_read(nodes: &[*mut pg_sys::Node], rel: *mut pg_sys::RelOptInfo, inside: bool) -> Option<&'static str> {
+    let named = [
+        (super::score_function(), "bitbm25.score"),
+        (super::score_options_function(), "bitbm25.score"),
+        (super::max_score_function(), "bitbm25.max_score"),
+        (super::explain_score_function(), "bitbm25.explain_score"),
+    ];
+    // SAFETY: planner nodes; ctid_calls returns FuncExprs.
+    unsafe { ctid_calls(nodes, rel, inside).into_iter().find_map(|f| named.iter().find(|(o, _)| *o == Some((*f).funcid)).map(|(_, n)| *n).or_else(|| scoring_read(&[f.cast()], rel, true))) }
 }
 
 /// Whether `pk` is this relation's score, descending.
