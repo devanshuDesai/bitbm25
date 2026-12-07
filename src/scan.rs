@@ -257,7 +257,7 @@ impl Lanes {
 /// Adds `ceil(min(byte, cap) * mul / 256)` to `acc[b - from]` for blocks `from..to`, whose bound
 /// bytes are in `bounds`; `mul` is at most 256.
 #[cfg_attr(feature = "prof", inline(never))]
-#[cfg_attr(not(feature = "prof"), inline)]
+#[cfg_attr(not(feature = "prof"), inline(always))]
 fn add_bounds(acc: &mut [u16], bounds: &[u64], from: u32, to: u32, mul: u16, cap: u8) {
     let byte = |b: u32| ((bounds[b as usize >> 3] >> (8 * (b & 7))) as u8).min(cap) as u32;
     let scalar = |acc: &mut [u16], lo: u32, hi: u32| {
@@ -1749,8 +1749,10 @@ pub(crate) enum Ranker<'r> {
 /// with `with_contributions`.
 #[allow(clippy::type_complexity)]
 ///
-/// One copy, its counters' tallies checked as it runs (`Scan<true>`, `tally`): they are per
-/// block, and a second, non-counting copy cost this one the inlining of its one-caller helpers.
+/// One copy, its counters' tallies checked as it runs (`tally`): they are per block, and a second,
+/// non-counting copy cost this one the inlining of its one-caller helpers. Its `Scan` methods are
+/// the non-counting ones `run_tree` calls: none of them tallies here (`kept`'s filter count needs
+/// `Seg.keep`, which `search_tree` never sets).
 pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], mut ranker: Ranker, prune: bool, mut truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>, mut contribs: Option<&mut std::collections::HashMap<u64, Vec<Vec<f64>>>>) {
     // An OR of BM25 leaves that each match where they hold a term: a row's score is the sum over
     // the terms it holds (each weighted by its leaves), whatever their fields, so it ranks as one
@@ -1762,7 +1764,7 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
         return run(&one, &Shape::Any, &mut Sink::Top { top, prune });
     }
     let shape = Shape::Any;
-    let mut s = Scan::<true>::new(seg, &shape);
+    let mut s = Scan::<false>::new(seg, &shape);
     *s.leaf_tri.get_mut() = vec![Tri::default(); plan.leaves.len()];
     let (idx, blocks) = (seg.idx, seg.idx.blocks());
     let field_of: Vec<u16> = plan.terms.iter().map(|t| t.0).collect();
