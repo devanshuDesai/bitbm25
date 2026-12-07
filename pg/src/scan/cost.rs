@@ -326,6 +326,31 @@ pub(crate) fn heap_in_order(tuples: f64, pages: f64) -> f64 {
     fetched * per_page
 }
 
+/// The most rows an ordered scan's batch reads ahead (`exec::Batch`): the backend's share of the
+/// buffer pool less the pins it holds (`LimitAdditionalPins`, which bounds a read stream's
+/// look-ahead), so the pages read stay in shared buffers until their rows are fetched.
+pub(crate) fn batch_cap() -> usize {
+    let mut n = u32::MAX;
+    // SAFETY: reads the backend's pin counts and the buffer pool's size.
+    unsafe { pg_sys::LimitAdditionalPins(&mut n) };
+    n as usize
+}
+
+/// The heap cost of `rows` rows fetched in batches, each batch in heap order (`heap_in_order`):
+/// the first one row, each next batch twice the last, at most `cap`.
+pub(crate) fn heap_batched(rows: f64, cap: f64, pages: f64) -> f64 {
+    let cap = cap.max(1.0);
+    let (mut left, mut b, mut cost) = (rows, 1.0, 0.0);
+    while left > 0.0 && b < cap {
+        let n = b.min(left);
+        cost += heap_in_order(n, pages);
+        left -= n;
+        b = (b * 2.0).min(cap);
+    }
+    // the rest in batches of `cap` (the last one's share pro rata)
+    cost + if left > 0.0 { left / cap * heap_in_order(cap, pages) } else { 0.0 }
+}
+
 /// The fraction of `rel`'s rows source `k`'s search returns (spec "Cost and choice"): intersect,
 /// its top-level conjuncts' selectivity (`clauselist_selectivity`); union, the OR of its atoms
 /// (each `==>` by its own selectivity, a filter by Postgres's default for an inequality); a bitmap
@@ -459,14 +484,37 @@ unsafe fn segments(index: *mut pg_sys::IndexOptInfo) -> f64 {
 /// What a scan of `rel` through `index` is expected to read.
 pub(crate) struct Estimate {
     pub(crate) matches: f64,
+    /// The relation's rows after every restriction (the residuals' too).
+    pub(crate) rows: f64,
     pub(crate) segments: f64,
-    /// The heap pages the matches are on (fetched in score order: random reads).
-    pub(crate) heap_pages: f64,
+    /// The heap's pages, and the most rows an ordered scan's batch reads ahead (`batch_cap`).
+    pub(crate) pages: f64,
+    pub(crate) cap: f64,
     /// The heap's cost when the matches are fetched in heap order (`heap_in_order`).
     pub(crate) heap_in_order: f64,
     /// The postings the search reads, and their blocks: an index search's work.
     pub(crate) postings: f64,
     pub(crate) posting_blocks: f64,
+    /// For `heap_random`: the planner, and the index's pages (competing with the heap for cache).
+    root: *mut pg_sys::PlannerInfo,
+    index_pages: f64,
+}
+
+/// The heap's cost when `rows` of the matches are fetched one by one in score or column order: as
+/// Postgres prices an index scan's (`index_pages_fetched`, random reads).
+fn heap_random(e: &Estimate, rows: f64) -> f64 {
+    // SAFETY: the planner's root, during planning; a plain read of the GUC.
+    unsafe { pg_sys::index_pages_fetched(rows, e.pages as pg_sys::BlockNumber, e.index_pages, e.root) * pg_sys::random_page_cost }
+}
+
+/// The heap an ordered scan of `e` reads for `rows` rows: its batches (`exec::Batch`) grow from
+/// one row as its fetches read pages from storage, which random_page_cost prices them as doing
+/// (priced as doubling a batch, `heap_batched`; each read doubles the next); at most
+/// `heap_random` of the same rows: the batches fetch each row once, so they cost no more than
+/// fetching the rows in the scan's order, and Postgres's count of those pages credits the pages
+/// a later batch finds cached.
+fn batched(e: &Estimate, rows: f64) -> f64 {
+    heap_batched(rows, e.cap, e.pages).min(heap_random(e, rows))
 }
 
 /// The estimate for the rows `restrictions` (the tree's non-residual ones) select.
@@ -491,7 +539,6 @@ pub(crate) unsafe fn estimate(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::
             n
         });
         let segments = n as f64 + if meta.pending.rows > 0 { 1.0 } else { 0.0 };
-        let heap_pages = pg_sys::index_pages_fetched(matches, (*rel).pages, (*rel).pages as f64, root);
         // the postings the ==>s read (a filter-only tree reads its matches' column values)
         let ops = crate::scan::match_operators();
         let frac: f64 = match (&ops, restrictions.is_null()) {
@@ -500,38 +547,90 @@ pub(crate) unsafe fn estimate(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::
         };
         let postings = if frac > 0.0 { ((*rel).tuples * frac).max(1.0) } else { matches };
         let posting_blocks = ((*index).pages as f64).min(postings).max(1.0);
-        Estimate { matches, segments: segments.max(1.0), heap_pages, heap_in_order: heap_in_order(matches, (*rel).pages as f64), postings, posting_blocks }
+        let pages = (*rel).pages as f64;
+        let cap = batch_cap() as f64;
+        Estimate { matches, rows: (*rel).rows, segments: segments.max(1.0), pages, cap, heap_in_order: heap_in_order(matches, pages), postings, posting_blocks, root, index_pages: (*index).pages as f64 }
     }
 }
 
-/// (startup, total) of a row scan, unordered (its matches fetched in heap order) or ordered (in
-/// score or column order: random reads).
-pub(crate) fn row_scan(e: &Estimate, ordered: bool) -> (f64, f64) {
-    // SAFETY: plain reads of the planner's cost GUCs.
-    let (cpu_tuple, random_page) = unsafe { (pg_sys::cpu_tuple_cost, pg_sys::random_page_cost) };
+/// The passes an ordered scan's engine cursor (`bitbm25::Search::cursor_from`) makes to return
+/// `rows` rows: it ranks the top `first`, then `growth` times as many, ..., each pass a search of
+/// its own.
+pub(crate) fn passes(rows: f64, first: f64, growth: f64) -> f64 {
+    if rows <= first { 1.0 } else { (rows / first).log(growth).ceil() + 1.0 }
+}
+
+/// (startup, total) of a row scan. Unordered, it searches once and fetches its matches in heap
+/// order. Ordered (in score or column order), its cursor ranks the rows it expects to read first
+/// (`first_refill` under LIMIT + OFFSET k, else 10), then twice as many (`eightfold`: eight times)
+/// per pass, each pass a search (`passes`), and the scan fetches its rows in batches from one row,
+/// doubling, each in heap order (`batched`, at most `heap_random`). As for an index scan, the
+/// startup is what comes before the first row (the first pass), and the run reads every match, its
+/// tuples and heap, which a Limit above takes k/rows of (`adjust_limit_rows_costs`), as Postgres
+/// prorates an index scan's. The passes are not linear in the rows (one, then doubling): the run
+/// holds the passes k rows make (reading `bounded_rows`), scaled by rows/k, so a Limit's share of
+/// them is whole.
+pub(crate) fn row_scan(e: &Estimate, ordered: bool, k: i64, eightfold: bool) -> (f64, f64) {
+    // SAFETY: a plain read of the planner's cost GUC.
+    let cpu_tuple = unsafe { pg_sys::cpu_tuple_cost };
     let search = e.posting_blocks * c_block() + e.postings * c_row();
+    let startup = e.segments * c_segment() + search;
+    if !ordered {
+        return (e.segments * c_segment(), startup + e.matches * cpu_tuple + e.heap_in_order);
+    }
     // an ordered scan scores every match before its first row, so a LIMIT
     // above it pays for the whole search: the cost grows with the postings,
     // and a generic plan (the default selectivity) is dearer than a custom
     // one only for queries reading under 0.005 of the rows' postings
-    let startup = e.segments * c_segment() + if ordered { search } else { 0.0 };
-    let heap = if ordered { e.heap_pages * random_page } else { e.heap_in_order };
-    let total = e.segments * c_segment() + search + e.matches * cpu_tuple + heap;
-    (startup, total.max(startup))
+    let (read, refill) = if k > 0 { (bounded_rows(e, k), first_refill(e, k) as f64) } else { (e.matches, 10.0) };
+    let searches = search * (passes(read, refill, if eightfold { 8.0 } else { 2.0 }) - 1.0);
+    (startup, startup + searches / limit_share(e, k) + e.matches * cpu_tuple + batched(e, e.matches))
+}
+
+/// The share of an ordered scan's run a Limit of LIMIT + OFFSET k takes (k/rows), 1 with no LIMIT.
+fn limit_share(e: &Estimate, k: i64) -> f64 {
+    if k > 0 { (k as f64 / e.rows.max(1.0)).min(1.0) } else { 1.0 }
+}
+
+/// The matches an ordered scan returns for k rows to pass its residual quals: k over their
+/// selectivity, the relation's rows over its matches rounded as Postgres rounds rows (with no
+/// residual, the same number: k).
+fn bounded_rows(e: &Estimate, k: i64) -> f64 {
+    (k as f64 * e.matches.round_ties_even().max(1.0) / e.rows.max(1.0)).min(e.matches)
+}
+
+/// An ordered scan's first cursor refill under LIMIT + OFFSET k (`Private::first`): the matches
+/// it expects to read for k rows to pass its quals, at least k; -1 with no LIMIT.
+pub(crate) fn first_refill(e: &Estimate, k: i64) -> i64 {
+    if k > 0 { (bounded_rows(e, k).ceil() as i64).max(k) } else { -1 }
+}
+
+/// The heap pages a count reads for the visibility of its matches on pages not all-visible: a page
+/// read for each page's worth of them, at most what fetching them in id order costs (the unordered
+/// row scan's heap, `heap_in_order`; ruling 23), and their tuples.
+unsafe fn count_heap(e: &Estimate, rel: *mut pg_sys::RelOptInfo) -> f64 {
+    // SAFETY: the planner's relation and cost GUCs.
+    unsafe {
+        let per_page = ((*rel).tuples / ((*rel).pages as f64).max(1.0)).max(1.0);
+        let unseen = e.matches * (1.0 - (*rel).allvisfrac);
+        (unseen * pg_sys::random_page_cost / per_page).min(heap_in_order(unseen, (*rel).pages as f64)) + unseen * pg_sys::cpu_tuple_cost
+    }
 }
 
 /// The cost of a count or aggregate answered in the index.
 pub(crate) fn count(e: &Estimate, rel: *mut pg_sys::RelOptInfo) -> f64 {
-    // SAFETY: the planner's relation and cost GUCs.
-    unsafe {
-        let per_page = ((*rel).tuples / ((*rel).pages as f64).max(1.0)).max(1.0);
-        // the postings read (as the ordered scan's search), then the visibility of the matches on
-        // pages not all-visible: a page read for each page's worth of them, at most what fetching
-        // them in id order costs (the unordered row scan's heap, `heap_in_order`; ruling 23)
-        let unseen = e.matches * (1.0 - (*rel).allvisfrac);
-        let pages = (unseen * pg_sys::random_page_cost / per_page).min(heap_in_order(unseen, (*rel).pages as f64));
-        e.segments * c_segment() + e.posting_blocks * c_block() + e.postings * c_row() + pages + unseen * pg_sys::cpu_tuple_cost
-    }
+    // SAFETY: the planner's relation.
+    e.segments * c_segment() + e.posting_blocks * c_block() + e.postings * c_row() + unsafe { count_heap(e, rel) }
+}
+
+/// The cost of a window's count beside its ordered child bounded by k (`count`), less the heap the
+/// child is charged (`row_scan`'s, k/rows of every match's): the child fetches its rows first, and
+/// on pages not all-visible the count then reads the page of every match, theirs among them, which
+/// hit.
+pub(crate) fn window_count(e: &Estimate, rel: *mut pg_sys::RelOptInfo, k: i64) -> f64 {
+    // SAFETY: the planner's relation.
+    let (heap, unseen) = unsafe { (count_heap(e, rel), 1.0 - (*rel).allvisfrac) };
+    count(e, rel) - (limit_share(e, k) * batched(e, e.matches) * unseen).min(heap)
 }
 
 /// The cost of a matcher scan: a sequential scan's, and the batches' analysis.
@@ -601,5 +700,19 @@ mod tests {
             let (exact, approx) = (at_least_exact(&ps, min as usize), at_least_normal(&ps, min as usize));
             assert!((exact - approx).abs() <= 0.02, "{kids} kids, min {min}, mix {mix}: exact {exact}, normal {approx}");
         }
+    }
+
+    /// With no residual quals an ordered scan's first refill under LIMIT k is k: the relation's
+    /// rows are its matches as Postgres rounds them (`clamp_row_est`), so their ratio is no
+    /// residual's selectivity. A residual passing a third reads three times k.
+    #[test]
+    fn first_refill_without_residuals_is_k() {
+        let est = |matches: f64, rows: f64| Estimate { matches, rows, segments: 1.0, pages: 6_000.0, cap: 10_000.0, heap_in_order: 0.0, postings: matches, posting_blocks: 1.0, root: std::ptr::null_mut(), index_pages: 3_000.0 };
+        for m in [1_234.4f64, 1_234.5, 1_235.5, 7_446.000_1, 0.3, 1.0] {
+            let rows = m.round_ties_even().max(1.0); // clamp_row_est's rint
+            assert_eq!(first_refill(&est(m.max(1.0), rows), 10), 10, "{m} matches");
+        }
+        assert_eq!(first_refill(&est(3_000.0, 1_000.0), 10), 30);
+        assert_eq!(first_refill(&est(3_000.0, 1_000.0), -1), -1);
     }
 }

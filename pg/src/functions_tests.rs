@@ -1632,6 +1632,39 @@ mod tests {
         assert!(rows > 5000, "{rows} rows");
     }
 
+    /// An ordered scan takes its rows from the cursor a batch at a time once its fetches read
+    /// pages from storage (qs-pricing), the cursor past the batch's last row by the time each
+    /// returns: a variant still reads each row where the cursor found that row, from the index,
+    /// bit for bit its text's rescore.
+    #[pg_test]
+    fn ordered_batch_variant_reads_its_own_row() {
+        let (setup, queries) = golden_inputs();
+        Spi::run(&setup).unwrap();
+        Spi::run("CREATE EXTENSION IF NOT EXISTS pg_buffercache; SET enable_sort = off").unwrap();
+        let text_rescores = || crate::scan::exec::TEXT_RESCORES.load(std::sync::atomic::Ordering::Relaxed);
+        let (mut batched, mut rows) = (false, 0);
+        for q in queries.iter().take(40) {
+            let want: std::collections::HashMap<i32, f32> = rescored_on("gold", q, &policy(None, None), Some(2.0), None).into_iter().map(|w| (w.0, w.1)).collect();
+            // the heap's pages out of shared buffers: the scan's fetches read them from storage
+            Spi::run(
+                "SELECT count(pg_buffercache_evict(bufferid)) FROM pg_buffercache
+                 WHERE relfilenode = pg_relation_filenode('gold') AND reldatabase = (SELECT oid FROM pg_database WHERE datname = current_database())",
+            )
+            .unwrap();
+            crate::scan::exec::take_fetch_log();
+            let before = text_rescores();
+            let got = id_scores(&format!("SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) FROM gold WHERE body ==> '{q}' ORDER BY bitbm25.score(ctid) DESC LIMIT 60"));
+            batched |= crate::scan::exec::take_fetch_log().iter().any(|b| b.len() > 1);
+            assert_eq!(got.len(), want.len().min(60), "{q}");
+            for (id, score) in &got {
+                assert_eq!(score.to_bits(), want[id].to_bits(), "{q}, row {id}: {score} against {}", want[id]);
+            }
+            assert_eq!(text_rescores(), before, "{q}: a row rescored from its text");
+            rows += got.len();
+        }
+        assert!(batched && rows > 1000, "batched {batched}, {rows} rows");
+    }
+
     /// b2-3: a NULL index or query is NULL (no rows), as a STRICT function's.
     #[pg_test]
     fn inspect_and_mlt_null_arguments() {

@@ -68,7 +68,9 @@ pub(crate) struct View {
 impl View {
     /// Columns some part saw a value not of their kind in (the pending rows' included): read only
     /// for a tree with a typed jsonb filter, the one thing it changes.
+    /// (Each segment's `info()`, which checksums the segment: a cost per read.)
     pub(crate) fn impure(&self) -> std::collections::BTreeSet<u16> {
+        IMPURE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.parts.iter().map(|p| &p.segment).chain(&self.pending).flat_map(|s| s.info().impure).collect()
     }
 
@@ -85,6 +87,9 @@ pub(crate) fn reindex_needed() -> ! {
         .hint("Run REINDEX INDEX on the index (rebuilds every row; blocks writes while it runs).")
         .raise()
 }
+
+/// Reads of the impure columns (for tests).
+pub(crate) static IMPURE_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Pending segments built from the pending list (for tests).
 pub(crate) static PENDING_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
