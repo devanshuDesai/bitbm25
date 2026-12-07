@@ -1656,6 +1656,56 @@ mod tests {
         assert_eq!(e["leaves"][0]["field"], "body", "{e}");
     }
 
+    // ---- functions-b3 ----
+
+    /// b3: a scoring call on a table with no `==>` raises one id per situation, whatever plan
+    /// scans the table: an order by it is refused at planning (`score-unbound`, cleanup-1's id);
+    /// anywhere else it raises `score-without-search` where the query searches nothing, and
+    /// `score-unbound` where it searches another table (here on the matcher scan).
+    #[pg_test]
+    fn scoring_without_search_one_id_per_plan() {
+        Spi::run(
+            "CREATE TABLE nw (id int, body text); CREATE TABLE nf (id int, body text); CREATE TABLE nm (id int, body text);
+             INSERT INTO nw SELECT g, 'apple pie ' || g FROM generate_series(1, 20) g;
+             INSERT INTO nf SELECT * FROM nw; INSERT INTO nm SELECT * FROM nw;
+             CREATE INDEX nw_idx ON nw USING bitbm25 (body); CREATE INDEX nw_id ON nw (id);
+             CREATE INDEX nf_idx ON nf USING bitbm25 (body, id); CREATE INDEX nm_idx ON nm USING bitbm25 (body);
+             ANALYZE nw; ANALYZE nf; ANALYZE nm",
+        )
+        .unwrap();
+        let calls = [
+            "bitbm25.score(ctid)",
+            "bitbm25.score(ctid, dense_ratio => 0.1)",
+            "bitbm25.score(ctid, dense_ratio => NULL)",
+            "bitbm25.score(ctid, dense_ratio => NULL, k1 => (SELECT 2::real))",
+            "bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) * 2",
+            "bitbm25.max_score(ctid)",
+            "bitbm25.explain_score(ctid)",
+        ];
+        // (table, enable_seqscan, enable_indexscan, the table's scan)
+        let mut wrong = Vec::new();
+        let plans = [("nw", "on", "off", "Seq Scan on public.nw"), ("nw", "off", "on", "Index Scan using nw_id on public.nw"), ("nf", "off", "on", "Custom Scan (bitbm25) on public.nf")];
+        for (t, seq, idx, node) in plans {
+            Spi::run(&format!("SET LOCAL enable_seqscan = {seq}; SET LOCAL enable_indexscan = {idx}; SET LOCAL enable_bitmapscan = off")).unwrap();
+            // (the query's other tables and conditions, the id outside an order by)
+            for (from, and, want) in [("", "", "score-without-search"), (", nm", " AND (nm.body ==> 'apple' OR nm.id > 1000)", "score-unbound")] {
+                let wh = format!("{t}.id > 3{and}");
+                let p = plan_of(&format!("SELECT {t}.ctid FROM {t}{from} WHERE {wh}"));
+                assert!(p.contains(node) && (from.is_empty() || p.contains("Mode: matcher")), "{node}{from}: {p}");
+                for c in calls {
+                    let c = c.replace("ctid", &format!("{t}.ctid"));
+                    for (sql, want) in [(format!("SELECT {c} FROM {t}{from} WHERE {wh}"), want), (format!("SELECT {t}.id FROM {t}{from} WHERE {wh} ORDER BY {c} DESC"), "score-unbound")] {
+                        let f = fields(&sql);
+                        if (f[0].as_str(), id_of(&f)) != ("0A000", want) {
+                            wrong.push(format!("{node}: {sql}: want {want}, got {} {}", f[0], id_of(&f)));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), 3 * 2 * 2 * calls.len(), wrong.join("\n"));
+    }
+
     // ---- Security review: max_score counts exactly the rows the query could return ----
 
     /// sec(id, body): row 1 holds the best `apple` score; with `rls`, a policy hides it from role

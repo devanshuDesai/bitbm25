@@ -1707,6 +1707,12 @@ fn nearest(want: impl Fn(&Inner) -> bool) -> Vec<*mut Inner> {
     }
 }
 
+/// Whether the nearest query has a scan that searches: a filter-only scan (a table with no
+/// `==>`) scores nothing, so an unbound call raises the same id under it as under a heap scan.
+fn searching() -> bool {
+    !nearest(|i| !i.private.tree.leaves.is_empty()).is_empty()
+}
+
 pub(crate) fn unbound(what: &str) -> ! {
     crate::diag::Diag::new("score-unbound", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("{what} can't find the scan it belongs to"))
         .hint("Call bitbm25.score in the select list of the query that has the ==>; for a score per joined row, search inside a LATERAL subquery: .. CROSS JOIN LATERAL (SELECT .., bitbm25.score(ctid) FROM t WHERE col ==> outer.text ..)")
@@ -1716,7 +1722,7 @@ pub(crate) fn unbound(what: &str) -> ! {
 /// `bitbm25.score(tid)` left unbound: the planner binds every call it sees (`score_bound`), so
 /// this one is in an expression it never showed us (a correlated subquery).
 pub(crate) fn score(_tid: pg_sys::ItemPointerData) -> Option<f32> {
-    if nearest(|_| true).is_empty() {
+    if !searching() {
         crate::diag::Diag::new("score-without-search", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "bitbm25.score requires a bitbm25 index scan in the same query").hint("Call bitbm25.score(t.ctid) in a query whose WHERE clause has a ==> on table t.").raise()
     }
     unbound("bitbm25.score")
@@ -1752,9 +1758,9 @@ fn unsupported_until(what: &str, task: u32) -> ! {
 }
 
 /// A scoring function the planner didn't bind (a correlated subquery's call): `score-unbound`, or
-/// `score-without-search` where no scan runs.
+/// `score-without-search` where no scan searches.
 pub(crate) fn unbound_call(what: &str) -> ! {
-    if nearest(|_| true).is_empty() {
+    if !searching() {
         crate::diag::Diag::new("score-without-search", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("{what} requires a bitbm25 index scan in the same query")).hint("Call it with t.ctid in a query whose WHERE clause has a ==> on table t.").raise()
     }
     unbound(what)

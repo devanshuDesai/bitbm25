@@ -40,4 +40,4 @@ SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => 2.0) FROM posts WHERE 
 
 ## Errors
 
-`score-unbound` outside a bitbm25 scan of the row's table; `score-without-search` when the table has no `==>`; `score-option-out-of-range`, `score-option-conflict` (`term_add` with `term_replace`, or either beside `bitbm25.disjunction_max`), `score-option-not-constant`, `score-options-differ`.
+`score-without-search` in a query with no `==>`, whatever plan scans the table (a bitbm25 scan that only filters doesn't count); `score-unbound` in an `ORDER BY` on a table with no `==>` (refused at planning, anywhere in the sort expression), where only other tables have a `==>`, and wherever the planner can't bind the call to its table's scan (a correlated subquery); `score-option-out-of-range`, `score-option-conflict` (`term_add` with `term_replace`, or either beside `bitbm25.disjunction_max`), `score-option-not-constant`, `score-options-differ`.
