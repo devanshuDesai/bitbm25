@@ -1367,8 +1367,12 @@ pub(crate) unsafe fn build_cover(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sy
                 continue;
             }
             let p = cx.walk(clause);
-            if let PlanPred::Leaf(i) = p {
-                cx.out.tree.implied.push(i);
+            // an implied leaf leaves the quals and is answered first, before a lower-level policy
+            // qual (EvalPlanQual's recheck evaluates it on the new version): Postgres's own rule
+            // for an index qual, promoted only when no policy qual comes first or it can't leak
+            match p {
+                PlanPred::Leaf(i) if pg_sys::restriction_is_securely_promotable(r, rel) => cx.out.tree.implied.push(i),
+                _ => {}
             }
             top.push(p);
         }

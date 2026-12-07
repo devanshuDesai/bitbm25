@@ -1162,6 +1162,11 @@ unsafe fn base(input: *mut pg_sys::RelOptInfo) -> Option<Base> {
         if private.tree.pred.has_residual() || private.tree.pred.has_json_typed_filter() {
             return None;
         }
+        // part B's scoring (a policy, a variant, max_score, explain_score) runs in the row scan:
+        // this scan's score is the default (a policy's call binds as the plain score_bound)
+        if private.scores.needs_execution() {
+            return None;
+        }
         // a numeric filter whose value isn't a constant exact at the column's scale would be True
         // in the engine's tree (Postgres rechecks it, but this scan has no heap qual): no path
         let exprs: Vec<*mut pg_sys::Node> = PgList::<pg_sys::Node>::from_pg(PgList::<pg_sys::Node>::from_pg((*cp).custom_private).get_ptr(1).unwrap_or(std::ptr::null_mut()).cast()).iter_ptr().collect();
@@ -1275,7 +1280,7 @@ unsafe fn agg_private(root: *mut pg_sys::PlannerInfo, input: *mut pg_sys::RelOpt
     // SAFETY: nodes of the planner's memory.
     unsafe {
         let rte = *(*root).simple_rte_array.add((*input).relid as usize);
-        (private.keys, private.key_names, private.scores, private.k, private.tree) = (Vec::new(), Vec::new(), Vec::new(), -1, tree);
+        (private.keys, private.key_names, private.scores, private.k, private.tree) = (Vec::new(), Vec::new(), Default::default(), -1, tree);
         let mut list = PgList::<pg_sys::Node>::from_pg(private.to_list());
         list.push(pg_sys::makeInteger((*rte).relid.to_u32() as i64 as _).cast());
         list.push(pg_sys::makeInteger((*input).relid as i64 as _).cast());
@@ -1333,7 +1338,7 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
             return;
         }
         let Some(Base { paths, private, mut exprs, info, desc }) = base(input) else { return };
-        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_schema().columns, scores: private.scores.clone() };
+        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_schema().columns, scores: private.scores.keys.clone() };
         // the FILTER trees' leaves and values join the scan's (B3)
         let mut tree = private.tree.clone();
         let target = (*root).upper_targets[pg_sys::UpperRelationKind::UPPERREL_GROUP_AGG as usize];
@@ -1489,7 +1494,7 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
         let Some(Base { paths, private, mut exprs, info, desc }) = base(input) else { return };
         // the ordered path that gives the statement's whole order (B2: under its projection)
         let Some(&ordered) = paths.iter().find(|&&p| Private::from_list((*p).custom_private).ordered() && pg_sys::compare_pathkeys((*p).path.pathkeys, (*root).sort_pathkeys) == pg_sys::PathKeysComparison::PATHKEYS_EQUAL) else { return };
-        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_schema().columns, scores: private.scores.clone() };
+        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_schema().columns, scores: private.scores.keys.clone() };
         let mut tree = private.tree.clone();
         let funcs = window_funcs(&args((*target).exprs));
         let planned = (|| -> Result<(AggScan, f64), NotPushed> {
@@ -1691,6 +1696,24 @@ fn checked_float(f: f64, st: &AggState) -> f64 {
         overflow();
     }
     f
+}
+
+/// `avg` over finite floats, after Postgres's rule: `float8_accum` keeps `N`, `Sx` and `Sxx`
+/// (Youngs-Cramer) and raises `value out of range: overflow` when any of them turns infinite from
+/// finite inputs, even where the mean itself is finite (`avg` of 1e200 and -1e200). Which row
+/// overflows depends on the order Postgres reads them, so this raises wherever some order can:
+/// `N * x` or `Sx` past `f64::MAX` (n·max|x|), or a step's `N * x - Sx`, at most (n-1)·(max-min),
+/// past its square root (`Sxx`'s own growth stays under that bound). An infinite or NaN input
+/// never raises (Postgres's `isinf` checks; NaN orders last).
+fn checked_avg(st: &AggState) {
+    let (Some(Value::Float(lo)), Some(Value::Float(hi))) = (&st.min, &st.max) else { return };
+    if !lo.is_finite() || !hi.is_finite() || st.count < 2 {
+        return;
+    }
+    let n = st.count as f64;
+    if n * lo.abs().max(hi.abs()) > f64::MAX || (n - 1.0) * (hi - lo) >= f64::MAX.sqrt() {
+        overflow();
+    }
 }
 
 /// C's `%g` (precision 6), with Postgres's snprintf's NaN and infinities (M2).
@@ -1931,6 +1954,7 @@ pub(crate) unsafe fn finalize(a: &AggPlan, st: &AggState, calls: &mut Calls) -> 
                     Some(Sum::Float(f)) => {
                         let f = checked_float(*f, st);
                         if avg {
+                            checked_avg(st);
                             ((f / st.count as f64).into_datum().unwrap(), false)
                         } else if a.result == pg_sys::FLOAT4OID {
                             let g = f as f32;

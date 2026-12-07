@@ -132,11 +132,125 @@ mod bitbm25 {
         crate::scan::exec::score(tid)
     }
 
+    /// The row's score under another policy (TIN's options): dense terms elided, other `k1`/`b`,
+    /// terms added or replaced. `dense_ratio` has no default, so a plain `score(ctid)` resolves to
+    /// the one-argument form alone and its planning never expands five defaults (Lead decision 2:
+    /// the defaults cost +11% of a top 10's planning instructions).
+    #[pg_extern(name = "score", stable, parallel_unsafe)]
+    fn score_options(
+        tid: Option<pg_sys::ItemPointerData>,
+        dense_ratio: Option<f32>,
+        k1: default!(Option<f32>, "NULL"),
+        b: default!(Option<f32>, "NULL"),
+        term_add: default!(Option<pgrx::Array<&str>>, "NULL"),
+        term_replace: default!(Option<pgrx::Array<&str>>, "NULL"),
+    ) -> Option<f32> {
+        let _ = (dense_ratio, k1, b, term_add, term_replace); // bound by the planner, never read here
+        // a NULL tid is NULL, as the STRICT one-argument score's (ruling B4)
+        tid?;
+        crate::scan::exec::unbound_call("bitbm25.score")
+    }
+
     /// `bitbm25.score(t.ctid)` bound by the planner to the scan of `t` (key `k`): internal; the
     /// planner writes it in place of `score`, and EXPLAIN VERBOSE shows it.
     #[pg_extern(stable, parallel_unsafe)]
     fn score_bound(tid: pg_sys::ItemPointerData, k: i64) -> Option<f32> {
         crate::scan::exec::score_bound(tid, k)
+    }
+
+    /// `bitbm25.score(t.ctid, <options>)` bound to the scan of `t` (key `k`), its options the
+    /// scan's variant `v`: internal.
+    #[pg_extern(stable, parallel_unsafe)]
+    fn score_variant_bound(tid: pg_sys::ItemPointerData, k: i64, v: i32) -> Option<f32> {
+        crate::scan::exec::score_variant_bound(tid, k, v)
+    }
+
+    /// The highest score of the relation's scoring policy among the rows its `==>` matches.
+    #[pg_extern(stable, parallel_unsafe)]
+    fn max_score(tid: pg_sys::ItemPointerData) -> Option<f32> {
+        let _ = tid;
+        crate::scan::exec::unbound_call("bitbm25.max_score")
+    }
+
+    /// `bitbm25.max_score(t.ctid)` bound to the scan of `t` (key `k`): internal.
+    #[pg_extern(stable, parallel_unsafe)]
+    fn max_score_bound(tid: pg_sys::ItemPointerData, k: i64) -> Option<f32> {
+        crate::scan::exec::max_score_bound(tid, k)
+    }
+
+    /// How the row's score adds up: each leaf's terms with their BM25 inputs and contributions.
+    #[pg_extern(stable, parallel_unsafe)]
+    fn explain_score(tid: pg_sys::ItemPointerData) -> Option<pgrx::JsonB> {
+        let _ = tid;
+        crate::scan::exec::unbound_call("bitbm25.explain_score")
+    }
+
+    /// `bitbm25.explain_score(t.ctid)` bound to the scan of `t` (key `k`), the policy of variant
+    /// `v` (-1: the default policy): internal.
+    #[pg_extern(stable, parallel_unsafe)]
+    fn explain_score_bound(tid: pg_sys::ItemPointerData, k: i64, v: i32) -> Option<pgrx::JsonB> {
+        crate::scan::exec::explain_score_bound(tid, k, v)
+    }
+
+    /// The terms a `score` call with these options would score for `query` on the field, and their
+    /// weights, without scanning; under row-level security what the rows decide is marked `hidden`.
+    /// A NULL index or query: no rows (as a STRICT set-returning function's).
+    #[pg_extern(stable, parallel_safe)]
+    fn score_inspect(
+        index: Option<pgrx::PgRelation>,
+        query: Option<&str>,
+        dense_ratio: default!(Option<f32>, "NULL"),
+        term_add: default!(Option<pgrx::Array<&str>>, "NULL"),
+        term_replace: default!(Option<pgrx::Array<&str>>, "NULL"),
+        field: default!(Option<&str>, "NULL"),
+        path: default!(Option<pgrx::Array<&str>>, "NULL"),
+    ) -> TableIterator<'static, (name!(term, String), name!(weight, Option<f32>), name!(hidden, Option<String>))> {
+        let (Some(index), Some(query)) = (index, query) else { return TableIterator::empty() };
+        TableIterator::new(crate::functions::score_inspect(index, query, dense_ratio, term_add, term_replace, field, path))
+    }
+
+    /// A TINQL query of the document's most characteristic terms (ParadeDB's `more_like_this`).
+    /// A NULL index or document is NULL.
+    #[pg_extern(stable, parallel_safe, name = "more_like_this")]
+    #[allow(clippy::too_many_arguments)]
+    fn more_like_this_text(
+        index: Option<pgrx::PgRelation>,
+        document: Option<&str>,
+        field: default!(Option<&str>, "NULL"),
+        path: default!(Option<pgrx::Array<&str>>, "NULL"),
+        min_term_frequency: default!(Option<i32>, 1),
+        min_doc_frequency: default!(Option<i32>, 1),
+        max_doc_frequency: default!(Option<i32>, "NULL"),
+        max_query_terms: default!(Option<i32>, 25),
+        min_word_length: default!(Option<i32>, 0),
+        max_word_length: default!(Option<i32>, "NULL"),
+        boost_factor: default!(Option<f32>, 1.0),
+        stopwords: default!(Option<pgrx::Array<&str>>, "NULL"),
+    ) -> Option<String> {
+        let o = crate::functions::MltOptions { min_term_frequency, min_doc_frequency, max_doc_frequency, max_query_terms, min_word_length, max_word_length, boost_factor, stopwords: stopwords.map(|s| s.iter().flatten().map(str::to_string).collect()) };
+        Some(crate::functions::more_like_this(index?, document?, field, path, o))
+    }
+
+    /// `more_like_this` over several fields: `{"field": "text", ..}` in, `{"field": "<tinql>", ..}`
+    /// out, the terms selected together.
+    #[pg_extern(stable, parallel_safe, name = "more_like_this")]
+    #[allow(clippy::too_many_arguments)]
+    fn more_like_this_jsonb(
+        index: Option<pgrx::PgRelation>,
+        document: Option<pgrx::JsonB>,
+        field: default!(Option<&str>, "NULL"),
+        path: default!(Option<pgrx::Array<&str>>, "NULL"),
+        min_term_frequency: default!(Option<i32>, 1),
+        min_doc_frequency: default!(Option<i32>, 1),
+        max_doc_frequency: default!(Option<i32>, "NULL"),
+        max_query_terms: default!(Option<i32>, 25),
+        min_word_length: default!(Option<i32>, 0),
+        max_word_length: default!(Option<i32>, "NULL"),
+        boost_factor: default!(Option<f32>, 1.0),
+        stopwords: default!(Option<pgrx::Array<&str>>, "NULL"),
+    ) -> Option<pgrx::JsonB> {
+        let o = crate::functions::MltOptions { min_term_frequency, min_doc_frequency, max_doc_frequency, max_query_terms, min_word_length, max_word_length, boost_factor, stopwords: stopwords.map(|s| s.iter().flatten().map(str::to_string).collect()) };
+        Some(pgrx::JsonB(crate::functions::more_like_this_json(index?, document?.0, field, path, o)))
     }
 
     /// A `==>`'s value for the current row of the scan with key `s` (leaf `i`): internal; the

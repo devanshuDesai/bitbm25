@@ -140,7 +140,7 @@ pub(crate) fn expand(index: Option<PgRelation>, field: Option<&str>, words: Opti
     let analyzer = crate::tinql::search_analyzer(spec);
     let rules: Vec<Option<&str>> = rules.as_ref().map(|a| a.iter().collect()).unwrap_or_default();
     let call = format!("bitbm25.expand_synonyms('{}', {}", rel.name(), field.map_or("NULL".to_string(), |n| format!("'{}'", n.replace('\'', "''"))));
-    Some(::bitbm25::expand_synonyms(analyzer, spec.positions, words, &rules, mode, max).unwrap_or_else(|e| raise(e, &call)))
+    Some(::bitbm25::expand_synonyms(analyzer, spec.positions, words, &rules, mode, max, &crate::diag::engine_interrupt).unwrap_or_else(|e| raise(e, &call)))
 }
 
 #[pg_schema]

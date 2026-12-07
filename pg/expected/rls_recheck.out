@@ -15,3 +15,18 @@ id|n|hide|body
  2|1|f   |w other 
 (2 rows)
 
+
+starting permutation: s2_begin s2_hide_x s1_update_x s2_commit s2_show_x
+step s2_begin: BEGIN;
+s2: NOTICE:  indexed w secret
+step s2_hide_x: UPDATE x SET hide = true, body = 'w secret' WHERE id = 1;
+step s1_update_x: UPDATE x SET id = id WHERE bitbm25_leak_i(body) ==> 'w'; <waiting ...>
+step s2_commit: COMMIT;
+step s1_update_x: <... completed>
+step s2_show_x: SELECT id, hide, body FROM x ORDER BY id;
+id|hide|body    
+--+----+--------
+ 1|t   |w secret
+ 2|f   |w other 
+(2 rows)
+

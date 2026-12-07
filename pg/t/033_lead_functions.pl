@@ -2,7 +2,8 @@
 # run and never copied): the same 20,000 texts as t/030_lead_compat.pl, at TIN's defaults, under
 # tokenizer 'whitespace' and with stemmer 'en'; equal highlights (default tags and both
 # placeholders) for the `same` queries of t/lead_queries.txt, equal tokenize output for every
-# option TIN's tin.tokenize takes, equal maybe_quote. Needs a Lead server (scripts/lead-fixtures.sh
+# option TIN's tin.tokenize takes, equal maybe_quote; scores, max_score and score_inspect within
+# relative 1e-4 (part B). Needs a Lead server (scripts/lead-fixtures.sh
 # shows the image); set LEAD_PORT (and LEAD_PASSWORD, default "fixtures").
 use strict;
 use warnings FATAL => 'all';
@@ -118,6 +119,55 @@ my $wv = join(",\n", map { (my $w = $_) =~ s/'/''/g; "('$w')" } @words);
 my $ours = $node->safe_psql('postgres', "SELECT string_agg(bitbm25.maybe_quote(w), E'\\n' ORDER BY w) FROM (VALUES $wv) v(w)");
 my ($theirs) = lead("SELECT string_agg(tin.maybe_quote(w), E'\\n' ORDER BY w) FROM (VALUES $wv) v(w);");
 is($ours, $theirs, scalar(@words) . " words quoted alike");
+
+# ---- lead_scores_equal (part B): the scoring functions within relative 1e-4 ----
+# the score_stop_words both sides apply under TIN's default elision (dense_ratio 0.1)
+my $sc = q{CREATE TABLE docs_sc AS SELECT * FROM docs; CREATE INDEX docs_sc_idx ON docs_sc USING %s (body) WITH (score_stop_words = 'the,and,of');};
+$node->safe_psql('postgres', sprintf($sc, 'bitbm25'));
+lead('DROP TABLE IF EXISTS docs_sc; ' . sprintf($sc, 'tin'));
+
+# Rows `key|v1|v2..` of both sides: the same keys in order, each value within relative 1e-4.
+sub close_rows {
+	my ($ours, $theirs, $name) = @_;
+	my @o = split /\n/, $ours;
+	my @t = split /\n/, $theirs;
+	my @bad = grep {
+		my ($ok, @ov) = split /\|/, $o[$_];
+		my ($tk, @tv) = split /\|/, ($t[$_] // '');
+		$ok ne ($tk // '') || @ov != @tv || grep { abs($ov[$_] - $tv[$_]) > 1e-4 * (abs($tv[$_]) || 1) } 0 .. $#ov;
+	} 0 .. $#o;
+	ok(@o == @t && !@bad, $name) or diag("ours: @o[0 .. ($#o < 2 ? $#o : 2)]\ntheirs: @t[0 .. ($#t < 2 ? $#t : 2)]");
+}
+
+# (ours, Lead's) value columns, for the first 50 matching rows by id
+my @calls = (
+	['bitbm25.score(ctid, dense_ratio => NULL, k1 => 0.9, b => 0.4)', 'tin.full_score(ctid, 0.9, 0.4)'],
+	['bitbm25.score(ctid, dense_ratio => 0.1), bitbm25.max_score(ctid)', 'tin.score(ctid), tin.max_score(ctid)'],
+);
+my $m = 0;
+for my $q (@queries[0 .. ($#queries < 59 ? $#queries : 59)]) {
+	for my $c (@calls) {
+		my $sql = "SELECT id, %s FROM docs_sc WHERE body ==> :'q' ORDER BY id LIMIT 50";
+		my ($ret, $ours, $our_err) = $node->psql('postgres', sprintf($sql, $c->[0]), extra_params => ['-v', "q=$q"]);
+		my ($theirs, $their_err) = lead("SET enable_seqscan = off;\n" . sprintf($sql, $c->[1]) . ';', q => $q);
+		if ($ret != 0 || $their_err ne '') {
+			is($ret == 0 ? '' : "error: $our_err", $their_err eq '' ? '' : "error: $their_err", "$c->[1]: $q");
+		} else {
+			close_rows($ours, $theirs, "$c->[1]: $q");
+		}
+		$m++;
+	}
+	# score_inspect at TIN's default dense_ratio (ours defaults to NULL: spec call 4)
+	my $ins = "SELECT term, weight FROM %s ORDER BY term";
+	my ($ret, $ours, $our_err) = $node->psql('postgres', sprintf($ins, "bitbm25.score_inspect('docs_sc_idx', :'q', dense_ratio => 0.1)"), extra_params => ['-v', "q=$q"]);
+	my ($theirs, $their_err) = lead(sprintf($ins, "tin.score_inspect('docs_sc_idx', :'q')") . ';', q => $q);
+	if ($ret != 0 || $their_err ne '') {
+		is($ret == 0 ? '' : "error: $our_err", $their_err eq '' ? '' : "error: $their_err", "score_inspect: $q");
+	} else {
+		close_rows($ours, $theirs, "score_inspect: $q");
+	}
+}
+cmp_ok($m, '>=', 2 * 50, "$m score comparisons");
 
 $node->stop;
 done_testing();

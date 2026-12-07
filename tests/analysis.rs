@@ -368,8 +368,9 @@ fn every_filter_on_every_tokenizer() {
     for tok in every_tokenizer() {
         for keys in ["stem=english", "stop=english", "stoplist=x", "mintoken=2", "alnum_only=on", "trim=on", "long=truncate", "case=preserve", "accents=ascii"] {
             let form = format!("{tok} case=fold {keys}").replace("case=fold case=preserve", "case=preserve");
-            // n-gram tokenizers refuse the token-dropping filters, and ngram the stemmer
-            let refused = tok.contains("ngram") && ["stop=", "stoplist=", "mintoken=", "alnum_only=", "trim="].iter().any(|k| keys.starts_with(k))
+            // n-gram tokenizers refuse the token-dropping filters and the long-token policy, and
+            // ngram the stemmer
+            let refused = tok.contains("ngram") && ["stop=", "stoplist=", "mintoken=", "alnum_only=", "trim=", "long="].iter().any(|k| keys.starts_with(k))
                 || tok.starts_with("ngram") && keys.starts_with("stem=");
             assert_eq!(form.parse::<Analyzer>().is_err(), refused, "{form}");
         }
@@ -623,12 +624,12 @@ mod synonyms {
 
     fn ex(form: &str, words: &str, rules: &[&str]) -> String {
         let rules: Vec<Option<&str>> = rules.iter().map(|r| Some(*r)).collect();
-        expand_synonyms(&an(form), true, words, &rules, SynonymMode::All, 32).unwrap_or_else(|e| panic!("{words:?}: {e}"))
+        expand_synonyms(&an(form), true, words, &rules, SynonymMode::All, 32, &|| false).unwrap_or_else(|e| panic!("{words:?}: {e}"))
     }
 
     fn err(form: &str, positions: bool, words: &str, rules: &[&str], max: usize) -> (String, Vec<(&'static str, String)>) {
         let rules: Vec<Option<&str>> = rules.iter().map(|r| Some(*r)).collect();
-        let e = expand_synonyms(&an(form), positions, words, &rules, SynonymMode::All, max).expect_err(words);
+        let e = expand_synonyms(&an(form), positions, words, &rules, SynonymMode::All, max, &|| false).expect_err(words);
         match bitbm25::diagnostic(&e) {
             Some(bitbm25::Diagnostic::Refused { id, values, .. }) => (id.to_string(), values.clone()),
             d => panic!("{d:?}"),
@@ -641,7 +642,7 @@ mod synonyms {
         assert_eq!(ex("standard", "sofa bed", &["sofa, couch, settee chair"]), r#"["couch" "settee chair" "sofa"] "bed""#);
         // the typed alternative is the words as typed
         assert_eq!(ex("standard", "Sofa bed", &["sofa, couch"]), r#"["couch" "Sofa"] "bed""#);
-        assert_eq!(expand_synonyms(&an("standard"), true, "sofa bed", &[Some("sofa, couch")], SynonymMode::Any, 32).unwrap(), r#"[["couch" "sofa"] "bed"]"#);
+        assert_eq!(expand_synonyms(&an("standard"), true, "sofa bed", &[Some("sofa, couch")], SynonymMode::Any, 32, &|| false).unwrap(), r#"[["couch" "sofa"] "bed"]"#);
     }
 
     #[test]
@@ -649,7 +650,7 @@ mod synonyms {
         // `[]` would be TINQL's "empty [ ]" error: words with no run give the empty query
         for words in ["", "the a", "  "] {
             for mode in [SynonymMode::All, SynonymMode::Any] {
-                assert_eq!(expand_synonyms(&an("standard stop=english"), true, words, &[Some("sofa, couch")], mode, 32).unwrap(), "", "{words:?} {mode:?}");
+                assert_eq!(expand_synonyms(&an("standard stop=english"), true, words, &[Some("sofa, couch")], mode, 32, &|| false).unwrap(), "", "{words:?} {mode:?}");
             }
         }
     }
@@ -709,7 +710,7 @@ mod synonyms {
         assert_eq!(err("standard", true, "a", &five, 0).0, "synonym-argument-invalid");
         assert_eq!(err("edge_ngram ngram=2,4", true, "abc", &five, 32).0, "synonym-argument-invalid");
         assert_eq!(err("standard", false, "a", &["a, b c"], 32).0, "synonym-argument-invalid");
-        assert_eq!(expand_synonyms(&an("standard"), false, "a", &[Some("a, b"), None], SynonymMode::All, 32).unwrap(), r#"["a" "b"]"#);
+        assert_eq!(expand_synonyms(&an("standard"), false, "a", &[Some("a, b"), None], SynonymMode::All, 32, &|| false).unwrap(), r#"["a" "b"]"#);
     }
 
     #[test]
@@ -721,7 +722,7 @@ mod synonyms {
         let rules: Vec<String> = (0..800).map(|k| format!("a => {}", alts[k * 250..(k + 1) * 250].join(", "))).chain([rule]).collect();
         let rules: Vec<Option<&str>> = rules.iter().map(|r| Some(r.as_str())).collect();
         let t = std::time::Instant::now();
-        let e = expand_synonyms(&an("standard"), true, "a", &rules, SynonymMode::All, 4096).unwrap_err();
+        let e = expand_synonyms(&an("standard"), true, "a", &rules, SynonymMode::All, 4096, &|| false).unwrap_err();
         assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
         match bitbm25::diagnostic(&e) {
             Some(bitbm25::Diagnostic::Refused { id, values, .. }) => {
@@ -733,7 +734,7 @@ mod synonyms {
         // duplicates count once: 300 rules repeating the same 10 alternatives fit in 11
         let same: Vec<String> = (0..300).map(|_| format!("a => {}", (0..10).map(|i| format!("y{i}")).collect::<Vec<_>>().join(", "))).collect();
         let same: Vec<Option<&str>> = same.iter().map(|r| Some(r.as_str())).collect();
-        assert_eq!(expand_synonyms(&an("standard"), true, "a", &same, SynonymMode::All, 10).unwrap().matches('"').count(), 20);
+        assert_eq!(expand_synonyms(&an("standard"), true, "a", &same, SynonymMode::All, 10, &|| false).unwrap().matches('"').count(), 20);
     }
 
     #[test]
@@ -754,7 +755,7 @@ mod synonyms {
         let rule = format!("{side}, x");
         let words = vec!["w"; 20_000].join(" ");
         let t = std::time::Instant::now();
-        let out = expand_synonyms(&an("standard"), true, &words, &[Some(rule.as_str())], SynonymMode::All, 32).unwrap();
+        let out = expand_synonyms(&an("standard"), true, &words, &[Some(rule.as_str())], SynonymMode::All, 32, &|| false).unwrap();
         assert!(t.elapsed() < std::time::Duration::from_secs(3), "{:?}", t.elapsed());
         assert_eq!(out.matches("[").count(), 20_000 / 256);
     }
@@ -764,9 +765,34 @@ mod synonyms {
         let rules: Vec<String> = (0..100_000).map(|i| format!("w{i}, v{i}")).collect();
         let rules: Vec<Option<&str>> = rules.iter().map(|r| Some(r.as_str())).collect();
         let t = std::time::Instant::now();
-        let out = expand_synonyms(&an("standard"), true, "w5 w99999 x", &rules, SynonymMode::All, 32).unwrap();
+        let out = expand_synonyms(&an("standard"), true, "w5 w99999 x", &rules, SynonymMode::All, 32, &|| false).unwrap();
         assert_eq!(out, r#"["v5" "w5"] ["v99999" "w99999"] "x""#);
         assert!(t.elapsed() < std::time::Duration::from_secs(3), "{:?}", t.elapsed());
+    }
+
+    /// The host's interrupt is asked as the expansion goes (every 4,096 steps of loading rules or
+    /// matching words), and stops it: a huge expansion is cancellable (cleanup-1 item 6).
+    #[test]
+    fn interrupt_stops_an_expansion() {
+        let rules: Vec<String> = (0..100_000).map(|i| format!("w{i}, v{i}")).collect();
+        let rules: Vec<Option<&str>> = rules.iter().map(|r| Some(r.as_str())).collect();
+        let words = vec!["w1"; 100_000].join(" ");
+        for (words, rules) in [("x", &rules[..]), (words.as_str(), &rules[..2])] {
+            let calls = std::cell::Cell::new(0);
+            expand_synonyms(&an("standard"), true, words, rules, SynonymMode::All, 32, &|| {
+                calls.set(calls.get() + 1);
+                false
+            })
+            .unwrap();
+            assert!((24..=100).contains(&calls.get()), "{} checks", calls.get());
+            calls.set(0);
+            let e = expand_synonyms(&an("standard"), true, words, rules, SynonymMode::All, 32, &|| {
+                calls.set(calls.get() + 1);
+                true
+            })
+            .unwrap_err();
+            assert_eq!((e.kind(), calls.get()), (std::io::ErrorKind::Interrupted, 1));
+        }
     }
 
     #[test]

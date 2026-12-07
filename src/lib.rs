@@ -45,6 +45,7 @@ pub mod oracle;
 mod pred;
 mod msm;
 mod query;
+mod rescore;
 mod tin;
 mod scan;
 mod seg;
@@ -66,7 +67,9 @@ pub use explain::{explain, label, quote_term, render, ExplainNode, Expansion, Ex
 pub use highlight::{best_fragment, fragment_html, fragments, highlight, highlights, mark_scores, merge_touching, placed_tokens, render_tags, snippet, top_fragments, Fragment, Highlighter, Highlights, Mark};
 pub use pred::{ArrayOp, CmpOp, Filter, Pred, RangeOp, RangeTest, SharedThreshold, SortKey, SortTuple, SortValue, Weighting};
 pub use query::{Matcher, Query};
+pub use rescore::{check_params, LeafExplain, Policy, Rescore, ScoreExplain, TermEdit, TermExplain};
 pub use span::{PosFilter, Span};
+pub use tin::outline::{outline, Outline, OutlineNode, Word as OutlineWord};
 pub use tin::TinqlOptions;
 pub use seg::{BuildOptions, Builder, Segment, SegmentInfo};
 pub use synonym::{check_synonym_rule, expand_synonyms, SynonymMode};
@@ -404,6 +407,7 @@ pub struct Search {
     stop: Option<Interrupt>,
     ext: Option<Arc<CollectionStats>>, // statistics from outside (`with_stats`)
     contributions: bool,               // a cursor keeps each row's per-leaf contributions (`with_contributions`)
+    rows: bool,                        // a cursor keeps where each row stands (`with_rows`)
 }
 
 impl Search {
@@ -504,7 +508,7 @@ impl Search {
                         }
                     };
                     let alt = Alt::Lazy { pred: leaf, upper, plan: std::sync::OnceLock::new() };
-                    return Ok(Search { parts: parts.into(), q: Arc::new(inner), field, tree: None, weights, filters: shared(filters, &NO_FILTERS), collapsed, alt: Arc::new(alt), keys: NO_KEYS.clone(), columns: shared(columns.to_vec(), &NO_COLUMNS), stop: None, ext: None, contributions: false });
+                    return Ok(Search { parts: parts.into(), q: Arc::new(inner), field, tree: None, weights, filters: shared(filters, &NO_FILTERS), collapsed, alt: Arc::new(alt), keys: NO_KEYS.clone(), columns: shared(columns.to_vec(), &NO_COLUMNS), stop: None, ext: None, contributions: false, rows: false });
                 }
                 let leaf = if collapsed == pred::Collapsed::No { Pred::Leaf { field, query, weight: Weighting::Bm25 } } else { original() };
                 if filters.is_empty() { leaf } else { Pred::And(std::iter::once(leaf).chain(filters.iter().cloned().map(Pred::Filter)).collect()) }
@@ -519,7 +523,7 @@ impl Search {
         let mut plan = pred::PredPlan::new(&tree);
         plan.upper = upper;
         let plan = Arc::new(plan);
-        Ok(Search { parts: parts.into(), q: Arc::new(Query::Or(vec![])), field: 0, tree: Some(plan.clone()), weights: None, filters: NO_FILTERS.clone(), collapsed: pred::Collapsed::No, alt: Arc::new(Alt::Ready(plan)), keys: NO_KEYS.clone(), columns: shared(columns.to_vec(), &NO_COLUMNS), stop: None, ext: None, contributions: false })
+        Ok(Search { parts: parts.into(), q: Arc::new(Query::Or(vec![])), field: 0, tree: Some(plan.clone()), weights: None, filters: NO_FILTERS.clone(), collapsed: pred::Collapsed::No, alt: Arc::new(Alt::Ready(plan)), keys: NO_KEYS.clone(), columns: shared(columns.to_vec(), &NO_COLUMNS), stop: None, ext: None, contributions: false, rows: false })
     }
 
 
@@ -581,6 +585,40 @@ impl Search {
         self
     }
 
+    /// Keep, for each row a cursor yields, where it stands among the parts (`Cursor::row`), so a
+    /// host can rescore it from the index (`Rescore::score_at`). Off by default; a search with it
+    /// ranks on the general path, as `with_contributions`.
+    pub fn with_rows(mut self) -> Search {
+        self.rows = true;
+        self
+    }
+
+    /// The same matches, with every term `drop(field, term)` holds weighted 0 in every BM25 leaf
+    /// and every bound recomputed, so pruning stays exact (piece 4's elision: `dense_ratio`,
+    /// `score_stop_words`). The general path's plan of the search's whole predicate (leaves
+    /// numbered as `Cursor::leaves` numbers them); with nothing to drop, the search as it is.
+    pub fn without_scoring(self, drop: impl Fn(u16, &str) -> bool) -> Search {
+        let base = self.alt();
+        let drops = |l: &pred::LeafPlan| l.weight == Weighting::Bm25 && l.positive.iter().any(|&(j, w)| w != 0.0 && drop(l.field, &base.terms[j].1));
+        if !base.leaves.iter().any(drops) {
+            return self;
+        }
+        let mut plan = base.clone();
+        for l in plan.leaves.iter_mut().filter(|l| l.weight == Weighting::Bm25) {
+            for (j, w) in &mut l.positive {
+                if drop(l.field, &plan.terms[*j].1) {
+                    *w = 0.0;
+                }
+            }
+        }
+        let views = views(&self.parts);
+        let rows: usize = views.iter().map(|(s, _)| s.rows()).sum();
+        let k1p1 = |f: u16| views.iter().find_map(|(s, _)| s.fields.get(f as usize)).map_or(2.2, |fd| fd.stats.params.k1 + 1.0);
+        plan.upper = plan_range(&plan.root, &plan, score_idf(rows), &k1p1).0;
+        let plan = Arc::new(plan);
+        Search { tree: Some(plan.clone()), alt: Arc::new(Alt::Ready(plan)), q: Arc::new(Query::Or(vec![])), field: 0, weights: None, filters: NO_FILTERS.clone(), collapsed: pred::Collapsed::No, ..self }
+    }
+
     fn interrupted(&self) -> bool {
         self.stop.as_ref().is_some_and(|f| f())
     }
@@ -603,7 +641,7 @@ impl Search {
             check_ext(ext, self.alt(), &views(&self.parts))?;
         }
         if !self.keys.is_empty() {
-            return Ok(self.ranked_tuples(k, prune, None, None, truths, None, false)?.into_iter().map(|(t, s)| (t.id, s)).collect());
+            return Ok(self.ranked_tuples(k, prune, None, None, truths, None, None, false)?.into_iter().map(|(t, s)| (t.id, s)).collect());
         }
         let latch = self.latch();
         latch.check()?;
@@ -652,7 +690,7 @@ impl Search {
             Some(plan) => {
                 let mut top = TopK { k, heap: BinaryHeap::with_capacity(k.saturating_add(1).min(1 << 16)) };
                 if k > 0 {
-                    search_tree(&views, plan, prune, self.ext.as_deref(), truths, &stop, &mut |seg, plan, fields, prune, truths| scan::rank_tree(seg, plan, fields, scan::Ranker::Score(&mut top), prune, truths, None))?;
+                    search_tree(&views, plan, prune, self.ext.as_deref(), truths, &stop, &mut |seg, plan, fields, prune, truths| scan::rank_tree(seg, plan, fields, scan::Ranker::Score(&mut top), prune, truths, None, None))?;
                 }
                 top.into_sorted()
             }
@@ -672,8 +710,8 @@ impl Search {
     pub fn cursor_from(self, first: usize) -> Cursor {
         let first = first.max(1);
         // contributions are recorded on the general path, which refills by tuple
-        let by_tuple = !self.keys.is_empty() || matches!(self.collapsed, pred::Collapsed::Or(_)) || self.contributions;
-        Cursor { by_tuple, first, k: if by_tuple { first } else { 0 }, passes: 0, s: self, hits: Vec::new(), pos: 0, done: false, err: None, truths: HashMap::new(), contribs: HashMap::new(), last: None, tuples: Vec::new(), last_tuple: None, shared: None, exhausted: false }
+        let by_tuple = !self.keys.is_empty() || matches!(self.collapsed, pred::Collapsed::Or(_)) || self.contributions || self.rows;
+        Cursor { by_tuple, first, k: if by_tuple { first } else { 0 }, passes: 0, s: self, hits: Vec::new(), pos: 0, done: false, err: None, truths: HashMap::new(), contribs: HashMap::new(), rows: HashMap::new(), last: None, tuples: Vec::new(), last_tuple: None, shared: None, exhausted: false }
     }
 
     /// `new` under the index's current schema: parts with another base fingerprint or more
@@ -726,7 +764,7 @@ impl Search {
     /// The best `k` rows by full sort tuple, strictly after `after` and none strictly after
     /// `floor`, with their scores (and the general path's leaf results into `truths`).
     #[allow(clippy::too_many_arguments)]
-    fn ranked_tuples(&self, k: usize, prune: bool, after: Option<&SortTuple>, floor: Option<&SortTuple>, truths: Option<&mut HashMap<u64, Vec<Truth>>>, mut contribs: Option<&mut HashMap<u64, Vec<Vec<f64>>>>, group: bool) -> io::Result<Vec<(SortTuple, f32)>> {
+    fn ranked_tuples(&self, k: usize, prune: bool, after: Option<&SortTuple>, floor: Option<&SortTuple>, truths: Option<&mut HashMap<u64, Vec<Truth>>>, mut contribs: Option<&mut HashMap<u64, Vec<Vec<f64>>>>, mut rows: Option<&mut HashMap<u64, RowAt>>, group: bool) -> io::Result<Vec<(SortTuple, f32)>> {
         if let Some(ext) = &self.ext {
             check_ext(ext, self.alt(), &views(&self.parts))?;
         }
@@ -736,8 +774,11 @@ impl Search {
         let latch = self.latch();
         latch.check()?;
         let mut top = if group { TupleTop::grouped(self.sort_keys(), k) } else { TupleTop::new(self.sort_keys(), k) };
-        search_tree(&views(&self.parts), self.alt(), prune, self.ext.as_deref(), truths, &|| latch.stopped(), &mut |seg, plan, fields, prune, truths| {
-            scan::rank_tree(seg, plan, fields, scan::Ranker::Tuples { top: &mut top, after, floor }, prune, truths, contribs.as_deref_mut())
+        let views = views(&self.parts);
+        search_tree(&views, self.alt(), prune, self.ext.as_deref(), truths, &|| latch.stopped(), &mut |seg, plan, fields, prune, truths| {
+            // (with `rows`: the part this segment is, for each kept row's `RowAt`)
+            let at = rows.as_deref_mut().map(|r| (r, views.iter().position(|(s, _)| std::ptr::eq(*s, seg.idx)).expect("one of the parts") as u32));
+            scan::rank_tree(seg, plan, fields, scan::Ranker::Tuples { top: &mut top, after, floor }, prune, truths, contribs.as_deref_mut(), at)
         })?;
         latch.after()?;
         Ok(top.into_sorted())
@@ -1470,26 +1511,29 @@ fn check_ext(ext: &CollectionStats, plan: &pred::PredPlan, segs: &[SegView]) -> 
     let rows = ext.fields.values().map(|st| st.rows).max().unwrap_or(0) as f64;
     let idf = (1.0 + (rows + 0.5) / 0.5).ln();
     let k1p1 = |f: u16| segs.iter().find_map(|(s, _)| s.fields.get(f as usize)).map_or(2.2, |fd| fd.stats.params.k1 + 1.0);
-    fn range(n: &pred::PNode, plan: &pred::PredPlan, idf: f64, k1p1: &dyn Fn(u16) -> f64) -> (f64, f64) {
-        match n {
-            pred::PNode::Leaf(i) => {
-                let leaf = &plan.leaves[*i];
-                match leaf.weight {
-                    Weighting::Constant(c) => ((c as f64).max(0.0), (c as f64).min(0.0)),
-                    _ => leaf.positive.iter().fold((0.0, 0.0), |(hi, lo), &(_, w)| match w * idf * k1p1(leaf.field) {
-                        x if !x.is_finite() => (f64::INFINITY, f64::NEG_INFINITY),
-                        x => (hi + x.max(0.0), lo + x.min(0.0)),
-                    }),
-                }
-            }
-            pred::PNode::And(ks) | pred::PNode::Or(ks) => ks.iter().map(|k| range(k, plan, idf, k1p1)).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1)),
-            pred::PNode::Not(k) => range(k, plan, idf, k1p1),
-            pred::PNode::DisMax(ks) => ks.iter().map(|k| range(k, plan, idf, k1p1)).fold((0.0, 0.0), |a, b| (a.0.max(b.0), a.1.min(b.1))),
-            _ => (0.0, 0.0),
-        }
-    }
-    let (hi, lo) = range(&plan.root, plan, idf, &k1p1);
+    let (hi, lo) = plan_range(&plan.root, plan, idf, &k1p1);
     range_ok(hi, lo).map(drop)
+}
+
+/// A plan's score range under `n` (`score_range`'s composition over the plan's leaves), each term
+/// scoring at most `idf` times its field's k1 + 1.
+fn plan_range(n: &pred::PNode, plan: &pred::PredPlan, idf: f64, k1p1: &dyn Fn(u16) -> f64) -> (f64, f64) {
+    match n {
+        pred::PNode::Leaf(i) => {
+            let leaf = &plan.leaves[*i];
+            match leaf.weight {
+                Weighting::Constant(c) => ((c as f64).max(0.0), (c as f64).min(0.0)),
+                _ => leaf.positive.iter().fold((0.0, 0.0), |(hi, lo), &(_, w)| match w * idf * k1p1(leaf.field) {
+                    x if !x.is_finite() => (f64::INFINITY, f64::NEG_INFINITY),
+                    x => (hi + x.max(0.0), lo + x.min(0.0)),
+                }),
+            }
+        }
+        pred::PNode::And(ks) | pred::PNode::Or(ks) => ks.iter().map(|k| plan_range(k, plan, idf, k1p1)).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1)),
+        pred::PNode::Not(k) => plan_range(k, plan, idf, k1p1),
+        pred::PNode::DisMax(ks) => ks.iter().map(|k| plan_range(k, plan, idf, k1p1)).fold((0.0, 0.0), |a, b| (a.0.max(b.0), a.1.min(b.1))),
+        _ => (0.0, 0.0),
+    }
 }
 
 /// Runs a `Pred` tree's plan over every segment into an unscored sink.
@@ -1874,6 +1918,14 @@ fn search(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], k: usize,
 /// reruns top-k with k doubled; ties break on the lower id, so the first k of top-2k are top-k and
 /// the stream never repeats or skips a row. Reading n hits costs a top-k for each k up to about
 /// 2n. A refill that fails (`Interrupted`, say) is yielded as an error, and the cursor then ends.
+/// Where a row stands among a search's parts (`Cursor::row`): its part and its row there, what
+/// `Rescore::score_at` reads its term frequencies and lengths from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowAt {
+    pub(crate) part: u32,
+    pub(crate) row: u32,
+}
+
 pub struct Cursor {
     s: Search,
     k: usize,
@@ -1885,6 +1937,7 @@ pub struct Cursor {
     err: Option<io::Error>, // yielded first, then the cursor ends
     truths: HashMap<u64, Vec<Truth>>, // the general path's leaf results of the hits at hand
     contribs: HashMap<u64, Vec<Vec<f64>>>, // with `with_contributions`: each hit's, per leaf
+    rows: HashMap<u64, RowAt>,             // with `with_rows`: where each hit stands
     last: Option<u64>,                // the id last yielded
     by_tuple: bool,                   // refills by full sort tuple, strictly after the last yielded
     tuples: Vec<SortTuple>,           // with `by_tuple`: each hit's tuple
@@ -1910,6 +1963,15 @@ impl Cursor {
     /// adds them; empty for a leaf not TRUE. `[]` for a search without `with_contributions`.
     pub fn contributions(&self) -> &[Vec<f64>] {
         self.last.and_then(|id| self.contribs.get(&id)).map_or(&[], Vec::as_slice)
+    }
+
+    /// Where the row last yielded stands among the search's parts; None for a search without
+    /// `with_rows`.
+    pub fn row(&self) -> Option<RowAt> {
+        if !self.s.rows {
+            return None;
+        }
+        self.last.and_then(|id| self.rows.get(&id).copied())
     }
 
     /// The row last yielded's result for each `Pred::Leaf` of the search, numbered depth-first:
@@ -1979,14 +2041,16 @@ impl Cursor {
             let floor = self.shared.as_ref().and_then(|s| s.get());
             self.truths.clear();
             self.contribs.clear();
+            self.rows.clear();
             let truths = (self.s.tree.is_some() || matches!(self.s.collapsed, pred::Collapsed::Or(_)) || self.s.contributions).then_some(&mut self.truths);
             let contribs = self.s.contributions.then_some(&mut self.contribs);
+            let rows = self.s.rows.then_some(&mut self.rows);
             // Unbounded (no LIMIT to go by): each batch with its last group of the first key whole
             // and the row after it (`TupleTop::grouped`), batches growing eightfold, so pulling n
             // rows costs few passes. Bounded: k rows, as the LIMIT says, then doubling.
             let unbounded = self.shared.is_none();
             self.passes += 1;
-            match self.s.ranked_tuples(self.k, true, self.last_tuple.as_ref(), floor.as_ref(), truths, contribs, unbounded) {
+            match self.s.ranked_tuples(self.k, true, self.last_tuple.as_ref(), floor.as_ref(), truths, contribs, rows, unbounded) {
                 Ok(got) => {
                     self.exhausted = got.len() < self.k;
                     (self.hits, self.tuples) = got.into_iter().map(|(t, s)| ((t.id, s), t)).unzip();
@@ -2208,21 +2272,7 @@ impl<'q> Plan<'q> {
             Query::And(qs) if leaves(qs) => Shape::All(phrases(qs)),
             q => Shape::Tree(Node::new(q, &mut terms, &mut slot)),
         };
-        fn positional(n: &Node) -> bool {
-            match n {
-                Node::Term(_) | Node::Pos(PosNode::AnyTerm) => false,
-                Node::Pos(_) => true,
-                Node::And(kids) | Node::Or(kids) | Node::AtLeast { kids, .. } => kids.iter().any(positional),
-                Node::Not(kid) => positional(kid),
-                Node::All => false,
-            }
-        }
-        let positional = match &shape {
-            Shape::Any => false,
-            Shape::All(phrases) => !phrases.is_empty(),
-            Shape::Tree(node) => positional(node),
-        };
-        Plan { terms, n_pos, shape, positional }
+        Plan { terms, n_pos, shape, positional: q.is_positional() }
     }
 }
 

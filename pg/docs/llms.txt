@@ -29,6 +29,7 @@
 - [bitbm25.explain_error](functions/explain_error.md): The catalog page of that error (`docs/errors/<id>.md`, compiled in, so it matches the installed version); for an unknown id, every id, one per line, sorted
 - [bitbm25.explain_query](functions/explain_query.md): What the scan does with the query on that field: `analysis` (index and search analyzers, positions, gaps, k1, b), the lowered `tree` (each node's `kind`, its TINQL, its byte `span` in the query where the parser keeps one, its `kids`), each pattern, fuzzy term or range's `expansions` (the first 100 terms and the count), each scored term's `df` and `weight`, and `stats` (`rows`, `avglen`)
 - [bitbm25.explain_query_text](functions/explain_query_text.md): `jsonb_pretty(bitbm25.explain_query(...))`: the same content as indented text, for people
+- [bitbm25.explain_score](functions/explain_score.md): How the row's score adds up: `value`, `sum` and per leaf its terms' `tf`, `length`, `avglen`, `n`, `df`, `idf`, `k1`, `b` and `contribution` (`f64`, the oracle's order); dis-max children marked `taken`, term edits as a pseudo-leaf
 - [bitbm25.facet](functions/facet.md): `{"buckets": [{"key": <text>, "count": n}, ...], "other": n, "null": n}`: buckets by count descending, then key ascending (text by bytes, whatever the collation), at most `top` of them, `null` the rows whose value is NULL
 - [bitbm25.highlight](functions/highlight.md): The document with tags around the text that produced the match (TIN's `tin.highlight`): a term's occurrences (stemmed words wrapped whole), a pattern's or fuzzy term's expansions, every part of `AND`/`OR` whether or not it matched alone, a phrase or span's whole intervals, a relation's satisfying side (`a BEFORE b` marks only the `b`s after an `a`); nothing under `NOT`
 - [bitbm25.highlight_ansi](functions/highlight_ansi.md): `highlight` for a terminal: marks in bold (`ESC[1m` 
@@ -37,7 +38,10 @@
 - [bitbm25.index_info_text](functions/index_info_text.md): `jsonb_pretty(bitbm25.index_info(index))`, for people
 - [internal](functions/internal.md): functions the planner writes (`score_bound`, `leaf`, the `_bound` twins, `window_value`, `match_bound`), aggregate support functions and test helpers
 - [bitbm25.maybe_quote](functions/maybe_quote.md): `term` unchanged when TINQL reads it as one plain term of the same text; otherwise a quoted phrase with `\` before `" \ _ [ ]` (TIN's `tin.maybe_quote`)
+- [bitbm25.max_score](functions/max_score.md): The highest score of the relation's scoring policy among the rows its `==>` matches (snapshot-visible), the same for every row of an execution; `score / max_score` is in [0, 1]
+- [bitbm25.more_like_this](functions/more_like_this.md): A TINQL list `[w1^b1 ..]` of the document's best `tf × idf` terms on a field (ParadeDB's `more_like_this` options), for a `==>`; the jsonb form selects across fields
 - [bitbm25.score](functions/score.md): The row's exact BM25 score for the `==>` on its table: the sum of the BM25 scores of the leaves the row satisfies, each with its own field's statistics (the whole index's, rows hidden by row-level security included)
+- [bitbm25.score_inspect](functions/score_inspect.md): The terms a `score` call with these options would score for the query on the field, and their weights, without scanning (stop words and dense terms elided with `dense_ratio`, then `term_add`/`term_replace`; under row-level security a term its density would decide is marked `hidden`)
 - [bitbm25.snippet](functions/snippet.md): The best fragment of the document, as pg_search's `pdb.snippet` (Tantivy's fragments): each mark scores `1/(1+df)` of its terms in the bound field (each term 1 in a standalone call, or under row-level security), fragments open where a token overflows the window, the highest score wins (ties to the earlier)
 - [bitbm25.snippet_positions](functions/snippet_positions.md): Every mark as a two-dimensional array `{{start, end}, ..}` of document byte offsets (half-open), overlapping marks merged, after `offset` and `limit`; NULL with no mark
 - [bitbm25.snippets](functions/snippets.md): `snippet`'s fragments, rendered as `snippet` renders the best; blank ones dropped; `{}` when none
@@ -73,6 +77,8 @@
 - [matcher-scan-disabled](errors/matcher-scan-disabled.md): A ==> sits under OR beside a restriction the index doesn't evaluate (or only inside such a restriction), so every row may match, and bitbm25
 - [merge-memory-budget](errors/merge-memory-budget.md): A segment merge needs more memory than maintenance_work_mem
 - [metapage-full](errors/metapage-full.md): Too many page claims of writers that died are still recorded on the metapage
+- [mlt-option-invalid](errors/mlt-option-invalid.md): A `more_like_this` count is negative, a minimum is above its maximum, or `boost_factor` isn't a finite number of 0 or more
+- [mlt-terms-dropped](errors/mlt-terms-dropped.md): A NOTICE: `more_like_this` dropped selected terms that no word of the document reproduces through the field's search analyzer
 - [not-a-bitbm25-index](errors/not-a-bitbm25-index.md): A bitbm25 function was given a relation that is not a bitbm25 index
 - [not-supported-yet](errors/not-supported-yet.md): A construct a later version of pg_bitbm25 adds
 - [operator-without-index](errors/operator-without-index.md): `==>` is only answered by a bitbm25 index scan: the column has no bitbm25 index, a partial index doesn't cover the query, or `==>` was used outside a WHERE clause
@@ -91,6 +97,10 @@
 - [query-unsupported](errors/query-unsupported.md): A query shape pg_bitbm25 doesn't plan yet (a partitioned table, TABLESAMPLE, ON CONFLICT)
 - [reindex-required](errors/reindex-required.md): The index's stored format or options differ from what this version or its current options need
 - [replica-page-reused](errors/replica-page-reused.md): On a standby, replay recycled index pages a running query was reading
+- [score-option-conflict](errors/score-option-conflict.md): `term_add` with `term_replace`, or either while the scan's predicate holds `bitbm25.disjunction_max`
+- [score-option-not-constant](errors/score-option-not-constant.md): A `score` option that varies by row (a column, a volatile function, a subquery)
+- [score-option-out-of-range](errors/score-option-out-of-range.md): A `score` call's `k1` outside [0, 10000], `b` outside [0, 1], or `dense_ratio` negative or not finite
+- [score-options-differ](errors/score-options-differ.md): Two `score` calls on one relation differ in `dense_ratio`, `term_add` or `term_replace` (only `k1` and `b` may differ)
 - [score-unbound](errors/score-unbound.md): A bitbm25
 - [score-without-search](errors/score-without-search.md): bitbm25
 - [snippet-option-invalid](errors/snippet-option-invalid.md): A snippet function got max_num_chars below 1, a negative limit or offset, or an unknown sort_by

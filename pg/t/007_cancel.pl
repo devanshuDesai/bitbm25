@@ -36,5 +36,15 @@ is($node->safe_psql('postgres', q{SELECT count(*) FROM (SELECT id FROM t WHERE b
 like($err, qr/canceling statement due to statement timeout/, 'CREATE INDEX was cancelled');
 my @scratch = glob($node->data_dir . '/base/pgsql_tmp/*bitbm25*');
 is(scalar(@scratch), 0, "and left no scratch directory (@scratch)");
+
+# bitbm25.expand_synonyms asks for interrupts as it goes (cleanup-1 item 6): a huge expansion,
+# every left-side length from 1 to 256 tried at each of 60,000 words, stops at the timeout
+my $start = time;
+($ret, $out, $err) = $node->psql('postgres', q{
+	SET statement_timeout = '500ms';
+	SELECT length(bitbm25.expand_synonyms('t_idx', NULL, repeat('w ', 60000), ARRAY(SELECT repeat('y ', g) || '=> z' FROM generate_series(1, 256) g)));
+});
+like($err, qr/canceling statement due to statement timeout/, 'expand_synonyms was cancelled');
+cmp_ok(time - $start, '<', 5, 'at the timeout, not when the expansion was done');
 $node->stop;
 done_testing();

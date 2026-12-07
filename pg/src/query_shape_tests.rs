@@ -425,6 +425,32 @@ mod tests {
         assert!(!Spi::get_one::<bool>("SELECT bitbm25.match_bound('a', 'b', 'posts_body'::regclass::oid, 1::int2)").unwrap().unwrap());
     }
 
+    /// QL ruling 34: a `==>` answered row by row (a volatile query text or array, a query text
+    /// read from the row) refuses a phrase on a field without positions, as the engine's tree
+    /// does, though a matcher could answer it.
+    #[pg_test]
+    fn row_by_row_phrase_needs_positions() {
+        Spi::run(
+            "CREATE TABLE np (id int, body text, q text); INSERT INTO np VALUES (1, 'y fruit', '\"y fruit\"');
+             CREATE INDEX np_idx ON np USING bitbm25 (body);
+             CREATE FUNCTION np_v(t text) RETURNS text VOLATILE LANGUAGE sql AS $$ SELECT t $$;
+             CREATE FUNCTION np_a(t text) RETURNS text[] VOLATILE LANGUAGE sql AS $$ SELECT ARRAY[t] $$;
+             CREATE FUNCTION np_w(i int, t text) RETURNS text VOLATILE LANGUAGE sql AS $$ SELECT t $$",
+        )
+        .unwrap();
+        let tree = fields("SELECT id FROM np WHERE body ==> '\"y fruit\"'");
+        assert_eq!(tree[1], "phrase queries need segments that store positions");
+        for sql in [
+            "SELECT id FROM np WHERE body ==> 'fruit' AND body ==> np_v('\"y fruit\"')",
+            "SELECT id FROM np WHERE body ==> 'fruit' AND (body ==> np_w(id, '\"y fruit\"')) IS TRUE",
+            "SELECT id FROM np WHERE body ==> 'fruit' AND body ==> ANY (np_a('\"y fruit\"'))",
+            "SELECT id FROM np WHERE body ==> q",
+            "SELECT bitbm25.match_bound('y fruit', '\"y fruit\"', 'np_idx'::regclass::oid, 1::int2)",
+        ] {
+            assert_eq!(fields(sql)[..2], tree[..2], "{sql}");
+        }
+    }
+
     // ---- Task 12: ==> ANY (..) ----
 
     /// a: text-only index on body; ak: body plus a keyword column (holds every row).

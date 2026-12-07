@@ -173,6 +173,11 @@ Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
   ranges.
 - `bitbm25.explain_query(index, query, field)`, `bitbm25.index_info(index)` (and `_text` twins),
   `bitbm25.explain_error(id)`: inspection for people and agents.
+- `bitbm25.score(ctid, dense_ratio, k1, b, term_add, term_replace)`: TIN's scoring controls
+  (dense and stop-word terms elided, per-call BM25 parameters, terms added or replaced); matching
+  never changes. `bitbm25.max_score(ctid)`, `bitbm25.explain_score(ctid)` and
+  `bitbm25.score_inspect(index, query)` follow the relation's scoring policy.
+- `bitbm25.more_like_this(index, document)`: ParadeDB's, as TINQL for a `==>`.
 
 ## Index options
 
@@ -184,6 +189,7 @@ Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
 | `max_mutable_segment_size` | bytes, at least 131072 | 4194304 |
 | `dead_percent_threshold` | 0 to 1 | 0.2 |
 | `engine_tuning` | the engine's build knobs, for experiments | empty |
+| `score_stop_words` | comma-separated terms `score(ctid, dense_ratio => ..)` leaves out (stored terms, never analyzed; `ALTER INDEX ... SET` takes effect without a rebuild) | none |
 
 The defaults are TIN's default analysis. After `ALTER INDEX ... SET` changes `k1`, `b` or an
 analysis option, queries fail with `run REINDEX after changing k1, b or analysis options` until the
@@ -212,8 +218,8 @@ defaults never depend on the tokenizer (TIN's rule).
 | `stopwords` | a comma list of language codes: the stemmer's, and sq az eu be bn ca zh he hinglish id kk ne sl tg uz | none | all but the n-gram tokenizers |
 | `stopword_list` | your own words, separated by spaces or commas | none | all but the n-gram tokenizers |
 | `min_token_bytes` | 0 to 2692 (0: off) | 0 | all but the n-gram tokenizers |
-| `max_token_bytes` | 4 to 2692 | 256 | all |
-| `long_tokens` | `split`, `truncate`, `discard` (past `max_token_bytes`) | `split` | all |
+| `max_token_bytes` | 4 to 2692 | 256 | all but the n-gram tokenizers |
+| `long_tokens` | `split`, `truncate`, `discard` (past `max_token_bytes`) | `split` | all but the n-gram tokenizers |
 | `graphemes` | `emoji`, `retain`, `discard` (what `unicode` keeps between words) | `emoji` | `unicode` |
 | `alpha_num_only` | `true`, `false` (drop tokens with anything but ASCII letters and digits) | `false` | all but the n-gram tokenizers |
 | `trim` | `true`, `false` | `false` | all but the n-gram tokenizers |
@@ -233,6 +239,9 @@ defaults never depend on the tokenizer (TIN's rule).
   Postgres stores them (a `text[]` of `name=value`): Postgres keeps them in a catalog row that
   can't grow past about 2 KB safely. A stopword list longer than that is better given as a
   language. Per-field `k1` and `b` are checked like the analysis options (0 to 1000, 0 to 1).
+  The extension's event trigger `bitbm25_check_create_index` checks this before `CREATE INDEX`
+  runs; with `event_triggers = off`, or in single-user mode, a backend's first `CREATE INDEX`
+  (the one that loads the library) isn't checked in time.
 - **Tokenizers with large data** are cargo features, off in a source build: `icu`, `jieba`,
   `chinese-convert`, `lindera-ja`, `lindera-ko`, `lindera-zh` (`cargo pgrx install --features
   "jieba icu"`). Release packages carry every feature but `lindera-zh`, whose CC-CEDICT

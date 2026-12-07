@@ -318,7 +318,7 @@ fn fragments_equal_tantivy_rule() {
             }
         }
         let max = [1, 5, 20, 150][i % 4];
-        let got = fragments(&a, &text, &marks, max);
+        let got = fragments(toks.iter().cloned(), &marks, max);
         // the events of R7: each mark, and each token outside every mark, in (start, end) order
         let mut events: Vec<(usize, usize, Option<f32>)> = marks.iter().map(|(r, s)| (r.start, r.end, Some(*s))).collect();
         events.extend(toks.iter().filter(|t| !t.is_empty() && !marks.iter().any(|(m, _)| t.start < m.end && m.start < t.end)).map(|t| (t.start, t.end, None)));
@@ -334,29 +334,36 @@ fn fragments_equal_tantivy_rule() {
     assert!(checked == 3_000 && kept > 3_000, "{kept} fragments kept");
 }
 
+/// `fragments` over `text`'s tokens (the ranges `Highlights::tokens` holds for a highlighted value).
+fn frags(a: &Analyzer, text: &str, marks: &[(Range<usize>, f32)], max: usize) -> Vec<Fragment> {
+    let mut toks = Vec::new();
+    a.for_each_token(text, |_, r, _| toks.push(r));
+    fragments(toks, marks, max)
+}
+
 #[test]
 fn window_is_bytes() {
     let a = analyzer("standard");
-    let f = fragments(&a, "éé apple", &[(5..10, 1.0)], 8);
+    let f = frags(&a, "éé apple", &[(5..10, 1.0)], 8);
     assert_eq!(fragment_html("éé apple", best_fragment(&f).unwrap(), "<b>", "</b>"), "<b>apple</b>");
 }
 
 #[test]
 fn html_escapes_five() {
     let text = "a<b &x \"c\" 'd' apple";
-    let f = fragments(&ws(), text, &[(text.len() - 5..text.len(), 1.0)], 150);
+    let f = frags(&ws(), text, &[(text.len() - 5..text.len(), 1.0)], 150);
     assert_eq!(fragment_html(text, best_fragment(&f).unwrap(), "<b>", "</b>"), "a&lt;b &amp;x &quot;c&quot; &#x27;d&#x27; <b>apple</b>");
 }
 
 #[test]
 fn touching_marks_stay_two() {
-    let f = fragments(&ws(), "ab", &[(0..1, 1.0), (1..2, 1.0)], 150);
+    let f = frags(&ws(), "ab", &[(0..1, 1.0), (1..2, 1.0)], 150);
     assert_eq!(fragment_html("ab", best_fragment(&f).unwrap(), "<b>", "</b>"), "<b>a</b><b>b</b>");
 }
 
 #[test]
 fn overlapping_marks_merge_scores() {
-    let f = fragments(&ws(), "abc", &[(0..2, 0.5), (1..3, 0.25)], 150);
+    let f = frags(&ws(), "abc", &[(0..2, 0.5), (1..3, 0.25)], 150);
     assert_eq!(f, [Fragment { range: 0..3, score: 0.75, marks: vec![(0..3, 0.75)] }]);
 }
 
@@ -456,4 +463,113 @@ fn explain_tree_kinds() {
     assert!(n >= 6, "{n} nodes");
     assert_eq!(e.tree.tinql, "\"t1 _ t2\" OR t3~1");
     assert_eq!(e.expansions.iter().map(|x| x.node.as_str()).collect::<Vec<_>>(), ["t3~1"]);
+}
+
+// ---- Part B, Task B1: `Search::without_scoring` ----
+
+mod without_scoring {
+    use std::ops::ControlFlow;
+
+    use bitbm25::oracle::{self, Row};
+    use bitbm25::{AllVisible, Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, Part, PositionGaps, Pred, Query, Schema, SchemaId, Search, Weighting};
+
+    fn schema() -> Schema {
+        let mut f = FieldSpec::new(Analyzer::whitespace());
+        (f.positions, f.gaps) = (true, PositionGaps::Collapse);
+        Schema::new(SchemaId { base: 7, paths: 0 }, vec![f; 2], vec![ColumnSpec::new(ColumnKind::Int, false)])
+    }
+
+    /// A segment of `rows` under `s`, its excluded rows left out.
+    pub(crate) fn build_rows(s: &Schema, rows: &[Row]) -> Part {
+        let mut o = BuildOptions::default();
+        o.schema = Some(s.clone());
+        let mut b = Builder::new(o).unwrap();
+        for r in rows {
+            let els: Vec<Vec<&str>> = r.texts.iter().take(s.fields.len()).map(|t| t.as_ref().map_or_else(Vec::new, |t| t.iter().map(String::as_str).collect())).collect();
+            let texts: Vec<Option<bitbm25::TextValue>> = r.texts.iter().take(s.fields.len()).zip(&els).map(|(t, e)| t.as_ref().map(|_| bitbm25::TextValue::Many(e))).collect();
+            b.add_row(r.id, &texts, &r.values).unwrap();
+        }
+        let seg = b.finish().unwrap();
+        let ex = seg.exclude(None, |id| rows.iter().any(|r| r.id == id && r.excluded)).unwrap();
+        Part::new(seg, Some(ex))
+    }
+
+    fn bits(h: &[(u64, f32)]) -> Vec<(u64, u32)> {
+        h.iter().map(|&(i, s)| (i, s.to_bits())).collect()
+    }
+
+    /// Terms dropped in the random tests: every third term of field 0, every term ending in 1 of field 1.
+    fn drop(field: u16, t: &str) -> bool {
+        let n: u32 = t.trim_start_matches('t').parse().unwrap_or(0);
+        if field == 0 { n % 3 == 0 } else { n % 10 == 1 }
+    }
+
+    fn ids(s: &Search) -> Vec<u64> {
+        let mut v = Vec::new();
+        s.for_each(|id| {
+            v.push(id);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        v
+    }
+
+    #[test]
+    fn without_scoring_same_matches() {
+        let s = schema();
+        let rows = oracle::random_rows(11, &s, 600);
+        let parts = vec![build_rows(&s, &rows)];
+        let vocab: Vec<String> = (0..30).map(|i| format!("t{i}")).collect();
+        let mut changed = 0;
+        for seed in 0..300 {
+            let p = oracle::random_pred(seed, &s, &vocab);
+            let Ok(a) = Search::new(parts.clone(), p.clone()) else { continue };
+            let b = a.clone().without_scoring(drop);
+            assert_eq!(a.count(&mut AllVisible).unwrap(), b.count(&mut AllVisible).unwrap(), "{p:?}");
+            assert_eq!(ids(&a), ids(&b), "{p:?}");
+            changed += (bits(&a.top_k(10).unwrap()) != bits(&b.top_k(10).unwrap())) as usize;
+        }
+        assert!(changed > 50, "only {changed} of 300 predicates scored differently: a weak test");
+    }
+
+    #[test]
+    fn without_scoring_pruned_equals_exhaustive() {
+        let s = schema();
+        let rows = oracle::random_rows(12, &s, 600);
+        let parts = vec![build_rows(&s, &rows)];
+        let vocab: Vec<String> = (0..30).map(|i| format!("t{i}")).collect();
+        for seed in 0..300 {
+            let p = oracle::random_pred(1000 + seed, &s, &vocab);
+            let Ok(a) = Search::new(parts.clone(), p.clone()) else { continue };
+            let b = a.without_scoring(drop);
+            for k in [1, 10] {
+                assert_eq!(bits(&b.top_k(k).unwrap()), bits(&oracle::top_k_exhaustive(&b, k).unwrap()), "{p:?} k {k}");
+            }
+            let mut c = b.clone().cursor();
+            let best: Vec<(u64, f32)> = (&mut c).take(10).map(Result::unwrap).collect();
+            assert_eq!(bits(&best), bits(&b.top_k(10).unwrap()), "{p:?}: the cursor");
+        }
+    }
+
+    #[test]
+    fn without_scoring_drops_terms() {
+        let s = schema();
+        let rows = oracle::random_rows(13, &s, 600);
+        let parts = vec![build_rows(&s, &rows)];
+        let leaf = |q: Query| Pred::Leaf { field: 0, query: q, weight: Weighting::Bm25 };
+        let both = Search::new(parts.clone(), leaf(Query::Or(vec![Query::Term("t1".into()), Query::Term("t2".into())]))).unwrap().without_scoring(|f, t| f == 0 && t == "t1");
+        let t2 = Search::new(parts.clone(), leaf(Query::Term("t2".into()))).unwrap();
+        let t2_scores: std::collections::HashMap<u64, f32> = t2.top_k(usize::MAX >> 1).unwrap().into_iter().collect();
+        let got = both.top_k(usize::MAX >> 1).unwrap();
+        assert!(got.len() > t2_scores.len(), "rows holding t1 alone match too");
+        for (id, score) in got {
+            match t2_scores.get(&id) {
+                Some(&want) => assert!((score - want).abs() <= 1e-5 * want.abs().max(1.0), "{id}: {score} vs t2's {want}"),
+                None => assert_eq!(score, 0.0, "{id} holds t1 only"),
+            }
+        }
+        // nothing dropped: the search itself, bit for bit
+        let a = Search::new(parts.clone(), leaf(Query::Term("t2".into()))).unwrap();
+        assert_eq!(bits(&a.clone().without_scoring(|_, _| false).top_k(10).unwrap()), bits(&a.top_k(10).unwrap()));
+    }
 }

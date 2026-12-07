@@ -56,6 +56,26 @@ fn builder_memory_bytes_tracks_heap() {
     }
 }
 
+/// Covered column values count too: a row of short text and a 200-byte keyword holds mostly the
+/// keyword (a host cutting segments by `memory_bytes` would otherwise overrun its bound).
+#[test]
+fn builder_memory_bytes_counts_columns() {
+    use bitbm25::{ColumnKind, ColumnSpec, FieldSpec, Schema, SchemaId, TextValue, Value};
+    let _one = SERIAL.lock().unwrap();
+    let mut o = BuildOptions::default();
+    o.schema = Some(Schema::new(SchemaId { base: 1, paths: 0 }, vec![FieldSpec::new(Analyzer::whitespace())], vec![ColumnSpec::new(ColumnKind::Keyword, false)]));
+    let before = LIVE.load(Relaxed);
+    let mut b = Builder::new(o).unwrap();
+    for i in 0..20_000u64 {
+        let key = format!("{i:0>200}");
+        b.add_row(i, &[Some(TextValue::One("w"))], &[Value::Keyword(key.as_bytes().into())]).unwrap();
+        if i % 1000 == 999 {
+            let (est, heap) = (b.memory_bytes(), LIVE.load(Relaxed) - before);
+            assert!(est * 2 >= heap && est <= heap * 2, "row {i}: memory_bytes {est}, heap {heap}");
+        }
+    }
+}
+
 #[test]
 fn clone_is_cheap() {
     let _one = SERIAL.lock().unwrap();

@@ -14,7 +14,7 @@ A file the index uses outside its pages (cache files, build scratch files) could
 
 ## Diagnose
 
-The DETAIL has the OS error; the server log names the file.
+The DETAIL has the step that failed (`open`, `create`, `write`, `rename`, ...) and the OS error; the server log names the file. A cache file is rebuilt only when it is missing or its bytes are damaged; when its directory kept vanishing under the build (8 attempts), the DETAIL names the last error.
 
 ## Fix
 

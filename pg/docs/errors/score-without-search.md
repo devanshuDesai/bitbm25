@@ -10,7 +10,7 @@ bitbm25.score requires a bitbm25 index scan in the same query
 
 ## Causes
 
-bitbm25.score(ctid) was called in a query with no bitbm25 scan of that table.
+bitbm25.score(ctid), with or without options, bitbm25.max_score or bitbm25.explain_score was called in a query with no `==>` at all, whatever plan scans the table: a bitbm25 scan that only filters (a table with no `==>` whose conditions the index evaluates) scores nothing and doesn't count. An `ORDER BY` that reads one of them is refused at planning with score-unbound instead.
 
 ## Diagnose
 

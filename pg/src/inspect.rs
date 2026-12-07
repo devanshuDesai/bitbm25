@@ -35,6 +35,8 @@ pub(crate) const ERROR_PAGES: &[(&str, &str)] = &[
     ("matcher-scan-disabled", include_str!("../docs/errors/matcher-scan-disabled.md")),
     ("merge-memory-budget", include_str!("../docs/errors/merge-memory-budget.md")),
     ("metapage-full", include_str!("../docs/errors/metapage-full.md")),
+    ("mlt-option-invalid", include_str!("../docs/errors/mlt-option-invalid.md")),
+    ("mlt-terms-dropped", include_str!("../docs/errors/mlt-terms-dropped.md")),
     ("not-a-bitbm25-index", include_str!("../docs/errors/not-a-bitbm25-index.md")),
     ("not-supported-yet", include_str!("../docs/errors/not-supported-yet.md")),
     ("operator-without-index", include_str!("../docs/errors/operator-without-index.md")),
@@ -53,6 +55,10 @@ pub(crate) const ERROR_PAGES: &[(&str, &str)] = &[
     ("query-unsupported", include_str!("../docs/errors/query-unsupported.md")),
     ("reindex-required", include_str!("../docs/errors/reindex-required.md")),
     ("replica-page-reused", include_str!("../docs/errors/replica-page-reused.md")),
+    ("score-option-conflict", include_str!("../docs/errors/score-option-conflict.md")),
+    ("score-option-not-constant", include_str!("../docs/errors/score-option-not-constant.md")),
+    ("score-option-out-of-range", include_str!("../docs/errors/score-option-out-of-range.md")),
+    ("score-options-differ", include_str!("../docs/errors/score-options-differ.md")),
     ("score-unbound", include_str!("../docs/errors/score-unbound.md")),
     ("score-without-search", include_str!("../docs/errors/score-without-search.md")),
     ("snippet-option-invalid", include_str!("../docs/errors/snippet-option-invalid.md")),
@@ -127,10 +133,16 @@ pub(crate) fn explain_query(index: PgRelation, query: &str, field: Option<&str>,
     let ex = bitbm25::explain(schema, view.all_parts(), b.field, &q)
         .unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: Some((b.heap, b.index)), column: None }));
     out["tree"] = node(&ex.tree);
+    // the written query: its syntax tree and each word's fate (the parse above succeeded, so this
+    // one does)
+    let o = bitbm25::outline(crate::tinql::search_analyzer(s), s.gaps, query, &crate::tinql::options(s))
+        .unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Query { text: query, cursor: 0, relation: Some((b.heap, b.index)), column: None }));
+    out["syntax"] = syntax(&o.tree);
+    out["words"] = o.words.iter().map(|w| json!({"text": w.text, "span": [w.span.start, w.span.end], "tokens": w.tokens, "became": w.became, "reason": w.reason})).collect();
     // under row-level security even how many terms a pattern matches says which hidden rows'
     // terms exist
     out["expansions"] = ex.expansions.iter().map(|x| json!({"node": x.node, "first": if hidden { Value::Null } else { json!(x.first) }, "count": if hidden { Value::Null } else { json!(x.count) }})).collect();
-    out["terms"] = ex.terms.iter().map(|t| json!({"term": t.term, "df": if hidden { Value::Null } else { json!(t.df) }, "weight": t.weight})).collect();
+    out["terms"] = ex.terms.iter().map(|t| json!({"term": t.term, "df": if hidden { Value::Null } else { json!(t.df) }, "weight": t.weight, "pinned": t.pinned})).collect();
     out["stats"] = if hidden { Value::Null } else { json!({"rows": ex.rows, "avglen": ex.avglen}) };
     if hidden {
         out["hidden"] = json!("row-level security");
@@ -148,6 +160,10 @@ fn parse_error(e: &std::io::Error) -> Value {
         }
         _ => json!({"id": "query-syntax", "span": null, "message": e.to_string(), "hint": "Fix the query text."}),
     }
+}
+
+fn syntax(n: &bitbm25::OutlineNode) -> Value {
+    json!({"kind": n.kind, "span": [n.span.start, n.span.end], "kids": n.kids.iter().map(syntax).collect::<Vec<_>>()})
 }
 
 fn node(n: &bitbm25::ExplainNode) -> Value {

@@ -109,7 +109,6 @@ mod tests {
             }
         };
     }
-    refused!(refuse_score_stop_words, "WITH (score_stop_words = 'on')", "index option score_stop_words is not supported yet");
     refused!(refuse_initial_segment_count, "WITH (initial_segment_count = '4')", "index option initial_segment_count is not supported yet");
     refused!(refuse_target_segment_count, "WITH (target_segment_count = '4')", "index option target_segment_count is not supported yet");
     refused!(refuse_max_merged_segment_size, "WITH (max_merged_segment_size = '1000')", "index option max_merged_segment_size is not supported yet");
@@ -363,6 +362,9 @@ mod tests {
     field_refused!(search_trim_bad, "(body bitbm25_text_ops (search_trim = 'maybe'))", "invalid value for index option \"search_trim\": \"maybe\"");
     refused!(with_contradiction, "WITH (tokenizer = 'edge_ngram', ngram_min = 2, ngram_max = 3, stopwords = 'en')", "index option \"stopwords\" doesn't apply to tokenizer \"edge_ngram\"");
     refused!(with_ngram_without_ngram_tokenizer, "WITH (ngram_min = 2, ngram_max = 3)", "index option \"ngram_min\" doesn't apply to tokenizer \"unicode\"");
+    // grams are never cut: the long-token options do nothing on an n-gram field (cleanup-1 item 4)
+    refused!(ngram_long_tokens, "WITH (tokenizer = 'ngram', ngram_min = 2, ngram_max = 3, long_tokens = 'truncate')", "index option \"long_tokens\" doesn't apply to tokenizer \"ngram\"");
+    field_refused!(edge_ngram_max_token_bytes, "(body bitbm25_text_ops (tokenizer = 'edge_ngram', ngram_min = 2, ngram_max = 3, max_token_bytes = 100))", "index option \"max_token_bytes\" doesn't apply to tokenizer \"edge_ngram\"");
     refused!(reading_form_not_for_zh, "WITH (tokenizer = 'lindera_zh', lindera_reading_form = true)", "index option \"lindera_reading_form\" doesn't apply to tokenizer \"lindera_zh\"");
     refused!(regex_needs_pattern, "WITH (tokenizer = 'regex')", "tokenizer \"regex\" needs index option \"regex_pattern\"");
     refused!(ngram_needs_bounds, "WITH (tokenizer = 'ngram', ngram_min = 2)", "tokenizer \"ngram\" needs index options \"ngram_min\" and \"ngram_max\"");
@@ -382,6 +384,26 @@ mod tests {
     refused!(bad_min_token_bytes, "WITH (min_token_bytes = 2693)", "invalid value for index option \"min_token_bytes\": \"2693\"");
     refused!(bad_trim, "WITH (trim = 'maybe')", "invalid value for index option \"trim\": \"maybe\"");
     refused!(stemmer_without_stemmer, "WITH (stemmer = 'sq')", "invalid value for index option \"stemmer\": \"sq\"");
+
+    /// Security review: `score_stop_words` counts toward the clause's cap as `order_field` does
+    /// (1600 bytes of value: 24 + (4 + 16 + 1 + 1600) padded to 4).
+    #[pg_test(error = "index options of one clause hold 1648 bytes, more than 1536")]
+    fn score_stop_words_over_cap() {
+        create(&format!("WITH (score_stop_words = '{}')", "w,".repeat(800)));
+    }
+
+    /// The same cap when `ALTER INDEX` sets it (Postgres validates the merged options).
+    #[pg_test(error = "index options of one clause hold 1648 bytes, more than 1536")]
+    fn score_stop_words_over_cap_alter() {
+        create("");
+        Spi::run(&format!("ALTER INDEX t_idx SET (score_stop_words = '{}')", "w,".repeat(800))).unwrap();
+    }
+
+    /// The error `score_stop_words_over_cap` must match (24 + (4 + 11 + 1 + 1600)).
+    #[pg_test(error = "index options of one clause hold 1640 bytes, more than 1536")]
+    fn order_field_over_cap() {
+        create(&format!("WITH (order_field = '{}')", "w".repeat(1600)));
+    }
 
     /// Two lists of 1000 and 600 bytes: over the clause's 1536 together (as Postgres stores them).
     #[pg_test(error = "index options of one clause hold 1672 bytes, more than 1536")]

@@ -27,7 +27,7 @@ pub(crate) fn search_analyzer(field: &bitbm25::FieldSpec) -> &bitbm25::Analyzer 
     field.search_analyzer.as_ref().unwrap_or(&field.analyzer)
 }
 
-fn options(field: &bitbm25::FieldSpec) -> bitbm25::TinqlOptions {
+pub(crate) fn options(field: &bitbm25::FieldSpec) -> bitbm25::TinqlOptions {
     let mut o = bitbm25::TinqlOptions::for_field(field);
     o.fuzzy_transpositions = FUZZY_TRANSPOSITION_COST.get() == 1;
     o
@@ -39,6 +39,17 @@ fn options(field: &bitbm25::FieldSpec) -> bitbm25::TinqlOptions {
 /// accepted alike on every path (query-shape ruling 25).
 pub(crate) fn parse(field: &bitbm25::FieldSpec, text: &str) -> std::io::Result<(bitbm25::Query, bitbm25::Weighting)> {
     bitbm25::Query::parse_tin_leaf(search_analyzer(field), field.gaps, text, &options(field))
+}
+
+/// The matcher a row-by-row `==>` evaluates `q` with. A positional query on a field without
+/// positions is refused (`phrase-needs-positions`) as the index scan refuses it, so a statement
+/// doesn't answer by plan.
+pub(crate) fn matcher(field: &bitbm25::FieldSpec, q: bitbm25::Query) -> std::io::Result<bitbm25::Matcher> {
+    if !field.positions && q.is_positional() {
+        let refused = bitbm25::Diagnostic::Refused { id: "phrase-needs-positions", construct: "phrase queries need segments that store positions".into(), span: None, values: Vec::new() };
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, refused));
+    }
+    q.matcher()
 }
 
 /// One `==> ANY` element: a query with no weighting of its own (the leaf has one), so `^=c` is
