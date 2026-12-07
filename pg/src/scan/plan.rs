@@ -1201,6 +1201,11 @@ unsafe fn orders_by_score(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelO
 /// function on `rel`'s ctid anywhere in `nodes` — `score` with or without options, `max_score`,
 /// `explain_score` — also inside another call on the ctid.
 unsafe fn scoring_read(nodes: &[*mut pg_sys::Node], rel: *mut pg_sys::RelOptInfo, inside: bool) -> Option<&'static str> {
+    // SAFETY: planner nodes.
+    let calls = unsafe { ctid_calls(nodes, rel, inside) };
+    if calls.is_empty() {
+        return None; // (no oid lookups for a sort key with no call on the ctid)
+    }
     let named = [
         (super::score_function(), "bitbm25.score"),
         (super::score_options_function(), "bitbm25.score"),
@@ -1208,7 +1213,7 @@ unsafe fn scoring_read(nodes: &[*mut pg_sys::Node], rel: *mut pg_sys::RelOptInfo
         (super::explain_score_function(), "bitbm25.explain_score"),
     ];
     // SAFETY: planner nodes; ctid_calls returns FuncExprs.
-    unsafe { ctid_calls(nodes, rel, inside).into_iter().find_map(|f| named.iter().find(|(o, _)| *o == Some((*f).funcid)).map(|(_, n)| *n).or_else(|| scoring_read(&[f.cast()], rel, true))) }
+    unsafe { calls.into_iter().find_map(|f| named.iter().find(|(o, _)| *o == Some((*f).funcid)).map(|(_, n)| *n).or_else(|| scoring_read(&[f.cast()], rel, true))) }
 }
 
 /// Whether `pk` is this relation's score, descending.
