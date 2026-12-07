@@ -102,6 +102,16 @@ impl Cells {
     pub(crate) fn bound(&self, blocks: u64) {
         self.blocks_skipped_by_bound.fetch_add(blocks, Relaxed);
     }
+
+    /// A row counted as scored that a column-first limit then ruled out; `left`, the block's rows
+    /// still counted: none, and the block was skipped by bound instead.
+    pub(crate) fn ruled_out(&self, left: u64) {
+        self.rows_scored.fetch_sub(1, Relaxed);
+        if left == 0 {
+            self.blocks_scored.fetch_sub(1, Relaxed);
+            self.bound(1);
+        }
+    }
 }
 
 /// `c`, if the search counts.
@@ -247,7 +257,7 @@ impl Lanes {
 /// Adds `ceil(min(byte, cap) * mul / 256)` to `acc[b - from]` for blocks `from..to`, whose bound
 /// bytes are in `bounds`; `mul` is at most 256.
 #[cfg_attr(feature = "prof", inline(never))]
-#[cfg_attr(not(feature = "prof"), inline(always))]
+#[cfg_attr(not(feature = "prof"), inline)]
 fn add_bounds(acc: &mut [u16], bounds: &[u64], from: u32, to: u32, mul: u16, cap: u8) {
     let byte = |b: u32| ((bounds[b as usize >> 3] >> (8 * (b & 7))) as u8).min(cap) as u32;
     let scalar = |acc: &mut [u16], lo: u32, hi: u32| {
@@ -384,6 +394,7 @@ struct Scan<'a, 's, const C: bool> {
     tf: Vec<u32>,     // each term's largest tf in the block at hand, when its list gave it
     positions: std::cell::RefCell<Adjacency>, // scratch for `adjacent`
     leaf_tri: std::cell::RefCell<Vec<Tri>>,   // the general path's leaves, in the block at hand
+    counted: std::cell::Cell<u64>,             // rank_tree's rows counted as scored in the block at hand
 }
 
 impl<'a, 's, const C: bool> Scan<'a, 's, C> {
@@ -400,7 +411,7 @@ impl<'a, 's, const C: bool> Scan<'a, 's, C> {
             }
         };
         let lists = (0..n).map(|_| None).collect();
-        Scan { seg, one, fp, fof, shape, cur: vec![None; n], masks: vec![0; n], later: Vec::with_capacity(n), lists, read: vec![0; n], tf: vec![0; n], positions: Adjacency { pos: vec![Default::default(); n], ..Default::default() }.into(), leaf_tri: Default::default() }
+        Scan { seg, one, fp, fof, shape, cur: vec![None; n], masks: vec![0; n], later: Vec::with_capacity(n), lists, read: vec![0; n], tf: vec![0; n], positions: Adjacency { pos: vec![Default::default(); n], ..Default::default() }.into(), leaf_tri: Default::default(), counted: Default::default() }
     }
 
     /// Plan term `j`'s field's constants.
@@ -1111,7 +1122,7 @@ fn theta(sink: &Sink) -> Option<f32> {
 
 /// Counts or visits `rows` of block `b`.
 #[cfg_attr(feature = "prof", inline(never))]
-#[cfg_attr(not(feature = "prof"), inline(always))]
+#[cfg_attr(not(feature = "prof"), inline)]
 fn emit<const C: bool>(seg: &Seg, b: u32, mut rows: u64, sink: &mut Sink) {
     let idx = seg.idx;
     seg.tally::<C>(|c| c.scored(rows));
@@ -1737,14 +1748,10 @@ pub(crate) enum Ranker<'r> {
 /// `contribs`: each kept row's per-leaf contributions (`Scan::contributions_of`), for a search
 /// with `with_contributions`.
 #[allow(clippy::type_complexity)]
-pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], ranker: Ranker, prune: bool, truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>, contribs: Option<&mut std::collections::HashMap<u64, Vec<Vec<f64>>>>) {
-    match seg.counters {
-        Some(_) => rank_tree_in::<true>(seg, plan, fields, ranker, prune, truths, contribs),
-        None => rank_tree_in::<false>(seg, plan, fields, ranker, prune, truths, contribs),
-    }
-}
-
-fn rank_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], mut ranker: Ranker, prune: bool, mut truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>, mut contribs: Option<&mut std::collections::HashMap<u64, Vec<Vec<f64>>>>) {
+///
+/// One copy, its counters' tallies checked as it runs (`Scan<true>`, `tally`): they are per
+/// block, and a second, non-counting copy cost this one the inlining of its one-caller helpers.
+pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], mut ranker: Ranker, prune: bool, mut truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>, mut contribs: Option<&mut std::collections::HashMap<u64, Vec<Vec<f64>>>>) {
     // An OR of BM25 leaves that each match where they hold a term: a row's score is the sum over
     // the terms it holds (each weighted by its leaves), whatever their fields, so it ranks as one
     // OR, each term with its own field's constants.
@@ -1755,7 +1762,7 @@ fn rank_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, fields: &[Option<Fiel
         return run(&one, &Shape::Any, &mut Sink::Top { top, prune });
     }
     let shape = Shape::Any;
-    let mut s = Scan::<C>::new(seg, &shape);
+    let mut s = Scan::<true>::new(seg, &shape);
     *s.leaf_tri.get_mut() = vec![Tri::default(); plan.leaves.len()];
     let (idx, blocks) = (seg.idx, seg.idx.blocks());
     let field_of: Vec<u16> = plan.terms.iter().map(|t| t.0).collect();
@@ -1813,7 +1820,7 @@ fn rank_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, fields: &[Option<Fiel
                 };
                 if compose(&plan.root, &over) * (1.0 + 1e-5) < top.threshold() as f64 {
                     // counted: every block of the window that could hold a match
-                    seg.tally::<C>(|c| {
+                    tally(seg.counters, |c| {
                         any.fill(if plan.needs_term { 0 } else { !0 });
                         seg.terms.iter().flatten().for_each(|t| t.p.or_into(b0, any));
                         c.bound(any.iter().filter(|&&a| a != 0).count() as u64)
@@ -1882,7 +1889,7 @@ fn rank_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, fields: &[Option<Fiel
         for b in b0..b1 {
             if lazy && any[(b - b0) as usize] == 0 {
                 // counted: a block holding only terms that can't reach the threshold (MaxScore)
-                seg.tally::<C>(|c| {
+                tally(seg.counters, |c| {
                     let i = (b - b0) as usize;
                     if theta.is_some() && (!plan.needs_term || rows_of.iter().any(|w| w.get(i).is_some_and(|&m| m != 0))) {
                         c.bound(1)
@@ -1897,7 +1904,7 @@ fn rank_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, fields: &[Option<Fiel
             if let (true, Ranker::Score(top)) = (windowed, &ranker) {
                 let i = (b - b0) as usize;
                 if top.heap.len() == top.k && top.threshold() > 0.0 && compose(&plan.root, &|l| leaf_bounds[l][i]) * (1.0 + 1e-5) < top.threshold() as f64 {
-                    seg.tally::<C>(|c| c.bound(1));
+                    tally(seg.counters, |c| c.bound(1));
                     continue;
                 }
             }
@@ -1916,7 +1923,7 @@ fn rank_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, fields: &[Option<Fiel
                     }
                 };
                 if skip {
-                    seg.tally::<C>(|c| c.bound(1));
+                    tally(seg.counters, |c| c.bound(1));
                     continue;
                 }
             }
@@ -1943,11 +1950,15 @@ fn rank_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, fields: &[Option<Fiel
                         }
                     }
                     rows &= lanes.reaching(200);
-                    seg.tally::<C>(|c| if rows == 0 { c.bound(1) });
+                    tally(seg.counters, |c| if rows == 0 { c.bound(1) });
                 }
             }
-            // counted: the rows scored (all but those a column-first limit rules out)
-            let (before, mut passed) = (rows, 0u64);
+            // counted: the rows scored, before the row loop so that it carries nothing (those a
+            // column-first limit rules out are taken back as it does)
+            tally(seg.counters, |c| {
+                c.scored(rows);
+                s.counted.set(rows);
+            });
             while rows != 0 {
                 let r = rows.trailing_zeros();
                 rows &= rows - 1;
@@ -1958,7 +1969,10 @@ fn rank_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, fields: &[Option<Fiel
                         if let Some(crate::SortValue::Value(l)) = limit.keys.first() {
                             let v = idx.columns.get(col as usize).map_or(Value::Null, |c| c.value((b << SHIFT | r) as usize));
                             if crate::cmp_values(&v, l, desc, nulls_first).is_gt() {
-                                passed += 1;
+                                tally(seg.counters, |c| {
+                                    s.counted.set(s.counted.get() & !(1 << r));
+                                    c.ruled_out(s.counted.get());
+                                });
                                 continue;
                             }
                         }
@@ -2001,10 +2015,6 @@ fn rank_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, fields: &[Option<Fiel
                     }
                 }
             }
-            seg.tally::<C>(|c| match before.count_ones() as u64 - passed {
-                0 if before != 0 => c.bound(1),
-                n => c.scored_rows(n),
-            });
         }
     }
 }

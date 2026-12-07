@@ -96,6 +96,17 @@ mod counters {
     }
 
     #[test]
+    fn counters_column_limit() {
+        // ordered by `n` = the id: block 0's first 10 rows fill the top 10, its other 54 sort after
+        // the 10th and are ruled out unscored; block 1 sorts after it whole (its summary)
+        let rows: Vec<(&str, Option<i64>)> = (0..128).map(|i| ("a", Some(i))).collect();
+        let s = Search::new(vec![part(seg(&rows))], Query::Term("a".into())).unwrap().order(vec![SortKey::Column { col: 0, desc: false, nulls_first: false }]).unwrap().with_counters();
+        assert_eq!(s.top_k(10).unwrap().iter().map(|h| h.0).collect::<Vec<_>>(), (0..10).collect::<Vec<u64>>());
+        let n = s.counters();
+        assert_eq!((n.blocks_scored, n.rows_scored, n.blocks_skipped_by_bound), (1, 10, 1), "{n:?}");
+    }
+
+    #[test]
     fn counters_after_count_and_aggregate() {
         let rows: Vec<(&str, Option<i64>)> = (0..300).map(|i| (if i % 3 == 0 { "a b" } else { "b c" }, Some(i))).collect();
         let s = Search::new(vec![part(seg(&rows))], Query::Term("a".into())).unwrap().with_counters();
