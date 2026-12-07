@@ -745,7 +745,9 @@ impl Inner {
 
 impl Inner {
     /// Takes the next batch from the ordered cursor and reads its pages ahead; false when the
-    /// cursor has no more rows.
+    /// cursor has no more rows. (Once a batch: kept out of `next`, whose every row of every mode
+    /// it would otherwise slow, inlined there: +1.3% on an unordered scan's count.)
+    #[inline(never)]
     unsafe fn refill(&mut self, want_leaves: bool) -> bool {
         let Some(Mode::Ordered(c)) = &mut self.mode else { unreachable!("an ordered scan") };
         let b = &mut self.batch;
@@ -1660,12 +1662,12 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             // the previous row passed (exec kept what it needed) or failed its quals: nothing of
             // it stays readable
             inner.forget_row();
-            let (mut multi_row, mut at) = (None, None);
-            // an ordered scan's next row comes from its batch (taken from the cursor ahead of it)
-            let batched = if matches!(inner.mode, Some(Mode::Ordered(_))) { Some(inner.next_batched(want_leaves)) } else { None };
+            let (mut multi_row, mut at, mut alone) = (None, None, false);
             let hit = match inner.mode.as_mut().unwrap() {
-                Mode::Ordered(_) => batched.flatten().map(|(id, score, leaves, row)| {
-                    at = row;
+                // an ordered scan's next row comes from its batch (taken from the cursor ahead of
+                // it); a batch of one has no page read ahead, so its fetch moves the look-ahead
+                Mode::Ordered(_) => inner.next_batched(want_leaves).map(|(id, score, leaves, row)| {
+                    (at, alone) = (row, inner.batch.rows.len() == 1);
                     (id, score, leaves)
                 }),
                 Mode::Sorted(it) => it.next(),
@@ -1688,8 +1690,6 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             // (through pgrx's guard: under SERIALIZABLE the fetch can raise a serialization
             // failure, which must unwind this frame rather than jump over it)
             let matcher = matches!(inner.mode, Some(Mode::Matcher(_)));
-            // an ordered batch of one: no page read ahead, so this fetch moves the look-ahead
-            let alone = matches!(inner.mode, Some(Mode::Ordered(_))) && inner.batch.rows.len() == 1;
             #[cfg(any(test, feature = "pg_test"))]
             if alone {
                 FETCHED_LATER.fetch_add(1, Relaxed);
