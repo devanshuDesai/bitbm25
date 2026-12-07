@@ -2035,3 +2035,29 @@ These override the plan text where they differ. Builders ledger each one they ap
    its own ledger line.
 10. **Pgrx homes.** Part A clones `pgrx-an` (free since Functions part A ended) to `pgrx-es`, unless
     Functions part B is using it at that point. In that case, ask the lead.
+
+## Lead decisions (2026-12-06, evening)
+
+11. **W3 and pgrx-es.** Part A started from `wave3` at `3b47af0`. `wave3` then gained functions-b2
+    (`c045cc2`), functions-b3 (`f22e3ba`) and Query shape's `qs-pricing` (heap-order batches for the
+    ordered scans; priced as Postgres prices an index scan under a Limit). Each part merges the
+    newer `wave3` (merge, never rebase), and its gate baseline is the `wave3` commit it last merged.
+    `pgrx-es` was cloned from `pgrx-w2`: `pgrx-an` was in use by Functions.
+12. **D4 owns ruling 23's open losses.** `qs-pricing` left these, measured with
+    `/Volumes/ExternalData/gate-qs/pricing.py` (matrices main/mid/limits, logs
+    `/Volumes/ExternalData/qs-logs/pricing-j3*.jsonl`):
+    - generic (prepared) windows `count(*) OVER ()` at LIMIT 1000–5000: Sort over WindowAgg is
+      chosen, 1.16–16.9× slower (rv500k, 496k matches, L5000: 255 against 15 ms);
+    - generic prepared column sorts at LIMIT ≥ 0.5% of rows on broad queries: 2.5–4× slower;
+    - `ag`-sized windows: about 2× slower; rpc 1.1 pushed sorts of 7.7k matches: 1.22–1.58×.
+
+    The causes as found:
+    1. the generic `==> $1` estimate at Postgres's 0.5% default against the custom plans' cost;
+    2. the window count's second search priced at every index page as a posting block
+       (`posting_blocks`);
+    3. `random_page_cost = 4` pricing a cached heap as reads.
+
+    D4's acceptance adds: across those matrices at `random_page_cost` 4 and 1.1, no default plan
+    runs more than 1.1× the best timed plan on any case above 0.1 ms. The three `enable_sort` pins
+    in `covering_tests` (`sorted_fenced`, `window_rescanned_per_outer_row`) and `facets_beside_top_k`
+    are removed once the costing picks the faster plan unpinned.
