@@ -98,6 +98,9 @@ pub(crate) struct Private {
     pub(crate) key_names: Vec<String>,
     /// LIMIT + OFFSET when the scan may stop by them (`bounded`), else -1.
     pub(crate) k: i64,
+    /// An ordered scan's first cursor refill under a LIMIT: the matches it expects to read for k
+    /// rows to pass its quals (`cost::first_refill`), else -1.
+    pub(crate) first: i64,
     /// The binding keys of the `bitbm25.score` calls bound to this scan.
     pub(crate) scores: Vec<i64>,
     /// This scan's key, for `bitbm25.leaf(S, i)` in its quals.
@@ -122,6 +125,12 @@ impl Private {
         !self.scores.is_empty()
     }
 
+    /// Whether an ordered scan's engine cursor grows eightfold from refill to refill (a column
+    /// order with no LIMIT to go by: `bitbm25::Cursor`); otherwise it doubles.
+    pub(crate) fn eightfold(&self) -> bool {
+        self.k <= 0 && self.keys.iter().any(|k| matches!(k, SortKey::Column { .. }))
+    }
+
     fn encode(&self) -> Vec<u8> {
         let mut o = Vec::new();
         o.extend_from_slice(&self.index.to_u32().to_le_bytes());
@@ -140,6 +149,7 @@ impl Private {
             o.extend_from_slice(name.as_bytes());
         }
         o.extend_from_slice(&self.k.to_le_bytes());
+        o.extend_from_slice(&self.first.to_le_bytes());
         o.extend_from_slice(&(self.scores.len() as u16).to_le_bytes());
         for s in &self.scores {
             o.extend_from_slice(&s.to_le_bytes());
@@ -186,6 +196,7 @@ impl Private {
             key_names.push(String::from_utf8_lossy(take(len)).into_owned());
         }
         let k = i64::from_le_bytes(take(8).try_into().unwrap());
+        let first = i64::from_le_bytes(take(8).try_into().unwrap());
         let ns = u16::from_le_bytes(take(2).try_into().unwrap());
         let scores = (0..ns).map(|_| i64::from_le_bytes(take(8).try_into().unwrap())).collect();
         let scan_key = i64::from_le_bytes(take(8).try_into().unwrap());
@@ -195,7 +206,7 @@ impl Private {
         let sources = (0..ns).map(|_| pg_sys::Oid::from(u32::from_le_bytes(take(4).try_into().unwrap()))).collect();
         let multi = (take(1)[0] == 1).then(|| crate::scan::multi::MultiPlan::decode(&mut |n| take(n).to_vec()));
         let tree = Tree::decode(&b[at..]);
-        Private { index, mode, keys, key_names, k, scores, scan_key, agg_note, tree, sources, multi }
+        Private { index, mode, keys, key_names, k, first, scores, scan_key, agg_note, tree, sources, multi }
     }
 
     /// A one-element list holding the encoding as a `bytea` Const.
@@ -505,7 +516,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         }
         let est = crate::scan::cost::estimate(root, rel, index, tree_restrictions(rel, &built.tree));
         mark("estimate");
-        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None };
+        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None };
         if PLANNER_WARNINGS.get() {
             for (text, rule) in residual_reasons(&built.tree) {
                 warn(|| format!("{text} is not pushed down: {}", rule.message()));
@@ -540,13 +551,16 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         }
         // a relation with lateral references: every path parameterized by at least them
         let lateral = if (*rel).lateral_relids.is_null() { std::ptr::null_mut() } else { pg_sys::get_baserel_parampathinfo(root, rel, (*rel).lateral_relids) };
-        add_path(rel, base.clone(), &built, std::ptr::null_mut(), est.matches, crate::scan::cost::row_scan(&est, false), lateral);
+        add_path(rel, base.clone(), &built, std::ptr::null_mut(), (*rel).rows, crate::scan::cost::row_scan(&est, false, -1, false), lateral);
         if let Some((keys, names, pathkeys)) = supported_pathkeys(root, rel, index, &desc) {
             let k = limit_hint(root, &pathkeys);
             if k < 0 && (*root).limit_tuples > 0.0 {
                 warn(|| "the LIMIT can't stop the scan early here (a join, a lock, DISTINCT or a partial order sits between them)".into());
             }
-            add_path(rel, Private { keys, key_names: names, k: if lateral.is_null() { k } else { -1 }, ..base.clone() }, &built, pathkeys, est.matches, crate::scan::cost::row_scan(&est, true), lateral);
+            let mut p = Private { keys, key_names: names, k: if lateral.is_null() { k } else { -1 }, ..base.clone() };
+            p.first = crate::scan::cost::first_refill(&est, p.k);
+            let cost = crate::scan::cost::row_scan(&est, true, p.k, p.eightfold());
+            add_path(rel, p, &built, pathkeys, (*rel).rows, cost, lateral);
         }
         if joined {
             param_paths(root, rel, index, &desc, op, &Private { scores: param_scores, ..base.clone() });
@@ -725,6 +739,7 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             keys: Vec::new(),
             key_names: Vec::new(),
             k: -1,
+            first: -1,
             scores,
             scan_key: next_key(),
             agg_note: String::new(),
@@ -971,9 +986,11 @@ unsafe fn param_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             }
             let est = crate::scan::cost::estimate(root, rel, index, tree_restrictions(rel, &built.tree));
             let private = Private { scan_key: next_key(), tree: built.tree.clone(), ..base.clone() };
-            add_path(rel, private.clone(), &built, std::ptr::null_mut(), est.matches, crate::scan::cost::row_scan(&est, false), ppi);
+            add_path(rel, private.clone(), &built, std::ptr::null_mut(), (*rel).rows, crate::scan::cost::row_scan(&est, false, -1, false), ppi);
             if let Some((keys, names, pathkeys)) = supported_pathkeys(root, rel, index, desc) {
-                add_path(rel, Private { keys, key_names: names, k: -1, ..private }, &built, pathkeys, est.matches, crate::scan::cost::row_scan(&est, true), ppi);
+                let p = Private { keys, key_names: names, k: -1, ..private };
+                let cost = crate::scan::cost::row_scan(&est, true, -1, p.eightfold());
+                add_path(rel, p, &built, pathkeys, (*rel).rows, cost, ppi);
             }
         }
     }
@@ -1003,7 +1020,7 @@ unsafe fn join_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelO
         let scores = bind_scores(root, rel);
         // as in set_rel_pathlist (review I1): no score that drops a join-bound leaf on another index
         let scores = if join_bound_indexes(rel).iter().all(|&o| o == (*index).indexoid) { scores } else { Vec::new() };
-        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree, sources: Vec::new(), multi: None };
+        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree, sources: Vec::new(), multi: None };
         param_paths(root, rel, index, &desc, op, &base);
     }
 }
@@ -1036,11 +1053,13 @@ unsafe fn filter_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Re
             (*(*root).glob).relationOids = pg_sys::lappend_oid((*(*root).glob).relationOids, (*i).indexoid);
             let est = crate::scan::cost::estimate(root, rel, i, tree_restrictions(rel, &built.tree));
             // (no score binding: with no ==> a score would be 0 or an error depending on the plan)
-            let base = Private { index: (*i).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, scores: Vec::new(), scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None };
-            add_path(rel, base.clone(), &built, std::ptr::null_mut(), est.matches, crate::scan::cost::row_scan(&est, false), std::ptr::null_mut());
+            let base = Private { index: (*i).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores: Vec::new(), scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None };
+            add_path(rel, base.clone(), &built, std::ptr::null_mut(), (*rel).rows, crate::scan::cost::row_scan(&est, false, -1, false), std::ptr::null_mut());
             if let Some((keys, names, pathkeys)) = supported_pathkeys(root, rel, i, &desc) {
-                let k = limit_hint(root, &pathkeys);
-                add_path(rel, Private { keys, key_names: names, k, ..base }, &built, pathkeys, est.matches, crate::scan::cost::row_scan(&est, true), std::ptr::null_mut());
+                let mut p = Private { keys, key_names: names, k: limit_hint(root, &pathkeys), ..base };
+                p.first = crate::scan::cost::first_refill(&est, p.k);
+                let cost = crate::scan::cost::row_scan(&est, true, p.k, p.eightfold());
+                add_path(rel, p, &built, pathkeys, (*rel).rows, cost, std::ptr::null_mut());
             }
             return;
         }

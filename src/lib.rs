@@ -661,11 +661,19 @@ impl Search {
     }
 
     /// Every match, best first, for as long as the caller reads (a host that drops rows after the
-    /// index can't know k up front). It owns its search.
+    /// index can't know k up front). It owns its search. Its first refill ranks the best 10.
     pub fn cursor(self) -> Cursor {
+        self.cursor_from(10)
+    }
+
+    /// `cursor` whose first refill ranks the best `first` rows (at least 1), for a host that
+    /// expects to read that many: a LIMIT's k, or `usize::MAX` for every match (one ranking
+    /// pass instead of one per refill from 10 up).
+    pub fn cursor_from(self, first: usize) -> Cursor {
+        let first = first.max(1);
         // contributions are recorded on the general path, which refills by tuple
         let by_tuple = !self.keys.is_empty() || matches!(self.collapsed, pred::Collapsed::Or(_)) || self.contributions;
-        Cursor { by_tuple, k: if by_tuple { 10 } else { 0 }, s: self, hits: Vec::new(), pos: 0, done: false, err: None, truths: HashMap::new(), contribs: HashMap::new(), last: None, tuples: Vec::new(), last_tuple: None, shared: None, exhausted: false }
+        Cursor { by_tuple, first, k: if by_tuple { first } else { 0 }, passes: 0, s: self, hits: Vec::new(), pos: 0, done: false, err: None, truths: HashMap::new(), contribs: HashMap::new(), last: None, tuples: Vec::new(), last_tuple: None, shared: None, exhausted: false }
     }
 
     /// `new` under the index's current schema: parts with another base fingerprint or more
@@ -701,8 +709,9 @@ impl Search {
         Ok(self)
     }
 
-    /// Every match in order, for a `LIMIT` of `k` rows (LIMIT + OFFSET): rows whose best possible
-    /// sort tuple sorts strictly after `shared`'s may be skipped. Rows equal to it never are.
+    /// Every match in order, for a `LIMIT` of at most `k` rows (LIMIT + OFFSET, or more: the first
+    /// refill, as `cursor_from`'s): rows whose best possible sort tuple sorts strictly after
+    /// `shared`'s may be skipped. Rows equal to it never are.
     pub fn bounded(self, k: usize, shared: Arc<dyn SharedThreshold>) -> Cursor {
         let mut c = self.cursor();
         (c.k, c.shared, c.by_tuple, c.done) = (k, Some(shared), true, k == 0); // LIMIT 0: nothing
@@ -1868,6 +1877,8 @@ fn search(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], k: usize,
 pub struct Cursor {
     s: Search,
     k: usize,
+    first: usize, // the first refill's k
+    passes: u32,  // ranking passes (refills) so far
     hits: Vec<(u64, f32)>,
     pos: usize,
     done: bool,
@@ -1883,6 +1894,11 @@ pub struct Cursor {
 }
 
 impl Cursor {
+    /// The ranking passes the cursor has made: each refill ranks the matches afresh.
+    pub fn passes(&self) -> u32 {
+        self.passes
+    }
+
     /// The full sort tuple of the row last yielded, for a host raising a bounded cursor's
     /// threshold.
     pub fn tuple(&self) -> Option<&SortTuple> {
@@ -1924,7 +1940,8 @@ impl Iterator for Cursor {
             return self.next_by_tuple();
         }
         if self.pos == self.hits.len() && self.hits.len() == self.k {
-            self.k = if self.k == 0 { 10 } else { self.k.saturating_mul(2) };
+            self.k = if self.k == 0 { self.first } else { self.k.saturating_mul(2) };
+            self.passes += 1;
             self.truths.clear();
             let truths = self.s.tree.is_some().then_some(&mut self.truths);
             match self.s.ranked(self.k, true, truths) {
@@ -1968,6 +1985,7 @@ impl Cursor {
             // and the row after it (`TupleTop::grouped`), batches growing eightfold, so pulling n
             // rows costs few passes. Bounded: k rows, as the LIMIT says, then doubling.
             let unbounded = self.shared.is_none();
+            self.passes += 1;
             match self.s.ranked_tuples(self.k, true, self.last_tuple.as_ref(), floor.as_ref(), truths, contribs, unbounded) {
                 Ok(got) => {
                     self.exhausted = got.len() < self.k;
@@ -3816,7 +3834,13 @@ mod tests {
             assert_eq!(streamed, all);
             for n in [1, 10, 11, 37] {
                 assert_eq!(search(&q).cursor().take(n).map(Result::unwrap).collect::<Vec<_>>(), all[..n.min(all.len())]);
+                for first in [1, 10, 37, usize::MAX] {
+                    assert_eq!(search(&q).cursor_from(first).take(n).map(Result::unwrap).collect::<Vec<_>>(), all[..n.min(all.len())]);
+                }
             }
+            let mut c = search(&q).cursor_from(usize::MAX);
+            assert_eq!(c.by_ref().map(Result::unwrap).collect::<Vec<_>>(), all);
+            assert!(c.passes() <= 1, "{q:?}: {} passes", c.passes());
         }
         assert!(Search::new(vec![Part::new(seg, None)], Query::Not(Box::new(Query::words(&["t0"], false)))).is_err());
     }

@@ -60,6 +60,67 @@ impl SharedThreshold for HostThreshold {
     }
 }
 
+/// An ordered scan's rows: taken from the cursor a batch at a time and returned in the cursor's
+/// order, each fetched as it is returned. A batch of more than one row first reads its rows' heap
+/// pages into shared buffers in block order, each page once (the order a bitmap heap scan reads
+/// them in: ruling 23's `heap_in_order`), so its fetches find them there. A batch is the
+/// look-ahead distance's rows, which moves as a read stream's does (`read_stream.c`): from one
+/// row, twice as far after a page read from storage, one row less after a page found in shared
+/// buffers (with no I/O there is nothing to gain by looking ahead); at most the backend's share of
+/// the buffer pool (`cost::batch_cap`), and under a LIMIT at most the rows the scan still expects
+/// to read (`wanted`). A batch of one row is fetched as it is returned, its fetch moving the
+/// distance.
+struct Batch {
+    rows: Vec<BatchRow>,
+    /// The next row to return.
+    pos: usize,
+    /// The look-ahead distance: the next batch's rows (0: none taken yet this execution).
+    distance: usize,
+    cap: usize,
+    /// The rows taken from the cursor this execution, and of them the rows that passed the quals.
+    taken: usize,
+    passed: usize,
+}
+
+impl Batch {
+    /// A page read ahead, or a row of a batch of one fetched: twice the distance if it was read
+    /// from storage, else one less.
+    fn look_ahead(&mut self, read: bool) {
+        self.distance = if read { self.distance.saturating_mul(2).min(self.cap) } else { self.distance.saturating_sub(1) }.max(1);
+    }
+
+    /// The rows the scan still expects to read for `k` (LIMIT + OFFSET; none: no bound) to pass
+    /// its quals: before any has passed, the plan's `first` less those read, and at least as many
+    /// again; after, the rows still wanted at the pass rate seen so far.
+    fn wanted(&self, k: i64, first: i64) -> usize {
+        let Ok(k) = usize::try_from(k) else { return usize::MAX };
+        if self.passed == 0 {
+            (first.max(0) as usize).max(k).saturating_sub(self.taken).max(self.taken).max(1)
+        } else {
+            k.saturating_sub(self.passed).saturating_mul(self.taken).div_ceil(self.passed).max(1)
+        }
+    }
+}
+
+/// The blocks this backend has read from storage so far (`pgBufferUsage`): a read that raised
+/// them did I/O.
+fn blocks_read() -> i64 {
+    // SAFETY: plain reads of this backend's counters.
+    unsafe { pg_sys::pgBufferUsage.shared_blks_read + pg_sys::pgBufferUsage.local_blks_read }
+}
+
+impl Default for Batch {
+    fn default() -> Batch {
+        Batch { rows: Vec::new(), pos: 0, distance: 0, cap: 0, taken: 0, passed: 0 }
+    }
+}
+
+struct BatchRow {
+    id: u64,
+    score: f32,
+    leaves: Vec<Truth>,
+}
+
 pub(crate) struct Inner {
     private: Private,
     /// The plan node this state runs: EvalPlanQual runs a second state of the same node.
@@ -109,6 +170,8 @@ pub(crate) struct Inner {
     pub(crate) last: Option<(u64, Option<f32>)>,
     /// The last multi-source execution's counts (EXPLAIN ANALYZE runs after the scan ended).
     multi_done: Option<MultiCounts>,
+    /// An ordered scan's current batch.
+    batch: Batch,
     /// The bitmap sources' bitmap quals, initialized (`custom_ps`, by `Source::Bitmap.plan`).
     children: Vec<*mut pg_sys::PlanState>,
     /// Every returned row's score, by the TID of the tuple returned, when the query uses scores.
@@ -203,6 +266,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
             slot: std::ptr::null_mut(),
             last: None,
             multi_done: None,
+            batch: Batch::default(),
             children,
             above,
         }));
@@ -523,6 +587,107 @@ impl Inner {
     }
 }
 
+impl Inner {
+    /// Takes the next batch from the ordered cursor and reads its pages ahead; false when the
+    /// cursor has no more rows.
+    unsafe fn refill(&mut self, want_leaves: bool) -> bool {
+        let Some(Mode::Ordered(c)) = &mut self.mode else { unreachable!("an ordered scan") };
+        let b = &mut self.batch;
+        if b.distance == 0 {
+            (b.distance, b.cap, b.taken, b.passed) = (1, crate::scan::cost::batch_cap(), 0, 0);
+        }
+        b.rows.clear();
+        b.pos = 0;
+        let n = b.distance.min(b.wanted(self.private.k, self.private.first));
+        while b.rows.len() < n {
+            pgrx::check_for_interrupts();
+            let Some(h) = c.next() else { break };
+            let (id, score) = h.unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
+            let leaves = if want_leaves { c.leaves().to_vec() } else { Vec::new() };
+            b.rows.push(BatchRow { id, score, leaves });
+        }
+        b.taken += b.rows.len();
+        #[cfg(any(test, feature = "pg_test"))]
+        CURSOR_PASSES.store(c.passes() as u64, Relaxed);
+        if b.rows.len() > 1 {
+            // SAFETY: our open heap.
+            unsafe { self.read_ahead() };
+        }
+        !self.batch.rows.is_empty()
+    }
+
+    /// Reads the batch's heap pages into shared buffers in block order, each page once, each read
+    /// from storage moving the look-ahead distance. (An id is its chain root's page: a HOT chain
+    /// stays on its page.)
+    unsafe fn read_ahead(&mut self) {
+        let b = &mut self.batch;
+        #[cfg(any(test, feature = "pg_test"))]
+        fetched_ahead(None);
+        let mut ids: Vec<u64> = b.rows.iter().map(|r| r.id).collect();
+        ids.sort_unstable();
+        let mut last = None;
+        for id in ids {
+            pgrx::check_for_interrupts();
+            #[cfg(any(test, feature = "pg_test"))]
+            fetched_ahead(Some(id));
+            let block = (id >> 16) as pg_sys::BlockNumber;
+            if last.replace(block) == Some(block) {
+                continue;
+            }
+            let read = blocks_read();
+            // SAFETY: our open heap; the buffer is released at once.
+            unsafe {
+                let buf = pg_sys::ReadBufferExtended(self.heap, pg_sys::ForkNumber::MAIN_FORKNUM, block, pg_sys::ReadBufferMode::RBM_NORMAL, std::ptr::null_mut());
+                pg_sys::ReleaseBuffer(buf);
+            }
+            b.look_ahead(blocks_read() > read);
+        }
+    }
+}
+
+/// Tests: the ids whose pages ordered scans read ahead, in read order, a list per batch (and a
+/// cancel set to arrive).
+#[cfg(any(test, feature = "pg_test"))]
+static FETCH_LOG: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
+#[cfg(any(test, feature = "pg_test"))]
+static CANCEL_AT: AtomicU64 = AtomicU64::new(0);
+/// Tests: the rows ordered scans fetched with no page read ahead (batches of one).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) static FETCHED_LATER: AtomicU64 = AtomicU64::new(0);
+/// Tests: the last engine cursor's ranking passes so far (an ordered scan's at each refill, an
+/// unordered one's once it has read every match).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) static CURSOR_PASSES: AtomicU64 = AtomicU64::new(0);
+
+/// Tests: the fetch log since the last call (and no cancel set).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn take_fetch_log() -> Vec<Vec<u64>> {
+    CANCEL_AT.store(0, Relaxed);
+    std::mem::take(&mut *FETCH_LOG.lock().unwrap())
+}
+
+/// Tests: a cancel arrives at the `n`th row read ahead from the last `take_fetch_log`; a row after
+/// it panics.
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn cancel_at_fetch(n: u64) {
+    CANCEL_AT.store(n, Relaxed);
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+fn fetched_ahead(id: Option<u64>) {
+    let mut log = FETCH_LOG.lock().unwrap();
+    let Some(id) = id else { return log.push(Vec::new()) }; // a batch begins
+    log.last_mut().expect("a batch").push(id);
+    let n = log.iter().map(Vec::len).sum::<usize>() as u64;
+    match CANCEL_AT.load(Relaxed) {
+        0 => {}
+        // SAFETY: this backend's own flags, as the SIGINT handler sets them.
+        at if n == at => unsafe { (pg_sys::QueryCancelPending, pg_sys::InterruptPending) = (1, 1) },
+        at if n > at => panic!("a batch fetch ran past a pending cancel"),
+        _ => {}
+    }
+}
+
 /// The engine's predicate for `tree` under `desc` (`schema` its engine schema), with `values` the
 /// evaluated custom_exprs: unknown leaves (NULL query text among the engine's, or a jsonb path
 /// the descriptor doesn't hold) False with a NOT above them, impure typed jsonb filters True, every
@@ -638,21 +803,31 @@ impl LeafTexts {
     }
 }
 
-/// The plain case's mode, as before the tree: best first by score, or every match in heap order
-/// (with its score when the query uses scores).
-fn start_mode(search: Search, ordered: bool, score_used: bool, _leaves: bool) -> Mode {
+/// An ordered scan's first cursor refill: the rows the plan expects to read under its LIMIT
+/// (`Private::first`), else the engine's 10.
+fn first_refill(p: &Private) -> usize {
+    if p.first > 0 { p.first as usize } else { 10 }
+}
+
+/// The plain case's mode, as before the tree: best first by score (the cursor ranking `first` rows
+/// first), or every match in heap order (with its score when the query uses scores: ranked in one
+/// pass).
+fn start_mode(search: Search, ordered: bool, score_used: bool, first: usize) -> Mode {
     fn raise<T>(e: std::io::Error) -> T {
         raise_engine(e, EngineAt::Other)
     }
     if ordered {
-        return Mode::Ordered(search.cursor());
+        return Mode::Ordered(search.cursor_from(first));
     }
     let mut hits = Vec::new();
     if score_used {
-        for h in search.cursor() {
+        let mut c = search.cursor_from(usize::MAX);
+        for h in c.by_ref() {
             let (id, score) = h.unwrap_or_else(raise);
             hits.push((id, score, Vec::new()));
         }
+        #[cfg(any(test, feature = "pg_test"))]
+        CURSOR_PASSES.store(c.passes() as u64, Relaxed);
     } else {
         search
             .for_each(|id| {
@@ -730,7 +905,7 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
             });
             let search = search.interrupt(crate::diag::engine_interrupt);
             mark("plain");
-            inner.mode = Some(start_mode(search, inner.private.ordered(), inner.private.score_used(), false));
+            inner.mode = Some(start_mode(search, inner.private.ordered(), inner.private.score_used(), first_refill(&inner.private)));
             if timing.is_some() {
                 pgrx::notice!("bitbm25 timing (us since start, plain): {}", marks.iter().map(|(n, t)| format!("{n} {t}")).collect::<Vec<_>>().join(", "));
             }
@@ -800,18 +975,21 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
             if p.k > 0 && p.keys.iter().any(|k| matches!(k, bitbm25::SortKey::Column { .. })) {
                 let th = Arc::new(HostThreshold::default());
                 inner.threshold = Some(th.clone());
-                Mode::Ordered(search.bounded(p.k as usize, th))
+                // (its first refill the rows it expects to read: at least k)
+                Mode::Ordered(search.bounded(first_refill(p).max(p.k as usize), th))
             } else {
-                Mode::Ordered(search.cursor())
+                Mode::Ordered(search.cursor_from(first_refill(p)))
             }
         } else {
             let mut hits = Vec::new();
             if p.score_used() || inner.leaves_in_quals() {
-                let mut c = search.cursor();
+                let mut c = search.cursor_from(usize::MAX);
                 while let Some(h) = c.next() {
                     let (id, score) = h.unwrap_or_else(raise);
                     hits.push((id, score, c.leaves().to_vec()));
                 }
+                #[cfg(any(test, feature = "pg_test"))]
+                CURSOR_PASSES.store(c.passes() as u64, Relaxed);
             } else {
                 search
                     .for_each(|id| {
@@ -940,12 +1118,40 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             // the previous row passed (exec kept what it needed) or failed its quals: nothing of
             // it stays readable
             inner.forget_row();
+            if let Some(Mode::Ordered(_)) = inner.mode {
+                if inner.batch.pos == inner.batch.rows.len() && !inner.refill(want_leaves) {
+                    return pg_sys::ExecClearTuple(slot);
+                }
+                let i = inner.batch.pos;
+                inner.batch.pos += 1;
+                // (a batch of one: no page read ahead, so this fetch moves the look-ahead)
+                let alone = inner.batch.rows.len() == 1;
+                #[cfg(any(test, feature = "pg_test"))]
+                if alone {
+                    FETCHED_LATER.fetch_add(1, Relaxed);
+                }
+                let mut tid = unpack(inner.batch.rows[i].id);
+                let (mut call_again, mut all_dead) = (false, false);
+                let (fetch, read) = (inner.fetch, blocks_read());
+                let found = pg_sys::ffi::pg_guard_ffi_boundary(|| fetch_tuple(fetch, &mut tid, snapshot, slot, &mut call_again, &mut all_dead));
+                if alone {
+                    inner.batch.look_ahead(blocks_read() > read);
+                }
+                if !found {
+                    continue;
+                }
+                let score = inner.private.score_used().then_some(inner.batch.rows[i].score);
+                inner.last = Some((pack((*slot).tts_tid), score)); // the quals see it; `exec` keeps it once they pass
+                if want_leaves {
+                    let leaves = std::mem::take(&mut inner.batch.rows[i].leaves);
+                    inner.store(&leaves);
+                }
+                (inner.in_quals, inner.slot) = (true, slot); // ExecScan runs the quals next
+                return slot;
+            }
             let mut multi_row = None;
             let hit = match inner.mode.as_mut().unwrap() {
-                Mode::Ordered(c) => c.next().map(|h| {
-                    let (id, score) = h.unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
-                    (id, score, if want_leaves { c.leaves().to_vec() } else { Vec::new() })
-                }),
+                Mode::Ordered(_) => unreachable!("returned above"),
                 Mode::Sorted(it) => it.next(),
                 Mode::Matcher(b) => b.next(),
                 Mode::Multi(m) => match m.next() {
@@ -1063,7 +1269,11 @@ unsafe extern "C-unwind" fn exec(node: *mut pg_sys::CustomScanState) -> *mut pg_
         if let (Some(m), Some((id, s))) = (&mut inner.above, inner.last) {
             m.insert(id, s);
         }
+        if let Some(Mode::Ordered(_)) = inner.mode {
+            inner.batch.passed += 1;
+        }
         // a bounded cursor may skip what sorts after the k-th distinct row that passed
+        // (the cursor's last row: this row, or one after it in its batch, a bound no tighter)
         if let (Some(th), Some((id, _)), Some(Mode::Ordered(c))) = (&inner.threshold, inner.last, &inner.mode) {
             if inner.accepted.insert(id) && inner.accepted.len() as i64 == inner.private.k {
                 *th.0.lock().unwrap() = c.tuple().cloned();
@@ -1125,6 +1335,7 @@ unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {
                 pg_sys::MemoryContextReset(inner.values_cxt);
             }
             inner.forget_row();
+            (inner.batch.rows, inner.batch.pos, inner.batch.distance) = (Vec::new(), 0, 0);
             inner.matchers.iter_mut().for_each(|m| *m = None);
             inner.accepted.clear();
             if let Some(m) = &mut inner.above {

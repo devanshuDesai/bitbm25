@@ -92,6 +92,27 @@ mod tests {
         bitbm25::oracle::check_ranking(&got, &want, 10).unwrap();
     }
 
+    /// The scan's rows are the relation's, after every restriction (Postgres's base-relation
+    /// convention), not the index's estimate of matches: a Limit above takes k of those rows'
+    /// share of the scan, so a residual's selectivity reaches it.
+    #[pg_test]
+    fn scan_rows_are_the_relations() {
+        fill(10_000);
+        Spi::run("ANALYZE t").unwrap();
+        let rows = |sql: &str| {
+            let plan = Spi::connect(|c| c.select(&format!("EXPLAIN {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"));
+            let line = plan.lines().find(|l| l.contains("Custom Scan (bitbm25)")).unwrap_or_else(|| panic!("{plan}")).to_string();
+            line.split("rows=").nth(1).unwrap().split_whitespace().next().unwrap().parse::<f64>().unwrap()
+        };
+        let all = rows("SELECT id FROM t WHERE body ==> 't1 OR t2'");
+        let some = rows("SELECT id FROM t WHERE body ==> 't1 OR t2' AND id % 7 = 0");
+        // `id % 7 = 0` at Postgres's default equality selectivity (0.005)
+        assert!(some < all / 100.0, "{some} of {all}");
+        for order in ["", " ORDER BY bitbm25.score(ctid) DESC"] {
+            assert_eq!(rows(&format!("SELECT id FROM t WHERE body ==> 't1 OR t2' AND id % 7 = 0{order}")), some, "{order}");
+        }
+    }
+
     #[pg_test]
     fn unordered_all_matches() {
         fill(5_000);
@@ -871,5 +892,260 @@ mod tests {
         assert!(explain_text("EXECUTE a(NULL)").contains("Mode: matcher"));
         assert_eq!(Spi::get_one::<i64>("EXECUTE a(NULL)").unwrap(), Spi::get_one::<i64>("SELECT count(*) FROM m WHERE note = 1").unwrap());
         assert_eq!(Spi::get_one::<i64>("EXECUTE b(NULL)").unwrap(), Some(3000), "every row");
+    }
+
+    // ---- heap-order batches (qs-pricing): an ordered scan takes its rows from the cursor a batch
+    // at a time, reads each batch's pages in heap order, and returns the rows in its own order; a
+    // batch grows from one row as its reads find pages in storage (a read stream's look-ahead) ----
+
+    /// 2,000 rows, about 17 a page, whose sort column `v` scatters them over the heap (a
+    /// permutation of 0..2000), `w` in runs of five equal values, a score falling with the length
+    /// of the body, a third of the rows per `y` word.
+    fn fill_ho() {
+        Spi::run(
+            "CREATE TABLE ho (id int, body text, v int, w int, pad text);
+             INSERT INTO ho SELECT i, 'x y' || (i % 3) || repeat(' f', i % 17), (i * 7919) % 2000, i / 5, repeat('p', 400) FROM generate_series(1, 2000) i;
+             CREATE INDEX ho_idx ON ho USING bitbm25 (body, v, w) WITH (tokenizer = 'whitespace');
+             SET enable_sort = off",
+        )
+        .unwrap();
+        crate::scan::exec::take_fetch_log();
+    }
+
+    fn ho_ids(sql: &str) -> Vec<i32> {
+        Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect())
+    }
+
+    /// Evicts `table`'s pages from shared buffers (pg_buffercache; a dirty one written first): the
+    /// next fetches read them from storage.
+    fn evict(table: &str) {
+        Spi::run(&format!(
+            "CREATE EXTENSION IF NOT EXISTS pg_buffercache;
+             SELECT count(pg_buffercache_evict(bufferid)) FROM pg_buffercache
+             WHERE relfilenode = pg_relation_filenode('{table}') AND reldatabase = (SELECT oid FROM pg_database WHERE datname = current_database())"
+        ))
+        .unwrap();
+    }
+
+    /// Under LIMIT k an ordered scan ranks the rows k needs in its first pass, so a Limit over a
+    /// few more matches than k pays no second pass: 15 matches, scattered over 1,250 pages, of a
+    /// search reading 5,000 postings take the ordered scan's top 10, not a Sort over all 15 (the
+    /// Limit's k/rows share of a second pass priced it ~0.7 searches dearer).
+    #[pg_test]
+    fn limit_over_a_few_more_matches_takes_the_ordered_scan() {
+        Spi::run(
+            "CREATE TABLE lf (id int, body text, pad text);
+             INSERT INTO lf SELECT i, 'a' || CASE WHEN i % 333 = 0 THEN ' z' ELSE '' END || repeat(' f', i % 7), repeat('p', 1600) FROM generate_series(1, 5000) i;
+             CREATE INDEX lf_idx ON lf USING bitbm25 (body) WITH (tokenizer = 'whitespace'); ANALYZE lf",
+        )
+        .unwrap();
+        let sql = "SELECT id FROM lf WHERE body ==> 'a AND z' ORDER BY bitbm25.score(ctid) DESC LIMIT 10";
+        let plan = Spi::connect(|c| c.select(&format!("EXPLAIN {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"));
+        assert!(plan.contains("rows=15 ") && plan.contains("Limit Hint: 10") && !plan.contains("->  Sort"), "{plan}");
+    }
+
+    /// A scan ranks the matches once for the rows it expects to read: an unordered scan returning
+    /// scores reads every match, an ordered one under LIMIT k its top k (the engine's cursor
+    /// otherwise ranks the top 10, then 20, 40, ..., each pass afresh).
+    #[pg_test]
+    fn cursor_ranks_once_for_what_it_reads() {
+        use crate::scan::exec::CURSOR_PASSES;
+        fill_ho();
+        let pairs = |sql: &str| Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap())).collect::<Vec<_>>());
+        // ties by id: the rows went in in id order, so their TIDs are in it too
+        let mut all = pairs("SELECT id, bitbm25.score(ctid) FROM ho WHERE body ==> 'x'");
+        assert_eq!((all.len(), CURSOR_PASSES.load(std::sync::atomic::Ordering::Relaxed)), (2000, 1));
+        all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let top: Vec<i32> = all[..1000].iter().map(|r| r.0).collect();
+        assert_eq!(ho_ids("SELECT id FROM ho WHERE body ==> 'x' ORDER BY bitbm25.score(ctid) DESC LIMIT 1000"), top);
+        assert_eq!(CURSOR_PASSES.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // under a residual it ranks the rows it expects to read for k to pass (`id % 3 = 0` at
+        // Postgres's default equality selectivity, 0.005: every match), and refills, doubling,
+        // when fewer pass (`id > 1900` at the default inequality selectivity, a third: 300 rows)
+        let third: Vec<i32> = all.iter().map(|r| r.0).filter(|id| id % 3 == 0).take(100).collect();
+        assert_eq!(ho_ids("SELECT id FROM ho WHERE body ==> 'x' AND id % 3 = 0 ORDER BY bitbm25.score(ctid) DESC LIMIT 100"), third);
+        assert_eq!(CURSOR_PASSES.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let last: Vec<i32> = all.iter().map(|r| r.0).filter(|&id| id > 1900).collect();
+        assert_eq!(ho_ids("SELECT id FROM ho WHERE body ==> 'x' AND id > 1900 ORDER BY bitbm25.score(ctid) DESC LIMIT 100"), last);
+        assert!(CURSOR_PASSES.load(std::sync::atomic::Ordering::Relaxed) > 1);
+    }
+
+    /// With its pages in shared buffers a scan fetches each row as it returns it (no I/O: nothing to
+    /// gain by looking ahead, so a LIMIT 10 costs what it did); once its fetches read pages from
+    /// storage, its batches grow from one row (twice as many per read), each batch's pages read in
+    /// heap order.
+    #[pg_test]
+    fn ordered_batch_fetched_in_heap_order() {
+        use std::sync::atomic::Ordering::Relaxed;
+        fill_ho();
+        // the column sort (Covering's bounded cursor) and the score order (0b's cursor)
+        for (order, k) in [("v", 50), ("bitbm25.score(ctid) DESC", 30)] {
+            let fenced = format!("SELECT id FROM (SELECT id, v, ctid, bitbm25.score(ctid) AS sc FROM ho WHERE body ==> 'x' OFFSET 0) s ORDER BY {}, ctid LIMIT {k}", order.replace("bitbm25.score(ctid)", "sc"));
+            let (want, sql) = (ho_ids(&fenced), format!("SELECT id FROM ho WHERE body ==> 'x' ORDER BY {order} LIMIT {k}"));
+            crate::scan::exec::take_fetch_log();
+            let later = crate::scan::exec::FETCHED_LATER.load(Relaxed);
+            assert_eq!(ho_ids(&sql), want, "{order}");
+            let log = crate::scan::exec::take_fetch_log();
+            assert!(log.is_empty() && crate::scan::exec::FETCHED_LATER.load(Relaxed) - later == k, "{order}, cached: {log:?}");
+            evict("ho");
+            assert_eq!(ho_ids(&sql), want, "{order}");
+            let log = crate::scan::exec::take_fetch_log();
+            let sizes: Vec<usize> = log.iter().map(Vec::len).collect();
+            // the first row alone, then 2 rows (each read: 8 next), ...: all k but the first read ahead
+            assert!(sizes.len() >= 2 && sizes[0] == 2 && sizes.iter().sum::<usize>() == k as usize - 1, "{order}: {sizes:?}");
+            assert!(log.iter().all(|b| b.windows(2).all(|p| p[0] < p[1])), "heap order: {log:?}");
+        }
+    }
+
+    #[pg_test]
+    fn ordered_batch_refills_past_dead_rows() {
+        fill_ho();
+        Spi::run("DELETE FROM ho WHERE id > 1990 OR id % 7 = 0").unwrap();
+        for order in ["v", "bitbm25.score(ctid) DESC"] {
+            let fenced = format!("SELECT id FROM (SELECT id, v, ctid, bitbm25.score(ctid) AS sc FROM ho WHERE body ==> 'x' OFFSET 0) s ORDER BY {}, ctid LIMIT 50", order.replace("bitbm25.score(ctid)", "sc"));
+            let want = ho_ids(&fenced);
+            assert_eq!(want.len(), 50);
+            crate::scan::exec::take_fetch_log();
+            evict("ho");
+            let later = crate::scan::exec::FETCHED_LATER.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(ho_ids(&format!("SELECT id FROM ho WHERE body ==> 'x' ORDER BY {order} LIMIT 50")), want, "{order}");
+            // batches came up short (their dead rows): more were fetched than returned
+            let log = crate::scan::exec::take_fetch_log();
+            let later = crate::scan::exec::FETCHED_LATER.load(std::sync::atomic::Ordering::Relaxed) - later;
+            assert!(log.len() > 1 && log.concat().len() as u64 + later > 50, "{order}: {later} later, {log:?}");
+        }
+    }
+
+    #[pg_test]
+    fn ordered_batch_keeps_ties_in_id_order() {
+        fill_ho();
+        for order in ["w", "w DESC"] {
+            evict("ho");
+            let want = ho_ids(&format!("SELECT id FROM (SELECT id, w, ctid FROM ho WHERE body ==> 'x' OFFSET 0) s ORDER BY {order}, ctid LIMIT 23"));
+            assert_eq!(ho_ids(&format!("SELECT id FROM ho WHERE body ==> 'x' ORDER BY {order} LIMIT 23")), want, "{order}");
+        }
+    }
+
+    /// Row-level security's quals run on each row before a non-leakproof function sees it, as
+    /// they did row by row: a batch reads hidden rows' pages, but only the quals look at a row.
+    #[pg_test]
+    fn ordered_batch_security_quals_first() {
+        fill_ho();
+        Spi::run(
+            "CREATE TABLE seen (id int);
+             CREATE FUNCTION peek(i int) RETURNS bool LANGUAGE plpgsql COST 0.0001 AS $$ BEGIN INSERT INTO seen VALUES (i); RETURN true; END $$;
+             ALTER TABLE ho ENABLE ROW LEVEL SECURITY; CREATE POLICY even ON ho USING (id % 2 = 0);
+             CREATE ROLE bitbm25_ho; GRANT SELECT ON ho TO bitbm25_ho; GRANT SELECT, INSERT ON seen TO bitbm25_ho; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_ho",
+        )
+        .unwrap();
+        for order in ["v", "bitbm25.score(ctid) DESC"] {
+            evict("ho");
+            crate::scan::exec::take_fetch_log();
+            Spi::run("SET ROLE bitbm25_ho").unwrap();
+            let got = ho_ids(&format!("SELECT id FROM ho WHERE body ==> 'x' AND peek(id) ORDER BY {order} LIMIT 20"));
+            Spi::run("RESET ROLE").unwrap();
+            assert!(got.len() == 20 && got.iter().all(|i| i % 2 == 0), "{order}: {got:?}");
+            assert!(crate::scan::exec::take_fetch_log().iter().any(|b| b.len() > 1), "{order}: batches");
+        }
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM seen WHERE id % 2 = 1").unwrap(), Some(0), "a hidden row reached peek()");
+        assert!(Spi::get_one::<i64>("SELECT count(*) FROM seen").unwrap().unwrap() >= 40);
+    }
+
+    /// A scan rescanned before it returned its whole batch starts over (from a batch of one row),
+    /// under each outer row's query and LIMIT (a LATERAL LIMIT the scan doesn't know).
+    #[pg_test]
+    fn ordered_batch_rescanned_mid_batch() {
+        fill_ho();
+        evict("ho");
+        Spi::run("CREATE TABLE o (q text, n int); INSERT INTO o VALUES ('y0', 2), ('y1', 7), ('y2', 1), ('y0', 4); SET enable_hashjoin = off; SET enable_mergejoin = off").unwrap();
+        let pairs = |sql: &str| Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<String>(1).unwrap().unwrap(), r.get::<i32>(2).unwrap().unwrap())).collect::<Vec<_>>());
+        for order in ["v", "bitbm25.score(ctid) DESC"] {
+            let got = pairs(&format!("SELECT o.q, x.id FROM o, LATERAL (SELECT id FROM ho WHERE body ==> o.q ORDER BY {order} LIMIT o.n) x"));
+            let want = pairs(&format!(
+                "SELECT o.q, x.id FROM o, LATERAL (SELECT id FROM (SELECT id, v, ctid, bitbm25.score(ctid) AS sc FROM ho WHERE body ==> o.q OFFSET 0) s ORDER BY {}, ctid LIMIT o.n) x",
+                order.replace("bitbm25.score(ctid)", "sc")
+            ));
+            assert_eq!(got.len(), 14, "{order}");
+            assert_eq!(got, want, "{order}");
+            // a constant LIMIT and OFFSET under a correlated subquery: the batch is LIMIT + OFFSET
+            let one = |sql: &str| Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap()).collect::<Vec<_>>());
+            let sub = format!("SELECT (SELECT id FROM ho WHERE body ==> q ORDER BY {order} LIMIT 1 OFFSET 3) FROM o");
+            let fenced = format!("SELECT (SELECT id FROM (SELECT id, v, ctid, bitbm25.score(ctid) AS sc FROM ho WHERE body ==> q OFFSET 0) s ORDER BY {}, ctid LIMIT 1 OFFSET 3) FROM o", order.replace("bitbm25.score(ctid)", "sc"));
+            assert_eq!(one(&sub), one(&fenced), "{order}");
+        }
+    }
+
+    /// The heap-order read takes interrupts row by row: a cancel arriving at the batch's third
+    /// row stops the scan before a fourth (the hook panics otherwise).
+    #[pg_test(error = "canceling statement due to user request")]
+    fn ordered_batch_fetch_takes_interrupts() {
+        fill_ho();
+        evict("ho");
+        crate::scan::exec::cancel_at_fetch(3);
+        ho_ids("SELECT id FROM ho WHERE body ==> 'x' ORDER BY v LIMIT 500");
+    }
+
+    /// Under a LIMIT a batch is at most the rows the scan still expects to read for the LIMIT's
+    /// rows to pass its quals: a residual passing fewer than the plan expected (`id > 1700` at the
+    /// default inequality selectivity, a third: 15% pass, ~67 rows for 10) reads on by the pass
+    /// rate it has seen, not by the look-ahead's whole distance (every match).
+    #[pg_test]
+    fn ordered_batch_reads_what_the_limit_wants() {
+        use std::sync::atomic::Ordering::Relaxed;
+        fill_ho();
+        for order in ["v", "bitbm25.score(ctid) DESC"] {
+            let fenced = format!("SELECT id FROM (SELECT id, v, ctid, bitbm25.score(ctid) AS sc FROM ho WHERE body ==> 'x' AND id > 1700 OFFSET 0) s ORDER BY {}, ctid LIMIT 10", order.replace("bitbm25.score(ctid)", "sc"));
+            let want = ho_ids(&fenced);
+            evict("ho");
+            crate::scan::exec::take_fetch_log();
+            let later = crate::scan::exec::FETCHED_LATER.load(Relaxed);
+            assert_eq!(ho_ids(&format!("SELECT id FROM ho WHERE body ==> 'x' AND id > 1700 ORDER BY {order} LIMIT 10")), want, "{order}");
+            let ahead = crate::scan::exec::take_fetch_log().concat().len() as u64;
+            let read = ahead + crate::scan::exec::FETCHED_LATER.load(Relaxed) - later;
+            assert!(ahead > 0 && read < 150, "{order}: {read} rows read for 10 ({ahead} ahead)");
+        }
+    }
+
+    /// A window's count beside the top 1000 of a broad match on an unvacuumed table: the Sort
+    /// over WindowAgg scores every match through the doubling cursor (a search a pass), and the
+    /// count's visibility reads are the pages the child just fetched (qs-pricing).
+    #[pg_test]
+    fn broad_window_on_unvacuumed_table_is_counted() {
+        Spi::run(
+            "CREATE TABLE bw (id int, body text);
+             INSERT INTO bw SELECT i, 'a w' || (i % 50) || repeat(' f', i % 13) FROM generate_series(1, 20000) i;
+             CREATE INDEX bw_idx ON bw USING bitbm25 (body, id) WITH (tokenizer = 'whitespace'); ANALYZE bw",
+        )
+        .unwrap();
+        let sql = "SELECT id, count(*) OVER () FROM bw WHERE body ==> 'a' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 1000";
+        let plan = Spi::connect(|c| c.select(&format!("EXPLAIN (COSTS OFF) {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"));
+        assert!(plan.contains("bitbm25 count") && !plan.contains("Sort Key:") && !plan.contains("WindowAgg"), "{plan}");
+        let counts = Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| r.get::<i64>(2).unwrap().unwrap()).collect::<Vec<_>>());
+        assert_eq!((counts.len(), counts[0]), (1000, 20000));
+    }
+
+    /// A batch reads ahead at most the backend's share of the buffer pool (`cost::batch_cap`): 600
+    /// rows scattered over 200 pages, read from storage, come in batches no larger, each in heap
+    /// order, and the result is the same.
+    #[pg_test]
+    fn ordered_batch_within_the_backends_buffers() {
+        Spi::run(
+            "CREATE TABLE hw (id int, body text, v int);
+             INSERT INTO hw SELECT i, 'x ' || repeat('y', 1500), (i * 7919) % 1000 FROM generate_series(1, 1000) i;
+             CREATE INDEX hw_idx ON hw USING bitbm25 (body, v) WITH (tokenizer = 'whitespace'); ANALYZE hw;
+             SET enable_sort = off",
+        )
+        .unwrap();
+        // (the test cluster's 128MB of shared buffers: about a hundred a backend)
+        let cap = crate::scan::cost::batch_cap();
+        assert!((2..500).contains(&cap), "a batch of {cap}");
+        let want = ho_ids("SELECT id FROM (SELECT id, v FROM hw WHERE body ==> 'x' OFFSET 0) s ORDER BY v LIMIT 600");
+        evict("hw");
+        crate::scan::exec::take_fetch_log();
+        assert_eq!(ho_ids("SELECT id FROM hw WHERE body ==> 'x' ORDER BY v LIMIT 600"), want);
+        let log = crate::scan::exec::take_fetch_log();
+        assert!(log.iter().all(|b| b.windows(2).all(|p| p[0] < p[1])), "heap order in each batch");
+        let sizes: Vec<usize> = log.iter().map(Vec::len).collect();
+        assert!(sizes.iter().any(|&n| n == cap) && sizes.iter().all(|&n| n <= cap), "batches of at most {cap}: {sizes:?}");
     }
 }

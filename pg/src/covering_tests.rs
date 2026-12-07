@@ -305,8 +305,10 @@ mod tests {
     /// `ORDER BY order LIMIT` (both limits) over table `t` through the scan's sort (EXPLAIN's `Sort
     /// Keys: keys`) equals the fenced sort: ids and `col`'s text.
     fn sorted_fenced(t: &str, order: &str, col: &str, keys: &str) {
-        // the shape, not the price: a Sort over the row scan, priced in heap order (ruling 23),
-        // competes with the scan's sort on a small unvacuumed table (as `facets_beside_top_k`)
+        // the shape, not the price: `wv`'s LIMIT 40 is past its matches (30 estimated), where a Sort
+        // over the row scan reads what the scan's sort reads, every match, and is priced below it
+        // (as in `ordered_top_k`; it runs 0.031 against 0.025 ms); its LIMIT 7, and `ar`'s both,
+        // take the scan's sort unpinned
         Spi::run("SET LOCAL enable_sort = off").unwrap();
         for limit in [7, 40] {
             let direct = format!("SELECT id, {col}::text AS shown FROM {t} WHERE body ==> 'x' ORDER BY {order} LIMIT {limit}");
@@ -1253,8 +1255,9 @@ mod tests {
     #[pg_test]
     fn facets_beside_top_k() {
         fill_ag();
-        // the shape, not the price: on this unvacuumed table the count's visibility fetches every
-        // match, as the row scan does in heap order (ruling 23), so a Sort over it competes
+        // the shape, not the price: on this table of 600 rows the count beside the window scan's
+        // top 10 searches again, which prices the pair above a Sort over WindowAgg over every match
+        // (48.1 against 32.3) though it runs twice as fast (0.047 against 0.092 ms): an open loss
         Spi::run("SET LOCAL enable_sort = off").unwrap();
         let same_off = |sql: &str| {
             let on = ordered_rows(sql);
@@ -1437,9 +1440,10 @@ mod tests {
     #[pg_test]
     fn window_rescanned_per_outer_row() {
         fill_ag();
-        // the shape, not the price: on this unvacuumed table a Sort over WindowAgg over the row
-        // scan, priced in heap order (ruling 23), competes with the window scan (as
-        // `facets_beside_top_k`)
+        // the shape, not the price: under a correlated parameter the estimate is the default
+        // selectivity's three rows, which a Sort over WindowAgg reads for less than the count's
+        // search beside the window scan's; the count node runs 3-5x faster (0.12 and 0.19 against
+        // 0.37 and 0.94 ms for these four outer rows): an open loss
         Spi::run("SET LOCAL enable_sort = off").unwrap();
         for sql in [
             "SELECT w, (SELECT count(*) OVER () FROM ag WHERE body ==> w ORDER BY bitbm25.score(ctid) DESC, id LIMIT 1) FROM (VALUES ('a'), ('b'), ('zzz'), ('a')) v(w)",
