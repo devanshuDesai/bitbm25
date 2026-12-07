@@ -733,36 +733,10 @@ impl Search {
             // every block of every expansion term.
             Some(plan) if uniform_score(plan).is_some_and(|(_, held)| held || truths.is_none()) => {
                 let (score, _) = uniform_score(plan).expect("checked");
-                let mut lowest: BinaryHeap<u64> = BinaryHeap::with_capacity(k.saturating_add(1).min(1 << 16));
-                if k > 0 {
-                    // a block's rows at a time, each id compared with the k-th lowest kept so far
-                    let mut top = u64::MAX;
-                    let mut keep = |idx: &Index, b: u32, mut rows: u64| {
-                        if lowest.len() == k && idx.block_min_id(b) >= top {
-                            return;
-                        }
-                        let part = locs.map(|_| views.iter().position(|(s, _)| std::ptr::eq(*s, idx)).expect("one of the parts") as u32);
-                        while rows != 0 {
-                            let row = b << seg::SHIFT | rows.trailing_zeros();
-                            let id = idx.id(row as usize);
-                            rows &= rows - 1;
-                            if lowest.len() < k || id < top {
-                                lowest.push(id);
-                                if let (Some(l), Some(part)) = (locs, part) {
-                                    l.borrow_mut().insert(id, RowRef { part, row });
-                                }
-                                if lowest.len() > k {
-                                    lowest.pop();
-                                }
-                                if lowest.len() == k {
-                                    top = *lowest.peek().expect("k kept");
-                                }
-                            }
-                        }
-                    };
-                    visit_tree(&views, plan, &mut Sink::Blocks(&mut keep), &stop, self.counters.as_deref());
-                }
-                let mut ids = lowest.into_vec();
+                let mut ids = match locs {
+                    None => lowest_ids::<false>(&views, plan, k, &stop, self.counters.as_deref(), None),
+                    Some(_) => lowest_ids::<true>(&views, plan, k, &stop, self.counters.as_deref(), locs),
+                };
                 ids.sort_unstable();
                 // (the one constant leaf is TRUE on every match)
                 if let Some(t) = truths {
@@ -1801,6 +1775,42 @@ impl Latch<'_> {
     fn after(&self) -> io::Result<()> {
         self.check()
     }
+}
+
+/// The `k` lowest ids of a search whose every match scores alike: a block's rows at a time, each id
+/// compared with the k-th lowest kept so far. With `L`, where each id it keeps lies goes into
+/// `locs` (compiled out without, so the visit's per-block call is as cheap as before).
+fn lowest_ids<const L: bool>(views: &[SegView], plan: &pred::PredPlan, k: usize, stop: &dyn Fn() -> bool, counters: Option<&scan::Cells>, locs: Option<&scan::Locs>) -> Vec<u64> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let mut lowest: BinaryHeap<u64> = BinaryHeap::with_capacity(k.saturating_add(1).min(1 << 16));
+    let mut top = u64::MAX;
+    let mut keep = |idx: &Index, b: u32, mut rows: u64| {
+        if lowest.len() == k && idx.block_min_id(b) >= top {
+            return;
+        }
+        while rows != 0 {
+            let row = b << seg::SHIFT | rows.trailing_zeros();
+            let id = idx.id(row as usize);
+            rows &= rows - 1;
+            if lowest.len() < k || id < top {
+                lowest.push(id);
+                if let (true, Some(l)) = (L, locs) {
+                    let part = views.iter().position(|(s, _)| std::ptr::eq(*s, idx)).expect("one of the parts") as u32;
+                    l.borrow_mut().insert(id, RowRef { part, row });
+                }
+                if lowest.len() > k {
+                    lowest.pop();
+                }
+                if lowest.len() == k {
+                    top = *lowest.peek().expect("k kept");
+                }
+            }
+        }
+    };
+    visit_tree(views, plan, &mut Sink::Blocks(&mut keep), stop, counters);
+    lowest.into_vec()
 }
 
 /// The parts as the scan reads them.
