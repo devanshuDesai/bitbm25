@@ -428,6 +428,12 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         if (*rte).rtekind != pg_sys::RTEKind::RTE_RELATION || (*rel).reloptkind != pg_sys::RelOptKind::RELOPT_BASEREL {
             return;
         }
+        // a relation Postgres proved empty keeps its one empty path, as Postgres's own
+        // set_rel_pathlist leaves it (nor are its pages in total_table_pages, which pricing a
+        // heap's reads takes them from); no row reaches a ==> or a scoring call
+        if pg_sys::is_dummy_rel(rel) {
+            return;
+        }
         let found = || PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo).iter_ptr().flat_map(|r| matches_in((*r).clause.cast(), op)).collect::<Vec<*mut pg_sys::Node>>();
         let mut leaves = found();
         // a ==> a join node or a filter may evaluate (query text from another relation or the

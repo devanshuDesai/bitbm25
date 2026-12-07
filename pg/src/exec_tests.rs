@@ -1025,6 +1025,33 @@ mod tests {
         }
     }
 
+    /// A relation Postgres proved empty (contradictory constants) gets no bitbm25 path, as Postgres
+    /// gives it none: it plans as the empty Result. (Its pages aren't in the planner's
+    /// total_table_pages, so a heap priced as Postgres prices an index scan's failed
+    /// index_pages_fetched's assertion: the SQL oracle's crash on the Job 4 merge.)
+    #[pg_test]
+    fn proven_empty_relation_gets_no_path() {
+        fill_ho();
+        Spi::run(
+            "CREATE TABLE h2 (id int, title text, body text, n int);
+             INSERT INTO h2 SELECT i, 'x' || (i % 3), 'y' || (i % 5), i % 10 FROM generate_series(1, 2000) i;
+             CREATE INDEX h2_t ON h2 USING bitbm25 (title) WITH (tokenizer = 'whitespace');
+             CREATE INDEX h2_b ON h2 USING bitbm25 (body) WITH (tokenizer = 'whitespace');
+             CREATE INDEX h2_n ON h2 (n); ANALYZE ho, h2",
+        )
+        .unwrap();
+        for sql in [
+            "SELECT id FROM ho WHERE body ==> 'x' AND w = 1 AND w = 2 ORDER BY bitbm25.score(ctid) DESC LIMIT 10",
+            "SELECT id FROM ho WHERE body ==> 'x' AND w = 1 AND w = 2 ORDER BY v LIMIT 10",
+            "SELECT id FROM h2 WHERE (title ==> 'x0' OR body ==> 'y1') AND n = 1 AND n = 2 ORDER BY bitbm25.score(ctid) DESC LIMIT 10",
+            "SELECT id FROM h2 WHERE title ==> 'x0' AND body ==> 'y1' AND n = 1 AND n = 2 ORDER BY bitbm25.score(ctid) DESC LIMIT 10",
+        ] {
+            let plan = explain_text(sql);
+            assert!(plan.contains("One-Time Filter: false") && !plan.contains("Custom Scan"), "{sql}\n{plan}");
+            assert_eq!(ho_ids(sql), Vec::<i32>::new(), "{sql}");
+        }
+    }
+
     #[pg_test]
     fn ordered_batch_keeps_ties_in_id_order() {
         fill_ho();
