@@ -42,3 +42,46 @@ Executor: inline, one session; tasks B1 and B5 only (lead ruling 14), then the i
   37 kB, so no two fit 64 kB) and 60 rows; `build_into_target_segments` uses documents of up to 402
   words, since at T = 4 R26's row cut (5,000 rows) comes before 1 MB with the default corpus; the
   plan's "= 63 → 22023" is asserted with the SQLSTATE — cost if wrong: none.
+
+### B5 (pg): Parallel build — done
+
+- RED (18): the five B5 tests fail — `bitbm25.build_summary_min_duration` and
+  `bitbm25.enable_parallel_build` unknown, phase names NULL, 0 workers launched where 2 were planned.
+  GREEN: `scale_tests` 13/13 on 18 and 17; `./check.sh 18`: pgrx 604/604, isolation 9/9, TAP
+  411/411; pgrx on 17: 603/603. Smoke on the dev server (what a pg_test can't run): `CREATE INDEX
+  CONCURRENTLY`, `REINDEX CONCURRENTLY` and `REINDEX` of 60,000 rows each launched 2 workers
+  (summary NOTICE), `bitbm25.verify` clean, nothing in the server log.
+- Ruling: a participant's budget is `maintenance_work_mem / planned participants` with no 32 MB
+  floor — Postgres's planner already keeps 32 MB each unless the table's `parallel_workers` overrides
+  it, nbtsort divides the same way, and a floor would let a build pass `maintenance_work_mem` —
+  cost if wrong: smaller files and more merging under a `parallel_workers` override.
+- Ruling: R26 in a parallel build cuts a file every `ceil(estimate / T / planned participants)`
+  rows in each participant, and the leader deals all participants' files (listed by participant,
+  then number: R15) into T groups — fewer launched workers than planned can leave fewer than T —
+  cost if wrong: fewer segments than T when workers are short.
+- Ruling: `parallel-build-restarted` goes through `Diag::new(..).log()` — a LOG-level `Diag`
+  emitter beside `notice()` — rather than a bare `pgrx::log!` (R32): `diag_tests` requires every
+  `docs/errors` page to be an id raised through `Diag::new`; the message is R32's `bitbm25
+  parallel-build-restarted: <paths>` (paths as `column #>> '{path}'`), with DETAIL and HINT —
+  cost if wrong: none.
+- Ruling: R16's reported paths travel through the DSM as a descriptor holding only them
+  (`Descriptor::encode`, 64 KiB of room; the first participant to set the flag writes them).
+  Paths that don't fit are logged as not recorded and the serial build's own scan extends the
+  descriptor (0b's mid-build path), so no path is lost — cost if wrong: none.
+- Ruling: after merging, the leader checks its segments hold exactly the rows the participants'
+  slots counted, else `internal` (XX000) — a participant's file missing from the directory listing
+  can't pass silently (no silent failures) — cost if wrong: none (one sum per build).
+- Ruling: as nbtsort, the workers' buffer and WAL usage are accumulated into the leader
+  (`InstrAccumParallelQuery`), the query text and query id are passed to them, phase 1 is named
+  `initializing` (btbuildphasename's), and a worker that fails to start raises Postgres's own
+  "parallel worker failed to initialize" from `WaitForParallelWorkersToFinish` — beyond the plan's
+  interface, Postgres's conventions — cost if wrong: none.
+- Ruling: builds are parallel by default (`enable_parallel_build` on, R3's exemption; Postgres's
+  `max_parallel_maintenance_workers = 2`), so B1's `build_into_target_segments`, which counts one
+  scanner's files, pins `max_parallel_maintenance_workers = 0`; `parallel_build_target_count` also
+  checks `enable_parallel_build = off` launches none — cost if wrong: none.
+- Ruling: the B5 tests read the summary NOTICE's text from a test static set where it is raised (a
+  pg_test can't read its own client's NOTICEs), and the wide table's index has `positions = true` so
+  phrases run — cost if wrong: none.
+- Ruling: B1's `unsupported_option` lost its last caller; folded into one
+  `unsupported_option(what, hint)` here — cost if wrong: none.

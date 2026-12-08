@@ -17,6 +17,7 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [index-not-found](index-not-found.md) | 42704 | `bitbm25.match_bound` called with an oid that names nothing |
 | [option-invalid](option-invalid.md) | 22023 | An index option was given a value outside its set, or options that don't combine (a stemmer with case_folding = 'preserve') |
 | [option-unsupported](option-unsupported.md) | 0A000 | A TIN index option or value that pg_bitbm25 doesn't support yet |
+| [parallel-build-restarted](parallel-build-restarted.md) | 00000 | Informational (LOG): a parallel build met jsonb paths its pre-pass hadn't seen and ran again serially |
 | [phrase-needs-positions](phrase-needs-positions.md) | 55000 | A phrase or proximity query on an index built without positions |
 | [query-canceled](query-canceled.md) | 57014 | The statement was canceled or timed out while the engine ran |
 | [query-syntax](query-syntax.md) | 42601 | The TINQL query text doesn't parse |

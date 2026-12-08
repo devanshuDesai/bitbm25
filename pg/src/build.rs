@@ -2,19 +2,27 @@
 //! holds `maintenance_work_mem`, it is written to a file in `pgsql_tmp` and a new one starts. At the
 //! end those files are merged as `merge_plan` says, still in `pgsql_tmp` (mapped, so memory stays
 //! bounded), and only the segments left are copied into the index's pages.
+//!
+//! With workers Postgres plans for the build (`ii_ParallelWorkers`, execution-scale spec §2), the
+//! leader and each worker run the build callback over a shared parallel heap scan, each writing its
+//! files `p<participant>-<n>.seg` into the leader's scratch directory (ruling R15); the leader then
+//! merges every participant's files and publishes once, as a serial build does.
 
+use std::ffi::c_char;
 use std::fs::File;
 use std::io::BufWriter;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
 
 use bitbm25::{BuildOptions, Builder, Merge, Part, Segment};
 use pgrx::prelude::*;
 use pgrx::{PgMemoryContexts, PgRelation};
 
-use crate::descriptor::Descriptor;
+use crate::descriptor::{Descriptor, PathDesc};
 use crate::ids::pack;
+use crate::inject::injection_point;
 use crate::row::OwnedRow;
 use crate::page::chain::{ChainWriter, WriteMode};
 use crate::page::manifest::{structure_lock, swap, Delta, SegmentEntry};
@@ -26,6 +34,15 @@ use crate::page::stamp::Kind;
 pub(crate) static CUTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static FILES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SIZING_PASSES: AtomicU64 = AtomicU64::new(0);
+
+/// The workers the last parallel build launched, the parallel builds restarted serially, and the
+/// last build's summary NOTICE (tests).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) static WORKERS_LAUNCHED: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) static RESTARTS: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) static LAST_SUMMARY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// A directory for one operation's temporary files, in the tablespace's `pgsql_tmp`, named
 /// `pgsql_tmp<pid>.bitbm25.<n>` so Postgres removes it at startup after a crash. Removed when dropped.
@@ -52,6 +69,29 @@ pub(crate) fn scratch_dir(tablespace: pg_sys::Oid) -> TempDir {
     TempDir(dir)
 }
 
+/// The build's progress subphases (`PROGRESS_CREATEIDX_SUBPHASE`), named by `ambuildphasename`.
+const PHASE_SCAN: i64 = 2;
+const PHASE_MERGE: i64 = 3;
+const PHASE_PUBLISH: i64 = 4;
+
+fn progress(phase: i64) {
+    // SAFETY: the backend's own progress slot, as index_build and btbuild update it.
+    unsafe { pg_sys::pgstat_progress_update_param(pg_sys::PROGRESS_CREATEIDX_SUBPHASE as i32, phase) }
+}
+
+/// `ambuildphasename`: the names `pg_stat_progress_create_index` shows for the subphases.
+#[pg_guard]
+pub(crate) unsafe extern "C-unwind" fn ambuildphasename(phase: i64) -> *mut c_char {
+    let name: &'static std::ffi::CStr = match phase {
+        p if p == i64::from(pg_sys::PROGRESS_CREATEIDX_SUBPHASE_INITIALIZE) => c"initializing",
+        PHASE_SCAN => c"scanning table",
+        PHASE_MERGE => c"merging segments",
+        PHASE_PUBLISH => c"publishing segments",
+        _ => return std::ptr::null_mut(),
+    };
+    name.as_ptr().cast_mut() // a static string, as btbuildphasename returns
+}
+
 struct State {
     index: pg_sys::Relation,
     builder: Option<Builder>,
@@ -63,10 +103,16 @@ struct State {
     cut_rows: Option<u64>,
     /// Rows in the current builder.
     builder_rows: u64,
-    dir: TempDir,
+    /// Where files go (the leader's scratch directory, which a worker never owns) and their names'
+    /// prefix: `build-` serially, `p<participant>-` in a parallel build.
+    dir: PathBuf,
+    prefix: String,
     files: Vec<PathBuf>,
     rows: u64,
     tmp: PgMemoryContexts,
+    /// A parallel build's shared state: a row with a jsonb path the descriptor lacks restarts the
+    /// build serially (R16) rather than extending the descriptor, which only the leader may.
+    parallel: Option<Shared>,
 }
 
 impl State {
@@ -74,7 +120,7 @@ impl State {
     fn cut(&mut self) {
         let Some(b) = self.builder.take() else { return };
         self.builder_rows = 0;
-        let path = self.dir.0.join(format!("build-{}.seg", self.files.len()));
+        let path = self.dir.join(format!("{}{}.seg", self.prefix, self.files.len()));
         let mut out = BufWriter::new(File::create(&path).unwrap_or_else(|e| crate::diag::raise_io(&format!("create {}", path.display()), e)));
         b.write_to(&mut out).and_then(|_| std::io::Write::flush(&mut out)).unwrap_or_else(|e| crate::diag::raise_io(&format!("write {}", path.display()), e));
         FILES.fetch_add(1, Relaxed);
@@ -87,10 +133,18 @@ unsafe extern "C-unwind" fn callback(_index: pg_sys::Relation, tid: pg_sys::Item
     // SAFETY: the build scan's arguments; `state` is our State.
     unsafe {
         let s = &mut *state.cast::<State>();
+        if s.parallel.as_ref().is_some_and(Shared::restarting) {
+            return; // the build restarts serially: the rest of this participant's rows are skipped
+        }
         let id = pack(*tid);
         let tmp = s.tmp.value();
         let mut row = PgMemoryContexts::For(tmp).switch_to(|_| OwnedRow::from_datums(&s.desc, values, isnull, &s.types));
         if !row.new_paths.is_empty() {
+            if let Some(shared) = &s.parallel {
+                shared.restart(&s.desc, &row.new_paths);
+                pg_sys::MemoryContextReset(tmp);
+                return;
+            }
             // a row the pre-pass's snapshot didn't see (CREATE INDEX CONCURRENTLY) brings paths:
             // the segments so far are cut, the extended descriptor is published before any
             // segment that references it, and the row is converted again under it
@@ -158,16 +212,17 @@ unsafe extern "C-unwind" fn sizing_callback(_index: pg_sys::Relation, _tid: pg_s
     }
 }
 
-/// One scan of `heap` through the index's build scan, calling `cb` with `state` for every row.
-unsafe fn build_scan(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo, progress: bool, cb: pg_sys::IndexBuildCallback, state: *mut std::ffi::c_void) -> f64 {
+/// One scan of `heap` through the index's build scan, calling `cb` with `state` for every row;
+/// over the blocks `scan` hands out when given (a participant of a parallel build), else all.
+unsafe fn build_scan(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo, progress: bool, cb: pg_sys::IndexBuildCallback, state: *mut std::ffi::c_void, scan: pg_sys::TableScanDesc) -> f64 {
     // SAFETY: table_index_build_scan's body: the heap AM's range scan over every block, calling
     // back with each row's TID (HOT chain roots) and index values (through pgrx's guard: a cancel
     // raised inside the scan must unwind through this frame, so that what the caller holds is dropped)
     unsafe {
         let am = (*heap).rd_tableam;
-        let scan = (*am).index_build_range_scan.expect("heap AM has index_build_range_scan");
+        let range_scan = (*am).index_build_range_scan.expect("heap AM has index_build_range_scan");
         let index_ptr = index.as_ptr();
-        pg_sys::ffi::pg_guard_ffi_boundary(|| scan(heap, index_ptr, info, true, false, progress, 0, pg_sys::InvalidBlockNumber, cb, state, std::ptr::null_mut()))
+        pg_sys::ffi::pg_guard_ffi_boundary(|| range_scan(heap, index_ptr, info, true, false, progress, 0, pg_sys::InvalidBlockNumber, cb, state, scan))
     }
 }
 
@@ -182,10 +237,11 @@ fn prepass(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexI
     if sizing {
         SIZING_PASSES.fetch_add(1, Relaxed);
     }
+    progress(PHASE_SCAN);
     let bytes = vec![(0, 0); desc.base.fields.len()];
     let mut s = Sizing { desc, bytes, sizing, seen: 0, limit: prepass_limit() };
     // SAFETY: a build scan with our callback and its state.
-    unsafe { build_scan(heap, index, info, false, Some(sizing_callback), (&mut s as *mut Sizing).cast()) };
+    unsafe { build_scan(heap, index, info, false, Some(sizing_callback), (&mut s as *mut Sizing).cast(), std::ptr::null_mut()) };
     if sizing {
         // the largest average non-NULL size; ties to the first field
         let avg = |&(b, n): &(u64, u64)| if n == 0 { 0.0 } else { b as f64 / n as f64 };
@@ -207,40 +263,127 @@ fn prepass_limit() -> i64 {
 }
 
 /// Builds the index's segments from `heap` and publishes them, `desc` (the catalog's) first, as
-/// the pre-pass completes it; returns (heap tuples seen, rows indexed).
+/// the pre-pass completes it; returns (heap tuples seen, rows indexed). With workers planned for
+/// it (and `bitbm25.enable_parallel_build`), the scan is a parallel one; with none launched, or no
+/// DSM segment to give them, it is serial, as Postgres's own builds fall back.
 pub(crate) fn build(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo, desc: Descriptor) -> (f64, u64) {
+    // SAFETY: the build's IndexInfo.
+    let planned = unsafe { (*info).ii_ParallelWorkers };
+    let workers = if planned > 0 && crate::scale::ENABLE_PARALLEL_BUILD.get() { planned } else { 0 };
+    build_with(heap, index, info, desc, workers)
+}
+
+fn build_with(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo, desc: Descriptor, workers: i32) -> (f64, u64) {
+    let started = Instant::now();
     let desc = prepass(heap, index, info, desc);
     {
         let guard = structure_lock(index, true).expect("waited for");
         crate::descriptor::publish(index, &guard, &desc);
     }
+    if workers > 0 {
+        injection_point(c"bitbm25-parallel-build-after-prepass");
+    }
     // SAFETY: a plain read of the GUC (kilobytes).
-    let limit = unsafe { pg_sys::maintenance_work_mem } as usize * 1024;
+    let mem = unsafe { pg_sys::maintenance_work_mem } as usize * 1024;
     // SAFETY: the index's catalog row.
     let tablespace = unsafe { (*(*index.as_ptr()).rd_rel).reltablespace };
     let o = crate::options::from_relation(index);
+    let cap = o.max_merged_segment_kb.map(|kb| kb.saturating_mul(1024));
+    let desc = crate::descriptor::read_descriptor(index, &crate::page::meta::read_meta(index));
+    let scratch = scratch_dir(tablespace);
+    if workers > 0 {
+        match parallel_scan(heap, index, info, &desc, workers, &scratch.0, mem, o.target_segment_count) {
+            Some(Scanned::Files { state, heap_tuples, launched }) => {
+                finish(index, &state, mem, o.target_segment_count, cap, launched, started);
+                return (heap_tuples, state.rows);
+            }
+            Some(Scanned::Restart { paths }) => {
+                drop(scratch); // the participants' files: nothing of them was published
+                return restart(heap, index, info, &desc, &paths);
+            }
+            None => {} // no DSM segment or no worker launched: serially, below
+        }
+    }
     let mut state = State {
         index: index.as_ptr(),
         builder: None,
-        desc: crate::descriptor::read_descriptor(index, &crate::page::meta::read_meta(index)),
+        desc,
         types: crate::row::key_types(index),
-        limit,
+        limit: mem,
         cut_rows: o.target_segment_count.and_then(|t| row_cut(heap, t, 1)),
         builder_rows: 0,
-        dir: scratch_dir(tablespace),
+        dir: scratch.0.clone(),
+        prefix: "build-".into(),
         files: Vec::new(),
         rows: 0,
         tmp: PgMemoryContexts::new("bitbm25 build row"),
+        parallel: None,
     };
+    progress(PHASE_SCAN);
     // SAFETY: a build scan with our callback and its state.
-    let heap_tuples = unsafe { build_scan(heap, index, info, true, Some(callback), (&mut state as *mut State).cast()) };
+    let heap_tuples = unsafe { build_scan(heap, index, info, true, Some(callback), (&mut state as *mut State).cast(), std::ptr::null_mut()) };
     state.cut();
-    let segs = merge_files(&state, limit, o.target_segment_count, o.max_merged_segment_kb.map(|kb| kb.saturating_mul(1024)));
-    let _lock = structure_lock(index, true);
-    for (path, seg) in segs {
-        publish(index, &path, &seg);
-    }
+    finish(index, &state, mem, o.target_segment_count, cap, 0, started);
     (heap_tuples, state.rows)
+}
+
+/// Merges the build's files, publishes the segments left (checking they hold every row the scan
+/// added), and reports the build when it took at least `bitbm25.build_summary_min_duration`.
+/// `workers`: those launched; `started`: when the build began.
+fn finish(index: &PgRelation, state: &State, mem: usize, target: Option<u32>, cap: Option<u64>, workers: i32, started: Instant) {
+    progress(PHASE_MERGE);
+    let segs = merge_files(state, mem, target, cap);
+    let held: u64 = segs.iter().map(|(_, s)| s.info().rows).sum();
+    if held != state.rows {
+        crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("a bitbm25 build's segments hold {held} rows, its scan added {}", state.rows))
+            .hint("This is a bug in pg_bitbm25; please report it.")
+            .raise();
+    }
+    if workers > 0 {
+        injection_point(c"bitbm25-parallel-build-before-publish");
+    }
+    progress(PHASE_PUBLISH);
+    let _lock = structure_lock(index, true);
+    for (path, seg) in &segs {
+        publish(index, path, seg);
+    }
+    summary(started, state.rows, &segs, workers);
+}
+
+/// The build summary NOTICE (spec §2), for a build of at least `build_summary_min_duration`.
+fn summary(started: Instant, rows: u64, segs: &[(PathBuf, Segment)], workers: i32) {
+    let min = crate::scale::BUILD_SUMMARY_MIN_DURATION.get();
+    let took = started.elapsed();
+    if min < 0 || took.as_millis() < u128::from(min.unsigned_abs()) {
+        return;
+    }
+    let bytes: u64 = segs.iter().map(|(_, s)| s.info().bytes).sum();
+    let text = format!("bitbm25 build: {rows} rows, {} segments, {bytes} bytes, {workers} workers, {:.3} s", segs.len(), took.as_secs_f64());
+    #[cfg(any(test, feature = "pg_test"))]
+    {
+        *LAST_SUMMARY.lock().unwrap() = Some(text.clone());
+    }
+    pgrx::notice!("{text}");
+}
+
+/// Ruling R16's restart: a participant met a jsonb path the pre-pass's descriptor lacks, which a
+/// worker can't publish. The leader publishes the paths it reported, logs it (R32), and builds
+/// serially from the descriptor that leaves, whose own pre-pass only adds paths.
+fn restart(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo, desc: &Descriptor, paths: &[PathDesc]) -> (f64, u64) {
+    #[cfg(any(test, feature = "pg_test"))]
+    RESTARTS.fetch_add(1, Relaxed);
+    let shown = if paths.is_empty() {
+        "paths not recorded (the serial build finds them)".to_string()
+    } else {
+        crate::synonyms::field_names(index, &desc.with_paths(paths))[desc.field_count()..].join(", ")
+    };
+    let extended = if paths.is_empty() { desc.clone() } else { (*crate::descriptor::extend(index, paths)).clone() };
+    crate::diag::Diag::new("parallel-build-restarted", PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION, format!("bitbm25 parallel-build-restarted: {shown}"))
+        .detail("A participant of a parallel build met jsonb paths the pre-pass hadn't seen; the build ran again serially.")
+        .hint("Nothing to do: the index is whole.")
+        .log();
+    injection_point(c"bitbm25-parallel-build-restart");
+    build_with(heap, index, info, extended, 0)
 }
 
 /// Ruling R26's row cut for a build into `target` segments by `participants` scanners: a file
@@ -312,13 +455,13 @@ fn merge_files(state: &State, budget: usize, target: Option<u32>, cap: Option<u6
     let mut n = segs.len();
     let mut merge = |group: &[(PathBuf, Segment)]| -> (PathBuf, Segment) {
         let parts: Vec<Part> = group.iter().map(|(_, s)| Part::new(s.clone(), None)).collect();
-        let path = state.dir.0.join(format!("merge-{n}.seg"));
+        let path = state.dir.join(format!("merge-{n}.seg"));
         n += 1;
         let mut out = BufWriter::new(File::create(&path).unwrap_or_else(|e| crate::diag::raise_io(&format!("create {}", path.display()), e)));
         // A build merges whatever its budget: the engine's need grows with rows and the largest
         // term only, and a build that left segments unmerged would leave the work to VACUUM.
         let _ = budget;
-        match Merge::in_schema(Arc::new(state.desc.engine_schema()), parts).and_then(|m| m.scratch(&state.dir.0).interrupt(crate::diag::engine_interrupt).write_to(&mut out)) {
+        match Merge::in_schema(Arc::new(state.desc.engine_schema()), parts).and_then(|m| m.scratch(&state.dir).interrupt(crate::diag::engine_interrupt).write_to(&mut out)) {
             Ok(_) => {}
             Err(e) => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
         }
@@ -369,4 +512,344 @@ pub(crate) fn publish(index: &PgRelation, path: &PathBuf, seg: &Segment) {
     let entry = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
     swap(index, Delta::AddSegment { seg: entry.clone(), flushed: None, claims });
     crate::cache::seed(index, &entry, path); // the first query maps it, builds nothing
+}
+
+// ---- the parallel build (spec §2; rulings R15, R16) ----
+
+/// The shm_toc keys of a parallel build.
+const KEY_SHARED: u64 = 0xB17B_2500_0000_0001;
+const KEY_SCAN: u64 = 0xB17B_2500_0000_0002;
+const KEY_QUERY: u64 = 0xB17B_2500_0000_0003;
+const KEY_BUFFER_USAGE: u64 = 0xB17B_2500_0000_0004;
+const KEY_WAL_USAGE: u64 = 0xB17B_2500_0000_0005;
+
+/// Room for the jsonb paths a restart reports (R16); paths that don't fit are found again by the
+/// serial build, whose own scan extends the descriptor.
+const PATHS_BYTES: usize = 64 * 1024;
+
+/// What a parallel build's participants share, at the head of its DSM chunk. One `Slot` per
+/// participant follows, then the descriptor's bytes, the scratch directory's path, and the room
+/// for the paths a restart reports.
+#[repr(C)]
+struct BuildShared {
+    heap: pg_sys::Oid,
+    index: pg_sys::Oid,
+    concurrent: bool,
+    /// A participant's builder memory: maintenance_work_mem / participants.
+    budget: u64,
+    /// R26's row cut; 0 for none.
+    cut_rows: u64,
+    /// The leader's query id, its bits.
+    queryid: u64,
+    /// Set by the first participant to meet a jsonb path the descriptor lacks (R16).
+    restart: AtomicU32,
+    participants: u32,
+    /// Any worker's `ii_BrokenHotChain` (nbtsort's `brokenhotchain`).
+    broken_hot_chain: AtomicBool,
+    desc_len: u32,
+    scratch_len: u32,
+    paths_len: AtomicU32,
+}
+
+/// A participant's counts, stored once its scan ends.
+#[repr(C)]
+struct Slot {
+    rows: AtomicU64,
+    heap_tuples: AtomicU64, // an f64's bits
+}
+
+fn shared_len(participants: usize, desc: usize, scratch: usize) -> usize {
+    size_of::<BuildShared>() + participants * size_of::<Slot>() + desc + scratch + PATHS_BYTES
+}
+
+/// The shared state of a parallel build, in its DSM segment (valid until the leader destroys the
+/// parallel context, after every participant is done with it).
+#[derive(Clone, Copy)]
+struct Shared(*mut BuildShared);
+
+impl Shared {
+    fn head(&self) -> &BuildShared {
+        // SAFETY: a BuildShared the leader initialized before launching any worker.
+        unsafe { &*self.0 }
+    }
+
+    fn slot(&self, participant: usize) -> &Slot {
+        assert!(participant < self.head().participants as usize, "participant {participant} of {}", self.head().participants);
+        // SAFETY: the slots follow the head, one per participant, all initialized by the leader.
+        unsafe { &*self.0.add(1).cast::<Slot>().add(participant) }
+    }
+
+    /// The variable part: the descriptor, the scratch path, the reported paths.
+    fn bytes(&self) -> *mut u8 {
+        // SAFETY: within the chunk `shared_len` sized.
+        unsafe { self.0.add(1).cast::<Slot>().add(self.head().participants as usize).cast::<u8>() }
+    }
+
+    fn descriptor(&self) -> Descriptor {
+        // SAFETY: desc_len bytes the leader copied in.
+        Descriptor::decode(unsafe { std::slice::from_raw_parts(self.bytes(), self.head().desc_len as usize) })
+    }
+
+    fn scratch(&self) -> PathBuf {
+        use std::os::unix::ffi::OsStrExt;
+        let h = self.head();
+        // SAFETY: scratch_len bytes the leader copied in after the descriptor.
+        let bytes = unsafe { std::slice::from_raw_parts(self.bytes().add(h.desc_len as usize), h.scratch_len as usize) };
+        PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+    }
+
+    fn paths_area(&self) -> *mut u8 {
+        let h = self.head();
+        // SAFETY: PATHS_BYTES after the scratch path, within the chunk.
+        unsafe { self.bytes().add(h.desc_len as usize + h.scratch_len as usize) }
+    }
+
+    fn restarting(&self) -> bool {
+        self.head().restart.load(Acquire) != 0
+    }
+
+    /// R16: the build restarts serially. The first participant to get here records `new` (as a
+    /// descriptor holding only them) for the leader to publish; the others' paths the serial build
+    /// finds itself.
+    fn restart(&self, desc: &Descriptor, new: &[PathDesc]) {
+        if self.head().restart.compare_exchange(0, 1, AcqRel, Acquire).is_err() {
+            return;
+        }
+        let bytes = Descriptor { paths: new.to_vec(), ..desc.clone() }.encode();
+        if bytes.len() <= PATHS_BYTES {
+            // SAFETY: PATHS_BYTES of room that only the participant that set the flag writes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.paths_area(), bytes.len()) };
+            self.head().paths_len.store(u32::try_from(bytes.len()).expect("PATHS_BYTES fits u32"), Release);
+        }
+    }
+
+    /// The paths the restart recorded (none if they didn't fit).
+    fn reported(&self) -> Vec<PathDesc> {
+        let n = self.head().paths_len.load(Acquire) as usize;
+        if n == 0 {
+            return Vec::new();
+        }
+        // SAFETY: n bytes the restarting participant wrote before storing n.
+        Descriptor::decode(unsafe { std::slice::from_raw_parts(self.paths_area(), n) }).paths
+    }
+}
+
+/// What a parallel scan leaves.
+enum Scanned {
+    /// The participants' files, listed (R15), in a State the leader merges; with the heap tuples
+    /// all participants saw and the workers launched.
+    Files { state: State, heap_tuples: f64, launched: i32 },
+    /// A participant met jsonb paths the descriptor lacks (R16): these, or none if they didn't fit.
+    Restart { paths: Vec<PathDesc> },
+}
+
+/// `shm_toc_estimate_chunk`.
+fn estimate_chunk(e: &mut pg_sys::shm_toc_estimator, bytes: usize) {
+    let align = pg_sys::ALIGNOF_BUFFER as usize;
+    e.space_for_chunks = e.space_for_chunks.checked_add(bytes.div_ceil(align) * align).expect("a DSM estimate fits usize");
+}
+
+/// The build's heap scan, run by the leader and `workers` planned workers over a parallel scan
+/// (spec §2, as `_bt_begin_parallel`): `Files` or `Restart` once every participant is done and the
+/// parallel context is gone, or None when no DSM segment or no worker could be had (the caller
+/// builds serially). `desc` is the published descriptor, `scratch` the leader's directory.
+#[allow(clippy::unnecessary_cast)] // the query id is int64 on 18, uint64 on 17
+fn parallel_scan(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo, desc: &Descriptor, workers: i32, scratch: &Path, mem: usize, target: Option<u32>) -> Option<Scanned> {
+    use std::os::unix::ffi::OsStrExt;
+    let participants = u32::try_from(workers).expect("workers > 0") + 1;
+    let desc_bytes = desc.encode();
+    let scratch_bytes = scratch.as_os_str().as_bytes();
+    let len = shared_len(participants as usize, desc_bytes.len(), scratch_bytes.len());
+    // SAFETY: the sequence `_bt_begin_parallel` and `_bt_end_parallel` run, on the leader's open
+    // heap and index; every pointer below is into the DSM segment InitializeParallelDSM made.
+    unsafe {
+        let concurrent = (*info).ii_Concurrent;
+        pg_sys::EnterParallelMode();
+        let pcxt = pg_sys::CreateParallelContext(c"pg_bitbm25".as_ptr(), c"bitbm25_parallel_build_main".as_ptr(), workers);
+        // the build's snapshot: SnapshotAny, or under CREATE INDEX CONCURRENTLY a registered MVCC one
+        let snapshot = if concurrent { pg_sys::RegisterSnapshot(pg_sys::GetTransactionSnapshot()) } else { &raw mut pg_sys::SnapshotAnyData };
+        let close = |pcxt: *mut pg_sys::ParallelContext| {
+            if concurrent {
+                pg_sys::UnregisterSnapshot(snapshot);
+            }
+            pg_sys::DestroyParallelContext(pcxt);
+            pg_sys::ExitParallelMode();
+        };
+        let scan_len = pg_sys::table_parallelscan_estimate(heap, snapshot);
+        let query = (!pg_sys::debug_query_string.is_null()).then(|| std::ffi::CStr::from_ptr(pg_sys::debug_query_string).to_bytes_with_nul());
+        let n = usize::try_from(workers).expect("workers > 0");
+        let e = &mut (*pcxt).estimator;
+        for bytes in [len, scan_len, n * size_of::<pg_sys::BufferUsage>(), n * size_of::<pg_sys::WalUsage>()] {
+            estimate_chunk(e, bytes);
+        }
+        e.number_of_keys += 4;
+        if let Some(q) = query {
+            estimate_chunk(e, q.len());
+            e.number_of_keys += 1;
+        }
+        pg_sys::InitializeParallelDSM(pcxt);
+        if (*pcxt).seg.is_null() {
+            close(pcxt);
+            return None;
+        }
+        let toc = (*pcxt).toc;
+        let head = pg_sys::shm_toc_allocate(toc, len).cast::<BuildShared>();
+        head.write(BuildShared {
+            heap: (*heap).rd_id,
+            index: index.oid(),
+            concurrent,
+            budget: (mem / participants as usize) as u64,
+            cut_rows: target.and_then(|t| row_cut(heap, t, participants)).unwrap_or(0),
+            queryid: pg_sys::pgstat_get_my_query_id() as u64,
+            restart: AtomicU32::new(0),
+            participants,
+            broken_hot_chain: AtomicBool::new(false),
+            desc_len: u32::try_from(desc_bytes.len()).expect("a descriptor under 4 GB"),
+            scratch_len: u32::try_from(scratch_bytes.len()).expect("a path under 4 GB"),
+            paths_len: AtomicU32::new(0),
+        });
+        for i in 0..participants as usize {
+            head.add(1).cast::<Slot>().add(i).write(Slot { rows: AtomicU64::new(0), heap_tuples: AtomicU64::new(0) });
+        }
+        let shared = Shared(head);
+        std::ptr::copy_nonoverlapping(desc_bytes.as_ptr(), shared.bytes(), desc_bytes.len());
+        std::ptr::copy_nonoverlapping(scratch_bytes.as_ptr(), shared.bytes().add(desc_bytes.len()), scratch_bytes.len());
+        pg_sys::shm_toc_insert(toc, KEY_SHARED, head.cast());
+        let pscan = pg_sys::shm_toc_allocate(toc, scan_len).cast::<pg_sys::ParallelTableScanDescData>();
+        pg_sys::table_parallelscan_initialize(heap, pscan, snapshot);
+        pg_sys::shm_toc_insert(toc, KEY_SCAN, pscan.cast());
+        if let Some(q) = query {
+            let p = pg_sys::shm_toc_allocate(toc, q.len());
+            std::ptr::copy_nonoverlapping(q.as_ptr(), p.cast::<u8>(), q.len());
+            pg_sys::shm_toc_insert(toc, KEY_QUERY, p);
+        }
+        let buffer = pg_sys::shm_toc_allocate(toc, n * size_of::<pg_sys::BufferUsage>()).cast::<pg_sys::BufferUsage>();
+        pg_sys::shm_toc_insert(toc, KEY_BUFFER_USAGE, buffer.cast());
+        let wal = pg_sys::shm_toc_allocate(toc, n * size_of::<pg_sys::WalUsage>()).cast::<pg_sys::WalUsage>();
+        pg_sys::shm_toc_insert(toc, KEY_WAL_USAGE, wal.cast());
+        pg_sys::LaunchParallelWorkers(pcxt);
+        let launched = (*pcxt).nworkers_launched;
+        #[cfg(any(test, feature = "pg_test"))]
+        WORKERS_LAUNCHED.store(u64::try_from(launched).unwrap_or(0), Relaxed);
+        if launched == 0 {
+            pg_sys::WaitForParallelWorkersToFinish(pcxt);
+            close(pcxt);
+            return None;
+        }
+        // the leader scans too (it sets and obeys the restart flag as a worker does)
+        progress(PHASE_SCAN);
+        let mut state = participate(heap, index, info, shared, pscan, 0, true);
+        pg_sys::WaitForParallelWorkersToFinish(pcxt);
+        for i in 0..usize::try_from(launched).expect("launched >= 0") {
+            pg_sys::InstrAccumParallelQuery(buffer.add(i), wal.add(i));
+        }
+        if shared.head().broken_hot_chain.load(Acquire) {
+            (*info).ii_BrokenHotChain = true;
+        }
+        let restart = shared.restarting().then(|| shared.reported());
+        let (mut rows, mut heap_tuples) = (0u64, 0f64);
+        for i in 0..participants as usize {
+            rows += shared.slot(i).rows.load(Acquire);
+            heap_tuples += f64::from_bits(shared.slot(i).heap_tuples.load(Acquire));
+        }
+        close(pcxt);
+        if let Some(paths) = restart {
+            return Some(Scanned::Restart { paths });
+        }
+        (state.files, state.rows) = (participant_files(scratch), rows);
+        Some(Scanned::Files { state, heap_tuples, launched })
+    }
+}
+
+/// One participant's share of a parallel build: the build callback over the blocks the shared
+/// scan hands it, cutting `p<participant>-<n>.seg` files at its budget into the leader's scratch
+/// directory (R15), its counts into its slot. The State it returns no longer points at `shared`.
+unsafe fn participate(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo, shared: Shared, pscan: pg_sys::ParallelTableScanDesc, participant: usize, report: bool) -> State {
+    let h = shared.head();
+    let mut state = State {
+        index: index.as_ptr(),
+        builder: None,
+        desc: Arc::new(shared.descriptor()),
+        types: crate::row::key_types(index),
+        limit: usize::try_from(h.budget).expect("a budget under maintenance_work_mem"),
+        cut_rows: (h.cut_rows > 0).then_some(h.cut_rows),
+        builder_rows: 0,
+        dir: shared.scratch(),
+        prefix: format!("p{participant}-"),
+        files: Vec::new(),
+        rows: 0,
+        tmp: PgMemoryContexts::new("bitbm25 build row"),
+        parallel: Some(shared),
+    };
+    // SAFETY: the shared parallel scan (which the build scan ends), our callback and its state.
+    let heap_tuples = unsafe {
+        let scan = pg_sys::table_beginscan_parallel(heap, pscan);
+        build_scan(heap, index, info, report, Some(callback), (&mut state as *mut State).cast(), scan)
+    };
+    if !shared.restarting() {
+        state.cut();
+    }
+    let slot = shared.slot(participant);
+    slot.rows.store(state.rows, Release);
+    slot.heap_tuples.store(heap_tuples.to_bits(), Release);
+    state.parallel = None;
+    state
+}
+
+/// The participants' files in the scratch directory (R15), by participant, then number. Any other
+/// name is no participant's (the row check after the merge catches a file missing).
+fn participant_files(dir: &Path) -> Vec<PathBuf> {
+    let key = |name: &str| -> Option<(u32, u64)> {
+        let (p, n) = name.strip_prefix('p')?.strip_suffix(".seg")?.split_once('-')?;
+        Some((p.parse().ok()?, n.parse().ok()?))
+    };
+    let mut files = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap_or_else(|e| crate::diag::raise_io(&format!("list {}", dir.display()), e)) {
+        let e = e.unwrap_or_else(|e| crate::diag::raise_io(&format!("list {}", dir.display()), e));
+        if let Some(k) = e.file_name().to_str().and_then(key) {
+            files.push((k, e.path()));
+        }
+    }
+    files.sort();
+    files.into_iter().map(|(_, p)| p).collect()
+}
+
+/// A parallel build's worker (`CreateParallelContext`'s entry point), as `_bt_parallel_build_main`:
+/// it opens the heap and index with the locks the leader holds, scans its share of the heap into
+/// files in the leader's scratch directory, and reports its counts. It publishes nothing.
+#[pg_guard]
+#[no_mangle]
+#[allow(clippy::unnecessary_cast)] // the query id is int64 on 18, uint64 on 17
+pub unsafe extern "C-unwind" fn bitbm25_parallel_build_main(_seg: *mut pg_sys::dsm_segment, toc: *mut pg_sys::shm_toc) {
+    // SAFETY: the toc the leader filled; the relations it holds open and locked.
+    unsafe {
+        let query = pg_sys::shm_toc_lookup(toc, KEY_QUERY, true);
+        pg_sys::debug_query_string = query.cast();
+        pg_sys::pgstat_report_activity(pg_sys::BackendState::STATE_RUNNING, query.cast());
+        let shared = Shared(pg_sys::shm_toc_lookup(toc, KEY_SHARED, false).cast());
+        let h = shared.head();
+        let (heap_lock, index_lock) = if h.concurrent {
+            (pg_sys::ShareUpdateExclusiveLock, pg_sys::RowExclusiveLock)
+        } else {
+            (pg_sys::ShareLock, pg_sys::AccessExclusiveLock)
+        };
+        pg_sys::pgstat_report_query_id(h.queryid as _, false);
+        let heap = pg_sys::table_open(h.heap, heap_lock as pg_sys::LOCKMODE);
+        let index_rel = pg_sys::index_open(h.index, index_lock as pg_sys::LOCKMODE);
+        pg_sys::InstrStartParallelQuery();
+        let info = pg_sys::BuildIndexInfo(index_rel);
+        (*info).ii_Concurrent = h.concurrent;
+        let worker = usize::try_from(pg_sys::ParallelWorkerNumber).expect("a parallel worker");
+        let pscan = pg_sys::shm_toc_lookup(toc, KEY_SCAN, false).cast();
+        let index = PgRelation::from_pg(index_rel);
+        drop(participate(heap, &index, info, shared, pscan, worker + 1, false));
+        if (*info).ii_BrokenHotChain {
+            h.broken_hot_chain.store(true, Release);
+        }
+        let buffer = pg_sys::shm_toc_lookup(toc, KEY_BUFFER_USAGE, false).cast::<pg_sys::BufferUsage>();
+        let wal = pg_sys::shm_toc_lookup(toc, KEY_WAL_USAGE, false).cast::<pg_sys::WalUsage>();
+        pg_sys::InstrEndParallelQuery(buffer.add(worker), wal.add(worker));
+        pg_sys::index_close(index_rel, index_lock as pg_sys::LOCKMODE);
+        pg_sys::table_close(heap, heap_lock as pg_sys::LOCKMODE);
+    }
 }

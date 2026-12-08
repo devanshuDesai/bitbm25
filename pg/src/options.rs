@@ -638,12 +638,8 @@ pub(crate) fn invalid_option(name: &str, value: &str, valid: &str) -> ! {
         .raise()
 }
 
-/// A TIN option or value this round doesn't support.
-pub(crate) fn unsupported_option(what: &str) -> ! {
-    unsupported_option_hint(what, "Leave the option out; the docs page lists the supported options and values.")
-}
-
-fn unsupported_option_hint(what: &str, hint: &str) -> ! {
+/// A TIN option or value this round doesn't support, with what to do instead.
+fn unsupported_option(what: &str, hint: &str) -> ! {
     Diag::new("option-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("{what} is not supported yet")).hint(hint).raise()
 }
 
@@ -653,7 +649,7 @@ check!(check_gaps, |v| if !matches!(v, "collapse" | "preserve") {
 check!(check_bool_text, |v| if parse_bool(v).is_none() {
     invalid_option("positions", v, "true and false")
 });
-check!(refuse_2, |_v| unsupported_option_hint(
+check!(refuse_2, |_v| unsupported_option(
     "index option initial_segment_count",
     "Use target_segment_count instead: it sets the segments a build makes, and merges never leave fewer."
 ));

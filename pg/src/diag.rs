@@ -111,6 +111,15 @@ impl Diag {
     /// fields as `raise` gives them. A NOTICE returns, so the context callback `raise` leaves for
     /// the catching frame to unlink is unlinked here, after the report.
     pub(crate) fn notice(self) {
+        self.emit(PgLogLevel::NOTICE)
+    }
+
+    /// Reported at LOG, to the server log only: an event worth a line there, not an error.
+    pub(crate) fn log(self) {
+        self.emit(PgLogLevel::LOG)
+    }
+
+    fn emit(self, level: PgLogLevel) {
         let hint = match &self.hint {
             Some(h) => format!("{}  See bitbm25 error {}.", h.trim_end_matches('.').to_string() + ".", self.id),
             None => format!("See bitbm25 error {}.", self.id),
@@ -125,7 +134,7 @@ impl Diag {
             // SAFETY: as in `raise`.
             unsafe { push_extra(self.detail_log, self.relation, self.query) };
         }
-        report.report(PgLogLevel::NOTICE);
+        report.report(level);
         // SAFETY: as above.
         unsafe { pg_sys::error_context_stack = saved };
     }

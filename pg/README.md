@@ -202,6 +202,15 @@ every 1/T of the planner's row estimate, then merges the files into T groups of 
 an estimate far too high (run `ANALYZE`) can leave fewer, and `max_merged_segment_size` more,
 since no merge's inputs pass it. Results never depend on either option.
 
+`CREATE INDEX` and `REINDEX` use the parallel workers Postgres plans for them
+(`max_parallel_maintenance_workers`, or the table's `parallel_workers`): the leader and each worker
+scan part of the table into scratch files under `maintenance_work_mem` divided among them, and the
+leader merges and publishes them once; `bitbm25.enable_parallel_build = off` builds serially. A build
+that takes at least `bitbm25.build_summary_min_duration` (default 1 minute; -1 never) ends with
+`NOTICE: bitbm25 build: <rows> rows, <segments> segments, <bytes> bytes, <workers> workers, <seconds> s`,
+and `pg_stat_progress_create_index` names its phases (scanning table, merging segments, publishing
+segments).
+
 ### Analysis options
 
 Every analysis option is an index option (`WITH (...)`, a default for every text field) and a text

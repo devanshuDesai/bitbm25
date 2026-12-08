@@ -29,12 +29,14 @@ pub(crate) fn bitbm25_handler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<pg_sys
     am.amclusterable = false;
     am.ampredlocks = false;
     am.amcanparallel = false;
+    am.amcanbuildparallel = true;
     am.amcaninclude = false;
     am.amusemaintenanceworkmem = true;
     am.amkeytype = pg_sys::InvalidOid;
 
     am.ambuild = Some(ambuild);
     am.ambuildempty = Some(ambuildempty);
+    am.ambuildphasename = Some(crate::build::ambuildphasename);
     am.aminsert = Some(aminsert);
     am.ambulkdelete = Some(ambulkdelete);
     am.amvacuumcleanup = Some(amvacuumcleanup);

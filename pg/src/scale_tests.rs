@@ -1,6 +1,6 @@
-//! Tests of execution and scale (piece 5): the maintenance options (Task B1). A pg_test runs in one
-//! transaction, where VACUUM can't: flushes and merges go through `pending::flush_all` and
-//! `vacuum::cleanup` directly (`cleanup` below).
+//! Tests of execution and scale (piece 5): the maintenance options (Task B1) and parallel builds
+//! (Task B5). A pg_test runs in one transaction, where VACUUM can't: flushes and merges go through
+//! `pending::flush_all` and `vacuum::cleanup` directly (`cleanup` below).
 
 use pgrx::prelude::*;
 
@@ -109,7 +109,8 @@ mod tests {
     fn build_into_target_segments() {
         table("t");
         insert_len("t", 0, 20_000, 13, 400);
-        Spi::run("ANALYZE t").unwrap();
+        // serial builds: the file counts are one scanner's (parallel_build_target_count has workers)
+        Spi::run("ANALYZE t; SET max_parallel_maintenance_workers = 0").unwrap();
         for (mem, files) in [("1MB", None), ("64MB", Some(4))] {
             Spi::run(&format!("SET maintenance_work_mem = '{mem}'")).unwrap();
             crate::build::FILES.store(0, Relaxed);
@@ -240,5 +241,159 @@ mod tests {
         let f = fields("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (initial_segment_count = 4)");
         assert_eq!((f[0].as_str(), f[1].as_str()), ("0A000", "index option initial_segment_count is not supported yet"), "{f:?}");
         assert!(f[3].contains("target_segment_count") && f[3].ends_with("See bitbm25 error option-unsupported."), "{f:?}");
+    }
+
+    // ---- Task B5: parallel builds ----
+
+    /// `name (id int, title text, body text, n int, meta jsonb)` with `rows` rows and the table's
+    /// `parallel_workers` 2; with `paths_after`, rows past it bring jsonb keys `k0`..`k4` too.
+    fn wide(name: &str, rows: usize, paths_after: Option<usize>) {
+        let extra = paths_after.map_or(String::new(), |p| format!(" || CASE WHEN i > {p} THEN jsonb_build_object('k' || (i % 5), 'v' || (i % 11)) ELSE '{{}}'::jsonb END"));
+        Spi::run(&format!(
+            "CREATE TABLE {name} (id int, title text, body text, n int, meta jsonb);
+             INSERT INTO {name} SELECT i, 'w' || (i % 50) || ' w' || (i % 13),
+                 (SELECT string_agg('t' || ((i::bigint * k * 7919 + k * k) % 300), ' ') FROM generate_series(1, 3 + i % 20) k),
+                 i % 1000,
+                 jsonb_build_object('color', (ARRAY['red', 'green', 'blue'])[1 + i % 3], 'size', i % 7){extra}
+             FROM generate_series(1, {rows}) i;
+             ALTER TABLE {name} SET (parallel_workers = 2)"
+        ))
+        .unwrap();
+    }
+
+    fn wide_index(name: &str, with: &str) {
+        Spi::run(&format!("CREATE INDEX {name}_idx ON {name} USING bitbm25 (title, body, n, meta) WITH ({WS}, positions = true{with})")).unwrap();
+    }
+
+    /// 40 queries over `wide`'s columns: OR, AND, phrases (two words of a row's body), `n`
+    /// filters, `meta` paths.
+    fn wide_queries() -> Vec<String> {
+        let mut q = Vec::new();
+        for i in 0..8u64 {
+            let (a, b) = (i * 37 % 300, i * 91 % 300 + 1);
+            let r = i * 1000 + 17; // its body starts with these two words
+            let (p1, p2) = ((r * 7919 + 1) % 300, (r * 2 * 7919 + 4) % 300);
+            q.push(format!("body ==> 't{a} OR t{b}'"));
+            q.push(format!("body ==> 't{a} AND t{b}'"));
+            q.push(format!("body ==> '\"t{p1} t{p2}\"'"));
+            q.push(format!("body ==> 't{a} OR t{b}' AND n < {}", 100 + i * 100));
+            q.push(format!("title ==> 'w{}' AND meta->>'color' ==> '{}'", i * 6, ["red", "green", "blue"][i as usize % 3]));
+        }
+        q
+    }
+
+    /// Every matching row's (id, score bits) of `cond` on `table`.
+    fn scored_where(table: &str, cond: &str) -> BTreeMap<i32, u32> {
+        let sql = format!("SELECT id, bitbm25.score(ctid) FROM {table} WHERE {cond}");
+        Spi::connect(|c| c.select(&sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap().to_bits())).collect())
+    }
+
+    /// Both tables answer `queries` alike, and most of them match something.
+    fn same_answers(a: &str, b: &str, queries: &[String]) {
+        let mut matched = 0;
+        for q in queries {
+            let (x, y) = (scored_where(a, q), scored_where(b, q));
+            assert_eq!(x, y, "{q}");
+            matched += usize::from(!x.is_empty());
+        }
+        assert!(matched * 4 >= queries.len() * 3, "only {matched} of {} queries match", queries.len());
+    }
+
+    /// The summary NOTICE of the last build, taken.
+    fn summary() -> Option<String> {
+        crate::build::LAST_SUMMARY.lock().unwrap().take()
+    }
+
+    fn desc_of(index: &str) -> std::sync::Arc<crate::descriptor::Descriptor> {
+        let r = open_named(index);
+        crate::descriptor::read_descriptor(&r, &crate::page::meta::read_meta(&r))
+    }
+
+    /// A parallel build (two workers and the leader) answers as a serial one: 40 queries' rows and
+    /// score bits equal; its summary NOTICE names the workers.
+    #[pg_test]
+    fn parallel_build_equals_serial() {
+        wide("b", 30_000, None);
+        Spi::run("CREATE TABLE s AS SELECT * FROM b; ANALYZE b; ANALYZE s").unwrap();
+        Spi::run("SET maintenance_work_mem = '96MB'; SET bitbm25.build_summary_min_duration = 0; SET max_parallel_maintenance_workers = 2").unwrap();
+        summary();
+        crate::build::WORKERS_LAUNCHED.store(0, Relaxed);
+        wide_index("b", "");
+        assert_eq!(crate::build::WORKERS_LAUNCHED.load(Relaxed), 2);
+        let notice = summary().expect("a summary");
+        assert!(notice.starts_with("bitbm25 build: 30000 rows, ") && notice.contains(", 2 workers, ") && notice.ends_with(" s"), "{notice}");
+        Spi::run("SET max_parallel_maintenance_workers = 0").unwrap();
+        crate::build::WORKERS_LAUNCHED.store(0, Relaxed);
+        wide_index("s", "");
+        assert_eq!(crate::build::WORKERS_LAUNCHED.load(Relaxed), 0, "built serially");
+        assert!(summary().expect("a summary").contains(", 0 workers, "));
+        assert_eq!(manifest_of("b_idx").segments.iter().map(|s| s.rows).sum::<u64>(), 30_000);
+        same_answers("b", "s", &wide_queries());
+    }
+
+    /// `target_segment_count` holds in a parallel build: the participants' files are dealt into
+    /// that many segments. `bitbm25.enable_parallel_build = off` builds serially whatever Postgres
+    /// planned.
+    #[pg_test]
+    fn parallel_build_target_count() {
+        wide("b", 30_000, None);
+        Spi::run("ANALYZE b; SET maintenance_work_mem = '96MB'; SET max_parallel_maintenance_workers = 2").unwrap();
+        for (switch, launched) in [("on", 2), ("off", 0)] {
+            Spi::run(&format!("SET bitbm25.enable_parallel_build = {switch}")).unwrap();
+            crate::build::WORKERS_LAUNCHED.store(0, Relaxed);
+            wide_index("b", ", target_segment_count = 3");
+            assert_eq!(crate::build::WORKERS_LAUNCHED.load(Relaxed), launched, "enable_parallel_build = {switch}");
+            assert_eq!(segments("b_idx"), 3, "enable_parallel_build = {switch}");
+            assert_eq!(manifest_of("b_idx").segments.iter().map(|s| s.rows).sum::<u64>(), 30_000);
+            Spi::run("DROP INDEX b_idx").unwrap();
+        }
+    }
+
+    /// A participant that meets jsonb paths the pre-pass didn't see (it saw 100 rows) restarts the
+    /// build serially (R16): the index ends with the serial build's paths and answers.
+    #[pg_test]
+    fn parallel_build_restart() {
+        wide("b", 30_000, Some(100));
+        Spi::run("CREATE TABLE s AS SELECT * FROM b; ANALYZE b; ANALYZE s; SET maintenance_work_mem = '96MB'").unwrap();
+        crate::build::TEST_PREPASS_ROWS.store(100, Relaxed);
+        Spi::run("SET max_parallel_maintenance_workers = 2").unwrap();
+        crate::build::WORKERS_LAUNCHED.store(0, Relaxed);
+        let restarts = crate::build::RESTARTS.load(Relaxed);
+        wide_index("b", "");
+        assert_eq!(crate::build::WORKERS_LAUNCHED.load(Relaxed), 2);
+        assert_eq!(crate::build::RESTARTS.load(Relaxed), restarts + 1, "restarted once");
+        Spi::run("SET max_parallel_maintenance_workers = 0").unwrap();
+        wide_index("s", "");
+        crate::build::TEST_PREPASS_ROWS.store(-1, Relaxed);
+        let paths = |index: &str| -> std::collections::BTreeSet<String> { desc_of(index).paths.iter().map(|p| format!("{p:?}")).collect() };
+        assert_eq!(paths("b_idx"), paths("s_idx"));
+        let names: std::collections::BTreeSet<String> = desc_of("b_idx").paths.iter().map(|p| p.path.join(".")).collect();
+        assert_eq!(names, ["color", "k0", "k1", "k2", "k3", "k4", "size"].map(String::from).into());
+        assert_eq!(manifest_of("b_idx").segments.iter().map(|s| s.rows).sum::<u64>(), 30_000);
+        let mut queries = wide_queries();
+        queries.extend((0..5).map(|k| format!("meta->>'k{k}' ==> 'v{}'", k * 2 + 1)));
+        same_answers("b", "s", &queries);
+    }
+
+    /// By default (one minute) a short build says nothing.
+    #[pg_test]
+    fn build_summary_default_quiet() {
+        assert_eq!(Spi::get_one::<String>("SHOW bitbm25.build_summary_min_duration").unwrap().as_deref(), Some("1min"));
+        table("t");
+        insert("t", 0, 1_000, 5);
+        summary();
+        Spi::run(&format!("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH ({WS})")).unwrap();
+        assert_eq!(summary(), None);
+    }
+
+    /// `pg_stat_progress_create_index` names the build's subphases.
+    #[pg_test]
+    fn phase_names() {
+        for (n, name) in [(1, "initializing"), (2, "scanning table"), (3, "merging segments"), (4, "publishing segments")] {
+            let got = Spi::get_one::<String>(&format!("SELECT pg_indexam_progress_phasename((SELECT oid FROM pg_am WHERE amname = 'bitbm25'), {n})")).unwrap();
+            assert_eq!(got.as_deref(), Some(name), "phase {n}");
+        }
+        let past = Spi::get_one::<String>("SELECT pg_indexam_progress_phasename((SELECT oid FROM pg_am WHERE amname = 'bitbm25'), 5)").unwrap();
+        assert_eq!(past, None);
     }
 }
