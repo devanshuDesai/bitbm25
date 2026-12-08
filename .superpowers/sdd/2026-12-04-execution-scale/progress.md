@@ -106,3 +106,52 @@ Executor: inline, one session; tasks B1 and B5 only (lead ruling 14), then the i
   10 pairs favour head, so the first 1.0057 is noise. Nothing on this branch touches the probe-off
   query path: B1 adds two reloptions to the decode, and B5 adds two GUCs and the build path. Gate
   passes.
+
+## Part D, moved up to piece-es-b (lead decision 15)
+
+### D1: Concurrent builds and a logical subscriber — done
+
+- `pg/t/042_concurrently.pl` (29 assertions). The table has 30,000 rows with `parallel_workers = 2`.
+  Two writers run at least 20 s and until the builds finish; each round inserts 10 rows, rewrites
+  the text of 5 (not HOT), bumps an unindexed column on 5 (HOT) and deletes 5. Meanwhile:
+  - `CREATE INDEX CONCURRENTLY` with 0 workers, then `REINDEX INDEX CONCURRENTLY` with 2;
+  - a second index built the other way round.
+  Each build asserts its summary NOTICE (`0 workers` / `2 workers`) and that writer rows committed
+  while it ran. Both indexes are valid with no leftover `_ccnew` copy, and `verify` passes. 50 queries
+  equal a fresh index built after the writes, before and after VACUUM. Then the switchover:
+  - a session prepares a statement on the old index;
+  - the new index is built `retired` and left out of planning;
+  - one transaction flips both; plans and the prepared statement move to the new index;
+  - the old index is dropped concurrently, and the statement answers as before.
+- `pg/t/041_logical_subscriber.pl` (23 assertions). Publisher and subscriber have their own bitbm25
+  indexes; the subscriber's exist before the initial copy. Two tables: `d` with a primary key, and
+  `f` with `REPLICA IDENTITY FULL` and no key, which the apply worker finds by scanning. Four rounds
+  of inserts, text updates, HOT updates and deletes. In each round, before and after VACUUM on the
+  subscriber, 50 queries per table equal the publisher's. The subscriber's pending list flushed again
+  and again, and `verify` passes.
+- `pg/README.md` gains the section "Rebuilding without downtime", listed in `pg/docs/llms.txt`.
+- RED: nothing was missing. t/042 passed on its first run. t/041's first run failed 4 assertions,
+  all in its own sanity check: two queries named words the rounds hadn't written yet. Every
+  subscriber-against-publisher comparison passed. As decision 15 expected, these are TAP coverage of
+  behaviour B5 and `retired` already had; no bug found.
+- GREEN: `./check.sh 18` passed: pgrx 604/604, isolation 9/9, TAP 463/463 (25 files). Its first run
+  failed `every_function_has_page`, because `llms.txt` must list every README section; the line was
+  added. `./check.sh 17` passed: pgrx 603/603, isolation 9/9, TAP 463/463.
+- Ruling: both tests compare match sets (each query's count and an md5 of its ordered ids), not
+  scores. A concurrent build's and a subscriber's segments count deleted rows in BM25 statistics
+  until VACUUM rewrites them, so their scores legitimately differ from a fresh index's or the
+  publisher's. — cost if wrong: a scoring-only difference would pass these tests (the pg tests
+  cover scores).
+- Ruling: t/042 queries one index at a time by retiring the others, and asserts EXPLAIN's `Index:`.
+  Two live indexes on one column are chosen by pages and then oid, or refused when their settings
+  differ. — cost if wrong: none.
+- Ruling: the README's switchover builds the new index `WITH (retired = true)` and flips both in one
+  transaction, rather than the plan's order (create, retire the old, drop). Two live indexes with
+  different field settings make `==>` raise `index-settings-conflict` in between. The README's
+  existing paragraph already said this and moves into the new section; a rebuild of the same
+  definition is `REINDEX INDEX CONCURRENTLY`. — cost if wrong: none.
+- Ruling: B5 left two stale lines under "Limits this round": "Builds and scans are single-threaded"
+  and "Untested: logical replication". Fixed here. — cost if wrong: none.
+- Ruling: t/041's `REPLICA IDENTITY FULL` table is beyond the plan. A bitbm25 index has no
+  `amgettuple`, so it is never the apply worker's lookup index; the table shows rows found by
+  scanning are maintained too. — cost if wrong: none.

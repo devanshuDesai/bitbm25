@@ -340,13 +340,8 @@ Covered columns are index columns, so an `UPDATE` that changes one is never HOT.
 | Class | Examples | Cost when unused | Switch | Turning it on or off |
 |---|---|---|---|---|
 | **Query-only** | phrases on an index with positions, wildcards, fuzzy, boosts, `AT LEAST`, highlighting, `tokenize` | none: no stored bytes, no hot-path branch | none | nothing to do |
-| **Storage** | positions, covered columns, extra text fields, jsonb sub-fields, n-grams and other analysis, a separate search analyzer, per-field k1/b | none for indexes that don't declare it: absent sections are absent, and a one-field index without positions or columns stores and reads today's bytes | the index definition (columns, opclass parameters, `WITH` options) | a new index definition, switched over with no error window by the procedure below, or `REINDEX` |
+| **Storage** | positions, covered columns, extra text fields, jsonb sub-fields, n-grams and other analysis, a separate search analyzer, per-field k1/b | none for indexes that don't declare it: absent sections are absent, and a one-field index without positions or columns stores and reads today's bytes | the index definition (columns, opclass parameters, `WITH` options) | a new index definition, switched over with no error window ([Rebuilding without downtime](#rebuilding-without-downtime)), or `REINDEX` |
 | **Execution** | matcher scan, opt-in elision, query-time k1/b, parallel scan, fuzzy transposition cost | some, whenever enabled (the transposition cost: none, but it changes which rows a fuzzy term matches) | a GUC (`bitbm25.enable_matcher_scan`, `bitbm25.fuzzy_transposition_cost`, ...), settable per session, role or database; once the library is loaded (a backend's first bitbm25 index), the `bitbm25.` prefix is reserved and a misspelt setting is an error (set before that, Postgres warns at load and drops it; `session_preload_libraries = 'pg_bitbm25'` loads it at connection) | `SET`/`ALTER ... SET`; no rebuild |
-
-`retired = true` (settable with `ALTER INDEX ... SET`, no rebuild) takes an index out of planning,
-so the switchover never has two conflicting indexes live: create the new index concurrently
-`WITH (retired = true)`, then in one transaction set `retired = false` on the new one and
-`retired = true` on the old one, then drop the old one concurrently.
 
 What positions cost, measured on synthetic-500000 (500,000 rows) against an index without them:
 the index is 92.4 MB instead of 59.2 MB (+56%), and builds in 9.7 to 13.9 s instead of 8.9 to
@@ -367,6 +362,33 @@ of a plan. Using it (instructions per top-10 statement, against the plain query)
 Wall clock, one client: `title ==> 'x' OR body ==> 'x'` takes 1.8 ms on one index over both
 columns and 3.9 s on two indexes (the matcher reads every row); a `LATERAL` top 3 for each of
 1,000 authors 15 ms.
+
+## Rebuilding without downtime
+
+To rebuild an index as it is defined, `REINDEX INDEX CONCURRENTLY docs_idx`: Postgres builds a copy
+beside it while writes go on, then swaps the copy in.
+
+To change the definition (another tokenizer, positions, more columns), build the new index beside
+the old one and switch with `retired`. `retired = true` (settable with `ALTER INDEX ... SET`, no
+rebuild) takes an index out of planning:
+
+```sql
+CREATE INDEX CONCURRENTLY docs_new ON docs USING bitbm25 (title, body) WITH (positions = true, retired = true);
+BEGIN;
+ALTER INDEX docs_new SET (retired = false);
+ALTER INDEX docs_idx SET (retired = true);
+COMMIT;
+DROP INDEX CONCURRENTLY docs_idx;
+```
+
+Two live indexes whose fields' settings differ make `==>` fail with
+[index-settings-conflict](docs/errors/index-settings-conflict.md), so the new index is built
+retired and the two are flipped in one transaction. Cached plans are replanned at the flip. Both
+concurrent builds use parallel workers as `CREATE INDEX` does, block no writes, and end with the build
+summary NOTICE when it is on. A concurrent build that fails leaves an invalid index, as any index
+does: drop it with `DROP INDEX CONCURRENTLY` and run the build again. `t/042_concurrently.pl` tests
+both builds, serial and with two workers, under concurrent inserts, updates and deletes, and then
+the switchover.
 
 ## TINQL equivalents of tsquery operators
 
@@ -431,7 +453,7 @@ columns and 3.9 s on two indexes (the matcher reads every row); a `LATERAL` top 
   under every index, O(table)): the streamed forms (intersecting or uniting each index's
   postings), other indexes as bitmap sources, and early-stopping top-k across indexes are not
   built. One index over every column searched is the fast plan.
-- Heap tables only. Builds and scans are single-threaded.
+- Heap tables only. Scans are single-threaded.
 - A partitioned table or an inheritance parent is refused by `==>`; search each partition (or
   `ONLY parent`) by name.
 - On a replica, a query that reads pages the primary has since reused, or a count that a merge
@@ -457,7 +479,7 @@ columns and 3.9 s on two indexes (the matcher reads every row); a `LATERAL` top 
 - A writer that runs out of room to record its pages (very many crashed writers since the last
   VACUUM) fails with `bitbm25 metapage is full`; VACUUM clears it.
 - Untested this round: temporary tables, `pg_upgrade`, databases created from a template that has
-  an index, logical replication.
+  an index. A logical replication subscriber's own index is tested (`t/041_logical_subscriber.pl`).
 - Not yet measured: write throughput under load, memory.
 
 The order planned for the rest: streamed plans over several `==>` indexes; the scoring
