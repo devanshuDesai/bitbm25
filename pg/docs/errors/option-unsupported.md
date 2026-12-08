@@ -18,11 +18,12 @@ The message names the option.
 
 ## Fix
 
-Leave the option out.
+Leave the option out. For TIN's `initial_segment_count`, use `target_segment_count`: it sets the
+segments a build makes, and merges never leave fewer (one name per setting, as Postgres does).
 
 ## Example
 
 ```
 ERROR:  index option initial_segment_count is not supported yet
-HINT:  Leave the option out; ...  See bitbm25 error option-unsupported.
+HINT:  Use target_segment_count instead: it sets the segments a build makes, and merges never leave fewer.  See bitbm25 error option-unsupported.
 ```

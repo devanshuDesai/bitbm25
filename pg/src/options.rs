@@ -22,6 +22,11 @@ pub(crate) struct IndexOptions {
     /// Index-level defaults for text fields.
     pub(crate) positions: bool,
     pub(crate) gaps: PositionGaps,
+    /// `target_segment_count`: the segments a build makes and the fewest merges leave (unset: one
+    /// built segment, merges as `merge_plan` says). Never in the descriptor: ALTER INDEX sets it.
+    pub(crate) target_segment_count: Option<u32>,
+    /// `max_merged_segment_size`, in kB: the most bytes a merge's inputs may hold (ruling R27).
+    pub(crate) max_merged_segment_kb: Option<u64>,
 }
 
 /// One text field's resolved settings: its opclass parameters over the index-level `WITH`
@@ -383,8 +388,9 @@ pub(crate) fn resolve(p: &Picked, at: &Clause) -> Result<Analyzer, OptionError> 
 
 // ---- registration and layout ----
 
-/// TIN's index options this round refuses, whatever their value.
-const REFUSED: [&str; 3] = ["initial_segment_count", "target_segment_count", "max_merged_segment_size"];
+/// TIN's index options this round refuses, whatever their value: `initial_segment_count` stays
+/// refused (ruling R21), its HINT naming `target_segment_count`, which sets a build's segments too.
+const REFUSED: [&str; 1] = ["initial_segment_count"];
 
 /// The index's `max_mutable_segment_size` alone (every insert asks; the rest needn't be decoded).
 pub(crate) fn flush_bytes(index: &PgRelation) -> u64 {
@@ -408,7 +414,9 @@ struct Raw {
     positions: bool,
     retired: bool,
     score_stop_words: i32,
-    refused: [i32; 3],
+    refused: [i32; 1],
+    target_segment_count: i32,
+    max_merged_segment_size: i32,
     analysis: [i32; N],
     search: [i32; N],
 }
@@ -443,6 +451,12 @@ pub(crate) fn register() {
         pg_sys::add_bool_reloption(kind, c"retired".as_ptr(), c"leave this index out of planning".as_ptr(), false, pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE);
         // Read by `score`'s options at each scan, never stored in the index: no rebuild either.
         pg_sys::add_string_reloption(kind, c"score_stop_words".as_ptr(), c"terms score(dense_ratio => ...) leaves out, comma-separated".as_ptr(), std::ptr::null(), None, pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE);
+        // Read by builds and merges only, never stored in the index: no rebuild (spec §9). Their
+        // default -1 lies outside the range and means unset, as gin_pending_list_limit's does
+        // (ruling R22: a count, and kilobytes, since an int option in bytes stops at 2 GB).
+        let sue = pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE;
+        pg_sys::add_int_reloption(kind, c"target_segment_count".as_ptr(), c"segments a build makes and the fewest merges leave".as_ptr(), -1, 1, 4096, sue);
+        pg_sys::add_int_reloption(kind, c"max_merged_segment_size".as_ptr(), c"the most kilobytes a merge's inputs may hold".as_ptr(), -1, 64, i32::MAX, sue);
         for (name, check) in REFUSED.iter().zip(REFUSED_CHECKS) {
             let name = std::ffi::CString::new(*name).unwrap();
             string(&name, c"not supported yet", None, check);
@@ -626,9 +640,11 @@ pub(crate) fn invalid_option(name: &str, value: &str, valid: &str) -> ! {
 
 /// A TIN option or value this round doesn't support.
 pub(crate) fn unsupported_option(what: &str) -> ! {
-    Diag::new("option-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("{what} is not supported yet"))
-        .hint("Leave the option out; the docs page lists the supported options and values.")
-        .raise()
+    unsupported_option_hint(what, "Leave the option out; the docs page lists the supported options and values.")
+}
+
+fn unsupported_option_hint(what: &str, hint: &str) -> ! {
+    Diag::new("option-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("{what} is not supported yet")).hint(hint).raise()
 }
 
 check!(check_gaps, |v| if !matches!(v, "collapse" | "preserve") {
@@ -637,10 +653,11 @@ check!(check_gaps, |v| if !matches!(v, "collapse" | "preserve") {
 check!(check_bool_text, |v| if parse_bool(v).is_none() {
     invalid_option("positions", v, "true and false")
 });
-check!(refuse_2, |_v| unsupported_option("index option initial_segment_count"));
-check!(refuse_3, |_v| unsupported_option("index option target_segment_count"));
-check!(refuse_4, |_v| unsupported_option("index option max_merged_segment_size"));
-const REFUSED_CHECKS: [pg_sys::validate_string_relopt; 3] = [Some(refuse_2), Some(refuse_3), Some(refuse_4)];
+check!(refuse_2, |_v| unsupported_option_hint(
+    "index option initial_segment_count",
+    "Use target_segment_count instead: it sets the segments a build makes, and merges never leave fewer."
+));
+const REFUSED_CHECKS: [pg_sys::validate_string_relopt; 1] = [Some(refuse_2)];
 
 /// The analysis values of a reloptions struct at `base`, whose string fields are offsets into it
 /// (0: unset). Text that isn't UTF-8 reads as `"\0"`, which every kind refuses.
@@ -676,9 +693,11 @@ pub(crate) unsafe fn amoptions(reloptions: pg_sys::Datum, validate: bool) -> *mu
         elt(c"retired", RELOPT_TYPE_BOOL, offset_of!(Raw, retired)),
         elt(c"score_stop_words", RELOPT_TYPE_STRING, offset_of!(Raw, score_stop_words)),
     ];
-    for (i, name) in [c"initial_segment_count", c"target_segment_count", c"max_merged_segment_size"].into_iter().enumerate() {
+    for (i, name) in [c"initial_segment_count"].into_iter().enumerate() {
         elts.push(elt(name, RELOPT_TYPE_STRING, offset_of!(Raw, refused) + 4 * i));
     }
+    elts.push(elt(c"target_segment_count", RELOPT_TYPE_INT, offset_of!(Raw, target_segment_count)));
+    elts.push(elt(c"max_merged_segment_size", RELOPT_TYPE_INT, offset_of!(Raw, max_merged_segment_size)));
     for (i, o) in ANALYSIS.iter().enumerate() {
         elts.push(elt(o.name, RELOPT_TYPE_STRING, offset_of!(Raw, analysis) + 4 * i));
         elts.push(elt(o.search, RELOPT_TYPE_STRING, offset_of!(Raw, search) + 4 * i));
@@ -758,6 +777,9 @@ unsafe fn decode(raw: *const Raw) -> Result<IndexOptions, OptionError> {
         order_field: string(r.order_field).filter(|s| !s.is_empty()).map(str::to_string),
         positions: r.positions,
         gaps: gaps_of(string(r.position_gaps).unwrap_or("collapse")),
+        // (-1, unset, is the only value outside the ranges Postgres checked)
+        target_segment_count: u32::try_from(r.target_segment_count).ok(),
+        max_merged_segment_kb: u64::try_from(r.max_merged_segment_size).ok(),
     })
 }
 

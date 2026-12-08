@@ -128,29 +128,60 @@ fn budget() -> usize {
 /// runs without the structure lock (only this VACUUM changes exclusions, and flushes only add
 /// segments, so its inputs can't change under it) and is published with a swap that replaces
 /// exactly its inputs.
+///
+/// The maintenance options (spec §9): under `max_merged_segment_size` a group of several segments
+/// is merged in runs of consecutive members whose bytes fit it, a run of one left as it is (ruling
+/// R27; a rewrite of one segment, which only drops rows, runs whatever its size); with
+/// `target_segment_count` a run whose merge would leave fewer segments than that merges only its
+/// newest members, as many as leave exactly that many (R26: merging stops at the target rather
+/// than at nothing, so flushed segments can't pile up). A run with no row left is dropped.
 fn merge_all(index: &PgRelation) {
-    let (budget, threshold) = (budget(), crate::options::from_relation(index).dead_percent_threshold);
+    let o = crate::options::from_relation(index);
+    let (budget, threshold) = (budget(), o.dead_percent_threshold);
+    let target = o.target_segment_count.map_or(0, |t| usize::try_from(t).expect("a u32 fits usize"));
+    let cap = o.max_merged_segment_kb.map(|kb| kb.saturating_mul(1024));
     let mut skipped = std::collections::HashSet::new();
     loop {
         let view = crate::view::open_view(index);
         let stats: Vec<_> = view.entries.iter().map(|e| e.stats()).collect();
+        let mut count = view.entries.len();
         let mut merged = false;
         for group in bitbm25::merge_plan(&stats, threshold).iter().rev() {
-            let inputs: Vec<u64> = group.iter().map(|&i| view.entries[i].chain.chain_id).collect();
-            if skipped.contains(&inputs) {
-                continue;
-            }
-            let live: u64 = group.iter().map(|&i| view.entries[i].rows - view.entries[i].excluded).sum();
-            let parts = group.iter().map(|&i| view.parts[i].clone()).collect();
-            // (a group with no row left is dropped, not merged)
-            let Some((output, claims)) = (if live == 0 { Some((None, Vec::new())) } else { merge(index, &view.desc, parts, budget).map(|(e, c)| (Some(e), c)) }) else {
-                skipped.insert(inputs);
-                continue;
+            let runs: Vec<&[usize]> = if group.len() == 1 {
+                vec![&group[..]]
+            } else {
+                let bytes: Vec<u64> = group.iter().map(|&i| view.entries[i].chain.bytes).collect();
+                crate::build::split_by_cap(&bytes, cap).into_iter().filter(|r| r.len() >= 2).map(|r| &group[r]).collect()
             };
-            injection_point(c"bitbm25-merge-before-swap");
-            let _guard = structure_lock(index, true).expect("waited for");
-            swap(index, Delta::ReplaceSegments { inputs, output, claims });
-            merged = true;
+            for run in runs.into_iter().rev() {
+                let live = |run: &[usize]| -> u64 { run.iter().map(|&i| view.entries[i].rows - view.entries[i].excluded).sum() };
+                let run = if run.len() >= 2 && live(run) > 0 && count + 1 - run.len() < target {
+                    // keep `target` segments: merge the newest `count + 1 - target` of the run
+                    let keep = (count + 1).saturating_sub(target);
+                    if keep < 2 {
+                        continue;
+                    }
+                    &run[run.len() - keep..]
+                } else {
+                    run
+                };
+                let inputs: Vec<u64> = run.iter().map(|&i| view.entries[i].chain.chain_id).collect();
+                if skipped.contains(&inputs) {
+                    continue;
+                }
+                let live = live(run);
+                let parts = run.iter().map(|&i| view.parts[i].clone()).collect();
+                // (a run with no row left is dropped, not merged)
+                let Some((output, claims)) = (if live == 0 { Some((None, Vec::new())) } else { merge(index, &view.desc, parts, budget).map(|(e, c)| (Some(e), c)) }) else {
+                    skipped.insert(inputs);
+                    continue;
+                };
+                count -= run.len() - usize::from(output.is_some());
+                injection_point(c"bitbm25-merge-before-swap");
+                let _guard = structure_lock(index, true).expect("waited for");
+                swap(index, Delta::ReplaceSegments { inputs, output, claims });
+                merged = true;
+            }
         }
         if !merged {
             return;

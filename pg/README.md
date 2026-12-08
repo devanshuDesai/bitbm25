@@ -190,10 +190,17 @@ Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
 | `dead_percent_threshold` | 0 to 1 | 0.2 |
 | `engine_tuning` | the engine's build knobs, for experiments | empty |
 | `score_stop_words` | comma-separated terms `score(ctid, dense_ratio => ..)` leaves out (stored terms, never analyzed; `ALTER INDEX ... SET` takes effect without a rebuild) | none |
+| `target_segment_count` | 1 to 4096: the segments a build makes (TIN's `initial_segment_count`, which is refused in its favour) and the fewest VACUUM's merges leave (TIN's `target_segment_count`) | unset: one built segment, merges as the engine's merge plan says |
+| `max_merged_segment_size` | kilobytes, at least 64: the most a merge's inputs may hold (TIN gives bytes: divide by 1024; an integer option in bytes would stop at 2 GB) | unset: no cap |
 
 The defaults are TIN's default analysis. After `ALTER INDEX ... SET` changes `k1`, `b` or an
 analysis option, queries fail with `run REINDEX after changing k1, b or analysis options` until the
 index is rebuilt; inserts and VACUUM go on with the options it was built with.
+`target_segment_count` and `max_merged_segment_size` change no stored byte: `ALTER INDEX ... SET`
+takes effect at the next build or VACUUM, with no rebuild. A build into T segments also cuts a file
+every 1/T of the planner's row estimate, then merges the files into T groups of about equal rows;
+an estimate far too high (run `ANALYZE`) can leave fewer, and `max_merged_segment_size` more,
+since no merge's inputs pass it. Results never depend on either option.
 
 ### Analysis options
 

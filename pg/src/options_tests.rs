@@ -50,6 +50,7 @@ mod tests {
         assert_eq!(o.tuning, "");
         assert_eq!(o.max_mutable_segment_size, 4194304);
         assert_eq!(o.dead_percent_threshold, 0.2);
+        assert_eq!((o.target_segment_count, o.max_merged_segment_kb), (None, None));
     }
 
     #[pg_test]
@@ -110,8 +111,18 @@ mod tests {
         };
     }
     refused!(refuse_initial_segment_count, "WITH (initial_segment_count = '4')", "index option initial_segment_count is not supported yet");
-    refused!(refuse_target_segment_count, "WITH (target_segment_count = '4')", "index option target_segment_count is not supported yet");
-    refused!(refuse_max_merged_segment_size, "WITH (max_merged_segment_size = '1000')", "index option max_merged_segment_size is not supported yet");
+
+    // execution-scale B1: 0b's refusals of these two TIN options turned into acceptance (int
+    // options, ruling R22: a count, and kilobytes)
+    #[pg_test]
+    fn accept_target_segment_count() {
+        assert_eq!(opts("WITH (target_segment_count = '4')").target_segment_count, Some(4));
+    }
+
+    #[pg_test]
+    fn accept_max_merged_segment_size() {
+        assert_eq!(opts("WITH (max_merged_segment_size = '1000')").max_merged_segment_kb, Some(1000));
+    }
     // analysis piece: 'ngram' is a tokenizer now
     refused!(refuse_tokenizer, "WITH (tokenizer = 'nope')", "invalid value for index option \"tokenizer\": \"nope\"");
 
