@@ -2078,3 +2078,12 @@ These override the plan text where they differ. Builders ledger each one they ap
       both go to the user with the decisive gate.
     The harness gained `bench.wave --resume N` (rebuilds the completed pairs from the raw-runs log)
     and a ten-minute wait at memory pressure level 4 before it stops (es-bench 215a07f).
+
+14. **Part B's build half runs beside Part A (2026-12-07).** B1 (maintenance options) and B5
+    (parallel build) touch the build path only (`options.rs`, `build.rs`, `vacuum.rs`, `am.rs`, the
+    new `scale.rs`), not Part A's scan path, so they start now on `piece-es-b` cut from `wave3`
+    d1947c7 (worktree `bitbm25-esb`, PGRX_HOME pgrx-w2), gated alone against d1947c7 with
+    `max_parallel_*` 0 (queries and planning ≤ 1.005, builds ≤ 1.03). B0's refresh becomes the merge
+    of Part A into `piece-es-b` once A has merged into `wave4`; B2–B4 (scan parallelism) wait for it
+    as planned, and B6 gates and reviews all of B. Part A's `wave4` merge brings `wave4` up to `wave3`
+    first.
