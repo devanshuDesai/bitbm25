@@ -85,3 +85,24 @@ Executor: inline, one session; tasks B1 and B5 only (lead ruling 14), then the i
   phrases run — cost if wrong: none.
 - Ruling: B1's `unsupported_option` lost its last caller; folded into one
   `unsupported_option(what, hint)` here — cost if wrong: none.
+
+### Instruction gate (piece-es-b 9a45c87 against d1947c7)
+
+- Sides: pg-base is wave3 d1947c7 (gate-wave/pg-d1947c7); pg-head is 9a45c87, built release and
+  installed in `/Volumes/ExternalData/gate-esb`. Method: `bench/det/ab.py`, 6 pairs, fixseed +
+  detalloc, `postgres --single` on data-base and data-head (setup.sh), each workload's `.open.sql`
+  median subtracted. Config: `max_parallel_maintenance_workers = 0`,
+  `max_parallel_workers_per_gather = 0`. Workloads: gate-qs's j4 set (cv-*, fnb-*, qs-*, plan-qs-*,
+  the clean and churned top10, count and two-field sets with their plan-*), plus the build
+  (`REINDEX INDEX docs_bb_idx`). 94 medians, all taken under bench.lock (14:43–15:00). Log:
+  `/Volumes/ExternalData/esb-logs/gate.log`.
+- Results: build 1.0017 (limit 1.03). Planning max is plan-qs-probe-eq-top10 at 1.0046 (limit
+  1.005). Queries: every median is ≤ 1.0027 except qs-probe-lt-top10-off at 1.0057. The minimum is
+  qs-boost-base at 0.9955. The only medians above 1.002 are cv-top10 1.0027, qs-probe-lt-count
+  1.0027, plan-qs-probe-eq-top10 1.0046 and qs-probe-lt-top10-off 1.0057.
+- Noise rule: qs-probe-lt-top10-off (89 M instructions a run) was rerun with 10 pairs, every pair
+  printed (`esb-logs/rerun.log`). The median is 0.9634; pairs range 0.9389–1.0199, and the base
+  side alone varies 77.7–93.7 M. The workload's pair spread is ±5%, ten times the limit, and 9 of
+  10 pairs favour head, so the first 1.0057 is noise. Nothing on this branch touches the probe-off
+  query path: B1 adds two reloptions to the decode, and B5 adds two GUCs and the build path. Gate
+  passes.
