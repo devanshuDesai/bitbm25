@@ -1338,7 +1338,7 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
             return;
         }
         let Some(Base { paths, private, mut exprs, info, desc }) = base(input) else { return };
-        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_schema().columns, scores: private.scores.keys.clone() };
+        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_columns(), scores: private.scores.keys.clone() };
         // the FILTER trees' leaves and values join the scan's (B3)
         let mut tree = private.tree.clone();
         let target = (*root).upper_targets[pg_sys::UpperRelationKind::UPPERREL_GROUP_AGG as usize];
@@ -1494,7 +1494,7 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
         let Some(Base { paths, private, mut exprs, info, desc }) = base(input) else { return };
         // the ordered path that gives the statement's whole order (B2: under its projection)
         let Some(&ordered) = paths.iter().find(|&&p| Private::from_list((*p).custom_private).ordered() && pg_sys::compare_pathkeys((*p).path.pathkeys, (*root).sort_pathkeys) == pg_sys::PathKeysComparison::PATHKEYS_EQUAL) else { return };
-        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_schema().columns, scores: private.scores.keys.clone() };
+        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_columns(), scores: private.scores.keys.clone() };
         let mut tree = private.tree.clone();
         let funcs = window_funcs(&args((*target).exprs));
         let planned = (|| -> Result<(AggScan, f64), NotPushed> {
