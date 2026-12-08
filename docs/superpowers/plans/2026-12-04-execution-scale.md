@@ -2061,3 +2061,20 @@ These override the plan text where they differ. Builders ledger each one they ap
     runs more than 1.1× the best timed plan on any case above 0.1 ms. The three `enable_sort` pins
     in `covering_tests` (`sorted_fenced`, `window_rescanned_per_outer_row`) and `facets_beside_top_k`
     are removed once the costing picks the faster plan unpinned.
+
+13. **One decisive wall-clock gate, after wave 4 (the user's choice, 2026-12-07).** G2 (wave3
+    d1947c7 against `pre` 741d794 and `prev` 348c6ff, synthetic-500000, clients 1, 4, 8, five
+    pairs; `bench/reports/wave-3.md` in open-search-bench-es) is discarded under §1's machine rule:
+    memory pressure sat at "warn" with about 9 GB of swap held by the user's own applications, one
+    session grew swap, and the intervals are wide. It is not rerun. The decisive gate runs once
+    after wave 4, covering waves 2–4 against both baselines, on a machine the user frees or a
+    dedicated host, before anything merges to `main`; the per-piece instruction gates stay the
+    regression check until then. G2's readings carried into that gate:
+    - against `prev`: churned-heap queries at one client about 1.5–2% slower with tight intervals
+      (e.g. `churned:count:or:c1:plain` 0.979 [0.971, 0.986]); to be bisected with instruction
+      counts on branch `perf-churn` (from d1947c7);
+    - against `pre`, from wave 1 (equal against `prev`): churned 8-client rows 5–8% slower
+      (`churned:count:or:c8:prep` 0.919 [0.864, 0.965]) and index plus cache bytes 59.2 MB → 111.3 MB;
+      both go to the user with the decisive gate.
+    The harness gained `bench.wave --resume N` (rebuilds the completed pairs from the raw-runs log)
+    and a ten-minute wait at memory pressure level 4 before it stops (es-bench 215a07f).
