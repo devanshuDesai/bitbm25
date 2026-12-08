@@ -2087,3 +2087,13 @@ These override the plan text where they differ. Builders ledger each one they ap
     of Part A into `piece-es-b` once A has merged into `wave4`; B2–B4 (scan parallelism) wait for it
     as planned, and B6 gates and reviews all of B. Part A's `wave4` merge brings `wave4` up to `wave3`
     first.
+
+15. **D1 and D2's harness move up to `piece-es-b` while B waits on A (2026-12-08).** B1 and B5 passed
+    their instruction gate against d1947c7 (piece-es-b 3da8c3c: build 1.0017, planning ≤ 1.0046,
+    queries ≤ 1.0027 except `qs-probe-lt-top10-off` 1.0057, ruled noise after a 10-pair rerun with a
+    ±5% pair spread; perf-churn's r9 showed the qs-probe subtracted counts are noise-dominated at
+    this size). B2–B4 still wait for Part A. Meanwhile `piece-es-b` takes D1 (TAP `t/041`, `t/042`,
+    the README's "Rebuilding without downtime"); it needs only B5's build NOTICE and the existing
+    `retired` option, and touches no file Part A changes. D2's `bench/writes.py` and its unit test
+    are written now in open-search-bench-es (`es-bench`); its 30-minute run (Step 2) and the D3 decision
+    stay in Part D on the parent's go, against the code D3 would change.
