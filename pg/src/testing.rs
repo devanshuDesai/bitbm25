@@ -16,6 +16,17 @@ pub(crate) fn descriptor_reads() -> u64 {
     DESCRIPTOR_READS.load(Relaxed)
 }
 
+/// Engine schemas this backend built from descriptors (each parses the fields' analyzers).
+static ENGINE_SCHEMAS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn count_engine_schema() {
+    ENGINE_SCHEMAS.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn engine_schemas() -> u64 {
+    ENGINE_SCHEMAS.load(Relaxed)
+}
+
 /// How often, in this backend, the planner hook saw a relation with a bitbm25 index.
 static PLANNED: AtomicU64 = AtomicU64::new(0);
 

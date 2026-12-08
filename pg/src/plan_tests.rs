@@ -400,6 +400,25 @@ mod tests {
         assert_eq!(ids("SELECT id FROM dv WHERE body ==> 'apple' AND id = 1"), [1]);
     }
 
+    /// Planning, warm, parses no analyzer: a count's aggregate path reads the descriptor's columns
+    /// alone, and an estimate for a new text uses the descriptor's cached engine schema.
+    #[pg_test]
+    fn warm_planning_builds_no_engine_schema() {
+        setup();
+        Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
+        let _ = plan("SELECT count(*) FROM t WHERE body ==> 'apple'");
+        let before = crate::testing::engine_schemas();
+        for sql in [
+            "SELECT count(*) FROM t WHERE body ==> 'apple'",
+            "SELECT count(*) FROM t WHERE body ==> 'apple OR pear'",
+            "SELECT id, count(*) OVER () FROM t WHERE body ==> 'apple' ORDER BY bitbm25.score(ctid) DESC LIMIT 3",
+        ] {
+            let p = plan(sql);
+            assert!(p.contains("\"Custom Plan Provider\":\"bitbm25"), "{p}");
+        }
+        assert_eq!(crate::testing::engine_schemas() - before, 0, "warm plans build no engine schema");
+    }
+
     /// Another relation in the query: `t` at range table index 2 beside `o` at 1 in a nested loop
     /// whose join qual stays with the join (the scan's tree is built from `t`'s own restrictions,
     /// and its paths aren't parameterized), so its residual names only `t`'s columns; and in a

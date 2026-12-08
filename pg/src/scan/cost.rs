@@ -167,7 +167,7 @@ unsafe fn selectivity(rel: *mut pg_sys::RelOptInfo, left: *mut pg_sys::Node, tex
             }
             // a miss: the segments' statistics for the query's terms (never the pending rows'
             // segment: pending rows count toward N, with no terms)
-            let schema = std::sync::Arc::new(desc.engine_schema());
+            let schema = crate::descriptor::engine_schema_of(&desc);
             let f = &schema.fields[field as usize];
             let Ok((q, _)) = crate::tinql::parse(f, text) else { return None };
             PART_OPENS.fetch_add(1, Relaxed);
