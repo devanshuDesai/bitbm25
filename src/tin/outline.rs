@@ -42,7 +42,7 @@ pub fn outline(analyzer: &Analyzer, gaps: PositionGaps, text: &str, opts: &Tinql
     super::parse_leaf(analyzer, gaps, text, opts)?;
     let toks = Lexer { text, at: 0, depth: 0 }.tokens(false)?;
     let mut p = Parser { toks, at: 0, end: text.len(), depth: 0 };
-    let low = Lower { search: analyzer, literal: analyzer.literal(), gaps, opts, patterns: Default::default() };
+    let low = Lower { search: analyzer, literal: Default::default(), gaps, opts, patterns: Default::default() };
     let mut words = Vec::new();
     let tree = match p.toks.is_empty() {
         true => OutlineNode { kind: "empty", span: 0..0, kids: Vec::new() },
@@ -113,12 +113,12 @@ fn word(low: &Lower, w: &super::Word, span: &Range<usize>) -> io::Result<Word> {
     // term is a position of its own)
     let (what, tokens, positions) = match (w.fuzzy.is_some(), w.wild.is_empty()) {
         (true, _) => {
-            let t = low.literal.terms(&w.text);
+            let t = low.literal().terms(&w.text);
             ("a fuzzy term", t.clone(), t.len())
         }
         (false, false) => {
             let stripped: String = w.text.char_indices().filter(|(i, _)| !w.wild.contains(i)).map(|(_, c)| c).collect();
-            let t = low.literal.terms(&stripped);
+            let t = low.literal().terms(&stripped);
             ("a pattern", t.clone(), t.len())
         }
         (false, true) => {
@@ -133,7 +133,7 @@ fn word(low: &Lower, w: &super::Word, span: &Range<usize>) -> io::Result<Word> {
         Some(_) if positions > 1 => ("phrase", format!("{what} of {positions} positions: a phrase of them")),
         Some(_) => ("term", format!("{what} at one position")),
     };
-    Ok(Word { text: w.raw.clone(), span: span.clone(), tokens, became, reason })
+    Ok(Word { text: w.raw().to_string(), span: span.clone(), tokens, became, reason })
 }
 
 /// A word inside a phrase: its tokens alone (the phrase analyzes its run of words together); one
