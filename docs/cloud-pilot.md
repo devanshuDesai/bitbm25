@@ -7,7 +7,7 @@ gates (queries ≤ 1.005, builds ≤ 1.03 of the base)? This page records one se
 ## Verdict
 
 **(a) Suites: yes.** Every suite ran here: the engine's, pgrx's on pg18 and pg17, the isolation
-specs and the TAP tests, in about 1.5 hours of wall time after about 25 minutes of installs. It took
+specs and the TAP tests, in about 1.3 hours of wall time after about 16 minutes of installs. It took
 workarounds, none in product code: a non-root user (Postgres refuses root) with an offline
 toolchain (the network proxy serves root only), Postgres built from source (pgrx's download host is
 closed), and symlinks for `check.sh`'s fixed macOS paths. What failed is the branch, not the
@@ -36,7 +36,7 @@ What it would take to run the laptop's gates in the cloud:
 
 - **An aarch64 Linux machine**, to count the same instruction set. Callgrind works there too, so a
   machine without a PMU still gives exact counts; Linux and macOS code generation for aarch64 still
-  differ (target CPU, calling conventions), so its ratios would need a check against the laptop's.
+  differ (target CPU, ABI details), so its ratios would need a check against the laptop's.
 - **A PMU** (bare metal, or a VM whose hypervisor exposes the counters) to count at native speed:
   `measure-linux.c` and `bench_v2` read `perf_event_open`'s instruction counter when there is one.
   That path is untested: this VM has none.
@@ -290,7 +290,7 @@ ABV2
 
 | Step | Wall time |
 |---|---|
-| Installs (rustup, cargo-pgrx, apt, Postgres 18 and 17) | about 18 min (table above) |
+| Installs (rustup, cargo-pgrx, apt, Postgres 18 and 17) | 16 min (table above) |
 | Corpus and query files (download and extraction) | about 5 min |
 | Release `bench` and `bench_v2` at both revisions | 192 s (fd58fc6), 100 s (b1ffea2, incremental) |
 | Engine suites | 3 min |
