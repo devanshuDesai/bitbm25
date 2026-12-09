@@ -2,7 +2,7 @@
 
 ## Message
 
-a cursor's values need its search opened with_locations
+a cursor's values need its search opened with_rows
 
 ## SQLSTATE
 
@@ -11,8 +11,8 @@ XX000 (reported as `internal`)
 ## Causes
 
 The scan asked the engine for a hit's covered values from a search that keeps no row locations
-(`Search::with_locations`), or before any row was yielded. The scan opens every search whose
-values it reads with locations, so this is a bug in pg_bitbm25.
+(`Search::with_rows`), or before any row was yielded. The scan opens every search whose
+values it reads with rows, so this is a bug in pg_bitbm25.
 
 ## Diagnose
 
@@ -26,6 +26,6 @@ Report it with the statement, the index definition and the DETAIL.
 
 ```
 ERROR:  ...
-DETAIL:  engine error values-without-locations: a cursor's values need its search opened with_locations
+DETAIL:  engine error values-without-locations: a cursor's values need its search opened with_rows
 HINT:  This is a bug in pg_bitbm25; please report it with the statement.  See bitbm25 error internal.
 ```

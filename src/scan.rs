@@ -142,13 +142,13 @@ pub(crate) struct Seg<'a> {
     pub(crate) stop: &'a dyn Fn() -> bool,
     /// The search's counters, if it counts (`Search::with_counters`).
     pub(crate) counters: Option<&'a Cells>,
-    /// With `Search::with_locations`: this segment's part, and where each row that enters a top k
-    /// is recorded.
+    /// With `Search::with_rows`: this segment's part, and where each row that enters a top k is
+    /// recorded.
     pub(crate) locs: Option<(u32, &'a Locs)>,
 }
 
-/// Where each row that entered a ranking lies, by id (`Search::with_locations`).
-pub(crate) type Locs = std::cell::RefCell<std::collections::HashMap<u64, crate::RowRef>>;
+/// Where each row that entered a ranking stands, by id (`Search::with_rows`).
+pub(crate) type Locs = std::cell::RefCell<std::collections::HashMap<u64, crate::RowAt>>;
 
 impl Seg<'_> {
     /// `f` on the counters, in a scan compiled to count (`C`): one that doesn't has no branch.
@@ -159,11 +159,11 @@ impl Seg<'_> {
         }
     }
 
-    /// Records where row `row` (id `id`), which entered a ranking, lies: with locations.
+    /// Records where row `row` (id `id`), which entered a ranking, stands: with rows.
     #[inline(always)]
     fn locate(&self, id: u64, row: u32) {
         if let Some((part, l)) = self.locs {
-            l.borrow_mut().insert(id, crate::RowRef { part, row });
+            l.borrow_mut().insert(id, crate::RowAt { part, row });
         }
     }
 }
@@ -653,7 +653,7 @@ impl<'a, 's, const C: bool> Scan<'a, 's, C> {
         }
     }
 
-    /// `push_rows`, recording where each row that enters the top k lies.
+    /// `push_rows`, recording where each row that enters the top k stands.
     #[inline(never)]
     fn push_located(&self, b: u32, mut rows: u64, top: &mut TopK) {
         while rows != 0 {
@@ -1753,25 +1753,24 @@ pub(crate) enum Ranker<'r> {
 }
 
 /// `contribs`: each kept row's per-leaf contributions (`Scan::contributions_of`), for a search
-/// with `with_contributions`; `located` (with the segment's part number): where each kept row
-/// stands, for a search with `with_rows`.
+/// with `with_contributions`. (Where each kept row stands, with `with_rows`: `Seg::locate`.)
 ///
 /// Two copies, chosen once per segment as `run` chooses: one counting (`C`), one with no tally
 /// branch at all. A tally checked per block cost a column-ordered top 10 about 1% (its row loop
 /// rules most rows out, so the block's own work is small). Its `Scan` methods are the non-counting
 /// ones `run_tree` calls: none of them tallies here (`kept`'s filter count needs `Seg.keep`, which
 /// `search_tree` never sets).
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
-pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], ranker: Ranker, prune: bool, truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>, contribs: Option<&mut std::collections::HashMap<u64, Vec<Vec<f64>>>>, located: Option<(&mut std::collections::HashMap<u64, crate::RowAt>, u32)>) {
+#[allow(clippy::type_complexity)]
+pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], ranker: Ranker, prune: bool, truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>, contribs: Option<&mut std::collections::HashMap<u64, Vec<Vec<f64>>>>) {
     if seg.counters.is_some() {
-        rank_tree_in::<true>(seg, plan, fields, ranker, prune, truths, contribs, located)
+        rank_tree_in::<true>(seg, plan, fields, ranker, prune, truths, contribs)
     } else {
-        rank_tree_in::<false>(seg, plan, fields, ranker, prune, truths, contribs, located)
+        rank_tree_in::<false>(seg, plan, fields, ranker, prune, truths, contribs)
     }
 }
 
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
-fn rank_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], mut ranker: Ranker, prune: bool, mut truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>, mut contribs: Option<&mut std::collections::HashMap<u64, Vec<Vec<f64>>>>, mut located: Option<(&mut std::collections::HashMap<u64, crate::RowAt>, u32)>) {
+#[allow(clippy::type_complexity)]
+fn rank_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], mut ranker: Ranker, prune: bool, mut truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>, mut contribs: Option<&mut std::collections::HashMap<u64, Vec<Vec<f64>>>>) {
     // An OR of BM25 leaves that each match where they hold a term: a row's score is the sum over
     // the terms it holds (each weighted by its leaves), whatever their fields, so it ranks as one
     // OR, each term with its own field's constants.
@@ -2039,9 +2038,6 @@ fn rank_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, fields: &[Option<Fiel
                     }
                     if let Some(c) = contribs.as_deref_mut() {
                         s.record_contributions(c, id, b, r, plan, fields);
-                    }
-                    if let Some((at, part)) = located.as_mut() {
-                        at.insert(id, crate::RowAt { part: *part, row: b << SHIFT | r });
                     }
                 }
             }
