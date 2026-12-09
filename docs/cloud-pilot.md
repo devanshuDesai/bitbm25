@@ -54,7 +54,7 @@ All as user `dev`, rustc 1.100.0 (0ef1bc386), cargo-pgrx 0.20.1, Postgres 18.7 a
 | `cd pg && cargo pgrx test pg17` | **does not compile**: the same 6 errors | 221 s |
 | `cargo pgrx test pg18`, the lint allowed | 609 passed, **7 failed** (below) | 1,239 s (20.7 min) |
 | `cargo pgrx test pg17`, the lint allowed | 608 passed, **6 failed**: pg18's 7 less `pg_index_only_read_ahead` (pg18 only) | 1,457 s (24.3 min) |
-| `PGPORT=29518 ./check.sh 18`, the lint allowed | CHECK18 | CHECK18_T |
+| `PGPORT=29518 ./check.sh 18`, the lint allowed | stops after its pgrx step (`set -e`); run by hand from there: isolation 5 passed, then **bails out** at `index_only` (below); with `index_only` left out, isolation **9 of 9 passed**, TAP **25 files, 421 tests, 2 files fail** (below), 3 skipped (`LEAD_PORT` unset, as on the laptop) | install + isolation 245 s; again without `index_only`, with TAP, 385 s |
 | `PGPORT=29517 ./check.sh 17`, the lint allowed | CHECK17 | CHECK17_T |
 
 **Finding 1: the extension does not compile with rustc 1.100.0.** The lint
@@ -84,6 +84,20 @@ I first suspected `effective_io_concurrency` (its default is 16 on Linux, which 
 `posix_fadvise`, and 0 on macOS). But the extension reads it in one place only, the read stream's
 batch size (`pg/src/scan/exec.rs:1140`), and none of the 7 causes above passes through it. So I did
 not rerun with it at 0.
+
+**Finding 3: `make installcheck` cannot finish.** `specs/index_only.spec` (91529ee) has no
+`expected/index_only.out`, so `pg_isolation_regress` bails out at it ("diff: ... No such file or
+directory"), before the later specs and before the TAP tests. To get their results I ran
+`make installcheck` again with `ISOLATION` set to the other 9 specs (a make variable on the command
+line; no file changed).
+
+**Finding 4: two TAP files fail on pg18:**
+
+| File | Failure | Cause, as far as I could find it |
+|---|---|---|
+| `t/044_index_only.pl` | dies before its first test: "Subroutine explain redefined at t/044_index_only.pl line 48" | The file defines `sub explain` under `use warnings FATAL => 'all'`, and `Test::More` exports a function `explain` (it has since 0.82; here 1.302194). The redefinition warning is fatal at compile time. Not platform-dependent. |
+| `t/043_prewarm.pl` | test 8, 'it maps them': `Cache Files Mapped` is 0 after `bitbm25.prewarm`, wanted ≥ 1 | Not traced. The counter is the scan's own (mappings after its views open minus before, `pg/src/scan/exec.rs:353`); a mapping made earlier in the same backend, by planning for one, would not count. |
+
 
 ## Counting instructions on Linux
 
