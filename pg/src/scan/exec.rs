@@ -124,6 +124,112 @@ struct BatchRow {
     at: Option<bitbm25::RowAt>,
 }
 
+/// A read stream over the heap (`bitbm25.enable_read_stream`, A5, spec §6): the blocks of the rows
+/// the scan will fetch, in the order it fetches them, a run of rows on one block yielding it once.
+/// The scan keeps the buffer of the block at hand pinned (heapam's `xs_cbuf`), so a run's rows
+/// take one pin and the page's pruning finds no pin of the scan's beside it, and fetches each row
+/// from it with `heap_hot_search_buffer` under the snapshot, as `index_fetch_tuple` does.
+struct HeapStream {
+    stream: *mut pg_sys::ReadStream,
+    /// The blocks the stream has yet to read (its callback's), boxed: the stream keeps a pointer.
+    blocks: Box<std::collections::VecDeque<pg_sys::BlockNumber>>,
+    /// The last block queued, so a run of rows on it queues it once.
+    last: Option<pg_sys::BlockNumber>,
+    /// The buffer of the block at hand (`InvalidBuffer`: none yet) and its block.
+    buf: pg_sys::Buffer,
+    block: pg_sys::BlockNumber,
+}
+
+/// The stream's callback: the next queued block, or the end of the stream.
+#[pg_guard]
+unsafe extern "C-unwind" fn next_block(_stream: *mut pg_sys::ReadStream, blocks: *mut std::ffi::c_void, _per_buffer: *mut std::ffi::c_void) -> pg_sys::BlockNumber {
+    // SAFETY: the stream's private data is its HeapStream's boxed queue, alive while it is.
+    unsafe { (*blocks.cast::<std::collections::VecDeque<pg_sys::BlockNumber>>()).pop_front().unwrap_or(pg_sys::InvalidBlockNumber) }
+}
+
+impl HeapStream {
+    /// A stream over `heap`, if the switch is on and `heap` is heapam's (the stream fetches as
+    /// heapam does; any other table access method fetches through its own `index_fetch_tuple`).
+    unsafe fn open(heap: pg_sys::Relation) -> Option<HeapStream> {
+        // SAFETY: an open relation and the read stream API.
+        unsafe {
+            if !crate::scale::ENABLE_READ_STREAM.get() || !std::ptr::eq((*heap).rd_tableam, pg_sys::GetHeapamTableAmRoutine()) {
+                return None;
+            }
+            let mut blocks = Box::new(std::collections::VecDeque::new());
+            let data = (&mut *blocks as *mut std::collections::VecDeque<pg_sys::BlockNumber>).cast();
+            let stream = pg_sys::read_stream_begin_relation(pg_sys::READ_STREAM_DEFAULT as i32, std::ptr::null_mut(), heap, pg_sys::ForkNumber::MAIN_FORKNUM, Some(next_block), data, 0);
+            Some(HeapStream { stream, blocks, last: None, buf: pg_sys::InvalidBuffer as pg_sys::Buffer, block: pg_sys::InvalidBlockNumber })
+        }
+    }
+
+    /// Queues the blocks of rows `ids`, to be fetched in that order after those queued before.
+    fn queue(&mut self, ids: impl IntoIterator<Item = u64>) {
+        for id in ids {
+            let block = (id >> 16) as pg_sys::BlockNumber;
+            if self.last.replace(block) != Some(block) {
+                self.blocks.push_back(block);
+            }
+        }
+    }
+
+    /// After the stream has read every block queued (and said so): it reads what is queued next.
+    unsafe fn restart(&mut self) {
+        // SAFETY: our open stream; no buffer of it is queued but unread (every row of the last
+        // batch was fetched before this one was taken).
+        unsafe { pg_sys::read_stream_reset(self.stream) };
+        // the block at hand stays at hand: a next batch's first rows on it take no new buffer
+        self.last = (self.buf != pg_sys::InvalidBuffer as pg_sys::Buffer).then_some(self.block);
+    }
+
+    /// Fetches row `id` (a HOT chain's root) as heapam's `index_fetch_tuple` does: its block's
+    /// buffer (the one at hand, or the stream's next), then the chain's version visible to
+    /// `snapshot` into `slot`, with its buffer. False if none is.
+    unsafe fn fetch(&mut self, heap: pg_sys::Relation, id: u64, snapshot: pg_sys::Snapshot, slot: *mut pg_sys::TupleTableSlot) -> bool {
+        let block = (id >> 16) as pg_sys::BlockNumber;
+        // SAFETY: our open stream and heap; the scan's slot is a buffer heap tuple slot (the
+        // heap's own); the buffer is pinned while its tuple is in the slot (which pins it too).
+        unsafe {
+            debug_assert!(std::ptr::eq((*slot).tts_ops, &raw const pg_sys::TTSOpsBufferHeapTuple));
+            if self.buf == pg_sys::InvalidBuffer as pg_sys::Buffer || self.block != block {
+                if self.buf != pg_sys::InvalidBuffer as pg_sys::Buffer {
+                    pg_sys::ReleaseBuffer(self.buf);
+                    self.buf = pg_sys::InvalidBuffer as pg_sys::Buffer;
+                }
+                let buf = pg_sys::read_stream_next_buffer(self.stream, std::ptr::null_mut());
+                assert!(buf != pg_sys::InvalidBuffer as pg_sys::Buffer && pg_sys::BufferGetBlockNumber(buf) == block, "bitbm25: the read stream's buffers follow the scan's rows");
+                (self.buf, self.block) = (buf, block);
+                pg_sys::heap_page_prune_opt(heap, buf);
+            }
+            let mut tid = unpack(id);
+            let tuple = &raw mut (*slot.cast::<pg_sys::BufferHeapTupleTableSlot>()).base.tupdata;
+            let mut all_dead = false;
+            pg_sys::LockBuffer(self.buf, pg_sys::BUFFER_LOCK_SHARE as i32);
+            // (through pgrx's guard: under SERIALIZABLE the search can raise a serialization
+            // failure; Postgres's abort releases the content lock and the pins)
+            let found = pg_sys::ffi::pg_guard_ffi_boundary(|| pg_sys::heap_hot_search_buffer(&mut tid, heap, self.buf, snapshot, tuple, &mut all_dead, true));
+            (*tuple).t_self = tid;
+            pg_sys::LockBuffer(self.buf, pg_sys::BUFFER_LOCK_UNLOCK as i32);
+            if found {
+                (*slot).tts_tableOid = (*heap).rd_id;
+                pg_sys::ExecStoreBufferHeapTuple(tuple, slot, self.buf);
+            }
+            found
+        }
+    }
+
+    /// Releases the buffer at hand and ends the stream.
+    unsafe fn close(self) {
+        // SAFETY: what `open` and `fetch` took, released once.
+        unsafe {
+            if self.buf != pg_sys::InvalidBuffer as pg_sys::Buffer {
+                pg_sys::ReleaseBuffer(self.buf);
+            }
+            pg_sys::read_stream_end(self.stream);
+        }
+    }
+}
+
 /// What an instrumented scan read (`EXPLAIN ANALYZE`, `auto_explain.log_analyze`: spec §8), as
 /// EXPLAIN shows it: its heap fetches and the distinct heap blocks they read, the cache files it
 /// mapped and built, the pending rows it searched, and its searches' own counters.
@@ -332,6 +438,9 @@ pub(crate) struct Inner {
     max_qual: *mut pg_sys::ExprState,
     /// Under `EXPLAIN ANALYZE` (the node instrumented), what the scan reads (A4).
     counting: Option<Box<Counting>>,
+    /// An ordered or heap-order scan's read stream, with `bitbm25.enable_read_stream` (A5; None:
+    /// each row fetched through `index_fetch_tuple`).
+    stream: Option<HeapStream>,
 }
 
 /// Part B's scoring for one execution (spec "How it runs", "`max_score`"): the policy's
@@ -575,6 +684,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
             scoring: None,
             max_qual,
             counting: None,
+            stream: None,
         }));
         (*s).inner = inner;
         (*&raw mut SCANS).push((inner, (*estate).es_query_cxt));
@@ -921,7 +1031,11 @@ impl Inner {
         }
         b.rows.clear();
         b.pos = 0;
-        let n = b.distance.min(b.wanted(self.private.k, self.private.first));
+        let mut n = b.distance.min(b.wanted(self.private.k, self.private.first));
+        if self.stream.is_some() {
+            // read ahead only over the hits the cursor holds: a read-ahead never forces a refill
+            n = n.min(c.buffered().max(1));
+        }
         while b.rows.len() < n {
             pgrx::check_for_interrupts();
             let Some(h) = c.next() else { break };
@@ -932,7 +1046,15 @@ impl Inner {
         b.taken += b.rows.len();
         #[cfg(any(test, feature = "pg_test"))]
         CURSOR_PASSES.store(c.passes() as u64, Relaxed);
-        if b.rows.len() > 1 {
+        if let Some(hs) = &mut self.stream {
+            // the stream reads the batch's blocks ahead of its rows, its window doubling from
+            // batch to batch up to `effective_io_concurrency` (none: one row at a time)
+            // SAFETY: our open stream, every buffer of the last batch fetched.
+            unsafe { hs.restart() };
+            hs.queue(b.rows.iter().map(|r| r.id));
+            // SAFETY: a plain read of the setting.
+            b.distance = b.distance.saturating_mul(2).min(unsafe { pg_sys::effective_io_concurrency }.max(1) as usize);
+        } else if b.rows.len() > 1 {
             // SAFETY: our open heap.
             unsafe { self.read_ahead() };
         }
@@ -1830,6 +1952,14 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             if let Some(c) = &inner.counting {
                 c.files_since(files);
             }
+            inner.stream = match &inner.mode {
+                Some(Mode::Ordered(_)) => HeapStream::open((*ss).ss_currentRelation),
+                Some(Mode::Sorted(it)) => HeapStream::open((*ss).ss_currentRelation).map(|mut hs| {
+                    hs.queue(it.as_slice().iter().map(|h| h.0));
+                    hs
+                }),
+                _ => None,
+            };
         }
         let slot = (*ss).ss_ScanTupleSlot;
         let snapshot = (*(*ss).ps.state).es_snapshot;
@@ -1875,21 +2005,26 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             if alone {
                 FETCHED_LATER.fetch_add(1, Relaxed);
             }
-            let read = if alone { blocks_read() } else { 0 };
             if let Some(c) = &inner.counting {
                 c.fetch(id);
             }
-            let fetch = inner.fetch;
-            let found = pg_sys::ffi::pg_guard_ffi_boundary(|| {
-                if matcher {
-                    fetch_version(heap, &mut tid, snapshot, slot)
-                } else {
-                    fetch_tuple(fetch, &mut tid, snapshot, slot, &mut call_again, &mut all_dead)
+            let found = if let (Some(hs), false) = (&mut inner.stream, matcher) {
+                hs.fetch(heap, id, snapshot, slot)
+            } else {
+                let read = if alone { blocks_read() } else { 0 };
+                let fetch = inner.fetch;
+                let found = pg_sys::ffi::pg_guard_ffi_boundary(|| {
+                    if matcher {
+                        fetch_version(heap, &mut tid, snapshot, slot)
+                    } else {
+                        fetch_tuple(fetch, &mut tid, snapshot, slot, &mut call_again, &mut all_dead)
+                    }
+                });
+                if alone {
+                    inner.batch.look_ahead(blocks_read() > read);
                 }
-            });
-            if alone {
-                inner.batch.look_ahead(blocks_read() > read);
-            }
+                found
+            };
             if found {
                 let returned = pack((*slot).tts_tid);
                 if let Some(s) = inner.scoring.as_deref_mut() {
@@ -2023,6 +2158,9 @@ unsafe extern "C-unwind" fn end(node: *mut pg_sys::CustomScanState) {
         if let Some(Mode::Matcher(b)) = &mut inner.mode {
             b.close();
         }
+        if let Some(hs) = inner.stream.take() {
+            hs.close();
+        }
         let heap = (*node).ss.ss_currentRelation;
         (*(*heap).rd_tableam).index_fetch_end.expect("heap AM fetches")(inner.fetch);
         pg_sys::index_close(inner.index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
@@ -2056,6 +2194,9 @@ unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {
             }
             if let Some(c) = &inner.counting {
                 c.fold();
+            }
+            if let Some(hs) = inner.stream.take() {
+                hs.close();
             }
             (inner.mode, inner.values, inner.desc, inner.threshold, inner.scoring) = (None, None, None, None, None);
             inner.source_descs.iter_mut().for_each(|d| *d = None);
