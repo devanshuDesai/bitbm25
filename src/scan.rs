@@ -1079,7 +1079,7 @@ impl<'a, 's, const C: bool> Scan<'a, 's, C> {
         let theta = theta(sink);
         let Sink::Top { top, .. } = &mut *sink else {
             let rows = phrases.iter().fold(rows, |rows, p| self.adjacent(b, rows, p));
-            return emit::<C>(seg, b, rows, sink);
+            return emit_in::<C>(seg, b, rows, sink);
         };
         // Every match holds every term, so the block's bound is each term's, summed.
         if theta.is_some_and(|theta| need.iter().map(|&j| self.bound_in(&self.one, j, term(j), b) as f64).sum::<f64>() * (1.0 + 1e-5) < theta as f64) {
@@ -1123,7 +1123,15 @@ fn theta(sink: &Sink) -> Option<f32> {
 /// Counts or visits `rows` of block `b`.
 #[cfg_attr(feature = "prof", inline(never))]
 #[cfg_attr(not(feature = "prof"), inline)]
-fn emit<const C: bool>(seg: &Seg, b: u32, mut rows: u64, sink: &mut Sink) {
+fn emit<const C: bool>(seg: &Seg, b: u32, rows: u64, sink: &mut Sink) {
+    emit_in::<C>(seg, b, rows, sink)
+}
+
+/// `emit`, always inlined: `all_block`'s, an unranked AND's per block (called, `emit` cost a
+/// host's count through `Sink::Blocks` 1.3%; inlined everywhere, it cost qs-boost's count, A3).
+#[cfg_attr(feature = "prof", inline(never))]
+#[cfg_attr(not(feature = "prof"), inline(always))]
+fn emit_in<const C: bool>(seg: &Seg, b: u32, mut rows: u64, sink: &mut Sink) {
     let idx = seg.idx;
     seg.tally::<C>(|c| c.scored(rows));
     match sink {
