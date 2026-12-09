@@ -1936,10 +1936,10 @@ fn rank_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, fields: &[Option<Fiel
                     continue;
                 }
             }
-            for (j, w) in rows_of.iter().enumerate() {
-                let m = w.get((b - b0) as usize).copied().unwrap_or(0);
-                s.cur[j] = (m != 0).then_some((m, UNKNOWN));
-                s.masks[j] = m;
+            for ((w, cur), mask) in rows_of.iter().zip(s.cur.iter_mut()).zip(s.masks.iter_mut()) {
+                let m = w.get(i).copied().unwrap_or(0);
+                *cur = (m != 0).then_some((m, UNKNOWN));
+                *mask = m;
             }
             if prune {
                 let bound = || s.node_bound(b, &plan.root, plan, fields, &field_of);
@@ -2030,18 +2030,26 @@ fn rank_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, fields: &[Option<Fiel
                         keep
                     }
                 };
-                if kept {
-                    seg.locate(id, b << SHIFT | r);
-                    if let Some(t) = truths.as_deref_mut() {
-                        let lt = s.leaf_tri.borrow();
-                        t.insert(id, lt.iter().map(|x| if x.t >> r & 1 == 1 { crate::Truth::True } else if x.u >> r & 1 == 1 { crate::Truth::Unknown } else { crate::Truth::False }).collect());
-                    }
-                    if let Some(c) = contribs.as_deref_mut() {
-                        s.record_contributions(c, id, b, r, plan, fields);
-                    }
+                if kept && (seg.locs.is_some() || truths.is_some() || contribs.is_some()) {
+                    kept_row(seg, &s, id, b, r, plan, fields, truths.as_deref_mut(), contribs.as_deref_mut());
                 }
             }
         }
+    }
+}
+
+/// What a search keeps of a row `rank_tree` kept, when it keeps any (`with_rows`, the general
+/// path's truths, `with_contributions`): out of its row loop, which none of them is on by default.
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn kept_row(seg: &Seg, s: &Scan<false>, id: u64, b: u32, r: u32, plan: &PredPlan, fields: &[Option<FieldScan>], truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>, contribs: Option<&mut std::collections::HashMap<u64, Vec<Vec<f64>>>>) {
+    seg.locate(id, b << SHIFT | r);
+    if let Some(t) = truths {
+        let lt = s.leaf_tri.borrow();
+        t.insert(id, lt.iter().map(|x| if x.t >> r & 1 == 1 { crate::Truth::True } else if x.u >> r & 1 == 1 { crate::Truth::Unknown } else { crate::Truth::False }).collect());
+    }
+    if let Some(c) = contribs {
+        s.record_contributions(c, id, b, r, plan, fields);
     }
 }
 
