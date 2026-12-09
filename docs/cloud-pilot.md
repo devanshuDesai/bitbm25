@@ -22,8 +22,9 @@ enough for any threshold: A/A spreads are 0.00005% or less, where the laptop's a
 
 1. **It counts a different instruction set.** The VM is x86-64 and the laptop aarch64. Five of the
    six engine workloads and the build agree with the laptop to within 0.0035; **or/top10 reads
-   1.0093 here (fails) and 0.9817 on the laptop (passes)**, and the difference is one inlining
-   decision of LLVM's for x86-64 (below). bench_v2 shows the same on a larger scale: 19 of its 50
+   1.0093 here (fails) and 0.9817 on the laptop (passes)**. Two functions of the ranked path hold
+   the difference: `Lanes::any_reaching`, which LLVM inlines for x86-64 at fd58fc6 and calls out of
+   line at b1ffea2, and the code around its call (below). bench_v2 shows the same on a larger scale: 19 of its 50
    top10 workloads are over 1.005 here (most at 1.02 to 1.027), where the laptop's detalloc run
    had none. So a cloud x86-64 gate is a gate of x86-64 code: it can fail where the laptop
    passes, and the reverse.
@@ -286,8 +287,9 @@ to the same instructions (the binaries differ; both are rustc 0ef1bc386's).
 Here or/top10 fails the 1.005 gate; on the laptop the same code passes it by 1.8%. Where the
 +0.93% comes from (one callgrind run a side with `REPS=1`, `callgrind_annotate`, self cost):
 `Lanes::any_reaching` (`src/scan.rs`, `#[inline]` at both revisions) is inlined at fd58fc6 and an
-out-of-line call at b1ffea2, +1.80M instructions for the 300 queries; `Scan::ranked_block` +0.86M;
-the sum, +2.74M on 388M, is the run's whole difference. That is an inlining choice of LLVM's for
+out-of-line call at b1ffea2, +1.80M instructions for the 300 queries; `Scan::ranked_block` (where
+its caller, `ranked_or_block`, is counted) +0.86M; the sum, +2.74M on 388M, is the run's whole
+difference. That is an inlining choice of LLVM's for
 x86-64 in a caller that changed (b1ffea2 compiles the scan twice, on a const counting flag),
 and the laptop's ledger records the same workload swinging on inlining before (`add_bounds`:
 1.0124 against 0.9816). So on this workload the gate measures the target's code generation more
@@ -335,8 +337,11 @@ covered/order-by-ts 0.97). Of the 59 count and aggregate workloads, 2 are over u
 (qs-boost/(w0-w1)^-0.5/count 1.0102, covered/two-keys/agg 1.0081) and 1 under detalloc; 54 are
 within 0.001 of 1. The laptop's detalloc run had every workload at 1.0038 or less but 3 that are
 noise of its run. So bench_v2 says what the engine's or/top10 says: on x86-64 much of the ranked
-(top10) path costs 0.5% to 2.7% more at b1ffea2 than at fd58fc6,
-and on aarch64 it does not.
+(top10) path costs 0.5% to 2.7% more at b1ffea2 than at fd58fc6, and on aarch64 it does not.
+The same two functions hold it: in a callgrind profile of `ONLY=one-field/or-of-leaves` (bench_v2
+runs a warm-up pass and the counted pass of top10), `Lanes::any_reaching` is +469,792 at b1ffea2
+(an out-of-line call; none at fd58fc6) and `Scan::ranked_block` +280,864. Half their sum, one
+pass, is 375,328: 97% of the workload's +385,035 in the gate.
 
 The allocator: under fixseed alone covered/two-keys/agg reads 1.0081 and under detalloc 1.0001,
 the pattern the laptop's ledger has for the same workload at 818269d (fixseed 1.0189, detalloc
