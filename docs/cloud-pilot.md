@@ -266,4 +266,4 @@ ABV2
 
 The engine half of the gate as run here (A/B only, fixseed, phrase/count at 2 pairs, the build at
 2 pairs) took 65 minutes of wall time on 4 vCPUs; at the laptop's 6 pairs throughout it would be
-about 2 hours.
+about 2.8 hours (phrase/count and the build each three batches of four 25-minute runs).
