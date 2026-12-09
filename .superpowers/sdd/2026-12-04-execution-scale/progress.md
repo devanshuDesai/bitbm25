@@ -155,3 +155,53 @@ Executor: inline, one session; tasks B1 and B5 only (lead ruling 14), then the i
 - Ruling: t/041's `REPLICA IDENTITY FULL` table is beyond the plan. A bitbm25 index has no
   `amgettuple`, so it is never the apply worker's lookup index; the table shows rows found by
   scanning are maintained too. — cost if wrong: none.
+
+### D2: The write benchmark — Step 1 only (open-search-bench-es `es-bench` 5d645df)
+
+- `bench/writes.py` implements `run(dsn, minutes=30, writers=8, rate=200, readers=8)` and returns the
+  plan's dict, plus:
+  - per-10-s `windows` (query p99, its degradation, the debt);
+  - `calls_for_d3`: spec §9's two triggers, None when the run can't tell (no flushes);
+  - counts, `segments_max`, `debt_unlisted_max`, `vacuums`, the achieved `insert_rows_per_s`,
+    `build_s` and the settings.
+  The CLI is `python -m bench.writes --dsn ... [--out PATH]`.
+- `tests/test_writes.py` has 4 tests: `test_writes_summary` (synthetic latencies in, every field
+  out), both triggers needing both halves, a run without flushes saying "undecided", and the
+  unlisted-segment count. RED: `bench.writes` didn't exist. GREEN: 4/4.
+- Smoke on pgrx-w2's 18 dev server (port 29318; a debug build with injection points), under
+  bench.lock: 2 writers at 20 rows/s each, 2 readers, 20,000 rows, `max_mutable_segment_size =
+  131072` so flushes happen, 45 s per phase. It took 94 s in all and produced every field:
+  - 180 write transactions, 40 rows/s achieved, 6 flushes;
+  - 191,138 queries against 279,231 in the reference phase;
+  - no VACUUM ran, so the debt stayed 0.
+  The numbers mean nothing for D3 on that build and machine (24 GB of swap in use).
+  Results: `/Volumes/ExternalData/esb-logs/writes-smoke2.json`. The table was dropped and the dev
+  server stopped afterwards.
+- The first smoke ran every client as a thread of one process. Its median write was 3.6 ms against
+  1.5–1.7 ms measured alone, and its insert p99 (318 ms) was above the p99 at flushes (111 ms). With
+  16 clients sharing one interpreter lock, a client's timed span includes waits for the others. A
+  wait of that size is the same order as the 10× median the flush trigger compares against, so it
+  could fire falsely. Every client is now a process of its own (spawn; clients import only psycopg
+  and the standard library). Latencies come back as flat `array('d')` buffers and are summarized
+  with numpy, so 30 minutes of samples never become Python objects.
+- Ruling: `rate` is each writer's rows a second (8 × 200 = 1,600 rows/s at the defaults), read as the
+  rate beside `writers` in the interface. — cost if wrong: the 30-minute run offers 8× the meant
+  load; `--rate 25` is the other reading.
+- Ruling: each write transaction also deletes and rewrites `churn × batch` of the writer's own rows
+  (default 0.1 × 10: one delete and one text rewrite per 10 inserts). With inserts alone no row is
+  ever excluded, so debt (excluded / rows) stays 0 and spec §9's second trigger can never fire. —
+  cost if wrong: `--churn 0` runs insert-only.
+- Ruling: a transaction is "at a flush" when `index_info`'s `pending.rows` is lower after it than
+  before. The generation alone also moves on VACUUM's manifest swaps. `index_info` is read outside
+  the timed span. `flushes` counts the distinct generations among those transactions. — cost if
+  wrong: a flush and a VACUUM swap inside one transaction count once.
+- Ruling: debt is over `index_info`'s first 64 listed segments (its only per-segment view), and
+  `debt_unlisted_max` reports any it didn't list. A window's debt is the most of the samples at its
+  two ends. Percentiles are numpy's linear interpolation (never past the largest value). — cost if
+  wrong: an unlisted segment's debt is missed, and the report says so.
+- Ruling: `run` builds its own table: `rows` (default 500,000) synthetic Zipf documents from
+  `corpus.synthetic` in 50,000-row chunks, and a `tokenizer = 'whitespace'` index plus
+  `index_options`. Queries are 200 two-term ORs over vocabulary ranks 20–2000, top-10 by score.
+  Readers run closed-loop without server-side prepared statements (`prepare_threshold=None`: custom
+  plans, like the gate's plain mode). — cost if wrong: a different corpus or query mix for the
+  30-minute run is a flag away (`--rows`; the query list is one function).
