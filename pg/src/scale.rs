@@ -1,6 +1,8 @@
 //! Execution and scale (wave 4, Part A): the switches of the scan's heap access and planning,
 //! each off until the wave gate sets its default (plan ruling R3).
 
+use pgrx::pg_sys;
+
 pub(crate) static ENABLE_READ_STREAM: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
 pub(crate) static ENABLE_INDEX_ONLY: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
 pub(crate) static ENABLE_JOIN_LIMIT_HINT: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
@@ -45,4 +47,44 @@ pub(crate) fn register_gucs() {
         pgrx::GucContext::Userset,
         pgrx::GucFlags::default(),
     );
+}
+
+/// `bitbm25.prewarm` (A9): every segment's cache file made ready (a missing one built from the
+/// pages, `cache::ensure`) and read through; with `mode` `'all'` also every block of the index's
+/// pages into shared buffers, as `pg_prewarm` reads them. Returns the bytes read. Needs `SELECT`
+/// on the table (or on the index's columns), as reading the index does.
+pub(crate) fn prewarm(index: pgrx::PgRelation, mode: &str) -> i64 {
+    let all = match mode {
+        "cache" => false,
+        "all" => true,
+        _ => crate::diag::Diag::new("invalid-input", pgrx::PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("bitbm25.prewarm's mode is 'cache' or 'all', not '{mode}'"))
+            .hint("Check the value the message names.")
+            .raise(),
+    };
+    let rel = crate::am::open_bitbm25_index(index.oid());
+    // SAFETY: an open index's pg_index row.
+    let nkeys = unsafe { (*(*rel.as_ptr()).rd_index).indnkeyatts };
+    crate::functions::require_select(&rel, &(1..=nkeys).collect::<Vec<i16>>());
+    let meta = crate::page::meta::read_meta(&rel);
+    let _ = crate::descriptor::read_descriptor(&rel, &meta); // refuses another analysis version
+    let m = crate::page::manifest::read_manifest(&rel, &meta);
+    let mut bytes = 0u64;
+    for e in &m.segments {
+        drop(crate::cache::ensure(&rel, meta.incarnation, e));
+        let path = crate::cache::segment_path(&rel, meta.incarnation, e);
+        bytes += crate::cache::read_through(&path).unwrap_or_else(|err| crate::diag::raise_io(&format!("read bitbm25 cache file {}", path.display()), err));
+    }
+    if all {
+        // SAFETY: the open index; each buffer released at once.
+        unsafe {
+            let blocks = pg_sys::RelationGetNumberOfBlocksInFork(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM);
+            for b in 0..blocks {
+                pgrx::check_for_interrupts();
+                let buf = pg_sys::ReadBufferExtended(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM, b, pg_sys::ReadBufferMode::RBM_NORMAL, std::ptr::null_mut());
+                pg_sys::ReleaseBuffer(buf);
+                bytes += pg_sys::BLCKSZ as u64;
+            }
+        }
+    }
+    bytes as i64
 }

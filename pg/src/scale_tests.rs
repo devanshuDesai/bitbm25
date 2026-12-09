@@ -1,6 +1,6 @@
 //! Tests of execution and scale (wave 4, Part A): `EXPLAIN ANALYZE`'s counters (A4), read streams
 //! (A5), index-only output (A6), the LIMIT hint below foreign-key joins (A7), pending delta reuse
-//! (A8). A pg_test runs in one transaction, where VACUUM can't: `cleanup` calls its index side as
+//! (A8), prewarm (A9). A pg_test runs in one transaction, where VACUUM can't: `cleanup` calls its index side as
 //! VACUUM does.
 
 #[pgrx::pg_schema]
@@ -616,5 +616,61 @@ mod tests {
             pd_equals_fresh();
         }
         assert_eq!(builds().1, before.1);
+    }
+
+    /// `sql`'s error as the current role: (SQLSTATE, bitbm25 error id from its HINT, if any).
+    fn refusal(tag: &str, sql: &str) -> (String, String) {
+        Spi::run(&format!(
+            "CREATE OR REPLACE FUNCTION pg_temp.refusal_{tag}() RETURNS text[] LANGUAGE plpgsql AS $f$
+             DECLARE s text; h text;
+             BEGIN
+               EXECUTE {};
+               RETURN NULL;
+             EXCEPTION WHEN OTHERS THEN
+               GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE, h = PG_EXCEPTION_HINT;
+               RETURN ARRAY[s, h];
+             END $f$",
+            pgrx::spi::quote_literal(sql)
+        ))
+        .unwrap();
+        let f: Vec<String> = Spi::get_one::<Vec<Option<String>>>(&format!("SELECT pg_temp.refusal_{tag}()")).unwrap().expect("no error").into_iter().map(|x| x.unwrap_or_default()).collect();
+        let id = f[1].rsplit("See bitbm25 error ").next().unwrap_or("").trim_end_matches('.').to_string();
+        (f[0].clone(), id)
+    }
+
+    fn one(sql: &str) -> i64 {
+        Spi::get_one::<i64>(sql).unwrap().unwrap()
+    }
+
+    /// The bytes it reads: every cache file's; with `'all'` the index's pages too; a missing file
+    /// built again first.
+    #[pg_test]
+    fn prewarm_returns_bytes() {
+        t_table();
+        Spi::run("INSERT INTO t SELECT g, 'w' || g % 100 FROM generate_series(2001, 2200) g").unwrap();
+        cleanup("t_idx");
+        let cache = one("SELECT bitbm25.cache_bytes('t_idx')");
+        assert!(cache > 0);
+        assert_eq!(one("SELECT bitbm25.prewarm('t_idx')"), cache);
+        assert_eq!(one("SELECT bitbm25.prewarm('t_idx', 'all')"), cache + one("SELECT pg_relation_size('t_idx')"));
+        let rel = open_named("t_idx");
+        let meta = meta_of("t_idx");
+        let path = crate::cache::segment_path(&rel, meta.incarnation, &manifest_of("t_idx").segments[0]);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(one("SELECT bitbm25.prewarm('t_idx')"), cache);
+        assert!(path.exists());
+    }
+
+    #[pg_test]
+    fn prewarm_refusals() {
+        t_table();
+        assert_eq!(refusal("mode", "SELECT bitbm25.prewarm('t_idx', 'x')"), ("22023".into(), "invalid-input".into()));
+        Spi::run("CREATE INDEX t_btree ON t (id)").unwrap();
+        assert_eq!(refusal("btree", "SELECT bitbm25.prewarm('t_btree')").1, "not-a-bitbm25-index");
+        Spi::run("CREATE ROLE bitbm25_pw; SET ROLE bitbm25_pw").unwrap();
+        assert_eq!(refusal("noexec", "SELECT bitbm25.prewarm('t_idx')").0, "42501");
+        Spi::run("RESET ROLE; GRANT EXECUTE ON FUNCTION bitbm25.prewarm(regclass, text) TO bitbm25_pw; SET ROLE bitbm25_pw").unwrap();
+        assert_eq!(refusal("nosel", "SELECT bitbm25.prewarm('t_idx')").1, "permission-denied");
+        Spi::run("RESET ROLE").unwrap();
     }
 }
