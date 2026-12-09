@@ -2017,7 +2017,7 @@ mod tests {
         assert_eq!(weights("(AT LEAST 2 OF [a b c]) NEAR/5 d"), w(&[("a", 1.0), ("b", 1.0), ("c", 1.0), ("d", 1.0)]));
         assert_eq!(weights("(AT LEAST 2 OF [be be or]) NEAR/3 to"), w(&[("be", 2.0), ("or", 1.0), ("to", 1.0)]));
         assert_eq!(weights("(AT LEAST 2 OF [be^2 be or]) NEAR/3 to"), w(&[("be", 3.0), ("or", 1.0), ("to", 1.0)]));
-        assert_eq!(leaf("(AT LEAST 2 OF [be^2 be or]) NEAR/3 to").0.pinned_terms(), ["be"].into_iter().collect());
+        assert_eq!(leaf("(AT LEAST 2 OF [be^2 be or]) NEAR/3 to").0.pinned_terms(), ["be"].into_iter().collect::<std::collections::HashSet<_>>());
         assert_eq!(weights("beer~2^3"), w(&[("beer", 3.0)]));
         assert_eq!(weights("t1 AND NOT t2^2"), w(&[("t1", 1.0)]));
     }
