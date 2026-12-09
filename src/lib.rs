@@ -450,6 +450,33 @@ pub struct ScanCounters {
     pub searches: u64,
 }
 
+/// A covered column's values over one segment (`Segment::column_bounds`): what a host needs to
+/// find which key range a segment holds, and what a search settles whole segments by.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnBounds {
+    /// The least and greatest non-NULL value in Postgres's order (NaN greatest, keywords by their
+    /// bytes; of every element, for an array column). None when no row holds one, and for a
+    /// range column, whose summaries hold no order.
+    pub min_max: Option<(Value<'static>, Value<'static>)>,
+    /// Whether some row is NULL.
+    pub nulls: bool,
+}
+
+impl Segment {
+    /// Column `col`'s bounds over this segment, from its block summaries: read on first use and
+    /// kept, nothing at open. A column the segment lacks (built before it existed) is NULL in
+    /// every row: `{ min_max: None, nulls: true }`.
+    pub fn column_bounds(&self, col: u16) -> ColumnBounds {
+        match self.index().columns.get(col as usize) {
+            None => ColumnBounds { min_max: None, nulls: true },
+            Some(c) => {
+                let b = c.column_bounds();
+                ColumnBounds { min_max: b.min_max.clone(), nulls: b.nulls != 0 }
+            }
+        }
+    }
+}
+
 impl Search {
     /// Checks the query and the parts and expands the query's patterns into the parts' terms.
     /// Fails (`InvalidInput`) on a query that fails `Query::check`, patterns past their limits,
@@ -1374,7 +1401,9 @@ impl CollectionStats {
 }
 
 /// The best `k` rows of a `Pred` tree over `segs`: statistics per field its BM25 leaves score
-/// (from the parts, or `ext`), each segment ranked by `scan::rank_tree`.
+/// (from the parts, or `ext`), each segment ranked by `scan::rank_tree`, but for those its
+/// top-level filters leave no row of (`scan::tree_skips`), which are skipped after their
+/// statistics are counted.
 #[allow(clippy::type_complexity)]
 fn search_tree(
     segs: &[SegView],
@@ -1417,6 +1446,10 @@ fn search_tree(
     for (part, &(idx, del)) in segs.iter().enumerate() {
         if stop() {
             break;
+        }
+        if scan::tree_skips(idx, plan) {
+            scan::tally(counters, |c| _ = c.segments_pruned.fetch_add(1, Relaxed));
+            continue;
         }
         let terms: Vec<Option<QTerm>> = plan.terms.iter().enumerate().map(|(j, (f, t))| idx.lookup_in(*f, t.as_bytes()).map(|m| QTerm { p: idx.postings(&m), idf: idf[j] })).collect();
         let fields: Vec<Option<scan::FieldScan>> = (0..nf).map(|f| Some(scan::FieldScan::new(stats[f].as_ref()?, idx.fields.get(f)?))).collect();
@@ -1638,7 +1671,8 @@ fn plan_range(n: &pred::PNode, plan: &pred::PredPlan, idf: f64, k1p1: &dyn Fn(u1
     }
 }
 
-/// Runs a `Pred` tree's plan over every segment into an unscored sink.
+/// Runs a `Pred` tree's plan over every segment into an unscored sink, but for the segments its
+/// top-level filters leave no row of (`scan::tree_skips`).
 fn visit_tree(segs: &[SegView], plan: &pred::PredPlan, sink: &mut Sink, stop: &dyn Fn() -> bool, counters: Option<&scan::Cells>) {
     // TRUE exactly where a row holds one of its terms (an OR of leaves that are ORs of terms)?
     fn any_term(n: &pred::PNode, plan: &pred::PredPlan) -> bool {
@@ -1660,6 +1694,11 @@ fn visit_tree(segs: &[SegView], plan: &pred::PredPlan, sink: &mut Sink, stop: &d
     for &(idx, del) in segs {
         if stop() {
             break;
+        }
+        // (a union of terms has no filter to settle a segment by)
+        if !union && scan::tree_skips(idx, plan) {
+            scan::tally(counters, |c| _ = c.segments_pruned.fetch_add(1, Relaxed));
+            continue;
         }
         let terms: Vec<Option<QTerm>> = plan.terms.iter().map(|(f, t)| idx.lookup_in(*f, t.as_bytes()).map(|m| QTerm { p: idx.postings(&m), idf: 0.0 })).collect();
         scan::tally(counters, |c| _ = c.segments.fetch_add(1, Relaxed));

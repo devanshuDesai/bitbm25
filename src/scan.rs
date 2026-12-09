@@ -1408,29 +1408,68 @@ pub(crate) fn filters_true(idx: &Index, b: u32, filters: &[Filter], rows: u64) -
     filters.iter().fold(rows, |m, f| if m == 0 { 0 } else { m & filter_tri(idx, b, f, m).t })
 }
 
-/// How column filters apply to segment `idx`, judged once from each column's whole range: `None`
-/// if no row passes them, `Some(None)` if every row does, else `Some(Some(keep))`, block by block.
+/// How column filters apply to segment `idx`, judged once from each column's bounds
+/// (`segment_truth`): `None` if no row passes them, `Some(None)` if every row does, else
+/// `Some(Some(keep))`, block by block.
 pub(crate) fn segment_keep<'a>(idx: &Index, filters: &[Filter], keep: &'a dyn Fn(u32, u64) -> u64) -> Option<Option<&'a dyn Fn(u32, u64) -> u64>> {
     let mut all = true;
     for f in filters {
-        let truth = match idx.columns.get(filter_col(f) as usize) {
-            None => filter_row(f, &Value::Null), // a column this segment lacks is NULL in every row
-            Some(col) => match (f, col.range()) {
-                (Filter::Cmp { op, value, .. }, Some((lo, hi))) if *value != Value::Null => match range_truth(*op, value, lo, hi) {
-                    Some((true, _)) => Some(false),
-                    Some((_, true)) => Some(true),
-                    _ => None,
-                },
-                _ => None,
-            },
-        };
-        match truth {
+        match segment_truth(idx, f) {
             Some(true) => {}
-            None if idx.columns.get(filter_col(f) as usize).is_some() => all = false, // block by block
-            _ => return None, // FALSE everywhere, or UNKNOWN (NULL) in every row
+            Some(false) => return None,
+            None => all = false, // block by block
         }
     }
     Some((!all).then_some(keep))
+}
+
+/// Whether the top-level filters of a `Pred` tree (the root's children, if it is an AND, or the
+/// root) leave no row of segment `idx` TRUE: then the general path skips it.
+pub(crate) fn tree_skips(idx: &Index, plan: &PredPlan) -> bool {
+    let top = match &plan.root {
+        PNode::And(kids) => kids.as_slice(),
+        root => std::slice::from_ref(root),
+    };
+    top.iter().any(|n| matches!(n, PNode::Filter(f) if segment_truth(idx, f) == Some(false)))
+}
+
+/// Filter `f` over every row of segment `idx`, judged from its column's bounds (every comparison
+/// in Postgres's order, `pg_cmp`: NaN greatest, keywords by their bytes): `Some(true)` if TRUE in
+/// every row, `Some(false)` if in none (each FALSE or UNKNOWN), `None` if only its blocks can tell.
+pub(crate) fn segment_truth(idx: &Index, f: &Filter) -> Option<bool> {
+    use crate::column::{HAS_EMPTY, HAS_NULL_ELEMENT};
+    // a column this segment lacks (built before it existed), or NULL in every row: `IS NULL` TRUE,
+    // every comparison UNKNOWN
+    let every_null = || Some(filter_row(f, &Value::Null) == Some(true));
+    let Some(col) = idx.columns.get(filter_col(f) as usize) else { return every_null() };
+    let b = col.column_bounds();
+    if b.nulls == col.rows() {
+        return every_null();
+    }
+    match f {
+        Filter::IsNull(_) => (b.nulls == 0).then_some(false),
+        Filter::In { values, .. } if values.is_empty() => Some(false), // FALSE in every row
+        _ => {
+            // FALSE in every non-NULL row below settles the segment: its NULL rows are UNKNOWN
+            let (lo, hi) = b.min_max.as_ref()?;
+            match f {
+                Filter::Cmp { op, value, .. } => match range_truth(*op, value, lo, hi)? {
+                    (true, _) => Some(false),
+                    (_, true) if b.nulls == 0 && b.flags & (HAS_EMPTY | HAS_NULL_ELEMENT) == 0 => Some(true),
+                    _ => None,
+                },
+                // no value (element) equals one listed outside [min, max]; a NULL lies outside
+                Filter::In { values, .. } => values.iter().all(|v| !matches!((pg_cmp(v, lo), pg_cmp(v, hi)), (Some(l), Some(h)) if l.is_ge() && h.is_le())).then_some(false),
+                // the keys with a prefix are those from it up to the next prefix: none lies in
+                // [min, max] when max sorts before the prefix, or min after every such key
+                Filter::Prefix { prefix, .. } => match (lo, hi) {
+                    (Value::Keyword(lo), Value::Keyword(hi)) => (**hi < prefix[..] || (**lo > prefix[..] && !lo.starts_with(prefix))).then_some(false),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+    }
 }
 
 /// Whether a comparison `op c` is FALSE in every value from `lo` to `hi`, and whether TRUE in
