@@ -2097,3 +2097,15 @@ These override the plan text where they differ. Builders ledger each one they ap
     `retired` option, and touches no file Part A changes. D2's `bench/writes.py` and its unit test
     are written now in open-search-bench-es (`es-bench`); its 30-minute run (Step 2) and the D3 decision
     stay in Part D on the parent's go, against the code D3 would change.
+
+16. **D5 and D4's harness move up to `piece-es-b` while B still waits on A (2026-12-08).** D1 landed
+    (piece-es-b b504db8: t/041 23 assertions, t/042 29; `./check.sh 18` and `17` TAP 463/463) and
+    D2's harness (es-bench 5d645df, `tests/test_writes.py` 4/4). D5 (packaging) touches no file Part A
+    changes except a new README section, so it runs now on `piece-es-b`: release packages build with
+    `icu jieba chinese-convert lindera-ja lindera-ko` and never `lindera-zh`, `pg_test` or
+    `injection_points`, offline (`CARGO_NET_OFFLINE=true`, `LINDERA_CACHE` at the analysis piece's
+    `/Volumes/ExternalData/XDG/lindera-cache-an`); a build that wants the network stops and reports.
+    The Dockerfile and the workflow are written, not built or run (no image pulls, no push). D4's
+    Step 1 (`bench/calibrate.py`'s `nnls`, `fit`, the cost-unit factor and the run's collection,
+    reading A4's pinned EXPLAIN property names, and `tests/test_calibrate.py`) is written now in
+    `es-bench`; its run (Step 2) and the constants wait until B and C have merged, on the parent's go.
