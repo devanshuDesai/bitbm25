@@ -182,7 +182,7 @@ pairs, `REPS=60`, the empty-query open subtracted, the 250k segment built by `wa
 | and/top10 | 7,354,244,772 | 7,354,244,283 | 1.00000 | 0.000015% / 0.000019% |
 | and/count | 3,870,785,564 | 3,870,785,515 | 1.00000 | 0.000031% / 0.000029% |
 | phrase/top10 | 19,314,910,018 | 19,314,909,435 | 1.00000 | 0.000008% / 0.000006% |
-| phrase/count | AAPC |
+| phrase/count | 365,065,896,048 | 365,065,896,151 | 1.00000 | 0.0000004% / 0.0000004% |
 | build 250k (2 pairs) | AABUILD |
 
 The laptop's hardware counter varies about ±0.1% run to run; callgrind varies by a few hundred
