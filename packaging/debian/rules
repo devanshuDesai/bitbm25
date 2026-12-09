@@ -1,0 +1,28 @@
+#!/usr/bin/make -f
+# PGDG-style: one binary package per Postgres version in debian/pgversions (`pg_buildext
+# updatecontrol` writes control from control.in). Copy packaging/debian to debian/ at the source
+# root. packaging/build.sh builds each version (the release features, the CC-CEDICT check); it
+# needs cargo-pgrx 0.20.1 on PATH, initialised for those versions.
+
+PKGVERS = $(shell pg_buildext supported-versions)
+DEB_HOST_ARCH ?= $(shell dpkg-architecture -qDEB_HOST_ARCH)
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	set -e; for v in $(PKGVERS); do \
+	  sh packaging/build.sh $$v /usr/lib/postgresql/$$v/bin/pg_config; \
+	done
+
+# packaging/smoke.sh needs the package installed; CI runs it after installing.
+override_dh_auto_test:
+
+override_dh_auto_install:
+	set -e; for v in $(PKGVERS); do \
+	  mkdir -p debian/postgresql-$$v-pg-bitbm25; \
+	  cp -a packaging/out/$$v-$(DEB_HOST_ARCH)/. debian/postgresql-$$v-pg-bitbm25/; \
+	done
+
+override_dh_auto_clean:
+	rm -rf packaging/out pg/target

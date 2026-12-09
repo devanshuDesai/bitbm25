@@ -1,0 +1,5 @@
+pg-bitbm25 (0.1.0-1) UNRELEASED; urgency=medium
+
+  * Initial package.
+
+ -- pg_bitbm25 packager <packager@example.invalid>  Tue, 08 Dec 2026 12:00:00 +0000

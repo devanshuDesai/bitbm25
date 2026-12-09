@@ -1,0 +1,31 @@
+pg_bitbm25
+
+Licensed under either of the Apache License, Version 2.0 (LICENSE-APACHE) or the MIT license
+(LICENSE-MIT), at your option.
+
+This package is built with the cargo features icu, jieba, chinese-convert, lindera-ja and
+lindera-ko. It embeds analysis code and data from other projects, each under its own licence; the
+full texts are in this directory. Nothing is copied from ParadeDB or Lead (both AGPL).
+
+- Lucene's ASCIIFoldingFilter table, as ported by Tantivy (accents=ascii): Apache-2.0 (Lucene),
+  MIT (Tantivy's port). LICENSE-APACHE, tantivy-MIT.txt.
+- NLTK stopword lists, and stopwords-iso's Czech and Polish lists, through the stop-words crate
+  (stop=): MIT (the crate and stopwords-iso), NLTK's data under Apache-2.0.
+  stop-words-and-stopwords-iso.txt, LICENSE-APACHE.
+- Czech (Dolamic, aggressive) and Polish (Yarovoy) stemmers, tantivy-stemmers (stem=czech,
+  stem=polish): BSD-3-Clause. tantivy-stemmers-BSD-3-Clause.txt.
+- ICU4X word segmentation and its dictionaries, icu_segmenter (tokenizer icu): Unicode-3.0.
+  icu4x-Unicode-3.0.txt.
+- Jieba (jieba-rs) and its embedded dictionary, from Python jieba (tokenizer jieba): MIT.
+  jieba-MIT.txt.
+- OpenCC's conversion dictionaries, through opencc-jieba-rs (chinese_convert): Apache-2.0 (the
+  dictionaries), MIT (the crate). opencc-dictionaries-Apache-2.0.txt, opencc-jieba-rs-MIT.txt.
+- Lindera (lindera, lindera-analysis) (tokenizers lindera_ja, lindera_ko): MIT. lindera-MIT.txt.
+- IPADIC, mecab-ipadic 2.7.0 (tokenizer lindera_ja): IPADIC's own permissive licence. ipadic.txt.
+- mecab-ko-dic 2.1.1 (tokenizer lindera_ko): Apache-2.0. ko-dic.txt.
+
+Not included: the lindera_zh tokenizer and its CC-CEDICT dictionary, which is licensed under
+Creative Commons Attribution-ShareAlike 4.0 International. Chinese in this package is covered by
+the jieba and icu tokenizers. An index naming lindera_zh fails with analyzer-not-built; a build
+from source with the cargo feature lindera-zh has it, and must carry CC-CEDICT's attribution and
+licence for that data.

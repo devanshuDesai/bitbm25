@@ -23,9 +23,32 @@ SELECT count(*) FROM posts WHERE body ==> 'apple OR grape';
 
 The design is in `docs/superpowers/specs/2026-11-20-postgres-extension-design.md`.
 
-## Install
+## Installing
 
-Needs Rust and [cargo-pgrx](https://github.com/pgcentralfoundation/pgrx) 0.20.1.
+`CREATE EXTENSION pg_bitbm25` needs nothing else: no `shared_preload_libraries` entry and no
+settings. The library loads when a backend first opens a bitbm25 index.
+
+Release packages, for Postgres 17 and 18 on x86-64 and arm64, carry every tokenizer but
+`lindera_zh` (its CC-CEDICT dictionary is CC BY-SA 4.0; see "Tokenizers with large data" under
+[Index options](#index-options)). Each is built from `packaging/` by `packaging/build.sh`, which
+fails if CC-CEDICT reaches the package, and smoke-tested by `packaging/smoke.sh` (a fresh cluster,
+an index for each tokenizer, a query) in `.github/workflows/package.yml`; publishing them to the
+repositories below is a release step.
+
+| Artifact | Built from | Install |
+|---|---|---|
+| Debian and Ubuntu (PGDG layout) | `packaging/debian/` | `apt install ./postgresql-18-pg-bitbm25_0.1.0-1_amd64.deb` |
+| RHEL, Rocky, Fedora (PGDG layout) | `packaging/rpm/pg_bitbm25.spec` | `dnf install ./pg_bitbm25_18-0.1.0-1PGDG.<dist>.<arch>.rpm` |
+| Homebrew, for `postgresql@17` and `postgresql@18` | `packaging/homebrew/pg_bitbm25.rb` (a tap's formula) | `brew install <tap>/pg_bitbm25` |
+| Docker | `packaging/docker/Dockerfile` (`postgres:17` or `postgres:18`, the files added) | `docker run -e POSTGRES_PASSWORD=.. <image>` |
+| PGXN (a source distribution) | `META.json` | build from source, below |
+| Files | `packaging/build.sh <17\|18> [pg_config]` → `packaging/out/<pg>-<arch>/`, a tree of `pg_config`'s install paths | copy the tree onto `/` |
+
+Each package installs the licences and notices of the code and data it embeds (see [Analysis
+data licences](../README.md#analysis-data-licences)) under `pg_config --docdir`, in
+`extension/pg_bitbm25/`.
+
+From source, with Rust and [cargo-pgrx](https://github.com/pgcentralfoundation/pgrx) 0.20.1:
 
 ```bash
 cargo install cargo-pgrx --version 0.20.1 --locked
@@ -33,8 +56,8 @@ cargo pgrx init --pg18 "$(which pg_config)"
 cargo pgrx install --release --pg-config "$(which pg_config)"
 ```
 
-No `shared_preload_libraries` entry is needed: the library loads when a backend first opens a
-bitbm25 index.
+That builds none of the large-data tokenizers; `sh packaging/build.sh 18 "$(which pg_config)"`
+builds the release set.
 
 ## SQL
 

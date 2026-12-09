@@ -1,0 +1,27 @@
+Source: pg-bitbm25
+Section: database
+Priority: optional
+Maintainer: pg_bitbm25 packager <packager@example.invalid>
+Build-Depends: debhelper-compat (= 13), postgresql-server-dev-all (>= 217~), cargo, rustc, clang,
+ libclang-dev, pkgconf
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+Homepage: https://github.com/devanshuDesai/bitbm25
+
+Package: postgresql-17-pg-bitbm25
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, postgresql-17
+Description: exact-BM25 full-text search index for PostgreSQL 17
+ pg_bitbm25 is an index access method that answers full-text queries with exact BM25
+ scores, on the bitbm25 engine. CREATE EXTENSION pg_bitbm25 needs no preloading and no
+ settings. Built with the icu, jieba, chinese-convert, lindera-ja and lindera-ko tokenizers;
+ lindera_zh (CC-CEDICT, CC BY-SA 4.0) is not included.
+
+Package: postgresql-18-pg-bitbm25
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, postgresql-18
+Description: exact-BM25 full-text search index for PostgreSQL 18
+ pg_bitbm25 is an index access method that answers full-text queries with exact BM25
+ scores, on the bitbm25 engine. CREATE EXTENSION pg_bitbm25 needs no preloading and no
+ settings. Built with the icu, jieba, chinese-convert, lindera-ja and lindera-ko tokenizers;
+ lindera_zh (CC-CEDICT, CC BY-SA 4.0) is not included.

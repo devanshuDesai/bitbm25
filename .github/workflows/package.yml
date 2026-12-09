@@ -1,0 +1,115 @@
+# Release packages for Postgres 17 and 18 on x86-64 and arm64: build (packaging/build.sh: the
+# release features, the CC-CEDICT check), install, smoke (packaging/smoke.sh), upload. The Debian
+# package and the Docker image are built and smoke-tested too; nothing is published or pushed.
+name: package
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - "packaging/**"
+      - "META.json"
+      - ".github/workflows/package.yml"
+      - "Cargo.toml"
+      - "pg/Cargo.toml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: pg${{ matrix.pg }} ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [17, 18]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # Debian with the PGDG packages: the libc and paths of the postgres image and apt.postgresql.org.
+    container: postgres:${{ matrix.pg }}
+    env:
+      PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl git \
+            pkg-config clang libclang-dev debhelper dpkg-dev postgresql-server-dev-all \
+            postgresql-server-dev-${{ matrix.pg }}
+      - name: Rust and cargo-pgrx
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/cargo" install cargo-pgrx --version 0.20.1 --locked
+          "$HOME/.cargo/bin/cargo" pgrx init --pg${{ matrix.pg }} "$PG_CONFIG"
+      - name: Build
+        run: sh packaging/build.sh ${{ matrix.pg }} "$PG_CONFIG"
+      - name: Install and smoke
+        run: |
+          cp -a packaging/out/${{ matrix.pg }}-${{ matrix.arch }}/. /
+          chmod -R a+rX packaging
+          su postgres -s /bin/sh -c "sh packaging/smoke.sh $PG_CONFIG"
+      - name: Debian package
+        env:
+          PG_SUPPORTED_VERSIONS: ${{ matrix.pg }}
+        run: |
+          cp -r packaging/debian debian
+          pg_buildext updatecontrol
+          dpkg-buildpackage -us -uc -b -d -nc
+          mkdir -p dist
+          mv ../*.deb dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pg_bitbm25-pg${{ matrix.pg }}-linux-${{ matrix.arch }}
+          path: packaging/out/${{ matrix.pg }}-${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pg_bitbm25-pg${{ matrix.pg }}-deb-${{ matrix.arch }}
+          path: dist/*.deb
+
+  docker:
+    name: docker pg${{ matrix.pg }} ${{ matrix.arch }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [17, 18]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pg_bitbm25-pg${{ matrix.pg }}-linux-${{ matrix.arch }}
+          path: packaging/out/${{ matrix.pg }}-${{ matrix.arch }}
+      - name: Build the image
+        run: |
+          docker buildx build --platform linux/${{ matrix.arch }} --build-arg PG=${{ matrix.pg }} \
+            -f packaging/docker/Dockerfile -t pg_bitbm25:${{ matrix.pg }} --load .
+      - name: Smoke
+        run: |
+          docker run --rm -u postgres -v "$PWD/packaging:/packaging:ro" pg_bitbm25:${{ matrix.pg }} \
+            sh /packaging/smoke.sh /usr/lib/postgresql/${{ matrix.pg }}/bin
+
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm ruby
+      - run: rpmspec -P --define 'pgmajorversion 18' packaging/rpm/pg_bitbm25.spec > /dev/null
+      - run: ruby -c packaging/homebrew/pg_bitbm25.rb
+      - run: python3 -m json.tool META.json > /dev/null
+      - run: for f in packaging/*.sh; do sh -n "$f"; done

@@ -4,7 +4,7 @@
 
 ## README
 
-- [Install](../README.md#install): the README's "Install" section
+- [Installing](../README.md#installing): the README's "Installing" section
 - [SQL](../README.md#sql): the README's "SQL" section
 - [Functions](../README.md#functions): the README's "Functions" section
 - [Index options](../README.md#index-options): the README's "Index options" section

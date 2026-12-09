@@ -1,0 +1,38 @@
+{
+  "name": "pg_bitbm25",
+  "abstract": "Exact-BM25 full-text search for Postgres: an index access method on the bitbm25 engine",
+  "description": "An index access method that answers full-text queries with exact BM25 scores. CREATE EXTENSION pg_bitbm25 needs no preloading and no settings. Builds with Rust and cargo-pgrx 0.20.1 (see pg/README.md, Installing).",
+  "version": "0.1.0",
+  "maintainer": ["pg_bitbm25 packager <packager@example.invalid>"],
+  "license": ["mit", "apache_2_0"],
+  "provides": {
+    "pg_bitbm25": {
+      "abstract": "Exact-BM25 full-text search index",
+      "file": "pg/pg_bitbm25.control",
+      "docfile": "pg/README.md",
+      "version": "0.1.0"
+    }
+  },
+  "prereqs": {
+    "runtime": {
+      "requires": {
+        "PostgreSQL": "17.0.0"
+      }
+    }
+  },
+  "resources": {
+    "homepage": "https://github.com/devanshuDesai/bitbm25",
+    "repository": {
+      "url": "https://github.com/devanshuDesai/bitbm25.git",
+      "web": "https://github.com/devanshuDesai/bitbm25",
+      "type": "git"
+    }
+  },
+  "tags": ["full-text search", "bm25", "index access method", "search"],
+  "release_status": "unstable",
+  "generated_by": "hand",
+  "meta-spec": {
+    "version": "1.0.0",
+    "url": "https://pgxn.org/meta/spec.txt"
+  }
+}
