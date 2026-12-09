@@ -1225,6 +1225,13 @@ fn plan_may_match(n: &PNode, plan: &PredPlan, present: &dyn Fn(usize) -> bool) -
     }
 }
 
+/// `plan_may_match`'s presence test for block `i` of `rank_tree`'s window: a term is present when
+/// it has rows there. Made outside `rank_tree_in`, so both its copies pass one closure type (one
+/// vtable), which LTO can see through as it did when there was one copy.
+fn present_in(rows_of: &[Vec<u64>], i: usize) -> impl Fn(usize) -> bool + '_ {
+    move |j| rows_of[j].get(i).is_some_and(|&m| m != 0)
+}
+
 /// A block's rows under SQL's three truth values: `t` TRUE, `u` UNKNOWN, the rest FALSE.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Tri {
@@ -1749,12 +1756,22 @@ pub(crate) enum Ranker<'r> {
 /// with `with_contributions`; `located` (with the segment's part number): where each kept row
 /// stands, for a search with `with_rows`.
 ///
-/// One copy, its counters' tallies checked as it runs (`tally`): they are per block, and a second,
-/// non-counting copy cost this one the inlining of its one-caller helpers. Its `Scan` methods are
-/// the non-counting ones `run_tree` calls: none of them tallies here (`kept`'s filter count needs
-/// `Seg.keep`, which `search_tree` never sets).
+/// Two copies, chosen once per segment as `run` chooses: one counting (`C`), one with no tally
+/// branch at all. A tally checked per block cost a column-ordered top 10 about 1% (its row loop
+/// rules most rows out, so the block's own work is small). Its `Scan` methods are the non-counting
+/// ones `run_tree` calls: none of them tallies here (`kept`'s filter count needs `Seg.keep`, which
+/// `search_tree` never sets).
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], mut ranker: Ranker, prune: bool, mut truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>, mut contribs: Option<&mut std::collections::HashMap<u64, Vec<Vec<f64>>>>, mut located: Option<(&mut std::collections::HashMap<u64, crate::RowAt>, u32)>) {
+pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], ranker: Ranker, prune: bool, truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>, contribs: Option<&mut std::collections::HashMap<u64, Vec<Vec<f64>>>>, located: Option<(&mut std::collections::HashMap<u64, crate::RowAt>, u32)>) {
+    if seg.counters.is_some() {
+        rank_tree_in::<true>(seg, plan, fields, ranker, prune, truths, contribs, located)
+    } else {
+        rank_tree_in::<false>(seg, plan, fields, ranker, prune, truths, contribs, located)
+    }
+}
+
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn rank_tree_in<const C: bool>(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], mut ranker: Ranker, prune: bool, mut truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>, mut contribs: Option<&mut std::collections::HashMap<u64, Vec<Vec<f64>>>>, mut located: Option<(&mut std::collections::HashMap<u64, crate::RowAt>, u32)>) {
     // An OR of BM25 leaves that each match where they hold a term: a row's score is the sum over
     // the terms it holds (each weighted by its leaves), whatever their fields, so it ranks as one
     // OR, each term with its own field's constants.
@@ -1799,6 +1816,15 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
     // an AT LEAST skips blocks where too few of its kids can match (exact); plans without one
     // keep the block selection as it was
     let msm = plan.leaves.iter().any(|l| l.node.has_at_least());
+    // ordered by a column first: that column here (none: every row's value there is NULL) and its
+    // order, for the row loop's limit check
+    let first_col = match &ranker {
+        Ranker::Tuples { top, .. } => match top.keys.first() {
+            Some(&crate::SortKey::Column { col, desc, nulls_first }) => Some((idx.columns.get(col as usize), desc, nulls_first)),
+            _ => None,
+        },
+        Ranker::Score(_) => None,
+    };
     by_most.sort_by(|&a, &b| most[a].total_cmp(&most[b]));
     for b0 in (0..blocks).step_by(window as usize) {
         if (seg.stop)() {
@@ -1823,7 +1849,7 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
                 };
                 if compose(&plan.root, &over) * (1.0 + 1e-5) < top.threshold() as f64 {
                     // counted: every block of the window that could hold a match
-                    tally(seg.counters, |c| {
+                    seg.tally::<C>(|c| {
                         any.fill(if plan.needs_term { 0 } else { !0 });
                         seg.terms.iter().flatten().for_each(|t| t.p.or_into(b0, any));
                         c.bound(any.iter().filter(|&&a| a != 0).count() as u64)
@@ -1892,7 +1918,7 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
         for b in b0..b1 {
             if lazy && any[(b - b0) as usize] == 0 {
                 // counted: a block holding only terms that can't reach the threshold (MaxScore)
-                tally(seg.counters, |c| {
+                seg.tally::<C>(|c| {
                     let i = (b - b0) as usize;
                     if theta.is_some() && (!plan.needs_term || rows_of.iter().any(|w| w.get(i).is_some_and(|&m| m != 0))) {
                         c.bound(1)
@@ -1901,13 +1927,13 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
                 continue;
             }
             let i = (b - b0) as usize;
-            if msm && !plan_may_match(&plan.root, plan, &|j| rows_of[j].get(i).is_some_and(|&m| m != 0)) {
+            if msm && !plan_may_match(&plan.root, plan, &present_in(&rows_of, i)) {
                 continue;
             }
             if let (true, Ranker::Score(top)) = (windowed, &ranker) {
                 let i = (b - b0) as usize;
                 if top.heap.len() == top.k && top.threshold() > 0.0 && compose(&plan.root, &|l| leaf_bounds[l][i]) * (1.0 + 1e-5) < top.threshold() as f64 {
-                    tally(seg.counters, |c| c.bound(1));
+                    seg.tally::<C>(|c| c.bound(1));
                     continue;
                 }
             }
@@ -1926,7 +1952,7 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
                     }
                 };
                 if skip {
-                    tally(seg.counters, |c| c.bound(1));
+                    seg.tally::<C>(|c| c.bound(1));
                     continue;
                 }
             }
@@ -1953,12 +1979,12 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
                         }
                     }
                     rows &= lanes.reaching(200);
-                    tally(seg.counters, |c| if rows == 0 { c.bound(1) });
+                    seg.tally::<C>(|c| if rows == 0 { c.bound(1) });
                 }
             }
             // counted: the rows scored, before the row loop so that it carries nothing (those a
             // column-first limit rules out are taken back as it does)
-            tally(seg.counters, |c| {
+            seg.tally::<C>(|c| {
                 c.scored(rows);
                 s.counted.set(rows);
             });
@@ -1967,17 +1993,15 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
                 rows &= rows - 1;
                 // ordered by a column first: a row whose value there sorts after the limit's can't
                 // enter (nor be the row past a cursor batch's group), so it isn't scored
-                if let Ranker::Tuples { top, floor, .. } = &ranker {
-                    if let (Some(&crate::SortKey::Column { col, desc, nulls_first }), Some(limit)) = (top.keys.first(), top.kth().or(*floor)) {
-                        if let Some(crate::SortValue::Value(l)) = limit.keys.first() {
-                            let v = idx.columns.get(col as usize).map_or(Value::Null, |c| c.value((b << SHIFT | r) as usize));
-                            if crate::cmp_values(&v, l, desc, nulls_first).is_gt() {
-                                tally(seg.counters, |c| {
-                                    s.counted.set(s.counted.get() & !(1 << r));
-                                    c.ruled_out(s.counted.get());
-                                });
-                                continue;
-                            }
+                if let (Some((column, desc, nulls_first)), Ranker::Tuples { top, floor, .. }) = (first_col, &ranker) {
+                    if let Some(crate::SortValue::Value(l)) = top.kth().or(*floor).and_then(|t| t.keys.first()) {
+                        let v = column.map_or(Value::Null, |c| c.value((b << SHIFT | r) as usize));
+                        if crate::cmp_values(&v, l, desc, nulls_first).is_gt() {
+                            seg.tally::<C>(|c| {
+                                s.counted.set(s.counted.get() & !(1 << r));
+                                c.ruled_out(s.counted.get());
+                            });
+                            continue;
                         }
                     }
                 }
