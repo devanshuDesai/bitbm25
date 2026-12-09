@@ -1,4 +1,4 @@
-# Deterministic instruction counts (macOS)
+# Deterministic instruction counts (macOS and Linux)
 
 The standard method for per-piece instruction-count gates: A/B pairs of whole processes, each with
 fixed hash seeds and no ASLR, compared on instructions retired.
@@ -58,3 +58,40 @@ in one test (the kernel's page-fault work is in the count). Read the medians' ra
 ratios show what noise is left (one seed is one hash layout, the same for A and B). Setup that maps
 and faults in files still varies about ±1.5% (2G instructions opening a 250k-row index), so where a
 gate subtracts a setup-only run, prefer more loops of the workload over more pairs.
+
+## Linux
+
+The same method with Linux's means (`build.sh` picks the platform; `ab.py` sets `LD_PRELOAD`
+instead of `DYLD_INSERT_LIBRARIES`):
+
+- `measure-linux.c`: `measure <path> [args...]` forks, sets `personality(ADDR_NO_RANDOMIZE)` in the
+  child, and counts the child's user-space instructions (its threads and children included). The
+  counter is a hardware one through `perf_event_open` (`PERF_COUNT_HW_INSTRUCTIONS`,
+  `exclude_kernel`) where the machine has a PMU, else valgrind's callgrind (`valgrind
+  --tool=callgrind`: every instruction the program executes, counted by valgrind's JIT, user space
+  only). `DET_COUNTER=perf|callgrind` forces one. Cloud VMs mostly have no PMU (`dmesg`: "no PMU
+  driver, software events only"; `perf stat -e instructions:u` says `<not supported>`), so there it
+  is callgrind: deterministic, but 30 to 60 times slower than the program alone.
+- `fixseed-linux.c` (`fixseed.so`): defines `getrandom`, `getentropy` and `arc4random*` to return a
+  fixed byte. Rust's `std` looks `getrandom` up in libc (a weak symbol, so the preload wins).
+- `detalloc-linux.c` (`detalloc.so`): `detalloc.c`'s allocator as glibc's `malloc` family (glibc
+  lets a preloaded library replace it). Its lock yields instead of spinning: under valgrind one
+  thread runs at a time, and a spinning waiter would count instructions until its slice ended.
+  `DETALLOC_ARENA_GB` sizes the arena (default 32). Load it after fixseed:
+  `LD_PRELOAD=$PWD/target/det/fixseed.so:$PWD/target/det/detalloc.so`.
+- `examples/bench_v2.rs` reads its per-workload counts in process: `perf_event_open` on itself, or
+  under `measure`'s callgrind, a callgrind dump (a client request) read back from the file whose
+  name `measure` passes in `DET_CALLGRIND_OUT`, with collection off while it reads.
+- `DET_JOBS=<n>` makes `ab.py` run up to n commands at once. Use it only with callgrind, whose
+  counts do not depend on what else runs.
+
+```sh
+sh bench/det/build.sh
+target/det/seed_check; LD_PRELOAD=$PWD/target/det/fixseed.so target/det/seed_check
+DET_JOBS=4 python3 bench/det/ab.py 6 'REPS=2 MODE=top10 WARM=0 /x/old run seg q-or.tsv /dev/null' \
+    'REPS=2 MODE=top10 WARM=0 /x/new run seg q-or.tsv /dev/null' \
+    'MODE=top10 WARM=0 /x/old run seg q-empty.tsv /dev/null' 'MODE=top10 WARM=0 /x/new run seg q-empty.tsv /dev/null'
+```
+
+`wiki-corpus.py` and `gate-queries.py` make a stand-in for the gate's corpus and query files from a
+Wikipedia dump (docs/cloud-pilot.md says which, and how to run them).
