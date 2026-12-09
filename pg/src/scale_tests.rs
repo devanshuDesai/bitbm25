@@ -1,5 +1,6 @@
-//! Tests of execution and scale (wave 4, Part A): `EXPLAIN ANALYZE`'s counters (A4). A pg_test runs
-//! in one transaction, where VACUUM can't: `cleanup` calls its index side as VACUUM does.
+//! Tests of execution and scale (wave 4, Part A): `EXPLAIN ANALYZE`'s counters (A4), read streams
+//! (A5). A pg_test runs in one transaction, where VACUUM can't: `cleanup` calls its index side as
+//! VACUUM does.
 
 #[pgrx::pg_schema]
 mod tests {
@@ -218,5 +219,92 @@ mod tests {
         // 7 rows match both: each one returned or filtered out was fetched
         let removed = property(&text, "Rows Removed by Filter").unwrap_or(0);
         assert!(property(&text, "Segments").is_some_and(|n| n > 0) && property(&text, "Heap Fetches") == Some(7 + removed), "{text}");
+    }
+
+    /// s(id, body, n, x): 2,000 rows (fillfactor 50), a bitbm25 index on (body, n); 500 rows
+    /// HOT-updated on x (not indexed), 100 deleted, none vacuumed.
+    fn s_table() {
+        Spi::run(
+            "CREATE TABLE s (id int, body text, n int, x int) WITH (fillfactor = 50);
+             INSERT INTO s SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 || ' w' || g * 13 % 100, g % 37, 0 FROM generate_series(1, 2000) g;
+             CREATE INDEX s_idx ON s USING bitbm25 (body, n) WITH (tokenizer = 'whitespace'); ANALYZE s;
+             UPDATE s SET x = 1 WHERE id % 4 = 0; DELETE FROM s WHERE id % 20 = 1",
+        )
+        .unwrap();
+        let hot: i64 = Spi::get_one("SELECT n_tup_hot_upd FROM pg_stat_xact_user_tables WHERE relname = 's'").unwrap().unwrap();
+        assert!(hot > 0, "no HOT update");
+    }
+
+    /// Each row of `sql`: its id and, if it selects one, its score's bits.
+    fn rows(sql: &str) -> Vec<(i32, Option<u32>)> {
+        Spi::connect(|c| {
+            let t = c.select(sql, None, &[]).unwrap();
+            let scored = t.columns().unwrap() > 1;
+            t.map(|r| (r.get::<i32>(1).unwrap().unwrap(), scored.then(|| r.get::<f32>(2).unwrap().unwrap().to_bits()))).collect()
+        })
+    }
+
+    /// The same rows, scores and order with the read stream on as off.
+    fn stream_equals_fetch(sql: &str) -> usize {
+        Spi::run("SET bitbm25.enable_read_stream = off").unwrap();
+        let off = rows(sql);
+        Spi::run("SET bitbm25.enable_read_stream = on").unwrap();
+        let on = rows(sql);
+        Spi::run("RESET bitbm25.enable_read_stream").unwrap();
+        assert_eq!(on, off, "{sql}");
+        on.len()
+    }
+
+    /// Unordered, best first with and without a LIMIT, by a covered column, with a leaf in the
+    /// quals: the stream fetches what `index_fetch_tuple` does, HOT chains and dead rows included.
+    #[pg_test]
+    fn read_stream_equals_fetch() {
+        s_table();
+        let mut n = 0;
+        for k in 0..20 {
+            let q = format!("body ==> 'w{k}'");
+            n += stream_equals_fetch(&format!("SELECT id FROM s WHERE {q}"));
+            stream_equals_fetch(&format!("SELECT id, bitbm25.score(ctid) FROM s WHERE {q}"));
+            stream_equals_fetch(&format!("SELECT id, bitbm25.score(ctid) FROM s WHERE {q} ORDER BY bitbm25.score(ctid) DESC LIMIT 10"));
+            stream_equals_fetch(&format!("SELECT id, bitbm25.score(ctid) FROM s WHERE {q} ORDER BY bitbm25.score(ctid) DESC"));
+            stream_equals_fetch(&format!("SELECT id FROM s WHERE {q} ORDER BY n, id"));
+            stream_equals_fetch(&format!("SELECT id FROM s WHERE body ==> 'w{k}' OR body ==> 'w{}' AND id > 5", k + 1));
+        }
+        assert!(n > 500, "{n}");
+        // many batches (each at most effective_io_concurrency rows), the stream reset at each
+        let many = stream_equals_fetch("SELECT id, bitbm25.score(ctid) FROM s WHERE body ==> 'w1 OR w2 OR w3 OR w4 OR w5 OR w6 OR w7 OR w8' ORDER BY bitbm25.score(ctid) DESC");
+        assert!(many >= 400, "{many}");
+    }
+
+    /// An unordered scan's heap pages are its rows' distinct blocks.
+    #[pg_test]
+    fn read_stream_heap_pages() {
+        t_table();
+        Spi::run("SET bitbm25.enable_read_stream = on").unwrap();
+        let text = analyze("SELECT id FROM t WHERE body ==> 'w1'");
+        Spi::run("RESET bitbm25.enable_read_stream").unwrap();
+        let pages: i64 = Spi::get_one("SELECT count(DISTINCT (ctid::text::point)[0]) FROM t WHERE body ==> 'w1'").unwrap().unwrap();
+        assert_eq!(property(&text, "Heap Pages"), Some(pages), "{text}");
+    }
+
+    /// Reading ahead never forces the cursor to refill: a top 10 searches once.
+    #[pg_test]
+    fn read_ahead_within_buffered() {
+        t_table();
+        Spi::run("SET bitbm25.enable_read_stream = on").unwrap();
+        let text = analyze(TOP);
+        assert_eq!(property(&text, "Searches"), Some(1), "{text}");
+        assert_eq!(property(&text, "Heap Fetches"), Some(10), "{text}");
+    }
+
+    /// With no I/O concurrency the stream reads one block at a time, and the rows are the same.
+    #[pg_test]
+    fn read_stream_io_concurrency_zero() {
+        s_table();
+        Spi::run("SET effective_io_concurrency = 0").unwrap();
+        for k in 0..5 {
+            stream_equals_fetch(&format!("SELECT id, bitbm25.score(ctid) FROM s WHERE body ==> 'w{k}' ORDER BY bitbm25.score(ctid) DESC"));
+            stream_equals_fetch(&format!("SELECT id FROM s WHERE body ==> 'w{k}'"));
+        }
     }
 }
