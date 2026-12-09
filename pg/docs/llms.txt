@@ -12,6 +12,7 @@
 - [How it stores and maintains the index](../README.md#how-it-stores-and-maintains-the-index): the README's "How it stores and maintains the index" section
 - [Index shape](../README.md#index-shape): the README's "Index shape" section
 - [Feature cost and switches](../README.md#feature-cost-and-switches): the README's "Feature cost and switches" section
+- [Execution and scale](../README.md#execution-and-scale): the README's "Execution and scale" section
 - [TINQL equivalents of tsquery operators](../README.md#tinql-equivalents-of-tsquery-operators): the README's "TINQL equivalents of tsquery operators" section
 - [For agents](../README.md#for-agents): the README's "For agents" section
 - [Documented differences](../README.md#documented-differences): the README's "Documented differences" section
