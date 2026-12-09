@@ -130,7 +130,8 @@ laptop's counter, and what it doesn't:
 - It is slow: 30 to 95 times the program's own CPU time, and valgrind runs a program's threads one
   at a time. Measured here (user CPU, one run): engine or/count 0.58 s natively, 53.8 s under
   callgrind (93 times); or/top10 1.8 s and about 100 s (55 times); phrase/count 48.6 s and about
-  27 min (about 33 times, with other jobs on the machine). With 4 vCPUs, `DET_JOBS=4` runs 4 at once.
+  27 min (about 33 times, with other jobs on the machine); the 250k build 48 s and 25 min (31
+  times). With 4 vCPUs, `DET_JOBS=4` runs 4 at once.
 
 Checks: `seed_check` prints a different order on each plain run and one order under
 `LD_PRELOAD=fixseed.so` (also under valgrind and with detalloc). `DET_COUNTER=perf measure /bin/true`
@@ -183,7 +184,7 @@ pairs, `REPS=60`, the empty-query open subtracted, the 250k segment built by `wa
 | and/count | 3,870,785,564 | 3,870,785,515 | 1.00000 | 0.000031% / 0.000029% |
 | phrase/top10 | 19,314,910,018 | 19,314,909,435 | 1.00000 | 0.000008% / 0.000006% |
 | phrase/count | 365,065,896,048 | 365,065,896,151 | 1.00000 | 0.0000004% / 0.0000004% |
-| build 250k (2 pairs) | AABUILD |
+| build 250k (2 pairs) | 223,485,754,548 | 223,485,753,703 | 1.00000 | 0.000001% / 0.000000% |
 
 The laptop's hardware counter varies about ±0.1% run to run; callgrind varies by a few hundred
 to about a thousand instructions in billions, three to four orders of magnitude less. (What still
