@@ -475,9 +475,9 @@ fixseed and 1.0074 under detalloc: here that is the ranked path's cost, not the 
 | Corpus and query files (download and extraction) | about 5 min |
 | Release `bench` and `bench_v2` at both revisions | 192 s (fd58fc6), 100 s (b1ffea2, incremental) |
 | Engine suites | 3 min |
-| pgrx pg18 and pg17 (lint allowed) | 20.7 + 24.3 min |
+| pgrx pg18 and pg17: the failing compiles, then with the lint allowed | 283 + 221 s; 20.7 + 24.3 min |
 | `check.sh` from its install step, both versions, twice | 4.1 + 3.4 + 6.4 + 6.1 min |
-| A/A queries, 6 pairs (with warm-ups; the first five shared the machine with the suites) | or/top10 731 s, or/count 477 s, and/top10 339 s, and/count 234 s, phrase/top10 564 s, phrase/count 6,766 s: 2.5 h |
+| A/A queries, 6 pairs (with warm-ups; each shared the machine with the suites for part of its time) | or/top10 731 s, or/count 477 s, and/top10 339 s, and/count 234 s, phrase/top10 564 s, phrase/count 6,766 s: 2.5 h |
 | A/A build, 2 pairs | 1,494 s |
 | A/B queries, fixseed (phrase/count 2 pairs) | 2,547 s |
 | A/B build, 2 pairs | 1,373 s |
