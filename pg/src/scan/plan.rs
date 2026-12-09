@@ -1998,6 +1998,12 @@ pub(crate) unsafe extern "C-unwind" fn explain(node: *mut pg_sys::CustomScanStat
         if !p.agg_note.is_empty() {
             text(c"Aggregate Not Pushed Down", p.agg_note);
         }
+        // the counters, under ANALYZE on an instrumented node (A4)
+        if (*es).analyze {
+            if let Some((c, heap, indexes)) = super::exec::counters_of(node).or_else(|| super::count::counters_of(node)) {
+                super::exec::explain_counters(es, &c, heap, &indexes);
+            }
+        }
     }
 }
 

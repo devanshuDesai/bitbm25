@@ -8,6 +8,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use bitbm25::Segment;
 use pgrx::prelude::*;
@@ -19,6 +20,17 @@ use crate::page::stamp::Kind;
 
 /// The cache's root, relative to the data directory (every backend's working directory).
 pub(crate) const ROOT: &str = "bitbm25_cache";
+
+/// The cache files this backend has mapped and built (`ensure`), so far: an instrumented scan
+/// reads them before and after it opens its views (`EXPLAIN ANALYZE`'s `Cache Files Mapped` and
+/// `Cache Files Built`). A file built is then mapped, and counts in both.
+pub(crate) static MAPPED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static BUILT: AtomicU64 = AtomicU64::new(0);
+
+/// `MAPPED` and `BUILT` as they stand.
+pub(crate) fn files() -> (u64, u64) {
+    (MAPPED.load(Relaxed), BUILT.load(Relaxed))
+}
 
 fn current_stamp() -> String {
     // SAFETY: plain reads of the cluster's identity and its current timeline.
@@ -99,7 +111,10 @@ pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Se
     let mut last = None;
     for _ in 0..8 {
         match Segment::open(&path).map_err(|err| vanished(&path, err)) {
-            Ok(s) => return s,
+            Ok(s) => {
+                MAPPED.fetch_add(1, Relaxed);
+                return s;
+            }
             // none yet, or wiped meanwhile (a new cluster history's stamp, a file system cleanup;
             // a sweep never removes a directory a live transaction may use: `relfilenumber_in_use`)
             Err(err) if err.kind() == io::ErrorKind::NotFound => last = Some(step("open", err)),
@@ -114,7 +129,10 @@ pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Se
             }
         }
         match build(rel, e, &path) {
-            Ok(()) => continue, // renamed into place: open it
+            Ok(()) => {
+                BUILT.fetch_add(1, Relaxed);
+                continue; // renamed into place: open it
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => last = Some(err),
             Err(err) => fail("build", err),
         }
@@ -265,7 +283,6 @@ fn relfilenumber_in_use(spc: pg_sys::Oid, relnum: u32) -> bool {
 /// At most once a minute per backend unless forced. Best effort: whatever it can't remove waits
 /// for the next sweep.
 pub(crate) fn sweep(rel: &PgRelation, incarnation: u64, keep: &[PathBuf], force: bool) {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     if !force && now.saturating_sub(LAST.load(Relaxed)) < 60 {

@@ -1,0 +1,222 @@
+//! Tests of execution and scale (wave 4, Part A): `EXPLAIN ANALYZE`'s counters (A4). A pg_test runs
+//! in one transaction, where VACUUM can't: `cleanup` calls its index side as VACUUM does.
+
+#[pgrx::pg_schema]
+mod tests {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    use pgrx::prelude::*;
+
+    use crate::testing::{manifest_of, meta_of, open_named};
+
+    /// VACUUM's index cleanup of `index`: the pending rows flushed, merges, recycling.
+    fn cleanup(index: &str) {
+        let rel = open_named(index);
+        let mut info = pg_sys::IndexVacuumInfo { index: rel.as_ptr(), ..Default::default() };
+        // SAFETY: the arguments VACUUM passes: the open index, no earlier result.
+        unsafe { crate::vacuum::cleanup(&mut info, std::ptr::null_mut()) };
+    }
+
+    /// t(id, body): 2,000 rows of words w0–w99, a bitbm25 index on body.
+    fn t_table() {
+        Spi::run(
+            "CREATE TABLE t (id int, body text);
+             INSERT INTO t SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 || ' w' || g * 13 % 100 FROM generate_series(1, 2000) g;
+             CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace'); ANALYZE t",
+        )
+        .unwrap();
+    }
+
+    const TOP: &str = "SELECT id FROM t WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC LIMIT 10";
+
+    /// EXPLAIN's output as text (FORMAT XML's `xml` through PL/pgSQL, which takes it as text).
+    fn explain(options: &str, sql: &str) -> String {
+        let q = format!("EXPLAIN ({options}) {sql}");
+        let q = if options.contains("XML") {
+            Spi::run("CREATE OR REPLACE FUNCTION pg_temp.explain_text(q text) RETURNS SETOF text LANGUAGE plpgsql AS $f$ DECLARE r text; BEGIN FOR r IN EXECUTE q LOOP RETURN NEXT r; END LOOP; END $f$").unwrap();
+            format!("SELECT pg_temp.explain_text({})", pgrx::spi::quote_literal(&q))
+        } else {
+            q
+        };
+        Spi::connect(|c| c.select(&q, None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"))
+    }
+
+    fn analyze(sql: &str) -> String {
+        explain("ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF", sql)
+    }
+
+    /// The first bitbm25 node of `EXPLAIN (ANALYZE, FORMAT JSON)`'s plan.
+    fn scan_node(sql: &str) -> serde_json::Value {
+        fn find(n: &serde_json::Value) -> Option<serde_json::Value> {
+            if n.get("Custom Plan Provider").and_then(|p| p.as_str()).is_some_and(|p| p.starts_with("bitbm25")) {
+                return Some(n.clone());
+            }
+            n.get("Plans")?.as_array()?.iter().find_map(find)
+        }
+        let plan = Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}")).unwrap().unwrap().0;
+        find(&plan[0]["Plan"]).unwrap_or_else(|| panic!("no bitbm25 node: {plan}"))
+    }
+
+    /// The value of `label` in EXPLAIN's text output (`label: n`), if it is there.
+    fn property(text: &str, label: &str) -> Option<i64> {
+        text.lines().find_map(|l| l.trim().strip_prefix(&format!("{label}: "))?.parse().ok())
+    }
+
+    const PROPERTIES: [&str; 12] = [
+        "Segments",
+        "Segments Pruned",
+        "Blocks Scored",
+        "Blocks Skipped By Bound",
+        "Blocks Skipped By Filter",
+        "Rows Scored",
+        "Searches",
+        "Heap Fetches",
+        "Heap Pages",
+        "Cache Files Mapped",
+        "Cache Files Built",
+        "Pending Rows Searched",
+    ];
+
+    /// Every counter, in every format, typed: an ordered top 10 fetches 10 rows in one search.
+    #[pg_test]
+    fn explain_counters_every_format() {
+        t_table();
+        let n = scan_node(TOP);
+        for p in PROPERTIES {
+            assert!(n[p].is_i64(), "{p}: {n}");
+        }
+        assert_eq!(n["Heap Fetches"], 10, "{n}");
+        assert_eq!(n["Searches"], 1, "{n}");
+        assert!(n["Segments"].as_i64().unwrap() >= 1 && n["Rows Scored"].as_i64().unwrap() > 0, "{n}");
+        let text = analyze(TOP);
+        assert_eq!(property(&text, "Heap Fetches"), Some(10), "{text}");
+        assert_eq!(property(&text, "Searches"), Some(1), "{text}");
+        let xml = explain("ANALYZE, FORMAT XML", TOP);
+        assert!(xml.contains("<Heap-Fetches>10</Heap-Fetches>") && xml.contains("<Searches>1</Searches>"), "{xml}");
+        let yaml = explain("ANALYZE, FORMAT YAML", TOP);
+        assert!(yaml.contains("Heap Fetches: 10\n") && yaml.contains("Searches: 1\n"), "{yaml}");
+        // the heap pages are the fetched rows' distinct blocks
+        let pages: i64 = Spi::get_one(&format!("SELECT count(DISTINCT (ctid::text::point)[0]) FROM t WHERE id IN ({TOP})")).unwrap().unwrap();
+        assert_eq!(n["Heap Pages"], pages, "{n}");
+    }
+
+    /// Searches count only under ANALYZE: neither the query alone nor a plain EXPLAIN counts one.
+    #[pg_test]
+    fn counters_only_when_instrumented() {
+        t_table();
+        let counted = || crate::scan::exec::COUNTED_SEARCHES.load(Relaxed);
+        let before = counted();
+        Spi::connect(|c| c.select(TOP, None, &[]).unwrap().len());
+        explain("COSTS OFF", TOP);
+        assert_eq!(counted(), before);
+        analyze(TOP);
+        assert_eq!(counted(), before + 1);
+        let text = explain("COSTS OFF", TOP);
+        assert!(!text.contains("Rows Scored") && !text.contains("Heap Fetches"), "{text}");
+    }
+
+    /// The count and the aggregate scans count as the row scan does.
+    #[pg_test]
+    fn count_and_aggregate_counters() {
+        t_table();
+        let text = analyze("SELECT count(*) FROM t WHERE body ==> 'w1'");
+        assert!(text.contains("Custom Scan (bitbm25 count)"), "{text}");
+        assert!(property(&text, "Segments").unwrap() > 0 && property(&text, "Rows Scored").unwrap() > 0, "{text}");
+        assert_eq!(property(&text, "Searches"), Some(1), "{text}");
+        Spi::run("CREATE INDEX t_idx2 ON t USING bitbm25 (body, id) WITH (tokenizer = 'whitespace'); DROP INDEX t_idx").unwrap();
+        let q = "SELECT sum(id), max(id) FROM t WHERE body ==> 'w1'";
+        let text = analyze(q);
+        assert!(text.contains("Custom Scan (bitbm25 count)"), "{text}");
+        assert!(property(&text, "Segments").unwrap() > 0 && property(&text, "Rows Scored").unwrap() > 0, "{text}");
+        let sum: i64 = Spi::get_one(q).unwrap().unwrap();
+        let want: i64 = Spi::get_one("SELECT sum(id) FROM t WHERE body ~ '(^| )w1( |$)'").unwrap().unwrap();
+        assert_eq!(sum, want);
+    }
+
+    /// The pending rows a search reads.
+    #[pg_test]
+    fn pending_rows_searched() {
+        t_table();
+        assert_eq!(property(&analyze(TOP), "Pending Rows Searched"), Some(0));
+        Spi::run("INSERT INTO t SELECT g, 'w1 w2' FROM generate_series(3001, 3030) g").unwrap();
+        assert_eq!(meta_of("t_idx").pending.rows, 30);
+        let text = analyze(TOP);
+        assert_eq!(property(&text, "Pending Rows Searched"), Some(30), "{text}");
+        let text = analyze("SELECT count(*) FROM t WHERE body ==> 'w1'");
+        assert_eq!(property(&text, "Pending Rows Searched"), Some(30), "{text}");
+    }
+
+    /// The cache files a scan maps and builds: every segment's after this backend forgets them,
+    /// none the next time; a missing one built. (A plain EXPLAIN first, so the planner's own
+    /// reads of the segments' statistics, which map them too and are planning's work, are done.)
+    #[pg_test]
+    fn cache_files_counters() {
+        t_table();
+        Spi::run("INSERT INTO t SELECT g, 'w1 w2' FROM generate_series(3001, 3200) g").unwrap();
+        cleanup("t_idx");
+        let segments = manifest_of("t_idx").segments.len() as i64;
+        assert!(segments >= 1);
+        explain("COSTS OFF", TOP);
+        crate::view::forget(&open_named("t_idx"));
+        let text = analyze(TOP);
+        assert_eq!(property(&text, "Cache Files Mapped"), Some(segments), "{text}");
+        assert_eq!(property(&text, "Cache Files Built"), Some(0), "{text}");
+        let text = analyze(TOP);
+        assert_eq!(property(&text, "Cache Files Mapped"), Some(0), "{text}");
+        let rel = open_named("t_idx");
+        crate::view::forget(&rel);
+        let e = &manifest_of("t_idx").segments[0];
+        std::fs::remove_file(crate::cache::segment_path(&rel, meta_of("t_idx").incarnation, e)).unwrap();
+        let text = analyze(TOP);
+        assert_eq!(property(&text, "Cache Files Built"), Some(1), "{text}");
+        assert_eq!(property(&text, "Cache Files Mapped"), Some(segments), "{text}");
+    }
+
+    /// A user who may not see the table's statistics (row-level security; no SELECT on a column
+    /// the scan reads) sees the heap counters, not the engine's.
+    #[pg_test]
+    fn counters_hidden_under_rls() {
+        t_table();
+        Spi::run(
+            "ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY even ON t USING (id % 2 = 0);
+             CREATE ROLE bitbm25_policy; GRANT SELECT ON t TO bitbm25_policy; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_policy;
+             CREATE ROLE bitbm25_ids; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_ids;
+             CREATE VIEW v AS SELECT id FROM t WHERE body ==> 'w1'; GRANT SELECT ON v TO bitbm25_ids; ALTER TABLE t DISABLE ROW LEVEL SECURITY",
+        )
+        .unwrap();
+        let q = "SELECT id FROM t WHERE body ==> 'w1' LIMIT 5";
+        let text = analyze(q);
+        assert!(property(&text, "Rows Scored").is_some() && !text.contains("Engine Counters"), "{text}");
+        Spi::run("ALTER TABLE t ENABLE ROW LEVEL SECURITY; SET ROLE bitbm25_policy").unwrap();
+        let text = analyze(q);
+        assert!(text.contains("Custom Scan (bitbm25)"), "{text}");
+        assert!(text.contains("Engine Counters: hidden (row-level security)") && property(&text, "Rows Scored").is_none() && property(&text, "Pending Rows Searched").is_none(), "{text}");
+        assert!(property(&text, "Heap Fetches").is_some_and(|n| n > 0), "{text}");
+        Spi::run("RESET ROLE; ALTER TABLE t DISABLE ROW LEVEL SECURITY; GRANT SELECT (id) ON t TO bitbm25_ids; SET ROLE bitbm25_ids").unwrap();
+        let text = analyze("SELECT id FROM v LIMIT 5");
+        assert!(text.contains("Custom Scan (bitbm25)"), "{text}");
+        assert!(text.contains("Engine Counters: hidden (row-level security)") && property(&text, "Rows Scored").is_none(), "{text}");
+        assert!(property(&text, "Heap Fetches").is_some(), "{text}");
+    }
+
+    /// A multi-source scan: its probes and each source's rows (Query shape's), and the counters.
+    #[pg_test]
+    fn multi_source_counters() {
+        Spi::run(
+            "CREATE TABLE c (id int, title text, body text);
+             INSERT INTO c SELECT g, 'x' || g % 3, 'y' || g % 5 FROM generate_series(1, 100) g;
+             CREATE INDEX ix_t ON c USING bitbm25 (title); CREATE INDEX ix_b ON c USING bitbm25 (body); ANALYZE c",
+        )
+        .unwrap();
+        Spi::run("SET bitbm25.debug_multi_index = 'intersect'").unwrap();
+        crate::scan::multi::FORCE_DRIVING.with(|f| *f.borrow_mut() = Some(vec!["ix_t".into()]));
+        let text = analyze("SELECT id FROM c WHERE title ==> 'x1' AND body ==> 'y1'");
+        crate::scan::multi::FORCE_DRIVING.with(|f| *f.borrow_mut() = None);
+        Spi::run("RESET bitbm25.debug_multi_index").unwrap();
+        assert!(text.contains("Custom Scan (bitbm25 multi)") && text.contains("Combine: intersect"), "{text}");
+        assert!(text.contains("Rows Read: ix_t 34") && property(&text, "Probes").is_some(), "{text}");
+        // 7 rows match both: each one returned or filtered out was fetched
+        let removed = property(&text, "Rows Removed by Filter").unwrap_or(0);
+        assert!(property(&text, "Segments").is_some_and(|n| n > 0) && property(&text, "Heap Fetches") == Some(7 + removed), "{text}");
+    }
+}

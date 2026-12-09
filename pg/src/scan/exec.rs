@@ -124,6 +124,153 @@ struct BatchRow {
     at: Option<bitbm25::RowAt>,
 }
 
+/// What an instrumented scan read (`EXPLAIN ANALYZE`, `auto_explain.log_analyze`: spec §8), as
+/// EXPLAIN shows it: its heap fetches and the distinct heap blocks they read, the cache files it
+/// mapped and built, the pending rows it searched, and its searches' own counters.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HostCounters {
+    pub(crate) heap_fetches: u64,
+    pub(crate) heap_pages: u64,
+    pub(crate) cache_mapped: u64,
+    pub(crate) cache_built: u64,
+    pub(crate) pending_rows: u64,
+    pub(crate) engine: bitbm25::ScanCounters,
+}
+
+/// An instrumented scan's counting, kept while it runs (a scan that isn't runs without one).
+/// Shared through `&self` (the count scan reaches it through its searches' closures). A rescan
+/// folds the execution's searches and heap blocks into `done`: blocks are distinct per
+/// execution, summed over executions, as Postgres's heap block counts are.
+#[derive(Default)]
+pub(crate) struct Counting(std::cell::RefCell<Tally>);
+
+#[derive(Default)]
+struct Tally {
+    done: HostCounters,
+    searches: Vec<Search>,
+    pages: HashSet<pg_sys::BlockNumber>,
+}
+
+/// Tests: searches made to count (`Search::with_counters`).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) static COUNTED_SEARCHES: AtomicU64 = AtomicU64::new(0);
+
+impl Counting {
+    /// `search`, counting; its counters are read when EXPLAIN asks.
+    pub(crate) fn search(&self, search: Search) -> Search {
+        let search = search.with_counters();
+        #[cfg(any(test, feature = "pg_test"))]
+        COUNTED_SEARCHES.fetch_add(1, Relaxed);
+        self.0.borrow_mut().searches.push(search.clone());
+        search
+    }
+
+    /// A search reads `view`'s pending rows.
+    pub(crate) fn pending(&self, view: &crate::view::View) {
+        self.0.borrow_mut().done.pending_rows += view.pending.as_ref().map_or(0, |s| s.info().rows);
+    }
+
+    /// The row `id` fetched from the heap.
+    pub(crate) fn fetch(&self, id: u64) {
+        let mut t = self.0.borrow_mut();
+        t.done.heap_fetches += 1;
+        t.pages.insert((id >> 16) as pg_sys::BlockNumber);
+    }
+
+    /// `fetches` heap fetches, reading `pages` (distinct heap blocks).
+    pub(crate) fn fetched(&self, fetches: u64, pages: impl IntoIterator<Item = pg_sys::BlockNumber>) {
+        let mut t = self.0.borrow_mut();
+        t.done.heap_fetches += fetches;
+        t.pages.extend(pages);
+    }
+
+    /// The cache files mapped and built since `at` (`cache::files` then).
+    pub(crate) fn files_since(&self, at: (u64, u64)) {
+        let (mapped, built) = crate::cache::files();
+        let mut t = self.0.borrow_mut();
+        t.done.cache_mapped += mapped - at.0;
+        t.done.cache_built += built - at.1;
+    }
+
+    /// At a rescan: the execution's searches and blocks into `done`.
+    pub(crate) fn fold(&self) {
+        let c = self.read();
+        let mut t = self.0.borrow_mut();
+        t.done = c;
+        t.searches.clear();
+        t.pages.clear();
+    }
+
+    pub(crate) fn read(&self) -> HostCounters {
+        let t = self.0.borrow();
+        let mut c = t.done;
+        c.heap_pages += t.pages.len() as u64;
+        for s in &t.searches {
+            let n = s.counters();
+            let e = &mut c.engine;
+            e.segments += n.segments;
+            e.segments_pruned += n.segments_pruned;
+            e.blocks_scored += n.blocks_scored;
+            e.blocks_skipped_by_bound += n.blocks_skipped_by_bound;
+            e.blocks_skipped_by_filter += n.blocks_skipped_by_filter;
+            e.rows_scored += n.rows_scored;
+            e.searches += n.searches;
+        }
+        c
+    }
+}
+
+/// EXPLAIN's counters for a scan of `heap` through `indexes` (spec §8): `ExplainPropertyInteger`
+/// with no unit, in every format. The engine's row and block counters and the pending rows follow
+/// `pg_stats`' rule (R19, `cost::may_see_stats` over the indexes' key columns): a user who may not
+/// see them gets `Engine Counters: hidden (row-level security)` instead; the heap and cache
+/// counters show as Postgres's own heap counters do.
+pub(crate) unsafe fn explain_counters(es: *mut pg_sys::ExplainState, c: &HostCounters, heap: pg_sys::Oid, indexes: &[pg_sys::Relation]) {
+    // SAFETY: the caller's EXPLAIN state and open indexes.
+    unsafe {
+        let mut attnos = Vec::new();
+        for &ix in indexes {
+            let i = (*ix).rd_index;
+            attnos.extend_from_slice(std::slice::from_raw_parts((*i).indkey.values.as_ptr(), (*i).indnkeyatts as usize));
+        }
+        let int = |label: &std::ffi::CStr, v: u64| pg_sys::ExplainPropertyInteger(label.as_ptr(), std::ptr::null(), i64::try_from(v).unwrap_or(i64::MAX), es);
+        let visible = crate::scan::cost::may_see_stats(heap, &attnos);
+        if visible {
+            let e = &c.engine;
+            int(c"Segments", e.segments);
+            int(c"Segments Pruned", e.segments_pruned);
+            int(c"Blocks Scored", e.blocks_scored);
+            int(c"Blocks Skipped By Bound", e.blocks_skipped_by_bound);
+            int(c"Blocks Skipped By Filter", e.blocks_skipped_by_filter);
+            int(c"Rows Scored", e.rows_scored);
+            int(c"Searches", e.searches);
+        } else {
+            pg_sys::ExplainPropertyText(c"Engine Counters".as_ptr(), c"hidden (row-level security)".as_ptr(), es);
+        }
+        int(c"Heap Fetches", c.heap_fetches);
+        int(c"Heap Pages", c.heap_pages);
+        int(c"Cache Files Mapped", c.cache_mapped);
+        int(c"Cache Files Built", c.cache_built);
+        if visible {
+            int(c"Pending Rows Searched", c.pending_rows);
+        }
+    }
+}
+
+/// The row scan's counters and what EXPLAIN checks them against, if `node` is an instrumented row
+/// scan's.
+pub(crate) unsafe fn counters_of(node: *mut pg_sys::CustomScanState) -> Option<(HostCounters, pg_sys::Oid, Vec<pg_sys::Relation>)> {
+    // SAFETY: a scan node of ours; its state lives until ExecutorEnd, after EXPLAIN.
+    unsafe {
+        if !std::ptr::eq((*node).methods, &raw const EXEC_METHODS) {
+            return None;
+        }
+        let inner = (*node.cast::<ScanState>()).inner;
+        let c = inner.as_ref()?.counting.as_ref()?.read();
+        Some((c, (*(*inner).heap).rd_id, std::iter::once((*inner).index).chain((*inner).sources.iter().copied()).collect()))
+    }
+}
+
 pub(crate) struct Inner {
     private: Private,
     /// The plan node this state runs: EvalPlanQual runs a second state of the same node.
@@ -183,6 +330,8 @@ pub(crate) struct Inner {
     scoring: Option<Box<Scoring>>,
     /// The quals `max_score` applies to a candidate (`max_qual`; NULL: none), when it is bound.
     max_qual: *mut pg_sys::ExprState,
+    /// Under `EXPLAIN ANALYZE` (the node instrumented), what the scan reads (A4).
+    counting: Option<Box<Counting>>,
 }
 
 /// Part B's scoring for one execution (spec "How it runs", "`max_score`"): the policy's
@@ -425,6 +574,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
             above,
             scoring: None,
             max_qual,
+            counting: None,
         }));
         (*s).inner = inner;
         (*&raw mut SCANS).push((inner, (*estate).es_query_cxt));
@@ -738,6 +888,21 @@ impl Inner {
     }
 
     /// Whether the scan's quals call `leaf()`: a leaf left in them (not implied).
+    /// `search`, counting if the scan counts.
+    fn count_search(&self, search: Search) -> Search {
+        match &self.counting {
+            Some(c) => c.search(search),
+            None => search,
+        }
+    }
+
+    /// The scan's view's pending rows, searched, counted if the scan counts.
+    fn count_pending(&self) {
+        if let (Some(c), Some(v)) = (&self.counting, &self.view) {
+            c.pending(v);
+        }
+    }
+
     fn leaves_in_quals(&self) -> bool {
         self.private.tree.leaves.len() > self.private.tree.implied.len()
     }
@@ -1405,7 +1570,8 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
                 Some(_) => raise_engine(e, inner.at(&text, 0)),
                 None => raise(e),
             });
-            let search = search.interrupt(crate::diag::engine_interrupt);
+            let search = inner.count_search(search.interrupt(crate::diag::engine_interrupt));
+            inner.count_pending();
             mark("plain");
             inner.mode = Some(start_mode(search, inner.private.ordered(), inner.private.score_used(), first_refill(&inner.private)));
             if timing.is_some() {
@@ -1488,7 +1654,8 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
             inner.mode = Some(Mode::Matcher(Box::new(crate::scan::matcher::Batches::new(heap, estate, vec![one], None))));
             return;
         }
-        let mut search = Search::in_schema(schema.clone(), parts, pred).unwrap_or_else(|e| texts.raise(e)).interrupt(crate::diag::engine_interrupt);
+        let mut search = inner.count_search(Search::in_schema(schema.clone(), parts, pred).unwrap_or_else(|e| texts.raise(e)).interrupt(crate::diag::engine_interrupt));
+        inner.count_pending();
         if let Some(r) = resolved {
             // a policy that drives the scan weighs its elided terms 0 (pruning stays exact)
             let mut s = inner.scoring_for(r.clone(), &search, &desc, &schema, false);
@@ -1586,10 +1753,16 @@ unsafe fn start_multi(heap: pg_sys::Relation, estate: *mut pg_sys::EState, inner
         all.sort();
         for k in all {
             let (index, parts, desc, schema, impure) = if k == 0 {
+                if streamed.contains(&k) {
+                    inner.count_pending();
+                }
                 (inner.index, parts.clone(), desc.clone(), schema.clone(), impure.clone())
             } else {
                 // each execution reads the other sources afresh (a rescan's too: ledger round 2)
                 let v = crate::view::open_view(&PgRelation::from_pg(inner.sources[k as usize - 1]));
+                if let (Some(c), true) = (&inner.counting, streamed.contains(&k)) {
+                    c.pending(&v);
+                }
                 let d = v.desc.clone();
                 let sc = crate::descriptor::engine_schema_of(&d);
                 inner.source_descs[k as usize - 1] = Some((d.clone(), sc.clone()));
@@ -1607,7 +1780,7 @@ unsafe fn start_multi(heap: pg_sys::Relation, estate: *mut pg_sys::EState, inner
                     let stats = Search::in_schema(schema.clone(), parts.clone(), ppred.clone()).and_then(|s| s.stats()).unwrap_or_else(|e| ptexts.raise(e));
                     ta_probes.push(crate::scan::matcher::BatchSource { index, desc: desc.clone(), schema: schema.clone(), pred: ppred, stats, engine_idx: pidx });
                 }
-                let mut search = Search::in_schema(schema, parts, pred).unwrap_or_else(|e| texts.raise(e)).interrupt(crate::diag::engine_interrupt);
+                let mut search = inner.count_search(Search::in_schema(schema, parts, pred).unwrap_or_else(|e| texts.raise(e)).interrupt(crate::diag::engine_interrupt));
                 if scores {
                     search = search.with_contributions();
                 }
@@ -1648,7 +1821,15 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
         let node = ss.cast::<pg_sys::CustomScanState>();
         let inner = &mut *(*node.cast::<ScanState>()).inner;
         if inner.mode.is_none() {
+            // counted only on an instrumented node (set after `begin`, so read here)
+            if inner.counting.is_none() && !(*node).ss.ps.instrument.is_null() {
+                inner.counting = Some(Box::default());
+            }
+            let files = crate::cache::files();
             start(node, inner);
+            if let Some(c) = &inner.counting {
+                c.files_since(files);
+            }
         }
         let slot = (*ss).ss_ScanTupleSlot;
         let snapshot = (*(*ss).ps.state).es_snapshot;
@@ -1695,6 +1876,9 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
                 FETCHED_LATER.fetch_add(1, Relaxed);
             }
             let read = if alone { blocks_read() } else { 0 };
+            if let Some(c) = &inner.counting {
+                c.fetch(id);
+            }
             let fetch = inner.fetch;
             let found = pg_sys::ffi::pg_guard_ffi_boundary(|| {
                 if matcher {
@@ -1869,6 +2053,9 @@ unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {
             // a top-k or keyed scan counts its reads as it goes: keep the last scan's
             if let Some(Mode::Multi(_)) = &inner.mode {
                 inner.multi_done = multi_counts(inner);
+            }
+            if let Some(c) = &inner.counting {
+                c.fold();
             }
             (inner.mode, inner.values, inner.desc, inner.threshold, inner.scoring) = (None, None, None, None, None);
             inner.source_descs.iter_mut().for_each(|d| *d = None);
