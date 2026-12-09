@@ -44,7 +44,45 @@ Obstacles, each worked around:
 
 ## Suites on `piece-es-a` (b1ffea2)
 
-TBD
+All as user `dev`, rustc 1.100.0 (0ef1bc386), cargo-pgrx 0.20.1, Postgres 18.7 and 17.12 built here.
+
+| Suite | Result | Wall time |
+|---|---|---|
+| `cargo test --test execution_scale` | 14 passed, 0 failed | 74 s (with the build) |
+| `cargo test --lib` | 201 passed, 0 failed | 107 s (with the build) |
+| `cd pg && cargo pgrx test pg18` | **does not compile**: 6 errors, below | 283 s |
+| `cd pg && cargo pgrx test pg17` | **does not compile**: the same 6 errors | 221 s |
+| `cargo pgrx test pg18`, the lint allowed | 609 passed, **7 failed** (below) | 1,239 s (20.7 min) |
+| `cargo pgrx test pg17`, the lint allowed | PG17_PGRX | PG17_PGRX_T |
+| `PGPORT=29518 ./check.sh 18`, the lint allowed | CHECK18 | CHECK18_T |
+| `PGPORT=29517 ./check.sh 17`, the lint allowed | CHECK17 | CHECK17_T |
+
+**Finding 1: the extension does not compile with rustc 1.100.0.** The lint
+`dangerous_implicit_autorefs` is deny-by-default in 1.100.0, and `pg/src/scan/plan.rs` trips it 6
+times, all in `trusted_fkey` (b06e92f, "LIMIT below foreign-key joins"): lines 1424 and 1430, and
+four times on line 1451 (`(*c).conkey[..n] != (*fk).conkey[..n]` and the same for `confkey`: a
+slice of a field behind a raw pointer makes an implicit reference). Nothing here depends on the
+platform: the code, the bindings' types and the compiler are the laptop's. So either the laptop
+builds `pg/` with another rustc (the ledger names Homebrew's 1.100.1 as the shell's `cargo`), or
+these lines have not been compiled there with 1.100.0. The ledger records no suite run on the pg
+commits after e110a67. To go on, the suites here ran with
+`RUSTFLAGS="-C target-cpu=x86-64-v2 -A dangerous_implicit_autorefs"` (`RUSTFLAGS` replaces the
+repository's `.cargo/config.toml` flags, so its `target-cpu` is given again). No product code was
+changed.
+
+**Finding 2: 7 pgrx tests fail on pg18, all in `scale_tests`** (Part A's new tests):
+
+| Test | Failure | Cause, as far as I could find it |
+|---|---|---|
+| `pg_index_only_values_exact`, `pg_index_only_leaf_in_quals`, `pg_index_only_not_planned`, `pg_index_only_read_ahead` | `==> on u.body needs a bitbm25 index on that column` at the first `EXPLAIN` | `u_table` updates rows (`WHERE id % 13 = 0`) **before** `CREATE INDEX u_idx`. One of the 153 updates is HOT (its page had room for the smaller row), so `CREATE INDEX` sets `pg_index.indcheckxmin`, and Postgres's planner leaves such an index out until a later transaction. A pg_test is one transaction. Reproduced by hand on a scratch pg18 cluster: `n_tup_hot_upd` 1, `indcheckxmin` true, the same error in that transaction, and `Custom Scan (bitbm25) on u, Index: u_idx` in the next one. Nothing in this depends on the platform. |
+| `pg_read_stream_equals_fetch` | `assert!(many >= 500)` fails: `420` | The test's own data gives 420: of `s`'s 1,900 live rows, exactly 420 hold one of `w1` to `w8` (counted from the `INSERT` and `DELETE` with the same expressions). It cannot pass anywhere. |
+| `pg_explain_counters_every_format` | `DatumError(IncompatibleTypes { rust_type: "String", datum_type: "xml" })` | The `explain()` helper reads each row as `String`; `EXPLAIN (FORMAT XML)` returns type `xml`, which pgrx 0.20.1 refuses to read as `String`. Not platform-dependent. |
+| `pg_multi_source_counters` | Plan has `Combine: union`, `Heap Fetches` 47; the test wants `intersect` and 7 | The test forces the driving set (`FORCE_DRIVING`) but not the form; `multi_paths` still offers the union plan, and the planner picks it. The test's twin, `query_shape_tests::implied_per_plan`, also sets `bitbm25.debug_multi_index = 'intersect'`. I found no platform-dependent input to these costs. |
+
+I first suspected `effective_io_concurrency` (its default is 16 on Linux, which has
+`posix_fadvise`, and 0 on macOS). But the extension reads it in one place only, the read stream's
+batch size (`pg/src/scan/exec.rs:1140`), and none of the 7 causes above passes through it. So I did
+not rerun with it at 0.
 
 ## Counting instructions on Linux
 
