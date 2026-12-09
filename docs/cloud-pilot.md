@@ -4,7 +4,46 @@ Can a Claude Code cloud session run (a) this project's test suites and (b) its i
 gates (queries ≤ 1.005, builds ≤ 1.03 of the base)? This page records one session's attempt on
 `piece-es-a` at b1ffea2, with `wave3` at fd58fc6 as the gate's base.
 
-**Verdict:** TBD
+## Verdict
+
+**(a) Suites: yes.** Every suite ran here: the engine's, pgrx's on pg18 and pg17, the isolation
+specs and the TAP tests, in about 1.5 hours of wall time after about 25 minutes of installs. It took
+workarounds, none in product code: a non-root user (Postgres refuses root) with an offline
+toolchain (the network proxy serves root only), Postgres built from source (pgrx's download host is
+closed), and symlinks for `check.sh`'s fixed macOS paths. What failed is the branch, not the
+machine: rustc 1.100.0 rejects `pg/src/scan/plan.rs` (6 errors), and with that lint allowed 7 pgrx
+tests (6 on pg17), one isolation spec (no expected file) and 2 TAP files fail. Each failure has a
+cause I could find in the code or the test, and none of the causes depends on the platform
+(details below).
+
+**(b) The 1.005 gates: the counting, yes; the laptop's verdicts, no.** The VM has no hardware
+counters, so `bench/det`'s Linux port counts with valgrind's callgrind. That counter is exact
+enough for any threshold: A/A spreads are 0.00005% or less, where the laptop's are about ±0.1%. But:
+
+1. **It counts a different instruction set.** The VM is x86-64 and the laptop aarch64. Five of the
+   six engine workloads and the build agree with the laptop to within 0.0035; **or/top10 reads
+   1.0093 here (fails) and 0.9817 on the laptop (passes)**. The difference is one inlining decision
+   of LLVM's for x86-64 (below). So a cloud x86-64 gate is a gate of x86-64 code: it can fail
+   where the laptop passes, and the reverse.
+2. **It is slow.** Callgrind runs 30 to 95 times slower than the program. The engine A/B gate took
+   65 minutes on 4 vCPUs with phrase/count and the build at 2 pairs (about 2.8 hours at 6 pairs);
+   bench_v2 V2VERDICT.
+3. **The corpus differs.** Wikipedia articles here (1.45 times longer lines) and queries drawn
+   from them, against the laptop's corpus and ParadeDB's queries. I could not separate its effect
+   from the instruction set's, except for or/top10, whose difference is in the code generated.
+
+What it would take to run the laptop's gates in the cloud:
+
+- **An aarch64 Linux machine**, to count the same instruction set. Callgrind works there too, so a
+  machine without a PMU still gives exact counts; Linux and macOS code generation for aarch64 still
+  differ (target CPU, calling conventions), so its ratios would need a check against the laptop's.
+- **A PMU** (bare metal, or a VM whose hypervisor exposes the counters) to count at native speed:
+  `measure-linux.c` and `bench_v2` read `perf_event_open`'s instruction counter when there is one.
+  That path is untested: this VM has none.
+- **The laptop's corpus and query files**, or a decision that the Wikipedia stand-in is the cloud
+  gate's own baseline.
+- Or **accept a separate x86-64 gate**: deterministic and cheap to interpret, but a second set of
+  verdicts that would need its own rulings when it disagrees with the laptop's.
 
 ## The machine
 
