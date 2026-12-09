@@ -71,7 +71,8 @@ instead of `DYLD_INSERT_LIBRARIES`):
   --tool=callgrind`: every instruction the program executes, counted by valgrind's JIT, user space
   only). `DET_COUNTER=perf|callgrind` forces one. Cloud VMs mostly have no PMU (`dmesg`: "no PMU
   driver, software events only"; `perf stat -e instructions:u` says `<not supported>`), so there it
-  is callgrind: deterministic, but 30 to 60 times slower than the program alone.
+  is callgrind: deterministic, but 50 to 100 times slower than the program alone (CPU time: on a
+  4-vCPU cloud VM, the engine gate's or/count run took 54 s under callgrind and 0.6 s without).
 - `fixseed-linux.c` (`fixseed.so`): defines `getrandom`, `getentropy` and `arc4random*` to return a
   fixed byte. Rust's `std` looks `getrandom` up in libc (a weak symbol, so the preload wins).
 - `detalloc-linux.c` (`detalloc.so`): `detalloc.c`'s allocator as glibc's `malloc` family (glibc
@@ -83,7 +84,8 @@ instead of `DYLD_INSERT_LIBRARIES`):
   under `measure`'s callgrind, a callgrind dump (a client request) read back from the file whose
   name `measure` passes in `DET_CALLGRIND_OUT`, with collection off while it reads.
 - `DET_JOBS=<n>` makes `ab.py` run up to n commands at once. Use it only with callgrind, whose
-  counts do not depend on what else runs.
+  counts do not depend on what else runs. `DET_WARMUP=0` skips `ab.py`'s warm-up runs, which
+  callgrind does not need (it counts no page faults).
 
 ```sh
 sh bench/det/build.sh

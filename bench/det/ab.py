@@ -11,7 +11,8 @@ whose median is subtracted. Prints each pair's counts and ratio, then the median
 The seed library goes in through DYLD_INSERT_LIBRARIES (macOS, fixseed.dylib) or LD_PRELOAD (Linux,
 fixseed.so); a VAR=value word naming that variable replaces it (to add detalloc). DET_JOBS=<n>
 (default 1) runs up to n commands at once: for a deterministic counter (callgrind, see
-measure-linux.c) where one run takes minutes; with a hardware counter, keep 1.
+measure-linux.c) where one run takes minutes; with a hardware counter, keep 1. DET_WARMUP=0 skips
+the warm-up runs: callgrind counts no page faults, so a cold first run counts the same.
 """
 import os, re, shlex, statistics, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
@@ -45,9 +46,10 @@ def main():
     reps, a, b = int(sys.argv[1]), sys.argv[2], sys.argv[3]
     opens = sys.argv[4:6]
     jobs = int(os.environ.get("DET_JOBS", "1"))
+    warm = [a, b] + opens if os.environ.get("DET_WARMUP", "1") != "0" else []
     if jobs > 1:
-        return parallel(reps, a, b, opens, jobs)
-    for line in [a, b] + opens:
+        return parallel(reps, a, b, opens, jobs, warm)
+    for line in warm:
         instructions(line)  # a warm-up: a first run after its files were cold counts more (page faults)
     base = [statistics.median(instructions(o) for _ in range(3)) for o in opens] if len(opens) == 2 else [0, 0]
     ra, rb = [], []
@@ -59,10 +61,10 @@ def main():
     print(f"median A {ma:,.0f}  B {mb:,.0f}  B/A {mb / ma:.4f}")
 
 
-def parallel(reps, a, b, opens, jobs):
+def parallel(reps, a, b, opens, jobs, warm):
     """main's runs, up to `jobs` at once: warm-ups, then the open runs and every pair's runs."""
     with ThreadPoolExecutor(jobs) as pool:
-        list(pool.map(instructions, [a, b] + opens))
+        list(pool.map(instructions, warm))
         o = [pool.submit(instructions, line) for line in opens for _ in range(3)]
         ja = [pool.submit(instructions, a) for _ in range(reps)]
         jb = [pool.submit(instructions, b) for _ in range(reps)]
