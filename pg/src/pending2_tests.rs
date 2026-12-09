@@ -125,7 +125,7 @@ mod tests {
         Spi::run(r#"INSERT INTO d (id, title, body, meta) VALUES (1, 'apple', 'pie', '{"k": "v"}'), (2, 'pear', NULL, NULL)"#).unwrap();
         let r = rel("d_idx");
         let v = crate::view::open_view(&r);
-        let seg = v.pending.expect("a pending segment");
+        let seg = v.pending.into_iter().next().expect("a pending segment");
         assert_eq!(seg.info().rows, 2);
         assert_eq!(seg.info().fields as usize, read_descriptor(&r, &read_meta(&r)).field_count());
     }

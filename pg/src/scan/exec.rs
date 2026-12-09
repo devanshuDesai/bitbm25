@@ -329,7 +329,7 @@ impl Counting {
 
     /// A search reads `view`'s pending rows.
     pub(crate) fn pending(&self, view: &crate::view::View) {
-        self.0.borrow_mut().done.pending_rows += view.pending.as_ref().map_or(0, |s| s.info().rows);
+        self.0.borrow_mut().done.pending_rows += view.pending.iter().map(|s| s.info().rows).sum::<u64>();
     }
 
     /// The row `id` fetched from the heap.

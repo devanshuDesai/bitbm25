@@ -13,7 +13,7 @@ use crate::cache;
 use crate::options::{from_relation, IndexOptions};
 use crate::page::chain::{read_chain, stamp_mismatch_error};
 use crate::page::manifest::{read_manifest, SegmentEntry};
-use crate::page::meta::{read_meta, PendingPos};
+use crate::page::meta::{read_meta, PendingPos, PendingRef};
 use crate::page::stamp::Kind;
 
 type Key = (u32, u32, u32, u64, u64); // tablespace, database, relfilenumber, incarnation, chain id
@@ -21,35 +21,83 @@ type Key = (u32, u32, u32, u64, u64); // tablespace, database, relfilenumber, in
 thread_local! {
     static SEGMENTS: RefCell<HashMap<Key, Segment>> = RefCell::new(HashMap::new());
     static EXCLUSIONS: RefCell<HashMap<Key, Exclusion>> = RefCell::new(HashMap::new());
-    /// Each index's pending rows as a segment, with the head and tail it was built from (the
-    /// key's chain id is 0, the pending list's).
-    static PENDING: RefCell<HashMap<Key, (PendingPos, PendingPos, Segment)>> = RefCell::new(HashMap::new());
+    /// Each index's pending rows as segments (the key's chain id is 0, the pending list's).
+    static PENDING: RefCell<HashMap<Key, PendingCache>> = RefCell::new(HashMap::new());
 }
 
-/// The pending rows as an in-memory segment, built with the analyzer and params the index was
-/// built with like any other, and kept until the list's head or tail moves (entries are only ever appended between).
-fn pending_segment(rel: &PgRelation, meta: &crate::page::meta::Meta, key: Key) -> Option<Segment> {
-    let p = &meta.pending;
-    if p.head == p.tail {
-        PENDING.with(|c| c.borrow_mut().remove(&key));
-        return None;
-    }
-    if let Some(seg) = PENDING.with(|c| c.borrow().get(&key).filter(|(h, t, _)| (*h, *t) == (p.head, p.tail)).map(|e| e.2.clone())) {
-        return Some(seg);
-    }
+/// An index's pending rows as in-memory segments (A8, ruling R12): `base` built from the list's
+/// `head` to `base_tail` at `generation`, and with `bitbm25.enable_pending_reuse` a `delta` from
+/// `base_tail` to a later tail (its rows), so rows appended since are built alone.
+struct PendingCache {
+    generation: u64,
+    head: PendingPos,
+    base_tail: PendingPos,
+    base: Segment,
+    base_rows: u64,
+    delta: Option<(PendingPos, Segment)>,
+}
+
+/// Whether `at` lies on the pending list from `head` to `tail` (pages by their ordinal in the
+/// list, then bytes into the page).
+fn between(head: PendingPos, at: PendingPos, tail: PendingPos) -> bool {
+    let k = |p: PendingPos| (p.ordinal, p.offset);
+    k(head) <= k(at) && k(at) <= k(tail)
+}
+
+/// The pending rows from `r.head` to `r.tail` as a segment, built with the analyzer and params
+/// the index was built with like any other; and how many.
+fn build_pending(rel: &PgRelation, meta: &crate::page::meta::Meta, rows: Vec<(u64, bitbm25::SchemaId, crate::row::OwnedRow)>) -> (Segment, u64) {
     fn raise<T>(e: std::io::Error) -> T {
         crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
     }
     let desc = crate::descriptor::read_descriptor(rel, meta);
     let mut b = desc.builder();
-    PENDING_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    for (id, _, row) in crate::pending::read_pending(rel, p) {
+    let n = rows.len() as u64;
+    for (id, _, row) in rows {
         row.add_to(&mut b, id).unwrap_or_else(raise);
         pgrx::check_for_interrupts();
     }
-    let seg = b.finish().unwrap_or_else(raise);
-    PENDING.with(|c| c.borrow_mut().insert(key, (p.head, p.tail, seg.clone())));
-    Some(seg)
+    (b.finish().unwrap_or_else(raise), n)
+}
+
+/// The pending rows as in-memory segments: the one built for the list's head and tail while
+/// neither moves (entries are only ever appended between); with `bitbm25.enable_pending_reuse`,
+/// after appends, that one and the rows appended since as a second (R12: while the list's head and
+/// the index's generation are the cache's, the delta read from the base's tail; a delta larger
+/// than its base has the base rebuilt over every row instead).
+fn pending_segments(rel: &PgRelation, meta: &crate::page::meta::Meta, key: Key) -> Vec<Segment> {
+    let p = &meta.pending;
+    if p.head == p.tail {
+        PENDING.with(|c| c.borrow_mut().remove(&key));
+        return Vec::new();
+    }
+    let reuse = crate::scale::ENABLE_PENDING_REUSE.get();
+    let cached = PENDING.with(|c| c.borrow().get(&key).map(|e| (e.generation, e.head, e.base_tail, e.base.clone(), e.base_rows, e.delta.clone())));
+    if let Some((generation, head, base_tail, base, base_rows, delta)) = cached {
+        if (head, base_tail) == (p.head, p.tail) {
+            return vec![base];
+        }
+        if reuse && generation == meta.generation && head == p.head && between(head, base_tail, p.tail) {
+            if let Some((_, seg)) = delta.filter(|d| d.0 == p.tail) {
+                return vec![base, seg];
+            }
+            let rows = crate::pending::read_pending(rel, &PendingRef { head: base_tail, tail: p.tail, rows: 0, bytes: 0 });
+            if rows.len() as u64 <= base_rows {
+                PENDING_DELTA_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (seg, _) = build_pending(rel, meta, rows);
+                PENDING.with(|c| {
+                    if let Some(e) = c.borrow_mut().get_mut(&key) {
+                        e.delta = Some((p.tail, seg.clone()));
+                    }
+                });
+                return vec![base, seg];
+            }
+        }
+    }
+    PENDING_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (base, base_rows) = build_pending(rel, meta, crate::pending::read_pending(rel, p));
+    PENDING.with(|c| c.borrow_mut().insert(key, PendingCache { generation: meta.generation, head: p.head, base_tail: p.tail, base: base.clone(), base_rows, delta: None }));
+    vec![base]
 }
 
 pub(crate) struct View {
@@ -58,7 +106,9 @@ pub(crate) struct View {
     pub(crate) options: IndexOptions,
     pub(crate) entries: Vec<SegmentEntry>,
     pub(crate) parts: Vec<Part>,
-    pub(crate) pending: Option<Segment>,
+    /// The pending rows' segments: none, one, or with `bitbm25.enable_pending_reuse` a base and
+    /// the rows appended since (A8).
+    pub(crate) pending: Vec<Segment>,
     /// The pending list's head and tail when the view was opened.
     pub(crate) pending_at: (PendingPos, PendingPos),
     /// The descriptor the parts are read under.
@@ -77,7 +127,7 @@ impl View {
     /// The segments, then the pending rows' segment, as one search reads them.
     pub(crate) fn all_parts(&self) -> Vec<Part> {
         let mut parts = self.parts.clone();
-        parts.extend(self.pending.clone().map(|s| Part::new(s, None)));
+        parts.extend(self.pending.iter().map(|s| Part::new(s.clone(), None)));
         parts
     }
 }
@@ -105,6 +155,9 @@ pub(crate) static IMPURE_READS: std::sync::atomic::AtomicU64 = std::sync::atomic
 
 /// Pending segments built from the pending list (for tests).
 pub(crate) static PENDING_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Pending delta segments built (`bitbm25.enable_pending_reuse`, A8; for tests).
+pub(crate) static PENDING_DELTA_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The index's segments alone, and how many (the planner's statistics: the pending rows' segment
 /// is never built for them).
@@ -162,7 +215,7 @@ fn open(rel: &PgRelation, with_pending: bool) -> View {
     EXCLUSIONS.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || (k.3 == meta.incarnation && live.contains(&k.4))));
     PENDING.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || k.3 == meta.incarnation));
     let options = from_relation(rel);
-    let pending = if with_pending { pending_segment(rel, &meta, key(0)) } else { None };
+    let pending = if with_pending { pending_segments(rel, &meta, key(0)) } else { Vec::new() };
     let keep: Vec<_> = m.segments.iter().map(|e| cache::segment_path(rel, meta.incarnation, e)).collect();
     cache::sweep(rel, meta.incarnation, &keep, false);
     View { generation: meta.generation, incarnation: meta.incarnation, options, entries: m.segments, parts, pending, pending_at: (meta.pending.head, meta.pending.tail), desc }
