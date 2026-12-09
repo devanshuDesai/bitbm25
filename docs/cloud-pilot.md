@@ -210,7 +210,10 @@ subtracted, `DET_WARMUP=0`.
 | and/count | 1.0007 | 0.000019% / 0.000026% | 1.0021 | −0.0014 |
 | phrase/top10 | 1.0007 | 0.000007% / 0.000004% | 1.0010 | −0.0003 |
 | phrase/count | 1.0004 | 0.0000000% / 0.0000000% | 1.0037 | −0.0033 |
-| build 250k | ABBUILD | | 1.0002 | |
+| build 250k (2 pairs) | 1.0000 (223,485,754,566 against 223,485,754,372) | 0.000001% / 0.000001% | 1.0002 | −0.0002 |
+
+The build counts the same at both revisions to within 200 instructions in 223 billion: its code
+did not change between them (the binaries differ; both are rustc 0ef1bc386's).
 
 Here or/top10 fails the 1.005 gate; on the laptop the same code passes it by 1.8%. Where the
 +0.93% comes from (one callgrind run a side with `REPS=1`, `callgrind_annotate`, self cost):
