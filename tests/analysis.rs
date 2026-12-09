@@ -610,6 +610,19 @@ fn lindera_ko() {
     assert!(!an("lindera_ko").terms("한국어 형태소 분석기").is_empty());
 }
 
+/// CC-CEDICT (CC BY-SA 4.0) comes only with `lindera-zh`: a build with the other Lindera
+/// dictionaries has no Chinese Lindera analyzer, not even its dictionary's URI (which
+/// `packaging/no-cc-cedict.sh` looks for), and refuses `lindera_zh` naming the feature
+/// (`tokenizers_not_built_say_which_feature`).
+#[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+#[test]
+fn cc_cedict_only_with_its_feature() {
+    // the URI reversed at run time, so this test's own text doesn't hold it
+    let uri: Vec<u8> = std::hint::black_box("tcidec-cc//:deddebme").bytes().rev().collect();
+    let exe = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+    assert_eq!(exe.windows(uri.len()).any(|w| w == uri), cfg!(feature = "lindera-zh"));
+}
+
 #[cfg(feature = "lindera-zh")]
 #[test]
 fn lindera_zh() {

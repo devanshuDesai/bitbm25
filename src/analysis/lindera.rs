@@ -23,6 +23,7 @@ fn tokenizer(lang: Lang, keep_ws: bool, reading: bool) -> Option<Arc<Tokenizer>>
     cache[i]
         .get_or_init(|| {
             let uri = match lang {
+                #[cfg(feature = "lindera-zh")]
                 Lang::Zh => "embedded://cc-cedict",
                 Lang::Ja => "embedded://ipadic",
                 Lang::Ko => "embedded://ko-dic",

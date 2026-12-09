@@ -57,6 +57,9 @@ pub(crate) enum Tokenizer {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[allow(dead_code)] // a build may have one language's dictionary only
 pub(crate) enum Lindera {
+    /// CC-CEDICT, CC BY-SA 4.0: only in a build with `lindera-zh`, which holds no part of it
+    /// otherwise (not even the dictionary's name; release packages check).
+    #[cfg(feature = "lindera-zh")]
     Zh,
     Ja,
     Ko,

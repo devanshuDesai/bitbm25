@@ -55,11 +55,13 @@ fn lindera(keys: &mut Keys, lang: super::Lindera) -> io::Result<(Tokenizer, Filt
     let nfkc = keys.flag("nfkc")?.unwrap_or(false);
     let reading = keys.flag("reading_form")?.unwrap_or(false);
     let keep_ws = keys.flag("keep_whitespace")?.unwrap_or(false);
+    #[cfg(feature = "lindera-zh")]
     if reading && lang == super::Lindera::Zh {
         return Err(keys.bad("reading_form", "on", "CC-CEDICT has no readings: reading_form applies to lindera_ja and lindera_ko"));
     }
     if !super::lindera::loads(lang) {
         let feature = match lang {
+            #[cfg(feature = "lindera-zh")]
             super::Lindera::Zh => "lindera-zh",
             super::Lindera::Ja => "lindera-ja",
             super::Lindera::Ko => "lindera-ko",
@@ -300,6 +302,7 @@ pub(crate) fn write(a: &Analyzer, out: &mut fmt::Formatter) -> fmt::Result {
         #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
         Tokenizer::Lindera { lang, nfkc, reading, keep_ws } => {
             out.write_str(match lang {
+                #[cfg(feature = "lindera-zh")]
                 super::Lindera::Zh => "lindera_zh",
                 super::Lindera::Ja => "lindera_ja",
                 super::Lindera::Ko => "lindera_ko",
