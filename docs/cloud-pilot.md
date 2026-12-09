@@ -212,8 +212,9 @@ subtracted, `DET_WARMUP=0`.
 | phrase/count | 1.0004 | 0.0000000% / 0.0000000% | 1.0037 | −0.0033 |
 | build 250k (2 pairs) | 1.0000 (223,485,754,566 against 223,485,754,372) | 0.000001% / 0.000001% | 1.0002 | −0.0002 |
 
-The build counts the same at both revisions to within 200 instructions in 223 billion: its code
-did not change between them (the binaries differ; both are rustc 0ef1bc386's).
+The build counts the same at both revisions to within 200 instructions in 223 billion: between
+them only `src/lib.rs` and `src/scan.rs` changed (the search side), and the build's path compiles
+to the same instructions (the binaries differ; both are rustc 0ef1bc386's).
 
 Here or/top10 fails the 1.005 gate; on the laptop the same code passes it by 1.8%. Where the
 +0.93% comes from (one callgrind run a side with `REPS=1`, `callgrind_annotate`, self cost):
