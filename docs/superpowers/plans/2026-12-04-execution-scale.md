@@ -2109,3 +2109,21 @@ These override the plan text where they differ. Builders ledger each one they ap
     Step 1 (`bench/calibrate.py`'s `nnls`, `fit`, the cost-unit factor and the run's collection,
     reading A4's pinned EXPLAIN property names, and `tests/test_calibrate.py`) is written now in
     `es-bench`; its run (Step 2) and the constants wait until B and C have merged, on the parent's go.
+
+17. **A fixseed-only difference that detalloc clears is judged by detalloc and carried to D6's
+    wall-clock gate (2026-12-08).** Part A merged fd58fc6 (piece-es-a 4218dba). Its round-1 fix
+    (818269d: `rank_tree` compiled once per counting flag, a non-generic `present_in`, the column
+    limit's key read once per segment) passes the engine gate against fd58fc6 (worst 1.0037, build
+    1.0007) and bench_v2 detalloc (every workload ≤ 1.005 except qs-atleast/3-of-8/count, a
+    1.8M-instruction workload that reads 0.9938 isolated). Under fixseed N=3, covered/two-keys/agg
+    reads 1.0189 and covered/tag-any/top10 1.0079; detalloc reads 1.0001 and 0.9997. Their
+    malloc-family call sequence, VM calls, faults and system time match fd58fc6's. The excess is
+    inside libmalloc for identical calls, and it moves with code these workloads never run
+    (during-overlaps: A1 alone +7.6%, A1+A2 0%, the merge +3.3%, 818269d 0%). From now on, such an
+    item is judged by detalloc when its ledger entry shows two things: detalloc ≤ 1.005, and an
+    allocator call sequence that matches the baseline's. It is then listed by name for D6's
+    wall-clock gate, where a loss beyond noise reopens it as a regression. This replaces, for such
+    items only, the ledger's condition that fixseed N=3 pass on the final head. A fixseed-only item
+    without that attribution still fails the gate. Part A goes on: the `RowAt`/`RowRef` unification
+    as its own commit, gated against fd58fc6; then the pg suites on the unified head (818269d's were
+    not run); then A4–A10.
