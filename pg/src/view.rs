@@ -73,6 +73,7 @@ fn pending_segments(rel: &PgRelation, meta: &crate::page::meta::Meta, key: Key) 
     }
     let reuse = crate::scale::ENABLE_PENDING_REUSE.get();
     let cached = PENDING.with(|c| c.borrow().get(&key).map(|e| (e.generation, e.head, e.base_tail, e.base.clone(), e.base_rows, e.delta.clone())));
+    let mut rows = None;
     if let Some((generation, head, base_tail, base, base_rows, delta)) = cached {
         if (head, base_tail) == (p.head, p.tail) {
             return vec![base];
@@ -81,10 +82,10 @@ fn pending_segments(rel: &PgRelation, meta: &crate::page::meta::Meta, key: Key) 
             if let Some((_, seg)) = delta.filter(|d| d.0 == p.tail) {
                 return vec![base, seg];
             }
-            let rows = crate::pending::read_pending(rel, &PendingRef { head: base_tail, tail: p.tail, rows: 0, bytes: 0 });
-            if rows.len() as u64 <= base_rows {
+            let appended = crate::pending::read_pending(rel, &PendingRef { head: base_tail, tail: p.tail, rows: 0, bytes: 0 });
+            if appended.len() as u64 <= base_rows {
                 PENDING_DELTA_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let (seg, _) = build_pending(rel, meta, rows);
+                let (seg, _) = build_pending(rel, meta, appended);
                 PENDING.with(|c| {
                     if let Some(e) = c.borrow_mut().get_mut(&key) {
                         e.delta = Some((p.tail, seg.clone()));
@@ -92,10 +93,14 @@ fn pending_segments(rel: &PgRelation, meta: &crate::page::meta::Meta, key: Key) 
                 });
                 return vec![base, seg];
             }
+            // the base rebuilt over every row: the base's rows read again, the appended ones not
+            let mut all = crate::pending::read_pending(rel, &PendingRef { head: p.head, tail: base_tail, rows: 0, bytes: 0 });
+            all.extend(appended);
+            rows = Some(all);
         }
     }
     PENDING_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (base, base_rows) = build_pending(rel, meta, crate::pending::read_pending(rel, p));
+    let (base, base_rows) = build_pending(rel, meta, rows.unwrap_or_else(|| crate::pending::read_pending(rel, p)));
     PENDING.with(|c| c.borrow_mut().insert(key, PendingCache { generation: meta.generation, head: p.head, base_tail: p.tail, base: base.clone(), base_rows, delta: None }));
     vec![base]
 }

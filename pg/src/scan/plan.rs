@@ -1982,9 +1982,9 @@ unsafe fn index_only_output(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Re
         if !(*root).rowMarks.is_null() || pg_sys::bms_is_member(relid as i32, (*root).all_result_relids) {
             return None;
         }
-        // the default policy's plain score only (R8): the others are computed from the row
-        let sc = &p.scores;
-        if sc.needs_execution() || !sc.exprs.is_empty() {
+        // the default policy's plain score only (R8): the others are computed from the row (an
+        // option's expression is a policy's, which `needs_execution` counts)
+        if p.scores.needs_execution() {
             return None;
         }
         // every leaf the engine's, answered by its stored truth (`leaf()` never evaluates one)
@@ -2020,7 +2020,8 @@ unsafe fn index_only_output(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Re
                 }
             }
         }
-        if out.contains(&IndexOut::Tid) && reads_ctid(root, rel) {
+        // no column at all (`SELECT 1`): the heap path, its plan unchanged
+        if out.is_empty() || (out.contains(&IndexOut::Tid) && reads_ctid(root, rel)) {
             return None;
         }
         // the leaves' indexed expressions (the row's text) become NULL: nothing reads them

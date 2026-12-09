@@ -26,4 +26,4 @@ SELECT bitbm25.prewarm('posts_body_idx', 'all');
 
 ## Errors
 
-`invalid-input` (a mode other than `'cache'` or `'all'`), `not-a-bitbm25-index`, `permission-denied` (no `SELECT` on the table or the index's columns).
+`invalid-input` (a mode other than `'cache'` or `'all'`), `not-a-bitbm25-index` (also a partitioned index: prewarm each partition's), `permission-denied` (no `SELECT` on the table or the index's columns), `io-error` (a cache file that can't be written or read; one a concurrent `VACUUM` removed is skipped).

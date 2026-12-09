@@ -72,7 +72,13 @@ pub(crate) fn prewarm(index: pgrx::PgRelation, mode: &str) -> i64 {
     for e in &m.segments {
         drop(crate::cache::ensure(&rel, meta.incarnation, e));
         let path = crate::cache::segment_path(&rel, meta.incarnation, e);
-        bytes += crate::cache::read_through(&path).unwrap_or_else(|err| crate::diag::raise_io(&format!("read bitbm25 cache file {}", path.display()), err));
+        match crate::cache::read_through(&path) {
+            Ok(n) => bytes += n,
+            // removed since `ensure` (a VACUUM merge retired the segment, its sweep the file):
+            // nothing a query will map
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => crate::diag::raise_io(&format!("read bitbm25 cache file {}", path.display()), err),
+        }
     }
     if all {
         // SAFETY: the open index; each buffer released at once.

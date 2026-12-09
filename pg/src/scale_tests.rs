@@ -437,7 +437,12 @@ mod tests {
         not(&format!("SELECT u FROM u {w}"));
         not(&format!("SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) FROM u {w}"));
         not(&format!("SELECT id, bitbm25.max_score(ctid) FROM u {w}"));
+        // no column of the row at all: the heap path, its plan as with the switch off
+        let none = format!("SELECT 1 FROM u {w}");
+        not(&none);
+        let on = texts(&none);
         Spi::run("SET bitbm25.enable_index_only = off").unwrap();
+        assert_eq!(on, texts(&none));
         not(&format!("SELECT id FROM u {w}"));
         Spi::run("SET bitbm25.enable_index_only = on; SET enable_indexonlyscan = off").unwrap();
         not(&format!("SELECT id FROM u {w}"));

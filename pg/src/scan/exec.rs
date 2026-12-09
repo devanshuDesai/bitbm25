@@ -1068,7 +1068,6 @@ impl Inner {
         self.in_quals = false;
     }
 
-    /// Whether the scan's quals call `leaf()`: a leaf left in them (not implied).
     /// `search`, counting if the scan counts.
     fn count_search(&self, search: Search) -> Search {
         match &self.counting {
@@ -1084,6 +1083,7 @@ impl Inner {
         }
     }
 
+    /// Whether the scan's quals call `leaf()`: a leaf left in them (not implied).
     fn leaves_in_quals(&self) -> bool {
         self.private.tree.leaves.len() > self.private.tree.implied.len()
     }
@@ -1132,12 +1132,14 @@ impl Inner {
         }
         if let Some(hs) = &mut self.stream {
             // the stream reads the batch's blocks ahead of its rows, its window doubling from
-            // batch to batch up to `effective_io_concurrency` (none: one row at a time)
+            // batch to batch up to `effective_io_concurrency`, the heap's tablespace's where it
+            // sets one, as Postgres's own read-ahead (none: one row at a time)
             // SAFETY: our open stream, every buffer of the last batch fetched.
             unsafe { hs.restart() };
             hs.queue(b.rows.iter().filter(|r| !r.from_index).map(|r| r.id));
-            // SAFETY: a plain read of the setting.
-            b.distance = b.distance.saturating_mul(2).min(unsafe { pg_sys::effective_io_concurrency }.max(1) as usize);
+            // SAFETY: our open heap's tablespace, its settings read through the cache.
+            let most = unsafe { pg_sys::get_tablespace_io_concurrency((*(*self.heap).rd_rel).reltablespace) };
+            b.distance = b.distance.saturating_mul(2).min(most.max(1) as usize);
         } else if b.rows.len() > 1 {
             // SAFETY: our open heap.
             unsafe { self.read_ahead() };
