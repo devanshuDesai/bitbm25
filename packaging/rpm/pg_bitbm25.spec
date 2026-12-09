@@ -16,7 +16,7 @@ URL:		https://github.com/devanshuDesai/bitbm25
 Source0:	%{sname}-%{version}.tar.gz
 
 BuildRequires:	postgresql%{pgmajorversion}-devel
-BuildRequires:	cargo rust clang-devel
+BuildRequires:	cargo rust clang-devel libicu-devel
 Requires:	postgresql%{pgmajorversion}-server
 
 %description

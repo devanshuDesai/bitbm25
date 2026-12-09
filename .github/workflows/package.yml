@@ -42,7 +42,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential ca-certificates curl git \
-            pkg-config clang libclang-dev debhelper dpkg-dev postgresql-server-dev-all \
+            pkg-config clang libclang-dev libicu-dev debhelper dpkg-dev postgresql-server-dev-all \
             postgresql-server-dev-${{ matrix.pg }}
       - name: Rust and cargo-pgrx
         run: |
