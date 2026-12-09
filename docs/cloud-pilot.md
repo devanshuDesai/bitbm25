@@ -22,12 +22,15 @@ enough for any threshold: A/A spreads are 0.00005% or less, where the laptop's a
 
 1. **It counts a different instruction set.** The VM is x86-64 and the laptop aarch64. Five of the
    six engine workloads and the build agree with the laptop to within 0.0035; **or/top10 reads
-   1.0093 here (fails) and 0.9817 on the laptop (passes)**. The difference is one inlining decision
-   of LLVM's for x86-64 (below). So a cloud x86-64 gate is a gate of x86-64 code: it can fail
+   1.0093 here (fails) and 0.9817 on the laptop (passes)**, and the difference is one inlining
+   decision of LLVM's for x86-64 (below). bench_v2 shows the same on a larger scale: 19 of its 50
+   top10 workloads are over 1.005 here (most at 1.02 to 1.027), where the laptop's detalloc run
+   had none. So a cloud x86-64 gate is a gate of x86-64 code: it can fail
    where the laptop passes, and the reverse.
 2. **It is slow.** Callgrind runs 30 to 95 times slower than the program. The engine A/B gate took
    65 minutes on 4 vCPUs with phrase/count and the build at 2 pairs (about 2.8 hours at 6 pairs);
-   bench_v2 V2VERDICT.
+   bench_v2 took 1.7 hours for one run a side under fixseed and one under detalloc, the four
+   at once; the laptop's fixseed N=3 plus detalloc N=1 would be about 3.3 hours.
 3. **The corpus differs.** Wikipedia articles here (1.45 times longer lines) and queries drawn
    from them, against the laptop's corpus and ParadeDB's queries. I could not separate its effect
    from the instruction set's, except for or/top10, whose difference is in the code generated.
@@ -284,7 +287,153 @@ difference from the laptop is in the engine's code, not in malloc.
 
 ### bench_v2
 
-ABV2
+`bench_v2 corpus.txt 100000 q-v2.tsv`, whole runs, per-workload counts read in process (a callgrind
+dump per reading), through `v2ab.py`: **one run a side** under fixseed and one under fixseed plus
+detalloc, the four at once. One run took 97 minutes (fixseed) and 103 minutes (detalloc) here,
+against 243 s of CPU natively (about 24 times). With one run a side, `v2ab.py`'s spread column is
+0 by construction; that the counts repeat rests on the engine's A/A above and on an earlier check
+here (bench_v2 run twice: a workload's count the same, or 18 apart in 14.3 million).
+
+| | fixseed | fixseed plus detalloc |
+|---|---|---|
+| Workloads | 109 | 109 |
+| B/A median | 1.0002 | 1.0003 |
+| B/A range | 0.9407 to 1.0270 | 0.9399 to 1.0273 |
+| Over 1.005 | **21** | **20** |
+| Laptop `u2`, over 1.005 | 7 (fixseed N=3) | none but 3 that its isolated runs clear |
+
+What is over 1.005 here is nearly all one kind: **19 of the 50 top10 workloads**, most at 1.02 to
+1.027 (two-field, filtered, one-field/or-of-leaves, qs-const, qs-cmp/or4, covered/int<100,
+covered/ts-range, covered/price<100.00, tin/matches), the rest at 1.005 to 1.017. Other top10
+workloads gain (tin's proximity workloads 0.99, tin/fuzzy2~ 0.96, tin/phrase-prefix 0.94,
+covered/order-by-ts 0.97). Of the 59 count and aggregate workloads, 2 are over under fixseed
+(qs-boost/(w0-w1)^-0.5/count 1.0102, covered/two-keys/agg 1.0081) and 1 under detalloc; 54 are
+within 0.001 of 1. The laptop's detalloc run had every workload at 1.0038 or less but 3 that are
+noise of its run. So bench_v2 says what the engine's or/top10 says: on x86-64 much of the ranked
+(top10) path costs 0.5% to 2.7% more at b1ffea2 than at fd58fc6,
+and on aarch64 it does not.
+
+The allocator: under fixseed alone covered/two-keys/agg reads 1.0081 and under detalloc 1.0001,
+the pattern the laptop's ledger has for the same workload at 818269d (fixseed 1.0189, detalloc
+1.0001; its "D6 watch list"). The laptop's other fixseed-only items (covered/during-overlaps 1.0774
+and 1.0598, covered/keyword-in/count 1.0082, qs-cmp/w0/count 1.0158) read 1.0000 to 1.0006 here
+under fixseed: glibc's malloc does not repeat what macOS's libmalloc did with them.
+
+<details><summary>Every bench_v2 workload (instructions, one run a side)</summary>
+
+| Workload | A (fd58fc6) | B (b1ffea2) | B/A fixseed | B/A detalloc | Laptop `u2` (fixseed N=3 / detalloc) |
+|---|---|---|---|---|---|
+| two-field/order-field/top10 | 17,108,548 | 17,486,268 | **1.0221** | **1.0223** |  |
+| two-field/order-field/count | 6,490,783 | 6,492,387 | 1.0002 | 1.0003 |  |
+| two-field/other-field/top10 | 17,261,933 | 17,657,059 | **1.0229** | **1.0228** |  |
+| two-field/other-field/count | 6,434,208 | 6,434,158 | 1.0000 | 1.0003 |  |
+| two-field/both/top10 | 34,943,945 | 35,885,739 | **1.0270** | **1.0273** |  |
+| two-field/both/count | 11,547,347 | 11,549,628 | 1.0002 | 1.0001 |  |
+| covered/price<100.00/top10 | 39,101,817 | 39,896,161 | **1.0203** | **1.0204** |  |
+| covered/price<100.00/count | 373,889,418 | 373,893,508 | 1.0000 | 1.0000 |  |
+| covered/price-in/top10 | 2,422,364,115 | 2,422,913,327 | 1.0002 | 1.0002 |  |
+| covered/price-in/count | 2,402,546,340 | 2,402,549,957 | 1.0000 | 1.0000 |  |
+| sparse-field/top10 | 7,037,743 | 7,088,330 | **1.0072** | **1.0074** |  |
+| sparse-field/count | 4,848,566 | 4,851,074 | 1.0005 | 1.0003 |  |
+| filtered/leaf-and-int<100/top10 | 33,729,898 | 34,524,490 | **1.0236** | **1.0240** |  |
+| filtered/leaf-and-int<100/count | 71,671,837 | 71,674,559 | 1.0000 | 1.0000 |  |
+| filtered/leaf-and-int<1000/top10 | 17,111,654 | 17,488,426 | **1.0220** | **1.0223** |  |
+| filtered/leaf-and-int<1000/count | 6,496,905 | 6,497,001 | 1.0000 | 1.0003 |  |
+| one-field/or-of-leaves/top10 | 17,103,572 | 17,488,607 | **1.0225** | **1.0223** |  |
+| one-field/or-of-leaves/count | 6,495,259 | 6,494,349 | 0.9999 | 1.0003 |  |
+| one-field/and-leaf/top10 | 3,630,925 | 3,634,897 | 1.0011 | 1.0009 |  |
+| one-field/and-leaf/count | 5,150,416 | 5,154,201 | 1.0007 | 1.0003 |  |
+| one-field/and-of-leaves/top10 | 3,631,079 | 3,632,571 | 1.0004 | 1.0009 |  |
+| one-field/and-of-leaves/count | 5,151,991 | 5,151,966 | 1.0000 | 1.0003 |  |
+| tin/phrase2/top10 | 13,909,981 | 13,920,081 | 1.0007 | 1.0007 |  |
+| tin/phrase2/count | 101,674,507 | 101,841,650 | 1.0016 | 1.0016 |  |
+| tin/phrase3/top10 | 21,038,074 | 21,043,387 | 1.0003 | 1.0004 |  |
+| tin/phrase3/count | 79,523,414 | 79,613,356 | 1.0011 | 1.0011 |  |
+| tin/slop2/top10 | 51,826,501 | 51,533,412 | 0.9943 | 0.9941 |  |
+| tin/slop2/count | 330,802,293 | 330,917,995 | 1.0003 | 1.0004 |  |
+| tin/near5/top10 | 60,100,377 | 59,819,000 | 0.9953 | 0.9951 |  |
+| tin/near5/count | 429,891,539 | 430,014,823 | 1.0003 | 1.0003 |  |
+| tin/then0-then3/top10 | 79,575,737 | 79,068,390 | 0.9936 | 0.9934 |  |
+| tin/then0-then3/count | 325,271,792 | 325,318,275 | 1.0001 | 1.0002 |  |
+| tin/near10-in-first100/top10 | 66,846,522 | 66,569,379 | 0.9959 | 0.9956 |  |
+| tin/near10-in-first100/count | 434,497,464 | 434,592,070 | 1.0002 | 1.0002 |  |
+| tin/enclosed-by-near20/top10 | 81,870,466 | 81,350,285 | 0.9936 | 0.9934 |  |
+| tin/enclosed-by-near20/count | 403,724,116 | 403,785,430 | 1.0002 | 1.0001 |  |
+| tin/phrase-prefix/top10 | 1,195,837,369 | 1,124,887,791 | 0.9407 | 0.9399 | 0.7954 / — |
+| tin/phrase-prefix/count | 1,592,852,244 | 1,592,975,182 | 1.0001 | 1.0000 |  |
+| tin/prefix4/top10 | 11,429,893 | 11,493,589 | **1.0056** | **1.0056** |  |
+| tin/prefix4/count | 10,054,203 | 10,058,117 | 1.0004 | 1.0003 |  |
+| tin/suffix3/top10 | 218,942,969 | 219,118,066 | 1.0008 | 1.0006 |  |
+| tin/suffix3/count | 216,594,433 | 216,687,690 | 1.0004 | 1.0003 |  |
+| tin/matches/top10 | 3,337,543 | 3,408,583 | **1.0213** | **1.0213** |  |
+| tin/matches/count | 1,958,962 | 1,960,519 | 1.0008 | 1.0007 |  |
+| tin/range/top10 | 22,341,860 | 22,426,789 | 1.0038 | 1.0039 |  |
+| tin/range/count | 20,639,984 | 20,645,987 | 1.0003 | 1.0003 |  |
+| tin/fuzzy2~/top10 | 95,071,911 | 91,188,488 | 0.9592 | 0.9588 |  |
+| tin/fuzzy2~/count | 14,864,377 | 14,865,246 | 1.0001 | 1.0003 |  |
+| tin/a*/top10 | 2,679,009,145 | 2,681,099,743 | 1.0008 | 1.0004 |  |
+| tin/a*/count | 2,675,662,025 | 2,677,657,849 | 1.0007 | 1.0004 |  |
+| tin/a*-and-b*/top10 | 89,598,378,248 | 89,686,035,185 | 1.0010 | 1.0010 |  |
+| tin/a*-and-b*/count | 89,596,663,582 | 89,684,321,013 | 1.0010 | 1.0010 |  |
+| tin/a*-near3-b*/top10 | 130,188,655,097 | 130,276,981,665 | 1.0007 | 1.0007 |  |
+| tin/a*-near3-b*/count | 130,184,683,698 | 130,272,036,212 | 1.0007 | 1.0007 |  |
+| tin/near5-chain-within30/top10 | 85,886,692 | 85,311,162 | 0.9933 | 0.9931 |  |
+| tin/near5-chain-within30/count | 174,642,638 | 174,656,176 | 1.0001 | 1.0001 |  |
+| tin/allof5-near10/top10 | 86,863,881 | 86,139,518 | 0.9917 | 0.9914 |  |
+| tin/allof5-near10/count | 205,682,397 | 205,704,727 | 1.0001 | 1.0001 |  |
+| tin/allof4-within20/top10 | 99,944,715 | 99,355,742 | 0.9941 | 0.9943 |  |
+| tin/allof4-within20/count | 246,256,531 | 246,277,217 | 1.0001 | 1.0001 |  |
+| tin/list5-near10-list3/top10 | 827,285,314 | 826,882,377 | 0.9995 | 0.9995 |  |
+| tin/list5-near10-list3/count | 2,392,912,963 | 2,393,170,743 | 1.0001 | 1.0001 |  |
+| qs-boost/w0^2-w1/top10 | 4,855,501 | 4,860,588 | 1.0010 | 1.0012 |  |
+| qs-boost/w0^2-w1/count | 3,774,177 | 3,775,327 | 1.0003 | 1.0005 |  |
+| qs-boost/(w0-w1)^-0.5/top10 | 43,169,669 | 42,630,182 | 0.9875 | 0.9875 |  |
+| qs-boost/(w0-w1)^-0.5/count | 17,547,889 | 17,726,468 | **1.0102** | **1.0102** |  |
+| qs-const/w0^=1/top10 | 3,590,176 | 3,669,774 | **1.0222** | **1.0223** |  |
+| qs-const/w0^=1/count | 1,994,291 | 1,995,717 | 1.0007 | 1.0009 |  |
+| qs-atleast/2-of-4/top10 | 41,887,614 | 41,506,820 | 0.9909 | 0.9907 |  |
+| qs-atleast/2-of-4/count | 19,505,526 | 19,506,092 | 1.0000 | 1.0000 | — / 1.0538 (isolated 0.9967, 0.9950) |
+| qs-atleast/3-of-8/top10 | 27,851,869 | 27,549,886 | 0.9892 | 0.9890 |  |
+| qs-atleast/3-of-8/count | 10,799,442 | 10,800,902 | 1.0001 | 1.0000 | 1.0093 / 1.7777 (isolated 0.9938, 0.9912) |
+| qs-atleast/2-of-3-near10/top10 | 408,295,926 | 407,827,533 | 0.9989 | 0.9988 |  |
+| qs-atleast/2-of-3-near10/count | 1,283,484,043 | 1,283,642,769 | 1.0001 | 1.0001 |  |
+| qs-cmp/w0-w1/top10 | 4,834,402 | 4,839,837 | 1.0011 | 1.0012 |  |
+| qs-cmp/w0-w1/count | 3,771,811 | 3,773,873 | 1.0005 | 1.0005 |  |
+| qs-cmp/w0/top10 | 8,289,150 | 8,331,658 | **1.0051** | **1.0051** |  |
+| qs-cmp/w0/count | 143,387 | 143,477 | 1.0006 | 1.0015 | 1.0158 / 1.0003 |
+| qs-cmp/or4/top10 | 10,933,775 | 11,170,336 | **1.0216** | **1.0213** |  |
+| qs-cmp/or4/count | 3,871,052 | 3,871,362 | 1.0001 | 1.0003 |  |
+| covered/build | 88,388,703,490 | 88,341,180,695 | 0.9995 | 1.0000 | 1.0095 / 1.0235 (isolated 0.9986, 1.0022) |
+| covered/int<100/top10 | 36,798,392 | 37,691,980 | **1.0243** | **1.0244** |  |
+| covered/int<100/count | 80,174,534 | 80,175,527 | 1.0000 | 1.0000 |  |
+| covered/ts-range/top10 | 27,969,290 | 28,637,253 | **1.0239** | **1.0235** |  |
+| covered/ts-range/count | 105,075,904 | 105,081,358 | 1.0001 | 1.0000 |  |
+| covered/keyword-in/top10 | 61,529,243 | 62,547,028 | **1.0165** | **1.0158** | 1.0072 / 0.9984 |
+| covered/keyword-in/count | 188,535,910 | 188,418,279 | 0.9994 | 0.9990 | 1.0082 / 0.9996 |
+| covered/order-by-ts/top10 | 38,960,631 | 37,761,616 | 0.9692 | 0.9690 |  |
+| covered/order-by-ts/count | 6,217,210 | 6,217,467 | 1.0000 | 1.0003 |  |
+| covered/order-by-price/top10 | 60,909,427 | 59,933,724 | 0.9840 | 0.9840 |  |
+| covered/order-by-price/count | 67,772,263 | 67,773,364 | 1.0000 | 1.0000 |  |
+| covered/tag-any/top10 | 138,357,917 | 139,637,132 | **1.0092** | **1.0093** |  |
+| covered/tag-any/count | 581,826,663 | 581,847,248 | 1.0000 | 1.0000 |  |
+| covered/tags-overlap/top10 | 111,774,137 | 112,844,717 | **1.0096** | **1.0107** |  |
+| covered/tags-overlap/count | 610,186,044 | 610,020,144 | 0.9997 | 1.0000 |  |
+| covered/during-overlaps/top10 | 185,053,773 | 186,377,201 | **1.0072** | **1.0074** | 1.0598 / 0.9998 |
+| covered/during-overlaps/count | 870,430,747 | 870,432,331 | 1.0000 | 1.0000 | 1.0774 / 1.0000 |
+| covered/order-by-during/top10 | 907,150,111 | 896,267,515 | 0.9880 | 0.9875 |  |
+| covered/order-by-during/count | 6,215,841 | 6,217,791 | 1.0003 | 1.0003 |  |
+| covered/count/agg | 467,453,143 | 467,954,843 | 1.0011 | 1.0011 |  |
+| covered/one-key-sum/agg | 2,828,877,395 | 2,829,571,044 | 1.0002 | 1.0002 |  |
+| covered/group-keyword/agg | 1,570,182,797 | 1,570,800,553 | 1.0004 | 1.0003 |  |
+| covered/two-keys/agg | 6,682,515,688 | 6,736,796,729 | **1.0081** | 1.0001 |  |
+| covered/date-bin/agg | 1,970,737,733 | 1,971,001,000 | 1.0001 | 1.0003 |  |
+| covered/count-distinct/agg | 4,414,294,129 | 4,414,740,248 | 1.0001 | 1.0001 |  |
+| covered/percentile-cont/agg | 2,727,245,086 | 2,727,809,458 | 1.0002 | 1.0002 |  |
+| covered/moments/agg | 2,917,731,434 | 2,918,233,203 | 1.0002 | 1.0002 |  |
+| covered/facet-tags/agg | 2,322,002,414 | 2,322,489,794 | 1.0002 | 1.0002 |  |
+| covered/facets-top10/top10 | 972,983,463 | 973,441,013 | 1.0005 | 1.0005 |  |
+
+</details>
 
 ## Wall times
 
@@ -301,7 +450,7 @@ ABV2
 | A/B queries, fixseed (phrase/count 2 pairs) | 2,547 s |
 | A/B build, 2 pairs | 1,373 s |
 | A/B queries, fixseed plus detalloc (phrase/count 2 pairs) | 2,531 s |
-| bench_v2, fixseed and fixseed plus detalloc, one run a side each, the four at once | V2TIME |
+| bench_v2, fixseed and fixseed plus detalloc, one run a side each, the four at once | 6,206 s (fixseed 5,822 s, detalloc 6,206 s) |
 
 The engine half of the gate as run here (A/B only, fixseed, phrase/count at 2 pairs, the build at
 2 pairs) took 65 minutes of wall time on 4 vCPUs; at the laptop's 6 pairs throughout it would be
