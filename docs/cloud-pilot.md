@@ -53,7 +53,7 @@ All as user `dev`, rustc 1.100.0 (0ef1bc386), cargo-pgrx 0.20.1, Postgres 18.7 a
 | `cd pg && cargo pgrx test pg18` | **does not compile**: 6 errors, below | 283 s |
 | `cd pg && cargo pgrx test pg17` | **does not compile**: the same 6 errors | 221 s |
 | `cargo pgrx test pg18`, the lint allowed | 609 passed, **7 failed** (below) | 1,239 s (20.7 min) |
-| `cargo pgrx test pg17`, the lint allowed | PG17_PGRX | PG17_PGRX_T |
+| `cargo pgrx test pg17`, the lint allowed | 608 passed, **6 failed**: pg18's 7 less `pg_index_only_read_ahead` (pg18 only) | 1,457 s (24.3 min) |
 | `PGPORT=29518 ./check.sh 18`, the lint allowed | CHECK18 | CHECK18_T |
 | `PGPORT=29517 ./check.sh 17`, the lint allowed | CHECK17 | CHECK17_T |
 
@@ -70,7 +70,8 @@ commits after e110a67. To go on, the suites here ran with
 repository's `.cargo/config.toml` flags, so its `target-cpu` is given again). No product code was
 changed.
 
-**Finding 2: 7 pgrx tests fail on pg18, all in `scale_tests`** (Part A's new tests):
+**Finding 2: 7 pgrx tests fail on pg18 and 6 on pg17, all in `scale_tests`** (Part A's new tests;
+`pg_index_only_read_ahead` is `#[cfg(feature = "pg18")]`):
 
 | Test | Failure | Cause, as far as I could find it |
 |---|---|---|
