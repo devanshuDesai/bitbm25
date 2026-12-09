@@ -141,6 +141,33 @@ pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Se
     fail("build", io::Error::other(format!("8 attempts failed{last}")))
 }
 
+/// Reads `path` through (`bitbm25.prewarm`), so its pages are in the OS cache: `posix_fadvise`
+/// `WILLNEED` first where the platform has it (not macOS), then the bytes in 1 MB reads,
+/// interrupts checked between. Returns the bytes read.
+pub(crate) fn read_through(path: &Path) -> io::Result<u64> {
+    use std::io::Read;
+    let mut f = fs::File::open(path)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        }
+        const POSIX_FADV_WILLNEED: i32 = 3;
+        // SAFETY: an open file's descriptor; advice only.
+        unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, POSIX_FADV_WILLNEED) };
+    }
+    let mut buf = vec![0u8; 1 << 20];
+    let mut n = 0u64;
+    loop {
+        pgrx::check_for_interrupts();
+        match f.read(&mut buf)? {
+            0 => return Ok(n),
+            k => n += k as u64,
+        }
+    }
+}
+
 /// Writes a just-published segment's cache file, so that no first query builds it: copied from
 /// `src`, a local file of the same bytes (a build's). Best effort: `ensure` builds whatever this
 /// leaves, and a cache file is never needed for correctness. (A VACUUM merge needs no seed: its

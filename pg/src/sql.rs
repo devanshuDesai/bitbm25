@@ -66,7 +66,8 @@ extension_sql!(
 );
 
 // Everyone may call bitbm25.score (and the planner looks it up as the querying role); verify reads
-// every page of an index, so like amcheck's checks it is the superuser's to grant; cache_bytes too.
+// every page of an index, so like amcheck's checks it is the superuser's to grant; cache_bytes and
+// prewarm too.
 /// `==>`'s restriction selectivity (the operators' RESTRICT): from the index's document
 /// frequencies when the query is known at planning, else `DEFAULT_MATCH_SEL`.
 #[pg_extern(stable, parallel_safe)]
@@ -80,7 +81,7 @@ fn bitbm25_match_sel(root: pgrx::Internal, _op: pg_sys::Oid, args: pgrx::Interna
 }
 
 extension_sql!(
-    "ALTER OPERATOR ==> (text, text) SET (RESTRICT = bitbm25_match_sel);\nALTER OPERATOR ==> (text[], text) SET (RESTRICT = bitbm25_match_sel);\nGRANT USAGE ON SCHEMA bitbm25 TO PUBLIC;\nREVOKE EXECUTE ON FUNCTION bitbm25.verify(regclass, boolean) FROM PUBLIC;\nREVOKE EXECUTE ON FUNCTION bitbm25.cache_bytes(regclass) FROM PUBLIC;
+    "ALTER OPERATOR ==> (text, text) SET (RESTRICT = bitbm25_match_sel);\nALTER OPERATOR ==> (text[], text) SET (RESTRICT = bitbm25_match_sel);\nGRANT USAGE ON SCHEMA bitbm25 TO PUBLIC;\nREVOKE EXECUTE ON FUNCTION bitbm25.verify(regclass, boolean) FROM PUBLIC;\nREVOKE EXECUTE ON FUNCTION bitbm25.cache_bytes(regclass) FROM PUBLIC;\nREVOKE EXECUTE ON FUNCTION bitbm25.prewarm(regclass, text) FROM PUBLIC;
 DO $$ DECLARE f regprocedure; BEGIN
   FOR f IN SELECT p.oid::regprocedure FROM pg_proc p
            WHERE p.pronamespace = 'bitbm25'::regnamespace
@@ -116,6 +117,13 @@ mod bitbm25 {
     #[pg_extern(volatile, parallel_unsafe)]
     fn cache_bytes(index: pgrx::PgRelation) -> i64 {
         crate::inspect::cache_bytes(index)
+    }
+
+    /// Makes the index's cache files ready and reads them through (`'all'`: its pages into shared
+    /// buffers too), so a first query after a restart builds and reads nothing; the bytes read.
+    #[pg_extern(volatile, parallel_unsafe)]
+    fn prewarm(index: pgrx::PgRelation, mode: default!(&str, "'cache'")) -> i64 {
+        crate::scale::prewarm(index, mode)
     }
 
     /// What the index is and holds: options as stored and built, fields, columns, jsonb paths,
