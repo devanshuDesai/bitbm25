@@ -35,9 +35,9 @@ Obstacles, each worked around:
    root installed `dev`'s toolchain (a copy of rustup's 1.100.0), prefetched the crates into
    `dev`'s `CARGO_HOME` (`cargo fetch` in `/` and `pg/`), and `dev` builds with
    `CARGO_NET_OFFLINE=true`.
-2. **`pg/check.sh` is macOS-bound.** It exports `RUSTUP_HOME`, `CARGO_HOME` and `PERL5LIB` under
-   `/Volumes/ExternalData/XDG/` unconditionally (only `PGRX_HOME` can be overridden). Run
-   unchanged here through symlinks: `/Volumes/ExternalData/XDG/{rustup,cargo,perl5}` → `dev`'s.
+2. **`pg/check.sh` is macOS-bound.** It sets `RUSTUP_HOME`, `CARGO_HOME` and `PERL5LIB` to the
+   laptop's fixed directories (lines 6 to 8; only `PGRX_HOME` can be overridden). Run unchanged
+   here through symlinks at those paths to `dev`'s directories.
    It also expects Postgres built with injection points and TAP, with the isolation tester and the
    `injection_points` module installed: a plain `cargo pgrx init` gives neither.
 3. **No PMU** (above): the instruction gates count with valgrind's callgrind instead.
@@ -191,9 +191,8 @@ varies is small: the environment's and the stack's layout, not the code path.)
 
 ## A/B: `wave3` (fd58fc6) against `piece-es-a` (b1ffea2)
 
-Both sides built here by rustc 1.100.0 (0ef1bc386), release, the same path
-(`/home/user/gate/tree`, a worktree checked out at each revision; `bench` and `bench_v2` copied
-aside). The engine's code is the same at b1ffea2 as at e110a67 (`git diff e110a67 b1ffea2` touches
+Both sides built here by rustc 1.100.0 (0ef1bc386), release, from the same path (one worktree,
+checked out at each revision in turn; `bench` and `bench_v2` copied aside). The engine's code is the same at b1ffea2 as at e110a67 (`git diff e110a67 b1ffea2` touches
 only `pg/` and the ledger), so the laptop's comparison is its gate `u2` (e110a67 against fd58fc6),
 from the ledger.
 
@@ -217,7 +216,7 @@ Here or/top10 fails the 1.005 gate; on the laptop the same code passes it by 1.8
 `Lanes::any_reaching` (`src/scan.rs`, `#[inline]` at both revisions) is inlined at fd58fc6 and an
 out-of-line call at b1ffea2, +1.80M instructions for the 300 queries; `Scan::ranked_block` +0.86M;
 the sum, +2.74M on 388M, is the run's whole difference. That is an inlining choice of LLVM's for
-x86-64 on a function that grew around it (b1ffea2 compiles the scan twice, on a const counting flag),
+x86-64 in a caller that changed (b1ffea2 compiles the scan twice, on a const counting flag),
 and the laptop's ledger records the same workload swinging on inlining before (`add_bounds`:
 1.0124 against 0.9816). So on this workload the gate measures the target's code generation more
 than the change, and x86-64's verdict is not aarch64's.
