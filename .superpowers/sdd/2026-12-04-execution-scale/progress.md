@@ -325,3 +325,34 @@ Executor: inline, one session; tasks B1 and B5 only (lead ruling 14), then the i
   workers. A scan whose counters are hidden or missing is refused too. Words are chosen from a
   ≤ 100,000-row sample at 1e-4 to 0.3 of the rows, never `and`, `or` or `not`. — cost if wrong: a
   run stops rather than fitting the wrong thing.
+
+### D5 follow-up: no CC-CEDICT URI without lindera-zh (lead's request of 2026-12-09) — done
+
+- `9515b1c` analysis: `Lindera::Zh` is compiled only with `lindera-zh`, and with it the
+  `embedded://cc-cedict` URI and every arm naming it (`lindera.rs`, `form.rs`). A build with only the
+  Japanese or Korean dictionary has no Chinese Lindera analyzer that could tokenize nothing. Without
+  the feature, `lindera_zh` is still refused at parse with `analyzer-not-built` naming
+  `lindera-zh` (`tokenizers_not_built_say_which_feature`).
+  - New test `cc_cedict_only_with_its_feature` reads its own test binary: the URI is there exactly
+    when the feature is. The test builds the URI reversed at run time, so its own text doesn't hold
+    it.
+  - RED with `--features "lindera-ja lindera-ko"` (left: true, right: false).
+- `64aba39` packaging: `no-cc-cedict.sh` also looks for `embedded://cc-cedict`.
+  `packaging/test-no-cc-cedict.sh` checks that each of the four markers fails the check and names
+  the file, that a file named `*cedict*` fails, and that prose naming CC-CEDICT passes. The
+  workflow's lint job runs it. RED: the new marker wasn't found. GREEN: ok.
+- `16a7a39` tin: a unit test's untyped `collect()` (src/tin.rs:2020) stopped inferring once a
+  Lindera feature brought in rkyv's second `PartialEq` impl for `HashSet`. So the engine's lib tests
+  didn't compile under any Lindera feature, which predates this change. Fixed by naming the set.
+  Part A has the line unchanged (its 2095) with no hunk near it, so the merge is clean.
+- Engine suite, offline, one build at a time:
+  - `--features "lindera-ja lindera-ko"`: 474 passed, 0 failed, 1 ignored.
+  - `--features "lindera-ja lindera-ko lindera-zh"`: 475 passed, 0 failed, 1 ignored.
+  - The first zh run failed two wall-clock bounds under a load average of 29 (`regex_matches` 11.1 s
+    against 10 s; `synonyms::many_rules_take_linear_time` 3.96 s against 3 s). Neither path is
+    touched here. The `--no-fail-fast` rerun passed both.
+- The PG18 release package was rebuilt (456 s) and `build.sh`'s check passed: `"name": "cc-cedict"`,
+  `lindera_cc_cedict`, `lindera-cc-cedict`, `embedded://cc-cedict` and files named `*cedict*` all
+  none. The library's `embedded://cc-cedict` count went from 1 to 0; `embedded://ipadic` and
+  `embedded://ko-dic` are 1 each. `smoke.sh` on PG 18.7 passed, `lindera_zh` refused as before.
+  The library is 151,994,032 bytes.
