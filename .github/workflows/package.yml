@@ -113,3 +113,4 @@ jobs:
       - run: ruby -c packaging/homebrew/pg_bitbm25.rb
       - run: python3 -m json.tool META.json > /dev/null
       - run: for f in packaging/*.sh; do sh -n "$f"; done
+      - run: sh packaging/test-no-cc-cedict.sh

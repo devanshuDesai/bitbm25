@@ -5,13 +5,14 @@
 #   sh packaging/no-cc-cedict.sh <file or directory>...
 #
 # Lindera embeds a dictionary's metadata.json byte for byte beside its data, so the dictionary's
-# name in that file marks the data; the lindera-cc-cedict crate's symbols and source paths mark
-# its loader. build.sh shows the scan works on the library by finding IPADIC's and ko-dic's names.
+# name in that file marks the data; the lindera-cc-cedict crate's symbols and source paths, and
+# the engine's URI for the dictionary (compiled only with lindera-zh), mark its loader. build.sh
+# shows the scan works on the library by finding IPADIC's and ko-dic's names.
 set -eu
 
 [ $# -gt 0 ] || { echo "usage: no-cc-cedict.sh <file or directory>..." >&2; exit 2; }
 status=0
-for marker in '"name": "cc-cedict"' 'lindera_cc_cedict' 'lindera-cc-cedict'; do
+for marker in '"name": "cc-cedict"' 'lindera_cc_cedict' 'lindera-cc-cedict' 'embedded://cc-cedict'; do
   hits=$(find "$@" -type f -exec sh -c '
     m=$1; shift
     for f; do
