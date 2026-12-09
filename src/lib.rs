@@ -1672,8 +1672,25 @@ fn plan_range(n: &pred::PNode, plan: &pred::PredPlan, idf: f64, k1p1: &dyn Fn(u1
 }
 
 /// Runs a `Pred` tree's plan over every segment into an unscored sink, but for the segments its
-/// top-level filters leave no row of (`scan::tree_skips`).
+/// top-level filters leave no row of (`scan::tree_skips`), each counted in `segments_pruned`.
+/// They are settled here, before `visit_segs`'s loop: tested in that loop (once a segment), they
+/// reshaped the per-block term loop inlined there, and pattern counts read about 1% more
+/// instructions under detalloc.
 fn visit_tree(segs: &[SegView], plan: &pred::PredPlan, sink: &mut Sink, stop: &dyn Fn() -> bool, counters: Option<&scan::Cells>) {
+    let skips = |&(idx, _): &SegView| scan::tree_skips(idx, plan);
+    match segs.iter().position(skips) {
+        None => visit_segs(segs, plan, sink, stop, counters),
+        Some(first) => {
+            let mut kept = segs[..first].to_vec();
+            kept.extend(segs[first + 1..].iter().filter(|&s| !skips(s)));
+            scan::tally(counters, |c| _ = c.segments_pruned.fetch_add((segs.len() - kept.len()) as u64, Relaxed));
+            visit_segs(&kept, plan, sink, stop, counters)
+        }
+    }
+}
+
+/// `visit_tree` over the segments it keeps.
+fn visit_segs(segs: &[SegView], plan: &pred::PredPlan, sink: &mut Sink, stop: &dyn Fn() -> bool, counters: Option<&scan::Cells>) {
     // TRUE exactly where a row holds one of its terms (an OR of leaves that are ORs of terms)?
     fn any_term(n: &pred::PNode, plan: &pred::PredPlan) -> bool {
         fn node(n: &Node) -> bool {
@@ -1694,11 +1711,6 @@ fn visit_tree(segs: &[SegView], plan: &pred::PredPlan, sink: &mut Sink, stop: &d
     for &(idx, del) in segs {
         if stop() {
             break;
-        }
-        // (a union of terms has no filter to settle a segment by)
-        if !union && scan::tree_skips(idx, plan) {
-            scan::tally(counters, |c| _ = c.segments_pruned.fetch_add(1, Relaxed));
-            continue;
         }
         let terms: Vec<Option<QTerm>> = plan.terms.iter().map(|(f, t)| idx.lookup_in(*f, t.as_bytes()).map(|m| QTerm { p: idx.postings(&m), idf: 0.0 })).collect();
         scan::tally(counters, |c| _ = c.segments.fetch_add(1, Relaxed));
