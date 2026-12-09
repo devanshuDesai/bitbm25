@@ -37,9 +37,131 @@ fn instructions() -> Option<u64> {
     ok.then_some(info[31])
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Instructions this process has executed in user space so far (Linux): a hardware counter through
+/// `perf_event_open`, or, under `bench/det/measure`'s callgrind counter (no PMU, as in most cloud
+/// VMs), callgrind's own count, read back from a dump. None where neither is there.
+#[cfg(target_os = "linux")]
+fn instructions() -> Option<u64> {
+    linux_counter::read()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn instructions() -> Option<u64> {
     None
+}
+
+#[cfg(target_os = "linux")]
+mod linux_counter {
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    use std::sync::Mutex;
+
+    enum Source {
+        Perf(std::fs::File),
+        /// callgrind's dump file name and the count of the dumps read so far
+        Callgrind { out: String, dumps: u32, total: u64 },
+        Nothing,
+    }
+
+    static SOURCE: Mutex<Option<Source>> = Mutex::new(None);
+
+    pub fn read() -> Option<u64> {
+        let mut s = SOURCE.lock().unwrap();
+        match s.get_or_insert_with(open) {
+            Source::Perf(f) => {
+                let mut v = [0u8; 8];
+                f.read_exact(&mut v).ok()?;
+                Some(u64::from_ne_bytes(v))
+            }
+            Source::Callgrind { out, dumps, total } => {
+                // count up to here, then stop counting while the dump is read
+                // SAFETY: valgrind client requests (a no-op outside valgrind)
+                unsafe {
+                    client_request(0, [CG_DUMP_STATS, 0, 0, 0, 0, 0]);
+                    client_request(0, [CG_TOGGLE_COLLECT, 0, 0, 0, 0, 0]);
+                }
+                *dumps += 1;
+                let text = std::fs::read_to_string(format!("{out}.{dumps}")).ok();
+                let n = text.as_deref().and_then(|t| {
+                    let line = |key: &str| t.lines().find_map(|l| l.strip_prefix(key)).and_then(|v| v.trim().split(' ').next()?.parse::<u64>().ok());
+                    line("summary:").or_else(|| line("totals:"))
+                });
+                // SAFETY: as above
+                unsafe { client_request(0, [CG_TOGGLE_COLLECT, 0, 0, 0, 0, 0]) };
+                *total += n?;
+                Some(*total)
+            }
+            Source::Nothing => None,
+        }
+    }
+
+    fn open() -> Source {
+        if let Some(out) = std::env::var("DET_CALLGRIND_OUT").ok().filter(|_| running_on_valgrind()) {
+            return Source::Callgrind { out, dumps: 0, total: 0 };
+        }
+        perf().map_or(Source::Nothing, Source::Perf)
+    }
+
+    extern "C" {
+        fn syscall(num: i64, ...) -> i64;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    const SYS_PERF_EVENT_OPEN: i64 = 298;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_PERF_EVENT_OPEN: i64 = 241;
+
+    /// A user-space instruction counter on this process (and threads it starts later), counting.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn perf() -> Option<std::fs::File> {
+        // perf_event_attr, its first 64 bytes (PERF_ATTR_SIZE_VER0): type, size, config, then the
+        // flag word at byte 40: inherit (bit 1), exclude_kernel (bit 5), exclude_hv (bit 6)
+        let mut attr = [0u64; 8];
+        attr[0] = 64 << 32; // type PERF_TYPE_HARDWARE (0), size 64
+        attr[1] = 1; // PERF_COUNT_HW_INSTRUCTIONS
+        attr[5] = (1 << 1) | (1 << 5) | (1 << 6);
+        // SAFETY: perf_event_open(attr, pid 0 = this process, cpu -1 = any, no group, flags 8 = CLOEXEC)
+        let fd = unsafe { syscall(SYS_PERF_EVENT_OPEN, attr.as_ptr(), 0i32, -1i32, -1i32, 8u64) };
+        // SAFETY: a new descriptor, owned by the File from here
+        (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd as i32) })
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    fn perf() -> Option<std::fs::File> {
+        None
+    }
+
+    const RUNNING_ON_VALGRIND: u64 = 0x1001;
+    const CG_DUMP_STATS: u64 = 0x4354_0000; // VG_USERREQ_TOOL_BASE('C', 'T')
+    const CG_TOGGLE_COLLECT: u64 = 0x4354_0002;
+
+    fn running_on_valgrind() -> bool {
+        // SAFETY: a client request with no pointer arguments
+        unsafe { client_request(0, [RUNNING_ON_VALGRIND, 0, 0, 0, 0, 0]) != 0 }
+    }
+
+    /// valgrind's client request (valgrind.h's amd64 magic sequence): `default` outside valgrind.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn client_request(default: u64, args: [u64; 6]) -> u64 {
+        let result: u64;
+        // SAFETY: the four rotations of rdi add up to 128 bits (rdi unchanged) and xchg rbx, rbx
+        // changes nothing; valgrind recognises the sequence and reads args through rax
+        unsafe {
+            std::arch::asm!(
+                "rol rdi, 3", "rol rdi, 13", "rol rdi, 61", "rol rdi, 51", "xchg rbx, rbx",
+                in("rax") args.as_ptr(),
+                inout("rdx") default => result,
+                inout("rdi") 0u64 => _,
+                options(nostack),
+            );
+        }
+        result
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe fn client_request(default: u64, _args: [u64; 6]) -> u64 {
+        default
+    }
 }
 
 fn main() -> std::io::Result<()> {
