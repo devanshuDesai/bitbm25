@@ -205,3 +205,123 @@ Executor: inline, one session; tasks B1 and B5 only (lead ruling 14), then the i
   Readers run closed-loop without server-side prepared statements (`prepare_threshold=None`: custom
   plans, like the gate's plain mode). — cost if wrong: a different corpus or query mix for the
   30-minute run is a flag away (`--rows`; the query list is one function).
+
+## Part D, moved up to piece-es-b (lead decision 16)
+
+### D5: Packaging — done (piece-es-b a2fe8b2)
+
+- Files: `packaging/build.sh <17|18> [pg_config]`, `packaging/smoke.sh <pg_config | bindir> [port]`,
+  `packaging/no-cc-cedict.sh <path>...`, `packaging/NOTICE`, `packaging/debian/` (`control.in`,
+  `control`, `rules` with `pg_buildext`, `changelog`, `copyright`, `pgversions`, `source/format`),
+  `packaging/rpm/pg_bitbm25.spec`, `packaging/homebrew/pg_bitbm25.rb`, `packaging/docker/Dockerfile`
+  (+ `Dockerfile.dockerignore`), `META.json`, `.github/workflows/package.yml`, the README's
+  "Installing" section (was "Install") and its `pg/docs/llms.txt` line.
+- `build.sh` builds `cargo pgrx package --no-default-features --features "pg<v> icu jieba
+  chinese-convert lindera-ja lindera-ko"` into `packaging/out/<pg>-<arch>/` (a tree of `pg_config`'s
+  paths), adds the licences under `pg_config --docdir`/`extension/pg_bitbm25/`, and fails on any of:
+  - `cargo tree -i lindera-cc-cedict` finding the crate in the release graph (it must report "did
+    not match any packages"; any other cargo failure fails too);
+  - test-only SQL (`test_generation`, `test_pending_rows`) in the script;
+  - IPADIC's or ko-dic's embedded metadata (`"name": "ipadic"`, `"name": "ko-dic"`) missing from
+    the library: the release features are in, and the byte scan sees embedded dictionaries;
+  - `no-cc-cedict.sh` over the whole package: CC-CEDICT's embedded metadata (`"name": "cc-cedict"`,
+    which Lindera's `embedded_dictionary!` includes byte for byte beside the data), the
+    `lindera_cc_cedict` crate's symbols, `lindera-cc-cedict` paths, any file named `*cedict*`.
+- Step 1 on this Mac, offline (`CARGO_NET_OFFLINE=true`, `LINDERA_CACHE` at lindera-cache-an, no
+  network wanted), one release build at a time, `CARGO_BUILD_JOBS=4`:
+  - 18: 225 s, peak RSS 2.6 GB; 17: 170 s.
+  - CC-CEDICT check, both versions: `"name": "cc-cedict"` none, `lindera_cc_cedict` none,
+    `lindera-cc-cedict` none, files named `*cedict*` none. On the cached CC-CEDICT dictionary
+    (`lindera-cache-an/6.2.0-fmt2/lindera-cc-cedict`) the same check fails, naming
+    `metadata.json` and the directory; on the IPADIC one it passes.
+  - Sizes: 18-arm64 152,082,815 bytes (the library 151,994,208; SQL 39,451; control 151; licences
+    and NOTICE 48 kB), 42.4 MB as tar.gz; 17-arm64 152,064,463 (library 151,975,856), 42.4 MB.
+  - `smoke.sh` on both (TMPDIR on the external drive, port 29319): the ranked query returns rows 1
+    and 3; `icu`, `jieba`, `chinese_compatible` with `chinese_convert = 't2s'`, `lindera_ja` and
+    `lindera_ko` each find their row; `lindera_zh` raises `analyzer-not-built` ("the lindera_zh
+    tokenizer is not in this build: build with the cargo feature lindera-zh, or use a package
+    that has it"); no `bitbm25.test_*` function or setting; `shared_preload_libraries` empty.
+    Each cluster was removed afterwards.
+- Step 2: `ruby -c packaging/homebrew/pg_bitbm25.rb` → Syntax OK; `python3 -m json.tool META.json` →
+  valid; the workflow parses as YAML; `sh -n` on the three scripts; `rpmspec` is absent (the
+  workflow's lint job runs it). The Dockerfile and workflow were written, not built or run.
+- Step 3: `./check.sh 18` before the commit: pgrx 604/604, isolation 9/9, TAP 463/463 (25 files).
+- Ruling: the smoke installs each package into pgrx-w2's 17.12 and 18.7 installs, copying the
+  package tree's files over its paths, rather than PG18's `extension_control_path`. 17 has no such
+  setting, and CI installs the same way (the tree copied onto `/`). `check.sh` reinstalls its own
+  build over them. — cost if wrong: none for the result; a later `cargo pgrx` on pgrx-w2 replaces
+  the release files.
+- Ruling: `smoke.sh`'s cluster lives in a `mktemp -d` directory under `$TMPDIR` and listens only on
+  a Unix socket there (`listen_addresses = ''`); the port names the socket. It refuses nothing on
+  `:5432` or `:28900` because it never binds a TCP port. — cost if wrong: none.
+- Ruling: the library holds the text `embedded://cc-cedict`: `src/analysis/lindera.rs`'s `Lang::Zh`
+  arm compiles whenever any Lindera feature is on. It is a URI, no data, and unreachable (form.rs
+  refuses `lindera_zh` without the feature, which the smoke shows). Gating the arm on
+  `lindera-zh` would remove it; the engine is left as it is. — cost if wrong: a stricter scan
+  that looks for `cc-cedict` anywhere would flag the release library.
+- Ruling: the maintainer is the placeholder `pg_bitbm25 packager <packager@example.invalid>` in
+  `debian/control`, `debian/changelog`, the RPM changelog and `META.json`, and
+  `debian/copyright` says "the pg_bitbm25 authors": the privacy guard refused writing the commit
+  identity into package metadata. The Homebrew formula's `url`/`sha256` name a `v0.1.0` tarball
+  not yet tagged. — cost if wrong: both are filled in at release.
+- Ruling: packages install their licences under `pg_config --docdir`/`extension/pg_bitbm25/`
+  (PGXS's place for an extension's DOCS): LICENSE-MIT, LICENSE-APACHE, NOTICE (the README's
+  "Analysis data licences" table, as text) and the ten texts from `licenses/analysis/` for what
+  the package embeds. CC-CEDICT's licence is not shipped, as its data isn't. — cost if wrong: a
+  file moves.
+- Ruling: `packaging/debian/` holds `control.in` and the generated `control` (PGDG's
+  `pg_buildext updatecontrol`), `pgversions` (17, 18) and a DEP-5 `copyright` beside the plan's
+  four files; `rules` builds each version with `build.sh` and copies its tree into the version's
+  package. A PGDG buildd has no network, so its source package would need the crates vendored and
+  the Lindera dictionaries in the tarball. — cost if wrong: open for the release step.
+- Ruling: `<arch>` is `amd64` or `arm64` (Debian's architecture names and Docker's `TARGETARCH`), so
+  the Dockerfile copies `packaging/out/${PG}-${TARGETARCH}/` onto `/`. The workflow builds every
+  Linux package inside `postgres:${pg}` (Debian with the PGDG packages), so the files share the
+  image's libc and paths, then builds the image from them and smoke-tests it (`smoke.sh` takes a
+  bin directory, the image may have no `pg_config`). — cost if wrong: an image built from files of
+  another distribution could miss its libc.
+- Note: the first build ran cargo from the repository root and failed to link (`_work_mem` and
+  every Postgres symbol undefined): cargo reads `pg/.cargo/config.toml`'s macOS `-undefined
+  dynamic_lookup` from the working directory, not the manifest's. `build.sh` runs cargo in `pg/`.
+
+### D4: Cost calibration — Step 1 only (open-search-bench-es `es-bench` fd3ecc1)
+
+- `bench/calibrate.py`: `nnls(X, y)` (R23: `numpy.linalg.lstsq` on every non-empty column subset,
+  the best with no negative coefficient, the rest 0; ties go to the smaller subset), `fit(rows,
+  path)` (constants in units of `cpu_operator_cost`, 2 significant digits), `cost_unit(rows)` (ms
+  per cost unit: Postgres's seq scan and btree index scans against their EXPLAIN total costs,
+  least squares through the origin), `crossover(rows)` for `parallel_min_matches`, `counters(plan)`
+  reading A4's pinned properties (Segments, Segments Pruned, Blocks Scored, Blocks Skipped By
+  Bound, Blocks Skipped By Filter, Rows Scored, Searches, Heap Fetches, Heap Pages, Cache Files
+  Mapped, Cache Files Built, Pending Rows Searched, Probes), and the run (`collect`, `run`, the CLI
+  `python -m bench.calibrate --dsn .. --dataset .. --out ..`). Not run (Step 2 waits for B and C).
+- `tests/test_calibrate.py`: `test_nnls`, `test_fit_rounding`, `test_cost_unit` (the plan's three),
+  plus `test_parallel_crossover` and `test_counters_from_explain`. RED: `bench.calibrate` didn't
+  exist. GREEN: 5/5; the whole bench suite 82 passed, 14 skipped.
+- Ruling: each path's fit regresses on at most five counters (R23): row paths on segments, blocks
+  scored, rows scored, heap pages and heap fetches; count without heap fetches; multi probe on
+  segments, blocks, rows, probes and heap pages. The heap columns are fitted, not subtracted at
+  Postgres's page costs: warm runs read cached pages far below `random_page_cost`, so a subtracted
+  heap would leave negative remainders and zero constants. Their coefficients are reported, not
+  written. — cost if wrong: subtracting is one line per path (`OFFSETS`).
+- Ruling: a one-word query scores one posting per match, so its Rows Scored equals its Heap Fetches
+  and the two coefficients can't be told apart. Each selectivity therefore runs a one-, two- and
+  three-word OR (24 runs a path). — cost if wrong: c_row and the heap's per-row cost trade off.
+- Ruling: the matcher's fit subtracts the table's seq scan cost (the reference scan's EXPLAIN total
+  cost, the base of cost.rs's `matcher`) and fits one constant, `c_matcher`, on tuples × width / 8
+  (cost.rs's operators per row; 1 today). Its time hardly varies with the selectivity, so it
+  can't separate the seq part from the analysis itself. — cost if wrong: the matcher's seq part is
+  priced at Postgres's constants.
+- Ruling: times are the median `Execution Time` of 5 `EXPLAIN (ANALYZE, TIMING OFF, SUMMARY ON,
+  FORMAT JSON)` runs after one warm-up. With TIMING OFF the node is still instrumented, so A4's
+  counters are collected, but no per-row clock is read. — cost if wrong: `--reps`.
+- Ruling: `parallel_min_matches` is the match count where the parallel unordered scan's time
+  crosses the serial one's for the same query, interpolated in log(matches) between the last
+  slower run and the next. It is infinite if the parallel scan is never faster at the top, and the
+  smallest count run if it always was. — cost if wrong: the GUC's default.
+- Ruling: the run refuses a server whose `cpu_operator_cost` isn't the default 0.0025, and a plan
+  that isn't the path it runs for: a count must be `bitbm25 count`, a matcher must show `Mode:
+  matcher`, a multi probe must be `bitbm25 multi` with Probes > 0, and a parallel row must launch
+  workers. A scan whose counters are hidden or missing is refused too. Words are chosen from a
+  ≤ 100,000-row sample at 1e-4 to 0.3 of the rows, never `and`, `or` or `not`. — cost if wrong: a
+  run stops rather than fitting the wrong thing.
