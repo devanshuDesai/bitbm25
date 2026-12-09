@@ -25,9 +25,9 @@ enough for any threshold: A/A spreads are 0.00005% or less, where the laptop's a
    1.0093 here (fails) and 0.9817 on the laptop (passes)**, and the difference is one inlining
    decision of LLVM's for x86-64 (below). bench_v2 shows the same on a larger scale: 19 of its 50
    top10 workloads are over 1.005 here (most at 1.02 to 1.027), where the laptop's detalloc run
-   had none. So a cloud x86-64 gate is a gate of x86-64 code: it can fail
-   where the laptop passes, and the reverse.
-2. **It is slow.** Callgrind runs 30 to 95 times slower than the program. The engine A/B gate took
+   had none. So a cloud x86-64 gate is a gate of x86-64 code: it can fail where the laptop
+   passes, and the reverse.
+2. **It is slow.** Callgrind runs 24 to 95 times slower than the program. The engine A/B gate took
    65 minutes on 4 vCPUs with phrase/count and the build at 2 pairs (about 2.8 hours at 6 pairs);
    bench_v2 took 1.7 hours for one run a side under fixseed and one under detalloc, the four
    at once; the laptop's fixseed N=3 plus detalloc N=1 would be about 3.3 hours.
@@ -169,11 +169,11 @@ laptop's counter, and what it doesn't:
   feature set's paths (no AVX-512), the same on both sides.
 - `rep`-prefixed string instructions count once per iteration under valgrind, once per instruction
   on hardware; memset and memcpy of large blocks weigh more here.
-- It is slow: 30 to 95 times the program's own CPU time, and valgrind runs a program's threads one
+- It is slow: 24 to 95 times the program's own CPU time, and valgrind runs a program's threads one
   at a time. Measured here (user CPU, one run): engine or/count 0.58 s natively, 53.8 s under
   callgrind (93 times); or/top10 1.8 s and about 100 s (55 times); phrase/count 48.6 s and about
   27 min (about 33 times, with other jobs on the machine); the 250k build 48 s and 25 min (31
-  times). With 4 vCPUs, `DET_JOBS=4` runs 4 at once.
+  times); bench_v2 243 s and 97 min (24 times). With 4 vCPUs, `DET_JOBS=4` runs 4 at once.
 
 Checks: `seed_check` prints a different order on each plain run and one order under
 `LD_PRELOAD=fixseed.so` (also under valgrind and with detalloc). `DET_COUNTER=perf measure /bin/true`
@@ -229,15 +229,40 @@ pairs, `REPS=60`, the empty-query open subtracted, the 250k segment built by `wa
 | build 250k (2 pairs) | 223,485,754,548 | 223,485,753,703 | 1.00000 | 0.000001% / 0.000000% |
 
 The laptop's hardware counter varies about ±0.1% run to run; callgrind varies by a few hundred
-to about a thousand instructions in billions, three to four orders of magnitude less. (What still
-varies is small: the environment's and the stack's layout, not the code path.)
+to about a thousand instructions in billions, three to four orders of magnitude less. I did not
+trace what still varies.
 
 ## A/B: `wave3` (fd58fc6) against `piece-es-a` (b1ffea2)
 
 Both sides built here by rustc 1.100.0 (0ef1bc386), release, from the same path (one worktree,
-checked out at each revision in turn; `bench` and `bench_v2` copied aside). The engine's code is the same at b1ffea2 as at e110a67 (`git diff e110a67 b1ffea2` touches
-only `pg/` and the ledger), so the laptop's comparison is its gate `u2` (e110a67 against fd58fc6),
-from the ledger.
+checked out at each revision in turn; `bench` and `bench_v2` copied aside). `bench_v2` at both
+revisions has this branch's `examples/bench_v2.rs` (its Linux counter); `examples/` is otherwise
+the same at both. The engine's code is the same at b1ffea2 as at e110a67 (`git diff e110a67
+b1ffea2` touches only `pg/` and the ledger), so the laptop's comparison is its gate `u2` (e110a67
+against fd58fc6), from the ledger.
+
+The commands, from the repository's root, with `fd58/` and `head/` holding each side's binaries,
+`seg` the 250k segment built by `fd58/bench build corpus.txt 250000 seg`, and the query files from
+"The corpus and query files" above:
+
+```sh
+sh bench/det/build.sh
+export DET_JOBS=4 DET_WARMUP=0
+# engine, one workload (k in or, and, phrase; m in top10, count); 6 pairs, phrase/count 2
+python3 bench/det/ab.py 6 \
+  'REPS=60 MODE=top10 WARM=0 fd58/bench run seg q-or.tsv /dev/null' \
+  'REPS=60 MODE=top10 WARM=0 head/bench run seg q-or.tsv /dev/null' \
+  'MODE=top10 WARM=0 fd58/bench run seg q-empty.tsv /dev/null' \
+  'MODE=top10 WARM=0 head/bench run seg q-empty.tsv /dev/null'
+# under detalloc: the same, each command starting with
+#   LD_PRELOAD=$PWD/target/det/fixseed.so:$PWD/target/det/detalloc.so
+# the build, 2 pairs
+python3 bench/det/ab.py 2 'fd58/bench build corpus.txt 250000 /dev/null' \
+  'head/bench build corpus.txt 250000 /dev/null'
+# bench_v2, one run a side
+DET_JOBS=2 python3 bench/det/v2ab.py 1 'fd58/bench_v2 corpus.txt 100000 q-v2.tsv' \
+  'head/bench_v2 corpus.txt 100000 q-v2.tsv' --out runs
+```
 
 ### Engine, fixseed
 
@@ -315,9 +340,11 @@ and on aarch64 it does not.
 
 The allocator: under fixseed alone covered/two-keys/agg reads 1.0081 and under detalloc 1.0001,
 the pattern the laptop's ledger has for the same workload at 818269d (fixseed 1.0189, detalloc
-1.0001; its "D6 watch list"). The laptop's other fixseed-only items (covered/during-overlaps 1.0774
-and 1.0598, covered/keyword-in/count 1.0082, qs-cmp/w0/count 1.0158) read 1.0000 to 1.0006 here
-under fixseed: glibc's malloc does not repeat what macOS's libmalloc did with them.
+1.0001; its "D6 watch list"). The laptop's other fixseed-only items read near 1
+here under fixseed: covered/during-overlaps/count (1.0774 there) 1.0000, covered/keyword-in/count
+(1.0082) 0.9994, qs-cmp/w0/count (1.0158) 1.0006. glibc's malloc does not repeat what macOS's
+libmalloc did with them. covered/during-overlaps/top10 (1.0598 there) reads 1.0072 here under
+fixseed and 1.0074 under detalloc: here that is the ranked path's cost, not the allocator.
 
 <details><summary>Every bench_v2 workload (instructions, one run a side)</summary>
 
