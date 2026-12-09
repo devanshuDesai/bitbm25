@@ -2127,3 +2127,15 @@ These override the plan text where they differ. Builders ledger each one they ap
     without that attribution still fails the gate. Part A goes on: the `RowAt`/`RowRef` unification
     as its own commit, gated against fd58fc6; then the pg suites on the unified head (818269d's were
     not run); then A4–A10.
+18. **C4 runs early on its own branch; history that is pushed is not rewritten (2026-12-09).** C4
+    touches only the engine (`src/lib.rs`, `src/scan.rs`, `src/column.rs`, `tests/execution_scale.rs`),
+    which Part A no longer changes. It runs now beside Part A's extension gate on `piece-es-c4`,
+    cut from Part A's head dfd62e6, with its ledger in `c4-early.md` so it merges without a conflict.
+    Its gate is against its own cut point, for attribution; C0 merges `piece-es-c4` into `piece-es-c`,
+    and C8 still gates all of Part C as written. es-b's deferred fix (the `Lang::Zh` arm behind
+    `lindera-zh`, the `embedded://cc-cedict` marker) also runs now. The work branches are public draft
+    PRs on GitHub, so from here a part adds commits only: no rebase, autosquash, amend or squash of
+    anything committed. Part A's decision-17 items join D6's watch list: covered/during-overlaps,
+    covered/keyword-in and qs-atleast/3-of-8/count, beside covered/two-keys/agg and
+    covered/tag-any/top10. Once the cloud pilot's Linux counter is proven, gates also report an x86
+    column beside the laptop's (the user: x86 is a further data point and a target).
