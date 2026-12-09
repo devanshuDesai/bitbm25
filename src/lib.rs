@@ -418,6 +418,7 @@ pub struct Search {
     contributions: bool,               // a cursor keeps each row's per-leaf contributions (`with_contributions`)
     counters: Option<Arc<scan::Cells>>, // with `with_counters`: shared with its cursor
     locations: bool,                    // its cursor keeps where each hit lies (`with_locations`)
+    rows: bool,                        // a cursor keeps where each row stands (`with_rows`)
 }
 
 /// Where a row lies among a search's parts (`Search::with_locations`, `Search::for_each_at`), for
@@ -547,7 +548,7 @@ impl Search {
                         }
                     };
                     let alt = Alt::Lazy { pred: leaf, upper, plan: std::sync::OnceLock::new() };
-                    return Ok(Search { parts: parts.into(), q: Arc::new(inner), field, tree: None, weights, filters: shared(filters, &NO_FILTERS), collapsed, alt: Arc::new(alt), keys: NO_KEYS.clone(), columns: shared(columns.to_vec(), &NO_COLUMNS), stop: None, ext: None, contributions: false, counters: None, locations: false });
+                    return Ok(Search { parts: parts.into(), q: Arc::new(inner), field, tree: None, weights, filters: shared(filters, &NO_FILTERS), collapsed, alt: Arc::new(alt), keys: NO_KEYS.clone(), columns: shared(columns.to_vec(), &NO_COLUMNS), stop: None, ext: None, contributions: false, counters: None, locations: false, rows: false });
                 }
                 let leaf = if collapsed == pred::Collapsed::No { Pred::Leaf { field, query, weight: Weighting::Bm25 } } else { original() };
                 if filters.is_empty() { leaf } else { Pred::And(std::iter::once(leaf).chain(filters.iter().cloned().map(Pred::Filter)).collect()) }
@@ -562,7 +563,7 @@ impl Search {
         let mut plan = pred::PredPlan::new(&tree);
         plan.upper = upper;
         let plan = Arc::new(plan);
-        Ok(Search { parts: parts.into(), q: Arc::new(Query::Or(vec![])), field: 0, tree: Some(plan.clone()), weights: None, filters: NO_FILTERS.clone(), collapsed: pred::Collapsed::No, alt: Arc::new(Alt::Ready(plan)), keys: NO_KEYS.clone(), columns: shared(columns.to_vec(), &NO_COLUMNS), stop: None, ext: None, contributions: false, counters: None, locations: false })
+        Ok(Search { parts: parts.into(), q: Arc::new(Query::Or(vec![])), field: 0, tree: Some(plan.clone()), weights: None, filters: NO_FILTERS.clone(), collapsed: pred::Collapsed::No, alt: Arc::new(Alt::Ready(plan)), keys: NO_KEYS.clone(), columns: shared(columns.to_vec(), &NO_COLUMNS), stop: None, ext: None, contributions: false, counters: None, locations: false, rows: false })
     }
 
 
@@ -666,6 +667,14 @@ impl Search {
         self
     }
 
+    /// Keep, for each row a cursor yields, where it stands among the parts (`Cursor::row`), so a
+    /// host can rescore it from the index (`Rescore::score_at`). Off by default; a search with it
+    /// ranks on the general path, as `with_contributions`.
+    pub fn with_rows(mut self) -> Search {
+        self.rows = true;
+        self
+    }
+
     /// The same matches, with every term `drop(field, term)` holds weighted 0 in every BM25 leaf
     /// and every bound recomputed, so pruning stays exact (piece 4's elision: `dense_ratio`,
     /// `score_stop_words`). The general path's plan of the search's whole predicate (leaves
@@ -716,7 +725,7 @@ impl Search {
             check_ext(ext, self.alt(), &views(&self.parts))?;
         }
         if !self.keys.is_empty() {
-            return Ok(self.ranked_tuples(k, prune, None, None, truths, None, locs, false)?.into_iter().map(|(t, s)| (t.id, s)).collect());
+            return Ok(self.ranked_tuples(k, prune, None, None, truths, None, None, locs, false)?.into_iter().map(|(t, s)| (t.id, s)).collect());
         }
         let latch = self.latch();
         latch.check()?;
@@ -747,7 +756,7 @@ impl Search {
             Some(plan) => {
                 let mut top = TopK { k, heap: BinaryHeap::with_capacity(k.saturating_add(1).min(1 << 16)) };
                 if k > 0 {
-                    search_tree(&views, plan, prune, self.ext.as_deref(), truths, &stop, self.counters.as_deref(), locs, &mut |seg, plan, fields, prune, truths| scan::rank_tree(seg, plan, fields, scan::Ranker::Score(&mut top), prune, truths, None))?;
+                    search_tree(&views, plan, prune, self.ext.as_deref(), truths, &stop, self.counters.as_deref(), locs, &mut |seg, plan, fields, prune, truths| scan::rank_tree(seg, plan, fields, scan::Ranker::Score(&mut top), prune, truths, None, None))?;
                 }
                 top.into_sorted()
             }
@@ -759,18 +768,19 @@ impl Search {
     }
 
     /// Every match, best first, for as long as the caller reads (a host that drops rows after the
-    /// index can't know k up front). It owns its search.
+    /// index can't know k up front). It owns its search. Its first refill ranks the best 10.
     pub fn cursor(self) -> Cursor {
         self.cursor_from(10)
     }
 
-    /// `cursor`, its first refill `first` rows (at least 1) instead of 10, then growing as
-    /// `cursor`'s do: a host that expects to read about `first` rows reads them in one pass.
+    /// `cursor` whose first refill ranks the best `first` rows (at least 1), for a host that
+    /// expects to read that many: a LIMIT's k, or `usize::MAX` for every match (one ranking
+    /// pass instead of one per refill from 10 up).
     pub fn cursor_from(self, first: usize) -> Cursor {
-        // contributions are recorded on the general path, which refills by tuple
-        let by_tuple = !self.keys.is_empty() || matches!(self.collapsed, pred::Collapsed::Or(_)) || self.contributions;
         let first = first.max(1);
-        Cursor { by_tuple, k: if by_tuple { first } else { 0 }, first, s: self, hits: Vec::new(), pos: 0, done: false, err: None, truths: HashMap::new(), contribs: HashMap::new(), locs: HashMap::new(), at: None, last: None, tuples: Vec::new(), last_tuple: None, shared: None, exhausted: false }
+        // contributions are recorded on the general path, which refills by tuple
+        let by_tuple = !self.keys.is_empty() || matches!(self.collapsed, pred::Collapsed::Or(_)) || self.contributions || self.rows;
+        Cursor { by_tuple, first, k: if by_tuple { first } else { 0 }, passes: 0, s: self, hits: Vec::new(), pos: 0, done: false, err: None, truths: HashMap::new(), contribs: HashMap::new(), locs: HashMap::new(), at: None, rows: HashMap::new(), last: None, tuples: Vec::new(), last_tuple: None, shared: None, exhausted: false }
     }
 
     /// `new` under the index's current schema: parts with another base fingerprint or more
@@ -806,8 +816,9 @@ impl Search {
         Ok(self)
     }
 
-    /// Every match in order, for a `LIMIT` of `k` rows (LIMIT + OFFSET): rows whose best possible
-    /// sort tuple sorts strictly after `shared`'s may be skipped. Rows equal to it never are.
+    /// Every match in order, for a `LIMIT` of at most `k` rows (LIMIT + OFFSET, or more: the first
+    /// refill, as `cursor_from`'s): rows whose best possible sort tuple sorts strictly after
+    /// `shared`'s may be skipped. Rows equal to it never are.
     pub fn bounded(self, k: usize, shared: Arc<dyn SharedThreshold>) -> Cursor {
         let mut c = self.cursor();
         (c.k, c.shared, c.by_tuple, c.done) = (k, Some(shared), true, k == 0); // LIMIT 0: nothing
@@ -822,7 +833,7 @@ impl Search {
     /// The best `k` rows by full sort tuple, strictly after `after` and none strictly after
     /// `floor`, with their scores (and the general path's leaf results into `truths`).
     #[allow(clippy::too_many_arguments)]
-    fn ranked_tuples(&self, k: usize, prune: bool, after: Option<&SortTuple>, floor: Option<&SortTuple>, truths: Option<&mut HashMap<u64, Vec<Truth>>>, mut contribs: Option<&mut HashMap<u64, Vec<Vec<f64>>>>, locs: Option<&mut HashMap<u64, RowRef>>, group: bool) -> io::Result<Vec<(SortTuple, f32)>> {
+    fn ranked_tuples(&self, k: usize, prune: bool, after: Option<&SortTuple>, floor: Option<&SortTuple>, truths: Option<&mut HashMap<u64, Vec<Truth>>>, mut contribs: Option<&mut HashMap<u64, Vec<Vec<f64>>>>, mut rows: Option<&mut HashMap<u64, RowAt>>, locs: Option<&mut HashMap<u64, RowRef>>, group: bool) -> io::Result<Vec<(SortTuple, f32)>> {
         if let Some(ext) = &self.ext {
             check_ext(ext, self.alt(), &views(&self.parts))?;
         }
@@ -833,8 +844,11 @@ impl Search {
         latch.check()?;
         let mut top = if group { TupleTop::grouped(self.sort_keys(), k) } else { TupleTop::new(self.sort_keys(), k) };
         let cell = locs.map(|m| (std::cell::RefCell::new(std::mem::take(m)), m));
-        search_tree(&views(&self.parts), self.alt(), prune, self.ext.as_deref(), truths, &|| latch.stopped(), self.counters.as_deref(), cell.as_ref().map(|(c, _)| c), &mut |seg, plan, fields, prune, truths| {
-            scan::rank_tree(seg, plan, fields, scan::Ranker::Tuples { top: &mut top, after, floor }, prune, truths, contribs.as_deref_mut())
+        let views = views(&self.parts);
+        search_tree(&views, self.alt(), prune, self.ext.as_deref(), truths, &|| latch.stopped(), self.counters.as_deref(), cell.as_ref().map(|(c, _)| c), &mut |seg, plan, fields, prune, truths| {
+            // (with `rows`: the part this segment is, for each kept row's `RowAt`)
+            let at = rows.as_deref_mut().map(|r| (r, views.iter().position(|(s, _)| std::ptr::eq(*s, seg.idx)).expect("one of the parts") as u32));
+            scan::rank_tree(seg, plan, fields, scan::Ranker::Tuples { top: &mut top, after, floor }, prune, truths, contribs.as_deref_mut(), at)
         })?;
         if let Some((c, m)) = cell {
             *m = c.into_inner();
@@ -2056,10 +2070,19 @@ fn search(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], k: usize,
 /// reruns top-k with k doubled; ties break on the lower id, so the first k of top-2k are top-k and
 /// the stream never repeats or skips a row. Reading n hits costs a top-k for each k up to about
 /// 2n. A refill that fails (`Interrupted`, say) is yielded as an error, and the cursor then ends.
+/// Where a row stands among a search's parts (`Cursor::row`): its part and its row there, what
+/// `Rescore::score_at` reads its term frequencies and lengths from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowAt {
+    pub(crate) part: u32,
+    pub(crate) row: u32,
+}
+
 pub struct Cursor {
     s: Search,
     k: usize,
     first: usize, // the first refill's k
+    passes: u32,  // ranking passes (refills) so far
     hits: Vec<(u64, f32)>,
     pos: usize,
     done: bool,
@@ -2068,6 +2091,7 @@ pub struct Cursor {
     contribs: HashMap<u64, Vec<Vec<f64>>>, // with `with_contributions`: each hit's, per leaf
     locs: HashMap<u64, RowRef>,       // with `with_locations`: where each hit at hand lies
     at: Option<RowRef>,               // with `with_locations`: where the row last yielded lies
+    rows: HashMap<u64, RowAt>,             // with `with_rows`: where each hit stands
     last: Option<u64>,                // the id last yielded
     by_tuple: bool,                   // refills by full sort tuple, strictly after the last yielded
     tuples: Vec<SortTuple>,           // with `by_tuple`: each hit's tuple
@@ -2107,6 +2131,11 @@ impl Cursor {
         }
     }
 
+    /// The ranking passes the cursor has made: each refill ranks the matches afresh.
+    pub fn passes(&self) -> u32 {
+        self.passes
+    }
+
     /// The full sort tuple of the row last yielded, for a host raising a bounded cursor's
     /// threshold.
     pub fn tuple(&self) -> Option<&SortTuple> {
@@ -2118,6 +2147,15 @@ impl Cursor {
     /// adds them; empty for a leaf not TRUE. `[]` for a search without `with_contributions`.
     pub fn contributions(&self) -> &[Vec<f64>] {
         self.last.and_then(|id| self.contribs.get(&id)).map_or(&[], Vec::as_slice)
+    }
+
+    /// Where the row last yielded stands among the search's parts; None for a search without
+    /// `with_rows`.
+    pub fn row(&self) -> Option<RowAt> {
+        if !self.s.rows {
+            return None;
+        }
+        self.last.and_then(|id| self.rows.get(&id).copied())
     }
 
     /// The row last yielded's result for each `Pred::Leaf` of the search, numbered depth-first:
@@ -2149,6 +2187,7 @@ impl Iterator for Cursor {
         }
         if self.pos == self.hits.len() && self.hits.len() == self.k {
             self.k = if self.k == 0 { self.first } else { self.k.saturating_mul(2) };
+            self.passes += 1;
             self.truths.clear();
             self.locs.clear();
             let truths = self.s.tree.is_some().then_some(&mut self.truths);
@@ -2193,15 +2232,18 @@ impl Cursor {
             self.truths.clear();
             self.contribs.clear();
             self.locs.clear();
+            self.rows.clear();
             let truths = (self.s.tree.is_some() || matches!(self.s.collapsed, pred::Collapsed::Or(_)) || self.s.contributions).then_some(&mut self.truths);
             let contribs = self.s.contributions.then_some(&mut self.contribs);
             let locs = self.s.locations.then_some(&mut self.locs);
+            let rows = self.s.rows.then_some(&mut self.rows);
             // Unbounded (no LIMIT to go by): each batch with its last group of the first key whole
             // and the row after it (`TupleTop::grouped`), batches growing eightfold, so pulling n
             // rows costs few passes. Bounded: k rows, as the LIMIT says, then doubling.
             let unbounded = self.shared.is_none();
             self.s.searched();
-            match self.s.ranked_tuples(self.k, true, self.last_tuple.as_ref(), floor.as_ref(), truths, contribs, locs, unbounded) {
+            self.passes += 1;
+            match self.s.ranked_tuples(self.k, true, self.last_tuple.as_ref(), floor.as_ref(), truths, contribs, rows, locs, unbounded) {
                 Ok(got) => {
                     self.exhausted = got.len() < self.k;
                     (self.hits, self.tuples) = got.into_iter().map(|(t, s)| ((t.id, s), t)).unzip();
@@ -4038,7 +4080,13 @@ mod tests {
             assert_eq!(streamed, all);
             for n in [1, 10, 11, 37] {
                 assert_eq!(search(&q).cursor().take(n).map(Result::unwrap).collect::<Vec<_>>(), all[..n.min(all.len())]);
+                for first in [1, 10, 37, usize::MAX] {
+                    assert_eq!(search(&q).cursor_from(first).take(n).map(Result::unwrap).collect::<Vec<_>>(), all[..n.min(all.len())]);
+                }
             }
+            let mut c = search(&q).cursor_from(usize::MAX);
+            assert_eq!(c.by_ref().map(Result::unwrap).collect::<Vec<_>>(), all);
+            assert!(c.passes() <= 1, "{q:?}: {} passes", c.passes());
         }
         assert!(Search::new(vec![Part::new(seg, None)], Query::Not(Box::new(Query::words(&["t0"], false)))).is_err());
     }

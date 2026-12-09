@@ -1338,7 +1338,7 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
             return;
         }
         let Some(Base { paths, private, mut exprs, info, desc }) = base(input) else { return };
-        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_schema().columns, scores: private.scores.keys.clone() };
+        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_columns(), scores: private.scores.keys.clone() };
         // the FILTER trees' leaves and values join the scan's (B3)
         let mut tree = private.tree.clone();
         let target = (*root).upper_targets[pg_sys::UpperRelationKind::UPPERREL_GROUP_AGG as usize];
@@ -1494,7 +1494,7 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
         let Some(Base { paths, private, mut exprs, info, desc }) = base(input) else { return };
         // the ordered path that gives the statement's whole order (B2: under its projection)
         let Some(&ordered) = paths.iter().find(|&&p| Private::from_list((*p).custom_private).ordered() && pg_sys::compare_pathkeys((*p).path.pathkeys, (*root).sort_pathkeys) == pg_sys::PathKeysComparison::PATHKEYS_EQUAL) else { return };
-        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_schema().columns, scores: private.scores.keys.clone() };
+        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_columns(), scores: private.scores.keys.clone() };
         let mut tree = private.tree.clone();
         let funcs = window_funcs(&args((*target).exprs));
         let planned = (|| -> Result<(AggScan, f64), NotPushed> {
@@ -1524,8 +1524,9 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
         // rel's target since apply_scanjoin_target_to_paths), its cost bounded by k (M10)
         let child = pg_sys::palloc(std::mem::size_of::<pg_sys::CustomPath>()).cast::<pg_sys::CustomPath>();
         *child = *ordered;
+        let est = crate::scan::cost::estimate(root, input, info, crate::scan::plan::tree_restrictions(input, &private.tree));
         let mut bounded = Private::from_list((*ordered).custom_private);
-        bounded.k = k;
+        (bounded.k, bounded.first) = (k, crate::scan::cost::first_refill(&est, k));
         let mut list = PgList::<pg_sys::Node>::from_pg(bounded.to_list());
         PgList::<pg_sys::Node>::from_pg((*ordered).custom_private).iter_ptr().skip(1).for_each(|n| list.push(n));
         (*child).custom_private = list.into_pg();
@@ -1533,10 +1534,12 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
         let all = (*child).path.rows.max(1.0);
         let fraction = (k as f64 / all).min(1.0);
         (*child).path.rows = (k as f64).min((*child).path.rows).max(1.0);
-        (*child).path.total_cost = (*child).path.startup_cost + ((*child).path.total_cost - (*child).path.startup_cost) * fraction;
+        // as an ordered scan under a Limit of k (`row_scan`): its startup, and k/rows of the rest
+        let (startup, total) = crate::scan::cost::row_scan(&est, true, k, bounded.eightfold());
+        (*child).path.startup_cost = startup;
+        (*child).path.total_cost = startup + (total - startup) * fraction;
         // the window aggregates: one group over every match
-        let est = crate::scan::cost::estimate(root, input, info, crate::scan::plan::tree_restrictions(input, &private.tree));
-        let cost = crate::scan::cost::count(&est, input) + groups * pg_sys::cpu_tuple_cost;
+        let cost = crate::scan::cost::window_count(&est, input, k) + groups * pg_sys::cpu_tuple_cost;
         let tuple: Vec<*mut pg_sys::Node> = funcs.iter().map(|&f| f.cast()).collect();
         let list = agg_private(root, input, private, tree, &scan, &tuple, std::ptr::null_mut(), &exprs);
         add_count_path(output, target, (*child).path.rows, ((*child).path.startup_cost + cost, (*child).path.total_cost + cost), list, Some(child));

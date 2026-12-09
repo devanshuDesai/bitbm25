@@ -367,7 +367,9 @@ unsafe fn preds_for(s: *mut CountState, inner: &CountInner, values: &[Option<(pg
     let schema = crate::descriptor::engine_schema_of(&view.desc);
     // SAFETY: our node's open relations.
     let relation = unsafe { Some(((*(*s).heap).rd_id, (*(*s).index).rd_id)) };
-    let impure = view.impure();
+    // (as the row scan: the impure columns change only a typed jsonb filter's leaf)
+    let json = inner.private.tree.pred.has_json_typed_filter() || asked.iter().any(|(_, f)| f.as_ref().is_some_and(PlanPred::has_json_typed_filter));
+    let impure = if json { view.impure() } else { Default::default() };
     let pred_of = |tree: &crate::scan::pred::Tree| crate::scan::exec::engine_pred(tree, values, &view.desc, &schema, &impure, &inner.carets, (*s).css.ss.ps.state, relation, None);
     let (pred, _, _, texts) = pred_of(&inner.private.tree);
     let aggs = asked

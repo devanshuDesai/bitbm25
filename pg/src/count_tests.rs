@@ -150,6 +150,19 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    /// The count and aggregate scans read no segment's impure columns without a typed jsonb filter
+    /// (reading them checksums every segment: a fixed cost a count paid per run).
+    #[pg_test]
+    fn count_reads_no_impure_columns() {
+        fill_a();
+        crate::view::IMPURE_READS.store(0, std::sync::atomic::Ordering::Relaxed);
+        for (select, where_) in [("count(*)", "body ==> 'a'"), ("count(*), sum(i4) FILTER (WHERE i4 > 10)", "body ==> 'a' AND i8 > 0")] {
+            let (got, want) = both(select, "a", where_, "");
+            assert_eq!(got, want, "{select}");
+        }
+        assert_eq!(crate::view::IMPURE_READS.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
     #[pg_test]
     fn aggregates_exact() {
         fill_a();

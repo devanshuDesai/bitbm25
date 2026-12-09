@@ -1746,14 +1746,15 @@ pub(crate) enum Ranker<'r> {
 }
 
 /// `contribs`: each kept row's per-leaf contributions (`Scan::contributions_of`), for a search
-/// with `with_contributions`.
-#[allow(clippy::type_complexity)]
+/// with `with_contributions`; `located` (with the segment's part number): where each kept row
+/// stands, for a search with `with_rows`.
 ///
 /// One copy, its counters' tallies checked as it runs (`tally`): they are per block, and a second,
 /// non-counting copy cost this one the inlining of its one-caller helpers. Its `Scan` methods are
 /// the non-counting ones `run_tree` calls: none of them tallies here (`kept`'s filter count needs
 /// `Seg.keep`, which `search_tree` never sets).
-pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], mut ranker: Ranker, prune: bool, mut truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>, mut contribs: Option<&mut std::collections::HashMap<u64, Vec<Vec<f64>>>>) {
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>], mut ranker: Ranker, prune: bool, mut truths: Option<&mut std::collections::HashMap<u64, Vec<crate::Truth>>>, mut contribs: Option<&mut std::collections::HashMap<u64, Vec<Vec<f64>>>>, mut located: Option<(&mut std::collections::HashMap<u64, crate::RowAt>, u32)>) {
     // An OR of BM25 leaves that each match where they hold a term: a row's score is the sum over
     // the terms it holds (each weighted by its leaves), whatever their fields, so it ranks as one
     // OR, each term with its own field's constants.
@@ -2014,6 +2015,9 @@ pub(crate) fn rank_tree(seg: &Seg, plan: &PredPlan, fields: &[Option<FieldScan>]
                     }
                     if let Some(c) = contribs.as_deref_mut() {
                         s.record_contributions(c, id, b, r, plan, fields);
+                    }
+                    if let Some((at, part)) = located.as_mut() {
+                        at.insert(id, crate::RowAt { part: *part, row: b << SHIFT | r });
                     }
                 }
             }

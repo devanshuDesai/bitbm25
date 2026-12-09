@@ -498,15 +498,23 @@ impl Descriptor {
 
     /// The engine's schema: every field and column, the order field, and the identity.
     pub(crate) fn engine_schema(&self) -> bitbm25::Schema {
+        #[cfg(any(test, feature = "pg_test"))]
+        crate::testing::count_engine_schema();
         let mut fields: Vec<FieldSpec> = self.base.fields.iter().map(FieldDesc::spec).collect();
         if let Some(j) = &self.base.json {
             fields.extend(self.paths.iter().map(|_| j.spec()));
         }
-        let mut columns: Vec<ColumnSpec> = self.base.columns.iter().map(|c| ColumnSpec::new(c.kind.clone(), c.multi)).collect();
-        columns.extend(self.paths.iter().flat_map(|p| Self::path_columns(p).into_iter().map(|k| ColumnSpec::new(k, false))));
-        let mut s = bitbm25::Schema::new(self.id(), fields, columns);
+        let mut s = bitbm25::Schema::new(self.id(), fields, self.engine_columns());
         s.order_field = self.order_field;
         s
+    }
+
+    /// The engine schema's columns (`engine_schema().columns`, no analyzer parsed): the covered
+    /// columns, then each discovered jsonb path's.
+    pub(crate) fn engine_columns(&self) -> Vec<ColumnSpec> {
+        let mut columns: Vec<ColumnSpec> = self.base.columns.iter().map(|c| ColumnSpec::new(c.kind.clone(), c.multi)).collect();
+        columns.extend(self.paths.iter().flat_map(|p| Self::path_columns(p).into_iter().map(|k| ColumnSpec::new(k, false))));
+        columns
     }
 
     /// A builder for a segment of this descriptor (a jsonb-only index's before any path is

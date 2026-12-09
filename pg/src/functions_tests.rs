@@ -1316,14 +1316,19 @@ mod tests {
     /// `(id, score, f64 sum, mass)` of every row of vr matching `query`, by `Rescore` over vr_idx's
     /// parts as a scan builds it; `mass` sums the contributions' magnitudes.
     fn rescored(query: &str, policy: &bitbm25::Policy, k1: Option<f64>, b: Option<f64>) -> Vec<(i32, f32, f64, f64)> {
-        let rel = crate::testing::open_named("vr_idx");
+        rescored_on("vr", query, policy, k1, b)
+    }
+
+    /// `rescored` over table `t` (`id`, `body`) and its index `<t>_idx`.
+    fn rescored_on(t: &str, query: &str, policy: &bitbm25::Policy, k1: Option<f64>, b: Option<f64>) -> Vec<(i32, f32, f64, f64)> {
+        let rel = crate::testing::open_named(&format!("{t}_idx"));
         let view = crate::view::open_view(&rel);
         let schema = crate::descriptor::engine_schema_of(&view.desc);
         let (q, w) = crate::tinql::parse(&schema.fields[0], query).unwrap();
         let pinned: Vec<std::collections::HashSet<String>> = vec![q.pinned_terms().into_iter().map(str::to_string).collect()];
         let search = bitbm25::Search::new(view.all_parts(), bitbm25::Pred::Leaf { field: 0, query: q, weight: w }).unwrap();
         let r = bitbm25::Rescore::new(&search, &schema, policy, &pinned).unwrap();
-        let rows: Vec<(i32, String)> = Spi::connect(|c| c.select(&format!("SELECT id, body FROM vr WHERE body ==> '{query}' ORDER BY id"), None, &[]).unwrap().map(|r| (r.get(1).unwrap().unwrap(), r.get(2).unwrap().unwrap())).collect());
+        let rows: Vec<(i32, String)> = Spi::connect(|c| c.select(&format!("SELECT id, body FROM {t} WHERE body ==> '{query}' ORDER BY id"), None, &[]).unwrap().map(|r| (r.get(1).unwrap().unwrap(), r.get(2).unwrap().unwrap())).collect());
         rows.iter()
             .map(|(id, body)| {
                 let text = |f: u16| (f == 0).then_some(bitbm25::TextValue::One(body));
@@ -1547,6 +1552,191 @@ mod tests {
     #[pg_test]
     fn score_options_null_tid() {
         assert_eq!(Spi::get_one::<bool>("SELECT bitbm25.score(NULL::tid, dense_ratio => 0.1) IS NULL").unwrap(), Some(true));
+    }
+
+    // ---- functions-b2 ----
+
+    /// b2-1: an option over a parameter under an implicit cast (int for k1, varchar[] for
+    /// term_add) or in an expression runs in the generic plan too: evaluated once when the scan
+    /// starts, as Postgres evaluates an index scan's runtime keys. The plan cache turns generic
+    /// at the sixth EXECUTE under `auto`.
+    #[pg_test]
+    fn option_expressions_in_generic_plans() {
+        variant_table();
+        let sql = |opts: &str| format!("SELECT id, bitbm25.score(ctid, dense_ratio => NULL, {opts}) FROM vr WHERE body ==> '{VQ}' ORDER BY id");
+        Spi::run(&format!(
+            "PREPARE b2_k1(int) AS {}; PREPARE b2_ta(varchar[]) AS {}; PREPARE b2_x(real) AS {}",
+            sql("k1 => $1"),
+            sql("term_add => $1"),
+            sql("k1 => $1 * 2::real, b => least($1, 0.4::real)")
+        ))
+        .unwrap();
+        let bits = |v: Vec<(i32, f32)>| v.into_iter().map(|(i, s)| (i, s.to_bits())).collect::<Vec<_>>();
+        let k1 = bits(id_scores(&sql("k1 => 2")));
+        let ta = bits(id_scores(&sql("term_add => ARRAY['t5']")));
+        let x = bits(id_scores(&sql("k1 => 1.5, b => 0.4")));
+        assert_ne!(k1, bits(id_scores(&sql("k1 => 1.2"))), "k1 changes the scores");
+        for mode in ["auto", "force_generic_plan"] {
+            Spi::run(&format!("SET LOCAL plan_cache_mode = {mode}")).unwrap();
+            for run in 0..7 {
+                assert_eq!(bits(id_scores("EXECUTE b2_k1(2)")), k1, "{mode} run {run}");
+                assert_eq!(bits(id_scores("EXECUTE b2_ta(ARRAY['t5'])")), ta, "{mode} run {run}");
+                assert_eq!(bits(id_scores("EXECUTE b2_x(0.75)")), x, "{mode} run {run}");
+            }
+        }
+        // an initplan's value and an outer query's (PARAM_EXEC) are fixed for an execution too;
+        // the outer one changes per outer row, and the scan, rescanned, takes it
+        Spi::run("SET LOCAL plan_cache_mode = auto").unwrap();
+        assert_eq!(bits(id_scores(&sql("k1 => (SELECT 2::real)"))), k1);
+        let per = |k: &str| Spi::get_one::<String>(&format!("SELECT array_agg(bitbm25.score(ctid, dense_ratio => NULL, k1 => {k}) ORDER BY id)::text FROM vr WHERE body ==> '{VQ}'")).unwrap().unwrap();
+        let outer: Vec<String> = Spi::connect(|c| {
+            c.select(&format!("SELECT (SELECT array_agg(bitbm25.score(ctid, dense_ratio => NULL, k1 => o.k) ORDER BY id)::text FROM vr WHERE body ==> '{VQ}') FROM (VALUES (2::real), (3::real)) o(k) ORDER BY o.k"), None, &[])
+                .unwrap()
+                .map(|r| r.get::<String>(1).unwrap().unwrap())
+                .collect()
+        });
+        assert_eq!(outer, vec![per("2"), per("3")]);
+        assert_ne!(per("2"), per("3"));
+        // volatile stays refused
+        let f = fields("SELECT bitbm25.score(ctid, dense_ratio => NULL, k1 => (random() + 1)::real) FROM vr WHERE body ==> 't0'");
+        assert_eq!(id_of(&f), "score-option-not-constant", "{f:?}");
+    }
+
+    /// b2-2: over the 200 golden queries, a variant's scores (each row's tf and length read from
+    /// the index) equal `Rescore` over each row's text, bit for bit; a term edit's too.
+    #[pg_test]
+    fn variant_scores_equal_text_rescore_golden() {
+        use bitbm25::TermEdit::Add;
+        let (setup, queries) = golden_inputs();
+        Spi::run(&setup).unwrap();
+        let text_rescores = || crate::scan::exec::TEXT_RESCORES.load(std::sync::atomic::Ordering::Relaxed);
+        let mut rows = 0;
+        for (i, q) in queries.iter().enumerate() {
+            let before = text_rescores();
+            let (opts, policy, k1, b) = match i % 4 {
+                0 => ("dense_ratio => NULL, k1 => 2", policy(None, None), Some(2.0), None),
+                1 => ("dense_ratio => NULL, k1 => 0.5, b => 0.25", policy(None, None), Some(0.5), Some(0.25)),
+                2 => ("dense_ratio => NULL, b => 1", policy(None, None), None, Some(1.0)),
+                _ => ("dense_ratio => NULL, k1 => 3, term_add => ARRAY['w3', 'w17']", policy(None, Some(Add(strings(&["w3", "w17"])))), Some(3.0), None),
+            };
+            let got = id_scores(&format!("SELECT id, bitbm25.score(ctid, {opts}) FROM gold WHERE body ==> '{q}' ORDER BY id"));
+            let want = rescored_on("gold", q, &policy, k1, b);
+            assert_eq!(got.len(), want.len(), "query {i} {q}");
+            for (g, w) in got.iter().zip(&want) {
+                assert_eq!((g.0, g.1.to_bits()), (w.0, w.1.to_bits()), "query {i} {q} ({opts}): {} against {}", g.1, w.1);
+            }
+            // the variant was read from the index (`rescore_with` over the text only for want)
+            assert_eq!(text_rescores(), before, "query {i} {q}: a row rescored from its text");
+            rows += got.len();
+        }
+        assert!(rows > 5000, "{rows} rows");
+    }
+
+    /// An ordered scan takes its rows from the cursor a batch at a time once its fetches read
+    /// pages from storage (qs-pricing), the cursor past the batch's last row by the time each
+    /// returns: a variant still reads each row where the cursor found that row, from the index,
+    /// bit for bit its text's rescore.
+    #[pg_test]
+    fn ordered_batch_variant_reads_its_own_row() {
+        let (setup, queries) = golden_inputs();
+        Spi::run(&setup).unwrap();
+        Spi::run("CREATE EXTENSION IF NOT EXISTS pg_buffercache; SET enable_sort = off").unwrap();
+        let text_rescores = || crate::scan::exec::TEXT_RESCORES.load(std::sync::atomic::Ordering::Relaxed);
+        let (mut batched, mut rows) = (false, 0);
+        for q in queries.iter().take(40) {
+            let want: std::collections::HashMap<i32, f32> = rescored_on("gold", q, &policy(None, None), Some(2.0), None).into_iter().map(|w| (w.0, w.1)).collect();
+            // the heap's pages out of shared buffers: the scan's fetches read them from storage
+            Spi::run(
+                "SELECT count(pg_buffercache_evict(bufferid)) FROM pg_buffercache
+                 WHERE relfilenode = pg_relation_filenode('gold') AND reldatabase = (SELECT oid FROM pg_database WHERE datname = current_database())",
+            )
+            .unwrap();
+            crate::scan::exec::take_fetch_log();
+            let before = text_rescores();
+            let got = id_scores(&format!("SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) FROM gold WHERE body ==> '{q}' ORDER BY bitbm25.score(ctid) DESC LIMIT 60"));
+            batched |= crate::scan::exec::take_fetch_log().iter().any(|b| b.len() > 1);
+            assert_eq!(got.len(), want.len().min(60), "{q}");
+            for (id, score) in &got {
+                assert_eq!(score.to_bits(), want[id].to_bits(), "{q}, row {id}: {score} against {}", want[id]);
+            }
+            assert_eq!(text_rescores(), before, "{q}: a row rescored from its text");
+            rows += got.len();
+        }
+        assert!(batched && rows > 1000, "batched {batched}, {rows} rows");
+    }
+
+    /// b2-3: a NULL index or query is NULL (no rows), as a STRICT function's.
+    #[pg_test]
+    fn inspect_and_mlt_null_arguments() {
+        bound_tables();
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM bitbm25.score_inspect(NULL::regclass, 'apple')").unwrap(), Some(0));
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM bitbm25.score_inspect('docs_idx', NULL)").unwrap(), Some(0));
+        assert_eq!(Spi::get_one::<bool>("SELECT bitbm25.more_like_this(NULL::regclass, 'apple pie') IS NULL").unwrap(), Some(true));
+        assert_eq!(Spi::get_one::<bool>("SELECT bitbm25.more_like_this(NULL::regclass, '{\"body\": \"apple\"}'::jsonb) IS NULL").unwrap(), Some(true));
+    }
+
+    /// b2-4: explain_score names a `bitbm25.alias` column by its alias, as the other functions do.
+    #[pg_test]
+    fn explain_score_names_alias() {
+        Spi::run(
+            "CREATE TABLE al (id int, body text); INSERT INTO al VALUES (1, 'running runs');
+             CREATE INDEX al_idx ON al USING bitbm25 (body bitbm25_text_ops (stemmer = 'en'), (bitbm25.alias(body, 'plain')))",
+        )
+        .unwrap();
+        let e = Spi::get_one::<pgrx::JsonB>("SELECT bitbm25.explain_score(ctid) FROM al WHERE bitbm25.alias(body, 'plain') ==> 'running'").unwrap().unwrap().0;
+        assert_eq!(e["leaves"][0]["field"], "plain", "{e}");
+        let e = Spi::get_one::<pgrx::JsonB>("SELECT bitbm25.explain_score(ctid) FROM al WHERE body ==> 'running'").unwrap().unwrap().0;
+        assert_eq!(e["leaves"][0]["field"], "body", "{e}");
+    }
+
+    // ---- functions-b3 ----
+
+    /// b3: a scoring call on a table with no `==>` raises one id per situation, whatever plan
+    /// scans the table: an order by it is refused at planning (`score-unbound`, cleanup-1's id);
+    /// anywhere else it raises `score-without-search` where the query searches nothing, and
+    /// `score-unbound` where it searches another table (here on the matcher scan).
+    #[pg_test]
+    fn scoring_without_search_one_id_per_plan() {
+        Spi::run(
+            "CREATE TABLE nw (id int, body text); CREATE TABLE nf (id int, body text); CREATE TABLE nm (id int, body text);
+             INSERT INTO nw SELECT g, 'apple pie ' || g FROM generate_series(1, 20) g;
+             INSERT INTO nf SELECT * FROM nw; INSERT INTO nm SELECT * FROM nw;
+             CREATE INDEX nw_idx ON nw USING bitbm25 (body); CREATE INDEX nw_id ON nw (id);
+             CREATE INDEX nf_idx ON nf USING bitbm25 (body, id); CREATE INDEX nm_idx ON nm USING bitbm25 (body);
+             ANALYZE nw; ANALYZE nf; ANALYZE nm",
+        )
+        .unwrap();
+        let calls = [
+            "bitbm25.score(ctid)",
+            "bitbm25.score(ctid, dense_ratio => 0.1)",
+            "bitbm25.score(ctid, dense_ratio => NULL)",
+            "bitbm25.score(ctid, dense_ratio => NULL, k1 => (SELECT 2::real))",
+            "bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) * 2",
+            "bitbm25.max_score(ctid)",
+            "bitbm25.explain_score(ctid)",
+        ];
+        // (table, enable_seqscan, enable_indexscan, the table's scan)
+        let mut wrong = Vec::new();
+        let plans = [("nw", "on", "off", "Seq Scan on public.nw"), ("nw", "off", "on", "Index Scan using nw_id on public.nw"), ("nf", "off", "on", "Custom Scan (bitbm25) on public.nf")];
+        for (t, seq, idx, node) in plans {
+            Spi::run(&format!("SET LOCAL enable_seqscan = {seq}; SET LOCAL enable_indexscan = {idx}; SET LOCAL enable_bitmapscan = off")).unwrap();
+            // (the query's other tables and conditions, the id outside an order by)
+            for (from, and, want) in [("", "", "score-without-search"), (", nm", " AND (nm.body ==> 'apple' OR nm.id > 1000)", "score-unbound")] {
+                let wh = format!("{t}.id > 3{and}");
+                let p = plan_of(&format!("SELECT {t}.ctid FROM {t}{from} WHERE {wh}"));
+                assert!(p.contains(node) && (from.is_empty() || p.contains("Mode: matcher")), "{node}{from}: {p}");
+                for c in calls {
+                    let c = c.replace("ctid", &format!("{t}.ctid"));
+                    for (sql, want) in [(format!("SELECT {c} FROM {t}{from} WHERE {wh}"), want), (format!("SELECT {t}.id FROM {t}{from} WHERE {wh} ORDER BY {c} DESC"), "score-unbound")] {
+                        let f = fields(&sql);
+                        if (f[0].as_str(), id_of(&f)) != ("0A000", want) {
+                            wrong.push(format!("{node}: {sql}: want {want}, got {} {}", f[0], id_of(&f)));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), 3 * 2 * 2 * calls.len(), wrong.join("\n"));
     }
 
     // ---- Security review: max_score counts exactly the rows the query could return ----

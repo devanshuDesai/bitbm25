@@ -194,24 +194,27 @@ mod bitbm25 {
 
     /// The terms a `score` call with these options would score for `query` on the field, and their
     /// weights, without scanning; under row-level security what the rows decide is marked `hidden`.
+    /// A NULL index or query: no rows (as a STRICT set-returning function's).
     #[pg_extern(stable, parallel_safe)]
     fn score_inspect(
-        index: pgrx::PgRelation,
-        query: &str,
+        index: Option<pgrx::PgRelation>,
+        query: Option<&str>,
         dense_ratio: default!(Option<f32>, "NULL"),
         term_add: default!(Option<pgrx::Array<&str>>, "NULL"),
         term_replace: default!(Option<pgrx::Array<&str>>, "NULL"),
         field: default!(Option<&str>, "NULL"),
         path: default!(Option<pgrx::Array<&str>>, "NULL"),
     ) -> TableIterator<'static, (name!(term, String), name!(weight, Option<f32>), name!(hidden, Option<String>))> {
+        let (Some(index), Some(query)) = (index, query) else { return TableIterator::empty() };
         TableIterator::new(crate::functions::score_inspect(index, query, dense_ratio, term_add, term_replace, field, path))
     }
 
     /// A TINQL query of the document's most characteristic terms (ParadeDB's `more_like_this`).
+    /// A NULL index or document is NULL.
     #[pg_extern(stable, parallel_safe, name = "more_like_this")]
     #[allow(clippy::too_many_arguments)]
     fn more_like_this_text(
-        index: pgrx::PgRelation,
+        index: Option<pgrx::PgRelation>,
         document: Option<&str>,
         field: default!(Option<&str>, "NULL"),
         path: default!(Option<pgrx::Array<&str>>, "NULL"),
@@ -225,7 +228,7 @@ mod bitbm25 {
         stopwords: default!(Option<pgrx::Array<&str>>, "NULL"),
     ) -> Option<String> {
         let o = crate::functions::MltOptions { min_term_frequency, min_doc_frequency, max_doc_frequency, max_query_terms, min_word_length, max_word_length, boost_factor, stopwords: stopwords.map(|s| s.iter().flatten().map(str::to_string).collect()) };
-        Some(crate::functions::more_like_this(index, document?, field, path, o))
+        Some(crate::functions::more_like_this(index?, document?, field, path, o))
     }
 
     /// `more_like_this` over several fields: `{"field": "text", ..}` in, `{"field": "<tinql>", ..}`
@@ -233,7 +236,7 @@ mod bitbm25 {
     #[pg_extern(stable, parallel_safe, name = "more_like_this")]
     #[allow(clippy::too_many_arguments)]
     fn more_like_this_jsonb(
-        index: pgrx::PgRelation,
+        index: Option<pgrx::PgRelation>,
         document: Option<pgrx::JsonB>,
         field: default!(Option<&str>, "NULL"),
         path: default!(Option<pgrx::Array<&str>>, "NULL"),
@@ -247,7 +250,7 @@ mod bitbm25 {
         stopwords: default!(Option<pgrx::Array<&str>>, "NULL"),
     ) -> Option<pgrx::JsonB> {
         let o = crate::functions::MltOptions { min_term_frequency, min_doc_frequency, max_doc_frequency, max_query_terms, min_word_length, max_word_length, boost_factor, stopwords: stopwords.map(|s| s.iter().flatten().map(str::to_string).collect()) };
-        Some(pgrx::JsonB(crate::functions::more_like_this_json(index, document?.0, field, path, o)))
+        Some(pgrx::JsonB(crate::functions::more_like_this_json(index?, document?.0, field, path, o)))
     }
 
     /// A `==>`'s value for the current row of the scan with key `s` (leaf `i`): internal; the

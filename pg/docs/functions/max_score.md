@@ -31,4 +31,4 @@ FROM posts WHERE body ==> 'apple pie' ORDER BY bitbm25.score(ctid) DESC LIMIT 10
 
 ## Errors
 
-`score-unbound` outside a bitbm25 scan of the row's table; `score-without-search` when the table has no `==>`; `query-unsupported` when its table's `==>` are on several bitbm25 indexes and a filter sits beside them.
+`score-without-search` in a query with no `==>`, whatever plan scans the table (a bitbm25 scan that only filters doesn't count); `score-unbound` in an `ORDER BY` on a table with no `==>` (refused at planning, anywhere in the sort expression), where only other tables have a `==>`, and wherever the planner can't bind the call to its table's scan (a correlated subquery); `query-unsupported` when its table's `==>` are on several bitbm25 indexes and a filter sits beside them.
