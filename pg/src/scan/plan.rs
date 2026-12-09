@@ -114,6 +114,20 @@ pub(crate) struct Private {
     pub(crate) sources: Vec<pg_sys::Oid>,
     /// A streamed multi-source plan (`Mode::Multi`).
     pub(crate) multi: Option<crate::scan::multi::MultiPlan>,
+    /// Index-only output (A6): the scan slot's columns, `custom_scan_tlist`'s order (empty: the
+    /// heap's tuple, as 0b).
+    pub(crate) index_only: Vec<IndexOut>,
+}
+
+/// A column of an index-only scan's slot (A6, spec §6 "Index-only output").
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum IndexOut {
+    /// A covered column whose stored value is the heap's: its heap attribute, its engine column
+    /// and its type.
+    Column { attno: i16, col: u16, ty: pg_sys::Oid },
+    /// The relation's `ctid`, read only by the scan's own bound score calls above it: the row's
+    /// id (its HOT chain's root), which is what they look the score up by.
+    Tid,
 }
 
 impl Private {
@@ -165,6 +179,18 @@ impl Private {
                 m.encode(&mut o);
             }
         }
+        o.extend_from_slice(&(self.index_only.len() as u16).to_le_bytes());
+        for c in &self.index_only {
+            match c {
+                IndexOut::Column { attno, col, ty } => {
+                    o.push(0);
+                    o.extend_from_slice(&attno.to_le_bytes());
+                    o.extend_from_slice(&col.to_le_bytes());
+                    o.extend_from_slice(&ty.to_u32().to_le_bytes());
+                }
+                IndexOut::Tid => o.push(1),
+            }
+        }
         o.extend_from_slice(&self.tree.encode());
         o
     }
@@ -201,8 +227,18 @@ impl Private {
         let ns = u16::from_le_bytes(take(2).try_into().unwrap());
         let sources = (0..ns).map(|_| pg_sys::Oid::from(u32::from_le_bytes(take(4).try_into().unwrap()))).collect();
         let multi = (take(1)[0] == 1).then(|| crate::scan::multi::MultiPlan::decode(&mut |n| take(n).to_vec()));
+        let ni = u16::from_le_bytes(take(2).try_into().unwrap());
+        let index_only = (0..ni)
+            .map(|_| match take(1)[0] {
+                0 => {
+                    let c = take(8);
+                    IndexOut::Column { attno: i16::from_le_bytes([c[0], c[1]]), col: u16::from_le_bytes([c[2], c[3]]), ty: pg_sys::Oid::from(u32::from_le_bytes(c[4..8].try_into().unwrap())) }
+                }
+                _ => IndexOut::Tid,
+            })
+            .collect();
         let tree = Tree::decode(&b[at..]);
-        Private { index, mode, keys, key_names, k, first, scores, scan_key, agg_note, tree, sources, multi }
+        Private { index, mode, keys, key_names, k, first, scores, scan_key, agg_note, tree, sources, multi, index_only }
     }
 
     /// A one-element list holding the encoding as a `bytea` Const.
@@ -526,7 +562,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         }
         let est = crate::scan::cost::estimate(root, rel, index, tree_restrictions(rel, &built.tree));
         mark("estimate");
-        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None };
+        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None, index_only: Vec::new() };
         if PLANNER_WARNINGS.get() {
             for (text, rule) in residual_reasons(&built.tree) {
                 warn(|| format!("{text} is not pushed down: {}", rule.message()));
@@ -763,6 +799,7 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             tree: tree.clone(),
             sources: keep[1..].iter().map(|&k| (*pool[k]).indexoid).collect(),
             multi: None,
+            index_only: Vec::new(),
         };
         let indexes: Vec<*mut pg_sys::IndexOptInfo> = keep.iter().map(|&k| pool[k]).collect();
         let sel = |k: u8, form: &Form| crate::scan::cost::source_selectivity(root, rel, tree, &built.leaf_exprs, k, form, &sources, &costs);
@@ -1037,7 +1074,7 @@ unsafe fn join_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelO
         let scores = bind_scores(root, rel, &built.tree, &desc);
         // as in set_rel_pathlist (review I1): no score that drops a join-bound leaf on another index
         let scores = if join_bound_indexes(rel).iter().all(|&o| o == (*index).indexoid) { scores } else { Default::default() };
-        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree, sources: Vec::new(), multi: None };
+        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree, sources: Vec::new(), multi: None, index_only: Vec::new() };
         param_paths(root, rel, index, &desc, op, &base);
     }
 }
@@ -1070,7 +1107,7 @@ unsafe fn filter_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Re
             (*(*root).glob).relationOids = pg_sys::lappend_oid((*(*root).glob).relationOids, (*i).indexoid);
             let est = crate::scan::cost::estimate(root, rel, i, tree_restrictions(rel, &built.tree));
             // (no score binding: with no ==> a score would be 0 or an error depending on the plan)
-            let base = Private { index: (*i).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores: Default::default(), scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None };
+            let base = Private { index: (*i).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores: Default::default(), scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None, index_only: Vec::new() };
             add_path(rel, base.clone(), &built, std::ptr::null_mut(), (*rel).rows, crate::scan::cost::row_scan(&est, false, -1, false), std::ptr::null_mut());
             if let Some((keys, names, pathkeys)) = supported_pathkeys(root, rel, i, &desc) {
                 let mut p = Private { keys, key_names: names, k: limit_hint(root, &pathkeys), ..base };
@@ -1787,9 +1824,182 @@ unsafe fn rewrite_leaves(node: *mut pg_sys::Node, leaves: &[*mut pg_sys::Node], 
     unsafe { mutate(node, (&cx as *const Cx).cast_mut().cast()) }
 }
 
+/// Whether covered column `c`'s stored value is the heap's, so index-only output can return it
+/// (spec §6): integers, floats, `numeric` at its typmod's scale, booleans, uuids, dates,
+/// timestamps, keywords (`text`, `varchar`), and ranges of these; not arrays (0b's array
+/// conversion drops NULL elements), not a `numeric` without a typmod or a `numrange`.
+fn exact_from_index(c: &crate::descriptor::ColumnDesc) -> bool {
+    use pg_sys::*;
+    !c.multi
+        && match c.pg_type {
+            INT2OID | INT4OID | INT8OID | FLOAT4OID | FLOAT8OID | BOOLOID | UUIDOID | DATEOID | TIMESTAMPOID | TIMESTAMPTZOID => true,
+            NUMERICOID => matches!(c.kind, bitbm25::ColumnKind::Numeric { .. }),
+            TEXTOID | VARCHAROID => matches!(c.kind, bitbm25::ColumnKind::Keyword),
+            INT4RANGEOID | INT8RANGEOID | DATERANGEOID | TSRANGEOID | TSTZRANGEOID => true,
+            _ => false,
+        }
+}
+
+/// Index-only output (A6, spec §6): when every column of `rel` the plan reads (`tlist`, `quals`)
+/// is a covered column whose stored value is the heap's, or `ctid` that only the scan's own
+/// `score_bound` calls read (rulings R8), the scan's slot: what each column is, the
+/// `custom_scan_tlist` (setrefs points the plan's Vars at it) and `exprs` with each leaf's indexed
+/// expression a NULL constant (nothing reads it: every leaf is the engine's, read from its stored
+/// truth). None (the heap's tuple, as 0b) unless `enable_indexonlyscan` and
+/// `bitbm25.enable_index_only` are on, the plan locks no rows and doesn't write the relation
+/// (EvalPlanQual's test tuple has the relation's row type), and the scan searches one index.
+unsafe fn index_only_output(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, p: &Private, tlist: *mut pg_sys::List, quals: *mut pg_sys::Node, exprs: *mut pg_sys::List) -> Option<(Vec<IndexOut>, *mut pg_sys::List, *mut pg_sys::List)> {
+    use crate::scan::pred::{LeafTarget, PlanPred};
+    fn engine_only(p: &PlanPred) -> bool {
+        match p {
+            PlanPred::And(v) | PlanPred::Or(v) | PlanPred::DisMax(v) => v.iter().all(engine_only),
+            PlanPred::Not(x) => engine_only(x),
+            PlanPred::Absent(_) => false,
+            PlanPred::Filter { json_typed, src, .. } => !json_typed && *src == 0,
+            PlanPred::Leaf(_) | PlanPred::Residual { .. } | PlanPred::True | PlanPred::False => true,
+        }
+    }
+    // SAFETY: the planner's nodes for this relation, read; new nodes palloc'd.
+    unsafe {
+        if !pg_sys::enable_indexonlyscan || !crate::scale::ENABLE_INDEX_ONLY.get() {
+            return None;
+        }
+        let relid = (*rel).relid;
+        if p.mode != Mode::Row || !p.sources.is_empty() || p.multi.is_some() || (*rel).reloptkind != pg_sys::RelOptKind::RELOPT_BASEREL {
+            return None;
+        }
+        if !(*root).rowMarks.is_null() || pg_sys::bms_is_member(relid as i32, (*root).all_result_relids) {
+            return None;
+        }
+        // the default policy's plain score only (R8): the others are computed from the row
+        let sc = &p.scores;
+        if sc.needs_execution() || !sc.exprs.is_empty() {
+            return None;
+        }
+        // every leaf the engine's, answered by its stored truth (`leaf()` never evaluates one)
+        if p.tree.leaves.iter().any(|l| !l.in_tree || l.array || matches!(l.target, LeafTarget::Path(..))) || !engine_only(&p.tree.pred) {
+            return None;
+        }
+        let r = PgRelation::with_lock(p.index, pg_sys::NoLock as pg_sys::LOCKMODE);
+        let desc = crate::descriptor::read_descriptor(&r, &crate::page::meta::read_meta(&r));
+        // each index column's table column (0: an expression, which no Var is)
+        let ix = (*r.as_ptr()).rd_index;
+        let attnos = std::slice::from_raw_parts((*ix).indkey.values.as_ptr(), (*ix).indnatts as usize);
+        let mut out: Vec<IndexOut> = Vec::new();
+        let mut vars: Vec<*mut pg_sys::Var> = Vec::new();
+        for n in [tlist.cast::<pg_sys::Node>(), quals] {
+            for v in PgList::<pg_sys::Node>::from_pg(pg_sys::pull_var_clause(n, pg_sys::PVC_INCLUDE_PLACEHOLDERS as i32)).iter_ptr() {
+                if tag(v) != pg_sys::NodeTag::T_Var {
+                    return None; // a PlaceHolderVar
+                }
+                let v = v.cast::<pg_sys::Var>();
+                if (*v).varno as u32 != relid {
+                    continue; // another relation's, a parameter by execution
+                }
+                let a = (*v).varattno;
+                let o = if a == pg_sys::SelfItemPointerAttributeNumber as i16 {
+                    IndexOut::Tid
+                } else {
+                    let i = desc.base.columns.iter().position(|c| attnos[c.column as usize - 1] == a && c.pg_type == (*v).vartype && exact_from_index(c))?;
+                    IndexOut::Column { attno: a, col: i as u16, ty: (*v).vartype }
+                };
+                if !out.contains(&o) {
+                    out.push(o);
+                    vars.push(v);
+                }
+            }
+        }
+        if out.contains(&IndexOut::Tid) && reads_ctid(root, rel) {
+            return None;
+        }
+        // the leaves' indexed expressions (the row's text) become NULL: nothing reads them
+        let keys: std::collections::BTreeSet<usize> = p.tree.leaves.iter().map(|l| l.key as usize).collect();
+        let mut l = PgList::<pg_sys::Node>::new();
+        for (i, e) in PgList::<pg_sys::Node>::from_pg(exprs).iter_ptr().enumerate() {
+            if keys.contains(&i) && !e.is_null() {
+                l.push(pg_sys::makeNullConst(pg_sys::exprType(e), pg_sys::exprTypmod(e), pg_sys::exprCollation(e)).cast());
+            } else if !e.is_null() && pg_sys::bms_is_member(relid as i32, pg_sys::pull_varnos(root, e)) {
+                return None; // an expression on the row (a same-row query text)
+            } else {
+                l.push(e);
+            }
+        }
+        let mut tl = PgList::<pg_sys::TargetEntry>::new();
+        for (i, &v) in vars.iter().enumerate() {
+            tl.push(pg_sys::makeTargetEntry(pg_sys::copyObjectImpl(v.cast()).cast(), (i + 1) as i16, std::ptr::null_mut(), false));
+        }
+        Some((out, tl.into_pg(), l.into_pg()))
+    }
+}
+
+/// Whether the query reads `rel`'s `ctid` other than as the first argument of a `score_bound`
+/// call (index-only output gives the row's id as its ctid, which only those calls may read): in
+/// every list the planner holds expressions in but `rel`'s own target (the scan's output).
+/// Unguarded walk, as `ctid_calls`.
+unsafe fn reads_ctid(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> bool {
+    struct Cx {
+        relid: u32,
+        bound: pg_sys::Oid,
+        score: pg_sys::Oid,
+        rel: *mut pg_sys::RelOptInfo,
+    }
+    unsafe extern "C-unwind" {
+        #[link_name = "expression_tree_walker_impl"]
+        fn walker(node: *mut pg_sys::Node, walker: pg_sys::tree_walker_callback, context: *mut c_void) -> bool;
+    }
+    unsafe extern "C-unwind" fn find(node: *mut pg_sys::Node, cx: *mut c_void) -> bool {
+        // SAFETY: the walker protocol; `cx` is a Cx.
+        unsafe {
+            if node.is_null() {
+                return false;
+            }
+            let c = &*cx.cast::<Cx>();
+            match tag(node) {
+                pg_sys::NodeTag::T_RestrictInfo => return find((*node.cast::<pg_sys::RestrictInfo>()).clause.cast(), cx),
+                pg_sys::NodeTag::T_Query => return true, // not planned yet: assume it does
+                pg_sys::NodeTag::T_Var => {
+                    let v = node.cast::<pg_sys::Var>();
+                    return (*v).varno as u32 == c.relid && (*v).varlevelsup == 0 && (*v).varattno == pg_sys::SelfItemPointerAttributeNumber as i16;
+                }
+                pg_sys::NodeTag::T_FuncExpr if [c.bound, c.score].contains(&(*node.cast::<pg_sys::FuncExpr>()).funcid) && is_ctid_call(node, c.rel) => {
+                    // its other argument, the binding key, is a constant (a `score` call: the
+                    // parse tree's copy of one the planner bound, the default policy's alone)
+                    return false;
+                }
+                _ => {}
+            }
+            walker(node, Some(find), cx)
+        }
+    }
+    let (Some(bound), Some(score)) = (super::score_bound_function(), super::score_function()) else { return true };
+    // SAFETY: the planner's lists, read only.
+    unsafe {
+        let parse = (*root).parse;
+        let mut lists: Vec<*mut pg_sys::Node> = vec![(*root).processed_tlist.cast(), (*parse).targetList.cast(), (*parse).returningList.cast(), (*parse).havingQual, (*parse).jointree.cast()];
+        for i in 1..(*root).simple_rel_array_size as usize {
+            let r = *(*root).simple_rel_array.add(i);
+            if !r.is_null() {
+                lists.push((*r).baserestrictinfo.cast());
+                lists.push((*r).joininfo.cast());
+            }
+        }
+        for ec in PgList::<pg_sys::EquivalenceClass>::from_pg((*root).eq_classes).iter_ptr() {
+            for m in PgList::<pg_sys::EquivalenceMember>::from_pg((*ec).ec_members).iter_ptr() {
+                lists.push((*m).em_expr.cast());
+            }
+        }
+        for ph in PgList::<pg_sys::PlaceHolderInfo>::from_pg((*root).placeholder_list).iter_ptr() {
+            lists.push((*ph).ph_var.cast());
+        }
+        let mut cx = Cx { relid: (*rel).relid, bound, score, rel };
+        let cx = (&raw mut cx).cast::<c_void>();
+        pg_sys::ffi::pg_guard_ffi_boundary(|| lists.iter().any(|&n| find(n, cx)))
+    }
+}
+
 #[pg_guard]
 unsafe extern "C-unwind" fn plan_custom_path(
-    _root: *mut pg_sys::PlannerInfo,
+    root: *mut pg_sys::PlannerInfo,
     rel: *mut pg_sys::RelOptInfo,
     best: *mut pg_sys::CustomPath,
     tlist: *mut pg_sys::List,
@@ -1848,6 +2058,11 @@ unsafe extern "C-unwind" fn plan_custom_path(
             l.into_pg().cast()
         };
         (*cs).custom_exprs = exprs.cast();
+        if let Some((out, scan_tlist, exprs)) = index_only_output(root, rel, &private, tlist, quals, exprs.cast()) {
+            private.index_only = out;
+            (*cs).custom_scan_tlist = scan_tlist;
+            (*cs).custom_exprs = exprs;
+        }
         (*cs).custom_private = private.to_list();
         // bitmap sources: each BitmapHeapScan's bitmap qual (its index scans) is the child the
         // scan runs; the heap scan itself never runs (the scan fetches the candidates)
@@ -1871,8 +2086,9 @@ unsafe extern "C-unwind" fn create_state(cscan: *mut pg_sys::CustomScan) -> *mut
         (*s).methods = &raw const super::exec::EXEC_METHODS;
         // the heap AM fetches into buffer-heap slots; the default would be a virtual one
         // ponytail: heap tables only; another table AM would need its own slot callbacks
-        (*s).slotOps = &raw const pg_sys::TTSOpsBufferHeapTuple;
-        let _ = cscan;
+        // (index-only output, A6, the only plan with a custom_scan_tlist: values the scan puts
+        // in a virtual slot, a fetched row's copied there)
+        (*s).slotOps = if (*cscan).custom_scan_tlist.is_null() { &raw const pg_sys::TTSOpsBufferHeapTuple } else { &raw const pg_sys::TTSOpsVirtual };
         s.cast()
     }
 }
@@ -1981,6 +2197,22 @@ pub(crate) unsafe extern "C-unwind" fn explain(node: *mut pg_sys::CustomScanStat
             }
         }
         text(c"Predicate", predicate_text(&p));
+        if !p.index_only.is_empty() {
+            let heap = (*cs).scan.scanrelid;
+            let rel = pg_sys::exec_rt_fetch(heap, (*node).ss.ps.state);
+            let names: Vec<String> = p
+                .index_only
+                .iter()
+                .map(|o| match o {
+                    IndexOut::Column { attno, .. } => {
+                        let n = pg_sys::get_attname((*rel).relid, *attno, false);
+                        std::ffi::CStr::from_ptr(n).to_string_lossy().into_owned()
+                    }
+                    IndexOut::Tid => "ctid".into(),
+                })
+                .collect();
+            text(c"Output From Index", names.join(", "));
+        }
         if !p.keys.is_empty() {
             text(c"Sort Keys", p.key_names.join(", "));
         }

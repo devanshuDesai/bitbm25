@@ -122,6 +122,62 @@ struct BatchRow {
     /// Where the cursor found it (`Cursor::row`), read as the batch was taken: the cursor has
     /// moved past it by the time the row is returned.
     at: Option<bitbm25::RowAt>,
+    /// Index-only output (A6): its values come from the index (its page all-visible), unfetched.
+    from_index: bool,
+}
+
+/// Index-only output (A6, spec §6): the scan's slot is virtual, its columns (`Private.index_only`)
+/// the engine's for a row on an all-visible page, the heap's (fetched, copied) for any other.
+struct IndexOnly {
+    /// The engine columns of the slot's covered columns, in order.
+    cols: Vec<u16>,
+    /// The highest heap attribute the slot copies from a fetched row.
+    max_attno: i32,
+    /// A fetched row (its page not all-visible), whose columns the slot copies.
+    heap_slot: *mut pg_sys::TupleTableSlot,
+    /// The visibility map page at hand.
+    vmbuf: pg_sys::Buffer,
+    /// The index's generation has moved since the scan's view was opened: every later row is
+    /// fetched (VACUUM may have marked a page all-visible after excluding rows the view holds).
+    stale: bool,
+    /// A heap-order scan's search, for `Search::values_at`.
+    search: Option<bitbm25::Search>,
+    /// A heap-order scan's rows returned from the index, each at its location.
+    at: HashMap<u64, bitbm25::RowAt>,
+}
+
+impl IndexOnly {
+    /// Whether row `id`'s page is all-visible (`VM_ALL_VISIBLE`, as Index Only Scan reads it).
+    unsafe fn all_visible(&mut self, heap: pg_sys::Relation, id: u64) -> bool {
+        #[cfg(any(test, feature = "pg_test"))]
+        match crate::scale::TEST_ALL_VISIBLE.load(Relaxed) {
+            1 => return true,
+            2 => return (id >> 16) % 2 == 0,
+            _ => {}
+        }
+        // SAFETY: our open heap; the map buffer kept here, released at the end.
+        unsafe { pg_sys::visibilitymap_get_status(heap, (id >> 16) as pg_sys::BlockNumber, &mut self.vmbuf) as u32 & pg_sys::VISIBILITYMAP_ALL_VISIBLE != 0 }
+    }
+
+    /// After reading the bits of the rows at hand: whether the index's generation is still the
+    /// view's (ruling R9). VACUUM publishes its exclusions before it sets a bit, so then every bit
+    /// read before stands; once it has moved, never again this execution.
+    unsafe fn generation_holds(&mut self, index: pg_sys::Relation, view: u64) -> bool {
+        // SAFETY: our open index.
+        if !self.stale && crate::page::meta::read_meta(&unsafe { PgRelation::from_pg(index) }).generation != view {
+            self.stale = true;
+        }
+        !self.stale
+    }
+
+    /// Releases the map page.
+    unsafe fn release(&mut self) {
+        if self.vmbuf != pg_sys::InvalidBuffer as pg_sys::Buffer {
+            // SAFETY: our pin.
+            unsafe { pg_sys::ReleaseBuffer(self.vmbuf) };
+            self.vmbuf = pg_sys::InvalidBuffer as pg_sys::Buffer;
+        }
+    }
 }
 
 /// A read stream over the heap (`bitbm25.enable_read_stream`, A5, spec §6): the blocks of the rows
@@ -441,6 +497,8 @@ pub(crate) struct Inner {
     /// An ordered or heap-order scan's read stream, with `bitbm25.enable_read_stream` (A5; None:
     /// each row fetched through `index_fetch_tuple`).
     stream: Option<HeapStream>,
+    /// Index-only output (A6; None: the heap's tuple in the scan's slot).
+    index_only: Option<Box<IndexOnly>>,
 }
 
 /// Part B's scoring for one execution (spec "How it runs", "`max_score`"): the policy's
@@ -646,6 +704,18 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
         let plan = (*node).ss.ps.plan;
         let econtext = (*node).ss.ps.ps_ExprContext;
         let max_qual = if private.scores.max { max_qual(node) } else { std::ptr::null_mut() };
+        let index_only = (!private.index_only.is_empty()).then(|| {
+            use crate::scan::plan::IndexOut;
+            Box::new(IndexOnly {
+                cols: private.index_only.iter().filter_map(|o| if let IndexOut::Column { col, .. } = o { Some(*col) } else { None }).collect(),
+                max_attno: private.index_only.iter().map(|o| if let IndexOut::Column { attno, .. } = o { *attno as i32 } else { 0 }).max().unwrap_or(0),
+                heap_slot: pg_sys::table_slot_create(heap, &mut (*estate).es_tupleTable),
+                vmbuf: pg_sys::InvalidBuffer as pg_sys::Buffer,
+                stale: false,
+                search: None,
+                at: HashMap::new(),
+            })
+        });
         let inner = Box::into_raw(Box::new(Inner {
             private,
             plan,
@@ -685,6 +755,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
             max_qual,
             counting: None,
             stream: None,
+            index_only,
         }));
         (*s).inner = inner;
         (*&raw mut SCANS).push((inner, (*estate).es_query_cxt));
@@ -1041,17 +1112,30 @@ impl Inner {
             let Some(h) = c.next() else { break };
             let (id, score) = h.unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
             let leaves = if want_leaves { c.leaves().to_vec() } else { Vec::new() };
-            b.rows.push(BatchRow { id, score, leaves, at: c.row() });
+            b.rows.push(BatchRow { id, score, leaves, at: c.row(), from_index: false });
         }
         b.taken += b.rows.len();
         #[cfg(any(test, feature = "pg_test"))]
         CURSOR_PASSES.store(c.passes() as u64, Relaxed);
+        if let Some(io) = self.index_only.as_deref_mut().filter(|io| !io.stale) {
+            // the batch's bits, then the generation once (R9)
+            let mut any = false;
+            for r in &mut b.rows {
+                // SAFETY: our open heap.
+                r.from_index = r.at.is_some() && unsafe { io.all_visible(self.heap, r.id) };
+                any |= r.from_index;
+            }
+            // SAFETY: our open index.
+            if any && !unsafe { io.generation_holds(self.index, self.view.as_ref().expect("an open view").generation) } {
+                b.rows.iter_mut().for_each(|r| r.from_index = false);
+            }
+        }
         if let Some(hs) = &mut self.stream {
             // the stream reads the batch's blocks ahead of its rows, its window doubling from
             // batch to batch up to `effective_io_concurrency` (none: one row at a time)
             // SAFETY: our open stream, every buffer of the last batch fetched.
             unsafe { hs.restart() };
-            hs.queue(b.rows.iter().map(|r| r.id));
+            hs.queue(b.rows.iter().filter(|r| !r.from_index).map(|r| r.id));
             // SAFETY: a plain read of the setting.
             b.distance = b.distance.saturating_mul(2).min(unsafe { pg_sys::effective_io_concurrency }.max(1) as usize);
         } else if b.rows.len() > 1 {
@@ -1061,16 +1145,68 @@ impl Inner {
         !self.batch.rows.is_empty()
     }
 
+    /// Index-only output (A6): the scan's virtual slot holds row `id`'s columns, the engine's at
+    /// `from_index` (its location) or, with none, the heap slot's (the row fetched there); its
+    /// `ctid` column and TID are the row's id (the one its score is found by) or the fetched
+    /// version's. Values are built in the per-tuple memory ExecScan resets.
+    unsafe fn fill_index_only(&mut self, slot: *mut pg_sys::TupleTableSlot, id: u64, from_index: Option<bitbm25::RowAt>) {
+        use crate::scan::plan::IndexOut;
+        let io = self.index_only.as_deref().expect("index-only output");
+        // SAFETY: the scan's slot, its descriptor `custom_scan_tlist`'s (one column per output);
+        // the heap slot holds the row fetched last, pinned while it does.
+        unsafe {
+            pg_sys::ExecClearTuple(slot);
+            let old = pg_sys::MemoryContextSwitchTo((*self.econtext).ecxt_per_tuple_memory);
+            let tid_at = &raw mut (*slot).tts_tid;
+            let tid = if let Some(at) = from_index {
+                let got = match &self.mode {
+                    Some(Mode::Ordered(c)) => c.values_at(at, &io.cols),
+                    _ => io.search.as_ref().expect("a heap-order scan's search").values_at(at, &io.cols),
+                };
+                let values = got.unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
+                let mut v = values.iter();
+                for (i, o) in self.private.index_only.iter().enumerate() {
+                    let (d, null) = match o {
+                        IndexOut::Column { ty, .. } => crate::scan::agg::datum_of(*ty, v.next().expect("a value per column")),
+                        IndexOut::Tid => (pg_sys::Datum::from(tid_at), false),
+                    };
+                    *(*slot).tts_values.add(i) = d;
+                    *(*slot).tts_isnull.add(i) = null;
+                }
+                unpack(id)
+            } else {
+                let h = io.heap_slot;
+                if (*h).tts_nvalid < io.max_attno as i16 {
+                    pg_sys::slot_getsomeattrs_int(h, io.max_attno);
+                }
+                for (i, o) in self.private.index_only.iter().enumerate() {
+                    let (d, null) = match o {
+                        IndexOut::Column { attno, .. } => (*(*h).tts_values.add(*attno as usize - 1), *(*h).tts_isnull.add(*attno as usize - 1)),
+                        IndexOut::Tid => (pg_sys::Datum::from(tid_at), false),
+                    };
+                    *(*slot).tts_values.add(i) = d;
+                    *(*slot).tts_isnull.add(i) = null;
+                }
+                (*h).tts_tid
+            };
+            pg_sys::MemoryContextSwitchTo(old);
+            pg_sys::ExecStoreVirtualTuple(slot);
+            (*slot).tts_tid = tid;
+            (*slot).tts_tableOid = (*self.heap).rd_id;
+        }
+    }
+
     /// The ordered scan's next row from its batch (refilled when spent): id, score, leaves and
-    /// where the cursor found it; None when the cursor has no more rows.
-    unsafe fn next_batched(&mut self, want_leaves: bool) -> Option<(u64, f32, Vec<Truth>, Option<bitbm25::RowAt>)> {
+    /// where the cursor found it, and whether it comes from the index (A6); None when the cursor has
+    /// no more rows.
+    unsafe fn next_batched(&mut self, want_leaves: bool) -> Option<(u64, f32, Vec<Truth>, Option<bitbm25::RowAt>, bool)> {
         // SAFETY: our open heap (`refill` reads its pages).
         if self.batch.pos == self.batch.rows.len() && !unsafe { self.refill(want_leaves) } {
             return None;
         }
         let r = &mut self.batch.rows[self.batch.pos];
         self.batch.pos += 1;
-        Some((r.id, r.score, std::mem::take(&mut r.leaves), r.at))
+        Some((r.id, r.score, std::mem::take(&mut r.leaves), r.at, r.from_index))
     }
 
     /// Reads the batch's heap pages into shared buffers in block order, each page once, each read
@@ -1080,7 +1216,7 @@ impl Inner {
         let b = &mut self.batch;
         #[cfg(any(test, feature = "pg_test"))]
         fetched_ahead(None);
-        let mut ids: Vec<u64> = b.rows.iter().map(|r| r.id).collect();
+        let mut ids: Vec<u64> = b.rows.iter().filter(|r| !r.from_index).map(|r| r.id).collect();
         ids.sort_unstable();
         let mut last = None;
         for id in ids {
@@ -1757,6 +1893,11 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
         let (pred, unknown, engine_idx, texts) = engine_pred(&inner.private.tree, inner.values.as_ref().unwrap(), &desc, &schema, impure, &inner.carets, inner.estate, relation, None);
         mark("pred");
         (inner.unknown, inner.engine_idx) = (unknown, engine_idx);
+        // index-only output was planned for leaves the engine answers: one it doesn't would be
+        // evaluated on a row the scan never read
+        if inner.index_only.is_some() && (0..inner.engine_idx.len()).any(|i| inner.engine_idx[i].is_none() && !inner.unknown.contains(&(i as u16))) {
+            crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "bitbm25: an index-only scan's leaf is not the engine's".to_string()).raise();
+        }
         inner.arrays = (0..inner.private.tree.leaves.len()).map(|i| array_state(&inner.private.tree, inner.values.as_ref().unwrap(), i)).collect();
         if inner.private.mode == crate::scan::plan::Mode::Matcher {
             // the index's statistics for the leaves, taken once; each batch is scored with them
@@ -1797,6 +1938,9 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
             inner.scoring = Some(Box::new(s));
         }
         mark("in_schema");
+        if inner.index_only.is_some() {
+            search = search.with_rows(); // each row's location, for its values (A6)
+        }
         let p = &inner.private;
         inner.mode = Some(if p.ordered() {
             let search = search.order(p.keys.clone()).unwrap_or_else(raise);
@@ -1810,6 +1954,9 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
             }
         } else {
             let mut hits = Vec::new();
+            // index-only output: every hit's location, then those returned from the index
+            let mut locs: Option<HashMap<u64, bitbm25::RowAt>> = inner.index_only.as_ref().map(|_| HashMap::new());
+            let values_from = inner.index_only.as_ref().map(|_| search.clone());
             if p.score_used() || inner.leaves_in_quals() {
                 let mut c = search.cursor_from(usize::MAX);
                 let mut located = inner.scoring.as_deref_mut().and_then(|s| s.located.as_mut());
@@ -1819,9 +1966,20 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
                     if let (Some(m), Some(at)) = (located.as_deref_mut(), c.row()) {
                         m.insert(id, at);
                     }
+                    if let (Some(m), Some(at)) = (locs.as_mut(), c.row()) {
+                        m.insert(id, at);
+                    }
                 }
                 #[cfg(any(test, feature = "pg_test"))]
                 CURSOR_PASSES.store(c.passes() as u64, Relaxed);
+            } else if let Some(m) = locs.as_mut() {
+                search
+                    .for_each_at(|id, at| {
+                        hits.push((id, 0.0, Vec::new()));
+                        m.insert(id, at);
+                        std::ops::ControlFlow::Continue(())
+                    })
+                    .unwrap_or_else(raise);
             } else {
                 search
                     .for_each(|id| {
@@ -1831,6 +1989,23 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
                     .unwrap_or_else(raise);
             }
             hits.sort_unstable_by_key(|h| h.0); // heap order
+            if let (Some(io), Some(locs)) = (inner.index_only.as_deref_mut(), locs) {
+                // every hit's bit, then the generation once (R9): the heap-order scan's one batch
+                let mut from_index = HashMap::new();
+                if !io.stale {
+                    for h in &hits {
+                        if let Some(&at) = locs.get(&h.0) {
+                            if io.all_visible(inner.heap, h.0) {
+                                from_index.insert(h.0, at);
+                            }
+                        }
+                    }
+                    if !from_index.is_empty() && !io.generation_holds(inner.index, inner.view.as_ref().expect("an open view").generation) {
+                        from_index.clear();
+                    }
+                }
+                (io.at, io.search) = (from_index, values_from);
+            }
             Mode::Sorted(hits.into_iter())
         });
         mark("cursor");
@@ -1955,7 +2130,8 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             inner.stream = match &inner.mode {
                 Some(Mode::Ordered(_)) => HeapStream::open((*ss).ss_currentRelation),
                 Some(Mode::Sorted(it)) => HeapStream::open((*ss).ss_currentRelation).map(|mut hs| {
-                    hs.queue(it.as_slice().iter().map(|h| h.0));
+                    let from_index = inner.index_only.as_ref().map(|io| &io.at);
+                    hs.queue(it.as_slice().iter().map(|h| h.0).filter(|id| !from_index.is_some_and(|m| m.contains_key(id))));
                     hs
                 }),
                 _ => None,
@@ -1973,15 +2149,16 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             // the previous row passed (exec kept what it needed) or failed its quals: nothing of
             // it stays readable
             inner.forget_row();
-            let (mut multi_row, mut at, mut alone) = (None, None, false);
+            let (mut multi_row, mut at, mut alone, mut from_index) = (None, None, false, None);
             let hit = match inner.mode.as_mut().unwrap() {
                 // an ordered scan's next row comes from its batch (taken from the cursor ahead of
                 // it); a batch of one has no page read ahead, so its fetch moves the look-ahead
-                Mode::Ordered(_) => inner.next_batched(want_leaves).map(|(id, score, leaves, row)| {
+                Mode::Ordered(_) => inner.next_batched(want_leaves).map(|(id, score, leaves, row, index)| {
                     (at, alone) = (row, inner.batch.rows.len() == 1);
+                    from_index = row.filter(|_| index);
                     (id, score, leaves)
                 }),
-                Mode::Sorted(it) => it.next(),
+                Mode::Sorted(it) => it.next().inspect(|h| from_index = inner.index_only.as_deref_mut().and_then(|io| io.at.remove(&h.0))),
                 Mode::Matcher(b) => b.next(),
                 Mode::Multi(m) => match m.next() {
                     Some(r) => {
@@ -2005,19 +2182,27 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             if alone {
                 FETCHED_LATER.fetch_add(1, Relaxed);
             }
-            if let Some(c) = &inner.counting {
-                c.fetch(id);
-            }
-            let found = if let (Some(hs), false) = (&mut inner.stream, matcher) {
-                hs.fetch(heap, id, snapshot, slot)
+            // index-only output: a row the index returns isn't fetched; any other is fetched into
+            // the heap slot and its columns copied into the scan's (virtual) slot
+            let fetch_slot = inner.index_only.as_ref().map_or(slot, |io| io.heap_slot);
+            let found = if from_index.is_some() {
+                true
+            } else if let (Some(hs), false) = (&mut inner.stream, matcher) {
+                if let Some(c) = &inner.counting {
+                    c.fetch(id);
+                }
+                hs.fetch(heap, id, snapshot, fetch_slot)
             } else {
+                if let Some(c) = &inner.counting {
+                    c.fetch(id);
+                }
                 let read = if alone { blocks_read() } else { 0 };
                 let fetch = inner.fetch;
                 let found = pg_sys::ffi::pg_guard_ffi_boundary(|| {
                     if matcher {
                         fetch_version(heap, &mut tid, snapshot, slot)
                     } else {
-                        fetch_tuple(fetch, &mut tid, snapshot, slot, &mut call_again, &mut all_dead)
+                        fetch_tuple(fetch, &mut tid, snapshot, fetch_slot, &mut call_again, &mut all_dead)
                     }
                 });
                 if alone {
@@ -2026,6 +2211,9 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
                 found
             };
             if found {
+                if inner.index_only.is_some() {
+                    inner.fill_index_only(slot, id, from_index);
+                }
                 let returned = pack((*slot).tts_tid);
                 if let Some(s) = inner.scoring.as_deref_mut() {
                     s.truths.clone_from(&leaves);
@@ -2161,6 +2349,9 @@ unsafe extern "C-unwind" fn end(node: *mut pg_sys::CustomScanState) {
         if let Some(hs) = inner.stream.take() {
             hs.close();
         }
+        if let Some(io) = inner.index_only.as_deref_mut() {
+            io.release();
+        }
         let heap = (*node).ss.ss_currentRelation;
         (*(*heap).rd_tableam).index_fetch_end.expect("heap AM fetches")(inner.fetch);
         pg_sys::index_close(inner.index, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
@@ -2197,6 +2388,9 @@ unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {
             }
             if let Some(hs) = inner.stream.take() {
                 hs.close();
+            }
+            if let Some(io) = inner.index_only.as_deref_mut() {
+                (io.search, io.at) = (None, HashMap::new()); // `stale` stays: the generation moved
             }
             (inner.mode, inner.values, inner.desc, inner.threshold, inner.scoring) = (None, None, None, None, None);
             inner.source_descs.iter_mut().for_each(|d| *d = None);

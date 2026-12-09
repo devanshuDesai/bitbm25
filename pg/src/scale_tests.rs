@@ -1,5 +1,5 @@
 //! Tests of execution and scale (wave 4, Part A): `EXPLAIN ANALYZE`'s counters (A4), read streams
-//! (A5). A pg_test runs in one transaction, where VACUUM can't: `cleanup` calls its index side as
+//! (A5), index-only output (A6). A pg_test runs in one transaction, where VACUUM can't: `cleanup` calls its index side as
 //! VACUUM does.
 
 #[pgrx::pg_schema]
@@ -306,5 +306,139 @@ mod tests {
             stream_equals_fetch(&format!("SELECT id, bitbm25.score(ctid) FROM s WHERE body ==> 'w{k}' ORDER BY bitbm25.score(ctid) DESC"));
             stream_equals_fetch(&format!("SELECT id FROM s WHERE body ==> 'w{k}'"));
         }
+    }
+
+    /// u: a covered column of every kind index-only output returns, and some it doesn't; 2,000 rows
+    /// holding NULLs, -0, NaN and infinities.
+    fn u_table() {
+        Spi::run(
+            r#"CREATE TABLE u (id int, i2 int2, i8 int8, f4 float4, f8 float8, n numeric(10,2), na numeric, b bool, d date, ts timestamp, tz timestamptz,
+                 uu uuid, k text COLLATE "C", v varchar, r int4range, ia int4[], x int, body text);
+             INSERT INTO u SELECT g, CASE WHEN g % 13 > 0 THEN (g % 100)::int2 END, g * 1000000007::int8,
+                 CASE g % 50 WHEN 0 THEN '-0'::float4 WHEN 1 THEN 'NaN' WHEN 2 THEN 'Infinity' ELSE g / 7.0 END,
+                 CASE WHEN g % 13 = 0 THEN NULL WHEN g % 40 = 0 THEN '-0'::float8 WHEN g % 40 = 1 THEN '-Infinity' ELSE g / 3.0 END,
+                 CASE WHEN g % 13 > 0 THEN g / 8.0 END, g / 8.0, g % 3 = 0, DATE '2020-01-01' + g,
+                 CASE WHEN g % 13 > 0 THEN TIMESTAMP '2020-01-01' + g * INTERVAL '1 hour' END,
+                 CASE g % 30 WHEN 0 THEN 'infinity'::timestamptz ELSE TIMESTAMPTZ '2020-01-01 00:00+00' + g * INTERVAL '1 minute' END,
+                 CASE WHEN g % 13 > 0 THEN md5(g::text)::uuid END,
+                 CASE WHEN g % 13 = 0 THEN NULL WHEN g % 19 = 0 THEN '' WHEN g % 19 = 1 THEN 'naïve' WHEN g % 19 = 2 THEN '日本' ELSE 'k' || g % 17 END, 'v' || g % 5,
+                 CASE WHEN g % 13 = 0 THEN NULL WHEN g % 23 = 0 THEN 'empty'::int4range ELSE int4range(g, g + 10) END, ARRAY[g, NULL], g,
+                 'w' || g % 100 || ' w' || g * 7 % 100 || ' w' || g * 13 % 100
+               FROM generate_series(1, 2000) g;
+             CREATE INDEX u_idx ON u USING bitbm25 (body, id, i2, i8, f4, f8, n, na, b, d, ts, tz, uu, k bitbm25_keyword_ops, v bitbm25_keyword_ops, r, ia)
+               WITH (tokenizer = 'whitespace');
+             ANALYZE u"#,
+        )
+        .unwrap();
+    }
+
+    /// Every column index-only output returns, `k` also as its bytes.
+    const U_COLS: &str = "id, i2, i8, f4, f8, n, b, d, ts, tz, uu, k, k::bytea, v, r";
+
+    /// `sql`'s rows as text, in order.
+    fn texts(sql: &str) -> Vec<String> {
+        Spi::connect(|c| c.select(&format!("SELECT q::text FROM ({sql}) q"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect())
+    }
+
+    /// `sql`'s rows with index-only output on (planned: checked) and off: equal.
+    fn index_only_equals_heap(sql: &str) -> usize {
+        Spi::run("SET bitbm25.enable_index_only = on").unwrap();
+        let plan = explain("COSTS OFF", sql);
+        assert!(plan.contains("Output From Index:"), "{sql}\n{plan}");
+        let on = texts(sql);
+        Spi::run("SET bitbm25.enable_index_only = off").unwrap();
+        let off = texts(sql);
+        Spi::run("RESET bitbm25.enable_index_only").unwrap();
+        assert_eq!(on, off, "{sql}");
+        on.len()
+    }
+
+    /// Every column of every kind, from the index (every page all-visible), equals the heap's: unordered, best
+    /// first with and without a LIMIT, by a covered column, with the score.
+    #[pg_test]
+    fn index_only_values_exact() {
+        u_table();
+        crate::scale::TEST_ALL_VISIBLE.store(1, Relaxed);
+        let mut n = 0;
+        for w in ["w1", "w7", "w13 OR w2", "w0"] {
+            let q = format!("body ==> '{w}'");
+            n += index_only_equals_heap(&format!("SELECT {U_COLS} FROM u WHERE {q}"));
+            index_only_equals_heap(&format!("SELECT {U_COLS}, bitbm25.score(ctid) FROM u WHERE {q} ORDER BY bitbm25.score(ctid) DESC LIMIT 50"));
+            index_only_equals_heap(&format!("SELECT {U_COLS}, bitbm25.score(ctid) FROM u WHERE {q} ORDER BY bitbm25.score(ctid) DESC"));
+            index_only_equals_heap(&format!("SELECT {U_COLS} FROM u WHERE {q} ORDER BY i8 DESC, id LIMIT 30"));
+            index_only_equals_heap(&format!("SELECT {U_COLS} FROM u WHERE {q} AND i2 > 20 AND k IS NOT NULL"));
+        }
+        assert!(n > 100, "{n}");
+        // no heap fetch: every page reads all-visible
+        Spi::run("SET bitbm25.enable_index_only = on").unwrap();
+        let text = analyze(&format!("SELECT {U_COLS} FROM u WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC LIMIT 50"));
+        assert_eq!(property(&text, "Heap Fetches"), Some(0), "{text}");
+        // half the pages all-visible: the rest fetched, the values the same
+        crate::scale::TEST_ALL_VISIBLE.store(2, Relaxed);
+        let text = analyze(&format!("SELECT {U_COLS} FROM u WHERE body ==> 'w1'"));
+        assert!(property(&text, "Heap Fetches").is_some_and(|f| f > 0), "{text}");
+        for w in ["w1", "w13 OR w2"] {
+            index_only_equals_heap(&format!("SELECT {U_COLS} FROM u WHERE body ==> '{w}'"));
+            index_only_equals_heap(&format!("SELECT {U_COLS}, bitbm25.score(ctid) FROM u WHERE body ==> '{w}' ORDER BY bitbm25.score(ctid) DESC"));
+        }
+        crate::scale::TEST_ALL_VISIBLE.store(0, Relaxed);
+    }
+
+    /// A leaf left in the quals is read from its stored truth: planned index-only, the rows the
+    /// heap's; a query text taken from the row is not.
+    #[pg_test]
+    fn index_only_leaf_in_quals() {
+        u_table();
+        crate::scale::TEST_ALL_VISIBLE.store(1, Relaxed);
+        index_only_equals_heap("SELECT id, i8 FROM u WHERE body ==> 'w1' OR body ==> 'w2'");
+        index_only_equals_heap("SELECT id, i8 FROM u WHERE body ==> 'w1' OR body ==> 'w2' AND id > 5");
+        index_only_equals_heap("SELECT id, bitbm25.score(ctid) FROM u WHERE (body ==> 'w1' OR body ==> 'w2') AND i2 < 50 ORDER BY bitbm25.score(ctid) DESC LIMIT 20");
+        Spi::run("SET bitbm25.enable_index_only = on").unwrap();
+        let plan = explain("COSTS OFF", "SELECT id FROM u WHERE body ==> k");
+        assert!(!plan.contains("Output From Index"), "{plan}");
+        crate::scale::TEST_ALL_VISIBLE.store(0, Relaxed);
+    }
+
+    /// Read ahead through the stream, each row's values are its own (its location's, not the
+    /// cursor's latest): every page all-visible, then half.
+    #[cfg(feature = "pg18")]
+    #[pg_test]
+    fn index_only_read_ahead() {
+        u_table();
+        Spi::run("SET bitbm25.enable_read_stream = on; SET effective_io_concurrency = 16").unwrap();
+        for mode in [1, 2] {
+            crate::scale::TEST_ALL_VISIBLE.store(mode, Relaxed);
+            let n = index_only_equals_heap(&format!("SELECT {U_COLS}, bitbm25.score(ctid) FROM u WHERE body ==> 'w1 OR w2 OR w3 OR w4 OR w5' ORDER BY bitbm25.score(ctid) DESC LIMIT 200"));
+            assert_eq!(n, 200);
+        }
+        crate::scale::TEST_ALL_VISIBLE.store(0, Relaxed);
+    }
+
+    /// Plans that must read the heap: no `Output From Index`.
+    #[pg_test]
+    fn index_only_not_planned() {
+        u_table();
+        Spi::run("SET bitbm25.enable_index_only = on").unwrap();
+        let not = |sql: &str| {
+            let plan = explain("COSTS OFF", sql);
+            assert!(!plan.contains("Output From Index"), "{sql}\n{plan}");
+        };
+        let w = "WHERE body ==> 'w1'";
+        assert!(explain("COSTS OFF", &format!("SELECT id FROM u {w}")).contains("Output From Index: id"));
+        not(&format!("SELECT ctid, id FROM u {w}"));
+        not(&format!("SELECT id FROM u {w} AND ctid > '(1,1)'"));
+        not(&format!("SELECT id FROM u {w} FOR UPDATE"));
+        not(&format!("UPDATE u SET i2 = 0 {w}"));
+        not(&format!("SELECT body FROM u {w}"));
+        not(&format!("SELECT ia FROM u {w}"));
+        not(&format!("SELECT na FROM u {w}"));
+        not(&format!("SELECT x FROM u {w}"));
+        not(&format!("SELECT u FROM u {w}"));
+        not(&format!("SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) FROM u {w}"));
+        not(&format!("SELECT id, bitbm25.max_score(ctid) FROM u {w}"));
+        Spi::run("SET bitbm25.enable_index_only = off").unwrap();
+        not(&format!("SELECT id FROM u {w}"));
+        Spi::run("SET bitbm25.enable_index_only = on; SET enable_indexonlyscan = off").unwrap();
+        not(&format!("SELECT id FROM u {w}"));
     }
 }
