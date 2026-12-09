@@ -88,6 +88,18 @@ pub(crate) fn reindex_needed() -> ! {
         .raise()
 }
 
+/// Tests: forgets this backend's mapped segments, exclusions and pending rows' segment of `index`,
+/// as a backend that never read it.
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn forget(index: &PgRelation) {
+    // SAFETY: an open relation's locator.
+    let l = unsafe { (*index.as_ptr()).rd_locator };
+    let mine = |k: &Key| (k.0, k.1, k.2) == (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32());
+    SEGMENTS.with(|c| c.borrow_mut().retain(|k, _| !mine(k)));
+    EXCLUSIONS.with(|c| c.borrow_mut().retain(|k, _| !mine(k)));
+    PENDING.with(|c| c.borrow_mut().retain(|k, _| !mine(k)));
+}
+
 /// Reads of the impure columns (for tests).
 pub(crate) static IMPURE_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

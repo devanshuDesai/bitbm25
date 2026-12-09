@@ -15,6 +15,7 @@ use pgrx::{PgList, PgRelation};
 use crate::diag::{cursor_position, raise_engine, EngineAt};
 use crate::ids::unpack;
 use crate::scan::agg::{AggScan, Item};
+use crate::scan::exec::{Counting, HostCounters};
 use crate::scan::plan::Private;
 use crate::scan::pred::PlanPred;
 use crate::view::View;
@@ -151,6 +152,51 @@ struct CountInner {
     cx: pg_sys::MemoryContext,
     /// The moments' finalization calls, made once per scan.
     calls: crate::scan::agg::Calls,
+    /// Under `EXPLAIN ANALYZE` (the node instrumented), what the scan reads (A4).
+    counting: Option<Box<Counting>>,
+}
+
+/// The count scan's counters and what EXPLAIN checks them against, if `node` is an instrumented
+/// count or aggregate scan's.
+pub(crate) unsafe fn counters_of(node: *mut pg_sys::CustomScanState) -> Option<(HostCounters, pg_sys::Oid, Vec<pg_sys::Relation>)> {
+    // SAFETY: a scan node of ours; its state lives until ExecutorEnd, after EXPLAIN.
+    unsafe {
+        if !std::ptr::eq((*node).methods, &raw const EXEC_METHODS) {
+            return None;
+        }
+        let s = node.cast::<CountState>();
+        let c = (*s).inner.as_ref()?.counting.as_ref()?.read();
+        Some((c, (*(*s).heap).rd_id, vec![(*s).index]))
+    }
+}
+
+/// `search`, counting if the scan counts.
+fn count_search(inner: &CountInner, search: Search) -> Search {
+    match &inner.counting {
+        Some(c) => c.search(search),
+        None => search,
+    }
+}
+
+/// `view`'s pending rows, searched, counted if the scan counts.
+fn count_pending(inner: &CountInner, view: &View) {
+    if let Some(c) = &inner.counting {
+        c.pending(view);
+    }
+}
+
+/// The cache files mapped and built since `at` (`cache::files` then), counted if the scan counts.
+fn count_files(inner: &CountInner, at: (u64, u64)) {
+    if let Some(c) = &inner.counting {
+        c.files_since(at);
+    }
+}
+
+/// A count's heap fetches (`vis`), counted if the scan counts.
+fn count_fetches(inner: &CountInner, vis: &HeapVisibility) {
+    if let Some(c) = &inner.counting {
+        c.fetched(vis.fetches, vis.pages.iter().flatten().copied());
+    }
 }
 
 /// One output row: the keys' values (empty without GROUP BY), each aggregate's state.
@@ -215,7 +261,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
             carets.push(pg_sys::exprLocation(e.cast())); // (a caret only when an error needs one)
         }
         let cx = (*estate).es_query_cxt;
-        (*s).inner = Box::into_raw(Box::new(CountInner { private, scan, exprs, carets, rows: None, window: None, cx, calls: crate::scan::agg::Calls::new(cx) }));
+        (*s).inner = Box::into_raw(Box::new(CountInner { private, scan, exprs, carets, rows: None, window: None, cx, calls: crate::scan::agg::Calls::new(cx), counting: None }));
         let cb = pg_sys::MemoryContextAlloc((*estate).es_query_cxt, std::mem::size_of::<pg_sys::MemoryContextCallback>()).cast::<pg_sys::MemoryContextCallback>();
         (*cb).func = Some(free_inner);
         (*cb).arg = s.cast();
@@ -231,6 +277,10 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
         let inner = &mut *(*s).inner;
         let slot = (*ss).ss_ScanTupleSlot;
         pg_sys::ExecClearTuple(slot);
+        // counted only on an instrumented node (set after `begin`, so read here)
+        if inner.counting.is_none() && !(*s).css.ss.ps.instrument.is_null() {
+            inner.counting = Some(Box::default());
+        }
         if let Some(child) = PgList::<pg_sys::PlanState>::from_pg((*s).css.custom_ps).get_ptr(0) {
             return window_next(s, inner, child, slot);
         }
@@ -297,8 +347,10 @@ unsafe fn run(s: *mut CountState, inner: &mut CountInner) -> Vec<OutRow> {
     let n = asked.len();
     // count mode: count(*) alone, the count path and its protocol
     if keys.is_empty() && asked == [(Agg::Count(None), None)] {
+        let files = crate::cache::files();
         // SAFETY: our node.
         let n = unsafe { count(s, inner) };
+        count_files(inner, files);
         let mut st = AggState::default();
         st.count = n;
         return vec![OutRow { key: Vec::new(), states: vec![st] }];
@@ -315,8 +367,10 @@ unsafe fn run(s: *mut CountState, inner: &mut CountInner) -> Vec<OutRow> {
     if asked.iter().any(|(a, _)| matches!(a, Agg::Percentile { cont: true, .. })) {
         crate::scan::agg::round_percentiles_as_server();
     }
+    let files = crate::cache::files();
     // SAFETY: our node.
     let out = unsafe { aggregate(s, inner, &asked, &keys) };
+    count_files(inner, files);
     let mut groups: Vec<OutRow> = out
         .groups
         .into_iter()
@@ -419,19 +473,21 @@ unsafe fn count(s: *mut CountState, inner: &CountInner) -> u64 {
                     Some(_) => raise_engine(e, at),
                     None => raise(e),
                 });
-                return Some(search.interrupt(crate::diag::engine_interrupt));
+                return Some(count_search(inner, search.interrupt(crate::diag::engine_interrupt)));
             }
             let (pred, schema, texts) = pred_for(s, inner, &values, view);
-            Some(Search::in_schema(schema, parts, pred).unwrap_or_else(|e| texts.raise(e)).interrupt(crate::diag::engine_interrupt))
+            Some(count_search(inner, Search::in_schema(schema, parts, pred).unwrap_or_else(|e| texts.raise(e)).interrupt(crate::diag::engine_interrupt)))
         };
         for attempt in 0..3 {
             let view = crate::view::open_view(&rel);
             if attempt == 0 {
                 crate::inject::injection_point(c"bitbm25-count-before-vm");
             }
-            let mut vis = HeapVisibility::new((*s).heap, snapshot, true);
+            let mut vis = HeapVisibility::new((*s).heap, snapshot, true).counting(inner.counting.is_some());
             PASSES.fetch_add(1, Relaxed);
+            count_pending(inner, &view);
             let n = search(view.all_parts(), &view).map_or(Ok(0), |s| s.count(&mut vis)).unwrap_or_else(raise);
+            count_fetches(inner, &vis);
             if crate::page::meta::read_meta(&rel).generation == view.generation {
                 return n;
             }
@@ -442,9 +498,12 @@ unsafe fn count(s: *mut CountState, inner: &CountInner) -> u64 {
             stale_on_replica();
         }
         let view = crate::view::open_view(&rel);
-        let mut vis = HeapVisibility::new((*s).heap, snapshot, false);
+        let mut vis = HeapVisibility::new((*s).heap, snapshot, false).counting(inner.counting.is_some());
         PASSES.fetch_add(1, Relaxed);
-        search(view.all_parts(), &view).map_or(Ok(0), |s| s.count(&mut vis)).unwrap_or_else(raise)
+        count_pending(inner, &view);
+        let n = search(view.all_parts(), &view).map_or(Ok(0), |s| s.count(&mut vis)).unwrap_or_else(raise);
+        count_fetches(inner, &vis);
+        n
     }
 }
 
@@ -477,17 +536,19 @@ unsafe fn aggregate(s: *mut CountState, inner: &CountInner, asked: &[(Agg, Optio
         let values = values(s, inner);
         let search = |parts: Vec<Part>, view: &View| {
             let (pred, schema, aggs, texts) = preds_for(s, inner, &values, view, asked);
-            (Search::in_schema(schema, parts, pred).unwrap_or_else(|e| texts.raise(e)).interrupt(crate::diag::engine_interrupt), aggs)
+            (count_search(inner, Search::in_schema(schema, parts, pred).unwrap_or_else(|e| texts.raise(e)).interrupt(crate::diag::engine_interrupt)), aggs)
         };
         for attempt in 0..3 {
             let view = crate::view::open_view(&rel);
             if attempt == 0 {
                 crate::inject::injection_point(c"bitbm25-count-before-vm");
             }
-            let mut vis = HeapVisibility::new((*s).heap, snapshot, true);
+            let mut vis = HeapVisibility::new((*s).heap, snapshot, true).counting(inner.counting.is_some());
             PASSES.fetch_add(1, Relaxed);
+            count_pending(inner, &view);
             let (search_all, aggs) = search(view.all_parts(), &view);
             let run = search_all.aggregate_by(&aggs, keys, budget, &mut vis);
+            count_fetches(inner, &vis);
             let current = crate::page::meta::read_meta(&rel).generation == view.generation;
             let mut out = match run {
                 Ok(out) if current => return out,
@@ -511,10 +572,13 @@ unsafe fn aggregate(s: *mut CountState, inner: &CountInner, asked: &[(Agg, Optio
             }
         }
         let view = crate::view::open_view(&rel);
-        let mut vis = HeapVisibility::new((*s).heap, snapshot, false);
+        let mut vis = HeapVisibility::new((*s).heap, snapshot, false).counting(inner.counting.is_some());
         PASSES.fetch_add(1, Relaxed);
+        count_pending(inner, &view);
         let (search_all, aggs) = search(view.all_parts(), &view);
-        search_all.aggregate_by(&aggs, keys, budget, &mut vis).unwrap_or_else(|e| crate::scan::agg::raise_aggregate_error(e))
+        let out = search_all.aggregate_by(&aggs, keys, budget, &mut vis);
+        count_fetches(inner, &vis);
+        out.unwrap_or_else(|e| crate::scan::agg::raise_aggregate_error(e))
     }
 }
 
@@ -574,6 +638,8 @@ pub(crate) struct HeapVisibility {
     fetch: *mut pg_sys::IndexFetchTableData,
     slot: *mut pg_sys::TupleTableSlot,
     pub(crate) fetches: u64,
+    /// With `counting`: the heap blocks fetched from.
+    pub(crate) pages: Option<std::collections::HashSet<pg_sys::BlockNumber>>,
 }
 
 impl HeapVisibility {
@@ -598,8 +664,15 @@ impl HeapVisibility {
                 fetch: (*am).index_fetch_begin.expect("heap AM fetches")(heap),
                 slot: pg_sys::table_slot_create(heap, std::ptr::null_mut()),
                 fetches: 0,
+                pages: None,
             }
         }
+    }
+
+    /// Keeps the heap blocks it fetches from, if `on` (an instrumented scan's).
+    fn counting(mut self, on: bool) -> HeapVisibility {
+        self.pages = on.then(Default::default);
+        self
     }
 }
 
@@ -660,6 +733,9 @@ impl HeapVisibility {
         }
         pgrx::check_for_interrupts();
         self.fetches += 1;
+        if let Some(p) = &mut self.pages {
+            p.insert((id >> 16) as pg_sys::BlockNumber);
+        }
         HEAP_FETCHES.fetch_add(1, Relaxed);
         let mut tid = unpack(id);
         let (mut call_again, mut all_dead) = (false, false);
@@ -783,6 +859,9 @@ unsafe extern "C-unwind" fn rescan(node: *mut pg_sys::CustomScanState) {
         if !(*s).inner.is_null() {
             let inner = &mut *(*s).inner;
             (inner.rows, inner.window) = (None, None);
+            if let Some(c) = &inner.counting {
+                c.fold();
+            }
             // each execution's memory in a context reset at the next rescan
             let query = (*(*node).ss.ps.state).es_query_cxt;
             if inner.cx == query {
