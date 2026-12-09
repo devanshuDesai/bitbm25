@@ -55,7 +55,7 @@ All as user `dev`, rustc 1.100.0 (0ef1bc386), cargo-pgrx 0.20.1, Postgres 18.7 a
 | `cargo pgrx test pg18`, the lint allowed | 609 passed, **7 failed** (below) | 1,239 s (20.7 min) |
 | `cargo pgrx test pg17`, the lint allowed | 608 passed, **6 failed**: pg18's 7 less `pg_index_only_read_ahead` (pg18 only) | 1,457 s (24.3 min) |
 | `PGPORT=29518 ./check.sh 18`, the lint allowed | stops after its pgrx step (`set -e`); run by hand from there: isolation 5 passed, then **bails out** at `index_only` (below); with `index_only` left out, isolation **9 of 9 passed**, TAP **25 files, 421 tests, 2 files fail** (below), 3 skipped (`LEAD_PORT` unset, as on the laptop) | install + isolation 245 s; again without `index_only`, with TAP, 385 s |
-| `PGPORT=29517 ./check.sh 17`, the lint allowed | CHECK17 | CHECK17_T |
+| `PGPORT=29517 ./check.sh 17`, the lint allowed | the same as pg18: stops after its pgrx step; isolation 5 passed, then bails out at `index_only`; without it, isolation **9 of 9 passed**, TAP **25 files, 421 tests, the same 2 files fail**, 3 skipped | 202 s; 365 s |
 
 **Finding 1: the extension does not compile with rustc 1.100.0.** The lint
 `dangerous_implicit_autorefs` is deny-by-default in 1.100.0, and `pg/src/scan/plan.rs` trips it 6
@@ -91,12 +91,12 @@ directory"), before the later specs and before the TAP tests. To get their resul
 `make installcheck` again with `ISOLATION` set to the other 9 specs (a make variable on the command
 line; no file changed).
 
-**Finding 4: two TAP files fail on pg18:**
+**Finding 4: two TAP files fail, on pg18 and on pg17:**
 
 | File | Failure | Cause, as far as I could find it |
 |---|---|---|
 | `t/044_index_only.pl` | dies before its first test: "Subroutine explain redefined at t/044_index_only.pl line 48" | The file defines `sub explain` under `use warnings FATAL => 'all'`, and `Test::More` exports a function `explain` (it has since 0.82; here 1.302194). The redefinition warning is fatal at compile time. Not platform-dependent. |
-| `t/043_prewarm.pl` | test 8, 'it maps them': `Cache Files Mapped` is 0 after `bitbm25.prewarm`, wanted ≥ 1 | Not traced. The counter is the scan's own (mappings after its views open minus before, `pg/src/scan/exec.rs:353`); a mapping made earlier in the same backend, by planning for one, would not count. |
+| `t/043_prewarm.pl` | test 8, 'it maps them': `Cache Files Mapped` is 0 after `bitbm25.prewarm`, wanted ≥ 1 | The counter is the scan's own: the backend's mappings after the scan opens its views minus before (`pg/src/scan/exec.rs:351-353`). But planning maps the files first: the cost model reads the segments' statistics through `view::segment_parts` (`pg/src/scan/cost.rs:174`), which maps each segment (`cache::ensure`, counting it) and keeps it in the backend's `SEGMENTS` map. The scan then finds every segment there, maps none, and reports 0. `safe_psql` starts a new backend for the `EXPLAIN`, so this is the path every time. Not platform-dependent. |
 
 
 ## Counting instructions on Linux
