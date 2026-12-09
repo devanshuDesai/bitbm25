@@ -1,5 +1,5 @@
 //! Tests of execution and scale (wave 4, Part A): `EXPLAIN ANALYZE`'s counters (A4), read streams
-//! (A5), index-only output (A6). A pg_test runs in one transaction, where VACUUM can't: `cleanup` calls its index side as
+//! (A5), index-only output (A6), the LIMIT hint below foreign-key joins (A7). A pg_test runs in one transaction, where VACUUM can't: `cleanup` calls its index side as
 //! VACUUM does.
 
 #[pgrx::pg_schema]
@@ -440,5 +440,113 @@ mod tests {
         not(&format!("SELECT id FROM u {w}"));
         Spi::run("SET bitbm25.enable_index_only = on; SET enable_indexonlyscan = off").unwrap();
         not(&format!("SELECT id FROM u {w}"));
+    }
+
+    /// authors(id pk, name) 200 rows; `posts`-like table `name` (author_id declared `fk`) 5,000
+    /// rows, a bitbm25 index on (body, id, author_id).
+    fn posts_table(name: &str, fk: &str) {
+        Spi::run(&format!(
+            "CREATE TABLE {name} (id int, author_id int {fk}, body text);
+             INSERT INTO {name} SELECT g, 1 + g % 200, 'w' || g % 100 || ' w' || g * 7 % 100 FROM generate_series(1, 5000) g;
+             CREATE INDEX {name}_idx ON {name} USING bitbm25 (body, id, author_id) WITH (tokenizer = 'whitespace');
+             ANALYZE {name}"
+        ))
+        .unwrap();
+    }
+
+    fn fk_tables() {
+        Spi::run("CREATE TABLE authors (id int PRIMARY KEY, name text); INSERT INTO authors SELECT g, 'a' || g FROM generate_series(1, 200) g; ANALYZE authors").unwrap();
+        posts_table("posts", "NOT NULL REFERENCES authors");
+        Spi::run("SET bitbm25.enable_join_limit_hint = on").unwrap();
+    }
+
+    const JOIN: &str = "SELECT p.id, a.name FROM posts p JOIN authors a ON a.id = p.author_id WHERE p.body ==> 'w1' ORDER BY bitbm25.score(p.ctid) DESC LIMIT 10";
+
+    /// `sql`'s rows (as text) with the hint on and off: equal.
+    fn hint_equals_off(sql: &str) {
+        let on = texts(sql);
+        Spi::run("SET bitbm25.enable_join_limit_hint = off").unwrap();
+        let off = texts(sql);
+        Spi::run("SET bitbm25.enable_join_limit_hint = on").unwrap();
+        assert_eq!(on, off, "{sql}");
+        assert!(!on.is_empty(), "{sql}");
+    }
+
+    #[pg_test]
+    fn join_hint_applies() {
+        fk_tables();
+        let plan = explain("COSTS OFF", JOIN);
+        assert!(plan.contains("Join Limit Hint: 10"), "{plan}");
+        hint_equals_off(JOIN);
+        Spi::run("SET bitbm25.enable_join_limit_hint = off").unwrap();
+        let plan = explain("COSTS OFF", JOIN);
+        assert!(!plan.contains("Join Limit Hint"), "{plan}");
+    }
+
+    #[pg_test]
+    fn join_hint_refused() {
+        fk_tables();
+        posts_table("posts_null", "REFERENCES authors");
+        posts_table("posts_nv", "NOT NULL");
+        Spi::run("ALTER TABLE posts_nv ADD FOREIGN KEY (author_id) REFERENCES authors NOT VALID").unwrap();
+        posts_table("posts_def", "NOT NULL REFERENCES authors DEFERRABLE");
+        let refused = |sql: &str| {
+            let plan = explain("COSTS OFF", sql);
+            assert!(!plan.contains("Join Limit Hint"), "{sql}\n{plan}");
+        };
+        let from = "FROM posts p JOIN authors a ON a.id = p.author_id WHERE p.body ==> 'w1'";
+        let top = "ORDER BY bitbm25.score(p.ctid) DESC";
+        refused(&format!("SELECT p.id, a.name FROM posts p LEFT JOIN authors a ON a.id = p.author_id WHERE p.body ==> 'w1' {top} LIMIT 10"));
+        for t in ["posts_null", "posts_nv", "posts_def"] {
+            refused(&format!("SELECT p.id, a.name FROM {t} p JOIN authors a ON a.id = p.author_id WHERE p.body ==> 'w1' {top} LIMIT 10"));
+        }
+        refused(&format!("SELECT p.id, a.name {from} AND a.name <> 'x' {top} LIMIT 10"));
+        refused(&format!("SELECT p.id, a.name {from} {top} FETCH FIRST 10 ROWS WITH TIES"));
+        refused(&format!("SELECT p.id, a.name {from} {top} LIMIT 10 FOR UPDATE"));
+        refused(&format!("SELECT DISTINCT p.id, a.name, bitbm25.score(p.ctid) {from} {top} LIMIT 10"));
+        refused(&format!("SELECT a.name, count(*) {from} GROUP BY a.name, bitbm25.score(p.ctid) {top} LIMIT 10"));
+        refused(&format!("SELECT p.id, row_number() OVER () {from} {top} LIMIT 10"));
+        refused(&format!("SELECT p.id, generate_series(1, 2) {from} {top} LIMIT 10"));
+        refused(&format!("SELECT p.id, a.name FROM posts p JOIN authors a ON p.author_id = a.id + 0 WHERE p.body ==> 'w1' {top} LIMIT 10"));
+        Spi::run("CREATE INDEX authors_idx ON authors USING bitbm25 (name) WITH (tokenizer = 'whitespace')").unwrap();
+        refused(&format!("SELECT p.id, a.name {from} AND a.name ==> 'a1' ORDER BY bitbm25.score(p.ctid) + bitbm25.score(a.ctid) DESC LIMIT 10"));
+        Spi::run("DROP INDEX authors_idx").unwrap();
+        // row-level security on authors, for a role it applies to
+        Spi::run(
+            "CREATE ROLE bitbm25_hint_reader; GRANT SELECT ON authors, posts TO bitbm25_hint_reader; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_hint_reader;
+             ALTER TABLE authors ENABLE ROW LEVEL SECURITY; CREATE POLICY everyone ON authors USING (true);
+             SET ROLE bitbm25_hint_reader",
+        )
+        .unwrap();
+        refused(JOIN);
+        Spi::run("RESET ROLE").unwrap();
+    }
+
+    /// A foreign key the rows don't keep (written with triggers off): the hint only sizes the first
+    /// search; the cursor searches again, and the rows are the plan's without it.
+    #[pg_test]
+    fn join_hint_violated_fk() {
+        fk_tables();
+        Spi::run(
+            "SET session_replication_role = replica;
+             INSERT INTO posts SELECT 10000 + g, 99999, 'w1 w1 w1 w1 w1 w1 w1 w1' FROM generate_series(1, 20) g;
+             RESET session_replication_role",
+        )
+        .unwrap();
+        assert!(explain("COSTS OFF", JOIN).contains("Join Limit Hint: 10"));
+        hint_equals_off(JOIN);
+        let text = analyze(JOIN);
+        assert!(property(&text, "Searches").is_some_and(|n| n >= 2), "{text}");
+    }
+
+    /// Under a nested loop the scan stops with the LIMIT: one search, about k rows fetched.
+    #[pg_test]
+    fn join_hint_nested_loop_stops() {
+        fk_tables();
+        Spi::run("SET enable_hashjoin = off; SET enable_mergejoin = off").unwrap();
+        let text = analyze(JOIN);
+        assert!(text.contains("Nested Loop") && text.contains("Join Limit Hint: 10"), "{text}");
+        assert!(property(&text, "Heap Fetches").is_some_and(|n| n <= 20), "{text}");
+        assert_eq!(property(&text, "Searches"), Some(1), "{text}");
     }
 }

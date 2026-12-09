@@ -117,6 +117,9 @@ pub(crate) struct Private {
     /// Index-only output (A6): the scan slot's columns, `custom_scan_tlist`'s order (empty: the
     /// heap's tuple, as 0b).
     pub(crate) index_only: Vec<IndexOut>,
+    /// LIMIT + OFFSET above inner joins on foreign keys (`join_limit_hint`, A7): it sizes the
+    /// ordered cursor's first refill (`first`) and nothing else (`k` stays -1); -1 none.
+    pub(crate) k_hint: i64,
 }
 
 /// A column of an index-only scan's slot (A6, spec §6 "Index-only output").
@@ -179,6 +182,7 @@ impl Private {
                 m.encode(&mut o);
             }
         }
+        o.extend_from_slice(&self.k_hint.to_le_bytes());
         o.extend_from_slice(&(self.index_only.len() as u16).to_le_bytes());
         for c in &self.index_only {
             match c {
@@ -227,6 +231,7 @@ impl Private {
         let ns = u16::from_le_bytes(take(2).try_into().unwrap());
         let sources = (0..ns).map(|_| pg_sys::Oid::from(u32::from_le_bytes(take(4).try_into().unwrap()))).collect();
         let multi = (take(1)[0] == 1).then(|| crate::scan::multi::MultiPlan::decode(&mut |n| take(n).to_vec()));
+        let k_hint = i64::from_le_bytes(take(8).try_into().unwrap());
         let ni = u16::from_le_bytes(take(2).try_into().unwrap());
         let index_only = (0..ni)
             .map(|_| match take(1)[0] {
@@ -238,7 +243,7 @@ impl Private {
             })
             .collect();
         let tree = Tree::decode(&b[at..]);
-        Private { index, mode, keys, key_names, k, first, scores, scan_key, agg_note, tree, sources, multi, index_only }
+        Private { index, mode, keys, key_names, k, first, scores, scan_key, agg_note, tree, sources, multi, index_only, k_hint }
     }
 
     /// A one-element list holding the encoding as a `bytea` Const.
@@ -562,7 +567,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         }
         let est = crate::scan::cost::estimate(root, rel, index, tree_restrictions(rel, &built.tree));
         mark("estimate");
-        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None, index_only: Vec::new() };
+        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None, index_only: Vec::new(), k_hint: -1 };
         if PLANNER_WARNINGS.get() {
             for (text, rule) in residual_reasons(&built.tree) {
                 warn(|| format!("{text} is not pushed down: {}", rule.message()));
@@ -605,6 +610,12 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             }
             let mut p = Private { keys, key_names: names, k: if lateral.is_null() { k } else { -1 }, ..base.clone() };
             p.first = crate::scan::cost::first_refill(&est, p.k);
+            if p.k < 0 && lateral.is_null() {
+                p.k_hint = join_limit_hint(root, rel, &pathkeys);
+                if p.k_hint > 0 {
+                    p.first = crate::scan::cost::first_refill(&est, p.k_hint);
+                }
+            }
             let cost = crate::scan::cost::row_scan(&est, true, p.k, p.eightfold());
             add_path(rel, p, &built, pathkeys, (*rel).rows, cost, lateral);
         }
@@ -800,6 +811,7 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             sources: keep[1..].iter().map(|&k| (*pool[k]).indexoid).collect(),
             multi: None,
             index_only: Vec::new(),
+            k_hint: -1,
         };
         let indexes: Vec<*mut pg_sys::IndexOptInfo> = keep.iter().map(|&k| pool[k]).collect();
         let sel = |k: u8, form: &Form| crate::scan::cost::source_selectivity(root, rel, tree, &built.leaf_exprs, k, form, &sources, &costs);
@@ -1074,7 +1086,7 @@ unsafe fn join_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelO
         let scores = bind_scores(root, rel, &built.tree, &desc);
         // as in set_rel_pathlist (review I1): no score that drops a join-bound leaf on another index
         let scores = if join_bound_indexes(rel).iter().all(|&o| o == (*index).indexoid) { scores } else { Default::default() };
-        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree, sources: Vec::new(), multi: None, index_only: Vec::new() };
+        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree, sources: Vec::new(), multi: None, index_only: Vec::new(), k_hint: -1 };
         param_paths(root, rel, index, &desc, op, &base);
     }
 }
@@ -1107,7 +1119,7 @@ unsafe fn filter_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Re
             (*(*root).glob).relationOids = pg_sys::lappend_oid((*(*root).glob).relationOids, (*i).indexoid);
             let est = crate::scan::cost::estimate(root, rel, i, tree_restrictions(rel, &built.tree));
             // (no score binding: with no ==> a score would be 0 or an error depending on the plan)
-            let base = Private { index: (*i).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores: Default::default(), scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None, index_only: Vec::new() };
+            let base = Private { index: (*i).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores: Default::default(), scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None, index_only: Vec::new(), k_hint: -1 };
             add_path(rel, base.clone(), &built, std::ptr::null_mut(), (*rel).rows, crate::scan::cost::row_scan(&est, false, -1, false), std::ptr::null_mut());
             if let Some((keys, names, pathkeys)) = supported_pathkeys(root, rel, i, &desc) {
                 let mut p = Private { keys, key_names: names, k: limit_hint(root, &pathkeys), ..base };
@@ -1357,6 +1369,105 @@ unsafe fn limit_hint(root: *mut pg_sys::PlannerInfo, pathkeys: &*mut pg_sys::Lis
             && full > 0
             && ours == full;
         if ok { (*root).limit_tuples.min(i64::MAX as f64) as i64 } else { -1 }
+    }
+}
+
+/// LIMIT + OFFSET for an ordered scan below inner joins on foreign keys (A7, spec §7), with
+/// `bitbm25.enable_join_limit_hint`: every `limit_hint` condition but the single relation holds,
+/// no outer, semi or anti join, and every other base relation is a plain table joined to `rel` by
+/// a validated, non-deferrable (enforced) foreign key from NOT NULL columns of `rel` to its key,
+/// fully matched by the join's quals (each column pair an equivalence class of the two alone), with
+/// no other join clause, no restriction of its own and no row-level security (R28). Each of the
+/// scan's rows then joins exactly one row, so the LIMIT reads the scan's first k. A hint only: the
+/// cursor refills past them (a foreign key violated under `session_replication_role = replica`).
+/// Else -1.
+unsafe fn join_limit_hint(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, pathkeys: &*mut pg_sys::List) -> i64 {
+    if !crate::scale::ENABLE_JOIN_LIMIT_HINT.get() {
+        return -1;
+    }
+    // SAFETY: the planner's query state, read; catalog lookups released.
+    unsafe {
+        let parse = (*root).parse;
+        let full = PgList::<pg_sys::PathKey>::from_pg((*root).query_pathkeys).len();
+        let ours = PgList::<pg_sys::PathKey>::from_pg(*pathkeys).len();
+        if !((*root).limit_tuples > 0.0 && (*parse).limitOption != pg_sys::LimitOption::LIMIT_OPTION_WITH_TIES && (*parse).rowMarks.is_null() && full > 0 && ours == full) {
+            return -1;
+        }
+        if !(*root).join_info_list.is_null() {
+            return -1; // an outer, semi or anti join
+        }
+        let relid = (*rel).relid;
+        let rte_of = |i: u32| *(*root).simple_rte_array.add(i as usize);
+        let heap = (*rte_of(relid)).relid;
+        let fkeys: Vec<*mut pg_sys::ForeignKeyOptInfo> = PgList::<pg_sys::ForeignKeyOptInfo>::from_pg((*root).fkey_list).iter_ptr().collect();
+        let mut others = 0;
+        let mut o = -1;
+        loop {
+            o = pg_sys::bms_next_member((*root).all_baserels, o);
+            if o < 0 {
+                break;
+            }
+            let o = o as u32;
+            if o == relid {
+                continue;
+            }
+            others += 1;
+            let (orel, orte) = (*(*root).simple_rel_array.add(o as usize), rte_of(o));
+            if orel.is_null() || (*orte).rtekind != pg_sys::RTEKind::RTE_RELATION || !(*orel).baserestrictinfo.is_null() || !(*orel).joininfo.is_null() {
+                return -1;
+            }
+            if pg_sys::check_enable_rls((*orte).relid, pg_sys::InvalidOid, true) == pg_sys::CheckEnableRlsResult::RLS_ENABLED as i32 {
+                return -1;
+            }
+            let Some(&fk) = fkeys.iter().find(|&&fk| (*fk).con_relid == relid && (*fk).ref_relid == o && (*fk).nmatched_ec == (*fk).nkeys && (*fk).nconst_ec == 0) else { return -1 };
+            let n = (*fk).nkeys as usize;
+            if (&(*fk).conkey)[..n].iter().any(|&a| !pg_sys::bms_is_member(a as i32, (*rel).notnullattnums)) || !trusted_fkey(heap, (*orte).relid, fk) {
+                return -1;
+            }
+            // the join's only clauses: every equivalence class over the other relation one of the
+            // key's, of its two columns alone
+            for ec in PgList::<pg_sys::EquivalenceClass>::from_pg((*root).eq_classes).iter_ptr() {
+                if pg_sys::bms_is_member(o as i32, (*ec).ec_relids) && (!(&(*fk).eclass)[..n].contains(&ec) || PgList::<pg_sys::EquivalenceMember>::from_pg((*ec).ec_members).len() != 2 || (*ec).ec_has_const) {
+                    return -1;
+                }
+            }
+        }
+        if others == 0 {
+            return -1; // one relation: `limit_hint`'s
+        }
+        (*root).limit_tuples.min(i64::MAX as f64) as i64
+    }
+}
+
+/// Whether the foreign key `fk` of `heap` (to `refd`) is validated, not deferrable and enforced:
+/// one the rows are known to keep at every statement's end (`pg_constraint`, through the
+/// relation's foreign key list and the syscache).
+unsafe fn trusted_fkey(heap: pg_sys::Oid, refd: pg_sys::Oid, fk: *mut pg_sys::ForeignKeyOptInfo) -> bool {
+    // SAFETY: the planner holds a lock on the table; relcache and syscache entries released.
+    unsafe {
+        let r = PgRelation::with_lock(heap, pg_sys::NoLock as pg_sys::LOCKMODE);
+        let n = (*fk).nkeys as usize;
+        for c in PgList::<pg_sys::ForeignKeyCacheInfo>::from_pg(pg_sys::RelationGetFKeyList(r.as_ptr())).iter_ptr() {
+            if (*c).confrelid != refd || (*c).nkeys as usize != n || (&(*c).conkey)[..n] != (&(*fk).conkey)[..n] || (&(*c).confkey)[..n] != (&(*fk).confkey)[..n] {
+                continue;
+            }
+            let t = pg_sys::SearchSysCache1(pg_sys::SysCacheIdentifier::CONSTROID as i32, pg_sys::Datum::from((*c).conoid));
+            if t.is_null() {
+                continue;
+            }
+            let h = (*t).t_data;
+            let form = h.cast::<u8>().add((*h).t_hoff as usize).cast::<pg_sys::FormData_pg_constraint>();
+            #[cfg(feature = "pg18")]
+            let enforced = (*form).conenforced;
+            #[cfg(not(feature = "pg18"))]
+            let enforced = true;
+            let ok = (*form).convalidated && !(*form).condeferrable && enforced;
+            pg_sys::ReleaseSysCache(t);
+            if ok {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -2218,6 +2329,9 @@ pub(crate) unsafe extern "C-unwind" fn explain(node: *mut pg_sys::CustomScanStat
         }
         if p.k > 0 {
             pg_sys::ExplainPropertyInteger(c"Limit Hint".as_ptr(), std::ptr::null(), p.k, es);
+        }
+        if p.k_hint > 0 {
+            pg_sys::ExplainPropertyInteger(c"Join Limit Hint".as_ptr(), std::ptr::null(), p.k_hint, es);
         }
         let unpushed = residual_reasons(&p.tree);
         if !unpushed.is_empty() {

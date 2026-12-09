@@ -3,6 +3,7 @@
 
 pub(crate) static ENABLE_READ_STREAM: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
 pub(crate) static ENABLE_INDEX_ONLY: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
+pub(crate) static ENABLE_JOIN_LIMIT_HINT: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
 
 /// Tests: heap pages read all-visible (index-only output in a transaction, where VACUUM can't set a
 /// bit): 1 every page, 2 the even-numbered ones; 0 the visibility map's bits.
@@ -24,6 +25,14 @@ pub(crate) fn register_gucs() {
         c"Returns covered columns from a bitbm25 index on all-visible heap pages, as an index-only scan does.",
         c"Off: every row is fetched from the heap. Postgres's enable_indexonlyscan must be on too.",
         &ENABLE_INDEX_ONLY,
+        pgrx::GucContext::Userset,
+        pgrx::GucFlags::default(),
+    );
+    pgrx::GucRegistry::define_bool_guc(
+        c"bitbm25.enable_join_limit_hint",
+        c"Sizes a bitbm25 ordered scan's first search by a LIMIT above inner joins on foreign keys.",
+        c"Off: below a join the scan's first search takes its default size.",
+        &ENABLE_JOIN_LIMIT_HINT,
         pgrx::GucContext::Userset,
         pgrx::GucFlags::default(),
     );
