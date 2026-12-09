@@ -127,9 +127,10 @@ laptop's counter, and what it doesn't:
   feature set's paths (no AVX-512), the same on both sides.
 - `rep`-prefixed string instructions count once per iteration under valgrind, once per instruction
   on hardware; memset and memcpy of large blocks weigh more here.
-- It is slow: 15 to 30 times the program's own time (about 150 million instructions a second per
-  core here, 4 at once on 4 vCPUs). The engine gate's or/top10 run (15.4G instructions) takes
-  about 100 s alone.
+- It is slow: 30 to 95 times the program's own CPU time, and valgrind runs a program's threads one
+  at a time. Measured here (user CPU, one run): engine or/count 0.58 s natively, 53.8 s under
+  callgrind (93 times); or/top10 1.8 s and about 100 s (55 times); phrase/count 48.6 s and about
+  27 min (about 33 times, with other jobs on the machine). With 4 vCPUs, `DET_JOBS=4` runs 4 at once.
 
 Checks: `seed_check` prints a different order on each plain run and one order under
 `LD_PRELOAD=fixseed.so` (also under valgrind and with detalloc). `DET_COUNTER=perf measure /bin/true`
@@ -170,7 +171,23 @@ python3 -I bench/det/gate-queries.py gate/corpus.txt gate/titles.txt 250000 300 
 
 ## A/A: the same binary on both sides
 
-TBD
+`piece-es-a`'s release `bench` against itself, through `ab.py` as the laptop's gate runs it: 6
+pairs, `REPS=60`, the empty-query open subtracted, the 250k segment built by `wave3`'s `bench`
+(`DET_JOBS=4`). Spread is (max − min) / median over a side's 6 runs.
+
+| Workload | Median A | Median B | B/A | Spread A / B |
+|---|---|---|---|---|
+| or/top10 | 15,427,255,492 | 15,427,255,132 | 1.00000 | 0.000007% / 0.000003% |
+| or/count | 6,003,608,093 | 6,003,608,023 | 1.00000 | 0.000019% / 0.000020% |
+| and/top10 | 7,354,244,772 | 7,354,244,283 | 1.00000 | 0.000015% / 0.000019% |
+| and/count | 3,870,785,564 | 3,870,785,515 | 1.00000 | 0.000031% / 0.000029% |
+| phrase/top10 | 19,314,910,018 | 19,314,909,435 | 1.00000 | 0.000008% / 0.000006% |
+| phrase/count | AAPC |
+| build 250k (2 pairs) | AABUILD |
+
+The laptop's hardware counter varies about ±0.1% run to run; callgrind varies by a few hundred
+to about a thousand instructions in billions, three to four orders of magnitude less. (What still
+varies is small: the environment's and the stack's layout, not the code path.)
 
 ## A/B: `wave3` (fd58fc6) against `piece-es-a` (b1ffea2)
 
