@@ -226,7 +226,22 @@ and the laptop's ledger records the same workload swinging on inlining before (`
 1.0124 against 0.9816). So on this workload the gate measures the target's code generation more
 than the change, and x86-64's verdict is not aarch64's.
 
-ABDETALLOC
+### Engine, fixseed plus detalloc
+
+The same runs with `LD_PRELOAD=fixseed.so:detalloc.so` (the laptop's `u2` ran its engine half
+under fixseed only).
+
+| Workload | B/A, detalloc | Spread A / B | B/A, fixseed (above) |
+|---|---|---|---|
+| or/top10 | **1.0105** | 0.000007% / 0.000003% | 1.0093 |
+| or/count | 1.0002 | 0.000017% / 0.000012% | 1.0002 |
+| and/top10 | 1.0014 | 0.000010% / 0.000013% | 1.0014 |
+| and/count | 1.0007 | 0.000045% / 0.000035% | 1.0007 |
+| phrase/top10 | 1.0007 | 0.000004% / 0.000005% | 1.0007 |
+| phrase/count (2 pairs) | 1.0004 | 0.0000000% / 0.0000000% | 1.0004 |
+
+The allocator moves or/top10 by 0.12 points and nothing else past the fourth decimal: the
+difference from the laptop is in the engine's code, not in malloc.
 
 ### bench_v2
 
@@ -234,4 +249,21 @@ ABV2
 
 ## Wall times
 
-TBD
+| Step | Wall time |
+|---|---|
+| Installs (rustup, cargo-pgrx, apt, Postgres 18 and 17) | about 18 min (table above) |
+| Corpus and query files (download and extraction) | about 5 min |
+| Release `bench` and `bench_v2` at both revisions | 192 s (fd58fc6), 100 s (b1ffea2, incremental) |
+| Engine suites | 3 min |
+| pgrx pg18 and pg17 (lint allowed) | 20.7 + 24.3 min |
+| `check.sh` from its install step, both versions, twice | 4.1 + 3.4 + 6.4 + 6.1 min |
+| A/A queries, 6 pairs (with warm-ups; the first five shared the machine with the suites) | or/top10 731 s, or/count 477 s, and/top10 339 s, and/count 234 s, phrase/top10 564 s, phrase/count 6,766 s: 2.5 h |
+| A/A build, 2 pairs | 1,494 s |
+| A/B queries, fixseed (phrase/count 2 pairs) | 2,547 s |
+| A/B build, 2 pairs | 1,373 s |
+| A/B queries, fixseed plus detalloc (phrase/count 2 pairs) | 2,531 s |
+| bench_v2, fixseed and fixseed plus detalloc, one run a side each, the four at once | V2TIME |
+
+The engine half of the gate as run here (A/B only, fixseed, phrase/count at 2 pairs, the build at
+2 pairs) took 65 minutes of wall time on 4 vCPUs; at the laptop's 6 pairs throughout it would be
+about 2 hours.
