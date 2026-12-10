@@ -62,8 +62,19 @@ impl Batches {
     /// leaf's value from its source and the score replayed over `tree`.
     pub(crate) unsafe fn new(heap: pg_sys::Relation, estate: *mut pg_sys::EState, sources: Vec<BatchSource>, tree: Option<Tree>) -> Batches {
         // SAFETY: the scan's open relations and executor state.
+        unsafe { Self::over(pg_sys::table_beginscan(heap, (*estate).es_snapshot, 0, std::ptr::null_mut()), heap, estate, sources, tree) }
+    }
+
+    /// `new` over Postgres's parallel heap scan `pscan` (spec §3): this participant's share of the
+    /// heap's blocks, under the snapshot the leader put there.
+    pub(crate) unsafe fn new_parallel(heap: pg_sys::Relation, estate: *mut pg_sys::EState, pscan: pg_sys::ParallelTableScanDesc, sources: Vec<BatchSource>, tree: Option<Tree>) -> Batches {
+        // SAFETY: the scan's open relations and executor state; `pscan` initialized by the leader.
+        unsafe { Self::over(pg_sys::table_beginscan_parallel(heap, pscan), heap, estate, sources, tree) }
+    }
+
+    unsafe fn over(scan: pg_sys::TableScanDesc, heap: pg_sys::Relation, estate: *mut pg_sys::EState, sources: Vec<BatchSource>, tree: Option<Tree>) -> Batches {
+        // SAFETY: as `new`.
         unsafe {
-            let scan = pg_sys::table_beginscan(heap, (*estate).es_snapshot, 0, std::ptr::null_mut());
             let slot = pg_sys::table_slot_create(heap, std::ptr::null_mut());
             let sources = sources
                 .into_iter()

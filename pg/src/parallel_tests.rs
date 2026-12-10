@@ -609,4 +609,66 @@ mod tests {
         assert_eq!(got, want);
         assert_eq!(got.len(), 5);
     }
+
+    // ---- Task B4: parallel matcher scans ----
+
+    /// A matcher scan (an OR with an uncovered column) in parallel: Postgres's parallel heap scan
+    /// deals the heap's blocks out, each batch scored with the leader's statistics; rows and score
+    /// bits equal the serial plan's, with and without the leader, and through a row-limited
+    /// execution (no DSM: a serial heap scan).
+    #[pg_test]
+    fn parallel_matcher_equals_serial() {
+        t_with_pending();
+        let q = "SELECT id, bitbm25.score(ctid) FROM t WHERE body ==> 'w1' OR note = 'x'";
+        let want = serial_id_scores(q);
+        let all: std::collections::HashMap<i32, u32> = want.iter().copied().collect();
+        assert!(want.len() > 400 && all.keys().any(|&id| id > 20000), "matches over every block and the pending rows: {}", want.len());
+        force_parallel(3);
+        let plan = plan_of(q);
+        assert!(plan.contains("Parallel Custom Scan (bitbm25)") && plan.contains("Mode: matcher"), "{plan}");
+        assert!(workers_launched(q) >= 1);
+        for lead in ["on", "off"] {
+            Spi::run(&format!("SET parallel_leader_participation = {lead}")).unwrap();
+            same(&format!("{q} (leader {lead})"), How::Set, &id_scores(q), &want, &all);
+        }
+        Spi::run("SET parallel_leader_participation = on").unwrap();
+        let top = format!("{q} ORDER BY bitbm25.score(ctid) DESC, id LIMIT 20");
+        assert!(plan_of(&top).contains("Mode: matcher"), "{}", plan_of(&top));
+        same(&top, How::Ordered, &id_scores(&top), &serial_id_scores(&top), &all);
+        let five = |c: &pgrx::spi::SpiClient| c.select(q, Some(5), &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap().to_bits())).collect::<Vec<_>>();
+        let got = Spi::connect(|c| five(&c));
+        same(&format!("{q} (5 rows, no DSM)"), How::Any, &got, &want[..5], &all);
+    }
+
+    /// The matcher with no shared state scans the whole heap in the leader; rescanned with a new
+    /// query text, its statistics are computed again.
+    #[pg_test]
+    fn parallel_matcher_no_dsa_and_rescan() {
+        t_table();
+        let q = "SELECT id, bitbm25.score(ctid) FROM t WHERE body ==> 'w2' OR note = 'x'";
+        let want = serial_id_scores(q);
+        let all: std::collections::HashMap<i32, u32> = want.iter().copied().collect();
+        crate::scan::exec::TEST_NO_DSA.store(true, std::sync::atomic::Ordering::Relaxed);
+        force_parallel(4);
+        let plan = plan_of(q);
+        assert!(plan.contains("Parallel Custom Scan (bitbm25)") && plan.contains("Mode: matcher"), "{plan}");
+        let got = id_scores(q);
+        crate::scan::exec::TEST_NO_DSA.store(false, std::sync::atomic::Ordering::Relaxed);
+        same(q, How::Set, &got, &want, &all);
+        // (o scanned by the leader alone, so the Gather is the subquery's, run once per row of o;
+        // OFFSET 0 keeps the scores' subquery from being pulled up into the aggregate's level,
+        // where B2 offers a scored scan no partial path)
+        Spi::run(
+            "CREATE TABLE qs (id int, q text); INSERT INTO qs VALUES (1, 'w1'), (2, 'w2 OR w3'), (3, 'w40');
+             CREATE TABLE o (id int, qid int) WITH (parallel_workers = 0); INSERT INTO o VALUES (1, 1), (2, 2), (3, 3); ANALYZE qs, o",
+        )
+        .unwrap();
+        let r = "SELECT o.id, (SELECT array_agg(s ORDER BY s) FROM (SELECT bitbm25.score(ctid) s FROM t WHERE body ==> (SELECT q FROM qs WHERE qs.id = o.qid) OR note = 'x' OFFSET 0) x)::text
+                 FROM o ORDER BY o.id";
+        let plan = plan_of(r);
+        assert!(plan.contains("Parallel Custom Scan (bitbm25)") && plan.contains("Mode: matcher"), "{plan}");
+        assert_eq!(rows(r), serial_rows(r));
+        let distinct: std::collections::HashSet<String> = rows(r).into_iter().collect();
+        assert_eq!(distinct.len(), 3, "three texts, three answers");
+    }
 }

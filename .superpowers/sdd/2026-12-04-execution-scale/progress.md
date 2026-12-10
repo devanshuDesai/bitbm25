@@ -1053,3 +1053,56 @@ Executor: inline, one session; tasks B1 and B5 only (lead ruling 14), then the i
 - `parallel_no_dsa` covers the row scan. The matcher's check is B4's.
 - Not covered by B3's tests: scoring variants or `explain_score` in a parallel scan (their
   rescoring through `RowAt::among`). The plan lists no such test.
+
+### B4: Parallel matcher scan
+
+- A matcher's chunk is `Shared`, then Postgres's `ParallelTableScanDesc`:
+  - `table_parallelscan_estimate` sizes it.
+  - `_initialize` runs in `InitializeDSM`; `parallelscan_reinitialize` runs in `ReInitializeDSM`.
+- Each participant runs `Batches::new_parallel` over `table_beginscan_parallel`, with one source
+  scored by the leader's statistics from the DSA. `Batches::new` and `new_parallel` share `over`.
+- A matcher's participants open the parts only to rescore. When it doesn't rescore, the pending part
+  is published by its range only.
+- Without DSM, or under `TEST_NO_DSA`, the leader runs the serial matcher over the whole heap, and
+  the workers, finding `ready` 0, return nothing.
+- `begin`'s refusal of a parallel-aware matcher is gone.
+- Tests: from the dev worktree's draft (3ab6273), with `pscan` and the matcher code from the
+  previous agent's B3+B4 draft.
+- **RED** (`b4-red18.log`): both tests failed on begin's refusal (`a parallel bitbm25 scan is not
+  supported yet`).
+- **GREEN:**
+  - `b4-green18.log`: `parallel_matcher_no_dsa_and_rescan` failed in its plan assertion. The plan
+    was a Gather Merge over `o`, and the bitbm25 scan was serial inside the SubPlan.
+    - The scores' subquery had been pulled up into the aggregate's level.
+    - There, B2's `bound_call_flattened` offers a scored scan no partial path (`hasAggs`), so the
+      planner put the workers on `o`.
+  - `b4-green18c.log`: both tests pass after the setup change below.
+  - Mutation check (`b4-mut18.log`): with `parallelscan_reinitialize` taken out of
+    `ReInitializeDSM`, the rescan test fails, because the second execution finds the heap's blocks
+    all handed out.
+  - `b4-green18d.log`: `parallel_tests` 17 of 17 on 18.
+  - `b4-green17.log`: 17 of 17 on 17.
+  - `b4-matcher18.log`: every `matcher` test on 18, 10 of 10 (`Batches::new` now goes through
+    `over`).
+- **Ruling (`parallel_matcher_no_dsa_and_rescan`'s query and setup, written when made):**
+  - What:
+    - The rescan query's scores subquery ends in `OFFSET 0`.
+    - `o` is created `WITH (parallel_workers = 0)`.
+    - The no-DSA part also asserts that its plan is `Parallel Custom Scan (bitbm25)` in `Mode:
+      matcher`.
+  - Why:
+    - Without the fence the subquery is flattened into the aggregate's level, and B2 offers no
+      partial path there, by design (R6).
+    - With `o` serial, the Gather is the subquery's, rescanned once per row of `o` with a new text.
+    - The plan assertion makes sure the no-DSA run went through a parallel plan.
+  - Cost if wrong: none. The query's answer is the same, and the test is stricter than the draft.
+- **Ruling (`parallel_matcher_equals_serial`'s row-limited run):**
+  - What: the plan's "through `client.select(q, Some(5), ..)` (no DSM: a serial `table_beginscan`)"
+    is checked as `How::Any`: 5 rows, none twice, each a match with its serial score.
+  - Why: an unordered LIMIT keeps whichever rows come first (spec §3 "Results"). On 17 that SPI
+    execution still runs in parallel, so which 5 rows come first isn't fixed.
+  - Cost if wrong: a wrong row with a right score among the 5 would pass. Every row's score is
+    checked against `all`.
+- **Ruling (`parallel_matcher_equals_serial`'s extra check):** the ordered top 20 (`ORDER BY score
+  DESC, id LIMIT 20`, `Mode: matcher`) equals the serial plan's in order. — The plan doesn't list
+  it; it adds a Gather above a matcher under a Sort and Limit. — Cost if wrong: none.

@@ -215,8 +215,9 @@ pub(super) struct Parallel {
     area: *mut pg_sys::dsa_area,
     /// The leader's parallel context (its launched workers, read at shutdown); null in a worker.
     pcxt: *mut pg_sys::ParallelContext,
-    /// The leader's descriptor, and its view as the participants read it, opened once: its
-    /// segments by their entries, the pending part from bytes (or none yet: `pending`).
+    /// The leader's descriptor, and its view as the participants read it, opened once (a
+    /// matcher's only when it rescores): its segments by their entries, the pending part from
+    /// bytes (or none yet: `pending`).
     desc: Option<Arc<Descriptor>>,
     view: Option<View>,
     /// The pending part built from the entries (`pending_kind` 2), once claimed or rescored.
@@ -304,10 +305,28 @@ unsafe fn inner_of<'a>(node: *mut pg_sys::CustomScanState) -> Option<&'a mut Inn
     unsafe { (*node.cast::<ScanState>()).inner.as_mut() }
 }
 
-/// The chunk.
+/// Where a matcher's parallel heap scan follows the chunk.
+const PSCAN_AT: usize = std::mem::size_of::<Shared>().next_multiple_of(8);
+
+fn pscan_of(sh: *mut Shared) -> pg_sys::ParallelTableScanDesc {
+    // SAFETY: within the chunk `estimate_dsm` sized for a matcher.
+    unsafe { sh.cast::<u8>().add(PSCAN_AT).cast() }
+}
+
+fn matcher(inner: &Inner) -> bool {
+    inner.private.mode == crate::scan::plan::Mode::Matcher
+}
+
+/// The chunk, and after it a matcher's `ParallelTableScanDesc`.
 #[pg_guard]
-pub(super) unsafe extern "C-unwind" fn estimate_dsm(_node: *mut pg_sys::CustomScanState, _pcxt: *mut pg_sys::ParallelContext) -> pg_sys::Size {
-    std::mem::size_of::<Shared>()
+pub(super) unsafe extern "C-unwind" fn estimate_dsm(node: *mut pg_sys::CustomScanState, _pcxt: *mut pg_sys::ParallelContext) -> pg_sys::Size {
+    // SAFETY: our node and its executor state.
+    unsafe {
+        match inner_of(node) {
+            Some(inner) if matcher(inner) => PSCAN_AT + pg_sys::table_parallelscan_estimate(inner.heap, (*inner.estate).es_snapshot),
+            _ => std::mem::size_of::<Shared>(),
+        }
+    }
 }
 
 /// The leader's view, values and statistics into the DSA area (R13), then `ready`. With no area
@@ -329,6 +348,9 @@ pub(super) unsafe extern "C-unwind" fn init_dsm(node: *mut pg_sys::CustomScanSta
         }
         let mut par = Parallel::new(sh, area, pcxt);
         publish(inner, &mut par);
+        if matcher(inner) {
+            pg_sys::table_parallelscan_initialize(inner.heap, pscan_of(sh), (*inner.estate).es_snapshot);
+        }
         inner.parallel = Some(Box::new(par));
         (*sh).ready.store(1, Release);
         crate::inject::injection_point(c"bitbm25-parallel-after-dsm");
@@ -347,10 +369,12 @@ unsafe fn publish(inner: &mut Inner, par: &mut Parallel) {
         let (head, tail) = full.pending_at;
         let r = PendingRef { head, tail, rows: full.pending.iter().map(|s| s.info().rows).sum(), bytes: 0 };
         let cap = crate::scale::PARALLEL_PENDING_BYTES.get().max(0) as usize;
+        // a matcher reads the parts only to rescore (its rows are the heap's)
+        let parts = !matcher(inner) || inner.private.scores.needs_execution();
         let mut bytes = Vec::new();
         let kind = if head == tail {
             0
-        } else if cap == 0 {
+        } else if cap == 0 || !parts {
             2
         } else {
             bytes = crate::view::pending_bytes(&rel, &r, &desc);
@@ -413,6 +437,10 @@ pub(super) unsafe extern "C-unwind" fn reinit_dsm(node: *mut pg_sys::CustomScanS
         (*sh).parts_next.store(0, Relaxed);
         (*sh).launched_done.store(0, Relaxed);
         DsmThreshold(sh).clear();
+        if matcher(inner) {
+            let heap = inner.heap;
+            (*(*heap).rd_tableam).parallelscan_reinitialize.expect("heap AM scans in parallel")(heap, pscan_of(sh));
+        }
         inner.values = None;
         let values = encode_values(inner.values());
         if values != par.values {
@@ -482,13 +510,14 @@ pub(super) unsafe fn start(inner: &mut Inner) {
         let rel = PgRelation::from_pg(inner.index);
         let worker = par.pcxt.is_null();
         let sh = par.shared;
+        let matcher = matcher(inner);
         let rescores = inner.private.scores.needs_execution();
         if par.desc.is_none() {
             par.desc = Some(Arc::new(Descriptor::decode(par.get((*sh).desc))));
             par.impure = par.get((*sh).impure).chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         }
         let desc = par.desc.clone().unwrap();
-        if par.view.is_none() {
+        if par.view.is_none() && (!matcher || rescores) {
             let entries = entries_from_bytes(par.get((*sh).entries));
             let source = if (*sh).pending_kind == 1 { PendingSource::Bytes(par.get((*sh).pending)) } else { PendingSource::None };
             par.view = Some(crate::view::open_entries(&rel, (*sh).incarnation, (*sh).generation, desc.clone(), entries, source));
@@ -517,15 +546,23 @@ pub(super) unsafe fn start(inner: &mut Inner) {
             // the policy over every part, as the serial scan's: its statistics, and each row's
             // location among them (`RowAt::among`)
             let whole = Search::in_schema(schema.clone(), par.all_parts(&rel), pred.clone()).unwrap_or_else(|e| texts.raise(e));
-            let mut s = inner.scoring_for(r, &whole, &desc, &schema, false);
+            let mut s = inner.scoring_for(r, &whole, &desc, &schema, matcher);
             if let Some(x) = s.explain.as_deref_mut() {
                 x.queries = texts.texts.iter().map(|t| t.0.clone()).collect();
             }
-            if s.rescore.is_some() && (!s.variants.is_empty() || s.explain.is_some() || !s.own_is_policy) {
+            if !matcher && s.rescore.is_some() && (!s.variants.is_empty() || s.explain.is_some() || !s.own_is_policy) {
                 rows = true;
                 s.located = Some(HashMap::new());
             }
             inner.scoring = Some(Box::new(s));
+        }
+        if matcher {
+            // the heap's blocks shared out by Postgres's parallel heap scan; each batch searched
+            // with the leader's statistics
+            let one = crate::scan::matcher::BatchSource { index: inner.index, desc, schema, pred, stats: par.stats.clone(), engine_idx: Vec::new() };
+            inner.parallel = Some(par);
+            inner.mode = Some(Mode::Matcher(Box::new(crate::scan::matcher::Batches::new_parallel(inner.heap, inner.estate, pscan_of(sh), vec![one], None))));
+            return;
         }
         par.exec = Some(PartExec { schema, pred, texts, rows });
         inner.parallel = Some(par);

@@ -714,12 +714,6 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
         if eflags & pg_sys::EXEC_FLAG_EXPLAIN_ONLY as i32 != 0 {
             return; // EXPLAIN without ANALYZE: nothing to open
         }
-        // planned (Task B2) before it executes (B4): `bitbm25.max_parallel_workers` is 0 until then
-        if (*cs).scan.plan.parallel_aware && private.mode == crate::scan::plan::Mode::Matcher {
-            crate::diag::Diag::new("query-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "a parallel bitbm25 scan is not supported yet")
-                .hint("SET bitbm25.max_parallel_workers = 0.")
-                .raise();
-        }
         let list = pgrx::PgList::<pg_sys::Expr>::from_pg((*cs).custom_exprs);
         let (mut exprs, mut types, mut carets) = (Vec::new(), Vec::new(), Vec::new());
         for e in list.iter_ptr() {
