@@ -27,7 +27,7 @@ pub(crate) struct ColumnData {
     vals: Arr<u8>,      // `PLAIN`: each row's value, encoded; else the packed elements
     sum_offs: Arr<u64>, // per block and one more, into `sums`
     sums: Arr<u8>,      // per block: NULL rows (u8), flags (u8), least value, greatest value
-    range: std::sync::OnceLock<Option<(Value<'static>, Value<'static>)>>, // see `range`
+    bounds: std::sync::OnceLock<Bounds>, // see `column_bounds`
     stride: usize, // every row's value this many bytes (a fixed-width kind, no NULL), else 0
     rows: usize,
     code: Option<Coded>, // the parsed layout of an encoded column
@@ -90,6 +90,18 @@ pub(crate) struct Summary {
     pub(crate) flags: u8,
     pub(crate) min: Value<'static>, // Null if the block has no non-NULL value
     pub(crate) max: Value<'static>,
+}
+
+/// A whole column's summary, from its blocks' (`ColumnData::column_bounds`).
+pub(crate) struct Bounds {
+    /// The least and greatest non-NULL value (of every element, for arrays) in Postgres's order;
+    /// None when no row holds one, for a range column (its summaries hold no order), and where
+    /// the summaries don't bound the values.
+    pub(crate) min_max: Option<(Value<'static>, Value<'static>)>,
+    /// The rows that are NULL.
+    pub(crate) nulls: usize,
+    /// Every block's flags.
+    pub(crate) flags: u8,
 }
 
 /// Whether `v` (not NULL) is a value of `kind`.
@@ -1020,7 +1032,7 @@ impl ColumnData {
             _ => 0,
         };
         let stride = if width != 0 && vals.len() == rows * width { width } else { 0 };
-        Ok(ColumnData { spec, impure, tags, offs, raw_offs, vals, sum_offs, sums, range: Default::default(), stride, rows, code, expanded: Default::default(), heads: Default::default() })
+        Ok(ColumnData { spec, impure, tags, offs, raw_offs, vals, sum_offs, sums, bounds: Default::default(), stride, rows, code, expanded: Default::default(), heads: Default::default() })
     }
 
     /// The bytes of item `i` (a row's value, a block's summary); empty if the offsets are corrupt.
@@ -1028,25 +1040,42 @@ impl ColumnData {
         offs.get(i..i + 2).and_then(|o| data.get(o[0] as usize..o[1] as usize)).unwrap_or(&[])
     }
 
-    /// The least and greatest values of the whole column, from its block summaries (once), when
-    /// no row is NULL and no array is empty or holds a NULL: else `None`.
-    pub(crate) fn range(&self) -> Option<&(Value<'static>, Value<'static>)> {
-        self.range
-            .get_or_init(|| {
-                let mut out: Option<(Value, Value)> = None;
-                for b in 0..self.sum_offs.len().saturating_sub(1) {
-                    let s = self.summary(b as u32);
-                    if s.nulls != 0 || s.flags & (HAS_EMPTY | HAS_NULL_ELEMENT) != 0 || s.min == Value::Null {
-                        return None;
-                    }
-                    out = Some(match out {
-                        None => (s.min, s.max),
-                        Some((lo, hi)) => (if pg_cmp(&s.min, &lo)?.is_lt() { s.min } else { lo }, if pg_cmp(&s.max, &hi)?.is_gt() { s.max } else { hi }),
-                    });
+    /// The whole column's `Bounds`, from its block summaries on first use (nothing is read at
+    /// open), then kept.
+    pub(crate) fn column_bounds(&self) -> &Bounds {
+        self.bounds.get_or_init(|| {
+            let mut out = Bounds { min_max: None, nulls: 0, flags: 0 };
+            // a range's summary holds no least or greatest value
+            let mut ordered = !matches!(self.spec.kind, ColumnKind::Range(_));
+            for b in 0..self.sum_offs.len().saturating_sub(1) {
+                let s = self.summary(b as u32);
+                out.nulls += s.nulls as usize;
+                out.flags |= s.flags;
+                if !ordered {
+                    continue;
                 }
-                out
-            })
-            .as_ref()
+                if s.min == Value::Null || s.max == Value::Null {
+                    // a block with no non-NULL value (or element); a summary that says otherwise
+                    // bounds nothing
+                    let rows = self.rows.saturating_sub(b << crate::seg::SHIFT).min(1 << crate::seg::SHIFT);
+                    if s.nulls as usize != rows && !(self.spec.multi && s.flags & (HAS_EMPTY | HAS_NULL_ELEMENT) != 0) {
+                        (ordered, out.min_max) = (false, None);
+                    }
+                    continue;
+                }
+                out.min_max = match out.min_max.take() {
+                    None => Some((s.min, s.max)),
+                    Some((lo, hi)) => match (pg_cmp(&s.min, &lo), pg_cmp(&s.max, &hi)) {
+                        (Some(l), Some(h)) => Some((if l.is_lt() { s.min } else { lo }, if h.is_gt() { s.max } else { hi })),
+                        _ => {
+                            ordered = false; // values that don't compare bound nothing
+                            None
+                        }
+                    },
+                };
+            }
+            out
+        })
     }
 
     pub(crate) fn rows(&self) -> usize {
