@@ -363,7 +363,7 @@ Commits: 807f049 `pg: Part A review fixes`; 8b2a14e (fix round 1) and cddd37d (f
     - fd58fc6 read 18.143M three times and 18.237M; e2 18.176M twice, 18.273M and 18.251M; u2 18.173M three times and 18.220M.
     - Minimum over minimum: e2 1.0018, u2 1.0017.
   - Neither count was over 1.005 in the gate's full runs: detalloc 1.0028 and 1.0023; fixseed N=3 ≤ 1.0026.
-- qs-atleast/3-of-8/count, decision 17's (b) at cddd37d (`work/mc/ftrace.sh`, `f-qs-atleast-e2.txt`): queued behind bench.lock when this section was committed; its result follows in the next ledger commit. cddd37d's change over u2 (whose trace matched) allocates nothing.
+- qs-atleast/3-of-8/count, decision 17's (b) at cddd37d (`work/mc/ftrace.sh`, `f-qs-atleast-e2.txt`): not run. It waited on bench.lock behind C4's fixseed run from 19:00 to 21:35 (load average about 50) and was stopped before the report. u2's trace matched the baseline but for chunk 1 (startup) and chunk 37 (above), and cddd37d changes nothing over u2 but one arm of `all_block`, which allocates nothing. Until the trace is run, this item's (b) rests on u2's. To run it: `sh /Volumes/ExternalData/gate-es/work/mc/ftrace.sh qs-atleast e2`, then compare `f-qs-atleast-e2.txt` with `f-qs-atleast-u2.txt` in the same directory.
 
 ### Verdict at cddd37d (fix round 2) against fd58fc6
 
