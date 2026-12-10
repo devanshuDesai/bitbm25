@@ -2139,3 +2139,18 @@ These override the plan text where they differ. Builders ledger each one they ap
     covered/keyword-in and qs-atleast/3-of-8/count, beside covered/two-keys/agg and
     covered/tag-any/top10. Once the cloud pilot's Linux counter is proven, gates also report an x86
     column beside the laptop's (the user: x86 is a further data point and a target).
+19. **x86-64 is a gate column, counted with callgrind in a cloud session (2026-12-10).** The cloud
+    pilot's Linux port of `bench/det` (branch `cloud-pilot`) counts x86-64 with callgrind. A part's
+    x86 ratio over 1.005 that the part causes is fixed, or ruled on as an aarch64 one would be;
+    x86 ratios compare x86 runs only. The pilot found fd58fc6 → b1ffea2 at 1.0093 on engine
+    or/top10 and 19 of 50 bench_v2 top10 workloads at 1.02–1.027 (the scalar `Lanes::any_reaching`
+    out of line in `ranked_block`). `piece-x86-lanes` (PR 4) adds an SSE `Lanes`; its aarch64
+    `__text` is byte-identical to 7262d7e, and its x86 count (`docs/x86-lanes.md`) is owed by a
+    cloud session the user starts.
+20. **Open item 4, the user's answer (2026-12-10): the markers ship `PARALLEL SAFE` unless D6
+    fails.** B2's planning gate after 964d2e7: our code 0.9973–1.0018 (markers off on both sides)
+    and 0.9995–1.0018 (on both sides); the markers alone 1.0024–1.0080, that is 590–2,118
+    instructions a statement on 237k–291k of planning, 6,385 on the join's 793k; 8 of 12 files over
+    1.005, none over 2%. D6 times the planning-heavy and join workloads with the markers on; if
+    either fails, B ships option (b), `bitbm25.parallel_markers(on boolean)` with the markers
+    `UNSAFE`.
