@@ -21,7 +21,9 @@ $node->safe_psql('postgres', q{
 	DELETE FROM a WHERE id % 5 = 0;
 });
 ok($node->poll_query_until('postgres', q{SELECT autovacuum_count > 0 FROM pg_stat_user_tables WHERE relname = 'a'}), 'autovacuum ran on the table');
-is($node->safe_psql('postgres', q{SELECT bitbm25.test_pending_rows('a_idx'::regclass)}), '0', 'its worker flushed the pending list');
+# the setup's statements commit one by one, so its first run may come before the late rows; only
+# autovacuum flushes them (nothing else writes or vacuums), so wait for that
+ok($node->poll_query_until('postgres', q{SELECT bitbm25.test_pending_rows('a_idx'::regclass) = 0}), 'its worker flushed the pending list');
 is($node->safe_psql('postgres', q{SELECT count(*) FROM a WHERE body ==> 'w1'}), $node->safe_psql('postgres', q{SELECT count(*) FROM a WHERE body LIKE 'w1 %' OR body LIKE '% w1'}), 'and the index answers exactly');
 $node->safe_psql('postgres', q{SELECT bitbm25.verify('a_idx'::regclass)});
 $node->stop;
