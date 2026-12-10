@@ -671,4 +671,30 @@ mod tests {
         let distinct: std::collections::HashSet<String> = rows(r).into_iter().collect();
         assert_eq!(distinct.len(), 3, "three texts, three answers");
     }
+
+    /// A matcher's participants build each heap row's index values: an index expression that
+    /// isn't parallel safe keeps it serial (as Postgres's own parallel index build checks), and
+    /// one marked safe lets it run in parallel.
+    #[pg_test]
+    fn parallel_matcher_unsafe_index_expression() {
+        Spi::run(
+            "CREATE FUNCTION tag(x int) RETURNS text IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN RETURN 'w' || x % 100; END $$;
+             CREATE TABLE u (id int PRIMARY KEY, body text, note text, n int);
+             INSERT INTO u SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100, CASE WHEN g % 50 = 0 THEN 'x' END, g FROM generate_series(1, 20000) g;
+             ANALYZE u;
+             CREATE INDEX u_idx ON u USING bitbm25 (body, (tag(n))) WITH (tokenizer = 'whitespace')",
+        )
+        .unwrap();
+        let q = "SELECT id, bitbm25.score(ctid) FROM u WHERE body ==> 'w1' OR note = 'x'";
+        let want = serial_id_scores(q);
+        let all: std::collections::HashMap<i32, u32> = want.iter().copied().collect();
+        force_parallel(4);
+        let plan = plan_of(q);
+        assert!(plan.contains("Mode: matcher") && !plan.contains("Parallel") && !plan.contains("Gather"), "{plan}");
+        same(q, How::Set, &id_scores(q), &want, &all);
+        Spi::run("ALTER FUNCTION tag(int) PARALLEL SAFE").unwrap();
+        let plan = plan_of(q);
+        assert!(plan.contains("Parallel Custom Scan (bitbm25)") && plan.contains("Mode: matcher"), "{plan}");
+        same(q, How::Set, &id_scores(q), &want, &all);
+    }
 }

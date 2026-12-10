@@ -1106,3 +1106,83 @@ Executor: inline, one session; tasks B1 and B5 only (lead ruling 14), then the i
 - **Ruling (`parallel_matcher_equals_serial`'s extra check):** the ordered top 20 (`ORDER BY score
   DESC, id LIMIT 20`, `Mode: matcher`) equals the serial plan's in order. — The plan doesn't list
   it; it adds a Gather above a matcher under a Sort and Limit. — Cost if wrong: none.
+
+### B6: TAP 040, the gate and review
+
+- **`t/040_parallel.pl`** is the previous agent's draft, with these additions and fixes:
+  - **The count check** (the lead's follow-up note). On `p`, built and analyzed but never vacuumed
+    (`relallvisible` 0, asserted), `count(*)` under the parallel settings plans `Custom Scan
+    (bitbm25 count)` with no Parallel or Gather node, and equals the serial plan's count.
+    - The count scan wins without VACUUM because 26d9a5e keeps it beside the partial paths.
+    - todo-b's old cause (no all-visible pages) is wrong, and the check doesn't rely on it.
+  - **(a)'s VACUUM loop** is read by psql from a file (`\i`).
+    - The draft sent its 2,000 rounds on psql's stdin. IPC::Run's pump then spun in the test process
+      (`b6-tap040-18.log`, stopped by hand after 7 minutes), and no query ran.
+    - The loop's statements are unchanged.
+  - **(c)'s statements** read `CREATE INDEX CONCURRENTLY c_idx ..`. The draft's `CREATE $how INDEX`
+    made `CREATE CONCURRENTLY INDEX`, a syntax error (`b6-tap040-18c.log`).
+- **Run 18:**
+  - `b6-tap040-18b.log` failed at (b)'s plan check. The fix is the Ruling below.
+  - `b6-tap040-18d.log`: 51 of 51 pass, `Result: PASS`.
+- **Ruling (TAP 040 (b)'s query, written when made):**
+  - What: the scored subquery inside (b)'s digest ends in `OFFSET 0`.
+  - Why: flattened into the digest's aggregate level, it gets no partial path from B2 (R6:
+    scores read under an aggregate). The query planned serially, so the leader never reached
+    `bitbm25-parallel-after-dsm`. With the fence, the scan sits below its own Gather, and the
+    rows and scores are unchanged.
+  - Cost if wrong: none. The answer is the same query's.
+- **Ruling (TAP 040 (d)'s NOTICE):**
+  - What: the plan says each build asserts `2 workers` in its NOTICE. (d)'s restarted build asserts
+    `0 workers`.
+  - Why: R16's restart reruns the build serially, `build_with(.., 0)`, and the NOTICE reports
+    that run. The parallel first run shows in the server log's `parallel-build-restarted` line,
+    asserted with the new path's name.
+  - Cost if wrong: (d) doesn't pin the first run's worker count. Every other build in 040 asserts
+    `2 workers`.
+- **Review (Step 4).** A fresh reviewer read Part B (1f486a1, 9a45c87, be84bb4..955e7b9, TAP 040,
+  the README) against spec §§2, 3 and 9. It found nothing blocking: one should-fix and six nits.
+  - **Fixed: the matcher's partial path never checked the index's expressions or predicate.**
+    - Each participant computes them for every heap row, through `FormIndexDatum` and the
+      predicate's qual. Planning's `consider_parallel` sees only the query's clauses.
+    - Now `index_parallel_safe` runs Postgres's `is_parallel_safe` under a zeroed planner root, as
+      `plan_create_index_workers` does. The query's root would answer from its `maxParallelHazard`,
+      which never saw the index.
+    - The check runs only when a worker is possible, so planning at `max_parallel_workers = 0`
+      doesn't change.
+    - Test `parallel_matcher_unsafe_index_expression`: an index on `(body, (tag(n)))`, where
+      `tag` is plpgsql and so PARALLEL UNSAFE by default and never inlined. The matcher must stay
+      serial and equal the serial rows. After `ALTER FUNCTION .. PARALLEL SAFE`, it must plan
+      `Parallel Custom Scan` and still be equal.
+    - RED `b6-unsafe-red18.log`: a Gather over a parallel matcher. GREEN `b6-unsafe-green18.log`:
+      `parallel_tests` 18 of 18.
+  - **Fixed in the README:**
+    - A row scan's worker cap is one fewer than its parts, and pending rows count as a part.
+    - "Aggregates" is now "the count and aggregate scans": unscored aggregates above a partial scan
+      may run in parallel.
+  - **Not changed, with reasons:**
+    - Three of the nits are B5's (9a45c87) and left for the lead:
+      - After a restart the summary NOTICE reports the serial rerun: 0 workers, and only its time.
+      - A restart doesn't stop the other participants early; they finish their share before the
+        leader discards it.
+      - An error in the leader can drop `TempDir` while workers still write. Files can then remain
+        in `pgsql_tmp` until the server restarts, and the next startup's temp-file sweep removes
+        them.
+    - "`reinit_dsm` allocates in query memory on every rescan" doesn't hold.
+      - Only the first rescan's evaluation lands in `es_query_cxt`, before the leader's `rescan`
+        creates `values_cxt`.
+      - After that, `reinit_dsm` evaluates into `values_cxt`, and `rescan` resets it.
+      - So the cost is one allocation, not one per rescan.
+    - The hand-rolled spinlock in `DsmThreshold` and a comment's order of shutdown calls were noted
+      by the reviewer, not counted as findings, and not changed.
+- **Suites (Step 2)**, on the tree committed with this section, in `/Volumes/ExternalData/esb-logs`:
+  - pg18 `./check.sh 18` (`b6-check18.log`): pgrx 647 of 647, isolation 10 of 10, TAP 563 tests,
+    `Result: PASS`. t/030, t/032 and t/033 are skipped: there is no `LEAD_PORT`.
+  - pg17 (`b6-check17.log`): pgrx 645 of 645, isolation 10 of 10, TAP 563, `Result: PASS`, the same
+    three skipped.
+  - Engine `cargo test` (`b6-engine.log`): 487 passed, 1 ignored.
+  - No timing failure in any of them.
+- **Gate (Step 3):** waits for the lead's go and the baseline.
+  - The choice: be84bb4, the scan half only, since B1 and B5 were gated against d1947c7 in 3da8c3c;
+    or wave4's 7262d7e, which includes B1 and B5.
+  - `bench/scale.py` (open-search-bench-es, not committed yet): `det-setup` adds `docs_eight`, and
+    `det-sql` writes 420 files. The 324 earlier files are byte-identical.

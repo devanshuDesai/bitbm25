@@ -433,6 +433,29 @@ by default this round:
 | `bitbm25.enable_join_limit_hint` | A `LIMIT` above a join to tables reached through validated, enforced, non-deferrable foreign keys over `NOT NULL` columns (so each row joins exactly once) sizes the scan's first batch for the limit | `Join Limit Hint: n` |
 | `bitbm25.enable_pending_reuse` | A backend keeps the segment it built of an index's pending rows; after more inserts it builds only the rows appended since, while the list's head and the index are unchanged | `Pending Rows Searched` |
 
+A single-index scan (rows in any order, a top k, a matcher) can run in parallel under Gather or
+Gather Merge. `bitbm25.max_parallel_workers` caps its workers under Postgres's
+`max_parallel_workers_per_gather` (-1: that setting alone); it is 0 by default this round, so no
+parallel scan is planned until it is set. A row scan plans at most one worker fewer than the index's
+parts (its segments, and its pending rows as one more), and a matcher scan as many as Postgres plans
+for the table's pages (none when an index expression or the index's predicate calls a function not
+marked `PARALLEL SAFE`: its participants compute them for each row), when the scan is expected to
+read at least `bitbm25.parallel_min_matches` (100,000) matches, or rows for a matcher. The leader
+opens the index once and passes its view (each segment by its place in the index), its statistics
+and its pending rows' segment (up to `bitbm25.parallel_pending_bytes`, 64 MB; a larger one is built
+by the participant that claims it) to the workers through the query's shared memory: every
+participant searches the leader's parts with the leader's statistics, whatever commits meanwhile, so
+a parallel answer is the serial one, rows and scores bit for bit. Rows equal on every key of an
+`ORDER BY` may come in another order, and a `LIMIT` inside such a tie may keep other tied rows: add
+a unique key to the `ORDER BY`. Under a `LIMIT` the participants share a threshold, raised only by
+rows that passed every filter. A matcher scan shares the table's blocks out through Postgres's
+parallel heap scan. A parallel scan reads its rows from the heap (no index-only output). The count
+and aggregate scans, `max_score`, several indexes, and scores read in a join or under an aggregate
+or window function of the scan's own query level run in one process (a subquery with `OFFSET 0`
+around the scored scan lets it run in parallel). `EXPLAIN (ANALYZE)` sums every participant's
+counters, or shows `Worker Engine Counters: not collected` when a worker was still running as the
+leader finished (under a `LIMIT`).
+
 `bitbm25.prewarm(index, mode => 'cache')` makes every segment's cache file ready (building a missing
 one from the index's pages) and reads it through, so the first query after a restart, a standby's
 promotion or a cache wipe maps its segments and builds none; `'all'` also reads the index's pages
@@ -511,7 +534,7 @@ a container's entrypoint) once it accepts connections.
   under every index, O(table)): the streamed forms (intersecting or uniting each index's
   postings), other indexes as bitmap sources, and early-stopping top-k across indexes are not
   built. One index over every column searched is the fast plan.
-- Heap tables only. Scans are single-threaded.
+- Heap tables only.
 - A partitioned table or an inheritance parent is refused by `==>`; search each partition (or
   `ONLY parent`) by name.
 - On a replica, a query that reads pages the primary has since reused, or a count that a merge

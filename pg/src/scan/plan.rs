@@ -598,7 +598,8 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             let all = (*rel).tuples.max(1.0);
             let lateral = if (*rel).lateral_relids.is_null() { std::ptr::null_mut() } else { pg_sys::get_baserel_parampathinfo(root, rel, (*rel).lateral_relids) };
             let matcher = Private { mode: Mode::Matcher, ..base };
-            let partial = (lateral.is_null() && workers_possible(rel)).then(|| matcher.clone());
+            // its participants build each row's index values and test the index's predicate
+            let partial = (lateral.is_null() && workers_possible(rel) && index_parallel_safe(index)).then(|| matcher.clone());
             add_path(rel, matcher, &built, std::ptr::null_mut(), all, (0.0, crate::scan::cost::matcher(rel)), lateral);
             if let Some(m) = partial {
                 add_partial_matcher(root, rel, m, &built);
@@ -1221,6 +1222,22 @@ unsafe fn make_path(rel: *mut pg_sys::RelOptInfo, private: Private, built: &crat
 unsafe fn workers_possible(rel: *mut pg_sys::RelOptInfo) -> bool {
     // SAFETY: the planner's relation.
     unsafe { (*rel).consider_parallel && crate::scale::worker_cap() > 0 }
+}
+
+/// The index's expressions and predicate are parallel safe, as `plan_create_index_workers` asks
+/// before a parallel build: `is_parallel_safe` under a planner state of its own, since the
+/// query's (whose `maxParallelHazard` never saw them) would pass them unread.
+unsafe fn index_parallel_safe(index: *mut pg_sys::IndexOptInfo) -> bool {
+    // SAFETY: zeroed planner nodes in the planner's memory, as plan_create_index_workers makes
+    // them; the index's planner copy of its expressions and predicate.
+    unsafe {
+        let glob = pg_sys::palloc0(std::mem::size_of::<pg_sys::PlannerGlobal>()).cast::<pg_sys::PlannerGlobal>();
+        (*glob).type_ = pg_sys::NodeTag::T_PlannerGlobal;
+        let root = pg_sys::palloc0(std::mem::size_of::<pg_sys::PlannerInfo>()).cast::<pg_sys::PlannerInfo>();
+        (*root).type_ = pg_sys::NodeTag::T_PlannerInfo;
+        (*root).glob = glob;
+        pg_sys::is_parallel_safe(root, (*index).indexprs.cast()) && pg_sys::is_parallel_safe(root, (*index).indpred.cast())
+    }
 }
 
 /// Whether `rel` may have partial paths (spec §3 "Paths", R6, R14): Postgres considers it for
