@@ -120,6 +120,10 @@ pub(crate) struct Private {
     /// LIMIT + OFFSET above inner joins on foreign keys (`join_limit_hint`, A7): it sizes the
     /// ordered cursor's first refill (`first`) and nothing else (`k` stays -1); -1 none.
     pub(crate) k_hint: i64,
+    /// The top parent table of a partition or inheritance child (spec §4), whose row-level
+    /// security and privileges govern what the scan's statistics may show; InvalidOid for a base
+    /// relation.
+    pub(crate) parent: pg_sys::Oid,
 }
 
 /// A column of an index-only scan's slot (A6, spec §6 "Index-only output").
@@ -183,6 +187,7 @@ impl Private {
             }
         }
         o.extend_from_slice(&self.k_hint.to_le_bytes());
+        o.extend_from_slice(&self.parent.to_u32().to_le_bytes());
         o.extend_from_slice(&(self.index_only.len() as u16).to_le_bytes());
         for c in &self.index_only {
             match c {
@@ -232,6 +237,7 @@ impl Private {
         let sources = (0..ns).map(|_| pg_sys::Oid::from(u32::from_le_bytes(take(4).try_into().unwrap()))).collect();
         let multi = (take(1)[0] == 1).then(|| crate::scan::multi::MultiPlan::decode(&mut |n| take(n).to_vec()));
         let k_hint = i64::from_le_bytes(take(8).try_into().unwrap());
+        let parent = pg_sys::Oid::from(u32::from_le_bytes(take(4).try_into().unwrap()));
         let ni = u16::from_le_bytes(take(2).try_into().unwrap());
         let index_only = (0..ni)
             .map(|_| match take(1)[0] {
@@ -243,7 +249,7 @@ impl Private {
             })
             .collect();
         let tree = Tree::decode(&b[at..]);
-        Private { index, mode, keys, key_names, k, first, scores, scan_key, agg_note, tree, sources, multi, index_only, k_hint }
+        Private { index, mode, keys, key_names, k, first, scores, scan_key, agg_note, tree, sources, multi, index_only, k_hint, parent }
     }
 
     /// A one-element list holding the encoding as a `bytea` Const.
@@ -461,13 +467,81 @@ fn count_filters(p: &PlanPred) -> usize {
     }
 }
 
-/// The hook's work for one base relation (called after any previous hook).
+/// The top parent's relid of an append-relation child (walking `append_rel_array`'s
+/// `parent_relid`); None for a base relation.
+pub(crate) unsafe fn top_parent(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> Option<pg_sys::Index> {
+    // SAFETY: the planner's arrays, indexed by relids below simple_rel_array_size.
+    unsafe {
+        if (*rel).reloptkind != pg_sys::RelOptKind::RELOPT_OTHER_MEMBER_REL || (*root).append_rel_array.is_null() {
+            return None;
+        }
+        let (mut relid, mut top) = ((*rel).relid, None);
+        // (each step goes up one level, so at most simple_rel_array_size steps)
+        for _ in 0..(*root).simple_rel_array_size {
+            let a = *(*root).append_rel_array.add(relid as usize);
+            if a.is_null() {
+                break;
+            }
+            relid = (*a).parent_relid;
+            top = Some(relid);
+        }
+        top
+    }
+}
+
+/// The table oid of `rel`'s top parent (`top_parent`), InvalidOid for a base relation.
+pub(crate) unsafe fn parent_oid(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> pg_sys::Oid {
+    // SAFETY: the planner's range table.
+    unsafe { top_parent(root, rel).map_or(pg_sys::InvalidOid, |t| (**(*root).simple_rte_array.add(t as usize)).relid) }
+}
+
+/// Whether security quals (row-level security, a security-barrier view) govern `rel`'s rows: its
+/// own RTE's, or a child's ancestors' (Postgres gives a child's RTE none: the parent's policies
+/// reach it as restrictions, whatever policies the child has of its own).
+pub(crate) unsafe fn secured(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> bool {
+    // SAFETY: the planner's arrays, as top_parent walks them.
+    unsafe {
+        let rte = |i: pg_sys::Index| *(*root).simple_rte_array.add(i as usize);
+        if !(*rte((*rel).relid)).securityQuals.is_null() {
+            return true;
+        }
+        if (*rel).reloptkind != pg_sys::RelOptKind::RELOPT_OTHER_MEMBER_REL || (*root).append_rel_array.is_null() {
+            return false;
+        }
+        let mut relid = (*rel).relid;
+        for _ in 0..(*root).simple_rel_array_size {
+            let a = *(*root).append_rel_array.add(relid as usize);
+            if a.is_null() {
+                break;
+            }
+            relid = (*a).parent_relid;
+            if !(*rte(relid)).securityQuals.is_null() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// The hook's work for one base relation or partition (called after any previous hook).
 pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, rte: *mut pg_sys::RangeTblEntry) {
     let Some(op) = match_operators() else { return };
     // SAFETY: the planner's structures for this relation, read as the planner leaves them.
     unsafe {
-        if (*rte).rtekind != pg_sys::RTEKind::RTE_RELATION || (*rel).reloptkind != pg_sys::RelOptKind::RELOPT_BASEREL {
+        // a partitioned table or an inheritance parent (`inh`, also an intermediate partitioned
+        // table): Postgres plans each child (below) and appends them; the parent's own index list
+        // reads no child's rows (a partitioned index has no storage). Children are planned only
+        // under a table parent (R37): a flattened UNION ALL arm can stand twice for one table.
+        if (*rte).rtekind != pg_sys::RTEKind::RTE_RELATION || (*rte).inh {
             return;
+        }
+        match (*rel).reloptkind {
+            pg_sys::RelOptKind::RELOPT_BASEREL => {}
+            pg_sys::RelOptKind::RELOPT_OTHER_MEMBER_REL => match top_parent(root, rel) {
+                Some(top) if (**(*root).simple_rte_array.add(top as usize)).rtekind == pg_sys::RTEKind::RTE_RELATION => {}
+                _ => return,
+            },
+            _ => return,
         }
         // a relation Postgres proved empty keeps its one empty path, as Postgres's own
         // set_rel_pathlist leaves it (nor are its pages in total_table_pages, which pricing a
@@ -507,11 +581,6 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             join_only_paths(root, rel, rte, op);
             filter_only_paths(root, rel, rte, op);
             return;
-        }
-        // (the parent's own index is no index of its children's rows, and a partitioned table's
-        // has no pages at all)
-        if (*rte).inh {
-            unsupported("==> on a partitioned table or an inheritance parent");
         }
         // (the scan would return every match, not the sample)
         if !(*rte).tablesample.is_null() {
@@ -567,7 +636,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         }
         let est = crate::scan::cost::estimate(root, rel, index, tree_restrictions(rel, &built.tree));
         mark("estimate");
-        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None, index_only: Vec::new(), k_hint: -1 };
+        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None, index_only: Vec::new(), k_hint: -1, parent: parent_oid(root, rel) };
         if PLANNER_WARNINGS.get() {
             for (text, rule) in residual_reasons(&built.tree) {
                 warn(|| format!("{text} is not pushed down: {}", rule.message()));
@@ -590,7 +659,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             // a non-leakproof function) — Codex r5 blocking 2
             // ponytail: refused; evaluating the security quals before FormIndexDatum would allow it
             // (a partial index's predicate too: the matcher tests it on every row)
-            if !(*rte).securityQuals.is_null() && (!(*index).indexprs.is_null() || !(*index).indpred.is_null()) {
+            if secured(root, rel) && (!(*index).indexprs.is_null() || !(*index).indpred.is_null()) {
                 unsupported("a matcher scan over an expression or partial index under row-level security");
             }
             warn(|| "the index can't narrow this query: a matcher scan tests every row".into());
@@ -826,6 +895,7 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             multi: None,
             index_only: Vec::new(),
             k_hint: -1,
+            parent: parent_oid(root, rel),
         };
         let indexes: Vec<*mut pg_sys::IndexOptInfo> = keep.iter().map(|&k| pool[k]).collect();
         let sel = |k: u8, form: &Form| crate::scan::cost::source_selectivity(root, rel, tree, &built.leaf_exprs, k, form, &sources, &costs);
@@ -854,7 +924,7 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         // review (RLS 1): a probe computes its source's index values from the candidate's heap
         // row before any qual runs, the security quals too: under a policy, no plan probes an
         // expression or partial index (the matcher's rule; scores are what probe)
-        if !(*rte).securityQuals.is_null() && base.score_used() {
+        if secured(root, rel) && base.score_used() {
             plans.retain(|m| m.probed(tree).iter().all(|&k| (*indexes[k as usize]).indexprs.is_null() && (*indexes[k as usize]).indpred.is_null()));
         }
         // beside one index and no filter source, a plan reading no bitmap is 0b's plan again (and
@@ -885,7 +955,8 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             (n > 0).then(|| (keys[..n].to_vec(), names[..n].to_vec(), l.into_pg()))
         };
         // an index a probe may compute values of under a policy (review RLS 1)
-        let plain = |k: u8| (*rte).securityQuals.is_null() || ((*indexes[k as usize]).indexprs.is_null() && (*indexes[k as usize]).indpred.is_null());
+        let guarded = secured(root, rel);
+        let plain = |k: u8| !guarded || ((*indexes[k as usize]).indexprs.is_null() && (*indexes[k as usize]).indpred.is_null());
         for mut m in plans {
             // the bitmaps this plan reads are its custom_paths, in source order
             let mut children = Vec::new();
@@ -927,7 +998,7 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
                 .raise();
         }
         // as the one-index matcher: index expressions would run on rows row-level security hides
-        if !(*rte).securityQuals.is_null() && indexes.iter().any(|&i| !(*i).indexprs.is_null() || !(*i).indpred.is_null()) {
+        if secured(root, rel) && indexes.iter().any(|&i| !(*i).indexprs.is_null() || !(*i).indpred.is_null()) {
             unsupported("a matcher scan over an expression or partial index under row-level security");
         }
         warn(|| format!("the ==> predicates need several bitbm25 indexes ({}): a matcher scan tests every row", names.join(", ")));
@@ -1101,7 +1172,7 @@ unsafe fn join_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelO
         let scores = bind_scores(root, rel, &built.tree, &desc);
         // as in set_rel_pathlist (review I1): no score that drops a join-bound leaf on another index
         let scores = if join_bound_indexes(rel).iter().all(|&o| o == (*index).indexoid) { scores } else { Default::default() };
-        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree, sources: Vec::new(), multi: None, index_only: Vec::new(), k_hint: -1 };
+        let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree, sources: Vec::new(), multi: None, index_only: Vec::new(), k_hint: -1, parent: parent_oid(root, rel) };
         param_paths(root, rel, index, &desc, op, &base);
     }
 }
@@ -1134,7 +1205,7 @@ unsafe fn filter_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Re
             (*(*root).glob).relationOids = pg_sys::lappend_oid((*(*root).glob).relationOids, (*i).indexoid);
             let est = crate::scan::cost::estimate(root, rel, i, tree_restrictions(rel, &built.tree));
             // (no score binding: with no ==> a score would be 0 or an error depending on the plan)
-            let base = Private { index: (*i).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores: Default::default(), scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None, index_only: Vec::new(), k_hint: -1 };
+            let base = Private { index: (*i).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores: Default::default(), scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None, index_only: Vec::new(), k_hint: -1, parent: parent_oid(root, rel) };
             add_path(rel, base.clone(), &built, std::ptr::null_mut(), (*rel).rows, crate::scan::cost::row_scan(&est, false, -1, false), std::ptr::null_mut());
             if let Some((keys, names, pathkeys)) = supported_pathkeys(root, rel, i, &desc) {
                 let mut p = Private { keys, key_names: names, k: limit_hint(root, &pathkeys), ..base };
@@ -2531,7 +2602,7 @@ pub(crate) unsafe extern "C-unwind" fn explain(node: *mut pg_sys::CustomScanStat
         // the counters, under ANALYZE on an instrumented node (A4)
         if (*es).analyze {
             if let Some((c, heap, indexes)) = super::exec::counters_of(node).or_else(|| super::count::counters_of(node)) {
-                super::exec::explain_counters(es, &c, heap, &indexes);
+                super::exec::explain_counters(es, &c, heap, p.parent, &indexes);
                 if super::exec::worker_counters_missing(node) {
                     pg_sys::ExplainPropertyText(c"Worker Engine Counters".as_ptr(), c"not collected".as_ptr(), es);
                 }

@@ -148,10 +148,10 @@ mod tests {
         assert_eq!(n, want);
     }
 
-    /// A partition is searched through its own index. The partitioned table is refused: its
-    /// index has no pages, and one scan's scores and counts don't span partitions yet.
-    #[pg_test(error = "==> on a partitioned table or an inheritance parent is not supported yet")]
-    fn partitioned_table() {
+    /// A partition is searched through its own index, and so is the partitioned table: each
+    /// partition through its own (Part C, C1).
+    #[pg_test]
+    fn partitioned_table_planned() {
         Spi::run("CREATE TABLE p (id int, body text) PARTITION BY RANGE (id)").unwrap();
         Spi::run("CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100); CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (100) TO (200)").unwrap();
         Spi::run("INSERT INTO p SELECT g, CASE WHEN g % 3 = 0 THEN 'apple ' ELSE 'pear ' END || g FROM generate_series(0, 199) g").unwrap();
@@ -160,12 +160,13 @@ mod tests {
         assert_eq!(n, 34);
         let top: i32 = Spi::get_one("SELECT id FROM p2 WHERE body ==> 'apple' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 1").unwrap().unwrap();
         assert!(top >= 100 && top % 3 == 0);
-        Spi::run("SELECT id FROM p WHERE body ==> 'apple'").unwrap();
+        let n: i64 = Spi::get_one("SELECT count(*) FROM (SELECT id FROM p WHERE body ==> 'apple' OFFSET 0) x").unwrap().unwrap();
+        assert_eq!(n, 67);
     }
 
-    /// An inheritance parent is refused too (its scan would leave out its children's rows);
-    /// `ONLY` searches the parent alone.
-    #[pg_test(error = "==> on a partitioned table or an inheritance parent is not supported yet")]
+    /// An inheritance parent's children are planned with their own indexes (C1): a child with
+    /// none raises operator-without-index naming it; `ONLY` searches the parent alone.
+    #[pg_test(error = "==> on kid.body needs a bitbm25 index on that column")]
     fn inheritance_parent() {
         setup();
         Spi::run("CREATE INDEX t_idx ON t USING bitbm25 (body); CREATE TABLE kid () INHERITS (t); INSERT INTO kid SELECT * FROM t").unwrap();

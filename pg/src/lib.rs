@@ -54,6 +54,8 @@ mod page;
 mod options_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod parallel_tests;
+#[cfg(any(test, feature = "pg_test"))]
+mod partition_tests;
 mod scale;
 #[cfg(any(test, feature = "pg_test"))]
 mod scale_build_tests;

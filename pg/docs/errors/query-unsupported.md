@@ -10,7 +10,7 @@
 
 ## Causes
 
-A query shape pg_bitbm25 doesn't plan yet: `==>` on a partitioned table or an inheritance parent, with `TABLESAMPLE`, in `INSERT ... ON CONFLICT`, or a matcher scan over an expression or partial index under row-level security.
+A query shape pg_bitbm25 doesn't plan yet: `==>` with `TABLESAMPLE`, in `INSERT ... ON CONFLICT`, or a matcher scan over an expression or partial index under row-level security.
 
 Query text from another table (`p.body ==> a.topics`) is not raised since query shape (piece 3): the planner binds such a `==>` to its index (`bitbm25.match_bound`), and every join plans.
 

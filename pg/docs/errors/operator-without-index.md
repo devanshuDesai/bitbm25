@@ -14,12 +14,15 @@
 
 `==>` is only answered by a bitbm25 index: the column has no bitbm25 index, a partial index doesn't cover the query, or `==>` was used outside the clauses an index scan answers.
 
+Over a partitioned table or an inheritance parent, each partition (or child) is searched through its own bitbm25 index, so every one the query doesn't prune needs one, as Postgres's partitioned indexes give it (`CREATE INDEX ON <parent> USING bitbm25 (..)`). The message names the partition without one: a partition attached after `CREATE INDEX ON ONLY <parent>` that never got its own, or an inheritance child (or the inheritance parent itself, whose own rows are searched through its own index).
+
 An index answers a `==>` in a `WHERE` clause or a join's `ON` clause. These shapes call the operator itself and raise `==> can only be used with a bitbm25 index scan` (0A000):
 
 - a select-list column: `SELECT p.body ==> a.topics FROM ..`;
 - `ORDER BY`, `GROUP BY`, `HAVING` or a window expression holding `==>`;
 - `RETURNING` of `INSERT`, `UPDATE` or `DELETE`, and a `MERGE` action's condition;
-- a `==>` in a correlated subquery that Postgres doesn't pull up, whose document column is the outer query's row (it reaches the subquery as a parameter, not a column an index covers).
+- a `==>` in a correlated subquery that Postgres doesn't pull up, whose document column is the outer query's row (it reaches the subquery as a parameter, not a column an index covers);
+- a `==>` over a `UNION ALL` whose arms Postgres flattens into the outer query, `SELECT .. FROM (SELECT id, body FROM t UNION ALL SELECT id, body FROM t) u WHERE u.body ==> ..` (one table can stand in two arms, and their scans couldn't be told apart).
 
 ## Diagnose
 
@@ -36,6 +39,14 @@ SELECT a.id, p.id,
        EXISTS (SELECT 1 FROM posts p2 WHERE p2.id = p.id AND p2.body ==> a.topics) AS matches
 FROM authors a, posts p;
 ```
+
+For a `UNION ALL`, put the `==>` in each arm's own `WHERE`: Postgres then plans each arm as a query of its own, searched through the index.
+
+```sql
+SELECT id FROM t WHERE body ==> 'w1' UNION ALL SELECT id FROM t WHERE body ==> 'w2';
+```
+
+For a partition without an index: `CREATE INDEX ON <partition> USING bitbm25 (<column>)` (with the parent index's definition), then `ALTER INDEX <parent index> ATTACH PARTITION <new index>`.
 
 ## Example
 

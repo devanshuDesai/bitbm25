@@ -188,6 +188,35 @@ unsafe fn selectivity(rel: *mut pg_sys::RelOptInfo, left: *mut pg_sys::Node, tex
     }
 }
 
+/// `may_see_stats` for a scan of `heap` read through its top parent `parent` (a partition or an
+/// inheritance child; InvalidOid: none): the parent's row-level security and privileges are what
+/// the query is checked against, its columns found by name (spec §4, R19).
+pub(crate) unsafe fn may_see_stats_through(heap: pg_sys::Oid, parent: pg_sys::Oid, attnos: &[i16]) -> bool {
+    // SAFETY: catalog checks for the current user.
+    unsafe {
+        if parent == pg_sys::InvalidOid {
+            return may_see_stats(heap, attnos);
+        }
+        may_see_stats(parent, &attnos.iter().map(|&a| parent_attno(heap, parent, a)).collect::<Vec<_>>())
+    }
+}
+
+/// Column `attno` of table `child` as its parent `parent`'s column of the same name (a partition's
+/// and an inheritance child's columns are their parent's, by name); 0 when there is none.
+unsafe fn parent_attno(child: pg_sys::Oid, parent: pg_sys::Oid, attno: i16) -> i16 {
+    // SAFETY: syscache lookups; the name is palloc'd.
+    unsafe {
+        if attno <= 0 {
+            return 0;
+        }
+        let name = pg_sys::get_attname(child, attno, true);
+        if name.is_null() {
+            return 0;
+        }
+        pg_sys::get_attnum(parent, name).max(0)
+    }
+}
+
 /// Whether the user may see statistics of table `heap`'s rows read through columns `attnos` (heap
 /// attribute numbers), by `stats_visible`'s rule where no `PlannerInfo` is at hand (EXPLAIN's
 /// engine counters, R19): row-level security not enabled for the user, and SELECT on the table or
@@ -208,15 +237,18 @@ pub(crate) unsafe fn may_see_stats(heap: pg_sys::Oid, attnos: &[i16]) -> bool {
 
 /// Whether the planner may use statistics of `rel`'s rows for `left`: no security quals on it,
 /// row-level security not enabled for the user, and SELECT on the table or on every column `left`
-/// reads (Postgres's own rule for its statistics, examine_variable's `acl_ok`).
+/// reads (Postgres's own rule for its statistics, examine_variable's `acl_ok`). A partition or an
+/// inheritance child is read through its top parent: no security quals on any ancestor, and the
+/// parent's row-level security and privileges, its columns found by name (spec §4).
 unsafe fn stats_visible(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, relid: i32, left: *mut pg_sys::Node) -> bool {
     // SAFETY: the planner's range table and catalog checks.
     unsafe {
         let rte = *(*root).simple_rte_array.add(relid as usize);
-        if rte.is_null() || (*rte).rtekind != pg_sys::RTEKind::RTE_RELATION || !(*rte).securityQuals.is_null() {
+        if rte.is_null() || (*rte).rtekind != pg_sys::RTEKind::RTE_RELATION || crate::scan::plan::secured(root, rel) {
             return false;
         }
-        let table = (*rte).relid;
+        let parent = crate::scan::plan::parent_oid(root, rel);
+        let table = if parent == pg_sys::InvalidOid { (*rte).relid } else { parent };
         let user = if (*rel).userid != pg_sys::InvalidOid { (*rel).userid } else { pg_sys::GetUserId() };
         if pg_sys::check_enable_rls(table, user, true) == pg_sys::CheckEnableRlsResult::RLS_ENABLED as i32 {
             return false;
@@ -234,6 +266,7 @@ unsafe fn stats_visible(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOpt
                 return any;
             }
             let attno = (col + pg_sys::FirstLowInvalidHeapAttributeNumber) as pg_sys::AttrNumber;
+            let attno = if parent == pg_sys::InvalidOid { attno } else { parent_attno((*rte).relid, parent, attno) };
             if attno <= 0 || pg_sys::pg_attribute_aclcheck(table, attno, user, pg_sys::ACL_SELECT as pg_sys::AclMode) != pg_sys::AclResult::ACLCHECK_OK {
                 return false;
             }

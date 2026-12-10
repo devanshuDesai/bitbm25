@@ -1248,3 +1248,55 @@ PGRX_HOME `pgrx-w2` (servers 29317/29318), rustup's rustc 1.100.0 (0ef1bc386). S
   - pg17 (`c0-check17.log`): pgrx 645 of 645, isolation 10 of 10, TAP 28 files / 563
     tests, `Result: PASS`, the same three skipped.
   - No timing failure.
+
+### C1: Partitioned tables: planning the children
+
+- **Tests first** (`pg/src/partition_tests.rs`, new): `partitions_plan_children`, `partition_pruning`
+  (also `enable_partition_pruning = off` with `constraint_exclusion = on`), `intermediate_partitioned`,
+  `inheritance_children_planned`, `union_all_arms_unchanged`, `children_filter_only_paths`,
+  `unindexed_partition_raises`, `count_over_partitions`, and `partition_row_security` (beyond the
+  plan, below); `plan_tests::partitioned_table` turned into `partitioned_table_planned`.
+- **RED** on pg18 with the implementation stashed (`c1-red18.log`): all 9 new tests failed — 7 on
+  0b's refusal `==> on a partitioned table or an inheritance parent is not supported yet`,
+  `children_filter_only_paths` on no filter-only path, `union_all_arms_unchanged` because its first
+  statement raised nothing (below) — and `partitioned_table_planned` failed on the refusal.
+- Ruling: `plan_tests::partitioned_table` becomes `partitioned_table_planned`: no `error` attribute,
+  and its last statement, `SELECT id FROM p WHERE body ==> 'apple'`, now asserts 67 rows (34 in p2,
+  33 in p1) — the plan's own turn of 0b's refusal, C1 retires it — cost if wrong: none; the old
+  error can't be kept once partitioned tables are planned.
+- Ruling: `plan_tests::inheritance_parent` (not named in the plan) now expects
+  `==> on kid.body needs a bitbm25 index on that column` (operator-without-index) instead of 0b's
+  refusal — its setup indexes the parent `t` and leaves the child `kid` unindexed, which under C1 is
+  the unindexed-child case the plan says raises operator-without-index naming the child; its `ONLY`
+  statement before the error is unchanged — cost if wrong: if a parent with an unindexed child
+  should still search the parent alone, this test would hide it; spec §4 says every unpruned
+  member needs its index, so it shouldn't.
+- Ruling: `union_all_arms_unchanged`'s refused statement is `SELECT id FROM (SELECT id, body FROM t
+  UNION ALL SELECT id, body FROM t) u WHERE body ==> 'w1'`, not the plan's `SELECT id FROM t WHERE
+  body ==> 'w1' UNION ALL SELECT id FROM t WHERE body ==> 'w2'`, and the plan's statement is asserted
+  to return both arms' rows (Append over two bitbm25 scans) — the RED run showed W3 already plans the
+  plan's statement: Postgres pulls up only qual-free arms (`is_safe_append_member`), so arms with
+  their own WHERE are planned as separate queries whose table is a base relation; the flattened
+  arms R37 is about only arise when the `==>` is outside the arms, and that shape raises
+  operator-without-index at W3 (checked by hand at `fe357ee`) — cost if wrong: none found; both
+  shapes are pinned at their W3 behaviour, plus the plan's `OFFSET 0` form.
+- Ruling: the plan's `inheritance_parent` is named `inheritance_children_planned` in
+  `partition_tests.rs` — pgrx's wrapper symbol collided with `plan_tests::inheritance_parent`
+  (`symbol inheritance_parent_wrapper is already defined`); no assertion changed — cost if wrong:
+  none.
+- Ruling: `partition_row_security` added beyond the plan — children's RTEs carry no
+  `securityQuals` (Postgres moves the parent's policies into each child's base restrictions), so
+  the matcher's RLS refusal and the statistics gate must consult the ancestors and the top parent's
+  policies and privileges; the test pins both under a role with SELECT on the parent only — cost if
+  wrong: a stricter gate than needed, never a leak.
+- **GREEN** on pg18 (`c1-green18.log`): the `partition` filter, 11 of 11 (the 9 new tests,
+  `partitioned_table_planned`, Functions' `review_partitioned_index_skipped`). The first build
+  failed to compile: the multi-index `Private` lacked `parent`.
+- Full pgrx suites with C1: pg18 (`c1-all18.log`) 656 of 656; pg17 (`c1-all17.log`) 654 of 654
+  (17 has two 18-only tests fewer, as at C0). No timing failure.
+- Design notes:
+  - `Private.parent` (the top parent's oid, encoded after `k_hint`) lets EXPLAIN's engine counters
+    and the estimate's statistics gate judge a child by its top parent's policies and privileges,
+    columns mapped by name (`may_see_stats_through`).
+  - `operator-without-index.md` gains the partition case, the flattened UNION ALL bullet and its fix
+    (the `==>` in each arm's own WHERE); `query-unsupported.md` drops the retired case.

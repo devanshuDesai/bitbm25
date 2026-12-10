@@ -400,7 +400,7 @@ impl Counting {
 /// `pg_stats`' rule (R19, `cost::may_see_stats` over the indexes' key columns): a user who may not
 /// see them gets `Engine Counters: hidden (row-level security)` instead; the heap and cache
 /// counters show as Postgres's own heap counters do.
-pub(crate) unsafe fn explain_counters(es: *mut pg_sys::ExplainState, c: &HostCounters, heap: pg_sys::Oid, indexes: &[pg_sys::Relation]) {
+pub(crate) unsafe fn explain_counters(es: *mut pg_sys::ExplainState, c: &HostCounters, heap: pg_sys::Oid, parent: pg_sys::Oid, indexes: &[pg_sys::Relation]) {
     // SAFETY: the caller's EXPLAIN state and open indexes.
     unsafe {
         let mut attnos = Vec::new();
@@ -409,7 +409,8 @@ pub(crate) unsafe fn explain_counters(es: *mut pg_sys::ExplainState, c: &HostCou
             attnos.extend_from_slice(std::slice::from_raw_parts((*i).indkey.values.as_ptr(), (*i).indnkeyatts as usize));
         }
         let int = |label: &std::ffi::CStr, v: u64| pg_sys::ExplainPropertyInteger(label.as_ptr(), std::ptr::null(), i64::try_from(v).unwrap_or(i64::MAX), es);
-        let visible = crate::scan::cost::may_see_stats(heap, &attnos);
+        // (a partition's scan: its top parent's rules, R19)
+        let visible = crate::scan::cost::may_see_stats_through(heap, parent, &attnos);
         if visible {
             let e = &c.engine;
             int(c"Segments", e.segments);
