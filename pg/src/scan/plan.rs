@@ -2334,7 +2334,9 @@ unsafe extern "C-unwind" fn plan_custom_path(
             l.into_pg().cast()
         };
         (*cs).custom_exprs = exprs.cast();
-        if let Some((out, scan_tlist, exprs)) = index_only_output(root, rel, &private, tlist, quals, exprs.cast()) {
+        // (a parallel scan fetches every row: its participants' index-only output is left for later)
+        let index_only = if (*best).path.parallel_aware { None } else { index_only_output(root, rel, &private, tlist, quals, exprs.cast()) };
+        if let Some((out, scan_tlist, exprs)) = index_only {
             private.index_only = out;
             (*cs).custom_scan_tlist = scan_tlist;
             (*cs).custom_exprs = exprs;
@@ -2513,6 +2515,9 @@ pub(crate) unsafe extern "C-unwind" fn explain(node: *mut pg_sys::CustomScanStat
         if (*es).analyze {
             if let Some((c, heap, indexes)) = super::exec::counters_of(node).or_else(|| super::count::counters_of(node)) {
                 super::exec::explain_counters(es, &c, heap, &indexes);
+                if super::exec::worker_counters_missing(node) {
+                    pg_sys::ExplainPropertyText(c"Worker Engine Counters".as_ptr(), c"not collected".as_ptr(), es);
+                }
             }
         }
     }

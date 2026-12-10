@@ -330,6 +330,37 @@ mod accessors {
         assert_eq!(n, 5);
     }
 
+    /// A parallel scan's participant searches one part at a time with the collection's statistics
+    /// (`with_stats`): its rows' locations, placed among every part (`RowAt::among`), read as the
+    /// whole search's do, and its tuples merge in the whole search's order (`SortTuple::cmp_in`).
+    #[test]
+    fn one_part_at_a_time() {
+        let s = typed_schema(8);
+        let parts = vec![typed_part(&s, 0..150), typed_part(&s, 150..300), typed_part(&s, 300..420)];
+        let whole = Search::new(parts.clone(), a()).unwrap();
+        let stats = whole.stats().unwrap();
+        let keys = vec![SortKey::Score];
+        let mut want = whole.clone().order(keys.clone()).unwrap().cursor_from(usize::MAX);
+        let mut want_rows = Vec::new();
+        while let Some(hit) = want.next() {
+            want_rows.push((hit.unwrap(), want.tuple().cloned().unwrap()));
+        }
+        let mut got = Vec::new();
+        for (i, p) in parts.iter().enumerate() {
+            let mut c = Search::new(vec![p.clone()], a()).unwrap().with_stats(stats.clone()).with_rows().order(keys.clone()).unwrap().cursor_from(usize::MAX);
+            while let Some(hit) = c.next() {
+                let h = hit.unwrap();
+                let at = c.row().unwrap().among(i as u32);
+                check(h.0, &whole.values_at(at, &ALL).unwrap(), &typed_row(h.0));
+                got.push((h, c.tuple().cloned().unwrap()));
+            }
+        }
+        got.sort_by(|x, y| x.1.cmp_in(&keys, &y.1));
+        assert_eq!(bits(&got.iter().map(|g| g.0).collect::<Vec<_>>()), bits(&want_rows.iter().map(|w| w.0).collect::<Vec<_>>()));
+        // no keys: the score order
+        assert!(got.windows(2).all(|w| w[0].1.cmp_in(&[], &w[1].1).is_lt()));
+    }
+
     #[test]
     fn locations_leave_answers() {
         let docs = oracle::corpus(5000, 7, 30);

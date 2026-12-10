@@ -429,6 +429,16 @@ pub struct RowAt {
     pub(crate) row: u32,
 }
 
+impl RowAt {
+    /// This row's place among more parts: a search over the parts from part `first` of them on
+    /// (a host searching a collection one part at a time, as a parallel scan's participant does)
+    /// placed it; this is where the search over them all places it, for reading or rescoring it
+    /// through that search.
+    pub fn among(self, first: u32) -> RowAt {
+        RowAt { part: first + self.part, row: self.row }
+    }
+}
+
 /// What a search read, for a host explaining a slow query (`Search::with_counters`): counted per
 /// segment and per block, never per row. A block counts once per pass that reads it: scored
 /// (its matching rows went to a ranking, a count or a visit; `rows_scored` adds them), skipped by a
@@ -1537,6 +1547,15 @@ pub(crate) fn cmp_values(a: &Value, b: &Value, desc: bool, nulls_first: bool) ->
             let o = value::pg_cmp(a, b).unwrap_or(Ordering::Equal);
             if desc { o.reverse() } else { o }
         }
+    }
+}
+
+impl SortTuple {
+    /// This row's place against `other`'s in a search's order under `keys` (`Search::order`'s; none:
+    /// score): each key in turn, score descending, then id ascending. Less sorts first. For a host
+    /// that merges cursors or keeps a threshold across processes.
+    pub fn cmp_in(&self, keys: &[SortKey], other: &SortTuple) -> Ordering {
+        cmp_tuples(if keys.is_empty() { &[SortKey::Score] } else { keys }, self, other)
     }
 }
 

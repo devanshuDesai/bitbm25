@@ -170,6 +170,17 @@ fn decode(b: &[u8]) -> Manifest {
     Manifest { segments, retired, free: i.pages() }
 }
 
+/// Segment entries in the manifest's own encoding: what a parallel scan's leader hands its
+/// workers, so each opens exactly the leader's segments and exclusions (R13).
+pub(crate) fn entries_to_bytes(e: &[SegmentEntry]) -> Vec<u8> {
+    encode(&Manifest { segments: e.to_vec(), ..Default::default() })
+}
+
+/// The entries `entries_to_bytes` wrote.
+pub(crate) fn entries_from_bytes(b: &[u8]) -> Vec<SegmentEntry> {
+    decode(b).segments
+}
+
 /// The manifest `meta` points at.
 pub(crate) fn read_manifest(rel: &PgRelation, meta: &Meta) -> Manifest {
     if meta.manifest.pages == 0 {

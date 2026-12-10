@@ -26,6 +26,10 @@ pub(crate) static MAX_PARALLEL_WORKERS: pgrx::GucSetting<i32> = pgrx::GucSetting
 /// read for a parallel plan to be offered.
 pub(crate) static PARALLEL_MIN_MATCHES: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(100_000);
 
+/// `bitbm25.parallel_pending_bytes`: the largest pending-rows segment a parallel scan's leader
+/// builds for its workers (R13); a larger one is built from the list by the worker that claims it.
+pub(crate) static PARALLEL_PENDING_BYTES: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(64 << 20);
+
 /// The workers a bitbm25 scan may plan: `max_parallel_workers_per_gather`, capped by
 /// `bitbm25.max_parallel_workers` unless that is -1.
 pub(crate) fn worker_cap() -> i32 {
@@ -105,6 +109,16 @@ pub(crate) fn register_gucs() {
         i32::MAX,
         pgrx::GucContext::Userset,
         pgrx::GucFlags::default(),
+    );
+    pgrx::GucRegistry::define_int_guc(
+        c"bitbm25.parallel_pending_bytes",
+        c"Sets the largest segment of pending rows a parallel bitbm25 scan's leader builds for its workers.",
+        c"A larger one is built from the pending list by the worker that claims it.",
+        &PARALLEL_PENDING_BYTES,
+        0,
+        (1 << 30) - 1,
+        pgrx::GucContext::Userset,
+        pgrx::GucFlags::UNIT_BYTE,
     );
     pgrx::GucRegistry::define_bool_guc(
         c"bitbm25.enable_parallel_build",

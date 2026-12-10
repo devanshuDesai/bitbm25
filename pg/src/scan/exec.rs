@@ -16,6 +16,12 @@ use crate::descriptor::Descriptor;
 use crate::scan::plan::Private;
 use crate::scan::pred::LeafTarget;
 
+mod parallel;
+
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) use parallel::TEST_NO_DSA;
+use parallel::Rows;
+
 pub(crate) static mut EXEC_METHODS: pg_sys::CustomExecMethods = pg_sys::CustomExecMethods {
     CustomName: c"bitbm25".as_ptr(),
     BeginCustomScan: Some(begin),
@@ -24,11 +30,11 @@ pub(crate) static mut EXEC_METHODS: pg_sys::CustomExecMethods = pg_sys::CustomEx
     ReScanCustomScan: Some(rescan),
     MarkPosCustomScan: None,
     RestrPosCustomScan: None,
-    EstimateDSMCustomScan: None,
-    InitializeDSMCustomScan: None,
-    ReInitializeDSMCustomScan: None,
-    InitializeWorkerCustomScan: None,
-    ShutdownCustomScan: None,
+    EstimateDSMCustomScan: Some(parallel::estimate_dsm),
+    InitializeDSMCustomScan: Some(parallel::init_dsm),
+    ReInitializeDSMCustomScan: Some(parallel::reinit_dsm),
+    InitializeWorkerCustomScan: Some(parallel::init_worker),
+    ShutdownCustomScan: Some(parallel::shutdown),
     ExplainCustomScan: Some(crate::scan::plan::explain),
 };
 
@@ -42,6 +48,8 @@ pub(crate) struct ScanState {
 enum Mode {
     /// In the order's sort keys (or best first): the cursor, kept in the scan's state.
     Ordered(Cursor),
+    /// A parallel participant's ordered rows: its parts' cursors merged.
+    Merged(Box<parallel::Merged>),
     /// Every match, sorted by id (heap order), with its score and its leaves' values.
     Sorted(std::vec::IntoIter<(u64, f32, Vec<Truth>)>),
     /// Every heap row, in batches searched in memory (the tree admits every row).
@@ -332,6 +340,11 @@ impl Counting {
         self.0.borrow_mut().done.pending_rows += view.pending.iter().map(|s| s.info().rows).sum::<u64>();
     }
 
+    /// A parallel scan's pending part searched.
+    fn pending_part(&self, part: &bitbm25::Part) {
+        self.0.borrow_mut().done.pending_rows += part.segment.info().rows;
+    }
+
     /// The row `id` fetched from the heap.
     pub(crate) fn fetch(&self, id: u64) {
         let mut t = self.0.borrow_mut();
@@ -428,9 +441,20 @@ pub(crate) unsafe fn counters_of(node: *mut pg_sys::CustomScanState) -> Option<(
             return None;
         }
         let inner = (*node.cast::<ScanState>()).inner;
-        let c = inner.as_ref()?.counting.as_ref()?.read();
+        let mut c = inner.as_ref()?.counting.as_ref()?.read();
+        // a parallel scan's: the leader's and its workers' (when every launched one added its own)
+        if let Some(Some(w)) = (*inner).parallel.as_ref().and_then(|p| p.workers) {
+            c = parallel::add_counters(c, &w);
+        }
         Some((c, (*(*inner).heap).rd_id, std::iter::once((*inner).index).chain((*inner).sources.iter().copied()).collect()))
     }
+}
+
+/// Whether `node` is a parallel row scan's leader whose workers' counters were not all added when
+/// it shut down (a LIMIT above stopped it while they ran): `Worker Engine Counters: not collected`.
+pub(crate) unsafe fn worker_counters_missing(node: *mut pg_sys::CustomScanState) -> bool {
+    // SAFETY: a scan node of ours, as `counters_of`.
+    unsafe { std::ptr::eq((*node).methods, &raw const EXEC_METHODS) && (*node.cast::<ScanState>()).inner.as_ref().and_then(|i| i.parallel.as_ref()).is_some_and(|p| matches!(p.workers, Some(None))) }
 }
 
 pub(crate) struct Inner {
@@ -499,6 +523,9 @@ pub(crate) struct Inner {
     stream: Option<HeapStream>,
     /// Index-only output (A6; None: the heap's tuple in the scan's slot).
     index_only: Option<Box<IndexOnly>>,
+    /// A parallel scan's participant (spec §3), from its DSM callbacks (None: serial, also a
+    /// parallel-aware scan Postgres runs with no DSM).
+    parallel: Option<Box<parallel::Parallel>>,
 }
 
 /// Part B's scoring for one execution (spec "How it runs", "`max_score`"): the policy's
@@ -687,8 +714,8 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
         if eflags & pg_sys::EXEC_FLAG_EXPLAIN_ONLY as i32 != 0 {
             return; // EXPLAIN without ANALYZE: nothing to open
         }
-        // planned (Task B2) before it executes (B3): `bitbm25.max_parallel_workers` is 0 until then
-        if (*cs).scan.plan.parallel_aware {
+        // planned (Task B2) before it executes (B4): `bitbm25.max_parallel_workers` is 0 until then
+        if (*cs).scan.plan.parallel_aware && private.mode == crate::scan::plan::Mode::Matcher {
             crate::diag::Diag::new("query-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "a parallel bitbm25 scan is not supported yet")
                 .hint("SET bitbm25.max_parallel_workers = 0.")
                 .raise();
@@ -762,6 +789,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
             counting: None,
             stream: None,
             index_only,
+            parallel: None,
         }));
         (*s).inner = inner;
         (*&raw mut SCANS).push((inner, (*estate).es_query_cxt));
@@ -1095,34 +1123,44 @@ impl Inner {
     }
 }
 
+/// Up to `n` rows from `c` into the batch: with a read stream, only those `c` holds (a
+/// read-ahead never forces a refill).
+#[inline(always)]
+fn take_batch<R: Rows>(c: &mut R, b: &mut Batch, mut n: usize, stream: bool, want_leaves: bool) {
+    if stream {
+        n = n.min(c.buffered().max(1));
+    }
+    while b.rows.len() < n {
+        pgrx::check_for_interrupts();
+        let Some(h) = c.next_row() else { break };
+        let (id, score) = h.unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
+        let leaves = if want_leaves { c.leaves().to_vec() } else { Vec::new() };
+        b.rows.push(BatchRow { id, score, leaves, at: c.row(), from_index: false });
+    }
+    #[cfg(any(test, feature = "pg_test"))]
+    CURSOR_PASSES.store(c.passes() as u64, Relaxed);
+}
+
 impl Inner {
     /// Takes the next batch from the ordered cursor and reads its pages ahead; false when the
     /// cursor has no more rows. (Once a batch: kept out of `next`, whose every row of every mode
     /// it would otherwise slow, inlined there: +1.3% on an unordered scan's count.)
     #[inline(never)]
     unsafe fn refill(&mut self, want_leaves: bool) -> bool {
-        let Some(Mode::Ordered(c)) = &mut self.mode else { unreachable!("an ordered scan") };
         let b = &mut self.batch;
         if b.distance == 0 {
             (b.distance, b.cap, b.taken, b.passed) = (1, crate::scan::cost::batch_cap(), 0, 0);
         }
         b.rows.clear();
         b.pos = 0;
-        let mut n = b.distance.min(b.wanted(self.private.k, self.private.first));
-        if self.stream.is_some() {
-            // read ahead only over the hits the cursor holds: a read-ahead never forces a refill
-            n = n.min(c.buffered().max(1));
-        }
-        while b.rows.len() < n {
-            pgrx::check_for_interrupts();
-            let Some(h) = c.next() else { break };
-            let (id, score) = h.unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
-            let leaves = if want_leaves { c.leaves().to_vec() } else { Vec::new() };
-            b.rows.push(BatchRow { id, score, leaves, at: c.row(), from_index: false });
+        let n = b.distance.min(b.wanted(self.private.k, self.private.first));
+        let stream = self.stream.is_some();
+        match &mut self.mode {
+            Some(Mode::Ordered(c)) => take_batch(c, b, n, stream, want_leaves),
+            Some(Mode::Merged(m)) => take_batch(&mut **m, b, n, stream, want_leaves),
+            _ => unreachable!("an ordered scan"),
         }
         b.taken += b.rows.len();
-        #[cfg(any(test, feature = "pg_test"))]
-        CURSOR_PASSES.store(c.passes() as u64, Relaxed);
         if let Some(io) = self.index_only.as_deref_mut().filter(|io| !io.stale) {
             // the batch's bits, then the generation once (R9)
             let mut any = false;
@@ -1801,6 +1839,10 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
                 marks.push((name, t.elapsed().as_micros()));
             }
         };
+        if inner.parallel.is_some() {
+            parallel::start(inner);
+            return;
+        }
         inner.values();
         mark("values");
         // the view kept across rescans while the index is unchanged (a LATERAL's inner scan)
@@ -2136,7 +2178,7 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
                 c.files_since(files);
             }
             inner.stream = match &inner.mode {
-                Some(Mode::Ordered(_)) => HeapStream::open((*ss).ss_currentRelation),
+                Some(Mode::Ordered(_) | Mode::Merged(_)) => HeapStream::open((*ss).ss_currentRelation),
                 Some(Mode::Sorted(it)) => HeapStream::open((*ss).ss_currentRelation).map(|mut hs| {
                     let from_index = inner.index_only.as_ref().map(|io| &io.at);
                     hs.queue(it.as_slice().iter().map(|h| h.0).filter(|id| !from_index.is_some_and(|m| m.contains_key(id))));
@@ -2161,7 +2203,7 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
             let hit = match inner.mode.as_mut().unwrap() {
                 // an ordered scan's next row comes from its batch (taken from the cursor ahead of
                 // it); a batch of one has no page read ahead, so its fetch moves the look-ahead
-                Mode::Ordered(_) => inner.next_batched(want_leaves).map(|(id, score, leaves, row, index)| {
+                Mode::Ordered(_) | Mode::Merged(_) => inner.next_batched(want_leaves).map(|(id, score, leaves, row, index)| {
                     (at, alone) = (row, inner.batch.rows.len() == 1);
                     from_index = row.filter(|_| index);
                     (id, score, leaves)
@@ -2177,6 +2219,10 @@ unsafe extern "C-unwind" fn next(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tup
                 },
             };
             let Some((id, score, leaves)) = hit else {
+                // a parallel participant's part spent: its next one's rows
+                if inner.parallel.is_some() && parallel::next_part(inner) {
+                    continue;
+                }
                 return pg_sys::ExecClearTuple(slot);
             };
             let mut tid = unpack(id);
@@ -2322,7 +2368,7 @@ unsafe extern "C-unwind" fn exec(node: *mut pg_sys::CustomScanState) -> *mut pg_
         if let (Some(m), Some((id, s))) = (&mut inner.above, inner.last) {
             m.insert(id, s);
         }
-        if let Some(Mode::Ordered(_)) = inner.mode {
+        if let Some(Mode::Ordered(_) | Mode::Merged(_)) = inner.mode {
             inner.batch.passed += 1;
         }
         if inner.scoring.as_ref().is_some_and(|s| !s.variants.is_empty() || s.explain.is_some()) {
@@ -2333,6 +2379,13 @@ unsafe extern "C-unwind" fn exec(node: *mut pg_sys::CustomScanState) -> *mut pg_
         if let (Some(th), Some((id, _)), Some(Mode::Ordered(c))) = (&inner.threshold, inner.last, &inner.mode) {
             if inner.accepted.insert(id) && inner.accepted.len() as i64 == inner.private.k {
                 *th.0.lock().unwrap() = c.tuple().cloned();
+            }
+        } else if let (Some((id, _)), Some(Mode::Merged(m))) = (inner.last, &inner.mode) {
+            // a parallel participant's, shared (spec §3): never from a row MVCC or a qual rejected
+            if inner.private.k > 0 && inner.accepted.insert(id) && inner.accepted.len() as i64 == inner.private.k {
+                if let Some(t) = m.tuple() {
+                    parallel::raise_threshold(inner, t);
+                }
             }
         }
         slot

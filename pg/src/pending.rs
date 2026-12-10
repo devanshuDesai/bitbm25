@@ -218,6 +218,13 @@ pub(crate) fn read_pending(index: &PgRelation, r: &PendingRef) -> Vec<(u64, bitb
     decode_rows(index, &desc, &scan(index, r).rows)
 }
 
+/// The entries between `r`'s head and tail decoded under `desc` (a parallel scan's leader's), not
+/// the current metapage's: a descriptor published since (a new jsonb path) names no path these
+/// entries use, all appended before the leader read the list.
+pub(crate) fn read_pending_under(index: &PgRelation, r: &PendingRef, desc: &crate::descriptor::Descriptor) -> Vec<(u64, bitbm25::SchemaId, OwnedRow)> {
+    decode_rows(index, desc, &scan(index, r).rows)
+}
+
 /// The overflow chains of the entries between `r`'s head and tail (tests).
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) fn overflow_chains(index: &PgRelation, r: &PendingRef) -> Vec<ChainRef> {

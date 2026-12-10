@@ -972,3 +972,84 @@ Executor: inline, one session; tasks B1 and B5 only (lead ruling 14), then the i
     planning of 237k to 291k, and 6,385 on the join's 793k. It is under 2%. Option (a)'s whole
     cost is 1.0014 to 1.0089, and 8 of 12 files are over 1.005.
   - Open item 4: the user's decision. The markers stay SAFE provisionally (lead).
+
+### B3: Parallel row scans
+
+- Picked up from the previous agent's stash ("B3 wip on 2c573e6"), which held the row-scan code with
+  B4's matcher parts split off.
+  - Popping it conflicted in `partial_paths_withheld`'s count check. `26d9a5e`'s strict check stays:
+    count(*) takes `Custom Scan (bitbm25 count)` under `force_parallel(4)`.
+  - That check's `check(..)` already runs the query and compares it with the serial answer, which
+    is the B3 part the stash added (`rows(count) == serial_rows(count)`). Nothing more is added
+    there.
+- The stash had never been compiled. One type error: `varsize_any` takes a `*mut c_void`.
+- **RED**, with B3's tests on 964d2e7's code plus a stub `TEST_NO_DSA`:
+  - `b3-red18.log`: 9 of B3's 9 tests failed, and B2's 6 passed. Seven failed on the interim
+    refusal (`a parallel bitbm25 scan is not supported yet`). `parallel_pending_from_entries`
+    failed on the unknown `bitbm25.parallel_pending_bytes`.
+  - `parallel_equals_serial` failed for the wrong reason: `phrase-needs-positions` in its serial
+    part, since `t`'s index stores no positions. Its three phrase queries need them. The test now
+    builds `t` with `positions = true` (`t_table_with`), the 30 queries unchanged. Rerun
+    (`b3-red18b.log`): it fails on the refusal.
+  - Engine (`b3-eng-red.log`): `one_part_at_a_time` doesn't compile without `RowAt::among` and
+    `SortTuple::cmp_in`.
+- **GREEN:**
+  - `b3-green18.log`: `parallel_scores_above_gather_merge` failed in the test itself: `score * 2`
+    is double precision, and the helper read a real. It now compares that query's (id, float8 bits)
+    with the serial plan's as sets, of `w1`'s every match.
+  - `b3-green18b.log`: `parallel_tests` 15 of 15 on 18.
+  - `b3-green17.log`: 15 of 15 on 17.
+  - Engine `--test execution_scale` (`b3-eng-green.log`): 15 of 15.
+- **Ruling (`parallel_equals_serial`'s LIMIT shapes):**
+  - What: the plan says each answer equals the serial one "as sets of (id, score bits)".
+    - For `ORDER BY score DESC LIMIT 10` the test checks the same multiset of score bits, as many
+      rows, none twice, and each row a match with its serial score.
+    - For `LIMIT 100` with no order it checks as many rows, none twice, each a match with its
+      serial score.
+  - Why: spec §3 "Results". A LIMIT cut inside a tie may keep other tied rows. Unordered parallel
+    output has no order, so which 100 rows an unordered LIMIT keeps isn't determined (serial keeps
+    the first 100 in heap order). Set equality would fail correct answers.
+  - Cost if wrong: a parallel top 10 that kept a wrong row with exactly a tied row's score would
+    pass. That is the tie the spec allows.
+- **Ruling (`parallel_rescan`'s query):**
+  - What: the plan has `generate_series(1, 3) g, (SELECT id .. LIMIT 5) q`. The test has
+    `LATERAL (SELECT bitbm25.score(ctid) s .. ORDER BY s DESC LIMIT g + 2)`, compares scores, and
+    asserts 3 + 4 + 5 rows.
+  - Why: on 26d9a5e's install (gate-esb2, the test's table and settings), the plan's form puts the
+    5-row Limit over the Gather Merge on the nested loop's outer side and rescans the Function Scan.
+    The Gather Merge never runs twice, so `ReInitializeDSM` never runs. The LATERAL form puts it
+    inside, run once per g, and 3 + 4 + 5 rows prove three executions with three bounds. Scores,
+    not ids, because a tie at the limit may keep other ids.
+  - Cost if wrong: none for coverage. A rescan per g with a new bound is a superset of the plan's
+    rescan.
+- **Ruling (scores, not ids, at a LIMIT):**
+  - What: three changes from the plan.
+    - `parallel_rescan_new_text` aggregates the top 5's scores (`array_agg(s ORDER BY s)`) where the
+      plan has `array_agg(id)`, and asserts three distinct answers, so the three texts' statistics
+      were used.
+    - `parallel_plan_without_dsm`'s PL/pgSQL function and its `client.select(q, Some(5))` compare
+      scores.
+    - `parallel_scores_above_gather_merge`'s first query and
+      `parallel_threshold_from_accepted_only` compare as `Tied` (above).
+  - Why: `t`'s bodies repeat every 100 rows. 600 rows share `w1`'s best score (26d9a5e's install),
+    so every top k here cuts inside a tie (spec §3).
+  - Cost if wrong: an id-level difference inside a tie goes unseen, which is allowed.
+- **Ruling (`parallel_equals_serial`'s table, written when made):**
+  - What: `t` is built with `positions = true` for this test (`t_table_with`). The 30 queries and
+    their checks are unchanged.
+  - Why: three of the queries are phrases. Without positions their serial run raises
+    `phrase-needs-positions`, so the test failed for a reason that wasn't B3's (`b3-red18.log`).
+  - Cost if wrong: the parallel scan is tested only over an index with positions. Positions change
+    what a segment stores, not how parts are claimed or merged.
+- **Ruling (`parallel_scores_above_gather_merge`'s `score * 2`, written when made):**
+  - What: that query's answer is compared with the serial plan's as sorted (id, float8 bits), and
+    its row count with `w1`'s every match. Before, it went through `id_scores`, which reads a real.
+  - Why: real × integer is double precision, so the helper raised `IncompatibleTypes` before any
+    comparison (`b3-green18.log`). The check is still `How::Set`'s, set equality with the serial
+    answer, at the type the query returns, plus the count.
+  - Cost if wrong: none. It is as strict as before, and the count check is new.
+- `parallel_counters` also checks `Pending Rows Searched`, and that no `Worker Engine Counters`
+  line is shown. That is stronger than the plan's check.
+- `parallel_no_dsa` covers the row scan. The matcher's check is B4's.
+- Not covered by B3's tests: scoring variants or `explain_score` in a parallel scan (their
+  rescoring through `RowAt::among`). The plan lists no such test.

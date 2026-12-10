@@ -47,17 +47,22 @@ fn between(head: PendingPos, at: PendingPos, tail: PendingPos) -> bool {
 /// The pending rows from `r.head` to `r.tail` as a segment, built with the analyzer and params
 /// the index was built with like any other; and how many.
 fn build_pending(rel: &PgRelation, meta: &crate::page::meta::Meta, rows: Vec<(u64, bitbm25::SchemaId, crate::row::OwnedRow)>) -> (Segment, u64) {
-    fn raise<T>(e: std::io::Error) -> T {
-        crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
-    }
-    let desc = crate::descriptor::read_descriptor(rel, meta);
-    let mut b = desc.builder();
     let n = rows.len() as u64;
+    (pending_builder(&crate::descriptor::read_descriptor(rel, meta), rows).finish().unwrap_or_else(raise), n)
+}
+
+fn raise<T>(e: std::io::Error) -> T {
+    crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
+}
+
+/// A builder holding `rows`, under `desc`.
+fn pending_builder(desc: &crate::descriptor::Descriptor, rows: Vec<(u64, bitbm25::SchemaId, crate::row::OwnedRow)>) -> bitbm25::Builder {
+    let mut b = desc.builder();
     for (id, _, row) in rows {
         row.add_to(&mut b, id).unwrap_or_else(raise);
         pgrx::check_for_interrupts();
     }
-    (b.finish().unwrap_or_else(raise), n)
+    b
 }
 
 /// The pending rows as in-memory segments: the one built for the list's head and tail while
@@ -183,6 +188,91 @@ pub(crate) fn current(rel: &PgRelation, v: &View) -> bool {
     (m.incarnation, m.generation, (m.pending.head, m.pending.tail)) == (v.incarnation, v.generation, v.pending_at)
 }
 
+/// Where a parallel scan's pending part comes from (R13).
+pub(crate) enum PendingSource<'a> {
+    /// The leader's view had no pending rows.
+    None,
+    /// The part's bytes, built by the leader (`pending_bytes`), where it put them.
+    Bytes(&'a [u8]),
+    /// The list's entries between the leader's head and tail, built by the part's claimant
+    /// (`pending_from_entries`).
+    Entries(PendingRef),
+}
+
+/// The pending rows from `r.head` to `r.tail`, under `desc`, as segment bytes (a parallel scan's
+/// leader's, `Builder::write_to`); empty when there are none.
+pub(crate) fn pending_bytes(rel: &PgRelation, r: &PendingRef, desc: &crate::descriptor::Descriptor) -> Vec<u8> {
+    let rows = crate::pending::read_pending_under(rel, r, desc);
+    let mut out = Vec::new();
+    if !rows.is_empty() {
+        pending_builder(desc, rows).write_to(&mut out).unwrap_or_else(raise);
+    }
+    out
+}
+
+/// The pending part a parallel scan's claimant builds from the list (R13).
+pub(crate) fn pending_from_entries(rel: &PgRelation, r: &PendingRef, desc: &crate::descriptor::Descriptor) -> Segment {
+    PENDING_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    pending_builder(desc, crate::pending::read_pending_under(rel, r, desc)).finish().unwrap_or_else(raise)
+}
+
+/// Bytes in memory aligned to 8 (as `Segment::from_bytes` takes them).
+struct Aligned(Vec<u64>, usize);
+
+impl AsRef<[u8]> for Aligned {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: the Vec's first `len` bytes, initialized by `segment_from_bytes`.
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.1) }
+    }
+}
+
+/// A segment from bytes another process wrote (a copy: it outlives the bytes).
+pub(crate) fn segment_from_bytes(b: &[u8]) -> Segment {
+    let mut words = vec![0u64; b.len().div_ceil(8)];
+    // SAFETY: `words` holds at least `b.len()` bytes.
+    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), words.as_mut_ptr().cast::<u8>(), b.len()) };
+    Segment::from_bytes(std::sync::Arc::new(Aligned(words, b.len()))).unwrap_or_else(raise)
+}
+
+/// The leader's view as a parallel scan's participant opens it (R13): exactly `entries`' segments
+/// and exclusions (cached ones reused) under the leader's descriptor, never the metapage, so a
+/// merge or flush committed since changes none of its parts (their chains stay readable until no
+/// snapshot that could read them is open); the pending rows from bytes. With
+/// `PendingSource::Entries` the claimant of the pending part builds it (`pending` stays empty).
+pub(crate) fn open_entries(rel: &PgRelation, incarnation: u64, generation: u64, desc: std::sync::Arc<crate::descriptor::Descriptor>, entries: Vec<SegmentEntry>, pending: PendingSource<'_>) -> View {
+    if entries.iter().any(|e| !bitbm25::SEGMENT_FORMATS.contains(&e.format_version)) {
+        reindex_needed();
+    }
+    // SAFETY: an open relation's locator.
+    let l = unsafe { (*rel.as_ptr()).rd_locator };
+    let key = |id: u64| (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), incarnation, id);
+    let parts = entries.iter().map(|e| segment_part(rel, incarnation, e, &key)).collect();
+    let pending = match pending {
+        PendingSource::Bytes(b) => vec![segment_from_bytes(b)],
+        PendingSource::None | PendingSource::Entries(_) => Vec::new(),
+    };
+    let options = from_relation(rel);
+    View { generation, incarnation, options, entries, parts, pending, pending_at: Default::default(), desc }
+}
+
+/// Entry `e`'s segment and exclusion as a part, from the backend's caches or read (and cached).
+fn segment_part(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, key: &impl Fn(u64) -> Key) -> Part {
+    let seg = SEGMENTS.with(|c| c.borrow().get(&key(e.chain.chain_id)).cloned()).unwrap_or_else(|| {
+        let s = cache::ensure(rel, incarnation, e);
+        SEGMENTS.with(|c| c.borrow_mut().insert(key(e.chain.chain_id), s.clone()));
+        s
+    });
+    let ex = e.exclusion.map(|c| {
+        EXCLUSIONS.with(|x| x.borrow().get(&key(c.chain_id)).cloned()).unwrap_or_else(|| {
+            let bytes = read_chain(rel, &c, Kind::Exclusion).unwrap_or_else(|err| stamp_mismatch_error(err));
+            let ex = seg.exclusion_from_bytes(bytes.as_ref()).unwrap_or_else(|err| crate::diag::raise_engine(err, crate::diag::EngineAt::Other));
+            EXCLUSIONS.with(|x| x.borrow_mut().insert(key(c.chain_id), ex.clone()));
+            ex
+        })
+    });
+    Part::new(seg, ex)
+}
+
 fn open(rel: &PgRelation, with_pending: bool) -> View {
     let meta = read_meta(rel);
     let desc = crate::descriptor::read_descriptor(rel, &meta); // refuses another analysis version
@@ -193,26 +283,7 @@ fn open(rel: &PgRelation, with_pending: bool) -> View {
     // SAFETY: an open relation's locator.
     let l = unsafe { (*rel.as_ptr()).rd_locator };
     let key = |id: u64| (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), meta.incarnation, id);
-    let parts: Vec<Part> = m
-        .segments
-        .iter()
-        .map(|e| {
-            let seg = SEGMENTS.with(|c| c.borrow().get(&key(e.chain.chain_id)).cloned()).unwrap_or_else(|| {
-                let s = cache::ensure(rel, meta.incarnation, e);
-                SEGMENTS.with(|c| c.borrow_mut().insert(key(e.chain.chain_id), s.clone()));
-                s
-            });
-            let ex = e.exclusion.map(|c| {
-                EXCLUSIONS.with(|x| x.borrow().get(&key(c.chain_id)).cloned()).unwrap_or_else(|| {
-                    let bytes = read_chain(rel, &c, Kind::Exclusion).unwrap_or_else(|err| stamp_mismatch_error(err));
-                    let ex = seg.exclusion_from_bytes(bytes.as_ref()).unwrap_or_else(|err| crate::diag::raise_engine(err, crate::diag::EngineAt::Other));
-                    EXCLUSIONS.with(|x| x.borrow_mut().insert(key(c.chain_id), ex.clone()));
-                    ex
-                })
-            });
-            Part::new(seg, ex)
-        })
-        .collect();
+    let parts: Vec<Part> = m.segments.iter().map(|e| segment_part(rel, meta.incarnation, e, &key)).collect();
     // forget what this index no longer uses
     let live: std::collections::HashSet<u64> = m.segments.iter().flat_map(|e| [Some(e.chain.chain_id), e.exclusion.map(|c| c.chain_id)]).flatten().collect();
     let mine = |k: &Key| (k.0, k.1, k.2) == (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32());
