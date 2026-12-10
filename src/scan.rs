@@ -228,15 +228,83 @@ impl Lanes {
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+/// x86-64 with SSSE3 (in the configured x86-64-v2 baseline): the NEON layout, four 16-byte vectors
+/// with one byte per row, row `16 * c + i` in byte `i` of vector `c`.
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+struct Lanes([std::arch::x86_64::__m128i; 4]);
+
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+impl Lanes {
+    const BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    // which byte of the mask each lane's row is in
+    const SPREAD: [[u8; 16]; 4] = [
+        [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1],
+        [2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3],
+        [4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5],
+        [6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7],
+    ];
+
+    #[inline]
+    fn new() -> Self {
+        // SAFETY: SSE2 is part of x86-64's baseline and the build enables SSSE3 (the cfg), here
+        // and below.
+        Lanes([unsafe { std::arch::x86_64::_mm_setzero_si128() }; 4])
+    }
+
+    #[inline]
+    fn add(&mut self, rows: u64, weight: u8) {
+        use std::arch::x86_64::*;
+        // SAFETY: the loads read the 16-byte constants above (unaligned loads).
+        unsafe {
+            let bit = _mm_loadu_si128(Self::BIT.as_ptr().cast());
+            let (mv, qv) = (_mm_cvtsi64_si128(rows as i64), _mm_set1_epi8(weight as i8));
+            for (c, acc) in self.0.iter_mut().enumerate() {
+                // each lane gets its row's byte of the mask, then its own bit of that byte
+                let byte = _mm_shuffle_epi8(mv, _mm_loadu_si128(Self::SPREAD[c].as_ptr().cast()));
+                let has = _mm_cmpeq_epi8(_mm_and_si128(byte, bit), bit);
+                *acc = _mm_adds_epu8(*acc, _mm_and_si128(has, qv));
+            }
+        }
+    }
+
+    /// Whether any row's sum is at least `need`.
+    #[inline]
+    fn any_reaching(&self, need: u8) -> bool {
+        use std::arch::x86_64::*;
+        let [a, b, c, d] = self.0;
+        // SAFETY: as above. A lane is at least `need` where max(lane, need) is the lane.
+        unsafe {
+            let max = _mm_max_epu8(_mm_max_epu8(a, b), _mm_max_epu8(c, d));
+            _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_max_epu8(max, _mm_set1_epi8(need as i8)), max)) != 0
+        }
+    }
+
+    #[inline]
+    fn reaching(&self, need: u8) -> u64 {
+        use std::arch::x86_64::*;
+        // SAFETY: as above.
+        unsafe {
+            let (needv, mut out) = (_mm_set1_epi8(need as i8), 0u64);
+            for (c, a) in self.0.iter().enumerate() {
+                let ge = _mm_cmpeq_epi8(_mm_max_epu8(*a, needv), *a);
+                out |= (_mm_movemask_epi8(ge) as u64) << (16 * c); // a bit per byte: 16 rows
+            }
+            out
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "ssse3"))))]
 struct Lanes([u8; 64]);
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "ssse3"))))]
 impl Lanes {
+    #[inline]
     fn new() -> Self {
         Lanes([0; 64])
     }
 
+    #[inline]
     fn add(&mut self, mut rows: u64, weight: u8) {
         while rows != 0 {
             let r = rows.trailing_zeros() as usize;
@@ -245,10 +313,12 @@ impl Lanes {
         }
     }
 
+    #[inline]
     fn any_reaching(&self, need: u8) -> bool {
         self.0.iter().any(|&a| a >= need)
     }
 
+    #[inline]
     fn reaching(&self, need: u8) -> u64 {
         (0..64).filter(|&r| self.0[r] >= need).fold(0, |o, r| o | 1 << r)
     }
