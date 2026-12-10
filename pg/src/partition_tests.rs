@@ -1,5 +1,5 @@
 //! Tests of partitioned tables and inheritance children (wave 4, Part C, spec §4): children planned
-//! with their own indexes (C1).
+//! with their own indexes (C1), scores bound by (tableoid, ctid) (C2), global statistics (C3).
 
 #[pgrx::pg_schema]
 mod tests {
@@ -594,5 +594,284 @@ mod tests {
         assert_eq!(direct, Some(20));
         assert_eq!(granted, owner);
         assert!(owner.iter().all(|r| r.2.is_none()), "{owner:?}");
+    }
+
+    // ---- C3: bitbm25.partition_statistics = global ----
+
+    /// `indexed_docs_p`, and `docs_one`: the same rows in one table with one index.
+    fn global_setup() {
+        indexed_docs_p();
+        Spi::run("CREATE TABLE docs_one AS SELECT * FROM docs_p; CREATE INDEX docs_one_idx ON docs_one USING bitbm25 (body)").unwrap();
+    }
+
+    fn gathers() -> u64 {
+        crate::scale::GLOBAL_STATS_GATHERS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Under `global` every row's score equals the one-index copy's, bit for bit, pruned or not;
+    /// the top 10 is its top 10; EXPLAIN ANALYZE says so. Under `partition` the scores differ.
+    #[pg_test]
+    fn global_equals_one_index() {
+        global_setup();
+        let q = "SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1 OR w7'";
+        let one = id_scores(&q.replace("docs_p", "docs_one"));
+        assert!(one.len() > 100);
+        assert_ne!(id_scores(q), one, "per partition, the scores are each partition's");
+        Spi::run("SET bitbm25.partition_statistics = global").unwrap();
+        assert_eq!(id_scores(q), one);
+        let pruned = id_scores(&format!("{q} AND id < 2000"));
+        assert!(!pruned.is_empty());
+        assert_eq!(pruned, one.iter().filter(|r| r.0 < 2000).copied().collect::<Vec<_>>(), "pruned partitions count");
+        let top = id_scores(&format!("{q} ORDER BY bitbm25.score(ctid) DESC LIMIT 10"));
+        top_k_of(&top, &one, 10);
+        let e = analyzed(&format!("{q} ORDER BY bitbm25.score(ctid) DESC LIMIT 10"));
+        assert!(e.contains("Merge Append") && e.matches("Partition Statistics: global").count() == 5, "{e}");
+        Spi::run("SET bitbm25.partition_statistics = partition").unwrap();
+        let e = analyzed(&format!("{q} ORDER BY bitbm25.score(ctid) DESC LIMIT 10"));
+        assert!(!e.contains("Partition Statistics"), "{e}");
+    }
+
+    /// A partition's index with another k1 can't share statistics: partition-statistics-mismatch,
+    /// naming both indexes and the setting.
+    #[pg_test]
+    fn global_mismatch_error() {
+        docs_p();
+        Spi::run(
+            "CREATE INDEX docs_p_idx ON ONLY docs_p USING bitbm25 (body);
+             CREATE INDEX p1_idx ON docs_p1 USING bitbm25 (body); CREATE INDEX p2_idx ON docs_p2 USING bitbm25 (body);
+             CREATE INDEX p3_idx ON docs_p3 USING bitbm25 (body); CREATE INDEX pd_idx ON docs_pd USING bitbm25 (body);
+             CREATE INDEX p4_idx ON docs_p4 USING bitbm25 (body) WITH (k1 = 1.5);
+             ALTER INDEX docs_p_idx ATTACH PARTITION p1_idx; ALTER INDEX docs_p_idx ATTACH PARTITION p2_idx;
+             ALTER INDEX docs_p_idx ATTACH PARTITION p3_idx; ALTER INDEX docs_p_idx ATTACH PARTITION p4_idx;
+             ALTER INDEX docs_p_idx ATTACH PARTITION pd_idx;
+             SET bitbm25.partition_statistics = global",
+        )
+        .unwrap();
+        let f = fields("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1' AND id < 2000");
+        assert_eq!(f[0], "22023", "{f:?}");
+        assert!(f[2].contains("p4_idx") && f[2].contains("k1") && (f[2].contains("p1_idx") || f[2].contains("docs_p_idx")), "{f:?}");
+        assert!(f[3].ends_with("See bitbm25 error partition-statistics-mismatch."), "{f:?}");
+    }
+
+    /// The setting is read when the statement runs: one generic plan scores per partition, then
+    /// globally after SET.
+    #[pg_test]
+    fn global_follows_set() {
+        global_setup();
+        assert_eq!(Spi::get_one::<String>("SHOW bitbm25.partition_statistics").unwrap().unwrap(), "partition");
+        assert_eq!(fields("SET bitbm25.partition_statistics = 'everywhere'")[0], "22023");
+        let one = id_scores("SELECT id, bitbm25.score(ctid) FROM docs_one WHERE body ==> 'w1'");
+        let per = id_scores("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1'");
+        assert_ne!(per, one);
+        Spi::run("SET plan_cache_mode = force_generic_plan; PREPARE gs(text) AS SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> $1").unwrap();
+        assert_eq!(id_scores("EXECUTE gs('w1')"), per);
+        Spi::run("SET bitbm25.partition_statistics = global").unwrap();
+        assert_eq!(id_scores("EXECUTE gs('w1')"), one);
+        Spi::run("SET bitbm25.partition_statistics = partition").unwrap();
+        assert_eq!(id_scores("EXECUTE gs('w1')"), per);
+    }
+
+    /// Five children, one gathering of every partition's statistics per execution.
+    #[pg_test]
+    fn global_once_per_execution() {
+        global_setup();
+        Spi::run("SET bitbm25.partition_statistics = global").unwrap();
+        let before = gathers();
+        let e = explain("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1'");
+        assert_eq!(scans(&e), 5, "{e}");
+        assert!(!id_scores("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1'").is_empty());
+        assert_eq!(gathers() - before, 1);
+    }
+
+    /// Two searches of one table in one statement, and a LATERAL over three query texts: each
+    /// search's own statistics, each score the one-index copy's.
+    #[pg_test]
+    fn global_two_searches_one_statement() {
+        global_setup();
+        Spi::run("SET bitbm25.partition_statistics = global").unwrap();
+        let two = "(SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1' OFFSET 0) UNION ALL (SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w2 OR w3' OFFSET 0)";
+        let before = gathers();
+        let got = id_scores(two);
+        assert_eq!(gathers() - before, 2);
+        let w1 = id_scores("SELECT id, bitbm25.score(ctid) FROM docs_one WHERE body ==> 'w1'");
+        assert!(!w1.is_empty() && got.len() > w1.len(), "both arms have rows");
+        assert_eq!(got, id_scores(&two.replace("docs_p", "docs_one")));
+        let texts = [(1, "w1"), (2, "w2"), (3, "w3 OR w4")];
+        let lat = "SELECT q.n, s.id, s.sc FROM (VALUES (1, 'w1'), (2, 'w2'), (3, 'w3 OR w4')) q(n, t) CROSS JOIN LATERAL
+                   (SELECT id, bitbm25.score(ctid) sc FROM docs_p WHERE body ==> q.t ORDER BY 2 DESC LIMIT 5) s";
+        let before = gathers();
+        let got: Vec<(i32, i32, u32)> = Spi::connect(|c| c.select(lat, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<i32>(2).unwrap().unwrap(), r.get::<f32>(3).unwrap().unwrap().to_bits())).collect());
+        assert_eq!(gathers() - before, 3);
+        for (n, t) in texts {
+            let mine: Vec<(i32, u32)> = got.iter().filter(|r| r.0 == n).map(|r| (r.1, r.2)).collect();
+            top_k_of(&mine, &id_scores(&format!("SELECT id, bitbm25.score(ctid) FROM docs_one WHERE body ==> '{t}'")), 5);
+        }
+    }
+
+    /// Two partitions whose indexes discovered the same jsonb paths in different orders: fields
+    /// are matched by (column, path), so the global scores are the one-index copy's.
+    #[pg_test]
+    fn global_field_numbering() {
+        Spi::run(
+            "CREATE TABLE jp (id int, meta jsonb) PARTITION BY RANGE (id);
+             CREATE TABLE jp1 PARTITION OF jp FOR VALUES FROM (MINVALUE) TO (1000); CREATE TABLE jp2 PARTITION OF jp FOR VALUES FROM (1000) TO (MAXVALUE);
+             INSERT INTO jp VALUES (0, '{\"a\": \"w1 w2\"}'), (1000, '{\"b\": \"w1 w3\"}');
+             INSERT INTO jp SELECT g, jsonb_build_object('a', 'w' || g % 10 || ' w' || g % 7, 'b', 'w' || g % 5 || ' w' || g % 3) FROM generate_series(1, 1999) g WHERE g <> 1000;
+             CREATE INDEX jp_idx ON jp USING bitbm25 (meta);
+             CREATE TABLE jp_one AS SELECT * FROM jp; CREATE INDEX jp_one_idx ON jp_one USING bitbm25 (meta);
+             SET bitbm25.partition_statistics = global",
+        )
+        .unwrap();
+        let first = |idx: &str| -> String { Spi::get_one(&format!("SELECT (bitbm25.index_info('{idx}'::regclass)->'json_paths'->'first'->0)::text")).unwrap().unwrap_or_default() };
+        assert_ne!(first("jp1_meta_idx"), first("jp2_meta_idx"), "the two partitions' first paths differ");
+        for q in ["meta->>'b' ==> 'w1'", "meta->>'a' ==> 'w1 OR w2'", "meta->>'a' ==> 'w1' AND meta->>'b' ==> 'w3'"] {
+            let sql = format!("SELECT id, bitbm25.score(ctid) FROM jp WHERE {q}");
+            let got = id_scores(&sql);
+            assert!(!got.is_empty(), "{q}");
+            assert_eq!(got, id_scores(&sql.replace("FROM jp ", "FROM jp_one ")), "{q}");
+        }
+    }
+
+    /// Under `global`: an inheritance parent is refused (its children's indexes belong to no
+    /// partitioned index); so is a partition whose index is its own, never attached.
+    #[pg_test]
+    fn global_inheritance_refused() {
+        Spi::run(
+            "CREATE TABLE base (id int, body text); CREATE TABLE c1 () INHERITS (base);
+             INSERT INTO base SELECT g, 'w' || g % 10 FROM generate_series(1, 100) g; INSERT INTO c1 SELECT g, 'w' || g % 10 FROM generate_series(101, 200) g;
+             CREATE INDEX ON base USING bitbm25 (body); CREATE INDEX ON c1 USING bitbm25 (body);
+             SET bitbm25.partition_statistics = global",
+        )
+        .unwrap();
+        let f = fields("SELECT id, bitbm25.score(ctid) FROM base WHERE body ==> 'w1'");
+        assert_eq!(f[0], "0A000", "{f:?}");
+        assert!(f[1].contains("inheritance") && f[3].ends_with("See bitbm25 error query-unsupported."), "{f:?}");
+        // unscored, the statistics don't matter: planned as under `partition`
+        assert_eq!(ids("SELECT id FROM base WHERE body ==> 'w1'").len(), 20);
+        docs_p();
+        Spi::run(
+            "CREATE INDEX docs_p_idx ON ONLY docs_p USING bitbm25 (body);
+             CREATE INDEX p1_idx ON docs_p1 USING bitbm25 (body); ALTER INDEX docs_p_idx ATTACH PARTITION p1_idx;
+             CREATE INDEX p2_idx ON docs_p2 USING bitbm25 (body)",
+        )
+        .unwrap();
+        let f = fields("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1' AND id < 5000");
+        assert_eq!(f[0], "0A000", "{f:?}");
+        assert!(f[1].contains("docs_p2") && f[3].contains("ATTACH PARTITION"), "{f:?}");
+    }
+
+    /// Under `global` a leaf without an index attached to the partitioned index counts as rows
+    /// the statistics would miss: (a) a foreign-table partition, (b) one left out after CREATE
+    /// INDEX ON ONLY; pruned by the WHERE, each still raises query-unsupported naming it. Not
+    /// pruned, each meets C1's operator-without-index at planning (C0's re-check, lead 9).
+    #[pg_test]
+    fn global_unindexed_leaf_refused() {
+        docs_p();
+        Spi::run(
+            "CREATE FOREIGN DATA WRAPPER bitbm25_dummy; CREATE SERVER bitbm25_s FOREIGN DATA WRAPPER bitbm25_dummy;
+             CREATE FOREIGN TABLE docs_pf PARTITION OF docs_p FOR VALUES FROM (10500) TO (20000) SERVER bitbm25_s;
+             CREATE INDEX docs_p_idx ON docs_p USING bitbm25 (body);
+             SET bitbm25.partition_statistics = global",
+        )
+        .unwrap();
+        let f = fields("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1' AND id < 2000");
+        assert_eq!(f[0], "0A000", "{f:?}");
+        assert!(f[1].contains("docs_pf"), "{f:?}");
+        // a foreign partition Postgres plans (file_fdw: a handler-less wrapper fails in Postgres's
+        // own planning) isn't indexed: operator-without-index names it
+        Spi::run(
+            "DROP FOREIGN TABLE docs_pf; CREATE EXTENSION file_fdw; CREATE SERVER bitbm25_f FOREIGN DATA WRAPPER file_fdw;
+             CREATE FOREIGN TABLE docs_pf PARTITION OF docs_p FOR VALUES FROM (10500) TO (20000) SERVER bitbm25_f OPTIONS (filename '/dev/null', format 'csv')",
+        )
+        .unwrap();
+        let f = fields("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1'");
+        assert_eq!((f[0].as_str(), f[1].as_str()), ("42704", "==> on docs_pf.body needs a bitbm25 index on that column"), "{f:?}");
+        Spi::run("DROP FOREIGN TABLE docs_pf; DROP INDEX docs_p_idx").unwrap();
+        Spi::run(
+            "CREATE INDEX docs_p_idx ON ONLY docs_p USING bitbm25 (body);
+             CREATE INDEX p1_idx ON docs_p1 USING bitbm25 (body); ALTER INDEX docs_p_idx ATTACH PARTITION p1_idx;
+             CREATE INDEX p2_idx ON docs_p2 USING bitbm25 (body); ALTER INDEX docs_p_idx ATTACH PARTITION p2_idx;
+             CREATE INDEX p3_idx ON docs_p3 USING bitbm25 (body); ALTER INDEX docs_p_idx ATTACH PARTITION p3_idx;
+             CREATE INDEX pd_idx ON docs_pd USING bitbm25 (body); ALTER INDEX docs_p_idx ATTACH PARTITION pd_idx",
+        )
+        .unwrap();
+        let f = fields("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1' AND id < 2000");
+        assert_eq!(f[0], "0A000", "{f:?}");
+        assert!(f[1].contains("docs_p4"), "{f:?}");
+        let f = fields("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1'");
+        assert_eq!((f[0].as_str(), f[1].as_str()), ("42704", "==> on docs_p4.body needs a bitbm25 index on that column"), "{f:?}");
+    }
+
+    /// Leaves on two indexes of each partition (title's and body's), in every multi-source form:
+    /// each source's statistics are its own partitioned index's, summed, so the scores are the
+    /// one-table copy's with the same two indexes (beyond the plan: C3's statistics reach every
+    /// search a scan makes).
+    #[pg_test]
+    fn global_leaves_on_two_indexes() {
+        Spi::run(
+            "CREATE TABLE tp (id int, title text, body text) PARTITION BY RANGE (id);
+             CREATE TABLE tp1 PARTITION OF tp FOR VALUES FROM (MINVALUE) TO (3000); CREATE TABLE tp2 PARTITION OF tp FOR VALUES FROM (3000) TO (MAXVALUE);
+             INSERT INTO tp SELECT g, 't' || g % 13 || ' t' || g % 4, 'w' || g % 100 || ' w' || g * 7 % 100 FROM generate_series(0, 4999) g;
+             CREATE INDEX tp_t ON tp USING bitbm25 (title); CREATE INDEX tp_b ON tp USING bitbm25 (body);
+             CREATE TABLE tp_one AS SELECT * FROM tp; CREATE INDEX ON tp_one USING bitbm25 (title); CREATE INDEX ON tp_one USING bitbm25 (body);
+             ANALYZE tp; ANALYZE tp_one",
+        )
+        .unwrap();
+        let or = "SELECT id, bitbm25.score(ctid) FROM tp WHERE title ==> 't1' OR body ==> 'w3'";
+        let and = "SELECT id, bitbm25.score(ctid) FROM tp WHERE title ==> 't1' AND body ==> 'w3 OR w21'";
+        let one = |q: &str| id_scores(&q.replace("FROM tp ", "FROM tp_one "));
+        let (want_or, want_and) = (one(or), one(and));
+        assert!(!want_or.is_empty() && !want_and.is_empty());
+        assert_ne!(id_scores(or), want_or, "per partition, the scores are each partition's");
+        Spi::run("SET bitbm25.partition_statistics = global").unwrap();
+        for (q, want, forms) in [(or, &want_or, ["union", "matcher"]), (and, &want_and, ["intersect", "matcher"])] {
+            for form in forms {
+                Spi::run(&format!("SET bitbm25.debug_multi_index = '{form}'")).unwrap();
+                let e = explain(q);
+                assert!(e.contains("Source: tp1_title_idx") || e.contains("Source: tp1_body_idx"), "{form}: {e}");
+                assert_eq!(&id_scores(q), want, "{form}: {q}");
+            }
+        }
+    }
+
+    /// Scoring options rescore a row with its own partition's statistics: under `global` they
+    /// are refused, never scored against the wrong collection (beyond the plan).
+    #[pg_test]
+    fn global_scoring_options_refused() {
+        global_setup();
+        Spi::run("SET bitbm25.partition_statistics = global").unwrap();
+        for q in [
+            "SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) FROM docs_p WHERE body ==> 'w1'",
+            "SELECT id, bitbm25.score(ctid, dense_ratio => 0.5) FROM docs_p WHERE body ==> 'w1'",
+            "SELECT id, bitbm25.explain_score(ctid) FROM docs_p WHERE body ==> 'w1'",
+        ] {
+            let f = fields(q);
+            assert_eq!(f[0], "0A000", "{q}: {f:?}");
+            assert!(f[1].contains("bitbm25.partition_statistics = global") && f[3].ends_with("See bitbm25 error query-unsupported."), "{q}: {f:?}");
+        }
+        Spi::run("SET bitbm25.partition_statistics = partition").unwrap();
+        assert!(!id_scores("SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) FROM docs_p WHERE body ==> 'w1'").is_empty());
+    }
+
+    /// A role with SELECT on the parent alone reads every partition through it, so global
+    /// statistics read every partition's index for it as for the owner: its scores are the
+    /// owner's; under the parent's row-level security too, as on a plain table, where the
+    /// index's statistics count every row and `explain_score` is what hides them.
+    #[pg_test]
+    fn global_through_parent_privileges() {
+        global_setup();
+        Spi::run("CREATE ROLE bitbm25_pgs; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_pgs; GRANT SELECT ON docs_p TO bitbm25_pgs; SET bitbm25.partition_statistics = global").unwrap();
+        let q = "SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1' AND id < 2000";
+        let owner = id_scores(q);
+        assert_eq!(owner, id_scores(&q.replace("docs_p", "docs_one")));
+        Spi::run("SET ROLE bitbm25_pgs").unwrap();
+        let granted = id_scores(q);
+        let direct = fields("SELECT count(*) FROM docs_p2");
+        Spi::run("RESET ROLE; ALTER TABLE docs_p ENABLE ROW LEVEL SECURITY; CREATE POLICY even ON docs_p USING (id % 2 = 0); SET ROLE bitbm25_pgs").unwrap();
+        let even = id_scores(q);
+        Spi::run("RESET ROLE").unwrap();
+        assert_eq!(direct[0], "42501", "{direct:?}");
+        assert_eq!(granted, owner);
+        assert_eq!(even, owner.iter().filter(|r| r.0 % 2 == 0).copied().collect::<Vec<_>>());
     }
 }

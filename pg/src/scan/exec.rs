@@ -527,6 +527,9 @@ pub(crate) struct Inner {
     /// A parallel scan's participant (spec §3), from its DSM callbacks (None: serial, also a
     /// parallel-aware scan Postgres runs with no DSM).
     parallel: Option<Box<parallel::Parallel>>,
+    /// This execution scores with every partition's statistics (C3: a scored scan of a partition
+    /// read through its parent, under `bitbm25.partition_statistics = global`).
+    global: bool,
 }
 
 /// Part B's scoring for one execution (spec "How it runs", "`max_score`"): the policy's
@@ -785,6 +788,7 @@ unsafe extern "C-unwind" fn begin(node: *mut pg_sys::CustomScanState, estate: *m
             stream: None,
             index_only,
             parallel: None,
+            global: false,
         }));
         (*s).inner = inner;
         (*&raw mut SCANS).push((inner, (*estate).es_query_cxt));
@@ -1116,6 +1120,33 @@ impl Inner {
     fn leaves_in_quals(&self) -> bool {
         self.private.tree.leaves.len() > self.private.tree.implied.len()
     }
+
+    /// The statistics a search of `index` (this scan's or another source's) with `pred` scores
+    /// with, given its own parts' (`own`): under global partition statistics (`global`, C3) every
+    /// leaf partition's summed (`scale::global_stats`), else `own`.
+    unsafe fn stats_for(&self, index: pg_sys::Relation, desc: &Descriptor, pred: &bitbm25::Pred, own: bitbm25::CollectionStats) -> bitbm25::CollectionStats {
+        if !self.global {
+            return own;
+        }
+        // SAFETY: the scan's open index and executor state.
+        unsafe { crate::scale::global_stats(self.estate, self.private.parent, index, desc, pred, &own) }
+    }
+
+    /// `search` (of `index` with `pred`) scoring with every leaf partition's statistics (`global`
+    /// only): its own parts' statistics read by `own`, the rest gathered.
+    unsafe fn with_global(&self, search: Search, index: pg_sys::Relation, desc: &Descriptor, pred: &bitbm25::Pred, own: impl FnOnce(&Search) -> bitbm25::CollectionStats) -> Search {
+        let mine = own(&search);
+        // SAFETY: as `stats_for`.
+        let all = unsafe { self.stats_for(index, desc, pred, mine) };
+        search.with_stats(all)
+    }
+}
+
+/// Whether `node` (a row scan's) scores with every partition's statistics this execution (C3):
+/// EXPLAIN ANALYZE's `Partition Statistics: global`.
+pub(crate) unsafe fn global_statistics(node: *mut pg_sys::CustomScanState) -> bool {
+    // SAFETY: a scan node of ours, as `counters_of`.
+    unsafe { std::ptr::eq((*node).methods, &raw const EXEC_METHODS) && (*node.cast::<ScanState>()).inner.as_ref().is_some_and(|i| i.global) }
 }
 
 /// Up to `n` rows from `c` into the batch: with a read stream, only those `c` holds (a
@@ -1836,6 +1867,22 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
                 marks.push((name, t.elapsed().as_micros()));
             }
         };
+        // C3: a scored scan of a partition read through its parent, under global statistics,
+        // scores with every partition's (read when the scan starts, so a cached plan follows SET)
+        inner.global = inner.private.parent != pg_sys::InvalidOid
+            && (inner.private.score_used() || inner.private.keys.contains(&bitbm25::SortKey::Score))
+            && crate::scale::PARTITION_STATISTICS.get() == crate::scale::PartitionStatistics::Global;
+        if inner.global {
+            if inner.private.scores.needs_execution() {
+                // a variant, a policy or an explanation rescores rows with the parts' own statistics
+                crate::diag::Diag::new("query-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "scoring options and bitbm25.explain_score under bitbm25.partition_statistics = global are not supported yet")
+                    .detail("A score with k1, b, dense_ratio, term_add or term_replace, and explain_score, rescore a row with its own partition's statistics, not every partition's.")
+                    .hint("SET bitbm25.partition_statistics = partition, or score with bitbm25.score(ctid) alone.")
+                    .raise();
+            }
+            // planning gives scored children no partial paths (C2), so no worker scores here
+            assert!(inner.parallel.is_none(), "bitbm25: a parallel scan under global partition statistics");
+        }
         if inner.parallel.is_some() {
             parallel::start(inner);
             return;
@@ -1871,10 +1918,16 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
                 return;
             };
             let (query, weight) = crate::tinql::parse(&schema.fields[0], &text).unwrap_or_else(|e| raise_engine(e, inner.at(&text, 0)));
-            let search = Search::new(parts, bitbm25::Pred::Leaf { field: 0, query, weight }).unwrap_or_else(|e| match crate::diag::query_leaf(&e) {
+            let pred = bitbm25::Pred::Leaf { field: 0, query, weight };
+            let global = inner.global.then(|| pred.clone());
+            let search = Search::new(parts, pred).unwrap_or_else(|e| match crate::diag::query_leaf(&e) {
                 Some(_) => raise_engine(e, inner.at(&text, 0)),
                 None => raise(e),
             });
+            let search = match &global {
+                Some(pred) => inner.with_global(search, inner.index, &desc, pred, |s| s.stats().unwrap_or_else(|e| raise_engine(e, inner.at(&text, 0)))),
+                None => search,
+            };
             let search = inner.count_search(search.interrupt(crate::diag::engine_interrupt));
             inner.count_pending();
             mark("plain");
@@ -1920,6 +1973,7 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
                 }
                 if engine_idx.iter().any(Option::is_some) {
                     let stats = Search::in_schema(schema.clone(), parts, pred.clone()).and_then(|s| s.stats()).unwrap_or_else(|e| texts.raise(e));
+                    let stats = inner.stats_for(index, &desc, &pred, stats);
                     srcs.push(crate::scan::matcher::BatchSource { index, desc, schema, pred, stats, engine_idx });
                 }
             }
@@ -1950,6 +2004,7 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
             // the index's statistics for the leaves, taken once; each batch is scored with them
             let search = Search::in_schema(schema.clone(), parts, pred.clone()).unwrap_or_else(|e| texts.raise(e));
             let stats = search.stats().unwrap_or_else(|e| texts.raise(e));
+            let stats = inner.stats_for(inner.index, &desc, &pred, stats);
             if let Some(r) = resolved {
                 // a policy rescores the matcher's own score per row; max_score reads every row
                 let mut s = inner.scoring_for(r.clone(), &search, &desc, &schema, true);
@@ -1964,7 +2019,12 @@ unsafe fn start(node: *mut pg_sys::CustomScanState, inner: &mut Inner) {
             inner.mode = Some(Mode::Matcher(Box::new(crate::scan::matcher::Batches::new(heap, estate, vec![one], None))));
             return;
         }
-        let mut search = inner.count_search(Search::in_schema(schema.clone(), parts, pred).unwrap_or_else(|e| texts.raise(e)).interrupt(crate::diag::engine_interrupt));
+        let global = inner.global.then(|| pred.clone());
+        let mut search = Search::in_schema(schema.clone(), parts, pred).unwrap_or_else(|e| texts.raise(e));
+        if let Some(pred) = &global {
+            search = inner.with_global(search, inner.index, &desc, pred, |s| s.stats().unwrap_or_else(|e| texts.raise(e)));
+        }
+        let mut search = inner.count_search(search.interrupt(crate::diag::engine_interrupt));
         inner.count_pending();
         if let Some(r) = resolved {
             // a policy that drives the scan weighs its elided terms 0 (pruning stays exact)
@@ -2122,9 +2182,15 @@ unsafe fn start_multi(heap: pg_sys::Relation, estate: *mut pg_sys::EState, inner
                     let sub = crate::scan::pred::Tree { pred: tree.source_pred(k), leaves: tree.leaves.clone(), residuals: tree.residuals.clone(), implied: Vec::new() };
                     let (ppred, _, pidx, ptexts) = engine_pred(&sub, inner.values.as_ref().unwrap(), &desc, &schema, &impure, &inner.carets, inner.estate, Some((heap_oid, (*index).rd_id)), Some(k));
                     let stats = Search::in_schema(schema.clone(), parts.clone(), ppred.clone()).and_then(|s| s.stats()).unwrap_or_else(|e| ptexts.raise(e));
+                    let stats = inner.stats_for(index, &desc, &ppred, stats);
                     ta_probes.push(crate::scan::matcher::BatchSource { index, desc: desc.clone(), schema: schema.clone(), pred: ppred, stats, engine_idx: pidx });
                 }
-                let mut search = inner.count_search(Search::in_schema(schema, parts, pred).unwrap_or_else(|e| texts.raise(e)).interrupt(crate::diag::engine_interrupt));
+                let global = inner.global.then(|| pred.clone());
+                let mut search = Search::in_schema(schema, parts, pred).unwrap_or_else(|e| texts.raise(e));
+                if let Some(pred) = &global {
+                    search = inner.with_global(search, index, &desc, pred, |s| s.stats().unwrap_or_else(|e| texts.raise(e)));
+                }
+                let mut search = inner.count_search(search.interrupt(crate::diag::engine_interrupt));
                 if scores {
                     search = search.with_contributions();
                 }
@@ -2134,6 +2200,7 @@ unsafe fn start_multi(heap: pg_sys::Relation, estate: *mut pg_sys::EState, inner
                 searched.push(crate::scan::multi_exec::Searched { src: k, search, engine_idx });
             } else {
                 let stats = Search::in_schema(schema.clone(), parts, pred.clone()).and_then(|s| s.stats()).unwrap_or_else(|e| texts.raise(e));
+                let stats = inner.stats_for(index, &desc, &pred, stats);
                 probes.push(crate::scan::matcher::BatchSource { index, desc, schema, pred, stats, engine_idx });
             }
         }

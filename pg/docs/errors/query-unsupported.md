@@ -14,6 +14,8 @@ A query shape pg_bitbm25 doesn't plan yet: `==>` with `TABLESAMPLE`, in `INSERT 
 
 A score over a partitioned table or an inheritance parent also raises this id when the database's pg_bitbm25 objects lack the function it binds to (`bitbm25.score_bound_part` and its kin, created by this version's extension script): the message names the function, and the hint says to recreate the extension.
 
+Under `bitbm25.partition_statistics = global`, a scored query raises this id where every partition's statistics can't be summed: over an inheritance parent (its children's indexes belong to no partitioned index); over a partitioned table with a partition outside the partitioned index the scan's index belongs to (a foreign-table partition, which Postgres's partitioned indexes skip, a partition left out after `CREATE INDEX ON ONLY`, or a partition searched through an index of its own never attached), pruned or not, since its rows would be missing from the sum; and with scoring options (`k1`, `b`, `dense_ratio`, `term_add`, `term_replace`) or `bitbm25.explain_score`, which rescore a row with its own partition's statistics. The message names the table and the partition; `SET bitbm25.partition_statistics = partition`, attach the partition's index (`ALTER INDEX <the partitioned index> ATTACH PARTITION <its index>`), or drop the scoring options.
+
 Query text from another table (`p.body ==> a.topics`) is not raised since query shape (piece 3): the planner binds such a `==>` to its index (`bitbm25.match_bound`), and every join plans.
 
 ## Diagnose

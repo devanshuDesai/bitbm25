@@ -43,6 +43,7 @@ pub(crate) const ERROR_PAGES: &[(&str, &str)] = &[
     ("option-invalid", include_str!("../docs/errors/option-invalid.md")),
     ("option-unsupported", include_str!("../docs/errors/option-unsupported.md")),
     ("parallel-build-restarted", include_str!("../docs/errors/parallel-build-restarted.md")),
+    ("partition-statistics-mismatch", include_str!("../docs/errors/partition-statistics-mismatch.md")),
     ("permission-denied", include_str!("../docs/errors/permission-denied.md")),
     ("phrase-needs-positions", include_str!("../docs/errors/phrase-needs-positions.md")),
     ("pushed-expression-error", include_str!("../docs/errors/pushed-expression-error.md")),

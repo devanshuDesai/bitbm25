@@ -2782,6 +2782,10 @@ pub(crate) unsafe extern "C-unwind" fn explain(node: *mut pg_sys::CustomScanStat
         if !p.agg_note.is_empty() {
             text(c"Aggregate Not Pushed Down", p.agg_note);
         }
+        // decided as the scan starts (C3), so shown once it ran
+        if (*es).analyze && super::exec::global_statistics(node) {
+            text(c"Partition Statistics", "global".into());
+        }
         // the counters, under ANALYZE on an instrumented node (A4)
         if (*es).analyze {
             if let Some((c, heap, indexes)) = super::exec::counters_of(node).or_else(|| super::count::counters_of(node)) {

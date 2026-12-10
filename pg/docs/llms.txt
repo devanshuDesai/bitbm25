@@ -88,6 +88,7 @@
 - [option-invalid](errors/option-invalid.md): An index option was given a value outside its set, or options that don't combine (a stemmer with case_folding = 'preserve')
 - [option-unsupported](errors/option-unsupported.md): A TIN index option or value that pg_bitbm25 doesn't support yet
 - [parallel-build-restarted](errors/parallel-build-restarted.md): Informational (LOG): a parallel build met jsonb paths its pre-pass hadn't seen and ran again serially
+- [partition-statistics-mismatch](errors/partition-statistics-mismatch.md): Under `bitbm25.partition_statistics = global`, two partitions' indexes score a searched field with different analyzers, `k1` or `b`
 - [permission-denied](errors/permission-denied.md): The caller lacks `SELECT` on the index's table (or the columns read), or names a jsonb path under row-level security
 - [phrase-needs-positions](errors/phrase-needs-positions.md): A phrase or proximity query on an index built without positions
 - [pushed-expression-error](errors/pushed-expression-error.md): A key expression or aggregate argument computed in the index raised an error on a stored value
@@ -98,7 +99,7 @@
 - [query-too-many-leaves](errors/query-too-many-leaves.md): More than 4,096 `==>` leaves on one table, a tie-breaking dis-max nested three deep, or more than 256 indexes for one scan
 - [query-too-many-patterns](errors/query-too-many-patterns.md): Too many wildcard or fuzzy patterns in one query
 - [query-too-many-terms](errors/query-too-many-terms.md): The query expands to more terms than the engine allows
-- [query-unsupported](errors/query-unsupported.md): A query shape pg_bitbm25 doesn't plan yet (a partitioned table, TABLESAMPLE, ON CONFLICT)
+- [query-unsupported](errors/query-unsupported.md): A query shape pg_bitbm25 doesn't plan yet (TABLESAMPLE, ON CONFLICT, `max_score` over a partitioned table, global partition statistics over an inheritance parent or a partition outside the partitioned index)
 - [reindex-required](errors/reindex-required.md): The index's stored format or options differ from what this version or its current options need
 - [replica-page-reused](errors/replica-page-reused.md): On a standby, replay recycled index pages a running query was reading
 - [score-option-conflict](errors/score-option-conflict.md): `term_add` with `term_replace`, or either while the scan's predicate holds `bitbm25.disjunction_max`

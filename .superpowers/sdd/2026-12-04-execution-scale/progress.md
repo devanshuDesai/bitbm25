@@ -1417,3 +1417,92 @@ PGRX_HOME `pgrx-w2` (servers 29317/29318), rustup's rustc 1.100.0 (0ef1bc386). S
   parent; the missing `_part` function), `explain_score.md` (the parent's row-level security
   decides through it), `score_inspect.md` (a partitioned index refused; a partition's index under
   the partition's own rules).
+
+
+### C3: Global partition statistics
+
+- **Tests first** (`pg/src/partition_tests.rs`, from the drafted `c3-tests.rs`, checked against the
+  plan): `global_equals_one_index`, `global_mismatch_error`, `global_follows_set`,
+  `global_once_per_execution`, `global_two_searches_one_statement`, `global_field_numbering`,
+  `global_inheritance_refused`, `global_unindexed_leaf_refused`; beyond the plan
+  `global_leaves_on_two_indexes`, `global_scoring_options_refused`,
+  `global_through_parent_privileges` (below). The setting (`bitbm25.partition_statistics`, enum,
+  Userset, `scale.rs`) and the test counter `scale::GLOBAL_STATS_GATHERS` were added first so the
+  tests compile and fail on behaviour, not on a missing name.
+- **RED** on pg18 (`c3-red18.log`): 11 of 11 failed, each on the missing behaviour — no error
+  raised (inheritance parent, scoring options, mismatch, unindexed leaf), scores per partition
+  where the one-index copy's were expected (`equals_one_index`, `follows_set`, `field_numbering`,
+  `through_parent_privileges`), gathers 0 for 1 and 2 (`once_per_execution`,
+  `two_searches_one_statement`) — except `global_leaves_on_two_indexes`, which failed on its own
+  syntax (`SET bitbm25.debug_multi_index = union`: `union` is reserved); quoted and rerun alone
+  (`c3-red18b.log`): failed on the union form's scores being each partition's.
+- Draft corrections (before any run; not rulings on committed tests): the draft's second
+  `analyzed` helper removed (C2 defined it); `index_info(..)->'json_paths'->'first'`, not
+  `'paths'` (the key `index_info` writes); the counter lives in `scale.rs` beside the setting, as
+  the plan's file list puts it, not `scan::exec`.
+- Design (`scale.rs` "global partition statistics"): `global_stats(estate, top parent, index, desc,
+  pred, own)` sums, for the scored (BM25-weighted) leaves of the child's `pred`, every leaf
+  partition's index statistics: the leaves come from `find_all_inheritors` on the top parent, each
+  leaf's index from `find_all_inheritors` on the top partitioned index (the ancestor of the scanned
+  index whose table is the top parent, through `get_partition_ancestors`), opened
+  AccessShareLock. Fields are matched by (heap column, jsonb path), not by field number
+  (`field_map`), and the summed statistics are mapped back to the scanned index's numbering. Other
+  leaves' shares are cached once per (es_query_cxt, top parent, sorted scored (field, text) set)
+  (R29); the scanned child's own share is read again at each child's start, so concurrent pending
+  appends and pattern expansion never leave a term outside the statistics `with_stats` gets. The
+  scan uses it wherever it builds a `Search` or reads a source's statistics: the plain, matcher
+  (single and multi-source) and general paths, and `start_multi`'s probes and streamed search.
+- Ruling: `global_two_searches_one_statement`'s second arm reads `'w2 OR w3'`, not the plan's
+  `'w2 w3'` — TINQL's implicit operator is AND and no docs_p row holds both words (`'w' || g % 10`
+  bodies; checked), so the written arm matched nothing and couldn't compare scores — cost if wrong:
+  none; the arm still scores two terms.
+- Ruling: the LATERAL case compares each text's top 5 with `top_k_of` against the one-index copy's
+  rows for that text, not row by row in emitted order — bodies of three words tie on scores, and
+  the spec's Exactness rule fixes order only up to ties — cost if wrong: none; every score is
+  compared.
+- Ruling: global statistics apply only to scored scans (a bound score, or ORDER BY score); an
+  unscored child reads no statistics, so the inheritance and unattached-leaf refusals apply to
+  scored queries only (`global_inheritance_refused` pins the unscored query running) — cost if
+  wrong: none for results; rows never depend on statistics.
+- Ruling: planning doesn't read the setting (R29 had it withhold partial paths): scored children
+  never get partial paths since C2 (`may_be_partial`), and an unscored scan is never global; the
+  executor asserts no parallel scan under `global` — cost if wrong: an assertion, not a wrong score.
+- Ruling: scoring options (k1/b/dense_ratio variants) and `bitbm25.explain_score` under `global`
+  raise query-unsupported (`global_scoring_options_refused`) — `Rescore` reads the parts' own
+  statistics; a Rescore that takes outside statistics is an engine change left for later — cost if
+  wrong: a refused feature, never a wrong score.
+- Ruling: `global_stats` takes the descriptor and the child's own share beyond the plan's
+  signature, and `index` as `pg_sys::Relation` (the scan's open relation) — the own share is read
+  at the child's start (above) — cost: one `Search::stats` per child scan under `global`.
+- Ruling: the per-execution cache keeps at most 64 gatherings (oldest evicted) and forgets them
+  with a reset callback on `es_query_cxt` — a LATERAL over many texts would otherwise grow it per
+  row — cost if wrong: a re-gather when more than 64 texts alternate.
+- Ruling: three tests beyond the plan (`global_leaves_on_two_indexes`,
+  `global_scoring_options_refused`, `global_through_parent_privileges`) and unpruned cases in
+  `global_unindexed_leaf_refused` (C0's promise; a `file_fdw` partition over `/dev/null`, and the
+  ON ONLY partition unpruned) — unpruned, the planner's own `==>`-needs-an-index error (42704) comes
+  first, which the test pins — cost if wrong: none.
+- Ruling: the mismatch check compares each leaf with the first leaf on the analyzer, search
+  analyzer, analysis version, k1 and b of each scored field (not positions or position gaps, which
+  don't enter BM25) — cost if wrong: a refusal missed for a setting that changes scores; none
+  known.
+- Ruling: EXPLAIN ANALYZE shows `Partition Statistics: global` on a child only when the child used
+  global statistics (scored, setting on), not on every child under the setting — cost if wrong:
+  none.
+- Security: every check C3 adds reads through the parent: the gather opens other partitions'
+  indexes internally to sum counts, never shows them; the statement's privileges and policies are
+  the top parent's, which Postgres has already checked for the query. `global_through_parent_privileges`
+  pins a role with SELECT on docs_p only (scores equal the owner's; `docs_p2` named directly →
+  42501) and the parent's policy (scores over the visible rows only, statistics still global, as
+  under `partition`, where statistics are the index's).
+- **GREEN** on pg18 (`c3-green18.log`): the `global_` filter, 11 of 11. Full pgrx suites with C3:
+  pg18 (`c3-all18.log`) 676 of 677 and pg17 (`c3-all17.log`) 675 of 675 — the pg18 failure was
+  `diag_tests::unit::every_error_id_has_page` (`partition-statistics-mismatch is not listed in
+  docs/errors/README.md`): the new page wasn't indexed; the index row was added (and the
+  `query-unsupported` row's stale "a partitioned table" replaced by the current causes, as
+  llms.txt has them), the test untouched, and rerun alone on 18 (`c3-page18.log`): 1 of 1; the
+  pg17 run already had the row. No TAP test in C3 (the plan names none); no engine change. No
+  timing failure.
+- Docs: `partition-statistics-mismatch.md` (new; README and llms.txt rows), `query-unsupported.md`
+  (global statistics over an inheritance parent, a partition outside the partitioned index, scoring
+  options or explain_score under `global`).

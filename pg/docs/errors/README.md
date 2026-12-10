@@ -19,13 +19,14 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [option-invalid](option-invalid.md) | 22023 | An index option was given a value outside its set, or options that don't combine (a stemmer with case_folding = 'preserve') |
 | [option-unsupported](option-unsupported.md) | 0A000 | A TIN index option or value that pg_bitbm25 doesn't support yet |
 | [parallel-build-restarted](parallel-build-restarted.md) | 00000 | Informational (LOG): a parallel build met jsonb paths its pre-pass hadn't seen and ran again serially |
+| [partition-statistics-mismatch](partition-statistics-mismatch.md) | 22023 | Under `bitbm25.partition_statistics = global`, the partitions' indexes score a field with different settings, so their statistics can't be summed |
 | [phrase-needs-positions](phrase-needs-positions.md) | 55000 | A phrase or proximity query on an index built without positions |
 | [query-canceled](query-canceled.md) | 57014 | The statement was canceled or timed out while the engine ran |
 | [query-syntax](query-syntax.md) | 42601 | The TINQL query text doesn't parse |
 | [query-too-deep](query-too-deep.md) | 54000 | The query nests parentheses deeper than the engine allows |
 | [query-too-many-patterns](query-too-many-patterns.md) | 54000 | Too many wildcard or fuzzy patterns in one query |
 | [query-too-many-terms](query-too-many-terms.md) | 54000 | The query expands to more terms than the engine allows |
-| [query-unsupported](query-unsupported.md) | 0A000 | A query shape pg_bitbm25 doesn't plan yet (a partitioned table, TABLESAMPLE, ON CONFLICT) |
+| [query-unsupported](query-unsupported.md) | 0A000 | A query shape pg_bitbm25 doesn't plan yet (TABLESAMPLE, ON CONFLICT, `max_score` over a partitioned table, global partition statistics over an inheritance parent or a partition outside the partitioned index) |
 | [query-array-form-unsupported](query-array-form-unsupported.md) | 0A000 | `==> ALL`, or `==> ANY` over a column's array or in a join's `ON` |
 | [dismax-tie-breaker-out-of-range](dismax-tie-breaker-out-of-range.md) | 22023 | `bitbm25.disjunction_max`'s tie-breaker outside [0, 1], NULL, or varying by row |
 | [query-too-many-leaves](query-too-many-leaves.md) | 54000 | More than 4,096 `==>` leaves on one table, a tie-breaking dis-max nested three deep, or more than 256 indexes for one scan |
