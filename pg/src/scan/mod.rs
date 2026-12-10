@@ -170,6 +170,22 @@ pub(crate) fn explain_score_bound_function() -> Option<pg_sys::Oid> {
     cached(c"explain_score_bound_function", || bitbm25_function(c"explain_score_bound", &[pg_sys::TIDOID, pg_sys::INT8OID, pg_sys::INT4OID], true))
 }
 
+/// The bound forms over a partitioned table or an inheritance parent (C2, spec §4 "Scores"),
+/// which also take the row's `tableoid`: `score_bound_part(tid, oid, bigint)`,
+/// `score_variant_bound_part(tid, oid, bigint, int)`, `explain_score_bound_part(tid, oid, bigint,
+/// int)`, looked up as `score_bound` is.
+pub(crate) fn score_bound_part_function() -> Option<pg_sys::Oid> {
+    cached(c"score_bound_part_function", || bitbm25_function(c"score_bound_part", &[pg_sys::TIDOID, pg_sys::OIDOID, pg_sys::INT8OID], true))
+}
+
+pub(crate) fn score_variant_bound_part_function() -> Option<pg_sys::Oid> {
+    cached(c"score_variant_bound_part_function", || bitbm25_function(c"score_variant_bound_part", &[pg_sys::TIDOID, pg_sys::OIDOID, pg_sys::INT8OID, pg_sys::INT4OID], true))
+}
+
+pub(crate) fn explain_score_bound_part_function() -> Option<pg_sys::Oid> {
+    cached(c"explain_score_bound_part_function", || bitbm25_function(c"explain_score_bound_part", &[pg_sys::TIDOID, pg_sys::OIDOID, pg_sys::INT8OID, pg_sys::INT4OID], true))
+}
+
 /// `bitbm25.leaf(bigint, int)`: a `==>`'s per-row value from its scan. The planner writes it into
 /// the scan's quals whatever the role (a plan's function calls need EXECUTE, not schema USAGE), so
 /// it's looked up without a USAGE check.

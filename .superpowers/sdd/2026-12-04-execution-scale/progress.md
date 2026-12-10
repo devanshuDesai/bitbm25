@@ -1300,3 +1300,120 @@ PGRX_HOME `pgrx-w2` (servers 29317/29318), rustup's rustc 1.100.0 (0ef1bc386). S
     columns mapped by name (`may_see_stats_through`).
   - `operator-without-index.md` gains the partition case, the flattened UNION ALL bullet and its fix
     (the `==>` in each arm's own WHERE); `query-unsupported.md` drops the retired case.
+
+### C2: Scores over partitions, and the parent's row-level security
+
+- **Tests first** (`pg/src/partition_tests.rs`): `partition_top_k_merge_append`,
+  `partition_scores_everywhere`, `equal_ctids_across_partitions`, `variant_scores_over_partitions`,
+  `max_score_over_partitions_refused`, `highlight_over_partitions`,
+  `no_partial_paths_for_scored_children`; `pg/t/045_partitions.pl` (its first case: scores equal each
+  partition's own top 3, `score_bound_part(` in EXPLAIN VERBOSE, then R7's dropped function in a
+  fresh session). Added inside C2 at the lead's request (a security finding in C1's code, below):
+  `explain_score_hidden_through_parent`, `child_policy_ignored_through_parent`,
+  `score_inspect_names_a_partition_index`.
+- **RED** on pg18 at C1's head (`c2-red18.log`): 6 of the 7 C2 tests failed — `partition_top_k_merge_append`,
+  `partition_scores_everywhere`, `equal_ctids_across_partitions` on `bitbm25.score can't find the
+  scan it belongs to`; `max_score_over_partitions_refused` on `bitbm25.max_score can't find the scan
+  it belongs to` (0A000, but not query-unsupported's message);
+  `no_partial_paths_for_scored_children` on a `Parallel Custom Scan` under the scored query's
+  `Parallel Append`; `variant_scores_over_partitions` on its own call form (below).
+  `highlight_over_partitions` passed: it pins Functions' rule (review M4), which C2 keeps. Every
+  statement of `partition_scores_everywhere` was also run alone at C1's head (psql): each raised
+  `bitbm25.score can't find the scan it belongs to`, recorded in the test's comment.
+- **RED** at C1's head for the corrected variant test (`c2-red18b.log`, in the suite worktree at
+  54446c9 with C2's tests copied in): failed on `score_variant_bound_part` absent from the plan (EXPLAIN VERBOSE shows the unbound
+  `bitbm25.score(docs_p_1.ctid, NULL::real, '2'::real, ..)`). TAP `t/045_partitions.pl` at C1's head
+  (`c2-tap-red18.log`): failed at its first statement, `bitbm25.score can't find the scan it belongs to`.
+- **RED** for the row-level security tests with C2's binding and without the fix
+  (`c2-mid18b.log`): `explain_score_hidden_through_parent` failed on `"hidden"` absent with `df`
+  2.0 shown to a role the parent's policy restricts (the leak); `child_policy_ignored_through_parent`
+  failed on `"hidden": "row-level security"` through the parent, where Postgres applies no policy
+  (over-hiding). `score_inspect_names_a_partition_index` passed: it pins behaviour that was right
+  (below). Before C2 the leak was unreachable: at 54446c9 every score over a parent raised "can't
+  find the scan"; C2's binding would have exposed it.
+- Ruling: `variant_scores_over_partitions` calls `bitbm25.score(ctid, dense_ratio => NULL, k1 => 2)`,
+  not the written `bitbm25.score(ctid, k1 => 2)` — the latter doesn't resolve (`function
+  bitbm25.score(tid, k1 => integer) does not exist`; every existing variant test names
+  `dense_ratio` first), so its first RED failed for that reason and not for the binding; the
+  corrected test's RED was rerun at C1's head — cost if wrong: none; same assertions, valid call.
+- Ruling: `variant_scores_over_partitions` inserts ten longer rows repeating `w1` (ids -5..-1 into
+  the first partition, 10600..10604 into the default one) before querying — with C2's binding the
+  test's guard `k1 => 2 changes the scores` failed: every docs_p body is three distinct words, so
+  a one-word query scores its idf whatever k1 and b are (tf 1, length = avglen), and the guard
+  could never hold; the binding assertion before it had passed — cost if wrong: none; the guard
+  now tests what it says, and the per-partition equality covers the new rows too.
+- Ruling: `explain_score_hidden_through_parent`'s `dense_ratio` statement reads `'common OR rare'`,
+  not `'common rare'` — TINQL's implicit operator is AND, so the written query matched no row for
+  anyone (checked by hand on a plain table too) and the test failed on an empty result before
+  reaching its row-level security assertions — cost if wrong: none; the statement now has rows for
+  the assertions to judge.
+- Ruling: the scan's binding is 0b's `bind_scores` with a family mode (the plan's `bind_scores_part`):
+  at a child's hook, every score call whose ctid names the top parent or any member of its family
+  becomes the `_part` form with the row's `tableoid`, one key K for the family; the tableoid Var is
+  added to every family member's reltarget when the top parent lacks it (all members, so the
+  append's children stay positionally aligned even where an inherited UPDATE's row identity
+  already carries tableoid) — cost if wrong: a second walker to keep in step with 0b's.
+- Ruling: `explain_score_bound_part` returns `Option<JsonB>`, not the plan's `JsonB` — as
+  `explain_score_bound` does, NULL for a row its scan doesn't hold — cost if wrong: none.
+- Ruling: in part mode a call's own-scan shortcut (`own()`) is NaN, so every row's score comes from
+  the scan found by (K, tableoid) — cost if wrong: one hash lookup per row over partitions.
+- Ruling: scored partial paths are withheld from children (`may_be_partial` requires a base
+  relation for a scored scan, the plan's rule), so scored partitions plan non-partial
+  scans under a non-parallel Append; unscored ones keep `Parallel Append` over parallel children —
+  cost if wrong: no parallelism for scored queries over partitions until a later wave.
+- Ruling: R7's missing function raises query-unsupported naming the `_part` function, hint to
+  recreate the extension (`part_function_missing`); the error page gains that cause and the
+  max_score-over-partitions cause — cost if wrong: none.
+- Ruling (security finding, the lead's, in C1's 54446c9): `explain_score`'s hiding tested the
+  partition's row-level security, not the top parent's. Fixed with one rule in `scan/cost.rs`:
+  `governing(heap, parent)` (the top parent when the scan reads a child through it, else the
+  heap) and `rls_restricts(heap, parent)`; `may_see_stats_through` and `functions::rls_applies`
+  (an index named directly: no parent) now go through it, and the scan's `Explaining.hidden` reads
+  `rls_restricts(heap, Private.parent)` — cost if wrong: a stricter or looser gate than Postgres
+  applies; both directions are pinned by the two tests above.
+- Audit (every `rls_applies`, `may_select`, `pg_class_aclcheck`, `check_enable_rls` and security
+  qual test in the extension), fixed or fine:
+  - `scan/exec.rs` `Explaining.hidden` (explain_score, its `_bound` and `_part` forms): **fixed**,
+    as above.
+  - `functions.rs` `score_inspect` (`hidden`, the `dense_ratio` elision): **fine** — it names an
+    index directly (regclass) and is never bound to a scan; a partitioned table's index is refused
+    (`not-a-bitbm25-index`), and a partition's index needs SELECT on the partition
+    (`resolve_field`) and then the partition's own policies apply, as Postgres applies them to a
+    query naming the partition. Pinned by `score_inspect_names_a_partition_index`. The lead's note
+    placed a bound call here; there is none.
+  - `functions.rs` `bound()` (`trusted` for the highlight and snippet `_bound` twins): **fine** —
+    the support function binds at expression preprocessing to an index of the table the query's
+    RTE names; over a partitioned table there is none (partitioned indexes skipped, review M4), so
+    the call stays standalone (`highlight_over_partitions`); an inheritance parent binds to the
+    parent's own index and checks the parent, the table the query names; a partition or child
+    named directly is its own table.
+  - `functions.rs` `paths_hidden`, `require_select`/`may_select`, `more_like`: **fine** — functions
+    that take an index directly (field lists, `resolve_field`, `more_like_this`).
+  - `inspect.rs:109` (`explain_query`) and `:193` (`index_info`): **fine**, unchanged at the lead's
+    instruction — an index named directly; Postgres applies a partition's own policies and
+    privileges when it is queried directly.
+  - `synonyms.rs:88`, `:101`: **fine** — an index named directly.
+  - `scan/cost.rs` `may_see_stats` via `may_see_stats_through` (EXPLAIN's engine counters):
+    **fine** since C1 (top parent, columns by name); now through `governing`. The reverse case is
+    pinned by `child_policy_ignored_through_parent`.
+  - `scan/cost.rs` `stats_visible` (the planner's estimate): **fine** since C1 — `parent_oid` and
+    `secured` over the ancestors.
+  - `scan/plan.rs` `secured` (the matcher's refusal over expression or partial indexes, review
+    RLS 1's probe rule, the estimate): **fine** since C1 — security quals of the relation and its
+    ancestors: a child's own policies never reach a child read through its parent, the parent's
+    do (as Postgres moves them into the child's base restrictions).
+  - `scan/plan.rs` `join_limit_hint`'s `check_enable_rls` on the other relation: **fine** — it
+    walks `all_baserels`, which holds no child; a partitioned base relation is checked as itself,
+    the table the query names.
+- **GREEN** on pg18 (`c2-green18.log`): the `partition` filter, 21 of 21 (C1's 11 and C2's 10).
+  Full pgrx suites with C2: pg18 (`c2-all18.log`) 665 of 666 and pg17 (`c2-all17.log`) 663 of 664 —
+  the one failure on both was `functions_tests::every_function_has_page` (`no page for
+  bitbm25.explain_score_bound_part`): `internal.md` wrote the `_part` names with their argument lists
+  inside the backticks, where the check looks for `` `bitbm25.<name>` ``; the page was rewritten, the
+  test untouched, and rerun alone on both (`c2-fn18.log`, `c2-fn17.log`): 1 of 1 each. TAP
+  `t/045_partitions.pl` on 18 (`c2-tap18.log`) and 17 (`c2-tap17.log`): 6 of 6 each. No timing
+  failure.
+- Docs: `internal.md` (the three `_part` functions), `query-unsupported.md` (max_score over a
+  parent; the missing `_part` function), `explain_score.md` (the parent's row-level security
+  decides through it), `score_inspect.md` (a partitioned index refused; a partition's index under
+  the partition's own rules).

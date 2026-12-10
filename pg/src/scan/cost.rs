@@ -188,16 +188,35 @@ unsafe fn selectivity(rel: *mut pg_sys::RelOptInfo, left: *mut pg_sys::Node, tex
     }
 }
 
-/// `may_see_stats` for a scan of `heap` read through its top parent `parent` (a partition or an
-/// inheritance child; InvalidOid: none): the parent's row-level security and privileges are what
-/// the query is checked against, its columns found by name (spec §4, R19).
+/// The table whose row-level security and privileges govern a scan of `heap` read through its
+/// top parent `parent` (a partition or an inheritance child; InvalidOid: none): the parent, since
+/// Postgres checks a child scanned through its parent against the parent's policies and grants
+/// alone, and a child's own only when the query names it (spec §4, R19, R38). Every check of what
+/// a scan, or a call bound to one, may show goes through here; a function that names an index
+/// directly (`score_inspect`, `explain_query`, `inspect`) checks that index's own table, as
+/// Postgres checks a partition named directly.
+pub(crate) fn governing(heap: pg_sys::Oid, parent: pg_sys::Oid) -> pg_sys::Oid {
+    if parent == pg_sys::InvalidOid { heap } else { parent }
+}
+
+/// Whether row-level security restricts the caller's rows of a scan of `heap` read through
+/// `parent` (`governing`'s table), so the statistics of every row are hidden from it, as
+/// `pg_stats` hides a table's (R38).
+pub(crate) fn rls_restricts(heap: pg_sys::Oid, parent: pg_sys::Oid) -> bool {
+    // SAFETY: a catalog check for the current user.
+    unsafe { pg_sys::check_enable_rls(governing(heap, parent), pg_sys::InvalidOid, true) == pg_sys::CheckEnableRlsResult::RLS_ENABLED as i32 }
+}
+
+/// `may_see_stats` for a scan of `heap` read through its top parent `parent` (`governing`'s
+/// table), the parent's columns found by name (spec §4, R19).
 pub(crate) unsafe fn may_see_stats_through(heap: pg_sys::Oid, parent: pg_sys::Oid, attnos: &[i16]) -> bool {
     // SAFETY: catalog checks for the current user.
     unsafe {
-        if parent == pg_sys::InvalidOid {
+        let table = governing(heap, parent);
+        if table == heap {
             return may_see_stats(heap, attnos);
         }
-        may_see_stats(parent, &attnos.iter().map(|&a| parent_attno(heap, parent, a)).collect::<Vec<_>>())
+        may_see_stats(table, &attnos.iter().map(|&a| parent_attno(heap, table, a)).collect::<Vec<_>>())
     }
 }
 

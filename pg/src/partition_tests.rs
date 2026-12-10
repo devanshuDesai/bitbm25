@@ -264,4 +264,335 @@ mod tests {
         let text = counters(hq);
         assert!(text.contains("Engine Counters: hidden (row-level security)") && !text.contains("Rows Scored"), "{text}");
     }
+
+    // ---- C2: scores over partitions, bound by (tableoid, ctid) ----
+
+    /// (id, score bits) of `sql`'s rows (an int id, then a real score), sorted by id.
+    fn id_scores(sql: &str) -> Vec<(i32, u32)> {
+        let mut v: Vec<(i32, u32)> = Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap().to_bits())).collect());
+        v.sort_unstable();
+        v
+    }
+
+    /// `sql` (naming `from`) over each of `tables` alone, its (id, score bits) united.
+    fn union_scores(sql: &str, from: &str, tables: &[&str]) -> Vec<(i32, u32)> {
+        let mut v: Vec<(i32, u32)> = tables.iter().flat_map(|t| id_scores(&sql.replace(from, t))).collect();
+        v.sort_unstable();
+        v
+    }
+
+    fn indexed_docs_p() {
+        docs_p();
+        Spi::run("CREATE INDEX docs_p_idx ON docs_p USING bitbm25 (body); ANALYZE docs_p").unwrap();
+    }
+
+    fn verbose(sql: &str) -> String {
+        Spi::connect(|c| c.select(&format!("EXPLAIN (VERBOSE, COSTS OFF) {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"))
+    }
+
+    /// The top 10 by score is Merge Append over each partition's ordered scan, each stopping at
+    /// the LIMIT; rows and scores are the top 10 of the union of each partition's own query.
+    #[pg_test]
+    fn partition_top_k_merge_append() {
+        indexed_docs_p();
+        let q = "SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC LIMIT 10";
+        let e = explain(q);
+        assert!(e.contains("Limit") && e.contains("Merge Append") && scans(&e) == 5 && e.matches("Limit Hint: 10").count() == 5, "{e}");
+        let got = id_scores(q);
+        let all = union_scores("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1'", "docs_p", &LEAVES);
+        top_k_of(&got, &all, 10);
+    }
+
+    /// `got` is a top `k` of `all` by score: `k` rows, none twice, each with its own score in
+    /// `all`, the same multiset of scores as `all`'s best `k`, and every row scoring above the
+    /// k-th is in it (rows tied at the k-th may be any of them).
+    fn top_k_of(got: &[(i32, u32)], all: &[(i32, u32)], k: usize) {
+        assert_eq!(got.len(), k, "{got:?}");
+        let mut seen = std::collections::BTreeSet::new();
+        for r in got {
+            assert!(seen.insert(r.0), "{} twice", r.0);
+            assert!(all.contains(r), "{r:?} is not a row with its own score");
+        }
+        let mut best: Vec<f32> = all.iter().map(|r| f32::from_bits(r.1)).collect();
+        best.sort_by(|a, b| b.total_cmp(a));
+        let mut mine: Vec<f32> = got.iter().map(|r| f32::from_bits(r.1)).collect();
+        mine.sort_by(|a, b| b.total_cmp(a));
+        assert_eq!(mine, best[..k].to_vec());
+        for r in all.iter().filter(|r| f32::from_bits(r.1) > best[k - 1]) {
+            assert!(got.contains(r), "{r:?} scores above the k-th and is missing");
+        }
+    }
+
+    /// Scores anywhere a query reads them, each row its partition's own score (bit for bit). Under
+    /// C1's binding (54446c9: `c2-red18.log`, each statement also run alone) every statement here
+    /// raised `bitbm25.score can't find the scan it belongs to`.
+    #[pg_test]
+    fn partition_scores_everywhere() {
+        indexed_docs_p();
+        let base = "SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1'";
+        let all = union_scores(base, "docs_p", &LEAVES);
+        assert!(all.len() > 100);
+        // the select list
+        assert_eq!(id_scores(base), all);
+        // only in ORDER BY: the order of the union by (score desc, id)
+        let order: Vec<i32> = Spi::connect(|c| c.select("SELECT id FROM docs_p WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC, id", None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect());
+        let mut want = all.clone();
+        want.sort_by(|a, b| f32::from_bits(b.1).total_cmp(&f32::from_bits(a.1)).then(a.0.cmp(&b.0)));
+        assert_eq!(order, want.iter().map(|r| r.0).collect::<Vec<_>>());
+        // a window function's order
+        let ranks: Vec<(i32, i64)> = Spi::connect(|c| c.select("SELECT id, rank() OVER (ORDER BY bitbm25.score(ctid) DESC) FROM docs_p WHERE body ==> 'w1' ORDER BY id", None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<i64>(2).unwrap().unwrap())).collect());
+        for (id, rank) in ranks {
+            let s = f32::from_bits(all.iter().find(|r| r.0 == id).unwrap().1);
+            assert_eq!(rank, 1 + all.iter().filter(|r| f32::from_bits(r.1) > s).count() as i64, "{id}");
+        }
+        // an aggregate grouped by another column
+        let maxes: Vec<(i32, u32)> = id_scores("SELECT tenant, max(bitbm25.score(ctid)) FROM docs_p WHERE body ==> 'w1' GROUP BY tenant");
+        assert!(!maxes.is_empty());
+        for (tenant, m) in maxes {
+            let want = all.iter().filter(|r| r.0 % 10 == tenant).map(|r| f32::from_bits(r.1)).fold(f32::MIN, f32::max);
+            assert_eq!(m, want.to_bits(), "tenant {tenant}");
+        }
+        // read at an outer level
+        assert_eq!(id_scores("SELECT * FROM (SELECT id, bitbm25.score(ctid) s FROM docs_p WHERE body ==> 'w1') q WHERE s > 0"), all);
+        // under an intermediate partitioned table
+        Spi::run(
+            "CREATE TABLE docs_q (id int, tenant int, body text) PARTITION BY RANGE (id);
+             CREATE TABLE docs_q1 PARTITION OF docs_q FOR VALUES FROM (MINVALUE) TO (5000);
+             CREATE TABLE docs_q2 PARTITION OF docs_q FOR VALUES FROM (5000) TO (MAXVALUE) PARTITION BY LIST (tenant);
+             CREATE TABLE docs_q2a PARTITION OF docs_q2 FOR VALUES IN (0, 1, 2, 3, 4);
+             CREATE TABLE docs_q2b PARTITION OF docs_q2 DEFAULT;
+             INSERT INTO docs_q SELECT g, g % 10, 'w' || g % 100 || ' w' || g * 7 % 100 || ' w' || g * 3 % 100 FROM generate_series(0, 9999) g;
+             CREATE INDEX docs_q_idx ON docs_q USING bitbm25 (body); ANALYZE docs_q",
+        )
+        .unwrap();
+        let q = "SELECT id, bitbm25.score(ctid) FROM docs_q WHERE body ==> 'w1'";
+        let want = union_scores(q, "docs_q", &["docs_q1", "docs_q2a", "docs_q2b"]);
+        assert_eq!(id_scores(q), want);
+        let top = id_scores(&format!("{q} ORDER BY bitbm25.score(ctid) DESC LIMIT 7"));
+        top_k_of(&top, &want, 7);
+    }
+
+    /// Two partitions' rows at the same ctid, with different scores: each row gets its own.
+    #[pg_test]
+    fn equal_ctids_across_partitions() {
+        Spi::run(
+            "CREATE TABLE eq (id int, body text) PARTITION BY LIST (id);
+             CREATE TABLE eq1 PARTITION OF eq FOR VALUES IN (1, 3, 4, 5); CREATE TABLE eq2 PARTITION OF eq FOR VALUES IN (2, 6, 7, 8);
+             INSERT INTO eq VALUES (1, 'apple pie'), (2, 'apple tart'), (3, 'apple'), (4, 'apple crumble'), (5, 'pear'), (6, 'plum'), (7, 'fig'), (8, 'kiwi');
+             CREATE INDEX eq_idx ON eq USING bitbm25 (body)",
+        )
+        .unwrap();
+        let rows: Vec<(String, i32, f32)> = Spi::connect(|c| c.select("SELECT ctid::text, id, bitbm25.score(ctid) FROM eq WHERE body ==> 'apple'", None, &[]).unwrap().map(|r| (r.get::<String>(1).unwrap().unwrap(), r.get::<i32>(2).unwrap().unwrap(), r.get::<f32>(3).unwrap().unwrap())).collect());
+        let at = |id: i32| rows.iter().find(|r| r.1 == id).unwrap_or_else(|| panic!("{id}: {rows:?}")).clone();
+        let (a, b) = (at(1), at(2));
+        assert_eq!((a.0.as_str(), b.0.as_str()), ("(0,1)", "(0,1)"), "{rows:?}");
+        assert_ne!(a.2.to_bits(), b.2.to_bits(), "{rows:?}");
+        let mut got = id_scores("SELECT id, bitbm25.score(ctid) FROM eq WHERE body ==> 'apple'");
+        got.sort_unstable();
+        assert_eq!(got, union_scores("SELECT id, bitbm25.score(ctid) FROM eq WHERE body ==> 'apple'", " eq ", &[" eq1 ", " eq2 "]));
+    }
+
+    /// A score with options over partitions: each partition's own variant.
+    #[pg_test]
+    fn variant_scores_over_partitions() {
+        indexed_docs_p();
+        // docs_p's bodies are three distinct words, so a one-word query scores its idf whatever
+        // k1 and b are; longer rows repeating w1, in the first partition and the default one,
+        // make k1 matter
+        Spi::run("INSERT INTO docs_p SELECT g, 0, 'w1 w1 w2 w3 w4 w5 w6' FROM generate_series(-5, -1) g UNION ALL SELECT g, 0, 'w1 w1 w1 w9' FROM generate_series(10600, 10604) g").unwrap();
+        let q = "SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) FROM docs_p WHERE body ==> 'w1'";
+        let v = verbose(q);
+        assert!(v.contains("score_variant_bound_part"), "{v}");
+        let got = id_scores(q);
+        assert_eq!(got, union_scores(q, "docs_p", &LEAVES));
+        assert_ne!(got, id_scores("SELECT id, bitbm25.score(ctid) FROM docs_p WHERE body ==> 'w1'"), "k1 => 2 changes the scores");
+        // explain_score too: each row's own partition's
+        let ex = |sql: &str| -> Vec<(i32, String)> {
+            let mut v: Vec<(i32, String)> = Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<pgrx::JsonB>(2).unwrap().unwrap().0.to_string())).collect());
+            v.sort();
+            v
+        };
+        let e = "SELECT id, bitbm25.explain_score(ctid) FROM docs_p WHERE body ==> 'w1' AND id % 97 = 0";
+        assert!(verbose(e).contains("explain_score_bound_part"), "{}", verbose(e));
+        let mut want: Vec<(i32, String)> = LEAVES.iter().flat_map(|l| ex(&e.replace("docs_p", l))).collect();
+        want.sort();
+        assert!(!want.is_empty());
+        assert_eq!(ex(e), want);
+    }
+
+    /// R14: max_score over a partitioned table compares scores of different collections: refused.
+    #[pg_test]
+    fn max_score_over_partitions_refused() {
+        indexed_docs_p();
+        let f = fields("SELECT id, bitbm25.max_score(ctid) FROM docs_p WHERE body ==> 'w1'");
+        assert_eq!(f[0], "0A000", "{f:?}");
+        assert!(f[1].contains("max_score") && f[3].ends_with("See bitbm25 error query-unsupported."), "{f:?}");
+    }
+
+    /// Functions' rule stands (its final review M4: a partitioned index is skipped): an explicit
+    /// query highlights standalone; with none, highlight-no-query, never not-a-bitbm25-index.
+    #[pg_test]
+    fn highlight_over_partitions() {
+        indexed_docs_p();
+        let hl: String = Spi::get_one("SELECT bitbm25.highlight(body, query => 'w1') FROM docs_p WHERE id = 1").unwrap().unwrap();
+        assert_eq!(hl, "<b>w1</b> w7 w13");
+        let f = fields("SELECT bitbm25.highlight(body) FROM docs_p WHERE body ==> 'w1'");
+        assert!(f[3].ends_with("See bitbm25 error highlight-no-query."), "{f:?}");
+    }
+
+    /// Children carrying a score get no partial paths (a worker's scan would score with its
+    /// own DSM statistics and the leader evaluates the bound call); without one, Parallel Append
+    /// over parallel children.
+    #[pg_test]
+    fn no_partial_paths_for_scored_children() {
+        Spi::run(
+            "CREATE TABLE pp (id int, body text) PARTITION BY RANGE (id);
+             CREATE TABLE pp1 PARTITION OF pp FOR VALUES FROM (MINVALUE) TO (5000); CREATE TABLE pp2 PARTITION OF pp FOR VALUES FROM (5000) TO (MAXVALUE);
+             INSERT INTO pp SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 FROM generate_series(0, 9999) g;
+             SET maintenance_work_mem = '64MB'; CREATE INDEX pp_idx ON pp USING bitbm25 (body) WITH (target_segment_count = 4); ANALYZE pp;
+             SET max_parallel_workers_per_gather = 4; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0;
+             SET min_parallel_table_scan_size = 0; SET bitbm25.max_parallel_workers = 4; SET bitbm25.parallel_min_matches = 0",
+        )
+        .unwrap();
+        assert_eq!(crate::testing::manifest_of("pp1_body_idx").segments.len(), 4);
+        let plain = "SELECT id FROM pp WHERE body ==> 'w1'";
+        let e = explain(plain);
+        assert!(e.contains("Parallel Append") && e.contains("Parallel Custom Scan (bitbm25)"), "{e}");
+        let scored = "SELECT id, bitbm25.score(ctid) FROM pp WHERE body ==> 'w1'";
+        let e = explain(scored);
+        assert!(!e.contains("Parallel Custom Scan") && scans(&e) == 2, "{e}");
+        let got = id_scores(scored);
+        assert_eq!(got, union_scores(scored, " pp ", &[" pp1 ", " pp2 "]));
+        let mut ids_plain = ids(plain);
+        ids_plain.sort_unstable();
+        assert_eq!(ids_plain, got.iter().map(|r| r.0).collect::<Vec<_>>());
+    }
+
+    // ---- C2: the parent's row-level security governs a scan reached through it ----
+
+    /// rp(id, body) in partitions rp1 (ids 1-20) and rp2 (21-40), one index on the parent, and
+    /// role bitbm25_prl with SELECT on rp alone. Row 1 holds `common zebra fish`, row 2 `rare
+    /// zebra`, rows 3-10 plain words; rows 11-40 `common zebrafish`.
+    fn rls_partitions() {
+        Spi::run(
+            "CREATE TABLE rp (id int, body text) PARTITION BY RANGE (id);
+             CREATE TABLE rp1 PARTITION OF rp FOR VALUES FROM (MINVALUE) TO (21);
+             CREATE TABLE rp2 PARTITION OF rp FOR VALUES FROM (21) TO (MAXVALUE);
+             INSERT INTO rp SELECT g, CASE g WHEN 1 THEN 'common zebra fish' WHEN 2 THEN 'rare zebra' ELSE 'plain words ' || g END FROM generate_series(1, 10) g;
+             INSERT INTO rp SELECT g, 'common zebrafish ' || g FROM generate_series(11, 40) g;
+             CREATE INDEX rp_idx ON rp USING bitbm25 (body); ANALYZE rp;
+             CREATE ROLE bitbm25_prl; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_prl; GRANT SELECT ON rp TO bitbm25_prl",
+        )
+        .unwrap();
+    }
+
+    /// (id, score, explain_score) of `sql`'s rows.
+    fn id_json(sql: &str) -> Vec<(i32, f32, serde_json::Value)> {
+        Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap(), r.get::<pgrx::JsonB>(3).unwrap().unwrap().0)).collect())
+    }
+
+    /// `EXPLAIN ANALYZE`'s lines of `sql`.
+    fn analyzed(sql: &str) -> String {
+        Spi::connect(|c| c.select(&format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"))
+    }
+
+    /// `e` hides the statistics of every row (R38) and keeps the row's own numbers.
+    fn assert_hidden(e: &serde_json::Value) {
+        assert_eq!(e["hidden"], "row-level security", "{e}");
+        for leaf in e["leaves"].as_array().unwrap() {
+            for t in leaf["terms"].as_array().unwrap() {
+                for k in ["df", "n", "avglen", "idf"] {
+                    assert!(t[k].is_null(), "{k}: {e}");
+                }
+                for k in ["tf", "length", "weight", "k1", "b", "contribution"] {
+                    assert!(t[k].is_number(), "{k}: {e}");
+                }
+            }
+        }
+    }
+
+    /// Row-level security on the parent alone: a role it restricts reads the partitions through
+    /// the parent under the parent's policy, so `explain_score` hides the statistics of every row
+    /// there, as on a plain table (R38), the `dense_ratio` policy's explanation too. Before the
+    /// fix the partition's own row-level security (none) decided, and the statistics showed.
+    #[pg_test]
+    fn explain_score_hidden_through_parent() {
+        rls_partitions();
+        Spi::run("ALTER TABLE rp ENABLE ROW LEVEL SECURITY; CREATE POLICY low ON rp USING (id <= 10)").unwrap();
+        let sql = "SELECT id, bitbm25.score(ctid), bitbm25.explain_score(ctid) FROM rp WHERE body ==> 'zebra OR rare' ORDER BY id";
+        let dense = "SELECT id, bitbm25.score(ctid, dense_ratio => 0.5), bitbm25.explain_score(ctid) FROM rp WHERE body ==> 'common OR rare' ORDER BY id";
+        // the owner, whom row-level security doesn't restrict: nothing hidden
+        for (_, _, e) in id_json(sql) {
+            assert!(e.get("hidden").is_none(), "{e}");
+            assert!(e["leaves"][0]["terms"][0]["df"].is_number(), "{e}");
+        }
+        assert!(id_json(dense).iter().all(|r| r.2.get("hidden").is_none()));
+        Spi::run("SET ROLE bitbm25_prl").unwrap();
+        let (rows, drows) = (id_json(sql), id_json(dense));
+        Spi::run("RESET ROLE").unwrap();
+        assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(drows.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 2]);
+        for (_, s, e) in &rows {
+            assert_hidden(e);
+            assert_eq!((e["value"].as_f64().unwrap() as f32).to_bits(), s.to_bits(), "{e}");
+        }
+        for (_, _, e) in &drows {
+            assert_hidden(e);
+        }
+    }
+
+    /// The reverse: row-level security on a partition alone. Read through its parent, Postgres
+    /// applies the parent's policies only (none here), so every row reads and nothing is hidden:
+    /// neither `explain_score`'s statistics nor the engine counters. Read directly, the
+    /// partition's own policy applies, and both hide. The gate hides exactly what Postgres does.
+    #[pg_test]
+    fn child_policy_ignored_through_parent() {
+        rls_partitions();
+        Spi::run("ALTER TABLE rp1 ENABLE ROW LEVEL SECURITY; CREATE POLICY low ON rp1 USING (id <= 10); GRANT SELECT ON rp1 TO bitbm25_prl").unwrap();
+        let through = "SELECT id, bitbm25.score(ctid), bitbm25.explain_score(ctid) FROM rp WHERE body ==> 'zebra OR rare OR zebrafish' ORDER BY id";
+        let direct = through.replace(" rp ", " rp1 ");
+        Spi::run("SET ROLE bitbm25_prl").unwrap();
+        let (t, d) = (id_json(through), id_json(&direct));
+        let (tc, dc) = (analyzed(through), analyzed(&direct));
+        Spi::run("RESET ROLE").unwrap();
+        assert_eq!(t.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 2].into_iter().chain(11..=40).collect::<Vec<_>>());
+        for (_, _, e) in &t {
+            assert!(e.get("hidden").is_none(), "{e}");
+            assert!(e["leaves"][0]["terms"][0]["df"].is_number(), "{e}");
+        }
+        assert!(tc.contains("Rows Scored") && !tc.contains("Engine Counters"), "{tc}");
+        assert_eq!(d.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 2]);
+        for (_, _, e) in &d {
+            assert_hidden(e);
+        }
+        assert!(dc.contains("Engine Counters: hidden (row-level security)") && !dc.contains("Rows Scored"), "{dc}");
+    }
+
+    /// `score_inspect` (as `explain_query`, `more_like_this`, `inspect` and the synonym functions)
+    /// names an index directly. A partitioned table's index holds no rows and is refused, so it
+    /// names a partition's, and Postgres's rules for reading that partition directly apply:
+    /// SELECT on the partition, then the partition's own policies, not its parent's.
+    #[pg_test]
+    fn score_inspect_names_a_partition_index() {
+        rls_partitions();
+        Spi::run("ALTER TABLE rp ENABLE ROW LEVEL SECURITY; CREATE POLICY low ON rp USING (id <= 10)").unwrap();
+        let q = |i: &str| format!("SELECT * FROM bitbm25.score_inspect('{i}', 'common rare^2', dense_ratio => 0.5)");
+        let rows = |sql: &str| -> Vec<(String, Option<f32>, Option<String>)> {
+            Spi::connect(|c| c.select(sql, None, &[]).unwrap().map(|r| (r.get::<String>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap(), r.get::<String>(3).unwrap())).collect())
+        };
+        let owner = rows(&q("rp1_body_idx"));
+        Spi::run("SET ROLE bitbm25_prl").unwrap();
+        let parent = fields(&q("rp_idx"));
+        let child = fields(&q("rp1_body_idx"));
+        Spi::run("RESET ROLE; GRANT SELECT ON rp1 TO bitbm25_prl; SET ROLE bitbm25_prl").unwrap();
+        let direct = Spi::get_one::<i64>("SELECT count(*) FROM rp1").unwrap();
+        let granted = rows(&q("rp1_body_idx"));
+        Spi::run("RESET ROLE").unwrap();
+        assert_eq!(parent[1], "\"rp_idx\" is not a bitbm25 index", "{parent:?}");
+        assert_eq!(child[0], "42501", "{child:?}");
+        // the role reads every row of rp1 directly, so the index's statistics hide nothing from it
+        assert_eq!(direct, Some(20));
+        assert_eq!(granted, owner);
+        assert!(owner.iter().all(|r| r.2.is_none()), "{owner:?}");
+    }
 }

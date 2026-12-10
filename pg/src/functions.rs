@@ -122,12 +122,12 @@ fn rel_name(oid: pg_sys::Oid) -> String {
     }
 }
 
-/// Whether row-level security restricts what the caller sees of the index's table
-/// (`check_enable_rls`), so data derived from every row (jsonb paths, `df`) is hidden from it, as
-/// `pg_stats` hides a table's statistics (ruling R38).
+/// Whether row-level security restricts what the caller sees of the table of an index named
+/// directly (`cost::rls_restricts`, no parent: a partition's index is checked against the
+/// partition's own policies, as Postgres reads a partition named directly), so data derived from
+/// every row (jsonb paths, `df`) is hidden from it, as `pg_stats` hides a table's (ruling R38).
 pub(crate) fn rls_applies(index: &PgRelation) -> bool {
-    // SAFETY: a catalog check for the current user.
-    unsafe { pg_sys::check_enable_rls(heap_of(index), pg_sys::InvalidOid, true) == pg_sys::CheckEnableRlsResult::RLS_ENABLED as i32 }
+    crate::scan::cost::rls_restricts(heap_of(index), pg_sys::InvalidOid)
 }
 
 /// Whether the caller has `SELECT` on the index's table, or on each of `columns` (index column

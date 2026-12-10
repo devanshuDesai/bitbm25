@@ -1316,7 +1316,8 @@ unsafe fn index_parallel_safe(index: *mut pg_sys::IndexOptInfo) -> bool {
 /// `bitbm25.parallel_min_matches` matches (`matches`), no `max_score` is bound to it (a
 /// whole-relation computation each participant would repeat), and its bound calls, if any, are
 /// evaluated in the participants' scans: the relation is the query's only one and no upper node
-/// flattens them (`bound_call_flattened`).
+/// flattens them (`bound_call_flattened`). A partition or inheritance child carrying scores gets
+/// none (spec §4: Parallel Append over children carrying the score column is left for later).
 unsafe fn may_be_partial(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, base: &Private, matches: f64) -> bool {
     // SAFETY: the planner's structures.
     unsafe {
@@ -1324,7 +1325,9 @@ unsafe fn may_be_partial(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOp
             && matches >= crate::scale::PARALLEL_MIN_MATCHES.get() as f64
             && !base.scores.max
             && (base.scores.is_empty()
-                || (pg_sys::bms_membership((*root).all_baserels) == pg_sys::BMS_Membership::BMS_SINGLETON && !bound_call_flattened(root, rel, &base.scores.keys)))
+                || ((*rel).reloptkind == pg_sys::RelOptKind::RELOPT_BASEREL
+                    && pg_sys::bms_membership((*root).all_baserels) == pg_sys::BMS_Membership::BMS_SINGLETON
+                    && !bound_call_flattened(root, rel, &base.scores.keys)))
     }
 }
 
@@ -1488,7 +1491,48 @@ unsafe fn descending(pk: *mut pg_sys::PathKey) -> bool {
     }
 }
 
-/// Whether `e` is `bitbm25.score(<rel>.ctid)` or its bound form.
+/// The members of `ec` that `rel`'s paths may sort by: `ec_members`, and on Postgres 18 also the
+/// class's child members of `rel` (18 keeps a partition's apart from `ec_members`, in
+/// `ec_childmembers`; 17 lists them in `ec_members`).
+unsafe fn members_of(ec: *mut pg_sys::EquivalenceClass, rel: *mut pg_sys::RelOptInfo) -> Vec<*mut pg_sys::EquivalenceMember> {
+    // SAFETY: a planner equivalence class; 18's child lists are indexed by relid below their size.
+    unsafe {
+        #[allow(unused_mut)]
+        let mut v: Vec<*mut pg_sys::EquivalenceMember> = PgList::<pg_sys::EquivalenceMember>::from_pg((*ec).ec_members).iter_ptr().collect();
+        #[cfg(feature = "pg18")]
+        if !(*ec).ec_childmembers.is_null() && ((*rel).relid as i32) < (*ec).ec_childmembers_size {
+            v.extend(PgList::<pg_sys::EquivalenceMember>::from_pg(*(*ec).ec_childmembers.add((*rel).relid as usize)).iter_ptr());
+        }
+        #[cfg(not(feature = "pg18"))]
+        let _ = rel;
+        v
+    }
+}
+
+/// Every member's expression of every equivalence class: `ec_members`, and on Postgres 18 every
+/// class's child members too.
+unsafe fn all_ec_exprs(root: *mut pg_sys::PlannerInfo) -> Vec<*mut pg_sys::Node> {
+    // SAFETY: the planner's equivalence classes; 18's child lists hold `ec_childmembers_size`.
+    unsafe {
+        let mut v = Vec::new();
+        for ec in PgList::<pg_sys::EquivalenceClass>::from_pg((*root).eq_classes).iter_ptr() {
+            for m in PgList::<pg_sys::EquivalenceMember>::from_pg((*ec).ec_members).iter_ptr() {
+                v.push((*m).em_expr.cast());
+            }
+            #[cfg(feature = "pg18")]
+            if !(*ec).ec_childmembers.is_null() {
+                for i in 0..(*ec).ec_childmembers_size.max(0) as usize {
+                    for m in PgList::<pg_sys::EquivalenceMember>::from_pg(*(*ec).ec_childmembers.add(i)).iter_ptr() {
+                        v.push((*m).em_expr.cast());
+                    }
+                }
+            }
+        }
+        v
+    }
+}
+
+/// Whether `e` is `bitbm25.score(<rel>.ctid)` or its bound form (over partitions too).
 pub(crate) unsafe fn is_score_of(e: *mut pg_sys::Node, rel: *mut pg_sys::RelOptInfo) -> bool {
     // SAFETY: planner nodes.
     unsafe {
@@ -1496,7 +1540,7 @@ pub(crate) unsafe fn is_score_of(e: *mut pg_sys::Node, rel: *mut pg_sys::RelOptI
             return false;
         }
         let f = (*e.cast::<pg_sys::FuncExpr>()).funcid;
-        if Some(f) != super::score_function() && Some(f) != super::score_bound_function() {
+        if Some(f) != super::score_function() && Some(f) != super::score_bound_function() && Some(f) != super::score_bound_part_function() {
             return false;
         }
         let args = PgList::<pg_sys::Node>::from_pg((*e.cast::<pg_sys::FuncExpr>()).args);
@@ -1514,7 +1558,7 @@ unsafe fn orders_by_score(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelO
     // SAFETY: the planner's pathkeys and their equivalence classes.
     unsafe {
         PgList::<pg_sys::PathKey>::from_pg((*root).sort_pathkeys).iter_ptr().find_map(|pk| {
-            PgList::<pg_sys::EquivalenceMember>::from_pg((*(*pk).pk_eclass).ec_members).iter_ptr().find_map(|m| {
+            members_of((*pk).pk_eclass, rel).into_iter().find_map(|m| {
                 let e = (*m).em_expr.cast::<pg_sys::Node>();
                 // (a column, the usual sort key, holds no call)
                 if e.is_null() || tag(e) == pg_sys::NodeTag::T_Var { None } else { scoring_read(&[e], rel, false) }
@@ -1545,7 +1589,7 @@ unsafe fn scoring_read(nodes: &[*mut pg_sys::Node], rel: *mut pg_sys::RelOptInfo
 /// Whether `pk` is this relation's score, descending.
 unsafe fn score_desc(pk: *mut pg_sys::PathKey, rel: *mut pg_sys::RelOptInfo) -> bool {
     // SAFETY: a planner PathKey and its equivalence class.
-    unsafe { descending(pk) && PgList::<pg_sys::EquivalenceMember>::from_pg((*(*pk).pk_eclass).ec_members).iter_ptr().any(|m| is_score_of((*m).em_expr.cast(), rel)) }
+    unsafe { descending(pk) && members_of((*pk).pk_eclass, rel).into_iter().any(|m| is_score_of((*m).em_expr.cast(), rel)) }
 }
 
 fn list1(pk: *mut pg_sys::PathKey) -> *mut pg_sys::List {
@@ -1564,7 +1608,7 @@ unsafe fn supported_pathkeys(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::R
         for pk in PgList::<pg_sys::PathKey>::from_pg((*root).query_pathkeys).iter_ptr().take(3) {
             let ec = (*pk).pk_eclass;
             let mut found = None;
-            for m in PgList::<pg_sys::EquivalenceMember>::from_pg((*ec).ec_members).iter_ptr() {
+            for m in members_of(ec, rel) {
                 let e = (*m).em_expr.cast::<pg_sys::Node>();
                 if is_score_of(e, rel) {
                     if descending(pk) {
@@ -1737,10 +1781,23 @@ unsafe fn trusted_fkey(heap: pg_sys::Oid, refd: pg_sys::Oid, fk: *mut pg_sys::Fo
 /// The bound call's arguments replace the call's. Constant options are checked here (domain,
 /// one policy per relation, conflicts); parameters when the scan starts. Returns what the
 /// relation's calls bound (no key without a scoring call).
+///
+/// A partition or an inheritance child (spec §4 "Scores") binds for its whole family at once, at
+/// the first child planned: every call on the ctid of the top parent or of any relation under it
+/// (Postgres has copied the parent's equivalence-class members to each child, 18 in
+/// `ec_childmembers`) becomes `score_bound_part(ctid, tableoid, K)`,
+/// `score_variant_bound_part(ctid, tableoid, K, V)` or `explain_score_bound_part(ctid, tableoid,
+/// K, V)` with that relation's own Vars, one K for the family; the other children find it bound
+/// and keep it. Every family member's target carries `tableoid` (`carry_tableoid`). A `k1` or `b`
+/// is never dropped there (each partition's index has its own), and `max_score` is refused (R14:
+/// one maximum over several collections' scores).
 unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, tree: &Tree, desc: &crate::descriptor::Descriptor) -> super::variants::Scores {
     use super::variants::{Opt, Scores, Variant};
     let (Some(score), Some(bound)) = (super::score_function(), super::score_bound_function()) else { return Scores::default() };
-    /// Part B's other functions, looked up when a call on the relation's ctid isn't a score.
+    // SAFETY: the planner's append relations.
+    let family = unsafe { top_parent(root, rel).map(|top| family_of(root, top)) };
+    /// Part B's other functions, looked up when a call on the relation's ctid isn't a score, and
+    /// the bound forms over partitions (C2).
     #[derive(Clone, Copy)]
     struct Others {
         options: Option<pg_sys::Oid>,
@@ -1749,9 +1806,16 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         max_bound: Option<pg_sys::Oid>,
         explain: Option<pg_sys::Oid>,
         explain_bound: Option<pg_sys::Oid>,
+        bound_part: Option<pg_sys::Oid>,
+        variant_part: Option<pg_sys::Oid>,
+        explain_part: Option<pg_sys::Oid>,
     }
     struct Cx<'a> {
         rel: *mut pg_sys::RelOptInfo,
+        /// The relations whose ctid calls this binding takes: `rel`, or a child's family.
+        family: Vec<pg_sys::Index>,
+        /// Binding a family (`score_bound_part` and its kin).
+        part: bool,
         score: pg_sys::Oid,
         bound: pg_sys::Oid,
         others: Option<Others>,
@@ -1769,6 +1833,10 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
     }
     impl Cx<'_> {
         fn own(&mut self) -> (f32, f32) {
+            // each partition's index has its own k1 and b: none is the family's
+            if self.part {
+                return *self.own.get_or_insert((f32::NAN, f32::NAN));
+            }
             let (tree, desc, rel) = (self.tree, self.desc, self.rel);
             *self.own.get_or_insert_with(|| {
                 // a join-bound ==> joins a parameterized scan's tree (with these scores) on a
@@ -1804,7 +1872,19 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
                 max_bound: super::max_score_bound_function(),
                 explain: super::explain_score_function(),
                 explain_bound: super::explain_score_bound_function(),
+                bound_part: super::score_bound_part_function(),
+                variant_part: super::score_variant_bound_part_function(),
+                explain_part: super::explain_score_bound_part_function(),
             })
+        }
+        /// The bound form for this binding: `base`'s, or over a family `part`'s (R7: refused
+        /// when this database's pg_bitbm25 objects lack it).
+        fn form(&mut self, base: Option<pg_sys::Oid>, part: fn(&Others) -> (Option<pg_sys::Oid>, &'static str)) -> pg_sys::Oid {
+            if !self.part {
+                return base.expect("the bound forms exist with the extension");
+            }
+            let (f, name) = part(&self.others());
+            f.unwrap_or_else(|| part_function_missing(name))
         }
         fn key(&mut self) -> i64 {
             if self.scores.keys.is_empty() {
@@ -1812,14 +1892,26 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             }
             self.scores.keys[0]
         }
-        /// Rewrites `f` in place as `func(tid, K[, V])`.
+        /// Rewrites `f` in place as `func(tid, K[, V])`, over a family `func(tid, tableoid, K[, V])`
+        /// with the ctid's relation's `tableoid`.
         unsafe fn rebind(&mut self, f: *mut pg_sys::FuncExpr, func: pg_sys::Oid, v: Option<i32>) {
             let k = self.key();
-            // SAFETY: a planner FuncExpr whose first argument is the relation's ctid.
+            // SAFETY: a planner FuncExpr whose first argument is the relation's ctid (a Var).
             unsafe {
                 let tid = PgList::<pg_sys::Node>::from_pg((*f).args).get_ptr(0).expect("a tid argument");
                 let mut args = PgList::<pg_sys::Node>::new();
                 args.push(tid);
+                if self.part {
+                    let t = pg_sys::copyObjectImpl(tid.cast()).cast::<pg_sys::Var>();
+                    (*t).varattno = pg_sys::TableOidAttributeNumber as pg_sys::AttrNumber;
+                    (*t).vartype = pg_sys::OIDOID;
+                    (*t).vartypmod = -1;
+                    (*t).varcollid = pg_sys::InvalidOid;
+                    if (*t).varnosyn != 0 {
+                        (*t).varattnosyn = pg_sys::TableOidAttributeNumber as pg_sys::AttrNumber;
+                    }
+                    args.push(t.cast());
+                }
                 args.push(pg_sys::makeConst(pg_sys::INT8OID, -1, pg_sys::InvalidOid, 8, pg_sys::Datum::from(k), false, true).cast());
                 if let Some(v) = v {
                     args.push(pg_sys::makeConst(pg_sys::INT4OID, -1, pg_sys::InvalidOid, 4, pg_sys::Datum::from(v), false, true).cast());
@@ -1861,16 +1953,18 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             let func = (*f).funcid;
             let o = if func == c.score || func == c.bound { None } else { Some(c.others()) };
             let is = |x: Option<pg_sys::Oid>| x == Some(func);
-            if o.is_some_and(|o| ![o.options, o.variant, o.max, o.max_bound, o.explain, o.explain_bound].contains(&Some(func))) {
+            if o.is_some_and(|o| ![o.options, o.variant, o.max, o.max_bound, o.explain, o.explain_bound, o.bound_part, o.variant_part, o.explain_part].contains(&Some(func))) {
                 // not ours: the calls in its arguments
-                for g in ctid_calls(&[f.cast()], c.rel, true) {
+                for g in ctid_calls_in(&[f.cast()], &c.family, true) {
                     visit(c, g);
                 }
                 return;
             }
-            if func == c.bound || o.is_some_and(|o| is(o.variant) || is(o.max_bound) || is(o.explain_bound)) {
-                // bound before: planning the relation again keeps its K and what it bound
-                if let Some(k) = PgList::<pg_sys::Node>::from_pg((*f).args).get_ptr(1) {
+            let part_form = o.is_some_and(|o| is(o.bound_part) || is(o.variant_part) || is(o.explain_part));
+            if func == c.bound || part_form || o.is_some_and(|o| is(o.variant) || is(o.max_bound) || is(o.explain_bound)) {
+                // bound before: planning the relation again keeps its K and what it bound (a
+                // family's later children, the K the first one bound)
+                if let Some(k) = PgList::<pg_sys::Node>::from_pg((*f).args).get_ptr(if part_form { 2 } else { 1 }) {
                     let k = (*k.cast::<pg_sys::Const>()).constvalue.value() as i64;
                     if c.scores.keys.is_empty() {
                         c.scores = super::variants::recall(k).unwrap_or_else(|| Scores { keys: vec![k], ..Default::default() });
@@ -1879,7 +1973,7 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
                 if o.is_some_and(|o| is(o.max_bound)) {
                     c.scores.max = true;
                 }
-                if o.is_some_and(|o| is(o.explain_bound)) {
+                if o.is_some_and(|o| is(o.explain_bound) || is(o.explain_part)) {
                     c.scores.explain = true;
                 }
             } else if !c.rebind {
@@ -1887,7 +1981,8 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
                 if !c.scores.policies.contains(&Variant::default()) {
                     c.scores.policies.push(Variant::default());
                 }
-                c.rebind(f, c.bound, None);
+                let to = c.form(Some(c.bound), |o| (o.bound_part, "score_bound_part"));
+                c.rebind(f, to, None);
             } else if let Some(o) = o.filter(|o| is(o.options)) {
                 let v = c.options(f);
                 let p = v.policy();
@@ -1895,17 +1990,23 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
                     c.scores.policies.push(p.clone());
                 }
                 if v == Variant::default() || (v.k1 == Opt::Null && v.b == Opt::Null && p.drives()) {
-                    c.rebind(f, c.bound, None);
+                    let to = c.form(Some(c.bound), |o| (o.bound_part, "score_bound_part"));
+                    c.rebind(f, to, None);
                 } else {
                     let i = c.scores.variant(v);
-                    c.rebind(f, o.variant.expect("score_variant_bound exists with the extension"), Some(i));
+                    let to = c.form(o.variant, |o| (o.variant_part, "score_variant_bound_part"));
+                    c.rebind(f, to, Some(i));
                 }
             } else if let Some(o) = o.filter(|o| is(o.max)) {
+                if c.part {
+                    unsupported("bitbm25.max_score over a partitioned table or an inheritance parent");
+                }
                 c.scores.max = true;
                 c.rebind(f, o.max_bound.expect("max_score_bound exists with the extension"), None);
             } else if let Some(o) = o.filter(|o| is(o.explain)) {
                 c.scores.explain = true;
-                c.rebind(f, o.explain_bound.expect("explain_score_bound exists with the extension"), Some(-1));
+                let to = c.form(o.explain_bound, |o| (o.explain_part, "explain_score_bound_part"));
+                c.rebind(f, to, Some(-1));
                 c.explains.push(f);
             }
         }
@@ -1924,23 +2025,21 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
                 }
             }
         }
-        for ec in PgList::<pg_sys::EquivalenceClass>::from_pg((*root).eq_classes).iter_ptr() {
-            for m in PgList::<pg_sys::EquivalenceMember>::from_pg((*ec).ec_members).iter_ptr() {
-                lists.push((*m).em_expr.cast());
-            }
-        }
+        lists.extend(all_ec_exprs(root));
         for a in PgList::<pg_sys::AppendRelInfo>::from_pg((*root).append_rel_list).iter_ptr() {
             lists.push((*a).translated_vars.cast());
         }
         for ph in PgList::<pg_sys::PlaceHolderInfo>::from_pg((*root).placeholder_list).iter_ptr() {
             lists.push((*ph).ph_var.cast());
         }
-        let calls = ctid_calls(&lists, rel, false);
+        let part = family.is_some();
+        let family = family.unwrap_or_else(|| vec![(*rel).relid]);
+        let calls = ctid_calls_in(&lists, &family, false);
         if calls.is_empty() {
             return Scores::default();
         }
         // first an existing binding (planning the relation again keeps its K), then bind the rest
-        let mut cx = Cx { rel, score, bound, others: None, tree, desc, own: None, scores: Scores::default(), explains: Vec::new(), rebind: false };
+        let mut cx = Cx { rel, family, part, score, bound, others: None, tree, desc, own: None, scores: Scores::default(), explains: Vec::new(), rebind: false };
         for &f in &calls {
             visit(&mut cx, f);
         }
@@ -1951,6 +2050,9 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         let mut scores = cx.scores;
         if scores.keys.is_empty() {
             return scores;
+        }
+        if part {
+            carry_tableoid(root, &cx.family);
         }
         if let Some(o) = cx.own.filter(|o| !(o.0.is_nan() && o.1.is_nan())) {
             scores.own = Some(o);
@@ -1979,7 +2081,8 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         if !cx.explains.is_empty() && policy != Variant::default() {
             let v = scores.variant(policy);
             for f in cx.explains {
-                let c = PgList::<pg_sys::Node>::from_pg((*f).args).get_ptr(2).expect("a variant argument").cast::<pg_sys::Const>();
+                let args = PgList::<pg_sys::Node>::from_pg((*f).args);
+                let c = args.get_ptr(args.len() - 1).expect("a variant argument").cast::<pg_sys::Const>();
                 (*c).constvalue = pg_sys::Datum::from(v);
             }
         }
@@ -1990,6 +2093,73 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
     }
 }
 
+/// `top` and every relation under it: its partitions (an intermediate partitioned table's too),
+/// or an inheritance parent's children, from the planner's append relations.
+unsafe fn family_of(root: *mut pg_sys::PlannerInfo, top: pg_sys::Index) -> Vec<pg_sys::Index> {
+    // SAFETY: the planner's append-relation list.
+    let links: Vec<(pg_sys::Index, pg_sys::Index)> = unsafe { PgList::<pg_sys::AppendRelInfo>::from_pg((*root).append_rel_list).iter_ptr().map(|a| ((*a).parent_relid, (*a).child_relid)).collect() };
+    let mut family = vec![top];
+    let mut i = 0;
+    while i < family.len() {
+        let p = family[i];
+        for &(parent, child) in &links {
+            if parent == p && !family.contains(&child) {
+                family.push(child);
+            }
+        }
+        i += 1;
+    }
+    family
+}
+
+/// The `tableoid` Var in the target of every relation of a family (the top parent, `family[0]`,
+/// the intermediate parents and the children), needed by the query's output, so Append and Merge
+/// Append carry it and each child scan emits it: the bound calls over partitions read it (spec §4
+/// "Scores"). A child's target is a translation of its parent's, column for column, so the Var
+/// goes at the end of every one, unless the top parent's already has it (then so do the others,
+/// in the same place). A child may hold its `tableoid` already where the parent holds another
+/// form of it (an inherited UPDATE's row identity), hence a column per relation, never a
+/// lookup in the child's own list.
+unsafe fn carry_tableoid(root: *mut pg_sys::PlannerInfo, family: &[pg_sys::Index]) {
+    const TABLEOID: i32 = pg_sys::TableOidAttributeNumber;
+    // SAFETY: the planner's relations; a relation's attr_needed covers min_attr..=max_attr.
+    unsafe {
+        let rel_of = |r: pg_sys::Index| *(*root).simple_rel_array.add(r as usize);
+        let carries = |r: pg_sys::Index| {
+            let rel = rel_of(r);
+            !rel.is_null()
+                && !(*rel).reltarget.is_null()
+                && PgList::<pg_sys::Node>::from_pg((*(*rel).reltarget).exprs).iter_ptr().any(|e| {
+                    tag(e) == pg_sys::NodeTag::T_Var && (*e.cast::<pg_sys::Var>()).varno as pg_sys::Index == r && (*e.cast::<pg_sys::Var>()).varattno as i32 == TABLEOID && (*e.cast::<pg_sys::Var>()).varlevelsup == 0
+                })
+        };
+        let add = !carries(family[0]);
+        for &r in family {
+            let rel = rel_of(r);
+            if rel.is_null() || (*rel).reltarget.is_null() {
+                continue;
+            }
+            if add {
+                let v = pg_sys::makeVar(r as _, TABLEOID as pg_sys::AttrNumber, pg_sys::OIDOID, -1, pg_sys::InvalidOid, 0);
+                pg_sys::add_column_to_pathtarget((*rel).reltarget, v.cast(), 0);
+                (*(*rel).reltarget).width += std::mem::size_of::<pg_sys::Oid>() as i32;
+            }
+            if !(*rel).attr_needed.is_null() && (*rel).min_attr as i32 <= TABLEOID {
+                let at = (*rel).attr_needed.add((TABLEOID - (*rel).min_attr as i32) as usize);
+                *at = pg_sys::bms_add_member(*at, 0);
+            }
+        }
+    }
+}
+
+/// R7: a bound form over partitions this database's pg_bitbm25 objects lack (created by an older
+/// extension script, or dropped).
+fn part_function_missing(name: &str) -> ! {
+    crate::diag::Diag::new("query-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, format!("a score over a partitioned table or an inheritance parent needs bitbm25.{name}, which this database's pg_bitbm25 objects lack"))
+        .hint("Recreate the extension so its SQL objects match the installed library: DROP EXTENSION pg_bitbm25 CASCADE (which drops its indexes too), CREATE EXTENSION pg_bitbm25, then create the indexes again.")
+        .raise()
+}
+
 /// `rel`'s ctid calls under `nodes` (each node itself too, unless `inside`), in the walker's
 /// order, not looking inside one. The walk runs unguarded inside one guard: pgrx's guard on each
 /// `pg_sys` call (a sigsetjmp) and on each `#[pg_guard]` callback, twice per node, cost every
@@ -1997,8 +2167,15 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
 /// raises or unwinds (it reads nodes and pushes pointers); an ERROR the walker raises (stack
 /// depth) longjmps over its plain frames to the guard, which panics here.
 unsafe fn ctid_calls(nodes: &[*mut pg_sys::Node], rel: *mut pg_sys::RelOptInfo, inside: bool) -> Vec<*mut pg_sys::FuncExpr> {
-    struct Found {
-        rel: *mut pg_sys::RelOptInfo,
+    // SAFETY: the planner's relation; planner nodes, read only.
+    unsafe { ctid_calls_in(nodes, &[(*rel).relid], inside) }
+}
+
+/// `ctid_calls` on the ctid of any of `relids` (a partitioned table's or an inheritance parent's
+/// relations, spec §4 "Scores").
+unsafe fn ctid_calls_in(nodes: &[*mut pg_sys::Node], relids: &[pg_sys::Index], inside: bool) -> Vec<*mut pg_sys::FuncExpr> {
+    struct Found<'a> {
+        relids: &'a [pg_sys::Index],
         calls: Vec<*mut pg_sys::FuncExpr>,
     }
     unsafe extern "C-unwind" {
@@ -2016,14 +2193,14 @@ unsafe fn ctid_calls(nodes: &[*mut pg_sys::Node], rel: *mut pg_sys::RelOptInfo, 
             if tag(node) == pg_sys::NodeTag::T_RestrictInfo {
                 return find((*node.cast::<pg_sys::RestrictInfo>()).clause.cast(), cx);
             }
-            if is_ctid_call(node, f.rel) {
+            if ctid_call_relid(node).is_some_and(|r| f.relids.contains(&r)) {
                 f.calls.push(node.cast());
                 return false;
             }
             walker(node, Some(find), cx)
         }
     }
-    let mut found = Found { rel, calls: Vec::new() };
+    let mut found = Found { relids, calls: Vec::new() };
     let cx = (&raw mut found).cast::<c_void>();
     // SAFETY: planner nodes, read only.
     unsafe {
@@ -2043,21 +2220,27 @@ unsafe fn ctid_calls(nodes: &[*mut pg_sys::Node], rel: *mut pg_sys::RelOptInfo, 
 /// Whether `n` is a function call whose first argument is `rel`'s ctid (a scoring call's shape).
 /// Plain reads (no `pg_sys` call, no panic): `ctid_calls` runs it unguarded.
 unsafe fn is_ctid_call(n: *mut pg_sys::Node, rel: *mut pg_sys::RelOptInfo) -> bool {
+    // SAFETY: planner nodes.
+    unsafe { ctid_call_relid(n) == Some((*rel).relid) }
+}
+
+/// The relation whose ctid is the first argument of `n`, a function call; None for anything else.
+unsafe fn ctid_call_relid(n: *mut pg_sys::Node) -> Option<pg_sys::Index> {
     // SAFETY: planner nodes; a List's `elements` holds `length` cells.
     unsafe {
         if n.is_null() || tag(n) != pg_sys::NodeTag::T_FuncExpr {
-            return false;
+            return None;
         }
         let args = (*n.cast::<pg_sys::FuncExpr>()).args;
         if args.is_null() || (*args).length < 1 {
-            return false;
+            return None;
         }
         let a = (*(*args).elements).ptr_value.cast::<pg_sys::Node>();
-        !a.is_null()
+        let ok = !a.is_null()
             && tag(a) == pg_sys::NodeTag::T_Var
-            && (*a.cast::<pg_sys::Var>()).varno as u32 == (*rel).relid
             && (*a.cast::<pg_sys::Var>()).varlevelsup == 0
-            && (*a.cast::<pg_sys::Var>()).varattno == pg_sys::SelfItemPointerAttributeNumber as i16
+            && (*a.cast::<pg_sys::Var>()).varattno == pg_sys::SelfItemPointerAttributeNumber as i16;
+        ok.then(|| (*a.cast::<pg_sys::Var>()).varno as pg_sys::Index)
     }
 }
 

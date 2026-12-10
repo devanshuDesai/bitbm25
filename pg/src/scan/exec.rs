@@ -1383,7 +1383,9 @@ impl Inner {
             let names = crate::functions::field_names(&index, desc);
             // a matcher's own score is the policy's: the default's, or rescored (`rescore_own`)
             let own = matcher || default || drives;
-            let hidden = crate::functions::rls_applies(&index);
+            // a partition or inheritance child read through its parent: the parent's policies
+            // SAFETY: the scan's heap, open while it runs.
+            let hidden = crate::scan::cost::rls_restricts(unsafe { (*self.heap).rd_id }, self.private.parent);
             s.explain = Some(Box::new(Explaining { own, hidden, names, queries: Vec::new(), current: None, above: HashMap::new() }));
         }
         s
@@ -2555,8 +2557,20 @@ pub(crate) fn unbound_call(what: &str) -> ! {
 
 /// `bitbm25.score_variant_bound(tid, k, v)`: variant `v` of the scan bound to key `k`, for the
 /// row with this TID: scored when the scan returned it, read back by TID above it.
+/// Whether `i` is a scan bound to key `k`, and over partitions (`rel`) the one of that table.
+fn bound_to(i: &Inner, k: i64, rel: Option<pg_sys::Oid>) -> bool {
+    // SAFETY: a registered scan's heap, open while the scan is.
+    i.private.scores.contains(&k) && rel.is_none_or(|r| unsafe { (*i.heap).rd_id } == r)
+}
 pub(crate) fn score_variant_bound(tid: pg_sys::ItemPointerData, k: i64, v: i32) -> Option<f32> {
-    let found = nearest(|i| i.private.scores.contains(&k));
+    variant_bound_in(tid, None, k, v)
+}
+/// `score_variant_bound` over partitions: the scan of key `k` whose table is `rel`.
+pub(crate) fn score_variant_bound_part(tid: pg_sys::ItemPointerData, rel: pg_sys::Oid, k: i64, v: i32) -> Option<f32> {
+    variant_bound_in(tid, Some(rel), k, v)
+}
+fn variant_bound_in(tid: pg_sys::ItemPointerData, rel: Option<pg_sys::Oid>, k: i64, v: i32) -> Option<f32> {
+    let found = nearest(|i| bound_to(i, k, rel));
     let Some(&inner) = found.last() else { unbound("bitbm25.score") };
     // SAFETY: a registered scan, alive while its query runs.
     let inner = unsafe { &mut *inner };
@@ -2586,8 +2600,15 @@ pub(crate) fn score_variant_bound(tid: pg_sys::ItemPointerData, k: i64, v: i32) 
 /// `bitbm25.explain_score_bound(tid, k, v)`: the row's score explained (the policy with the
 /// fields' own `k1` and `b`; `v`, the policy's variant, has no `k1` or `b` of its own), for the row
 /// the scan bound to key `k` returned last, or read back by TID above it.
-pub(crate) fn explain_score_bound(tid: pg_sys::ItemPointerData, k: i64, _v: i32) -> Option<pgrx::JsonB> {
-    let found = nearest(|i| i.private.scores.contains(&k) && i.scoring.as_ref().is_some_and(|s| s.explain.is_some()));
+pub(crate) fn explain_score_bound(tid: pg_sys::ItemPointerData, k: i64, v: i32) -> Option<pgrx::JsonB> {
+    explain_bound_in(tid, None, k, v)
+}
+/// `explain_score_bound` over partitions: the scan of key `k` whose table is `rel`.
+pub(crate) fn explain_score_bound_part(tid: pg_sys::ItemPointerData, rel: pg_sys::Oid, k: i64, v: i32) -> Option<pgrx::JsonB> {
+    explain_bound_in(tid, Some(rel), k, v)
+}
+fn explain_bound_in(tid: pg_sys::ItemPointerData, rel: Option<pg_sys::Oid>, k: i64, _v: i32) -> Option<pgrx::JsonB> {
+    let found = nearest(|i| bound_to(i, k, rel) && i.scoring.as_ref().is_some_and(|s| s.explain.is_some()));
     let Some(&inner) = found.last() else { unbound("bitbm25.explain_score") };
     // SAFETY: a registered scan, alive while its query runs.
     let inner = unsafe { &mut *inner };
@@ -2631,7 +2652,15 @@ pub(crate) fn max_score_bound(_tid: pg_sys::ItemPointerData, k: i64) -> Option<f
 /// `bitbm25.score_bound(tid, k)`: the score of the row with this TID in the scan the planner
 /// bound key `k` to, in the nearest query running.
 pub(crate) fn score_bound(tid: pg_sys::ItemPointerData, k: i64) -> Option<f32> {
-    let found = nearest(|i| i.private.scores.contains(&k));
+    score_bound_in(tid, None, k)
+}
+/// `score_bound` over partitions (spec §4 "Scores"): among the scans of key `k`, the one whose
+/// table is `rel`, the row's `tableoid`, so two partitions' equal ctids never mix.
+pub(crate) fn score_bound_part(tid: pg_sys::ItemPointerData, rel: pg_sys::Oid, k: i64) -> Option<f32> {
+    score_bound_in(tid, Some(rel), k)
+}
+fn score_bound_in(tid: pg_sys::ItemPointerData, rel: Option<pg_sys::Oid>, k: i64) -> Option<f32> {
+    let found = nearest(|i| bound_to(i, k, rel));
     let Some(&inner) = found.last() else { unbound("bitbm25.score") };
     // SAFETY: a registered scan, alive while its query runs.
     let inner = unsafe { &mut *inner };

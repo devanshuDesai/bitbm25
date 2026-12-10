@@ -200,6 +200,28 @@ mod bitbm25 {
         crate::scan::exec::explain_score_bound(tid, k, v)
     }
 
+    /// `bitbm25.score(t.ctid)` over a partitioned table or an inheritance parent, bound by the
+    /// planner to the partitions' scans of key `k`: the one whose table is `rel` (the row's
+    /// `tableoid`), so two partitions' equal ctids never mix. Internal.
+    #[pg_extern(stable, parallel_safe)]
+    fn score_bound_part(tid: pg_sys::ItemPointerData, rel: pg_sys::Oid, k: i64) -> Option<f32> {
+        crate::scan::exec::score_bound_part(tid, rel, k)
+    }
+
+    /// `bitbm25.score(t.ctid, <options>)` over partitions, as `score_bound_part`, with the scans'
+    /// variant `v`: internal.
+    #[pg_extern(stable, parallel_safe)]
+    fn score_variant_bound_part(tid: pg_sys::ItemPointerData, rel: pg_sys::Oid, k: i64, v: i32) -> Option<f32> {
+        crate::scan::exec::score_variant_bound_part(tid, rel, k, v)
+    }
+
+    /// `bitbm25.explain_score(t.ctid)` over partitions, as `score_bound_part`, the policy of
+    /// variant `v` (-1: the default policy): internal.
+    #[pg_extern(stable, parallel_safe)]
+    fn explain_score_bound_part(tid: pg_sys::ItemPointerData, rel: pg_sys::Oid, k: i64, v: i32) -> Option<pgrx::JsonB> {
+        crate::scan::exec::explain_score_bound_part(tid, rel, k, v)
+    }
+
     /// The terms a `score` call with these options would score for `query` on the field, and their
     /// weights, without scanning; under row-level security what the rows decide is marked `hidden`.
     /// A NULL index or query: no rows (as a STRICT set-returning function's).

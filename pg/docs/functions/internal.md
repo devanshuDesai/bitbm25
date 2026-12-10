@@ -8,6 +8,7 @@ These functions of schema `bitbm25` are written by the planner or used by tests;
 - `bitbm25.score_variant_bound(tid, bigint, int)`: `bitbm25.score(ctid, <options>)` bound to one scan, the last argument its variant (the call's options, kept by the scan).
 - `bitbm25.max_score_bound(tid, bigint)`: `bitbm25.max_score(ctid)` bound to one scan.
 - `bitbm25.explain_score_bound(tid, bigint, int)`: `bitbm25.explain_score(ctid)` bound to one scan; the last argument is the relation's policy's variant, `-1` for the default policy.
+- `bitbm25.score_bound_part` (tid, oid, bigint), `bitbm25.score_variant_bound_part` (tid, oid, bigint, int), `bitbm25.explain_score_bound_part` (tid, oid, bigint, int): the same three over a partitioned table or an inheritance parent, bound to its partitions' scans (one key for all of them); the `oid` argument is the row's `tableoid`, which picks the scan of that row's partition, so equal ctids in two partitions never mix.
 - `bitbm25.leaf(bigint, int)`: a `==>`'s value for the scan's current row, where it stays in the scan's quals.
 - `bitbm25.highlight_bound`, `bitbm25.highlight_ansi_bound`, `bitbm25.highlight_info_bound`, `bitbm25.snippet_bound`, `bitbm25.snippets_bound`, `bitbm25.snippet_positions_bound`: a highlight or snippet call bound by the planner support function to the statement's `==>` texts (`queries text[]`), the index (`index oid`), its column (`attno int2`) and a jsonb path (`path text[]`).
 - `bitbm25.facet_transfn`, `bitbm25.facet_finalfn`: `bitbm25.facet`'s transition and final functions.
