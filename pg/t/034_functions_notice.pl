@@ -17,6 +17,8 @@ $node->safe_psql('postgres', q{
 });
 my $hl = q{bitbm25.highlight(big.t, query => 'nee', tokenizer => 'ngram', ngram_min => 1, ngram_max => 3)};
 my $s = $node->background_psql('postgres', on_error_stop => 0);
+# each highlight takes seconds in a debug build: time out per query, not per session
+$s->set_query_timer_restart;
 
 # NOTICE lines a statement raised, and its stderr
 sub run {

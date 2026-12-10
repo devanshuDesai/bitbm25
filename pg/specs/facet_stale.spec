@@ -7,11 +7,13 @@
 
 setup
 {
-	CREATE TABLE fa (id int, body text, cat text, v int, f float8) WITH (vacuum_truncate = off);
+	-- no autovacuum: an autoanalyze running beside s2_vacuum_fa holds back the horizon, so the
+	-- VACUUM marks no page all-visible and the counts fetch every row
+	CREATE TABLE fa (id int, body text, cat text, v int, f float8) WITH (vacuum_truncate = off, autovacuum_enabled = off);
 	INSERT INTO fa SELECT g, 'apple ' || g, 'c' || (g % 5), g % 7, CASE WHEN g = 8 THEN 'NaN'::float8 ELSE g % 10 END FROM generate_series(1, 2000) g;
 	-- never rewritten for its deleted rows: VACUUM only changes exclusions
 	CREATE INDEX fa_idx ON fa USING bitbm25 (body, cat bitbm25_keyword_ops, v, f) WITH (tokenizer = 'whitespace', dead_percent_threshold = 1);
-	CREATE TABLE fm (id int, body text, cat text, v int) WITH (vacuum_truncate = off);
+	CREATE TABLE fm (id int, body text, cat text, v int) WITH (vacuum_truncate = off, autovacuum_enabled = off);
 	INSERT INTO fm SELECT g, 'apple ' || g, 'c' || (g % 5), g % 7 FROM generate_series(1, 2000) g;
 	CREATE INDEX fm_idx ON fm USING bitbm25 (body, cat bitbm25_keyword_ops, v) WITH (tokenizer = 'whitespace');
 }
