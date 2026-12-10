@@ -376,22 +376,16 @@ by default this round:
 one from the index's pages) and reads it through, so the first query after a restart, a standby's
 promotion or a cache wipe maps its segments and builds none; `'all'` also reads the index's pages
 into shared buffers. `EXECUTE` is the superuser's to grant, as for `cache_bytes`, and the role
-also needs `SELECT` on each index's table. The statements below prewarm one database's indexes (the
-one they connect to); run them in each database that has bitbm25 indexes. At startup, from a script:
+also needs `SELECT` on each index's table. The statement below prewarms one database's indexes (the
+one it connects to); run it in each database that has bitbm25 indexes. At startup, from a script:
 
 ```sh
 pg_ctl -D "$PGDATA" start -w &&
 psql -XAtc "SELECT bitbm25.prewarm(c.oid::regclass) FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE a.amname = 'bitbm25' AND c.relkind = 'i'"
 ```
 
-or with `pg_cron`, whose `@reboot` schedule runs a job once each time its scheduler starts. The job
-runs in the database it names (here `app`), as the role that schedules it:
-
-```sql
-SELECT cron.schedule_in_database('bitbm25-prewarm', '@reboot',
-  $$SELECT bitbm25.prewarm(c.oid::regclass) FROM pg_class c JOIN pg_am a ON a.oid = c.relam
-    WHERE a.amname = 'bitbm25' AND c.relkind = 'i'$$, 'app');
-```
+The same statement can run from whatever else starts the server (a service unit's post-start step,
+a container's entrypoint) once it accepts connections.
 
 ## TINQL equivalents of tsquery operators
 

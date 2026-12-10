@@ -151,6 +151,7 @@ Fixseed-only items over 1.005 that detalloc clears with a matching allocator cal
 - covered/during-overlaps/count and /top10: fixseed N=3 1.0774 and 1.0598 (spread 0.0000), detalloc 1.0000 and 0.9998, at e110a67 vs fd58fc6 (at 818269d 1.0004/0.9998: it comes and goes with the build).
 - covered/keyword-in/count and /top10: fixseed N=3 1.0082 and 1.0072, detalloc 0.9996 and 0.9984, at e110a67 vs fd58fc6.
 - qs-atleast/3-of-8/count (1.8M instructions): isolated fixseed 1.0242 and 1.0289, isolated detalloc 0.9938 and 0.9912, at e110a67 vs fd58fc6.
+- At cddd37d (A10's fix round 2): fixseed N=3 during-overlaps 0.9999/0.9926, keyword-in 0.9914/0.9903, two-keys 0.9975, tag-any 0.9996/0.9992 (they pass there); qs-atleast/3-of-8/count isolated fixseed 1.0170, 1.0799, isolated detalloc 0.9769, 0.9938.
 
 ## Unification (the order with decision 17)
 
@@ -183,3 +184,243 @@ Commits (after `git rebase --autosquash` of their fixups; e110a67..): 2518caa A4
 - With every switch on (`PGOPTIONS='-c bitbm25.enable_read_stream=on -c bitbm25.enable_index_only=on -c bitbm25.enable_join_limit_hint=on -c bitbm25.enable_pending_reuse=on'`, checked to reach a psql session): isolation 10/10 (`serializable`, `epq` included), TAP 25 files / 460 tests PASS (`a-installcheck18-on.log`). The pgrx half isn't rerun with it: pgrx's test client doesn't read `PGOPTIONS`; the switches' own pg_tests set them.
 - `pg/check.sh 17` (port 29517, server stopped after): pgrx 614 passed / 0 failed (`index_only_read_ahead` is 18's only), isolation 10/10, TAP 25 files / 460 tests PASS (`a-check17.log`).
 - A10 so far: README section, `docs/llms.txt`; `bench/scale.py` on `es-bench` (open-search-bench e009101: `det-setup`, `det-sql` writing each workload and an `-on` copy that sets the four switches, `check`, `WAVE_SETUP`, `WAVE_WORKLOADS` covered-only output and the FK join's top 10, `COLD_WORKLOADS` `cold_prewarm`, `PG_SEARCH`; `det-sql` generates 108 files offline). Step 1: the extension gate waits for the parent's go.
+
+## Task A10: extension gate, README, review
+
+Commits: 807f049 `pg: Part A review fixes`; 8b2a14e (fix round 1) and cddd37d (fix round 2), engine; the README's prewarm paragraph and this section in Step 5's commit. Branch only gains commits (draft PR at b1ffea2; lead's rule 1). Gate scripts and logs in `/Volumes/ExternalData/gate-es/` (`ext.sh`, `cross*.sh`, `round*.sh`, `recorded.sh`, `work/cv/`).
+
+### Review (Step 4) and README
+
+- A fresh reviewer read Part A (dfd62e6) against spec §§6–9. No BLOCKING finding. Fixed in 807f049:
+  - N1: prewarm skips a cache file that a concurrent VACUUM's sweep removed after `ensure` (NotFound); other read errors stay `io-error`.
+  - N2 (the README's startup and pg_cron examples could fail and covered one database): README says the role also needs SELECT on each index's table, and that the statement prewarms one database's indexes, to be run in each.
+  - N3 (the README's switch table claimed more than the code does): the read stream's reach and index-only's types and `ctid` rule now match the code (`exact_from_index`, `reads_ctid`).
+  - N4: `docs/functions/prewarm.md` lists `not-a-bitbm25-index` (a partitioned index too) and `io-error`.
+  - N5: `leaves_in_quals`'s doc comment moved to it.
+  - N6 (index-only could be planned with no outputs): `index_only_output` refuses a plan with no output, or whose output would be only `ctid` read elsewhere. `index_only_not_planned` pins `SELECT 1` to the heap path, with the plan the same as with the switch off.
+  - N7 (a check that could never fire): removed; `Scores::needs_execution` alone decides (an option's expression is a policy's).
+  - N9: `pending_segments`, when the delta is larger than its base, reads `head..base_tail` and appends the delta it already read, instead of rereading the list.
+  - N10: the read stream's distance is capped by the tablespace's `effective_io_concurrency`.
+- N8 (`src/lib.rs`: behaviour changes with every switch off, the bits of a `with_rows` cursor) needs no change: the engine test `tests/execution_scale.rs` already compares them with the plain cursor's on the fused, general and ordered paths.
+- No second review was run after 807f049. The code changed since only in the engine: fix rounds 1 and 2, cddd37d's diff over e110a67 being one arm of `all_block`. The engine suite and both pg suites cover it.
+- pg_cron (lead's rule 3), checked by fetching pg_cron's README from github.com/citusdata/pg_cron:
+  - The README documents the five-field schedule and `'N seconds'`, but not `@reboot`.
+  - Its source parses `@reboot`/`@restart` (`src/entry.c`), and its CHANGELOG (1.5.0) fixes inactive `@reboot` jobs running. Neither is a documented promise.
+  - So the README no longer depends on it: the `cron.schedule_in_database(.., '@reboot', ..)` example is gone, and the startup `psql` statement is said to run from whatever starts the server (a service unit's post-start step, a container's entrypoint).
+  - This deviates from the plan's "prewarm with a `pg_cron` job" (Files line).
+
+### Gate method (Step 2)
+
+- `gate-es/ext.sh` follows Query shape's Task 22 procedure.
+- Two copies of release 18.7, `gate-es/pg-base` and `pg-head`. Each extension is installed by `cargo pgrx install --release` from `gate-es/base`, detached at its revision, with rustup's 0ef1bc386.
+- Data directories `data-base` and `data-head` come from `bench.scale det-setup`, with `max_parallel_workers_per_gather = 0`, `max_parallel_maintenance_workers = 0`, `default_statistics_target = 400`, and autovacuum and jit off.
+- `bench.scale check` passed on both: head on every workload, base on the judged ones.
+- `det-sql` files: 1,000-statement workloads and 5,000-statement `plan-*` files, each with an `.open.sql` that is subtracted. Each file has copies `-on` (all four switches) and `-enable_<switch>` (one switch); open-search-bench's `bench/scale.py` `VARIANTS` makes 324 files, and the 108 earlier ones are byte-identical.
+- Runs use single-user backends under `bench/det/ab.py`: medians of 6 for judged items, 3 for recorded ones, under bench.lock.
+- "Cross" runs (`cross*.sh`) put both binaries on one data directory. That separates code from the two directories' indexes.
+- Counts include the kernel's instructions, so a build or test beside a run moves them. The first pass of round 2's gate showed this (below).
+
+### The count-AND regression
+
+- First judged run, 807f049 vs fd58fc6 (`ext-judged.log`). Over 1.005: count-and-clean 1.0138, count-and-churned 1.0130, plan-count-and-clean 1.0055, plan-count-and-churned 1.0157. The rest read 0.9941–1.0042; REINDEX 0.9973.
+- Cross runs, ab 3 (`cross-head.log`, `cross-base.log`):
+
+  | Data directory | count-and-clean | count-and-churned | plan-count-and-clean | plan-count-and-churned |
+  |---|---|---|---|---|
+  | data-head | 1.0124 | 1.0122 | 1.0020 | 1.0004 |
+  | data-base | 1.0115 | 1.0129 | 0.9976 | 1.0025 |
+
+  The counts are code; the planning items were the data directories'.
+- Where it is: the extension counts through `Search::count(vis)` with `HeapVisibility`, which doesn't see everything. That takes `Sink::Blocks`, which the engine gate (`AllVisible`) never runs.
+- The probe `work/cv/countvis.rs` runs `Search::count` through such a visibility: 302 AND queries × 5 on fd58fc6's 250k segment, counted in-process around the loop.
+
+  | Revision | Probe (M instructions) |
+  |---|---|
+  | fd58fc6 | 909–915 |
+  | 3b47af0, 27b7e34 (A1), 8ba541c (A2), 6e9bd4c | 909–913 |
+  | 51dd564 | 915–918 |
+  | 4218dba | 918–923 |
+  | 818269d | 920–924 |
+  | 3ae8362 | 918–921 |
+  | e110a67 | 914–925 |
+
+- From 20bfcb3 (`emit` back to `#[inline]`), `all_block::<false>` calls `emit::<false>` out of line, once per block with matches. The symbol tables show it inlined at fd58fc6 and 6e9bd4c, and called at 51dd564 and e110a67.
+
+### Fix round 1: 8b2a14e
+
+- The change: `emit` became a `#[inline]` wrapper over `#[inline(always)] emit_in`, which `all_block` calls. Probe 910–911M.
+- Gate `e1`, extension judged (`ext-judged-e1.log`): every item ≤ 1.005 but count-and-clean 1.0052.
+  - top10: 1.0028, 0.9983, 1.0022, 1.0006.
+  - count: 0.9991, 1.0017, 1.0052, 1.0010.
+  - two-field 0.9952, 0.9949; sparse 0.9922.
+  - planning 0.9950–1.0018; REINDEX 0.9976.
+- Engine (`g-e1.log`): or/top10 0.9833, or/count 0.9969, and/top10 1.0017, and/count 1.0015, phrase/top10 1.0007, phrase/count 0.9998, build 0.9977.
+- bench_v2 detalloc N=1 moved five items over 1.005 that e110a67 (`u2`) had under it. fd58fc6's readings were the same in both runs, so codegen moved on paths that never call `emit_in` from `all_block`:
+
+  | Workload | e1 | u2 |
+  |---|---|---|
+  | sparse-field/count | 1.0160 | 1.0017 |
+  | one-field/and-of-leaves/top10 | 1.0114 | 1.0023 |
+  | qs-boost/(w0-w1)^-0.5/count | 1.0086 | 1.0038 |
+  | tin/phrase2/top10 | 1.0076 | 1.0017 |
+  | tin/phrase3/top10 | 1.0075 | 1.0018 |
+
+- Its fixseed run was stopped.
+
+### Fix round 2: cddd37d (the last under the stop rule)
+
+- The change: `emit` is as at e110a67. `all_block`'s unranked arm hands a `Sink::Blocks` visit its rows itself (the tally, then `f(idx, b, rows)`, as `emit`'s arm does) when there is no phrase to narrow them. So the visit makes no call per block.
+- cddd37d's engine is e110a67's but `src/scan.rs`, which is byte for byte the candidate's. So `bench-vb` and `bench_v2-vb` (built at e110a67 with it) are the gate's `e2`.
+- Candidate (`work/cv/cand-vb.txt`, `cand2-vb.txt`): probe 906.6M and 912.3M, against fd58fc6's 909.4M and 913.7M in the same runs.
+- Isolated detalloc, one run each (fd58fc6 = 1):
+
+  | Workload | u2 | e1 | vb |
+  |---|---|---|---|
+  | sparse-field/count | 0.9952 | 0.9960 | 1.0005 |
+  | one-field/and-of-leaves/top10 | 0.9454 | 0.9508 | 0.9716 |
+  | qs-boost (w0-w1)^-0.5/count | 0.9980 | 1.0015 | 0.9954 |
+  | tin/phrase2/top10 | 1.0023 | 1.0011 | 1.0003 |
+  | tin/phrase2/count | 1.0094 | 0.9998 | 1.0017 |
+  | tin/phrase3/top10 | 1.0069 | 1.0013 | 1.0060 |
+  | one-field/and-leaf/top10 | 0.9938 | 0.9909 | 0.9903 |
+  | one-field/and-leaf/count | 0.9952 | 1.0054 | 0.9947 |
+
+### Round 2's gate, first pass (`round3.sh`; `ext-judged-e2.log`, `g-e2.log`)
+
+- It overlapped this session's own `cargo test`: its build at 15:12–15:14 and its tests through the engine step. fd58fc6's own and/count readings spread 3,607–3,633M, against 3,607–3,613M in u2's run.
+- Judged:
+  - count-and-clean 0.9981 and count-and-churned 1.0003: the regression is gone.
+  - count-or-clean 1.0078. Base's median was 1,564M here, against 1,578M and 1,584M in the two earlier runs.
+  - Every other item 0.9945–1.0042; REINDEX 0.9987.
+- Engine: and/count 1.0088, or/top10 0.9792, or/count 0.9697, and/top10 1.0004, phrase/top10 1.0020, phrase/count 1.0046, build 1.0005. The chain was stopped before bench_v2.
+- Rechecks with nothing else of this session running (`cross2.log`, `andcount.log`):
+  - count-or cross runs, ab 6: data-head clean 0.9996, churned 1.0001; data-base clean 1.0003, churned 0.9997.
+  - Engine and/count, ab 6: fd58fc6 vs e2 1.0010, fd58fc6 vs u2 1.0021, u2 vs e2 0.9999.
+  - OR probe (`q-or.tsv`), two runs each: fd58fc6 3,443.7M and 3,438.6M; e110a67 3,437.6M and 3,440.6M; 8b2a14e 3,442.2M and 3,442.5M; cddd37d 3,440.7M and 3,450.5M.
+- Both items were the run's. The gate was then rerun whole.
+
+### Round 2's gate, rerun (`round3b.sh`; `ext-judged-e2b.log`, `g-e2b.log`), cddd37d vs fd58fc6
+
+- Extension judged, ab 6:
+
+  | Workload | Execution | Planning (`plan-`) |
+  |---|---|---|
+  | top10-or-clean | 0.9987 | 0.9977 |
+  | top10-or-churned | 0.9980 | 1.0017 |
+  | top10-and-clean | 0.9984 | 1.0005 |
+  | top10-and-churned | 1.0028 | 0.9999 |
+  | count-or-clean | 0.9990 | 0.9999 |
+  | count-or-churned | 1.0009 | 1.0009 |
+  | count-and-clean | 0.9987 | 1.0011 |
+  | count-and-churned | 1.0005 | 1.0012 |
+  | two-field-order | 0.9832 | 1.0030 |
+  | two-field-other | 1.0060 | 1.0009 |
+  | sparse | 1.0001 | 1.0010 |
+
+  REINDEX 0.9992.
+- two-field-other moves about 1% on either binary between runs: base 792.0M, 783.7M, 788.8M; head 787.9M, 784.5M, 793.6M. Its cross runs, ab 6 (`cross3.log`): data-head 0.9935, data-base 0.9955. two-field-order: 0.9959, 0.9998.
+- Engine, ab 6 (TAG b): or/top10 0.9818, or/count 0.9985, and/top10 1.0010, and/count 1.0001, phrase/top10 1.0020, phrase/count 1.0039, build 250k 1.0007. Passes.
+- bench_v2 detalloc N=1 (`v2da-fd58-e2/`), over 1.005. fd58fc6's own readings are in the u2, e1 and e2 runs:
+
+  | Workload | Ratio | Size | fd58fc6's own readings |
+  |---|---|---|---|
+  | qs-atleast/3-of-8/count | 1.3316 | 1.8M | (u2's run 1.7777, e1's 1.0894) |
+  | qs-boost/w0^2-w1/count | 1.0093 | 21M | 20.62M, 20.75M, 21.08M |
+  | tin/fuzzy2~/count | 1.0091 | – | 167.09M, 168.27M, 167.14M |
+  | covered/two-keys/agg | 1.0057 | – | 5,034.5M, 5,055.2M, 5,040.5M |
+
+  - Round 1's five: sparse-field/count 1.0034, one-field/and-of-leaves/top10 1.0002, qs-boost/(w0-w1)^-0.5/count 1.0030, tin/phrase2/top10 0.9712, tin/phrase3/top10 0.9864.
+  - Everything else ≤ 1.0037.
+- Isolated detalloc reruns (`v2one.sh`, alternating; `iso-e2-da.log`, `iso-e2-da2.log`), per pair with fd58fc6 = 1:
+  - qs-boost/w0^2-w1/count:
+    - u2: 1.0048, 1.0026, 1.0649, 1.0040, 0.9913, 0.9954.
+    - e2: 1.0054, 1.0044, 0.9695, 1.0022, 0.9910, 0.9947.
+    - fd58fc6's six: 20.62M, 20.62M, 21.33M, 20.63M, 20.87M, 20.80M. e2's: 20.73M, 20.71M, 20.68M, 20.68M, 20.68M, 20.69M. Minimum over minimum 1.0028; median over median 0.9987.
+    - /top10 e2: 1.0009, 1.0001, 0.9736, 1.0019, 1.0014, 0.9921.
+  - tin/fuzzy2~/count: u2 1.0022, 0.9967; e2 1.0011, 0.9963.
+  - covered/two-keys/agg: u2 1.0026, 1.0001; e2 1.0010, 1.0015.
+  - qs-atleast/3-of-8/count: u2 0.9769, 1.0119; e2 0.9769, 0.9938. The rest of qs-atleast at e2 is ≤ 1.0016.
+  - covered/build: e2 0.9971–1.0049 over sixteen runs.
+- bench_v2 fixseed N=3 (`v2-fd58-e2/`), over 1.005, every one with a spread above 0.005:
+  - qs-boost/(w0-w1)^-0.5/count 1.0084 (spread 0.0120).
+  - qs-boost/w0^2-w1/count 1.0060 (0.0073).
+  - qs-atleast/3-of-8/count 1.0059 (0.1684).
+  - one-field/and-leaf/top10 1.0056 (0.0083).
+  - qs-boost/w0^2-w1/top10 1.0052 (0.0066).
+  - one-field/and-of-leaves/top10 1.0050 (0.0097).
+  - The watch list's covered items: during-overlaps count 0.9999, top10 0.9926; keyword-in 0.9914, 0.9903; two-keys 0.9975; tag-any 0.9996, 0.9992.
+- Isolated fixseed reruns (`iso-e2-fs.log`, `iso-e2-of.log`), per pair. At this size fd58fc6's own readings swing 2–4% between runs: qs-boost/w0^2-w1/count 22.25M and 22.78M; one-field/and-leaf/top10 24.54M and 25.61M.
+  - qs-boost/(w0-w1)^-0.5/count: e2 1.0047, 1.0030 (u2 1.0062, 1.0023).
+  - qs-boost/w0^2-w1/count 1.0023, 0.9780; /top10 1.0025, 1.0017.
+  - one-field/and-leaf/top10: 1.0052, 0.9574, then four more pairs 0.9984, 1.0006, 0.9996, 0.9998.
+  - one-field/and-of-leaves/top10: 1.0007, 0.9682, then 0.9981, 1.0065, 1.0337, 0.9997 (minimum over minimum 0.9997).
+  - qs-atleast/3-of-8/count: 1.0170, 1.0799, steadily over as at u2 (watch list, below).
+- Isolated detalloc of the one-field items, four alternating fd58fc6/u2/e2 runs (`iso-e2-of.log`, `iso-e2-of2.log`):
+  - and-leaf/top10: e2 1.0022, 1.0023, 1.0013, 0.9948 (u2 1.0009, 1.0033, 0.9986, 0.9961).
+  - and-of-leaves/top10: e2 1.0011, 1.0009, 0.9970, 0.9918.
+  - and-leaf/count: e2 1.0024, 1.0385, 1.0015, 0.9920 (u2 1.0025, 1.0020, 0.9984, 0.9909).
+  - and-of-leaves/count: e2 1.0018, 1.0072, 1.0059, 0.9966.
+    - fd58fc6 read 18.143M three times and 18.237M; e2 18.176M twice, 18.273M and 18.251M; u2 18.173M three times and 18.220M.
+    - Minimum over minimum: e2 1.0018, u2 1.0017.
+  - Neither count was over 1.005 in the gate's full runs: detalloc 1.0028 and 1.0023; fixseed N=3 ≤ 1.0026.
+- qs-atleast/3-of-8/count, decision 17's (b) at cddd37d (`work/mc/ftrace.sh`, `f-qs-atleast-e2.txt`): queued behind bench.lock when this section was committed; its result follows in the next ledger commit. cddd37d's change over u2 (whose trace matched) allocates nothing.
+
+### Verdict at cddd37d (fix round 2) against fd58fc6
+
+- Every judged extension item is ≤ 1.005 with the switches off. Each run's excess (count-or-clean in the first pass, two-field-other in the rerun) is gone with both binaries on one data directory. REINDEX 0.9987 and 0.9992.
+- The count-AND regression is closed: 0.9987 and 1.0005 in the rerun.
+- The engine gate passes.
+- bench_v2: the full runs' items over 1.005 are small workloads whose isolated detalloc runs read ≤ 1.005 by median and by minimum, as u2's do (lead 17 (2)). The one exception is covered/two-keys/agg, with isolated detalloc 1.0010 and 1.0015 and fixseed N=3 0.9975.
+- Fixseed items over 1.005 with a large spread read ≤ 1.005 isolated. qs-atleast/3-of-8/count stays on the watch list.
+- Nothing new stays over 1.005 under detalloc, so the stop rule does not trigger. Round 2 stands; there is no round 3.
+- Lesson: no build or test of one's own beside one's own measurement. The first pass's two items came from that.
+
+### Recorded (Step 3; for D6, R3), cddd37d
+
+Base (switches off) vs head with all four on, or with one alone. ab 3; `ext-on-e2.log`, `ext-switch-e2.log`.
+
+| workload | all four | read_stream | index_only | join_limit_hint | pending_reuse |
+|---|---|---|---|---|---|
+| top10-or-clean | 1.0168 | 1.0116 | 1.0016 | 0.9975 | 0.9975 |
+| top10-or-churned | 1.0182 | 1.0099 | 1.0031 | 0.9982 | 0.9976 |
+| top10-and-clean | 1.0255 | 1.0183 | 1.0058 | 1.0042 | 1.0038 |
+| top10-and-churned | 1.0245 | 1.0179 | 1.0111 | 1.0025 | 1.0053 |
+| count-or-clean | 1.0003 | 0.9998 | 1.0002 | 1.0001 | 1.0007 |
+| count-or-churned | 1.0006 | 1.0004 | 1.0017 | 0.9999 | 1.0015 |
+| count-and-clean | 0.9994 | 1.0005 | 1.0007 | 1.0003 | 0.9994 |
+| count-and-churned | 0.9996 | 0.9997 | 1.0002 | 1.0005 | 1.0000 |
+| two-field-order | 1.0226 | 1.0186 | 1.0092 | 0.9952 | 0.9978 |
+| two-field-other | 1.0181 | 1.0139 | 1.0020 | 0.9985 | 0.9975 |
+| sparse | 1.0247 | 1.0192 | 1.0043 | 0.9999 | 0.9987 |
+| plan-top10-or-clean | 1.0125 | 1.0001 | 1.0127 | 1.0003 | 0.9946 |
+| plan-top10-or-churned | 1.0104 | 0.9994 | 1.0112 | 1.0013 | 1.0026 |
+| plan-top10-and-clean | 1.0121 | 0.9996 | 1.0099 | 1.0021 | 0.9985 |
+| plan-top10-and-churned | 1.0139 | 1.0000 | 1.0116 | 1.0018 | 1.0006 |
+| plan-count-or-clean | 0.9993 | 1.0001 | 1.0006 | 0.9988 | 0.9991 |
+| plan-count-or-churned | 1.0008 | 0.9992 | 0.9987 | 0.9989 | 0.9999 |
+| plan-count-and-clean | 1.0007 | 1.0001 | 1.0002 | 1.0003 | 1.0002 |
+| plan-count-and-churned | 1.0007 | 1.0009 | 1.0012 | 1.0009 | 1.0009 |
+| plan-two-field-order | 1.0124 | 1.0009 | 1.0119 | 1.0023 | 0.9999 |
+| plan-two-field-other | 1.0115 | 1.0014 | 1.0129 | 1.0017 | 1.0018 |
+| plan-sparse | 1.0109 | 1.0015 | 1.0113 | 1.0007 | 1.0016 |
+| build | 1.0016 | – | – | – | – |
+
+- read_stream: +1.0–1.9% on the top-10 workloads, with no change to planning. The cost is the read stream's own bookkeeping at execution, with nothing to read ahead: every page is in shared buffers.
+- index_only: planning +1.0–1.3%, from its plan-time checks on every bitbm25 scan. The workload files plan each statement as well as running it, so part of that shows in them (0.2–1.1%).
+- join_limit_hint and pending_reuse read 0.9946–1.0053; these workloads have no join.
+- D6's wall-clock gate judges all of them.
+- Reported, head with the switches on vs off (`ext-reported-e2.log`; 807f049's `ext-reported.log` reads the same within 0.01):
+
+  | Workload | Execution file, on vs off | Planning, on vs off | base vs head, off |
+  |---|---|---|---|
+  | covered-only (`SELECT id, price .. ORDER BY score LIMIT 10`, all-visible) | 1.0392 | 1.0801 | 0.9962 |
+  | posts JOIN authors top 10 | 1.0115 | 1.0455 | 0.9991 |
+
+  The execution files plan each statement too, so part of their excess is the planning's. The per-switch runs don't cover these two workloads.
+
+### Suites at cddd37d
+
+- Engine `cargo test`: 14 binaries plus doc-tests ok, 486 passed / 0 failed / 1 ignored (`a10r2-cargo-test.log`). `wildcards` and `pattern_limits` pass; they failed at 8b2a14e under load average 28–51 on their wall-clock asserts (`a10-cargo-test.log`).
+- pg18 (`gate-es/pgcheck.sh`): pgrx 616 passed / 0 failed; isolation 10/10; TAP 25 files / 460 tests PASS, with t/030, t/032, t/033 skipped (no `LEAD_PORT`) (`a10r2-pgcheck18.log`).
+- pg17 (`gate-es/pgcheck17.sh`, port 29517): pgrx 614 passed / 0 failed; isolation 10/10; TAP 25 files / 460 tests PASS (`a10r2-check17.log`). At 8b2a14e the same counts (`a10-check17.log`).
+- Servers: every one started here was stopped (pgrx's by `cargo pgrx stop`, the gate's by `ext.sh`; its runs are single-user backends).
