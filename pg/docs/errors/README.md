@@ -9,6 +9,7 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [index-corrupted](index-corrupted.md) | XX001 / XX002 | A page of the index does not hold what its reference says: storage corruption, or a bug |
 | [index-settings-conflict](index-settings-conflict.md) | 42P08 | Two live bitbm25 indexes cover the same field with different analysis, k1 or b, so the planner can't pick one without changing scores |
 | [internal](internal.md) | XX000 | A state the extension never expects: a bug in pg_bitbm25 |
+| [values-without-locations](values-without-locations.md) | XX000 (reported as `internal`) | Covered values asked of a cursor whose search keeps no row locations: a bug in pg_bitbm25 |
 | [invalid-input](invalid-input.md) | 22023 | A value given to the engine is outside what it accepts, outside query text (for example engine_tuning) |
 | [io-error](io-error.md) | 58030 / 58P01 / 42501 / 53100 | A file the index uses outside its pages (cache files, build scratch files) could not be read or written: disk full, permissions, or removal underneath |
 | [metapage-full](metapage-full.md) | 54000 | Too many page claims of writers that died are still recorded on the metapage |

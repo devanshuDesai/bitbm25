@@ -167,7 +167,7 @@ unsafe fn selectivity(rel: *mut pg_sys::RelOptInfo, left: *mut pg_sys::Node, tex
             }
             // a miss: the segments' statistics for the query's terms (never the pending rows'
             // segment: pending rows count toward N, with no terms)
-            let schema = std::sync::Arc::new(desc.engine_schema());
+            let schema = crate::descriptor::engine_schema_of(&desc);
             let f = &schema.fields[field as usize];
             let Ok((q, _)) = crate::tinql::parse(f, text) else { return None };
             PART_OPENS.fetch_add(1, Relaxed);
@@ -185,6 +185,24 @@ unsafe fn selectivity(rel: *mut pg_sys::RelOptInfo, left: *mut pg_sys::Node, tex
             return Some(p);
         }
         None
+    }
+}
+
+/// Whether the user may see statistics of table `heap`'s rows read through columns `attnos` (heap
+/// attribute numbers), by `stats_visible`'s rule where no `PlannerInfo` is at hand (EXPLAIN's
+/// engine counters, R19): row-level security not enabled for the user, and SELECT on the table or
+/// on every column in `attnos` (none: the table). Its security quals, which a finished plan no
+/// longer holds, need no test of their own: row-level security's are tested as such, and a
+/// security-barrier view's hide nothing from a user who may read the columns directly.
+pub(crate) unsafe fn may_see_stats(heap: pg_sys::Oid, attnos: &[i16]) -> bool {
+    // SAFETY: catalog checks for the current user.
+    unsafe {
+        let user = pg_sys::GetUserId();
+        if pg_sys::check_enable_rls(heap, user, true) == pg_sys::CheckEnableRlsResult::RLS_ENABLED as i32 {
+            return false;
+        }
+        pg_sys::pg_class_aclcheck(heap, user, pg_sys::ACL_SELECT as pg_sys::AclMode) == pg_sys::AclResult::ACLCHECK_OK
+            || (!attnos.is_empty() && attnos.iter().all(|&a| a > 0 && pg_sys::pg_attribute_aclcheck(heap, a, user, pg_sys::ACL_SELECT as pg_sys::AclMode) == pg_sys::AclResult::ACLCHECK_OK))
     }
 }
 

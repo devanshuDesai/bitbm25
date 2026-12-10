@@ -26,6 +26,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::ops::{ControlFlow, Deref, RangeInclusive};
 use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 
 mod agg;
@@ -275,7 +276,7 @@ fn one_leaf(q: &Query) -> io::Result<()> {
 pub(crate) fn top_k(segs: &[SegView], q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
     one_leaf(q)?;
     let q = expand(segs, q)?;
-    search(segs, 0, &q, &[], k, true, None, folded(&q.positive_weighted()).as_deref(), NEVER)
+    search(segs, 0, &q, &[], k, true, None, folded(&q.positive_weighted()).as_deref(), NEVER, None, None)
 }
 
 /// `top_k` scoring every match instead of stopping early: the same answer, slowly. For checking.
@@ -283,7 +284,7 @@ pub(crate) fn top_k(segs: &[SegView], q: &Query, k: usize) -> io::Result<Vec<(u6
 pub(crate) fn top_k_exhaustive(segs: &[SegView], q: &Query, k: usize) -> io::Result<Vec<(u64, f32)>> {
     one_leaf(q)?;
     let q = expand(segs, q)?;
-    search(segs, 0, &q, &[], k, false, None, folded(&q.positive_weighted()).as_deref(), NEVER)
+    search(segs, 0, &q, &[], k, false, None, folded(&q.positive_weighted()).as_deref(), NEVER, None, None)
 }
 
 /// The score every match of `plan` has, when it is one: 0 when no leaf scores (every one BM25
@@ -312,18 +313,22 @@ fn folded(w: &[(&str, f64)]) -> Option<Vec<f32>> {
 #[cfg(any(test, feature = "lab"))]
 pub(crate) fn count(segs: &[SegView], q: &Query) -> io::Result<u64> {
     one_leaf(q)?;
-    count_with(segs, 0, &*expand(segs, q)?, &[], NEVER)
+    count_with(segs, 0, &*expand(segs, q)?, &[], NEVER, None)
 }
 
-fn count_with(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], stop: &dyn Fn() -> bool) -> io::Result<u64> {
+fn count_with(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], stop: &dyn Fn() -> bool, counters: Option<&scan::Cells>) -> io::Result<u64> {
     let Some((plan, st, sps)) = prepare(segs, field, q, None)? else { return Ok(0) };
     let mut n = 0;
     for (&(idx, del), sp) in segs.iter().zip(&sps).filter(|(_, sp)| sp.live) {
         let keep = |b: u32, rows: u64| scan::filters_true(idx, b, filters, rows);
-        let Some(keep) = scan::segment_keep(idx, filters, &keep) else { continue }; // no row passes
+        let Some(keep) = scan::segment_keep(idx, filters, &keep) else {
+            scan::tally(counters, |c| _ = c.segments_pruned.fetch_add(1, Relaxed));
+            continue; // no row passes
+        };
+        scan::tally(counters, |c| _ = c.segments.fetch_add(1, Relaxed));
         match (&plan.shape, &sp.terms[..]) {
             (Shape::Any, [Some(t)]) if del.is_empty() && keep.is_none() => n += t.p.df as u64, // one term, nothing left out
-            _ => scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, field, keep, stop, multi: None }, &plan.shape, &mut Sink::Count(&mut n)),
+            _ => scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, field, keep, stop, multi: None, counters, locs: None }, &plan.shape, &mut Sink::Count(&mut n)),
         }
     }
     Ok(n)
@@ -333,19 +338,23 @@ fn count_with(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], stop:
 #[cfg(test)]
 pub(crate) fn for_each_match(segs: &[SegView], q: &Query, mut f: impl FnMut(u64)) -> io::Result<()> {
     one_leaf(q)?;
-    visit(segs, 0, &*expand(segs, q)?, &[], &mut Sink::Each(&mut f), NEVER)
+    visit(segs, 0, &*expand(segs, q)?, &[], &mut Sink::Each(&mut f), NEVER, None)
 }
 
 /// Runs `sink` over every live segment's matches of `q` (already expanded).
-fn visit(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], sink: &mut Sink, stop: &dyn Fn() -> bool) -> io::Result<()> {
+fn visit(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], sink: &mut Sink, stop: &dyn Fn() -> bool, counters: Option<&scan::Cells>) -> io::Result<()> {
     let Some((plan, st, sps)) = prepare(segs, field, q, None)? else { return Ok(()) };
     for (&(idx, del), sp) in segs.iter().zip(&sps).filter(|(_, sp)| sp.live) {
         if stop() {
             break;
         }
         let keep = |b: u32, rows: u64| scan::filters_true(idx, b, filters, rows);
-        let Some(keep) = scan::segment_keep(idx, filters, &keep) else { continue }; // no row passes
-        scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, field, keep, stop, multi: None }, &plan.shape, sink);
+        let Some(keep) = scan::segment_keep(idx, filters, &keep) else {
+            scan::tally(counters, |c| _ = c.segments_pruned.fetch_add(1, Relaxed));
+            continue; // no row passes
+        };
+        scan::tally(counters, |c| _ = c.segments.fetch_add(1, Relaxed));
+        scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, field, keep, stop, multi: None, counters, locs: None }, &plan.shape, sink);
     }
     Ok(())
 }
@@ -407,7 +416,38 @@ pub struct Search {
     stop: Option<Interrupt>,
     ext: Option<Arc<CollectionStats>>, // statistics from outside (`with_stats`)
     contributions: bool,               // a cursor keeps each row's per-leaf contributions (`with_contributions`)
-    rows: bool,                        // a cursor keeps where each row stands (`with_rows`)
+    counters: Option<Arc<scan::Cells>>, // with `with_counters`: shared with its cursor
+    rows: bool,                         // its cursor keeps where each hit stands (`with_rows`)
+}
+
+/// Where a row stands among a search's parts (`Search::with_rows`, `Search::for_each_at`): its
+/// part and its row there, for reading its covered values (`Search::values_at`) or rescoring it
+/// from the index (`Rescore::score_at`). Good only with that search, or a clone of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowAt {
+    pub(crate) part: u32,
+    pub(crate) row: u32,
+}
+
+/// What a search read, for a host explaining a slow query (`Search::with_counters`): counted per
+/// segment and per block, never per row. A block counts once per pass that reads it: scored
+/// (its matching rows went to a ranking, a count or a visit; `rows_scored` adds them), skipped by a
+/// bound (it held a scoring term, and no row of it could reach the threshold or the sort limit),
+/// or skipped by a filter (the column filters left none of its candidate rows). A block with no
+/// match counts in none of them.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanCounters {
+    /// Segment visits: a pass reading 3 segments adds 3.
+    pub segments: u64,
+    /// Segments skipped whole because their column filters settle FALSE or UNKNOWN there.
+    pub segments_pruned: u64,
+    pub blocks_scored: u64,
+    pub blocks_skipped_by_bound: u64,
+    pub blocks_skipped_by_filter: u64,
+    pub rows_scored: u64,
+    /// Ranked passes: a cursor's refills; 1 for a count, an aggregate or a visit.
+    pub searches: u64,
 }
 
 impl Search {
@@ -508,7 +548,7 @@ impl Search {
                         }
                     };
                     let alt = Alt::Lazy { pred: leaf, upper, plan: std::sync::OnceLock::new() };
-                    return Ok(Search { parts: parts.into(), q: Arc::new(inner), field, tree: None, weights, filters: shared(filters, &NO_FILTERS), collapsed, alt: Arc::new(alt), keys: NO_KEYS.clone(), columns: shared(columns.to_vec(), &NO_COLUMNS), stop: None, ext: None, contributions: false, rows: false });
+                    return Ok(Search { parts: parts.into(), q: Arc::new(inner), field, tree: None, weights, filters: shared(filters, &NO_FILTERS), collapsed, alt: Arc::new(alt), keys: NO_KEYS.clone(), columns: shared(columns.to_vec(), &NO_COLUMNS), stop: None, ext: None, contributions: false, counters: None, rows: false });
                 }
                 let leaf = if collapsed == pred::Collapsed::No { Pred::Leaf { field, query, weight: Weighting::Bm25 } } else { original() };
                 if filters.is_empty() { leaf } else { Pred::And(std::iter::once(leaf).chain(filters.iter().cloned().map(Pred::Filter)).collect()) }
@@ -523,7 +563,7 @@ impl Search {
         let mut plan = pred::PredPlan::new(&tree);
         plan.upper = upper;
         let plan = Arc::new(plan);
-        Ok(Search { parts: parts.into(), q: Arc::new(Query::Or(vec![])), field: 0, tree: Some(plan.clone()), weights: None, filters: NO_FILTERS.clone(), collapsed: pred::Collapsed::No, alt: Arc::new(Alt::Ready(plan)), keys: NO_KEYS.clone(), columns: shared(columns.to_vec(), &NO_COLUMNS), stop: None, ext: None, contributions: false, rows: false })
+        Ok(Search { parts: parts.into(), q: Arc::new(Query::Or(vec![])), field: 0, tree: Some(plan.clone()), weights: None, filters: NO_FILTERS.clone(), collapsed: pred::Collapsed::No, alt: Arc::new(Alt::Ready(plan)), keys: NO_KEYS.clone(), columns: shared(columns.to_vec(), &NO_COLUMNS), stop: None, ext: None, contributions: false, counters: None, rows: false })
     }
 
 
@@ -576,6 +616,41 @@ impl Search {
         self
     }
 
+    /// Count what this search and its cursor read (`counters`). Off by default; on, each block
+    /// adds to shared counters, and answers are unchanged.
+    pub fn with_counters(mut self) -> Search {
+        self.counters = Some(Arc::default());
+        self
+    }
+
+    /// What this search (and its cursor, which shares the counters) has read so far; all zero
+    /// without `with_counters`.
+    pub fn counters(&self) -> ScanCounters {
+        self.counters.as_ref().map_or_else(ScanCounters::default, |c| c.read())
+    }
+
+    /// The covered values of the row at `at` in columns `cols`, as they were added; a column the
+    /// row's part lacks reads NULL. `at` must come from this search (or a clone of it).
+    pub fn values_at(&self, at: RowAt, cols: &[u16]) -> io::Result<Vec<Value<'static>>> {
+        let idx = match self.parts.get(at.part as usize) {
+            Some(p) if (at.row as usize) < p.segment.index().rows() => p.segment.index(),
+            _ => return Err(bad_input(format!("{at:?} is no row of this search's {} parts", self.parts.len()))),
+        };
+        cols.iter()
+            .map(|&c| match c as usize {
+                c if c >= self.columns.len() => Err(bad_input(format!("column {c} of a schema of {} columns", self.columns.len()))),
+                c => Ok(idx.columns.get(c).map_or(Value::Null, |col| col.value(at.row as usize))),
+            })
+            .collect()
+    }
+
+    /// One ranked pass, count, aggregate or visit begins.
+    fn searched(&self) {
+        scan::tally(self.counters.as_deref(), |c| {
+            c.searches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
     /// Keep, for each row a cursor yields, every contribution of each `Pred::Leaf` in the order
     /// the engine adds them (`Cursor::contributions`), so a host can replay a score across
     /// searches in the oracle's order. Off by default; a search with it ranks on the general path
@@ -586,8 +661,8 @@ impl Search {
     }
 
     /// Keep, for each row a cursor yields, where it stands among the parts (`Cursor::row`), so a
-    /// host can rescore it from the index (`Rescore::score_at`). Off by default; a search with it
-    /// ranks on the general path, as `with_contributions`.
+    /// host can read its covered values (`Cursor::values`) or rescore it from the index
+    /// (`Rescore::score_at`). Off by default; on, answers are unchanged, on every ranking path.
     pub fn with_rows(mut self) -> Search {
         self.rows = true;
         self
@@ -632,54 +707,38 @@ impl Search {
 
     /// The best `k` matches as (id, score): score descending, ties to the lower id.
     pub fn top_k(&self, k: usize) -> io::Result<Vec<(u64, f32)>> {
-        self.ranked(k, true, None)
+        self.searched();
+        self.ranked(k, true, None, None)
     }
 
-    /// `top_k`, pruned or not, with each hit's leaf results into `truths` (the general path).
-    fn ranked(&self, k: usize, prune: bool, truths: Option<&mut HashMap<u64, Vec<Truth>>>) -> io::Result<Vec<(u64, f32)>> {
+    /// `top_k`, pruned or not, with each hit's leaf results into `truths` (the general path) and
+    /// where each row that entered the top k stands into `locs`.
+    fn ranked(&self, k: usize, prune: bool, truths: Option<&mut HashMap<u64, Vec<Truth>>>, locs: Option<&mut HashMap<u64, RowAt>>) -> io::Result<Vec<(u64, f32)>> {
         if let Some(ext) = &self.ext {
             check_ext(ext, self.alt(), &views(&self.parts))?;
         }
         if !self.keys.is_empty() {
-            return Ok(self.ranked_tuples(k, prune, None, None, truths, None, None, false)?.into_iter().map(|(t, s)| (t.id, s)).collect());
+            return Ok(self.ranked_tuples(k, prune, None, None, truths, None, locs, false)?.into_iter().map(|(t, s)| (t.id, s)).collect());
         }
         let latch = self.latch();
         latch.check()?;
         let stop = || latch.stopped();
         let views = views(&self.parts);
+        // the scan records into a cell for the pass, put back after
+        let cell = locs.map(|m| (std::cell::RefCell::new(std::mem::take(m)), m));
+        let locs = cell.as_ref().map(|(c, _)| c);
         let hits = match &self.tree {
-            None => search(&views, self.field, &self.q, &self.filters, k, prune, self.ext.as_deref(), self.weights.as_deref(), &stop)?,
+            None => search(&views, self.field, &self.q, &self.filters, k, prune, self.ext.as_deref(), self.weights.as_deref(), &stop, self.counters.as_deref(), locs)?,
             // Every match scores alike (no leaf scores: every one is BM25 with no scoring term,
             // patterns, ranges, `*`; or one constant leaf every match holds), so the best k are
             // the k lowest ids: the matches as counted, the lowest k kept, instead of ranking
             // every block of every expansion term.
             Some(plan) if uniform_score(plan).is_some_and(|(_, held)| held || truths.is_none()) => {
                 let (score, _) = uniform_score(plan).expect("checked");
-                let mut lowest: BinaryHeap<u64> = BinaryHeap::with_capacity(k.saturating_add(1).min(1 << 16));
-                if k > 0 {
-                    // a block's rows at a time, each id compared with the k-th lowest kept so far
-                    let mut top = u64::MAX;
-                    let mut keep = |idx: &Index, b: u32, mut rows: u64| {
-                        if lowest.len() == k && idx.block_min_id(b) >= top {
-                            return;
-                        }
-                        while rows != 0 {
-                            let id = idx.id((b << seg::SHIFT | rows.trailing_zeros()) as usize);
-                            rows &= rows - 1;
-                            if lowest.len() < k || id < top {
-                                lowest.push(id);
-                                if lowest.len() > k {
-                                    lowest.pop();
-                                }
-                                if lowest.len() == k {
-                                    top = *lowest.peek().expect("k kept");
-                                }
-                            }
-                        }
-                    };
-                    visit_tree(&views, plan, &mut Sink::Blocks(&mut keep), &stop);
-                }
-                let mut ids = lowest.into_vec();
+                let mut ids = match locs {
+                    None => lowest_ids::<false>(&views, plan, k, &stop, self.counters.as_deref(), None),
+                    Some(_) => lowest_ids::<true>(&views, plan, k, &stop, self.counters.as_deref(), locs),
+                };
                 ids.sort_unstable();
                 // (the one constant leaf is TRUE on every match)
                 if let Some(t) = truths {
@@ -690,11 +749,14 @@ impl Search {
             Some(plan) => {
                 let mut top = TopK { k, heap: BinaryHeap::with_capacity(k.saturating_add(1).min(1 << 16)) };
                 if k > 0 {
-                    search_tree(&views, plan, prune, self.ext.as_deref(), truths, &stop, &mut |seg, plan, fields, prune, truths| scan::rank_tree(seg, plan, fields, scan::Ranker::Score(&mut top), prune, truths, None, None))?;
+                    search_tree(&views, plan, prune, self.ext.as_deref(), truths, &stop, self.counters.as_deref(), locs, &mut |seg, plan, fields, prune, truths| scan::rank_tree(seg, plan, fields, scan::Ranker::Score(&mut top), prune, truths, None))?;
                 }
                 top.into_sorted()
             }
         };
+        if let Some((c, m)) = cell {
+            *m = c.into_inner();
+        }
         latch.after().map(|_| hits)
     }
 
@@ -710,7 +772,7 @@ impl Search {
     pub fn cursor_from(self, first: usize) -> Cursor {
         let first = first.max(1);
         // contributions are recorded on the general path, which refills by tuple
-        let by_tuple = !self.keys.is_empty() || matches!(self.collapsed, pred::Collapsed::Or(_)) || self.contributions || self.rows;
+        let by_tuple = !self.keys.is_empty() || matches!(self.collapsed, pred::Collapsed::Or(_)) || self.contributions;
         Cursor { by_tuple, first, k: if by_tuple { first } else { 0 }, passes: 0, s: self, hits: Vec::new(), pos: 0, done: false, err: None, truths: HashMap::new(), contribs: HashMap::new(), rows: HashMap::new(), last: None, tuples: Vec::new(), last_tuple: None, shared: None, exhausted: false }
     }
 
@@ -762,9 +824,10 @@ impl Search {
     }
 
     /// The best `k` rows by full sort tuple, strictly after `after` and none strictly after
-    /// `floor`, with their scores (and the general path's leaf results into `truths`).
+    /// `floor`, with their scores (and the general path's leaf results into `truths`, where each
+    /// row that entered stands into `locs`).
     #[allow(clippy::too_many_arguments)]
-    fn ranked_tuples(&self, k: usize, prune: bool, after: Option<&SortTuple>, floor: Option<&SortTuple>, truths: Option<&mut HashMap<u64, Vec<Truth>>>, mut contribs: Option<&mut HashMap<u64, Vec<Vec<f64>>>>, mut rows: Option<&mut HashMap<u64, RowAt>>, group: bool) -> io::Result<Vec<(SortTuple, f32)>> {
+    fn ranked_tuples(&self, k: usize, prune: bool, after: Option<&SortTuple>, floor: Option<&SortTuple>, truths: Option<&mut HashMap<u64, Vec<Truth>>>, mut contribs: Option<&mut HashMap<u64, Vec<Vec<f64>>>>, locs: Option<&mut HashMap<u64, RowAt>>, group: bool) -> io::Result<Vec<(SortTuple, f32)>> {
         if let Some(ext) = &self.ext {
             check_ext(ext, self.alt(), &views(&self.parts))?;
         }
@@ -774,12 +837,14 @@ impl Search {
         let latch = self.latch();
         latch.check()?;
         let mut top = if group { TupleTop::grouped(self.sort_keys(), k) } else { TupleTop::new(self.sort_keys(), k) };
+        let cell = locs.map(|m| (std::cell::RefCell::new(std::mem::take(m)), m));
         let views = views(&self.parts);
-        search_tree(&views, self.alt(), prune, self.ext.as_deref(), truths, &|| latch.stopped(), &mut |seg, plan, fields, prune, truths| {
-            // (with `rows`: the part this segment is, for each kept row's `RowAt`)
-            let at = rows.as_deref_mut().map(|r| (r, views.iter().position(|(s, _)| std::ptr::eq(*s, seg.idx)).expect("one of the parts") as u32));
-            scan::rank_tree(seg, plan, fields, scan::Ranker::Tuples { top: &mut top, after, floor }, prune, truths, contribs.as_deref_mut(), at)
+        search_tree(&views, self.alt(), prune, self.ext.as_deref(), truths, &|| latch.stopped(), self.counters.as_deref(), cell.as_ref().map(|(c, _)| c), &mut |seg, plan, fields, prune, truths| {
+            scan::rank_tree(seg, plan, fields, scan::Ranker::Tuples { top: &mut top, after, floor }, prune, truths, contribs.as_deref_mut())
         })?;
+        if let Some((c, m)) = cell {
+            *m = c.into_inner();
+        }
         latch.after()?;
         Ok(top.into_sorted())
     }
@@ -798,6 +863,7 @@ impl Search {
     /// through `vis.visible`. Keys are computed only for visible rows, so an expression's error
     /// (`pushed-expression-error`) comes only from a row Postgres would see.
     pub fn aggregate_by(&self, aggs: &[Agg], keys: &[GroupKey], budget_bytes: usize, vis: &mut impl Visibility) -> io::Result<AggOutput> {
+        self.searched();
         // before anything walks them: wrappers and FILTER predicates past their limits are refused
         const MAX_WRAP: usize = 64;
         if aggs.iter().any(|a| agg::agg_depth(a) > MAX_WRAP) || keys.iter().any(|k| agg::key_depth(k) > MAX_WRAP) {
@@ -853,9 +919,9 @@ impl Search {
         // scores, for a collect ordered by them: one exhaustive ranking of every match
         let mut scores: HashMap<u64, f32> = HashMap::new();
         if aggs.iter().any(|a| agg::orders_by_score(a)) {
-            let n = self.count(&mut AllVisible)? as usize;
+            let n = self.count_rows(&mut AllVisible)? as usize;
             groups.charge(n.saturating_mul(32))?;
-            scores = self.ranked(n, false, None)?.into_iter().collect();
+            scores = self.ranked(n, false, None, None)?.into_iter().collect();
         }
         let failed: std::cell::RefCell<Option<io::Error>> = Default::default();
         let key_buf: std::cell::RefCell<Vec<Value<'static>>> = std::cell::RefCell::new(Vec::with_capacity(keys.len()));
@@ -1056,16 +1122,22 @@ impl Search {
     /// to `count_visible`; every other one is passed to `count_visible` exactly once, ids ascending
     /// within each call. How rows are grouped into ranges is the engine's business.
     pub fn count(&self, vis: &mut impl Visibility) -> io::Result<u64> {
+        self.searched();
+        self.count_rows(vis)
+    }
+
+    /// `count`, as one part of another call (no search of its own in the counters).
+    fn count_rows(&self, vis: &mut impl Visibility) -> io::Result<u64> {
         let latch = self.latch();
         latch.check()?;
         let stop = || latch.stopped();
         let views = views(&self.parts);
         if vis.sees_everything() {
             let n = match &self.tree {
-                None => count_with(&views, self.field, &self.q, &self.filters, &stop)?,
+                None => count_with(&views, self.field, &self.q, &self.filters, &stop, self.counters.as_deref())?,
                 Some(plan) => {
                     let mut n = 0;
-                    visit_tree(&views, plan, &mut Sink::Count(&mut n), &stop);
+                    visit_tree(&views, plan, &mut Sink::Count(&mut n), &stop, self.counters.as_deref());
                     n
                 }
             };
@@ -1155,6 +1227,7 @@ impl Search {
     /// Calls `f` with every matching, unexcluded row's id, in no promised order, until it returns
     /// `Break`.
     pub fn for_each(&self, mut f: impl FnMut(u64) -> ControlFlow<()>) -> io::Result<()> {
+        self.searched();
         let latch = self.latch();
         latch.check()?;
         let done = std::cell::Cell::new(false);
@@ -1171,12 +1244,37 @@ impl Search {
         latch.after()
     }
 
+    /// `for_each`, with where each row stands (for `values_at`).
+    pub fn for_each_at(&self, mut f: impl FnMut(u64, RowAt) -> ControlFlow<()>) -> io::Result<()> {
+        self.searched();
+        let latch = self.latch();
+        latch.check()?;
+        let done = std::cell::Cell::new(false);
+        let stop = || done.get() || latch.stopped();
+        let views = views(&self.parts);
+        self.visit(
+            &views,
+            &mut Sink::Blocks(&mut |idx, b, mut rows| {
+                let part = views.iter().position(|(s, _)| std::ptr::eq(*s, idx)).expect("one of the parts") as u32;
+                while rows != 0 && !done.get() {
+                    let row = b << seg::SHIFT | rows.trailing_zeros();
+                    rows &= rows - 1;
+                    if f(idx.id(row as usize), RowAt { part, row }).is_break() {
+                        done.set(true);
+                    }
+                }
+            }),
+            &stop,
+        )?;
+        latch.after()
+    }
+
     /// Runs `sink` over every live segment's matches.
     fn visit(&self, views: &[SegView], sink: &mut Sink, stop: &dyn Fn() -> bool) -> io::Result<()> {
         match &self.tree {
-            None => visit(views, self.field, &self.q, &self.filters, sink, stop),
+            None => visit(views, self.field, &self.q, &self.filters, sink, stop, self.counters.as_deref()),
             Some(plan) => {
-                visit_tree(views, plan, sink, stop);
+                visit_tree(views, plan, sink, stop, self.counters.as_deref());
                 Ok(())
             }
         }
@@ -1190,7 +1288,7 @@ impl Search {
 
     // the oracle, the Python host and `Collection::top_k_exhaustive`
     pub(crate) fn exhaustive(&self, k: usize) -> io::Result<Vec<(u64, f32)>> {
-        self.ranked(k, false, None)
+        self.ranked(k, false, None, None)
     }
 }
 
@@ -1285,6 +1383,8 @@ fn search_tree(
     ext: Option<&CollectionStats>,
     mut truths: Option<&mut HashMap<u64, Vec<Truth>>>,
     stop: &dyn Fn() -> bool,
+    counters: Option<&scan::Cells>,
+    locs: Option<&scan::Locs>,
     rank: &mut dyn FnMut(&Seg, &pred::PredPlan, &[Option<scan::FieldScan>], bool, Option<&mut HashMap<u64, Vec<Truth>>>),
 ) -> io::Result<()> {
     let nf = plan.leaves.iter().map(|l| l.field as usize + 1).max().unwrap_or(0);
@@ -1314,13 +1414,15 @@ fn search_tree(
     // no row can score above 0: nothing to prune against
     // rank_tree prunes by score only against a positive threshold, by columns against summaries
     let none = Stats::new(1, 1, Params::default());
-    for &(idx, del) in segs {
+    for (part, &(idx, del)) in segs.iter().enumerate() {
         if stop() {
             break;
         }
         let terms: Vec<Option<QTerm>> = plan.terms.iter().enumerate().map(|(j, (f, t))| idx.lookup_in(*f, t.as_bytes()).map(|m| QTerm { p: idx.postings(&m), idf: idf[j] })).collect();
         let fields: Vec<Option<scan::FieldScan>> = (0..nf).map(|f| Some(scan::FieldScan::new(stats[f].as_ref()?, idx.fields.get(f)?))).collect();
-        rank(&Seg { idx, del, st: &none, terms: &terms, n_pos: 0, field: 0, keep: None, stop, multi: None }, plan, &fields, prune, truths.as_deref_mut());
+        scan::tally(counters, |c| _ = c.segments.fetch_add(1, Relaxed));
+        let locs = locs.map(|l| (part as u32, l));
+        rank(&Seg { idx, del, st: &none, terms: &terms, n_pos: 0, field: 0, keep: None, stop, multi: None, counters, locs }, plan, &fields, prune, truths.as_deref_mut());
     }
     Ok(())
 }
@@ -1537,7 +1639,7 @@ fn plan_range(n: &pred::PNode, plan: &pred::PredPlan, idf: f64, k1p1: &dyn Fn(u1
 }
 
 /// Runs a `Pred` tree's plan over every segment into an unscored sink.
-fn visit_tree(segs: &[SegView], plan: &pred::PredPlan, sink: &mut Sink, stop: &dyn Fn() -> bool) {
+fn visit_tree(segs: &[SegView], plan: &pred::PredPlan, sink: &mut Sink, stop: &dyn Fn() -> bool, counters: Option<&scan::Cells>) {
     // TRUE exactly where a row holds one of its terms (an OR of leaves that are ORs of terms)?
     fn any_term(n: &pred::PNode, plan: &pred::PredPlan) -> bool {
         fn node(n: &Node) -> bool {
@@ -1560,10 +1662,11 @@ fn visit_tree(segs: &[SegView], plan: &pred::PredPlan, sink: &mut Sink, stop: &d
             break;
         }
         let terms: Vec<Option<QTerm>> = plan.terms.iter().map(|(f, t)| idx.lookup_in(*f, t.as_bytes()).map(|m| QTerm { p: idx.postings(&m), idf: 0.0 })).collect();
+        scan::tally(counters, |c| _ = c.segments.fetch_add(1, Relaxed));
         match union {
             // the union of the terms' rows, whatever their fields: a popcount a window, to count
-            true => scan::run(&Seg { idx, del, st: &none, terms: &terms, n_pos: terms.len(), field: 0, keep: None, stop, multi: None }, &Shape::Any, sink),
-            false => scan::run_tree(&Seg { idx, del, st: &none, terms: &terms, n_pos: 0, field: 0, keep: None, stop, multi: None }, plan, sink),
+            true => scan::run(&Seg { idx, del, st: &none, terms: &terms, n_pos: terms.len(), field: 0, keep: None, stop, multi: None, counters, locs: None }, &Shape::Any, sink),
+            false => scan::run_tree(&Seg { idx, del, st: &none, terms: &terms, n_pos: 0, field: 0, keep: None, stop, multi: None, counters, locs: None }, plan, sink),
         }
     }
 }
@@ -1678,6 +1781,42 @@ impl Latch<'_> {
     fn after(&self) -> io::Result<()> {
         self.check()
     }
+}
+
+/// The `k` lowest ids of a search whose every match scores alike: a block's rows at a time, each id
+/// compared with the k-th lowest kept so far. With `L`, where each id it keeps lies goes into
+/// `locs` (compiled out without, so the visit's per-block call is as cheap as before).
+fn lowest_ids<const L: bool>(views: &[SegView], plan: &pred::PredPlan, k: usize, stop: &dyn Fn() -> bool, counters: Option<&scan::Cells>, locs: Option<&scan::Locs>) -> Vec<u64> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let mut lowest: BinaryHeap<u64> = BinaryHeap::with_capacity(k.saturating_add(1).min(1 << 16));
+    let mut top = u64::MAX;
+    let mut keep = |idx: &Index, b: u32, mut rows: u64| {
+        if lowest.len() == k && idx.block_min_id(b) >= top {
+            return;
+        }
+        while rows != 0 {
+            let row = b << seg::SHIFT | rows.trailing_zeros();
+            let id = idx.id(row as usize);
+            rows &= rows - 1;
+            if lowest.len() < k || id < top {
+                lowest.push(id);
+                if let (true, Some(l)) = (L, locs) {
+                    let part = views.iter().position(|(s, _)| std::ptr::eq(*s, idx)).expect("one of the parts") as u32;
+                    l.borrow_mut().insert(id, RowAt { part, row });
+                }
+                if lowest.len() > k {
+                    lowest.pop();
+                }
+                if lowest.len() == k {
+                    top = *lowest.peek().expect("k kept");
+                }
+            }
+        }
+    };
+    visit_tree(views, plan, &mut Sink::Blocks(&mut keep), stop, counters);
+    lowest.into_vec()
 }
 
 /// The parts as the scan reads them.
@@ -1889,7 +2028,7 @@ pub(crate) fn expand_in<'q>(segs: &[SegView], field: u16, q: &'q Query) -> io::R
 }
 
 #[allow(clippy::too_many_arguments)]
-fn search(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], k: usize, prune: bool, ext: Option<&CollectionStats>, weights: Option<&[f32]>, stop: &dyn Fn() -> bool) -> io::Result<Vec<(u64, f32)>> {
+fn search(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], k: usize, prune: bool, ext: Option<&CollectionStats>, weights: Option<&[f32]>, stop: &dyn Fn() -> bool, counters: Option<&scan::Cells>, locs: Option<&scan::Locs>) -> io::Result<Vec<(u64, f32)>> {
     let Some((plan, st, mut sps)) = prepare(segs, field, q, ext)? else { return Ok(vec![]) };
     if let Some(w) = weights {
         // boosts fold into idf: every bound and score scales with them
@@ -1905,11 +2044,16 @@ fn search(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], k: usize,
         return Ok(vec![]);
     }
     let mut top = TopK { k, heap: BinaryHeap::with_capacity(k.saturating_add(1).min(1 << 16)) };
-    for (&(idx, del), sp) in segs.iter().zip(&sps).filter(|(_, sp)| sp.live) {
+    for (part, (&(idx, del), sp)) in segs.iter().zip(&sps).enumerate().filter(|(_, (_, sp))| sp.live) {
         // the k-th score carries over, so later segments prune more
         let keep = |b: u32, rows: u64| scan::filters_true(idx, b, filters, rows);
-        let Some(keep) = scan::segment_keep(idx, filters, &keep) else { continue }; // no row passes
-        scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, field, keep, stop, multi: None }, &plan.shape, &mut Sink::Top { top: &mut top, prune });
+        let Some(keep) = scan::segment_keep(idx, filters, &keep) else {
+            scan::tally(counters, |c| _ = c.segments_pruned.fetch_add(1, Relaxed));
+            continue; // no row passes
+        };
+        scan::tally(counters, |c| _ = c.segments.fetch_add(1, Relaxed));
+        let locs = locs.map(|l| (part as u32, l));
+        scan::run(&Seg { idx, del, st: &st, terms: &sp.terms, n_pos: plan.n_pos, field, keep, stop, multi: None, counters, locs }, &plan.shape, &mut Sink::Top { top: &mut top, prune });
     }
     Ok(top.into_sorted())
 }
@@ -1918,14 +2062,6 @@ fn search(segs: &[SegView], field: u16, q: &Query, filters: &[Filter], k: usize,
 /// reruns top-k with k doubled; ties break on the lower id, so the first k of top-2k are top-k and
 /// the stream never repeats or skips a row. Reading n hits costs a top-k for each k up to about
 /// 2n. A refill that fails (`Interrupted`, say) is yielded as an error, and the cursor then ends.
-/// Where a row stands among a search's parts (`Cursor::row`): its part and its row there, what
-/// `Rescore::score_at` reads its term frequencies and lengths from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RowAt {
-    pub(crate) part: u32,
-    pub(crate) row: u32,
-}
-
 pub struct Cursor {
     s: Search,
     k: usize,
@@ -1937,7 +2073,7 @@ pub struct Cursor {
     err: Option<io::Error>, // yielded first, then the cursor ends
     truths: HashMap<u64, Vec<Truth>>, // the general path's leaf results of the hits at hand
     contribs: HashMap<u64, Vec<Vec<f64>>>, // with `with_contributions`: each hit's, per leaf
-    rows: HashMap<u64, RowAt>,             // with `with_rows`: where each hit stands
+    rows: HashMap<u64, RowAt>,        // with `with_rows`: where each hit at hand stands
     last: Option<u64>,                // the id last yielded
     by_tuple: bool,                   // refills by full sort tuple, strictly after the last yielded
     tuples: Vec<SortTuple>,           // with `by_tuple`: each hit's tuple
@@ -1947,6 +2083,31 @@ pub struct Cursor {
 }
 
 impl Cursor {
+    /// What this cursor's search has read so far (`Search::with_counters`).
+    pub fn counters(&self) -> ScanCounters {
+        self.s.counters()
+    }
+
+    /// Hits of the current refill not yet yielded: how many `next` returns without searching.
+    pub fn buffered(&self) -> usize {
+        self.hits.len() - self.pos
+    }
+
+    /// `Search::values_at` of this cursor's search: any row it yielded.
+    pub fn values_at(&self, at: RowAt, cols: &[u16]) -> io::Result<Vec<Value<'static>>> {
+        self.s.values_at(at, cols)
+    }
+
+    /// The covered values of the row last yielded, in columns `cols` (`values_at`). Needs
+    /// `Search::with_rows`: without, `values-without-locations`.
+    pub fn values(&self, cols: &[u16]) -> io::Result<Vec<Value<'static>>> {
+        match self.row() {
+            Some(at) => self.s.values_at(at, cols),
+            None if !self.s.rows => Err(refused(io::ErrorKind::InvalidInput, "values-without-locations", "a cursor's values need its search opened with_rows", None)),
+            None => Err(refused(io::ErrorKind::InvalidInput, "values-without-locations", "no row yielded yet, or none located", None)),
+        }
+    }
+
     /// The ranking passes the cursor has made: each refill ranks the matches afresh.
     pub fn passes(&self) -> u32 {
         self.passes
@@ -1968,9 +2129,6 @@ impl Cursor {
     /// Where the row last yielded stands among the search's parts; None for a search without
     /// `with_rows`.
     pub fn row(&self) -> Option<RowAt> {
-        if !self.s.rows {
-            return None;
-        }
         self.last.and_then(|id| self.rows.get(&id).copied())
     }
 
@@ -2005,8 +2163,11 @@ impl Iterator for Cursor {
             self.k = if self.k == 0 { self.first } else { self.k.saturating_mul(2) };
             self.passes += 1;
             self.truths.clear();
+            self.rows.clear();
             let truths = self.s.tree.is_some().then_some(&mut self.truths);
-            match self.s.ranked(self.k, true, truths) {
+            let rows = self.s.rows.then_some(&mut self.rows);
+            self.s.searched();
+            match self.s.ranked(self.k, true, truths, rows) {
                 Ok(hits) => self.hits = hits,
                 Err(e) => {
                     self.done = true;
@@ -2049,6 +2210,7 @@ impl Cursor {
             // and the row after it (`TupleTop::grouped`), batches growing eightfold, so pulling n
             // rows costs few passes. Bounded: k rows, as the LIMIT says, then doubling.
             let unbounded = self.shared.is_none();
+            self.s.searched();
             self.passes += 1;
             match self.s.ranked_tuples(self.k, true, self.last_tuple.as_ref(), floor.as_ref(), truths, contribs, rows, unbounded) {
                 Ok(got) => {

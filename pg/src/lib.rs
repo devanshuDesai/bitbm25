@@ -53,14 +53,16 @@ mod page;
 #[cfg(any(test, feature = "pg_test"))]
 mod options_tests;
 mod scale;
-mod scan;
 #[cfg(any(test, feature = "pg_test"))]
-mod scale_tests;
+mod scale_build_tests;
+mod scan;
 mod sql;
 mod synonyms;
 mod tinql;
 #[cfg(any(test, feature = "pg_test"))]
 mod tinql_tests;
+#[cfg(any(test, feature = "pg_test"))]
+mod scale_tests;
 mod vacuum;
 #[cfg(any(test, feature = "pg_test"))]
 mod vacuum_tests;

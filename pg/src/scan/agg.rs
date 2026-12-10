@@ -1338,7 +1338,7 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
             return;
         }
         let Some(Base { paths, private, mut exprs, info, desc }) = base(input) else { return };
-        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_schema().columns, scores: private.scores.keys.clone() };
+        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_columns(), scores: private.scores.keys.clone() };
         // the FILTER trees' leaves and values join the scan's (B3)
         let mut tree = private.tree.clone();
         let target = (*root).upper_targets[pg_sys::UpperRelationKind::UPPERREL_GROUP_AGG as usize];
@@ -1494,7 +1494,7 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
         let Some(Base { paths, private, mut exprs, info, desc }) = base(input) else { return };
         // the ordered path that gives the statement's whole order (B2: under its projection)
         let Some(&ordered) = paths.iter().find(|&&p| Private::from_list((*p).custom_private).ordered() && pg_sys::compare_pathkeys((*p).path.pathkeys, (*root).sort_pathkeys) == pg_sys::PathKeysComparison::PATHKEYS_EQUAL) else { return };
-        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_schema().columns, scores: private.scores.keys.clone() };
+        let cx = Cx { root, rel: input, index: info, desc: &desc, columns: desc.engine_columns(), scores: private.scores.keys.clone() };
         let mut tree = private.tree.clone();
         let funcs = window_funcs(&args((*target).exprs));
         let planned = (|| -> Result<(AggScan, f64), NotPushed> {
@@ -1985,7 +1985,7 @@ pub(crate) unsafe fn key_datum(k: &KeyPlan, v: &Value) -> (pg_sys::Datum, bool) 
 /// A value as a datum of type `ty`: arrays through `construct_md_array` (one dimension from 1,
 /// NULL elements kept), ranges through `range_serialize` of the type's range info, the rest as
 /// their scalar types.
-unsafe fn datum_of(ty: pg_sys::Oid, v: &Value) -> (pg_sys::Datum, bool) {
+pub(crate) unsafe fn datum_of(ty: pg_sys::Oid, v: &Value) -> (pg_sys::Datum, bool) {
     // SAFETY: datums built as their types' input would.
     unsafe {
         match v {
@@ -2027,7 +2027,8 @@ unsafe fn value_datum(v: &Value, t: pg_sys::Oid) -> (pg_sys::Datum, bool) {
             (Value::Date(d), _) => pg_sys::Datum::from(*d),
             (Value::Time(t), _) => pg_sys::Datum::from(*t),
             (Value::Uuid(u), _) => pgrx::Uuid::from_bytes(*u).into_datum().unwrap(),
-            (Value::Keyword(k), _) => String::from_utf8_lossy(k).as_ref().into_datum().unwrap(),
+            // the stored bytes as they are (ruling R35): a SQL_ASCII database's text needn't be UTF-8
+            (Value::Keyword(k), _) => pg_sys::Datum::from(pg_sys::cstring_to_text_with_len(k.as_ptr().cast(), k.len() as i32)),
             _ => Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("an aggregate value {v:?} of no column type")).raise(),
         };
         (d, false)

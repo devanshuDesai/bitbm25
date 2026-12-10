@@ -1,399 +1,694 @@
-//! Tests of execution and scale (piece 5): the maintenance options (Task B1) and parallel builds
-//! (Task B5). A pg_test runs in one transaction, where VACUUM can't: flushes and merges go through
-//! `pending::flush_all` and `vacuum::cleanup` directly (`cleanup` below).
-
-use pgrx::prelude::*;
-
-use crate::testing::open_named;
-
-/// `amvacuumcleanup` on `index` as VACUUM calls it: a flush, `merge_all`, recycling.
-pub(crate) fn cleanup(index: &str) {
-    let rel = open_named(index);
-    let mut info = pg_sys::IndexVacuumInfo { index: rel.as_ptr(), ..Default::default() };
-    // SAFETY: the arguments VACUUM passes: the open index and no earlier result.
-    unsafe { crate::vacuum::cleanup(&mut info, std::ptr::null_mut()) };
-}
-
-/// The pending list of `index` flushed into one segment.
-pub(crate) fn flush(index: &str) {
-    let rel = open_named(index);
-    let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
-    crate::pending::flush_all(&rel, &guard);
-}
+//! Tests of execution and scale (wave 4, Part A): `EXPLAIN ANALYZE`'s counters (A4), read streams
+//! (A5), index-only output (A6), the LIMIT hint below foreign-key joins (A7), pending delta reuse
+//! (A8), prewarm (A9). A pg_test runs in one transaction, where VACUUM can't: `cleanup` calls its index side as
+//! VACUUM does.
 
 #[pgrx::pg_schema]
 mod tests {
-    use std::collections::BTreeMap;
     use std::sync::atomic::Ordering::Relaxed;
 
     use pgrx::prelude::*;
 
-    use super::{cleanup, flush};
-    use crate::testing::{assert_matches_oracle, manifest_of, open_named};
+    use crate::testing::{manifest_of, meta_of, open_named};
 
-    /// `n` rows of the oracle's corpus (seed `seed`) appended to `table (id int, body text)`, ids
-    /// from `from + 1`.
-    fn insert(table: &str, from: usize, n: usize, seed: u64) {
-        insert_len(table, from, n, seed, 40);
+    /// VACUUM's index cleanup of `index`: the pending rows flushed, merges, recycling.
+    fn cleanup(index: &str) {
+        let rel = open_named(index);
+        let mut info = pg_sys::IndexVacuumInfo { index: rel.as_ptr(), ..Default::default() };
+        // SAFETY: the arguments VACUUM passes: the open index, no earlier result.
+        unsafe { crate::vacuum::cleanup(&mut info, std::ptr::null_mut()) };
     }
 
-    /// `insert` with documents of 3 to `max_len + 2` words.
-    fn insert_len(table: &str, from: usize, n: usize, seed: u64, max_len: u64) {
-        let docs = bitbm25::oracle::corpus(n, seed, max_len);
-        for (c, chunk) in docs.chunks(1000).enumerate() {
-            let values: Vec<String> = chunk.iter().enumerate().map(|(i, d)| format!("({}, '{d}')", from + c * 1000 + i + 1)).collect();
-            Spi::run(&format!("INSERT INTO {table} VALUES {}", values.join(","))).unwrap();
-        }
+    /// t(id, body): 2,000 rows of words w0–w99, a bitbm25 index on body.
+    fn t_table() {
+        Spi::run(
+            "CREATE TABLE t (id int, body text);
+             INSERT INTO t SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 || ' w' || g * 13 % 100 FROM generate_series(1, 2000) g;
+             CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace'); ANALYZE t",
+        )
+        .unwrap();
     }
 
-    fn table(name: &str) {
-        Spi::run(&format!("CREATE TABLE {name} (id int, body text)")).unwrap();
+    const TOP: &str = "SELECT id FROM t WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC LIMIT 10";
+
+    /// EXPLAIN's output as text (FORMAT XML's `xml` through PL/pgSQL, which takes it as text).
+    fn explain(options: &str, sql: &str) -> String {
+        let q = format!("EXPLAIN ({options}) {sql}");
+        let q = if options.contains("XML") {
+            Spi::run("CREATE OR REPLACE FUNCTION pg_temp.explain_text(q text) RETURNS SETOF text LANGUAGE plpgsql AS $f$ DECLARE r text; BEGIN FOR r IN EXECUTE q LOOP RETURN NEXT r; END LOOP; END $f$").unwrap();
+            format!("SELECT pg_temp.explain_text({})", pgrx::spi::quote_literal(&q))
+        } else {
+            q
+        };
+        Spi::connect(|c| c.select(&q, None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"))
     }
 
-    /// The segment count `bitbm25.index_info` reports.
-    fn segments(index: &str) -> i64 {
-        Spi::get_one::<i32>(&format!("SELECT (bitbm25.index_info('{index}'::regclass)->'segments'->>'count')::int")).unwrap().unwrap() as i64
+    fn analyze(sql: &str) -> String {
+        explain("ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF", sql)
     }
 
-    /// SQLSTATE, message, detail and hint of the error `sql` raises.
-    fn fields(sql: &str) -> Vec<String> {
-        let block = format!(
-            "CREATE OR REPLACE FUNCTION pg_temp.diag() RETURNS text[] LANGUAGE plpgsql AS $f$
-             DECLARE s text; m text; d text; h text;
-             BEGIN
-               EXECUTE {};
-               RETURN NULL;
-             EXCEPTION WHEN OTHERS THEN
-               GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE, m = MESSAGE_TEXT, d = PG_EXCEPTION_DETAIL, h = PG_EXCEPTION_HINT;
-               RETURN ARRAY[s, m, d, h];
-             END $f$",
-            pgrx::spi::quote_literal(sql)
-        );
-        Spi::run(&block).unwrap();
-        Spi::get_one::<Vec<Option<String>>>("SELECT pg_temp.diag()").unwrap().unwrap_or_else(|| panic!("no error from {sql}")).into_iter().map(|f| f.unwrap_or_default()).collect()
-    }
-
-    /// Every matching row's (id, score bits) of `q` on `table`.
-    fn scored(table: &str, q: &str) -> BTreeMap<i32, u32> {
-        let sql = format!("SELECT id, bitbm25.score(ctid) FROM {table} WHERE body ==> {}", pgrx::spi::quote_literal(q));
-        Spi::connect(|c| c.select(&sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap().to_bits())).collect())
-    }
-
-    const WS: &str = "tokenizer = 'whitespace'";
-
-    // ---- Task B1: target_segment_count and max_merged_segment_size ----
-
-    /// Both options are set and reset with ALTER INDEX and change no stored byte: no REINDEX.
-    #[pg_test]
-    fn maintenance_options_without_reindex() {
-        table("t");
-        insert("t", 0, 2_000, 11);
-        Spi::run(&format!("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH ({WS})")).unwrap();
-        let before = scored("t", "t1 OR t7");
-        Spi::run("ALTER INDEX t_idx SET (target_segment_count = 4, max_merged_segment_size = 1024)").unwrap();
-        assert_eq!(scored("t", "t1 OR t7"), before, "answered without reindex-required");
-        let stored = Spi::get_one::<Vec<String>>("SELECT reloptions FROM pg_class WHERE relname = 't_idx'").unwrap().unwrap();
-        assert!(stored.contains(&"target_segment_count=4".into()) && stored.contains(&"max_merged_segment_size=1024".into()), "{stored:?}");
-        let o = crate::options::from_relation(&open_named("t_idx"));
-        assert_eq!((o.target_segment_count, o.max_merged_segment_kb), (Some(4), Some(1024)));
-        Spi::run("ALTER INDEX t_idx RESET (target_segment_count, max_merged_segment_size)").unwrap();
-        let o = crate::options::from_relation(&open_named("t_idx"));
-        assert_eq!((o.target_segment_count, o.max_merged_segment_kb), (None, None));
-        assert_eq!(scored("t", "t1 OR t7"), before);
-    }
-
-    /// A build makes `target_segment_count` segments, from many memory-cut files (1 MB, which a
-    /// quarter of these rows, about a million words, exceeds) or from the row cuts of ruling R26
-    /// (64 MB: one file per quarter of the planner's estimate).
-    #[pg_test]
-    fn build_into_target_segments() {
-        table("t");
-        insert_len("t", 0, 20_000, 13, 400);
-        // serial builds: the file counts are one scanner's (parallel_build_target_count has workers)
-        Spi::run("ANALYZE t; SET max_parallel_maintenance_workers = 0").unwrap();
-        for (mem, files) in [("1MB", None), ("64MB", Some(4))] {
-            Spi::run(&format!("SET maintenance_work_mem = '{mem}'")).unwrap();
-            crate::build::FILES.store(0, Relaxed);
-            crate::build::CUTS.store(0, Relaxed);
-            Spi::run(&format!("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH ({WS}, target_segment_count = 4)")).unwrap();
-            let (written, cuts) = (crate::build::FILES.load(Relaxed), crate::build::CUTS.load(Relaxed));
-            match files {
-                Some(n) => assert_eq!((written, cuts), (n, 0), "{mem}: the row cuts only"),
-                None => assert!(written > 4 && cuts > 0, "{mem}: {written} files, {cuts} at memory"),
+    /// The first bitbm25 node of `EXPLAIN (ANALYZE, FORMAT JSON)`'s plan.
+    fn scan_node(sql: &str) -> serde_json::Value {
+        fn find(n: &serde_json::Value) -> Option<serde_json::Value> {
+            if n.get("Custom Plan Provider").and_then(|p| p.as_str()).is_some_and(|p| p.starts_with("bitbm25")) {
+                return Some(n.clone());
             }
-            assert_eq!(segments("t_idx"), 4, "{mem}");
-            let rows: Vec<u64> = manifest_of("t_idx").segments.iter().map(|s| s.rows).collect();
-            assert_eq!(rows.iter().sum::<u64>(), 20_000, "{mem}: {rows:?}");
-            if files.is_some() {
-                assert_eq!(rows, [5_000; 4], "{mem}: equal parts");
-            }
-            assert_matches_oracle("t", "body", "t_idx", &bitbm25::Query::Term("t1".into()), 50);
-            Spi::run("DROP INDEX t_idx").unwrap();
+            n.get("Plans")?.as_array()?.iter().find_map(find)
         }
+        let plan = Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}")).unwrap().unwrap().0;
+        find(&plan[0]["Plan"]).unwrap_or_else(|| panic!("no bitbm25 node: {plan}"))
     }
 
-    /// Merges never take an index below `target_segment_count` (ten flushed segments merge down
-    /// to four, not to one), and its rows stay whole.
+    /// The value of `label` in EXPLAIN's text output (`label: n`), if it is there.
+    fn property(text: &str, label: &str) -> Option<i64> {
+        text.lines().find_map(|l| l.trim().strip_prefix(&format!("{label}: "))?.parse().ok())
+    }
+
+    const PROPERTIES: [&str; 12] = [
+        "Segments",
+        "Segments Pruned",
+        "Blocks Scored",
+        "Blocks Skipped By Bound",
+        "Blocks Skipped By Filter",
+        "Rows Scored",
+        "Searches",
+        "Heap Fetches",
+        "Heap Pages",
+        "Cache Files Mapped",
+        "Cache Files Built",
+        "Pending Rows Searched",
+    ];
+
+    /// Every counter, in every format, typed: an ordered top 10 fetches 10 rows in one search.
     #[pg_test]
-    fn merges_keep_target() {
-        table("t");
-        Spi::run(&format!("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH ({WS}, target_segment_count = 4)")).unwrap();
-        for i in 0..10 {
-            insert("t", i * 200, 200, 100 + i as u64);
-            flush("t_idx");
+    fn explain_counters_every_format() {
+        t_table();
+        let n = scan_node(TOP);
+        for p in PROPERTIES {
+            assert!(n[p].is_i64(), "{p}: {n}");
         }
-        assert_eq!(segments("t_idx"), 10);
+        assert_eq!(n["Heap Fetches"], 10, "{n}");
+        assert_eq!(n["Searches"], 1, "{n}");
+        assert!(n["Segments"].as_i64().unwrap() >= 1 && n["Rows Scored"].as_i64().unwrap() > 0, "{n}");
+        let text = analyze(TOP);
+        assert_eq!(property(&text, "Heap Fetches"), Some(10), "{text}");
+        assert_eq!(property(&text, "Searches"), Some(1), "{text}");
+        let xml = explain("ANALYZE, FORMAT XML", TOP);
+        assert!(xml.contains("<Heap-Fetches>10</Heap-Fetches>") && xml.contains("<Searches>1</Searches>"), "{xml}");
+        let yaml = explain("ANALYZE, FORMAT YAML", TOP);
+        assert!(yaml.contains("Heap Fetches: 10\n") && yaml.contains("Searches: 1\n"), "{yaml}");
+        // the heap pages are the fetched rows' distinct blocks
+        let pages: i64 = Spi::get_one(&format!("SELECT count(DISTINCT (ctid::text::point)[0]) FROM t WHERE id IN ({TOP})")).unwrap().unwrap();
+        assert_eq!(n["Heap Pages"], pages, "{n}");
+    }
+
+    /// Searches count only under ANALYZE: neither the query alone nor a plain EXPLAIN counts one.
+    #[pg_test]
+    fn counters_only_when_instrumented() {
+        t_table();
+        let counted = || crate::scan::exec::COUNTED_SEARCHES.load(Relaxed);
+        let before = counted();
+        Spi::connect(|c| c.select(TOP, None, &[]).unwrap().len());
+        explain("COSTS OFF", TOP);
+        assert_eq!(counted(), before);
+        analyze(TOP);
+        assert_eq!(counted(), before + 1);
+        let text = explain("COSTS OFF", TOP);
+        assert!(!text.contains("Rows Scored") && !text.contains("Heap Fetches"), "{text}");
+    }
+
+    /// The count and the aggregate scans count as the row scan does.
+    #[pg_test]
+    fn count_and_aggregate_counters() {
+        t_table();
+        let text = analyze("SELECT count(*) FROM t WHERE body ==> 'w1'");
+        assert!(text.contains("Custom Scan (bitbm25 count)"), "{text}");
+        assert!(property(&text, "Segments").unwrap() > 0 && property(&text, "Rows Scored").unwrap() > 0, "{text}");
+        assert_eq!(property(&text, "Searches"), Some(1), "{text}");
+        Spi::run("CREATE INDEX t_idx2 ON t USING bitbm25 (body, id) WITH (tokenizer = 'whitespace'); DROP INDEX t_idx").unwrap();
+        let q = "SELECT sum(id), max(id) FROM t WHERE body ==> 'w1'";
+        let text = analyze(q);
+        assert!(text.contains("Custom Scan (bitbm25 count)"), "{text}");
+        assert!(property(&text, "Segments").unwrap() > 0 && property(&text, "Rows Scored").unwrap() > 0, "{text}");
+        let sum: i64 = Spi::get_one(q).unwrap().unwrap();
+        let want: i64 = Spi::get_one("SELECT sum(id) FROM t WHERE body ~ '(^| )w1( |$)'").unwrap().unwrap();
+        assert_eq!(sum, want);
+    }
+
+    /// The pending rows a search reads.
+    #[pg_test]
+    fn pending_rows_searched() {
+        t_table();
+        assert_eq!(property(&analyze(TOP), "Pending Rows Searched"), Some(0));
+        Spi::run("INSERT INTO t SELECT g, 'w1 w2' FROM generate_series(3001, 3030) g").unwrap();
+        assert_eq!(meta_of("t_idx").pending.rows, 30);
+        let text = analyze(TOP);
+        assert_eq!(property(&text, "Pending Rows Searched"), Some(30), "{text}");
+        let text = analyze("SELECT count(*) FROM t WHERE body ==> 'w1'");
+        assert_eq!(property(&text, "Pending Rows Searched"), Some(30), "{text}");
+    }
+
+    /// The cache files a scan maps and builds: every segment's after this backend forgets them,
+    /// none the next time; a missing one built. (A plain EXPLAIN first, so the planner's own
+    /// reads of the segments' statistics, which map them too and are planning's work, are done.)
+    #[pg_test]
+    fn cache_files_counters() {
+        t_table();
+        Spi::run("INSERT INTO t SELECT g, 'w1 w2' FROM generate_series(3001, 3200) g").unwrap();
         cleanup("t_idx");
-        assert_eq!(segments("t_idx"), 4, "merged down to the target, not below it");
-        assert_eq!(manifest_of("t_idx").segments.iter().map(|s| s.rows).sum::<u64>(), 2_000);
-        for w in ["t1", "t5", "t30"] {
-            assert_matches_oracle("t", "body", "t_idx", &bitbm25::Query::Term(w.into()), 30);
+        let segments = manifest_of("t_idx").segments.len() as i64;
+        assert!(segments >= 1);
+        explain("COSTS OFF", TOP);
+        crate::view::forget(&open_named("t_idx"));
+        let text = analyze(TOP);
+        assert_eq!(property(&text, "Cache Files Mapped"), Some(segments), "{text}");
+        assert_eq!(property(&text, "Cache Files Built"), Some(0), "{text}");
+        let text = analyze(TOP);
+        assert_eq!(property(&text, "Cache Files Mapped"), Some(0), "{text}");
+        let rel = open_named("t_idx");
+        crate::view::forget(&rel);
+        let e = &manifest_of("t_idx").segments[0];
+        std::fs::remove_file(crate::cache::segment_path(&rel, meta_of("t_idx").incarnation, e)).unwrap();
+        let text = analyze(TOP);
+        assert_eq!(property(&text, "Cache Files Built"), Some(1), "{text}");
+        assert_eq!(property(&text, "Cache Files Mapped"), Some(segments), "{text}");
+    }
+
+    /// A user who may not see the table's statistics (row-level security; no SELECT on a column
+    /// the scan reads) sees the heap counters, not the engine's.
+    #[pg_test]
+    fn counters_hidden_under_rls() {
+        t_table();
+        Spi::run(
+            "ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY even ON t USING (id % 2 = 0);
+             CREATE ROLE bitbm25_policy; GRANT SELECT ON t TO bitbm25_policy; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_policy;
+             CREATE ROLE bitbm25_ids; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_ids;
+             CREATE VIEW v AS SELECT id FROM t WHERE body ==> 'w1'; GRANT SELECT ON v TO bitbm25_ids; ALTER TABLE t DISABLE ROW LEVEL SECURITY",
+        )
+        .unwrap();
+        let q = "SELECT id FROM t WHERE body ==> 'w1' LIMIT 5";
+        let text = analyze(q);
+        assert!(property(&text, "Rows Scored").is_some() && !text.contains("Engine Counters"), "{text}");
+        Spi::run("ALTER TABLE t ENABLE ROW LEVEL SECURITY; SET ROLE bitbm25_policy").unwrap();
+        let text = analyze(q);
+        assert!(text.contains("Custom Scan (bitbm25)"), "{text}");
+        assert!(text.contains("Engine Counters: hidden (row-level security)") && property(&text, "Rows Scored").is_none() && property(&text, "Pending Rows Searched").is_none(), "{text}");
+        assert!(property(&text, "Heap Fetches").is_some_and(|n| n > 0), "{text}");
+        Spi::run("RESET ROLE; ALTER TABLE t DISABLE ROW LEVEL SECURITY; GRANT SELECT (id) ON t TO bitbm25_ids; SET ROLE bitbm25_ids").unwrap();
+        let text = analyze("SELECT id FROM v LIMIT 5");
+        assert!(text.contains("Custom Scan (bitbm25)"), "{text}");
+        assert!(text.contains("Engine Counters: hidden (row-level security)") && property(&text, "Rows Scored").is_none(), "{text}");
+        assert!(property(&text, "Heap Fetches").is_some(), "{text}");
+    }
+
+    /// A multi-source scan: its probes and each source's rows (Query shape's), and the counters.
+    #[pg_test]
+    fn multi_source_counters() {
+        Spi::run(
+            "CREATE TABLE c (id int, title text, body text);
+             INSERT INTO c SELECT g, 'x' || g % 3, 'y' || g % 5 FROM generate_series(1, 100) g;
+             CREATE INDEX ix_t ON c USING bitbm25 (title); CREATE INDEX ix_b ON c USING bitbm25 (body); ANALYZE c",
+        )
+        .unwrap();
+        Spi::run("SET bitbm25.debug_multi_index = 'intersect'").unwrap();
+        crate::scan::multi::FORCE_DRIVING.with(|f| *f.borrow_mut() = Some(vec!["ix_t".into()]));
+        let text = analyze("SELECT id FROM c WHERE title ==> 'x1' AND body ==> 'y1'");
+        crate::scan::multi::FORCE_DRIVING.with(|f| *f.borrow_mut() = None);
+        Spi::run("RESET bitbm25.debug_multi_index").unwrap();
+        assert!(text.contains("Custom Scan (bitbm25 multi)") && text.contains("Combine: intersect"), "{text}");
+        assert!(text.contains("Rows Read: ix_t 34") && property(&text, "Probes").is_some(), "{text}");
+        // 7 rows match both: each one returned or filtered out was fetched
+        let removed = property(&text, "Rows Removed by Filter").unwrap_or(0);
+        assert!(property(&text, "Segments").is_some_and(|n| n > 0) && property(&text, "Heap Fetches") == Some(7 + removed), "{text}");
+    }
+
+    /// s(id, body, n, x): 2,000 rows (fillfactor 50), a bitbm25 index on (body, n); 500 rows
+    /// HOT-updated on x (not indexed), 100 deleted, none vacuumed.
+    fn s_table() {
+        Spi::run(
+            "CREATE TABLE s (id int, body text, n int, x int) WITH (fillfactor = 50);
+             INSERT INTO s SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 || ' w' || g * 13 % 100, g % 37, 0 FROM generate_series(1, 2000) g;
+             CREATE INDEX s_idx ON s USING bitbm25 (body, n) WITH (tokenizer = 'whitespace'); ANALYZE s;
+             UPDATE s SET x = 1 WHERE id % 4 = 0; DELETE FROM s WHERE id % 20 = 1",
+        )
+        .unwrap();
+        let hot: i64 = Spi::get_one("SELECT n_tup_hot_upd FROM pg_stat_xact_user_tables WHERE relname = 's'").unwrap().unwrap();
+        assert!(hot > 0, "no HOT update");
+    }
+
+    /// Each row of `sql`: its id and, if it selects one, its score's bits.
+    fn rows(sql: &str) -> Vec<(i32, Option<u32>)> {
+        Spi::connect(|c| {
+            let t = c.select(sql, None, &[]).unwrap();
+            let scored = t.columns().unwrap() > 1;
+            t.map(|r| (r.get::<i32>(1).unwrap().unwrap(), scored.then(|| r.get::<f32>(2).unwrap().unwrap().to_bits()))).collect()
+        })
+    }
+
+    /// The same rows, scores and order with the read stream on as off.
+    fn stream_equals_fetch(sql: &str) -> usize {
+        Spi::run("SET bitbm25.enable_read_stream = off").unwrap();
+        let off = rows(sql);
+        Spi::run("SET bitbm25.enable_read_stream = on").unwrap();
+        let on = rows(sql);
+        Spi::run("RESET bitbm25.enable_read_stream").unwrap();
+        assert_eq!(on, off, "{sql}");
+        on.len()
+    }
+
+    /// Unordered, best first with and without a LIMIT, by a covered column, with a leaf in the
+    /// quals: the stream fetches what `index_fetch_tuple` does, HOT chains and dead rows included.
+    #[pg_test]
+    fn read_stream_equals_fetch() {
+        s_table();
+        let mut n = 0;
+        for k in 0..20 {
+            let q = format!("body ==> 'w{k}'");
+            n += stream_equals_fetch(&format!("SELECT id FROM s WHERE {q}"));
+            stream_equals_fetch(&format!("SELECT id, bitbm25.score(ctid) FROM s WHERE {q}"));
+            stream_equals_fetch(&format!("SELECT id, bitbm25.score(ctid) FROM s WHERE {q} ORDER BY bitbm25.score(ctid) DESC LIMIT 10"));
+            stream_equals_fetch(&format!("SELECT id, bitbm25.score(ctid) FROM s WHERE {q} ORDER BY bitbm25.score(ctid) DESC"));
+            stream_equals_fetch(&format!("SELECT id FROM s WHERE {q} ORDER BY n, id"));
+            stream_equals_fetch(&format!("SELECT id FROM s WHERE body ==> 'w{k}' OR body ==> 'w{}' AND id > 5", k + 1));
         }
-        // and without the option the same flushes merge to one
-        Spi::run("ALTER INDEX t_idx RESET (target_segment_count)").unwrap();
-        cleanup("t_idx");
-        assert_eq!(segments("t_idx"), 1);
+        assert!(n > 500, "{n}");
+        // many batches (each at most effective_io_concurrency rows), the stream reset at each
+        let many = stream_equals_fetch("SELECT id, bitbm25.score(ctid) FROM s WHERE body ==> 'w1 OR w2 OR w3 OR w4 OR w5 OR w6 OR w7 OR w8' ORDER BY bitbm25.score(ctid) DESC");
+        assert!(many >= 400, "{many}");
     }
 
-    /// `max_merged_segment_size` (kB) bounds a merge's inputs: flushes of about 37 kB never merge
-    /// under 64 kB, and smaller ones merge into segments of at most 64 kB.
+    /// An unordered scan's heap pages are its rows' distinct blocks.
     #[pg_test]
-    fn merged_size_capped() {
-        const CAP: u64 = 64 * 1024;
-        for (name, rows, merges) in [("big", 1_000, false), ("small", 60, true)] {
-            table(name);
-            Spi::run(&format!("CREATE INDEX {name}_idx ON {name} USING bitbm25 (body) WITH ({WS}, max_merged_segment_size = 64)")).unwrap();
-            let index = format!("{name}_idx");
-            for i in 0..10 {
-                insert(name, i * rows, rows, 200 + i as u64);
-                flush(&index);
-            }
-            let flushed: Vec<(u64, u64)> = manifest_of(&index).segments.iter().map(|s| (s.chain.chain_id, s.chain.bytes)).collect();
-            let (lo, hi) = (flushed.iter().map(|f| f.1).min().unwrap(), flushed.iter().map(|f| f.1).max().unwrap());
-            if merges {
-                assert!(2 * hi <= CAP, "{name}: flushes of {lo}..{hi} bytes: two fit the cap");
-            } else {
-                assert!(2 * lo > CAP && hi <= CAP, "{name}: flushes of {lo}..{hi} bytes: no two fit the cap");
-            }
-            cleanup(&index);
-            let after = manifest_of(&index).segments;
-            let merged: Vec<u64> = after.iter().filter(|s| !flushed.iter().any(|f| f.0 == s.chain.chain_id)).map(|s| s.chain.bytes).collect();
-            assert!(merged.iter().all(|&b| b <= CAP), "{name}: merged segments of {merged:?} bytes");
-            assert_eq!(!merged.is_empty(), merges, "{name}: {} segments, merged {merged:?}", after.len());
-            assert_eq!(after.iter().map(|s| s.rows).sum::<u64>(), 10 * rows as u64);
-            assert_matches_oracle(name, "body", &index, &bitbm25::Query::Term("t1".into()), 30);
+    fn read_stream_heap_pages() {
+        t_table();
+        Spi::run("SET bitbm25.enable_read_stream = on").unwrap();
+        let text = analyze("SELECT id FROM t WHERE body ==> 'w1'");
+        Spi::run("RESET bitbm25.enable_read_stream").unwrap();
+        let pages: i64 = Spi::get_one("SELECT count(DISTINCT (ctid::text::point)[0]) FROM t WHERE body ==> 'w1'").unwrap().unwrap();
+        assert_eq!(property(&text, "Heap Pages"), Some(pages), "{text}");
+    }
+
+    /// Reading ahead never forces the cursor to refill: a top 10 searches once.
+    #[pg_test]
+    fn read_ahead_within_buffered() {
+        t_table();
+        Spi::run("SET bitbm25.enable_read_stream = on").unwrap();
+        let text = analyze(TOP);
+        assert_eq!(property(&text, "Searches"), Some(1), "{text}");
+        assert_eq!(property(&text, "Heap Fetches"), Some(10), "{text}");
+    }
+
+    /// With no I/O concurrency the stream reads one block at a time, and the rows are the same.
+    #[pg_test]
+    fn read_stream_io_concurrency_zero() {
+        s_table();
+        Spi::run("SET effective_io_concurrency = 0").unwrap();
+        for k in 0..5 {
+            stream_equals_fetch(&format!("SELECT id, bitbm25.score(ctid) FROM s WHERE body ==> 'w{k}' ORDER BY bitbm25.score(ctid) DESC"));
+            stream_equals_fetch(&format!("SELECT id FROM s WHERE body ==> 'w{k}'"));
         }
     }
 
-    /// Below the minimum: Postgres's own reloption range error (22023).
-    #[pg_test]
-    fn merged_size_minimum() {
-        table("t");
-        let f = fields("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (max_merged_segment_size = 63)");
-        assert_eq!(f[..2], ["22023", "value 63 out of bounds for option \"max_merged_segment_size\""]);
+    /// u: a covered column of every kind index-only output returns, and some it doesn't; 2,000 rows
+    /// holding NULLs, -0, NaN and infinities.
+    fn u_table() {
+        Spi::run(
+            r#"CREATE TABLE u (id int, i2 int2, i8 int8, f4 float4, f8 float8, n numeric(10,2), na numeric, b bool, d date, ts timestamp, tz timestamptz,
+                 uu uuid, k text COLLATE "C", v varchar, r int4range, ia int4[], x int, body text);
+             INSERT INTO u SELECT g, CASE WHEN g % 13 > 0 THEN (g % 100)::int2 END, g * 1000000007::int8,
+                 CASE g % 50 WHEN 0 THEN '-0'::float4 WHEN 1 THEN 'NaN' WHEN 2 THEN 'Infinity' ELSE g / 7.0 END,
+                 CASE WHEN g % 13 = 0 THEN NULL WHEN g % 40 = 0 THEN '-0'::float8 WHEN g % 40 = 1 THEN '-Infinity' ELSE g / 3.0 END,
+                 CASE WHEN g % 13 > 0 THEN g / 8.0 END, g / 8.0, g % 3 = 0, DATE '2020-01-01' + g,
+                 CASE WHEN g % 13 > 0 THEN TIMESTAMP '2020-01-01' + g * INTERVAL '1 hour' END,
+                 CASE g % 30 WHEN 0 THEN 'infinity'::timestamptz ELSE TIMESTAMPTZ '2020-01-01 00:00+00' + g * INTERVAL '1 minute' END,
+                 CASE WHEN g % 13 > 0 THEN md5(g::text)::uuid END,
+                 CASE WHEN g % 13 = 0 THEN NULL WHEN g % 19 = 0 THEN '' WHEN g % 19 = 1 THEN 'naïve' WHEN g % 19 = 2 THEN '日本' ELSE 'k' || g % 17 END, 'v' || g % 5,
+                 CASE WHEN g % 13 = 0 THEN NULL WHEN g % 23 = 0 THEN 'empty'::int4range ELSE int4range(g, g + 10) END, ARRAY[g, NULL], g,
+                 'w' || g % 100 || ' w' || g * 7 % 100 || ' w' || g * 13 % 100
+               FROM generate_series(1, 2000) g;
+             CREATE INDEX u_idx ON u USING bitbm25 (body, id, i2, i8, f4, f8, n, na, b, d, ts, tz, uu, k bitbm25_keyword_ops, v bitbm25_keyword_ops, r, ia)
+               WITH (tokenizer = 'whitespace');
+             ANALYZE u"#,
+        )
+        .unwrap();
     }
 
-    #[pg_test]
-    fn target_count_minimum() {
-        table("t");
-        let f = fields("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (target_segment_count = 0)");
-        assert_eq!(f[..2], ["22023", "value 0 out of bounds for option \"target_segment_count\""]);
+    /// Every column index-only output returns, `k` also as its bytes.
+    const U_COLS: &str = "id, i2, i8, f4, f8, n, b, d, ts, tz, uu, k, k::bytea, v, r";
+
+    /// `sql`'s rows as text, in order.
+    fn texts(sql: &str) -> Vec<String> {
+        Spi::connect(|c| c.select(&format!("SELECT q::text FROM ({sql}) q"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect())
     }
 
-    /// The options change segments, never answers: 20 queries' rows and score bits over an index
-    /// with them (four built segments, then flushes and merges) equal those of one without.
+    /// `sql`'s rows with index-only output on (planned: checked) and off: equal.
+    fn index_only_equals_heap(sql: &str) -> usize {
+        Spi::run("SET bitbm25.enable_index_only = on").unwrap();
+        let plan = explain("COSTS OFF", sql);
+        assert!(plan.contains("Output From Index:"), "{sql}\n{plan}");
+        let on = texts(sql);
+        Spi::run("SET bitbm25.enable_index_only = off").unwrap();
+        let off = texts(sql);
+        Spi::run("RESET bitbm25.enable_index_only").unwrap();
+        assert_eq!(on, off, "{sql}");
+        on.len()
+    }
+
+    /// Every column of every kind, from the index (every page all-visible), equals the heap's: unordered, best
+    /// first with and without a LIMIT, by a covered column, with the score.
     #[pg_test]
-    fn options_leave_answers() {
-        table("a");
-        insert("a", 0, 6_000, 17);
-        Spi::run("CREATE TABLE b AS SELECT * FROM a; ANALYZE a; ANALYZE b").unwrap();
-        Spi::run(&format!("CREATE INDEX a_idx ON a USING bitbm25 (body) WITH ({WS})")).unwrap();
-        Spi::run(&format!("CREATE INDEX b_idx ON b USING bitbm25 (body) WITH ({WS}, target_segment_count = 4, max_merged_segment_size = 64)")).unwrap();
-        assert_eq!((segments("a_idx"), segments("b_idx")), (1, 4));
-        for (i, t) in ["a", "b"].iter().enumerate() {
-            for f in 0..3 {
-                insert(t, 6_000 + f * 100, 100, 300 + f as u64);
-                flush(&format!("{t}_idx"));
-            }
-            if i == 1 {
-                cleanup("b_idx");
-            }
+    fn index_only_values_exact() {
+        u_table();
+        crate::scale::TEST_ALL_VISIBLE.store(1, Relaxed);
+        let mut n = 0;
+        for w in ["w1", "w7", "w13 OR w2", "w0"] {
+            let q = format!("body ==> '{w}'");
+            n += index_only_equals_heap(&format!("SELECT {U_COLS} FROM u WHERE {q}"));
+            index_only_equals_heap(&format!("SELECT {U_COLS}, bitbm25.score(ctid) FROM u WHERE {q} ORDER BY bitbm25.score(ctid) DESC LIMIT 50"));
+            index_only_equals_heap(&format!("SELECT {U_COLS}, bitbm25.score(ctid) FROM u WHERE {q} ORDER BY bitbm25.score(ctid) DESC"));
+            index_only_equals_heap(&format!("SELECT {U_COLS} FROM u WHERE {q} ORDER BY i8 DESC, id LIMIT 30"));
+            index_only_equals_heap(&format!("SELECT {U_COLS} FROM u WHERE {q} AND i2 > 20 AND k IS NOT NULL"));
         }
-        assert!(segments("b_idx") >= 4);
-        let queries: Vec<String> = (0..20).map(|i| match i % 4 {
-            0 => format!("t{i}"),
-            1 => format!("t{i} OR t{}", i * 7 + 3),
-            2 => format!("t{} t{}", i % 5, i % 3),
-            _ => format!("[t{i}, t{}] AND NOT t0", i + 1),
-        }).collect();
-        for q in &queries {
-            let (a, b) = (scored("a", q), scored("b", q));
-            assert!(!a.is_empty(), "{q} matches");
-            assert_eq!(a, b, "{q}");
+        assert!(n > 100, "{n}");
+        // no heap fetch: every page reads all-visible
+        Spi::run("SET bitbm25.enable_index_only = on").unwrap();
+        let text = analyze(&format!("SELECT {U_COLS} FROM u WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC LIMIT 50"));
+        assert_eq!(property(&text, "Heap Fetches"), Some(0), "{text}");
+        // half the pages all-visible: the rest fetched, the values the same
+        crate::scale::TEST_ALL_VISIBLE.store(2, Relaxed);
+        let text = analyze(&format!("SELECT {U_COLS} FROM u WHERE body ==> 'w1'"));
+        assert!(property(&text, "Heap Fetches").is_some_and(|f| f > 0), "{text}");
+        for w in ["w1", "w13 OR w2"] {
+            index_only_equals_heap(&format!("SELECT {U_COLS} FROM u WHERE body ==> '{w}'"));
+            index_only_equals_heap(&format!("SELECT {U_COLS}, bitbm25.score(ctid) FROM u WHERE body ==> '{w}' ORDER BY bitbm25.score(ctid) DESC"));
         }
+        crate::scale::TEST_ALL_VISIBLE.store(0, Relaxed);
     }
 
-    /// TIN's `initial_segment_count` stays refused (ruling R21), its HINT naming the option that
-    /// sets a build's segments.
+    /// A leaf left in the quals is read from its stored truth: planned index-only, the rows the
+    /// heap's; a query text taken from the row is not.
     #[pg_test]
-    fn initial_segment_count_hint() {
-        table("t");
-        let f = fields("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (initial_segment_count = 4)");
-        assert_eq!((f[0].as_str(), f[1].as_str()), ("0A000", "index option initial_segment_count is not supported yet"), "{f:?}");
-        assert!(f[3].contains("target_segment_count") && f[3].ends_with("See bitbm25 error option-unsupported."), "{f:?}");
+    fn index_only_leaf_in_quals() {
+        u_table();
+        crate::scale::TEST_ALL_VISIBLE.store(1, Relaxed);
+        index_only_equals_heap("SELECT id, i8 FROM u WHERE body ==> 'w1' OR body ==> 'w2'");
+        index_only_equals_heap("SELECT id, i8 FROM u WHERE body ==> 'w1' OR body ==> 'w2' AND id > 5");
+        index_only_equals_heap("SELECT id, bitbm25.score(ctid) FROM u WHERE (body ==> 'w1' OR body ==> 'w2') AND i2 < 50 ORDER BY bitbm25.score(ctid) DESC LIMIT 20");
+        Spi::run("SET bitbm25.enable_index_only = on").unwrap();
+        let plan = explain("COSTS OFF", "SELECT id FROM u WHERE body ==> k");
+        assert!(!plan.contains("Output From Index"), "{plan}");
+        crate::scale::TEST_ALL_VISIBLE.store(0, Relaxed);
     }
 
-    // ---- Task B5: parallel builds ----
+    /// Read ahead through the stream, each row's values are its own (its location's, not the
+    /// cursor's latest): every page all-visible, then half.
+    #[cfg(feature = "pg18")]
+    #[pg_test]
+    fn index_only_read_ahead() {
+        u_table();
+        Spi::run("SET bitbm25.enable_read_stream = on; SET effective_io_concurrency = 16").unwrap();
+        for mode in [1, 2] {
+            crate::scale::TEST_ALL_VISIBLE.store(mode, Relaxed);
+            let n = index_only_equals_heap(&format!("SELECT {U_COLS}, bitbm25.score(ctid) FROM u WHERE body ==> 'w1 OR w2 OR w3 OR w4 OR w5' ORDER BY bitbm25.score(ctid) DESC LIMIT 200"));
+            assert_eq!(n, 200);
+        }
+        crate::scale::TEST_ALL_VISIBLE.store(0, Relaxed);
+    }
 
-    /// `name (id int, title text, body text, n int, meta jsonb)` with `rows` rows and the table's
-    /// `parallel_workers` 2; with `paths_after`, rows past it bring jsonb keys `k0`..`k4` too.
-    fn wide(name: &str, rows: usize, paths_after: Option<usize>) {
-        let extra = paths_after.map_or(String::new(), |p| format!(" || CASE WHEN i > {p} THEN jsonb_build_object('k' || (i % 5), 'v' || (i % 11)) ELSE '{{}}'::jsonb END"));
+    /// Plans that must read the heap: no `Output From Index`.
+    #[pg_test]
+    fn index_only_not_planned() {
+        u_table();
+        Spi::run("SET bitbm25.enable_index_only = on").unwrap();
+        let not = |sql: &str| {
+            let plan = explain("COSTS OFF", sql);
+            assert!(!plan.contains("Output From Index"), "{sql}\n{plan}");
+        };
+        let w = "WHERE body ==> 'w1'";
+        assert!(explain("COSTS OFF", &format!("SELECT id FROM u {w}")).contains("Output From Index: id"));
+        not(&format!("SELECT ctid, id FROM u {w}"));
+        not(&format!("SELECT id FROM u {w} AND ctid > '(1,1)'"));
+        not(&format!("SELECT id FROM u {w} FOR UPDATE"));
+        not(&format!("UPDATE u SET i2 = 0 {w}"));
+        not(&format!("SELECT body FROM u {w}"));
+        not(&format!("SELECT ia FROM u {w}"));
+        not(&format!("SELECT na FROM u {w}"));
+        not(&format!("SELECT x FROM u {w}"));
+        not(&format!("SELECT u FROM u {w}"));
+        not(&format!("SELECT id, bitbm25.score(ctid, dense_ratio => NULL, k1 => 2) FROM u {w}"));
+        not(&format!("SELECT id, bitbm25.max_score(ctid) FROM u {w}"));
+        // no column of the row at all: the heap path, its plan as with the switch off
+        let none = format!("SELECT 1 FROM u {w}");
+        not(&none);
+        let on = texts(&none);
+        Spi::run("SET bitbm25.enable_index_only = off").unwrap();
+        assert_eq!(on, texts(&none));
+        not(&format!("SELECT id FROM u {w}"));
+        Spi::run("SET bitbm25.enable_index_only = on; SET enable_indexonlyscan = off").unwrap();
+        not(&format!("SELECT id FROM u {w}"));
+    }
+
+    /// authors(id pk, name) 200 rows; `posts`-like table `name` (author_id declared `fk`) 5,000
+    /// rows, a bitbm25 index on (body, id, author_id).
+    fn posts_table(name: &str, fk: &str) {
         Spi::run(&format!(
-            "CREATE TABLE {name} (id int, title text, body text, n int, meta jsonb);
-             INSERT INTO {name} SELECT i, 'w' || (i % 50) || ' w' || (i % 13),
-                 (SELECT string_agg('t' || ((i::bigint * k * 7919 + k * k) % 300), ' ') FROM generate_series(1, 3 + i % 20) k),
-                 i % 1000,
-                 jsonb_build_object('color', (ARRAY['red', 'green', 'blue'])[1 + i % 3], 'size', i % 7){extra}
-             FROM generate_series(1, {rows}) i;
-             ALTER TABLE {name} SET (parallel_workers = 2)"
+            "CREATE TABLE {name} (id int, author_id int {fk}, body text);
+             INSERT INTO {name} SELECT g, 1 + g % 200, 'w' || g % 100 || ' w' || g * 7 % 100 FROM generate_series(1, 5000) g;
+             CREATE INDEX {name}_idx ON {name} USING bitbm25 (body, id, author_id) WITH (tokenizer = 'whitespace');
+             ANALYZE {name}"
         ))
         .unwrap();
     }
 
-    fn wide_index(name: &str, with: &str) {
-        Spi::run(&format!("CREATE INDEX {name}_idx ON {name} USING bitbm25 (title, body, n, meta) WITH ({WS}, positions = true{with})")).unwrap();
+    fn fk_tables() {
+        Spi::run("CREATE TABLE authors (id int PRIMARY KEY, name text); INSERT INTO authors SELECT g, 'a' || g FROM generate_series(1, 200) g; ANALYZE authors").unwrap();
+        posts_table("posts", "NOT NULL REFERENCES authors");
+        Spi::run("SET bitbm25.enable_join_limit_hint = on").unwrap();
     }
 
-    /// 40 queries over `wide`'s columns: OR, AND, phrases (two words of a row's body), `n`
-    /// filters, `meta` paths.
-    fn wide_queries() -> Vec<String> {
-        let mut q = Vec::new();
-        for i in 0..8u64 {
-            let (a, b) = (i * 37 % 300, i * 91 % 300 + 1);
-            let r = i * 1000 + 17; // its body starts with these two words
-            let (p1, p2) = ((r * 7919 + 1) % 300, (r * 2 * 7919 + 4) % 300);
-            q.push(format!("body ==> 't{a} OR t{b}'"));
-            q.push(format!("body ==> 't{a} AND t{b}'"));
-            q.push(format!("body ==> '\"t{p1} t{p2}\"'"));
-            q.push(format!("body ==> 't{a} OR t{b}' AND n < {}", 100 + i * 100));
-            q.push(format!("title ==> 'w{}' AND meta->>'color' ==> '{}'", i * 6, ["red", "green", "blue"][i as usize % 3]));
+    const JOIN: &str = "SELECT p.id, a.name FROM posts p JOIN authors a ON a.id = p.author_id WHERE p.body ==> 'w1' ORDER BY bitbm25.score(p.ctid) DESC LIMIT 10";
+
+    /// `sql`'s rows (as text) with the hint on and off: equal.
+    fn hint_equals_off(sql: &str) {
+        let on = texts(sql);
+        Spi::run("SET bitbm25.enable_join_limit_hint = off").unwrap();
+        let off = texts(sql);
+        Spi::run("SET bitbm25.enable_join_limit_hint = on").unwrap();
+        assert_eq!(on, off, "{sql}");
+        assert!(!on.is_empty(), "{sql}");
+    }
+
+    #[pg_test]
+    fn join_hint_applies() {
+        fk_tables();
+        let plan = explain("COSTS OFF", JOIN);
+        assert!(plan.contains("Join Limit Hint: 10"), "{plan}");
+        hint_equals_off(JOIN);
+        Spi::run("SET bitbm25.enable_join_limit_hint = off").unwrap();
+        let plan = explain("COSTS OFF", JOIN);
+        assert!(!plan.contains("Join Limit Hint"), "{plan}");
+    }
+
+    #[pg_test]
+    fn join_hint_refused() {
+        fk_tables();
+        posts_table("posts_null", "REFERENCES authors");
+        posts_table("posts_nv", "NOT NULL");
+        Spi::run("ALTER TABLE posts_nv ADD FOREIGN KEY (author_id) REFERENCES authors NOT VALID").unwrap();
+        posts_table("posts_def", "NOT NULL REFERENCES authors DEFERRABLE");
+        let refused = |sql: &str| {
+            let plan = explain("COSTS OFF", sql);
+            assert!(!plan.contains("Join Limit Hint"), "{sql}\n{plan}");
+        };
+        let from = "FROM posts p JOIN authors a ON a.id = p.author_id WHERE p.body ==> 'w1'";
+        let top = "ORDER BY bitbm25.score(p.ctid) DESC";
+        refused(&format!("SELECT p.id, a.name FROM posts p LEFT JOIN authors a ON a.id = p.author_id WHERE p.body ==> 'w1' {top} LIMIT 10"));
+        for t in ["posts_null", "posts_nv", "posts_def"] {
+            refused(&format!("SELECT p.id, a.name FROM {t} p JOIN authors a ON a.id = p.author_id WHERE p.body ==> 'w1' {top} LIMIT 10"));
         }
-        q
+        refused(&format!("SELECT p.id, a.name {from} AND a.name <> 'x' {top} LIMIT 10"));
+        refused(&format!("SELECT p.id, a.name {from} {top} FETCH FIRST 10 ROWS WITH TIES"));
+        refused(&format!("SELECT p.id, a.name {from} {top} LIMIT 10 FOR UPDATE"));
+        refused(&format!("SELECT DISTINCT p.id, a.name, bitbm25.score(p.ctid) {from} {top} LIMIT 10"));
+        refused(&format!("SELECT a.name, count(*) {from} GROUP BY a.name, bitbm25.score(p.ctid) {top} LIMIT 10"));
+        refused(&format!("SELECT p.id, row_number() OVER () {from} {top} LIMIT 10"));
+        refused(&format!("SELECT p.id, generate_series(1, 2) {from} {top} LIMIT 10"));
+        refused(&format!("SELECT p.id, a.name FROM posts p JOIN authors a ON p.author_id = a.id + 0 WHERE p.body ==> 'w1' {top} LIMIT 10"));
+        Spi::run("CREATE INDEX authors_idx ON authors USING bitbm25 (name) WITH (tokenizer = 'whitespace')").unwrap();
+        refused(&format!("SELECT p.id, a.name {from} AND a.name ==> 'a1' ORDER BY bitbm25.score(p.ctid) + bitbm25.score(a.ctid) DESC LIMIT 10"));
+        Spi::run("DROP INDEX authors_idx").unwrap();
+        // row-level security on authors, for a role it applies to
+        Spi::run(
+            "CREATE ROLE bitbm25_hint_reader; GRANT SELECT ON authors, posts TO bitbm25_hint_reader; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_hint_reader;
+             ALTER TABLE authors ENABLE ROW LEVEL SECURITY; CREATE POLICY everyone ON authors USING (true);
+             SET ROLE bitbm25_hint_reader",
+        )
+        .unwrap();
+        refused(JOIN);
+        Spi::run("RESET ROLE").unwrap();
     }
 
-    /// Every matching row's (id, score bits) of `cond` on `table`.
-    fn scored_where(table: &str, cond: &str) -> BTreeMap<i32, u32> {
-        let sql = format!("SELECT id, bitbm25.score(ctid) FROM {table} WHERE {cond}");
-        Spi::connect(|c| c.select(&sql, None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap().to_bits())).collect())
+    /// A foreign key the rows don't keep (written with triggers off): the hint only sizes the first
+    /// search; the cursor searches again, and the rows are the plan's without it.
+    #[pg_test]
+    fn join_hint_violated_fk() {
+        fk_tables();
+        Spi::run(
+            "SET session_replication_role = replica;
+             INSERT INTO posts SELECT 10000 + g, 99999, 'w1 w1 w1 w1 w1 w1 w1 w1' FROM generate_series(1, 20) g;
+             RESET session_replication_role",
+        )
+        .unwrap();
+        assert!(explain("COSTS OFF", JOIN).contains("Join Limit Hint: 10"));
+        hint_equals_off(JOIN);
+        let text = analyze(JOIN);
+        assert!(property(&text, "Searches").is_some_and(|n| n >= 2), "{text}");
     }
 
-    /// Both tables answer `queries` alike, and most of them match something.
-    fn same_answers(a: &str, b: &str, queries: &[String]) {
-        let mut matched = 0;
-        for q in queries {
-            let (x, y) = (scored_where(a, q), scored_where(b, q));
-            assert_eq!(x, y, "{q}");
-            matched += usize::from(!x.is_empty());
+    /// Under a nested loop the scan stops with the LIMIT: one search, about k rows fetched.
+    #[pg_test]
+    fn join_hint_nested_loop_stops() {
+        fk_tables();
+        Spi::run("SET enable_hashjoin = off; SET enable_mergejoin = off").unwrap();
+        let text = analyze(JOIN);
+        assert!(text.contains("Nested Loop") && text.contains("Join Limit Hint: 10"), "{text}");
+        assert!(property(&text, "Heap Fetches").is_some_and(|n| n <= 20), "{text}");
+        assert_eq!(property(&text, "Searches"), Some(1), "{text}");
+    }
+
+    /// pd(id, body): 1,000 rows built, an index whose pending rows never flush on their own.
+    fn pd_table() {
+        Spi::run(
+            "CREATE TABLE pd (id int, body text);
+             INSERT INTO pd SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 || ' w' || g * 13 % 100 FROM generate_series(1, 1000) g;
+             CREATE INDEX pd_idx ON pd USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 67108864)",
+        )
+        .unwrap();
+    }
+
+    /// Fifty more rows of pd, from `from`.
+    fn pd_batch(from: i32) {
+        Spi::run(&format!("INSERT INTO pd SELECT g, 'w' || g % 100 || ' w' || g * 3 % 100 || ' z' || g % 7 FROM generate_series({from}, {}) g", from + 49)).unwrap();
+    }
+
+    /// Twenty queries' (id, score bits) on `table`, every match best first.
+    fn pd_answers(table: &str) -> Vec<Vec<(i32, Option<u32>)>> {
+        (0..20).map(|k| rows(&format!("SELECT id, bitbm25.score(ctid) FROM {table} WHERE body ==> 'w{} OR z{}' ORDER BY bitbm25.score(ctid) DESC, id", k * 5, k % 7))).collect()
+    }
+
+    /// pd's answers equal a freshly built index's over a copy of it.
+    fn pd_equals_fresh() {
+        let got = pd_answers("pd");
+        Spi::run("DROP TABLE IF EXISTS pd2; CREATE TABLE pd2 AS SELECT * FROM pd; CREATE INDEX pd2_idx ON pd2 USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+        assert_eq!(got, pd_answers("pd2"));
+    }
+
+    fn builds() -> (u64, u64) {
+        (crate::view::PENDING_BUILDS.load(Relaxed), crate::view::PENDING_DELTA_BUILDS.load(Relaxed))
+    }
+
+    /// Five batches of 50 rows: the base built at the first, a delta at the second, the base again
+    /// at the third (its delta, 100 rows, would exceed the 50-row base), deltas at the fourth and
+    /// fifth; the answers a fresh index's every time.
+    #[pg_test]
+    fn pending_delta_equals_fresh() {
+        pd_table();
+        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
+        let mut seen = Vec::new();
+        for b in 0..5 {
+            pd_batch(1001 + 50 * b);
+            let before = builds();
+            pd_equals_fresh();
+            let after = builds();
+            seen.push((after.0 - before.0, after.1 - before.1));
         }
-        assert!(matched * 4 >= queries.len() * 3, "only {matched} of {} queries match", queries.len());
+        assert_eq!(seen, [(1, 0), (0, 1), (1, 0), (0, 1), (0, 1)]);
     }
 
-    /// The summary NOTICE of the last build, taken.
-    fn summary() -> Option<String> {
-        crate::build::LAST_SUMMARY.lock().unwrap().take()
-    }
-
-    fn desc_of(index: &str) -> std::sync::Arc<crate::descriptor::Descriptor> {
-        let r = open_named(index);
-        crate::descriptor::read_descriptor(&r, &crate::page::meta::read_meta(&r))
-    }
-
-    /// A parallel build (two workers and the leader) answers as a serial one: 40 queries' rows and
-    /// score bits equal; its summary NOTICE names the workers.
+    /// A flush between batches (the generation moves): the base is built again.
     #[pg_test]
-    fn parallel_build_equals_serial() {
-        wide("b", 30_000, None);
-        Spi::run("CREATE TABLE s AS SELECT * FROM b; ANALYZE b; ANALYZE s").unwrap();
-        Spi::run("SET maintenance_work_mem = '96MB'; SET bitbm25.build_summary_min_duration = 0; SET max_parallel_maintenance_workers = 2").unwrap();
-        summary();
-        crate::build::WORKERS_LAUNCHED.store(0, Relaxed);
-        wide_index("b", "");
-        assert_eq!(crate::build::WORKERS_LAUNCHED.load(Relaxed), 2);
-        let notice = summary().expect("a summary");
-        assert!(notice.starts_with("bitbm25 build: 30000 rows, ") && notice.contains(", 2 workers, ") && notice.ends_with(" s"), "{notice}");
-        Spi::run("SET max_parallel_maintenance_workers = 0").unwrap();
-        crate::build::WORKERS_LAUNCHED.store(0, Relaxed);
-        wide_index("s", "");
-        assert_eq!(crate::build::WORKERS_LAUNCHED.load(Relaxed), 0, "built serially");
-        assert!(summary().expect("a summary").contains(", 0 workers, "));
-        assert_eq!(manifest_of("b_idx").segments.iter().map(|s| s.rows).sum::<u64>(), 30_000);
-        same_answers("b", "s", &wide_queries());
-    }
-
-    /// `target_segment_count` holds in a parallel build: the participants' files are dealt into
-    /// that many segments. `bitbm25.enable_parallel_build = off` builds serially whatever Postgres
-    /// planned.
-    #[pg_test]
-    fn parallel_build_target_count() {
-        wide("b", 30_000, None);
-        Spi::run("ANALYZE b; SET maintenance_work_mem = '96MB'; SET max_parallel_maintenance_workers = 2").unwrap();
-        for (switch, launched) in [("on", 2), ("off", 0)] {
-            Spi::run(&format!("SET bitbm25.enable_parallel_build = {switch}")).unwrap();
-            crate::build::WORKERS_LAUNCHED.store(0, Relaxed);
-            wide_index("b", ", target_segment_count = 3");
-            assert_eq!(crate::build::WORKERS_LAUNCHED.load(Relaxed), launched, "enable_parallel_build = {switch}");
-            assert_eq!(segments("b_idx"), 3, "enable_parallel_build = {switch}");
-            assert_eq!(manifest_of("b_idx").segments.iter().map(|s| s.rows).sum::<u64>(), 30_000);
-            Spi::run("DROP INDEX b_idx").unwrap();
+    fn pending_delta_across_flush() {
+        pd_table();
+        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
+        pd_batch(1001);
+        pd_equals_fresh();
+        let rel = crate::testing::open_named("pd_idx");
+        {
+            let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
+            crate::pending::flush_all(&rel, &guard);
         }
+        pd_batch(1051);
+        let before = builds();
+        pd_equals_fresh();
+        let after = builds();
+        assert_eq!((after.0 - before.0, after.1 - before.1), (1, 0));
     }
 
-    /// A participant that meets jsonb paths the pre-pass didn't see (it saw 100 rows) restarts the
-    /// build serially (R16): the index ends with the serial build's paths and answers.
+    /// The switch off: no delta, the answers the same.
     #[pg_test]
-    fn parallel_build_restart() {
-        wide("b", 30_000, Some(100));
-        Spi::run("CREATE TABLE s AS SELECT * FROM b; ANALYZE b; ANALYZE s; SET maintenance_work_mem = '96MB'").unwrap();
-        crate::build::TEST_PREPASS_ROWS.store(100, Relaxed);
-        Spi::run("SET max_parallel_maintenance_workers = 2").unwrap();
-        crate::build::WORKERS_LAUNCHED.store(0, Relaxed);
-        let restarts = crate::build::RESTARTS.load(Relaxed);
-        wide_index("b", "");
-        assert_eq!(crate::build::WORKERS_LAUNCHED.load(Relaxed), 2);
-        assert_eq!(crate::build::RESTARTS.load(Relaxed), restarts + 1, "restarted once");
-        Spi::run("SET max_parallel_maintenance_workers = 0").unwrap();
-        wide_index("s", "");
-        crate::build::TEST_PREPASS_ROWS.store(-1, Relaxed);
-        let paths = |index: &str| -> std::collections::BTreeSet<String> { desc_of(index).paths.iter().map(|p| format!("{p:?}")).collect() };
-        assert_eq!(paths("b_idx"), paths("s_idx"));
-        let names: std::collections::BTreeSet<String> = desc_of("b_idx").paths.iter().map(|p| p.path.join(".")).collect();
-        assert_eq!(names, ["color", "k0", "k1", "k2", "k3", "k4", "size"].map(String::from).into());
-        assert_eq!(manifest_of("b_idx").segments.iter().map(|s| s.rows).sum::<u64>(), 30_000);
-        let mut queries = wide_queries();
-        queries.extend((0..5).map(|k| format!("meta->>'k{k}' ==> 'v{}'", k * 2 + 1)));
-        same_answers("b", "s", &queries);
-    }
-
-    /// By default (one minute) a short build says nothing.
-    #[pg_test]
-    fn build_summary_default_quiet() {
-        assert_eq!(Spi::get_one::<String>("SHOW bitbm25.build_summary_min_duration").unwrap().as_deref(), Some("1min"));
-        table("t");
-        insert("t", 0, 1_000, 5);
-        summary();
-        Spi::run(&format!("CREATE INDEX t_idx ON t USING bitbm25 (body) WITH ({WS})")).unwrap();
-        assert_eq!(summary(), None);
-    }
-
-    /// `pg_stat_progress_create_index` names the build's subphases.
-    #[pg_test]
-    fn phase_names() {
-        for (n, name) in [(1, "initializing"), (2, "scanning table"), (3, "merging segments"), (4, "publishing segments")] {
-            let got = Spi::get_one::<String>(&format!("SELECT pg_indexam_progress_phasename((SELECT oid FROM pg_am WHERE amname = 'bitbm25'), {n})")).unwrap();
-            assert_eq!(got.as_deref(), Some(name), "phase {n}");
+    fn pending_reuse_off() {
+        pd_table();
+        let before = builds();
+        for b in 0..3 {
+            pd_batch(1001 + 50 * b);
+            pd_equals_fresh();
         }
-        let past = Spi::get_one::<String>("SELECT pg_indexam_progress_phasename((SELECT oid FROM pg_am WHERE amname = 'bitbm25'), 5)").unwrap();
-        assert_eq!(past, None);
+        assert_eq!(builds().1, before.1);
+    }
+
+    /// `sql`'s error as the current role: (SQLSTATE, bitbm25 error id from its HINT, if any).
+    fn refusal(tag: &str, sql: &str) -> (String, String) {
+        Spi::run(&format!(
+            "CREATE OR REPLACE FUNCTION pg_temp.refusal_{tag}() RETURNS text[] LANGUAGE plpgsql AS $f$
+             DECLARE s text; h text;
+             BEGIN
+               EXECUTE {};
+               RETURN NULL;
+             EXCEPTION WHEN OTHERS THEN
+               GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE, h = PG_EXCEPTION_HINT;
+               RETURN ARRAY[s, h];
+             END $f$",
+            pgrx::spi::quote_literal(sql)
+        ))
+        .unwrap();
+        let f: Vec<String> = Spi::get_one::<Vec<Option<String>>>(&format!("SELECT pg_temp.refusal_{tag}()")).unwrap().expect("no error").into_iter().map(|x| x.unwrap_or_default()).collect();
+        let id = f[1].rsplit("See bitbm25 error ").next().unwrap_or("").trim_end_matches('.').to_string();
+        (f[0].clone(), id)
+    }
+
+    fn one(sql: &str) -> i64 {
+        Spi::get_one::<i64>(sql).unwrap().unwrap()
+    }
+
+    /// The bytes it reads: every cache file's; with `'all'` the index's pages too; a missing file
+    /// built again first.
+    #[pg_test]
+    fn prewarm_returns_bytes() {
+        t_table();
+        Spi::run("INSERT INTO t SELECT g, 'w' || g % 100 FROM generate_series(2001, 2200) g").unwrap();
+        cleanup("t_idx");
+        let cache = one("SELECT bitbm25.cache_bytes('t_idx')");
+        assert!(cache > 0);
+        assert_eq!(one("SELECT bitbm25.prewarm('t_idx')"), cache);
+        assert_eq!(one("SELECT bitbm25.prewarm('t_idx', 'all')"), cache + one("SELECT pg_relation_size('t_idx')"));
+        let rel = open_named("t_idx");
+        let meta = meta_of("t_idx");
+        let path = crate::cache::segment_path(&rel, meta.incarnation, &manifest_of("t_idx").segments[0]);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(one("SELECT bitbm25.prewarm('t_idx')"), cache);
+        assert!(path.exists());
+    }
+
+    #[pg_test]
+    fn prewarm_refusals() {
+        t_table();
+        assert_eq!(refusal("mode", "SELECT bitbm25.prewarm('t_idx', 'x')"), ("22023".into(), "invalid-input".into()));
+        Spi::run("CREATE INDEX t_btree ON t (id)").unwrap();
+        assert_eq!(refusal("btree", "SELECT bitbm25.prewarm('t_btree')").1, "not-a-bitbm25-index");
+        Spi::run("CREATE ROLE bitbm25_pw; SET ROLE bitbm25_pw").unwrap();
+        assert_eq!(refusal("noexec", "SELECT bitbm25.prewarm('t_idx')").0, "42501");
+        Spi::run("RESET ROLE; GRANT EXECUTE ON FUNCTION bitbm25.prewarm(regclass, text) TO bitbm25_pw; SET ROLE bitbm25_pw").unwrap();
+        assert_eq!(refusal("nosel", "SELECT bitbm25.prewarm('t_idx')").1, "permission-denied");
+        Spi::run("RESET ROLE").unwrap();
     }
 }
