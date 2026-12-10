@@ -909,3 +909,66 @@ Executor: inline, one session; tasks B1 and B5 only (lead ruling 14), then the i
     that, unforced, the plan is the Gather over the partial path, then that forced `intersect`
     gives `Custom Scan (bitbm25 multi)` with `t_pkey` and no parallel node.
   - RED: that test with the one-line fix reverted (b2fix-red-forced18.log).
+- **Step 5, the planning gate (R36), be84bb4 against B2.** The setup is `gate-esb2`'s `setup.sh` and
+  `plan.sh`:
+  - Release 18.7 copies, each with its commit's extension built by rustup's 0ef1bc386.
+  - Data directories from `bench.scale det-setup` under each install (`bitbm25_match`'s
+    `proparallel`: `u` on base, `s` on head).
+  - A10's `plan-*.sql`: 5,000 `EXPLAIN (COSTS OFF)` each, the open file subtracted.
+  - `bench/det/backend_ab.py 6`, each postmaster at `max_parallel_workers_per_gather = 2` and the
+    registered `bitbm25.max_parallel_workers = 0`, under bench.lock.
+- First run (`plan.out`), base on `data-base` against 26d9a5e on `data-head`. 9 of 12 files were
+  over 1.005, none over 1.02:
+  - top10: or-clean 1.0066, or-churned 1.0001, and-clean 1.0167, and-churned 1.0132;
+  - count: or-clean 1.0009, or-churned 0.9986, and-clean 1.0060, and-churned 1.0025;
+  - two-field-order 1.0117, two-field-other 1.0112, sparse 1.0108, join-top10 1.0084.
+- Each side's own data directory moves a file by about ±1%, as A10 found: top10-or-churned read
+  1.0001 here and 1.0129 on one data directory. So every comparison below is on `data-head`'s bytes:
+  - `data-headx` is a copy of `data-head`.
+  - `data-headu` and `data-headu2` are copies with the 11 functions B2 marks SAFE set back to UNSAFE
+    by `ALTER FUNCTION`; their catalogs' markers then equal `data-base`'s.
+  - The scripts are `cross.sh`, `cross2.sh` and `cross3.sh`, with output in `cross*.out`.
+- **Cause (i), Postgres's own parallel planning.** The markers turn it on whenever
+  `max_parallel_workers_per_gather > 0`: `parallelModeOK`, the full hazard walk,
+  `consider_parallel`, and a partial sequential path for each `==>` relation (0b's hook then clears
+  it).
+  - On 26d9a5e's binary, `data-headu` against `data-head`, it cost 1.0032 to 1.0082 on every file.
+- **Cause (ii), B2's code.** Base's binary against 26d9a5e's, both over the `s` catalog
+  (`data-headx`, `data-head`):
+  - Ordered queries cost about 1,400 instructions more per statement: top10 1.0034 to 1.0064,
+    two-field 1.0057 and 1.0064, sparse 1.0040, join 1.0018. Counts were 0.9996 to 1.0004.
+  - The cause: `set_rel_pathlist` cloned the order for the partial paths (its sort keys and names:
+    three allocations, three frees) before `add_partial_paths` found that no worker was allowed.
+  - `964d2e7` makes that copy, and the matcher's `Private` copy, only when `consider_parallel` holds
+    and `worker_cap() > 0`.
+- **After `964d2e7`** (`cross3.out`; pg-head2 is 964d2e7's install). The columns:
+  - "(b)": head's binary over the `u` catalog against base's over `u` (option (b)'s state).
+  - "(a)": head over `s` against base over `u` (option (a), the whole cost).
+  - "markers": head's binary, `u` against `s`, as a ratio and as instructions per statement.
+  - "base": base's planning instructions per statement (medians over 4,999 statements).
+  - "code": base against head, both over `s`.
+
+  | plan file | (b) | (a) | markers | markers, instr./stmt | base, instr./stmt | code |
+  |---|---|---|---|---|---|---|
+  | top10-or-clean | 1.0009 | 1.0078 | 1.0054 | 1,580 | 290,786 | 1.0006 |
+  | top10-or-churned | 1.0039 * | 1.0068 | 1.0062 | 1,741 | 280,770 | 1.0018 |
+  | top10-and-clean | 1.0011 | 1.0076 | 1.0073 | 2,118 | 290,277 | 1.0006 |
+  | top10-and-churned | 1.0015 | 1.0054 | 1.0047 | 1,317 | 280,533 | 1.0008 |
+  | count-or-clean | 0.9997 | 1.0050 | 1.0040 | 977 | 244,915 | 0.9995 |
+  | count-or-churned | 0.9973 | 1.0014 | 1.0030 | 708 | 237,988 | 0.9999 |
+  | count-and-clean | 0.9996 | 1.0021 | 1.0024 | 590 | 244,429 | 1.0007 |
+  | count-and-churned | 1.0008 | 1.0017 | 1.0036 | 848 | 237,280 | 1.0005 |
+  | two-field-order | 0.9995 | 1.0072 | 1.0044 | 1,245 | 283,904 | 1.0013 |
+  | two-field-other | 1.0018 | 1.0073 | 1.0057 | 1,609 | 283,766 | 1.0011 |
+  | sparse | 1.0005 | 1.0067 | 1.0042 | 1,201 | 283,578 | 1.0010 |
+  | join-top10 | 1.0009 | 1.0089 | 1.0080 | 6,385 | 793,453 | 0.9995 |
+
+  - \* Rechecked: 0.9987, and 1.0009 with the two `u` copies swapped. Base against base on the two
+    copies read 0.9995.
+- **Result:**
+  - Our code's share is 0.9973 to 1.0018 in (b) (after the recheck) and 0.9995 to 1.0018 in "code",
+    so it is within 1.005.
+  - The markers' share, (i), is 1.0024 to 1.0080: 590 to 2,118 instructions per statement on
+    planning of 237k to 291k, and 6,385 on the join's 793k. It is under 2%. Option (a)'s whole
+    cost is 1.0014 to 1.0089, and 8 of 12 files are over 1.005.
+  - Open item 4: the user's decision. The markers stay SAFE provisionally (lead).
