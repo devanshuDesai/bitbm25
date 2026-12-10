@@ -1186,3 +1186,17 @@ Executor: inline, one session; tasks B1 and B5 only (lead ruling 14), then the i
     or wave4's 7262d7e, which includes B1 and B5.
   - `bench/scale.py` (open-search-bench-es, not committed yet): `det-setup` adds `docs_eight`, and
     `det-sql` writes 420 files. The 324 earlier files are byte-identical.
+- **Gate (Step 3), run by the lead 2026-12-10 13:20, baseline wave4 `7262d7e` (all of Part B, B1 and
+  B5's build path included).** `gate-esb2/gate6.sh`, A10's method: single-user `ab.py` 6, every
+  `max_parallel_*` 0; head `0a0b55f` (pg-head3, data-b6head), base pg-w4, data-b6w4. Output:
+  `gate-esb2/judged-w4.out`, `gate-esb2/reported.out`.
+  - Judged queries (≤ 1.005): top10-or clean 1.0005, churned 1.0030; top10-and clean 1.0045,
+    churned 1.0002; count-or clean 1.0001, churned 0.9995; count-and clean 1.0028, churned 1.0021;
+    two-field order 1.0042, other 1.0010; sparse 1.0012. Pass.
+  - Planning (≤ 1.005): 1.0001 to 1.0023 on all 11. Pass. (The markers' cost under a postmaster at
+    Postgres's defaults is B2's gate: decision 20.)
+  - REINDEX (≤ 1.03): 1.0022. Pass.
+  - Reported, head alone, `docs_eight` (8 segments) against `docs_bb` (one): top10-or 1.0311,
+    count-or 1.0261, top10-and 1.0334, count-and 1.0516 (ab 3). In the README.
+- **Open item 4, the user's answer:** the markers ship `PARALLEL SAFE` unless D6's wall-clock
+  planning-heavy or join workloads fail (plan decision 20); the README states their planning cost.

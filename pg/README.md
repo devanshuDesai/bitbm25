@@ -456,6 +456,14 @@ around the scored scan lets it run in parallel). `EXPLAIN (ANALYZE)` sums every 
 counters, or shows `Worker Engine Counters: not collected` when a worker was still running as the
 leader finished (under a `LIMIT`).
 
+The search operator and functions are `PARALLEL SAFE`, so at Postgres's default
+`max_parallel_workers_per_gather` a `==>` statement is planned for parallel query even while
+`bitbm25.max_parallel_workers` is 0: Postgres may put a Gather over another table of the join, and
+planning takes 0.2% to 0.8% more instructions (590 to 6,400 a statement in our planning benchmarks).
+An index built into 8 segments (`target_segment_count = 8`), which lets a row scan use more workers,
+costs today's serial top 10 and count queries 2.6% to 5.2% more instructions than the same index in
+one segment.
+
 `bitbm25.prewarm(index, mode => 'cache')` makes every segment's cache file ready (building a missing
 one from the index's pages) and reads it through, so the first query after a restart, a standby's
 promotion or a cache wipe maps its segments and builds none; `'all'` also reads the index's pages
