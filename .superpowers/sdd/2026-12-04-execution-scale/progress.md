@@ -844,3 +844,68 @@ Executor: inline, one session; tasks B1 and B5 only (lead ruling 14), then the i
     (8b2a14e).
 - None of the pg failures is on a path the merge changed. Two are wall-clock bounds, and their
   reruns passed. Three are races in tests that the load exposed, fixed in `ea8abf9` and `e98c91e`.
+
+### B2: Parallel-safe markers and partial paths (planning)
+
+- `2c573e6`: the markers, partial row and matcher paths, `bitbm25.max_parallel_workers` (0) and
+  `bitbm25.parallel_min_matches`, the interim refusal at execution, and bench/det's `pidinstr` and
+  `backend_ab.py`.
+  - RED on be84bb4's install: 11 of the 15 functions `proparallel = 'u'`.
+  - The pinned W3 plans of `plain_plans_unchanged` were taken by `EXPLAIN (COSTS OFF)` on
+    be84bb4's install (pg18), over the test's own tables. The test passed on 18 and 17 with B2.
+- **Ruling (the loosened assertion; written when the coordinator caught it):**
+  - b2-pt18.log: `partial_paths_withheld` failed. count(*) under `force_parallel(4)` planned
+    Finalize Aggregate → Gather → Partial Aggregate → Parallel Custom Scan.
+  - I loosened that check without a ledger line. It now accepted any plan whose count mode wasn't
+    parallel-aware, with a comment calling Postgres's parallel aggregate the cheaper plan. I reran
+    (b2-pt18b.log, pass) and committed it in `2c573e6`. That was a silent failure:
+    - the comment was wrong: the count scan costs 67.57 and that plan 156.45;
+    - the count scan had not been offered at all.
+  - The strict check is restored: count(*) takes `Custom Scan (bitbm25 count)` under
+    `force_parallel(4)` and answers as with no workers. The cause is fixed in the next commit.
+- **Cause:** deterministic, not a flaky plan. The test's tables live in its transaction
+  (autovacuum can't see them), and its ANALYZE reads all 20,000 rows. Three rebuilds gave the same
+  costs.
+  - `agg.rs`'s `row_paths` made the count, aggregate and window scans from the relation's serial
+    Row path in `pathlist`.
+  - Under `force_parallel(4)`, a Gather over the partial row path (20.00..156.05) beats the serial
+    path (20.00..180.20). With no LIMIT, `add_path` ignores startup cost, so the Gather evicts the
+    serial path.
+  - With the serial path gone, no count path was made. The same happened to a grouped count
+    (158.28 against the count scan's 67.93), and to the window count beside an ordered LIMIT
+    (176.54 against 113.87), where a Gather Merge evicts the serial ordered path.
+  - Users: none today, since `bitbm25.max_parallel_workers` is 0 until D6. With workers on and
+    default parallel costs, it happens whenever the Gather's total beats the serial scan's: large
+    match counts with no LIMIT, exactly the counts the count scan is for.
+- **Fix:**
+  - `row_paths` reads `partial_pathlist` too, so the aggregate scans, serial, are made from
+    either path's tree.
+  - The count path's rows and cost come from the relation (`count(estimate(..))`,
+    `estimate_num_groups` over `rel->rows`), never from the path.
+  - The window count copies its ordered child: a partial one is made serial (not parallel-aware,
+    not parallel-safe, no workers), and its rows are the relation's.
+- **The same lookup elsewhere:**
+  - `plan.rs`'s `bitmaps_cannot_win` reads `pathlist` inside `set_rel_pathlist`, before Postgres
+    makes any Gather, and compares with the serial paths as before B2: unchanged.
+  - A's rebinding (`bind_scores`) rewrites expressions in `set_rel_pathlist` and looks up no path.
+  - Index-only output is decided in `PlanCustomPath` for whichever path won.
+  - Limit hints are each path's own.
+  - Found by the same search: a forced multi-index form (`bitbm25.debug_multi_index`) cleared
+    `pathlist` but not `partial_pathlist`. So a Gather over the partial row path could beat the
+    forced form, which is meant to be the plan. The forced form now clears the partial paths too.
+- **Tests:**
+  - `upper_paths_beside_partial_paths`: count(*), a grouped count and the window count each take
+    the bitbm25 count node, with the startup cost, total cost and rows of the plan with no
+    workers; the window's values equal the serial answer.
+  - `forced_multi_form_beside_partial_paths`.
+  - RED for the three upper paths: on `2c573e6`'s install, by the EXPLAINs above.
+- **Ruling (`forced_multi_form_beside_partial_paths`'s query):**
+  - The first version used `n = 3` with a btree on `n`. It failed with the fix in place
+    (b2fix-pt18.log): `n` is a column of the bitbm25 index, so the tree holds the filter, no
+    bitmap source is planned, and no forced form exists to win.
+  - My RED by EXPLAIN on `2c573e6`'s install had used the same query. Its Gather, forced or not,
+    proved nothing, and I withdraw it.
+  - The test now uses `id < 19000`, a residual read through `t_pkey`'s bitmap. It first asserts
+    that, unforced, the plan is the Gather over the partial path, then that forced `intersect`
+    gives `Custom Scan (bitbm25 multi)` with `t_pkey` and no parallel node.
+  - RED: that test with the one-line fix reverted (b2fix-red-forced18.log).

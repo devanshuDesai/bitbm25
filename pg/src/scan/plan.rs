@@ -857,9 +857,10 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
         }
         note("plans");
         let added = !plans.is_empty();
-        // a forced form is the plan: 0b's paths beside it go
+        // a forced form is the plan: 0b's paths beside it go, partial ones too
         if added && single && forced != MultiForm::Auto {
             (*rel).pathlist = std::ptr::null_mut();
+            (*rel).partial_pathlist = std::ptr::null_mut();
         }
         // Task 19 (spec "Top-k"): the query's order where a plan supplies it — score descending
         // by NRA (an intersect with no probed source) or TA (a union), or column keys all in one

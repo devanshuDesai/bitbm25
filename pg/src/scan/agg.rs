@@ -1090,12 +1090,16 @@ pub(crate) unsafe fn exact_filters(p: &crate::scan::pred::PlanPred, index: pg_sy
 }
 
 /// The Row-mode bitbm25 paths of `rel`, bare or under the projection `apply_scanjoin_target_to_paths`
-/// puts above them whenever the grouping input target differs from the rel's (B2).
+/// puts above them whenever the grouping input target differs from the rel's (B2), its partial
+/// paths among them: a Gather over a partial path can take the serial path's place in `pathlist`
+/// (`add_path`), and the aggregate scan, serial itself, is made from either one's tree.
 unsafe fn row_paths(rel: *mut pg_sys::RelOptInfo) -> Vec<*mut pg_sys::CustomPath> {
     // SAFETY: the planner's paths, read by their tags.
     unsafe {
+        let partial = PgList::<pg_sys::Path>::from_pg((*rel).partial_pathlist);
         PgList::<pg_sys::Path>::from_pg((*rel).pathlist)
             .iter_ptr()
+            .chain(partial.iter_ptr())
             .filter_map(|p| {
                 let p = if tag(p.cast()) == pg_sys::NodeTag::T_ProjectionPath { (*p.cast::<pg_sys::ProjectionPath>()).subpath } else { p };
                 let ours = tag(p.cast()) == pg_sys::NodeTag::T_CustomPath
@@ -1524,6 +1528,12 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
         // rel's target since apply_scanjoin_target_to_paths), its cost bounded by k (M10)
         let child = pg_sys::palloc(std::mem::size_of::<pg_sys::CustomPath>()).cast::<pg_sys::CustomPath>();
         *child = *ordered;
+        // a partial path's when a Gather Merge evicted the serial one: the child runs serially,
+        // over the relation's rows, not a participant's share
+        (*child).path.parallel_aware = false;
+        (*child).path.parallel_safe = false;
+        (*child).path.parallel_workers = 0;
+        (*child).path.rows = (*input).rows;
         let est = crate::scan::cost::estimate(root, input, info, crate::scan::plan::tree_restrictions(input, &private.tree));
         let mut bounded = Private::from_list((*ordered).custom_private);
         (bounded.k, bounded.first) = (k, crate::scan::cost::first_refill(&est, k));

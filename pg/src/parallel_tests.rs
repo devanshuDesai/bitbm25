@@ -145,13 +145,11 @@ mod tests {
             }
             assert_eq!(sorted(got), sorted(serial_rows(sql)), "{what}");
         };
-        // the count scan is never parallel-aware. With no page all-visible (no VACUUM in a test's
-        // transaction) it checks the heap of every match, and with no parallel costs Postgres's
-        // own parallel aggregate over the partial row scan is cheaper: that plan is Postgres's
-        // (B3 runs it). TAP 040 sees the count scan taken over a vacuumed table.
-        force_parallel(4);
-        let p = plan_of("SELECT count(*) FROM t WHERE body ==> 'w1'");
-        assert!(!p.contains("Parallel Custom Scan (bitbm25 count)") && (!p.contains("bitbm25 count") || !p.contains("Gather")), "{p}");
+        // the count scan (67.6 here) is cheaper than Postgres's parallel aggregate over the partial
+        // row scan (156.4), even with no parallel costs; it is made from the relation's row path,
+        // which a Gather over the partial one evicts from `pathlist`
+        check("count(*), the count scan", "SELECT count(*) FROM t WHERE body ==> 'w1'", "");
+        assert!(plan_of("SELECT count(*) FROM t WHERE body ==> 'w1'").contains("Custom Scan (bitbm25 count)"));
         check("two indexes", "SELECT id FROM t2 WHERE a ==> 'w1' AND b ==> 'w2'", "");
         check(
             "a LATERAL scan per outer row",
@@ -172,6 +170,54 @@ mod tests {
         check("pagination", "SELECT id, bitbm25.score(ctid) s, count(*) OVER () FROM t WHERE body ==> 'w1' ORDER BY s DESC, id LIMIT 10", "");
         check("GROUP BY a key", "SELECT id, bitbm25.score(ctid) FROM t WHERE body ==> 'w1' GROUP BY id", "");
         check("a volatile target", "SELECT bitbm25.score(ctid) + random() FROM t WHERE body ==> 'w1' ORDER BY 1", "");
+    }
+
+    /// The plan's top node as `EXPLAIN (FORMAT JSON)` gives it.
+    fn top_node(sql: &str) -> serde_json::Value {
+        Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (FORMAT JSON) {sql}")).unwrap().unwrap().0[0]["Plan"].clone()
+    }
+
+    /// The upper paths made from the relation's row path (the count and aggregate scans, the
+    /// window count over an ordered child) are offered under `force_parallel`, where a Gather or
+    /// Gather Merge over a partial path evicts the serial path from `pathlist` (`add_path`): made
+    /// from the partial path's tree, they are serial, with the relation's rows and costs, as with
+    /// no workers.
+    #[pg_test]
+    fn upper_paths_beside_partial_paths() {
+        t_table();
+        let same_as_serial = |sql: &str| {
+            force_parallel(4);
+            let p = plan_of(sql);
+            assert!(p.contains("Custom Scan (bitbm25 count)") && !p.contains("Parallel") && !p.contains("Gather"), "{sql}: {p}");
+            let par = top_node(sql);
+            Spi::run("SET max_parallel_workers_per_gather = 0").unwrap();
+            let serial = top_node(sql);
+            for k in ["Startup Cost", "Total Cost", "Plan Rows"] {
+                assert_eq!(par[k], serial[k], "{sql}: {k}");
+            }
+        };
+        same_as_serial("SELECT count(*) FROM t WHERE body ==> 'w1'");
+        same_as_serial("SELECT n, count(*) FROM t WHERE body ==> 'w1' GROUP BY n");
+        let window = "SELECT id, n, count(*) OVER () FROM t WHERE body ==> 'w1' ORDER BY n LIMIT 10";
+        same_as_serial(window);
+        let values = format!("SELECT n, count FROM ({window}) w");
+        force_parallel(4);
+        assert_eq!(rows(&values), serial_rows(&values));
+    }
+
+    /// A forced multi-index form is the plan (`bitbm25.debug_multi_index`): the partial paths go
+    /// with 0b's paths.
+    #[pg_test]
+    fn forced_multi_form_beside_partial_paths() {
+        t_table();
+        force_parallel(4);
+        // (a residual the primary key's bitmap reads: unforced, the Gather is the cheaper plan)
+        let sql = "SELECT id FROM t WHERE body ==> 'w1' AND id < 19000";
+        assert!(plan_of(sql).contains("Parallel Custom Scan (bitbm25)"), "{}", plan_of(sql));
+        Spi::run("SET bitbm25.debug_multi_index = 'intersect'").unwrap();
+        let p = plan_of(sql);
+        assert!(!p.contains("Parallel") && p.contains("Custom Scan (bitbm25 multi)") && p.contains("t_pkey"), "{p}");
+        assert_eq!(sorted(rows(sql)), sorted(serial_rows(sql)));
     }
 
     /// At Postgres's default `max_parallel_workers_per_gather = 2` and the registered
