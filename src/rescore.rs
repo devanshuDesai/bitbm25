@@ -6,9 +6,11 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
+use std::sync::Arc;
 
 use crate::pred::PNode;
-use crate::{field_tokens, refuse, FieldSpec, Schema, Search, TextValue, Truth, Weighting};
+use crate::seg::Meta;
+use crate::{field_tokens, refuse, FieldSpec, Part, RowAt, Schema, Search, TextValue, Truth, Weighting};
 
 /// Term edits (TIN's `term_add` / `term_replace`), applied once per scored field: each text is
 /// analyzed with the field's index analyzer.
@@ -99,6 +101,9 @@ pub struct Rescore {
     pseudo: Vec<(u16, Vec<usize>)>,
     /// Every scored term: its field, text and df.
     terms: Vec<(u16, String, f64)>,
+    /// The search's parts, and each scored term's postings in each (`score_at`).
+    parts: Arc<[Part]>,
+    metas: Vec<Vec<Option<Meta>>>,
     /// The fields a row's text is analyzed for.
     fields: BTreeMap<u16, Field>,
     elided: HashSet<(u16, String)>,
@@ -170,7 +175,7 @@ impl Rescore {
                 pins.entry(f).or_default().extend(ts.iter().map(String::as_str));
             }
         }
-        let mut r = Rescore { root: plan.root.clone(), leaves: Vec::new(), pseudo: Vec::new(), terms: Vec::new(), fields: BTreeMap::new(), elided: HashSet::new() };
+        let mut r = Rescore { root: plan.root.clone(), leaves: Vec::new(), pseudo: Vec::new(), terms: Vec::new(), parts: search.parts.clone(), metas: Vec::new(), fields: BTreeMap::new(), elided: HashSet::new() };
         for &f in &scored {
             let fs = || segs.iter().filter_map(|(s, _)| s.fields.get(f as usize));
             let n: f64 = fs().map(|x| x.stats.n).sum();
@@ -183,7 +188,9 @@ impl Rescore {
             if let Some(&j) = field.ids.get(t) {
                 return j;
             }
-            r.terms.push((f, t.to_string(), df(f, t)));
+            let metas: Vec<Option<Meta>> = segs.iter().map(|(s, _)| s.lookup_in(f, t.as_bytes())).collect();
+            r.terms.push((f, t.to_string(), metas.iter().flatten().map(|m| m.df as u64).sum::<u64>() as f64));
+            r.metas.push(metas);
             field.ids.insert(t.to_string(), r.terms.len() - 1);
             r.terms.len() - 1
         };
@@ -251,13 +258,34 @@ impl Rescore {
         Ok(acc as f32)
     }
 
+    /// `score` of the row at `at` (`Cursor::row` of a cursor over this rescore's search), its
+    /// term frequencies and lengths read from the index instead of its text: the same numbers
+    /// (the index holds the row as its analyzer tokenized it), so the same score, bit for bit.
+    pub fn score_at(&self, truths: &[Truth], at: RowAt, k1: Option<f64>, b: Option<f64>) -> io::Result<f32> {
+        check_params(k1, b)?;
+        let row = self.row_at(at);
+        let mut acc = 0.0;
+        self.node(&self.root, truths, &row, (k1, b), &mut acc, &mut None, None);
+        self.pseudo_into(truths, &row, (k1, b), &mut acc, &mut None);
+        Ok(acc as f32)
+    }
+
+    /// `explain` of the row at `at`, as `score_at` reads it.
+    pub fn explain_at(&self, truths: &[Truth], at: RowAt, k1: Option<f64>, b: Option<f64>) -> io::Result<ScoreExplain> {
+        check_params(k1, b)?;
+        self.explained(truths, &self.row_at(at), (k1, b))
+    }
+
     /// `score`, with every leaf's terms and numbers.
     pub fn explain<'t>(&self, truths: &[Truth], text: &dyn Fn(u16) -> Option<TextValue<'t>>, k1: Option<f64>, b: Option<f64>) -> io::Result<ScoreExplain> {
         check_params(k1, b)?;
-        let row = self.row(text);
+        self.explained(truths, &self.row(text), (k1, b))
+    }
+
+    fn explained(&self, truths: &[Truth], row: &RowTf, (k1, b): (Option<f64>, Option<f64>)) -> io::Result<ScoreExplain> {
         let (mut acc, mut leaves) = (0.0, Vec::new());
-        self.node(&self.root, truths, &row, (k1, b), &mut acc, &mut Some(&mut leaves), None);
-        self.pseudo_into(truths, &row, (k1, b), &mut acc, &mut Some(&mut leaves));
+        self.node(&self.root, truths, row, (k1, b), &mut acc, &mut Some(&mut leaves), None);
+        self.pseudo_into(truths, row, (k1, b), &mut acc, &mut Some(&mut leaves));
         Ok(ScoreExplain { value: acc as f32, sum: acc, leaves })
     }
 
@@ -273,6 +301,24 @@ impl Rescore {
                 }
             });
             row.dl.insert(f, n as f64);
+        }
+        row
+    }
+
+    /// `row` from the index: each scored term's tf from its postings in the row's part, each
+    /// field's length as the part stores it (a NULL field: none, as a NULL value's text).
+    fn row_at(&self, at: RowAt) -> RowTf {
+        let (part, r) = (at.part as usize, at.row as usize);
+        let idx = self.parts[part].segment.index();
+        let mut row = RowTf { tf: vec![0.0; self.terms.len()], dl: BTreeMap::new() };
+        for (&f, field) in self.fields.iter().filter(|(_, x)| !x.ids.is_empty()) {
+            let Some(fd) = idx.fields.get(f as usize).filter(|fd| !fd.is_null(r)) else { continue };
+            row.dl.insert(f, fd.dl(r) as f64);
+            for &j in field.ids.values() {
+                if let Some(m) = &self.metas[j][part] {
+                    row.tf[j] = idx.postings(m).tf_at(r) as f64;
+                }
+            }
         }
         row
     }
@@ -501,6 +547,46 @@ mod tests {
             dismax += format!("{p:?}").contains("DisMax") as usize;
         }
         assert!(checked > 10_000 && dismax > 100, "{checked} rows, {dismax} dis-max predicates: a weak test");
+    }
+
+    /// `score_at` and `explain_at` (the index's tf and lengths) equal `score` and `explain` (the
+    /// row's text analyzed) bit for bit: two text fields with NULLs, arrays and excluded rows,
+    /// two parts, every policy shape, random k1/b.
+    #[test]
+    fn index_equals_text() {
+        let base = schema(&[(1.2, 0.75), (0.9, 0.3)]);
+        let rows = oracle::random_rows(27, &base, 400);
+        let (a, b): (Vec<Row>, Vec<Row>) = rows.iter().cloned().partition(|r| r.id % 3 == 0);
+        let parts = vec![build_rows(&base, &a), build_rows(&base, &b)];
+        let mut next = rng(0xa7);
+        let policies = [
+            Policy::default(),
+            Policy { dense_ratio: Some(0.2), stop_words: vec!["t3".into()], edit: None },
+            Policy { edit: Some(TermEdit::Add(vec!["t5 t1".into()])), ..Policy::default() },
+            Policy { dense_ratio: Some(0.1), stop_words: Vec::new(), edit: Some(TermEdit::Replace(vec!["t2 t9".into()])) },
+        ];
+        let (mut checked, mut parts_seen) = (0, [false; 2]);
+        for seed in 0..600 {
+            let p = oracle::random_pred(9000 + seed, &base, &vocab());
+            let Ok(search) = Search::new(parts.clone(), p.clone()) else { continue };
+            let policy = &policies[seed as usize % policies.len()];
+            let Ok(r) = Rescore::new(&search, &base, policy, &[]) else { continue };
+            let kb = [(None, None), (Some(unit(next()) * 100.0), Some(unit(next())))][seed as usize % 2];
+            let mut c = search.clone().with_rows().cursor();
+            while let Some(h) = c.next() {
+                let id = h.unwrap().0;
+                let at = c.row().expect("a row of a cursor with_rows");
+                parts_seen[at.part as usize] = true;
+                let truths = c.leaves().to_vec();
+                assert_eq!(r.score_at(&truths, at, kb.0, kb.1).unwrap().to_bits(), score(&r, &rows, id, &truths, kb.0, kb.1).to_bits(), "{p:?} {policy:?} {kb:?} row {id}");
+                let row = rows.iter().find(|x| x.id == id).unwrap();
+                let els: Vec<Option<Vec<&str>>> = row.texts.iter().map(|t| t.as_ref().map(|v| v.iter().map(String::as_str).collect())).collect();
+                let text = |f: u16| els.get(f as usize).and_then(Option::as_ref).map(|v| TextValue::Many(v));
+                assert_eq!(r.explain_at(&truths, at, kb.0, kb.1).unwrap(), r.explain(&truths, &text, kb.0, kb.1).unwrap(), "{p:?} row {id}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 10_000 && parts_seen == [true; 2], "{checked} rows: a weak test");
     }
 
     #[test]

@@ -8,6 +8,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use bitbm25::Segment;
 use pgrx::prelude::*;
@@ -19,6 +20,17 @@ use crate::page::stamp::Kind;
 
 /// The cache's root, relative to the data directory (every backend's working directory).
 pub(crate) const ROOT: &str = "bitbm25_cache";
+
+/// The cache files this backend has mapped and built (`ensure`), so far: an instrumented scan
+/// reads them before and after it opens its views (`EXPLAIN ANALYZE`'s `Cache Files Mapped` and
+/// `Cache Files Built`). A file built is then mapped, and counts in both.
+pub(crate) static MAPPED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static BUILT: AtomicU64 = AtomicU64::new(0);
+
+/// `MAPPED` and `BUILT` as they stand.
+pub(crate) fn files() -> (u64, u64) {
+    (MAPPED.load(Relaxed), BUILT.load(Relaxed))
+}
 
 fn current_stamp() -> String {
     // SAFETY: plain reads of the cluster's identity and its current timeline.
@@ -99,7 +111,10 @@ pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Se
     let mut last = None;
     for _ in 0..8 {
         match Segment::open(&path).map_err(|err| vanished(&path, err)) {
-            Ok(s) => return s,
+            Ok(s) => {
+                MAPPED.fetch_add(1, Relaxed);
+                return s;
+            }
             // none yet, or wiped meanwhile (a new cluster history's stamp, a file system cleanup;
             // a sweep never removes a directory a live transaction may use: `relfilenumber_in_use`)
             Err(err) if err.kind() == io::ErrorKind::NotFound => last = Some(step("open", err)),
@@ -114,13 +129,43 @@ pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Se
             }
         }
         match build(rel, e, &path) {
-            Ok(()) => continue, // renamed into place: open it
+            Ok(()) => {
+                BUILT.fetch_add(1, Relaxed);
+                continue; // renamed into place: open it
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => last = Some(err),
             Err(err) => fail("build", err),
         }
     }
     let last = last.map_or_else(String::new, |e| format!(", the last: {e}"));
     fail("build", io::Error::other(format!("8 attempts failed{last}")))
+}
+
+/// Reads `path` through (`bitbm25.prewarm`), so its pages are in the OS cache: `posix_fadvise`
+/// `WILLNEED` first where the platform has it (not macOS), then the bytes in 1 MB reads,
+/// interrupts checked between. Returns the bytes read.
+pub(crate) fn read_through(path: &Path) -> io::Result<u64> {
+    use std::io::Read;
+    let mut f = fs::File::open(path)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        }
+        const POSIX_FADV_WILLNEED: i32 = 3;
+        // SAFETY: an open file's descriptor; advice only.
+        unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, POSIX_FADV_WILLNEED) };
+    }
+    let mut buf = vec![0u8; 1 << 20];
+    let mut n = 0u64;
+    loop {
+        pgrx::check_for_interrupts();
+        match f.read(&mut buf)? {
+            0 => return Ok(n),
+            k => n += k as u64,
+        }
+    }
 }
 
 /// Writes a just-published segment's cache file, so that no first query builds it: copied from
@@ -265,7 +310,6 @@ fn relfilenumber_in_use(spc: pg_sys::Oid, relnum: u32) -> bool {
 /// At most once a minute per backend unless forced. Best effort: whatever it can't remove waits
 /// for the next sweep.
 pub(crate) fn sweep(rel: &PgRelation, incarnation: u64, keep: &[PathBuf], force: bool) {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     if !force && now.saturating_sub(LAST.load(Relaxed)) < 60 {

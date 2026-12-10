@@ -79,6 +79,7 @@ pub(crate) const ERROR_PAGES: &[(&str, &str)] = &[
     ("tinql-wildcard-in-range", include_str!("../docs/errors/tinql-wildcard-in-range.md")),
     ("tokenize-options-with-index", include_str!("../docs/errors/tokenize-options-with-index.md")),
     ("value-out-of-range", include_str!("../docs/errors/value-out-of-range.md")),
+    ("values-without-locations", include_str!("../docs/errors/values-without-locations.md")),
     ("weight-out-of-range", include_str!("../docs/errors/weight-out-of-range.md")),
 ];
 

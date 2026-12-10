@@ -1,0 +1,29 @@
+# bitbm25.prewarm
+
+## Signature
+
+```sql
+bitbm25.prewarm(index regclass, mode text DEFAULT 'cache') RETURNS bigint
+```
+
+VOLATILE, PARALLEL UNSAFE; EXECUTE revoked from PUBLIC.
+
+## Arguments
+
+- `index`: a bitbm25 index.
+- `mode`: `'cache'` makes every segment's cache file ready (building a missing one from the index's pages) and reads it through, so the operating system holds it; `'all'` also reads every block of the index into shared buffers, as `pg_prewarm` does.
+
+## Returns
+
+The bytes read: the cache files' sizes, plus `pg_relation_size(index)` with `'all'`. After a restart or a standby's promotion, a first query then maps its segments without building any (`EXPLAIN ANALYZE` shows `Cache Files Built: 0`).
+
+## Example
+
+```sql
+SELECT pg_size_pretty(bitbm25.prewarm('posts_body_idx'));
+SELECT bitbm25.prewarm('posts_body_idx', 'all');
+```
+
+## Errors
+
+`invalid-input` (a mode other than `'cache'` or `'all'`), `not-a-bitbm25-index` (also a partitioned index: prewarm each partition's), `permission-denied` (no `SELECT` on the table or the index's columns), `io-error` (a cache file that can't be written or read; one a concurrent `VACUUM` removed is skipped).

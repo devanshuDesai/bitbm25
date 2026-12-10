@@ -10,6 +10,7 @@ use bitbm25::{oracle, Analyzer, BuildOptions, Builder, Merge, Part};
 struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+static ALLOCS: AtomicUsize = AtomicUsize::new(0); // allocation calls (a realloc is one)
 static SERIAL: Mutex<()> = Mutex::new(());
 
 // SAFETY: forwards to System, counting bytes.
@@ -17,6 +18,7 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         let p = unsafe { System.alloc(l) };
         if !p.is_null() {
+            ALLOCS.fetch_add(1, Relaxed);
             let now = LIVE.fetch_add(l.size(), Relaxed) + l.size();
             PEAK.fetch_max(now, Relaxed);
         }
@@ -118,4 +120,22 @@ fn merge_heap_within_budget() {
     }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A leaf's TINQL parses with a few allocations a word (its token, its text, its term): every scan
+/// start parses its leaves, and every plan's estimate parses those its cache hasn't seen.
+#[test]
+fn tinql_leaf_parse_allocates_a_few_times_a_word() {
+    use bitbm25::{PositionGaps, Query, TinqlOptions};
+    let _one = SERIAL.lock().unwrap();
+    let (a, o) = (Analyzer::whitespace(), TinqlOptions::default());
+    for (text, words) in [("w1", 1), ("w25 w258 w26", 3), ("w232 OR w26737 OR w504 OR w52 OR w8191", 5)] {
+        let parse = || Query::parse_tin_leaf(&a, PositionGaps::Collapse, text, &o).unwrap();
+        drop(parse()); // (what is set up once, before counting)
+        let before = ALLOCS.load(Relaxed);
+        let q = parse();
+        let n = ALLOCS.load(Relaxed) - before;
+        drop(q);
+        assert!(n <= 4 * words + 2, "{text:?}: {n} allocations for {words} words");
+    }
 }

@@ -12,6 +12,7 @@
 - [How it stores and maintains the index](../README.md#how-it-stores-and-maintains-the-index): the README's "How it stores and maintains the index" section
 - [Index shape](../README.md#index-shape): the README's "Index shape" section
 - [Feature cost and switches](../README.md#feature-cost-and-switches): the README's "Feature cost and switches" section
+- [Execution and scale](../README.md#execution-and-scale): the README's "Execution and scale" section
 - [TINQL equivalents of tsquery operators](../README.md#tinql-equivalents-of-tsquery-operators): the README's "TINQL equivalents of tsquery operators" section
 - [For agents](../README.md#for-agents): the README's "For agents" section
 - [Documented differences](../README.md#documented-differences): the README's "Documented differences" section
@@ -40,6 +41,7 @@
 - [bitbm25.maybe_quote](functions/maybe_quote.md): `term` unchanged when TINQL reads it as one plain term of the same text; otherwise a quoted phrase with `\` before `" \ _ [ ]` (TIN's `tin.maybe_quote`)
 - [bitbm25.max_score](functions/max_score.md): The highest score of the relation's scoring policy among the rows its `==>` matches (snapshot-visible), the same for every row of an execution; `score / max_score` is in [0, 1]
 - [bitbm25.more_like_this](functions/more_like_this.md): A TINQL list `[w1^b1 ..]` of the document's best `tf × idf` terms on a field (ParadeDB's `more_like_this` options), for a `==>`; the jsonb form selects across fields
+- [bitbm25.prewarm](functions/prewarm.md): Makes an index's cache files ready and reads them through (`'all'`: its pages into shared buffers too), so a first query after a restart builds and reads nothing; returns the bytes read
 - [bitbm25.score](functions/score.md): The row's exact BM25 score for the `==>` on its table: the sum of the BM25 scores of the leaves the row satisfies, each with its own field's statistics (the whole index's, rows hidden by row-level security included)
 - [bitbm25.score_inspect](functions/score_inspect.md): The terms a `score` call with these options would score for the query on the field, and their weights, without scanning (stop words and dense terms elided with `dense_ratio`, then `term_add`/`term_replace`; under row-level security a term its density would decide is marked `hidden`)
 - [bitbm25.snippet](functions/snippet.md): The best fragment of the document, as pg_search's `pdb.snippet` (Tantivy's fragments): each mark scores `1/(1+df)` of its terms in the bound field (each term 1 in a standalone call, or under row-level security), fragments open where a token overflows the window, the highest score wins (ties to the earlier)
@@ -98,7 +100,7 @@
 - [reindex-required](errors/reindex-required.md): The index's stored format or options differ from what this version or its current options need
 - [replica-page-reused](errors/replica-page-reused.md): On a standby, replay recycled index pages a running query was reading
 - [score-option-conflict](errors/score-option-conflict.md): `term_add` with `term_replace`, or either while the scan's predicate holds `bitbm25.disjunction_max`
-- [score-option-not-constant](errors/score-option-not-constant.md): A `score` option that is neither a constant nor a `$n` parameter
+- [score-option-not-constant](errors/score-option-not-constant.md): A `score` option that varies by row (a column, a volatile function, a subquery)
 - [score-option-out-of-range](errors/score-option-out-of-range.md): A `score` call's `k1` outside [0, 10000], `b` outside [0, 1], or `dense_ratio` negative or not finite
 - [score-options-differ](errors/score-options-differ.md): Two `score` calls on one relation differ in `dense_ratio`, `term_add` or `term_replace` (only `k1` and `b` may differ)
 - [score-unbound](errors/score-unbound.md): A bitbm25
@@ -121,6 +123,7 @@
 - [tinql-wildcard-in-range](errors/tinql-wildcard-in-range.md): A wildcard in a bound of `A TO B`
 - [tokenize-options-with-index](errors/tokenize-options-with-index.md): `bitbm25.tokenize` got an index and analysis options together
 - [value-out-of-range](errors/value-out-of-range.md): A value is outside the range its kind holds
+- [values-without-locations](errors/values-without-locations.md): Covered values asked of a cursor whose search keeps no row locations: a bug in pg_bitbm25
 - [weight-out-of-range](errors/weight-out-of-range.md): A query weight is not finite or out of range
 
 ## Agent skill

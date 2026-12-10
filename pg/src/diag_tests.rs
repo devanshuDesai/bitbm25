@@ -30,6 +30,9 @@ mod unit {
             }
         }
         ids.extend(crate::diag::ENGINE_IDS.iter().map(|m| m.1.to_string()));
+        // an engine id reported as another (`internal`) may keep a page of its own, which the
+        // engine's message leads to: it is held to the same sections and index
+        ids.extend(crate::diag::ENGINE_IDS.iter().map(|m| m.0).filter(|id| root.join(format!("docs/errors/{id}.md")).exists()).map(str::to_string));
         assert!(ids.len() > 10, "found {ids:?}");
         let index = std::fs::read_to_string(root.join("docs/errors/README.md")).expect("docs/errors/README.md");
         for id in &ids {

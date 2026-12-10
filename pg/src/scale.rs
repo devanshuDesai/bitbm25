@@ -1,0 +1,96 @@
+//! Execution and scale (wave 4, Part A): the switches of the scan's heap access and planning,
+//! each off until the wave gate sets its default (plan ruling R3).
+
+use pgrx::pg_sys;
+
+pub(crate) static ENABLE_READ_STREAM: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
+pub(crate) static ENABLE_INDEX_ONLY: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
+pub(crate) static ENABLE_JOIN_LIMIT_HINT: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
+pub(crate) static ENABLE_PENDING_REUSE: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
+
+/// Tests: heap pages read all-visible (index-only output in a transaction, where VACUUM can't set a
+/// bit): 1 every page, 2 the even-numbered ones; 0 the visibility map's bits.
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) static TEST_ALL_VISIBLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Registers the settings, in `_PG_init`.
+pub(crate) fn register_gucs() {
+    pgrx::GucRegistry::define_bool_guc(
+        c"bitbm25.enable_read_stream",
+        c"Fetches a bitbm25 scan's heap rows through a read stream, its pages read ahead of the rows.",
+        c"Off: each row is fetched on its own as it is returned.",
+        &ENABLE_READ_STREAM,
+        pgrx::GucContext::Userset,
+        pgrx::GucFlags::default(),
+    );
+    pgrx::GucRegistry::define_bool_guc(
+        c"bitbm25.enable_index_only",
+        c"Returns covered columns from a bitbm25 index on all-visible heap pages, as an index-only scan does.",
+        c"Off: every row is fetched from the heap. Postgres's enable_indexonlyscan must be on too.",
+        &ENABLE_INDEX_ONLY,
+        pgrx::GucContext::Userset,
+        pgrx::GucFlags::default(),
+    );
+    pgrx::GucRegistry::define_bool_guc(
+        c"bitbm25.enable_join_limit_hint",
+        c"Sizes a bitbm25 ordered scan's first search by a LIMIT above inner joins on foreign keys.",
+        c"Off: below a join the scan's first search takes its default size.",
+        &ENABLE_JOIN_LIMIT_HINT,
+        pgrx::GucContext::Userset,
+        pgrx::GucFlags::default(),
+    );
+    pgrx::GucRegistry::define_bool_guc(
+        c"bitbm25.enable_pending_reuse",
+        c"Keeps a backend's segment of an index's pending rows across appends, building only the rows appended since.",
+        c"Off: the pending rows' segment is built again whenever rows are appended.",
+        &ENABLE_PENDING_REUSE,
+        pgrx::GucContext::Userset,
+        pgrx::GucFlags::default(),
+    );
+}
+
+/// `bitbm25.prewarm` (A9): every segment's cache file made ready (a missing one built from the
+/// pages, `cache::ensure`) and read through; with `mode` `'all'` also every block of the index's
+/// pages into shared buffers, as `pg_prewarm` reads them. Returns the bytes read. Needs `SELECT`
+/// on the table (or on the index's columns), as reading the index does.
+pub(crate) fn prewarm(index: pgrx::PgRelation, mode: &str) -> i64 {
+    let all = match mode {
+        "cache" => false,
+        "all" => true,
+        _ => crate::diag::Diag::new("invalid-input", pgrx::PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("bitbm25.prewarm's mode is 'cache' or 'all', not '{mode}'"))
+            .hint("Check the value the message names.")
+            .raise(),
+    };
+    let rel = crate::am::open_bitbm25_index(index.oid());
+    // SAFETY: an open index's pg_index row.
+    let nkeys = unsafe { (*(*rel.as_ptr()).rd_index).indnkeyatts };
+    crate::functions::require_select(&rel, &(1..=nkeys).collect::<Vec<i16>>());
+    let meta = crate::page::meta::read_meta(&rel);
+    let _ = crate::descriptor::read_descriptor(&rel, &meta); // refuses another analysis version
+    let m = crate::page::manifest::read_manifest(&rel, &meta);
+    let mut bytes = 0u64;
+    for e in &m.segments {
+        drop(crate::cache::ensure(&rel, meta.incarnation, e));
+        let path = crate::cache::segment_path(&rel, meta.incarnation, e);
+        match crate::cache::read_through(&path) {
+            Ok(n) => bytes += n,
+            // removed since `ensure` (a VACUUM merge retired the segment, its sweep the file):
+            // nothing a query will map
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => crate::diag::raise_io(&format!("read bitbm25 cache file {}", path.display()), err),
+        }
+    }
+    if all {
+        // SAFETY: the open index; each buffer released at once.
+        unsafe {
+            let blocks = pg_sys::RelationGetNumberOfBlocksInFork(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM);
+            for b in 0..blocks {
+                pgrx::check_for_interrupts();
+                let buf = pg_sys::ReadBufferExtended(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM, b, pg_sys::ReadBufferMode::RBM_NORMAL, std::ptr::null_mut());
+                pg_sys::ReleaseBuffer(buf);
+                bytes += pg_sys::BLCKSZ as u64;
+            }
+        }
+    }
+    bytes as i64
+}

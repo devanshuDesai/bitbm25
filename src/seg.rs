@@ -592,6 +592,15 @@ impl<'a> Postings<'a> {
         }
     }
 
+    /// The term's tf in row `row`: 0 where the row doesn't hold it.
+    pub(crate) fn tf_at(&self, row: usize) -> u32 {
+        let (b, bit) = ((row >> SHIFT) as u32, row & 63);
+        match self.block(b) {
+            Some((m, first)) if m >> bit & 1 == 1 => self.tf(if first == UNKNOWN { self.first(b) } else { first } + (m & ((1u64 << bit) - 1)).count_ones() as usize),
+            _ => 0,
+        }
+    }
+
     /// The tf of posting `i`.
     #[cfg_attr(feature = "prof", inline(never))]
     #[cfg_attr(not(feature = "prof"), inline)]

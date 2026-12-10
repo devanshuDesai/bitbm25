@@ -1,0 +1,92 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_pages s1_plan s2_delete s1_begin s1_open s1_fetch1 s2_vacuum s1_rest s1_commit
+step s1_pages: SELECT (ctid::text::point)[0] AS page_of_r, (SELECT max((ctid::text::point)[0]) FROM io WHERE id <= 10) AS last_page_of_top10 FROM io WHERE id = 50;
+page_of_r|last_page_of_top10
+---------+------------------
+        3|                 0
+(1 row)
+
+step s1_plan: EXPLAIN (COSTS OFF) SELECT id, i2 FROM io WHERE body ==> 'w1';
+QUERY PLAN                 
+---------------------------
+Custom Scan (bitbm25) on io
+  Index: io_idx            
+  Predicate: Leaf 0        
+  Output From Index: id, i2
+(4 rows)
+
+step s2_delete: DELETE FROM io WHERE id = 50;
+step s1_begin: BEGIN;
+step s1_open: DECLARE cur CURSOR FOR SELECT id, i2 FROM io WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC;
+step s1_fetch1: FETCH 1 FROM cur;
+id|i2
+--+--
+ 1| 1
+(1 row)
+
+step s2_vacuum: VACUUM (INDEX_CLEANUP ON) io;
+step s1_rest: FETCH ALL FROM cur;
+id|i2
+--+--
+ 2| 2
+ 3| 3
+ 4| 4
+ 5| 5
+ 6| 6
+ 7| 0
+ 8| 1
+ 9| 2
+10| 3
+11| 4
+12| 5
+13| 6
+14| 0
+15| 1
+16| 2
+17| 3
+18| 4
+19| 5
+20| 6
+21| 0
+22| 1
+23| 2
+24| 3
+25| 4
+26| 5
+27| 6
+28| 0
+29| 1
+30| 2
+31| 3
+32| 4
+33| 5
+34| 6
+35| 0
+36| 1
+37| 2
+38| 3
+39| 4
+40| 5
+41| 6
+42| 0
+43| 1
+44| 2
+45| 3
+46| 4
+47| 5
+48| 6
+49| 0
+51| 2
+52| 3
+53| 4
+54| 5
+55| 6
+56| 0
+57| 1
+58| 2
+59| 3
+60| 4
+(58 rows)
+
+step s1_commit: COMMIT;

@@ -352,6 +352,41 @@ Wall clock, one client: `title ==> 'x' OR body ==> 'x'` takes 1.8 ms on one inde
 columns and 3.9 s on two indexes (the matcher reads every row); a `LATERAL` top 3 for each of
 1,000 authors 15 ms.
 
+## Execution and scale
+
+`EXPLAIN (ANALYZE)` of a bitbm25 scan (rows, counts and aggregates) shows what the search and the
+heap did: `Segments`, `Segments Pruned`, `Blocks Scored`, `Blocks Skipped By Bound`, `Blocks
+Skipped By Filter`, `Rows Scored`, `Searches`, `Heap Fetches`, `Heap Pages`, `Cache Files Mapped`,
+`Cache Files Built` and `Pending Rows Searched`, typed in every format. They are counted only under
+`ANALYZE`. A role that may not see the table's statistics (row-level security, or no `SELECT` on
+the index's columns, `pg_stats`' rule) sees `Engine Counters: hidden (row-level security)` in place
+of the row and block counts.
+
+Four switches change how a scan reads the heap and how it is planned. Each is a `Userset` GUC, off
+by default this round:
+
+| Switch | What it does | Shown in `EXPLAIN` |
+|---|---|---|
+| `bitbm25.enable_read_stream` | Scans of heap tables that fetch rows in score order, or in the heap's order, read the rows' pages through Postgres' read stream (17+), the batch's blocks queued ahead, up to `effective_io_concurrency` (the tablespace's, where it sets one) at a time | `Heap Pages` |
+| `bitbm25.enable_index_only` | A scan whose outputs and filters are all covered columns of the index (exact types: integers, floats, `bool`, `uuid`, dates and timestamps, `numeric` with a typmod, `text` and `varchar` keywords, integer, date and timestamp ranges; not a plain `numeric` or `numrange`), with `ctid` read only as `score`'s or `score_bound`'s argument, returns them from the index for rows on all-visible pages, reading the heap only for the rest, as an index-only scan does | `Output From Index: ...`, `Heap Fetches` |
+| `bitbm25.enable_join_limit_hint` | A `LIMIT` above a join to tables reached through validated, enforced, non-deferrable foreign keys over `NOT NULL` columns (so each row joins exactly once) sizes the scan's first batch for the limit | `Join Limit Hint: n` |
+| `bitbm25.enable_pending_reuse` | A backend keeps the segment it built of an index's pending rows; after more inserts it builds only the rows appended since, while the list's head and the index are unchanged | `Pending Rows Searched` |
+
+`bitbm25.prewarm(index, mode => 'cache')` makes every segment's cache file ready (building a missing
+one from the index's pages) and reads it through, so the first query after a restart, a standby's
+promotion or a cache wipe maps its segments and builds none; `'all'` also reads the index's pages
+into shared buffers. `EXECUTE` is the superuser's to grant, as for `cache_bytes`, and the role
+also needs `SELECT` on each index's table. The statement below prewarms one database's indexes (the
+one it connects to); run it in each database that has bitbm25 indexes. At startup, from a script:
+
+```sh
+pg_ctl -D "$PGDATA" start -w &&
+psql -XAtc "SELECT bitbm25.prewarm(c.oid::regclass) FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE a.amname = 'bitbm25' AND c.relkind = 'i'"
+```
+
+The same statement can run from whatever else starts the server (a service unit's post-start step,
+a container's entrypoint) once it accepts connections.
+
 ## TINQL equivalents of tsquery operators
 
 | tsquery | TINQL |

@@ -9,6 +9,7 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [index-corrupted](index-corrupted.md) | XX001 / XX002 | A page of the index does not hold what its reference says: storage corruption, or a bug |
 | [index-settings-conflict](index-settings-conflict.md) | 42P08 | Two live bitbm25 indexes cover the same field with different analysis, k1 or b, so the planner can't pick one without changing scores |
 | [internal](internal.md) | XX000 | A state the extension never expects: a bug in pg_bitbm25 |
+| [values-without-locations](values-without-locations.md) | XX000 (reported as `internal`) | Covered values asked of a cursor whose search keeps no row locations: a bug in pg_bitbm25 |
 | [invalid-input](invalid-input.md) | 22023 | A value given to the engine is outside what it accepts, outside query text (for example engine_tuning) |
 | [io-error](io-error.md) | 58030 / 58P01 / 42501 / 53100 | A file the index uses outside its pages (cache files, build scratch files) could not be read or written: disk full, permissions, or removal underneath |
 | [metapage-full](metapage-full.md) | 54000 | Too many page claims of writers that died are still recorded on the metapage |
@@ -70,7 +71,7 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [snippet-option-invalid](snippet-option-invalid.md) | 22023 | A snippet function got max_num_chars below 1, a negative limit or offset, or an unknown sort_by |
 | [score-option-out-of-range](score-option-out-of-range.md) | 22023 | A `score` call's `k1` outside [0, 10000], `b` outside [0, 1], or `dense_ratio` negative or not finite |
 | [score-option-conflict](score-option-conflict.md) | 22023 | `term_add` with `term_replace`, or either while the scan's predicate holds `bitbm25.disjunction_max` |
-| [score-option-not-constant](score-option-not-constant.md) | 42601 | A `score` option that is neither a constant nor a `$n` parameter |
+| [score-option-not-constant](score-option-not-constant.md) | 42601 | A `score` option that varies by row (a column, a volatile function, a subquery) |
 | [score-options-differ](score-options-differ.md) | 42601 | Two `score` calls on one relation differ in `dense_ratio`, `term_add` or `term_replace` (only `k1` and `b` may differ) |
 | [mlt-terms-dropped](mlt-terms-dropped.md) | 01000 (NOTICE) | `more_like_this` dropped selected terms that no word of the document reproduces through the field's search analyzer |
 | [mlt-option-invalid](mlt-option-invalid.md) | 22023 | A `more_like_this` count is negative, a minimum is above its maximum, or `boost_factor` isn't a finite number of 0 or more |
