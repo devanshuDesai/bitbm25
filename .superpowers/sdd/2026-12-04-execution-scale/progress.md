@@ -779,3 +779,68 @@ Executor: inline, one session; tasks B1 and B5 only (lead ruling 14), then the i
   none. The library's `embedded://cc-cedict` count went from 1 to 0; `embedded://ipadic` and
   `embedded://ko-dic` are 1 each. `smoke.sh` on PG 18.7 passed, `lindera_zh` refused as before.
   The library is 151,994,032 bytes.
+
+
+## Part B (scan half), on wave4 (lead decision 14's B0 onwards)
+
+### B0: Pre-flight — merge of wave4 7262d7e (`be84bb4`)
+
+- `be84bb4` merges wave4 7262d7e (Part A, piece-es-a af70a49) into piece-es-b 479cb2f. Conflicts and
+  how each was resolved:
+  - `pg/src/scale.rs`: both parts register settings in one `register_gucs` — Part A's four
+    `enable_*` switches, then Part B's `build_summary_min_duration` and `enable_parallel_build` —
+    and Part A's `prewarm` stays below.
+  - `pg/src/scale_tests.rs`: both parts added the file. Part A's keeps the name; Part B's
+    build-half tests (B1, B5) move to `pg/src/scale_build_tests.rs`. No `pg_test` name is in both.
+  - `pg/README.md`, `pg/docs/llms.txt` (line 7's neighbourhood): both new sections, "Rebuilding
+    without downtime" then "Execution and scale", in that order in both files.
+  - The ledger: Part A's sections first, then Part B's.
+- Names re-checked on the merge: the 13 `bitbm25.*` settings are registered once each (no name
+  shared between the parts); no SQL function name is defined twice (`more_like_this`'s two
+  entries are its two overloads); Functions B's bound calls (`score_variant_bound`,
+  `max_score_bound`, `explain_score_bound`) are still rebound by Part A's planner (`plan.rs`'s
+  rebinding pass), and Part A's index-only output still takes only the default policy's plain
+  score (R8: a score that needs execution keeps the heap).
+- Suites on `be84bb4`, PG 18 (pgrx-w2, server 29318), under load averages of 55 to 137 and 11.8 GB of
+  swap:
+  - pgrx tests: 628 passed, 1 failed, in 12,439 s. The failure was the wall-clock bound
+    `scan::cost::tests::wide_at_least_estimates_quickly` (204 ms against 100 ms); its rerun passed.
+    The join tests of `query_shape_tests` ran 60 to 120 minutes each (the coordinator saw
+    `left_joins` at 91): a sample of two such backends put about 90% of their time in each test's
+    reference digest (a pg_temp SQL function per author×post pair, each seq-scanning the temp
+    table `pm`), none in a bitbm25 scan, and each test passed. The tests that create the same
+    tables waited behind them on its transaction's lock.
+  - Isolation, 10 specs: `facet_stale` failed once. Its count(DISTINCT) permutation reported 1 pass
+    and 2000 heap fetches against 2 and 0: the VACUUM had marked no page all-visible. The spec's
+    tables had autovacuum on, and an autoanalyze beside the VACUUM holds the horizon back.
+    `index_only.spec` turns autovacuum off for the same reason. `ea8abf9` turns it off for `fa` and
+    `fm`. The spec alone, then all 10, then the fixed spec passed.
+  - TAP, 27 files, 510 tests: 23 passed, 3 skipped (no `LEAD_PORT`), and `034_functions_notice`
+    failed twice the same way, an IPC::Run timeout at query 10. Its background psql had one 180 s
+    timer for the whole session (`BackgroundPsql` restarts it per query only after
+    `set_query_timer_restart`), and its 17 highlights of a 400 kB document took 251 s here.
+    `ea8abf9` restarts the timer per query; 034 then passed (11 tests).
+- PG 17 (server 29317), with `ea8abf9`, under load averages of 38 to 89:
+  - pgrx tests: 626 passed, 1 failed, in 6,077 s. The failure was the wall-clock bound
+    `query_shape_tests::pg_wide_at_least_plans_quickly` (planned in 8.5 s against 5 s); its rerun
+    passed.
+  - Isolation: 10 of 10.
+  - TAP, 27 files, 512 tests: 23 passed (034 among them), 3 skipped (no `LEAD_PORT`), and
+    `015_autovacuum` failed 1 of 3: autovacuum had run (`autovacuum_count` 1), but 3336 rows were
+    still pending. The setup's statements commit one by one, so autovacuum's first run can come
+    before the late rows. `e98c91e` polls the pending list until autovacuum, the only writer left,
+    flushes it; 015 then passed on 17 and on 18.
+- Engine `cargo test --no-fail-fast` (load averages 45 to 80): 481 passed, 5 failed, 1 ignored,
+  the 486 of Part A's run at cddd37d. The five are wall-clock bounds: `query::tests::wildcards`
+  (7.7 s against 2 s), `tests::pattern_limits` (7.2 s against 2 s),
+  `synonyms::many_rules_take_linear_time` (5.2 s against 3 s), `regex_matches` (10.8 s against
+  10 s), and `review::patterns_counted_before_compiling` (8.0 s against 5 s). The first plain run stopped
+  after the lib binary on the first two.
+  - Reruns, each binary alone on one thread: each of the five passed at least once.
+    `pattern_limits` took 2.2 to 2.6 s in four runs and 1.85 s in the fifth, which passed.
+  - The engine's source differs from 7262d7e only by D5's Lindera cfg lines and 16a7a39's tin
+    test. None of the five tests' paths is touched.
+  - Part A saw `wildcards` and `pattern_limits` fail the same way under loads of 28 to 51
+    (8b2a14e).
+- None of the pg failures is on a path the merge changed. Two are wall-clock bounds, and their
+  reruns passed. Three are races in tests that the load exposed, fixed in `ea8abf9` and `e98c91e`.
