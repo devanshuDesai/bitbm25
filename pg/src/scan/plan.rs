@@ -597,9 +597,11 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             // until Task 15's formula: a seq scan's cost plus cpu_operator_cost x 100 per row
             let all = (*rel).tuples.max(1.0);
             let lateral = if (*rel).lateral_relids.is_null() { std::ptr::null_mut() } else { pg_sys::get_baserel_parampathinfo(root, rel, (*rel).lateral_relids) };
-            add_path(rel, Private { mode: Mode::Matcher, ..base.clone() }, &built, std::ptr::null_mut(), all, (0.0, crate::scan::cost::matcher(rel)), lateral);
-            if lateral.is_null() {
-                add_partial_matcher(root, rel, Private { mode: Mode::Matcher, ..base }, &built);
+            let matcher = Private { mode: Mode::Matcher, ..base };
+            let partial = (lateral.is_null() && workers_possible(rel)).then(|| matcher.clone());
+            add_path(rel, matcher, &built, std::ptr::null_mut(), all, (0.0, crate::scan::cost::matcher(rel)), lateral);
+            if let Some(m) = partial {
+                add_partial_matcher(root, rel, m, &built);
             }
             return;
         }
@@ -607,7 +609,11 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         let lateral = if (*rel).lateral_relids.is_null() { std::ptr::null_mut() } else { pg_sys::get_baserel_parampathinfo(root, rel, (*rel).lateral_relids) };
         add_path(rel, base.clone(), &built, std::ptr::null_mut(), (*rel).rows, crate::scan::cost::row_scan(&est, false, -1, false), lateral);
         let ordered = supported_pathkeys(root, rel, index, &desc);
-        if let Some((keys, names, pathkeys)) = ordered.clone() {
+        // the partial paths' copy of the order, made only when a worker can be planned (planning
+        // pays nothing for them at bitbm25.max_parallel_workers = 0)
+        let partial = lateral.is_null() && workers_possible(rel);
+        let partial_order = if partial { ordered.clone() } else { None };
+        if let Some((keys, names, pathkeys)) = ordered {
             let k = limit_hint(root, &pathkeys);
             if k < 0 && (*root).limit_tuples > 0.0 {
                 warn(|| "the LIMIT can't stop the scan early here (a join, a lock, DISTINCT or a partial order sits between them)".into());
@@ -623,8 +629,8 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             let cost = crate::scan::cost::row_scan(&est, true, p.k, p.eightfold());
             add_path(rel, p, &built, pathkeys, (*rel).rows, cost, lateral);
         }
-        if lateral.is_null() {
-            add_partial_paths(root, rel, &base, &built, &est, ordered);
+        if partial {
+            add_partial_paths(root, rel, &base, &built, &est, partial_order);
         }
         if joined {
             param_paths(root, rel, index, &desc, op, &Private { scores: param_scores, ..base.clone() });
@@ -1209,6 +1215,14 @@ unsafe fn make_path(rel: *mut pg_sys::RelOptInfo, private: Private, built: &crat
     }
 }
 
+/// Whether a bitbm25 scan of `rel` could plan a worker: Postgres considers the relation for
+/// parallel query and `worker_cap()` allows one. False at the registered default
+/// (`bitbm25.max_parallel_workers = 0`), where the partial paths' preparation is skipped.
+unsafe fn workers_possible(rel: *mut pg_sys::RelOptInfo) -> bool {
+    // SAFETY: the planner's relation.
+    unsafe { (*rel).consider_parallel && crate::scale::worker_cap() > 0 }
+}
+
 /// Whether `rel` may have partial paths (spec §3 "Paths", R6, R14): Postgres considers it for
 /// parallel query, bitbm25 scans may have workers, the scan is expected to read at least
 /// `bitbm25.parallel_min_matches` matches (`matches`), no `max_score` is bound to it (a
@@ -1218,8 +1232,7 @@ unsafe fn make_path(rel: *mut pg_sys::RelOptInfo, private: Private, built: &crat
 unsafe fn may_be_partial(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, base: &Private, matches: f64) -> bool {
     // SAFETY: the planner's structures.
     unsafe {
-        (*rel).consider_parallel
-            && crate::scale::worker_cap() > 0
+        workers_possible(rel)
             && matches >= crate::scale::PARALLEL_MIN_MATCHES.get() as f64
             && !base.scores.max
             && (base.scores.is_empty()
