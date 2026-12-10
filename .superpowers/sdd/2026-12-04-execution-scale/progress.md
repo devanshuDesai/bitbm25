@@ -1200,3 +1200,51 @@ Executor: inline, one session; tasks B1 and B5 only (lead ruling 14), then the i
     count-or 1.0261, top10-and 1.0334, count-and 1.0516 (ab 3). In the README.
 - **Open item 4, the user's answer:** the markers ship `PARALLEL SAFE` unless D6's wall-clock
   planning-heavy or join workloads fail (plan decision 20); the README states their planning cost.
+
+
+## Part C: partitions and `partition_by` (worktree `bitbm25-esc`, branch `piece-es-c`)
+
+Cut from `origin/wave4` at `8ee419a` (Parts A and B merged and gated). Executor: inline
+(superpowers:executing-plans, test-driven: each task's tests written first and seen failing).
+PGRX_HOME `pgrx-w2` (servers 29317/29318), rustup's rustc 1.100.0 (0ef1bc386). Scripts in
+`/Volumes/ExternalData/esc-work/` (Part B's, pointed at this worktree, each waiting while
+`quiet.lock` exists or `/` has under 8 GB free); logs in `/Volumes/ExternalData/esc-logs/`.
+
+### C0: Pre-flight
+
+- **Merge:** `fe357ee` merges `origin/piece-es-c4` (`5e4507e`, C4 run early on its own branch from
+  `dfd62e6` and gated there, lead decision 18) with `--no-ff`; no conflicts (`ColumnData::range()`
+  had no other callers).
+- **Names re-checked** (all present at `fe357ee`): `set_rel_pathlist`, `bind_scores`, `is_score_of`,
+  `supported_pathkeys`, `limit_hint`, `LAST_PATHS` (scan/plan.rs); `score_bound` (sql.rs, scan/exec.rs,
+  scan/mod.rs); `score_bound_function`, `bitbm25_function`, `cached` (scan/mod.rs); `SCANS`,
+  `nearest` (scan/exec.rs); `register_gucs`; `merge_files`, `publish`, `merge_all`, `flush_all`,
+  `AddSegment`; `estimate`, `stats_visible`, `may_see_stats` (scan/cost.rs); `index_info`;
+  descriptor `VERSION` (4) and `fingerprint`; `target_segment_count`, `max_merged_segment_size`
+  (options.rs, build.rs, vacuum.rs); `pg_cmp` (src/value.rs, crate-private); `cleanup` (vacuum.rs,
+  `scale_tests`); `WORKERS_LAUNCHED` (build.rs); `check_built_with`; C4's `column_bounds`,
+  `segments_pruned`, `segment_keep`, `prepass`. Moved since the plan was written: the executor is
+  `scan/exec.rs` plus `scan/exec/parallel.rs`; Part B's build tests are in `scale_build_tests.rs`.
+  Not there yet (C2 and C3 add them): no `ec_childmembers` handling, no `find_all_inheritors` call.
+- **Lead decision 9, `global_unindexed_leaf_refused` re-checked against Postgres 17/18's DefineIndex:**
+  a non-unique partitioned index skips foreign-table partitions (at CREATE INDEX, ATTACH PARTITION
+  and CREATE FOREIGN TABLE .. PARTITION OF), so a foreign leaf without the index is constructible;
+  so is `CREATE INDEX ON ONLY` with one leaf left unattached. Unpruned, such a leaf meets C1's
+  `operator-without-index` at planning (the partition named); pruned, C3's `query-unsupported`
+  under `global` (the statistics would miss its rows). A handler-less FDW fails in Postgres's own
+  planning when not pruned, so the unpruned foreign case uses `file_fdw` (in pgrx-w2's 18.7 and
+  17 installs). The design holds; C3's test builds both leaves, pruned and unpruned.
+- **Descriptor pin (for C5's `descriptor_v4_unchanged`):** `CREATE TABLE t (id int, body text);
+  CREATE INDEX t_idx ON t USING bitbm25 (body)`, default options, read back through
+  `read_descriptor`: `BaseDescriptor::fingerprint()` = `0x525c366a122cf96f`; encoded bytes
+  `040000000100000001002c0000007374616e6461726420636173653d666f6c6420616363656e74733d666f6c64206d6178746f6b656e3d3235360000000002000000333333333333f33f000000000000e83f000000000000000000000000000000000000000000000000`
+  (a throwaway probe test run with C1's first RED pass, `c1-red18.log`, not committed).
+- **Engine `cargo test`** on `fe357ee` (`c0-engine.log`): 491 passed, 1 ignored (Part B's 487 and
+  C4's 4).
+- **pg suites** on `fe357ee` (a detached worktree of it, `bitbm25-esc-suite`, so the uncommitted C1
+  work stayed out), `/Volumes/ExternalData/esc-logs`:
+  - pg18 `./check.sh 18` (`c0-check18.log`): pgrx 647 of 647, isolation 10 of 10, TAP 28 files /
+    563 tests, `Result: PASS` (t/030, t/032, t/033 skipped: no `LEAD_PORT`).
+  - pg17 (`c0-check17.log`): pgrx 645 of 645, isolation 10 of 10, TAP 28 files / 563
+    tests, `Result: PASS`, the same three skipped.
+  - No timing failure.
