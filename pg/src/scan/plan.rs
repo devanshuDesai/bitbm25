@@ -598,12 +598,16 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             let all = (*rel).tuples.max(1.0);
             let lateral = if (*rel).lateral_relids.is_null() { std::ptr::null_mut() } else { pg_sys::get_baserel_parampathinfo(root, rel, (*rel).lateral_relids) };
             add_path(rel, Private { mode: Mode::Matcher, ..base.clone() }, &built, std::ptr::null_mut(), all, (0.0, crate::scan::cost::matcher(rel)), lateral);
+            if lateral.is_null() {
+                add_partial_matcher(root, rel, Private { mode: Mode::Matcher, ..base }, &built);
+            }
             return;
         }
         // a relation with lateral references: every path parameterized by at least them
         let lateral = if (*rel).lateral_relids.is_null() { std::ptr::null_mut() } else { pg_sys::get_baserel_parampathinfo(root, rel, (*rel).lateral_relids) };
         add_path(rel, base.clone(), &built, std::ptr::null_mut(), (*rel).rows, crate::scan::cost::row_scan(&est, false, -1, false), lateral);
-        if let Some((keys, names, pathkeys)) = supported_pathkeys(root, rel, index, &desc) {
+        let ordered = supported_pathkeys(root, rel, index, &desc);
+        if let Some((keys, names, pathkeys)) = ordered.clone() {
             let k = limit_hint(root, &pathkeys);
             if k < 0 && (*root).limit_tuples > 0.0 {
                 warn(|| "the LIMIT can't stop the scan early here (a join, a lock, DISTINCT or a partial order sits between them)".into());
@@ -618,6 +622,9 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             }
             let cost = crate::scan::cost::row_scan(&est, true, p.k, p.eightfold());
             add_path(rel, p, &built, pathkeys, (*rel).rows, cost, lateral);
+        }
+        if lateral.is_null() {
+            add_partial_paths(root, rel, &base, &built, &est, ordered);
         }
         if joined {
             param_paths(root, rel, index, &desc, op, &Private { scores: param_scores, ..base.clone() });
@@ -1158,7 +1165,15 @@ unsafe fn add_path(rel: *mut pg_sys::RelOptInfo, private: Private, built: &crate
 
 /// `add_path` with child paths (a multi-source plan's bitmap sources) in `custom_paths`.
 #[allow(clippy::too_many_arguments)]
-unsafe fn add_path_with(rel: *mut pg_sys::RelOptInfo, private: Private, built: &crate::scan::pred::Built, pathkeys: *mut pg_sys::List, rows: f64, (startup, total): (f64, f64), param: *mut pg_sys::ParamPathInfo, children: &[*mut pg_sys::Path]) {
+unsafe fn add_path_with(rel: *mut pg_sys::RelOptInfo, private: Private, built: &crate::scan::pred::Built, pathkeys: *mut pg_sys::List, rows: f64, cost: (f64, f64), param: *mut pg_sys::ParamPathInfo, children: &[*mut pg_sys::Path]) {
+    // SAFETY: a path made for `rel`, as Postgres's add_path takes it.
+    unsafe { pg_sys::add_path(rel, make_path(rel, private, built, pathkeys, rows, cost, param, children).cast()) }
+}
+
+/// A CustomPath of `rel` (not parallel-safe: palloc0's, so a serial scan never runs under a
+/// Gather, where its scores would be read in the leader).
+#[allow(clippy::too_many_arguments)]
+unsafe fn make_path(rel: *mut pg_sys::RelOptInfo, private: Private, built: &crate::scan::pred::Built, pathkeys: *mut pg_sys::List, rows: f64, (startup, total): (f64, f64), param: *mut pg_sys::ParamPathInfo, children: &[*mut pg_sys::Path]) -> *mut pg_sys::CustomPath {
     // SAFETY: a CustomPath made as makeNode makes it.
     unsafe {
         let p = pg_sys::palloc0(std::mem::size_of::<pg_sys::CustomPath>()).cast::<pg_sys::CustomPath>();
@@ -1189,7 +1204,142 @@ unsafe fn add_path_with(rel: *mut pg_sys::RelOptInfo, private: Private, built: &
         children.iter().for_each(|&x| c.push(x));
         (*p).custom_paths = c.into_pg();
         (*p).methods = if several { &raw const MULTI_PATH_METHODS } else { &raw const PATH_METHODS };
-        pg_sys::add_path(rel, p.cast());
+        p
+    }
+}
+
+/// Whether `rel` may have partial paths (spec §3 "Paths", R6, R14): Postgres considers it for
+/// parallel query, bitbm25 scans may have workers, the scan is expected to read at least
+/// `bitbm25.parallel_min_matches` matches (`matches`), no `max_score` is bound to it (a
+/// whole-relation computation each participant would repeat), and its bound calls, if any, are
+/// evaluated in the participants' scans: the relation is the query's only one and no upper node
+/// flattens them (`bound_call_flattened`).
+unsafe fn may_be_partial(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, base: &Private, matches: f64) -> bool {
+    // SAFETY: the planner's structures.
+    unsafe {
+        (*rel).consider_parallel
+            && crate::scale::worker_cap() > 0
+            && matches >= crate::scale::PARALLEL_MIN_MATCHES.get() as f64
+            && !base.scores.max
+            && (base.scores.is_empty()
+                || (pg_sys::bms_membership((*root).all_baserels) == pg_sys::BMS_Membership::BMS_SINGLETON && !bound_call_flattened(root, rel, &base.scores.keys)))
+    }
+}
+
+/// The partial paths of a single-index row scan (spec §3 "Paths"): the unordered scan, and the
+/// ordered one when the query's order is the scan's, each with `min(segments − 1,
+/// worker_cap())` workers, every participant claiming parts. Never parameterized (the caller
+/// offers none beside a parameterized plan). The relation's bound calls go into its target first
+/// (R6), so the participants' scans evaluate them and Gather carries their values.
+unsafe fn add_partial_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, base: &Private, built: &crate::scan::pred::Built, est: &crate::scan::cost::Estimate, ordered: Option<(Vec<SortKey>, Vec<String>, *mut pg_sys::List)>) {
+    // SAFETY: the planner's structures.
+    unsafe {
+        let workers = (est.segments as i32 - 1).min(crate::scale::worker_cap());
+        if workers < 1 || !may_be_partial(root, rel, base, est.matches) {
+            return;
+        }
+        bind_into_target(root, rel, &base.scores.keys);
+        let (startup, total, rows) = crate::scan::cost::partial_row_scan(est, false, -1, false, workers);
+        add_partial(rel, base.clone(), built, std::ptr::null_mut(), rows, (startup, total), workers);
+        if let Some((keys, names, pathkeys)) = ordered {
+            let mut p = Private { keys, key_names: names, k: limit_hint(root, &pathkeys), ..base.clone() };
+            p.first = crate::scan::cost::first_refill(est, p.k);
+            let (startup, total, rows) = crate::scan::cost::partial_row_scan(est, true, p.k, p.eightfold(), workers);
+            add_partial(rel, p, built, pathkeys, rows, (startup, total), workers);
+        }
+    }
+}
+
+/// A matcher scan's partial path (spec §3 "Matcher scans in parallel"): Postgres's parallel heap
+/// scan divides the heap's blocks, with `compute_parallel_worker`'s workers over its pages,
+/// capped by `worker_cap()`.
+unsafe fn add_partial_matcher(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, matcher: Private, built: &crate::scan::pred::Built) {
+    // SAFETY: the planner's structures.
+    unsafe {
+        if !may_be_partial(root, rel, &matcher, (*rel).tuples) {
+            return;
+        }
+        let workers = pg_sys::compute_parallel_worker(rel, (*rel).pages as f64, -1.0, pg_sys::max_parallel_workers_per_gather).min(crate::scale::worker_cap());
+        if workers < 1 {
+            return;
+        }
+        bind_into_target(root, rel, &matcher.scores.keys);
+        let (startup, total, rows) = crate::scan::cost::partial_matcher(rel, workers);
+        add_partial(rel, matcher, built, std::ptr::null_mut(), rows, (startup, total), workers);
+    }
+}
+
+/// Adds a parallel-aware, parallel-safe path with `workers` workers to `rel`'s partial paths.
+#[allow(clippy::too_many_arguments)]
+unsafe fn add_partial(rel: *mut pg_sys::RelOptInfo, private: Private, built: &crate::scan::pred::Built, pathkeys: *mut pg_sys::List, rows: f64, cost: (f64, f64), workers: i32) {
+    // SAFETY: a path made for `rel`, as Postgres's add_partial_path takes it.
+    unsafe {
+        let p = make_path(rel, private, built, pathkeys, rows, cost, std::ptr::null_mut(), &[]);
+        (*p).path.parallel_aware = true;
+        (*p).path.parallel_safe = true;
+        (*p).path.parallel_workers = workers;
+        pg_sys::add_partial_path(rel, p.cast());
+    }
+}
+
+/// `rel`'s bound scoring calls in `nodes` whose key is one of `keys`: what a scan answers from its
+/// own row (`score_bound`, `score_variant_bound`, `explain_score_bound`, `max_score_bound`).
+unsafe fn bound_calls(nodes: &[*mut pg_sys::Node], rel: *mut pg_sys::RelOptInfo, keys: &[i64]) -> Vec<*mut pg_sys::FuncExpr> {
+    let fns = [super::score_bound_function(), super::score_variant_bound_function(), super::explain_score_bound_function(), super::max_score_bound_function()];
+    // SAFETY: planner nodes; a bound call's second argument is its key, a constant.
+    unsafe {
+        ctid_calls(nodes, rel, false)
+            .into_iter()
+            .filter(|&f| {
+                let k = PgList::<pg_sys::Node>::from_pg((*f).args).get_ptr(1);
+                fns.contains(&Some((*f).funcid))
+                    && k.is_some_and(|k| tag(k) == pg_sys::NodeTag::T_Const && !(*k.cast::<pg_sys::Const>()).constisnull && keys.contains(&((*k.cast::<pg_sys::Const>()).constvalue.value() as i64)))
+            })
+            .collect()
+    }
+}
+
+/// R6: whether a bound call of `keys` would be evaluated above a Gather, in the leader, whose own
+/// scan never returned the row: the query has aggregates, GROUP BY, grouping sets, HAVING or
+/// window functions (`make_group_input_target` and `make_window_input_target` flatten every
+/// column they don't group, partition or order by into its Vars), or a target entry holding one
+/// is volatile, set-returning or costs more than 10 × cpu_operator_cost (`make_sort_input_target`
+/// postpones it above the sort).
+unsafe fn bound_call_flattened(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, keys: &[i64]) -> bool {
+    // SAFETY: the planner's query and target list.
+    unsafe {
+        let parse = (*root).parse;
+        if (*parse).hasAggs || (*parse).hasWindowFuncs || !(*parse).groupClause.is_null() || !(*parse).groupingSets.is_null() || !(*parse).havingQual.is_null() {
+            return true;
+        }
+        PgList::<pg_sys::TargetEntry>::from_pg((*root).processed_tlist).iter_ptr().any(|te| {
+            let e = (*te).expr.cast::<pg_sys::Node>();
+            if bound_calls(&[e], rel, keys).is_empty() {
+                return false;
+            }
+            let mut cost = pg_sys::QualCost::default();
+            pg_sys::cost_qual_eval_node(&mut cost, e, root);
+            pg_sys::contain_volatile_functions(e) || pg_sys::expression_returns_set(e) || cost.per_tuple > 10.0 * pg_sys::cpu_operator_cost
+        })
+    }
+}
+
+/// R6: each of the query's bound calls of `keys` becomes a column of `rel`'s target, evaluated
+/// by the scan's projection in whichever process runs the scan; above it, setrefs makes it a Var
+/// of the scan's (and the Gather's) output.
+unsafe fn bind_into_target(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, keys: &[i64]) {
+    if keys.is_empty() {
+        return;
+    }
+    // SAFETY: the planner's target list and the relation's target, extended as Postgres does.
+    unsafe {
+        let tlist: Vec<*mut pg_sys::Node> = PgList::<pg_sys::TargetEntry>::from_pg((*root).processed_tlist).iter_ptr().map(|te| (*te).expr.cast()).collect();
+        for call in bound_calls(&tlist, rel, keys) {
+            let target = (*rel).reltarget;
+            if !PgList::<pg_sys::Node>::from_pg((*target).exprs).iter_ptr().any(|e| pg_sys::equal(e.cast(), call.cast())) {
+                pg_sys::add_column_to_pathtarget(target, call.cast(), 0);
+            }
+        }
     }
 }
 

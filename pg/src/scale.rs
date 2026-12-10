@@ -1,6 +1,6 @@
 //! Execution and scale (wave 4): its settings and `bitbm25.prewarm`. Part A's switches of the scan's
 //! heap access and planning are each off until the wave gate sets its default (plan ruling R3);
-//! Part B's build settings.
+//! Part B's build and parallel scan settings.
 
 use pgrx::pg_sys;
 
@@ -16,6 +16,26 @@ pub(crate) static BUILD_SUMMARY_MIN_DURATION: pgrx::GucSetting<i32> = pgrx::GucS
 /// `bitbm25.enable_parallel_build`: on, a build uses the workers Postgres plans for it
 /// (`max_parallel_maintenance_workers`); off, it builds serially whatever was planned.
 pub(crate) static ENABLE_PARALLEL_BUILD: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(true);
+
+/// `bitbm25.max_parallel_workers`: the most workers a bitbm25 scan plans, under Postgres's
+/// `max_parallel_workers_per_gather`; -1 that setting alone. 0 (no parallel scans) until the wave
+/// gate decides (R33).
+pub(crate) static MAX_PARALLEL_WORKERS: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(0);
+
+/// `bitbm25.parallel_min_matches`: the fewest matches (a matcher scan: rows) a scan is expected to
+/// read for a parallel plan to be offered.
+pub(crate) static PARALLEL_MIN_MATCHES: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(100_000);
+
+/// The workers a bitbm25 scan may plan: `max_parallel_workers_per_gather`, capped by
+/// `bitbm25.max_parallel_workers` unless that is -1.
+pub(crate) fn worker_cap() -> i32 {
+    // SAFETY: a plain read of Postgres's setting.
+    let gather = unsafe { pg_sys::max_parallel_workers_per_gather };
+    match MAX_PARALLEL_WORKERS.get() {
+        -1 => gather,
+        n => n.min(gather),
+    }
+}
 
 /// Tests: heap pages read all-visible (index-only output in a transaction, where VACUUM can't set a
 /// bit): 1 every page, 2 the even-numbered ones; 0 the visibility map's bits.
@@ -65,6 +85,26 @@ pub(crate) fn register_gucs() {
         i32::MAX,
         pgrx::GucContext::Userset,
         pgrx::GucFlags::UNIT_MS,
+    );
+    pgrx::GucRegistry::define_int_guc(
+        c"bitbm25.max_parallel_workers",
+        c"Sets the most parallel workers a bitbm25 scan plans, under max_parallel_workers_per_gather.",
+        c"-1: max_parallel_workers_per_gather alone; 0: bitbm25 scans run serially.",
+        &MAX_PARALLEL_WORKERS,
+        -1,
+        1024,
+        pgrx::GucContext::Userset,
+        pgrx::GucFlags::default(),
+    );
+    pgrx::GucRegistry::define_int_guc(
+        c"bitbm25.parallel_min_matches",
+        c"Sets the fewest matches a bitbm25 scan is expected to read for a parallel plan to be offered.",
+        c"A matcher scan counts the table's rows.",
+        &PARALLEL_MIN_MATCHES,
+        0,
+        i32::MAX,
+        pgrx::GucContext::Userset,
+        pgrx::GucFlags::default(),
     );
     pgrx::GucRegistry::define_bool_guc(
         c"bitbm25.enable_parallel_build",

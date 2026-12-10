@@ -11,7 +11,7 @@ const OUTSIDE_QUALS_HINT: &str = "Use ==> in a WHERE clause on a column a bitbm2
 
 /// `text ==> text`: whether the text matches the query. It is answered only by a bitbm25 scan,
 /// which the planner hook makes the only plan for it; called anywhere else, it is an error.
-#[pg_operator(stable, parallel_unsafe)]
+#[pg_operator(stable, parallel_safe)]
 #[opname(==>)]
 fn bitbm25_match(_document: &str, _query: &str) -> bool {
     crate::diag::Diag::new("operator-without-index", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "==> can only be used with a bitbm25 index scan")
@@ -21,7 +21,7 @@ fn bitbm25_match(_document: &str, _query: &str) -> bool {
 
 /// `text[] ==> text`: an array of texts as one field (elements separated as the field's
 /// `position_gaps` says). Answered only by a bitbm25 scan, as `text ==> text`.
-#[pg_operator(stable, parallel_unsafe)]
+#[pg_operator(stable, parallel_safe)]
 #[opname(==>)]
 fn bitbm25_match_array(_document: pgrx::Array<&str>, _query: &str) -> bool {
     crate::diag::Diag::new("operator-without-index", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, "==> can only be used with a bitbm25 index scan")
@@ -135,7 +135,7 @@ mod bitbm25 {
 
     /// The row's exact BM25 score for the `==>` on its table; only valid in a bitbm25 scan, and NULL
     /// for a row rechecked after a concurrent update.
-    #[pg_extern(stable, parallel_unsafe)]
+    #[pg_extern(stable, parallel_safe)]
     fn score(tid: pg_sys::ItemPointerData) -> Option<f32> {
         crate::scan::exec::score(tid)
     }
@@ -144,7 +144,7 @@ mod bitbm25 {
     /// terms added or replaced. `dense_ratio` has no default, so a plain `score(ctid)` resolves to
     /// the one-argument form alone and its planning never expands five defaults (Lead decision 2:
     /// the defaults cost +11% of a top 10's planning instructions).
-    #[pg_extern(name = "score", stable, parallel_unsafe)]
+    #[pg_extern(name = "score", stable, parallel_safe)]
     fn score_options(
         tid: Option<pg_sys::ItemPointerData>,
         dense_ratio: Option<f32>,
@@ -161,33 +161,33 @@ mod bitbm25 {
 
     /// `bitbm25.score(t.ctid)` bound by the planner to the scan of `t` (key `k`): internal; the
     /// planner writes it in place of `score`, and EXPLAIN VERBOSE shows it.
-    #[pg_extern(stable, parallel_unsafe)]
+    #[pg_extern(stable, parallel_safe)]
     fn score_bound(tid: pg_sys::ItemPointerData, k: i64) -> Option<f32> {
         crate::scan::exec::score_bound(tid, k)
     }
 
     /// `bitbm25.score(t.ctid, <options>)` bound to the scan of `t` (key `k`), its options the
     /// scan's variant `v`: internal.
-    #[pg_extern(stable, parallel_unsafe)]
+    #[pg_extern(stable, parallel_safe)]
     fn score_variant_bound(tid: pg_sys::ItemPointerData, k: i64, v: i32) -> Option<f32> {
         crate::scan::exec::score_variant_bound(tid, k, v)
     }
 
     /// The highest score of the relation's scoring policy among the rows its `==>` matches.
-    #[pg_extern(stable, parallel_unsafe)]
+    #[pg_extern(stable, parallel_safe)]
     fn max_score(tid: pg_sys::ItemPointerData) -> Option<f32> {
         let _ = tid;
         crate::scan::exec::unbound_call("bitbm25.max_score")
     }
 
     /// `bitbm25.max_score(t.ctid)` bound to the scan of `t` (key `k`): internal.
-    #[pg_extern(stable, parallel_unsafe)]
+    #[pg_extern(stable, parallel_safe)]
     fn max_score_bound(tid: pg_sys::ItemPointerData, k: i64) -> Option<f32> {
         crate::scan::exec::max_score_bound(tid, k)
     }
 
     /// How the row's score adds up: each leaf's terms with their BM25 inputs and contributions.
-    #[pg_extern(stable, parallel_unsafe)]
+    #[pg_extern(stable, parallel_safe)]
     fn explain_score(tid: pg_sys::ItemPointerData) -> Option<pgrx::JsonB> {
         let _ = tid;
         crate::scan::exec::unbound_call("bitbm25.explain_score")
@@ -195,7 +195,7 @@ mod bitbm25 {
 
     /// `bitbm25.explain_score(t.ctid)` bound to the scan of `t` (key `k`), the policy of variant
     /// `v` (-1: the default policy): internal.
-    #[pg_extern(stable, parallel_unsafe)]
+    #[pg_extern(stable, parallel_safe)]
     fn explain_score_bound(tid: pg_sys::ItemPointerData, k: i64, v: i32) -> Option<pgrx::JsonB> {
         crate::scan::exec::explain_score_bound(tid, k, v)
     }
@@ -263,7 +263,7 @@ mod bitbm25 {
 
     /// A `==>`'s value for the current row of the scan with key `s` (leaf `i`): internal; the
     /// planner writes it in place of a `==>` the scan doesn't imply (ruling R1). NULL is UNKNOWN.
-    #[pg_extern(stable, parallel_unsafe)]
+    #[pg_extern(stable, parallel_safe)]
     fn leaf(s: i64, i: i32) -> Option<bool> {
         crate::scan::exec::leaf(s, i)
     }

@@ -605,6 +605,48 @@ pub(crate) fn row_scan(e: &Estimate, ordered: bool, k: i64, eightfold: bool) -> 
     (startup, startup + searches / limit_share(e, k) + e.matches * cpu_tuple + batched(e, e.matches))
 }
 
+/// Postgres's parallel divisor (`get_parallel_divisor`): the workers, and the leader's share of the
+/// work when it participates (1 − 0.3 per worker, none from four workers on).
+fn parallel_divisor(workers: i32) -> f64 {
+    // SAFETY: a plain read of Postgres's setting.
+    let leader = if unsafe { pg_sys::parallel_leader_participation } { (1.0 - 0.3 * workers as f64).max(0.0) } else { 0.0 };
+    workers as f64 + leader
+}
+
+/// (startup, total, rows) of one participant of a parallel row scan with `workers` workers (spec
+/// §3): `row_scan`'s, as Postgres prices a parallel index scan. The search's CPU (the parts each
+/// participant claims) and the per-row CPU are divided by the parallel divisor; the heap's reads
+/// are not, nor is opening the view, which each participant does. Ordered, a participant's
+/// startup is its share of the first pass, and a Limit's share is taken above the Gather Merge.
+pub(crate) fn partial_row_scan(e: &Estimate, ordered: bool, k: i64, eightfold: bool, workers: i32) -> (f64, f64, f64) {
+    // SAFETY: a plain read of the planner's cost GUC.
+    let cpu_tuple = unsafe { pg_sys::cpu_tuple_cost };
+    let d = parallel_divisor(workers);
+    let rows = (e.rows / d).round().max(1.0);
+    let open = e.segments * c_segment();
+    let search = (e.posting_blocks * c_block() + e.postings * c_row()) / d;
+    if !ordered {
+        return (open, open + search + e.matches * cpu_tuple / d + e.heap_in_order, rows);
+    }
+    let (read, refill) = if k > 0 { (bounded_rows(e, k), first_refill(e, k) as f64) } else { (e.matches, 10.0) };
+    let searches = search * (passes(read, refill, if eightfold { 8.0 } else { 2.0 }) - 1.0);
+    let startup = open + search;
+    (startup, startup + searches / limit_share(e, k) + e.matches * cpu_tuple / d + batched(e, e.matches), rows)
+}
+
+/// (startup, total, rows) of one participant of a parallel matcher scan with `workers` workers:
+/// `matcher`'s heap reads whole (Postgres's parallel heap scan divides its blocks, but prices
+/// their I/O undivided, as `cost_seqscan` does), its per-row CPU divided by the parallel divisor.
+pub(crate) unsafe fn partial_matcher(rel: *mut pg_sys::RelOptInfo, workers: i32) -> (f64, f64, f64) {
+    // SAFETY: the planner's relation and cost GUCs.
+    unsafe {
+        let d = parallel_divisor(workers);
+        let width = (*(*rel).reltarget).width.max(8) as f64;
+        let cpu = (*rel).tuples * pg_sys::cpu_tuple_cost + (*rel).tuples * width / 8.0 * pg_sys::cpu_operator_cost;
+        (0.0, (*rel).pages as f64 * pg_sys::seq_page_cost + cpu / d, ((*rel).tuples / d).round().max(1.0))
+    }
+}
+
 /// The share of an ordered scan's run a Limit of LIMIT + OFFSET k takes (k/rows), 1 with no LIMIT.
 fn limit_share(e: &Estimate, k: i64) -> f64 {
     if k > 0 { (k as f64 / e.rows.max(1.0)).min(1.0) } else { 1.0 }

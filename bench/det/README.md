@@ -33,6 +33,14 @@ With both fixed, the same group-by's spread fell to about ±0.1%.
   run-to-run spread is wider (about ±0.4%: the arena's first touches are page faults), so take
   medians of pairs. Load it after `fixseed`: `DYLD_INSERT_LIBRARIES=fixseed.dylib:detalloc.dylib`.
 - `ab.py`: runs an A/B pair through both.
+- `pidinstr.c`: `pidinstr <pid>` prints the instructions another process of the same user has retired
+  so far (`proc_pid_rusage`), read between a backend's statements.
+- `backend_ab.py`: an A/B pair of backends under running postmasters, for what `postgres --single`
+  can't show (parallel query's planning, which needs `max_parallel_workers_per_gather` above 0 and
+  `IsUnderPostmaster`). Each side's postmaster runs under `measure` with `fixseed` (its backends fork
+  from it: no ASLR, the same seeds); each run is one psql connection, counted by `pidinstr` before
+  and after a file's statements, less the median of an open file's runs:
+  `backend_ab.py REPS 'A <pg-dir> <data-dir> <port> [postgres args]' 'B ...' <workload.sql> <open.sql>`.
 
 ## Use
 
