@@ -270,8 +270,9 @@ pub(crate) fn index_info(index: PgRelation) -> pgrx::JsonB {
 /// `index_info`'s `partition_by` (spec §5): its columns, then each key range's bounds (key
 /// tuples: the first range has no lower, the last no upper) and the rows of the segments whose key
 /// bounds place them in it; `null_rows`, the NULL range's; `unplaced_rows`, those of segments
-/// whose bounds allow several ranges. The bounds are statistics of the rows: null under row-level
-/// security (R18), as `pg_stats` hides them. Null without the option.
+/// whose bounds allow several ranges. The bounds and the counts are statistics of the rows: null
+/// under row-level security (R18), as `pg_stats` hides the histogram, `null_frac` and the
+/// frequencies (the columns and the range count stay). Null without the option.
 fn partition_by_info(rel: &PgRelation, meta: &crate::page::meta::Meta, m: &crate::page::manifest::Manifest, d: &crate::descriptor::Descriptor, hidden: bool, column: &dyn Fn(i16) -> String) -> Value {
     if d.base.partition_by.is_empty() {
         return Value::Null;
@@ -292,16 +293,17 @@ fn partition_by_info(rel: &PgRelation, meta: &crate::page::meta::Meta, m: &crate
         }
     }
     let tuple = |cut: &[bitbm25::Value]| -> Value { if hidden { Value::Null } else { Value::Array(cut.iter().zip(&keys).map(|(v, k)| key_json(v, k.pg_type)).collect()) } };
+    let count_of = |n: u64| -> Value { if hidden { Value::Null } else { json!(n) } };
     let list: Vec<Value> = (0..count)
         .map(|i| {
             json!({
                 "lower": if i == 0 { Value::Null } else { tuple(&ranges.cuts[i - 1]) },
                 "upper": if i + 1 == count { Value::Null } else { tuple(&ranges.cuts[i]) },
-                "rows": rows[i],
+                "rows": count_of(rows[i]),
             })
         })
         .collect();
-    let mut p = json!({"columns": columns, "count": ranges.count, "ranges": list, "null_rows": rows[count], "unplaced_rows": unplaced});
+    let mut p = json!({"columns": columns, "count": ranges.count, "ranges": list, "null_rows": count_of(rows[count]), "unplaced_rows": count_of(unplaced)});
     if hidden {
         p["hidden"] = json!("row-level security");
     }

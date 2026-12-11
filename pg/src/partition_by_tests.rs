@@ -512,7 +512,9 @@ mod tests {
     }
 
     /// `index_info`'s ranges after per-range flushes: every row placed, the NULL keys apart;
-    /// under row-level security the cuts are hidden and the rows shown; without SELECT, refused.
+    /// under row-level security the cuts and every range's row counts are hidden (as `pg_stats`
+    /// hides `null_frac` and the frequencies), the columns and range count shown; without SELECT,
+    /// refused.
     #[pg_test]
     fn index_info_ranges() {
         uniform("ir", 6400);
@@ -538,12 +540,13 @@ mod tests {
         let f = fields("SELECT bitbm25.index_info('ir_idx'::regclass)");
         Spi::run("RESET ROLE").unwrap();
         assert_eq!(h["hidden"], json!("row-level security"), "{h}");
+        assert_eq!(h["columns"], json!(["tenant"]), "{h}");
+        assert_eq!(h["count"], p["count"], "{h}");
+        assert_eq!(h["ranges"].as_array().unwrap().len(), want.len(), "{h}");
         for r in h["ranges"].as_array().unwrap() {
-            assert!(r["lower"].is_null() && r["upper"].is_null(), "{h}");
+            assert!(r["lower"].is_null() && r["upper"].is_null() && r["rows"].is_null(), "{h}");
         }
-        let hidden_rows: Vec<u64> = h["ranges"].as_array().unwrap().iter().map(|r| r["rows"].as_u64().unwrap()).collect();
-        assert_eq!(hidden_rows, want, "{h}");
-        assert_eq!(h["null_rows"], json!(nulls), "{h}");
+        assert!(h["null_rows"].is_null() && h["unplaced_rows"].is_null(), "{h}");
         assert_eq!(f[0], "42501", "{f:?}");
     }
     /// A key of two columns: flushes and merges group segments by the first column's ranges

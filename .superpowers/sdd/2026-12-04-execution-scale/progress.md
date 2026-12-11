@@ -2015,3 +2015,32 @@ PGRX_HOME `pgrx-w2` (servers 29317/29318), rustup's rustc 1.100.0 (0ef1bc386). S
   12); two-field-order 0.9800 (the opens above), 1.0011, 0.9998, 1.0005; sparse 1.0042 (ab 12),
   1.0019, 1.0026, 1.0020, 1.0026. Not ruled here: whether the judged column stands on these is the
   lead's call (the fix touches planning only; the judged statements plan too, and gain).
+
+## Part D: operations and release (worktree `bitbm25-esd`, branch `piece-es-d`)
+
+Cut from `origin/wave4` c2fa63d (Parts A, B and C merged). D1, D2 Step 1, D4 Step 1 and D5 were
+done on `piece-es-b` (lead decisions 15, 16; their sections above). Here: D0, D2 Steps 2–3, D3 if
+D2 calls for it, D4 Steps 2–4, D5 rechecked, D6 staged (not run). Logs in
+`/Volumes/ExternalData/esd-logs/`; scripts in `/Volumes/ExternalData/esd-work/` (pgt.sh, check.sh,
+tap.sh, copied from esc-work with the worktree and log paths changed) and
+`/Volumes/ExternalData/gate-esd/`.
+
+### D0: security fix — `index_info`'s `partition_by` counts under row-level security (lead's request)
+
+- Finding (automated security review, via the lead): `inspect.rs` `partition_by_info` nulled the
+  range bounds under `hidden` (row-level security on the index's table) but still showed each
+  range's `rows`, `null_rows` and `unplaced_rows`. Postgres's rule is `pg_stats`: under active RLS
+  it hides `null_frac` and the histogram's frequencies; these counts are the same kind of
+  statistic about rows the policy may hide.
+- Fix: under `hidden`, each range's `rows`, `null_rows` and `unplaced_rows` are null; `columns`,
+  `count` and `"hidden": "row-level security"` stay. The segment-level `rows` and `excluded`
+  totals are left as they are: they follow `pg_class.reltuples`, which Postgres shows regardless
+  of RLS. `docs/functions/index_info.md` says so.
+- Test: `index_info_ranges` (`partition_by_tests.rs`): RLS on the table, the non-owner role
+  `bitbm25_irr` with SELECT, a `partition_by` index; every range's `rows`, `null_rows` and
+  `unplaced_rows` null, `columns` `["tenant"]`, `count` the owner's, as many ranges as the owner
+  sees. RED `d0-sec-red18.log` (the hidden view showed `"null_rows":100` and each range's rows);
+  GREEN `d0-sec-green18.log`, 1 of 1.
+- Ruling: `index_info_ranges`'s hidden half now asserts the counts null where it asserted them
+  equal to the owner's — the lead ruled the counts a statistic RLS hides (pg_stats' rule) — cost if
+  wrong: a role under RLS loses per-range counts it could read before (the owner still sees them).
