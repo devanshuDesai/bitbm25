@@ -2064,3 +2064,70 @@ tap.sh, copied from esc-work with the worktree and log paths changed) and
   - engine `cargo test` at f8d0db1 `d0-engine.log`: 494 passed, 0 failed, 1 ignored.
   - pg18 at f8d0db1 `d0-check18.log`: pgrx 697/697, isolation 10/10, TAP Files=29 Tests=581 PASS (the same three skips).
 - No timing failure in any of the three runs.
+
+### D2 Steps 2–3: the 30-minute write benchmark and the decision — D3 is called for
+
+- Run (the lead's go): `/Volumes/ExternalData/gate-esd/writes.sh d2`. It runs es-bench `bench.writes`
+  at its defaults (8 writers at 200 rows/s each, 8 readers, 30 minutes per phase, 500,000 rows,
+  batch 10, churn 0.1). The server is release 18.7 `gate-esd/pg-head` with pg_bitbm25 23b0ff7
+  (`setup.sh install head`, rustup 0ef1bc386), with a fresh data directory on port 29598.
+  - Settings: the wave gate's (`shared_buffers = 1GB`, `fsync = off`, `work_mem = 64MB`,
+    `maintenance_work_mem = 1GB`, jit off); autovacuum at Postgres's defaults, so merging is
+    VACUUM's only.
+  - It ran under `bench.lock`, with no `quiet.lock` and no other lock holder. The data directory
+    was removed afterwards.
+  - Logs: `esd-logs/writes-d2.json` (the dict, every 10-s window), `writes-d2.log`,
+    `writes-d2.server.log`, `writes-d2.machine`.
+  - A 15-s smoke ran first (`writes-smoke.json`: 20,000 rows, 2 writers, 2 readers).
+- Machine (`writes-d2.machine`, 10 cores):
+
+  | | time | load (1, 5, 15 min) | swap used / total | free memory | free on `/` |
+  |---|---|---|---|---|---|
+  | start | 00:45 | 4.41 / 6.13 / 5.93 | 14,320 / 15,360 MB | 49% | 21 GB |
+  | end | 01:46 | 34.88 / 73.76 / 61.71 | 14,633 / 15,360 MB | 51% | 20 GB |
+
+  - One minute after the run ended, the 1-minute load was 28 and falling. Spotlight (`mds` at
+    about 130%) and the user's two `f1bot` jobs ran throughout and were left alone.
+  - Most of the load was the benchmark's own: 16 clients, each with a backend, plus autovacuum, on
+    10 cores.
+- The dict (VACUUM-only merging):
+
+  | field | value |
+  |---|---|
+  | insert_p50_ms | 2.66 |
+  | insert_p99_ms | 182.3 |
+  | insert_p99_at_flush_ms | 759.4 |
+  | query_p50_ms | 0.261 |
+  | query_p99_ms | 290.0 |
+  | reference_query_p99_ms | 0.472 |
+  | query_p99_degradation | 612.75 |
+  | debt_max | 0.133 (`dead_percent_threshold` 0.2) |
+  | flushes | 86 (380 inserts at a flush, of 80,652) |
+  | queries / reference queries | 1,494,678 / 67,685,593 |
+  | segments_max | 24 (none unlisted) |
+  | vacuums | 4 |
+  | insert_rows_per_s achieved | 448 (1,600 offered) |
+  | build_s | 8.5 |
+
+  - Windows: 177; 175 of them have query p99 more than 10% over the reference. The median
+    window's p99 is 434 ms; the worst is 44.3 s (t = 950 s, 16 queries). No window's debt exceeds
+    0.2: the largest is 0.133.
+- **Decision** (spec §9, plan D2 Step 3, applied as written):
+  - `insert_p99_at_flush_ms > 10 × insert_p50_ms`: 759.4 > 26.6, which is **true** (286×).
+  - `query_p99_degradation > 0.10` in a window where debt exceeds `dead_percent_threshold`: no
+    window's debt exceeds 0.2, so this is false.
+  - So **D3 is called for** (`calls_for_d3`: `flush_spike` true, `degraded_under_debt` false).
+- What the numbers say beyond the rule:
+  - A flush runs inline in the inserting transaction (`pending::maybe_flush` → `flush_all`). The
+    spike at flush points is the flush itself, which a background merge doesn't move.
+  - The writers fell behind: 448 of the 1,600 rows a second offered.
+  - Queries fell 45× in throughput (830 against 37,600 a second) with no debt behind it. Each query
+    rebuilds the pending segment whole while `enable_pending_reuse` is off (it is registered off
+    until D6), the CPU is oversubscribed, and something held a query for 44 s.
+  - D3's rerun decides `background_merge`'s default by its own rule (R38). The query collapse is
+    for D6's `enable_pending_reuse` judgment and the README.
+- Ruling: the run uses the wave gate's server settings, `fsync = off` among them, with autovacuum on
+  at Postgres's defaults — the same settings as the gate's steady-insert workload; VACUUM must run
+  for VACUUM-only merging — cost if wrong: with fsync on, every commit pays a WAL flush, the median
+  insert rises, and the flush ratio falls (286× would need to drop under 10× to change the
+  decision).
