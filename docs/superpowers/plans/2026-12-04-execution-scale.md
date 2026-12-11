@@ -2154,3 +2154,18 @@ These override the plan text where they differ. Builders ledger each one they ap
     1.005, none over 2%. D6 times the planning-heavy and join workloads with the markers on; if
     either fails, B ships option (b), `bitbm25.parallel_markers(on boolean)` with the markers
     `UNSAFE`.
+21. **Part C's gate, the lead's ruling (2026-12-11).** The first run (8ee419a vs 2739145) failed
+    planning: 1.0072–1.0097 on all 11 files, about 3,100 instructions a statement. A bisect put it
+    in C2 (about 1,900: lists collected into new Vecs, a family Vec per base relation) and C6
+    (about 1,000: `stats_visible` read the column list before the table-level SELECT check); 831a23c
+    removes both with no change in behaviour (`estimates_with_a_column_grant` pins the column path).
+    Against the C4 merge, Part C's planning is now 0.9998–0.9999; three reruns against 8ee419a read
+    1.0001–1.0039 (planning) and 1.0010–1.0014 (REINDEX), both pass. Judged queries passed in the
+    first run (1.0015–1.0047) and in the reruns except one or two rows a run, a different row each
+    time: count-and-churned 1.0137 and 1.0055, two-field-order 1.0070, sparse 1.0145 and 1.0053. The
+    base side's own reading moved up to 1.3% between invocations of an unchanged build (swap full,
+    Spotlight at 270%), and `.open` setup runs jumped by about 10M; the three rows' single pairs,
+    measured again, read 0.9993–1.0042. The lead rules them noise and passes Part C. Those three rows
+    join D6's watch list, with bench_v2's fixseed-only rows of this gate (cleared by detalloc, at
+    most 1.0018): tin/near5, tin/near10-in-first100, tin/allof5-near10, tin/near5-chain-within30,
+    tin/slop2 (count and top10 where listed), qs-const/w0^=1/count and qs-cmp/w0/count.
