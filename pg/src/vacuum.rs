@@ -184,14 +184,20 @@ fn merge_all(index: &PgRelation) {
                 let live = live(run);
                 let parts = run.iter().map(|&i| view.parts[i].clone()).collect();
                 // (a run with no row left is dropped, not merged)
-                let Some((output, claims)) = (if live == 0 { Some((None, Vec::new())) } else { merge(index, &view.desc, parts, budget).map(|(e, c)| (Some(e), c)) }) else {
+                let Some((output, claims, tee)) = (if live == 0 { Some((None, Vec::new(), None)) } else { merge(index, &view.desc, parts, budget).map(|(e, c, t)| (Some(e), c, Some(t))) }) else {
                     skipped.insert(inputs);
                     continue;
                 };
                 count -= run.len() - usize::from(output.is_some());
                 injection_point(c"bitbm25-merge-before-swap");
-                let _guard = structure_lock(index, true).expect("waited for");
-                swap(index, Delta::ReplaceSegments { inputs, output, claims });
+                {
+                    let guard = structure_lock(index, true).expect("waited for");
+                    if let (Some(e), Some(tee)) = (&output, tee) {
+                        tee.install(index, e, &guard); // so no query builds it
+                    }
+                    swap(index, Delta::ReplaceSegments { inputs, output, claims });
+                }
+                injection_point(c"bitbm25-merge-after-swap");
                 merged = true;
             }
         }
@@ -220,11 +226,12 @@ fn merge_groups(view: &crate::view::View) -> Vec<Vec<usize>> {
     groups.into_values().chain(alone).collect()
 }
 
-/// One group merged into a new chain, written straight into claimed pages; None if the merge
-/// needs more memory than `budget` (the group waits, and its deleted rows with it).
+/// One group merged into a new chain, written straight into claimed pages and into a draft of its
+/// cache file (`cache::Tee`); None if the merge needs more memory than `budget` (the group waits,
+/// and its deleted rows with it).
 /// The merge runs under the index's current descriptor, so it ORs its inputs' impurity and
 /// records the current schema identity.
-fn merge(index: &PgRelation, desc: &crate::descriptor::Descriptor, parts: Vec<bitbm25::Part>, budget: usize) -> Option<(SegmentEntry, Vec<crate::page::alloc::Claim>)> {
+fn merge(index: &PgRelation, desc: &crate::descriptor::Descriptor, parts: Vec<bitbm25::Part>, budget: usize) -> Option<(SegmentEntry, Vec<crate::page::alloc::Claim>, crate::cache::Tee)> {
     fn raise<T>(e: std::io::Error) -> T {
         crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
     }
@@ -234,13 +241,15 @@ fn merge(index: &PgRelation, desc: &crate::descriptor::Descriptor, parts: Vec<bi
     }
     // SAFETY: the index's catalog row.
     let scratch = crate::build::scratch_dir(unsafe { (*(*index.as_ptr()).rd_rel).reltablespace });
-    let mut w = ChainWriter::new(index, Kind::Segment, new_chain_id(index), WriteMode::Shared);
-    let info = match merge.memory(budget).scratch(&scratch.0).interrupt(crate::diag::engine_interrupt).write_to(&mut w) {
+    let id = new_chain_id(index);
+    let mut tee = crate::cache::Tee::new(index, id);
+    let mut w = ChainWriter::new(index, Kind::Segment, id, WriteMode::Shared);
+    let info = match merge.memory(budget).scratch(&scratch.0).interrupt(crate::diag::engine_interrupt).write_to(&mut crate::cache::Teed(&mut w, &mut tee)) {
         Ok(info) => info,
         Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return None, // (it wrote nothing)
         Err(e) => raise(e),
     };
     let (chain, crc, claims) = w.finish().unwrap_or_else(raise);
     injection_point(c"bitbm25-merge-after-write");
-    Some((SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) }, claims))
+    Some((SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) }, claims, tee))
 }

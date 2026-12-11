@@ -319,16 +319,25 @@ the manifest, pending entries by their own CRC); stamps are the reuse check.
   either changes (a restored backup with a new timeline, PITR, promotion, `pg_rewind`), the whole
   cache is deleted before use. Within one history, the incarnation and chain id identify a
   segment's content exactly, and the header CRC in the name is a second check.
-- **Built on first use.** The first backend that needs a segment and finds no file:
+- **Written by the publisher** (lead decision 24). A build, a flush and a VACUUM merge write the
+  new segment's file from the bytes they hold (a build's segment file, a flush's buffer, a merge's
+  output teed as it streams into pages), under the structure lock and before the swap that
+  publishes the segment, after flushing their WAL (so the chain id the file names is durable). A
+  publisher that can't write the file logs it and publishes anyway.
+- **Built on first use** when there is no file (a wiped cache, a crash, a replica, a publisher's
+  failure). One backend builds it under a lock on the chain's first page; the others wait for it
+  under the wait event `Bitbm25CacheFileWait` (a cancel or `statement_timeout` ends the wait; a
+  builder that errors or exits leaves the lock to the next). The builder:
   1. copies its page chain, checking stamps, into a temporary file named with its pid and a random
      suffix;
   2. runs `verify` on the copy;
-  3. fsyncs it, then renames it into place.
+  3. makes it durable as Postgres makes its own files durable: `pg_fsync`, the rename into place,
+     the directory's sync (so `fsync` and `wal_sync_method` govern it; a failed sync leaves no file).
 
-  Concurrent builders race harmlessly, since the content is identical and the rename is atomic. A
-  rename or open that fails with "not found" builds the same segment again from its pages. Then every backend
-  maps the file (`Segment::open`), so the only in-memory copy is the OS page cache, shared by all
-  backends.
+  A rename or open that fails with "not found" builds the same segment again from its pages. Then
+  every backend maps the file (`Segment::open`), so the only in-memory copy is the OS page cache,
+  shared by all backends. Writing and syncing a file report the wait events
+  `Bitbm25CacheFileWrite` and `Bitbm25CacheFileSync`.
 - **Per-backend cache:** keys include the full relation locator, the incarnation, and the chain id.
   That covers opened segments, exclusions, and the pending list's in-memory segment (keyed
   by the pending list's head, tail and generation). Each scan reads the metapage and reuses whatever
@@ -338,7 +347,9 @@ the manifest, pending entries by their own CRC); stamps are the reuse check.
     pages.
   - A sweep, run at most once per backend per minute when it opens an index, does the same on
     replicas, and for dropped or rebuilt indexes. It removes final files whose segment is absent from
-    a fresh manifest, temporary files whose pid is no longer running, and directories whose
+    the manifest read again under the structure lock (publishers hold it from before their file
+    exists until their swap, so such a file is retired or orphaned by a publication that failed or
+    crashed), temporary files whose pid is no longer running, and directories whose
     relfilenumber or incarnation no longer exists.
   - A backend that still needs a removed file rebuilds it.
 - Cache files are neither WAL-logged nor meaningfully backed up. A base backup copies them, which is

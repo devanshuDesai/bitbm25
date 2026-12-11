@@ -167,9 +167,10 @@ pub(crate) fn maybe_flush(index: &PgRelation, pending: &PendingRef) {
 /// Flushes every entry up to the tail as it is now: a segment built from them and written to its
 /// own chain, then one manifest swap that adds it and moves the list's head past them (spec
 /// "Flushing"). With `partition_by`, one segment per key range the rows touch, in range order,
-/// all added by that one swap (execution-scale spec §5). Entries appended meanwhile stay pending.
+/// all added by that one swap (execution-scale spec §5). Each segment's cache file is written from
+/// its bytes before the swap, so no query builds it. Entries appended meanwhile stay pending.
 /// The caller holds the structure lock.
-pub(crate) fn flush_all(index: &PgRelation, _guard: &StructureGuard) {
+pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) {
     fn raise<T>(e: std::io::Error) -> T {
         crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
     }
@@ -202,7 +203,9 @@ pub(crate) fn flush_all(index: &PgRelation, _guard: &StructureGuard) {
         let info = b.write_to(&mut bytes).unwrap_or_else(raise);
         let (chain, crc, claimed) = write_exact(index, Kind::Segment, &bytes, || crate::inject::injection_point(c"bitbm25-flush-after-claim"));
         crate::inject::injection_point(c"bitbm25-flush-after-write");
-        segs.push(SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: claimed.pages.clone() });
+        let entry = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: claimed.pages.clone() };
+        crate::cache::seed(index, &entry, crate::cache::Source::Bytes(&bytes), guard);
+        segs.push(entry);
         claims.push(claimed);
     }
     crate::inject::injection_point(c"bitbm25-flush-ranges-before-swap");

@@ -29,7 +29,7 @@ use crate::ids::pack;
 use crate::inject::injection_point;
 use crate::row::OwnedRow;
 use crate::page::chain::{ChainWriter, WriteMode};
-use crate::page::manifest::{structure_lock, swap, Delta, SegmentEntry};
+use crate::page::manifest::{structure_lock, swap, Delta, SegmentEntry, StructureGuard};
 use crate::page::meta::new_chain_id;
 use crate::page::stamp::Kind;
 
@@ -565,10 +565,11 @@ fn finish(index: &PgRelation, state: &State, mem: usize, target: Option<u32>, ca
         injection_point(c"bitbm25-parallel-build-before-publish");
     }
     progress(PHASE_PUBLISH);
-    let _lock = structure_lock(index, true);
+    let guard = structure_lock(index, true).expect("waited for");
     for (path, seg) in &segs {
-        publish(index, path, seg);
+        publish(index, &guard, path, seg);
     }
+    drop(guard);
     summary(started, state.rows, &segs, workers);
 }
 
@@ -742,8 +743,9 @@ fn merge_files(state: &State, budget: usize, target: Option<u32>, cap: Option<u6
     segs
 }
 
-/// Copies a segment file into a new page chain and adds it to the manifest.
-pub(crate) fn publish(index: &PgRelation, path: &PathBuf, seg: &Segment) {
+/// Copies a segment file into a new page chain and adds it to the manifest, its cache file written
+/// from the same file first, so the first query maps it and builds nothing.
+pub(crate) fn publish(index: &PgRelation, guard: &StructureGuard, path: &PathBuf, seg: &Segment) {
     let id = new_chain_id(index);
     let mut w = ChainWriter::new(index, Kind::Segment, id, WriteMode::Shared);
     let mut f = File::open(path).unwrap_or_else(|e| crate::diag::raise_io(&format!("open {}", path.display()), e));
@@ -751,8 +753,8 @@ pub(crate) fn publish(index: &PgRelation, path: &PathBuf, seg: &Segment) {
     let (chain, crc, claims) = w.finish().unwrap_or_else(|e| crate::diag::raise_io("write a bitbm25 segment chain", e));
     let info = seg.info();
     let entry = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
-    swap(index, Delta::AddSegments { segs: vec![entry.clone()], flushed: None, claims });
-    crate::cache::seed(index, &entry, path); // the first query maps it, builds nothing
+    crate::cache::seed(index, &entry, crate::cache::Source::File(path), guard);
+    swap(index, Delta::AddSegments { segs: vec![entry], flushed: None, claims });
 }
 
 // ---- the parallel build (spec §2; rulings R15, R16) ----

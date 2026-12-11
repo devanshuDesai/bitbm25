@@ -344,8 +344,11 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
 
 - Everything is in the index's own pages, WAL-logged with Postgres's Generic WAL and full page
   images: crash recovery, streaming replicas, base backups and PITR work as for any index.
-- Each backend maps the index's segments from cache files under `$PGDATA/bitbm25_cache`, built on
-  first use from the pages and checked against them. Disk use is the index plus its cache.
+- Each backend maps the index's segments from cache files under `$PGDATA/bitbm25_cache`. Whoever
+  publishes a segment (a build, a flush, a VACUUM merge) writes its file first; a missing one is
+  built from the pages by the first backend that needs it, the others waiting for it (wait event
+  `Bitbm25CacheFileWait`). Files are synced as Postgres syncs its own (`fsync`,
+  `wal_sync_method`). Disk use is the index plus its cache.
 - Inserts append to a pending list. Queries search it like any other segment. Once it passes
   `max_mutable_segment_size` bytes or 16,384 rows, the inserting backend flushes it into a new
   segment.

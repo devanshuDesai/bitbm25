@@ -511,6 +511,13 @@ mod bitbm25 {
         hits.iter().map(|h| h.0.to_string()).collect::<Vec<_>>().join(",")
     }
 
+    /// This backend's cache files mapped and built so far (`cache::files`), as "mapped built".
+    #[pg_extern]
+    fn test_cache_files() -> String {
+        let (mapped, built) = crate::cache::files();
+        format!("{mapped} {built}")
+    }
+
     /// Sweeps the index's cache now.
     #[pg_extern]
     fn test_sweep(index: pg_sys::Oid) {
