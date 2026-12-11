@@ -2220,3 +2220,30 @@ These override the plan text where they differ. Builders ledger each one they ap
     the rerun (the per-query pending rebuild that reuse leaves, and the flush's analysis inside the
     inserting transaction) goes to the user. Those remedies, incremental pending parts, a shared
     pending segment and a background flush, go beyond §9.
+25. **D4's acceptance, option C, and D3's result (2026-12-11).**
+    - **D4.** D4's constants and fix Y (`beb076c`: under a known LIMIT k, the ordered path carries the
+      heap cost of k rows, through Postgres's `index_pages_fetched`) passed the instruction gate
+      (judged 0.9964–1.0012, planning 0.9987–1.0007, REINDEX 1.0000). Decision 12's acceptance did
+      not pass: 64 rows over 1.1×, against j3's 67.
+    - **Acceptance, amended.** At rpc 1.1 the bar stands for every row. At rpc 4 a row may exceed
+      it only when two things hold. First, the cost that makes the planner choose the slower plan
+      is heap pages priced as random reads (Postgres's own `index_pages_fetched` ×
+      `random_page_cost`, cause 3). Second, the same row chooses the fast plan at rpc 1.1. Each
+      such row is listed, and the README advises lowering `random_page_cost` on cached data, as
+      Postgres's docs do.
+    - **Option C.** For a generic `==> $1`, C keeps the unordered scan from going beneath a Sort or
+      WindowAgg when a pushed path already gives that order. It moves only generic plans: broad
+      prepared sorts and windows run in about 0.25× the time, narrow ones pay at most 0.57 ms
+      (1.27×), and rows over 1.1× fall from 64 to 47. C is built behind a Userset switch,
+      registered off until D6 (R3), which decides its default from the prep rows.
+    - **D3.** D3 (`piece-es-d3` `003929b`): cache files are written at publication, synced through
+      `pg_fsync` and a directory fsync, and each is built once, under a lock and a reported wait
+      event. On the rerun (`fsync = off`, 500k rows) no reader wrote a cache file. Slowdowns
+      against the readers-only phase went from 19.1×/3.5×/27.7×/6.7× (D2b's r3b, r4, r5, r6) to
+      10.1×/3.8×/10.7×/4.5×, and the longest stall at 8×8 with reuse on from 10.4 s to 2.2 s.
+      With `fsync = on` the slowdown was 5.6×; one 5.3-s stall matches the checkpoint's own sync.
+    - **What remains.** The per-query pending rebuild is most of reader CPU (43–91% of profiles),
+      and 0.5–2.9 s stalls remain near long flushes, VACUUMs and checkpoints. Before the user is
+      asked about building beyond §9, two things are measured. First, the in-design knobs: a
+      smaller `max_mutable_segment_size`, now that publication no longer stalls, with reuse on.
+      Second, the same write benchmark against pg_search, staged for D6.
