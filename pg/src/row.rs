@@ -133,7 +133,7 @@ unsafe fn stored_shape(a: *const pg_sys::ArrayType) -> bool {
 }
 
 /// A scalar datum of kind `kind` (Postgres type `t`) as a Value.
-unsafe fn scalar(d: pg_sys::Datum, t: pg_sys::Oid, kind: &ColumnKind) -> Value<'static> {
+pub(crate) unsafe fn scalar(d: pg_sys::Datum, t: pg_sys::Oid, kind: &ColumnKind) -> Value<'static> {
     // SAFETY: a datum of type `t`, which the descriptor resolved to `kind`.
     unsafe {
         match kind {

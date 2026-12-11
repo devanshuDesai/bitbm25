@@ -88,6 +88,7 @@
 - [option-invalid](errors/option-invalid.md): An index option was given a value outside its set, or options that don't combine (a stemmer with case_folding = 'preserve')
 - [option-unsupported](errors/option-unsupported.md): A TIN index option or value that pg_bitbm25 doesn't support yet
 - [parallel-build-restarted](errors/parallel-build-restarted.md): Informational (LOG): a parallel build met jsonb paths its pre-pass hadn't seen and ran again serially
+- [partition-by-invalid](errors/partition-by-invalid.md): `partition_by` names something that can't be a key: an unknown or repeated column, a text field, jsonb, an array or range column, or a keyword not under `COLLATE "C"`
 - [partition-statistics-mismatch](errors/partition-statistics-mismatch.md): Under `bitbm25.partition_statistics = global`, two partitions' indexes score a searched field with different analyzers, `k1` or `b`
 - [permission-denied](errors/permission-denied.md): The caller lacks `SELECT` on the index's table (or the columns read), or names a jsonb path under row-level security
 - [phrase-needs-positions](errors/phrase-needs-positions.md): A phrase or proximity query on an index built without positions

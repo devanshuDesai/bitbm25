@@ -215,6 +215,7 @@ Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
 | `score_stop_words` | comma-separated terms `score(ctid, dense_ratio => ..)` leaves out (stored terms, never analyzed; `ALTER INDEX ... SET` takes effect without a rebuild) | none |
 | `target_segment_count` | 1 to 4096: the segments a build makes (TIN's `initial_segment_count`, which is refused in its favour) and the fewest VACUUM's merges leave (TIN's `target_segment_count`) | unset: one built segment, merges as the engine's merge plan says |
 | `max_merged_segment_size` | kilobytes, at least 64: the most a merge's inputs may hold (TIN gives bytes: divide by 1024; an integer option in bytes would stop at 2 GB) | unset: no cap |
+| `partition_by` | covered single-valued columns, comma-separated (integer, float, numeric, boolean, date, timestamp, timestamptz, uuid, or a keyword column under `COLLATE "C"`): the build splits the segments into key ranges | none |
 
 The defaults are TIN's default analysis. After `ALTER INDEX ... SET` changes `k1`, `b` or an
 analysis option, queries fail with `run REINDEX after changing k1, b or analysis options` until the
@@ -224,6 +225,15 @@ takes effect at the next build or VACUUM, with no rebuild. A build into T segmen
 every 1/T of the planner's row estimate, then merges the files into T groups of about equal rows;
 an estimate far too high (run `ANALYZE`) can leave fewer, and `max_merged_segment_size` more,
 since no merge's inputs pass it. Results never depend on either option.
+
+`partition_by` (ParadeDB's option of that name) clusters the index by a key: the build splits the
+keys into `target_segment_count` ranges (else max(8, 2 × `max_parallel_workers_per_gather`)) of
+about equal rows, cut over `ANALYZE`'s statistics of a one-column key, else over a sample of 30,000
+keys, and writes one segment per range (more under `max_merged_segment_size`), keys with a NULL in
+a range of their own. A key holding more than a range's share stays whole in one range, so a range
+can hold more. The columns are part of the index's definition (changing them needs `REINDEX`);
+the cuts are the build's, and `bitbm25.index_info` shows them with each range's rows. Rows and
+scores never depend on it.
 
 `CREATE INDEX` and `REINDEX` use the parallel workers Postgres plans for them
 (`max_parallel_maintenance_workers`, or the table's `parallel_workers`): the leader and each worker

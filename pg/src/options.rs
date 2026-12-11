@@ -27,6 +27,8 @@ pub(crate) struct IndexOptions {
     pub(crate) target_segment_count: Option<u32>,
     /// `max_merged_segment_size`, in kB: the most bytes a merge's inputs may hold (ruling R27).
     pub(crate) max_merged_segment_kb: Option<u64>,
+    /// The `partition_by` option: column names, comma-separated, resolved at build (spec §5).
+    pub(crate) partition_by: Option<String>,
 }
 
 /// One text field's resolved settings: its opclass parameters over the index-level `WITH`
@@ -417,6 +419,7 @@ struct Raw {
     refused: [i32; 1],
     target_segment_count: i32,
     max_merged_segment_size: i32,
+    partition_by: i32,
     analysis: [i32; N],
     search: [i32; N],
 }
@@ -446,6 +449,7 @@ pub(crate) fn register() {
         string(c"engine_tuning", c"engine build knobs, for experiments", Some(c""), None);
         string(c"position_gaps", c"collapse or preserve", Some(c"collapse"), Some(check_gaps));
         string(c"order_field", c"the text column whose lengths order rows", None, None);
+        string(c"partition_by", c"the columns whose key ranges split the segments", None, None);
         pg_sys::add_bool_reloption(kind, c"positions".as_ptr(), c"store term positions (phrases need them)".as_ptr(), false, LOCK);
         // Takes the index out of planning with no rebuild (spec "Index choice"); reads may go on.
         pg_sys::add_bool_reloption(kind, c"retired".as_ptr(), c"leave this index out of planning".as_ptr(), false, pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE);
@@ -694,6 +698,7 @@ pub(crate) unsafe fn amoptions(reloptions: pg_sys::Datum, validate: bool) -> *mu
     }
     elts.push(elt(c"target_segment_count", RELOPT_TYPE_INT, offset_of!(Raw, target_segment_count)));
     elts.push(elt(c"max_merged_segment_size", RELOPT_TYPE_INT, offset_of!(Raw, max_merged_segment_size)));
+    elts.push(elt(c"partition_by", RELOPT_TYPE_STRING, offset_of!(Raw, partition_by)));
     for (i, o) in ANALYSIS.iter().enumerate() {
         elts.push(elt(o.name, RELOPT_TYPE_STRING, offset_of!(Raw, analysis) + 4 * i));
         elts.push(elt(o.search, RELOPT_TYPE_STRING, offset_of!(Raw, search) + 4 * i));
@@ -708,7 +713,7 @@ pub(crate) unsafe fn amoptions(reloptions: pg_sys::Datum, validate: bool) -> *mu
             let at = Clause { column: None };
             let string = |off: i32| (off != 0).then(|| unsafe { CStr::from_ptr(raw.cast::<c_char>().add(off as usize)) }.to_str().unwrap_or("\0"));
             // (engine_tuning and position_gaps have defaults, which aren't stored: not counted)
-            let others = [("order_field", string(r.order_field)), ("score_stop_words", string(r.score_stop_words))];
+            let others = [("order_field", string(r.order_field)), ("score_stop_words", string(r.score_stop_words)), ("partition_by", string(r.partition_by))];
             check_values(&w, &s, &others, 1, &at)?;
             resolve(&Picked::default().over(1, &w), &at)?;
             resolve(&Picked::default().over(1, &w).over(2, &s), &at).map(drop)
@@ -776,6 +781,7 @@ unsafe fn decode(raw: *const Raw) -> Result<IndexOptions, OptionError> {
         // (-1, unset, is the only value outside the ranges Postgres checked)
         target_segment_count: u32::try_from(r.target_segment_count).ok(),
         max_merged_segment_kb: u64::try_from(r.max_merged_segment_size).ok(),
+        partition_by: string(r.partition_by).filter(|s| !s.trim().is_empty()).map(str::to_string),
     })
 }
 

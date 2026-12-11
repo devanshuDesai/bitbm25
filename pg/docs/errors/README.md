@@ -19,6 +19,7 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [option-invalid](option-invalid.md) | 22023 | An index option was given a value outside its set, or options that don't combine (a stemmer with case_folding = 'preserve') |
 | [option-unsupported](option-unsupported.md) | 0A000 | A TIN index option or value that pg_bitbm25 doesn't support yet |
 | [parallel-build-restarted](parallel-build-restarted.md) | 00000 | Informational (LOG): a parallel build met jsonb paths its pre-pass hadn't seen and ran again serially |
+| [partition-by-invalid](partition-by-invalid.md) | 22023 | `partition_by` names something that can't be a key: an unknown or repeated column, a text field, jsonb, an array or range column, or a keyword not under `COLLATE "C"` |
 | [partition-statistics-mismatch](partition-statistics-mismatch.md) | 22023 | Under `bitbm25.partition_statistics = global`, the partitions' indexes score a field with different settings, so their statistics can't be summed |
 | [phrase-needs-positions](phrase-needs-positions.md) | 55000 | A phrase or proximity query on an index built without positions |
 | [query-canceled](query-canceled.md) | 57014 | The statement was canceled or timed out while the engine ran |

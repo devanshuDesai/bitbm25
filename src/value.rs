@@ -673,6 +673,16 @@ impl Value<'_> {
     }
 }
 
+impl Value<'_> {
+    /// SQL order of two non-NULL values of the same kind, as Postgres's default btree operators
+    /// give it: NaN equals NaN and sorts above every other float, numerics exact, keywords
+    /// bytewise (Postgres's order under `C`). None for NULL, for values of different kinds, and
+    /// for arrays. For a host that keeps its own order over values, such as key ranges.
+    pub fn pg_cmp(&self, other: &Value) -> Option<Ordering> {
+        pg_cmp(self, other)
+    }
+}
+
 /// SQL order of two non-NULL values of the same kind, as Postgres's default btree operators give
 /// it (the spec's frozen table): NaN equals NaN and sorts above every other float, `-0.0` equals
 /// `0.0`; numerics are exact, `-Infinity` < finite < `+Infinity` < `NaN`; keywords bytewise;

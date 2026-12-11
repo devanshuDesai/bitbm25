@@ -1551,3 +1551,92 @@ PGRX_HOME `pgrx-w2` (servers 29317/29318), rustup's rustc 1.100.0 (0ef1bc386). S
 - **GREEN** on pg18 (`sec-green18.log`): the `partition_tests` filter, 32 of 32 (C1–C3's 30 and
   these 2). Full pgrx suites: pg18 (`sec-all18.log`) 679 of 679, pg17 (`sec-all17.log`) 677 of
   677. No timing failure. No ruling: the tests are new and no assertion was changed.
+
+### C5: `partition_by`: option, descriptor, boundaries, routed builds
+
+- **Tests first** (`pg/src/partition_by_tests.rs`, new): the plan's eight, `partition_by_invalid`,
+  `partition_by_boundaries`, `partition_by_edges`, `partition_by_one_segment_per_range`,
+  `partition_by_equals_unclustered` (serial and parallel), `partition_by_default_ranges`,
+  `partition_by_fingerprint`, `descriptor_v4_unchanged`. The expected cuts were computed by hand
+  from the plan's cut rule: tenants `[2, 19, 61]` with rows `[8000, 2040, 5040, 4920]`; ids 1–100
+  in three ranges, `[35, 68]`. Scaffolding first so they compile (`Descriptor.ranges`, always
+  None; `Ranges` with a stub `range_of`; `build::BOUNDARY_SOURCE`).
+- **RED** on pg18 (`c5-red18.log`): 8 of 8 failed on `unrecognized parameter "partition_by"`
+  (`partition_by_invalid` on that message where `invalid value for index option` was expected).
+  `descriptor_v4_unchanged`'s first half, the pin, already passed (stored bytes and fingerprint
+  equal C0's), and it failed at its `partition_by` index.
+- Design:
+  - `options.rs`: `partition_by`, a string option registered with AccessExclusiveLock (as every
+    storage option), counted in the clause's stored bytes.
+  - `descriptor.rs`: `BaseDescriptor.partition_by` (index columns, resolved and checked by
+    `resolve_partition_by`; in the fingerprint only when non-empty, so every existing fingerprint
+    is unchanged), `Descriptor.ranges` (outside it). Version 5 writes the column list after the
+    base and the ranges after the paths (`count`, then each cut as `SortTuple::to_bytes` of its
+    key values, length-prefixed). A descriptor without the option is still written as version 4,
+    byte for byte; both versions are read. `Ranges::range_of` (binary search under `key_cmp`,
+    column by column `Value::pg_cmp`; any NULL → the NULL range, `count`) and `Ranges::place` (a
+    segment's one range from its key columns' `column_bounds`, None when they allow several).
+    `difference` names a changed `partition_by` in reindex-required's DETAIL.
+  - `build.rs`: the pre-pass reads the distribution from `pg_statistic` for a one-column key on a
+    plain column (`statistics_points`: each MCV at its frequency, each histogram bin's share of the
+    other non-NULL rows at its lower bound), else samples 30,000 keys (`Sample`, Algorithm R;
+    NULL keys left out, as they form their own range), and `boundaries` cuts them (`cuts_of`, the
+    plan's rule) into `target_segment_count` ranges, else max(8, 2 × `max_parallel_workers_per_gather`).
+    `State` holds one builder per range plus the NULL range's, each with the budget over the
+    builders, routes every row by its key (the converted row's key columns), names files
+    `[p<participant>-]r<range>-<n>.seg`, and `merge_files` merges each range's files apart (one
+    segment, or runs under `max_merged_segment_size`). Parallel participants decode the ranges
+    from the shared descriptor and route the same way; `participant_files` sorts by range.
+  - `src/value.rs`: `Value::pg_cmp`, public (R30).
+  - `inspect.rs`: `index_info`'s `partition_by` (below); `formats.descriptor` is the index's own
+    version.
+- Ruling: `partition_by_edges` writes its NULL keys with `CREATE TABLE pe AS SELECT .. CASE WHEN id %
+  10 = 0 THEN NULL ..` instead of `UPDATE pe SET tenant = NULL WHERE id % 10 = 0` — the build, in
+  the UPDATE's own transaction, indexes the old versions too (Postgres indexes tuples its own
+  transaction deleted, as recently dead), so the index held 22,000 rows and the test's 18,000
+  non-NULL rows were wrong (first run `c5-try18.log`: 20,000); the assertions are unchanged —
+  cost if wrong: none; the same keys, one version each.
+- Ruling: `row.rs`'s `scalar` is made `pub(crate)` (row.rs is outside C5's file list) — the
+  pre-pass converts the key columns alone with it, never detoasting a text body — cost if wrong:
+  none.
+- Ruling: `index_info`'s `partition_by` holds `columns`, `count`, `ranges` (the non-NULL ranges,
+  each `{lower, upper, rows}`), `null_rows` and `unplaced_rows`: beyond the plan's
+  `{columns, ranges: [{lower, upper, rows}]}`, `count` and the two row counts are added, and
+  `lower`/`upper` are arrays (a key tuple; the first range has no lower, the last no upper). A
+  segment's range comes from its key columns' bounds (`Ranges::place`): exact for a one-column
+  key; a segment the bounds can't place (a pending flush's before C6's per-range flushes, or a
+  multi-column key whose cut falls inside the segment's first-column bounds) is counted in
+  `unplaced_rows`, never put in a guessed range — cost if wrong: a reader of a multi-column key
+  sees unplaced rows where per-range counts were expected.
+- Ruling: a keyword key needs the C or POSIX collation itself (the existing `is_c_collation`
+  rule for keyword order), so a database whose default collation is C still needs
+  `COLLATE "C"` — cost if wrong: a refusal such a database could have done without.
+- Ruling: `partition_by`'s names are matched exactly after trimming spaces, as `order_field`'s
+  are, not folded as SQL identifiers — cost if wrong: `'Tenant'` doesn't find `tenant`.
+- Ruling: R26's row cut is off under `partition_by` (the ranges are the segments, and
+  `target_segment_count` is their count, as the plan says) — cost if wrong: none; a range's files
+  are merged into one segment either way.
+- Ruling: the key sample's random source is a fixed-seed SplitMix64, not Postgres's PRNG, so a
+  build over the same rows always cuts the same ranges (the parallel test compares them) — cost if
+  wrong: none for rows or scores.
+- Ruling: the statistics path puts each histogram bin's mass at its lower bound and reads
+  `pg_statistic` with no privilege check (the build runs as the table's owner; the cuts are shown
+  only under R18's rule) — cost if wrong: a cut off by up to one histogram bin.
+- Ruling: `boundaries` takes `(index, points, source)`, not the plan's `(heap, index, desc,
+  sample)` — the pre-pass reads the statistics first, since it must know before scanning whether
+  to sample — cost if wrong: none.
+- Ruling: `partition_by_one_segment_per_range`'s "each within the range (`column_bounds` inside
+  its cuts)" is checked through `index_info`: `unplaced_rows` 0 (every segment placed in one range
+  by its bounds) and each range's rows equal to the build without the cap — cost if wrong: none;
+  the placement is exactly that bounds check.
+- Ruling: assertions beyond the plan: `partition_by_invalid` also refuses a range column and a
+  column named twice, accepts two columns and the HINT's own form (`COLLATE "C"` on the index
+  column); `partition_by_default_ranges` also checks 6 workers → 12; `descriptor_v4_unchanged`
+  also pins C0's whole version-4 bytes and checks a version-5 index's cuts `[35, 68]` and its
+  round trip — cost if wrong: none.
+- Docs: `partition-by-invalid.md` (new; README, llms.txt and `ERROR_PAGES` rows),
+  `index_info.md` (`partition_by`), `pg/README.md` (the option's row and a paragraph).
+- **GREEN** on pg18 (`c5-green18.log`, then `c5-green18b.log` with the HINT's collation case): the
+  `partition_by_tests` filter, 8 of 8. Full suites: pgrx pg18 (`c5-all18.log`) 687 of 687, pg17
+  (`c5-all17.log`) 685 of 685; engine `cargo test` (`c5-engine.log`) 491 passed, 1 ignored (C0's
+  count: `pg_cmp`'s method adds no test). No timing failure. No TAP test in C5.

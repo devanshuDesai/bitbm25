@@ -67,6 +67,8 @@ pub(crate) struct BaseDescriptor {
     /// The settings of every jsonb text sub-field (the index-level options, resolved at build:
     /// jsonb columns take no opclass parameters); None without jsonb columns.
     pub(crate) json: Option<FieldDesc>,
+    /// The `partition_by` option resolved to index columns, in its order; empty without it.
+    pub(crate) partition_by: Vec<i16>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,12 +78,106 @@ pub(crate) struct Descriptor {
     /// an index with no text field.
     pub(crate) order_field: Option<u16>,
     pub(crate) paths: Vec<PathDesc>,
+    /// `partition_by`'s key ranges, chosen at build (outside the fingerprint, as `order_field`);
+    /// None without the option.
+    pub(crate) ranges: Option<Ranges>,
+}
+
+/// `partition_by`'s key ranges (spec §5): `count` ranges of non-NULL keys split at `cuts`
+/// (ascending key tuples, `count - 1` of them), then one more of keys with a NULL, last.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Ranges {
+    pub(crate) cuts: Vec<Vec<bitbm25::Value<'static>>>,
+    pub(crate) count: u16,
+}
+
+impl Ranges {
+    /// The range of `key` (one value per key column): the number of cuts at or below it in
+    /// Postgres's order, column by column, so a key equal to a cut belongs to the range above it;
+    /// a key with a NULL: the NULL range, `count`.
+    pub(crate) fn range_of(&self, key: &[bitbm25::Value]) -> u16 {
+        if key.iter().any(|v| matches!(v, bitbm25::Value::Null)) {
+            return self.count;
+        }
+        let n = self.cuts.partition_point(|c| key_cmp(c, key) != std::cmp::Ordering::Greater);
+        u16::try_from(n).expect("fewer cuts than ranges")
+    }
+
+    /// The one range every row of a segment lies in, from its key columns' bounds (one per key
+    /// column, in `partition_by`'s order); None when they allow more than one. A key column NULL
+    /// in every row puts every row in the NULL range; otherwise a NULL anywhere, or a cut whose
+    /// first column falls within the first column's bounds (where a later column decides), leaves
+    /// the segment unplaced. Exact for a one-column key: a segment inside one range is placed.
+    pub(crate) fn place(&self, bounds: &[bitbm25::ColumnBounds]) -> Option<u16> {
+        use std::cmp::Ordering::{Equal, Less};
+        if bounds.iter().any(|b| b.min_max.is_none() && b.nulls) {
+            return Some(self.count);
+        }
+        if bounds.iter().any(|b| b.nulls) {
+            return None;
+        }
+        let (min, max) = bounds.first()?.min_max.as_ref()?;
+        let single = bounds.len() == 1;
+        // cuts below every key, and cuts at or below the greatest
+        let lo = self.cuts.partition_point(|c| match c[0].pg_cmp(min) {
+            Some(Less) => true,
+            Some(Equal) => single,
+            _ => false,
+        });
+        let hi = self.cuts.partition_point(|c| matches!(c[0].pg_cmp(max), Some(Less | Equal)));
+        (lo == hi).then(|| u16::try_from(lo).expect("fewer cuts than ranges"))
+    }
+
+    fn encode(&self, w: &mut Out) {
+        w.u16(self.count);
+        w.u32(self.cuts.len() as u32);
+        for c in &self.cuts {
+            let t = bitbm25::SortTuple { keys: c.iter().cloned().map(bitbm25::SortValue::Value).collect(), id: 0 }.to_bytes();
+            w.u32(t.len() as u32);
+            w.0.extend_from_slice(&t);
+        }
+    }
+
+    fn decode(r: &mut In) -> Ranges {
+        let count = r.u16();
+        let cuts = (0..r.u32())
+            .map(|_| {
+                let n = r.u32() as usize;
+                let Some((b, rest)) = r.0.split_at_checked(n) else { corrupt("cut short".into()) };
+                r.0 = rest;
+                let t = bitbm25::SortTuple::from_bytes(b).unwrap_or_else(|e| corrupt(format!("a partition_by cut: {e}")));
+                t.keys
+                    .into_iter()
+                    .map(|k| match k {
+                        bitbm25::SortValue::Value(v) => v,
+                        bitbm25::SortValue::Score(_) => corrupt("a partition_by cut holds a score".into()),
+                    })
+                    .collect()
+            })
+            .collect();
+        Ranges { cuts, count }
+    }
+}
+
+/// Two key tuples in Postgres's order, column by column (`Value::pg_cmp`).
+pub(crate) fn key_cmp(a: &[bitbm25::Value], b: &[bitbm25::Value]) -> std::cmp::Ordering {
+    for (x, y) in a.iter().zip(b) {
+        match x.pg_cmp(y) {
+            Some(std::cmp::Ordering::Equal) => {}
+            Some(o) => return o,
+            None => Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("partition_by key values {x:?} and {y:?} have no order")).hint("This is a bug in pg_bitbm25; please report it.").raise(),
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 /// 2: the jsonb sub-fields' settings (`json`) replaced `json_analyzer`. 3: keyword arrays keep
 /// their NULL elements; numrange columns (kind tag 11). 4: a jsonb-only index holds its rows from
-/// before its first path (segments with no field and no column).
-pub(crate) const VERSION: u32 = 4;
+/// before its first path (segments with no field and no column). 5: `partition_by`'s columns and
+/// key ranges; written only by an index with the option, every other one stays version 4, byte
+/// for byte (`UNPARTITIONED`).
+pub(crate) const VERSION: u32 = 5;
+const UNPARTITIONED: u32 = 4;
 
 // ---- catalog resolution ----
 
@@ -226,6 +322,51 @@ impl FieldDesc {
     }
 }
 
+/// `partition_by`'s index columns (spec §5): covered, single-valued scalar columns ordered as
+/// Postgres orders them (a keyword under C or POSIX only), each named once; else
+/// partition-by-invalid, naming the column and what it is.
+fn resolve_partition_by(want: &str, names: &[String], fields: &[FieldDesc], columns: &[ColumnDesc], json_columns: &[i16]) -> Vec<i16> {
+    const TAKES: &str = "partition_by takes covered single-valued scalar columns: integer, float, numeric, boolean, date, timestamp, timestamptz, uuid, or a keyword column under COLLATE \"C\" or \"POSIX\".";
+    let bad = |detail: String, hint: String| -> ! {
+        Diag::new("partition-by-invalid", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("invalid value for index option \"partition_by\": \"{want}\"")).detail(detail).hint(hint).raise()
+    };
+    let mut out = Vec::new();
+    for name in want.split(',').map(str::trim) {
+        let Some(i) = names.iter().position(|n| n == name) else { bad(format!("The index has no column \"{name}\"."), TAKES.into()) };
+        let column = i16::try_from(i + 1).expect("index columns fit i16");
+        if out.contains(&column) {
+            bad(format!("Column \"{name}\" is named twice."), TAKES.into());
+        }
+        if fields.iter().any(|f| f.column == column) {
+            bad(format!("Column \"{name}\" is a text field."), TAKES.into());
+        }
+        if json_columns.contains(&column) {
+            bad(format!("Column \"{name}\" is jsonb."), TAKES.into());
+        }
+        let Some(c) = columns.iter().find(|c| c.column == column) else { bad(format!("Column \"{name}\" is not a covered column."), TAKES.into()) };
+        if c.multi {
+            bad(format!("Column \"{name}\" holds arrays ({}).", type_name(c.pg_type, c.typmod)), TAKES.into());
+        }
+        match &c.kind {
+            ColumnKind::Range(_) => bad(format!("Column \"{name}\" is a range ({}).", type_name(c.pg_type, c.typmod)), TAKES.into()),
+            ColumnKind::Keyword if !crate::scan::pred::is_c_collation(c.collation) => {
+                // SAFETY: a catalog lookup returning a palloc'd name, or NULL.
+                let coll = unsafe {
+                    let n = pg_sys::get_collation_name(c.collation);
+                    if n.is_null() { "default".to_string() } else { CStr::from_ptr(n).to_string_lossy().into_owned() }
+                };
+                bad(
+                    format!("Column \"{name}\" is a keyword under collation \"{coll}\", whose order isn't bytewise."),
+                    format!("Index it with COLLATE \"C\" (or \"POSIX\"), as in ({name} COLLATE \"C\" bitbm25_keyword_ops): key ranges follow Postgres's order, which only those collations give bytewise."),
+                )
+            }
+            _ => {}
+        }
+        out.push(column);
+    }
+    out
+}
+
 impl BaseDescriptor {
     /// Resolves an index's definition: one field per text column, one column per keyword or
     /// typed column, and the jsonb columns (refusing what bitbm25 can't cover).
@@ -273,9 +414,10 @@ impl BaseDescriptor {
                 None => refuse("option-invalid", format!("invalid value for index option \"order_field\": \"{want}\""), format!("Name one of the index's text columns: {}.", fields.iter().map(|f| names[f.column as usize - 1].as_str()).collect::<Vec<_>>().join(", "))),
             }
         });
+        let partition_by = o.partition_by.as_deref().map_or_else(Vec::new, |want| resolve_partition_by(want, &names, &fields, &columns, &json_columns));
         let indexes_every_row = !columns.is_empty() || !json_columns.is_empty();
         let json = (!json_columns.is_empty()).then(|| FieldDesc::resolve(index, 0));
-        BaseDescriptor { fields, columns, json_columns, order_option, tuning: o.tuning, indexes_every_row, json }
+        BaseDescriptor { fields, columns, json_columns, order_option, tuning: o.tuning, indexes_every_row, json, partition_by }
     }
 
     /// The base fingerprint: FNV-1a 64 over the encoding (std has no stable hash).
@@ -311,9 +453,16 @@ impl BaseDescriptor {
         if let Some(f) = &self.json {
             f.encode(&mut w);
         }
+        // (only when given: every other index's fingerprint and bytes are as before it existed)
+        if !self.partition_by.is_empty() {
+            w.u32(self.partition_by.len() as u32);
+            for &c in &self.partition_by {
+                w.i16(c);
+            }
+        }
     }
 
-    fn decode(r: &mut In) -> BaseDescriptor {
+    fn decode(r: &mut In, version: u32) -> BaseDescriptor {
         let fields = (0..r.u32()).map(|_| FieldDesc::decode(r)).collect();
         let columns = (0..r.u32())
             .map(|_| ColumnDesc {
@@ -330,7 +479,8 @@ impl BaseDescriptor {
         let tuning = r.str();
         let indexes_every_row = r.u8() != 0;
         let json = (r.u8() != 0).then(|| FieldDesc::decode(r));
-        BaseDescriptor { fields, columns, json_columns, order_option, tuning, indexes_every_row, json }
+        let partition_by = if version == UNPARTITIONED { Vec::new() } else { (0..r.u32()).map(|_| r.i16()).collect() };
+        BaseDescriptor { fields, columns, json_columns, order_option, tuning, indexes_every_row, json, partition_by }
     }
 }
 
@@ -383,9 +533,19 @@ impl Descriptor {
         SchemaId { base: self.base.fingerprint(), paths: self.paths.len() as u32 }
     }
 
+    /// The version this descriptor is written in: 5 with `partition_by`, else 4.
+    pub(crate) fn version(&self) -> u32 {
+        if self.base.partition_by.is_empty() && self.ranges.is_none() { UNPARTITIONED } else { VERSION }
+    }
+
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut o = Vec::new();
-        Out(&mut o).u32(VERSION);
+        let version = self.version();
+        Out(&mut o).u32(version);
+        if version != UNPARTITIONED && self.base.partition_by.is_empty() {
+            // ranges without columns: nothing reads them; a bug if ever written
+            Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "a bitbm25 descriptor with key ranges and no partition_by columns".to_string()).hint("This is a bug in pg_bitbm25; please report it.").raise();
+        }
         self.base.encode(&mut o);
         let mut w = Out(&mut o);
         w.i16(self.order_field.map_or(-1, |f| f as i16));
@@ -398,16 +558,22 @@ impl Descriptor {
             }
             w.u8(p.kind as u8);
         }
+        if version != UNPARTITIONED {
+            w.u8(self.ranges.is_some() as u8);
+            if let Some(r) = &self.ranges {
+                r.encode(&mut w);
+            }
+        }
         o
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Descriptor {
         let mut r = In(bytes);
         let version = r.u32();
-        if version != VERSION {
+        if version != VERSION && version != UNPARTITIONED {
             crate::view::reindex_needed();
         }
-        let base = BaseDescriptor::decode(&mut r);
+        let base = BaseDescriptor::decode(&mut r, version);
         let order_field = u16::try_from(r.i16()).ok();
         let paths = (0..r.u32())
             .map(|_| {
@@ -421,10 +587,11 @@ impl Descriptor {
                 PathDesc { column, path, kind }
             })
             .collect();
+        let ranges = (version != UNPARTITIONED && r.u8() != 0).then(|| Ranges::decode(&mut r));
         if !r.0.is_empty() {
             corrupt(format!("{} bytes past its end", r.0.len()));
         }
-        Descriptor { base, order_field, paths }
+        Descriptor { base, order_field, paths, ranges }
     }
 
     /// Appends the paths not present yet, in the order given, until it holds
@@ -543,6 +710,9 @@ impl Out<'_> {
     fn i16(&mut self, v: i16) {
         self.0.extend_from_slice(&v.to_le_bytes())
     }
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes())
+    }
     fn u32(&mut self, v: u32) {
         self.0.extend_from_slice(&v.to_le_bytes())
     }
@@ -567,6 +737,9 @@ impl In<'_> {
     }
     fn i16(&mut self) -> i16 {
         i16::from_le_bytes(self.take())
+    }
+    fn u16(&mut self) -> u16 {
+        u16::from_le_bytes(self.take())
     }
     fn u32(&mut self) -> u32 {
         u32::from_le_bytes(self.take())
@@ -641,7 +814,7 @@ pub(crate) fn fresh(index: &PgRelation) -> Descriptor {
         Some(col) => base.fields.iter().position(|f| f.column == col).map(|i| i as u16),
         None => (!base.fields.is_empty()).then_some(0),
     };
-    Descriptor { base, order_field, paths: Vec::new() }
+    Descriptor { base, order_field, paths: Vec::new(), ranges: None }
 }
 
 /// Publishes `d` as the index's descriptor: a new chain, swapped in with the manifest (spec "The
@@ -714,6 +887,9 @@ pub(crate) fn difference(built: &BaseDescriptor, now: &BaseDescriptor) -> String
     }
     if built.order_option != now.order_option {
         return "The order_field option changed since the build.".to_string();
+    }
+    if built.partition_by != now.partition_by {
+        return "The partition_by option changed since the build.".to_string();
     }
     "The index's definition or options changed since it was built.".to_string()
 }

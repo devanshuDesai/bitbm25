@@ -7,6 +7,10 @@
 //! leader and each worker run the build callback over a shared parallel heap scan, each writing its
 //! files `p<participant>-<n>.seg` into the leader's scratch directory (ruling R15); the leader then
 //! merges every participant's files and publishes once, as a serial build does.
+//!
+//! With `partition_by` (execution-scale spec §5) the pre-pass chooses key ranges, and every
+//! participant routes each row to its range's builder (files `[p<participant>-]r<range>-<n>.seg`);
+//! each range's files are merged apart, so no segment spans two ranges.
 
 use std::ffi::c_char;
 use std::fs::File;
@@ -20,7 +24,7 @@ use bitbm25::{BuildOptions, Builder, Merge, Part, Segment};
 use pgrx::prelude::*;
 use pgrx::{PgMemoryContexts, PgRelation};
 
-use crate::descriptor::{Descriptor, PathDesc};
+use crate::descriptor::{Descriptor, PathDesc, Ranges};
 use crate::ids::pack;
 use crate::inject::injection_point;
 use crate::row::OwnedRow;
@@ -34,6 +38,10 @@ use crate::page::stamp::Kind;
 pub(crate) static CUTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static FILES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SIZING_PASSES: AtomicU64 = AtomicU64::new(0);
+
+/// Where the last build's `partition_by` cuts came from: "statistics" or "sample".
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) static BOUNDARY_SOURCE: std::sync::Mutex<&'static str> = std::sync::Mutex::new("");
 
 /// The workers the last parallel build launched, the parallel builds restarted serially, and the
 /// last build's summary NOTICE (tests).
@@ -94,20 +102,28 @@ pub(crate) unsafe extern "C-unwind" fn ambuildphasename(phase: i64) -> *mut c_ch
 
 struct State {
     index: pg_sys::Relation,
-    builder: Option<Builder>,
+    /// One builder per key range (`partition_by`: the descriptor's ranges, then the NULL range),
+    /// else one.
+    builders: Vec<Option<Builder>>,
     desc: Arc<Descriptor>,
     types: Vec<pg_sys::Oid>,
+    /// Each builder's memory: the build's budget over the builders.
     limit: usize,
     /// Ruling R26's row cut: with `target_segment_count`, a file every this many rows as well, so
-    /// a build writes at least about that many files.
+    /// a build writes at least about that many files. None under `partition_by`, whose ranges are
+    /// the segments.
     cut_rows: Option<u64>,
-    /// Rows in the current builder.
-    builder_rows: u64,
+    /// Rows in each builder.
+    builder_rows: Vec<u64>,
+    /// `partition_by`'s key columns, by engine column number; empty without it.
+    key_cols: Vec<usize>,
     /// Where files go (the leader's scratch directory, which a worker never owns) and their names'
     /// prefix: `build-` serially, `p<participant>-` in a parallel build.
     dir: PathBuf,
     prefix: String,
     files: Vec<PathBuf>,
+    /// Each file's key range (0 without `partition_by`).
+    file_ranges: Vec<u16>,
     rows: u64,
     tmp: PgMemoryContexts,
     /// A parallel build's shared state: a row with a jsonb path the descriptor lacks restarts the
@@ -116,16 +132,56 @@ struct State {
 }
 
 impl State {
-    /// Writes the builder out as the next file.
-    fn cut(&mut self) {
-        let Some(b) = self.builder.take() else { return };
-        self.builder_rows = 0;
-        let path = self.dir.join(format!("{}{}.seg", self.prefix, self.files.len()));
+    /// A build's state over `desc`: `budget` bytes of builders, R26's `cut_rows`, files named
+    /// `prefix`.. in `dir`.
+    fn new(index: &PgRelation, desc: Arc<Descriptor>, budget: usize, cut_rows: Option<u64>, dir: PathBuf, prefix: String, parallel: Option<Shared>) -> State {
+        let key_cols = key_columns(&desc);
+        let builders = desc.ranges.as_ref().map_or(1, |r| usize::from(r.count) + 1);
+        State {
+            index: index.as_ptr(),
+            builders: (0..builders).map(|_| None).collect(),
+            desc,
+            types: crate::row::key_types(index),
+            limit: budget / builders,
+            cut_rows: if key_cols.is_empty() { cut_rows } else { None },
+            builder_rows: vec![0; builders],
+            key_cols,
+            dir,
+            prefix,
+            files: Vec::new(),
+            file_ranges: Vec::new(),
+            rows: 0,
+            tmp: PgMemoryContexts::new("bitbm25 build row"),
+            parallel,
+        }
+    }
+
+    /// Writes range `range`'s builder out as the next file.
+    fn cut(&mut self, range: usize) {
+        let Some(b) = self.builders[range].take() else { return };
+        self.builder_rows[range] = 0;
+        let name = if self.key_cols.is_empty() { format!("{}{}.seg", self.prefix, self.files.len()) } else { format!("{}r{range}-{}.seg", self.prefix, self.files.len()) };
+        let path = self.dir.join(name);
         let mut out = BufWriter::new(File::create(&path).unwrap_or_else(|e| crate::diag::raise_io(&format!("create {}", path.display()), e)));
         b.write_to(&mut out).and_then(|_| std::io::Write::flush(&mut out)).unwrap_or_else(|e| crate::diag::raise_io(&format!("write {}", path.display()), e));
         FILES.fetch_add(1, Relaxed);
         self.files.push(path);
+        self.file_ranges.push(u16::try_from(range).expect("ranges fit u16"));
     }
+
+    /// Writes every builder out.
+    fn cut_all(&mut self) {
+        for r in 0..self.builders.len() {
+            self.cut(r);
+        }
+    }
+}
+
+/// `partition_by`'s key columns as engine column numbers (their places among the descriptor's
+/// columns).
+fn key_columns(desc: &Descriptor) -> Vec<usize> {
+    let at = |c: &i16| desc.base.columns.iter().position(|d| d.column == *c).expect("partition_by names covered columns");
+    desc.base.partition_by.iter().map(at).collect()
 }
 
 #[pg_guard]
@@ -148,7 +204,7 @@ unsafe extern "C-unwind" fn callback(_index: pg_sys::Relation, tid: pg_sys::Item
             // a row the pre-pass's snapshot didn't see (CREATE INDEX CONCURRENTLY) brings paths:
             // the segments so far are cut, the extended descriptor is published before any
             // segment that references it, and the row is converted again under it
-            s.cut();
+            s.cut_all();
             s.desc = crate::descriptor::extend(&PgRelation::from_pg(s.index), &row.new_paths);
             row = PgMemoryContexts::For(tmp).switch_to(|_| OwnedRow::from_datums(&s.desc, values, isnull, &s.types));
         }
@@ -156,15 +212,20 @@ unsafe extern "C-unwind" fn callback(_index: pg_sys::Relation, tid: pg_sys::Item
         if !row.is_indexed(&s.desc) {
             return;
         }
-        let b = s.builder.get_or_insert_with(|| s.desc.builder());
+        // the row's key range (spec §5): its builder
+        let range = match &s.desc.ranges {
+            Some(r) if !s.key_cols.is_empty() => usize::from(r.range_of(&s.key_cols.iter().map(|&c| row.values[c].clone()).collect::<Vec<_>>())),
+            _ => 0,
+        };
+        let b = s.builders[range].get_or_insert_with(|| s.desc.builder());
         row.add_to(b, id).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         s.rows += 1;
-        s.builder_rows += 1;
+        s.builder_rows[range] += 1;
         if b.memory_bytes() > s.limit {
             CUTS.fetch_add(1, Relaxed);
-            s.cut();
-        } else if s.cut_rows.is_some_and(|n| s.builder_rows >= n) {
-            s.cut();
+            s.cut(range);
+        } else if s.cut_rows.is_some_and(|n| s.builder_rows[range] >= n) {
+            s.cut(range);
         }
     }
 }
@@ -184,6 +245,172 @@ struct Sizing {
     sizing: bool,
     seen: i64,
     limit: i64,
+    /// `partition_by`'s key sample, when no statistics give the distribution.
+    sample: Option<Sample>,
+}
+
+/// Keys the pre-pass samples for `partition_by`'s cuts: Postgres's ANALYZE sample size for the
+/// default statistics target.
+const SAMPLE_KEYS: usize = 30_000;
+
+/// The pre-pass's reservoir of `partition_by` keys (Algorithm R). Its seed is fixed, so a build
+/// over the same rows cuts the same ranges every time.
+struct Sample {
+    keys: Vec<Vec<bitbm25::Value<'static>>>,
+    /// Keys offered (NULL ones are not: they form the NULL range).
+    seen: u64,
+    rng: u64,
+    /// Each key column: its index column (0-based), type and kind.
+    cols: Vec<(usize, pg_sys::Oid, bitbm25::ColumnKind)>,
+    tmp: PgMemoryContexts,
+}
+
+impl Sample {
+    fn new(desc: &Descriptor, types: &[pg_sys::Oid]) -> Sample {
+        let cols = desc
+            .base
+            .partition_by
+            .iter()
+            .map(|&c| {
+                let d = desc.base.columns.iter().find(|d| d.column == c).expect("partition_by names covered columns");
+                let at = c as usize - 1;
+                (at, types[at], d.kind.clone())
+            })
+            .collect();
+        Sample { keys: Vec::new(), seen: 0, rng: 0x9e37_79b9_7f4a_7c15, cols, tmp: PgMemoryContexts::new("bitbm25 key sample") }
+    }
+
+    /// SplitMix64.
+    fn next(&mut self) -> u64 {
+        self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Offers one row's index values.
+    unsafe fn offer(&mut self, values: *const pg_sys::Datum, isnull: *const bool) {
+        // SAFETY: the build scan's arrays, one entry per index column.
+        unsafe {
+            if self.cols.iter().any(|&(c, ..)| *isnull.add(c)) {
+                return;
+            }
+            self.seen += 1;
+            let at = if self.keys.len() < SAMPLE_KEYS {
+                self.keys.len()
+            } else {
+                match usize::try_from(self.next() % self.seen) {
+                    Ok(j) if j < SAMPLE_KEYS => j,
+                    _ => return,
+                }
+            };
+            let tmp = self.tmp.value();
+            let key = PgMemoryContexts::For(tmp).switch_to(|_| self.cols.iter().map(|(c, t, k)| crate::row::scalar(*values.add(*c), *t, k)).collect());
+            pg_sys::MemoryContextReset(tmp);
+            if at == self.keys.len() {
+                self.keys.push(key);
+            } else {
+                self.keys[at] = key;
+            }
+        }
+    }
+}
+
+/// `partition_by`'s key distribution from ANALYZE, for a one-column key that is a plain heap
+/// column with statistics: each most common value at its frequency, and each histogram bin's
+/// share of the rest of the non-NULL rows at its lower bound (a bin's rows lie at or above it).
+/// None without usable statistics.
+unsafe fn statistics_points(heap: pg_sys::Relation, info: *mut pg_sys::IndexInfo, desc: &Descriptor, types: &[pg_sys::Oid]) -> Option<Vec<(Vec<bitbm25::Value<'static>>, f64)>> {
+    let [col] = desc.base.partition_by[..] else { return None };
+    let kind = &desc.base.columns.iter().find(|c| c.column == col)?.kind;
+    let t = types[col as usize - 1];
+    // SAFETY: the build's IndexInfo; a syscache lookup released below; the slots freed after use.
+    unsafe {
+        let attnum = (*info).ii_IndexAttrNumbers[col as usize - 1];
+        if attnum <= 0 {
+            return None; // an expression: no column statistics
+        }
+        let tuple = pg_sys::SearchSysCache3(pg_sys::SysCacheIdentifier::STATRELATTINH as i32, pg_sys::Datum::from((*heap).rd_id), pg_sys::Datum::from(attnum), pg_sys::Datum::from(false));
+        if tuple.is_null() {
+            return None;
+        }
+        let h = (*tuple).t_data;
+        let nullfrac = f64::from((*h.cast::<u8>().add((*h).t_hoff as usize).cast::<pg_sys::FormData_pg_statistic>()).stanullfrac);
+        let (mut points, mut common, mut usable) = (Vec::new(), 0.0, false);
+        let mut slot = pg_sys::AttStatsSlot::default();
+        if pg_sys::get_attstatsslot(&mut slot, tuple, pg_sys::STATISTIC_KIND_MCV as i32, pg_sys::InvalidOid, (pg_sys::ATTSTATSSLOT_VALUES | pg_sys::ATTSTATSSLOT_NUMBERS) as i32) {
+            usable = true;
+            for i in 0..usize::try_from(slot.nvalues.min(slot.nnumbers)).unwrap_or(0) {
+                let f = f64::from(*slot.numbers.add(i));
+                common += f;
+                points.push((vec![crate::row::scalar(*slot.values.add(i), t, kind)], f));
+            }
+            pg_sys::free_attstatsslot(&mut slot);
+        }
+        if pg_sys::get_attstatsslot(&mut slot, tuple, pg_sys::STATISTIC_KIND_HISTOGRAM as i32, pg_sys::InvalidOid, pg_sys::ATTSTATSSLOT_VALUES as i32) {
+            usable = true;
+            let n = usize::try_from(slot.nvalues).unwrap_or(0);
+            if n >= 2 {
+                let bin = (1.0 - nullfrac - common).max(0.0) / (n - 1) as f64;
+                for i in 0..n - 1 {
+                    points.push((vec![crate::row::scalar(*slot.values.add(i), t, kind)], bin));
+                }
+            }
+            pg_sys::free_attstatsslot(&mut slot);
+        }
+        pg_sys::ReleaseSysCache(tuple);
+        usable.then_some(points)
+    }
+}
+
+/// The cut rule (spec §5) over a key distribution, `points` of (key, mass) in any order, for `r`
+/// ranges: cut i (i = 1..r) is the smallest key whose mass strictly below it is at least i/r of
+/// all the mass; a cut equal to the one before is dropped. So a key holding more than 1/r of the
+/// mass stays whole in one range, and a key equal to a cut belongs to the range above it.
+pub(crate) fn cuts_of(mut points: Vec<(Vec<bitbm25::Value<'static>>, f64)>, r: usize) -> Vec<Vec<bitbm25::Value<'static>>> {
+    points.sort_by(|a, b| crate::descriptor::key_cmp(&a.0, &b.0));
+    let mut keys: Vec<(Vec<bitbm25::Value<'static>>, f64)> = Vec::with_capacity(points.len());
+    for (k, m) in points {
+        match keys.last_mut() {
+            Some(last) if crate::descriptor::key_cmp(&last.0, &k) == std::cmp::Ordering::Equal => last.1 += m,
+            _ => keys.push((k, m)),
+        }
+    }
+    let total: f64 = keys.iter().map(|k| k.1).sum();
+    let (mut cuts, mut below, mut j) = (Vec::<Vec<bitbm25::Value<'static>>>::new(), 0.0, 0);
+    for i in 1..r {
+        let goal = total * i as f64 / r as f64;
+        // below: the mass of keys[..j]
+        while j < keys.len() && below < goal {
+            below += keys[j].1;
+            j += 1;
+        }
+        if j == keys.len() {
+            break; // the rest of the mass is the last key's
+        }
+        if cuts.last() != Some(&keys[j].0) {
+            cuts.push(keys[j].0.clone());
+        }
+    }
+    cuts
+}
+
+/// `partition_by`'s ranges (spec §5): `target_segment_count` of them, else max(8, 2 ×
+/// `max_parallel_workers_per_gather`), cut over `points` from `source` ("statistics" or
+/// "sample"); merged duplicate cuts record fewer.
+fn boundaries(index: &PgRelation, points: Vec<(Vec<bitbm25::Value<'static>>, f64)>, source: &'static str) -> Ranges {
+    // SAFETY: a plain read of the GUC.
+    let gather = unsafe { pg_sys::max_parallel_workers_per_gather };
+    let r = crate::options::from_relation(index).target_segment_count.map_or_else(|| (2 * u32::try_from(gather).unwrap_or(0)).max(8), |t| t);
+    let cuts = cuts_of(points, r as usize);
+    #[cfg(any(test, feature = "pg_test"))]
+    {
+        *BOUNDARY_SOURCE.lock().unwrap() = source;
+    }
+    #[cfg(not(any(test, feature = "pg_test")))]
+    let _ = source;
+    Ranges { count: u16::try_from(cuts.len() + 1).expect("at most 4,096 ranges"), cuts }
 }
 
 #[pg_guard]
@@ -201,6 +428,9 @@ unsafe extern "C-unwind" fn sizing_callback(_index: pg_sys::Relation, _tid: pg_s
                     s.bytes[i].1 += 1;
                 }
             }
+        }
+        if let Some(sample) = &mut s.sample {
+            sample.offer(values, isnull);
         }
         if !s.desc.base.json_columns.is_empty() && (s.limit < 0 || s.seen < s.limit) {
             let new = crate::row::new_paths(&s.desc, values, isnull);
@@ -226,12 +456,21 @@ unsafe fn build_scan(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_s
     }
 }
 
-/// Ruling R2's order field and the jsonb paths the build will see, from one pre-pass over the
-/// heap; skipped (today's build cost) for an index with one text field or the `order_field`
-/// option and no jsonb column.
-fn prepass(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo, desc: Descriptor) -> Descriptor {
+/// Ruling R2's order field, the jsonb paths the build will see and `partition_by`'s key sample,
+/// from one pre-pass over the heap; skipped (today's build cost) for an index with one text field
+/// or the `order_field` option, no jsonb column, and no `partition_by` key without statistics.
+/// With `partition_by`, its ranges (`boundaries`).
+fn prepass(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo, mut desc: Descriptor) -> Descriptor {
     let sizing = desc.base.fields.len() >= 2 && desc.base.order_option.is_none();
-    if !sizing && desc.base.json_columns.is_empty() {
+    let keyed = !desc.base.partition_by.is_empty();
+    let types = crate::row::key_types(index);
+    // SAFETY: the build's heap and IndexInfo.
+    let statistics = if keyed { unsafe { statistics_points(heap, info, &desc, &types) } } else { None };
+    let sample = (keyed && statistics.is_none()).then(|| Sample::new(&desc, &types));
+    if !sizing && desc.base.json_columns.is_empty() && sample.is_none() {
+        if let Some(points) = statistics {
+            desc.ranges = Some(boundaries(index, points, "statistics"));
+        }
         return desc;
     }
     if sizing {
@@ -239,7 +478,7 @@ fn prepass(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexI
     }
     progress(PHASE_SCAN);
     let bytes = vec![(0, 0); desc.base.fields.len()];
-    let mut s = Sizing { desc, bytes, sizing, seen: 0, limit: prepass_limit() };
+    let mut s = Sizing { desc, bytes, sizing, seen: 0, limit: prepass_limit(), sample };
     // SAFETY: a build scan with our callback and its state.
     unsafe { build_scan(heap, index, info, false, Some(sizing_callback), (&mut s as *mut Sizing).cast(), std::ptr::null_mut()) };
     if sizing {
@@ -247,6 +486,13 @@ fn prepass(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexI
         let avg = |&(b, n): &(u64, u64)| if n == 0 { 0.0 } else { b as f64 / n as f64 };
         let best = s.bytes.iter().enumerate().fold(0, |best, (i, x)| if avg(x) > avg(&s.bytes[best]) { i } else { best });
         s.desc.order_field = Some(best as u16);
+    }
+    if keyed {
+        s.desc.ranges = Some(match (statistics, s.sample.take()) {
+            (Some(points), _) => boundaries(index, points, "statistics"),
+            (None, Some(sample)) => boundaries(index, sample.keys.into_iter().map(|k| (k, 1.0)).collect(), "sample"),
+            (None, None) => unreachable!("a keyed pre-pass samples without statistics"),
+        });
     }
     s.desc
 }
@@ -304,25 +550,11 @@ fn build_with(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::Ind
             None => {} // no DSM segment or no worker launched: serially, below
         }
     }
-    let mut state = State {
-        index: index.as_ptr(),
-        builder: None,
-        desc,
-        types: crate::row::key_types(index),
-        limit: mem,
-        cut_rows: o.target_segment_count.and_then(|t| row_cut(heap, t, 1)),
-        builder_rows: 0,
-        dir: scratch.0.clone(),
-        prefix: "build-".into(),
-        files: Vec::new(),
-        rows: 0,
-        tmp: PgMemoryContexts::new("bitbm25 build row"),
-        parallel: None,
-    };
+    let mut state = State::new(index, desc, mem, o.target_segment_count.and_then(|t| row_cut(heap, t, 1)), scratch.0.clone(), "build-".into(), None);
     progress(PHASE_SCAN);
     // SAFETY: a build scan with our callback and its state.
     let heap_tuples = unsafe { build_scan(heap, index, info, true, Some(callback), (&mut state as *mut State).cast(), std::ptr::null_mut()) };
-    state.cut();
+    state.cut_all();
     finish(index, &state, mem, o.target_segment_count, cap, 0, started);
     (heap_tuples, state.rows)
 }
@@ -445,7 +677,8 @@ pub(crate) fn split_by_cap(bytes: &[u64], cap: Option<u64>) -> Vec<std::ops::Ran
     runs
 }
 
-/// Merges the build's files: into `target` segments when the index sets `target_segment_count`
+/// Merges the build's files: under `partition_by`, each key range's apart (one segment per range,
+/// or runs under the cap); else into `target` segments when the index sets `target_segment_count`
 /// (ruling R26: `deal`'s groups, each merged into one), else as `merge_plan` says until it says
 /// nothing more (one segment, as a rule). Under `max_merged_segment_size` (`cap`, bytes) a group
 /// is merged in runs whose inputs fit it (R27); a run of one file is that file.
@@ -470,6 +703,24 @@ fn merge_files(state: &State, budget: usize, target: Option<u32>, cap: Option<u6
         (path, seg)
     };
     let bytes = |segs: &[(PathBuf, Segment)]| -> Vec<u64> { segs.iter().map(|(_, s)| s.info().bytes).collect() };
+    if !state.key_cols.is_empty() {
+        // partition_by (spec §5): each range's files merged apart, into one segment, or in runs
+        // under the cap, never across ranges (target_segment_count is the range count)
+        let mut out = Vec::new();
+        let mut at = 0;
+        let mut order: Vec<usize> = (0..segs.len()).collect();
+        order.sort_by_key(|&i| (state.file_ranges[i], i));
+        while at < order.len() {
+            let range = state.file_ranges[order[at]];
+            let end = at + order[at..].iter().take_while(|&&i| state.file_ranges[i] == range).count();
+            let group: Vec<(PathBuf, Segment)> = order[at..end].iter().map(|&i| segs[i].clone()).collect();
+            for run in split_by_cap(&bytes(&group), cap) {
+                out.push(if run.len() == 1 { group[run.start].clone() } else { merge(&group[run]) });
+            }
+            at = end;
+        }
+        return out;
+    }
     if let Some(t) = target {
         let rows: Vec<u64> = segs.iter().map(|(_, s)| s.info().rows).collect();
         let mut out = Vec::new();
@@ -756,7 +1007,8 @@ fn parallel_scan(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::
         if let Some(paths) = restart {
             return Some(Scanned::Restart { paths });
         }
-        (state.files, state.rows) = (participant_files(scratch), rows);
+        (state.files, state.file_ranges) = participant_files(scratch).into_iter().unzip();
+        state.rows = rows;
         Some(Scanned::Files { state, heap_tuples, launched })
     }
 }
@@ -766,28 +1018,15 @@ fn parallel_scan(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::
 /// directory (R15), its counts into its slot. The State it returns no longer points at `shared`.
 unsafe fn participate(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo, shared: Shared, pscan: pg_sys::ParallelTableScanDesc, participant: usize, report: bool) -> State {
     let h = shared.head();
-    let mut state = State {
-        index: index.as_ptr(),
-        builder: None,
-        desc: Arc::new(shared.descriptor()),
-        types: crate::row::key_types(index),
-        limit: usize::try_from(h.budget).expect("a budget under maintenance_work_mem"),
-        cut_rows: (h.cut_rows > 0).then_some(h.cut_rows),
-        builder_rows: 0,
-        dir: shared.scratch(),
-        prefix: format!("p{participant}-"),
-        files: Vec::new(),
-        rows: 0,
-        tmp: PgMemoryContexts::new("bitbm25 build row"),
-        parallel: Some(shared),
-    };
+    let budget = usize::try_from(h.budget).expect("a budget under maintenance_work_mem");
+    let mut state = State::new(index, Arc::new(shared.descriptor()), budget, (h.cut_rows > 0).then_some(h.cut_rows), shared.scratch(), format!("p{participant}-"), Some(shared));
     // SAFETY: the shared parallel scan (which the build scan ends), our callback and its state.
     let heap_tuples = unsafe {
         let scan = pg_sys::table_beginscan_parallel(heap, pscan);
         build_scan(heap, index, info, report, Some(callback), (&mut state as *mut State).cast(), scan)
     };
     if !shared.restarting() {
-        state.cut();
+        state.cut_all();
     }
     let slot = shared.slot(participant);
     slot.rows.store(state.rows, Release);
@@ -796,12 +1035,21 @@ unsafe fn participate(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_
     state
 }
 
-/// The participants' files in the scratch directory (R15), by participant, then number. Any other
-/// name is no participant's (the row check after the merge catches a file missing).
-fn participant_files(dir: &Path) -> Vec<PathBuf> {
-    let key = |name: &str| -> Option<(u32, u64)> {
-        let (p, n) = name.strip_prefix('p')?.strip_suffix(".seg")?.split_once('-')?;
-        Some((p.parse().ok()?, n.parse().ok()?))
+/// The participants' files in the scratch directory (R15), with their key ranges, by range, then
+/// participant, then number: `p<participant>-<n>.seg`, or `p<participant>-r<range>-<n>.seg` under
+/// `partition_by`. Any other name is no participant's (the row check after the merge catches a
+/// file missing).
+fn participant_files(dir: &Path) -> Vec<(PathBuf, u16)> {
+    let key = |name: &str| -> Option<(u16, u32, u64)> {
+        let (p, rest) = name.strip_prefix('p')?.strip_suffix(".seg")?.split_once('-')?;
+        let (range, n) = match rest.strip_prefix('r') {
+            Some(r) => {
+                let (r, n) = r.split_once('-')?;
+                (r.parse().ok()?, n)
+            }
+            None => (0, rest),
+        };
+        Some((range, p.parse().ok()?, n.parse().ok()?))
     };
     let mut files = Vec::new();
     for e in std::fs::read_dir(dir).unwrap_or_else(|e| crate::diag::raise_io(&format!("list {}", dir.display()), e)) {
@@ -811,7 +1059,7 @@ fn participant_files(dir: &Path) -> Vec<PathBuf> {
         }
     }
     files.sort();
-    files.into_iter().map(|(_, p)| p).collect()
+    files.into_iter().map(|(k, p)| (p, k.0)).collect()
 }
 
 /// A parallel build's worker (`CreateParallelContext`'s entry point), as `_bt_parallel_build_main`:

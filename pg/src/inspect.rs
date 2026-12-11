@@ -41,6 +41,7 @@ pub(crate) const ERROR_PAGES: &[(&str, &str)] = &[
     ("not-supported-yet", include_str!("../docs/errors/not-supported-yet.md")),
     ("operator-without-index", include_str!("../docs/errors/operator-without-index.md")),
     ("option-invalid", include_str!("../docs/errors/option-invalid.md")),
+    ("partition-by-invalid", include_str!("../docs/errors/partition-by-invalid.md")),
     ("option-unsupported", include_str!("../docs/errors/option-unsupported.md")),
     ("parallel-build-restarted", include_str!("../docs/errors/parallel-build-restarted.md")),
     ("partition-statistics-mismatch", include_str!("../docs/errors/partition-statistics-mismatch.md")),
@@ -241,11 +242,12 @@ pub(crate) fn index_info(index: PgRelation) -> pgrx::JsonB {
         })
         .collect();
     let order_field = d.order_field.and_then(|f| names.get(f as usize).cloned());
+    let partition_by = partition_by_info(&rel, &meta, &m, &d, hidden, &column);
     pgrx::JsonB(json!({
         "index": rel.name(),
         "table": crate::functions::table_name(heap),
         "extension_version": env!("CARGO_PKG_VERSION"),
-        "formats": {"layout": meta.layout_version, "descriptor": crate::descriptor::VERSION, "segment": m.segments.iter().map(|e| e.format_version).max()},
+        "formats": {"layout": meta.layout_version, "descriptor": d.version(), "segment": m.segments.iter().map(|e| e.format_version).max()},
         "retired": crate::options::is_retired(&rel),
         "options": {
             "stored": {"index": text_list(&format!("SELECT reloptions FROM pg_class WHERE oid = {}", rel.oid().to_u32())), "columns": stored_columns},
@@ -254,6 +256,7 @@ pub(crate) fn index_info(index: PgRelation) -> pgrx::JsonB {
         "fields": fields,
         "columns": columns,
         "order_field": order_field,
+        "partition_by": partition_by,
         "json_paths": json_paths,
         "generation": meta.generation,
         "segments": {"count": m.segments.len(), "rows": rows, "excluded": excluded, "bytes": bytes, "first": first},
@@ -262,6 +265,75 @@ pub(crate) fn index_info(index: PgRelation) -> pgrx::JsonB {
         "metapage": {"claims": meta.in_flight.len(), "bytes": crate::page::meta::encoded_len(&meta), "capacity": crate::page::CAPACITY},
         "cache": {"files": files.len(), "bytes": files.iter().sum::<u64>()},
     }))
+}
+
+/// `index_info`'s `partition_by` (spec §5): its columns, then each key range's bounds (key
+/// tuples: the first range has no lower, the last no upper) and the rows of the segments whose key
+/// bounds place them in it; `null_rows`, the NULL range's; `unplaced_rows`, those of segments
+/// whose bounds allow several ranges. The bounds are statistics of the rows: null under row-level
+/// security (R18), as `pg_stats` hides them. Null without the option.
+fn partition_by_info(rel: &PgRelation, meta: &crate::page::meta::Meta, m: &crate::page::manifest::Manifest, d: &crate::descriptor::Descriptor, hidden: bool, column: &dyn Fn(i16) -> String) -> Value {
+    if d.base.partition_by.is_empty() {
+        return Value::Null;
+    }
+    let columns: Vec<String> = d.base.partition_by.iter().map(|&c| column(c)).collect();
+    let Some(ranges) = &d.ranges else { return json!({"columns": columns, "ranges": null}) };
+    let keys: Vec<&crate::descriptor::ColumnDesc> = d.base.partition_by.iter().map(|&c| d.base.columns.iter().find(|x| x.column == c).expect("partition_by names covered columns")).collect();
+    let cols: Vec<u16> = keys.iter().map(|k| d.base.columns.iter().position(|x| x.column == k.column).expect("a covered column") as u16).collect();
+    let count = usize::from(ranges.count);
+    let (mut rows, mut unplaced) = (vec![0u64; count + 1], 0u64);
+    for e in &m.segments {
+        pgrx::check_for_interrupts();
+        let seg = crate::cache::ensure(rel, meta.incarnation, e);
+        let bounds: Vec<bitbm25::ColumnBounds> = cols.iter().map(|&c| seg.column_bounds(c)).collect();
+        match ranges.place(&bounds) {
+            Some(r) => rows[usize::from(r)] += e.rows,
+            None => unplaced += e.rows,
+        }
+    }
+    let tuple = |cut: &[bitbm25::Value]| -> Value { if hidden { Value::Null } else { Value::Array(cut.iter().zip(&keys).map(|(v, k)| key_json(v, k.pg_type)).collect()) } };
+    let list: Vec<Value> = (0..count)
+        .map(|i| {
+            json!({
+                "lower": if i == 0 { Value::Null } else { tuple(&ranges.cuts[i - 1]) },
+                "upper": if i + 1 == count { Value::Null } else { tuple(&ranges.cuts[i]) },
+                "rows": rows[i],
+            })
+        })
+        .collect();
+    let mut p = json!({"columns": columns, "count": ranges.count, "ranges": list, "null_rows": rows[count], "unplaced_rows": unplaced});
+    if hidden {
+        p["hidden"] = json!("row-level security");
+    }
+    p
+}
+
+/// A key value as JSON: integers, booleans and finite floats as themselves, every other value as
+/// text, exact (numerics and dates as Postgres prints them, NaN and the infinities as Postgres
+/// names them).
+fn key_json(v: &bitbm25::Value, t: pg_sys::Oid) -> Value {
+    use bitbm25::Value as V;
+    let output = |d: pg_sys::Datum| -> Value {
+        // SAFETY: the type's output function on a datum of that type (a pass-by-value one).
+        unsafe {
+            let (mut f, mut varlena) = (pg_sys::InvalidOid, false);
+            pg_sys::getTypeOutputInfo(t, &mut f, &mut varlena);
+            json!(std::ffi::CStr::from_ptr(pg_sys::OidOutputFunctionCall(f, d)).to_string_lossy())
+        }
+    };
+    match v {
+        V::Null => Value::Null,
+        V::Int(i) => json!(i),
+        V::Bool(b) => json!(b),
+        V::Float(f) if f.is_finite() => json!(f),
+        V::Float(f) => json!(if f.is_nan() { "NaN" } else if *f > 0.0 { "Infinity" } else { "-Infinity" }),
+        V::Numeric(_) | V::WideNumeric(_) => json!(v.numeric_text()),
+        V::Keyword(k) => json!(String::from_utf8_lossy(k)),
+        V::Uuid(u) => json!(u.iter().enumerate().map(|(i, b)| format!("{}{b:02x}", if [4, 6, 8, 10].contains(&i) { "-" } else { "" })).collect::<String>()),
+        V::Date(d) => output(pg_sys::Datum::from(*d)),
+        V::Time(x) => output(pg_sys::Datum::from(*x)),
+        other => json!(format!("{other:?}")),
+    }
 }
 
 /// `bitbm25.verify`: 0b's checks of every chain (`deep`: every term re-encoded; else checksums
