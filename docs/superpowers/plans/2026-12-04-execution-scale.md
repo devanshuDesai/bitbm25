@@ -2169,3 +2169,15 @@ These override the plan text where they differ. Builders ledger each one they ap
     join D6's watch list, with bench_v2's fixseed-only rows of this gate (cleared by detalloc, at
     most 1.0018): tin/near5, tin/near10-in-first100, tin/allof5-near10, tin/near5-chain-within30,
     tin/slop2 (count and top10 where listed), qs-const/w0^=1/count and qs-cmp/w0/count.
+22. **D6 also times TIN (2026-12-11, the user: "Yeah lets do that").** Beside the pg_search
+    column, D6 reports a TIN column from PlanetScale's Lead image (`planetscale/lead:1.0.6-pg18`, as
+    `scripts/lead-fixtures.sh` names it). Each workload TIN can express runs as TIN would be used
+    (`tin.score(ctid)`, its index options at their defaults and at ours, where they differ); a
+    workload it can't express reads "not supported", never a near-equivalent. Fair footing: the same
+    machine, Postgres major, data, query texts and server settings, and our extension measured in
+    the same Docker VM with the same resources as the competitor beside it (built into that image,
+    as the README's pg_search benchmark did, or the difference stated). Every column carries
+    correctness against the exact reference. Starting Docker is the user's; an image download is
+    asked first, naming the image and its size. Before any TIN number is published (the public
+    README, a PR), the Lead image's licence is checked for a clause on publishing benchmarks and
+    the user decides; until then TIN numbers stay in the private harness's report.
