@@ -80,6 +80,9 @@ mod tests {
     #[pg_test]
     fn ordered_with_filter() {
         fill(10_000);
+        // the ordered scan's ranking and tie order are what's checked; at random_page_cost 4 the
+        // Sort over the unordered scan prices below it here (D4's ledger: a pricing loss, 4x slower)
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
         let q = "t1 OR t2";
         let got = run(&format!("SELECT ctid, bitbm25.score(ctid) AS score FROM t WHERE body ==> '{q}' AND id % 7 = 0 ORDER BY bitbm25.score(ctid) DESC LIMIT 10"));
         let ids: std::collections::HashSet<u64> = Spi::connect(|c| {

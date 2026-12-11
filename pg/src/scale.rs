@@ -33,8 +33,11 @@ pub(crate) static ENABLE_PARALLEL_BUILD: pgrx::GucSetting<bool> = pgrx::GucSetti
 pub(crate) static MAX_PARALLEL_WORKERS: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(0);
 
 /// `bitbm25.parallel_min_matches`: the fewest matches (a matcher scan: rows) a scan is expected to
-/// read for a parallel plan to be offered.
-pub(crate) static PARALLEL_MIN_MATCHES: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(100_000);
+/// read for a parallel plan to be offered. The default is calibrated (plan Task D4, 2026-12-11,
+/// with `cost.rs`'s constants): an unordered row scan with two workers over an eight-segment index
+/// ran slower than the serial scan of the same query at 43,285 matches and faster at 49,396 and at
+/// every larger count; 45,000 is the crossing, interpolated in log(matches).
+pub(crate) static PARALLEL_MIN_MATCHES: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(45_000);
 
 /// `bitbm25.parallel_pending_bytes`: the largest pending-rows segment a parallel scan's leader
 /// builds for its workers (R13); a larger one is built from the list by the worker that claims it.

@@ -390,21 +390,48 @@ unsafe fn node_postings(root: *mut pg_sys::PlannerInfo, relid: i32, node: *mut p
     }
 }
 
-/// The cost constants piece 5 calibrates.
+// The cost constants (spec §8, plan Task D4), in units of cpu_operator_cost. Calibrated on
+// 2026-12-11 by open-search-bench's `bench.calibrate` over synthetic-500000 (500,000 rows, cached),
+// release Postgres 18.7 at the wave gate's settings, on an arm64 laptop (10 cores, macOS 27.2): each
+// run's time divided by the same run's milliseconds per cost unit (Postgres's seq and btree index
+// scans against their EXPLAIN costs: 0.000507), then a non-negative least-squares fit per path on
+// A4's EXPLAIN counters. Each constant comes from the path whose time it is: a block and a row of
+// the search from the count (no heap, every page all-visible), a segment from the top 10 (an open
+// and a bounded search), a probe from the multi scan probing a source, the matcher's row from the
+// matcher. Ledger: piece-es-d's progress.md, "D4 Steps 2-4".
+const C_SEGMENT_OPS: f64 = 1100.0;
+const C_BLOCK_OPS: f64 = 12.0;
+const C_ROW_OPS: f64 = 0.16;
+const C_PROBE_OPS: f64 = 6000.0;
+const C_MATCHER_ROW_OPS: f64 = 11000.0;
+
+/// Opening a segment of the index's view for a search.
 fn c_segment() -> f64 {
     // SAFETY: plain reads of the planner's cost GUCs.
-    1000.0 * unsafe { pg_sys::cpu_operator_cost }
+    C_SEGMENT_OPS * unsafe { pg_sys::cpu_operator_cost }
 }
+/// Scoring or counting one 64-row block of postings (`posting_blocks`).
 fn c_block() -> f64 {
-    64.0 * unsafe { pg_sys::cpu_operator_cost }
+    C_BLOCK_OPS * unsafe { pg_sys::cpu_operator_cost }
 }
+/// One posting of the search.
 fn c_row() -> f64 {
-    unsafe { pg_sys::cpu_index_tuple_cost }
+    C_ROW_OPS * unsafe { pg_sys::cpu_operator_cost }
 }
 
-/// A probed leaf's cost per candidate row: an analysis of the row's field (piece 5 calibrates it).
+/// An analysis of a row's field and one Matcher run: a probed leaf's cost per candidate row, and
+/// `match_bound`'s per call.
 pub(crate) fn c_probe() -> f64 {
-    200.0 * unsafe { pg_sys::cpu_operator_cost }
+    C_PROBE_OPS * unsafe { pg_sys::cpu_operator_cost }
+}
+
+/// The 64-row blocks a search of `postings` postings over `rows` rows scores (the engine scores a
+/// block once, whatever its rows): the blocks holding at least one, the postings spread at random
+/// (`rows / 64` blocks, each missed with probability `(1 − postings / rows)^64`); at least one.
+pub(crate) fn posting_blocks(postings: f64, rows: f64) -> f64 {
+    let blocks = (rows / 64.0).ceil().max(1.0);
+    let p = if rows > 0.0 { (postings / rows).clamp(0.0, 1.0) } else { 1.0 };
+    (blocks * (1.0 - (1.0 - p).powi(64))).max(1.0)
 }
 
 /// A bitmap source's cost per row it returns, past its index paths' (`cost_bitmap_tree_node`):
@@ -535,8 +562,7 @@ pub(crate) unsafe fn multi_cost(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys
                 })
                 .sum();
             let postings = if frac > 0.0 { (n * frac).max(1.0) } else { n * sel };
-            let blocks = ((*index).pages as f64).min(postings).max(1.0);
-            search += segments(index) * c_segment() + blocks * c_block() + postings * c_row();
+            search += segments(index) * c_segment() + posting_blocks(postings, n) * c_block() + postings * c_row();
         }
         // each bitmap: its index paths, then its rows iterated into ids and merged
         for k in plan.bitmaps() {
@@ -706,7 +732,7 @@ pub(crate) unsafe fn estimate(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::
             _ => 0.0,
         };
         let postings = if frac > 0.0 { ((*rel).tuples * frac * share).max(1.0) } else { matches };
-        let posting_blocks = ((*index).pages as f64 * share).min(postings).max(1.0);
+        let posting_blocks = posting_blocks(postings, (*rel).tuples * share);
         let pages = (*rel).pages as f64;
         let cap = batch_cap() as f64;
         Estimate { matches, rows: (*rel).rows, segments: segments.max(1.0), pages, cap, heap_in_order: heap_in_order(matches, pages), postings, posting_blocks, root, index_pages: (*index).pages as f64 }
@@ -725,11 +751,13 @@ pub(crate) fn passes(rows: f64, first: f64, growth: f64) -> f64 {
 /// (`first_refill` under LIMIT + OFFSET k, else 10), then twice as many (`eightfold`: eight times)
 /// per pass, each pass a search (`passes`), and the scan fetches its rows in batches from one row,
 /// doubling, each in heap order (`batched`, at most `heap_random`). As for an index scan, the
-/// startup is what comes before the first row (the first pass), and the run reads every match, its
-/// tuples and heap, which a Limit above takes k/rows of (`adjust_limit_rows_costs`), as Postgres
-/// prorates an index scan's. The passes are not linear in the rows (one, then doubling): the run
-/// holds the passes k rows make (reading `bounded_rows`), scaled by rows/k, so a Limit's share of
-/// them is whole.
+/// startup is what comes before the first row (the first pass), and the run reads every match's
+/// tuples, which a Limit above takes k/rows of (`adjust_limit_rows_costs`), as Postgres prorates an
+/// index scan's. Neither the passes nor the heap is linear in the rows: the passes go one, then
+/// doubling, and the first k rows share no pages with the matches past them (D4's calibration: its
+/// top 10s read 10 heap pages at every count of matches, 94 to 305,043), where k/rows of every
+/// match's heap credits them the pages those matches share. So the run holds the passes and the
+/// heap k rows make (reading `bounded_rows`), scaled by rows/k, so a Limit's share of them is whole.
 pub(crate) fn row_scan(e: &Estimate, ordered: bool, k: i64, eightfold: bool) -> (f64, f64) {
     // SAFETY: a plain read of the planner's cost GUC.
     let cpu_tuple = unsafe { pg_sys::cpu_tuple_cost };
@@ -744,7 +772,7 @@ pub(crate) fn row_scan(e: &Estimate, ordered: bool, k: i64, eightfold: bool) -> 
     // one only for queries reading under 0.005 of the rows' postings
     let (read, refill) = if k > 0 { (bounded_rows(e, k), first_refill(e, k) as f64) } else { (e.matches, 10.0) };
     let searches = search * (passes(read, refill, if eightfold { 8.0 } else { 2.0 }) - 1.0);
-    (startup, startup + searches / limit_share(e, k) + e.matches * cpu_tuple + batched(e, e.matches))
+    (startup, startup + (searches + batched(e, read)) / limit_share(e, k) + e.matches * cpu_tuple)
 }
 
 /// Postgres's parallel divisor (`get_parallel_divisor`): the workers, and the leader's share of the
@@ -773,7 +801,7 @@ pub(crate) fn partial_row_scan(e: &Estimate, ordered: bool, k: i64, eightfold: b
     let (read, refill) = if k > 0 { (bounded_rows(e, k), first_refill(e, k) as f64) } else { (e.matches, 10.0) };
     let searches = search * (passes(read, refill, if eightfold { 8.0 } else { 2.0 }) - 1.0);
     let startup = open + search;
-    (startup, startup + searches / limit_share(e, k) + e.matches * cpu_tuple / d + batched(e, e.matches), rows)
+    (startup, startup + (searches + batched(e, read)) / limit_share(e, k) + e.matches * cpu_tuple / d, rows)
 }
 
 /// (startup, total, rows) of one participant of a parallel matcher scan with `workers` workers:
@@ -783,10 +811,16 @@ pub(crate) unsafe fn partial_matcher(rel: *mut pg_sys::RelOptInfo, workers: i32)
     // SAFETY: the planner's relation and cost GUCs.
     unsafe {
         let d = parallel_divisor(workers);
-        let width = (*(*rel).reltarget).width.max(8) as f64;
-        let cpu = (*rel).tuples * pg_sys::cpu_tuple_cost + (*rel).tuples * width / 8.0 * pg_sys::cpu_operator_cost;
-        (0.0, (*rel).pages as f64 * pg_sys::seq_page_cost + cpu / d, ((*rel).tuples / d).round().max(1.0))
+        (0.0, (*rel).pages as f64 * pg_sys::seq_page_cost + matcher_rows_cpu(rel) / d, ((*rel).tuples / d).round().max(1.0))
     }
+}
+
+/// A matcher scan's CPU over every row: Postgres's per-tuple cost, and each row's analysis and
+/// Matcher run (`C_MATCHER_ROW_OPS`, calibrated: the analysis is of the indexed text, whatever
+/// columns the query returns).
+unsafe fn matcher_rows_cpu(rel: *mut pg_sys::RelOptInfo) -> f64 {
+    // SAFETY: the planner's relation and cost GUCs.
+    unsafe { (*rel).tuples * (pg_sys::cpu_tuple_cost + C_MATCHER_ROW_OPS * pg_sys::cpu_operator_cost) }
 }
 
 /// The share of an ordered scan's run a Limit of LIMIT + OFFSET k takes (k/rows), 1 with no LIMIT.
@@ -826,23 +860,20 @@ pub(crate) fn count(e: &Estimate, rel: *mut pg_sys::RelOptInfo) -> f64 {
 }
 
 /// The cost of a window's count beside its ordered child bounded by k (`count`), less the heap the
-/// child is charged (`row_scan`'s, k/rows of every match's): the child fetches its rows first, and
-/// on pages not all-visible the count then reads the page of every match, theirs among them, which
-/// hit.
+/// child is charged (`row_scan`'s under its Limit: its k rows'): the child fetches its rows first,
+/// and on pages not all-visible the count then reads the page of every match, theirs among them,
+/// which hit.
 pub(crate) fn window_count(e: &Estimate, rel: *mut pg_sys::RelOptInfo, k: i64) -> f64 {
     // SAFETY: the planner's relation.
     let (heap, unseen) = unsafe { (count_heap(e, rel), 1.0 - (*rel).allvisfrac) };
-    count(e, rel) - (limit_share(e, k) * batched(e, e.matches) * unseen).min(heap)
+    let read = if k > 0 { bounded_rows(e, k) } else { e.matches };
+    count(e, rel) - (batched(e, read) * unseen).min(heap)
 }
 
-/// The cost of a matcher scan: a sequential scan's, and the batches' analysis.
+/// The cost of a matcher scan: a sequential scan's pages, and every row's analysis.
 pub(crate) fn matcher(rel: *mut pg_sys::RelOptInfo) -> f64 {
     // SAFETY: the planner's relation and cost GUCs.
-    unsafe {
-        let seq = (*rel).pages as f64 * pg_sys::seq_page_cost + (*rel).tuples * pg_sys::cpu_tuple_cost;
-        let width = (*(*rel).reltarget).width.max(8) as f64;
-        seq + (*rel).tuples * width / 8.0 * pg_sys::cpu_operator_cost
-    }
+    unsafe { (*rel).pages as f64 * pg_sys::seq_page_cost + matcher_rows_cpu(rel) }
 }
 
 #[cfg(test)]
@@ -902,6 +933,23 @@ mod tests {
             let (exact, approx) = (at_least_exact(&ps, min as usize), at_least_normal(&ps, min as usize));
             assert!((exact - approx).abs() <= 0.02, "{kids} kids, min {min}, mix {mix}: exact {exact}, normal {approx}");
         }
+    }
+
+    /// A search's posting blocks are the 64-row blocks holding a posting (the engine scores a
+    /// block once, whatever its rows), not the index's pages: calibrated on synthetic-500000
+    /// (`bench.calibrate`, 2026-12-11), the one-word queries read 93 of 7,813 blocks for 94
+    /// postings, 248 for 256 (three words), 7,811 for 147,137; a covering index's pages are
+    /// mostly column data, and a two-page index still has 7,813 blocks to read.
+    #[test]
+    fn posting_blocks_are_64_row_blocks() {
+        let close = |got: f64, want: f64| (got - want).abs() <= want * 0.02 + 0.5;
+        for (postings, want) in [(94.0, 93.0), (256.0, 248.0), (147_137.0, 7_811.0), (305_043.0, 7_813.0), (610_086.0, 7_813.0)] {
+            let got = posting_blocks(postings, 500_000.0);
+            assert!(close(got, want), "{postings} postings: {got} blocks, measured {want}");
+        }
+        assert_eq!(posting_blocks(0.0, 500_000.0), 1.0, "at least one block");
+        assert_eq!(posting_blocks(5.0, 3.0), 1.0, "a table under 64 rows is one block");
+        assert!(close(posting_blocks(30_000.0, 100_000.0), 1_563.0), "every block of a 100,000-row table");
     }
 
     /// With no residual quals an ordered scan's first refill under LIMIT k is k: the relation's

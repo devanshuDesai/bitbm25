@@ -454,7 +454,7 @@ parallel scan is planned until it is set. A row scan plans at most one worker fe
 parts (its segments, and its pending rows as one more), and a matcher scan as many as Postgres plans
 for the table's pages (none when an index expression or the index's predicate calls a function not
 marked `PARALLEL SAFE`: its participants compute them for each row), when the scan is expected to
-read at least `bitbm25.parallel_min_matches` (100,000) matches, or rows for a matcher. The leader
+read at least `bitbm25.parallel_min_matches` (45,000, calibrated) matches, or rows for a matcher. The leader
 opens the index once and passes its view (each segment by its place in the index), its statistics
 and its pending rows' segment (up to `bitbm25.parallel_pending_bytes`, 64 MB; a larger one is built
 by the participant that claims it) to the workers through the query's shared memory: every
