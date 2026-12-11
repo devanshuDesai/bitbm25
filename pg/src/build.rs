@@ -135,7 +135,7 @@ impl State {
     /// A build's state over `desc`: `budget` bytes of builders, R26's `cut_rows`, files named
     /// `prefix`.. in `dir`.
     fn new(index: &PgRelation, desc: Arc<Descriptor>, budget: usize, cut_rows: Option<u64>, dir: PathBuf, prefix: String, parallel: Option<Shared>) -> State {
-        let key_cols = key_columns(&desc);
+        let key_cols = desc.key_columns();
         let builders = desc.ranges.as_ref().map_or(1, |r| usize::from(r.count) + 1);
         State {
             index: index.as_ptr(),
@@ -177,13 +177,6 @@ impl State {
     }
 }
 
-/// `partition_by`'s key columns as engine column numbers (their places among the descriptor's
-/// columns).
-fn key_columns(desc: &Descriptor) -> Vec<usize> {
-    let at = |c: &i16| desc.base.columns.iter().position(|d| d.column == *c).expect("partition_by names covered columns");
-    desc.base.partition_by.iter().map(at).collect()
-}
-
 #[pg_guard]
 unsafe extern "C-unwind" fn callback(_index: pg_sys::Relation, tid: pg_sys::ItemPointer, values: *mut pg_sys::Datum, isnull: *mut bool, _alive: bool, state: *mut std::ffi::c_void) {
     // SAFETY: the build scan's arguments; `state` is our State.
@@ -213,10 +206,7 @@ unsafe extern "C-unwind" fn callback(_index: pg_sys::Relation, tid: pg_sys::Item
             return;
         }
         // the row's key range (spec §5): its builder
-        let range = match &s.desc.ranges {
-            Some(r) if !s.key_cols.is_empty() => usize::from(r.range_of(&s.key_cols.iter().map(|&c| row.values[c].clone()).collect::<Vec<_>>())),
-            _ => 0,
-        };
+        let range = usize::from(s.desc.range_of_row(&s.key_cols, &row.values));
         let b = s.builders[range].get_or_insert_with(|| s.desc.builder());
         row.add_to(b, id).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         s.rows += 1;
@@ -761,7 +751,7 @@ pub(crate) fn publish(index: &PgRelation, path: &PathBuf, seg: &Segment) {
     let (chain, crc, claims) = w.finish().unwrap_or_else(|e| crate::diag::raise_io("write a bitbm25 segment chain", e));
     let info = seg.info();
     let entry = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
-    swap(index, Delta::AddSegment { seg: entry.clone(), flushed: None, claims });
+    swap(index, Delta::AddSegments { segs: vec![entry.clone()], flushed: None, claims });
     crate::cache::seed(index, &entry, path); // the first query maps it, builds nothing
 }
 

@@ -122,11 +122,11 @@ mod tests {
         let idx = index();
         let _lock = structure_lock(&idx, true).unwrap();
         let (a, ca) = written(&idx, 10_000, 5);
-        swap(&idx, Delta::AddSegment { seg: a.clone(), flushed: None, claims: ca });
+        swap(&idx, Delta::AddSegments { segs: vec![a.clone()], flushed: None, claims: ca });
         // a merge of A is prepared (its output written) while B is added
         let (merged, cm) = written(&idx, 9_000, 4);
         let (b, cb) = written(&idx, 3_000, 2);
-        swap(&idx, Delta::AddSegment { seg: b.clone(), flushed: None, claims: cb });
+        swap(&idx, Delta::AddSegments { segs: vec![b.clone()], flushed: None, claims: cb });
         swap(&idx, Delta::ReplaceSegments { inputs: vec![a.chain.chain_id], output: Some(merged.clone()), claims: cm });
         let ids: Vec<u64> = read_manifest(&idx, &read_meta(&idx)).segments.iter().map(|s| s.chain.chain_id).collect();
         assert_eq!(ids, vec![merged.chain.chain_id, b.chain.chain_id], "the merge replaced A where it stood, and B stayed");
@@ -181,7 +181,7 @@ mod tests {
         let (a, ca) = written(&idx, 100, 1);
         let head = PendingPos { block: 70, ordinal: 2, offset: 1 };
         let flushed = Flushed { head, rows: 3, bytes: 30, pages: vec![], overflow: vec![] };
-        swap(&idx, Delta::AddSegment { seg: a, flushed: Some(flushed), claims: ca });
+        swap(&idx, Delta::AddSegments { segs: vec![a], flushed: Some(flushed), claims: ca });
         let m = read_meta(&idx);
         assert_eq!((m.pending.head, m.pending.tail, m.pending.rows, m.pending.bytes), (head, tail, 7, 70));
     }
@@ -192,7 +192,7 @@ mod tests {
         let _lock = structure_lock(&idx, true).unwrap();
         let (a, ca) = written(&idx, 100, 1); // one page used of 64 claimed
         let claimed: usize = ca.iter().map(|c| c.pages.len()).sum();
-        swap(&idx, Delta::AddSegment { seg: a, flushed: None, claims: ca });
+        swap(&idx, Delta::AddSegments { segs: vec![a], flushed: None, claims: ca });
         let m = read_manifest(&idx, &read_meta(&idx));
         assert_eq!(m.free.len(), claimed - 1, "all but the segment's page are free (the manifest claims its own)");
         let again = claim(&idx, 5);
@@ -306,7 +306,7 @@ mod tests {
         assert_eq!(read_meta(&idx).in_flight.len(), 1, "one transaction's claims are one record");
         let (a, mut ca) = written(&idx, 100, 1);
         ca.extend(claims.into_iter().map(|c| crate::page::alloc::Claim { unused: c.pages.clone(), ..c }));
-        swap(&idx, Delta::AddSegment { seg: a, flushed: None, claims: ca });
+        swap(&idx, Delta::AddSegments { segs: vec![a], flushed: None, claims: ca });
         assert!(read_meta(&idx).in_flight.is_empty(), "publishing removes the published pages");
     }
 }

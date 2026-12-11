@@ -1,5 +1,6 @@
 //! Tests of `partition_by` (wave 4, Part C, spec §5): the option, the descriptor's ranges,
-//! boundaries and routed builds (C5).
+//! boundaries and routed builds (C5); per-range flushes and merges, pruned estimates and
+//! `index_info`'s ranges (C6).
 
 #[pgrx::pg_schema]
 mod tests {
@@ -278,5 +279,307 @@ mod tests {
         let d = desc("t5_idx");
         assert_eq!(crate::descriptor::Descriptor::decode(&d.encode()), *d);
         assert_eq!(d.ranges.as_ref().expect("ranges").cuts, vec![vec![Value::Int(35)], vec![Value::Int(68)]]);
+    }
+    // ---- C6: flushes, merges, pruning estimates, index_info ----
+
+    /// `name`(id, tenant, body): `rows` rows, tenant `id % 64` (so `rows / 64` rows each, ids in
+    /// order), bodies of three words t0–t299 as `tenants` writes them.
+    fn uniform(name: &str, rows: u32) {
+        Spi::run(&format!(
+            "CREATE TABLE {name} (id int, tenant int, body text);
+             INSERT INTO {name} SELECT i, i % 64,
+                 (SELECT string_agg('t' || ((i::bigint * k * 7919 + k * k) % 300), ' ') FROM generate_series(1, 3) k)
+             FROM generate_series(1, {rows}) i"
+        ))
+        .unwrap();
+    }
+
+    /// `n` more rows into `table` from id `from`: tenants `id % modulo`, every `nulls`-th key NULL
+    /// (0: none).
+    fn more(table: &str, from: u32, n: u32, modulo: u32, nulls: u32) {
+        let null = if nulls == 0 { "false".to_string() } else { format!("i % {nulls} = 0") };
+        Spi::run(&format!(
+            "INSERT INTO {table} SELECT i, CASE WHEN {null} THEN NULL ELSE i % {modulo} END,
+                 (SELECT string_agg('t' || ((i::bigint * k * 7919 + k * k) % 300), ' ') FROM generate_series(1, 3) k)
+             FROM generate_series({from}, {} - 1) i",
+            from + n
+        ))
+        .unwrap();
+    }
+
+    /// Flushes `index`'s pending list, as an insert past a threshold does.
+    fn flush(index: &str) {
+        let rel = open(index);
+        let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
+        crate::pending::flush_all(&rel, &guard);
+    }
+
+    /// VACUUM's cleanup of `index` (a flush, then merges), as `scale_tests::cleanup`.
+    fn cleanup(index: &str) {
+        let rel = open(index);
+        let mut info = pg_sys::IndexVacuumInfo { index: rel.as_ptr(), ..Default::default() };
+        // SAFETY: the arguments VACUUM passes: the open index, no earlier result.
+        unsafe { crate::vacuum::cleanup(&mut info, std::ptr::null_mut()) };
+    }
+
+    fn generation(index: &str) -> u64 {
+        crate::page::meta::read_meta(&open(index)).generation
+    }
+
+    /// Each segment's range by its key bounds (`Ranges::place`; the NULL range is `count`), None
+    /// for one they leave unplaced.
+    fn placed(index: &str) -> Vec<Option<u16>> {
+        let rel = open(index);
+        let v = crate::view::open_view(&rel);
+        let r = v.desc.ranges.clone().expect("ranges");
+        let cols: Vec<u16> = v.desc.base.partition_by.iter().map(|c| v.desc.base.columns.iter().position(|d| d.column == *c).unwrap() as u16).collect();
+        v.parts.iter().map(|p| r.place(&cols.iter().map(|&c| p.segment.column_bounds(c)).collect::<Vec<_>>())).collect()
+    }
+
+    /// The heap's rows in each range between `cuts` (ints), then its NULL keys.
+    fn heap_ranges(table: &str, cuts: &[i64]) -> (Vec<u64>, u64) {
+        let mut bounds = vec![i64::MIN];
+        bounds.extend(cuts);
+        bounds.push(i64::MAX);
+        let rows = bounds.windows(2).map(|w| count(&format!("SELECT count(*) FROM {table} WHERE tenant >= {} AND tenant < {}", w[0], w[1]))).collect();
+        (rows, count(&format!("SELECT count(*) FROM {table} WHERE tenant IS NULL")))
+    }
+
+    fn ints(cuts: &[Json]) -> Vec<i64> {
+        cuts.iter().map(|c| c.as_i64().unwrap()).collect()
+    }
+
+    /// A flush writes one segment per range its rows touch, all published in one swap.
+    #[pg_test]
+    fn flush_per_range() {
+        uniform("fr", 6400);
+        Spi::run("CREATE INDEX fr_idx ON fr USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4)").unwrap();
+        let (cuts, _) = ranges("fr_idx");
+        assert_eq!(ints(&cuts), [16, 32, 48]);
+        let (before, gen) = (segments("fr_idx"), generation("fr_idx"));
+        // 1,000 rows over the first three ranges (tenants 0–47)
+        more("fr", 10_001, 1000, 48, 0);
+        assert_eq!(info("fr_idx")["pending"]["rows"], json!(1000));
+        flush("fr_idx");
+        assert_eq!(generation("fr_idx"), gen + 1, "one swap");
+        assert_eq!(segments("fr_idx"), before + 3);
+        assert_eq!(info("fr_idx")["pending"]["rows"], json!(0));
+        assert!(placed("fr_idx").iter().all(Option::is_some), "each segment within one range: {:?}", placed("fr_idx"));
+        let (_, rows) = ranges("fr_idx");
+        assert_eq!(rows, heap_ranges("fr", &[16, 32, 48]).0);
+    }
+
+    /// VACUUM's merges group segments by range first: after a build and after 20 flushes, every
+    /// segment lies in one range, and the index answers as an unclustered one.
+    #[pg_test]
+    fn merges_never_span_ranges() {
+        uniform("mr", 6400);
+        Spi::run(
+            "CREATE TABLE mu AS SELECT * FROM mr;
+             CREATE INDEX mr_idx ON mr USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4);
+             CREATE INDEX mu_idx ON mu USING bitbm25 (body, tenant)",
+        )
+        .unwrap();
+        // the build's four segments, one per range, stay apart
+        cleanup("mr_idx");
+        assert_eq!(segments("mr_idx"), 4);
+        assert_eq!(placed("mr_idx"), [Some(0), Some(1), Some(2), Some(3)]);
+        for round in 0..20u32 {
+            let from = 10_001 + round * 100;
+            more("mr", from, 100, 64, 9);
+            more("mu", from, 100, 64, 9);
+            flush("mr_idx");
+        }
+        let before = segments("mr_idx");
+        cleanup("mr_idx");
+        let after = segments("mr_idx");
+        assert!(after < before, "merged: {before} segments, then {after}");
+        let p = placed("mr_idx");
+        assert!(p.iter().all(Option::is_some), "every segment within one range: {p:?}");
+        assert!(p.contains(&Some(4)), "the NULL keys' range: {p:?}");
+        let (_, rows) = ranges("mr_idx");
+        let (want, nulls) = heap_ranges("mr", &[16, 32, 48]);
+        assert_eq!(rows, want);
+        assert_eq!(info("mr_idx")["partition_by"]["null_rows"], json!(nulls));
+        same_answers("mr", "mu");
+    }
+
+    /// A filter on the key settles whole segments: eight ranges, a tenant's query reads one,
+    /// after the build and after flushes and merges.
+    #[pg_test]
+    fn segments_pruned_explain() {
+        uniform("sp", 8000);
+        Spi::run("CREATE INDEX sp_idx ON sp USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 8)").unwrap();
+        let q = "SELECT id FROM sp WHERE tenant = 5 AND body ==> 't1 OR t2 OR t3 OR t4'";
+        let pruned = |sql: &str| property(&analyzed(sql), "Segments Pruned");
+        assert!(count(&format!("SELECT count(*) FROM ({q}) x")) > 0);
+        assert_eq!(pruned(q), Some(7));
+        // more rows in every range, flushed, then VACUUM's merges: still only tenant 5's range
+        for round in 0..4u32 {
+            more("sp", 10_001 + round * 400, 400, 64, 0);
+            flush("sp_idx");
+        }
+        cleanup("sp_idx");
+        let p = placed("sp_idx");
+        let mine = p.iter().filter(|r| **r == Some(0)).count() as i64;
+        assert!(p.iter().all(Option::is_some), "{p:?}");
+        assert!((mine as usize) < p.len(), "{p:?}");
+        assert_eq!(pruned(q), Some(p.len() as i64 - mine), "{p:?}");
+        // under row-level security the engine's counters are hidden (R19)
+        Spi::run(
+            "ALTER TABLE sp ENABLE ROW LEVEL SECURITY; CREATE POLICY every ON sp USING (true);
+             CREATE ROLE bitbm25_spr; GRANT SELECT ON sp TO bitbm25_spr; SET ROLE bitbm25_spr",
+        )
+        .unwrap();
+        let text = analyzed(q);
+        Spi::run("RESET ROLE").unwrap();
+        assert!(text.contains("Engine Counters: hidden (row-level security)") && !text.contains("Segments Pruned"), "{text}");
+    }
+
+    /// The value of `label` in EXPLAIN's text output (`label: n`), if it is there.
+    fn property(text: &str, label: &str) -> Option<i64> {
+        text.lines().find_map(|l| l.trim().strip_prefix(&format!("{label}: "))?.parse().ok())
+    }
+
+    fn analyzed(sql: &str) -> String {
+        Spi::connect(|c| c.select(&format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"))
+    }
+
+    /// The first bitbm25 node's `cost` (startup or total) in EXPLAIN.
+    fn cost(sql: &str, cost: &str) -> f64 {
+        fn find(n: &Json, cost: &str) -> Option<f64> {
+            if n.get("Custom Plan Provider").and_then(|p| p.as_str()).is_some_and(|p| p.starts_with("bitbm25")) {
+                return n[cost].as_f64();
+            }
+            n.get("Plans")?.as_array()?.iter().find_map(|k| find(k, cost))
+        }
+        let plan = Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (FORMAT JSON) {sql}")).unwrap().unwrap().0;
+        find(&plan[0]["Plan"], cost).unwrap_or_else(|| panic!("no bitbm25 node: {plan}"))
+    }
+
+    fn startup(sql: &str) -> f64 {
+        cost(sql, "Startup Cost")
+    }
+
+    fn total(sql: &str) -> f64 {
+        cost(sql, "Total Cost")
+    }
+
+    /// The planner counts only the segments a filter on the key can match, and their share of
+    /// the postings; not for a user who may not see the key's statistics.
+    #[pg_test]
+    fn estimate_counts_matching_segments() {
+        uniform("ec", 8000);
+        Spi::run(
+            "CREATE TABLE ecu AS SELECT * FROM ec;
+             CREATE INDEX ec_idx ON ec USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 8);
+             CREATE INDEX ecu_idx ON ecu USING bitbm25 (body, tenant);
+             ANALYZE ec, ecu",
+        )
+        .unwrap();
+        assert_eq!((segments("ec_idx"), segments("ecu_idx")), (8, 1));
+        let filtered = |t: &str| format!("SELECT id FROM {t} WHERE tenant = 5 AND body ==> 't1 OR t2'");
+        let all = |t: &str| format!("SELECT id FROM {t} WHERE body ==> 't1 OR t2'");
+        let top = |t: &str| format!("SELECT id FROM {t} WHERE tenant = 5 AND body ==> 't1 OR t2' ORDER BY bitbm25.score(ctid) DESC LIMIT 10");
+        // unordered, the startup is opening the segments: one of eight
+        assert_eq!(startup(&filtered("ec")) * 8.0, startup(&all("ec")));
+        // the search's postings too: an ordered scan's startup holds its search (the ordered path
+        // forced: a top 10 of so few matches sorts them otherwise), below the unclustered
+        // index's one segment; so is an unordered scan's total
+        Spi::run("SET enable_sort = off").unwrap();
+        let (mine, theirs) = (startup(&top("ec")), startup(&top("ecu")));
+        Spi::run("RESET enable_sort").unwrap();
+        assert!(mine < theirs, "{mine} vs {theirs}");
+        assert!(total(&filtered("ec")) < total(&filtered("ecu")), "{} vs {}", total(&filtered("ec")), total(&filtered("ecu")));
+        // the bounds are statistics of rows: under row-level security no segment is pruned
+        Spi::run(
+            "ALTER TABLE ec ENABLE ROW LEVEL SECURITY; CREATE POLICY every ON ec USING (true);
+             CREATE ROLE bitbm25_ecr; GRANT SELECT ON ec TO bitbm25_ecr; SET ROLE bitbm25_ecr",
+        )
+        .unwrap();
+        let (f, a) = (startup(&filtered("ec")), startup(&all("ec")));
+        Spi::run("RESET ROLE").unwrap();
+        assert_eq!(f, a, "row-level security: every segment counted");
+        // SELECT on the columns the query reads (Postgres's acl_ok for its own statistics): pruned
+        Spi::run(
+            "ALTER TABLE ec DISABLE ROW LEVEL SECURITY; REVOKE SELECT ON ec FROM bitbm25_ecr;
+             GRANT SELECT (id, tenant, body) ON ec TO bitbm25_ecr; SET ROLE bitbm25_ecr",
+        )
+        .unwrap();
+        let (f, a) = (startup(&filtered("ec")), startup(&all("ec")));
+        Spi::run("RESET ROLE").unwrap();
+        assert_eq!(f * 8.0, a, "a column grant: pruned");
+    }
+
+    /// `index_info`'s ranges after per-range flushes: every row placed, the NULL keys apart;
+    /// under row-level security the cuts are hidden and the rows shown; without SELECT, refused.
+    #[pg_test]
+    fn index_info_ranges() {
+        uniform("ir", 6400);
+        Spi::run("CREATE INDEX ir_idx ON ir USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4)").unwrap();
+        more("ir", 10_001, 900, 64, 9);
+        flush("ir_idx");
+        let p = info("ir_idx")["partition_by"].clone();
+        assert_eq!(p["unplaced_rows"], json!(0), "{p}");
+        let (want, nulls) = heap_ranges("ir", &[16, 32, 48]);
+        assert_eq!(p["null_rows"], json!(nulls), "{p}");
+        assert!(nulls > 0);
+        let rows: Vec<u64> = p["ranges"].as_array().unwrap().iter().map(|r| r["rows"].as_u64().unwrap()).collect();
+        assert_eq!(rows, want, "{p}");
+        assert_eq!(p["ranges"][1]["lower"], json!([16]), "{p}");
+        assert_eq!(p["ranges"][1]["upper"], json!([32]), "{p}");
+        Spi::run(
+            "ALTER TABLE ir ENABLE ROW LEVEL SECURITY; CREATE POLICY every ON ir USING (true);
+             CREATE ROLE bitbm25_irr; GRANT SELECT ON ir TO bitbm25_irr; CREATE ROLE bitbm25_irn; SET ROLE bitbm25_irr",
+        )
+        .unwrap();
+        let h = info("ir_idx")["partition_by"].clone();
+        Spi::run("SET ROLE bitbm25_irn").unwrap();
+        let f = fields("SELECT bitbm25.index_info('ir_idx'::regclass)");
+        Spi::run("RESET ROLE").unwrap();
+        assert_eq!(h["hidden"], json!("row-level security"), "{h}");
+        for r in h["ranges"].as_array().unwrap() {
+            assert!(r["lower"].is_null() && r["upper"].is_null(), "{h}");
+        }
+        let hidden_rows: Vec<u64> = h["ranges"].as_array().unwrap().iter().map(|r| r["rows"].as_u64().unwrap()).collect();
+        assert_eq!(hidden_rows, want, "{h}");
+        assert_eq!(h["null_rows"], json!(nulls), "{h}");
+        assert_eq!(f[0], "42501", "{f:?}");
+    }
+    /// A key of two columns: flushes and merges group segments by the first column's ranges
+    /// (R31): every merge's output lies in a group some segment had before (never wider), and the
+    /// index answers as an unclustered one.
+    #[pg_test]
+    fn multi_column_merges_within_groups() {
+        Spi::run(
+            "CREATE TABLE mc (id int, a int, b int, body text);
+             INSERT INTO mc SELECT i, i % 6, i % 50, 't' || i % 300 || ' t' || i * 7 % 300 FROM generate_series(1, 6000) i;
+             CREATE TABLE mcu AS SELECT * FROM mc;
+             CREATE INDEX mc_idx ON mc USING bitbm25 (body, a, b) WITH (partition_by = 'a, b', target_segment_count = 8);
+             CREATE INDEX mcu_idx ON mcu USING bitbm25 (body, a, b)",
+        )
+        .unwrap();
+        for round in 0..12u32 {
+            let ins = format!("SELECT i, i % 6, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 50 END, 't' || i % 300 FROM generate_series({}, {}) i", 10_001 + round * 200, 10_200 + round * 200);
+            Spi::run(&format!("INSERT INTO mc {ins}; INSERT INTO mcu {ins}")).unwrap();
+            flush("mc_idx");
+        }
+        let groups = || -> Vec<Option<crate::descriptor::Group>> {
+            let rel = open("mc_idx");
+            let v = crate::view::open_view(&rel);
+            let r = v.desc.ranges.clone().expect("ranges");
+            let cols = v.desc.key_columns();
+            v.parts.iter().map(|p| r.group(&cols.iter().map(|&c| p.segment.column_bounds(c as u16)).collect::<Vec<_>>())).collect()
+        };
+        let before = groups();
+        cleanup("mc_idx");
+        let after = groups();
+        assert!(after.len() < before.len(), "merged: {} segments, then {}", before.len(), after.len());
+        for g in &after {
+            assert!(g.is_some() && before.contains(g), "{g:?} not among {before:?}");
+        }
+        for q in ["body ==> 't1 OR t2'", "body ==> 't3' AND a = 2", "body ==> 't4 OR t5' AND a = 1 AND b < 20", "body ==> 't6' AND b IS NULL", "body ==> 't7 OR t8' AND a >= 4"] {
+            assert_eq!(scored("mc", q), scored("mcu", q), "{q}");
+        }
     }
 }

@@ -636,7 +636,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             multi_paths(root, rel, rte, op, &cover, &live, &built, false, scores);
             return;
         }
-        let est = crate::scan::cost::estimate(root, rel, index, tree_restrictions(rel, &built.tree));
+        let est = crate::scan::cost::estimate(root, rel, index, tree_restrictions(rel, &built.tree), &crate::scan::pred::key_filters(root, &built.tree, &built.exprs, &desc));
         mark("estimate");
         let base = Private { index: (*index).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores, scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None, index_only: Vec::new(), k_hint: -1, parent: parent_oid(root, rel) };
         if PLANNER_WARNINGS.get() {
@@ -1138,7 +1138,7 @@ unsafe fn param_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             if built.tree.admits_every_row_given(desc.base.indexes_every_row) {
                 continue;
             }
-            let est = crate::scan::cost::estimate(root, rel, index, tree_restrictions(rel, &built.tree));
+            let est = crate::scan::cost::estimate(root, rel, index, tree_restrictions(rel, &built.tree), &crate::scan::pred::key_filters(root, &built.tree, &built.exprs, desc));
             let private = Private { scan_key: next_key(), tree: built.tree.clone(), ..base.clone() };
             add_path(rel, private.clone(), &built, std::ptr::null_mut(), (*rel).rows, crate::scan::cost::row_scan(&est, false, -1, false), ppi);
             if let Some((keys, names, pathkeys)) = supported_pathkeys(root, rel, index, desc) {
@@ -1205,7 +1205,7 @@ unsafe fn filter_only_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Re
                 continue;
             }
             (*(*root).glob).relationOids = pg_sys::lappend_oid((*(*root).glob).relationOids, (*i).indexoid);
-            let est = crate::scan::cost::estimate(root, rel, i, tree_restrictions(rel, &built.tree));
+            let est = crate::scan::cost::estimate(root, rel, i, tree_restrictions(rel, &built.tree), &crate::scan::pred::key_filters(root, &built.tree, &built.exprs, &desc));
             // (no score binding: with no ==> a score would be 0 or an error depending on the plan)
             let base = Private { index: (*i).indexoid, mode: Mode::Row, keys: Vec::new(), key_names: Vec::new(), k: -1, first: -1, scores: Default::default(), scan_key: next_key(), agg_note: String::new(), tree: built.tree.clone(), sources: Vec::new(), multi: None, index_only: Vec::new(), k_hint: -1, parent: parent_oid(root, rel) };
             add_path(rel, base.clone(), &built, std::ptr::null_mut(), (*rel).rows, crate::scan::cost::row_scan(&est, false, -1, false), std::ptr::null_mut());

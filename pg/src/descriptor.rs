@@ -109,12 +109,19 @@ impl Ranges {
     /// first column falls within the first column's bounds (where a later column decides), leaves
     /// the segment unplaced. Exact for a one-column key: a segment inside one range is placed.
     pub(crate) fn place(&self, bounds: &[bitbm25::ColumnBounds]) -> Option<u16> {
+        let g = self.group(bounds)?;
+        (g.lo == g.hi && (!g.nulls || g.lo == self.count)).then_some(g.lo)
+    }
+
+    /// A segment's merge group (spec §5, R31), from its key columns' bounds: the ranges from
+    /// `lo` to `hi` whose cuts' first values cover its first column's bounds (one range, for a
+    /// segment within one range of a one-column key), and whether a key column holds a NULL. A
+    /// key column NULL in every row: the NULL range alone. None when the bounds tell nothing (no
+    /// row). Segments of one group merge into a segment of that group, never wider.
+    pub(crate) fn group(&self, bounds: &[bitbm25::ColumnBounds]) -> Option<Group> {
         use std::cmp::Ordering::{Equal, Less};
         if bounds.iter().any(|b| b.min_max.is_none() && b.nulls) {
-            return Some(self.count);
-        }
-        if bounds.iter().any(|b| b.nulls) {
-            return None;
+            return Some(Group { lo: self.count, hi: self.count, nulls: true });
         }
         let (min, max) = bounds.first()?.min_max.as_ref()?;
         let single = bounds.len() == 1;
@@ -125,7 +132,8 @@ impl Ranges {
             _ => false,
         });
         let hi = self.cuts.partition_point(|c| matches!(c[0].pg_cmp(max), Some(Less | Equal)));
-        (lo == hi).then(|| u16::try_from(lo).expect("fewer cuts than ranges"))
+        let at = |n: usize| u16::try_from(n).expect("fewer cuts than ranges");
+        Some(Group { lo: at(lo), hi: at(hi), nulls: bounds.iter().any(|b| b.nulls) })
     }
 
     fn encode(&self, w: &mut Out) {
@@ -157,6 +165,14 @@ impl Ranges {
             .collect();
         Ranges { cuts, count }
     }
+}
+
+/// A segment's merge group (`Ranges::group`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Group {
+    pub(crate) lo: u16,
+    pub(crate) hi: u16,
+    pub(crate) nulls: bool,
 }
 
 /// Two key tuples in Postgres's order, column by column (`Value::pg_cmp`).
@@ -531,6 +547,22 @@ fn corrupt(what: String) -> ! {
 impl Descriptor {
     pub(crate) fn id(&self) -> SchemaId {
         SchemaId { base: self.base.fingerprint(), paths: self.paths.len() as u32 }
+    }
+
+    /// `partition_by`'s key columns as engine column numbers (their places among the
+    /// descriptor's columns), in the option's order; empty without it.
+    pub(crate) fn key_columns(&self) -> Vec<usize> {
+        let at = |c: &i16| self.base.columns.iter().position(|d| d.column == *c).expect("partition_by names covered columns");
+        self.base.partition_by.iter().map(at).collect()
+    }
+
+    /// The key range of a row's engine column values (`Ranges::range_of` over `key_columns`);
+    /// 0 without `partition_by`.
+    pub(crate) fn range_of_row(&self, key_cols: &[usize], values: &[bitbm25::Value<'static>]) -> u16 {
+        match &self.ranges {
+            Some(r) if !key_cols.is_empty() => r.range_of(&key_cols.iter().map(|&c| values[c].clone()).collect::<Vec<_>>()),
+            _ => 0,
+        }
     }
 
     /// The version this descriptor is written in: 5 with `partition_by`, else 4.

@@ -1801,6 +1801,46 @@ impl Tree {
     }
 }
 
+/// The top-level filters (the root's children if it is an AND, else the root) on
+/// `partition_by`'s key columns whose values are constants at planning, as the engine's: what
+/// the planner's estimate prunes segments by (spec §5), as a search skips them by its top-level
+/// filters. Empty without the option.
+pub(crate) unsafe fn key_filters(root: *mut pg_sys::PlannerInfo, tree: &Tree, exprs: &[*mut pg_sys::Node], desc: &Descriptor) -> Vec<bitbm25::Filter> {
+    if desc.base.partition_by.is_empty() {
+        return Vec::new();
+    }
+    let keys = desc.key_columns();
+    let top = match &tree.pred {
+        PlanPred::And(v) => v.as_slice(),
+        p => std::slice::from_ref(p),
+    };
+    let mut values = vec![None; exprs.len()];
+    let mut out = Vec::new();
+    for f in top {
+        let PlanPred::Filter { kind, col, arg, json_typed: false, src: 0 } = f else { continue };
+        if !keys.contains(&(*col as usize)) {
+            continue;
+        }
+        if !matches!(kind, FilterKind::IsNull | FilterKind::Test(_)) {
+            let Some(&e) = exprs.get(*arg as usize) else { continue };
+            // SAFETY: a planner expression of this query.
+            let c = unsafe { pg_sys::estimate_expression_value(root, e) };
+            // SAFETY: a node, read by its tag.
+            if unsafe { (*c).type_ } != pg_sys::NodeTag::T_Const {
+                continue;
+            }
+            let c = c.cast::<pg_sys::Const>();
+            // SAFETY: a Const node.
+            values[*arg as usize] = unsafe { (!(*c).constisnull).then(|| ((*c).constvalue, (*c).consttype)) };
+        }
+        let inp = Inputs { values: &values, desc, field_of: &|_| None, fields: &[] };
+        if let Some(Pred::Filter(f)) = filter(f, &inp) {
+            out.push(f);
+        }
+    }
+    out
+}
+
 /// What `to_engine` needs from the scan: each custom_exprs value evaluated at scan start (None
 /// for NULL), with its type, how to resolve a leaf's field, and the schema's fields.
 pub(crate) struct Inputs<'a> {

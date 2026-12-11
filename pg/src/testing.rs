@@ -317,7 +317,7 @@ mod bitbm25 {
         let (chain, crc, claims) = w.finish().unwrap();
         let seg = crate::page::manifest::SegmentEntry { chain, rows: 1, format_version: 6, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
         let d = match replace {
-            None => crate::page::manifest::Delta::AddSegment { seg: seg.clone(), flushed: None, claims },
+            None => crate::page::manifest::Delta::AddSegments { segs: vec![seg.clone()], flushed: None, claims },
             Some(old) => crate::page::manifest::Delta::ReplaceSegments { inputs: vec![old], output: Some(seg.clone()), claims },
         };
         crate::page::manifest::swap(rel, d);

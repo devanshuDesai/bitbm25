@@ -65,8 +65,10 @@ pub(crate) struct Flushed {
 }
 
 pub(crate) enum Delta {
-    /// A new segment: a build's, or a flush's with what it flushed.
-    AddSegment { seg: SegmentEntry, flushed: Option<Flushed>, claims: Vec<Claim> },
+    /// New segments, all published by this one swap: a build's, or a flush's (one per key range
+    /// its rows touch, spec §5) with what it flushed, so a crash leaves every one of them and the
+    /// moved pending head, or none.
+    AddSegments { segs: Vec<SegmentEntry>, flushed: Option<Flushed>, claims: Vec<Claim> },
     ReplaceExclusions { exclusions: Vec<(u64, ChainRef, u64, u32)>, claims: Vec<Claim> },
     /// A merge: its inputs leave, and its output (none when no row of them was left) stands where
     /// the first of them stood.
@@ -235,8 +237,8 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
     let mut m = read_manifest(rel, &meta);
     let (mut published, mut moved, mut recycled, mut schema) = (Vec::new(), None, Vec::new(), None);
     match d {
-        Delta::AddSegment { seg, flushed, claims } => {
-            m.segments.push(seg);
+        Delta::AddSegments { segs, flushed, claims } => {
+            m.segments.extend(segs);
             published = claims;
             if let Some(f) = flushed {
                 retire_pages(&mut m, Runs::from_pages(f.pages), None);

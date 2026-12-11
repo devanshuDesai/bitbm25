@@ -135,18 +135,30 @@ fn budget() -> usize {
 /// `target_segment_count` a run whose merge would leave fewer segments than that merges only its
 /// newest members, as many as leave exactly that many (R26: merging stops at the target rather
 /// than at nothing, so flushed segments can't pile up). A run with no row left is dropped.
+///
+/// With `partition_by` (execution-scale spec §5) the plan is made for each merge group apart
+/// (`merge_groups`), so no merge spans two of them, and `target_segment_count` (the range count)
+/// stops no merge: a group's segments merge as they would alone.
 fn merge_all(index: &PgRelation) {
     let o = crate::options::from_relation(index);
     let (budget, threshold) = (budget(), o.dead_percent_threshold);
-    let target = o.target_segment_count.map_or(0, |t| usize::try_from(t).expect("a u32 fits usize"));
     let cap = o.max_merged_segment_kb.map(|kb| kb.saturating_mul(1024));
     let mut skipped = std::collections::HashSet::new();
     loop {
         let view = crate::view::open_view(index);
-        let stats: Vec<_> = view.entries.iter().map(|e| e.stats()).collect();
+        let target = match (&view.desc.ranges, o.target_segment_count) {
+            (None, Some(t)) => usize::try_from(t).expect("a u32 fits usize"),
+            _ => 0,
+        };
         let mut count = view.entries.len();
         let mut merged = false;
-        for group in bitbm25::merge_plan(&stats, threshold).iter().rev() {
+        // the engine's plan for each set of segments that may merge, in view positions
+        let mut plan: Vec<Vec<usize>> = Vec::new();
+        for members in merge_groups(&view) {
+            let stats: Vec<_> = members.iter().map(|&i| view.entries[i].stats()).collect();
+            plan.extend(bitbm25::merge_plan(&stats, threshold).into_iter().map(|g| g.into_iter().map(|j| members[j]).collect::<Vec<usize>>()));
+        }
+        for group in plan.iter().rev() {
             let runs: Vec<&[usize]> = if group.len() == 1 {
                 vec![&group[..]]
             } else {
@@ -187,6 +199,25 @@ fn merge_all(index: &PgRelation) {
             return;
         }
     }
+}
+
+/// The segments of `view` that may merge together, each set in manifest order: every segment,
+/// or with `partition_by` those of one merge group (`Ranges::group`, R31: by their key columns'
+/// bounds, so a merge's output stays in its inputs' ranges), a segment whose bounds tell no group
+/// alone.
+fn merge_groups(view: &crate::view::View) -> Vec<Vec<usize>> {
+    let Some(r) = &view.desc.ranges else { return vec![(0..view.entries.len()).collect()] };
+    let cols = view.desc.key_columns();
+    let mut groups: std::collections::BTreeMap<crate::descriptor::Group, Vec<usize>> = std::collections::BTreeMap::new();
+    let mut alone = Vec::new();
+    for (i, p) in view.parts.iter().enumerate() {
+        let bounds: Vec<bitbm25::ColumnBounds> = cols.iter().map(|&c| p.segment.column_bounds(c as u16)).collect();
+        match r.group(&bounds) {
+            Some(g) => groups.entry(g).or_default().push(i),
+            None => alone.push(vec![i]),
+        }
+    }
+    groups.into_values().chain(alone).collect()
 }
 
 /// One group merged into a new chain, written straight into claimed pages; None if the merge

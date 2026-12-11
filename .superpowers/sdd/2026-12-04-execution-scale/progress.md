@@ -1640,3 +1640,116 @@ PGRX_HOME `pgrx-w2` (servers 29317/29318), rustup's rustc 1.100.0 (0ef1bc386). S
   `partition_by_tests` filter, 8 of 8. Full suites: pgrx pg18 (`c5-all18.log`) 687 of 687, pg17
   (`c5-all17.log`) 685 of 685; engine `cargo test` (`c5-engine.log`) 491 passed, 1 ignored (C0's
   count: `pg_cmp`'s method adds no test). No timing failure. No TAP test in C5.
+
+### C6: `partition_by`: per-range flushes and merges, pruned estimates, `index_info`
+
+- **Tests first** (`pg/src/partition_by_tests.rs`): the plan's `flush_per_range`,
+  `merges_never_span_ranges`, `segments_pruned_explain`, `estimate_counts_matching_segments`,
+  `index_info_ranges`; `pg/t/045_partitions.pl`'s crash at `bitbm25-flush-ranges-before-swap` (a
+  second cluster, `partition_by_crash`, with `injection_points` preloaded); engine
+  `tests/execution_scale.rs` `filter_truth_is_what_a_search_skips` (below). No scaffolding: the
+  pgrx tests compile at C5's head.
+- **RED** on pg18 at C5's head (`c6-red18.log`): the five new tests failed, each on the missing
+  behaviour, C5's eight passed — `flush_per_range` on one new segment where three were expected;
+  `index_info_ranges` on `unplaced_rows` 900 after a flush; `merges_never_span_ranges` on a segment
+  spanning ranges after 20 flushes and VACUUM's merges (`[Some(0), Some(1), Some(2), None]`; the
+  build's four segments survived the first cleanup only through R26's target rule);
+  `segments_pruned_explain` on an unplaced segment after flushes and merges (its first
+  assertion, `Segments Pruned: 7` on the fresh build, passed: C4 and C5 already prune a build's
+  segments); `estimate_counts_matching_segments` on the unordered startup (eight segments counted
+  for `tenant = 5`). Engine (`c6-engine-red.log`): `no method named filter_truth`.
+  TAP at C5's head (`c6-tap-red18.log`, the suite worktree at 89d9c7d with the new 045): C5's 8
+  assertions passed, then the crash case timed out waiting for the wait event
+  `bitbm25-flush-ranges-before-swap` (no such injection point before C6), `Result: FAIL`; the suite
+  worktree's file restored after.
+- Design:
+  - `page/manifest.rs`: `Delta::AddSegment` became `Delta::AddSegments { segs, flushed, claims }`
+    (the plan's interface; one variant, so the build's and the tests' single segment is a vec of
+    one): one swap adds every segment and moves the pending head, so a crash leaves all or none.
+  - `pending.rs` `flush_all`: the decoded rows routed by `Descriptor::range_of_row` (the build's
+    routing, now shared: `Descriptor::key_columns` moved from build.rs), one segment per range they
+    touch, in range order, each written to its own chain, then the injection point
+    `bitbm25-flush-ranges-before-swap`, then the one swap. Without `partition_by`, one group of
+    every row: the flush is the old one.
+  - `descriptor.rs`: `Ranges::group` (R31's merge group: the ranges `lo..=hi` whose cuts' first
+    values cover the first key column's bounds, plus whether a key column holds a NULL; a column
+    NULL in every row: the NULL range). `place` is now `group` with `lo == hi` (unchanged results).
+  - `vacuum.rs` `merge_all`: `merge_groups` splits the view's segments by group (a segment with no
+    group alone), `merge_plan` runs on each group's segments apart, its groups mapped back to view
+    positions. Without `partition_by`, one set of every segment: the plan is the old one.
+  - Engine `src/lib.rs`: `Segment::filter_truth(&Filter) -> Option<bool>`, public, the scan's own
+    `segment_truth` (C4's) — what a search skips a segment by.
+  - `scan/pred.rs` `key_filters(root, tree, exprs, desc)`: the tree's top-level filters (the root
+    AND's children, or the root) on key columns whose values `estimate_expression_value` makes
+    constants, converted by the executor's own `filter`; empty without `partition_by`.
+  - `scan/cost.rs` `estimate(.., key_filters)`: with filters, `matching` counts the segments no
+    filter settles FALSE (`filter_truth`) and their share of the live rows, from a per-generation
+    cache of the segments (`SEGMENTS`, `view::segment_rows`); only when `stats_visible_attrs` holds
+    for the key columns' heap attributes (`stats_visible`'s rule, split so attributes can be given
+    directly), else nothing is pruned. `segments` counts the kept ones; the `==>`s' postings and the
+    posting blocks (from the index's pages) are scaled by the share. Share 1 leaves every number as
+    before, bit for bit.
+  - Callers: `scan/plan.rs`'s three (`set_rel_pathlist`, `param_paths`, the filter-only paths) and
+    `scan/agg.rs`'s two pass `key_filters`; `scan/multi.rs` has no `estimate` call any more (the
+    plan's "Query shape's scan/multi.rs" caller moved into `cost::multi_cost`, which takes costs).
+- Ruling: `Delta::AddSegment` is renamed `AddSegments` and `page/tests.rs`'s five swaps, `testing.rs`
+  and `build.rs` pass `segs: vec![..]` — a mechanical rename of the delta, no assertion or query
+  changed — cost if wrong: none.
+- Ruling: the engine gains `Segment::filter_truth` (src/lib.rs is outside C6's file list) — the
+  plan's estimate needs "segments whose key bounds can match the pushed key filters", and the
+  scan's own `segment_truth` is that rule; a second copy in the extension over `ColumnBounds`
+  could drift from what the scan skips. It calls no new code in any search — cost if wrong: one
+  public method more.
+- Ruling: `range_group` is `Ranges::group(bounds) -> Option<Group>` with `Group { lo, hi, nulls }`,
+  not the plan's `range_group(r, seg, first_col) -> Option<u16>` — a `u16` can't name R31's "set of
+  adjacent ranges"; segments merge only with segments of the same `(lo, hi, nulls)`, so a merge's
+  output never covers more ranges than its inputs (for a one-column key, segments after C6 are
+  each in one range, `lo == hi`); NULLs are part of the key so the NULL range's segments of a
+  multi-column key (first column non-NULL) never merge with non-NULL ones — cost if wrong: for a
+  multi-column key, more groups than strictly needed, so fewer merges.
+- Ruling: under `partition_by`, `target_segment_count` (the range count) stops no merge in
+  `merge_all` (R26's keep-T rule is off), as C5 turned off R26's row cut — a group merges as it
+  would alone; with the rule on, a range with no segment (all keys moved) would hold merges back
+  in others — cost if wrong: none found.
+- Ruling: pruning applies to the plan's estimate only where the filter is a planning-time
+  constant (`estimate_expression_value`); a generic plan's `$1` prunes nothing in the estimate
+  (the executor still skips segments) — the plan's wording — cost if wrong: a generic plan priced
+  as unclustered.
+- Ruling: for a filter-only tree (no `==>`), `postings` stays `matches` (already the filtered rows)
+  and only `posting_blocks` is scaled — scaling `matches` again would count the key filter's
+  selectivity twice — cost if wrong: none.
+- Ruling: `estimate_counts_matching_segments` compares the ordered top 10's startup under
+  `SET enable_sort = off`, and adds the unordered scan's total cost — its first GREEN run
+  (`c6-green18.log`) failed with both startups 2.5: a top 10 of about 2.5 expected matches plans
+  Sort over the unordered scan, whose startup is the segments alone (1 against 1), so the written
+  comparison could never see the search; forced, the ordered scan's startup holds the search — cost
+  if wrong: none; the comparison is the plan's, on the path it describes. Its RED (C5) failed
+  earlier, on the unordered ×8 assertion.
+- Ruling: tests beyond the plan: `segments_pruned_explain` also after four flushes and VACUUM's
+  merges (pruned = segments outside tenant 5's range) and under row-level security (counters
+  hidden, R19); `estimate_counts_matching_segments` also under row-level security (nothing
+  pruned) and with a column grant (pruned, Postgres's acl_ok); `index_info_ranges` also with NULL
+  keys and without SELECT (42501); `merges_never_span_ranges` also the build's segments through
+  a cleanup and NULL keys; `multi_column_merges_within_groups` (R31: a two-column key's merges
+  stay within groups seen before, answers equal) — cost if wrong: none.
+- Security: everything C6 shows goes through existing gates — `index_info`'s cuts under R18
+  (C5; pinned again here after flushes, under row-level security and without SELECT), EXPLAIN's
+  `Segments Pruned` under R19 (pinned under row-level security), and the estimate's pruning under
+  `stats_visible`'s rule (through `parent_oid`/`secured` for a partition read through its parent,
+  unchanged): pinned under row-level security and a column grant. A role without SELECT on the key
+  column can't run a query naming it, so there is no estimate to test for it.
+- `multi_column_merges_within_groups` was written after GREEN, as the review of R31's grouping (no
+  RED: at C5's head it doesn't compile, `Ranges::group` being new).
+- Docs: `pg/README.md` (`partition_by`'s paragraph: per-range flushes, merges within a range,
+  `Segments Pruned`, the planner's pruned estimate and who it applies to),
+  `pg/docs/functions/index_info.md` (`unplaced_rows`: none for a one-column key; a multi-column key
+  can leave some; pending rows in none).
+- **GREEN** on pg18 (`c6-green18.log`, `c6-green18b.log` after the ruling above, `c6-green18c.log`
+  with the multi-column test): the `partition_by_tests` filter, 14 of 14. Engine
+  (`c6-engine-green.log`): `filter_truth_is_what_a_search_skips` 1 of 1. Full suites:
+  `./check.sh 18` (`c6-check18.log`): pgrx 693 of 693, isolation 10 of 10, TAP Files=29
+  Tests=581 PASS (t/045 with the crash case; t/030, t/032, t/033 skipped: no `LEAD_PORT`);
+  `./check.sh 17` (`c6-check17.log`): pgrx 691 of 691, isolation 10 of 10, TAP Files=29
+  Tests=581 PASS (same skips); engine `cargo test` (`c6-engine.log`): 492 passed, 1 ignored (C5's
+  491 and the new test). `filter_only_path_competes` and `join_order_uses_estimate` pass in both
+  pgrx suites. No timing failure.

@@ -683,4 +683,37 @@ mod bounds {
         assert!(ran >= 180, "{ran} of 200 predicates ran");
         assert!(pruned >= 500, "only {pruned} segments skipped: a weak test"); // 1,056 when written (60 before C4)
     }
+    /// A host's reading of segment skipping (`Segment::filter_truth`, the planner's estimate in
+    /// C6): FALSE exactly where a search prunes the segment, TRUE only where every row holds it.
+    #[test]
+    fn filter_truth_is_what_a_search_skips() {
+        let s = seg3(&(0..100).map(|i| (Some(i as i64 + 1), Some(if i % 2 == 0 { b"b" as &[u8] } else { b"d" }), None)).collect::<Vec<_>>());
+        let n = |op, v| Filter::Cmp { col: 0, op, value: Value::Int(v) };
+        let filters = [
+            n(CmpOp::Eq, 0),
+            n(CmpOp::Eq, 50),
+            n(CmpOp::Gt, 100),
+            n(CmpOp::Ge, 1),
+            n(CmpOp::Lt, 1),
+            n(CmpOp::Le, 100),
+            Filter::In { col: 0, values: vec![Value::Int(-1), Value::Int(500)] },
+            Filter::In { col: 0, values: vec![Value::Int(7)] },
+            Filter::IsNull(0),
+            Filter::IsNull(2),
+            Filter::Prefix { col: 1, prefix: b"c".to_vec() },
+            Filter::Prefix { col: 1, prefix: b"e".to_vec() },
+        ];
+        for f in filters {
+            let (matched, pruned) = kept(&s, f.clone());
+            let t = s.filter_truth(&f);
+            assert_eq!(t == Some(false), pruned, "{f:?}: {t:?}");
+            if t == Some(true) {
+                assert_eq!(matched, 100, "{f:?}");
+            }
+        }
+        assert_eq!(s.filter_truth(&n(CmpOp::Ge, 1)), Some(true));
+        assert_eq!(s.filter_truth(&n(CmpOp::Eq, 0)), Some(false));
+        assert_eq!(s.filter_truth(&n(CmpOp::Eq, 50)), None);
+        assert_eq!(s.filter_truth(&Filter::IsNull(2)), Some(true), "a column NULL in every row");
+    }
 }

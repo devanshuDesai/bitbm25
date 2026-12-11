@@ -166,7 +166,9 @@ pub(crate) fn maybe_flush(index: &PgRelation, pending: &PendingRef) {
 
 /// Flushes every entry up to the tail as it is now: a segment built from them and written to its
 /// own chain, then one manifest swap that adds it and moves the list's head past them (spec
-/// "Flushing"). Entries appended meanwhile stay pending. The caller holds the structure lock.
+/// "Flushing"). With `partition_by`, one segment per key range the rows touch, in range order,
+/// all added by that one swap (execution-scale spec §5). Entries appended meanwhile stay pending.
+/// The caller holds the structure lock.
 pub(crate) fn flush_all(index: &PgRelation, _guard: &StructureGuard) {
     fn raise<T>(e: std::io::Error) -> T {
         crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
@@ -180,17 +182,32 @@ pub(crate) fn flush_all(index: &PgRelation, _guard: &StructureGuard) {
     let desc = crate::descriptor::read_descriptor(index, &meta);
     let rows = decode_rows(index, &desc, &s.rows);
     let bytes_flushed = s.rows.iter().map(|r| r.2.len() as u64).sum();
-    let mut b = desc.builder();
-    for (id, _, row) in &rows {
-        row.add_to(&mut b, *id).unwrap_or_else(raise);
+    // the rows of each key range (one range without partition_by)
+    let key_cols = desc.key_columns();
+    let mut ranges: std::collections::BTreeMap<u16, Vec<&(u64, bitbm25::SchemaId, OwnedRow)>> = std::collections::BTreeMap::new();
+    if key_cols.is_empty() {
+        ranges.insert(0, rows.iter().collect());
+    } else {
+        for r in &rows {
+            ranges.entry(desc.range_of_row(&key_cols, &r.2.values)).or_default().push(r);
+        }
     }
-    let mut bytes = Vec::new();
-    let info = b.write_to(&mut bytes).unwrap_or_else(raise);
-    let (chain, crc, claimed) = write_exact(index, Kind::Segment, &bytes, || crate::inject::injection_point(c"bitbm25-flush-after-claim"));
-    crate::inject::injection_point(c"bitbm25-flush-after-write");
-    let seg = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: claimed.pages.clone() };
+    let (mut segs, mut claims) = (Vec::with_capacity(ranges.len()), Vec::with_capacity(ranges.len()));
+    for range in ranges.into_values() {
+        let mut b = desc.builder();
+        for (id, _, row) in range {
+            row.add_to(&mut b, *id).unwrap_or_else(raise);
+        }
+        let mut bytes = Vec::new();
+        let info = b.write_to(&mut bytes).unwrap_or_else(raise);
+        let (chain, crc, claimed) = write_exact(index, Kind::Segment, &bytes, || crate::inject::injection_point(c"bitbm25-flush-after-claim"));
+        crate::inject::injection_point(c"bitbm25-flush-after-write");
+        segs.push(SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: claimed.pages.clone() });
+        claims.push(claimed);
+    }
+    crate::inject::injection_point(c"bitbm25-flush-ranges-before-swap");
     let flushed = Flushed { head: p.tail, rows: s.rows.len() as u64, bytes: bytes_flushed, pages: s.pages, overflow: s.overflow };
-    swap(index, Delta::AddSegment { seg, flushed: Some(flushed), claims: vec![claimed] });
+    swap(index, Delta::AddSegments { segs, flushed: Some(flushed), claims });
 }
 
 /// The entries' rows, decoded under the current descriptor (an entry written under fewer jsonb

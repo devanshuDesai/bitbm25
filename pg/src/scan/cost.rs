@@ -21,6 +21,9 @@ type Key = (u32, u32, u32, u64, u64); // relfilelocator, incarnation, generation
 thread_local! {
     /// Per index state: its segments' count, and each (field, query text)'s matching fraction.
     static CACHE: RefCell<HashMap<Key, (u64, HashMap<(u16, String), (f64, f64)>)>> = RefCell::new(HashMap::new());
+    /// Per `partition_by` index: its segments with their live rows, whose key bounds the
+    /// estimate prunes by (spec §5).
+    static SEGMENTS: RefCell<HashMap<Key, std::rc::Rc<Vec<(u64, bitbm25::Segment)>>>> = RefCell::new(HashMap::new());
 }
 
 /// The fraction of a field's rows `q` matches, from its statistics, the terms independent (plan
@@ -262,6 +265,16 @@ pub(crate) unsafe fn may_see_stats(heap: pg_sys::Oid, attnos: &[i16]) -> bool {
 /// UNION ALL's subquery above it being no table): no security quals on any ancestor, and that
 /// table's row-level security and privileges, its columns found by name (spec §4).
 unsafe fn stats_visible(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, relid: i32, left: *mut pg_sys::Node) -> bool {
+    // SAFETY: the planner's expression.
+    unsafe {
+        let mut attrs: *mut pg_sys::Bitmapset = std::ptr::null_mut();
+        pg_sys::pull_varattnos(left, relid as pg_sys::Index, &mut attrs);
+        stats_visible_attrs(root, rel, relid, attrs)
+    }
+}
+
+/// `stats_visible` for the heap columns in `attrs` (`pull_varattnos`' numbering).
+unsafe fn stats_visible_attrs(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, relid: i32, attrs: *mut pg_sys::Bitmapset) -> bool {
     // SAFETY: the planner's range table and catalog checks.
     unsafe {
         let rte = *(*root).simple_rte_array.add(relid as usize);
@@ -277,8 +290,6 @@ unsafe fn stats_visible(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOpt
         if pg_sys::pg_class_aclcheck(table, user, pg_sys::ACL_SELECT as pg_sys::AclMode) == pg_sys::AclResult::ACLCHECK_OK {
             return true;
         }
-        let mut attrs: *mut pg_sys::Bitmapset = std::ptr::null_mut();
-        pg_sys::pull_varattnos(left, relid as pg_sys::Index, &mut attrs);
         let mut col = -1;
         let mut any = false;
         loop {
@@ -589,8 +600,60 @@ fn batched(e: &Estimate, rows: f64) -> f64 {
     heap_batched(rows, e.cap, e.pages).min(heap_random(e, rows))
 }
 
-/// The estimate for the rows `restrictions` (the tree's non-residual ones) select.
-pub(crate) unsafe fn estimate(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, restrictions: *mut pg_sys::List) -> Estimate {
+/// With `partition_by`, the segments of `index` a search with these top-level filters on its key
+/// columns reads (those the filters can't settle FALSE by their key bounds, as a search skips
+/// the others: `Segment::filter_truth`), and their share of the segments' live rows. None, so
+/// that nothing is pruned, when the user may not see the key columns' statistics
+/// (`stats_visible`'s rule): the bounds are statistics of rows (R18).
+unsafe fn matching(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, r: &PgRelation, meta: &crate::page::meta::Meta, key: Key, filters: &[bitbm25::Filter]) -> Option<(u64, f64)> {
+    // SAFETY: the planner's structures for the relation and its index.
+    unsafe {
+        // the key columns' heap attributes (an expression's columns for an expression column)
+        let desc = crate::descriptor::read_descriptor(r, meta);
+        let (mut attrs, mut exprs): (*mut pg_sys::Bitmapset, _) = (std::ptr::null_mut(), PgList::<pg_sys::Node>::from_pg((*index).indexprs).iter_ptr().collect::<Vec<_>>().into_iter());
+        let mut nth_expr = Vec::new();
+        for c in 0..(*index).ncolumns as usize {
+            let heap = *(*index).indexkeys.add(c);
+            nth_expr.push(if heap == 0 { exprs.next() } else { None });
+        }
+        for &c in &desc.base.partition_by {
+            let heap = *(*index).indexkeys.add(c as usize - 1);
+            if heap != 0 {
+                attrs = pg_sys::bms_add_member(attrs, heap - pg_sys::FirstLowInvalidHeapAttributeNumber);
+            } else if let Some(Some(e)) = nth_expr.get(c as usize - 1) {
+                pg_sys::pull_varattnos(*e, (*rel).relid, &mut attrs);
+            }
+        }
+        if !stats_visible_attrs(root, rel, (*rel).relid as i32, attrs) {
+            return None;
+        }
+        let segs = SEGMENTS.with(|c| c.borrow().get(&key).cloned()).unwrap_or_else(|| {
+            let segs = std::rc::Rc::new(crate::view::segment_rows(r));
+            SEGMENTS.with(|c| {
+                let mut c = c.borrow_mut();
+                c.retain(|k, _| (k.0, k.1, k.2) != (key.0, key.1, key.2));
+                c.insert(key, segs.clone());
+            });
+            segs
+        });
+        let (mut kept, mut live, mut total) = (0u64, 0u64, 0u64);
+        for (rows, seg) in segs.iter() {
+            total += rows;
+            if filters.iter().all(|f| seg.filter_truth(f) != Some(false)) {
+                kept += 1;
+                live += rows;
+            }
+        }
+        Some((kept, if total == 0 { 1.0 } else { live as f64 / total as f64 }))
+    }
+}
+
+/// The estimate for the rows `restrictions` (the tree's non-residual ones) select. With
+/// `partition_by`, `key_filters` are the tree's top-level filters on the key columns whose values
+/// are constants at planning (`pred::key_filters`; none otherwise): only the segments they can
+/// match are counted, and the `==>`s' postings and posting blocks scaled by those segments' share
+/// of the rows (spec §5).
+pub(crate) unsafe fn estimate(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, index: *mut pg_sys::IndexOptInfo, restrictions: *mut pg_sys::List, key_filters: &[bitbm25::Filter]) -> Estimate {
     // SAFETY: the planner's structures.
     unsafe {
         let sel = if restrictions.is_null() { 1.0 } else { pg_sys::clauselist_selectivity(root, restrictions, (*rel).relid as i32, pg_sys::JoinType::JOIN_INNER, std::ptr::null_mut()) };
@@ -610,6 +673,8 @@ pub(crate) unsafe fn estimate(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::
             });
             n
         });
+        // the segments the key filters leave (all of them without), and their share of the rows
+        let (n, share) = if key_filters.is_empty() { None } else { matching(root, rel, index, &r, &meta, key, key_filters) }.unwrap_or((n, 1.0));
         let segments = n as f64 + if meta.pending.rows > 0 { 1.0 } else { 0.0 };
         // the postings the ==>s read (a filter-only tree reads its matches' column values)
         let ops = crate::scan::match_operators();
@@ -617,8 +682,8 @@ pub(crate) unsafe fn estimate(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::
             (Some(ops), false) => PgList::<pg_sys::RestrictInfo>::from_pg(restrictions).iter_ptr().map(|r| node_postings(root, (*rel).relid as i32, (*r).clause.cast(), ops)).sum(),
             _ => 0.0,
         };
-        let postings = if frac > 0.0 { ((*rel).tuples * frac).max(1.0) } else { matches };
-        let posting_blocks = ((*index).pages as f64).min(postings).max(1.0);
+        let postings = if frac > 0.0 { ((*rel).tuples * frac * share).max(1.0) } else { matches };
+        let posting_blocks = ((*index).pages as f64 * share).min(postings).max(1.0);
         let pages = (*rel).pages as f64;
         let cap = batch_cap() as f64;
         Estimate { matches, rows: (*rel).rows, segments: segments.max(1.0), pages, cap, heap_in_order: heap_in_order(matches, pages), postings, posting_blocks, root, index_pages: (*index).pages as f64 }

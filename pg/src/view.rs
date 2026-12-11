@@ -177,6 +177,13 @@ pub(crate) fn segment_parts(rel: &PgRelation) -> (Vec<Part>, u64) {
     (v.parts, n)
 }
 
+/// The index's segments alone, each with its live rows (the planner's pruning estimate,
+/// execution-scale spec §5).
+pub(crate) fn segment_rows(rel: &PgRelation) -> Vec<(u64, Segment)> {
+    let v = open(rel, false);
+    v.entries.iter().zip(v.parts).map(|(e, p)| (e.rows - e.excluded, p.segment)).collect()
+}
+
 pub(crate) fn open_view(rel: &PgRelation) -> View {
     open(rel, true)
 }

@@ -1376,7 +1376,7 @@ pub(crate) unsafe fn create_group_paths(root: *mut pg_sys::PlannerInfo, input: *
             Ok(None) => return,
             Err(n) => return note(&paths, n),
         };
-        let est = crate::scan::cost::estimate(root, input, info, crate::scan::plan::tree_restrictions(input, &private.tree));
+        let est = crate::scan::cost::estimate(root, input, info, crate::scan::plan::tree_restrictions(input, &private.tree), &crate::scan::pred::key_filters(root, &private.tree, &exprs, &desc));
         // (no per-row charge for the aggregates and keys: Postgres's Agg charges its transition
         // and grouping work per row above its scan, and the engine's replaces it, so the same
         // charge here would only tie this path with the row scan where no page is all-visible)
@@ -1534,7 +1534,7 @@ pub(crate) unsafe fn create_window_paths(root: *mut pg_sys::PlannerInfo, input: 
         (*child).path.parallel_safe = false;
         (*child).path.parallel_workers = 0;
         (*child).path.rows = (*input).rows;
-        let est = crate::scan::cost::estimate(root, input, info, crate::scan::plan::tree_restrictions(input, &private.tree));
+        let est = crate::scan::cost::estimate(root, input, info, crate::scan::plan::tree_restrictions(input, &private.tree), &crate::scan::pred::key_filters(root, &private.tree, &exprs, &desc));
         let mut bounded = Private::from_list((*ordered).custom_private);
         (bounded.k, bounded.first) = (k, crate::scan::cost::first_refill(&est, k));
         let mut list = PgList::<pg_sys::Node>::from_pg(bounded.to_list());

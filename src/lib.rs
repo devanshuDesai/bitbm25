@@ -485,6 +485,14 @@ impl Segment {
             }
         }
     }
+
+    /// Filter `f` over every row of this segment, judged from its column's bounds as a search
+    /// settles whole segments: `Some(false)` if no row holds it TRUE (a search skips the segment),
+    /// `Some(true)` if every row does, `None` if only its blocks can tell. For a host's estimate
+    /// of the segments a search reads.
+    pub fn filter_truth(&self, f: &Filter) -> Option<bool> {
+        scan::segment_truth(self.index(), f)
+    }
 }
 
 impl Search {

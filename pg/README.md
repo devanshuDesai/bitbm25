@@ -232,8 +232,12 @@ about equal rows, cut over `ANALYZE`'s statistics of a one-column key, else over
 keys, and writes one segment per range (more under `max_merged_segment_size`), keys with a NULL in
 a range of their own. A key holding more than a range's share stays whole in one range, so a range
 can hold more. The columns are part of the index's definition (changing them needs `REINDEX`);
-the cuts are the build's, and `bitbm25.index_info` shows them with each range's rows. Rows and
-scores never depend on it.
+the cuts are the build's, and `bitbm25.index_info` shows them with each range's rows. A flush of
+the pending rows writes one segment per range its rows touch, and VACUUM merges segments of one
+range only, so no segment spans two ranges. A filter on the key settles whole segments (EXPLAIN
+ANALYZE's `Segments Pruned`), and the planner counts only the segments such a filter (a constant
+at planning) can match, and their share of the postings, for a user who may see the key's
+statistics. Rows and scores never depend on it.
 
 `CREATE INDEX` and `REINDEX` use the parallel workers Postgres plans for them
 (`max_parallel_maintenance_workers`, or the table's `parallel_workers`): the leader and each worker
