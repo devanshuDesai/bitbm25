@@ -2193,3 +2193,30 @@ These override the plan text where they differ. Builders ledger each one they ap
     flushing insert slow, with the cores not oversubscribed. D3's scope is then set from that: the
     lead's call if the remedy stays within §9's design (background merging, pending reuse, lock
     scope), the user's if it changes what gets built beyond it (for example a background flush).
+24. **D3 rescoped from D2b's diagnosis (2026-12-11).** D2b (`esd-logs/d2b-diagnosis.md`, runs r1–r6)
+    found no heavyweight-lock or structure-lock waits on the read path. It found three causes.
+    (a) The steady read slowdown is CPU: every query whose pending tail moved rebuilds the pending
+    segment itself (`view::build_pending`, 76–99% of reader profiles). `bitbm25.enable_pending_reuse`
+    cuts reader CPU per query 7.2x at 4x4 and 4.4x at 8x8.
+    (b) The multi-second stalls (1.5–44 s, every backend at once) are `cache::ensure`. After a flush
+    or a VACUUM merge publishes a segment, every backend builds its own copy of the cache file and
+    syncs it with Rust's `sync_all`, which is `F_FULLFSYNC` on macOS, even under `fsync = off`.
+    (c) Inserts reached only 448 rows/s because of the harness: four `index_info` calls per
+    transaction, each CRC-checking every segment. Without them the offered rate is met.
+    D3's background-merge worker fixes none of these and is not built in wave 4. It stays
+    specified for when merge debt, not stalls, is the problem; D2's debt never passed 0.2.
+    D3 becomes the following, all within the design (no format, SQL or default-behaviour change):
+    (1) Cache files are synced through Postgres's own `pg_fsync` and `durable_rename`. These honour
+    `fsync` and `wal_sync_method` exactly as Postgres's data files do, so macOS gets `fsync()`, and
+    `F_FULLFSYNC` only under `fsync_writethrough`.
+    (2) The publisher (a build, a flush, a merge) writes the segment's cache file from the bytes it
+    already holds, before the segment becomes visible. No query then builds a just-published file.
+    (3) When a file must still be built (after a wipe or a crash, or if a seed failed), there is one
+    builder per file. Other backends wait for it under a reported wait event, as Postgres waits
+    for a buffer's I/O, instead of writing their own copies.
+    (4) The harness probes index state off the writers' path.
+    The rerun is D2's benchmark at 8x8 and 4x4, with reuse off and on. `enable_pending_reuse` keeps
+    R3's rule: off until D6, which decides it with D2b's and the rerun's numbers. What remains after
+    the rerun (the per-query pending rebuild that reuse leaves, and the flush's analysis inside the
+    inserting transaction) goes to the user. Those remedies, incremental pending parts, a shared
+    pending segment and a background flush, go beyond §9.
