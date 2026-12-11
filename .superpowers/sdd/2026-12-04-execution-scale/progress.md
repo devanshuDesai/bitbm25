@@ -1900,3 +1900,118 @@ PGRX_HOME `pgrx-w2` (servers 29317/29318), rustup's rustc 1.100.0 (0ef1bc386). S
   Files=29 Tests=581 PASS (t/030, t/032 and t/033 skip without `LEAD_PORT`, as before). Engine:
   `src/`, `tests/` and `Cargo.toml` unchanged since C6's 542b724, whose run stands
   (`c6-engine.log`, 492 passed, 1 ignored). No timing failure in either run.
+
+### C8 gate: planning cost
+
+- **The failure.** `gate.sh judged` at 2739145 against wave4's 8ee419a: judged 1.0015–1.0047,
+  REINDEX 1.0005, the engine bench passed, but every `plan-*` (5,000 `EXPLAIN (COSTS OFF)` on
+  plain `docs_bb`) 1.0072–1.0097 against 1.005: about 3,100 instructions a statement on 348,000.
+- **Code, not data.** `data-xb`, a copy of `data-base`: plan-top10-or-clean `base:base` vs
+  `head:xb` 1.0082; `head:xb` vs `head:head` 0.9989 (base's data under head's build is harmless).
+- **Bisect** (`gate-esc/c8bisect.sh`: `pg-m-<rev>` per Part C commit, from `setup.sh install`,
+  one data directory `data-xb`; plan-top10-or-clean, B medians of `c8ab.sh` (ab.py 4–8 pairs,
+  fixseed), instructions per 5,000 statements):
+
+  | build | instructions | step |
+  |---|---|---|
+  | 8ee419a (base) | ~1,739.9M | |
+  | fe357ee (C4 merge, engine) | 1,740.4M | 1.0004 vs base (8 pairs) |
+  | 54446c9 (C1) | 1,741.2–1,742.0M | 1.0010 vs fe357ee (8 pairs) |
+  | 21187c9 (C2) | 1,749.0–1,750.5M | about +1,900 a statement |
+  | 0ebded9 (C3) | 1,750.66M | about 0 |
+  | 860d06b (C3 follow-up), 89d9c7d (C5) | 1,751.29M, 1,748.69M | within noise |
+  | 542b724 (C6) | 1,754.52M | about +1,000 a statement (1.0073 vs base) |
+  | 01a3916, 92d7faa (C8 M2, M1), 2739145 | 1,754.00M, 1,753.79M, ~1,754.75M | |
+
+  Medians move about ±0.15% between ab invocations (tighter within one), so steps under ~0.1%
+  aren't resolved one by one.
+- **Stages** (`gate-esc/c8stages.py`: `bitbm25.debug_timing` over the first 5,000 statements,
+  paired medians per statement): C2's bind +893 and paths +751; C6's estimate about +300 in the
+  hook, and more in `match_sel`'s estimates outside it. Causes, all work only partitions need,
+  paid on every plan of a plain table:
+  - C6: `stats_visible` walked the `==>` document for its columns (`pull_varattnos`, a palloc'd
+    set) before the table-level SELECT check, on each selectivity estimate.
+  - C2: `members_of` collected each equivalence class's members into a Vec (per class, per path
+    key), `all_ec_exprs` collected every class's into another, and `bind_scores` allocated a
+    one-relation family `vec![relid]`.
+  - C1 and the C3 follow-up (860d06b): `secured`, `parent_oid` and `top_parent` called the
+    ancestor walk for a base relation.
+  - The ctid walker (`ctid_calls_in`'s callback) was checked by disassembly: its per-node path is
+    base's.
+- **Fix** 831a23c (pure refactor; partitions, inheritance children, UNION ALL members and
+  `partition_by` plan as before; `governing`, `rls_restricts`, `may_see_stats_through` and
+  `parent_oid`'s topmost-table rule unchanged): `stats_visible_attrs` takes the columns as a
+  closure called only when the table-level check fails (Postgres's `examine_variable` reads them
+  only then); `members_of` and a `list_cells` iterator read the planner's lists in place;
+  `push_ec_exprs` pushes onto `bind_scores`' own Vec; a base relation's family borrows its own
+  relid; an inline `is_child` (reloptkind) test returns first in `secured`, `parent_oid` and
+  `top_parent`.
+  - Test: `estimates_with_a_column_grant` (`plan_tests.rs`): a role with SELECT on (id, body) of a
+    plain table gets the real estimate (a term in one row in ten above five times an absent
+    one's). GREEN `c8-plan-colgrant-green18.log`; a build whose closure never reads the columns
+    fails it (`c8-plan-colgrant-mutant18.log`: 25 vs 25), restored after.
+  - Ruling: `estimates_with_a_column_grant` added — the column-grant path is now read lazily and
+    only partition, `partition_by`, functions and counters tests reached it — cost if wrong: none;
+    it adds a check, loosens none.
+- **After the fix** (pg-fix on `data-xb`, `c8ab.sh` against base): first form, ab 4:
+  top10-or-churned 1.0030, top10-and-clean 1.0014, top10-and-churned 1.0004, count-or-clean
+  1.0019, count-or-churned 1.0031, count-and-clean 1.0016, count-and-churned 1.0024,
+  two-field-order 1.0020, two-field-other 1.0016, sparse 1.0028, top10-or-clean 1.0015–1.0038;
+  judged 0.9999–1.0013. With `is_child` (ab 6): plan-top10-or-clean 1.0014, plan-two-field-order
+  1.0011, plan-sparse 1.0016; ab 10: 1.0022; under detalloc (ab 6) 1.0012, where 2739145 reads
+  1.0041. Against the C4 merge fe357ee (ab 8): plan-top10-or-clean 0.9999, plan-count-or-churned
+  0.9998: Part C's pg commits no longer cost planning. What stays against base (stages about
+  +400–550 a statement: choose ~110, desc ~50, estimate ~100, bind 75–210) sits at the
+  invocation noise; by bisect it predates C2 (the C4 merge and C1).
+- **Suites at 831a23c**: `pgt.sh` `estimates_with_a_column_grant` 1 of 1, `partition` 51 of 51
+  (`c8-plan-partition18.log`), `plan_tests` 37 of 37 (`c8-plan-plan_tests18.log`); pg18
+  `c8-plan-check18.log` pgrx 697 of 697, isolation 10 of 10, TAP Files=29 Tests=581 PASS; pg17
+  `c8-plan-check17.log` pgrx 695 of 695, isolation 10 of 10, TAP Files=29 Tests=581 PASS (t/030,
+  t/032, t/033 skip without `LEAD_PORT`, as before).
+- **Gate rerun** (`setup.sh install head 831a23c`, `setup.sh data head`, `gate.sh sql`: check
+  `ok` on head:head and base:base; then `gate.sh judged`, three times: `gate-esc/c8-rerun.log`,
+  `c8-rerun2.log`, `c8-rerun3.log`). Planning ≤ 1.005 in every row of every run:
+
+  | plan-* | run 1 | run 2 | run 3 | before (2739145) |
+  |---|---|---|---|---|
+  | top10-or-clean | 1.0001 | 1.0019 | 1.0013 | 1.0090 |
+  | top10-or-churned | 1.0017 | 1.0019 | 1.0039 | 1.0072 |
+  | top10-and-clean | 1.0008 | 1.0011 | 1.0019 | 1.0090 |
+  | top10-and-churned | 1.0011 | 1.0016 | 1.0016 | 1.0074 |
+  | count-or-clean | 1.0036 | 1.0037 | 1.0024 | 1.0078 |
+  | count-or-churned | 1.0021 | 1.0029 | 1.0029 | 1.0078 |
+  | count-and-clean | 1.0024 | 1.0029 | 1.0027 | 1.0089 |
+  | count-and-churned | 1.0024 | 1.0026 | 1.0035 | 1.0082 |
+  | two-field-order | 1.0027 | 1.0016 | 1.0018 | 1.0097 |
+  | two-field-other | 1.0020 | 1.0028 | 1.0007 | 1.0076 |
+  | sparse | 1.0023 | 1.0023 | 1.0021 | 1.0088 |
+
+  REINDEX (`build`, ≤ 1.03): 1.0010, 1.0013, 1.0014. Judged (≤ 1.005):
+
+  | judged | run 1 | run 2 | run 3 | before |
+  |---|---|---|---|---|
+  | top10-or-clean | 0.9996 | 0.9994 | 1.0015 | 1.0029 |
+  | top10-or-churned | 1.0014 | 1.0006 | 1.0006 | 1.0037 |
+  | top10-and-clean | 1.0014 | 1.0014 | 1.0021 | 1.0047 |
+  | top10-and-churned | 1.0013 | 1.0017 | 1.0040 | 1.0040 |
+  | count-or-clean | 1.0010 | 1.0009 | 0.9999 | 1.0020 |
+  | count-or-churned | 1.0005 | 1.0007 | 1.0001 | 1.0015 |
+  | count-and-clean | 1.0004 | 1.0015 | 1.0019 | 1.0039 |
+  | count-and-churned | 1.0026 | **1.0137** | **1.0055** | 1.0045 |
+  | two-field-order | 1.0018 | **1.0070** | 1.0019 | 1.0029 |
+  | two-field-other | 1.0007 | 1.0023 | 0.9996 | 1.0033 |
+  | sparse | **1.0145** | **1.0053** | 1.0007 | 1.0045 |
+
+  The rows over 1.005 move from run to run, and each is a low base median (sparse's A 567.2M
+  where its other runs read 573.9–575.5M; count-and-churned's 752.2M and 758.7M against
+  759.7–762.1M; two-field-order's 671.2M against 674.6–682.6M) on base's unchanged build and
+  data. `gate-esc/c8ab-opens.py` (ab.py printing its `.open` runs, `c8-judged-opens.log`,
+  `c8-judged-opens2.log`) shows how: an `.open` run sometimes counts about 10M more (165M against
+  154M); two of three such and the subtracted median moves every pair of that invocation (one
+  gave two-field-order 0.9800, the B side's opens 165.7M, 155.9M, 166.4M), and single pairs swing
+  too (48 pairs at ab 12: 0.979 to 1.016, median 1.0010). Swap stood at 13.4 of 14.3 GB, and
+  Spotlight ran at about 270% CPU after the second run. Those rows measured again (`c8ab.sh`,
+  every pair shown): count-and-churned 0.9993, 1.0004, 1.0014, 1.0019 (ab 6), 1.0006, 1.0020 (ab
+  12); two-field-order 0.9800 (the opens above), 1.0011, 0.9998, 1.0005; sparse 1.0042 (ab 12),
+  1.0019, 1.0026, 1.0020, 1.0026. Not ruled here: whether the judged column stands on these is the
+  lead's call (the fix touches planning only; the judged statements plan too, and gain).
