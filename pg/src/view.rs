@@ -297,6 +297,7 @@ fn open(rel: &PgRelation, with_pending: bool) -> View {
     SEGMENTS.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || (k.3 == meta.incarnation && live.contains(&k.4))));
     EXCLUSIONS.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || (k.3 == meta.incarnation && live.contains(&k.4))));
     PENDING.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || k.3 == meta.incarnation));
+    crate::scan::cost::forget_segments((l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32()), meta.incarnation, meta.generation);
     let options = from_relation(rel);
     let pending = if with_pending { pending_segments(rel, &meta, key(0)) } else { Vec::new() };
     let keep: Vec<_> = m.segments.iter().map(|e| cache::segment_path(rel, meta.incarnation, e)).collect();

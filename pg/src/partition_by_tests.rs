@@ -582,4 +582,27 @@ mod tests {
             assert_eq!(scored("mc", q), scored("mcu", q), "{q}");
         }
     }
+    /// The estimate's segments (review M2) go when a view of the index opened at a later
+    /// generation lets go of its merged-away segments: the planner holds none of an old
+    /// generation's segments (their cache files mapped) past the backend's next open of the index.
+    #[pg_test]
+    fn estimate_lets_go_of_merged_segments() {
+        uniform("lg", 6400);
+        Spi::run("CREATE INDEX lg_idx ON lg USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4); ANALYZE lg").unwrap();
+        let oid = open("lg_idx").oid();
+        Spi::run("EXPLAIN SELECT id FROM lg WHERE tenant = 5 AND body ==> 't1 OR t2'").unwrap();
+        let before = generation("lg_idx");
+        assert_eq!(crate::scan::cost::segments_cached(oid), [before]);
+        for round in 0..3 {
+            more("lg", 10_001 + round * 300, 300, 64, 0);
+            flush("lg_idx");
+        }
+        cleanup("lg_idx");
+        assert!(generation("lg_idx") > before);
+        // a scan opens the index at its new generation
+        Spi::get_one::<i64>("SELECT count(*) FROM lg WHERE body ==> 't1 OR t2'").unwrap();
+        assert_eq!(crate::scan::cost::segments_cached(oid), Vec::<u64>::new());
+        Spi::run("EXPLAIN SELECT id FROM lg WHERE tenant = 5 AND body ==> 't1 OR t2'").unwrap();
+        assert_eq!(crate::scan::cost::segments_cached(oid), [generation("lg_idx")]);
+    }
 }

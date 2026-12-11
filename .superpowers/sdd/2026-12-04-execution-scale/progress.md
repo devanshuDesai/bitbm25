@@ -1821,3 +1821,27 @@ PGRX_HOME `pgrx-w2` (servers 29317/29318), rustup's rustc 1.100.0 (0ef1bc386). S
   depend on the segment count.
 - Ruling: the oracle's switches-on half runs on its own seeds (510–512; 500–502 at the defaults),
   not the same tables twice — cost if wrong: none; 150 statements each.
+
+### C8: Part C's gates and review
+
+- **Review** (fresh reviewer, read only, spec §§4–5 over `8ee419a..542b724`): no blocking finding
+  as it rated them; six minor: M1 a `==>` in a join clause the join evaluates over a partitioned
+  parent is refused (each child's copy is bound, the parent's isn't); M2 the planner's segment
+  cache (C6's `SEGMENTS`) kept merged-away segments mapped; M3 statistics cuts for a keyword key
+  whose heap column sorts under another collation can be unbalanced; M4 `target_segment_count` up
+  to 4096 under `partition_by` makes as many builders and flush segments; M5 the README says
+  partitioned tables are refused and doesn't document `bitbm25.partition_statistics`; M6 C7 and C8
+  not done. C7's partitioned smoke showed M1 on t/032's inner join (hash join on `author_id`, the
+  `==>` a join filter): the lead ruled M1 blocking.
+- **M2** fixed test-first: `estimate_lets_go_of_merged_segments` (`partition_by_tests.rs`): after
+  an estimate cached generation G, flushes and VACUUM's merges, then a scan opening the index,
+  the estimate holds no segment of G. RED (`c8-m2-red18.log`): `[6]` held, `[]` wanted. Fix:
+  `view::open` calls `cost::forget_segments` with the index's incarnation and generation, which
+  drops the estimate's other generations of that index (as the view drops its merged-away
+  segments). GREEN (`c8-m2-green18.log`): `partition_by_tests` 15 of 15.
+- M3 and M4: left open (lead: fine as ledgered minors). Ruling: M3 — the cuts' source is unchanged;
+  a keyword key whose heap column's collation isn't bytewise gets cuts from a histogram in that
+  collation's order, so ranges can be unbalanced — cost if wrong: uneven ranges, never rows or
+  scores (routing compares values). Ruling: M4 — no lower cap on `target_segment_count` under
+  `partition_by`; the build's budget is split over the builders (memory bounded) — cost if wrong:
+  many tiny segments and spill files at extreme counts.

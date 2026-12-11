@@ -26,6 +26,24 @@ thread_local! {
     static SEGMENTS: RefCell<HashMap<Key, std::rc::Rc<Vec<(u64, bitbm25::Segment)>>>> = RefCell::new(HashMap::new());
 }
 
+/// Lets go of the estimate's segments of the index at `rel` (its locator) from any other
+/// incarnation or generation: called as a view of the index opens at (`incarnation`,
+/// `generation`), so the planner keeps no merged-away segment (its cache file mapped) past the
+/// backend's next open of the index, as the view keeps none.
+pub(crate) fn forget_segments(rel: (u32, u32, u32), incarnation: u64, generation: u64) {
+    SEGMENTS.with(|c| c.borrow_mut().retain(|k, _| (k.0, k.1, k.2) != rel || (k.3, k.4) == (incarnation, generation)));
+}
+
+/// Tests: the generations of the index `oid` whose segments the estimate holds.
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn segments_cached(oid: pg_sys::Oid) -> Vec<u64> {
+    // SAFETY: the test's own index, opened for its locator.
+    let l = unsafe { (*PgRelation::open(oid).as_ptr()).rd_locator };
+    let mut out: Vec<u64> = SEGMENTS.with(|c| c.borrow().keys().filter(|k| (k.0, k.1, k.2) == (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32())).map(|k| k.4).collect());
+    out.sort_unstable();
+    out
+}
+
 /// The fraction of a field's rows `q` matches, from its statistics, the terms independent (plan
 /// answer (b)): Term df/N, And the product, Or 1 − Π(1 − p), Not 1 − p, a phrase as its AND (an
 /// upper bound), a pattern the OR over the matching terms the statistics list.
