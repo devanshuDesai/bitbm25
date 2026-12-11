@@ -228,15 +228,83 @@ impl Lanes {
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+/// x86-64 with SSSE3 (in the configured x86-64-v2 baseline): the NEON layout, four 16-byte vectors
+/// with one byte per row, row `16 * c + i` in byte `i` of vector `c`.
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+struct Lanes([std::arch::x86_64::__m128i; 4]);
+
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+impl Lanes {
+    const BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    // which byte of the mask each lane's row is in
+    const SPREAD: [[u8; 16]; 4] = [
+        [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1],
+        [2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3],
+        [4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5],
+        [6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7],
+    ];
+
+    #[inline]
+    fn new() -> Self {
+        // SAFETY: SSE2 is part of x86-64's baseline and the build enables SSSE3 (the cfg), here
+        // and below.
+        Lanes([unsafe { std::arch::x86_64::_mm_setzero_si128() }; 4])
+    }
+
+    #[inline]
+    fn add(&mut self, rows: u64, weight: u8) {
+        use std::arch::x86_64::*;
+        // SAFETY: the loads read the 16-byte constants above (unaligned loads).
+        unsafe {
+            let bit = _mm_loadu_si128(Self::BIT.as_ptr().cast());
+            let (mv, qv) = (_mm_cvtsi64_si128(rows as i64), _mm_set1_epi8(weight as i8));
+            for (c, acc) in self.0.iter_mut().enumerate() {
+                // each lane gets its row's byte of the mask, then its own bit of that byte
+                let byte = _mm_shuffle_epi8(mv, _mm_loadu_si128(Self::SPREAD[c].as_ptr().cast()));
+                let has = _mm_cmpeq_epi8(_mm_and_si128(byte, bit), bit);
+                *acc = _mm_adds_epu8(*acc, _mm_and_si128(has, qv));
+            }
+        }
+    }
+
+    /// Whether any row's sum is at least `need`.
+    #[inline]
+    fn any_reaching(&self, need: u8) -> bool {
+        use std::arch::x86_64::*;
+        let [a, b, c, d] = self.0;
+        // SAFETY: as above. A lane is at least `need` where max(lane, need) is the lane.
+        unsafe {
+            let max = _mm_max_epu8(_mm_max_epu8(a, b), _mm_max_epu8(c, d));
+            _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_max_epu8(max, _mm_set1_epi8(need as i8)), max)) != 0
+        }
+    }
+
+    #[inline]
+    fn reaching(&self, need: u8) -> u64 {
+        use std::arch::x86_64::*;
+        // SAFETY: as above.
+        unsafe {
+            let (needv, mut out) = (_mm_set1_epi8(need as i8), 0u64);
+            for (c, a) in self.0.iter().enumerate() {
+                let ge = _mm_cmpeq_epi8(_mm_max_epu8(*a, needv), *a);
+                out |= (_mm_movemask_epi8(ge) as u64) << (16 * c); // a bit per byte: 16 rows
+            }
+            out
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "ssse3"))))]
 struct Lanes([u8; 64]);
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "ssse3"))))]
 impl Lanes {
+    #[inline]
     fn new() -> Self {
         Lanes([0; 64])
     }
 
+    #[inline]
     fn add(&mut self, mut rows: u64, weight: u8) {
         while rows != 0 {
             let r = rows.trailing_zeros() as usize;
@@ -245,12 +313,104 @@ impl Lanes {
         }
     }
 
+    #[inline]
     fn any_reaching(&self, need: u8) -> bool {
         self.0.iter().any(|&a| a >= need)
     }
 
+    #[inline]
     fn reaching(&self, need: u8) -> u64 {
         (0..64).filter(|&r| self.0[r] >= need).fold(0, |o, r| o | 1 << r)
+    }
+}
+
+/// `Lanes` as the target compiles it (NEON, SSE or the scalar fallback) against sixty-four plain
+/// saturating u8 counters, checked after every add.
+#[cfg(test)]
+mod lanes_tests {
+    use super::Lanes;
+
+    struct Model([u8; 64]);
+
+    impl Model {
+        fn add(&mut self, rows: u64, weight: u8) {
+            for (r, sum) in self.0.iter_mut().enumerate() {
+                if rows >> r & 1 == 1 {
+                    *sum = sum.saturating_add(weight);
+                }
+            }
+        }
+
+        fn reaching(&self, need: u8) -> u64 {
+            (0..64).filter(|&r| self.0[r] >= need).fold(0, |o, r| o | 1 << r)
+        }
+    }
+
+    fn rng(seed: u64) -> impl FnMut() -> u64 {
+        let mut s = seed;
+        move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        }
+    }
+
+    /// Every `need` that can tell two answers apart: the ends, both sides of 128 and of 200 (what
+    /// the scan asks for), a random one, and each side of a random row's sum.
+    fn check(lanes: &Lanes, model: &Model, next: &mut impl FnMut() -> u64, at: &str) {
+        let r = (next() % 64) as usize;
+        let mut needs = vec![0, 1, 2, 127, 128, 129, 199, 200, 201, 254, 255, next() as u8, model.0[r]];
+        needs.extend(model.0[r].checked_add(1));
+        for need in needs {
+            let want = model.reaching(need);
+            assert_eq!(lanes.reaching(need), want, "{at}: reaching({need}), sums {:?}", model.0);
+            assert_eq!(lanes.any_reaching(need), want != 0, "{at}: any_reaching({need}), sums {:?}", model.0);
+        }
+    }
+
+    #[test]
+    fn lanes_match_a_scalar_model() {
+        let mut next = rng(0x2545_F491_4F6C_DD1D);
+        for seq in 0..3000 {
+            let (mut lanes, mut model) = (Lanes::new(), Model([0; 64]));
+            check(&lanes, &model, &mut next, &format!("sequence {seq}, empty"));
+            for step in 0..1 + next() % 48 {
+                let rows = match next() % 10 {
+                    0 => 0,
+                    1 => !0,
+                    2 => 1 << (next() % 64),
+                    3 => 0xff << (8 * (next() % 8)),
+                    4 => next() & next() & next(),
+                    5 => next() | next(),
+                    6 => [0x5555_5555_5555_5555, 0xaaaa_aaaa_aaaa_aaaa, 1 << 63, 1][(next() % 4) as usize],
+                    _ => next(),
+                };
+                let weight = match next() % 8 {
+                    0 => [0, 1, 2, 127, 128, 129, 254, 255][(next() % 8) as usize],
+                    1..=3 => 1 + (next() % 8) as u8, // small: many distinct sums before they saturate
+                    _ => next() as u8,
+                };
+                lanes.add(rows, weight);
+                model.add(rows, weight);
+                check(&lanes, &model, &mut next, &format!("sequence {seq}, step {step}: add({rows:#018x}, {weight})"));
+            }
+        }
+    }
+
+    #[test]
+    fn each_row_has_its_own_lane() {
+        // row r sums to r + 1 (and row 63 then saturates), so a lane read for the wrong row shows
+        let mut lanes = Lanes::new();
+        for r in 0..64 {
+            lanes.add(1 << r, r as u8 + 1);
+        }
+        lanes.add(1 << 63, 250);
+        for need in 0..=255u8 {
+            let want = if need <= 1 { !0 } else { !0u64 << (need as u32 - 1).min(63) };
+            assert_eq!(lanes.reaching(need), want, "reaching({need})");
+            assert!(lanes.any_reaching(need), "any_reaching({need}): row 63 holds 255");
+        }
     }
 }
 
