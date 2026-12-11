@@ -2181,3 +2181,15 @@ These override the plan text where they differ. Builders ledger each one they ap
     asked first, naming the image and its size. Before any TIN number is published (the public
     README, a PR), the Lead image's licence is checked for a clause on publishing benchmarks and
     the user decides; until then TIN numbers stay in the private harness's report.
+23. **D2's result: diagnose before D3 (2026-12-11).** D2 (8 writers at 200 rows/s offered, 8 readers,
+    30 min, 500k rows; release 18.7, 23b0ff7) fired the rule on the flush spike: insert p50 2.66 ms,
+    p99 at a flush 759 ms; debt never passed 0.2 (max 0.133). Inserts reached 448 rows/s of 1,600
+    offered. Reads collapsed: 1.49M queries against the reference phase's 67.7M (45x); query p99
+    290 ms against 0.47 ms, with windows of 16–200 queries and p99 of 2.8–4.0 s about every 150 s,
+    and one of 44 s at 950 s. The flush runs inside the inserting transaction
+    (`pending::maybe_flush`), so D3's background merging would remove neither the flush spike nor
+    the read stalls. Before D3 is built, a diagnosis (D2b) finds with evidence what readers wait on
+    during the stalls (locks, the pending segment's rebuild, flushes, VACUUM, CPU) and what makes a
+    flushing insert slow, with the cores not oversubscribed. D3's scope is then set from that: the
+    lead's call if the remedy stays within §9's design (background merging, pending reuse, lock
+    scope), the user's if it changes what gets built beyond it (for example a background flush).
