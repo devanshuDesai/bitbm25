@@ -702,8 +702,14 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         }
         // a relation with lateral references: every path parameterized by at least them
         let lateral = if (*rel).lateral_relids.is_null() { std::ptr::null_mut() } else { pg_sys::get_baserel_parampathinfo(root, rel, (*rel).lateral_relids) };
-        add_path(rel, base.clone(), &built, std::ptr::null_mut(), (*rel).rows, crate::scan::cost::row_scan(&est, false, -1, false), lateral);
         let ordered = supported_pathkeys(root, rel, index, &desc);
+        // decision 25 (option C): with bitbm25.enable_generic_order_pushdown, no unordered scan for
+        // a generic plan's `==> $n` when the ordered one gives the whole order (the setting first:
+        // off, planning does no more than before)
+        let unordered = !(crate::scale::ENABLE_GENERIC_ORDER_PUSHDOWN.get() && lateral.is_null() && generic_order_given(root, rel, op, ordered.as_ref()));
+        if unordered {
+            add_path(rel, base.clone(), &built, std::ptr::null_mut(), (*rel).rows, crate::scan::cost::row_scan(&est, false, -1, false), lateral);
+        }
         // the partial paths' copy of the order, made only when a worker can be planned (planning
         // pays nothing for them at bitbm25.max_parallel_workers = 0)
         let partial = lateral.is_null() && workers_possible(rel);
@@ -725,7 +731,7 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
             add_path(rel, p, &built, pathkeys, (*rel).rows, cost, lateral);
         }
         if partial {
-            add_partial_paths(root, rel, &base, &built, &est, partial_order);
+            add_partial_paths(root, rel, &base, &built, &est, partial_order, unordered);
         }
         if joined {
             param_paths(root, rel, index, &desc, op, &Private { scores: param_scores, ..base.clone() });
@@ -1361,7 +1367,7 @@ unsafe fn may_be_partial(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOp
 /// worker_cap())` workers, every participant claiming parts. Never parameterized (the caller
 /// offers none beside a parameterized plan). The relation's bound calls go into its target first
 /// (R6), so the participants' scans evaluate them and Gather carries their values.
-unsafe fn add_partial_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, base: &Private, built: &crate::scan::pred::Built, est: &crate::scan::cost::Estimate, ordered: Option<(Vec<SortKey>, Vec<String>, *mut pg_sys::List)>) {
+unsafe fn add_partial_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, base: &Private, built: &crate::scan::pred::Built, est: &crate::scan::cost::Estimate, ordered: Option<(Vec<SortKey>, Vec<String>, *mut pg_sys::List)>, unordered: bool) {
     // SAFETY: the planner's structures.
     unsafe {
         let workers = (est.segments as i32 - 1).min(crate::scale::worker_cap());
@@ -1369,8 +1375,10 @@ unsafe fn add_partial_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::Re
             return;
         }
         bind_into_target(root, rel, &base.scores.keys);
-        let (startup, total, rows) = crate::scan::cost::partial_row_scan(est, false, -1, false, workers);
-        add_partial(rel, base.clone(), built, std::ptr::null_mut(), rows, (startup, total), workers);
+        if unordered {
+            let (startup, total, rows) = crate::scan::cost::partial_row_scan(est, false, -1, false, workers);
+            add_partial(rel, base.clone(), built, std::ptr::null_mut(), rows, (startup, total), workers);
+        }
         if let Some((keys, names, pathkeys)) = ordered {
             let mut p = Private { keys, key_names: names, k: limit_hint(root, &pathkeys), ..base.clone() };
             p.first = crate::scan::cost::first_refill(est, p.k);
@@ -1678,6 +1686,52 @@ unsafe fn supported_pathkeys(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::R
         }
         (!keys.is_empty()).then(|| (keys, names, pks.into_pg()))
     }
+}
+
+/// Decision 25 (option C, `bitbm25.enable_generic_order_pushdown`): whether the scan's ordered path
+/// (`ordered`, from `supported_pathkeys`: a prefix of the query's keys) gives the query's whole
+/// order, that order is the ORDER BY's (no GROUP BY, aggregate or DISTINCT asks for it), the
+/// relation is the query's only one, and a `==>` among its restrictions takes its query from a
+/// parameter (`$n`: a generic plan, whose estimate is the default selectivity).
+unsafe fn generic_order_given(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, op: MatchOps, ordered: Option<&(Vec<SortKey>, Vec<String>, *mut pg_sys::List)>) -> bool {
+    // SAFETY: the planner's structures for the query and the relation.
+    unsafe {
+        let Some((_, _, pathkeys)) = ordered else { return false };
+        let n = PgList::<pg_sys::PathKey>::from_pg(*pathkeys).len();
+        n > 0
+            && n == PgList::<pg_sys::PathKey>::from_pg((*root).query_pathkeys).len()
+            && (*root).query_pathkeys == (*root).sort_pathkeys
+            && (*(*root).parse).groupClause.is_null()
+            && !(*(*root).parse).hasAggs
+            && pg_sys::bms_membership((*root).all_baserels) == pg_sys::BMS_Membership::BMS_SINGLETON
+            && param_query(rel, op)
+    }
+}
+
+/// Whether a `==>` among `rel`'s restrictions (in an AND or OR of them) takes its query from an
+/// external parameter (`$n`), under any binary-compatible cast.
+unsafe fn param_query(rel: *mut pg_sys::RelOptInfo, op: MatchOps) -> bool {
+    unsafe fn walk(n: *mut pg_sys::Node, op: MatchOps) -> bool {
+        // SAFETY: planner expression nodes, read by their tags.
+        unsafe {
+            if n.is_null() {
+                return false;
+            }
+            match (*n).type_ {
+                pg_sys::NodeTag::T_OpExpr if op.has((*n.cast::<pg_sys::OpExpr>()).opno) => {
+                    let mut q = PgList::<pg_sys::Node>::from_pg((*n.cast::<pg_sys::OpExpr>()).args).get_ptr(1).unwrap_or(std::ptr::null_mut());
+                    while !q.is_null() && (*q).type_ == pg_sys::NodeTag::T_RelabelType {
+                        q = (*q.cast::<pg_sys::RelabelType>()).arg.cast();
+                    }
+                    !q.is_null() && (*q).type_ == pg_sys::NodeTag::T_Param && (*q.cast::<pg_sys::Param>()).paramkind == pg_sys::ParamKind::PARAM_EXTERN
+                }
+                pg_sys::NodeTag::T_BoolExpr => PgList::<pg_sys::Node>::from_pg((*n.cast::<pg_sys::BoolExpr>()).args).iter_ptr().any(|a| walk(a, op)),
+                _ => false,
+            }
+        }
+    }
+    // SAFETY: the relation's restrictions, as the planner leaves them.
+    unsafe { PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo).iter_ptr().any(|r| walk((*r).clause.cast(), op)) }
 }
 
 /// LIMIT + OFFSET when the scan may stop by them (spec "Two cursor modes"): a constant limit with

@@ -437,7 +437,7 @@ Skipped By Filter`, `Rows Scored`, `Searches`, `Heap Fetches`, `Heap Pages`, `Ca
 the index's columns, `pg_stats`' rule) sees `Engine Counters: hidden (row-level security)` in place
 of the row and block counts.
 
-Four switches change how a scan reads the heap and how it is planned. Each is a `Userset` GUC, off
+Five switches change how a scan reads the heap and how it is planned. Each is a `Userset` GUC, off
 by default this round:
 
 | Switch | What it does | Shown in `EXPLAIN` |
@@ -446,6 +446,7 @@ by default this round:
 | `bitbm25.enable_index_only` | A scan whose outputs and filters are all covered columns of the index (exact types: integers, floats, `bool`, `uuid`, dates and timestamps, `numeric` with a typmod, `text` and `varchar` keywords, integer, date and timestamp ranges; not a plain `numeric` or `numrange`), with `ctid` read only as `score`'s or `score_bound`'s argument, returns them from the index for rows on all-visible pages, reading the heap only for the rest, as an index-only scan does | `Output From Index: ...`, `Heap Fetches` |
 | `bitbm25.enable_join_limit_hint` | A `LIMIT` above a join to tables reached through validated, enforced, non-deferrable foreign keys over `NOT NULL` columns (so each row joins exactly once) sizes the scan's first batch for the limit | `Join Limit Hint: n` |
 | `bitbm25.enable_pending_reuse` | A backend keeps the segment it built of an index's pending rows; after more inserts it builds only the rows appended since, while the list's head and the index are unchanged | `Pending Rows Searched` |
+| `bitbm25.enable_generic_order_pushdown` | A generic plan (a prepared statement's, after its custom plans, or under `plan_cache_mode = force_generic_plan`) whose `==>` takes its query from a parameter (`$1`) is planned without the unordered scan when the ordered scan gives the query's whole `ORDER BY` (a single table, no `GROUP BY` or aggregate). A generic plan estimates a parameter's matches at Postgres's default selectivity (0.5% of the rows) and so may sort an unordered scan of many thousands; the ordered scan bounded by the `LIMIT` is several times faster there, and up to 0.6 ms slower where the query matches only a few thousand rows | `Sort Keys`, no `Sort` above the scan |
 
 A single-index scan (rows in any order, a top k, a matcher) can run in parallel under Gather or
 Gather Merge. `bitbm25.max_parallel_workers` caps its workers under Postgres's
@@ -477,6 +478,14 @@ planning takes 0.2% to 0.8% more instructions (590 to 6,400 a statement in our p
 An index built into 8 segments (`target_segment_count = 8`), which lets a row scan use more workers,
 costs today's serial top 10 and count queries 2.6% to 5.2% more instructions than the same index in
 one segment.
+
+The planner prices the heap pages a scan in score or column order reads as Postgres prices an
+index scan's: the pages `index_pages_fetched` counts, at `random_page_cost` each, as reads from
+storage. On data that is cached or on SSD, lower `random_page_cost` (to 1.1, say), as Postgres's
+documentation advises. At the default 4, a top k of thousands of rows in column order, or with a
+window beside it, can cost more than sorting every match, and the planner picks the Sort when the
+ordered scan is several times faster. On a 100,000-row table, the top 5,000 by a column of a term
+in most rows took 25 ms with the Sort chosen at 4 and 7 ms with the ordered scan chosen at 1.1.
 
 ### Partitioned tables
 

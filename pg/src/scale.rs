@@ -18,6 +18,8 @@ pub(crate) static ENABLE_READ_STREAM: pgrx::GucSetting<bool> = pgrx::GucSetting:
 pub(crate) static ENABLE_INDEX_ONLY: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
 pub(crate) static ENABLE_JOIN_LIMIT_HINT: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
 pub(crate) static ENABLE_PENDING_REUSE: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
+/// Decision 25 (option C): a generic plan's `==> $n` takes the pushed order (`plan::set_rel_pathlist`).
+pub(crate) static ENABLE_GENERIC_ORDER_PUSHDOWN: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
 
 /// `bitbm25.build_summary_min_duration` (ms): a build that takes at least this long ends with a
 /// NOTICE of its rows, segments, bytes, workers and seconds; -1 never.
@@ -108,6 +110,14 @@ pub(crate) fn register_gucs() {
         c"Keeps a backend's segment of an index's pending rows across appends, building only the rows appended since.",
         c"Off: the pending rows' segment is built again whenever rows are appended.",
         &ENABLE_PENDING_REUSE,
+        pgrx::GucContext::Userset,
+        pgrx::GucFlags::default(),
+    );
+    pgrx::GucRegistry::define_bool_guc(
+        c"bitbm25.enable_generic_order_pushdown",
+        c"Plans a generic plan's ==> $n without the unordered bitbm25 scan when an ordered one gives the query's whole ORDER BY.",
+        c"Off: a generic plan may sort the unordered scan, which it prices at the default selectivity.",
+        &ENABLE_GENERIC_ORDER_PUSHDOWN,
         pgrx::GucContext::Userset,
         pgrx::GucFlags::default(),
     );

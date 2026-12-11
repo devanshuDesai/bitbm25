@@ -314,6 +314,78 @@ mod tests {
         assert!((offset - plain).abs() <= 0.01 * offset.max(plain), "LIMIT 10 OFFSET 90: {offset}, LIMIT 100: {plain}");
     }
 
+    /// Whether a plan has a `node` node (EXPLAIN's text form: its name, then its costs).
+    fn has_node(lines: &[String], node: &str) -> bool {
+        lines.iter().any(|l| l.trim_start().trim_start_matches("->").trim_start().starts_with(&format!("{node}  (")))
+    }
+
+    /// For decision 25's switch: generic plans (the `==> $1` estimate is the default 0.5% of rows,
+    /// 50 of `s`'s 10,000, below each LIMIT) of a top 1000 of 'common' (5,000 matches) by a
+    /// covered column (`a`), and of a count beside a top 1000 by score (`w`).
+    fn generic_prepares() {
+        Spi::run(
+            "SET LOCAL plan_cache_mode = force_generic_plan;
+             PREPARE a(text) AS SELECT id FROM s WHERE body ==> $1 ORDER BY price LIMIT 1000;
+             PREPARE w(text) AS SELECT id, count(*) OVER () FROM s WHERE body ==> $1 ORDER BY bitbm25.score(ctid) DESC LIMIT 1000",
+        )
+        .unwrap();
+    }
+
+    /// Decision 25 (option C): `bitbm25.enable_generic_order_pushdown` exists, is off, and off
+    /// leaves the generic plans as they were: the unordered scan under a Sort (the top 1000 by a
+    /// column) and under a WindowAgg and a Sort (the count beside a top 1000).
+    #[pg_test]
+    fn generic_order_pushdown_off_changes_no_plan() {
+        fill_sel();
+        assert_eq!(Spi::get_one::<String>("SHOW bitbm25.enable_generic_order_pushdown").unwrap().as_deref(), Some("off"));
+        generic_prepares();
+        let default = (explain_lines("EXECUTE a('common')"), explain_lines("EXECUTE w('common')"));
+        assert!(has_node(&default.0, "Sort") && has_node(&default.1, "Sort") && has_node(&default.1, "WindowAgg"), "off: the generic plans sort the unordered scan: {default:?}");
+        Spi::run("SET LOCAL bitbm25.enable_generic_order_pushdown = off").unwrap();
+        assert_eq!((explain_lines("EXECUTE a('common')"), explain_lines("EXECUTE w('common')")), default);
+    }
+
+    /// Decision 25 (option C): on, a generic plan's `==> $1` whose ordered path gives the whole
+    /// ORDER BY is not offered the unordered scan, so the broad top 1000 by a column and the count
+    /// beside a top 1000 take the pushed order (no Sort).
+    #[pg_test]
+    fn generic_order_pushdown_takes_the_pushed_path() {
+        fill_sel();
+        Spi::run("SET LOCAL bitbm25.enable_generic_order_pushdown = on").unwrap();
+        generic_prepares();
+        let (sort, win) = (explain_lines("EXECUTE a('common')"), explain_lines("EXECUTE w('common')"));
+        assert!(!has_node(&sort, "Sort") && sort.iter().any(|l| l.contains("Sort Keys: price")), "the top 1000 by price: {sort:?}");
+        assert!(!has_node(&win, "Sort") && win.iter().any(|l| l.contains("Sort Keys: score DESC")), "the count beside the top 1000: {win:?}");
+    }
+
+    /// Decision 25 (option C): the switch moves generic plans only. A literal query and a custom
+    /// plan (the parameter's value planned as a constant) keep their plans, on or off; with a
+    /// residual of default selectivity (`id % 7 = 0`) both put the unordered scan under a Sort.
+    #[pg_test]
+    fn generic_order_pushdown_leaves_plain_and_custom_plans() {
+        fill_sel();
+        Spi::run(
+            "SET LOCAL plan_cache_mode = force_custom_plan;
+             PREPARE r(text) AS SELECT id FROM s WHERE body ==> $1 AND id % 7 = 0 ORDER BY price LIMIT 10;
+             PREPARE a(text) AS SELECT id FROM s WHERE body ==> $1 ORDER BY price LIMIT 1000",
+        )
+        .unwrap();
+        let plans = || {
+            [
+                "SELECT id FROM s WHERE body ==> 'common' AND id % 7 = 0 ORDER BY price LIMIT 10",
+                "EXECUTE r('common')",
+                "SELECT id FROM s WHERE body ==> 'common' ORDER BY price LIMIT 1000",
+                "EXECUTE a('common')",
+            ]
+            .map(explain_lines)
+        };
+        Spi::run("SET LOCAL bitbm25.enable_generic_order_pushdown = off").unwrap();
+        let off = plans();
+        assert!(has_node(&off[0], "Sort") && has_node(&off[1], "Sort"), "the residual's literal and custom plans sort the unordered scan: {off:?}");
+        Spi::run("SET LOCAL bitbm25.enable_generic_order_pushdown = on").unwrap();
+        assert_eq!(plans(), off);
+    }
+
     /// The coordinator's ruling: a count costs the postings it reads, so a selective AND of common
     /// terms (few matches, many postings) is no cheaper custom than generic, and a prepared count
     /// settles on its cached plan after Postgres's five custom tries.
