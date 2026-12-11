@@ -2,7 +2,10 @@
 # tables in PlanetScale's Lead (run and never copied) with one TIN index on each text column, and
 # here twice: with the same single-column bitbm25 indexes (several indexes in one query) and with
 # one multi-field index. Every shape returns Lead's rows; top-10 ids are Lead's up to ties.
-# Needs a Lead server: set LEAD_PORT (and LEAD_PASSWORD, default "fixtures") to it.
+# Needs a Lead server: set LEAD_PORT (and LEAD_PASSWORD, default "fixtures") to it. LEAD_LAYOUT
+# (default plain) runs it again over other layouts: `parallel` plans and builds with two workers
+# wherever it may here (Lead as ever); `partitioned` holds posts and posts1, on both sides, in four
+# range partitions by id, each partition its own index with its own statistics (TIN's rule).
 use strict;
 use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
@@ -12,6 +15,20 @@ use IPC::Run;
 
 plan skip_all => 'set LEAD_PORT to a running Lead server to compare with it' unless $ENV{LEAD_PORT};
 local $ENV{PGPASSWORD} = $ENV{LEAD_PASSWORD} // 'fixtures';
+my $layout = $ENV{LEAD_LAYOUT} // 'plain';
+die "LEAD_LAYOUT is plain, parallel or partitioned, not $layout" unless $layout =~ /^(plain|parallel|partitioned)$/;
+note("layout $layout");
+
+# a posts table filled by SELECT $select, as the layout holds it: under `partitioned`, four range
+# partitions by id
+sub posts {
+	my ($name, $select) = @_;
+	return "CREATE TABLE $name AS $select;" unless $layout eq 'partitioned';
+	my @cuts = ('MINVALUE', 1251, 2501, 3751, 'MAXVALUE');
+	return "CREATE TABLE $name (id int, author_id int, title text, body text) PARTITION BY RANGE (id);"
+		. join('', map { " CREATE TABLE ${name}_p$_ PARTITION OF $name FOR VALUES FROM ($cuts[$_]) TO ($cuts[$_ + 1]);" } 0 .. 3)
+		. " INSERT INTO $name $select;";
+}
 
 sub lead {
 	my ($sql) = @_;
@@ -23,25 +40,47 @@ sub lead {
 
 my $node = PostgreSQL::Test::Cluster->new('shapes');
 $node->init;
+# `parallel`: plans with two workers wherever the planner may (no setup or tuple cost, any table
+# size, any number of matches), and builds with two (maintenance_work_mem: Postgres plans a build
+# worker per 32 MB)
+$node->append_conf('postgresql.conf', join("\n", 'max_parallel_workers_per_gather = 2', 'parallel_setup_cost = 0',
+	'parallel_tuple_cost = 0', 'min_parallel_table_scan_size = 0', 'max_parallel_maintenance_workers = 2', 'maintenance_work_mem = 96MB',
+	'bitbm25.max_parallel_workers = 2', 'bitbm25.parallel_min_matches = 0', 'bitbm25.build_summary_min_duration = 0'))
+	if $layout eq 'parallel';
 $node->start;
 
 # posts: title, body, author_id (a btree), id; authors: topics (query text for joins)
-my $tables = q{
-	CREATE TABLE posts AS SELECT g AS id, g % 200 AS author_id,
+my $tables = posts('posts', q{SELECT g AS id, g % 200 AS author_id,
 		'w' || g % 17 || ' w' || (g * 7) % 23 AS title,
 		'w' || g % 13 || ' w' || (g * 11) % 29 || ' w' || (g * 3) % 31 AS body
-	FROM generate_series(1, 5000) g;
+	FROM generate_series(1, 5000) g}) . q{
 	CREATE TABLE authors AS SELECT g AS id, 'w' || g % 13 AS topics FROM generate_series(1, 50) g;
 	CREATE INDEX posts_author ON posts (author_id);
 	CREATE INDEX posts_id ON posts (id);
 };
-$node->safe_psql('postgres', "CREATE EXTENSION pg_bitbm25; $tables
-	CREATE INDEX posts_title ON posts USING bitbm25 (title);
-	CREATE INDEX posts_body ON posts USING bitbm25 (body);
-	CREATE TABLE posts1 AS SELECT * FROM posts;
-	CREATE INDEX posts1_tb ON posts1 USING bitbm25 (title, body);
+# under `parallel`, two workers for a table's scans and builds here, and four segments in each
+# index (a row scan plans a worker fewer than the index's parts)
+my %workers = map { $_ => $layout eq 'parallel' ? "ALTER TABLE $_ SET (parallel_workers = 2);" : '' } qw(posts posts1);
+my $with = $layout eq 'parallel' ? ' WITH (target_segment_count = 4)' : '';
+my ($ret, undef, $notices) = $node->psql('postgres', "CREATE EXTENSION pg_bitbm25; $tables
+	$workers{posts}
+	CREATE INDEX posts_title ON posts USING bitbm25 (title)$with;
+	CREATE INDEX posts_body ON posts USING bitbm25 (body)$with;
+	" . posts('posts1', 'SELECT * FROM posts') . "
+	$workers{posts1}
+	CREATE INDEX posts1_tb ON posts1 USING bitbm25 (title, body)$with;
 	CREATE INDEX posts1_author ON posts1 (author_id);
-	ANALYZE;");
+	ANALYZE;", on_error_stop => 1);
+is($ret, 0, "our tables ($notices)");
+if ($layout eq 'parallel') {
+	my $built = () = $notices =~ /bitbm25 build: \d+ rows, \d+ segments, \d+ bytes, 2 workers/g;
+	is($built, 3, "three builds by two workers ($notices)");
+	like($node->safe_psql('postgres', "EXPLAIN (COSTS OFF) SELECT id FROM posts WHERE body ==> 'w1'"), qr/Workers Planned: 2/, 'scans plan two workers');
+}
+if ($layout eq 'partitioned') {
+	is($node->safe_psql('postgres', "SELECT count(*) FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid WHERE c.relkind = 'i' AND c.relam = (SELECT oid FROM pg_am WHERE amname = 'bitbm25')"),
+		12, 'three partitioned bitbm25 indexes, four partitions each');
+}
 my (undef, $err) = lead("CREATE EXTENSION IF NOT EXISTS tin; DROP TABLE IF EXISTS posts, authors; $tables
 	CREATE INDEX posts_title ON posts USING tin (title);
 	CREATE INDEX posts_body ON posts USING tin (body);

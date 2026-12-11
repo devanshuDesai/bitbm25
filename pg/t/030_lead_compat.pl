@@ -6,7 +6,10 @@
 # documented difference) answer here and Lead's rows are noted; `error` ones are
 # rejected by both; `superset` ones Lead rejects and pg_bitbm25 answers as Lead answers their
 # equivalent. Needs a Lead server: scripts/lead-fixtures.sh shows the image and how it starts;
-# set LEAD_PORT (and LEAD_PASSWORD, default "fixtures") to it.
+# set LEAD_PORT (and LEAD_PASSWORD, default "fixtures") to it. LEAD_LAYOUT (default plain) runs it
+# again over other layouts: `parallel` plans and builds with two workers wherever it may here (Lead
+# as ever); `partitioned` holds every table, on both sides, in four range partitions by id, each
+# partition its own index with its own statistics (TIN's rule).
 use strict;
 use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
@@ -16,6 +19,20 @@ use IPC::Run;
 
 plan skip_all => 'set LEAD_PORT to a running Lead server to compare with it' unless $ENV{LEAD_PORT};
 local $ENV{PGPASSWORD} = $ENV{LEAD_PASSWORD} // 'fixtures';
+my $layout = $ENV{LEAD_LAYOUT} // 'plain';
+die "LEAD_LAYOUT is plain, parallel or partitioned, not $layout" unless $layout =~ /^(plain|parallel|partitioned)$/;
+note("layout $layout");
+
+# CREATE TABLE for the layout: under `partitioned`, four range partitions by id
+sub create {
+	my ($name, $cols) = @_;
+	return "CREATE TABLE $name ($cols);" unless $layout eq 'partitioned';
+	my @cuts = ('MINVALUE', 5000, 10000, 15000, 'MAXVALUE');
+	return "CREATE TABLE $name ($cols) PARTITION BY RANGE (id);"
+		. join('', map { " CREATE TABLE ${name}_p$_ PARTITION OF $name FOR VALUES FROM ($cuts[$_]) TO ($cuts[$_ + 1]);" } 0 .. 3);
+}
+my %create = map { $_ => create($_, 'id int, body text') } qw(docs docs_ws docs_pre docs_col);
+$create{docs2} = create('docs2', 'id int, title text, body text');
 
 # Runs SQL on Lead with the psql variable q set; returns (stdout, stderr).
 sub lead {
@@ -28,6 +45,13 @@ sub lead {
 
 my $node = PostgreSQL::Test::Cluster->new('lead');
 $node->init;
+# `parallel`: plans with two workers wherever the planner may (no setup or tuple cost, any table
+# size, any number of matches), and builds with two (maintenance_work_mem: Postgres plans a build
+# worker per 32 MB)
+$node->append_conf('postgresql.conf', join("\n", 'max_parallel_workers_per_gather = 2', 'parallel_setup_cost = 0',
+	'parallel_tuple_cost = 0', 'min_parallel_table_scan_size = 0', 'max_parallel_maintenance_workers = 2', 'maintenance_work_mem = 96MB',
+	'bitbm25.max_parallel_workers = 2', 'bitbm25.parallel_min_matches = 0', 'bitbm25.build_summary_min_duration = 0'))
+	if $layout eq 'parallel';
 $node->start;
 my $dir = PostgreSQL::Test::Utils::tempdir();
 
@@ -45,27 +69,41 @@ close($csv);
 my $rest = 20000 - @lines - 1;
 $node->safe_psql('postgres', qq{
 	CREATE EXTENSION pg_bitbm25;
-	CREATE TABLE docs (id int, body text);
+	$create{docs}
 	\\copy docs FROM '$dir/fixture.csv' (FORMAT csv)
 	INSERT INTO docs SELECT 1000 + n, t FROM bitbm25.test_corpus($rest, 41, 40) WITH ORDINALITY AS c(t, n);
 	INSERT INTO docs VALUES (0, '');
 	\\copy (SELECT id, body FROM docs ORDER BY id) TO '$dir/docs.csv' (FORMAT csv, FORCE_QUOTE *)
-	CREATE TABLE docs_ws AS SELECT * FROM docs;
-	CREATE TABLE docs_pre AS SELECT * FROM docs;
-	CREATE TABLE docs_col AS SELECT * FROM docs;
-	CREATE INDEX docs_idx ON docs USING bitbm25 (body) WITH (positions = true);
-	CREATE INDEX docs_ws_idx ON docs_ws USING bitbm25 (body) WITH (tokenizer = 'whitespace', positions = true);
-	CREATE INDEX docs_pre_idx ON docs_pre USING bitbm25 (body) WITH (positions = true, position_gaps = 'preserve');
-	CREATE INDEX docs_col_idx ON docs_col USING bitbm25 (body) WITH (positions = true, position_gaps = 'collapse');
+	$create{docs_ws} INSERT INTO docs_ws SELECT * FROM docs;
+	$create{docs_pre} INSERT INTO docs_pre SELECT * FROM docs;
+	$create{docs_col} INSERT INTO docs_col SELECT * FROM docs;
 });
+# the indexes, each build's summary NOTICE heard under `parallel`
+my ($built, $notices) = (0, '');
+for my $spec (
+	"docs_idx ON docs USING bitbm25 (body) WITH (positions = true)",
+	"docs_ws_idx ON docs_ws USING bitbm25 (body) WITH (tokenizer = 'whitespace', positions = true)",
+	"docs_pre_idx ON docs_pre USING bitbm25 (body) WITH (positions = true, position_gaps = 'preserve')",
+	"docs_col_idx ON docs_col USING bitbm25 (body) WITH (positions = true, position_gaps = 'collapse')")
+{
+	my ($index, $table) = ($spec, (split / /, $spec)[2]);
+	my $before = $layout eq 'parallel' ? "ALTER TABLE $table SET (parallel_workers = 2);\n" : '';
+	# under `parallel`, four segments: a row scan plans a worker fewer than the index's parts
+	$index =~ s/\)$/, target_segment_count = 4)/ if $layout eq 'parallel';
+	my ($ret, undef, $stderr) = $node->psql('postgres', "${before}CREATE INDEX $index");
+	is($ret, 0, "CREATE INDEX $index ($stderr)");
+	$notices .= $stderr;
+	$built++ while $stderr =~ /bitbm25 build: \d+ rows, \d+ segments, \d+ bytes, 2 workers/g;
+}
+is($built, 4, "four builds by two workers ($notices)") if $layout eq 'parallel';
 my ($out, $err) = lead(qq{
 	CREATE EXTENSION IF NOT EXISTS tin;
 	DROP TABLE IF EXISTS docs, docs_ws, docs_pre, docs_col;
-	CREATE TABLE docs (id int, body text);
+	$create{docs}
 	\\copy docs FROM '$dir/docs.csv' (FORMAT csv)
-	CREATE TABLE docs_ws AS SELECT * FROM docs;
-	CREATE TABLE docs_pre AS SELECT * FROM docs;
-	CREATE TABLE docs_col AS SELECT * FROM docs;
+	$create{docs_ws} INSERT INTO docs_ws SELECT * FROM docs;
+	$create{docs_pre} INSERT INTO docs_pre SELECT * FROM docs;
+	$create{docs_col} INSERT INTO docs_col SELECT * FROM docs;
 	CREATE INDEX docs_idx ON docs USING tin (body);
 	CREATE INDEX docs_ws_idx ON docs_ws USING tin (body) WITH (tokenizer = 'whitespace');
 	CREATE INDEX docs_pre_idx ON docs_pre USING tin (body) WITH (position_gaps = 'preserve');
@@ -73,6 +111,10 @@ my ($out, $err) = lead(qq{
 	SELECT count(*) FROM docs;
 });
 is($out, '20000', "Lead holds the same 20,000 rows ($err)");
+if ($layout eq 'partitioned') {
+	is($node->safe_psql('postgres', "SELECT count(*) FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid WHERE c.relkind = 'i' AND c.relname LIKE 'docs%'"),
+		16, 'four partitioned indexes, four partitions each');
+}
 
 open(my $qf, '<:encoding(UTF-8)', 't/lead_queries.txt') or die "queries: $!";
 my %n = (same => 0, refused => 0, error => 0, superset => 0, differs => 0);
@@ -115,18 +157,23 @@ is($n{refused}, 0, "no line is refused since query shape");
 cmp_ok($n{error}, '>=', 4 * 10, "$n{error} rejected by both");
 cmp_ok($n{superset}, '>=', 4 * 4 + 3, "$n{superset} supersets");
 cmp_ok($n{differs}, '>=', 4 * 3 + 3, "$n{differs} known differences");
+if ($layout eq 'parallel') {
+	# the comparisons' scans had workers: one of them, planned
+	like($node->safe_psql('postgres', "EXPLAIN (COSTS OFF) SELECT id FROM docs WHERE body ==> 't1 OR t2'"), qr/Workers Planned: 2/, 'scans plan two workers');
+}
 
 # several predicates on one index: pg_bitbm25 has one (title, body) index, Lead one index on each
 # column (title is each row's neighbour's body); AND, OR and NOT over pairs of the supported
 # queries return the same rows from both
 $node->safe_psql('postgres', qq{
-	CREATE TABLE docs2 AS SELECT id, lag(body, 1, 'none') OVER (ORDER BY id) AS title, body FROM docs;
+	$create{docs2} INSERT INTO docs2 SELECT id, lag(body, 1, 'none') OVER (ORDER BY id), body FROM docs;
 	\\copy (SELECT id, title, body FROM docs2 ORDER BY id) TO '$dir/docs2.csv' (FORMAT csv, FORCE_QUOTE *)
-	CREATE INDEX docs2_idx ON docs2 USING bitbm25 (title, body) WITH (positions = true);
+	@{[$layout eq 'parallel' ? 'ALTER TABLE docs2 SET (parallel_workers = 2);' : '']}
+	CREATE INDEX docs2_idx ON docs2 USING bitbm25 (title, body) WITH (positions = true@{[$layout eq 'parallel' ? ', target_segment_count = 4' : '']});
 });
 ($out, $err) = lead(qq{
 	DROP TABLE IF EXISTS docs2;
-	CREATE TABLE docs2 (id int, title text, body text);
+	$create{docs2}
 	\\copy docs2 FROM '$dir/docs2.csv' (FORMAT csv)
 	CREATE INDEX docs2_title ON docs2 USING tin (title);
 	CREATE INDEX docs2_body ON docs2 USING tin (body);

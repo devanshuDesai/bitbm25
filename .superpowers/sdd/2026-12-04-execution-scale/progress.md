@@ -1753,3 +1753,71 @@ PGRX_HOME `pgrx-w2` (servers 29317/29318), rustup's rustc 1.100.0 (0ef1bc386). S
   Tests=581 PASS (same skips); engine `cargo test` (`c6-engine.log`): 492 passed, 1 ignored (C5's
   491 and the new test). `filter_only_path_competes` and `join_order_uses_estimate` pass in both
   pgrx suites. No timing failure.
+
+### C7: The SQL oracle and Lead under partitions, `partition_by` and parallel workers
+
+- **open-search-bench-es** (`es-bench`) `bench/sql_oracle.py`: `LAYOUTS` (`plain`, `partitioned`,
+  `partitioned-global`, `partition_by`, `parallel`); `make_table(.., layout)` builds each: four
+  range partitions by `id` (`partition_bounds`, a partitioned bitbm25 index), the same table read
+  under `bitbm25.partition_statistics = global`, one index with `partition_by = 'n'` (a covered
+  int, NULLs among it; `target_segment_count = 4`), or `parallel_workers = 2` on the table and the
+  build run with `max_parallel_maintenance_workers = 2` and `build_summary_min_duration = 0` (two
+  workers asserted from the build NOTICE, `, 2 workers,`); `session` sets the layout's
+  statistics mode and, for `parallel`, parallel_tests' `force_parallel(2)`, and turns every
+  registered-off `bitbm25.enable_*` switch (`SWITCHES`: read_stream, index_only, join_limit_hint,
+  pending_reuse) on or off; `layout_scores`: a leaf's reference over each partition's rows alone
+  under `partitioned`, over all rows otherwise; `run(.., layout, switches)`; a CLI (`python -m
+  bench.sql_oracle --layout L [--switches]`).
+- `tests/test_sql_oracle.py`: `test_partition_bounds`, `test_partitioned_leaves_score_per_partition`
+  (no server); `test_layouts_against_extension[layout]` (server): 150 random statements at the
+  switches' defaults and 150 with every switch on, per layout: 300.
+- RED (`c7-oracle-red.log`, the module without the change): collection error, `no attribute
+  'LAYOUTS'`. GREEN without a server (`c7-oracle-unit.log`): 11 passed, 9 skipped (the server
+  tests: no server at the default DSN).
+- Server run (`oracle.sh`: this head's pg_bitbm25 installed into pgrx-w2's 18, a scratch cluster on
+  port 29338): `c7-oracle18.log`, `test_layouts_against_extension` 5 of 5 — 1,500 random
+  statements equal the oracle's (300 per layout, half with every switch on). The smoke of t/030
+  and t/032 (below) showed the `parallel` layout's one-segment indexes planned no workers (a row
+  scan plans a worker fewer than the index's parts), so `parallel` now builds with
+  `target_segment_count = 4` and asserts `Workers Planned: 2` on a top 10 per table; rerun
+  (`c7-oracle18-par.log`): 1 of 1.
+- bitbm25 `pg/t/030_lead_compat.pl`, `pg/t/032_lead_shapes.pl`: `LEAD_LAYOUT` (`plain` default,
+  `parallel`, `partitioned`; anything else dies). `partitioned`: every compared table, on both sides,
+  four range partitions by id (030: cuts 5000/10000/15000; 032: 1251/2501/3751), each partition's
+  index its own statistics; asserts the partitioned indexes' partitions (16 in 030, 12 in 032).
+  `parallel`: our cluster's `postgresql.conf` forces workers (parallel_tests' settings, and
+  `max_parallel_maintenance_workers = 2`), each table `parallel_workers = 2`; asserts every build's
+  NOTICE says `2 workers` (4 in 030, 3 in 032) and a scan plans `Workers Planned: 2` (each index
+  built with `target_segment_count = 4` under `parallel`). Lead's side is
+  unchanged except the partitioned tables. 030's index builds moved into their own `psql` calls
+  (stderr read for the NOTICE), 032's setup from `safe_psql` to `psql` (stderr), `is($ret, 0)`.
+- Not run: t/030 and t/032 under any layout — no Lead server here (`LEAD_PORT` unset; Lead runs
+  only in its Docker image, and this session works offline without Docker). Checked: `perl -c` on
+  both. Our side alone, against no Lead (`LEAD_PORT=1`: every Lead call fails, so each comparison
+  fails on Lead's side and shows our answer): `c7-lead-smoke-par.log` (`parallel`): every build by
+  two workers (4 in 030, 3 in 032), `Workers Planned: 2` in both, no query of ours errs;
+  `c7-lead-smoke-part.log` (`partitioned`): 16 and 12 partition indexes, no query of t/030 errs,
+  but t/032's join shape `FROM authors a JOIN posts p ON p.body ==> a.topics AND p.author_id =
+  a.id` raises `==> can only be used with a bitbm25 index scan` on both tables (the planner
+  joins by hash on `author_id` with the `==>` as a join filter at the parent: review finding M1,
+  C8 below). The plain layout's same query answers.
+- Ruling: t/030's index builds run in their own `psql` calls with `is($ret, 0, ..)`, not inside the
+  setup's `safe_psql`, and 032's setup runs through `psql` with `is($ret, 0, ..)` — the build
+  NOTICE is on stderr, which `safe_psql` discards; the setup's statements and the compared queries
+  are unchanged under `plain` — cost if wrong: none; a failed setup still fails the test.
+- Ruling: t/030's tables (`docs_ws`, `docs_pre`, `docs_col`, `docs2`) are now created with their
+  columns and filled by `INSERT .. SELECT` under every layout, and 032's `posts` and `posts1` under
+  `partitioned` (032's `plain` keeps `CREATE TABLE .. AS`) — a partitioned table can't be made by
+  `CREATE TABLE .. AS`; same rows, same column types (`id int, body text`; `docs2`'s `title` is
+  `lag(body)`'s text) — cost if wrong: none.
+- Ruling: the `parallel` layouts (oracle and TAP) raise `maintenance_work_mem` to 96 MB for the
+  build — Postgres plans a build worker per 32 MB of it (`plan_create_index_workers`), so the
+  default 64 MB plans one; t/040 uses the same 96 MB — cost if wrong: none; the NOTICE assertion
+  checks the two workers.
+- Ruling: the `parallel` layouts (oracle and TAP) build every index with `target_segment_count =
+  4` — the plan's "queried with forced workers" plans none over a one-segment index (a row scan
+  plans a worker fewer than the index's parts), as the first smoke showed; four segments give the
+  two workers, asserted from `Workers Planned: 2` — cost if wrong: none; rows and scores don't
+  depend on the segment count.
+- Ruling: the oracle's switches-on half runs on its own seeds (510–512; 500–502 at the defaults),
+  not the same tables twice — cost if wrong: none; 150 statements each.
