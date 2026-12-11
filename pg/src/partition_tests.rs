@@ -959,4 +959,126 @@ mod tests {
         Spi::run("RESET ROLE").unwrap();
         assert_eq!(seen, [false, false, true]);
     }
+    /// Review M1: a `==>` whose query text comes from another relation, in a join clause the
+    /// join itself evaluates over a partitioned parent (a hash or merge join, the parent outside
+    /// a LEFT JOIN, a semi- or anti-join), answers row for row as over a plain copy: bound to
+    /// `match_bound_part`, each row analyzed by its own partition's index. Under hash, merge and
+    /// nested-loop joins alike; and under the parent's row-level security a role sees no more
+    /// than the plain copy under the same policy shows it.
+    #[pg_test]
+    fn join_clause_over_partitions() {
+        indexed_docs_p();
+        Spi::run(
+            "CREATE TABLE docs_one AS SELECT * FROM docs_p; CREATE INDEX ON docs_one USING bitbm25 (body);
+             CREATE TABLE q (t text, n int); INSERT INTO q VALUES ('w1', 1), ('w2 OR w3', 2), ('w4', 1), ('w5 w6', 3), ('w7 AND w8', 4);
+             ANALYZE",
+        )
+        .unwrap();
+        let shapes = [
+            "SELECT d.id * 10 + q.n FROM q JOIN docs_p d ON d.tenant = q.n AND d.body ==> q.t",
+            "SELECT d.id * 10 + coalesce(q.n, 0) FROM docs_p d LEFT JOIN q ON d.tenant = q.n AND d.body ==> q.t WHERE d.id < 3000",
+            "SELECT d.id FROM docs_p d WHERE EXISTS (SELECT 1 FROM q WHERE q.n = d.tenant AND d.body ==> q.t)",
+            "SELECT d.id FROM docs_p d WHERE NOT EXISTS (SELECT 1 FROM q WHERE q.n = d.tenant AND d.body ==> q.t) AND d.id % 3 = 0",
+        ];
+        let joins = [
+            ("hash", "SET enable_mergejoin = off; SET enable_nestloop = off"),
+            ("merge", "SET enable_hashjoin = off; SET enable_nestloop = off"),
+            ("nested loop", "SET enable_hashjoin = off; SET enable_mergejoin = off"),
+        ];
+        for (how, set) in joins {
+            Spi::run(&format!("RESET ALL; {set}")).unwrap();
+            let mut parent_bound = 0;
+            for sql in shapes {
+                let want = ids(&sql.replace("docs_p", "docs_one"));
+                assert!(!want.is_empty(), "{how}: {sql}");
+                assert_eq!(ids(sql), want, "{how}: {sql}\n{}", explain(sql));
+                parent_bound += verbose(sql).matches("match_bound_part").count();
+            }
+            // a hash or merge join evaluates the clause above the Append (a nested loop may
+            // pass the query text into each partition's scan instead)
+            assert!(how == "nested loop" || parent_bound > 0, "{how}: the join evaluated no clause at the parent");
+        }
+        Spi::run("RESET ALL").unwrap();
+        // the parent's row-level security: the role sees the plain copy's rows under the same policy
+        Spi::run(
+            "ALTER TABLE docs_p ENABLE ROW LEVEL SECURITY; CREATE POLICY few ON docs_p USING (tenant < 3);
+             ALTER TABLE docs_one ENABLE ROW LEVEL SECURITY; CREATE POLICY few ON docs_one USING (tenant < 3);
+             CREATE ROLE bitbm25_pjr; GRANT SELECT ON docs_p, docs_one, q TO bitbm25_pjr; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_pjr",
+        )
+        .unwrap();
+        Spi::run("SET ROLE bitbm25_pjr; SET enable_mergejoin = off; SET enable_nestloop = off").unwrap();
+        for sql in [shapes[0], shapes[1], shapes[2]] {
+            let got = ids(sql);
+            assert_eq!(got, ids(&sql.replace("docs_p", "docs_one")), "{sql}");
+            assert!(got.iter().all(|&v| [0, 1, 2].contains(&((if sql.contains("EXISTS") { v } else { v / 10 }) % 10))), "{sql}: {got:?}");
+        }
+        Spi::run("RESET ROLE; RESET ALL").unwrap();
+    }
+
+    /// Review M1's edges: a table partitioned at two levels answers as a plain copy; a join over
+    /// a partitioned table with no `==>` in its join clauses, or one only in WHERE, plans as
+    /// before (no `tableoid` carried); an inheritance parent keeps the refusal; a foreign-table
+    /// partition's row reaching the join raises query-unsupported naming it (pruned, the join
+    /// answers); `match_bound_part` called directly checks its oids.
+    #[pg_test]
+    fn join_clause_over_partitions_edges() {
+        indexed_docs_p();
+        Spi::run(
+            "CREATE TABLE docs_one AS SELECT * FROM docs_p; CREATE INDEX ON docs_one USING bitbm25 (body);
+             CREATE TABLE q (t text, n int); INSERT INTO q VALUES ('w1', 1), ('w2 OR w3', 2), ('w4', 1);
+             CREATE TABLE docs_m (id int, tenant int, body text) PARTITION BY RANGE (id);
+             CREATE TABLE docs_m1 PARTITION OF docs_m FOR VALUES FROM (MINVALUE) TO (5000) PARTITION BY LIST (tenant);
+             CREATE TABLE docs_m1a PARTITION OF docs_m1 FOR VALUES IN (0, 1, 2, 3, 4); CREATE TABLE docs_m1b PARTITION OF docs_m1 DEFAULT;
+             CREATE TABLE docs_m2 PARTITION OF docs_m DEFAULT;
+             INSERT INTO docs_m SELECT * FROM docs_one; CREATE INDEX docs_m_idx ON docs_m USING bitbm25 (body);
+             ANALYZE",
+        )
+        .unwrap();
+        Spi::run("SET enable_mergejoin = off; SET enable_nestloop = off").unwrap();
+        for sql in [
+            "SELECT d.id * 10 + q.n FROM q JOIN docs_m d ON d.tenant = q.n AND d.body ==> q.t",
+            "SELECT d.id FROM docs_m d WHERE NOT EXISTS (SELECT 1 FROM q WHERE q.n = d.tenant AND d.body ==> q.t) AND d.id % 3 = 0",
+        ] {
+            assert_eq!(ids(sql), ids(&sql.replace("docs_m", "docs_one")), "{sql}");
+            assert!(verbose(sql).contains("match_bound_part"), "{}", verbose(sql));
+        }
+        // no ==> in the join clauses: no tableoid carried, as before
+        for sql in ["SELECT d.id FROM q JOIN docs_p d ON d.tenant = q.n", "SELECT d.id FROM q JOIN docs_p d ON d.tenant = q.n WHERE d.body ==> 'w1'"] {
+            let plan = verbose(sql);
+            assert!(!plan.contains("tableoid") && !plan.contains("match_bound"), "{plan}");
+        }
+        // an inheritance parent: refused (its children's indexes belong to no index of it)
+        Spi::run(
+            "CREATE TABLE ih (id int, tenant int, body text); CREATE TABLE ih1 () INHERITS (ih);
+             INSERT INTO ih1 SELECT * FROM docs_one; CREATE INDEX ON ih USING bitbm25 (body); CREATE INDEX ON ih1 USING bitbm25 (body); ANALYZE ih, ih1",
+        )
+        .unwrap();
+        let f = fields("SELECT d.id FROM q JOIN ih d ON d.tenant = q.n AND d.body ==> q.t");
+        assert_eq!((f[0].as_str(), f[1].as_str()), ("0A000", "==> can only be used with a bitbm25 index scan"), "{f:?}");
+        // a foreign-table partition (no index: partitioned indexes skip it) whose row reaches the join
+        Spi::run(
+            "CREATE EXTENSION file_fdw; CREATE SERVER bitbm25_jf FOREIGN DATA WRAPPER file_fdw;
+             DO $$ BEGIN
+               EXECUTE format('COPY (SELECT 10600, 1, %L) TO %L (FORMAT csv)', 'w1 w5', current_setting('data_directory') || '/bitbm25_jf.csv');
+               EXECUTE format('CREATE FOREIGN TABLE docs_pf PARTITION OF docs_p FOR VALUES FROM (10500) TO (20000) SERVER bitbm25_jf OPTIONS (filename %L, format %L)', current_setting('data_directory') || '/bitbm25_jf.csv', 'csv');
+             END $$",
+        )
+        .unwrap();
+        let f = fields("SELECT d.id FROM q JOIN docs_p d ON d.tenant = q.n AND d.body ==> q.t");
+        assert_eq!(f[0], "0A000", "{f:?}");
+        assert!(f[1].contains("\"docs_pf\"") && f[1].contains("\"docs_p_idx\""), "{f:?}");
+        let pruned = "SELECT d.id * 10 + q.n FROM q JOIN docs_p d ON d.tenant = q.n AND d.body ==> q.t WHERE d.id < 10500";
+        assert_eq!(ids(pruned), ids(&pruned.replace("docs_p", "docs_one")));
+        Spi::run("RESET ALL").unwrap();
+        // called directly: each overload, a table outside the index, an oid that isn't an index
+        let call = |args: &str| Spi::get_one::<bool>(&format!("SELECT bitbm25.match_bound_part({args})")).unwrap().unwrap();
+        assert!(call("'w1 w2', 'w1', 'docs_p1'::regclass, 'docs_p_idx'::regclass, 1::int2"));
+        assert!(!call("'w1 w2', 'w9', 'docs_p2'::regclass, 'docs_p_idx'::regclass, 1::int2"));
+        assert!(call("ARRAY['w7', 'w1 w2'], 'w1', 'docs_m1a'::regclass, 'docs_m_idx'::regclass, 1::int2"));
+        let f = fields("SELECT bitbm25.match_bound_part('w1', 'w1', 'q'::regclass, 'docs_p_idx'::regclass, 1::int2)");
+        assert_eq!(f[0], "0A000", "{f:?}");
+        assert!(f[1].contains("\"q\""), "{f:?}");
+        let f = fields("SELECT bitbm25.match_bound_part('w1', 'w1', 'docs_p1'::regclass, 'q'::regclass, 1::int2)");
+        assert_eq!((f[0].as_str(), f[1].as_str()), ("42809", "\"q\" is not a bitbm25 index"), "{f:?}");
+    }
 }

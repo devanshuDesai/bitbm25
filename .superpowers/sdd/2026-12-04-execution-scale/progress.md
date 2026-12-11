@@ -1845,3 +1845,34 @@ PGRX_HOME `pgrx-w2` (servers 29317/29318), rustup's rustc 1.100.0 (0ef1bc386). S
   scores (routing compares values). Ruling: M4 — no lower cap on `target_segment_count` under
   `partition_by`; the build's budget is split over the builders (memory bounded) — cost if wrong:
   many tiny segments and spill files at extreme counts.
+- **M1** fixed test-first (lead: blocking; plan and additions in the lead's reply). A `==>` whose
+  query text comes from another table, in a partitioned table's own join clauses (the ones a join
+  evaluates above the Append), is bound to `bitbm25.match_bound_part(document, query, tableoid,
+  partitioned index, column)` (text and text[]): at each partition's planning (before the Append's
+  paths) through that partition's eligible indexes attached under an index of the table
+  (`get_partition_ancestors`), the document translated to the partition; the family's targets then
+  carry `tableoid` (`carry_tableoid`, as C2's scores), its Var nulled as the document's. No work
+  unless the table's join clauses hold a `==>` (a null check of `joininfo` first). At execution
+  the call site maps each leaf table to its index under the partitioned index once
+  (`find_all_inheritors`, first row) and opens each partition's field on its first row (a hash
+  probe per row after), so a row is analyzed by its own partition's index, as that partition's
+  bound copy is; a table with none raises query-unsupported naming it and the index. An
+  inheritance parent's clause is left (refused when a join evaluates it; documented).
+  - Tests: `join_clause_over_partitions` (inner, LEFT, EXISTS, NOT EXISTS shapes under hash-,
+    merge- and nested-loop-only settings, each equal to a plain copy, a parent-evaluated
+    `match_bound_part` in every hash and merge plan; under the parent's RLS policy a role sees
+    the plain copy's rows under the same policy, all within it); `join_clause_over_partitions_edges`
+    (two-level partitions equal a plain copy; joins with no `==>` in their clauses, or one only in
+    WHERE, carry no `tableoid` and no bound call; an inheritance parent's join refused; a
+    file_fdw partition's row reaching the join raises query-unsupported naming `docs_pf` and
+    `docs_p_idx`, pruned it answers; direct calls of both overloads, a table outside the index, a
+    non-index oid).
+  - RED: `c8-m1-red18.log` (the inner join under hash: `==> can only be used with a bitbm25 index
+    scan`); `c8-m1-edges-red18.log` (at 01a3916). GREEN: `c8-m1-green18b.log`, 2 of 2; `partition` 51 of 51, `query_shape` 72 of 72 (`c8-m1-partition-18.log`, `c8-m1-query_shape-18.log`); the docs test (`every_function_has_page`) failed on internal.md's new line (the name not in its own backticks; the page fixed, not the test) and passed after (`c8-m1-functions_tests-18b.log`, 123 of 123).
+- Ruling: `join_clause_over_partitions` (written in C8's review as a pin of the refusal, never
+  committed) now asserts the answers instead of 0A000 — the lead ruled M1 blocking and the fix in
+  — cost if wrong: none; the refusal it pinned is gone by design.
+- Ruling: the M1 fixture's query texts carry no phrase (`"w7 w8"` became `w7 AND w8`): `docs_p`'s
+  index stores no positions, so a phrase raises phrase-needs-positions on both sides before any
+  join — cost if wrong: phrases through the bound form go untested here (match_bound's own tests
+  cover the matcher).

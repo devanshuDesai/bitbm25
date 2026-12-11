@@ -326,7 +326,7 @@ unsafe fn matches_in(node: *mut pg_sys::Node, op: MatchOps) -> Vec<*mut pg_sys::
     cx.out
 }
 
-fn name_of(oid: pg_sys::Oid) -> String {
+pub(crate) fn name_of(oid: pg_sys::Oid) -> String {
     // SAFETY: a catalog lookup; null if there is no such relation.
     unsafe {
         let n = pg_sys::get_rel_name(oid);
@@ -540,7 +540,14 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
         match (*rel).reloptkind {
             pg_sys::RelOptKind::RELOPT_BASEREL => {}
             pg_sys::RelOptKind::RELOPT_OTHER_MEMBER_REL => match top_parent(root, rel) {
-                Some(top) if (**(*root).simple_rte_array.add(top as usize)).rtekind == pg_sys::RTEKind::RTE_RELATION => {}
+                Some(top) if (**(*root).simple_rte_array.add(top as usize)).rtekind == pg_sys::RTEKind::RTE_RELATION => {
+                    // review M1: the partitioned table's own join clauses, which a join above
+                    // its Append evaluates, bound through this partition (every member's target
+                    // then carries tableoid, which picks each row's partition's index)
+                    if crate::scan::shape::bind_parent_matches(root, rel, top, op) > 0 {
+                        carry_tableoid(root, &family_of(root, top));
+                    }
+                }
                 _ => return,
             },
             _ => return,
