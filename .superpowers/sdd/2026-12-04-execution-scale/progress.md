@@ -1895,3 +1895,8 @@ PGRX_HOME `pgrx-w2` (servers 29317/29318), rustup's rustc 1.100.0 (0ef1bc386). S
   `max_parallel_*` 0), `gate.sh sql|judged|reported` (A10's method: `ab.py` 6 single-user, judged
   and planning ≤ 1.005, REINDEX ≤ 1.03; reported pairs `ab.py` 3, head alone), `engine.sh`
   (A3's `bench` and `bench_v2` under fixseed and detalloc, as Part A's gate).
+- Suites at f708c66 (Part C's final code): pg18 `c8-check18.log` pgrx 696 of 696, isolation 10 of
+  10, TAP Files=29 Tests=581 PASS; pg17 `c8-check17.log` pgrx 694 of 694, isolation 10 of 10, TAP
+  Files=29 Tests=581 PASS (t/030, t/032 and t/033 skip without `LEAD_PORT`, as before). Engine:
+  `src/`, `tests/` and `Cargo.toml` unchanged since C6's 542b724, whose run stands
+  (`c6-engine.log`, 492 passed, 1 ignored). No timing failure in either run.
