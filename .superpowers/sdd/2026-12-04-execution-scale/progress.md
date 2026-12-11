@@ -2499,3 +2499,170 @@ tap.sh, copied from esc-work with the worktree and log paths changed) and
     opens; `docs_p`'s ten rows sit on about ten pages.
 - Suites with the constants, Y, the condition tests and the pins: pg18 `d4-y-pg18.log` pgrx
   702/702, pg17 `d4-y-pg17.log` 700/700.
+- Committed: beb076c `cost: calibrated constants and LIMIT-aware ordered pricing` (the constants,
+  `posting_blocks`, Y, the five tests, the three pins, this ledger).
+
+### D4: decision 12's acceptance at beb076c (pricing matrices, run d4)
+
+- Run: `gate-esd/setup.sh install head beb076c` (04:09–04:12), `gate-esd/pricing/pricing.sh setup`
+  (04:12–04:15, `bench.lock`), `pricing.sh run d4` (04:15–05:13; `pricing2.py` held `bench.lock` for
+  each matrix). Logs: `esd-logs/step4-d4.log`, `esd-logs/pricing-d4-<matrix>.{jsonl,log}`; the
+  acceptance in `pricing-d4-accept.log`, the row-by-row diff against qs-pricing's j3
+  (`qs-logs/pricing-j3*.jsonl`) in `pricing-d4-diff.log` (`esd-work/diff_pricing.py`).
+- `accept.py` (a default over 1.1× the best timed plan, the best over 0.1 ms):
+
+  | matrix | j3 over | d4 over |
+  |---|---|---|
+  | main (rpc 4) | 4 | 6 |
+  | mid (rpc 4) | 1 | 0 |
+  | limits (rpc 4) | 30 | 36 |
+  | main-rpc11 | 2 | 6 |
+  | mid-rpc11 | 2 | 2 |
+  | limits-rpc11 | 28 | 14 |
+  | total | 67 | 64 |
+
+  Decision 12's acceptance (none over) is not met.
+- Every changed row: a changed default plan, or a changed verdict. The kinds are win, loss, the
+  same under the 0.1 ms floor, or neutral. "Same plan" marks a verdict that moved with the
+  default plan unchanged. In all: wins 20, losses 17, wins under the floor 4, losses under the
+  floor 3, neutral 9.
+
+| matrix | table | shape | q | mode | j3 default | j3 ratio | d4 default | d4 ratio (default ms / best ms) | kind |
+|---|---|---|---|---|---|---|---|---|---|
+| main | ag | win-facets-beside-top10 | a | prepared | WindowAgg | 1.08 | WindowAgg | 1.10 (0.155 / 0.141) | loss (same plan) |
+| main | rv500k_u | sort-n-40 | q190 | prepared | ordered | 1.08 | ordered | 1.11 (0.121 / 0.109) | loss (same plan) |
+| main | wv | sort-nr,id-40 | x | plain | ordered | 1.00 | Sort | 1.05 (0.098 / 0.092) | neutral |
+| main | wv | sort-nr,id-7 | x | plain | ordered | 1.00 | Sort | 1.52 (0.080 / 0.053) | loss under 0.1 ms |
+| main | wv | sort-un,id-40 | x | plain | ordered | 1.00 | Sort | 1.03 (0.064 / 0.062) | neutral |
+| main | wv | sort-un,id-7 | x | plain | ordered | 1.00 | Sort | 1.11 (0.049 / 0.044) | loss under 0.1 ms |
+| main | wv | sort-unDESCNULLSLAST,id-40 | x | plain | ordered | 1.00 | Sort | 1.02 (0.065 / 0.063) | neutral |
+| main | wv | sort-unDESCNULLSLAST,id-7 | x | plain | ordered | 1.00 | Sort | 1.08 (0.052 / 0.048) | neutral |
+| main | wv | sort-w,id-40 | x | plain | ordered | 1.00 | Sort | 1.01 (0.061 / 0.061) | neutral |
+| main | wv | sort-w,id-7 | x | plain | ordered | 1.00 | Sort | 1.04 (0.047 / 0.045) | neutral |
+| main | wv | sort-wnDESC,id-40 | x | plain | ordered | 1.00 | Sort | 1.03 (0.062 / 0.060) | neutral |
+| main | wv | sort-wnDESC,id-7 | x | plain | ordered | 1.00 | Sort | 1.12 (0.050 / 0.044) | loss under 0.1 ms |
+| mid | rv2k_v | win-facet-10 | q7k | plain | count | 1.11 | count | 1.04 (0.126 / 0.121) | win (same plan) |
+| mid | rv30k_v | sort-n-7 | q190 | prepared | Sort | 1.12 | ordered | 1.00 (0.046 / 0.046) | win under 0.1 ms |
+| limits | rv100k_u | sort-n-1000 | q496k | prepared | ordered | 1.00 | Sort | 11.41 (20.999 / 1.841) | loss |
+| limits | rv100k_u | sort-n-5000 | q496k | plain | ordered | 1.00 | Sort | 3.65 (25.809 / 7.080) | loss |
+| limits | rv100k_u | sort-n-5000 | q85k | plain | ordered | 1.00 | Sort | 1.15 (4.970 / 4.304) | loss |
+| limits | rv100k_v | sort-n-1000 | q496k | prepared | ordered | 1.00 | Sort | 11.29 (21.286 / 1.885) | loss |
+| limits | rv100k_v | sort-n-5000 | q496k | plain | ordered | 1.00 | Sort | 3.77 (25.350 / 6.732) | loss |
+| limits | rv100k_v | sort-n-5000 | q85k | plain | ordered | 1.00 | Sort | 1.14 (4.932 / 4.312) | loss |
+| limits | rv100k_v | sort-n-5000 | q85k | prepared | Sort | 1.09 | Sort | 1.21 (5.344 / 4.424) | loss (same plan) |
+| limits | rv500k_u | sort-n-5000 | q496k | prepared | ordered | 1.00 | Sort | 9.59 (114.007 / 11.882) | loss |
+| limits | rv500k_u | win-count-5000 | q7k | plain | Sort/WindowAgg | 1.10 | count | 1.00 (4.489 / 4.489) | win |
+| limits | rv500k_u | win-count-5000 | q7k | prepared | Sort/WindowAgg | 1.11 | Sort/WindowAgg | 1.10 (5.307 / 4.846) | win (same plan) |
+| limits | rv500k_v | sort-n-5000 | q496k | prepared | ordered | 1.00 | Sort | 9.57 (114.381 / 11.955) | loss |
+| limits | rv500k_v | win-count-5000 | q7k | plain | Sort/WindowAgg | 1.43 | count | 1.00 (3.701 / 3.701) | win |
+| main-rpc11 | ag | win-correlated-count | - | prepared | WindowAgg (per row) | 1.06 | WindowAgg (per row) | 1.12 (0.465 / 0.416) | loss (same plan) |
+| main-rpc11 | ag | win-count-1 | a | plain | Sort/WindowAgg | 2.23 | count | 1.00 (0.073 / 0.073) | win under 0.1 ms |
+| main-rpc11 | ag | win-count-1 | a | prepared | WindowAgg | 1.08 | WindowAgg | 1.11 (0.172 / 0.154) | loss (same plan) |
+| main-rpc11 | ag | win-count-1 | b | plain | Sort/WindowAgg | 2.32 | count | 1.00 (0.073 / 0.073) | win under 0.1 ms |
+| main-rpc11 | ag | win-count-1 | b | prepared | WindowAgg | 1.08 | WindowAgg | 1.11 (0.172 / 0.154) | loss (same plan) |
+| main-rpc11 | ag | win-facets-beside-top10 | a | plain | Sort/WindowAgg | 1.42 | count | 1.00 (0.097 / 0.097) | win under 0.1 ms |
+| main-rpc11 | rv500k_u | sort-n-40 | q190 | prepared | ordered | 1.06 | ordered | 1.11 (0.122 / 0.110) | loss (same plan) |
+| limits-rpc11 | rv100k_u | win-count-1000 | q496k | prepared | Sort/WindowAgg | 3.92 | count | 1.00 (15.188 / 15.188) | win |
+| limits-rpc11 | rv100k_u | win-count-1000 | q7k | prepared | Sort/WindowAgg | 1.08 | count | 1.00 (0.822 / 0.822) | neutral |
+| limits-rpc11 | rv100k_u | win-count-1000 | q85k | prepared | Sort/WindowAgg | 2.51 | count | 1.00 (6.276 / 6.276) | win |
+| limits-rpc11 | rv100k_u | win-count-5000 | q496k | prepared | Sort/WindowAgg | 2.53 | count | 1.00 (23.085 / 23.085) | win |
+| limits-rpc11 | rv100k_u | win-count-5000 | q7k | plain | Sort/WindowAgg | 1.02 | count | 1.17 (1.071 / 0.918) | loss |
+| limits-rpc11 | rv100k_u | win-count-5000 | q7k | prepared | Sort/WindowAgg | 1.01 | count | 1.12 (1.110 / 0.989) | loss |
+| limits-rpc11 | rv100k_u | win-count-5000 | q85k | prepared | Sort/WindowAgg | 1.69 | count | 1.00 (5.499 / 5.499) | win |
+| limits-rpc11 | rv100k_v | win-count-1000 | q496k | prepared | Sort/WindowAgg | 16.72 | count | 1.00 (4.553 / 4.553) | win |
+| limits-rpc11 | rv100k_v | win-count-1000 | q7k | prepared | Sort/WindowAgg | 1.36 | count | 1.00 (0.675 / 0.675) | win |
+| limits-rpc11 | rv100k_v | win-count-1000 | q85k | prepared | Sort/WindowAgg | 4.06 | count | 1.00 (1.958 / 1.958) | win |
+| limits-rpc11 | rv100k_v | win-count-5000 | q496k | prepared | Sort/WindowAgg | 5.00 | count | 1.00 (12.217 / 12.217) | win |
+| limits-rpc11 | rv100k_v | win-count-5000 | q7k | plain | Sort/WindowAgg | 1.00 | count | 1.00 (0.957 / 0.953) | neutral |
+| limits-rpc11 | rv100k_v | win-count-5000 | q7k | prepared | Sort/WindowAgg | 1.42 | count | 1.00 (0.972 / 0.972) | win |
+| limits-rpc11 | rv100k_v | win-count-5000 | q85k | prepared | Sort/WindowAgg | 1.63 | count | 1.00 (7.360 / 7.360) | win |
+| limits-rpc11 | rv500k_u | win-count-5000 | q496k | prepared | Sort/WindowAgg | 2.65 | count | 1.00 (109.390 / 109.390) | win |
+| limits-rpc11 | rv500k_u | win-count-5000 | q7k | prepared | Sort/WindowAgg | 1.16 | count | 1.00 (4.574 / 4.574) | win |
+| limits-rpc11 | rv500k_u | win-count-5000 | q85k | prepared | Sort/WindowAgg | 2.01 | count | 1.00 (27.330 / 27.330) | win |
+| limits-rpc11 | rv500k_v | win-count-5000 | q496k | prepared | Sort/WindowAgg | 16.88 | count | 1.00 (18.168 / 18.168) | win |
+| limits-rpc11 | rv500k_v | win-count-5000 | q7k | prepared | Sort/WindowAgg | 1.42 | count | 1.00 (3.455 / 3.455) | win |
+| limits-rpc11 | rv500k_v | win-count-5000 | q85k | prepared | Sort/WindowAgg | 5.43 | count | 1.00 (9.976 / 9.976) | win |
+
+- New losses, the default plan changed (each reported to the lead):
+  1. Prepared broad column sorts at rpc 4, now generic Sorts:
+     - `sort-n-1000 q496k` on rv100k_u and rv100k_v: 11.41× and 11.29× (21.0 and 21.3 ms
+       against the pushed 1.84 and 1.89 ms);
+     - `sort-n-5000 q496k` on rv500k_u and rv500k_v: 9.59× and 9.57× (114.0 and 114.4 ms against
+       11.9 and 12.0 ms).
+     The recorded costs (`EXPLAIN EXECUTE` after seven runs, as `pricing.py`'s `Side` does):
+     rv100k_v `sort-n-1000 q496k`, j3's chosen plan cost 1,426.91, the literal plan's cost, so a
+     custom plan. At d4 the literal (custom) ordered plan costs 3,383.99 (Y's heap of 1,000 rows
+     at rpc 4; 1,127.23 at rpc 1.1). The generic plan, at the `==> $1` default estimate (0.5%),
+     costs the Sort 1,569.41 against its own ordered 1,777.63. The custom tries cost more than the
+     generic plan, so the plan cache takes the generic Sort: cause 1, sharpened by Y. rv500k_v
+     `sort-n-5000 q496k`: the generic Sort 7,836.17 against the generic ordered 9,028.15.
+  2. Literal broad column sorts at rpc 4, now Sorts: `sort-n-5000 q496k` plain on rv100k_u and
+     rv100k_v, 3.65× and 3.77× (25.8 and 25.4 ms against 7.1 and 6.7 ms); `sort-n-5000 q85k`
+     plain, 1.15× and 1.14×. rv100k_v `sort-n-5000 q496k`: the ordered plan was 2,452.65 at j3
+     and is 14,349.73 at d4 (rpc 4) against the Sort's 13,823.11, though it runs 6.7 ms against
+     25.4 ms. At rpc 1.1 it costs 4,054.73 and is chosen. `q85k`: ordered 14,312.12 against Sort
+     7,486.81 (j3: 7,984.04 against 8,125.01). Y prices the heap of 5,000 rows as random page
+     reads; at rpc 4 that overstates a cached heap: cause 3 (rpc 4 pricing a cached heap as
+     reads), sharpened by Y.
+  3. At rpc 1.1, `win-count-5000 q7k` on rv100k_u, plain and prepared: the count beside the top
+     5,000 is now chosen, 1.17× and 1.12× (1.07 and 1.11 ms against the Sort over WindowAgg's 0.92
+     and 0.99 ms).
+  4. Under the floor (wv, 60 rows, plain): `sort-nr,id-7` 1.52×, `sort-un,id-7` 1.11×,
+     `sort-wnDESC,id-7` 1.12×, all now Sorts at 0.05–0.08 ms. These are the small-table flip
+     timed above.
+- Same-plan verdict moves at the 1.1 line (timing, not plan): ag `win-facets-beside-top10` a
+  prepared 1.08 → 1.10; rv500k_u `sort-n-40 q190` prepared 1.08 → 1.11 (rpc 4) and 1.06 → 1.11
+  (rpc 1.1); rv100k_v `sort-n-5000 q85k` prepared 1.09 → 1.21; at rpc 1.1 ag
+  `win-correlated-count` prepared 1.06 → 1.12 and `win-count-1` a and b prepared 1.08 → 1.11.
+- Wins:
+  - at rpc 1.1, every prepared `win-count-1000/5000` but one now takes the count beside the top
+    k: j3's 16.72× and 16.88× (rv100k_v q496k, rv500k_v q496k) down to 1.00;
+  - at rpc 4, the plain `win-count-5000 q7k` on rv500k: 1.43× and 1.10× down to 1.00;
+  - at rpc 1.1, ag's plain `win-count-1` and `win-facets-beside-top10` now take the count
+    (2.23×, 2.32× and 1.42× down to 1.00, under the floor);
+  - rv30k_v `sort-n-7 q190` prepared.
+- Open losses, the prepared broad sort and window rows at rpc 4 (cause 1, option A kept; the
+  lead's ruling). Each row is the default against the best, in ms:
+
+  | table | shape | q | ratio | default | best |
+  |---|---|---|---|---|---|
+  | rv100k_v | sort-n-1000 | q85k | 2.79 | 3.538 | 1.270 |
+  | rv100k_v | sort-n-1000 | q496k | 11.29 | 21.286 | 1.885 |
+  | rv100k_v | sort-n-5000 | q85k | 1.21 | 5.344 | 4.424 |
+  | rv100k_v | sort-n-5000 | q496k | 3.64 | 24.727 | 6.787 |
+  | rv100k_u | sort-n-1000 | q85k | 2.45 | 3.090 | 1.262 |
+  | rv100k_u | sort-n-1000 | q496k | 11.41 | 20.999 | 1.841 |
+  | rv100k_u | sort-n-5000 | q85k | 1.18 | 5.266 | 4.449 |
+  | rv100k_u | sort-n-5000 | q496k | 3.71 | 24.851 | 6.694 |
+  | rv500k_v | sort-n-5000 | q85k | 3.81 | 31.864 | 8.360 |
+  | rv500k_v | sort-n-5000 | q496k | 9.57 | 114.381 | 11.955 |
+  | rv500k_u | sort-n-5000 | q85k | 3.80 | 31.663 | 8.330 |
+  | rv500k_u | sort-n-5000 | q496k | 9.59 | 114.007 | 11.882 |
+  | rv100k_v | win-count-1000 | q7k | 1.36 | 0.934 | 0.687 |
+  | rv100k_v | win-count-1000 | q85k | 3.91 | 7.248 | 1.853 |
+  | rv100k_v | win-count-1000 | q496k | 13.46 | 45.583 | 3.387 |
+  | rv100k_v | win-count-5000 | q85k | 2.08 | 9.308 | 4.465 |
+  | rv100k_v | win-count-5000 | q496k | 4.41 | 47.884 | 10.857 |
+  | rv100k_u | win-count-1000 | q85k | 2.38 | 7.437 | 3.128 |
+  | rv100k_u | win-count-1000 | q496k | 2.86 | 46.801 | 16.391 |
+  | rv100k_u | win-count-5000 | q85k | 1.58 | 9.330 | 5.895 |
+  | rv100k_u | win-count-5000 | q496k | 2.00 | 47.171 | 23.545 |
+  | rv500k_v | win-count-5000 | q7k | 1.50 | 5.441 | 3.631 |
+  | rv500k_v | win-count-5000 | q85k | 4.56 | 49.383 | 10.819 |
+  | rv500k_v | win-count-5000 | q496k | 13.94 | 264.247 | 18.960 |
+  | rv500k_u | win-count-5000 | q85k | 1.71 | 48.774 | 28.499 |
+  | rv500k_u | win-count-5000 | q496k | 2.36 | 281.803 | 119.239 |
+
+  At rpc 1.1 the prepared windows pass. The prepared sorts left over 1.1× at rpc 1.1 are the
+  narrow `q7k` ones (1.25–1.44×, the pushed sort slower than the Sort), as are the plain ones.
+- Decision 12's `enable_sort` pins in covering_tests stay: at rpc 4 the costing still doesn't pick
+  the faster plan unpinned.
+  - `facets_beside_top_k` (ag `win-facets-beside-top10` plain): Sort over WindowAgg, 1.44×
+    (0.140 against 0.097 ms).
+  - `window_rescanned_per_outer_row` (ag `win-correlated-count`, `-facet`): Sort over WindowAgg
+    per row, 1.00× and 1.71×.
+  - `sorted_fenced` (wv): now a Sort at both limits, 1.01–1.52×.
+  At rpc 1.1 the first takes the count.
+- `plans.py` (es-d2's EXPLAIN-only checker): read before use. It counts EXPLAIN EXECUTE's custom
+  plans as EXECUTE's (GetCachedPlan), takes `PRICING_GUCS` and `PRICING_SIZES` as `pricing2.py`
+  does, and matches a reference's timed plan by its node string. Used for (C) below.
