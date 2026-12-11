@@ -2015,3 +2015,733 @@ PGRX_HOME `pgrx-w2` (servers 29317/29318), rustup's rustc 1.100.0 (0ef1bc386). S
   12); two-field-order 0.9800 (the opens above), 1.0011, 0.9998, 1.0005; sparse 1.0042 (ab 12),
   1.0019, 1.0026, 1.0020, 1.0026. Not ruled here: whether the judged column stands on these is the
   lead's call (the fix touches planning only; the judged statements plan too, and gain).
+
+## Part D: operations and release (worktree `bitbm25-esd`, branch `piece-es-d`)
+
+Cut from `origin/wave4` c2fa63d (Parts A, B and C merged). D1, D2 Step 1, D4 Step 1 and D5 were
+done on `piece-es-b` (lead decisions 15, 16; their sections above). Here: D0, D2 Steps 2–3, D3 if
+D2 calls for it, D4 Steps 2–4, D5 rechecked, D6 staged (not run). Logs in
+`/Volumes/ExternalData/esd-logs/`; scripts in `/Volumes/ExternalData/esd-work/` (pgt.sh, check.sh,
+tap.sh, copied from esc-work with the worktree and log paths changed) and
+`/Volumes/ExternalData/gate-esd/`.
+
+### D0: security fix — `index_info`'s `partition_by` counts under row-level security (lead's request)
+
+- Finding (automated security review, via the lead): `inspect.rs` `partition_by_info` nulled the
+  range bounds under `hidden` (row-level security on the index's table) but still showed each
+  range's `rows`, `null_rows` and `unplaced_rows`. Postgres's rule is `pg_stats`: under active RLS
+  it hides `null_frac` and the histogram's frequencies; these counts are the same kind of
+  statistic about rows the policy may hide.
+- Fix: under `hidden`, each range's `rows`, `null_rows` and `unplaced_rows` are null; `columns`,
+  `count` and `"hidden": "row-level security"` stay. The segment-level `rows` and `excluded`
+  totals are left as they are: they follow `pg_class.reltuples`, which Postgres shows regardless
+  of RLS. `docs/functions/index_info.md` says so.
+- Test: `index_info_ranges` (`partition_by_tests.rs`): RLS on the table, the non-owner role
+  `bitbm25_irr` with SELECT, a `partition_by` index; every range's `rows`, `null_rows` and
+  `unplaced_rows` null, `columns` `["tenant"]`, `count` the owner's, as many ranges as the owner
+  sees. RED `d0-sec-red18.log` (the hidden view showed `"null_rows":100` and each range's rows);
+  GREEN `d0-sec-green18.log`, 1 of 1.
+- Ruling: `index_info_ranges`'s hidden half now asserts the counts null where it asserted them
+  equal to the owner's — the lead ruled the counts a statistic RLS hides (pg_stats' rule) — cost if
+  wrong: a role under RLS loses per-range counts it could read before (the owner still sees them).
+
+### D0: refresh — done
+
+- `piece-es-d` cut from `origin/wave4` c2fa63d into `/Volumes/ExternalData/repos/bitbm25-esd`
+  (`git worktree add -b piece-es-d`). Then the security fix above (1ae6522), then the merge of
+  `origin/wave4` 918b23c (PR 4: x86 SSE `Lanes` in `src/scan.rs`, `docs/x86-lanes.md`,
+  `docs/x86-count.md`; the lead's request) as f8d0db1 (`--no-ff`, no conflict). PR 4's `src/scan.rs`
+  changes only `cfg(target_arch = "x86_64")` code and the scalar fallback's cfg; aarch64 builds the
+  NEON `Lanes` as before (decision 19: its aarch64 `__text` byte-identical).
+- Present and green from `piece-es-b` (decisions 15, 16), not redone: D1 (`pg/t/041`, `pg/t/042`,
+  README "Rebuilding without downtime"), D5 (`packaging/`, `META.json`, the workflow), and in
+  es-bench `bench/writes.py` (D2 Step 1) and `bench/calibrate.py` (D4 Step 1): `tests/test_writes.py`
+  4/4, `tests/test_calibrate.py` 5/5, `tests/test_wave.py` 23/23 at es-bench db1183c.
+- Suites:
+  - pg17 `d0-check17.log`: pgrx 695/695, isolation 10/10, TAP Files=29 Tests=581 PASS (t/030,
+    t/032, t/033 skip without `LEAD_PORT`, as before). Its pgrx tests ran on 1ae6522's build; the
+    merge landed while they ran, so its isolation and TAP install built f8d0db1 (aarch64-identical).
+  - engine `cargo test` at f8d0db1 `d0-engine.log`: 494 passed, 0 failed, 1 ignored.
+  - pg18 at f8d0db1 `d0-check18.log`: pgrx 697/697, isolation 10/10, TAP Files=29 Tests=581 PASS (the same three skips).
+- No timing failure in any of the three runs.
+
+### D2 Steps 2–3: the 30-minute write benchmark and the decision — D3 is called for
+
+- Run (the lead's go): `/Volumes/ExternalData/gate-esd/writes.sh d2`. It runs es-bench `bench.writes`
+  at its defaults (8 writers at 200 rows/s each, 8 readers, 30 minutes per phase, 500,000 rows,
+  batch 10, churn 0.1). The server is release 18.7 `gate-esd/pg-head` with pg_bitbm25 23b0ff7
+  (`setup.sh install head`, rustup 0ef1bc386), with a fresh data directory on port 29598.
+  - Settings: the wave gate's (`shared_buffers = 1GB`, `fsync = off`, `work_mem = 64MB`,
+    `maintenance_work_mem = 1GB`, jit off); autovacuum at Postgres's defaults, so merging is
+    VACUUM's only.
+  - It ran under `bench.lock`, with no `quiet.lock` and no other lock holder. The data directory
+    was removed afterwards.
+  - Logs: `esd-logs/writes-d2.json` (the dict, every 10-s window), `writes-d2.log`,
+    `writes-d2.server.log`, `writes-d2.machine`.
+  - A 15-s smoke ran first (`writes-smoke.json`: 20,000 rows, 2 writers, 2 readers).
+- Machine (`writes-d2.machine`, 10 cores):
+
+  | | time | load (1, 5, 15 min) | swap used / total | free memory | free on `/` |
+  |---|---|---|---|---|---|
+  | start | 00:45 | 4.41 / 6.13 / 5.93 | 14,320 / 15,360 MB | 49% | 21 GB |
+  | end | 01:46 | 34.88 / 73.76 / 61.71 | 14,633 / 15,360 MB | 51% | 20 GB |
+
+  - One minute after the run ended, the 1-minute load was 28 and falling. Spotlight (`mds` at
+    about 130%) and the user's two `f1bot` jobs ran throughout and were left alone.
+  - Most of the load was the benchmark's own: 16 clients, each with a backend, plus autovacuum, on
+    10 cores.
+- The dict (VACUUM-only merging):
+
+  | field | value |
+  |---|---|
+  | insert_p50_ms | 2.66 |
+  | insert_p99_ms | 182.3 |
+  | insert_p99_at_flush_ms | 759.4 |
+  | query_p50_ms | 0.261 |
+  | query_p99_ms | 290.0 |
+  | reference_query_p99_ms | 0.472 |
+  | query_p99_degradation | 612.75 |
+  | debt_max | 0.133 (`dead_percent_threshold` 0.2) |
+  | flushes | 86 (380 inserts at a flush, of 80,652) |
+  | queries / reference queries | 1,494,678 / 67,685,593 |
+  | segments_max | 24 (none unlisted) |
+  | vacuums | 4 |
+  | insert_rows_per_s achieved | 448 (1,600 offered) |
+  | build_s | 8.5 |
+
+  - Windows: 177; 175 of them have query p99 more than 10% over the reference. The median
+    window's p99 is 434 ms; the worst is 44.3 s (t = 950 s, 16 queries). No window's debt exceeds
+    0.2: the largest is 0.133.
+- **Decision** (spec §9, plan D2 Step 3, applied as written):
+  - `insert_p99_at_flush_ms > 10 × insert_p50_ms`: 759.4 > 26.6, which is **true** (286×).
+  - `query_p99_degradation > 0.10` in a window where debt exceeds `dead_percent_threshold`: no
+    window's debt exceeds 0.2, so this is false.
+  - So **D3 is called for** (`calls_for_d3`: `flush_spike` true, `degraded_under_debt` false).
+- What the numbers say beyond the rule:
+  - A flush runs inline in the inserting transaction (`pending::maybe_flush` → `flush_all`). The
+    spike at flush points is the flush itself, which a background merge doesn't move.
+  - The writers fell behind: 448 of the 1,600 rows a second offered.
+  - Queries fell 45× in throughput (830 against 37,600 a second) with no debt behind it. Each query
+    rebuilds the pending segment whole while `enable_pending_reuse` is off (it is registered off
+    until D6), the CPU is oversubscribed, and something held a query for 44 s.
+  - D3's rerun decides `background_merge`'s default by its own rule (R38). The query collapse is
+    for D6's `enable_pending_reuse` judgment and the README.
+- Ruling: the run uses the wave gate's server settings, `fsync = off` among them, with autovacuum on
+  at Postgres's defaults — the same settings as the gate's steady-insert workload; VACUUM must run
+  for VACUUM-only merging — cost if wrong: with fsync on, every commit pays a WAL flush, the median
+  insert rises, and the flush ratio falls (286× would need to drop under 10× to change the
+  decision).
+
+### D4 Step 2: the calibration run and the constants
+
+- Harness fixes first (es-bench 193deaf, `tests/test_calibrate.py` 8/8): the multi probe path's
+  probes are counted from the Filter's `bitbm25.leaf(...)` calls when the plan probes by Filter (no
+  score), a multi plan that streams instead of probing is recorded as `multi_streamed` and not
+  fitted, the parallel crossover pairs runs by (table, query), and the parallel path runs over an
+  eight-segment copy (`<table>_eight`, `target_segment_count = 8`) with `parallel_setup_cost` and
+  `parallel_tuple_cost` at 0 so the path is planned at every selectivity. The smoke's failure
+  (`multi_probe: the plan is not that path`, Probes 0) was the first; the parallel path never planned
+  over a one-segment index was the second.
+- Run (the lead's go): `/Volumes/ExternalData/gate-esd/calib.sh d4 synthetic-500000` under
+  `bench.lock`, 02:04–02:22: a fresh data directory on port 29597 at the wave gate's settings,
+  release 18.7 `gate-esd/pg-head` with pg_bitbm25 7388d82, removed afterwards. Logs
+  `esd-logs/calibrate-d4.{json,log,machine,server.log,run.log}`. 225 runs: row unordered, row
+  ordered and count 48 each (one- and eight-segment tables, 8 selectivities × 3 query widths),
+  matcher 24, parallel row 24, multi probe 7, multi streamed 17 (not fitted), Postgres's seq scan 1
+  and btree index scans 8.
+- Machine: 10 cores; 1-minute load 22.4 at the start and 4.0 at the end; swap 14.6 of 15.4 GB
+  used; 20 GB free on `/`. No `quiet.lock`; `bench.lock` was this run's throughout.
+- Milliseconds per cost unit (Postgres's seq and index scans): 0.000507.
+- Per-path fits (non-negative least squares, units of cpu_operator_cost, 2 significant digits):
+
+  | path | c_segment | c_block | c_row | other |
+  |---|---|---|---|---|
+  | row unordered | 7,000 | 0 | 160 | heap page 70, heap row 0 |
+  | row ordered (top 10) | 1,100 | 81 | 0 | heap page 2,300, heap row 0 |
+  | count | 0 | 12 | 0.16 | heap page 0 |
+  | matcher | | | | 11,000 a row |
+  | multi probe | 0 | 0 | 0 | c_probe 6,000 |
+  | parallel row | | | | crossover 45,000 matches |
+
+- The constants written (`pg/src/scan/cost.rs`, a comment with the date, machine, server, dataset
+  and the factor; `scale.rs`):
+
+  | constant | before | now (× cpu_operator_cost) | from |
+  |---|---|---|---|
+  | c_segment | 1,000 | 1,100 | row ordered |
+  | c_block | 64 | 12 | count |
+  | c_row | cpu_index_tuple_cost (2 ops) | 0.16 | count |
+  | c_probe (and `==>`'s `SupportRequestCost`) | 200 | 6,000 | multi probe |
+  | the matcher's row | width/8 ops + cpu_tuple_cost | 11,000 + cpu_tuple_cost | matcher |
+  | `parallel_min_matches` | 100,000 | 45,000 | parallel row |
+
+  - The matcher measured 6.9 s over 500,000 rows (27 cost units a row) against a model of about
+    0.0125 units a row of analysis: its analysis was priced about 2,000× low. The old width term
+    took the query's target width (8 bytes for `SELECT id`), not the analysed text.
+  - The parallel row scan (2 workers, 8 segments) was slower than the serial scan of the same query
+    at 43,285 matches (12.8 against 10.9 ms) and faster at 49,396 (12.4 against 15.7 ms) and every
+    larger count; the crossing, interpolated in log(matches), is 45,000.
+  - `posting_blocks` (the estimate's blocks a search scores, used by every row and count cost) was
+    `index pages × share`, capped at the postings: a covering index's pages are mostly column data,
+    and a two-page index has 7,813 blocks to read. Now the expected 64-row blocks holding a posting,
+    `(rows / 64) · (1 − (1 − postings / rows)^64)`, the quantity A4's "Blocks Scored" counts: within
+    2% of the run's counted blocks at 94, 256, 147,137 and 305,043 postings (lead decision 12's
+    cause 2, the window count's second search priced at every index page).
+  - `shape.rs`'s second `c_probe` (200 ops) is gone; `==>`'s `SupportRequestCost` uses `cost::c_probe`.
+- Test: `posting_blocks_are_64_row_blocks` (`cost.rs`): the run's counted blocks at five posting
+  counts within 2%; at least one block; a table under 64 rows one block. RED `d4-blocks-red.log`
+  (no `posting_blocks`), GREEN `d4-blocks-green.log` 1/1.
+- Ruling: one constant per path whose time it is (a block and a row from the count, which reads no
+  heap; a segment from the top 10, whose heap is ten rows; the probe and the matcher's row from their
+  own paths), not one joint fit — the per-path fits disagree (row unordered puts 7,000 on a segment
+  and 0 on a block, its time heap-dominated: 160 ops a row is the heap visit; row ordered puts 81 on
+  a block it scores against the count's 12 it counts) and a joint fit hands the heap's time to the
+  search constants — cost if wrong: an ordered scan's scoring is priced at counting's 12 ops a block
+  (about 7× low on the top 10's blocks, which bound-skipping keeps to tens), and an eight-segment
+  unordered scan's per-segment heap pass is unpriced; decision 12's matrices are the check.
+- Ruling: the run is kept although the 1-minute load was 22.4 when it started (4.0 at the end) —
+  the constants are rounded to 2 significant digits, the factor is measured in the same run, and decision 12's matrices and the gate test the constants' choices — cost if wrong: a
+  constant fitted from load-inflated times prices its path high; a rerun on a quiet machine
+  replaces them.
+
+### D6 staging (not run: decision 13; Docker not started, no image built or pulled, `wave.py` not run)
+
+- The psycopg check (decision 20's planning workloads, es-bench e5eacb7): `EXPLAIN` with a bound
+  `%s` runs through psycopg 3.3.9 on a live server (scratch release 18.7 `gate-esd/pg-head` at
+  23b0ff7, port 29596, removed afterwards). `scale-plan-top10` and `scale-plan-count` (on a 5,000-row
+  `docs_bb`) returned their plans plain and with `prepare=True`; `scale-plan-join` (the scale tables
+  from synthetic-10000) returned the same 8-line plan plain and prepared, and the same plan as the
+  literal's (`Limit / Nested Loop / Custom Scan (bitbm25) on sc_posts p`).
+- Decision 22's columns (a sub-agent, es-bench 62189eb and e30fb24; reviewed here):
+  - 62189eb: `docker/pg_bitbm25-lead.Dockerfile` (pg_bitbm25 built into Lead's image), a
+    `bitbm25.commit` label from `BITBM25_COMMIT` on both Dockerfiles, a `lead` compose service
+    behind `profiles: ["lead"]` (a plain `docker compose` never touches it).
+  - e30fb24: `bench/competitors.py`; `bench/wave.py --pg-search-docker` and `--tin-docker` fill the
+    report's three columns `pg_search`, `TIN (TIN's defaults)`, `TIN (our options)` (each "not
+    run" by default). Competitor mode runs alone (the native pairs skipped; `--resume` and
+    `--side-options` refused with it). Docker and the image label are checked before the bench
+    lock; Docker down, an image missing or at another commit stops with the user's step spelled out.
+  - One container per engine at `wave.SERVER`'s settings (less port and listen_addresses), 2 GB
+    shared memory, `127.0.0.1:5434`, a fresh volume removed afterwards. Two databases in it: `ours`
+    set up as the native gate sets up head; `theirs` a `TEMPLATE ours` copy with pg_bitbm25 dropped
+    and the competitor's indexes, generated from our index definitions (`docs_churn` rebuilt,
+    indexed, then churned, as ours was).
+  - Cells: paired runs (`gate.pair_order`), the qps ratio with its BCa CI, each side's qps, the
+    p99 ratio, each side's correctness against the exact reference where the harness has one (term
+    workloads, `cold:restart`, two-field, `filter-top10`, `sort-col`, `agg-group`, `an/top10`,
+    `an/count-and`, the function rows ordered by plain score, `scale-covered-only`,
+    `scale-join-top10`, `scale-eight-*`), else why not. Raw runs in `wave-<n>.competitors.jsonl`.
+  - Translation: exact or "not supported: <why>" / "not run: <why>", rule by rule; 32 term rows and
+    about 60 SQL rows run on at least one engine.
+  - Suite (es-bench, `uv run --offline python -m pytest -q tests`): 128 passed, 19 skipped (98/19
+    before; 29 new in `tests/test_competitors.py`, 2 in `tests/test_wave.py`). Mutation checks: the
+    several-conditions rule, the constant-boost refusal, the port filter, the label check and the
+    "same as TIN's defaults" build case each caught by its own test. `competitors.phase()` (Docker
+    and a server) is not unit-tested; its parts and its wiring into `wave.main` are.
+- The sub-agent's Rulings, carried:
+  - Ruling: `test_pg_search_docker_refused` replaced by `test_docker_flags_check_docker_before_the_lock`
+    and `test_docker_flags_run_the_competitors_alone` — the flag now runs, after the Docker and
+    image checks, instead of refusing; the new tests still assert no lock is taken when Docker is
+    down — cost if wrong: none to the native gate; only the flag's behaviour changes.
+  - Ruling: a query a competitor expresses exactly runs even when our index uses a bitbm25-only
+    option (covering columns, `partition_by`, `target_segment_count`, `positions`,
+    `dead_percent_threshold`) — index options are each engine's own; decision 22 reads "TIN's
+    options at its defaults and at ours", the queries the same — cost if wrong: `scale-pb-*`,
+    `scale-covered-only` and `cv/*` would read "not supported".
+  - Ruling: `scale-un-*` runs on pg_search through the same rewrite, although `scale.PG_SEARCH`
+    leaves it out (as a duplicate of `pb-*`, not as inexpressible) — cost if wrong: four cells that
+    duplicate `pb-*` on the pg_search side.
+  - Ruling: pg_search `tokenize` uses our 10 kB input, not `functions.PG_SEARCH`'s bare `%s` — the
+    same text on both sides — cost if wrong: the cell differs from the functions module's own
+    pg_search comparison.
+  - Ruling: plain `bitbm25.score(ctid)` maps to `tin.score(ctid)` (decision 22), and TIN's top-10
+    correctness is judged against exact BM25, so its dense-term elision shows as correctness
+    below 1; no `tin.full_score` column — cost if wrong: TIN's correctness reads low by design; a
+    full_score variant would be a third TIN column.
+  - Ruling: where no module map exists, pg_search's OR is `||| replace(%s, ' OR ', ' ')` and AND
+    `&&& replace(...)`; the module maps' `@@@ %s` where they exist — cost if wrong: two spellings in
+    one column, both exact on the synthetic `w<N>` words.
+  - Ruling: a score over several conditions (two `==>`, or `==>` OR another condition) reads "not
+    supported" on both engines — Lead's t/030 pins those rows, not their scores, and nothing pins
+    pg_search's score to ours — cost if wrong: 4 rows unmeasured per engine.
+  - Ruling: `steady:*` and `size-build` read "not run: ... not translated" — steady-insert's writer
+    and the cache-bytes size check are built on pg_bitbm25 — cost if wrong: 3 rows missing per column.
+  - Ruling: pg_search builds drop our `tokenizer` option (as `scale.PG_SEARCH`'s build-4w does); any
+    other analysis option reads "not supported" — cost if wrong: build timings use pg_search's
+    default tokenizer (the same tokens on `w<N>` words).
+  - Ruling: the churned table in `theirs` is rebuilt, indexed, then churned — the index sees the
+    churn, as ours did — cost if wrong: `theirs`' heap went through its own churn, not ours' byte for byte.
+  - Ruling: `bench.competitors` keeps its own `_cold` (gate._cold hard-codes ours' SQL) rather
+    than editing gate.py — cost if wrong: about 15 duplicated lines.
+- Open, for the lead and the user: Lead's licence (a clause on publishing benchmarks; until the user
+  decides, TIN numbers stay in the private harness's report, and its facts line says so); the Lead
+  image's layout, unverified because it isn't local (Debian with PGDG `postgresql-18`, which the
+  Dockerfile's apt step assumes and fails loudly if not; data under `/var/lib/postgresql`; whether
+  `tin` needs `shared_preload_libraries`; whether a preloaded TIN acts on pg_bitbm25's `==>` in
+  `ours`); pg_search 0.26.6's `pdb.explain_score(id)` and `paradedb.tokenize(...)` names and `bm25`
+  over `text[]` and `tstzrange` columns (a refusal shows as an error cell); a `tin.full_score`
+  column; translating steady-insert and size-build; the TIN option list (`TIN_OPTIONS`); the module
+  maps' `@@@ %s` relying on Tantivy's parser reading " OR " (exact on `w<N>` words only); no
+  per-container CPU or memory limits (both sides of a column share one server).
+- The run, once the user frees the machine (decision 13), in this order:
+  1. The head's install: `/Volumes/ExternalData/gate-esd/d6/install.sh <head>` (rustup's compiler,
+     `wave.install` into `gate-esd/d6/pg-<head7>`; pre 741d794 and prev 348c6ff reuse G2's
+     installs in `gate-wave`).
+  2. The wall-clock gate, switches off then on (each holds `quiet.lock`, waits for `bench.lock`;
+     `PAUSE_F1BOT=1` only on the user's say): `/Volumes/ExternalData/gate-esd/d6/run.sh off <head>`
+     and `/Volumes/ExternalData/gate-esd/d6/run.sh on <head>` (`bench.wave 4 --dataset
+     synthetic-500000`, sides pre, prev and head, `--clients 1,4,8 --pairs 5`, modules functions,
+     ql, analysis, covering, qs_det, scale; reports `bench/reports/wave-4-off.md`, `wave-4-on.md`).
+  3. Attribution where a switch fails: `/Volumes/ExternalData/gate-esd/d6/hh.sh <head> <setting>
+     <on> <off> <modules>` (head against head at one install, e.g. `hh.sh <c>
+     bitbm25.enable_read_stream on off bench.scale`).
+  4. The competitor columns (Docker started by the user; each base image pulled only after asking,
+     naming it and its size):
+     - a checkout at head: `git -C /Volumes/ExternalData/repos/bitbm25-esd worktree add --detach
+       /Volumes/ExternalData/tmp-wave-<head7> <head>`;
+     - pg_search's image (`bench-paradedb-bitbm25:<head7>-0.26.6-pg18`, base
+       `paradedb/paradedb:0.26.6-pg18`): `cd /Volumes/ExternalData/repos/open-search-bench-es &&
+       BITBM25_REF=<head7> BITBM25_COMMIT=<head> BITBM25_DIR=/Volumes/ExternalData/tmp-wave-<head7>
+       docker compose build paradedb`;
+     - TIN's image (`bench-lead-bitbm25:<head7>-1.0.6-pg18`, base `planetscale/lead:1.0.6-pg18`;
+       its size from `docker manifest inspect -v planetscale/lead:1.0.6-pg18`): the same variables,
+       `docker compose --profile lead build lead`;
+     - the run (the report filled in place; either flag alone fills one engine's columns):
+       `cd /Volumes/ExternalData/repos/open-search-bench-es && UV_CACHE_DIR=/Volumes/ExternalData/XDG/uv-cache
+       uv run --offline python -m bench.wave 4 --dataset synthetic-500000 --side
+       head=/Volumes/ExternalData/gate-esd/d6/pg-<head7>:/Volumes/ExternalData/gate-esd/d6/data-head-off:<head>
+       --pairs 5 --clients 1,8 --modules
+       bench.functions,bench.ql,bench.analysis,bench.covering,bench.qs_det,bench.scale
+       --pg-search-docker --tin-docker --report bench/reports/wave-4-off.md` (pairs > 1 holds
+       `quiet.lock`; `<head7>` must be the short hash the image label carries).
+  5. The quiet calibration rerun (the lead's ruling of 2026-12-11, "Calibration under load", in
+     D4 Step 2 continued), on the freed machine, after the wall-clock gate and before anything
+     else takes `bench.lock`; es-bench at 193deaf or later (`bench/calibrate.py` and
+     `tests/test_calibrate.py` are unchanged from 193deaf to e30fb24):
+     `/Volumes/ExternalData/gate-esd/setup.sh install head <head> &&
+     /Volumes/ExternalData/gate-esd/calib.sh d6-quiet synthetic-500000` (logs
+     `esd-logs/calibrate-d6-quiet.{json,log,machine,server.log}`; `.machine` records the load at
+     the start and the end). Each constant is set from the per-path fits as in D4 Step 2; any that
+     differs from `cost.rs`'s (c_segment 1,100, c_block 12, c_row 0.16, c_probe 6,000, the matcher's
+     row 11,000; `parallel_min_matches` 45,000) by more than 25% is updated, with the suites and
+     decision 12's matrices (`gate-esd/pricing/pricing.sh run d6-quiet`) rerun on it.
+
+### D4 Step 2, continued: the top-k heap (Y) and the lead's ruling — in progress, uncommitted
+
+- With the constants alone, pg18 `d4-consts-pg18.log`: pgrx 697/698. The failure is
+  `plan_tests::prepared_top_k_keeps_generic_plan` (the guard against prepared broad top 10s
+  replanning on every execution). A custom 'common' top 10 on `s` was now priced at 10.12 against
+  the generic plan's 28.47. The custom plan's heap was k/rows of every match's heap (Postgres's
+  proration), which credits its 10 rows with the page sharing of all 5,000 matches. The
+  calibration's top 10s read exactly 10 heap pages at every match count, 94 to 305,043.
+- Y (`cost.rs` `row_scan`, `partial_row_scan`, `window_count`): under a known LIMIT k, the ordered
+  scan's run holds the heap its k rows read (`batched(e, bounded_rows)`), scaled by rows/k as the
+  passes already were. The Limit's share is then that heap whole. Without a known k, the costs
+  are as before (k ≤ 0: `read` = every match, share 1).
+- Test `plan_tests::top_k_cost_grows_with_matches`: the Limit's cost for 10, 5,000 and 10,000
+  matches does not fall. RED `d4-topk-red.log` (36.79, 10.12, 11.98); GREEN `d4-topk-green.log`:
+  plan_tests 38/38, `prepared_top_k_keeps_generic_plan` included.
+- pg18 with Y `d4-consts2-pg18.log`: pgrx 696/699 (`exec_tests::ordered_with_filter`,
+  `scale_tests::explain_counters_every_format`, `scale_tests::read_ahead_within_buffered`).
+  - On their small tables (t: 2,000 rows, 11 heap pages; exec's t: 10,000 rows) at rpc 4, a Sort
+    over the unordered scan now prices below the ordered top 10: every page in heap order at about
+    seq cost, against 10 rows' random reads.
+  - `ordered_with_filter`'s "hit 1: out of order" is the Sort's own order among equal scores; the
+    test checks the scan's id tie order.
+- Lead's ruling (2026-12-11):
+  - Y is approved, on four conditions, each with a test that fails first:
+    1. The scaling applies only under a known k; `LIMIT $2` and no LIMIT keep today's costs.
+    2. OFFSET: `LIMIT 10 OFFSET 90` costs LIMIT 100's.
+    3. Limit over MergeAppend on a partitioned table stays near heap(k), not N × heap(k).
+    4. A list of every place the ordered path's total is read without proration.
+  - The three pins are approved, one Ruling each. Before pinning, both plans are timed on each t,
+    warm, at rpc 4 and 1.1. If the Sort is measurably slower, the flip is recorded as a pricing loss.
+  - Cause 1: (A), 0.5% kept. The prepared broad sort and window rows are recorded as open losses,
+    and (C)'s numbers go to the lead after the matrices. (B) is declined.
+- Condition 4, the places found (`grep total_cost`, and where `Private::k` is set):
+  - `p.k > 0` comes only from `limit_hint`: a constant LIMIT, no WITH TIES, no row locks, this
+    relation alone (`all_baserels` singleton), and the scan supplying the whole query order.
+    Everywhere else the path is unscaled (k = -1):
+    - joins (`join_limit_hint` sets only `first`);
+    - LATERAL;
+    - window functions, aggregates, DISTINCT and SRFs (`grouping_planner` sets `limit_tuples` to
+      -1 for them);
+    - a generic `LIMIT $n` (`preprocess_limit` leaves `limit_tuples` at -1);
+    - a subquery without its own LIMIT (its root's `limit_tuples`).
+  - Places that prorate the scaled total:
+    - Postgres's Limit (`adjust_limit_rows_costs`);
+    - Gather Merge under the Limit (`partial_row_scan`);
+    - MergeAppend under the Limit: the children's totals are summed, and the Limit takes
+      k/Σrows (condition 3's test, to come);
+    - `agg.rs` window count's child: its own k/rows fraction;
+    - `plan.rs` `bitmaps_cannot_win`: `limit_tuples/rows`.
+  - Finding, for the lead: `add_path`'s dominance check at the base relation compares the ordered
+    path's total, unprorated, with other paths of the same pathkeys. The startup is unchanged, so
+    the path survives any competitor with a worse startup. One whose startup and unprorated
+    total both beat it would drop it before the Limit's share is taken. This was already so for
+    the scaled passes before Y.
+- Confirmed:
+  - The calibration's milliseconds per cost unit (0.000507) came from the same run as the
+    constants (Postgres's seq and index scans timed in `calibrate-d4`), so a machine-wide slowdown
+    cancels out of the constants.
+  - f1bot jobs were running during 02:04–02:22 (`ps -o lstart`): `f1bot corpus capture-cycle`
+    since Dec 10 05:01, and `f1bot corpus capture-books` started at 02:14:23, inside the run.
+    Both were left alone.
+- pg17 with Y `d4-consts2-pg17.log`: pgrx 694/697, the same three failures as pg18 (no others).
+- Left to do in D4 (handed back here, the context heavy):
+  - the pins' timing under `bench.lock`;
+  - condition tests 1–3, each RED by mutation first: Y already meets conditions 1 and 2 by
+    construction, so the test can only fail against a mutated scaling;
+  - the three pins;
+  - pg18 and pg17 green, then commit constants, Y and tests together;
+  - `setup.sh install head <commit>`, `pricing.sh setup`, `pricing.sh run`, and the row-by-row
+    diff against j3;
+  - (C)'s numbers for the lead;
+  - the instruction gate.
+
+### D4 Steps 2–4, continued after es-d2's handback
+
+- Lead's rulings (2026-12-11), added here:
+  - add_path's dominance check (es-d2's finding above): Postgres compares the ordered path's
+    unprorated total only against paths with the same pathkeys. Under LIMIT, `consider_startup`
+    keeps a path whose startup is cheaper, and `add_partial_path` keeps a costlier path with better
+    pathkeys. Only bitbm25's own ordered variants share the score pathkeys (`set_rel_pathlist`
+    empties the relation's path lists before adding its own), so no fix is needed. Cost if wrong:
+    a same-pathkeys competitor without the LIMIT's proration would win. If one turns up, it gets a
+    test and is reported.
+  - Calibration under load: the constants from `calibrate-d4` (1-minute load 22.4 to 4.0, the
+    user's f1bot jobs running) stand for now. A quiet rerun of the harness (es-bench 193deaf) is
+    staged as item 5 of D6's freed-machine run, above. Any constant that differs by more than 25%
+    is updated then.
+- The flipped tests' small tables, both plans timed (`esd-work/small.{sh,py}`, logs
+  `esd-logs/small-y.{log,jsonl}`). The run held `bench.lock` from 03:44:53 to 03:45:17, 1-minute
+  load 6.0 to 7.3.
+  - Server: release 18.7 `gate-esd/pg-scratch` with this worktree's uncommitted D4 (7388d82 + the
+    `pg/` diff, `esd-work/scratch-install.sh`), port 29596, a fresh data directory (wave gate
+    settings, autovacuum off), removed afterwards.
+  - Tables, made as the tests make them: scale_tests' `t` (2,000 rows, 11 heap pages, ANALYZE)
+    and exec_tests' `t` (`fill(10_000)`, the corpus reproduced bit for bit in Python and checked
+    against `oracle::corpus` compiled alone, no ANALYZE).
+  - Method: each plan prepared once (no parameters, so its generic plan stays whatever the GUCs
+    later say), warm, ten alternating blocks of at least 0.25 s and 20 runs. At each
+    random_page_cost, the plain statement's default and both plans' costs are recorded.
+
+  | table, query | rpc | default (cost) | ordered top 10 (cost) | ordered ms [p10, p90] | Sort ms [p10, p90] | Sort / ordered |
+  |---|---|---|---|---|---|---|
+  | scale `t`, TOP (`'w1'`, 60 matches) | 4 | Sort (17.27) | 29.33 | 0.0413 [0.0371, 0.0447] | 0.0529 [0.0461, 0.0572] | 1.28 |
+  | scale `t`, TOP | 1.1 | ordered (11.52) | 11.52 | 0.0409 [0.0367, 0.0436] | 0.0530 [0.0461, 0.0562] | 1.30 |
+  | exec `t`, `'t1 OR t2' AND id % 7 = 0` | 4 | Sort (323.81) | 659.93 | 0.2797 [0.2538, 0.3120] | 1.1370 [1.1057, 1.2259] | 4.06 |
+  | exec `t`, same | 1.1 | ordered (210.43) | 210.43 | 0.2751 [0.2456, 0.3129] | 1.1400 [1.0845, 1.2282] | 4.14 |
+
+  - At rpc 4 the Sort is measurably slower on both tables (the intervals don't overlap), so both
+    flips are pricing losses of the costing (Y with the constants), recorded with decision 12's:
+    - scale `t`: 1.28× at 0.05 ms, under decision 12's 0.1 ms floor. The ordered top 10's heap
+      is priced as ten rows' random reads (25.7 of its 29.33) against the unordered scan's 11
+      pages in heap order; the table is cached.
+    - exec `t`: 4.06× at 1.1 ms, a loss under decision 12's acceptance (over 1.1×, the best over
+      0.1 ms). The residual `id % 7 = 0` gets Postgres's default equality selectivity 0.005
+      (actual 0.142: 1,009 of 7,103 matches pass). Y's heap is then that of `bounded_rows` = k /
+      0.005, about 973 matches' random reads. The ordered scan actually fetched 72 rows (57
+      pages); the Sort plan fetched all 7,103 (155 pages) and sorted them. Before Y, the
+      proration's k/rows of every match's heap hid the same misestimate.
+  - At rpc 1.1 the ordered top 10 is the default on both tables.
+- The pins (pg18 GREEN, each alone: `d4-pins-green{,2,3}.log`, 1/1 each):
+  - Ruling: `exec_tests::ordered_with_filter` runs under `SET LOCAL enable_sort = off`. The test
+    checks the ordered scan's ranking and its id tie order, and at rpc 4 the Sort over the
+    unordered scan prices below it (323.81 against 659.93) though it runs 4.06× slower. That flip
+    is recorded above as a pricing loss, so the pin hides nothing. The Sort's order among equal
+    scores is not the scan's, which Postgres allows and which is why the unpinned test failed —
+    cost if wrong: the default plan's own rows for this query go unchecked by this test.
+  - Ruling: `scale_tests::explain_counters_every_format` runs under `SET LOCAL enable_sort = off`.
+    The test checks the ordered top 10's counters (10 heap fetches, one search), and at rpc 4 the
+    Sort over the unordered scan prices below it on t's 11 pages (17.27 against 29.33) though it
+    runs 1.28× slower (0.053 against 0.041 ms). That loss is recorded above, under decision 12's
+    0.1 ms floor — cost if wrong: the counters of a Sort-topped plan are covered only by the
+    unordered scan's own tests (`count_and_aggregate_counters`, the read-stream tests).
+  - Ruling: `scale_tests::read_ahead_within_buffered` runs under `SET LOCAL enable_sort = off`. The
+    test checks that the ordered top 10's read-ahead never forces a refill, on the same TOP and t
+    as `explain_counters_every_format`, with the same flip and the same recorded loss — cost if
+    wrong: as that one's.
+- The lead's conditions 1–3. Each test failed first against a temporary mutation of the scaling
+  (`esd-work/mut.py apply|restore <n>`, run by `esd-work/cond.sh`), then passed on the restored
+  code. Restoring by a metadata-preserving copy kept the files' old mtimes, so the first GREEN run
+  reused mutation 3's build (it failed: `d4-cond.log`). The rerun after `touch` rebuilt
+  (`d4-cond-green.log`, filter `top_k`: 8/8, `partition_top_k_merge_append` and
+  `prepared_top_k_keeps_generic_plan` among them). The REDs were each built from the one mutated
+  file, which was newer than the last build.
+  1. `plan_tests::top_k_scaling_needs_a_known_limit`. On `s` (10,000 rows, 'common' 5,000
+     matches, `enable_sort` off):
+     - a generic plan's `LIMIT $2` and no LIMIT, both with the query as `$1`, give the ordered
+       scan the same cost;
+     - the literal query's ordered scan with no LIMIT costs at least its unordered scan (every
+       match read);
+     - and less than the same scan under a known LIMIT 10 (k's heap scaled by rows/k).
+     RED (mutation: `row_scan`'s `k > 0` as `k != 0`, so the unknown -1 is scaled):
+     `d4-cond1-red.log`, "unordered 114.46, ordered with no LIMIT 55.46, under LIMIT 10 16818.33".
+  2. `plan_tests::top_k_offset_costs_its_rows`: `LIMIT 10 OFFSET 90`'s Limit costs `LIMIT 100`'s
+     within 1% (Postgres's fuzz factor). RED (mutation: `limit_hint` returns the LIMIT's count,
+     not `limit_tuples`): `d4-cond2-red.log`, "LIMIT 10 OFFSET 90: 346.89, LIMIT 100: 194.49".
+  3. `partition_tests::partition_top_k_costs_one_heap`. On `docs_p` (four partitions and a
+     default one, 10,500 rows) against `docs_s`, the same rows in one table: the Limit over Merge
+     Append costs less than one table's top 10 plus twice that table's ten-row share
+     (`Limit total − scan startup`). Five heaps would add four. RED (mutation: `row_scan`'s
+     heap(k) moved into the startup): `d4-cond3-red.log`, "five partitions 146.57, one table 43.1
+     (its ten rows 0.23...)".
+  - Ruling: condition 1's test bounds the unscaled cost from both sides (no less than the
+    unordered scan, below the known-k scan) rather than equating it with an independent formula.
+    The scan's pieces aren't visible in EXPLAIN, and equality between the two unknown-k forms
+    alone passes under any mutation that treats them alike — cost if wrong: an unknown-k cost
+    that lands between those bounds but differs from the pre-Y formula passes.
+  - Ruling: condition 3's bound is "under one table's top 10 plus 2 × its ten rows' share", half
+    the four more heaps that N × heap(k) would add. The partitions' own extra (four more segment
+    opens at 2.75 and their searches) stays far below it on `docs_p` — cost if wrong: on a table
+    whose k rows share pages (heap(k) small next to c_segment) the bound tightens toward the
+    opens; `docs_p`'s ten rows sit on about ten pages.
+- Suites with the constants, Y, the condition tests and the pins: pg18 `d4-y-pg18.log` pgrx
+  702/702, pg17 `d4-y-pg17.log` 700/700.
+- Committed: beb076c `cost: calibrated constants and LIMIT-aware ordered pricing` (the constants,
+  `posting_blocks`, Y, the five tests, the three pins, this ledger).
+
+### D4: decision 12's acceptance at beb076c (pricing matrices, run d4)
+
+- Run: `gate-esd/setup.sh install head beb076c` (04:09–04:12), `gate-esd/pricing/pricing.sh setup`
+  (04:12–04:15, `bench.lock`), `pricing.sh run d4` (04:15–05:13; `pricing2.py` held `bench.lock` for
+  each matrix). Logs: `esd-logs/step4-d4.log`, `esd-logs/pricing-d4-<matrix>.{jsonl,log}`; the
+  acceptance in `pricing-d4-accept.log`, the row-by-row diff against qs-pricing's j3
+  (`qs-logs/pricing-j3*.jsonl`) in `pricing-d4-diff.log` (`esd-work/diff_pricing.py`).
+- `accept.py` (a default over 1.1× the best timed plan, the best over 0.1 ms):
+
+  | matrix | j3 over | d4 over |
+  |---|---|---|
+  | main (rpc 4) | 4 | 6 |
+  | mid (rpc 4) | 1 | 0 |
+  | limits (rpc 4) | 30 | 36 |
+  | main-rpc11 | 2 | 6 |
+  | mid-rpc11 | 2 | 2 |
+  | limits-rpc11 | 28 | 14 |
+  | total | 67 | 64 |
+
+  Decision 12's acceptance (none over) is not met.
+- Every changed row: a changed default plan, or a changed verdict. The kinds are win, loss, the
+  same under the 0.1 ms floor, or neutral. "Same plan" marks a verdict that moved with the
+  default plan unchanged. In all: wins 20, losses 17, wins under the floor 4, losses under the
+  floor 3, neutral 9.
+
+| matrix | table | shape | q | mode | j3 default | j3 ratio | d4 default | d4 ratio (default ms / best ms) | kind |
+|---|---|---|---|---|---|---|---|---|---|
+| main | ag | win-facets-beside-top10 | a | prepared | WindowAgg | 1.08 | WindowAgg | 1.10 (0.155 / 0.141) | loss (same plan) |
+| main | rv500k_u | sort-n-40 | q190 | prepared | ordered | 1.08 | ordered | 1.11 (0.121 / 0.109) | loss (same plan) |
+| main | wv | sort-nr,id-40 | x | plain | ordered | 1.00 | Sort | 1.05 (0.098 / 0.092) | neutral |
+| main | wv | sort-nr,id-7 | x | plain | ordered | 1.00 | Sort | 1.52 (0.080 / 0.053) | loss under 0.1 ms |
+| main | wv | sort-un,id-40 | x | plain | ordered | 1.00 | Sort | 1.03 (0.064 / 0.062) | neutral |
+| main | wv | sort-un,id-7 | x | plain | ordered | 1.00 | Sort | 1.11 (0.049 / 0.044) | loss under 0.1 ms |
+| main | wv | sort-unDESCNULLSLAST,id-40 | x | plain | ordered | 1.00 | Sort | 1.02 (0.065 / 0.063) | neutral |
+| main | wv | sort-unDESCNULLSLAST,id-7 | x | plain | ordered | 1.00 | Sort | 1.08 (0.052 / 0.048) | neutral |
+| main | wv | sort-w,id-40 | x | plain | ordered | 1.00 | Sort | 1.01 (0.061 / 0.061) | neutral |
+| main | wv | sort-w,id-7 | x | plain | ordered | 1.00 | Sort | 1.04 (0.047 / 0.045) | neutral |
+| main | wv | sort-wnDESC,id-40 | x | plain | ordered | 1.00 | Sort | 1.03 (0.062 / 0.060) | neutral |
+| main | wv | sort-wnDESC,id-7 | x | plain | ordered | 1.00 | Sort | 1.12 (0.050 / 0.044) | loss under 0.1 ms |
+| mid | rv2k_v | win-facet-10 | q7k | plain | count | 1.11 | count | 1.04 (0.126 / 0.121) | win (same plan) |
+| mid | rv30k_v | sort-n-7 | q190 | prepared | Sort | 1.12 | ordered | 1.00 (0.046 / 0.046) | win under 0.1 ms |
+| limits | rv100k_u | sort-n-1000 | q496k | prepared | ordered | 1.00 | Sort | 11.41 (20.999 / 1.841) | loss |
+| limits | rv100k_u | sort-n-5000 | q496k | plain | ordered | 1.00 | Sort | 3.65 (25.809 / 7.080) | loss |
+| limits | rv100k_u | sort-n-5000 | q85k | plain | ordered | 1.00 | Sort | 1.15 (4.970 / 4.304) | loss |
+| limits | rv100k_v | sort-n-1000 | q496k | prepared | ordered | 1.00 | Sort | 11.29 (21.286 / 1.885) | loss |
+| limits | rv100k_v | sort-n-5000 | q496k | plain | ordered | 1.00 | Sort | 3.77 (25.350 / 6.732) | loss |
+| limits | rv100k_v | sort-n-5000 | q85k | plain | ordered | 1.00 | Sort | 1.14 (4.932 / 4.312) | loss |
+| limits | rv100k_v | sort-n-5000 | q85k | prepared | Sort | 1.09 | Sort | 1.21 (5.344 / 4.424) | loss (same plan) |
+| limits | rv500k_u | sort-n-5000 | q496k | prepared | ordered | 1.00 | Sort | 9.59 (114.007 / 11.882) | loss |
+| limits | rv500k_u | win-count-5000 | q7k | plain | Sort/WindowAgg | 1.10 | count | 1.00 (4.489 / 4.489) | win |
+| limits | rv500k_u | win-count-5000 | q7k | prepared | Sort/WindowAgg | 1.11 | Sort/WindowAgg | 1.10 (5.307 / 4.846) | win (same plan) |
+| limits | rv500k_v | sort-n-5000 | q496k | prepared | ordered | 1.00 | Sort | 9.57 (114.381 / 11.955) | loss |
+| limits | rv500k_v | win-count-5000 | q7k | plain | Sort/WindowAgg | 1.43 | count | 1.00 (3.701 / 3.701) | win |
+| main-rpc11 | ag | win-correlated-count | - | prepared | WindowAgg (per row) | 1.06 | WindowAgg (per row) | 1.12 (0.465 / 0.416) | loss (same plan) |
+| main-rpc11 | ag | win-count-1 | a | plain | Sort/WindowAgg | 2.23 | count | 1.00 (0.073 / 0.073) | win under 0.1 ms |
+| main-rpc11 | ag | win-count-1 | a | prepared | WindowAgg | 1.08 | WindowAgg | 1.11 (0.172 / 0.154) | loss (same plan) |
+| main-rpc11 | ag | win-count-1 | b | plain | Sort/WindowAgg | 2.32 | count | 1.00 (0.073 / 0.073) | win under 0.1 ms |
+| main-rpc11 | ag | win-count-1 | b | prepared | WindowAgg | 1.08 | WindowAgg | 1.11 (0.172 / 0.154) | loss (same plan) |
+| main-rpc11 | ag | win-facets-beside-top10 | a | plain | Sort/WindowAgg | 1.42 | count | 1.00 (0.097 / 0.097) | win under 0.1 ms |
+| main-rpc11 | rv500k_u | sort-n-40 | q190 | prepared | ordered | 1.06 | ordered | 1.11 (0.122 / 0.110) | loss (same plan) |
+| limits-rpc11 | rv100k_u | win-count-1000 | q496k | prepared | Sort/WindowAgg | 3.92 | count | 1.00 (15.188 / 15.188) | win |
+| limits-rpc11 | rv100k_u | win-count-1000 | q7k | prepared | Sort/WindowAgg | 1.08 | count | 1.00 (0.822 / 0.822) | neutral |
+| limits-rpc11 | rv100k_u | win-count-1000 | q85k | prepared | Sort/WindowAgg | 2.51 | count | 1.00 (6.276 / 6.276) | win |
+| limits-rpc11 | rv100k_u | win-count-5000 | q496k | prepared | Sort/WindowAgg | 2.53 | count | 1.00 (23.085 / 23.085) | win |
+| limits-rpc11 | rv100k_u | win-count-5000 | q7k | plain | Sort/WindowAgg | 1.02 | count | 1.17 (1.071 / 0.918) | loss |
+| limits-rpc11 | rv100k_u | win-count-5000 | q7k | prepared | Sort/WindowAgg | 1.01 | count | 1.12 (1.110 / 0.989) | loss |
+| limits-rpc11 | rv100k_u | win-count-5000 | q85k | prepared | Sort/WindowAgg | 1.69 | count | 1.00 (5.499 / 5.499) | win |
+| limits-rpc11 | rv100k_v | win-count-1000 | q496k | prepared | Sort/WindowAgg | 16.72 | count | 1.00 (4.553 / 4.553) | win |
+| limits-rpc11 | rv100k_v | win-count-1000 | q7k | prepared | Sort/WindowAgg | 1.36 | count | 1.00 (0.675 / 0.675) | win |
+| limits-rpc11 | rv100k_v | win-count-1000 | q85k | prepared | Sort/WindowAgg | 4.06 | count | 1.00 (1.958 / 1.958) | win |
+| limits-rpc11 | rv100k_v | win-count-5000 | q496k | prepared | Sort/WindowAgg | 5.00 | count | 1.00 (12.217 / 12.217) | win |
+| limits-rpc11 | rv100k_v | win-count-5000 | q7k | plain | Sort/WindowAgg | 1.00 | count | 1.00 (0.957 / 0.953) | neutral |
+| limits-rpc11 | rv100k_v | win-count-5000 | q7k | prepared | Sort/WindowAgg | 1.42 | count | 1.00 (0.972 / 0.972) | win |
+| limits-rpc11 | rv100k_v | win-count-5000 | q85k | prepared | Sort/WindowAgg | 1.63 | count | 1.00 (7.360 / 7.360) | win |
+| limits-rpc11 | rv500k_u | win-count-5000 | q496k | prepared | Sort/WindowAgg | 2.65 | count | 1.00 (109.390 / 109.390) | win |
+| limits-rpc11 | rv500k_u | win-count-5000 | q7k | prepared | Sort/WindowAgg | 1.16 | count | 1.00 (4.574 / 4.574) | win |
+| limits-rpc11 | rv500k_u | win-count-5000 | q85k | prepared | Sort/WindowAgg | 2.01 | count | 1.00 (27.330 / 27.330) | win |
+| limits-rpc11 | rv500k_v | win-count-5000 | q496k | prepared | Sort/WindowAgg | 16.88 | count | 1.00 (18.168 / 18.168) | win |
+| limits-rpc11 | rv500k_v | win-count-5000 | q7k | prepared | Sort/WindowAgg | 1.42 | count | 1.00 (3.455 / 3.455) | win |
+| limits-rpc11 | rv500k_v | win-count-5000 | q85k | prepared | Sort/WindowAgg | 5.43 | count | 1.00 (9.976 / 9.976) | win |
+
+- New losses, the default plan changed (each reported to the lead):
+  1. Prepared broad column sorts at rpc 4, now generic Sorts:
+     - `sort-n-1000 q496k` on rv100k_u and rv100k_v: 11.41× and 11.29× (21.0 and 21.3 ms
+       against the pushed 1.84 and 1.89 ms);
+     - `sort-n-5000 q496k` on rv500k_u and rv500k_v: 9.59× and 9.57× (114.0 and 114.4 ms against
+       11.9 and 12.0 ms).
+     The recorded costs (`EXPLAIN EXECUTE` after seven runs, as `pricing.py`'s `Side` does):
+     rv100k_v `sort-n-1000 q496k`, j3's chosen plan cost 1,426.91, the literal plan's cost, so a
+     custom plan. At d4 the literal (custom) ordered plan costs 3,383.99 (Y's heap of 1,000 rows
+     at rpc 4; 1,127.23 at rpc 1.1). The generic plan, at the `==> $1` default estimate (0.5%),
+     costs the Sort 1,569.41 against its own ordered 1,777.63. The custom tries cost more than the
+     generic plan, so the plan cache takes the generic Sort: cause 1, sharpened by Y. rv500k_v
+     `sort-n-5000 q496k`: the generic Sort 7,836.17 against the generic ordered 9,028.15.
+  2. Literal broad column sorts at rpc 4, now Sorts: `sort-n-5000 q496k` plain on rv100k_u and
+     rv100k_v, 3.65× and 3.77× (25.8 and 25.4 ms against 7.1 and 6.7 ms); `sort-n-5000 q85k`
+     plain, 1.15× and 1.14×. rv100k_v `sort-n-5000 q496k`: the ordered plan was 2,452.65 at j3
+     and is 14,349.73 at d4 (rpc 4) against the Sort's 13,823.11, though it runs 6.7 ms against
+     25.4 ms. At rpc 1.1 it costs 4,054.73 and is chosen. `q85k`: ordered 14,312.12 against Sort
+     7,486.81 (j3: 7,984.04 against 8,125.01). Y prices the heap of 5,000 rows as random page
+     reads; at rpc 4 that overstates a cached heap: cause 3 (rpc 4 pricing a cached heap as
+     reads), sharpened by Y.
+  3. At rpc 1.1, `win-count-5000 q7k` on rv100k_u, plain and prepared: the count beside the top
+     5,000 is now chosen, 1.17× and 1.12× (1.07 and 1.11 ms against the Sort over WindowAgg's 0.92
+     and 0.99 ms).
+  4. Under the floor (wv, 60 rows, plain): `sort-nr,id-7` 1.52×, `sort-un,id-7` 1.11×,
+     `sort-wnDESC,id-7` 1.12×, all now Sorts at 0.05–0.08 ms. These are the small-table flip
+     timed above.
+- Same-plan verdict moves at the 1.1 line (timing, not plan): ag `win-facets-beside-top10` a
+  prepared 1.08 → 1.10; rv500k_u `sort-n-40 q190` prepared 1.08 → 1.11 (rpc 4) and 1.06 → 1.11
+  (rpc 1.1); rv100k_v `sort-n-5000 q85k` prepared 1.09 → 1.21; at rpc 1.1 ag
+  `win-correlated-count` prepared 1.06 → 1.12 and `win-count-1` a and b prepared 1.08 → 1.11.
+- Wins:
+  - at rpc 1.1, every prepared `win-count-1000/5000` but one now takes the count beside the top
+    k: j3's 16.72× and 16.88× (rv100k_v q496k, rv500k_v q496k) down to 1.00;
+  - at rpc 4, the plain `win-count-5000 q7k` on rv500k: 1.43× and 1.10× down to 1.00;
+  - at rpc 1.1, ag's plain `win-count-1` and `win-facets-beside-top10` now take the count
+    (2.23×, 2.32× and 1.42× down to 1.00, under the floor);
+  - rv30k_v `sort-n-7 q190` prepared.
+- Open losses, the prepared broad sort and window rows at rpc 4 (cause 1, option A kept; the
+  lead's ruling). Each row is the default against the best, in ms:
+
+  | table | shape | q | ratio | default | best |
+  |---|---|---|---|---|---|
+  | rv100k_v | sort-n-1000 | q85k | 2.79 | 3.538 | 1.270 |
+  | rv100k_v | sort-n-1000 | q496k | 11.29 | 21.286 | 1.885 |
+  | rv100k_v | sort-n-5000 | q85k | 1.21 | 5.344 | 4.424 |
+  | rv100k_v | sort-n-5000 | q496k | 3.64 | 24.727 | 6.787 |
+  | rv100k_u | sort-n-1000 | q85k | 2.45 | 3.090 | 1.262 |
+  | rv100k_u | sort-n-1000 | q496k | 11.41 | 20.999 | 1.841 |
+  | rv100k_u | sort-n-5000 | q85k | 1.18 | 5.266 | 4.449 |
+  | rv100k_u | sort-n-5000 | q496k | 3.71 | 24.851 | 6.694 |
+  | rv500k_v | sort-n-5000 | q85k | 3.81 | 31.864 | 8.360 |
+  | rv500k_v | sort-n-5000 | q496k | 9.57 | 114.381 | 11.955 |
+  | rv500k_u | sort-n-5000 | q85k | 3.80 | 31.663 | 8.330 |
+  | rv500k_u | sort-n-5000 | q496k | 9.59 | 114.007 | 11.882 |
+  | rv100k_v | win-count-1000 | q7k | 1.36 | 0.934 | 0.687 |
+  | rv100k_v | win-count-1000 | q85k | 3.91 | 7.248 | 1.853 |
+  | rv100k_v | win-count-1000 | q496k | 13.46 | 45.583 | 3.387 |
+  | rv100k_v | win-count-5000 | q85k | 2.08 | 9.308 | 4.465 |
+  | rv100k_v | win-count-5000 | q496k | 4.41 | 47.884 | 10.857 |
+  | rv100k_u | win-count-1000 | q85k | 2.38 | 7.437 | 3.128 |
+  | rv100k_u | win-count-1000 | q496k | 2.86 | 46.801 | 16.391 |
+  | rv100k_u | win-count-5000 | q85k | 1.58 | 9.330 | 5.895 |
+  | rv100k_u | win-count-5000 | q496k | 2.00 | 47.171 | 23.545 |
+  | rv500k_v | win-count-5000 | q7k | 1.50 | 5.441 | 3.631 |
+  | rv500k_v | win-count-5000 | q85k | 4.56 | 49.383 | 10.819 |
+  | rv500k_v | win-count-5000 | q496k | 13.94 | 264.247 | 18.960 |
+  | rv500k_u | win-count-5000 | q85k | 1.71 | 48.774 | 28.499 |
+  | rv500k_u | win-count-5000 | q496k | 2.36 | 281.803 | 119.239 |
+
+  At rpc 1.1 the prepared windows pass. The prepared sorts left over 1.1× at rpc 1.1 are the
+  narrow `q7k` ones (1.25–1.44×, the pushed sort slower than the Sort), as are the plain ones.
+- Decision 12's `enable_sort` pins in covering_tests stay: at rpc 4 the costing still doesn't pick
+  the faster plan unpinned.
+  - `facets_beside_top_k` (ag `win-facets-beside-top10` plain): Sort over WindowAgg, 1.44×
+    (0.140 against 0.097 ms).
+  - `window_rescanned_per_outer_row` (ag `win-correlated-count`, `-facet`): Sort over WindowAgg
+    per row, 1.00× and 1.71×.
+  - `sorted_fenced` (wv): now a Sort at both limits, 1.01–1.52×.
+  At rpc 1.1 the first takes the count.
+- `plans.py` (es-d2's EXPLAIN-only checker): read before use. It counts EXPLAIN EXECUTE's custom
+  plans as EXECUTE's (GetCachedPlan), takes `PRICING_GUCS` and `PRICING_SIZES` as `pricing2.py`
+  does, and matches a reference's timed plan by its node string. Used for (C) below.
+
+### D4 Step 5: option (C), measured for the lead (uncommitted)
+
+- What was built: (C) as the lead framed it: no plan for `==> $1` puts the unordered scan under a
+  Sort or WindowAgg when a pushed path already gives that order. In `plan.rs`'s path generation the
+  unordered path is not added when all of these hold:
+  - the ordered path covers the whole `query_pathkeys`;
+  - `query_pathkeys` is `sort_pathkeys`, with no GROUP BY or aggregates;
+  - the relation is the query's only base relation, with no lateral references;
+  - a `==>` in its restrictions has an external Param (`PARAM_EXTERN`) as its query.
+  The patch is `esd-work/c.patch` against beb076c (`esd-work/apply_c.py`), installed into
+  `gate-esd/pg-scratch` by `esd-work/scratch-install.sh`. Not committed; `gate-esd/src` restored.
+- Plans (`plans.py` on data-pricing, EXPLAIN only, under `bench.lock`; `plans-c-<m>` against
+  `plans-a-<m>`, pg-head at beb076c; `esd-work/cmp_c.py`):
+  - 66 rows change, all prepared, all at rpc 4: main 12, mid 18, limits 36.
+  - No plain row changes, nor any row at rpc 1.1 (there the generic plan already took the pushed
+    path). Every moved plan is the generic plan for `$1`: its cost is A's generic pushed cost
+    (1,777.6 on rv100k, 9,028.1 on rv500k_v, 13.6 on wv).
+- Timings (`esd-work/time_keys.py`: `pricing2.py`'s method, `bench.lock`, plain and prepared, on
+  the 66 cases; `esd-logs/pricing-c-<m>.{jsonl,log}`; the table `esd-logs/pricing-c-report.md`,
+  `esd-work/c_report.py`). The plain rows, whose plans C leaves alone, show the two runs' noise:
+  C/A geometric means 0.95–1.04. Prepared rows, C's default latency over A's (geometric mean,
+  extremes):
+
+  | matrix | rows | n | C/A | best | worst | over 1.1× A → C |
+  |---|---|---|---|---|---|---|
+  | limits | broad sorts (q85k, q496k) | 12 | 0.231 | rv100k_u sort-n-1000 q496k 21.00 → 1.79 ms | rv100k_u sort-n-5000 q85k 5.27 → 4.29 ms | 12 → 0 |
+  | limits | broad windows | 12 | 0.269 | rv500k_v win-count-5000 q496k 264.2 → 17.3 ms | rv100k_u win-count-5000 q85k 9.33 → 5.51 ms | 12 → 0 |
+  | limits | narrow sorts (q7k) | 6 | 1.274 | rv500k_v sort-n-5000 3.20 → 3.70 ms | rv100k_v sort-n-5000 0.581 → 0.815 ms | 0 → 6 |
+  | limits | narrow windows (q7k) | 6 | 0.863 | rv500k_v win-count-5000 5.44 → 3.85 ms | rv100k_u win-count-5000 1.025 → 1.095 ms | 2 → 1 |
+  | mid (rv2k) | broad sorts | 8 | 0.353 | sort-price-desc-10 q496k 0.503 → 0.071 ms | sort-n-40 q85k 0.100 → 0.075 ms | 0 → 0 (A's under the floor) |
+  | mid (rv2k) | broad windows | 4 | 1.104 | win-facet-10 q85k 0.381 → 0.383 ms | rv2k_v win-facet-10 q496k 1.108 → 1.345 ms | 0 → 2 |
+  | mid (rv2k) | narrow | 6 | 1.03 | | rv2k_v sort-n-40 q7k 0.052 → 0.058 ms | 0 → 0 |
+  | main | wv sorts | 10 | 0.924 | sort-nr,id-7 0.081 → 0.053 ms | sort-wnDESC,id-40 0.056 → 0.062 ms | 0 → 0 (under the floor) |
+  | main | ag win-count-1 a, b | 2 | 1.075 | b 0.154 → 0.164 ms | a 0.152 → 0.165 ms | 0 → 0 |
+
+- C's new losses:
+  - the narrow prepared sorts in limits, 1.26–1.45× (the pushed sort slower than the Sort for a
+    rare term: rv100k sort-n-1000 0.50 → 0.66 ms; sort-n-5000 0.58 → 0.81 ms; rv500k
+    sort-n-5000 3.1–3.2 → 3.7 ms);
+  - rv100k_u `win-count-5000 q7k` 1.13×;
+  - rv2k `win-facet-10 q496k` 1.20–1.22× (the WindowAgg over the pushed order, 1.34 ms against
+    the Sort's 1.11 ms);
+  - ag `win-count-1` prepared 1.06–1.08×, wv prepared sorts under the floor.
+- The six matrices' count over 1.1× (best over 0.1 ms) with C's timed rows in place of A's: main
+  6, mid 2, limits 17, main-rpc11 6, mid-rpc11 2, limits-rpc11 14: 47 against A's 64. C's broad
+  prepared wins are 2–15×; its narrow prepared losses are at most 1.45× (0.23 ms on rv100k_v
+  sort-n-5000), and at most 0.57 ms absolute (rv500k_u sort-n-5000 q7k, 3.10 → 3.67 ms).
+
+### D4 Step 6: the instruction gate at beb076c — passes
+
+- Setup, in one turn at `bench.lock` (06:20–06:26, `esd-logs/turn1.log`):
+  - `gate-esd/setup.sh install base c2fa63d` (rustup 1.100.0, 0ef1bc386);
+  - `setup.sh data base` and `setup.sh data head` (head is beb076c, from step 4's install);
+  - `gate.sh sql`: `check` ok on head:head and base:base.
+  The setup took the lock although it times nothing, to keep its builds off es-w's D3 write
+  runs; es-w's runs went on between my turns.
+- `gate.sh judged` (`esd-logs/gate-d4-judged.log`, `ab.py` 6 single-user pairs, under
+  `bench.lock`). The first attempt failed before measuring anything: `target/det/measure` was not
+  built in this worktree. Fixed with `sh bench/det/build.sh` (rustup's rustc), then rerun.
+  Medians, instructions, base:base (c2fa63d) vs head:head (beb076c):
+
+  | workload | B/A | plan-<workload> B/A |
+  |---|---|---|
+  | top10-or-clean | 0.9992 | 1.0003 |
+  | top10-or-churned | 1.0003 | 0.9998 |
+  | top10-and-clean | 0.9964 | 1.0005 |
+  | top10-and-churned | 1.0001 | 1.0002 |
+  | count-or-clean | 0.9972 | 1.0006 |
+  | count-or-churned | 0.9998 | 0.9997 |
+  | count-and-clean | 1.0012 | 1.0007 |
+  | count-and-churned | 1.0004 | 1.0004 |
+  | two-field-order | 1.0003 | 0.9998 |
+  | two-field-other | 0.9988 | 0.9994 |
+  | sparse | 1.0005 | 0.9987 |
+
+  REINDEX (`build`): 1.0000. Every judged and planning row is within 1.005 (highest: count-and-clean
+  1.0012, plan-count-and-clean 1.0007), and REINDEX is within 1.03. No row needed a `FULL=1`
+  rerun.

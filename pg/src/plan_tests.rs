@@ -267,6 +267,53 @@ mod tests {
         assert!(generic > 0, "a prepared top-k settles on its cached plan, as a btree one does");
     }
 
+    /// An ordered scan's heap under LIMIT k is its k rows' pages, whatever the matches past them (D4:
+    /// the calibration's top 10s read 10 heap pages at every count of matches, 94 to 305,043), so a
+    /// top k costs no less as more rows match.
+    #[pg_test]
+    fn top_k_cost_grows_with_matches() {
+        fill_sel();
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
+        let cost = |q: &str| node_estimate(&format!("SELECT id FROM s WHERE body ==> '{q}' ORDER BY bitbm25.score(ctid) DESC LIMIT 10"), "Limit").1;
+        let (rare, common, both) = (cost("rare"), cost("common"), cost("common OR other"));
+        assert!(rare <= common && common <= both, "10, 5,000 and 10,000 matches: {rare}, {common}, {both}");
+    }
+
+    /// The lead's condition 1 on the top-k heap (D4): the ordered scan's run is k rows' work scaled
+    /// by rows/k only under a known LIMIT k. A generic plan's `LIMIT $2` and no LIMIT both leave
+    /// it unscaled: the same cost under each, no less than the unordered scan's (it reads every
+    /// match), and below its cost under a known LIMIT 10 (ten rows' random reads for every ten).
+    #[pg_test]
+    fn top_k_scaling_needs_a_known_limit() {
+        fill_sel();
+        let order = "ORDER BY bitbm25.score(ctid) DESC";
+        Spi::run(&format!(
+            "SET LOCAL enable_sort = off; SET LOCAL plan_cache_mode = force_generic_plan;
+             PREPARE lim(text, int) AS SELECT id FROM s WHERE body ==> $1 {order} LIMIT $2;
+             PREPARE nolim(text) AS SELECT id FROM s WHERE body ==> $1 {order}"
+        ))
+        .unwrap();
+        let scan = |sql: &str| node_estimate(sql, "Custom Scan").1;
+        let (generic_limit, generic_none) = (scan("EXECUTE lim('common', 10)"), scan("EXECUTE nolim('common')"));
+        assert_eq!(generic_limit, generic_none, "a generic LIMIT $2 is no known k");
+        let none = scan(&format!("SELECT id FROM s WHERE body ==> 'common' {order}"));
+        let unordered = scan("SELECT id FROM s WHERE body ==> 'common'");
+        let known = scan(&format!("SELECT id FROM s WHERE body ==> 'common' {order} LIMIT 10"));
+        assert!(unordered <= none && none < known, "unordered {unordered}, ordered with no LIMIT {none}, under LIMIT 10 {known}");
+    }
+
+    /// The lead's condition 2 on the top-k heap (D4): the k of an ordered scan's heap is LIMIT +
+    /// OFFSET (the scan returns the skipped rows too), so `LIMIT 10 OFFSET 90` costs `LIMIT 100`'s,
+    /// within Postgres's fuzz factor (1%).
+    #[pg_test]
+    fn top_k_offset_costs_its_rows() {
+        fill_sel();
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
+        let limit = |tail: &str| node_estimate(&format!("SELECT id FROM s WHERE body ==> 'common' ORDER BY bitbm25.score(ctid) DESC {tail}"), "Limit").1;
+        let (offset, plain) = (limit("LIMIT 10 OFFSET 90"), limit("LIMIT 100"));
+        assert!((offset - plain).abs() <= 0.01 * offset.max(plain), "LIMIT 10 OFFSET 90: {offset}, LIMIT 100: {plain}");
+    }
+
     /// The coordinator's ruling: a count costs the postings it reads, so a selective AND of common
     /// terms (few matches, many postings) is no cheaper custom than generic, and a prepared count
     /// settles on its cached plan after Postgres's five custom tries.

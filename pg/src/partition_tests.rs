@@ -304,6 +304,31 @@ mod tests {
         top_k_of(&got, &all, 10);
     }
 
+    /// The lead's condition 3 on the top-k heap (D4): each partition's ordered scan holds its k
+    /// rows' heap scaled by its rows/k, and the Limit takes k/Σrows of the Merge Append's run, so
+    /// the top 10 over five partitions costs one table's top 10 (k rows' heap, wherever they are)
+    /// plus each partition's open and search: not five heaps, which would add four of the table's.
+    #[pg_test]
+    fn partition_top_k_costs_one_heap() {
+        indexed_docs_p();
+        Spi::run("CREATE TABLE docs_s AS SELECT * FROM docs_p; CREATE INDEX docs_s_idx ON docs_s USING bitbm25 (body); ANALYZE docs_s; SET LOCAL enable_sort = off").unwrap();
+        // (startup, total) of the first node of the plan of the top 10 over `t` whose line has `node`
+        let cost = |t: &str, node: &str| -> (f64, f64) {
+            let sql = format!("EXPLAIN SELECT id FROM {t} WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC LIMIT 10");
+            let plan: Vec<String> = Spi::connect(|c| c.select(&sql, None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
+            let l = plan.iter().find(|l| l.contains(node)).unwrap_or_else(|| panic!("no {node}: {plan:?}"));
+            let c = l[l.find("cost=").unwrap() + 5..].split(' ').next().unwrap();
+            let (a, b) = c.split_once("..").unwrap();
+            (a.parse().unwrap(), b.parse().unwrap())
+        };
+        let (one, one_scan) = (cost("docs_s", "Limit").1, cost("docs_s", "Custom Scan").0);
+        // the Limit's share of one scan's run: its ten rows' heap and passes
+        let heap_k = one - one_scan;
+        cost("docs_p", "Merge Append");
+        let five = cost("docs_p", "Limit").1;
+        assert!(heap_k > 0.0 && five - one < 2.0 * heap_k, "five partitions {five}, one table {one} (its ten rows {heap_k}; five heaps would add {})", 4.0 * heap_k);
+    }
+
     /// `got` is a top `k` of `all` by score: `k` rows, none twice, each with its own score in
     /// `all`, the same multiset of scores as `all`'s best `k`, and every row scoring above the
     /// k-th is in it (rows tied at the k-th may be any of them).

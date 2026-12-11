@@ -83,6 +83,9 @@ mod tests {
     #[pg_test]
     fn explain_counters_every_format() {
         t_table();
+        // the ordered scan's counters are what's checked; at random_page_cost 4 the Sort over the
+        // unordered scan prices below it on t's 11 pages (D4's ledger: a pricing loss, 1.3x slower)
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
         let n = scan_node(TOP);
         for p in PROPERTIES {
             assert!(n[p].is_i64(), "{p}: {n}");
@@ -292,6 +295,8 @@ mod tests {
     #[pg_test]
     fn read_ahead_within_buffered() {
         t_table();
+        // the ordered scan's read-ahead is what's checked (pinned as explain_counters_every_format)
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
         Spi::run("SET bitbm25.enable_read_stream = on").unwrap();
         let text = analyze(TOP);
         assert_eq!(property(&text, "Searches"), Some(1), "{text}");
