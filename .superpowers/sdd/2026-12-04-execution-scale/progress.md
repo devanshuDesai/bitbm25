@@ -2044,3 +2044,23 @@ tap.sh, copied from esc-work with the worktree and log paths changed) and
 - Ruling: `index_info_ranges`'s hidden half now asserts the counts null where it asserted them
   equal to the owner's — the lead ruled the counts a statistic RLS hides (pg_stats' rule) — cost if
   wrong: a role under RLS loses per-range counts it could read before (the owner still sees them).
+
+### D0: refresh — done
+
+- `piece-es-d` cut from `origin/wave4` c2fa63d into `/Volumes/ExternalData/repos/bitbm25-esd`
+  (`git worktree add -b piece-es-d`). Then the security fix above (1ae6522), then the merge of
+  `origin/wave4` 918b23c (PR 4: x86 SSE `Lanes` in `src/scan.rs`, `docs/x86-lanes.md`,
+  `docs/x86-count.md`; the lead's request) as f8d0db1 (`--no-ff`, no conflict). PR 4's `src/scan.rs`
+  changes only `cfg(target_arch = "x86_64")` code and the scalar fallback's cfg; aarch64 builds the
+  NEON `Lanes` as before (decision 19: its aarch64 `__text` byte-identical).
+- Present and green from `piece-es-b` (decisions 15, 16), not redone: D1 (`pg/t/041`, `pg/t/042`,
+  README "Rebuilding without downtime"), D5 (`packaging/`, `META.json`, the workflow), and in
+  es-bench `bench/writes.py` (D2 Step 1) and `bench/calibrate.py` (D4 Step 1): `tests/test_writes.py`
+  4/4, `tests/test_calibrate.py` 5/5, `tests/test_wave.py` 23/23 at es-bench db1183c.
+- Suites:
+  - pg17 `d0-check17.log`: pgrx 695/695, isolation 10/10, TAP Files=29 Tests=581 PASS (t/030,
+    t/032, t/033 skip without `LEAD_PORT`, as before). Its pgrx tests ran on 1ae6522's build; the
+    merge landed while they ran, so its isolation and TAP install built f8d0db1 (aarch64-identical).
+  - engine `cargo test` at f8d0db1 `d0-engine.log`: 494 passed, 0 failed, 1 ignored.
+  - pg18 at f8d0db1 `d0-check18.log`: pgrx 697/697, isolation 10/10, TAP Files=29 Tests=581 PASS (the same three skips).
+- No timing failure in any of the three runs.
