@@ -2666,3 +2666,82 @@ tap.sh, copied from esc-work with the worktree and log paths changed) and
 - `plans.py` (es-d2's EXPLAIN-only checker): read before use. It counts EXPLAIN EXECUTE's custom
   plans as EXECUTE's (GetCachedPlan), takes `PRICING_GUCS` and `PRICING_SIZES` as `pricing2.py`
   does, and matches a reference's timed plan by its node string. Used for (C) below.
+
+### D4 Step 5: option (C), measured for the lead (uncommitted)
+
+- What was built: (C) as the lead framed it: no plan for `==> $1` puts the unordered scan under a
+  Sort or WindowAgg when a pushed path already gives that order. In `plan.rs`'s path generation the
+  unordered path is not added when all of these hold:
+  - the ordered path covers the whole `query_pathkeys`;
+  - `query_pathkeys` is `sort_pathkeys`, with no GROUP BY or aggregates;
+  - the relation is the query's only base relation, with no lateral references;
+  - a `==>` in its restrictions has an external Param (`PARAM_EXTERN`) as its query.
+  The patch is `esd-work/c.patch` against beb076c (`esd-work/apply_c.py`), installed into
+  `gate-esd/pg-scratch` by `esd-work/scratch-install.sh`. Not committed; `gate-esd/src` restored.
+- Plans (`plans.py` on data-pricing, EXPLAIN only, under `bench.lock`; `plans-c-<m>` against
+  `plans-a-<m>`, pg-head at beb076c; `esd-work/cmp_c.py`):
+  - 66 rows change, all prepared, all at rpc 4: main 12, mid 18, limits 36.
+  - No plain row changes, nor any row at rpc 1.1 (there the generic plan already took the pushed
+    path). Every moved plan is the generic plan for `$1`: its cost is A's generic pushed cost
+    (1,777.6 on rv100k, 9,028.1 on rv500k_v, 13.6 on wv).
+- Timings (`esd-work/time_keys.py`: `pricing2.py`'s method, `bench.lock`, plain and prepared, on
+  the 66 cases; `esd-logs/pricing-c-<m>.{jsonl,log}`; the table `esd-logs/pricing-c-report.md`,
+  `esd-work/c_report.py`). The plain rows, whose plans C leaves alone, show the two runs' noise:
+  C/A geometric means 0.95–1.04. Prepared rows, C's default latency over A's (geometric mean,
+  extremes):
+
+  | matrix | rows | n | C/A | best | worst | over 1.1× A → C |
+  |---|---|---|---|---|---|---|
+  | limits | broad sorts (q85k, q496k) | 12 | 0.231 | rv100k_u sort-n-1000 q496k 21.00 → 1.79 ms | rv100k_u sort-n-5000 q85k 5.27 → 4.29 ms | 12 → 0 |
+  | limits | broad windows | 12 | 0.269 | rv500k_v win-count-5000 q496k 264.2 → 17.3 ms | rv100k_u win-count-5000 q85k 9.33 → 5.51 ms | 12 → 0 |
+  | limits | narrow sorts (q7k) | 6 | 1.274 | rv500k_v sort-n-5000 3.20 → 3.70 ms | rv100k_v sort-n-5000 0.581 → 0.815 ms | 0 → 6 |
+  | limits | narrow windows (q7k) | 6 | 0.863 | rv500k_v win-count-5000 5.44 → 3.85 ms | rv100k_u win-count-5000 1.025 → 1.095 ms | 2 → 1 |
+  | mid (rv2k) | broad sorts | 8 | 0.353 | sort-price-desc-10 q496k 0.503 → 0.071 ms | sort-n-40 q85k 0.100 → 0.075 ms | 0 → 0 (A's under the floor) |
+  | mid (rv2k) | broad windows | 4 | 1.104 | win-facet-10 q85k 0.381 → 0.383 ms | rv2k_v win-facet-10 q496k 1.108 → 1.345 ms | 0 → 2 |
+  | mid (rv2k) | narrow | 6 | 1.03 | | rv2k_v sort-n-40 q7k 0.052 → 0.058 ms | 0 → 0 |
+  | main | wv sorts | 10 | 0.924 | sort-nr,id-7 0.081 → 0.053 ms | sort-wnDESC,id-40 0.056 → 0.062 ms | 0 → 0 (under the floor) |
+  | main | ag win-count-1 a, b | 2 | 1.075 | b 0.154 → 0.164 ms | a 0.152 → 0.165 ms | 0 → 0 |
+
+- C's new losses:
+  - the narrow prepared sorts in limits, 1.26–1.45× (the pushed sort slower than the Sort for a
+    rare term: rv100k sort-n-1000 0.50 → 0.66 ms; sort-n-5000 0.58 → 0.81 ms; rv500k
+    sort-n-5000 3.1–3.2 → 3.7 ms);
+  - rv100k_u `win-count-5000 q7k` 1.13×;
+  - rv2k `win-facet-10 q496k` 1.20–1.22× (the WindowAgg over the pushed order, 1.34 ms against
+    the Sort's 1.11 ms);
+  - ag `win-count-1` prepared 1.06–1.08×, wv prepared sorts under the floor.
+- The six matrices' count over 1.1× (best over 0.1 ms) with C's timed rows in place of A's: main
+  6, mid 2, limits 17, main-rpc11 6, mid-rpc11 2, limits-rpc11 14: 47 against A's 64. C's broad
+  prepared wins are 2–15×; its narrow prepared losses are at most 1.45× (0.23 ms on rv100k_v
+  sort-n-5000), and at most 0.57 ms absolute (rv500k_u sort-n-5000 q7k, 3.10 → 3.67 ms).
+
+### D4 Step 6: the instruction gate at beb076c — passes
+
+- Setup, in one turn at `bench.lock` (06:20–06:26, `esd-logs/turn1.log`):
+  - `gate-esd/setup.sh install base c2fa63d` (rustup 1.100.0, 0ef1bc386);
+  - `setup.sh data base` and `setup.sh data head` (head is beb076c, from step 4's install);
+  - `gate.sh sql`: `check` ok on head:head and base:base.
+  The setup took the lock although it times nothing, to keep its builds off es-w's D3 write
+  runs; es-w's runs went on between my turns.
+- `gate.sh judged` (`esd-logs/gate-d4-judged.log`, `ab.py` 6 single-user pairs, under
+  `bench.lock`). The first attempt failed before measuring anything: `target/det/measure` was not
+  built in this worktree. Fixed with `sh bench/det/build.sh` (rustup's rustc), then rerun.
+  Medians, instructions, base:base (c2fa63d) vs head:head (beb076c):
+
+  | workload | B/A | plan-<workload> B/A |
+  |---|---|---|
+  | top10-or-clean | 0.9992 | 1.0003 |
+  | top10-or-churned | 1.0003 | 0.9998 |
+  | top10-and-clean | 0.9964 | 1.0005 |
+  | top10-and-churned | 1.0001 | 1.0002 |
+  | count-or-clean | 0.9972 | 1.0006 |
+  | count-or-churned | 0.9998 | 0.9997 |
+  | count-and-clean | 1.0012 | 1.0007 |
+  | count-and-churned | 1.0004 | 1.0004 |
+  | two-field-order | 1.0003 | 0.9998 |
+  | two-field-other | 0.9988 | 0.9994 |
+  | sparse | 1.0005 | 0.9987 |
+
+  REINDEX (`build`): 1.0000. Every judged and planning row is within 1.005 (highest: count-and-clean
+  1.0012, plan-count-and-clean 1.0007), and REINDEX is within 1.03. No row needed a `FULL=1`
+  rerun.
