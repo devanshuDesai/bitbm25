@@ -1,5 +1,6 @@
 //! Tests of partitioned tables and inheritance children (wave 4, Part C, spec §4): children planned
-//! with their own indexes (C1), scores bound by (tableoid, ctid) (C2), global statistics (C3).
+//! with their own indexes (C1), scores bound by (tableoid, ctid) (C2), global statistics (C3), and
+//! the parent rule's root in a flattened UNION ALL (the security finding after C3).
 
 #[pgrx::pg_schema]
 mod tests {
@@ -873,5 +874,89 @@ mod tests {
         assert_eq!(direct[0], "42501", "{direct:?}");
         assert_eq!(granted, owner);
         assert_eq!(even, owner.iter().filter(|r| r.0 % 2 == 0).copied().collect::<Vec<_>>());
+    }
+
+    // ---- the parent rule's root: the topmost table ancestor (Postgres's examine_variable) ----
+
+    /// ua(id, body) range-partitioned into ua1 (ids below 1000) and ua2, itself partitioned into
+    /// ua2a; one index on ua. ub(id, body) a plain table with its own index. Every tenth row holds
+    /// `rare common`, the rest `common`. Role bitbm25_pua: SELECT on ub, USAGE on bitbm25.
+    fn union_over_partitions() {
+        Spi::run(
+            "CREATE TABLE ua (id int, body text) PARTITION BY RANGE (id);
+             CREATE TABLE ua1 PARTITION OF ua FOR VALUES FROM (MINVALUE) TO (1000);
+             CREATE TABLE ua2 PARTITION OF ua FOR VALUES FROM (1000) TO (MAXVALUE) PARTITION BY RANGE (id);
+             CREATE TABLE ua2a PARTITION OF ua2 FOR VALUES FROM (1000) TO (MAXVALUE);
+             INSERT INTO ua SELECT g, CASE WHEN g % 10 = 0 THEN 'rare common' ELSE 'common' END FROM generate_series(1, 2000) g;
+             CREATE INDEX ua_idx ON ua USING bitbm25 (body); ANALYZE ua;
+             CREATE TABLE ub (id int, body text);
+             INSERT INTO ub SELECT g, CASE WHEN g % 10 = 0 THEN 'rare common' ELSE 'common' END FROM generate_series(1, 500) g;
+             CREATE INDEX ub_idx ON ub USING bitbm25 (body); ANALYZE ub;
+             CREATE ROLE bitbm25_pua; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_pua; GRANT SELECT ON ub TO bitbm25_pua",
+        )
+        .unwrap();
+    }
+
+    /// The flattened UNION ALL over ua and ub, filtered by `body` and the rest of a condition.
+    const OVER_UA: &str = "SELECT id FROM (SELECT id, body FROM ua UNION ALL SELECT id, body FROM ub) u WHERE body";
+
+    /// Plan Rows of `table`'s scan in `sql`'s plan, planned as the current user.
+    fn scan_rows(sql: &str, table: &str) -> f64 {
+        fn find(n: &serde_json::Value, t: &str) -> Option<f64> {
+            if n.get("Relation Name").and_then(|r| r.as_str()) == Some(t) {
+                return n.get("Plan Rows")?.as_f64();
+            }
+            n.get("Plans")?.as_array()?.iter().find_map(|c| find(c, t))
+        }
+        let plan = Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (FORMAT JSON) {sql}")).unwrap().unwrap().0;
+        find(&plan[0]["Plan"], table).unwrap_or_else(|| panic!("no {table} scan: {plan}"))
+    }
+
+    /// Whether `==>`'s estimate for `table`, a member of the UNION ALL (which plans, its members
+    /// unanswered by an index scan, R37), used the index's statistics: a term in a tenth of the
+    /// rows then estimates far above an absent one; withheld, both take the default.
+    fn member_sees_stats(table: &str) -> bool {
+        let (rare, absent) = (scan_rows(&format!("{OVER_UA} ==> 'rare'"), table), scan_rows(&format!("{OVER_UA} ==> 'absentterm'"), table));
+        assert!(rare > 5.0 * absent || rare == absent, "{table}: {rare} vs {absent}");
+        rare > 5.0 * absent
+    }
+
+    /// Partitions in a flattened UNION ALL are read through their partitioned table, whose
+    /// appendrel parent is the UNION ALL's subquery: as Postgres's own statistics
+    /// (examine_variable walks up while the parent is a table), the estimate follows the
+    /// partitioned table's column privileges, never the partition's (an automated security
+    /// finding on C2's parent rule, which took the subquery as the parent and fell back to the
+    /// partition).
+    #[pg_test]
+    fn union_member_column_grant() {
+        union_over_partitions();
+        Spi::run("GRANT SELECT (id, body) ON ua TO bitbm25_pua; SET ROLE bitbm25_pua").unwrap();
+        // Postgres's own: ua1's rows of body = 'common' estimated from its statistics (nine in
+        // ten rows), which the column grant on ua allows
+        let own = scan_rows(&format!("{OVER_UA} = 'common'"), "ua1");
+        let seen: Vec<bool> = ["ua1", "ua2a", "ub"].iter().map(|t| member_sees_stats(t)).collect();
+        Spi::run("RESET ROLE").unwrap();
+        assert!(own > 500.0, "Postgres used ua1's statistics: {own}");
+        assert_eq!(seen, [true, true, true]);
+    }
+
+    /// Row-level security on a partition alone doesn't apply to it read through its partitioned
+    /// table (Postgres applies the parent's policies), in a flattened UNION ALL too: the estimate
+    /// follows the partitioned table's rules (no policy here); the parent's policy does govern.
+    #[pg_test]
+    fn union_member_child_policy() {
+        union_over_partitions();
+        Spi::run("ALTER TABLE ua1 ENABLE ROW LEVEL SECURITY; CREATE POLICY nothing ON ua1 USING (false); GRANT SELECT ON ua, ua1, ua2, ua2a TO bitbm25_pua; SET ROLE bitbm25_pua").unwrap();
+        let through: i64 = Spi::get_one("SELECT count(*) FROM (SELECT id, body FROM ua UNION ALL SELECT id, body FROM ub) u WHERE id = 1").unwrap().unwrap();
+        let direct: i64 = Spi::get_one("SELECT count(*) FROM ua1").unwrap().unwrap();
+        let seen: Vec<bool> = ["ua1", "ua2a", "ub"].iter().map(|t| member_sees_stats(t)).collect();
+        Spi::run("RESET ROLE").unwrap();
+        assert_eq!((through, direct), (2, 0), "ua1's policy applies only where ua1 is named");
+        assert_eq!(seen, [true, true, true]);
+        // the parent's policy governs every partition read through it
+        Spi::run("ALTER TABLE ua ENABLE ROW LEVEL SECURITY; CREATE POLICY most ON ua USING (id % 10 <> 5); SET ROLE bitbm25_pua").unwrap();
+        let seen: Vec<bool> = ["ua1", "ua2a", "ub"].iter().map(|t| member_sees_stats(t)).collect();
+        Spi::run("RESET ROLE").unwrap();
+        assert_eq!(seen, [false, false, true]);
     }
 }

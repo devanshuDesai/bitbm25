@@ -188,10 +188,11 @@ unsafe fn selectivity(rel: *mut pg_sys::RelOptInfo, left: *mut pg_sys::Node, tex
     }
 }
 
-/// The table whose row-level security and privileges govern a scan of `heap` read through its
-/// top parent `parent` (a partition or an inheritance child; InvalidOid: none): the parent, since
-/// Postgres checks a child scanned through its parent against the parent's policies and grants
-/// alone, and a child's own only when the query names it (spec §4, R19, R38). Every check of what
+/// The table whose row-level security and privileges govern a scan of `heap` read through
+/// `parent`, its topmost table ancestor (a partition or an inheritance child, `relation_root`;
+/// InvalidOid: none): the parent, since Postgres checks a child scanned through its parent against
+/// the parent's policies and grants alone, and a child's own only when the query names it (spec §4,
+/// R19, R38). Every check of what
 /// a scan, or a call bound to one, may show goes through here; a function that names an index
 /// directly (`score_inspect`, `explain_query`, `inspect`) checks that index's own table, as
 /// Postgres checks a partition named directly.
@@ -207,8 +208,8 @@ pub(crate) fn rls_restricts(heap: pg_sys::Oid, parent: pg_sys::Oid) -> bool {
     unsafe { pg_sys::check_enable_rls(governing(heap, parent), pg_sys::InvalidOid, true) == pg_sys::CheckEnableRlsResult::RLS_ENABLED as i32 }
 }
 
-/// `may_see_stats` for a scan of `heap` read through its top parent `parent` (`governing`'s
-/// table), the parent's columns found by name (spec §4, R19).
+/// `may_see_stats` for a scan of `heap` read through its topmost table ancestor `parent`
+/// (`governing`'s table), the parent's columns found by name (spec §4, R19).
 pub(crate) unsafe fn may_see_stats_through(heap: pg_sys::Oid, parent: pg_sys::Oid, attnos: &[i16]) -> bool {
     // SAFETY: catalog checks for the current user.
     unsafe {
@@ -257,8 +258,9 @@ pub(crate) unsafe fn may_see_stats(heap: pg_sys::Oid, attnos: &[i16]) -> bool {
 /// Whether the planner may use statistics of `rel`'s rows for `left`: no security quals on it,
 /// row-level security not enabled for the user, and SELECT on the table or on every column `left`
 /// reads (Postgres's own rule for its statistics, examine_variable's `acl_ok`). A partition or an
-/// inheritance child is read through its top parent: no security quals on any ancestor, and the
-/// parent's row-level security and privileges, its columns found by name (spec §4).
+/// inheritance child is read through its topmost table ancestor (`relation_root`, a flattened
+/// UNION ALL's subquery above it being no table): no security quals on any ancestor, and that
+/// table's row-level security and privileges, its columns found by name (spec §4).
 unsafe fn stats_visible(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, relid: i32, left: *mut pg_sys::Node) -> bool {
     // SAFETY: the planner's range table and catalog checks.
     unsafe {

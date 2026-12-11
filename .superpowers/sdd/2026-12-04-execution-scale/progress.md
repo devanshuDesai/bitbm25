@@ -1506,3 +1506,48 @@ PGRX_HOME `pgrx-w2` (servers 29317/29318), rustup's rustc 1.100.0 (0ef1bc386). S
 - Docs: `partition-statistics-mismatch.md` (new; README and llms.txt rows), `query-unsupported.md`
   (global statistics over an inheritance parent, a partition outside the partitioned index, scoring
   options or explain_score under `global`).
+
+### C3 follow-up: the parent rule's root is the topmost table ancestor (security finding)
+
+- **Finding** (the lead's, an automated security finding on C2's parent rule): `parent_oid`
+  (`scan/plan.rs`) took `top_parent`, the top appendrel parent. In a flattened UNION ALL over a
+  partitioned table (`SELECT .. FROM (SELECT * FROM parted UNION ALL SELECT * FROM other) u WHERE
+  body ==> ..`) that parent is the UNION ALL's subquery (no table, relid 0), so `parent_oid` was
+  InvalidOid and the parent rule fell back to the partition. The scan isn't reached (R37 plans no
+  UNION ALL member), but `==>`'s estimator (`match_sel` → `stats_visible`, `scan/cost.rs`) runs for
+  every member and checked the partition's privileges and row-level security instead of the
+  partitioned table's. Row-level security on the partitioned table was still caught (`secured`
+  walks every ancestor); privileges, and row-level security on the partition alone, followed the
+  wrong table. No leak beyond what the user may read directly, but not Postgres's rule: selfuncs.c
+  `examine_variable` walks `append_rel_array` up only while the parent is a table
+  (`RTE_RELATION`) and checks the topmost such ancestor.
+- **Tests first** (`pg/src/partition_tests.rs`): `union_member_column_grant` (a role with a
+  column-level SELECT grant on the partitioned table only: Postgres's own estimate for a member
+  uses the partition's statistics, and so must `==>`'s, for both partitions, one of them a
+  sub-partition two table levels down) and `union_member_child_policy` (a policy on one partition
+  alone, the role granted SELECT on every table: rows through the UNION ALL ignore it, and so must
+  the estimate; then a policy on the partitioned table hides the statistics of both partitions,
+  never the plain arm's). The estimate is read from plain EXPLAIN (the members plan; their `==>`
+  fails only at execution): a term in a tenth of the rows estimates far above an absent one when
+  the index's statistics are used, both take the default when withheld.
+- **RED** on pg18 at C3's head (`sec-red18.log`): both failed on the finding's behaviour.
+  `union_member_column_grant`: members' statistics seen `[false, false, true]` for (ua1, ua2a, ub)
+  where `[true, true, true]` was expected, both partitions checked against their own privileges
+  (none) while Postgres's own estimate in the same test, checked first, used ua1's statistics
+  through the column grant on ua. `union_member_child_policy`: `[false, true, true]`, ua1 hidden
+  by its own policy (the wrong table) and ua2a seen only because it was granted directly.
+- Fix (`scan/plan.rs`): one walk, `ancestors(root, rel)` (nearest first), now serves the three
+  helpers that each walked `append_rel_array` on their own: `top_parent` (the last ancestor,
+  unchanged; R37's planning gate and C2's `family_of` keep it, so UNION ALL members are still
+  never planned), the new `relation_root` (ancestors while each is a table, Postgres's
+  examine_variable walk) and `secured` (any ancestor's security quals, unchanged). `parent_oid` now
+  takes `relation_root`, so every check that reads it, `stats_visible` and `Private.parent` and
+  through it `governing`, `rls_restricts` and `may_see_stats_through`, follows Postgres's root. For
+  a planned child the two roots are the same table (R37 plans children only under a table top
+  parent, and a table's appendrel children are tables), so scans, C2's binding and C3's
+  statistics are unchanged; only the estimate of a partition inside a flattened UNION ALL changes.
+  No other walk of `append_rel_array` exists (`family_of` reads `append_rel_list` to bind scores,
+  no privilege check).
+- **GREEN** on pg18 (`sec-green18.log`): the `partition_tests` filter, 32 of 32 (C1–C3's 30 and
+  these 2). Full pgrx suites: pg18 (`sec-all18.log`) 679 of 679, pg17 (`sec-all17.log`) 677 of
+  677. No timing failure. No ruling: the tests are new and no assertion was changed.

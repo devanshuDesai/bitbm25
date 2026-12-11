@@ -120,9 +120,9 @@ pub(crate) struct Private {
     /// LIMIT + OFFSET above inner joins on foreign keys (`join_limit_hint`, A7): it sizes the
     /// ordered cursor's first refill (`first`) and nothing else (`k` stays -1); -1 none.
     pub(crate) k_hint: i64,
-    /// The top parent table of a partition or inheritance child (spec §4), whose row-level
-    /// security and privileges govern what the scan's statistics may show; InvalidOid for a base
-    /// relation.
+    /// The topmost table ancestor of a partition or inheritance child (`relation_root`, spec §4),
+    /// whose row-level security and privileges govern what the scan's statistics may show;
+    /// InvalidOid for a base relation.
     pub(crate) parent: pg_sys::Oid,
 }
 
@@ -467,15 +467,16 @@ fn count_filters(p: &PlanPred) -> usize {
     }
 }
 
-/// The top parent's relid of an append-relation child (walking `append_rel_array`'s
-/// `parent_relid`); None for a base relation.
-pub(crate) unsafe fn top_parent(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> Option<pg_sys::Index> {
+/// `rel`'s append-relation ancestors, nearest first (walking `append_rel_array`'s
+/// `parent_relid`); none for a base relation.
+unsafe fn ancestors(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> Vec<pg_sys::Index> {
     // SAFETY: the planner's arrays, indexed by relids below simple_rel_array_size.
     unsafe {
+        let mut up = Vec::new();
         if (*rel).reloptkind != pg_sys::RelOptKind::RELOPT_OTHER_MEMBER_REL || (*root).append_rel_array.is_null() {
-            return None;
+            return up;
         }
-        let (mut relid, mut top) = ((*rel).relid, None);
+        let mut relid = (*rel).relid;
         // (each step goes up one level, so at most simple_rel_array_size steps)
         for _ in 0..(*root).simple_rel_array_size {
             let a = *(*root).append_rel_array.add(relid as usize);
@@ -483,43 +484,44 @@ pub(crate) unsafe fn top_parent(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys
                 break;
             }
             relid = (*a).parent_relid;
-            top = Some(relid);
+            up.push(relid);
         }
-        top
+        up
     }
 }
 
-/// The table oid of `rel`'s top parent (`top_parent`), InvalidOid for a base relation.
+/// The top parent's relid of an append-relation child, a flattened UNION ALL's subquery included
+/// (the last of its `ancestors`); None for a base relation.
+pub(crate) unsafe fn top_parent(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> Option<pg_sys::Index> {
+    // SAFETY: as `ancestors`.
+    unsafe { ancestors(root, rel).last().copied() }
+}
+
+/// The relid of `rel`'s topmost table ancestor: its `ancestors` while each is a table, as
+/// Postgres's examine_variable walks them to check its statistics' privileges. A partition in a
+/// flattened UNION ALL answers to its partitioned table, never to the UNION ALL's subquery above
+/// it; None for a base relation or a UNION ALL arm.
+pub(crate) unsafe fn relation_root(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> Option<pg_sys::Index> {
+    // SAFETY: the planner's range table, indexed by the relids `ancestors` returns.
+    unsafe { ancestors(root, rel).into_iter().take_while(|&p| (**(*root).simple_rte_array.add(p as usize)).rtekind == pg_sys::RTEKind::RTE_RELATION).last() }
+}
+
+/// The table oid of `rel`'s topmost table ancestor (`relation_root`), whose row-level security and
+/// privileges govern a child read through it (spec §4); InvalidOid for a base relation or a UNION
+/// ALL arm, which answer to their own.
 pub(crate) unsafe fn parent_oid(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> pg_sys::Oid {
     // SAFETY: the planner's range table.
-    unsafe { top_parent(root, rel).map_or(pg_sys::InvalidOid, |t| (**(*root).simple_rte_array.add(t as usize)).relid) }
+    unsafe { relation_root(root, rel).map_or(pg_sys::InvalidOid, |t| (**(*root).simple_rte_array.add(t as usize)).relid) }
 }
 
 /// Whether security quals (row-level security, a security-barrier view) govern `rel`'s rows: its
 /// own RTE's, or a child's ancestors' (Postgres gives a child's RTE none: the parent's policies
 /// reach it as restrictions, whatever policies the child has of its own).
 pub(crate) unsafe fn secured(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> bool {
-    // SAFETY: the planner's arrays, as top_parent walks them.
+    // SAFETY: the planner's range table, indexed by `rel`'s relid and its ancestors'.
     unsafe {
-        let rte = |i: pg_sys::Index| *(*root).simple_rte_array.add(i as usize);
-        if !(*rte((*rel).relid)).securityQuals.is_null() {
-            return true;
-        }
-        if (*rel).reloptkind != pg_sys::RelOptKind::RELOPT_OTHER_MEMBER_REL || (*root).append_rel_array.is_null() {
-            return false;
-        }
-        let mut relid = (*rel).relid;
-        for _ in 0..(*root).simple_rel_array_size {
-            let a = *(*root).append_rel_array.add(relid as usize);
-            if a.is_null() {
-                break;
-            }
-            relid = (*a).parent_relid;
-            if !(*rte(relid)).securityQuals.is_null() {
-                return true;
-            }
-        }
-        false
+        let quals = |i: pg_sys::Index| !(**(*root).simple_rte_array.add(i as usize)).securityQuals.is_null();
+        quals((*rel).relid) || ancestors(root, rel).into_iter().any(quals)
     }
 }
 
