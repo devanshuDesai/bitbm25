@@ -1876,3 +1876,22 @@ PGRX_HOME `pgrx-w2` (servers 29317/29318), rustup's rustc 1.100.0 (0ef1bc386). S
   index stores no positions, so a phrase raises phrase-needs-positions on both sides before any
   join — cost if wrong: phrases through the bound form go untested here (match_bound's own tests
   cover the matcher).
+- C7's partitioned smoke after M1 (`c8-lead-smoke-part.log`, t/032, our side, `LEAD_PORT=1`): the
+  join shape `FROM authors a JOIN posts p ON p.body ==> a.topics AND p.author_id = a.id` answers
+  on partitioned `posts` and `posts1`, 174 rows, the same digest as the `parallel` (unpartitioned)
+  layout's (`c7-lead-smoke-par.log`); no server error.
+- **M5** README: "Partitioned tables" and "`partition_by`" under Execution and scale (ties across
+  partitions in Merge Append's order; the 1.87x case on non-key columns; M3 and M4 as limits of
+  the key's choice); Limits no longer says partitioned tables are refused; `match_bound_part` in
+  the join line; the plan's remaining order now names Part D's work.
+- **Gate staging** (not run; the lead's go first). es-bench `db1183c`: `det-setup` builds
+  `pc_tenant`, `pc_untenant`, `pc_ts`, `pc_p16`; `det-sql` writes `pc-*` (tenant 1% and 10%, top
+  10 and count, each beside its unclustered twin; a 10% range of the `partition_by` timestamp
+  beside the unclustered one; 16 partitions pruned or not) and `pc16g-*` (global statistics);
+  `PART_C_PAIRS` lists the reported pairs; `check` asserts the plans (`part_c_plans`): validated on
+  a scratch server over 40,000 synthetic rows (`c8-partc-check.log`: no complaint; counts and top
+  10s show `Segments Pruned` 14–15 of 16 on the key filters). `/Volumes/ExternalData/gate-esc`:
+  `setup.sh` (release 18.7 copies, a worktree per side, rustup's toolchain, initdb with every
+  `max_parallel_*` 0), `gate.sh sql|judged|reported` (A10's method: `ab.py` 6 single-user, judged
+  and planning ≤ 1.005, REINDEX ≤ 1.03; reported pairs `ab.py` 3, head alone), `engine.sh`
+  (A3's `bench` and `bench_v2` under fixseed and detalloc, as Part A's gate).

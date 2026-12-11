@@ -478,6 +478,51 @@ An index built into 8 segments (`target_segment_count = 8`), which lets a row sc
 costs today's serial top 10 and count queries 2.6% to 5.2% more instructions than the same index in
 one segment.
 
+### Partitioned tables
+
+`CREATE INDEX .. ON <parent> USING bitbm25 (..)` makes one index per partition, as Postgres's
+partitioned indexes do, and `==>` over the parent (or an inheritance parent) searches each
+partition the query doesn't prune through that partition's own index; a partition the query reads
+without one raises `operator-without-index`, naming it. Pruning is Postgres's. `ORDER BY
+bitbm25.score(ctid) DESC LIMIT k` over the parent is a Merge Append of each partition's top `k`.
+Scores read through aggregates, window functions or joins over the parent work: the planner binds
+each score to the row's partition (`tableoid`) and `ctid`. A `==>` whose query text comes from
+another table, in a join clause the join evaluates above the partitions (a hash or merge join, an
+outer, semi- or anti-join), is evaluated by `bitbm25.match_bound_part`, which analyzes each row
+with its own partition's index, rows exact as in each partition's scan; over an inheritance parent
+that clause is refused (`operator-without-index` shows the rewrite).
+
+Each partition scores with its own index's statistics by default, as TIN does: its rows are a
+collection of their own, so a term's weight differs from one partition to the next.
+`SET bitbm25.partition_statistics = global` scores every partition's rows with all partitions'
+statistics summed (pruned ones included, so a score doesn't depend on the `WHERE` clause): each
+row scores exactly as in one index over the whole table. Every partition's index must analyze and
+score the searched fields alike (`partition-statistics-mismatch`), every partition must have an
+index attached under one partitioned index (`query-unsupported` names one that hasn't), and
+scoring options (`k1`, `b`, `dense_ratio`, `term_add`, `term_replace`) and
+`bitbm25.explain_score` are refused there. Rows with equal scores in two partitions come in Merge
+Append's order: add a unique key to the `ORDER BY` for a fixed order. `count(*)` and the aggregates
+over a partitioned table run Postgres's Aggregate over each partition's row scan, exact and slower
+than one table's count scan; `bitbm25.max_score` over the parent is refused (`query-unsupported`),
+as each partition's scores are on its own scale.
+
+### `partition_by`
+
+An index built with `partition_by` (see Index options) keeps each segment within one range of the
+key, so a filter on the key at the scan (`tenant = 7`, a range of `at`) skips the segments outside
+it without reading them: EXPLAIN ANALYZE counts them as `Segments Pruned`, and the planner estimates
+the scan from the segments such a filter can match, when the filter is a constant at planning and
+the user may see the key's statistics. Rows and scores equal the same index without `partition_by`:
+statistics are the whole index's. A filter on a column outside the key rarely settles a segment
+(each segment holds that column's whole spread): the scan scores and filters every match, as over an
+index without the option (a 10% range filter cost 1.87x the search alone, measured before this
+round). Choose the key the selective filters use; a key with a few very common values leaves ranges
+of uneven rows (a value never spans two ranges). A keyword key's cuts follow `ANALYZE`'s histogram,
+which sorts in the column's collation: under a collation other than the index's `"C"`, ranges can be
+uneven (rows and scores are unaffected). A large `target_segment_count` with `partition_by` makes
+that many builders and as many small segments a flush can write; the build's memory is split among
+them.
+
 `bitbm25.prewarm(index, mode => 'cache')` makes every segment's cache file ready (building a missing
 one from the index's pages) and reads it through, so the first query after a restart, a standby's
 promotion or a cache wipe maps its segments and builds none; `'all'` also reads the index's pages
@@ -550,15 +595,18 @@ a container's entrypoint) once it accepts connections.
   `position_gaps = 'preserve'` or across `text[]` elements (100 positions apart) a span can lie
   past the term count and outside an `IN LAST` window.
 - Query text from another table under a hash or merge join, or an outer join with the searched
-  table outside, is evaluated by `bitbm25.match_bound` at the join (rows exact, no score); a
-  `LATERAL` subquery, or a nested loop's parameterized scan, scores per outer row.
+  table outside, is evaluated by `bitbm25.match_bound` at the join (`match_bound_part` over a
+  partitioned table; rows exact, no score); a `LATERAL` subquery, or a nested loop's
+  parameterized scan, scores per outer row. Over an inheritance parent such a join clause is
+  refused.
 - Several bitbm25 indexes in one query run as the matcher (a heap scan that analyzes each row
   under every index, O(table)): the streamed forms (intersecting or uniting each index's
   postings), other indexes as bitmap sources, and early-stopping top-k across indexes are not
   built. One index over every column searched is the fast plan.
 - Heap tables only.
-- A partitioned table or an inheritance parent is refused by `==>`; search each partition (or
-  `ONLY parent`) by name.
+- Partitioned tables and inheritance parents: see Execution and scale. Under
+  `bitbm25.partition_statistics = global`, an inheritance parent is refused (its children's
+  indexes belong to no partitioned index whose statistics could be summed).
 - On a replica, a query that reads pages the primary has since reused, or a count that a merge
   overtakes, fails with SQLSTATE 40001 and should be retried. `hot_standby_feedback = on` keeps the
   first from happening outside feedback lag.
@@ -585,9 +633,8 @@ a container's entrypoint) once it accepts connections.
   an index. A logical replication subscriber's own index is tested (`t/041_logical_subscriber.pl`).
 - Not yet measured: write throughput under load, memory.
 
-The order planned for the rest: streamed plans over several `==>` indexes; the scoring
-functions (k1 and b at query time, `explain_score`, `more_like_this`); scale (parallel build and
-scan, partitioned tables).
+The order planned for the rest: streamed plans over several `==>` indexes; operations and release
+(write throughput under load, cost calibration, packaging).
 
 ## Tests
 
