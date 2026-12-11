@@ -467,6 +467,15 @@ fn count_filters(p: &PlanPred) -> usize {
     }
 }
 
+/// Whether `rel` is an append-relation child (a partition, an inheritance child, a flattened UNION
+/// ALL's arm): the only relations with `ancestors`. The callers below test it inline first, so
+/// planning a base relation pays one comparison for partition support, never a call or a walk.
+#[inline(always)]
+unsafe fn is_child(rel: *mut pg_sys::RelOptInfo) -> bool {
+    // SAFETY: the planner's relation.
+    unsafe { (*rel).reloptkind == pg_sys::RelOptKind::RELOPT_OTHER_MEMBER_REL }
+}
+
 /// `rel`'s append-relation ancestors, nearest first (walking `append_rel_array`'s
 /// `parent_relid`); none for a base relation.
 unsafe fn ancestors(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> Vec<pg_sys::Index> {
@@ -492,9 +501,10 @@ unsafe fn ancestors(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo
 
 /// The top parent's relid of an append-relation child, a flattened UNION ALL's subquery included
 /// (the last of its `ancestors`); None for a base relation.
+#[inline]
 pub(crate) unsafe fn top_parent(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> Option<pg_sys::Index> {
     // SAFETY: as `ancestors`.
-    unsafe { ancestors(root, rel).last().copied() }
+    unsafe { if is_child(rel) { ancestors(root, rel).last().copied() } else { None } }
 }
 
 /// The relid of `rel`'s topmost table ancestor: its `ancestors` while each is a table, as
@@ -509,19 +519,26 @@ pub(crate) unsafe fn relation_root(root: *mut pg_sys::PlannerInfo, rel: *mut pg_
 /// The table oid of `rel`'s topmost table ancestor (`relation_root`), whose row-level security and
 /// privileges govern a child read through it (spec §4); InvalidOid for a base relation or a UNION
 /// ALL arm, which answer to their own.
+#[inline]
 pub(crate) unsafe fn parent_oid(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> pg_sys::Oid {
     // SAFETY: the planner's range table.
-    unsafe { relation_root(root, rel).map_or(pg_sys::InvalidOid, |t| (**(*root).simple_rte_array.add(t as usize)).relid) }
+    unsafe {
+        if !is_child(rel) {
+            return pg_sys::InvalidOid;
+        }
+        relation_root(root, rel).map_or(pg_sys::InvalidOid, |t| (**(*root).simple_rte_array.add(t as usize)).relid)
+    }
 }
 
 /// Whether security quals (row-level security, a security-barrier view) govern `rel`'s rows: its
 /// own RTE's, or a child's ancestors' (Postgres gives a child's RTE none: the parent's policies
 /// reach it as restrictions, whatever policies the child has of its own).
+#[inline]
 pub(crate) unsafe fn secured(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo) -> bool {
     // SAFETY: the planner's range table, indexed by `rel`'s relid and its ancestors'.
     unsafe {
         let quals = |i: pg_sys::Index| !(**(*root).simple_rte_array.add(i as usize)).securityQuals.is_null();
-        quals((*rel).relid) || ancestors(root, rel).into_iter().any(quals)
+        quals((*rel).relid) || (is_child(rel) && ancestors(root, rel).into_iter().any(quals))
     }
 }
 
@@ -1503,27 +1520,34 @@ unsafe fn descending(pk: *mut pg_sys::PathKey) -> bool {
 /// The members of `ec` that `rel`'s paths may sort by: `ec_members`, and on Postgres 18 also the
 /// class's child members of `rel` (18 keeps a partition's apart from `ec_members`, in
 /// `ec_childmembers`; 17 lists them in `ec_members`).
-unsafe fn members_of(ec: *mut pg_sys::EquivalenceClass, rel: *mut pg_sys::RelOptInfo) -> Vec<*mut pg_sys::EquivalenceMember> {
+unsafe fn members_of(ec: *mut pg_sys::EquivalenceClass, rel: *mut pg_sys::RelOptInfo) -> impl Iterator<Item = *mut pg_sys::EquivalenceMember> {
     // SAFETY: a planner equivalence class; 18's child lists are indexed by relid below their size.
     unsafe {
-        #[allow(unused_mut)]
-        let mut v: Vec<*mut pg_sys::EquivalenceMember> = PgList::<pg_sys::EquivalenceMember>::from_pg((*ec).ec_members).iter_ptr().collect();
         #[cfg(feature = "pg18")]
-        if !(*ec).ec_childmembers.is_null() && ((*rel).relid as i32) < (*ec).ec_childmembers_size {
-            v.extend(PgList::<pg_sys::EquivalenceMember>::from_pg(*(*ec).ec_childmembers.add((*rel).relid as usize)).iter_ptr());
-        }
+        let children = if !(*ec).ec_childmembers.is_null() && ((*rel).relid as i32) < (*ec).ec_childmembers_size { *(*ec).ec_childmembers.add((*rel).relid as usize) } else { std::ptr::null_mut() };
         #[cfg(not(feature = "pg18"))]
-        let _ = rel;
-        v
+        let children = {
+            let _ = rel;
+            std::ptr::null_mut()
+        };
+        list_cells::<pg_sys::EquivalenceMember>((*ec).ec_members).chain(list_cells(children))
     }
 }
 
-/// Every member's expression of every equivalence class: `ec_members`, and on Postgres 18 every
-/// class's child members too.
-unsafe fn all_ec_exprs(root: *mut pg_sys::PlannerInfo) -> Vec<*mut pg_sys::Node> {
+/// The pointers a planner List holds, read in place (a PgList's iterator borrows its PgList, so
+/// it can't be returned; collecting one costs an allocation per call on every plan).
+unsafe fn list_cells<T>(l: *mut pg_sys::List) -> impl Iterator<Item = *mut T> {
+    // SAFETY: a List's `elements` holds `length` cells; NIL is an empty list.
+    let (cells, n) = unsafe { if l.is_null() { (std::ptr::null_mut(), 0) } else { ((*l).elements, (*l).length as usize) } };
+    // SAFETY: as above, the planner's list outliving the walk.
+    (0..n).map(move |i| unsafe { (*cells.add(i)).ptr_value.cast::<T>() })
+}
+
+/// Pushes every member's expression of every equivalence class onto `v`: `ec_members`, and on
+/// Postgres 18 every class's child members too.
+unsafe fn push_ec_exprs(root: *mut pg_sys::PlannerInfo, v: &mut Vec<*mut pg_sys::Node>) {
     // SAFETY: the planner's equivalence classes; 18's child lists hold `ec_childmembers_size`.
     unsafe {
-        let mut v = Vec::new();
         for ec in PgList::<pg_sys::EquivalenceClass>::from_pg((*root).eq_classes).iter_ptr() {
             for m in PgList::<pg_sys::EquivalenceMember>::from_pg((*ec).ec_members).iter_ptr() {
                 v.push((*m).em_expr.cast());
@@ -1537,7 +1561,6 @@ unsafe fn all_ec_exprs(root: *mut pg_sys::PlannerInfo) -> Vec<*mut pg_sys::Node>
                 }
             }
         }
-        v
     }
 }
 
@@ -1804,7 +1827,7 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
     use super::variants::{Opt, Scores, Variant};
     let (Some(score), Some(bound)) = (super::score_function(), super::score_bound_function()) else { return Scores::default() };
     // SAFETY: the planner's append relations.
-    let family = unsafe { top_parent(root, rel).map(|top| family_of(root, top)) };
+    let members = unsafe { top_parent(root, rel).map(|top| family_of(root, top)) };
     /// Part B's other functions, looked up when a call on the relation's ctid isn't a score, and
     /// the bound forms over partitions (C2).
     #[derive(Clone, Copy)]
@@ -1822,7 +1845,7 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
     struct Cx<'a> {
         rel: *mut pg_sys::RelOptInfo,
         /// The relations whose ctid calls this binding takes: `rel`, or a child's family.
-        family: Vec<pg_sys::Index>,
+        family: &'a [pg_sys::Index],
         /// Binding a family (`score_bound_part` and its kin).
         part: bool,
         score: pg_sys::Oid,
@@ -1964,7 +1987,7 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             let is = |x: Option<pg_sys::Oid>| x == Some(func);
             if o.is_some_and(|o| ![o.options, o.variant, o.max, o.max_bound, o.explain, o.explain_bound, o.bound_part, o.variant_part, o.explain_part].contains(&Some(func))) {
                 // not ours: the calls in its arguments
-                for g in ctid_calls_in(&[f.cast()], &c.family, true) {
+                for g in ctid_calls_in(&[f.cast()], c.family, true) {
                     visit(c, g);
                 }
                 return;
@@ -2034,16 +2057,18 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
                 }
             }
         }
-        lists.extend(all_ec_exprs(root));
+        push_ec_exprs(root, &mut lists);
         for a in PgList::<pg_sys::AppendRelInfo>::from_pg((*root).append_rel_list).iter_ptr() {
             lists.push((*a).translated_vars.cast());
         }
         for ph in PgList::<pg_sys::PlaceHolderInfo>::from_pg((*root).placeholder_list).iter_ptr() {
             lists.push((*ph).ph_var.cast());
         }
-        let part = family.is_some();
-        let family = family.unwrap_or_else(|| vec![(*rel).relid]);
-        let calls = ctid_calls_in(&lists, &family, false);
+        let part = members.is_some();
+        // (a base relation's own relid, in place: no allocation on every plan)
+        let own = [(*rel).relid];
+        let family: &[pg_sys::Index] = members.as_deref().unwrap_or(&own);
+        let calls = ctid_calls_in(&lists, family, false);
         if calls.is_empty() {
             return Scores::default();
         }
@@ -2061,7 +2086,7 @@ unsafe fn bind_scores(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             return scores;
         }
         if part {
-            carry_tableoid(root, &cx.family);
+            carry_tableoid(root, cx.family);
         }
         if let Some(o) = cx.own.filter(|o| !(o.0.is_nan() && o.1.is_nan())) {
             scores.own = Some(o);

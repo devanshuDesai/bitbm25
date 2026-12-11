@@ -320,6 +320,26 @@ mod tests {
         assert_eq!(hidden, absent, "a hidden-only term and an absent one estimate alike");
     }
 
+    /// A user with SELECT on the columns a `==>` reads, not on the table, gets the real estimate
+    /// (Postgres's acl_ok for its own statistics): the columns are read only when the table-level
+    /// check fails (C8's planning gate), and must still be the document's.
+    #[pg_test]
+    fn estimates_with_a_column_grant() {
+        Spi::run(
+            "CREATE TABLE cg (id int, body text, other text);
+             INSERT INTO cg SELECT i, CASE WHEN i % 10 = 0 THEN 'rareterm common' ELSE 'common' END, 'x' FROM generate_series(1, 5000) i;
+             CREATE INDEX cg_idx ON cg USING bitbm25 (body);
+             ANALYZE cg;
+             CREATE ROLE bitbm25_cols; GRANT SELECT (id, body) ON cg TO bitbm25_cols",
+        )
+        .unwrap();
+        Spi::run("SET ROLE bitbm25_cols").unwrap();
+        let (rare, _) = node_estimate("SELECT id FROM cg WHERE body ==> 'rareterm'", "Custom Scan");
+        let (absent, _) = node_estimate("SELECT id FROM cg WHERE body ==> 'absentterm'", "Custom Scan");
+        Spi::run("RESET ROLE").unwrap();
+        assert!(rare > 5.0 * absent, "a column grant shows the statistics: {rare} vs {absent}");
+    }
+
     /// Review fix: TABLESAMPLE is never ignored by a bitbm25 scan.
     #[pg_test(error = "==> with TABLESAMPLE is not supported yet")]
     fn tablesample_refused() {

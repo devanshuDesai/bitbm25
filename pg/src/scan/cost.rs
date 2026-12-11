@@ -285,14 +285,18 @@ pub(crate) unsafe fn may_see_stats(heap: pg_sys::Oid, attnos: &[i16]) -> bool {
 unsafe fn stats_visible(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, relid: i32, left: *mut pg_sys::Node) -> bool {
     // SAFETY: the planner's expression.
     unsafe {
-        let mut attrs: *mut pg_sys::Bitmapset = std::ptr::null_mut();
-        pg_sys::pull_varattnos(left, relid as pg_sys::Index, &mut attrs);
-        stats_visible_attrs(root, rel, relid, attrs)
+        stats_visible_attrs(root, rel, relid, || {
+            let mut attrs: *mut pg_sys::Bitmapset = std::ptr::null_mut();
+            pg_sys::pull_varattnos(left, relid as pg_sys::Index, &mut attrs);
+            attrs
+        })
     }
 }
 
-/// `stats_visible` for the heap columns in `attrs` (`pull_varattnos`' numbering).
-unsafe fn stats_visible_attrs(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, relid: i32, attrs: *mut pg_sys::Bitmapset) -> bool {
+/// `stats_visible` for the heap columns `attrs` gives (`pull_varattnos`' numbering), asked only
+/// when SELECT on the table isn't granted (as Postgres's `examine_variable` reads the columns only
+/// then): a table-level grant, the usual case, pays for no walk.
+unsafe fn stats_visible_attrs(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, relid: i32, attrs: impl FnOnce() -> *mut pg_sys::Bitmapset) -> bool {
     // SAFETY: the planner's range table and catalog checks.
     unsafe {
         let rte = *(*root).simple_rte_array.add(relid as usize);
@@ -308,6 +312,7 @@ unsafe fn stats_visible_attrs(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::
         if pg_sys::pg_class_aclcheck(table, user, pg_sys::ACL_SELECT as pg_sys::AclMode) == pg_sys::AclResult::ACLCHECK_OK {
             return true;
         }
+        let attrs = attrs();
         let mut col = -1;
         let mut any = false;
         loop {
@@ -642,7 +647,7 @@ unsafe fn matching(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo,
                 pg_sys::pull_varattnos(*e, (*rel).relid, &mut attrs);
             }
         }
-        if !stats_visible_attrs(root, rel, (*rel).relid as i32, attrs) {
+        if !stats_visible_attrs(root, rel, (*rel).relid as i32, || attrs) {
             return None;
         }
         let segs = SEGMENTS.with(|c| c.borrow().get(&key).cloned()).unwrap_or_else(|| {
