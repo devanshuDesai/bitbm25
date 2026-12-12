@@ -1507,6 +1507,40 @@ mod tests {
         (a.parse().unwrap(), b.parse().unwrap())
     }
 
+    /// M-3: decision 25's option C leaves out a multi-index plan's unordered variants as it does one
+    /// index's unordered scan. A generic top 10 over two indexes, its estimate the parameters', is
+    /// offered the ordered multi plan alone with the switch on, both with it off; without a LIMIT,
+    /// or with a rarer literal `==>` driving the estimate, both are offered either way.
+    #[pg_test]
+    fn generic_order_pushdown_takes_multi_unordered_plans() {
+        multi_tables();
+        let paths = |sql: &str, on: bool| -> Vec<String> {
+            Spi::run(&format!(
+                "SET LOCAL plan_cache_mode = force_generic_plan; SET LOCAL bitbm25.enable_generic_order_pushdown = {}; PREPARE g(text, text) AS {sql}",
+                if on { "on" } else { "off" }
+            ))
+            .unwrap();
+            crate::scan::plan::LAST_PATHS.with(|p| p.borrow_mut().clear());
+            Spi::run("EXPLAIN EXECUTE g('w1', 'w2')").unwrap();
+            Spi::run("DEALLOCATE g").unwrap();
+            crate::scan::plan::LAST_PATHS.with(|p| p.borrow().iter().filter(|t| t.starts_with("bitbm25 multi Multi")).cloned().collect())
+        };
+        let mut bad = Vec::new();
+        for (sql, takes) in [
+            ("SELECT id FROM m WHERE title ==> $1 AND body ==> $2 ORDER BY bitbm25.score(ctid) DESC LIMIT 10", true),
+            ("SELECT id FROM m WHERE title ==> $1 AND body ==> $2 ORDER BY bitbm25.score(ctid) DESC", false),
+            ("SELECT id FROM m WHERE title ==> $1 AND body ==> $2 AND note ==> 'w9' ORDER BY bitbm25.score(ctid) DESC LIMIT 10", false),
+        ] {
+            let (off, on) = (paths(sql, false), paths(sql, true));
+            let ok = off.iter().any(|t| t.contains(" ordered")) && off.iter().any(|t| !t.contains(" ordered"))
+                && on.iter().any(|t| t.contains(" ordered")) && on.iter().any(|t| !t.contains(" ordered")) != takes;
+            if !ok {
+                bad.push(format!("{sql}: off {off:?}, on {on:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
     /// M-1: a multi-index ordered plan (NRA here) is priced as one index's top k is (D4's Y): under
     /// LIMIT k its run holds its k rows' heap and the passes they take, scaled by rows/k, so the
     /// Limit's share of it (the Limit's total less the scan's startup) is the same for a narrow and a
