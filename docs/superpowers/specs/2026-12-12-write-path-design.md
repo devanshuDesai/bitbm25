@@ -1,0 +1,360 @@
+# Write path: analyze at insert, read only what's new, merge in bounded steps
+
+**Date:** 2026-12-12. **Status:** draft for approval.
+**Code it starts from:** `piece-es-d3` at `36ec0e6` (wave 4's D3 with its review fixes).
+**Evidence:**
+- open-search-bench `research/fts/write-path-techniques.md`, the survey of 29 techniques and three ranked designs;
+- `research/fts/write-path-checks.md`, the measurements this design rests on;
+- D3's write-benchmark reruns (`.superpowers/sdd/2026-12-04-execution-scale/d3.md`).
+
+**Supersedes** the "Background merging, decided by the write benchmark" paragraph of
+`2026-12-04-execution-scale-design.md` §9. That paragraph planned a dynamic background worker. This
+design does the same job without one.
+
+## 1. Why
+
+bitbm25 has to match pg_search and TIN feature for feature without losing speed. Steady inserts are
+where it loses most today. D3's rerun at 8 readers × 8 writers, 1,600 rows/s, pending reuse on:
+
+| | `fsync = off` | `fsync = on` |
+|---|---|---|
+| Read throughput, readers alone ÷ during inserts | 4.0× | 4.3× |
+| Insert p50 / p99 | 1.64 / 339 ms | 1.52 / 207 ms |
+| Flush p50 (paid inline by one inserter) | 235 ms | 224 ms |
+
+Three causes, all measured:
+
+1. **Readers.** Every reader re-indexes the pending list from raw text (`view::build_pending` →
+   `Builder::add_row`). With reuse on (base plus delta), each new tail re-indexes everything since
+   the base. Any `generation` bump forces a full rebuild, even one from a merge or an exclusion
+   swap that left the pending list alone. At the 4 MB threshold this takes 84% of a reader's
+   samples.
+2. **Flushes.** The inserter that crosses the threshold builds the segment inline. Analysis is
+   85–88% of the flush's CPU.
+3. **Segments.** Only VACUUM merges. At a 4 MB threshold readers saw up to 30 segments, which costs
+   8% of reader samples. At 512 KB–1 MB they saw 116–165, which costs 39–44%. So the threshold
+   cannot be lowered to shorten the flush stall.
+
+**Constraint from you:** fold work in the background only if that is best practice for Postgres
+extensions, because of side effects, untimely garbage collection, crashes and delays between nodes.
+The survey found that **no core index access method uses a background worker.**
+- GIN's pending list is cleaned by autovacuum (`ginvacuumcleanup`) and by the inserter that crosses
+  `gin_pending_list_limit`.
+- nbtree, GiST and SP-GiST do their structural work inline or in VACUUM.
+- BRIN's `autosummarize` queues autovacuum work items, an enum of core-only types that extensions
+  cannot add to.
+
+So this design keeps to Postgres's model: inserters and (auto)VACUUM do all the work, and nothing
+runs on its own.
+
+## 2. Goals, non-goals, anti-goals
+
+**Goals**, measured on the write benchmark (`bench/writes.py`, 8 × 8, 1,600 rows/s, 500k rows) at
+`fsync = on` and `off`:
+- G1. Read throughput during inserts within **1.5×** of readers alone (today 4.0–4.3×).
+- G2. Insert p99 **≤ 50 ms** (today 207–339 ms). Bounded extra work:
+  - a row's insert does at most one flush, as today;
+  - a statement does at most one capped merge, at its end.
+- G3. Segment count between VACUUMs bounded by a formula (§4.3), not by how often VACUUM runs.
+
+**Non-goals**
+- A shared pending tail in shared memory (the survey's stage 1b). The checks put its value at
+  0.5–1.35 cores saved across 8 readers, which is efficiency rather than latency. Revisit if
+  per-backend memory or many-reader CPU becomes the limit.
+- A merged read view in the cache (the survey's Design 3). Revisit if G3's bound still costs reads.
+- Any change to the segment format, the scoring or the planner.
+
+**Anti-goals.** Doing any of these would mean failure even if the goals were met:
+- A background worker, a preload requirement or a required shared-memory setting.
+- Any change to results. Rows and scores must equal the single-pending-segment plan bit for bit,
+  as the execution-scale spec's Exactness section already requires.
+- A failure that is silent. A bad record, a wrong version or a skipped step either errors or
+  is visible in a counter.
+- New durable state that crash recovery must interpret beyond what exists today: the manifest
+  swap, in-flight claims and retire-then-recycle.
+- Regressing any other operation past the limits in §5.
+
+## 3. Approaches considered
+
+**Design 1, making the pending list cheap to read.** Inserters store each row already analyzed.
+How readers use those records was the choice:
+
+| Option | Measured cost of a new row to a reader | Search-path change | Verdict |
+|---|---|---|---|
+| a. Today's base plus delta, fed pre-analyzed records | 1.39× from rebuilds at 4 MB with synchronized commits. Saturates at 2–4 MB with unsynchronized ones. | none | rejected: still O(delta) per new tail |
+| b. **Per-backend parts built only from records new since the last look, merged geometrically in memory** | 1.06–1.16× (synchronized), 1.10–1.23× (unsynchronized), 1.18–1.20× (single-row inserts) | none: parts are ordinary segments | **chosen** |
+| c. A private appendable postings structure (Earlybird-like) | about 1.01× | a new part kind in every search operator | rejected for now: large change for the last 5–15% |
+
+**Design 2, keeping the flush stall short and segments bounded:**
+
+| Option | Insert worst case | New durable state | Verdict |
+|---|---|---|---|
+| A. Resumable, credit-paced steps (the survey's Design 2): every flush and merge split into P-page steps with a cursor in the metapage | a few ms | task descriptor, cursor and output block list in the metapage; deterministic re-encode after a crash | held in reserve if B misses G2 |
+| B. **Bounded whole operations:** a smaller flush unit (cheap with Design 1) plus at most one capped merge by the flusher, under a lock it skips if busy; large merges stay in (auto)VACUUM | one flush unit plus one capped merge, tens of ms | a merge lock, which is not durable | **chosen** |
+| C. A dynamic background worker (the spec's `background_merge`) | none | none | rejected: not the Postgres model, and your concerns stand |
+
+B keeps every structural change atomic, as today: one manifest swap, retire, and a recycle in
+VACUUM. Only who does the work and how much changes, so the crash and replication behaviour is
+what VACUUM's merges already have.
+
+## 4. The design
+
+### 4.1 Pre-analyzed pending records (Design 1, write side)
+
+**What the inserter stores.** `aminsert` analyzes its row with the descriptor's build-time
+analyzers. It gets them from `engine_schema_of` (descriptor.rs:821), cached per descriptor, never
+from the current options. It appends one record instead of `OwnedRow::encode`'s raw texts. The
+record keeps today's 24-byte head and trailing CRC32. Its body holds:
+- **Per non-NULL text field**, by engine field number:
+  - the doc length `dl`;
+  - the extent, when it exceeds `dl` (as `commit` records it, seg.rs:3119);
+  - the sorted, de-duplicated `(term bytes, tf)` list, front-coded;
+  - every position, when that field stores positions.
+  - An empty string or empty array is non-NULL with `dl = 0`. NULL fields are absent, as today.
+- **Covered values and impure columns**, encoded exactly as `OwnedRow::encode` does today. Index-only
+  output and `partition_by` routing (pending.rs:202) read them unchanged.
+- **jsonb paths found mid-stream** keep today's rule: a path's field number is appended at the end,
+  and a record written under fewer paths decodes NULL for the later ones.
+
+**Format hook.** Bit 30 of the head's body length marks a pre-analyzed record. Bit 31 is
+`OVERFLOW`, and bodies stay under 2^30 bytes.
+- Raw and pre-analyzed records can share a list. Readers and the flush accept both.
+- So turning the option on or off (§6) needs no REINDEX and no conversion.
+- No `layout_version` bump.
+- A binary that predates this design must fail loudly on a flagged record, through its length
+  check or its CRC. A test runs the previous release's binary against a flagged list to prove it.
+- The upgrade note says to upgrade standbys before the primary, Postgres's usual order for
+  extension upgrades under physical replication.
+
+**Engine API.** Add `Builder::add_analyzed(id, fields: &[Option<AnalyzedField>], values: &[Value])`,
+where an `AnalyzedField` carries `dl`, the extent, the `(term, tf)` list and the positions. The
+inserter's side is `Analyzer::analyze_row(texts) -> record body`, sharing `field_tokens` with
+`add_row`, so both paths run the same tokenizing code. **The exactness proof is a property test:**
+- for random rows, every shipped analyzer, and positions on and off;
+- a segment built with `add_row` from raw text;
+- must equal, byte for byte, a segment built with `add_analyzed` from `analyze_row`'s output.
+
+**What moves where.** Today's analysis happens in every reader and again in the flush. Here it
+happens once, in the inserter. The flush and readers only decode and add. The checks measured a
+4 MB build falling from 131.9 ms to 38.3 ms (0.29×), because the record also carries the sort and
+de-duplication that are 38% of today's build.
+
+**Standbys** read the primary's analyzed terms instead of re-analyzing with their own binary, so a
+standby's pending rows now match the segments, which were always analyzed on the primary.
+
+**Analyzer versions** cannot mix within an index. A changed `ANALYSIS_VERSION` already raises
+`reindex-required` before any insert (descriptor.rs:808).
+
+**`p.bytes`** (the threshold's measure) still counts encoded body bytes. On the benchmark rows a
+pre-analyzed body is 0.95× a raw one without positions and 1.17× with them, so the threshold keeps
+roughly its meaning.
+
+### 4.2 Reading only what's new (Design 1, read side)
+
+**The per-backend structure.** Each backend keeps its pending view (today's `thread_local
+PENDING`, view.rs:21) as a list of parts. Each part is an ordinary segment built from a contiguous
+run of pending records [a, b).
+- It is keyed by index identity and incarnation, and by pending positions, not by `generation`.
+  A merge, an exclusion swap, `Recycle` or a descriptor extension no longer throws it away.
+  Parts built under fewer jsonb paths decode those fields as NULL, as segments already do.
+- **New records** (tail moved past the newest part's b) become one new part, built from just those
+  records with `add_analyzed`. Raw records go through `add_row`.
+- **Compaction.** When a part holds at least as many rows as the one before it, the two are merged
+  in memory with the engine's `Merge`, which copies postings and never re-analyzes. This keeps about
+  log₂(pending rows ÷ smallest part) parts. The checks measured 3.5 on average and at most 7 at
+  4 MB; with single-row inserts, 5–6.6 on average and at most 10–13.
+- **After a flush** moves the head to h:
+  - parts entirely before h are dropped;
+  - a part that straddles h is dropped, and [h, b) is rebuilt;
+  - parts after h stay.
+- **Positions compare as u64**, or with a wrap-safe comparison. Today's `between` (pending.rs:107,
+  343) does not handle the u32 ordinal wrapping. This design relies on ordering, so it fixes that.
+
+**Statistics** stay exact by construction. Pending parts are ordinary `Part`s, and N, total length
+and df are integer sums over parts (lib.rs:1443–1455), the same sums as over one pending segment.
+Today's reuse already searches two pending parts, and its exactness tests extend to n parts.
+
+**Parallel scans.** The leader ships its built parts' bytes and positions into the DSM when they
+fit under `bitbm25.parallel_pending_bytes`, instead of building the pending list a second time
+(parallel.rs:375–386). Larger lists are built by each claimant from the records, as today.
+
+**The switch** keeps today's name and default: `bitbm25.enable_pending_reuse`, off until the gate
+decides. Off means one pending segment built per query, as today, but from records when they are
+pre-analyzed.
+
+### 4.3 Bounded flushes and merges by inserters (Design 2, option B)
+
+**Flush unit.** Unchanged in mechanism: the inserter whose append crosses `max_mutable_segment_size`
+flushes inline, and over 4× inserters wait. Design 1 makes a flush mostly decode plus write. The
+gate picks the threshold's default from {1, 2, 4, 8} MB, choosing the largest that meets G2, since
+larger units mean fewer segments.
+
+**One capped merge per statement.** With the index option `merge_on_insert` on (§6), a statement
+whose own inserts flushed does one merge at its end, in `aminsertcleanup`. PG17 and PG18 both call
+it once per statement per index. A per-backend flag, set in `maybe_flush` and cleared there,
+records whether this statement flushed. So a COPY that crosses the threshold 19 times does one
+merge, not 19. A statement that errors never reaches `aminsertcleanup` and merges nothing. The
+merge runs these steps:
+1. Read the manifest.
+2. Run `merge_plan` per partition range, as VACUUM's `merge_all` does (vacuum.rs:144–216).
+   - Respect `max_merged_segment_size` and `target_segment_count`.
+   - Split each planned group into runs of consecutive segments whose bytes fit the **insert merge
+     cap**, 4 × `max_mutable_segment_size`. This is the splitting `max_merged_segment_size` already
+     does, measured the same way, in chain bytes.
+   - Take the newest run of two or more. A segment above the cap is never merged by an inserter.
+3. Take the **merge lock** without waiting, run that one merge, and release it. If the lock is
+   busy, skip.
+   - The merge itself is today's `merge_all` body: merge outside the structure lock, write the
+     cache file before the swap (D3), take the structure lock only for install plus
+     `ReplaceSegments`.
+
+**The merge lock and exclusions.** Today `merge_all` merges without the structure lock because
+"only this VACUUM changes exclusions" (vacuum.rs:130). Inserter merges break that assumption: an
+`ambulkdelete` could exclude rows from a segment an inserter is merging, and the merged output
+would bring back heap TIDs that VACUUM has freed. Two rules close it:
+- **Lock order: merge lock, then structure lock, everywhere.**
+  - `ambulkdelete` takes the merge lock, waiting, before the structure lock, and holds it for the
+    call.
+  - `amvacuumcleanup`'s `merge_all` takes it, waiting.
+  - Inserters only try it.
+  - So no merge overlaps a bulk delete or another merge. A VACUUM waits at most one capped merge,
+    and inserters skip merging while VACUUM runs.
+- **A swap re-checks its inputs.** `ReplaceSegments` refuses a merge if any input's exclusion
+  chain differs from the one the merge read. The refusal discards the output, releases the claims
+  and is counted. This holds for VACUUM's merges too. The lock prevents the race; the check
+  makes a future mistake loud instead of wrong.
+
+**What VACUUM still does.** Every merge above the cap, `Recycle` and `ReclaimInFlight`, exactly as
+today. Pages of replaced segments are retired with an xid horizon at the swap and freed only by
+VACUUM's `Recycle`. That is nbtree's drain rule and today's behaviour, so no page is reused
+while a query on an older manifest might read it, on the primary or on a standby.
+
+**Bound.** Between VACUUMs, segments under the cap stay O(log₂(cap ÷ unit)) per range: at most
+about 3 at a 4× cap. Segments above half the cap grow by at most 2 × (bytes inserted since the
+last VACUUM) ÷ cap. At 1,600 rows/s and a 1 MB unit that is about 8 per minute between autovacuum
+runs. Autovacuum's insert threshold (`autovacuum_vacuum_insert_threshold`, PG13+) runs them on
+insert-only tables.
+
+**Errors and interrupts inside the inserter's merge:**
+- The merge's `stop` callback watches for a pending interrupt. On cancel or `statement_timeout`
+  it abandons the merge: the output is discarded and the in-flight claim is released. Then the
+  interrupt is serviced, as it is during today's inline flush.
+- Any other error during the merge is an ERROR, as any error in `aminsert` is today. It is not
+  swallowed: no silent failures.
+- The swap is Generic WAL and survives the inserting transaction's abort, as GIN's cleanup does.
+  This is safe because a merge only reorganizes rows that already exist.
+
+**Counters.** These are per-backend and process-local, like `bitbm25.backend_flushes`
+(pending.rs:149). They need no shared memory and no new durable state. They count:
+- this backend's inserter merges;
+- merges skipped because the lock was busy;
+- runs left to VACUUM because a segment was above the cap;
+- swaps refused by the input check.
+
+A per-index function reads the current segment count from the manifest. The write benchmark reads
+the counters from each writer session before it disconnects, as it already does for
+`backend_flushes`.
+
+**If B misses G2**, option A (resumable steps) is the next design. It needs its own spec and
+approval.
+
+## 5. Regression limits
+
+Each limit compares the same workload on `36ec0e6` and on the new code, on the same machine, with
+the new behaviour switched on. A switch whose limits are not all met ships off, with its numbers
+in the README, per the standing rule that every default must pass the gate.
+
+| Operation | How it's measured | Limit | Expected (checks, estimate) |
+|---|---|---|---|
+| Queries on an index with no pending rows | A10 instruction gate, judged queries | ≤ 1.005× instructions | 1.00× (path untouched) |
+| Planning | A10 instruction gate | ≤ 1.005× | 1.00× |
+| CREATE INDEX, REINDEX | A10 instruction gate, plus wall clock | ≤ 1.03× | 1.00× (path untouched) |
+| Single-row autocommit INSERT p50, default analyzer (`standard`) | 1 client, 5 runs of 2,000 rows, release build | ≤ 1.5× (today 19 µs) | 1.38× (+7.2 µs) |
+| Single-row INSERT p50, any shipped analyzer | same, with each analyzer's text | ≤ 3.0× | 1.35× (`whitespace`) to 2.71× (`lindera_ko`) |
+| Write benchmark's 10-row transactions, p50 | `bench/writes.py` | ≤ 1.15× | 1.02–1.15× |
+| COPY of 200k rows into a 500k-row index | rows/s | ≥ 0.95× | about 1.0×, since analysis moves out of the flush into the insert |
+| Index WAL per inserted row, write benchmark, flushes and merges included | `pg_stat_wal` and `pg_waldump --stats`, Generic records | ≤ 1.10× without positions, ≤ 1.25× with them, plus ≤ 1.5× with `merge_on_insert` | records 0.95× / 1.17×; merges add about one rewrite per row between VACUUMs |
+| Index size right after VACUUM | `pg_relation_size` | ≤ 1.02× | about 0.95× |
+| Peak index size between VACUUMs | sampled every second | ≤ 1.5× the after-VACUUM size | retired pages from inserter merges wait for `Recycle` |
+| Autovacuum time per run on the write benchmark | `log_autovacuum_min_duration = 0` | ≤ 1.0× | lower: fewer, smaller merges left |
+| Standby replay lag p99, and standby query p99, during the write benchmark | a local streaming standby; `pg_stat_replication.replay_lag` | ≤ 1.1× | merges ship more full-page images, and each new segment's cache file is built once per standby |
+| Per-backend memory for the pending view | peak RSS delta per reader | ≤ 1.5× today's single pending segment | parts sum to about one segment |
+
+**Goals as gates**: G1, G2 and G3 on the same runs, at `fsync = on` and `off`. The single-row
+INSERT figures are the one regression this design accepts on purpose. Built-in FTS pays the same
+cost, since `to_tsvector` runs in every INSERT. The work moves out of every reader and the flush,
+rather than growing.
+
+## 6. Switches
+
+Index options are settable with `ALTER INDEX .. SET` without a rebuild, since they change no
+stored bytes and stay outside the fingerprint, as GIN's `fastupdate` and `gin_pending_list_limit`
+do.
+
+| Switch | Kind | Off means | Default |
+|---|---|---|---|
+| `pending_analyzed` (bool) | index option | inserters store raw text (today) | on if §5 passes |
+| `merge_on_insert` (bool) | index option | merges only in VACUUM (today) | on if §5 passes |
+| `bitbm25.enable_pending_reuse` | GUC, Userset | one pending segment per query | on if §5 passes |
+| `max_mutable_segment_size` | index option (exists) | — | the gate picks from {1, 2, 4, 8} MB |
+
+TIN's `tin.index_maintenance_mode` is mapped in the docs: `background` and `foreground` correspond
+to `merge_on_insert = on`, and `manual` to `off`. VACUUM still merges in every mode.
+
+## 7. Tests
+
+- **Exactness:**
+  - the `add_row` / `add_analyzed` byte-equality property test (§4.1);
+  - n pending parts against one pending segment, bit for bit, extending today's reuse tests;
+  - mixed raw and pre-analyzed lists;
+  - jsonb paths discovered between parts;
+  - `partition_by` flushes from records.
+- **Crash:** `kill -9` between the inserter's merge and its swap, and between the swap and the next
+  VACUUM. The index verifies (`bitbm25.verify`), claims are reclaimed, and no page is reused early.
+- **Interrupts:** cancel and `statement_timeout` during an inserter merge abandon it cleanly, and
+  the next flush's merge or VACUUM does it.
+- **Locks:** isolation specs cover four cases:
+  - `ambulkdelete` and `merge_all` wait behind an inserter merge;
+  - inserters skip while VACUUM holds the merge lock;
+  - a COPY that flushes many times does one merge;
+  - an inserter merge raced against an `ambulkdelete` whose rows it covered.
+  - The last also runs with the lock removed (a mutation), to show `ReplaceSegments`'s input
+    check refuses the swap and the excluded TIDs never come back.
+- **Upgrade:** an index with raw entries, upgraded with the option on, reads mixed lists exactly.
+  The previous release's binary errors on a flagged record.
+- **Standby:** a streaming standby answers exactly through flushes and inserter merges, with
+  conflicts governed by `hot_standby_feedback` as today.
+
+## 8. Order of work
+
+1. `analyze_row` and `add_analyzed`, with the property test. Engine only.
+2. Records in `aminsert`, the flush and readers' full builds, behind `pending_analyzed`.
+3. The per-backend parts (§4.2), behind `enable_pending_reuse`; the parallel leader ships its parts.
+4. Gate run for Design 1, against the §5 rows that apply to it.
+5. `merge_on_insert`, the merge lock and the counters.
+6. Gate run for Design 2, together with the threshold's default.
+
+## 9. Calls made after the builder check
+
+A reviewer read this design as its builder would. These four answers are the author's calls, not
+decisions from the user:
+1. **Exclusions and the merge lock.** `ambulkdelete` takes the merge lock, and `ReplaceSegments`
+   re-checks its inputs' exclusions (§4.3). Without both, an inserter merge racing a bulk delete
+   could return freed TIDs.
+2. **One merge per statement, in `aminsertcleanup`.** It is not run after every flush, which
+   protects COPY throughput and WAL (§5).
+3. **The cap splits planned groups into runs that fit**, as `max_merged_segment_size` does. Read
+   literally, filtering whole groups would stall merging once one segment sat between half the
+   cap and the cap.
+4. **Counters are per backend and process-local**, as `backend_flushes` is, with the segment
+   count read from the manifest. A cross-backend count would need shared memory, and a durable one
+   would need new metapage fields. The anti-goals rule out both.
+
+## 10. Left to the builder
+
+- The record's byte layout, including front coding and how positions are packed.
+- The in-memory compaction rule's exact threshold, if measurement favours another ratio.
+- The merge lock's tag.
+- The counter function's name and columns.
+- Whether `analyze_row` reuses one buffer per backend.
+- Which test files hold each test.
