@@ -119,7 +119,7 @@ pub(crate) fn register_gucs() {
         c"Off: a generic plan may sort the unordered scan, which it prices at the default selectivity.",
         &ENABLE_GENERIC_ORDER_PUSHDOWN,
         pgrx::GucContext::Userset,
-        pgrx::GucFlags::default(),
+        pgrx::GucFlags::EXPLAIN,
     );
     pgrx::GucRegistry::define_int_guc(
         c"bitbm25.build_summary_min_duration",

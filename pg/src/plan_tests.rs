@@ -445,6 +445,239 @@ mod tests {
         lines.iter().any(|l| l.trim_start().trim_start_matches("->").trim_start().starts_with(&format!("{node}  (")))
     }
 
+    /// Whether a plan sorts: a `Sort` or an `Incremental Sort` node (M-4).
+    fn has_sort(lines: &[String]) -> bool {
+        has_node(lines, "Sort") || has_node(lines, "Incremental Sort")
+    }
+
+    /// Whether a bitbm25 scan of the plan gives an order (the scan's `Sort Keys:`; a Sort's is
+    /// `Sort Key:`).
+    fn pushed(lines: &[String]) -> bool {
+        lines.iter().any(|l| l.trim_start().starts_with("Sort Keys: "))
+    }
+
+    /// `lines` with each scan's score key (`'<n>'::bigint`, a counter per planned scan) as `'k'`.
+    fn unkeyed(lines: Vec<String>) -> Vec<String> {
+        lines
+            .into_iter()
+            .map(|l| {
+                let mut out = String::new();
+                let mut rest = l.as_str();
+                while let Some(i) = rest.find("::bigint") {
+                    let head = &rest[..i];
+                    let digits = head.strip_suffix('\'').and_then(|h| h.rfind('\'').map(|q| (q, &h[q + 1..])));
+                    match digits {
+                        Some((q, d)) if !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) => out.push_str(&format!("{}'k'::bigint", &head[..q])),
+                        _ => out.push_str(&rest[..i + 8]),
+                    }
+                    rest = &rest[i + 8..];
+                }
+                out + rest
+            })
+            .collect()
+    }
+
+    /// EXPLAIN's lines for the generic plan of `sql` (its `$n` typed `types`, run with `args`) with
+    /// bitbm25.enable_generic_order_pushdown on or off: prepared afresh under that setting, as a
+    /// cached plan keeps the shape it was made with.
+    fn generic(sql: &str, types: &str, args: &str, on: bool) -> Vec<String> {
+        let (t, a) = if types.is_empty() { (String::new(), String::new()) } else { (format!("({types})"), format!("({args})")) };
+        Spi::run(&format!("SET LOCAL plan_cache_mode = force_generic_plan; SET LOCAL bitbm25.enable_generic_order_pushdown = {}; PREPARE g{t} AS {sql}", if on { "on" } else { "off" })).unwrap();
+        let lines = unkeyed(explain_lines(&format!("EXECUTE g{a}")));
+        Spi::run("DEALLOCATE g").unwrap();
+        lines
+    }
+
+    /// The paths offered for the generic plan of `sql` (as `generic`'s).
+    fn generic_paths(sql: &str, types: &str, args: &str, on: bool) -> Vec<String> {
+        crate::scan::plan::LAST_PATHS.with(|p| p.borrow_mut().clear());
+        generic(sql, types, args, on);
+        crate::scan::plan::LAST_PATHS.with(|p| p.borrow().clone())
+    }
+
+    /// For C's gate: `sql`'s generic plan is the same on as off.
+    fn c_same(sql: &str, types: &str, args: &str) -> Result<(), String> {
+        let (off, on) = (generic(sql, types, args, false), generic(sql, types, args, true));
+        if on != off {
+            return Err(format!("{sql}: on {on:?}, off {off:?}"));
+        }
+        Ok(())
+    }
+
+    /// For C's gate: `sql`'s generic plan reads the unordered scan off, and is the same on.
+    fn c_leaves(sql: &str, types: &str, args: &str) -> Result<(), String> {
+        let off = generic(sql, types, args, false);
+        if pushed(&off) {
+            return Err(format!("off, {sql} reads the ordered scan: {off:?}"));
+        }
+        c_same(sql, types, args)
+    }
+
+    /// For C's gate: off, `sql`'s generic plan sorts the unordered scan; on, it takes the pushed
+    /// order with no Sort.
+    fn c_takes(sql: &str, types: &str, args: &str) -> Result<(), String> {
+        let off = generic(sql, types, args, false);
+        if !has_sort(&off) || pushed(&off) {
+            return Err(format!("off, {sql} doesn't sort the unordered scan: {off:?}"));
+        }
+        let on = generic(sql, types, args, true);
+        if has_sort(&on) || !pushed(&on) {
+            return Err(format!("on, {sql} doesn't take the pushed order: {on:?}"));
+        }
+        Ok(())
+    }
+
+    /// Every case's error, together (one run shows each failing case).
+    fn all_ok(results: Vec<Result<(), String>>) {
+        let errors: Vec<String> = results.into_iter().filter_map(Result::err).collect();
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
+
+    /// I-1: C needs a constant LIMIT (and OFFSET). With none, or a generic `LIMIT $2` or `OFFSET $2`,
+    /// the ordered scan isn't bounded (its passes refill from 10 rows, doubling, eightfold for a
+    /// column), so the generic plan keeps the unordered scan, offered with C on and the plan the same
+    /// as off; so under DISTINCT (where Postgres's limit_tuples is unknown). (Off, `LIMIT $2` already
+    /// plans the ordered scan, at Postgres's guess of a tenth of the rows: the paths show C's part.)
+    #[pg_test]
+    fn generic_order_pushdown_needs_a_constant_limit() {
+        fill_sel();
+        let q = "SELECT id FROM s WHERE body ==> $1";
+        let cases = [
+            (format!("{q} ORDER BY price"), "text", "'common'"),
+            (format!("{q} ORDER BY bitbm25.score(ctid) DESC"), "text", "'common'"),
+            (format!("{q} ORDER BY price LIMIT $2"), "text, int", "'common', 1000"),
+            (format!("{q} ORDER BY price LIMIT 1000 OFFSET $2"), "text, int", "'common', 10"),
+            ("SELECT DISTINCT price FROM s WHERE body ==> $1 ORDER BY price LIMIT 10".to_string(), "text", "'common'"),
+        ];
+        all_ok(
+            cases
+                .iter()
+                .map(|(sql, types, args)| {
+                    let p = generic_paths(sql, types, args, true);
+                    if p.iter().any(|t| t == "bitbm25 Row") { c_same(sql, types, args) } else { Err(format!("on, {sql} offers no unordered scan: {p:?}")) }
+                })
+                .collect(),
+        );
+    }
+
+    /// I-1: in a window's query C bounds the scan through the count beside the top k (agg.rs's path,
+    /// under a constant LIMIT + OFFSET). With no LIMIT, or where that path isn't offered (array_agg,
+    /// which it leaves to WindowAgg), the generic plan is the same as off: a WindowAgg over the
+    /// ordered scan would read every match in refills.
+    #[pg_test]
+    fn generic_order_pushdown_window_needs_its_count() {
+        fill_sel();
+        let order = "FROM s WHERE body ==> $1 ORDER BY bitbm25.score(ctid) DESC";
+        all_ok(vec![
+            c_leaves(&format!("SELECT id, count(*) OVER () {order}"), "text", "'common'"),
+            c_leaves(&format!("SELECT id, array_agg(id) OVER () {order} LIMIT 1000"), "text", "'common'"),
+            c_takes(&format!("SELECT id, count(*) OVER () {order} LIMIT 1000"), "text", "'common'"),
+        ]);
+    }
+
+    /// M-3: C fires only when the `==>` that drives the estimate (the most selective restriction
+    /// holding a `==>` outside NOT, by Postgres's selectivity) takes a parameter. A rarer literal
+    /// beside it bounds the matches below the default estimate, and a negated parameter only removes
+    /// rows: the unordered scan is offered with C on (the plan is the ordered scan either way at
+    /// such estimates, so the paths show it). A commoner literal leaves the parameter driving.
+    #[pg_test]
+    fn generic_order_pushdown_needs_a_driving_parameter() {
+        fill_sel();
+        let mut bad = Vec::new();
+        for (sql, offered) in [
+            ("SELECT id FROM s WHERE body ==> 'rare' AND body ==> $1 ORDER BY price LIMIT 10", true),
+            ("SELECT id FROM s WHERE body ==> 'rare' AND NOT body ==> $1 ORDER BY price LIMIT 10", true),
+            ("SELECT id FROM s WHERE body ==> 'common' AND body ==> $1 ORDER BY price LIMIT 10", false),
+        ] {
+            let p = generic_paths(sql, "text", "'common'", true);
+            if !p.iter().any(|t| t == "bitbm25 Row ordered") || p.iter().any(|t| t == "bitbm25 Row") != offered {
+                bad.push(format!("{sql}: the unordered scan should{} be offered: {p:?}", if offered { "" } else { " not" }));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+        all_ok(vec![c_takes("SELECT id FROM s WHERE body ==> 'common' AND body ==> $1 ORDER BY price LIMIT 1000", "text", "'common'")]);
+    }
+
+    /// M-3: a parameter read through a function, an operator, a cast or `= ANY` is as unknown at
+    /// planning as `$1` alone: C takes the pushed order for each.
+    #[pg_test]
+    fn generic_order_pushdown_reads_parameters_in_expressions() {
+        fill_sel();
+        let tail = "ORDER BY price LIMIT 1000";
+        all_ok(vec![
+            c_takes(&format!("SELECT id FROM s WHERE body ==> lower($1) {tail}"), "text", "'COMMON'"),
+            c_takes(&format!("SELECT id FROM s WHERE body ==> ($1 || '') {tail}"), "text", "'common'"),
+            c_takes(&format!("SELECT id FROM s WHERE body ==> $1::text {tail}"), "int", "5"),
+            c_takes(&format!("SELECT id FROM s WHERE body ==> ANY ($1) {tail}"), "text[]", "'{common}'"),
+        ]);
+    }
+
+    /// M-4: each of C's other conditions alone keeps the generic plan as it is off (each query meets
+    /// every condition but the one it shows): an order the scan gives only a prefix of, GROUP BY, an
+    /// aggregate's ORDER BY, another relation (by a join, or a lateral reference), a window's ORDER
+    /// BY, row locks, WITH TIES, a set-returning function.
+    #[pg_test]
+    fn generic_order_pushdown_gate() {
+        fill_sel();
+        Spi::run("CREATE TABLE o (x int); INSERT INTO o SELECT generate_series(0, 99); ANALYZE o").unwrap();
+        let w = "FROM s WHERE body ==> $1";
+        let cases = [
+            format!("SELECT id {w} ORDER BY price, id LIMIT 1000"),
+            format!("SELECT price, count(*) {w} GROUP BY price ORDER BY price LIMIT 10"),
+            format!("SELECT array_agg(id ORDER BY price) {w} LIMIT 1"),
+            "SELECT s.id FROM s JOIN o ON o.x = s.id WHERE s.body ==> $1 ORDER BY s.price LIMIT 1000".into(),
+            "SELECT l.id FROM o CROSS JOIN LATERAL (SELECT id, price FROM s WHERE body ==> $1 AND price > o.x) l ORDER BY l.price LIMIT 1000".into(),
+            format!("SELECT id, row_number() OVER (ORDER BY price) {w} ORDER BY price LIMIT 1000"),
+            format!("SELECT id {w} ORDER BY price LIMIT 1000 FOR UPDATE"),
+            format!("SELECT id {w} ORDER BY price FETCH FIRST 1000 ROWS WITH TIES"),
+            format!("SELECT id, generate_series(1, 2) {w} ORDER BY price LIMIT 1000"),
+        ];
+        all_ok(cases.iter().map(|q| c_same(q, "text", "'common'")).collect());
+    }
+
+    /// M-3: a LANGUAGE sql function's statement takes its arguments as `$n`. Postgres 17 plans it
+    /// without their values on every call (functions.c), a generic plan, so C applies from the first
+    /// call; Postgres 18 plans it through the plan cache, custom plans first, so C applies once the
+    /// cache plans it generic (here forced). Off, the unordered scan is offered either way.
+    #[pg_test]
+    fn generic_order_pushdown_in_sql_functions() {
+        fill_sel();
+        let n = std::cell::Cell::new(0);
+        // the paths planned for the statement of a new function's first call (setting `on`,
+        // plan_cache_mode `mode`): a function of its own each time, as Postgres 18 keeps a
+        // function's plans for the session
+        let paths = |on: bool, mode: &str| {
+            n.set(n.get() + 1);
+            let f = format!("top_price_{}", n.get());
+            Spi::run(&format!(
+                "CREATE FUNCTION {f}(q text) RETURNS SETOF int LANGUAGE sql AS $$ SELECT id FROM s WHERE body ==> q ORDER BY price LIMIT 1000 $$;
+                 SET LOCAL bitbm25.enable_generic_order_pushdown = {}; SET LOCAL plan_cache_mode = {mode}",
+                if on { "on" } else { "off" }
+            ))
+            .unwrap();
+            crate::scan::plan::LAST_PATHS.with(|p| p.borrow_mut().clear());
+            assert_eq!(Spi::get_one::<i64>(&format!("SELECT count(*) FROM {f}('common')")).unwrap(), Some(1000));
+            let p = crate::scan::plan::LAST_PATHS.with(|p| p.borrow().clone());
+            assert!(p.iter().any(|t| t == "bitbm25 Row ordered"), "{p:?}");
+            p.iter().any(|t| t == "bitbm25 Row")
+        };
+        assert!(paths(false, "auto") && paths(false, "force_generic_plan"), "off, the unordered scan is offered");
+        #[cfg(feature = "pg17")]
+        assert!(!paths(true, "auto") && !paths(true, "force_custom_plan"), "Postgres 17: every call is planned generic");
+        #[cfg(feature = "pg18")]
+        assert!(paths(true, "auto") && !paths(true, "force_generic_plan"), "Postgres 18: the first call is a custom plan");
+    }
+
+    /// M-7: like Postgres's own planner switches, the setting is listed by EXPLAIN (SETTINGS) when it
+    /// isn't its default.
+    #[pg_test]
+    fn generic_order_pushdown_shown_by_explain_settings() {
+        fill_sel();
+        Spi::run("SET LOCAL bitbm25.enable_generic_order_pushdown = on").unwrap();
+        let e = explain_lines("(SETTINGS) SELECT id FROM s WHERE body ==> 'common' ORDER BY price LIMIT 10").join("\n");
+        assert!(e.contains("bitbm25.enable_generic_order_pushdown = 'on'"), "{e}");
+    }
+
     /// For decision 25's switch: generic plans (the `==> $1` estimate is the default 0.5% of rows,
     /// 50 of `s`'s 10,000, below each LIMIT) of a top 1000 of 'common' (5,000 matches) by a
     /// covered column (`a`), and of a count beside a top 1000 by score (`w`).
@@ -465,10 +698,12 @@ mod tests {
         fill_sel();
         assert_eq!(Spi::get_one::<String>("SHOW bitbm25.enable_generic_order_pushdown").unwrap().as_deref(), Some("off"));
         generic_prepares();
-        let default = (explain_lines("EXECUTE a('common')"), explain_lines("EXECUTE w('common')"));
+        let default = (unkeyed(explain_lines("EXECUTE a('common')")), unkeyed(explain_lines("EXECUTE w('common')")));
         assert!(has_node(&default.0, "Sort") && has_node(&default.1, "Sort") && has_node(&default.1, "WindowAgg"), "off: the generic plans sort the unordered scan: {default:?}");
-        Spi::run("SET LOCAL bitbm25.enable_generic_order_pushdown = off").unwrap();
-        assert_eq!((explain_lines("EXECUTE a('common')"), explain_lines("EXECUTE w('common')")), default);
+        // (statements prepared afresh: a cached plan keeps its shape)
+        Spi::run("SET LOCAL bitbm25.enable_generic_order_pushdown = off; DEALLOCATE a; DEALLOCATE w").unwrap();
+        generic_prepares();
+        assert_eq!((unkeyed(explain_lines("EXECUTE a('common')")), unkeyed(explain_lines("EXECUTE w('common')"))), default);
     }
 
     /// Decision 25 (option C): on, a generic plan's `==> $1` whose ordered path gives the whole
@@ -480,8 +715,8 @@ mod tests {
         Spi::run("SET LOCAL bitbm25.enable_generic_order_pushdown = on").unwrap();
         generic_prepares();
         let (sort, win) = (explain_lines("EXECUTE a('common')"), explain_lines("EXECUTE w('common')"));
-        assert!(!has_node(&sort, "Sort") && sort.iter().any(|l| l.contains("Sort Keys: price")), "the top 1000 by price: {sort:?}");
-        assert!(!has_node(&win, "Sort") && win.iter().any(|l| l.contains("Sort Keys: score DESC")), "the count beside the top 1000: {win:?}");
+        assert!(!has_sort(&sort) && sort.iter().any(|l| l.contains("Sort Keys: price")), "the top 1000 by price: {sort:?}");
+        assert!(!has_sort(&win) && win.iter().any(|l| l.contains("Sort Keys: score DESC")), "the count beside the top 1000: {win:?}");
     }
 
     /// Decision 25 (option C): the switch moves generic plans only. A literal query and a custom

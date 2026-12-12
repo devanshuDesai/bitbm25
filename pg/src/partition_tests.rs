@@ -336,6 +336,33 @@ mod tests {
         assert!(share <= 1.05 * heap_k && share > 0.5 * heap_k, "the Limit's share of the Merge Append {share}, one table's {heap_k}");
     }
 
+    /// M-4: partitioned tables qualify for decision 25's option C (the query's one base relation
+    /// is the parent): with the switch on, a generic top k plans each partition without its
+    /// unordered scan, the ordered ones under a Merge Append; off, every partition's unordered scan
+    /// is offered too. (At the default selectivity both plan the Merge Append, so the paths show
+    /// it.)
+    #[pg_test]
+    fn partition_generic_order_pushdown() {
+        indexed_docs_p();
+        let paths = |on: bool| -> Vec<String> {
+            Spi::run(&format!(
+                "SET LOCAL plan_cache_mode = force_generic_plan; SET LOCAL bitbm25.enable_generic_order_pushdown = {};
+                 PREPARE g(text) AS SELECT id FROM docs_p WHERE body ==> $1 ORDER BY bitbm25.score(ctid) DESC LIMIT 10",
+                if on { "on" } else { "off" }
+            ))
+            .unwrap();
+            crate::scan::plan::LAST_PATH_COSTS.with(|p| p.borrow_mut().clear());
+            let e = explain("EXECUTE g('w1')");
+            assert!(e.contains("Merge Append") && e.matches("Sort Keys: score DESC").count() == 5, "{e}");
+            Spi::run("DEALLOCATE g").unwrap();
+            crate::scan::plan::LAST_PATH_COSTS.with(|p| p.borrow().iter().map(|x| x.0.clone()).collect())
+        };
+        let count = |p: &[String], t: &str| p.iter().filter(|x| *x == t).count();
+        let (off, on) = (paths(false), paths(true));
+        assert_eq!((count(&off, "bitbm25 Row"), count(&off, "bitbm25 Row ordered")), (5, 5), "off: {off:?}");
+        assert_eq!((count(&on, "bitbm25 Row"), count(&on, "bitbm25 Row ordered")), (0, 5), "on: {on:?}");
+    }
+
     /// `got` is a top `k` of `all` by score: `k` rows, none twice, each with its own score in
     /// `all`, the same multiset of scores as `all`'s best `k`, and every row scoring above the
     /// k-th is in it (rows tied at the k-th may be any of them).

@@ -726,4 +726,36 @@ mod tests {
         // the serial share holds its ten tuples' CPU (0.1), the participant's a fraction of it
         assert!(partial <= serial && partial >= serial - 0.1, "the Limit's share: a participant's {partial}, the serial scan's {serial}");
     }
+
+    /// M-4: decision 25's option C takes out exactly the unordered scans, the serial one and the
+    /// partial one, for a generic top k: off, the paths offered are on's and those two, each at the
+    /// same costs (the baseline: what the planner offered before the switch existed); on, the
+    /// ordered serial and partial scans remain.
+    #[pg_test]
+    fn generic_order_pushdown_takes_only_the_unordered_scans() {
+        t_table();
+        force_parallel(4);
+        let paths = |on: bool| -> Vec<(String, f64, f64)> {
+            Spi::run(&format!(
+                "SET plan_cache_mode = force_generic_plan; SET bitbm25.enable_generic_order_pushdown = {};
+                 PREPARE g(text) AS SELECT id FROM t WHERE body ==> $1 ORDER BY bitbm25.score(ctid) DESC LIMIT 10",
+                if on { "on" } else { "off" }
+            ))
+            .unwrap();
+            crate::scan::plan::LAST_PATH_COSTS.with(|p| p.borrow_mut().clear());
+            plan_of("EXECUTE g('w1')");
+            Spi::run("DEALLOCATE g").unwrap();
+            let mut v = crate::scan::plan::LAST_PATH_COSTS.with(|p| p.borrow().clone());
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v
+        };
+        let (on, off) = (paths(true), paths(false));
+        assert!(on.iter().any(|p| p.0 == "bitbm25 Row ordered") && on.iter().any(|p| p.0 == "bitbm25 Row ordered partial"), "{on:?}");
+        let mut taken = off.clone();
+        for p in &on {
+            let i = taken.iter().position(|q| q == p).unwrap_or_else(|| panic!("{p:?} is offered on, not off: on {on:?}, off {off:?}"));
+            taken.remove(i);
+        }
+        assert_eq!(taken.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["bitbm25 Row", "bitbm25 Row partial"], "off {off:?}, on {on:?}");
+    }
 }
