@@ -206,24 +206,60 @@ pub(crate) fn update_meta<T>(rel: &PgRelation, f: impl FnOnce(&mut Meta) -> T) -
     }
 }
 
-/// A chain id no chain of this index has had.
+/// A chain id no chain of this index has had. An unlogged index that a crash reset to its init
+/// fork (whose metapage it then is: its incarnation and its chain ids, reset each time) first takes
+/// a new random incarnation, so no segment it publishes names a cache file that a segment of an
+/// earlier reset named (review M6). Its chains are untouched: an incarnation names only the cache.
 pub(crate) fn new_chain_id(rel: &PgRelation) -> u64 {
+    let reset = reset_unlogged(rel);
     update_meta(rel, |m| {
+        if let Some((init, new)) = reset {
+            if m.incarnation == init {
+                m.incarnation = new; // (unless a concurrent caller took one first)
+            }
+        }
         m.next_chain_id += 1;
         m.next_chain_id - 1
     })
 }
 
-/// A fresh metapage's content for an index built with these settings: a new random incarnation.
-pub(crate) fn fresh() -> Meta {
+/// For an unlogged index whose metapage still holds its init fork's incarnation (a crash reset it):
+/// that incarnation and a new random one. None for any other index, and for an unlogged one whose
+/// init fork isn't written yet (its build: the init fork is written after it, with an incarnation
+/// of its own).
+fn reset_unlogged(rel: &PgRelation) -> Option<(u64, u64)> {
+    // SAFETY: an open relation's catalog row and storage; the init fork's metapage read and locked
+    // as the main fork's is (`Buf`), released on drop.
+    let init = unsafe {
+        if (*(*rel.as_ptr()).rd_rel).relpersistence != pg_sys::RELPERSISTENCE_UNLOGGED as std::ffi::c_char || !pg_sys::smgrexists(pg_sys::RelationGetSmgr(rel.as_ptr()), pg_sys::ForkNumber::INIT_FORKNUM) {
+            return None;
+        }
+        let buf = pg_sys::ReadBufferExtended(rel.as_ptr(), pg_sys::ForkNumber::INIT_FORKNUM, 0, pg_sys::ReadBufferMode::RBM_NORMAL, std::ptr::null_mut());
+        pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_SHARE as i32);
+        let b = Buf { buf };
+        decode(page_data(b.page())).incarnation
+    };
+    if read_meta(rel).incarnation != init {
+        return None;
+    }
+    Some((init, random_incarnation()))
+}
+
+/// A random incarnation (`pg_strong_random`).
+fn random_incarnation() -> u64 {
     let mut incarnation = [0u8; 8];
     // SAFETY: a buffer of the size asked for.
     if !unsafe { pg_sys::pg_strong_random(incarnation.as_mut_ptr().cast(), 8) } {
         crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "could not get random bytes for the index's incarnation").hint("Check the server's random source; this is not expected.").raise();
     }
+    u64::from_le_bytes(incarnation)
+}
+
+/// A fresh metapage's content for an index built with these settings: a new random incarnation.
+pub(crate) fn fresh() -> Meta {
     Meta {
         layout_version: LAYOUT_VERSION,
-        incarnation: u64::from_le_bytes(incarnation),
+        incarnation: random_incarnation(),
         schema: ChainRef::none(),
         next_chain_id: 1,
         generation: 1,

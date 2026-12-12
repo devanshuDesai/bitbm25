@@ -615,7 +615,7 @@ mod tests {
         let rel = crate::testing::open_named("pd_idx");
         {
             let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
-            crate::pending::flush_all(&rel, &guard);
+            crate::pending::flush_all(&rel, &guard).sync();
         }
         pd_batch(1051);
         let before = builds();

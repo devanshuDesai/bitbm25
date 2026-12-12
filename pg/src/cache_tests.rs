@@ -79,31 +79,230 @@ mod tests {
         }
     }
 
-    /// With `fsync = off` no cache file write asks the device for a flush, as Postgres's own files
-    /// don't (`pg_fsync` returns at once, fd.c): neither a build of a missing file nor a flush's
-    /// file. With `fsync = on` both do.
+    /// The cache's stamp names `fsync` (decision 24, review I1): with it on, a cache file is as
+    /// durable as Postgres's own files and the cache outlives a restart; with it off, nothing was
+    /// synced, so the stamp names the server's start too and every start of the server (the only
+    /// way past an OS crash) wipes the cache; turning `fsync` either way wipes it. Only the stamp
+    /// is computed here: a check of the stamp file under a changed `fsync` would wipe the cache of
+    /// every test running beside this one.
     #[pg_test]
-    fn cache_file_syncs_follow_fsync() {
-        t_table();
-        let rel = open_named("t_idx");
-        let rebuild = || {
-            crate::view::forget(&rel);
-            std::fs::remove_file(file_of(0)).unwrap();
-            counted(|| analyze(TOP))
+    fn stamp_names_the_fsync_setting() {
+        let on = {
+            let _fsync = Fsync::set(true);
+            crate::cache::current_stamp()
         };
-        let syncs = || crate::cache::SYNCS.load(Relaxed);
-        for on in [false, true] {
-            let _fsync = Fsync::set(on);
-            let before = syncs();
-            let (_, built, text) = rebuild();
-            assert_eq!(built, 1, "a missing file was built: {text}");
-            flushing_insert(if on { 90_002 } else { 90_001 });
-            if on {
-                assert!(syncs() > before, "fsync = on: the cache files were synced");
-            } else {
-                assert_eq!(syncs(), before, "fsync = off: no flush was asked for");
+        let off = {
+            let _fsync = Fsync::set(false);
+            crate::cache::current_stamp()
+        };
+        // SAFETY: a plain read of the postmaster's start time.
+        let start = unsafe { pg_sys::PgStartTime };
+        assert!(on.starts_with("system ") && on.contains(" timeline "), "{on:?}");
+        assert!(on.ends_with(" fsync on\n"), "fsync = on: {on:?}");
+        assert!(off.ends_with(&format!(" fsync off start {start}\n")), "fsync = off: {off:?}");
+    }
+
+    /// The cache's sync and WAL-flush requests while `f` runs: [syncs asked of `pg_fsync`, those
+    /// while this backend held a structure lock, WAL flushes, those under a structure lock].
+    /// Counted whatever `fsync` says, at the one place a cache file or directory is synced; a sync
+    /// anywhere else is caught by `cache::tests::one_sync_primitive`.
+    fn requests(f: impl FnOnce()) -> [u64; 4] {
+        use crate::cache::{SYNC_REQUESTS, SYNC_REQUESTS_LOCKED, WAL_FLUSHES, WAL_FLUSHES_LOCKED};
+        let read = || [SYNC_REQUESTS.load(Relaxed), SYNC_REQUESTS_LOCKED.load(Relaxed), WAL_FLUSHES.load(Relaxed), WAL_FLUSHES_LOCKED.load(Relaxed)];
+        let a = read();
+        f();
+        let b = read();
+        [b[0] - a[0], b[1] - a[1], b[2] - a[2], b[3] - a[3]]
+    }
+
+    fn flushing_insert_into(table: &str, id: i32) {
+        Spi::run(&format!("INSERT INTO {table} VALUES ({id}, 'flushed w1 ' || repeat('pad ', 35000))")).unwrap();
+    }
+
+    /// Flushes `index`'s pending list as an insert does: the directory synced after the lock.
+    fn flush(index: &str) {
+        let rel = open_named(index);
+        let dirs = {
+            let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
+            crate::pending::flush_all(&rel, &guard)
+        };
+        dirs.sync();
+    }
+
+    /// Whether a cleanup of `index` merged (its segment count fell).
+    fn cleanup_merged(index: &str) -> bool {
+        let before = manifest_of(index).segments.len();
+        cleanup(index);
+        manifest_of(index).segments.len() < before
+    }
+
+    /// Small segments added to `table` (`index`), each flushed, until a cleanup merges; the
+    /// requests of that cleanup (merges only: nothing is pending).
+    fn merge_requests(table: &str, index: &str) -> [u64; 4] {
+        for k in 0..8 {
+            Spi::run(&format!("INSERT INTO {table} SELECT g, 'w1 small{k} ' || g FROM generate_series({}, {}) g", 10_000 + k * 100, 10_000 + k * 100 + 49)).unwrap();
+            flush(index);
+            let mut merged = false;
+            let r = requests(|| merged = cleanup_merged(index));
+            if merged {
+                return r;
             }
         }
+        panic!("no cleanup of {index} merged");
+    }
+
+    /// Where each publisher syncs its cache file and flushes WAL (review I2, I3, M7): a file is
+    /// synced before the structure lock wherever its bytes exist before it (a build's, a merge's),
+    /// the WAL holding its chain id flushed once per publication before it is renamed into place,
+    /// and the directory synced once per publication after the lock is released. A flush's bytes
+    /// exist only under the lock (its pending list is claimed there), so its file is synced there;
+    /// one WAL flush and one directory sync serve all of a `partition_by` flush's ranges. A file a
+    /// query builds: the file and its directory, no WAL flush.
+    #[pg_test]
+    fn cache_file_sync_requests() {
+        t_table();
+        crate::view::forget(&open_named("t_idx"));
+        std::fs::remove_file(file_of(0)).unwrap();
+        assert_eq!(requests(|| drop(analyze(TOP))), [2, 0, 0, 0], "a query's build: the file and its directory");
+        assert_eq!(requests(|| flushing_insert(90_001)), [2, 1, 1, 1], "a flush: its file synced under the lock, one WAL flush, its directory after the lock");
+        let r = merge_requests("t", "t_idx");
+        assert_eq!((r[1], r[3]), (0, 0), "a merge syncs and flushes WAL before the structure lock: {r:?}");
+        assert!(r[2] >= 1 && r[0] == 2 * r[2], "each merge: its file and its directory, one WAL flush: {r:?}");
+        let r = requests(|| Spi::run("CREATE INDEX t_idx2 ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace', target_segment_count = 3)").unwrap());
+        let segs = manifest_of("t_idx2").segments.len() as u64;
+        assert!(segs >= 2, "the build published {segs} segments");
+        assert_eq!(r, [segs + 1, 0, segs, segs], "a build of {segs} segments: each file synced before the lock, a WAL flush under it for each (its chain id is allocated there), one directory sync after");
+
+        // a partition_by flush over three ranges: one WAL flush, one directory sync
+        Spi::run(
+            "CREATE TABLE fr (id int, tenant int, body text);
+             INSERT INTO fr SELECT i, i % 64, 'w' || i % 300 || ' w' || i * 7 % 300 FROM generate_series(1, 6400) i;
+             CREATE INDEX fr_idx ON fr USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 4);
+             INSERT INTO fr SELECT i, i % 48, 'w' || i % 300 FROM generate_series(10001, 11000) i",
+        )
+        .unwrap();
+        let before = manifest_of("fr_idx").segments.len();
+        let r = requests(|| flush("fr_idx"));
+        assert_eq!(manifest_of("fr_idx").segments.len(), before + 3, "the flush wrote one segment per range");
+        assert_eq!(r, [4, 3, 1, 1], "a flush of three ranges: three files, one WAL flush, one directory sync");
+    }
+
+    /// Unlogged and temporary indexes are not crash-safe, so their cache files are never synced and
+    /// no WAL is flushed for them (review M6): not by a build, a flush, a merge or a query's build.
+    #[pg_test]
+    fn unlogged_and_temp_cache_files_are_not_synced() {
+        for (kind, table) in [("UNLOGGED", "ut"), ("TEMP", "tt")] {
+            let r = requests(|| {
+                Spi::run(&format!(
+                    "CREATE {kind} TABLE {table} (id int, body text);
+                     INSERT INTO {table} SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 FROM generate_series(1, 2000) g;
+                     CREATE INDEX {table}_idx ON {table} USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 131072)"
+                ))
+                .unwrap();
+                flushing_insert_into(table, 90_001);
+            });
+            assert_eq!(r, [0, 0, 0, 0], "{kind}: a build and a flush");
+            assert_eq!(manifest_of(&format!("{table}_idx")).segments.len(), 2, "{kind}: the insert flushed");
+            assert_eq!(merge_requests(table, &format!("{table}_idx")), [0, 0, 0, 0], "{kind}: a merge");
+            let rel = open_named(&format!("{table}_idx"));
+            let m = manifest_of(&format!("{table}_idx"));
+            let file = crate::cache::segment_path(&rel, meta_of(&format!("{table}_idx")).incarnation, &m.segments[0]);
+            crate::view::forget(&rel);
+            let _ = std::fs::remove_file(&file);
+            let r = requests(|| {
+                Spi::get_one::<i64>(&format!("SELECT count(*) FROM {table} WHERE body ==> 'w1'")).unwrap();
+            });
+            assert_eq!(r, [0, 0, 0, 0], "{kind}: a query's build");
+            assert!(file.exists(), "{kind}: the query built the file");
+        }
+    }
+
+    /// Makes this backend's publishers write one byte wrong into their cache files while alive.
+    struct Mangle;
+    impl Mangle {
+        fn on() -> Mangle {
+            crate::cache::MANGLE.store(true, Relaxed);
+            Mangle
+        }
+    }
+    impl Drop for Mangle {
+        fn drop(&mut self) {
+            crate::cache::MANGLE.store(false, Relaxed);
+        }
+    }
+
+    /// A publisher's file whose bytes differ from its chain's is never installed (review M8): a
+    /// flush's (written from memory) and a build's (copied from a file) are CRC-checked against
+    /// the chain before they are renamed into place; the first query builds the file instead.
+    #[pg_test]
+    fn seeds_are_crc_checked() {
+        t_table();
+        analyze(TOP);
+        let before = manifest_of("t_idx").segments.len();
+        {
+            let _mangle = Mangle::on();
+            flushing_insert(90_001);
+        }
+        assert_eq!(manifest_of("t_idx").segments.len(), before + 1, "the insert flushed");
+        assert!(!file_of(before).exists(), "a flush's damaged file was not installed");
+        crate::view::forget(&open_named("t_idx"));
+        let (_, built, text) = counted(|| analyze(TOP));
+        assert_eq!(built, 1, "the first query built it: {text}");
+
+        {
+            let _mangle = Mangle::on();
+            Spi::run("CREATE INDEX t_idx2 ON t USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+        }
+        let rel = open_named("t_idx2");
+        let m = manifest_of("t_idx2");
+        let file = crate::cache::segment_path(&rel, meta_of("t_idx2").incarnation, &m.segments[0]);
+        assert!(!file.exists(), "a build's damaged file was not installed: {}", file.display());
+    }
+
+    /// Syncing a directory that is gone reports NotFound with the OS error (review M4), which
+    /// `ensure` retries as it retries every other step that finds the directory vanished.
+    #[pg_test]
+    fn sync_dir_of_a_vanished_directory_is_not_found() {
+        let e = crate::cache::sync_dir(std::path::Path::new("bitbm25_cache/no-such-directory")).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+        assert_eq!(e.raw_os_error(), Some(2), "the OS error kept: {e:?}");
+    }
+
+    /// A sweep removes temporary files left by processes started before the server (review M9): a
+    /// crash-restart or a server restart reuses process ids, so a running pid alone doesn't say the
+    /// file is someone's. One of this backend, named with its own start, is kept.
+    #[pg_test]
+    fn sweep_removes_temporaries_from_before_the_server_started() {
+        t_table();
+        analyze(TOP);
+        let rel = open_named("t_idx");
+        let dir = crate::cache::index_dir(&rel, meta_of("t_idx").incarnation);
+        // SAFETY: plain reads of this backend's start.
+        let start = unsafe { pg_sys::MyStartTimestamp };
+        let pid = std::process::id();
+        let stale = dir.join(format!("7.seg.tmp.{pid}.0.00000000"));
+        let live = dir.join(format!("8.seg.tmp.{pid}.{start}.00000000"));
+        std::fs::write(&stale, b"x").unwrap();
+        std::fs::write(&live, b"x").unwrap();
+        Spi::run("SELECT bitbm25.test_sweep('t_idx'::regclass)").unwrap();
+        assert!(!stale.exists(), "a temporary file from before the server started was swept");
+        assert!(live.exists(), "this backend's own temporary file was kept");
+        std::fs::remove_file(&live).unwrap();
+    }
+
+    /// `bitbm25.backend_flushes()` counts this backend's flushes (review M11): read in the
+    /// transaction of an INSERT, it says exactly whether that INSERT flushed.
+    #[pg_test]
+    fn backend_flushes_counts_this_backends_flushes() {
+        t_table();
+        let n = || Spi::get_one::<i64>("SELECT bitbm25.backend_flushes()").unwrap().unwrap();
+        let a = n();
+        flushing_insert(90_001);
+        assert_eq!(n(), a + 1, "a flushing insert flushed once");
+        Spi::run("INSERT INTO t VALUES (1, 'small')").unwrap();
+        assert_eq!(n(), a + 1, "a small insert didn't flush");
+        flush("t_idx");
+        assert_eq!(n(), a + 2, "and an explicit flush of the small row counts too");
     }
 
     /// A flush writes its segment's cache file before publishing it: a backend that never read the

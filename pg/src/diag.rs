@@ -569,6 +569,45 @@ pub(crate) fn raise_io(what: &str, e: io::Error) -> ! {
         .raise()
 }
 
+/// Whether `catching` can run here: in a transaction, outside a critical section, with interrupts
+/// not held off (so no LWLock is held: `LWLockAcquire` holds them off, and a subtransaction's abort
+/// releases every LWLock of the backend).
+pub(crate) fn can_catch() -> bool {
+    // SAFETY: plain reads of this backend's state.
+    unsafe { pg_sys::IsTransactionState() && pg_sys::CritSectionCount == 0 && pg_sys::InterruptHoldoffCount == 0 }
+}
+
+/// `f`'s value, or the message of the error it raised, which is not raised further. `f` runs in an
+/// internal subtransaction that is rolled back if it fails, as PL/pgSQL runs a block with an
+/// EXCEPTION clause (`exec_stmt_block`): whatever `f` held when it failed (LWLocks, buffer pins and
+/// their I/O, heavyweight locks it took, memory) is released by that abort, never leaked into the
+/// caller. For work that must not fail the statement that runs it: the cache's sweep, the
+/// registration of its wait events. Where it can't run (`can_catch`), `f` doesn't (Err).
+pub(crate) fn catching<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    if !can_catch() {
+        return Err("not where a subtransaction can run".into());
+    }
+    // SAFETY: the subtransaction is begun and ended here, and the caller's memory context and
+    // resource owner restored after it, as `exec_stmt_block` does.
+    unsafe {
+        let (context, owner) = (pg_sys::CurrentMemoryContext, pg_sys::CurrentResourceOwner);
+        pg_sys::BeginInternalSubTransaction(std::ptr::null());
+        pg_sys::MemoryContextSwitchTo(context);
+        let r = pg_sys::PgTryBuilder::new(std::panic::AssertUnwindSafe(|| Ok(f())))
+            .catch_others(|e| match e {
+                pg_sys::panic::CaughtError::PostgresError(r) | pg_sys::panic::CaughtError::ErrorReport(r) | pg_sys::panic::CaughtError::RustPanic { ereport: r, .. } => Err(r.message().to_string()),
+            })
+            .execute();
+        match r {
+            Ok(_) => pg_sys::ReleaseCurrentSubTransaction(),
+            Err(_) => pg_sys::RollbackAndReleaseCurrentSubTransaction(),
+        }
+        pg_sys::MemoryContextSwitchTo(context);
+        pg_sys::CurrentResourceOwner = owner;
+        r
+    }
+}
+
 /// The engine's interrupt check, called on the backend's own thread (the engine promises that for
 /// searches and merges): CHECK_FOR_INTERRUPTS, so Postgres decides. A harmless interrupt is
 /// processed and the engine goes on; a cancel, timeout, termination or recovery conflict raises

@@ -528,6 +528,29 @@ mod bitbm25 {
         crate::cache::sweep(&rel, meta.incarnation, &keep, true);
     }
 
+    /// The index's cache directory now (its incarnation's), relative to the data directory.
+    #[pg_extern]
+    fn test_cache_dir(index: pg_sys::Oid) -> String {
+        let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+        crate::cache::index_dir(&rel, crate::page::meta::read_meta(&rel).incarnation).display().to_string()
+    }
+
+    /// Registers custom wait events (`WaitEventExtensionNew`) until Postgres has no room for
+    /// another; the number registered. Each attempt runs in its own subtransaction, so the last,
+    /// refused one (`too many custom wait events`) aborts only itself.
+    #[pg_extern]
+    fn test_fill_wait_events() -> i32 {
+        let mut n = 0;
+        loop {
+            let name = std::ffi::CString::new(format!("Bitbm25TestFill{n}")).unwrap();
+            // SAFETY: a NUL-terminated name shorter than NAMEDATALEN.
+            match crate::diag::catching(|| unsafe { pg_sys::WaitEventExtensionNew(name.as_ptr()) }) {
+                Ok(_) => n += 1,
+                Err(_) => return n,
+            }
+        }
+    }
+
     /// Heap rows the counts in this session fetched since the last call.
     #[pg_extern]
     fn test_heap_fetches() -> i64 {
