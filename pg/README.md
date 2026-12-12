@@ -484,8 +484,9 @@ index scan's: the pages `index_pages_fetched` counts, at `random_page_cost` each
 storage. On data that is cached or on SSD, lower `random_page_cost` (to 1.1, say), as Postgres's
 documentation advises. At the default 4, a top k of thousands of rows in column order, or with a
 window beside it, can cost more than sorting every match, and the planner picks the Sort when the
-ordered scan is several times faster. On a 100,000-row table, the top 5,000 by a column of a term
-in most rows took 25 ms with the Sort chosen at 4 and 7 ms with the ordered scan chosen at 1.1.
+ordered scan is several times faster. On a 100,000-row table, the top 5,000 by a column of a query
+matching 99% of the rows took 25 ms with the Sort chosen at 4 and 8 ms with the ordered scan chosen
+at 1.1.
 
 ### Partitioned tables
 

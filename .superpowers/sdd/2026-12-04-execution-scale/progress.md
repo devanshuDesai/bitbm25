@@ -2745,3 +2745,219 @@ tap.sh, copied from esc-work with the worktree and log paths changed) and
   REINDEX (`build`): 1.0000. Every judged and planning row is within 1.005 (highest: count-and-clean
   1.0012, plan-count-and-clean 1.0007), and REINDEX is within 1.03. No row needed a `FULL=1`
   rerun.
+
+### D5 rechecked on piece-es-d (4321730) — passes
+
+- `esd-work/d5.sh 18 17` (log `esd-logs/d5.log`), under `bench.lock` (builds kept off others'
+  timing runs), rustup's 1.100.0, `CARGO_NET_OFFLINE=true`,
+  `LINDERA_CACHE` (the shared `lindera-cache-an`), `CARGO_BUILD_JOBS=4`:
+  `packaging/build.sh <v> <pgrx-w2's pg_config>`. The package tree was copied over pgrx-w2's
+  install (D5's ruling), then `packaging/smoke.sh <pg_config> 29319`, with TMPDIR on the
+  external drive.
+  - 18 (18.7): build 223 s, peak RSS 2.9 GB; library 152,583,904 bytes, SQL 42,569
+    (`d5-build-18.log`). Smoke ok (`d5-smoke-18.log`).
+  - 17 (17.12): build 147 s, peak RSS 2.8 GB; library 152,565,632 bytes, SQL 42,569
+    (`d5-build-17.log`). Smoke ok (`d5-smoke-17.log`).
+  - Both smokes: the ranked query returns rows 1 and 3. `icu`, `jieba`, `chinese_convert`,
+    `lindera_ja` and `lindera_ko` each find their row. `lindera_zh` raises `analyzer-not-built`.
+    No test-only function or setting; `shared_preload_libraries` empty.
+  - `no-cc-cedict.sh` on both trees: none of `"name": "cc-cedict"`, `lindera_cc_cedict`,
+    `lindera-cc-cedict`, `embedded://cc-cedict` or a file named `*cedict*`.
+  - Nothing failed, so nothing was fixed. `packaging/out/` removed afterwards; `check.sh`
+    reinstalls its own builds over pgrx-w2.
+
+### Decision 25 (lead's rulings on D4's results), item 1: the amended bar at rpc 4
+
+- The rule: at rpc 1.1 the 1.1× bar stands for every row. At rpc 4 a row may exceed it only when
+  both hold:
+  - (i) the cost by which the fast plan loses is its heap pages priced through Postgres's
+    `index_pages_fetched` × `random_page_cost` (cause 3: rpc 4 prices a cached heap as reads);
+  - (ii) the same row chooses the fast plan at rpc 1.1.
+  Any other rpc-4 row stays an open loss. This is my reading of (i); the lead's text says "the
+  extra cost of the plan it chooses".
+- (ii) for every rpc-4 row over 1.1× in run d4 (`esd-work/rule25.py`, `esd-logs/rule25.log`): 42
+  rows; 34 choose the fast plan at rpc 1.1, 8 don't.
+- (i) by cost slopes (`esd-work/rule25_i.py`, `rule25_gen.py`, `rule25_ag2.py` on data-pricing,
+  pg-head beb076c, EXPLAIN only; `esd-logs/rule25-{i,gen,ag2}.log`). Each side's total cost at
+  rpc 1.1, 2 and 4: its slope in rpc is the heap it prices as random reads. Beside it,
+  `index_pages_fetched` (Mackert and Lohman; T ≤ b here) for the rows the ordered scan reads.
+  - The plain sort-n-5000 and win-count-5000 rows on rv100k (T = 6,119 pages):
+    - the pushed plan's slope is 3,550.0 over both [1.1, 2] and [2, 4], exactly
+      `index_pages_fetched(5000)` = 3,550;
+    - the Sort plan's slope is 0 (every match's heap in order: `heap_in_order` at
+      seq_page_cost);
+    - so the gap is that term alone, and it flips between rpc 1.1 and 2.
+  - ag `win-correlated-facet`: the correlated `==> w` is estimated at 2 rows. The pushed
+    subplan's scan slope is 2.0 = `index_pages_fetched(2)`; the Sort's scan prices the same rows
+    in heap order. The pushed plan loses at rpc 4 by that term (46.45 against 45.54) and wins at
+    1.1 (29.05 against 31.3).
+  - The 26 prepared rows (generic plans; `force_generic_plan`, est 500 rows on rv100k, 2,500 on
+    rv500k) fail (i), on two counts:
+    - the generic pushed side's slope at [2, 4] is 418.8 on rv100k (`index_pages_fetched(500)` =
+      481) and 2,151 on rv500k (2,402): the batch model (`heap_batched`) prices it, not
+      `index_pages_fetched`;
+    - the chosen Sort is costed at the default 0.5% estimate while the term matches 85k–496k rows
+      (rv100k_v sort-n-1000 q496k: generic Sort 1,569 against 12,660 for the same Sort with the
+      literal).
+    Their loss is cause 1. They stay open (option C, below, takes them when switched on).
+
+  Accepted under decision 25 (both hold; ratio and plan per rpc, run d4):
+
+  | row | rpc 4: chosen, ratio | rpc 1.1: chosen, ratio | (i): fast side's rpc slope |
+  |---|---|---|---|
+  | rv100k_v sort-n-5000 q85k plain | Sort 1.14× (4.93 / 4.31 ms) | ordered 1.00× | 3,550 = ipf(5000); Sort 0 |
+  | rv100k_v sort-n-5000 q496k plain | Sort 3.77× (25.35 / 6.73 ms) | ordered 1.00× | 3,550; Sort 0 |
+  | rv100k_u sort-n-5000 q85k plain | Sort 1.15× (4.97 / 4.30 ms) | ordered 1.00× | 3,550; Sort 0 |
+  | rv100k_u sort-n-5000 q496k plain | Sort 3.65× (25.81 / 7.08 ms) | ordered 1.00× | 3,550; Sort 0 |
+  | rv100k_v win-count-5000 q85k plain | Sort/WindowAgg 2.14× (9.34 / 4.36 ms) | count 1.00× | 3,550; Sort 0 |
+  | rv100k_u win-count-5000 q85k plain | Sort/WindowAgg 1.59× (8.74 / 5.48 ms) | count 1.00× | 3,550; Sort 0 |
+  | ag win-correlated-facet plain | per-row Sort/WindowAgg 1.71× (0.950 / 0.555 ms) | per-row WindowAgg 1.00× | 2.0 = ipf(2) per call |
+  | ag win-correlated-facet prepared (no parameter: the plain plan) | 1.70× | 1.00× | as plain |
+
+  The ag rows' time loss comes from the estimate (2 rows; 'a' has 400 matches), but the plan
+  turns on that term, and both conditions hold.
+- Still open at rpc 4:
+  - failing (ii), 8 rows:
+    - ag win-facets-beside-top10 a prepared (1.10×; 1.08× at 1.1);
+    - rv100k_v and rv100k_u win-facet-10 q190 prepared (1.10×, 1.13×; 1.13×, 1.13×);
+    - rv500k_u sort-n-40 q190 prepared (1.11×; 1.11×);
+    - the plain narrow sorts (q7k): rv100k_v and rv100k_u sort-n-1000 (1.30×, 1.29×; 1.34×,
+      1.30×) and rv500k_v and rv500k_u sort-n-5000 (1.35×, 1.28×; 1.25×, 1.25×). The ordered
+      scan is chosen at both rpcs and the Sort is faster.
+  - failing (i), the 26 prepared generic rows listed in "Open losses" above (cause 1).
+- At rpc 1.1 all 22 rows over 1.1× stay open: main-rpc11 6, mid-rpc11 2, limits-rpc11 14 (the
+  narrow plain and prepared q7k sorts; item 3's row).
+- pg/README ("Execution and scale"): a paragraph on the heap's pricing (`index_pages_fetched` at
+  `random_page_cost`), the advice to lower `random_page_cost` on cached or SSD data as
+  Postgres's documentation advises, and the 100,000-row example (rv100k_v sort-n-5000 q496k, 99,249 of 100,000 rows matching: 25.4 ms with the Sort at 4, 8.1 ms with the ordered scan at 1.1).
+
+### Decision 25, item 2: option C behind `bitbm25.enable_generic_order_pushdown` (1041bd4)
+
+- The switch:
+  - a `Userset` bool GUC, off (R3, beside the four `enable_*` switches), registered in
+    `scale.rs`;
+  - README "Execution and scale": the switch table is now five, with its row.
+- What it does on (`plan.rs`, `generic_order_given` and `param_query`): Step 5's C. The
+  unordered scan is not offered when all of these hold:
+  - the ordered path gives the whole `query_pathkeys`;
+  - `query_pathkeys` is `sort_pathkeys`;
+  - there is no GROUP BY and no aggregate;
+  - the relation is the only base relation and has no lateral references;
+  - a `==>` among its restrictions, in an AND or OR, takes its query from a `PARAM_EXTERN` under
+    any RelabelType.
+  The committed version also drops the unordered partial path. Step 5's patch dropped only the
+  serial one, but with `bitbm25.max_parallel_workers` 0 no partial path is planned, so Step 5's
+  numbers stand.
+- Off costs nothing beyond one bool: the switch is read first, so `generic_order_given` and the
+  walk of the restrictions never run.
+- Tests (`plan_tests.rs`, on `fill_sel`'s `s`, generic plans by `force_generic_plan`):
+  - `generic_order_pushdown_off_changes_no_plan`: the switch exists and is off; off, the generic
+    top 1000 by `price` of 'common' has a Sort over the scan, and the count beside a top 1000 by
+    score has a WindowAgg and a Sort; `SET` off gives the same plans.
+  - `generic_order_pushdown_takes_the_pushed_path`: on, both take the pushed order (no Sort;
+    `Sort Keys: price`, `Sort Keys: score DESC`).
+  - `generic_order_pushdown_leaves_plain_and_custom_plans`: four plans are the same on as off:
+    - a literal and a custom (`force_custom_plan`) plan of a top 10 with a default-selectivity
+      residual (`id % 7 = 0`), which sort the unordered scan;
+    - a literal and a custom top 1000 by `price`, which push.
+- Red first, all pg18, filter `generic_order_pushdown`:
+  - R0, before the switch existed (`esd-logs/c-red0-pg18.log`): 3 failed, "unrecognized
+    configuration parameter".
+  - R1, the switch registered with no behaviour (`c-red1-pg18`): `takes_the_pushed_path`
+    failed, the Sort still over the scan; the other two passed.
+  - GREEN (`c-green-pg18`): 3 passed.
+  - Mutation M1, the switch ignored, i.e. always on (`c-mut1-pg18`): `off_changes_no_plan`
+    failed, the generic plan pushed with the switch off.
+  - Mutation M2, no parameter test (`c-mut2-pg18`): `leaves_plain_and_custom_plans` failed, the
+    literal residual top 10 pushed.
+  - `plan.rs` was restored to GREEN after each (`cmp` against the saved copy); runner
+    `esd-work/c-tdd.sh`, log `esd-logs/c-tdd.log`, under `bench.lock`.
+- No existing test changed, so there is no `Ruling:` line.
+- Load note: R0's build (07:30–07:33, 4 jobs) ran while es-d3's knobs run `k-4m` held
+  `bench.lock`, because I started it without checking the lock. I told the lead. Every later
+  heavy job of mine went through `esd-work/locked.sh` (`take_lock.py`, then the command, then
+  release).
+- Planning gate with the switch off: passes (≤1.005 against beb076c).
+  - Run in one turn at `bench.lock`, 08:23–08:28 (`esd-work/c-gate.sh`, `esd-logs/c-gate.log`):
+    - `gate-esd/setup.sh install c 1041bd4`;
+    - `setup.sh data c`;
+    - `ab.py`'s 6 single-user pairs, pg-head (beb076c) against pg-c (1041bd4), on the eleven
+      judged `plan-*` workloads.
+  - Medians, instructions, B/A:
+
+  | workload | B/A |
+  |---|---|
+  | plan-top10-or-clean | 1.0005 |
+  | plan-top10-or-churned | 1.0002 |
+  | plan-top10-and-clean | 1.0002 |
+  | plan-top10-and-churned | 1.0004 |
+  | plan-count-or-clean | 1.0002 |
+  | plan-count-or-churned | 1.0014 |
+  | plan-count-and-clean | 1.0004 |
+  | plan-count-and-churned | 1.0017 |
+  | plan-two-field-order | 1.0007 |
+  | plan-two-field-other | 1.0000 |
+  | plan-sparse | 1.0002 |
+
+- C's numbers for D6, which decides the default: Step 5's table above.
+  - With C on, 47 rows are over 1.1× against 64 with it off.
+  - The asymmetry: at most +0.57 ms absolute on narrow rows (rv500k_u sort-n-5000 q7k, 3.10 →
+    3.67 ms; the narrow prepared sorts 1.26–1.45×). Against that, the broad prepared sorts and
+    windows run about 4× faster (geometric means C/A 0.231 and 0.269; up to 15×, rv500k_v
+    win-count-5000 q496k 264.2 → 17.3 ms).
+  - Its other losses: rv100k_u win-count-5000 q7k 1.13×, rv2k win-facet-10 q496k 1.20–1.22×,
+    ag win-count-1 prepared 1.06–1.08×.
+
+### Decision 25, item 3: rv100k_u win-count-5000 q7k at rpc 1.1 (1.12–1.17×) — open, with its cause
+
+- The row (`esd-work/diag3.py`, `esd-logs/diag3.log`, EXPLAIN (ANALYZE, BUFFERS) at rpc 1.1,
+  pg-head): 1,583 matches, so the LIMIT 5000 returns them all. rv100k_u has no all-visible page
+  (relallvisible 0 of 6,119) and 1,098 pending rows.
+- Chosen in both modes: the count beside the top 5000 over the ordered scan. Plain: 1,622.11
+  against 1,643.48 for the Sort over a WindowAgg over the unordered scan (1.3% apart), 1.07 ms
+  against 0.92 ms (1.17×). Prepared: 576.75 against 578.10, 1.11 against 0.99 ms (1.12×). j3
+  (c2fa63d) chose the Sort in both modes: plain 1,855.31, with the count beside it at 2,077.13
+  (1.02×); prepared 1.01×.
+- Where the time goes (EXPLAIN ANALYZE, plain):
+  - The count's node, its own time, is 0.48 ms on rv100k_u against 0.16 ms on rv100k_v (every
+    page all-visible).
+  - On rv100k_u it searches again: its counters are the child's twice (6 segments, 1,794
+    blocks, 3,166 rows scored against 3, 897 and 1,583). It also fetches every match under the
+    snapshot for visibility (`HeapVisibility::is_visible`: 1,583 fetches, 1,402 buffer hits of
+    its own, all hits).
+  - On rv100k_v its counters equal the child's, with no fetches.
+  - The Sort plan reads the 1,583 rows once.
+- The cost term is `window_count` = `count(e)` − min(`batched(read)` × unseen, `count_heap`).
+  - `count(e)` prices the count's search (segments, posting blocks, postings), the same on both
+    tables.
+  - On a table with no all-visible page, unseen is 1. `count_heap` is 121.2: 96 pages' worth of
+    matches at 1.1 (105.5) plus 1,568 × `cpu_tuple_cost` (15.7). The child's `batched(1568)`
+    is far above it (`index_pages_fetched(1568)` = 1,390 pages), so the whole `count_heap` is
+    credited.
+  - The 1,583 visibility fetches therefore cost nothing in the plan. Postgres's convention
+    agrees for the pages, since they're re-reads `index_pages_fetched` counts once, but not for
+    the fetches' CPU.
+- Why D4 moved it: D4 kept the credit (ruling 23's) and changed only the search constants
+  (c_block 64 → 12 operator costs, c_row 2 → 0.16). The count's search fell with them. The
+  count beside the top k went from 2,077 to 1,622 (−455), the Sort plan from 1,871 to 1,643
+  (−227), and the unpriced fetches now decide a 1.3% margin.
+- Not fixed. The missing term is a per-fetch CPU cost of a count's visibility fetches on pages
+  not all-visible.
+  - The calibration (D4 Steps 2–4) took the count's constants from all-visible runs, so it has
+    no measurement for that term.
+  - Postgres's `cpu_tuple_cost` (15.7 here) wouldn't flip this row (1,637.8 against 1,643.5).
+  - The measured fetch cost is about 0.2 µs, about 0.4 cost units at the calibration's 0.000507
+    ms a unit, and it needs its own calibration run.
+  - It would move every count and window count on tables not all-visible, so the matrices would
+    need rerunning.
+  So it is not a clean fix inside D4's model.
+- Open loss, cause: the count's visibility fetches beside a top k, credited whole against the
+  child's heap and priced at zero; exposed by D4's cheaper search constants.
+
+### Decision 25, item 4: the covering_tests pins stay
+
+- `sorted_fenced`, `facets_beside_top_k`, `window_rescanned_per_outer_row` keep `enable_sort =
+  off`. Decision 12's condition for removing them (the costing picks the faster plan unpinned) is
+  not met at rpc 4: ag win-facets-beside-top10 plain Sort over WindowAgg 1.44×, ag
+  win-correlated-facet 1.71×, the wv sorts now Sorts. With decision 25's bar, ag
+  win-correlated-facet is accepted, but a test's plan can't depend on which rpc it runs at.
