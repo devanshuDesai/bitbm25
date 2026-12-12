@@ -324,9 +324,16 @@ mod tests {
         let (one, one_scan) = (cost("docs_s", "Limit").1, cost("docs_s", "Custom Scan").0);
         // the Limit's share of one scan's run: its ten rows' heap and passes
         let heap_k = one - one_scan;
-        cost("docs_p", "Merge Append");
+        let merge = cost("docs_p", "Merge Append").0;
         let five = cost("docs_p", "Limit").1;
         assert!(heap_k > 0.0 && five - one < 2.0 * heap_k, "five partitions {five}, one table {one} (its ten rows {heap_k}; five heaps would add {})", 4.0 * heap_k);
+        // M-5: the Limit's share of the Merge Append's run (past every partition's first pass) is
+        // the row-weighted mean of the partitions' ten-row heaps, each on its partition's pages,
+        // fewer than the table's: at most one table's ten rows (and the merge's comparisons), and
+        // more than half of them (a model charging two heaps, or prorating each partition's every
+        // match, fails one side)
+        let share = five - merge;
+        assert!(share <= 1.05 * heap_k && share > 0.5 * heap_k, "the Limit's share of the Merge Append {share}, one table's {heap_k}");
     }
 
     /// `got` is a top `k` of `all` by score: `k` rows, none twice, each with its own score in

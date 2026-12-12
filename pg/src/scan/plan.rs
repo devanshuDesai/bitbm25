@@ -727,7 +727,9 @@ pub(crate) unsafe fn set_rel_pathlist(root: *mut pg_sys::PlannerInfo, rel: *mut 
                     p.first = crate::scan::cost::first_refill(&est, p.k_hint);
                 }
             }
-            let cost = crate::scan::cost::row_scan(&est, true, p.k, p.eightfold());
+            // (M-1: under the join limit hint, priced as the same top k alone: each scan row joins
+            // one row, so the Limit above the join takes k/rows of the scan's run, as of its own)
+            let cost = crate::scan::cost::row_scan(&est, true, p.k.max(p.k_hint), p.eightfold());
             add_path(rel, p, &built, pathkeys, (*rel).rows, cost, lateral);
         }
         if partial {
@@ -999,7 +1001,7 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
             }
             let mut tree = tree.clone();
             tree.implied = multi::implied_for(&tree, &m.form, &m.sources);
-            let (startup, total, rows) = crate::scan::cost::multi_cost(root, rel, &tree, &built.leaf_exprs, &m, &indexes, &costs, false);
+            let (startup, total, rows) = crate::scan::cost::multi_cost(root, rel, &tree, &built.leaf_exprs, &m, &indexes, &costs, false, -1);
             warn(|| format!("the ==> predicates combine {}: {}", names.join(", "), match &m.form {
                 Form::Intersect { driving } => format!("intersect driven by {}", driving.iter().map(|&k| names[k as usize].clone()).collect::<Vec<_>>().join(", ")),
                 Form::Union => "union".into(),
@@ -1012,7 +1014,8 @@ unsafe fn multi_paths(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptIn
                 _ => None,
             };
             if let Some((om, keys, key_names, pks)) = ordered {
-                let (startup, total, rows) = crate::scan::cost::multi_cost(root, rel, &tree, &built.leaf_exprs, &om, &indexes, &costs, true);
+                let k = if lateral.is_null() { limit_hint(root, &pks) } else { -1 };
+                let (startup, total, rows) = crate::scan::cost::multi_cost(root, rel, &tree, &built.leaf_exprs, &om, &indexes, &costs, true, k);
                 add_path_with(rel, Private { keys, key_names, tree: tree.clone(), multi: Some(om), ..base.clone() }, &built, pks, rows, (startup, total), lateral, &children);
             }
             add_path_with(rel, Private { tree, multi: Some(m), ..base.clone() }, &built, std::ptr::null_mut(), rows, (startup, total), lateral, &children);

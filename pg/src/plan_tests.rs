@@ -240,6 +240,43 @@ mod tests {
         assert!(plan.contains("Custom Scan (bitbm25)") && plan.contains("Sort Keys: price") && plan.contains("Limit Hint: 5"), "{plan}");
     }
 
+    /// M-2: a filter-only ordered scan (no `==>`) is added beside Postgres's paths, so a btree on its
+    /// order column is a competitor with the same pathkeys, priced with Postgres's proration where
+    /// the ordered scan is scaled by Y. Under a LIMIT Postgres keeps a path whose startup is cheaper
+    /// (`consider_startup`), and a Limit's cost is a convex mix of startup and total, so `add_path`
+    /// drops a path only when the other is cheaper under every LIMIT: the plan is the cheaper of the
+    /// two after the Limit. Three copies of one table (each sampled whole by ANALYZE): with the
+    /// bitbm25 index only, the btree only, and both; with both, the plan costs the lesser of the
+    /// other two for each category and LIMIT, and each of the two plans is the cheaper somewhere.
+    #[pg_test]
+    fn filter_only_order_beside_a_btree() {
+        for t in ["cb", "ct", "cd"] {
+            Spi::run(&format!(
+                "CREATE TABLE {t} (id int, cat int, price int, body text);
+                 INSERT INTO {t} SELECT g, CASE WHEN g % 1000 = 0 THEN 1 ELSE 2 + g % 2 END, (g * 7919) % 10007, 'x' FROM generate_series(1, 20000) g"
+            ))
+            .unwrap();
+        }
+        Spi::run(
+            "CREATE INDEX cb_idx ON cb USING bitbm25 (body, cat, price) WITH (tokenizer = 'whitespace');
+             CREATE INDEX cd_idx ON cd USING bitbm25 (body, cat, price) WITH (tokenizer = 'whitespace');
+             CREATE INDEX ct_price ON ct (price); CREATE INDEX cd_price ON cd (price);
+             ANALYZE cb, ct, cd",
+        )
+        .unwrap();
+        let (mut ours, mut btree) = (false, false);
+        // a category of 20 rows and one of 10,000, at each LIMIT
+        for (cat, k) in [1, 2].into_iter().flat_map(|c| [1, 10, 100].map(|k| (c, k))) {
+            let q = |t: &str| format!("SELECT id FROM {t} WHERE cat = {cat} ORDER BY price LIMIT {k}");
+            let (b, t, d) = (costs(&q("cb"), "Limit").1, costs(&q("ct"), "Limit").1, costs(&q("cd"), "Limit").1);
+            let plan = explain_lines(&q("cd")).join("\n");
+            assert!((d - b.min(t)).abs() <= 0.01, "cat {cat}, LIMIT {k}: both indexes {d}, bitbm25 alone {b}, the btree alone {t}: {plan}");
+            ours |= b < t && plan.contains("Sort Keys: price");
+            btree |= t < b && plan.contains("Index Scan using cd_price");
+        }
+        assert!(ours && btree, "each plan the cheaper at some LIMIT: ordered bitbm25 {ours}, btree {btree}");
+    }
+
     #[pg_test]
     fn count_cheaper_than_scan_plus_agg() {
         fill_sel();
@@ -267,16 +304,56 @@ mod tests {
         assert!(generic > 0, "a prepared top-k settles on its cached plan, as a btree one does");
     }
 
+    /// (startup, total) of the first plan line containing `node`.
+    fn costs(sql: &str, node: &str) -> (f64, f64) {
+        let lines = explain_lines(sql);
+        let l = lines.iter().find(|l| l.contains(node)).unwrap_or_else(|| panic!("no {node} in {lines:?}"));
+        let c = l[l.find("cost=").unwrap() + 5..].split(' ').next().unwrap();
+        let (a, b) = c.split_once("..").unwrap();
+        (a.parse().unwrap(), b.parse().unwrap())
+    }
+
+    /// What a Limit of `k` rows takes of the bitbm25 scan's run past its startup: k over the scan's
+    /// rows of it (`adjust_limit_rows_costs`), from the scan's own line (a Result between them
+    /// adds its own per-row costs).
+    fn scan_share(sql: &str, k: f64) -> f64 {
+        let lines = explain_lines(sql);
+        let l = lines.iter().find(|l| l.contains("Custom Scan (bitbm25)")).unwrap_or_else(|| panic!("no scan in {lines:?}"));
+        let c = &l[l.find("cost=").unwrap() + 5..];
+        let (a, b) = c.split(' ').next().unwrap().split_once("..").unwrap();
+        let rows: f64 = c[c.find("rows=").unwrap() + 5..].split(' ').next().unwrap().parse().unwrap();
+        (b.parse::<f64>().unwrap() - a.parse::<f64>().unwrap()) * (k / rows).min(1.0)
+    }
+
     /// An ordered scan's heap under LIMIT k is its k rows' pages, whatever the matches past them (D4:
-    /// the calibration's top 10s read 10 heap pages at every count of matches, 94 to 305,043), so a
-    /// top k costs no less as more rows match.
+    /// the calibration's top 10s read 10 heap pages at every count of matches, 94 to 305,043). With
+    /// no residual the Limit's share of the run is those ten rows' heap and tuples, the same for 10,
+    /// 5,000 and 10,000 matches, while the search before the first row (the startup) grows with them.
+    /// Prorating every match's heap (k/rows of it) would shrink the share as matches grow, and
+    /// charging every match's heap would grow it (M-5: the search alone can't pass this).
     #[pg_test]
-    fn top_k_cost_grows_with_matches() {
+    fn top_k_heap_is_k_rows_whatever_the_matches() {
         fill_sel();
         Spi::run("SET LOCAL enable_sort = off").unwrap();
-        let cost = |q: &str| node_estimate(&format!("SELECT id FROM s WHERE body ==> '{q}' ORDER BY bitbm25.score(ctid) DESC LIMIT 10"), "Limit").1;
-        let (rare, common, both) = (cost("rare"), cost("common"), cost("common OR other"));
-        assert!(rare <= common && common <= both, "10, 5,000 and 10,000 matches: {rare}, {common}, {both}");
+        let sql = |q: &str| format!("SELECT id FROM s WHERE body ==> '{q}' ORDER BY bitbm25.score(ctid) DESC LIMIT 10");
+        let [rare, common, both] = ["rare", "common", "common OR other"].map(|q| (costs(&sql(q), "Custom Scan").0, scan_share(&sql(q), 10.0)));
+        assert!(rare.0 < common.0 && common.0 < both.0, "the search grows: startups {}, {}, {}", rare.0, common.0, both.0);
+        let same = |a: f64, b: f64| (a - b).abs() <= 0.02;
+        assert!(rare.1 > 0.0 && same(rare.1, common.1) && same(common.1, both.1), "10, 5,000 and 10,000 matches: the Limit's share {}, {}, {}", rare.1, common.1, both.1);
+    }
+
+    /// I-2: with a residual, an ordered top k pays its k returned rows' heap whole, and the matches the
+    /// residual rejects on the way are prorated as Postgres prorates an index scan's (their share of
+    /// every match's heap). `id % 7 = 0` takes Postgres's default selectivity (0.005), so the top 10
+    /// of 'common' (5,000 matches) expects to read 2,000: its share is above a top 10's with no
+    /// residual and below a top 2,000's, which pays 2,000 rows' heap whole.
+    #[pg_test]
+    fn top_k_heap_prorates_rejected_rows() {
+        fill_sel();
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
+        let top = |w: &str, k: u32| scan_share(&format!("SELECT id FROM s WHERE body ==> 'common'{w} ORDER BY bitbm25.score(ctid) DESC LIMIT {k}"), k as f64);
+        let (residual, top10, top2000) = (top(" AND id % 7 = 0", 10), top("", 10), top("", 2000));
+        assert!(top10 < residual && residual < 0.75 * top2000, "the residual's top 10 {residual}, a top 10 {top10}, a top 2,000 {top2000}");
     }
 
     /// The lead's condition 1 on the top-k heap (D4): the ordered scan's run is k rows' work scaled
@@ -312,6 +389,55 @@ mod tests {
         let limit = |tail: &str| node_estimate(&format!("SELECT id FROM s WHERE body ==> 'common' ORDER BY bitbm25.score(ctid) DESC {tail}"), "Limit").1;
         let (offset, plain) = (limit("LIMIT 10 OFFSET 90"), limit("LIMIT 100"));
         assert!((offset - plain).abs() <= 0.01 * offset.max(plain), "LIMIT 10 OFFSET 90: {offset}, LIMIT 100: {plain}");
+    }
+
+    /// M-5: `limit_hint`'s other gates leave the ordered scan unscaled, costing what it costs with no
+    /// LIMIT: WITH TIES (rows past the k-th tied with it are returned too).
+    #[pg_test]
+    fn top_k_unscaled_with_ties() {
+        fill_sel();
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
+        let scan = |tail: &str| costs(&format!("SELECT id FROM s WHERE body ==> 'common' ORDER BY bitbm25.score(ctid) DESC {tail}"), "Custom Scan");
+        assert_eq!(scan("FETCH FIRST 10 ROWS WITH TIES"), scan(""));
+    }
+
+    /// M-5: a generic `LIMIT 10 OFFSET $1` is no known k (Postgres's limit_tuples is unknown, though
+    /// the LIMIT is a constant): the scan costs what it costs with no LIMIT.
+    #[pg_test]
+    fn top_k_unscaled_with_a_generic_offset() {
+        fill_sel();
+        let order = "ORDER BY bitbm25.score(ctid) DESC";
+        Spi::run(&format!(
+            "SET LOCAL enable_sort = off; SET LOCAL plan_cache_mode = force_generic_plan;
+             PREPARE off1(int) AS SELECT id FROM s WHERE body ==> 'common' {order} LIMIT 10 OFFSET $1"
+        ))
+        .unwrap();
+        assert_eq!(costs("EXECUTE off1(5)", "Custom Scan"), costs(&format!("SELECT id FROM s WHERE body ==> 'common' {order}"), "Custom Scan"));
+    }
+
+    /// M-5: row locks (`FOR UPDATE`, a LockRows above the scan) leave the scan unscaled.
+    #[pg_test]
+    fn top_k_unscaled_with_row_locks() {
+        fill_sel();
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
+        let scan = |tail: &str| costs(&format!("SELECT id FROM s WHERE body ==> 'common' ORDER BY bitbm25.score(ctid) DESC {tail}"), "Custom Scan");
+        assert_eq!(scan("LIMIT 10 FOR UPDATE"), scan(""));
+    }
+
+    /// M-5: a window's count beside an ordered top k (`window_count`) is credited the heap its child
+    /// is charged, the k rows' (on a table with no all-visible page the count reads every match's
+    /// page, the child's among them): the plain count's cost less the window count's own is that top
+    /// 10's heap, not every match's.
+    #[pg_test]
+    fn window_count_credits_the_k_rows_heap() {
+        fill_sel();
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
+        let plain = costs("SELECT count(*) FROM s WHERE body ==> 'common'", "bitbm25 count").1;
+        let win = "SELECT id, count(*) OVER () FROM s WHERE body ==> 'common' ORDER BY bitbm25.score(ctid) DESC LIMIT 10";
+        let own = costs(win, "bitbm25 count").1 - costs(win, "Custom Scan (bitbm25)").1;
+        // a top 10's share less its ten tuples (cpu_tuple_cost each): its heap
+        let heap = scan_share("SELECT id FROM s WHERE body ==> 'common' ORDER BY bitbm25.score(ctid) DESC LIMIT 10", 10.0) - 0.1;
+        assert!((plain - own - heap).abs() <= 0.05, "credited {}, the top 10's heap {heap} (plain count {plain}, the window's count {own})", plain - own);
     }
 
     /// Whether a plan has a `node` node (EXPLAIN's text form: its name, then its costs).

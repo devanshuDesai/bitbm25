@@ -1499,6 +1499,33 @@ mod tests {
         }
     }
 
+    /// (startup, total) of the first plan line of `sql` holding `node`.
+    fn node_costs(sql: &str, node: &str) -> (f64, f64) {
+        let lines: Vec<String> = Spi::connect(|c| c.select(&format!("EXPLAIN {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
+        let l = lines.iter().find(|l| l.contains(node)).unwrap_or_else(|| panic!("no {node}: {lines:?}"));
+        let (a, b) = l[l.find("cost=").unwrap() + 5..].split(' ').next().unwrap().split_once("..").unwrap();
+        (a.parse().unwrap(), b.parse().unwrap())
+    }
+
+    /// M-1: a multi-index ordered plan (NRA here) is priced as one index's top k is (D4's Y): under
+    /// LIMIT k its run holds its k rows' heap and the passes they take, scaled by rows/k, so the
+    /// Limit's share of it (the Limit's total less the scan's startup) is the same for a narrow and a
+    /// broad intersection. Postgres's proration (k/rows of every candidate's heap) would shrink it as
+    /// the candidates grow.
+    #[pg_test]
+    fn multi_top_k_heap_is_k_rows() {
+        multi_tables();
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
+        let share = |w: &str| {
+            let q = format!("SELECT id FROM m WHERE {w} ORDER BY bitbm25.score(ctid) DESC LIMIT 10");
+            let e = explain(&q);
+            assert!(e.contains("Combine: intersect") && e.contains("Sort Keys: score DESC") && !sorted_above(&e), "{q}: {e}");
+            node_costs(&q, "Limit").1 - node_costs(&q, "Custom Scan").0
+        };
+        let (narrow, broad) = (share("title ==> 'w1' AND body ==> 'w2'"), share("title ==> 'w1 OR w2 OR w3' AND body ==> 'w0 OR w1 OR w2'"));
+        assert!(narrow > 1.0 && (narrow - broad).abs() <= 0.02, "the Limit's share: narrow {narrow}, broad {broad}");
+    }
+
     #[pg_test]
     fn nra_equals_exhaustive() {
         top_k_equals_exhaustive("AND", "intersect");

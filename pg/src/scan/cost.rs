@@ -536,9 +536,10 @@ pub(crate) unsafe fn source_selectivity(root: *mut pg_sys::PlannerInfo, rel: *mu
 /// `c_bitmap_row()` per row), the candidates' heap fetches (counted once; in heap order unless
 /// the plan is ordered), and each probed leaf's `c_probe()` per candidate;
 /// candidates multiply the driving selectivities (intersect) or add them, capped at the table's
-/// rows (union). Collected before the first row: startup = total.
+/// rows (union). Collected before the first row: startup = total. An ordered plan under LIMIT +
+/// OFFSET `k` (`limit_hint`'s; -1 none) is priced as one index's ordered scan is (`row_scan`, M-1).
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn multi_cost(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, tree: &crate::scan::pred::Tree, leaf_exprs: &[*mut pg_sys::Node], plan: &crate::scan::multi::MultiPlan, indexes: &[*mut pg_sys::IndexOptInfo], costs: &[(f64, f64)], ordered: bool) -> (f64, f64, f64) {
+pub(crate) unsafe fn multi_cost(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys::RelOptInfo, tree: &crate::scan::pred::Tree, leaf_exprs: &[*mut pg_sys::Node], plan: &crate::scan::multi::MultiPlan, indexes: &[*mut pg_sys::IndexOptInfo], costs: &[(f64, f64)], ordered: bool, k: i64) -> (f64, f64, f64) {
     use crate::scan::multi::Form;
     // SAFETY: the planner's structures and cost GUCs.
     unsafe {
@@ -581,13 +582,25 @@ pub(crate) unsafe fn multi_cost(root: *mut pg_sys::PlannerInfo, rel: *mut pg_sys
             let total = search + heap_in_order(cand, (*rel).pages as f64) + cand * (pg_sys::cpu_tuple_cost + c_probe() * probed as f64);
             return (total, total, (*rel).rows.clamp(1.0, cand));
         }
-        let heap = pg_sys::index_pages_fetched(cand, (*rel).pages, (*rel).pages as f64, root) * pg_sys::random_page_cost + cand * pg_sys::cpu_tuple_cost;
-        // an ordered plan (Task 19) streams: its first row after one ranked pass of each stream
-        // (a LIMIT pays a fraction of the rest); reading every row takes a pass per refill (the
-        // cursor's batch grows 8x), and a TA probes each row seen in the other streams
-        let passes = 1.0 + (cand / 10.0).max(1.0).log(8.0).ceil();
-        let ta = if matches!(plan.form, Form::Union) { cand * c_probe() * tree.leaves.iter().filter(|l| l.in_tree).count() as f64 } else { 0.0 };
-        (search, search * passes + heap + cand * c_probe() * probed as f64 + ta, (*rel).rows.clamp(1.0, cand))
+        let rows = (*rel).rows.clamp(1.0, cand);
+        let heap = |n: f64| pg_sys::index_pages_fetched(n, (*rel).pages, (*rel).pages as f64, root) * pg_sys::random_page_cost;
+        // an ordered plan (Task 19) streams: its first row after one ranked pass of each stream;
+        // reading its rows takes a pass per refill (the cursor's batch grows 8x from 10), and a
+        // TA probes each row seen in the other streams. Under LIMIT + OFFSET k, as `row_scan`:
+        // the run holds the passes, probes and heap of the candidates read for k rows to pass
+        // the residual quals, the rows returned whole and the rejected ones prorated, scaled by
+        // rows/k, so a Limit's share of them is whole
+        let (read, share, fetched) = if k > 0 {
+            // (both rounded as Postgres rounds rows: with no residual, read is k)
+            let read = (k as f64 * cand.round_ties_even().max(1.0) / rows.round_ties_even().max(1.0)).min(cand);
+            let returned = (k as f64).min(rows).min(read);
+            (read, (k as f64 / rows).min(1.0), heap(read).min(heap(returned) + (read - returned).max(0.0) / cand * heap(cand)))
+        } else {
+            (cand, 1.0, heap(cand))
+        };
+        let passes = 1.0 + (read / 10.0).max(1.0).log(8.0).ceil();
+        let ta = if matches!(plan.form, Form::Union) { read * c_probe() * tree.leaves.iter().filter(|l| l.in_tree).count() as f64 } else { 0.0 };
+        (search, search + (search * (passes - 1.0) + fetched + read * c_probe() * probed as f64 + ta) / share + cand * pg_sys::cpu_tuple_cost, rows)
     }
 }
 
@@ -757,7 +770,13 @@ pub(crate) fn passes(rows: f64, first: f64, growth: f64) -> f64 {
 /// doubling, and the first k rows share no pages with the matches past them (D4's calibration: its
 /// top 10s read 10 heap pages at every count of matches, 94 to 305,043), where k/rows of every
 /// match's heap credits them the pages those matches share. So the run holds the passes and the
-/// heap k rows make (reading `bounded_rows`), scaled by rows/k, so a Limit's share of them is whole.
+/// heap k rows make (reading `bounded_rows`), scaled by rows/k, so a Limit's share of them is whole
+/// (the rows the residual quals reject on the way prorated: `ordered_heap`). That total is above
+/// what Postgres's convention gives a path with the same pathkeys (a btree on the order column
+/// beside a filter-only scan, which `add_path` compares with it unprorated), but under a LIMIT
+/// Postgres keeps a path whose startup is cheaper (`consider_startup`), and a Limit's cost is a
+/// convex mix of startup and total, so a path is dropped only where the other is the cheaper under
+/// every LIMIT (M-2; `filter_only_order_beside_a_btree`).
 pub(crate) fn row_scan(e: &Estimate, ordered: bool, k: i64, eightfold: bool) -> (f64, f64) {
     // SAFETY: a plain read of the planner's cost GUC.
     let cpu_tuple = unsafe { pg_sys::cpu_tuple_cost };
@@ -772,7 +791,21 @@ pub(crate) fn row_scan(e: &Estimate, ordered: bool, k: i64, eightfold: bool) -> 
     // one only for queries reading under 0.005 of the rows' postings
     let (read, refill) = if k > 0 { (bounded_rows(e, k), first_refill(e, k) as f64) } else { (e.matches, 10.0) };
     let searches = search * (passes(read, refill, if eightfold { 8.0 } else { 2.0 }) - 1.0);
-    (startup, startup + (searches + batched(e, read)) / limit_share(e, k) + e.matches * cpu_tuple)
+    (startup, startup + (searches + ordered_heap(e, k, read)) / limit_share(e, k) + e.matches * cpu_tuple)
+}
+
+/// The heap an ordered scan reading `read` rows is charged (I-2): with no LIMIT, every row's
+/// batches (`batched`); under LIMIT + OFFSET k, the rows it returns (at most k) whole, and the
+/// rows its residual quals reject on the way each its share of every match's heap, as Postgres
+/// prorates an index scan's (rows at Postgres's default selectivity, 0.005 for an equality, would
+/// otherwise price a top 10 as 2,000 rows' reads). With no residual, the k rows' batches; never
+/// more than `read` rows'.
+fn ordered_heap(e: &Estimate, k: i64, read: f64) -> f64 {
+    if k <= 0 {
+        return batched(e, read);
+    }
+    let returned = (k as f64).min(e.rows).min(read);
+    batched(e, read).min(batched(e, returned) + (read - returned).max(0.0) / e.matches.max(1.0) * batched(e, e.matches))
 }
 
 /// Postgres's parallel divisor (`get_parallel_divisor`): the workers, and the leader's share of the
@@ -801,7 +834,7 @@ pub(crate) fn partial_row_scan(e: &Estimate, ordered: bool, k: i64, eightfold: b
     let (read, refill) = if k > 0 { (bounded_rows(e, k), first_refill(e, k) as f64) } else { (e.matches, 10.0) };
     let searches = search * (passes(read, refill, if eightfold { 8.0 } else { 2.0 }) - 1.0);
     let startup = open + search;
-    (startup, startup + (searches + batched(e, read)) / limit_share(e, k) + e.matches * cpu_tuple / d, rows)
+    (startup, startup + (searches + ordered_heap(e, k, read)) / limit_share(e, k) + e.matches * cpu_tuple / d, rows)
 }
 
 /// (startup, total, rows) of one participant of a parallel matcher scan with `workers` workers:
@@ -867,7 +900,7 @@ pub(crate) fn window_count(e: &Estimate, rel: *mut pg_sys::RelOptInfo, k: i64) -
     // SAFETY: the planner's relation.
     let (heap, unseen) = unsafe { (count_heap(e, rel), 1.0 - (*rel).allvisfrac) };
     let read = if k > 0 { bounded_rows(e, k) } else { e.matches };
-    count(e, rel) - (batched(e, read) * unseen).min(heap)
+    count(e, rel) - (ordered_heap(e, k, read) * unseen).min(heap)
 }
 
 /// The cost of a matcher scan: a sequential scan's pages, and every row's analysis.

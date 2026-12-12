@@ -80,9 +80,8 @@ mod tests {
     #[pg_test]
     fn ordered_with_filter() {
         fill(10_000);
-        // the ordered scan's ranking and tie order are what's checked; at random_page_cost 4 the
-        // Sort over the unordered scan prices below it here (D4's ledger: a pricing loss, 4x slower)
-        Spi::run("SET LOCAL enable_sort = off").unwrap();
+        // the ordered scan's ranking and tie order, its default plan (unpinned since the review's
+        // I-2: `default_selectivity_residual_keeps_the_ordered_top_k`)
         let q = "t1 OR t2";
         let got = run(&format!("SELECT ctid, bitbm25.score(ctid) AS score FROM t WHERE body ==> '{q}' AND id % 7 = 0 ORDER BY bitbm25.score(ctid) DESC LIMIT 10"));
         let ids: std::collections::HashSet<u64> = Spi::connect(|c| {
@@ -93,6 +92,18 @@ mod tests {
         });
         let want: Vec<(u64, f64)> = oracle(q).into_iter().filter(|w| ids.contains(&w.0)).collect();
         bitbm25::oracle::check_ranking(&got, &want, 10).unwrap();
+    }
+
+    /// I-2, D4's ledger row (`small-y`): this top 10's residual `id % 7 = 0` takes Postgres's default
+    /// selectivity, 0.005 (it passes 0.142), so the matches before the top 10 were priced as about
+    /// 2,000 rows' random reads at random_page_cost 4, and the Sort over the unordered scan was chosen
+    /// though it ran 4.06x slower (1.14 against 0.28 ms; the ordered scan fetched 72 rows). Charging
+    /// the ten rows returned whole and prorating the rest, the plan is the ordered scan.
+    #[pg_test]
+    fn default_selectivity_residual_keeps_the_ordered_top_k() {
+        fill(10_000);
+        let plan = Spi::connect(|c| c.select("EXPLAIN SELECT ctid FROM t WHERE body ==> 't1 OR t2' AND id % 7 = 0 ORDER BY bitbm25.score(ctid) DESC LIMIT 10", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"));
+        assert!(!plan.contains("Sort  (") && plan.contains("Sort Keys: score DESC"), "{plan}");
     }
 
     /// The scan's rows are the relation's, after every restriction (Postgres's base-relation
