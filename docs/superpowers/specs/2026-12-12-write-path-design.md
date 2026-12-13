@@ -189,6 +189,19 @@ flushes inline, and over 4× inserters wait. Design 1 makes a flush mostly decod
 gate picks the threshold's default from {1, 2, 4, 8} MB, choosing the largest that meets G2, since
 larger units mean fewer segments.
 
+**No inserter waits in the lock queue on a lock a VACUUM holds.** Today the inserter past 4× waits
+for the structure lock with a blocking `LockPage`, and an autovacuum worker's `ambulkdelete` holds
+that lock for its whole exclusion pass. Past `deadlock_timeout` the deadlock check finds the
+inserter blocked by an autovacuum worker and cancels the worker (`ProcSleep`), which loses its heap
+pass. D3's second review found this; it predates D3. The same rule fixed D3's cache-file builder
+lock.
+- The 4× wait becomes a loop: `ConditionalLockPage`, and if the lock is busy, `WaitLatch` for
+  10 ms under a wait event of its own, then `CHECK_FOR_INTERRUPTS`. VACUUM's heap truncation
+  polls for its lock the same way (`lazy_truncate_heap`).
+- Cancel and `statement_timeout` still end the wait. `lock_timeout` does not apply, and the wait
+  shows in `pg_stat_activity` under its wait event, not in `pg_locks`. The README says so.
+- Inserters only ever try the merge lock (below), so it adds no such wait.
+
 **One capped merge per statement.** With the index option `merge_on_insert` on (§6), a statement
 whose own inserts flushed does one merge at its end, in `aminsertcleanup`. PG17 and PG18 both call
 it once per statement per index. A per-backend flag, set in `maybe_flush` and cleared there,
@@ -320,6 +333,10 @@ to `merge_on_insert = on`, and `manual` to `off`. VACUUM still merges in every m
   - an inserter merge raced against an `ambulkdelete` whose rows it covered.
   - The last also runs with the lock removed (a mutation), to show `ReplaceSegments`'s input
     check refuses the swap and the excluded TIDs never come back.
+- **No autovacuum cancel:** an autovacuum worker parked inside `ambulkdelete` with
+  `deadlock_timeout` at 20 ms, and an inserter past 4× waiting on it. No "canceling autovacuum
+  task" is logged, the worker finishes its VACUUM, and the inserter then flushes. This follows
+  t/048 (c)'s form.
 - **Upgrade:** an index with raw entries, upgraded with the option on, reads mixed lists exactly.
   The previous release's binary errors on a flagged record.
 - **Standby:** a streaming standby answers exactly through flushes and inserter merges, with
@@ -336,8 +353,8 @@ to `merge_on_insert = on`, and `manual` to `off`. VACUUM still merges in every m
 
 ## 9. Calls made after the builder check
 
-A reviewer read this design as its builder would. These four answers are the author's calls, not
-decisions from the user:
+A reviewer read this design as its builder would. These answers are the author's calls, not
+decisions from the user. The fifth came later, from D3's second review:
 1. **Exclusions and the merge lock.** `ambulkdelete` takes the merge lock, and `ReplaceSegments`
    re-checks its inputs' exclusions (§4.3). Without both, an inserter merge racing a bulk delete
    could return freed TIDs.
@@ -349,6 +366,10 @@ decisions from the user:
 4. **Counters are per backend and process-local**, as `backend_flushes` is, with the segment
    count read from the manifest. A cross-backend count would need shared memory, and a durable one
    would need new metapage fields. The anti-goals rule out both.
+5. **The 4× wait polls instead of queueing** (§4.3), so no inserter cancels an autovacuum worker.
+   The cost: `lock_timeout` no longer bounds that wait. The other fix, shortening how long
+   `ambulkdelete` holds the structure lock, is left for later because it changes the exclusion
+   pass.
 
 ## 10. Left to the builder
 
