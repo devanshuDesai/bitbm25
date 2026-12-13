@@ -372,7 +372,9 @@ the manifest, pending entries by their own CRC); stamps are the reuse check.
     under it and publish them before releasing it, so such a file is retired or orphaned by a
     publication that crashed), temporary files whose pid is no longer running or that were made
     before the server started, and directories whose relfilenumber or incarnation no longer exists.
-    A sweep never fails the query that ran it: its errors are logged.
+    A sweep never fails the query that ran it: its errors are logged. A cancel or a
+    `statement_timeout` that arrives during it still ends the query, as PL/pgSQL's `WHEN OTHERS`
+    never catches one (nor an assertion failure).
   - A backend that still needs a removed file rebuilds it.
 - Cache files are neither WAL-logged nor meaningfully backed up. A base backup copies them, which is
   harmless given the stamp file, and missing ones are rebuilt. Disk use is index pages plus cache,

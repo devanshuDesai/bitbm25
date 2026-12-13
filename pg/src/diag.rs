@@ -581,23 +581,23 @@ pub(crate) fn can_catch() -> bool {
 /// internal subtransaction that is rolled back if it fails, as PL/pgSQL runs a block with an
 /// EXCEPTION clause (`exec_stmt_block`): whatever `f` held when it failed (LWLocks, buffer pins and
 /// their I/O, heavyweight locks it took, memory) is released by that abort, never leaked into the
-/// caller. For work that must not fail the statement that runs it: the cache's sweep, the
-/// registration of its wait events. Where it can't run (`can_catch`), `f` doesn't (Err).
+/// caller. As `WHEN OTHERS` (`exception_matches_conditions`), it doesn't keep a cancel or a
+/// `statement_timeout` (57014) or an assertion failure (P0004): those are raised again once the
+/// subtransaction is rolled back, so they end the statement as they would have (review round 2,
+/// m1). For work that must not fail the statement that runs it: the cache's sweep, the registration
+/// of its wait events. Where it can't run (`can_catch`), `f` doesn't (Err).
 pub(crate) fn catching<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    use pg_sys::panic::CaughtError;
     if !can_catch() {
         return Err("not where a subtransaction can run".into());
     }
     // SAFETY: the subtransaction is begun and ended here, and the caller's memory context and
     // resource owner restored after it, as `exec_stmt_block` does.
-    unsafe {
+    let r = unsafe {
         let (context, owner) = (pg_sys::CurrentMemoryContext, pg_sys::CurrentResourceOwner);
         pg_sys::BeginInternalSubTransaction(std::ptr::null());
         pg_sys::MemoryContextSwitchTo(context);
-        let r = pg_sys::PgTryBuilder::new(std::panic::AssertUnwindSafe(|| Ok(f())))
-            .catch_others(|e| match e {
-                pg_sys::panic::CaughtError::PostgresError(r) | pg_sys::panic::CaughtError::ErrorReport(r) | pg_sys::panic::CaughtError::RustPanic { ereport: r, .. } => Err(r.message().to_string()),
-            })
-            .execute();
+        let r = pg_sys::PgTryBuilder::new(std::panic::AssertUnwindSafe(|| Ok(f()))).catch_others(Err).execute();
         match r {
             Ok(_) => pg_sys::ReleaseCurrentSubTransaction(),
             Err(_) => pg_sys::RollbackAndReleaseCurrentSubTransaction(),
@@ -605,7 +605,14 @@ pub(crate) fn catching<T>(f: impl FnOnce() -> T) -> Result<T, String> {
         pg_sys::MemoryContextSwitchTo(context);
         pg_sys::CurrentResourceOwner = owner;
         r
-    }
+    };
+    r.map_err(|e| {
+        let (CaughtError::PostgresError(report) | CaughtError::ErrorReport(report) | CaughtError::RustPanic { ereport: report, .. }) = &e;
+        match report.sql_error_code() {
+            PgSqlErrorCode::ERRCODE_QUERY_CANCELED | PgSqlErrorCode::ERRCODE_ASSERT_FAILURE => e.rethrow(),
+            _ => report.message().to_string(),
+        }
+    })
 }
 
 /// The engine's interrupt check, called on the backend's own thread (the engine promises that for

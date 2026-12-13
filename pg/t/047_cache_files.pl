@@ -263,6 +263,22 @@ ok(-e $fake, '(b) (the unlisted file waits for the next sweep)');
 $sql->(q{SELECT bitbm25.test_sweep('u_idx'::regclass)});
 ok(!-e $fake, '(b) which removes it');
 
+# a cancel that arrives during a sweep cancels the query that ran it, as PL/pgSQL's WHEN OTHERS
+# never catches one (D3 review round 2, m1)
+open($fh, '>', $fake) or die "$fake: $!";
+close($fh);
+$sw = $node->background_psql('postgres', on_error_stop => 0);
+my $swpid = $sw->query_safe('SELECT pg_backend_pid()');
+$sw->query_safe(q{SELECT injection_points_set_local(); SELECT injection_points_attach('bitbm25-sweep-reread', 'wait')});
+$sw->query_until(qr/started/, "\\echo started\n$uq;\n");
+$node->wait_for_event('client backend', 'bitbm25-sweep-reread');
+$sql->("SELECT pg_cancel_backend($swpid)");
+my ($cancelled, undef, $sw_err) = finish($sw);
+like($sw_err, qr/canceling statement due to user request/, '(b) a cancel during the sweep cancels the query');
+is($cancelled, undef, '(b) which answers nothing');
+$sql->(q{SELECT bitbm25.test_sweep('u_idx'::regclass)});
+ok(!-e $fake, '(b) (the next sweep removes the unlisted file)');
+
 # ---- (c) a publication that crashed after writing its file ----
 my $tq = q{SELECT bitbm25.test_search('t_idx'::regclass, 'w1 OR flushed OR w3', 20)};
 my $twant = $sql->($tq);

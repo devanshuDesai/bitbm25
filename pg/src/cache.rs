@@ -740,7 +740,8 @@ fn relfilenumber_in_use(spc: pg_sys::Oid, relnum: u32) -> bool {
 /// (`relfilenumber_in_use`). At most once a minute per backend unless forced. Best effort, and
 /// never an error of the statement that ran it (review M5): it runs in an internal subtransaction
 /// (`diag::catching`), and whatever fails (a file system error, a lock or catalog read refused, a
-/// standby's recovery conflict) is logged and waits for the next sweep.
+/// standby's recovery conflict) is logged and waits for the next sweep. A cancel or a
+/// `statement_timeout` that arrives during it still ends the statement (`catching` raises it again).
 pub(crate) fn sweep(rel: &PgRelation, incarnation: u64, keep: &[PathBuf], force: bool) {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
