@@ -2405,10 +2405,16 @@ tap.sh, copied from esc-work with the worktree and log paths changed) and
   - add_path's dominance check (es-d2's finding above): Postgres compares the ordered path's
     unprorated total only against paths with the same pathkeys. Under LIMIT, `consider_startup`
     keeps a path whose startup is cheaper, and `add_partial_path` keeps a costlier path with better
-    pathkeys. Only bitbm25's own ordered variants share the score pathkeys (`set_rel_pathlist`
-    empties the relation's path lists before adding its own), so no fix is needed. Cost if wrong:
-    a same-pathkeys competitor without the LIMIT's proration would win. If one turns up, it gets a
-    test and is reported.
+    pathkeys. ~~Only bitbm25's own ordered variants share the score pathkeys (`set_rel_pathlist`
+    empties the relation's path lists before adding its own), so no fix is needed.~~ Corrected
+    after D4's review (M-2): that premise is false. Filter-only paths (no `==>`) are added beside
+    Postgres's own, so a btree on the order column shares their pathkeys unprorated. No fix is
+    needed for another reason. Under a LIMIT, `consider_startup` is set (`tuple_fraction > 0`),
+    and `add_path` drops a path only when another beats it on both startup and total (rows
+    equal). A Limit's cost is a convex mix of the two, so a dropped path loses under every LIMIT.
+    The partial lists have no same-pathkeys competitor. Test:
+    `filter_only_order_beside_a_btree`. Cost if wrong: a same-pathkeys competitor without the
+    LIMIT's proration would win. If one turns up, it gets a test and is reported.
   - Calibration under load: the constants from `calibrate-d4` (1-minute load 22.4 to 4.0, the
     user's f1bot jobs running) stand for now. A quiet rerun of the harness (es-bench 193deaf) is
     staged as item 5 of D6's freed-machine run, above. Any constant that differs by more than 25%
@@ -2961,3 +2967,222 @@ tap.sh, copied from esc-work with the worktree and log paths changed) and
   not met at rpc 4: ag win-facets-beside-top10 plain Sort over WindowAgg 1.44×, ag
   win-correlated-facet 1.71×, the wv sorts now Sorts. With decision 25's bar, ag
   win-correlated-facet is accepted, but a test's plan can't depend on which rpc it runs at.
+
+### D4 review fixes (es-d4f, 2026-12-12)
+
+- The review: `esd-logs/d4-review.md` (I-1, I-2 Important; M-1 to M-7 Minor); the lead's rulings
+  on each came in es-d4f's brief. Every fix went test-first (pstack:tdd; superpowers' TDD skill
+  isn't installed on this machine). Each test was watched failing for the reason it names, then
+  passing. A test that passed before its fix guards behaviour the old code or Postgres already
+  had; for those, a mutation of the fixed code shows the test failing.
+- Commits on `piece-es-d`: `127c82d` (cost: I-2, M-1, M-2, M-5), `d81f482` (plan: I-1, M-3, M-4,
+  M-7), `17004e6` (README), `4b6f9c0` (M-3's multi-index test), and this ledger.
+- Runs (pgrx-w2, pg18, `esd-work/f-pgt.sh`; logs in `esd-logs/`):
+  - RED: `f-red1-pg18.log` (14 of 64 failed); `f-red2-pg18.log` (8 of 18, after six tests' own
+    faults were fixed, listed below).
+  - GREEN: `f-green1-pg18.log` (723 of 725; the two fixed below), `f-green2.log` (85 of 85),
+    `f-c1-pg18.log` (commit 1's tree alone, 63 of 63), `f-green3-pg18.log`.
+  - Mutations, each applied to the GREEN code and restored: `f-green2.log`, `f-mut2.log`,
+    `f-mut3.log`, each run in `f-mut-<name>-pg18.log`; `esd-work/f-mut.py` lists them.
+
+#### The findings
+
+- Final: fixed I-1 — `generic_order_pushdown_needs_a_constant_limit` RED→GREEN (RED: "on, SELECT
+  id FROM s WHERE body ==> $1 ORDER BY price offers no unordered scan"), and
+  `generic_order_pushdown_window_needs_its_count` RED→GREEN (RED: no LIMIT, on read a WindowAgg
+  over the ordered scan, off a Sort).
+  - C now needs `limit_hint`'s k > 0 for the path's own pathkeys. That means a constant LIMIT and
+    OFFSET, one relation, no GROUP BY, DISTINCT, aggregate, window function or SRF, no WITH TIES
+    and no row locks.
+  - A window `count(*) OVER ()` beside the top k goes through agg.rs (`limit_and_offset`). Under
+    C, with the parameter driving, its count path is the window's only path.
+  - The negative cases: no LIMIT, score order with no LIMIT, `LIMIT $2`, `OFFSET $2`, DISTINCT.
+    For each, the unordered scan is offered with C on, and the generic plan is the same on as off.
+- Final: fixed I-2 — `top_k_heap_prorates_rejected_rows` RED→GREEN (RED: "the residual's top 10
+  240.13, a top 10 33.74, a top 2,000 265"), and
+  `exec_tests::default_selectivity_residual_keeps_the_ordered_top_k` RED→GREEN (RED: the exec `t`
+  row `'t1 OR t2' AND id % 7 = 0` top 10 planned a Sort, Limit 242.11).
+  - `ordered_heap`: of the rows read, the ones returned (at most k) pay their heap in full
+    (`batched(returned)`). Each rejected row pays its share of every match's heap
+    (`batched(matches) / matches`), as Postgres prorates. `batched(read)` (Y as it was) caps the
+    sum. Used by `row_scan`, `partial_row_scan` and `window_count`'s credit.
+  - Ruling: no correlation term — the batches are already fetched in heap order (`batched` takes
+    the cheaper of heap order and random), and a correlation lookup per ordered path is planning
+    work under the 1.005 gate — cost if wrong: a column-ordered top k on a heap correlated with
+    its order column (append-only, `ORDER BY created_at DESC LIMIT k`) is priced up to rpc / seq
+    above its run, so a Sort or btree plan may win where the ordered scan is faster (the review's
+    secondary finding; the `wv` and scale-`t` flips).
+  - Pin removed: `exec_tests::ordered_with_filter`. Evidence the unpinned default is the faster
+    plan: D4's timing of this query (ordered 0.28 ms, Sort 1.14 ms at rpc 4, 4.06×), and
+    `default_selectivity_residual_keeps_the_ordered_top_k`, which shows the default is now the
+    ordered scan.
+  - Pins kept: `scale_tests::explain_counters_every_format` and `read_ahead_within_buffered`.
+    Their queries have no residual, so I-2 doesn't change their costs. Their flip stands as D4
+    ruled it (TOP at 11 pages, the Sort 1.28× slower, under the 0.1 ms floor).
+  - Added `scale_tests::top_rows_unpinned`, which checks TOP's default plan unpinned without
+    depending on tie order: ten distinct rows in score order, whose scores are bitwise the ten best.
+- Final: fixed M-1 — `query_shape_tests::multi_top_k_heap_is_k_rows` RED→GREEN (RED: "the
+  Limit's share: narrow 3.38, broad 1.11", the candidates' heap prorated), and
+  `scale_tests::join_hint_prices_the_k_rows` RED→GREEN (RED: "assertion `left == right` failed:
+  the hinted scan", the hinted scan at its unscaled run).
+  - `multi_cost` takes `limit_hint`'s k for its ordered plans. The candidates read for k rows are
+    k · candidates / rows. The returned rows pay their heap whole and the rest are prorated. The
+    passes are 1 + ⌈log₈(read / 10)⌉. All of it is scaled by rows / k.
+  - The join limit hint's scans: `row_scan(…, max(k, k_hint))`.
+  - GREEN 1 failed `multi_top_k_heap_is_k_rows` (narrow 40.22, broad 32.22). `rel.rows` (430),
+    clamped by the unrounded candidates (429.57), gave read 10.01 and a second pass. The read now
+    uses rounded rows and candidates.
+- Final: fixed M-2 — the ruling above corrected (D4 Steps 2–4, continued), and `row_scan`'s
+  comment; `plan_tests::filter_only_order_beside_a_btree`, which passes before and after (the
+  review: the conclusion holds), RED under the mutation `no-startup`.
+  - The test: a filter-only bitbm25 scan over (body, cat, price) and a btree on price, under LIMIT
+    1, 10 and 100, for a rare and a common category. The chosen plan's Limit is the cheaper of
+    the two single-index tables' plans, within 0.01, and each plan wins somewhere.
+  - `no-startup` (`rel->consider_startup = false` in `filter_only_paths`): "each plan the cheaper
+    at some LIMIT: ordered bitbm25 false, btree true".
+- Final: fixed M-3 — `generic_order_pushdown_needs_a_driving_parameter` RED→GREEN (RED:
+  "'rare' AND $1: the unordered scan should be offered: ["bitbm25 Row ordered"]");
+  `generic_order_pushdown_reads_parameters_in_expressions` RED→GREEN (RED: "on, … body ==>
+  lower($1) … doesn't take the pushed order", a Sort); DISTINCT in
+  `generic_order_pushdown_needs_a_constant_limit`; and
+  `query_shape_tests::generic_order_pushdown_takes_multi_unordered_plans`, written after the fix
+  and so RED under the mutation `multi-c` (the multi paths as before the fix), then GREEN.
+  - `generic_drives`: of the restrictions holding a `==>` outside NOT, take the most selective by
+    its cached selectivity. C fires if that one holds a `==>` whose argument reads a
+    `PARAM_EXTERN` anywhere (`expression_tree_walker`); ties go to the parameter.
+  - Multi-index plans: their unordered variants wait, and are added only if no ordered variant
+    under a known k was.
+  - Ruling: a window with its own ORDER BY (`OVER (ORDER BY price)`) is out of C's scope — a
+    window function makes `limit_hint`'s k -1 (the WindowAgg reads the whole scan), and agg.rs's
+    count path serves only an empty window; `generic_order_pushdown_gate` checks the plan is the
+    same on as off — cost if wrong: such a generic query keeps the default-selectivity plan (a
+    Sort over the unordered scan), as without C.
+  - Ruling: SQL functions — C applies to a `LANGUAGE sql` function's statements on every call on
+    Postgres 17 (planned without the arguments' values, `functions.c`), and on 18 once its plan
+    cache makes a generic plan; the README says so; `generic_order_pushdown_in_sql_functions`
+    (cfg pg17 and pg18) — cost if wrong: only C's own, a common parameter's generic plan reading
+    the ordered scan.
+- Final: fixed M-4 — the parallel branch, the negative gate cases, `Incremental Sort`, the off
+  test, and partitions:
+  - `parallel_tests::generic_order_pushdown_takes_only_the_unordered_scans`: under
+    `force_parallel(4)`, C on drops exactly "bitbm25 Row" and "bitbm25 Row partial", at the same
+    costs otherwise. RED under `partial-c`.
+  - `generic_order_pushdown_gate` RED→GREEN. RED for FOR UPDATE, WITH TIES and an SRF: on read
+    the pushed order, off a Sort. Prefix order, GROUP BY, an aggregate's ORDER BY, a join, a
+    flattened LATERAL and a window ORDER BY are the same on as off.
+  - `has_sort` matches `Incremental Sort` (RED under `c-no-k`: "Incremental Sort … Presorted
+    Key: price").
+  - `generic_order_pushdown_off_changes_no_plan` prepares again with the switch off instead of
+    reading the cached plan. The real baseline for off is path by path: in `parallel_tests`, off
+    offers on's paths plus the two unordered scans, at the same costs.
+  - `partition_tests::partition_generic_order_pushdown`: off offers five unordered and five
+    ordered child scans, on none and five, and the plan is a Merge Append. RED under
+    `c-base-only`.
+- Final: fixed M-5 — each test RED under the mutation named:
+  - `top_k_unscaled_with_ties` (`ties`: k under WITH TIES).
+  - `top_k_unscaled_with_a_generic_offset` (`count-est2`: `limit_hint` falling back to the
+    constant LIMIT's count).
+  - `top_k_unscaled_with_row_locks` (`locks`).
+  - `partial_top_k_heap_is_whole` (`partial-heap`: "a participant's 8.96, the serial scan's
+    35.85").
+  - `window_count_credits_the_k_rows_heap` (`window-all`: "credited 105, the top 10's heap
+    33.52").
+  - `partition_top_k_costs_one_heap`, tightened (`child-two-heaps`: "the Limit's share of the
+    Merge Append 55.31, one table's 35.98").
+  - `top_k_heap_is_k_rows_whatever_the_matches`, replacing `top_k_cost_grows_with_matches`
+    (`y-off`: "10, 5,000 and 10,000 matches: the Limit's share 33.61, 0.54, 0.39").
+  - Two first mutations didn't fail. `two-heaps` doubled `ordered_heap`, which the one-table
+    reference doubles too. `count-est`, as written, left k unchanged. `child-two-heaps` and
+    `count-est2` are the bugs the review names, and they fail.
+- Ruling: M-6, no early exit restored — with I-2's amendment, Y's weakening of the early exit
+  costs nothing measurable, and the head is never above the base — cost if wrong: a column-ordered
+  top k whose residual selects a fraction between those measured prices the bitmap plans (about
+  0.5M instructions a query, some 60% of its planning) where pre-Y's exit skipped them.
+  - The workload (A10's method: ab 6 medians, 5,000 EXPLAINs of 50 queries, the .open file
+    subtracted): `EXPLAIN (COSTS OFF) SELECT id FROM m6 WHERE body ==> '<the gate's OR
+    queries>' AND <residual> ORDER BY price LIMIT 10`. `m6` holds docs_bb's 100,000 rows with
+    price `id * 7919 % 1000` and grp `id % 500`, a bitbm25 index over (body, price) and a btree
+    on grp. The files are `esd-work/plan-m6-order*.sql` and `f-m6.sh`; the bench repo isn't this
+    branch's.
+  - Base 0309218 against head 4b6f9c0: grp = 5 (0.2%) 1.0006, grp < 5 (1%) 1.0007, grp < 10 (2%)
+    0.9734, grp < 25 (5%) 0.7685, grp < 250 (50%) 1.0016.
+  - Pre-Y c2fa63d against the head: grp = 5 0.9964, grp < 25 0.8217, grp < 250 1.0026.
+  - The 5% row is the review's case. At 0309218 the bitmap plans were built (multi planning
+    462k instructions) and lost to the ordered scan (Limit 796.57), 6.9% above pre-Y. At the head
+    the ordered scan's Limit is 339.50, under the bitmap's lower bound, and none is built.
+  - From 0.2% to 2% every side builds the bitmap plan and chooses it; at 50% no side builds one.
+  - By construction too: `ordered_heap` ≤ `batched(read)`, so the exit fires at least as often
+    as at 0309218.
+  - No test. On a pg_test-sized table (20,000 rows), Y as 0309218 had it plans a Sort instead,
+    and the exit's other branch skips the bitmaps there too, so a test would fail for I-2's
+    reason, not this one.
+  - Logs: `esd-logs/f-m6job.log`, `f-m6more.log`, `f-m6-base.log`, `f-m6-head.log`.
+- Final: fixed M-7 — `generic_order_pushdown_shown_by_explain_settings` RED→GREEN (RED: no
+  `bitbm25.enable_generic_order_pushdown = 'on'` line under EXPLAIN (SETTINGS)); the README's
+  notes for agents: under a Limit an ordered scan's EXPLAIN total is its whole run scaled by
+  rows / k, and the Limit's cost is what the plan is chosen by.
+
+#### Test changes
+
+- Ruling: `top_k_cost_grows_with_matches` became `top_k_heap_is_k_rows_whatever_the_matches` —
+  the review: the name overstated it, and the search term alone made it pass. It keeps the old
+  check (startups grow with the matches) and adds that the Limit's share of the run stays one
+  top 10's heap (within 0.02) for a rare, a common and a both term — cost if wrong: none found.
+- Ruling: `partition_top_k_costs_one_heap` also bounds the Limit's share of the Merge Append by
+  ≤ 1.05 and > 0.5 of one table's top-k heap, beside the old bound. It doesn't cover weighting by
+  the largest child (the partitions are equal) or an ordered Append on a partition key — cost if
+  wrong: a child-weighting bug in a Merge Append's cost passes.
+- Ruling: `exec_tests::ordered_with_filter` unpinned (evidence above).
+- Ruling: `generic_order_pushdown_off_changes_no_plan` prepares its statements again under
+  `SET … = off` and masks the score key's counter (`'<n>'::bigint`), which differs between
+  preparations — the review: it compared a cached plan with itself — cost if wrong: none, the
+  plan text is otherwise compared whole.
+- The new tests' own faults, fixed between RED 1 and RED 2 (each test was uncommitted):
+  - `needs_a_driving_parameter` and `partition_generic_order_pushdown` first asserted on the
+    plan. With the switch off, the generic plan already read the ordered scan at the rare
+    term's estimate (a Merge Append over ordered children for the partitions), so they now
+    assert the paths offered (`LAST_PATHS`, `LAST_PATH_COSTS`).
+  - `filter_only_order_beside_a_btree` first used one category, where bitbm25's path never won.
+    It now uses two.
+  - `window_count_credits_the_k_rows_heap` first read the Limit's cost, which includes the
+    Result node above the scan (0.12). It now reads the scan's share.
+  - The gate's LATERAL case first used a subquery with its own LIMIT. That subquery is its own
+    query level, where C rightly applies, so the case is now the flattened form.
+  - GREEN 1: `needs_a_constant_limit`'s `LIMIT $2` case. With the switch off, the plan already
+    read the ordered scan at the 10% LIMIT guess, so it asserts the paths offered and the plan
+    the same on as off.
+
+#### Verification
+
+- Suites at `4b6f9c0` (`esc-work/check.sh`, pgrx-w2), green: pg18 726 pgrx tests, 10 isolation
+  specs, 29 TAP files (581 tests; 3 files skipped for want of a Lead server) (`esc-logs/esd-f-check18.log`);
+  pg17 724, 10, 29 (581) (`esc-logs/esd-f-check17.log`).
+
+- Pricing (decision 12's acceptance; `gate-esd/pricing/pricing.sh setup`, `run d4f` on pg-head
+  4b6f9c0; `esd-logs/pricing-d4f-*.jsonl`, `pricing-d4f-accept.log`, and the row-by-row diff
+  against d4 in `pricing-d4f-diff.log` from `esd-work/diff_pricing2.py d4f d4`):
+  - Over 1.1× (best > 0.1 ms), d4 → d4f: main 6 → 5, mid 0 → 0, limits 36 → 36, main-rpc11 6 → 3,
+    mid-rpc11 2 → 2, limits-rpc11 14 → 14. Total 64 → 60.
+  - Default plans changed: two rows, rv30k_v win-count-1 q190 at rpc 1.1, plain and prepared. The
+    count beside the top 1 became a WindowAgg over the ordered scan (1.15× → 1.04× and 1.35× →
+    1.13×), both under the 0.1 ms floor. Both are wins.
+  - Verdicts changed on the same plan (timing, not the cost model):
+    - wins: ag win-facets-beside-top10 a prepared 1.10 → 1.07; rv100k_v sort-n-5000 q85k plain
+      1.14 → 1.10 and prepared 1.21 → 1.09; ag win-count-1 a and b prepared at rpc 1.1, 1.11 →
+      1.08; rv500k_u sort-n-40 q190 prepared at rpc 1.1, 1.11 → 1.10.
+    - losses: rv100k_u win-count-1000 q7k prepared 1.08 → 1.11 (default 0.886 → 0.895 ms, pushed
+      0.819 → 0.807); rv500k_u win-count-5000 q7k prepared 1.10 → 1.18 (default 5.307 → 4.862,
+      pushed 4.846 → 4.108).
+  - The new rows over 1.1×: those two, both in limits, both with the same plan as d4.
+
+- Instruction gate, base 0309218 against head 4b6f9c0 (`gate-esd/gate.sh judged`, data directories
+  rebuilt by each side's install, det-sql at open-search-bench-es's head;
+  `esd-logs/f-gate-judged.log`). All rows are within their bounds, so none was rerun with FULL=1:
+  - judged (≤ 1.005): top10-or-clean 1.0024, top10-or-churned 1.0009, top10-and-clean 0.9998,
+    top10-and-churned 1.0031, count-or-clean 1.0005, count-or-churned 0.9998, count-and-clean
+    1.0004, count-and-churned 1.0014, two-field-order 1.0021, two-field-other 1.0010, sparse
+    1.0016;
+  - planning (≤ 1.005): plan-top10-or-clean 1.0031, -or-churned 1.0028, -and-clean 1.0021,
+    -and-churned 1.0017, plan-count-or-clean 1.0002, -or-churned 0.9990, -and-clean 0.9994,
+    -and-churned 0.9999, plan-two-field-order 1.0028, -other 1.0029, plan-sparse 1.0027;
+  - REINDEX (≤ 1.03): 0.9995.
