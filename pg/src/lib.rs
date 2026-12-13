@@ -77,6 +77,8 @@ mod view;
 #[cfg(any(test, feature = "pg_test"))]
 mod view_tests;
 mod cache;
+#[cfg(any(test, feature = "pg_test"))]
+mod cache_tests;
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 mod testing;
 

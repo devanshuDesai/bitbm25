@@ -355,6 +355,10 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
 /// be taken before any buffer lock (lock order: structure lock, then buffers).
 pub(crate) struct StructureGuard<'a>(&'a PgRelation);
 
+/// The structure locks this backend holds (`structure_lock`'s guards alive): the cache counts the
+/// syncs and WAL flushes it asks for while one is held (tests).
+pub(crate) static HELD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 pub(crate) fn structure_lock(rel: &PgRelation, wait: bool) -> Option<StructureGuard<'_>> {
     const MODE: pg_sys::LOCKMODE = pg_sys::ExclusiveLock as pg_sys::LOCKMODE;
     // SAFETY: a heavyweight page lock on an open relation, released by the guard (or at abort).
@@ -365,11 +369,20 @@ pub(crate) fn structure_lock(rel: &PgRelation, wait: bool) -> Option<StructureGu
             return None;
         }
     }
+    HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Some(StructureGuard(rel))
+}
+
+impl StructureGuard<'_> {
+    /// The index whose structure lock this is.
+    pub(crate) fn rel(&self) -> &PgRelation {
+        self.0
+    }
 }
 
 impl Drop for StructureGuard<'_> {
     fn drop(&mut self) {
+        HELD.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: held since `structure_lock`.
         unsafe { pg_sys::UnlockPage(self.0.as_ptr(), 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) }
     }

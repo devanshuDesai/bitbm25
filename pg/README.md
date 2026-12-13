@@ -344,8 +344,19 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
 
 - Everything is in the index's own pages, WAL-logged with Postgres's Generic WAL and full page
   images: crash recovery, streaming replicas, base backups and PITR work as for any index.
-- Each backend maps the index's segments from cache files under `$PGDATA/bitbm25_cache`, built on
-  first use from the pages and checked against them. Disk use is the index plus its cache.
+- Each backend maps the index's segments from cache files under `$PGDATA/bitbm25_cache`. Whoever
+  publishes a segment (a build, a flush, a VACUUM merge) writes its file first; a missing one is
+  built from the pages by the first backend that needs it, the others waiting for its lock as for
+  any lock (`pg_locks`, wait event `Lock:page`, `lock_timeout`). A VACUUM never waits for that
+  lock: it builds the file itself, so a query never waits on (and cancels) an autovacuum worker.
+  Disk use is the index plus its cache.
+- Cache files are synced as Postgres syncs its own, through the same calls, so their guarantee
+  follows Postgres's settings: with `fsync = on` a crash leaves each file whole or absent whenever
+  Postgres's own files survive it (on macOS, power loss needs `wal_sync_method =
+  fsync_writethrough`, as it does for Postgres's files). With `fsync = off` nothing is synced and
+  every start of the server rebuilds the cache, as does turning `fsync` on or off. Unlogged and
+  temporary indexes' files are never synced; an unlogged index's cache starts over at each start
+  of the server.
 - Inserts append to a pending list. Queries search it like any other segment. Once it passes
   `max_mutable_segment_size` bytes or 16,384 rows, the inserting backend flushes it into a new
   segment.
@@ -635,7 +646,8 @@ a container's entrypoint) once it accepts connections.
   expect slower queries, on such tables.
 - Cache files are per server, not replicated: after a failover (or a restore) every segment's file
   is rebuilt from the index's pages by the first backend that needs it, and a `statement_timeout`
-  shorter than one segment's copy keeps cancelling that. Run one query without the timeout first.
+  shorter than one segment's copy keeps cancelling that. Run one query without the timeout first
+  (or `bitbm25.prewarm`). Under `fsync = off` the same happens after every restart.
 - A backend lets go of the cache files of merged-away segments when it next opens the index, so
   idle pooled connections can hold deleted files' disk space.
 - BM25 statistics count every row of the table, as any index's statistics do: under row-level
