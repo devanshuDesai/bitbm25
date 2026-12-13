@@ -200,6 +200,9 @@ lock.
   polls for its lock the same way (`lazy_truncate_heap`).
 - Cancel and `statement_timeout` still end the wait. `lock_timeout` does not apply, and the wait
   shows in `pg_stat_activity` under its wait event, not in `pg_locks`. The README says so.
+- `descriptor::extend` has the same wait: an INSERT whose row brings a new jsonb path takes the
+  structure lock blocking (am.rs:206 → descriptor.rs:892). D3's third review found it. It polls
+  the same way.
 - Inserters only ever try the merge lock (below), so it adds no such wait.
 
 **One capped merge per statement.** With the index option `merge_on_insert` on (§6), a statement
@@ -334,7 +337,8 @@ to `merge_on_insert = on`, and `manual` to `off`. VACUUM still merges in every m
   - The last also runs with the lock removed (a mutation), to show `ReplaceSegments`'s input
     check refuses the swap and the excluded TIDs never come back.
 - **No autovacuum cancel:** an autovacuum worker parked inside `ambulkdelete` with
-  `deadlock_timeout` at 20 ms, and an inserter past 4× waiting on it. No "canceling autovacuum
+  `deadlock_timeout` at 20 ms, and an inserter past 4× waiting on it (and, separately, an INSERT
+  that brings a new jsonb path). No "canceling autovacuum
   task" is logged, the worker finishes its VACUUM, and the inserter then flushes. This follows
   t/048 (c)'s form.
 - **Upgrade:** an index with raw entries, upgraded with the option on, reads mixed lists exactly.
@@ -379,3 +383,6 @@ decisions from the user. The fifth came later, from D3's second review:
 - The counter function's name and columns.
 - Whether `analyze_row` reuses one buffer per backend.
 - Which test files hold each test.
+- Whether `ambulkdelete` builds missing cache files before it takes the structure lock, which
+  would shorten its hold after a cache wipe. Today it builds them under the lock (D3's third
+  review).
