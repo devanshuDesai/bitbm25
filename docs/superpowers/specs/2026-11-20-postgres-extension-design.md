@@ -348,22 +348,27 @@ the manifest, pending entries by their own CRC); stamps are the reuse check.
   `Lock:page`; `lock_timeout`, `statement_timeout` or a cancel ends the wait, and the deadlock
   detector sees it); a builder that errors or exits leaves the lock to the next. A VACUUM
   (`ambulkdelete`, `amvacuumcleanup`, its merges) never takes or waits for that lock: it builds a
-  missing file itself, through a temporary name of its own and the rename, and every builder
-  writes the same bytes, so whichever rename lands last leaves the same file. So no query waits on
-  an autovacuum worker (Postgres cancels one that blocks a lock past `deadlock_timeout`, losing its
-  heap pass; GIN's pending-list cleanup avoids that the same way), and no VACUUM waits on a query
-  while it holds the structure lock. The builder:
+  missing file itself, through a temporary name of its own. So no query waits on an autovacuum
+  worker (Postgres cancels one that blocks a lock past `deadlock_timeout`, losing its heap pass;
+  GIN's pending-list cleanup avoids that the same way), and no VACUUM waits on a query while it
+  holds the structure lock. Its cost is a duplicate build when a query builds the same file at the
+  same moment (after a wipe, where the queries and an autovacuum worker walk the same segments in
+  order). Every builder writes the same bytes, and none replaces a file already in place: another
+  backend may have mapped it, and a replaced file stays allocated, unseen by `du`, for as long as
+  anything maps it. The later builder uses the file it finds and drops its own; the one file a
+  build replaces is one it finds damaged. The builder:
   1. copies its page chain, checking stamps, into a temporary file created exclusively (O_EXCL),
      named with its pid, its backend's start and a random suffix;
   2. runs `verify` on the copy;
-  3. makes it durable as above: `pg_fsync`, the rename into place, the directory's sync (a failed
-     sync of the file leaves no file).
+  3. makes it durable as above: `pg_fsync`, then a hard link to its name (`link`, which never
+     replaces a file; a rename where the file system makes no hard links) and the temporary name
+     removed, then the directory's sync (a failed sync of the file leaves no file).
 
-  A rename, open or directory sync that finds the directory gone builds the same segment again
-  from its pages. Then every backend maps the file (`Segment::open`), so the only in-memory copy
-  is the OS page cache, shared by all backends. Writing and syncing a file report the wait events
-  `Bitbm25CacheFileWrite` and `Bitbm25CacheFileSync`, registered where a failure can be caught: a
-  cluster with no room for another custom wait event reports them as `Extension`.
+  A link, rename, open or directory sync that finds the directory gone builds the same segment
+  again from its pages. Then every backend maps the file (`Segment::open`), so the only in-memory
+  copy is the OS page cache, shared by all backends. Writing and syncing a file report the wait
+  events `Bitbm25CacheFileWrite` and `Bitbm25CacheFileSync`, registered where a failure can be
+  caught: a cluster with no room for another custom wait event reports them as `Extension`.
 - **Per-backend cache:** keys include the full relation locator, the incarnation, and the chain id.
   That covers opened segments, exclusions, and the pending list's in-memory segment (keyed
   by the pending list's head, tail and generation). Each scan reads the metapage and reuses whatever

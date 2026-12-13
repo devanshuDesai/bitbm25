@@ -8,19 +8,21 @@
 //! `fsync = off`, any start of the server) the whole cache is deleted before use.
 //!
 //! How a file is made (lead decision 24): written to a temporary name beside its own, then made
-//! durable as Postgres makes its files durable (`pg_fsync`, rename, the directory synced), so
-//! `fsync` and `wal_sync_method` govern it as they govern the data files. A file is trusted only
-//! once its bytes are synced and renamed into place: a crash leaves a file whole or absent (absent
-//! when its rename or its directory's entry didn't reach the disk; `ensure` rebuilds it). The
-//! files of unlogged and temporary indexes, which no crash preserves, are never synced.
+//! durable as Postgres makes its files durable (`pg_fsync`, rename, the directory synced; a build
+//! links where a publisher renames: `publish`), so `fsync` and `wal_sync_method` govern it as they
+//! govern the data files. A file is trusted only once its bytes are synced and put in place: a
+//! crash leaves a file whole or absent (absent when its rename, its link or its directory's entry
+//! didn't reach the disk; `ensure` rebuilds it). The files of unlogged and temporary indexes, which
+//! no crash preserves, are never synced.
 //!
 //! The publisher of a segment (a build, a flush, a VACUUM merge) writes its file before the swap
 //! that publishes it (`Draft`, `install`): everything but the rename before the structure lock where
 //! its bytes exist before it, the rename under it just before the swap, the directory's sync after
 //! it. A file that must still be built (after a wipe or a crash, or when a draft failed) has one
 //! builder; the other backends that need it wait for its lock (`Builder`), except a VACUUM, which
-//! builds it itself and never takes that lock (`Build::Alone`). The file I/O reports wait events of
-//! its own (`Event`).
+//! builds it itself and never takes that lock (`Build::Alone`). A build puts its file in place only
+//! where none is (`publish`), so it never replaces a file a backend may have mapped. The file I/O
+//! reports wait events of its own (`Event`).
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
@@ -67,8 +69,8 @@ fn count(all: &AtomicU64, locked: &AtomicU64) {
 }
 
 /// The cache's wait events, in pg_stat_activity's `Extension` class (Postgres 17+): writing a
-/// file, and making it durable (sync, rename, the directory's sync). A backend waiting for another's
-/// build of a file waits for its lock, as for any lock (`Lock:page`).
+/// file, and making it durable (sync, link or rename, the directory's sync). A backend waiting for
+/// another's build of a file waits for its lock, as for any lock (`Lock:page`).
 #[derive(Clone, Copy)]
 enum Event {
     Write,
@@ -288,9 +290,11 @@ pub(crate) enum Build {
     /// for a lock an autovacuum worker holds cancels the worker after `deadlock_timeout`
     /// (`ProcSleep`), which loses its heap pass, and a VACUUM that waits for a query's build holds
     /// back what it holds meanwhile (`ambulkdelete` the structure lock, so the flushes); GIN's
-    /// pending-list cleanup keeps user processes from waiting on autovacuum the same way. Its file
-    /// takes a temporary name of its own and an atomic rename, as any build's, and every builder
-    /// of a file writes the same bytes, so whichever rename lands last leaves the same file.
+    /// pending-list cleanup keeps user processes from waiting on autovacuum the same way. Its cost
+    /// is a duplicate build when a query builds the same file at the same moment (after a wipe,
+    /// where the queries and an autovacuum worker walk the same segments in the same order): every
+    /// builder of a file writes the same bytes, and the later finds the earlier's file in place and
+    /// uses it (`publish`), replacing no file that others may have mapped (review round 3, I1).
     Alone,
 }
 
@@ -301,8 +305,8 @@ pub(crate) enum Build {
 /// builds it itself: `Build::Alone`). Only a file or directory gone (NotFound, `vanished`, a
 /// directory that vanished under its sync) is retried, up to 8 rounds; the file system's other
 /// errors raise at once (`io-error`, DETAIL the step and the OS error: a failed sync among them, so
-/// its file is never used), and a file whose bytes are damaged is rebuilt from the pages, as
-/// Postgres rebuilds its relcache init file.
+/// its file is never used), and a file whose bytes are damaged is rebuilt from the pages and
+/// replaced (`publish`), as Postgres rebuilds its relcache init file.
 pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, how: Build) -> Segment {
     register_events();
     check_stamp_file();
@@ -325,20 +329,16 @@ pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, how: 
             Err(_) => {} // damaged: judged again under the lock
         }
         // one builder per file: the others wait here, then map what it built (a VACUUM doesn't)
-        let builder = (how == Build::WaitForBuilder).then(|| Builder::lock(rel, e));
+        let _builder = (how == Build::WaitForBuilder).then(|| Builder::lock(rel, e));
         match open() {
             Ok(s) => return mapped(s),
             Err(err) if err.kind() == io::ErrorKind::NotFound => last = Some(step("open", err)),
             Err(err) if err.raw_os_error().is_some() => fail("open", step("open", err)),
             Err(err) => {
                 pgrx::log!("bitbm25: rebuilding damaged cache file {}: {err}", path.display());
-                // (one building alone leaves it to its rename, which replaces it: what it judged
-                // damaged may be another builder's file, renamed in since)
-                let removed = if builder.is_some() { fs::remove_file(&path) } else { Ok(()) };
-                match removed {
-                    Err(rm) if rm.kind() != io::ErrorKind::NotFound => fail("remove", step("remove", rm)),
-                    _ => last = Some(step("open", err)),
-                }
+                // (left in place: the build replaces it if it still finds it damaged, and uses a
+                // file another builder put there since)
+                last = Some(step("open", err));
             }
         }
         match build(rel, e, &path) {
@@ -648,13 +648,13 @@ fn step(name: &str, e: io::Error) -> io::Error {
 }
 
 /// Copies the segment's pages into a temporary file, checks it, and makes it the cache file at
-/// `path`: synced (a permanent index's), renamed into place, its directory synced. The caller holds
-/// the file's `Builder` lock, or builds alone (a VACUUM: its rename replaces any file another
-/// builder put there, with the same bytes). A failed sync of the file leaves nothing at `path`; a
-/// directory that vanished (NotFound) leaves nothing either, its file gone with it, and `ensure`
-/// retries. A failed sync of a directory that is there leaves the file, which is safe to use (its
-/// bytes were synced before its rename: whole, or absent if the entry doesn't outlive a crash), and
-/// is raised.
+/// `path`: synced (a permanent index's), put in place (`publish`), its directory synced. The caller
+/// holds the file's `Builder` lock, or builds alone (a VACUUM), when another builder may put the
+/// file in place first; `publish` then uses that file. A failed sync of the file leaves nothing at
+/// `path`; a directory that vanished (NotFound) leaves nothing either, its file gone with it, and
+/// `ensure` retries. A failed sync of a directory that is there leaves the file, which is safe to
+/// use (its bytes were synced before it was put in place: whole, or absent if the entry doesn't
+/// outlive a crash), and is raised.
 fn build(rel: &PgRelation, e: &SegmentEntry, path: &Path) -> io::Result<()> {
     at("create the directory", fs::create_dir_all(path.parent().expect("a file in a directory")).map_err(|e| vanished(path, e)))?;
     // removed however the build ends (a cancel unwinds through here), unless it was renamed
@@ -678,15 +678,64 @@ fn build(rel: &PgRelation, e: &SegmentEntry, path: &Path) -> io::Result<()> {
         at("sync", sync_file(&file))?;
     }
     drop(file);
-    at("rename", waiting(Event::Sync, || rename_into(tmp, path)))?;
-    std::mem::forget(temp);
+    publish(temp, path)?;
     if durable {
         at("sync the directory", sync_dir(path.parent().expect("a file in a directory")))?;
     }
     Ok(())
 }
 
-/// Renames the finished temporary file `tmp` to `path`.
+/// Puts a build's finished, synced temporary file in place at `path` unless a file is there
+/// (`link_into`; review round 3, I1). A file there was put by another builder since this one found
+/// none (a VACUUM builds alone), with the same bytes, and others may have mapped it: it is used
+/// instead (`ensure` maps it), since a replaced file stays allocated for as long as anything maps
+/// it. The one file a build replaces is one it finds damaged there, as `ensure` judges one. The
+/// temporary name is removed however it ends. NotFound (the file or its directory gone) is
+/// `ensure`'s to retry.
+fn publish(temp: Temp, path: &Path) -> io::Result<()> {
+    let tmp = &temp.0;
+    if let Linked::Placed = at("link", waiting(Event::Sync, || link_into(tmp, path)))? {
+        return Ok(()); // (the temporary name removed as `temp` drops)
+    }
+    match Segment::open(path).map_err(|err| vanished(path, err)) {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound || err.raw_os_error().is_some() => Err(step("open", err)),
+        Err(_) => {
+            at("rename", waiting(Event::Sync, || rename_into(tmp, path)))?; // damaged: replaced
+            std::mem::forget(temp);
+            Ok(())
+        }
+    }
+}
+
+/// What `link_into` did.
+enum Linked {
+    /// The file is at its path.
+    Placed,
+    /// A file was there already: left as it is.
+    Taken,
+}
+
+/// Gives the finished temporary file `tmp` the name `path` as well, unless a file has it (`link`,
+/// which never replaces one): `Taken` then. Where the file system makes no hard links (EPERM,
+/// ENOTSUP or EOPNOTSUPP, EINVAL) it is renamed instead, which replaces any file there.
+fn link_into(tmp: &Path, path: &Path) -> io::Result<Linked> {
+    // (EPERM and EINVAL have the same numbers on macOS and Linux; ENOTSUP and EOPNOTSUPP don't)
+    const EPERM: i32 = 1;
+    const EINVAL: i32 = 22;
+    #[cfg(target_os = "linux")]
+    const ENOTSUP: [i32; 1] = [95]; // (EOPNOTSUPP is the same)
+    #[cfg(not(target_os = "linux"))]
+    const ENOTSUP: [i32; 2] = [45, 102]; // ENOTSUP, EOPNOTSUPP (macOS)
+    match fs::hard_link(tmp, path).map_err(|e| vanished(path, e)) {
+        Ok(()) => Ok(Linked::Placed),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Linked::Taken),
+        Err(e) if e.raw_os_error().is_some_and(|n| n == EPERM || n == EINVAL || ENOTSUP.contains(&n)) => rename_into(tmp, path).map(|()| Linked::Placed),
+        Err(e) => Err(e),
+    }
+}
+
+/// Renames the finished temporary file `tmp` to `path`, replacing any file there.
 fn rename_into(tmp: &Path, path: &Path) -> io::Result<()> {
     fs::rename(tmp, path).map_err(|e| vanished(path, e))
 }
@@ -951,6 +1000,58 @@ mod tests {
         sweeper.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
         assert!(other.is_empty(), "{} creates failed otherwise, the first: {:?}", other.len(), other.first());
+        assert!(vanished > 0, "the sweep never removed the directory under a create: the race wasn't run");
+    }
+
+    /// A build puts its file in place only where none is (review round 3, I1): a file already at
+    /// the path keeps its inode and bytes, so a backend that mapped it pins no replaced copy.
+    #[test]
+    fn link_into_never_replaces_a_file() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("bitbm25-link-into-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("3-1.seg");
+        let (first, second) = (dir.join("3-1.seg.tmp.a"), dir.join("3-1.seg.tmp.b"));
+        fs::write(&first, b"first").unwrap();
+        fs::write(&second, b"second").unwrap();
+        assert!(matches!(link_into(&first, &path).unwrap(), Linked::Placed), "no file there: put in place");
+        let inode = fs::metadata(&path).unwrap().ino();
+        assert_eq!(inode, fs::metadata(&first).unwrap().ino(), "the temporary file itself, not a copy");
+        assert!(matches!(link_into(&second, &path).unwrap(), Linked::Taken), "a file there: left as it is");
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `link_into` in a directory being removed reads as the directory vanishing (NotFound), as
+    /// `create_temp` and `rename_into` do (`create_in_a_vanishing_directory_reads_as_not_found`).
+    #[test]
+    fn link_in_a_vanishing_directory_reads_as_not_found() {
+        let dir = std::env::temp_dir().join(format!("bitbm25-vanishing-link-{}", std::process::id()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let sweeper = std::thread::spawn({
+            let (dir, stop) = (dir.clone(), stop.clone());
+            move || {
+                while !stop.load(Relaxed) {
+                    let _ = fs::remove_dir_all(&dir);
+                }
+            }
+        });
+        let (mut vanished, mut other) = (0, Vec::new());
+        for i in 0..20_000 {
+            let _ = fs::create_dir_all(&dir);
+            let tmp = dir.join(format!("3-{i}.seg.tmp"));
+            match create_temp(&tmp).and_then(|_| link_into(&tmp, &dir.join(format!("3-{i}.seg")))) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => vanished += 1,
+                Err(e) => other.push(e),
+            }
+        }
+        stop.store(true, Relaxed);
+        sweeper.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(other.is_empty(), "{} creates or links failed otherwise, the first: {:?}", other.len(), other.first());
         assert!(vanished > 0, "the sweep never removed the directory under a create: the race wasn't run");
     }
 }
