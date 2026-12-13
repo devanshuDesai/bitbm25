@@ -353,15 +353,19 @@ the manifest, pending entries by their own CRC); stamps are the reuse check.
   GIN's pending-list cleanup avoids that the same way), and no VACUUM waits on a query while it
   holds the structure lock. Its cost is a duplicate build when a query builds the same file at the
   same moment (after a wipe, where the queries and an autovacuum worker walk the same segments in
-  order). Every builder writes the same bytes, and none replaces a file already in place: another
-  backend may have mapped it, and a replaced file stays allocated, unseen by `du`, for as long as
-  anything maps it. The later builder uses the file it finds and drops its own; the one file a
-  build replaces is one it finds damaged. The builder:
+  order). Every builder writes the same bytes. A replaced file stays allocated, unseen by `du`, for
+  as long as anything maps it, so where the file system makes hard links a build never replaces a
+  good file in place: the later builder uses the file it finds and drops its own, and the one file
+  a build replaces is one it finds damaged (two builders that both find the same file damaged can
+  still, within microseconds, replace the good file the other has just put in place). Where the
+  file system makes no hard links, a build falls back to the rename, and two builds at once can
+  then replace a mapped copy, held until its mappers exit. The builder:
   1. copies its page chain, checking stamps, into a temporary file created exclusively (O_EXCL),
      named with its pid, its backend's start and a random suffix;
   2. runs `verify` on the copy;
   3. makes it durable as above: `pg_fsync`, then a hard link to its name (`link`, which never
-     replaces a file; a rename where the file system makes no hard links) and the temporary name
+     replaces a file; the rename when `link` fails with anything but EEXIST or ENOENT, as where the
+     file system makes no hard links: ENOSYS, EPERM, ENOTSUP and others) and the temporary name
      removed, then the directory's sync (a failed sync of the file leaves no file).
 
   A link, rename, open or directory sync that finds the directory gone builds the same segment

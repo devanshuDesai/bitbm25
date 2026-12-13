@@ -21,8 +21,8 @@
 //! it. A file that must still be built (after a wipe or a crash, or when a draft failed) has one
 //! builder; the other backends that need it wait for its lock (`Builder`), except a VACUUM, which
 //! builds it itself and never takes that lock (`Build::Alone`). A build puts its file in place only
-//! where none is (`publish`), so it never replaces a file a backend may have mapped. The file I/O
-//! reports wait events of its own (`Event`).
+//! where none is (`publish`): where the file system makes hard links, it never replaces a good file
+//! a backend may have mapped. The file I/O reports wait events of its own (`Event`).
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
@@ -294,7 +294,8 @@ pub(crate) enum Build {
     /// is a duplicate build when a query builds the same file at the same moment (after a wipe,
     /// where the queries and an autovacuum worker walk the same segments in the same order): every
     /// builder of a file writes the same bytes, and the later finds the earlier's file in place and
-    /// uses it (`publish`), replacing no file that others may have mapped (review round 3, I1).
+    /// uses it (`publish`): where the file system makes hard links, no good file others may have
+    /// mapped is replaced (review round 3, I1; `publish` says where one can be).
     Alone,
 }
 
@@ -344,7 +345,7 @@ pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, how: 
         match build(rel, e, &path) {
             Ok(()) => {
                 BUILT.fetch_add(1, Relaxed);
-                continue; // renamed into place: open it
+                continue; // in place, its own or another builder's: open it
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => last = Some(err),
             Err(err) => fail("build", err),
@@ -576,7 +577,8 @@ fn sync_file(f: &File) -> io::Result<()> {
     sync_fd(f.as_raw_fd())
 }
 
-/// A temporary name in a cache directory, removed on drop unless renamed (or forgotten).
+/// A temporary name in a cache directory, removed on drop (`forget` skips that once it was renamed;
+/// a drop after a rename finds nothing to remove, since no one else can take the name).
 struct Temp(PathBuf);
 
 impl Temp {
@@ -686,15 +688,18 @@ fn build(rel: &PgRelation, e: &SegmentEntry, path: &Path) -> io::Result<()> {
 }
 
 /// Puts a build's finished, synced temporary file in place at `path` unless a file is there
-/// (`link_into`; review round 3, I1). A file there was put by another builder since this one found
-/// none (a VACUUM builds alone), with the same bytes, and others may have mapped it: it is used
-/// instead (`ensure` maps it), since a replaced file stays allocated for as long as anything maps
-/// it. The one file a build replaces is one it finds damaged there, as `ensure` judges one. The
-/// temporary name is removed however it ends. NotFound (the file or its directory gone) is
-/// `ensure`'s to retry.
+/// (`link_into`; review rounds 3 and 4). A file there was put by another builder since this one
+/// found none (a VACUUM builds alone), with the same bytes, and others may have mapped it: it is
+/// used instead (`ensure` maps it), since a replaced file stays allocated for as long as anything
+/// maps it. The one file a build replaces is one it finds damaged there, as `ensure` judges one;
+/// two builders that both judge the same file damaged can still, within microseconds, replace the
+/// good file the other has just put in place (POSIX has no compare-and-rename). Where the file
+/// system makes no hard links `link_into` renames, and two builds at once can then replace a copy
+/// a backend has mapped, held until its mappers exit. The temporary name is removed however it
+/// ends. NotFound (the file or its directory gone) is `ensure`'s to retry.
 fn publish(temp: Temp, path: &Path) -> io::Result<()> {
     let tmp = &temp.0;
-    if let Linked::Placed = at("link", waiting(Event::Sync, || link_into(tmp, path)))? {
+    if let Linked::Placed = waiting(Event::Sync, || link_into(tmp, path))? {
         return Ok(()); // (the temporary name removed as `temp` drops)
     }
     match Segment::open(path).map_err(|err| vanished(path, err)) {
@@ -717,21 +722,44 @@ enum Linked {
 }
 
 /// Gives the finished temporary file `tmp` the name `path` as well, unless a file has it (`link`,
-/// which never replaces one): `Taken` then. Where the file system makes no hard links (EPERM,
-/// ENOTSUP or EOPNOTSUPP, EINVAL) it is renamed instead, which replaces any file there.
+/// which never replaces one): `Taken` then. When `link` fails otherwise (`link_failed`) it is
+/// renamed instead, which replaces any file there. Its errors are labelled by the step that
+/// failed ("link", "rename").
 fn link_into(tmp: &Path, path: &Path) -> io::Result<Linked> {
-    // (EPERM and EINVAL have the same numbers on macOS and Linux; ENOTSUP and EOPNOTSUPP don't)
-    const EPERM: i32 = 1;
-    const EINVAL: i32 = 22;
-    #[cfg(target_os = "linux")]
-    const ENOTSUP: [i32; 1] = [95]; // (EOPNOTSUPP is the same)
-    #[cfg(not(target_os = "linux"))]
-    const ENOTSUP: [i32; 2] = [45, 102]; // ENOTSUP, EOPNOTSUPP (macOS)
     match fs::hard_link(tmp, path).map_err(|e| vanished(path, e)) {
         Ok(()) => Ok(Linked::Placed),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Linked::Taken),
-        Err(e) if e.raw_os_error().is_some_and(|n| n == EPERM || n == EINVAL || ENOTSUP.contains(&n)) => rename_into(tmp, path).map(|()| Linked::Placed),
-        Err(e) => Err(e),
+        Err(e) => match link_failed(&e) {
+            LinkFailed::Taken => Ok(Linked::Taken),
+            LinkFailed::Gone => Err(step("link", e)),
+            LinkFailed::Rename => at("rename", rename_into(tmp, path)).map(|()| Linked::Placed),
+        },
+    }
+}
+
+/// What a failed `link` leaves `link_into` to do.
+#[derive(Debug, PartialEq, Eq)]
+enum LinkFailed {
+    /// A file is at the path: left as it is.
+    Taken,
+    /// The temporary file or its directory is gone: `ensure`'s to retry.
+    Gone,
+    /// The rename instead.
+    Rename,
+}
+
+/// `e`, a failed `link`'s error (through `vanished`), classified (review round 4, I1): EEXIST is
+/// `Taken`, NotFound `Gone`, and every other error `Rename`. A file system that makes no hard
+/// links may say so with any of many errors: EPERM (Linux's `vfs_link`; FUSE since 6.15), ENOSYS
+/// (FUSE before 6.15: rclone, gcsfuse, blobfuse2), ENOTSUP or EOPNOTSUPP (CIFS, msdosfs, smbfs),
+/// ENOTSUPP (524, leaked by Linux's NFSv4), EINVAL; and the rename raises a real problem (EACCES,
+/// EROFS, ENOSPC, EIO) itself. The kernel reports EEXIST before it asks the file system to link
+/// (Linux's `filename_create`, XNU's `linkat`), so even there the rename replaces only a file put
+/// in place since.
+fn link_failed(e: &io::Error) -> LinkFailed {
+    match e.kind() {
+        io::ErrorKind::AlreadyExists => LinkFailed::Taken,
+        io::ErrorKind::NotFound => LinkFailed::Gone,
+        _ => LinkFailed::Rename,
     }
 }
 
@@ -1022,6 +1050,34 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
         assert_eq!(fs::read(&path).unwrap(), b"first");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Every error of a failed `link` but EEXIST (a file in place) and NotFound (gone: `ensure`
+    /// retries) falls back to the rename (review round 4, I1): a file system that makes no hard
+    /// links may say so with any of them (FUSE before Linux 6.15 with ENOSYS, Linux's NFSv4 with
+    /// ENOTSUPP), and the rename raises a real problem itself.
+    #[test]
+    fn a_failed_link_falls_back_to_the_rename() {
+        #[cfg(target_os = "linux")]
+        let (enosys, enotsup) = (38, vec![("ENOTSUP", 95)]);
+        #[cfg(not(target_os = "linux"))]
+        let (enosys, enotsup) = (78, vec![("ENOTSUP", 45), ("EOPNOTSUPP", 102)]);
+        let mut want: Vec<(&str, io::Error, LinkFailed)> = [("ENOSYS", enosys), ("ENOTSUPP", 524), ("EPERM", 1), ("EINVAL", 22), ("EACCES", 13), ("EIO", 5)]
+            .into_iter()
+            .chain(enotsup)
+            .map(|(name, n)| (name, io::Error::from_raw_os_error(n), LinkFailed::Rename))
+            .collect();
+        want.push(("EEXIST", io::Error::from_raw_os_error(17), LinkFailed::Taken));
+        want.push(("ENOENT", io::Error::from_raw_os_error(2), LinkFailed::Gone));
+        want.push(("a directory vanished", vanished(Path::new("/nonexistent-bitbm25/3-1.seg"), io::Error::from_raw_os_error(22)), LinkFailed::Gone));
+        let wrong: Vec<String> = want
+            .into_iter()
+            .filter_map(|(name, e, want)| {
+                let got = link_failed(&e);
+                (got != want).then(|| format!("{name} ({e}): {got:?}, not {want:?}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "classified wrongly: {}", wrong.join("; "));
     }
 
     /// `link_into` in a directory being removed reads as the directory vanishing (NotFound), as
