@@ -345,9 +345,14 @@ the manifest, pending entries by their own CRC); stamps are the reuse check.
 - **Built on first use** when there is no file (a wiped cache, a crash, a replica, a publisher's
   failure). One backend builds it under a heavyweight lock on the chain's first page; the others
   wait for that lock as for any Postgres lock (`pg_locks`, `pg_blocking_pids`, the wait event
-  `Lock:page`; `lock_timeout`, `statement_timeout` or a cancel ends the wait, the deadlock detector
-  sees it, and an autovacuum worker holding it is cancelled as Postgres cancels one that blocks a
-  lock); a builder that errors or exits leaves the lock to the next. The builder:
+  `Lock:page`; `lock_timeout`, `statement_timeout` or a cancel ends the wait, and the deadlock
+  detector sees it); a builder that errors or exits leaves the lock to the next. A VACUUM
+  (`ambulkdelete`, `amvacuumcleanup`, its merges) never takes or waits for that lock: it builds a
+  missing file itself, through a temporary name of its own and the rename, and every builder
+  writes the same bytes, so whichever rename lands last leaves the same file. So no query waits on
+  an autovacuum worker (Postgres cancels one that blocks a lock past `deadlock_timeout`, losing its
+  heap pass; GIN's pending-list cleanup avoids that the same way), and no VACUUM waits on a query
+  while it holds the structure lock. The builder:
   1. copies its page chain, checking stamps, into a temporary file created exclusively (O_EXCL),
      named with its pid, its backend's start and a random suffix;
   2. runs `verify` on the copy;

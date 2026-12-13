@@ -5,8 +5,10 @@
 # (b) an unlogged index's files are never synced, so its cache directory is new at every start of
 #     the server, and an index reset to its init fork after a crash publishes under a new
 #     incarnation each time, never into a directory an earlier reset used;
-# (c) an autovacuum worker that builds a cache file a query is waiting for is cancelled as
-#     Postgres cancels an autovacuum that blocks a lock, and the waiter builds the file.
+# (c) a VACUUM never takes or waits for a cache file's builder lock (D3 review round 2, I1): a
+#     query that needs the file an autovacuum worker is building builds it itself and cancels no
+#     autovacuum, which finishes; a VACUUM that needs the file a query is building builds it
+#     itself, never waiting for the query;
 # (d) with no room left for custom wait events, every cache file write still runs (reported under
 #     the generic Extension wait event);
 use strict;
@@ -89,7 +91,7 @@ isnt($dirs[1], $dirs[0], '(b) each reset index publishes under a new incarnation
 is($u->safe_psql('postgres', q{SELECT count(*) FROM t WHERE body ==> 'flushed'}), '1', '(b) and answers from its own rows');
 $u->stop;
 
-# ---- (c) an autovacuum worker as the builder ----
+# ---- (c) a VACUUM never takes or waits for a builder lock ----
 my $av = PostgreSQL::Test::Cluster->new('cache_autovacuum');
 $av->init;
 $av->append_conf('postgresql.conf', "shared_preload_libraries = 'injection_points'\nautovacuum = off\nautovacuum_naptime = '1s'\ndeadlock_timeout = '20ms'");
@@ -102,14 +104,20 @@ $av->safe_psql('postgres', $setup . q{
 my $aq = q{SELECT bitbm25.test_search('t_idx'::regclass, 'w1 OR w2', 10)};
 my $want = $av->safe_psql('postgres', $aq);
 my $anode = $av->safe_psql('postgres', q{SELECT pg_relation_filenode('t_idx')});
-unlink glob($av->data_dir . "/bitbm25_cache/*/*/$anode-*/*.seg") or die 'no cache file of t_idx';
+my $awipe = sub { unlink glob($av->data_dir . "/bitbm25_cache/*/*/$anode-*/*.seg") or die 'no cache file of t_idx' };
+my $vacuums = sub { $av->safe_psql('postgres', q{SELECT autovacuum_count FROM pg_stat_user_tables WHERE relname = 't'}) };
 my $point = 'bitbm25-cache-build-after-copy';
+# an autovacuum worker builds the missing file and stops at $point, its copy made
+$awipe->();
+my $before = $vacuums->();
+my $log = -s $av->logfile;
 $av->safe_psql('postgres', "SELECT injection_points_attach('$point', 'wait')");
 $av->safe_psql('postgres', q{ALTER SYSTEM SET autovacuum = on; SELECT pg_reload_conf()});
 $av->wait_for_event('autovacuum worker', $point);
 $av->safe_psql('postgres', q{ALTER SYSTEM SET autovacuum = off; SELECT pg_reload_conf()});
 $av->safe_psql('postgres', "SELECT injection_points_detach('$point')");
-my $log = -s $av->logfile;
+# a query that needs that file (a query that waited for a lock the worker holds would cancel it
+# after deadlock_timeout)
 my $s = $av->background_psql('postgres', on_error_stop => 0);
 $s->query_safe(q{SET statement_timeout = '60s'});
 my ($answer) = $s->query("$aq; SELECT bitbm25.test_cache_files()");
@@ -117,16 +125,42 @@ my $serr = $s->{stderr};
 $s->quit;
 my @lines = split /\n/, $answer // '';
 my (undef, $abuilt) = ($lines[-1] // '') =~ /^(\d+) (\d+)$/;
-is($serr, '', '(c) the waiting query raised nothing');
+is($serr, '', '(c) a query that needs the file the autovacuum worker is building raised nothing');
 is($lines[-2], $want, '(c) it answers');
 is($abuilt, '1', '(c) having built the file itself');
-ok($av->log_contains(qr/canceling autovacuum task/, $log), '(c) the autovacuum worker that held the file was cancelled');
+is($av->safe_psql('postgres', "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'autovacuum worker' AND wait_event = '$point'"),
+	'1', '(c) while the autovacuum worker is still building it');
+$av->psql('postgres', "SELECT injection_points_wakeup('$point')");    # (an error if it is gone)
+ok($av->poll_query_until('postgres', qq{SELECT autovacuum_count > $before FROM pg_stat_user_tables WHERE relname = 't'}),
+	'(c) the autovacuum worker finishes its VACUUM');
+ok(!$av->log_contains(qr/canceling autovacuum task/, $log), '(c) and no autovacuum was cancelled');
 my @left = glob($av->data_dir . '/bitbm25_cache/*/*/*/*.tmp.*');
 is(scalar(@left), 0, "(c) leaving no temporary file (@left)");
-# (bounded: where the autovacuum worker is never cancelled it stays parked at $point holding the
-# file's lock, and an unbounded verify would wait for it forever)
-my ($vrc, $vout, $verr) = $av->psql('postgres', q{SET statement_timeout = '60s'; SELECT bitbm25.verify('t_idx'::regclass)});
-is($verr, '', '(c) the index verifies');
+
+# a query builds the missing file and stops at $point, holding its builder lock; a VACUUM that
+# needs the file builds it itself (bounded: one that waited for the query's lock would wait until
+# the query is woken, which this test does only after the VACUUM)
+$av->safe_psql('postgres', 'DELETE FROM t WHERE id <= 200');
+$awipe->();
+my $b = $av->background_psql('postgres', on_error_stop => 0);
+$b->query_safe("SELECT injection_points_set_local(); SELECT injection_points_attach('$point', 'wait')");
+$b->query_until(qr/started/, "\\echo started\n$aq;\n");
+$av->wait_for_event('client backend', $point);
+my ($vrc, $vout, $verr) = $av->psql('postgres', q{SET lock_timeout = '1s'; VACUUM (INDEX_CLEANUP ON) t; SELECT bitbm25.test_cache_files()});
+is($verr, '', '(c) a VACUUM (bulk delete and cleanup) that needs the file a query is building never waits for it');
+like($vout, qr/^\d+ [1-9]\d*$/, '(c) it built the file itself');
+$av->safe_psql('postgres', "SELECT injection_points_wakeup('$point')");
+my ($bout) = $b->query('SELECT 1');
+my $berr = $b->{stderr};
+$b->quit;
+is($berr, '', '(c) the query that was building it raised nothing');
+like($bout, qr/^\Q$want\E/, '(c) and answers');
+@left = glob($av->data_dir . '/bitbm25_cache/*/*/*/*.tmp.*');
+is(scalar(@left), 0, "(c) leaving no temporary file (@left)");
+# (bounded: where a VACUUM still waited for a builder, the worker or query it waited for may be
+# parked at $point)
+my ($vrc2, $vout2, $verr2) = $av->psql('postgres', q{SET statement_timeout = '60s'; SELECT bitbm25.verify('t_idx'::regclass)});
+is($verr2, '', '(c) the index verifies');
 $av->stop;
 # ---- (d) no room for custom wait events ----
 my $w = PostgreSQL::Test::Cluster->new('cache_wait_events');

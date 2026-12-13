@@ -18,8 +18,9 @@
 //! that publishes it (`Draft`, `install`): everything but the rename before the structure lock where
 //! its bytes exist before it, the rename under it just before the swap, the directory's sync after
 //! it. A file that must still be built (after a wipe or a crash, or when a draft failed) has one
-//! builder; the other backends that need it wait for its lock (`Builder`). The file I/O reports
-//! wait events of its own (`Event`).
+//! builder; the other backends that need it wait for its lock (`Builder`), except a VACUUM, which
+//! builds it itself and never takes that lock (`Build::Alone`). The file I/O reports wait events of
+//! its own (`Event`).
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
@@ -276,15 +277,33 @@ impl<W: Write> Write for Crc<W> {
     }
 }
 
+/// How a backend that needs a missing cache file gets it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Build {
+    /// It waits for the file's `Builder` lock and builds the file if it then finds none, so one
+    /// backend builds it and the others map what it built: every backend but a VACUUM.
+    WaitForBuilder,
+    /// It builds the file itself, never taking or waiting for that lock: a VACUUM's
+    /// (`ambulkdelete`, `amvacuumcleanup` and its merges; review round 2, I1). A query that waits
+    /// for a lock an autovacuum worker holds cancels the worker after `deadlock_timeout`
+    /// (`ProcSleep`), which loses its heap pass, and a VACUUM that waits for a query's build holds
+    /// back what it holds meanwhile (`ambulkdelete` the structure lock, so the flushes); GIN's
+    /// pending-list cleanup keeps user processes from waiting on autovacuum the same way. Its file
+    /// takes a temporary name of its own and an atomic rename, as any build's, and every builder
+    /// of a file writes the same bytes, so whichever rename lands last leaves the same file.
+    Alone,
+}
+
 /// The segment, mapped from its cache file, built from its pages first if there is none.
 /// (The stamp is checked here, where a file is read or made, not at every view: a backend
 /// whose segments are all mapped touches no file.) A missing or damaged file is judged again
-/// under its `Builder` lock, so one backend builds it and the others map what it built. Only a
-/// file or directory gone (NotFound, `vanished`, a directory that vanished under its sync) is
-/// retried, up to 8 rounds; the file system's other errors raise at once (`io-error`, DETAIL the
-/// step and the OS error: a failed sync among them, so its file is never used), and a file whose
-/// bytes are damaged is rebuilt from the pages, as Postgres rebuilds its relcache init file.
-pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Segment {
+/// under its `Builder` lock, so one backend builds it and the others map what it built (a VACUUM
+/// builds it itself: `Build::Alone`). Only a file or directory gone (NotFound, `vanished`, a
+/// directory that vanished under its sync) is retried, up to 8 rounds; the file system's other
+/// errors raise at once (`io-error`, DETAIL the step and the OS error: a failed sync among them, so
+/// its file is never used), and a file whose bytes are damaged is rebuilt from the pages, as
+/// Postgres rebuilds its relcache init file.
+pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, how: Build) -> Segment {
     register_events();
     check_stamp_file();
     let path = segment_path(rel, incarnation, e);
@@ -305,15 +324,18 @@ pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Se
             Err(err) if err.raw_os_error().is_some() => fail("open", step("open", err)),
             Err(_) => {} // damaged: judged again under the lock
         }
-        // one builder per file: the others wait here, then map what it built
-        let _builder = Builder::lock(rel, e);
+        // one builder per file: the others wait here, then map what it built (a VACUUM doesn't)
+        let builder = (how == Build::WaitForBuilder).then(|| Builder::lock(rel, e));
         match open() {
             Ok(s) => return mapped(s),
             Err(err) if err.kind() == io::ErrorKind::NotFound => last = Some(step("open", err)),
             Err(err) if err.raw_os_error().is_some() => fail("open", step("open", err)),
             Err(err) => {
                 pgrx::log!("bitbm25: rebuilding damaged cache file {}: {err}", path.display());
-                match fs::remove_file(&path) {
+                // (one building alone leaves it to its rename, which replaces it: what it judged
+                // damaged may be another builder's file, renamed in since)
+                let removed = if builder.is_some() { fs::remove_file(&path) } else { Ok(()) };
+                match removed {
                     Err(rm) if rm.kind() != io::ErrorKind::NotFound => fail("remove", step("remove", rm)),
                     _ => last = Some(step("open", err)),
                 }
@@ -337,11 +359,11 @@ pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Se
 /// structure lock is on page 0 (and GIN's on its pending list). Others that need the file wait for
 /// it as for any Postgres lock (`LockPage`): pg_locks shows the wait and pg_blocking_pids the
 /// builder, it reports `Lock:page`, `lock_timeout`, `statement_timeout`, a cancel or a termination
-/// ends it, the deadlock detector sees it, and an autovacuum worker that holds it is cancelled as
-/// Postgres cancels an autovacuum that blocks a lock. A builder that errors out, is cancelled or
-/// exits releases it with its transaction or its process, and the next waiter takes it, finds no
-/// file and builds it. (Within a parallel query's lock group the lock doesn't exclude: a leader and
-/// its worker may both build, as any two backends did before.)
+/// ends it, and the deadlock detector sees it. A VACUUM never takes it (`Build::Alone`), so no
+/// query waits on an autovacuum worker. A builder that errors out, is cancelled or exits releases
+/// it with its transaction or its process, and the next waiter takes it, finds no file and builds
+/// it. (Within a parallel query's lock group the lock doesn't exclude: a leader and its worker may
+/// both build, as any two backends did before.)
 struct Builder<'a>(&'a PgRelation, pg_sys::BlockNumber);
 
 impl<'a> Builder<'a> {
@@ -627,10 +649,12 @@ fn step(name: &str, e: io::Error) -> io::Error {
 
 /// Copies the segment's pages into a temporary file, checks it, and makes it the cache file at
 /// `path`: synced (a permanent index's), renamed into place, its directory synced. The caller holds
-/// the file's `Builder` lock. A failed sync of the file leaves nothing at `path`; a directory that
-/// vanished (NotFound) leaves nothing either, its file gone with it, and `ensure` retries. A failed
-/// sync of a directory that is there leaves the file, which is safe to use (its bytes were synced
-/// before its rename: whole, or absent if the entry doesn't outlive a crash), and is raised.
+/// the file's `Builder` lock, or builds alone (a VACUUM: its rename replaces any file another
+/// builder put there, with the same bytes). A failed sync of the file leaves nothing at `path`; a
+/// directory that vanished (NotFound) leaves nothing either, its file gone with it, and `ensure`
+/// retries. A failed sync of a directory that is there leaves the file, which is safe to use (its
+/// bytes were synced before its rename: whole, or absent if the entry doesn't outlive a crash), and
+/// is raised.
 fn build(rel: &PgRelation, e: &SegmentEntry, path: &Path) -> io::Result<()> {
     at("create the directory", fs::create_dir_all(path.parent().expect("a file in a directory")).map_err(|e| vanished(path, e)))?;
     // removed however the build ends (a cancel unwinds through here), unless it was renamed

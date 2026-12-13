@@ -9,7 +9,7 @@ use bitbm25::{Exclusion, Part, Segment};
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
-use crate::cache;
+use crate::cache::{self, Build};
 use crate::options::{from_relation, IndexOptions};
 use crate::page::chain::{read_chain, stamp_mismatch_error};
 use crate::page::manifest::{read_manifest, SegmentEntry};
@@ -172,7 +172,7 @@ pub(crate) static PENDING_DELTA_BUILDS: std::sync::atomic::AtomicU64 = std::sync
 /// The index's segments alone, and how many (the planner's statistics: the pending rows' segment
 /// is never built for them).
 pub(crate) fn segment_parts(rel: &PgRelation) -> (Vec<Part>, u64) {
-    let v = open(rel, false);
+    let v = open(rel, false, Build::WaitForBuilder);
     let n = v.parts.len() as u64;
     (v.parts, n)
 }
@@ -180,12 +180,18 @@ pub(crate) fn segment_parts(rel: &PgRelation) -> (Vec<Part>, u64) {
 /// The index's segments alone, each with its live rows (the planner's pruning estimate,
 /// execution-scale spec §5).
 pub(crate) fn segment_rows(rel: &PgRelation) -> Vec<(u64, Segment)> {
-    let v = open(rel, false);
+    let v = open(rel, false, Build::WaitForBuilder);
     v.entries.iter().zip(v.parts).map(|(e, p)| (e.rows - e.excluded, p.segment)).collect()
 }
 
 pub(crate) fn open_view(rel: &PgRelation) -> View {
-    open(rel, true)
+    open(rel, true, Build::WaitForBuilder)
+}
+
+/// The view a VACUUM opens: a cache file missing it builds itself, never waiting for another
+/// backend's build nor making one wait for its own (`Build::Alone`).
+pub(crate) fn open_view_for_vacuum(rel: &PgRelation) -> View {
+    open(rel, true, Build::Alone)
 }
 
 /// Whether `v` still reads as the index does: the metapage's incarnation, generation and pending
@@ -253,7 +259,7 @@ pub(crate) fn open_entries(rel: &PgRelation, incarnation: u64, generation: u64, 
     // SAFETY: an open relation's locator.
     let l = unsafe { (*rel.as_ptr()).rd_locator };
     let key = |id: u64| (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), incarnation, id);
-    let parts = entries.iter().map(|e| segment_part(rel, incarnation, e, &key)).collect();
+    let parts = entries.iter().map(|e| segment_part(rel, incarnation, e, &key, Build::WaitForBuilder)).collect();
     let pending = match pending {
         PendingSource::Bytes(b) => vec![segment_from_bytes(b)],
         PendingSource::None | PendingSource::Entries(_) => Vec::new(),
@@ -263,9 +269,9 @@ pub(crate) fn open_entries(rel: &PgRelation, incarnation: u64, generation: u64, 
 }
 
 /// Entry `e`'s segment and exclusion as a part, from the backend's caches or read (and cached).
-fn segment_part(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, key: &impl Fn(u64) -> Key) -> Part {
+fn segment_part(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, key: &impl Fn(u64) -> Key, how: Build) -> Part {
     let seg = SEGMENTS.with(|c| c.borrow().get(&key(e.chain.chain_id)).cloned()).unwrap_or_else(|| {
-        let s = cache::ensure(rel, incarnation, e);
+        let s = cache::ensure(rel, incarnation, e, how);
         SEGMENTS.with(|c| c.borrow_mut().insert(key(e.chain.chain_id), s.clone()));
         s
     });
@@ -280,7 +286,7 @@ fn segment_part(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, key: &impl
     Part::new(seg, ex)
 }
 
-fn open(rel: &PgRelation, with_pending: bool) -> View {
+fn open(rel: &PgRelation, with_pending: bool, how: Build) -> View {
     let meta = read_meta(rel);
     let desc = crate::descriptor::read_descriptor(rel, &meta); // refuses another analysis version
     let m = read_manifest(rel, &meta);
@@ -290,7 +296,7 @@ fn open(rel: &PgRelation, with_pending: bool) -> View {
     // SAFETY: an open relation's locator.
     let l = unsafe { (*rel.as_ptr()).rd_locator };
     let key = |id: u64| (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), meta.incarnation, id);
-    let parts: Vec<Part> = m.segments.iter().map(|e| segment_part(rel, meta.incarnation, e, &key)).collect();
+    let parts: Vec<Part> = m.segments.iter().map(|e| segment_part(rel, meta.incarnation, e, &key, how)).collect();
     // forget what this index no longer uses
     let live: std::collections::HashSet<u64> = m.segments.iter().flat_map(|e| [Some(e.chain.chain_id), e.exclusion.map(|c| c.chain_id)]).flatten().collect();
     let mine = |k: &Key| (k.0, k.1, k.2) == (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32());

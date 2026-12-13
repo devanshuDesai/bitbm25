@@ -187,7 +187,7 @@ pub(crate) fn prewarm(index: pgrx::PgRelation, mode: &str) -> i64 {
     let m = crate::page::manifest::read_manifest(&rel, &meta);
     let mut bytes = 0u64;
     for e in &m.segments {
-        drop(crate::cache::ensure(&rel, meta.incarnation, e));
+        drop(crate::cache::ensure(&rel, meta.incarnation, e, crate::cache::Build::WaitForBuilder));
         let path = crate::cache::segment_path(&rel, meta.incarnation, e);
         match crate::cache::read_through(&path) {
             Ok(n) => bytes += n,

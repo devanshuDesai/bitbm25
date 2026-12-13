@@ -1,6 +1,8 @@
 //! VACUUM (spec "VACUUM"): `ambulkdelete` excludes the rows the heap is about to remove, through
 //! the engine's `Exclusion`, under the structure lock; `amvacuumcleanup` flushes, merges what the
-//! engine's `merge_plan` says, and recycles pages.
+//! engine's `merge_plan` says, and recycles pages. Both open the index's view as a VACUUM
+//! (`open_view_for_vacuum`): a cache file missing they build themselves, so no query ever waits for
+//! an autovacuum worker's build, which would cancel the worker (review round 2, I1).
 
 use pgrx::prelude::*;
 use pgrx::PgRelation;
@@ -35,7 +37,7 @@ pub(crate) unsafe fn bulk_delete(
         let dirs = crate::pending::flush_all(&index, &guard);
         injection_point(c"bitbm25-bulkdelete-after-flush");
 
-        let view = crate::view::open_view(&index);
+        let view = crate::view::open_view_for_vacuum(&index);
         let (mut grown, mut claims, mut live, mut removed) = (Vec::new(), Vec::new(), 0u64, 0u64);
         for (entry, part) in view.entries.iter().zip(&view.parts) {
             let mut asked = 0u32;
@@ -147,7 +149,7 @@ fn merge_all(index: &PgRelation) {
     let cap = o.max_merged_segment_kb.map(|kb| kb.saturating_mul(1024));
     let mut skipped = std::collections::HashSet::new();
     loop {
-        let view = crate::view::open_view(index);
+        let view = crate::view::open_view_for_vacuum(index);
         let target = match (&view.desc.ranges, o.target_segment_count) {
             (None, Some(t)) => usize::try_from(t).expect("a u32 fits usize"),
             _ => 0,

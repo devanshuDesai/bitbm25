@@ -58,7 +58,7 @@ pub(crate) fn verify(oid: pg_sys::Oid, deep: bool) {
             Some(Err(err)) => crate::diag::raise_io(&format!("read {}", path.display()), err),
             _ => {}
         }
-        let seg = crate::cache::ensure(&index, meta.incarnation, e);
+        let seg = crate::cache::ensure(&index, meta.incarnation, e, crate::cache::Build::WaitForBuilder);
         let checked = if deep { seg.verify_deep() } else { seg.verify() };
         checked.unwrap_or_else(|err| corrupt(&index, "segment", &e.chain, err.to_string()));
         if let Some(c) = e.exclusion {
