@@ -349,7 +349,9 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   built from the pages by the first backend that needs it, the others waiting for its lock as for
   any lock (`pg_locks`, wait event `Lock:page`, `lock_timeout`). A VACUUM never waits for that
   lock: it builds the file itself, so a query never waits on (and cancels) an autovacuum worker.
-  Disk use is the index plus its cache.
+  The cost is a duplicate build when a query builds the same file at the same moment; the later
+  builder uses the file already in place, so no file a backend has mapped is replaced. Disk use is
+  the index plus its cache.
 - Cache files are synced as Postgres syncs its own, through the same calls, so their guarantee
   follows Postgres's settings: with `fsync = on` a crash leaves each file whole or absent whenever
   Postgres's own files survive it (on macOS, power loss needs `wal_sync_method =

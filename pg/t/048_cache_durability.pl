@@ -8,7 +8,9 @@
 # (c) a VACUUM never takes or waits for a cache file's builder lock (D3 review round 2, I1): a
 #     query that needs the file an autovacuum worker is building builds it itself and cancels no
 #     autovacuum, which finishes; a VACUUM that needs the file a query is building builds it
-#     itself, never waiting for the query;
+#     itself, never waiting for the query; of two such builds the later never replaces the file
+#     the earlier put in place, which others may have mapped (review round 3, I1); a VACUUM that
+#     finds a file damaged replaces it;
 # (d) with no room left for custom wait events, every cache file write still runs (reported under
 #     the generic Extension wait event);
 use strict;
@@ -106,6 +108,8 @@ my $want = $av->safe_psql('postgres', $aq);
 my $anode = $av->safe_psql('postgres', q{SELECT pg_relation_filenode('t_idx')});
 my $awipe = sub { unlink glob($av->data_dir . "/bitbm25_cache/*/*/$anode-*/*.seg") or die 'no cache file of t_idx' };
 my $vacuums = sub { $av->safe_psql('postgres', q{SELECT autovacuum_count FROM pg_stat_user_tables WHERE relname = 't'}) };
+# t_idx's cache files, each with its inode
+my $inodes = sub { return { map { $_ => (stat $_)[1] } glob($av->data_dir . "/bitbm25_cache/*/*/$anode-*/*.seg") } };
 my $point = 'bitbm25-cache-build-after-copy';
 # an autovacuum worker builds the missing file and stops at $point, its copy made
 $awipe->();
@@ -130,10 +134,13 @@ is($lines[-2], $want, '(c) it answers');
 is($abuilt, '1', '(c) having built the file itself');
 is($av->safe_psql('postgres', "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'autovacuum worker' AND wait_event = '$point'"),
 	'1', '(c) while the autovacuum worker is still building it');
+my $by_query = $inodes->();
 $av->psql('postgres', "SELECT injection_points_wakeup('$point')");    # (an error if it is gone)
 ok($av->poll_query_until('postgres', qq{SELECT autovacuum_count > $before FROM pg_stat_user_tables WHERE relname = 't'}),
 	'(c) the autovacuum worker finishes its VACUUM');
 ok(!$av->log_contains(qr/canceling autovacuum task/, $log), '(c) and no autovacuum was cancelled');
+# (no merge rewrites t_idx's one segment here: 100 dead rows of 20000)
+is_deeply($inodes->(), $by_query, '(c) the file the query built is still the one in place: the worker used it, replacing no file a backend maps');
 my @left = glob($av->data_dir . '/bitbm25_cache/*/*/*/*.tmp.*');
 is(scalar(@left), 0, "(c) leaving no temporary file (@left)");
 
@@ -149,18 +156,40 @@ $av->wait_for_event('client backend', $point);
 my ($vrc, $vout, $verr) = $av->psql('postgres', q{SET lock_timeout = '1s'; VACUUM (INDEX_CLEANUP ON) t; SELECT bitbm25.test_cache_files()});
 is($verr, '', '(c) a VACUUM (bulk delete and cleanup) that needs the file a query is building never waits for it');
 like($vout, qr/^\d+ [1-9]\d*$/, '(c) it built the file itself');
+my $by_vacuum = $inodes->();
 $av->safe_psql('postgres', "SELECT injection_points_wakeup('$point')");
 my ($bout) = $b->query('SELECT 1');
 my $berr = $b->{stderr};
 $b->quit;
 is($berr, '', '(c) the query that was building it raised nothing');
 like($bout, qr/^\Q$want\E/, '(c) and answers');
+# (no merge rewrites the segment: 200 dead rows of 20000, under dead_percent_threshold)
+is_deeply($inodes->(), $by_vacuum, '(c) the file the VACUUM built is still the one in place: the query used it');
 @left = glob($av->data_dir . '/bitbm25_cache/*/*/*/*.tmp.*');
 is(scalar(@left), 0, "(c) leaving no temporary file (@left)");
 # (bounded: where a VACUUM still waited for a builder, the worker or query it waited for may be
 # parked at $point)
 my ($vrc2, $vout2, $verr2) = $av->psql('postgres', q{SET statement_timeout = '60s'; SELECT bitbm25.verify('t_idx'::regclass)});
 is($verr2, '', '(c) the index verifies');
+# a VACUUM that finds a file damaged builds it and replaces it: the one file a build replaces is
+# one its builder judged damaged (a VACUUM with no dead rows opens the index's view in cleanup)
+my ($dfile) = glob($av->data_dir . "/bitbm25_cache/*/*/$anode-*/*.seg");
+my ($drel) = $dfile =~ m{(bitbm25_cache/.*)$};
+my $dino = (stat $dfile)[1];
+open(my $dfh, '+<', $dfile) or die "$dfile: $!";
+print $dfh 'XXXXXXXX';
+close($dfh);
+$log = -s $av->logfile;
+my ($drc, $dout, $derr) = $av->psql('postgres', q{SET statement_timeout = '60s'; VACUUM t; SELECT bitbm25.test_cache_files()});
+is($derr, '', '(c) a VACUUM that finds a cache file damaged raised nothing');
+like($dout, qr/^\d+ [1-9]\d*$/, '(c) it built the file itself');
+ok($av->log_contains(qr/rebuilding damaged cache file \Q$drel\E/, $log), '(c) having judged it damaged');
+isnt((stat $dfile)[1], $dino, '(c) and replaced it');
+open($dfh, '<', $dfile) or die "$dfile: $!";
+read($dfh, my $head, 8);
+close($dfh);
+isnt($head, 'XXXXXXXX', '(c) with its bytes whole');
+like($av->safe_psql('postgres', "$aq; SELECT bitbm25.test_cache_files()"), qr/\n\d+ 0$/, '(c) which the next query maps, building none');
 $av->stop;
 # ---- (d) no room for custom wait events ----
 my $w = PostgreSQL::Test::Cluster->new('cache_wait_events');
