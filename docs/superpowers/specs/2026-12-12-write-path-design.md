@@ -1,7 +1,8 @@
 # Write path: analyze at insert, read only what's new, merge in bounded steps
 
 **Date:** 2026-12-12, revised 2026-12-14 with your direction (below). **Status:** approved for
-planning; you review the plan.
+planning; you review the plan. The plan's adversarial review (Codex, round 1, 2026-12-14) found
+four places where this spec was wrong; §2 G3, §4.2's switch, §4.3, §5, §6 and §9 call 6 are corrected.
 **Code it starts from:** `piece-es-d` at `3896a05` (wave 4's D3 and D4 with their review fixes).
 **Evidence:**
 - open-search-bench `research/fts/write-path-techniques.md`, the survey of 29 techniques and three ranked designs;
@@ -82,7 +83,8 @@ runs on its own.
 - G2. Insert p99 **≤ 50 ms** (today 207–339 ms). Bounded extra work:
   - a row's insert does at most one flush, as today;
   - a statement does at most one capped merge, at its end.
-- G3. Segment count between VACUUMs bounded by a formula (§4.3), not by how often VACUUM runs.
+- G3. Segment count between VACUUMs bounded for the scheduler this design actually runs (§4.3),
+  and measured on adversarial workloads, not left to how often VACUUM runs.
 - G4. The cost analysis adds to a single-row INSERT cut as far as the work allows. The reference
   is built-in FTS on the same rows (`to_tsvector` plus GIN), which pays analysis in every INSERT
   too. The §5 single-row limits are the ceiling, not the target.
@@ -211,8 +213,11 @@ fit under `bitbm25.parallel_pending_bytes`, instead of building the pending list
 (parallel.rs:375–386). Larger lists are built by each claimant from the records, as today.
 
 **The switch** keeps today's name and default: `bitbm25.enable_pending_reuse`, off until the gate
-decides. Off means one pending segment built per query, as today, but from records when they are
-pre-analyzed.
+decides. Off keeps today's behaviour exactly: a backend reuses its pending segment while the list's
+endpoints are unchanged (view.rs `pending_segments` does this with the switch off too), and
+rebuilds the whole list when they move, from records when they are pre-analyzed. On adds the
+incremental parts above. Neither mode gives up the unchanged-endpoint reuse, so a static pending
+list is built once per backend, as today.
 
 ### 4.3 Bounded flushes and merges by inserters (Design 2, option B)
 
@@ -239,9 +244,10 @@ lock.
 
 **One capped merge per statement.** With the index option `merge_on_insert` on (§6), a statement
 whose own inserts flushed does one merge at its end, in `aminsertcleanup`. PG17 and PG18 both call
-it once per statement per index. A per-backend flag, set in `maybe_flush` and cleared there,
-records whether this statement flushed. So a COPY that crosses the threshold 19 times does one
-merge, not 19. A statement that errors never reaches `aminsertcleanup` and merges nothing. The
+it once per `IndexInfo` an executor opened. Whether this execution flushed is kept in
+`IndexInfo.ii_AmCache`, allocated in `ii_Context`, as BRIN keeps its insert state, so nested
+trigger statements and caught errors cannot leave or steal the mark. So a COPY that crosses the
+threshold 19 times does one merge, not 19. A statement that errors never reaches `aminsertcleanup` and merges nothing. The
 merge runs these steps:
 1. Read the manifest.
 2. Run `merge_plan` per partition range, as VACUUM's `merge_all` does (vacuum.rs:144–216).
@@ -250,6 +256,11 @@ merge runs these steps:
      cap**, 4 × `max_mutable_segment_size`. This is the splitting `max_merged_segment_size` already
      does, measured the same way, in chain bytes.
    - Take the newest run of two or more. A segment above the cap is never merged by an inserter.
+   - **Never an input with exclusions.** Deleted rows count toward BM25 statistics until VACUUM
+     rewrites their segment (the README's statistics rule). An inserter merge that dropped them
+     would change scores at insert time, even from a transaction that later aborts. So inserters
+     merge only segments with no exclusions, and VACUUM stays the only operation that changes the
+     statistics, as today.
 3. Take the **merge lock** without waiting, run that one merge, and release it. If the lock is
    busy, skip.
    - The merge itself is today's `merge_all` body: merge outside the structure lock, write the
@@ -277,11 +288,14 @@ today. Pages of replaced segments are retired with an xid horizon at the swap an
 VACUUM's `Recycle`. That is nbtree's drain rule and today's behaviour, so no page is reused
 while a query on an older manifest might read it, on the primary or on a standby.
 
-**Bound.** Between VACUUMs, segments under the cap stay O(log₂(cap ÷ unit)) per range: at most
-about 3 at a 4× cap. Segments above half the cap grow by at most 2 × (bytes inserted since the
-last VACUUM) ÷ cap. At 1,600 rows/s and a 1 MB unit that is about 8 per minute between autovacuum
-runs. Autovacuum's insert threshold (`autovacuum_vacuum_insert_threshold`, PG13+) runs them on
-insert-only tables.
+**Bound.** The engine's logarithmic rule holds only when it runs after every new segment. Under B
+it runs at most once per statement, is skipped while the merge lock is busy, and skips inputs with
+exclusions; `partition_by` and the 16,384-row limit make several or small segments per flush. The
+plan derives the bound this scheduler actually gives, and the gate measures segment count between
+VACUUMs on adversarial workloads: a COPY of many flushes, many concurrent inserters, a partitioned
+index, small caps. Where B gives no hard bound, G3 is reported unmet and the missing work goes to
+option A (§8). The earlier formula here did not follow from the algorithm. Autovacuum's insert
+threshold (`autovacuum_vacuum_insert_threshold`, PG13+) runs VACUUM on insert-only tables.
 
 **Errors and interrupts inside the inserter's merge:**
 - The merge's `stop` callback watches for a pending interrupt. On cancel or `statement_timeout`
@@ -328,6 +342,14 @@ in the README, per the standing rule that every default must pass the gate.
 | Autovacuum time per run on the write benchmark | `log_autovacuum_min_duration = 0` | ≤ 1.0× | lower: fewer, smaller merges left |
 | Standby replay lag p99, and standby query p99, during the write benchmark | a local streaming standby; `pg_stat_replication.replay_lag` | ≤ 1.1× | merges ship more full-page images, and each new segment's cache file is built once per standby |
 | Per-backend memory for the pending view | peak RSS delta per reader | ≤ 1.5× today's single pending segment | parts sum to about one segment |
+| Reads during inserts (top 10, counts, aggregates), at equal achieved write work | write benchmark, against W0 with reuse off and on | ≥ 1.0× | the point of the design |
+
+The plan adds matched gates against `3896a05` for operations this table does not name, each with
+an explicit limit: latency of the inserts that flush or merge (not only the global p99), achieved
+write throughput, count and aggregate retries during inserts, reads of a static pending list,
+concurrent writers' memory, segment debt after a large COPY, waits on the merge lock by manual
+VACUUM and concurrent builds, and every shipped tokenizer's single-row INSERT. A run whose writers
+fall behind the offered rate is compared at equal committed work, not equal duration.
 
 **Goals as gates**: G1, G2 and G3 on the same runs, at `fsync = on` and `off`.
 
@@ -353,15 +375,17 @@ do.
 **Fast searches or fast inserts.** Two index options carry the trade, as GIN's `fastupdate` does
 for GIN. The README gets a table with both settings' measured numbers from the gate:
 
-| | Favour searches (defaults) | Favour single-row inserts |
+| | Favour searches | Favour single-row inserts |
 |---|---|---|
 | `pending_analyzed` | on | off |
 | `merge_on_insert` | on | off |
 | What you get | reads during inserts within 1.5× of reads alone; insert p99 ≤ 50 ms; segment count bounded | today's single-row INSERT median; reads re-analyze new rows; VACUUM alone merges |
 
-`pending_analyzed` defaults on because analysis at insert is what built-in FTS does: `to_tsvector`
-runs in every INSERT, and GIN defers only the index update. Off defers analysis too, which
-built-in FTS never does. `enable_pending_reuse` is not part of the trade: it costs inserts nothing.
+No default is assumed for either option. Each ships on only if its whole configuration passes
+every §5 row, the single-row INSERT rows included, after G4. If a cost remains, the gate's
+measured numbers for both columns come to you and you choose the default. Built-in FTS is the
+reference for G4's cost, not a reason to default on. `enable_pending_reuse` is not part of the
+trade: it costs inserts nothing, and per-backend parts help readers with raw records too.
 
 TIN's `tin.index_maintenance_mode` is mapped in the docs: `background` and `foreground` correspond
 to `merge_on_insert = on`, and `manual` to `off`. VACUUM still merges in every mode.
@@ -370,7 +394,10 @@ to `merge_on_insert = on`, and `manual` to `off`. VACUUM still merges in every m
 
 - **Exactness:**
   - the `add_row` / `add_analyzed` byte-equality property test (§4.1);
-  - n pending parts against one pending segment, bit for bit, extending today's reuse tests;
+  - n pending parts against an independent single-pending-segment reference, comparing every
+    score's `f32::to_bits`, not the existing oracle's 1e-5 tolerance;
+  - scores before and after an inserter merge, bit for bit, including a merge from a
+    transaction that then rolls back;
   - mixed raw and pre-analyzed lists;
   - jsonb paths discovered between parts;
   - `partition_by` flushes from records.
@@ -433,10 +460,11 @@ decisions from the user. The fifth came later, from D3's second review:
    The cost: `lock_timeout` no longer bounds that wait. The other fix, shortening how long
    `ambulkdelete` holds the structure lock, is left for later because it changes the exclusion
    pass.
-6. **`pending_analyzed` defaults on** (§6), matching built-in FTS's cost model, with off as the
-   fast-insert setting. Cost if wrong: users who never search during inserts pay about 7 µs per
-   single-row INSERT until they turn it off. Made 2026-12-14 from your direction; check it in the
-   plan review.
+6. **No assumed default for `pending_analyzed` or `merge_on_insert`** (§6). This replaces the
+   first draft's "on by default". The plan's adversarial review pointed out that on would slow
+   every upgrading user's single-row INSERTs by an estimated 1.35–2.71×, which your direction
+   rules out unless you choose it. The gate decides; a trade that remains comes to you with both
+   columns measured. Cost if wrong: the read gains arrive only after your choice.
 7. **Options c and A follow b and B rather than replacing them** (§8). Their gain is measured
    against what b and B leave, and both build on b and B's pieces (parts, records, the merge
    lock). Cost if wrong: the last few percent of reads and a few tens of ms of insert tail arrive
