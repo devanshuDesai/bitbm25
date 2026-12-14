@@ -126,6 +126,15 @@ mod bitbm25 {
         crate::scale::prewarm(index, mode)
     }
 
+    /// The pending-list flushes this backend has published since it started (an INSERT past a
+    /// threshold, or a VACUUM run in this session). Read in the same transaction as an INSERT, it
+    /// tells exactly whether that INSERT flushed; it reads one counter in this backend's memory and
+    /// no index.
+    #[pg_extern(volatile, parallel_restricted)]
+    fn backend_flushes() -> i64 {
+        crate::pending::FLUSHES.load(std::sync::atomic::Ordering::Relaxed) as i64
+    }
+
     /// What the index is and holds: options as stored and built, fields, columns, jsonb paths,
     /// generation, segments, pending list, merge debt, metapage claims, cache files.
     #[pg_extern(stable, parallel_restricted)]

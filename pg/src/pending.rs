@@ -145,6 +145,9 @@ fn corrupt(index: &PgRelation, detail: String) -> ! {
         .raise()
 }
 
+/// The flushes this backend has published (`bitbm25.backend_flushes`).
+pub(crate) static FLUSHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// TIN's row threshold for a flush; the byte threshold is the index's `max_mutable_segment_size`.
 const FLUSH_ROWS: u64 = 16_384;
 
@@ -160,23 +163,30 @@ pub(crate) fn maybe_flush(index: &PgRelation, pending: &PendingRef) {
     let Some(guard) = structure_lock(index, over(pending, 4)) else { return };
     // whoever held the lock may have flushed already
     if over(&read_meta(index).pending, 1) {
-        flush_all(index, &guard);
+        let dirs = flush_all(index, &guard);
+        drop(guard);
+        dirs.sync();
     }
 }
 
 /// Flushes every entry up to the tail as it is now: a segment built from them and written to its
 /// own chain, then one manifest swap that adds it and moves the list's head past them (spec
 /// "Flushing"). With `partition_by`, one segment per key range the rows touch, in range order,
-/// all added by that one swap (execution-scale spec §5). Entries appended meanwhile stay pending.
-/// The caller holds the structure lock.
-pub(crate) fn flush_all(index: &PgRelation, _guard: &StructureGuard) {
+/// all added by that one swap (execution-scale spec §5). Each segment's cache file is written from
+/// its bytes and installed before the swap, so no query builds it: written and synced as each
+/// segment is (its bytes exist only here, under the lock: the list is claimed under it), the WAL of
+/// their chain ids flushed once, all renamed into place just before the swap. Entries appended
+/// meanwhile stay pending. The caller holds the structure lock, and syncs the files' directory
+/// (the `DirSync` returned) once it has released it.
+pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) -> crate::cache::DirSync {
     fn raise<T>(e: std::io::Error) -> T {
         crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
     }
+    assert_eq!(guard.rel().oid(), index.oid(), "the structure lock of the index flushed");
     let meta = read_meta(index);
     let p = meta.pending;
     if p.head == p.tail {
-        return;
+        return crate::cache::DirSync::none();
     }
     let s = scan(index, &p);
     let desc = crate::descriptor::read_descriptor(index, &meta);
@@ -192,7 +202,7 @@ pub(crate) fn flush_all(index: &PgRelation, _guard: &StructureGuard) {
             ranges.entry(desc.range_of_row(&key_cols, &r.2.values)).or_default().push(r);
         }
     }
-    let (mut segs, mut claims) = (Vec::with_capacity(ranges.len()), Vec::with_capacity(ranges.len()));
+    let (mut segs, mut claims, mut drafts) = (Vec::with_capacity(ranges.len()), Vec::with_capacity(ranges.len()), Vec::with_capacity(ranges.len()));
     for range in ranges.into_values() {
         let mut b = desc.builder();
         for (id, _, row) in range {
@@ -202,12 +212,18 @@ pub(crate) fn flush_all(index: &PgRelation, _guard: &StructureGuard) {
         let info = b.write_to(&mut bytes).unwrap_or_else(raise);
         let (chain, crc, claimed) = write_exact(index, Kind::Segment, &bytes, || crate::inject::injection_point(c"bitbm25-flush-after-claim"));
         crate::inject::injection_point(c"bitbm25-flush-after-write");
-        segs.push(SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: claimed.pages.clone() });
+        let entry = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: claimed.pages.clone() };
+        drafts.push(crate::cache::Draft::bytes(index, &bytes));
+        segs.push(entry);
         claims.push(claimed);
     }
+    let wal = crate::cache::flush_wal(index);
+    let installed = crate::cache::install(guard, &wal, segs.iter().zip(drafts));
     crate::inject::injection_point(c"bitbm25-flush-ranges-before-swap");
     let flushed = Flushed { head: p.tail, rows: s.rows.len() as u64, bytes: bytes_flushed, pages: s.pages, overflow: s.overflow };
     swap(index, Delta::AddSegments { segs, flushed: Some(flushed), claims });
+    FLUSHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    installed.published()
 }
 
 /// The entries' rows, decoded under the current descriptor (an entry written under fewer jsonb

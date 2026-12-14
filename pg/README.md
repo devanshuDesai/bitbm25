@@ -344,8 +344,24 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
 
 - Everything is in the index's own pages, WAL-logged with Postgres's Generic WAL and full page
   images: crash recovery, streaming replicas, base backups and PITR work as for any index.
-- Each backend maps the index's segments from cache files under `$PGDATA/bitbm25_cache`, built on
-  first use from the pages and checked against them. Disk use is the index plus its cache.
+- Each backend maps the index's segments from cache files under `$PGDATA/bitbm25_cache`. Whoever
+  publishes a segment (a build, a flush, a VACUUM merge) writes its file first; a missing one is
+  built from the pages by the first backend that needs it, the others waiting for its lock as for
+  any lock (`pg_locks`, wait event `Lock:page`, `lock_timeout`). A VACUUM never waits for that
+  lock: it builds the file itself, so a query never waits on (and cancels) an autovacuum worker.
+  The cost is a duplicate build when a query builds the same file at the same moment. Where the
+  file system makes hard links, the later builder uses the file already in place, so a build never
+  replaces a good file a backend has mapped, save in a window of microseconds when two builders
+  both found the same file damaged. Where it makes none, a build falls back to a rename, and two
+  builds at once can replace a mapped copy, whose disk stays held until the backends that mapped it
+  exit. Disk use is the index plus its cache.
+- Cache files are synced as Postgres syncs its own, through the same calls, so their guarantee
+  follows Postgres's settings: with `fsync = on` a crash leaves each file whole or absent whenever
+  Postgres's own files survive it (on macOS, power loss needs `wal_sync_method =
+  fsync_writethrough`, as it does for Postgres's files). With `fsync = off` nothing is synced and
+  every start of the server rebuilds the cache, as does turning `fsync` on or off. Unlogged and
+  temporary indexes' files are never synced; an unlogged index's cache starts over at each start
+  of the server.
 - Inserts append to a pending list. Queries search it like any other segment. Once it passes
   `max_mutable_segment_size` bytes or 16,384 rows, the inserting backend flushes it into a new
   segment.
@@ -437,7 +453,7 @@ Skipped By Filter`, `Rows Scored`, `Searches`, `Heap Fetches`, `Heap Pages`, `Ca
 the index's columns, `pg_stats`' rule) sees `Engine Counters: hidden (row-level security)` in place
 of the row and block counts.
 
-Four switches change how a scan reads the heap and how it is planned. Each is a `Userset` GUC, off
+Five switches change how a scan reads the heap and how it is planned. Each is a `Userset` GUC, off
 by default this round:
 
 | Switch | What it does | Shown in `EXPLAIN` |
@@ -446,6 +462,7 @@ by default this round:
 | `bitbm25.enable_index_only` | A scan whose outputs and filters are all covered columns of the index (exact types: integers, floats, `bool`, `uuid`, dates and timestamps, `numeric` with a typmod, `text` and `varchar` keywords, integer, date and timestamp ranges; not a plain `numeric` or `numrange`), with `ctid` read only as `score`'s or `score_bound`'s argument, returns them from the index for rows on all-visible pages, reading the heap only for the rest, as an index-only scan does | `Output From Index: ...`, `Heap Fetches` |
 | `bitbm25.enable_join_limit_hint` | A `LIMIT` above a join to tables reached through validated, enforced, non-deferrable foreign keys over `NOT NULL` columns (so each row joins exactly once) sizes the scan's first batch for the limit | `Join Limit Hint: n` |
 | `bitbm25.enable_pending_reuse` | A backend keeps the segment it built of an index's pending rows; after more inserts it builds only the rows appended since, while the list's head and the index are unchanged | `Pending Rows Searched` |
+| `bitbm25.enable_generic_order_pushdown` | A generic plan whose estimate comes from a parameter is planned without the unordered scans (one index's, and those over several indexes) when an ordered scan gives the query's whole `ORDER BY` under a constant `LIMIT` (and `OFFSET`): one table (a partitioned one too), no `GROUP BY`, `DISTINCT`, aggregate, set-returning function, `WITH TIES` or `FOR UPDATE`. The estimate is the parameter's when the most selective condition holding a `==>` (outside `NOT`) reads a parameter, as `$1`, `lower($1)`, `$1::text` or `ANY ($1)` do; a rarer literal `==>` beside it keeps both scans. A window `count(*) OVER ()` beside such a top k is answered by the count beside the ordered scan alone; a window with its own `ORDER BY` is left as it is. Generic plans: a prepared statement's after its custom plans, or under `plan_cache_mode = force_generic_plan`; PL/pgSQL's likewise (its custom plans read the variables' values); a `LANGUAGE sql` function's statements on every call on Postgres 17, which plans them without the arguments' values, and once its plan cache makes a generic plan on 18. A generic plan estimates a parameter's matches at Postgres's default selectivity (0.5% of the rows) and so may sort an unordered scan of many thousands; the ordered scan bounded by the `LIMIT` is several times faster there, and up to 0.6 ms slower where the query matches only a few thousand rows | `Sort Keys`, no `Sort` above the scan |
 
 A single-index scan (rows in any order, a top k, a matcher) can run in parallel under Gather or
 Gather Merge. `bitbm25.max_parallel_workers` caps its workers under Postgres's
@@ -454,7 +471,7 @@ parallel scan is planned until it is set. A row scan plans at most one worker fe
 parts (its segments, and its pending rows as one more), and a matcher scan as many as Postgres plans
 for the table's pages (none when an index expression or the index's predicate calls a function not
 marked `PARALLEL SAFE`: its participants compute them for each row), when the scan is expected to
-read at least `bitbm25.parallel_min_matches` (100,000) matches, or rows for a matcher. The leader
+read at least `bitbm25.parallel_min_matches` (45,000, calibrated) matches, or rows for a matcher. The leader
 opens the index once and passes its view (each segment by its place in the index), its statistics
 and its pending rows' segment (up to `bitbm25.parallel_pending_bytes`, 64 MB; a larger one is built
 by the participant that claims it) to the workers through the query's shared memory: every
@@ -477,6 +494,20 @@ planning takes 0.2% to 0.8% more instructions (590 to 6,400 a statement in our p
 An index built into 8 segments (`target_segment_count = 8`), which lets a row scan use more workers,
 costs today's serial top 10 and count queries 2.6% to 5.2% more instructions than the same index in
 one segment.
+
+The planner prices the heap pages a scan in score or column order reads as Postgres prices an
+index scan's: the pages `index_pages_fetched` counts, at `random_page_cost` each, as reads from
+storage. On data that is cached or on SSD, lower `random_page_cost` (to 1.1, say), as Postgres's
+documentation advises. At the default 4, a top k of thousands of rows in column order, or with a
+window beside it, can cost more than sorting every match, and the planner picks the Sort when the
+ordered scan is several times faster. On a 100,000-row table, the top 5,000 by a column of a query
+matching 99% of the rows took 25 ms with the Sort chosen at 4 and 8 ms with the ordered scan chosen
+at 1.1.
+
+Under a `LIMIT` the planner charges such a scan the heap of the k rows it returns in full (they
+share no pages with the matches past them), and each row its other conditions reject on the way its
+share of every match's heap, as Postgres prorates an index scan's. A plan over several indexes in
+score or column order, and a scan below a join under `Join Limit Hint`, are priced the same way.
 
 ### Partitioned tables
 
@@ -556,6 +587,10 @@ a container's entrypoint) once it accepts connections.
   `See bitbm25 error <id>.`, and `docs/errors/<id>.md` explains it.
 - `EXPLAIN` shows the scan's `Predicate` (the tree), `Sort Keys`, `Limit Hint` and
   `Not Pushed Down` (each clause Postgres rechecks, and why).
+- Under a `Limit`, an ordered scan's total cost in `EXPLAIN` is its whole run: the work of the k
+  rows the `Limit` reads, scaled by the scan's rows over k (as Postgres shows an index scan's whole
+  run under a `Limit`). The `Limit`'s cost, k over the rows of that run past the scan's startup, is
+  what the plan is chosen by.
 - `SET bitbm25.planner_warnings = on` makes the planner say, as NOTICEs, what it didn't push down,
   when it chose the matcher scan, and when a `LIMIT` couldn't stop the scan early.
 - `EXPLAIN VERBOSE` shows `bitbm25.score_bound(ctid, K)` where you wrote `bitbm25.score(ctid)`,
@@ -616,7 +651,8 @@ a container's entrypoint) once it accepts connections.
   expect slower queries, on such tables.
 - Cache files are per server, not replicated: after a failover (or a restore) every segment's file
   is rebuilt from the index's pages by the first backend that needs it, and a `statement_timeout`
-  shorter than one segment's copy keeps cancelling that. Run one query without the timeout first.
+  shorter than one segment's copy keeps cancelling that. Run one query without the timeout first
+  (or `bitbm25.prewarm`). Under `fsync = off` the same happens after every restart.
 - A backend lets go of the cache files of merged-away segments when it next opens the index, so
   idle pooled connections can hold deleted files' disk space.
 - BM25 statistics count every row of the table, as any index's statistics do: under row-level

@@ -24,6 +24,7 @@
 ## Functions
 
 - [bitbm25.cache_bytes](functions/cache_bytes.md): Bytes of the index's cache files in the data directory, what the index takes on disk beside `pg_relation_size`; 0 before any backend has mapped it
+- [bitbm25.backend_flushes](functions/backend_flushes.md): The pending-list flushes this backend has published since it started (all indexes); the rise across a statement is exactly the flushes it published
 - [bitbm25.alias](functions/alias.md): `value` itself; as an index column and in a query, `bitbm25.alias(col, 'name')` is a column of its own over `col` (its own analysis, statistics and positions), for several analyses of one column
 - [bitbm25.check_synonym_rule](functions/check_synonym_rule.md): True for a valid rule; otherwise raises `synonym-rule-invalid` saying where (for a `CHECK` constraint on a rules table)
 - [bitbm25.expand_synonyms](functions/expand_synonyms.md): TINQL for `words` with each matched run replaced by `[alternative ...]`, for `field ==> ...`

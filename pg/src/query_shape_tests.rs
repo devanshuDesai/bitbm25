@@ -1499,6 +1499,67 @@ mod tests {
         }
     }
 
+    /// (startup, total) of the first plan line of `sql` holding `node`.
+    fn node_costs(sql: &str, node: &str) -> (f64, f64) {
+        let lines: Vec<String> = Spi::connect(|c| c.select(&format!("EXPLAIN {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
+        let l = lines.iter().find(|l| l.contains(node)).unwrap_or_else(|| panic!("no {node}: {lines:?}"));
+        let (a, b) = l[l.find("cost=").unwrap() + 5..].split(' ').next().unwrap().split_once("..").unwrap();
+        (a.parse().unwrap(), b.parse().unwrap())
+    }
+
+    /// M-3: decision 25's option C leaves out a multi-index plan's unordered variants as it does one
+    /// index's unordered scan. A generic top 10 over two indexes, its estimate the parameters', is
+    /// offered the ordered multi plan alone with the switch on, both with it off; without a LIMIT,
+    /// or with a rarer literal `==>` driving the estimate, both are offered either way.
+    #[pg_test]
+    fn generic_order_pushdown_takes_multi_unordered_plans() {
+        multi_tables();
+        let paths = |sql: &str, on: bool| -> Vec<String> {
+            Spi::run(&format!(
+                "SET LOCAL plan_cache_mode = force_generic_plan; SET LOCAL bitbm25.enable_generic_order_pushdown = {}; PREPARE g(text, text) AS {sql}",
+                if on { "on" } else { "off" }
+            ))
+            .unwrap();
+            crate::scan::plan::LAST_PATHS.with(|p| p.borrow_mut().clear());
+            Spi::run("EXPLAIN EXECUTE g('w1', 'w2')").unwrap();
+            Spi::run("DEALLOCATE g").unwrap();
+            crate::scan::plan::LAST_PATHS.with(|p| p.borrow().iter().filter(|t| t.starts_with("bitbm25 multi Multi")).cloned().collect())
+        };
+        let mut bad = Vec::new();
+        for (sql, takes) in [
+            ("SELECT id FROM m WHERE title ==> $1 AND body ==> $2 ORDER BY bitbm25.score(ctid) DESC LIMIT 10", true),
+            ("SELECT id FROM m WHERE title ==> $1 AND body ==> $2 ORDER BY bitbm25.score(ctid) DESC", false),
+            ("SELECT id FROM m WHERE title ==> $1 AND body ==> $2 AND note ==> 'w9' ORDER BY bitbm25.score(ctid) DESC LIMIT 10", false),
+        ] {
+            let (off, on) = (paths(sql, false), paths(sql, true));
+            let ok = off.iter().any(|t| t.contains(" ordered")) && off.iter().any(|t| !t.contains(" ordered"))
+                && on.iter().any(|t| t.contains(" ordered")) && on.iter().any(|t| !t.contains(" ordered")) != takes;
+            if !ok {
+                bad.push(format!("{sql}: off {off:?}, on {on:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// M-1: a multi-index ordered plan (NRA here) is priced as one index's top k is (D4's Y): under
+    /// LIMIT k its run holds its k rows' heap and the passes they take, scaled by rows/k, so the
+    /// Limit's share of it (the Limit's total less the scan's startup) is the same for a narrow and a
+    /// broad intersection. Postgres's proration (k/rows of every candidate's heap) would shrink it as
+    /// the candidates grow.
+    #[pg_test]
+    fn multi_top_k_heap_is_k_rows() {
+        multi_tables();
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
+        let share = |w: &str| {
+            let q = format!("SELECT id FROM m WHERE {w} ORDER BY bitbm25.score(ctid) DESC LIMIT 10");
+            let e = explain(&q);
+            assert!(e.contains("Combine: intersect") && e.contains("Sort Keys: score DESC") && !sorted_above(&e), "{q}: {e}");
+            node_costs(&q, "Limit").1 - node_costs(&q, "Custom Scan").0
+        };
+        let (narrow, broad) = (share("title ==> 'w1' AND body ==> 'w2'"), share("title ==> 'w1 OR w2 OR w3' AND body ==> 'w0 OR w1 OR w2'"));
+        assert!(narrow > 1.0 && (narrow - broad).abs() <= 0.02, "the Limit's share: narrow {narrow}, broad {broad}");
+    }
+
     #[pg_test]
     fn nra_equals_exhaustive() {
         top_k_equals_exhaustive("AND", "intersect");

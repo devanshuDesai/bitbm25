@@ -83,6 +83,9 @@ mod tests {
     #[pg_test]
     fn explain_counters_every_format() {
         t_table();
+        // the ordered scan's counters are what's checked; at random_page_cost 4 the Sort over the
+        // unordered scan prices below it on t's 11 pages (D4's ledger: a pricing loss, 1.3x slower)
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
         let n = scan_node(TOP);
         for p in PROPERTIES {
             assert!(n[p].is_i64(), "{p}: {n}");
@@ -100,6 +103,27 @@ mod tests {
         // the heap pages are the fetched rows' distinct blocks
         let pages: i64 = Spi::get_one(&format!("SELECT count(DISTINCT (ctid::text::point)[0]) FROM t WHERE id IN ({TOP})")).unwrap().unwrap();
         assert_eq!(n["Heap Pages"], pages, "{n}");
+    }
+
+    /// M-5, beside the pins of `explain_counters_every_format` and `read_ahead_within_buffered`: TOP's
+    /// default plan, unpinned (at random_page_cost 4 a Sort over the unordered scan on t's 11 pages,
+    /// D4's ledger), returns a top 10 by score: ten distinct rows in score order whose scores are the
+    /// ten best of every match's. Which of the rows tied at the tenth score come, and in what order
+    /// among themselves, is left to the plan, as SQL leaves it.
+    #[pg_test]
+    fn top_rows_unpinned() {
+        t_table();
+        let scores: std::collections::HashMap<i32, f32> = Spi::connect(|c| {
+            c.select("SELECT id, bitbm25.score(ctid) FROM t WHERE body ==> 'w1'", None, &[]).unwrap().map(|r| (r.get::<i32>(1).unwrap().unwrap(), r.get::<f32>(2).unwrap().unwrap())).collect()
+        });
+        let got: Vec<i32> = Spi::connect(|c| c.select(TOP, None, &[]).unwrap().map(|r| r.get::<i32>(1).unwrap().unwrap()).collect());
+        assert_eq!(got.len(), 10, "{got:?}");
+        assert_eq!(got.iter().collect::<std::collections::HashSet<_>>().len(), 10, "{got:?}");
+        let mine: Vec<f32> = got.iter().map(|id| scores[id]).collect();
+        assert!(mine.windows(2).all(|w| w[0] >= w[1]), "in score order: {mine:?}");
+        let mut best: Vec<f32> = scores.values().copied().collect();
+        best.sort_by(|a, b| b.total_cmp(a));
+        assert_eq!(mine.iter().map(|s| s.to_bits()).collect::<Vec<_>>(), best[..10].iter().map(|s| s.to_bits()).collect::<Vec<_>>(), "the ten best scores");
     }
 
     /// Searches count only under ANALYZE: neither the query alone nor a plain EXPLAIN counts one.
@@ -292,6 +316,8 @@ mod tests {
     #[pg_test]
     fn read_ahead_within_buffered() {
         t_table();
+        // the ordered scan's read-ahead is what's checked (pinned as explain_counters_every_format)
+        Spi::run("SET LOCAL enable_sort = off").unwrap();
         Spi::run("SET bitbm25.enable_read_stream = on").unwrap();
         let text = analyze(TOP);
         assert_eq!(property(&text, "Searches"), Some(1), "{text}");
@@ -528,6 +554,29 @@ mod tests {
         Spi::run("RESET ROLE").unwrap();
     }
 
+    /// (startup, total) of `sql`'s first plan node whose line holds `node`.
+    fn node_costs(sql: &str, node: &str) -> (f64, f64) {
+        let plan = explain("COSTS ON", sql);
+        let l = plan.lines().find(|l| l.contains(node)).unwrap_or_else(|| panic!("no {node}: {plan}"));
+        let (a, b) = l[l.find("cost=").unwrap() + 5..].split(' ').next().unwrap().split_once("..").unwrap();
+        (a.parse().unwrap(), b.parse().unwrap())
+    }
+
+    /// M-1: under the join limit hint the scan is priced as the same top k alone (`limit_hint`'s,
+    /// D4's Y): its run holds its k rows' heap and passes, scaled by rows/k, so the Limit above the
+    /// join (each scan row joining one author) pays them whole. With the hint off it costs what it
+    /// costs with no LIMIT.
+    #[pg_test]
+    fn join_hint_prices_the_k_rows() {
+        fk_tables();
+        Spi::run("SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off; SET LOCAL enable_sort = off").unwrap();
+        let alone = |tail: &str| node_costs(&format!("SELECT p.id FROM posts p WHERE p.body ==> 'w1' ORDER BY bitbm25.score(p.ctid) DESC{tail}"), "Custom Scan");
+        assert!(explain("COSTS OFF", JOIN).contains("Join Limit Hint: 10"));
+        assert_eq!(node_costs(JOIN, "Custom Scan"), alone(" LIMIT 10"), "the hinted scan");
+        Spi::run("SET LOCAL bitbm25.enable_join_limit_hint = off").unwrap();
+        assert_eq!(node_costs(JOIN, "Custom Scan"), alone(""), "the scan without the hint");
+    }
+
     /// A foreign key the rows don't keep (written with triggers off): the hint only sizes the first
     /// search; the cursor searches again, and the rows are the plan's without it.
     #[pg_test]
@@ -615,7 +664,7 @@ mod tests {
         let rel = crate::testing::open_named("pd_idx");
         {
             let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
-            crate::pending::flush_all(&rel, &guard);
+            crate::pending::flush_all(&rel, &guard).sync();
         }
         pd_batch(1051);
         let before = builds();

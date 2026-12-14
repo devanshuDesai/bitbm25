@@ -18,6 +18,8 @@ pub(crate) static ENABLE_READ_STREAM: pgrx::GucSetting<bool> = pgrx::GucSetting:
 pub(crate) static ENABLE_INDEX_ONLY: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
 pub(crate) static ENABLE_JOIN_LIMIT_HINT: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
 pub(crate) static ENABLE_PENDING_REUSE: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
+/// Decision 25 (option C): a generic plan's `==> $n` takes the pushed order (`plan::set_rel_pathlist`).
+pub(crate) static ENABLE_GENERIC_ORDER_PUSHDOWN: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
 
 /// `bitbm25.build_summary_min_duration` (ms): a build that takes at least this long ends with a
 /// NOTICE of its rows, segments, bytes, workers and seconds; -1 never.
@@ -33,8 +35,11 @@ pub(crate) static ENABLE_PARALLEL_BUILD: pgrx::GucSetting<bool> = pgrx::GucSetti
 pub(crate) static MAX_PARALLEL_WORKERS: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(0);
 
 /// `bitbm25.parallel_min_matches`: the fewest matches (a matcher scan: rows) a scan is expected to
-/// read for a parallel plan to be offered.
-pub(crate) static PARALLEL_MIN_MATCHES: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(100_000);
+/// read for a parallel plan to be offered. The default is calibrated (plan Task D4, 2026-12-11,
+/// with `cost.rs`'s constants): an unordered row scan with two workers over an eight-segment index
+/// ran slower than the serial scan of the same query at 43,285 matches and faster at 49,396 and at
+/// every larger count; 45,000 is the crossing, interpolated in log(matches).
+pub(crate) static PARALLEL_MIN_MATCHES: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(45_000);
 
 /// `bitbm25.parallel_pending_bytes`: the largest pending-rows segment a parallel scan's leader
 /// builds for its workers (R13); a larger one is built from the list by the worker that claims it.
@@ -107,6 +112,14 @@ pub(crate) fn register_gucs() {
         &ENABLE_PENDING_REUSE,
         pgrx::GucContext::Userset,
         pgrx::GucFlags::default(),
+    );
+    pgrx::GucRegistry::define_bool_guc(
+        c"bitbm25.enable_generic_order_pushdown",
+        c"Plans a generic plan's ==> $n without the unordered bitbm25 scan when an ordered one gives the query's whole ORDER BY.",
+        c"Off: a generic plan may sort the unordered scan, which it prices at the default selectivity.",
+        &ENABLE_GENERIC_ORDER_PUSHDOWN,
+        pgrx::GucContext::Userset,
+        pgrx::GucFlags::EXPLAIN,
     );
     pgrx::GucRegistry::define_int_guc(
         c"bitbm25.build_summary_min_duration",
@@ -187,7 +200,7 @@ pub(crate) fn prewarm(index: pgrx::PgRelation, mode: &str) -> i64 {
     let m = crate::page::manifest::read_manifest(&rel, &meta);
     let mut bytes = 0u64;
     for e in &m.segments {
-        drop(crate::cache::ensure(&rel, meta.incarnation, e));
+        drop(crate::cache::ensure(&rel, meta.incarnation, e, crate::cache::Build::WaitForBuilder));
         let path = crate::cache::segment_path(&rel, meta.incarnation, e);
         match crate::cache::read_through(&path) {
             Ok(n) => bytes += n,

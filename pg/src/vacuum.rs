@@ -1,6 +1,8 @@
 //! VACUUM (spec "VACUUM"): `ambulkdelete` excludes the rows the heap is about to remove, through
 //! the engine's `Exclusion`, under the structure lock; `amvacuumcleanup` flushes, merges what the
-//! engine's `merge_plan` says, and recycles pages.
+//! engine's `merge_plan` says, and recycles pages. Both open the index's view as a VACUUM
+//! (`open_view_for_vacuum`): a cache file missing they build themselves, so no query ever waits for
+//! an autovacuum worker's build, which would cancel the worker (review round 2, I1).
 
 use pgrx::prelude::*;
 use pgrx::PgRelation;
@@ -32,10 +34,10 @@ pub(crate) unsafe fn bulk_delete(
         let index = PgRelation::from_pg((*info).index);
         let callback = callback.expect("ambulkdelete has a callback");
         let guard = structure_lock(&index, true).expect("waited for");
-        crate::pending::flush_all(&index, &guard);
+        let dirs = crate::pending::flush_all(&index, &guard);
         injection_point(c"bitbm25-bulkdelete-after-flush");
 
-        let view = crate::view::open_view(&index);
+        let view = crate::view::open_view_for_vacuum(&index);
         let (mut grown, mut claims, mut live, mut removed) = (Vec::new(), Vec::new(), 0u64, 0u64);
         for (entry, part) in view.entries.iter().zip(&view.parts) {
             let mut asked = 0u32;
@@ -64,6 +66,7 @@ pub(crate) unsafe fn bulk_delete(
             swap(&index, Delta::ReplaceExclusions { exclusions: grown, claims });
         }
         drop(guard);
+        dirs.sync();
 
         let stats = if stats.is_null() { pg_sys::palloc0(std::mem::size_of::<pg_sys::IndexBulkDeleteResult>()).cast() } else { stats };
         (*stats).num_pages = pg_sys::RelationGetNumberOfBlocksInFork(index.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM);
@@ -84,10 +87,11 @@ pub(crate) unsafe fn cleanup(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_
             return stats;
         }
         let index = PgRelation::from_pg((*info).index);
-        {
+        let dirs = {
             let guard = structure_lock(&index, true).expect("waited for");
-            crate::pending::flush_all(&index, &guard);
-        }
+            crate::pending::flush_all(&index, &guard)
+        };
+        dirs.sync();
         merge_all(&index);
         let meta = {
             let _guard = structure_lock(&index, true).expect("waited for");
@@ -145,7 +149,7 @@ fn merge_all(index: &PgRelation) {
     let cap = o.max_merged_segment_kb.map(|kb| kb.saturating_mul(1024));
     let mut skipped = std::collections::HashSet::new();
     loop {
-        let view = crate::view::open_view(index);
+        let view = crate::view::open_view_for_vacuum(index);
         let target = match (&view.desc.ranges, o.target_segment_count) {
             (None, Some(t)) => usize::try_from(t).expect("a u32 fits usize"),
             _ => 0,
@@ -184,14 +188,26 @@ fn merge_all(index: &PgRelation) {
                 let live = live(run);
                 let parts = run.iter().map(|&i| view.parts[i].clone()).collect();
                 // (a run with no row left is dropped, not merged)
-                let Some((output, claims)) = (if live == 0 { Some((None, Vec::new())) } else { merge(index, &view.desc, parts, budget).map(|(e, c)| (Some(e), c)) }) else {
+                let Some((output, claims, tee)) = (if live == 0 { Some((None, Vec::new(), None)) } else { merge(index, &view.desc, parts, budget).map(|(e, c, t)| (Some(e), c, Some(t))) }) else {
                     skipped.insert(inputs);
                     continue;
                 };
                 count -= run.len() - usize::from(output.is_some());
+                // the merge's file finished and synced, and the WAL of its chain id flushed, before
+                // the structure lock; renamed into place under it, just before the swap
+                let draft = tee.map(|d| d.finish(index));
+                let wal = crate::cache::flush_wal(index);
                 injection_point(c"bitbm25-merge-before-swap");
-                let _guard = structure_lock(index, true).expect("waited for");
-                swap(index, Delta::ReplaceSegments { inputs, output, claims });
+                let dirs = {
+                    let guard = structure_lock(index, true).expect("waited for");
+                    injection_point(c"bitbm25-merge-locked");
+                    let installed = crate::cache::install(&guard, &wal, output.iter().zip(draft)); // so no query builds it
+                    injection_point(c"bitbm25-merge-installed");
+                    swap(index, Delta::ReplaceSegments { inputs, output, claims });
+                    installed.published()
+                };
+                dirs.sync();
+                injection_point(c"bitbm25-merge-after-swap");
                 merged = true;
             }
         }
@@ -220,11 +236,12 @@ fn merge_groups(view: &crate::view::View) -> Vec<Vec<usize>> {
     groups.into_values().chain(alone).collect()
 }
 
-/// One group merged into a new chain, written straight into claimed pages; None if the merge
-/// needs more memory than `budget` (the group waits, and its deleted rows with it).
+/// One group merged into a new chain, written straight into claimed pages and into a draft of its
+/// cache file (`cache::Draft`); None if the merge needs more memory than `budget` (the group waits,
+/// and its deleted rows with it).
 /// The merge runs under the index's current descriptor, so it ORs its inputs' impurity and
 /// records the current schema identity.
-fn merge(index: &PgRelation, desc: &crate::descriptor::Descriptor, parts: Vec<bitbm25::Part>, budget: usize) -> Option<(SegmentEntry, Vec<crate::page::alloc::Claim>)> {
+fn merge(index: &PgRelation, desc: &crate::descriptor::Descriptor, parts: Vec<bitbm25::Part>, budget: usize) -> Option<(SegmentEntry, Vec<crate::page::alloc::Claim>, crate::cache::Draft)> {
     fn raise<T>(e: std::io::Error) -> T {
         crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
     }
@@ -234,13 +251,15 @@ fn merge(index: &PgRelation, desc: &crate::descriptor::Descriptor, parts: Vec<bi
     }
     // SAFETY: the index's catalog row.
     let scratch = crate::build::scratch_dir(unsafe { (*(*index.as_ptr()).rd_rel).reltablespace });
-    let mut w = ChainWriter::new(index, Kind::Segment, new_chain_id(index), WriteMode::Shared);
-    let info = match merge.memory(budget).scratch(&scratch.0).interrupt(crate::diag::engine_interrupt).write_to(&mut w) {
+    let id = new_chain_id(index);
+    let mut tee = crate::cache::Draft::stream(index);
+    let mut w = ChainWriter::new(index, Kind::Segment, id, WriteMode::Shared);
+    let info = match merge.memory(budget).scratch(&scratch.0).interrupt(crate::diag::engine_interrupt).write_to(&mut crate::cache::Teed(&mut w, &mut tee)) {
         Ok(info) => info,
         Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return None, // (it wrote nothing)
         Err(e) => raise(e),
     };
     let (chain, crc, claims) = w.finish().unwrap_or_else(raise);
     injection_point(c"bitbm25-merge-after-write");
-    Some((SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) }, claims))
+    Some((SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) }, claims, tee))
 }

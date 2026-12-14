@@ -241,4 +241,32 @@ pub(crate) mod tests {
         assert!(!f[2].contains('{'), "no Debug dump in DETAIL: {f:?}");
         assert!(f[3].ends_with("See bitbm25 error index-corrupted."), "{f:?}");
     }
+
+    /// Raises `sqlstate` from Postgres (a PL/pgSQL `RAISE` run through SPI) inside `catching`.
+    fn raised_in_catching(sqlstate: &str) -> Result<(), String> {
+        crate::diag::catching(|| Spi::run(&format!("DO $$ BEGIN RAISE EXCEPTION 'raised %', '{sqlstate}' USING ERRCODE = '{sqlstate}'; END $$")).unwrap())
+    }
+
+    /// `catching` re-raises, once its subtransaction is rolled back, what PL/pgSQL's `WHEN OTHERS`
+    /// never catches (`exception_matches_conditions`): a cancel or a statement_timeout, 57014 ...
+    /// (D3 review round 2, m1)
+    #[pg_test(error = "raised 57014")]
+    fn catching_reraises_a_cancel() {
+        let _ = raised_in_catching("57014");
+    }
+
+    /// ... and an assertion failure, P0004.
+    #[pg_test(error = "raised P0004")]
+    fn catching_reraises_an_assertion_failure() {
+        let _ = raised_in_catching("P0004");
+    }
+
+    /// Any other error it catches, as `WHEN OTHERS` does (`lock_timeout`'s 55P03 among them), and
+    /// the statement goes on.
+    #[pg_test]
+    fn catching_catches_other_errors() {
+        assert_eq!(raised_in_catching("P0001"), Err("raised P0001".to_string()));
+        assert_eq!(raised_in_catching("55P03"), Err("raised 55P03".to_string()));
+        assert_eq!(Spi::get_one::<i32>("SELECT 1"), Ok(Some(1)));
+    }
 }

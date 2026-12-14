@@ -287,15 +287,8 @@ unsafe fn evaluate_part(fcinfo: pg_sys::FunctionCallInfo, document: ::bitbm25::T
     field.matches(document, query)
 }
 
-/// The cost of one analysis of a row's field and one Matcher run (`match_bound`'s per call, a
-/// probed leaf's per candidate): 200 × cpu_operator_cost, until piece 5 calibrates it.
-pub(crate) fn c_probe() -> f64 {
-    // SAFETY: a planner GUC, read on the backend's thread.
-    200.0 * unsafe { pg_sys::cpu_operator_cost }
-}
-
 /// The match's support (`SupportRequestSelectivity`: `DEFAULT_MATCH_SEL`, restriction and join;
-/// `SupportRequestCost`: `c_probe()` a call); NULL for every other request.
+/// `SupportRequestCost`: `cost::c_probe()` a call); NULL for every other request.
 unsafe fn support(req: *mut pg_sys::Node) -> *mut pg_sys::Node {
     // SAFETY: the planner's support request node, read by its tag.
     unsafe {
@@ -306,7 +299,7 @@ unsafe fn support(req: *mut pg_sys::Node) -> *mut pg_sys::Node {
             }
             pg_sys::NodeTag::T_SupportRequestCost => {
                 let r = req.cast::<pg_sys::SupportRequestCost>();
-                ((*r).startup, (*r).per_tuple) = (0.0, c_probe());
+                ((*r).startup, (*r).per_tuple) = (0.0, crate::scan::cost::c_probe());
                 req
             }
             _ => std::ptr::null_mut(),

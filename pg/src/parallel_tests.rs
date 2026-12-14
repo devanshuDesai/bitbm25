@@ -697,4 +697,65 @@ mod tests {
         assert!(plan.contains("Parallel Custom Scan (bitbm25)") && plan.contains("Mode: matcher"), "{plan}");
         same(q, How::Set, &id_scores(q), &want, &all);
     }
+
+    /// (startup, total, rows) of `sql`'s first plan node whose line holds `node`.
+    fn node_cost_rows(sql: &str, node: &str) -> (f64, f64, f64) {
+        let plan: Vec<String> = Spi::connect(|c| c.select(&format!("EXPLAIN {sql}"), None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
+        let l = plan.iter().find(|l| l.contains(node)).unwrap_or_else(|| panic!("no {node}: {plan:?}"));
+        let c = &l[l.find("cost=").unwrap() + 5..];
+        let (a, b) = c.split(' ').next().unwrap().split_once("..").unwrap();
+        let rows = c[c.find("rows=").unwrap() + 5..].split(' ').next().unwrap();
+        (a.parse().unwrap(), b.parse().unwrap(), rows.parse().unwrap())
+    }
+
+    /// M-5, Y's partial site (`partial_row_scan`): a participant of an ordered top k fetches the k
+    /// rows' heap whole (the rows a Gather Merge returns come from any participant, and each
+    /// fetches its own), so the Limit's share of the participant's run (k over the relation's rows
+    /// of it, a Limit's) is the serial scan's: its heap, and its tuples' CPU divided among the
+    /// participants.
+    #[pg_test]
+    fn partial_top_k_heap_is_whole() {
+        t_table();
+        Spi::run("SET enable_sort = off").unwrap();
+        let q = "SELECT id FROM t WHERE body ==> 'w1' ORDER BY bitbm25.score(ctid) DESC LIMIT 10";
+        let (s, t, rows) = node_cost_rows(q, "Custom Scan (bitbm25)");
+        let serial = (t - s) * 10.0 / rows;
+        force_parallel(4);
+        let (ps, pt, _) = node_cost_rows(q, "Parallel Custom Scan (bitbm25)");
+        let partial = (pt - ps) * 10.0 / rows;
+        // the serial share holds its ten tuples' CPU (0.1), the participant's a fraction of it
+        assert!(partial <= serial && partial >= serial - 0.1, "the Limit's share: a participant's {partial}, the serial scan's {serial}");
+    }
+
+    /// M-4: decision 25's option C takes out exactly the unordered scans, the serial one and the
+    /// partial one, for a generic top k: off, the paths offered are on's and those two, each at the
+    /// same costs (the baseline: what the planner offered before the switch existed); on, the
+    /// ordered serial and partial scans remain.
+    #[pg_test]
+    fn generic_order_pushdown_takes_only_the_unordered_scans() {
+        t_table();
+        force_parallel(4);
+        let paths = |on: bool| -> Vec<(String, f64, f64)> {
+            Spi::run(&format!(
+                "SET plan_cache_mode = force_generic_plan; SET bitbm25.enable_generic_order_pushdown = {};
+                 PREPARE g(text) AS SELECT id FROM t WHERE body ==> $1 ORDER BY bitbm25.score(ctid) DESC LIMIT 10",
+                if on { "on" } else { "off" }
+            ))
+            .unwrap();
+            crate::scan::plan::LAST_PATH_COSTS.with(|p| p.borrow_mut().clear());
+            plan_of("EXECUTE g('w1')");
+            Spi::run("DEALLOCATE g").unwrap();
+            let mut v = crate::scan::plan::LAST_PATH_COSTS.with(|p| p.borrow().clone());
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v
+        };
+        let (on, off) = (paths(true), paths(false));
+        assert!(on.iter().any(|p| p.0 == "bitbm25 Row ordered") && on.iter().any(|p| p.0 == "bitbm25 Row ordered partial"), "{on:?}");
+        let mut taken = off.clone();
+        for p in &on {
+            let i = taken.iter().position(|q| q == p).unwrap_or_else(|| panic!("{p:?} is offered on, not off: on {on:?}, off {off:?}"));
+            taken.remove(i);
+        }
+        assert_eq!(taken.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["bitbm25 Row", "bitbm25 Row partial"], "off {off:?}, on {on:?}");
+    }
 }
