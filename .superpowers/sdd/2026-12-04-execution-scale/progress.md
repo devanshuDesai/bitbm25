@@ -3186,3 +3186,286 @@ tap.sh, copied from esc-work with the worktree and log paths changed) and
     -and-churned 1.0017, plan-count-or-clean 1.0002, -or-churned 0.9990, -and-clean 0.9994,
     -and-churned 0.9999, plan-two-field-order 1.0028, -other 1.0029, plan-sparse 1.0027;
   - REINDEX (≤ 1.03): 0.9995.
+
+## D6 (es-d6, 2026-12-14)
+
+Head `piece-es-d` 3896a05 (D3's round-4 merge). The user's go for D6 is given (Docker running, both
+base images local: `paradedb/paradedb:0.26.6-pg18`, `planetscale/lead:1.0.6-pg18`). Run order as
+"D6 staging" above. Logs `/Volumes/ExternalData/esd-logs/d6-*`; scratch `/Volumes/ExternalData/esd-work/d6/`.
+A pressure sampler (`esd-work/d6/pmon.sh`, every 30 s: pressure level, swap, free %, load) writes
+`esd-logs/d6-pressure.log` throughout.
+
+### Start state (13:41)
+
+- `/` 28 GB free, `/Volumes/ExternalData` 53 GB free; no `bench.lock`, no `quiet.lock`; load 7.5.
+- Memory: 16 GB, `kern.memorystatus_vm_pressure_level` 2 (warn), swap 9,391 of 10,240 MB used,
+  `memory_pressure` free 36%. Running: Docker Desktop's VM (845 MB resident), Vivaldi, the Claude
+  apps, WhatsApp, App Store, and the user's two f1bot jobs (`capture-books` at 92% CPU,
+  `capture-cycle` at 44%).
+
+### Item 8: TIN's licence (read only, the local `planetscale/lead:1.0.6-pg18`)
+
+- `docker run --rm --network none --entrypoint sh` over the image: `find / -xdev` for `*licen*`,
+  `*copying*`, `*notice*`, `*terms*`, `*eula*`; the extension's files (`tin.so`, `tin.control`,
+  `tin--1.0.6.sql`); `/usr/share/doc`; `/docker-entrypoint-initdb.d`; `/usr/local`; `docker history`;
+  `tin.so`'s strings for benchmark, licence, AGPL and Affero.
+- Found: no licence file of Lead's in the image, and no text anywhere in it on publishing benchmark
+  results. The only licence statement is in the image's config, not a file: the OCI label
+  `org.opencontainers.image.licenses = AGPL-3.0-or-later`. AGPL-3.0 itself has no benchmark clause.
+- Also in the labels: the description reads "PostgreSQL 18 with the Lead extension (debug build, for
+  development and CI, not production)", and `tin.control`'s comment "Lead: TIN-compatible
+  non-production text search". So TIN's columns time a debug build of the extension (Postgres
+  itself is PGDG's 18.6 package); the report says so beside every TIN number.
+- Ruling: the check covers the image only, as briefed; the clause the staging mentions ("Lead's
+  licence (a clause on publishing benchmarks)") would be in Lead's source repository, which isn't
+  local and wasn't fetched — cost if wrong: a clause outside the image goes unseen; TIN numbers stay
+  in es-bench's private report either way until the user decides.
+
+### Item 1: the head's install
+
+- `CARGO_BUILD_JOBS=4 CARGO_NET_OFFLINE=true esd-work/locked.sh "es-d6: D6 install head 3896a05"
+  gate-esd/d6/install.sh 3896a05` (13:43–13:46, bench.lock): rustc 1.100.0 (0ef1bc386),
+  `wave.install` into `gate-esd/d6/pg-3896a05` from the detached worktree `gate-esd/d6/src-3896a05`;
+  `wave.commit` 3896a05a83…. pre (741d794) and prev (348c6ff) reuse G2's installs in `gate-wave`
+  (each `wave.commit` checked). Logs `esd-logs/d6-install.log`, `gate-esd/d6/install-3896a05.log`.
+- `esd-work/d6/run.sh` is `gate-esd/d6/run.sh` plus `bitbm25.enable_generic_order_pushdown` (off in
+  `off`, on in `on`): decision 25 item 2 registered the switch after D6 was staged.
+  Ruling: the `on` run sets option C on with the other candidates — the plan's rule judges every
+  candidate default in the second run, and C is one by decision 25 — cost if wrong: none; C's own
+  head-against-head run separates it if the on run fails.
+
+### Item 6 prepared: the fsync A/B/A/B
+
+- D3 review round 2 (`esd-logs/d3-review-2.md`, "To settle it"): rerun 09fdd1e and f9171da back to
+  back, A/B/A/B, on the same volume state. 09fdd1e is a ledger commit; its code is 003929b, whose
+  release install `gate-esd3/pg-head` (`esd.commit` 003929b, rustc 1.100.0) is still there.
+  f9171da's (`gate-esd3f/pg-head`) was removed with D3f's scratch, so it is installed again:
+  `esd-work/d6/fsync/install.sh f9171da` under bench.lock.
+- One harness for both sides: es-bench e6ea3bb (D3's, before M11), as a detached worktree
+  `esd-work/d6/fsync/osb-e6ea3bb`. es-bench 0d63f16 (D3f's) calls `bitbm25.backend_flushes()`,
+  which 003929b doesn't have.
+  Ruling: both sides run e6ea3bb's `bench.writes` (the 1-s flush attribution, D3's) — an A/B needs
+  one harness, and only e6ea3bb runs on both — cost if wrong: the at-flush column isn't comparable
+  with D3f's exact one; the rest (q/s, p99, insert p50/p99, rows/s, sync waits, checkpoints) is.
+- `esd-work/d6/fsync/d3run.py` is gate-esd3f's with the harness path, the log directory and the
+  draft count reading both revisions' temporary names (003929b's merge tee `<chain>.seg.tmp.*`,
+  f9171da's `draft.seg.tmp.*`). `writes.sh` is gate-esd3f's settings (fsync on, reuse on,
+  `shared_buffers = 1GB`, autovacuum at defaults, `log_autovacuum_min_duration = 0`) on port 29641;
+  `abab.sh` runs A1 B1 A2 B2, 8 writers and 8 readers, 10-minute phases.
+- `esd-work/d6/fsync/install.sh f9171da` (13:46–13:49, bench.lock): `esd-work/d6/fsync/pg-f9171da`,
+  log `esd-logs/d6-fsync-install.log`.
+
+### The machine at the start (13:49–13:55, nothing of mine running)
+
+- `d6-pressure.log`: pressure level 2 (warn) in 7 of 10 samples, 1 (normal) in 3; swap 8.8 →
+  10.3 GB and rising; load 6–11. Largest: Vivaldi, ChatGPT with Codex (started about 13:50, ~50%
+  CPU), Raycast, the Claude apps, the f1bot jobs, Docker's VM (8 GB allotted, 845 MB resident).
+- This is decision 13's condition (G2 discarded: warn, about 9 GB of swap held by the user's apps).
+  Asked the lead (13:56): (a) wait for a freed machine, (b) run at warn with every report marked
+  invalid, or (c) other. Every wall-clock run is held until the answer. Meanwhile the two Docker
+  images build (builds, not timing runs, under bench.lock).
+- The lead's answer (about 14:05): (a). Every wall-clock run is held until the machine is freed; the
+  lead asks the user. Meanwhile: finish the two image builds, run what doesn't depend on wall
+  clock (A10's instruction gates at every candidate default on, as a pre-judgment; the x86 rows if
+  they are counts), ledger, hand back. Nothing runs at warn.
+  - Why hold (decision 13, plan line 2065): G2 was discarded because memory pressure sat at warn
+    with about 9 GB of swap held by the user's applications. The machine above is in the same state.
+
+### A10 pre-judgment set up (`esd-work/d6/a10/`)
+
+- `install-on.sh`: 3896a05 with every candidate default compiled on (scale.rs: `enable_read_stream`,
+  `enable_index_only`, `enable_join_limit_hint`, `enable_pending_reuse`,
+  `enable_generic_order_pushdown` true; `max_parallel_workers` -1; `enable_parallel_build` already
+  true) into `gate-esd/pg-d6on`, built in `gate-esd/src` like every other side (lead 18: one build
+  path for both sides of a gate; scale.rs restored after).
+- `prejudge.sh`: `setup.sh install d6base c2fa63d`, `install d6off 3896a05`, `install-on.sh`,
+  `setup.sh data` for the three (under bench.lock); `bench.scale check` on each (the sql dir as
+  generated at es-bench 0d63f16, es-bench's head); then `gate.sh judged` d6base vs d6on and d6off vs d6on.
+  Ruling: the base is wave4 c2fa63d, as D4 Step 6's gate, not D4f's 0309218 — it covers all of Part
+  D (D3's cache-file changes included, which no instruction gate has measured), and d6off vs d6on
+  isolates the defaults — cost if wrong: one more gate run if the lead wants another base.
+  Ruling: own side names (`d6base`, `d6off`, `d6on`) rather than rebuilding `pg-base`/`data-base` —
+  those were made by earlier agents and stay as they are — cost if wrong: about 5.5 GB of data
+  directories, removed when the pre-judgment is done.
+
+### Item 3, part 1: the two competitor images (builds only; the run is held)
+
+- Checkout: `git -C bitbm25-esd worktree add --detach /Volumes/ExternalData/tmp-wave-3896a05 3896a05`.
+- `BITBM25_REF=3896a05 BITBM25_COMMIT=3896a05a83… BITBM25_DIR=/Volumes/ExternalData/tmp-wave-3896a05
+  docker compose build --progress plain paradedb` under bench.lock (`esd-logs/d6-image-paradedb.log`):
+  **failed**, 76 × "couldn't read `src/../docs/errors/<id>.md`". `pg/src/inspect.rs` include_str!s
+  every error page from `pg/docs/errors`, and neither Dockerfile copied `pg/docs` (the pages moved
+  in after the Dockerfiles were written). The other include_str!s (`pg/t/*`, `golden/*`,
+  `fixtures/tin-analysis`) are in test modules only.
+- Fix, es-bench e057a1a: both Dockerfiles `COPY --from=engine pg/docs /src/pg/docs`. Rebuilt
+  (`d6-image-paradedb2.log`): `bench-paradedb-bitbm25:3896a05-0.26.6-pg18`, label `bitbm25.commit`
+  3896a05a83…; the apt and rustup layers were cached from earlier builds.
+- `docker compose --profile lead build --progress plain lead`, same variables, under bench.lock
+  (`d6-image-lead.log`), first try: `bench-lead-bitbm25:3896a05-1.0.6-pg18`, label 3896a05a83…,
+  771 MB. Its apt step installed `postgresql-server-dev-18 (18.7-1.pgdg13+5)`: the image's own
+  `postgresql-18` is 18.7, not the 18.6 its base layer's `PG_VERSION` names (Lead's `COPY / /`
+  replaces the filesystem). The Lead layout the staging left unverified holds: Debian (trixie) with
+  PGDG's `postgresql-18`.
+- `competitors.check(['pg_search', 'tin'], '3896a05')`: both images local at 3896a05 (no lock, nothing run).
+  bench.lock released after the builds.
+
+### Item 7: the x86 rows — not run here
+
+- Part A's x86 rows (lead notes; `docs/x86-count.md`): tin/matches 1.0212, qs-const/w0^=1 1.0222,
+  tin/prefix4 1.0059 (top 10s, `scan::run_in::<false>`) and qs-boost/(w0-w1)^-0.5/count 1.0102
+  (`scan::emit::<false>`), head / fd58fc6. They are callgrind instruction counts on x86-64 Linux
+  (lead decision 19: counted in a cloud session).
+- This laptop is arm64 macOS: no x86-64 Linux, no valgrind. A linux/amd64 container would need an
+  image pull and a valgrind install (downloads), and would count under qemu's emulation.
+  Ruling: skipped, needing an x86-64 Linux host (the cloud session of decision 19) — cost if wrong:
+  the four rows stay open until such a session counts them.
+
+### Scripts for the held runs (`esd-work/d6/`, all syntax-checked)
+
+- `run.sh off|on 3896a05` (above); `hh.sh` = `gate-esd/d6/hh.sh` plus `PAUSE_F1BOT`;
+  `competitors.sh` (quiet.lock, `PAUSE_F1BOT`, the side's commit the images' short hash 3896a05,
+  fills `wave-4-off.md` in place); `writes-pg_search.sh <tag> [--ours-setting ...]` (waits for
+  both locks, `PAUSE_F1BOT`; `bench.writes` takes bench.lock itself); `fsync/abab.sh`.
+
+### Item 5 pre-judgment: A10 at every candidate default on (14:11-14:25)
+
+- `esd-work/d6/a10/prejudge.sh > esd-logs/d6-a10pre.log` (bench.lock for the installs; gate.sh takes
+  it itself). Installs by rustup's 1.100.0 into `gate-esd/pg-<side>` from `gate-esd/src` (lead 18):
+  d6base = c2fa63d (gate.sh's base, wave4); d6off = 3896a05; d6on = 3896a05 with the five
+  `ENABLE_*` statics `new(true)` and `MAX_PARALLEL_WORKERS` `new(-1)` (`install-on.sh`'s patch,
+  restored after; `gate-esd/src` left detached at 3896a05, clean). Data: `setup.sh data` (det-setup,
+  max_parallel_* 0, so `max_parallel_workers` is inert here). `gate-esd/sql` from osb 0d63f16.
+- `bench.scale check`: d6base judged **ok**; d6off all and d6on all **FAILED** only on the five
+  `plan-m6-order*` files: `relation "m6" does not exist` (the sql's M-6 rows need a table det-setup
+  at this harness does not make). Not judged rows (gate.sh judged has no `m6`); every other file
+  checked. Ruling: proceed; cost if wrong: none for the judged set.
+- `BASE=d6base:d6base HEAD=d6on:d6on gate.sh judged` and `BASE=d6off:d6off HEAD=d6on:d6on gate.sh
+  judged` (6 pairs each, medians, setup subtracted):
+
+| row | c2fa63d -> on | 3896a05 off -> on |
+|---|---|---|
+| top10-or-clean | 1.0084 | 1.0272 |
+| top10-or-churned | 1.0090 | 1.0232 |
+| top10-and-clean | 1.0064 | 1.0217 |
+| top10-and-churned | 1.0070 | 1.0260 |
+| count-or-clean | 0.9923 | 1.0002 |
+| count-or-churned | 0.9936 | 1.0008 |
+| count-and-clean | 0.9871 | 0.9974 |
+| count-and-churned | 0.9909 | 0.9984 |
+| two-field-order | 1.0103 | 1.0292 |
+| two-field-other | 1.0074 | 1.0231 |
+| sparse | 1.0108 | 1.0286 |
+| plan-top10-or-clean | 1.0096 | 1.0119 |
+| plan-top10-or-churned | 1.0127 | 1.0145 |
+| plan-top10-and-clean | 1.0102 | 1.0130 |
+| plan-top10-and-churned | 1.0107 | 1.0126 |
+| plan-count-or-clean | 0.9942 | 1.0019 |
+| plan-count-or-churned | 0.9970 | 0.9993 |
+| plan-count-and-clean | 0.9937 | 0.9988 |
+| plan-count-and-churned | 0.9974 | 1.0062 |
+| plan-two-field-order | 1.0108 | 1.0131 |
+| plan-two-field-other | 1.0120 | 1.0135 |
+| plan-sparse | 1.0086 | 1.0123 |
+| build | 1.0011 | 0.9998 |
+
+- Verdict at every default on: **fails** A10's 1.005 on every top-10 row (1.0217-1.0292 against off,
+  1.0064-1.0108 against c2fa63d) and on top-10 planning (1.0119-1.0145 / 1.0086-1.0127); count rows
+  and count planning pass (0.9871-1.0062; plan-count-and-churned 1.0062 against off); REINDEX passes
+  (1.0011 / 0.9998, limit 1.03). The off install is ~1.1-1.7% under c2fa63d on top-10 rows, which is
+  why the base column is smaller.
+- Noise: d6on's own medians differ between the two gates by 0.1-0.7% on the same files (e.g.
+  top10-or-churned 801,432,498 vs 807,036,654), comparable to the 1.005 threshold; the 2-3% off->on
+  is well outside it. Step 5's verdict at the chosen defaults should repeat a row within 0.7% of 1.005.
+- Attribution per switch on d6off running next (`a10/attr.sh`).
+
+### Item 5 pre-judgment: attribution, one switch at a time (14:27-14:36)
+
+- `esd-work/d6/a10/attr.sh > esd-logs/d6-a10attr.log`, under bench.lock: on d6off (3896a05, every
+  switch off), each workload against itself with one `SET bitbm25.<x> = on` (or `max_parallel_workers
+  = -1`) prepended, ab 6, setup subtracted (the .open files carry the same SET). The four
+  `-enable_*` files are gate-esd/sql's (checked: SET + the base file); the generic-order,
+  max_parallel_workers and all-six files were made the same way in `esd-work/d6/a10/sql`.
+
+| row | read_stream | index_only | join_limit_hint | pending_reuse | generic_order (C) | mpw -1 | all six |
+|---|---|---|---|---|---|---|---|
+| top10-or-clean | 1.0184 | 1.0045 | 1.0020 | 1.0001 | 1.0040 | 1.0000 | 1.0220 |
+| plan-top10-or-clean | 1.0011 | 1.0113 | 1.0008 | 0.9999 | 1.0030 | 0.9999 | 1.0127 |
+| top10-or-churned | 1.0165 | 1.0032 | 1.0007 | 1.0001 | 1.0004 | 0.9998 | 1.0231 |
+| plan-top10-or-churned | 1.0002 | 1.0108 | 1.0003 | 1.0000 | 1.0031 | 1.0003 | 1.0134 |
+| top10-and-clean | 1.0145 | 1.0065 | 1.0009 | 0.9997 | 0.9937 | 0.9968 | 1.0227 |
+| plan-top10-and-clean | 1.0004 | 1.0115 | 0.9992 | 1.0003 | 1.0003 | 1.0000 | 1.0129 |
+| top10-and-churned | 1.0084 | 1.0058 | 0.9994 | 0.9984 | 1.0007 | 1.0000 | 1.0253 |
+| plan-top10-and-churned | 0.9990 | 1.0095 | 0.9998 | 0.9988 | 1.0033 | 1.0003 | 1.0132 |
+| two-field-order | 1.0173 | 1.0038 | 0.9963 | 0.9989 | 1.0021 | 1.0022 | 1.0268 |
+| plan-two-field-order | 1.0001 | 1.0092 | 1.0004 | 0.9996 | 1.0035 | 0.9980 | 1.0142 |
+| two-field-other | 1.0125 | 1.0046 | 1.0009 | 1.0001 | 1.0018 | 0.9998 | 1.0217 |
+| plan-two-field-other | 1.0003 | 1.0085 | 1.0005 | 1.0002 | 1.0043 | 0.9994 | 1.0126 |
+| sparse | 1.0250 | 1.0057 | 0.9989 | 1.0006 | 0.9991 | 0.9994 | 1.0309 |
+| plan-sparse | 1.0002 | 1.0094 | 1.0004 | 0.9998 | 1.0028 | 1.0005 | 1.0119 |
+| count-or-clean | 1.0001 | 0.9990 | 0.9998 | 0.9997 | 0.9995 | 0.9994 | 0.9998 |
+| plan-count-or-clean | 0.9996 | 0.9998 | 1.0012 | 1.0009 | 0.9996 | 0.9976 | 0.9983 |
+| count-and-churned | 1.0006 | 0.9989 | 1.0008 | 0.9992 | 1.0003 | 0.9994 | 1.0003 |
+| plan-count-and-churned | 1.0009 | 0.9982 | 0.9983 | 1.0004 | 1.0043 | 0.9991 | 0.9988 |
+
+- The all-six column reproduces the compiled-defaults-on gate (top 10 1.0217-1.0309, top-10 planning
+  1.0119-1.0142), so a SET and a compiled default cost the same, and the per-switch columns add up to
+  it (read_stream + index_only + generic order ~ 2.4% on queries, index_only + generic order ~ 1.3% on
+  planning).
+- Pre-verdicts against A10's 1.005 (step 5 decides at the chosen defaults):
+  - `enable_read_stream`: **over** on every top-10 query row, 1.0084-1.0250 (planning and count
+    rows pass). If the wall clock gains, it is open item 5, the user's call.
+  - `enable_index_only`: **over** on all seven top-10 planning rows, 1.0085-1.0115, and on three
+    query rows (top10-and-clean 1.0065, top10-and-churned 1.0058, sparse 1.0057; within the 0.7%
+    run-to-run spread). The planning cost is the index-only path's costing. If the wall clock gains, open item 5.
+  - `enable_join_limit_hint` (max 1.0020), `enable_pending_reuse` (max 1.0009),
+    `enable_generic_order_pushdown` (max 1.0043, plan-two-field-other and plan-count-and-churned),
+    `max_parallel_workers = -1` (max 1.0022; inert here, det-setup's max_parallel_workers_per_gather
+    is 0): **pass**. Generic order is within 0.07% of the limit; step 5 should repeat its rows.
+- Ruling: the ledger's A10 note for step 5: run at the chosen defaults on a fresh install of the
+  defaults commit against d6base (c2fa63d), and against d6off for the switches' own share; repeat
+  any row within 0.7% of 1.005 (here the noise). Cost if wrong: a 1.005 verdict decided by noise.
+- Kept for step 5: `gate-esd/pg-d6base`, `data-d6base` (1.7 GB), `pg-d6off`, `data-d6off` (1.5 GB).
+  Removed: `pg-d6on`, `data-d6on` (the defaults commit will need its own install). `gate-esd/src`
+  left detached at 3896a05, clean (it was at 0309218; setup.sh checks out what it installs).
+- Removed `/Volumes/ExternalData/tmp-wave-3896a05` (`git worktree remove`): the images are built.
+  If step 4 commits new defaults, the competitor images must be rebuilt at that commit (competitor
+  mode refuses `--side-options`, so the 3896a05 images measure the compiled defaults, all off).
+
+
+### The machine, 13:43-14:37 (`esd-logs/d6-pressure.log`, 30 s samples by `esd-work/d6/pmon.sh`, now stopped)
+
+- 108 samples: level 2 (warn) in 64, level 1 in 44. Warn from 13:43 to 14:16 except two single
+  samples. Swap 9.2 GB at 13:43, a peak of 15.5 GB at 14:02 (during the image builds, 13:58-14:16:
+  Docker's VM compiling, 8 GB allotted), back to 8.0 GB by 14:37. Level 1 without a break from
+  14:17 to 14:37, swap falling (9.1 to 8.0 GB), load 1.8-4.5; the instruction runs (14:11-14:36)
+  ran in it and need no quiet machine.
+- The load at warn (13:43-14:16): Vivaldi, ChatGPT and Codex (~50% CPU from ~13:50), Raycast, the
+  Claude apps, f1bot's capture-books (~92% CPU) and capture-cycle (~44%), Docker's VM. At 14:37:
+  Vivaldi 21% CPU, mds_stores 13% (1.1 GB), f1bot's python 11%, ChatGPT/Codex no longer in the top
+  processes; 8.0 GB swap still held (of 9.2 GB).
+- Decision 13 stands: no wall-clock run started. The lead holds them until the user frees the
+  machine; 20 minutes at level 1 with 8 GB of swap held is not that.
+
+### Held for a freed machine (level 1, swap not growing), in order
+
+Measured length: G2's gate took 6 h 45 min for 3 pairs (~2.25 h a pair), so `run.sh` at 5 pairs is
+≥ 11 h a run, up to ~22 h if `more` extends to 10 pairs; two runs (off, on).
+
+1. `PAUSE_F1BOT=1 /Volumes/ExternalData/esd-work/d6/run.sh off 3896a05 > esd-logs/d6-run-off.log 2>&1`
+2. `PAUSE_F1BOT=1 /Volumes/ExternalData/esd-work/d6/run.sh on 3896a05 > esd-logs/d6-run-on.log 2>&1`
+3. Per failure: `PAUSE_F1BOT=1 /Volumes/ExternalData/esd-work/d6/hh.sh 3896a05 bitbm25.<switch> <on> <off> <modules>`
+   (~2-4 h each, by modules).
+4. Set the defaults (scale.rs; README costs for each switch left off); commit on piece-es-d.
+5. Competitor columns: `PAUSE_F1BOT=1 /Volumes/ExternalData/esd-work/d6/competitors.sh` (~7 h or
+   more; rebuild both images at the defaults commit first if step 4 changed them:
+   `BITBM25_REF=<c7> BITBM25_COMMIT=<c> BITBM25_DIR=<worktree> esd-work/locked.sh "<owner>" docker compose build paradedb`,
+   then `docker compose --profile lead build lead`, ~6 min each from cache).
+6. Writes against pg_search (~12 min each with setup): `PAUSE_F1BOT=1 esd-work/d6/writes-pg_search.sh reuse-on --ours-setting bitbm25.enable_pending_reuse=on`,
+   then `writes-pg_search.sh default` if step 4's `enable_pending_reuse` default is off.
+7. Quiet calibration (~1.5 h with pricing): `gate-esd/setup.sh install head <defaults commit>`,
+   `gate-esd/calib.sh d6-quiet synthetic-500000`; any constant > 25% off: update, then
+   `esd-work/check.sh 18|17 <log>`, `gate-esd/pricing/pricing.sh setup`, `pricing.sh run d6-quiet`.
+8. A10 at the chosen defaults (~5 min; instruction counts, no quiet needed): install the defaults
+   commit as `d6def`, `setup.sh data d6def`, `BASE=d6base:d6base HEAD=d6def:d6def gate.sh judged`,
+   and `BASE=d6off:d6off HEAD=d6def:d6def gate.sh judged`.
+9. fsync A/B/A/B (~1.5-2 h): `/Volumes/ExternalData/esd-work/d6/fsync/abab.sh > esd-logs/d6-fsync-abab.log 2>&1`.
