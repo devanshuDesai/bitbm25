@@ -1,7 +1,8 @@
 # Write path: analyze at insert, read only what's new, merge in bounded steps
 
-**Date:** 2026-12-12. **Status:** draft for approval.
-**Code it starts from:** `piece-es-d3` at `36ec0e6` (wave 4's D3 with its review fixes).
+**Date:** 2026-12-12, revised 2026-12-14 with your direction (below). **Status:** approved for
+planning; you review the plan.
+**Code it starts from:** `piece-es-d` at `3896a05` (wave 4's D3 and D4 with their review fixes).
 **Evidence:**
 - open-search-bench `research/fts/write-path-techniques.md`, the survey of 29 techniques and three ranked designs;
 - `research/fts/write-path-checks.md`, the measurements this design rests on;
@@ -10,6 +11,32 @@
 **Supersedes** the "Background merging, decided by the write benchmark" paragraph of
 `2026-12-04-execution-scale-design.md` §9. That paragraph planned a dynamic background worker. This
 design does the same job without one.
+
+## Your direction
+
+Given on 2026-12-14. It governs every call in this design:
+
+> My goal is to not reinvent the wheel and follow the best practices for extensions. But at the
+> same time, we want to reinvent how cleverly data is organized and queried.
+>
+> So, I want to do whatever makes this the quickest as possible, regardless of how much work it
+> takes. But never at the cost of causing regressions in other aspects of the system.
+>
+> We can also be clever with providing feature flags so that if it is impossible to have one and
+> the other, then a feature flag should, in theory, allow users to control if they want to
+> optimize for fast searches or fast inserts, for example.
+
+What it changes here:
+- **Work is not a reason to stop.** The options this design first set aside as too large for
+  their gain (Design 1 option c, Design 2 option A, a shared pending tail) are now committed
+  follow-on stages (§8). Only a measurement showing nothing left to gain retires one.
+- **No regression is accepted.** Where a gain for one operation cannot come without a cost to
+  another, the trade goes behind a switch the user controls, with both sides' numbers in the
+  README (§6). The one such trade in this design is analysis at insert: faster searches and
+  insert tails, slower single-row insert medians.
+- **Postgres's own mechanisms first.** No background worker, as before. Index options settable
+  by `ALTER INDEX`, as GIN's `fastupdate` is. Shared memory, if a later stage needs it, through
+  PG17+'s `GetNamedDSMSegment`, which needs no preload and no setting.
 
 ## 1. Why
 
@@ -56,12 +83,16 @@ runs on its own.
   - a row's insert does at most one flush, as today;
   - a statement does at most one capped merge, at its end.
 - G3. Segment count between VACUUMs bounded by a formula (§4.3), not by how often VACUUM runs.
+- G4. The cost analysis adds to a single-row INSERT cut as far as the work allows. The reference
+  is built-in FTS on the same rows (`to_tsvector` plus GIN), which pays analysis in every INSERT
+  too. The §5 single-row limits are the ceiling, not the target.
 
 **Non-goals**
-- A shared pending tail in shared memory (the survey's stage 1b). The checks put its value at
-  0.5–1.35 cores saved across 8 readers, which is efficiency rather than latency. Revisit if
-  per-backend memory or many-reader CPU becomes the limit.
-- A merged read view in the cache (the survey's Design 3). Revisit if G3's bound still costs reads.
+- A shared pending tail in shared memory (the survey's stage 1b), in this design. The checks put
+  its value at 0.5–1.35 cores saved across 8 readers. It is a follow-on stage (§8), since
+  `GetNamedDSMSegment` removes the preload objection.
+- A merged read view in the cache (the survey's Design 3), in this design. It is a follow-on
+  stage if G3's bound still costs reads (§8).
 - Any change to the segment format, the scoring or the planner.
 
 **Anti-goals.** Doing any of these would mean failure even if the goals were met:
@@ -72,7 +103,8 @@ runs on its own.
   is visible in a counter.
 - New durable state that crash recovery must interpret beyond what exists today: the manifest
   swap, in-flight claims and retire-then-recycle.
-- Regressing any other operation past the limits in §5.
+- Regressing any other operation past the limits in §5. A trade between two operations ships
+  only behind a switch, with both sides measured (§6).
 
 ## 3. Approaches considered
 
@@ -83,13 +115,13 @@ How readers use those records was the choice:
 |---|---|---|---|
 | a. Today's base plus delta, fed pre-analyzed records | 1.39× from rebuilds at 4 MB with synchronized commits. Saturates at 2–4 MB with unsynchronized ones. | none | rejected: still O(delta) per new tail |
 | b. **Per-backend parts built only from records new since the last look, merged geometrically in memory** | 1.06–1.16× (synchronized), 1.10–1.23× (unsynchronized), 1.18–1.20× (single-row inserts) | none: parts are ordinary segments | **chosen** |
-| c. A private appendable postings structure (Earlybird-like) | about 1.01× | a new part kind in every search operator | rejected for now: large change for the last 5–15% |
+| c. A private appendable postings structure (Earlybird-like) | about 1.01× | a new part kind in every search operator | **next stage after b** (§8): the last 5–15%, behind its own switch |
 
 **Design 2, keeping the flush stall short and segments bounded:**
 
 | Option | Insert worst case | New durable state | Verdict |
 |---|---|---|---|
-| A. Resumable, credit-paced steps (the survey's Design 2): every flush and merge split into P-page steps with a cursor in the metapage | a few ms | task descriptor, cursor and output block list in the metapage; deterministic re-encode after a crash | held in reserve if B misses G2 |
+| A. Resumable, credit-paced steps (the survey's Design 2): every flush and merge split into P-page steps with a cursor in the metapage | a few ms | task descriptor, cursor and output block list in the metapage; deterministic re-encode after a crash | **next stage after B** (§8): from tens of ms to a few, on GIN's incremental-cleanup model |
 | B. **Bounded whole operations:** a smaller flush unit (cheap with Design 1) plus at most one capped merge by the flusher, under a lock it skips if busy; large merges stay in (auto)VACUUM | one flush unit plus one capped merge, tens of ms | a merge lock, which is not durable | **chosen** |
 | C. A dynamic background worker (the spec's `background_merge`) | none | none | rejected: not the Postgres model, and your concerns stand |
 
@@ -276,7 +308,7 @@ approval.
 
 ## 5. Regression limits
 
-Each limit compares the same workload on `36ec0e6` and on the new code, on the same machine, with
+Each limit compares the same workload on `3896a05` and on the new code, on the same machine, with
 the new behaviour switched on. A switch whose limits are not all met ships off, with its numbers
 in the README, per the standing rule that every default must pass the gate.
 
@@ -287,6 +319,7 @@ in the README, per the standing rule that every default must pass the gate.
 | CREATE INDEX, REINDEX | A10 instruction gate, plus wall clock | ≤ 1.03× | 1.00× (path untouched) |
 | Single-row autocommit INSERT p50, default analyzer (`standard`) | 1 client, 5 runs of 2,000 rows, release build | ≤ 1.5× (today 19 µs) | 1.38× (+7.2 µs) |
 | Single-row INSERT p50, any shipped analyzer | same, with each analyzer's text | ≤ 3.0× | 1.35× (`whitespace`) to 2.71× (`lindera_ko`) |
+| Reference, not a gate: built-in FTS single-row INSERT p50 | same rows, a `tsvector` column from `to_tsvector('english', ..)` plus a GIN index | shown beside ours | analysis at insert in both |
 | Write benchmark's 10-row transactions, p50 | `bench/writes.py` | ≤ 1.15× | 1.02–1.15× |
 | COPY of 200k rows into a 500k-row index | rows/s | ≥ 0.95× | about 1.0×, since analysis moves out of the flush into the insert |
 | Index WAL per inserted row, write benchmark, flushes and merges included | `pg_stat_wal` and `pg_waldump --stats`, Generic records | ≤ 1.10× without positions, ≤ 1.25× with them, plus ≤ 1.5× with `merge_on_insert` | records 0.95× / 1.17×; merges add about one rewrite per row between VACUUMs |
@@ -296,10 +329,13 @@ in the README, per the standing rule that every default must pass the gate.
 | Standby replay lag p99, and standby query p99, during the write benchmark | a local streaming standby; `pg_stat_replication.replay_lag` | ≤ 1.1× | merges ship more full-page images, and each new segment's cache file is built once per standby |
 | Per-backend memory for the pending view | peak RSS delta per reader | ≤ 1.5× today's single pending segment | parts sum to about one segment |
 
-**Goals as gates**: G1, G2 and G3 on the same runs, at `fsync = on` and `off`. The single-row
-INSERT figures are the one regression this design accepts on purpose. Built-in FTS pays the same
-cost, since `to_tsvector` runs in every INSERT. The work moves out of every reader and the flush,
-rather than growing.
+**Goals as gates**: G1, G2 and G3 on the same runs, at `fsync = on` and `off`.
+
+**The one trade.** The single-row INSERT rows are where the gain and the cost land on different
+operations: analysis moves into every INSERT so that readers and flushes stop paying it. Per your
+direction this is the user's choice, not an accepted regression. `pending_analyzed = off` keeps
+today's insert path byte for byte (§6). The two single-row limits are the ceiling for shipping it
+on by default; G4 pushes the cost below them.
 
 ## 6. Switches
 
@@ -313,6 +349,19 @@ do.
 | `merge_on_insert` (bool) | index option | merges only in VACUUM (today) | on if §5 passes |
 | `bitbm25.enable_pending_reuse` | GUC, Userset | one pending segment per query | on if §5 passes |
 | `max_mutable_segment_size` | index option (exists) | — | the gate picks from {1, 2, 4, 8} MB |
+
+**Fast searches or fast inserts.** Two index options carry the trade, as GIN's `fastupdate` does
+for GIN. The README gets a table with both settings' measured numbers from the gate:
+
+| | Favour searches (defaults) | Favour single-row inserts |
+|---|---|---|
+| `pending_analyzed` | on | off |
+| `merge_on_insert` | on | off |
+| What you get | reads during inserts within 1.5× of reads alone; insert p99 ≤ 50 ms; segment count bounded | today's single-row INSERT median; reads re-analyze new rows; VACUUM alone merges |
+
+`pending_analyzed` defaults on because analysis at insert is what built-in FTS does: `to_tsvector`
+runs in every INSERT, and GIN defers only the index update. Off defers analysis too, which
+built-in FTS never does. `enable_pending_reuse` is not part of the trade: it costs inserts nothing.
 
 TIN's `tin.index_maintenance_mode` is mapped in the docs: `background` and `foreground` correspond
 to `merge_on_insert = on`, and `manual` to `off`. VACUUM still merges in every mode.
@@ -354,6 +403,16 @@ to `merge_on_insert = on`, and `manual` to `off`. VACUUM still merges in every m
 4. Gate run for Design 1, against the §5 rows that apply to it.
 5. `merge_on_insert`, the merge lock and the counters.
 6. Gate run for Design 2, together with the threshold's default.
+7. G4: profile `analyze_row` on the gate's rows and cut its cost, with the property test as the
+   exactness check. It can run any time after step 2.
+8. Follow-on designs, written from steps 4 and 6's numbers. Each gets its own spec and your
+   approval, and ships behind a switch held to §5:
+   - Design 1 option c (appendable postings), if b leaves reader overhead above noise;
+   - Design 2 option A (resumable steps), if B's insert p99 sits above a few ms. It follows GIN's
+     incremental cleanup (`ginInsertCleanup`): each step crash-safe and idempotent on its own, with
+     nothing for recovery to interpret;
+   - a shared pending tail through `GetNamedDSMSegment`, if reader CPU at 8 readers still matters;
+   - a merged read view in the cache, if G3's bound still costs reads.
 
 ## 9. Calls made after the builder check
 
@@ -374,6 +433,14 @@ decisions from the user. The fifth came later, from D3's second review:
    The cost: `lock_timeout` no longer bounds that wait. The other fix, shortening how long
    `ambulkdelete` holds the structure lock, is left for later because it changes the exclusion
    pass.
+6. **`pending_analyzed` defaults on** (§6), matching built-in FTS's cost model, with off as the
+   fast-insert setting. Cost if wrong: users who never search during inserts pay about 7 µs per
+   single-row INSERT until they turn it off. Made 2026-12-14 from your direction; check it in the
+   plan review.
+7. **Options c and A follow b and B rather than replacing them** (§8). Their gain is measured
+   against what b and B leave, and both build on b and B's pieces (parts, records, the merge
+   lock). Cost if wrong: the last few percent of reads and a few tens of ms of insert tail arrive
+   one stage later.
 
 ## 10. Left to the builder
 
