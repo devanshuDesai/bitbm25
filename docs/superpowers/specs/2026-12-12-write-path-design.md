@@ -5,7 +5,9 @@ planning; you review the plan. The plan's adversarial review (Codex, round 1, 20
 four places where this spec was wrong; §2 G3, §4.2's switch, §4.3, §5, §6 and §9 call 6 are corrected.
 Round 2 (same day) corrected §4.1's format hook, the record's column count and its descriptor,
 §4.3's equality contract, merge memory and segment accounting, §5's WAL and read rows, and §6's
-default selection.
+default selection. Round 3 (2026-12-15) corrected how §5's WAL row bounds its scan: sampled
+flushed positions can fall inside a record, and a record split between two scans was counted by
+neither.
 **Code it starts from:** `piece-es-d` at `3896a05` (wave 4's D3 and D4 with their review fixes).
 **Evidence:**
 - open-search-bench `research/fts/write-path-techniques.md`, the survey of 29 techniques and three ranked designs;
@@ -367,7 +369,7 @@ in the README, per the standing rule that every default must pass the gate.
 | Reference, not a gate: built-in FTS single-row INSERT p50 | same rows, a `tsvector` column from `to_tsvector('english', ..)` plus a GIN index | shown beside ours | analysis at insert in both |
 | Write benchmark's 10-row transactions, p50 | `bench/writes.py` | ≤ 1.15× | 1.02–1.15× |
 | COPY of 200k rows into a 500k-row index | rows/s | ≥ 0.95× | about 1.0×, since analysis moves out of the flush into the insert |
-| Index WAL per inserted row, write benchmark, flushes and merges included | WAL whose block references name the index's relfilelocator: XLOG full-page records (segment pages, written through `log_newpage_buffer`) and Generic records, each counted once, between flushed-LSN boundaries; all-resource-manager totals beside it; Generic alone is a diagnostic | ≤ 1.10× without positions, ≤ 1.25× with them, against W0; with `merge_on_insert`, ≤ 1.5× against the same configuration with it off | records 0.95× / 1.17×; merges add about one rewrite per row between VACUUMs |
+| Index WAL per inserted row, write benchmark, flushes and merges included | WAL whose block references name the index's relfilelocator: XLOG full-page records (segment pages, written through `log_newpage_buffer`) and Generic records, each counted once, in one scan of the retained WAL from the insert position at the phase's start to the insert position at its end, read once the flush has passed it (insert positions fall between records; a flushed position can fall inside one); all-resource-manager totals beside it; Generic alone is a diagnostic | ≤ 1.10× without positions, ≤ 1.25× with them, against W0; with `merge_on_insert`, ≤ 1.5× against the same configuration with it off | records 0.95× / 1.17×; merges add about one rewrite per row between VACUUMs |
 | Index size right after VACUUM | `pg_relation_size` | ≤ 1.02× | about 0.95× |
 | Peak index size between VACUUMs | sampled every second | ≤ 1.5× the after-VACUUM size | retired pages from inserter merges wait for `Recycle` |
 | Autovacuum time per run on the write benchmark | `log_autovacuum_min_duration = 0` | ≤ 1.0× | lower: fewer, smaller merges left |
