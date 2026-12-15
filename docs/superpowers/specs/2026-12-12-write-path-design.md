@@ -3,6 +3,9 @@
 **Date:** 2026-12-12, revised 2026-12-14 with your direction (below). **Status:** approved for
 planning; you review the plan. The plan's adversarial review (Codex, round 1, 2026-12-14) found
 four places where this spec was wrong; §2 G3, §4.2's switch, §4.3, §5, §6 and §9 call 6 are corrected.
+Round 2 (same day) corrected §4.1's format hook, the record's column count and its descriptor,
+§4.3's equality contract, merge memory and segment accounting, §5's WAL and read rows, and §6's
+default selection.
 **Code it starts from:** `piece-es-d` at `3896a05` (wave 4's D3 and D4 with their review fixes).
 **Evidence:**
 - open-search-bench `research/fts/write-path-techniques.md`, the survey of 29 techniques and three ranked designs;
@@ -149,14 +152,28 @@ record keeps today's 24-byte head and trailing CRC32. Its body holds:
   output and `partition_by` routing (pending.rs:202) read them unchanged.
 - **jsonb paths found mid-stream** keep today's rule: a path's field number is appended at the end,
   and a record written under fewer paths decodes NULL for the later ones.
+- **A record's columns** are the declared covered columns plus the sub-columns of the paths it was
+  written under (`Descriptor::path_columns`: one for a text path, two for a Boolean one, three for
+  a number). Readers validate values and impure-column references against that count and fill the
+  later columns with NULL. One path is not one column.
+- **One descriptor per pending build.** A reader decodes every record of a build (full,
+  incremental, straddling or reference) under the descriptor it captured with its view, never one
+  read afresh from the metapage. W0's serial `read_pending` reads it afresh, so a jsonb path
+  published between the capture and the decode hands the builder more fields than its schema; this
+  design fixes that race for both record kinds.
 
-**Format hook.** Bit 30 of the head's body length marks a pre-analyzed record. Bit 31 is
-`OVERFLOW`, and bodies stay under 2^30 bytes.
+**Format hook.** Bit 31 of the head's `paths` field marks a pre-analyzed record. No W0 writer sets
+it (the descriptor caps paths at 1,000), so the body length keeps its range: bit 31 of the length
+stays `OVERFLOW`. The limit is on the encoded record: one whose body can't be represented is refused
+while it is encoded, and no oversized entry or overflow chain is ever published. A raw record that
+fits can have an analyzed record that doesn't.
 - Raw and pre-analyzed records can share a list. Readers and the flush accept both.
 - So turning the option on or off (§6) needs no REINDEX and no conversion.
 - No `layout_version` bump.
-- A binary that predates this design must fail loudly on a flagged record, through its length
-  check or its CRC. A test runs the previous release's binary against a flagged list to prove it.
+- A binary that predates this design must fail loudly on a flagged record. W0 reads the body
+  first (following an overflow chain if there is one), then rejects the record on its path count,
+  before decoding it. Tests run the previous release's binary against a flagged list, with an inline
+  record and with an overflow record.
 - The upgrade note says to upgrade standbys before the primary, Postgres's usual order for
   extension upgrades under physical replication.
 
@@ -261,11 +278,22 @@ merge runs these steps:
      would change scores at insert time, even from a transaction that later aborts. So inserters
      merge only segments with no exclusions, and VACUUM stays the only operation that changes the
      statistics, as today.
+   - **What equality means.** With the same manifest and exclusions, merge on and merge off give
+     the same scores, bit for bit. After later VACUUMs, two indexes whose segments were merged
+     differently can hold different statistics for the same visible rows. W0 indexes already
+     differ this way when their flush or VACUUM timing differs: deleted rows leave the statistics
+     when VACUUM rewrites their segment, and a merged segment reaches the rewrite threshold at a
+     different point. The README states this. Statistics that exclude deleted rows exactly would
+     be a separate design, not this one.
 3. Take the **merge lock** without waiting, run that one merge, and release it. If the lock is
    busy, skip.
    - The merge itself is today's `merge_all` body: merge outside the structure lock, write the
      cache file before the swap (D3), take the structure lock only for install plus
      `ReplaceSegments`.
+   - **Memory.** The merge's memory and scratch are budgeted from its output schema, the current
+     descriptor's fields and columns, which can be far wider than its inputs'. Today's estimate
+     (`merge_needs`) sees only the inputs. Every buffer live at once is counted, the AM's included.
+     A merge over budget is refused before it takes a chain ID or a claim.
 
 **The merge lock and exclusions.** Today `merge_all` merges without the structure lock because
 "only this VACUUM changes exclusions" (vacuum.rs:130). Inserter merges break that assumption: an
@@ -294,7 +322,10 @@ exclusions; `partition_by` and the 16,384-row limit make several or small segmen
 plan derives the bound this scheduler actually gives, and the gate measures segment count between
 VACUUMs on adversarial workloads: a COPY of many flushes, many concurrent inserters, a partitioned
 index, small caps. Where B gives no hard bound, G3 is reported unmet and the missing work goes to
-option A (§8). The earlier formula here did not follow from the algorithm. Autovacuum's insert
+option A (§8). The report uses exact accounting from the manifest's swaps: segments added per
+flush, and inputs removed and outputs added per merge. No closed form follows for B. For example,
+one COPY of 64 small flushes under `target_segment_count = 128` ends with 64 segments. The earlier
+formula here did not follow from the algorithm. Autovacuum's insert
 threshold (`autovacuum_vacuum_insert_threshold`, PG13+) runs VACUUM on insert-only tables.
 
 **Errors and interrupts inside the inserter's merge:**
@@ -336,13 +367,13 @@ in the README, per the standing rule that every default must pass the gate.
 | Reference, not a gate: built-in FTS single-row INSERT p50 | same rows, a `tsvector` column from `to_tsvector('english', ..)` plus a GIN index | shown beside ours | analysis at insert in both |
 | Write benchmark's 10-row transactions, p50 | `bench/writes.py` | ≤ 1.15× | 1.02–1.15× |
 | COPY of 200k rows into a 500k-row index | rows/s | ≥ 0.95× | about 1.0×, since analysis moves out of the flush into the insert |
-| Index WAL per inserted row, write benchmark, flushes and merges included | `pg_stat_wal` and `pg_waldump --stats`, Generic records | ≤ 1.10× without positions, ≤ 1.25× with them, plus ≤ 1.5× with `merge_on_insert` | records 0.95× / 1.17×; merges add about one rewrite per row between VACUUMs |
+| Index WAL per inserted row, write benchmark, flushes and merges included | WAL whose block references name the index's relfilelocator: XLOG full-page records (segment pages, written through `log_newpage_buffer`) and Generic records, each counted once, between flushed-LSN boundaries; all-resource-manager totals beside it; Generic alone is a diagnostic | ≤ 1.10× without positions, ≤ 1.25× with them, against W0; with `merge_on_insert`, ≤ 1.5× against the same configuration with it off | records 0.95× / 1.17×; merges add about one rewrite per row between VACUUMs |
 | Index size right after VACUUM | `pg_relation_size` | ≤ 1.02× | about 0.95× |
 | Peak index size between VACUUMs | sampled every second | ≤ 1.5× the after-VACUUM size | retired pages from inserter merges wait for `Recycle` |
 | Autovacuum time per run on the write benchmark | `log_autovacuum_min_duration = 0` | ≤ 1.0× | lower: fewer, smaller merges left |
 | Standby replay lag p99, and standby query p99, during the write benchmark | a local streaming standby; `pg_stat_replication.replay_lag` | ≤ 1.1× | merges ship more full-page images, and each new segment's cache file is built once per standby |
 | Per-backend memory for the pending view | peak RSS delta per reader | ≤ 1.5× today's single pending segment | parts sum to about one segment |
-| Reads during inserts (top 10, counts, aggregates), at equal achieved write work | write benchmark, against W0 with reuse off and on | ≥ 1.0× | the point of the design |
+| Reads during inserts (top 10, counts, aggregates), at equal achieved write work | write benchmark. Every option off: against W0 with the same `enable_pending_reuse` setting (preservation). A configuration offered for reads during inserts: against W0 with reuse off and with reuse on | ≥ 1.0× | the point of the design |
 
 The plan adds matched gates against `3896a05` for operations this table does not name, each with
 an explicit limit: latency of the inserts that flush or merge (not only the global p99), achieved
@@ -386,6 +417,14 @@ every §5 row, the single-row INSERT rows included, after G4. If a cost remains,
 measured numbers for both columns come to you and you choose the default. Built-in FTS is the
 reference for G4's cost, not a reason to default on. `enable_pending_reuse` is not part of the
 trade: it costs inserts nothing, and per-backend parts help readers with raw records too.
+
+A candidate default is one tuple, judged whole: `pending_analyzed`, `merge_on_insert`, the flush
+threshold, and `enable_pending_reuse` at the value it was measured with.
+- Eligibility (every §5 row) is decided before any choice among tuples.
+- A fallback is another tuple judged by the same rules, never a step down that skips them.
+- Any code change after judging, fix passes included, needs the full confirmation again.
+- Workloads that need options (a tokenizer, positions, `partition_by`) keep them and leave out only
+  the options under test. One workload runs with no options at all.
 
 TIN's `tin.index_maintenance_mode` is mapped in the docs: `background` and `foreground` correspond
 to `merge_on_insert = on`, and `manual` to `off`. VACUUM still merges in every mode.
