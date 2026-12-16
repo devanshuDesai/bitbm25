@@ -30,6 +30,8 @@ mod functions_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod shape_tests;
 mod ids;
+#[cfg(feature = "measure")]
+mod measure;
 mod inspect;
 mod inject;
 mod options;

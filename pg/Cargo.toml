@@ -16,6 +16,9 @@ pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
 pg_test = ["bitbm25/oracle"]
 # Calls Postgres's injection points (and adds test-only SQL); needs a server built with them.
 injection_points = ["bitbm25/oracle"]
+# Read-only observers for measurement builds (write-path plan, W0m): `bitbm25.measure_*`, a
+# counting allocator, and the engine's scratch meter. Release packages have none of it.
+measure = ["bitbm25/measure"]
 # The analysis piece's tokenizers with large data, off by default (spec "Build features"); release
 # packages enable all but lindera-zh (CC-CEDICT is CC BY-SA 4.0: a build with it carries the notice).
 icu = ["bitbm25/icu"]

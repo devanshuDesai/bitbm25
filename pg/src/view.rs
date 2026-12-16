@@ -47,8 +47,13 @@ fn between(head: PendingPos, at: PendingPos, tail: PendingPos) -> bool {
 /// The pending rows from `r.head` to `r.tail` as a segment, built with the analyzer and params
 /// the index was built with like any other; and how many.
 fn build_pending(rel: &PgRelation, meta: &crate::page::meta::Meta, rows: Vec<(u64, bitbm25::SchemaId, crate::row::OwnedRow)>) -> (Segment, u64) {
+    #[cfg(feature = "measure")]
+    let started = std::time::Instant::now();
     let n = rows.len() as u64;
-    (pending_builder(&crate::descriptor::read_descriptor(rel, meta), rows).finish().unwrap_or_else(raise), n)
+    let seg = pending_builder(&crate::descriptor::read_descriptor(rel, meta), rows).finish().unwrap_or_else(raise);
+    #[cfg(feature = "measure")]
+    crate::measure::built(started.elapsed());
+    (seg, n)
 }
 
 fn raise<T>(e: std::io::Error) -> T {
@@ -226,7 +231,12 @@ pub(crate) fn pending_bytes(rel: &PgRelation, r: &PendingRef, desc: &crate::desc
 /// The pending part a parallel scan's claimant builds from the list (R13).
 pub(crate) fn pending_from_entries(rel: &PgRelation, r: &PendingRef, desc: &crate::descriptor::Descriptor) -> Segment {
     PENDING_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    pending_builder(desc, crate::pending::read_pending_under(rel, r, desc)).finish().unwrap_or_else(raise)
+    #[cfg(feature = "measure")]
+    let started = std::time::Instant::now();
+    let seg = pending_builder(desc, crate::pending::read_pending_under(rel, r, desc)).finish().unwrap_or_else(raise);
+    #[cfg(feature = "measure")]
+    crate::measure::built(started.elapsed());
+    seg
 }
 
 /// Bytes in memory aligned to 8 (as `Segment::from_bytes` takes them).
@@ -273,6 +283,8 @@ fn segment_part(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, key: &impl
     let seg = SEGMENTS.with(|c| c.borrow().get(&key(e.chain.chain_id)).cloned()).unwrap_or_else(|| {
         let s = cache::ensure(rel, incarnation, e, how);
         SEGMENTS.with(|c| c.borrow_mut().insert(key(e.chain.chain_id), s.clone()));
+        #[cfg(feature = "measure")]
+        measured::mapped(key(e.chain.chain_id), cache::segment_path(rel, incarnation, e));
         s
     });
     let ex = e.exclusion.map(|c| {
@@ -309,4 +321,79 @@ fn open(rel: &PgRelation, with_pending: bool, how: Build) -> View {
     let keep: Vec<_> = m.segments.iter().map(|e| cache::segment_path(rel, meta.incarnation, e)).collect();
     cache::sweep(rel, meta.incarnation, &keep, false);
     View { generation: meta.generation, incarnation: meta.incarnation, options, entries: m.segments, parts, pending, pending_at: (meta.pending.head, meta.pending.tail), desc }
+}
+
+/// What measurement builds read of this backend's caches (`measure_mappings`,
+/// `measure_pending_peaks`, `measure_single_reference`); nothing here changes them.
+#[cfg(feature = "measure")]
+pub(crate) mod measured {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use bitbm25::Segment;
+    use pgrx::PgRelation;
+
+    use super::{build_pending, Key, EXCLUSIONS, PENDING, SEGMENTS};
+    use crate::page::meta::{read_meta, PendingPos};
+
+    thread_local! {
+        /// Each mapped segment's cache file and its length when it was mapped.
+        static PATHS: RefCell<HashMap<Key, (PathBuf, u64)>> = RefCell::new(HashMap::new());
+    }
+
+    pub(crate) fn mapped(key: Key, path: PathBuf) {
+        let len = std::fs::metadata(&path).map_or(0, |m| m.len());
+        PATHS.with(|p| p.borrow_mut().insert(key, (path, len)));
+    }
+
+    fn mine(rel: &PgRelation) -> impl Fn(&Key) -> bool {
+        // SAFETY: an open relation's locator.
+        let l = unsafe { (*rel.as_ptr()).rd_locator };
+        move |k: &Key| (k.0, k.1, k.2) == (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32())
+    }
+
+    /// This backend's segment and exclusion slots for `rel`, the bytes of the segments' files as
+    /// they were mapped, and how many of those files are no longer at their path.
+    pub(crate) fn mappings(rel: &PgRelation) -> (i64, i64, i64) {
+        let mine = mine(rel);
+        let keys: Vec<Key> = SEGMENTS.with(|c| c.borrow().keys().filter(|k| mine(k)).copied().collect());
+        let exclusions = EXCLUSIONS.with(|c| c.borrow().keys().filter(|k| mine(k)).count());
+        PATHS.with(|p| {
+            let mut p = p.borrow_mut();
+            p.retain(|k, _| !mine(k) || keys.contains(k));
+            let (mut bytes, mut unlinked) = (0, 0);
+            for k in &keys {
+                if let Some((path, len)) = p.get(k) {
+                    bytes += *len as i64;
+                    unlinked += i64::from(!path.exists());
+                }
+            }
+            ((keys.len() + exclusions) as i64, bytes, unlinked)
+        })
+    }
+
+    /// The bytes `write_to` would write for this backend's pending segments of `rel` (its base
+    /// and delta), if it holds any.
+    pub(crate) fn pending_len(rel: &PgRelation) -> Option<i64> {
+        let mine = mine(rel);
+        PENDING.with(|c| {
+            let c = c.borrow();
+            let e = c.iter().find(|(k, _)| mine(k)).map(|(_, e)| e)?;
+            Some((e.base.info().bytes + e.delta.as_ref().map_or(0, |d| d.1.info().bytes)) as i64)
+        })
+    }
+
+    /// The pending rows from `head` to `tail` as one segment, built as a backend with no cache of
+    /// the index builds them, if the metapage's generation and list are still those (positions
+    /// are `ordinal << 16 | offset`, -1 the list's own); the segment is the caller's to drop.
+    pub(crate) fn single(rel: &PgRelation, generation: i64, head: i64, tail: i64) -> Option<Segment> {
+        let meta = read_meta(rel);
+        let at = |p: PendingPos, want: i64| want == -1 || want == (i64::from(p.ordinal) << 16 | i64::from(p.offset));
+        if (generation != -1 && generation as u64 != meta.generation) || !at(meta.pending.head, head) || !at(meta.pending.tail, tail) {
+            return None;
+        }
+        let rows = crate::pending::read_pending(rel, &meta.pending);
+        Some(build_pending(rel, &meta, rows).0)
+    }
 }

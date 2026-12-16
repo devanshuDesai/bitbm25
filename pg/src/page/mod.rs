@@ -99,3 +99,53 @@ pub(crate) fn needs_wal(rel: &pgrx::PgRelation) -> bool {
         (*(*r).rd_rel).relpersistence == pg_sys::RELPERSISTENCE_PERMANENT as std::ffi::c_char && (pg_sys::wal_level >= pg_sys::WalLevel::WAL_LEVEL_REPLICA as i32 || !new_file)
     }
 }
+
+/// Where every block of `rel` is: (in its structures, i.e. metapage, manifest, segments, exclusions
+/// and pending list; free; retired; claimed by a writer and not in use; none of those). Panics if a
+/// block is in two structures, or in one and free (`bitbm25.test_page_accounting`, and measurement
+/// builds' `measure_page_accounting`).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points", feature = "measure"))]
+pub(crate) fn accounting(rel: &pgrx::PgRelation) -> (i64, i64, i64, i64, i64) {
+    use crate::page::manifest::chain_pages;
+    use crate::page::stamp::Kind;
+    let meta = crate::page::meta::read_meta(rel);
+    let m = crate::page::manifest::read_manifest(rel, &meta);
+    // SAFETY: an open relation's main fork.
+    let blocks = unsafe { pg_sys::RelationGetNumberOfBlocksInFork(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM) } as usize;
+    const REACHABLE: u8 = 1;
+    const FREE: u8 = 2;
+    const RETIRED: u8 = 4;
+    const CLAIMED: u8 = 8;
+    let mut state = vec![0u8; blocks];
+    let mut mark = |p: u32, what: u8| {
+        let s = state.get_mut(p as usize).unwrap_or_else(|| panic!("block {p} is past the file's {blocks} blocks"));
+        assert!(what != REACHABLE || *s & REACHABLE == 0, "block {p} is in two structures");
+        *s |= what;
+    };
+    mark(0, REACHABLE);
+    let mut chains = vec![(meta.manifest, Kind::Manifest), (meta.schema, Kind::Schema)];
+    chains.extend(m.segments.iter().flat_map(|s| [Some((s.chain, Kind::Segment)), s.exclusion.map(|e| (e, Kind::Exclusion))]).flatten());
+    for (chain, kind) in chains.into_iter().filter(|c| c.0.pages > 0) {
+        chain_pages(rel, &chain, kind).into_iter().for_each(|p| mark(p, REACHABLE));
+    }
+    crate::pending::pages(rel, &meta.pending).into_iter().for_each(|p| mark(p, REACHABLE));
+    m.free.pages().for_each(|p| mark(p, FREE));
+    m.retired.iter().flat_map(|r| r.pages.pages()).for_each(|p| mark(p, RETIRED));
+    meta.in_flight.iter().flat_map(|c| c.pages.pages()).for_each(|p| mark(p, CLAIMED));
+    let count = |f: &dyn Fn(u8) -> bool| state.iter().filter(|&&s| f(s)).count() as i64;
+    for (p, &s) in state.iter().enumerate() {
+        // (a free page a claim holds is the claim's; one the pending list took is in use)
+        assert!(s & REACHABLE == 0 || s & RETIRED == 0, "block {p} is in use and retired");
+        assert!(s & REACHABLE == 0 || s & FREE == 0 || s & CLAIMED != 0, "block {p} is in use and free");
+        assert!(s & RETIRED == 0 || s & FREE == 0, "block {p} is retired and free");
+    }
+    // blocks past the recorded size were extended and never handed out: the next extension's
+    let spare = (meta.blocks as usize..blocks).filter(|&p| state[p] == 0).count() as i64;
+    (
+        count(&|s| s & REACHABLE != 0),
+        count(&|s| s & (REACHABLE | CLAIMED) == 0 && s & FREE != 0) + spare,
+        count(&|s| s & RETIRED != 0),
+        count(&|s| s & CLAIMED != 0 && s & REACHABLE == 0),
+        count(&|s| s == 0) - spare,
+    )
+}

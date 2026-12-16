@@ -2424,7 +2424,7 @@ impl TermIter<'_> {
 /// other to a temporary file, copied in at the end; either way one term at a time is in memory.
 enum Words {
     Mem(Vec<u64>),
-    File { w: BufWriter<File>, path: PathBuf, words: u64, crc: crc32fast::Hasher },
+    File { w: BufWriter<ScratchFile>, path: PathBuf, words: u64, crc: crc32fast::Hasher },
 }
 
 impl Words {
@@ -2586,8 +2586,9 @@ struct SegFile {
     _spill: TempDir,
 }
 
-/// A directory this process made for its own temporary files, removed with them when dropped.
-pub(crate) struct TempDir(pub(crate) PathBuf);
+/// A directory this process made for its own temporary files, removed with them when dropped; and
+/// the bytes its scratch files grew by (feature `measure`).
+pub(crate) struct TempDir(pub(crate) PathBuf, pub(crate) Held);
 
 impl TempDir {
     /// A new directory in `dir`, named so that no other file, nor another of ours, is touched.
@@ -2595,7 +2596,7 @@ impl TempDir {
         for n in 0.. {
             let path = dir.join(format!(".bitbm25-{what}-{}-{n}", std::process::id()));
             match std::fs::create_dir(&path) {
-                Ok(()) => return Ok(TempDir(path)),
+                Ok(()) => return Ok(TempDir(path, Held::default())),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
@@ -2607,6 +2608,102 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0); // only our files are in it
+        #[cfg(feature = "measure")]
+        meter::released(&self.1);
+    }
+}
+
+/// What the scratch files of one directory grew by, counted as they are written (feature
+/// `measure`, for a host's measurement builds; empty otherwise).
+#[derive(Clone, Default)]
+pub(crate) struct Held(#[cfg(feature = "measure")] Arc<std::sync::atomic::AtomicU64>);
+
+/// The bytes this process's scratch files hold, counted where they are written: a file's growth
+/// is added as it happens, and a directory's whole count removed with the directory.
+#[cfg(feature = "measure")]
+mod meter {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static LIVE: AtomicU64 = AtomicU64::new(0);
+    static PEAK: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn grew(held: &super::Held, n: u64) {
+        held.0.fetch_add(n, Relaxed);
+        let live = LIVE.fetch_add(n, Relaxed) + n;
+        PEAK.fetch_max(live, Relaxed);
+    }
+
+    pub(super) fn released(held: &super::Held) {
+        LIVE.fetch_sub(held.0.swap(0, Relaxed), Relaxed);
+    }
+
+    /// The most bytes this process's scratch files held at once since the last call (or since the
+    /// process began); the next call's count starts from what they hold now.
+    pub fn take_scratch_peak() -> u64 {
+        let live = LIVE.load(Relaxed);
+        PEAK.swap(live, Relaxed).max(live)
+    }
+}
+
+#[cfg(feature = "measure")]
+pub use meter::take_scratch_peak;
+
+/// A scratch file. With feature `measure`, its growth is counted against `held` (its directory's
+/// count) as it is written; seeking back and writing over bytes it holds adds nothing.
+#[cfg(feature = "measure")]
+pub(crate) struct ScratchFile {
+    f: File,
+    at: u64,
+    len: u64,
+    held: Option<Held>,
+}
+#[cfg(not(feature = "measure"))]
+pub(crate) type ScratchFile = File;
+
+/// A new scratch file at `path`, counted against `held` (None: not a scratch file, never counted).
+pub(crate) fn scratch_file(path: &Path, held: Option<&Held>) -> io::Result<ScratchFile> {
+    #[cfg(feature = "measure")]
+    return Ok(ScratchFile { f: File::create(path)?, at: 0, len: 0, held: held.cloned() });
+    #[cfg(not(feature = "measure"))]
+    {
+        let _ = held;
+        File::create(path)
+    }
+}
+
+/// The file under a scratch file.
+pub(crate) fn into_file(f: ScratchFile) -> File {
+    #[cfg(feature = "measure")]
+    return f.f;
+    #[cfg(not(feature = "measure"))]
+    f
+}
+
+#[cfg(feature = "measure")]
+impl Write for ScratchFile {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let n = self.f.write(b)?;
+        let end = self.at + n as u64;
+        if end > self.len {
+            if let Some(h) = &self.held {
+                meter::grew(h, end - self.len);
+            }
+            self.len = end;
+        }
+        self.at = end;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.f.flush()
+    }
+}
+
+#[cfg(feature = "measure")]
+impl Seek for ScratchFile {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.at = self.f.seek(pos)?;
+        Ok(self.at)
     }
 }
 
@@ -2631,22 +2728,22 @@ impl Assembler {
     /// Assembles the segment as a file at `path` (written atomically, as `Index::save` does, by
     /// `finish_file`) rather than in memory, with temporary files in `scratch`. Call before adding
     /// terms. Field 0's positions, or else the postings, go straight into the file; other fields'
-    /// positions are held in memory.
-    pub(crate) fn to_file(mut self, scratch: &Path, path: &Path) -> io::Result<Self> {
+    /// positions are held in memory. `out` is the scratch directory `path` is in, if it is one.
+    pub(crate) fn to_file(mut self, scratch: &Path, path: &Path, out: Option<&Held>) -> io::Result<Self> {
         let spill = TempDir::new_in(scratch, "merge")?;
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
-        let file = |path: &Path, skip: usize| {
-            let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
+        let file = |path: &Path, skip: usize, held: Option<&Held>| {
+            let mut w = BufWriter::with_capacity(1 << 20, scratch_file(path, held)?);
             w.write_all(&vec![0; skip])?; // the header's place, filled in at the end
             Ok::<_, io::Error>(Words::File { w, path: path.to_path_buf(), words: 0, crc: crc32fast::Hasher::new() })
         };
         // the header's size follows from the sections, which are known now
-        let first = file(&tmp, (header_layout(self.inputs.len(), self.columns.len(), self.section_count()).1 + 4).next_multiple_of(8))?;
+        let first = file(&tmp, (header_layout(self.inputs.len(), self.columns.len(), self.section_count()).1 + 4).next_multiple_of(8), out)?;
         if self.pos.first().is_some_and(Option::is_some) {
             self.pos[0] = Some(first);
-            self.post = file(&spill.0.join("post"), 0)?;
+            self.post = file(&spill.0.join("post"), 0, Some(&spill.1))?;
         } else {
             self.post = first;
         }
@@ -2835,7 +2932,7 @@ impl Assembler {
         let mut f = w.into_inner().map_err(|e| e.into_error())?;
         f.seek(SeekFrom::Start(0))?;
         f.write_all(&h)?;
-        publish(f, &tmp, &path)?; // the copied file goes with its directory
+        publish(into_file(f), &tmp, &path)?; // the copied file goes with its directory
         #[cfg(debug_assertions)]
         Index::open(&path)?.verify_deep().expect("a builder writes what verify_deep reads");
         Ok(())
