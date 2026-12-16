@@ -381,12 +381,18 @@ pub(crate) mod measured {
         })
     }
 
+    /// A pending position as one int8, `ordinal << 16 | offset`, as head's `view::position_key`
+    /// gives it (`measure_manifest_state`'s head and tail, `measure_single_reference`'s arguments).
+    pub(crate) fn position_key(p: PendingPos) -> i64 {
+        i64::from(p.ordinal) << 16 | i64::from(p.offset)
+    }
+
     /// The pending rows from `head` to `tail` as one segment, built as a backend with no cache of
     /// the index builds them, if the metapage's generation and list are still those (positions
-    /// are `ordinal << 16 | offset`, -1 the list's own); the segment is the caller's to drop.
+    /// as `position_key` gives them, -1 the list's own); the segment is the caller's to drop.
     pub(crate) fn single(rel: &PgRelation, generation: i64, head: i64, tail: i64) -> Option<Segment> {
         let meta = read_meta(rel);
-        let at = |p: PendingPos, want: i64| want == -1 || want == (i64::from(p.ordinal) << 16 | i64::from(p.offset));
+        let at = |p: PendingPos, want: i64| want == -1 || want == position_key(p);
         if (generation != -1 && generation as u64 != meta.generation) || !at(meta.pending.head, head) || !at(meta.pending.tail, tail) {
             return None;
         }

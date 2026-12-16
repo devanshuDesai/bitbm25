@@ -248,14 +248,17 @@ mod bitbm25 {
         TableIterator::once(crate::page::accounting(&crate::am::open_bitbm25_index(index.oid())))
     }
 
-    /// The metapage's generation and the manifest's segments, opening no segment (measurement
-    /// builds).
+    /// The metapage's generation and the manifest's segments, opening no segment, and the capture
+    /// a matched reference is identified by (R25): the metapage's incarnation (its 64 bits as an
+    /// int8) and the pending list's head and tail as `view::measured::position_key` gives them;
+    /// head's columns, names and encoding (measurement builds).
     #[pg_extern(volatile, parallel_restricted)]
-    fn measure_manifest_state(index: PgRelation) -> TableIterator<'static, (name!(generation, i64), name!(segments, i64))> {
+    fn measure_manifest_state(index: PgRelation) -> TableIterator<'static, (name!(generation, i64), name!(segments, i64), name!(incarnation, i64), name!(head, i64), name!(tail, i64))> {
         let rel = crate::am::open_bitbm25_index(index.oid());
         let meta = crate::page::meta::read_meta(&rel);
         let m = crate::page::manifest::read_manifest(&rel, &meta);
-        TableIterator::once((meta.generation as i64, m.segments.len() as i64))
+        let key = crate::view::measured::position_key;
+        TableIterator::once((meta.generation as i64, m.segments.len() as i64, meta.incarnation as i64, key(meta.pending.head), key(meta.pending.tail)))
     }
 
     /// This process's inserter waits for the structure lock and their microseconds, and its
