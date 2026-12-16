@@ -1334,9 +1334,9 @@ impl Lower<'_> {
         let all = |v: &[Ast]| v.iter().all(|a| self.tokenless(a));
         match a {
             Ast::Word(w, _) if w.fuzzy.is_some() || !w.wild.is_empty() => self.literal().terms(&w.text).is_empty(),
-            Ast::Word(w, _) => self.placed(&w.text).is_empty(),
+            Ast::Word(w, _) => self.terms_of(&w.text).is_empty(),
             Ast::Phrase { parts, .. } => parts.iter().all(|p| match p {
-                PPart::Words(ws) => ws.iter().all(|w| self.placed(&w.0).is_empty()),
+                PPart::Words(ws) => ws.iter().all(|w| self.terms_of(&w.0).is_empty()),
                 PPart::Items(items) => all(items),
                 PPart::Gap(_) | PPart::Slot(..) => true,
             }),
@@ -1476,10 +1476,10 @@ impl Lower<'_> {
         // (`placed`, its first term apart: a word of one term, the usual, is its slot, as
         // `chain(elements(..))` makes it, with no list built)
         let (mut first, mut terms) = (None, Vec::new());
-        crate::analyzer::field_tokens(self.search, self.gaps, TextValue::One(&w.text), |t, p| match first {
+        crate::analyzer::try_field_tokens(self.search, self.gaps, TextValue::One(&w.text), |t, p| match first {
             None => first = Some((t.to_string(), p)),
             Some(_) => terms.push((t.to_string(), p)),
-        });
+        })?;
         let Some(first) = first else {
             // nothing but stopwords: drops out; anything else: matches nothing
             return Ok(match self.search.without_stop().terms(&w.text).is_empty() {
@@ -1494,10 +1494,18 @@ impl Lower<'_> {
         Ok(Some(chain(elements(&terms), None)))
     }
 
-    /// `text`'s terms placed as the index places them, by the search analyzer.
-    fn placed(&self, text: &str) -> Vec<(String, u32)> {
+    /// `text`'s terms placed as the index places them, by the search analyzer; refused where the
+    /// positions pass the builder's limit (`row-positions-over-limit`, I21).
+    fn placed(&self, text: &str) -> io::Result<Vec<(String, u32)>> {
         let mut out = Vec::new();
-        crate::analyzer::field_tokens(self.search, self.gaps, TextValue::One(text), |t, p| out.push((t.to_string(), p)));
+        crate::analyzer::try_field_tokens(self.search, self.gaps, TextValue::One(text), |t, p| out.push((t.to_string(), p)))?;
+        Ok(out)
+    }
+
+    /// `text`'s terms by the search analyzer, unplaced (`field_terms`: nothing to refuse).
+    fn terms_of(&self, text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        crate::analyzer::field_terms(self.search, self.gaps, TextValue::One(text), |t| out.push(t.to_string()));
         out
     }
 
@@ -1577,7 +1585,7 @@ impl Lower<'_> {
                 PPart::Words(words) => {
                     let run: Vec<&str> = words.iter().map(|w| w.0.as_str()).collect();
                     let mut last: Option<u32> = None;
-                    for (pos, group) in groups(&self.placed(&run.join(" "))) {
+                    for (pos, group) in groups(&self.placed(&run.join(" "))?) {
                         let g = last.map_or(gap, |l| pos - l - 1);
                         elems.push((if elems.is_empty() { 0 } else { g }, element(group)));
                         last = Some(pos);
@@ -2172,8 +2180,8 @@ mod tests {
         assert!(hits > 5_000, "only {hits} rows matched");
         // two distinct `a`s for the combination {0, 2}
         let m = tin("(AT LEAST 2 OF [a b a]) NEAR/5 x").matcher().unwrap();
-        assert!(!m.matches(&ws(), "a x"));
-        assert!(m.matches(&ws(), "a a x"));
+        assert!(!m.matches(&ws(), "a x").unwrap());
+        assert!(m.matches(&ws(), "a a x").unwrap());
     }
 
     #[test]

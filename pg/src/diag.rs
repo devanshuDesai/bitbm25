@@ -275,6 +275,12 @@ pub(crate) const ENGINE_IDS: &[(&str, &str, PgSqlErrorCode, &str)] = {
         // piece 4 part B: `rescore` refuses term edits beside a DisMax, and the two edits together
         ("score-option-conflict", "score-option-conflict", ERRCODE_INVALID_PARAMETER_VALUE, "Keep one of term_add and term_replace; term edits can't be combined with bitbm25.disjunction_max."),
         ("builder-limit", "builder-limit", ERRCODE_PROGRAM_LIMIT_EXCEEDED, "The detail names the limit and what exceeded it."),
+        // the write path: a row's analyzed record (its writer refuses what its reader would), its
+        // room, and positions past the builder's 32 bits (a row an earlier version indexed
+        // included, met when read)
+        ("analyzed-row-invalid", "analyzed-row-invalid", ERRCODE_PROGRAM_LIMIT_EXCEEDED, "The row passes a limit of its analyzed record: shorten it, or use an analyzer that emits fewer terms. A stored record refused this way is corrupt: run REINDEX INDEX on the index."),
+        ("row-too-large", "row-too-large", ERRCODE_PROGRAM_LIMIT_EXCEEDED, "The row's analyzed terms pass the room of one record: shorten or split it."),
+        ("row-positions-over-limit", "row-positions-over-limit", ERRCODE_PROGRAM_LIMIT_EXCEEDED, "Shorten or split the row; a row an earlier version indexed past the limit needs deleting or shortening, then REINDEX INDEX on the index."),
         ("exclusion-foreign", "index-corrupted", ERRCODE_INDEX_CORRUPTED, "Run REINDEX INDEX on the index."),
         ("filter-type-mismatch", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
         ("order-too-many-keys", "internal", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),

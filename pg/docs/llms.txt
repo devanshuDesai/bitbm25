@@ -55,6 +55,7 @@
 ## Errors
 
 - [agg-memory-exceeded](errors/agg-memory-exceeded.md): An aggregate computed in the index needs more memory than its budget, 4 × work_mem
+- [analyzed-row-invalid](errors/analyzed-row-invalid.md): A row passes a limit of the record it is analyzed into at INSERT, or a stored record breaks the rules it was written under (corruption)
 - [analyzer-not-built](errors/analyzer-not-built.md): The index names a tokenizer whose cargo feature this build lacks
 - [array-shape-unsupported](errors/array-shape-unsupported.md): A covered array value with more than one dimension or a lower bound other than 1
 - [builder-limit](errors/builder-limit.md): A row or segment exceeds one of the engine's fixed limits (the detail names the limit and the value)
@@ -104,6 +105,8 @@
 - [query-unsupported](errors/query-unsupported.md): A query shape pg_bitbm25 doesn't plan yet (TABLESAMPLE, ON CONFLICT, `max_score` over a partitioned table, global partition statistics over an inheritance parent or a partition outside the partitioned index)
 - [reindex-required](errors/reindex-required.md): The index's stored format or options differ from what this version or its current options need
 - [replica-page-reused](errors/replica-page-reused.md): On a standby, replay recycled index pages a running query was reading
+- [row-positions-over-limit](errors/row-positions-over-limit.md): A row's positions in a field pass 2^32 - 2, or its terms pass 2^32 - 1; refused rather than wrapped
+- [row-too-large](errors/row-too-large.md): A row's analyzed terms take more than the room of one record
 - [score-option-conflict](errors/score-option-conflict.md): `term_add` with `term_replace`, or either while the scan's predicate holds `bitbm25.disjunction_max`
 - [score-option-not-constant](errors/score-option-not-constant.md): A `score` option that varies by row (a column, a volatile function, a subquery)
 - [score-option-out-of-range](errors/score-option-out-of-range.md): A `score` call's `k1` outside [0, 10000], `b` outside [0, 1], or `dense_ratio` negative or not finite

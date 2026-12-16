@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 /// `--explain`). `explain_error_pages` checks it lists exactly `docs/errors`.
 pub(crate) const ERROR_PAGES: &[(&str, &str)] = &[
     ("agg-memory-exceeded", include_str!("../docs/errors/agg-memory-exceeded.md")),
+    ("analyzed-row-invalid", include_str!("../docs/errors/analyzed-row-invalid.md")),
     ("analyzer-not-built", include_str!("../docs/errors/analyzer-not-built.md")),
     ("array-shape-unsupported", include_str!("../docs/errors/array-shape-unsupported.md")),
     ("builder-limit", include_str!("../docs/errors/builder-limit.md")),
@@ -58,6 +59,8 @@ pub(crate) const ERROR_PAGES: &[(&str, &str)] = &[
     ("query-unsupported", include_str!("../docs/errors/query-unsupported.md")),
     ("reindex-required", include_str!("../docs/errors/reindex-required.md")),
     ("replica-page-reused", include_str!("../docs/errors/replica-page-reused.md")),
+    ("row-positions-over-limit", include_str!("../docs/errors/row-positions-over-limit.md")),
+    ("row-too-large", include_str!("../docs/errors/row-too-large.md")),
     ("score-option-conflict", include_str!("../docs/errors/score-option-conflict.md")),
     ("score-option-not-constant", include_str!("../docs/errors/score-option-not-constant.md")),
     ("score-option-out-of-range", include_str!("../docs/errors/score-option-out-of-range.md")),

@@ -629,17 +629,19 @@ pub struct Matcher {
 impl Matcher {
     /// Whether a row whose text is `text`, analyzed by `analyzer`, matches: `matches_value` of one
     /// string, positions collapsed.
-    pub fn matches(&self, analyzer: &Analyzer, text: &str) -> bool {
+    pub fn matches(&self, analyzer: &Analyzer, text: &str) -> io::Result<bool> {
         self.matches_value(analyzer, PositionGaps::Collapse, TextValue::One(text))
     }
 
     /// Whether a row whose field holds `value` matches, its terms placed as the index places them
     /// (`analyzer` being the field's index analyzer, `gaps` its position gaps): a phrase can span
-    /// array elements under `Collapse`, as in the index, and can't under `Preserve`.
-    pub fn matches_value(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue) -> bool {
+    /// array elements under `Collapse`, as in the index, and can't under `Preserve`. A value whose
+    /// positions pass the builder's limit (one an earlier version indexed, narrowing them) is
+    /// `row-positions-over-limit` (I21), never a guess.
+    pub fn matches_value(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue) -> io::Result<bool> {
         let mut terms = Vec::new();
-        crate::analyzer::field_tokens(analyzer, gaps, value, |t, p| terms.push((t.to_string(), p)));
-        self.matches_row(&Row::of(terms.iter().map(|(t, p)| (t.as_str(), *p))))
+        crate::analyzer::try_field_tokens(analyzer, gaps, value, |t, p| terms.push((t.to_string(), p)))?;
+        Ok(self.matches_row(&Row::of(terms.iter().map(|(t, p)| (t.as_str(), *p)))))
     }
 
     pub(crate) fn matches_row(&self, row: &Row) -> bool {
@@ -670,7 +672,7 @@ impl<'a> std::ops::Deref for Row<'a> {
 }
 
 impl<'a> Row<'a> {
-    /// `terms` in ascending order of position (as `field_tokens` gives them).
+    /// `terms` in ascending order of position (as `try_field_tokens` gives them).
     pub(crate) fn of(terms: impl Iterator<Item = (&'a str, u32)>) -> Row<'a> {
         let (mut m, mut seq, mut last): (HashMap<&str, Vec<u32>>, Option<Vec<&str>>, Option<u32>) = (HashMap::new(), Some(Vec::new()), None);
         let mut len = 0u32;
@@ -1790,7 +1792,7 @@ mod tests {
         Query::Unscored { inner: Box::new(q), src: None }
     }
 
-    /// Spans through the matcher: rows placed by `field_tokens`, gap modes and arrays included.
+    /// Spans through the matcher: rows placed by `try_field_tokens`, gap modes and arrays included.
     #[test]
     fn matcher_spans() {
         use crate::span::Span as S;
@@ -1799,24 +1801,24 @@ mod tests {
         let b = Box::new;
         let near0 = Query::Span(b(S::Gaps { lo: 0, hi: 0, inner: b(S::Unordered(vec![sl("t1"), S::Or(vec![sl("t1"), sl("t2")])])) }));
         let m = near0.matcher().unwrap();
-        assert!(m.matches(&w, "t1 t2") && !m.matches(&w, "t1 x t2"));
+        assert!(m.matches(&w, "t1 t2").unwrap() && !m.matches(&w, "t1 x t2").unwrap());
         let gap = Query::Span(b(S::Gaps { lo: 1, hi: 1, inner: b(S::Ordered(vec![sl("t1"), sl("t3")])) }));
-        assert!(!gap.matcher().unwrap().matches(&w, "t1 t1 t3") && gap.matcher().unwrap().matches(&w, "t1 x t3"));
+        assert!(!gap.matcher().unwrap().matches(&w, "t1 t1 t3").unwrap() && gap.matcher().unwrap().matches(&w, "t1 x t3").unwrap());
         // across array elements: collapse joins them, preserve puts 100 positions between
         let pair = Query::Span(b(S::Gaps { lo: 0, hi: 0, inner: b(S::Ordered(vec![sl("a"), sl("b")])) }));
         let m = pair.matcher().unwrap();
-        assert!(m.matches_value(&w, PositionGaps::Collapse, TextValue::Many(&["x a", "b"])));
-        assert!(!m.matches_value(&w, PositionGaps::Preserve, TextValue::Many(&["x a", "b"])));
+        assert!(m.matches_value(&w, PositionGaps::Collapse, TextValue::Many(&["x a", "b"])).unwrap());
+        assert!(!m.matches_value(&w, PositionGaps::Preserve, TextValue::Many(&["x a", "b"])).unwrap());
         // `*` NOT ENCLOSES z covers both elements under preserve
         let all = Query::Span(b(S::NotContaining(b(S::Whole), b(sl("z")))));
         let m = all.matcher().unwrap();
-        assert!(m.matches_value(&w, PositionGaps::Preserve, TextValue::Many(&["a", "b"])));
-        assert!(!m.matches_value(&w, PositionGaps::Preserve, TextValue::Many(&["a", "z"])));
-        assert!(!m.matches(&w, ""));
+        assert!(m.matches_value(&w, PositionGaps::Preserve, TextValue::Many(&["a", "b"])).unwrap());
+        assert!(!m.matches_value(&w, PositionGaps::Preserve, TextValue::Many(&["a", "z"])).unwrap());
+        assert!(!m.matches(&w, "").unwrap());
         // IN LAST 1 WORDS reads the term count, not the extent
         let last = Query::Span(b(S::Window(crate::span::PosFilter::LastWords(1), b(sl("b")))));
-        assert!(last.matcher().unwrap().matches_value(&w, PositionGaps::Collapse, TextValue::Many(&["a", "b"])));
-        assert!(!last.matcher().unwrap().matches_value(&w, PositionGaps::Preserve, TextValue::Many(&["a", "b"])));
+        assert!(last.matcher().unwrap().matches_value(&w, PositionGaps::Collapse, TextValue::Many(&["a", "b"])).unwrap());
+        assert!(!last.matcher().unwrap().matches_value(&w, PositionGaps::Preserve, TextValue::Many(&["a", "b"])).unwrap());
     }
 
     fn t_(s: &str) -> Query {
@@ -1827,7 +1829,7 @@ mod tests {
     fn matcher_unscored_patterns() {
         use crate::span::Span as S;
         let w = Analyzer::whitespace();
-        let m = |q: Query, text: &str| q.matcher().unwrap().matches(&w, text);
+        let m = |q: Query, text: &str| q.matcher().unwrap().matches(&w, text).unwrap();
         assert!(m(uns(Query::Wildcard("c*t".into())), "a cat") && !m(uns(Query::Wildcard("c*t".into())), "a cap"));
         assert!(m(uns(Query::Regex("colou?r".into())), "color") && !m(uns(Query::Regex("colo".into())), "color"));
         let range = |lo: Option<&str>, hi: Option<&str>| uns(Query::Range { lower: lo.map(Into::into), upper: hi.map(Into::into) });
@@ -1879,7 +1881,7 @@ mod tests {
             let q = Query::parse(&a, text).unwrap();
             let m = q.matcher().unwrap();
             for row in rows {
-                assert_eq!(m.matches(&a, row), q.matches(&a.terms(row)), "{text} on {row:?}");
+                assert_eq!(m.matches(&a, row).unwrap(), q.matches(&a.terms(row)), "{text} on {row:?}");
             }
         }
         assert!(Query::Regex("(".into()).matcher().is_err());
@@ -1897,17 +1899,17 @@ mod matches_value {
         let a: Analyzer = "standard stop=english".parse().unwrap();
         let m = Query::Phrase(vec!["cat".into(), "hat".into()]).matcher().unwrap();
         let text = TextValue::One("the cat of the hat");
-        assert!(m.matches_value(&a, PositionGaps::Collapse, text));
-        assert!(!m.matches_value(&a, PositionGaps::Preserve, text));
-        assert!(m.matches(&a, "the cat of the hat"), "matches is Collapse over one string");
+        assert!(m.matches_value(&a, PositionGaps::Collapse, text).unwrap());
+        assert!(!m.matches_value(&a, PositionGaps::Preserve, text).unwrap());
+        assert!(m.matches(&a, "the cat of the hat").unwrap(), "matches is Collapse over one string");
         let w = Analyzer::whitespace();
         let arr = TextValue::Many(&["a cat", "hat b"]);
-        assert!(m.matches_value(&w, PositionGaps::Collapse, arr));
-        assert!(!m.matches_value(&w, PositionGaps::Preserve, arr));
+        assert!(m.matches_value(&w, PositionGaps::Collapse, arr).unwrap());
+        assert!(!m.matches_value(&w, PositionGaps::Preserve, arr).unwrap());
         let t = Query::And(vec![Query::Term("a".into()), Query::Term("b".into())]).matcher().unwrap();
-        assert!(t.matches_value(&w, PositionGaps::Preserve, arr), "terms match across elements in either mode");
+        assert!(t.matches_value(&w, PositionGaps::Preserve, arr).unwrap(), "terms match across elements in either mode");
         // a phrase with a repeated word, and a one-word phrase
         let rep = Query::Phrase(vec!["x".into(), "x".into()]).matcher().unwrap();
-        assert!(rep.matches(&w, "y x x") && !rep.matches(&w, "x y x"));
+        assert!(rep.matches(&w, "y x x").unwrap() && !rep.matches(&w, "x y x").unwrap());
     }
 }

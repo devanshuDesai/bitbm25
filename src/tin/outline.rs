@@ -122,7 +122,7 @@ fn word(low: &Lower, w: &super::Word, span: &Range<usize>) -> io::Result<Word> {
             ("a pattern", t.clone(), t.len())
         }
         (false, true) => {
-            let placed = low.placed(&w.text);
+            let placed = low.placed(&w.text)?;
             let positions = placed.windows(2).filter(|p| p[0].1 != p[1].1).count() + 1;
             ("a word", placed.into_iter().map(|t| t.0).collect(), positions)
         }
@@ -139,7 +139,7 @@ fn word(low: &Lower, w: &super::Word, span: &Range<usize>) -> io::Result<Word> {
 /// A word inside a phrase: its tokens alone (the phrase analyzes its run of words together); one
 /// with none drops out of the phrase.
 fn phrase_word(low: &Lower, text: &str, span: &Range<usize>) -> Word {
-    let tokens: Vec<String> = low.placed(text).into_iter().map(|t| t.0).collect();
+    let tokens: Vec<String> = low.terms_of(text);
     let (became, reason) = match tokens.is_empty() {
         true => ("dropped", "no term (or stopwords alone): it drops out of the phrase"),
         false => ("phrase", "inside a phrase"),

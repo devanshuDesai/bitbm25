@@ -349,7 +349,7 @@ fn three_ways(parts: &[Part], s: &Schema, rows: &[Row], q: &Query) -> [BTreeSet<
     let matcher = rows
         .iter()
         .filter(|r| !r.excluded)
-        .filter(|r| r.texts[0].as_ref().is_some_and(|t| m.matches_value(&f.analyzer, f.gaps, bitbm25::TextValue::Many(&t.iter().map(String::as_str).collect::<Vec<_>>()))))
+        .filter(|r| r.texts[0].as_ref().is_some_and(|t| m.matches_value(&f.analyzer, f.gaps, bitbm25::TextValue::Many(&t.iter().map(String::as_str).collect::<Vec<_>>())).unwrap()))
         .map(|r| r.id)
         .collect();
     let oracle = oracle::search(rows, s, &p, &[]).into_iter().map(|h| h.0).collect();

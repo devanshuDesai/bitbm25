@@ -85,7 +85,7 @@ impl Analyzer {
 
     /// Calls `f` with each term of `text`, in order, the bytes of `text` its word takes up, and its
     /// position increment: 1 normally, 1 + the number of tokens dropped (stopwords) since the term
-    /// before, 0 for a term at the previous one's position. Where terms go is `field_tokens`'s
+    /// before, 0 for a term at the previous one's position. Where terms go is `try_place`'s
     /// business. The builder, the matcher, the oracle and highlights all analyze through this.
     pub fn for_each_token(&self, text: &str, f: impl FnMut(&str, Range<usize>, u32)) {
         let mut chain = Chain::new(&self.f, f);
@@ -183,33 +183,189 @@ impl Analyzer {
     pub(crate) fn max_token(&self) -> Option<usize> {
         self.f.max_token
     }
-}
 
-/// Calls `f` with each term of a field's `value` and its position, as an index stores it:
-/// `Collapse` places each term one after the last kept one (array elements follow on), the first
-/// at 0; `Preserve` counts dropped tokens too (`for_each_token`'s increments) and puts 100
-/// positions between array elements. The builder, the oracle and row rechecks all place terms
-/// through this, so they can't disagree.
-pub fn field_tokens(a: &Analyzer, gaps: PositionGaps, value: TextValue, f: impl FnMut(&str, u32)) {
-    match value {
-        TextValue::One(t) => place(a, gaps, &[t], f),
-        TextValue::Many(ts) => place(a, gaps, ts, f),
+    /// The longest term this analyzer's emission path can produce (C14), which the analyzed-row
+    /// writer and decoder both hold terms to: `max_token` where every term goes through
+    /// `Chain::emit` (which cuts, truncates or drops a longer one); for `ngram`, 4 x `ngram_max`,
+    /// since `push_gram` emits a gram of up to `ngram_max` characters of the folded value uncut,
+    /// each at most 4 UTF-8 bytes; `None` for `edge_ngram` (`push_stacked` filters a prefix and
+    /// never cuts it, and a filter can lengthen it) and for `maxtoken=none`.
+    pub fn max_term_bytes(&self) -> Option<usize> {
+        match self.tok {
+            Tokenizer::Ngram { max, .. } => 4usize.checked_mul(usize::from(max)),
+            Tokenizer::EdgeNgram { .. } => None,
+            _ => self.f.max_token,
+        }
+    }
+
+    /// The most tokens one byte of a value can yield, which bounds both a field's positions and
+    /// its share of the row's span total (C16; `RowAnalyzer::position_bound`), following the
+    /// emission path as `max_term_bytes` does; `None` where that can't be shown. Every
+    /// tokenizer's words are disjoint, non-empty pieces of the value, and a word yields one
+    /// increment (a term's, or a drop's), except:
+    /// - a word `maxtoken` splits (`long=split`) yields a term per chunk, each at least one byte
+    ///   of the word as filtered: folding at most doubles a word (`folding_at_most_doubles`), so 2
+    ///   per byte; a stemmer (after NFC, which can triple a character) can lengthen a word by
+    ///   amounts not shown here, so with one, no bound;
+    /// - `ngram` stacks up to `max - min + 1` grams on each character of the folded value, which
+    ///   has at most 2 characters per byte;
+    /// - `edge_ngram` stacks at most one prefix per character on a word: 1;
+    /// - Jieba's search mode stacks sub-words (and splits each), a conversion (`convert=`) and
+    ///   Lindera rewrite the text before splitting it (NFKC can turn one character into many
+    ///   words): no bound.
+    pub fn positions_per_byte(&self) -> Option<u64> {
+        let splits = self.f.max_token.is_some() && self.f.long == analysis::Long::Split;
+        let words = match (splits, self.f.stem) {
+            (false, _) => Some(1),
+            (true, None) => Some(2),
+            (true, Some(_)) => None,
+        };
+        match self.tok {
+            Tokenizer::Ngram { min, max, .. } => Some(2 * (u64::from(max - min) + 1)),
+            Tokenizer::EdgeNgram { .. } => Some(1),
+            Tokenizer::ChineseCompatible { convert: Some(_) } => None,
+            #[cfg(feature = "jieba")]
+            Tokenizer::Jieba { search, convert } => words.filter(|_| !search && convert.is_none()),
+            #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+            Tokenizer::Lindera { .. } => None,
+            _ => words,
+        }
     }
 }
 
-fn place(a: &Analyzer, gaps: PositionGaps, elements: &[&str], mut f: impl FnMut(&str, u32)) {
+/// A position past the builder's limit (I21): a field's positions reach at most 2^32 - 2, so its
+/// extent (past its last position) fits a u32. `try_place` refuses with it before narrowing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PositionOverflow;
+
+/// The builder's position limit (I21; ruling P4): a position p is placed iff p < this. 2^32 - 1,
+/// unless a test lowered it for its thread (`oracle::set_position_limit`).
+pub(crate) fn position_limit() -> u64 {
+    #[cfg(any(test, feature = "oracle"))]
+    if let Some(n) = crate::oracle::limits().0 {
+        return n;
+    }
+    u64::from(u32::MAX)
+}
+
+/// The builder's whole-row span limit (I21; ruling P4): a row's terms over all its fields, its
+/// span total, is accepted iff at most this, the permutation `commit` sorts holding u32 indexes.
+/// 2^32 - 1, unless a test lowered it (`oracle::set_span_limit`, `set_position_limit`).
+pub(crate) fn span_limit() -> u64 {
+    #[cfg(any(test, feature = "oracle"))]
+    if let Some(n) = crate::oracle::limits().1 {
+        return n;
+    }
+    u64::from(u32::MAX)
+}
+
+/// The builder's limits in force on this thread: (position, span), each 2^32 - 1 unless a test
+/// lowered it. A row whose `RowAnalyzer::position_bound` is at most both is within them without
+/// analysis (C16, ruling P5): a position p is placed iff p < the first, a span total S accepted
+/// iff S <= the second.
+pub fn row_limits() -> (u64, u64) {
+    (position_limit(), span_limit())
+}
+
+/// `limit` written as the plan states the default ("2^32 - 1"), or the lowered number.
+pub(crate) fn limit_text(limit: u64) -> String {
+    match limit {
+        n if n == u64::from(u32::MAX) => "2^32 - 1".into(),
+        n => n.to_string(),
+    }
+}
+
+/// The largest position the limit allows, written as `limit_text` does.
+fn last_position_text() -> String {
+    match position_limit() {
+        n if n == u64::from(u32::MAX) => "2^32 - 2".into(),
+        n => n.saturating_sub(1).to_string(),
+    }
+}
+
+/// `row-positions-over-limit` (InvalidData): what `try_field_tokens` raises for a
+/// `PositionOverflow`, and `RowAnalyzer::check_row` for that or a span total past its limit.
+pub(crate) fn positions_over_limit(what: String) -> io::Error {
+    crate::refused(io::ErrorKind::InvalidData, "row-positions-over-limit", what, None)
+}
+
+/// The message of a `PositionOverflow`, for the error each boundary raises.
+pub(crate) fn position_overflow_text() -> String {
+    format!("a field's positions reach at most {}", last_position_text())
+}
+
+/// The position step of `try_place` (ruling P3): where a token goes after the one at `last` (-1
+/// before the first), given its increment `inc` and whether it opens an array element after the
+/// first (`opens`). `Collapse` places each term one after the last kept one, stacked ones
+/// (increment 0) with it; `Preserve` adds every increment, and 99 more before an element after
+/// the first. Refused at `limit` and past it, before narrowing.
+fn next_position(last: i64, inc: u32, gaps: PositionGaps, opens: bool, limit: u64) -> Result<u32, PositionOverflow> {
+    let next = last
+        + match gaps {
+            PositionGaps::Collapse => i64::from(inc.min(1)),
+            PositionGaps::Preserve if opens => i64::from(inc) + 99,
+            PositionGaps::Preserve => i64::from(inc),
+        };
+    u32::try_from(next).ok().filter(|&p| u64::from(p) < limit).ok_or(PositionOverflow)
+}
+
+/// Calls `f` with each term of `elements` (a field's value) and its position, as an index stores
+/// it (`next_position`): `Collapse` places each term one after the last kept one (array elements
+/// follow on), the first at 0; `Preserve` counts dropped tokens too (`for_each_token`'s increments)
+/// and puts 100 positions between array elements. Stops at the first position past the builder's
+/// limit and says so. The builder, the analyzed-row writer, the oracle, row rechecks and TIN all
+/// place terms through this, so they can't disagree.
+pub(crate) fn try_place(a: &Analyzer, gaps: PositionGaps, elements: &[&str], mut f: impl FnMut(&str, u32)) -> Result<(), PositionOverflow> {
+    try_place_each(a, gaps, elements, |term, p, _, _| f(term, p))
+}
+
+/// `try_place` with each token's element and byte range in it (what highlights read).
+pub(crate) fn try_place_each(a: &Analyzer, gaps: PositionGaps, elements: &[&str], mut f: impl FnMut(&str, u32, u32, Range<usize>)) -> Result<(), PositionOverflow> {
+    let limit = position_limit();
     let mut last = -1i64; // the last term's position
+    let mut over = false;
     for (k, text) in elements.iter().enumerate() {
         let mut first = true;
-        a.for_each_token(text, |term, _, inc| {
-            last += match gaps {
-                PositionGaps::Collapse => inc.min(1) as i64,
-                PositionGaps::Preserve if first && k > 0 => inc as i64 + 99,
-                PositionGaps::Preserve => inc as i64,
-            };
+        a.for_each_token(text, |term, range, inc| {
+            if over {
+                return;
+            }
+            match next_position(last, inc, gaps, first && k > 0, limit) {
+                Ok(p) => {
+                    last = i64::from(p);
+                    f(term, p, k as u32, range);
+                }
+                Err(PositionOverflow) => over = true,
+            }
             first = false;
-            f(term, last as u32);
         });
+        if over {
+            return Err(PositionOverflow);
+        }
+    }
+    Ok(())
+}
+
+/// Calls `f` with each term of a field's `value` and its position, as an index stores it
+/// (`try_place`). A position past the builder's limit stops it: `row-positions-over-limit`
+/// (InvalidData), after `f` has seen the terms before it.
+pub fn try_field_tokens(a: &Analyzer, gaps: PositionGaps, value: TextValue, f: impl FnMut(&str, u32)) -> io::Result<()> {
+    try_place(a, gaps, elements(&value), f).map_err(|PositionOverflow| positions_over_limit(position_overflow_text()))
+}
+
+/// Calls `f` with each term of a field's `value`, in order, for callers that use no positions
+/// (rescoring): it places nothing, so it never fails. `gaps` changes no term.
+pub fn field_terms(a: &Analyzer, _gaps: PositionGaps, value: TextValue, mut f: impl FnMut(&str)) {
+    for text in elements(&value) {
+        a.for_each_token(text, |term, _, _| f(term));
+    }
+}
+
+/// A value's elements: one string, or an array's.
+pub(crate) fn elements<'v>(value: &'v TextValue<'v>) -> &'v [&'v str] {
+    match value {
+        TextValue::One(t) => std::slice::from_ref(t),
+        TextValue::Many(ts) => ts,
     }
 }
 
@@ -418,7 +574,7 @@ mod positions {
 
     fn placed(a: &Analyzer, gaps: PositionGaps, v: TextValue) -> Vec<(String, u32)> {
         let mut out = Vec::new();
-        field_tokens(a, gaps, v, |t, p| out.push((t.to_string(), p)));
+        try_field_tokens(a, gaps, v, |t, p| out.push((t.to_string(), p))).unwrap();
         out
     }
 
@@ -469,6 +625,93 @@ mod positions {
         // the terms are today's, increments aside
         let terms: Vec<String> = tokens(&a, "the cat of the hat").into_iter().map(|t| t.0).collect();
         assert_eq!(terms, a.terms("the cat of the hat"));
+    }
+
+    /// I21 (ruling P4): the pure position step accepts a position below the limit (2^32 - 1 by
+    /// default, so 2^32 - 2 is the last) and refuses the next, before narrowing, under both gap
+    /// modes, with `Preserve`'s 99 more before an element after the first.
+    #[test]
+    fn place_position_limit() {
+        use PositionGaps::{Collapse, Preserve};
+        let limit = position_limit();
+        assert_eq!(limit, u64::from(u32::MAX));
+        let max = i64::from(u32::MAX);
+        for gaps in [Collapse, Preserve] {
+            assert_eq!(next_position(max - 2, 1, gaps, false, limit), Ok(u32::MAX - 1), "{gaps:?}");
+            assert_eq!(next_position(max - 1, 1, gaps, false, limit), Err(PositionOverflow), "{gaps:?}");
+            assert_eq!(next_position(max - 1, 0, gaps, false, limit), Ok(u32::MAX - 1), "{gaps:?}: a stacked token stays");
+            assert_eq!(next_position(-1, 1, gaps, false, limit), Ok(0), "{gaps:?}: the first token");
+        }
+        assert_eq!(next_position(max - 101, 1, Preserve, true, limit), Ok(u32::MAX - 1));
+        assert_eq!(next_position(max - 100, 1, Preserve, true, limit), Err(PositionOverflow));
+        assert_eq!(next_position(max - 2, 1, Collapse, true, limit), Ok(u32::MAX - 1), "Collapse keeps no gap");
+        // a dropped token's position counts under Preserve only
+        assert_eq!(next_position(max - 3, 3, Preserve, false, limit), Err(PositionOverflow));
+        assert_eq!(next_position(max - 3, 3, Collapse, false, limit), Ok(u32::MAX - 2));
+        // the placement stops at a lowered limit, and says so
+        crate::oracle::set_position_limit(3);
+        let w = Analyzer::whitespace();
+        let mut seen = Vec::new();
+        assert_eq!(try_place(&w, Collapse, &["a b c d e"], |t, p| seen.push((t.to_string(), p))), Err(PositionOverflow));
+        assert_eq!(seen, own(&[("a", 0), ("b", 1), ("c", 2)]));
+        assert!(try_place(&w, Collapse, &["a b c"], |_, _| {}).is_ok());
+        let e = try_field_tokens(&w, Collapse, TextValue::One("a b c d"), |_, _| {}).unwrap_err();
+        assert_eq!((e.kind(), crate::diagnostic(&e).map(|d| d.to_string())), (io::ErrorKind::InvalidData, Some("a field's positions reach at most 2 (row-positions-over-limit)".into())));
+        crate::oracle::set_position_limit(0);
+        assert_eq!(position_limit(), u64::from(u32::MAX));
+    }
+
+    /// The emission-path facts `positions_per_byte` rests on, over every scalar value: folding
+    /// a character (case, then accents as each mode does, or the plain path's one pass) yields at
+    /// most 2 characters and 2 bytes per byte of it, so `ngram`'s folded value has at most 2
+    /// characters per input byte and a word filtered without a stemmer at most 2 bytes per input
+    /// byte (an `ngram` gram group or a split chunk is at least one character or byte of those).
+    #[test]
+    fn folding_at_most_doubles() {
+        use crate::analysis::{ngram::SourceMap, Accents};
+        let mut buf = [0u8; 4];
+        let mut out = String::new();
+        let mut tmp = String::new();
+        for c in (0..=0x10ffffu32).filter_map(char::from_u32) {
+            let s: &str = c.encode_utf8(&mut buf);
+            for (case, accents) in [(true, Accents::Fold), (true, Accents::Preserve), (true, Accents::Ascii), (false, Accents::Fold), (false, Accents::Ascii)] {
+                let chars = SourceMap::fold(s, case, accents).chars.len();
+                assert!(chars <= 2 * s.len(), "{c:?} {case} {accents:?}: {chars} characters");
+                // the plain path's one pass (`Chain::push`)
+                if accents != Accents::Ascii {
+                    crate::analysis::fold::fold_into(s, case, accents == Accents::Fold, &mut out);
+                    assert!(out.len() <= 2 * s.len(), "{c:?} {case} {accents:?}: {} bytes in one pass", out.len());
+                }
+                // a word's filtering: case, then accents (`Chain::filter`)
+                crate::analysis::fold::fold_into(s, case, false, &mut out);
+                match accents {
+                    Accents::Preserve => {}
+                    Accents::Fold => {
+                        crate::analysis::fold::fold_into(&out, false, true, &mut tmp);
+                        std::mem::swap(&mut out, &mut tmp);
+                    }
+                    Accents::Ascii => {
+                        crate::analysis::ascii_fold::fold_into(&out, &mut tmp);
+                        std::mem::swap(&mut out, &mut tmp);
+                    }
+                }
+                assert!(out.len() <= 2 * s.len(), "{c:?} {case} {accents:?}: {} bytes", out.len());
+            }
+        }
+    }
+
+    #[test]
+    fn positions_per_byte_follows_the_emission_path() {
+        let ppb = |form: &str| form.parse::<Analyzer>().unwrap().positions_per_byte();
+        assert_eq!(ppb("whitespace"), Some(1), "no maxtoken: a token per word");
+        assert_eq!(ppb("standard long=truncate"), Some(1));
+        assert_eq!(ppb("standard"), Some(2), "maxtoken splits");
+        assert_eq!(ppb("standard stem=english"), None, "a stemmer before the split");
+        assert_eq!(ppb("standard stem=english long=truncate"), Some(1));
+        assert_eq!(ppb("standard stem=english maxtoken=none"), Some(1));
+        assert_eq!(ppb("edge_ngram ngram=2,4"), Some(1));
+        assert_eq!(ppb("ngram ngram=1,3"), Some(6));
+        assert_eq!(ppb("ngram ngram=255,255"), Some(2));
     }
 
     #[test]

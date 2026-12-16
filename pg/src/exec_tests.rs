@@ -649,7 +649,7 @@ mod tests {
                     .unwrap()
                     .filter_map(|r| {
                         let text = r.get::<String>(2).unwrap()?;
-                        m.matches_value(&f.analyzer, f.gaps, bitbm25::TextValue::One(&text)).then(|| r.get::<i32>(1).unwrap().unwrap())
+                        m.matches_value(&f.analyzer, f.gaps, bitbm25::TextValue::One(&text)).unwrap().then(|| r.get::<i32>(1).unwrap().unwrap())
                     })
                     .collect()
             });

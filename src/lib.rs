@@ -31,6 +31,7 @@ use std::sync::Arc;
 
 mod agg;
 mod analysis;
+mod analyzed;
 mod analyzer;
 mod bits;
 mod collection;
@@ -61,7 +62,8 @@ pub use column::force_plain_columns;
 pub use analysis::lang::analysis_language;
 /// An analyzer text-form value (`regex=`, `stoplist=`) percent-encoded, for hosts that write text forms.
 pub use analysis::form::pct_encode as encode_analyzer_value;
-pub use analyzer::{field_tokens, Analyzer, ANALYSIS_VERSION};
+pub use analyzed::{decode_analyzed, AnalyzedSink, BoundedBuf, CheckOnly, RowAnalyzer, RowScratch};
+pub use analyzer::{field_terms, row_limits, try_field_tokens, Analyzer, ANALYSIS_VERSION};
 pub use collection::Collection;
 pub use exclusion::Exclusion;
 pub use explain::{explain, label, quote_term, render, ExplainNode, Expansion, Explained, TermInfo};

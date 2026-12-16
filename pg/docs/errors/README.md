@@ -6,6 +6,9 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 |---|---|---|
 | [column-type-not-yet-supported](column-type-not-yet-supported.md) | 0A000 | The index declares a column kind or several columns this build can't read yet |
 | [builder-limit](builder-limit.md) | 54000 | A row or segment exceeds one of the engine's fixed limits (the detail names the limit and the value) |
+| [analyzed-row-invalid](analyzed-row-invalid.md) | 54000 | A row passes a limit of the record it is analyzed into at INSERT, or a stored record breaks the rules it was written under (corruption) |
+| [row-too-large](row-too-large.md) | 54000 | A row's analyzed terms take more than the room of one record |
+| [row-positions-over-limit](row-positions-over-limit.md) | 54000 | A row's positions in a field pass 2^32 - 2, or its terms pass 2^32 - 1; refused rather than wrapped |
 | [index-corrupted](index-corrupted.md) | XX001 / XX002 | A page of the index does not hold what its reference says: storage corruption, or a bug |
 | [index-settings-conflict](index-settings-conflict.md) | 42P08 | Two live bitbm25 indexes cover the same field with different analysis, k1 or b, so the planner can't pick one without changing scores |
 | [internal](internal.md) | XX000 | A state the extension never expects: a bug in pg_bitbm25 |

@@ -4,11 +4,50 @@
 //! Scores are BM25 in f64 with statistics over every row given, excluded rows included; results
 //! hold only matching rows that are not excluded.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use std::io;
 
 use crate::{Analyzer, Params, Query, Search};
+
+thread_local! {
+    /// This thread's lowered builder limits (position, span) and term limit; `None`: the default.
+    static LIMITS: Cell<(Option<u64>, Option<u64>, Option<usize>)> = const { Cell::new((None, None, None)) };
+}
+
+/// The position and span limits this thread's test set (`None`: the default, 2^32 - 1).
+pub(crate) fn limits() -> (Option<u64>, Option<u64>) {
+    let (p, s, _) = LIMITS.with(Cell::get);
+    (p, s)
+}
+
+/// The term limit this thread's test set, capping every analyzer's `max_term_bytes` for the
+/// analyzed-row writer and decoder.
+pub(crate) fn term_limit() -> Option<usize> {
+    LIMITS.with(Cell::get).2
+}
+
+/// Lowers the builder's position limit and its span limit to `n` for this thread (C16, I21,
+/// ruling P4): a position is placed iff below `n`, a row's span total accepted iff at most `n`.
+/// 0 restores both defaults (2^32 - 1); `n` is capped there.
+pub fn set_position_limit(n: u64) {
+    let n = (n != 0).then_some(n.min(u64::from(u32::MAX)));
+    LIMITS.with(|l| l.set((n, n, l.get().2)));
+}
+
+/// Lowers the builder's whole-row span limit alone to `n` for this thread; 0 restores 2^32 - 1.
+pub fn set_span_limit(n: u64) {
+    let n = (n != 0).then_some(n.min(u64::from(u32::MAX)));
+    LIMITS.with(|l| l.set((l.get().0, n, l.get().2)));
+}
+
+/// Caps every analyzer's longest term (`Analyzer::max_term_bytes`) at `n` bytes for this thread's
+/// analyzed-row writer and decoder: a hand-set term limit for tests. 0 removes the cap.
+#[doc(hidden)]
+pub fn set_term_limit(n: usize) {
+    LIMITS.with(|l| l.set((l.get().0, l.get().1, (n != 0).then_some(n))));
+}
 
 /// Every matching, unexcluded row of `rows` (id, text, excluded) as (id, score): score descending,
 /// then id ascending. Statistics (N, df, average length) count every row, excluded ones too.
@@ -270,7 +309,7 @@ impl FieldRows {
                 let elements = r.texts.get(f)?.as_ref()?;
                 let els: Vec<&str> = elements.iter().map(String::as_str).collect();
                 let mut out = Vec::new();
-                crate::analyzer::field_tokens(&spec.analyzer, spec.gaps, TextValue::Many(&els), |t, p| out.push((t.to_string(), p)));
+                crate::analyzer::try_field_tokens(&spec.analyzer, spec.gaps, TextValue::Many(&els), |t, p| out.push((t.to_string(), p))).expect("rows within the position limit");
                 Some(out)
             })
             .collect();
@@ -379,7 +418,7 @@ impl<'a> Eval<'a> {
         // truth from the row's text, as a host's recheck would see it
         let spec = &self.s.fields[field as usize];
         let els: Vec<&str> = self.rows[i].texts[field as usize].as_ref().expect("not NULL").iter().map(String::as_str).collect();
-        if !query.matcher().expect("a checked query").matches_value(&spec.analyzer, spec.gaps, TextValue::Many(&els)) {
+        if !query.matcher().expect("a checked query").matches_value(&spec.analyzer, spec.gaps, TextValue::Many(&els)).expect("rows within the position limit") {
             return (Tv::F, vec![]);
         }
         let q = expand_in(query, &fr.vocab);

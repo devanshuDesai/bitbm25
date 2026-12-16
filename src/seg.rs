@@ -2887,6 +2887,7 @@ pub struct Builder {
     lens: Vec<u32>,               // scratch: the row's emitted terms per field
     exts: Vec<u32>,               // scratch: its positions' extent per field
     key: Vec<u8>,                 // scratch: a lexicon key
+    staged: Staged,               // scratch: the analyzed row being added
 }
 
 /// One text field while building: its configuration, analyzer and per-row figures.
@@ -2901,6 +2902,153 @@ struct FieldBuild {
 impl FieldBuild {
     fn new(cfg: FieldCfg, analyzer: Analyzer) -> FieldBuild {
         FieldBuild { cfg, analyzer, dl: Vec::new(), nulls: Vec::new(), ext: Vec::new() }
+    }
+}
+
+/// `builder-limit` for a position past the builder's limit (I21): what `add_row` raises for a
+/// `PositionOverflow`, and `add_analyzed` for a staged position past it.
+fn positions_limit() -> io::Error {
+    crate::refuse("builder-limit", crate::analyzer::position_overflow_text())
+}
+
+/// The whole-row span count (I21): a row's terms over all its fields, which `commit` sorts by a
+/// permutation of u32 indexes, are at most the span limit (2^32 - 1), else `builder-limit`.
+fn check_spans(n: usize) -> io::Result<()> {
+    let limit = crate::analyzer::span_limit();
+    match n as u64 > limit {
+        true => Err(crate::refuse("builder-limit", format!("a row holds at most {} terms", crate::analyzer::limit_text(limit)))),
+        false => Ok(()),
+    }
+}
+
+/// Records the next row: its id, the pending column values, and each field's NULL bit (`null`),
+/// length (`lens`) and positions' extent (`exts`, kept where it passes the length). Returns its
+/// number.
+#[allow(clippy::too_many_arguments)]
+fn push_row(
+    ids: &mut Vec<u64>,
+    pending: &mut Vec<Value<'static>>,
+    columns: &mut [(ColumnSpec, bool, Vec<Value<'static>>)],
+    held: &mut usize,
+    fields: &mut [FieldBuild],
+    id: u64,
+    lens: &[u32],
+    exts: &[u32],
+    null: impl Fn(usize) -> bool,
+) -> u32 {
+    let row = ids.len() as u32;
+    ids.push(id);
+    let mut values = std::mem::take(pending).into_iter();
+    for c in columns {
+        let v = values.next().unwrap_or(Value::Null);
+        *held += crate::agg::heap(&v);
+        c.2.push(v);
+    }
+    for (f, field) in fields.iter_mut().enumerate() {
+        let null = null(f);
+        if null && field.nulls.is_empty() {
+            field.nulls = vec![0; (row as usize + 1).div_ceil(64)];
+        }
+        if !field.nulls.is_empty() {
+            field.nulls.resize((row as usize + 1).div_ceil(64), 0);
+            field.nulls[row as usize / 64] |= (null as u64) << (row % 64);
+        }
+        field.dl.push(lens[f]);
+        if exts[f] > lens[f] {
+            field.ext.push((row, exts[f]));
+        }
+    }
+    row
+}
+
+/// Appends row `row`'s posting of the term keyed `key`: the row delta, `tf`, and the positions
+/// (ascending) where the field keeps them; a new term is added first.
+fn post(terms: &mut std::collections::HashMap<Vec<u8>, u32>, postings: &mut Vec<BuildTerm>, held: &mut usize, key: &[u8], row: u32, tf: usize, positions: Option<impl Iterator<Item = u32>>) {
+    let term = match terms.get(key) {
+        Some(&t) => t,
+        None => {
+            postings.push(BuildTerm { bytes: Vec::new(), last: NONE });
+            *held += key.len();
+            terms.insert(key.to_vec(), postings.len() as u32 - 1);
+            postings.len() as u32 - 1
+        }
+    };
+    let p = &mut postings[term as usize];
+    let cap = p.bytes.capacity();
+    put_varint(&mut p.bytes, if p.last == NONE { row } else { row - p.last } as u64);
+    put_varint(&mut p.bytes, tf as u64);
+    if let Some(positions) = positions {
+        let mut last = 0;
+        for at in positions {
+            put_varint(&mut p.bytes, (at - last) as u64);
+            last = at;
+        }
+    }
+    p.last = row;
+    *held += p.bytes.capacity() - cap;
+}
+
+/// One analyzed row, staged while its section decodes (`add_analyzed`): each field's length,
+/// extent and presence, and its terms' lexicon keys, tfs and positions, committed only once the
+/// whole section is valid. Reused from row to row.
+#[derive(Default)]
+struct Staged {
+    multi: bool,
+    present: Vec<bool>,
+    lens: Vec<u32>,
+    exts: Vec<u32>,
+    keys: Vec<u8>,
+    terms: Vec<StagedTerm>,
+    pos: Vec<u32>,
+    field: u16,
+    total: u64,
+}
+
+struct StagedTerm {
+    key: std::ops::Range<usize>,
+    tf: u32,
+    pos: std::ops::Range<usize>,
+    field: u16,
+}
+
+impl Staged {
+    fn start(&mut self, fields: &[FieldBuild]) {
+        let n = fields.len();
+        self.multi = n > 1;
+        (self.present.clear(), self.lens.clear(), self.exts.clear());
+        self.present.resize(n, false);
+        self.lens.resize(n, 0);
+        self.exts.resize(n, 0);
+        (self.keys.clear(), self.terms.clear(), self.pos.clear());
+        self.total = 0;
+    }
+}
+
+impl crate::analyzed::AnalyzedSink for Staged {
+    // the builder's own limits, checked as `add_row` checks them and refused alike
+    fn field(&mut self, field: usize, dl: u32, extent: u32) -> io::Result<()> {
+        self.total += u64::from(dl);
+        check_spans(usize::try_from(self.total).unwrap_or(usize::MAX))?;
+        self.field = field as u16;
+        self.present[field] = true;
+        self.lens[field] = dl;
+        self.exts[field] = extent;
+        Ok(())
+    }
+
+    fn term(&mut self, term: &[u8], tf: u32, positions: &[u32]) -> io::Result<()> {
+        if positions.last().is_some_and(|&p| u64::from(p) >= crate::analyzer::position_limit()) {
+            return Err(positions_limit());
+        }
+        let start = self.keys.len();
+        if self.multi {
+            self.keys.extend_from_slice(&self.field.to_be_bytes());
+        }
+        self.keys.extend_from_slice(term);
+        let at = self.pos.len();
+        self.pos.extend_from_slice(positions);
+        self.terms.push(StagedTerm { key: start..self.keys.len(), tf, pos: at..self.pos.len(), field: self.field });
+        Ok(())
     }
 }
 
@@ -2946,6 +3094,7 @@ impl Builder {
             lens: Vec::new(),
             exts: Vec::new(),
             key: Vec::new(),
+            staged: Staged::default(),
         }
     }
 
@@ -2972,6 +3121,8 @@ impl Builder {
         let rows = fields + columns + self.ids.capacity() * size_of::<u64>();
         let terms = self.terms.capacity() * (size_of::<(Vec<u8>, u32)>() + 1) + self.postings.capacity() * size_of::<BuildTerm>();
         let scratch = self.text.capacity() + self.spans.capacity() * size_of::<(std::ops::Range<usize>, u32, u16)>() + self.by_text.capacity() * 4;
+        let st = &self.staged;
+        let scratch = scratch + st.keys.capacity() + st.terms.capacity() * size_of::<StagedTerm>() + st.pos.capacity() * 4;
         rows + terms + scratch + self.held
     }
 
@@ -3031,6 +3182,42 @@ impl Builder {
         if texts.len() > self.fields.len() {
             return Err(bad_input(format!("a row of {} texts for {} text fields", texts.len(), self.fields.len())));
         }
+        self.take_values(values)?;
+        let (buf, spans) = (&mut self.text, &mut self.spans);
+        buf.clear();
+        spans.clear();
+        for (f, (field, text)) in self.fields.iter().zip(texts).enumerate() {
+            if let Some(v) = text {
+                crate::analyzer::try_place(&field.analyzer, field.cfg.gaps, crate::analyzer::elements(v), |t, p| {
+                    buf.push_str(t);
+                    spans.push((buf.len() - t.len()..buf.len(), p, f as u16));
+                })
+                .map_err(|_| positions_limit())?;
+            }
+        }
+        self.commit(id, texts)
+    }
+
+    /// Adds a row with the host's `id` from its analyzed section (`RowAnalyzer::analyze_row`,
+    /// written under `record_fields` fields; the others are NULL) and `values`, each covered
+    /// column's: the segment `add_row` builds from the row's texts, without analyzing them again.
+    /// The section is decoded streaming and validated whole (`decode_analyzed`) before the row's
+    /// postings, staged meanwhile, are committed, so a refusal changes nothing: a malformed section
+    /// is `analyzed-row-invalid`, a row past a segment's limits `builder-limit` as in `add_row`.
+    pub fn add_analyzed(&mut self, id: u64, record_fields: usize, section: &[u8], values: &[Value]) -> io::Result<()> {
+        self.take_values(values)?;
+        self.row_room()?;
+        let mut st = std::mem::take(&mut self.staged);
+        st.start(&self.fields);
+        let fields = &self.fields;
+        let decoded = crate::analyzed::decode(record_fields, fields.len(), |f| (crate::analyzed::term_limit(&fields[f].analyzer), fields[f].cfg.positions), section, &mut st);
+        let r = decoded.and_then(|()| self.commit_staged(id, &st));
+        self.staged = st;
+        r
+    }
+
+    /// Checks `values`, each covered column's, and holds them for the row being added.
+    fn take_values(&mut self, values: &[Value]) -> io::Result<()> {
         if values.len() > self.columns.len() {
             return Err(bad_input(format!("a row of {} values for {} columns", values.len(), self.columns.len())));
         }
@@ -3038,32 +3225,18 @@ impl Builder {
             crate::column::check_value(i, &c.0, v)?;
         }
         self.pending = values.iter().map(|v| v.clone().into_owned()).collect();
-        let (buf, spans) = (&mut self.text, &mut self.spans);
-        buf.clear();
-        spans.clear();
-        // today's case, one string in one field whose gaps collapse: positions are token numbers
-        if let ([field], [Some(TextValue::One(text))]) = (&self.fields[..], texts) {
-            if field.cfg.gaps == PositionGaps::Collapse {
-                // placed as `field_tokens` places them: a stacked token (increment 0) shares its
-                // place, every other one takes the next
-                let mut last = -1i64;
-                field.analyzer.for_each_token(text, |t, _, inc| {
-                    last += inc.min(1) as i64;
-                    buf.push_str(t);
-                    spans.push((buf.len() - t.len()..buf.len(), last as u32, 0));
-                });
-                return self.commit(id, texts);
-            }
+        Ok(())
+    }
+
+    /// Whether another row fits (2^32 - 1 rows), and the host's interrupt every 1,024 rows.
+    fn row_room(&self) -> io::Result<()> {
+        if self.ids.len().is_multiple_of(1024) {
+            self.interrupted()?;
         }
-        for (f, (field, text)) in self.fields.iter().zip(texts).enumerate() {
-            if let Some(v) = text {
-                crate::analyzer::field_tokens(&field.analyzer, field.cfg.gaps, *v, |t, p| {
-                    buf.push_str(t);
-                    spans.push((buf.len() - t.len()..buf.len(), p, f as u16));
-                });
-            }
+        if self.ids.len() >= NONE as usize {
+            return Err(crate::refuse("builder-limit", "a segment holds at most 2^32 - 1 rows"));
         }
-        self.commit(id, texts)
+        Ok(())
     }
 
     /// `add_row` with terms already placed: `(term, position)` of field `field`, the other fields
@@ -3083,12 +3256,9 @@ impl Builder {
 
     /// Adds the row whose terms are in `text` and `spans`; `texts` says which fields are NULL.
     fn commit(&mut self, id: u64, texts: &[Option<TextValue>]) -> io::Result<()> {
-        if self.ids.len().is_multiple_of(1024) {
-            self.interrupted()?;
-        }
-        if self.ids.len() >= NONE as usize {
-            return Err(crate::refuse("builder-limit", "a segment holds at most 2^32 - 1 rows"));
-        }
+        self.row_room()?;
+        // the permutation below holds u32 indexes
+        check_spans(self.spans.len())?;
         let multi = self.fields.len() > 1;
         let (buf, spans) = (&self.text, &self.spans);
         let key = |i: u32, k: &mut Vec<u8>| {
@@ -3110,15 +3280,17 @@ impl Builder {
             let (x, y) = (&spans[*a as usize], &spans[*b as usize]);
             (!multi || x.2 == y.2) && buf[x.0.clone()] == buf[y.0.clone()]
         };
-        // per field: emitted terms and positions' extent (reused, no allocation per row)
+        // per field: emitted terms and positions' extent (reused, no allocation per row); within
+        // the span count, a field's terms fit a u32, and a position below its limit leaves room
+        // past it
         let (lens, ext) = (&mut self.lens, &mut self.exts);
         lens.clear();
         lens.resize(self.fields.len(), 0);
         ext.clear();
         ext.resize(self.fields.len(), 0);
         for (_, p, f) in spans.iter() {
-            lens[*f as usize] = lens[*f as usize].checked_add(1).ok_or_else(|| crate::refuse("builder-limit", "a row holds at most 2^32 - 1 terms"))?;
-            ext[*f as usize] = ext[*f as usize].max(p.saturating_add(1));
+            lens[*f as usize] += 1;
+            ext[*f as usize] = ext[*f as usize].max(p.checked_add(1).ok_or_else(positions_limit)?);
         }
         // one field: a term's key is its text, looked up in place
         let mut k = std::mem::take(&mut self.key);
@@ -3134,64 +3306,35 @@ impl Builder {
             })
             .count();
         if self.postings.len() + new_terms > NONE as usize {
+            self.key = k;
             return Err(crate::refuse("builder-limit", "a segment holds at most 2^32 - 1 distinct terms"));
         }
-        let row = self.ids.len() as u32;
-        self.ids.push(id);
-        let mut values = std::mem::take(&mut self.pending).into_iter();
-        for c in &mut self.columns {
-            let v = values.next().unwrap_or(Value::Null);
-            self.held += crate::agg::heap(&v);
-            c.2.push(v);
-        }
-        for (f, field) in self.fields.iter_mut().enumerate() {
-            let null = texts.get(f).is_none_or(Option::is_none);
-            if null && field.nulls.is_empty() {
-                field.nulls = vec![0; (row as usize + 1).div_ceil(64)];
-            }
-            if !field.nulls.is_empty() {
-                field.nulls.resize((row as usize + 1).div_ceil(64), 0);
-                field.nulls[row as usize / 64] |= (null as u64) << (row % 64);
-            }
-            field.dl.push(self.lens[f]);
-            if self.exts[f] > self.lens[f] {
-                field.ext.push((row, self.exts[f]));
-            }
-        }
+        let row = push_row(&mut self.ids, &mut self.pending, &mut self.columns, &mut self.held, &mut self.fields, id, &self.lens, &self.exts, |f| texts.get(f).is_none_or(Option::is_none));
         for run in by_text.chunk_by(same) {
-            let found = if multi {
+            let field = spans[run[0] as usize].2 as usize;
+            let positions = self.fields[field].cfg.positions.then(|| run.iter().map(|&i| spans[i as usize].1));
+            if multi {
                 key(run[0], &mut k);
-                self.terms.get(&k)
+                post(&mut self.terms, &mut self.postings, &mut self.held, &k, row, run.len(), positions);
             } else {
-                self.terms.get(buf[spans[run[0] as usize].0.clone()].as_bytes())
-            };
-            let term = match found {
-                Some(&t) => t,
-                None => {
-                    key(run[0], &mut k);
-                    self.postings.push(BuildTerm { bytes: Vec::new(), last: NONE });
-                    self.held += k.len();
-                    self.terms.insert(k.clone(), self.postings.len() as u32 - 1);
-                    self.postings.len() as u32 - 1
-                }
-            };
-            let positions = self.fields[spans[run[0] as usize].2 as usize].cfg.positions;
-            let p = &mut self.postings[term as usize];
-            let cap = p.bytes.capacity();
-            put_varint(&mut p.bytes, if p.last == NONE { row } else { row - p.last } as u64);
-            put_varint(&mut p.bytes, run.len() as u64);
-            if positions {
-                let mut last = 0;
-                for &i in run {
-                    let at = spans[i as usize].1;
-                    put_varint(&mut p.bytes, (at - last) as u64);
-                    last = at;
-                }
+                post(&mut self.terms, &mut self.postings, &mut self.held, buf[spans[run[0] as usize].0.clone()].as_bytes(), row, run.len(), positions);
             }
-            p.last = row;
-            self.held += p.bytes.capacity() - cap;
         }
         self.key = k;
+        Ok(())
+    }
+
+    /// Adds the row `add_analyzed` staged in `st` from a section the decoder accepted.
+    fn commit_staged(&mut self, id: u64, st: &Staged) -> io::Result<()> {
+        let new_terms = st.terms.iter().filter(|t| !self.terms.contains_key(&st.keys[t.key.clone()])).count();
+        if self.postings.len() + new_terms > NONE as usize {
+            return Err(crate::refuse("builder-limit", "a segment holds at most 2^32 - 1 distinct terms"));
+        }
+        let row = push_row(&mut self.ids, &mut self.pending, &mut self.columns, &mut self.held, &mut self.fields, id, &st.lens, &st.exts, |f| !st.present[f]);
+        for t in &st.terms {
+            let positions = self.fields[t.field as usize].cfg.positions.then(|| st.pos[t.pos.clone()].iter().copied());
+            post(&mut self.terms, &mut self.postings, &mut self.held, &st.keys[t.key.clone()], row, t.tf as usize, positions);
+        }
         Ok(())
     }
 
@@ -3292,6 +3435,16 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// I21: the whole-row span count, the builder's permutation limit: 2^32 - 1 spans pass, one
+    /// more is `builder-limit`, checked before the permutation is built.
+    #[test]
+    fn span_count_limit() {
+        assert!(check_spans(u32::MAX as usize).is_ok());
+        let e = check_spans(u32::MAX as usize + 1).unwrap_err();
+        assert!(matches!(crate::diagnostic(&e), Some(crate::Diagnostic::Refused { id: "builder-limit", .. })), "{e}");
+        assert!(check_spans(0).is_ok());
+    }
 
     #[test]
     fn length_classes_bound_from_below() {
@@ -3656,9 +3809,8 @@ mod v7 {
         }
     }
 
-    /// One string in one collapsing field takes `add_row`'s fast path; the same string as a
-    /// one-element list goes through `field_tokens`. Both place every token alike (stacked ones
-    /// share a place), so the segments are byte for byte the same.
+    /// One string in one collapsing field and the same string as a one-element list place every
+    /// token alike (stacked ones share a place), so the segments are byte for byte the same.
     #[test]
     fn fast_path_places_as_field_tokens() {
         for config in ["whitespace", "standard stop=english", "standard stem=english stop=english maxtoken=4"] {
@@ -3900,7 +4052,7 @@ mod fields {
                 for (f, text) in [t, b].into_iter().enumerate() {
                     let mut toks = Vec::new();
                     if let Some(text) = text {
-                        crate::analyzer::field_tokens(&s.fields[f].analyzer, s.fields[f].gaps, TextValue::One(text), |w, p| toks.push((w.to_string(), p)));
+                        crate::analyzer::try_field_tokens(&s.fields[f].analyzer, s.fields[f].gaps, TextValue::One(text), |w, p| toks.push((w.to_string(), p))).unwrap();
                     }
                     lens.push(text.as_ref().map(|_| toks.len() as u32));
                     toks.sort();
@@ -4045,7 +4197,7 @@ mod fields {
             let idx = seg.index();
             let want = |id: u64, v: TextValue| {
                 let mut toks = Vec::new();
-                crate::analyzer::field_tokens(&stop, gaps, v, |w, p| toks.push((w.to_string(), p)));
+                crate::analyzer::try_field_tokens(&stop, gaps, v, |w, p| toks.push((w.to_string(), p))).unwrap();
                 toks.sort();
                 (id, toks)
             };

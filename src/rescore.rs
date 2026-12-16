@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::pred::PNode;
 use crate::seg::Meta;
-use crate::{field_tokens, refuse, FieldSpec, Part, RowAt, Schema, Search, TextValue, Truth, Weighting};
+use crate::{field_terms, refuse, FieldSpec, Part, RowAt, Schema, Search, TextValue, Truth, Weighting};
 
 /// Term edits (TIN's `term_add` / `term_replace`), applied once per scored field: each text is
 /// analyzed with the field's index analyzer.
@@ -156,7 +156,7 @@ impl Rescore {
                 let sp = spec(f)?;
                 let mut out: Vec<String> = Vec::new();
                 for text in texts {
-                    field_tokens(&sp.analyzer, sp.gaps, TextValue::One(text), |t, _| {
+                    field_terms(&sp.analyzer, sp.gaps, TextValue::One(text), |t| {
                         if !stop(t) && !out.iter().any(|o| o == t) {
                             out.push(t.to_string());
                         }
@@ -294,7 +294,7 @@ impl Rescore {
         for (&f, field) in self.fields.iter().filter(|(_, x)| !x.ids.is_empty()) {
             let Some(v) = text(f) else { continue };
             let mut n = 0u64;
-            field_tokens(&field.spec.analyzer, field.spec.gaps, v, |t, _| {
+            field_terms(&field.spec.analyzer, field.spec.gaps, v, |t| {
                 n += 1;
                 if let Some(&j) = field.ids.get(t) {
                     row.tf[j] += 1.0;

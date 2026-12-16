@@ -982,6 +982,8 @@ impl Inner {
                 m.matches_value(&f.analyzer, f.gaps, TextValue::One(&crate::row::text_of(d)))
             }
         };
+        // a row past the builder's position limit (one an earlier version indexed) is refused
+        let hit = hit.unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
         if hit { Truth::True } else { Truth::False }
     }
 
@@ -1035,6 +1037,8 @@ impl Inner {
                 m.matches_value(&f.analyzer, f.gaps, TextValue::One(&crate::row::text_of(d)))
             }
         };
+        // a row past the builder's position limit (one an earlier version indexed) is refused
+        let hit = hit.unwrap_or_else(|e| raise_engine(e, EngineAt::Other));
         crate::scan::pred::array_value(state, hit, false)
     }
 

@@ -1,0 +1,838 @@
+//! The write path's engine half (plan 2026-12-14, Task 1): a row analyzed once into a compact
+//! section (`RowAnalyzer::analyze_row`), decoded streaming and strictly (`decode_analyzed`), and
+//! built (`Builder::add_analyzed`) into the segment `add_row` builds from the same text; and the
+//! builder's position and span limits, checked the same way on every path that places terms.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::Arc;
+
+use bitbm25::{
+    decode_analyzed, field_terms, highlights, oracle, placed_tokens, row_limits, try_field_tokens, AnalyzedSink, Analyzer, BoundedBuf, BuildOptions, Builder, CheckOnly, ColumnKind,
+    ColumnSpec, Diagnostic, FieldSpec, PositionGaps, Query, RowAnalyzer, RowScratch, Schema, SchemaId, TextValue, TinqlOptions, Value,
+};
+
+// ---- the bytes each thread allocates (tests run on threads of their own, in parallel)
+
+thread_local! {
+    static ALLOCATED: Cell<u64> = const { Cell::new(0) };
+}
+
+struct Counting;
+
+// SAFETY: forwards to System; only counts.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let _ = ALLOCATED.try_with(|c| c.set(c.get() + l.size() as u64));
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        unsafe { System.dealloc(p, l) }
+    }
+}
+
+#[global_allocator]
+static A: Counting = Counting;
+
+fn allocated() -> u64 {
+    ALLOCATED.with(Cell::get)
+}
+
+// ---- helpers
+
+/// `tests/query_shape.rs`'s xorshift, seeded away from its fixed point 0.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    }
+    fn next(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n.max(1)
+    }
+}
+
+fn id_of(e: &io::Error) -> &'static str {
+    match bitbm25::diagnostic(e) {
+        Some(Diagnostic::Refused { id, .. }) => id,
+        _ => "",
+    }
+}
+
+fn refused(r: io::Result<impl std::fmt::Debug>) -> (io::ErrorKind, &'static str) {
+    let e = r.expect_err("refused");
+    (e.kind(), id_of(&e))
+}
+
+const INVALID: (io::ErrorKind, &str) = (io::ErrorKind::InvalidData, "analyzed-row-invalid");
+
+fn an(form: &str) -> Analyzer {
+    form.parse().unwrap_or_else(|e| panic!("{form}: {e}"))
+}
+
+/// `tests/analysis.rs::every_tokenizer`: every tokenizer this build has, as a bare text form.
+fn every_tokenizer() -> Vec<&'static str> {
+    let mut all = vec!["standard", "whitespace", "simple", "literal", "regex regex=%5Cw%2B", "source_code", "chinese_compatible", "ngram ngram=1,3", "edge_ngram ngram=2,4"];
+    all.extend(cfg!(feature = "icu").then_some("icu"));
+    all.extend(if cfg!(feature = "jieba") { vec!["jieba", "jieba search_mode=off"] } else { vec![] });
+    all.extend(cfg!(feature = "chinese-convert").then_some("chinese_compatible convert=t2s"));
+    all.extend(if cfg!(all(feature = "jieba", feature = "chinese-convert")) { vec!["jieba convert=s2twp"] } else { vec![] });
+    all.extend(cfg!(feature = "lindera-zh").then_some("lindera_zh"));
+    all.extend(if cfg!(feature = "lindera-ja") { vec!["lindera_ja", "lindera_ja nfkc=on reading_form=on"] } else { vec![] });
+    all.extend(cfg!(feature = "lindera-ko").then_some("lindera_ko"));
+    all
+}
+
+/// The forms the parser refuses, by name: a stemmer under `whitespace` (which preserves case by
+/// default) or under `ngram`; a token-dropping filter or long-token policy under either n-gram.
+fn refused_form(tok: &str, variant: &str) -> bool {
+    let stem = variant.contains("stem=");
+    tok == "whitespace" && stem || tok.starts_with("ngram") && stem || tok.contains("ngram") && (variant.contains("stop=") || variant.contains("long="))
+}
+
+/// Every analyzer of the property test: each tokenizer bare and with each variant it takes.
+fn analyzers() -> Vec<String> {
+    let mut out = Vec::new();
+    for tok in every_tokenizer() {
+        for v in ["", " stop=english stem=english", " stem=english", " case=preserve", " maxtoken=none", " long=discard"] {
+            let form = format!("{tok}{v}");
+            assert_eq!(form.parse::<Analyzer>().is_err(), refused_form(tok, v), "{form}");
+            if !refused_form(tok, v) {
+                out.push(form);
+            }
+        }
+    }
+    out
+}
+
+fn schema(a: &Analyzer, many: &[bool], gaps: PositionGaps, positions: bool, columns: Vec<ColumnSpec>) -> Schema {
+    let fields = many
+        .iter()
+        .map(|_| {
+            let mut f = FieldSpec::new(a.clone());
+            (f.positions, f.gaps) = (positions, gaps);
+            f
+        })
+        .collect();
+    Schema::new(SchemaId::default(), fields, columns)
+}
+
+fn builder(s: &Schema) -> Builder {
+    let mut o = BuildOptions::default();
+    o.schema = Some(s.clone());
+    Builder::new(o).unwrap()
+}
+
+fn bytes(b: Builder) -> Vec<u8> {
+    let mut out = Vec::new();
+    b.write_to(&mut out).unwrap();
+    out
+}
+
+fn analyze(ra: &RowAnalyzer, scratch: &mut RowScratch, texts: &[Option<TextValue>]) -> io::Result<Vec<u8>> {
+    let mut out = BoundedBuf::new(usize::MAX);
+    ra.analyze_row(scratch, texts, &mut out, &|| false)?;
+    Ok(out.into_inner())
+}
+
+fn words(n: usize) -> String {
+    (0..n).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ")
+}
+
+/// One row's value of a text field.
+#[derive(Clone, Debug)]
+enum Val {
+    Null,
+    One(String),
+    Many(Vec<String>),
+}
+
+#[derive(Clone, Debug)]
+struct Row {
+    texts: Vec<Val>,
+    values: Vec<Value<'static>>,
+}
+
+impl Row {
+    /// `f` of the row's texts as the builder takes them.
+    fn with<R>(&self, f: impl FnOnce(&[Option<TextValue>]) -> R) -> R {
+        let elems: Vec<Vec<&str>> = self.texts.iter().map(|v| if let Val::Many(es) = v { es.iter().map(String::as_str).collect() } else { Vec::new() }).collect();
+        let texts: Vec<Option<TextValue>> = self
+            .texts
+            .iter()
+            .zip(&elems)
+            .map(|(v, e)| match v {
+                Val::Null => None,
+                Val::One(s) => Some(TextValue::One(s)),
+                Val::Many(_) => Some(TextValue::Many(e)),
+            })
+            .collect();
+        f(&texts)
+    }
+}
+
+/// ASCII, accents (composed and not), ligatures that fold longer, CJK, Hangul, emoji, Devanagari
+/// (whose vowel signs accent folding drops, so two prefixes of a word can fold alike), stopwords
+/// and words a stemmer folds together.
+const VOCAB: &[&str] = &[
+    "alpha", "beta", "Gamma", "the", "of", "and", "running", "runs", "run", "café", "naïve", "e\u{301}te\u{301}", "Straße", "ﬃx", "東京", "中文字", "한국어", "🚀", "👩\u{200d}💻", "किताब",
+    "x", "aaaa", "Ünï", "İstanbul",
+];
+
+fn text(r: &mut Rng, max: u64) -> String {
+    (0..r.next(max)).map(|_| VOCAB[r.next(VOCAB.len() as u64) as usize]).collect::<Vec<_>>().join(" ")
+}
+
+/// A value with no term under some analyzer: empty, blank, stopwords only, a token over
+/// maxtoken=256 (none under long=discard); or a 5,000-byte token (one term under maxtoken=none).
+fn special(r: &mut Rng) -> String {
+    match r.next(5) {
+        0 => String::new(),
+        1 => " ".into(),
+        2 => "the of and".into(),
+        3 => "x".repeat(300),
+        _ => "y".repeat(5000),
+    }
+}
+
+fn value(r: &mut Rng, many: bool) -> Val {
+    match (r.next(20), many) {
+        (0 | 1, _) => Val::Null,
+        (2..=4, false) => Val::One(special(r)),
+        // ARRAY[], ARRAY[''], ARRAY[NULL] (its NULL left out: no element), an element with no term
+        (2..=4, true) => match r.next(4) {
+            0 | 1 => Val::Many(Vec::new()),
+            2 => Val::Many(vec![String::new()]),
+            _ => Val::Many(vec![special(r)]),
+        },
+        (_, false) => Val::One(text(r, 30)),
+        (_, true) => Val::Many((0..1 + r.next(4)).map(|_| if r.next(6) == 0 { special(r) } else { text(r, 12) }).collect()),
+    }
+}
+
+fn rows(seed: u64, many: &[bool], columns: bool) -> Vec<Row> {
+    let mut r = Rng::new(seed);
+    (0..300)
+        .map(|_| {
+            let all_null = r.next(25) == 0;
+            let texts = many.iter().map(|&m| if all_null { Val::Null } else { value(&mut r, m) }).collect();
+            let values = match columns {
+                false => Vec::new(),
+                true => vec![
+                    if r.next(5) == 0 { Value::Null } else { Value::Int(r.next(1000) as i64 - 500) },
+                    if r.next(5) == 0 { Value::Null } else { Value::Keyword(Cow::Owned(VOCAB[r.next(VOCAB.len() as u64) as usize].as_bytes().to_vec())) },
+                ],
+            };
+            Row { texts, values }
+        })
+        .collect()
+}
+
+/// Each field's tokens as the index places them: (term, position).
+fn placed(s: &Schema, texts: &[Option<TextValue>]) -> Vec<Option<Vec<(String, u32)>>> {
+    s.fields
+        .iter()
+        .enumerate()
+        .map(|(f, spec)| {
+            let v = (*texts.get(f)?)?;
+            let mut out = Vec::new();
+            try_field_tokens(&spec.analyzer, spec.gaps, v, |t, p| out.push((t.to_string(), p))).unwrap();
+            Some(out)
+        })
+        .collect()
+}
+
+/// What the stacking analyzers must show the property test at least once.
+#[derive(Default, Clone, Copy, Debug)]
+struct Seen {
+    /// a field whose positions' extent is below its length
+    extent_below_dl: bool,
+    /// two tokens at one position (an increment of 0)
+    stacked: bool,
+    /// one term twice at one position (a zero gap between a term's positions)
+    repeated: bool,
+}
+
+impl Seen {
+    fn or(self, o: Seen) -> Seen {
+        Seen { extent_below_dl: self.extent_below_dl | o.extent_below_dl, stacked: self.stacked | o.stacked, repeated: self.repeated | o.repeated }
+    }
+}
+
+fn observe(s: &Schema, texts: &[Option<TextValue>], seen: &mut Seen) {
+    for (f, toks) in placed(s, texts).into_iter().enumerate() {
+        let Some(toks) = toks else { continue };
+        let max = s.fields[f].analyzer.max_term_bytes();
+        for (t, _) in &toks {
+            assert!(max.is_none_or(|m| t.len() <= m), "{}: a term of {} bytes past max_term_bytes {max:?}", s.fields[f].analyzer, t.len());
+        }
+        let extent = toks.iter().map(|t| t.1 + 1).max().unwrap_or(0);
+        seen.extent_below_dl |= (extent as usize) < toks.len();
+        seen.stacked |= toks.windows(2).any(|w| w[0].1 == w[1].1);
+        let mut at: BTreeMap<(&str, u32), u32> = BTreeMap::new();
+        for (t, p) in &toks {
+            *at.entry((t.as_str(), *p)).or_default() += 1;
+        }
+        seen.repeated |= at.values().any(|&n| n > 1);
+    }
+}
+
+/// Builds `rows` under `s` both ways and compares the segments' bytes.
+fn same_segment(s: &Schema, rows: &[Row], impure: Option<u16>, what: &str, seen: &mut Seen) {
+    let ra = RowAnalyzer::new(Arc::new(s.clone()));
+    let mut scratch = RowScratch::new();
+    let (mut a, mut b) = (builder(s), builder(s));
+    for (id, row) in rows.iter().enumerate() {
+        row.with(|texts| {
+            a.add_row(id as u64, texts, &row.values).unwrap_or_else(|e| panic!("{what}: add_row {row:?}: {e}"));
+            let section = analyze(&ra, &mut scratch, texts).unwrap_or_else(|e| panic!("{what}: analyze_row {row:?}: {e}"));
+            decode_analyzed(s, s.fields.len(), &section, &mut CheckOnly).unwrap_or_else(|e| panic!("{what}: decode {row:?}: {e}"));
+            b.add_analyzed(id as u64, s.fields.len(), &section, &row.values).unwrap_or_else(|e| panic!("{what}: add_analyzed {row:?}: {e}"));
+            observe(s, texts, seen);
+        });
+    }
+    if let Some(c) = impure {
+        a.mark_impure(c);
+        b.mark_impure(c);
+    }
+    assert!(bytes(a) == bytes(b), "{what}: the segments differ");
+}
+
+/// §4.1's property test: for every analyzer, schema, positions setting and seed, `add_analyzed`
+/// of `analyze_row`'s section builds the segment `add_row` builds, byte for byte.
+#[test]
+fn analyzed_rows_build_identical_segments() {
+    let forms = analyzers();
+    let seen = std::thread::scope(|sc| {
+        let runs: Vec<_> = (0..8u64)
+            .map(|seed| {
+                let forms = &forms;
+                sc.spawn(move || {
+                    let mut seen = Seen::default();
+                    let shapes: [(&[bool], bool); 3] = [(&[false], false), (&[false, true, false], false), (&[false, true], true)];
+                    let data: Vec<Vec<Row>> = shapes.iter().enumerate().map(|(k, (many, cols))| rows(seed * 3 + k as u64, many, *cols)).collect();
+                    for form in forms {
+                        let a = an(form);
+                        for positions in [true, false] {
+                            let cols = || vec![ColumnSpec::new(ColumnKind::Int, false), ColumnSpec::new(ColumnKind::Keyword, false)];
+                            let what = |k: &str| format!("{form} {k} positions={positions} seed={seed}");
+                            same_segment(&schema(&a, shapes[0].0, PositionGaps::Collapse, positions, vec![]), &data[0], None, &what("one field"), &mut seen);
+                            for gaps in [PositionGaps::Collapse, PositionGaps::Preserve] {
+                                same_segment(&schema(&a, shapes[1].0, gaps, positions, vec![]), &data[1], None, &what(&format!("three fields {gaps:?}")), &mut seen);
+                            }
+                            same_segment(&schema(&a, shapes[2].0, PositionGaps::Preserve, positions, cols()), &data[2], Some(1), &what("covered"), &mut seen);
+                        }
+                    }
+                    seen
+                })
+            })
+            .collect();
+        runs.into_iter().map(|h| h.join().unwrap()).fold(Seen::default(), Seen::or)
+    });
+    assert!(seen.extent_below_dl && seen.stacked && seen.repeated, "{seen:?}");
+}
+
+/// C14: an n-gram's longest term is 4 x ngram_max bytes, not maxtoken: every gram of emoji, CJK
+/// and mixed text round-trips, the longest a 1,020-byte gram of 255 emoji.
+#[test]
+fn ngram_terms_round_trip() {
+    let emoji = "🚀".repeat(300);
+    let cycle: String = ["🚀", "🎉", "😀", "🌍", "🍕"].iter().cycle().take(300).copied().collect();
+    let cjk: String = "東京中文字".chars().cycle().take(300).collect();
+    let mixed: String = "Straße ﬃ café 東京 🚀 x ".chars().cycle().take(300).collect();
+    let values = [emoji.as_str(), cycle.as_str(), cjk.as_str(), mixed.as_str()];
+    let mut forms = Vec::new();
+    for (min, max) in [(2, 2), (1, 255), (255, 255)] {
+        forms.push(format!("ngram ngram={min},{max}"));
+        forms.push(format!("ngram ngram={min},{max} prefix_only=on"));
+    }
+    forms.push("edge_ngram ngram=1,255 case=fold accents=ascii".into());
+    let mut longest = 0;
+    for form in &forms {
+        let a = an(form);
+        assert_eq!(a.to_string().contains("maxtoken=256"), true, "{form}: the text form's default maxtoken");
+        let s = schema(&a, &[false], PositionGaps::Collapse, true, vec![]);
+        let ra = RowAnalyzer::new(Arc::new(s.clone()));
+        let mut scratch = RowScratch::new();
+        let (mut x, mut y) = (builder(&s), builder(&s));
+        for (id, v) in values.iter().enumerate() {
+            let texts = [Some(TextValue::One(v))];
+            let section = analyze(&ra, &mut scratch, &texts).unwrap_or_else(|e| panic!("{form}: {e}"));
+            decode_analyzed(&s, 1, &section, &mut CheckOnly).unwrap_or_else(|e| panic!("{form}: {e}"));
+            x.add_row(id as u64, &texts, &[]).unwrap();
+            y.add_analyzed(id as u64, 1, &section, &[]).unwrap();
+            if form.starts_with("ngram") {
+                let mut most = 0;
+                try_field_tokens(&a, PositionGaps::Collapse, TextValue::One(v), |t, _| most = most.max(t.len())).unwrap();
+                longest = longest.max(most);
+                // the positive control: with the term limit hard-wired to maxtoken, a long gram is refused
+                if most > 256 {
+                    oracle::set_term_limit(256);
+                    assert_eq!(refused(analyze(&ra, &mut scratch, &texts)), INVALID, "{form}");
+                    assert_eq!(refused(decode_analyzed(&s, 1, &section, &mut CheckOnly)), INVALID, "{form}");
+                    oracle::set_term_limit(0);
+                }
+            }
+        }
+        assert!(bytes(x) == bytes(y), "{form}");
+    }
+    assert_eq!(longest, 1020, "a 255-emoji gram is among the terms");
+    assert_eq!(an("ngram ngram=1,255").max_term_bytes(), Some(1020));
+    assert_eq!(an("edge_ngram ngram=1,255").max_term_bytes(), None);
+    assert_eq!(an("standard").max_term_bytes(), Some(256));
+    assert_eq!(an("standard maxtoken=none").max_term_bytes(), None);
+}
+
+/// Each limit the decoder checks that the writer can reach (a term past a hand-set term limit,
+/// a span total past a test limit) is refused by `analyze_row` first, appending nothing.
+#[test]
+fn analyze_row_refuses_what_decode_refuses() {
+    let s = schema(&an("whitespace"), &[false, false], PositionGaps::Collapse, true, vec![]);
+    let ra = RowAnalyzer::new(Arc::new(s.clone()));
+    let mut scratch = RowScratch::new();
+    let mut out = BoundedBuf::new(1 << 20);
+    out.extend(b"head").unwrap();
+    let long = [Some(TextValue::One("abcd abcde")), None];
+    let section = analyze(&ra, &mut scratch, &long).unwrap();
+    oracle::set_term_limit(4);
+    assert_eq!(refused(ra.analyze_row(&mut scratch, &long, &mut out, &|| false)), INVALID);
+    assert_eq!(refused(decode_analyzed(&s, 2, &section, &mut CheckOnly)), INVALID);
+    oracle::set_term_limit(0);
+    let six = [Some(TextValue::One("a b c")), Some(TextValue::One("d e f"))];
+    let section = analyze(&ra, &mut scratch, &six).unwrap();
+    oracle::set_span_limit(5);
+    assert_eq!(refused(ra.analyze_row(&mut scratch, &six, &mut out, &|| false)), INVALID);
+    assert_eq!(refused(decode_analyzed(&s, 2, &section, &mut CheckOnly)), INVALID);
+    oracle::set_span_limit(6);
+    ra.analyze_row(&mut scratch, &six, &mut out, &|| false).unwrap();
+    oracle::set_span_limit(0);
+    let written = out.into_inner();
+    assert_eq!(&written[..4], b"head", "the refusals appended nothing");
+    assert_eq!(&written[4..], &section[..]);
+}
+
+/// I21: the whole-row span total is one limit for both builder paths.
+#[test]
+fn row_span_total_two_fields() {
+    let s = schema(&an("whitespace"), &[false, false], PositionGaps::Collapse, true, vec![]);
+    let ra = RowAnalyzer::new(Arc::new(s.clone()));
+    let mut scratch = RowScratch::new();
+    let (t600, t500) = (words(600), words(500));
+    let big = [Some(TextValue::One(t600.as_str())), Some(TextValue::One(t600.as_str()))];
+    let small = [Some(TextValue::One(t500.as_str())), Some(TextValue::One(t500.as_str()))];
+    let section = analyze(&ra, &mut scratch, &big).unwrap();
+    oracle::set_span_limit(1000);
+    let (mut a, mut b) = (builder(&s), builder(&s));
+    assert_eq!(refused(a.add_row(0, &big, &[])), (io::ErrorKind::InvalidInput, "builder-limit"));
+    assert_eq!(refused(b.add_analyzed(0, 2, &section, &[])), (io::ErrorKind::InvalidInput, "builder-limit"));
+    assert_eq!((a.rows(), b.rows()), (0, 0));
+    let section = analyze(&ra, &mut scratch, &small).unwrap();
+    a.add_row(1, &small, &[]).unwrap();
+    b.add_analyzed(1, 2, &section, &[]).unwrap();
+    oracle::set_span_limit(0);
+    assert!(bytes(a) == bytes(b));
+}
+
+/// M4: a `RowAnalyzer`'s own allocation, the schema it shares aside.
+#[test]
+fn row_analyzer_own_bytes() {
+    for n in [1, 10, 1000] {
+        let s = Arc::new(schema(&an("standard"), &vec![false; n], PositionGaps::Collapse, true, vec![]));
+        let before = allocated();
+        let ra = RowAnalyzer::new(s.clone());
+        let own = allocated() - before;
+        drop(ra);
+        assert!(own <= 256 + 32 * n as u64, "{n} fields: {own} bytes");
+    }
+}
+
+/// A test sink keeping everything the decoder delivers.
+#[derive(Default)]
+struct Collect(Vec<Field>);
+
+#[derive(Debug, PartialEq)]
+struct Field {
+    field: usize,
+    dl: u32,
+    extent: u32,
+    terms: Vec<(Vec<u8>, u32, Vec<u32>)>,
+}
+
+impl AnalyzedSink for Collect {
+    fn field(&mut self, field: usize, dl: u32, extent: u32) -> io::Result<()> {
+        self.0.push(Field { field, dl, extent, terms: Vec::new() });
+        Ok(())
+    }
+    fn term(&mut self, term: &[u8], tf: u32, positions: &[u32]) -> io::Result<()> {
+        self.0.last_mut().unwrap().terms.push((term.to_vec(), tf, positions.to_vec()));
+        Ok(())
+    }
+}
+
+/// What the decoder must deliver for `texts`, from the tokens as `try_field_tokens` places them.
+fn expected(s: &Schema, texts: &[Option<TextValue>]) -> Vec<Field> {
+    placed(s, texts)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(f, toks)| {
+            let toks = toks?;
+            let mut by: BTreeMap<Vec<u8>, Vec<u32>> = BTreeMap::new();
+            for (t, p) in &toks {
+                by.entry(t.as_bytes().to_vec()).or_default().push(*p);
+            }
+            let dl = toks.len() as u32;
+            let actual = toks.iter().map(|t| t.1 + 1).max().unwrap_or(0);
+            let keep = s.fields[f].positions;
+            let terms = by.into_iter().map(|(t, ps)| (t, ps.len() as u32, if keep { ps } else { Vec::new() })).collect();
+            Some(Field { field: f, dl, extent: actual.max(dl), terms })
+        })
+        .collect()
+}
+
+#[test]
+fn analyzed_section_round_trips() {
+    for form in ["standard stop=english", "whitespace", "ngram ngram=1,3", "edge_ngram ngram=2,4", "edge_ngram ngram=2,4 stem=english"] {
+        for gaps in [PositionGaps::Collapse, PositionGaps::Preserve] {
+            for positions in [true, false] {
+                let s = schema(&an(form), &[false, true, false], gaps, positions, vec![]);
+                let ra = RowAnalyzer::new(Arc::new(s.clone()));
+                let mut scratch = RowScratch::new();
+                for row in rows(11, &[false, true, false], false) {
+                    row.with(|texts| {
+                        let section = analyze(&ra, &mut scratch, texts).unwrap();
+                        let mut got = Collect::default();
+                        decode_analyzed(&s, 3, &section, &mut got).unwrap();
+                        assert_eq!(got.0, expected(&s, texts), "{form} {gaps:?} {positions} {row:?}");
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn analyzed_section_under_wider_schema() {
+    let a = an("standard");
+    let (two, four) = (schema(&a, &[false, true], PositionGaps::Preserve, true, vec![]), schema(&a, &[false, true, false, false], PositionGaps::Preserve, true, vec![]));
+    let ra = RowAnalyzer::new(Arc::new(two.clone()));
+    let mut scratch = RowScratch::new();
+    let (mut x, mut y) = (builder(&four), builder(&four));
+    for (id, row) in rows(5, &[false, true], false).iter().enumerate() {
+        row.with(|texts| {
+            let section = analyze(&ra, &mut scratch, texts).unwrap();
+            let mut got = Collect::default();
+            decode_analyzed(&four, 2, &section, &mut got).unwrap();
+            assert!(got.0.iter().all(|f| f.field < 2), "fields 2 and 3 absent");
+            assert_eq!(got.0, expected(&two, texts));
+            let wide: Vec<Option<TextValue>> = texts.iter().copied().chain([None, None]).collect();
+            x.add_row(id as u64, &wide, &[]).unwrap();
+            y.add_analyzed(id as u64, 2, &section, &[]).unwrap();
+        });
+    }
+    assert!(bytes(x) == bytes(y));
+}
+
+fn varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+/// A hand-written section: varints and raw bytes.
+#[derive(Clone, Default)]
+struct Sec(Vec<u8>);
+
+impl Sec {
+    fn v(mut self, x: u64) -> Sec {
+        varint(&mut self.0, x);
+        self
+    }
+    fn b(mut self, bytes: &[u8]) -> Sec {
+        self.0.extend_from_slice(bytes);
+        self
+    }
+    /// A term: its shared prefix length, its suffix, its tf.
+    fn term(self, shared: u64, suffix: &[u8], tf: u64) -> Sec {
+        self.v(shared).v(suffix.len() as u64).b(suffix).v(tf)
+    }
+}
+
+fn sec() -> Sec {
+    Sec::default()
+}
+
+/// R21's section list: each malformed section is refused (`analyzed-row-invalid`) by `CheckOnly`
+/// and by `add_analyzed`, which then holds no row; a span total past the builder's limit is the
+/// builder's own `builder-limit` there, as `add_row` refuses it (I21, `row_span_total_two_fields`).
+#[test]
+fn analyzed_section_refusals() {
+    let w = an("whitespace");
+    let with = schema(&w, &[false, false], PositionGaps::Collapse, true, vec![]);
+    let without = schema(&w, &[false, false], PositionGaps::Collapse, false, vec![]);
+    let short = schema(&an("whitespace maxtoken=4"), &[false, false], PositionGaps::Collapse, true, vec![]);
+    // field 0: "a" at 0 and "b" at 1
+    let valid = sec().v(1).v(0).v(2).v(0).v(2).term(0, b"a", 1).v(0).term(0, b"b", 1).v(1);
+    let bare = sec().v(1).v(0).v(2).v(0).v(2).term(0, b"a", 1).term(0, b"b", 1);
+    let accepted = |s: &Schema, fields: usize, sec: &Sec| {
+        decode_analyzed(s, fields, &sec.0, &mut CheckOnly).unwrap();
+        builder(s).add_analyzed(0, fields, &sec.0, &[]).unwrap();
+    };
+    accepted(&with, 2, &valid);
+    accepted(&without, 2, &bare);
+    let mut truncated = valid.clone();
+    truncated.0.pop();
+    let half = 1u64 << 31;
+    let cases: Vec<(&str, &Schema, usize, Sec)> = vec![
+        ("truncated", &with, 2, truncated),
+        ("trailing bytes", &with, 2, valid.clone().b(&[0])),
+        ("a varint past 10 bytes", &with, 2, sec().b(&[0x80; 10]).b(&[0])),
+        ("a tenth varint byte above 1", &with, 2, sec().b(&[0xff; 9]).b(&[2])),
+        ("more fields than the record", &with, 1, sec().v(2).v(0).v(0).v(0).v(0).v(1).v(0).v(0).v(0)),
+        ("field ids descending", &with, 2, sec().v(2).v(1).v(0).v(0).v(0).v(0).v(0).v(0).v(0)),
+        ("a field id repeated", &with, 2, sec().v(2).v(0).v(0).v(0).v(0).v(0).v(0).v(0).v(0)),
+        ("a field id past the record's", &with, 1, sec().v(1).v(1).v(0).v(0).v(0)),
+        ("a record wider than the schema", &with, 3, sec().v(0)),
+        ("an extent past 2^32 - 1", &with, 2, sec().v(1).v(0).v(0).v(1 << 32).v(0)),
+        ("a term count above the bytes left", &with, 2, sec().v(1).v(0).v(1).v(0).v(9).term(0, b"a", 1).v(0)),
+        ("a suffix past the bytes left", &with, 2, sec().v(1).v(0).v(1).v(0).v(1).v(0).v(9).b(b"ab")),
+        ("a shared prefix past the previous term", &with, 2, sec().v(1).v(0).v(1).v(0).v(1).term(1, b"a", 1).v(0)),
+        ("a term past max_term_bytes", &short, 2, sec().v(1).v(0).v(1).v(0).v(1).term(0, b"abcde", 1).v(0)),
+        ("terms descending", &with, 2, sec().v(1).v(0).v(2).v(0).v(2).term(0, b"b", 1).v(0).term(0, b"a", 1).v(1)),
+        ("a term repeated", &with, 2, sec().v(1).v(0).v(2).v(0).v(2).term(0, b"a", 1).v(0).term(1, b"", 1).v(1)),
+        ("tf 0", &with, 2, sec().v(1).v(0).v(0).v(0).v(1).term(0, b"a", 0)),
+        ("a tf past the bytes left", &with, 2, sec().v(1).v(0).v(5).v(0).v(1).term(0, b"a", 5).v(0)),
+        ("tfs summing past u32", &without, 2, sec().v(1).v(0).v(u32::MAX as u64).v(0).v(2).term(0, b"a", half).term(0, b"b", half)),
+        ("tfs summing to other than dl", &with, 2, sec().v(1).v(0).v(3).v(0).v(2).term(0, b"a", 1).v(0).term(0, b"b", 1).v(1)),
+        ("a span total past 2^32 - 1", &without, 2, sec().v(2).v(0).v(half).v(0).v(1).term(0, b"a", half).v(1).v(half).v(0).v(1).term(0, b"a", half)),
+        ("positions where the field keeps none", &without, 2, valid.clone()),
+        ("no positions where the field keeps them", &with, 2, bare.clone()),
+        ("positions summing past u32", &with, 2, sec().v(1).v(0).v(2).v(u32::MAX as u64 - 2).v(1).term(0, b"a", 2).v(u32::MAX as u64).v(1)),
+        ("a position at the extent", &with, 2, sec().v(1).v(0).v(1).v(0).v(1).term(0, b"a", 1).v(1)),
+        ("a position gap past 2^64", &with, 2, sec().v(1).v(0).v(2).v(0).v(1).term(0, b"a", 2).v(1).v(u64::MAX)),
+        ("tfs past 2^64", &without, 2, sec().v(1).v(0).v(1).v(0).v(2).term(0, b"a", 1).term(0, b"b", u64::MAX)),
+    ];
+    for (what, s, fields, sec) in cases {
+        assert_eq!(refused(decode_analyzed(s, fields, &sec.0, &mut CheckOnly)), INVALID, "{what}: CheckOnly");
+        let mut b = builder(s);
+        let built = if what.starts_with("a span total") { (io::ErrorKind::InvalidInput, "builder-limit") } else { INVALID };
+        assert_eq!(refused(b.add_analyzed(0, fields, &sec.0, &[])), built, "{what}: add_analyzed");
+        assert_eq!(b.rows(), 0, "{what}");
+    }
+    // zero position gaps (one term twice at one position) decode
+    let twice = sec().v(1).v(0).v(2).v(2).v(1).term(0, b"a", 2).v(3).v(0);
+    let mut got = Collect::default();
+    decode_analyzed(&with, 2, &twice.0, &mut got).unwrap();
+    assert_eq!(got.0, [Field { field: 0, dl: 2, extent: 4, terms: vec![(b"a".to_vec(), 2, vec![3, 3])] }]);
+    accepted(&with, 2, &twice);
+}
+
+/// Hostile counts and lengths are refused (and long valid terms accepted) without allocating
+/// in proportion to them: the decoder materializes nothing.
+#[test]
+fn analyzed_section_allocation() {
+    let w = an("whitespace");
+    let with = schema(&w, &[false], PositionGaps::Collapse, true, vec![]);
+    let max = schema(&an("whitespace maxtoken=2692"), &[false], PositionGaps::Collapse, false, vec![]);
+    let none = schema(&an("whitespace maxtoken=none"), &[false], PositionGaps::Collapse, false, vec![]);
+    let long = |n: usize| sec().v(1).v(0).v(1).v(0).v(1).term(0, &vec![b'q'; n], 1);
+    let mut many = sec().v(1).v(0).v(10_000).v(0).v(10_000).term(0, &[vec![b'm'; 2689], vec![0; 3]].concat(), 1);
+    for i in 1..10_000u32 {
+        many = many.term(2689, &i.to_be_bytes()[1..], 1);
+    }
+    let refusals: Vec<(&str, &Schema, Sec)> = vec![
+        ("a term count of 2^60", &with, sec().v(1).v(0).v(0).v(0).v(1 << 60)),
+        ("a tf of 2^31 with three bytes left", &with, sec().v(1).v(0).v(1 << 31).v(0).v(1).term(0, b"a", 1 << 31).b(&[0, 0, 0])),
+        ("a ten-byte varint ending in 0x02", &with, sec().b(&[0xff; 9]).b(&[2])),
+        ("a 2,693-byte term under maxtoken=2692", &max, long(2693)),
+    ];
+    for (what, s, sec) in refusals {
+        let before = allocated();
+        assert_eq!(refused(decode_analyzed(s, 1, &sec.0, &mut CheckOnly)), INVALID, "{what}");
+        assert!(allocated() - before < 64 << 10, "{what}: CheckOnly allocated {}", allocated() - before);
+        let mut b = builder(s);
+        let before = allocated();
+        assert_eq!(refused(b.add_analyzed(0, 1, &sec.0, &[])), INVALID, "{what}");
+        assert!(allocated() - before < 64 << 10, "{what}: add_analyzed allocated {}", allocated() - before);
+    }
+    for (what, s, sec) in [("10,000 terms of 2,692 bytes", &max, many), ("a 5,000-byte term under maxtoken=none", &none, long(5000))] {
+        let before = allocated();
+        decode_analyzed(s, 1, &sec.0, &mut CheckOnly).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(allocated() - before < 64 << 10, "{what}: CheckOnly allocated {}", allocated() - before);
+        builder(s).add_analyzed(0, 1, &sec.0, &[]).unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+}
+
+/// R23: the section stops at its buffer's limit.
+#[test]
+fn analyze_row_limit() {
+    let s = schema(&an("whitespace"), &[false], PositionGaps::Collapse, true, vec![]);
+    let ra = RowAnalyzer::new(Arc::new(s));
+    let text = words(2000);
+    assert!(text.len() >= 10_000);
+    let mut out = BoundedBuf::new(1000);
+    let e = ra.analyze_row(&mut RowScratch::new(), &[Some(TextValue::One(&text))], &mut out, &|| false).unwrap_err();
+    assert_eq!((e.kind(), id_of(&e)), (io::ErrorKind::InvalidInput, "row-too-large"));
+    assert!(out.len() <= 1000 + 16, "{} bytes written", out.len());
+    // the buffer's own refusal: a byte past the limit
+    let mut b = BoundedBuf::new(2);
+    b.push(1).unwrap();
+    b.extend(&[2]).unwrap();
+    assert_eq!(refused(b.push(3)), (io::ErrorKind::InvalidInput, "row-too-large"));
+    assert_eq!(b.into_inner(), [1, 2]);
+}
+
+fn million() -> String {
+    "a ".repeat(1_000_000)
+}
+
+#[test]
+fn analyze_row_cancels() {
+    let s = schema(&an("whitespace"), &[false], PositionGaps::Collapse, true, vec![]);
+    let ra = RowAnalyzer::new(Arc::new(s));
+    let text = million();
+    let mut out = BoundedBuf::new(usize::MAX);
+    let e = ra.analyze_row(&mut RowScratch::new(), &[Some(TextValue::One(&text))], &mut out, &|| true).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(out.len(), 0);
+}
+
+#[test]
+fn analyze_row_cadence() {
+    let s = schema(&an("whitespace"), &[false], PositionGaps::Collapse, true, vec![]);
+    let ra = RowAnalyzer::new(Arc::new(s));
+    let text = million();
+    let calls = Cell::new(0u64);
+    let mut out = BoundedBuf::new(usize::MAX);
+    ra.analyze_row(&mut RowScratch::new(), &[Some(TextValue::One(&text))], &mut out, &|| {
+        calls.set(calls.get() + 1);
+        false
+    })
+    .unwrap();
+    let least = 1_000_000 / 4096;
+    assert!((least..=least + 1).contains(&calls.get()), "{} calls", calls.get());
+}
+
+/// M4: the scratch shrinks back after an oversized row.
+#[test]
+fn row_scratch_retains_little() {
+    let s = schema(&an("whitespace maxtoken=none"), &[false], PositionGaps::Collapse, true, vec![]);
+    let ra = RowAnalyzer::new(Arc::new(s));
+    let mut scratch = RowScratch::new();
+    let word = "z".repeat(999);
+    let big: String = (0..50_000).map(|i| format!("{word}{} ", i % 10)).collect();
+    assert!(big.len() >= 50_000_000);
+    for text in [big.as_str(), &"small words ".repeat(8)] {
+        let mut out = BoundedBuf::new(usize::MAX);
+        ra.analyze_row(&mut scratch, &[Some(TextValue::One(text))], &mut out, &|| false).unwrap();
+        scratch.shrink_to(1 << 20);
+        assert!(scratch.retained_bytes() <= 1 << 20, "{} bytes retained", scratch.retained_bytes());
+    }
+}
+
+/// C16: `position_bound` from text lengths alone bounds every field's last position + 1 and the
+/// row's span total, for every analyzer that gives a bound.
+#[test]
+fn position_bound_is_conservative() {
+    let thousand: Vec<String> = (0..1000).map(|i| format!("e{i}")).collect();
+    for tok in every_tokenizer() {
+        let a = an(tok);
+        for gaps in [PositionGaps::Collapse, PositionGaps::Preserve] {
+            let s = schema(&a, &[false, true, false], gaps, true, vec![]);
+            let ra = RowAnalyzer::new(Arc::new(s.clone()));
+            let mut data = rows(21, &[false, true, false], false);
+            data.push(Row { texts: vec![Val::Null, Val::Many(thousand.clone()), Val::One(String::new())], values: Vec::new() });
+            for row in &data {
+                row.with(|texts| {
+                    let bound = ra.position_bound(texts);
+                    let Some(bound) = bound else {
+                        assert_eq!(a.positions_per_byte(), None, "{tok}: no bound only where the analyzer gives none");
+                        return;
+                    };
+                    let fields = placed(&s, texts);
+                    let spans: u64 = fields.iter().flatten().map(|t| t.len() as u64).sum();
+                    let last = fields.iter().flatten().filter_map(|t| t.last().map(|x| x.1 as u64 + 1)).max().unwrap_or(0);
+                    assert!(bound >= spans && bound >= last, "{tok} {gaps:?}: bound {bound}, spans {spans}, last + 1 {last}: {row:?}");
+                });
+            }
+            if a.positions_per_byte().is_none() {
+                assert_eq!(ra.position_bound(&[Some(TextValue::One("x"))]), None, "{tok}");
+            }
+        }
+    }
+}
+
+/// C16: `check_row` refuses exactly the rows `add_row` refuses, at a reduced limit.
+#[test]
+fn check_row_matches_builder() {
+    oracle::set_position_limit(1000);
+    let s = schema(&an("whitespace"), &[true], PositionGaps::Preserve, true, vec![]);
+    let ra = RowAnalyzer::new(Arc::new(s.clone()));
+    let mut scratch = RowScratch::new();
+    let (eleven, ten) = (vec!["w"; 11], vec!["w"; 10]);
+    let over = [Some(TextValue::Many(&eleven))];
+    let under = [Some(TextValue::Many(&ten))];
+    assert_eq!((ra.position_bound(&over), ra.position_bound(&under)), (Some(1001), Some(901)));
+    // ruling P5: the 10-element row is safe without analysis, the 11-element one is not
+    let safe = |b: Option<u64>| b.is_some_and(|b| b <= row_limits().0.min(row_limits().1));
+    assert_eq!(row_limits(), (1000, 1000));
+    assert!(safe(ra.position_bound(&under)) && !safe(ra.position_bound(&over)));
+    assert_eq!(refused(ra.check_row(&mut scratch, &over, &|| false)), (io::ErrorKind::InvalidData, "row-positions-over-limit"));
+    assert_eq!(refused(builder(&s).add_row(0, &over, &[])), (io::ErrorKind::InvalidInput, "builder-limit"));
+    ra.check_row(&mut scratch, &under, &|| false).unwrap();
+    builder(&s).add_row(0, &under, &[]).unwrap();
+    oracle::set_position_limit(0);
+    oracle::set_span_limit(1000);
+    let s = schema(&an("whitespace"), &[false, false], PositionGaps::Collapse, true, vec![]);
+    let ra = RowAnalyzer::new(Arc::new(s.clone()));
+    let (t600, t500) = (words(600), words(500));
+    let over = [Some(TextValue::One(t600.as_str())), Some(TextValue::One(t600.as_str()))];
+    let under = [Some(TextValue::One(t500.as_str())), Some(TextValue::One(t500.as_str()))];
+    assert_eq!(refused(ra.check_row(&mut scratch, &over, &|| false)), (io::ErrorKind::InvalidData, "row-positions-over-limit"));
+    assert_eq!(refused(builder(&s).add_row(0, &over, &[])), (io::ErrorKind::InvalidInput, "builder-limit"));
+    ra.check_row(&mut scratch, &under, &|| false).unwrap();
+    builder(&s).add_row(0, &under, &[]).unwrap();
+    oracle::set_span_limit(0);
+    assert_eq!(row_limits(), (u64::from(u32::MAX), u64::from(u32::MAX)));
+}
+
+/// I21: every caller that places terms meets the position limit at its own error boundary.
+#[test]
+fn placement_boundaries() {
+    oracle::set_position_limit(1000);
+    let w = an("whitespace");
+    let (over, at) = (words(1001), words(1000));
+    let positions = |r: io::Result<bool>| r.map_err(|e| id_of(&e));
+    // the builder
+    let s = schema(&w, &[false], PositionGaps::Collapse, true, vec![]);
+    assert_eq!(refused(builder(&s).add_row(0, &[Some(TextValue::One(&over))], &[])), (io::ErrorKind::InvalidInput, "builder-limit"));
+    builder(&s).add_row(0, &[Some(TextValue::One(&at))], &[]).unwrap();
+    // recheck
+    let q = Query::parse_tin(&w, "w5").unwrap();
+    let m = q.matcher().unwrap();
+    assert_eq!(positions(m.matches_value(&w, PositionGaps::Collapse, TextValue::One(&over))), Err("row-positions-over-limit"));
+    assert_eq!(positions(m.matches_value(&w, PositionGaps::Collapse, TextValue::One(&at))), Ok(true));
+    assert_eq!(positions(m.matches(&w, &over)), Err("row-positions-over-limit"));
+    // highlighting
+    assert!(highlights(&w, PositionGaps::Collapse, TextValue::One(&over), std::slice::from_ref(&q)).is_err());
+    assert!(highlights(&w, PositionGaps::Collapse, TextValue::One(&at), std::slice::from_ref(&q)).is_ok());
+    assert!(placed_tokens(&w, PositionGaps::Collapse, TextValue::One(&over), |_, _, _, _| {}).is_err());
+    assert!(placed_tokens(&w, PositionGaps::Collapse, TextValue::One(&at), |_, _, _, _| {}).is_ok());
+    // rescoring's terms place nothing
+    let mut n = 0;
+    field_terms(&w, PositionGaps::Collapse, TextValue::One(&over), |_| n += 1);
+    assert_eq!(n, 1001);
+    // TIN: one word of 1,001 tokens (maxtoken splits it)
+    let four = an("standard maxtoken=4");
+    let parse = |n: usize| Query::parse_tin_field(&four, PositionGaps::Collapse, &"abcd".repeat(n), &TinqlOptions::default());
+    assert_eq!(refused(parse(1001)).1, "row-positions-over-limit");
+    parse(1000).unwrap();
+    oracle::set_position_limit(0);
+}
