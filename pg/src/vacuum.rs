@@ -29,6 +29,8 @@ pub(crate) unsafe fn bulk_delete(
     callback: pg_sys::IndexBulkDeleteCallback,
     state: *mut std::ffi::c_void,
 ) -> *mut pg_sys::IndexBulkDeleteResult {
+    #[cfg(feature = "measure")]
+    let _who = crate::measure::Who::Vacuum.enter();
     // SAFETY: Postgres's arguments: the index open and locked for VACUUM, and its callback.
     unsafe {
         let index = PgRelation::from_pg((*info).index);
@@ -81,6 +83,8 @@ pub(crate) unsafe fn bulk_delete(
 /// alone). It flushes the pending list, merges, then moves retired chains past their horizon to
 /// the free list (deleting their segments' cache files) and frees what dead writers had claimed.
 pub(crate) unsafe fn cleanup(info: *mut pg_sys::IndexVacuumInfo, stats: *mut pg_sys::IndexBulkDeleteResult) -> *mut pg_sys::IndexBulkDeleteResult {
+    #[cfg(feature = "measure")]
+    let _who = crate::measure::Who::Vacuum.enter();
     // SAFETY: Postgres's arguments: the index open and locked for VACUUM.
     unsafe {
         if (*info).analyze_only {

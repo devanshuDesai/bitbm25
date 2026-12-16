@@ -31,6 +31,8 @@ mod functions_tests;
 mod shape_tests;
 mod ids;
 mod inspect;
+#[cfg(feature = "measure")]
+mod measure;
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 mod mutations;
 mod inject;
@@ -159,6 +161,8 @@ pub extern "C-unwind" fn _PG_init() {
     scale::register_gucs();
     #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
     mutations::register_gucs();
+    #[cfg(feature = "measure")]
+    measure::register_gucs();
     // every bitbm25 setting is defined above: a misspelt one is an error, not a silent no-op
     // SAFETY: a static NUL-terminated prefix, in _PG_init after the definitions.
     unsafe { pg_sys::MarkGUCPrefixReserved(c"bitbm25".as_ptr()) };

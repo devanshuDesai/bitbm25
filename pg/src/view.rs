@@ -29,10 +29,11 @@ thread_local! {
 }
 
 /// An index's pending rows as in-memory segments (A8, ruling R12): `base` built from the list's
-/// `head` to `base_tail` at `generation`, and with `bitbm25.enable_pending_reuse` a `delta` from
-/// `base_tail` to a later tail (its rows), so rows appended since are built alone.
+/// `head` to `base_tail`, and with `bitbm25.enable_pending_reuse` a `delta` from `base_tail` to a
+/// later tail (its rows), so rows appended since are built alone. `at` is the (incarnation,
+/// generation) it was last validated at: R16's revisit window counts from there.
 struct PendingCache {
-    generation: u64,
+    at: (u64, u64),
     head: PendingPos,
     base_tail: PendingPos,
     base: Segment,
@@ -40,18 +41,106 @@ struct PendingCache {
     delta: Option<(PendingPos, Segment)>,
 }
 
-/// Whether `at` lies on the pending list from `head` to `tail` (pages by their ordinal in the
-/// list, then bytes into the page).
-fn between(head: PendingPos, at: PendingPos, tail: PendingPos) -> bool {
-    let k = |p: PendingPos| (p.ordinal, p.offset);
-    k(head) <= k(at) && k(at) <= k(tail)
+/// Whether cached pending positions can still be compared with the list's (R16).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Validity {
+    /// The incarnation and generation are the cache's: the head hasn't moved, the list only grew.
+    Same,
+    /// The generation moved, inside the revisit window: every compared position lies within 2^31
+    /// pages of the cached head, so `PendingPos::serial_cmp` orders them.
+    Moved,
+    /// Past the window, an older generation, or another incarnation: the cache is dropped.
+    Expired,
+}
+
+/// Fewer pages than this apart, two positions' ordinals compare by serial-number arithmetic.
+const WINDOW: u128 = 1 << 31;
+
+/// R16's rule for a cache validated at `cached` (incarnation, generation), the metapage now at
+/// `now` (incarnation, generation, blocks B′). Unchanged: `Same`, at any size (the fast path).
+/// Moved from g to g′ > g: every compared position lies within (g′ − g + 1) × B′ pages of the
+/// cached head (each flush moves the head at most B′, and the list spans fewer than B′), so
+/// `Moved` while that is below 2^31, computed in u128.
+pub(crate) fn cache_validity(cached: (u64, u64), now: (u64, u64, u32)) -> Validity {
+    let ((incarnation, generation), (incarnation_now, generation_now, blocks)) = (cached, now);
+    if incarnation != incarnation_now || generation_now < generation {
+        return Validity::Expired;
+    }
+    if generation_now == generation {
+        return Validity::Same;
+    }
+    if (u128::from(generation_now - generation) + 1) * u128::from(blocks) < WINDOW {
+        Validity::Moved
+    } else {
+        Validity::Expired
+    }
+}
+
+/// R16's in-progress rule for a range read under `capture`: true when it stands. `now` (the
+/// metapage's incarnation, generation and blocks after the read) is asked only for a capture that
+/// began in recovery: on a primary the read's snapshot holds back every reuse of its pages. With
+/// the incarnation and generation unchanged no page of the range can have been reused (only a
+/// swap retires or recycles one), at any size. Advanced by d: a reused page can carry the expected
+/// ordinal again only after 2^32 appends, and fewer than (d + 1) × B were appended since the
+/// capture, so the range stands while that is below 2^31, computed in u128.
+fn range_stands(capture: &Capture, now: impl FnOnce() -> (u64, u64, u32)) -> bool {
+    if !capture.began_in_recovery {
+        return true;
+    }
+    let (incarnation, generation, blocks) = now();
+    if incarnation != capture.incarnation || generation < capture.generation {
+        return false;
+    }
+    generation == capture.generation || (u128::from(generation - capture.generation) + 1) * u128::from(blocks) < WINDOW
+}
+
+/// The block count R16's rules take: the metapage's, or in test builds
+/// `bitbm25.test_validity_blocks` when set.
+fn validity_blocks(blocks: u32) -> u32 {
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    if let Some(b) = crate::mutations::TEST_VALIDITY_BLOCKS.get() {
+        crate::mutations::mark("bitbm25-mutation:test_validity_blocks");
+        let text = b.to_string_lossy();
+        if !text.is_empty() {
+            return text.parse::<u64>().ok().and_then(|b| u32::try_from(b).ok()).unwrap_or_else(|| {
+                crate::diag::Diag::new("invalid-input", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("bitbm25.test_validity_blocks is {text:?}, not a block count below 2^32")).hint("Set a decimal below 2^32, or '' for the metapage's.").raise()
+            });
+        }
+    }
+    blocks
+}
+
+/// R16's in-progress check, after a range of the pending list was read under `capture`: a read
+/// that began in recovery re-reads the metapage, and raises `replica-page-reused` (40001, as a
+/// stamp mismatch does) when replay could have reused a page of the range meanwhile.
+pub(crate) fn accept_range(rel: &PgRelation, capture: &Capture) {
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    if crate::mutations::TEST_SKIP_COMPLETION_CHECK.get() {
+        crate::mutations::mark("bitbm25-mutation:test_skip_completion_check");
+        return;
+    }
+    let now = || {
+        let m = read_meta(rel);
+        (m.incarnation, m.generation, validity_blocks(m.blocks))
+    };
+    if !range_stands(capture, now) {
+        crate::diag::Diag::new("replica-page-reused", PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE, "replay may have reused pages this query was reading; retry")
+            .detail(format!("The query read the index's pending rows at generation {}; replay has moved it too far since.", capture.generation))
+            .hint("Run the statement again.")
+            .raise();
+    }
 }
 
 /// The pending rows from `r.head` to `r.tail` as a segment, built with the analyzer and params
 /// the index was built with like any other; and how many.
 fn build_pending(rel: &PgRelation, desc: &Arc<Descriptor>, rows: Vec<PendingRow>) -> (Segment, u64) {
+    #[cfg(feature = "measure")]
+    let started = std::time::Instant::now();
     let n = rows.len() as u64;
-    (pending_builder(rel, desc, rows).finish().unwrap_or_else(raise), n)
+    let seg = pending_builder(rel, desc, rows).finish().unwrap_or_else(raise);
+    #[cfg(feature = "measure")]
+    crate::measure::BUILD_US.fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    (seg, n)
 }
 
 fn raise<T>(e: std::io::Error) -> T {
@@ -68,11 +157,14 @@ fn pending_builder(rel: &PgRelation, desc: &Arc<Descriptor>, rows: Vec<PendingRo
     b
 }
 
-/// The pending rows as in-memory segments: the one built for the list's head and tail while
-/// neither moves (entries are only ever appended between); with `bitbm25.enable_pending_reuse`,
-/// after appends, that one and the rows appended since as a second (R12: while the list's head and
-/// the index's generation are the cache's, the delta read from the base's tail; a delta larger
-/// than its base has the base rebuilt over every row instead).
+/// The pending rows as in-memory segments. The cache is validated first (R16): expired, it is
+/// dropped; otherwise it is dated now. The one built for the list's head and tail is reused while
+/// neither moves (entries are only ever appended between), in both modes, whether the generation
+/// is the same or moved inside the window (an exclusion swap or a merge moves it, leaving the list
+/// as it was). With `bitbm25.enable_pending_reuse`, after appends, that one and the rows appended
+/// since as a second (R12: while the list's head is the cache's and its base's tail lies on the
+/// list, the delta read from that tail; a delta larger than its base has the base rebuilt over
+/// every row instead).
 fn pending_segments(rel: &PgRelation, meta: &crate::page::meta::Meta, desc: &Arc<Descriptor>, capture: Capture, key: Key) -> Vec<Segment> {
     let p = &meta.pending;
     let read = |r: &PendingRef| crate::pending::read_pending_under(rel, r, desc, capture);
@@ -80,14 +172,24 @@ fn pending_segments(rel: &PgRelation, meta: &crate::page::meta::Meta, desc: &Arc
         PENDING.with(|c| c.borrow_mut().remove(&key));
         return Vec::new();
     }
-    let reuse = crate::scale::ENABLE_PENDING_REUSE.get();
-    let cached = PENDING.with(|c| c.borrow().get(&key).map(|e| (e.generation, e.head, e.base_tail, e.base.clone(), e.base_rows, e.delta.clone())));
+    let now = (meta.incarnation, meta.generation, validity_blocks(meta.blocks));
+    let cached = PENDING.with(|c| {
+        let mut c = c.borrow_mut();
+        let e = c.get_mut(&key)?;
+        if cache_validity(e.at, now) == Validity::Expired {
+            c.remove(&key);
+            PENDING_EXPIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        e.at = (meta.incarnation, meta.generation);
+        Some((e.head, e.base_tail, e.base.clone(), e.base_rows, e.delta.clone()))
+    });
     let mut rows = None;
-    if let Some((generation, head, base_tail, base, base_rows, delta)) = cached {
+    if let Some((head, base_tail, base, base_rows, delta)) = cached {
         if (head, base_tail) == (p.head, p.tail) {
             return vec![base];
         }
-        if reuse && generation == meta.generation && head == p.head && between(head, base_tail, p.tail) {
+        if crate::scale::ENABLE_PENDING_REUSE.get() && head == p.head && base_tail.serial_cmp(&p.tail).is_le() {
             if let Some((_, seg)) = delta.filter(|d| d.0 == p.tail) {
                 return vec![base, seg];
             }
@@ -110,7 +212,7 @@ fn pending_segments(rel: &PgRelation, meta: &crate::page::meta::Meta, desc: &Arc
     }
     PENDING_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (base, base_rows) = build_pending(rel, desc, rows.unwrap_or_else(|| read(p)));
-    PENDING.with(|c| c.borrow_mut().insert(key, PendingCache { generation: meta.generation, head: p.head, base_tail: p.tail, base: base.clone(), base_rows, delta: None }));
+    PENDING.with(|c| c.borrow_mut().insert(key, PendingCache { at: (meta.incarnation, meta.generation), head: p.head, base_tail: p.tail, base: base.clone(), base_rows, delta: None }));
     vec![base]
 }
 
@@ -166,11 +268,57 @@ pub(crate) fn forget(index: &PgRelation) {
     PENDING.with(|c| c.borrow_mut().retain(|k, _| !mine(k)));
 }
 
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+    use Validity::{Expired, Moved, Same};
+
+    const I: u64 = 3;
+
+    /// R16's cache rule: the fast path at any size, the window's edges, and the expiries.
+    #[test]
+    fn cache_validity_rule() {
+        for b in [100u32, 1 << 21, 1 << 31] {
+            assert_eq!(cache_validity((I, 50), (I, 50, b)), Same, "B = {b}");
+        }
+        assert_eq!(cache_validity((I, 50), (I, 50 + 1_022, 1 << 21)), Moved);
+        assert_eq!(cache_validity((I, 50), (I, 50 + 1_023, 1 << 21)), Expired);
+        assert_eq!(cache_validity((I, 50), (I, 50 + 21_474_835, 100)), Moved);
+        assert_eq!(cache_validity((I, 50), (I, 50 + 21_474_836, 100)), Expired);
+        assert_eq!(cache_validity((I, 50), (I, 51, 1 << 31)), Expired);
+        assert_eq!(cache_validity((I, 50), (I, 49, 100)), Expired, "an older generation");
+        assert_eq!(cache_validity((I, 50), (I + 1, 50, 100)), Expired, "another incarnation");
+        assert_eq!(cache_validity((I, 0), (I, u64::MAX, u32::MAX)), Expired, "no overflow");
+    }
+
+    fn cap(generation: u64, began_in_recovery: bool) -> Capture {
+        Capture { incarnation: I, generation, blocks: 10, began_in_recovery }
+    }
+
+    /// R16's in-progress rule, checked in u128.
+    #[test]
+    fn accept_range_rule() {
+        let c = cap(50, true);
+        assert!(range_stands(&c, || (I, 50, 1 << 31)));
+        assert!(range_stands(&c, || (I, 50, u32::MAX)));
+        assert!(range_stands(&c, || (I, 51, (1 << 30) - 1)));
+        assert!(!range_stands(&c, || (I, 51, 1 << 30)));
+        assert!(!range_stands(&cap(0, true), || (I, 1 << 63, u32::MAX)), "d = 2^63, no overflow");
+        assert!(!range_stands(&cap(0, true), || (I, u64::MAX, u32::MAX)), "d = 2^64 - 1, no overflow");
+        assert!(!range_stands(&c, || (I, 49, 10)), "a generation below the capture's");
+        assert!(!range_stands(&c, || (I + 1, 50, 10)), "another incarnation");
+        assert!(range_stands(&cap(50, false), || panic!("a capture made on a primary reads no metapage")));
+    }
+}
+
 /// Reads of the impure columns (for tests).
 pub(crate) static IMPURE_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Pending segments built from the pending list (for tests).
 pub(crate) static PENDING_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Pending caches dropped past R16's revisit window (every build: Task 3, P23).
+pub(crate) static PENDING_EXPIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Pending delta segments built (`bitbm25.enable_pending_reuse`, A8; for tests).
 pub(crate) static PENDING_DELTA_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

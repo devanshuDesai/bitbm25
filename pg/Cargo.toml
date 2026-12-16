@@ -13,9 +13,12 @@ crate-type = ["cdylib"]
 default = ["pg18"]
 pg17 = ["pgrx/pg17", "pgrx-tests/pg17"]
 pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
-pg_test = ["bitbm25/oracle"]
+pg_test = ["bitbm25/oracle", "measure"]
 # Calls Postgres's injection points (and adds test-only SQL); needs a server built with them.
-injection_points = ["bitbm25/oracle"]
+injection_points = ["bitbm25/oracle", "measure"]
+# Read-only observers for measurement builds (write-path R30): `bitbm25.measure_*`,
+# `bitbm25.trace_swaps`, a counting allocator, and the engine's scratch meter.
+measure = ["bitbm25/measure"]
 # The analysis piece's tokenizers with large data, off by default (spec "Build features"); release
 # packages enable all but lindera-zh (CC-CEDICT is CC BY-SA 4.0: a build with it carries the notice).
 icu = ["bitbm25/icu"]

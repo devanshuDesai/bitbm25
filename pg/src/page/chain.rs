@@ -355,8 +355,15 @@ impl ReadError {
 }
 
 pub(crate) fn stamp_mismatch_error(e: ReadError) -> ! {
+    stamp_mismatch_error_in(e, false)
+}
+
+/// A page that isn't what its reference says: replay's reuse, a serialization failure to retry,
+/// when recovery is in progress or the read began during it (`began_in_recovery`, R16: a server
+/// promoted while the read ran); corruption otherwise.
+pub(crate) fn stamp_mismatch_error_in(e: ReadError, began_in_recovery: bool) -> ! {
     // SAFETY: a plain read of the recovery state.
-    if unsafe { pg_sys::RecoveryInProgress() } {
+    if began_in_recovery || unsafe { pg_sys::RecoveryInProgress() } {
         crate::diag::Diag::new("replica-page-reused", PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE, "replay reused pages this query was reading; retry")
             .detail(e.summary())
             .hint("Run the statement again.")

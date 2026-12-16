@@ -4,6 +4,8 @@
 //! that no marker, setting or function reaches a release package.
 
 use pgrx::prelude::*;
+use std::ffi::CString;
+
 use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting};
 
 /// Every mutation, by marker.
@@ -12,12 +14,18 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_body_limit",
     "bitbm25-mutation:test_strict_pending_walk",
     "bitbm25-mutation:test_position_limit",
+    "bitbm25-mutation:test_validity_blocks",
+    "bitbm25-mutation:test_skip_completion_check",
+    "bitbm25-mutation:test_reference_leave_one_out",
     // SQL functions that change an index's pages
     "bitbm25-mutation:test_rewrite_pending_body",
     "bitbm25-mutation:test_append_head",
     "bitbm25-mutation:test_set_pending_rows",
     "bitbm25-mutation:test_corrupt_chain_link",
     "bitbm25-mutation:test_set_meta_endpoint",
+    "bitbm25-mutation:test_set_pending_ordinal",
+    "bitbm25-mutation:test_advance_generation",
+    "bitbm25-mutation:test_exclusion_swap",
 ];
 
 /// Keeps `marker` in the code of the branch that calls this (R30: the optimizer may not drop the
@@ -36,6 +44,15 @@ pub(crate) static TEST_STRICT_PENDING_WALK: GucSetting<bool> = GucSetting::<bool
 /// `bitbm25.test_position_limit`: the builder's position and span limits for this backend (0: the
 /// engine's own, 2^32 - 1).
 pub(crate) static TEST_POSITION_LIMIT: GucSetting<i32> = GucSetting::<i32>::new(0);
+/// `bitbm25.test_validity_blocks`: the block count R16's cache rule and in-progress check take in
+/// place of the metapage's, a decimal below 2^32 ('': the metapage's).
+pub(crate) static TEST_VALIDITY_BLOCKS: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+/// `bitbm25.test_skip_completion_check`: R16's in-progress check accepts every range (a negative
+/// control only).
+pub(crate) static TEST_SKIP_COMPLETION_CHECK: GucSetting<bool> = GucSetting::<bool>::new(false);
+/// `bitbm25.test_reference_leave_one_out`: `test_reference_check`'s reference leaves the pending
+/// list's first row out (its positive control).
+pub(crate) static TEST_REFERENCE_LEAVE_ONE_OUT: GucSetting<bool> = GucSetting::<bool>::new(false);
 
 pub(crate) fn register_gucs() {
     GucRegistry::define_int_guc(
@@ -63,6 +80,30 @@ pub(crate) fn register_gucs() {
         &TEST_POSITION_LIMIT,
         0,
         i32::MAX,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"bitbm25.test_validity_blocks",
+        c"Test builds: the block count R16's cache rule and in-progress check take.",
+        c"Empty: the metapage's. Otherwise a decimal below 2^32.",
+        &TEST_VALIDITY_BLOCKS,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"bitbm25.test_skip_completion_check",
+        c"Test builds: R16's in-progress check accepts every range.",
+        c"A negative control only.",
+        &TEST_SKIP_COMPLETION_CHECK,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"bitbm25.test_reference_leave_one_out",
+        c"Test builds: the exactness reference leaves the pending list's first row out.",
+        c"The reference check's positive control.",
+        &TEST_REFERENCE_LEAVE_ONE_OUT,
         GucContext::Suset,
         GucFlags::default(),
     );

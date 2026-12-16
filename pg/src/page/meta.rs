@@ -23,6 +23,15 @@ pub(crate) struct PendingPos {
     pub(crate) offset: u16,
 }
 
+impl PendingPos {
+    /// The list order of two positions (R16): pages by ordinal in serial-number arithmetic (the
+    /// wrapping difference read as signed, so u32::MAX comes before 0), then bytes into the page.
+    /// Meaningful only for positions fewer than 2^31 pages apart: the revisit window's bound.
+    pub(crate) fn serial_cmp(&self, other: &PendingPos) -> std::cmp::Ordering {
+        (self.ordinal.wrapping_sub(other.ordinal) as i32).cmp(&0).then(self.offset.cmp(&other.offset))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PendingRef {
     pub(crate) head: PendingPos,
@@ -308,6 +317,35 @@ pub(crate) fn page_bytes(m: &Meta) -> Vec<u8> {
     // SAFETY: a whole page of our own memory.
     unsafe { format_page(page.as_mut_ptr(), &encode(m), Stamp::new(Kind::Meta, 0, 0, pg_sys::InvalidBlockNumber)) };
     page
+}
+
+#[cfg(test)]
+mod position_tests {
+    use super::PendingPos;
+    use std::cmp::Ordering::{Equal, Greater, Less};
+
+    fn at(ordinal: u32, offset: u16) -> PendingPos {
+        PendingPos { block: 7, ordinal, offset }
+    }
+
+    /// R16: ordinals compare by serial-number arithmetic, across the wrap, then offsets.
+    #[test]
+    fn serial_cmp_wraps() {
+        assert_eq!(at(u32::MAX, 5).serial_cmp(&at(0, 0)), Less);
+        assert_eq!(at(0, 0).serial_cmp(&at(1, 0)), Less);
+        assert_eq!(at(u32::MAX, 5).serial_cmp(&at(1, 0)), Less);
+        assert_eq!(at(1, 0).serial_cmp(&at(u32::MAX, 5)), Greater);
+        assert_eq!(at(7, 3).serial_cmp(&at(7, 4)), Less);
+        assert_eq!(at(7, 4).serial_cmp(&at(7, 3)), Greater);
+        // 2^31 - 1 pages apart, from either side of the wrap
+        for base in [0u32, 5, u32::MAX - 3, 1 << 31] {
+            let far = base.wrapping_add((1 << 31) - 1);
+            assert_eq!(at(base, 9).serial_cmp(&at(far, 0)), Less, "{base}");
+            assert_eq!(at(far, 0).serial_cmp(&at(base, 9)), Greater, "{base}");
+        }
+        assert_eq!(at(u32::MAX, 5).serial_cmp(&at(u32::MAX, 5)), Equal);
+        assert_eq!(at(0, 0).serial_cmp(&at(0, 0)), Equal);
+    }
 }
 
 #[cfg(test)]

@@ -57,6 +57,9 @@ pub(super) struct Shared {
     generation: u64,
     /// The leader's view's metapage `blocks`: no participant's walk reads at or past it.
     blocks: u32,
+    /// Whether the leader's reading began in recovery (R16: a claimant checks its range as the
+    /// leader's capture says, and as its own start does).
+    began_in_recovery: bool,
     /// The leader's `Descriptor::encode`: a concurrent insert may publish a newer descriptor,
     /// which no participant reads.
     desc: Blob,
@@ -397,6 +400,7 @@ unsafe fn publish(inner: &mut Inner, par: &mut Parallel) {
         (*sh).pending_kind = kind;
         (*sh).nparts = full.entries.len() as u32 + (kind != 0) as u32;
         ((*sh).incarnation, (*sh).generation, (*sh).blocks) = (full.incarnation, full.generation, full.capture.blocks);
+        (*sh).began_in_recovery = full.capture.began_in_recovery;
         par.impure = if inner.private.tree.pred.has_json_typed_filter() { full.impure() } else { BTreeSet::new() };
         let impure: Vec<u8> = par.impure.iter().flat_map(|c| c.to_le_bytes()).collect();
         (*sh).impure = par.put(&impure);
@@ -522,8 +526,9 @@ pub(super) unsafe fn start(inner: &mut Inner) {
         if par.view.is_none() && (!matcher || rescores) {
             let entries = entries_from_bytes(par.get((*sh).entries));
             let source = if (*sh).pending_kind == 1 { PendingSource::Bytes(par.get((*sh).pending)) } else { PendingSource::None };
-            // the leader's metapage, and whether this participant's reading began in recovery
-            let capture = crate::pending::Capture { incarnation: (*sh).incarnation, generation: (*sh).generation, blocks: (*sh).blocks, began_in_recovery: pg_sys::RecoveryInProgress() };
+            // the leader's metapage, and whether its reading or this participant's began in recovery
+            let began_in_recovery = (*sh).began_in_recovery || pg_sys::RecoveryInProgress();
+            let capture = crate::pending::Capture { incarnation: (*sh).incarnation, generation: (*sh).generation, blocks: (*sh).blocks, began_in_recovery };
             par.view = Some(crate::view::open_entries(&rel, capture, desc.clone(), entries, source));
         }
         inner.values();

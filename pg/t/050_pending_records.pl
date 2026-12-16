@@ -1,8 +1,10 @@
 # Pending records across binaries and servers (write-path plan R3): an index written by the previous
 # release (W0) read and extended with pre-analyzed records, a standby reading them, raw rows past
-# the engine's position limits, and the previous release refusing a pre-analyzed record cleanly.
-# The cases that need W0's install are skipped without BITBM25_PREV_INSTALL (a copy of pgrx's 18.7
-# install with W0 installed into it, R3).
+# the engine's position limits, the previous release refusing a pre-analyzed record cleanly, a
+# parked build decoding under the descriptor its view captured (Task 3, C12), and an inserter's
+# structure-lock wait timed (Task 3's measure observers). The cases that need W0's install are
+# skipped without BITBM25_PREV_INSTALL (a copy of pgrx's 18.7 install with W0 installed into it,
+# R3); those that need injection points, on an install without them.
 use strict;
 use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
@@ -130,6 +132,106 @@ SKIP: {
 	$q->(q{DELETE FROM p WHERE id = 100});
 	$q->(q{REINDEX INDEX p_idx});
 	is($q->(q{SELECT count(*) FROM p WHERE tags ==> 'seed'}), '1', 'once the row is deleted, REINDEX succeeds and the index answers');
+	$node->stop;
+}
+
+# (d) the captured descriptor (C12; I10): a build parked after its view's capture, while another
+# session publishes a newer descriptor (a new jsonb path) and appends a row under it, decodes under
+# the descriptor it captured and answers with the captured view: the parked reference's own
+# answer equals the answer before the change. Raw and pre-analyzed records, reuse off and on (a
+# full build each: a fresh backend). The parallel claimant (the pending part built from the
+# leader's entries) is preservation: W0's claimant already decodes under the leader's descriptor.
+# (f) an inserter's wait for the structure lock (a descriptor's publication) against a holder that
+# releases on a signal: timed by measure_waits.
+{
+	my $node = PostgreSQL::Test::Cluster->new('captured');
+	$node->init;
+	$node->append_conf('postgresql.conf', "autovacuum = off\nshared_preload_libraries = 'injection_points'\nmax_worker_processes = 16");
+	$node->start;
+	my $q = sub { $node->safe_psql('postgres', $_[0]) };
+	$q->(q{CREATE EXTENSION pg_bitbm25; CREATE EXTENSION injection_points});
+	SKIP: {
+		skip 'needs an install built with injection points', 20 if $q->(q{SELECT to_regproc('bitbm25.test_reference_check') IS NULL}) eq 't';
+		$q->(q{
+			CREATE TABLE d (id int, body text, doc jsonb);
+			INSERT INTO d SELECT g, 'w' || g % 10 || ' apple', jsonb_build_object('a', g) FROM generate_series(1, 300) g;
+			CREATE INDEX d_raw ON d USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864, pending_analyzed = false);
+			CREATE INDEX d_an ON d USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864, pending_analyzed = true);
+			INSERT INTO d SELECT g, 'w' || g % 10 || ' apple pending', jsonb_build_object('a', g, 'b', g % 3) FROM generate_series(301, 400) g;
+		});
+		my $n = 0;
+		for my $index ('d_raw', 'd_an') {
+			for my $reuse ('off', 'on') {
+				$n++;
+				my $pre = $q->("SELECT bitbm25.test_search_bits('$index'::regclass, 'apple', 1000)");
+				my $a = $node->background_psql('postgres', on_error_stop => 0);
+				$a->query_safe("SET bitbm25.enable_pending_reuse = $reuse");
+				$a->query_safe(q{SELECT injection_points_set_local(); SELECT injection_points_attach('bitbm25-pending-before-decode', 'wait')});
+				$a->query_until(qr/started/, "\\echo started\nSELECT bitbm25.test_reference_check('$index'::regclass, 'apple');\n");
+				$node->wait_for_event('client backend', 'bitbm25-pending-before-decode');
+				$q->("INSERT INTO d VALUES (1000 + $n, 'w1 apple late', jsonb_build_object('new$n', $n))");
+				like($q->("SELECT split_part(bitbm25.test_pending_json('$index'::regclass), ';', 1)"), qr/\bnew$n\b/, "$index, reuse $reuse: the new path's descriptor is published");
+				# the reference reads the list a second time: detached first, so only the build parks
+				$q->(q{SELECT injection_points_detach('bitbm25-pending-before-decode')});
+				$q->(q{SELECT injection_points_wakeup('bitbm25-pending-before-decode')});
+				my $out = $a->query(q{SELECT 'done'});
+				my $stderr = $a->{stderr};
+				$a->quit;
+				unlike($stderr, qr/ERROR/, "$index, reuse $reuse: no error") or diag($stderr);
+				like($out, qr/^\Qok $pre\E$/m, "$index, reuse $reuse: the parked build answers with the captured view, as before the change");
+			}
+		}
+		# the parallel claimant
+		$q->(q{
+			CREATE TABLE dp (id int, body text, doc jsonb) WITH (parallel_workers = 2);
+			INSERT INTO dp SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100, jsonb_build_object('a', g) FROM generate_series(1, 20000) g;
+			SET maintenance_work_mem = '64MB';
+			CREATE INDEX dp_idx ON dp USING bitbm25 (body, doc) WITH (tokenizer = 'whitespace', target_segment_count = 8, max_mutable_segment_size = 67108864);
+			INSERT INTO dp SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100, jsonb_build_object('a', g) FROM generate_series(20001, 20500) g;
+			ANALYZE dp;
+		});
+		my $par = 'SET max_parallel_workers_per_gather = 4; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; SET min_parallel_table_scan_size = 0; '
+		  . 'SET bitbm25.max_parallel_workers = 4; SET bitbm25.parallel_min_matches = 0; SET bitbm25.parallel_pending_bytes = 0;';
+		# a plain scan (an aggregate above it keeps the plan serial); rows compared sorted
+		my $sql = q{SELECT id, bitbm25.score(ctid) FROM dp WHERE body ==> 'w1 OR w2'};
+		my $want = join("\n", sort split /\n/, $q->($sql));
+		like($q->("$par EXPLAIN (COSTS OFF) $sql"), qr/Gather/, 'the claimant case plans a parallel scan');
+		my $a = $node->background_psql('postgres', on_error_stop => 0);
+		$a->query_safe($par);
+		# the leader's own view built now, so the claimant's read is the first to park
+		$a->query_safe($sql);
+		$q->(q{SELECT injection_points_attach('bitbm25-pending-before-decode', 'wait')});
+		$a->query_until(qr/started/, "\\echo started\n$sql;\n");
+		$node->poll_query_until('postgres', q{SELECT count(*) > 0 FROM pg_stat_activity WHERE wait_event = 'bitbm25-pending-before-decode'}) or die 'no claimant parked';
+		$q->(q{INSERT INTO dp VALUES (30000, 'w1 late', jsonb_build_object('claimant', 1))});
+		$q->(q{SELECT injection_points_detach('bitbm25-pending-before-decode')});
+		$q->(q{SELECT injection_points_wakeup('bitbm25-pending-before-decode')});
+		my $out = $a->query(q{SELECT 'done'});
+		my $stderr = $a->{stderr};
+		$a->quit;
+		unlike($stderr, qr/ERROR/, 'the parked claimant: no error') or diag($stderr);
+		is(join("\n", sort grep { /^\d+\|/ } split /\n/, $out), $want, 'the parked claimant builds under the leader\'s descriptor: the answer before the change');
+
+		# (f)
+		$q->(q{CREATE TABLE f (id int, body text, doc jsonb); CREATE INDEX f_idx ON f USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864)});
+		my $driver = $node->background_psql('postgres');
+		$driver->query_safe(q{SELECT pg_advisory_lock(42)});
+		my $holder = $node->background_psql('postgres');
+		$holder->query_until(qr/started/, "\\echo started\nSELECT bitbm25.measure_hold_structure_lock('f_idx'::regclass, 42, 0);\n");
+		$node->poll_query_until('postgres', q{SELECT count(*) = 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted}) or die 'the holder never waited';
+		my $ins = $node->background_psql('postgres');
+		is($ins->query_safe(q{SELECT waits || ',' || flushes FROM bitbm25.measure_waits()}), '0,0', 'a fresh backend has waited for nothing');
+		$ins->query_until(qr/started/, "\\echo started\nINSERT INTO f VALUES (1, 'w1', '{\"fresh\": 1}');\n");
+		$node->poll_query_until('postgres', q{SELECT count(*) = 1 FROM pg_locks WHERE locktype = 'page' AND relation = 'f_idx'::regclass AND NOT granted}) or die 'the inserter never waited';
+		$driver->query_safe(q{SELECT pg_advisory_unlock(42)});
+		my $released = $holder->query(q{SELECT 'held'});
+		like($released, qr/^\d+(\.\d+)?$/m, 'the holder reports its release time');
+		my ($waits, $us) = split /,/, $ins->query_safe(q{SELECT waits || ',' || wait_us FROM bitbm25.measure_waits()});
+		is($waits, 1, 'the inserter waited once');
+		cmp_ok($us, '>', 0, 'its wait is timed');
+		is($q->(q{SELECT count(*) FROM f WHERE body ==> 'w1'}), '1', 'and its row was added');
+		$_->quit for ($driver, $holder, $ins);
+	}
 	$node->stop;
 }
 

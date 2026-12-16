@@ -163,51 +163,11 @@ mod bitbm25 {
 
     /// Where every block of the index is: in its structures (metapage, manifest, segments,
     /// exclusions, pending list), free, retired, claimed by a writer, or none of those. An error
-    /// if a block is in two structures, or in one and free.
+    /// if a block is in two structures, or in one and free (`measure_page_accounting`'s count).
     #[pg_extern]
     fn test_page_accounting(index: pg_sys::Oid) -> TableIterator<'static, (name!(reachable, i64), name!(free, i64), name!(retired, i64), name!(in_flight, i64), name!(unaccounted, i64))> {
-        use crate::page::manifest::chain_pages;
-        use crate::page::stamp::Kind;
         let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
-        let meta = crate::page::meta::read_meta(&rel);
-        let m = crate::page::manifest::read_manifest(&rel, &meta);
-        let blocks = unsafe { pg_sys::RelationGetNumberOfBlocksInFork(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM) } as usize;
-        const REACHABLE: u8 = 1;
-        const FREE: u8 = 2;
-        const RETIRED: u8 = 4;
-        const CLAIMED: u8 = 8;
-        let mut state = vec![0u8; blocks];
-        let mut mark = |p: u32, what: u8| {
-            let s = state.get_mut(p as usize).unwrap_or_else(|| panic!("block {p} is past the file's {blocks} blocks"));
-            assert!(what != REACHABLE || *s & REACHABLE == 0, "block {p} is in two structures");
-            *s |= what;
-        };
-        mark(0, REACHABLE);
-        let mut chains = vec![(meta.manifest, Kind::Manifest), (meta.schema, Kind::Schema)];
-        chains.extend(m.segments.iter().flat_map(|s| [Some((s.chain, Kind::Segment)), s.exclusion.map(|e| (e, Kind::Exclusion))]).flatten());
-        for (chain, kind) in chains.into_iter().filter(|c| c.0.pages > 0) {
-            chain_pages(&rel, &chain, kind, meta.blocks).into_iter().for_each(|p| mark(p, REACHABLE));
-        }
-        crate::pending::pages(&rel, &meta.pending, meta.blocks).into_iter().for_each(|p| mark(p, REACHABLE));
-        m.free.pages().for_each(|p| mark(p, FREE));
-        m.retired.iter().flat_map(|r| r.pages.pages()).for_each(|p| mark(p, RETIRED));
-        meta.in_flight.iter().flat_map(|c| c.pages.pages()).for_each(|p| mark(p, CLAIMED));
-        let count = |f: &dyn Fn(u8) -> bool| state.iter().filter(|&&s| f(s)).count() as i64;
-        for (p, &s) in state.iter().enumerate() {
-            // (a free page a claim holds is the claim's; one the pending list took is in use)
-            assert!(s & REACHABLE == 0 || s & RETIRED == 0, "block {p} is in use and retired");
-            assert!(s & REACHABLE == 0 || s & FREE == 0 || s & CLAIMED != 0, "block {p} is in use and free");
-            assert!(s & RETIRED == 0 || s & FREE == 0, "block {p} is retired and free");
-        }
-        // blocks past the recorded size were extended and never handed out: the next extension's
-        let spare = (meta.blocks as usize..blocks).filter(|&p| state[p] == 0).count() as i64;
-        TableIterator::once((
-            count(&|s| s & REACHABLE != 0),
-            count(&|s| s & (REACHABLE | CLAIMED) == 0 && s & FREE != 0) + spare,
-            count(&|s| s & RETIRED != 0),
-            count(&|s| s & CLAIMED != 0 && s & REACHABLE == 0),
-            count(&|s| s == 0) - spare,
-        ))
+        TableIterator::once(crate::measure::page_accounting(&rel))
     }
 
     /// The oracle's corpus (terms t0 to t299), a row a text: test data both for us and for Lead.
@@ -755,6 +715,112 @@ mod bitbm25 {
         let s = ::bitbm25::Search::in_schema(crate::descriptor::engine_schema_of(&view.desc), view.all_parts(), leaf).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
         let hits = s.top_k(k as usize).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         hits.iter().map(|h| format!("{}:{:08x}", h.0, h.1.to_bits())).collect::<Vec<_>>().join(",")
+    }
+
+    /// The exactness reference (write-path Task 3): `query`'s top 1,000 hits on the index's first
+    /// field over one view, and over that view's own segments with its pending rows read again and
+    /// built from scratch as one segment, under the descriptor and metapage the view captured.
+    /// 'ok ' and the view's answer ("id:score bits,...", as `test_search_bits`) when they agree;
+    /// else the first difference. One view, no retry. With `bitbm25.test_reference_leave_one_out`
+    /// the reference leaves the list's first row out (its positive control).
+    #[pg_extern]
+    fn test_reference_check(index: pg_sys::Oid, query: &str) -> String {
+        let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+        let view = crate::view::open_view(&rel);
+        let answer = |parts: Vec<::bitbm25::Part>| -> Vec<(u64, u32)> {
+            let at = || crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None };
+            let q = ::bitbm25::Query::parse_tin(&crate::options::field_options(&rel, 0).analyzer, query).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
+            let leaf = ::bitbm25::Pred::Leaf { field: 0, query: q, weight: ::bitbm25::Weighting::Bm25 };
+            let s = ::bitbm25::Search::in_schema(crate::descriptor::engine_schema_of(&view.desc), parts, leaf).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
+            s.top_k(1000).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other)).iter().map(|h| (h.0, h.1.to_bits())).collect()
+        };
+        let got = answer(view.all_parts());
+        let (head, tail) = view.pending_at;
+        let mut rows = crate::pending::read_pending_under(&rel, &crate::page::meta::PendingRef { head, tail, rows: 0, bytes: 0 }, &view.desc, view.capture);
+        if crate::mutations::TEST_REFERENCE_LEAVE_ONE_OUT.get() && !rows.is_empty() {
+            crate::mutations::mark("bitbm25-mutation:test_reference_leave_one_out");
+            rows.remove(0);
+        }
+        let mut parts = view.parts.clone();
+        if !rows.is_empty() {
+            let mut b = view.desc.builder();
+            for r in &rows {
+                crate::pending::add_pending(&rel, &view.desc, &mut b, r);
+            }
+            parts.push(::bitbm25::Part::new(b.finish().unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other)), None));
+        }
+        let want = answer(parts);
+        if got == want {
+            return format!("ok {}", got.iter().map(|(id, bits)| format!("{id}:{bits:08x}")).collect::<Vec<_>>().join(","));
+        }
+        let i = got.iter().zip(&want).position(|(a, b)| a != b).unwrap_or(got.len().min(want.len()));
+        format!("hit {i} differs: the view gives {:?}, the reference {:?} (of {} and {} hits)", got.get(i), want.get(i), got.len(), want.len())
+    }
+
+    /// Renumbers a used, empty pending list (its head its tail, on a page): both endpoints'
+    /// ordinal and the tail page's stamp become `ordinal`, in one Generic WAL record, so the
+    /// ordinals' wrap past 2^32 - 1 comes within a few appends.
+    #[pg_extern]
+    fn test_set_pending_ordinal(index: pg_sys::Oid, ordinal: i64) {
+        crate::mutations::require_superuser("test_set_pending_ordinal");
+        crate::mutations::mark("bitbm25-mutation:test_set_pending_ordinal");
+        let rel = open(index);
+        let ordinal = u32::try_from(ordinal).unwrap_or_else(|_| panic!("an ordinal is below 2^32: {ordinal}"));
+        let _lock = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
+        let meta_buf = crate::page::Buf::read(rel.as_ptr(), 0, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+        // SAFETY: the metapage and the list's tail, locked exclusively in that order (an
+        // appender's), changed through Generic WAL's copies.
+        unsafe {
+            let mut m = crate::page::meta::get(meta_buf.page());
+            let p = m.pending;
+            assert!(p.head == p.tail && p.tail.block != 0, "a used, empty list: {p:?}");
+            let tail = crate::page::Buf::read(rel.as_ptr(), p.tail.block, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+            (m.pending.head.ordinal, m.pending.tail.ordinal) = (ordinal, ordinal);
+            let bytes = crate::page::meta::bytes_of(&m);
+            let state = pg_sys::GenericXLogStart(rel.as_ptr());
+            crate::page::meta::put(pg_sys::GenericXLogRegisterBuffer(state, meta_buf.buf, 0).cast(), &bytes);
+            let page = pg_sys::GenericXLogRegisterBuffer(state, tail.buf, 0).cast::<u8>();
+            let mut stamp = crate::page::stamp::get(page).expect("the tail page's stamp");
+            stamp.ordinal = ordinal;
+            crate::page::stamp::put(page, stamp);
+            pg_sys::GenericXLogFinish(state);
+        }
+        crate::view::forget(&rel);
+    }
+
+    /// Adds `n` to the index's metapage generation (Generic WAL): as if `n` swaps had happened
+    /// while this backend was idle (R16's window).
+    #[pg_extern]
+    fn test_advance_generation(index: pg_sys::Oid, n: i64) {
+        crate::mutations::require_superuser("test_advance_generation");
+        crate::mutations::mark("bitbm25-mutation:test_advance_generation");
+        let rel = open(index);
+        let n = u64::try_from(n).unwrap_or_else(|_| panic!("a generation moves forward: {n}"));
+        crate::page::meta::update_meta(&rel, |m| m.generation += n);
+    }
+
+    /// An exclusion swap alone (`Delta::ReplaceExclusions`), as VACUUM publishes one but with no
+    /// flush before it: rows `ids` excluded from the segment of chain `chain_id`. The generation
+    /// moves; the pending endpoints don't (checked). This backend's caches are kept.
+    #[pg_extern]
+    fn test_exclusion_swap(index: pg_sys::Oid, chain_id: i64, ids: Vec<i64>) {
+        crate::mutations::require_superuser("test_exclusion_swap");
+        crate::mutations::mark("bitbm25-mutation:test_exclusion_swap");
+        let rel = open(index);
+        let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
+        let meta = crate::page::meta::read_meta(&rel);
+        let entries = crate::page::manifest::read_manifest(&rel, &meta).segments;
+        let (parts, _) = crate::view::segment_parts(&rel);
+        let i = entries.iter().position(|e| e.chain.chain_id == chain_id as u64).unwrap_or_else(|| panic!("no segment of chain {chain_id}"));
+        let dead: std::collections::HashSet<u64> = ids.iter().map(|&id| id as u64).collect();
+        let ex = parts[i].segment.exclude(parts[i].exclusion.as_ref(), |id| dead.contains(&id)).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        let mut bytes = Vec::new();
+        ex.write_to(&mut bytes).expect("writing to memory");
+        let (chain, crc, claim) = crate::page::chain::write_exact(&rel, crate::page::stamp::Kind::Exclusion, &bytes, || ());
+        crate::page::manifest::swap(&rel, crate::page::manifest::Delta::ReplaceExclusions { exclusions: vec![(chain_id as u64, chain, ex.excluded(), crc)], claims: vec![claim] });
+        let after = crate::page::meta::read_meta(&rel);
+        assert_eq!((after.pending.head, after.pending.tail), (meta.pending.head, meta.pending.tail), "an exclusion swap leaves the pending list");
+        drop(guard);
     }
 
     /// 'ok' when both indexes give every query the same hits and score bits (`test_search_bits`,

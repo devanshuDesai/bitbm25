@@ -2,7 +2,8 @@
 # The count pauses after it has its view and before it reads the visibility map; VACUUM then
 # removes rows the view still holds and marks their pages all-visible. The resumed count is the
 # snapshot's true count, with no heap fetch: by subtracting the newly excluded rows when only
-# exclusions changed (one full count), or by counting again when segments changed (two).
+# exclusions changed (one full count and one correction), or by counting again when segments
+# changed (two full counts, no correction).
 
 setup
 {
@@ -27,7 +28,7 @@ setup
 {
 	SELECT injection_points_set_local();
 	SELECT injection_points_attach('bitbm25-count-before-vm', 'wait');
-	SELECT bitbm25.test_count_passes(), bitbm25.test_heap_fetches();
+	SELECT bitbm25.test_count_passes(), bitbm25.test_heap_fetches(), bitbm25.measure_count_corrections();
 }
 step s1_count_k	{ SELECT count(*) FROM k WHERE body ==> 'apple'; }
 step s1_count_j	{ SELECT count(*) FROM j WHERE body ==> 'apple'; }
@@ -35,7 +36,7 @@ step s1_sum_ka	{ SELECT sum(v), count(*) FROM ka WHERE body ==> 'apple'; }
 # (with count(*): min and max alone become ordered row scans, Postgres's min/max optimization)
 step s1_min_ka	{ SELECT min(v), max(v), count(*) FROM ka WHERE body ==> 'apple'; }
 step s1_truth_ka	{ SELECT sum(v), count(*), min(v), max(v) FROM (SELECT v FROM ka WHERE body ==> 'apple' OFFSET 0) s; }
-step s1_work	{ SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches; }
+step s1_work	{ SELECT bitbm25.test_count_passes() AS full_counts, bitbm25.test_heap_fetches() AS heap_fetches, bitbm25.measure_count_corrections() AS corrections; }
 teardown	{ SELECT injection_points_detach('bitbm25-count-before-vm'); }
 
 session s2

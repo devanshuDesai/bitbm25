@@ -1,0 +1,350 @@
+//! Read-only observers for measurement builds (feature `measure`; write-path R30): the SQL
+//! functions `bitbm25.measure_*`, the setting `bitbm25.trace_swaps`, and a counting global
+//! allocator. Test builds (`pg_test`, `injection_points`) have them too; release builds have none
+//! of it. Nothing here changes an index: `measure_hold_structure_lock` only holds a lock.
+
+#[cfg(not(test))]
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::Duration;
+
+use pgrx::prelude::*;
+use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting, PgRelation};
+
+use crate::page::manifest::Delta;
+
+/// Raw INSERTs whose preflight analyzed the row in full, no bound having proved it safe (C16).
+pub(crate) static PREFLIGHT_CHECKED: AtomicU64 = AtomicU64::new(0);
+/// Microseconds spent building pending rows into segments (`view::build_pending`).
+pub(crate) static BUILD_US: AtomicU64 = AtomicU64::new(0);
+/// An inserter's waits for the structure lock (past four times the threshold, or to publish a
+/// descriptor), and their microseconds; its flushes and theirs (lock held through the directory
+/// sync). Cumulative in the process.
+static WAITS: AtomicU64 = AtomicU64::new(0);
+static WAIT_US: AtomicU64 = AtomicU64::new(0);
+static FLUSHES: AtomicU64 = AtomicU64::new(0);
+static FLUSH_US: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn waited(d: Duration) {
+    WAITS.fetch_add(1, Relaxed);
+    WAIT_US.fetch_add(d.as_micros() as u64, Relaxed);
+}
+
+pub(crate) fn flushed(d: Duration) {
+    FLUSHES.fetch_add(1, Relaxed);
+    FLUSH_US.fetch_add(d.as_micros() as u64, Relaxed);
+}
+
+/// The process's Rust heap: the system's allocator, counting the bytes live and the most live
+/// since the scope was opened (`measure_heap_scope`). Postgres's palloc isn't counted. (The test
+/// harness process has its own allocator, `alloc_probe`; the backend has this one.)
+#[cfg(not(test))]
+struct Counting;
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(not(test))]
+fn grew(n: usize) {
+    let live = LIVE.fetch_add(n, Relaxed) + n;
+    PEAK.fetch_max(live, Relaxed);
+}
+
+// SAFETY: forwards every call to System, counting sizes.
+#[cfg(not(test))]
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc(l) };
+        if !p.is_null() {
+            grew(l.size());
+        }
+        p
+    }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc_zeroed(l) };
+        if !p.is_null() {
+            grew(l.size());
+        }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        unsafe { System.dealloc(p, l) };
+        LIVE.fetch_sub(l.size(), Relaxed);
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
+        let q = unsafe { System.realloc(p, l, size) };
+        if !q.is_null() {
+            if size >= l.size() {
+                grew(size - l.size());
+            } else {
+                LIVE.fetch_sub(l.size() - size, Relaxed);
+            }
+        }
+        q
+    }
+}
+
+#[cfg(not(test))]
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+/// `bitbm25.trace_swaps`: a LOG line per swap (Task 3: flushes and exclusion swaps).
+pub(crate) static TRACE_SWAPS: GucSetting<bool> = GucSetting::<bool>::new(false);
+
+pub(crate) fn register_gucs() {
+    GucRegistry::define_bool_guc(
+        c"bitbm25.trace_swaps",
+        c"Measurement builds: logs each swap of an index's manifest.",
+        c"A LOG line per flush and exclusion swap: the index, the generation it published, its WAL position, who swapped and the segments it added.",
+        &TRACE_SWAPS,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+}
+
+/// Who is swapping, for the trace: an inserter's flush, VACUUM, or anything else.
+#[derive(Clone, Copy)]
+pub(crate) enum Who {
+    Other,
+    Inserter,
+    Vacuum,
+}
+
+thread_local! {
+    static WHO: Cell<Who> = const { Cell::new(Who::Other) };
+}
+
+impl Who {
+    /// Marks this process's swaps as `self`'s until the guard is dropped (an error's unwinding too).
+    pub(crate) fn enter(self) -> WhoGuard {
+        WhoGuard(WHO.replace(self))
+    }
+}
+
+pub(crate) struct WhoGuard(Who);
+
+impl Drop for WhoGuard {
+    fn drop(&mut self) {
+        WHO.set(self.0);
+    }
+}
+
+/// A swap the trace logs once it is published: its kind and its segment counts.
+pub(crate) struct Traced {
+    kind: &'static str,
+    before: usize,
+    added: usize,
+    removed: usize,
+}
+
+impl Traced {
+    /// `d`'s line, with `segments` in the manifest before it, if traced (Task 10 adds merges,
+    /// recycling, reclaims and schema swaps).
+    pub(crate) fn of(d: &Delta, segments: usize) -> Option<Traced> {
+        if !TRACE_SWAPS.get() {
+            return None;
+        }
+        match d {
+            Delta::AddSegments { segs, flushed: Some(_), .. } => Some(Traced { kind: "flush", before: segments, added: segs.len(), removed: 0 }),
+            Delta::ReplaceExclusions { .. } => Some(Traced { kind: "exclusions", before: segments, added: 0, removed: 0 }),
+            _ => None,
+        }
+    }
+
+    /// Logs the line of the swap just published at `generation`, its manifest's pages claimed by
+    /// the record ending at `claim_lsn`.
+    pub(crate) fn log(self, rel: &PgRelation, incarnation: u64, generation: u64, claim_lsn: u64) {
+        // SAFETY: a plain read of this backend's WAL position: the swap's record just ended there.
+        let lsn = unsafe { pg_sys::XactLastRecEnd };
+        let who = match WHO.get() {
+            Who::Other => "other",
+            Who::Inserter => "inserter",
+            Who::Vacuum => "vacuum",
+        };
+        let Traced { kind, before, added, removed } = self;
+        pgrx::log!(
+            "bitbm25 swap: index={} incarnation={incarnation} generation={generation} lsn={} kind={kind} who={who} op=0 before={before} added={added} removed={removed} manifest_claim_lsn={}",
+            rel.oid().to_u32(),
+            lsn_text(lsn),
+            lsn_text(claim_lsn)
+        );
+    }
+}
+
+/// An LSN as Postgres 18 prints one.
+fn lsn_text(lsn: u64) -> String {
+    format!("{:X}/{:08X}", lsn >> 32, lsn as u32)
+}
+
+/// Every block of `rel` by where it is: (reachable from the structures, free, retired, claimed by
+/// a writer and not reachable, none of those). Panics if a block is in two structures, in one
+/// and free (unless a claim holds it), or retired and in use or free.
+pub(crate) fn page_accounting(rel: &PgRelation) -> (i64, i64, i64, i64, i64) {
+    use crate::page::manifest::chain_pages;
+    use crate::page::stamp::Kind;
+    let meta = crate::page::meta::read_meta(rel);
+    let m = crate::page::manifest::read_manifest(rel, &meta);
+    // SAFETY: an open relation's main fork.
+    let blocks = unsafe { pg_sys::RelationGetNumberOfBlocksInFork(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM) } as usize;
+    const REACHABLE: u8 = 1;
+    const FREE: u8 = 2;
+    const RETIRED: u8 = 4;
+    const CLAIMED: u8 = 8;
+    let mut state = vec![0u8; blocks];
+    let mut mark = |p: u32, what: u8| {
+        let s = state.get_mut(p as usize).unwrap_or_else(|| panic!("block {p} is past the file's {blocks} blocks"));
+        assert!(what != REACHABLE || *s & REACHABLE == 0, "block {p} is in two structures");
+        *s |= what;
+    };
+    mark(0, REACHABLE);
+    let mut chains = vec![(meta.manifest, Kind::Manifest), (meta.schema, Kind::Schema)];
+    chains.extend(m.segments.iter().flat_map(|s| [Some((s.chain, Kind::Segment)), s.exclusion.map(|e| (e, Kind::Exclusion))]).flatten());
+    for (chain, kind) in chains.into_iter().filter(|c| c.0.pages > 0) {
+        chain_pages(rel, &chain, kind, meta.blocks).into_iter().for_each(|p| mark(p, REACHABLE));
+    }
+    crate::pending::pages(rel, &meta.pending, meta.blocks).into_iter().for_each(|p| mark(p, REACHABLE));
+    m.free.pages().for_each(|p| mark(p, FREE));
+    m.retired.iter().flat_map(|r| r.pages.pages()).for_each(|p| mark(p, RETIRED));
+    meta.in_flight.iter().flat_map(|c| c.pages.pages()).for_each(|p| mark(p, CLAIMED));
+    let count = |f: &dyn Fn(u8) -> bool| state.iter().filter(|&&s| f(s)).count() as i64;
+    for (p, &s) in state.iter().enumerate() {
+        // (a free page a claim holds is the claim's; one the pending list took is in use)
+        assert!(s & REACHABLE == 0 || s & RETIRED == 0, "block {p} is in use and retired");
+        assert!(s & REACHABLE == 0 || s & FREE == 0 || s & CLAIMED != 0, "block {p} is in use and free");
+        assert!(s & RETIRED == 0 || s & FREE == 0, "block {p} is retired and free");
+    }
+    // blocks past the recorded size were extended and never handed out: the next extension's
+    let spare = (meta.blocks as usize..blocks).filter(|&p| state[p] == 0).count() as i64;
+    (
+        count(&|s| s & REACHABLE != 0),
+        count(&|s| s & (REACHABLE | CLAIMED) == 0 && s & FREE != 0) + spare,
+        count(&|s| s & RETIRED != 0),
+        count(&|s| s & CLAIMED != 0 && s & REACHABLE == 0),
+        count(&|s| s == 0) - spare,
+    )
+}
+
+#[pg_schema]
+mod bitbm25 {
+    use super::*;
+
+    /// Full counts this backend's count scans made since the last call (measurement builds).
+    #[pg_extern(volatile, parallel_restricted)]
+    fn measure_count_passes() -> i64 {
+        crate::scan::count::PASSES.swap(0, Relaxed) as i64
+    }
+
+    /// Counts and aggregates this backend corrected for rows excluded while they ran, without a
+    /// new pass, since the last call (measurement builds).
+    #[pg_extern(volatile, parallel_restricted)]
+    fn measure_count_corrections() -> i64 {
+        crate::scan::count::CORRECTIONS.swap(0, Relaxed) as i64
+    }
+
+    /// This backend's pending builds since it started: whole lists, deltas; Task 4's part
+    /// counters (NULL until then); caches dropped past R16's window; the microseconds building;
+    /// raw INSERTs whose preflight analyzed the row (measurement builds).
+    #[pg_extern(volatile, parallel_restricted)]
+    #[allow(clippy::type_complexity)]
+    fn measure_pending_counters() -> TableIterator<
+        'static,
+        (
+            name!(builds, i64),
+            name!(part_builds, i64),
+            name!(rows_added, Option<i64>),
+            name!(compactions, Option<i64>),
+            name!(rows_rewritten, Option<i64>),
+            name!(expired, i64),
+            name!(build_us, i64),
+            name!(preflight_checked, i64),
+        ),
+    > {
+        let n = |a: &AtomicU64| a.load(Relaxed) as i64;
+        TableIterator::once((
+            n(&crate::view::PENDING_BUILDS),
+            n(&crate::view::PENDING_DELTA_BUILDS),
+            None,
+            None,
+            None,
+            n(&crate::view::PENDING_EXPIRED),
+            n(&BUILD_US),
+            n(&PREFLIGHT_CHECKED),
+        ))
+    }
+
+    /// This process's Rust heap: `open` starts a scope (its peak set to what is live) and returns
+    /// both; otherwise what is live and the scope's peak, the scope staying open across
+    /// statements until opened again (measurement builds).
+    #[pg_extern(volatile, parallel_restricted)]
+    fn measure_heap_scope(open: bool) -> TableIterator<'static, (name!(live, i64), name!(peak, i64))> {
+        let live = LIVE.load(Relaxed);
+        if open {
+            PEAK.store(live, Relaxed);
+            return TableIterator::once((live as i64, live as i64));
+        }
+        TableIterator::once((live as i64, PEAK.load(Relaxed).max(live) as i64))
+    }
+
+    /// The pending list's rows in list order, from its records' heads (measurement builds).
+    #[pg_extern(volatile, parallel_restricted)]
+    fn measure_pending_ids(index: PgRelation) -> TableIterator<'static, (name!(ordinal, i64), name!(tid, pg_sys::ItemPointerData))> {
+        let rel = crate::am::open_bitbm25_index(index.oid());
+        let meta = crate::page::meta::read_meta(&rel);
+        let tids = crate::pending::tids(&rel, &meta.pending, meta.blocks);
+        TableIterator::new(tids.into_iter().enumerate().map(|(i, id)| (i as i64, crate::ids::unpack(id))))
+    }
+
+    /// Where every block of the index is (`test_page_accounting`'s columns; measurement builds).
+    #[pg_extern(volatile, parallel_restricted)]
+    fn measure_page_accounting(index: PgRelation) -> TableIterator<'static, (name!(reachable, i64), name!(free, i64), name!(retired, i64), name!(in_flight, i64), name!(unaccounted, i64))> {
+        TableIterator::once(page_accounting(&crate::am::open_bitbm25_index(index.oid())))
+    }
+
+    /// The metapage's generation and the manifest's segments, opening no segment (measurement
+    /// builds).
+    #[pg_extern(volatile, parallel_restricted)]
+    fn measure_manifest_state(index: PgRelation) -> TableIterator<'static, (name!(generation, i64), name!(segments, i64))> {
+        let rel = crate::am::open_bitbm25_index(index.oid());
+        let meta = crate::page::meta::read_meta(&rel);
+        let m = crate::page::manifest::read_manifest(&rel, &meta);
+        TableIterator::once((meta.generation as i64, m.segments.len() as i64))
+    }
+
+    /// This process's inserter waits for the structure lock and their microseconds, and its
+    /// inserter flushes and theirs (cumulative; measurement builds).
+    #[pg_extern(volatile, parallel_restricted)]
+    fn measure_waits() -> TableIterator<'static, (name!(waits, i64), name!(wait_us, i64), name!(flushes, i64), name!(flush_us, i64))> {
+        let n = |a: &AtomicU64| a.load(Relaxed) as i64;
+        TableIterator::once((n(&WAITS), n(&WAIT_US), n(&FLUSHES), n(&FLUSH_US)))
+    }
+
+    /// The most bytes this process's scratch files held at once since the last call: a merge's
+    /// temporary files, counted as they are written (measurement builds).
+    #[pg_extern(volatile, parallel_restricted)]
+    fn measure_scratch_peak() -> i64 {
+        ::bitbm25::take_scratch_peak() as i64
+    }
+
+    /// Takes the index's structure lock, waits for the advisory lock `signal_key` (which the
+    /// caller's driver holds), releases the structure lock, then takes and releases it
+    /// `reacquire` times, holding it 1 ms each. Returns when it released it first, in seconds
+    /// since the Unix epoch. Changes no data (measurement builds).
+    #[pg_extern(volatile, parallel_unsafe)]
+    fn measure_hold_structure_lock(index: PgRelation, signal_key: i64, reacquire: i32) -> f64 {
+        let rel = crate::am::open_bitbm25_index(index.oid());
+        let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
+        Spi::run(&format!("SELECT pg_advisory_lock({signal_key})")).unwrap_or_else(|e| panic!("{e}"));
+        drop(guard);
+        // SAFETY: the current time, microseconds since 2000-01-01.
+        let released = unsafe { pg_sys::GetCurrentTimestamp() } as f64 / 1e6 + 946_684_800.0;
+        Spi::run(&format!("SELECT pg_advisory_unlock({signal_key})")).unwrap_or_else(|e| panic!("{e}"));
+        for _ in 0..reacquire.max(0) {
+            let held = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
+            // SAFETY: a plain sleep, interruptible as any.
+            unsafe { pg_sys::pg_usleep(1000) };
+            drop(held);
+            pgrx::check_for_interrupts();
+        }
+        released
+    }
+}

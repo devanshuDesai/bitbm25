@@ -253,6 +253,8 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
     // (`Recycle` and `ReclaimInFlight` with nothing to do publish nothing: no new manifest)
     let meta = read_meta(rel);
     let mut m = read_manifest(rel, &meta);
+    #[cfg(feature = "measure")]
+    let traced = crate::measure::Traced::of(&d, m.segments.len());
     let (mut published, mut moved, mut recycled, mut schema) = (Vec::new(), None, Vec::new(), None);
     match d {
         Delta::AddSegments { segs, flushed, claims } => {
@@ -340,6 +342,9 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
     // pages are counted with that much to spare each, and the bytes padded to use them all.
     let pages = encode(&m).len().div_ceil(super::CAPACITY - 8).max(1);
     let own = claim_for_swap(rel, pages as u32);
+    // SAFETY: a plain read of this backend's WAL position.
+    #[cfg(feature = "measure")]
+    let claim_lsn = unsafe { pg_sys::XactLastRecEnd };
     m.free = m.free.minus(&own.pages);
     let mut bytes = encode(&m);
     bytes.resize(bytes.len().max((pages - 1) * super::CAPACITY + 1), 0);
@@ -370,6 +375,10 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
     publish(&mut after);
     check_runs(&after, &m, &own.pages).unwrap_or_else(|e| stamp_mismatch_error(e));
     update_meta(rel, publish);
+    #[cfg(feature = "measure")]
+    if let Some(t) = traced {
+        t.log(rel, meta.incarnation, after.generation, claim_lsn);
+    }
     Swapped { recycled }
 }
 
@@ -394,6 +403,24 @@ pub(crate) fn structure_lock(rel: &PgRelation, wait: bool) -> Option<StructureGu
     }
     HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Some(StructureGuard(rel))
+}
+
+/// The structure lock an inserter waits for (past four times the flush threshold, or to publish a
+/// descriptor's new paths): `structure_lock(rel, true)`, its wait timed in measure builds
+/// (`measure_waits`: a lock taken at once is no wait).
+pub(crate) fn structure_lock_waiting(rel: &PgRelation) -> StructureGuard<'_> {
+    #[cfg(feature = "measure")]
+    {
+        if let Some(g) = structure_lock(rel, false) {
+            return g;
+        }
+        let started = std::time::Instant::now();
+        let g = structure_lock(rel, true).expect("waited for");
+        crate::measure::waited(started.elapsed());
+        g
+    }
+    #[cfg(not(feature = "measure"))]
+    structure_lock(rel, true).expect("waited for")
 }
 
 impl StructureGuard<'_> {

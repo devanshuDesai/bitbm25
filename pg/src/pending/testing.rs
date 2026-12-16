@@ -29,7 +29,7 @@ pub(crate) struct HeadInfo {
 pub(crate) fn heads(index: &PgRelation) -> Vec<HeadInfo> {
     let meta = read_meta(index);
     let mut out = Vec::new();
-    walk_records(index, &meta.pending, meta.blocks, |_, _, head, stored, _| {
+    walk_records(index, &meta.pending, meta.blocks, false, |_, _, head, stored, _| {
         let chain = head.overflow.then(|| overflow_ref(&head, stored));
         out.push(HeadInfo { kind: head.kind, len: head.len, paths: head.schema.paths, overflow: head.overflow, chain, stored: HEAD + head.stored() + 4 });
     });
@@ -40,7 +40,7 @@ pub(crate) fn heads(index: &PgRelation) -> Vec<HeadInfo> {
 /// decoded (tests).
 pub(crate) fn bodies(index: &PgRelation) -> Vec<Vec<u8>> {
     let meta = read_meta(index);
-    scan(index, &meta.pending, meta.blocks).rows.into_iter().map(|r| r.1).collect()
+    scan(index, &meta.pending, meta.blocks, false).rows.into_iter().map(|r| r.1).collect()
 }
 
 /// Every record between the metapage's head and tail as (page, offset into its data, record
@@ -48,25 +48,16 @@ pub(crate) fn bodies(index: &PgRelation) -> Vec<Vec<u8>> {
 pub(crate) fn record_places(index: &PgRelation) -> Vec<(pg_sys::BlockNumber, usize, usize)> {
     let meta = read_meta(index);
     let mut out = Vec::new();
-    walk_records(index, &meta.pending, meta.blocks, |block, offset, _, _, whole| out.push((block, offset, whole.len())));
+    walk_records(index, &meta.pending, meta.blocks, false, |block, offset, _, _, whole| out.push((block, offset, whole.len())));
     out
 }
 
 /// The overflow chains of the records between `r`'s head and tail (tests).
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) fn overflow_chains(index: &PgRelation, r: &PendingRef) -> Vec<ChainRef> {
-    scan(index, r, read_meta(index).blocks).overflow
+    scan(index, r, read_meta(index).blocks, false).overflow
 }
 
-/// Every page the list between `r`'s head and tail is on: its own pages, the tail's too, and each
-/// long body's chain (no walk reads at or past `blocks`; tests).
-pub(crate) fn pages(index: &PgRelation, r: &PendingRef, blocks: u32) -> Vec<pg_sys::BlockNumber> {
-    let s = scan(index, r, blocks);
-    let mut pages = s.pages;
-    pages.extend((r.tail.block != 0).then_some(r.tail.block));
-    pages.extend(s.overflow.iter().flat_map(|c| crate::page::manifest::chain_pages(index, c, Kind::Overflow, blocks)));
-    pages
-}
 
 /// Rewrites inline record `n` (in list order) with `body` in its place: its head's length set,
 /// its CRC recomputed, the records after it on its page moved, and the page's `pd_lower`, the

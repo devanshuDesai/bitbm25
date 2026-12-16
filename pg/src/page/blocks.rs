@@ -146,8 +146,11 @@ pub(crate) fn check_tail(page: &[u8; BLCKSZ], meta: &Meta) -> Result<(), ReadErr
 /// run inside [1, `meta.blocks`); the free runs (less what in-flight claims hold: a free page a
 /// claim took stays listed until the next swap) disjoint from the retired runs, and neither
 /// holding a pending endpoint, a page of the manifest's own chain or a live chain's first page;
-/// in-flight runs pairwise disjoint, as retired runs are, and disjoint from the retired ones. The
-/// full ownership check is `verify`'s.
+/// in-flight runs pairwise disjoint, as retired runs are, and disjoint from the retired ones. These
+/// are run-level facts only: that every page has exactly one owner (no chain page leaked, none in
+/// two chains or in a run) is checked nowhere yet but by the test-only `test_page_accounting`; a
+/// pass in `verify` is a follow-on (it needs a lock or retry that keeps writers from moving pages
+/// between its reads).
 pub(crate) fn check_runs(meta: &Meta, m: &Manifest, manifest_pages: &Runs) -> Result<(), ReadError> {
     let bad = |why| Err(ReadError::Shape { why });
     // sorted, apart and inside the index (decoded runs are taken as stored)

@@ -89,6 +89,16 @@ pub(crate) fn pd_equals_fresh() {
     assert_eq!(got, pd_answers("pd2"));
 }
 
+/// Each query's answer over `index`'s view equals the exactness reference's
+/// (`bitbm25.test_reference_check`): the view's own parts with its pending rows built afresh, under
+/// the descriptor and metapage it captured. Panics with the first difference.
+pub(crate) fn reference_ok(index: &str, queries: &[&str]) {
+    for q in queries {
+        let r = Spi::get_one::<String>(&format!("SELECT bitbm25.test_reference_check('{index}'::regclass, {})", pgrx::spi::quote_literal(q))).unwrap().unwrap();
+        assert!(r == "ok" || r.starts_with("ok "), "{index}, {q:?}: {r}");
+    }
+}
+
 /// `bytes` bytes of words that hardly repeat (`bitbm25.test_entropy_text`).
 pub(crate) fn entropy_text(seed: u64, bytes: usize) -> String {
     crate::testing::entropy_text(seed, bytes)

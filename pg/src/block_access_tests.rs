@@ -247,8 +247,9 @@ mod tests {
     }
 
     /// The pending list's row count against its endpoints (task 2 review): rows counted on a list
-    /// whose head is its tail, or none on one that holds records, is corruption an insert refuses
-    /// (before, each insert's flush found nothing to move and the count stayed).
+    /// whose head is its tail, none on one that holds records, or text bytes on a list of no row,
+    /// is corruption an insert refuses (before, each insert's flush found nothing to move and the
+    /// count stayed).
     #[pg_test]
     fn walk_refuses_counts_against_endpoints() {
         chained();
@@ -260,6 +261,14 @@ mod tests {
         Spi::run("DROP TABLE c").unwrap();
         chained();
         Spi::run("SELECT bitbm25.test_set_pending_rows('c_idx'::regclass, 0)").unwrap();
+        corrupted("INSERT INTO c VALUES (-3, 'w3 small')");
+        // no row, but text bytes, on a used empty list
+        Spi::run("DROP TABLE c").unwrap();
+        chained();
+        flush_all("c_idx");
+        Spi::run("SELECT bitbm25.test_set_pending_rows('c_idx'::regclass, 0, 5)").unwrap();
+        let p = meta_of("c_idx").pending;
+        assert!(p.head == p.tail && p.tail.block != 0 && (p.rows, p.bytes) == (0, 5), "{p:?}");
         corrupted("INSERT INTO c VALUES (-3, 'w3 small')");
     }
 

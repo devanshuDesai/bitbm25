@@ -1,13 +1,14 @@
 //! Tests of the write path's pending records (write-path plan Task 2): pre-analyzed records beside
-//! raw ones, the strict decoding both kinds share and the encoded-record limit. Checked block
-//! access is block_access_tests.rs.
+//! raw ones, the strict decoding both kinds share and the encoded-record limit; and (Task 3) the
+//! exactness reference, ordered positions with the fast path and the revisit window, and the
+//! measure feature's observers. Checked block access is block_access_tests.rs.
 
 #[pgrx::pg_schema]
 pub(crate) mod tests {
     use pgrx::prelude::*;
 
     use crate::diag_tests::tests::fields;
-    use crate::test_helpers::{cleanup, entropy_text, flush_all, twin_bits, twin_tables};
+    use crate::test_helpers::{bulk_delete, cleanup, entropy_text, flush_all, pd_batch, pd_table, reference_ok, rows, twin_bits, twin_tables};
     use crate::testing::{manifest_of, meta_of, open_named};
 
     pub(crate) const BIG: &str = "max_mutable_segment_size = 67108864";
@@ -782,5 +783,441 @@ pub(crate) mod tests {
         assert_ne!(bodies("u_an"), stored, "positive control: analyzed bodies differ");
         let got: Vec<String> = stored[..3].iter().map(|b| hex(b)).collect();
         assert_eq!(got, RAW_PINNED, "the raw bodies W0 writes");
+    }
+
+    // ---- Task 3: the exactness reference, ordered positions, the fast path ----
+
+    /// Pending builds so far: (whole lists, deltas).
+    fn builds() -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (crate::view::PENDING_BUILDS.load(Relaxed), crate::view::PENDING_DELTA_BUILDS.load(Relaxed))
+    }
+
+    fn built_since(before: (u64, u64)) -> (u64, u64) {
+        let now = builds();
+        (now.0 - before.0, now.1 - before.1)
+    }
+
+    fn expired() -> u64 {
+        crate::view::PENDING_EXPIRED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Query `k` of pd through its scan, as any query opens the view.
+    fn pd_query(k: usize) {
+        rows(&format!("SELECT id, bitbm25.score(ctid) FROM pd WHERE body ==> 'w{} OR z{}' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 10", k * 3 % 100, k % 7));
+    }
+
+    /// `n` more rows of pd from `from`, one INSERT each.
+    fn pd_inserts(from: i32, n: i32) {
+        for g in from..from + n {
+            Spi::run(&format!("INSERT INTO pd VALUES ({g}, 'w{} w{} z{}')", g % 100, g * 3 % 100, g % 7)).unwrap();
+        }
+    }
+
+    /// Twenty queries over pd's words.
+    fn pd_queries() -> Vec<String> {
+        (0..20).map(|k| format!("w{} OR z{}", k * 5, k % 7)).collect()
+    }
+
+    fn refs(v: &[String]) -> Vec<&str> {
+        v.iter().map(String::as_str).collect()
+    }
+
+    fn check(index: &str, q: &str) -> String {
+        Spi::get_one::<String>(&format!("SELECT bitbm25.test_reference_check('{index}'::regclass, {})", pgrx::spi::quote_literal(q))).unwrap().unwrap()
+    }
+
+    /// The smallest generation advance R16's window expires at for `index`'s blocks now:
+    /// (n + 1) × blocks ≥ 2^31.
+    fn first_expiring_age(index: &str) -> u64 {
+        (1u64 << 31).div_ceil(meta_of(index).blocks as u64) - 1
+    }
+
+    /// An exclusion swap of rows 1 to 5 of `table` from `index`'s first segment
+    /// (`test_exclusion_swap`): the generation moves, the pending endpoints don't.
+    fn exclusion_swap(index: &str, table: &str) {
+        let chain = manifest_of(index).segments[0].chain.chain_id;
+        let ids: Vec<i64> = Spi::connect(|c| {
+            c.select(&format!("SELECT ((ctid::text::point)[0]::bigint << 16) | (ctid::text::point)[1]::bigint FROM {table} WHERE id <= 5"), None, &[]).unwrap().map(|r| r.get::<i64>(1).unwrap().unwrap()).collect()
+        });
+        let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        Spi::run(&format!("SELECT bitbm25.test_exclusion_swap('{index}'::regclass, {chain}, ARRAY[{list}]::int8[])")).unwrap();
+    }
+
+    /// Preservation: a list nothing appends to is built once, whatever the switch; an append is
+    /// built again (positive control).
+    #[pg_test]
+    fn static_list_built_once() {
+        pd_table();
+        let mut from = 1001;
+        for reuse in ["off", "on"] {
+            Spi::run(&format!("SET bitbm25.enable_pending_reuse = {reuse}")).unwrap();
+            pd_inserts(from, 300);
+            from += 300;
+            let before = builds();
+            (0..50).for_each(pd_query);
+            let (full, delta) = built_since(before);
+            assert_eq!(full + delta, 1, "reuse {reuse}: built once");
+            pd_inserts(from, 1);
+            from += 1;
+            let before = builds();
+            pd_query(0);
+            let (full, delta) = built_since(before);
+            assert_eq!(full + delta, 1, "reuse {reuse}: an append is built");
+        }
+    }
+
+    /// R16's fast path (C3/C4): with the generation unchanged a list is reused at any block count,
+    /// here 2^31, where any window has already expired.
+    #[pg_test]
+    fn static_list_reused_on_huge_index() {
+        pd_table();
+        Spi::run("SET bitbm25.test_validity_blocks = '2147483648'").unwrap();
+        let mut from = 1001;
+        for reuse in ["off", "on"] {
+            Spi::run(&format!("SET bitbm25.enable_pending_reuse = {reuse}")).unwrap();
+            pd_inserts(from, 300);
+            from += 300;
+            let before = builds();
+            (0..50).for_each(pd_query);
+            let (full, delta) = built_since(before);
+            assert_eq!(full + delta, 1, "reuse {reuse}: built once at 2^31 blocks");
+        }
+        Spi::run("RESET bitbm25.test_validity_blocks").unwrap();
+    }
+
+    /// §4.2: a generation advance inside the window with both endpoints unchanged (an exclusion
+    /// swap) reuses the list's build in both modes; an append rebuilds it (positive control), or
+    /// with reuse is built alone (R16 orders the positions across the moved generation).
+    #[pg_test]
+    fn off_mode_reuses_across_moved() {
+        pd_table();
+        let queries = pd_queries();
+        Spi::run("SET bitbm25.enable_pending_reuse = off").unwrap();
+        pd_inserts(1001, 300);
+        let before = builds();
+        pd_query(0);
+        assert_eq!(built_since(before), (1, 0));
+        let (g, p) = (meta_of("pd_idx").generation, meta_of("pd_idx").pending);
+        exclusion_swap("pd_idx", "pd");
+        let after = meta_of("pd_idx");
+        assert_eq!((after.generation, after.pending), (g + 1, p), "the generation moved, the endpoints didn't");
+        for reuse in ["off", "on", "off", "on"] {
+            Spi::run(&format!("SET bitbm25.enable_pending_reuse = {reuse}")).unwrap();
+            let before = builds();
+            pd_query(1);
+            reference_ok("pd_idx", &refs(&queries));
+            assert_eq!(built_since(before), (0, 0), "reuse {reuse}: reused across the exclusion swap");
+        }
+        Spi::run("SET bitbm25.enable_pending_reuse = off").unwrap();
+        pd_inserts(1301, 1);
+        let before = builds();
+        pd_query(2);
+        assert_eq!(built_since(before), (1, 0), "positive control: an append rebuilds");
+        // with reuse, an append after a moved generation is a delta: the head is the cache's
+        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
+        exclusion_swap("pd_idx", "pd");
+        pd_inserts(1302, 1);
+        let before = builds();
+        pd_query(3);
+        reference_ok("pd_idx", &refs(&queries));
+        assert_eq!(built_since(before), (0, 1), "reuse on: the append built alone across the moved generation");
+        Spi::run("SET bitbm25.enable_pending_reuse = off").unwrap();
+    }
+
+    /// R16's window: a backend idle past it drops its build and builds again, exactly; just
+    /// inside it, the build is reused.
+    #[pg_test]
+    fn idle_reader_rebuilds() {
+        pd_table();
+        pd_batch(1001);
+        let queries = pd_queries();
+        pd_query(0);
+        let n = first_expiring_age("pd_idx");
+        let (before, e) = (builds(), expired());
+        Spi::run(&format!("SELECT bitbm25.test_advance_generation('pd_idx'::regclass, {n})")).unwrap();
+        pd_query(1);
+        assert_eq!((built_since(before), expired() - e), ((1, 0), 1), "age {n} expires");
+        reference_ok("pd_idx", &refs(&queries));
+        let n = first_expiring_age("pd_idx");
+        let (before, e) = (builds(), expired());
+        Spi::run(&format!("SELECT bitbm25.test_advance_generation('pd_idx'::regclass, {})", n - 1)).unwrap();
+        pd_query(2);
+        assert_eq!((built_since(before), expired() - e), ((0, 0), 0), "age {} is inside the window", n - 1);
+        reference_ok("pd_idx", &refs(&queries));
+    }
+
+    /// Ordinals that wrap past u32::MAX: every batch exact, and with reuse the delta built across
+    /// the wrap (W0's unwrapped comparison rebuilt the whole list there).
+    #[pg_test]
+    fn endpoint_cache_across_wrap() {
+        Spi::run(&format!(
+            "CREATE TABLE wr (id int, body text);
+             CREATE INDEX wr_idx ON wr USING bitbm25 (body) WITH (tokenizer = 'whitespace', {BIG});
+             INSERT INTO wr VALUES (0, 'w0 seed')"
+        ))
+        .unwrap();
+        flush_all("wr_idx");
+        let p = meta_of("wr_idx").pending;
+        assert!(p.head == p.tail && p.tail.block != 0, "a used, empty list: {p:?}");
+        Spi::run("SELECT bitbm25.test_set_pending_ordinal('wr_idx'::regclass, 4294967293)").unwrap();
+        let p = meta_of("wr_idx").pending;
+        assert_eq!((p.head.ordinal, p.tail.ordinal), (4294967293, 4294967293));
+        let queries = (0..20).map(|k| format!("w{} OR z{}", k * 5, k % 7)).collect::<Vec<_>>();
+        // forty rows of about 250 bytes: more than a page each batch
+        let batch = |from: i32| {
+            Spi::run(&format!("INSERT INTO wr SELECT g, 'w' || g % 100 || ' w' || g * 3 % 100 || ' z' || g % 7 || ' ' || repeat('pad' || g % 13 || ' ', 40) FROM generate_series({from}, {}) g", from + 39)).unwrap();
+        };
+        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
+        let mut seen = Vec::new();
+        for b in 0..4 {
+            let was = meta_of("wr_idx").pending.tail;
+            batch(1 + 40 * b);
+            assert_ne!(meta_of("wr_idx").pending.tail.ordinal, was.ordinal, "batch {b} crosses a page");
+            let before = builds();
+            reference_ok("wr_idx", &refs(&queries));
+            seen.push(built_since(before));
+        }
+        let p = meta_of("wr_idx").pending;
+        assert!(p.tail.ordinal < p.head.ordinal, "the ordinals wrapped: {p:?}");
+        assert_eq!(seen, [(1, 0), (0, 1), (1, 0), (0, 1)], "the base, a delta, the base, a delta across the wrap");
+        flush_all("wr_idx");
+        Spi::run("SET bitbm25.enable_pending_reuse = off").unwrap();
+        for b in 4..8 {
+            batch(1 + 40 * b);
+            reference_ok("wr_idx", &refs(&queries));
+        }
+    }
+
+    /// The reference sees a difference: with one pending row left out of it, it reports one.
+    #[pg_test]
+    fn reference_check_detects_difference() {
+        pd_table();
+        pd_batch(1001); // row 1001, 'w1 w3 z0', first on the list
+        assert!(check("pd_idx", "w1").starts_with("ok "), "{}", check("pd_idx", "w1"));
+        Spi::run("SET bitbm25.test_reference_leave_one_out = on").unwrap();
+        let r = check("pd_idx", "w1");
+        assert!(!r.starts_with("ok"), "leaving a row out is a difference: {r}");
+        Spi::run("RESET bitbm25.test_reference_leave_one_out").unwrap();
+    }
+
+    thread_local! {
+        static LOGGED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    static mut PREV_EMIT: pg_sys::emit_log_hook_type = None;
+
+    #[pg_guard]
+    unsafe extern "C-unwind" fn note_swap(edata: *mut pg_sys::ErrorData) {
+        // SAFETY: the report being emitted; the hook that was installed before ours.
+        unsafe {
+            if !(*edata).message.is_null() {
+                let m = std::ffi::CStr::from_ptr((*edata).message).to_string_lossy();
+                if m.starts_with("bitbm25 swap:") {
+                    LOGGED.with(|l| l.borrow_mut().push(m.into_owned()));
+                }
+            }
+            if let Some(prev) = PREV_EMIT {
+                prev(edata);
+            }
+        }
+    }
+
+    /// The swap lines `f` logs.
+    fn swap_lines(f: impl FnOnce()) -> Vec<String> {
+        // SAFETY: the backend's own hook, restored before returning (a panic fails the test).
+        unsafe {
+            PREV_EMIT = pg_sys::emit_log_hook;
+            pg_sys::emit_log_hook = Some(note_swap);
+        }
+        f();
+        unsafe { pg_sys::emit_log_hook = PREV_EMIT };
+        LOGGED.with(|l| l.take())
+    }
+
+    fn field<'a>(line: &'a str, key: &str) -> &'a str {
+        line.split(' ').find_map(|kv| kv.strip_prefix(key).and_then(|r| r.strip_prefix('='))).unwrap_or_else(|| panic!("{key} in {line}"))
+    }
+
+    fn lsn(text: &str) -> u64 {
+        let (hi, lo) = text.split_once('/').unwrap_or_else(|| panic!("an LSN: {text}"));
+        u64::from_str_radix(hi, 16).unwrap() << 32 | u64::from_str_radix(lo, 16).unwrap()
+    }
+
+    /// `bitbm25.trace_swaps` (measure): one line per flush and per exclusion swap, each naming
+    /// the generation it published; none when off (positive control).
+    #[pg_test]
+    fn trace_logs_swaps() {
+        pd_table();
+        pd_batch(1001);
+        assert!(swap_lines(|| flush_all("pd_idx")).is_empty(), "off: no line");
+        Spi::run("SET bitbm25.trace_swaps = on").unwrap();
+        let (oid, segs) = (open_named("pd_idx").oid().to_u32(), manifest_of("pd_idx").segments.len());
+        pd_batch(1051);
+        let lines = swap_lines(|| {
+            flush_all("pd_idx");
+            pd_batch(1101);
+            flush_all("pd_idx");
+        });
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        for (i, l) in lines.iter().enumerate() {
+            assert_eq!((field(l, "index"), field(l, "kind"), field(l, "who"), field(l, "op")), (oid.to_string().as_str(), "flush", "other", "0"), "{l}");
+            assert_eq!((field(l, "before"), field(l, "added"), field(l, "removed")), ((segs + i).to_string().as_str(), "1", "0"), "{l}");
+            assert_eq!(field(l, "incarnation"), meta_of("pd_idx").incarnation.to_string(), "{l}");
+            assert!(lsn(field(l, "manifest_claim_lsn")) < lsn(field(l, "lsn")), "{l}");
+        }
+        let g: Vec<u64> = lines.iter().map(|l| field(l, "generation").parse().unwrap()).collect();
+        assert_eq!(g[1], g[0] + 1, "{lines:#?}");
+        assert_eq!(g[1], meta_of("pd_idx").generation);
+        // VACUUM's: its flush, then its exclusions
+        pd_batch(1151);
+        let dead: std::collections::HashSet<u64> = Spi::connect(|c| {
+            c.select("SELECT ((ctid::text::point)[0]::bigint << 16) | (ctid::text::point)[1]::bigint FROM pd WHERE id <= 5", None, &[]).unwrap().map(|r| r.get::<i64>(1).unwrap().unwrap() as u64).collect()
+        });
+        let lines = swap_lines(|| {
+            bulk_delete("pd_idx", &dead);
+        });
+        let kinds: Vec<(&str, &str)> = lines.iter().map(|l| (field(l, "kind"), field(l, "who"))).collect();
+        assert_eq!(kinds, [("flush", "vacuum"), ("exclusions", "vacuum")], "{lines:#?}");
+        assert_eq!(field(&lines[1], "generation").parse::<u64>().unwrap(), meta_of("pd_idx").generation);
+        Spi::run("RESET bitbm25.trace_swaps").unwrap();
+    }
+
+    /// P10: a raw INSERT counts a full check only where no bound proves it safe.
+    #[pg_test]
+    fn raw_preflight_counts() {
+        let checked = || Spi::get_one::<i64>("SELECT preflight_checked FROM bitbm25.measure_pending_counters()").unwrap().unwrap();
+        Spi::run(&format!(
+            "CREATE TABLE pf (id int, body text);
+             CREATE INDEX pf_bounded ON pf USING bitbm25 (body) WITH ({BIG}, pending_analyzed = false)"
+        ))
+        .unwrap();
+        let before = checked();
+        Spi::run("INSERT INTO pf SELECT g, 'running dogs ' || g FROM generate_series(1, 20) g").unwrap();
+        assert_eq!(checked() - before, 0, "the default analyzer is bounded: no check");
+        Spi::run(&format!("CREATE INDEX pf_open ON pf USING bitbm25 (body) WITH (stemmer = 'el', max_token_bytes = 237, {BIG}, pending_analyzed = false)")).unwrap();
+        let before = checked();
+        Spi::run("INSERT INTO pf SELECT g, 'running dogs ' || g FROM generate_series(21, 40) g").unwrap();
+        assert_eq!(checked() - before, 20, "no bound for this analyzer: each row checked once");
+    }
+
+    /// Task 3's measure observers: each answers what it counts, and reads only.
+    #[pg_test]
+    fn measure_observers() {
+        let one = |sql: &str| Spi::get_one::<i64>(sql).unwrap().unwrap();
+        let two = |sql: &str| Spi::get_two::<i64, i64>(sql).unwrap();
+        pd_table();
+        pd_batch(1001);
+        let pages_before = accounting("pd_idx");
+        // count passes, swapped to 0 on read
+        one("SELECT bitbm25.measure_count_passes()");
+        one("SELECT count(*) FROM pd WHERE body ==> 'w1'");
+        assert_eq!(one("SELECT bitbm25.measure_count_passes()"), 1);
+        assert_eq!(one("SELECT bitbm25.measure_count_passes()"), 0);
+        assert_eq!(one("SELECT bitbm25.measure_count_corrections()"), 0, "no stale view, no correction");
+        // pending counters: a build, timed; Task 4's columns NULL
+        crate::view::forget(&open_named("pd_idx"));
+        let counters = || {
+            Spi::connect(|c| {
+                let r = c.select("SELECT builds, part_builds, rows_added, compactions, rows_rewritten, expired, build_us, preflight_checked FROM bitbm25.measure_pending_counters()", None, &[]).unwrap().first();
+                (1..=8).map(|i| r.get::<i64>(i).unwrap()).collect::<Vec<_>>()
+            })
+        };
+        let before = counters();
+        pd_query(0);
+        let after = counters();
+        assert_eq!(after[0].unwrap() - before[0].unwrap(), 1, "{after:?}");
+        assert_eq!(after[1], before[1]);
+        assert_eq!((after[2], after[3], after[4]), (None, None, None), "Task 4's columns");
+        assert_eq!(after[5].unwrap(), expired() as i64);
+        assert!(after[6].unwrap() > before[6].unwrap(), "the build's time: {before:?} → {after:?}");
+        // the heap scope: open at live, its peak above it once a build allocates
+        let (live, peak) = two("SELECT live, peak FROM bitbm25.measure_heap_scope(true)");
+        assert_eq!(live, peak);
+        crate::view::forget(&open_named("pd_idx"));
+        pd_query(1);
+        let (_, after) = two("SELECT live, peak FROM bitbm25.measure_heap_scope(false)");
+        assert!(after.unwrap() > live.unwrap(), "a build's allocations reach the peak: {live:?} → {after:?}");
+        // the list's rows in order, as the heap has them
+        let ids: Vec<(i64, String)> = Spi::connect(|c| c.select("SELECT ordinal, tid::text FROM bitbm25.measure_pending_ids('pd_idx'::regclass)", None, &[]).unwrap().map(|r| (r.get::<i64>(1).unwrap().unwrap(), r.get::<String>(2).unwrap().unwrap())).collect());
+        let heap: Vec<String> = Spi::connect(|c| c.select("SELECT ctid::text FROM pd WHERE id > 1000 ORDER BY id", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
+        assert_eq!(ids.iter().map(|x| x.0).collect::<Vec<_>>(), (0..50).collect::<Vec<i64>>());
+        assert_eq!(ids.into_iter().map(|x| x.1).collect::<Vec<_>>(), heap);
+        // page accounting and manifest state, as the test functions and the metapage say
+        let m = Spi::connect(|c| {
+            let r = c.select("SELECT * FROM bitbm25.measure_page_accounting('pd_idx'::regclass)", None, &[]).unwrap().first();
+            (r.get(1).unwrap().unwrap(), r.get(2).unwrap().unwrap(), r.get(3).unwrap().unwrap(), r.get(4).unwrap().unwrap(), r.get(5).unwrap().unwrap())
+        });
+        assert_eq!(m, pages_before);
+        let state = two("SELECT generation, segments FROM bitbm25.measure_manifest_state('pd_idx'::regclass)");
+        assert_eq!(state, (Some(meta_of("pd_idx").generation as i64), Some(manifest_of("pd_idx").segments.len() as i64)));
+        // waits: an inserter's flush timed (cumulative counts); a free lock is no wait
+        Spi::run("CREATE TABLE fl (id int, body text); CREATE INDEX fl_idx ON fl USING bitbm25 (body) WITH (max_mutable_segment_size = 131072, pending_analyzed = false)").unwrap();
+        let waits = || Spi::get_three::<i64, i64, i64>("SELECT waits, flushes, flush_us FROM bitbm25.measure_waits()").unwrap();
+        let (w0, f0, us0) = waits();
+        Spi::run("INSERT INTO fl SELECT g, repeat('w' || g % 10 || ' ', 400) FROM generate_series(1, 140) g").unwrap();
+        let (w1, f1, us1) = waits();
+        assert_eq!((w1.unwrap() - w0.unwrap(), f1.unwrap() - f0.unwrap()), (0, 1), "one flush, no wait");
+        assert!(us1.unwrap() > us0.unwrap(), "the flush timed");
+        // the structure lock held and given back
+        let released = Spi::get_one::<f64>("SELECT bitbm25.measure_hold_structure_lock('pd_idx'::regclass, 7, 2)").unwrap().unwrap();
+        let now = Spi::get_one::<f64>("SELECT extract(epoch FROM clock_timestamp())::float8").unwrap().unwrap();
+        assert!(released > 0.0 && released <= now, "{released} {now}");
+        assert!(crate::page::manifest::structure_lock(&open_named("pd_idx"), false).is_some(), "released");
+        // scratch: a VACUUM merge's files counted, then nothing
+        one("SELECT bitbm25.measure_scratch_peak()");
+        Spi::run("CREATE TABLE sc (id int, body text); CREATE INDEX sc_idx ON sc USING bitbm25 (body) WITH (tokenizer = 'whitespace', target_segment_count = 1)").unwrap();
+        for b in 0..3 {
+            Spi::run(&format!("INSERT INTO sc SELECT g, 'w' || g % 50 || ' x' || g FROM generate_series({}, {}) g", b * 2000, b * 2000 + 1999)).unwrap();
+            flush_all("sc_idx");
+        }
+        assert_eq!(manifest_of("sc_idx").segments.len(), 3);
+        cleanup("sc_idx");
+        assert_eq!(manifest_of("sc_idx").segments.len(), 1, "VACUUM merged");
+        assert!(one("SELECT bitbm25.measure_scratch_peak()") > 0, "the merge's scratch counted");
+        assert_eq!(one("SELECT bitbm25.measure_scratch_peak()"), 0, "and released");
+        // none of it changed pd's pages but the flush
+        assert_eq!(accounting("pd_idx").4, 0, "no page unaccounted");
+    }
+
+    /// The SQLSTATE `f` raised, if any.
+    fn caught(f: impl FnOnce()) -> Option<PgSqlErrorCode> {
+        use pgrx::pg_sys::panic::CaughtError;
+        PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
+            f();
+            None
+        }))
+        .catch_others(|e| match e {
+            CaughtError::PostgresError(r) | CaughtError::ErrorReport(r) => Some(r.sql_error_code()),
+            CaughtError::RustPanic { .. } => Some(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR),
+        })
+        .execute()
+    }
+
+    /// R16's in-progress check through the metapage (`accept_range`): a read that began in
+    /// recovery stands inside the window and is refused past it with replica-page-reused (40001);
+    /// one that began on a primary isn't checked, nor any with the check skipped (negative
+    /// control). W0's early stamp-mismatch path raises 40001 for a read that began in recovery
+    /// even after promotion (C4), index-corrupted otherwise.
+    #[pg_test]
+    fn accept_range_reads_the_metapage() {
+        pd_table();
+        pd_batch(1001);
+        let rel = open_named("pd_idx");
+        let m = meta_of("pd_idx");
+        let at = |began| crate::pending::Capture { incarnation: m.incarnation, generation: m.generation, blocks: m.blocks, began_in_recovery: began };
+        let n = first_expiring_age("pd_idx");
+        Spi::run(&format!("SELECT bitbm25.test_advance_generation('pd_idx'::regclass, {})", n - 1)).unwrap();
+        assert_eq!(caught(|| crate::view::accept_range(&rel, &at(true))), None, "age {} is inside the window", n - 1);
+        Spi::run("SELECT bitbm25.test_advance_generation('pd_idx'::regclass, 1)").unwrap();
+        assert_eq!(caught(|| crate::view::accept_range(&rel, &at(false))), None, "began on a primary: not checked");
+        Spi::run("SET bitbm25.test_validity_blocks = '1'").unwrap();
+        assert_eq!(caught(|| crate::view::accept_range(&rel, &at(true))), None, "at one block, age {n} is inside");
+        Spi::run("RESET bitbm25.test_validity_blocks; SET bitbm25.test_skip_completion_check = on").unwrap();
+        assert_eq!(caught(|| crate::view::accept_range(&rel, &at(true))), None, "skipped");
+        Spi::run("RESET bitbm25.test_skip_completion_check").unwrap();
+        let e = || crate::page::chain::ReadError::Shape { why: "a test's mismatch" };
+        assert_eq!(caught(|| crate::page::chain::stamp_mismatch_error_in(e(), false)), Some(PgSqlErrorCode::ERRCODE_DATA_CORRUPTED));
+        assert_eq!(caught(|| crate::page::chain::stamp_mismatch_error_in(e(), true)), Some(PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE));
+        assert_eq!(caught(|| crate::view::accept_range(&rel, &at(true))), Some(PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE), "age {n} is past the window");
     }
 }
