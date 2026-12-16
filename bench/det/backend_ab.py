@@ -23,15 +23,65 @@ assertion on both: an error whose text matches BAB_ASSERTION (default `ERROR:  b
 `RAISE EXCEPTION 'bab assertion: ...'` writes it). Either side passing ends the run (the files
 don't tell the sides apart), and so does any other error (it isn't the assertion's). Each reversed
 run is one transaction, always rolled back, so the statements before the assertion change nothing
-on the wrong side; a work file must hold no transaction control of its own. REPS 0 runs only the
-check.
+on the wrong side; a work file must hold no transaction control of its own (a statement that
+begins, ends or marks a transaction; BEGIN and END inside a DO block's dollar-quoted body are
+plpgsql's, not statements). REPS 0 runs only the check.
 """
 import argparse, os, re, shlex, statistics, subprocess, sys, tempfile, time
 
 DET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "target", "det")
 DB = os.environ.get("PGDATABASE", "gate")
 ASSERTION = os.environ.get("BAB_ASSERTION", r"ERROR:\s+bab assertion")
-TRANSACTION_CONTROL = re.compile(r"^\s*(BEGIN|START\s+TRANSACTION|COMMIT|END|ROLLBACK|ABORT|SAVEPOINT|RELEASE|PREPARE\s+TRANSACTION)\b", re.I | re.M)
+TRANSACTION_CONTROL = re.compile(r"(BEGIN|START\s+TRANSACTION|COMMIT|END|ROLLBACK|ABORT|SAVEPOINT|RELEASE|PREPARE\s+TRANSACTION)\b", re.I)
+DOLLAR = re.compile(r"\$([A-Za-z_][A-Za-z_0-9]*)?\$")
+
+
+def statements(sql):
+    """The SQL statements of a psql file, each with its comments removed: split at semicolons
+    outside quotes ('', "", dollar quotes) and comments (--, nested /* */); psql's backslash
+    commands are skipped."""
+    out, cur, i, n = [], [], 0, len(sql)
+    at_line = True
+    while i < n:
+        ch = sql[i]
+        if at_line and ch == "\\" and not "".join(cur).strip():
+            i = sql.find("\n", i)
+            i = n if i < 0 else i
+            continue
+        at_line = ch == "\n"
+        if sql.startswith("--", i):
+            i = sql.find("\n", i)
+            i = n if i < 0 else i
+        elif sql.startswith("/*", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                depth += 1 if sql.startswith("/*", i) else -1 if sql.startswith("*/", i) else 0
+                i += 2 if sql.startswith(("/*", "*/"), i) else 1
+            cur.append(" ")
+        elif ch in "'\"":
+            j = i + 1
+            while j < n and not (sql[j] == ch and not sql.startswith(ch * 2, j)):
+                j += 2 if sql.startswith(ch * 2, j) else 1
+            cur.append(sql[i:j + 1])
+            i = j + 1
+        elif ch == "$" and (m := DOLLAR.match(sql, i)) and not (cur and (cur[-1][-1:].isalnum() or cur[-1][-1:] == "_")):
+            j = sql.find(m.group(0), m.end())
+            j = n if j < 0 else j + len(m.group(0))
+            cur.append(sql[i:j])
+            i = j
+        elif ch == ";":
+            out.append("".join(cur).strip())
+            cur, i = [], i + 1
+        else:
+            cur.append(ch)
+            i += 1
+    out.append("".join(cur).strip())
+    return [x for x in out if x]
+
+
+def transaction_control(sql):
+    """The first statement of `sql` that controls the transaction, or None."""
+    return next((m.group(1) for st in statements(sql) if (m := TRANSACTION_CONTROL.match(st))), None)
 
 
 class Side:
@@ -57,8 +107,8 @@ class Side:
         says how it ended: "passed", "assertion" (an error matching ASSERTION: the file's own
         assertion), or any other error's text."""
         with open(path) as f:
-            if (m := TRANSACTION_CONTROL.search(f.read())):
-                sys.exit(f"{path}: {m.group(1)} in a work file: the reversed check runs it in one rolled-back transaction")
+            if (what := transaction_control(f.read())):
+                sys.exit(f"{path}: {what} in a work file: the reversed check runs it in one rolled-back transaction")
         with tempfile.NamedTemporaryFile("w", suffix=".sql", dir=self.sock, delete=False) as f:
             f.write(f"\\set ON_ERROR_STOP on\nBEGIN;\n\\i {path}\nROLLBACK;\n")
         p = subprocess.run([os.path.join(self.pg, "bin", "psql"), "-X", "-q", "-At", "-h", self.sock, "-p", self.port, "-d", DB, "-f", f.name], capture_output=True, text=True)
