@@ -177,6 +177,48 @@ fn lsn_text(lsn: u64) -> String {
     format!("{:X}/{:08X}", lsn >> 32, lsn as u32)
 }
 
+fn heap() -> (i64, i64) {
+    let live = LIVE.load(Relaxed);
+    (live as i64, PEAK.load(Relaxed).max(live) as i64)
+}
+
+/// Parallel workers an EXPLAIN (ANALYZE, FORMAT JSON) plan says were launched.
+fn launched(plan: &serde_json::Value) -> i64 {
+    match plan {
+        serde_json::Value::Object(o) => o.iter().map(|(k, v)| if k == "Workers Launched" { v.as_i64().unwrap_or(0) } else { launched(v) }).sum(),
+        serde_json::Value::Array(a) => a.iter().map(launched).sum(),
+        _ => 0,
+    }
+}
+
+/// One parallel worker's heap, as it reported it to its leader (`measure_pending_peaks`).
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub(crate) struct WorkerHeap {
+    pub(crate) participant: i32,
+    pub(crate) pid: i32,
+    pub(crate) peak: i64,
+    pub(crate) live: i64,
+    pub(crate) len: Option<i64>,
+}
+
+thread_local! {
+    /// The workers' heaps the last parallel scan's leader took at its shutdown.
+    static PARTICIPANTS: std::cell::RefCell<Vec<WorkerHeap>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// This process's heap, as a parallel worker reports it: its whole life's peak and what is live.
+pub(crate) fn worker_heap(participant: i32, len: Option<i64>) -> WorkerHeap {
+    let (live, peak) = heap();
+    // SAFETY: this process's pid.
+    WorkerHeap { participant, pid: unsafe { pg_sys::MyProcPid }, peak, live, len }
+}
+
+/// A leader takes its workers' reports.
+pub(crate) fn took_workers(w: impl IntoIterator<Item = WorkerHeap>) {
+    PARTICIPANTS.with(|p| p.borrow_mut().extend(w));
+}
+
 #[pg_schema]
 mod bitbm25 {
     use super::*;
@@ -194,9 +236,10 @@ mod bitbm25 {
         crate::scan::count::CORRECTIONS.swap(0, Relaxed) as i64
     }
 
-    /// This backend's pending builds since it started: whole lists, deltas; Task 4's part
-    /// counters (NULL until then); caches dropped past R16's window; the microseconds building;
-    /// raw INSERTs whose preflight analyzed the row (measurement builds).
+    /// This backend's pending builds since it started: whole lists (and kind 2's logical
+    /// segments); parts built from ranges under `enable_pending_reuse`, the rows read into them,
+    /// compactions and the rows they rewrote (R20); caches dropped past R16's window; the
+    /// microseconds building; raw INSERTs whose preflight analyzed the row (measurement builds).
     #[pg_extern(volatile, parallel_restricted)]
     #[allow(clippy::type_complexity)]
     fn measure_pending_counters() -> TableIterator<
@@ -215,10 +258,10 @@ mod bitbm25 {
         let n = |a: &AtomicU64| a.load(Relaxed) as i64;
         TableIterator::once((
             n(&crate::view::PENDING_BUILDS),
-            n(&crate::view::PENDING_DELTA_BUILDS),
-            None,
-            None,
-            None,
+            n(&crate::view::PENDING_PART_BUILDS),
+            Some(n(&crate::view::PENDING_ROWS_ADDED)),
+            Some(n(&crate::view::PENDING_COMPACTIONS)),
+            Some(n(&crate::view::PENDING_ROWS_REWRITTEN)),
             n(&crate::view::PENDING_EXPIRED),
             n(&BUILD_US),
             n(&PREFLIGHT_CHECKED),
@@ -238,6 +281,86 @@ mod bitbm25 {
         TableIterator::once((live as i64, PEAK.load(Relaxed).max(live) as i64))
     }
 
+    /// Runs `query` (under EXPLAIN ANALYZE, which runs it once) inside the open heap scope: per
+    /// participant (the leader 0, its parallel workers by number), its pid, the peak of its heap
+    /// scope (a worker's: its whole life) and what is live after the query, and the serialized
+    /// length of the pending parts it holds for `index`. Complete when every launched worker
+    /// reported (R25: an incomplete sample is invalid; measurement builds).
+    #[pg_extern(volatile, parallel_unsafe)]
+    #[allow(clippy::type_complexity)]
+    fn measure_pending_peaks(
+        index: PgRelation,
+        query: &str,
+    ) -> TableIterator<'static, (name!(participant, i32), name!(pid, i32), name!(peak, i64), name!(live, i64), name!(len, Option<i64>), name!(complete, bool))> {
+        let rel = crate::am::open_bitbm25_index(index.oid());
+        PARTICIPANTS.with(|p| p.borrow_mut().clear());
+        // SPI refuses EXPLAIN when read-only (a utility statement counts as a write), so it runs
+        // with read_only = false, but through SPI_execute itself: pgrx's update() first assigns the
+        // transaction an id (it marks the transaction mutable), which a sampled read must not get.
+        // The call must leave this backend's transaction id as it found it (W0m's shape).
+        // SAFETY: reads this backend's transaction state.
+        let xid_before = unsafe { pg_sys::GetTopTransactionIdIfAny() };
+        let explain = std::ffi::CString::new(format!("EXPLAIN (ANALYZE, FORMAT JSON) {query}")).unwrap_or_else(|e| panic!("{e}"));
+        let (heap, plan) = Spi::connect(|_| {
+            // SAFETY: inside Spi::connect's SPI_connect; the statement text is a valid C string.
+            let rc = unsafe { pg_sys::SPI_execute(explain.as_ptr(), false, 0) };
+            if rc != pg_sys::SPI_OK_UTILITY as i32 {
+                error!("measure_pending_peaks: EXPLAIN returned SPI code {rc}");
+            }
+            let heap = heap(); // before the plan is read into this heap
+            // SAFETY: SPI_execute just set SPI_tuptable and SPI_processed; SPI_getvalue palloc's
+            // the text of row 0, column 1 in SPI's context, which SPI_finish frees.
+            let text = unsafe {
+                let t = pg_sys::SPI_tuptable;
+                if t.is_null() || pg_sys::SPI_processed == 0 {
+                    None
+                } else {
+                    let v = pg_sys::SPI_getvalue(*(*t).vals, (*t).tupdesc, 1);
+                    (!v.is_null()).then(|| std::ffi::CStr::from_ptr(v).to_string_lossy().into_owned())
+                }
+            };
+            let plan = text.map(|s| serde_json::from_str::<serde_json::Value>(&s).unwrap_or_else(|e| panic!("{e}")));
+            (heap, plan)
+        });
+        // SAFETY: as above.
+        if unsafe { pg_sys::GetTopTransactionIdIfAny() } != xid_before {
+            error!("measure_pending_peaks: running the query assigned a transaction id; it must only read");
+        }
+        let launched = plan.as_ref().map_or(0, launched);
+        drop(plan);
+        let parts = crate::view::cached_parts(&rel);
+        let len = (!parts.is_empty()).then(|| parts.iter().map(|p| p.len as i64).sum());
+        drop(parts);
+        let workers = PARTICIPANTS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        let complete = workers.len() as i64 == launched;
+        // the scope stays the query's: what reading the plan and the lengths took isn't kept
+        PEAK.store((heap.1 as usize).max(LIVE.load(Relaxed)), Relaxed);
+        // SAFETY: this backend's pid.
+        let pid = unsafe { pg_sys::MyProcPid };
+        let mut rows = vec![(0, pid, heap.1, heap.0, len, complete)];
+        rows.extend(workers.into_iter().map(|w| (w.participant, w.pid, w.peak, w.live, w.len, complete)));
+        TableIterator::new(rows)
+    }
+
+    /// The pending rows of the capture (`generation`; `head` and `tail` as `ordinal << 16 |
+    /// offset`, -1 for the metapage's own) built as one segment, as a backend with no cache of
+    /// the index builds them: the most heap the build held at once, and what holding its segment
+    /// takes, both above what was live at the call. Incomplete (zeros) if the index is no longer
+    /// at that capture. Run it in a fresh backend (measurement builds).
+    #[pg_extern(volatile, parallel_unsafe)]
+    fn measure_single_reference(index: PgRelation, generation: i64, head: i64, tail: i64) -> TableIterator<'static, (name!(peak, i64), name!(retained, i64), name!(complete, bool))> {
+        let rel = crate::am::open_bitbm25_index(index.oid());
+        let base = LIVE.load(Relaxed);
+        let outer = PEAK.swap(base, Relaxed);
+        let seg = crate::view::single_reference(&rel, generation, head, tail);
+        let (live, peak) = (LIVE.load(Relaxed), PEAK.load(Relaxed).max(LIVE.load(Relaxed)));
+        let complete = seg.is_some();
+        drop(seg);
+        PEAK.fetch_max(outer, Relaxed); // an open scope keeps its own peak
+        let over = |n: usize| n.saturating_sub(base) as i64;
+        TableIterator::once(if complete { (over(peak), over(live), true) } else { (0, 0, false) })
+    }
+
     /// The pending list's rows in list order, from its records' heads (measurement builds).
     #[pg_extern(volatile, parallel_restricted)]
     fn measure_pending_ids(index: PgRelation) -> TableIterator<'static, (name!(ordinal, i64), name!(tid, pg_sys::ItemPointerData))> {
@@ -253,14 +376,17 @@ mod bitbm25 {
         TableIterator::once(crate::page::blocks::page_accounting(&crate::am::open_bitbm25_index(index.oid())))
     }
 
-    /// The metapage's generation and the manifest's segments, opening no segment (measurement
-    /// builds).
+    /// The metapage's generation and the manifest's segments, opening no segment, and the capture
+    /// a matched reference is identified by (R25): the metapage's incarnation (its 64 bits as an
+    /// int8) and the pending list's head and tail as `view::position_key` gives them
+    /// (measurement builds).
     #[pg_extern(volatile, parallel_restricted)]
-    fn measure_manifest_state(index: PgRelation) -> TableIterator<'static, (name!(generation, i64), name!(segments, i64))> {
+    fn measure_manifest_state(index: PgRelation) -> TableIterator<'static, (name!(generation, i64), name!(segments, i64), name!(incarnation, i64), name!(head, i64), name!(tail, i64))> {
         let rel = crate::am::open_bitbm25_index(index.oid());
         let meta = crate::page::meta::read_meta(&rel);
         let m = crate::page::manifest::read_manifest(&rel, &meta);
-        TableIterator::once((meta.generation as i64, m.segments.len() as i64))
+        let key = crate::view::position_key;
+        TableIterator::once((meta.generation as i64, m.segments.len() as i64, meta.incarnation as i64, key(meta.pending.head), key(meta.pending.tail)))
     }
 
     /// This process's inserter waits for the structure lock and their microseconds, and its

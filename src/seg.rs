@@ -1228,6 +1228,32 @@ impl Segment {
     pub(crate) fn index(&self) -> &Index {
         &self.0
     }
+
+    /// Writes the segment in its byte format (what `from_bytes` opens, and what the
+    /// `Builder::write_to` or `Merge::write_to` that made it would have written), front to back;
+    /// returns how many bytes.
+    pub fn write_to(&self, out: &mut impl Write) -> io::Result<u64> {
+        struct Counted<'a, W>(&'a mut W, u64);
+        impl<W: Write> Write for Counted<'_, W> {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                let n = self.0.write(b)?;
+                self.1 += n as u64;
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.flush()
+            }
+        }
+        let mut w = Counted(out, 0);
+        self.0.write_to(&mut w)?;
+        Ok(w.1)
+    }
+
+    /// How many bytes `write_to` writes, from the sections' lengths alone (`info().bytes` reads
+    /// every section to checksum it).
+    pub fn serialized_len(&self) -> u64 {
+        self.0.file_len()
+    }
 }
 
 /// How to build a segment.
@@ -1822,6 +1848,14 @@ impl Index {
     pub(crate) fn file_bytes(&self) -> u64 {
         let (head, parts) = self.file_parts();
         (head.len() as u64).next_multiple_of(8) + parts.iter().map(|(_, _, p)| p.len_crc().0.next_multiple_of(8)).sum::<u64>()
+    }
+
+    /// `file_bytes` without reading a section: the header's length depends only on how many
+    /// fields, columns and sections it lists.
+    pub(crate) fn file_len(&self) -> u64 {
+        let parts = self.parts();
+        let (_, crc_at) = header_layout(self.fields.len(), self.columns.len(), parts.len());
+        ((crc_at + 4).next_multiple_of(8) as u64) + parts.iter().map(|(_, _, p)| p.len().next_multiple_of(8)).sum::<u64>()
     }
 
     /// Size of the index's arrays, which is also its file size less a few hundred bytes of header.
@@ -2458,6 +2492,14 @@ enum Part<'a> {
 }
 
 impl Part<'_> {
+    fn len(&self) -> u64 {
+        match self {
+            Part::Bytes(s) => s.len() as u64,
+            Part::Owned(s) => s.len() as u64,
+            Part::File(_, len, _) | Part::Written(len, _) => *len,
+        }
+    }
+
     fn len_crc(&self) -> (u64, u32) {
         match self {
             Part::Bytes(s) => (s.len() as u64, crc32fast::hash(s)),

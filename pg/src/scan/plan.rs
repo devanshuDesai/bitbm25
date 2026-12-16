@@ -2935,6 +2935,10 @@ pub(crate) unsafe extern "C-unwind" fn explain(node: *mut pg_sys::CustomScanStat
                 if super::exec::worker_counters_missing(node) {
                     pg_sys::ExplainPropertyText(c"Worker Engine Counters".as_ptr(), c"not collected".as_ptr(), es);
                 }
+                if let Some(complete) = super::exec::pending_accounting(node) {
+                    let v = if complete { c"complete" } else { c"incomplete" };
+                    pg_sys::ExplainPropertyText(c"Pending Accounting".as_ptr(), v.as_ptr(), es);
+                }
             }
         }
     }

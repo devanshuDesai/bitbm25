@@ -823,6 +823,71 @@ mod bitbm25 {
         drop(guard);
     }
 
+    /// This backend's pending parts of the index, oldest first: each part's rows, its cached
+    /// serialized length, and the length `Segment::write_to` actually writes (Task 4, R20).
+    #[pg_extern]
+    fn test_pending_parts(index: pg_sys::Oid) -> TableIterator<'static, (name!(rows, i64), name!(cached_len, i64), name!(actual_len, i64))> {
+        let rel = open(index);
+        let parts = crate::view::cached_parts(&rel);
+        TableIterator::new(
+            parts
+                .into_iter()
+                .map(|p| {
+                    let mut out = Vec::new();
+                    p.segment.write_to(&mut out).expect("writing to memory");
+                    (p.rows as i64, p.len as i64, out.len() as i64)
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// C2: this backend's next parallel scans' workers wait on a DSM condition variable before
+    /// reporting their counters, until the leader's shutdown (which snapshots its accounting
+    /// first) releases them.
+    #[pg_extern]
+    fn test_hold_worker_report(hold: bool) {
+        crate::mutations::require_superuser("test_hold_worker_report");
+        crate::mutations::mark("bitbm25-mutation:test_hold_worker_report");
+        crate::scan::exec::parallel::TEST_HOLD_REPORT.store(hold, Relaxed);
+    }
+
+    /// The pending list's pages in list order (C4): each page's ordinal (its stamp's), block, and
+    /// its data's length in bytes (`pd_lower` less the header: a position's offset).
+    #[pg_extern]
+    fn test_pending_pages(index: pg_sys::Oid) -> TableIterator<'static, (name!(ordinal, i64), name!(block, i64), name!(lower, i32))> {
+        let rel = open(index);
+        let p = crate::page::meta::read_meta(&rel).pending;
+        let mut out = Vec::new();
+        let mut block = p.head.block;
+        while block != 0 && block != pg_sys::InvalidBlockNumber {
+            let b = crate::page::Buf::read(rel.as_ptr(), block, pg_sys::BUFFER_LOCK_SHARE);
+            // SAFETY: a locked page of the list.
+            let (stamp, len) = unsafe { (crate::page::stamp::get(b.page()).expect("a pending page's stamp"), crate::page::page_data(b.page()).len()) };
+            out.push((i64::from(stamp.ordinal), i64::from(block), len as i32));
+            if block == p.tail.block {
+                break;
+            }
+            block = stamp.next;
+        }
+        TableIterator::new(out)
+    }
+
+    /// The TIDs this backend's last pending read decoded, before any heap check (C4): a parallel
+    /// leader's are its last worker report's when one reported.
+    #[pg_extern]
+    fn test_last_pending_tids() -> Vec<pg_sys::ItemPointerData> {
+        crate::pending::last_tids()
+    }
+
+    /// Sets parallel worker `n`'s release flag (I6): a worker paused by `bitbm25.test_pause_worker`
+    /// at `bitbm25.test_pending_target_block` goes on once its point is woken and this is set.
+    #[pg_extern]
+    fn test_release_worker(n: i32) {
+        crate::mutations::require_superuser("test_release_worker");
+        let n = usize::try_from(n).ok().filter(|&n| (1..crate::mutations::RELEASE_SLOTS).contains(&n)).unwrap_or_else(|| panic!("a parallel worker's number is 1 to {}: {n}", crate::mutations::RELEASE_SLOTS - 1));
+        crate::mutations::release_worker(n);
+    }
+
     /// 'ok' when both indexes give every query the same hits and score bits (`test_search_bits`,
     /// 10,000 hits); else the first difference.
     #[pg_extern]

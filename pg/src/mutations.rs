@@ -17,6 +17,10 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_validity_blocks",
     "bitbm25-mutation:test_skip_completion_check",
     "bitbm25-mutation:test_reference_leave_one_out",
+    "bitbm25-mutation:test_pending_alloc_blocks",
+    "bitbm25-mutation:test_pending_target_block",
+    "bitbm25-mutation:test_pause_worker",
+    "bitbm25-mutation:test_hold_worker_report",
     // SQL functions that change an index's pages
     "bitbm25-mutation:test_rewrite_pending_body",
     "bitbm25-mutation:test_append_head",
@@ -54,7 +58,46 @@ pub(crate) static TEST_SKIP_COMPLETION_CHECK: GucSetting<bool> = GucSetting::<bo
 /// list's first row out (its positive control).
 pub(crate) static TEST_REFERENCE_LEAVE_ONE_OUT: GucSetting<bool> = GucSetting::<bool>::new(false);
 
+/// `bitbm25.test_pending_alloc_blocks`: blocks `link` takes, in order, for new pending pages,
+/// comma-separated; each must be free ('': the allocator's choice).
+pub(crate) static TEST_PENDING_ALLOC_BLOCKS: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+/// `bitbm25.test_pending_target_block`: the pending page before whose read the process
+/// `bitbm25.test_pause_worker` names runs `bitbm25-pending-before-page` (0: none).
+pub(crate) static TEST_PENDING_TARGET_BLOCK: GucSetting<i32> = GucSetting::<i32>::new(0);
+/// `bitbm25.test_pause_worker`: which process pauses at the target block: 0 any, n parallel
+/// worker n (which then also waits for `test_release_worker(n)`). Set before the query starts,
+/// so the leader serializes it to its workers.
+pub(crate) static TEST_PAUSE_WORKER: GucSetting<i32> = GucSetting::<i32>::new(0);
+
 pub(crate) fn register_gucs() {
+    GucRegistry::define_string_guc(
+        c"bitbm25.test_pending_alloc_blocks",
+        c"Test builds: blocks new pending pages take, in order.",
+        c"Comma-separated block numbers, each free when taken. Empty: the allocator's choice.",
+        &TEST_PENDING_ALLOC_BLOCKS,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"bitbm25.test_pending_target_block",
+        c"Test builds: the pending page before whose read a process pauses.",
+        c"0: none. The point bitbm25-pending-before-page runs there.",
+        &TEST_PENDING_TARGET_BLOCK,
+        0,
+        i32::MAX,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"bitbm25.test_pause_worker",
+        c"Test builds: which process pauses at bitbm25.test_pending_target_block.",
+        c"0: any; n: parallel worker n, which then waits for bitbm25.test_release_worker(n).",
+        &TEST_PAUSE_WORKER,
+        0,
+        RELEASE_SLOTS as i32 - 1,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
     GucRegistry::define_int_guc(
         c"bitbm25.test_body_limit",
         c"Test builds: the longest pending record body, in bytes.",
@@ -131,5 +174,73 @@ pub(crate) fn require_superuser(what: &str) {
         crate::diag::Diag::new("permission-denied", PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE, format!("{what} changes an index's pages: only a superuser may call it"))
             .hint("Call it as a superuser (test builds only).")
             .raise();
+    }
+}
+
+/// Release flags for paused parallel workers, by worker number (`test_release_worker`), in a
+/// test-only named DSM segment (Postgres's DSM registry, 17+).
+pub(crate) const RELEASE_SLOTS: usize = 64;
+
+#[repr(C)]
+struct ReleaseFlags {
+    cv: pg_sys::ConditionVariable,
+    flags: [std::sync::atomic::AtomicU32; RELEASE_SLOTS],
+}
+
+unsafe extern "C-unwind" fn init_release(ptr: *mut std::ffi::c_void) {
+    // SAFETY: the new segment, `size_of::<ReleaseFlags>()` bytes, ours to initialize.
+    unsafe {
+        std::ptr::write_bytes(ptr.cast::<u8>(), 0, std::mem::size_of::<ReleaseFlags>());
+        pg_sys::ConditionVariableInit(&raw mut (*ptr.cast::<ReleaseFlags>()).cv);
+    }
+}
+
+fn release_flags() -> *mut ReleaseFlags {
+    let mut found = false;
+    // SAFETY: a named segment of this size, initialized once by `init_release`.
+    unsafe { pg_sys::GetNamedDSMSegment(c"pg_bitbm25 test worker release".as_ptr(), std::mem::size_of::<ReleaseFlags>(), Some(init_release), &mut found).cast() }
+}
+
+/// `test_release_worker(n)`: worker n's release flag set, its waiters woken.
+pub(crate) fn release_worker(n: usize) {
+    let f = release_flags();
+    // SAFETY: the mapped segment.
+    unsafe {
+        (*f).flags[n].store(1, std::sync::atomic::Ordering::Release);
+        pg_sys::ConditionVariableBroadcast(&raw mut (*f).cv);
+    }
+}
+
+/// Waits for worker n's release flag, then clears it.
+fn wait_for_release(n: usize) {
+    let f = release_flags();
+    // SAFETY: the mapped segment; the sleep takes interrupts.
+    unsafe {
+        while (*f).flags[n].swap(0, std::sync::atomic::Ordering::AcqRel) == 0 {
+            pg_sys::ConditionVariableSleep(&raw mut (*f).cv, pg_sys::PG_WAIT_EXTENSION);
+        }
+        pg_sys::ConditionVariableCancelSleep();
+    }
+}
+
+/// Before a pending page is read: the point `bitbm25-pending-before-page` when `block` is
+/// `bitbm25.test_pending_target_block` and this process is the one `bitbm25.test_pause_worker`
+/// names; a parallel worker named then waits for its release flag too.
+pub(crate) fn before_pending_page(block: pg_sys::BlockNumber) {
+    let target = TEST_PENDING_TARGET_BLOCK.get();
+    if target == 0 || block != target as u32 {
+        return;
+    }
+    mark("bitbm25-mutation:test_pending_target_block");
+    let who = TEST_PAUSE_WORKER.get();
+    // SAFETY: a plain read of this process's parallel worker number (-1: not a worker).
+    let worker = unsafe { pg_sys::ParallelWorkerNumber } + 1;
+    if who != 0 && who != worker {
+        return;
+    }
+    crate::inject::injection_point(c"bitbm25-pending-before-page");
+    if who != 0 {
+        mark("bitbm25-mutation:test_pause_worker");
+        wait_for_release(who as usize);
     }
 }

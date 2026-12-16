@@ -77,18 +77,6 @@ pub(crate) fn pd_batch(from: i32) {
     Spi::run(&format!("INSERT INTO pd SELECT g, 'w' || g % 100 || ' w' || g * 3 % 100 || ' z' || g % 7 FROM generate_series({from}, {}) g", from + 49)).unwrap();
 }
 
-/// Twenty queries' (id, score bits) on `table`, every match best first.
-pub(crate) fn pd_answers(table: &str) -> Vec<Vec<(i32, Option<u32>)>> {
-    (0..20).map(|k| rows(&format!("SELECT id, bitbm25.score(ctid) FROM {table} WHERE body ==> 'w{} OR z{}' ORDER BY bitbm25.score(ctid) DESC, id", k * 5, k % 7))).collect()
-}
-
-/// pd's answers equal a freshly built index's over a copy of it.
-pub(crate) fn pd_equals_fresh() {
-    let got = pd_answers("pd");
-    Spi::run("DROP TABLE IF EXISTS pd2; CREATE TABLE pd2 AS SELECT * FROM pd; CREATE INDEX pd2_idx ON pd2 USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
-    assert_eq!(got, pd_answers("pd2"));
-}
-
 /// Each query's answer over `index`'s view equals the exactness reference's
 /// (`bitbm25.test_reference_check`): the view's own parts with its pending rows built afresh, under
 /// the descriptor and metapage it captured. Panics with the first difference.

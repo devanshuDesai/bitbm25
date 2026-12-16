@@ -14,7 +14,7 @@ use super::{engine_pred, first_refill, raise_engine, EngineAt, HostCounters, Inn
 use crate::descriptor::Descriptor;
 use crate::page::manifest::{entries_from_bytes, entries_to_bytes};
 use crate::page::meta::{PendingPos, PendingRef};
-use crate::view::{PendingSource, View};
+use crate::view::{PendingPart, PendingSource, View};
 
 /// Tests: the leader writes no shared state, as with no DSA area (no DSM segment, so no workers).
 #[cfg(any(test, feature = "pg_test"))]
@@ -49,17 +49,16 @@ pub(super) struct Shared {
     lock: AtomicU32,
     threshold_len: u32,
     threshold: [u8; THRESHOLD_BYTES],
-    /// The parts: the entries' segments, then the pending part when `pending_kind` isn't 0 (1: its
-    /// bytes, in `pending`; 2: built by its claimant from the entries `pending_ref` bounds).
+    /// The parts (C2): the entries' segments, then by `pending_kind` 0: none; 1: the leader's
+    /// pending parts, framed in `pending` (`frame_parts`), one claim each; 2: one claim, for the
+    /// one logical segment every participant that needs it builds from the leader's range
+    /// (`pending_ref`), under its capture.
     nparts: u32,
     pending_kind: u32,
-    incarnation: u64,
-    generation: u64,
-    /// The leader's view's metapage `blocks`: no participant's walk reads at or past it.
-    blocks: u32,
-    /// Whether the leader's reading began in recovery (R16: a claimant checks its range as the
-    /// leader's capture says, and as its own start does).
-    began_in_recovery: bool,
+    /// The leader's capture: its metapage's incarnation, generation and `blocks` (no
+    /// participant's walk reads at or past them), and whether its reading began in recovery (R16:
+    /// a participant checks its reads as the leader's capture says, and as its own start does).
+    pending_capture: crate::pending::Capture,
     /// The leader's `Descriptor::encode`: a concurrent insert may publish a newer descriptor,
     /// which no participant reads.
     desc: Blob,
@@ -72,9 +71,40 @@ pub(super) struct Shared {
     /// The columns some part saw a value not of their kind in (u16 each), for a typed jsonb filter.
     impure: Blob,
     pending_ref: [u8; 40],
-    /// The workers' `HostCounters`, summed over the executions (`to_counters`).
-    counters: [AtomicU64; 12],
+    /// The workers' `HostCounters` over the executions (`to_counters`): sums, the peak by max.
+    counters: [AtomicU64; COUNTERS],
+    /// Tests (`test_hold_worker_report`): 1 while workers wait for `release` before reporting
+    /// their counters, on `report_cv`.
+    hold: AtomicU32,
+    release: AtomicU32,
+    report_cv: pg_sys::ConditionVariable,
+    /// Tests: a worker's last pending build's TIDs (`test_last_pending_tids`), 6 bytes each.
+    #[cfg(any(feature = "pg_test", feature = "injection_points"))]
+    tids: Blob,
+    #[cfg(any(feature = "pg_test", feature = "injection_points"))]
+    tids_ready: AtomicU32,
+    /// Measurement builds: each worker's heap, by worker number (`measure_pending_peaks`).
+    #[cfg(feature = "measure")]
+    heaps: [crate::measure::WorkerHeap; HEAP_SLOTS],
+    #[cfg(feature = "measure")]
+    heaps_ready: [AtomicU32; HEAP_SLOTS],
 }
+
+#[cfg(feature = "measure")]
+const HEAP_SLOTS: usize = 64;
+
+const COUNTERS: usize = 18;
+/// `pending_peak`'s place among the counters: combined by max.
+const PEAK_AT: usize = 16;
+
+/// Tests: the next parallel scan's workers hold their counters until the leader's shutdown
+/// releases them (`test_hold_worker_report`).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) static TEST_HOLD_REPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tests: the shipping kind the last parallel scan's leader chose (C2).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) static LAST_KIND: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The shared threshold (spec §3): a tuple of at most 1 kB under a spinlock, held only while it is
 /// copied. The DSM chunk outlives every cursor holding it: the scan's state, which owns the
@@ -186,22 +216,128 @@ fn ref_from_bytes(b: &[u8; 40]) -> PendingRef {
     PendingRef { head: pos(0), tail: pos(10), rows: u64_at(20), bytes: u64_at(28) }
 }
 
-fn to_counters(c: &HostCounters) -> [u64; 12] {
+fn to_counters(c: &HostCounters) -> [u64; COUNTERS] {
     let e = &c.engine;
-    [c.heap_fetches, c.heap_pages, c.cache_mapped, c.cache_built, c.pending_rows, e.segments, e.segments_pruned, e.blocks_scored, e.blocks_skipped_by_bound, e.blocks_skipped_by_filter, e.rows_scored, e.searches]
+    [
+        c.heap_fetches,
+        c.heap_pages,
+        c.cache_mapped,
+        c.cache_built,
+        c.pending_rows,
+        e.segments,
+        e.segments_pruned,
+        e.blocks_scored,
+        e.blocks_skipped_by_bound,
+        e.blocks_skipped_by_filter,
+        e.rows_scored,
+        e.searches,
+        c.pending_prepared,
+        c.pending_built,
+        c.pending_claims,
+        c.pending_bytes,
+        c.pending_peak,
+        c.pending_rewritten,
+    ]
 }
 
-fn from_counters(a: [u64; 12]) -> HostCounters {
+fn from_counters(a: [u64; COUNTERS]) -> HostCounters {
     let mut e = bitbm25::ScanCounters::default();
     (e.segments, e.segments_pruned, e.blocks_scored, e.blocks_skipped_by_bound) = (a[5], a[6], a[7], a[8]);
     (e.blocks_skipped_by_filter, e.rows_scored, e.searches) = (a[9], a[10], a[11]);
-    HostCounters { heap_fetches: a[0], heap_pages: a[1], cache_mapped: a[2], cache_built: a[3], pending_rows: a[4], engine: e }
+    HostCounters {
+        heap_fetches: a[0],
+        heap_pages: a[1],
+        cache_mapped: a[2],
+        cache_built: a[3],
+        pending_rows: a[4],
+        engine: e,
+        pending_prepared: a[12],
+        pending_built: a[13],
+        pending_claims: a[14],
+        pending_bytes: a[15],
+        pending_peak: a[PEAK_AT],
+        pending_rewritten: a[17],
+    }
 }
 
-/// `a` with `b` added.
+/// `a` with `b` added: every count summed, the peaks' max.
 pub(super) fn add_counters(a: HostCounters, b: &HostCounters) -> HostCounters {
     let (x, y) = (to_counters(&a), to_counters(b));
-    from_counters(std::array::from_fn(|i| x[i] + y[i]))
+    from_counters(std::array::from_fn(|i| if i == PEAK_AT { x[i].max(y[i]) } else { x[i] + y[i] }))
+}
+
+/// Kind 1's frame of `parts` (C2): a u32 count, then per part its range's positions (10 bytes
+/// each: block, ordinal, offset), its rows and its serialized length (u64 each), then its bytes.
+/// Its length, from the parts' cached lengths, before anything is written.
+fn frame_len(parts: &[PendingPart]) -> u64 {
+    4 + parts.iter().map(|p| 36 + p.len).sum::<u64>()
+}
+
+fn put_pos(out: &mut Vec<u8>, p: PendingPos) {
+    out.extend_from_slice(&p.block.to_le_bytes());
+    out.extend_from_slice(&p.ordinal.to_le_bytes());
+    out.extend_from_slice(&p.offset.to_le_bytes());
+}
+
+/// Writes `parts`' frame into `out`, which holds exactly `frame_len(parts)` bytes; an internal
+/// error if a part's bytes aren't its cached length.
+fn frame_parts(parts: &[PendingPart], out: &mut [u8]) {
+    let mut w = &mut out[..];
+    let mut head = Vec::with_capacity(36);
+    let put = |w: &mut &mut [u8], b: &[u8]| std::io::Write::write_all(w, b).unwrap_or_else(|_| frame_error("the frame overruns its cached length"));
+    put(&mut w, &(parts.len() as u32).to_le_bytes());
+    for p in parts {
+        head.clear();
+        put_pos(&mut head, p.from);
+        put_pos(&mut head, p.to);
+        head.extend_from_slice(&p.rows.to_le_bytes());
+        head.extend_from_slice(&p.len.to_le_bytes());
+        put(&mut w, &head);
+        let before = w.len();
+        let n = p.segment.write_to(&mut w).unwrap_or_else(|_| frame_error("a part's bytes overrun its cached length"));
+        if n != p.len || before - w.len() != p.len as usize {
+            frame_error("a part's bytes differ from its cached length");
+        }
+    }
+    if !w.is_empty() {
+        frame_error("the frame is shorter than its cached length");
+    }
+}
+
+fn frame_error(what: &str) -> ! {
+    crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("bitbm25: a parallel scan's pending frame: {what}")).raise()
+}
+
+/// The parts in a frame the leader wrote, checked to run contiguously from its head to its tail
+/// (C2): an internal error otherwise.
+fn parts_of_frame(b: &[u8], head: PendingPos, tail: PendingPos) -> Vec<PendingPart> {
+    let mut r = b;
+    let mut take = |n: usize| -> &[u8] {
+        let Some((x, rest)) = r.split_at_checked(n) else { frame_error("it is cut short") };
+        r = rest;
+        x
+    };
+    let u16_of = |b: &[u8]| u16::from_le_bytes(b.try_into().unwrap());
+    let u32_of = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+    let u64_of = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
+    let count = u32_of(take(4));
+    let mut parts = Vec::with_capacity(count.min(1 << 16) as usize);
+    let mut at = head;
+    for _ in 0..count {
+        let h = take(36);
+        let pos = |i: usize| PendingPos { block: u32_of(&h[i..i + 4]), ordinal: u32_of(&h[i + 4..i + 8]), offset: u16_of(&h[i + 8..i + 10]) };
+        let (from, to, rows, len) = (pos(0), pos(10), u64_of(&h[20..28]), u64_of(&h[28..36]));
+        if from != at {
+            frame_error(&format!("a part starts at {from:?}, not where the last ended ({at:?})"));
+        }
+        let bytes = take(usize::try_from(len).unwrap_or_else(|_| frame_error("a part's length")));
+        parts.push(PendingPart { from, to, rows, len, segment: crate::view::segment_from_bytes(bytes) });
+        at = to;
+    }
+    if at != tail || !r.is_empty() {
+        frame_error(&format!("its parts end at {at:?}, the leader's tail is {tail:?}"));
+    }
+    parts
 }
 
 /// This execution's part searches: what every part's is built from.
@@ -221,12 +357,12 @@ pub(super) struct Parallel {
     /// The leader's parallel context (its launched workers, read at shutdown); null in a worker.
     pcxt: *mut pg_sys::ParallelContext,
     /// The leader's descriptor, and its view as the participants read it, opened once (a
-    /// matcher's only when it rescores): its segments by their entries, the pending part from
-    /// bytes (or none yet: `pending`).
+    /// matcher's only when it rescores): its segments by their entries, and under kind 1 the
+    /// leader's pending parts (a worker's from the frame).
     desc: Option<Arc<Descriptor>>,
     view: Option<View>,
-    /// The pending part built from the entries (`pending_kind` 2), once claimed or rescored.
-    pending: Option<bitbm25::Segment>,
+    /// Kind 2's logical segment, built here at most once: when claimed or rescored.
+    pending: Option<PendingPart>,
     impure: BTreeSet<u16>,
     stats: CollectionStats,
     exec: Option<PartExec>,
@@ -280,27 +416,47 @@ impl Parallel {
         }
     }
 
-    /// Part `i`: an entry's segment, or the pending part (built here when it comes as entries).
-    fn part(&mut self, rel: &PgRelation, i: u32) -> Part {
-        let view = self.view.as_ref().expect("a participant's view");
-        if let Some(p) = view.parts.get(i as usize) {
-            return p.clone();
-        }
-        if let Some(s) = view.pending.first() {
-            return Part::new(s.clone(), None);
-        }
-        let seg = self.pending.get_or_insert_with(|| {
-            // SAFETY: the chunk, attached while the scan runs.
-            let r = ref_from_bytes(unsafe { &(*self.shared).pending_ref });
-            crate::view::pending_from_entries(rel, &r, &view.desc, view.capture)
-        });
-        Part::new(seg.clone(), None)
+    fn kind(&self) -> u32 {
+        // SAFETY: the chunk, attached while the scan runs.
+        unsafe { (*self.shared).pending_kind }
     }
 
-    fn all_parts(&mut self, rel: &PgRelation) -> Vec<Part> {
+    /// Part `i` (C2): an entry's segment; under kind 1 the leader's pending part i − entries;
+    /// under kind 2 (i = entries only) the logical segment, built here the first time (counted
+    /// on `counting`). Its rows too when it is a pending part.
+    fn part(&mut self, rel: &PgRelation, i: u32, counting: Option<&super::Counting>) -> (Part, Option<u64>) {
+        let view = self.view.as_ref().expect("a participant's view");
+        let entries = view.parts.len();
+        let i = i as usize;
+        if let Some(p) = view.parts.get(i) {
+            return (p.clone(), None);
+        }
+        let pending = match self.kind() {
+            1 => view.pending.get(i - entries),
+            2 if i == entries => {
+                if self.pending.is_none() {
+                    // SAFETY: the chunk, attached while the scan runs.
+                    let r = ref_from_bytes(unsafe { &(*self.shared).pending_ref });
+                    let built = crate::view::pending_from_entries(rel, &r, &view.desc, view.capture);
+                    if let Some(c) = counting {
+                        c.pending_held(built.len, 1);
+                    }
+                    self.pending = Some(built);
+                }
+                self.pending.as_ref()
+            }
+            _ => None,
+        };
+        let Some(p) = pending else {
+            crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("bitbm25: a parallel scan claimed part {i} of kind {}, past its parts", self.kind())).raise()
+        };
+        (Part::new(p.segment.clone(), None), Some(p.rows))
+    }
+
+    fn all_parts(&mut self, rel: &PgRelation, counting: Option<&super::Counting>) -> Vec<Part> {
         // SAFETY: the chunk, attached while the scan runs.
         let n = unsafe { (*self.shared).nparts };
-        (0..n).map(|i| self.part(rel, i)).collect()
+        (0..n).map(|i| self.part(rel, i, counting).0).collect()
     }
 }
 
@@ -351,7 +507,16 @@ pub(super) unsafe extern "C-unwind" fn init_dsm(node: *mut pg_sys::CustomScanSta
         if area.is_null() {
             return;
         }
+        // counted from here on an instrumented node: the leader's preparation is its view's
+        if inner.counting.is_none() && !(*node).ss.ps.instrument.is_null() {
+            inner.counting = Some(Box::default());
+        }
         let mut par = Parallel::new(sh, area, pcxt);
+        pg_sys::ConditionVariableInit(&raw mut (*sh).report_cv);
+        #[cfg(any(feature = "pg_test", feature = "injection_points"))]
+        if TEST_HOLD_REPORT.load(Relaxed) {
+            (*sh).hold.store(1, Relaxed);
+        }
         publish(inner, &mut par);
         if matcher(inner) {
             pg_sys::table_parallelscan_initialize(inner.heap, pscan_of(sh), (*inner.estate).es_snapshot);
@@ -362,49 +527,56 @@ pub(super) unsafe extern "C-unwind" fn init_dsm(node: *mut pg_sys::CustomScanSta
     }
 }
 
-/// The leader's view by its entries, the pending part (bytes when they fit
-/// `parallel_pending_bytes`, else the entries' range), the impure columns, the values and the
-/// statistics over every part.
+/// The leader's view by its entries, its pending parts (C2: kind 1, framed, when they're needed
+/// and their frame fits `parallel_pending_bytes`; else kind 2, the range; kind 0 when the list is
+/// empty or nothing reads the parts), the impure columns, the values and the statistics over
+/// every part.
 unsafe fn publish(inner: &mut Inner, par: &mut Parallel) {
     // SAFETY: the scan's open index; the chunk and area `par` holds.
     unsafe {
         let rel = PgRelation::from_pg(inner.index);
+        let prepared = crate::view::prepared_mark();
         let full = crate::view::open_view(&rel);
+        if let Some(c) = &inner.counting {
+            c.prepared_since(prepared);
+            c.pending_held(full.pending_bytes(), 0);
+        }
         let desc = full.desc.clone();
         let (head, tail) = full.pending_at;
-        let r = PendingRef { head, tail, rows: full.pending.iter().map(|s| s.info().rows).sum(), bytes: 0 };
-        let cap = crate::scale::PARALLEL_PENDING_BYTES.get().max(0) as usize;
+        let r = PendingRef { head, tail, rows: full.pending_rows(), bytes: 0 };
+        let cap = crate::scale::PARALLEL_PENDING_BYTES.get().max(0) as u64;
         // a matcher reads the parts only to rescore (its rows are the heap's)
         let parts = !matcher(inner) || inner.private.scores.needs_execution();
-        let mut bytes = Vec::new();
-        let kind = if head == tail {
-            0
-        } else if cap == 0 || !parts {
-            2
-        } else {
-            bytes = crate::view::pending_bytes(&rel, &r, &desc, full.capture);
-            match bytes.len() {
-                0 => 0,
-                n if n <= cap => 1,
-                _ => 2,
-            }
+        let framed = frame_len(&full.pending);
+        let kind = match (head == tail || !parts, framed <= cap) {
+            (true, _) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
         };
-        if kind != 1 {
-            bytes = Vec::new();
-        }
+        #[cfg(any(test, feature = "pg_test"))]
+        LAST_KIND.store(kind, Relaxed);
         let sh = par.shared;
         (*sh).desc = par.put(&desc.encode());
         (*sh).entries = par.put(&entries_to_bytes(&full.entries));
-        (*sh).pending = par.put(&bytes);
+        if kind == 1 {
+            // DSA allocation (raises past MaxAllocSize, which the cap keeps the frame under)
+            let at = pg_sys::dsa_allocate_extended(par.area, framed as usize, 0);
+            frame_parts(&full.pending, std::slice::from_raw_parts_mut(pg_sys::dsa_get_address(par.area, at).cast::<u8>(), framed as usize));
+            (*sh).pending = Blob { at, len: framed };
+        }
         (*sh).pending_ref = ref_to_bytes(&r);
         (*sh).pending_kind = kind;
-        (*sh).nparts = full.entries.len() as u32 + (kind != 0) as u32;
-        ((*sh).incarnation, (*sh).generation, (*sh).blocks) = (full.incarnation, full.generation, full.capture.blocks);
-        (*sh).began_in_recovery = full.capture.began_in_recovery;
+        let pending_parts = match kind {
+            1 => full.pending.len() as u32,
+            2 => 1,
+            _ => 0,
+        };
+        (*sh).nparts = full.entries.len() as u32 + pending_parts;
+        (*sh).pending_capture = full.capture;
         par.impure = if inner.private.tree.pred.has_json_typed_filter() { full.impure() } else { BTreeSet::new() };
         let impure: Vec<u8> = par.impure.iter().flat_map(|c| c.to_le_bytes()).collect();
         (*sh).impure = par.put(&impure);
-        let source = if kind == 1 { PendingSource::Bytes(&bytes) } else { PendingSource::None };
+        let source = if kind == 1 { PendingSource::Parts(full.pending.clone()) } else { PendingSource::None };
         par.view = Some(crate::view::open_entries(&rel, full.capture, desc.clone(), full.entries.clone(), source));
         par.desc = Some(desc);
         par.full = Some(full);
@@ -442,6 +614,9 @@ pub(super) unsafe extern "C-unwind" fn reinit_dsm(node: *mut pg_sys::CustomScanS
         let sh = par.shared;
         (*sh).parts_next.store(0, Relaxed);
         (*sh).launched_done.store(0, Relaxed);
+        (*sh).release.store(0, Relaxed);
+        #[cfg(feature = "measure")]
+        (*sh).heaps_ready.iter().for_each(|r| r.store(0, Relaxed));
         DsmThreshold(sh).clear();
         if matcher(inner) {
             let heap = inner.heap;
@@ -472,9 +647,11 @@ pub(super) unsafe extern "C-unwind" fn init_worker(node: *mut pg_sys::CustomScan
     }
 }
 
-/// A worker adds its counters to the sums; the leader takes the sums if every launched worker
-/// has (the Gather shuts its child down before it waits for its workers, which may still run
-/// under a LIMIT).
+/// A worker adds its counters to the sums (its peak by max); the leader takes the sums if every
+/// launched worker has (the Gather shuts its child down before it waits for its workers, which
+/// may still run under a LIMIT): "Pending Accounting: complete", else incomplete. The leader's
+/// snapshot is taken before it releases any worker held by `test_hold_worker_report`, so nothing
+/// waits on a release issued after the statement returns.
 #[pg_guard]
 pub(super) unsafe extern "C-unwind" fn shutdown(node: *mut pg_sys::CustomScanState) {
     // SAFETY: our node; the chunk, attached until the Gather's own shutdown.
@@ -486,18 +663,80 @@ pub(super) unsafe extern "C-unwind" fn shutdown(node: *mut pg_sys::CustomScanSta
             return;
         }
         if par.pcxt.is_null() {
+            #[cfg(any(feature = "pg_test", feature = "injection_points"))]
+            report_tids(sh, par.area);
+            while (*sh).hold.load(Acquire) == 1 && (*sh).release.load(Acquire) == 0 {
+                pg_sys::ConditionVariableSleep(&raw mut (*sh).report_cv, pg_sys::PG_WAIT_EXTENSION);
+            }
+            pg_sys::ConditionVariableCancelSleep();
             if let Some(c) = &inner.counting {
-                for (a, v) in (*sh).counters.iter().zip(to_counters(&c.read())) {
-                    a.fetch_add(v, Relaxed);
+                for (i, (a, v)) in (*sh).counters.iter().zip(to_counters(&c.read())).enumerate() {
+                    if i == PEAK_AT {
+                        a.fetch_max(v, Relaxed);
+                    } else {
+                        a.fetch_add(v, Relaxed);
+                    }
                 }
+            }
+            #[cfg(feature = "measure")]
+            if let Ok(n) = usize::try_from(pg_sys::ParallelWorkerNumber).map_err(drop).and_then(|n| if n < HEAP_SLOTS { Ok(n) } else { Err(()) }) {
+                let len = par.view.as_ref().map_or(0, View::pending_bytes) + par.pending.as_ref().map_or(0, |p| p.len);
+                (*sh).heaps[n] = crate::measure::worker_heap(n as i32 + 1, (len > 0).then_some(len as i64));
+                (*sh).heaps_ready[n].store(1, Release);
             }
             (*sh).launched_done.fetch_add(1, Release);
         } else {
             let launched = (*par.pcxt).nworkers_launched.max(0) as u32;
             let all = (*sh).launched_done.load(Acquire) == launched;
             par.workers = Some(all.then(|| from_counters(std::array::from_fn(|i| (*sh).counters[i].load(Relaxed)))));
+            #[cfg(any(feature = "pg_test", feature = "injection_points"))]
+            take_tids(sh, par.area);
+            #[cfg(feature = "measure")]
+            crate::measure::took_workers((0..HEAP_SLOTS).filter(|&n| (*sh).heaps_ready[n].load(Acquire) == 1).map(|n| (*sh).heaps[n]));
+            (*sh).release.store(1, Release);
+            pg_sys::ConditionVariableBroadcast(&raw mut (*sh).report_cv);
         }
     }
+}
+
+/// Tests: a worker's last pending build's TIDs into the chunk, for its leader
+/// (`test_last_pending_tids`).
+#[cfg(any(feature = "pg_test", feature = "injection_points"))]
+unsafe fn report_tids(sh: *mut Shared, area: *mut pg_sys::dsa_area) {
+    let tids = crate::pending::last_tids();
+    if tids.is_empty() || (*sh).tids_ready.compare_exchange(0, 2, Acquire, Relaxed).is_err() {
+        return;
+    }
+    let b: Vec<u8> = tids.iter().flat_map(|t| [t.ip_blkid.bi_hi.to_le_bytes(), t.ip_blkid.bi_lo.to_le_bytes(), t.ip_posid.to_le_bytes()].concat()).collect();
+    // SAFETY: the query's DSA area, attached in the worker.
+    unsafe {
+        let at = pg_sys::dsa_allocate_extended(area, b.len(), 0);
+        std::ptr::copy_nonoverlapping(b.as_ptr(), pg_sys::dsa_get_address(area, at).cast::<u8>(), b.len());
+        (*sh).tids = Blob { at, len: b.len() as u64 };
+    }
+    (*sh).tids_ready.store(1, Release);
+}
+
+/// Tests: the leader takes a worker's reported TIDs as its own last pending build's.
+#[cfg(any(feature = "pg_test", feature = "injection_points"))]
+unsafe fn take_tids(sh: *mut Shared, area: *mut pg_sys::dsa_area) {
+    if (*sh).tids_ready.load(Acquire) != 1 {
+        return;
+    }
+    let b = (*sh).tids;
+    // SAFETY: bytes `report_tids` wrote in the query's DSA area.
+    let bytes = unsafe { std::slice::from_raw_parts(pg_sys::dsa_get_address(area, b.at).cast::<u8>(), b.len as usize) };
+    let tids = bytes
+        .chunks_exact(6)
+        .map(|c| {
+            let mut t = pg_sys::ItemPointerData::default();
+            t.ip_blkid.bi_hi = u16::from_le_bytes([c[0], c[1]]);
+            t.ip_blkid.bi_lo = u16::from_le_bytes([c[2], c[3]]);
+            t.ip_posid = u16::from_le_bytes([c[4], c[5]]);
+            t
+        })
+        .collect();
+    crate::pending::set_last_tids(tids);
 }
 
 /// Starts a participant's execution: the leader's view (a worker's opened from the DSA once),
@@ -525,10 +764,19 @@ pub(super) unsafe fn start(inner: &mut Inner) {
         let desc = par.desc.clone().unwrap();
         if par.view.is_none() && (!matcher || rescores) {
             let entries = entries_from_bytes(par.get((*sh).entries));
-            let source = if (*sh).pending_kind == 1 { PendingSource::Bytes(par.get((*sh).pending)) } else { PendingSource::None };
-            // the leader's metapage, and whether its reading or this participant's began in recovery
-            let began_in_recovery = (*sh).began_in_recovery || pg_sys::RecoveryInProgress();
-            let capture = crate::pending::Capture { incarnation: (*sh).incarnation, generation: (*sh).generation, blocks: (*sh).blocks, began_in_recovery };
+            let source = if (*sh).pending_kind == 1 {
+                let r = ref_from_bytes(&(*sh).pending_ref);
+                let parts = parts_of_frame(par.get((*sh).pending), r.head, r.tail);
+                if let Some(c) = &inner.counting {
+                    c.pending_held(parts.iter().map(|p| p.len).sum(), 0);
+                }
+                PendingSource::Parts(parts)
+            } else {
+                PendingSource::None
+            };
+            // the leader's capture, and whether its reading or this participant's began in recovery
+            let mut capture = (*sh).pending_capture;
+            capture.began_in_recovery |= pg_sys::RecoveryInProgress();
             par.view = Some(crate::view::open_entries(&rel, capture, desc.clone(), entries, source));
         }
         inner.values();
@@ -554,7 +802,7 @@ pub(super) unsafe fn start(inner: &mut Inner) {
             }
             // the policy over every part, as the serial scan's: its statistics, and each row's
             // location among them (`RowAt::among`)
-            let whole = Search::in_schema(schema.clone(), par.all_parts(&rel), pred.clone()).unwrap_or_else(|e| texts.raise(e));
+            let whole = Search::in_schema(schema.clone(), par.all_parts(&rel, inner.counting.as_deref()), pred.clone()).unwrap_or_else(|e| texts.raise(e));
             let mut s = inner.scoring_for(r, &whole, &desc, &schema, matcher);
             if let Some(x) = s.explain.as_deref_mut() {
                 x.queries = texts.texts.iter().map(|t| t.0.clone()).collect();
@@ -589,14 +837,14 @@ unsafe fn part_search(inner: &mut Inner, i: u32) -> Search {
     // SAFETY: the scan's open index.
     let rel = unsafe { PgRelation::from_pg(inner.index) };
     let par = inner.parallel.as_deref_mut().expect("a parallel scan");
-    let part = par.part(&rel, i);
-    let pending = par.view.as_ref().is_some_and(|v| i as usize == v.parts.len());
+    let (part, pending_rows) = par.part(&rel, i, inner.counting.as_deref());
     let ex = par.exec.as_ref().expect("a started execution");
-    let s = Search::in_schema(ex.schema.clone(), vec![part.clone()], ex.pred.clone()).unwrap_or_else(|e| ex.texts.raise(e)).interrupt(crate::diag::engine_interrupt);
+    let s = Search::in_schema(ex.schema.clone(), vec![part], ex.pred.clone()).unwrap_or_else(|e| ex.texts.raise(e)).interrupt(crate::diag::engine_interrupt);
     let mut s = match &inner.counting {
         Some(c) => {
-            if pending {
-                c.pending_part(&part);
+            // every claim at i ≥ entries is a pending part's (C2)
+            if let Some(rows) = pending_rows {
+                c.pending_claim(rows);
             }
             c.search(s)
         }

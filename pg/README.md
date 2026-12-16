@@ -462,10 +462,16 @@ the switchover.
 `EXPLAIN (ANALYZE)` of a bitbm25 scan (rows, counts and aggregates) shows what the search and the
 heap did: `Segments`, `Segments Pruned`, `Blocks Scored`, `Blocks Skipped By Bound`, `Blocks
 Skipped By Filter`, `Rows Scored`, `Searches`, `Heap Fetches`, `Heap Pages`, `Cache Files Mapped`,
-`Cache Files Built` and `Pending Rows Searched`, typed in every format. They are counted only under
-`ANALYZE`. A role that may not see the table's statistics (row-level security, or no `SELECT` on
-the index's columns, `pg_stats`' rule) sees `Engine Counters: hidden (row-level security)` in place
-of the row and block counts.
+`Cache Files Built` and `Pending Rows Searched`, typed in every format. Beside them, the pending
+rows' preparation: `Pending Prepared` (views prepared), `Pending Built` (pending segments built from
+the list's records), `Pending Claims` (pending parts a parallel participant searched), `Pending
+Bytes` (the parts' serialized bytes the participants held), `Pending Peak` (the most serialized
+bytes one compaction held: its inputs, the other parts and its output) and `Pending Rewritten` (rows
+compactions copied). A parallel leader adds `Pending Accounting: complete`, or `incomplete` when it
+finished before every worker reported (a `LIMIT` reached). They are counted only under `ANALYZE`.
+A role that may not see the table's statistics (row-level security, or no `SELECT` on the index's
+columns, `pg_stats`' rule) sees `Engine Counters: hidden (row-level security)` in place of the row
+and block counts and of the data-dependent pending counters (all but `Pending Prepared`).
 
 Five switches change how a scan reads the heap and how it is planned. Each is a `Userset` GUC, off
 by default this round:
@@ -475,7 +481,7 @@ by default this round:
 | `bitbm25.enable_read_stream` | Scans of heap tables that fetch rows in score order, or in the heap's order, read the rows' pages through Postgres' read stream (17+), the batch's blocks queued ahead, up to `effective_io_concurrency` (the tablespace's, where it sets one) at a time | `Heap Pages` |
 | `bitbm25.enable_index_only` | A scan whose outputs and filters are all covered columns of the index (exact types: integers, floats, `bool`, `uuid`, dates and timestamps, `numeric` with a typmod, `text` and `varchar` keywords, integer, date and timestamp ranges; not a plain `numeric` or `numrange`), with `ctid` read only as `score`'s or `score_bound`'s argument, returns them from the index for rows on all-visible pages, reading the heap only for the rest, as an index-only scan does | `Output From Index: ...`, `Heap Fetches` |
 | `bitbm25.enable_join_limit_hint` | A `LIMIT` above a join to tables reached through validated, enforced, non-deferrable foreign keys over `NOT NULL` columns (so each row joins exactly once) sizes the scan's first batch for the limit | `Join Limit Hint: n` |
-| `bitbm25.enable_pending_reuse` | A backend keeps the segment it built of an index's pending rows; after more inserts it builds only the rows appended since, while no flush has moved the list's head | `Pending Rows Searched` |
+| `bitbm25.enable_pending_reuse` | A backend keeps the segments it built of an index's pending rows as parts over runs of the list: after more inserts it builds only the rows appended since, after a flush only the run of the part the new head cut through (the parts after it stay), and it merges a part into the one before it once it holds as many rows, so it keeps about log₂ of the pending rows' parts. Off, a backend reuses its pending segment while the list's endpoints are unchanged and builds the whole list again when they move | `Pending Rows Searched`, `Pending Built`, `Pending Rewritten` |
 | `bitbm25.enable_generic_order_pushdown` | A generic plan whose estimate comes from a parameter is planned without the unordered scans (one index's, and those over several indexes) when an ordered scan gives the query's whole `ORDER BY` under a constant `LIMIT` (and `OFFSET`): one table (a partitioned one too), no `GROUP BY`, `DISTINCT`, aggregate, set-returning function, `WITH TIES` or `FOR UPDATE`. The estimate is the parameter's when the most selective condition holding a `==>` (outside `NOT`) reads a parameter, as `$1`, `lower($1)`, `$1::text` or `ANY ($1)` do; a rarer literal `==>` beside it keeps both scans. A window `count(*) OVER ()` beside such a top k is answered by the count beside the ordered scan alone; a window with its own `ORDER BY` is left as it is. Generic plans: a prepared statement's after its custom plans, or under `plan_cache_mode = force_generic_plan`; PL/pgSQL's likewise (its custom plans read the variables' values); a `LANGUAGE sql` function's statements on every call on Postgres 17, which plans them without the arguments' values, and once its plan cache makes a generic plan on 18. A generic plan estimates a parameter's matches at Postgres's default selectivity (0.5% of the rows) and so may sort an unordered scan of many thousands; the ordered scan bounded by the `LIMIT` is several times faster there, and up to 0.6 ms slower where the query matches only a few thousand rows | `Sort Keys`, no `Sort` above the scan |
 
 A single-index scan (rows in any order, a top k, a matcher) can run in parallel under Gather or

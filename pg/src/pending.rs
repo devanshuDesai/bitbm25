@@ -338,6 +338,11 @@ fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Clai
         let tail = m.pending.tail;
         let fits = tail.block != 0 && tail.offset as usize + entry.len() <= CAPACITY;
         let new = (!fits).then(|| {
+            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+            if let Some(block) = test_alloc_block(index, &m) {
+                hold_for_pending(&mut m, &crate::page::alloc::Runs::from_pages([block]), None);
+                return block;
+            }
             // a free page, unless noting it would crowd the metapage: then a new block, which
             // needs no note (the manifest doesn't list it free)
             let free = free_now(index, &m, 1);
@@ -395,6 +400,53 @@ fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Clai
         pg_sys::GenericXLogFinish(state);
         after
     }
+}
+
+/// Tests: the next block of `bitbm25.test_pending_alloc_blocks` for a new pending page (each
+/// taken once, in order; the list starts over when the setting changes), refused unless free.
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+fn test_alloc_block(index: &PgRelation, m: &Meta) -> Option<pg_sys::BlockNumber> {
+    thread_local! {
+        static TAKEN: std::cell::RefCell<(String, usize)> = const { std::cell::RefCell::new((String::new(), 0)) };
+    }
+    let text = crate::mutations::TEST_PENDING_ALLOC_BLOCKS.get().map(|t| t.to_string_lossy().into_owned()).unwrap_or_default();
+    if text.trim().is_empty() {
+        return None;
+    }
+    crate::mutations::mark("bitbm25-mutation:test_pending_alloc_blocks");
+    let blocks: Vec<pg_sys::BlockNumber> = text
+        .split(',')
+        .map(|b| b.trim().parse().unwrap_or_else(|_| crate::diag::Diag::new("invalid-input", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("bitbm25.test_pending_alloc_blocks is {text:?}, not block numbers")).raise()))
+        .collect();
+    let i = TAKEN.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.0 != text {
+            *t = (text.clone(), 0);
+        }
+        t.1 += 1;
+        t.1 - 1
+    });
+    let block = *blocks.get(i)?;
+    if !free_now(index, m, usize::MAX).pages().any(|b| b == block) {
+        crate::diag::Diag::new("invalid-input", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, format!("bitbm25.test_pending_alloc_blocks names block {block}, which isn't free")).raise();
+    }
+    Some(block)
+}
+
+thread_local! {
+    /// Tests: the TIDs this backend's last pending read decoded (`test_last_pending_tids`).
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    static LAST_TIDS: std::cell::RefCell<Vec<pg_sys::ItemPointerData>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn last_tids() -> Vec<pg_sys::ItemPointerData> {
+    LAST_TIDS.with(|t| t.borrow().clone())
+}
+
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn set_last_tids(tids: Vec<pg_sys::ItemPointerData>) {
+    LAST_TIDS.with(|t| *t.borrow_mut() = tids);
 }
 
 fn corrupt(index: &PgRelation, detail: String) -> ! {
@@ -545,7 +597,10 @@ pub(crate) fn read_pending_under(index: &PgRelation, r: &PendingRef, desc: &Arc<
     // the range's pages read, before they are accepted: where the tests park a standby's reader
     crate::inject::injection_point(c"bitbm25-pending-after-read");
     crate::view::accept_range(index, &capture);
-    decode_rows(index, desc, s.rows)
+    let rows = decode_rows(index, desc, s.rows);
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    set_last_tids(rows.iter().map(|r| crate::ids::unpack(r.tid)).collect());
+    rows
 }
 
 /// A stretch of the list: its records (heads, and bodies read whole), and the pages only it uses
@@ -606,6 +661,8 @@ fn walk_records(index: &PgRelation, r: &PendingRef, bound: u32, began_in_recover
     loop {
         pgrx::check_for_interrupts();
         let last = at.block == r.tail.block;
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        crate::mutations::before_pending_page(at.block);
         // the page's records, copied out under its lock
         let (data, next) = walk
             .read(index, at.block, |page, s| {

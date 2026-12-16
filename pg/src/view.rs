@@ -28,17 +28,67 @@ thread_local! {
     static PENDING: RefCell<HashMap<Key, PendingCache>> = RefCell::new(HashMap::new());
 }
 
-/// An index's pending rows as in-memory segments (A8, ruling R12): `base` built from the list's
-/// `head` to `base_tail`, and with `bitbm25.enable_pending_reuse` a `delta` from `base_tail` to a
-/// later tail (its rows), so rows appended since are built alone. `at` is the (incarnation,
-/// generation) it was last validated at: R16's revisit window counts from there.
+/// An index's pending rows as in-memory parts, oldest first and contiguous: one built over the
+/// whole list, or with `bitbm25.enable_pending_reuse` several, each over the rows appended
+/// between two of this backend's reads (R20). `at` is the (incarnation, generation) it was last
+/// validated at: R16's revisit window counts from there.
 struct PendingCache {
     at: (u64, u64),
-    head: PendingPos,
-    base_tail: PendingPos,
-    base: Segment,
-    base_rows: u64,
-    delta: Option<(PendingPos, Segment)>,
+    parts: Vec<PendingPart>,
+}
+
+/// A stretch of the pending list built into a segment: the rows from `from` to `to`, how many,
+/// and the segment's serialized length (`Segment::serialized_len`, taken when it is built).
+#[derive(Clone)]
+pub(crate) struct PendingPart {
+    pub(crate) from: PendingPos,
+    pub(crate) to: PendingPos,
+    pub(crate) rows: u64,
+    pub(crate) len: u64,
+    pub(crate) segment: Segment,
+}
+
+impl PendingPart {
+    fn of(from: PendingPos, to: PendingPos, rows: u64, segment: Segment) -> PendingPart {
+        PendingPart { from, to, rows, len: segment.serialized_len(), segment }
+    }
+}
+
+/// What a backend's parts become at a read (R20): the parts kept and dropped (by index), and the
+/// ranges of the list to read, each built into a new part.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RangePlan {
+    pub(crate) keep: Vec<usize>,
+    pub(crate) drop: Vec<usize>,
+    pub(crate) read: Vec<(PendingPos, PendingPos)>,
+}
+
+/// R20's planner, pure: given cached parts' ranges (oldest first, contiguous) and the list's
+/// head and tail now, under `v`. `Expired` drops every part and reads [head, tail). Otherwise the
+/// positions compare by `serial_cmp` (`Same` and `Moved` keep every compared position inside the
+/// revisit window): a part kept lies wholly inside [head, tail), every other is dropped (before
+/// the head, or straddling it: a flush moved the head into it), and what the kept parts leave of
+/// [head, tail) is read: [head, first kept) (a straddled part's remainder) and [last kept, tail)
+/// (rows appended since); with none kept, exactly [head, tail).
+pub(crate) fn plan_ranges(parts: &[(PendingPos, PendingPos)], head: PendingPos, tail: PendingPos, v: Validity) -> RangePlan {
+    let all = || (0..parts.len()).collect::<Vec<_>>();
+    let whole = || if head == tail { Vec::new() } else { vec![(head, tail)] };
+    if v == Validity::Expired {
+        return RangePlan { keep: Vec::new(), drop: all(), read: whole() };
+    }
+    let inside = |(from, to): &(PendingPos, PendingPos)| from.serial_cmp(&head).is_ge() && to.serial_cmp(&tail).is_le() && from.serial_cmp(to).is_lt();
+    let (keep, drop): (Vec<usize>, Vec<usize>) = all().into_iter().partition(|&i| inside(&parts[i]));
+    let (Some(&first), Some(&last)) = (keep.first(), keep.last()) else {
+        return RangePlan { keep, drop, read: whole() };
+    };
+    let mut read = Vec::new();
+    if parts[first].0 != head {
+        read.push((head, parts[first].0));
+    }
+    if parts[last].1 != tail {
+        read.push((parts[last].1, tail));
+    }
+    RangePlan { keep, drop, read }
 }
 
 /// Whether cached pending positions can still be compared with the list's (R16).
@@ -157,67 +207,150 @@ fn pending_builder(rel: &PgRelation, desc: &Arc<Descriptor>, rows: Vec<PendingRo
     b
 }
 
-/// The pending rows as in-memory segments. The cache is validated first (R16): expired, it is
-/// dropped; otherwise, while its head is the list's, it is dated now. The one built for the list's
-/// head and tail is reused while neither moves (entries are only ever appended between), in both
-/// modes, whether the generation is the same or moved inside the window (an exclusion swap or a
-/// merge moves it, leaving the list as it was). With `bitbm25.enable_pending_reuse`, after
-/// appends, that one and the rows appended since as a second (R12: while the list's head is the
-/// cache's and its base's tail lies on the list, the delta read from that tail; a delta larger
-/// than its base has the base rebuilt over every row instead).
-fn pending_segments(rel: &PgRelation, meta: &crate::page::meta::Meta, desc: &Arc<Descriptor>, capture: Capture, key: Key) -> Vec<Segment> {
+/// The pending rows as in-memory parts. The cache is validated first (R16): expired, it is
+/// dropped (counted); otherwise, while its first part starts at the list's head, it is dated now
+/// (its positions lie on the list); a rebuild that then fails leaves it as it was, its window
+/// counting from its last good date. Then, by mode:
+/// - off: the parts are reused while they cover exactly [head, tail), whether the generation is
+///   the same or moved inside the window (an exclusion swap or a merge moves it, leaving the list
+///   as it was); otherwise the whole list is built again as one part;
+/// - `bitbm25.enable_pending_reuse`: `plan_ranges` names the parts to keep and the ranges to read,
+///   each range built into a part under the view's capture, then `merge_plan` over the parts' row
+///   counts compacts runs (`Merge::finish` under the captured schema) until it names none (R20).
+fn pending_parts(rel: &PgRelation, meta: &crate::page::meta::Meta, desc: &Arc<Descriptor>, capture: Capture, key: Key) -> Vec<PendingPart> {
+    use std::sync::atomic::Ordering::Relaxed;
     let p = &meta.pending;
-    let read = |r: &PendingRef| crate::pending::read_pending_under(rel, r, desc, capture);
     if p.head == p.tail {
         PENDING.with(|c| c.borrow_mut().remove(&key));
         return Vec::new();
     }
     let now = (meta.incarnation, meta.generation, validity_blocks(meta.blocks));
-    let cached = PENDING.with(|c| {
+    let (validity, cached) = PENDING.with(|c| {
         let mut c = c.borrow_mut();
-        let e = c.get_mut(&key)?;
-        if cache_validity(e.at, now) == Validity::Expired {
+        let Some(e) = c.get_mut(&key) else { return (Validity::Expired, Vec::new()) };
+        let v = cache_validity(e.at, now);
+        if v == Validity::Expired {
             c.remove(&key);
-            PENDING_EXPIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return None;
+            PENDING_EXPIRED.fetch_add(1, Relaxed);
+            return (v, Vec::new());
         }
-        // dated only while its head is the list's, when its positions lie on the list now: a
-        // rebuild that then fails leaves it as it was, its window counting from its last good date
-        if e.head == p.head {
+        if e.parts.first().is_some_and(|f| f.from == p.head) {
             e.at = (meta.incarnation, meta.generation);
         }
-        Some((e.head, e.base_tail, e.base.clone(), e.base_rows, e.delta.clone()))
+        (v, e.parts.clone())
     });
-    let mut rows = None;
-    if let Some((head, base_tail, base, base_rows, delta)) = cached {
-        if (head, base_tail) == (p.head, p.tail) {
-            return vec![base];
-        }
-        if crate::scale::ENABLE_PENDING_REUSE.get() && head == p.head && base_tail.serial_cmp(&p.tail).is_le() {
-            if let Some((_, seg)) = delta.filter(|d| d.0 == p.tail) {
-                return vec![base, seg];
-            }
-            let appended = read(&PendingRef { head: base_tail, tail: p.tail, rows: 0, bytes: 0 });
-            if appended.len() as u64 <= base_rows {
-                PENDING_DELTA_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let (seg, _) = build_pending(rel, desc, appended);
-                PENDING.with(|c| {
-                    if let Some(e) = c.borrow_mut().get_mut(&key) {
-                        e.delta = Some((p.tail, seg.clone()));
-                    }
-                });
-                return vec![base, seg];
-            }
-            // the base rebuilt over every row: the base's rows read again, the appended ones not
-            let mut all = read(&PendingRef { head: p.head, tail: base_tail, rows: 0, bytes: 0 });
-            all.extend(appended);
-            rows = Some(all);
-        }
+    let covers = |parts: &[PendingPart]| parts.first().is_some_and(|f| f.from == p.head) && parts.last().is_some_and(|l| l.to == p.tail);
+    if covers(&cached) {
+        return cached;
     }
-    PENDING_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (base, base_rows) = build_pending(rel, desc, rows.unwrap_or_else(|| read(p)));
-    PENDING.with(|c| c.borrow_mut().insert(key, PendingCache { at: (meta.incarnation, meta.generation), head: p.head, base_tail: p.tail, base: base.clone(), base_rows, delta: None }));
-    vec![base]
+    let parts = if crate::scale::ENABLE_PENDING_REUSE.get() {
+        let spans: Vec<_> = cached.iter().map(|c| (c.from, c.to)).collect();
+        let plan = plan_ranges(&spans, p.head, p.tail, validity);
+        let mut kept = plan.keep.iter().map(|&i| cached[i].clone()).peekable();
+        let mut reads = plan.read.iter().copied().peekable();
+        let mut parts = Vec::with_capacity(plan.keep.len() + plan.read.len());
+        let mut at = p.head;
+        // the parts laid end to end from the head: each a kept part or a range read there
+        while at != p.tail {
+            if let Some(k) = kept.next_if(|k| k.from == at) {
+                at = k.to;
+                parts.push(k);
+            } else if let Some((from, to)) = reads.next_if(|r| r.0 == at) {
+                let rows = crate::pending::read_pending_under(rel, &PendingRef { head: from, tail: to, rows: 0, bytes: 0 }, desc, capture);
+                let (seg, n) = build_pending(rel, desc, rows);
+                PENDING_PART_BUILDS.fetch_add(1, Relaxed);
+                PENDING_ROWS_ADDED.fetch_add(n, Relaxed);
+                PREPARED.fetch_add(1, Relaxed);
+                parts.push(PendingPart::of(from, to, n, seg));
+                at = to;
+            } else {
+                crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("bitbm25: the pending parts planned don't run from the head to the tail (at {at:?}, head {:?}, tail {:?})", p.head, p.tail)).raise();
+            }
+        }
+        compact(desc, &mut parts);
+        parts
+    } else {
+        PENDING_BUILDS.fetch_add(1, Relaxed);
+        PREPARED.fetch_add(1, Relaxed);
+        let (seg, n) = build_pending(rel, desc, crate::pending::read_pending_under(rel, p, desc, capture));
+        vec![PendingPart::of(p.head, p.tail, n, seg)]
+    };
+    PENDING.with(|c| c.borrow_mut().insert(key, PendingCache { at: (meta.incarnation, meta.generation), parts: parts.clone() }));
+    parts
+}
+
+/// R20's compaction: while `merge_plan` over the parts' row counts names a run, the run is merged
+/// into one part under `desc`'s schema, counted (`PENDING_COMPACTIONS`, the rows rewritten, and
+/// the peak: every part's bytes held at once with the merged one's).
+fn compact(desc: &Arc<Descriptor>, parts: &mut Vec<PendingPart>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    loop {
+        let stats: Vec<_> = parts.iter().map(|p| bitbm25::SegmentStats::new(p.rows, 0, p.len)).collect();
+        let Some(run) = bitbm25::merge_plan(&stats, 0.0).into_iter().find(|g| g.len() > 1) else { return };
+        let (lo, hi) = (run[0], run[run.len() - 1]);
+        let held: u64 = parts.iter().map(|p| p.len).sum();
+        let inputs = parts[lo..=hi].iter().map(|p| Part::new(p.segment.clone(), None)).collect();
+        let seg = bitbm25::Merge::in_schema(crate::descriptor::engine_schema_of(desc), inputs).and_then(|m| m.interrupt(crate::diag::engine_interrupt).finish()).unwrap_or_else(raise);
+        let rows = parts[lo..=hi].iter().map(|p| p.rows).sum();
+        let merged = PendingPart::of(parts[lo].from, parts[hi].to, rows, seg);
+        PEAK.fetch_max(held + merged.len, Relaxed);
+        PENDING_COMPACTIONS.fetch_add(1, Relaxed);
+        PENDING_ROWS_REWRITTEN.fetch_add(rows, Relaxed);
+        parts.splice(lo..=hi, [merged]);
+    }
+}
+
+/// What opening views built and rewrote in this backend so far (`prepared_mark`): pending parts
+/// built from the list, and rows rewritten by compaction.
+#[derive(Clone, Copy)]
+pub(crate) struct PreparedMark {
+    built: u64,
+    rewritten: u64,
+}
+
+/// The counts now, the compaction peak starting over (`prepared_since` reads it).
+pub(crate) fn prepared_mark() -> PreparedMark {
+    use std::sync::atomic::Ordering::Relaxed;
+    PEAK.store(0, Relaxed);
+    PreparedMark { built: PREPARED.load(Relaxed), rewritten: PENDING_ROWS_REWRITTEN.load(Relaxed) }
+}
+
+/// Since `m`: pending parts built, rows rewritten, and the largest compaction peak (bytes).
+pub(crate) fn prepared_since(m: PreparedMark) -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (PREPARED.load(Relaxed) - m.built, PENDING_ROWS_REWRITTEN.load(Relaxed) - m.rewritten, PEAK.load(Relaxed))
+}
+
+/// Measurement builds: a pending position as the observers name it, `ordinal << 16 | offset`
+/// (`measure_manifest_state`'s head and tail, `measure_single_reference`'s arguments).
+#[cfg(feature = "measure")]
+pub(crate) fn position_key(p: PendingPos) -> i64 {
+    i64::from(p.ordinal) << 16 | i64::from(p.offset)
+}
+
+/// Measurement builds: the pending rows from `head` to `tail` as one segment, built as a backend
+/// with no cache of the index builds them, if the metapage's generation and list are still those
+/// (positions as `position_key` gives them, -1 the list's own); the segment is the caller's to
+/// drop (`measure_single_reference`).
+#[cfg(feature = "measure")]
+pub(crate) fn single_reference(rel: &PgRelation, generation: i64, head: i64, tail: i64) -> Option<Segment> {
+    let (meta, capture) = Capture::read(rel);
+    let at = |p: PendingPos, want: i64| want == -1 || want == position_key(p);
+    if (generation != -1 && generation as u64 != meta.generation) || !at(meta.pending.head, head) || !at(meta.pending.tail, tail) {
+        return None;
+    }
+    let desc = crate::descriptor::read_descriptor(rel, &meta);
+    let rows = crate::pending::read_pending_under(rel, &meta.pending, &desc, capture);
+    Some(build_pending(rel, &desc, rows).0)
+}
+
+/// This backend's cached pending parts of `index` (none when it holds none).
+pub(crate) fn cached_parts(index: &PgRelation) -> Vec<PendingPart> {
+    let meta = read_meta(index);
+    // SAFETY: an open relation's locator.
+    let l = unsafe { (*index.as_ptr()).rd_locator };
+    let key = (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), meta.incarnation, 0);
+    PENDING.with(|c| c.borrow().get(&key).map(|e| e.parts.clone()).unwrap_or_default())
 }
 
 pub(crate) struct View {
@@ -226,9 +359,9 @@ pub(crate) struct View {
     pub(crate) options: IndexOptions,
     pub(crate) entries: Vec<SegmentEntry>,
     pub(crate) parts: Vec<Part>,
-    /// The pending rows' segments: none, one, or with `bitbm25.enable_pending_reuse` a base and
-    /// the rows appended since (A8).
-    pub(crate) pending: Vec<Segment>,
+    /// The pending rows' parts, oldest first and contiguous over `pending_at`: none, one, or with
+    /// `bitbm25.enable_pending_reuse` several (R20).
+    pub(crate) pending: Vec<PendingPart>,
     /// The pending list's head and tail when the view was opened.
     pub(crate) pending_at: (PendingPos, PendingPos),
     /// The descriptor the parts are read under.
@@ -243,14 +376,24 @@ impl View {
     /// (Each segment's `info()`, which checksums the segment: a cost per read.)
     pub(crate) fn impure(&self) -> std::collections::BTreeSet<u16> {
         IMPURE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.parts.iter().map(|p| &p.segment).chain(&self.pending).flat_map(|s| s.info().impure).collect()
+        self.parts.iter().map(|p| &p.segment).chain(self.pending.iter().map(|p| &p.segment)).flat_map(|s| s.info().impure).collect()
     }
 
-    /// The segments, then the pending rows' segment, as one search reads them.
+    /// The segments, then the pending rows' parts, as one search reads them.
     pub(crate) fn all_parts(&self) -> Vec<Part> {
         let mut parts = self.parts.clone();
-        parts.extend(self.pending.iter().map(|s| Part::new(s.clone(), None)));
+        parts.extend(self.pending.iter().map(|p| Part::new(p.segment.clone(), None)));
         parts
+    }
+
+    /// The pending rows' count (as their parts recorded it).
+    pub(crate) fn pending_rows(&self) -> u64 {
+        self.pending.iter().map(|p| p.rows).sum()
+    }
+
+    /// The pending parts' serialized bytes, held in memory.
+    pub(crate) fn pending_bytes(&self) -> u64 {
+        self.pending.iter().map(|p| p.len).sum()
     }
 }
 
@@ -295,6 +438,47 @@ mod rule_tests {
         assert_eq!(cache_validity((I, 0), (I, u64::MAX, u32::MAX)), Expired, "no overflow");
     }
 
+    /// A position `o` pages past ordinal `base` (wrapping), at byte `offset`.
+    fn pos(base: u32, o: u32, offset: u16) -> PendingPos {
+        PendingPos { block: 100 + o, ordinal: base.wrapping_add(o), offset }
+    }
+
+    /// R20's planner: keep, drop and read for each case, away from and across the ordinal wrap.
+    #[test]
+    fn plan_ranges_cases() {
+        for base in [0u32, 7, u32::MAX - 2, u32::MAX] {
+            let at = |o: u32, off: u16| pos(base, o, off);
+            let (a, b, c) = (at(0, 24), at(2, 300), at(4, 100));
+            let parts = [(a, b), (b, c)];
+            let plan = |head, tail, v| plan_ranges(&parts, head, tail, v);
+            let rp = |keep: &[usize], drop: &[usize], read: &[(PendingPos, PendingPos)]| RangePlan { keep: keep.to_vec(), drop: drop.to_vec(), read: read.to_vec() };
+            // Same, with new rows: keep all, read [newest end, tail)
+            let tail = at(6, 40);
+            assert_eq!(plan(a, tail, Same), rp(&[0, 1], &[], &[(c, tail)]), "base {base}");
+            // Same, with no new rows: nothing read
+            assert_eq!(plan(a, c, Same), rp(&[0, 1], &[], &[]), "base {base}");
+            // Moved, the head inside [a, b): drop it, keep [b, c), read [h, b) and [c, tail)
+            let h = at(1, 64);
+            assert_eq!(plan(h, tail, Moved), rp(&[1], &[0], &[(h, b), (c, tail)]), "base {base}");
+            assert_eq!(plan(h, c, Moved), rp(&[1], &[0], &[(h, b)]), "base {base}: no new rows");
+            // Moved, the head at a part's end: that part dropped, nothing of it read
+            assert_eq!(plan(b, tail, Moved), rp(&[1], &[0], &[(c, tail)]), "base {base}");
+            // Moved, every part before the head: exactly [head, tail)
+            let h2 = at(5, 8);
+            assert_eq!(plan(h2, tail, Moved), rp(&[], &[0, 1], &[(h2, tail)]), "base {base}");
+            assert_eq!(plan(c, tail, Moved), rp(&[], &[0, 1], &[(c, tail)]), "base {base}: the head at the newest end");
+            // Moved, the head inside the newest part: every part dropped
+            let h3 = at(3, 10);
+            assert_eq!(plan(h3, tail, Moved), rp(&[], &[0, 1], &[(h3, tail)]), "base {base}");
+            // Expired: exactly [head, tail), whatever the positions
+            assert_eq!(plan(a, tail, Expired), rp(&[], &[0, 1], &[(a, tail)]), "base {base}");
+            assert_eq!(plan(h, tail, Expired), rp(&[], &[0, 1], &[(h, tail)]), "base {base}");
+            // no parts: [head, tail), or nothing for an empty list
+            assert_eq!(plan_ranges(&[], a, tail, Same), rp(&[], &[], &[(a, tail)]), "base {base}");
+            assert_eq!(plan_ranges(&[], a, a, Expired), rp(&[], &[], &[]), "base {base}");
+        }
+    }
+
     fn cap(generation: u64, began_in_recovery: bool) -> Capture {
         Capture { incarnation: I, generation, blocks: 10, began_in_recovery }
     }
@@ -324,8 +508,19 @@ pub(crate) static PENDING_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atom
 /// Pending caches dropped past R16's revisit window (every build: Task 3, P23).
 pub(crate) static PENDING_EXPIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Pending delta segments built (`bitbm25.enable_pending_reuse`, A8; for tests).
-pub(crate) static PENDING_DELTA_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Pending parts built from ranges of the list (`bitbm25.enable_pending_reuse`, R20), and the
+/// rows read into them.
+pub(crate) static PENDING_PART_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static PENDING_ROWS_ADDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Compactions of pending parts (R20), and the rows they rewrote.
+pub(crate) static PENDING_COMPACTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static PENDING_ROWS_REWRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Pending parts built while opening views (both modes), and the largest compaction's bytes
+/// since `prepared_mark` (EXPLAIN's "Pending Prepared" and "Pending Peak").
+static PREPARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The index's segments alone, and how many (the planner's statistics: the pending rows' segment
 /// is never built for them).
@@ -359,32 +554,21 @@ pub(crate) fn current(rel: &PgRelation, v: &View) -> bool {
     (m.incarnation, m.generation, (m.pending.head, m.pending.tail)) == (v.incarnation, v.generation, v.pending_at)
 }
 
-/// Where a parallel scan's pending part comes from (R13).
-pub(crate) enum PendingSource<'a> {
-    /// The leader's view had no pending rows.
+/// Where a parallel participant's pending parts come from (C2).
+pub(crate) enum PendingSource {
+    /// None in the view: the leader's had no pending rows, or the participant builds the one
+    /// logical segment from the leader's range when it needs it (`pending_from_entries`).
     None,
-    /// The part's bytes, built by the leader (`pending_bytes`), where it put them.
-    Bytes(&'a [u8]),
-    /// The list's entries between the leader's head and tail, built by the part's claimant
-    /// (`pending_from_entries`).
-    Entries(PendingRef),
+    /// The leader's parts: its own, or a worker's copies of the frame the leader shipped.
+    Parts(Vec<PendingPart>),
 }
 
-/// The pending rows from `r.head` to `r.tail`, under `desc`, as segment bytes (a parallel scan's
-/// leader's, `Builder::write_to`); empty when there are none.
-pub(crate) fn pending_bytes(rel: &PgRelation, r: &PendingRef, desc: &Arc<Descriptor>, capture: Capture) -> Vec<u8> {
-    let rows = crate::pending::read_pending_under(rel, r, desc, capture);
-    let mut out = Vec::new();
-    if !rows.is_empty() {
-        pending_builder(rel, desc, rows).write_to(&mut out).unwrap_or_else(raise);
-    }
-    out
-}
-
-/// The pending part a parallel scan's claimant builds from the list (R13).
-pub(crate) fn pending_from_entries(rel: &PgRelation, r: &PendingRef, desc: &Arc<Descriptor>, capture: Capture) -> Segment {
+/// The pending rows from `r.head` to `r.tail`, under the leader's descriptor and capture, as one
+/// part: kind 2's logical segment, built by each participant that needs it (C2).
+pub(crate) fn pending_from_entries(rel: &PgRelation, r: &PendingRef, desc: &Arc<Descriptor>, capture: Capture) -> PendingPart {
     PENDING_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    pending_builder(rel, desc, crate::pending::read_pending_under(rel, r, desc, capture)).finish().unwrap_or_else(raise)
+    let (seg, n) = build_pending(rel, desc, crate::pending::read_pending_under(rel, r, desc, capture));
+    PendingPart::of(r.head, r.tail, n, seg)
 }
 
 /// Bytes in memory aligned to 8 (as `Segment::from_bytes` takes them).
@@ -408,9 +592,8 @@ pub(crate) fn segment_from_bytes(b: &[u8]) -> Segment {
 /// The leader's view as a parallel scan's participant opens it (R13): exactly `entries`' segments
 /// and exclusions (cached ones reused) under the leader's descriptor, never the metapage, so a
 /// merge or flush committed since changes none of its parts (their chains stay readable until no
-/// snapshot that could read them is open); the pending rows from bytes. With
-/// `PendingSource::Entries` the claimant of the pending part builds it (`pending` stays empty).
-pub(crate) fn open_entries(rel: &PgRelation, capture: Capture, desc: Arc<Descriptor>, entries: Vec<SegmentEntry>, pending: PendingSource<'_>) -> View {
+/// snapshot that could read them is open); the pending rows as `pending` gives them.
+pub(crate) fn open_entries(rel: &PgRelation, capture: Capture, desc: Arc<Descriptor>, entries: Vec<SegmentEntry>, pending: PendingSource) -> View {
     let (incarnation, generation) = (capture.incarnation, capture.generation);
     if entries.iter().any(|e| !bitbm25::SEGMENT_FORMATS.contains(&e.format_version)) {
         reindex_needed();
@@ -420,8 +603,8 @@ pub(crate) fn open_entries(rel: &PgRelation, capture: Capture, desc: Arc<Descrip
     let key = |id: u64| (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), incarnation, id);
     let parts = entries.iter().map(|e| segment_part(rel, &capture, e, &key, Build::WaitForBuilder)).collect();
     let pending = match pending {
-        PendingSource::Bytes(b) => vec![segment_from_bytes(b)],
-        PendingSource::None | PendingSource::Entries(_) => Vec::new(),
+        PendingSource::Parts(parts) => parts,
+        PendingSource::None => Vec::new(),
     };
     let options = from_relation(rel);
     View { generation, incarnation, options, entries, parts, pending, pending_at: Default::default(), desc, capture }
@@ -467,7 +650,7 @@ fn open(rel: &PgRelation, with_pending: bool, how: Build) -> View {
     PENDING.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || k.3 == meta.incarnation));
     crate::scan::cost::forget_segments((l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32()), meta.incarnation, meta.generation);
     let options = from_relation(rel);
-    let pending = if with_pending { pending_segments(rel, &meta, &desc, capture, key(0)) } else { Vec::new() };
+    let pending = if with_pending { pending_parts(rel, &meta, &desc, capture, key(0)) } else { Vec::new() };
     let keep: Vec<_> = m.segments.iter().map(|e| cache::segment_path(rel, meta.incarnation, e)).collect();
     cache::sweep(rel, meta.incarnation, &keep, false);
     View { generation: meta.generation, incarnation: meta.incarnation, options, entries: m.segments, parts, pending, pending_at: (meta.pending.head, meta.pending.tail), desc, capture }

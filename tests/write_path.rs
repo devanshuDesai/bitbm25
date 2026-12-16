@@ -918,3 +918,115 @@ fn placement_boundaries() {
     parse(1000).unwrap();
     oracle::set_position_limit(0);
 }
+
+// ---- Task 4: a merge held in memory, and an in-memory segment's own bytes (R2)
+
+/// Three segments of one schema (two fields, a covered column), each with rows of its own words.
+fn three_segments() -> (Arc<Schema>, Vec<bitbm25::Segment>) {
+    let cols = vec![ColumnSpec::new(ColumnKind::Int, false)];
+    let s = Arc::new(schema(&an("whitespace"), &[false, true], PositionGaps::Preserve, true, cols));
+    let segs = (0..3u64)
+        .map(|k| {
+            let mut b = builder(&s);
+            for r in 0..(40 + 30 * k) {
+                let (one, many) = (format!("w{} k{k} w{}", r % 7, r * 3 % 11), [format!("t{}", r % 5), format!("k{k}")]);
+                let many: Vec<&str> = many.iter().map(String::as_str).collect();
+                b.add_row(k * 1000 + r, &[Some(TextValue::One(&one)), Some(TextValue::Many(&many))], &[Value::Int(r as i64)]).unwrap();
+            }
+            b.finish().unwrap()
+        })
+        .collect();
+    (s, segs)
+}
+
+fn merge_of(schema: &Arc<Schema>, segs: &[bitbm25::Segment]) -> bitbm25::Merge {
+    bitbm25::Merge::in_schema(schema.clone(), segs.iter().map(|s| bitbm25::Part::new(s.clone(), None)).collect()).unwrap()
+}
+
+/// `Merge::finish` then `Segment::write_to` writes exactly W0's `Merge::write_to` bytes (both of
+/// its paths: in memory and through a scratch directory), says how many, and a merge of finished
+/// merges is the same again; a memory budget without a scratch directory is refused as
+/// `write_to` refuses it.
+#[test]
+fn merge_finish_equals_write_to() {
+    let (s, segs) = three_segments();
+    let mut w0 = Vec::new();
+    merge_of(&s, &segs).write_to(&mut w0).unwrap();
+    let scratch = std::env::temp_dir().join(format!("bitbm25-merge-finish-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut w0_scratch = Vec::new();
+    merge_of(&s, &segs).scratch(&scratch).write_to(&mut w0_scratch).unwrap();
+    std::fs::remove_dir_all(&scratch).unwrap();
+    assert_eq!(w0, w0_scratch, "W0's two paths agree");
+    let merged = merge_of(&s, &segs).finish().unwrap();
+    let mut out = Vec::new();
+    let n = merged.write_to(&mut out).unwrap();
+    assert_eq!(out, w0, "finish, then write_to");
+    assert_eq!(n, out.len() as u64);
+    assert_eq!(merged.serialized_len(), out.len() as u64);
+    // a run of finished merges, merged: what one merge of all the inputs writes
+    let first = merge_of(&s, &segs[..2]).finish().unwrap();
+    let again = merge_of(&s, &[first, segs[2].clone()]).finish().unwrap();
+    let mut out2 = Vec::new();
+    again.write_to(&mut out2).unwrap();
+    assert_eq!(out2, w0, "merged in two steps");
+    // under a wider current schema (a later jsonb path's column): the merged segment is its
+    let mut wide = (*s).clone();
+    wide.id.paths = 1;
+    wide.columns.push(ColumnSpec::new(ColumnKind::Keyword, false));
+    let wide = Arc::new(wide);
+    let mut w0_wide = Vec::new();
+    merge_of(&wide, &segs).write_to(&mut w0_wide).unwrap();
+    let mut out3 = Vec::new();
+    merge_of(&wide, &segs).finish().unwrap().write_to(&mut out3).unwrap();
+    assert_ne!(w0_wide, w0, "the wider schema shows in the segment");
+    assert_eq!(out3, w0_wide, "finish under the current schema");
+    assert_eq!(refused(merge_of(&s, &segs).memory(1 << 30).finish().map(|s| s.info())), (io::ErrorKind::InvalidInput, "invalid-input"));
+}
+
+/// `Segment::write_to` writes what `Builder::write_to` writes for the same rows, says how many,
+/// and `serialized_len` (no section read) is that count, for every shape.
+#[test]
+fn segment_write_to_equals_builder() {
+    let (s, segs) = three_segments();
+    for (k, seg) in segs.iter().enumerate() {
+        let mut out = Vec::new();
+        let n = seg.write_to(&mut out).unwrap();
+        assert_eq!(n, out.len() as u64);
+        assert_eq!(seg.serialized_len(), n, "segment {k}");
+        assert_eq!(seg.info().bytes, n, "segment {k}");
+        assert_eq!(bitbm25::Segment::from_bytes(Arc::new(aligned(&out))).unwrap().info(), seg.info());
+    }
+    // one field without positions, and an empty segment
+    for (positions, rows) in [(false, 25u64), (true, 0)] {
+        let s1 = schema(&an("whitespace"), &[false], PositionGaps::Collapse, positions, vec![]);
+        let fill = |b: &mut Builder| (0..rows).for_each(|r| b.add_row(r, &[Some(TextValue::One(&format!("w{} w{}", r % 3, r)))], &[]).unwrap());
+        let (mut a, mut b) = (builder(&s1), builder(&s1));
+        fill(&mut a);
+        fill(&mut b);
+        let want = bytes(a);
+        let seg = b.finish().unwrap();
+        let mut out = Vec::new();
+        assert_eq!(seg.write_to(&mut out).unwrap(), want.len() as u64);
+        assert_eq!(out, want, "positions {positions}, {rows} rows");
+        assert_eq!(seg.serialized_len(), want.len() as u64);
+    }
+    let _ = s;
+}
+
+/// Bytes copied to an 8-aligned buffer (as `Segment::from_bytes` takes them).
+fn aligned(b: &[u8]) -> Aligned {
+    let mut words = vec![0u64; b.len().div_ceil(8)];
+    // SAFETY: `words` holds at least `b.len()` bytes.
+    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), words.as_mut_ptr().cast::<u8>(), b.len()) };
+    Aligned(words, b.len())
+}
+
+struct Aligned(Vec<u64>, usize);
+
+impl AsRef<[u8]> for Aligned {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: the first `len` bytes of the words, initialized by `aligned`.
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.1) }
+    }
+}

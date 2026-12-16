@@ -787,10 +787,10 @@ pub(crate) mod tests {
 
     // ---- Task 3: the exactness reference, ordered positions, the fast path ----
 
-    /// Pending builds so far: (whole lists, deltas).
+    /// Pending builds so far: (whole lists, parts built from ranges).
     fn builds() -> (u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
-        (crate::view::PENDING_BUILDS.load(Relaxed), crate::view::PENDING_DELTA_BUILDS.load(Relaxed))
+        (crate::view::PENDING_BUILDS.load(Relaxed), crate::view::PENDING_PART_BUILDS.load(Relaxed))
     }
 
     fn built_since(before: (u64, u64)) -> (u64, u64) {
@@ -1005,7 +1005,8 @@ pub(crate) mod tests {
             }
             let p = meta_of(&index).pending;
             assert!(p.tail.ordinal < p.head.ordinal, "{t}: the ordinals wrapped: {p:?}");
-            assert_eq!(seen, [(1, 0), (0, 1), (1, 0), (0, 1)], "{t}: the base, a delta, the base, a delta; tails {tails:?}");
+            assert_eq!(seen, [(0, 1); 4], "{t}: each batch one part, built alone; tails {tails:?}");
+            assert_eq!(parts_of(&index).iter().map(|p| p.0).collect::<Vec<_>>(), [160], "{t}: compacted as merge_plan says");
             if t == "wq" {
                 assert_eq!((tails[0], tails[1] < tails[0]), (u32::MAX, true), "the first delta spans the wrap: {tails:?}");
             }
@@ -1128,6 +1129,47 @@ pub(crate) mod tests {
         assert_eq!(checked() - before, 20, "no bound for this analyzer: each row checked once");
     }
 
+    /// `measure_manifest_state` names the capture a matched reference is identified by (R25):
+    /// the metapage's incarnation and generation, and the pending head and tail as
+    /// `ordinal << 16 | offset` (`measure_single_reference`'s arguments), which are
+    /// `test_pending_pages`' first and last pages; after a flush the head stays at the old tail.
+    #[pg_test]
+    fn manifest_state_names_the_capture() {
+        Spi::run("CREATE TABLE ms (id int, body text); CREATE INDEX ms_idx ON ms USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864, pending_analyzed = false)").unwrap();
+        let state = || {
+            Spi::connect(|c| {
+                let r = c.select("SELECT generation, incarnation, head, tail FROM bitbm25.measure_manifest_state('ms_idx'::regclass)", None, &[]).unwrap().first();
+                (1..=4).map(|i| r.get::<i64>(i).unwrap().unwrap()).collect::<Vec<_>>()
+            })
+        };
+        let pages = || {
+            Spi::connect(|c| {
+                c.select("SELECT ordinal, lower FROM bitbm25.test_pending_pages('ms_idx'::regclass)", None, &[])
+                    .unwrap()
+                    .map(|r| (r.get::<i64>(1).unwrap().unwrap(), i64::from(r.get::<i32>(2).unwrap().unwrap())))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let insert = |from: i64, to: i64| Spi::run(&format!("INSERT INTO ms SELECT g, 'w' || g || ' ' || repeat('fill ', 60) FROM generate_series({from}, {to}) g")).unwrap();
+        insert(1, 60);
+        let (s, p) = (state(), pages());
+        assert!(p.len() >= 2, "{p:?}");
+        let m = meta_of("ms_idx");
+        assert_eq!(s[..2], [m.generation as i64, m.incarnation as i64], "the metapage's generation and incarnation");
+        assert_eq!((s[2], s[3]), (p[0].0 << 16, p[p.len() - 1].0 << 16 | p[p.len() - 1].1), "a list never flushed: its head at the first page's start, its tail at the last's end");
+        // a flush (one row past the inserter's threshold): the list empty at the old tail, then grown
+        Spi::run("SELECT bitbm25.test_set_pending_rows('ms_idx'::regclass, 16384)").unwrap();
+        insert(61, 61);
+        Spi::run("SELECT bitbm25.test_set_pending_rows('ms_idx'::regclass, 0)").unwrap();
+        let flushed = state();
+        assert!(flushed[0] > s[0] && flushed[2] == flushed[3] && flushed[2] & 0xffff != 0, "an empty list at the flushed tail: {flushed:?}");
+        insert(62, 100);
+        let (s, p) = (state(), pages());
+        assert_eq!(s[2], flushed[2], "the head stays");
+        assert_eq!((s[2] >> 16, s[3]), (p[0].0, p[p.len() - 1].0 << 16 | p[p.len() - 1].1), "the head on the first page, the tail at the last's end");
+        assert_eq!(s[..2], [meta_of("ms_idx").generation as i64, meta_of("ms_idx").incarnation as i64]);
+    }
+
     /// Task 3's measure observers: each answers what it counts, and reads only.
     #[pg_test]
     fn measure_observers() {
@@ -1142,7 +1184,7 @@ pub(crate) mod tests {
         assert_eq!(one("SELECT bitbm25.measure_count_passes()"), 1);
         assert_eq!(one("SELECT bitbm25.measure_count_passes()"), 0);
         assert_eq!(one("SELECT bitbm25.measure_count_corrections()"), 0, "no stale view, no correction");
-        // pending counters: a build, timed; Task 4's columns NULL
+        // pending counters: a build, timed; reuse off adds no part
         crate::view::forget(&open_named("pd_idx"));
         let counters = || {
             Spi::connect(|c| {
@@ -1155,7 +1197,8 @@ pub(crate) mod tests {
         let after = counters();
         assert_eq!(after[0].unwrap() - before[0].unwrap(), 1, "{after:?}");
         assert_eq!(after[1], before[1]);
-        assert_eq!((after[2], after[3], after[4]), (None, None, None), "Task 4's columns");
+        assert!(after[2].is_some() && after[3].is_some() && after[4].is_some(), "Task 4's columns: {after:?}");
+        assert_eq!((after[2], after[3], after[4]), (before[2], before[3], before[4]), "reuse off: no part, no compaction");
         assert!(after[6].unwrap() > before[6].unwrap(), "the build's time: {before:?} → {after:?}");
         // an idle cache past R16's window, counted as it is dropped
         Spi::run(&format!("SELECT bitbm25.test_advance_generation('pd_idx'::regclass, {})", first_expiring_age("pd_idx"))).unwrap();
@@ -1218,6 +1261,345 @@ pub(crate) mod tests {
         assert_eq!(one("SELECT bitbm25.measure_scratch_peak()"), 0, "and released");
         // none of it changed pd's pages but the flush
         assert_eq!(accounting("pd_idx").4, 0, "no page unaccounted");
+    }
+
+    // ---- Task 4: per-backend pending parts (R20) ----
+
+    /// This backend's pending parts of `index`: (rows, cached length, actual length), oldest first.
+    fn parts_of(index: &str) -> Vec<(i64, i64, i64)> {
+        Spi::connect(|c| {
+            c.select(&format!("SELECT rows, cached_len, actual_len FROM bitbm25.test_pending_parts('{index}'::regclass)"), None, &[])
+                .unwrap()
+                .map(|r| (r.get::<i64>(1).unwrap().unwrap(), r.get::<i64>(2).unwrap().unwrap(), r.get::<i64>(3).unwrap().unwrap()))
+                .collect()
+        })
+    }
+
+    /// (part builds, rows added, compactions, rows rewritten) so far.
+    fn part_counters() -> [i64; 4] {
+        Spi::connect(|c| {
+            let r = c.select("SELECT part_builds, rows_added, compactions, rows_rewritten FROM bitbm25.measure_pending_counters()", None, &[]).unwrap().first();
+            [1, 2, 3, 4].map(|i| r.get::<i64>(i).unwrap().unwrap())
+        })
+    }
+
+    fn since(before: [i64; 4]) -> [i64; 4] {
+        let now = part_counters();
+        std::array::from_fn(|i| now[i] - before[i])
+    }
+
+    /// `n` more rows of pd from `from`, in one INSERT (pd_batch's words).
+    fn pd_rows(from: i32, n: i32) {
+        Spi::run(&format!("INSERT INTO pd SELECT g, 'w' || g % 100 || ' w' || g * 3 % 100 || ' z' || g % 7 FROM generate_series({from}, {}) g", from + n - 1)).unwrap();
+    }
+
+    /// R20's invariant: every part holds more rows than all newer parts together; and each part's
+    /// cached length is what it writes.
+    fn parts_sound(index: &str) -> Vec<(i64, i64, i64)> {
+        let p = parts_of(index);
+        for (i, part) in p.iter().enumerate() {
+            let newer: i64 = p[i + 1..].iter().map(|x| x.0).sum();
+            assert!(part.0 > newer, "{index}: part {i} holds {} rows, the newer ones {newer}: {p:?}", part.0);
+            assert_eq!(part.1, part.2, "{index}: part {i}'s cached length: {p:?}");
+        }
+        p
+    }
+
+    /// R20 with reuse on: eight batches of 50, each part built alone and compacted as `merge_plan`
+    /// says, every answer the reference's, every cached length the length written, and exactly
+    /// the batch's rows added each time.
+    #[pg_test]
+    fn pending_parts_reference_exact() {
+        pd_table();
+        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
+        let queries = pd_queries();
+        let want: [&[i64]; 8] = [&[50], &[100], &[100, 50], &[200], &[200, 50], &[200, 100], &[200, 100, 50], &[400]];
+        for (b, want) in want.iter().enumerate() {
+            pd_batch(1001 + 50 * b as i32);
+            let before = part_counters();
+            reference_ok("pd_idx", &refs(&queries));
+            let p = parts_sound("pd_idx");
+            assert_eq!(p.iter().map(|x| x.0).collect::<Vec<_>>(), *want, "batch {b}");
+            let d = since(before);
+            assert_eq!((d[0], d[1]), (1, 50), "batch {b}: one part of the batch's rows: {d:?}");
+        }
+    }
+
+    /// Batches of 180, 179, ..., 1 rows (16,290, under the 64 MB threshold): never more than 15
+    /// parts, and every 20th batch reference-exact.
+    #[pg_test]
+    fn parts_descending_batches() {
+        pd_table();
+        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
+        let queries = pd_queries();
+        let mut from = 1001;
+        for (k, n) in (1..=180).rev().enumerate() {
+            pd_rows(from, n);
+            from += n;
+            pd_query(k);
+            let p = parts_sound("pd_idx");
+            assert!(p.len() <= 15, "batch {k}: {} parts: {p:?}", p.len());
+            if k % 20 == 19 {
+                reference_ok("pd_idx", &refs(&queries));
+            }
+        }
+        assert_eq!(meta_of("pd_idx").pending.rows, 16_290);
+        assert_eq!(parts_of("pd_idx").iter().map(|p| p.0).sum::<i64>(), 16_290);
+        reference_ok("pd_idx", &refs(&queries));
+    }
+
+    /// Seeded random batch sizes of 1 to 500: the bound (⌊log2 rows⌋ + 1 parts) holds and every
+    /// answer is the reference's.
+    #[pg_test]
+    fn parts_irregular_batches() {
+        pd_table();
+        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
+        let queries = pd_queries();
+        let (mut x, mut from, mut total) = (0x2545_f491_4f6c_dd1du64, 1001, 0i64);
+        for k in 0..40 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let n = (x % 500) as i32 + 1;
+            pd_rows(from, n);
+            (from, total) = (from + n, total + i64::from(n));
+            pd_query(k);
+            let p = parts_sound("pd_idx");
+            assert!(p.len() as i64 <= 64 - i64::from(total.leading_zeros()), "batch {k}: {} parts over {total} rows: {p:?}", p.len());
+            if k % 5 == 4 {
+                reference_ok("pd_idx", &refs(&queries));
+            }
+        }
+        reference_ok("pd_idx", &refs(&queries));
+    }
+
+    /// I10: a generation bump alone keeps every part: a republished descriptor and an exclusion
+    /// swap on a flushed segment between batches (the pending endpoints unchanged, asserted)
+    /// build no part and add no row, and the answers stay exact.
+    #[pg_test]
+    fn parts_survive_generation_bump() {
+        pd_table();
+        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
+        let queries = pd_queries();
+        for b in 0..4 {
+            pd_batch(1001 + 50 * b);
+            reference_ok("pd_idx", &refs(&queries));
+            let held = parts_of("pd_idx");
+            for bump in ["republish", "exclusion swap"] {
+                let (g, p) = (meta_of("pd_idx").generation, meta_of("pd_idx").pending);
+                match bump {
+                    "republish" => Spi::run("SELECT bitbm25.test_republish('pd_idx'::regclass)").unwrap(),
+                    _ => exclusion_swap("pd_idx", "pd"),
+                }
+                let after = meta_of("pd_idx");
+                assert_eq!((after.generation, after.pending), (g + 1, p), "batch {b}, {bump}: the generation moved, the endpoints didn't");
+                let before = part_counters();
+                reference_ok("pd_idx", &refs(&queries));
+                assert_eq!(since(before), [0; 4], "batch {b}, {bump}: no part built, no row added");
+                assert_eq!(parts_of("pd_idx"), held, "batch {b}, {bump}: every part kept");
+            }
+        }
+    }
+
+    /// Parts across the ordinal wrap: the list renumbered to 2^32 - 3, batches of more than a page
+    /// each, every answer exact, the parts compacted as `merge_plan` says.
+    #[pg_test]
+    fn parts_across_ordinal_wrap() {
+        Spi::run(&format!(
+            "CREATE TABLE ow (id int, body text);
+             CREATE INDEX ow_idx ON ow USING bitbm25 (body) WITH (tokenizer = 'whitespace', {BIG});
+             INSERT INTO ow VALUES (0, 'w0 seed')"
+        ))
+        .unwrap();
+        flush_all("ow_idx");
+        Spi::run(&format!("SELECT bitbm25.test_set_pending_ordinal('ow_idx'::regclass, {})", u32::MAX - 2)).unwrap();
+        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
+        let queries = (0..20).map(|k| format!("w{} OR z{}", k * 5, k % 7)).collect::<Vec<_>>();
+        let sizes = [40, 40, 20, 20, 40, 80];
+        let (mut from, mut tails) = (1, Vec::new());
+        for n in sizes {
+            Spi::run(&format!("INSERT INTO ow SELECT g, 'w' || g % 100 || ' w' || g * 3 % 100 || ' z' || g % 7 || ' ' || repeat('pad' || g % 13 || ' ', 40) FROM generate_series({from}, {}) g", from + n - 1)).unwrap();
+            from += n;
+            tails.push(meta_of("ow_idx").pending.tail.ordinal);
+            reference_ok("ow_idx", &refs(&queries));
+            parts_sound("ow_idx");
+        }
+        let p = meta_of("ow_idx").pending;
+        assert!(p.tail.ordinal < p.head.ordinal, "the ordinals wrapped: {p:?} (tails {tails:?})");
+        assert_eq!(parts_of("ow_idx").iter().map(|p| p.0).sum::<i64>(), 240);
+    }
+
+    /// R16 with parts: a reader idle past the window drops every part (one expiry counted) and
+    /// reads the whole list as one part; the answers stay exact.
+    #[pg_test]
+    fn parts_idle_reader_expire() {
+        pd_table();
+        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
+        let queries = pd_queries();
+        for b in 0..3 {
+            pd_batch(1001 + 50 * b);
+            pd_query(b as usize);
+        }
+        assert_eq!(parts_of("pd_idx").iter().map(|p| p.0).collect::<Vec<_>>(), [100, 50]);
+        Spi::run(&format!("SELECT bitbm25.test_advance_generation('pd_idx'::regclass, {})", first_expiring_age("pd_idx"))).unwrap();
+        let (before, e) = (part_counters(), expired());
+        reference_ok("pd_idx", &refs(&queries));
+        assert_eq!(expired() - e, 1, "one expiry");
+        assert_eq!(since(before), [1, 150, 0, 0], "the whole list read as one part");
+        assert_eq!(parts_of("pd_idx").iter().map(|p| p.0).collect::<Vec<_>>(), [150]);
+    }
+
+    /// Parts over raw and pre-analyzed records alternately (the index's `pending_analyzed`
+    /// toggled between batches): every answer exact.
+    #[pg_test]
+    fn parts_over_toggled_records() {
+        pd_table();
+        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
+        let queries = pd_queries();
+        for b in 0..8 {
+            let analyzed = b % 2 == 0;
+            Spi::run(&format!("ALTER INDEX pd_idx SET (pending_analyzed = {analyzed})")).unwrap();
+            pd_batch(1001 + 50 * b);
+            reference_ok("pd_idx", &refs(&queries));
+            parts_sound("pd_idx");
+        }
+        let k = kinds("pd_idx");
+        assert!(k.iter().any(|k| k == "raw") && k.iter().any(|k| k == "analyzed"), "both kinds: {k:?}");
+    }
+
+    /// Parts built under older descriptors beside newer jsonb paths (I10): each batch adds a path;
+    /// the parts' answers to every path's filter equal a fresh whole build's (a twin index, its
+    /// cache forgotten each time), and the text answers the reference's.
+    #[pg_test]
+    fn parts_with_new_jsonb_paths() {
+        for t in ["jp", "jq"] {
+            Spi::run(&format!(
+                "CREATE TABLE {t} (id int, body text, doc jsonb);
+                 INSERT INTO {t} SELECT g, 'w' || g % 100 || ' z' || g % 7, jsonb_build_object('p0', 'v' || g % 3) FROM generate_series(1, 500) g;
+                 CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, doc) WITH (tokenizer = 'whitespace', {BIG})"
+            ))
+            .unwrap();
+        }
+        let queries = pd_queries();
+        let answers = |t: &str, paths: i32| -> Vec<Option<Vec<i32>>> {
+            (0..paths).map(|p| Spi::get_one(&format!("SELECT array_agg(id ORDER BY id) FROM {t} WHERE body ==> 'z{} OR w{p}' AND doc->>'p{p}' = 'v1'", p % 7)).unwrap()).collect()
+        };
+        for b in 1..=6 {
+            for t in ["jp", "jq"] {
+                Spi::run(&format!("INSERT INTO {t} SELECT g, 'w' || g % 100 || ' z' || g % 7, jsonb_build_object('p0', 'v' || g % 3, 'p{b}', 'v' || g % 2) FROM generate_series({}, {}) g", 1000 * b, 1000 * b + 49)).unwrap();
+            }
+            Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
+            let with_parts = answers("jp", b + 1);
+            reference_ok("jp_idx", &refs(&queries));
+            parts_sound("jp_idx");
+            Spi::run("SET bitbm25.enable_pending_reuse = off").unwrap();
+            crate::view::forget(&open_named("jq_idx"));
+            let fresh = answers("jq", b + 1);
+            assert_eq!(with_parts, fresh, "batch {b}");
+            assert!(with_parts.last().unwrap().as_ref().is_some_and(|v| !v.is_empty()), "batch {b}: the new path's filter matches rows");
+        }
+        assert!(parts_of("jp_idx").len() >= 2, "parts of several descriptors: {:?}", parts_of("jp_idx"));
+    }
+
+    /// Preservation: with reuse off a static list is built once and an append rebuilds the whole
+    /// list as one part (Task 3's endpoint cache); positive control: reuse on builds the append
+    /// alone, as a second part.
+    #[pg_test]
+    fn reuse_off_endpoint_cache() {
+        pd_table();
+        Spi::run("SET bitbm25.enable_pending_reuse = off").unwrap();
+        let queries = pd_queries();
+        pd_batch(1001);
+        let (before, parts_before) = (builds(), part_counters());
+        (0..10).for_each(pd_query);
+        assert_eq!(built_since(before), (1, 0), "built once");
+        pd_batch(1051);
+        let before = builds();
+        pd_query(0);
+        reference_ok("pd_idx", &refs(&queries));
+        assert_eq!(built_since(before), (1, 0), "an append rebuilds the list");
+        assert_eq!(parts_of("pd_idx").iter().map(|p| p.0).collect::<Vec<_>>(), [100], "one part");
+        assert_eq!(since(parts_before), [0; 4], "no part built from a range");
+        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
+        pd_batch(1101);
+        let before = builds();
+        reference_ok("pd_idx", &refs(&queries));
+        assert_eq!(built_since(before), (0, 1), "positive control: the append built alone");
+        assert_eq!(parts_of("pd_idx").iter().map(|p| p.0).collect::<Vec<_>>(), [100, 50]);
+    }
+
+    /// EXPLAIN ANALYZE's "Pending Peak" of `sql`.
+    fn pending_peak(sql: &str) -> i64 {
+        let plan = Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}")).unwrap().unwrap().0;
+        fn find(v: &serde_json::Value) -> Option<i64> {
+            match v {
+                serde_json::Value::Object(o) => o.get("Pending Peak").and_then(serde_json::Value::as_i64).or_else(|| o.values().find_map(find)),
+                serde_json::Value::Array(a) => a.iter().find_map(find),
+                _ => None,
+            }
+        }
+        find(&plan).unwrap_or_else(|| panic!("no Pending Peak: {plan}"))
+    }
+
+    /// I22 (measure): a heap scope opened before the first pending allocation and kept across the
+    /// sequence sees a compaction's inputs, the part older than the run and the output live at
+    /// once: parts of 4,000 and 250 rows, then 250 more, whose part `merge_plan` merges with the
+    /// older 250 while the 4,000's part is live. The scope's peak is at least those four parts'
+    /// serialized bytes ("Pending Peak", which is that sum and at least the three
+    /// `test_pending_parts` shows). What is live after the query is the retained parts: released
+    /// (`view::forget`), the heap is back where the scope opened, within 64 kB, so no compaction
+    /// input stayed. (A built part holds more than its serialized length: R25 reports serialized
+    /// lengths beside memory, never as memory.) Negative control: a scope reopened before the
+    /// compacting query (revision 5's bracket) counts only what that query allocates: what it
+    /// calls live misses the retained parts, the 4,000's above all. (Its peak can't show this at
+    /// a test's sizes: the merge's fixed write buffers and the build's transient outweigh these
+    /// parts, so the bracket's peak passes the parts' sum either way.)
+    #[pg_test]
+    fn heap_scope_sees_coexisting_parts() {
+        let two = |sql: &str| {
+            let (a, b) = Spi::get_two::<i64, i64>(sql).unwrap();
+            (a.unwrap(), b.unwrap())
+        };
+        let mut seen = Vec::new();
+        for (t, per_query) in [("hs", false), ("hq", true)] {
+            Spi::run(&format!(
+                "CREATE TABLE {t} (id int, body text);
+                 INSERT INTO {t} SELECT g, 'w' || g % 100 FROM generate_series(1, 1000) g;
+                 CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (tokenizer = 'whitespace', {BIG})"
+            ))
+            .unwrap();
+            let index = format!("{t}_idx");
+            let q = format!("SELECT id FROM {t} WHERE body ==> 'w1 OR z1' ORDER BY bitbm25.score(ctid) DESC LIMIT 10");
+            Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
+            Spi::run(&q).unwrap(); // the catalogs, the descriptor and the segment mapped: no pending row yet
+            let batch = |from: i32, n: i32, bytes: i32| {
+                Spi::run(&format!("INSERT INTO {t} SELECT g, 'z' || g % 7 || ' ' || bitbm25.test_entropy_text(g, {bytes}) FROM generate_series({from}, {}) g", from + n - 1)).unwrap()
+            };
+            let (open, _) = two("SELECT live, peak FROM bitbm25.measure_heap_scope(true)");
+            batch(10_001, 4000, 2500);
+            Spi::run(&q).unwrap();
+            batch(20_001, 250, 1000);
+            Spi::run(&q).unwrap();
+            let before = parts_of(&index);
+            assert_eq!(before.iter().map(|p| p.0).collect::<Vec<_>>(), [4000, 250], "{t}");
+            batch(30_001, 250, 1000);
+            let bracket = if per_query { two("SELECT live, peak FROM bitbm25.measure_heap_scope(true)").0 } else { open };
+            let sum = pending_peak(&q);
+            let after = parts_of(&index);
+            assert_eq!(after.iter().map(|p| p.0).collect::<Vec<_>>(), [4000, 500], "{t}: the run of two 250s compacted");
+            assert!(sum >= before[0].1 + before[1].1 + after[1].1, "{t}: Pending Peak {sum} holds the 4,000's part, the first 250's and the output: {before:?} {after:?}");
+            let (live, peak) = two("SELECT live, peak FROM bitbm25.measure_heap_scope(false)");
+            crate::view::forget(&open_named(&index));
+            let (released, _) = two("SELECT live, peak FROM bitbm25.measure_heap_scope(false)");
+            assert!(live - released >= after[0].1 + after[1].1, "{t}: the retained parts hold at least their serialized bytes: {} {after:?}", live - released);
+            seen.push((t, peak - bracket, sum, live - bracket, live - released));
+        }
+        pgrx::notice!("heap scope (case, peak over the scope's opening, Pending Peak, live over it, the retained parts' memory): {seen:?}");
+        let (_, peak, sum, live, retained) = seen[0];
+        assert!(peak >= sum, "the whole-sequence scope's peak {peak} ≥ the parts live at once {sum}: {seen:?}");
+        assert!((live - retained).abs() <= 64 << 10, "live after the query {live} is the retained parts {retained}, within 64 kB: {seen:?}");
+        let (_, _, _, bracket_live, bracket_retained) = seen[1];
+        assert!(bracket_retained - bracket_live > 64 << 10, "negative control: a scope reopened per query calls {bracket_live} live, missing the retained parts' {bracket_retained}: {seen:?}");
     }
 
     /// The SQLSTATE `f` raised, if any.

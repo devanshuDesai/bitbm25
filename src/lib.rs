@@ -2757,15 +2757,7 @@ impl Merge {
     /// Writes the merged segment to `out`, front to back, and says what it wrote.
     pub fn write_to(self, out: &mut impl Write) -> io::Result<SegmentInfo> {
         let views = views(&self.parts);
-        if self.memory.is_some() && self.scratch.is_none() {
-            return Err(bad_input("a merge's memory budget holds only with a scratch directory: set Merge::scratch too"));
-        }
-        if let Some(budget) = self.memory {
-            let need = merge_needs(&views, self.threads);
-            if budget < need {
-                return Err(refused(io::ErrorKind::OutOfMemory, "merge-memory-budget", format!("this merge needs {need} bytes of memory, {budget} given"), None));
-            }
-        }
+        self.admit(&views)?;
         let stop = self.stop.unwrap_or_else(|| Box::new(|| false));
         let Some(dir) = &self.scratch else {
             let idx = merged(&views, self.schema.as_deref(), None, self.threads, &*stop)?.finish();
@@ -2780,6 +2772,36 @@ impl Merge {
         let info = Segment::open(&path)?.info();
         io::copy(&mut File::open(&path)?, out)?;
         Ok(info)
+    }
+
+    /// The merged segment, held in memory: `write_to`'s path without a scratch directory
+    /// (postings and positions in memory too), returning the segment rather than writing it.
+    /// `Segment::write_to` then writes exactly the bytes `write_to` would. A scratch directory or
+    /// a memory budget (which holds only with one) is refused (`InvalidInput`).
+    pub fn finish(self) -> io::Result<Segment> {
+        let views = views(&self.parts);
+        self.admit(&views)?;
+        if self.scratch.is_some() {
+            return Err(bad_input("Merge::finish holds the segment in memory: use write_to with a scratch directory"));
+        }
+        let stop = self.stop.unwrap_or_else(|| Box::new(|| false));
+        let idx = merged(&views, self.schema.as_deref(), None, self.threads, &*stop)?.finish();
+        Ok(Segment(Arc::new(idx)))
+    }
+
+    /// W0's admission, before anything is merged: a budget needs a scratch directory, and must
+    /// cover `memory_needed()` (its own term walk).
+    fn admit(&self, views: &[SegView]) -> io::Result<()> {
+        if self.memory.is_some() && self.scratch.is_none() {
+            return Err(bad_input("a merge's memory budget holds only with a scratch directory: set Merge::scratch too"));
+        }
+        if let Some(budget) = self.memory {
+            let need = merge_needs(views, self.threads);
+            if budget < need {
+                return Err(refused(io::ErrorKind::OutOfMemory, "merge-memory-budget", format!("this merge needs {need} bytes of memory, {budget} given"), None));
+            }
+        }
+        Ok(())
     }
 }
 

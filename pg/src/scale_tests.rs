@@ -9,7 +9,7 @@ mod tests {
 
     use pgrx::prelude::*;
 
-    use crate::test_helpers::{cleanup, pd_batch, pd_equals_fresh, pd_table, rows};
+    use crate::test_helpers::{cleanup, rows};
     use crate::testing::{manifest_of, meta_of, open_named};
 
     /// t(id, body): 2,000 rows of words w0–w99, a bitbm25 index on body.
@@ -57,7 +57,7 @@ mod tests {
         text.lines().find_map(|l| l.trim().strip_prefix(&format!("{label}: "))?.parse().ok())
     }
 
-    const PROPERTIES: [&str; 12] = [
+    const PROPERTIES: [&str; 18] = [
         "Segments",
         "Segments Pruned",
         "Blocks Scored",
@@ -70,6 +70,12 @@ mod tests {
         "Cache Files Mapped",
         "Cache Files Built",
         "Pending Rows Searched",
+        "Pending Prepared",
+        "Pending Built",
+        "Pending Claims",
+        "Pending Bytes",
+        "Pending Peak",
+        "Pending Rewritten",
     ];
 
     /// Every counter, in every format, typed: an ordered top 10 fetches 10 rows in one search.
@@ -587,59 +593,6 @@ mod tests {
         assert!(text.contains("Nested Loop") && text.contains("Join Limit Hint: 10"), "{text}");
         assert!(property(&text, "Heap Fetches").is_some_and(|n| n <= 20), "{text}");
         assert_eq!(property(&text, "Searches"), Some(1), "{text}");
-    }
-
-    fn builds() -> (u64, u64) {
-        (crate::view::PENDING_BUILDS.load(Relaxed), crate::view::PENDING_DELTA_BUILDS.load(Relaxed))
-    }
-
-    /// Five batches of 50 rows: the base built at the first, a delta at the second, the base again
-    /// at the third (its delta, 100 rows, would exceed the 50-row base), deltas at the fourth and
-    /// fifth; the answers a fresh index's every time.
-    #[pg_test]
-    fn pending_delta_equals_fresh() {
-        pd_table();
-        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
-        let mut seen = Vec::new();
-        for b in 0..5 {
-            pd_batch(1001 + 50 * b);
-            let before = builds();
-            pd_equals_fresh();
-            let after = builds();
-            seen.push((after.0 - before.0, after.1 - before.1));
-        }
-        assert_eq!(seen, [(1, 0), (0, 1), (1, 0), (0, 1), (0, 1)]);
-    }
-
-    /// A flush between batches (the generation moves): the base is built again.
-    #[pg_test]
-    fn pending_delta_across_flush() {
-        pd_table();
-        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
-        pd_batch(1001);
-        pd_equals_fresh();
-        let rel = crate::testing::open_named("pd_idx");
-        {
-            let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
-            crate::pending::flush_all(&rel, &guard).sync();
-        }
-        pd_batch(1051);
-        let before = builds();
-        pd_equals_fresh();
-        let after = builds();
-        assert_eq!((after.0 - before.0, after.1 - before.1), (1, 0));
-    }
-
-    /// The switch off: no delta, the answers the same.
-    #[pg_test]
-    fn pending_reuse_off() {
-        pd_table();
-        let before = builds();
-        for b in 0..3 {
-            pd_batch(1001 + 50 * b);
-            pd_equals_fresh();
-        }
-        assert_eq!(builds().1, before.1);
     }
 
     /// `sql`'s error as the current role: (SQLSTATE, bitbm25 error id from its HINT, if any).
