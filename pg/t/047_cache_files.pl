@@ -243,8 +243,8 @@ for my $s (@s)
 }
 is($total, 1, '(b) eight backends racing on one missing file built it once');
 is($sql->(q{SELECT string_agg(name, ' ' ORDER BY name) FROM pg_wait_events WHERE type = 'Extension' AND name LIKE 'Bitbm25%'}),
-	'Bitbm25CacheFileSync Bitbm25CacheFileWrite',
-	'(b) the cache\'s wait events are registered: writing a file, making it durable (a builder\'s waiters wait as for a lock)');
+	'Bitbm25CacheFileSync Bitbm25CacheFileWrite Bitbm25StructureLock',
+	'(b) the extension\'s wait events are registered with the cache\'s: writing a file, making it durable (a builder\'s waiters wait as for a lock), and an inserter polling for the structure lock');
 
 # a sweep that fails is logged, and the query that ran it answers
 my $udir = $node->data_dir . '/' . $sql->(q{SELECT bitbm25.test_cache_dir('u_idx'::regclass)});

@@ -1059,10 +1059,12 @@ pub(crate) static PUBLISHES: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 
 /// Publishes `new` jsonb paths (spec "Descriptor ancestry": before any entry or segment that
 /// references them) and returns the descriptor now published, whose numbering may hold another
-/// session's paths first: rows are converted again under it.
+/// session's paths first: rows are converted again under it. The inserter polls for the structure
+/// lock, so that it never queues behind a VACUUM (`structure_lock_polling`).
 pub(crate) fn extend(index: &PgRelation, new: &[PathDesc]) -> Arc<Descriptor> {
     {
-        let guard = crate::page::manifest::structure_lock_waiting(index);
+        use crate::page::manifest::{structure_lock_polling, Waiter};
+        let guard = structure_lock_polling(index, Waiter::Extend, None).expect("a wait not abandoned takes the lock");
         let current = read_descriptor(index, &crate::page::meta::read_meta(index));
         let next = current.with_paths(new);
         if next.paths.len() != current.paths.len() {

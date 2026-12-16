@@ -405,22 +405,95 @@ pub(crate) fn structure_lock(rel: &PgRelation, wait: bool) -> Option<StructureGu
     Some(StructureGuard(rel))
 }
 
-/// The structure lock an inserter waits for (past four times the flush threshold, or to publish a
-/// descriptor's new paths): `structure_lock(rel, true)`, its wait timed in measure builds
-/// (`measure_waits`: a lock taken at once is no wait).
-pub(crate) fn structure_lock_waiting(rel: &PgRelation) -> StructureGuard<'_> {
-    #[cfg(feature = "measure")]
-    {
-        if let Some(g) = structure_lock(rel, false) {
-            return g;
-        }
-        let started = std::time::Instant::now();
-        let g = structure_lock(rel, true).expect("waited for");
-        crate::measure::waited(started.elapsed());
-        g
+/// Why an inserter waits for the structure lock (`measure_waits` counts each apart).
+#[derive(Clone, Copy)]
+pub(crate) enum Waiter {
+    /// To flush a pending list past four times its threshold (`pending::maybe_flush`).
+    Threshold,
+    /// To publish a row's new jsonb paths (`descriptor::extend`).
+    Extend,
+}
+
+/// The structure lock an inserter waits for, by polling (write-path spec §4.3, R29). A backend
+/// queued for it in the lock manager behind an autovacuum worker's `ambulkdelete` would have its
+/// deadlock check cancel the worker after `deadlock_timeout` (`ProcSleep`), so an inserter never
+/// queues: it tries `ConditionalLockPage`, and while the lock is busy sleeps on its latch under
+/// the wait event `Bitbm25StructureLock` (1 ms, doubling to 10 ms; each wait starts again at 1 ms),
+/// resets the latch and checks for interrupts, as `lazy_truncate_heap` polls for its lock. So a
+/// cancel or `statement_timeout` ends the wait and `lock_timeout` doesn't, and the waiter has no
+/// place in a queue: at each release another backend can take the lock first. With `abandon`, it
+/// is asked after each sleep instead of checking for interrupts, and true gives up (None).
+///
+/// The caller holds no buffer lock and is in no critical section. A lock taken at once is no wait;
+/// every other call is one wait, counted in `pending::STRUCTURE_WAITS` and `STRUCTURE_WAIT_US` (in
+/// measure builds also by `path`, with its polls) however it ends.
+pub(crate) fn structure_lock_polling<'a>(rel: &'a PgRelation, path: Waiter, abandon: Option<&dyn Fn() -> bool>) -> Option<StructureGuard<'a>> {
+    let event = crate::cache::structure_wait_event();
+    if let Some(g) = structure_lock(rel, false) {
+        return Some(g);
     }
-    #[cfg(not(feature = "measure"))]
-    structure_lock(rel, true).expect("waited for")
+    let mut wait = Wait::begin(path);
+    let mut sleep_ms = 1;
+    loop {
+        // SAFETY: this backend's latch, waited on and reset as Postgres's own polling loops do;
+        // WL_EXIT_ON_PM_DEATH exits the process if the postmaster dies.
+        unsafe {
+            pg_sys::WaitLatch(pg_sys::MyLatch, (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH) as i32, sleep_ms, event);
+            pg_sys::ResetLatch(pg_sys::MyLatch);
+        }
+        wait.polled();
+        match abandon {
+            Some(abandon) if abandon() => return None,
+            Some(_) => {}
+            None => pgrx::check_for_interrupts(),
+        }
+        if let Some(g) = structure_lock(rel, false) {
+            return Some(g);
+        }
+        sleep_ms = (sleep_ms * 2).min(10);
+    }
+}
+
+/// One wait for the structure lock, counted when it ends: the lock taken, given up, or an error
+/// (a cancel) unwinding through it.
+struct Wait {
+    started: std::time::Instant,
+    #[cfg(feature = "measure")]
+    path: Waiter,
+    #[cfg(feature = "measure")]
+    polls: u64,
+}
+
+impl Wait {
+    fn begin(path: Waiter) -> Wait {
+        #[cfg(not(feature = "measure"))]
+        let _ = path;
+        Wait {
+            started: std::time::Instant::now(),
+            #[cfg(feature = "measure")]
+            path,
+            #[cfg(feature = "measure")]
+            polls: 0,
+        }
+    }
+
+    fn polled(&mut self) {
+        #[cfg(feature = "measure")]
+        {
+            self.polls += 1;
+        }
+    }
+}
+
+impl Drop for Wait {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        crate::pending::STRUCTURE_WAITS.fetch_add(1, Relaxed);
+        crate::pending::STRUCTURE_WAIT_US.fetch_add(us, Relaxed);
+        #[cfg(feature = "measure")]
+        crate::measure::waited(self.path, us, self.polls);
+    }
 }
 
 impl StructureGuard<'_> {

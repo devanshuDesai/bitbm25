@@ -19,17 +19,21 @@ use crate::page::manifest::Delta;
 pub(crate) static PREFLIGHT_CHECKED: AtomicU64 = AtomicU64::new(0);
 /// Microseconds spent building pending rows into segments (`view::build_pending`).
 pub(crate) static BUILD_US: AtomicU64 = AtomicU64::new(0);
-/// An inserter's waits for the structure lock (past four times the threshold, or to publish a
-/// descriptor), and their microseconds; its flushes and theirs (lock held through the directory
-/// sync). Cumulative in the process.
-static WAITS: AtomicU64 = AtomicU64::new(0);
-static WAIT_US: AtomicU64 = AtomicU64::new(0);
+/// An inserter's waits for the structure lock by path (`Waiter`: past four times the threshold, or
+/// to publish new jsonb paths), each from its first failed try to the lock taken (or the wait's
+/// end), and their polls; its flushes and theirs (lock held through the directory sync).
+/// Cumulative in the process.
+static WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static WAIT_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static POLLS: AtomicU64 = AtomicU64::new(0);
 static FLUSHES: AtomicU64 = AtomicU64::new(0);
 static FLUSH_US: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn waited(d: Duration) {
-    WAITS.fetch_add(1, Relaxed);
-    WAIT_US.fetch_add(d.as_micros() as u64, Relaxed);
+/// One wait for the structure lock ended (`manifest::structure_lock_polling`).
+pub(crate) fn waited(path: crate::page::manifest::Waiter, us: u64, polls: u64) {
+    WAITS[path as usize].fetch_add(1, Relaxed);
+    WAIT_US[path as usize].fetch_add(us, Relaxed);
+    POLLS.fetch_add(polls, Relaxed);
 }
 
 pub(crate) fn flushed(d: Duration) {
@@ -389,12 +393,38 @@ mod bitbm25 {
         TableIterator::once((meta.generation as i64, m.segments.len() as i64, meta.incarnation as i64, key(meta.pending.head), key(meta.pending.tail)))
     }
 
-    /// This process's inserter waits for the structure lock and their microseconds, and its
-    /// inserter flushes and theirs (cumulative; measurement builds).
+    /// This process's inserter waits for the structure lock and their microseconds, its inserter
+    /// flushes and theirs; then the waits' polls, and the waits and microseconds by path: past four
+    /// times the threshold, and to publish new jsonb paths (cumulative; measurement builds).
     #[pg_extern(volatile, parallel_restricted)]
-    fn measure_waits() -> TableIterator<'static, (name!(waits, i64), name!(wait_us, i64), name!(flushes, i64), name!(flush_us, i64))> {
+    fn measure_waits() -> TableIterator<
+        'static,
+        (
+            name!(waits, i64),
+            name!(wait_us, i64),
+            name!(flushes, i64),
+            name!(flush_us, i64),
+            name!(polls, i64),
+            name!(threshold_waits, i64),
+            name!(threshold_us, i64),
+            name!(extend_waits, i64),
+            name!(extend_us, i64),
+        ),
+    > {
+        use crate::page::manifest::Waiter::{Extend, Threshold};
         let n = |a: &AtomicU64| a.load(Relaxed) as i64;
-        TableIterator::once((n(&WAITS), n(&WAIT_US), n(&FLUSHES), n(&FLUSH_US)))
+        let sum = |a: &[AtomicU64; 2]| a.iter().map(|x| x.load(Relaxed)).fold(0u64, u64::saturating_add) as i64;
+        TableIterator::once((
+            sum(&WAITS),
+            sum(&WAIT_US),
+            n(&FLUSHES),
+            n(&FLUSH_US),
+            n(&POLLS),
+            n(&WAITS[Threshold as usize]),
+            n(&WAIT_US[Threshold as usize]),
+            n(&WAITS[Extend as usize]),
+            n(&WAIT_US[Extend as usize]),
+        ))
     }
 
     /// The most bytes this process's scratch files held at once since the last call: a merge's

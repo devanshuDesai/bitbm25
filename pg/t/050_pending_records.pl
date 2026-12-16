@@ -153,7 +153,7 @@ SKIP: {
 	my $q = sub { $node->safe_psql('postgres', $_[0]) };
 	$q->(q{CREATE EXTENSION pg_bitbm25; CREATE EXTENSION injection_points});
 	SKIP: {
-		skip 'needs an install built with injection points', 20 if $q->(q{SELECT to_regproc('bitbm25.test_reference_check') IS NULL}) eq 't';
+		skip 'needs an install built with injection points', 21 if $q->(q{SELECT to_regproc('bitbm25.test_reference_check') IS NULL}) eq 't';
 		$q->(q{
 			CREATE TABLE d (id int, body text, doc jsonb);
 			INSERT INTO d SELECT g, 'w' || g % 10 || ' apple', jsonb_build_object('a', g) FROM generate_series(1, 300) g;
@@ -223,13 +223,16 @@ SKIP: {
 		$node->poll_query_until('postgres', q{SELECT count(*) = 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted}) or die 'the holder never waited';
 		my $ins = $node->background_psql('postgres');
 		is($ins->query_safe(q{SELECT waits || ',' || flushes FROM bitbm25.measure_waits()}), '0,0', 'a fresh backend has waited for nothing');
+		my $ipid = $ins->query_safe('SELECT pg_backend_pid()');
 		$ins->query_until(qr/started/, "\\echo started\nINSERT INTO f VALUES (1, 'w1', '{\"fresh\": 1}');\n");
-		$node->poll_query_until('postgres', q{SELECT count(*) = 1 FROM pg_locks WHERE locktype = 'page' AND relation = 'f_idx'::regclass AND NOT granted}) or die 'the inserter never waited';
+		# (it polls for the lock: its wait event, not pg_locks, shows it; Task 8)
+		$node->poll_query_until('postgres', qq{SELECT count(*) = 1 FROM pg_stat_activity WHERE pid = $ipid AND wait_event = 'Bitbm25StructureLock'}) or die 'the inserter never waited';
 		$driver->query_safe(q{SELECT pg_advisory_unlock(42)});
 		my $released = $holder->query(q{SELECT 'held'});
 		like($released, qr/^\d+(\.\d+)?$/m, 'the holder reports its release time');
-		my ($waits, $us) = split /,/, $ins->query_safe(q{SELECT waits || ',' || wait_us FROM bitbm25.measure_waits()});
+		my ($waits, $us, $extend) = split /,/, $ins->query_safe(q{SELECT waits || ',' || wait_us || ',' || extend_waits FROM bitbm25.measure_waits()});
 		is($waits, 1, 'the inserter waited once');
+		is($extend, 1, 'to publish its new path');
 		cmp_ok($us, '>', 0, 'its wait is timed');
 		is($q->(q{SELECT count(*) FROM f WHERE body ==> 'w1'}), '1', 'and its row was added');
 		$_->quit for ($driver, $holder, $ins);

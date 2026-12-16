@@ -24,7 +24,7 @@ use crate::ids::{ctid_text, pack};
 use crate::page::alloc::{extend, free_now, hold_for_pending, Claim};
 use crate::page::blocks::{check_endpoints, check_tail, Walk};
 use crate::page::chain::{read_chain, stamp_mismatch_error, stamp_mismatch_error_in, write_exact, ChainRef};
-use crate::page::manifest::{structure_lock, structure_lock_waiting, swap, Delta, Flushed, SegmentEntry, StructureGuard};
+use crate::page::manifest::{structure_lock, structure_lock_polling, swap, Delta, Flushed, SegmentEntry, StructureGuard, Waiter};
 use crate::page::meta::{self, read_meta, Meta, PendingPos, PendingRef};
 use crate::page::stamp::{self, Kind, Stamp};
 use crate::page::{format_page, page_data, Buf, BLCKSZ, CAPACITY, DATA_START};
@@ -459,20 +459,26 @@ fn corrupt(index: &PgRelation, detail: String) -> ! {
 /// The flushes this backend has published (`bitbm25.backend_flushes`).
 pub(crate) static FLUSHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// This backend's waits for the structure lock as an inserter (`manifest::structure_lock_polling`:
+/// past four times the threshold, or to publish new jsonb paths), and their microseconds.
+pub(crate) static STRUCTURE_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static STRUCTURE_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// TIN's row threshold for a flush; the byte threshold is the index's `max_mutable_segment_size`.
 const FLUSH_ROWS: u64 = 16_384;
 
 /// Flushes the list if `pending` (what an append just left) is over a threshold and the structure
-/// lock is free. Over four times a threshold the inserter waits for the lock instead: backpressure.
-/// The caller holds no buffer lock (lock order: the structure lock, then buffers). True iff this
-/// call published a flush.
+/// lock is free. Over four times a threshold the inserter waits for the lock instead
+/// (backpressure), polling for it so that it never queues behind a VACUUM
+/// (`structure_lock_polling`). The caller holds no buffer lock (lock order: the structure lock,
+/// then buffers). True iff this call published a flush.
 pub(crate) fn maybe_flush(index: &PgRelation, pending: &PendingRef) -> bool {
     let bytes = crate::options::flush_bytes(index);
     let over = |p: &PendingRef, times: u64| p.bytes > bytes * times || p.rows > FLUSH_ROWS * times;
     if !over(pending, 1) {
         return false;
     }
-    let Some(guard) = (if over(pending, 4) { Some(structure_lock_waiting(index)) } else { structure_lock(index, false) }) else { return false };
+    let Some(guard) = (if over(pending, 4) { structure_lock_polling(index, Waiter::Threshold, None) } else { structure_lock(index, false) }) else { return false };
     // whoever held the lock may have flushed already
     let now = read_meta(index).pending;
     if !over(&now, 1) || now.head == now.tail {

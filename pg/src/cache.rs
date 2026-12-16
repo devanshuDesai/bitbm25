@@ -68,25 +68,28 @@ fn count(all: &AtomicU64, locked: &AtomicU64) {
     }
 }
 
-/// The cache's wait events, in pg_stat_activity's `Extension` class (Postgres 17+): writing a
-/// file, and making it durable (sync, link or rename, the directory's sync). A backend waiting for
-/// another's build of a file waits for its lock, as for any lock (`Lock:page`).
+/// The extension's wait events, in pg_stat_activity's `Extension` class (Postgres 17+): writing a
+/// cache file, and making it durable (sync, link or rename, the directory's sync); and an
+/// inserter's polling for the structure lock (`manifest::structure_lock_polling`). A backend
+/// waiting for another's build of a file waits for its lock, as for any lock (`Lock:page`).
 #[derive(Clone, Copy)]
 enum Event {
     Write,
     Sync,
+    StructureLock,
 }
 
 /// The events' ids, 0 until registered; the generic `Extension` event stands in for one that
 /// isn't.
-static EVENT_IDS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static EVENT_IDS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
-/// Registers the cache's wait events by name (`WaitEventExtensionNew`), once per backend, where a
-/// failure can be caught: in an internal subtransaction (`diag::catching`), so a cluster with no
+/// Registers the extension's wait events by name (`WaitEventExtensionNew`), once per backend, where
+/// a failure can be caught: in an internal subtransaction (`diag::catching`), so a cluster with no
 /// room for another custom wait event (Postgres raises "too many custom wait events") logs it once
-/// and reports the cache's waits as the generic `Extension` event, and never fails the statement.
-/// Called at the start of every path that writes a cache file, never inside a write, a critical
-/// section or while an LWLock is held (it is skipped there, to be tried at the next start).
+/// and reports these waits as the generic `Extension` event, and never fails the statement.
+/// Called at the start of every path that writes a cache file or polls for the structure lock,
+/// never inside a write, a critical section or while an LWLock is held (it is skipped there, to be
+/// tried at the next start).
 fn register_events() {
     static TRIED: AtomicBool = AtomicBool::new(false);
     if TRIED.load(Relaxed) || !crate::diag::can_catch() {
@@ -95,23 +98,41 @@ fn register_events() {
     TRIED.store(true, Relaxed);
     // SAFETY: NUL-terminated names shorter than NAMEDATALEN; Postgres returns each event's id,
     // registering the name once for the cluster.
-    match crate::diag::catching(|| unsafe { [pg_sys::WaitEventExtensionNew(c"Bitbm25CacheFileWrite".as_ptr()), pg_sys::WaitEventExtensionNew(c"Bitbm25CacheFileSync".as_ptr())] }) {
+    match crate::diag::catching(|| unsafe {
+        [
+            pg_sys::WaitEventExtensionNew(c"Bitbm25CacheFileWrite".as_ptr()),
+            pg_sys::WaitEventExtensionNew(c"Bitbm25CacheFileSync".as_ptr()),
+            pg_sys::WaitEventExtensionNew(c"Bitbm25StructureLock".as_ptr()),
+        ]
+    }) {
         Ok(ids) => {
             for (slot, id) in EVENT_IDS.iter().zip(ids) {
                 slot.store(id, Relaxed);
             }
         }
-        Err(e) => pgrx::log!("bitbm25: the cache's wait events are reported as Extension: {e}"),
+        Err(e) => pgrx::log!("bitbm25: the extension's wait events are reported as Extension: {e}"),
     }
+}
+
+/// `e`'s wait event info: its id, or the generic `Extension` event while it isn't registered.
+fn event_info(e: Event) -> u32 {
+    match EVENT_IDS[e as usize].load(Relaxed) {
+        0 => pg_sys::PG_WAIT_EXTENSION,
+        id => id,
+    }
+}
+
+/// The wait event an inserter polling for the structure lock reports, `Bitbm25StructureLock`
+/// (registered first, with the cache's events).
+pub(crate) fn structure_wait_event() -> u32 {
+    register_events();
+    event_info(Event::StructureLock)
 }
 
 /// `f`, reported as `e` while it runs. Postgres's wait events don't nest, so `f` is a leaf: a
 /// system call, not anything that reads pages (which report their own).
 fn waiting<T>(e: Event, f: impl FnOnce() -> T) -> T {
-    let info = match EVENT_IDS[e as usize].load(Relaxed) {
-        0 => pg_sys::PG_WAIT_EXTENSION,
-        id => id,
-    };
+    let info = event_info(e);
     // SAFETY: this backend's wait-event slot; an error inside `f` is reset by the abort.
     unsafe { pg_sys::pgstat_report_wait_start(info) };
     let out = f();
