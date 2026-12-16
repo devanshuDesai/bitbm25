@@ -165,13 +165,38 @@ mod bitbm25 {
         query: &str,
     ) -> TableIterator<'static, (name!(participant, i32), name!(pid, i32), name!(peak, i64), name!(live, i64), name!(len, Option<i64>), name!(complete, bool))> {
         let rel = crate::am::open_bitbm25_index(index.oid());
-        // (EXPLAIN ANALYZE isn't read-only SPI: run writable, as the query's own caller would)
-        let (heap, plan) = Spi::connect_mut(|c| {
-            let t = c.update(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {query}"), None, &[]).unwrap_or_else(|e| panic!("{e}"));
+        // SPI refuses EXPLAIN when read-only (a utility statement counts as a write), so it runs
+        // with read_only = false, but through SPI_execute itself: pgrx's update() first assigns the
+        // transaction an id (it marks the transaction mutable), which a sampled read must not get.
+        // The call must leave this backend's transaction id as it found it.
+        // SAFETY: reads this backend's transaction state.
+        let xid_before = unsafe { pg_sys::GetTopTransactionIdIfAny() };
+        let explain = std::ffi::CString::new(format!("EXPLAIN (ANALYZE, FORMAT JSON) {query}")).unwrap_or_else(|e| panic!("{e}"));
+        let (heap, plan) = Spi::connect(|_| {
+            // SAFETY: inside Spi::connect's SPI_connect; the statement text is a valid C string.
+            let rc = unsafe { pg_sys::SPI_execute(explain.as_ptr(), false, 0) };
+            if rc != pg_sys::SPI_OK_UTILITY as i32 {
+                error!("measure_pending_peaks: EXPLAIN returned SPI code {rc}");
+            }
             let heap = heap(); // before the plan is read into this heap
-            let plan = t.first().get_one::<pgrx::Json>().unwrap_or_else(|e| panic!("{e}")).map(|j| j.0);
+            // SAFETY: SPI_execute just set SPI_tuptable and SPI_processed; SPI_getvalue palloc's
+            // the text of row 0, column 1 in SPI's context, which SPI_finish frees.
+            let text = unsafe {
+                let t = pg_sys::SPI_tuptable;
+                if t.is_null() || pg_sys::SPI_processed == 0 {
+                    None
+                } else {
+                    let v = pg_sys::SPI_getvalue(*(*t).vals, (*t).tupdesc, 1);
+                    (!v.is_null()).then(|| std::ffi::CStr::from_ptr(v).to_string_lossy().into_owned())
+                }
+            };
+            let plan = text.map(|s| serde_json::from_str::<serde_json::Value>(&s).unwrap_or_else(|e| panic!("{e}")));
             (heap, plan)
         });
+        // SAFETY: as above.
+        if unsafe { pg_sys::GetTopTransactionIdIfAny() } != xid_before {
+            error!("measure_pending_peaks: running the query assigned a transaction id; it must only read");
+        }
         let workers = plan.as_ref().map_or(0, launched);
         let len = crate::view::measured::pending_len(&rel);
         drop(plan);

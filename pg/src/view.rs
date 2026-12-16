@@ -231,12 +231,7 @@ pub(crate) fn pending_bytes(rel: &PgRelation, r: &PendingRef, desc: &crate::desc
 /// The pending part a parallel scan's claimant builds from the list (R13).
 pub(crate) fn pending_from_entries(rel: &PgRelation, r: &PendingRef, desc: &crate::descriptor::Descriptor) -> Segment {
     PENDING_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    #[cfg(feature = "measure")]
-    let started = std::time::Instant::now();
-    let seg = pending_builder(desc, crate::pending::read_pending_under(rel, r, desc)).finish().unwrap_or_else(raise);
-    #[cfg(feature = "measure")]
-    crate::measure::built(started.elapsed());
-    seg
+    pending_builder(desc, crate::pending::read_pending_under(rel, r, desc)).finish().unwrap_or_else(raise)
 }
 
 /// Bytes in memory aligned to 8 (as `Segment::from_bytes` takes them).
