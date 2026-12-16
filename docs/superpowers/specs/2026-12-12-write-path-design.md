@@ -7,7 +7,8 @@ Round 2 (same day) corrected §4.1's format hook, the record's column count and 
 §4.3's equality contract, merge memory and segment accounting, §5's WAL and read rows, and §6's
 default selection. Round 3 (2026-12-15) corrected how §5's WAL row bounds its scan: sampled
 flushed positions can fall inside a record, and a record split between two scans was counted by
-neither.
+neither. Round 4 (2026-12-15) shortened §4.3's poll interval so a released lock is seen promptly,
+and named in §9 call 5 the waiting-insert cost that polling can still leave.
 **Code it starts from:** `piece-es-d` at `3896a05` (wave 4's D3 and D4 with their review fixes).
 **Evidence:**
 - open-search-bench `research/fts/write-path-techniques.md`, the survey of 29 techniques and three ranked designs;
@@ -251,9 +252,10 @@ that lock for its whole exclusion pass. Past `deadlock_timeout` the deadlock che
 inserter blocked by an autovacuum worker and cancels the worker (`ProcSleep`), which loses its heap
 pass. D3's second review found this; it predates D3. The same rule fixed D3's cache-file builder
 lock.
-- The 4× wait becomes a loop: `ConditionalLockPage`, and if the lock is busy, `WaitLatch` for
-  10 ms under a wait event of its own, then `CHECK_FOR_INTERRUPTS`. VACUUM's heap truncation
-  polls for its lock the same way (`lazy_truncate_heap`).
+- The 4× wait becomes a loop: `ConditionalLockPage`, and if the lock is busy, `WaitLatch` under
+  a wait event of its own, then `CHECK_FOR_INTERRUPTS`. The sleep starts at 1 ms and doubles up to
+  10 ms, so a short hold costs a short wait and a long one costs at most 100 polls a second.
+  VACUUM's heap truncation polls for its lock in the same way (`lazy_truncate_heap`).
 - Cancel and `statement_timeout` still end the wait. `lock_timeout` does not apply, and the wait
   shows in `pg_stat_activity` under its wait event, not in `pg_locks`. The README says so.
 - `descriptor::extend` has the same wait: an INSERT whose row brings a new jsonb path takes the
@@ -498,9 +500,11 @@ decisions from the user. The fifth came later, from D3's second review:
    count read from the manifest. A cross-backend count would need shared memory, and a durable one
    would need new metapage fields. The anti-goals rule out both.
 5. **The 4× wait polls instead of queueing** (§4.3), so no inserter cancels an autovacuum worker.
-   The cost: `lock_timeout` no longer bounds that wait. The other fix, shortening how long
-   `ambulkdelete` holds the structure lock, is left for later because it changes the exclusion
-   pass.
+   The cost: `lock_timeout` no longer bounds that wait. A waiting insert also learns of the
+   release up to one sleep late (at most 10 ms), where a queued one is woken at once. The plan
+   measures that against W0 with matched instrumentation and no allowance; any cost left goes to
+   you as a trade. The other fix, shortening how long `ambulkdelete` holds the structure lock, is
+   left for later because it changes the exclusion pass.
 6. **No assumed default for `pending_analyzed` or `merge_on_insert`** (§6). This replaces the
    first draft's "on by default". The plan's adversarial review pointed out that on would slow
    every upgrading user's single-row INSERTs by an estimated 1.35–2.71×, which your direction
