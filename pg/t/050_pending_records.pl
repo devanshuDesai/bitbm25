@@ -85,7 +85,7 @@ SKIP: {
 	$primary->wait_for_replay_catchup($standby);
 	is($standby->safe_psql('postgres', "SELECT bitbm25.test_twin_bits('t_a'::regclass, 't_b'::regclass, $qarray)"), 'ok', 'the standby answers exactly before the flush');
 	$p->('VACUUM t');
-	$primary->wait_for_replay_catchup($standby);
+	$primary->wait_for_catchup($standby, 'replay', $primary->lsn('insert')); # the flush's WAL has no xid
 	is($standby->safe_psql('postgres', "SELECT bitbm25.test_twin_bits('t_a'::regclass, 't_b'::regclass, $qarray)"), 'ok', 'and after the primary flushed them');
 	$standby->stop;
 	$primary->stop;
@@ -401,7 +401,8 @@ SKIP: {
 			my $len = $sum / $rows;
 			is($len, int($len), "$what: every record is $len bytes");
 			my ($k, $n_tail) = ($pages[0][2] / $len, $pages[-1][2] / $len);
-			my ($ox, $x) = @{$pages[1]}[0, 1];
+			# X, the list's second page, read on the primary (not from @pages, the standby's walk)
+			my ($ox, $x) = split /\|/, $p->("SELECT ordinal, block FROM bitbm25.test_pending_pages('$idx'::regclass) OFFSET 1 LIMIT 1");
 			my @captured = map { $_->[1] } @pages[1 .. $#pages];
 
 			# R parks before reading X
@@ -425,7 +426,8 @@ SKIP: {
 				$s->poll_query_until('postgres', q{SELECT count(*) = 1 FROM pg_stat_activity WHERE wait_event = 'bitbm25-pending-before-page'}) or die 'no participant parked';
 				is($s->safe_psql('postgres', q{SELECT backend_type || ',' || (leader_pid = } . $rpid . q{)::text FROM pg_stat_activity WHERE wait_event = 'bitbm25-pending-before-page'}),
 					'parallel worker,true', "$what: the parked process is R's parallel worker");
-				ok((grep { $_ == $x } map { $_->[1] } @pages), "$what: X is in the kind-2 range");
+				my ($head, $tail) = split /\|/, $s->safe_psql('postgres', "SELECT head >> 16, tail >> 16 FROM bitbm25.measure_manifest_state('$idx'::regclass)");
+				ok($head < $ox && $ox <= $tail, "$what: X (ordinal $ox) is in the kind-2 range the standby's metapage names, past its head page ($head), not past its tail page ($tail)");
 			} else {
 				$s->wait_for_event('client backend', 'bitbm25-pending-before-page');
 			}

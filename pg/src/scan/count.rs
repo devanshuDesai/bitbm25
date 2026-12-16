@@ -195,10 +195,18 @@ fn count_pending(inner: &CountInner, view: &View) {
     }
 }
 
-/// The cache files mapped and built since `at` (`cache::files` then), counted if the scan counts.
-fn count_files(inner: &CountInner, at: (u64, u64)) {
+/// Where opening views starts counting from: the cache files mapped and built so far
+/// (`cache::files`) and the pending parts built and rewritten (`view::prepared_mark`).
+fn opened_mark() -> ((u64, u64), crate::view::PreparedMark) {
+    (crate::cache::files(), crate::view::prepared_mark())
+}
+
+/// What opening views did since `at` (`opened_mark` then): cache files mapped and built, pending
+/// parts built and rewritten, and the compaction peak; counted if the scan counts.
+fn count_opened(inner: &CountInner, at: ((u64, u64), crate::view::PreparedMark)) {
     if let Some(c) = &inner.counting {
-        c.files_since(at);
+        c.files_since(at.0);
+        c.prepared_since(at.1);
     }
 }
 
@@ -357,10 +365,10 @@ unsafe fn run(s: *mut CountState, inner: &mut CountInner) -> Vec<OutRow> {
     let n = asked.len();
     // count mode: count(*) alone, the count path and its protocol
     if keys.is_empty() && asked == [(Agg::Count(None), None)] {
-        let files = crate::cache::files();
+        let opened = opened_mark();
         // SAFETY: our node.
         let n = unsafe { count(s, inner) };
-        count_files(inner, files);
+        count_opened(inner, opened);
         let mut st = AggState::default();
         st.count = n;
         return vec![OutRow { key: Vec::new(), states: vec![st] }];
@@ -377,10 +385,10 @@ unsafe fn run(s: *mut CountState, inner: &mut CountInner) -> Vec<OutRow> {
     if asked.iter().any(|(a, _)| matches!(a, Agg::Percentile { cont: true, .. })) {
         crate::scan::agg::round_percentiles_as_server();
     }
-    let files = crate::cache::files();
+    let opened = opened_mark();
     // SAFETY: our node.
     let out = unsafe { aggregate(s, inner, &asked, &keys) };
-    count_files(inner, files);
+    count_opened(inner, opened);
     let mut groups: Vec<OutRow> = out
         .groups
         .into_iter()

@@ -1528,6 +1528,46 @@ pub(crate) mod tests {
         assert_eq!(parts_of("pd_idx").iter().map(|p| p.0).collect::<Vec<_>>(), [100, 50]);
     }
 
+    /// A count node and an aggregate node count what opening their views prepared, as the row
+    /// scan does: with reuse on, the landed rows' part built ("Pending Prepared" 1), then the
+    /// next batch's part merged with it ("Pending Rewritten" the run's rows, "Pending Peak" the
+    /// compaction's bytes), beside the bytes the view holds. Under `EXPLAIN (ANALYZE)` each time.
+    #[pg_test]
+    fn count_nodes_count_their_preparation() {
+        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
+        for (t, select) in [("cn", "count(*)"), ("ca", "count(*), sum(v)")] {
+            Spi::run(&format!("CREATE TABLE {t} (id int, body text, v int8); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, v) WITH (tokenizer = 'whitespace', {BIG})")).unwrap();
+            let sql = format!("SELECT {select} FROM {t} WHERE body ==> 'c'");
+            let node = || {
+                let plan = Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}")).unwrap().unwrap().0;
+                fn find(v: &serde_json::Value) -> Option<serde_json::Value> {
+                    if v.get("Custom Plan Provider").and_then(|p| p.as_str()) == Some("bitbm25 count") {
+                        return Some(v.clone());
+                    }
+                    match v {
+                        serde_json::Value::Object(o) => o.values().find_map(find),
+                        serde_json::Value::Array(a) => a.iter().find_map(find),
+                        _ => None,
+                    }
+                }
+                find(&plan).unwrap_or_else(|| panic!("{sql}: no bitbm25 count node: {plan}"))
+            };
+            let counters = |n: &serde_json::Value| ["Pending Prepared", "Pending Rewritten", "Pending Peak", "Pending Bytes"].map(|k| n[k].as_i64().unwrap_or_else(|| panic!("{sql}: no {k}: {n}")));
+            let batch = |from: i32| Spi::run(&format!("INSERT INTO {t} SELECT g, 'c w' || g % 10, g FROM generate_series({from}, {}) g", from + 49)).unwrap();
+            batch(1);
+            let [prepared, rewritten, peak, bytes] = counters(&node());
+            assert_eq!((prepared, rewritten, peak), (1, 0, 0), "{sql}: the first batch's part built");
+            assert!(bytes > 0, "{sql}");
+            batch(51);
+            let [prepared, rewritten, peak, bytes] = counters(&node());
+            assert_eq!(parts_of(&format!("{t}_idx")).iter().map(|p| p.0).collect::<Vec<_>>(), [100], "{sql}");
+            assert_eq!((prepared, rewritten), (1, 100), "{sql}: the second batch's part built and merged with the first");
+            assert!(peak >= bytes && bytes > 0, "{sql}: the compaction held its inputs and its output: {peak} {bytes}");
+            let [prepared, rewritten, peak, _] = counters(&node());
+            assert_eq!((prepared, rewritten, peak), (0, 0, 0), "{sql}: the cached part reused");
+        }
+    }
+
     /// EXPLAIN ANALYZE's "Pending Peak" of `sql`.
     fn pending_peak(sql: &str) -> i64 {
         let plan = Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}")).unwrap().unwrap().0;
@@ -1543,17 +1583,18 @@ pub(crate) mod tests {
 
     /// I22 (measure): a heap scope opened before the first pending allocation and kept across the
     /// sequence sees a compaction's inputs, the part older than the run and the output live at
-    /// once: parts of 4,000 and 250 rows, then 250 more, whose part `merge_plan` merges with the
-    /// older 250 while the 4,000's part is live. The scope's peak is at least those four parts'
-    /// serialized bytes ("Pending Peak", which is that sum and at least the three
-    /// `test_pending_parts` shows). What is live after the query is the retained parts: released
-    /// (`view::forget`), the heap is back where the scope opened, within 64 kB, so no compaction
-    /// input stayed. (A built part holds more than its serialized length: R25 reports serialized
-    /// lengths beside memory, never as memory.) Negative control: a scope reopened before the
-    /// compacting query (revision 5's bracket) counts only what that query allocates: what it
-    /// calls live misses the retained parts, the 4,000's above all. (Its peak can't show this at
-    /// a test's sizes: the merge's fixed write buffers and the build's transient outweigh these
-    /// parts, so the bracket's peak passes the parts' sum either way.)
+    /// once: parts of 4,000 rows (about 7 kB each: a part of tens of MB) and 25, then 25 more,
+    /// whose part `merge_plan` merges with the older 25 while the 4,000's part is live. The
+    /// scope's peak is at least those four parts' serialized bytes ("Pending Peak", which is that
+    /// sum and at least the three `test_pending_parts` shows). What is live after the query is the
+    /// retained parts: released (`view::forget`), the heap is back where the scope opened, within
+    /// 64 kB, so no compaction input stayed. (A built part holds more than its serialized length:
+    /// R25 reports serialized lengths beside memory, never as memory.) Negative control: a scope
+    /// reopened before the compacting query (revision 5's bracket) counts only what that query
+    /// allocates, the small parts' build and merge (the merge's fixed write buffers included): its
+    /// peak is below the parts' sum, the 4,000's part being far larger than all of that, and what
+    /// it calls live misses the retained parts. (The scope is read before `test_pending_parts`,
+    /// which serializes every part into memory to measure it.)
     #[pg_test]
     fn heap_scope_sees_coexisting_parts() {
         let two = |sql: &str| {
@@ -1576,19 +1617,20 @@ pub(crate) mod tests {
                 Spi::run(&format!("INSERT INTO {t} SELECT g, 'z' || g % 7 || ' ' || bitbm25.test_entropy_text(g, {bytes}) FROM generate_series({from}, {}) g", from + n - 1)).unwrap()
             };
             let (open, _) = two("SELECT live, peak FROM bitbm25.measure_heap_scope(true)");
-            batch(10_001, 4000, 2500);
+            batch(10_001, 4000, 7000);
             Spi::run(&q).unwrap();
-            batch(20_001, 250, 1000);
+            batch(20_001, 25, 100);
             Spi::run(&q).unwrap();
             let before = parts_of(&index);
-            assert_eq!(before.iter().map(|p| p.0).collect::<Vec<_>>(), [4000, 250], "{t}");
-            batch(30_001, 250, 1000);
+            assert_eq!(before.iter().map(|p| p.0).collect::<Vec<_>>(), [4000, 25], "{t}");
+            batch(30_001, 25, 100);
             let bracket = if per_query { two("SELECT live, peak FROM bitbm25.measure_heap_scope(true)").0 } else { open };
             let sum = pending_peak(&q);
-            let after = parts_of(&index);
-            assert_eq!(after.iter().map(|p| p.0).collect::<Vec<_>>(), [4000, 500], "{t}: the run of two 250s compacted");
-            assert!(sum >= before[0].1 + before[1].1 + after[1].1, "{t}: Pending Peak {sum} holds the 4,000's part, the first 250's and the output: {before:?} {after:?}");
+            // read before `parts_of`, which serializes each part to measure it
             let (live, peak) = two("SELECT live, peak FROM bitbm25.measure_heap_scope(false)");
+            let after = parts_of(&index);
+            assert_eq!(after.iter().map(|p| p.0).collect::<Vec<_>>(), [4000, 50], "{t}: the run of two 25s compacted");
+            assert!(sum >= before[0].1 + before[1].1 + after[1].1, "{t}: Pending Peak {sum} holds the 4,000's part, the first 25's and the output: {before:?} {after:?}");
             crate::view::forget(&open_named(&index));
             let (released, _) = two("SELECT live, peak FROM bitbm25.measure_heap_scope(false)");
             assert!(live - released >= after[0].1 + after[1].1, "{t}: the retained parts hold at least their serialized bytes: {} {after:?}", live - released);
@@ -1598,7 +1640,8 @@ pub(crate) mod tests {
         let (_, peak, sum, live, retained) = seen[0];
         assert!(peak >= sum, "the whole-sequence scope's peak {peak} ≥ the parts live at once {sum}: {seen:?}");
         assert!((live - retained).abs() <= 64 << 10, "live after the query {live} is the retained parts {retained}, within 64 kB: {seen:?}");
-        let (_, _, _, bracket_live, bracket_retained) = seen[1];
+        let (_, bracket_peak, bracket_sum, bracket_live, bracket_retained) = seen[1];
+        assert!(bracket_peak < bracket_sum, "negative control: a scope reopened per query reports a peak {bracket_peak} below the parts live at once {bracket_sum}: {seen:?}");
         assert!(bracket_retained - bracket_live > 64 << 10, "negative control: a scope reopened per query calls {bracket_live} live, missing the retained parts' {bracket_retained}: {seen:?}");
     }
 

@@ -261,7 +261,7 @@ fn from_counters(a: [u64; COUNTERS]) -> HostCounters {
 }
 
 /// `a` with `b` added: every count summed, the peaks' max.
-pub(super) fn add_counters(a: HostCounters, b: &HostCounters) -> HostCounters {
+pub(crate) fn add_counters(a: HostCounters, b: &HostCounters) -> HostCounters {
     let (x, y) = (to_counters(&a), to_counters(b));
     from_counters(std::array::from_fn(|i| if i == PEAK_AT { x[i].max(y[i]) } else { x[i] + y[i] }))
 }

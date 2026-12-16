@@ -28,7 +28,8 @@ my $s = sub { $standby->safe_psql('postgres', $_[0]) };
 my @queries = ('a1', 'a2 b3', 'a0 OR c7', '[b1, b2] AND NOT a3', 'c250 OR c251');
 sub exact {
 	my ($label, $index) = @_;
-	$primary->wait_for_replay_catchup($standby);
+	# to the insert position: VACUUM's flush writes WAL with no xid, which commit doesn't flush
+	$primary->wait_for_catchup($standby, 'replay', $primary->lsn('insert'));
 	my $bad = join('; ', grep { $_ ne 'ok' } map { $s->("SELECT bitbm25.test_check('$index'::regclass, '$_')") } @queries);
 	is($bad, '', "$label: the standby's results are exact");
 }

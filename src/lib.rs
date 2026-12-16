@@ -2760,9 +2760,9 @@ impl Merge {
         self.admit(&views)?;
         let stop = self.stop.unwrap_or_else(|| Box::new(|| false));
         let Some(dir) = &self.scratch else {
-            let idx = merged(&views, self.schema.as_deref(), None, self.threads, &*stop)?.finish();
-            idx.write_to(out)?;
-            return Ok(Segment(Arc::new(idx)).info());
+            let seg = merged_in_memory(&views, self.schema.as_deref(), self.threads, &*stop)?;
+            seg.write_to(out)?;
+            return Ok(seg.info());
         };
         // The segment is assembled as a file under the scratch directory (its header is written last,
         // which needs a seek), then copied to `out` front to back; the directory goes with it.
@@ -2777,16 +2777,14 @@ impl Merge {
     /// The merged segment, held in memory: `write_to`'s path without a scratch directory
     /// (postings and positions in memory too), returning the segment rather than writing it.
     /// `Segment::write_to` then writes exactly the bytes `write_to` would. A scratch directory or
-    /// a memory budget (which holds only with one) is refused (`InvalidInput`).
+    /// a memory budget (which holds only with one) is refused (`InvalidInput`), before anything
+    /// is merged.
     pub fn finish(self) -> io::Result<Segment> {
-        let views = views(&self.parts);
-        self.admit(&views)?;
-        if self.scratch.is_some() {
-            return Err(bad_input("Merge::finish holds the segment in memory: use write_to with a scratch directory"));
+        if self.scratch.is_some() || self.memory.is_some() {
+            return Err(bad_input("Merge::finish holds the merged segment, its postings and positions in memory, where neither a scratch directory nor a memory budget applies: use write_to for those"));
         }
         let stop = self.stop.unwrap_or_else(|| Box::new(|| false));
-        let idx = merged(&views, self.schema.as_deref(), None, self.threads, &*stop)?.finish();
-        Ok(Segment(Arc::new(idx)))
+        merged_in_memory(&views(&self.parts), self.schema.as_deref(), self.threads, &*stop)
     }
 
     /// W0's admission, before anything is merged: a budget needs a scratch directory, and must
@@ -2855,6 +2853,12 @@ fn merge_needs(segs: &[SegView], threads: usize) -> usize {
 
 /// Terms of about this many bytes of input are merged as one batch.
 const MERGE_BATCH: u64 = 16 << 20;
+
+/// A merge without a scratch directory: the segment assembled in memory (`Merge::write_to`'s
+/// path without one, and `Merge::finish`).
+fn merged_in_memory(segs: &[SegView], schema: Option<&Schema>, threads: usize, stop: &dyn Fn() -> bool) -> io::Result<Segment> {
+    Ok(Segment(Arc::new(merged(segs, schema, None, threads, stop)?.finish())))
+}
 
 fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path, Option<&seg::Held>)>, threads: usize, stop: &dyn Fn() -> bool) -> io::Result<seg::Assembler> {
     let Some(&(first, _)) = segs.first() else {

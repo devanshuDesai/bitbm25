@@ -945,8 +945,8 @@ fn merge_of(schema: &Arc<Schema>, segs: &[bitbm25::Segment]) -> bitbm25::Merge {
 
 /// `Merge::finish` then `Segment::write_to` writes exactly W0's `Merge::write_to` bytes (both of
 /// its paths: in memory and through a scratch directory), says how many, and a merge of finished
-/// merges is the same again; a memory budget without a scratch directory is refused as
-/// `write_to` refuses it.
+/// merges is the same again. `finish` refuses a scratch directory and a memory budget alike,
+/// pointing to `write_to` (not to the scratch directory it would then refuse).
 #[test]
 fn merge_finish_equals_write_to() {
     let (s, segs) = three_segments();
@@ -981,7 +981,16 @@ fn merge_finish_equals_write_to() {
     merge_of(&wide, &segs).finish().unwrap().write_to(&mut out3).unwrap();
     assert_ne!(w0_wide, w0, "the wider schema shows in the segment");
     assert_eq!(out3, w0_wide, "finish under the current schema");
-    assert_eq!(refused(merge_of(&s, &segs).memory(1 << 30).finish().map(|s| s.info())), (io::ErrorKind::InvalidInput, "invalid-input"));
+    let dir = std::env::temp_dir().join(format!("bitbm25-merge-finish-refused-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (what, m) in [("a budget", merge_of(&s, &segs).memory(1 << 30)), ("a scratch directory", merge_of(&s, &segs).scratch(&dir)), ("both", merge_of(&s, &segs).memory(1 << 30).scratch(&dir))] {
+        let e = m.finish().map(|s| s.info()).expect_err(what);
+        assert_eq!((e.kind(), id_of(&e)), (io::ErrorKind::InvalidInput, "invalid-input"), "{what}");
+        let text = e.to_string();
+        assert!(text.contains("use write_to") && !text.contains("set Merge::scratch"), "{what}: {text}");
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing written under the scratch directory");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// `Segment::write_to` writes what `Builder::write_to` writes for the same rows, says how many,

@@ -41,8 +41,10 @@ pub(crate) static MAX_PARALLEL_WORKERS: pgrx::GucSetting<i32> = pgrx::GucSetting
 /// every larger count; 45,000 is the crossing, interpolated in log(matches).
 pub(crate) static PARALLEL_MIN_MATCHES: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(45_000);
 
-/// `bitbm25.parallel_pending_bytes`: the largest pending-rows segment a parallel scan's leader
-/// builds for its workers (R13); a larger one is built from the list by the worker that claims it.
+/// `bitbm25.parallel_pending_bytes`: the most bytes of pending parts a parallel scan's leader
+/// passes its workers, framed (C2, kind 1); past it the leader passes the list's range they
+/// cover, and each participant that needs the pending rows builds them once as one segment
+/// (kind 2).
 pub(crate) static PARALLEL_PENDING_BYTES: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(64 << 20);
 
 /// `bitbm25.partition_statistics` (spec §4 "Statistics"): a scored scan of a partition read
@@ -153,8 +155,8 @@ pub(crate) fn register_gucs() {
     );
     pgrx::GucRegistry::define_int_guc(
         c"bitbm25.parallel_pending_bytes",
-        c"Sets the largest segment of pending rows a parallel bitbm25 scan's leader builds for its workers.",
-        c"A larger one is built from the pending list by the worker that claims it.",
+        c"Sets the most bytes of pending parts a parallel bitbm25 scan's leader passes to its workers.",
+        c"Past it, each participant that needs the pending rows builds them from the pending list as one segment.",
         &PARALLEL_PENDING_BYTES,
         0,
         (1 << 30) - 1,

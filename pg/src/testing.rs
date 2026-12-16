@@ -843,7 +843,11 @@ mod bitbm25 {
 
     /// C2: this backend's next parallel scans' workers wait on a DSM condition variable before
     /// reporting their counters, until the leader's shutdown (which snapshots its accounting
-    /// first) releases them.
+    /// first) releases them. Anything that waits for the workers before that shutdown waits
+    /// forever: a Gather's rescan, a leader that doesn't participate (a worker's tuples reach it
+    /// only after the worker's report), or one that does but reads to the end of the workers'
+    /// queues (no `LIMIT` it reaches itself). Safe only as `parallel_limit_incomplete` uses it:
+    /// the leader participating, under a `LIMIT` its own rows meet, run once.
     #[pg_extern]
     fn test_hold_worker_report(hold: bool) {
         crate::mutations::require_superuser("test_hold_worker_report");

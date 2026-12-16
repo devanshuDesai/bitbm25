@@ -859,21 +859,56 @@ mod tests {
     }
 
     /// Kind 1, every shipped part claimed once: ordered (top 10 over fewer matches) and unordered
-    /// scans exact; "Pending Built" 0 beside "Pending Prepared", "Pending Claims" the parts'.
+    /// scans exact; "Pending Built" 0 and "Pending Prepared" 0 (the leader's parts were prepared
+    /// by `p_table`'s reads; the workers' come in the frame), "Pending Claims" the parts', with
+    /// the leader participating or not.
     #[pg_test]
     fn parallel_parts_disjoint_terms() {
         p_table("p");
         c2_settings();
         let ordered = "SELECT id, bitbm25.score(ctid) FROM p WHERE body ==> 'rare' ORDER BY bitbm25.score(ctid) DESC, id LIMIT 10";
         let unordered = "SELECT id, bitbm25.score(ctid) FROM p WHERE body ==> 'v1 OR v2 OR v3 OR rare'";
-        for (sql, how) in [(ordered, How::Ordered), (unordered, How::Set)] {
-            let n = topology(sql, Some(3));
-            assert_eq!(kind(), 1, "{sql}");
-            assert_eq!(n["Pending Built"], serde_json::json!(0), "{n}");
-            assert!(n["Pending Prepared"].as_i64().is_some_and(|p| p >= 0), "{n}");
-            exact("p", sql, how);
+        for leader in ["off", "on"] {
+            Spi::run(&format!("SET parallel_leader_participation = {leader}")).unwrap();
+            for (sql, how) in [(ordered, How::Ordered), (unordered, How::Set)] {
+                let n = topology(sql, Some(3));
+                assert_eq!(kind(), 1, "leader {leader}: {sql}");
+                assert_eq!(n["Pending Built"], serde_json::json!(0), "leader {leader}: {n}");
+                assert_eq!(n["Pending Prepared"], serde_json::json!(0), "leader {leader}: the parts were prepared already: {n}");
+                exact("p", sql, how);
+            }
         }
         assert_eq!(id_scores(ordered).len(), 6, "every rare row, fewer than the limit");
+    }
+
+    /// The pending peak combines by max, never summed: a leader's and its workers' counters
+    /// (`add_counters`, every other count summed), and one participant's preparations across
+    /// executions (`Counting::prepared_since` after two compactions, each with a peak of its own).
+    #[pg_test]
+    fn pending_peaks_combine_by_max() {
+        use crate::scan::exec::{Counting, HostCounters};
+        let a = HostCounters { pending_peak: 5, pending_rewritten: 1, pending_claims: 2, ..Default::default() };
+        let b = HostCounters { pending_peak: 7, pending_rewritten: 2, pending_claims: 3, ..Default::default() };
+        let c = crate::scan::exec::parallel::add_counters(a, &b);
+        assert_eq!((c.pending_peak, c.pending_rewritten, c.pending_claims), (7, 3, 5), "the peaks' max, the counts' sum");
+        Spi::run("SET bitbm25.enable_pending_reuse = on; CREATE TABLE pk (id int, body text); CREATE INDEX pk_idx ON pk USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 67108864)").unwrap();
+        let batch = |from: i32, n: i32| Spi::run(&format!("INSERT INTO pk SELECT g, 'c w' || g % 10 FROM generate_series({from}, {}) g", from + n - 1)).unwrap();
+        let read = || Spi::run("SELECT count(*) FROM pk WHERE body ==> 'c'").unwrap();
+        batch(1, 50);
+        read();
+        let counting = Counting::default();
+        let mut peaks = Vec::new();
+        // [50] and 50 more compact into [100]; [100] and 100 more into [200]
+        for (from, n) in [(51, 50), (101, 100)] {
+            batch(from, n);
+            let m = crate::view::prepared_mark();
+            read();
+            peaks.push(crate::view::prepared_since(m).2);
+            counting.prepared_since(m);
+        }
+        assert_eq!(pending_parts("pk_idx"), [200]);
+        assert!(peaks.iter().all(|&p| p > 0) && peaks[1] > peaks[0], "two compactions, each with its peak: {peaks:?}");
+        assert_eq!(counting.read().pending_peak, peaks[1], "the larger peak, not their sum: {peaks:?}");
     }
 
     /// A count over the parallel row scan (no bitbm25 count node): a part searched twice or missed
@@ -1036,16 +1071,19 @@ mod tests {
 
     /// I30: the data-dependent pending counters print under the engine counters' decision: an
     /// owner sees them; a role a row-level security policy restricts sees none (its engine
-    /// counters hidden too: the positive control), also through a partitioned table.
+    /// counters hidden too: the positive control), also through a partitioned table. Each plan
+    /// is C2's parallel topology (the restricted role's claims unread: they're hidden).
     #[pg_test]
     fn pending_counters_respect_rls() {
         p_table("p");
         Spi::run(
             "CREATE TABLE pp (id int, grp int, body text) PARTITION BY LIST (grp);
              CREATE TABLE pp0 PARTITION OF pp FOR VALUES IN (0); CREATE TABLE pp1 PARTITION OF pp FOR VALUES IN (1);
-             INSERT INTO pp SELECT g, g % 2, 'w' || g % 10 || ' common' FROM generate_series(1, 2000) g;
-             CREATE INDEX pp_idx ON pp USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 67108864);
-             INSERT INTO pp SELECT g, g % 2, 'v1 common' FROM generate_series(3001, 3100) g;
+             INSERT INTO pp SELECT g, g % 2, 'w' || g % 10 || ' common' FROM generate_series(1, 6000) g;
+             ANALYZE pp; SET maintenance_work_mem = '64MB';
+             CREATE INDEX pp_idx ON pp USING bitbm25 (body) WITH (tokenizer = 'whitespace', target_segment_count = 3, max_mutable_segment_size = 67108864);
+             INSERT INTO pp SELECT g, g % 2, 'v1 common' FROM generate_series(10001, 10100) g;
+             ANALYZE pp;
              CREATE ROLE bitbm25_rls; GRANT SELECT ON p, pp TO bitbm25_rls; GRANT USAGE ON SCHEMA bitbm25 TO bitbm25_rls;
              CREATE POLICY even ON p USING (id % 2 = 0); CREATE POLICY even ON pp USING (id % 2 = 0)",
         )
@@ -1066,7 +1104,8 @@ mod tests {
             assert!(!out.is_empty(), "no bitbm25 scan: {plan}");
             out
         };
-        for sql in ["SELECT id FROM p WHERE body ==> 'v1 OR rare'", "SELECT id FROM pp WHERE body ==> 'v1'"] {
+        for (sql, claims) in [("SELECT id FROM p WHERE body ==> 'v1 OR rare'", Some(3)), ("SELECT id FROM pp WHERE body ==> 'v1'", None)] {
+            topology(sql, claims);
             for n in nodes(&analyzed(sql)) {
                 for g in gated {
                     assert!(n[g].is_i64(), "the owner sees {g}: {n}");
@@ -1074,6 +1113,7 @@ mod tests {
                 assert!(n.get("Engine Counters").is_none(), "{n}");
             }
             Spi::run("ALTER TABLE p ENABLE ROW LEVEL SECURITY; ALTER TABLE pp ENABLE ROW LEVEL SECURITY; SET ROLE bitbm25_rls").unwrap();
+            topology(sql, None);
             let plan = analyzed(sql);
             Spi::run("RESET ROLE; ALTER TABLE p DISABLE ROW LEVEL SECURITY; ALTER TABLE pp DISABLE ROW LEVEL SECURITY").unwrap();
             for n in nodes(&plan) {

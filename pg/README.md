@@ -463,8 +463,9 @@ the switchover.
 heap did: `Segments`, `Segments Pruned`, `Blocks Scored`, `Blocks Skipped By Bound`, `Blocks
 Skipped By Filter`, `Rows Scored`, `Searches`, `Heap Fetches`, `Heap Pages`, `Cache Files Mapped`,
 `Cache Files Built` and `Pending Rows Searched`, typed in every format. Beside them, the pending
-rows' preparation: `Pending Prepared` (views prepared), `Pending Built` (pending segments built from
-the list's records), `Pending Claims` (pending parts a parallel participant searched), `Pending
+rows' preparation: `Pending Prepared` (pending parts built from the list as the scan's views were
+opened), `Pending Built` (pending segments parallel participants built from the leader's range of
+the list), `Pending Claims` (pending parts a parallel participant searched), `Pending
 Bytes` (the parts' serialized bytes the participants held), `Pending Peak` (the most serialized
 bytes one compaction held: its inputs, the other parts and its output) and `Pending Rewritten` (rows
 compactions copied). A parallel leader adds `Pending Accounting: complete`, or `incomplete` when it
@@ -493,8 +494,9 @@ for the table's pages (none when an index expression or the index's predicate ca
 marked `PARALLEL SAFE`: its participants compute them for each row), when the scan is expected to
 read at least `bitbm25.parallel_min_matches` (45,000, calibrated) matches, or rows for a matcher. The leader
 opens the index once and passes its view (each segment by its place in the index), its statistics
-and its pending rows' segment (up to `bitbm25.parallel_pending_bytes`, 64 MB; a larger one is built
-by the participant that claims it) to the workers through the query's shared memory: every
+and its pending rows' parts (framed together up to `bitbm25.parallel_pending_bytes`, 64 MB; past
+that, the range of the list they cover, from which each participant that needs the pending rows
+builds them once as one segment) to the workers through the query's shared memory: every
 participant searches the leader's parts with the leader's statistics, whatever commits meanwhile, so
 a parallel answer is the serial one, rows and scores bit for bit. Rows equal on every key of an
 `ORDER BY` may come in another order, and a `LIMIT` inside such a tie may keep other tied rows: add
