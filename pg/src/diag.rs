@@ -110,8 +110,9 @@ impl Diag {
     }
 
     /// The same report at NOTICE (piece 4's ruling R30): the id, the HINT's suffix and the object
-    /// fields as `raise` gives them. A NOTICE returns, so the context callback `raise` leaves for
-    /// the catching frame to unlink is unlinked here, after the report.
+    /// fields as `raise` gives them. A NOTICE returns, so the context callback, which unlinks
+    /// itself when errfinish calls it, is unlinked here after the report too, for a report no
+    /// destination took (errstart returned false and nothing called it).
     pub(crate) fn notice(self) {
         self.emit(PgLogLevel::NOTICE)
     }
@@ -179,22 +180,25 @@ unsafe fn pstrdup(s: &str) -> *mut c_char {
 }
 
 /// Links a context callback that sets the report's extra fields; it and its strings are palloc'd
-/// in `cx`, which must last until the report is made.
+/// in `cx`, which must last until the report is made. The catalog lookups run in the caller's
+/// context, so their temporaries go with it rather than pile up in `cx` (ErrorContext for a raise).
 unsafe fn push_extra(cx: pg_sys::MemoryContext, detail_log: Option<String>, relation: Option<(pg_sys::Oid, pg_sys::Oid)>, query: Option<(String, i32)>) {
-    // SAFETY: catalog reads that return null for what isn't there; palloc'd results, in `cx`.
+    // SAFETY: catalog reads that return null for what isn't there; palloc'd results, copied into
+    // `cx` (pstrdup copies into the current context).
     unsafe {
+        let names = relation.map(|(heap, index)| {
+            let ns = pg_sys::get_rel_namespace(heap);
+            let schema = if ns == pg_sys::InvalidOid { std::ptr::null_mut() } else { pg_sys::get_namespace_name(ns) };
+            (schema, pg_sys::get_rel_name(heap), pg_sys::get_rel_name(index))
+        });
+        let copy = |s: *mut c_char| if s.is_null() { s } else { pg_sys::pstrdup(s) };
         let old = pg_sys::MemoryContextSwitchTo(cx);
         let e = pg_sys::palloc0(std::mem::size_of::<Extra>()).cast::<Extra>();
         if let Some(d) = detail_log {
             (*e).detail_log = pstrdup(&d);
         }
-        if let Some((heap, index)) = relation {
-            (*e).table = pg_sys::get_rel_name(heap);
-            (*e).constraint = pg_sys::get_rel_name(index);
-            let ns = pg_sys::get_rel_namespace(heap);
-            if ns != pg_sys::InvalidOid {
-                (*e).schema = pg_sys::get_namespace_name(ns);
-            }
+        if let Some((schema, table, index)) = names {
+            ((*e).schema, (*e).table, (*e).constraint) = (copy(schema), copy(table), copy(index));
         }
         if let Some((context, cursor)) = query {
             (*e).context = pstrdup(&context);
@@ -215,6 +219,13 @@ unsafe extern "C-unwind" fn extra_fields(arg: *mut c_void) {
     // in Postgres make them.
     unsafe {
         let e = arg.cast::<Extra>();
+        // Unlinked before anything can fail (task 2 review, Important 1). An ERROR raised from
+        // here or from an older callback recurses into errstart, which resets ErrorContext, where
+        // a raise allocated this node, and clears error_context_stack only past depth 2 (elog.c,
+        // errstart); the nested errfinish then walks error_context_stack from its top, which
+        // must no longer be this node. errfinish's own loop already read past it: it reads
+        // `previous` once this returns, before anything can reset the context.
+        unlink(&raw mut (*e).cb);
         if !(*e).detail_log.is_null() {
             errdetail_log(PERCENT_S.as_ptr(), (*e).detail_log);
         }
@@ -232,6 +243,23 @@ unsafe extern "C-unwind" fn extra_fields(arg: *mut c_void) {
         }
         if !(*e).context.is_null() {
             errcontext_msg(PERCENT_S.as_ptr(), (*e).context);
+        }
+    }
+}
+
+/// Removes `node` from error_context_stack, wherever it is in it: at the top unless a callback
+/// was linked after it, whose `previous` then skips it.
+unsafe fn unlink(node: *mut pg_sys::ErrorContextCallback) {
+    // SAFETY: the backend thread; the linked nodes are live (their owners unlink them before
+    // they go).
+    unsafe {
+        let mut at = &raw mut pg_sys::error_context_stack;
+        while !(*at).is_null() {
+            if *at == node {
+                *at = (*node).previous;
+                return;
+            }
+            at = &raw mut (**at).previous;
         }
     }
 }

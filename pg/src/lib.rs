@@ -87,6 +87,60 @@ mod test_helpers;
 mod testing;
 #[cfg(any(test, feature = "pg_test"))]
 mod write_path_tests;
+#[cfg(any(test, feature = "pg_test"))]
+mod block_access_tests;
+
+/// The test harness's allocator: the system's, noting each thread's largest single request, so a
+/// decoder test can show a corrupt count is refused before anything is sized by it (task 2 review,
+/// Important 3). The harness process only; the extension never has it.
+#[cfg(test)]
+pub(crate) mod alloc_probe {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static BIGGEST: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct Probe;
+
+    fn note(bytes: usize) {
+        let _ = BIGGEST.try_with(|b| b.set(b.get().max(bytes)));
+    }
+
+    // SAFETY: the system allocator's calls, unchanged; `note` neither allocates nor unwinds.
+    unsafe impl GlobalAlloc for Probe {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            note(l.size());
+            unsafe { System.alloc(l) }
+        }
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            note(l.size());
+            unsafe { System.alloc_zeroed(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            unsafe { System.dealloc(p, l) }
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
+            note(size);
+            unsafe { System.realloc(p, l, size) }
+        }
+    }
+
+    #[global_allocator]
+    static PROBE: Probe = Probe;
+
+    /// `f`'s result (Err: the message and code of the error it raised) and the largest single
+    /// allocation this thread asked for while it ran.
+    pub(crate) fn raised<T>(f: impl FnOnce() -> T) -> (Result<T, (String, pgrx::PgSqlErrorCode)>, usize) {
+        BIGGEST.with(|b| b.set(0));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| match p.downcast_ref::<pgrx::pg_sys::panic::ErrorReportWithLevel>() {
+            Some(e) => (e.message().to_string(), e.sql_error_code()),
+            None => (format!("a panic: {:?}", p.downcast_ref::<String>().map(String::as_str).or(p.downcast_ref::<&str>().copied())), pgrx::PgSqlErrorCode::ERRCODE_INTERNAL_ERROR),
+        });
+        (r, BIGGEST.with(Cell::get))
+    }
+}
 
 ::pgrx::pg_module_magic!(name, version);
 

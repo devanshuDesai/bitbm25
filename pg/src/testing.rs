@@ -619,13 +619,18 @@ mod bitbm25 {
         crate::pending::append_head(&open(index), len_field as u32, paths_field as u32, chain_bytes, chain_pages as u32);
     }
 
-    /// Overwrites the metapage's count of pending rows.
+    /// Overwrites the metapage's count of pending rows, and of their text bytes if given.
     #[pg_extern]
-    fn test_set_pending_rows(index: pg_sys::Oid, rows: i64) {
+    fn test_set_pending_rows(index: pg_sys::Oid, rows: i64, bytes: default!(Option<i64>, "NULL")) {
         crate::mutations::require_superuser("test_set_pending_rows");
         crate::mutations::mark("bitbm25-mutation:test_set_pending_rows");
         let rel = open(index);
-        crate::page::meta::update_meta(&rel, |m| m.pending.rows = rows as u64);
+        crate::page::meta::update_meta(&rel, |m| {
+            m.pending.rows = rows as u64;
+            if let Some(b) = bytes {
+                m.pending.bytes = b as u64;
+            }
+        });
         crate::view::forget(&rel);
     }
 
@@ -766,6 +771,22 @@ mod bitbm25 {
         "ok".into()
     }
 
+    /// Raises a report with extra fields (DETAIL for the log, the table and index names) while an
+    /// older context callback raises ERROR when errfinish calls it (task 2 review, Important 1):
+    /// the nested error must reach the client and the backend live on. The older node is static,
+    /// since the report is made once the raise has unwound this frame.
+    #[pg_extern]
+    fn test_diag_nested_error(index: pg_sys::Oid) {
+        static mut OLDER: pg_sys::ErrorContextCallback = pg_sys::ErrorContextCallback { previous: std::ptr::null_mut(), callback: Some(raise_in_callback), arg: std::ptr::null_mut() };
+        // SAFETY: the backend thread; the frame that catches the error resets error_context_stack.
+        let heap = unsafe {
+            OLDER.previous = pg_sys::error_context_stack;
+            pg_sys::error_context_stack = &raw mut OLDER;
+            pg_sys::IndexGetRelation(index, false)
+        };
+        crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, "the report an older callback interrupts").detail_log("a detail for the log").relation(heap, index).raise()
+    }
+
     /// The index's chains as (kind, chain id, first block, pages): manifest, schema, each segment
     /// and exclusion, and each pending record's overflow chain.
     #[pg_extern]
@@ -781,4 +802,10 @@ mod bitbm25 {
         out.extend(crate::pending::heads(&rel).into_iter().filter_map(|h| h.chain).map(|c| ("overflow", c)));
         TableIterator::new(out.into_iter().map(|(k, c)| (k.to_string(), c.chain_id as i64, i64::from(c.first), c.pages as i32)).collect::<Vec<_>>())
     }
+}
+
+/// An older error context callback that fails, as one in a caller's code might.
+#[pg_guard]
+unsafe extern "C-unwind" fn raise_in_callback(_arg: *mut std::ffi::c_void) {
+    pgrx::error!("an older context callback failed");
 }

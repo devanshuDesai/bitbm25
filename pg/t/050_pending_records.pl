@@ -133,9 +133,11 @@ SKIP: {
 	$node->stop;
 }
 
-# (c) downgrade: W0 refuses a pre-analyzed record with index-corrupted, and the server stays up.
+# (c) downgrade: W0 refuses a pre-analyzed record with index-corrupted, and the server stays up;
+# it reads the raw records this binary writes (pending_analyzed off: texts, values, a jsonb path's
+# typed columns, a long body's overflow chain) and answers as this binary does.
 SKIP: {
-	skip 'BITBM25_PREV_INSTALL is not set (the previous release install, R3)', 8 unless $prev;
+	skip 'BITBM25_PREV_INSTALL is not set (the previous release install, R3)', 11 unless $prev;
 	my $new = PostgreSQL::Test::Cluster->new('newer');
 	$new->init(allows_streaming => 1);
 	$new->append_conf('postgresql.conf', 'autovacuum = off');
@@ -147,8 +149,14 @@ SKIP: {
 		INSERT INTO d1 VALUES (1, 'inline analyzed');
 		INSERT INTO d2 VALUES (1, bitbm25.test_entropy_text(4, 200000));
 		ALTER INDEX d1_idx RESET (pending_analyzed); ALTER INDEX d2_idx RESET (pending_analyzed);
+		CREATE TABLE d3 (id int, body text, n int, doc jsonb); CREATE INDEX d3_idx ON d3 USING bitbm25 (body, n, doc);
+		INSERT INTO d3 VALUES (1, 'w1 w2', 3, '{"a": 1}'), (2, NULL, NULL, '{"a": "x"}'), (3, '', 5, NULL);
+		INSERT INTO d3 VALUES (4, 'w1 ' || bitbm25.test_entropy_text(9, 200000), 9, '{"a": "x y"}');
 		CHECKPOINT;
 	});
+	is($new->safe_psql('postgres', q{SELECT array_to_string(bitbm25.test_pending_kinds('d3_idx'::regclass), ',')}), 'raw,raw,raw,raw+overflow', 'd3 holds raw records, one with an overflow chain');
+	my @raw = (q{SELECT array_agg(id ORDER BY id) FROM d3 WHERE body ==> 'w1'}, q{SELECT array_agg(id ORDER BY id) FROM d3 WHERE doc->>'a' ==> 'x' AND n IS DISTINCT FROM 3});
+	my %want = map { $_ => $new->safe_psql('postgres', $_) } @raw;
 	$new->backup('newer');
 	$new->stop;
 	my $old = PostgreSQL::Test::Cluster->new('w0again', install_path => $prev);
@@ -162,6 +170,7 @@ SKIP: {
 		note($e);
 		is($old->safe_psql('postgres', 'SELECT 1'), '1', "the server answers after $t");
 	}
+	is($old->safe_psql('postgres', $_), $want{$_}, "W0 reads the raw records: $_ ($want{$_})") for @raw;
 	is($old->safe_psql('postgres', 'SELECT pg_postmaster_start_time()'), $started, 'no backend crashed');
 	my $log = slurp_file($old->logfile);
 	unlike($log, qr/out of memory|terminated by signal/, 'the log has no out of memory and no crash');

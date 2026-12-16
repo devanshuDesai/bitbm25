@@ -198,7 +198,7 @@ impl Ranges {
 
     fn decode(r: &mut In) -> Ranges {
         let count = r.u16();
-        let cuts = (0..r.u32())
+        let cuts = (0..r.count(4))
             .map(|_| {
                 let n = r.u32() as usize;
                 let Some((b, rest)) = r.0.split_at_checked(n) else { corrupt("cut short".into()) };
@@ -529,8 +529,8 @@ impl BaseDescriptor {
     }
 
     fn decode(r: &mut In, version: u32) -> BaseDescriptor {
-        let fields = (0..r.u32()).map(|_| FieldDesc::decode(r)).collect();
-        let columns = (0..r.u32())
+        let fields = (0..r.count(FIELD_BYTES)).map(|_| FieldDesc::decode(r)).collect();
+        let columns = (0..r.count(COLUMN_BYTES))
             .map(|_| ColumnDesc {
                 column: r.i16(),
                 kind: kind_in(r),
@@ -540,12 +540,12 @@ impl BaseDescriptor {
                 multi: r.u8() != 0,
             })
             .collect();
-        let json_columns = (0..r.u32()).map(|_| r.i16()).collect();
+        let json_columns = (0..r.count(2)).map(|_| r.i16()).collect();
         let order_option = Some(r.i16()).filter(|&c| c != 0);
         let tuning = r.str();
         let indexes_every_row = r.u8() != 0;
         let json = (r.u8() != 0).then(|| FieldDesc::decode(r));
-        let partition_by = if version == UNPARTITIONED { Vec::new() } else { (0..r.u32()).map(|_| r.i16()).collect() };
+        let partition_by = if version == UNPARTITIONED { Vec::new() } else { (0..r.count(2)).map(|_| r.i16()).collect() };
         BaseDescriptor { fields, columns, json_columns, order_option, tuning, indexes_every_row, json, partition_by }
     }
 }
@@ -573,8 +573,29 @@ fn kind_out(w: &mut Out, k: &ColumnKind) {
     }
 }
 
+/// Encoded sizes, the least each entry takes: a field (column, two empty analyzer texts, version,
+/// k1, b, positions, gaps); a column (column, a one-byte kind, type, typmod, collation, multi); a
+/// jsonb path with no keys (column, key count, kind). A cut and a key take at least their length
+/// (4), a column number 2.
+const FIELD_BYTES: usize = 2 + 4 + 4 + 4 + 8 + 8 + 1 + 1;
+const COLUMN_BYTES: usize = 2 + 1 + 4 + 4 + 4 + 1;
+const PATH_BYTES: usize = 2 + 4 + 1;
+
+/// A column's kind. A range is over a scalar (`column_kind`), so a range tag after a range tag is
+/// refused there, not recursed into once per byte.
 fn kind_in(r: &mut In) -> ColumnKind {
     match r.u8() {
+        10 => match r.u8() {
+            10 => corrupt("a range of ranges".into()),
+            k => ColumnKind::Range(Box::new(scalar_kind_in(r, k))),
+        },
+        k => scalar_kind_in(r, k),
+    }
+}
+
+/// The scalar kind of tag `k`.
+fn scalar_kind_in(r: &mut In, k: u8) -> ColumnKind {
+    match k {
         1 => ColumnKind::Int,
         2 => ColumnKind::Float,
         3 => ColumnKind::Numeric { scale: r.i16() },
@@ -584,7 +605,6 @@ fn kind_in(r: &mut In) -> ColumnKind {
         7 => ColumnKind::Timestamp,
         8 => ColumnKind::TimestampTz,
         9 => ColumnKind::Keyword,
-        10 => ColumnKind::Range(Box::new(kind_in(r))),
         11 => ColumnKind::NumericAny,
         k => corrupt(format!("unknown column kind {k}")),
     }
@@ -688,10 +708,10 @@ impl Descriptor {
         }
         let base = BaseDescriptor::decode(&mut r, version);
         let order_field = u16::try_from(r.i16()).ok();
-        let paths = (0..r.u32())
+        let paths = (0..r.count(PATH_BYTES))
             .map(|_| {
                 let column = r.i16();
-                let path = (0..r.u32()).map(|_| r.str()).collect();
+                let path = (0..r.count(4)).map(|_| r.str()).collect();
                 let kind = match r.u8() {
                     0 => JsonKind::Number,
                     1 => JsonKind::Bool,
@@ -861,6 +881,15 @@ impl In<'_> {
     }
     fn u64(&mut self) -> u64 {
         u64::from_le_bytes(self.take())
+    }
+    /// A count of entries that each take at least `entry` bytes, refused past what the bytes left
+    /// hold before anything is sized by it (a Vec collected from `0..n` reserves n entries).
+    fn count(&mut self, entry: usize) -> u32 {
+        let n = self.u32();
+        if n as usize > self.0.len() / entry {
+            corrupt(format!("a count of {n} entries of at least {entry} bytes each in {} bytes", self.0.len()));
+        }
+        n
     }
     fn str(&mut self) -> String {
         let n = self.u32() as usize;
@@ -1068,4 +1097,47 @@ pub(crate) fn difference(built: &BaseDescriptor, now: &BaseDescriptor) -> String
         return "The partition_by option changed since the build.".to_string();
     }
     "The index's definition or options changed since it was built.".to_string()
+}
+
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+
+    /// A descriptor's counts, each set to u32::MAX with nothing after it (task 2 review, Important
+    /// 3): index-corrupted, refused before anything is sized by the count.
+    #[test]
+    fn corrupt_counts_are_refused_before_allocating() {
+        let (u32s, max) = (|w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>(), u32::MAX);
+        // version, fields, columns, json columns, order option (i16), tuning (empty), every row,
+        // json; then partition_by, order field (i16), paths, ranges
+        let head = [u32s(&[VERSION, 0, 0, 0]), vec![0, 0], u32s(&[0]), vec![0, 0]].concat();
+        let base = [head.clone(), u32s(&[0]), vec![0xff, 0xff]].concat();
+        let cases = [
+            ("fields", u32s(&[VERSION, max])),
+            ("columns", u32s(&[VERSION, 0, max])),
+            ("json columns", u32s(&[VERSION, 0, 0, max])),
+            ("partition_by", [head.clone(), u32s(&[max])].concat()),
+            ("paths", [base.clone(), u32s(&[max])].concat()),
+            ("a path's keys", [base.clone(), u32s(&[1]), vec![1, 0], u32s(&[max]), vec![0]].concat()),
+            ("cuts", [base.clone(), u32s(&[0]), vec![1, 2, 0], u32s(&[max])].concat()),
+        ];
+        let mut bad = Vec::new();
+        for (what, b) in cases {
+            let (r, biggest) = crate::alloc_probe::raised(|| Descriptor::decode(&b, &[]));
+            match r {
+                Err((_, PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED)) if biggest < 1 << 20 => {}
+                r => bad.push(format!("{what}: {:?} after asking for {biggest} bytes at once", r.map(|_| ()))),
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// A column kind of ranges nested a million deep: index-corrupted at the second, rather than
+    /// one recursion per byte until the stack runs out (a range's element is a scalar).
+    #[test]
+    fn nested_range_kinds_are_refused() {
+        let b = [[VERSION, 0, 1].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>(), vec![1, 0], vec![10; 1 << 20]].concat();
+        let (r, _) = crate::alloc_probe::raised(|| Descriptor::decode(&b, &[]));
+        assert!(matches!(r, Err((_, PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED))), "{:?}", r.map(|_| ()));
+    }
 }

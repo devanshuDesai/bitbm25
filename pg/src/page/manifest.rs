@@ -146,15 +146,31 @@ impl In<'_> {
     fn chain(&mut self) -> ChainRef {
         ChainRef { first: self.u32(), chain_id: self.u64(), bytes: self.u64(), pages: self.u32() }
     }
-    fn pages(&mut self) -> Runs {
+    /// A count of entries that each take at least `entry` bytes, refused past what the bytes left
+    /// hold before anything is sized by it (a Vec collected from `0..n` reserves n entries).
+    fn count(&mut self, entry: usize) -> u32 {
         let n = self.u32();
+        if n as usize > self.0.len() / entry {
+            crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "bitbm25 manifest is corrupt (a count past its bytes)").detail(format!("{n} entries of at least {entry} bytes each in {} bytes", self.0.len())).hint("Run REINDEX INDEX on the index.").raise();
+        }
+        n
+    }
+    fn pages(&mut self) -> Runs {
+        let n = self.count(RUN_BYTES);
         Runs::from_runs((0..n).map(|_| (self.u32(), self.u32())).collect())
     }
 }
 
+/// Encoded sizes, the least each entry takes (`encode`): a run (start, length); a chain
+/// reference; a segment entry with no runs; a retired entry with no runs.
+const RUN_BYTES: usize = 8;
+const CHAIN_BYTES: usize = 24;
+const SEGMENT_BYTES: usize = CHAIN_BYTES + 8 + 4 + 1 + CHAIN_BYTES + 8 + 4 + 4 + 4;
+const RETIRED_BYTES: usize = 8 + 1 + 8 + 4 + 4;
+
 fn decode(b: &[u8]) -> Manifest {
     let mut i = In(b);
-    let n = i.u32();
+    let n = i.count(SEGMENT_BYTES);
     let segments = (0..n)
         .map(|_| {
             let (chain, rows, format_version) = (i.chain(), i.u64(), i.u32());
@@ -162,7 +178,7 @@ fn decode(b: &[u8]) -> Manifest {
             SegmentEntry { chain, rows, format_version, exclusion: has.then_some(ex), excluded: i.u64(), exclusion_crc: i.u32(), header_crc: i.u32(), pages: i.pages() }
         })
         .collect();
-    let n = i.u32();
+    let n = i.count(RETIRED_BYTES);
     let retired = (0..n)
         .map(|_| {
             let horizon = i.u64();
@@ -203,9 +219,10 @@ fn read_manifest_pages(rel: &PgRelation, meta: &Meta) -> (Manifest, Runs) {
     (m, pages)
 }
 
-/// The pages of a chain, in order, walked through `Walk::read` (nothing read at or past `bound`).
+/// The pages of a chain, in order, walked through `Walk::read` (nothing read at or past `bound`);
+/// at most 64 Ki of them allocated up front, both counts being the metapage's or the manifest's.
 pub(crate) fn chain_pages(rel: &PgRelation, c: &ChainRef, kind: Kind, bound: u32) -> Vec<pg_sys::BlockNumber> {
-    let mut out = Vec::with_capacity(c.pages.min(bound) as usize);
+    let mut out = Vec::with_capacity(c.pages.min(bound).min(1 << 16) as usize);
     walk(rel, c, kind, bound, |block, _| out.push(block)).unwrap_or_else(|e| stamp_mismatch_error(e));
     out
 }
@@ -391,5 +408,30 @@ impl Drop for StructureGuard<'_> {
         HELD.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: held since `structure_lock`.
         unsafe { pg_sys::UnlockPage(self.0.as_ptr(), 0, pg_sys::ExclusiveLock as pg_sys::LOCKMODE) }
+    }
+}
+
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+
+    /// A manifest's counts, each set to u32::MAX with nothing after it (task 2 review, Important
+    /// 3): index-corrupted, refused before anything is sized by the count. The bytes are written
+    /// out by hand, independent of `encode`.
+    #[test]
+    fn corrupt_counts_are_refused_before_allocating() {
+        let words = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let max = u32::MAX;
+        let one_segment = [words(&[1]), vec![0; SEGMENT_BYTES - 4], words(&[max])].concat();
+        let one_retired = [words(&[0, 1]), vec![0; RETIRED_BYTES - 4], words(&[max])].concat();
+        let mut bad = Vec::new();
+        for (what, b) in [("segments", words(&[max])), ("retired", words(&[0, max])), ("free runs", words(&[0, 0, max])), ("a segment's runs", one_segment), ("a retired entry's runs", one_retired)] {
+            let (r, biggest) = crate::alloc_probe::raised(|| decode(&b));
+            match r {
+                Err((_, PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED)) if biggest < 1 << 20 => {}
+                r => bad.push(format!("{what}: {:?} after asking for {biggest} bytes at once", r.map(|_| ()))),
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 }

@@ -97,8 +97,9 @@ impl Walk {
 
 /// The pending list's endpoints as the metapage gives them, before anything is read through
 /// them: the tail and head are both block 0 (an empty list never written to, holding no row) or
-/// neither; neither is a block no reference may name; the tail's offset is within a page. (After a
-/// flush the list holds no row with its head at its tail, on a page: rows 0 alone says nothing.)
+/// neither; the list counts rows exactly when its head isn't its tail (a flush leaves the head at
+/// the tail, on a page), and text bytes only when it counts rows (a row may have none); neither
+/// end is a block no reference may name; the tail's offset is within a page.
 pub(crate) fn check_endpoints(meta: &Meta) -> Result<(), ReadError> {
     let p = &meta.pending;
     let bad = |why| Err(ReadError::Shape { why });
@@ -107,6 +108,12 @@ pub(crate) fn check_endpoints(meta: &Meta) -> Result<(), ReadError> {
     }
     if p.tail.block == 0 {
         return if p.rows == 0 && p.bytes == 0 { Ok(()) } else { bad("a pending list with no page counts rows") };
+    }
+    if (p.head == p.tail) != (p.rows == 0) {
+        return bad(if p.rows == 0 { "a pending list holding records counts no row" } else { "a pending list whose head is its tail counts rows" });
+    }
+    if p.rows == 0 && p.bytes != 0 {
+        return bad("a pending list of no row counts text bytes");
     }
     check_block(p.head.block, meta.blocks, p.head.ordinal)?;
     check_block(p.tail.block, meta.blocks, p.tail.ordinal)?;
@@ -139,7 +146,8 @@ pub(crate) fn check_tail(page: &[u8; BLCKSZ], meta: &Meta) -> Result<(), ReadErr
 /// run inside [1, `meta.blocks`); the free runs (less what in-flight claims hold: a free page a
 /// claim took stays listed until the next swap) disjoint from the retired runs, and neither
 /// holding a pending endpoint, a page of the manifest's own chain or a live chain's first page;
-/// in-flight runs disjoint from the retired ones. The full ownership check is `verify`'s.
+/// in-flight runs pairwise disjoint, as retired runs are, and disjoint from the retired ones. The
+/// full ownership check is `verify`'s.
 pub(crate) fn check_runs(meta: &Meta, m: &Manifest, manifest_pages: &Runs) -> Result<(), ReadError> {
     let bad = |why| Err(ReadError::Shape { why });
     // sorted, apart and inside the index (decoded runs are taken as stored)
@@ -147,24 +155,11 @@ pub(crate) fn check_runs(meta: &Meta, m: &Manifest, manifest_pages: &Runs) -> Re
         r.runs().iter().all(|&(start, len)| start >= 1 && len >= 1 && start.checked_add(len).is_some_and(|end| end <= meta.blocks))
             && r.runs().windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0)
     };
-    let in_flight = meta.in_flight.iter().fold(Runs::default(), |all, c| all.union(&c.pages));
-    if !inside(&m.free) || !inside(&in_flight) || m.retired.iter().any(|r| !inside(&r.pages)) {
+    if !inside(&m.free) || meta.in_flight.iter().any(|c| !inside(&c.pages)) || m.retired.iter().any(|r| !inside(&r.pages)) {
         return bad("an allocation run is outside the index");
     }
-    // every retired run, sorted once: pairwise apart, then merged where they touch
-    let mut all: Vec<(u32, u32)> = m.retired.iter().flat_map(|r| r.pages.runs().iter().copied()).collect();
-    all.sort_unstable();
-    if all.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
-        return bad("two retired runs overlap");
-    }
-    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(all.len());
-    for (start, len) in all {
-        match merged.last_mut() {
-            Some(last) if last.0 + last.1 == start => last.1 += len,
-            _ => merged.push((start, len)),
-        }
-    }
-    let retired = Runs::from_runs(merged);
+    let Some(retired) = apart(m.retired.iter().map(|r| &r.pages)) else { return bad("two retired runs overlap") };
+    let Some(in_flight) = apart(meta.in_flight.iter().map(|c| &c.pages)) else { return bad("two in-flight claims hold one page") };
     let free = m.free.minus(&in_flight);
     if !free.both(&retired).is_empty() || !in_flight.both(&retired).is_empty() {
         return bad("a retired page is also free or claimed");
@@ -180,4 +175,22 @@ pub(crate) fn check_runs(meta: &Meta, m: &Manifest, manifest_pages: &Runs) -> Re
         return bad("a page in use is listed free or retired");
     }
     Ok(())
+}
+
+/// The union of these sets of runs if they are pairwise apart (each already sorted and inside the
+/// index), else None: every run sorted once, checked apart, then merged where they touch.
+fn apart<'a>(sets: impl Iterator<Item = &'a Runs>) -> Option<Runs> {
+    let mut all: Vec<(u32, u32)> = sets.flat_map(|r| r.runs().iter().copied()).collect();
+    all.sort_unstable();
+    if all.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
+        return None;
+    }
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(all.len());
+    for (start, len) in all {
+        match merged.last_mut() {
+            Some(last) if last.0 + last.1 == start => last.1 += len,
+            _ => merged.push((start, len)),
+        }
+    }
+    Some(Runs::from_runs(merged))
 }

@@ -211,9 +211,19 @@ impl Analyzer {
     /// - `ngram` stacks up to `max - min + 1` grams on each character of the folded value, which
     ///   has at most 2 characters per byte;
     /// - `edge_ngram` stacks at most one prefix per character on a word: 1;
-    /// - Jieba's search mode stacks sub-words (and splits each), a conversion (`convert=`) and
-    ///   Lindera rewrite the text before splitting it (NFKC can turn one character into many
-    ///   words): no bound.
+    /// - Jieba's search mode (jieba-rs `cut_for_search`) yields, for each word of the default
+    ///   cut, n characters in b >= n bytes, the dictionary's 2-grams and 3-grams inside it, then
+    ///   the word: at most (n - 1) + (n - 2) + 1 <= 2n tokens (one for n <= 2), holding at most
+    ///   2b + 3b + b = 6b bytes (a character lies in at most two 2-grams and three 3-grams). The
+    ///   group's increments are at most one, its terms one per token unsplit, so 2; split, each
+    ///   token is a word of its own bytes for the chunk count, so 6 times the split bound;
+    /// - Lindera segments the value, or under `nfkc=on` its NFKC form, along Mode::Normal's best
+    ///   path, whose nodes are disjoint and each at least one character: its tokens are words of
+    ///   that text, which NFKC makes at most `NFKC_BYTES` = 11 times longer. `reading_form=on`
+    ///   swaps a known token for its dictionary reading, which may be longer: split, no bound
+    ///   (unsplit, a token stays one term);
+    /// - a conversion (`convert=`) rewrites the text through OpenCC's phrase tables, whose
+    ///   longest expansion the crate doesn't expose: no bound.
     pub fn positions_per_byte(&self) -> Option<u64> {
         let splits = self.f.max_token.is_some() && self.f.long == analysis::Long::Split;
         let words = match (splits, self.f.stem) {
@@ -231,13 +241,34 @@ impl Analyzer {
             Tokenizer::EdgeNgram { .. } => Some(1),
             Tokenizer::ChineseCompatible { convert: Some(_) } => None,
             #[cfg(feature = "jieba")]
-            Tokenizer::Jieba { search, convert } => words.filter(|_| !search && convert.is_none()),
+            Tokenizer::Jieba { convert: Some(_), .. } => None,
+            #[cfg(feature = "jieba")]
+            Tokenizer::Jieba { search: true, convert: None } if splits => words.map(|w| JIEBA_SEARCH_BYTES * w),
+            #[cfg(feature = "jieba")]
+            Tokenizer::Jieba { search: true, convert: None } => Some(JIEBA_SEARCH_TOKENS),
             #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
-            Tokenizer::Lindera { .. } => None,
+            Tokenizer::Lindera { reading: true, .. } if splits => None,
+            #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
+            Tokenizer::Lindera { nfkc, .. } => words.map(|w| if nfkc { NFKC_BYTES * w } else { w }),
             _ => words,
         }
     }
 }
+
+/// Jieba's search mode, per byte of a word of the default cut: at most 2 tokens, holding at most
+/// 6 bytes (`positions_per_byte`; `jieba_search_groups_within_their_bound` checks both per word).
+#[cfg_attr(not(feature = "jieba"), allow(dead_code))]
+const JIEBA_SEARCH_TOKENS: u64 = 2;
+#[cfg_attr(not(feature = "jieba"), allow(dead_code))]
+const JIEBA_SEARCH_BYTES: u64 = 6;
+
+/// The most bytes NFKC makes of one byte of a grapheme cluster (Lindera's `nfkc=on` rewrites the
+/// value cluster by cluster). NFKC(g) = NFC(NFKD(g)) is no longer than NFKD(g): composing never
+/// lengthens (`stemmed_bytes`). NFKD(g) is its scalars' own NFKD forms, reordered, and one
+/// scalar's is at most 11 times its bytes (U+FDFA, 3 bytes, makes 33). `nfkc_bound_constants`
+/// checks both over every scalar value.
+#[cfg_attr(not(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko")), allow(dead_code))]
+const NFKC_BYTES: u64 = 11;
 
 /// A stemmed word's bytes, for `long=split`'s chunk count (`positions_per_byte`): a word of n
 /// bytes leaves `Chain::filter` (case fold, NFC, stemmer, accent fold) with at most c n + d
@@ -965,6 +996,153 @@ mod positions {
         assert_eq!(ppb("edge_ngram ngram=2,4"), Some(1));
         assert_eq!(ppb("ngram ngram=1,3"), Some(6));
         assert_eq!(ppb("ngram ngram=255,255"), Some(2));
+        if cfg!(feature = "jieba") {
+            assert_eq!(ppb("jieba"), Some(12), "search mode, split: 6 bytes of tokens per byte, each 2 chunks per byte");
+            assert_eq!(ppb("jieba long=truncate"), Some(2), "search mode: 2 tokens per byte");
+            assert_eq!(ppb("jieba maxtoken=none"), Some(2));
+            assert_eq!(ppb("jieba stem=english"), Some(6), "a stemmed token: a chunk per byte at the default maxtoken");
+            assert_eq!(ppb("jieba stem=english maxtoken=19"), None);
+            assert_eq!(ppb("jieba search_mode=off"), Some(2));
+        }
+        if cfg!(feature = "chinese-convert") {
+            assert_eq!(ppb("chinese_compatible convert=t2s"), None, "OpenCC's longest expansion is unknown");
+        }
+        if cfg!(all(feature = "jieba", feature = "chinese-convert")) {
+            assert_eq!((ppb("jieba convert=t2s"), ppb("jieba search_mode=off convert=s2twp")), (None, None));
+        }
+        for lang in [cfg!(feature = "lindera-ja").then_some("ja"), cfg!(feature = "lindera-ko").then_some("ko")].into_iter().flatten() {
+            let ppb = |opts: &str| ppb(&format!("lindera_{lang} {opts}"));
+            assert_eq!(ppb(""), Some(2), "{lang}: tokens are words of the value");
+            assert_eq!(ppb("nfkc=on"), Some(22), "{lang}: NFKC makes at most 11 bytes of one");
+            assert_eq!((ppb("long=truncate"), ppb("nfkc=on long=truncate")), (Some(1), Some(11)), "{lang}");
+            assert_eq!(ppb("reading_form=on"), None, "{lang}: a reading can be longer than its token");
+            assert_eq!(ppb("reading_form=on long=truncate"), Some(1), "{lang}");
+            assert_eq!(ppb("stem=english nfkc=on"), Some(11), "{lang}");
+        }
+    }
+
+    /// `NFKC_BYTES` over every scalar value: its NFKC is no longer than its NFKD, which is at
+    /// most 11 times its bytes, and U+FDFA attains that.
+    #[test]
+    fn nfkc_bound_constants() {
+        use unicode_normalization::UnicodeNormalization;
+        let bytes = |i: &mut dyn Iterator<Item = char>| i.map(char::len_utf8).sum::<usize>() as u64;
+        let mut most = (0u64, 1u64, '\0');
+        for c in (0..=0x10ffffu32).filter_map(char::from_u32) {
+            let mut buf = [0u8; 4];
+            let s: &str = c.encode_utf8(&mut buf);
+            let (kc, kd, len) = (bytes(&mut s.nfkc()), bytes(&mut s.nfkd()), s.len() as u64);
+            assert!(kc <= kd, "{c:?}: NFKC {kc} bytes, NFKD {kd}");
+            if kd * most.1 > most.0 * len {
+                most = (kd, len, c);
+            }
+        }
+        assert_eq!(most, (33, 3, '\u{fdfa}'));
+        assert!(most.0 <= NFKC_BYTES * most.1 && (most.0 + most.1 - 1) / most.1 == NFKC_BYTES, "{most:?}");
+    }
+
+    /// Tokens and positions of `form` over `v`, each within `positions_per_byte` times its bytes.
+    #[cfg(any(feature = "jieba", feature = "lindera-ja", feature = "lindera-ko"))]
+    fn within_positions_per_byte(form: &str, values: &[String]) -> f64 {
+        let a: Analyzer = form.parse().unwrap();
+        let ppb = a.positions_per_byte().unwrap_or_else(|| panic!("{form}: no bound"));
+        let mut most = 0f64;
+        for v in values {
+            let (mut tokens, mut positions) = (0u64, 0u64);
+            a.for_each_token(v, |_, _, inc| {
+                tokens += 1;
+                positions += u64::from(inc);
+            });
+            let n = v.len() as u64;
+            assert!(tokens.max(positions) <= ppb * n, "{form}: {n} bytes, {tokens} tokens, {positions} positions, bound {ppb} per byte: {v:?}");
+            most = most.max(tokens.max(positions) as f64 / n.max(1) as f64);
+        }
+        most
+    }
+
+    /// Words of `vocab` in random order, about `bytes` long, `sep` after each.
+    #[cfg(any(feature = "jieba", feature = "lindera-ja", feature = "lindera-ko"))]
+    fn sentence(vocab: &[&str], sep: &str, bytes: usize, seed: u64) -> String {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut s = String::new();
+        while s.len() < bytes {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            s.push_str(vocab[(x % vocab.len() as u64) as usize]);
+            s.push_str(sep);
+        }
+        s
+    }
+
+    /// Jieba's search mode: each word of the default cut holds its search tokens, at most
+    /// `JIEBA_SEARCH_TOKENS` per character and `JIEBA_SEARCH_BYTES` bytes of them per byte; and
+    /// through the whole chain, at small maxtoken values too, within `positions_per_byte`.
+    #[cfg(feature = "jieba")]
+    #[test]
+    fn jieba_search_groups_within_their_bound() {
+        const ZH: &[&str] = &[
+            "中华人民共和国", "中华人民共和国中央人民政府", "全国人民代表大会常务委员会", "北京大学生命科学学院", "清华大学计算机科学与技术系", "搜索引擎", "全文检索",
+            "数据库管理系统", "自然语言处理", "中国科学院计算技术研究所", "我们", "的", "了", "，", "。", " ", "a", "ŉŉŉŉ", "T恤", "1号店", "AT&T", "abcdefghijklmnop",
+        ];
+        let mut values: Vec<String> = ZH.iter().map(|w| w.to_string()).collect();
+        values.extend((0..40).map(|i| sentence(ZH, "", 64 + 40 * i, i as u64 + 1)));
+        values.extend((0..10).map(|i| sentence(ZH, " ", 300, i as u64 + 100)));
+        let (mut tokens_per_char, mut bytes_per_byte) = (0f64, 0f64);
+        for v in &values {
+            let mut words = Vec::new();
+            crate::analysis::cjk::jieba(v, false, |_, span, _| words.push(span));
+            let mut search = Vec::new();
+            crate::analysis::cjk::jieba(v, true, |_, span, _| search.push(span));
+            for w in &words {
+                let inside: Vec<_> = search.iter().filter(|t| w.start <= t.start && t.end <= w.end).collect();
+                let (n, b) = (v[w.clone()].chars().count() as u64, w.len() as u64);
+                let held: u64 = inside.iter().map(|t| t.len() as u64).sum();
+                assert!(inside.len() as u64 <= (JIEBA_SEARCH_TOKENS * n).max(1), "{:?}: {} tokens", &v[w.clone()], inside.len());
+                assert!(held <= JIEBA_SEARCH_BYTES * b, "{:?}: {held} bytes of tokens", &v[w.clone()]);
+                tokens_per_char = tokens_per_char.max(inside.len() as f64 / n as f64);
+                bytes_per_byte = bytes_per_byte.max(held as f64 / b as f64);
+            }
+            assert!(search.iter().all(|t| words.iter().any(|w| w.start <= t.start && t.end <= w.end)), "{v:?}: a search token outside the cut's words");
+        }
+        eprintln!("most per word: {tokens_per_char:.2} tokens per character, {bytes_per_byte:.2} bytes of tokens per byte");
+        let mut forms = vec!["jieba".to_string(), "jieba long=truncate".into(), "jieba maxtoken=none".into(), "jieba stem=english".into()];
+        forms.extend((4..=12).map(|m| format!("jieba maxtoken={m}")));
+        for f in &forms {
+            let most = within_positions_per_byte(f, &values);
+            eprintln!("{f}: at most {most:.2} per byte");
+        }
+    }
+
+    /// Lindera, with and without NFKC, over Japanese and Korean text, characters NFKC multiplies
+    /// most (U+FDFA, the squared katakana words), unknown words long enough to split, and words
+    /// folding doubles, at small maxtoken values too: within `positions_per_byte`.
+    #[cfg(any(feature = "lindera-ja", feature = "lindera-ko"))]
+    #[test]
+    fn lindera_within_positions_per_byte() {
+        const JA: &[&str] = &["東京", "大学", "研究", "日本語", "の", "は", "を", "です", "検索", "エンジン", "データベース", "全文", "索引", "形態素", "解析", "、", "。"];
+        const KO: &[&str] = &["검색", "엔진", "데이터베이스", "전문", "색인", "형태소", "분석", "우리는", "한국어", "했다", "."];
+        let odd = ["\u{fdfa}", "\u{3356}", "\u{3300}", "\u{1c4}", "\u{ff8a}\u{ff9f}", "ŉ", "e\u{301}\u{302}", "\u{fdfa} ", "ア", "a"];
+        let mut values: Vec<String> = Vec::new();
+        for o in odd {
+            for r in [1, 2, 7, 100] {
+                values.push(o.repeat(r));
+            }
+        }
+        values.push(odd.concat().repeat(30));
+        values.push("ア".repeat(120)); // 360 bytes: one unknown word, split at 256
+        values.push("ŉ".repeat(200)); // 400 bytes, 600 folded
+        for (lang, vocab, sep) in [(cfg!(feature = "lindera-ja").then_some("ja"), JA, ""), (cfg!(feature = "lindera-ko").then_some("ko"), KO, " ")] {
+            let Some(lang) = lang else { continue };
+            let mut values = values.clone();
+            values.extend((0..20).map(|i| sentence(vocab, sep, 100 + 50 * i, i as u64 + 1)));
+            let mut forms: Vec<String> = ["", "nfkc=on", "long=truncate", "nfkc=on long=truncate", "reading_form=on long=truncate", "nfkc=on reading_form=on maxtoken=none", "stem=english nfkc=on"].iter().map(|o| format!("lindera_{lang} {o}")).collect();
+            forms.extend((4..=12).flat_map(|m| [format!("lindera_{lang} maxtoken={m}"), format!("lindera_{lang} nfkc=on maxtoken={m}")]));
+            for f in &forms {
+                let most = within_positions_per_byte(f, &values);
+                eprintln!("{f}: at most {most:.2} per byte");
+            }
+        }
     }
 
     #[test]

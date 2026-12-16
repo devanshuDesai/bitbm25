@@ -1,22 +1,22 @@
 //! Tests of the write path's pending records (write-path plan Task 2): pre-analyzed records beside
-//! raw ones, the strict decoding both kinds share, the encoded-record limit, and checked block
-//! access (every chain link, the pending list's endpoints and the allocation runs).
+//! raw ones, the strict decoding both kinds share and the encoded-record limit. Checked block
+//! access is block_access_tests.rs.
 
 #[pgrx::pg_schema]
-mod tests {
+pub(crate) mod tests {
     use pgrx::prelude::*;
 
     use crate::diag_tests::tests::fields;
     use crate::test_helpers::{cleanup, entropy_text, flush_all, twin_bits, twin_tables};
     use crate::testing::{manifest_of, meta_of, open_named};
 
-    const BIG: &str = "max_mutable_segment_size = 67108864";
+    pub(crate) const BIG: &str = "max_mutable_segment_size = 67108864";
 
     fn kinds(index: &str) -> Vec<String> {
         Spi::get_one::<Vec<String>>(&format!("SELECT bitbm25.test_pending_kinds('{index}'::regclass)")).unwrap().unwrap_or_default()
     }
 
-    fn bodies(index: &str) -> Vec<Vec<u8>> {
+    pub(crate) fn bodies(index: &str) -> Vec<Vec<u8>> {
         let hex = Spi::get_one::<Vec<String>>(&format!("SELECT array_agg(encode(b, 'hex') ORDER BY n) FROM unnest(bitbm25.test_pending_bodies('{index}'::regclass)) WITH ORDINALITY AS u(b, n)")).unwrap().unwrap_or_default();
         hex.iter().map(|h| (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()).collect()
     }
@@ -30,7 +30,7 @@ mod tests {
     }
 
     /// `sql` raises `index-corrupted`; its fields.
-    fn corrupted(sql: &str) -> Vec<String> {
+    pub(crate) fn corrupted(sql: &str) -> Vec<String> {
         let f = fields(sql);
         assert!(f[3].ends_with("See bitbm25 error index-corrupted."), "{sql}: {f:?}");
         f
@@ -40,7 +40,7 @@ mod tests {
         format!("SELECT bitbm25.test_search_bits('{index}'::regclass, 'w1 OR w2 OR a', 10)")
     }
 
-    fn verify(index: &str) -> String {
+    pub(crate) fn verify(index: &str) -> String {
         format!("SELECT bitbm25.verify('{index}'::regclass)")
     }
 
@@ -49,10 +49,6 @@ mod tests {
             let r = c.select(&format!("SELECT * FROM bitbm25.test_page_accounting('{index}'::regclass)"), None, &[]).unwrap().first();
             (r.get(1).unwrap().unwrap(), r.get(2).unwrap().unwrap(), r.get(3).unwrap().unwrap(), r.get(4).unwrap().unwrap(), r.get(5).unwrap().unwrap())
         })
-    }
-
-    fn size(index: &str) -> i64 {
-        Spi::get_one::<i64>(&format!("SELECT pg_relation_size('{index}')")).unwrap().unwrap()
     }
 
     fn varint(o: &mut Vec<u8>, mut v: u64) {
@@ -85,8 +81,16 @@ mod tests {
         corpus.iter().enumerate().map(|(i, c)| format!("{} {} w{} {}", WORDS[i % 16], WORDS[(i * 7 + 3) % 16], i % 100, c.replace('t', "w"))).collect()
     }
 
-    const NGRAM_FLAT: [&str; 4] = ["w", "q OR z", "o AND NOT x", "1 OR 2 OR 3"];
-    const QUERIES: [&str; 8] = ["w1", "w2 w3", "running OR dogs", "w5 AND NOT w6", "quick brown", "w10 OR w20 OR w30", "searching", "[w7, w8] AND NOT w9"];
+    /// Twenty queries of one-character words (an ngram analyzer without positions, where a longer
+    /// word is a phrase).
+    const NGRAM_FLAT: [&str; 20] = [
+        "w", "q OR z", "o AND NOT x", "1 OR 2 OR 3", "a", "e OR i", "n AND r", "s", "d OR g", "t", "u AND NOT v", "4 OR 5", "6", "7 AND 8", "9 OR 0", "b", "c OR f", "h AND NOT k", "l OR m", "p",
+    ];
+    /// Twenty queries over `docs`' words (the brief's count).
+    const QUERIES: [&str; 20] = [
+        "w1", "w2 w3", "running OR dogs", "w5 AND NOT w6", "quick brown", "w10 OR w20 OR w30", "searching", "[w7, w8] AND NOT w9", "the OR a", "lazy cats", "foxes AND jumped", "over",
+        "indexes faster", "queries OR searching", "w0", "w99 OR w50", "dogs AND NOT w1", "brown AND NOT quick", "w11 w12", "jumped OR w42 OR lazy",
+    ];
 
     // ---- pre-analyzed records ----
 
@@ -393,7 +397,7 @@ mod tests {
             .collect()
     }
 
-    fn segment_sha(index: &str, n: usize) -> String {
+    pub(crate) fn segment_sha(index: &str, n: usize) -> String {
         Spi::get_one::<String>(&format!("SELECT bitbm25.test_segment_sha('{index}'::regclass, {n})")).unwrap().unwrap()
     }
 
@@ -439,7 +443,7 @@ mod tests {
         let desc = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
         let key = desc.key_columns();
         let touched: std::collections::BTreeSet<u16> = crate::pending::pending_rows(&rel).iter().map(|r| desc.range_of_row(&key, r.values())).collect();
-        assert!(touched.len() >= 2, "{touched:?}");
+        assert_eq!(touched.len(), 3, "groups 0, 14 and 28 fall in three of the four ranges: {touched:?}");
         assert!(kinds("pb_an_idx").iter().all(|k| k == "analyzed"));
         let before = manifest_of("pb_an_idx").segments.len();
         flush_all("pb_an_idx");
@@ -643,240 +647,6 @@ mod tests {
         corrupted(&search("h3_idx"));
     }
 
-    // ---- block access ----
-
-    /// t(id, body) with a segment of several pages and a few pending rows.
-    fn chained() {
-        Spi::run(&format!(
-            "CREATE TABLE c (id int, body text);
-             INSERT INTO c SELECT g, 'w' || g % 300 || ' w' || g * 7 % 1000 || ' u' || g FROM generate_series(1, 5000) g;
-             CREATE INDEX c_idx ON c USING bitbm25 (body) WITH ({BIG}, pending_analyzed = false);
-             INSERT INTO c VALUES (-1, 'w1 pending one'), (-2, 'w2 pending two')"
-        ))
-        .unwrap();
-    }
-
-    fn read_chain(index: &str, r: &crate::page::chain::ChainRef, bytes: u64, pages: u32) -> (String, i64, i64, i64) {
-        Spi::connect(|c| {
-            let row = c.select(&format!("SELECT * FROM bitbm25.test_read_chain('{index}'::regclass, {}, {}, {bytes}, {pages})", r.first, r.chain_id), None, &[]).unwrap().first();
-            (row.get(1).unwrap().unwrap(), row.get(2).unwrap().unwrap(), row.get(3).unwrap().unwrap(), row.get(4).unwrap().unwrap())
-        })
-    }
-
-    fn corrupt_link(index: &str, chain_id: u64, ordinal: u32, next: u32) {
-        Spi::run(&format!("SELECT bitbm25.test_corrupt_chain_link('{index}'::regclass, {chain_id}, {ordinal}, {next})")).unwrap();
-    }
-
-    fn set_endpoint(index: &str, which: &str, block: i64) {
-        Spi::run(&format!("SELECT bitbm25.test_set_meta_endpoint('{index}'::regclass, '{which}', {block})")).unwrap();
-    }
-
-    #[pg_test]
-    fn walk_refusals() {
-        use crate::page::manifest::chain_pages;
-        use crate::page::stamp::Kind;
-        chained();
-        let rel = open_named("c_idx");
-        let meta = meta_of("c_idx");
-        let seg = manifest_of("c_idx").segments[0].chain;
-        assert!(seg.pages >= 3, "{seg:?}");
-        let pages = chain_pages(&rel, &seg, Kind::Segment, meta.blocks);
-        let expect = |label: &str, (result, _, before, after): (String, i64, i64, i64), want: &str| {
-            assert!(result.starts_with(want), "{label}: {result}");
-            assert_eq!(before, after, "{label}: the relation didn't grow");
-        };
-        let whole = |label: &str, want: &str| expect(label, read_chain("c_idx", &seg, seg.bytes, seg.pages), want);
-        whole("intact", "ok");
-        for (label, next, want) in [("block 0", 0, "Link"), ("early terminator", pg_sys::InvalidBlockNumber, "Link"), ("past the bound", meta.blocks + 5, "Link"), ("another chain's page", meta.pending.tail.block, "Link")] {
-            corrupt_link("c_idx", seg.chain_id, 0, next);
-            whole(label, want);
-            corrupt_link("c_idx", seg.chain_id, 0, pages[1]);
-        }
-        corrupt_link("c_idx", seg.chain_id, seg.pages - 1, pages[0]);
-        whole("late terminator", "Link");
-        corrupt_link("c_idx", seg.chain_id, seg.pages - 1, pg_sys::InvalidBlockNumber);
-        whole("restored", "ok");
-        expect("pages past the bound", read_chain("c_idx", &seg, seg.bytes, meta.blocks + 1), "Shape");
-        let m = meta.manifest;
-        expect("manifest with pages 0 and bytes", read_chain("c_idx", &m, 100, 0), "Shape");
-        let bad = crate::page::meta::Meta { manifest: crate::page::chain::ChainRef { pages: 0, bytes: 100, ..m }, ..meta.clone() };
-        let e = crate::diag::catching(|| crate::page::manifest::read_manifest(&rel, &bad)).unwrap_err();
-        assert!(e.contains("corrupt"), "{e}");
-        let (result, peak, ..) = read_chain("c_idx", &seg, 1 << 30, 3);
-        assert!(result.starts_with("Shape") && peak < 2 << 20, "{result} {peak}");
-        expect("more bytes declared", read_chain("c_idx", &seg, seg.bytes + 1, seg.pages), "Length");
-        expect("fewer bytes declared", read_chain("c_idx", &seg, seg.bytes - 1, seg.pages), "Length");
-    }
-
-    #[pg_test]
-    fn walk_refuses_bad_pending_endpoints() {
-        // first block: 0, InvalidBlockNumber, a segment page
-        for (k, head) in [(0, 0i64), (1, pg_sys::InvalidBlockNumber as i64), (2, -1)] {
-            chained();
-            let seg = manifest_of("c_idx").segments[0].chain;
-            set_endpoint("c_idx", "pending_head", if head == -1 { seg.first as i64 } else { head });
-            crate::view::forget(&open_named("c_idx"));
-            let was = size("c_idx");
-            corrupted("SELECT count(*) FROM c WHERE body ==> 'pending'");
-            Spi::run("SELECT bitbm25.test_set_pending_rows('c_idx'::regclass, 20000)").unwrap();
-            corrupted("INSERT INTO c VALUES (-3, 'w3 small')");
-            assert_eq!(size("c_idx"), was, "case {k}: the relation didn't grow");
-            Spi::run("DROP TABLE c").unwrap();
-        }
-        // tail: a segment page
-        chained();
-        let seg = manifest_of("c_idx").segments[0].chain;
-        let sha = segment_sha("c_idx", 0);
-        set_endpoint("c_idx", "pending_tail", seg.first as i64);
-        corrupted("INSERT INTO c VALUES (-3, 'w3 small')");
-        assert_eq!(segment_sha("c_idx", 0), sha, "the segment's bytes are unchanged");
-        Spi::run("DROP TABLE c").unwrap();
-        // tail offset moved back onto the second record of the tail page
-        chained();
-        let before = bodies("c_idx");
-        let was = meta_of("c_idx").pending.tail.offset as i64;
-        let first = crate::pending::heads(&open_named("c_idx"))[0].stored as i64;
-        set_endpoint("c_idx", "pending_tail_offset", meta_of("c_idx").pending.head.offset as i64 + first);
-        corrupted("INSERT INTO c VALUES (-3, 'w3 small')");
-        set_endpoint("c_idx", "pending_tail_offset", was);
-        assert_eq!(bodies("c_idx"), before);
-        Spi::run("INSERT INTO c VALUES (-4, 'w4 small')").unwrap();
-    }
-
-    #[pg_test]
-    fn walk_refuses_interior_block() {
-        use crate::page::manifest::chain_pages;
-        use crate::page::stamp::{write_stamp_for_test, Kind, Stamp};
-        chained();
-        let rel = open_named("c_idx");
-        let meta = meta_of("c_idx");
-        let seg = manifest_of("c_idx").segments[0].chain;
-        let pages = chain_pages(&rel, &seg, Kind::Segment, meta.blocks);
-        write_stamp_for_test(&rel, pages[1], Stamp::new(Kind::Pending, 0, 1, pages[2]));
-        crate::view::forget(&rel);
-        let dir = Spi::get_one::<String>("SELECT current_setting('data_directory') || '/' || bitbm25.test_cache_dir('c_idx'::regclass)").unwrap().unwrap();
-        for f in std::fs::read_dir(&dir).unwrap() {
-            std::fs::remove_file(f.unwrap().path()).unwrap();
-        }
-        corrupted("SELECT count(*) FROM c WHERE body ==> 'w1'");
-    }
-
-    /// Publishes a manifest like the current one but for `free` and `retired` (no checks: the
-    /// corruption the tests need), and points the metapage at it.
-    fn force_manifest(index: &str, edit: impl FnOnce(&mut crate::page::manifest::Manifest)) {
-        use std::io::Write;
-        let rel = open_named(index);
-        let meta = meta_of(index);
-        let mut m = manifest_of(index);
-        edit(&mut m);
-        let bytes = crate::page::manifest::encode(&m);
-        let id = crate::page::meta::new_chain_id(&rel);
-        let mut w = crate::page::chain::ChainWriter::new(&rel, crate::page::stamp::Kind::Manifest, id, crate::page::chain::WriteMode::Shared);
-        w.write_all(&bytes).unwrap();
-        let (chain, _, _) = w.finish().unwrap();
-        let _ = meta;
-        // SAFETY: a plain read of this transaction's id.
-        let me = unsafe { pg_sys::GetCurrentTransactionIdIfAny() };
-        crate::page::meta::update_meta(&rel, |m| {
-            m.manifest = chain;
-            m.in_flight.retain(|c| c.owner != me && c.owner != crate::page::alloc::PENDING_OWNER);
-        });
-    }
-
-    #[pg_test]
-    fn walk_refuses_bad_runs() {
-        use crate::page::alloc::Runs;
-        chained();
-        fill_tail();
-        let tail = meta_of("c_idx").pending.tail.block;
-        force_manifest("c_idx", |m| m.free = m.free.union(&Runs::from_pages([tail])));
-        let f = corrupted(&format!("INSERT INTO c VALUES (-3, '{}')", "y".repeat(7800)));
-        assert!(!f[2].is_empty(), "{f:?}");
-        Spi::run("DROP TABLE c").unwrap();
-        chained();
-        fill_tail();
-        Spi::run("SELECT bitbm25.test_retire_chain('c_idx'::regclass)").unwrap();
-        force_manifest("c_idx", |m| {
-            let r = m.retired[0].pages.clone();
-            m.free = m.free.union(&r.first(1));
-        });
-        corrupted(&format!("INSERT INTO c VALUES (-3, '{}')", "y".repeat(7800)));
-    }
-
-    /// Fills `c`'s pending tail page, so the next 7,800-byte row needs a page (from the manifest's
-    /// free runs).
-    fn fill_tail() {
-        Spi::run(&format!("INSERT INTO c VALUES (-9, '{}')", "y".repeat(7800))).unwrap();
-    }
-
-    /// A manifest of at least `pages` pages: a free list in pieces (every other page of new ones,
-    /// freed as dead writers' claims).
-    fn fragment(index: &str, pages: u32) {
-        use crate::page::manifest::{structure_lock, swap, Delta};
-        let idx = open_named(index);
-        let lock = structure_lock(&idx, true);
-        let dead = pg_sys::TransactionId::from(3u32);
-        while meta_of(index).manifest.pages < pages {
-            crate::page::meta::update_meta(&idx, |m| {
-                let p: Vec<u32> = crate::page::alloc::extend(&idx, m, 800).into_iter().step_by(2).collect();
-                m.in_flight.push(crate::page::alloc::Claim { owner: dead, pages: crate::page::alloc::Runs::from_pages(p), unused: Default::default() })
-            });
-            swap(&idx, Delta::ReclaimInFlight);
-        }
-        drop(lock);
-    }
-
-    #[pg_test]
-    fn malformed_chain_keeps_size() {
-        use crate::page::manifest::chain_pages;
-        use crate::page::stamp::Kind;
-        chained();
-        // page 1 links to page 2: each corrupt link below is followed
-        fragment("c_idx", 3);
-        fill_tail();
-        let rel = open_named("c_idx");
-        let meta = meta_of("c_idx");
-        let pages = chain_pages(&rel, &meta.manifest, Kind::Manifest, meta.blocks);
-        let restore = pages[2];
-        for (n, next) in [0, pg_sys::InvalidBlockNumber, meta.pending.tail.block].into_iter().enumerate() {
-            corrupt_link("c_idx", meta.manifest.chain_id, 1, next);
-            let was = size("c_idx");
-            let started = std::time::Instant::now();
-            let f = fields(&format!("INSERT INTO c VALUES ({}, '{}')", -10 - n as i32, "y".repeat(7800)));
-            assert!(f[3].ends_with("See bitbm25 error index-corrupted."), "link to {next}: {f:?}");
-            assert!(started.elapsed() < std::time::Duration::from_secs(1), "link to {next}: {:?}", started.elapsed());
-            assert_eq!(size("c_idx"), was, "link to {next}");
-        }
-        corrupt_link("c_idx", meta.manifest.chain_id, 1, restore);
-        Spi::run(&format!("INSERT INTO c VALUES (-20, '{}')", "y".repeat(7800))).unwrap();
-    }
-
-    #[pg_test]
-    fn claim_through_large_manifest() {
-        chained();
-        fragment("c_idx", 3);
-        assert!(meta_of("c_idx").manifest.pages >= 3);
-        let before = manifest_of("c_idx").segments.len();
-        flush_all("c_idx");
-        assert_eq!(manifest_of("c_idx").segments.len(), before + 1);
-        Spi::run(&verify("c_idx")).unwrap();
-    }
-
-    #[pg_test]
-    fn scan_allocation_bounded() {
-        chained();
-        Spi::run("SELECT bitbm25.test_set_pending_rows('c_idx'::regclass, 1099511627776)").unwrap();
-        crate::view::forget(&open_named("c_idx"));
-        crate::pending::SCAN_PEAK.store(0, std::sync::atomic::Ordering::Relaxed);
-        let ok = crate::diag::catching(|| Spi::get_one::<i64>("SELECT count(*) FROM c WHERE body ==> 'pending'").unwrap().unwrap());
-        match ok {
-            Ok(n) => assert_eq!(n, 2),
-            Err(e) => assert!(e.contains("corrupt"), "{e}"),
-        }
-        let peak = crate::pending::SCAN_PEAK.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(peak < 2 << 20, "the scan's peak allocation: {peak}");
-    }
-
     #[pg_test]
     fn jsonb_paths_between_records() {
         json_twins();
@@ -975,6 +745,20 @@ mod tests {
         assert!(got <= bound, "after a 20 MB document: {got} > {bound}");
     }
 
+    /// The first three raw bodies `raw_records_unchanged_when_off` stores, checked by hand against
+    /// W0's `OwnedRow::encode` (3896a05, row.rs:383): a varint count of texts, each (field, many,
+    /// item count, items as length and bytes); a count of non-NULL values, each (column,
+    /// `value_out`'s tag and bytes); a count of impure columns, each a varint.
+    const RAW_PINNED: [&str; 3] = [
+        // texts 2: (0, one, ["w1 w2"]), (1, one, ["1"]); values 4: 0 Int 3, 1 Keyword "1", 2 Int 1,
+        // 3 Float 1.0; impure 0
+        "0200000105773120773201000101310400010300000000000000010b0131020101000000000000000302000000000000f03f00",
+        // texts 1: (1, one, ["x"]); values 1: 1 Keyword "x"; impure 2: columns 2 and 3
+        "01010001017801010b0178020203",
+        // texts 1: (0, one, [""]); values 1: 0 Int 5; impure 0
+        "0100000100010001050000000000000000",
+    ];
+
     #[pg_test]
     fn raw_records_unchanged_when_off() {
         Spi::run(&format!(
@@ -996,5 +780,7 @@ mod tests {
         }
         assert_eq!(kinds("u_raw").last().unwrap(), "raw+overflow");
         assert_ne!(bodies("u_an"), stored, "positive control: analyzed bodies differ");
+        let got: Vec<String> = stored[..3].iter().map(|b| hex(b)).collect();
+        assert_eq!(got, RAW_PINNED, "the raw bodies W0 writes");
     }
 }

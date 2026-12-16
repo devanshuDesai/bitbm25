@@ -77,7 +77,21 @@ impl In<'_> {
     fn u64(&mut self) -> u64 {
         u64::from_le_bytes(self.take())
     }
+    /// A count of entries that each take at least `entry` bytes, refused past what the bytes left
+    /// hold before anything is sized by it (a Vec collected from `0..n` reserves n entries).
+    fn count(&mut self, entry: usize) -> u32 {
+        let n = self.u32();
+        if n as usize > self.0.len() / entry {
+            crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "bitbm25 metapage is corrupt (a count past its bytes)").detail(format!("{n} entries of at least {entry} bytes each in {} bytes", self.0.len())).hint("Run REINDEX INDEX on the index.").raise();
+        }
+        n
+    }
 }
+
+/// Encoded sizes, the least each entry takes (`encode`): a run (start, length); an in-flight
+/// claim with no runs (owner, run count).
+const RUN_BYTES: usize = 8;
+const CLAIM_BYTES: usize = 8;
 
 fn encode(m: &Meta) -> Vec<u8> {
     let mut o = Out(Vec::with_capacity(256));
@@ -128,11 +142,11 @@ fn decode(b: &[u8]) -> Meta {
     let pending = PendingRef { head, tail, rows: i.u64(), bytes: i.u64() };
     let manifest = ChainRef { first: i.u32(), chain_id: i.u64(), bytes: i.u64(), pages: i.u32() };
     let blocks = i.u32();
-    let claims = i.u32();
+    let claims = i.count(CLAIM_BYTES);
     let in_flight = (0..claims)
         .map(|_| {
             let owner = pg_sys::TransactionId::from(i.u32());
-            let runs = i.u32();
+            let runs = i.count(RUN_BYTES);
             let pages = Runs::from_runs((0..runs).map(|_| (i.u32(), i.u32())).collect());
             Claim { owner, pages, unused: Runs::default() }
         })
@@ -294,4 +308,29 @@ pub(crate) fn page_bytes(m: &Meta) -> Vec<u8> {
     // SAFETY: a whole page of our own memory.
     unsafe { format_page(page.as_mut_ptr(), &encode(m), Stamp::new(Kind::Meta, 0, 0, pg_sys::InvalidBlockNumber)) };
     page
+}
+
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+
+    /// The metapage's in-flight counts set to u32::MAX with nothing after them (task 2 review,
+    /// Important 3): index-corrupted, refused before anything is sized by the count.
+    #[test]
+    fn corrupt_counts_are_refused_before_allocating() {
+        let meta = Meta { layout_version: LAYOUT_VERSION, ..Default::default() };
+        let claimed = Meta { in_flight: vec![Claim { owner: pg_sys::TransactionId::from(5u32), pages: Runs::default(), unused: Runs::default() }], ..meta.clone() };
+        let mut bad = Vec::new();
+        for (what, m) in [("claims", meta), ("a claim's runs", claimed)] {
+            let mut b = encode(&m);
+            let at = b.len() - 4;
+            b[at..].copy_from_slice(&u32::MAX.to_le_bytes());
+            let (r, biggest) = crate::alloc_probe::raised(|| decode(&b));
+            match r {
+                Err((_, PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED)) if biggest < 1 << 20 => {}
+                r => bad.push(format!("{what}: {:?} after asking for {biggest} bytes at once", r.map(|_| ()))),
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
 }
