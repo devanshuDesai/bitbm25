@@ -18,14 +18,20 @@ warm-up run of each file on each side; prints each pair and the medians, as ab.p
 
 Each side can have its own files (`--work-a` and the rest): a workload whose expected state is a
 literal in its file (an SQL assertion raising on any other state) then runs only on its own side.
-`--reversed-check` first runs each side with the other side's work file, which must fail its
-assertions on both; either passing ends the run (the files don't tell the sides apart). REPS 0 runs
-only the check.
+`--reversed-check` first runs each side with the other side's work file, which must fail on its own
+assertion on both: an error whose text matches BAB_ASSERTION (default `ERROR:  bab assertion`, as
+`RAISE EXCEPTION 'bab assertion: ...'` writes it). Either side passing ends the run (the files
+don't tell the sides apart), and so does any other error (it isn't the assertion's). Each reversed
+run is one transaction, always rolled back, so the statements before the assertion change nothing
+on the wrong side; a work file must hold no transaction control of its own. REPS 0 runs only the
+check.
 """
-import argparse, os, shlex, statistics, subprocess, sys, tempfile, time
+import argparse, os, re, shlex, statistics, subprocess, sys, tempfile, time
 
 DET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "target", "det")
 DB = os.environ.get("PGDATABASE", "gate")
+ASSERTION = os.environ.get("BAB_ASSERTION", r"ERROR:\s+bab assertion")
+TRANSACTION_CONTROL = re.compile(r"^\s*(BEGIN|START\s+TRANSACTION|COMMIT|END|ROLLBACK|ABORT|SAVEPOINT|RELEASE|PREPARE\s+TRANSACTION)\b", re.I | re.M)
 
 
 class Side:
@@ -46,10 +52,22 @@ class Side:
         self.stop()
         sys.exit(f"{self.name}: the postmaster didn't start (see {self.log.name})")
 
-    def fails(self, path):
-        """Whether the statements in `path` raise an error here (psql stops at the first)."""
-        p = subprocess.run([os.path.join(self.pg, "bin", "psql"), "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-h", self.sock, "-p", self.port, "-d", DB, "-f", path], capture_output=True, text=True)
-        return p.returncode != 0
+    def reversed_run(self, path):
+        """Runs the statements in `path` here inside one transaction that is always rolled back, and
+        says how it ended: "passed", "assertion" (an error matching ASSERTION: the file's own
+        assertion), or any other error's text."""
+        with open(path) as f:
+            if (m := TRANSACTION_CONTROL.search(f.read())):
+                sys.exit(f"{path}: {m.group(1)} in a work file: the reversed check runs it in one rolled-back transaction")
+        with tempfile.NamedTemporaryFile("w", suffix=".sql", dir=self.sock, delete=False) as f:
+            f.write(f"\\set ON_ERROR_STOP on\nBEGIN;\n\\i {path}\nROLLBACK;\n")
+        p = subprocess.run([os.path.join(self.pg, "bin", "psql"), "-X", "-q", "-At", "-h", self.sock, "-p", self.port, "-d", DB, "-f", f.name], capture_output=True, text=True)
+        os.unlink(f.name)
+        if p.returncode == 0:
+            return "passed"
+        if re.search(ASSERTION, p.stderr):
+            return "assertion"
+        return p.stderr.strip()[-2000:] or f"psql exited {p.returncode}"
 
     def count(self, path):
         """Instructions the backend retires running the statements in `path`."""
@@ -111,10 +129,12 @@ def main():
         for s in specs:
             sides.append(Side(s, sockets))
         if reversed_check:
-            passed = [s.name for s, (other, _) in zip(sides, reversed(pairs)) if not s.fails(other)]
-            if passed:
+            got = {s.name: s.reversed_run(other) for s, (other, _) in zip(sides, reversed(pairs))}
+            if (other := {n: r for n, r in got.items() if r not in ("passed", "assertion")}):
+                sys.exit("the reversed files failed, but not on their assertion (" + ASSERTION + "): " + "; ".join(f"{n}: {r}" for n, r in other.items()))
+            if (passed := [n for n, r in got.items() if r == "passed"]):
                 sys.exit(f"the reversed files passed on {', '.join(passed)}: their assertions don't tell the sides apart")
-            print("reversed files: both sides failed their assertions", flush=True)
+            print("reversed files: both sides failed their assertions (each rolled back)", flush=True)
             if reps == 0:
                 return
         for s, (work, opened) in zip(sides, pairs):
@@ -132,4 +152,5 @@ def main():
             s.stop()
 
 
-main()
+if __name__ == "__main__":
+    main()
