@@ -2,6 +2,7 @@
 //! data lies between the page header and `pd_lower`, and the index's data is chains of pages.
 
 pub(crate) mod alloc;
+pub(crate) mod blocks;
 pub(crate) mod chain;
 pub(crate) mod manifest;
 pub(crate) mod meta;

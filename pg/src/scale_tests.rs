@@ -9,15 +9,8 @@ mod tests {
 
     use pgrx::prelude::*;
 
+    use crate::test_helpers::{cleanup, pd_batch, pd_equals_fresh, pd_table, rows};
     use crate::testing::{manifest_of, meta_of, open_named};
-
-    /// VACUUM's index cleanup of `index`: the pending rows flushed, merges, recycling.
-    fn cleanup(index: &str) {
-        let rel = open_named(index);
-        let mut info = pg_sys::IndexVacuumInfo { index: rel.as_ptr(), ..Default::default() };
-        // SAFETY: the arguments VACUUM passes: the open index, no earlier result.
-        unsafe { crate::vacuum::cleanup(&mut info, std::ptr::null_mut()) };
-    }
 
     /// t(id, body): 2,000 rows of words w0–w99, a bitbm25 index on body.
     fn t_table() {
@@ -258,15 +251,6 @@ mod tests {
         .unwrap();
         let hot: i64 = Spi::get_one("SELECT n_tup_hot_upd FROM pg_stat_xact_user_tables WHERE relname = 's'").unwrap().unwrap();
         assert!(hot > 0, "no HOT update");
-    }
-
-    /// Each row of `sql`: its id and, if it selects one, its score's bits.
-    fn rows(sql: &str) -> Vec<(i32, Option<u32>)> {
-        Spi::connect(|c| {
-            let t = c.select(sql, None, &[]).unwrap();
-            let scored = t.columns().unwrap() > 1;
-            t.map(|r| (r.get::<i32>(1).unwrap().unwrap(), scored.then(|| r.get::<f32>(2).unwrap().unwrap().to_bits()))).collect()
-        })
     }
 
     /// The same rows, scores and order with the read stream on as off.
@@ -603,33 +587,6 @@ mod tests {
         assert!(text.contains("Nested Loop") && text.contains("Join Limit Hint: 10"), "{text}");
         assert!(property(&text, "Heap Fetches").is_some_and(|n| n <= 20), "{text}");
         assert_eq!(property(&text, "Searches"), Some(1), "{text}");
-    }
-
-    /// pd(id, body): 1,000 rows built, an index whose pending rows never flush on their own.
-    fn pd_table() {
-        Spi::run(
-            "CREATE TABLE pd (id int, body text);
-             INSERT INTO pd SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 || ' w' || g * 13 % 100 FROM generate_series(1, 1000) g;
-             CREATE INDEX pd_idx ON pd USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 67108864)",
-        )
-        .unwrap();
-    }
-
-    /// Fifty more rows of pd, from `from`.
-    fn pd_batch(from: i32) {
-        Spi::run(&format!("INSERT INTO pd SELECT g, 'w' || g % 100 || ' w' || g * 3 % 100 || ' z' || g % 7 FROM generate_series({from}, {}) g", from + 49)).unwrap();
-    }
-
-    /// Twenty queries' (id, score bits) on `table`, every match best first.
-    fn pd_answers(table: &str) -> Vec<Vec<(i32, Option<u32>)>> {
-        (0..20).map(|k| rows(&format!("SELECT id, bitbm25.score(ctid) FROM {table} WHERE body ==> 'w{} OR z{}' ORDER BY bitbm25.score(ctid) DESC, id", k * 5, k % 7))).collect()
-    }
-
-    /// pd's answers equal a freshly built index's over a copy of it.
-    fn pd_equals_fresh() {
-        let got = pd_answers("pd");
-        Spi::run("DROP TABLE IF EXISTS pd2; CREATE TABLE pd2 AS SELECT * FROM pd; CREATE INDEX pd2_idx ON pd2 USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
-        assert_eq!(got, pd_answers("pd2"));
     }
 
     fn builds() -> (u64, u64) {

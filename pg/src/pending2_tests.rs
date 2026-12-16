@@ -15,8 +15,13 @@ mod tests {
 
     /// The pending rows of `index`, as the list holds them.
     fn pending(index: &str) -> Vec<(u64, bitbm25::SchemaId, crate::row::OwnedRow)> {
-        let r = rel(index);
-        crate::pending::read_pending(&r, &read_meta(&r).pending)
+        crate::pending::pending_rows(&rel(index))
+            .into_iter()
+            .map(|r| match r.body {
+                crate::pending::PendingBody::Raw(row) => (r.tid, r.schema, row),
+                crate::pending::PendingBody::Analyzed { .. } => panic!("the fixtures are pinned raw"),
+            })
+            .collect()
     }
 
     /// A table `d` and a covering index over (title, body, n, price, flag, tags, meta), created on
@@ -25,7 +30,7 @@ mod tests {
         Spi::run(
             "SELECT bitbm25.test_allow_any_shape(true);
              CREATE TABLE d (id int, title text, body text, n int4, price numeric(10,2), flag bool, tags text[], meta jsonb);
-             CREATE INDEX d_idx ON d USING bitbm25 (title, body, n, price, flag, tags, meta);
+             CREATE INDEX d_idx ON d USING bitbm25 (title, body, n, price, flag, tags, meta) WITH (pending_analyzed = false);
              SELECT bitbm25.test_allow_any_shape(false)",
         )
         .unwrap();
@@ -97,7 +102,7 @@ mod tests {
         wide();
         Spi::run("INSERT INTO d (id) VALUES (1)").unwrap();
         assert_eq!(pending("d_idx").len(), 1, "an index with covered columns holds every row");
-        Spi::run("CREATE TABLE t (title text, body text); CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
+        Spi::run("CREATE TABLE t (title text, body text); CREATE INDEX t_idx ON t USING bitbm25 (body) WITH (pending_analyzed = false)").unwrap();
         Spi::run("INSERT INTO t VALUES ('x', NULL)").unwrap();
         assert_eq!(pending("t_idx").len(), 0, "a text-only index skips rows with every text NULL");
     }

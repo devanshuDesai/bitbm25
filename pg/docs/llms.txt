@@ -92,6 +92,7 @@
 - [parallel-build-restarted](errors/parallel-build-restarted.md): Informational (LOG): a parallel build met jsonb paths its pre-pass hadn't seen and ran again serially
 - [partition-by-invalid](errors/partition-by-invalid.md): `partition_by` names something that can't be a key: an unknown or repeated column, a text field, jsonb, an array or range column, or a keyword not under `COLLATE "C"`
 - [partition-statistics-mismatch](errors/partition-statistics-mismatch.md): Under `bitbm25.partition_statistics = global`, two partitions' indexes score a searched field with different analyzers, `k1` or `b`
+- [pending-record-too-large](errors/pending-record-too-large.md): An inserted row's pending record body would pass 2^31 - 1 bytes; refused before anything is written
 - [permission-denied](errors/permission-denied.md): The caller lacks `SELECT` on the index's table (or the columns read), or names a jsonb path under row-level security
 - [phrase-needs-positions](errors/phrase-needs-positions.md): A phrase or proximity query on an index built without positions
 - [pushed-expression-error](errors/pushed-expression-error.md): A key expression or aggregate argument computed in the index raised an error on a stored value

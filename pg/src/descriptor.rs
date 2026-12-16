@@ -81,6 +81,56 @@ pub(crate) struct Descriptor {
     /// `partition_by`'s key ranges, chosen at build (outside the fingerprint, as `order_field`);
     /// None without the option.
     pub(crate) ranges: Option<Ranges>,
+    /// Derived from `base`, `paths` and the key columns' types in every constructor (`new`,
+    /// `with_paths`, `decode`, `fresh`): the paths are never changed in place.
+    derived: Derived,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Derived {
+    columns: ColumnTable,
+    /// Per declared text field: whether its column is a text array (its rows hold many items).
+    text_multi: Vec<bool>,
+}
+
+/// A column's decoding shape (write-path I9): its element kind, whether it is an array (whose
+/// elements may each be NULL; a scalar column holds no Multi), and whether a row may mark it
+/// impure (a jsonb path's typed column, whose value was coerced).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ColKind {
+    pub(crate) element: ColumnKind,
+    pub(crate) multi: bool,
+    pub(crate) impure_ok: bool,
+}
+
+/// The engine columns of a descriptor, and how many a record of each path prefix has.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ColumnTable {
+    /// `[k]`: the columns of a descriptor holding `paths[..k]`; `paths.len() + 1` entries.
+    prefix_columns: Vec<u32>,
+    kinds: Vec<ColKind>,
+}
+
+impl ColumnTable {
+    fn new(base: &BaseDescriptor, paths: &[PathDesc]) -> ColumnTable {
+        let mut kinds: Vec<ColKind> = base.columns.iter().map(|c| ColKind { element: c.kind.clone(), multi: c.multi, impure_ok: false }).collect();
+        let mut prefix_columns = Vec::with_capacity(paths.len() + 1);
+        prefix_columns.push(kinds.len() as u32);
+        for p in paths {
+            kinds.extend(Descriptor::path_columns(p).into_iter().map(|k| ColKind { impure_ok: k != ColumnKind::Keyword, element: k, multi: false }));
+            prefix_columns.push(kinds.len() as u32);
+        }
+        ColumnTable { prefix_columns, kinds }
+    }
+
+    /// The columns of a record written under the first `paths` paths; None past the descriptor's.
+    pub(crate) fn count_for(&self, paths: usize) -> Option<usize> {
+        self.prefix_columns.get(paths).map(|&n| n as usize)
+    }
+
+    pub(crate) fn kind(&self, col: usize) -> Option<&ColKind> {
+        self.kinds.get(col)
+    }
 }
 
 /// `partition_by`'s key ranges (spec §5): `count` ranges of non-NULL keys split at `cuts`
@@ -545,6 +595,37 @@ fn corrupt(what: String) -> ! {
 }
 
 impl Descriptor {
+    /// A descriptor of these parts; `key_types` are the index's key column types (a declared text
+    /// field over a `text[]` column holds many items).
+    pub(crate) fn new(base: BaseDescriptor, order_field: Option<u16>, paths: Vec<PathDesc>, ranges: Option<Ranges>, key_types: &[pg_sys::Oid]) -> Descriptor {
+        let text_multi = base.fields.iter().map(|f| usize::try_from(f.column - 1).ok().and_then(|c| key_types.get(c)) == Some(&pg_sys::TEXTARRAYOID)).collect();
+        let derived = Derived { columns: ColumnTable::new(&base, &paths), text_multi };
+        Descriptor { base, order_field, paths, ranges, derived }
+    }
+
+    /// The engine columns, per path prefix.
+    pub(crate) fn columns(&self) -> &ColumnTable {
+        &self.derived.columns
+    }
+
+    /// The text fields of a record written under the first `paths` paths; None past the
+    /// descriptor's.
+    pub(crate) fn field_count_for(&self, paths: usize) -> Option<usize> {
+        (paths <= self.paths.len()).then(|| self.base.fields.len() + paths)
+    }
+
+    /// Whether text field `f` holds many items per row: a declared field over a `text[]` column;
+    /// a jsonb path's field holds one.
+    pub(crate) fn text_multi(&self, f: usize) -> bool {
+        self.derived.text_multi.get(f).copied().unwrap_or(false)
+    }
+
+    /// This descriptor with only `paths` (a parallel build's report of the paths it found).
+    pub(crate) fn with_only_paths(&self, paths: Vec<PathDesc>) -> Descriptor {
+        let derived = Derived { columns: ColumnTable::new(&self.base, &paths), text_multi: self.derived.text_multi.clone() };
+        Descriptor { base: self.base.clone(), order_field: self.order_field, paths, ranges: self.ranges.clone(), derived }
+    }
+
     pub(crate) fn id(&self) -> SchemaId {
         SchemaId { base: self.base.fingerprint(), paths: self.paths.len() as u32 }
     }
@@ -599,7 +680,7 @@ impl Descriptor {
         o
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Descriptor {
+    pub(crate) fn decode(bytes: &[u8], key_types: &[pg_sys::Oid]) -> Descriptor {
         let mut r = In(bytes);
         let version = r.u32();
         if version != VERSION && version != UNPARTITIONED {
@@ -623,19 +704,19 @@ impl Descriptor {
         if !r.0.is_empty() {
             corrupt(format!("{} bytes past its end", r.0.len()));
         }
-        Descriptor { base, order_field, paths, ranges }
+        Descriptor::new(base, order_field, paths, ranges, key_types)
     }
 
     /// Appends the paths not present yet, in the order given, until it holds
     /// `row::MAX_JSON_PATHS`; the rest are dropped.
     pub(crate) fn with_paths(&self, new: &[PathDesc]) -> Descriptor {
-        let mut d = self.clone();
+        let mut paths = self.paths.clone();
         for p in new {
-            if d.paths.len() < crate::row::MAX_JSON_PATHS && !d.paths.iter().any(|q| q.column == p.column && q.path == p.path) {
-                d.paths.push(p.clone());
+            if paths.len() < crate::row::MAX_JSON_PATHS && !paths.iter().any(|q| q.column == p.column && q.path == p.path) {
+                paths.push(p.clone());
             }
         }
-        d
+        self.with_only_paths(paths)
     }
 
     /// The sub-columns a path adds, in order: its keyword column, then its typed ones.
@@ -719,6 +800,8 @@ impl Descriptor {
     /// A builder for a segment of this descriptor (a jsonb-only index's before any path is
     /// discovered has no field and no column: its rows are ids only, NULL on every path found later).
     pub(crate) fn builder(&self) -> bitbm25::Builder {
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        crate::mutations::apply_test_limits();
         let b = bitbm25::Builder::new(self.build_options()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         b.interrupt(crate::diag::engine_interrupt)
     }
@@ -803,8 +886,8 @@ pub(crate) fn read_descriptor(rel: &PgRelation, meta: &crate::page::meta::Meta) 
     }
     #[cfg(any(test, feature = "pg_test"))]
     crate::testing::count_descriptor_read();
-    let bytes = crate::page::chain::read_chain(rel, &meta.schema, crate::page::stamp::Kind::Schema).unwrap_or_else(|e| crate::page::chain::stamp_mismatch_error(e));
-    let d = Arc::new(Descriptor::decode(bytes.as_ref()));
+    let bytes = crate::page::chain::read_chain(rel, &meta.schema, crate::page::stamp::Kind::Schema, meta.blocks).unwrap_or_else(|e| crate::page::chain::stamp_mismatch_error(e));
+    let d = Arc::new(Descriptor::decode(bytes.as_ref(), &crate::row::key_types(rel)));
     if d.base.fields.iter().chain(&d.base.json).any(|f| f.analysis_version != bitbm25::ANALYSIS_VERSION) {
         crate::view::reindex_needed();
     }
@@ -837,6 +920,67 @@ pub(crate) fn engine_schema_of(d: &Arc<Descriptor>) -> Arc<bitbm25::Schema> {
     })
 }
 
+/// What one row's analysis keeps per backend (write-path M4, R1): a `RowAnalyzer` per live
+/// descriptor, beside its engine schema (`engine_schema_of`), and one `RowScratch`, shrunk back to
+/// 1 MiB after a row that grew it past that.
+struct RowAnalyzers {
+    analyzers: Vec<(std::sync::Weak<Descriptor>, Arc<bitbm25::RowAnalyzer>)>,
+    scratch: bitbm25::RowScratch,
+}
+
+thread_local! {
+    static ROW_ANALYZERS: std::cell::RefCell<RowAnalyzers> = std::cell::RefCell::new(RowAnalyzers { analyzers: Vec::new(), scratch: bitbm25::RowScratch::new() });
+}
+
+/// The most a backend's `RowScratch` keeps between rows.
+const SCRATCH_KEPT: usize = 1 << 20;
+
+/// Runs `f` with `desc`'s row analyzer and the backend's scratch. Analyzers of descriptors no
+/// longer in use are dropped first.
+pub(crate) fn with_row_analyzer<T>(desc: &Arc<Descriptor>, f: impl FnOnce(&bitbm25::RowAnalyzer, &mut bitbm25::RowScratch) -> T) -> T {
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    crate::mutations::apply_test_limits();
+    let me = Arc::downgrade(desc);
+    let (analyzer, mut scratch) = ROW_ANALYZERS.with(|c| {
+        let mut c = c.borrow_mut();
+        c.analyzers.retain(|(w, _)| w.strong_count() > 0);
+        let a = match c.analyzers.iter().find(|(w, _)| w.ptr_eq(&me)) {
+            Some((_, a)) => a.clone(),
+            None => {
+                let a = Arc::new(bitbm25::RowAnalyzer::new(engine_schema_of(desc)));
+                c.analyzers.push((me, a.clone()));
+                a
+            }
+        };
+        // the scratch is taken out while `f` runs (an error raised in it leaves a fresh one)
+        (a, std::mem::take(&mut c.scratch))
+    });
+    let out = f(&analyzer, &mut scratch);
+    scratch.shrink_to(SCRATCH_KEPT);
+    ROW_ANALYZERS.with(|c| c.borrow_mut().scratch = scratch);
+    out
+}
+
+/// The fields of each row analyzer this backend keeps, and the bytes they and the scratch hold
+/// (`test_row_analyzer_bytes`): the scratch's buffers, and per analyzer its own size and its `Arc`'s
+/// two counts (the schema is `engine_schema_of`'s, shared).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn row_analyzer_bytes() -> (Vec<usize>, usize) {
+    ROW_ANALYZERS.with(|c| {
+        let mut c = c.borrow_mut();
+        c.analyzers.retain(|(w, _)| w.strong_count() > 0);
+        let fields = c.analyzers.iter().filter_map(|(w, _)| w.upgrade()).map(|d| d.field_count()).collect::<Vec<_>>();
+        let each = std::mem::size_of::<bitbm25::RowAnalyzer>() + 2 * std::mem::size_of::<usize>();
+        (fields, c.scratch.retained_bytes() + c.analyzers.len() * each)
+    })
+}
+
+/// The fields of each live row analyzer (tests).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn live_row_analyzers() -> Vec<usize> {
+    row_analyzer_bytes().0
+}
+
 /// A new descriptor for `index` as its catalog defines it, before any path is discovered; the
 /// order field is the `order_field` option, else the first text field (the build may choose
 /// another before it writes its first segment: ruling R2).
@@ -846,7 +990,7 @@ pub(crate) fn fresh(index: &PgRelation) -> Descriptor {
         Some(col) => base.fields.iter().position(|f| f.column == col).map(|i| i as u16),
         None => (!base.fields.is_empty()).then_some(0),
     };
-    Descriptor { base, order_field, paths: Vec::new(), ranges: None }
+    Descriptor::new(base, order_field, Vec::new(), None, &crate::row::key_types(index))
 }
 
 /// Publishes `d` as the index's descriptor: a new chain, swapped in with the manifest (spec "The

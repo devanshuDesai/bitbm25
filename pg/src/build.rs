@@ -208,7 +208,8 @@ unsafe extern "C-unwind" fn callback(_index: pg_sys::Relation, tid: pg_sys::Item
         // the row's key range (spec §5): its builder
         let range = usize::from(s.desc.range_of_row(&s.key_cols, &row.values));
         let b = s.builders[range].get_or_insert_with(|| s.desc.builder());
-        row.add_to(b, id).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        // a row past the position limits names itself (C16: stored before the limit was in force)
+        row.add_to(b, id).unwrap_or_else(|e| crate::pending::raise_raw_refusal(&PgRelation::from_pg(s.index), &s.desc, id, &row, e));
         s.rows += 1;
         s.builder_rows[range] += 1;
         if b.memory_bytes() > s.limit {
@@ -841,9 +842,9 @@ impl Shared {
         unsafe { self.0.add(1).cast::<Slot>().add(self.head().participants as usize).cast::<u8>() }
     }
 
-    fn descriptor(&self) -> Descriptor {
+    fn descriptor(&self, key_types: &[pg_sys::Oid]) -> Descriptor {
         // SAFETY: desc_len bytes the leader copied in.
-        Descriptor::decode(unsafe { std::slice::from_raw_parts(self.bytes(), self.head().desc_len as usize) })
+        Descriptor::decode(unsafe { std::slice::from_raw_parts(self.bytes(), self.head().desc_len as usize) }, key_types)
     }
 
     fn scratch(&self) -> PathBuf {
@@ -871,7 +872,7 @@ impl Shared {
         if self.head().restart.compare_exchange(0, 1, AcqRel, Acquire).is_err() {
             return;
         }
-        let bytes = Descriptor { paths: new.to_vec(), ..desc.clone() }.encode();
+        let bytes = desc.with_only_paths(new.to_vec()).encode();
         if bytes.len() <= PATHS_BYTES {
             // SAFETY: PATHS_BYTES of room that only the participant that set the flag writes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.paths_area(), bytes.len()) };
@@ -880,13 +881,13 @@ impl Shared {
     }
 
     /// The paths the restart recorded (none if they didn't fit).
-    fn reported(&self) -> Vec<PathDesc> {
+    fn reported(&self, key_types: &[pg_sys::Oid]) -> Vec<PathDesc> {
         let n = self.head().paths_len.load(Acquire) as usize;
         if n == 0 {
             return Vec::new();
         }
         // SAFETY: n bytes the restarting participant wrote before storing n.
-        Descriptor::decode(unsafe { std::slice::from_raw_parts(self.paths_area(), n) }).paths
+        Descriptor::decode(unsafe { std::slice::from_raw_parts(self.paths_area(), n) }, key_types).paths
     }
 }
 
@@ -1002,7 +1003,7 @@ fn parallel_scan(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::
         if shared.head().broken_hot_chain.load(Acquire) {
             (*info).ii_BrokenHotChain = true;
         }
-        let restart = shared.restarting().then(|| shared.reported());
+        let restart = shared.restarting().then(|| shared.reported(&crate::row::key_types(index)));
         let (mut rows, mut heap_tuples) = (0u64, 0f64);
         for i in 0..participants as usize {
             rows += shared.slot(i).rows.load(Acquire);
@@ -1024,7 +1025,7 @@ fn parallel_scan(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::
 unsafe fn participate(heap: pg_sys::Relation, index: &PgRelation, info: *mut pg_sys::IndexInfo, shared: Shared, pscan: pg_sys::ParallelTableScanDesc, participant: usize, report: bool) -> State {
     let h = shared.head();
     let budget = usize::try_from(h.budget).expect("a budget under maintenance_work_mem");
-    let mut state = State::new(index, Arc::new(shared.descriptor()), budget, (h.cut_rows > 0).then_some(h.cut_rows), shared.scratch(), format!("p{participant}-"), Some(shared));
+    let mut state = State::new(index, Arc::new(shared.descriptor(&crate::row::key_types(index))), budget, (h.cut_rows > 0).then_some(h.cut_rows), shared.scratch(), format!("p{participant}-"), Some(shared));
     // SAFETY: the shared parallel scan (which the build scan ends), our callback and its state.
     let heap_tuples = unsafe {
         let scan = pg_sys::table_beginscan_parallel(heap, pscan);

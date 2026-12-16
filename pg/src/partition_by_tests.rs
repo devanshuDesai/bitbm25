@@ -267,7 +267,7 @@ mod tests {
         let stored = |index: &str| -> Vec<u8> {
             let rel = open(index);
             let meta = crate::page::meta::read_meta(&rel);
-            crate::page::chain::read_chain(&rel, &meta.schema, crate::page::stamp::Kind::Schema).unwrap_or_else(|e| crate::page::chain::stamp_mismatch_error(e)).as_ref().to_vec()
+            crate::page::chain::read_chain(&rel, &meta.schema, crate::page::stamp::Kind::Schema, meta.blocks).unwrap_or_else(|e| crate::page::chain::stamp_mismatch_error(e)).as_ref().to_vec()
         };
         Spi::run("CREATE TABLE t (id int, body text); CREATE INDEX t_idx ON t USING bitbm25 (body)").unwrap();
         let bytes = stored("t_idx");
@@ -277,7 +277,7 @@ mod tests {
         Spi::run("CREATE TABLE t5 (id int, body text); INSERT INTO t5 SELECT i, 'w' FROM generate_series(1, 100) i; CREATE INDEX t5_idx ON t5 USING bitbm25 (body, id) WITH (partition_by = 'id', target_segment_count = 3)").unwrap();
         assert_eq!(stored("t5_idx")[..4], 5u32.to_le_bytes());
         let d = desc("t5_idx");
-        assert_eq!(crate::descriptor::Descriptor::decode(&d.encode()), *d);
+        assert_eq!(crate::descriptor::Descriptor::decode(&d.encode(), &crate::row::key_types(&crate::testing::open_named("t5_idx"))), *d);
         assert_eq!(d.ranges.as_ref().expect("ranges").cuts, vec![vec![Value::Int(35)], vec![Value::Int(68)]]);
     }
     // ---- C6: flushes, merges, pruning estimates, index_info ----

@@ -145,8 +145,7 @@ pub(crate) fn read_meta(rel: &PgRelation) -> Meta {
     let b = Buf::read(rel.as_ptr(), 0, pg_sys::BUFFER_LOCK_SHARE);
     // SAFETY: the locked metapage.
     unsafe {
-        let s = super::stamp::get(b.page());
-        if s.kind != Kind::Meta as u8 {
+        if super::stamp::get(b.page()).is_none_or(|s| s.kind != Kind::Meta as u8) {
             crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, format!("bitbm25 index {} has no metapage", rel.name())).hint("Run REINDEX INDEX on the index.").raise();
         }
         decode(page_data(b.page()))

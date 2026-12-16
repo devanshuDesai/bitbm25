@@ -55,6 +55,8 @@ pub(super) struct Shared {
     pending_kind: u32,
     incarnation: u64,
     generation: u64,
+    /// The leader's view's metapage `blocks`: no participant's walk reads at or past it.
+    blocks: u32,
     /// The leader's `Descriptor::encode`: a concurrent insert may publish a newer descriptor,
     /// which no participant reads.
     desc: Blob,
@@ -287,7 +289,7 @@ impl Parallel {
         let seg = self.pending.get_or_insert_with(|| {
             // SAFETY: the chunk, attached while the scan runs.
             let r = ref_from_bytes(unsafe { &(*self.shared).pending_ref });
-            crate::view::pending_from_entries(rel, &r, &view.desc)
+            crate::view::pending_from_entries(rel, &r, &view.desc, view.capture)
         });
         Part::new(seg.clone(), None)
     }
@@ -377,7 +379,7 @@ unsafe fn publish(inner: &mut Inner, par: &mut Parallel) {
         } else if cap == 0 || !parts {
             2
         } else {
-            bytes = crate::view::pending_bytes(&rel, &r, &desc);
+            bytes = crate::view::pending_bytes(&rel, &r, &desc, full.capture);
             match bytes.len() {
                 0 => 0,
                 n if n <= cap => 1,
@@ -394,12 +396,12 @@ unsafe fn publish(inner: &mut Inner, par: &mut Parallel) {
         (*sh).pending_ref = ref_to_bytes(&r);
         (*sh).pending_kind = kind;
         (*sh).nparts = full.entries.len() as u32 + (kind != 0) as u32;
-        ((*sh).incarnation, (*sh).generation) = (full.incarnation, full.generation);
+        ((*sh).incarnation, (*sh).generation, (*sh).blocks) = (full.incarnation, full.generation, full.capture.blocks);
         par.impure = if inner.private.tree.pred.has_json_typed_filter() { full.impure() } else { BTreeSet::new() };
         let impure: Vec<u8> = par.impure.iter().flat_map(|c| c.to_le_bytes()).collect();
         (*sh).impure = par.put(&impure);
         let source = if kind == 1 { PendingSource::Bytes(&bytes) } else { PendingSource::None };
-        par.view = Some(crate::view::open_entries(&rel, full.incarnation, full.generation, desc.clone(), full.entries.clone(), source));
+        par.view = Some(crate::view::open_entries(&rel, full.capture, desc.clone(), full.entries.clone(), source));
         par.desc = Some(desc);
         par.full = Some(full);
         inner.values = None;
@@ -513,14 +515,16 @@ pub(super) unsafe fn start(inner: &mut Inner) {
         let matcher = matcher(inner);
         let rescores = inner.private.scores.needs_execution();
         if par.desc.is_none() {
-            par.desc = Some(Arc::new(Descriptor::decode(par.get((*sh).desc))));
+            par.desc = Some(Arc::new(Descriptor::decode(par.get((*sh).desc), &crate::row::key_types(&rel))));
             par.impure = par.get((*sh).impure).chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         }
         let desc = par.desc.clone().unwrap();
         if par.view.is_none() && (!matcher || rescores) {
             let entries = entries_from_bytes(par.get((*sh).entries));
             let source = if (*sh).pending_kind == 1 { PendingSource::Bytes(par.get((*sh).pending)) } else { PendingSource::None };
-            par.view = Some(crate::view::open_entries(&rel, (*sh).incarnation, (*sh).generation, desc.clone(), entries, source));
+            // the leader's metapage, and whether this participant's reading began in recovery
+            let capture = crate::pending::Capture { incarnation: (*sh).incarnation, generation: (*sh).generation, blocks: (*sh).blocks, began_in_recovery: pg_sys::RecoveryInProgress() };
+            par.view = Some(crate::view::open_entries(&rel, capture, desc.clone(), entries, source));
         }
         inner.values();
         if worker {

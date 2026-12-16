@@ -1,0 +1,120 @@
+//! Helpers several pg_test modules share: VACUUM's index side called as VACUUM calls it (a pg_test
+//! runs in one transaction, where VACUUM itself can't), the pending-delta fixture, high-entropy
+//! text, and twin comparisons (two indexes, or two tables, that must answer alike).
+
+use std::collections::HashSet;
+
+use pgrx::prelude::*;
+
+use crate::testing::open_named;
+
+/// VACUUM's index cleanup of `index`: the pending rows flushed, merges, recycling.
+pub(crate) fn cleanup(index: &str) {
+    let rel = open_named(index);
+    let mut info = pg_sys::IndexVacuumInfo { index: rel.as_ptr(), ..Default::default() };
+    // SAFETY: the arguments VACUUM passes: the open index, no earlier result.
+    unsafe { crate::vacuum::cleanup(&mut info, std::ptr::null_mut()) };
+}
+
+/// Flushes `index`'s pending list under the structure lock, as an inserter past the threshold does.
+pub(crate) fn flush_all(index: &str) {
+    let rel = open_named(index);
+    let dirs = {
+        let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
+        crate::pending::flush_all(&rel, &guard)
+    };
+    dirs.sync();
+}
+
+/// What a callback is asked, and the ids it calls dead.
+struct Asked {
+    dead: HashSet<u64>,
+    seen: Vec<u64>,
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn callback(tid: pg_sys::ItemPointer, state: *mut std::ffi::c_void) -> bool {
+    // SAFETY: the TID bulk_delete passes and the test's Asked.
+    unsafe {
+        let a = &mut *state.cast::<Asked>();
+        let id = crate::ids::pack(*tid);
+        a.seen.push(id);
+        a.dead.contains(&id)
+    }
+}
+
+/// Runs `ambulkdelete` on `index` with these ids dead; (ids asked about, live rows, removed rows).
+pub(crate) fn bulk_delete(index: &str, dead: &HashSet<u64>) -> (Vec<u64>, f64, f64) {
+    let index = open_named(index);
+    let mut asked = Asked { dead: dead.clone(), seen: Vec::new() };
+    let mut info = pg_sys::IndexVacuumInfo { index: index.as_ptr(), ..Default::default() };
+    // SAFETY: the arguments VACUUM passes: the open index, no earlier result, a callback.
+    let stats = unsafe { &*crate::vacuum::bulk_delete(&mut info, std::ptr::null_mut(), Some(callback), (&mut asked as *mut Asked).cast()) };
+    (asked.seen, stats.num_index_tuples, stats.tuples_removed)
+}
+
+/// Each row of `sql`: its id and, if it selects one, its score's bits.
+pub(crate) fn rows(sql: &str) -> Vec<(i32, Option<u32>)> {
+    Spi::connect(|c| {
+        let t = c.select(sql, None, &[]).unwrap();
+        let scored = t.columns().unwrap() > 1;
+        t.map(|r| (r.get::<i32>(1).unwrap().unwrap(), scored.then(|| r.get::<f32>(2).unwrap().unwrap().to_bits()))).collect()
+    })
+}
+
+/// pd(id, body): 1,000 rows built, an index whose pending rows never flush on their own.
+pub(crate) fn pd_table() {
+    Spi::run(
+        "CREATE TABLE pd (id int, body text);
+         INSERT INTO pd SELECT g, 'w' || g % 100 || ' w' || g * 7 % 100 || ' w' || g * 13 % 100 FROM generate_series(1, 1000) g;
+         CREATE INDEX pd_idx ON pd USING bitbm25 (body) WITH (tokenizer = 'whitespace', max_mutable_segment_size = 67108864)",
+    )
+    .unwrap();
+}
+
+/// Fifty more rows of pd, from `from`.
+pub(crate) fn pd_batch(from: i32) {
+    Spi::run(&format!("INSERT INTO pd SELECT g, 'w' || g % 100 || ' w' || g * 3 % 100 || ' z' || g % 7 FROM generate_series({from}, {}) g", from + 49)).unwrap();
+}
+
+/// Twenty queries' (id, score bits) on `table`, every match best first.
+pub(crate) fn pd_answers(table: &str) -> Vec<Vec<(i32, Option<u32>)>> {
+    (0..20).map(|k| rows(&format!("SELECT id, bitbm25.score(ctid) FROM {table} WHERE body ==> 'w{} OR z{}' ORDER BY bitbm25.score(ctid) DESC, id", k * 5, k % 7))).collect()
+}
+
+/// pd's answers equal a freshly built index's over a copy of it.
+pub(crate) fn pd_equals_fresh() {
+    let got = pd_answers("pd");
+    Spi::run("DROP TABLE IF EXISTS pd2; CREATE TABLE pd2 AS SELECT * FROM pd; CREATE INDEX pd2_idx ON pd2 USING bitbm25 (body) WITH (tokenizer = 'whitespace')").unwrap();
+    assert_eq!(got, pd_answers("pd2"));
+}
+
+/// `bytes` bytes of words that hardly repeat (`bitbm25.test_entropy_text`).
+pub(crate) fn entropy_text(seed: u64, bytes: usize) -> String {
+    crate::testing::entropy_text(seed, bytes)
+}
+
+/// 'ok' if `a` and `b` answer every query with the same rows and score bits through their views
+/// (`bitbm25.test_twin_bits`), else the first difference.
+pub(crate) fn twin_bits(a: &str, b: &str, queries: &[&str]) -> String {
+    let list = queries.iter().map(|q| pgrx::spi::quote_literal(q)).collect::<Vec<_>>().join(",");
+    Spi::get_one::<String>(&format!("SELECT bitbm25.test_twin_bits('{a}'::regclass, '{b}'::regclass, ARRAY[{list}]::text[])")).unwrap().unwrap()
+}
+
+/// Every statement of `sqls`, with `{t}` replaced by each table, gives the same rows on both
+/// (each row as text, in the statement's order); the first difference otherwise.
+pub(crate) fn twin_tables(a: &str, b: &str, sqls: &[&str]) -> Result<(), String> {
+    let run = |sql: &str| -> Vec<String> {
+        Spi::connect(|c| {
+            let t = c.select(&format!("SELECT x::text FROM ({sql}) x"), None, &[]).unwrap();
+            t.map(|r| r.get::<String>(1).unwrap().unwrap_or_default()).collect()
+        })
+    };
+    for s in sqls {
+        let (x, y) = (run(&s.replace("{t}", a)), run(&s.replace("{t}", b)));
+        if x != y {
+            return Err(format!("{s}: {a} gives {x:?}, {b} gives {y:?}"));
+        }
+    }
+    Ok(())
+}

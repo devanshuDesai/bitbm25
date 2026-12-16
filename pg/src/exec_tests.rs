@@ -288,7 +288,7 @@ mod tests {
                 })
                 .collect()
         });
-        bitbm25::oracle::search(&rows, &desc.engine_schema(), pred, order).into_iter().map(|(id, s)| (crate::testing::ctid_text(id), s)).collect()
+        bitbm25::oracle::search(&rows, &desc.engine_schema(), pred, order).into_iter().map(|(id, s)| (crate::ids::ctid_text(id), s)).collect()
     }
 
     /// `index ==> text` on engine field `field`, parsed with the field's search analyzer.
@@ -349,9 +349,9 @@ mod tests {
         fill(2000);
         let plan: String = Spi::connect(|c| c.select("EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM t WHERE body ==> 't1 OR t2'", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect::<Vec<_>>().join("\n"));
         assert!(!plan.contains("leaf("), "{plan}");
-        let want: BTreeSet<String> = oracle("t1 OR t2").iter().map(|x| crate::testing::ctid_text(x.0)).collect();
+        let want: BTreeSet<String> = oracle("t1 OR t2").iter().map(|x| crate::ids::ctid_text(x.0)).collect();
         assert_eq!(ctids("SELECT ctid::text FROM t WHERE body ==> 't1 OR t2'"), want);
-        let top: Vec<String> = oracle("t1 OR t2").iter().take(10).map(|x| crate::testing::ctid_text(x.0)).collect();
+        let top: Vec<String> = oracle("t1 OR t2").iter().take(10).map(|x| crate::ids::ctid_text(x.0)).collect();
         let got: Vec<String> = Spi::connect(|c| c.select("SELECT ctid::text FROM t WHERE body ==> 't1 OR t2' ORDER BY bitbm25.score(ctid) DESC LIMIT 10", None, &[]).unwrap().map(|r| r.get::<String>(1).unwrap().unwrap()).collect());
         assert_eq!(got, top);
     }

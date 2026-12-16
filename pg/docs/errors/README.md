@@ -9,6 +9,7 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [analyzed-row-invalid](analyzed-row-invalid.md) | 54000 | A row passes a limit of the record it is analyzed into at INSERT, or a stored record breaks the rules it was written under (corruption) |
 | [row-too-large](row-too-large.md) | 54000 | A row's analyzed terms take more than the room of one record |
 | [row-positions-over-limit](row-positions-over-limit.md) | 54000 | A row's positions in a field pass 2^32 - 2, or its terms pass 2^32 - 1; refused rather than wrapped |
+| [pending-record-too-large](pending-record-too-large.md) | 54000 | An inserted row's pending record body would pass 2^31 - 1 bytes; refused before anything is written |
 | [index-corrupted](index-corrupted.md) | XX001 / XX002 | A page of the index does not hold what its reference says: storage corruption, or a bug |
 | [index-settings-conflict](index-settings-conflict.md) | 42P08 | Two live bitbm25 indexes cover the same field with different analysis, k1 or b, so the planner can't pick one without changing scores |
 | [internal](internal.md) | XX000 | A state the extension never expects: a bug in pg_bitbm25 |

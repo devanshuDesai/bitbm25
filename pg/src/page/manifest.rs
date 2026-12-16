@@ -12,7 +12,8 @@ use pgrx::prelude::*;
 use pgrx::PgRelation;
 
 use super::alloc::{claim_for_swap, Claim, Runs, PENDING_OWNER};
-use super::chain::{read_chain, stamp_mismatch_error, ChainRef, ChainWriter};
+use super::blocks::check_runs;
+use super::chain::{read_chain_pages, stamp_mismatch_error, walk, ChainRef, ChainWriter};
 use super::meta::{new_chain_id, read_meta, update_meta, Meta, PendingPos};
 use super::stamp::Kind;
 
@@ -97,7 +98,7 @@ fn put_pages(o: &mut Vec<u8>, pages: &Runs) {
     }
 }
 
-fn encode(m: &Manifest) -> Vec<u8> {
+pub(crate) fn encode(m: &Manifest) -> Vec<u8> {
     let mut o = Vec::new();
     o.extend_from_slice(&(m.segments.len() as u32).to_le_bytes());
     for s in &m.segments {
@@ -183,29 +184,29 @@ pub(crate) fn entries_from_bytes(b: &[u8]) -> Vec<SegmentEntry> {
     decode(b).segments
 }
 
-/// The manifest `meta` points at.
+/// The manifest `meta` points at, its runs checked (`check_runs`).
 pub(crate) fn read_manifest(rel: &PgRelation, meta: &Meta) -> Manifest {
-    if meta.manifest.pages == 0 {
-        return Manifest::default();
-    }
-    match read_chain(rel, &meta.manifest, Kind::Manifest) {
-        Ok(bytes) => decode(bytes.as_ref()),
-        Err(e) => stamp_mismatch_error(e),
-    }
+    read_manifest_pages(rel, meta).0
 }
 
-/// The pages of a chain, in order (walking its stamps).
-pub(crate) fn chain_pages(rel: &PgRelation, c: &ChainRef, kind: Kind) -> Vec<pg_sys::BlockNumber> {
-    let mut out = Vec::with_capacity(c.pages as usize);
-    let mut block = c.first;
-    for ordinal in 0..c.pages {
-        let s = super::stamp::read_stamp(rel, block);
-        if s.kind != kind as u8 || s.chain_id != c.chain_id || s.ordinal != ordinal {
-            crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, "bitbm25 chain being retired has a page of another chain").detail(format!("block {block}")).hint("Run REINDEX INDEX on the index.").raise();
+/// The manifest `meta` points at, and its own chain's pages.
+fn read_manifest_pages(rel: &PgRelation, meta: &Meta) -> (Manifest, Runs) {
+    let (m, pages) = if meta.manifest.pages == 0 && meta.manifest.bytes == 0 {
+        (Manifest::default(), Runs::default())
+    } else {
+        match read_chain_pages(rel, &meta.manifest, Kind::Manifest, meta.blocks) {
+            Ok((bytes, pages)) => (decode(bytes.as_ref()), Runs::from_pages(pages)),
+            Err(e) => stamp_mismatch_error(e),
         }
-        out.push(block);
-        block = s.next;
-    }
+    };
+    check_runs(meta, &m, &pages).unwrap_or_else(|e| stamp_mismatch_error(e));
+    (m, pages)
+}
+
+/// The pages of a chain, in order, walked through `Walk::read` (nothing read at or past `bound`).
+pub(crate) fn chain_pages(rel: &PgRelation, c: &ChainRef, kind: Kind, bound: u32) -> Vec<pg_sys::BlockNumber> {
+    let mut out = Vec::with_capacity(c.pages.min(bound) as usize);
+    walk(rel, c, kind, bound, |block, _| out.push(block)).unwrap_or_else(|e| stamp_mismatch_error(e));
     out
 }
 
@@ -219,8 +220,8 @@ fn retire_pages(m: &mut Manifest, pages: Runs, cache: Option<(u64, u32)>) {
 }
 
 /// Retires a short chain (an exclusion, a manifest, a long text), walking it for its pages.
-fn retire(rel: &PgRelation, m: &mut Manifest, c: &ChainRef, kind: Kind) {
-    retire_pages(m, Runs::from_pages(chain_pages(rel, c, kind)), None);
+fn retire(rel: &PgRelation, m: &mut Manifest, c: &ChainRef, kind: Kind, bound: u32) {
+    retire_pages(m, Runs::from_pages(chain_pages(rel, c, kind, bound)), None);
 }
 
 /// What a swap retired for good (their pages now free): segments' cache files to delete.
@@ -243,7 +244,7 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
             if let Some(f) = flushed {
                 retire_pages(&mut m, Runs::from_pages(f.pages), None);
                 for c in &f.overflow {
-                    retire(rel, &mut m, c, Kind::Overflow);
+                    retire(rel, &mut m, c, Kind::Overflow, meta.blocks);
                 }
                 moved = Some((f.head, f.rows, f.bytes));
             }
@@ -252,7 +253,7 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
             for (seg_id, chain, excluded, crc) in exclusions {
                 let Some(i) = m.segments.iter().position(|s| s.chain.chain_id == seg_id) else { continue };
                 if let Some(old) = m.segments[i].exclusion {
-                    retire(rel, &mut m, &old, Kind::Exclusion);
+                    retire(rel, &mut m, &old, Kind::Exclusion, meta.blocks);
                 }
                 let s = &mut m.segments[i];
                 (s.exclusion, s.excluded, s.exclusion_crc) = (Some(chain), excluded, crc);
@@ -265,7 +266,7 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
             for s in &gone {
                 retire_pages(&mut m, s.pages.clone(), Some((s.chain.chain_id, s.header_crc)));
                 if let Some(ex) = s.exclusion {
-                    retire(rel, &mut m, &ex, Kind::Exclusion);
+                    retire(rel, &mut m, &ex, Kind::Exclusion, meta.blocks);
                 }
             }
             m.segments.retain(|s| !inputs.contains(&s.chain.chain_id));
@@ -288,7 +289,7 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
         }
         Delta::ReplaceSchema { chain, claim } => {
             if meta.schema.pages > 0 {
-                retire(rel, &mut m, &meta.schema, Kind::Schema);
+                retire(rel, &mut m, &meta.schema, Kind::Schema, meta.blocks);
             }
             schema = Some(chain);
             published = vec![claim];
@@ -315,7 +316,7 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
     }
     // The old manifest goes the way of every replaced chain.
     if meta.manifest.pages > 0 {
-        retire(rel, &mut m, &meta.manifest, Kind::Manifest);
+        retire(rel, &mut m, &meta.manifest, Kind::Manifest, meta.blocks);
     }
     // The new manifest's own pages are claimed like any chain's, free pages first, and leave
     // its free list. Taking a page can split a run of free pages in two (8 bytes more), so the
@@ -329,7 +330,8 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
     let mut w = ChainWriter::with_pages(rel, Kind::Manifest, id, own.pages.pages().collect());
     w.write_all(&bytes).expect("writing pages");
     let (chain, _, _) = w.finish().expect("writing pages");
-    update_meta(rel, |meta| {
+    let done = published.iter().chain([&own]).fold(Runs::default(), |done, c| done.union(&c.pages));
+    let publish = |meta: &mut Meta| {
         meta.manifest = chain;
         meta.generation += 1;
         if let Some(s) = schema {
@@ -341,12 +343,16 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
         }
         // the published pages (and the new manifest's own) leave the in-flight records; a record
         // left with none goes
-        let done = published.iter().chain([&own]).fold(Runs::default(), |done, c| done.union(&c.pages));
         for c in &mut meta.in_flight {
             c.pages = c.pages.minus(&done);
         }
         meta.in_flight.retain(|c| !c.pages.is_empty());
-    });
+    };
+    // the allocation runs as the metapage will hold them, checked before it is written (C11)
+    let mut after = read_meta(rel);
+    publish(&mut after);
+    check_runs(&after, &m, &own.pages).unwrap_or_else(|e| stamp_mismatch_error(e));
+    update_meta(rel, publish);
     Swapped { recycled }
 }
 

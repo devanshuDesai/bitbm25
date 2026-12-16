@@ -210,6 +210,7 @@ Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
 | `b` | 0 to 1 | 0.75 |
 | `positions` | `true`, `false` (also per field, as an opclass parameter) | `false` |
 | `max_mutable_segment_size` | bytes, at least 131072 | 4194304 |
+| `pending_analyzed` | `true`: inserts store each row's analyzed terms in the pending list, so queries and flushes don't analyze it again; `false`: they store its text (`ALTER INDEX ... SET` takes effect at the next insert, with no rebuild) | `false` |
 | `dead_percent_threshold` | 0 to 1 | 0.2 |
 | `engine_tuning` | the engine's build knobs, for experiments | empty |
 | `score_stop_words` | comma-separated terms `score(ctid, dense_ratio => ..)` leaves out (stored terms, never analyzed; `ALTER INDEX ... SET` takes effect without a rebuild) | none |
@@ -365,6 +366,19 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
 - Inserts append to a pending list. Queries search it like any other segment. Once it passes
   `max_mutable_segment_size` bytes or 16,384 rows, the inserting backend flushes it into a new
   segment.
+- Each pending row is one record: its text and covered values, or under `pending_analyzed` its
+  analyzed terms and covered values. A list can hold both kinds, so changing the option needs no
+  rebuild. A record's body holds at most 2^31 - 1 bytes; a row whose record would be longer is
+  refused before anything of it is written (`pending-record-too-large`), and an analyzed record
+  can pass that where the row's text would not. Every read of a record checks it whole, and a
+  damaged one is refused as `index-corrupted`, never read past.
+- An insert checks a row against the builder's limits (positions in a field below 2^32 - 1, terms
+  below 2^32) before writing it, so every pending row can be flushed. Upgrading from an earlier
+  release: a row that release stored past those limits is refused wherever it is read (a query, a
+  flush, VACUUM) with `row-positions-over-limit`, naming the row's TID; REINDEX refuses it too
+  while it is live, so delete it, then REINDEX. Under physical replication, upgrade standbys before
+  the primary: an earlier release refuses an analyzed record (`index-corrupted`) rather than read
+  it.
 - VACUUM excludes dead rows, flushes, merges segments as the engine's merge plan says within
   `maintenance_work_mem` (a merge that needs more is skipped), and frees pages no snapshot can
   read. The index does not shrink except through REINDEX.

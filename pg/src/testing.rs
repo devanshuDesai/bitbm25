@@ -34,6 +34,30 @@ pub(crate) fn planned() {
     PLANNED.fetch_add(1, Relaxed);
 }
 
+/// Text of about `bytes` bytes: words of 3 to 11 letters drawn from a xorshift sequence of `seed`
+/// (high-entropy text: nearly every word distinct).
+pub(crate) fn entropy_text(seed: u64, bytes: usize) -> String {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut out = String::with_capacity(bytes + 16);
+    while out.len() < bytes {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let len = 3 + (x % 9) as usize;
+        let mut y = x >> 8;
+        for _ in 0..len {
+            out.push((b'a' + (y % 26) as u8) as char);
+            y /= 26;
+            if y == 0 {
+                y = x.rotate_left(17) | 1;
+            }
+        }
+        out.push(' ');
+    }
+    out.truncate(bytes);
+    out
+}
+
 pub(crate) fn open_named(name: &str) -> PgRelation {
     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
 }
@@ -56,20 +80,16 @@ pub(crate) fn parts_of(index: &str) -> Vec<::bitbm25::Part> {
     m.segments
         .iter()
         .map(|e| {
-            let bytes = crate::page::chain::read_chain(&rel, &e.chain, crate::page::stamp::Kind::Segment).unwrap_or_else(|e| panic!("{e:?}"));
+            let blocks = crate::page::meta::read_meta(&rel).blocks;
+            let bytes = crate::page::chain::read_chain(&rel, &e.chain, crate::page::stamp::Kind::Segment, blocks).unwrap_or_else(|e| panic!("{e:?}"));
             let seg = ::bitbm25::Segment::from_bytes(std::sync::Arc::new(bytes)).unwrap();
             let ex = e.exclusion.map(|c| {
-                let b = crate::page::chain::read_chain(&rel, &c, crate::page::stamp::Kind::Exclusion).unwrap_or_else(|e| panic!("{e:?}"));
+                let b = crate::page::chain::read_chain(&rel, &c, crate::page::stamp::Kind::Exclusion, blocks).unwrap_or_else(|e| panic!("{e:?}"));
                 seg.exclusion_from_bytes(b.as_ref()).unwrap()
             });
             ::bitbm25::Part::new(seg, ex)
         })
         .collect()
-}
-
-/// A ctid as `(block,offset)` text.
-pub(crate) fn ctid_text(id: u64) -> String {
-    format!("({},{})", id >> 16, id & 0xFFFF)
 }
 
 #[cfg(any(test, feature = "pg_test"))]
@@ -166,9 +186,9 @@ mod bitbm25 {
         let mut chains = vec![(meta.manifest, Kind::Manifest), (meta.schema, Kind::Schema)];
         chains.extend(m.segments.iter().flat_map(|s| [Some((s.chain, Kind::Segment)), s.exclusion.map(|e| (e, Kind::Exclusion))]).flatten());
         for (chain, kind) in chains.into_iter().filter(|c| c.0.pages > 0) {
-            chain_pages(&rel, &chain, kind).into_iter().for_each(|p| mark(p, REACHABLE));
+            chain_pages(&rel, &chain, kind, meta.blocks).into_iter().for_each(|p| mark(p, REACHABLE));
         }
-        crate::pending::pages(&rel, &meta.pending).into_iter().for_each(|p| mark(p, REACHABLE));
+        crate::pending::pages(&rel, &meta.pending, meta.blocks).into_iter().for_each(|p| mark(p, REACHABLE));
         m.free.pages().for_each(|p| mark(p, FREE));
         m.retired.iter().flat_map(|r| r.pages.pages()).for_each(|p| mark(p, RETIRED));
         meta.in_flight.iter().flat_map(|c| c.pages.pages()).for_each(|p| mark(p, CLAIMED));
@@ -367,11 +387,12 @@ mod bitbm25 {
         let meta = crate::page::meta::read_meta(&rel);
         let desc = crate::descriptor::read_descriptor(&rel, &meta);
         let mut out = format!("paths: {}", desc.paths.iter().map(|p| p.path.join(".")).collect::<Vec<_>>().join(","));
-        for (id, _, row) in crate::pending::read_pending(&rel, &meta.pending) {
+        for row in crate::pending::read_pending_under(&rel, &meta.pending, &desc, crate::pending::Capture::of(&meta)) {
+            let id = row.tid;
             let vals: Vec<String> = (0..desc.paths.len())
                 .filter_map(|i| {
                     let c = desc.path_column(i, &::bitbm25::ColumnKind::Keyword)? as usize;
-                    match &row.values[c] {
+                    match &row.values()[c] {
                         ::bitbm25::Value::Keyword(k) => Some(format!("{}={}", desc.paths[i].path.join("."), String::from_utf8_lossy(k))),
                         _ => None,
                     }
@@ -477,7 +498,7 @@ mod bitbm25 {
         let b = crate::page::Buf::read(rel.as_ptr(), block as u32, pg_sys::BUFFER_LOCK_EXCLUSIVE);
         unsafe {
             crate::page::critical(|| {
-                let mut s = crate::page::stamp::get(b.page());
+                let mut s = crate::page::stamp::get(b.page()).expect("a stamped page");
                 s.chain_id ^= 0xFF;
                 crate::page::stamp::put(b.page(), s);
                 pg_sys::MarkBufferDirty(b.buf);
@@ -561,5 +582,203 @@ mod bitbm25 {
     #[pg_extern]
     fn test_pause() {
         crate::inject::injection_point(c"bitbm25-test-pause");
+    }
+
+    // ---- write path (Task 2): pending records and checked block access ----
+
+    /// Each pending record's kind: 'raw' or 'analyzed', '+overflow' when its body is a chain.
+    #[pg_extern]
+    fn test_pending_kinds(index: pg_sys::Oid) -> Vec<String> {
+        let kind = |h: &crate::pending::HeadInfo| {
+            let k = if h.kind == crate::pending::RecordKind::Analyzed { "analyzed" } else { "raw" };
+            if h.overflow { format!("{k}+overflow") } else { k.to_string() }
+        };
+        crate::pending::heads(&open(index)).iter().map(kind).collect()
+    }
+
+    /// Each pending record's body, CRCs and chains checked, not decoded.
+    #[pg_extern]
+    fn test_pending_bodies(index: pg_sys::Oid) -> Vec<Vec<u8>> {
+        crate::pending::bodies(&open(index))
+    }
+
+    /// Rewrites inline pending record `n` (0-based) with `body`, its CRC recomputed.
+    #[pg_extern]
+    fn test_rewrite_pending_body(index: pg_sys::Oid, n: i32, body: &[u8]) {
+        crate::mutations::require_superuser("test_rewrite_pending_body");
+        crate::mutations::mark("bitbm25-mutation:test_rewrite_pending_body");
+        crate::pending::rewrite_body(&open(index), n as usize, body);
+    }
+
+    /// Links a record with these raw head fields: an overflow chain of `chain_bytes` declaring
+    /// `chain_pages` pages when `len_field` has bit 31, else `chain_bytes` inline.
+    #[pg_extern]
+    fn test_append_head(index: pg_sys::Oid, len_field: i64, paths_field: i64, chain_bytes: &[u8], chain_pages: i32) {
+        crate::mutations::require_superuser("test_append_head");
+        crate::mutations::mark("bitbm25-mutation:test_append_head");
+        crate::pending::append_head(&open(index), len_field as u32, paths_field as u32, chain_bytes, chain_pages as u32);
+    }
+
+    /// Overwrites the metapage's count of pending rows.
+    #[pg_extern]
+    fn test_set_pending_rows(index: pg_sys::Oid, rows: i64) {
+        crate::mutations::require_superuser("test_set_pending_rows");
+        crate::mutations::mark("bitbm25-mutation:test_set_pending_rows");
+        let rel = open(index);
+        crate::page::meta::update_meta(&rel, |m| m.pending.rows = rows as u64);
+        crate::view::forget(&rel);
+    }
+
+    /// Engine field `field`'s statistics over the index's view: its rows and their summed lengths.
+    #[pg_extern]
+    fn test_field_stats(index: pg_sys::Oid, field: i32) -> TableIterator<'static, (name!(rows, i64), name!(sum_dl, i64))> {
+        let rel = open(index);
+        let view = crate::view::open_view(&rel);
+        let schema = crate::descriptor::engine_schema_of(&view.desc);
+        let field = field as u16;
+        let leaf = ::bitbm25::Pred::Leaf { field, query: ::bitbm25::Query::Term("x".into()), weight: ::bitbm25::Weighting::Bm25 };
+        let st = ::bitbm25::Search::in_schema(schema, view.all_parts(), leaf).and_then(|s| s.stats()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        let f = st.fields.get(&field).cloned().unwrap_or_default();
+        TableIterator::once((f.rows as i64, f.total_len as i64))
+    }
+
+    /// Reads the chain this reference names through `read_chain` (its kind the first page's stamp
+    /// says, when that is a block of the file; else Segment): 'ok', or the `ReadError`; the
+    /// largest buffer it held; the file's blocks before and after.
+    #[pg_extern]
+    fn test_read_chain(
+        index: pg_sys::Oid,
+        first: i64,
+        chain_id: i64,
+        bytes: i64,
+        pages: i32,
+    ) -> TableIterator<'static, (name!(result, String), name!(peak_bytes, i64), name!(blocks_before, i64), name!(blocks_after, i64))> {
+        use crate::page::stamp::Kind;
+        let rel = open(index);
+        let nblocks = || unsafe { pg_sys::RelationGetNumberOfBlocksInFork(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM) } as i64;
+        let before = nblocks();
+        let r = crate::page::chain::ChainRef { first: first as u32, chain_id: chain_id as u64, bytes: bytes as u64, pages: pages as u32 };
+        let kinds = [Kind::Segment, Kind::Exclusion, Kind::Manifest, Kind::Schema, Kind::Overflow, Kind::Pending];
+        let found = (r.first > 0 && i64::from(r.first) < before).then(|| crate::page::stamp::read_stamp(&rel, r.first)).flatten();
+        let kind = found.and_then(|s| kinds.into_iter().find(|k| *k as u8 == s.kind)).unwrap_or(Kind::Segment);
+        crate::page::chain::READ_PEAK.store(0, Relaxed);
+        let result = match crate::page::chain::read_chain(&rel, &r, kind, crate::page::meta::read_meta(&rel).blocks) {
+            Ok(b) => format!("ok {}", b.as_ref().len()),
+            Err(e) => format!("{e:?}"),
+        };
+        let peak = crate::page::chain::READ_PEAK.load(Relaxed) as i64;
+        TableIterator::once((result, peak, before, nblocks()))
+    }
+
+    /// Rewrites the `next` of chain `chain_id`'s page of ordinal `ordinal` (Generic WAL); the
+    /// `next` it had.
+    #[pg_extern]
+    fn test_corrupt_chain_link(index: pg_sys::Oid, chain_id: i64, ordinal: i32, next: i64) -> i64 {
+        crate::mutations::require_superuser("test_corrupt_chain_link");
+        crate::mutations::mark("bitbm25-mutation:test_corrupt_chain_link");
+        let rel = open(index);
+        let nblocks = unsafe { pg_sys::RelationGetNumberOfBlocksInFork(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM) };
+        let found: Vec<u32> = (1..nblocks).filter(|&b| crate::page::stamp::read_stamp(&rel, b).is_some_and(|s| s.chain_id == chain_id as u64 && s.ordinal == ordinal as u32 && s.kind != crate::page::stamp::Kind::Pending as u8)).collect();
+        let [block] = found[..] else { panic!("chain {chain_id} page {ordinal}: found at {found:?}") };
+        let b = crate::page::Buf::read(rel.as_ptr(), block, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+        // SAFETY: an exclusively locked stamped page, changed through Generic WAL's copy.
+        let was = unsafe {
+            let state = pg_sys::GenericXLogStart(rel.as_ptr());
+            let page = pg_sys::GenericXLogRegisterBuffer(state, b.buf, 0).cast::<u8>();
+            let mut s = crate::page::stamp::get(page).expect("a stamped page");
+            let was = s.next;
+            s.next = next as u32;
+            crate::page::stamp::put(page, s);
+            pg_sys::GenericXLogFinish(state);
+            was
+        };
+        drop(b);
+        crate::view::forget(&rel);
+        i64::from(was)
+    }
+
+    /// Overwrites one metapage endpoint: 'pending_head', 'pending_tail' (their blocks),
+    /// 'pending_tail_offset', or 'manifest_first' (Generic WAL).
+    #[pg_extern]
+    fn test_set_meta_endpoint(index: pg_sys::Oid, which: &str, block: i64) {
+        crate::mutations::require_superuser("test_set_meta_endpoint");
+        crate::mutations::mark("bitbm25-mutation:test_set_meta_endpoint");
+        let rel = open(index);
+        crate::page::meta::update_meta(&rel, |m| match which {
+            "pending_head" => m.pending.head.block = block as u32,
+            "pending_tail" => m.pending.tail.block = block as u32,
+            "pending_tail_offset" => m.pending.tail.offset = block as u16,
+            "manifest_first" => m.manifest.first = block as u32,
+            _ => panic!("no endpoint {which}"),
+        });
+        crate::view::forget(&rel);
+    }
+
+    /// The bytes this backend's row analysis keeps: its scratch and its row analyzers (M4).
+    #[pg_extern]
+    fn test_row_analyzer_bytes() -> i64 {
+        crate::descriptor::row_analyzer_bytes().1 as i64
+    }
+
+    /// SHA-256 (hex) of manifest segment `n`'s chain bytes.
+    #[pg_extern]
+    fn test_segment_sha(index: pg_sys::Oid, n: i32) -> String {
+        let rel = open(index);
+        let meta = crate::page::meta::read_meta(&rel);
+        let m = crate::page::manifest::read_manifest(&rel, &meta);
+        let e = &m.segments[n as usize];
+        let bytes = crate::page::chain::read_chain(&rel, &e.chain, crate::page::stamp::Kind::Segment, meta.blocks).unwrap_or_else(|e| crate::page::chain::stamp_mismatch_error(e));
+        let hex: String = bytes.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        Spi::get_one::<String>(&format!("SELECT encode(sha256('\\x{hex}'::bytea), 'hex')")).unwrap().unwrap()
+    }
+
+    /// Text of about `bytes` bytes: words of 3 to 11 letters from a xorshift sequence of `seed`.
+    #[pg_extern]
+    fn test_entropy_text(seed: i32, bytes: i32) -> String {
+        super::entropy_text(seed as u64, bytes as usize)
+    }
+
+    /// The top `k` hits of `query` on the index's first field, through `Search::in_schema` over
+    /// its view, as "id:score bits,...".
+    #[pg_extern]
+    fn test_search_bits(index: pg_sys::Oid, query: &str, k: i32) -> String {
+        let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+        let view = crate::view::open_view(&rel);
+        let at = || crate::diag::EngineAt::Query { text: query, cursor: 0, relation: None, column: None };
+        let q = ::bitbm25::Query::parse_tin(&crate::options::field_options(&rel, 0).analyzer, query).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
+        let leaf = ::bitbm25::Pred::Leaf { field: 0, query: q, weight: ::bitbm25::Weighting::Bm25 };
+        let s = ::bitbm25::Search::in_schema(crate::descriptor::engine_schema_of(&view.desc), view.all_parts(), leaf).unwrap_or_else(|e| crate::diag::raise_engine(e, at()));
+        let hits = s.top_k(k as usize).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        hits.iter().map(|h| format!("{}:{:08x}", h.0, h.1.to_bits())).collect::<Vec<_>>().join(",")
+    }
+
+    /// 'ok' when both indexes give every query the same hits and score bits (`test_search_bits`,
+    /// 10,000 hits); else the first difference.
+    #[pg_extern]
+    fn test_twin_bits(a: pg_sys::Oid, b: pg_sys::Oid, queries: Vec<String>) -> String {
+        for q in &queries {
+            let (x, y) = (test_search_bits(a, q, 10_000), test_search_bits(b, q, 10_000));
+            if x != y {
+                let at = x.split(',').zip(y.split(',')).position(|(p, q)| p != q).unwrap_or(x.len().min(y.len()));
+                return format!("{q}: hit {at} differs: {} vs {}", x.split(',').nth(at).unwrap_or("none"), y.split(',').nth(at).unwrap_or("none"));
+            }
+        }
+        "ok".into()
+    }
+
+    /// The index's chains as (kind, chain id, first block, pages): manifest, schema, each segment
+    /// and exclusion, and each pending record's overflow chain.
+    #[pg_extern]
+    fn test_chains(index: pg_sys::Oid) -> TableIterator<'static, (name!(kind, String), name!(chain_id, i64), name!(first, i64), name!(pages, i32))> {
+        let rel = open(index);
+        let meta = crate::page::meta::read_meta(&rel);
+        let m = crate::page::manifest::read_manifest(&rel, &meta);
+        let mut out = vec![("manifest", meta.manifest), ("schema", meta.schema)];
+        for e in &m.segments {
+            out.push(("segment", e.chain));
+            out.extend(e.exclusion.map(|x| ("exclusion", x)));
+        }
+        out.extend(crate::pending::heads(&rel).into_iter().filter_map(|h| h.chain).map(|c| ("overflow", c)));
+        TableIterator::new(out.into_iter().map(|(k, c)| (k.to_string(), c.chain_id as i64, i64::from(c.first), c.pages as i32)).collect::<Vec<_>>())
     }
 }

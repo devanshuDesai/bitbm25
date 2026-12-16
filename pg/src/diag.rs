@@ -98,10 +98,12 @@ impl Diag {
             report = report.set_detail(d);
         }
         if self.detail_log.is_some() || self.relation.is_some() || self.query.is_some() {
-            // SAFETY: the backend thread; the callback and its strings are palloc'd in the current
-            // context, which outlives the report, and the frame that catches the error restores
-            // error_context_stack.
-            unsafe { push_extra(self.detail_log, self.relation, self.query) };
+            // SAFETY: the backend thread; the frame that catches the error restores
+            // error_context_stack. The callback and its strings are palloc'd in ErrorContext:
+            // the report is made only once the panic has unwound to the guard, past any context
+            // a Rust frame owned (and deleted on the way), and ErrorContext lasts until the error
+            // is flushed.
+            unsafe { push_extra(pg_sys::ErrorContext, self.detail_log, self.relation, self.query) };
         }
         report.report(PgLogLevel::ERROR);
         unreachable!()
@@ -131,8 +133,8 @@ impl Diag {
         // SAFETY: the backend thread; restored below, after errfinish has called the callback.
         let saved = unsafe { pg_sys::error_context_stack };
         if self.detail_log.is_some() || self.relation.is_some() || self.query.is_some() {
-            // SAFETY: as in `raise`.
-            unsafe { push_extra(self.detail_log, self.relation, self.query) };
+            // SAFETY: as in `raise`; reported before this returns, so the current context lasts.
+            unsafe { push_extra(pg_sys::CurrentMemoryContext, self.detail_log, self.relation, self.query) };
         }
         report.report(level);
         // SAFETY: as above.
@@ -176,9 +178,12 @@ unsafe fn pstrdup(s: &str) -> *mut c_char {
     unsafe { pg_sys::pstrdup(c.as_ptr()) }
 }
 
-unsafe fn push_extra(detail_log: Option<String>, relation: Option<(pg_sys::Oid, pg_sys::Oid)>, query: Option<(String, i32)>) {
-    // SAFETY: catalog reads that return null for what isn't there; palloc'd results.
+/// Links a context callback that sets the report's extra fields; it and its strings are palloc'd
+/// in `cx`, which must last until the report is made.
+unsafe fn push_extra(cx: pg_sys::MemoryContext, detail_log: Option<String>, relation: Option<(pg_sys::Oid, pg_sys::Oid)>, query: Option<(String, i32)>) {
+    // SAFETY: catalog reads that return null for what isn't there; palloc'd results, in `cx`.
     unsafe {
+        let old = pg_sys::MemoryContextSwitchTo(cx);
         let e = pg_sys::palloc0(std::mem::size_of::<Extra>()).cast::<Extra>();
         if let Some(d) = detail_log {
             (*e).detail_log = pstrdup(&d);
@@ -199,6 +204,7 @@ unsafe fn push_extra(detail_log: Option<String>, relation: Option<(pg_sys::Oid, 
         (*e).cb.arg = e.cast();
         (*e).cb.previous = pg_sys::error_context_stack;
         pg_sys::error_context_stack = &raw mut (*e).cb;
+        pg_sys::MemoryContextSwitchTo(old);
     }
 }
 
@@ -601,9 +607,13 @@ pub(crate) fn catching<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     // resource owner restored after it, as `exec_stmt_block` does.
     let r = unsafe {
         let (context, owner) = (pg_sys::CurrentMemoryContext, pg_sys::CurrentResourceOwner);
+        // a caught raise leaves its context callback linked (no errfinish ran): restored as
+        // PG_CATCH restores it
+        let stack = pg_sys::error_context_stack;
         pg_sys::BeginInternalSubTransaction(std::ptr::null());
         pg_sys::MemoryContextSwitchTo(context);
         let r = pg_sys::PgTryBuilder::new(std::panic::AssertUnwindSafe(|| Ok(f()))).catch_others(Err).execute();
+        pg_sys::error_context_stack = stack;
         match r {
             Ok(_) => pg_sys::ReleaseCurrentSubTransaction(),
             Err(_) => pg_sys::RollbackAndReleaseCurrentSubTransaction(),

@@ -308,7 +308,7 @@ pub(crate) enum Build {
 /// errors raise at once (`io-error`, DETAIL the step and the OS error: a failed sync among them, so
 /// its file is never used), and a file whose bytes are damaged is rebuilt from the pages and
 /// replaced (`publish`), as Postgres rebuilds its relcache init file.
-pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, how: Build) -> Segment {
+pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, blocks: u32, e: &SegmentEntry, how: Build) -> Segment {
     register_events();
     check_stamp_file();
     let path = segment_path(rel, incarnation, e);
@@ -342,7 +342,7 @@ pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, how: 
                 last = Some(step("open", err));
             }
         }
-        match build(rel, e, &path) {
+        match build(rel, blocks, e, &path) {
             Ok(()) => {
                 BUILT.fetch_add(1, Relaxed);
                 continue; // in place, its own or another builder's: open it
@@ -657,13 +657,13 @@ fn step(name: &str, e: io::Error) -> io::Error {
 /// `ensure` retries. A failed sync of a directory that is there leaves the file, which is safe to
 /// use (its bytes were synced before it was put in place: whole, or absent if the entry doesn't
 /// outlive a crash), and is raised.
-fn build(rel: &PgRelation, e: &SegmentEntry, path: &Path) -> io::Result<()> {
+fn build(rel: &PgRelation, blocks: u32, e: &SegmentEntry, path: &Path) -> io::Result<()> {
     at("create the directory", fs::create_dir_all(path.parent().expect("a file in a directory")).map_err(|e| vanished(path, e)))?;
     // removed however the build ends (a cancel unwinds through here), unless it was renamed
     let (temp, file) = Temp::beside(path)?;
     let tmp = &temp.0;
     let mut w = Crc(BufWriter::new(Reported(file)), crc32fast::Hasher::new());
-    match copy_chain(rel, &e.chain, Kind::Segment, &mut w) {
+    match copy_chain(rel, &e.chain, Kind::Segment, blocks, &mut w) {
         Ok(r) => at("write", r)?,
         Err(stamp) => stamp_mismatch_error(stamp),
     }

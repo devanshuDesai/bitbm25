@@ -1,65 +1,302 @@
 //! The pending list (spec "Inserts and the pending list"): the rows inserted since the last flush,
-//! as `(ctid, text length, text, CRC32)` entries appended to a list of pages. The metapage holds
-//! its head (where the unflushed entries start) and tail (where the next goes).
+//! as `(head, body, CRC32)` records appended to a list of pages. The metapage holds its head (where
+//! the unflushed records start) and tail (where the next goes).
 //!
-//! An entry never spans pages. A text too long for one page is written first as a chain of its own
-//! (kind `Overflow`, claimed like any chain), and its entry holds the chain's reference. Either
-//! way the entry is linked in with one Generic WAL record, under the metapage's exclusive lock.
+//! A record never spans pages. A body too long for one page is written first as a chain of its own
+//! (kind `Overflow`, claimed like any chain), and its record holds the chain's reference. Either
+//! way the record is linked in with one Generic WAL record, under the metapage's exclusive lock.
+//!
+//! A record is raw (the converted row, `OwnedRow`'s body) or analyzed (write-path spec §4.1: the
+//! row's analyzed section, then the same values half), marked by bit 31 of its head's path count.
+//! Both read alike; `pending_analyzed` picks which an insert writes.
 //!
 //! Pending pages are one endless chain: chain id 0 (the metapage hands out ids from 1), ordinals
 //! counting up from the index's build.
 
+use std::io;
+use std::sync::Arc;
+
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
-use crate::descriptor::Descriptor;
-use crate::ids::pack;
-use crate::row::OwnedRow;
+use crate::descriptor::{with_row_analyzer, Descriptor};
+use crate::ids::{ctid_text, pack};
 use crate::page::alloc::{extend, free_now, hold_for_pending, Claim};
-use crate::page::chain::{read_chain, stamp_mismatch_error, write_exact, ChainRef, ReadError};
+use crate::page::blocks::{check_endpoints, check_tail, Walk};
+use crate::page::chain::{read_chain, stamp_mismatch_error, write_exact, ChainRef};
 use crate::page::manifest::{structure_lock, swap, Delta, Flushed, SegmentEntry, StructureGuard};
-use crate::page::meta::{self, read_meta, PendingPos, PendingRef};
+use crate::page::meta::{self, read_meta, Meta, PendingPos, PendingRef};
 use crate::page::stamp::{self, Kind, Stamp};
-use crate::page::{format_page, page_data, Buf, CAPACITY, DATA_START};
+use crate::page::{format_page, page_data, Buf, BLCKSZ, CAPACITY, DATA_START};
+use crate::row::OwnedRow;
 
 const PENDING_CHAIN: u64 = 0;
-/// An entry's start (format 2): the row's id, the descriptor identity it was written under (base
-/// fingerprint, path count), then its body's length (with `OVERFLOW` set when the body is in a
-/// chain of its own). The body is `OwnedRow::encode`'s.
+/// A record's start (format 2): the row's id, the descriptor identity it was written under (base
+/// fingerprint, path count, with `ANALYZED_PATHS` set for an analyzed record), then its body's
+/// length (with `OVERFLOW` set when the body is in a chain of its own).
 const HEAD: usize = 24;
 const OVERFLOW: u32 = 1 << 31;
-/// What follows the head of an overflow entry: the chain's first page, id and pages, and the
+/// Marks an analyzed record in its head's path count (§4.1): W0 reads it as more paths than its
+/// descriptor holds, and refuses the record as corrupt.
+const ANALYZED_PATHS: u32 = 1 << 31;
+const _: () = assert!(crate::row::MAX_JSON_PATHS < ANALYZED_PATHS as usize);
+/// The longest body a record holds: its length field's 31 bits.
+pub(crate) const MAX_BODY: usize = (1 << 31) - 1;
+/// What follows the head of an overflow record: the chain's first page, id and pages, and the
 /// body's CRC32.
 const OVERFLOW_REF: usize = 20;
-/// The longest body stored in its entry: one that fits an empty page.
+/// The longest body stored in its record: one that fits an empty page.
 const INLINE_MAX: usize = CAPACITY - HEAD - 4;
 
-/// Appends the row at `tid` (converted, so a flush never needs the heap tuple), written under the
-/// descriptor `schema`. An entry always fits one page: a body too long for its entry goes whole
-/// into a chain of its own (ruling R7). Returns the list as the append left it.
-pub(crate) fn append(index: &PgRelation, tid: pg_sys::ItemPointerData, row: &OwnedRow, schema: bitbm25::SchemaId) -> PendingRef {
-    let mut body = Vec::new();
-    row.encode(&mut body);
-    let mut entry = Vec::with_capacity(HEAD + body.len().min(INLINE_MAX) + 4);
-    entry.extend_from_slice(&pack(tid).to_le_bytes());
-    entry.extend_from_slice(&schema.base.to_le_bytes());
-    entry.extend_from_slice(&schema.paths.to_le_bytes());
-    let mut overflow = None;
-    if body.len() <= INLINE_MAX {
-        entry.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        entry.extend_from_slice(&body);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordKind {
+    Raw,
+    Analyzed,
+}
+
+/// A record's head: `parse` is the only reader of head bytes, `encode` the only writer.
+#[derive(Clone, Copy, Debug)]
+struct Head {
+    tid: u64,
+    /// The paths without the analyzed flag.
+    schema: bitbm25::SchemaId,
+    kind: RecordKind,
+    /// The body's length, without the overflow flag.
+    len: u32,
+    overflow: bool,
+}
+
+impl Head {
+    fn parse(b: &[u8; HEAD]) -> Head {
+        let word = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"));
+        let (paths, len) = (word(16), word(20));
+        Head {
+            tid: u64::from_le_bytes(b[..8].try_into().expect("8 bytes")),
+            schema: bitbm25::SchemaId { base: u64::from_le_bytes(b[8..16].try_into().expect("8 bytes")), paths: paths & !ANALYZED_PATHS },
+            kind: if paths & ANALYZED_PATHS != 0 { RecordKind::Analyzed } else { RecordKind::Raw },
+            len: len & !OVERFLOW,
+            overflow: len & OVERFLOW != 0,
+        }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        let flag = |on: bool, bit: u32| if on { bit } else { 0 };
+        out.extend_from_slice(&self.tid.to_le_bytes());
+        out.extend_from_slice(&self.schema.base.to_le_bytes());
+        out.extend_from_slice(&(self.schema.paths | flag(self.kind == RecordKind::Analyzed, ANALYZED_PATHS)).to_le_bytes());
+        out.extend_from_slice(&(self.len | flag(self.overflow, OVERFLOW)).to_le_bytes());
+    }
+
+    /// The bytes the record holds after its head: the body, or an overflow chain's reference.
+    fn stored(&self) -> usize {
+        if self.overflow { OVERFLOW_REF } else { self.len as usize }
+    }
+}
+
+/// A record's body, decoded and checked under the descriptor it is read with.
+pub(crate) enum PendingBody {
+    Raw(OwnedRow),
+    /// The analyzed section (validated by `decode_analyzed` into `CheckOnly`), the text fields it
+    /// was written under, and its values half.
+    Analyzed { section: Box<[u8]>, fields: usize, values: Vec<bitbm25::Value<'static>>, impure: Vec<u16> },
+}
+
+/// One pending row, as a flush or a full build takes it.
+pub(crate) struct PendingRow {
+    pub(crate) tid: u64,
+    /// The descriptor identity the record was written under (its paths without the flag).
+    #[allow(dead_code)] // read by the tests
+    pub(crate) schema: bitbm25::SchemaId,
+    pub(crate) body: PendingBody,
+}
+
+impl PendingRow {
+    /// Its covered columns' values, NULL past its record's paths.
+    pub(crate) fn values(&self) -> &[bitbm25::Value<'static>] {
+        match &self.body {
+            PendingBody::Raw(r) => &r.values,
+            PendingBody::Analyzed { values, .. } => values,
+        }
+    }
+
+    /// The row, for a raw record.
+    #[cfg(any(test, feature = "pg_test"))]
+    pub(crate) fn raw(&self) -> Option<&OwnedRow> {
+        match &self.body {
+            PendingBody::Raw(r) => Some(r),
+            PendingBody::Analyzed { .. } => None,
+        }
+    }
+
+    /// Adds the row to `b`: its impure columns marked, then `add_row` (raw) or `add_analyzed`.
+    pub(crate) fn add_to(&self, b: &mut bitbm25::Builder) -> io::Result<()> {
+        match &self.body {
+            PendingBody::Raw(r) => r.add_to(b, self.tid),
+            PendingBody::Analyzed { section, fields, values, impure } => {
+                for &c in impure {
+                    b.mark_impure(c);
+                }
+                b.add_analyzed(self.tid, *fields, section, values)
+            }
+        }
+    }
+}
+
+/// The view's metapage as it was read (write-path R16): what every full build of the pending rows
+/// decodes under. `blocks` bounds every walk; `began_in_recovery` is whether the reading began
+/// during recovery (a parallel worker captures its own).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Capture {
+    pub(crate) incarnation: u64,
+    pub(crate) generation: u64,
+    pub(crate) blocks: u32,
+    #[allow(dead_code)] // R16's in-progress rule reads it
+    pub(crate) began_in_recovery: bool,
+}
+
+impl Capture {
+    pub(crate) fn of(meta: &Meta) -> Capture {
+        // SAFETY: a plain read of the recovery state.
+        let began_in_recovery = unsafe { pg_sys::RecoveryInProgress() };
+        Capture { incarnation: meta.incarnation, generation: meta.generation, blocks: meta.blocks, began_in_recovery }
+    }
+}
+
+/// The longest body a record may have: `MAX_BODY`, or in test builds `bitbm25.test_body_limit`.
+fn body_limit() -> usize {
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    {
+        let n = crate::mutations::TEST_BODY_LIMIT.get();
+        if n != 0 {
+            crate::mutations::mark("bitbm25-mutation:test_body_limit");
+            return n as usize;
+        }
+    }
+    MAX_BODY
+}
+
+/// Refuses a body past the record's limit, before anything is written (write-path R23).
+fn too_large(index: &PgRelation, tid: pg_sys::ItemPointerData, what: String) -> ! {
+    crate::diag::Diag::new("pending-record-too-large", PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, format!("bitbm25 index {}: the row at {} takes more than one pending record holds", index.name(), ctid_text(pack(tid))))
+        .detail(what)
+        .hint("Shorten or split the row's text and covered values.")
+        .raise()
+}
+
+/// The engine's refusal id of `e`, if it is one.
+fn refusal(e: &io::Error) -> Option<&'static str> {
+    match bitbm25::diagnostic(e) {
+        Some(bitbm25::Diagnostic::Refused { id, .. }) => Some(id),
+        _ => None,
+    }
+}
+
+/// `row-positions-over-limit` for the row at `tid` (C16, ruling P1): refused at INSERT, or met in
+/// a record stored before the limit was in force, which no build can take while the row is live.
+fn positions_over_limit(index: &PgRelation, tid: u64, e: &io::Error) -> ! {
+    let (code, _, hint) = crate::diag::engine_mapping("row-positions-over-limit", false);
+    crate::diag::Diag::new("row-positions-over-limit", code, format!("bitbm25 index {}: the row at {} passes the position limits", index.name(), ctid_text(tid))).detail(e.to_string()).hint(hint).raise()
+}
+
+/// Raises the error an engine refusal of raw row `row` (at `tid`) is: past the position limits
+/// (`check_row` decides, as `add_row` refuses) `row-positions-over-limit`, else the engine's own.
+pub(crate) fn raise_raw_refusal(index: &PgRelation, desc: &Arc<Descriptor>, tid: u64, row: &OwnedRow, e: io::Error) -> ! {
+    let checked = with_row_analyzer(desc, |a, scratch| row.with_texts(|t| a.check_row(scratch, t, &crate::diag::engine_interrupt)));
+    match checked {
+        Err(c) if refusal(&c) == Some("row-positions-over-limit") => positions_over_limit(index, tid, &c),
+        _ => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
+    }
+}
+
+/// Adds a pending row to `b`, raising what its refusal is: for a raw record, `raise_raw_refusal`;
+/// for an analyzed one, which its writer checked whole, `index-corrupted` with the engine's message.
+pub(crate) fn add_pending(index: &PgRelation, desc: &Arc<Descriptor>, b: &mut bitbm25::Builder, r: &PendingRow) {
+    if let Err(e) = r.add_to(b) {
+        match &r.body {
+            PendingBody::Raw(row) => raise_raw_refusal(index, desc, r.tid, row, e),
+            PendingBody::Analyzed { .. } => corrupt(index, format!("the analyzed record of the row at {}: {e}", ctid_text(r.tid))),
+        }
+    }
+}
+
+/// Appends the row at `tid` (converted, so a flush never needs the heap tuple), written under
+/// `desc`: analyzed when `analyzed`, else raw once its positions are known to be within the
+/// engine's limits (C16). The body is encoded in full against `body_limit()` before any overflow
+/// chain is claimed or any buffer locked. A record always fits one page: a body too long for its
+/// record goes whole into a chain of its own (ruling R7). Returns the list as the append left it.
+pub(crate) fn append(index: &PgRelation, tid: pg_sys::ItemPointerData, row: &OwnedRow, desc: &Arc<Descriptor>, analyzed: bool) -> PendingRef {
+    let limit = body_limit();
+    let encoding = |r: io::Result<()>| r.unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+    let body = if analyzed {
+        let values_len = row.values_len();
+        if values_len >= limit {
+            too_large(index, tid, format!("Its covered values take {values_len} bytes of the {limit} a record body holds."));
+        }
+        // the section, then its framing varint (at least 1 byte) and the values half
+        let mut section = bitbm25::BoundedBuf::new(limit - values_len - 1);
+        let analyzed = with_row_analyzer(desc, |a, scratch| row.with_texts(|t| a.analyze_row(scratch, t, &mut section, &crate::diag::engine_interrupt)));
+        match analyzed {
+            Ok(()) => {}
+            Err(e) if refusal(&e) == Some("row-too-large") => too_large(index, tid, format!("Its analyzed terms and covered values take more than the {limit} bytes a record body holds.")),
+            Err(e) => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
+        }
+        let section = section.into_inner();
+        let total = crate::row::varint_len(section.len() as u64) + section.len() + values_len;
+        if total > limit {
+            too_large(index, tid, format!("Its record body takes {total} bytes of the {limit} it may hold."));
+        }
+        let mut body = bitbm25::BoundedBuf::new(total);
+        let mut frame = Vec::with_capacity(10);
+        crate::row::put_varint(&mut frame, section.len() as u64);
+        encoding(body.extend(&frame));
+        encoding(body.extend(&section));
+        drop(section);
+        encoding(row.encode_values(&mut body));
+        body.into_inner()
     } else {
-        let (chain, crc, claimed) = write_overflow(index, &body);
-        entry.extend_from_slice(&(body.len() as u32 | OVERFLOW).to_le_bytes());
+        let len = row.encoded_len();
+        if len > limit {
+            too_large(index, tid, format!("Its record body takes {len} bytes of the {limit} it may hold."));
+        }
+        // C16's preflight: the text bytes bound the positions, else the row is analyzed in full
+        let checked = with_row_analyzer(desc, |a, scratch| {
+            row.with_texts(|t| {
+                let (positions, spans) = bitbm25::row_limits();
+                match a.position_bound(t) {
+                    Some(bound) if bound <= positions.min(spans) => Ok(()),
+                    _ => a.check_row(scratch, t, &crate::diag::engine_interrupt),
+                }
+            })
+        });
+        match checked {
+            Ok(()) => {}
+            Err(e) if refusal(&e) == Some("row-positions-over-limit") => positions_over_limit(index, pack(tid), &e),
+            Err(e) => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
+        }
+        let mut body = bitbm25::BoundedBuf::new(len);
+        encoding(row.encode_texts(&mut body));
+        encoding(row.encode_values(&mut body));
+        body.into_inner()
+    };
+    let kind = if analyzed { RecordKind::Analyzed } else { RecordKind::Raw };
+    let overflow = body.len() > INLINE_MAX;
+    let head = Head { tid: pack(tid), schema: desc.id(), kind, len: body.len() as u32, overflow };
+    let mut entry = Vec::with_capacity(HEAD + head.stored() + 4);
+    head.encode(&mut entry);
+    let mut claimed = None;
+    if overflow {
+        let (chain, crc, claim) = write_overflow(index, &body);
         entry.extend_from_slice(&chain.first.to_le_bytes());
         entry.extend_from_slice(&chain.chain_id.to_le_bytes());
         entry.extend_from_slice(&chain.pages.to_le_bytes());
         entry.extend_from_slice(&crc.to_le_bytes());
-        overflow = Some(claimed);
+        claimed = Some(claim);
         crate::inject::injection_point(c"bitbm25-overflow-after-write");
+    } else {
+        entry.extend_from_slice(&body);
     }
     entry.extend_from_slice(&crc32fast::hash(&entry).to_le_bytes());
-    link(index, &entry, body.len() as u64, overflow)
+    link(index, &entry, body.len() as u64, claimed)
 }
 
 /// `text` as a new chain on exactly the pages it needs, claimed under this transaction.
@@ -67,21 +304,27 @@ fn write_overflow(index: &PgRelation, text: &[u8]) -> (ChainRef, u32, Claim) {
     write_exact(index, Kind::Overflow, text, || ())
 }
 
-
 /// Links `entry` in at the tail: on the tail page if it fits there, else on a new page that
 /// becomes the tail (a free page, or a new block). One WAL record for the metapage, the tail page
 /// and the new one; an overflow chain's pages pass from their writer's claim to the list with it.
+///
+/// The metapage's endpoints are checked first, then where the record goes is decided from the
+/// metapage alone (the manifest read, the file extended, while only the metapage is locked), and
+/// only then is the tail page locked and checked (C11: `check_tail`): nothing is written to a page
+/// that isn't the list's tail as the metapage describes it.
 fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Claim>) -> PendingRef {
     let rel = index.as_ptr();
     let meta_buf = Buf::read(rel, 0, pg_sys::BUFFER_LOCK_EXCLUSIVE);
     // SAFETY: the metapage and the list's tail, locked exclusively in that order (every appender's
     // order) and changed through Generic WAL's copies. Everything that can raise an error (reading
-    // the manifest, extending the file, a full metapage) happens before the record is started.
+    // the manifest, extending the file, a full metapage, a tail that isn't one) happens before the
+    // record is started.
     unsafe {
-        let mut m = meta::get(meta_buf.page());
+        let read = meta::get(meta_buf.page());
+        check_endpoints(&read).unwrap_or_else(|e| stamp_mismatch_error(e));
+        let mut m = read.clone();
         let tail = m.pending.tail;
-        let old = (tail.block != 0).then(|| Buf::read(rel, tail.block, pg_sys::BUFFER_LOCK_EXCLUSIVE));
-        let fits = old.is_some() && tail.offset as usize + entry.len() <= CAPACITY;
+        let fits = tail.block != 0 && tail.offset as usize + entry.len() <= CAPACITY;
         let new = (!fits).then(|| {
             // a free page, unless noting it would crowd the metapage: then a new block, which
             // needs no note (the manifest doesn't list it free)
@@ -96,6 +339,10 @@ fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Clai
             }
             extend(index, &mut m, 1)[0]
         });
+        let old = (tail.block != 0).then(|| Buf::read(rel, tail.block, pg_sys::BUFFER_LOCK_EXCLUSIVE));
+        if let Some(b) = &old {
+            check_tail(&*b.page().cast::<[u8; BLCKSZ]>(), &read).unwrap_or_else(|e| stamp_mismatch_error(e));
+        }
         if let Some(c) = &overflow {
             hold_for_pending(&mut m, &c.pages, Some(c.owner));
         }
@@ -119,7 +366,7 @@ fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Clai
         let old_page = old.as_ref().map(|b| pg_sys::GenericXLogRegisterBuffer(state, b.buf, 0).cast::<u8>());
         match &new_buf {
             None => {
-                let page = old_page.expect("an entry fits only a tail page");
+                let page = old_page.expect("a record fits only a tail page");
                 std::ptr::copy_nonoverlapping(entry.as_ptr(), page.add(DATA_START + tail.offset as usize), entry.len());
                 (*page.cast::<pg_sys::PageHeaderData>()).pd_lower = (DATA_START + new_tail.offset as usize) as u16;
             }
@@ -127,7 +374,7 @@ fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Clai
                 let page = pg_sys::GenericXLogRegisterBuffer(state, b.buf, pg_sys::GENERIC_XLOG_FULL_IMAGE as i32).cast::<u8>();
                 format_page(page, entry, Stamp::new(Kind::Pending, PENDING_CHAIN, new_tail.ordinal, pg_sys::InvalidBlockNumber));
                 if let Some(page) = old_page {
-                    let mut s = stamp::get(page);
+                    let mut s = stamp::get(page).expect("the tail page, checked under this lock");
                     s.next = new_tail.block;
                     stamp::put(page, s);
                 }
@@ -153,31 +400,35 @@ const FLUSH_ROWS: u64 = 16_384;
 
 /// Flushes the list if `pending` (what an append just left) is over a threshold and the structure
 /// lock is free. Over four times a threshold the inserter waits for the lock instead: backpressure.
-/// The caller holds no buffer lock (lock order: the structure lock, then buffers).
-pub(crate) fn maybe_flush(index: &PgRelation, pending: &PendingRef) {
+/// The caller holds no buffer lock (lock order: the structure lock, then buffers). True iff this
+/// call published a flush.
+pub(crate) fn maybe_flush(index: &PgRelation, pending: &PendingRef) -> bool {
     let bytes = crate::options::flush_bytes(index);
     let over = |p: &PendingRef, times: u64| p.bytes > bytes * times || p.rows > FLUSH_ROWS * times;
     if !over(pending, 1) {
-        return;
+        return false;
     }
-    let Some(guard) = structure_lock(index, over(pending, 4)) else { return };
+    let Some(guard) = structure_lock(index, over(pending, 4)) else { return false };
     // whoever held the lock may have flushed already
-    if over(&read_meta(index).pending, 1) {
-        let dirs = flush_all(index, &guard);
-        drop(guard);
-        dirs.sync();
+    let now = read_meta(index).pending;
+    if !over(&now, 1) || now.head == now.tail {
+        return false;
     }
+    let dirs = flush_all(index, &guard);
+    drop(guard);
+    dirs.sync();
+    true
 }
 
-/// Flushes every entry up to the tail as it is now: a segment built from them and written to its
+/// Flushes every record up to the tail as it is now: a segment built from them and written to its
 /// own chain, then one manifest swap that adds it and moves the list's head past them (spec
-/// "Flushing"). With `partition_by`, one segment per key range the rows touch, in range order,
-/// all added by that one swap (execution-scale spec §5). Each segment's cache file is written from
-/// its bytes and installed before the swap, so no query builds it: written and synced as each
-/// segment is (its bytes exist only here, under the lock: the list is claimed under it), the WAL of
-/// their chain ids flushed once, all renamed into place just before the swap. Entries appended
-/// meanwhile stay pending. The caller holds the structure lock, and syncs the files' directory
-/// (the `DirSync` returned) once it has released it.
+/// "Flushing"). With `partition_by`, one segment per key range the rows touch (routed by each
+/// row's values), in range order, all added by that one swap (execution-scale spec §5). Each
+/// segment's cache file is written from its bytes and installed before the swap, so no query
+/// builds it: written and synced as each segment is (its bytes exist only here, under the lock:
+/// the list is claimed under it), the WAL of their chain ids flushed once, all renamed into place
+/// just before the swap. Records appended meanwhile stay pending. The caller holds the structure
+/// lock, and syncs the files' directory (the `DirSync` returned) once it has released it.
 pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) -> crate::cache::DirSync {
     fn raise<T>(e: std::io::Error) -> T {
         crate::diag::raise_engine(e, crate::diag::EngineAt::Other)
@@ -188,25 +439,25 @@ pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) -> crate::ca
     if p.head == p.tail {
         return crate::cache::DirSync::none();
     }
-    let s = scan(index, &p);
     let desc = crate::descriptor::read_descriptor(index, &meta);
-    let rows = decode_rows(index, &desc, &s.rows);
-    let bytes_flushed = s.rows.iter().map(|r| r.2.len() as u64).sum();
+    let s = scan(index, &p, meta.blocks);
+    let bytes_flushed = s.rows.iter().map(|r| r.0.len as u64).sum();
+    let rows = decode_rows(index, &desc, s.rows);
     // the rows of each key range (one range without partition_by)
     let key_cols = desc.key_columns();
-    let mut ranges: std::collections::BTreeMap<u16, Vec<&(u64, bitbm25::SchemaId, OwnedRow)>> = std::collections::BTreeMap::new();
+    let mut ranges: std::collections::BTreeMap<u16, Vec<&PendingRow>> = std::collections::BTreeMap::new();
     if key_cols.is_empty() {
         ranges.insert(0, rows.iter().collect());
     } else {
         for r in &rows {
-            ranges.entry(desc.range_of_row(&key_cols, &r.2.values)).or_default().push(r);
+            ranges.entry(desc.range_of_row(&key_cols, r.values())).or_default().push(r);
         }
     }
     let (mut segs, mut claims, mut drafts) = (Vec::with_capacity(ranges.len()), Vec::with_capacity(ranges.len()), Vec::with_capacity(ranges.len()));
     for range in ranges.into_values() {
         let mut b = desc.builder();
-        for (id, _, row) in range {
-            row.add_to(&mut b, *id).unwrap_or_else(raise);
+        for r in range {
+            add_pending(index, &desc, &mut b, r);
         }
         let mut bytes = Vec::new();
         let info = b.write_to(&mut bytes).unwrap_or_else(raise);
@@ -220,127 +471,306 @@ pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) -> crate::ca
     let wal = crate::cache::flush_wal(index);
     let installed = crate::cache::install(guard, &wal, segs.iter().zip(drafts));
     crate::inject::injection_point(c"bitbm25-flush-ranges-before-swap");
-    let flushed = Flushed { head: p.tail, rows: s.rows.len() as u64, bytes: bytes_flushed, pages: s.pages, overflow: s.overflow };
+    let flushed = Flushed { head: p.tail, rows: rows.len() as u64, bytes: bytes_flushed, pages: s.pages, overflow: s.overflow };
     swap(index, Delta::AddSegments { segs, flushed: Some(flushed), claims });
     FLUSHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     installed.published()
 }
 
-/// The entries' rows, decoded under the current descriptor (an entry written under fewer jsonb
-/// paths reads NULL past them; one of another base fingerprint needs REINDEX).
-fn decode_rows(index: &PgRelation, desc: &Descriptor, raw: &[(u64, bitbm25::SchemaId, Vec<u8>)]) -> Vec<(u64, bitbm25::SchemaId, OwnedRow)> {
+/// The records' rows, decoded strictly under `desc` (write-path I9): a record written under fewer
+/// jsonb paths reads NULL past them, and refuses a field or column past its own; one of another
+/// base fingerprint needs REINDEX; one naming more paths than `desc` holds is corrupt. A raw body
+/// through `OwnedRow::decode`; an analyzed one's section through `decode_analyzed` (validated, kept
+/// as bytes), then its values half through `decode_values`. Every byte must be read.
+fn decode_rows(index: &PgRelation, desc: &Arc<Descriptor>, raw: Vec<(Head, Vec<u8>)>) -> Vec<PendingRow> {
     let base = desc.id().base;
-    raw.iter()
-        .map(|(id, schema, body)| {
-            if schema.base != base {
+    let schema = crate::descriptor::engine_schema_of(desc);
+    raw.into_iter()
+        .map(|(head, body)| {
+            if head.schema.base != base {
                 crate::view::reindex_needed();
             }
-            if schema.paths as usize > desc.paths.len() {
-                corrupt(index, format!("an entry names {} jsonb paths, the descriptor {}", schema.paths, desc.paths.len()));
+            let paths = head.schema.paths as usize;
+            if paths > desc.paths.len() {
+                corrupt(index, format!("a record names {} jsonb paths, the descriptor {}", head.schema.paths, desc.paths.len()));
             }
-            let row = OwnedRow::decode(desc, body).unwrap_or_else(|| corrupt(index, "an entry's row doesn't decode".into()));
-            (*id, *schema, row)
+            let row = ctid_text(head.tid);
+            let body = match head.kind {
+                RecordKind::Raw => PendingBody::Raw(OwnedRow::decode(desc, paths, &body).unwrap_or_else(|| corrupt(index, format!("the raw record of the row at {row} doesn't decode")))),
+                RecordKind::Analyzed => {
+                    let bad = || -> ! { corrupt(index, format!("the analyzed record of the row at {row} doesn't decode")) };
+                    let mut r = &body[..];
+                    let n = crate::row::read_varint(&mut r).unwrap_or_else(|| bad());
+                    let Some((section, mut rest)) = usize::try_from(n).ok().and_then(|n| r.split_at_checked(n)) else { bad() };
+                    let fields = desc.field_count_for(paths).expect("paths within the descriptor's");
+                    bitbm25::decode_analyzed(&schema, fields, section, &mut bitbm25::CheckOnly).unwrap_or_else(|e| corrupt(index, format!("the analyzed record of the row at {row}: {e}")));
+                    let (values, impure) = crate::row::decode_values(desc, paths, &mut rest).unwrap_or_else(|| bad());
+                    if !rest.is_empty() {
+                        bad();
+                    }
+                    PendingBody::Analyzed { section: section.into(), fields, values, impure }
+                }
+            };
+            PendingRow { tid: head.tid, schema: head.schema, body }
         })
         .collect()
 }
 
-/// The entries between `r`'s head and tail, in list order, with every page's stamp and every
-/// entry's CRC checked, decoded. Entries appended after `r` was read are not looked at.
-pub(crate) fn read_pending(index: &PgRelation, r: &PendingRef) -> Vec<(u64, bitbm25::SchemaId, OwnedRow)> {
-    let desc = crate::descriptor::read_descriptor(index, &read_meta(index));
-    decode_rows(index, &desc, &scan(index, r).rows)
+/// The records between `r`'s head and tail, in list order, with every page's stamp and every
+/// record's CRC checked, decoded under `desc` (the view's captured descriptor, not the current
+/// metapage's: a descriptor published since names no path these records use, all appended before
+/// the view was captured). No walk reads a block at or past `capture.blocks`.
+pub(crate) fn read_pending_under(index: &PgRelation, r: &PendingRef, desc: &Arc<Descriptor>, capture: Capture) -> Vec<PendingRow> {
+    // after the capture, before any pending page is read: where the tests park a reader while
+    // others append
+    crate::inject::injection_point(c"bitbm25-pending-before-decode");
+    let s = scan(index, r, capture.blocks);
+    decode_rows(index, desc, s.rows)
 }
 
-/// The entries between `r`'s head and tail decoded under `desc` (a parallel scan's leader's), not
-/// the current metapage's: a descriptor published since (a new jsonb path) names no path these
-/// entries use, all appended before the leader read the list.
-pub(crate) fn read_pending_under(index: &PgRelation, r: &PendingRef, desc: &crate::descriptor::Descriptor) -> Vec<(u64, bitbm25::SchemaId, OwnedRow)> {
-    decode_rows(index, desc, &scan(index, r).rows)
+/// The index's pending rows as the metapage gives them now (tests).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn pending_rows(index: &PgRelation) -> Vec<PendingRow> {
+    let meta = read_meta(index);
+    read_pending_under(index, &meta.pending, &crate::descriptor::read_descriptor(index, &meta), Capture::of(&meta))
 }
 
-/// The overflow chains of the entries between `r`'s head and tail (tests).
+/// A record's head, as the list holds it (tests: `heads`).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+#[cfg_attr(not(any(test, feature = "pg_test")), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct HeadInfo {
+    pub(crate) kind: RecordKind,
+    pub(crate) len: u32,
+    pub(crate) paths: u32,
+    pub(crate) overflow: bool,
+    /// An overflow record's chain.
+    pub(crate) chain: Option<ChainRef>,
+    /// The record's bytes on its page.
+    pub(crate) stored: usize,
+}
+
+/// The heads of the records between the metapage's head and tail, parsed only: no CRC, no
+/// overflow chain read (tests).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn heads(index: &PgRelation) -> Vec<HeadInfo> {
+    let meta = read_meta(index);
+    let mut out = Vec::new();
+    walk_records(index, &meta.pending, meta.blocks, |_, _, head, stored, _| {
+        let chain = head.overflow.then(|| overflow_ref(&head, stored));
+        out.push(HeadInfo { kind: head.kind, len: head.len, paths: head.schema.paths, overflow: head.overflow, chain, stored: HEAD + head.stored() + 4 });
+    });
+    out
+}
+
+/// The bodies of the records between the metapage's head and tail, CRCs and chains checked, not
+/// decoded (tests).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn bodies(index: &PgRelation) -> Vec<Vec<u8>> {
+    let meta = read_meta(index);
+    scan(index, &meta.pending, meta.blocks).rows.into_iter().map(|r| r.1).collect()
+}
+
+/// Every record between the metapage's head and tail as (page, offset into its data, record
+/// bytes), CRCs unchecked (tests: rewriting one).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn record_places(index: &PgRelation) -> Vec<(pg_sys::BlockNumber, usize, usize)> {
+    let meta = read_meta(index);
+    let mut out = Vec::new();
+    walk_records(index, &meta.pending, meta.blocks, |block, offset, _, _, whole| out.push((block, offset, whole.len())));
+    out
+}
+
+/// The overflow chains of the records between `r`'s head and tail (tests).
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) fn overflow_chains(index: &PgRelation, r: &PendingRef) -> Vec<ChainRef> {
-    scan(index, r).overflow
+    scan(index, r, read_meta(index).blocks).overflow
 }
 
 /// Every page the list between `r`'s head and tail is on: its own pages, the tail's too, and each
-/// long text's chain.
-pub(crate) fn pages(index: &PgRelation, r: &PendingRef) -> Vec<pg_sys::BlockNumber> {
-    let s = scan(index, r);
+/// long body's chain (no walk reads at or past `blocks`; tests).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn pages(index: &PgRelation, r: &PendingRef, blocks: u32) -> Vec<pg_sys::BlockNumber> {
+    let s = scan(index, r, blocks);
     let mut pages = s.pages;
     pages.extend((r.tail.block != 0).then_some(r.tail.block));
-    pages.extend(s.overflow.iter().flat_map(|c| crate::page::manifest::chain_pages(index, c, Kind::Overflow)));
+    pages.extend(s.overflow.iter().flat_map(|c| crate::page::manifest::chain_pages(index, c, Kind::Overflow, blocks)));
     pages
 }
 
-/// A stretch of the list: its entries, and the pages only it uses (the pending pages before its
-/// tail's, and each long text's chain), which a flush of it retires.
+/// A stretch of the list: its records (heads, and bodies read whole), and the pages only it uses
+/// (the pending pages before its tail's, and each long body's chain), which a flush of it retires.
 struct Scanned {
-    rows: Vec<(u64, bitbm25::SchemaId, Vec<u8>)>,
+    rows: Vec<(Head, Vec<u8>)>,
     pages: Vec<pg_sys::BlockNumber>,
     overflow: Vec<ChainRef>,
 }
 
-fn scan(index: &PgRelation, r: &PendingRef) -> Scanned {
-    let (mut rows, mut pages, mut overflow) = (Vec::with_capacity(r.rows as usize), Vec::new(), Vec::new());
+/// The largest record vector a scan allocated, in bytes (tests: `scan_allocation_bounded`).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) static SCAN_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// An overflow record's chain reference.
+fn overflow_ref(head: &Head, stored: &[u8]) -> ChainRef {
+    let word = |at: usize| u32::from_le_bytes(stored[at..at + 4].try_into().expect("4 bytes"));
+    ChainRef { first: word(0), chain_id: u64::from_le_bytes(stored[4..12].try_into().expect("8 bytes")), bytes: head.len as u64, pages: word(12) }
+}
+
+/// Walks the records between `r`'s head and tail through `Walk::read` (C11): from the head, each
+/// link checked, ending at the tail `r` captured (a page appended after it is never followed).
+/// `each` gets every record's page and offset into the page's data, its head, the bytes it stores
+/// after its head (CRC excluded) and the whole record; every record is cut out of its page before
+/// its CRC or chain is looked at.
+fn walk_records(index: &PgRelation, r: &PendingRef, bound: u32, mut each: impl FnMut(pg_sys::BlockNumber, usize, Head, &[u8], &[u8])) -> Vec<pg_sys::BlockNumber> {
+    let mut pages = Vec::new();
+    if r.head == r.tail {
+        return pages;
+    }
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    let strict = crate::mutations::TEST_STRICT_PENDING_WALK.get();
+    #[cfg(not(any(test, feature = "pg_test", feature = "injection_points")))]
+    let strict = false;
+    let mut walk = Walk::pending(r.head.ordinal, bound);
     let mut at = r.head;
-    while at != r.tail {
+    loop {
         pgrx::check_for_interrupts();
-        // the page's entries, copied out under its lock
-        let (data, next) = {
-            let b = Buf::read(index.as_ptr(), at.block, pg_sys::BUFFER_LOCK_SHARE);
-            // SAFETY: the locked page; nothing from it is used before its stamp is checked.
-            let found = unsafe { stamp::get(b.page()) };
-            let expected = Stamp::new(Kind::Pending, PENDING_CHAIN, at.ordinal, found.next);
-            if found != expected {
-                stamp_mismatch_error(ReadError::StampMismatch { block: at.block, expected, found });
-            }
-            // SAFETY: as above.
-            let all = unsafe { page_data(b.page()) };
-            let end = if at.block == r.tail.block { r.tail.offset as usize } else { all.len() };
-            match all.get(at.offset as usize..end) {
-                Some(d) => (d.to_vec(), found.next),
-                None => corrupt(index, format!("page {} holds {} bytes, not the {end} its list says", at.block, all.len())),
-            }
-        };
-        let mut d = &data[..];
+        let last = at.block == r.tail.block;
+        // the page's records, copied out under its lock
+        let (data, next) = walk
+            .read(index, at.block, |page, s| {
+                // SAFETY: the page `read` checked and holds locked.
+                let all = unsafe { page_data(page.as_ptr()) };
+                let end = if last { r.tail.offset as usize } else { all.len() };
+                (all.get(at.offset as usize..end).map(<[u8]>::to_vec), s.next)
+            })
+            .unwrap_or_else(|e| stamp_mismatch_error(e));
+        let Some(data) = data else { corrupt(index, format!("page {} holds fewer bytes than its list says", at.block)) };
+        if last && strict && next != pg_sys::InvalidBlockNumber {
+            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+            crate::mutations::mark("bitbm25-mutation:test_strict_pending_walk");
+            stamp_mismatch_error(crate::page::chain::ReadError::Link { ordinal: at.ordinal, block: next, why: "follows the captured tail (late terminator)" });
+        }
+        let (mut d, mut offset) = (&data[..], at.offset as usize);
         while !d.is_empty() {
-            let bad = |what: &str| corrupt(index, format!("page {}: {what}", at.block));
-            let Some((head, rest)) = d.split_at_checked(HEAD) else { bad("an entry is cut short") };
-            let id = u64::from_le_bytes(head[..8].try_into().unwrap());
-            let schema = bitbm25::SchemaId { base: u64::from_le_bytes(head[8..16].try_into().unwrap()), paths: u32::from_le_bytes(head[16..20].try_into().unwrap()) };
-            let len = u32::from_le_bytes(head[20..].try_into().unwrap());
-            let stored = if len & OVERFLOW != 0 { OVERFLOW_REF } else { len as usize };
-            let Some((body, rest)) = rest.split_at_checked(stored) else { bad("an entry is cut short") };
-            let Some((crc, rest)) = rest.split_at_checked(4) else { bad("an entry is cut short") };
-            if crc32fast::hash(&d[..HEAD + stored]) != u32::from_le_bytes(crc.try_into().unwrap()) {
-                bad("an entry's bytes differ from what was written (CRC)");
-            }
-            let body = if len & OVERFLOW != 0 {
-                let chain = ChainRef {
-                    first: u32::from_le_bytes(body[..4].try_into().unwrap()),
-                    chain_id: u64::from_le_bytes(body[4..12].try_into().unwrap()),
-                    bytes: (len & !OVERFLOW) as u64,
-                    pages: u32::from_le_bytes(body[12..16].try_into().unwrap()),
-                };
-                let long = read_chain(index, &chain, Kind::Overflow).unwrap_or_else(|e| stamp_mismatch_error(e));
-                if crc32fast::hash(long.as_ref()) != u32::from_le_bytes(body[16..].try_into().unwrap()) {
-                    bad("a long entry's bytes differ from what was written (CRC)");
-                }
-                overflow.push(chain);
-                long.as_ref().to_vec()
-            } else {
-                body.to_vec()
-            };
-            rows.push((id, schema, body));
+            let bad = |what: &str| -> ! { corrupt(index, format!("page {}: {what}", at.block)) };
+            let Some((head, rest)) = d.split_first_chunk::<HEAD>() else { bad("a record is cut short") };
+            let head = Head::parse(head);
+            let Some((stored, rest)) = rest.split_at_checked(head.stored()) else { bad("a record is cut short") };
+            let Some(rest) = rest.get(4..) else { bad("a record is cut short") };
+            let whole = &d[..HEAD + head.stored() + 4];
+            each(at.block, offset, head, stored, whole);
+            offset += whole.len();
             d = rest;
         }
-        if at.block == r.tail.block {
+        if last {
             break;
         }
         pages.push(at.block);
         at = PendingPos { block: next, ordinal: at.ordinal.wrapping_add(1), offset: 0 };
     }
+    pages
+}
+
+fn scan(index: &PgRelation, r: &PendingRef, bound: u32) -> Scanned {
+    // the metapage's counts bound what is allocated up front, not what is read
+    let up_front = r.rows.min(r.bytes / HEAD as u64 + 1).min(65_536) as usize;
+    let (mut rows, mut overflow): (Vec<(Head, Vec<u8>)>, Vec<ChainRef>) = (Vec::with_capacity(up_front), Vec::new());
+    let peak = |_rows: &Vec<(Head, Vec<u8>)>| {
+        #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+        SCAN_PEAK.fetch_max(_rows.capacity() * std::mem::size_of::<(Head, Vec<u8>)>(), std::sync::atomic::Ordering::Relaxed);
+    };
+    peak(&rows);
+    let pages = walk_records(index, r, bound, |_, _, head, stored, whole| {
+        let bad = |what: &str| -> ! { corrupt(index, format!("the record of the row at {}: {what}", ctid_text(head.tid))) };
+        let (sum, crc) = whole.split_at(whole.len() - 4);
+        if crc32fast::hash(sum) != u32::from_le_bytes(crc.try_into().expect("4 bytes")) {
+            bad("its bytes differ from what was written (CRC)");
+        }
+        let body = if head.overflow {
+            let chain = overflow_ref(&head, stored);
+            let long = read_chain(index, &chain, Kind::Overflow, bound).unwrap_or_else(|e| stamp_mismatch_error(e));
+            if crc32fast::hash(long.as_ref()) != u32::from_le_bytes(stored[16..].try_into().expect("4 bytes")) {
+                bad("its long body differs from what was written (CRC)");
+            }
+            overflow.push(chain);
+            long.as_ref().to_vec()
+        } else {
+            stored.to_vec()
+        };
+        rows.push((head, body));
+        peak(&rows);
+    });
     Scanned { rows, pages, overflow }
+}
+
+/// Rewrites inline record `n` (in list order) with `body` in its place: its head's length set,
+/// its CRC recomputed, the records after it on its page moved, and the page's `pd_lower`, the
+/// tail's offset (on the tail page) and the list's body bytes adjusted, in one Generic WAL record
+/// (tests: a record of any shape).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn rewrite_body(index: &PgRelation, n: usize, body: &[u8]) {
+    let places = record_places(index);
+    let Some(&(block, offset, len)) = places.get(n) else { panic!("the list holds {} records, not {}", places.len(), n + 1) };
+    let rel = index.as_ptr();
+    let meta_buf = Buf::read(rel, 0, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+    let b = Buf::read(rel, block, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+    // SAFETY: the metapage and the record's page, locked exclusively, changed through Generic
+    // WAL's copies; the record's place was found by walking the list.
+    unsafe {
+        let mut m = meta::get(meta_buf.page());
+        let data = page_data(b.page()).to_vec();
+        let old = &data[offset..offset + len];
+        let mut head = Head::parse(old[..HEAD].try_into().expect("a head"));
+        assert!(!head.overflow, "only an inline record is rewritten");
+        let old_len = head.len as usize;
+        head.len = body.len() as u32;
+        let mut record = Vec::with_capacity(HEAD + body.len() + 4);
+        head.encode(&mut record);
+        record.extend_from_slice(body);
+        record.extend_from_slice(&crc32fast::hash(&record).to_le_bytes());
+        let mut page = data[..offset].to_vec();
+        page.extend_from_slice(&record);
+        page.extend_from_slice(&data[offset + len..]);
+        assert!(page.len() <= CAPACITY, "the rewritten record leaves its page");
+        if block == m.pending.tail.block {
+            m.pending.tail.offset = page.len() as u16;
+        }
+        m.pending.bytes = (m.pending.bytes + body.len() as u64).saturating_sub(old_len as u64);
+        let s = stamp::get(b.page()).expect("a pending page");
+        let bytes = meta::bytes_of(&m);
+        let state = pg_sys::GenericXLogStart(rel);
+        meta::put(pg_sys::GenericXLogRegisterBuffer(state, meta_buf.buf, 0).cast(), &bytes);
+        let p = pg_sys::GenericXLogRegisterBuffer(state, b.buf, pg_sys::GENERIC_XLOG_FULL_IMAGE as i32).cast::<u8>();
+        format_page(p, &page, s);
+        pg_sys::GenericXLogFinish(state);
+    }
+    crate::view::forget(index);
+}
+
+/// Links a record with a head of these raw fields (tests: W0-era and malformed heads). With the
+/// overflow bit set in `len_field`, `bytes` is written as an overflow chain whose reference
+/// declares `chain_pages` pages; otherwise `bytes` is the inline body, whatever `len_field` says.
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn append_head(index: &PgRelation, len_field: u32, paths_field: u32, bytes: &[u8], chain_pages: u32) -> PendingRef {
+    let desc = crate::descriptor::read_descriptor(index, &read_meta(index));
+    let mut entry = Vec::with_capacity(HEAD + bytes.len() + 4);
+    entry.extend_from_slice(&1u64.to_le_bytes()); // the row at (0,1)
+    entry.extend_from_slice(&desc.id().base.to_le_bytes());
+    entry.extend_from_slice(&paths_field.to_le_bytes());
+    entry.extend_from_slice(&len_field.to_le_bytes());
+    let mut claimed = None;
+    if len_field & OVERFLOW != 0 {
+        let (chain, crc, claim) = write_overflow(index, bytes);
+        entry.extend_from_slice(&chain.first.to_le_bytes());
+        entry.extend_from_slice(&chain.chain_id.to_le_bytes());
+        entry.extend_from_slice(&chain_pages.to_le_bytes());
+        entry.extend_from_slice(&crc.to_le_bytes());
+        claimed = Some(claim);
+    } else {
+        entry.extend_from_slice(bytes);
+    }
+    entry.extend_from_slice(&crc32fast::hash(&entry).to_le_bytes());
+    let after = link(index, &entry, bytes.len() as u64, claimed);
+    crate::view::forget(index);
+    after
 }

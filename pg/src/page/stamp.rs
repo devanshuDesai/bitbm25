@@ -3,8 +3,10 @@
 //! newer index state is noticed instead of read (spec "Storage in index pages").
 
 use pgrx::pg_sys;
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 use pgrx::PgRelation;
 
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 use super::Buf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,13 +41,12 @@ impl Stamp {
     }
 }
 
-/// The stamp of a page.
-pub(crate) unsafe fn get(page: *const u8) -> Stamp {
-    // SAFETY: a page whose special space is a Stamp's size, or anything else (then garbage, which
-    // the checks against an expected stamp reject).
+/// The stamp of a page; None unless its special space is exactly a stamp's (C11: never clamped).
+pub(crate) unsafe fn get(page: *const u8) -> Option<Stamp> {
+    // SAFETY: a whole page: its header, then pd_special checked before the stamp is read.
     unsafe {
-        let special = ((*page.cast::<pg_sys::PageHeaderData>()).pd_special as usize).min(super::BLCKSZ - SIZE);
-        page.add(special).cast::<Stamp>().read_unaligned()
+        let special = (*page.cast::<pg_sys::PageHeaderData>()).pd_special as usize;
+        (special == super::BLCKSZ - SIZE).then(|| page.add(special).cast::<Stamp>().read_unaligned())
     }
 }
 
@@ -57,8 +58,9 @@ pub(crate) unsafe fn put(page: *mut u8, s: Stamp) {
     }
 }
 
-/// The stamp of block `block` (test and verify helper).
-pub(crate) fn read_stamp(rel: &PgRelation, block: pg_sys::BlockNumber) -> Stamp {
+/// The stamp of block `block` (test helper), unchecked: the caller names a block of the file.
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn read_stamp(rel: &PgRelation, block: pg_sys::BlockNumber) -> Option<Stamp> {
     let b = Buf::read(rel.as_ptr(), block, pg_sys::BUFFER_LOCK_SHARE);
     // SAFETY: a locked page.
     unsafe { get(b.page()) }

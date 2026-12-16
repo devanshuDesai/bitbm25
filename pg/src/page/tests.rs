@@ -29,7 +29,7 @@ mod tests {
             w.write_all(&data).unwrap();
             let (r, crc, _claims) = w.finish().unwrap();
             assert_eq!((r.bytes, crc), (n as u64, crc32fast::hash(&data)));
-            let back = read_chain(&idx, &r, Kind::Segment).unwrap();
+            let back = read_chain(&idx, &r, Kind::Segment, read_meta(&idx).blocks).unwrap();
             assert_eq!(back.as_ref(), &data[..], "{n} bytes");
             assert_eq!(back.as_ref().as_ptr() as usize % 8, 0, "8-aligned");
         }
@@ -47,7 +47,7 @@ mod tests {
         let mut w = ChainWriter::new(&idx, Kind::Segment, 7, WriteMode::Shared);
         let info = b.write_to(&mut w).unwrap();
         let (r, _, _) = w.finish().unwrap();
-        let seg = bitbm25::Segment::from_bytes(std::sync::Arc::new(read_chain(&idx, &r, Kind::Segment).unwrap())).unwrap();
+        let seg = bitbm25::Segment::from_bytes(std::sync::Arc::new(read_chain(&idx, &r, Kind::Segment, read_meta(&idx).blocks).unwrap())).unwrap();
         seg.verify().unwrap();
         assert_eq!(seg.info(), info);
     }
@@ -59,11 +59,11 @@ mod tests {
         w.write_all(&bytes(30_000)).unwrap();
         let (r, _, claims) = w.finish().unwrap();
         let second = claims.iter().flat_map(|c| c.pages.pages()).nth(1).unwrap();
-        let mut s = read_stamp(&idx, second);
+        let mut s = read_stamp(&idx, second).expect("a stamped page");
         s.chain_id = 12345;
         write_stamp_for_test(&idx, second, s);
-        match read_chain(&idx, &r, Kind::Segment) {
-            Err(ReadError::StampMismatch { block, .. }) => assert_eq!(block, second),
+        match read_chain(&idx, &r, Kind::Segment, read_meta(&idx).blocks) {
+            Err(ReadError::Link { block, .. }) => assert_eq!(block, second),
             other => panic!("expected a stamp mismatch, got {:?}", other.map(|b| b.as_ref().len())),
         }
     }
@@ -77,7 +77,7 @@ mod tests {
         let used: Vec<u32> = claims.iter().flat_map(|c| c.pages.pages()).take(3).collect();
         let sizes: Vec<usize> = used.iter().map(|&b| crate::page::chain::page_data_len(&idx, b)).collect();
         assert_eq!(sizes.iter().sum::<usize>(), 20_000, "pd_lower bounds exactly the data written");
-        assert_eq!(read_stamp(&idx, 0).kind, Kind::Meta as u8);
+        assert_eq!(read_stamp(&idx, 0).expect("a stamped page").kind, Kind::Meta as u8);
         assert!(crate::page::chain::page_data_len(&idx, 0) > 0, "the metapage's content is below pd_lower");
     }
 
@@ -280,15 +280,17 @@ mod tests {
             .catch_others(|_| true)
             .execute()
         };
-        // dead writers' claims, each page a run, until a live writer's claim is refused
-        let mut at = 1_000_000u32;
+        // dead writers' claims, each page a run, until a live writer's claim is refused (pages
+        // the file has: a run past the metapage's `blocks` is corrupt)
+        let base = update_meta(&idx, |m| crate::page::alloc::extend(&idx, m, 4000))[0];
+        let mut at = base;
         while !refused(1) {
             update_meta(&idx, |m| {
                 m.in_flight.retain(|c| c.owner != pg_sys::TransactionId::from(3u32));
-                m.in_flight.push(dead_claim(3, (1_000_000..at + 20).step_by(2).collect()));
+                m.in_flight.push(dead_claim(3, (base..at + 20).step_by(2).collect()));
             });
             at += 20;
-            assert!(at < 1_100_000, "the metapage never filled");
+            assert!(at + 20 <= base + 4000, "the metapage never filled");
         }
         swap(&idx, Delta::ReclaimInFlight);
         assert!(read_meta(&idx).in_flight.iter().all(|c| c.owner != pg_sys::TransactionId::from(3u32)), "the dead claim is gone");

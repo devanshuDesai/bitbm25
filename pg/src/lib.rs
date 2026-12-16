@@ -31,6 +31,8 @@ mod functions_tests;
 mod shape_tests;
 mod ids;
 mod inspect;
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+mod mutations;
 mod inject;
 mod options;
 mod pending;
@@ -79,8 +81,12 @@ mod view_tests;
 mod cache;
 #[cfg(any(test, feature = "pg_test"))]
 mod cache_tests;
+#[cfg(any(test, feature = "pg_test"))]
+mod test_helpers;
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 mod testing;
+#[cfg(any(test, feature = "pg_test"))]
+mod write_path_tests;
 
 ::pgrx::pg_module_magic!(name, version);
 
@@ -97,6 +103,8 @@ pub extern "C-unwind" fn _PG_init() {
     tinql::register_gucs();
     scan::shape::register_gucs();
     scale::register_gucs();
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    mutations::register_gucs();
     // every bitbm25 setting is defined above: a misspelt one is an error, not a silent no-op
     // SAFETY: a static NUL-terminated prefix, in _PG_init after the definitions.
     unsafe { pg_sys::MarkGUCPrefixReserved(c"bitbm25".as_ptr()) };

@@ -8,37 +8,11 @@ mod tests {
 
     use pgrx::prelude::*;
 
-    use crate::testing::{manifest_of, meta_of, open_named};
+    use crate::test_helpers::bulk_delete;
+    use crate::testing::{manifest_of, meta_of};
 
     const WS: &str = "whitespace case=fold accents=fold maxtoken=256";
     const QUERIES: [&str; 6] = ["t1", "t0 t1", "t3 OR t50", "[t7, t8] AND NOT t0", "ALL OF [t0 t2 t4]", "t299 OR t298"];
-
-    /// What a callback is asked, and the ids it calls dead.
-    struct Asked {
-        dead: HashSet<u64>,
-        seen: Vec<u64>,
-    }
-
-    #[pg_guard]
-    unsafe extern "C-unwind" fn callback(tid: pg_sys::ItemPointer, state: *mut std::ffi::c_void) -> bool {
-        // SAFETY: the TID bulk_delete passes and the test's Asked.
-        unsafe {
-            let a = &mut *state.cast::<Asked>();
-            let id = crate::ids::pack(*tid);
-            a.seen.push(id);
-            a.dead.contains(&id)
-        }
-    }
-
-    /// Runs `ambulkdelete` on t_idx with these ids dead; (ids asked about, live rows, removed rows).
-    fn bulk_delete(dead: &HashSet<u64>) -> (Vec<u64>, f64, f64) {
-        let index = open_named("t_idx");
-        let mut asked = Asked { dead: dead.clone(), seen: Vec::new() };
-        let mut info = pg_sys::IndexVacuumInfo { index: index.as_ptr(), ..Default::default() };
-        // SAFETY: the arguments VACUUM passes: the open index, no earlier result, a callback.
-        let stats = unsafe { &*crate::vacuum::bulk_delete(&mut info, std::ptr::null_mut(), Some(callback), (&mut asked as *mut Asked).cast()) };
-        (asked.seen, stats.num_index_tuples, stats.tuples_removed)
-    }
 
     fn id_of(r: &pgrx::spi::SpiHeapTupleData, at: usize) -> u64 {
         ((r.get::<i64>(at).unwrap().unwrap() as u64) << 16) | r.get::<i64>(at + 1).unwrap().unwrap() as u64
@@ -101,7 +75,7 @@ mod tests {
         fill(3_000, 500);
         let gone = rows("id % 10 < 3");
         Spi::run("DELETE FROM t WHERE id % 10 < 3").unwrap();
-        let (asked, live, removed) = bulk_delete(&gone.iter().map(|r| r.0).collect());
+        let (asked, live, removed) = bulk_delete("t_idx", &gone.iter().map(|r| r.0).collect());
         assert_eq!((asked.len(), live, removed), (3_500, 3_500.0 - gone.len() as f64, gone.len() as f64));
         assert_eq!(meta_of("t_idx").pending.rows, 0, "the pending rows were flushed first");
         let m = manifest_of("t_idx");
@@ -120,12 +94,12 @@ mod tests {
         Spi::run("DELETE FROM t WHERE id % 4 = 0").unwrap();
         let ids: Vec<u64> = gone.iter().map(|r| r.0).collect();
         // three rounds, as a VACUUM short of memory makes: each with a part of the dead rows
-        let (asked, _, removed) = bulk_delete(&ids[..200].iter().copied().collect());
+        let (asked, _, removed) = bulk_delete("t_idx", &ids[..200].iter().copied().collect());
         assert_eq!((asked.len(), removed), (2_000, 200.0));
-        let (asked, live, removed) = bulk_delete(&ids[150..].iter().copied().collect());
+        let (asked, live, removed) = bulk_delete("t_idx", &ids[150..].iter().copied().collect());
         assert_eq!((asked.len(), live, removed), (1_800, 1_500.0, 300.0), "rows already excluded aren't asked about again");
         let generation = meta_of("t_idx").generation;
-        let (asked, live, removed) = bulk_delete(&ids.iter().copied().collect());
+        let (asked, live, removed) = bulk_delete("t_idx", &ids.iter().copied().collect());
         assert_eq!((asked.len(), live, removed), (1_500, 1_500.0, 0.0));
         assert_eq!(meta_of("t_idx").generation, generation, "a round that excludes nothing publishes nothing");
         for q in QUERIES {
@@ -138,7 +112,7 @@ mod tests {
     #[pg_test]
     fn collecting_callback_sees_every_row() {
         fill(1_000, 300);
-        let (mut asked, live, removed) = bulk_delete(&HashSet::new());
+        let (mut asked, live, removed) = bulk_delete("t_idx", &HashSet::new());
         let mut all: Vec<u64> = rows("true").into_iter().map(|r| r.0).collect();
         asked.sort_unstable();
         all.sort_unstable();

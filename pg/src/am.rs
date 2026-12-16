@@ -206,7 +206,8 @@ unsafe extern "C-unwind" fn aminsert(
                 desc = crate::descriptor::extend(&index, &row.new_paths);
                 row = crate::row::OwnedRow::from_datums(&desc, values, isnull, &types);
             }
-            row.is_indexed(&desc).then(|| crate::pending::append(&index, *tid, &row, desc.id()))
+            // analyzed (or, raw, checked against the position limits) under the final descriptor
+            row.is_indexed(&desc).then(|| crate::pending::append(&index, *tid, &row, &desc, crate::options::pending_analyzed(&index)))
         });
         drop(cx);
         if let Some(pending) = pending {
