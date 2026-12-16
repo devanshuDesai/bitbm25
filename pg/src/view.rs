@@ -47,10 +47,12 @@ fn between(head: PendingPos, at: PendingPos, tail: PendingPos) -> bool {
 /// The pending rows from `r.head` to `r.tail` as a segment, built with the analyzer and params
 /// the index was built with like any other; and how many.
 fn build_pending(rel: &PgRelation, meta: &crate::page::meta::Meta, rows: Vec<(u64, bitbm25::SchemaId, crate::row::OwnedRow)>) -> (Segment, u64) {
+    // the descriptor is read before the timed build, as head passes it in (build_us times the build only)
+    let desc = crate::descriptor::read_descriptor(rel, meta);
     #[cfg(feature = "measure")]
     let started = std::time::Instant::now();
     let n = rows.len() as u64;
-    let seg = pending_builder(&crate::descriptor::read_descriptor(rel, meta), rows).finish().unwrap_or_else(raise);
+    let seg = pending_builder(&desc, rows).finish().unwrap_or_else(raise);
     #[cfg(feature = "measure")]
     crate::measure::built(started.elapsed());
     (seg, n)
