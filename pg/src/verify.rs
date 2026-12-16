@@ -6,7 +6,6 @@ use pgrx::PgRelation;
 
 use crate::page::chain::{copy_chain, read_chain, ChainRef};
 use crate::page::manifest::read_manifest;
-use crate::page::meta::read_meta;
 use crate::page::stamp::Kind;
 
 fn corrupt(index: &PgRelation, what: &str, chain: &ChainRef, detail: String) -> ! {
@@ -32,14 +31,14 @@ impl std::io::Write for Crc {
 /// (checksums and layout). The rest is the same either way.
 pub(crate) fn verify(oid: pg_sys::Oid, deep: bool) {
     let index = crate::am::open_bitbm25_index(oid);
-    let meta = read_meta(&index);
+    let (meta, capture) = crate::pending::Capture::read(&index);
     let m = read_manifest(&index, &meta);
     // the descriptor's chain, read and decoded (a bad stamp raises; a bad body is corrupt)
     let bytes = read_chain(&index, &meta.schema, Kind::Schema, meta.blocks).unwrap_or_else(|err| corrupt(&index, "schema", &meta.schema, err.summary()));
     crate::descriptor::Descriptor::decode(bytes.as_ref(), &crate::row::key_types(&index));
     // every pending record decoded strictly (a bad stamp, CRC or body raises)
     let desc = crate::descriptor::read_descriptor(&index, &meta);
-    crate::pending::read_pending_under(&index, &meta.pending, &desc, crate::pending::Capture::of(&meta));
+    crate::pending::read_pending_under(&index, &meta.pending, &desc, capture);
     for e in &m.segments {
         // the pages' bytes, streamed through a CRC (a segment can be larger than memory)
         let mut crc = Crc(crc32fast::Hasher::new());
@@ -60,7 +59,7 @@ pub(crate) fn verify(oid: pg_sys::Oid, deep: bool) {
             Some(Err(err)) => crate::diag::raise_io(&format!("read {}", path.display()), err),
             _ => {}
         }
-        let seg = crate::cache::ensure(&index, meta.incarnation, meta.blocks, e, crate::cache::Build::WaitForBuilder);
+        let seg = crate::cache::ensure(&index, meta.incarnation, meta.blocks, capture.began_in_recovery, e, crate::cache::Build::WaitForBuilder);
         let checked = if deep { seg.verify_deep() } else { seg.verify() };
         checked.unwrap_or_else(|err| corrupt(&index, "segment", &e.chain, err.to_string()));
         if let Some(c) = e.exclusion {

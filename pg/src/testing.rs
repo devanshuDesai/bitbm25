@@ -167,7 +167,7 @@ mod bitbm25 {
     #[pg_extern]
     fn test_page_accounting(index: pg_sys::Oid) -> TableIterator<'static, (name!(reachable, i64), name!(free, i64), name!(retired, i64), name!(in_flight, i64), name!(unaccounted, i64))> {
         let rel = unsafe { pgrx::PgRelation::with_lock(index, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
-        TableIterator::once(crate::measure::page_accounting(&rel))
+        TableIterator::once(crate::page::blocks::page_accounting(&rel))
     }
 
     /// The oracle's corpus (terms t0 to t299), a row a text: test data both for us and for Lead.
@@ -344,10 +344,10 @@ mod bitbm25 {
     #[pg_extern]
     fn test_pending_json(index: pg_sys::Oid) -> String {
         let rel = open(index);
-        let meta = crate::page::meta::read_meta(&rel);
+        let (meta, capture) = crate::pending::Capture::read(&rel);
         let desc = crate::descriptor::read_descriptor(&rel, &meta);
         let mut out = format!("paths: {}", desc.paths.iter().map(|p| p.path.join(".")).collect::<Vec<_>>().join(","));
-        for row in crate::pending::read_pending_under(&rel, &meta.pending, &desc, crate::pending::Capture::of(&meta)) {
+        for row in crate::pending::read_pending_under(&rel, &meta.pending, &desc, capture) {
             let id = row.tid;
             let vals: Vec<String> = (0..desc.paths.len())
                 .filter_map(|i| {

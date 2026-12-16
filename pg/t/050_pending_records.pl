@@ -141,7 +141,7 @@ SKIP: {
 # answer equals the answer before the change. Raw and pre-analyzed records, reuse off and on (a
 # full build each: a fresh backend). The parallel claimant (the pending part built from the
 # leader's entries) is preservation: W0's claimant already decodes under the leader's descriptor.
-# (f) an inserter's wait for the structure lock (a descriptor's publication) against a holder that
+# (g) an inserter's wait for the structure lock (a descriptor's publication) against a holder that
 # releases on a signal: timed by measure_waits.
 {
 	my $node = PostgreSQL::Test::Cluster->new('captured');
@@ -212,7 +212,7 @@ SKIP: {
 		unlike($stderr, qr/ERROR/, 'the parked claimant: no error') or diag($stderr);
 		is(join("\n", sort grep { /^\d+\|/ } split /\n/, $out), $want, 'the parked claimant builds under the leader\'s descriptor: the answer before the change');
 
-		# (f)
+		# (g)
 		$q->(q{CREATE TABLE f (id int, body text, doc jsonb); CREATE INDEX f_idx ON f USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864)});
 		my $driver = $node->background_psql('postgres');
 		$driver->query_safe(q{SELECT pg_advisory_lock(42)});

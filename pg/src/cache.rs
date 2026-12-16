@@ -34,7 +34,7 @@ use bitbm25::Segment;
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
-use crate::page::chain::{copy_chain, stamp_mismatch_error};
+use crate::page::chain::{copy_chain, stamp_mismatch_error_in};
 use crate::page::manifest::{read_manifest, structure_lock, SegmentEntry, StructureGuard};
 use crate::page::meta::read_meta;
 use crate::page::stamp::Kind;
@@ -307,8 +307,10 @@ pub(crate) enum Build {
 /// directory that vanished under its sync) is retried, up to 8 rounds; the file system's other
 /// errors raise at once (`io-error`, DETAIL the step and the OS error: a failed sync among them, so
 /// its file is never used), and a file whose bytes are damaged is rebuilt from the pages and
-/// replaced (`publish`), as Postgres rebuilds its relcache init file.
-pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, blocks: u32, e: &SegmentEntry, how: Build) -> Segment {
+/// replaced (`publish`), as Postgres rebuilds its relcache init file. A page that isn't what the
+/// chain says is replay's reuse (40001) when recovery is in progress or `began_in_recovery` (the
+/// reading's capture began during it, R16), corruption otherwise.
+pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, how: Build) -> Segment {
     register_events();
     check_stamp_file();
     let path = segment_path(rel, incarnation, e);
@@ -342,7 +344,7 @@ pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, blocks: u32, e: &Segmen
                 last = Some(step("open", err));
             }
         }
-        match build(rel, blocks, e, &path) {
+        match build(rel, blocks, began_in_recovery, e, &path) {
             Ok(()) => {
                 BUILT.fetch_add(1, Relaxed);
                 continue; // in place, its own or another builder's: open it
@@ -657,7 +659,7 @@ fn step(name: &str, e: io::Error) -> io::Error {
 /// `ensure` retries. A failed sync of a directory that is there leaves the file, which is safe to
 /// use (its bytes were synced before it was put in place: whole, or absent if the entry doesn't
 /// outlive a crash), and is raised.
-fn build(rel: &PgRelation, blocks: u32, e: &SegmentEntry, path: &Path) -> io::Result<()> {
+fn build(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, path: &Path) -> io::Result<()> {
     at("create the directory", fs::create_dir_all(path.parent().expect("a file in a directory")).map_err(|e| vanished(path, e)))?;
     // removed however the build ends (a cancel unwinds through here), unless it was renamed
     let (temp, file) = Temp::beside(path)?;
@@ -665,7 +667,7 @@ fn build(rel: &PgRelation, blocks: u32, e: &SegmentEntry, path: &Path) -> io::Re
     let mut w = Crc(BufWriter::new(Reported(file)), crc32fast::Hasher::new());
     match copy_chain(rel, &e.chain, Kind::Segment, blocks, &mut w) {
         Ok(r) => at("write", r)?,
-        Err(stamp) => stamp_mismatch_error(stamp),
+        Err(stamp) => stamp_mismatch_error_in(stamp, began_in_recovery),
     }
     at("write", w.flush())?;
     let crc = w.1.finalize();

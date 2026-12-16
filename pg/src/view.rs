@@ -13,7 +13,7 @@ use pgrx::PgRelation;
 use crate::cache::{self, Build};
 use crate::descriptor::Descriptor;
 use crate::options::{from_relation, IndexOptions};
-use crate::page::chain::{read_chain, stamp_mismatch_error};
+use crate::page::chain::{read_chain, stamp_mismatch_error_in};
 use crate::page::manifest::{read_manifest, SegmentEntry};
 use crate::page::meta::{read_meta, PendingPos, PendingRef};
 use crate::page::stamp::Kind;
@@ -158,13 +158,13 @@ fn pending_builder(rel: &PgRelation, desc: &Arc<Descriptor>, rows: Vec<PendingRo
 }
 
 /// The pending rows as in-memory segments. The cache is validated first (R16): expired, it is
-/// dropped; otherwise it is dated now. The one built for the list's head and tail is reused while
-/// neither moves (entries are only ever appended between), in both modes, whether the generation
-/// is the same or moved inside the window (an exclusion swap or a merge moves it, leaving the list
-/// as it was). With `bitbm25.enable_pending_reuse`, after appends, that one and the rows appended
-/// since as a second (R12: while the list's head is the cache's and its base's tail lies on the
-/// list, the delta read from that tail; a delta larger than its base has the base rebuilt over
-/// every row instead).
+/// dropped; otherwise, while its head is the list's, it is dated now. The one built for the list's
+/// head and tail is reused while neither moves (entries are only ever appended between), in both
+/// modes, whether the generation is the same or moved inside the window (an exclusion swap or a
+/// merge moves it, leaving the list as it was). With `bitbm25.enable_pending_reuse`, after
+/// appends, that one and the rows appended since as a second (R12: while the list's head is the
+/// cache's and its base's tail lies on the list, the delta read from that tail; a delta larger
+/// than its base has the base rebuilt over every row instead).
 fn pending_segments(rel: &PgRelation, meta: &crate::page::meta::Meta, desc: &Arc<Descriptor>, capture: Capture, key: Key) -> Vec<Segment> {
     let p = &meta.pending;
     let read = |r: &PendingRef| crate::pending::read_pending_under(rel, r, desc, capture);
@@ -181,7 +181,11 @@ fn pending_segments(rel: &PgRelation, meta: &crate::page::meta::Meta, desc: &Arc
             PENDING_EXPIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return None;
         }
-        e.at = (meta.incarnation, meta.generation);
+        // dated only while its head is the list's, when its positions lie on the list now: a
+        // rebuild that then fails leaves it as it was, its window counting from its last good date
+        if e.head == p.head {
+            e.at = (meta.incarnation, meta.generation);
+        }
         Some((e.head, e.base_tail, e.base.clone(), e.base_rows, e.delta.clone()))
     });
     let mut rows = None;
@@ -414,7 +418,7 @@ pub(crate) fn open_entries(rel: &PgRelation, capture: Capture, desc: Arc<Descrip
     // SAFETY: an open relation's locator.
     let l = unsafe { (*rel.as_ptr()).rd_locator };
     let key = |id: u64| (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), incarnation, id);
-    let parts = entries.iter().map(|e| segment_part(rel, incarnation, capture.blocks, e, &key, Build::WaitForBuilder)).collect();
+    let parts = entries.iter().map(|e| segment_part(rel, &capture, e, &key, Build::WaitForBuilder)).collect();
     let pending = match pending {
         PendingSource::Bytes(b) => vec![segment_from_bytes(b)],
         PendingSource::None | PendingSource::Entries(_) => Vec::new(),
@@ -424,15 +428,18 @@ pub(crate) fn open_entries(rel: &PgRelation, capture: Capture, desc: Arc<Descrip
 }
 
 /// Entry `e`'s segment and exclusion as a part, from the backend's caches or read (and cached).
-fn segment_part(rel: &PgRelation, incarnation: u64, blocks: u32, e: &SegmentEntry, key: &impl Fn(u64) -> Key, how: Build) -> Part {
+/// A page that isn't what its chain says is replay's reuse (40001) when the capture began in
+/// recovery, as on the pending list (R16, C4).
+fn segment_part(rel: &PgRelation, capture: &Capture, e: &SegmentEntry, key: &impl Fn(u64) -> Key, how: Build) -> Part {
+    let blocks = capture.blocks;
     let seg = SEGMENTS.with(|c| c.borrow().get(&key(e.chain.chain_id)).cloned()).unwrap_or_else(|| {
-        let s = cache::ensure(rel, incarnation, blocks, e, how);
+        let s = cache::ensure(rel, capture.incarnation, blocks, capture.began_in_recovery, e, how);
         SEGMENTS.with(|c| c.borrow_mut().insert(key(e.chain.chain_id), s.clone()));
         s
     });
     let ex = e.exclusion.map(|c| {
         EXCLUSIONS.with(|x| x.borrow().get(&key(c.chain_id)).cloned()).unwrap_or_else(|| {
-            let bytes = read_chain(rel, &c, Kind::Exclusion, blocks).unwrap_or_else(|err| stamp_mismatch_error(err));
+            let bytes = read_chain(rel, &c, Kind::Exclusion, blocks).unwrap_or_else(|err| stamp_mismatch_error_in(err, capture.began_in_recovery));
             let ex = seg.exclusion_from_bytes(bytes.as_ref()).unwrap_or_else(|err| crate::diag::raise_engine(err, crate::diag::EngineAt::Other));
             EXCLUSIONS.with(|x| x.borrow_mut().insert(key(c.chain_id), ex.clone()));
             ex
@@ -442,7 +449,7 @@ fn segment_part(rel: &PgRelation, incarnation: u64, blocks: u32, e: &SegmentEntr
 }
 
 fn open(rel: &PgRelation, with_pending: bool, how: Build) -> View {
-    let meta = read_meta(rel);
+    let (meta, capture) = Capture::read(rel);
     let desc = crate::descriptor::read_descriptor(rel, &meta); // refuses another analysis version
     let m = read_manifest(rel, &meta);
     if m.segments.iter().any(|e| !bitbm25::SEGMENT_FORMATS.contains(&e.format_version)) {
@@ -451,8 +458,7 @@ fn open(rel: &PgRelation, with_pending: bool, how: Build) -> View {
     // SAFETY: an open relation's locator.
     let l = unsafe { (*rel.as_ptr()).rd_locator };
     let key = |id: u64| (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), meta.incarnation, id);
-    let capture = Capture::of(&meta);
-    let parts: Vec<Part> = m.segments.iter().map(|e| segment_part(rel, meta.incarnation, meta.blocks, e, &key, how)).collect();
+    let parts: Vec<Part> = m.segments.iter().map(|e| segment_part(rel, &capture, e, &key, how)).collect();
     // forget what this index no longer uses
     let live: std::collections::HashSet<u64> = m.segments.iter().flat_map(|e| [Some(e.chain.chain_id), e.exclusion.map(|c| c.chain_id)]).flatten().collect();
     let mine = |k: &Key| (k.0, k.1, k.2) == (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32());

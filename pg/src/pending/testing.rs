@@ -6,8 +6,8 @@ use super::*;
 /// The index's pending rows as the metapage gives them now (tests).
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) fn pending_rows(index: &PgRelation) -> Vec<PendingRow> {
-    let meta = read_meta(index);
-    read_pending_under(index, &meta.pending, &crate::descriptor::read_descriptor(index, &meta), Capture::of(&meta))
+    let (meta, capture) = Capture::read(index);
+    read_pending_under(index, &meta.pending, &crate::descriptor::read_descriptor(index, &meta), capture)
 }
 
 /// A record's head, as the list holds it (tests: `heads`).

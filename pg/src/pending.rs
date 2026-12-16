@@ -149,7 +149,7 @@ impl PendingRow {
 
 /// The view's metapage as it was read (write-path R16): what every full build of the pending rows
 /// decodes under. `blocks` bounds every walk; `began_in_recovery` is whether the reading began
-/// during recovery (a parallel worker captures its own).
+/// during recovery (a parallel participant's is its leader's or its own).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Capture {
     pub(crate) incarnation: u64,
@@ -159,10 +159,14 @@ pub(crate) struct Capture {
 }
 
 impl Capture {
-    pub(crate) fn of(meta: &Meta) -> Capture {
+    /// The metapage and its capture. The recovery state is read first: promotion is one-way, so a
+    /// metapage read during recovery is never captured as read after it.
+    pub(crate) fn read(rel: &PgRelation) -> (Meta, Capture) {
         // SAFETY: a plain read of the recovery state.
         let began_in_recovery = unsafe { pg_sys::RecoveryInProgress() };
-        Capture { incarnation: meta.incarnation, generation: meta.generation, blocks: meta.blocks, began_in_recovery }
+        let meta = read_meta(rel);
+        let capture = Capture { incarnation: meta.incarnation, generation: meta.generation, blocks: meta.blocks, began_in_recovery };
+        (meta, capture)
     }
 }
 
@@ -557,8 +561,8 @@ struct Scanned {
 pub(crate) static SCAN_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Every page the list between `r`'s head and tail is on: its own pages, the tail's too, and each
-/// long body's chain (no walk reads at or past `blocks`; tests and `measure_page_accounting`).
-#[cfg(feature = "measure")]
+/// long body's chain (no walk reads at or past `blocks`; `page_accounting`).
+#[cfg(any(test, feature = "measure"))]
 pub(crate) fn pages(index: &PgRelation, r: &PendingRef, blocks: u32) -> Vec<pg_sys::BlockNumber> {
     let s = scan(index, r, blocks, false);
     let mut pages = s.pages;

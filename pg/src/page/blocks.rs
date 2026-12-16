@@ -148,7 +148,7 @@ pub(crate) fn check_tail(page: &[u8; BLCKSZ], meta: &Meta) -> Result<(), ReadErr
 /// holding a pending endpoint, a page of the manifest's own chain or a live chain's first page;
 /// in-flight runs pairwise disjoint, as retired runs are, and disjoint from the retired ones. These
 /// are run-level facts only: that every page has exactly one owner (no chain page leaked, none in
-/// two chains or in a run) is checked nowhere yet but by the test-only `test_page_accounting`; a
+/// two chains or in a run) is checked nowhere yet but by `page_accounting` (test and measurement builds only); a
 /// pass in `verify` is a follow-on (it needs a lock or retry that keeps writers from moving pages
 /// between its reads).
 pub(crate) fn check_runs(meta: &Meta, m: &Manifest, manifest_pages: &Runs) -> Result<(), ReadError> {
@@ -178,6 +178,55 @@ pub(crate) fn check_runs(meta: &Meta, m: &Manifest, manifest_pages: &Runs) -> Re
         return bad("a page in use is listed free or retired");
     }
     Ok(())
+}
+
+/// Every block of `rel` by where it is (test and measurement builds: `test_page_accounting`,
+/// `measure_page_accounting`): (reachable from the structures, free, retired, claimed by
+/// a writer and not reachable, none of those). Panics if a block is in two structures, in one
+/// and free (unless a claim holds it), or retired and in use or free.
+#[cfg(any(test, feature = "measure"))]
+pub(crate) fn page_accounting(rel: &PgRelation) -> (i64, i64, i64, i64, i64) {
+    use crate::page::manifest::chain_pages;
+    let meta = crate::page::meta::read_meta(rel);
+    let m = crate::page::manifest::read_manifest(rel, &meta);
+    // SAFETY: an open relation's main fork.
+    let blocks = unsafe { pg_sys::RelationGetNumberOfBlocksInFork(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM) } as usize;
+    const REACHABLE: u8 = 1;
+    const FREE: u8 = 2;
+    const RETIRED: u8 = 4;
+    const CLAIMED: u8 = 8;
+    let mut state = vec![0u8; blocks];
+    let mut mark = |p: u32, what: u8| {
+        let s = state.get_mut(p as usize).unwrap_or_else(|| panic!("block {p} is past the file's {blocks} blocks"));
+        assert!(what != REACHABLE || *s & REACHABLE == 0, "block {p} is in two structures");
+        *s |= what;
+    };
+    mark(0, REACHABLE);
+    let mut chains = vec![(meta.manifest, Kind::Manifest), (meta.schema, Kind::Schema)];
+    chains.extend(m.segments.iter().flat_map(|s| [Some((s.chain, Kind::Segment)), s.exclusion.map(|e| (e, Kind::Exclusion))]).flatten());
+    for (chain, kind) in chains.into_iter().filter(|c| c.0.pages > 0) {
+        chain_pages(rel, &chain, kind, meta.blocks).into_iter().for_each(|p| mark(p, REACHABLE));
+    }
+    crate::pending::pages(rel, &meta.pending, meta.blocks).into_iter().for_each(|p| mark(p, REACHABLE));
+    m.free.pages().for_each(|p| mark(p, FREE));
+    m.retired.iter().flat_map(|r| r.pages.pages()).for_each(|p| mark(p, RETIRED));
+    meta.in_flight.iter().flat_map(|c| c.pages.pages()).for_each(|p| mark(p, CLAIMED));
+    let count = |f: &dyn Fn(u8) -> bool| state.iter().filter(|&&s| f(s)).count() as i64;
+    for (p, &s) in state.iter().enumerate() {
+        // (a free page a claim holds is the claim's; one the pending list took is in use)
+        assert!(s & REACHABLE == 0 || s & RETIRED == 0, "block {p} is in use and retired");
+        assert!(s & REACHABLE == 0 || s & FREE == 0 || s & CLAIMED != 0, "block {p} is in use and free");
+        assert!(s & RETIRED == 0 || s & FREE == 0, "block {p} is retired and free");
+    }
+    // blocks past the recorded size were extended and never handed out: the next extension's
+    let spare = (meta.blocks as usize..blocks).filter(|&p| state[p] == 0).count() as i64;
+    (
+        count(&|s| s & REACHABLE != 0),
+        count(&|s| s & (REACHABLE | CLAIMED) == 0 && s & FREE != 0) + spare,
+        count(&|s| s & RETIRED != 0),
+        count(&|s| s & CLAIMED != 0 && s & REACHABLE == 0),
+        count(&|s| s == 0) - spare,
+    )
 }
 
 /// The union of these sets of runs if they are pairwise apart (each already sorted and inside the

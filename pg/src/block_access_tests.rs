@@ -6,7 +6,7 @@ mod tests {
     use pgrx::prelude::*;
 
     use crate::diag_tests::tests::fields;
-    use crate::test_helpers::flush_all;
+    use crate::test_helpers::{exclusion_swap, flush_all};
     use crate::testing::{manifest_of, meta_of, open_named};
     use crate::write_path_tests::tests::{bodies, corrupted, segment_sha, verify, BIG};
 
@@ -270,6 +270,44 @@ mod tests {
         let p = meta_of("c_idx").pending;
         assert!(p.head == p.tail && p.tail.block != 0 && (p.rows, p.bytes) == (0, 5), "{p:?}");
         corrupted("INSERT INTO c VALUES (-3, 'w3 small')");
+    }
+
+    /// A segment or exclusion page that isn't what its chain says, read under a capture that began
+    /// in recovery, is replay's reuse (40001) as on the pending list; under one made on a primary
+    /// it is corruption (R16, C4: a standby query that spans a promotion is told to retry, not to
+    /// REINDEX). Read with nothing cached: no mapping, no cache file.
+    #[pg_test]
+    fn segment_reads_use_the_capture() {
+        use crate::page::manifest::chain_pages;
+        use crate::page::stamp::Kind;
+        chained();
+        exclusion_swap("c_idx", "c");
+        let rel = open_named("c_idx");
+        let meta = meta_of("c_idx");
+        let entries = manifest_of("c_idx").segments;
+        let (seg, ex) = (entries[0].chain, entries[0].exclusion.expect("an exclusion chain"));
+        let desc = crate::descriptor::read_descriptor(&rel, &meta);
+        let read = |began_in_recovery: bool| {
+            crate::view::forget(&rel);
+            let _ = std::fs::remove_file(crate::cache::segment_path(&rel, meta.incarnation, &entries[0]));
+            let capture = crate::pending::Capture { incarnation: meta.incarnation, generation: meta.generation, blocks: meta.blocks, began_in_recovery };
+            crate::diag::catching(|| drop(crate::view::open_entries(&rel, capture, desc.clone(), entries.clone(), crate::view::PendingSource::None)))
+        };
+        let refused = |began: bool, want: &str, what: &str| {
+            let e = read(began).expect_err(what);
+            assert!(e.contains(want), "{what}, began in recovery {began}: {e}");
+        };
+        assert_eq!(read(true), Ok(()), "intact");
+        let pages = chain_pages(&rel, &seg, Kind::Segment, meta.blocks);
+        corrupt_link("c_idx", seg.chain_id, 0, 0);
+        refused(true, "retry", "segment");
+        refused(false, "corrupt", "segment");
+        corrupt_link("c_idx", seg.chain_id, 0, pages[1]);
+        corrupt_link("c_idx", ex.chain_id, ex.pages - 1, pages[0]);
+        refused(true, "retry", "exclusion");
+        refused(false, "corrupt", "exclusion");
+        corrupt_link("c_idx", ex.chain_id, ex.pages - 1, pg_sys::InvalidBlockNumber);
+        assert_eq!(read(false), Ok(()), "restored");
     }
 
     /// Two in-flight claims holding the same pages (task 2 review): the runs check refuses them,

@@ -8,7 +8,7 @@ pub(crate) mod tests {
     use pgrx::prelude::*;
 
     use crate::diag_tests::tests::fields;
-    use crate::test_helpers::{bulk_delete, cleanup, entropy_text, flush_all, pd_batch, pd_table, reference_ok, rows, twin_bits, twin_tables};
+    use crate::test_helpers::{bulk_delete, cleanup, entropy_text, exclusion_swap, flush_all, pd_batch, pd_table, reference_check, reference_ok, row_ids, rows, twin_bits, twin_tables};
     use crate::testing::{manifest_of, meta_of, open_named};
 
     pub(crate) const BIG: &str = "max_mutable_segment_size = 67108864";
@@ -823,25 +823,10 @@ pub(crate) mod tests {
         v.iter().map(String::as_str).collect()
     }
 
-    fn check(index: &str, q: &str) -> String {
-        Spi::get_one::<String>(&format!("SELECT bitbm25.test_reference_check('{index}'::regclass, {})", pgrx::spi::quote_literal(q))).unwrap().unwrap()
-    }
-
     /// The smallest generation advance R16's window expires at for `index`'s blocks now:
     /// (n + 1) × blocks ≥ 2^31.
     fn first_expiring_age(index: &str) -> u64 {
         (1u64 << 31).div_ceil(meta_of(index).blocks as u64) - 1
-    }
-
-    /// An exclusion swap of rows 1 to 5 of `table` from `index`'s first segment
-    /// (`test_exclusion_swap`): the generation moves, the pending endpoints don't.
-    fn exclusion_swap(index: &str, table: &str) {
-        let chain = manifest_of(index).segments[0].chain.chain_id;
-        let ids: Vec<i64> = Spi::connect(|c| {
-            c.select(&format!("SELECT ((ctid::text::point)[0]::bigint << 16) | (ctid::text::point)[1]::bigint FROM {table} WHERE id <= 5"), None, &[]).unwrap().map(|r| r.get::<i64>(1).unwrap().unwrap()).collect()
-        });
-        let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-        Spi::run(&format!("SELECT bitbm25.test_exclusion_swap('{index}'::regclass, {chain}, ARRAY[{list}]::int8[])")).unwrap();
     }
 
     /// Preservation: a list nothing appends to is built once, whatever the switch; an append is
@@ -947,45 +932,89 @@ pub(crate) mod tests {
         reference_ok("pd_idx", &refs(&queries));
     }
 
+    /// A rebuild that fails leaves the cache as it was: R16's window still counts from the last
+    /// time its head was the list's, so a query past that window drops it (review: dated before
+    /// its head was compared, failed rebuilds could carry stale positions past the window).
+    #[pg_test]
+    fn failed_rebuild_keeps_the_window() {
+        pd_table();
+        pd_batch(1001);
+        pd_query(0);
+        let g0 = meta_of("pd_idx").generation;
+        flush_all("pd_idx");
+        pd_batch(1051);
+        let advance = |k: u64| Spi::run(&format!("SELECT bitbm25.test_advance_generation('pd_idx'::regclass, {k})")).unwrap();
+        let n = first_expiring_age("pd_idx");
+        advance(n - 1 - (meta_of("pd_idx").generation - g0));
+        // the head moved: a rebuild, refused (rows of three terms over a limit of one)
+        Spi::run("SET bitbm25.test_position_limit = 1").unwrap();
+        let f = fields("SELECT id FROM pd WHERE body ==> 'w1 OR z1' ORDER BY bitbm25.score(ctid) DESC LIMIT 10");
+        Spi::run("RESET bitbm25.test_position_limit").unwrap();
+        assert_eq!(f[0], "54000", "the rebuild failed: {f:?}");
+        advance(1);
+        let (before, e) = (builds(), expired());
+        pd_query(2);
+        assert_eq!((built_since(before), expired() - e), ((1, 0), 1), "age {n} from the last good date expires");
+        reference_ok("pd_idx", &refs(&pd_queries()));
+    }
+
     /// Ordinals that wrap past u32::MAX: every batch exact, and with reuse the delta built across
-    /// the wrap (W0's unwrapped comparison rebuilt the whole list there).
+    /// the wrap, whether it falls between the head and the base's tail (the list renumbered to
+    /// 2^32 - 3) or between the base's tail and the list's (renumbered so the first batch ends on
+    /// 2^32 - 1, as a twin list measures it). W0's unwrapped comparison rebuilt the whole list at
+    /// either.
     #[pg_test]
     fn endpoint_cache_across_wrap() {
-        Spi::run(&format!(
-            "CREATE TABLE wr (id int, body text);
-             CREATE INDEX wr_idx ON wr USING bitbm25 (body) WITH (tokenizer = 'whitespace', {BIG});
-             INSERT INTO wr VALUES (0, 'w0 seed')"
-        ))
-        .unwrap();
-        flush_all("wr_idx");
-        let p = meta_of("wr_idx").pending;
-        assert!(p.head == p.tail && p.tail.block != 0, "a used, empty list: {p:?}");
-        Spi::run("SELECT bitbm25.test_set_pending_ordinal('wr_idx'::regclass, 4294967293)").unwrap();
-        let p = meta_of("wr_idx").pending;
-        assert_eq!((p.head.ordinal, p.tail.ordinal), (4294967293, 4294967293));
-        let queries = (0..20).map(|k| format!("w{} OR z{}", k * 5, k % 7)).collect::<Vec<_>>();
-        // forty rows of about 250 bytes: more than a page each batch
-        let batch = |from: i32| {
-            Spi::run(&format!("INSERT INTO wr SELECT g, 'w' || g % 100 || ' w' || g * 3 % 100 || ' z' || g % 7 || ' ' || repeat('pad' || g % 13 || ' ', 40) FROM generate_series({from}, {}) g", from + 39)).unwrap();
+        let wrap_table = |t: &str| {
+            Spi::run(&format!(
+                "CREATE TABLE {t} (id int, body text);
+                 CREATE INDEX {t}_idx ON {t} USING bitbm25 (body) WITH (tokenizer = 'whitespace', {BIG});
+                 INSERT INTO {t} VALUES (0, 'w0 seed')"
+            ))
+            .unwrap();
+            flush_all(&format!("{t}_idx"));
+            let p = meta_of(&format!("{t}_idx")).pending;
+            assert!(p.head == p.tail && p.tail.block != 0, "a used, empty list: {p:?}");
         };
-        Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
-        let mut seen = Vec::new();
-        for b in 0..4 {
-            let was = meta_of("wr_idx").pending.tail;
-            batch(1 + 40 * b);
-            assert_ne!(meta_of("wr_idx").pending.tail.ordinal, was.ordinal, "batch {b} crosses a page");
-            let before = builds();
-            reference_ok("wr_idx", &refs(&queries));
-            seen.push(built_since(before));
-        }
-        let p = meta_of("wr_idx").pending;
-        assert!(p.tail.ordinal < p.head.ordinal, "the ordinals wrapped: {p:?}");
-        assert_eq!(seen, [(1, 0), (0, 1), (1, 0), (0, 1)], "the base, a delta, the base, a delta across the wrap");
-        flush_all("wr_idx");
-        Spi::run("SET bitbm25.enable_pending_reuse = off").unwrap();
-        for b in 4..8 {
-            batch(1 + 40 * b);
-            reference_ok("wr_idx", &refs(&queries));
+        // forty rows of about 250 bytes: more than a page each batch
+        let batch = |t: &str, from: i32| {
+            Spi::run(&format!("INSERT INTO {t} SELECT g, 'w' || g % 100 || ' w' || g * 3 % 100 || ' z' || g % 7 || ' ' || repeat('pad' || g % 13 || ' ', 40) FROM generate_series({from}, {}) g", from + 39)).unwrap();
+        };
+        let queries = (0..20).map(|k| format!("w{} OR z{}", k * 5, k % 7)).collect::<Vec<_>>();
+        wrap_table("wt");
+        let first = meta_of("wt_idx").pending.tail.ordinal;
+        batch("wt", 1);
+        let step = meta_of("wt_idx").pending.tail.ordinal - first;
+        for (t, start) in [("wr", u32::MAX - 2), ("wq", u32::MAX - step)] {
+            let index = format!("{t}_idx");
+            wrap_table(t);
+            Spi::run(&format!("SELECT bitbm25.test_set_pending_ordinal('{index}'::regclass, {start})")).unwrap();
+            let p = meta_of(&index).pending;
+            assert_eq!((p.head.ordinal, p.tail.ordinal), (start, start));
+            Spi::run("SET bitbm25.enable_pending_reuse = on").unwrap();
+            let mut seen = Vec::new();
+            let mut tails = Vec::new();
+            for b in 0..4 {
+                let was = meta_of(&index).pending.tail;
+                batch(t, 1 + 40 * b);
+                tails.push(meta_of(&index).pending.tail.ordinal);
+                assert_ne!(tails[b as usize], was.ordinal, "{t}: batch {b} crosses a page");
+                let before = builds();
+                reference_ok(&index, &refs(&queries));
+                seen.push(built_since(before));
+            }
+            let p = meta_of(&index).pending;
+            assert!(p.tail.ordinal < p.head.ordinal, "{t}: the ordinals wrapped: {p:?}");
+            assert_eq!(seen, [(1, 0), (0, 1), (1, 0), (0, 1)], "{t}: the base, a delta, the base, a delta; tails {tails:?}");
+            if t == "wq" {
+                assert_eq!((tails[0], tails[1] < tails[0]), (u32::MAX, true), "the first delta spans the wrap: {tails:?}");
+            }
+            flush_all(&index);
+            Spi::run("SET bitbm25.enable_pending_reuse = off").unwrap();
+            for b in 4..8 {
+                batch(t, 1 + 40 * b);
+                reference_ok(&index, &refs(&queries));
+            }
         }
     }
 
@@ -994,9 +1023,10 @@ pub(crate) mod tests {
     fn reference_check_detects_difference() {
         pd_table();
         pd_batch(1001); // row 1001, 'w1 w3 z0', first on the list
-        assert!(check("pd_idx", "w1").starts_with("ok "), "{}", check("pd_idx", "w1"));
+        let r = reference_check("pd_idx", "w1");
+        assert!(r.starts_with("ok "), "{r}");
         Spi::run("SET bitbm25.test_reference_leave_one_out = on").unwrap();
-        let r = check("pd_idx", "w1");
+        let r = reference_check("pd_idx", "w1");
         assert!(!r.starts_with("ok"), "leaving a row out is a difference: {r}");
         Spi::run("RESET bitbm25.test_reference_leave_one_out").unwrap();
     }
@@ -1070,9 +1100,7 @@ pub(crate) mod tests {
         assert_eq!(g[1], meta_of("pd_idx").generation);
         // VACUUM's: its flush, then its exclusions
         pd_batch(1151);
-        let dead: std::collections::HashSet<u64> = Spi::connect(|c| {
-            c.select("SELECT ((ctid::text::point)[0]::bigint << 16) | (ctid::text::point)[1]::bigint FROM pd WHERE id <= 5", None, &[]).unwrap().map(|r| r.get::<i64>(1).unwrap().unwrap() as u64).collect()
-        });
+        let dead: std::collections::HashSet<u64> = row_ids("pd", "id <= 5").into_iter().collect();
         let lines = swap_lines(|| {
             bulk_delete("pd_idx", &dead);
         });
@@ -1128,8 +1156,11 @@ pub(crate) mod tests {
         assert_eq!(after[0].unwrap() - before[0].unwrap(), 1, "{after:?}");
         assert_eq!(after[1], before[1]);
         assert_eq!((after[2], after[3], after[4]), (None, None, None), "Task 4's columns");
-        assert_eq!(after[5].unwrap(), expired() as i64);
         assert!(after[6].unwrap() > before[6].unwrap(), "the build's time: {before:?} → {after:?}");
+        // an idle cache past R16's window, counted as it is dropped
+        Spi::run(&format!("SELECT bitbm25.test_advance_generation('pd_idx'::regclass, {})", first_expiring_age("pd_idx"))).unwrap();
+        pd_query(1);
+        assert_eq!(counters()[5].unwrap() - after[5].unwrap(), 1, "one cache expired");
         // the heap scope: open at live, its peak above it once a build allocates
         let (live, peak) = two("SELECT live, peak FROM bitbm25.measure_heap_scope(true)");
         assert_eq!(live, peak);
@@ -1158,11 +1189,21 @@ pub(crate) mod tests {
         let (w1, f1, us1) = waits();
         assert_eq!((w1.unwrap() - w0.unwrap(), f1.unwrap() - f0.unwrap()), (0, 1), "one flush, no wait");
         assert!(us1.unwrap() > us0.unwrap(), "the flush timed");
-        // the structure lock held and given back
+        // the structure lock held and given back, as pg_locks shows this backend's (a held one is seen)
+        let held = || one("SELECT count(*) FROM pg_locks WHERE locktype = 'page' AND relation = 'pd_idx'::regclass AND page = 0 AND pid = pg_backend_pid()");
+        let pd_rel = open_named("pd_idx");
+        let guard = crate::page::manifest::structure_lock(&pd_rel, true).expect("waited for");
+        assert_eq!(held(), 1, "a held structure lock is seen");
+        drop(guard);
         let released = Spi::get_one::<f64>("SELECT bitbm25.measure_hold_structure_lock('pd_idx'::regclass, 7, 2)").unwrap().unwrap();
         let now = Spi::get_one::<f64>("SELECT extract(epoch FROM clock_timestamp())::float8").unwrap().unwrap();
         assert!(released > 0.0 && released <= now, "{released} {now}");
-        assert!(crate::page::manifest::structure_lock(&open_named("pd_idx"), false).is_some(), "released");
+        assert_eq!(held(), 0, "given back");
+        // only a superuser may hold it
+        Spi::run("CREATE ROLE hold_probe; GRANT USAGE ON SCHEMA bitbm25 TO hold_probe; SET ROLE hold_probe").unwrap();
+        let f = fields("SELECT bitbm25.measure_hold_structure_lock('pd_idx'::regclass, 7, 0)");
+        Spi::run("RESET ROLE").unwrap();
+        assert_eq!(f[0], "42501", "{f:?}");
         // scratch: a VACUUM merge's files counted, then nothing
         one("SELECT bitbm25.measure_scratch_peak()");
         Spi::run("CREATE TABLE sc (id int, body text); CREATE INDEX sc_idx ON sc USING bitbm25 (body) WITH (tokenizer = 'whitespace', target_segment_count = 1)").unwrap();

@@ -1,7 +1,8 @@
 //! Read-only observers for measurement builds (feature `measure`; write-path R30): the SQL
 //! functions `bitbm25.measure_*`, the setting `bitbm25.trace_swaps`, and a counting global
 //! allocator. Test builds (`pg_test`, `injection_points`) have them too; release builds have none
-//! of it. Nothing here changes an index: `measure_hold_structure_lock` only holds a lock.
+//! of it. Nothing here changes an index: `measure_hold_structure_lock` only holds a lock (and only
+//! a superuser may call it).
 
 #[cfg(not(test))]
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -176,54 +177,6 @@ fn lsn_text(lsn: u64) -> String {
     format!("{:X}/{:08X}", lsn >> 32, lsn as u32)
 }
 
-/// Every block of `rel` by where it is: (reachable from the structures, free, retired, claimed by
-/// a writer and not reachable, none of those). Panics if a block is in two structures, in one
-/// and free (unless a claim holds it), or retired and in use or free.
-pub(crate) fn page_accounting(rel: &PgRelation) -> (i64, i64, i64, i64, i64) {
-    use crate::page::manifest::chain_pages;
-    use crate::page::stamp::Kind;
-    let meta = crate::page::meta::read_meta(rel);
-    let m = crate::page::manifest::read_manifest(rel, &meta);
-    // SAFETY: an open relation's main fork.
-    let blocks = unsafe { pg_sys::RelationGetNumberOfBlocksInFork(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM) } as usize;
-    const REACHABLE: u8 = 1;
-    const FREE: u8 = 2;
-    const RETIRED: u8 = 4;
-    const CLAIMED: u8 = 8;
-    let mut state = vec![0u8; blocks];
-    let mut mark = |p: u32, what: u8| {
-        let s = state.get_mut(p as usize).unwrap_or_else(|| panic!("block {p} is past the file's {blocks} blocks"));
-        assert!(what != REACHABLE || *s & REACHABLE == 0, "block {p} is in two structures");
-        *s |= what;
-    };
-    mark(0, REACHABLE);
-    let mut chains = vec![(meta.manifest, Kind::Manifest), (meta.schema, Kind::Schema)];
-    chains.extend(m.segments.iter().flat_map(|s| [Some((s.chain, Kind::Segment)), s.exclusion.map(|e| (e, Kind::Exclusion))]).flatten());
-    for (chain, kind) in chains.into_iter().filter(|c| c.0.pages > 0) {
-        chain_pages(rel, &chain, kind, meta.blocks).into_iter().for_each(|p| mark(p, REACHABLE));
-    }
-    crate::pending::pages(rel, &meta.pending, meta.blocks).into_iter().for_each(|p| mark(p, REACHABLE));
-    m.free.pages().for_each(|p| mark(p, FREE));
-    m.retired.iter().flat_map(|r| r.pages.pages()).for_each(|p| mark(p, RETIRED));
-    meta.in_flight.iter().flat_map(|c| c.pages.pages()).for_each(|p| mark(p, CLAIMED));
-    let count = |f: &dyn Fn(u8) -> bool| state.iter().filter(|&&s| f(s)).count() as i64;
-    for (p, &s) in state.iter().enumerate() {
-        // (a free page a claim holds is the claim's; one the pending list took is in use)
-        assert!(s & REACHABLE == 0 || s & RETIRED == 0, "block {p} is in use and retired");
-        assert!(s & REACHABLE == 0 || s & FREE == 0 || s & CLAIMED != 0, "block {p} is in use and free");
-        assert!(s & RETIRED == 0 || s & FREE == 0, "block {p} is retired and free");
-    }
-    // blocks past the recorded size were extended and never handed out: the next extension's
-    let spare = (meta.blocks as usize..blocks).filter(|&p| state[p] == 0).count() as i64;
-    (
-        count(&|s| s & REACHABLE != 0),
-        count(&|s| s & (REACHABLE | CLAIMED) == 0 && s & FREE != 0) + spare,
-        count(&|s| s & RETIRED != 0),
-        count(&|s| s & CLAIMED != 0 && s & REACHABLE == 0),
-        count(&|s| s == 0) - spare,
-    )
-}
-
 #[pg_schema]
 mod bitbm25 {
     use super::*;
@@ -297,7 +250,7 @@ mod bitbm25 {
     /// Where every block of the index is (`test_page_accounting`'s columns; measurement builds).
     #[pg_extern(volatile, parallel_restricted)]
     fn measure_page_accounting(index: PgRelation) -> TableIterator<'static, (name!(reachable, i64), name!(free, i64), name!(retired, i64), name!(in_flight, i64), name!(unaccounted, i64))> {
-        TableIterator::once(page_accounting(&crate::am::open_bitbm25_index(index.oid())))
+        TableIterator::once(crate::page::blocks::page_accounting(&crate::am::open_bitbm25_index(index.oid())))
     }
 
     /// The metapage's generation and the manifest's segments, opening no segment (measurement
@@ -328,9 +281,16 @@ mod bitbm25 {
     /// Takes the index's structure lock, waits for the advisory lock `signal_key` (which the
     /// caller's driver holds), releases the structure lock, then takes and releases it
     /// `reacquire` times, holding it 1 ms each. Returns when it released it first, in seconds
-    /// since the Unix epoch. Changes no data (measurement builds).
+    /// since the Unix epoch. Changes no data; only a superuser may call it, since it can keep
+    /// every writer of the index waiting (measurement builds).
     #[pg_extern(volatile, parallel_unsafe)]
     fn measure_hold_structure_lock(index: PgRelation, signal_key: i64, reacquire: i32) -> f64 {
+        // SAFETY: reads the session's role.
+        if !unsafe { pg_sys::superuser() } {
+            crate::diag::Diag::new("permission-denied", PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE, "bitbm25.measure_hold_structure_lock holds an index's structure lock: only a superuser may call it")
+                .hint("Call it as a superuser (measurement builds only).")
+                .raise();
+        }
         let rel = crate::am::open_bitbm25_index(index.oid());
         let guard = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
         Spi::run(&format!("SELECT pg_advisory_lock({signal_key})")).unwrap_or_else(|e| panic!("{e}"));

@@ -94,9 +94,27 @@ pub(crate) fn pd_equals_fresh() {
 /// the descriptor and metapage it captured. Panics with the first difference.
 pub(crate) fn reference_ok(index: &str, queries: &[&str]) {
     for q in queries {
-        let r = Spi::get_one::<String>(&format!("SELECT bitbm25.test_reference_check('{index}'::regclass, {})", pgrx::spi::quote_literal(q))).unwrap().unwrap();
+        let r = reference_check(index, q);
         assert!(r == "ok" || r.starts_with("ok "), "{index}, {q:?}: {r}");
     }
+}
+
+/// `bitbm25.test_reference_check(index, q)`: 'ok <answer>' or the first difference.
+pub(crate) fn reference_check(index: &str, q: &str) -> String {
+    Spi::get_one::<String>(&format!("SELECT bitbm25.test_reference_check('{index}'::regclass, {})", pgrx::spi::quote_literal(q))).unwrap().unwrap()
+}
+
+/// The engine ids (`ids::pack`) of `table`'s rows where `filter`.
+pub(crate) fn row_ids(table: &str, filter: &str) -> Vec<u64> {
+    Spi::connect(|c| c.select(&format!("SELECT ctid FROM {table} WHERE {filter}"), None, &[]).unwrap().map(|r| crate::ids::pack(r.get::<pg_sys::ItemPointerData>(1).unwrap().unwrap())).collect())
+}
+
+/// An exclusion swap of rows 1 to 5 of `table` from `index`'s first segment
+/// (`test_exclusion_swap`): the generation moves, the pending endpoints don't.
+pub(crate) fn exclusion_swap(index: &str, table: &str) {
+    let chain = crate::testing::manifest_of(index).segments[0].chain.chain_id;
+    let list = row_ids(table, "id <= 5").iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+    Spi::run(&format!("SELECT bitbm25.test_exclusion_swap('{index}'::regclass, {chain}, ARRAY[{list}]::int8[])")).unwrap();
 }
 
 /// `bytes` bytes of words that hardly repeat (`bitbm25.test_entropy_text`).
