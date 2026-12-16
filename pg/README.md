@@ -370,17 +370,18 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   jsonb path waits to publish it. Both wait for the index's structure lock, which VACUUM holds
   while it excludes dead rows, without joining Postgres's lock queue: the insert tries the lock,
   and while another backend holds it, sleeps on its latch (1 ms, doubling to 10 ms) and tries
-  again, as VACUUM's own heap truncation polls for its lock. So an insert never has the deadlock
-  check cancel an autovacuum worker. The wait shows in `pg_stat_activity` as wait event
-  `Bitbm25StructureLock` (type `Extension`), not in `pg_locks`. A cancel or `statement_timeout`
-  ends it; `lock_timeout` does not apply. Each sleep is at most 10 ms plus however late the
+  again, as VACUUM's own heap truncation polls for its lock. So neither wait has the deadlock
+  check cancel an autovacuum worker (the next item says which waits still can). The wait shows in
+  `pg_stat_activity` as wait event `Bitbm25StructureLock` (type `Extension`), not in `pg_locks`.
+  A cancel, `statement_timeout` or `transaction_timeout` ends it; `lock_timeout` does not apply.
+  Each sleep is at most 10 ms plus however late the
   system wakes the backend, and the waiter has no place in a queue: each time the lock is
   released, another backend can take it first, any number of times.
 - That covers the extension's own locks: the structure lock, and a cache file's builder lock,
   which a VACUUM never takes. Postgres's own locks still queue: while VACUUM truncates empty pages
   off the end of the table it holds an `AccessExclusiveLock` on it, and an INSERT waits for that
-  in the lock queue before the index sees the row. `vacuum_truncate = off` on the table avoids
-  it.
+  in the lock queue before the index sees the row, where its deadlock check can cancel the
+  VACUUM if an autovacuum worker runs it. `vacuum_truncate = off` on the table avoids it.
 - Each pending row is one record: its text and covered values, or under `pending_analyzed` its
   analyzed terms and covered values. A list can hold both kinds, so changing the option needs no
   rebuild. A record's body holds at most 2^31 - 1 bytes; a row whose record would be longer is

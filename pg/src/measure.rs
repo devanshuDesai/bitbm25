@@ -19,21 +19,49 @@ use crate::page::manifest::Delta;
 pub(crate) static PREFLIGHT_CHECKED: AtomicU64 = AtomicU64::new(0);
 /// Microseconds spent building pending rows into segments (`view::build_pending`).
 pub(crate) static BUILD_US: AtomicU64 = AtomicU64::new(0);
-/// An inserter's waits for the structure lock by path (`Waiter`: past four times the threshold, or
-/// to publish new jsonb paths), each from its first failed try to the lock taken (or the wait's
-/// end), and their polls; its flushes and theirs (lock held through the directory sync).
-/// Cumulative in the process.
-static WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-static WAIT_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// An inserter's waits for the structure lock, each from its first failed try to the lock taken
+/// (or the wait's end), their microseconds and polls, in all and by path (`PathWaits`); its flushes
+/// and theirs (lock held through the directory sync). Cumulative in the process.
+static WAITS: AtomicU64 = AtomicU64::new(0);
+static WAIT_US: AtomicU64 = AtomicU64::new(0);
 static POLLS: AtomicU64 = AtomicU64::new(0);
 static FLUSHES: AtomicU64 = AtomicU64::new(0);
 static FLUSH_US: AtomicU64 = AtomicU64::new(0);
 
+/// One path's waits and their microseconds.
+struct PathWaits {
+    waits: AtomicU64,
+    us: AtomicU64,
+}
+
+impl PathWaits {
+    const fn new() -> PathWaits {
+        PathWaits { waits: AtomicU64::new(0), us: AtomicU64::new(0) }
+    }
+}
+
+static THRESHOLD_WAITS: PathWaits = PathWaits::new();
+static EXTEND_WAITS: PathWaits = PathWaits::new();
+
+/// `path`'s counters. The match is exhaustive and nothing is indexed, so a new `Waiter` variant
+/// doesn't compile until it has counters of its own: a wait's count, which runs as a cancel
+/// unwinds through it, can't panic.
+fn path_waits(path: crate::page::manifest::Waiter) -> &'static PathWaits {
+    use crate::page::manifest::Waiter;
+    match path {
+        Waiter::Threshold => &THRESHOLD_WAITS,
+        Waiter::Extend => &EXTEND_WAITS,
+    }
+}
+
 /// One wait for the structure lock ended (`manifest::structure_lock_polling`).
 pub(crate) fn waited(path: crate::page::manifest::Waiter, us: u64, polls: u64) {
-    WAITS[path as usize].fetch_add(1, Relaxed);
-    WAIT_US[path as usize].fetch_add(us, Relaxed);
+    WAITS.fetch_add(1, Relaxed);
+    WAIT_US.fetch_add(us, Relaxed);
     POLLS.fetch_add(polls, Relaxed);
+    let p = path_waits(path);
+    p.waits.fetch_add(1, Relaxed);
+    p.us.fetch_add(us, Relaxed);
 }
 
 pub(crate) fn flushed(d: Duration) {
@@ -411,19 +439,17 @@ mod bitbm25 {
             name!(extend_us, i64),
         ),
     > {
-        use crate::page::manifest::Waiter::{Extend, Threshold};
         let n = |a: &AtomicU64| a.load(Relaxed) as i64;
-        let sum = |a: &[AtomicU64; 2]| a.iter().map(|x| x.load(Relaxed)).fold(0u64, u64::saturating_add) as i64;
         TableIterator::once((
-            sum(&WAITS),
-            sum(&WAIT_US),
+            n(&WAITS),
+            n(&WAIT_US),
             n(&FLUSHES),
             n(&FLUSH_US),
             n(&POLLS),
-            n(&WAITS[Threshold as usize]),
-            n(&WAIT_US[Threshold as usize]),
-            n(&WAITS[Extend as usize]),
-            n(&WAIT_US[Extend as usize]),
+            n(&THRESHOLD_WAITS.waits),
+            n(&THRESHOLD_WAITS.us),
+            n(&EXTEND_WAITS.waits),
+            n(&EXTEND_WAITS.us),
         ))
     }
 

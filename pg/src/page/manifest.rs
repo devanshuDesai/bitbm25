@@ -405,7 +405,8 @@ pub(crate) fn structure_lock(rel: &PgRelation, wait: bool) -> Option<StructureGu
     Some(StructureGuard(rel))
 }
 
-/// Why an inserter waits for the structure lock (`measure_waits` counts each apart).
+/// Why an inserter waits for the structure lock (`measure_waits` counts each apart, through an
+/// exhaustive match: a new variant needs counters of its own to compile).
 #[derive(Clone, Copy)]
 pub(crate) enum Waiter {
     /// To flush a pending list past four times its threshold (`pending::maybe_flush`).
@@ -420,9 +421,10 @@ pub(crate) enum Waiter {
 /// queues: it tries `ConditionalLockPage`, and while the lock is busy sleeps on its latch under
 /// the wait event `Bitbm25StructureLock` (1 ms, doubling to 10 ms; each wait starts again at 1 ms),
 /// resets the latch and checks for interrupts, as `lazy_truncate_heap` polls for its lock. So a
-/// cancel or `statement_timeout` ends the wait and `lock_timeout` doesn't, and the waiter has no
-/// place in a queue: at each release another backend can take the lock first. With `abandon`, it
-/// is asked after each sleep instead of checking for interrupts, and true gives up (None).
+/// cancel, `statement_timeout` or `transaction_timeout` ends the wait and `lock_timeout` doesn't,
+/// and the waiter has no place in a queue: at each release another backend can take the lock
+/// first. With `abandon`, it is asked after each sleep instead of checking for interrupts, and true
+/// gives up (None).
 ///
 /// The caller holds no buffer lock and is in no critical section. A lock taken at once is no wait;
 /// every other call is one wait, counted in `pending::STRUCTURE_WAITS` and `STRUCTURE_WAIT_US` (in
