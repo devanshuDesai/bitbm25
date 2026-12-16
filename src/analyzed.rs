@@ -83,6 +83,15 @@ impl BoundedBuf {
     }
 
     fn varint(&mut self, mut v: u64) -> io::Result<()> {
+        if self.limit - self.buf.len() >= 10 {
+            // room for the longest varint: straight into the buffer
+            while v >= 0x80 {
+                self.buf.push(v as u8 | 0x80);
+                v >>= 7;
+            }
+            self.buf.push(v as u8);
+            return Ok(());
+        }
         let (mut b, mut n) = ([0u8; 10], 0);
         while v >= 0x80 {
             b[n] = v as u8 | 0x80;
@@ -101,8 +110,56 @@ pub struct RowScratch {
     text: String,
     /// Each term's place in `text`, and its position.
     spans: Vec<(Range<usize>, u32)>,
-    /// The field's terms by term, then token order: positions ascend within a term.
-    order: Vec<u32>,
+    /// The field's distinct terms.
+    terms: Vec<Term>,
+    /// The field's distinct terms by term: each one's (`key`, `short`, index in `terms`).
+    sorted: Vec<u128>,
+    /// Per token, the next token of its term (`END` after the last): a term's tokens in token
+    /// order, so its positions ascend.
+    next: Vec<u32>,
+    /// An open-addressing table from a term to its index in `terms` plus 1 (0: empty).
+    slots: Vec<u32>,
+    /// The odd multiplier hashing terms into `slots`, drawn from std's random hasher keys once a
+    /// backend (0 until then), so no row is built to collide.
+    seed: u64,
+}
+
+/// No next token.
+const END: u32 = u32::MAX;
+
+/// A distinct term of a field: its first 8 bytes big-endian (zero-padded), its length capped at 9,
+/// its first and last tokens, and its token count. Ordering by (`key`, then the term's bytes) is the
+/// terms' byte order: keys that differ differ as the terms do (at the first byte where the keys
+/// differ, either both terms have that byte or the shorter term ends there, a prefix of the
+/// other), and equal keys of terms no longer than 8 bytes leave only their lengths to compare
+/// (the longer one's extra bytes are 0, the shorter its prefix). So most comparisons read no term.
+#[derive(Clone, Copy)]
+struct Term {
+    key: u64,
+    short: u32,
+    first: u32,
+    last: u32,
+    tf: u32,
+}
+
+/// `term`'s sort key (see `Term`).
+fn key(term: &[u8]) -> (u64, u32) {
+    let mut b = [0u8; 8];
+    let n = term.len().min(8);
+    b[..n].copy_from_slice(&term[..n]);
+    (u64::from_be_bytes(b), term.len().min(9) as u32)
+}
+
+/// Multiply-shift hashing of a term whose key is `key`, under the odd multiplier `m`: the key and
+/// length, then each further 8 bytes. The table's index is the high bits.
+fn hash(term: &[u8], key: u64, m: u64) -> u64 {
+    let mut h = (key ^ term.len() as u64).wrapping_mul(m);
+    for c in term.get(8..).unwrap_or_default().chunks(8) {
+        let mut b = [0u8; 8];
+        b[..c.len()].copy_from_slice(c);
+        h = (h.rotate_left(32) ^ u64::from_le_bytes(b)).wrapping_mul(m);
+    }
+    h
 }
 
 impl RowScratch {
@@ -112,7 +169,11 @@ impl RowScratch {
 
     /// The heap bytes the buffers hold.
     pub fn retained_bytes(&self) -> usize {
-        self.text.capacity() + self.spans.capacity() * std::mem::size_of::<(Range<usize>, u32)>() + self.order.capacity() * 4
+        self.text.capacity()
+            + self.spans.capacity() * std::mem::size_of::<(Range<usize>, u32)>()
+            + self.terms.capacity() * std::mem::size_of::<Term>()
+            + self.sorted.capacity() * 16
+            + (self.next.capacity() + self.slots.capacity()) * 4
     }
 
     /// Gives back what a large row grew the buffers to, keeping at most `bytes` (R1: the host
@@ -123,10 +184,66 @@ impl RowScratch {
         }
         self.text.clear();
         self.spans.clear();
-        self.order.clear();
+        self.terms.clear();
+        self.sorted.clear();
+        self.next.clear();
+        self.slots.clear();
         self.text.shrink_to(bytes / 2);
         self.spans.shrink_to(bytes / 4 / std::mem::size_of::<(Range<usize>, u32)>());
-        self.order.shrink_to(bytes / 4 / 4);
+        self.terms.shrink_to(bytes / 16 / std::mem::size_of::<Term>());
+        self.sorted.shrink_to(bytes / 16 / 16);
+        self.next.shrink_to(bytes / 16 / 4);
+        self.slots.shrink_to(bytes / 16 / 4);
+    }
+
+    /// Groups the field's tokens (`spans` into `text`) by term into `terms`, each term's tokens
+    /// chained through `next` in token order, and orders them by term in `sorted`.
+    fn group(&mut self) {
+        let RowScratch { text, spans, terms, sorted, next, slots, seed } = self;
+        if *seed == 0 {
+            use std::hash::BuildHasher;
+            *seed = std::hash::RandomState::new().hash_one(0x6734_u64) | 1;
+        }
+        let bytes = |i: u32| &text.as_bytes()[spans[i as usize].0.clone()];
+        let n = spans.len();
+        let cap = (2 * n).next_power_of_two().max(16);
+        let shift = 64 - cap.trailing_zeros();
+        slots.clear();
+        slots.resize(cap, 0);
+        next.clear();
+        next.resize(n, END);
+        terms.clear();
+        for i in 0..n as u32 {
+            let t = bytes(i);
+            let (k, short) = key(t);
+            let mut s = (hash(t, k, *seed) >> shift) as usize;
+            loop {
+                let e = slots[s];
+                if e == 0 {
+                    // a term count is at most the token count, within the span limit: a u32
+                    slots[s] = terms.len() as u32 + 1;
+                    terms.push(Term { key: k, short, first: i, last: i, tf: 1 });
+                    break;
+                }
+                let term = &mut terms[e as usize - 1];
+                if term.key == k && term.short == short && (short <= 8 || bytes(term.first) == t) {
+                    next[term.last as usize] = i;
+                    term.last = i;
+                    term.tf += 1;
+                    break;
+                }
+                s = (s + 1) & (cap - 1);
+            }
+        }
+        // by (key, length up to 9) as one integer; then terms over 8 bytes that share a key by
+        // their bytes (distinct terms: equal keys and lengths up to 8 bytes cannot both hold)
+        sorted.clear();
+        sorted.extend(terms.iter().enumerate().map(|(n, t)| u128::from(t.key) << 64 | u128::from(t.short) << 32 | n as u128));
+        sorted.sort_unstable();
+        let at = |o: &u128| terms[*o as u32 as usize].first;
+        for run in sorted.chunk_by_mut(|a, b| a >> 32 == b >> 32).filter(|r| r.len() > 1) {
+            run.sort_unstable_by(|a, b| bytes(at(a)).cmp(bytes(at(b))));
+        }
     }
 }
 
@@ -171,11 +288,11 @@ impl RowAnalyzer {
 
     fn encode(&self, scratch: &mut RowScratch, texts: &[Option<TextValue>], out: &mut BoundedBuf, stop: &dyn Fn() -> bool) -> io::Result<()> {
         out.varint(texts.iter().flatten().count() as u64)?;
-        let RowScratch { text, spans, order } = scratch;
         let (mut tokens, mut total, mut term_bytes) = (0u64, 0u64, 0u64);
         for (f, value) in texts.iter().enumerate() {
             let Some(value) = value else { continue };
             let spec = &self.schema.fields[f];
+            let RowScratch { text, spans, .. } = &mut *scratch;
             text.clear();
             spans.clear();
             let mut stopped = false;
@@ -202,14 +319,13 @@ impl RowAnalyzer {
             // is below the position limit, so one past it is a u32 too
             let dl = spans.len() as u32;
             let extent = spans.last().map_or(0, |s| s.1 + 1).max(dl);
-            order.clear();
-            order.extend(0..dl);
-            let term = |i: u32| &text.as_bytes()[spans[i as usize].0.clone()];
-            order.sort_unstable_by(|&a, &b| term(a).cmp(term(b)).then(a.cmp(&b)));
+            scratch.group();
+            let RowScratch { text, spans, terms, sorted, next, .. } = &*scratch;
+            let term = |t: &Term| &text.as_bytes()[spans[t.first as usize].0.clone()];
+            let by_term = || sorted.iter().map(|&o| &terms[o as u32 as usize]);
             let limit = term_limit(&spec.analyzer);
-            let mut count = 0u64;
-            for run in order.chunk_by(|&a, &b| term(a) == term(b)) {
-                let len = term(run[0]).len();
+            for t in by_term() {
+                let len = term(t).len();
                 if limit.is_some_and(|m| len > m) {
                     return Err(invalid(format!("a term of {len} bytes where field {f}'s analyzer emits at most {}", limit.unwrap_or(0))));
                 }
@@ -217,29 +333,29 @@ impl RowAnalyzer {
                 if term_bytes > term_bytes_limit() {
                     return Err(invalid(format!("a row's distinct terms hold at most {} bytes", limit_text(term_bytes_limit()))));
                 }
-                count += 1;
             }
             out.varint(f as u64)?;
             out.varint(dl.into())?;
             out.varint((extent - dl).into())?;
-            out.varint(count)?;
+            out.varint(terms.len() as u64)?;
             let mut prev: &[u8] = &[];
-            for run in order.chunk_by(|&a, &b| term(a) == term(b)) {
-                let t = term(run[0]);
-                let shared = prev.iter().zip(t).take_while(|(a, b)| a == b).count();
+            for t in by_term() {
+                let b = term(t);
+                let shared = prev.iter().zip(b).take_while(|(a, b)| a == b).count();
                 out.varint(shared as u64)?;
-                out.varint((t.len() - shared) as u64)?;
-                out.extend(&t[shared..])?;
-                out.varint(run.len() as u64)?;
+                out.varint((b.len() - shared) as u64)?;
+                out.extend(&b[shared..])?;
+                out.varint(t.tf.into())?;
                 if spec.positions {
-                    let mut last = 0;
-                    for &i in run {
+                    let (mut last, mut i) = (0, t.first);
+                    while i != END {
                         let p = spans[i as usize].1;
                         out.varint((p - last).into())?;
                         last = p;
+                        i = next[i as usize];
                     }
                 }
-                prev = t;
+                prev = b;
             }
         }
         Ok(())
@@ -248,16 +364,17 @@ impl RowAnalyzer {
     /// C16: an upper bound on the row's largest position + 1 and on its span total, from text
     /// bytes alone (ruling P5): over the fields present, each element's bytes times
     /// `positions_per_byte`, plus 99 per element after the first under `Preserve` (the gap's
-    /// increment of 1 is the element's first token's own), saturating. None if a present field's
-    /// analyzer gives no bound.
+    /// increment of 1 is the element's first token's own), saturating. Under `convert=` the bytes
+    /// are the converted text's and the factor the tokenizer's own (`tokens_per_byte`): the
+    /// conversion runs, the tokenizing doesn't. None if a present field's analyzer gives no bound.
     pub fn position_bound(&self, texts: &[Option<TextValue>]) -> Option<u64> {
         let mut bound = 0u64;
         for (f, value) in texts.iter().enumerate() {
             let Some(value) = value else { continue };
             let spec = self.schema.fields.get(f)?;
-            let per_byte = spec.analyzer.positions_per_byte()?;
+            let per_byte = spec.analyzer.tokens_per_byte()?;
             let els = elements(value);
-            let bytes = els.iter().fold(0u64, |n, e| n.saturating_add(e.len() as u64));
+            let bytes = els.iter().fold(0u64, |n, e| n.saturating_add(spec.analyzer.tokenized_len(e)));
             let gaps = if spec.gaps == PositionGaps::Preserve { (els.len().saturating_sub(1) as u64).saturating_mul(99) } else { 0 };
             bound = bound.saturating_add(bytes.saturating_mul(per_byte)).saturating_add(gaps);
         }

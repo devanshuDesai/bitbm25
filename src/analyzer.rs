@@ -223,8 +223,45 @@ impl Analyzer {
     ///   swaps a known token for its dictionary reading, which may be longer: split, no bound
     ///   (unsplit, a token stays one term);
     /// - a conversion (`convert=`) rewrites the text through OpenCC's phrase tables, whose
-    ///   longest expansion the crate doesn't expose: no bound.
+    ///   longest expansion the crate doesn't expose: no bound (per byte of the value; per byte of
+    ///   the converted text, `tokens_per_byte`).
     pub fn positions_per_byte(&self) -> Option<u64> {
+        match self.converts() {
+            true => None,
+            false => self.tokens_per_byte(),
+        }
+    }
+
+    /// Whether the tokenizer converts the text (`convert=`) before tokenizing it.
+    fn converts(&self) -> bool {
+        self.conversion().is_some()
+    }
+
+    fn conversion(&self) -> Option<analysis::cjk::Convert> {
+        match self.tok {
+            Tokenizer::ChineseCompatible { convert } => convert,
+            #[cfg(feature = "jieba")]
+            Tokenizer::Jieba { convert, .. } => convert,
+            _ => None,
+        }
+    }
+
+    /// The bytes of the text `for_each_token` tokenizes for `text`: under `convert=`, its
+    /// conversion's (the conversion run as `for_each_token` runs it), else its own.
+    pub(crate) fn tokenized_len(&self, text: &str) -> u64 {
+        match self.conversion() {
+            None => text.len() as u64,
+            #[cfg(feature = "chinese-convert")]
+            Some(mode) => analysis::cjk::convert(text, mode).text.len() as u64,
+            #[cfg(not(feature = "chinese-convert"))]
+            Some(_) => unreachable!("convert= is refused without chinese-convert"),
+        }
+    }
+
+    /// `positions_per_byte` per byte of the text the tokenizer reads: under `convert=`, the
+    /// converted text, which `for_each_token` tokenizes as the same tokenizer without `convert=`
+    /// tokenizes its value, through the same filters, so the same bound holds over its bytes.
+    pub(crate) fn tokens_per_byte(&self) -> Option<u64> {
         let splits = self.f.max_token.is_some() && self.f.long == analysis::Long::Split;
         let words = match (splits, self.f.stem) {
             (false, _) => Some(1),
@@ -239,13 +276,10 @@ impl Analyzer {
         match self.tok {
             Tokenizer::Ngram { min, max, .. } => Some(2 * (u64::from(max - min) + 1)),
             Tokenizer::EdgeNgram { .. } => Some(1),
-            Tokenizer::ChineseCompatible { convert: Some(_) } => None,
             #[cfg(feature = "jieba")]
-            Tokenizer::Jieba { convert: Some(_), .. } => None,
+            Tokenizer::Jieba { search: true, .. } if splits => words.map(|w| JIEBA_SEARCH_BYTES * w),
             #[cfg(feature = "jieba")]
-            Tokenizer::Jieba { search: true, convert: None } if splits => words.map(|w| JIEBA_SEARCH_BYTES * w),
-            #[cfg(feature = "jieba")]
-            Tokenizer::Jieba { search: true, convert: None } => Some(JIEBA_SEARCH_TOKENS),
+            Tokenizer::Jieba { search: true, .. } => Some(JIEBA_SEARCH_TOKENS),
             #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
             Tokenizer::Lindera { reading: true, .. } if splits => None,
             #[cfg(any(feature = "lindera-zh", feature = "lindera-ja", feature = "lindera-ko"))]
@@ -1004,11 +1038,16 @@ mod positions {
             assert_eq!(ppb("jieba stem=english maxtoken=19"), None);
             assert_eq!(ppb("jieba search_mode=off"), Some(2));
         }
+        // per byte of the converted text, the tokenizer's own bound (position_bound's preflight)
+        let tpb = |form: &str| form.parse::<Analyzer>().unwrap().tokens_per_byte();
         if cfg!(feature = "chinese-convert") {
             assert_eq!(ppb("chinese_compatible convert=t2s"), None, "OpenCC's longest expansion is unknown");
+            assert_eq!(tpb("chinese_compatible convert=t2s"), tpb("chinese_compatible"));
+            assert_eq!(tpb("chinese_compatible convert=t2s long=truncate"), Some(1));
         }
         if cfg!(all(feature = "jieba", feature = "chinese-convert")) {
             assert_eq!((ppb("jieba convert=t2s"), ppb("jieba search_mode=off convert=s2twp")), (None, None));
+            assert_eq!((tpb("jieba convert=t2s"), tpb("jieba search_mode=off convert=s2twp")), (Some(12), Some(2)));
         }
         for lang in [cfg!(feature = "lindera-ja").then_some("ja"), cfg!(feature = "lindera-ko").then_some("ko")].into_iter().flatten() {
             let ppb = |opts: &str| ppb(&format!("lindera_{lang} {opts}"));

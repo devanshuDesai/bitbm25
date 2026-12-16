@@ -293,7 +293,8 @@ fn observe(s: &Schema, texts: &[Option<TextValue>], seen: &mut Seen) {
     }
 }
 
-/// Builds `rows` under `s` both ways and compares the segments' bytes.
+/// Builds `rows` under `s` both ways and compares the segments' bytes; each row's section must be
+/// `reference_section`'s bytes too (G4: a cheaper `analyze_row` changes no output byte).
 fn same_segment(s: &Schema, rows: &[Row], impure: Option<u16>, what: &str, seen: &mut Seen) {
     let ra = RowAnalyzer::new(Arc::new(s.clone()));
     let mut scratch = RowScratch::new();
@@ -302,6 +303,7 @@ fn same_segment(s: &Schema, rows: &[Row], impure: Option<u16>, what: &str, seen:
         row.with(|texts| {
             a.add_row(id as u64, texts, &row.values).unwrap_or_else(|e| panic!("{what}: add_row {row:?}: {e}"));
             let section = analyze(&ra, &mut scratch, texts).unwrap_or_else(|e| panic!("{what}: analyze_row {row:?}: {e}"));
+            assert!(section == reference_section(s, texts), "{what}: the section of {row:?} is not the layout's bytes");
             decode_analyzed(s, s.fields.len(), &section, &mut CheckOnly).unwrap_or_else(|e| panic!("{what}: decode {row:?}: {e}"));
             b.add_analyzed(id as u64, s.fields.len(), &section, &row.values).unwrap_or_else(|e| panic!("{what}: add_analyzed {row:?}: {e}"));
             observe(s, texts, seen);
@@ -503,6 +505,36 @@ fn expected(s: &Schema, texts: &[Option<TextValue>]) -> Vec<Field> {
             Some(Field { field: f, dl, extent: actual.max(dl), terms })
         })
         .collect()
+}
+
+/// The section `texts` must encode to, written from the layout (`analyzed.rs`'s module docs) and
+/// `expected`'s fields: the count of fields present; per field its number, dl, extent - dl and
+/// term count; per term (in byte order) the prefix shared with the previous term, the rest's
+/// length and bytes, tf, and when the field keeps positions their gaps; all varints.
+fn reference_section(s: &Schema, texts: &[Option<TextValue>]) -> Vec<u8> {
+    let fields = expected(s, texts);
+    let mut out = Vec::new();
+    varint(&mut out, fields.len() as u64);
+    for f in &fields {
+        for v in [f.field as u64, f.dl.into(), (f.extent - f.dl).into(), f.terms.len() as u64] {
+            varint(&mut out, v);
+        }
+        let mut prev: &[u8] = &[];
+        for (t, tf, positions) in &f.terms {
+            let shared = prev.iter().zip(t).take_while(|(a, b)| a == b).count();
+            varint(&mut out, shared as u64);
+            varint(&mut out, (t.len() - shared) as u64);
+            out.extend_from_slice(&t[shared..]);
+            varint(&mut out, (*tf).into());
+            let mut last = 0;
+            for &p in positions {
+                varint(&mut out, (p - last).into());
+                last = p;
+            }
+            prev = t;
+        }
+    }
+    out
 }
 
 #[test]
@@ -823,11 +855,71 @@ fn position_bound_is_conservative() {
                     assert!(bound >= spans && bound >= last, "{tok} {gaps:?}: bound {bound}, spans {spans}, last + 1 {last}: {row:?}");
                 });
             }
-            if a.positions_per_byte().is_none() {
+            // convert= has no bound per byte of the value, but one per converted byte (item (a))
+            if a.positions_per_byte().is_none() && !tok.contains("convert=") {
                 assert_eq!(ra.position_bound(&[Some(TextValue::One("x"))]), None, "{tok}");
             }
         }
     }
+}
+
+/// Task 6 item (a): a `convert=` row's preflight (`position_bound`: the converted text's bytes
+/// times the tokenizer's own bound) decides as `check_row` does: at position and span limits
+/// around the row's bound and around its actual counts, accepting without analysis only rows the
+/// full check accepts, so `append`'s decision is the full check's.
+#[test]
+fn convert_preflight_decides_as_check_row() {
+    if !cfg!(feature = "chinese-convert") {
+        return;
+    }
+    let mut forms = vec!["chinese_compatible convert=t2s", "chinese_compatible convert=s2twp maxtoken=4", "chinese_compatible convert=tw2sp long=truncate"];
+    if cfg!(feature = "jieba") {
+        forms.extend(["jieba convert=s2twp", "jieba convert=t2s maxtoken=4", "jieba search_mode=off convert=s2t", "jieba convert=tw2s long=truncate"]);
+    }
+    let zh = ["漢語拼音方案是中華人民共和國的漢字注音拉丁化方案", "鼠标和键盘是计算机的输入设备 软件 ABC def 123", "憂鬱的台灣烏龜，在信息技術和網絡上", "中华人民共和国成立了。我们在北京大学学习计算机科学与技术"];
+    let row = |one: &str, many: &[&str]| Row { texts: vec![Val::One(one.to_string()), Val::Many(many.iter().map(|t| t.to_string()).collect())], values: Vec::new() };
+    let data = [row(zh[0], &[zh[1], zh[2]]), row(zh[3], &[zh[3], zh[0], zh[1]]), row(&zh.concat(), &[]), row("", &[zh[2]])];
+    let mut decided = (0, 0);
+    for form in forms {
+        let a = an(form);
+        assert_eq!(a.positions_per_byte(), None, "{form}: still no bound per byte of the value");
+        for gaps in [PositionGaps::Collapse, PositionGaps::Preserve] {
+            let s = schema(&a, &[false, true], gaps, true, vec![]);
+            let ra = RowAnalyzer::new(Arc::new(s.clone()));
+            let mut scratch = RowScratch::new();
+            for r in &data {
+                r.with(|texts| {
+                    let bound = ra.position_bound(texts).unwrap_or_else(|| panic!("{form}: a convert= row has a bound"));
+                    let fields = placed(&s, texts);
+                    let spans: u64 = fields.iter().flatten().map(|t| t.len() as u64).sum();
+                    let last = fields.iter().flatten().filter_map(|t| t.last().map(|x| x.1 as u64 + 1)).max().unwrap_or(0);
+                    assert!(bound >= spans && bound >= last, "{form} {gaps:?}: bound {bound}, spans {spans}, last + 1 {last}");
+                    let mut limits = vec![spans, last, bound];
+                    limits.extend([spans, last, bound].map(|n| n + 1));
+                    limits.extend([spans, last, bound].iter().filter(|&&n| n > 1).map(|n| n - 1));
+                    for limit in limits {
+                        for (position, span) in [(limit, 0), (0, limit)] {
+                            oracle::set_position_limit(position);
+                            oracle::set_span_limit(span);
+                            let (p, sp) = row_limits();
+                            let full = ra.check_row(&mut scratch, texts, &|| false);
+                            if let Err(e) = &full {
+                                assert_eq!((e.kind(), id_of(e)), (io::ErrorKind::InvalidData, "row-positions-over-limit"), "{form}");
+                            }
+                            // append's decision: the bound within both limits accepts, else the full check decides
+                            let preflight = bound <= p.min(sp) || full.is_ok();
+                            assert_eq!(preflight, full.is_ok(), "{form} {gaps:?}: limits {p}/{sp}, bound {bound}, spans {spans}, last + 1 {last}");
+                            decided.0 += usize::from(bound <= p.min(sp));
+                            decided.1 += usize::from(full.is_err());
+                        }
+                    }
+                    oracle::set_position_limit(0);
+                    oracle::set_span_limit(0);
+                });
+            }
+        }
+    }
+    assert!(decided.0 > 0 && decided.1 > 0, "both the preflight's acceptances and the full check's refusals: {decided:?}");
 }
 
 /// C16: `check_row` refuses exactly the rows `add_row` refuses, at a reduced limit.
