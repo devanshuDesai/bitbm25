@@ -8,7 +8,10 @@ Round 2 (same day) corrected §4.1's format hook, the record's column count and 
 default selection. Round 3 (2026-12-15) corrected how §5's WAL row bounds its scan: sampled
 flushed positions can fall inside a record, and a record split between two scans was counted by
 neither. Round 4 (2026-12-15) shortened §4.3's poll interval so a released lock is seen promptly,
-and named in §9 call 5 the waiting-insert cost that polling can still leave.
+and named in §9 call 5 the waiting-insert cost that polling can still leave. Round 5 (2026-12-15)
+made §4.1 refuse at INSERT any raw row the builder would refuse, and say what happens to such a
+record an earlier binary already wrote (§7 tests it), and stated §4.3's and §9 call 5's polling
+guarantee exactly: no queue position.
 **Code it starts from:** `piece-es-d` at `3896a05` (wave 4's D3 and D4 with their review fixes).
 **Evidence:**
 - open-search-bench `research/fts/write-path-techniques.md`, the survey of 29 techniques and three ranked designs;
@@ -170,6 +173,14 @@ it (the descriptor caps paths at 1,000), so the body length keeps its range: bit
 stays `OVERFLOW`. The limit is on the encoded record: one whose body can't be represented is refused
 while it is encoded, and no oversized entry or overflow chain is ever published. A raw record that
 fits can have an analyzed record that doesn't.
+- **Every published record can be built.** The builder refuses a field whose positions reach 2^32
+  and a row whose span total does, where W0 narrowed them silently. So a raw INSERT checks the same
+  limits before it publishes anything: a cheap conservative bound from the text lengths, and the
+  full checked analysis only where the bound can't prove the row safe. A refused row raises a named
+  error; nothing reaches the list. A raw record an earlier binary already published past the limits
+  raises that named error wherever it is read (query, flush, VACUUM), naming the TID and REINDEX as
+  the remedy; REINDEX refuses the row too while it is live, so it is deleted first. It never wraps.
+  The upgrade note says so.
 - Raw and pre-analyzed records can share a list. Readers and the flush accept both.
 - So turning the option on or off (§6) needs no REINDEX and no conversion.
 - No `layout_version` bump.
@@ -254,7 +265,9 @@ pass. D3's second review found this; it predates D3. The same rule fixed D3's ca
 lock.
 - The 4× wait becomes a loop: `ConditionalLockPage`, and if the lock is busy, `WaitLatch` under
   a wait event of its own, then `CHECK_FOR_INTERRUPTS`. The sleep starts at 1 ms and doubles up to
-  10 ms, so a short hold costs a short wait and a long one costs at most 100 polls a second.
+  10 ms, so a long hold costs at most 100 polls a second. Each sleep can run longer under
+  scheduling, and a polling waiter has no place in a queue: at each release a competing holder can
+  take the lock first, any number of times.
   VACUUM's heap truncation polls for its lock in the same way (`lazy_truncate_heap`).
 - Cancel and `statement_timeout` still end the wait. `lock_timeout` does not apply, and the wait
   shows in `pg_stat_activity` under its wait event, not in `pg_locks`. The README says so.
@@ -461,7 +474,10 @@ to `merge_on_insert = on`, and `manual` to `off`. VACUUM still merges in every m
   task" is logged, the worker finishes its VACUUM, and the inserter then flushes. This follows
   t/048 (c)'s form.
 - **Upgrade:** an index with raw entries, upgraded with the option on, reads mixed lists exactly.
-  The previous release's binary errors on a flagged record.
+  The previous release's binary errors on a flagged record. With the position limit lowered by a
+  test setting: a raw INSERT past it is refused and aborts, and another session then reads,
+  flushes, VACUUMs and verifies the index; a record written before the limit was lowered raises the
+  named error with REINDEX as the remedy, and REINDEX succeeds once the row is deleted.
 - **Standby:** a streaming standby answers exactly through flushes and inserter merges, with
   conflicts governed by `hot_standby_feedback` as today.
 
@@ -501,10 +517,12 @@ decisions from the user. The fifth came later, from D3's second review:
    would need new metapage fields. The anti-goals rule out both.
 5. **The 4× wait polls instead of queueing** (§4.3), so no inserter cancels an autovacuum worker.
    The cost: `lock_timeout` no longer bounds that wait. A waiting insert also learns of the
-   release up to one sleep late (at most 10 ms), where a queued one is woken at once. The plan
-   measures that against W0 with matched instrumentation and no allowance; any cost left goes to
-   you as a trade. The other fix, shortening how long `ambulkdelete` holds the structure lock, is
-   left for later because it changes the exclusion pass.
+   release up to one sleep late (at most 10 ms, plus scheduling), where a queued one is woken at
+   once, and it has no queue position, so a competing holder can take the lock first. The plan
+   measures statement completion after a confirmed contended release against W0, per path, with no
+   allowance; any cost left goes to you as a trade. The other fix, shortening how long
+   `ambulkdelete` holds the structure lock, is left for later because it changes the exclusion
+   pass.
 6. **No assumed default for `pending_analyzed` or `merge_on_insert`** (§6). This replaces the
    first draft's "on by default". The plan's adversarial review pointed out that on would slow
    every upgrading user's single-row INSERTs by an estimated 1.35–2.71×, which your direction
