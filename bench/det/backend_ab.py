@@ -3,6 +3,8 @@
     python3 bench/det/backend_ab.py REPS 'A <pg-dir> <data-dir> <port> [postgres args]' \
                                          'B <pg-dir> <data-dir> <port> [postgres args]' \
                                          <workload.sql> <open.sql>
+    python3 bench/det/backend_ab.py REPS 'A ...' 'B ...' --work-a <a.sql> --open-a <a.open.sql> \
+                                         --work-b <b.sql> --open-b <b.open.sql> [--reversed-check]
 
 Planning that depends on Postgres's own settings (parallel query's `max_parallel_workers_per_gather`,
 say) can't be counted in `postgres --single`, which never plans workers: here each side's
@@ -13,8 +15,14 @@ on `pg_backend_pid()`) before and after the file's statements, and counts the di
 the open file (the statements that only open what the workload reads: its first query, say) is
 subtracted, its median of three, so a ratio is the workload's own. The sides alternate, after one
 warm-up run of each file on each side; prints each pair and the medians, as ab.py does.
+
+Each side can have its own files (`--work-a` and the rest): a workload whose expected state is a
+literal in its file (an SQL assertion raising on any other state) then runs only on its own side.
+`--reversed-check` first runs each side with the other side's work file, which must fail its
+assertions on both; either passing ends the run (the files don't tell the sides apart). REPS 0 runs
+only the check.
 """
-import os, shlex, statistics, subprocess, sys, tempfile, time
+import argparse, os, shlex, statistics, subprocess, sys, tempfile, time
 
 DET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "target", "det")
 DB = os.environ.get("PGDATABASE", "gate")
@@ -37,6 +45,11 @@ class Side:
             time.sleep(0.5)
         self.stop()
         sys.exit(f"{self.name}: the postmaster didn't start (see {self.log.name})")
+
+    def fails(self, path):
+        """Whether the statements in `path` raise an error here (psql stops at the first)."""
+        p = subprocess.run([os.path.join(self.pg, "bin", "psql"), "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-h", self.sock, "-p", self.port, "-d", DB, "-f", path], capture_output=True, text=True)
+        return p.returncode != 0
 
     def count(self, path):
         """Instructions the backend retires running the statements in `path`."""
@@ -65,20 +78,52 @@ class Side:
         self.log.close()
 
 
+def files(argv):
+    """REPS, the two sides' specs, and each side's (work, open) files, from the command line."""
+    ap = argparse.ArgumentParser(prog="backend_ab.py", description=__doc__.split("\n\n")[0])
+    ap.add_argument("reps", type=int)
+    ap.add_argument("a")
+    ap.add_argument("b")
+    ap.add_argument("work", nargs="?", help="both sides' workload (or --work-a and --work-b)")
+    ap.add_argument("open", nargs="?", help="both sides' open file (or --open-a and --open-b)")
+    for side in "ab":
+        ap.add_argument(f"--work-{side}")
+        ap.add_argument(f"--open-{side}")
+    ap.add_argument("--reversed-check", action="store_true", help="each side must fail the other side's work file first")
+    a = ap.parse_args(argv)
+    own = [a.work_a, a.open_a, a.work_b, a.open_b]
+    if a.work and a.open and not any(own):
+        pairs = [(a.work, a.open), (a.work, a.open)]
+    elif all(own) and not (a.work or a.open):
+        pairs = [(a.work_a, a.open_a), (a.work_b, a.open_b)]
+    else:
+        ap.error("give WORK OPEN for both sides, or all of --work-a --open-a --work-b --open-b")
+    if a.reversed_check and pairs[0][0] == pairs[1][0]:
+        ap.error("--reversed-check needs each side's own work file")
+    return a.reps, [a.a, a.b], pairs, a.reversed_check
+
+
 def main():
-    reps, specs, work, opened = int(sys.argv[1]), sys.argv[2:4], sys.argv[4], sys.argv[5]
+    reps, specs, pairs, reversed_check = files(sys.argv[1:])
     sockets = tempfile.mkdtemp(prefix="bab-")
     sides = []
     try:
         for s in specs:
             sides.append(Side(s, sockets))
-        for s in sides:
+        if reversed_check:
+            passed = [s.name for s, (other, _) in zip(sides, reversed(pairs)) if not s.fails(other)]
+            if passed:
+                sys.exit(f"the reversed files passed on {', '.join(passed)}: their assertions don't tell the sides apart")
+            print("reversed files: both sides failed their assertions", flush=True)
+            if reps == 0:
+                return
+        for s, (work, opened) in zip(sides, pairs):
             s.count(work), s.count(opened)  # warm-up: a first run after its files were cold counts more
-        base = [statistics.median(s.count(opened) for _ in range(3)) for s in sides]
+        base = [statistics.median(s.count(opened) for _ in range(3)) for s, (_, opened) in zip(sides, pairs)]
         runs = [[], []]
         for i in range(reps):
             for k in ((0, 1) if i % 2 == 0 else (1, 0)):
-                runs[k].append(sides[k].count(work) - base[k])
+                runs[k].append(sides[k].count(pairs[k][0]) - base[k])
             print(f"{i} {runs[0][-1]:,.0f} {runs[1][-1]:,.0f} {runs[1][-1] / runs[0][-1]:.4f}", flush=True)
         ma, mb = statistics.median(runs[0]), statistics.median(runs[1])
         print(f"median A {ma:,.0f}  B {mb:,.0f}  B/A {mb / ma:.4f}")
