@@ -30,6 +30,8 @@ mod functions_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod shape_tests;
 mod ids;
+#[cfg(feature = "measure")]
+mod measure;
 mod inspect;
 mod inject;
 mod options;
@@ -37,6 +39,8 @@ mod pending;
 mod row;
 #[cfg(any(test, feature = "pg_test"))]
 mod row_tests;
+#[cfg(all(any(test, feature = "pg_test"), feature = "measure"))]
+mod measure_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod pending_tests;
 #[cfg(any(test, feature = "pg_test"))]

@@ -1975,7 +1975,7 @@ impl Out {
 
 /// A section file being written: its length and checksum as it goes.
 struct FileSink {
-    w: io::BufWriter<std::fs::File>,
+    w: io::BufWriter<crate::seg::ScratchFile>,
     len: u64,
     crc: crc32fast::Hasher,
 }
@@ -2183,7 +2183,7 @@ pub(crate) fn merge_column(spec: &ColumnSpec, impure: bool, inputs: &[Option<&Co
         }
         Some(dir) => {
             let paths: Vec<std::path::PathBuf> = (0..4).map(|k| dir.0.join(format!("{name}.{k}"))).collect();
-            let mut sinks = paths.iter().map(|p| Ok(FileSink { w: io::BufWriter::with_capacity(MERGE_BUFFER, std::fs::File::create(p)?), len: 0, crc: crc32fast::Hasher::new() })).collect::<io::Result<Vec<_>>>()?;
+            let mut sinks = paths.iter().map(|p| Ok(FileSink { w: io::BufWriter::with_capacity(MERGE_BUFFER, crate::seg::scratch_file(p, Some(&dir.1))?), len: 0, crc: crc32fast::Hasher::new() })).collect::<io::Result<Vec<_>>>()?;
             let [a, b, c, d] = &mut sinks[..] else { unreachable!("four sections") };
             let tags = encode(spec, &src, plan.as_ref(), Pick::Smallest, [a, b, c, d])?;
             let mut files = Vec::with_capacity(4);
