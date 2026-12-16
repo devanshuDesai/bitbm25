@@ -14,6 +14,20 @@ use crate::{Analyzer, Params, Query, Search};
 thread_local! {
     /// This thread's lowered builder limits (position, span) and term limit; `None`: the default.
     static LIMITS: Cell<(Option<u64>, Option<u64>, Option<usize>)> = const { Cell::new((None, None, None)) };
+    /// This thread's lowered limit on a row's distinct term bytes; `None`: the default.
+    static TERM_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// The limit on a row's distinct term bytes this thread's test set (`None`: 2^32 - 1).
+pub(crate) fn term_bytes_limit() -> Option<u64> {
+    TERM_BYTES.with(Cell::get)
+}
+
+/// Lowers the limit on a row's distinct term bytes (over all its fields, each distinct term once)
+/// to `n` for this thread, for the analyzed-row writer and reader and both builder paths; 0
+/// restores 2^32 - 1, and `n` is capped there.
+pub fn set_term_bytes_limit(n: u64) {
+    TERM_BYTES.with(|l| l.set((n != 0).then_some(n.min(u64::from(u32::MAX)))));
 }
 
 /// The position and span limits this thread's test set (`None`: the default, 2^32 - 1).

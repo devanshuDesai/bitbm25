@@ -19,14 +19,24 @@ use bitbm25::{
 
 thread_local! {
     static ALLOCATED: Cell<u64> = const { Cell::new(0) };
+    /// A test's allocation budget for its thread (0: none): past it an allocation fails, and the
+    /// process aborts as an out-of-memory host would, without first taking the machine's memory.
+    static BUDGET: Cell<u64> = const { Cell::new(0) };
 }
 
 struct Counting;
 
-// SAFETY: forwards to System; only counts.
+// SAFETY: forwards to System; only counts, and refuses past a thread's budget (null is an
+// allocation failure, which the caller reports).
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        let _ = ALLOCATED.try_with(|c| c.set(c.get() + l.size() as u64));
+        let total = ALLOCATED.try_with(|c| {
+            c.set(c.get() + l.size() as u64);
+            c.get()
+        });
+        if BUDGET.try_with(|b| b.get() != 0 && total.is_ok_and(|t| t > b.get())).unwrap_or(false) {
+            return std::ptr::null_mut();
+        }
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
@@ -670,6 +680,57 @@ fn analyzed_section_allocation() {
     }
 }
 
+/// A section whose terms each share the whole term before and add one byte reconstructs bytes
+/// quadratic in its length: ~1 MB here, ~45 GB of terms. Under an analyzer with no term limit
+/// (`maxtoken=none`) it passes every per-term check, so the row's distinct term bytes are what
+/// bounds it (2^32 - 1, the builder's limit): `CheckOnly` and `add_analyzed` refuse it with
+/// `analyzed-row-invalid`, quickly and within a 64 MiB allocation budget, never an abort.
+#[test]
+fn analyzed_section_term_bytes_bounded() {
+    let s = schema(&an("whitespace maxtoken=none"), &[false], PositionGaps::Collapse, false, vec![]);
+    let (first, n) = (500_000u64, 83_000u64);
+    let mut sec = sec().v(1).v(0).v(n + 1).v(0).v(n + 1).term(0, &vec![b'a'; first as usize], 1);
+    for i in 0..n {
+        sec = sec.term(first + i, b"a", 1);
+    }
+    assert!(sec.0.len() < 1 << 20, "{} bytes", sec.0.len());
+    let mut b = builder(&s);
+    let t = std::time::Instant::now();
+    BUDGET.with(|x| x.set(allocated() + (64 << 20)));
+    let checked = decode_analyzed(&s, 1, &sec.0, &mut CheckOnly).map_err(|e| (e.kind(), id_of(&e)));
+    let built = b.add_analyzed(0, 1, &sec.0, &[]).map_err(|e| (e.kind(), id_of(&e)));
+    BUDGET.with(|x| x.set(0));
+    assert_eq!((checked, built), (Err(INVALID), Err(INVALID)));
+    assert_eq!(b.rows(), 0);
+    assert!(t.elapsed().as_secs() < 10, "{:?}", t.elapsed());
+}
+
+/// The row's distinct term bytes, one limit for the writer, the reader and both builder paths
+/// (lowered here): a term repeated counts once, and the field prefix of a several-field key not
+/// at all.
+#[test]
+fn row_term_bytes_limit() {
+    let s = schema(&an("whitespace"), &[false, false], PositionGaps::Collapse, true, vec![]);
+    let ra = RowAnalyzer::new(Arc::new(s.clone()));
+    let mut scratch = RowScratch::new();
+    // 4 + 4 + 3 distinct bytes; "abcd" twice
+    let row = [Some(TextValue::One("abcd efgh abcd")), Some(TextValue::One("ijk"))];
+    let section = analyze(&ra, &mut scratch, &row).unwrap();
+    oracle::set_term_bytes_limit(10);
+    assert_eq!(refused(analyze(&ra, &mut scratch, &row)), INVALID);
+    assert_eq!(refused(decode_analyzed(&s, 2, &section, &mut CheckOnly)), INVALID);
+    assert_eq!(refused(builder(&s).add_analyzed(0, 2, &section, &[])), INVALID);
+    assert_eq!(refused(builder(&s).add_row(0, &row, &[])), (io::ErrorKind::InvalidInput, "builder-limit"));
+    oracle::set_term_bytes_limit(11);
+    assert_eq!(analyze(&ra, &mut scratch, &row).unwrap(), section);
+    decode_analyzed(&s, 2, &section, &mut CheckOnly).unwrap();
+    let (mut x, mut y) = (builder(&s), builder(&s));
+    x.add_row(0, &row, &[]).unwrap();
+    y.add_analyzed(0, 2, &section, &[]).unwrap();
+    oracle::set_term_bytes_limit(0);
+    assert!(bytes(x) == bytes(y));
+}
+
 /// R23: the section stops at its buffer's limit.
 #[test]
 fn analyze_row_limit() {
@@ -801,6 +862,27 @@ fn check_row_matches_builder() {
     builder(&s).add_row(0, &under, &[]).unwrap();
     oracle::set_span_limit(0);
     assert_eq!(row_limits(), (u64::from(u32::MAX), u64::from(u32::MAX)));
+}
+
+/// One string in one collapsing field (`add_row`'s fast path) meets the position limit itself,
+/// not only through the span count: under a span limit above it, the row whose last position
+/// reaches the limit is refused, as the general path (a one-element list) refuses it.
+#[test]
+fn one_string_position_limit() {
+    oracle::set_position_limit(1000);
+    oracle::set_span_limit(5000);
+    let s = schema(&an("standard stop=english"), &[false], PositionGaps::Collapse, true, vec![]);
+    let at = vec!["w"; 1000].join(" ");
+    let over = vec!["w"; 1001].join(" ");
+    let stopped = format!("{} the", over); // a dropped last token takes no position
+    for text in [&at, &over, &stopped] {
+        let one = builder(&s).add_row(0, &[Some(TextValue::One(text))], &[]).map_err(|e| (e.kind(), id_of(&e)));
+        let many = builder(&s).add_row(0, &[Some(TextValue::Many(&[text.as_str()]))], &[]).map_err(|e| (e.kind(), id_of(&e)));
+        assert_eq!(one, many);
+    }
+    builder(&s).add_row(0, &[Some(TextValue::One(&at))], &[]).unwrap();
+    assert_eq!(refused(builder(&s).add_row(0, &[Some(TextValue::One(&over))], &[])), (io::ErrorKind::InvalidInput, "builder-limit"));
+    oracle::set_position_limit(0);
 }
 
 /// I21: every caller that places terms meets the position limit at its own error boundary.

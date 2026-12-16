@@ -205,8 +205,9 @@ impl Analyzer {
     /// increment (a term's, or a drop's), except:
     /// - a word `maxtoken` splits (`long=split`) yields a term per chunk, each at least one byte
     ///   of the word as filtered: folding at most doubles a word (`folding_at_most_doubles`), so 2
-    ///   per byte; a stemmer (after NFC, which can triple a character) can lengthen a word by
-    ///   amounts not shown here, so with one, no bound;
+    ///   per byte; with a stemmer, a word of n bytes filters to at most c n + d bytes
+    ///   (`STEMMED_BYTES`), cut into chunks of at least maxtoken - 3 bytes but the last, so 1 per
+    ///   byte where c + d <= maxtoken - 3 (c n + d <= (c + d) n), else no bound;
     /// - `ngram` stacks up to `max - min + 1` grams on each character of the folded value, which
     ///   has at most 2 characters per byte;
     /// - `edge_ngram` stacks at most one prefix per character on a word: 1;
@@ -218,7 +219,12 @@ impl Analyzer {
         let words = match (splits, self.f.stem) {
             (false, _) => Some(1),
             (true, None) => Some(2),
-            (true, Some(_)) => None,
+            (true, Some(i)) => {
+                let (t, d) = analysis::lang::LANGUAGES[i].stem.map_or((0, 0), analysis::lang::Stem::growth);
+                let (c, den) = stemmed_bytes(t);
+                let chunk = self.f.max_token.map_or(0, |m| m as u64).saturating_sub(3);
+                (c + d * den <= chunk * den).then_some(1)
+            }
         };
         match self.tok {
             Tokenizer::Ngram { min, max, .. } => Some(2 * (u64::from(max - min) + 1)),
@@ -231,6 +237,33 @@ impl Analyzer {
             _ => words,
         }
     }
+}
+
+/// A stemmed word's bytes, for `long=split`'s chunk count (`positions_per_byte`): a word of n
+/// bytes leaves `Chain::filter` (case fold, NFC, stemmer, accent fold) with at most c n + d
+/// bytes, c = STEMMED_BYTES + t = 4 + t, (t, d) the stemmer's `Stem::growth`. Why, with N the bytes of
+/// the word's decomposition after the case fold:
+/// - case fold, then NFC: composing never lengthens (each character NFC can leave, its own NFC,
+///   is no longer than its NFD, so NFC(s) is no longer than NFD(s)), and a character's case fold, decomposed, is at
+///   most FOLD_NFD = 3 times its bytes (U+0390: 2 bytes, 6 decomposed); so the stemmer's input z
+///   has |z| <= N <= 3n;
+/// - the stemmer writes z's characters, each at most once, and its literals, and adds at most
+///   t |z| / 3 + d bytes (`Stem::growth`);
+/// - the accent fold maps characters one by one (ASCII) or drops the decomposition's marks and
+///   recomposes (Fold): a character of z becomes at most ASCII_FOLD = 4/3 times its
+///   decomposition (U+247D: 3 bytes, "(10)"), a literal character no longer than it was.
+/// So the output is at most 4/3 K + (N - K) + t N / 3 + d <= (4/3 + t/3) 3n + d bytes, K the
+/// decomposed bytes of z's characters the stemmer kept. `stemmed_word_bound_constants` checks
+/// the three ratios over every scalar value, `stemmers_grow_within_their_bound` the whole.
+const FOLD_NFD: (u64, u64) = (3, 1);
+const ASCII_FOLD: (u64, u64) = (4, 3);
+const STEMMED_BYTES: (u64, u64) = (FOLD_NFD.0 * ASCII_FOLD.0, FOLD_NFD.1 * ASCII_FOLD.1);
+
+/// c of `STEMMED_BYTES` for a stemmer adding t bytes per 3 of its input, as a fraction:
+/// STEMMED_BYTES + t FOLD_NFD / 3.
+fn stemmed_bytes(t: u64) -> (u64, u64) {
+    let ((s, sd), (f, fd)) = (STEMMED_BYTES, FOLD_NFD);
+    (s * 3 * fd + t * f * sd, 3 * sd * fd)
 }
 
 /// A position past the builder's limit (I21): a field's positions reach at most 2^32 - 2, so its
@@ -254,6 +287,20 @@ pub(crate) fn position_limit() -> u64 {
 pub(crate) fn span_limit() -> u64 {
     #[cfg(any(test, feature = "oracle"))]
     if let Some(n) = crate::oracle::limits().1 {
+        return n;
+    }
+    u64::from(u32::MAX)
+}
+
+/// The limit on a row's distinct term bytes: each distinct term of each field counted once, its
+/// bytes summed over the row's fields, at most this (2^32 - 1, unless a test lowered it:
+/// `oracle::set_term_bytes_limit`). The builder holds each new term's bytes in its dictionary, and a
+/// segment's lexicon is at most 4 GiB; so a row's distinct terms are bounded by one figure that the
+/// analyzed-row writer, its reader and both builder paths check alike, and a section that
+/// reconstructs more (each term sharing the whole term before) is refused before it is held.
+pub(crate) fn term_bytes_limit() -> u64 {
+    #[cfg(any(test, feature = "oracle"))]
+    if let Some(n) = crate::oracle::term_bytes_limit() {
         return n;
     }
     u64::from(u32::MAX)
@@ -700,13 +747,126 @@ mod positions {
         }
     }
 
+    /// The facts `STEMMED_BYTES` rests on, over every scalar value: composing never lengthens
+    /// (each character NFC can leave, its own NFC, is no longer than its NFD, so NFC(s) is no
+    /// longer than NFD(s)); a
+    /// character's case fold, decomposed, is at most `FOLD_NFD` times its bytes; the ASCII fold of
+    /// one NFC can leave at most `ASCII_FOLD` times its decomposition's (Fold drops marks,
+    /// Preserve keeps it, both at most 1); and no character a shipped stemmer writes grows under
+    /// any accent fold.
+    #[test]
+    fn stemmed_word_bound_constants() {
+        use unicode_normalization::char::is_combining_mark;
+        use unicode_normalization::UnicodeNormalization;
+        let nfd = |s: &str| s.nfd().map(char::len_utf8).sum::<usize>() as u64;
+        let (mut fold_nfd, mut ascii) = ((0u64, 1u64), (0u64, 1u64)); // the largest ratios seen
+        let more = |r: (u64, u64), n: u64, d: u64| if n * r.1 > r.0 * d { (n, d) } else { r };
+        let mut out = String::new();
+        for c in (0..=0x10ffffu32).filter_map(char::from_u32) {
+            let len = c.len_utf8() as u64;
+            let mut buf = [0u8; 4];
+            let s: &str = c.encode_utf8(&mut buf);
+            let d = nfd(s);
+            let lower: String = c.to_lowercase().collect();
+            fold_nfd = more(fold_nfd, nfd(&lower).max(d), len);
+            // what the stemmer's input can hold: characters that are their own NFC (singletons
+            // such as U+037E, 2 bytes, NFD ';', never are)
+            if !s.nfc().eq(std::iter::once(c)) {
+                continue;
+            }
+            assert!(len <= d, "{c:?}: composing lengthens");
+            crate::analysis::ascii_fold::fold_into(s, &mut out);
+            ascii = more(ascii, out.len() as u64, d);
+            assert!(s.nfd().filter(|c| !is_combining_mark(*c)).map(char::len_utf8).sum::<usize>() as u64 <= d);
+        }
+        eprintln!("fold_nfd {fold_nfd:?} ascii {ascii:?}");
+        assert!(fold_nfd.0 * FOLD_NFD.1 <= FOLD_NFD.0 * fold_nfd.1, "case fold and NFD: {fold_nfd:?}");
+        assert!(ascii.0 * ASCII_FOLD.1 <= ASCII_FOLD.0 * ascii.1, "ASCII fold: {ascii:?}");
+        for c in crate::analysis::lang::STEM_LITERALS.chars() {
+            let mut buf = [0u8; 4];
+            let s: &str = c.encode_utf8(&mut buf);
+            crate::analysis::ascii_fold::fold_into(s, &mut out);
+            assert!(out.len() <= s.len(), "{c:?}: ASCII fold");
+            assert!(s.nfd().filter(|c| !is_combining_mark(*c)).map(char::len_utf8).sum::<usize>() <= s.len(), "{c:?}: Fold");
+        }
+    }
+
+    /// Every shipped stemmer over adversarial words (its suffixes chained on stems, the words
+    /// that grew most in a search over them, and random words over its letters) lengthens a word
+    /// by at most its `Stem::growth`; and through the whole chain, a word of n bytes yields at
+    /// most c n + d bytes (`STEMMED_BYTES`), so under the default maxtoken at most n chunks.
+    #[test]
+    fn stemmers_grow_within_their_bound() {
+        use crate::analysis::lang::{ADVERSARIAL, LANGUAGES};
+        let mut r = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: u64| {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            r % n
+        };
+        let (mut seen, mut most, mut panics) = (0usize, (0i64, String::new()), 0usize);
+        for l in LANGUAGES.iter().filter(|l| l.stem.is_some()) {
+            let stem = l.stem.unwrap();
+            let stemmer = stem.create();
+            let (t, growth) = stem.growth();
+            let (c, den) = stemmed_bytes(t);
+            let words = ADVERSARIAL.iter().find(|(name, _)| *name == l.name).map_or(&[][..], |(_, w)| *w);
+            assert!(!words.is_empty(), "{}: no adversarial words", l.name);
+            let letters: Vec<char> = words.iter().flat_map(|w| w.chars()).chain('a'..='z').collect();
+            let mut all: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            for _ in 0..20_000 {
+                let n = 1 + next(24) as usize;
+                all.push((0..n).map(|_| letters[next(letters.len() as u64) as usize]).collect());
+            }
+            // rust-stemmers' Greek panics on some words (an out-of-bounds slice: "ισαισα"); kept
+            // out of the bound, and no other stemmer may panic
+            let ok = |w: &String| std::panic::catch_unwind(|| stemmer.stem(w).len()).is_ok();
+            let (all, panicked): (Vec<String>, Vec<String>) = all.into_iter().partition(ok);
+            assert!(panicked.is_empty() || l.name == "greek", "{} panics on {panicked:?}", l.name);
+            panics += panicked.len();
+            for w in &all {
+                let s = stemmer.stem(w);
+                seen += 1;
+                if s.len() as i64 - w.len() as i64 > most.0 {
+                    most = (s.len() as i64 - w.len() as i64, format!("{} {w:?} -> {s:?}", l.name));
+                }
+                assert!(3 * s.len() as u64 <= (3 + t) * w.len() as u64 + 3 * growth, "{} {w:?} -> {s:?}: more than ({t}, {growth}) longer", l.name);
+            }
+            // the whole chain, unsplit, then split at the default maxtoken
+            let whole: Analyzer = format!("standard stem={} maxtoken=none", l.name).parse().unwrap();
+            let split: Analyzer = format!("standard stem={}", l.name).parse().unwrap();
+            assert_eq!(split.positions_per_byte(), Some(1), "{}", l.name);
+            for w in &all {
+                let n = w.len() as u64;
+                let mut bytes = 0u64;
+                whole.for_each_token(w, |t, _, _| bytes += t.len() as u64);
+                assert!(bytes * den <= c * n + growth * den, "{} {w:?}: {bytes} bytes", l.name);
+                let mut chunks = 0u64;
+                split.for_each_token(w, |_, _, _| chunks += 1);
+                assert!(chunks <= n, "{} {w:?}: {chunks} chunks", l.name);
+            }
+        }
+        eprintln!("{seen} words, most growth {most:?}; Greek panicked on {panics}");
+    }
+
     #[test]
     fn positions_per_byte_follows_the_emission_path() {
         let ppb = |form: &str| form.parse::<Analyzer>().unwrap().positions_per_byte();
         assert_eq!(ppb("whitespace"), Some(1), "no maxtoken: a token per word");
         assert_eq!(ppb("standard long=truncate"), Some(1));
         assert_eq!(ppb("standard"), Some(2), "maxtoken splits");
-        assert_eq!(ppb("standard stem=english"), None, "a stemmer before the split");
+        // a stemmed word of n bytes is at most (4 + t) n + d bytes, cut into chunks of at least
+        // maxtoken - 3: one per byte where 4 + t + d <= maxtoken - 3
+        assert_eq!(ppb("standard stem=english"), Some(1), "stemmed, split at 256");
+        assert_eq!(ppb("standard stem=greek"), Some(1), "Greek grows by at most 114 bytes");
+        assert_eq!(ppb("standard stem=greek maxtoken=121"), Some(1));
+        assert_eq!(ppb("standard stem=greek maxtoken=120"), None);
+        assert_eq!(ppb("standard stem=english maxtoken=12"), Some(1), "English: at most 5 bytes");
+        assert_eq!(ppb("standard stem=english maxtoken=11"), None);
+        assert_eq!(ppb("standard stem=arabic maxtoken=8"), Some(1), "Arabic: 1 byte per 3");
+        assert_eq!(ppb("standard stem=arabic maxtoken=7"), None);
+        assert_eq!(ppb("standard stem=english maxtoken=4"), None, "tiny chunks");
         assert_eq!(ppb("standard stem=english long=truncate"), Some(1));
         assert_eq!(ppb("standard stem=english maxtoken=none"), Some(1));
         assert_eq!(ppb("edge_ngram ngram=2,4"), Some(1));

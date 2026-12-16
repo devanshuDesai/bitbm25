@@ -21,7 +21,7 @@ use std::io;
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::analyzer::{elements, limit_text, position_limit, positions_over_limit, span_limit, try_field_tokens};
+use crate::analyzer::{elements, limit_text, position_limit, positions_over_limit, span_limit, term_bytes_limit, try_field_tokens};
 use crate::{Analyzer, PositionGaps, Schema, TextValue};
 
 /// `analyzed-row-invalid` (InvalidData): a section the decoder refuses, or a row the writer
@@ -172,7 +172,7 @@ impl RowAnalyzer {
     fn encode(&self, scratch: &mut RowScratch, texts: &[Option<TextValue>], out: &mut BoundedBuf, stop: &dyn Fn() -> bool) -> io::Result<()> {
         out.varint(texts.iter().flatten().count() as u64)?;
         let RowScratch { text, spans, order } = scratch;
-        let (mut tokens, mut total) = (0u64, 0u64);
+        let (mut tokens, mut total, mut term_bytes) = (0u64, 0u64, 0u64);
         for (f, value) in texts.iter().enumerate() {
             let Some(value) = value else { continue };
             let spec = &self.schema.fields[f];
@@ -212,6 +212,10 @@ impl RowAnalyzer {
                 let len = term(run[0]).len();
                 if limit.is_some_and(|m| len > m) {
                     return Err(invalid(format!("a term of {len} bytes where field {f}'s analyzer emits at most {}", limit.unwrap_or(0))));
+                }
+                term_bytes += len as u64;
+                if term_bytes > term_bytes_limit() {
+                    return Err(invalid(format!("a row's distinct terms hold at most {} bytes", limit_text(term_bytes_limit()))));
                 }
                 count += 1;
             }
@@ -364,7 +368,7 @@ pub(crate) fn decode(record_fields: usize, fields: usize, field: impl Fn(usize) 
     if present > record_fields as u64 {
         return Err(invalid(format!("{present} fields present in a record of {record_fields}")));
     }
-    let (mut total, mut last_field) = (0u64, None);
+    let (mut total, mut term_bytes, mut last_field) = (0u64, 0u64, None);
     let (mut term, mut positions): (Vec<u8>, Vec<u32>) = (Vec::new(), Vec::new());
     for _ in 0..present {
         let f = r.varint()?;
@@ -397,6 +401,12 @@ pub(crate) fn decode(record_fields: usize, fields: usize, field: impl Fn(usize) 
             let len = r.varint()?;
             if limit.is_some_and(|m| shared.saturating_add(len) > m as u64) {
                 return Err(invalid(format!("field {f}: a term of {} bytes where its analyzer emits at most {}", shared.saturating_add(len), limit.unwrap_or(0))));
+            }
+            // the row's distinct term bytes, before any is held: a term may share the whole term
+            // before, so a short section can describe terms quadratic in its length
+            term_bytes = term_bytes.saturating_add(shared).saturating_add(len);
+            if term_bytes > term_bytes_limit() {
+                return Err(invalid(format!("a row's distinct terms hold at most {} bytes", limit_text(term_bytes_limit()))));
             }
             let suffix = r.take(len)?;
             if k > 0 && suffix <= &term[shared as usize..] {

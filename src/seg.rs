@@ -2887,7 +2887,7 @@ pub struct Builder {
     lens: Vec<u32>,               // scratch: the row's emitted terms per field
     exts: Vec<u32>,               // scratch: its positions' extent per field
     key: Vec<u8>,                 // scratch: a lexicon key
-    staged: Staged,               // scratch: the analyzed row being added
+    present: Vec<bool>,           // scratch: which fields an analyzed row holds
 }
 
 /// One text field while building: its configuration, analyzer and per-row figures.
@@ -2906,7 +2906,7 @@ impl FieldBuild {
 }
 
 /// `builder-limit` for a position past the builder's limit (I21): what `add_row` raises for a
-/// `PositionOverflow`, and `add_analyzed` for a staged position past it.
+/// `PositionOverflow`, and `add_analyzed` for a decoded position past it.
 fn positions_limit() -> io::Error {
     crate::refuse("builder-limit", crate::analyzer::position_overflow_text())
 }
@@ -2988,44 +2988,23 @@ fn post(terms: &mut std::collections::HashMap<Vec<u8>, u32>, postings: &mut Vec<
     *held += p.bytes.capacity() - cap;
 }
 
-/// One analyzed row, staged while its section decodes (`add_analyzed`): each field's length,
-/// extent and presence, and its terms' lexicon keys, tfs and positions, committed only once the
-/// whole section is valid. Reused from row to row.
-#[derive(Default)]
-struct Staged {
+/// `add_analyzed`'s first pass over a section: the decoder validates it whole, and this checks
+/// the builder's own limits as `add_row` does (refused alike, `builder-limit`) and gathers the
+/// row's figures: each field's presence, length and extent, and how many of its terms are new to
+/// the builder. It holds no term: the second pass posts them from the section again.
+struct RowCheck<'a> {
+    terms: &'a std::collections::HashMap<Vec<u8>, u32>,
     multi: bool,
-    present: Vec<bool>,
-    lens: Vec<u32>,
-    exts: Vec<u32>,
-    keys: Vec<u8>,
-    terms: Vec<StagedTerm>,
-    pos: Vec<u32>,
+    present: &'a mut Vec<bool>,
+    lens: &'a mut Vec<u32>,
+    exts: &'a mut Vec<u32>,
+    key: &'a mut Vec<u8>,
     field: u16,
     total: u64,
+    new_terms: usize,
 }
 
-struct StagedTerm {
-    key: std::ops::Range<usize>,
-    tf: u32,
-    pos: std::ops::Range<usize>,
-    field: u16,
-}
-
-impl Staged {
-    fn start(&mut self, fields: &[FieldBuild]) {
-        let n = fields.len();
-        self.multi = n > 1;
-        (self.present.clear(), self.lens.clear(), self.exts.clear());
-        self.present.resize(n, false);
-        self.lens.resize(n, 0);
-        self.exts.resize(n, 0);
-        (self.keys.clear(), self.terms.clear(), self.pos.clear());
-        self.total = 0;
-    }
-}
-
-impl crate::analyzed::AnalyzedSink for Staged {
-    // the builder's own limits, checked as `add_row` checks them and refused alike
+impl crate::analyzed::AnalyzedSink for RowCheck<'_> {
     fn field(&mut self, field: usize, dl: u32, extent: u32) -> io::Result<()> {
         self.total += u64::from(dl);
         check_spans(usize::try_from(self.total).unwrap_or(usize::MAX))?;
@@ -3036,20 +3015,61 @@ impl crate::analyzed::AnalyzedSink for Staged {
         Ok(())
     }
 
-    fn term(&mut self, term: &[u8], tf: u32, positions: &[u32]) -> io::Result<()> {
+    fn term(&mut self, term: &[u8], _: u32, positions: &[u32]) -> io::Result<()> {
         if positions.last().is_some_and(|&p| u64::from(p) >= crate::analyzer::position_limit()) {
             return Err(positions_limit());
         }
-        let start = self.keys.len();
-        if self.multi {
-            self.keys.extend_from_slice(&self.field.to_be_bytes());
-        }
-        self.keys.extend_from_slice(term);
-        let at = self.pos.len();
-        self.pos.extend_from_slice(positions);
-        self.terms.push(StagedTerm { key: start..self.keys.len(), tf, pos: at..self.pos.len(), field: self.field });
+        let known = match self.multi {
+            true => {
+                lexicon_key(self.key, self.field, term);
+                self.terms.contains_key(&self.key[..])
+            }
+            false => self.terms.contains_key(term),
+        };
+        self.new_terms += usize::from(!known);
         Ok(())
     }
+}
+
+/// `add_analyzed`'s second pass: posts each term of a section the first pass accepted.
+struct RowPost<'a> {
+    terms: &'a mut std::collections::HashMap<Vec<u8>, u32>,
+    postings: &'a mut Vec<BuildTerm>,
+    held: &'a mut usize,
+    fields: &'a [FieldBuild],
+    key: &'a mut Vec<u8>,
+    row: u32,
+    field: u16,
+}
+
+impl crate::analyzed::AnalyzedSink for RowPost<'_> {
+    fn field(&mut self, field: usize, _: u32, _: u32) -> io::Result<()> {
+        self.field = field as u16;
+        Ok(())
+    }
+
+    fn term(&mut self, term: &[u8], tf: u32, positions: &[u32]) -> io::Result<()> {
+        let keep = self.fields[self.field as usize].cfg.positions.then(|| positions.iter().copied());
+        if self.fields.len() > 1 {
+            lexicon_key(self.key, self.field, term);
+            post(self.terms, self.postings, self.held, &self.key[..], self.row, tf as usize, keep);
+        } else {
+            post(self.terms, self.postings, self.held, term, self.row, tf as usize, keep);
+        }
+        Ok(())
+    }
+}
+
+/// What the decoder reads per field of `fields`: its term limit and whether it keeps positions.
+fn field_limits(fields: &[FieldBuild]) -> impl Fn(usize) -> (Option<usize>, bool) + '_ {
+    |f| (crate::analyzed::term_limit(&fields[f].analyzer), fields[f].cfg.positions)
+}
+
+/// A several-field segment's lexicon key: the field (big-endian), then the term.
+fn lexicon_key(key: &mut Vec<u8>, field: u16, term: &[u8]) {
+    key.clear();
+    key.extend_from_slice(&field.to_be_bytes());
+    key.extend_from_slice(term);
 }
 
 impl Builder {
@@ -3094,7 +3114,7 @@ impl Builder {
             lens: Vec::new(),
             exts: Vec::new(),
             key: Vec::new(),
-            staged: Staged::default(),
+            present: Vec::new(),
         }
     }
 
@@ -3121,8 +3141,6 @@ impl Builder {
         let rows = fields + columns + self.ids.capacity() * size_of::<u64>();
         let terms = self.terms.capacity() * (size_of::<(Vec<u8>, u32)>() + 1) + self.postings.capacity() * size_of::<BuildTerm>();
         let scratch = self.text.capacity() + self.spans.capacity() * size_of::<(std::ops::Range<usize>, u32, u16)>() + self.by_text.capacity() * 4;
-        let st = &self.staged;
-        let scratch = scratch + st.keys.capacity() + st.terms.capacity() * size_of::<StagedTerm>() + st.pos.capacity() * 4;
         rows + terms + scratch + self.held
     }
 
@@ -3186,6 +3204,24 @@ impl Builder {
         let (buf, spans) = (&mut self.text, &mut self.spans);
         buf.clear();
         spans.clear();
+        // the common case, one string in one field whose gaps collapse, placed as `try_place`
+        // places it without its per-token checks: positions never fall, so the last is the
+        // highest, and one check after the loop refuses what `try_place` would (any position at
+        // or past the limit, before narrowing); nothing is committed before it
+        if let ([field], [Some(TextValue::One(text))]) = (&self.fields[..], texts) {
+            if field.cfg.gaps == PositionGaps::Collapse {
+                let mut last = -1i64;
+                field.analyzer.for_each_token(text, |t, _, inc| {
+                    last += i64::from(inc.min(1));
+                    buf.push_str(t);
+                    spans.push((buf.len() - t.len()..buf.len(), last as u32, 0));
+                });
+                if last >= 0 && last as u64 >= crate::analyzer::position_limit() {
+                    return Err(positions_limit());
+                }
+                return self.commit(id, texts);
+            }
+        }
         for (f, (field, text)) in self.fields.iter().zip(texts).enumerate() {
             if let Some(v) = text {
                 crate::analyzer::try_place(&field.analyzer, field.cfg.gaps, crate::analyzer::elements(v), |t, p| {
@@ -3201,19 +3237,30 @@ impl Builder {
     /// Adds a row with the host's `id` from its analyzed section (`RowAnalyzer::analyze_row`,
     /// written under `record_fields` fields; the others are NULL) and `values`, each covered
     /// column's: the segment `add_row` builds from the row's texts, without analyzing them again.
-    /// The section is decoded streaming and validated whole (`decode_analyzed`) before the row's
-    /// postings, staged meanwhile, are committed, so a refusal changes nothing: a malformed section
-    /// is `analyzed-row-invalid`, a row past a segment's limits `builder-limit` as in `add_row`.
+    /// Two passes over the section, holding no term between them: the first validates it whole
+    /// (`decode_analyzed`) and checks the segment's limits; the second, only once all of it
+    /// passed, posts its terms. So a refusal changes nothing: a malformed section is
+    /// `analyzed-row-invalid`, a row past a segment's limits `builder-limit` as in `add_row`.
     pub fn add_analyzed(&mut self, id: u64, record_fields: usize, section: &[u8], values: &[Value]) -> io::Result<()> {
         self.take_values(values)?;
         self.row_room()?;
-        let mut st = std::mem::take(&mut self.staged);
-        st.start(&self.fields);
+        let n = self.fields.len();
+        (self.present.clear(), self.lens.clear(), self.exts.clear());
+        self.present.resize(n, false);
+        self.lens.resize(n, 0);
+        self.exts.resize(n, 0);
+        let mut check = RowCheck { terms: &self.terms, multi: n > 1, present: &mut self.present, lens: &mut self.lens, exts: &mut self.exts, key: &mut self.key, field: 0, total: 0, new_terms: 0 };
+        crate::analyzed::decode(record_fields, n, field_limits(&self.fields), section, &mut check)?;
+        if self.postings.len() + check.new_terms > NONE as usize {
+            return Err(crate::refuse("builder-limit", "a segment holds at most 2^32 - 1 distinct terms"));
+        }
+        let present = &self.present;
+        let row = push_row(&mut self.ids, &mut self.pending, &mut self.columns, &mut self.held, &mut self.fields, id, &self.lens, &self.exts, |f| !present[f]);
         let fields = &self.fields;
-        let decoded = crate::analyzed::decode(record_fields, fields.len(), |f| (crate::analyzed::term_limit(&fields[f].analyzer), fields[f].cfg.positions), section, &mut st);
-        let r = decoded.and_then(|()| self.commit_staged(id, &st));
-        self.staged = st;
-        r
+        let mut posts = RowPost { terms: &mut self.terms, postings: &mut self.postings, held: &mut self.held, fields, key: &mut self.key, row, field: 0 };
+        // the same bytes, decoded the same way: what the first pass accepted, this one does
+        crate::analyzed::decode(record_fields, n, field_limits(fields), section, &mut posts).expect("a section the first pass accepted");
+        Ok(())
     }
 
     /// Checks `values`, each covered column's, and holds them for the row being added.
@@ -3293,6 +3340,12 @@ impl Builder {
             ext[*f as usize] = ext[*f as usize].max(p.checked_add(1).ok_or_else(positions_limit)?);
         }
         // one field: a term's key is its text, looked up in place
+        // the row's distinct term bytes (`term_bytes_limit`) are at most its tokens' bytes, `buf`:
+        // counted only past the limit
+        let limit = crate::analyzer::term_bytes_limit();
+        if buf.len() as u64 > limit && by_text.chunk_by(same).map(|r| spans[r[0] as usize].0.len() as u64).sum::<u64>() > limit {
+            return Err(crate::refuse("builder-limit", format!("a row's distinct terms hold at most {} bytes", crate::analyzer::limit_text(limit))));
+        }
         let mut k = std::mem::take(&mut self.key);
         let new_terms = by_text
             .chunk_by(same)
@@ -3321,20 +3374,6 @@ impl Builder {
             }
         }
         self.key = k;
-        Ok(())
-    }
-
-    /// Adds the row `add_analyzed` staged in `st` from a section the decoder accepted.
-    fn commit_staged(&mut self, id: u64, st: &Staged) -> io::Result<()> {
-        let new_terms = st.terms.iter().filter(|t| !self.terms.contains_key(&st.keys[t.key.clone()])).count();
-        if self.postings.len() + new_terms > NONE as usize {
-            return Err(crate::refuse("builder-limit", "a segment holds at most 2^32 - 1 distinct terms"));
-        }
-        let row = push_row(&mut self.ids, &mut self.pending, &mut self.columns, &mut self.held, &mut self.fields, id, &st.lens, &st.exts, |f| !st.present[f]);
-        for t in &st.terms {
-            let positions = self.fields[t.field as usize].cfg.positions.then(|| st.pos[t.pos.clone()].iter().copied());
-            post(&mut self.terms, &mut self.postings, &mut self.held, &st.keys[t.key.clone()], row, t.tf as usize, positions);
-        }
         Ok(())
     }
 
