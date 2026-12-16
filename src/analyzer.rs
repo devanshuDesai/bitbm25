@@ -205,9 +205,9 @@ impl Analyzer {
     /// increment (a term's, or a drop's), except:
     /// - a word `maxtoken` splits (`long=split`) yields a term per chunk, each at least one byte
     ///   of the word as filtered: folding at most doubles a word (`folding_at_most_doubles`), so 2
-    ///   per byte; with a stemmer, a word of n bytes filters to at most c n + d bytes
-    ///   (`STEMMED_BYTES`), cut into chunks of at least maxtoken - 3 bytes but the last, so 1 per
-    ///   byte where c + d <= maxtoken - 3 (c n + d <= (c + d) n), else no bound;
+    ///   per byte; with a stemmer, a word of n bytes filters to at most c n + d bytes, and two
+    ///   consecutive chunks hold at least maxtoken - 2 bytes (one alone may hold 1), so at most n
+    ///   chunks where 2 (c + d) + 2 <= maxtoken (`STEMMED_BYTES`), else no bound;
     /// - `ngram` stacks up to `max - min + 1` grams on each character of the folded value, which
     ///   has at most 2 characters per byte;
     /// - `edge_ngram` stacks at most one prefix per character on a word: 1;
@@ -222,8 +222,8 @@ impl Analyzer {
             (true, Some(i)) => {
                 let (t, d) = analysis::lang::LANGUAGES[i].stem.map_or((0, 0), analysis::lang::Stem::growth);
                 let (c, den) = stemmed_bytes(t);
-                let chunk = self.f.max_token.map_or(0, |m| m as u64).saturating_sub(3);
-                (c + d * den <= chunk * den).then_some(1)
+                let max = self.f.max_token.map_or(0, |m| m as u64);
+                (2 * (c + d * den) + 2 * den <= max * den).then_some(1)
             }
         };
         match self.tok {
@@ -255,6 +255,16 @@ impl Analyzer {
 /// So the output is at most 4/3 K + (N - K) + t N / 3 + d <= (4/3 + t/3) 3n + d bytes, K the
 /// decomposed bytes of z's characters the stemmer kept. `stemmed_word_bound_constants` checks
 /// the three ratios over every scalar value, `stemmers_grow_within_their_bound` the whole.
+///
+/// Split, those G <= c n + d bytes are at most n chunks where P = maxtoken - 2 >= 2 (c + d).
+/// `long::split` packs whole clusters greedily, so a chunk may hold 1 byte, but two consecutive
+/// chunks hold at least P: a chunk ends either because the next cluster doesn't fit, and the
+/// next chunk starts with that cluster (together more than maxtoken bytes) or with a cut piece
+/// of it (at least maxtoken - 3, a character being at most 4 bytes), or as such a cut piece,
+/// before a chunk of at least 1. Pairing them off, k chunks hold G >= floor(k/2) P + (k mod 2),
+/// which grows with k; were k >= n + 1, then for n odd G >= (n + 1) P / 2 >= (n + 1)(c + d) >
+/// c n + d (c > 0), and for n even G >= n P / 2 + 1 >= n (c + d) + 1 > c n + d, each past the
+/// bound. `split_chunks_stay_within_positions_per_byte` checks the pairs and the positions.
 const FOLD_NFD: (u64, u64) = (3, 1);
 const ASCII_FOLD: (u64, u64) = (4, 3);
 const STEMMED_BYTES: (u64, u64) = (FOLD_NFD.0 * ASCII_FOLD.0, FOLD_NFD.1 * ASCII_FOLD.1);
@@ -850,22 +860,105 @@ mod positions {
         eprintln!("{seen} words, most growth {most:?}; Greek panicked on {panics}");
     }
 
+    /// `long=split` cutting words of multi-byte grapheme clusters (combining sequences, Hangul
+    /// jamo, ZWJ and modifier emoji) at small maxtoken values and around each stemmer's
+    /// threshold: the chunker keeps `STEMMED_BYTES`'s lemma (two consecutive chunks hold at least
+    /// maxtoken - 2 bytes, one alone as little as 1), and through the whole chain a value's
+    /// positions stay within its bytes times `positions_per_byte`.
+    #[test]
+    fn split_chunks_stay_within_positions_per_byte() {
+        use crate::analysis::lang::LANGUAGES;
+        let small = ["a", "ŉ", "և", "ᾷ", "İ", "ß"];
+        let big = ["e\u{301}\u{302}\u{303}", "o\u{308}\u{308}\u{308}\u{308}", "\u{a960}\u{d7b0}\u{d7cb}", "\u{1100}\u{1100}\u{1161}\u{11a8}", "\u{a960}\u{a961}\u{d7b0}\u{d7b1}\u{d7cb}\u{d7cc}", "ΐ\u{301}\u{301}"];
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let mut values = Vec::new();
+        for s in small {
+            for b in big {
+                for r in [1, 2, 3, 20] {
+                    values.push(format!("{s}{b}").repeat(r));
+                    values.push(format!("{b}{s}").repeat(r));
+                }
+            }
+        }
+        values.extend(big.iter().map(|b| format!("{b} {family} {b}{b} {}", [family; 4].join("\u{200d}"))));
+        values.push("a👋🏽".repeat(8));
+        // the lemma, on the chunker; "a" then an 8-byte cluster cut at 7 attains maxtoken - 2
+        let chunks = |v: &str, max: usize| {
+            let mut out = Vec::new();
+            crate::analysis::long::split(v, max, |c| out.push(c.len()));
+            out
+        };
+        assert_eq!(chunks("a👋🏽", 7), [1, 4, 4]);
+        for v in &values {
+            for max in 4..=48 {
+                let c = chunks(v, max);
+                assert!(c.iter().all(|&n| (1..=max).contains(&n)) && c.iter().sum::<usize>() == v.len(), "{v:?} at {max}: {c:?}");
+                assert!(c.windows(2).all(|p| p[0] + p[1] + 2 >= max), "{v:?} at {max}: {c:?}");
+            }
+        }
+        let positions = |a: &Analyzer, v: &str| {
+            let mut p = 0u64;
+            a.for_each_token(v, |_, _, inc| p += u64::from(inc));
+            p
+        };
+        // unstemmed, every chunk is at least a byte of a word folding at most doubles: 2
+        for accents in ["preserve", "fold"] {
+            for m in 4..=12 {
+                let a: Analyzer = format!("standard accents={accents} maxtoken={m}").parse().unwrap();
+                assert_eq!(a.positions_per_byte(), Some(2));
+                assert!(values.iter().all(|v| positions(&a, v) <= 2 * v.len() as u64), "accents={accents} maxtoken={m}");
+            }
+        }
+        for l in LANGUAGES.iter().filter(|l| l.stem.is_some()) {
+            let (t, d) = l.stem.unwrap().growth();
+            // the smallest maxtoken with a bound: 2 (c + d) + 2, c = 4 + t
+            let threshold = 10 + 2 * (t + d);
+            let old = 7 + t + d;
+            for accents in ["preserve", "fold"] {
+                let at = |m: String| format!("standard stem={} accents={accents} maxtoken={m}", l.name).parse::<Analyzer>().unwrap();
+                let whole = at("none".into());
+                let unsplit: Vec<u64> = values.iter().map(|v| positions(&whole, v)).collect();
+                let mut ms: Vec<u64> = (4..=12).chain(threshold - 2..=threshold + 2).chain([old - 1, old, old + 1]).collect();
+                ms.sort_unstable();
+                ms.dedup();
+                for m in ms {
+                    let a = at(m.to_string());
+                    let Some(ppb) = a.positions_per_byte() else { continue };
+                    let mut split = 0;
+                    for (v, &u) in values.iter().zip(&unsplit) {
+                        let p = positions(&a, v);
+                        split += usize::from(p > u);
+                        assert!(p <= v.len() as u64 * ppb, "{} accents={accents} maxtoken={m}: {v:?}, {} bytes, {p} positions", l.name, v.len());
+                    }
+                    assert!(split > 0, "{} accents={accents} maxtoken={m}: nothing split", l.name);
+                }
+                let ppb = |m: u64| at(m.to_string()).positions_per_byte();
+                assert_eq!((ppb(threshold - 1), ppb(threshold)), (None, Some(1)), "{} accents={accents}: threshold {threshold}", l.name);
+                assert_eq!(ppb(256), Some(1), "{} at the default maxtoken", l.name);
+            }
+        }
+    }
+
     #[test]
     fn positions_per_byte_follows_the_emission_path() {
         let ppb = |form: &str| form.parse::<Analyzer>().unwrap().positions_per_byte();
         assert_eq!(ppb("whitespace"), Some(1), "no maxtoken: a token per word");
         assert_eq!(ppb("standard long=truncate"), Some(1));
         assert_eq!(ppb("standard"), Some(2), "maxtoken splits");
-        // a stemmed word of n bytes is at most (4 + t) n + d bytes, cut into chunks of at least
-        // maxtoken - 3: one per byte where 4 + t + d <= maxtoken - 3
+        // a stemmed word of n bytes is at most (4 + t) n + d bytes, and two consecutive chunks
+        // hold at least maxtoken - 2: one per byte where 2 (4 + t + d) + 2 <= maxtoken
         assert_eq!(ppb("standard stem=english"), Some(1), "stemmed, split at 256");
         assert_eq!(ppb("standard stem=greek"), Some(1), "Greek grows by at most 114 bytes");
-        assert_eq!(ppb("standard stem=greek maxtoken=121"), Some(1));
-        assert_eq!(ppb("standard stem=greek maxtoken=120"), None);
-        assert_eq!(ppb("standard stem=english maxtoken=12"), Some(1), "English: at most 5 bytes");
-        assert_eq!(ppb("standard stem=english maxtoken=11"), None);
-        assert_eq!(ppb("standard stem=arabic maxtoken=8"), Some(1), "Arabic: 1 byte per 3");
-        assert_eq!(ppb("standard stem=arabic maxtoken=7"), None);
+        assert_eq!(ppb("standard stem=greek maxtoken=238"), Some(1));
+        assert_eq!(ppb("standard stem=greek maxtoken=237"), None);
+        assert_eq!(ppb("standard stem=french maxtoken=52"), Some(1), "French: at most 21 bytes");
+        assert_eq!(ppb("standard stem=french maxtoken=51"), None);
+        assert_eq!(ppb("standard stem=english maxtoken=20"), Some(1), "English: at most 5 bytes");
+        assert_eq!(ppb("standard stem=english maxtoken=19"), None);
+        assert_eq!(ppb("standard stem=arabic maxtoken=12"), Some(1), "Arabic: 1 byte per 3");
+        assert_eq!(ppb("standard stem=arabic maxtoken=11"), None);
+        assert_eq!(ppb("standard stem=german maxtoken=10"), Some(1), "German: no growth");
+        assert_eq!(ppb("standard stem=german maxtoken=9"), None);
         assert_eq!(ppb("standard stem=english maxtoken=4"), None, "tiny chunks");
         assert_eq!(ppb("standard stem=english long=truncate"), Some(1));
         assert_eq!(ppb("standard stem=english maxtoken=none"), Some(1));

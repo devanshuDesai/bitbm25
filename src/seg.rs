@@ -3339,13 +3339,13 @@ impl Builder {
             lens[*f as usize] += 1;
             ext[*f as usize] = ext[*f as usize].max(p.checked_add(1).ok_or_else(positions_limit)?);
         }
-        // one field: a term's key is its text, looked up in place
         // the row's distinct term bytes (`term_bytes_limit`) are at most its tokens' bytes, `buf`:
         // counted only past the limit
         let limit = crate::analyzer::term_bytes_limit();
         if buf.len() as u64 > limit && by_text.chunk_by(same).map(|r| spans[r[0] as usize].0.len() as u64).sum::<u64>() > limit {
             return Err(crate::refuse("builder-limit", format!("a row's distinct terms hold at most {} bytes", crate::analyzer::limit_text(limit))));
         }
+        // one field: a term's key is its text, looked up in place
         let mut k = std::mem::take(&mut self.key);
         let new_terms = by_text
             .chunk_by(same)
