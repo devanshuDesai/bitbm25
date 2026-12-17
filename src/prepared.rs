@@ -1563,14 +1563,28 @@ impl Segment {
     /// with their analyzer texts, columns), read from the header before anything is built. Err
     /// where opening would refuse the header.
     pub fn metadata_bytes(bytes: &[u8]) -> io::Result<u64> {
-        seg::metadata_bytes(bytes)
+        seg::metadata_bytes(bytes).map(seg::Metadata::peak)
     }
 
     /// `metadata_bytes` of the bytes this segment was opened from (a mapped file's header); a
     /// segment built in memory has none to read: Err(InvalidInput).
     pub fn held_metadata_bytes(&self) -> io::Result<u64> {
         let buf = self.0.held_bytes().ok_or_else(|| crate::bad_input("a segment built in memory has no header to read"))?;
-        seg::metadata_bytes(buf)
+        seg::metadata_bytes(buf).map(seg::Metadata::peak)
+    }
+
+    /// The Rust heap this opened segment retains for its header (what `metadata_bytes` counts,
+    /// less the section entries opening frees); Err(InvalidInput) for one built in memory.
+    pub fn retained_metadata_bytes(&self) -> io::Result<u64> {
+        let buf = self.0.held_bytes().ok_or_else(|| crate::bad_input("a segment built in memory has no header to read"))?;
+        seg::metadata_bytes(buf).map(seg::Metadata::retained)
+    }
+
+    /// A segment file's bytes, mapped, for `metadata_bytes` to read before `from_bytes` builds
+    /// anything from them (R14 class A3). The file must not change while mapped.
+    pub fn map_file(file: &std::fs::File) -> io::Result<Arc<dyn AsRef<[u8]> + Send + Sync>> {
+        // SAFETY: as `Segment::open`: bitbm25 never writes a file in place.
+        Ok(Arc::new(unsafe { memmap2::Mmap::map(file)? }))
     }
 }
 

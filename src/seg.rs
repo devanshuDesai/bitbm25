@@ -2485,6 +2485,21 @@ impl Index {
         self.buf.as_ref().map(|b| (**b).as_ref())
     }
 
+    /// Tests (pg's `test_replace_cache_file`): where the stored id `id` is in the bytes this index
+    /// was opened from, and its width; None if no row has it or nothing was opened.
+    #[cfg(feature = "oracle")]
+    pub(crate) fn stored_id_at(&self, id: u64) -> Option<(u64, usize)> {
+        let h = self.held_bytes()?;
+        let u16_at = |o: usize| u16::from_le_bytes(h[o..o + 2].try_into().unwrap());
+        let u32_at = |o: usize| u32::from_le_bytes(h[o..o + 4].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(h[o..o + 8].try_into().unwrap());
+        let (table, _) = header_layout(u16_at(52) as usize, u16_at(54) as usize, u32_at(12) as usize);
+        let off = (0..u32_at(12) as usize).map(|k| table + SECTION_BYTES * k).find(|&e| u16_at(e) == S_IDS && u16_at(e + 2) == 0).map(|e| u64_at(e + 8))?;
+        let width = 1usize << self.ids.code();
+        let row = (0..self.ids.len()).find(|&r| self.ids.get(r) == id)?;
+        Some((off + (row * width) as u64, width))
+    }
+
     /// Reads every byte of an opened index and checks it against the checksums written by `save`.
     /// An index that was built in memory has nothing to check against and always passes.
     pub fn verify(&self) -> io::Result<()> {
@@ -3259,7 +3274,7 @@ pub(crate) struct FieldInput {
 /// (`entries`) or the `Arc` the index then moves into, whichever is larger, beside the table
 /// kept, the fields with their analyzer texts, the columns and a range column's inner kind. Err
 /// where opening refuses the header.
-pub(crate) fn metadata_bytes(h: &[u8]) -> io::Result<u64> {
+pub(crate) fn metadata_bytes(h: &[u8]) -> io::Result<Metadata> {
     if h.len() < FIELDS_AT || &h[..8] != MAGIC {
         return Err(invalid("not a bitbm25 index"));
     }
@@ -3302,7 +3317,29 @@ pub(crate) fn metadata_bytes(h: &[u8]) -> io::Result<u64> {
     let entries = n_secs * std::mem::size_of::<((u16, u16), (u64, u64, u32), u16)>();
     let arc = 2 * std::mem::size_of::<usize>() + std::mem::size_of::<Index>();
     let kept = n_secs * std::mem::size_of::<(u64, u64, u32)>() + n_fields * std::mem::size_of::<FieldData>() + texts + n_cols * std::mem::size_of::<ColumnData>() + ranges * std::mem::size_of::<crate::ColumnKind>();
-    Ok((kept + entries.max(arc)) as u64)
+    Ok(Metadata { kept: kept as u64, opening: entries as u64, arc: arc as u64 })
+}
+
+/// What opening a header allocates (R14 class A3): `kept` stays with the segment, with its `Arc`
+/// and `Index` (`arc`); `opening` (the section entries) is scratch freed before `from_bytes`
+/// returns, which never overlaps the `Arc`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Metadata {
+    pub(crate) kept: u64,
+    pub(crate) opening: u64,
+    pub(crate) arc: u64,
+}
+
+impl Metadata {
+    /// The most opening holds at once.
+    pub(crate) fn peak(self) -> u64 {
+        self.kept + self.opening.max(self.arc)
+    }
+
+    /// What the opened segment retains.
+    pub(crate) fn retained(self) -> u64 {
+        self.kept + self.arc
+    }
 }
 
 /// One output field as a prepared merge's estimate sees it (R14 E4–E6).

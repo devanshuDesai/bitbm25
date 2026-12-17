@@ -1047,6 +1047,12 @@ pub fn column_encoding(seg: &crate::Segment, column: u16) -> Option<([u16; 4], b
     seg.index().columns.get(column as usize).map(|c| (c.tags(), c.is_dict()))
 }
 
+/// Where row id `id` is stored in the bytes `seg` was opened from, and its width (pg's
+/// `test_replace_cache_file`).
+pub fn stored_id_at(seg: &crate::Segment, id: u64) -> Option<(u64, usize)> {
+    seg.index().stored_id_at(id)
+}
+
 pub const PLAIN_TAG: u16 = crate::column::PLAIN;
 pub const DICT_TAG: u16 = crate::column::DICT;
 
