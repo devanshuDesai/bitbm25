@@ -3,7 +3,7 @@
 //!
 //! Its own binary, for a counting `#[global_allocator]` that charges each allocation to the site
 //! the engine names (`oracle::Site`, C22) and can refuse past a ceiling (C4, I11). Run as
-//! `cargo test --test merge_memory --features oracle,fail_reservation -- --test-threads=1`
+//! `cargo test --test merge_memory --features oracle,fail_reservation,negative_control -- --test-threads=1`
 //! (`required-features` in Cargo.toml); every test also takes one lock, so a parallel run is
 //! still serial.
 //!
