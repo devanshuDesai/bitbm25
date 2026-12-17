@@ -3349,9 +3349,9 @@ impl Held {
         Held { limit, out, ..Held::default() }
     }
 
-    /// Adds `n` bytes of growth, unless a limit would be passed: then `merge-scratch-limit`,
-    /// nothing added (the write that would grow the file is not made).
-    fn grow(&self, n: u64) -> io::Result<()> {
+    /// Reserves `n` bytes of growth before a write, unless a limit would be passed: then
+    /// `merge-scratch-limit`, nothing reserved (the write that would grow the file is not made).
+    fn reserve(&self, n: u64) -> io::Result<()> {
         for l in [&self.out, &self.limit].into_iter().flatten() {
             if !l.fits(n) {
                 return Err(crate::refused(io::ErrorKind::StorageFull, "merge-scratch-limit", format!("this merge's {} would pass its limit of {} bytes", l.what, l.max), None));
@@ -3360,9 +3360,20 @@ impl Held {
         for l in [&self.out, &self.limit].into_iter().flatten() {
             l.used.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
         }
-        #[cfg(feature = "measure")]
-        meter::grew(self, n);
         Ok(())
+    }
+
+    /// After the write: `reserved` bytes were reserved and the file grew by `grew` of them; the
+    /// rest goes back (a short or failed write is charged only for what it wrote, F15).
+    fn settle(&self, reserved: u64, grew: u64) {
+        let back = reserved - grew;
+        if back > 0 {
+            for l in [&self.out, &self.limit].into_iter().flatten() {
+                l.used.fetch_sub(back, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        #[cfg(feature = "measure")]
+        meter::grew(self, grew);
     }
 }
 
@@ -3415,8 +3426,8 @@ pub use meter::take_scratch_peak;
 
 /// A scratch file: its growth is counted against `held` (its directory's count and limits) as it
 /// is written; seeking back and writing over bytes it holds adds nothing.
-pub(crate) struct ScratchFile {
-    f: File,
+pub(crate) struct ScratchFile<F = File> {
+    f: F,
     at: u64,
     len: u64,
     held: Option<Held>,
@@ -3432,18 +3443,24 @@ pub(crate) fn into_file(f: ScratchFile) -> File {
     f.f
 }
 
-impl Write for ScratchFile {
+impl<F: Write> Write for ScratchFile<F> {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        let end = self.at + b.len() as u64;
-        if end > self.len {
-            if let Some(h) = &self.held {
-                h.grow(end - self.len)?;
-            }
+        // the growth this write may make, reserved first; settled at what it made
+        let reserved = (self.at + b.len() as u64).saturating_sub(self.len);
+        if let (Some(h), true) = (&self.held, reserved > 0) {
+            h.reserve(reserved)?;
         }
-        let n = self.f.write(b)?;
-        let end = self.at + n as u64;
-        self.len = self.len.max(end);
-        self.at = end;
+        let r = self.f.write(b);
+        let len = match &r {
+            Ok(n) => self.len.max(self.at + *n as u64),
+            Err(_) => self.len,
+        };
+        if let Some(h) = &self.held {
+            h.settle(reserved, len - self.len);
+        }
+        let n = r?;
+        self.at += n as u64;
+        self.len = len;
         Ok(n)
     }
 
@@ -3452,7 +3469,7 @@ impl Write for ScratchFile {
     }
 }
 
-impl Seek for ScratchFile {
+impl<F: Seek> Seek for ScratchFile<F> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         self.at = self.f.seek(pos)?;
         Ok(self.at)
@@ -4531,6 +4548,45 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sink that takes at most `max` bytes a call, then fails once `fail_at` bytes are in.
+    struct Short {
+        max: usize,
+        fail_at: usize,
+        got: Vec<u8>,
+    }
+
+    impl Write for Short {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            if self.got.len() >= self.fail_at {
+                return Err(io::Error::other("the sink refuses"));
+            }
+            let n = b.len().min(self.max);
+            self.got.extend_from_slice(&b[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// F15 (Codex M2): a short write is charged for the bytes it wrote, once; a refused write is
+    /// charged nothing: a limit of exactly the bytes written is never passed.
+    #[test]
+    fn short_scratch_writes_charged_once() {
+        let limit = ScratchLimit::new(1000, "scratch");
+        let held = Held::limited(Some(limit.clone()), None);
+        let mut f = ScratchFile { f: Short { max: 100, fail_at: usize::MAX, got: Vec::new() }, at: 0, len: 0, held: Some(held.clone()) };
+        f.write_all(&[7u8; 1000]).expect("1,000 bytes under a limit of 1,000, 100 at a time");
+        assert_eq!(f.f.got.len(), 1000);
+        assert_eq!(limit.used.load(std::sync::atomic::Ordering::Relaxed), 1000, "charged once");
+        // a sink that fails: nothing charged for the refused write
+        let limit = ScratchLimit::new(1000, "scratch");
+        let mut g = ScratchFile { f: Short { max: 1000, fail_at: 300, got: Vec::new() }, at: 0, len: 0, held: Some(Held::limited(Some(limit.clone()), None)) };
+        g.write_all(&[1u8; 300]).unwrap();
+        assert!(g.write_all(&[2u8; 500]).is_err());
+        assert_eq!(limit.used.load(std::sync::atomic::Ordering::Relaxed), 300, "the refused write is not charged");
+    }
 
     /// I21: the whole-row span count, the builder's permutation limit: 2^32 - 1 spans pass, one
     /// more is `builder-limit`, checked before the permutation is built.

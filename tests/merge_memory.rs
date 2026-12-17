@@ -813,12 +813,19 @@ fn mixed_schema_cuts() {
         let cuts = oracle::prepared_cuts(&p);
         assert!(cuts.len() >= 3, "several batches: {}", cuts.len());
         let a = p.assemble().unwrap();
-        let firsts: Vec<Vec<u8>> = oracle::take_batches().into_iter().skip(1).map(|b| b.0).collect();
+        let batches = oracle::take_batches();
         drop(a);
-        // a batch with no live term records no first key: every recorded one is a cut, in order
-        assert!(firsts.iter().all(|f| cuts.iter().any(|c| f >= c)), "threads {threads}");
-        let at: Vec<usize> = firsts.iter().map(|f| cuts.iter().rposition(|c| f >= c).unwrap()).collect();
-        assert!(at.windows(2).all(|w| w[0] < w[1]), "threads {threads}: batches follow the cut table {at:?}");
+        // one record per batch of the cut table, in order (F18: a missing record shows); a batch
+        // with no live term records an empty first key; every other starts within its own cuts
+        assert_eq!(batches.len(), cuts.len() + 1, "threads {threads}: one record per batch");
+        for (b, (first, _, _)) in batches.iter().enumerate() {
+            if first.is_empty() {
+                continue;
+            }
+            assert!(b == 0 || first >= &cuts[b - 1], "threads {threads}: batch {b} starts before its cut");
+            assert!(b == cuts.len() || first < &cuts[b], "threads {threads}: batch {b} starts past the next cut");
+        }
+        assert!(batches.iter().skip(1).filter(|b| !b.0.is_empty()).count() >= 2, "threads {threads}: several batches past the first hold terms");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
@@ -831,6 +838,81 @@ fn checksum_matches_manifest_crc() {
     let mut out = Vec::new();
     seg.write_to(&mut out).unwrap();
     assert_eq!(seg.checksum(&|| false).unwrap(), (out.len() as u64, crc32(&out)));
+}
+
+/// A small segment (a few KiB): one positions field and an int column, its file and a copy
+/// opened from those bytes.
+fn tiny() -> (Segment, Vec<u8>) {
+    let mut s = Schema::new(SchemaId { base: 3007, paths: 0 }, vec![field()], vec![ColumnSpec::new(ColumnKind::Int, false)]);
+    s.order_field = Some(0);
+    let row = |id: u64, _: &mut Rng| (vec![Some(format!("t{} odd{}", id % 3, id))], vec![Value::Int(id as i64)]);
+    let seg = input(Some(&s), 0..5, 49, row).part.segment;
+    let mut out = Vec::new();
+    seg.write_to(&mut out).unwrap();
+    (seg, out)
+}
+
+fn opened(b: Vec<u8>) -> io::Result<Segment> {
+    Segment::from_bytes(Arc::new(b) as Arc<dyn AsRef<[u8]> + Send + Sync>)
+}
+
+/// F7 (R31): the checksum is of the bytes the mapping holds, not of the bytes `write_to` would
+/// write again: a changed alignment padding byte and appended bytes each change it.
+#[test]
+fn checksum_reads_held_bytes() {
+    let _g = serial();
+    let (_, out) = tiny();
+    let want = (out.len() as u64, crc32(&out));
+    assert_eq!(opened(out.clone()).unwrap().checksum(&|| false).unwrap(), want);
+    // a padding byte: one whose change still opens and writes back the original bytes
+    let pads: Vec<usize> = (0..out.len())
+        .filter(|&i| {
+            let mut b = out.clone();
+            b[i] ^= 0x5a;
+            opened(b).is_ok_and(|s| {
+                let mut w = Vec::new();
+                s.write_to(&mut w).unwrap();
+                w == out
+            })
+        })
+        .collect();
+    assert!(!pads.is_empty(), "a padding byte");
+    for &i in &pads {
+        let mut b = out.clone();
+        b[i] ^= 0x5a;
+        let got = opened(b.clone()).unwrap().checksum(&|| false).unwrap();
+        assert_eq!(got, (b.len() as u64, crc32(&b)), "padding byte {i} changed: the held bytes' checksum");
+        assert_ne!(got, want, "padding byte {i} changed");
+    }
+    // appended bytes, where opening accepts them
+    let mut longer = out.clone();
+    longer.extend_from_slice(&[0u8; 8]);
+    if let Ok(s) = opened(longer.clone()) {
+        assert_eq!(s.checksum(&|| false).unwrap(), (longer.len() as u64, crc32(&longer)), "appended bytes");
+    }
+}
+
+/// F7 (I29): a stop that stays true ends the checksum (it never feeds `Interrupted` to a
+/// `write_all` that retries it), and a stop that is true once is not lost; the mapped and the
+/// in-memory paths alike, under a watchdog.
+#[test]
+fn checksum_stop_ends_it() {
+    let _g = serial();
+    let (built, out) = tiny();
+    let from_bytes = opened(out).unwrap();
+    for (what, seg) in [("built in memory", built), ("from bytes", from_bytes)] {
+        for once in [false, true] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let s = seg.clone();
+            std::thread::spawn(move || {
+                let calls = AtomicUsize::new(0);
+                let r = s.checksum(&|| !once || calls.fetch_add(1, Relaxed) == 0);
+                let _ = tx.send(r.map_err(|e| e.kind()));
+            });
+            let r = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or_else(|_| panic!("{what}, once {once}: no answer in 10 s"));
+            assert_eq!(r, Err(io::ErrorKind::Interrupted), "{what}, once {once}");
+        }
+    }
 }
 
 /// CRC-32 (IEEE), as `crc32fast` and the manifest compute it.

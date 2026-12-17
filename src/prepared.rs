@@ -1349,14 +1349,31 @@ impl Segment {
         }
     }
 
-    /// R31: the length and CRC32 of the bytes this mapping holds (what `write_to` writes), 1 MiB
-    /// at a time, `stop` called before each: `Interrupted` as soon as it returns true.
+    /// R31: the length and CRC32 of the bytes this mapping holds, read in place 1 MiB at a time
+    /// with `stop` called before each (F7: the held bytes themselves, padding and any bytes past
+    /// the sections included, not what `write_to` would write again). A segment built in memory
+    /// holds no bytes: its `write_to` output, with the same stops. A stop is
+    /// `Err(Interrupted)` (refusal `interrupted`), returned at once: never handed to a
+    /// `write_all`, which would retry it.
     pub fn checksum(&self, stop: &dyn Fn() -> bool) -> io::Result<(u64, u32)> {
+        if let Some(bytes) = self.0.held_bytes() {
+            let mut h = crc32fast::Hasher::new();
+            for chunk in bytes.chunks(1 << 20) {
+                if stop() {
+                    return Err(interrupted());
+                }
+                h.update(chunk);
+                #[cfg(feature = "oracle")]
+                crate::oracle::work(chunk.len() as u64);
+            }
+            return Ok((bytes.len() as u64, h.finalize()));
+        }
         struct Crc<'a> {
             h: crc32fast::Hasher,
             n: u64,
             stop: &'a dyn Fn() -> bool,
             pending: usize,
+            stopped: bool,
         }
         impl Write for Crc<'_> {
             fn write(&mut self, b: &[u8]) -> io::Result<usize> {
@@ -1364,7 +1381,9 @@ impl Segment {
                 while at < b.len() {
                     if self.pending == 0 {
                         if (self.stop)() {
-                            return Err(interrupted());
+                            // an error `write_all` passes on (it retries `Interrupted`)
+                            self.stopped = true;
+                            return Err(io::Error::other("the checksum was stopped"));
                         }
                         self.pending = 1 << 20;
                     }
@@ -1382,9 +1401,12 @@ impl Segment {
                 Ok(())
             }
         }
-        let mut c = Crc { h: crc32fast::Hasher::new(), n: 0, stop, pending: 0 };
-        self.write_to(&mut c)?;
-        Ok((c.n, c.h.finalize()))
+        let mut c = Crc { h: crc32fast::Hasher::new(), n: 0, stop, pending: 0, stopped: false };
+        match self.write_to(&mut c) {
+            Ok(_) => Ok((c.n, c.h.finalize())),
+            Err(_) if c.stopped => Err(interrupted()),
+            Err(e) => Err(e),
+        }
     }
 
     /// R14 class A3: exactly what opening these bytes allocates (the section table twice, fields
