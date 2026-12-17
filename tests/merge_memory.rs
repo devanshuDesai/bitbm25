@@ -96,7 +96,7 @@ static A: Tagged = Tagged;
 fn serial() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    oracle::drop_charge(0);
+    bitbm25::negative::clear();
     oracle::set_quota_mutant(false);
     oracle::set_overrun_batch(None);
     oracle::clear_holds();
@@ -513,6 +513,9 @@ fn alternating() -> MCase {
 /// One prepared merge, measured: what it broke of R14's rules (empty: none), by site.
 struct Run {
     violations: Vec<String>,
+    estimate: u64,
+    bound: u64,
+    charges: Vec<(u8, &'static str, u64)>,
     /// Each site's peak during assembly (from before `prepare`).
     sites: [i64; SITES],
     grows: usize,
@@ -588,7 +591,7 @@ fn run(c: &MCase, threads: usize, queue: impl Fn(u64) -> u64, w0: Option<&[u8]>)
     drop(a);
     assert!(empty(&d), "{what}: assembly's files removed with it");
     let _ = std::fs::remove_dir_all(&d);
-    Run { violations: v, sites: asm.sites, grows: GROWS.load(Relaxed), largest_grow: LARGEST_GROW.load(Relaxed) }
+    Run { violations: v, estimate, bound, charges, sites: asm.sites, grows: GROWS.load(Relaxed), largest_grow: LARGEST_GROW.load(Relaxed) }
 }
 
 /// Every case at threads 1 and 4, once for the binary (`estimate_covers_each_class` and
@@ -626,18 +629,26 @@ fn no_large_growth() {
     assert!(grown.is_empty(), "{grown:#?}");
 }
 
-/// C22: each charge carries its own weight. Left out of the estimate (`oracle::drop_charge`),
-/// the per-site check names it.
+/// C22 (F9): each charge carries its own weight. Left out of the production estimate
+/// (`bitbm25::negative`, the feature `negative_control`), `estimate()` itself is that much lower
+/// (`prepare_bound()` is 0 for E13), and the per-site check names it.
 #[test]
 fn charges_are_load_bearing() {
     let _g = serial();
     let c = all_sites();
-    let clean = run(&c, 4, |l| 2 * l, None).violations;
-    assert!(clean.is_empty(), "{clean:#?}");
+    let clean = run(&c, 4, |l| 2 * l, None);
+    assert!(clean.violations.is_empty(), "{:#?}", clean.violations);
     for (site, name) in oracle::charge_sites() {
-        oracle::drop_charge(site);
+        bitbm25::negative::drop(name);
         let r = run(&c, 4, |l| 2 * l, None);
-        oracle::drop_charge(0);
+        bitbm25::negative::clear();
+        if site == 13 {
+            assert_eq!(r.bound, 0, "prepare_bound without {name}");
+        } else {
+            let charge = clean.charges.iter().find(|x| x.0 == site).unwrap().2;
+            assert!(charge > 0, "{name} charges something here");
+            assert_eq!(r.estimate, clean.estimate - charge, "the production estimate without {name}");
+        }
         assert!(r.violations.iter().any(|v| v.contains(name) || (site == 13 && v.contains("prepare_bound"))), "the mutant without {name} is not caught: {:#?}", r.violations);
     }
 }

@@ -925,8 +925,6 @@ thread_local! {
     /// The site this thread's allocations are charged to (`Site`; 0: none, `IGNORED`: the
     /// oracle's own bookkeeping).
     static SITE: Cell<u8> = const { Cell::new(0) };
-    /// Charges `estimate` leaves out on this thread: the mutants of C22.
-    static DROPPED: Cell<u32> = const { Cell::new(0) };
     /// The batch a merge sized on this thread reserves a word short (`batch_bound_refused`).
     static OVERRUN: Cell<Option<usize>> = const { Cell::new(None) };
     /// This thread's last assembly's batches: first output key, encoded bytes, bound.
@@ -962,15 +960,6 @@ pub fn charge_sites() -> Vec<(u8, &'static str)> {
     crate::prepared::Charge::ALL.iter().map(|&c| (c as u8, c.name())).collect()
 }
 
-/// Leaves charge `site` out of `estimate` on this thread (0: none): one mutant of C22.
-pub fn drop_charge(site: u8) {
-    DROPPED.with(|d| d.set(if site == 0 { 0 } else { 1 << site }));
-}
-
-pub(crate) fn dropped(site: u8) -> bool {
-    DROPPED.with(|d| d.get() >> site & 1 == 1)
-}
-
 /// The batch a merge sized on this thread from now reserves a word short (None: none).
 pub fn set_overrun_batch(batch: Option<usize>) {
     OVERRUN.with(|o| o.set(batch));
@@ -992,13 +981,22 @@ pub fn take_batches() -> Vec<(Vec<u8>, u64, u64)> {
 
 /// R14's witnesses: `estimate()` by class (E1–E12), summing to it.
 pub fn estimate_terms(p: &crate::PreparedMerge) -> Vec<(&'static str, u64)> {
-    p.charges().unwrap_or_default().into_iter().map(|(c, b)| (c.name(), b)).collect()
+    p.estimate_terms()
 }
 
-/// `estimate_terms` with each charge's site number.
+/// `estimate_terms` with each charge's site number: the production charges themselves (a
+/// negative control's dropped charge is 0 in both).
 pub fn estimate_charges(p: &crate::PreparedMerge) -> Vec<(u8, &'static str, u64)> {
-    p.charges().unwrap_or_default().into_iter().map(|(c, b)| (c as u8, c.name(), if dropped(c as u8) { 0 } else { b })).collect()
+    p.charges().unwrap_or_default().into_iter().map(|(c, b)| (c as u8, c.name(), b)).collect()
 }
+
+/// A column's values encoding tag (`PLAIN_TAG`, `DICT_TAG`, ...), None for no such column.
+pub fn column_values_tag(seg: &crate::Segment, column: u16) -> Option<u16> {
+    seg.index().columns.get(column as usize).map(|c| c.tags()[1])
+}
+
+pub const PLAIN_TAG: u16 = crate::column::PLAIN;
+pub const DICT_TAG: u16 = crate::column::DICT;
 
 /// The prepared merge's cut table, as output keys (`mixed_schema_cuts`).
 pub fn prepared_cuts(p: &crate::PreparedMerge) -> Vec<Vec<u8>> {

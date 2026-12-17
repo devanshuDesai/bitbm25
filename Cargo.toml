@@ -34,6 +34,7 @@ regex-automata = "0.4"
 [features]
 oracle = [] # the brute-force reference (`bitbm25::oracle`), for hosts' tests
 fail_reservation = ["oracle"] # tests only: an analyzed expansion's reservation fails where `oracle::fail_reservation` says (C4, I41)
+negative_control = [] # tests only (R30): `bitbm25::negative` drops named charges from the production estimate, the negative controls of C20 and C22
 measure = [] # counts the bytes scratch files hold as they are written (`take_scratch_peak`), for hosts' measurement builds
 lab = [] # kernel experiments and composition reports (`bitbm25::lab`)
 python = ["dep:pyo3"]
@@ -68,4 +69,4 @@ required-features = ["lab"]
 
 [[test]]
 name = "merge_memory"
-required-features = ["oracle", "fail_reservation"] # its counting allocator and the reservation hook (I41)
+required-features = ["oracle", "fail_reservation", "negative_control"] # its counting allocator, the reservation hook (I41) and the negative controls (C20, C22)

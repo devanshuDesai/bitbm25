@@ -2119,7 +2119,8 @@ pub(crate) fn merge_column_bound(spec: &ColumnSpec, inputs: &[Option<&ColumnData
     }
     let elements = if spec.multi { elements } else { live };
     let widest = if spec.multi { widest } else { 1 };
-    let payload = inputs.iter().flatten().map(|c| rebuilt_entry_bound(c)).max().unwrap_or(0);
+    // the negative control of C20 leaves out only this term (`bitbm25::negative`)
+    let payload = if crate::kept("E7 payload") { inputs.iter().flatten().map(|c| rebuilt_entry_bound(c)).max().unwrap_or(0) } else { 0 };
     let vals = inputs.iter().flatten().map(|c| c.vals.len()).max().unwrap_or(0);
     let n = inputs.len();
     let stat = std::mem::size_of::<Stat>();

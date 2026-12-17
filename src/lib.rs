@@ -44,6 +44,43 @@ mod highlight;
 pub mod lab;
 #[cfg(any(test, feature = "oracle"))]
 pub mod oracle;
+/// Negative controls (R30; feature `negative_control`, tests only): a named charge or term left out
+/// of a prepared merge's production estimate, so a test sees its check fail without it.
+#[cfg(feature = "negative_control")]
+pub mod negative {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static DROPPED: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Leaves `name` out of every estimate computed on this thread from now: a charge's name as
+    /// `estimate_terms` lists it ("E7 columns", "E13 sizing"), or a term's ("E7 payload").
+    pub fn drop(name: &'static str) {
+        DROPPED.with(|d| d.borrow_mut().push(name));
+    }
+
+    /// Nothing left out.
+    pub fn clear() {
+        DROPPED.with(|d| d.borrow_mut().clear());
+    }
+
+    pub(crate) fn kept(name: &str) -> bool {
+        DROPPED.with(|d| !d.borrow().contains(&name))
+    }
+}
+
+/// Whether the estimate keeps `name` (always, without `negative_control`).
+#[inline(always)]
+pub(crate) fn kept(name: &str) -> bool {
+    #[cfg(feature = "negative_control")]
+    return negative::kept(name);
+    #[cfg(not(feature = "negative_control"))]
+    {
+        let _ = name;
+        true
+    }
+}
 mod pred;
 mod prepared;
 mod msm;

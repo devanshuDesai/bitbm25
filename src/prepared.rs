@@ -46,8 +46,8 @@ pub(crate) enum Charge {
     E13Sizing,
 }
 
-#[cfg_attr(not(feature = "oracle"), allow(dead_code))]
 impl Charge {
+    #[cfg_attr(not(feature = "oracle"), allow(dead_code))]
     pub(crate) const ALL: [Charge; 13] = [
         Charge::E1Rows,
         Charge::E2RowMaps,
@@ -579,9 +579,8 @@ impl crate::Merge {
     /// longest keys, bounded by their group offsets, and term counts) and the threads, before it
     /// runs; None on overflow.
     pub fn prepare_bound(&self) -> Option<u64> {
-        #[cfg(feature = "oracle")]
-        if crate::oracle::dropped(Charge::E13Sizing as u8) {
-            return Some(0);
+        if !crate::kept(Charge::E13Sizing.name()) {
+            return Some(0); // the negative control of C22
         }
         sizing_bound(&crate::views(&self.parts), self.schema.as_deref(), self.threads)
     }
@@ -631,7 +630,7 @@ impl PreparedMerge {
             + 8 * s.field_pos_words.iter().skip(1).map(|&w| w as u64).sum::<u64>()
             + seg::header_bytes(s.shape.nf, s.shape.nc, sections) as u64
             + 2 * seg::SECTION_WRITER_BYTES as u64;
-        Some(vec![
+        let all = vec![
             (Charge::E1Rows, e1),
             (Charge::E2RowMaps, e2),
             (Charge::E3Ids, e3),
@@ -644,15 +643,21 @@ impl PreparedMerge {
             (Charge::E10TermScratch, e10),
             (Charge::E11Queue, e11),
             (Charge::E12Assembler, e12),
-        ])
+        ];
+        // a charge a negative control leaves out is 0 here, in the sum `estimate` returns (C22)
+        Some(all.into_iter().map(|(c, b)| (c, if crate::kept(c.name()) { b } else { 0 })).collect())
     }
 
     /// R14's engine classes E1–E12, each at its maximum, summed; None on overflow.
     pub fn estimate(&self) -> Option<u64> {
-        let charges = self.charges()?;
-        #[cfg(feature = "oracle")]
-        let charges: Vec<(Charge, u64)> = charges.into_iter().filter(|&(c, _)| !crate::oracle::dropped(c as u8)).collect();
-        charges.iter().try_fold(0u64, |a, &(_, b)| a.checked_add(b))
+        self.charges()?.iter().try_fold(0u64, |a, &(_, b)| a.checked_add(b))
+    }
+
+    /// `estimate()` by class (E1–E12), summing to it: Task 10's `terms=` line (measure builds).
+    #[doc(hidden)]
+    #[cfg(any(feature = "oracle", feature = "measure"))]
+    pub fn estimate_terms(&self) -> Vec<(&'static str, u64)> {
+        self.charges().unwrap_or_default().into_iter().map(|(c, b)| (c.name(), b)).collect()
     }
 
     /// The byte quota of encoded batches held at once (R14 item 2): a worker starts batch b only
