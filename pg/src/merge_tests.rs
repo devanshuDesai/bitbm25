@@ -1197,4 +1197,22 @@ pub(crate) mod tests {
         assert_ne!(p, q, "the block moved");
         assert!(scope.peak() >= 12 << 20, "8 MiB and 4 MiB held at once: peak {}", scope.peak());
     }
+
+    /// Codex N9: `test_widen_paths` numbers its paths after the highest it finds: with `p1`
+    /// published by a row, widening by one publishes `p2`, two paths in all; asked for more
+    /// than the descriptor holds, it refuses.
+    #[pg_test]
+    fn widen_paths_numbers_after_highest() {
+        Spi::run("CREATE TABLE wp (id serial, body text, doc jsonb); CREATE INDEX wp_idx ON wp USING bitbm25 (body, doc)").unwrap();
+        Spi::run(r#"INSERT INTO wp (body, doc) VALUES ('a', '{"p1": 1}')"#).unwrap();
+        let paths = || {
+            let rel = open_named("wp_idx");
+            crate::descriptor::read_descriptor(&rel, &meta_of("wp_idx")).paths.iter().map(|p| p.path.join(".")).collect::<Vec<_>>()
+        };
+        assert_eq!(paths(), ["p1"]);
+        Spi::run("SELECT bitbm25.test_widen_paths('wp_idx'::regclass, 1)").unwrap();
+        assert_eq!(paths(), ["p1", "p2"]);
+        let f = fields(&format!("SELECT bitbm25.test_widen_paths('wp_idx'::regclass, {})", crate::row::MAX_JSON_PATHS - 1));
+        assert!(f[1].contains("test_widen_paths"), "{f:?}");
+    }
 }

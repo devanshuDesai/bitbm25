@@ -407,8 +407,10 @@ mod bitbm25 {
         TableIterator::once((state.to_string(), token))
     }
 
-    /// Publishes `n` new number paths (`p0`, `p1`, ...) on the index's first jsonb column, each a
-    /// field and three columns, as rows with new keys would.
+    /// Publishes `n` new number paths on the index's first jsonb column, each a field and three
+    /// columns, as rows with new keys would: `p<k>`, numbered after the highest `p<k>` the column
+    /// has (`p0`, `p1`, ... on a column with none), so none is one it holds (Codex N9). Refuses
+    /// when the descriptor then lacks any of them (past `row::MAX_JSON_PATHS`).
     #[pg_extern]
     fn test_widen_paths(index: pg_sys::Oid, n: i32) {
         crate::mutations::require_superuser("test_widen_paths");
@@ -416,9 +418,17 @@ mod bitbm25 {
         let rel = open(index);
         let desc = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
         let column = *desc.base.json_columns.first().expect("a jsonb column");
-        let have = desc.paths.len();
-        let new: Vec<crate::descriptor::PathDesc> = (have..have + n as usize).map(|i| crate::descriptor::PathDesc { column, path: vec![format!("p{i}")], kind: crate::descriptor::JsonKind::Number }).collect();
-        crate::descriptor::extend(&rel, &new);
+        let numbered = |p: &crate::descriptor::PathDesc| match p.path.as_slice() {
+            [k] if p.column == column => k.strip_prefix('p')?.parse::<usize>().ok(),
+            _ => None,
+        };
+        let first = desc.paths.iter().filter_map(numbered).max().map_or(0, |k| k + 1);
+        let new: Vec<crate::descriptor::PathDesc> = (first..first + n as usize).map(|i| crate::descriptor::PathDesc { column, path: vec![format!("p{i}")], kind: crate::descriptor::JsonKind::Number }).collect();
+        let published = crate::descriptor::extend(&rel, &new);
+        let missing = new.iter().filter(|p| !published.paths.iter().any(|q| q.column == p.column && q.path == p.path)).count();
+        if missing > 0 {
+            pgrx::error!("test_widen_paths: {missing} of the {n} paths asked for are not in the descriptor, which holds {} paths (at most {})", published.paths.len(), crate::row::MAX_JSON_PATHS);
+        }
     }
 
     /// Writes a copy of the cache file of `index`'s segment of chain `chain_id` beside it with one
