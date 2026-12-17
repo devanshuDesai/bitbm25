@@ -1842,6 +1842,29 @@ fn analyzed_expansion_interruptible() {
     oracle::set_term_bytes_limit(0);
 }
 
+/// F11 (ruling 476 overturned): one term of 3 MiB does not suspend byte polling: the decoder
+/// copies it a mebibyte at a time, polling between, in the check and both builder passes.
+#[test]
+fn large_term_polls() {
+    let _g = serial();
+    oracle::set_term_bytes_limit(64 << 20);
+    let s = one_field(false);
+    let sec = section(&[(0, false, vec![(vec![b'x'; 3 << 20], 1)])]);
+    reset_gaps(0, 0);
+    bitbm25::decode_analyzed(&s, 1, &sec, &mut bitbm25::CheckOnly, &counting).unwrap();
+    let mut b = builder(&s, Some(counting));
+    b.add_analyzed(1, 1, &sec, &[]).unwrap();
+    let mut bad = Vec::new();
+    for (p, name) in [(1, "check"), (2, "pass 1"), (3, "pass 2")] {
+        let bytes = gaps(p)[1];
+        if bytes > 1 << 20 {
+            bad.push(format!("{name}: {bytes} bytes between calls"));
+        }
+    }
+    oracle::set_term_bytes_limit(0);
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
 #[test]
 fn positions_loop_polls() {
     let _g = serial();

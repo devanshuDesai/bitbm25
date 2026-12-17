@@ -675,21 +675,32 @@ pub(crate) fn decode(record_fields: usize, fields: usize, field: impl Fn(usize) 
             if term_bytes > term_bytes_limit() {
                 return Err(invalid(format!("a row's distinct terms hold at most {} bytes", limit_text(term_bytes_limit()))));
             }
-            let expanded = shared.saturating_add(len);
-            if since_terms + 1 > POLL_TERMS || since_bytes.saturating_add(expanded) > POLL_BYTES {
+            // the shared prefix counted before the term, its suffix as it is copied a mebibyte
+            // at a time: one long term does not suspend byte polling (ruling 476 overturned, F11)
+            if since_terms + 1 > POLL_TERMS || since_bytes.saturating_add(shared) > POLL_BYTES {
                 polled(stop)?;
                 (since_terms, since_bytes) = (0, 0);
             }
-            (since_terms, since_bytes) = (since_terms + 1, since_bytes.saturating_add(expanded));
+            (since_terms, since_bytes) = (since_terms + 1, since_bytes.saturating_add(shared));
             #[cfg(feature = "oracle")]
-            crate::oracle::expanded(1, expanded, 0);
+            crate::oracle::expanded(1, shared, 0);
             let suffix = r.take(len)?;
             if k > 0 && suffix <= &term[shared as usize..] {
                 return Err(invalid(format!("field {f}: terms not ascending")));
             }
             term.truncate(shared as usize);
             reserve(&mut term, suffix.len(), Reserve::Term)?;
-            term.extend_from_slice(suffix);
+            for chunk in suffix.chunks(POLL_BYTES as usize) {
+                let n = chunk.len() as u64;
+                if since_bytes.saturating_add(n) > POLL_BYTES {
+                    polled(stop)?;
+                    (since_terms, since_bytes) = (0, 0);
+                }
+                term.extend_from_slice(chunk);
+                since_bytes = since_bytes.saturating_add(n);
+                #[cfg(feature = "oracle")]
+                crate::oracle::expanded(0, n, 0);
+            }
             let tf = r.varint()?;
             if tf == 0 || keeps && tf > r.left() {
                 return Err(invalid(format!("field {f}: a tf of {tf} with {} bytes left", r.left())));
