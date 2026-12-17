@@ -1979,6 +1979,27 @@ fn positions_loop_polls() {
     }
 }
 
+/// G7 (Codex I10): positions are counted across terms: 16 terms of 200,000 positions each (no
+/// one of them reaching the interval alone, all of them far under the term and byte intervals)
+/// read at most 2^18 positions between two calls, or after the last, in the check and in the
+/// builder's two passes.
+#[test]
+fn positions_poll_across_terms() {
+    let _g = serial();
+    let s = one_field(true);
+    let sec = section(&[(0, true, (0..16u8).map(|k| (vec![b'a' + k], 200_000)).collect())]);
+    // the most positions read between two calls of `counting`, or after its last, over `f`
+    let most = |f: &mut dyn FnMut()| {
+        reset_gaps(0, 0);
+        f();
+        let tail = oracle::EXPANDED_POSITIONS.load(Relaxed) - LAST[2].load(Relaxed);
+        (0..4).map(|p| gaps(p)[2]).fold(tail, u64::max)
+    };
+    let check = most(&mut || bitbm25::decode_analyzed(&s, 1, &sec, &mut bitbm25::CheckOnly, &counting).unwrap());
+    let passes = most(&mut || builder(&s, Some(counting)).add_analyzed(1, 1, &sec, &[]).unwrap());
+    assert!(check <= 1 << 18 && passes <= 1 << 18, "check: {check}, builder passes: {passes} positions between calls");
+}
+
 /// Runs `pass`'s caller over `sec` (`check`: `decode_analyzed` into `CheckOnly`; else a fresh
 /// builder's `add_analyzed`).
 fn expand(s: &Schema, fields: usize, sec: &[u8], pass: &str) -> io::Result<()> {

@@ -635,8 +635,9 @@ pub(crate) fn decode(record_fields: usize, fields: usize, field: impl Fn(usize) 
     }
     let (mut total, mut term_bytes, mut last_field) = (0u64, 0u64, None);
     let (mut term, mut positions): (Vec<u8>, Vec<u32>) = (Vec::new(), Vec::new());
-    // terms and expanded bytes since the stop's last call
-    let (mut since_terms, mut since_bytes) = (0usize, 0u64);
+    // terms, expanded bytes and positions since the stop's last call, each counted across terms
+    // (positions too: G7), all restarting at each call
+    let (mut since_terms, mut since_bytes, mut since_positions) = (0usize, 0u64, 0u64);
     for _ in 0..present {
         let f = r.varint()?;
         if f >= record_fields as u64 || last_field.is_some_and(|l| f <= l) {
@@ -679,7 +680,7 @@ pub(crate) fn decode(record_fields: usize, fields: usize, field: impl Fn(usize) 
             // at a time: one long term does not suspend byte polling (ruling 476 overturned, F11)
             if since_terms + 1 > POLL_TERMS || since_bytes.saturating_add(shared) > POLL_BYTES {
                 polled(stop)?;
-                (since_terms, since_bytes) = (0, 0);
+                (since_terms, since_bytes, since_positions) = (0, 0, 0);
             }
             (since_terms, since_bytes) = (since_terms + 1, since_bytes.saturating_add(shared));
             #[cfg(feature = "oracle")]
@@ -694,7 +695,7 @@ pub(crate) fn decode(record_fields: usize, fields: usize, field: impl Fn(usize) 
                 let n = chunk.len() as u64;
                 if since_bytes.saturating_add(n) > POLL_BYTES {
                     polled(stop)?;
-                    (since_terms, since_bytes) = (0, 0);
+                    (since_terms, since_bytes, since_positions) = (0, 0, 0);
                 }
                 term.extend_from_slice(chunk);
                 since_bytes = since_bytes.saturating_add(n);
@@ -714,10 +715,12 @@ pub(crate) fn decode(record_fields: usize, fields: usize, field: impl Fn(usize) 
                 // tf <= the bytes left (checked above)
                 reserve(&mut positions, tf as usize, Reserve::Positions)?;
                 let mut p = 0u64;
-                for j in 0..tf {
-                    if j > 0 && j % POLL_POSITIONS == 0 {
+                for _ in 0..tf {
+                    if since_positions == POLL_POSITIONS {
                         polled(stop)?;
+                        (since_terms, since_bytes, since_positions) = (0, 0, 0);
                     }
+                    since_positions += 1;
                     #[cfg(feature = "oracle")]
                     crate::oracle::expanded(0, 0, 1);
                     p = p.saturating_add(r.varint()?);
