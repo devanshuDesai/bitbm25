@@ -1679,11 +1679,23 @@ enum Column {
 impl Column {
     /// `values` in the narrowest of 2, 4 or 8 bytes each, at least `min`, that holds them all.
     fn new(values: impl Iterator<Item = u64> + Clone, min: usize) -> Column {
-        match values.clone().max().map_or(0, |m| (64 - m.leading_zeros()).div_ceil(8) as usize).max(min) {
-            0..=2 => Column::U16(values.map(|v| v as u16).collect::<Vec<_>>().into()),
-            3 | 4 => Column::U32(values.map(|v| v as u32).collect::<Vec<_>>().into()),
-            _ => Column::U64(values.collect::<Vec<_>>().into()),
+        Column::try_new(values, min).expect("memory for a per-row column")
+    }
+
+    /// `new`, its one allocation fallible (F12).
+    fn try_new(values: impl Iterator<Item = u64> + Clone, min: usize) -> io::Result<Column> {
+        fn packed<T>(n: usize, values: impl Iterator<Item = T>) -> io::Result<Arr<T>> {
+            let mut v = Vec::new();
+            v.try_reserve_exact(n).map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "a segment's per-row column"))?;
+            v.extend(values);
+            Ok(v.into())
         }
+        let n = values.clone().count();
+        Ok(match values.clone().max().map_or(0, |m| (64 - m.leading_zeros()).div_ceil(8) as usize).max(min) {
+            0..=2 => Column::U16(packed(n, values.map(|v| v as u16))?),
+            3 | 4 => Column::U32(packed(n, values.map(|v| v as u32))?),
+            _ => Column::U64(packed(n, values)?),
+        })
     }
 
     /// The section at `off`, of `rows` values `2 << code` bytes wide each (the header says).
@@ -1803,6 +1815,17 @@ pub(crate) struct FieldCfg {
 }
 
 impl FieldCfg {
+    /// A copy whose texts are reserved fallibly (a prepared merge's E4, F12).
+    pub(crate) fn try_clone(&self) -> io::Result<FieldCfg> {
+        let text = |t: &String| -> io::Result<String> {
+            let mut c = String::new();
+            c.try_reserve_exact(t.len()).map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "a merge's field settings"))?;
+            c.push_str(t);
+            Ok(c)
+        };
+        Ok(FieldCfg { params: self.params, positions: self.positions, gaps: self.gaps, analyzer: text(&self.analyzer)?, search_analyzer: text(&self.search_analyzer)? })
+    }
+
     pub(crate) fn of(f: &crate::FieldSpec) -> FieldCfg {
         let search_analyzer = f.search_analyzer.as_ref().map_or_else(String::new, |a| a.to_string());
         FieldCfg { params: f.params, positions: f.positions, gaps: f.gaps, analyzer: f.analyzer.to_string(), search_analyzer }
@@ -2972,17 +2995,18 @@ fn write_parts(w: &mut impl Write, parts: Vec<Part>) -> io::Result<()> {
 /// parameters.
 struct FieldEnc {
     params: Params,
-    avgdl: f64,     // of its non-NULL rows: what its bound bytes are computed under
-    dl: Arc<[u32]>, // per row
-    wid: Arc<[u32]>, // per row, the larger of its length and its positions' extent
+    avgdl: f64,          // of its non-NULL rows: what its bound bytes are computed under
+    dl: Arc<Vec<u32>>,   // per row
+    wid: Arc<Vec<u32>>,  // per row, the larger of its length and its positions' extent
     positions: bool,
 }
 
 /// What terms are encoded against: a segment's fields. Cheap to clone, so that several threads can
-/// encode terms for one assembler.
+/// encode terms for one assembler. Shared `Vec`s, so a prepared merge reserves each fallibly
+/// (F12) and nothing is copied into an `Arc`.
 #[derive(Clone)]
 pub(crate) struct Encoder {
-    fields: Arc<[FieldEnc]>,
+    fields: Arc<Vec<FieldEnc>>,
 }
 
 /// Terms an `Encoder` encoded, in ascending order, for an assembler to append. Offsets in their
@@ -3203,9 +3227,9 @@ pub(crate) fn header_bytes(fields: usize, columns: usize, sections: usize) -> us
 /// R14 E5: the assembler's shared arrays, each field's lengths and widths (`new_exact`), and
 /// their table.
 pub(crate) fn field_copies_bytes(fields: usize, live: usize) -> u64 {
-    // two `Arc<[u32]>` a field (lengths, widths): the counts after the two counters, rounded up
-    // to the counters' alignment
-    (fields * (2 * (4 * live + 16).next_multiple_of(8) + std::mem::size_of::<FieldEnc>()) + 16) as u64
+    // two shared `Vec<u32>` a field (lengths, widths), each its buffer and its `Arc`'s two
+    // counters beside the `Vec`; the fields' own `Vec`, and its `Arc`
+    (fields * (2 * (4 * live + 16 + std::mem::size_of::<Vec<u32>>()) + std::mem::size_of::<FieldEnc>()) + 16 + std::mem::size_of::<Vec<FieldEnc>>()) as u64
 }
 
 /// R14 E4's per-field inputs' own table.
@@ -3486,11 +3510,11 @@ impl Assembler {
                 let avgdl = Stats::new(n, f.dl.iter().map(|&d| d as u64).sum(), f.cfg.params).avgdl;
                 let mut wid = f.dl.clone();
                 f.ext.iter().for_each(|&(r, e)| wid[r as usize] = wid[r as usize].max(e));
-                FieldEnc { params: f.cfg.params, avgdl, dl: f.dl.clone().into(), wid: wid.into(), positions: f.cfg.positions }
+                FieldEnc { params: f.cfg.params, avgdl, dl: Arc::new(f.dl.clone()), wid: Arc::new(wid), positions: f.cfg.positions }
             })
             .collect();
         let pos = inputs.iter().map(|f| f.cfg.positions.then(|| Words::Mem(Vec::new()))).collect();
-        let enc = Encoder { fields: fields.into() };
+        let enc = Encoder { fields: Arc::new(fields) };
         Assembler { order, meta, enc, inputs, columns, ids, post: Words::Mem(Vec::new()), pos, scratch: Encoded::default(), lex: LexWriter::default(), file: None }
     }
 
@@ -3500,28 +3524,25 @@ impl Assembler {
     /// their words (field 0's, and the postings, go to files).
     pub(crate) fn new_exact(order: Order, meta: SegMeta, inputs: Vec<FieldInput>, columns: Vec<crate::column::Out>, ids: Vec<u64>, r: &AsmReserve) -> io::Result<Self> {
         let oom = |_| io::Error::new(io::ErrorKind::OutOfMemory, "a merge's assembler");
-        let shared = |n: usize, at: &dyn Fn(usize) -> u32| -> Arc<[u32]> {
-            let mut a = Arc::<[u32]>::new_uninit_slice(n);
-            let slots = Arc::get_mut(&mut a).expect("just made");
-            for (i, s) in slots.iter_mut().enumerate() {
-                s.write(at(i));
-            }
-            // SAFETY: every slot was written above.
-            unsafe { a.assume_init() }
+        // each field's lengths and widths copied once into the encoder's shared arrays, every
+        // allocation fallible (F12)
+        let copy = |from: &[u32]| -> io::Result<Vec<u32>> {
+            let mut v = Vec::new();
+            v.try_reserve_exact(from.len()).map_err(oom)?;
+            v.extend_from_slice(from);
+            Ok(v)
         };
-        let fields: Vec<FieldEnc> = inputs
-            .iter()
-            .map(|f| {
-                let null = |r: usize| f.nulls.as_ref().is_some_and(|n| n[r]);
-                let n = (0..f.dl.len()).filter(|&r| !null(r)).count();
-                let avgdl = Stats::new(n, f.dl.iter().map(|&d| d as u64).sum(), f.cfg.params).avgdl;
-                let dl = shared(f.dl.len(), &|r| f.dl[r]);
-                let mut wid = shared(f.dl.len(), &|r| f.dl[r]);
-                let w = Arc::get_mut(&mut wid).expect("just made");
-                f.ext.iter().for_each(|&(r, e)| w[r as usize] = w[r as usize].max(e));
-                FieldEnc { params: f.cfg.params, avgdl, dl, wid, positions: f.cfg.positions }
-            })
-            .collect();
+        let mut fields: Vec<FieldEnc> = Vec::new();
+        fields.try_reserve_exact(inputs.len()).map_err(oom)?;
+        for f in &inputs {
+            let null = |r: usize| f.nulls.as_ref().is_some_and(|n| n[r]);
+            let n = (0..f.dl.len()).filter(|&r| !null(r)).count();
+            let avgdl = Stats::new(n, f.dl.iter().map(|&d| d as u64).sum(), f.cfg.params).avgdl;
+            let dl = copy(&f.dl)?;
+            let mut wid = copy(&f.dl)?;
+            f.ext.iter().for_each(|&(r, e)| wid[r as usize] = wid[r as usize].max(e));
+            fields.push(FieldEnc { params: f.cfg.params, avgdl, dl: Arc::new(dl), wid: Arc::new(wid), positions: f.cfg.positions });
+        }
         // the positions held in memory and the lexicon: R14 E12, beside E5's field copies above
         #[cfg(feature = "oracle")]
         let _site = crate::oracle::Site::enter(crate::prepared::Charge::E12Assembler as u8);
@@ -3541,7 +3562,7 @@ impl Assembler {
         lex.heads.try_reserve_exact(r.terms.div_ceil(LEX_GROUP)).map_err(oom)?;
         lex.bytes.try_reserve_exact(r.lex_bytes).map_err(oom)?;
         lex.prev.try_reserve_exact(r.longest_key).map_err(oom)?;
-        let enc = Encoder { fields: fields.into() };
+        let enc = Encoder { fields: Arc::new(fields) };
         Ok(Assembler { order, meta, enc, inputs, columns, ids, post: Words::Mem(Vec::new()), pos, scratch: Encoded::default(), lex, file: None })
     }
 
@@ -3666,24 +3687,43 @@ impl Assembler {
 
     /// Each field's arrays: lengths, block length classes (of the shortest non-NULL row; 255 for
     /// a block with none), NULL bits, extents, and statistics.
-    fn field_arrays(&self) -> Vec<(Column, Vec<u8>, Option<Vec<u64>>, Option<(Vec<u32>, Vec<u32>)>, Stats)> {
-        self.inputs
-            .iter()
-            .map(|f| {
-                let null = |r: usize| f.nulls.as_ref().is_some_and(|n| n[r]);
-                let blen = (0..f.dl.len().div_ceil(64))
-                    .map(|b| (b * 64..(b * 64 + 64).min(f.dl.len())).filter(|&r| !null(r)).map(|r| f.dl[r]).min().map_or(255, len_class))
-                    .collect();
-                let nulls = f.nulls.as_ref().map(|n| {
-                    let mut w = vec![0u64; n.len().div_ceil(64)];
+    /// Each field's per-row sections, every allocation fallible (F12).
+    #[allow(clippy::type_complexity)]
+    fn field_arrays(&self) -> io::Result<Vec<(Column, Vec<u8>, Option<Vec<u64>>, Option<(Vec<u32>, Vec<u32>)>, Stats)>> {
+        fn vec<T>(n: usize) -> io::Result<Vec<T>> {
+            let mut v = Vec::new();
+            v.try_reserve_exact(n).map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "a segment's per-row sections"))?;
+            Ok(v)
+        }
+        let mut out = vec(self.inputs.len())?;
+        for f in &self.inputs {
+            let null = |r: usize| f.nulls.as_ref().is_some_and(|n| n[r]);
+            let mut blen = vec(f.dl.len().div_ceil(64))?;
+            blen.extend((0..f.dl.len().div_ceil(64)).map(|b| (b * 64..(b * 64 + 64).min(f.dl.len())).filter(|&r| !null(r)).map(|r| f.dl[r]).min().map_or(255, len_class)));
+            let nulls = match &f.nulls {
+                None => None,
+                Some(n) => {
+                    let mut w = vec(n.len().div_ceil(64))?;
+                    w.resize(n.len().div_ceil(64), 0u64);
                     n.iter().enumerate().filter(|x| *x.1).for_each(|(r, _)| w[r / 64] |= 1 << (r % 64));
-                    w
-                });
-                let ext = (!f.ext.is_empty()).then(|| f.ext.iter().copied().unzip());
-                let n = f.dl.len() - f.nulls.as_ref().map_or(0, |n| n.iter().filter(|&&x| x).count());
-                (Column::new(f.dl.iter().map(|&d| d as u64), 2), blen, nulls, ext, Stats::new(n, f.dl.iter().map(|&d| d as u64).sum(), f.cfg.params))
-            })
-            .collect()
+                    Some(w)
+                }
+            };
+            let ext = match f.ext.is_empty() {
+                true => None,
+                false => {
+                    let (mut rows, mut ends) = (vec(f.ext.len())?, vec(f.ext.len())?);
+                    f.ext.iter().for_each(|&(r, e)| {
+                        rows.push(r);
+                        ends.push(e);
+                    });
+                    Some((rows, ends))
+                }
+            };
+            let n = f.dl.len() - f.nulls.as_ref().map_or(0, |n| n.iter().filter(|&&x| x).count());
+            out.push((Column::try_new(f.dl.iter().map(|&d| d as u64), 2)?, blen, nulls, ext, Stats::new(n, f.dl.iter().map(|&d| d as u64).sum(), f.cfg.params)));
+        }
+        Ok(out)
     }
 
     /// The segment, in memory. Only for an assembler not made `to_file`.
@@ -3692,7 +3732,7 @@ impl Assembler {
             Words::Mem(v) => v,
             Words::File { .. } => unreachable!("an assembler made to_file is finished with finish_file"),
         };
-        let arrays = self.field_arrays();
+        let arrays = self.field_arrays().expect("memory for a segment's per-row sections");
         let fields = arrays
             .into_iter()
             .zip(self.pos)
@@ -3748,12 +3788,12 @@ impl Assembler {
 
     fn finish_file_checked(mut self, check: bool) -> io::Result<()> {
         let SegFile { tmp, path, _spill } = self.file.take().expect("finish_file is for an assembler made to_file");
-        let arrays = self.field_arrays();
+        let arrays = self.field_arrays()?;
         let ids = {
             // the ids' packed copy: R14 E3, beside the ids themselves
             #[cfg(feature = "oracle")]
             let _site = crate::oracle::Site::enter(crate::prepared::Charge::E3Ids as u8);
-            Column::new(self.ids.iter().copied(), 4)
+            Column::try_new(self.ids.iter().copied(), 4)?
         };
         // The section written in place keeps its writer; the copied one is closed.
         let mut w = None;
@@ -3772,10 +3812,16 @@ impl Assembler {
             }
         };
         let post = close(Some(std::mem::replace(&mut self.post, Words::Mem(Vec::new()))))?;
-        let pos: Vec<Closed> = std::mem::take(&mut self.pos).into_iter().map(&mut close).collect::<io::Result<_>>()?;
+        let oom = |_| io::Error::new(io::ErrorKind::OutOfMemory, "a segment's section table");
+        let mut pos: Vec<Closed> = Vec::new();
+        pos.try_reserve_exact(self.pos.len()).map_err(oom)?;
+        for words in std::mem::take(&mut self.pos) {
+            pos.push(close(words)?);
+        }
         let mut w = w.expect("one section is written in place");
         // the order `Index::parts` writes them in
-        let mut parts: Vec<(u16, u16, Part)> = Vec::with_capacity(self.section_count());
+        let mut parts: Vec<(u16, u16, Part)> = Vec::new();
+        parts.try_reserve_exact(self.section_count()).map_err(oom)?;
         if pos.first().is_some_and(|p| !matches!(p, Closed::None)) {
             parts.push((S_POS, 0, pos[0].part()));
         }

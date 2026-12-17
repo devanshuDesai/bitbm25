@@ -39,6 +39,27 @@ static LARGEST_GROW: AtomicUsize = AtomicUsize::new(0);
 
 struct Tagged;
 
+/// F12: refuse the `REFUSE_NTH`th allocation of at least `REFUSE_MIN` bytes at site
+/// `REFUSE_SITE` (0: none); `REFUSED` records that one was refused.
+static REFUSE_SITE: AtomicUsize = AtomicUsize::new(0);
+static REFUSE_MIN: AtomicUsize = AtomicUsize::new(0);
+static REFUSE_NTH: AtomicUsize = AtomicUsize::new(0);
+static REFUSE_SEEN: AtomicUsize = AtomicUsize::new(0);
+static REFUSED: AtomicBool = AtomicBool::new(false);
+
+fn refuse_here(site: u8, size: usize) -> bool {
+    let want = REFUSE_SITE.load(Relaxed);
+    if want == 0 || site as usize != want || size < REFUSE_MIN.load(Relaxed) {
+        return false;
+    }
+    let n = REFUSE_SEEN.fetch_add(1, Relaxed) + 1;
+    if n == REFUSE_NTH.load(Relaxed) {
+        REFUSED.store(true, Relaxed);
+        return true;
+    }
+    false
+}
+
 fn charge(site: u8, n: i64) {
     if site == oracle::IGNORED {
         return;
@@ -55,6 +76,9 @@ unsafe impl GlobalAlloc for Tagged {
         let site = oracle::current_site();
         let ceiling = CEILING.load(Relaxed);
         if ceiling != 0 && site != oracle::IGNORED && NOW.load(Relaxed) + l.size() > ceiling {
+            return std::ptr::null_mut();
+        }
+        if refuse_here(site, l.size()) {
             return std::ptr::null_mut();
         }
         let p = unsafe { System.alloc(Layout::from_size_align_unchecked(l.size() + a, a)) };
@@ -976,6 +1000,35 @@ fn output_limit_stops() {
     }
 }
 
+/// F12: wherever the scratch limit stops a prepared merge (its columns, its spilled positions,
+/// its output; 1 and 4 threads), the error carries the refusal ID pg matches,
+/// "merge-scratch-limit"; the operating system's own disk-full carries none.
+#[test]
+fn scratch_limit_refusal_has_its_id() {
+    let _g = serial();
+    let c = all_sites();
+    let w0 = w0_output(&c, 1).len() as u64;
+    let mut bad = Vec::new();
+    for threads in [1, 4] {
+        for k in 1..32u64 {
+            let d = scratch("limitid");
+            let r = merge_of(&c, threads).scratch(&d).prepare().unwrap().scratch_limit(w0 * k / 16).assemble();
+            match r {
+                Err(e) if refusal(&e) != Some("merge-scratch-limit") => bad.push(format!("threads {threads}, limit {}: {e} ({:?})", w0 * k / 16, e.kind())),
+                Err(_) => {}
+                Ok(a) => drop(a),
+            }
+            if !empty(&d) {
+                bad.push(format!("threads {threads}, limit {}: scratch left", w0 * k / 16));
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+    let full = io::Error::from(io::ErrorKind::StorageFull);
+    assert_eq!(refusal(&full), None, "a real disk-full is not a refusal");
+}
+
 #[test]
 fn scratch_limit_stops() {
     let _g = serial();
@@ -1219,6 +1272,71 @@ fn error_after_acquisition_releases() {
     assert_eq!(oracle::QUEUE_LEFT.load(Relaxed), 0, "reservations left in the queue at its end");
     assert!(empty(&d));
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// F12 (I11): every growing allocation of a prepared assembly's rows, row maps, ids, fields, field
+/// copies and finalization (sites E1–E6) is fallible: refused, it is `OutOfMemory`, the
+/// scratch removed, the process whole. Each refusal runs in a child of this binary, so an
+/// infallible allocation shows as the child's abort.
+#[test]
+fn prepared_allocations_fallible() {
+    if let Ok(at) = std::env::var("MM_OOM") {
+        return oom_child(&at);
+    }
+    let mut bad = Vec::new();
+    let mut seen = Vec::new();
+    for (site, name) in oracle::charge_sites().into_iter().filter(|s| (1..=6).contains(&s.0)) {
+        for n in 1..=200usize {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["prepared_allocations_fallible", "--exact", "--nocapture", "--test-threads=1"])
+                .env("MM_OOM", format!("{site}:{n}"))
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+            let line = text.lines().find_map(|l| l.split_once("OOM-RESULT: ")).map(|(_, r)| r.trim().to_string());
+            match line.as_deref() {
+                Some("done") => {
+                    seen.push(format!("{name}: {} refusals", n - 1));
+                    break;
+                }
+                Some("outofmemory") => {}
+                Some(other) => {
+                    bad.push(format!("{name} #{n}: {other}"));
+                    break;
+                }
+                None => {
+                    bad.push(format!("{name} #{n}: the process aborted ({:?}): {}", out.status, text.lines().filter(|l| l.contains("memory allocation") || l.contains("panicked")).collect::<Vec<_>>().join(" | ")));
+                    break;
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}\n(refusals reached: {seen:?})");
+}
+
+fn oom_child(at: &str) {
+    let (site, n) = at.split_once(':').unwrap();
+    let _g = serial();
+    let c = all_sites();
+    let d = scratch("oom");
+    let p = merge_of(&c, 1).scratch(&d).prepare().unwrap();
+    REFUSE_SEEN.store(0, Relaxed);
+    REFUSED.store(false, Relaxed);
+    REFUSE_MIN.store(1024, Relaxed);
+    REFUSE_NTH.store(n.parse().unwrap(), Relaxed);
+    REFUSE_SITE.store(site.parse().unwrap(), Relaxed);
+    let r = p.assemble();
+    REFUSE_SITE.store(0, Relaxed);
+    let refused = REFUSED.load(Relaxed);
+    let result = match (refused, r) {
+        (false, Ok(_)) => "done".to_string(),
+        (true, Err(e)) if e.kind() == io::ErrorKind::OutOfMemory => "outofmemory".to_string(),
+        (true, other) => format!("refused, but {:?}", other.map(|a| a.len())),
+        (false, Err(e)) => format!("an error with nothing refused: {e}"),
+    };
+    assert!(empty(&d), "scratch removed");
+    let _ = std::fs::remove_dir_all(&d);
+    println!("OOM-RESULT: {result}");
 }
 
 #[test]

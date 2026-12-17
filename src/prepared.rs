@@ -1095,19 +1095,31 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
     // E3: the ids
     let ids: Vec<u64> = {
         site!(Charge::E3Ids);
-        rows.iter().map(|&(_, k, r)| segs[k as usize].0.id(r as usize)).collect()
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(rows.len()).map_err(oom("a merge's ids"))?;
+        ids.extend(rows.iter().map(|&(_, k, r)| segs[k as usize].0.id(r as usize)));
+        ids
     };
     // E4: each field's rows
     let inputs: Vec<seg::FieldInput> = {
         site!(Charge::E4FieldRows);
-        let mut inputs = Vec::with_capacity(sh.nf);
+        let mut inputs = Vec::new();
+        inputs.try_reserve_exact(sh.nf).map_err(oom("a merge's fields"))?;
         for f in 0..sh.nf {
             if t.call() {
                 return Err(interrupted());
             }
             let at = |&(_, k, _): &(u32, u32, u32)| segs[k as usize].0.fields.get(f);
             let null = |x: &(u32, u32, u32)| at(x).is_none_or(|fd| fd.is_null(x.2 as usize));
-            let nulls = s.fields[f].nulls.then(|| rows.iter().map(null).collect());
+            let nulls = match s.fields[f].nulls {
+                false => None,
+                true => {
+                    let mut v = Vec::new();
+                    v.try_reserve_exact(rows.len()).map_err(oom("a merge's NULL flags"))?;
+                    v.extend(rows.iter().map(null));
+                    Some(v)
+                }
+            };
             let mut ext = Vec::new();
             ext.try_reserve_exact(s.fields[f].ext).map_err(oom("a merge's extents"))?;
             for (new, x) in rows.iter().enumerate() {
@@ -1118,8 +1130,10 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
                     ext.push((new as u32, e));
                 }
             }
-            let dl = rows.iter().map(|x| at(x).map_or(0, |fd| fd.dl(x.2 as usize))).collect();
-            inputs.push(seg::FieldInput { cfg: sh.cfgs[f].clone(), dl, nulls, ext });
+            let mut dl = Vec::new();
+            dl.try_reserve_exact(rows.len()).map_err(oom("a merge's lengths"))?;
+            dl.extend(rows.iter().map(|x| at(x).map_or(0, |fd| fd.dl(x.2 as usize))));
+            inputs.push(seg::FieldInput { cfg: sh.cfgs[f].try_clone()?, dl, nulls, ext });
         }
         inputs
     };
