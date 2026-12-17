@@ -184,6 +184,46 @@ impl Meta {
         }
     }
 
+    /// `write` for a prepared merge (R7, G7): the same bytes, an inline term's positions' gaps
+    /// measured and then written a tick's worth at a time, `t` told of each piece first; false if
+    /// it said stop, `out` then holding part of the entry. Its own copy, so that W0's `write`
+    /// keeps its one caller.
+    fn write_ticked(&self, out: &mut Vec<u8>, positions: Option<&[u32]>, t: &mut impl Ticker) -> bool {
+        put_varint(out, self.df as u64);
+        if self.df <= 2 {
+            let mut at = 0;
+            for &(row, tf) in &self.inline[..self.df as usize] {
+                put_varint(out, row as u64);
+                put_varint(out, tf as u64);
+                if let Some(p) = positions {
+                    let p = &p[at..at + tf as usize];
+                    // each position's gap from the one before it in the posting (the first's from 0)
+                    let gap = |i: usize| p[i] - if i == 0 { 0 } else { p[i - 1] };
+                    let mut len = 0usize;
+                    if chunked(p.len(), t, |r| r.for_each(|i| len += varint_len(gap(i) as u64))).is_none() {
+                        return false;
+                    }
+                    put_varint(out, len as u64);
+                    if chunked(p.len(), t, |r| r.for_each(|i| put_varint(out, gap(i) as u64))).is_none() {
+                        return false;
+                    }
+                    at += tf as usize;
+                }
+            }
+            return true;
+        }
+        out.extend_from_slice(&[self.kind, self.l, self.top]);
+        put_varint(out, self.off);
+        if self.kind & TF_MASK != 0 {
+            put_varint(out, self.n_esc as u64);
+            put_varint(out, self.n_big as u64);
+        }
+        if positions.is_some() {
+            put_varint(out, self.pos);
+        }
+        true
+    }
+
     fn read(bytes: &[u8], pos: &mut usize, positions: bool, field: u16) -> Meta {
         let mut m = Meta { df: get_varint(bytes, pos) as u32, field, ..Default::default() };
         if m.df <= 2 {
@@ -1450,6 +1490,30 @@ impl LexWriter {
         self.prev.extend_from_slice(term);
         self.n += 1;
         Ok(())
+    }
+
+    /// `push` for a prepared merge (R7, G7): the same bytes, an inline term's positions re-encoded
+    /// under `t` (`Meta::write_ticked`); false if it said stop, the entry then left partial.
+    fn push_ticked(&mut self, term: &[u8], meta: &Meta, positions: Option<&[u32]>, t: &mut impl Ticker) -> io::Result<bool> {
+        if self.bytes.len() + term.len() + 64 > u32::MAX as usize {
+            return Err(crate::refuse("builder-limit", "a segment's lexicon is limited to 4 GiB: split its rows over more segments"));
+        }
+        let shared = if self.n.is_multiple_of(LEX_GROUP) {
+            self.heads.push(self.bytes.len() as u32);
+            0
+        } else {
+            self.prev.iter().zip(term).take_while(|(a, b)| a == b).count()
+        };
+        put_varint(&mut self.bytes, shared as u64);
+        put_varint(&mut self.bytes, (term.len() - shared) as u64);
+        self.bytes.extend_from_slice(&term[shared..]);
+        if !meta.write_ticked(&mut self.bytes, positions, t) {
+            return Ok(false);
+        }
+        self.prev.clear();
+        self.prev.extend_from_slice(term);
+        self.n += 1;
+        Ok(true)
     }
 }
 
@@ -3713,8 +3777,9 @@ impl Assembler {
     }
 
     /// `append` for a prepared merge: each term's lexicon entry, and each field's positions held
-    /// in memory, must fit what `new_exact` reserved (C1), else `merge-batch-bound`, never growth.
-    pub(crate) fn append_checked(&mut self, e: &Encoded) -> io::Result<()> {
+    /// in memory, must fit what `new_exact` reserved (C1), else `merge-batch-bound`, never growth;
+    /// an inline term's positions are re-encoded under `t` (R7, G7): `Interrupted` if it says stop.
+    pub(crate) fn append_checked(&mut self, e: &Encoded, t: &mut impl Ticker) -> io::Result<()> {
         let over = || crate::refused(io::ErrorKind::Other, "merge-batch-bound", "a merge's lexicon or positions passed what its sizing pass reserved", None);
         for (out, more) in self.pos.iter().zip(&e.pos) {
             if let Some(Words::Mem(v)) = out {
@@ -3735,7 +3800,27 @@ impl Assembler {
         if lex.bytes.capacity() - lex.bytes.len() < need || lex.heads.capacity() - lex.heads.len() < heads || lex.prev.capacity() < longest {
             return Err(over());
         }
-        self.append(e)
+        // `append`'s steps, its lexicon entries pushed under `t` (W0's `append` keeps its own code)
+        let post = self.post.len();
+        let pos: Vec<u64> = self.pos.iter().map(|p| p.as_ref().map_or(0, Words::len)).collect();
+        self.post.put(&e.post)?;
+        for (out, more) in self.pos.iter_mut().zip(&e.pos) {
+            if let Some(out) = out {
+                out.put(more)?;
+            }
+        }
+        let (mut name, mut inline) = (0, 0);
+        for &(mut meta, name_end, inline_end) in &e.terms {
+            if meta.df > 2 {
+                (meta.off, meta.pos) = (meta.off + post, meta.pos + pos[meta.field as usize]);
+            }
+            let positions = self.pos[meta.field as usize].as_ref().map(|_| &e.inline[inline..inline_end]);
+            if !self.lex.push_ticked(&e.names[name..name_end], &meta, positions, t)? {
+                return Err(crate::interrupted());
+            }
+            (name, inline) = (name_end, inline_end);
+        }
+        Ok(())
     }
 
     /// The segment's info, from what it is assembled from (`Segment::info` without reading the

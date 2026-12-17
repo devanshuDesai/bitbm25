@@ -1409,6 +1409,32 @@ fn stop_gap_bounded() {
     assert!(gap <= TICK, "checksum: {gap}");
 }
 
+/// A segment of rows `ids` numbered as added (`order=added`), today's one field with positions.
+fn added(ids: std::ops::Range<u64>, row: impl Fn(u64) -> String) -> Part {
+    let mut o = BuildOptions::default();
+    o.analyzer = Analyzer::whitespace();
+    o.positions = true;
+    o.tuning = "order=added".into();
+    let mut b = Builder::new(o).unwrap();
+    for id in ids {
+        b.add_row(id, &[Some(TextValue::One(&row(id)))], &[]).unwrap();
+    }
+    Part::new(b.finish().unwrap(), None)
+}
+
+/// G7 (Codex I10): an inline term's positions are re-encoded into the lexicon a tick's worth at a
+/// time, polling between: one row of 2^22 positions of a term in no other row, the inputs
+/// numbered as added (so their rows' positions are copied as they come, already polled), runs at
+/// most TICK operations between two calls of the host's stop.
+#[test]
+fn inline_reencode_polls() {
+    let _g = serial();
+    let row = |id: u64| if id == 0 { words(1 << 22, |_| "z".into()) } else { "q r".into() };
+    let c = mcase("inline_added_2_22", vec![added(0..3, row), added(3..6, row)], None);
+    let gap = ops_gap(&c);
+    assert!(gap <= 1 << 20, "{gap} operations between stop calls");
+}
+
 #[test]
 fn column_bounds_polls() {
     let _g = serial();

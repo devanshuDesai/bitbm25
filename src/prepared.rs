@@ -1255,7 +1255,7 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
             let e = w.encode(b, segs, s, &new_of, &enc, &mut t)?;
             #[cfg(feature = "oracle")]
             crate::oracle::queued(s.bounds[b]);
-            append(&mut asm, b, &e, s)?;
+            append(&mut asm, b, &e, s, &mut t)?;
             drop(e);
         }
     } else {
@@ -1280,14 +1280,15 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
     Ok(Assembled { path, len, info, _dir: root })
 }
 
-/// Appends batch `b`, recording it for the tests (`oracle::take_batches`).
-fn append(asm: &mut seg::Assembler, b: usize, e: &seg::Encoded, s: &Sizing) -> io::Result<()> {
+/// Appends batch `b` under `t` (its inline positions re-encoded a tick's worth at a time, G7),
+/// recording it for the tests (`oracle::take_batches`).
+fn append(asm: &mut seg::Assembler, b: usize, e: &seg::Encoded, s: &Sizing, t: &mut impl Ticker) -> io::Result<()> {
     #[cfg(feature = "oracle")]
     crate::oracle::append_panics(b);
     #[cfg(feature = "oracle")]
     crate::oracle::record_batch(e.first_name(), e.bytes(), s.bounds[b]);
     let _ = (b, s);
-    asm.append_checked(e)
+    asm.append_checked(e, t)
 }
 
 type Queue = (std::sync::Mutex<QueueState>, std::sync::Condvar);
@@ -1403,6 +1404,8 @@ fn parallel(segs: &[SegView], s: &Sizing, threads: usize, queue_bytes: u64, new_
             }
         }
         drop(send);
+        // the appends' own polls (G7), beside the one each timed receive makes
+        let mut t = HostTicker::new(stop);
         let mut ready: Vec<Option<(Reserved, seg::Encoded)>> = (0..nb).map(|_| None).collect();
         let mut at = 0;
         while at < nb && done.is_ok() && panicked.is_none() {
@@ -1432,7 +1435,7 @@ fn parallel(segs: &[SegView], s: &Sizing, threads: usize, queue_bytes: u64, new_
                 }
             }
             while let Some((r, e)) = ready.get_mut(at).and_then(Option::take) {
-                if let Err(err) = append(asm, at, &e, s) {
+                if let Err(err) = append(asm, at, &e, s, &mut t) {
                     done = Err(err);
                     break;
                 }
