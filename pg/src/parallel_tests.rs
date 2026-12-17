@@ -316,13 +316,32 @@ mod tests {
         .unwrap();
     }
 
-    /// The workers `sql`'s Gather (or Gather Merge) launched, run under EXPLAIN ANALYZE.
-    fn workers_launched(sql: &str) -> i64 {
+    /// The workers a plan's first Gather (or Gather Merge) launched.
+    fn launched(plan: &serde_json::Value) -> i64 {
         fn find(n: &serde_json::Value) -> Option<i64> {
             n.get("Workers Launched").and_then(|w| w.as_i64()).or_else(|| n.get("Plans")?.as_array()?.iter().find_map(find))
         }
-        let plan = Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}")).unwrap().unwrap().0;
-        find(&plan[0]["Plan"]).unwrap_or(0)
+        find(plan).unwrap_or(0)
+    }
+
+    /// The plan `explain` returns, once its Gather launched a worker: up to 5 runs, 50 ms apart and
+    /// doubling, since the tests running at once on the one server can hold every worker slot for
+    /// a moment. The last plan if no run launched one (the caller's assertion then fails).
+    fn with_worker(explain: impl Fn() -> serde_json::Value) -> serde_json::Value {
+        let mut plan = explain();
+        for attempt in 0..4 {
+            if launched(&plan) >= 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50 << attempt));
+            plan = explain();
+        }
+        plan
+    }
+
+    /// The workers `sql`'s Gather (or Gather Merge) launched, run under EXPLAIN ANALYZE (`with_worker`).
+    fn workers_launched(sql: &str) -> i64 {
+        launched(&with_worker(|| Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}")).unwrap().unwrap().0[0]["Plan"].clone()))
     }
 
     /// The bitbm25 node of `EXPLAIN (ANALYZE, FORMAT JSON)`'s plan.
@@ -812,12 +831,12 @@ mod tests {
         Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) {sql}")).unwrap().unwrap().0[0]["Plan"].clone()
     }
 
-    /// C2's topology of `sql`, run once: a Gather or Gather Merge that launched a worker over the
-    /// parallel bitbm25 scan, whose accounting is complete, with `claims` pending claims when
-    /// given, and, when the leader doesn't participate, a worker that returned rows (an actual
-    /// partial scan). The scan node.
+    /// C2's topology of `sql`, run once a worker launched (`with_worker`): a Gather or Gather Merge
+    /// that launched a worker over the parallel bitbm25 scan, whose accounting is complete, with
+    /// `claims` pending claims when given, and, when the leader doesn't participate, a worker that
+    /// returned rows (an actual partial scan). The scan node.
     fn topology(sql: &str, claims: Option<i64>) -> serde_json::Value {
-        let plan = analyzed(sql);
+        let plan = with_worker(|| analyzed(sql));
         fn gather(n: &serde_json::Value) -> Option<serde_json::Value> {
             if matches!(n["Node Type"].as_str(), Some("Gather" | "Gather Merge")) {
                 return Some(n.clone());
@@ -1060,7 +1079,7 @@ mod tests {
         p_table("p");
         c2_settings();
         Spi::run("SET parallel_leader_participation = on; SELECT bitbm25.test_hold_worker_report(true)").unwrap();
-        let plan = analyzed("SELECT id FROM p WHERE body ==> 'common' LIMIT 1");
+        let plan = with_worker(|| analyzed("SELECT id FROM p WHERE body ==> 'common' LIMIT 1"));
         Spi::run("SELECT bitbm25.test_hold_worker_report(false)").unwrap();
         let text = plan.to_string();
         assert!(text.contains("\"Workers Launched\":1") || text.contains("\"Workers Launched\":2"), "{plan}");

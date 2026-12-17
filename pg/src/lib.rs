@@ -246,7 +246,9 @@ mod tests {
 pub mod pg_test {
     pub fn setup(_options: Vec<&str>) {}
 
+    /// Worker slots for the parallel workers of the tests running at once on the one server (8 by
+    /// default, which they used up: `parallel_tests` saw no worker launched).
     pub fn postgresql_conf_options() -> Vec<&'static str> {
-        vec![]
+        vec!["max_worker_processes = 32", "max_parallel_workers = 32"]
     }
 }
