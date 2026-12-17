@@ -18,7 +18,8 @@ pub(crate) const DATA_START: usize = std::mem::offset_of!(pg_sys::PageHeaderData
 /// Bytes of data a page holds.
 pub(crate) const CAPACITY: usize = BLCKSZ - DATA_START - stamp::SIZE;
 
-/// A buffer of the index, pinned, and locked as asked; released (unlocked, unpinned) when dropped.
+/// A buffer of the index, pinned, and locked as asked (unless it is local: Postgres locks no
+/// local buffer); released (unlocked, unpinned) when dropped, also while unwinding an ERROR.
 pub(crate) struct Buf {
     pub(crate) buf: pg_sys::Buffer,
 }
@@ -51,8 +52,19 @@ impl Buf {
 
 impl Drop for Buf {
     fn drop(&mut self) {
-        // SAFETY: we hold a pin and a lock on it.
-        unsafe { pg_sys::UnlockReleaseBuffer(self.buf) }
+        // A shared buffer's content lock holds interrupts off (LWLockAcquire), so a count of 0
+        // here means a Postgres ERROR's errfinish zeroed it before its longjmp, and Rust is
+        // unwinding past this frame: they are held once more, as LWLockReleaseAll does, for the
+        // release's RESUME_INTERRUPTS to undo (t/058). A Rust raise leaves the count alone. A
+        // local buffer (BufferIsLocal: a temporary index's) is never locked and its release
+        // resumes nothing, so it takes no hold.
+        // SAFETY: we hold a pin, and the lock unless the buffer is local; this backend's counter.
+        unsafe {
+            if self.buf > 0 && pg_sys::InterruptHoldoffCount == 0 {
+                pg_sys::InterruptHoldoffCount += 1;
+            }
+            pg_sys::UnlockReleaseBuffer(self.buf)
+        }
     }
 }
 
