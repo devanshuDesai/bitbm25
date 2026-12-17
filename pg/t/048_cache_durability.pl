@@ -98,9 +98,12 @@ my $av = PostgreSQL::Test::Cluster->new('cache_autovacuum');
 $av->init;
 $av->append_conf('postgresql.conf', "shared_preload_libraries = 'injection_points'\nautovacuum = off\nautovacuum_naptime = '1s'\ndeadlock_timeout = '20ms'");
 $av->start;
+# vacuum_index_cleanup = on: the worker's VACUUM bulk deletes, which reads every segment's file (a
+# cleanup with nothing to merge reads none), where 100 dead rows of 20000, on under 2% of t's
+# pages, would otherwise skip index vacuuming
 $av->safe_psql('postgres', $setup . q{
 	CREATE EXTENSION injection_points;
-	ALTER TABLE t SET (autovacuum_vacuum_threshold = 0, autovacuum_vacuum_scale_factor = 0, autovacuum_analyze_threshold = 1000000000);
+	ALTER TABLE t SET (autovacuum_vacuum_threshold = 0, autovacuum_vacuum_scale_factor = 0, autovacuum_analyze_threshold = 1000000000, vacuum_index_cleanup = on);
 	DELETE FROM t WHERE id <= 100;
 });
 my $aq = q{SELECT bitbm25.test_search('t_idx'::regclass, 'w1 OR w2', 10)};
@@ -143,6 +146,8 @@ ok(!$av->log_contains(qr/canceling autovacuum task/, $log), '(c) and no autovacu
 is_deeply($inodes->(), $by_query, '(c) the file the query built is still the one in place: the worker used it, replacing no file a backend maps');
 my @left = glob($av->data_dir . '/bitbm25_cache/*/*/*/*.tmp.*');
 is(scalar(@left), 0, "(c) leaving no temporary file (@left)");
+# the worker's bulk delete took rows 1–100 out of t_idx: what a query answers from here on
+$want = $av->safe_psql('postgres', $aq);
 
 # a query builds the missing file and stops at $point, holding its builder lock; a VACUUM that
 # needs the file builds it itself (bounded: one that waited for the query's lock would wait until
@@ -172,7 +177,8 @@ is(scalar(@left), 0, "(c) leaving no temporary file (@left)");
 my ($vrc2, $vout2, $verr2) = $av->psql('postgres', q{SET statement_timeout = '60s'; SELECT bitbm25.verify('t_idx'::regclass)});
 is($verr2, '', '(c) the index verifies');
 # a VACUUM that finds a file damaged builds it and replaces it: the one file a build replaces is
-# one its builder judged damaged (a VACUUM with no dead rows opens the index's view in cleanup)
+# one its builder judged damaged (a bulk delete checksums every segment's file; a cleanup with
+# nothing to merge reads none)
 my ($dfile) = glob($av->data_dir . "/bitbm25_cache/*/*/$anode-*/*.seg");
 my ($drel) = $dfile =~ m{(bitbm25_cache/.*)$};
 my $dino = (stat $dfile)[1];
@@ -180,7 +186,8 @@ open(my $dfh, '+<', $dfile) or die "$dfile: $!";
 print $dfh 'XXXXXXXX';
 close($dfh);
 $log = -s $av->logfile;
-my ($drc, $dout, $derr) = $av->psql('postgres', q{SET statement_timeout = '60s'; VACUUM t; SELECT bitbm25.test_cache_files()});
+$av->safe_psql('postgres', 'DELETE FROM t WHERE id <= 300');
+my ($drc, $dout, $derr) = $av->psql('postgres', q{SET statement_timeout = '60s'; VACUUM (INDEX_CLEANUP ON) t; SELECT bitbm25.test_cache_files()});
 is($derr, '', '(c) a VACUUM that finds a cache file damaged raised nothing');
 like($dout, qr/^\d+ [1-9]\d*$/, '(c) it built the file itself');
 ok($av->log_contains(qr/rebuilding damaged cache file \Q$drel\E/, $log), '(c) having judged it damaged');
