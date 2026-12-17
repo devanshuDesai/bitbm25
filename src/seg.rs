@@ -3050,6 +3050,11 @@ fn positions_limit() -> io::Error {
     crate::refuse("builder-limit", crate::analyzer::position_overflow_text())
 }
 
+/// `builder-limit` for a row whose new terms would pass the segment's `limit` on distinct terms.
+fn distinct_terms_limit(limit: u64) -> io::Error {
+    crate::refuse("builder-limit", format!("a segment holds at most {} distinct terms", crate::analyzer::limit_text(limit)))
+}
+
 /// The whole-row span count (I21): a row's terms over all its fields, which `commit` sorts by a
 /// permutation of u32 indexes, are at most the span limit (2^32 - 1), else `builder-limit`.
 fn check_spans(n: usize) -> io::Result<()> {
@@ -3410,11 +3415,12 @@ impl Builder {
         let mut check = RowCheck { present: &mut self.present, lens: &mut self.lens, exts: &mut self.exts, total: 0, terms: 0 };
         crate::analyzed::decode(record_fields, n, field_limits(&self.fields), section, &mut check)?;
         // the row's terms bound its new ones: only past the limit by that bound are they counted
-        if self.postings.len() + check.terms > NONE as usize {
+        let limit = crate::analyzer::distinct_term_limit();
+        if (self.postings.len() + check.terms) as u64 > limit {
             let mut count = NewTerms { terms: &self.terms, multi: n > 1, key: &mut self.key, field: 0, new: 0 };
             crate::analyzed::decode(record_fields, n, field_limits(&self.fields), section, &mut count).expect("a section the first pass accepted");
-            if self.postings.len() + count.new > NONE as usize {
-                return Err(crate::refuse("builder-limit", "a segment holds at most 2^32 - 1 distinct terms"));
+            if (self.postings.len() + count.new) as u64 > limit {
+                return Err(distinct_terms_limit(limit));
             }
         }
         let present = &self.present;
@@ -3521,9 +3527,10 @@ impl Builder {
                 }
             })
             .count();
-        if self.postings.len() + new_terms > NONE as usize {
+        let limit = crate::analyzer::distinct_term_limit();
+        if (self.postings.len() + new_terms) as u64 > limit {
             self.key = k;
-            return Err(crate::refuse("builder-limit", "a segment holds at most 2^32 - 1 distinct terms"));
+            return Err(distinct_terms_limit(limit));
         }
         let row = push_row(&mut self.ids, &mut self.pending, &mut self.columns, &mut self.held, &mut self.fields, id, &self.lens, &self.exts, |f| texts.get(f).is_none_or(Option::is_none));
         for run in by_text.chunk_by(same) {

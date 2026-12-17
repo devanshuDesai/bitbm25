@@ -16,6 +16,32 @@ thread_local! {
     static LIMITS: Cell<(Option<u64>, Option<u64>, Option<usize>)> = const { Cell::new((None, None, None)) };
     /// This thread's lowered limit on a row's distinct term bytes; `None`: the default.
     static TERM_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
+    /// The field values this thread tokenized for a row's positions (`try_field_tokens`).
+    static FIELDS_TOKENIZED: Cell<u64> = const { Cell::new(0) };
+    /// This thread's lowered limit on a segment's distinct terms; `None`: the default.
+    static DISTINCT_TERMS: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// The limit on a segment's distinct terms this thread's test set (`None`: 2^32 - 1).
+pub(crate) fn distinct_term_limit() -> Option<u64> {
+    DISTINCT_TERMS.with(Cell::get)
+}
+
+/// Lowers the builder's limit on a segment's distinct terms to `n` for this thread, for both
+/// builder paths; 0 restores 2^32 - 1, and `n` is capped there.
+pub fn set_distinct_term_limit(n: u64) {
+    DISTINCT_TERMS.with(|l| l.set((n != 0).then_some(n.min(u64::from(u32::MAX)))));
+}
+
+/// Counts a field value tokenized by `try_field_tokens` on this thread.
+pub(crate) fn count_field_tokenized() {
+    FIELDS_TOKENIZED.with(|n| n.set(n.get() + 1));
+}
+
+/// The field values this thread tokenized for their positions (`try_field_tokens`: the row
+/// analyzer's `analyze_row`, `check_row` and the like) since the last call, which resets it.
+pub fn take_fields_tokenized() -> u64 {
+    FIELDS_TOKENIZED.with(|n| n.replace(0))
 }
 
 /// The limit on a row's distinct term bytes this thread's test set (`None`: 2^32 - 1).

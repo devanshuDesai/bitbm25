@@ -363,3 +363,39 @@ impl<F> Drop for Chain<'_, F> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{BUFFERS, KEPT_BYTES};
+    use crate::Analyzer;
+
+    /// The bytes the thread's term buffers hold between values.
+    fn kept() -> usize {
+        let (buf, tmp) = BUFFERS.take();
+        let n = buf.capacity() + tmp.capacity();
+        BUFFERS.set((buf, tmp));
+        n
+    }
+
+    /// A term past `KEPT_BYTES` lets the thread's buffers go, and a thread keeps at most 8 KiB for
+    /// them, whatever the terms: folded only, or stemmed as well (both buffers).
+    #[test]
+    fn term_buffers_kept_at_most_8_kib() {
+        for form in ["standard maxtoken=none", "standard maxtoken=none stem=english"] {
+            let a: Analyzer = form.parse().unwrap();
+            let terms = |text: &str| {
+                let mut n = 0;
+                a.for_each_token(text, |_, _, _| n += 1);
+                n
+            };
+            assert_eq!(terms("Running Small Words"), 3, "{form}");
+            assert!((1..=8 << 10).contains(&kept()), "{form}: {} bytes kept", kept());
+            assert_eq!(terms(&format!("Running {}s", "A".repeat(KEPT_BYTES))), 2, "{form}");
+            assert_eq!(kept(), 0, "{form}: a term past KEPT_BYTES lets the buffers go");
+            for len in [100, 1000, KEPT_BYTES / 2, KEPT_BYTES - 1] {
+                assert_eq!(terms(&format!("Running {} {}s", "B".repeat(len), "c".repeat(len))), 3, "{form}");
+                assert!(kept() <= 8 << 10, "{form}, terms of {len} bytes: {} bytes kept", kept());
+            }
+        }
+    }
+}

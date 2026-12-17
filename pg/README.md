@@ -210,7 +210,7 @@ Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
 | `b` | 0 to 1 | 0.75 |
 | `positions` | `true`, `false` (also per field, as an opclass parameter) | `false` |
 | `max_mutable_segment_size` | bytes, at least 131072 | 4194304 |
-| `pending_analyzed` | `true`: inserts store each row's analyzed terms in the pending list, so queries and flushes don't analyze it again; `false`: they store its text (`ALTER INDEX ... SET` takes effect at the next insert, with no rebuild) | `false` |
+| `pending_analyzed` | `true`: inserts store each row's analyzed terms in the pending list, so queries and flushes don't analyze it again; `false`: they store its text, except a row whose length doesn't bound its positions, stored analyzed (see "How it stores and maintains the index") (`ALTER INDEX ... SET` takes effect at the next insert, with no rebuild) | `false` |
 | `dead_percent_threshold` | 0 to 1 | 0.2 |
 | `engine_tuning` | the engine's build knobs, for experiments | empty |
 | `score_stop_words` | comma-separated terms `score(ctid, dense_ratio => ..)` leaves out (stored terms, never analyzed; `ALTER INDEX ... SET` takes effect without a rebuild) | none |
@@ -387,7 +387,11 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   rebuild. Without `pending_analyzed`, a row whose text length doesn't bound its positions within
   the builder's limits (below) is analyzed in full to check it and, when its analyzed record fits,
   stored analyzed, so no flush or query analyzes it again: an index with the option off can hold
-  analyzed records too. A record's body holds at most 2^31 - 1 bytes; a row whose record would be
+  analyzed records too. An insert that analyzes a row holds, while it runs, the row's converted
+  text, the analysis of the field it is on (about 8 bytes a term occurrence and 80 a distinct term,
+  plus the term's bytes) and the record it writes (at most the record body's limit, below); an
+  insert that doesn't, the text and the record. A backend keeps at most 1 MiB of the analysis's
+  buffers and 256 KiB of the record's between inserts. A record's body holds at most 2^31 - 1 bytes; a row whose record would be
   longer is refused before anything of it is written (`pending-record-too-large`), and an
   analyzed record can pass that where the row's text would not. Every read of a record checks it
   whole, and a damaged one is refused as `index-corrupted`, never read past.
@@ -397,8 +401,9 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   flush, VACUUM) with `row-positions-over-limit`, naming the row's TID; REINDEX refuses it too
   while it is live, so delete it, then REINDEX. Under physical replication, upgrade standbys before
   the primary: an earlier release refuses an analyzed record (`index-corrupted`) rather than read
-  it. For the same reason, flush every index (VACUUM) before going back to an earlier release,
-  whatever its `pending_analyzed`.
+  it. For the same reason, before going back to an earlier release, whatever an index's
+  `pending_analyzed`: stop writes to it, then flush it (VACUUM), then downgrade. A row inserted
+  after the VACUUM can leave an analyzed record that release refuses.
 - VACUUM excludes dead rows, flushes, merges segments as the engine's merge plan says within
   `maintenance_work_mem` (a merge that needs more is skipped), and frees pages no snapshot can
   read. The index does not shrink except through REINDEX.

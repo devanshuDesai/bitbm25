@@ -133,9 +133,6 @@ pub struct RowScratch {
     /// The odd multiplier hashing terms into `slots`, drawn from std's random hasher keys once a
     /// backend (0 until then), so no row is built to collide.
     seed: u64,
-    /// The section `RowAnalyzer::analyze_section` writes: one buffer for a backend's rows, so a
-    /// row's section doesn't regrow it.
-    section: Vec<u8>,
 }
 
 /// No next token.
@@ -194,7 +191,6 @@ impl RowScratch {
     /// The heap bytes the buffers hold.
     pub fn retained_bytes(&self) -> usize {
         self.text.capacity()
-            + self.section.capacity()
             + (self.pos.capacity() + self.next.capacity() + self.slots.capacity()) * 4
             + self.terms.capacity() * std::mem::size_of::<Term>()
             + self.sorted.capacity() * 16
@@ -207,9 +203,7 @@ impl RowScratch {
             return;
         }
         self.clear(0);
-        self.section.clear();
         self.text.shrink_to(bytes / 4);
-        self.section.shrink_to(bytes / 4);
         self.terms.shrink_to(bytes / 8 / std::mem::size_of::<Term>());
         self.sorted.shrink_to(bytes / 8 / 16);
         self.slots.shrink_to(bytes / 8 / 4);
@@ -327,23 +321,27 @@ impl RowAnalyzer {
     pub fn analyze_row(&self, scratch: &mut RowScratch, texts: &[Option<TextValue>], out: &mut BoundedBuf, stop: &dyn Fn() -> bool) -> io::Result<()> {
         self.check_width(texts)?;
         let start = out.len();
-        let r = self.encode(scratch, texts, out, stop);
+        let r = self.encode(scratch, texts, out, stop, false).map(drop);
         if r.is_err() {
             out.truncate(start);
         }
         r
     }
 
-    /// `analyze_row` into the scratch's own section buffer, refused `row-too-large` past `limit`
-    /// bytes: the section, borrowed from the scratch until its next use. The buffer stays with the
-    /// scratch, so a backend's rows don't regrow one (up to what `RowScratch::shrink_to` keeps).
-    pub fn analyze_section<'s>(&self, scratch: &'s mut RowScratch, texts: &[Option<TextValue>], limit: usize, stop: &dyn Fn() -> bool) -> io::Result<&'s [u8]> {
-        let mut buf = std::mem::take(&mut scratch.section);
-        buf.clear();
-        let mut out = BoundedBuf::from_vec(buf, limit);
-        let r = self.analyze_row(scratch, texts, &mut out, stop);
-        scratch.section = out.into_inner();
-        r.map(|()| scratch.section.as_slice())
+    /// C16 for a row stored raw unless its analysis is kept: `analyze_row` into `out`, Ok(true).
+    /// Where the section can't be kept (`out` full, or a term past a limit only sections have:
+    /// its length, the row's distinct term bytes), `out` is as it was, the rest of the row is
+    /// checked as `check_row` checks it, and the answer is Ok(false). What `check_row` refuses is
+    /// refused as it refuses it, a span total past its limit too (`row-positions-over-limit`). Each
+    /// field is tokenized once.
+    pub fn analyze_or_check(&self, scratch: &mut RowScratch, texts: &[Option<TextValue>], out: &mut BoundedBuf, stop: &dyn Fn() -> bool) -> io::Result<bool> {
+        self.check_width(texts)?;
+        let start = out.len();
+        let r = self.encode(scratch, texts, out, stop, true);
+        if r.as_ref().map_or(true, |kept| !kept) {
+            out.truncate(start);
+        }
+        r
     }
 
     fn check_width(&self, texts: &[Option<TextValue>]) -> io::Result<()> {
@@ -353,15 +351,32 @@ impl RowAnalyzer {
         }
     }
 
-    fn encode(&self, scratch: &mut RowScratch, texts: &[Option<TextValue>], out: &mut BoundedBuf, stop: &dyn Fn() -> bool) -> io::Result<()> {
-        out.varint(texts.iter().flatten().count() as u64)?;
+    /// `analyze_row`'s encoding, Ok(true). With `check`, what `out` can't hold or a section's own
+    /// limit refuses ends the section, not the row: the rest is tokenized for its counts alone,
+    /// a span total past its limit is `row-positions-over-limit` (as `check_row` refuses it), and
+    /// the answer is Ok(false), `out` holding part of a section.
+    fn encode(&self, scratch: &mut RowScratch, texts: &[Option<TextValue>], out: &mut BoundedBuf, stop: &dyn Fn() -> bool, check: bool) -> io::Result<bool> {
+        // whether the section goes on after a write: under `check`, a refusal of it ends it
+        let goes_on = |r: io::Result<()>| match r {
+            Ok(()) => Ok(true),
+            Err(_) if check => Ok(false),
+            Err(e) => Err(e),
+        };
+        let mut writing = goes_on(out.varint(texts.iter().flatten().count() as u64))?;
         let (mut tokens, mut total, mut term_bytes) = (0u64, 0u64, 0u64);
         for (f, value) in texts.iter().enumerate() {
             let Some(value) = value else { continue };
             let spec = &self.schema.fields[f];
-            scratch.clear(16);
+            // past the span limit the row is refused below: count, keep nothing; and nothing once
+            // the section ended
+            let room = match writing {
+                true => span_limit().saturating_sub(total),
+                false => 0,
+            };
+            if writing {
+                scratch.clear(16);
+            }
             let (mut stopped, mut dl) = (false, 0u64);
-            let room = span_limit().saturating_sub(total);
             try_field_tokens(&spec.analyzer, spec.gaps, *value, |t, p| {
                 if stopped {
                     return;
@@ -372,7 +387,6 @@ impl RowAnalyzer {
                     return;
                 }
                 dl += 1;
-                // past the span limit the row is refused below: count, keep nothing
                 if dl <= room {
                     scratch.add(t, p);
                 }
@@ -382,54 +396,66 @@ impl RowAnalyzer {
             }
             total += dl;
             if total > span_limit() {
-                return Err(invalid(format!("a row holds at most {} terms", limit_text(span_limit()))));
+                let what = format!("a row holds at most {} terms", limit_text(span_limit()));
+                return Err(if check { positions_over_limit(what) } else { invalid(what) });
             }
-            // within the span limit, so a u32; positions ascend, the last is the largest, and it
-            // is below the position limit, so one past it is a u32 too
-            let dl = dl as u32;
-            let extent = scratch.pos.last().map_or(0, |p| p + 1).max(dl);
-            scratch.sort();
-            let RowScratch { text, pos, terms, sorted, next, .. } = &*scratch;
-            let term = |t: &Term| &text.as_bytes()[t.start..t.end];
-            let by_term = || sorted.iter().map(|&o| &terms[o as u32 as usize]);
-            let limit = term_limit(&spec.analyzer);
-            let mut field_bytes = 0;
-            for t in by_term() {
-                let len = term(t).len();
-                field_bytes += len;
-                if limit.is_some_and(|m| len > m) {
-                    return Err(invalid(format!("a term of {len} bytes where field {f}'s analyzer emits at most {}", limit.unwrap_or(0))));
-                }
-                term_bytes += len as u64;
-                if term_bytes > term_bytes_limit() {
-                    return Err(invalid(format!("a row's distinct terms hold at most {} bytes", limit_text(term_bytes_limit()))));
+            if writing {
+                // within the span limit, so a u32
+                writing = goes_on(self.encode_field(scratch, f, dl as u32, &mut term_bytes, out))?;
+            }
+        }
+        Ok(writing)
+    }
+
+    /// Encodes field `f` from the scratch, which holds its `dl` tokens: its terms in byte order,
+    /// each with its count and, under positions, its positions. A term past the field's limit, or
+    /// the row's distinct term bytes (`term_bytes`, so far) past theirs, is `analyzed-row-invalid`.
+    fn encode_field(&self, scratch: &mut RowScratch, f: usize, dl: u32, term_bytes: &mut u64, out: &mut BoundedBuf) -> io::Result<()> {
+        let spec = &self.schema.fields[f];
+        // positions ascend, the last is the largest, and it is below the position limit, so one
+        // past it is a u32 too
+        let extent = scratch.pos.last().map_or(0, |p| p + 1).max(dl);
+        scratch.sort();
+        let RowScratch { text, pos, terms, sorted, next, .. } = &*scratch;
+        let term = |t: &Term| &text.as_bytes()[t.start..t.end];
+        let by_term = || sorted.iter().map(|&o| &terms[o as u32 as usize]);
+        let limit = term_limit(&spec.analyzer);
+        let mut field_bytes = 0;
+        for t in by_term() {
+            let len = term(t).len();
+            field_bytes += len;
+            if limit.is_some_and(|m| len > m) {
+                return Err(invalid(format!("a term of {len} bytes where field {f}'s analyzer emits at most {}", limit.unwrap_or(0))));
+            }
+            *term_bytes += len as u64;
+            if *term_bytes > term_bytes_limit() {
+                return Err(invalid(format!("a row's distinct terms hold at most {} bytes", limit_text(term_bytes_limit()))));
+            }
+        }
+        // the field's bytes when no term shares a prefix, its varints of one byte each
+        out.reserve(4 + field_bytes + 3 * terms.len() + if spec.positions { pos.len() } else { 0 });
+        out.varint(f as u64)?;
+        out.varint(dl.into())?;
+        out.varint((extent - dl).into())?;
+        out.varint(terms.len() as u64)?;
+        let mut prev: &[u8] = &[];
+        for t in by_term() {
+            let b = term(t);
+            let shared = prev.iter().zip(b).take_while(|(a, b)| a == b).count();
+            out.varint(shared as u64)?;
+            out.varint((b.len() - shared) as u64)?;
+            out.extend(&b[shared..])?;
+            out.varint(t.tf.into())?;
+            if spec.positions {
+                let (mut last, mut i) = (0, t.first);
+                while i != END {
+                    let p = pos[i as usize];
+                    out.varint((p - last).into())?;
+                    last = p;
+                    i = next[i as usize];
                 }
             }
-            // the field's bytes when no term shares a prefix, its varints of one byte each
-            out.reserve(4 + field_bytes + 3 * terms.len() + if spec.positions { pos.len() } else { 0 });
-            out.varint(f as u64)?;
-            out.varint(dl.into())?;
-            out.varint((extent - dl).into())?;
-            out.varint(terms.len() as u64)?;
-            let mut prev: &[u8] = &[];
-            for t in by_term() {
-                let b = term(t);
-                let shared = prev.iter().zip(b).take_while(|(a, b)| a == b).count();
-                out.varint(shared as u64)?;
-                out.varint((b.len() - shared) as u64)?;
-                out.extend(&b[shared..])?;
-                out.varint(t.tf.into())?;
-                if spec.positions {
-                    let (mut last, mut i) = (0, t.first);
-                    while i != END {
-                        let p = pos[i as usize];
-                        out.varint((p - last).into())?;
-                        last = p;
-                        i = next[i as usize];
-                    }
-                }
-                prev = b;
-            }
+            prev = b;
         }
         Ok(())
     }
@@ -457,29 +483,9 @@ impl RowAnalyzer {
     /// C16: the row's full checked analysis, keeping nothing but counts: what `add_row` would
     /// refuse for its positions or span total is `row-positions-over-limit`. `stop` as in
     /// `analyze_row`.
-    pub fn check_row(&self, _scratch: &mut RowScratch, texts: &[Option<TextValue>], stop: &dyn Fn() -> bool) -> io::Result<()> {
-        self.check_width(texts)?;
-        let (mut tokens, mut total) = (0u64, 0u64);
-        for (f, value) in texts.iter().enumerate() {
-            let Some(value) = value else { continue };
-            let spec = &self.schema.fields[f];
-            let mut stopped = false;
-            try_field_tokens(&spec.analyzer, spec.gaps, *value, |_, _| {
-                if stopped {
-                    return;
-                }
-                tokens += 1;
-                total += 1;
-                stopped = tokens % STOP_EVERY == 0 && stop();
-            })?;
-            if stopped {
-                return Err(crate::interrupted());
-            }
-            if total > span_limit() {
-                return Err(positions_over_limit(format!("a row holds at most {} terms", limit_text(span_limit()))));
-            }
-        }
-        Ok(())
+    pub fn check_row(&self, scratch: &mut RowScratch, texts: &[Option<TextValue>], stop: &dyn Fn() -> bool) -> io::Result<()> {
+        // a section with no room ends at once: what is left is the check
+        self.analyze_or_check(scratch, texts, &mut BoundedBuf::new(0), stop).map(drop)
     }
 }
 

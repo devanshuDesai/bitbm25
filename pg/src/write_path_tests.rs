@@ -401,6 +401,67 @@ pub(crate) mod tests {
         set_limit(0);
     }
 
+    /// Each field of a row C16's bound doesn't cover is tokenized once, whatever comes of the row:
+    /// stored analyzed, stored raw (its analyzed record past the body limit), or refused for a
+    /// field's positions or the row's span total. Each refusal's fields are pinned, under
+    /// `pending_analyzed` off and on.
+    #[pg_test]
+    fn checked_rows_tokenized_once() {
+        Spi::run(&format!(
+            "CREATE TABLE koff (id int, a text, b text);
+             CREATE INDEX koff_idx ON koff USING bitbm25 (a, b) WITH (tokenizer = 'whitespace', positions = true, {BIG}, pending_analyzed = false);
+             CREATE TABLE kon (LIKE koff);
+             CREATE INDEX kon_idx ON kon USING bitbm25 (a, b) WITH (tokenizer = 'whitespace', positions = true, {BIG}, pending_analyzed = true)"
+        ))
+        .unwrap();
+        set_limit(1000);
+        let words = |n: usize| vec!["x"; n].join(" ");
+        // 100 distinct words of two letters: 299 bytes of text, about 5 bytes a term analyzed
+        let distinct = (0..100).map(|i| format!("{}{}", (b'a' + i / 10) as char, (b'a' + i % 10) as char)).collect::<Vec<_>>().join(" ");
+        let insert = |t: &str, a: &str, b: Option<&str>| format!("INSERT INTO {t} VALUES (1, '{a}', {})", b.map_or("NULL".into(), |b| format!("'{b}'")));
+        let tokenized = bitbm25::oracle::take_fields_tokenized;
+        let positions = "Shorten or split the row; a row an earlier version indexed past the limit needs deleting or shortening, then REINDEX INDEX on the index.  See bitbm25 error row-positions-over-limit.";
+        let too_large = "Shorten or split the row's text and covered values.  See bitbm25 error pending-record-too-large.";
+        let invalid = "The row passes a limit of its analyzed record: shorten it, or use an analyzer that emits fewer terms. A stored record refused this way is corrupt: run REINDEX INDEX on the index.  See bitbm25 error analyzed-row-invalid.";
+        let (w1001, w600) = (words(1001), words(600));
+        // (table, row, body limit, its fields as before, the fields tokenized)
+        let refused: [(&str, String, i32, [&str; 4], u64); 6] = [
+            ("koff", insert("koff", &w1001, None), 0, ["54000", "bitbm25 index koff_idx: the row at (0,1) passes the position limits", "a field's positions reach at most 999 (row-positions-over-limit)", positions], 1),
+            ("koff", insert("koff", &w600, Some(&w600)), 0, ["54000", "bitbm25 index koff_idx: the row at (0,2) passes the position limits", "a row holds at most 1000 terms (row-positions-over-limit)", positions], 2),
+            ("koff", insert("koff", &distinct, None), 100, ["54000", "bitbm25 index koff_idx: the row at (0,3) takes more than one pending record holds", "Its record body takes 307 bytes of the 100 it may hold.", too_large], 0),
+            ("kon", insert("kon", &w1001, None), 0, ["54000", "a field's positions reach at most 999", "", positions], 1),
+            ("kon", insert("kon", &w600, Some(&w600)), 0, ["54000", "a row holds at most 1000 terms", "", invalid], 2),
+            ("kon", insert("kon", &distinct, None), 400, ["54000", "bitbm25 index kon_idx: the row at (0,3) takes more than one pending record holds", "Its analyzed terms and covered values take more than the 400 bytes a record body holds.", too_large], 1),
+        ];
+        // every case's mismatches at once: (case, its fields, fields tokenized)
+        let mut wrong = Vec::new();
+        for (i, (table, sql, limit, want, fields_tokenized)) in refused.into_iter().enumerate() {
+            Spi::run(&format!("SET bitbm25.test_body_limit = {limit}")).unwrap();
+            tokenized();
+            let f = fields(&sql);
+            let n = tokenized();
+            if f[..4] != want || n != fields_tokenized {
+                wrong.push(format!("case {i} ({table}, limit {limit}): {:?}, {n} fields tokenized (want {fields_tokenized})", &f[..4]));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // stored: raw (its analyzed record past the body limit; past its bound of 299 under a limit
+        // of 250) and analyzed
+        set_limit(250);
+        Spi::run("SET bitbm25.test_body_limit = 400").unwrap();
+        tokenized();
+        Spi::run(&insert("koff", &distinct, None)).unwrap();
+        assert_eq!(tokenized(), 1, "stored raw: tokenized once");
+        Spi::run("SET bitbm25.test_body_limit = 0").unwrap();
+        set_limit(1000);
+        Spi::run(&insert("koff", &words(400), Some(&words(400)))).unwrap();
+        Spi::run(&insert("kon", &words(400), Some(&words(400)))).unwrap();
+        assert_eq!(tokenized(), 4, "stored analyzed: each field tokenized once");
+        assert_eq!(kinds("koff_idx"), ["raw", "analyzed"]);
+        assert_eq!(kinds("kon_idx"), ["analyzed"]);
+        set_limit(0);
+    }
+
     /// v(id, body, tags, nums, n) twice-indexed: v_raw raw, v_an pre-analyzed.
     fn value_twins() {
         Spi::run(&format!(

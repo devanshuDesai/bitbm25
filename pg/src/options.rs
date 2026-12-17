@@ -396,7 +396,8 @@ const REFUSED: [&str; 1] = ["initial_segment_count"];
 
 /// `max_mutable_segment_size`'s default: the pending bytes that trigger a flush.
 pub(crate) const FLUSH_BYTES_DEFAULT: i32 = 4 << 20;
-/// `pending_analyzed`'s default: inserts append raw records.
+/// `pending_analyzed`'s default: inserts append raw records, except a row whose length doesn't
+/// bound its positions (pg/README.md, "How it stores and maintains the index").
 pub(crate) const PENDING_ANALYZED_DEFAULT: bool = false;
 /// `merge_on_insert`'s default (write-path Task 10).
 #[allow(dead_code)]

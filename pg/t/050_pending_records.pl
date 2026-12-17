@@ -241,8 +241,10 @@ SKIP: {
 }
 
 # (c) downgrade: W0 refuses a pre-analyzed record with index-corrupted, and the server stays up;
-# it reads the raw records this binary writes (pending_analyzed off: texts, values, a jsonb path's
-# typed columns, a long body's overflow chain) and answers as this binary does.
+# it reads the raw records this binary writes (pending_analyzed off with rows whose length bounds
+# their positions, since off stores other rows analyzed: pg/README.md, "How it stores and
+# maintains the index"; texts, values, a jsonb path's typed columns, a long body's overflow chain)
+# and answers as this binary does.
 SKIP: {
 	skip 'BITBM25_PREV_INSTALL is not set (the previous release install, R3)', 11 unless $prev;
 	my $new = PostgreSQL::Test::Cluster->new('newer');

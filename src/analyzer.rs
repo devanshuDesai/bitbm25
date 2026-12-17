@@ -381,6 +381,16 @@ pub(crate) fn term_bytes_limit() -> u64 {
     u64::from(u32::MAX)
 }
 
+/// The most distinct terms a segment holds: 2^32 - 1 (term ids are u32s, `u32::MAX` none), unless
+/// a test lowered it (`oracle::set_distinct_term_limit`), for both builder paths.
+pub(crate) fn distinct_term_limit() -> u64 {
+    #[cfg(any(test, feature = "oracle"))]
+    if let Some(n) = crate::oracle::distinct_term_limit() {
+        return n;
+    }
+    u64::from(u32::MAX)
+}
+
 /// The builder's limits in force on this thread: (position, span), each 2^32 - 1 unless a test
 /// lowered it. A row whose `RowAnalyzer::position_bound` is at most both is within them without
 /// analysis (C16, ruling P5): a position p is placed iff p < the first, a span total S accepted
@@ -472,6 +482,8 @@ pub(crate) fn try_place_each(a: &Analyzer, gaps: PositionGaps, elements: &[&str]
 /// (`try_place`). A position past the builder's limit stops it: `row-positions-over-limit`
 /// (InvalidData), after `f` has seen the terms before it.
 pub fn try_field_tokens(a: &Analyzer, gaps: PositionGaps, value: TextValue, f: impl FnMut(&str, u32)) -> io::Result<()> {
+    #[cfg(any(test, feature = "oracle"))]
+    crate::oracle::count_field_tokenized();
     try_place(a, gaps, elements(&value), f).map_err(|PositionOverflow| positions_over_limit(position_overflow_text()))
 }
 

@@ -8,7 +8,9 @@
 //!
 //! A record is raw (the converted row, `OwnedRow`'s body) or analyzed (write-path spec §4.1: the
 //! row's analyzed section, then the same values half), marked by bit 31 of its head's path count.
-//! Both read alike; `pending_analyzed` picks which an insert writes.
+//! Both read alike. `pending_analyzed` on writes analyzed records; off writes raw ones, except a
+//! row whose length doesn't bound its positions (`append`; pg/README.md, "How it stores and
+//! maintains the index").
 //!
 //! Pending pages are one endless chain: chain id 0 (the metapage hands out ids from 1), ordinals
 //! counting up from the index's build.
@@ -236,59 +238,116 @@ enum NoRecord {
     Refused(io::Error),
 }
 
-/// The row's analyzed record body (write-path spec §4.1: the framed section, then the values half),
-/// after `HEAD` bytes left for its head, in a buffer that holds the head, body and CRC without
-/// growing. The section is written into the scratch's own buffer (`analyze_section`), within the
-/// room the values leave.
-fn analyzed_entry(a: &bitbm25::RowAnalyzer, scratch: &mut bitbm25::RowScratch, row: &OwnedRow, texts: &[Option<bitbm25::TextValue>], limit: usize) -> Result<Vec<u8>, NoRecord> {
+thread_local! {
+    /// The buffer a backend builds its records in (head, body, CRC): taken by an insert while it
+    /// writes, then kept up to `ENTRY_KEPT` bytes, so a backend's records don't regrow one.
+    static ENTRY: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// The most a backend's record buffer keeps between inserts.
+const ENTRY_KEPT: usize = 256 << 10;
+
+/// Starts an analyzed record in `buf`: room for its head, then for its section's length varint, at
+/// most `slot` bytes (the varint of `limit`, which no section passes), after which the section
+/// is written in place. Returns `slot`.
+fn start_analyzed(buf: &mut Vec<u8>, limit: usize) -> usize {
+    let slot = crate::row::varint_len(limit as u64);
+    buf.clear();
+    buf.resize(HEAD + slot, 0);
+    slot
+}
+
+/// The section's room in a record body of at most `limit` bytes whose values half takes
+/// `values_len`: the rest, less a byte for its length varint at least.
+fn section_room(limit: usize, values_len: usize) -> usize {
+    limit.saturating_sub(values_len + 1)
+}
+
+/// Ends the analyzed record whose section `buf` holds after `HEAD + slot` bytes
+/// (`start_analyzed`): the section's length varint just before it, then the values half
+/// (`values_len` bytes). Returns where the record (head, then body) starts in `buf`: the varint
+/// takes `slot` bytes or fewer, and the head goes right before it. `TooLarge` if the body would pass
+/// `limit`.
+fn finish_analyzed(buf: &mut Vec<u8>, slot: usize, row: &OwnedRow, values_len: usize, limit: usize) -> Result<usize, NoRecord> {
+    let section = buf.len() - HEAD - slot;
+    let n = crate::row::varint_len(section as u64);
+    let total = n + section + values_len;
+    if total > limit {
+        return Err(NoRecord::TooLarge(format!("Its record body takes {total} bytes of the {limit} it may hold.")));
+    }
+    let at = slot - n;
+    crate::row::put_varint_into(&mut buf[at + HEAD..HEAD + slot], section as u64);
+    buf.reserve(values_len + 4);
+    let mut body = bitbm25::BoundedBuf::from_vec(std::mem::take(buf), at + HEAD + total);
+    let r = row.encode_values(&mut body);
+    *buf = body.into_inner();
+    r.map(|()| at).map_err(NoRecord::Refused)
+}
+
+/// The row's analyzed record (write-path spec §4.1: the framed section, then the values half) in
+/// `buf`, the section written in place (`start_analyzed`), within the room the values leave.
+/// Returns where the record starts in `buf`.
+fn analyzed_entry(a: &bitbm25::RowAnalyzer, scratch: &mut bitbm25::RowScratch, row: &OwnedRow, texts: &[Option<bitbm25::TextValue>], limit: usize, buf: &mut Vec<u8>) -> Result<usize, NoRecord> {
     let values_len = row.values_len();
     if values_len >= limit {
         return Err(NoRecord::TooLarge(format!("Its covered values take {values_len} bytes of the {limit} a record body holds.")));
     }
-    // the section, then its framing varint (at least 1 byte) and the values half
-    let section = match a.analyze_section(scratch, texts, limit - values_len - 1, &crate::diag::engine_interrupt) {
-        Ok(section) => section,
-        Err(e) if refusal(&e) == Some("row-too-large") => return Err(NoRecord::TooLarge(format!("Its analyzed terms and covered values take more than the {limit} bytes a record body holds."))),
-        Err(e) => return Err(NoRecord::Refused(e)),
-    };
-    let total = crate::row::varint_len(section.len() as u64) + section.len() + values_len;
-    if total > limit {
-        return Err(NoRecord::TooLarge(format!("Its record body takes {total} bytes of the {limit} it may hold.")));
+    let slot = start_analyzed(buf, limit);
+    let mut out = bitbm25::BoundedBuf::from_vec(std::mem::take(buf), HEAD + slot + section_room(limit, values_len));
+    let r = a.analyze_row(scratch, texts, &mut out, &crate::diag::engine_interrupt);
+    *buf = out.into_inner();
+    match r {
+        Ok(()) => finish_analyzed(buf, slot, row, values_len, limit),
+        Err(e) if refusal(&e) == Some("row-too-large") => Err(NoRecord::TooLarge(format!("Its analyzed terms and covered values take more than the {limit} bytes a record body holds."))),
+        Err(e) => Err(NoRecord::Refused(e)),
     }
-    let mut entry = Vec::with_capacity(HEAD + total + 4);
-    entry.resize(HEAD, 0);
-    crate::row::put_varint(&mut entry, section.len() as u64);
-    entry.extend_from_slice(section);
-    let mut body = bitbm25::BoundedBuf::from_vec(entry, HEAD + total);
-    row.encode_values(&mut body).map_err(NoRecord::Refused)?;
-    Ok(body.into_inner())
 }
 
-/// The row's raw record body (`OwnedRow`'s encoding, `len` bytes), after `HEAD` bytes left for its
-/// head, in a buffer that holds the head, body and CRC without growing.
-fn raw_entry(row: &OwnedRow, len: usize) -> Vec<u8> {
-    let mut entry = Vec::with_capacity(HEAD + len + 4);
-    entry.resize(HEAD, 0);
-    let mut body = bitbm25::BoundedBuf::from_vec(entry, HEAD + len);
+/// C16 for a raw row its text bytes don't bound: analyzed in full, each field once
+/// (`analyze_or_check`), and stored as that analysis where its record can be written, `Some` of
+/// where it starts in `buf`; else `None`, the row stored raw. Refused as `check_row` refuses.
+fn checked_entry(a: &bitbm25::RowAnalyzer, scratch: &mut bitbm25::RowScratch, row: &OwnedRow, texts: &[Option<bitbm25::TextValue>], limit: usize, buf: &mut Vec<u8>) -> io::Result<Option<usize>> {
+    let values_len = row.values_len();
+    let slot = start_analyzed(buf, limit);
+    let mut out = bitbm25::BoundedBuf::from_vec(std::mem::take(buf), HEAD + slot + section_room(limit, values_len));
+    let kept = a.analyze_or_check(scratch, texts, &mut out, &crate::diag::engine_interrupt);
+    *buf = out.into_inner();
+    if !kept? {
+        return Ok(None);
+    }
+    match finish_analyzed(buf, slot, row, values_len, limit) {
+        Ok(at) => Ok(Some(at)),
+        Err(NoRecord::TooLarge(_)) => Ok(None),
+        Err(NoRecord::Refused(e)) => Err(e),
+    }
+}
+
+/// The row's raw record (`OwnedRow`'s encoding, a body of `len` bytes) in `buf`, from its start.
+fn raw_entry(row: &OwnedRow, len: usize, buf: &mut Vec<u8>) {
+    buf.clear();
+    buf.resize(HEAD, 0);
+    buf.reserve(len + 4);
+    let mut body = bitbm25::BoundedBuf::from_vec(std::mem::take(buf), HEAD + len);
     let encoded = row.encode_texts(&mut body).and_then(|()| row.encode_values(&mut body));
     encoded.unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
-    body.into_inner()
+    *buf = body.into_inner();
 }
 
 /// Appends the row at `tid` (converted, so a flush never needs the heap tuple), written under
 /// `desc`: analyzed when `analyzed`, else raw once its positions are known to be within the
 /// engine's limits (C16). A raw row whose text bytes don't bound its positions within them is
-/// analyzed in full to know, and stored as that analysis (an analyzed record, so no flush or reader
-/// analyzes it again) unless the analysis is refused or its record would pass the body limit;
-/// then `check_row` decides, as for any raw row. The body is encoded in full against
-/// `body_limit()` before any overflow chain is claimed or any buffer locked. A record always fits
-/// one page: a body too long for its record goes whole into a chain of its own (ruling R7).
-/// Returns the list as the append left it.
+/// analyzed in full to know, each field once, and stored as that analysis (an analyzed record, so
+/// no flush or reader analyzes it again) unless a limit only analyzed records have, the body limit
+/// among them, refuses it (`checked_entry`). The record is built whole against `body_limit()`, in
+/// the backend's record buffer, before any overflow chain is claimed or any buffer locked. A record
+/// always fits one page: a body too long for its record goes whole into a chain of its own (ruling
+/// R7). Returns the list as the append left it.
 pub(crate) fn append(index: &PgRelation, tid: pg_sys::ItemPointerData, row: &OwnedRow, desc: &Arc<Descriptor>, analyzed: bool) -> PendingRef {
     let limit = body_limit();
-    let (kind, mut entry) = if analyzed {
-        match with_row_analyzer(desc, |a, scratch| row.with_texts(|t| analyzed_entry(a, scratch, row, t, limit))) {
-            Ok(entry) => (RecordKind::Analyzed, entry),
+    let mut buf = ENTRY.take();
+    let (kind, at) = if analyzed {
+        match with_row_analyzer(desc, |a, scratch| row.with_texts(|t| analyzed_entry(a, scratch, row, t, limit, &mut buf))) {
+            Ok(at) => (RecordKind::Analyzed, at),
             Err(NoRecord::TooLarge(what)) => too_large(index, tid, what),
             Err(NoRecord::Refused(e)) => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
         }
@@ -307,38 +366,48 @@ pub(crate) fn append(index: &PgRelation, tid: pg_sys::ItemPointerData, row: &Own
                 }
                 #[cfg(feature = "measure")]
                 crate::measure::PREFLIGHT_CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                match analyzed_entry(a, scratch, row, t, limit) {
-                    Ok(entry) => Ok(Some(entry)),
-                    Err(NoRecord::Refused(e)) if e.kind() == io::ErrorKind::Interrupted => Err(e),
-                    // what refused the analysis, or a record past the limit, is check_row's to decide
-                    Err(_) => a.check_row(scratch, t, &crate::diag::engine_interrupt).map(|()| None),
-                }
+                checked_entry(a, scratch, row, t, limit, &mut buf)
             })
         });
         match checked {
-            Ok(Some(entry)) => (RecordKind::Analyzed, entry),
-            Ok(None) => (RecordKind::Raw, raw_entry(row, len)),
+            Ok(Some(at)) => (RecordKind::Analyzed, at),
+            Ok(None) => {
+                raw_entry(row, len, &mut buf);
+                (RecordKind::Raw, 0)
+            }
             Err(e) if refusal(&e) == Some("row-positions-over-limit") => positions_over_limit(index, pack(tid), &e),
             Err(e) => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
         }
     };
-    let len = entry.len() - HEAD;
+    let pending = write_record(index, tid, desc, kind, &mut buf, at);
+    buf.clear();
+    buf.shrink_to(ENTRY_KEPT);
+    ENTRY.set(buf);
+    pending
+}
+
+/// Writes the record `buf[at..]` holds (`HEAD` bytes for its head, then its body) at the list's
+/// tail: its head and CRC filled in, a body too long for one page first written to an overflow
+/// chain, whose reference the record then holds.
+fn write_record(index: &PgRelation, tid: pg_sys::ItemPointerData, desc: &Arc<Descriptor>, kind: RecordKind, buf: &mut Vec<u8>, at: usize) -> PendingRef {
+    let len = buf.len() - at - HEAD;
     let overflow = len > INLINE_MAX;
     let head = Head { tid: pack(tid), schema: desc.id(), kind, len: len as u32, overflow };
     let mut claimed = None;
     if overflow {
-        let (chain, crc, claim) = write_overflow(index, &entry[HEAD..]);
-        entry.truncate(HEAD);
-        entry.extend_from_slice(&chain.first.to_le_bytes());
-        entry.extend_from_slice(&chain.chain_id.to_le_bytes());
-        entry.extend_from_slice(&chain.pages.to_le_bytes());
-        entry.extend_from_slice(&crc.to_le_bytes());
+        let (chain, crc, claim) = write_overflow(index, &buf[at + HEAD..]);
+        buf.truncate(at + HEAD);
+        buf.extend_from_slice(&chain.first.to_le_bytes());
+        buf.extend_from_slice(&chain.chain_id.to_le_bytes());
+        buf.extend_from_slice(&chain.pages.to_le_bytes());
+        buf.extend_from_slice(&crc.to_le_bytes());
         claimed = Some(claim);
         crate::inject::injection_point(c"bitbm25-overflow-after-write");
     }
-    entry[..HEAD].copy_from_slice(&head.bytes());
-    entry.extend_from_slice(&crc32fast::hash(&entry).to_le_bytes());
-    link(index, &entry, len as u64, claimed)
+    buf[at..at + HEAD].copy_from_slice(&head.bytes());
+    let crc = crc32fast::hash(&buf[at..]);
+    buf.extend_from_slice(&crc.to_le_bytes());
+    link(index, &buf[at..], len as u64, claimed)
 }
 
 /// `text` as a new chain on exactly the pages it needs, claimed under this transaction.

@@ -836,11 +836,11 @@ fn analyze_row_at_each_limit_near_its_length() {
                     assert!(out.is_empty(), "limit {limit}: {} bytes left", out.len());
                 }
             }
-            // the same into the scratch's own buffer
-            match ra.analyze_section(&mut scratch, &texts, limit, &|| false) {
-                Ok(section) => assert!(limit >= full.len() && section == full, "analyze_section, limit {limit} of {}", full.len()),
-                Err(e) => assert!(limit < full.len() && id_of(&e) == "row-too-large", "analyze_section, limit {limit} of {}: {e}", full.len()),
-            }
+            // as the raw path's preflight writes it: kept whole, or not kept with nothing written
+            let mut out = BoundedBuf::new(limit);
+            let kept = ra.analyze_or_check(&mut scratch, &texts, &mut out, &|| false).unwrap();
+            let want = if limit >= full.len() { full.clone() } else { Vec::new() };
+            assert!(kept == (limit >= full.len()) && out.into_inner() == want, "analyze_or_check, limit {limit} of {}", full.len());
         }
     }
 }
@@ -888,9 +888,6 @@ fn row_scratch_retains_little() {
     for text in [big.as_str(), &"small words ".repeat(8)] {
         let mut out = BoundedBuf::new(usize::MAX);
         ra.analyze_row(&mut scratch, &[Some(TextValue::One(text))], &mut out, &|| false).unwrap();
-        // and into the scratch's own section buffer, which shrinks with the rest
-        let section = ra.analyze_section(&mut scratch, &[Some(TextValue::One(text))], usize::MAX, &|| false).unwrap();
-        assert!(section == out.into_inner());
         scratch.shrink_to(1 << 20);
         assert!(scratch.retained_bytes() <= 1 << 20, "{} bytes retained", scratch.retained_bytes());
     }
@@ -986,6 +983,93 @@ fn convert_preflight_decides_as_check_row() {
         }
     }
     assert!(decided.0 > 0 && decided.1 > 0, "both the preflight's acceptances and the full check's refusals: {decided:?}");
+}
+
+fn one(t: &str) -> Option<TextValue<'_>> {
+    Some(TextValue::One(t))
+}
+
+/// C16, each field tokenized once: `analyze_or_check` writes the section `analyze_row` writes where
+/// it is kept, and otherwise (its buffer full, a term past a section's own limit) checks the rest
+/// of the row, refusing what `check_row` refuses with the same error.
+#[test]
+fn analyze_or_check_decides_as_check_row() {
+    let s = schema(&an("whitespace"), &[false, false], PositionGaps::Collapse, true, vec![]);
+    let ra = RowAnalyzer::new(Arc::new(s));
+    let mut scratch = RowScratch::new();
+    let (w50, w60, w101) = (words(50), words(60), words(101));
+    let (eight, w101x) = ("abcdefgh ijklmnop", format!("{w101} x"));
+    // (row, the section's room, the row's own term bytes limit (0: none), fields tokenized)
+    let rows: [([Option<TextValue>; 2], usize, u64, u64); 9] = [
+        // kept
+        ([one(&w50), one(&w50)], usize::MAX, 0, 2),
+        // within the limits, not kept: its buffer fills
+        ([one(&w50), one(&w50)], 10, 0, 2),
+        // refused: field 0's positions (the last at 100)
+        ([one(&w101), None], usize::MAX, 0, 1),
+        // refused: the span total (120 of 100), whether or not the buffer filled first
+        ([one(&w60), one(&w60)], usize::MAX, 0, 2),
+        ([one(&w60), one(&w60)], 10, 0, 2),
+        // refused: field 1's positions once field 0 filled the buffer
+        ([one(&w50), one(&w101x)], 10, 0, 2),
+        ([None, one(&w101)], 0, 0, 1),
+        // a term past a section's own limit (the row's distinct term bytes, 16 of 10): the section
+        // ends, the row is checked on
+        ([one(eight), one(&w50)], usize::MAX, 10, 2),
+        ([one(eight), one(&w101)], usize::MAX, 10, 2),
+    ];
+    oracle::set_position_limit(100);
+    for (i, (texts, room, term_bytes, fields)) in rows.iter().enumerate() {
+        oracle::set_term_bytes_limit(*term_bytes);
+        let mut out = BoundedBuf::new(*room);
+        oracle::take_fields_tokenized();
+        let r = ra.analyze_or_check(&mut scratch, texts, &mut out, &|| false);
+        assert_eq!(oracle::take_fields_tokenized(), *fields, "row {i}: each field tokenized once");
+        let checked = ra.check_row(&mut scratch, texts, &|| false);
+        let full = analyze(&ra, &mut scratch, texts);
+        match (r, checked) {
+            (Ok(true), Ok(())) => assert!(out.into_inner() == full.unwrap(), "row {i}"),
+            (Ok(false), Ok(())) => assert!(out.is_empty() && full.map_or(true, |f| f.len() > *room), "row {i}"),
+            (Err(e), Err(c)) => assert_eq!((e.kind(), id_of(&e), e.to_string()), (c.kind(), id_of(&c), c.to_string()), "row {i}"),
+            (r, c) => panic!("row {i}: {r:?} where check_row gives {c:?}"),
+        }
+    }
+    oracle::set_term_bytes_limit(0);
+    oracle::set_position_limit(0);
+}
+
+/// A segment's distinct-term limit (lowered here), one limit for both builder paths. `add_analyzed`
+/// counts a row's new terms only once its term count could pass the limit (`NewTerms`): rows whose
+/// count passes it while their new terms don't are taken, a row with one new term too many is
+/// refused, and the refusal changes nothing.
+#[test]
+fn distinct_term_limit_both_paths() {
+    let s = schema(&an("whitespace"), &[false, false], PositionGaps::Collapse, true, vec![]);
+    let ra = RowAnalyzer::new(Arc::new(s.clone()));
+    let mut scratch = RowScratch::new();
+    let rows: [[Option<TextValue>; 2]; 4] = [
+        [one("a b c"), None],
+        // 4 terms on 3: past the limit by their count, 1 of them new
+        [one("a b c d"), None],
+        // field 1's "a" is a term of its own: 1 new
+        [one("a b"), one("a")],
+        // 1 new on 5
+        [one("e"), None],
+    ];
+    let sections: Vec<Vec<u8>> = rows.iter().map(|r| analyze(&ra, &mut scratch, r).unwrap()).collect();
+    oracle::set_distinct_term_limit(5);
+    let (mut x, mut y) = (builder(&s), builder(&s));
+    for (id, (row, section)) in rows.iter().zip(&sections).enumerate().take(3) {
+        x.add_row(id as u64, row, &[]).unwrap();
+        y.add_analyzed(id as u64, 2, section, &[]).unwrap();
+    }
+    let e = y.add_analyzed(3, 2, &sections[3], &[]).unwrap_err();
+    assert_eq!((e.kind(), id_of(&e)), (io::ErrorKind::InvalidInput, "builder-limit"));
+    assert!(e.to_string().contains("a segment holds at most 5 distinct terms"), "{e}");
+    assert_eq!(refused(x.add_row(3, &rows[3], &[])), (io::ErrorKind::InvalidInput, "builder-limit"));
+    assert_eq!((x.rows(), y.rows()), (3, 3));
+    oracle::set_distinct_term_limit(0);
+    assert!(bytes(x) == bytes(y));
 }
 
 /// C16: `check_row` refuses exactly the rows `add_row` refuses, at a reduced limit.

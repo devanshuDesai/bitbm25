@@ -635,9 +635,20 @@ pub(crate) fn varint_len(v: u64) -> usize {
     n.0
 }
 
-/// Appends `v` as a LEB128 varint.
-pub(crate) fn put_varint(o: &mut Vec<u8>, v: u64) {
-    Put::varint(o, v).expect("a Vec takes every byte")
+/// Writes `v` as a LEB128 varint over all of `o`, which is `varint_len(v)` bytes long.
+pub(crate) fn put_varint_into(o: &mut [u8], v: u64) {
+    /// The bytes put, from the start of a slice.
+    struct Fill<'a>(&'a mut [u8], usize);
+    impl Put for Fill<'_> {
+        fn put(&mut self, b: &[u8]) -> io::Result<()> {
+            self.0[self.1..self.1 + b.len()].copy_from_slice(b);
+            self.1 += b.len();
+            Ok(())
+        }
+    }
+    let mut at = Fill(o, 0);
+    at.varint(v).expect("a slice of the varint's length takes it");
+    assert_eq!(at.1, at.0.len(), "a varint of {} bytes into {}", at.1, at.0.len());
 }
 
 /// A LEB128 varint: at most 10 bytes, the tenth 0 or 1 (no bit past 64 dropped).
