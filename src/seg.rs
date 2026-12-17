@@ -911,6 +911,8 @@ impl<'a> Postings<'a> {
                         last += varint_checked(lex, &mut pos).unwrap_or(0) as u32;
                         out.push(last);
                     }
+                    #[cfg(feature = "oracle")]
+                    crate::oracle::op(n as usize);
                     k += n;
                 }
             }
@@ -924,6 +926,8 @@ impl<'a> Postings<'a> {
                 if !read_pos_ticked(data, at.bit, tf, width, out, t) {
                     return Err(PositionsStop::Stopped);
                 }
+                #[cfg(feature = "oracle")]
+                crate::oracle::op(tf as usize);
             }
         }
         Ok(())
@@ -1137,6 +1141,8 @@ fn chunked(n: usize, t: &mut impl Ticker, mut f: impl FnMut(std::ops::Range<usiz
             return None;
         }
         f(at..end);
+        #[cfg(feature = "oracle")]
+        crate::oracle::op(end - at);
         at = end;
     }
     Some(())
@@ -2959,12 +2965,92 @@ impl Part<'_> {
     }
 
     fn len_crc(&self) -> (u64, u32) {
+        #[cfg(feature = "oracle")]
+        if let Part::Bytes(s) = self {
+            crate::oracle::op(s.len());
+        }
         match self {
             Part::Bytes(s) => (s.len() as u64, crc32fast::hash(s)),
             Part::Owned(s) => (s.len() as u64, crc32fast::hash(s)),
             Part::File(_, len, crc) | Part::Written(len, crc) => (*len, *crc),
         }
     }
+}
+
+impl Part<'_> {
+    /// `len_crc`, an in-memory section's checksum taken a mebibyte at a time, `tick` told first.
+    fn len_crc_ticked(&self, tick: &mut dyn FnMut(usize) -> bool) -> io::Result<(u64, u32)> {
+        let s = match self {
+            Part::Bytes(s) => *s,
+            Part::Owned(s) => &s[..],
+            Part::File(..) | Part::Written(..) => return Ok(self.len_crc()),
+        };
+        let mut crc = crc32fast::Hasher::new();
+        for chunk in s.chunks(1 << 20) {
+            if tick(chunk.len()) {
+                return Err(crate::interrupted());
+            }
+            crc.update(chunk);
+            #[cfg(feature = "oracle")]
+            crate::oracle::op(chunk.len());
+        }
+        Ok((s.len() as u64, crc.finalize()))
+    }
+}
+
+/// A reader that tells `tick` of each read first; a stop is an error `io::copy` doesn't retry
+/// (never `Interrupted`, which it would), noted in `stopped`.
+struct TickedRead<'t, R> {
+    r: R,
+    tick: &'t mut dyn FnMut(usize) -> bool,
+    stopped: bool,
+}
+
+impl<R: io::Read> io::Read for TickedRead<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if (self.tick)(buf.len()) {
+            self.stopped = true;
+            return Err(io::Error::other("the merge was stopped"));
+        }
+        let n = self.r.read(buf)?;
+        #[cfg(feature = "oracle")]
+        crate::oracle::op(n);
+        Ok(n)
+    }
+}
+
+/// `write_parts`, every section written or copied a mebibyte (a read) at a time, `tick` told of
+/// each first (R7, F11): `Interrupted` once it says stop.
+fn write_parts_ticked<'a>(w: &mut impl Write, parts: impl Iterator<Item = Part<'a>>, tick: &mut dyn FnMut(usize) -> bool) -> io::Result<()> {
+    fn bytes(w: &mut impl Write, s: &[u8], tick: &mut dyn FnMut(usize) -> bool) -> io::Result<u64> {
+        for chunk in s.chunks(1 << 20) {
+            if tick(chunk.len()) {
+                return Err(crate::interrupted());
+            }
+            w.write_all(chunk)?;
+            #[cfg(feature = "oracle")]
+            crate::oracle::op(chunk.len());
+        }
+        Ok(s.len() as u64)
+    }
+    for part in parts {
+        let len = match &part {
+            Part::Bytes(s) => bytes(w, s, tick)?,
+            Part::Owned(s) => bytes(w, s, tick)?,
+            Part::File(path, len, _) => {
+                let mut r = TickedRead { r: File::open(path)?, tick: &mut *tick, stopped: false };
+                match io::copy(&mut r, w) {
+                    Ok(_) => {}
+                    Err(_) if r.stopped => return Err(crate::interrupted()),
+                    Err(e) => return Err(e),
+                }
+                *len
+            }
+            Part::Written(len, _) => *len,
+        };
+        w.write_all(&[0; 8][..(len.next_multiple_of(8) - len) as usize])?;
+    }
+    Ok(())
 }
 
 /// Writes the sections after the header, in file order, each 8-byte aligned. A `Written` part must
@@ -2986,6 +3072,10 @@ fn write_parts(w: &mut impl Write, parts: Vec<Part>) -> io::Result<()> {
             }
             Part::Written(len, _) => *len,
         };
+        #[cfg(feature = "oracle")]
+        if !matches!(part, Part::Written(..)) {
+            crate::oracle::op(len as usize);
+        }
         w.write_all(&[0; 8][..(len.next_multiple_of(8) - len) as usize])?;
     }
     Ok(())
@@ -3086,14 +3176,18 @@ impl Encoder {
         let f = &self.fields[field as usize];
         let room = |len: usize, cap: usize, need: usize| cap - len >= need;
         let (mut ones, mut big, mut max_tf, mut widest) = (true, 0usize, 0u32, 0u32);
-        for (&r, &tf) in rows.iter().zip(tfs) {
-            ones &= tf == 1;
-            big += (tf >= 255) as usize;
-            max_tf = max_tf.max(tf);
-            if f.positions {
-                widest = widest.max(f.wid[r as usize]);
+        // the term's rows scanned a tick's worth at a time, counted across terms (F11)
+        chunked(rows.len(), t, |p| {
+            for (&r, &tf) in rows[p.clone()].iter().zip(&tfs[p]) {
+                ones &= tf == 1;
+                big += (tf >= 255) as usize;
+                max_tf = max_tf.max(tf);
+                if f.positions {
+                    widest = widest.max(f.wid[r as usize]);
+                }
             }
-        }
+        })
+        .ok_or(EncodeStop::Stopped)?;
         let post_need = term_words_bound(rows.len(), f.dl.len(), ones, big);
         let mut ok = room(out.names.len(), out.names.capacity(), name.len()) && room(out.terms.len(), out.terms.capacity(), 1) && room(out.post.len(), out.post.capacity(), post_need);
         let packed = f.positions && rows.len() > 2;
@@ -3114,7 +3208,8 @@ impl Encoder {
                 return Err(EncodeStop::Stopped);
             }
         } else if f.positions {
-            out.inline.extend_from_slice(positions);
+            let inline = &mut out.inline;
+            chunked(positions.len(), t, |p| inline.extend_from_slice(&positions[p])).ok_or(EncodeStop::Stopped)?;
         }
         out.names.extend_from_slice(name);
         out.terms.push((meta, out.names.len(), out.inline.len()));
@@ -3777,16 +3872,18 @@ impl Assembler {
     /// Completes the file of an assembler made `to_file`: the sections after the one written in
     /// place, then the header at the start; then it is synced and renamed into place.
     pub(crate) fn finish_file(self) -> io::Result<()> {
-        self.finish_file_checked(true)
+        self.finish_file_checked(true, None)
     }
 
     /// `finish_file` for a prepared merge: no debug-build deep check (it reads the whole segment
     /// back into memory; the merge's tests compare its bytes with W0's instead).
-    pub(crate) fn finish_file_prepared(self) -> io::Result<()> {
-        self.finish_file_checked(false)
+    /// Its sections checksummed and copied a mebibyte at a time, `tick` told of each first (R7, F11):
+    /// `Interrupted` once it says stop.
+    pub(crate) fn finish_file_prepared(self, tick: &mut dyn FnMut(usize) -> bool) -> io::Result<()> {
+        self.finish_file_checked(false, Some(tick))
     }
 
-    fn finish_file_checked(mut self, check: bool) -> io::Result<()> {
+    fn finish_file_checked(mut self, check: bool, mut tick: Option<&mut dyn FnMut(usize) -> bool>) -> io::Result<()> {
         let SegFile { tmp, path, _spill } = self.file.take().expect("finish_file is for an assembler made to_file");
         let arrays = self.field_arrays()?;
         let ids = {
@@ -3854,11 +3951,25 @@ impl Assembler {
             parts.extend([(S_COL_OFFS, i, offs), (S_COL_VALS, i, vals), (S_COL_SUM_OFFS, i, sum_offs), (S_COL_SUMS, i, sums)]);
         }
         debug_assert_eq!(parts.len(), self.section_count());
-        let secs: Vec<(u16, u16, u64, u32)> = parts.iter().map(|(k, i, p)| (*k, *i, p.len_crc().0, p.len_crc().1)).collect();
+        let secs: Vec<(u16, u16, u64, u32)> = match tick.as_deref_mut() {
+            None => parts.iter().map(|(k, i, p)| (*k, *i, p.len_crc().0, p.len_crc().1)).collect(),
+            Some(tick) => {
+                let mut secs = Vec::new();
+                secs.try_reserve_exact(parts.len()).map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "a segment's section table"))?;
+                for (k, i, p) in &parts {
+                    let (len, crc) = p.len_crc_ticked(tick)?;
+                    secs.push((*k, *i, len, crc));
+                }
+                secs
+            }
+        };
         let heads: Vec<FieldHead> = arrays.iter().zip(&self.inputs).map(|((dl, _, _, _, st), f)| FieldHead { cfg: &f.cfg, dl_code: dl.code(), rows: st.n as u64, total_len: st.total_len, avgdl: st.avgdl }).collect();
         let cols: Vec<(&ColumnSpec, bool, [u16; 4])> = self.columns.iter().map(|c| (c.spec(), c.impure(), c.tags())).collect();
         let h = header(self.order, ids.code(), self.ids.len() as u64, self.lex.n as u64, &self.meta, &heads, &cols, &secs);
-        write_parts(&mut w, parts.into_iter().map(|(_, _, p)| p).collect())?;
+        match tick {
+            None => write_parts(&mut w, parts.into_iter().map(|(_, _, p)| p).collect())?,
+            Some(tick) => write_parts_ticked(&mut w, parts.into_iter().map(|(_, _, p)| p), tick)?,
+        }
         let mut f = w.into_inner().map_err(|e| e.into_error())?;
         f.seek(SeekFrom::Start(0))?;
         f.write_all(&h)?;

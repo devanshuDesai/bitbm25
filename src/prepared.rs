@@ -311,6 +311,23 @@ impl TermTicker for FlagTicker<'_> {
     }
 }
 
+/// Runs `f` over `0..n` in pieces of at most 2^16, telling `t` of each first (R7, F11): the row
+/// loops of the sizing pass and the assembly.
+fn pieces(n: usize, t: &mut impl Ticker, mut f: impl FnMut(std::ops::Range<usize>)) -> io::Result<()> {
+    let mut at = 0;
+    while at < n {
+        let end = n.min(at + (1 << 16));
+        if t.tick(end - at) {
+            return Err(interrupted());
+        }
+        f(at..end);
+        #[cfg(feature = "oracle")]
+        crate::oracle::op(end - at);
+        at = end;
+    }
+    Ok(())
+}
+
 fn oom(what: &'static str) -> impl Fn(std::collections::TryReserveError) -> io::Error {
     move |_| io::Error::new(io::ErrorKind::OutOfMemory, what)
 }
@@ -360,7 +377,10 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, stop: &dyn Fn
     let shape = shape(segs, schema)?;
     site!(crate::prepared::Charge::E13Sizing);
     let n = segs.len();
-    let live: usize = segs.iter().map(|(s, del)| (0..s.rows()).filter(|&r| is_live(del, r)).count()).sum();
+    let mut live = 0usize;
+    for (s, del) in segs {
+        pieces(s.rows(), &mut t, |r| live += r.filter(|&r| is_live(del, r)).count())?;
+    }
     if live >= u32::MAX as usize {
         return Err(refuse("builder-limit", "a segment holds at most 2^32 - 1 rows"));
     }
@@ -872,20 +892,24 @@ impl<'s> Worker<'s> {
                 let p = idx.postings(&meta);
                 let positions = idx.fields[meta.field as usize].has_positions();
                 let mut cursor = seg::PosCursor::default();
-                let mut left = meta.df as usize;
                 let mut at_block = 0u32;
                 let mut err: Option<io::Error> = None;
                 while at_block < idx.blocks() && err.is_none() {
                     let end = idx.blocks().min(at_block.saturating_add(BLOCK_CHUNK));
-                    if t.tick(left.min(TICK)) {
-                        return Err(interrupted());
-                    }
                     let (pairs, at) = (&mut self.pairs, &mut self.at);
                     p.for_each_block(at_block..end, |blk, mut m, mut i| {
+                        // each block's postings told as they are read: a stop inside a row's
+                        // positions resets the count, so nothing is told ahead (F11)
+                        if err.is_some() {
+                            return;
+                        }
+                        if t.tick(m.count_ones() as usize) {
+                            err = Some(interrupted());
+                            return;
+                        }
                         while m != 0 && err.is_none() {
                             let row = (blk << SHIFT | m.trailing_zeros()) as usize;
                             let tf = p.tf(i);
-                            left = left.saturating_sub(1);
                             let new = new_of[k][row];
                             if new != u32::MAX {
                                 if pairs.len() == pairs.capacity() {
@@ -893,6 +917,8 @@ impl<'s> Worker<'s> {
                                     return;
                                 }
                                 pairs.push((new, tf, at.len()));
+                                #[cfg(feature = "oracle")]
+                                crate::oracle::op(1);
                                 if positions {
                                     match p.positions_into(i, tf, &mut cursor, at, t) {
                                         Ok(()) => {}
@@ -930,10 +956,23 @@ impl<'s> Worker<'s> {
             } else {
                 // in the order added, each input's rows follow the last's: already ascending
                 for &(row, tf, start) in &self.pairs {
+                    if t.tick(1) {
+                        return Err(interrupted());
+                    }
                     self.term_rows.push(row);
                     self.tfs.push(tf);
+                    #[cfg(feature = "oracle")]
+                    crate::oracle::op(1);
                     if positions {
-                        self.sorted.extend_from_slice(&self.at[start..start + tf as usize]);
+                        // a row's positions copied a tick's worth at a time (F11)
+                        for chunk in self.at[start..start + tf as usize].chunks(TICK) {
+                            if t.tick(chunk.len()) {
+                                return Err(interrupted());
+                            }
+                            self.sorted.extend_from_slice(chunk);
+                            #[cfg(feature = "oracle")]
+                            crate::oracle::op(chunk.len());
+                        }
                     }
                 }
             }
@@ -1064,10 +1103,7 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
             }
         } else {
             for (k, &(idx, del)) in segs.iter().enumerate() {
-                if t.tick((1 << 16).min(idx.rows())) {
-                    return Err(interrupted());
-                }
-                rows.extend((0..idx.rows()).filter(|&r| is_live(del, r)).map(|r| (idx.fields.get(sh.by).map_or(0, |f| f.dl(r)), k as u32, r as u32)));
+                pieces(idx.rows(), &mut t, |p| rows.extend(p.filter(|&r| is_live(del, r)).map(|r| (idx.fields.get(sh.by).map_or(0, |f| f.dl(r)), k as u32, r as u32))))?;
             }
             if sh.order == Order::Length {
                 rows.sort_unstable();
@@ -1091,13 +1127,18 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
         v
     };
     let mut new_of = new_of;
-    rows.iter().enumerate().for_each(|(new, &(_, k, r))| new_of[k as usize][r as usize] = new as u32);
+    pieces(rows.len(), &mut t, |p| {
+        for new in p {
+            let (_, k, r) = rows[new];
+            new_of[k as usize][r as usize] = new as u32;
+        }
+    })?;
     // E3: the ids
     let ids: Vec<u64> = {
         site!(Charge::E3Ids);
         let mut ids = Vec::new();
         ids.try_reserve_exact(rows.len()).map_err(oom("a merge's ids"))?;
-        ids.extend(rows.iter().map(|&(_, k, r)| segs[k as usize].0.id(r as usize)));
+        pieces(rows.len(), &mut t, |p| ids.extend(rows[p].iter().map(|&(_, k, r)| segs[k as usize].0.id(r as usize))))?;
         ids
     };
     // E4: each field's rows
@@ -1116,23 +1157,31 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
                 true => {
                     let mut v = Vec::new();
                     v.try_reserve_exact(rows.len()).map_err(oom("a merge's NULL flags"))?;
-                    v.extend(rows.iter().map(null));
+                    pieces(rows.len(), &mut t, |p| v.extend(rows[p].iter().map(null)))?;
                     Some(v)
                 }
             };
             let mut ext = Vec::new();
             ext.try_reserve_exact(s.fields[f].ext).map_err(oom("a merge's extents"))?;
-            for (new, x) in rows.iter().enumerate() {
-                if let Some(e) = at(x).and_then(|fd| fd.extent(x.2 as usize)) {
-                    if ext.len() == ext.capacity() {
-                        return Err(batch_bound("a field's extents passed what the sizing pass counted"));
+            let mut over = false;
+            pieces(rows.len(), &mut t, |p| {
+                for new in p {
+                    let x = &rows[new];
+                    if let Some(e) = at(x).and_then(|fd| fd.extent(x.2 as usize)) {
+                        if ext.len() == ext.capacity() {
+                            over = true;
+                            return;
+                        }
+                        ext.push((new as u32, e));
                     }
-                    ext.push((new as u32, e));
                 }
+            })?;
+            if over {
+                return Err(batch_bound("a field's extents passed what the sizing pass counted"));
             }
             let mut dl = Vec::new();
             dl.try_reserve_exact(rows.len()).map_err(oom("a merge's lengths"))?;
-            dl.extend(rows.iter().map(|x| at(x).map_or(0, |fd| fd.dl(x.2 as usize))));
+            pieces(rows.len(), &mut t, |p| dl.extend(rows[p].iter().map(|x| at(x).map_or(0, |fd| fd.dl(x.2 as usize)))))?;
             inputs.push(seg::FieldInput { cfg: sh.cfgs[f].try_clone()?, dl, nulls, ext });
         }
         inputs
@@ -1195,7 +1244,7 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
     let mut info = asm.info(0);
     {
         site!(Charge::E6Finalization);
-        asm.finish_file_prepared()?;
+        asm.finish_file_prepared(&mut |n| t.tick(n))?;
     }
     let len = std::fs::metadata(&path)?.len();
     if output_limit.is_some_and(|m| len > m) {

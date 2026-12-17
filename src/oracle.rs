@@ -787,6 +787,15 @@ pub static TERM_WALKS: AtomicU64 = AtomicU64::new(0);
 /// Work a prepared merge reported to its stop's intervals (R7): postings, positions, bytes,
 /// column rows and summaries. Between two stop calls it grows by at most the interval.
 pub static WORK: AtomicU64 = AtomicU64::new(0);
+/// A prepared merge's operations counted where they run, apart from any ticker (F11): rows
+/// counted, gathered, mapped and copied, postings and positions decoded, copied and encoded,
+/// section bytes checksummed and copied. `largest_gap` in the tests reads it between stop calls.
+pub static OPS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn op(n: usize) {
+    OPS.fetch_add(n as u64, Relaxed);
+}
+
 /// The most bytes of batch bounds a prepared merge's queue held at once (R14 item 2).
 pub static QUEUED_PEAK: AtomicU64 = AtomicU64::new(0);
 /// A prepared merge's workers alive now.

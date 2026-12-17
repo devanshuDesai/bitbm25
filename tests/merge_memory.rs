@@ -1061,18 +1061,62 @@ fn prepare_cancels() {
 
 /// The largest `oracle::WORK` between two calls of a stop that never stops, over `f`.
 fn largest_gap(f: impl FnOnce(Box<dyn Fn() -> bool + Send>)) -> u64 {
+    largest_gap_of(&oracle::WORK, f)
+}
+
+/// The most of `counter` that passed between two stop calls (and before the first, after the last).
+fn largest_gap_of(counter: &'static AtomicU64, f: impl FnOnce(Box<dyn Fn() -> bool + Send>)) -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static GAP: AtomicU64 = AtomicU64::new(0);
-    LAST.store(oracle::WORK.load(Relaxed), Relaxed);
+    static COUNTER: std::sync::atomic::AtomicPtr<AtomicU64> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+    COUNTER.store(counter as *const AtomicU64 as *mut AtomicU64, Relaxed);
+    let read = || unsafe { &*COUNTER.load(Relaxed) }.load(Relaxed);
+    LAST.store(read(), Relaxed);
     GAP.store(0, Relaxed);
-    f(Box::new(|| {
-        let now = oracle::WORK.load(Relaxed);
-        GAP.fetch_max(now - LAST.swap(now, Relaxed), Relaxed);
+    f(Box::new(move || {
+        let now = read();
+        let g = now - LAST.swap(now, Relaxed);
+        GAP.fetch_max(g, Relaxed);
         false
     }));
-    let now = oracle::WORK.load(Relaxed);
+    let now = read();
     GAP.fetch_max(now - LAST.swap(now, Relaxed), Relaxed);
     GAP.load(Relaxed)
+}
+
+/// F11 (R7, I10): the operations a prepared merge runs between two calls of the host's stop,
+/// counted where they run (`oracle::OPS`), not by the ticker under test: rows counted, gathered,
+/// mapped and copied (5,000,000 rows), positions copied for a term in at most 2 rows (2^22 of
+/// them), a term's rows scanned (many mid-size terms), and the final sections checksummed and
+/// copied. At most TICK on 1 thread, in prepare and in assembly.
+#[test]
+fn stop_gap_counts_operations() {
+    let _g = serial();
+    const TICK: u64 = 1 << 20;
+    let one = |_: u64, _: &mut Rng| (vec![Some("o".into())], vec![]);
+    let postings = mcase("postings_5m", vec![input(None, 0..2_500_000, 45, one).part, input(None, 2_500_000..5_000_000, 46, one).part], None);
+    let lone = |id: u64, _: &mut Rng| (vec![Some(if id == 0 { words(1 << 22, |_| "z".into()) } else { "q r".into() })], vec![]);
+    let inline = mcase("inline_2_22", vec![input(None, 0..3, 49, lone).part, input(None, 3..6, 50, lone).part], None);
+    // 3,000 terms in 1,500 rows each: each term's scans under TICK, together past it
+    let mid = |id: u64, _: &mut Rng| (vec![Some(words(1_500, |k| format!("m{}", (id as usize * 1_500 + k) % 3_000)))], vec![]);
+    let terms = mcase("mid_terms", vec![input(None, 0..1_500, 51, mid).part, input(None, 1_500..3_000, 52, mid).part], None);
+    let mut bad = Vec::new();
+    for c in [&postings, &inline, &terms] {
+        let d = scratch("opsgap");
+        let mut prepared = None;
+        let gap = largest_gap_of(&oracle::OPS, |stop| prepared = Some(merge_of(c, 1).scratch(&d).interrupt(stop).prepare().unwrap()));
+        if gap > TICK {
+            bad.push(format!("{} prepare: {gap} operations between stop calls", c.name));
+        }
+        let mut got = None;
+        let gap = largest_gap_of(&oracle::OPS, |stop| got = Some(merge_of(c, 1).scratch(&d).interrupt(stop).prepare().unwrap().assemble().unwrap()));
+        if gap > TICK {
+            bad.push(format!("{} assemble: {gap} operations between stop calls", c.name));
+        }
+        drop((prepared, got));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }
 
 #[test]
