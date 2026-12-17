@@ -27,7 +27,7 @@ use crate::page::chain::{read_chain, stamp_mismatch_error, stamp_mismatch_error_
 use crate::page::manifest::{structure_lock, structure_lock_polling, swap, Delta, Flushed, SegmentEntry, StructureGuard, Waiter};
 use crate::page::meta::{self, read_meta, Meta, PendingPos, PendingRef};
 use crate::page::stamp::{self, Kind, Stamp};
-use crate::page::{format_page, page_data, Buf, BLCKSZ, CAPACITY, DATA_START};
+use crate::page::{format_page, page_data, Buf, Lock, BLCKSZ, CAPACITY, DATA_START};
 use crate::row::OwnedRow;
 
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
@@ -326,7 +326,7 @@ fn write_overflow(index: &PgRelation, text: &[u8]) -> (ChainRef, u32, Claim) {
 /// that isn't the list's tail as the metapage describes it.
 fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Claim>) -> PendingRef {
     let rel = index.as_ptr();
-    let meta_buf = Buf::read(rel, 0, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+    let meta_buf = Buf::read(rel, 0, Lock::Exclusive);
     // SAFETY: the metapage and the list's tail, locked exclusively in that order (every appender's
     // order) and changed through Generic WAL's copies. Everything that can raise an error (reading
     // the manifest, extending the file, a full metapage, a tail that isn't one) happens before the
@@ -356,7 +356,7 @@ fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Clai
             }
             extend(index, &mut m, 1)[0]
         });
-        let old = (tail.block != 0).then(|| Buf::read(rel, tail.block, pg_sys::BUFFER_LOCK_EXCLUSIVE));
+        let old = (tail.block != 0).then(|| Buf::read(rel, tail.block, Lock::Exclusive));
         if let Some(b) = &old {
             check_tail(&*b.page().cast::<[u8; BLCKSZ]>(), &read).unwrap_or_else(|e| stamp_mismatch_error(e));
         }

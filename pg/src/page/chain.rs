@@ -380,7 +380,7 @@ pub(crate) fn stamp_mismatch_error_in(e: ReadError, began_in_recovery: bool) -> 
 /// The data length of block `block` (test helper).
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) fn page_data_len(rel: &PgRelation, block: pg_sys::BlockNumber) -> usize {
-    let b = Buf::read(rel.as_ptr(), block, pg_sys::BUFFER_LOCK_SHARE);
+    let b = Buf::read(rel.as_ptr(), block, super::Lock::Share);
     // SAFETY: a locked page.
     unsafe { page_data(b.page()).len() }
 }

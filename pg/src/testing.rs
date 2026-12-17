@@ -432,7 +432,7 @@ mod bitbm25 {
     #[pg_extern]
     fn test_write_layout1_meta(index: pg_sys::Oid) {
         let rel = open(index);
-        let b = crate::page::Buf::read(rel.as_ptr(), 0, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+        let b = crate::page::Buf::read(rel.as_ptr(), 0, crate::page::Lock::Exclusive);
         unsafe {
             crate::page::critical(|| {
                 // the layout version follows the magic number
@@ -455,7 +455,7 @@ mod bitbm25 {
     #[pg_extern]
     fn test_corrupt_stamp(index: pg_sys::Oid, block: i64) {
         let rel = open(index);
-        let b = crate::page::Buf::read(rel.as_ptr(), block as u32, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+        let b = crate::page::Buf::read(rel.as_ptr(), block as u32, crate::page::Lock::Exclusive);
         unsafe {
             crate::page::critical(|| {
                 let mut s = crate::page::stamp::get(b.page()).expect("a stamped page");
@@ -471,7 +471,7 @@ mod bitbm25 {
     #[pg_extern]
     fn test_corrupt(index: pg_sys::Oid, block: i64) {
         let rel = open(index);
-        let b = crate::page::Buf::read(rel.as_ptr(), block as u32, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+        let b = crate::page::Buf::read(rel.as_ptr(), block as u32, crate::page::Lock::Exclusive);
         unsafe {
             crate::page::critical(|| {
                 *b.page().add(crate::page::DATA_START + 100) ^= 0xFF;
@@ -645,7 +645,7 @@ mod bitbm25 {
         let nblocks = unsafe { pg_sys::RelationGetNumberOfBlocksInFork(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM) };
         let found: Vec<u32> = (1..nblocks).filter(|&b| crate::page::stamp::read_stamp(&rel, b).is_some_and(|s| s.chain_id == chain_id as u64 && s.ordinal == ordinal as u32 && s.kind != crate::page::stamp::Kind::Pending as u8)).collect();
         let [block] = found[..] else { panic!("chain {chain_id} page {ordinal}: found at {found:?}") };
-        let b = crate::page::Buf::read(rel.as_ptr(), block, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+        let b = crate::page::Buf::read(rel.as_ptr(), block, crate::page::Lock::Exclusive);
         // SAFETY: an exclusively locked stamped page, changed through Generic WAL's copy.
         let was = unsafe {
             let state = pg_sys::GenericXLogStart(rel.as_ptr());
@@ -767,14 +767,14 @@ mod bitbm25 {
         let rel = open(index);
         let ordinal = u32::try_from(ordinal).unwrap_or_else(|_| panic!("an ordinal is below 2^32: {ordinal}"));
         let _lock = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
-        let meta_buf = crate::page::Buf::read(rel.as_ptr(), 0, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+        let meta_buf = crate::page::Buf::read(rel.as_ptr(), 0, crate::page::Lock::Exclusive);
         // SAFETY: the metapage and the list's tail, locked exclusively in that order (an
         // appender's), changed through Generic WAL's copies.
         unsafe {
             let mut m = crate::page::meta::get(meta_buf.page());
             let p = m.pending;
             assert!(p.head == p.tail && p.tail.block != 0, "a used, empty list: {p:?}");
-            let tail = crate::page::Buf::read(rel.as_ptr(), p.tail.block, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+            let tail = crate::page::Buf::read(rel.as_ptr(), p.tail.block, crate::page::Lock::Exclusive);
             (m.pending.head.ordinal, m.pending.tail.ordinal) = (ordinal, ordinal);
             let bytes = crate::page::meta::bytes_of(&m);
             let state = pg_sys::GenericXLogStart(rel.as_ptr());
@@ -864,7 +864,7 @@ mod bitbm25 {
         let mut out = Vec::new();
         let mut block = p.head.block;
         while block != 0 && block != pg_sys::InvalidBlockNumber {
-            let b = crate::page::Buf::read(rel.as_ptr(), block, pg_sys::BUFFER_LOCK_SHARE);
+            let b = crate::page::Buf::read(rel.as_ptr(), block, crate::page::Lock::Share);
             // SAFETY: a locked page of the list.
             let (stamp, len) = unsafe { (crate::page::stamp::get(b.page()).expect("a pending page's stamp"), crate::page::page_data(b.page()).len()) };
             out.push((i64::from(stamp.ordinal), i64::from(block), len as i32));
@@ -946,13 +946,20 @@ mod bitbm25 {
         unsafe { pg_sys::InterruptHoldoffCount as i32 }
     }
 
-    /// A Rust raise, caught by `catching`, while the index's metapage is locked exclusively (a
-    /// shared buffer, for a permanent index): the caught message (t/058 (e)).
+    /// An ERROR caught by `catching` while the index's metapage is locked exclusively (a shared
+    /// buffer, for a permanent index): a Rust raise, or with `native` Postgres's own ERROR (a read
+    /// past the file's end, as an I/O error in the cache sweep's reads under `catching` would
+    /// be). The caught message (t/058 (e), (f)).
     #[pg_extern]
-    fn test_raise_under_buffer(index: pg_sys::Oid) -> String {
+    fn test_raise_under_buffer(index: pg_sys::Oid, native: bool) -> String {
         let rel = open(index);
         crate::diag::catching::<()>(|| {
-            let _meta = crate::page::Buf::read(rel.as_ptr(), 0, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+            let _meta = crate::page::Buf::read(rel.as_ptr(), 0, crate::page::Lock::Exclusive);
+            if native {
+                // SAFETY: the open relation's size.
+                let end = unsafe { pg_sys::RelationGetNumberOfBlocksInFork(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM) };
+                drop(crate::page::Buf::read(rel.as_ptr(), end, crate::page::Lock::Share));
+            }
             crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "raised under the metapage").raise()
         })
         .unwrap_err()

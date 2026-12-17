@@ -7,7 +7,7 @@ use pgrx::PgRelation;
 use super::alloc::{Claim, Runs};
 use super::chain::ChainRef;
 use super::stamp::{Kind, Stamp};
-use super::{format_page, page_data, Buf, CAPACITY, DATA_START};
+use super::{format_page, page_data, Buf, Lock, CAPACITY, DATA_START};
 
 const MAGIC: u32 = u32::from_le_bytes(*b"BBMT");
 /// 2: the analyzer text and k1/b gave way to the schema descriptor's chain.
@@ -165,7 +165,7 @@ fn decode(b: &[u8]) -> Meta {
 
 /// The metapage's content, copied out under a share lock.
 pub(crate) fn read_meta(rel: &PgRelation) -> Meta {
-    let b = Buf::read(rel.as_ptr(), 0, pg_sys::BUFFER_LOCK_SHARE);
+    let b = Buf::read(rel.as_ptr(), 0, Lock::Share);
     // SAFETY: the locked metapage.
     unsafe {
         if super::stamp::get(b.page()).is_none_or(|s| s.kind != Kind::Meta as u8) {
@@ -213,9 +213,11 @@ pub(crate) unsafe fn put(page: *mut u8, bytes: &[u8]) {
 }
 
 /// Changes the metapage under its exclusive lock, WAL-logged with Generic WAL, and returns what
-/// `f` returned. `f` must not raise an error.
+/// `f` returned. `f` may raise an error (claims refuse a full metapage, extending can fail): it
+/// changes a copy, and the lock is released as the error unwinds. Nothing between
+/// `GenericXLogStart` and `GenericXLogFinish` raises.
 pub(crate) fn update_meta<T>(rel: &PgRelation, f: impl FnOnce(&mut Meta) -> T) -> T {
-    let b = Buf::read(rel.as_ptr(), 0, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+    let b = Buf::read(rel.as_ptr(), 0, Lock::Exclusive);
     // SAFETY: the exclusively locked metapage, changed through Generic WAL's copy of it.
     unsafe {
         let mut m = get(b.page());

@@ -67,8 +67,8 @@ pub(crate) fn rewrite_body(index: &PgRelation, n: usize, body: &[u8]) {
     let places = record_places(index);
     let Some(&(block, offset, len)) = places.get(n) else { panic!("the list holds {} records, not {}", places.len(), n + 1) };
     let rel = index.as_ptr();
-    let meta_buf = Buf::read(rel, 0, pg_sys::BUFFER_LOCK_EXCLUSIVE);
-    let b = Buf::read(rel, block, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+    let meta_buf = Buf::read(rel, 0, Lock::Exclusive);
+    let b = Buf::read(rel, block, Lock::Exclusive);
     // SAFETY: the metapage and the record's page, locked exclusively, changed through Generic
     // WAL's copies; the record's place was found by walking the list.
     unsafe {
