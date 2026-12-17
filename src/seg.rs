@@ -3129,35 +3129,53 @@ fn post(terms: &mut std::collections::HashMap<Vec<u8>, u32>, postings: &mut Vec<
 
 /// `add_analyzed`'s first pass over a section: the decoder validates it whole, and this checks
 /// the builder's own limits as `add_row` does (refused alike, `builder-limit`) and gathers the
-/// row's figures: each field's presence, length and extent, and how many of its terms are new to
-/// the builder. It holds no term: the second pass posts them from the section again.
+/// row's figures: each field's presence, length and extent, and its term count, which bounds how
+/// many of its terms are new to the builder. It holds no term and looks none up: the second pass
+/// posts them from the section again.
 struct RowCheck<'a> {
-    terms: &'a std::collections::HashMap<Vec<u8>, u32>,
-    multi: bool,
     present: &'a mut Vec<bool>,
     lens: &'a mut Vec<u32>,
     exts: &'a mut Vec<u32>,
-    key: &'a mut Vec<u8>,
-    field: u16,
     total: u64,
-    new_terms: usize,
+    terms: usize,
 }
 
 impl crate::analyzed::AnalyzedSink for RowCheck<'_> {
     fn field(&mut self, field: usize, dl: u32, extent: u32) -> io::Result<()> {
         self.total += u64::from(dl);
         check_spans(usize::try_from(self.total).unwrap_or(usize::MAX))?;
-        self.field = field as u16;
         self.present[field] = true;
         self.lens[field] = dl;
         self.exts[field] = extent;
         Ok(())
     }
 
-    fn term(&mut self, term: &[u8], _: u32, positions: &[u32]) -> io::Result<()> {
+    fn term(&mut self, _: &[u8], _: u32, positions: &[u32]) -> io::Result<()> {
         if positions.last().is_some_and(|&p| u64::from(p) >= crate::analyzer::position_limit()) {
             return Err(positions_limit());
         }
+        self.terms += 1;
+        Ok(())
+    }
+}
+
+/// How many of a section's terms are new to a builder: what `add_analyzed` counts only when the
+/// section's term count could take the builder past its distinct-term limit.
+struct NewTerms<'a> {
+    terms: &'a std::collections::HashMap<Vec<u8>, u32>,
+    multi: bool,
+    key: &'a mut Vec<u8>,
+    field: u16,
+    new: usize,
+}
+
+impl crate::analyzed::AnalyzedSink for NewTerms<'_> {
+    fn field(&mut self, field: usize, _: u32, _: u32) -> io::Result<()> {
+        self.field = field as u16;
+        Ok(())
+    }
+
+    fn term(&mut self, term: &[u8], _: u32, _: &[u32]) -> io::Result<()> {
         let known = match self.multi {
             true => {
                 lexicon_key(self.key, self.field, term);
@@ -3165,7 +3183,7 @@ impl crate::analyzed::AnalyzedSink for RowCheck<'_> {
             }
             false => self.terms.contains_key(term),
         };
-        self.new_terms += usize::from(!known);
+        self.new += usize::from(!known);
         Ok(())
     }
 }
@@ -3377,9 +3395,10 @@ impl Builder {
     /// written under `record_fields` fields; the others are NULL) and `values`, each covered
     /// column's: the segment `add_row` builds from the row's texts, without analyzing them again.
     /// Two passes over the section, holding no term between them: the first validates it whole
-    /// (`decode_analyzed`) and checks the segment's limits; the second, only once all of it
-    /// passed, posts its terms. So a refusal changes nothing: a malformed section is
-    /// `analyzed-row-invalid`, a row past a segment's limits `builder-limit` as in `add_row`.
+    /// (`decode_analyzed`) and checks the segment's limits, looking no term up unless the row's term
+    /// count could pass the distinct-term limit; the second, only once all of it passed, posts its
+    /// terms. So a refusal changes nothing: a malformed section is `analyzed-row-invalid`, a row
+    /// past a segment's limits `builder-limit` as in `add_row`.
     pub fn add_analyzed(&mut self, id: u64, record_fields: usize, section: &[u8], values: &[Value]) -> io::Result<()> {
         self.take_values(values)?;
         self.row_room()?;
@@ -3388,10 +3407,15 @@ impl Builder {
         self.present.resize(n, false);
         self.lens.resize(n, 0);
         self.exts.resize(n, 0);
-        let mut check = RowCheck { terms: &self.terms, multi: n > 1, present: &mut self.present, lens: &mut self.lens, exts: &mut self.exts, key: &mut self.key, field: 0, total: 0, new_terms: 0 };
+        let mut check = RowCheck { present: &mut self.present, lens: &mut self.lens, exts: &mut self.exts, total: 0, terms: 0 };
         crate::analyzed::decode(record_fields, n, field_limits(&self.fields), section, &mut check)?;
-        if self.postings.len() + check.new_terms > NONE as usize {
-            return Err(crate::refuse("builder-limit", "a segment holds at most 2^32 - 1 distinct terms"));
+        // the row's terms bound its new ones: only past the limit by that bound are they counted
+        if self.postings.len() + check.terms > NONE as usize {
+            let mut count = NewTerms { terms: &self.terms, multi: n > 1, key: &mut self.key, field: 0, new: 0 };
+            crate::analyzed::decode(record_fields, n, field_limits(&self.fields), section, &mut count).expect("a section the first pass accepted");
+            if self.postings.len() + count.new > NONE as usize {
+                return Err(crate::refuse("builder-limit", "a segment holds at most 2^32 - 1 distinct terms"));
+            }
         }
         let present = &self.present;
         let row = push_row(&mut self.ids, &mut self.pending, &mut self.columns, &mut self.held, &mut self.fields, id, &self.lens, &self.exts, |f| !present[f]);

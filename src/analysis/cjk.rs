@@ -79,10 +79,32 @@ pub(crate) fn jieba(text: &str, search: bool, mut emit: impl FnMut(&str, Range<u
 /// is ever started (a host such as Postgres must not see one).
 #[cfg(feature = "chinese-convert")]
 pub(crate) fn convert(text: &str, mode: Convert) -> super::ngram::SourceMap {
+    let mut map = super::ngram::SourceMap { text: String::with_capacity(text.len()), chars: Vec::new() };
+    convert_pieces(text, mode, |converted, from| {
+        for (i, _) in converted.char_indices() {
+            map.chars.push((map.text.len() + i, from.clone()));
+        }
+        map.text.push_str(converted);
+    });
+    map
+}
+
+/// The length of `convert`'s text for `text`, keeping none of it: the same pieces, converted
+/// alike, only counted.
+#[cfg(feature = "chinese-convert")]
+pub(crate) fn converted_len(text: &str, mode: Convert) -> u64 {
+    let mut n = 0u64;
+    convert_pieces(text, mode, |converted, _| n += converted.len() as u64);
+    n
+}
+
+/// `convert`'s pieces of `text`, in order: each converted piece with the source bytes it was
+/// converted from.
+#[cfg(feature = "chinese-convert")]
+fn convert_pieces(text: &str, mode: Convert, mut each: impl FnMut(&str, std::ops::Range<usize>)) {
     use std::sync::{Mutex, OnceLock};
     static OPENCC: OnceLock<Mutex<opencc_jieba_rs::OpenCC>> = OnceLock::new();
     let cc = OPENCC.get_or_init(|| Mutex::new(opencc_jieba_rs::OpenCC::new())).lock().unwrap_or_else(|e| e.into_inner());
-    let mut map = super::ngram::SourceMap { text: String::with_capacity(text.len()), chars: Vec::new() };
     let mut at = 0;
     while at < text.len() {
         // ponytail: chunks of at most 4000 bytes, cut after whitespace or punctuation when there
@@ -104,14 +126,9 @@ pub(crate) fn convert(text: &str, mode: Convert) -> super::ngram::SourceMap {
         let mut from = at;
         for piece in pieces {
             let len = piece.len();
-            let converted = cc.convert(&piece, mode.name(), false);
-            for (i, _) in converted.char_indices() {
-                map.chars.push((map.text.len() + i, from..from + len));
-            }
-            map.text.push_str(&converted);
+            each(&cc.convert(&piece, mode.name(), false), from..from + len);
             from += len;
         }
         at = end;
     }
-    map
 }

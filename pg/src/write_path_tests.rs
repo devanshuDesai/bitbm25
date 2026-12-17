@@ -338,8 +338,66 @@ pub(crate) mod tests {
         assert_eq!(state(), before);
         Spi::run(&format!("INSERT INTO p VALUES (3, ARRAY[{}], NULL, NULL)", elements(10))).unwrap();
         Spi::run(&format!("INSERT INTO p VALUES (4, NULL, '{}', '{}')", words(400), words(400))).unwrap();
+        // row 3 is within its bound (911), so it is not analyzed; row 4's (1,598) passes the
+        // limit, so it is analyzed in full, and that analysis is its record (b)
+        assert_eq!(kinds("p_idx"), ["raw", "raw", "analyzed"]);
         flush_all("p_idx");
         assert_eq!(meta_of("p_idx").pending.rows, 0);
+        set_limit(0);
+    }
+
+    /// Analyze once (b): an insert under `pending_analyzed = false` whose row passes C16's
+    /// preflight bound analyzes the row in full, and writes that analysis as its record, so no
+    /// flush or query analyzes the row again. Exact: the record is the one `pending_analyzed =
+    /// true` writes, queries answer alike, and the segments flushed from both lists are the same
+    /// bytes. A row within its bound stays raw.
+    #[pg_test]
+    fn checked_rows_stored_analyzed() {
+        Spi::run(&format!(
+            "CREATE TABLE c (id int, a text, b text[], n int);
+             CREATE INDEX c_off ON c USING bitbm25 (a, b, n) WITH (tokenizer = 'whitespace', position_gaps = 'preserve', positions = true, {BIG}, pending_analyzed = false);
+             CREATE INDEX c_on ON c USING bitbm25 (a, b, n) WITH (tokenizer = 'whitespace', position_gaps = 'preserve', positions = true, {BIG}, pending_analyzed = true)"
+        ))
+        .unwrap();
+        set_limit(1000);
+        let words = |n: usize, w: &str| vec![w; n].join(" ");
+        // within its bound (296 + 1): raw
+        Spi::run(&format!("INSERT INTO c VALUES (1, '{}', ARRAY['z'], 1)", words(99, "w1"))).unwrap();
+        // past their bounds (2,399; two elements 1,199 + 1 + 99), within the limits (800 and 401
+        // terms, last positions 799 and 499): analyzed
+        Spi::run(&format!("INSERT INTO c VALUES (2, '{} {}', NULL, 2)", words(400, "w2"), words(400, "w1"))).unwrap();
+        Spi::run(&format!("INSERT INTO c VALUES (3, NULL, ARRAY['{}', 'z'], NULL)", words(400, "w3"))).unwrap();
+        assert_eq!(kinds("c_off"), ["raw", "analyzed", "analyzed"]);
+        assert_eq!(kinds("c_on"), ["analyzed", "analyzed", "analyzed"]);
+        let (off, on) = (bodies("c_off"), bodies("c_on"));
+        assert_eq!(off[1..], on[1..], "the records pending_analyzed = true writes");
+        let queries = ["w1", "w2 OR z", "\"w2 w1\"", "w3 AND z", "w1 AND NOT w2"];
+        assert_eq!(twin_bits("c_off", "c_on", &queries), "ok");
+        flush_all("c_off");
+        flush_all("c_on");
+        assert_eq!(twin_bits("c_off", "c_on", &queries), "ok", "flushed");
+        assert_eq!(segment_sha("c_off", 0), segment_sha("c_on", 0), "the segments flushed");
+        set_limit(0);
+    }
+
+    /// Analyze once (b) never refuses what the raw path stores: a checked row whose analyzed record
+    /// would pass the body limit, while its text is within it, stays raw (and with the limit unset
+    /// the same row is stored analyzed).
+    #[pg_test]
+    fn checked_row_raw_when_analyzed_too_large() {
+        Spi::run(&format!("CREATE TABLE d (id int, body text); CREATE INDEX d_idx ON d USING bitbm25 (body) WITH (tokenizer = 'whitespace', positions = true, {BIG}, pending_analyzed = false)")).unwrap();
+        // 100 distinct words of two letters: 299 bytes of text, about 5 bytes a term analyzed
+        let text = (0..100).map(|i| format!("{}{}", (b'a' + i / 10) as char, (b'a' + i % 10) as char)).collect::<Vec<_>>().join(" ");
+        set_limit(250);
+        Spi::run("SET bitbm25.test_body_limit = 400").unwrap();
+        Spi::run(&format!("INSERT INTO d VALUES (1, '{text}')")).unwrap();
+        Spi::run("SET bitbm25.test_body_limit = 0").unwrap();
+        Spi::run(&format!("INSERT INTO d VALUES (2, '{text}')")).unwrap();
+        assert_eq!(kinds("d_idx"), ["raw", "analyzed"]);
+        let b = bodies("d_idx");
+        assert!(b[0].len() <= 400 && b[1].len() > 400, "the premise: raw {}, analyzed {} bytes", b[0].len(), b[1].len());
+        flush_all("d_idx");
+        assert_eq!(meta_of("d_idx").pending.rows, 0);
         set_limit(0);
     }
 

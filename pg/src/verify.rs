@@ -36,9 +36,11 @@ pub(crate) fn verify(oid: pg_sys::Oid, deep: bool) {
     // the descriptor's chain, read and decoded (a bad stamp raises; a bad body is corrupt)
     let bytes = read_chain(&index, &meta.schema, Kind::Schema, meta.blocks).unwrap_or_else(|err| corrupt(&index, "schema", &meta.schema, err.summary()));
     crate::descriptor::Descriptor::decode(bytes.as_ref(), &crate::row::key_types(&index));
-    // every pending record decoded strictly (a bad stamp, CRC or body raises)
+    // every pending record decoded strictly (a bad stamp, CRC or body raises), each analyzed
+    // section validated whole
     let desc = crate::descriptor::read_descriptor(&index, &meta);
-    crate::pending::read_pending_under(&index, &meta.pending, &desc, capture);
+    let rows = crate::pending::read_pending_under(&index, &meta.pending, &desc, capture);
+    crate::pending::check_sections(&index, &desc, &rows);
     for e in &m.segments {
         // the pages' bytes, streamed through a CRC (a segment can be larger than memory)
         let mut crc = Crc(crc32fast::Hasher::new());

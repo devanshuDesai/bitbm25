@@ -54,6 +54,12 @@ impl BoundedBuf {
         BoundedBuf { buf: Vec::new(), limit }
     }
 
+    /// `buf`, its bytes kept, refusing to grow past `limit` bytes in all (past its length if it is
+    /// longer). Its capacity is kept too: a buffer reserved or reused grows no further within it.
+    pub fn from_vec(buf: Vec<u8>, limit: usize) -> BoundedBuf {
+        BoundedBuf { limit: limit.max(buf.len()), buf }
+    }
+
     pub fn push(&mut self, b: u8) -> io::Result<()> {
         self.extend(&[b])
     }
@@ -112,7 +118,7 @@ pub struct RowScratch {
     spans: Vec<(Range<usize>, u32)>,
     /// The field's distinct terms.
     terms: Vec<Term>,
-    /// The field's distinct terms by term: each one's (`key`, `short`, index in `terms`).
+    /// The field's distinct terms by term: each one's (`key`, `capped_len`, index in `terms`).
     sorted: Vec<u128>,
     /// Per token, the next token of its term (`END` after the last): a term's tokens in token
     /// order, so its positions ascend.
@@ -122,21 +128,27 @@ pub struct RowScratch {
     /// The odd multiplier hashing terms into `slots`, drawn from std's random hasher keys once a
     /// backend (0 until then), so no row is built to collide.
     seed: u64,
+    /// The section `RowAnalyzer::analyze_section` writes: one buffer for a backend's rows, so a
+    /// row's section doesn't regrow it.
+    section: Vec<u8>,
 }
 
 /// No next token.
 const END: u32 = u32::MAX;
 
 /// A distinct term of a field: its first 8 bytes big-endian (zero-padded), its length capped at 9,
-/// its first and last tokens, and its token count. Ordering by (`key`, then the term's bytes) is the
-/// terms' byte order: keys that differ differ as the terms do (at the first byte where the keys
-/// differ, either both terms have that byte or the shorter term ends there, a prefix of the
-/// other), and equal keys of terms no longer than 8 bytes leave only their lengths to compare
-/// (the longer one's extra bytes are 0, the shorter its prefix). So most comparisons read no term.
+/// its first and last tokens, and its token count. Ordering by (`key`, `capped_len`), then by the
+/// terms' bytes where both of those are equal, is the terms' byte order. Keys that differ differ
+/// as the terms do: at the first byte where the keys differ, either both terms have that byte or
+/// the shorter term ends there, a prefix of the other. Equal keys of terms of at most 8 bytes leave
+/// their lengths to compare (the longer one's extra bytes are 0, the shorter its prefix), and a term
+/// of at most 8 bytes comes before a longer one of its key (its prefix), so lengths capped at 9
+/// order those too. Only terms of over 8 bytes that share a key compare their bytes: most
+/// comparisons read no term.
 #[derive(Clone, Copy)]
 struct Term {
     key: u64,
-    short: u32,
+    capped_len: u32,
     first: u32,
     last: u32,
     tf: u32,
@@ -170,6 +182,7 @@ impl RowScratch {
     /// The heap bytes the buffers hold.
     pub fn retained_bytes(&self) -> usize {
         self.text.capacity()
+            + self.section.capacity()
             + self.spans.capacity() * std::mem::size_of::<(Range<usize>, u32)>()
             + self.terms.capacity() * std::mem::size_of::<Term>()
             + self.sorted.capacity() * 16
@@ -188,7 +201,9 @@ impl RowScratch {
         self.sorted.clear();
         self.next.clear();
         self.slots.clear();
-        self.text.shrink_to(bytes / 2);
+        self.section.clear();
+        self.text.shrink_to(bytes / 4);
+        self.section.shrink_to(bytes / 4);
         self.spans.shrink_to(bytes / 4 / std::mem::size_of::<(Range<usize>, u32)>());
         self.terms.shrink_to(bytes / 16 / std::mem::size_of::<Term>());
         self.sorted.shrink_to(bytes / 16 / 16);
@@ -199,7 +214,7 @@ impl RowScratch {
     /// Groups the field's tokens (`spans` into `text`) by term into `terms`, each term's tokens
     /// chained through `next` in token order, and orders them by term in `sorted`.
     fn group(&mut self) {
-        let RowScratch { text, spans, terms, sorted, next, slots, seed } = self;
+        let RowScratch { text, spans, terms, sorted, next, slots, seed, .. } = self;
         if *seed == 0 {
             use std::hash::BuildHasher;
             *seed = std::hash::RandomState::new().hash_one(0x6734_u64) | 1;
@@ -215,18 +230,18 @@ impl RowScratch {
         terms.clear();
         for i in 0..n as u32 {
             let t = bytes(i);
-            let (k, short) = key(t);
+            let (k, capped_len) = key(t);
             let mut s = (hash(t, k, *seed) >> shift) as usize;
             loop {
                 let e = slots[s];
                 if e == 0 {
                     // a term count is at most the token count, within the span limit: a u32
                     slots[s] = terms.len() as u32 + 1;
-                    terms.push(Term { key: k, short, first: i, last: i, tf: 1 });
+                    terms.push(Term { key: k, capped_len, first: i, last: i, tf: 1 });
                     break;
                 }
                 let term = &mut terms[e as usize - 1];
-                if term.key == k && term.short == short && (short <= 8 || bytes(term.first) == t) {
+                if term.key == k && term.capped_len == capped_len && (capped_len <= 8 || bytes(term.first) == t) {
                     next[term.last as usize] = i;
                     term.last = i;
                     term.tf += 1;
@@ -238,7 +253,7 @@ impl RowScratch {
         // by (key, length up to 9) as one integer; then terms over 8 bytes that share a key by
         // their bytes (distinct terms: equal keys and lengths up to 8 bytes cannot both hold)
         sorted.clear();
-        sorted.extend(terms.iter().enumerate().map(|(n, t)| u128::from(t.key) << 64 | u128::from(t.short) << 32 | n as u128));
+        sorted.extend(terms.iter().enumerate().map(|(at, t)| u128::from(t.key) << 64 | u128::from(t.capped_len) << 32 | at as u128));
         sorted.sort_unstable();
         let at = |o: &u128| terms[*o as u32 as usize].first;
         for run in sorted.chunk_by_mut(|a, b| a >> 32 == b >> 32).filter(|r| r.len() > 1) {
@@ -277,6 +292,18 @@ impl RowAnalyzer {
             out.truncate(start);
         }
         r
+    }
+
+    /// `analyze_row` into the scratch's own section buffer, refused `row-too-large` past `limit`
+    /// bytes: the section, borrowed from the scratch until its next use. The buffer stays with the
+    /// scratch, so a backend's rows don't regrow one (up to what `RowScratch::shrink_to` keeps).
+    pub fn analyze_section<'s>(&self, scratch: &'s mut RowScratch, texts: &[Option<TextValue>], limit: usize, stop: &dyn Fn() -> bool) -> io::Result<&'s [u8]> {
+        let mut buf = std::mem::take(&mut scratch.section);
+        buf.clear();
+        let mut out = BoundedBuf::from_vec(buf, limit);
+        let r = self.analyze_row(scratch, texts, &mut out, stop);
+        scratch.section = out.into_inner();
+        r.map(|()| scratch.section.as_slice())
     }
 
     fn check_width(&self, texts: &[Option<TextValue>]) -> io::Result<()> {

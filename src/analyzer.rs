@@ -247,12 +247,12 @@ impl Analyzer {
     }
 
     /// The bytes of the text `for_each_token` tokenizes for `text`: under `convert=`, its
-    /// conversion's (the conversion run as `for_each_token` runs it), else its own.
+    /// conversion's (the conversion run as `for_each_token` runs it, only counted), else its own.
     pub(crate) fn tokenized_len(&self, text: &str) -> u64 {
         match self.conversion() {
             None => text.len() as u64,
             #[cfg(feature = "chinese-convert")]
-            Some(mode) => analysis::cjk::convert(text, mode).text.len() as u64,
+            Some(mode) => analysis::cjk::converted_len(text, mode),
             #[cfg(not(feature = "chinese-convert"))]
             Some(_) => unreachable!("convert= is refused without chinese-convert"),
         }
@@ -1002,6 +1002,23 @@ mod positions {
                 assert_eq!(ppb(256), Some(1), "{} at the default maxtoken", l.name);
             }
         }
+    }
+
+    /// `tokenized_len` is the length of the text `convert` makes, which it counts without keeping:
+    /// over several 4,000-byte chunks, mixed scripts and every conversion's form.
+    #[cfg(feature = "chinese-convert")]
+    #[test]
+    fn tokenized_len_is_the_converted_length() {
+        let long = "這是一個測試，漢字簡體與繁體。".repeat(800);
+        let texts = ["", "abc", "漢字簡體 繁體字", long.as_str(), "混合 mixed 文字 123 軟體 软件"];
+        for form in ["chinese_compatible convert=t2s", "chinese_compatible convert=s2t", "chinese_compatible convert=s2twp", "chinese_compatible convert=tw2sp", "chinese_compatible convert=tw2s"] {
+            let a = form.parse::<Analyzer>().unwrap();
+            let mode = a.conversion().expect("a convert= form");
+            for t in texts {
+                assert_eq!(a.tokenized_len(t), analysis::cjk::convert(t, mode).text.len() as u64, "{form}: {} bytes", t.len());
+            }
+        }
+        assert_eq!("chinese_compatible".parse::<Analyzer>().unwrap().tokenized_len("漢字"), 6);
     }
 
     #[test]

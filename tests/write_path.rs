@@ -6,7 +6,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 
@@ -193,6 +193,9 @@ impl Row {
 const VOCAB: &[&str] = &[
     "alpha", "beta", "Gamma", "the", "of", "and", "running", "runs", "run", "café", "naïve", "e\u{301}te\u{301}", "Straße", "ﬃx", "東京", "中文字", "한국어", "🚀", "👩\u{200d}💻", "किताब",
     "x", "aaaa", "Ünï", "İstanbul",
+    // terms holding NUL bytes, and terms of 8 bytes or fewer beside longer ones sharing their
+    // first 8 bytes zero-padded (the sort key `Term` orders by, then by bytes)
+    "a\u{0}b", "\u{0}", "abcdefg", "abcdefg\u{0}", "abcdefgh", "abcdefgh\u{0}", "abcdefghi", "abcdefghij",
 ];
 
 fn text(r: &mut Rng, max: u64) -> String {
@@ -267,12 +270,31 @@ struct Seen {
     stacked: bool,
     /// one term twice at one position (a zero gap between a term's positions)
     repeated: bool,
+    /// a term holding a NUL byte
+    nul: bool,
+    /// in one field, a term of at most 8 bytes and a longer one whose first 8 bytes are its
+    /// bytes zero-padded: one sort key, told apart by length
+    same_key: bool,
 }
 
 impl Seen {
     fn or(self, o: Seen) -> Seen {
-        Seen { extent_below_dl: self.extent_below_dl | o.extent_below_dl, stacked: self.stacked | o.stacked, repeated: self.repeated | o.repeated }
+        Seen {
+            extent_below_dl: self.extent_below_dl | o.extent_below_dl,
+            stacked: self.stacked | o.stacked,
+            repeated: self.repeated | o.repeated,
+            nul: self.nul | o.nul,
+            same_key: self.same_key | o.same_key,
+        }
     }
+}
+
+/// A term's first 8 bytes, zero-padded.
+fn key8(t: &str) -> [u8; 8] {
+    let mut k = [0u8; 8];
+    let n = t.len().min(8);
+    k[..n].copy_from_slice(&t.as_bytes()[..n]);
+    k
 }
 
 fn observe(s: &Schema, texts: &[Option<TextValue>], seen: &mut Seen) {
@@ -290,6 +312,9 @@ fn observe(s: &Schema, texts: &[Option<TextValue>], seen: &mut Seen) {
             *at.entry((t.as_str(), *p)).or_default() += 1;
         }
         seen.repeated |= at.values().any(|&n| n > 1);
+        seen.nul |= toks.iter().any(|(t, _)| t.contains('\0'));
+        let short: BTreeSet<[u8; 8]> = toks.iter().filter(|(t, _)| t.len() <= 8).map(|(t, _)| key8(t)).collect();
+        seen.same_key |= toks.iter().any(|(t, _)| t.len() > 8 && short.contains(&key8(t)));
     }
 }
 
@@ -347,7 +372,7 @@ fn analyzed_rows_build_identical_segments() {
             .collect();
         runs.into_iter().map(|h| h.join().unwrap()).fold(Seen::default(), Seen::or)
     });
-    assert!(seen.extent_below_dl && seen.stacked && seen.repeated, "{seen:?}");
+    assert!(seen.extent_below_dl && seen.stacked && seen.repeated && seen.nul && seen.same_key, "{seen:?}");
 }
 
 /// C14: an n-gram's longest term is 4 x ngram_max bytes, not maxtoken: every gram of emoji, CJK
@@ -782,6 +807,44 @@ fn analyze_row_limit() {
     assert_eq!(b.into_inner(), [1, 2]);
 }
 
+/// R23 at every limit near a section's length: within 10 bytes of the limit each varint takes the
+/// checked path, so at each limit from 20 below the section's length to 20 above it, the section is
+/// written whole (its bytes, as unbounded) or refused `row-too-large` with nothing written. The
+/// rows' varints run to several bytes (positions past 127 and 16,383, a 200-byte suffix).
+#[test]
+fn analyze_row_at_each_limit_near_its_length() {
+    let s = schema(&an("whitespace maxtoken=none"), &[false, true], PositionGaps::Preserve, true, vec![]);
+    let ra = RowAnalyzer::new(Arc::new(s));
+    let long = "q".repeat(200);
+    let many: Vec<String> = (0..3).map(|i| format!("{} w{i}", words(20_000))).collect();
+    let rows: [(String, Vec<&str>); 3] = [
+        ("a b c".into(), vec!["d"]),
+        (format!("{} {long} {long}x z", words(300)), vec!["k", &long]),
+        (words(9000), many.iter().map(String::as_str).collect()),
+    ];
+    let mut scratch = RowScratch::new();
+    for (one, list) in &rows {
+        let texts = [Some(TextValue::One(one)), Some(TextValue::Many(list))];
+        let full = analyze(&ra, &mut scratch, &texts).unwrap();
+        for limit in full.len() - 20..=full.len() + 20 {
+            let mut out = BoundedBuf::new(limit);
+            let r = ra.analyze_row(&mut scratch, &texts, &mut out, &|| false);
+            match limit >= full.len() {
+                true => assert!(r.is_ok() && out.into_inner() == full, "limit {limit} of {}", full.len()),
+                false => {
+                    assert_eq!(refused(r), (io::ErrorKind::InvalidInput, "row-too-large"), "limit {limit} of {}", full.len());
+                    assert!(out.is_empty(), "limit {limit}: {} bytes left", out.len());
+                }
+            }
+            // the same into the scratch's own buffer
+            match ra.analyze_section(&mut scratch, &texts, limit, &|| false) {
+                Ok(section) => assert!(limit >= full.len() && section == full, "analyze_section, limit {limit} of {}", full.len()),
+                Err(e) => assert!(limit < full.len() && id_of(&e) == "row-too-large", "analyze_section, limit {limit} of {}: {e}", full.len()),
+            }
+        }
+    }
+}
+
 fn million() -> String {
     "a ".repeat(1_000_000)
 }
@@ -825,6 +888,9 @@ fn row_scratch_retains_little() {
     for text in [big.as_str(), &"small words ".repeat(8)] {
         let mut out = BoundedBuf::new(usize::MAX);
         ra.analyze_row(&mut scratch, &[Some(TextValue::One(text))], &mut out, &|| false).unwrap();
+        // and into the scratch's own section buffer, which shrinks with the rest
+        let section = ra.analyze_section(&mut scratch, &[Some(TextValue::One(text))], usize::MAX, &|| false).unwrap();
+        assert!(section == out.into_inner());
         scratch.shrink_to(1 << 20);
         assert!(scratch.retained_bytes() <= 1 << 20, "{} bytes retained", scratch.retained_bytes());
     }

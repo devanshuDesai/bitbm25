@@ -80,7 +80,7 @@ pub(crate) fn rewrite_body(index: &PgRelation, n: usize, body: &[u8]) {
         let old_len = head.len as usize;
         head.len = body.len() as u32;
         let mut record = Vec::with_capacity(HEAD + body.len() + 4);
-        head.encode(&mut record);
+        record.extend_from_slice(&head.bytes());
         record.extend_from_slice(body);
         record.extend_from_slice(&crc32fast::hash(&record).to_le_bytes());
         let mut page = data[..offset].to_vec();
