@@ -534,6 +534,184 @@ fn alternating() -> MCase {
     mcase("alternating", vec![input(None, 0..4_000, 37, row).part, input(None, 4_000..8_000, 38, row).part], None)
 }
 
+/// F8 (a): a NumericAny array column whose one row holds 4,096 values of about 2 KiB each, which
+/// the column keeps `PLAIN`.
+fn wide_plain_numeric() -> MCase {
+    let mut s = Schema::new(SchemaId { base: 3010, paths: 0 }, vec![plain_field()], vec![ColumnSpec::new(ColumnKind::NumericAny, true)]);
+    s.order_field = Some(0);
+    let row = |id: u64, r: &mut Rng| {
+        let n = if id == 7 { 4_096 } else { 1 };
+        let vals: Vec<Value<'static>> = (0..n).map(|e| Value::numeric_from_text(&format!("{}{e:06}", "7".repeat(4_000)), None).expect("a numeric")).collect();
+        (vec![Some(text(r, 500, "n"))], vec![Value::Multi(vals.into())])
+    };
+    mcase("wide_plain_numeric", vec![input(Some(&s), 0..200, 53, row).part, input(Some(&s), 200..400, 54, row).part], Some(s))
+}
+
+/// F8 (b): a keyword column the writer keeps `DICT`: 2,000 distinct 200-byte keywords sharing
+/// long prefixes, each in three rows of 6,000.
+fn dict_keyword_row() -> MCase {
+    let mut s = Schema::new(SchemaId { base: 3012, paths: 0 }, vec![plain_field()], vec![ColumnSpec::new(ColumnKind::Keyword, false)]);
+    s.order_field = Some(0);
+    let row = |id: u64, r: &mut Rng| (vec![Some(text(r, 500, "d"))], vec![Value::Keyword(format!("{}{:010}", "p".repeat(190), id % 2_000).into_bytes().into())]);
+    mcase("dict_keyword_row", vec![input(Some(&s), 0..3_000, 55, row).part, input(Some(&s), 3_000..6_000, 56, row).part], Some(s))
+}
+
+/// C20's payload (F8 b): a `DICT` keyword column of 64 distinct keywords of 60,000 bytes (under
+/// `BIG_ENTRY`), each in many rows: rebuilt entries near their bound.
+fn dict_big_entries() -> MCase {
+    let mut s = Schema::new(SchemaId { base: 3015, paths: 0 }, vec![plain_field()], vec![ColumnSpec::new(ColumnKind::Keyword, false)]);
+    s.order_field = Some(0);
+    let row = |id: u64, r: &mut Rng| (vec![Some(text(r, 500, "e"))], vec![Value::Keyword(format!("{:02}{}", id % 64, "q".repeat(59_998)).into_bytes().into())]);
+    mcase("dict_big_entries", vec![input(Some(&s), 0..2_000, 61, row).part, input(Some(&s), 2_000..4_000, 62, row).part], Some(s))
+}
+
+/// F8 (c): a keyword column of 300,000 distinct keywords: the dictionary's index past 64 KiB.
+fn dict_index() -> MCase {
+    let mut s = Schema::new(SchemaId { base: 3013, paths: 0 }, vec![plain_field()], vec![ColumnSpec::new(ColumnKind::Keyword, false)]);
+    s.order_field = Some(0);
+    let row = |id: u64, _: &mut Rng| (vec![Some("i".into())], vec![Value::Keyword(format!("key{id:09}").into_bytes().into())]);
+    mcase("dict_index", vec![input(Some(&s), 0..150_000, 57, row).part, input(Some(&s), 150_000..300_000, 58, row).part], Some(s))
+}
+
+/// F8 (d, e): 1,000 position fields whose analyzer texts are 4 KiB each (E13's shape, the
+/// retained schema tables, the position-stream table and its reservations), inputs built under
+/// one such field.
+fn wide_analyzer_texts() -> MCase {
+    let stop: Vec<String> = (0..512).map(|k| format!("w{k:04}")).collect();
+    let analyzer: Analyzer = format!("whitespace stoplist={}", stop.join("%20")).parse().expect("an analyzer");
+    let mk = |fields: usize, paths: u32| {
+        let f = || {
+            let mut f = FieldSpec::new(analyzer.clone());
+            f.positions = true;
+            f
+        };
+        let mut s = Schema::new(SchemaId { base: 3014, paths }, (0..fields).map(|_| f()).collect(), vec![]);
+        s.order_field = Some(0);
+        s
+    };
+    let (narrow, wide) = (mk(1, 0), mk(1_000, 1));
+    let row = |_: u64, r: &mut Rng| (vec![Some(text(r, 2_000, "t"))], vec![]);
+    mcase("wide_analyzer_texts", vec![input(Some(&narrow), 0..400, 59, row).part, input(Some(&narrow), 400..800, 60, row).part], Some(wide))
+}
+
+/// F8: each omission the reviews named, as its own fixture (C19–C22): a site past its charge, or
+/// the uncharged peak past `MERGE_FIXED`, is a violation; the encodings the fixtures claim are
+/// asserted.
+#[test]
+fn omissions_are_charged() {
+    let _g = serial();
+    let mut bad = Vec::new();
+    let numeric = wide_plain_numeric();
+    let dict = dict_keyword_row();
+    let index = dict_index();
+    for (c, dict) in [(&numeric, false), (&dict, true), (&index, true)] {
+        for p in &c.parts {
+            let (tags, is_dict) = oracle::column_encoding(&p.segment, 0).unwrap();
+            assert_eq!(is_dict, dict, "{}: the input's encoding {tags:?}", c.name);
+            assert!(dict || tags.contains(&oracle::PLAIN_TAG), "{}: PLAIN values {tags:?}", c.name);
+        }
+    }
+    for c in [numeric, dict, index, wide_analyzer_texts()] {
+        for threads in [1, 4] {
+            let r = run(&c, threads, |l| 2 * l, None);
+            bad.extend(r.violations.into_iter().map(|v| format!("{} threads {threads}: {v}", c.name)));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// C20's negative control (F8 b): without only the payload term, a DICT column of large entries
+/// passes its charge.
+#[test]
+fn dict_payload_is_load_bearing() {
+    let _g = serial();
+    let c = dict_big_entries();
+    for p in &c.parts {
+        assert!(oracle::column_encoding(&p.segment, 0).unwrap().1, "the inputs keep a dictionary");
+    }
+    let clean = run(&c, 1, |l| 2 * l, None);
+    assert!(clean.violations.is_empty(), "{:#?}", clean.violations);
+    bitbm25::negative::drop("E7 payload");
+    let r = run(&c, 1, |l| 2 * l, None);
+    bitbm25::negative::clear();
+    assert!(r.estimate < clean.estimate, "the payload term charges something here");
+    assert!(r.violations.iter().any(|v| v.contains("E7 columns")), "without the payload term: {:#?}", r.violations);
+}
+
+/// F8: the sizing arithmetic is checked: a thread count near `usize::MAX` (`batch_count`'s
+/// `8 * threads`, the per-thread terms) gives no estimate or a refusal, never a panic or a wrap.
+#[test]
+fn sizing_arithmetic_checked() {
+    let _g = serial();
+    let c = uniform(400, 2_000);
+    let mut bad = Vec::new();
+    for threads in [usize::MAX, usize::MAX / 8 + 1, 1 << 61] {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let m = merge_of(&c, threads);
+            let bound = m.prepare_bound();
+            let p = m.prepare().ok().map(|p| p.estimate());
+            (bound, p)
+        }));
+        match r {
+            Ok((bound, est)) => {
+                // whatever comes back must not be a wrapped small number
+                if bound.is_some_and(|b| b < 1 << 40) || est.flatten().is_some_and(|e| e < 1 << 40) {
+                    bad.push(format!("threads {threads}: bound {bound:?}, estimate {est:?}"));
+                }
+            }
+            Err(p) => bad.push(format!("threads {threads}: panicked: {:?}", p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())))),
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// C19 (F8): each term of a batch's bound carries weight: left out alone (a negative control),
+/// some batch of `all_sites` passes its bound and the merge is refused `merge-batch-bound`.
+#[test]
+fn batch_bound_terms_load_bearing() {
+    let _g = serial();
+    let c = all_sites();
+    let mut bad = Vec::new();
+    for term in ["C19 names", "C19 terms", "C19 postings", "C19 inline", "C19 positions", "C19 field vectors"] {
+        bitbm25::negative::drop(term);
+        let d = scratch("c19");
+        let r = merge_of(&c, 1).scratch(&d).prepare().and_then(|p| p.assemble().map(drop));
+        bitbm25::negative::clear();
+        match r {
+            Err(e) if refusal(&e) == Some("merge-batch-bound") => {}
+            other => bad.push(format!("without {term}: {:?}", other.map_err(|e| e.to_string()))),
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// C21 (F8): two position fields whose batch maxima fall in different batches (field 0's long
+/// positions early in its keys, field 1's late), so per-field reservations sized from one
+/// batch's total would fall short of another's.
+fn alternating_fields() -> MCase {
+    let mut s = Schema::new(SchemaId { base: 3016, paths: 0 }, vec![field(), field()], vec![]);
+    s.order_field = Some(0);
+    let row = |id: u64, _: &mut Rng| {
+        let a = words(40, |k| if k < 20 { format!("a{:02}", k % 4) } else { format!("b{k:02}x{id}") });
+        let b = words(40, |k| if k < 20 { format!("a{k:02}x{id}") } else { format!("z{:02}", k % 4) });
+        (vec![Some(a), Some(b)], vec![])
+    };
+    mcase("alternating_fields", vec![input(Some(&s), 0..3_000, 63, row).part, input(Some(&s), 3_000..6_000, 64, row).part], Some(s))
+}
+
+#[test]
+fn alternating_field_maxima_charged() {
+    let _g = serial();
+    let c = alternating_fields();
+    let mut bad = Vec::new();
+    for threads in [1, 4] {
+        let r = run(&c, threads, |l| 2 * l, None);
+        bad.extend(r.violations.into_iter().map(|v| format!("threads {threads}: {v}")));
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
 // ---- running one ----
 
 /// One prepared merge, measured: what it broke of R14's rules (empty: none), by site.

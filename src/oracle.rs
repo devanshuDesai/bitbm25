@@ -1041,9 +1041,10 @@ pub fn estimate_charges(p: &crate::PreparedMerge) -> Vec<(u8, &'static str, u64)
     p.charges().unwrap_or_default().into_iter().map(|(c, b)| (c as u8, c.name(), b)).collect()
 }
 
-/// A column's values encoding tag (`PLAIN_TAG`, `DICT_TAG`, ...), None for no such column.
-pub fn column_values_tag(seg: &crate::Segment, column: u16) -> Option<u16> {
-    seg.index().columns.get(column as usize).map(|c| c.tags()[1])
+/// A column's four section tags (`PLAIN_TAG`, `DICT_TAG`, ...) and whether it keeps a
+/// dictionary; None for no such column.
+pub fn column_encoding(seg: &crate::Segment, column: u16) -> Option<([u16; 4], bool)> {
+    seg.index().columns.get(column as usize).map(|c| (c.tags(), c.is_dict()))
 }
 
 pub const PLAIN_TAG: u16 = crate::column::PLAIN;

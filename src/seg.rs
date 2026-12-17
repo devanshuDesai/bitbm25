@@ -1833,8 +1833,14 @@ impl FieldCfg {
     }
 
     pub(crate) fn of(f: &crate::FieldSpec) -> FieldCfg {
-        let search_analyzer = f.search_analyzer.as_ref().map_or_else(String::new, |a| a.to_string());
-        FieldCfg { params: f.params, positions: f.positions, gaps: f.gaps, analyzer: f.analyzer.to_string(), search_analyzer }
+        // each text held at its length (a written `String` grows by doubling): what `texts_len`
+        // counts is what a merge's shape keeps (E8, F8)
+        let exact = |mut t: String| {
+            t.shrink_to_fit();
+            t
+        };
+        let search_analyzer = f.search_analyzer.as_ref().map_or_else(String::new, |a| exact(a.to_string()));
+        FieldCfg { params: f.params, positions: f.positions, gaps: f.gaps, analyzer: exact(f.analyzer.to_string()), search_analyzer }
     }
 
     /// The field-texts section: its analyzers' text forms, each a u32 length and bytes.

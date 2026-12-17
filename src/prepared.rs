@@ -119,12 +119,14 @@ struct BatchSize {
 impl BatchSize {
     /// R14's bound(b): everything `Encoded` owns for it.
     fn bound(&self) -> u64 {
-        self.names
-            + self.terms * std::mem::size_of::<(Meta, usize, usize)>() as u64
-            + 8 * self.post_words
-            + 4 * self.inline
-            + 8 * self.pos_words
-            + self.max_field.map_or(0, |f| (f as u64 + 1) * std::mem::size_of::<Vec<u64>>() as u64)
+        // each term can be left out alone by a negative control (C19, F8)
+        let k = |name: &str, b: u64| if crate::kept(name) { b } else { 0 };
+        k("C19 names", self.names)
+            + k("C19 terms", self.terms * std::mem::size_of::<(Meta, usize, usize)>() as u64)
+            + k("C19 postings", 8 * self.post_words)
+            + k("C19 inline", 4 * self.inline)
+            + k("C19 positions", 8 * self.pos_words)
+            + k("C19 field vectors", self.max_field.map_or(0, |f| (f as u64 + 1) * std::mem::size_of::<Vec<u64>>() as u64))
     }
 }
 
@@ -337,9 +339,10 @@ fn batch_bound(msg: impl Into<String>) -> io::Error {
 }
 
 /// The batches `merged` cuts the terms into (R14 E8): max(8 × threads, input bytes / 16 MiB).
-fn batch_count(segs: &[SegView], threads: usize) -> usize {
-    let input: u64 = segs.iter().map(|s| s.0.section_bytes() as u64).sum();
-    (8 * threads as u64).max(input / crate::MERGE_BATCH) as usize
+/// None past what the arithmetic holds (F8: a thread count near `usize::MAX`).
+fn batch_count(segs: &[SegView], threads: usize) -> Option<usize> {
+    let input = segs.iter().try_fold(0u64, |a, s| a.checked_add(s.0.section_bytes() as u64))?;
+    usize::try_from(8u64.checked_mul(u64::try_from(threads).ok()?)?.max(input / crate::MERGE_BATCH)).ok()
 }
 
 /// Fields whose positions are packed (stored, so a batch may hold a positions vector for them).
@@ -356,7 +359,7 @@ pub(crate) fn sizing_bound(segs: &[SegView], schema: Option<&Schema>, threads: u
     let nf = schema.map_or_else(|| segs.first().map_or(0, |s| s.0.fields.len()), |s| s.fields.len()) as u64;
     let keys: Vec<u64> = segs.iter().map(|s| s.0.longest_key_bound() as u64).collect();
     let longest = keys.iter().max().copied().unwrap_or(0) + 2;
-    let batches = batch_count(segs, threads) as u64;
+    let batches = batch_count(segs, threads)? as u64;
     let npf = position_fields(segs, schema) as u64;
     let iters = keys.iter().try_fold(0u64, |a, &k| a.checked_add(seg::TERM_ITER_BYTES as u64 + k))?;
     let heads = n * std::mem::size_of::<Option<Meta>>() as u64;
@@ -364,7 +367,21 @@ pub(crate) fn sizing_bound(segs: &[SegView], schema: Option<&Schema>, threads: u
     let records = batches.checked_mul(std::mem::size_of::<BatchSize>() as u64 + 8 + npf * std::mem::size_of::<(u16, u64)>() as u64)?;
     let fields = nf * (std::mem::size_of::<seg::FieldShape>() as u64 + 3 * 8 + 4);
     let inputs = n * (8 + 1 + 8 + 16);
-    iters.checked_add(heads)?.checked_add(longest)?.checked_add(cuts)?.checked_add(records)?.checked_add(fields)?.checked_add(inputs)?.checked_add(4096)
+    // the shape: each field's settings as `shape` takes them (one built at a time to measure)
+    let texts = (0..nf as usize).map(|f| match segs.iter().find_map(|s| s.0.fields.get(f)) {
+        Some(fd) => seg::texts_len(&fd.cfg),
+        None => schema.map_or(0, |s| seg::texts_len(&seg::FieldCfg::of(&s.fields[f]))),
+    });
+    let nc = schema.map_or_else(|| segs.first().map_or(0, |s| s.0.columns.len()), |s| s.columns.len());
+    let shape = shape_bytes(texts, nc, segs.len());
+    iters.checked_add(heads)?.checked_add(longest)?.checked_add(cuts)?.checked_add(records)?.checked_add(fields)?.checked_add(inputs)?.checked_add(shape)?.checked_add(4096)
+}
+
+/// What `shape` allocates and assembly keeps (E8, E13; F8): each field's settings and texts, two
+/// flags a field, each column's spec (a range's boxed kind) and flag, a flag an input.
+fn shape_bytes(texts: impl Iterator<Item = usize>, nc: usize, n: usize) -> u64 {
+    let fields: u64 = texts.map(|t| (std::mem::size_of::<seg::FieldCfg>() + 2 + t) as u64).sum();
+    fields + (nc * (std::mem::size_of::<crate::ColumnSpec>() + std::mem::size_of::<crate::ColumnKind>() + 1)) as u64 + n as u64
 }
 
 /// The sizing pass (R14 item 1, C1): one walk over assembly's own output keys, cutting where
@@ -374,7 +391,8 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, stop: &dyn Fn
     if t.call() {
         return Err(interrupted());
     }
-    let shape = shape(segs, schema)?;
+    // the shape assembly keeps: its field settings (analyzer texts) and column specs (E8, F8)
+    let shape = charged!(Charge::E8Cuts, shape(segs, schema)?);
     site!(crate::prepared::Charge::E13Sizing);
     let n = segs.len();
     let mut live = 0usize;
@@ -418,7 +436,7 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, stop: &dyn Fn
         columns = columns.max(column::merge_column_bound(&shape.specs[c], &inputs, live, &kept, &mut tick)?);
     }
     // the cut table, as output keys: W0's, at the largest lexicon's group heads
-    let nbatches = batch_count(segs, threads);
+    let nbatches = batch_count(segs, threads).ok_or_else(|| bad_input("a merge's thread count is past what its batch count holds"))?;
     let mut cuts: Vec<Vec<u8>> = Vec::new();
     if let Some(s) = (0..n).max_by_key(|&s| segs[s].0.terms_count()) {
         let idx = segs[s].0;
@@ -635,7 +653,8 @@ impl PreparedMerge {
             + (s.pos_records.capacity() * std::mem::size_of::<(u16, u64)>()) as u64
             + 8 * s.bounds.capacity() as u64
             + nf * (std::mem::size_of::<seg::FieldShape>() as u64 + 8)
-            + 8 * n;
+            + 8 * n
+            + shape_bytes(s.fields.iter().map(|f| f.texts), s.shape.nc, s.shape.pre.len());
         let iter = |k: usize| seg::TERM_ITER_BYTES as u64 + k as u64 + std::mem::size_of::<Option<Meta>>() as u64;
         let e9 = threads.checked_mul(s.keys.iter().map(|&k| iter(k)).sum::<u64>() + 16)?;
         let runs = (s.n_max.div_ceil(TICK) + s.keys.len() + 1) as u64;

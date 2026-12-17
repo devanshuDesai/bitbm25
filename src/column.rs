@@ -654,7 +654,10 @@ pub(crate) fn write_dict<'e>(n: usize, entry: &dyn Fn(usize) -> io::Result<Cow<'
     for i in 0..n {
         let e = entry(i)?;
         if i % 16 == 0 {
-            idx.push(body as u64);
+            // the index is computed in the sizing pass only: the write pass (`w`) has it (F8)
+            if w.is_none() {
+                idx.push(body as u64);
+            }
             body_bytes(&mut w, &(e.len() as u32).to_le_bytes(), &mut body)?;
             body_bytes(&mut w, &e, &mut body)?;
         } else {
@@ -2087,6 +2090,18 @@ fn rebuilt_entry_bound(c: &ColumnData) -> usize {
     (0..blocks).map(|blk| if blk + 1 < blocks { at(blk + 1) } else { d.end - d.entries }.saturating_sub(at(blk))).max().unwrap_or(0).min(BIG_ENTRY)
 }
 
+/// What a numeric column's summary may keep owned of wide numerics (F8): its two kept values, a
+/// range's two bounds each, at most `MAX_WIDE_BYTES` apiece and never past the values section.
+fn wide_kept(kind: &ColumnKind, vals: usize) -> usize {
+    let wide = |k: &ColumnKind| matches!(k, ColumnKind::NumericAny | ColumnKind::Numeric { .. });
+    let n = match kind {
+        k if wide(k) => 2,
+        ColumnKind::Range(k) if wide(k) => 4,
+        _ => return 0,
+    };
+    (n * (crate::value::MAX_WIDE_BYTES + 4)).min(n * vals)
+}
+
 /// R14 class E7 for one column of a prepared merge (C20): the most `merge_column_with` in exact
 /// mode allocates for these inputs, whose rows `live(s, r)` says are kept, over `live` output
 /// rows. Every term is a site of that function: the four write buffers; the two plans' block
@@ -2127,7 +2142,8 @@ pub(crate) fn merge_column_bound(spec: &ColumnSpec, inputs: &[Option<&ColumnData
     let mut b = 4 * (MERGE_BUFFER + std::mem::size_of::<FileSink>() + 256) // the four sinks and their paths
         + (elements.div_ceil(64) + (live + 1).div_ceil(64) + 2) * stat // the plans
         + 8 * live.div_ceil(64) // an array's NULL rows
-        + widest * std::mem::size_of::<Value>() + (widest * payload).min(vals) + 4 * payload; // a row, its summary
+        + widest * std::mem::size_of::<Value>() + (widest * payload).min(vals) + 4 * payload // a row, its summary
+        + wide_kept(&spec.kind, vals); // the summary's kept wide numerics, owned (F8)
     if keyword {
         let dict: usize = inputs.iter().flatten().filter_map(|c| c.code.as_ref().and_then(|k| k.dict)).map(|d| 8 * d.n.div_ceil(64) + 4 * d.n).sum();
         let entries: usize = inputs.iter().flatten().filter_map(|c| c.code.as_ref().and_then(|k| k.dict)).map(|d| d.n).sum::<usize>() + plain;
