@@ -289,7 +289,7 @@ mod bitbm25 {
     }
 
     /// A segment chain of `bytes` bytes written and published, and the entry for it.
-    fn publish(rel: &pgrx::PgRelation, bytes: usize, replace: Option<u64>) -> crate::page::manifest::SegmentEntry {
+    pub(crate) fn publish(rel: &pgrx::PgRelation, bytes: usize, replace: Option<u64>) -> crate::page::manifest::SegmentEntry {
         use std::io::Write;
         let id = crate::page::meta::new_chain_id(rel);
         let mut w = crate::page::chain::ChainWriter::new(rel, crate::page::stamp::Kind::Segment, id, crate::page::chain::WriteMode::Shared);
@@ -304,30 +304,51 @@ mod bitbm25 {
         seg
     }
 
-    /// The inserter's prepared merge of `index`, as Task 10's attempt will run it: planned under
-    /// `maintenance_work_mem` (`merge::plan`), then `merge_run` over the first admitted run, under
-    /// the merge lock (none with `bitbm25.test_skip_merge_lock`). Returns the outcome:
-    /// `deferred_planning`, `no_run`, or `merge_run`'s.
+    /// The merge lock for a test merge (none with `bitbm25.test_skip_merge_lock`).
+    fn test_merge_guard(rel: &pgrx::PgRelation) -> crate::merge::MergeGuard<'_> {
+        if crate::mutations::TEST_SKIP_MERGE_LOCK.get() {
+            crate::mutations::mark("bitbm25-mutation:test_skip_merge_lock");
+            crate::merge::MergeGuard::bypassed(rel)
+        } else {
+            crate::merge::merge_lock(rel, true).expect("waited for")
+        }
+    }
+
+    /// The inserter's prepared merge of the segments of chains `inputs` (M12, F2), from verified
+    /// mappings, admitted under `budget` with `output_limit` as its cap, then `merge_run` (Task
+    /// 9's test-only bridge), under the merge lock (none with `bitbm25.test_skip_merge_lock`).
+    /// With `stale_exclusions` the inputs name exclusions that aren't theirs, so the swap refuses
+    /// it (R8). Returns the outcome (`merged`, `no_run` when the admission refused it,
+    /// `deferred_planning`, `output_over_cap`, `refused`), the chain ids and claimed pages it took,
+    /// the run's whole estimate (engine + AM + the bridge's buffer) and the attempt scope's heap
+    /// peak (C17).
     #[pg_extern]
-    fn test_merge_run(index: pg_sys::Oid) -> String {
+    #[allow(clippy::type_complexity)]
+    fn test_merge_run(
+        index: pg_sys::Oid,
+        inputs: Vec<i64>,
+        stale_exclusions: bool,
+        budget: i64,
+        output_limit: i64,
+    ) -> TableIterator<'static, (name!(outcome, String), name!(chain_ids_taken, i64), name!(claims, i64), name!(estimate, i64), name!(heap_peak, i64))> {
         crate::mutations::require_superuser("test_merge_run");
         crate::mutations::mark("bitbm25-mutation:test_merge_run");
         let rel = open(index);
-        let guard = if crate::mutations::TEST_SKIP_MERGE_LOCK.get() {
-            crate::mutations::mark("bitbm25-mutation:test_skip_merge_lock");
-            crate::merge::MergeGuard::bypassed(&rel)
-        } else {
-            crate::merge::merge_lock(&rel, true).expect("waited for")
-        };
-        let meta = crate::page::meta::read_meta(&rel);
-        let desc = crate::descriptor::read_descriptor(&rel, &meta);
-        let entries = crate::page::manifest::read_manifest(&rel, &meta).segments;
-        match crate::merge::plan(&rel, &desc, meta.incarnation, &entries, meta.manifest.bytes, crate::merge::budget()) {
-            (crate::merge::Planned::Deferred(_), _) => "deferred_planning".into(),
-            (crate::merge::Planned::Runs { admitted: None, .. }, _) => "no_run".into(),
-            (crate::merge::Planned::Runs { admitted: Some((_, a)), .. }, Some(p)) => format!("{:?}", crate::merge::merge_run(&rel, &desc, p, &a, &guard)).to_lowercase(),
-            (crate::merge::Planned::Runs { .. }, None) => unreachable!("an admitted run is prepared"),
-        }
+        let guard = test_merge_guard(&rel);
+        let ids: Vec<u64> = inputs.iter().map(|&i| i as u64).collect();
+        let r = crate::merge::run_inputs(&rel, &ids, stale_exclusions, budget as u64, output_limit as u64, &guard);
+        drop(guard);
+        TableIterator::once((r.outcome.name().into(), r.taken.chain_ids as i64, r.taken.pages.len() as i64, r.estimate.min(i64::MAX as u64) as i64, r.heap_peak as i64))
+    }
+
+    /// The estimate of the inserter's merge of the segments of chains `inputs` (M12): the engine's
+    /// `prepare` from verified mappings and the AM terms at the insert cap, nothing admitted,
+    /// assembled, claimed or published.
+    #[pg_extern]
+    fn test_prepare_run(index: pg_sys::Oid, inputs: Vec<i64>) -> i64 {
+        let rel = open(index);
+        let ids: Vec<u64> = inputs.iter().map(|&i| i as u64).collect();
+        crate::merge::prepare_estimate(&rel, &ids).min(i64::MAX as u64) as i64
     }
 
     /// Puts a file at the cache path of `index`'s segment of chain `chain_id`, as a competing
@@ -348,6 +369,97 @@ mod bitbm25 {
         let tmp = path.with_extension("put");
         std::fs::write(&tmp, bytes.as_ref()).unwrap();
         std::fs::rename(&tmp, &path).unwrap();
+    }
+
+    /// The index's manifest entries, oldest first: chain id, exclusion chain id, rows, excluded
+    /// rows, bytes and pages (`first-last` runs).
+    #[pg_extern]
+    #[allow(clippy::type_complexity)]
+    fn test_manifest(index: pg_sys::Oid) -> TableIterator<'static, (name!(chain_id, i64), name!(exclusion_id, Option<i64>), name!(rows, i64), name!(excluded, i64), name!(bytes, i64), name!(pages, String))> {
+        let rel = open(index);
+        let m = crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel));
+        TableIterator::new(m.segments.into_iter().map(|e| (e.chain.chain_id as i64, e.exclusion.map(|c| c.chain_id as i64), e.rows as i64, e.excluded as i64, e.chain.bytes as i64, runs_text(&e.pages))))
+    }
+
+    /// The index's retired chains: the segment's chain id (0 for another kind), the horizon past
+    /// which they are recycled, and their pages.
+    #[pg_extern]
+    fn test_retired(index: pg_sys::Oid) -> TableIterator<'static, (name!(chain_id, i64), name!(horizon, i64), name!(pages, String))> {
+        let rel = open(index);
+        let m = crate::page::manifest::read_manifest(&rel, &crate::page::meta::read_meta(&rel));
+        TableIterator::new(m.retired.into_iter().map(|r| (r.cache.map_or(0, |c| c.0 as i64), r.horizon as i64, runs_text(&r.pages))))
+    }
+
+    fn runs_text(r: &crate::page::alloc::Runs) -> String {
+        r.runs().iter().map(|&(b, n)| format!("{b}-{}", b + n - 1)).collect::<Vec<_>>().join(",")
+    }
+
+    /// This backend's `SEGMENTS` slot for the chain: absent, unverified or verified, and its token.
+    #[pg_extern]
+    fn test_mapping_state(index: pg_sys::Oid, chain_id: i64) -> TableIterator<'static, (name!(state, String), name!(token, i64))> {
+        let rel = open(index);
+        let inc = crate::page::meta::read_meta(&rel).incarnation;
+        let (state, token) = match crate::view::slot_state(&rel, inc, chain_id as u64) {
+            None => ("absent", 0),
+            Some((false, t)) => ("unverified", t as i64),
+            Some((true, t)) => ("verified", t as i64),
+        };
+        TableIterator::once((state.to_string(), token))
+    }
+
+    /// Publishes `n` new number paths (`p0`, `p1`, ...) on the index's first jsonb column, each a
+    /// field and three columns, as rows with new keys would.
+    #[pg_extern]
+    fn test_widen_paths(index: pg_sys::Oid, n: i32) {
+        crate::mutations::require_superuser("test_widen_paths");
+        crate::mutations::mark("bitbm25-mutation:test_widen_paths");
+        let rel = open(index);
+        let desc = crate::descriptor::read_descriptor(&rel, &crate::page::meta::read_meta(&rel));
+        let column = *desc.base.json_columns.first().expect("a jsonb column");
+        let have = desc.paths.len();
+        let new: Vec<crate::descriptor::PathDesc> = (have..have + n as usize).map(|i| crate::descriptor::PathDesc { column, path: vec![format!("p{i}")], kind: crate::descriptor::JsonKind::Number }).collect();
+        crate::descriptor::extend(&rel, &new);
+    }
+
+    /// Writes a copy of the cache file of `index`'s segment of chain `chain_id` beside it with one
+    /// payload byte changed at `offset` (its header intact), or with the row whose stored id is
+    /// `id_of_row` storing `new_id` instead, and renames it over the original: an atomic
+    /// replacement that never touches a live mapping (C13).
+    #[pg_extern]
+    fn test_replace_cache_file(index: pg_sys::Oid, chain_id: i64, offset: i64, id_of_row: Option<i64>, new_id: Option<i64>) {
+        crate::mutations::require_superuser("test_replace_cache_file");
+        crate::mutations::mark("bitbm25-mutation:test_replace_cache_file");
+        let rel = open(index);
+        let meta = crate::page::meta::read_meta(&rel);
+        let m = crate::page::manifest::read_manifest(&rel, &meta);
+        let e = m.segments.iter().find(|e| e.chain.chain_id == chain_id as u64).unwrap_or_else(|| panic!("no segment of chain {chain_id}"));
+        let path = crate::cache::segment_path(&rel, meta.incarnation, e);
+        let mut bytes = std::fs::read(&path).expect("the cache file reads");
+        match (id_of_row, new_id) {
+            (Some(row), Some(new)) => {
+                let seg = ::bitbm25::Segment::open(&path).expect("the cache file opens");
+                let (at, width) = ::bitbm25::oracle::stored_id_at(&seg, row as u64).unwrap_or_else(|| panic!("no row stores id {row}"));
+                drop(seg);
+                let new = (new as u64).to_le_bytes();
+                bytes[at as usize..at as usize + width].copy_from_slice(&new[..width]);
+            }
+            _ => bytes[offset as usize] ^= 0x5a,
+        }
+        let tmp = path.with_extension("replace");
+        std::fs::write(&tmp, &bytes).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+    }
+
+    /// Raises an engine error of `kind` (`out_of_memory`, `storage_full`) without a payload, as
+    /// the engine's allocation and disk failures come.
+    #[pg_extern]
+    fn test_raise_engine(kind: &str) {
+        let k = match kind {
+            "out_of_memory" => std::io::ErrorKind::OutOfMemory,
+            "storage_full" => std::io::ErrorKind::StorageFull,
+            _ => panic!("kind {kind}"),
+        };
+        crate::diag::raise_engine(std::io::Error::new(k, format!("an engine {kind}")), crate::diag::EngineAt::Other)
     }
 
     /// Asks for the merge lock while holding the structure lock (lock order's negative case:

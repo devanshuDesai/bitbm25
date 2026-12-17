@@ -430,11 +430,9 @@ fn raise_kind(e: io::Error, at: EngineAt) -> ! {
         io::ErrorKind::InvalidInput => Diag::new("invalid-input", PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE, msg).hint("Check the value the message names."),
         io::ErrorKind::Unsupported => Diag::new("query-unsupported", PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED, msg).hint("Rewrite the statement without the construct named."),
         io::ErrorKind::InvalidData => Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED, msg).hint("Run REINDEX INDEX on the index."),
-        io::ErrorKind::Interrupted => {
-            // SAFETY: raises the pending cancel or timeout, if any.
-            unsafe { pg_sys::ProcessInterrupts() };
-            Diag::new("query-canceled", PgSqlErrorCode::ERRCODE_QUERY_CANCELED, "canceling statement").hint("The statement was canceled; run it again.")
-        }
+        // an allocation the engine refused is PostgreSQL's `out of memory`, wherever it is raised (F12)
+        io::ErrorKind::OutOfMemory => out_of_memory(msg),
+        io::ErrorKind::Interrupted => canceled(),
         _ => raise_io("bitbm25 engine I/O", e),
     };
     match at {
@@ -660,6 +658,14 @@ pub(crate) fn catching<T>(f: impl FnOnce() -> T) -> Result<T, String> {
             _ => report.message().to_string(),
         }
     })
+}
+
+/// A stop the engine or a checksum reported (F7): the pending cancel or timeout raised as
+/// PostgreSQL's own error, else `query-canceled` (57014). Never taken for a finished check.
+pub(crate) fn canceled() -> ! {
+    // SAFETY: raises the pending cancel or timeout, if any.
+    unsafe { pg_sys::ProcessInterrupts() };
+    Diag::new("query-canceled", PgSqlErrorCode::ERRCODE_QUERY_CANCELED, "canceling statement").hint("The statement was canceled; run it again.").raise()
 }
 
 /// PostgreSQL's own `out of memory` (53200), as a failed palloc raises it, with `detail`.

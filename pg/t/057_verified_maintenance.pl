@@ -74,16 +74,19 @@ sub finish
 }
 
 # ---- (a) a competing destination
-two_segments('ta');
+# each case on its own two segments: a cleanup VACUUM reads (and so rebuilds) only the files of a
+# run it merges, just before merging it (the merged inputs' files stay until they are recycled)
 for my $valid (0, 1)
 {
 	my $case = $valid ? '(a) positive control' : '(a)';
-	my ($s1) = files('ta');
+	my $ta = "ta$valid";
+	two_segments($ta);
+	my ($s1) = files($ta);
 	my $chain = chain_of($s1);
 	unlink $s1 or die "no cache file $s1";
 	my $log = -s $node->logfile;
-	my $vac = parked_vacuum('ta', 'bitbm25-cache-build-after-copy');
-	$sql->("SELECT bitbm25.test_put_cache_file('ta_idx'::regclass, $chain, " . ($valid ? 'true' : 'false') . ")");
+	my $vac = parked_vacuum($ta, 'bitbm25-cache-build-after-copy');
+	$sql->("SELECT bitbm25.test_put_cache_file('${ta}_idx'::regclass, $chain, " . ($valid ? 'true' : 'false') . ")");
 	my $ino = (stat $s1)[1];
 	$resume->('bitbm25-cache-build-after-copy');
 	finish($vac);
@@ -97,9 +100,10 @@ for my $valid (0, 1)
 		ok($node->log_contains(qr/cache file \S*$chain-\S* whose bytes differ.*cache-file-mismatch/, $log), "$case: the mismatch is logged, naming the file");
 		isnt((stat $s1)[1], $ino, "$case: the verified file replaced it");
 	}
-	is($count->('ta', 'x17'), $heap->('ta', 'x17'), "$case: a fresh session answers as the heap does");
-	is($count->('ta', 'w3'), $heap->('ta', 'w3'), "$case: and for a term in every segment");
-	$sql->("SELECT bitbm25.verify('ta_idx'::regclass)");
+	is($sql->("SELECT bitbm25.test_segments('${ta}_idx'::regclass)"), 1, "$case: the run was merged");
+	is($count->($ta, 'x17'), $heap->($ta, 'x17'), "$case: a fresh session answers as the heap does");
+	is($count->($ta, 'w3'), $heap->($ta, 'w3'), "$case: and for a term in every segment");
+	$sql->("SELECT bitbm25.verify('${ta}_idx'::regclass)");
 }
 
 # ---- (c) the rebuild race in a bulk delete
@@ -127,12 +131,13 @@ two_segments('tf');
 	my %before = map { chain_of($_) => 1 } files('tf');
 	my $log = -s $node->logfile;
 	my $vac = parked_vacuum('tf', 'bitbm25-vacuum-merge-before-swap');
-	my $out = $sql->("SET bitbm25.test_skip_merge_lock = on; SELECT bitbm25.test_merge_run('tf_idx'::regclass)");
+	my $out = $sql->("SET bitbm25.test_skip_merge_lock = on; SELECT outcome FROM bitbm25.test_merge_run('tf_idx'::regclass, (SELECT array_agg(chain_id) FROM bitbm25.test_manifest('tf_idx'::regclass)), false, 1::int8 << 40, 1::int8 << 32)");
 	is($out, 'merged', '(f) the competing session merged first');
 	$resume->('bitbm25-vacuum-merge-before-swap');
 	finish($vac);
 	ok($node->log_contains(qr/a merge's swap was refused/, $log), '(f) VACUUM logs its refused swap');
 	my $segments = $sql->("SELECT bitbm25.test_segments('tf_idx'::regclass)");
+	is($segments, '1', '(f) the competing merge\'s output alone: the refused VACUUM merge left nothing');
 	# the inputs' files stay until their chains are recycled; VACUUM's refused output leaves none
 	# (and Task 9's merge_run writes none: Task 10's draft does)
 	my @new = grep { !$before{chain_of($_)} } files('tf');

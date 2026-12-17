@@ -306,6 +306,10 @@ pub(crate) enum PlanningRefused {
     ManifestTooLarge { manifest_bytes: u64 },
     /// (K_READ + K_PLAN) × E + FIXED_BYTES over the budget.
     OverBudget { need: Option<u64>, budget: u64 },
+    /// A3: planning's cost, the metadata the attempt's mappings hold and this file's header
+    /// (`Segment::metadata_bytes`, read from its bytes before anything is built), with
+    /// FIXED_BYTES, over the budget.
+    Header { chain_id: u64, need: Option<u64>, budget: u64 },
 }
 
 pub(crate) fn planning(manifest_bytes: u64, budget: u64) -> Result<(), PlanningRefused> {
@@ -343,9 +347,25 @@ pub(crate) struct Admission {
     inputs: Vec<MergeInput>,
 }
 
+/// Task 9's bridge: `merge_run` copies the assembled output into memory before W0's
+/// `write_exact` writes it, a buffer of up to the cap, charged with the run (F2). Task 10's
+/// streaming copy (`Writing::copy`, 1 MiB at a time) removes the term.
+const BRIDGE_OUTPUT: bool = true;
+
 impl Admission {
+    /// `new_mappings`: the metadata of the attempt's other new mappings (not the run's inputs,
+    /// which `inputs_metadata` counts whoever opened them).
     pub(crate) fn new(budget: u64, cap: u64, estimate: u64, inputs_metadata: u64, new_mappings: u64, inputs: Vec<MergeInput>) -> Admission {
         Admission { budget, cap, estimate, inputs_metadata, new_mappings, inputs }
+    }
+
+    /// The bridge's output buffer (at most the cap), while `merge_run` copies into memory.
+    fn bridge(&self) -> u64 {
+        if BRIDGE_OUTPUT {
+            self.cap
+        } else {
+            0
+        }
     }
 
     pub(crate) fn inputs(&self) -> &[MergeInput] {
@@ -358,12 +378,12 @@ impl Admission {
     }
 
     /// The check, at a manifest of `manifest_bytes` encoded bytes: Ok with the run's whole
-    /// estimate (engine + AM, without FIXED_BYTES).
+    /// estimate (engine + AM + the bridge's buffer, without FIXED_BYTES).
     pub(crate) fn check(&self, manifest_bytes: u64) -> Result<u64, Refused> {
         if manifest_bytes > INSERT_MANIFEST_BYTES {
             return Err(Refused::ManifestTooLarge { manifest_bytes });
         }
-        let need = am_bytes(self.inputs_metadata, self.new_mappings, manifest_bytes, self.cap).and_then(|a| a.checked_add(self.estimate));
+        let need = am_bytes(self.inputs_metadata, self.new_mappings, manifest_bytes, self.cap).and_then(|a| a.checked_add(self.estimate)).and_then(|n| n.checked_add(self.bridge()));
         match need {
             Some(n) if admits(n, self.budget) => Ok(n),
             _ => Err(Refused::OverBudget { need }),
@@ -430,11 +450,25 @@ impl Rejections {
         self.misses.remove(&(index, incarnation));
     }
 
-    /// Entries gone from the manifest drop their misses.
-    pub(crate) fn keep_misses(&mut self, index: pg_sys::Oid, incarnation: u64, live: &[SegmentEntry]) {
-        if let Some(m) = self.misses.get_mut(&(index, incarnation)) {
-            m.retain(|id| live.iter().any(|e| e.chain.chain_id == *id));
-        }
+    /// What `live` (the manifest at `incarnation`) no longer fixes goes (F5): a miss whose entry
+    /// left it, a refused run any of whose inputs (chain id and exclusion) left it, and every
+    /// rejection of the index's other incarnations. So `over` holds at most the runs the current
+    /// entries can form, however many flushes went by.
+    pub(crate) fn keep(&mut self, index: pg_sys::Oid, incarnation: u64, live: &[SegmentEntry]) {
+        let current: HashSet<(u64, u64)> = live.iter().map(|e| (e.chain.chain_id, e.exclusion.map_or(0, |c| c.chain_id))).collect();
+        let chains: HashSet<u64> = current.iter().map(|c| c.0).collect();
+        self.misses.retain(|k, m| {
+            m.retain(|id| k.0 != index || chains.contains(id));
+            k.0 != index || k.1 == incarnation
+        });
+        self.over.retain(|k, _| k.index != index || (k.incarnation == incarnation && k.inputs.iter().all(|i| current.contains(i))));
+    }
+
+    /// Keeps of `index`'s refused runs only those among `runs` (the candidates now): a run no
+    /// longer a candidate is never asked again until it is one, so `over` holds at most the
+    /// candidates' count, however many flushes went by (F5).
+    pub(crate) fn keep_runs(&mut self, index: pg_sys::Oid, runs: &HashSet<RejectionKey>) {
+        self.over.retain(|k, _| k.index != index || runs.contains(k));
     }
 
     pub(crate) fn over(&mut self, key: RejectionKey, estimate: u64, inputs_metadata: u64) {
@@ -461,13 +495,40 @@ thread_local! {
 
 // ---- planning an inserter's merge (the parts Task 9 owns; Task 10 adds the attempt) ----
 
+/// The inserter's cap (spec §4.3, R27, M22): min(4 × flush_bytes, max_merged_segment_size × 1024),
+/// in checked u64 bytes, computed once per attempt; a term that overflows limits nothing. It
+/// splits the candidates, bounds the examination (`examine_budget`), A5's page list and the
+/// output (`output_limit`); the scratch limit is twice it (`scratch_limit`).
+pub(crate) fn insert_cap(flush_bytes: u64, max_merged_kb: Option<u64>) -> u64 {
+    let four = flush_bytes.checked_mul(4).unwrap_or(u64::MAX);
+    max_merged_kb.and_then(|kb| kb.checked_mul(1024)).map_or(four, |m| m.min(four))
+}
+
+/// A prepared merge's scratch limit: twice the cap (checked; saturating at u64::MAX).
+pub(crate) fn scratch_limit(cap: u64) -> u64 {
+    cap.checked_mul(2).unwrap_or(u64::MAX)
+}
+
+/// The limit an attempt ran into (F5): planning stopped there, and the attempt is deferred, not
+/// `no_run` (Task 10's `deferred_planning`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Limit {
+    Probes,
+    Maps,
+    Prepares,
+    Examined,
+}
+
 /// What planning decided.
 #[derive(Debug)]
 pub(crate) enum Planned {
-    /// Planning itself refused (I39): nothing looked at, nothing prepared.
+    /// Planning itself refused (I39), or a header it would have built (A3): nothing prepared.
     Deferred(PlanningRefused),
-    /// Runs looked at; the first admitted (if any) with its admission and prepared merge.
-    Runs { runs: Vec<Run>, prepares: usize, admitted: Option<(usize, Admission)> },
+    /// The stop said stop; nothing unchecked is ever taken for verified (R31).
+    Interrupted,
+    /// Runs looked at; the first admitted (if any) with its admission and prepared merge. With
+    /// `limit` set and none admitted, the attempt stopped at that limit (deferred, not `no_run`).
+    Runs { runs: Vec<Run>, prepares: usize, admitted: Option<(usize, Admission)>, limit: Option<Limit> },
 }
 
 /// The engine's prepared merge of an admitted run, beside `Planned` (not Debug), with the scratch
@@ -477,133 +538,331 @@ pub(crate) struct Prepared {
     pub(crate) scratch: crate::build::TempDir,
 }
 
-/// Plans an inserter's merge of `entries` (the manifest at `manifest_bytes` encoded bytes) under
-/// `budget`: planning's own admission first (I39), then the candidates newest first; for each,
-/// the continuation, a map of every input that exists (no build; a miss is `NotCached`), the
-/// engine's lower bound, each input checksummed (R31; within `examine_budget`), then at most
-/// INSERT_PREPARE_LIMIT `prepare` calls, INSERT_PROBE_LIMIT probes and INSERT_MAP_LIMIT maps; the first run whose
-/// whole estimate is admitted is returned with its `Admission` (I37). Every run refused for
-/// budget is remembered (`Rejections::over`).
-pub(crate) fn plan(index: &PgRelation, desc: &Arc<Descriptor>, incarnation: u64, entries: &[SegmentEntry], manifest_bytes: u64, budget: u64) -> (Planned, Option<Prepared>) {
+/// Why examining stopped short of an answer.
+enum Halt {
+    Limit(Limit),
+    Deferred(PlanningRefused),
+    Stopped,
+}
+
+/// One entry examined: its verified mapping, the metadata it holds, and whether this attempt
+/// opened it.
+#[derive(Clone)]
+struct Held {
+    seg: bitbm25::Segment,
+    metadata: u64,
+    new: bool,
+}
+
+enum Examined {
+    Ready(Held),
+    /// No cache file to map (the inserter never builds one), or one whose header doesn't open.
+    Missing,
+    /// A file whose bytes are not its segment's: removed.
+    Damaged,
+}
+
+/// An attempt's planning state (R19's limits, R31's verification, A3's mappings).
+struct Examiner<'a> {
+    index: &'a PgRelation,
+    incarnation: u64,
+    budget: u64,
+    /// Planning's own cost at this manifest (A1, A2), admitted first.
+    planning: u64,
+    cap: u64,
+    stop: fn() -> bool,
+    probes: usize,
+    maps: usize,
+    examined: u64,
+    /// The metadata of the mappings this attempt opened and holds (A3).
+    held_new: u64,
+    seen: HashMap<usize, Held>,
+}
+
+impl Examiner<'_> {
+    /// `bytes` more examined (checksums and sizing reads), within twice the cap.
+    fn charge(&mut self, bytes: u64) -> Result<(), Halt> {
+        match self.examined.checked_add(bytes) {
+            Some(n) if n <= examine_budget(self.cap) => {
+                self.examined = n;
+                Ok(())
+            }
+            _ => Err(Halt::Limit(Limit::Examined)),
+        }
+    }
+
+    /// Entry `i`'s verified mapping (R31): this attempt's own, the backend's slot (checksummed
+    /// first if a query mapped it), or the file mapped, its header admitted from its bytes before
+    /// anything is built from them (A3), then checksummed. A checksum the stop cut short is never
+    /// taken for verified.
+    fn examine(&mut self, entries: &[SegmentEntry], i: usize) -> Result<Examined, Halt> {
+        if let Some(h) = self.seen.get(&i) {
+            return Ok(Examined::Ready(h.clone()));
+        }
+        let e = &entries[i];
+        let stop = self.stop;
+        if let Some((seg, verified, token)) = crate::view::slot_segment(self.index, self.incarnation, e.chain.chain_id) {
+            if !verified {
+                self.charge(e.chain.bytes)?;
+                match crate::cache::checksum_matches(&seg, e, &stop) {
+                    None => return Err(Halt::Stopped),
+                    Some(false) => {
+                        drop(seg);
+                        crate::view::drop_slot(self.index, self.incarnation, e.chain.chain_id);
+                        crate::cache::remove_damaged(self.index, self.incarnation, e);
+                        return Ok(Examined::Damaged);
+                    }
+                    Some(true) => crate::view::mark_verified(self.index, self.incarnation, e.chain.chain_id, token),
+                }
+            }
+            // held before this attempt: in its base, not its growth
+            let h = Held { metadata: seg.held_metadata_bytes().unwrap_or(0), seg, new: false };
+            self.seen.insert(i, h.clone());
+            return Ok(Examined::Ready(h));
+        }
+        if self.probes >= INSERT_PROBE_LIMIT {
+            return Err(Halt::Limit(Limit::Probes));
+        }
+        if self.maps >= INSERT_MAP_LIMIT {
+            return Err(Halt::Limit(Limit::Maps));
+        }
+        if self.examined.checked_add(e.chain.bytes).is_none_or(|n| n > examine_budget(self.cap)) {
+            return Err(Halt::Limit(Limit::Examined));
+        }
+        self.probes += 1;
+        let Some((bytes, file)) = crate::cache::map_raw(self.index, self.incarnation, e) else { return Ok(Examined::Missing) };
+        let Ok(metadata) = bitbm25::Segment::metadata_bytes((*bytes).as_ref()) else { return Ok(Examined::Missing) };
+        let need = self.planning.checked_add(self.held_new).and_then(|n| n.checked_add(metadata));
+        if !need.is_some_and(|n| admits(n, self.budget)) {
+            return Err(Halt::Deferred(PlanningRefused::Header { chain_id: e.chain.chain_id, need: need.and_then(|n| n.checked_add(FIXED_BYTES)), budget: self.budget }));
+        }
+        self.maps += 1;
+        let Ok(seg) = bitbm25::Segment::from_bytes(bytes) else { return Ok(Examined::Missing) };
+        self.charge(e.chain.bytes)?;
+        match crate::cache::checksum_matches(&seg, e, &stop) {
+            None => Err(Halt::Stopped),
+            Some(false) => {
+                drop(seg);
+                crate::cache::remove_damaged(self.index, self.incarnation, e);
+                Ok(Examined::Damaged)
+            }
+            Some(true) => {
+                crate::view::put_verified(self.index, self.incarnation, e, seg.clone(), file);
+                self.held_new = self.held_new.saturating_add(metadata);
+                let h = Held { seg, metadata, new: true };
+                self.seen.insert(i, h.clone());
+                Ok(Examined::Ready(h))
+            }
+        }
+    }
+
+    /// The merge groups (R19, F3): without `partition_by` one group, the entries with a
+    /// remembered miss its barriers; with it, each entry's group from its verified mapping's key
+    /// bounds (newest first, within the limits), as VACUUM's `merge_groups` does. An entry whose
+    /// bounds aren't known (a miss, a damaged file, or past a limit) is a barrier in every group,
+    /// so no run crosses it. A segment whose bounds tell no group stands alone.
+    fn groups(&mut self, entries: &[SegmentEntry], desc: &Descriptor, oid: pg_sys::Oid) -> Result<(Groups, Option<Limit>), Halt> {
+        let incarnation = self.incarnation;
+        let missed = |i: usize| REJECTIONS.with(|r| r.borrow().missed(oid, incarnation, entries[i].chain.chain_id));
+        let n = entries.len();
+        let Some(ranges) = &desc.ranges else {
+            let mut barriers = Vec::new();
+            for i in 0..n {
+                if i % 64 == 63 && (self.stop)() {
+                    return Err(Halt::Stopped);
+                }
+                if missed(i) {
+                    barriers.push(i);
+                }
+            }
+            return Ok((Groups { members: vec![(0..n).collect()], barriers }, None));
+        };
+        let cols = desc.key_columns();
+        let mut by: std::collections::BTreeMap<crate::descriptor::Group, Vec<usize>> = std::collections::BTreeMap::new();
+        let (mut alone, mut unknown, mut limit) = (Vec::new(), Vec::new(), None);
+        for (k, i) in (0..n).rev().enumerate() {
+            if k % 64 == 63 && (self.stop)() {
+                return Err(Halt::Stopped);
+            }
+            if limit.is_some() || missed(i) {
+                unknown.push(i);
+                continue;
+            }
+            match self.examine(entries, i) {
+                Ok(Examined::Ready(h)) => {
+                    let mut bounds = Vec::with_capacity(cols.len());
+                    for &c in &cols {
+                        match h.seg.column_bounds_with(c as u16, &self.stop) {
+                            Ok(b) => bounds.push(b),
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(Halt::Stopped),
+                            Err(e) => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
+                        }
+                    }
+                    match ranges.group(&bounds) {
+                        Some(g) => by.entry(g).or_default().push(i),
+                        None => alone.push(i),
+                    }
+                }
+                Ok(Examined::Missing | Examined::Damaged) => {
+                    REJECTIONS.with(|r| r.borrow_mut().miss(oid, incarnation, entries[i].chain.chain_id));
+                    unknown.push(i);
+                }
+                Err(Halt::Limit(l)) => {
+                    limit = Some(l);
+                    unknown.push(i);
+                }
+                Err(h) => return Err(h),
+            }
+        }
+        unknown.sort_unstable();
+        let members = by
+            .into_values()
+            .map(|mut m| {
+                m.extend(&unknown);
+                m.sort_unstable();
+                m
+            })
+            .chain(alone.into_iter().map(|i| vec![i]))
+            .collect();
+        Ok((Groups { members, barriers: unknown }, limit))
+    }
+}
+
+/// Plans an inserter's merge of `index` at `meta` under `budget`, `stop` polled throughout (Task
+/// 10 passes its held region's pending check):
+/// 1. planning's own cost at the encoded manifest's size is admitted before it is decoded (A1,
+///    A2; I39), then the manifest is read;
+/// 2. the backend's slots and rejections drop what no current entry holds (`cache::prune_slots`);
+/// 3. the merge groups (F3) and `candidates` under the insert cap (F4);
+/// 4. newest first: a run whose remembered refusal still refuses at this attempt's terms is left
+///    before anything is opened (F5); then each input's verified mapping (`Examiner::examine`:
+///    A3's header admission, R31's checksum), the engine's lower bound, the sizing read charged,
+///    and `prepare`, each admitted (R14); a refusal for budget is remembered.
+///
+/// The first run admitted is returned with its owned `Admission` (I37) and prepared merge. A
+/// limit reached first is `Planned::Runs { limit: Some(..) }` (deferred); every candidate looked
+/// at with none admitted (the wrap) clears the misses.
+pub(crate) fn plan(index: &PgRelation, desc: &Arc<Descriptor>, meta: &crate::page::meta::Meta, budget: u64, stop: fn() -> bool) -> (Planned, Option<Prepared>) {
+    let manifest_bytes = meta.manifest.bytes;
     if let Err(r) = planning(manifest_bytes, budget) {
         return (Planned::Deferred(r), None);
     }
+    let entries = crate::page::manifest::read_manifest(index, meta).segments;
+    let incarnation = meta.incarnation;
     let o = crate::options::from_relation(index);
-    let cap = o.max_merged_segment_kb.map(|kb| kb.saturating_mul(1024));
+    let cap = insert_cap(crate::options::flush_bytes(index), o.max_merged_segment_kb);
     let target = match (&desc.ranges, o.target_segment_count) {
         (None, Some(t)) => t as usize,
         _ => 0,
     };
     let oid = index.oid();
     let schema = desc.id();
-    REJECTIONS.with(|r| {
-        let mut r = r.borrow_mut();
-        r.planned(oid);
-        r.keep_misses(oid, incarnation, entries);
-    });
-    let barriers: Vec<usize> = (0..entries.len()).filter(|&i| REJECTIONS.with(|r| r.borrow().missed(oid, incarnation, entries[i].chain.chain_id))).collect();
-    let groups = Groups { members: vec![(0..entries.len()).collect()], barriers };
-    let mut runs = candidates(entries, &groups, cap, o.dead_percent_threshold, target, Who::Inserter);
-    let (mut prepares, mut probes, mut maps, mut examined) = (0, 0, 0, 0u64);
-    let mut wrapped = true;
-    'runs: for (k, run) in runs.iter_mut().enumerate() {
-        if run.rejected.is_some() {
+    REJECTIONS.with(|r| r.borrow_mut().planned(oid));
+    // C18: what the manifest no longer holds goes from the slots and the rejections
+    crate::cache::prune_slots(index, &entries);
+    let mut ex = Examiner { index, incarnation, budget, planning: (K_READ + K_PLAN).saturating_mul(manifest_bytes), cap, stop, probes: 0, maps: 0, examined: 0, held_new: 0, seen: HashMap::new() };
+    let (groups, mut limit) = match ex.groups(&entries, desc, oid) {
+        Ok(g) => g,
+        Err(Halt::Deferred(r)) => return (Planned::Deferred(r), None),
+        Err(Halt::Stopped) => return (Planned::Interrupted, None),
+        Err(Halt::Limit(_)) => unreachable!("grouping records its limit"),
+    };
+    let mut runs = candidates(&entries, &groups, Some(cap), o.dead_percent_threshold, target, Who::Inserter);
+    let keys: HashSet<RejectionKey> = runs.iter().map(|r| RejectionKey::of(oid, incarnation, &entries, r, schema)).collect();
+    REJECTIONS.with(|r| r.borrow_mut().keep_runs(oid, &keys));
+    drop(keys);
+    let mut prepares = 0;
+    'runs: for k in 0..runs.len() {
+        if k % 64 == 63 && stop() {
+            return (Planned::Interrupted, None);
+        }
+        if runs[k].rejected.is_some() || limit.is_some() {
             continue;
         }
-        let key = RejectionKey::of(oid, incarnation, entries, run, schema);
-        // the output's limit: the index's cap, or twice the inputs (past it the merge stops,
-        // `merge-scratch-limit`, never growing past what was admitted)
-        let cap_bytes = cap.unwrap_or(run.bytes.saturating_mul(2));
-        let mut segs = Vec::new();
-        for &i in &run.members {
-            if probes == INSERT_PROBE_LIMIT || maps == INSERT_MAP_LIMIT {
-                wrapped = false;
-                break 'runs;
-            }
-            probes += 1;
-            match crate::cache::map_existing(index, incarnation, &entries[i]) {
-                Some(s) => {
-                    maps += 1;
-                    segs.push(s);
-                }
-                None => {
-                    REJECTIONS.with(|r| r.borrow_mut().miss(oid, incarnation, entries[i].chain.chain_id));
-                    run.rejected = Some(Reason::NotCached);
-                    continue 'runs;
-                }
-            }
-        }
-        let metadata: u64 = segs.iter().map(|s| s.held_metadata_bytes().unwrap_or(u64::MAX)).fold(0u64, u64::saturating_add);
+        let run = runs[k].clone();
+        let key = RejectionKey::of(oid, incarnation, &entries, &run, schema);
         let inputs: Vec<MergeInput> = run.members.iter().map(|&i| MergeInput::of(&entries[i])).collect();
-        let admission = |estimate: u64| Admission::new(budget, cap_bytes, estimate, metadata, 0, inputs.clone());
-        // a remembered refusal is asked again with this attempt's terms, unprepared
-        if let Some((estimate, _)) = REJECTIONS.with(|r| r.borrow().remembered(&key)) {
-            if admission(estimate).check(manifest_bytes).is_err() {
-                run.rejected = Some(Reason::OverBudget);
+        // a remembered refusal, asked again with this attempt's terms before anything is opened
+        if let Some((estimate, metadata)) = REJECTIONS.with(|r| r.borrow().remembered(&key)) {
+            if Admission::new(budget, cap, estimate, metadata, ex.held_new, inputs.clone()).check(manifest_bytes).is_err() {
+                runs[k].rejected = Some(Reason::OverBudget);
                 continue;
             }
         }
-        let parts: Vec<bitbm25::Part> = segs.iter().map(|s| bitbm25::Part::new(s.clone(), None)).collect();
+        let mut held = Vec::with_capacity(run.members.len());
+        for &i in &run.members {
+            match ex.examine(&entries, i) {
+                Ok(Examined::Ready(h)) => held.push(h),
+                Ok(miss) => {
+                    REJECTIONS.with(|r| r.borrow_mut().miss(oid, incarnation, entries[i].chain.chain_id));
+                    runs[k].rejected = Some(if matches!(miss, Examined::Damaged) { Reason::Damaged } else { Reason::NotCached });
+                    continue 'runs;
+                }
+                Err(Halt::Limit(l)) => {
+                    limit = Some(l);
+                    continue 'runs;
+                }
+                Err(Halt::Deferred(r)) => return (Planned::Deferred(r), None),
+                Err(Halt::Stopped) => return (Planned::Interrupted, None),
+            }
+        }
+        let metadata = held.iter().map(|h| h.metadata).fold(0u64, u64::saturating_add);
+        let run_new = held.iter().filter(|h| h.new).map(|h| h.metadata).fold(0u64, u64::saturating_add);
+        let others = ex.held_new.saturating_sub(run_new);
+        let admission = |estimate: u64| Admission::new(budget, cap, estimate, metadata, others, inputs.clone());
+        let parts: Vec<bitbm25::Part> = held.iter().map(|h| bitbm25::Part::new(h.seg.clone(), None)).collect();
         let merge = || bitbm25::Merge::in_schema(crate::descriptor::engine_schema_of(desc), parts.clone()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         let bound = merge().prepare_bound().unwrap_or(u64::MAX);
         if admission(bound).check(manifest_bytes).is_err() {
             REJECTIONS.with(|r| r.borrow_mut().over(key, bound, metadata));
-            run.rejected = Some(Reason::OverBudget);
+            runs[k].rejected = Some(Reason::OverBudget);
             continue;
         }
-        // R31: the inputs are merged from mappings proved to hold their bytes, within the
-        // attempt's examine budget; a damaged file is removed (the inserter builds none)
-        for (s, &i) in segs.iter().zip(&run.members) {
-            examined = examined.saturating_add(entries[i].chain.bytes);
-            if examined > examine_budget(cap_bytes) {
-                wrapped = false;
-                break 'runs;
-            }
-            match crate::cache::checksum_matches(s, &entries[i], &crate::diag::engine_interrupt) {
-                Some(true) => {}
-                Some(false) => {
-                    crate::cache::remove_damaged(index, incarnation, &entries[i]);
-                    REJECTIONS.with(|r| r.borrow_mut().miss(oid, incarnation, entries[i].chain.chain_id));
-                    run.rejected = Some(Reason::Damaged);
-                    continue 'runs;
-                }
-                None => pgrx::check_for_interrupts(),
-            }
+        // the sizing pass reads the inputs' term dictionaries: charged at their bytes
+        if let Err(Halt::Limit(l)) = ex.charge(run.bytes) {
+            limit = Some(l);
+            continue;
         }
         if prepares == INSERT_PREPARE_LIMIT {
-            wrapped = false;
-            break;
+            limit = Some(Limit::Prepares);
+            continue;
         }
         prepares += 1;
         let scratch = crate::build::scratch_dir(
             // SAFETY: the index's catalog row.
             unsafe { (*(*index.as_ptr()).rd_rel).reltablespace },
         );
-        let prepared = merge().scratch(&scratch.0).interrupt(crate::diag::engine_interrupt).prepare().unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+        let prepared = match merge().scratch(&scratch.0).interrupt(stop).prepare() {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return (Planned::Interrupted, None),
+            Err(e) => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
+        };
         let estimate = prepared.estimate().unwrap_or(u64::MAX);
         let a = admission(estimate);
         if a.check(manifest_bytes).is_err() {
             REJECTIONS.with(|r| r.borrow_mut().over(key, estimate, metadata));
-            run.rejected = Some(Reason::OverBudget);
+            runs[k].rejected = Some(Reason::OverBudget);
             continue;
         }
         REJECTIONS.with(|r| r.borrow_mut().forget(&key));
-        return (Planned::Runs { runs: runs.clone(), prepares, admitted: Some((k, a)) }, Some(Prepared { merge: prepared, scratch }));
+        return (Planned::Runs { runs, prepares, admitted: Some((k, a)), limit: None }, Some(Prepared { merge: prepared, scratch }));
     }
-    if wrapped {
+    if limit.is_none() {
         // the wrap: every candidate looked at, so the misses are asked again next time
         REJECTIONS.with(|r| r.borrow_mut().clear_misses(oid, incarnation));
     }
-    (Planned::Runs { runs, prepares, admitted: None }, None)
+    (Planned::Runs { runs, prepares, admitted: None, limit }, None)
 }
 
-// ---- the prepared path ----
+// ---- the prepared path (test builds: Task 10's attempt replaces this bridge) ----
 
 /// What `merge_run` ended as (Task 10's attempt adds its other outcomes and counts each).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Merged,
-    /// Planning, or the second admission check, deferred the merge (I37, I39).
+    /// No run admitted, every candidate looked at.
+    NoRun,
+    /// Planning, a header, a limit, or a check before the swap deferred the merge (I37, I39).
     DeferredPlanning,
     /// The output passed the cap (`merge-scratch-limit`): nothing written.
     OutputOverCap,
@@ -611,41 +870,195 @@ pub(crate) enum Outcome {
     Refused,
 }
 
-/// The inserter's merge of an admitted run (P6: VACUUM keeps W0's unprepared entry): assembles
-/// the prepared merge into memory (its output limit the admission's cap), writes it through W0's
-/// `write_exact` (Task 10 claims exactly instead), then under the structure lock checks the
-/// admission again at the manifest's size then (I37) and publishes a `ReplaceSegments` of the
-/// admission's inputs, which the swap refuses if any changed (R8). A refusal at either check
-/// leaves the written pages unused and the index as it was.
-pub(crate) fn merge_run(index: &PgRelation, desc: &Arc<Descriptor>, prepared: Prepared, admission: &Admission, _guard: &MergeGuard) -> Outcome {
+impl Outcome {
+    /// Its name as Task 10's counters and the tests spell it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Outcome::Merged => "merged",
+            Outcome::NoRun => "no_run",
+            Outcome::DeferredPlanning => "deferred_planning",
+            Outcome::OutputOverCap => "output_over_cap",
+            Outcome::Refused => "refused",
+        }
+    }
+}
+
+/// What a merge took: chain ids, and its claims' pages.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Taken {
+    pub(crate) chain_ids: u64,
+    pub(crate) pages: crate::page::alloc::Runs,
+}
+
+/// How an assembly's failure ends: the output past its limit (`merge-scratch-limit`, by its
+/// refusal id) is `OutputOverCap`; anything else (a full disk, an allocation refused, a batch
+/// past its bound) is raised by kind (F12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AssembleFailure {
+    OverCap,
+    Raise,
+}
+
+pub(crate) fn assemble_failure(e: &std::io::Error) -> AssembleFailure {
+    match bitbm25::diagnostic(e) {
+        Some(bitbm25::Diagnostic::Refused { id, .. }) if *id == "merge-scratch-limit" => AssembleFailure::OverCap,
+        _ => AssembleFailure::Raise,
+    }
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+thread_local! {
+    /// Tests: run by `merge_run` after its output is written, before it takes the structure lock
+    /// (a manifest grown in between).
+    pub(crate) static BEFORE_SWAP: std::cell::Cell<Option<fn(&PgRelation)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The inserter's merge of an admitted run, in test builds only (P6: VACUUM keeps W0's unprepared
+/// entry; Task 10 replaces this bridge with `try_claim` and a streaming copy):
+/// 1. assembles the prepared merge, its output limit the admission's cap and its scratch limit
+///    twice that (`merge-scratch-limit` is `OutputOverCap`, nothing taken);
+/// 2. copies the output into memory, a buffer the admission charges (`Admission::bridge`);
+/// 3. checks the admission at the manifest's size before it takes a chain id or a claim (R14);
+/// 4. writes it through W0's `write_exact` (a chain id and a claim);
+/// 5. under the structure lock checks the admission again (I37): refused, the claim stays in this
+///    transaction's in-flight record for `ReclaimInFlight` (R7's `Released::Deferred`; Task 10's
+///    `alloc::release` returns it), and the manifest is not rewritten; else it publishes a
+///    `ReplaceSegments` of the admission's inputs, which the swap refuses if any changed (R8),
+///    its claim then published unused.
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn merge_run(index: &PgRelation, desc: &Arc<Descriptor>, prepared: Prepared, admission: &Admission, _guard: &MergeGuard) -> (Outcome, Taken) {
     let _ = desc;
     let raise = |e: std::io::Error| -> ! { crate::diag::raise_engine(e, crate::diag::EngineAt::Other) };
     let Prepared { merge: p, scratch: _scratch } = prepared;
-    let assembled = match p.output_limit(admission.cap()).assemble() {
+    let cap = admission.cap();
+    let assembled = match p.output_limit(cap).scratch_limit(scratch_limit(cap)).assemble() {
         Ok(a) => a,
-        Err(e) if e.kind() == std::io::ErrorKind::StorageFull => return Outcome::OutputOverCap,
-        Err(e) => raise(e),
+        Err(e) => match assemble_failure(&e) {
+            AssembleFailure::OverCap => return (Outcome::OutputOverCap, Taken::default()),
+            AssembleFailure::Raise => raise(e),
+        },
     };
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(assembled.len() as usize).unwrap_or_else(|_| crate::diag::out_of_memory(format!("bitbm25 index {}: a merge's output of {} bytes", index.name(), assembled.len())));
-    let info = assembled.info();
+    let info = assembled.info().clone();
     assembled.copy_to(&mut bytes, &crate::diag::engine_interrupt).unwrap_or_else(|e| raise(e));
+    drop(assembled);
+    if admission.check(crate::page::meta::read_meta(index).manifest.bytes).is_err() {
+        return (Outcome::DeferredPlanning, Taken::default());
+    }
     let (chain, crc, claim) = crate::page::chain::write_exact(index, crate::page::stamp::Kind::Segment, &bytes, || ());
+    drop(bytes);
+    let taken = Taken { chain_ids: 1, pages: claim.pages.clone() };
+    #[cfg(any(test, feature = "pg_test"))]
+    if let Some(f) = BEFORE_SWAP.with(|h| h.take()) {
+        f(index);
+    }
     let output = SegmentEntry { chain, rows: info.rows, format_version: info.format_version, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: claim.written() };
     let guard = crate::page::manifest::structure_lock(index, true).expect("waited for");
     let meta = crate::page::meta::read_meta(index);
-    let unused = |c: crate::page::alloc::Claim| crate::page::alloc::Claim { unused: c.pages.clone(), ..c };
     if admission.check(meta.manifest.bytes).is_err() {
-        // the second check refused: the written pages go back, nothing else changes
-        crate::page::manifest::swap(index, crate::page::manifest::Delta::ReplaceSegments { inputs: Vec::new(), output: None, claims: vec![unused(claim)] });
         drop(guard);
-        return Outcome::DeferredPlanning;
+        // R7's `Released::Deferred`: the claim stays in this transaction's in-flight record for
+        // `ReclaimInFlight`, the manifest untouched (Task 10: `alloc::release`)
+        return (Outcome::DeferredPlanning, taken);
     }
     let swapped = crate::page::manifest::swap(index, crate::page::manifest::Delta::ReplaceSegments { inputs: admission.inputs().to_vec(), output: Some(output), claims: vec![claim] });
     drop(guard);
-    if swapped.refused {
-        Outcome::Refused
-    } else {
-        Outcome::Merged
-    }
+    (if swapped.refused { Outcome::Refused } else { Outcome::Merged }, taken)
+}
+
+/// What `run_inputs` reports (`test_merge_run`'s columns).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+#[derive(Debug)]
+pub(crate) struct Report {
+    pub(crate) outcome: Outcome,
+    pub(crate) taken: Taken,
+    /// The run's whole estimate (engine + AM + the bridge's buffer), admitted or refused at.
+    pub(crate) estimate: u64,
+    /// The attempt scope's peak above its base (C17).
+    pub(crate) heap_peak: u64,
+}
+
+/// The entries of `chain_ids`, by manifest position.
+#[cfg(any(test, feature = "pg_test", feature = "injection_points", feature = "measure"))]
+fn positions_of(entries: &[SegmentEntry], chain_ids: &[u64]) -> Vec<usize> {
+    chain_ids.iter().map(|id| entries.iter().position(|e| e.chain.chain_id == *id).unwrap_or_else(|| panic!("no segment of chain {id}"))).collect()
+}
+
+/// Verified mappings of the entries at `members` and their prepared merge (M12): the engine's
+/// estimate and the AM terms at `cap` (the inputs' metadata included), nothing admitted,
+/// assembled, claimed or published.
+#[cfg(any(test, feature = "pg_test", feature = "injection_points", feature = "measure"))]
+fn prepare_members(index: &PgRelation, desc: &Arc<Descriptor>, meta: &crate::page::meta::Meta, entries: &[SegmentEntry], members: &[usize], cap: u64) -> (Prepared, u64, u64) {
+    let mut ex = Examiner { index, incarnation: meta.incarnation, budget: u64::MAX, planning: 0, cap: u64::MAX / 4, stop: crate::diag::engine_interrupt, probes: 0, maps: 0, examined: 0, held_new: 0, seen: HashMap::new() };
+    let held: Vec<Held> = members
+        .iter()
+        .map(|&i| match ex.examine(entries, i) {
+            Ok(Examined::Ready(h)) => h,
+            _ => panic!("segment {} has no verified cache file", entries[i].chain.chain_id),
+        })
+        .collect();
+    let metadata = held.iter().map(|h| h.metadata).sum::<u64>();
+    let parts: Vec<bitbm25::Part> = held.iter().map(|h| bitbm25::Part::new(h.seg.clone(), None)).collect();
+    // SAFETY: the index's catalog row.
+    let scratch = crate::build::scratch_dir(unsafe { (*(*index.as_ptr()).rd_rel).reltablespace });
+    let merge = bitbm25::Merge::in_schema(crate::descriptor::engine_schema_of(desc), parts).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+    let prepared = merge.scratch(&scratch.0).interrupt(crate::diag::engine_interrupt).prepare().unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+    let estimate = prepared.estimate().unwrap_or(u64::MAX);
+    let am = am_bytes(metadata, 0, meta.manifest.bytes, cap).unwrap_or(u64::MAX);
+    (Prepared { merge: prepared, scratch }, estimate, am)
+}
+
+/// `test_prepare_run` (M12): the run of `chain_ids`' estimate, engine and AM terms at the insert
+/// cap, prepared from verified mappings and nothing more.
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn prepare_estimate(index: &PgRelation, chain_ids: &[u64]) -> u64 {
+    let meta = crate::page::meta::read_meta(index);
+    let desc = crate::descriptor::read_descriptor(index, &meta);
+    let entries = crate::page::manifest::read_manifest(index, &meta).segments;
+    let o = crate::options::from_relation(index);
+    let cap = insert_cap(crate::options::flush_bytes(index), o.max_merged_segment_kb);
+    let (_, estimate, am) = prepare_members(index, &desc, &meta, &entries, &positions_of(&entries, chain_ids), cap);
+    estimate.saturating_add(am)
+}
+
+/// `test_merge_run`: the run of `chain_ids`, from verified mappings, admitted under `budget` with
+/// `output_limit` as its cap (refused: `NoRun`, nothing taken) and merged by `merge_run`; with
+/// `stale_exclusions` its inputs name exclusions that aren't theirs, so the swap refuses it (R8).
+/// The attempt scope opens first (C17).
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+pub(crate) fn run_inputs(index: &PgRelation, chain_ids: &[u64], stale_exclusions: bool, budget: u64, output_limit: u64, guard: &MergeGuard) -> Report {
+    let scope = crate::measure::AttemptScope::open();
+    let meta = crate::page::meta::read_meta(index);
+    let desc = crate::descriptor::read_descriptor(index, &meta);
+    let entries = crate::page::manifest::read_manifest(index, &meta).segments;
+    let members = positions_of(&entries, chain_ids);
+    let (prepared, engine, _) = prepare_members(index, &desc, &meta, &entries, &members, output_limit);
+    let metadata = members.iter().map(|&i| crate::view::slot_segment(index, meta.incarnation, entries[i].chain.chain_id).and_then(|s| s.0.held_metadata_bytes().ok()).unwrap_or(0)).sum::<u64>();
+    let inputs = members.iter().map(|&i| MergeInput { exclusion: if stale_exclusions { Some(u64::MAX) } else { entries[i].exclusion.map(|c| c.chain_id) }, ..MergeInput::of(&entries[i]) }).collect();
+    drop(entries);
+    let admission = Admission::new(budget, output_limit, engine, metadata, 0, inputs);
+    let (outcome, taken, estimate) = match admission.check(meta.manifest.bytes) {
+        Err(Refused::OverBudget { need }) => (Outcome::NoRun, Taken::default(), need.unwrap_or(u64::MAX)),
+        Err(Refused::ManifestTooLarge { .. }) => (Outcome::DeferredPlanning, Taken::default(), u64::MAX),
+        Ok(estimate) => {
+            let (o, t) = merge_run(index, &desc, prepared, &admission, guard);
+            (o, t, estimate)
+        }
+    };
+    Report { outcome, taken, estimate, heap_peak: scope.peak() as u64 }
+}
+
+/// The `terms=` line of the prepared merge of chains `chain_ids` (measure builds; C17, I38): the
+/// engine's estimate by class, then the AM terms at the insert cap.
+#[cfg(feature = "measure")]
+pub(crate) fn estimate_terms(index: &PgRelation, chain_ids: &[u64]) -> String {
+    let meta = crate::page::meta::read_meta(index);
+    let desc = crate::descriptor::read_descriptor(index, &meta);
+    let entries = crate::page::manifest::read_manifest(index, &meta).segments;
+    let o = crate::options::from_relation(index);
+    let cap = insert_cap(crate::options::flush_bytes(index), o.max_merged_segment_kb);
+    let (p, _, am) = prepare_members(index, &desc, &meta, &entries, &positions_of(&entries, chain_ids), cap);
+    let terms: Vec<String> = p.merge.estimate_terms().into_iter().map(|(c, b)| format!("{c}:{b}")).chain([format!("am:{am}")]).collect();
+    format!("terms={}", terms.join(","))
 }

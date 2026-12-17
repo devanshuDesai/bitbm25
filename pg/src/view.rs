@@ -29,6 +29,10 @@ struct Slot {
     seg: Segment,
     verified: bool,
     token: u64,
+    /// The mapped file's (device, inode) when it was mapped, and its path (measure builds: I18's
+    /// unlinked mappings).
+    #[cfg(feature = "measure")]
+    file: Option<(cache::FileId, std::path::PathBuf)>,
 }
 
 thread_local! {
@@ -426,23 +430,24 @@ pub(crate) fn open_verified(rel: &PgRelation, incarnation: u64, e: &SegmentEntry
     for round in 0..2 {
         let slot = SEGMENTS.with(|c| c.borrow().get(&k).cloned());
         let (seg, token) = match slot {
-            Some(s) if s.verified => return cache::Opened::Verified(cache::Verified { seg: s.seg, token: s.token }),
+            Some(s) if s.verified => return cache::Opened::Verified(cache::Verified::of(s.seg, e, s.token)),
             Some(s) => (s.seg, s.token),
             None => {
-                let s = cache::ensure(rel, incarnation, meta.blocks, false, e, how);
-                let t = put_slot(k, s.clone(), false);
+                let (s, built) = cache::ensure_built(rel, incarnation, meta.blocks, false, e, how);
+                let t = put_slot(k, s.clone(), built, cache::segment_path(rel, incarnation, e));
+                if built {
+                    // F6: the build's own CRC over the bytes it wrote (or its checksum of the
+                    // file it kept) verified this mapping
+                    return cache::Opened::Verified(cache::Verified::of(s, e, t));
+                }
                 (s, t)
             }
         };
         match cache::checksum_matches(&seg, e, stop) {
             None => return cache::Opened::Stopped,
             Some(true) => {
-                SEGMENTS.with(|c| {
-                    if let Some(s) = c.borrow_mut().get_mut(&k).filter(|s| s.token == token) {
-                        s.verified = true;
-                    }
-                });
-                return cache::Opened::Verified(cache::Verified { seg, token });
+                mark(k, token);
+                return cache::Opened::Verified(cache::Verified::of(seg, e, token));
             }
             Some(false) => {
                 drop(seg);
@@ -472,16 +477,71 @@ pub(crate) fn verified_part(rel: &PgRelation, incarnation: u64, e: &SegmentEntry
     }
 }
 
-/// The verified parts of a VACUUM's view, in place of its parts (R31), its stop the host's
-/// interrupt.
-pub(crate) fn verify_view(rel: &PgRelation, view: &mut View) {
-    for (i, e) in view.entries.iter().enumerate() {
-        match verified_part(rel, view.incarnation, e, Build::Alone, &crate::diag::engine_interrupt) {
-            Ok((_, part)) => view.parts[i] = part,
-            Err(cache::Opened::Stopped) => pgrx::check_for_interrupts(),
-            Err(_) => crate::diag::raise_io(&format!("verify the cache file of segment {}", e.chain.chain_id), std::io::Error::new(std::io::ErrorKind::InvalidData, "its bytes differ from the segment's after a rebuild")),
-        }
+/// Entry `e`'s verified part for a VACUUM (R31): built if missing or damaged (`Build::Alone`),
+/// its stop the host's interrupt. A stopped checksum raises the cancel (F7): nothing unchecked
+/// is ever used.
+pub(crate) fn vacuum_part(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Part {
+    match verified_part(rel, incarnation, e, Build::Alone, &crate::diag::engine_interrupt) {
+        Ok((_, part)) => part,
+        Err(cache::Opened::Stopped) => crate::diag::canceled(),
+        Err(_) => crate::diag::raise_io(&format!("verify the cache file of segment {}", e.chain.chain_id), std::io::Error::new(std::io::ErrorKind::InvalidData, "its bytes differ from the segment's after a rebuild")),
     }
+}
+
+/// Every part of a maintenance view (`open_for_maintenance`), each verified (`vacuum_part`).
+pub(crate) fn verify_view(rel: &PgRelation, view: &mut View) {
+    view.parts = view.entries.iter().map(|e| vacuum_part(rel, view.incarnation, e)).collect();
+}
+
+/// Marks the slot `k` verified if it still holds the mapping of `token`.
+fn mark(k: Key, token: u64) {
+    SEGMENTS.with(|c| {
+        if let Some(s) = c.borrow_mut().get_mut(&k).filter(|s| s.token == token) {
+            s.verified = true;
+        }
+    });
+}
+
+/// The slot of chain `chain_id`: its mapping, whether it is verified, and its token.
+pub(crate) fn slot_segment(rel: &PgRelation, incarnation: u64, chain_id: u64) -> Option<(Segment, bool, u64)> {
+    SEGMENTS.with(|c| c.borrow().get(&slot_key(rel, incarnation, chain_id)).map(|s| (s.seg.clone(), s.verified, s.token)))
+}
+
+/// Marks chain `chain_id`'s slot verified, if it still holds the mapping of `token`.
+pub(crate) fn mark_verified(rel: &PgRelation, incarnation: u64, chain_id: u64, token: u64) {
+    mark(slot_key(rel, incarnation, chain_id), token);
+}
+
+/// Drops chain `chain_id`'s slot (its mapping found damaged).
+pub(crate) fn drop_slot(rel: &PgRelation, incarnation: u64, chain_id: u64) {
+    SEGMENTS.with(|c| c.borrow_mut().remove(&slot_key(rel, incarnation, chain_id)));
+}
+
+/// Puts `seg`, verified against entry `e`, in its slot (the inserter's planning, which mapped its
+/// file itself: `file` that file's id), and returns its token.
+pub(crate) fn put_verified(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, seg: Segment, file: Option<cache::FileId>) -> u64 {
+    let k = slot_key(rel, incarnation, e.chain.chain_id);
+    let t = put_slot(k, seg, true, cache::segment_path(rel, incarnation, e));
+    #[cfg(feature = "measure")]
+    SEGMENTS.with(|c| {
+        if let (Some(s), Some(id)) = (c.borrow_mut().get_mut(&k), file) {
+            s.file = Some((id, cache::segment_path(rel, incarnation, e)));
+        }
+    });
+    #[cfg(not(feature = "measure"))]
+    let _ = file;
+    t
+}
+
+/// C18: drops `rel`'s SEGMENTS and EXCLUSIONS slots (at `incarnation`) whose chains `live` no
+/// longer holds, and every slot of its other incarnations.
+pub(crate) fn prune_slots_at(rel: &PgRelation, incarnation: u64, live: &[SegmentEntry]) {
+    // SAFETY: an open relation's locator.
+    let l = unsafe { (*rel.as_ptr()).rd_locator };
+    let live: std::collections::HashSet<u64> = live.iter().flat_map(|e| [Some(e.chain.chain_id), e.exclusion.map(|c| c.chain_id)]).flatten().collect();
+    let mine = |k: &Key| (k.0, k.1, k.2) == (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32());
+    SEGMENTS.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || (k.3 == incarnation && live.contains(&k.4))));
+    EXCLUSIONS.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || (k.3 == incarnation && live.contains(&k.4))));
 }
 
 /// This backend's slot key for chain `id` of `rel` at `incarnation`.
@@ -491,24 +551,43 @@ fn slot_key(rel: &PgRelation, incarnation: u64, id: u64) -> Key {
     (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), incarnation, id)
 }
 
-/// This backend's mappings of `rel`'s segments: how many, their bytes, and the Rust heap each
-/// retains (its header's metadata).
+/// This backend's slots of `rel` (C18): what `measure_mappings` reports.
 #[cfg(feature = "measure")]
-pub(crate) fn mappings(rel: &PgRelation) -> (usize, u64, u64) {
+pub(crate) struct Mappings {
+    /// SEGMENTS and EXCLUSIONS slots.
+    pub(crate) slots: usize,
+    /// Bytes the segment slots map.
+    pub(crate) mapped_bytes: u64,
+    /// Segment slots whose file, by its (device, inode) when mapped, is no longer the one at its
+    /// path (replaced or removed: I18), and their bytes.
+    pub(crate) unlinked: usize,
+    pub(crate) unlinked_bytes: u64,
+    /// The Rust heap the segment slots retain for their headers (opening's scratch apart).
+    pub(crate) metadata_bytes: u64,
+}
+
+#[cfg(feature = "measure")]
+pub(crate) fn mappings(rel: &PgRelation) -> Mappings {
     // SAFETY: an open relation's locator.
     let l = unsafe { (*rel.as_ptr()).rd_locator };
     let mine = |k: &Key| (k.0, k.1, k.2) == (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32());
+    let exclusions = EXCLUSIONS.with(|c| c.borrow().keys().filter(|k| mine(k)).count());
     SEGMENTS.with(|c| {
         let c = c.borrow();
         let slots: Vec<&Slot> = c.iter().filter(|(k, _)| mine(k)).map(|(_, s)| s).collect();
-        let mapped = slots.iter().map(|s| s.seg.serialized_len()).sum();
-        let meta = slots.iter().map(|s| s.seg.held_metadata_bytes().unwrap_or(0)).sum();
-        (slots.len(), mapped, meta)
+        let gone: Vec<&&Slot> = slots.iter().filter(|s| s.file.as_ref().is_some_and(|(id, path)| cache::path_id(path) != Some(*id))).collect();
+        Mappings {
+            slots: slots.len() + exclusions,
+            mapped_bytes: slots.iter().map(|s| s.seg.serialized_len()).sum(),
+            unlinked: gone.len(),
+            unlinked_bytes: gone.iter().map(|s| s.seg.serialized_len()).sum(),
+            metadata_bytes: slots.iter().map(|s| s.seg.retained_metadata_bytes().unwrap_or(0)).sum(),
+        }
     })
 }
 
 /// Tests: the slot of entry `e`: whether it is mapped, verified, and its token.
-#[cfg(any(test, feature = "pg_test"))]
+#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 pub(crate) fn slot_state(rel: &PgRelation, incarnation: u64, chain_id: u64) -> Option<(bool, u64)> {
     SEGMENTS.with(|c| c.borrow().get(&slot_key(rel, incarnation, chain_id)).map(|s| (s.verified, s.token)))
 }
@@ -651,11 +730,6 @@ pub(crate) fn open_view(rel: &PgRelation) -> View {
     open(rel, true, Build::WaitForBuilder)
 }
 
-/// The view a VACUUM opens: a cache file missing it builds itself, never waiting for another
-/// backend's build nor making one wait for its own (`Build::Alone`).
-pub(crate) fn open_view_for_vacuum(rel: &PgRelation) -> View {
-    open(rel, true, Build::Alone)
-}
 
 /// Whether `v` still reads as the index does: the metapage's incarnation, generation and pending
 /// list are as they were when `v` was opened (a rescan keeps its view while they are).
@@ -726,20 +800,36 @@ pub(crate) fn open_entries(rel: &PgRelation, capture: Capture, desc: Arc<Descrip
 fn segment_part(rel: &PgRelation, capture: &Capture, e: &SegmentEntry, key: &impl Fn(u64) -> Key, how: Build) -> Part {
     let blocks = capture.blocks;
     let seg = SEGMENTS.with(|c| c.borrow().get(&key(e.chain.chain_id)).map(|s| s.seg.clone())).unwrap_or_else(|| {
-        let s = cache::ensure(rel, capture.incarnation, blocks, capture.began_in_recovery, e, how);
-        put_slot(key(e.chain.chain_id), s.clone(), false);
+        let (s, built) = cache::ensure_built(rel, capture.incarnation, blocks, capture.began_in_recovery, e, how);
+        put_slot(key(e.chain.chain_id), s.clone(), built, cache::segment_path(rel, capture.incarnation, e));
         s
     });
     with_exclusion(rel, capture, e, key, seg)
 }
 
-/// Puts `seg` in its slot with a new token, and returns the token.
-fn put_slot(k: Key, seg: Segment, verified: bool) -> u64 {
+/// Puts `seg` (mapped from `path`) in its slot with a new token, and returns the token. Measure
+/// builds note the file's id at the path now (`mappings`' unlinked count).
+fn put_slot(k: Key, seg: Segment, verified: bool, path: std::path::PathBuf) -> u64 {
     let token = TOKENS.with(|t| {
         t.set(t.get() + 1);
         t.get()
     });
-    SEGMENTS.with(|c| c.borrow_mut().insert(k, Slot { seg, verified, token }));
+    #[cfg(feature = "measure")]
+    let file = cache::path_id(&path).map(|id| (id, path));
+    #[cfg(not(feature = "measure"))]
+    let _ = path;
+    SEGMENTS.with(|c| {
+        c.borrow_mut().insert(
+            k,
+            Slot {
+                seg,
+                verified,
+                token,
+                #[cfg(feature = "measure")]
+                file,
+            },
+        )
+    });
     token
 }
 
@@ -757,7 +847,20 @@ fn with_exclusion(rel: &PgRelation, capture: &Capture, e: &SegmentEntry, key: &i
     Part::new(seg, ex)
 }
 
+/// The view a VACUUM's maintenance reads (F6, Codex I1): the manifest's entries under the
+/// descriptor, with `open`'s housekeeping, but no part built and no pending rows: maintenance
+/// builds each part it uses from a verified mapping (`vacuum_part`, `verify_view`), so no
+/// exclusion is ever read against bytes not yet proved the segment's, and nothing it doesn't use
+/// is checksummed.
+pub(crate) fn open_for_maintenance(rel: &PgRelation) -> View {
+    open_parts(rel, false, None)
+}
+
 fn open(rel: &PgRelation, with_pending: bool, how: Build) -> View {
+    open_parts(rel, with_pending, Some(how))
+}
+
+fn open_parts(rel: &PgRelation, with_pending: bool, how: Option<Build>) -> View {
     let (meta, capture) = Capture::read(rel);
     let desc = crate::descriptor::read_descriptor(rel, &meta); // refuses another analysis version
     let m = read_manifest(rel, &meta);
@@ -767,12 +870,13 @@ fn open(rel: &PgRelation, with_pending: bool, how: Build) -> View {
     // SAFETY: an open relation's locator.
     let l = unsafe { (*rel.as_ptr()).rd_locator };
     let key = |id: u64| (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), meta.incarnation, id);
-    let parts: Vec<Part> = m.segments.iter().map(|e| segment_part(rel, &capture, e, &key, how)).collect();
+    let parts: Vec<Part> = match how {
+        Some(how) => m.segments.iter().map(|e| segment_part(rel, &capture, e, &key, how)).collect(),
+        None => Vec::new(),
+    };
     // forget what this index no longer uses
-    let live: std::collections::HashSet<u64> = m.segments.iter().flat_map(|e| [Some(e.chain.chain_id), e.exclusion.map(|c| c.chain_id)]).flatten().collect();
+    prune_slots_at(rel, meta.incarnation, &m.segments);
     let mine = |k: &Key| (k.0, k.1, k.2) == (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32());
-    SEGMENTS.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || (k.3 == meta.incarnation && live.contains(&k.4))));
-    EXCLUSIONS.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || (k.3 == meta.incarnation && live.contains(&k.4))));
     PENDING.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || k.3 == meta.incarnation));
     crate::scan::cost::forget_segments((l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32()), meta.incarnation, meta.generation);
     let options = from_relation(rel);

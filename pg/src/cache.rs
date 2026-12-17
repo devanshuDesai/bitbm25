@@ -307,12 +307,21 @@ impl<W: Write> Write for Crc<W> {
 #[derive(Clone)]
 pub(crate) struct Verified {
     pub(crate) seg: Segment,
+    /// The entry it was proved against (Task 10's attempt checks its inputs against them).
+    #[allow(dead_code)]
+    pub(crate) chain_id: u64,
+    #[allow(dead_code)]
+    pub(crate) header_crc: u32,
     pub(crate) token: u64,
 }
 
 // Task 10's attempt reads a verified input through these; until then only the tests do.
 #[cfg_attr(not(any(test, feature = "pg_test")), allow(dead_code))]
 impl Verified {
+    pub(crate) fn of(seg: Segment, e: &SegmentEntry, token: u64) -> Verified {
+        Verified { seg, chain_id: e.chain.chain_id, header_crc: e.header_crc, token }
+    }
+
     pub(crate) fn segment(&self) -> &Segment {
         &self.seg
     }
@@ -327,13 +336,25 @@ pub(crate) enum Opened {
     Verified(Verified),
     /// The file's bytes are not the segment's; it was removed (an inserter doesn't build).
     Damaged,
-    /// The stop said stop.
+    /// No cache file (the inserter's probe, which never builds; Task 10's attempt returns it).
+    #[allow(dead_code)]
+    Missing,
+    /// The stop said stop: nothing is taken for verified (F7).
     Stopped,
 }
 
-/// Whether `seg`'s bytes are entry `e`'s: Some(true) or Some(false), None if `stop` said stop.
-/// Any other failure to read the mapping is a mismatch.
+/// Whether `seg`'s bytes are entry `e`'s: Some(true) or Some(false), None if `stop` said stop
+/// (never a verified mapping: F7). Any other failure to read the mapping is a mismatch.
 pub(crate) fn checksum_matches(seg: &Segment, e: &SegmentEntry, stop: &dyn Fn() -> bool) -> Option<bool> {
+    CHECKSUMMED.fetch_add(e.chain.bytes, Relaxed);
+    #[cfg(feature = "diag_skip_input_crc")]
+    {
+        // the diagnostic build (never packaged): R31's input check compiled out, t/054's negative control
+        let _ = (seg, stop);
+        std::hint::black_box("bitbm25-mutation:diag_skip_input_crc");
+        return Some(true);
+    }
+    #[cfg(not(feature = "diag_skip_input_crc"))]
     match seg.checksum(stop) {
         Ok(got) => Some(got == (e.chain.bytes, e.header_crc)),
         Err(err) if err.kind() == io::ErrorKind::Interrupted => None,
@@ -341,14 +362,45 @@ pub(crate) fn checksum_matches(seg: &Segment, e: &SegmentEntry, stop: &dyn Fn() 
     }
 }
 
-/// Map probes this backend made (`map_existing` calls, misses included; R19).
+/// Bytes of mappings this backend checksummed against their entries (R31's cost).
+pub(crate) static CHECKSUMMED: AtomicU64 = AtomicU64::new(0);
+
+/// Map probes this backend made (`map_raw` calls, misses included; R19).
 pub(crate) static PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Entry `e`'s cache file mapped if it is there: never builds, never waits, never wipes; a file
-/// that doesn't open (missing, or a stamp or header mismatch) is None. Every call is one probe.
-pub(crate) fn map_existing(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Option<Segment> {
+/// A file's (device, inode), from the open file it was mapped from (I18's unlinked mappings).
+pub(crate) type FileId = (u64, u64);
+
+pub(crate) fn file_id(f: &File) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    f.metadata().ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// The (device, inode) at `path` now.
+#[cfg(feature = "measure")]
+pub(crate) fn path_id(path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Entry `e`'s cache file's bytes mapped, nothing built from them (A3: the caller admits the
+/// header `Segment::metadata_bytes` reads before `Segment::from_bytes` builds it), with the
+/// file's id: never builds, never waits, never wipes. Every call is one probe; a missing file or
+/// one that doesn't map is None.
+pub(crate) fn map_raw(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Option<(std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>, Option<FileId>)> {
     PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Segment::open(segment_path(rel, incarnation, e)).ok()
+    let f = File::open(segment_path(rel, incarnation, e)).ok()?;
+    let id = file_id(&f);
+    Segment::map_file(&f).ok().map(|b| (b, id))
+}
+
+/// C18: drops this index's SEGMENTS and EXCLUSIONS slots whose chains `live` (the manifest now)
+/// no longer holds, and the backend's rejections no entry of `live` fixes (`Rejections::keep`).
+/// Planner slots past the 8 indexes planned most recently go as `Rejections::planned` adds one.
+pub(crate) fn prune_slots(rel: &PgRelation, live: &[SegmentEntry]) {
+    let incarnation = read_meta(rel).incarnation;
+    crate::view::prune_slots_at(rel, incarnation, live);
+    crate::merge::REJECTIONS.with(|r| r.borrow_mut().keep(rel.oid(), incarnation, live));
 }
 
 /// Removes entry `e`'s cache file, found damaged, and logs `cache-file-mismatch` naming it.
@@ -390,6 +442,13 @@ pub(crate) enum Build {
 /// chain says is replay's reuse (40001) when recovery is in progress or `began_in_recovery` (the
 /// reading's capture began during it, R16), corruption otherwise.
 pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, how: Build) -> Segment {
+    ensure_built(rel, incarnation, blocks, began_in_recovery, e, how).0
+}
+
+/// `ensure`, and whether the mapping is one its own build verified (F6: the build's CRC over the
+/// bytes it wrote, or its checksum of a competitor's file it kept; `build`), which a VACUUM then
+/// needn't checksum again.
+pub(crate) fn ensure_built(rel: &PgRelation, incarnation: u64, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, how: Build) -> (Segment, bool) {
     register_events();
     check_stamp_file();
     let path = segment_path(rel, incarnation, e);
@@ -397,7 +456,7 @@ pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, blocks: u32, began_in_r
     let open = || Segment::open(&path).map_err(|err| vanished(&path, err));
     let mapped = |s: Segment| {
         MAPPED.fetch_add(1, Relaxed);
-        s
+        (s, false)
     };
     let mut last = None;
     for _ in 0..8 {
@@ -414,19 +473,19 @@ pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, blocks: u32, began_in_r
         let _builder = (how == Build::WaitForBuilder).then(|| Builder::lock(rel, e));
         match open() {
             Ok(s) => return mapped(s),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => last = Some(step("open", err)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) if err.raw_os_error().is_some() => fail("open", step("open", err)),
             Err(err) => {
-                pgrx::log!("bitbm25: rebuilding damaged cache file {}: {err}", path.display());
                 // (left in place: the build replaces it if it still finds it damaged, and uses a
                 // file another builder put there since)
-                last = Some(step("open", err));
+                pgrx::log!("bitbm25: rebuilding damaged cache file {}: {err}", path.display());
             }
         }
         match build(rel, blocks, began_in_recovery, e, &path) {
-            Ok(()) => {
+            Ok(v) => {
                 BUILT.fetch_add(1, Relaxed);
-                continue; // in place, its own or another builder's: open it
+                MAPPED.fetch_add(1, Relaxed);
+                return (v.seg, true); // the mapping of the file at the path, verified
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => last = Some(err),
             Err(err) => fail("build", err),
@@ -760,7 +819,7 @@ fn step(name: &str, e: io::Error) -> io::Error {
 /// `ensure` retries. A failed sync of a directory that is there leaves the file, which is safe to
 /// use (its bytes were synced before it was put in place: whole, or absent if the entry doesn't
 /// outlive a crash), and is raised.
-fn build(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, path: &Path) -> io::Result<()> {
+fn build(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, path: &Path) -> io::Result<Verified> {
     at("create the directory", fs::create_dir_all(path.parent().expect("a file in a directory")).map_err(|e| vanished(path, e)))?;
     // removed however the build ends (a cancel unwinds through here), unless it was renamed
     let (temp, file) = Temp::beside(path)?;
@@ -777,17 +836,18 @@ fn build(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntr
         return Err(io::Error::new(io::ErrorKind::InvalidData, "the pages' bytes differ from what was written"));
     }
     crate::inject::injection_point(c"bitbm25-cache-build-after-copy");
-    at("verify", at("map", Segment::open(tmp))?.verify())?;
+    let mine = at("map", Segment::open(tmp))?;
+    at("verify", mine.verify())?;
     let durable = permanent(rel);
     if durable {
         at("sync", sync_file(&file))?;
     }
     drop(file);
-    publish(temp, path, (e.chain.bytes, e.header_crc))?;
+    let seg = publish(temp, mine, path, (e.chain.bytes, e.header_crc))?;
     if durable {
         at("sync the directory", sync_dir(path.parent().expect("a file in a directory")))?;
     }
-    Ok(())
+    Ok(Verified::of(seg, e, 0))
 }
 
 /// Puts a build's finished, synced temporary file in place at `path` unless a file is there
@@ -805,21 +865,27 @@ fn build(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntr
 /// (`Segment::checksum`, its stop the host's interrupt every 1 MiB): equal, it is kept (the
 /// temporary file removed, so no unlinked copy is left to map); else the verified temporary file
 /// is renamed over it and `cache-file-mismatch` is logged. So the path holds verified bytes
-/// whenever this returns, and `ensure` maps the file there.
-fn publish(temp: Temp, path: &Path, expect: (u64, u32)) -> io::Result<()> {
+/// whenever this returns, and it returns their mapping (I18): `mine` (the temporary file's, its
+/// bytes the build's CRC checked) when it was placed or replaced a damaged file, else the
+/// competitor's just checksummed, `mine` dropped with its name.
+fn publish(temp: Temp, mine: Segment, path: &Path, expect: (u64, u32)) -> io::Result<Segment> {
     let tmp = &temp.0;
     if let Linked::Placed = waiting(Event::Sync, || link_into(tmp, path))? {
-        return Ok(()); // (the temporary name removed as `temp` drops)
+        return Ok(mine); // (the temporary name removed as `temp` drops; the inode is the path's)
     }
     match Segment::open(path).map_err(|err| vanished(path, err)) {
         Ok(theirs) => match theirs.checksum(&crate::diag::engine_interrupt) {
-            Ok(got) if got == expect => Ok(()),
+            Ok(got) if got == expect => {
+                CHECKSUMMED.fetch_add(expect.0, Relaxed);
+                Ok(theirs)
+            }
             Ok(_) => {
+                CHECKSUMMED.fetch_add(expect.0, Relaxed);
                 drop(theirs);
                 pgrx::log!("bitbm25: replacing the cache file {} whose bytes differ from its segment's (cache-file-mismatch)", path.display());
                 at("rename", waiting(Event::Sync, || rename_into(tmp, path)))?;
                 drop(temp.disarm());
-                Ok(())
+                Ok(mine)
             }
             Err(err) => Err(step("checksum", err)),
         },
@@ -827,7 +893,7 @@ fn publish(temp: Temp, path: &Path, expect: (u64, u32)) -> io::Result<()> {
         Err(_) => {
             at("rename", waiting(Event::Sync, || rename_into(tmp, path)))?; // damaged: replaced
             drop(temp.disarm());
-            Ok(())
+            Ok(mine)
         }
     }
 }

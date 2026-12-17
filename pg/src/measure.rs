@@ -76,11 +76,14 @@ pub(crate) fn flushed(d: Duration) {
 struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+/// The attempt scope's own peak (C17), apart from `measure_heap_scope`'s, which it never resets.
+static ATTEMPT_PEAK: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(not(test))]
 fn grew(n: usize) {
     let live = LIVE.fetch_add(n, Relaxed) + n;
     PEAK.fetch_max(live, Relaxed);
+    ATTEMPT_PEAK.fetch_max(live, Relaxed);
 }
 
 // SAFETY: forwards every call to System, counting sizes.
@@ -130,9 +133,11 @@ pub(crate) fn live_heap() -> usize {
     LIVE.load(Relaxed)
 }
 
-/// An attempt's heap peak over its phases (C17, I38): `open` starts it at what is live; `phase`
-/// starts the next phase at what is live then (after pruning frees what the last one held),
-/// keeping the peak the earlier phases reached above their own bases. `peak` is the largest.
+/// An attempt's heap peak over its phases (C17, I38), with its own base and peak
+/// (`ATTEMPT_PEAK`), never touching `measure_heap_scope`'s: `open` starts it at what is live;
+/// `pruned(freed)` lowers its base by only the bytes pruning freed of what was live before the
+/// attempt (so freed caches never credit the attempt) and starts its peak again, keeping the peak
+/// the earlier phases reached above their bases. `peak` is the largest.
 /// Task 10's attempt opens one; until then only the tests do.
 #[cfg_attr(not(any(test, feature = "pg_test")), allow(dead_code))]
 pub(crate) struct AttemptScope {
@@ -144,19 +149,19 @@ pub(crate) struct AttemptScope {
 impl AttemptScope {
     pub(crate) fn open() -> AttemptScope {
         let live = LIVE.load(Relaxed);
-        PEAK.store(live, Relaxed);
+        ATTEMPT_PEAK.store(live, Relaxed);
         AttemptScope { base: live, earlier: 0 }
     }
 
-    pub(crate) fn phase(&mut self) {
+    /// The next phase, after pruning freed `freed` bytes held before the attempt began.
+    pub(crate) fn pruned(&mut self, freed: usize) {
         self.earlier = self.peak();
-        let live = LIVE.load(Relaxed);
-        PEAK.store(live, Relaxed);
-        self.base = live;
+        self.base = self.base.saturating_sub(freed);
+        ATTEMPT_PEAK.store(LIVE.load(Relaxed), Relaxed);
     }
 
     pub(crate) fn peak(&self) -> usize {
-        let now = PEAK.load(Relaxed).max(LIVE.load(Relaxed)).saturating_sub(self.base);
+        let now = ATTEMPT_PEAK.load(Relaxed).max(LIVE.load(Relaxed)).saturating_sub(self.base);
         now.max(self.earlier)
     }
 }
@@ -340,14 +345,24 @@ mod bitbm25 {
         ))
     }
 
-    /// This backend's mappings of `index`'s segments (C18, I38): how many, their mapped bytes,
-    /// and the Rust heap they retain (`Segment::held_metadata_bytes`: what opening each one
-    /// allocated), apart.
+    /// This backend's slots of `index` (C18, I18, I38): its SEGMENTS and EXCLUSIONS slots, the
+    /// bytes the segment slots map, those whose file (by its device and inode when mapped) is no
+    /// longer the one at its path and their bytes, and the Rust heap the segment slots retain for
+    /// their headers (`Segment::retained_metadata_bytes`, opening's scratch apart).
     #[pg_extern(volatile, parallel_restricted)]
-    fn measure_mappings(index: PgRelation) -> TableIterator<'static, (name!(mappings, i64), name!(mapped_bytes, i64), name!(metadata_bytes, i64))> {
+    #[allow(clippy::type_complexity)]
+    fn measure_mappings(index: PgRelation) -> TableIterator<'static, (name!(slots, i64), name!(mapped_bytes, i64), name!(unlinked, i64), name!(unlinked_bytes, i64), name!(metadata_bytes, i64))> {
         let rel = crate::am::open_bitbm25_index(index.oid());
-        let (n, mapped, meta) = crate::view::mappings(&rel);
-        TableIterator::once((n as i64, mapped as i64, meta as i64))
+        let m = crate::view::mappings(&rel);
+        TableIterator::once((m.slots as i64, m.mapped_bytes as i64, m.unlinked as i64, m.unlinked_bytes as i64, m.metadata_bytes as i64))
+    }
+
+    /// The `terms=` line of the prepared merge of chains `inputs` of `index` (C17, I38): each
+    /// class of the engine's estimate with its bytes (`PreparedMerge::estimate_terms`).
+    #[pg_extern(volatile, parallel_unsafe)]
+    fn measure_estimate_terms(index: PgRelation, inputs: Vec<i64>) -> String {
+        let rel = crate::am::open_bitbm25_index(index.oid());
+        crate::merge::estimate_terms(&rel, &inputs.iter().map(|&i| i as u64).collect::<Vec<_>>())
     }
 
     /// This process's Rust heap: `open` starts a scope (its peak set to what is live) and returns

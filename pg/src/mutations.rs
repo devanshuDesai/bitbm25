@@ -36,6 +36,10 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_exclusion_swap",
     "bitbm25-mutation:test_merge_run",
     "bitbm25-mutation:test_put_cache_file",
+    "bitbm25-mutation:test_widen_paths",
+    "bitbm25-mutation:test_replace_cache_file",
+    // R30's diagnostic build (`diag_skip_input_crc`): R31's input check compiled out
+    "bitbm25-mutation:diag_skip_input_crc",
 ];
 
 /// Keeps `marker` in the code of the branch that calls this (R30: the optimizer may not drop the
