@@ -15,6 +15,7 @@ pub(crate) mod unicode;
 pub(crate) mod words;
 
 use std::collections::HashSet;
+use std::cell::Cell;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -145,6 +146,17 @@ impl Filters {
     }
 }
 
+thread_local! {
+    /// The thread's two term buffers, lent to each `Chain` while it runs, so analyzing a value
+    /// allocates none once they have grown (to at most `KEPT_BYTES` each: a longer term's buffer
+    /// is let go).
+    static BUFFERS: Cell<(String, String)> = const { Cell::new((String::new(), String::new())) };
+}
+
+/// The most bytes a buffer lent back to `BUFFERS` may hold: a few terms' worth, so a backend keeps
+/// at most 8 KiB for them.
+const KEPT_BYTES: usize = 4 << 10;
+
 /// One value's run through the filters: the pending position increment and reused buffers.
 pub(crate) struct Chain<'a, F> {
     f: &'a Filters,
@@ -165,7 +177,8 @@ impl<'a, F: FnMut(&str, Range<usize>, u32)> Chain<'a, F> {
     pub(crate) fn new(f: &'a Filters, out: F) -> Self {
         let plain = f.stem.is_none() && f.stops.is_empty() && !f.trim && f.accents != Accents::Ascii && !f.alnum_only && f.min_token == 0;
         let stemmer = f.stem.and_then(|i| lang::LANGUAGES[i].stem).map(lang::Stem::create);
-        Chain { f, stemmer, plain, inc: 1, group_open: false, group_emitted: false, buf: String::new(), tmp: String::new(), out }
+        let (buf, tmp) = BUFFERS.take();
+        Chain { f, stemmer, plain, inc: 1, group_open: false, group_emitted: false, buf, tmp, out }
     }
 
     /// Runs `word` (the bytes `span` of the value) through the filters and emits what is left. A
@@ -337,4 +350,16 @@ fn trimmed(trim: bool, word: &str, span: Range<usize>) -> Range<usize> {
     let lead = word.len() - word.trim_start_matches(char::is_whitespace).len();
     let kept = word.trim_matches(char::is_whitespace).len();
     span.start + lead..span.start + lead + kept
+}
+
+impl<F> Drop for Chain<'_, F> {
+    /// Lends the buffers back to the thread, unless one grew past `KEPT_BYTES`.
+    fn drop(&mut self) {
+        if self.buf.capacity().max(self.tmp.capacity()) <= KEPT_BYTES {
+            let (mut buf, mut tmp) = (std::mem::take(&mut self.buf), std::mem::take(&mut self.tmp));
+            buf.clear();
+            tmp.clear();
+            BUFFERS.set((buf, tmp));
+        }
+    }
 }
