@@ -999,41 +999,66 @@ fn analyze_or_check_decides_as_check_row() {
     let mut scratch = RowScratch::new();
     let (w50, w60, w101) = (words(50), words(60), words(101));
     let (eight, w101x) = ("abcdefgh ijklmnop", format!("{w101} x"));
-    // (row, the section's room, the row's own term bytes limit (0: none), fields tokenized)
-    let rows: [([Option<TextValue>; 2], usize, u64, u64); 9] = [
-        // kept
-        ([one(&w50), one(&w50)], usize::MAX, 0, 2),
-        // within the limits, not kept: its buffer fills
-        ([one(&w50), one(&w50)], 10, 0, 2),
-        // refused: field 0's positions (the last at 100)
-        ([one(&w101), None], usize::MAX, 0, 1),
-        // refused: the span total (120 of 100), whether or not the buffer filled first
-        ([one(&w60), one(&w60)], usize::MAX, 0, 2),
-        ([one(&w60), one(&w60)], 10, 0, 2),
-        // refused: field 1's positions once field 0 filled the buffer
-        ([one(&w50), one(&w101x)], 10, 0, 2),
-        ([None, one(&w101)], 0, 0, 1),
-        // a term past a section's own limit (the row's distinct term bytes, 16 of 10): the section
-        // ends, the row is checked on
-        ([one(eight), one(&w50)], usize::MAX, 10, 2),
-        ([one(eight), one(&w101)], usize::MAX, 10, 2),
+    // (row, the section's room, the row's own term bytes limit and the term limit (0: none),
+    // fields tokenized, what both paths make of it)
+    let rows: [([Option<TextValue>; 2], usize, (u64, usize), u64, &str); 11] = [
+        ([one(&w50), one(&w50)], usize::MAX, (0, 0), 2, "kept"),
+        // within the limits: its buffer fills
+        ([one(&w50), one(&w50)], 10, (0, 0), 2, "raw"),
+        // field 0's positions (the last at 100)
+        ([one(&w101), None], usize::MAX, (0, 0), 1, "refused"),
+        // the span total (120 of 100), whether or not the buffer filled first
+        ([one(&w60), one(&w60)], usize::MAX, (0, 0), 2, "refused"),
+        ([one(&w60), one(&w60)], 10, (0, 0), 2, "refused"),
+        // field 1's positions once field 0 filled the buffer
+        ([one(&w50), one(&w101x)], 10, (0, 0), 2, "refused"),
+        ([None, one(&w101)], 0, (0, 0), 1, "refused"),
+        // a limit only sections have ends the section, and the row is checked on: the row's
+        // distinct term bytes (16 of 10), or one term past the field's term limit (8 bytes of 4,
+        // the analyzer's own limit capped by hand, as no analyzer emits past its own)
+        ([one(eight), one(&w50)], usize::MAX, (10, 0), 2, "raw"),
+        ([one(eight), one(&w101)], usize::MAX, (10, 0), 2, "refused"),
+        ([one("abcdefgh x"), one(&w50)], usize::MAX, (0, 4), 2, "raw"),
+        ([one("abcdefgh"), one(&w101)], usize::MAX, (0, 4), 2, "refused"),
     ];
     oracle::set_position_limit(100);
-    for (i, (texts, room, term_bytes, fields)) in rows.iter().enumerate() {
+    for (i, (texts, room, (term_bytes, term_limit), fields, want)) in rows.iter().enumerate() {
         oracle::set_term_bytes_limit(*term_bytes);
+        oracle::set_term_limit(*term_limit);
         let mut out = BoundedBuf::new(*room);
         oracle::take_fields_tokenized();
         let r = ra.analyze_or_check(&mut scratch, texts, &mut out, &|| false);
         assert_eq!(oracle::take_fields_tokenized(), *fields, "row {i}: each field tokenized once");
         let checked = ra.check_row(&mut scratch, texts, &|| false);
         let full = analyze(&ra, &mut scratch, texts);
-        match (r, checked) {
-            (Ok(true), Ok(())) => assert!(out.into_inner() == full.unwrap(), "row {i}"),
-            (Ok(false), Ok(())) => assert!(out.is_empty() && full.map_or(true, |f| f.len() > *room), "row {i}"),
-            (Err(e), Err(c)) => assert_eq!((e.kind(), id_of(&e), e.to_string()), (c.kind(), id_of(&c), c.to_string()), "row {i}"),
+        let got = match (r, checked) {
+            (Ok(true), Ok(())) => {
+                assert!(out.into_inner() == full.unwrap(), "row {i}");
+                "kept"
+            }
+            (Ok(false), Ok(())) => {
+                assert!(out.is_empty(), "row {i}: {} bytes left", out.len());
+                // what `analyze_row` makes of it: a section past the room, or that limit's refusal
+                match full {
+                    Ok(f) => assert!(f.len() > *room, "row {i}"),
+                    Err(e) => {
+                        assert_eq!((e.kind(), id_of(&e)), INVALID, "row {i}: {e}");
+                        if *term_limit != 0 {
+                            assert!(e.to_string().contains("a term of 8 bytes where field 0's analyzer emits at most 4"), "row {i}: {e}");
+                        }
+                    }
+                }
+                "raw"
+            }
+            (Err(e), Err(c)) => {
+                assert_eq!((e.kind(), id_of(&e), e.to_string()), (c.kind(), id_of(&c), c.to_string()), "row {i}");
+                "refused"
+            }
             (r, c) => panic!("row {i}: {r:?} where check_row gives {c:?}"),
-        }
+        };
+        assert_eq!(got, *want, "row {i}");
     }
+    oracle::set_term_limit(0);
     oracle::set_term_bytes_limit(0);
     oracle::set_position_limit(0);
 }

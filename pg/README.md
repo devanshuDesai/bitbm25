@@ -210,7 +210,7 @@ Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
 | `b` | 0 to 1 | 0.75 |
 | `positions` | `true`, `false` (also per field, as an opclass parameter) | `false` |
 | `max_mutable_segment_size` | bytes, at least 131072 | 4194304 |
-| `pending_analyzed` | `true`: inserts store each row's analyzed terms in the pending list, so queries and flushes don't analyze it again; `false`: they store its text, except a row whose length doesn't bound its positions, stored analyzed (see "How it stores and maintains the index") (`ALTER INDEX ... SET` takes effect at the next insert, with no rebuild) | `false` |
+| `pending_analyzed` | `true`: inserts store each row's analyzed terms in the pending list, so queries and flushes don't analyze it again; `false`: they store its text, except a row whose length doesn't bound its positions, stored analyzed when its analyzed record fits (see "How it stores and maintains the index") (`ALTER INDEX ... SET` takes effect at the next insert, with no rebuild) | `false` |
 | `dead_percent_threshold` | 0 to 1 | 0.2 |
 | `engine_tuning` | the engine's build knobs, for experiments | empty |
 | `score_stop_words` | comma-separated terms `score(ctid, dense_ratio => ..)` leaves out (stored terms, never analyzed; `ALTER INDEX ... SET` takes effect without a rebuild) | none |
@@ -391,10 +391,11 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
   text, the analysis of the field it is on (about 8 bytes a term occurrence and 80 a distinct term,
   plus the term's bytes) and the record it writes (at most the record body's limit, below); an
   insert that doesn't, the text and the record. A backend keeps at most 1 MiB of the analysis's
-  buffers and 256 KiB of the record's between inserts. A record's body holds at most 2^31 - 1 bytes; a row whose record would be
-  longer is refused before anything of it is written (`pending-record-too-large`), and an
-  analyzed record can pass that where the row's text would not. Every read of a record checks it
-  whole, and a damaged one is refused as `index-corrupted`, never read past.
+  buffers and 256 KiB of the record's between inserts. A record's body holds at most 2^31 - 1 bytes;
+  a row whose record would be longer is refused before anything of it is written
+  (`pending-record-too-large`), and an analyzed record can pass that where the row's text would not.
+  Every read of a record checks it whole, and a damaged one is refused as `index-corrupted`, never
+  read past.
 - An insert checks a row against the builder's limits (positions in a field below 2^32 - 1, terms
   below 2^32) before writing it, so every pending row can be flushed. Upgrading from an earlier
   release: a row that release stored past those limits is refused wherever it is read (a query, a

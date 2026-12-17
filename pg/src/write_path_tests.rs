@@ -462,6 +462,47 @@ pub(crate) mod tests {
         set_limit(0);
     }
 
+    /// The record buffer's length-varint slot at its width edges: under body limits whose varint
+    /// takes 1, 2 and 3 bytes (the slot's width), sections either side of 128 and 16,384 bytes and
+    /// either side of the longest each limit holds, each record that fits read back as
+    /// `decode_rows` reads one (the section's length varint, the section, the values half, nothing
+    /// after), and every section that doesn't fit refused.
+    #[pg_test]
+    fn analyzed_record_slot_edges() {
+        use bitbm25::{BoundedBuf, Value};
+        let row = crate::row::OwnedRow { texts: Vec::new(), values: vec![Value::Int(7), Value::Null, Value::Bool(true)], impure: Vec::new(), new_paths: Vec::new() };
+        let mut values = BoundedBuf::new(usize::MAX);
+        row.encode_values(&mut values).unwrap();
+        let values = values.into_inner();
+        let varint_len = |n: usize| (1..).find(|&k| n < 1 << (7 * k)).unwrap();
+        // (slot, the varint's width) of each record read back
+        let mut read = std::collections::BTreeSet::new();
+        for (limit, slot) in [(127, 1), (128, 2), (16_383, 2), (16_384, 3), (2_097_151, 3)] {
+            let fits = |len: usize| varint_len(len) + len + values.len() <= limit;
+            let longest = (0..limit).rev().find(|&len| fits(len)).unwrap();
+            for len in [1, 127, 128, 16_383, 16_384, longest, longest + 1] {
+                let section: Vec<u8> = (0..len).map(|i| (i * 31 + len) as u8).collect();
+                let framed = crate::pending::frame_analyzed(&section, &row, limit);
+                if !fits(len) {
+                    assert!(framed.is_err(), "limit {limit}, a section of {len} bytes past the longest it holds, {longest}");
+                    continue;
+                }
+                let (buf, at, got) = framed.unwrap_or_else(|e| panic!("limit {limit}, a section of {len} bytes: {e}"));
+                let what = format!("limit {limit} (slot {slot}), a section of {len} bytes");
+                assert_eq!((got, at), (slot, slot - varint_len(len)), "{what}: the slot, and the record's start in the buffer");
+                let mut body = &buf[at + crate::pending::RECORD_HEAD..];
+                assert!(body.len() <= limit, "{what}: a body of {} bytes", body.len());
+                assert_eq!(crate::row::read_varint(&mut body), Some(len as u64), "{what}: the length varint");
+                let (s, rest) = body.split_at_checked(len).unwrap_or_else(|| panic!("{what}: the section cut short"));
+                assert!(s == section, "{what}: the section's bytes");
+                assert_eq!(rest, values, "{what}: the values half, nothing after");
+                read.insert((slot, varint_len(len)));
+            }
+        }
+        // each width the slot takes, and each width of varint within it
+        assert_eq!(read.into_iter().collect::<Vec<_>>(), [(1, 1), (2, 1), (2, 2), (3, 1), (3, 2), (3, 3)]);
+    }
+
     /// v(id, body, tags, nums, n) twice-indexed: v_raw raw, v_an pre-analyzed.
     fn value_twins() {
         Spi::run(&format!(

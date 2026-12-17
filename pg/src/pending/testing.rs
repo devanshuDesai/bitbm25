@@ -128,3 +128,26 @@ pub(crate) fn append_head(index: &PgRelation, len_field: u32, paths_field: u32, 
     crate::view::forget(index);
     after
 }
+
+/// A record's head bytes (tests).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) const RECORD_HEAD: usize = HEAD;
+
+/// An analyzed record of `row` around `section`, built as `append` builds one in the record
+/// buffer (`start_analyzed`, the section written in place within its room, `finish_analyzed`)
+/// under a body limit of `limit`: the buffer, where the record starts in it and the slot's width;
+/// or why there is none (tests: the length varint's slot at its width edges).
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn frame_analyzed(section: &[u8], row: &OwnedRow, limit: usize) -> Result<(Vec<u8>, usize, usize), String> {
+    let mut buf = Vec::new();
+    let values_len = row.values_len();
+    let slot = start_analyzed(&mut buf, limit);
+    let mut out = bitbm25::BoundedBuf::from_vec(buf, HEAD + slot + section_room(limit, values_len));
+    out.extend(section).map_err(|e| e.to_string())?;
+    let mut buf = out.into_inner();
+    match finish_analyzed(&mut buf, slot, row, values_len, limit) {
+        Ok(at) => Ok((buf, at, slot)),
+        Err(NoRecord::TooLarge(what)) => Err(what),
+        Err(NoRecord::Refused(e)) => Err(e.to_string()),
+    }
+}
