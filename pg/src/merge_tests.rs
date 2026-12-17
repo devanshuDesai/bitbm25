@@ -1215,4 +1215,40 @@ pub(crate) mod tests {
         let f = fields(&format!("SELECT bitbm25.test_widen_paths('wp_idx'::regclass, {})", crate::row::MAX_JSON_PATHS - 1));
         assert!(f[1].contains("test_widen_paths"), "{f:?}");
     }
+
+    /// A table `t` whose index has two int columns (`id`, `n`), 8 bytes a row each, and `n`
+    /// segments of `rows` rows (about 42 bytes a row).
+    fn columns_index(t: &str, n: usize, rows: usize) {
+        Spi::run(&format!("CREATE TABLE {t} (id serial, body text, n int8); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, id, n) WITH (max_mutable_segment_size = 67108864)")).unwrap();
+        for s in 0..n {
+            Spi::run(&format!("INSERT INTO {t} (body, n) SELECT 'w' || (i % 7) || ' s{s}', hashtext(i::text)::int8 * 1000003 FROM generate_series(1, {rows}) i")).unwrap();
+            flush_all(&format!("{t}_idx"));
+        }
+    }
+
+    /// The most scratch bytes held at once while `f` runs, above what was held when it began (the
+    /// engine's meter).
+    fn scratch_peak_after(f: impl FnOnce()) -> u64 {
+        bitbm25::take_scratch_peak();
+        let base = bitbm25::take_scratch_peak();
+        f();
+        bitbm25::take_scratch_peak() - base
+    }
+
+    /// Codex I6 (F12): the scratch limit, twice the cap, bounds a refused run's scratch apart from
+    /// the output limit: the column files (two int columns of 40,000 rows, over 1 MB) are written
+    /// before any output byte, so at a 16 KiB cap the scratch limit refuses the run within 32 KiB
+    /// of scratch, where the output limit alone lets every column file be written first.
+    #[pg_test]
+    fn scratch_limit_bounds_refused_run() {
+        columns_index("sc", 2, 20000);
+        let ids: Vec<String> = manifest_of("sc_idx").segments.iter().map(|e| e.chain.chain_id.to_string()).collect();
+        let cap: u64 = 16 << 10;
+        let mut outcome = String::new();
+        let peak = scratch_peak_after(|| {
+            outcome = Spi::get_one::<String>(&format!("SELECT outcome FROM bitbm25.test_merge_run('sc_idx'::regclass, ARRAY[{}]::int8[], false, 1::int8 << 40, {cap})", ids.join(","))).unwrap().unwrap();
+        });
+        assert_eq!(outcome, "output_over_cap");
+        assert!(peak <= scratch_limit(cap), "scratch peaked at {peak} bytes, past twice the cap ({})", scratch_limit(cap));
+    }
 }
