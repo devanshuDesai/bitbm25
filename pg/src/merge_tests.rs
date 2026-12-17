@@ -1145,4 +1145,32 @@ pub(crate) mod tests {
             assert_eq!(unlinked("m_idx"), (2, total), "{what} between mapping and recording");
         }
     }
+
+    /// Codex N8: `CHECKSUMMED` counts the bytes a checksum read: a stop at its first chunk adds
+    /// nothing, a stop after one chunk adds that chunk, and a whole checksum the mapping's length.
+    #[pg_test]
+    fn checksummed_counts_bytes_read() {
+        // 100,000 distinct 32-byte terms: a first segment of two chunks (1.26 MB)
+        Spi::run("CREATE TABLE ck (id serial, body text); CREATE INDEX ck_idx ON ck USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864, tokenizer = 'whitespace')").unwrap();
+        Spi::run("INSERT INTO ck (body) SELECT md5(i::text) || ' ' || md5((-i)::text) FROM generate_series(1, 50000) i").unwrap();
+        flush_all("ck_idx");
+        let rel = open_named("ck_idx");
+        let meta = meta_of("ck_idx");
+        let e = manifest_of("ck_idx").segments[0].clone();
+        assert!(e.chain.bytes > 1 << 20, "two chunks at least: {} bytes", e.chain.bytes);
+        let seg = crate::cache::ensure(&rel, meta.incarnation, meta.blocks, false, &e, Build::WaitForBuilder);
+        let read = |stop: &dyn Fn() -> bool| {
+            let before = checksummed();
+            let r = crate::cache::checksum_matches(&seg, &e, stop);
+            (r, checksummed() - before)
+        };
+        assert_eq!(read(&|| true), (None, 0), "stopped before its first chunk");
+        let calls = std::cell::Cell::new(0);
+        let second = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 1
+        };
+        assert_eq!(read(&second), (None, 1 << 20), "stopped after its first chunk");
+        assert_eq!(read(&|| false), (Some(true), e.chain.bytes), "read whole");
+    }
 }
