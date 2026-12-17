@@ -38,7 +38,7 @@ use std::sync::Arc;
 
 use memmap2::Mmap;
 
-use crate::bits::{self, Ef, NoStop, Packer, Ticker, TICK};
+use crate::bits::{self, Ef, Packer, Ticker, TICK};
 use crate::column::ColumnData;
 use crate::{as_bytes, bad_input, invalid, publish, replace_file, Analyzer, Arr, Buf, ColumnSpec, Params, PositionGaps, Schema, SchemaId, Stats, TextValue, Value};
 
@@ -221,7 +221,36 @@ fn pos_bits(tf: u32, width: u32) -> usize {
     }
 }
 
-/// Appends one posting's positions (ascending, each below `2^width`), reporting the positions to `t` first, at most `TICK` at a time; false if `t` said stop.
+/// Appends one posting's positions (ascending, each below `2^width`).
+fn write_pos(p: &mut Packer, positions: &[u32], width: u32) {
+    let tf = positions.len() as u32;
+    if tf == 1 {
+        return p.push(positions[0], width);
+    }
+    let l = width - tf.ilog2();
+    if l > 0 {
+        positions.iter().for_each(|&x| p.push(x & ((1 << l) - 1), l));
+    }
+    // each position's high part in unary: a zero per bucket passed, then a one
+    let zeros = |p: &mut Packer, mut n: u32| {
+        while n > 0 {
+            let k = n.min(32);
+            p.push(0, k);
+            n -= k;
+        }
+    };
+    let mut bucket = 0;
+    for &x in positions {
+        if bucket < x >> l {
+            zeros(p, (x >> l) - bucket);
+            bucket = x >> l;
+        }
+        p.push(1, 1);
+    }
+    zeros(p, (1u32 << (width - l)).saturating_sub(bucket)); // every bucket ends with a zero
+}
+
+/// `write_pos`, reporting the positions to `t` first, at most `TICK` at a time; false if `t` said stop.
 fn write_pos_ticked(p: &mut Packer, positions: &[u32], width: u32, t: &mut impl Ticker) -> bool {
     let tf = positions.len() as u32;
     if tf == 1 {
@@ -962,8 +991,139 @@ fn low_mask(ef: &Ef, first: usize, n: usize) -> u64 {
 }
 
 /// Appends a term's postings (`rows` ascending, a tf for each) to `post`; returns where they are.
+/// W0's encoder, its code unchanged (I27): `write_term_ticked` is the prepared merge's copy, which
+/// must write the same bytes (tests/merge_memory.rs compares every prepared output with W0's).
 fn write_term(rows: &[u32], tfs: &[u32], dl: &[u32], avgdl: f64, params: Params, post: &mut Vec<u64>) -> Meta {
-    write_term_ticked(rows, tfs, dl, avgdl, params, post, &mut NoStop).expect("NoStop never stops")
+    let n_rows = dl.len();
+    let df = rows.len();
+    let mut m = Meta { df: df as u32, ..Default::default() };
+    if df <= 2 {
+        for i in 0..df {
+            m.inline[i] = (rows[i], tfs[i]);
+        }
+        return m;
+    }
+    m.off = post.len() as u64;
+    let blocks = n_rows.div_ceil(64);
+
+    // A term in at least a quarter of the blocks keeps bounds (below). In at least half, its
+    // Elias-Fano samples every 8th block instead of every 64th bucket, since queries will look it up
+    // in most blocks they score.
+    let entries = 1 + rows.windows(2).filter(|w| w[0] >> SHIFT != w[1] >> SHIFT).count();
+    let summary = 4 * entries >= blocks;
+    if 2 * entries >= blocks {
+        m.kind |= DENSE;
+    }
+    let l = (n_rows / df).max(1).ilog2().max(SHIFT);
+    let s = ef_samples(m.kind & DENSE != 0, l);
+    let rank_words = blocks.div_ceil(8).div_ceil(2);
+    let n_groups = 1 + rows.windows(2).filter(|w| w[0] >> 3 != w[1] >> 3).count(); // 8-row groups with a row
+    let at_words = blocks.div_ceil(8) + 1; // two u32s for every 8th block, and for the end
+    let (bitmap, bytes) = (64 * (blocks + rank_words), 64 * (blocks.div_ceil(8) + at_words + n_groups.div_ceil(8) + 1));
+    // The two mask forms decode a block several times faster than Elias-Fano, so the smaller of
+    // them is taken when it costs at most 30% more.
+    if bitmap.min(bytes) * 10 > Ef::bits(df, n_rows, l, s) * 13 {
+        m.l = l as u8;
+        Ef::write(rows, n_rows, l, s, post);
+    } else if bitmap <= bytes {
+        m.kind |= FORM_BITMAP;
+        let at = post.len();
+        post.resize(at + blocks + rank_words, 0);
+        for &r in rows {
+            post[at + (r >> SHIFT) as usize] |= 1 << (r & 63);
+        }
+        let mut before = 0u64;
+        for g in 0..blocks.div_ceil(8) {
+            post[at + blocks + g / 2] |= before << (32 * (g % 2));
+            before += post[at + 8 * g..at + (8 * g + 8).min(blocks)].iter().map(|w| w.count_ones() as u64).sum::<u64>();
+        }
+    } else {
+        m.kind |= FORM_BYTES;
+        let present = post.len();
+        post.resize(present + blocks.div_ceil(8) + at_words + n_groups.div_ceil(8) + 1, 0); // a spare word: see Rows::Bytes
+        let at = present + blocks.div_ceil(8);
+        let groups = at + at_words;
+        let (mut n, mut last) = (0usize, NONE); // row bytes so far; the last group written
+        let mut sampled = 0; // blocks whose samples are written: (row bytes, rows) before every 8th
+        let mut sample = |post: &mut Vec<u64>, upto: usize, n: usize, i: usize| {
+            while sampled < upto {
+                if sampled % 8 == 0 {
+                    post[at + sampled / 8] = n as u64 | (i as u64) << 32;
+                }
+                sampled += 1;
+            }
+        };
+        for (i, &r) in rows.iter().enumerate() {
+            let b = (r >> SHIFT) as usize;
+            sample(post, b + 1, n, i);
+            if r >> 3 != last {
+                post[present + b / 8] |= 1 << (8 * (b % 8) as u32 + (r >> 3 & 7));
+                (n, last) = (n + 1, r >> 3);
+            }
+            post[groups + (n - 1) / 8] |= 1 << (8 * ((n - 1) % 8) as u32 + (r & 7));
+        }
+        sample(post, blocks, n, df);
+        post[at + blocks.div_ceil(8)] = n as u64 | (df as u64) << 32; // the totals
+    }
+
+    // Frequencies: nothing when all are 1, else the smaller of two-bit codes and bytes.
+    if tfs.iter().any(|&tf| tf != 1) {
+        let count = |min: u32| tfs.iter().filter(|&&tf| tf >= min).count();
+        let (n_esc, big_small, big_bytes) = (count(4), count(19), count(255));
+        let small = 2 * df + 32 * df.div_ceil(256) + 4 * n_esc + 64 * big_small;
+        let (kind, cap) = if small <= 8 * df + 64 * big_bytes { (TF_SMALL, 19) } else { (TF_BYTES, 255) };
+        m.kind |= kind;
+        let mut p = Packer::new(post);
+        if kind == TF_SMALL {
+            (m.n_esc, m.n_big) = (n_esc as u32, big_small as u32);
+            tfs.iter().for_each(|&tf| p.push(tf.min(4) - 1, 2));
+            let mut escapes = 0u32;
+            let rank: Vec<u32> = tfs
+                .chunks(256)
+                .map(|c| {
+                    let before = escapes;
+                    escapes += c.iter().filter(|&&tf| tf >= 4).count() as u32;
+                    before
+                })
+                .collect();
+            let mut p = Packer::new(post);
+            rank.iter().for_each(|&r| p.push(r, 32));
+            let mut p = Packer::new(post);
+            tfs.iter().filter(|&&tf| tf >= 4).for_each(|&tf| p.push((tf - 4).min(15), 4));
+        } else {
+            m.n_big = big_bytes as u32;
+            tfs.iter().for_each(|&tf| p.push(tf.min(255), 8));
+        }
+        post.extend(tfs.iter().enumerate().filter(|(_, &tf)| tf >= cap).map(|(i, &tf)| (i as u64) << 32 | tf as u64));
+    }
+
+    // Bounds: the largest tf_part of the term's rows, over all of them and, for terms in at least a
+    // quarter of the blocks, per block; for other Elias-Fano terms, per sampled stretch.
+    let at = post.len();
+    if summary {
+        m.kind |= BOUNDS;
+        post.resize(at + blocks.div_ceil(8), 0);
+    }
+    let stretches = stretches(m.kind, n_rows, m.l as u32);
+    let segs = post.len();
+    if let Some((n, _)) = stretches {
+        post.resize(segs + n.div_ceil(8), 0);
+    }
+    let put = |post: &mut Vec<u64>, at: usize, i: usize, byte: u8| {
+        let (w, o) = (at + i / 8, 8 * (i % 8));
+        post[w] = post[w] & !(255 << o) | (post[w] >> o & 255).max(byte as u64) << o;
+    };
+    for (&r, &tf) in rows.iter().zip(tfs) {
+        let byte = bound_byte(tf, dl[r as usize], avgdl, params);
+        m.top = m.top.max(byte);
+        if summary {
+            put(post, at, (r >> SHIFT) as usize, byte);
+        }
+        if let Some((_, shift)) = stretches {
+            put(post, segs, (r >> SHIFT >> shift) as usize, byte);
+        }
+    }
+    m
 }
 
 /// Calls `f` on `0..n` in pieces of at most `TICK`, each reported to `t` first; None if `t` said
@@ -1189,10 +1349,29 @@ fn stretches(kind: u8, n_rows: usize, l: u32) -> Option<(usize, u32)> {
     (n > 1).then_some((n, s + l - SHIFT))
 }
 
-/// Appends a term's positions (each posting's, back to back, in posting order) to `out`.
+/// Appends a term's positions (each posting's, back to back, in posting order) to `out`. W0's,
+/// unchanged (I27); `write_positions_ticked` is the prepared merge's copy.
 fn write_positions(rows: &[u32], tfs: &[u32], positions: &[u32], wid: &[u32], out: &mut Vec<u64>) {
-    let done = write_positions_ticked(rows, tfs, positions, wid, out, &mut NoStop);
-    debug_assert!(done, "NoStop never stops");
+    let chunks = out.len();
+    out.resize(chunks + rows.len().div_ceil(64), 0);
+    let (data, mut bits, mut at) = (out.len(), 0usize, 0usize); // first data word; bits written; positions consumed
+    for (c, (rows, tfs)) in rows.chunks(64).zip(tfs.chunks(64)).enumerate() {
+        // wide enough for any position in the chunk's widest row, and for Elias-Fano's split of
+        // its largest tf (equal positions can make a tf exceed the extent)
+        let longest = rows.iter().map(|&r| wid[r as usize]).max().expect("chunks are not empty");
+        let most = tfs.iter().max().expect("chunks are not empty");
+        let width = (32 - (longest.max(2) - 1).leading_zeros()).max(1).max(most.ilog2());
+        out[chunks + c] = bits as u64 | (width as u64) << 56;
+        for &tf in tfs {
+            // each posting starts where the last ended, so pack them one after another
+            out.truncate(data + bits.div_ceil(64));
+            let mut p = Packer::resume(out, data, bits);
+            write_pos(&mut p, &positions[at..at + tf as usize], width);
+            bits += pos_bits(tf, width);
+            at += tf as usize;
+        }
+    }
+    out.resize(data + bits.div_ceil(64), 0);
 }
 
 /// `write_positions`, reporting each posting's positions to `t` first, at most `TICK` at a time
