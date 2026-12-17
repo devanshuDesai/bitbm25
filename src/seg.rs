@@ -3106,18 +3106,18 @@ fn write_parts(w: &mut impl Write, parts: Vec<Part>) -> io::Result<()> {
 /// parameters.
 struct FieldEnc {
     params: Params,
-    avgdl: f64,          // of its non-NULL rows: what its bound bytes are computed under
-    dl: Arc<Vec<u32>>,   // per row
-    wid: Arc<Vec<u32>>,  // per row, the larger of its length and its positions' extent
+    avgdl: f64,     // of its non-NULL rows: what its bound bytes are computed under
+    dl: Arc<[u32]>, // per row
+    wid: Arc<[u32]>, // per row, the larger of its length and its positions' extent
     positions: bool,
 }
 
 /// What terms are encoded against: a segment's fields. Cheap to clone, so that several threads can
-/// encode terms for one assembler. Shared `Vec`s, so a prepared merge reserves each fallibly
-/// (F12) and nothing is copied into an `Arc`.
+/// encode terms for one assembler. Its arrays are allocated infallibly, as W0's always were
+/// (F20: an `Arc<Vec<u32>>` a field cost W0's merge 0.66% more instructions).
 #[derive(Clone)]
 pub(crate) struct Encoder {
-    fields: Arc<Vec<FieldEnc>>,
+    fields: Arc<[FieldEnc]>,
 }
 
 /// Terms an `Encoder` encoded, in ascending order, for an assembler to append. Offsets in their
@@ -3365,9 +3365,9 @@ pub(crate) fn header_bytes(fields: usize, columns: usize, sections: usize) -> us
 /// R14 E5: the assembler's shared arrays, each field's lengths and widths (`new_exact`), and
 /// their table.
 pub(crate) fn field_copies_bytes(fields: usize, live: usize) -> u64 {
-    // two shared `Vec<u32>` a field (lengths, widths), each its buffer and its `Arc`'s two
-    // counters beside the `Vec`; the fields' own `Vec`, and its `Arc`
-    (fields * (2 * (4 * live + 16 + std::mem::size_of::<Vec<u32>>()) + std::mem::size_of::<FieldEnc>()) + 16 + std::mem::size_of::<Vec<FieldEnc>>()) as u64
+    // two `Arc<[u32]>` a field (lengths, widths): the counts after the two counters, rounded up
+    // to the counters' alignment; the fields' `Arc<[FieldEnc]>` likewise
+    (fields * (2 * (4 * live + 16).next_multiple_of(8) + std::mem::size_of::<FieldEnc>()) + 16) as u64
 }
 
 /// R14 E4's per-field inputs' own table.
@@ -3648,39 +3648,44 @@ impl Assembler {
                 let avgdl = Stats::new(n, f.dl.iter().map(|&d| d as u64).sum(), f.cfg.params).avgdl;
                 let mut wid = f.dl.clone();
                 f.ext.iter().for_each(|&(r, e)| wid[r as usize] = wid[r as usize].max(e));
-                FieldEnc { params: f.cfg.params, avgdl, dl: Arc::new(f.dl.clone()), wid: Arc::new(wid), positions: f.cfg.positions }
+                FieldEnc { params: f.cfg.params, avgdl, dl: f.dl.clone().into(), wid: wid.into(), positions: f.cfg.positions }
             })
             .collect();
         let pos = inputs.iter().map(|f| f.cfg.positions.then(|| Words::Mem(Vec::new()))).collect();
-        let enc = Encoder { fields: Arc::new(fields) };
+        let enc = Encoder { fields: fields.into() };
         Assembler { order, meta, enc, inputs, columns, ids, post: Words::Mem(Vec::new()), pos, scratch: Encoded::default(), lex: LexWriter::default(), file: None }
     }
 
     /// `new` for a prepared merge (R14 E5, E12): each field's lengths and widths built straight
     /// into their shared arrays (no transient copies), the lexicon, its group heads and the last
     /// key reserved at the sizing pass's totals, and each field after the first's positions at
-    /// their words (field 0's, and the postings, go to files).
+    /// their words (field 0's, and the postings, go to files). E5's arrays are allocated
+    /// infallibly, as E7's columns are (F20); E12's are reserved fallibly (F12).
     pub(crate) fn new_exact(order: Order, meta: SegMeta, inputs: Vec<FieldInput>, columns: Vec<crate::column::Out>, ids: Vec<u64>, r: &AsmReserve) -> io::Result<Self> {
         let oom = |_| io::Error::new(io::ErrorKind::OutOfMemory, "a merge's assembler");
-        // each field's lengths and widths copied once into the encoder's shared arrays, every
-        // allocation fallible (F12)
-        let copy = |from: &[u32]| -> io::Result<Vec<u32>> {
-            let mut v = Vec::new();
-            v.try_reserve_exact(from.len()).map_err(oom)?;
-            v.extend_from_slice(from);
-            Ok(v)
+        let shared = |n: usize, at: &dyn Fn(usize) -> u32| -> Arc<[u32]> {
+            let mut a = Arc::<[u32]>::new_uninit_slice(n);
+            let slots = Arc::get_mut(&mut a).expect("just made");
+            for (i, s) in slots.iter_mut().enumerate() {
+                s.write(at(i));
+            }
+            // SAFETY: every slot was written above.
+            unsafe { a.assume_init() }
         };
-        let mut fields: Vec<FieldEnc> = Vec::new();
-        fields.try_reserve_exact(inputs.len()).map_err(oom)?;
-        for f in &inputs {
-            let null = |r: usize| f.nulls.as_ref().is_some_and(|n| n[r]);
-            let n = (0..f.dl.len()).filter(|&r| !null(r)).count();
-            let avgdl = Stats::new(n, f.dl.iter().map(|&d| d as u64).sum(), f.cfg.params).avgdl;
-            let dl = copy(&f.dl)?;
-            let mut wid = copy(&f.dl)?;
-            f.ext.iter().for_each(|&(r, e)| wid[r as usize] = wid[r as usize].max(e));
-            fields.push(FieldEnc { params: f.cfg.params, avgdl, dl: Arc::new(dl), wid: Arc::new(wid), positions: f.cfg.positions });
-        }
+        // collected from an iterator of known length: one allocation, the `Arc`'s own
+        let fields: Arc<[FieldEnc]> = inputs
+            .iter()
+            .map(|f| {
+                let null = |r: usize| f.nulls.as_ref().is_some_and(|n| n[r]);
+                let n = (0..f.dl.len()).filter(|&r| !null(r)).count();
+                let avgdl = Stats::new(n, f.dl.iter().map(|&d| d as u64).sum(), f.cfg.params).avgdl;
+                let dl = shared(f.dl.len(), &|r| f.dl[r]);
+                let mut wid = shared(f.dl.len(), &|r| f.dl[r]);
+                let w = Arc::get_mut(&mut wid).expect("just made");
+                f.ext.iter().for_each(|&(r, e)| w[r as usize] = w[r as usize].max(e));
+                FieldEnc { params: f.cfg.params, avgdl, dl, wid, positions: f.cfg.positions }
+            })
+            .collect();
         // the positions held in memory and the lexicon: R14 E12, beside E5's field copies above
         #[cfg(feature = "oracle")]
         let _site = crate::oracle::Site::enter(crate::prepared::Charge::E12Assembler as u8);
@@ -3700,7 +3705,7 @@ impl Assembler {
         lex.heads.try_reserve_exact(r.terms.div_ceil(LEX_GROUP)).map_err(oom)?;
         lex.bytes.try_reserve_exact(r.lex_bytes).map_err(oom)?;
         lex.prev.try_reserve_exact(r.longest_key).map_err(oom)?;
-        let enc = Encoder { fields: Arc::new(fields) };
+        let enc = Encoder { fields };
         Ok(Assembler { order, meta, enc, inputs, columns, ids, post: Words::Mem(Vec::new()), pos, scratch: Encoded::default(), lex, file: None })
     }
 
