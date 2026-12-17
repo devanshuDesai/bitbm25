@@ -427,12 +427,18 @@ fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, stop: &dyn Fn
         fields.push(seg::FieldShape { positions: shape.out_pos[f], nulls, ext, texts: seg::texts_len(&shape.cfgs[f]) });
         widest.push(wid);
     }
-    // columns: the largest one's merge (E7, C20)
+    // columns: the largest one's merge (E7, C20); the host's stop called every `COLUMN_TICK`
+    // rows, as the column merge calls it in assembly (G7)
     let mut columns = 0u64;
     for c in 0..shape.nc {
         let inputs: Vec<Option<&column::ColumnData>> = segs.iter().map(|s| s.0.columns.get(c)).collect();
         let kept = |s: usize, r: usize| is_live(segs[s].1, r);
-        let mut tick = |k: usize| t.tick(k);
+        let mut tick = |k: usize| {
+            #[cfg(feature = "oracle")]
+            crate::oracle::work(k as u64);
+            let _ = k;
+            t.call()
+        };
         columns = columns.max(column::merge_column_bound(&shape.specs[c], &inputs, live, &kept, &mut tick)?);
     }
     // the cut table, as output keys: W0's, at the largest lexicon's group heads

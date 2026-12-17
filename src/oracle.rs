@@ -796,6 +796,14 @@ pub(crate) fn op(n: usize) {
     OPS.fetch_add(n as u64, Relaxed);
 }
 
+/// The rows a prepared merge's column sizing walked (`merge_column_bound`), counted where they
+/// are walked, apart from any ticker (G7).
+pub static COLUMN_ROWS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn column_row() {
+    COLUMN_ROWS.fetch_add(1, Relaxed);
+}
+
 /// The most bytes of batch bounds a prepared merge's queue held at once (R14 item 2).
 pub static QUEUED_PEAK: AtomicU64 = AtomicU64::new(0);
 /// A prepared merge's workers alive now.

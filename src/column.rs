@@ -2121,6 +2121,8 @@ pub(crate) fn merge_column_bound(spec: &ColumnSpec, inputs: &[Option<&ColumnData
             if r % COLUMN_TICK == 0 && tick(COLUMN_TICK.min(c.rows - r)) {
                 return Err(crate::interrupted());
             }
+            #[cfg(feature = "oracle")]
+            crate::oracle::column_row();
             if !kept(s, r) {
                 continue;
             }

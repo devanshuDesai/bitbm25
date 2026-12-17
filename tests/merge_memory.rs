@@ -1451,6 +1451,20 @@ fn column_bounds_polls() {
     assert_eq!(b, seg.column_bounds(0));
 }
 
+/// G7 (Codex I10): column sizing calls the host's stop every `COLUMN_TICK` (65,536) rows, as the
+/// column merge does, rather than gathering its ticks into the larger interval: of an int column
+/// of 2^21 rows, at most 65,536 are walked between two calls.
+#[test]
+fn column_sizing_polls() {
+    let _g = serial();
+    let mut s = Schema::new(SchemaId { base: 3018, paths: 0 }, vec![plain_field()], vec![ColumnSpec::new(ColumnKind::Int, false)]);
+    s.order_field = Some(0);
+    let row = |id: u64, _: &mut Rng| (vec![Some("c".into())], vec![Value::Int(id as i64)]);
+    let c = mcase("column_rows", vec![input(Some(&s), 0..(1 << 20), 67, row).part, input(Some(&s), (1 << 20)..(2 << 20), 68, row).part], Some(s));
+    let gap = largest_gap_of(&oracle::COLUMN_ROWS, |stop| drop(merge_of(&c, 1).interrupt(stop).prepare().unwrap()));
+    assert!(gap <= 1 << 16, "{gap} column rows walked between stop calls");
+}
+
 #[test]
 fn cancel_while_workers_busy() {
     let _g = serial();
