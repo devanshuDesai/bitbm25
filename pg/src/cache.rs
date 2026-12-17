@@ -300,6 +300,64 @@ impl<W: Write> Write for Crc<W> {
     }
 }
 
+/// A mapping proved to hold the manifest entry's bytes (R31): its length and CRC32 equal the
+/// entry's chain length and header CRC (`Segment::checksum`). It owns the segment (an `Arc` of
+/// one mapping); `token` is its `SEGMENTS` slot's per-backend counter, never an address, so a
+/// slot mapped again carries a new token. (The entry it was proved against is the caller's.)
+#[derive(Clone)]
+pub(crate) struct Verified {
+    pub(crate) seg: Segment,
+    pub(crate) token: u64,
+}
+
+// Task 10's attempt reads a verified input through these; until then only the tests do.
+#[cfg_attr(not(any(test, feature = "pg_test")), allow(dead_code))]
+impl Verified {
+    pub(crate) fn segment(&self) -> &Segment {
+        &self.seg
+    }
+
+    pub(crate) fn token(&self) -> u64 {
+        self.token
+    }
+}
+
+/// What `open_verified` found.
+pub(crate) enum Opened {
+    Verified(Verified),
+    /// The file's bytes are not the segment's; it was removed (an inserter doesn't build).
+    Damaged,
+    /// The stop said stop.
+    Stopped,
+}
+
+/// Whether `seg`'s bytes are entry `e`'s: Some(true) or Some(false), None if `stop` said stop.
+/// Any other failure to read the mapping is a mismatch.
+pub(crate) fn checksum_matches(seg: &Segment, e: &SegmentEntry, stop: &dyn Fn() -> bool) -> Option<bool> {
+    match seg.checksum(stop) {
+        Ok(got) => Some(got == (e.chain.bytes, e.header_crc)),
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => None,
+        Err(_) => Some(false),
+    }
+}
+
+/// Map probes this backend made (`map_existing` calls, misses included; R19).
+pub(crate) static PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Entry `e`'s cache file mapped if it is there: never builds, never waits, never wipes; a file
+/// that doesn't open (missing, or a stamp or header mismatch) is None. Every call is one probe.
+pub(crate) fn map_existing(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Option<Segment> {
+    PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Segment::open(segment_path(rel, incarnation, e)).ok()
+}
+
+/// Removes entry `e`'s cache file, found damaged, and logs `cache-file-mismatch` naming it.
+pub(crate) fn remove_damaged(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) {
+    let path = segment_path(rel, incarnation, e);
+    pgrx::log!("bitbm25: removing the cache file {} whose bytes differ from its segment's (cache-file-mismatch)", path.display());
+    let _ = fs::remove_file(&path);
+}
+
 /// How a backend that needs a missing cache file gets it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Build {
@@ -521,7 +579,7 @@ pub(crate) fn install<'g, 'e>(held: &'g StructureGuard, _wal: &WalFlushed, draft
     for (e, d) in drafts {
         let path = segment_path(rel, incarnation, e);
         let r = match d.finish(rel).0 {
-            DraftState::Ready(temp, crc) if crc == e.header_crc => at("rename", waiting(Event::Sync, || rename_into(&temp.0, &path))).map(|()| std::mem::forget(temp)),
+            DraftState::Ready(temp, crc) if crc == e.header_crc => at("rename", waiting(Event::Sync, || rename_into(&temp.0, &path))).map(|()| drop(temp.disarm())),
             DraftState::Ready(..) => Err(io::Error::new(io::ErrorKind::InvalidData, "its bytes differ from its chain's")),
             DraftState::Failed(e) => Err(e),
             DraftState::Writing(..) => unreachable!("finished above"),
@@ -600,7 +658,7 @@ fn sync_file(f: &File) -> io::Result<()> {
     sync_fd(f.as_raw_fd())
 }
 
-/// A temporary name in a cache directory, removed on drop (`forget` skips that once it was renamed;
+/// A temporary name in a cache directory, removed on drop (`disarm` skips that once it was renamed;
 /// a drop after a rename finds nothing to remove, since no one else can take the name).
 struct Temp(PathBuf);
 
@@ -630,7 +688,7 @@ impl Temp {
             let temp = Temp(PathBuf::from(format!("{}.tmp.{}.{start}.{:08x}", path.display(), std::process::id(), u32::from_le_bytes(rand))));
             match create_temp(&temp.0) {
                 Ok(f) => return Ok((temp, f)),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => std::mem::forget(temp), // (someone else's)
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => drop(temp.disarm()), // (someone else's)
                 Err(e) => return Err(step("create", e)),
             }
         }
@@ -638,10 +696,32 @@ impl Temp {
     }
 }
 
+impl Temp {
+    /// The name, no longer removed on drop (renamed into place, or someone else's): its path
+    /// freed with it, not leaked as `std::mem::forget` would (I38).
+    fn disarm(self) -> PathBuf {
+        let me = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `me` is never dropped, so its path is moved out exactly once.
+        unsafe { std::ptr::read(&me.0) }
+    }
+}
+
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+/// Tests (I38): the Rust heap `n` temporary names leave once disarmed, as `install` and
+/// `publish` disarm a renamed one.
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn heap_after_disarming(n: usize) -> usize {
+    let before = crate::measure::live_heap();
+    for i in 0..n {
+        let t = Temp(PathBuf::from(format!("/nonexistent/bitbm25-disarm-test/{i:08}.tmp")));
+        drop(t.disarm());
+    }
+    crate::measure::live_heap().saturating_sub(before)
 }
 
 /// Creates the temporary file `path`, only if no file is there (O_EXCL).
@@ -703,7 +783,7 @@ fn build(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntr
         at("sync", sync_file(&file))?;
     }
     drop(file);
-    publish(temp, path)?;
+    publish(temp, path, (e.chain.bytes, e.header_crc))?;
     if durable {
         at("sync the directory", sync_dir(path.parent().expect("a file in a directory")))?;
     }
@@ -720,17 +800,33 @@ fn build(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntr
 /// system makes no hard links `link_into` renames, and two builds at once can then replace a copy
 /// a backend has mapped, held until its mappers exit. The temporary name is removed however it
 /// ends. NotFound (the file or its directory gone) is `ensure`'s to retry.
-fn publish(temp: Temp, path: &Path) -> io::Result<()> {
+///
+/// I6, I18: a header-valid file found there is checksummed against the entry's length and CRC
+/// (`Segment::checksum`, its stop the host's interrupt every 1 MiB): equal, it is kept (the
+/// temporary file removed, so no unlinked copy is left to map); else the verified temporary file
+/// is renamed over it and `cache-file-mismatch` is logged. So the path holds verified bytes
+/// whenever this returns, and `ensure` maps the file there.
+fn publish(temp: Temp, path: &Path, expect: (u64, u32)) -> io::Result<()> {
     let tmp = &temp.0;
     if let Linked::Placed = waiting(Event::Sync, || link_into(tmp, path))? {
         return Ok(()); // (the temporary name removed as `temp` drops)
     }
     match Segment::open(path).map_err(|err| vanished(path, err)) {
-        Ok(_) => Ok(()),
+        Ok(theirs) => match theirs.checksum(&crate::diag::engine_interrupt) {
+            Ok(got) if got == expect => Ok(()),
+            Ok(_) => {
+                drop(theirs);
+                pgrx::log!("bitbm25: replacing the cache file {} whose bytes differ from its segment's (cache-file-mismatch)", path.display());
+                at("rename", waiting(Event::Sync, || rename_into(tmp, path)))?;
+                drop(temp.disarm());
+                Ok(())
+            }
+            Err(err) => Err(step("checksum", err)),
+        },
         Err(err) if err.kind() == io::ErrorKind::NotFound || err.raw_os_error().is_some() => Err(step("open", err)),
         Err(_) => {
             at("rename", waiting(Event::Sync, || rename_into(tmp, path)))?; // damaged: replaced
-            std::mem::forget(temp);
+            drop(temp.disarm());
             Ok(())
         }
     }

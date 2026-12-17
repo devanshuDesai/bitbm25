@@ -221,13 +221,27 @@ pub(crate) fn raise_raw_refusal(index: &PgRelation, desc: &Arc<Descriptor>, tid:
 }
 
 /// Adds a pending row to `b`, raising what its refusal is: for a raw record, `raise_raw_refusal`;
-/// for an analyzed one, which its writer checked whole, `index-corrupted` with the engine's message.
+/// for an analyzed one, `raise_analyzed`.
 pub(crate) fn add_pending(index: &PgRelation, desc: &Arc<Descriptor>, b: &mut bitbm25::Builder, r: &PendingRow) {
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    crate::mutations::arm_expansion();
     if let Err(e) = r.add_to(b) {
         match &r.body {
             PendingBody::Raw(row) => raise_raw_refusal(index, desc, r.tid, row, e),
-            PendingBody::Analyzed { .. } => corrupt(index, format!("the analyzed record of the row at {}: {e}", ctid_text(r.tid))),
+            PendingBody::Analyzed { .. } => raise_analyzed(index, r.tid, e),
         }
+    }
+}
+
+/// An analyzed record's expansion refused (I11): by kind, as the engine reports it. Out of
+/// memory is PostgreSQL's own `out of memory` (53200), as a failed palloc is; an interrupt is
+/// serviced (`raise_engine`: the pending cancel or timeout, 57014); anything else is the record's
+/// bytes, which its writer checked whole: `index-corrupted` with the engine's message.
+fn raise_analyzed(index: &PgRelation, tid: u64, e: io::Error) -> ! {
+    match e.kind() {
+        io::ErrorKind::OutOfMemory => crate::diag::out_of_memory(format!("bitbm25 index {}: expanding the analyzed record of the row at {}: {e}", index.name(), ctid_text(tid))),
+        io::ErrorKind::Interrupted => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
+        _ => corrupt(index, format!("the analyzed record of the row at {}: {e}", ctid_text(tid))),
     }
 }
 
@@ -689,14 +703,16 @@ fn decode_rows(index: &PgRelation, desc: &Arc<Descriptor>, raw: Vec<(Head, Vec<u
         .collect()
 }
 
-/// Checks each analyzed record's section whole (`decode_analyzed` into `CheckOnly`), a bad one
-/// `index-corrupted` with the engine's message, as `add_pending` refuses it: `verify`'s check of
-/// the sections no build reads.
+/// Checks each analyzed record's section whole (`decode_analyzed` into `CheckOnly`, polling the
+/// host's interrupt), a refusal raised as `add_pending` raises it (`raise_analyzed`): `verify`'s
+/// check of the sections no build reads.
 pub(crate) fn check_sections(index: &PgRelation, desc: &Arc<Descriptor>, rows: &[PendingRow]) {
     let schema = crate::descriptor::engine_schema_of(desc);
     for r in rows {
         if let PendingBody::Analyzed { section, fields, .. } = &r.body {
-            bitbm25::decode_analyzed(&schema, *fields, section, &mut bitbm25::CheckOnly).unwrap_or_else(|e| corrupt(index, format!("the analyzed record of the row at {}: {e}", ctid_text(r.tid))));
+            #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+            crate::mutations::arm_expansion();
+            bitbm25::decode_analyzed(&schema, *fields, section, &mut bitbm25::CheckOnly, &crate::diag::engine_interrupt).unwrap_or_else(|e| raise_analyzed(index, r.tid, e));
         }
     }
 }

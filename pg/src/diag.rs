@@ -326,6 +326,9 @@ pub(crate) const ENGINE_IDS: &[(&str, &str, PgSqlErrorCode, &str)] = {
         ("index-corrupt", "index-corrupted", ERRCODE_INDEX_CORRUPTED, "Run REINDEX INDEX on the index."),
         ("interrupted", "query-canceled", ERRCODE_QUERY_CANCELED, "The statement was canceled; run it again."),
         ("merge-memory-budget", "merge-memory-budget", ERRCODE_OUT_OF_MEMORY, "Raise maintenance_work_mem (SET maintenance_work_mem = '1GB') and run the statement again."),
+        // the prepared merge (write-path R14): its output past the cap, a batch past its bound
+        ("merge-scratch-limit", "merge-scratch-limit", ERRCODE_DISK_FULL, "The segments stay unmerged; raise the index's max_merged_segment_size to merge them into larger segments."),
+        ("merge-batch-bound", "merge-batch-bound", ERRCODE_INTERNAL_ERROR, "This is a bug in pg_bitbm25; please report it with the statement."),
         ("analyzer-config-invalid", "option-invalid", ERRCODE_INVALID_PARAMETER_VALUE, "Check the index's analyzer options; the message names the one refused."),
         // the analysis piece: a tokenizer behind a cargo feature this build lacks (the HINT names
         // the feature: `raise_engine`), and the synonym functions' refusals
@@ -659,11 +662,20 @@ pub(crate) fn catching<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     })
 }
 
+/// PostgreSQL's own `out of memory` (53200), as a failed palloc raises it, with `detail`.
+pub(crate) fn out_of_memory(detail: String) -> ! {
+    pgrx::ereport!(ERROR, PgSqlErrorCode::ERRCODE_OUT_OF_MEMORY, "out of memory", detail);
+}
+
 /// The engine's interrupt check, called on the backend's own thread (the engine promises that for
 /// searches and merges): CHECK_FOR_INTERRUPTS, so Postgres decides. A harmless interrupt is
 /// processed and the engine goes on; a cancel, timeout, termination or recovery conflict raises
 /// Postgres's own error, which unwinds out through the engine as a Rust panic.
 pub(crate) fn engine_interrupt() -> bool {
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    if crate::mutations::expansion_cancel() {
+        return true;
+    }
     pgrx::check_for_interrupts();
     false
 }

@@ -1,0 +1,1412 @@
+//! The inserter's budgeted merge (write path R14, design 2): `Merge::prepare` sizes the merge in
+//! one walk over its output keys, `PreparedMerge::estimate` sums every class of heap the assembly
+//! will hold at its own maximum (E1–E12), and `assemble` writes the segment under scratch with
+//! every growing buffer reserved exactly at its share, so the estimate is what the counting
+//! allocator sees. W0's `Merge::write_to` and `finish` are untouched (I27).
+//!
+//! Every allocation the assembly makes is a site of one class (`Charge`); the merge's tests
+//! attribute each site's bytes to its charge and drop each charge in turn to see it caught (C22).
+
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
+
+use crate::bits::{Ticker, TICK};
+use crate::seg::{self, EncodeStop, Meta, Order, PositionsStop, SHIFT};
+use crate::{bad_input, column, interrupted, refuse, refused, Params, Part, Schema, SchemaId, SegView, Segment, SegmentInfo};
+
+/// R14 class A7's engine share: the engine's small structs and allocator overhead in a prepared
+/// merge (threads, channels, paths, per-input tables). pg's `FIXED_BYTES` includes it.
+pub const MERGE_FIXED: u64 = 1 << 20;
+
+/// Terms between two polls of the stop (R7).
+const TERM_TICK: usize = 4096;
+
+/// Blocks of a term's postings decoded between two reports to the ticker: at most `TICK` postings.
+const BLOCK_CHUNK: u32 = (TICK >> SHIFT) as u32;
+
+/// Each estimated class (R14's table), in the order `estimate_terms` lists them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+#[cfg_attr(not(feature = "oracle"), allow(dead_code))]
+pub(crate) enum Charge {
+    E1Rows = 1,
+    E2RowMaps,
+    E3Ids,
+    E4FieldRows,
+    E5FieldCopies,
+    E6Finalization,
+    E7Columns,
+    E8Cuts,
+    E9Iterators,
+    E10TermScratch,
+    E11Queue,
+    E12Assembler,
+    E13Sizing,
+}
+
+#[cfg_attr(not(feature = "oracle"), allow(dead_code))]
+impl Charge {
+    pub(crate) const ALL: [Charge; 13] = [
+        Charge::E1Rows,
+        Charge::E2RowMaps,
+        Charge::E3Ids,
+        Charge::E4FieldRows,
+        Charge::E5FieldCopies,
+        Charge::E6Finalization,
+        Charge::E7Columns,
+        Charge::E8Cuts,
+        Charge::E9Iterators,
+        Charge::E10TermScratch,
+        Charge::E11Queue,
+        Charge::E12Assembler,
+        Charge::E13Sizing,
+    ];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Charge::E1Rows => "E1 rows",
+            Charge::E2RowMaps => "E2 row maps",
+            Charge::E3Ids => "E3 ids",
+            Charge::E4FieldRows => "E4 field rows",
+            Charge::E5FieldCopies => "E5 field copies",
+            Charge::E6Finalization => "E6 finalization",
+            Charge::E7Columns => "E7 columns",
+            Charge::E8Cuts => "E8 cut table",
+            Charge::E9Iterators => "E9 iterators",
+            Charge::E10TermScratch => "E10 term scratch",
+            Charge::E11Queue => "E11 queue",
+            Charge::E12Assembler => "E12 assembler",
+            Charge::E13Sizing => "E13 sizing",
+        }
+    }
+}
+
+/// Marks the allocations made while it lives as `charge`'s (tests only: the site attribution of
+/// C22). Compiles to nothing without `oracle`.
+macro_rules! site {
+    ($c:expr) => {
+        #[cfg(feature = "oracle")]
+        let _site = crate::oracle::Site::enter($c as u8);
+    };
+}
+
+/// `e` evaluated with its allocations charged to `c` (C22): the sizing pass's records that
+/// assembly keeps (E8) are allocated inside the pass (E13).
+macro_rules! charged {
+    ($c:expr, $e:expr) => {{
+        #[cfg(feature = "oracle")]
+        let _site = crate::oracle::Site::enter($c as u8);
+        $e
+    }};
+}
+
+/// One batch of the sizing pass (C1): what its `Encoded` holds at most.
+#[derive(Clone, Copy, Default, Debug)]
+struct BatchSize {
+    names: u64,
+    terms: u64,
+    post_words: u64,
+    inline: u64,
+    pos_words: u64,
+    /// Its fields' positions' words: `pos_records[pos.0..pos.1]`, fields ascending.
+    pos: (usize, usize),
+    /// Its highest field with packed positions, if any.
+    max_field: Option<u16>,
+}
+
+impl BatchSize {
+    /// R14's bound(b): everything `Encoded` owns for it.
+    fn bound(&self) -> u64 {
+        self.names
+            + self.terms * std::mem::size_of::<(Meta, usize, usize)>() as u64
+            + 8 * self.post_words
+            + 4 * self.inline
+            + 8 * self.pos_words
+            + self.max_field.map_or(0, |f| (f as u64 + 1) * std::mem::size_of::<Vec<u64>>() as u64)
+    }
+}
+
+/// The output's shape, from the inputs and the schema: W0's `merged` decides the same, with the
+/// same refusals.
+struct Shape {
+    nf: usize,
+    nc: usize,
+    cfgs: Vec<seg::FieldCfg>,
+    out_pos: Vec<bool>,
+    pre: Vec<bool>, // the input's keys get field 0's prefix
+    order: Order,
+    meta: seg::SegMeta,
+    by: usize,
+    specs: Vec<crate::ColumnSpec>,
+    impure: Vec<bool>,
+}
+
+fn shape(segs: &[SegView], schema: Option<&Schema>) -> io::Result<Shape> {
+    let Some(&(first, _)) = segs.first() else {
+        return Err(bad_input("a prepared merge needs at least one input"));
+    };
+    let nf = schema.map_or(first.fields.len(), |s| s.fields.len());
+    if schema.is_none() && segs.iter().any(|s| s.0.fields.len() != nf) {
+        return Err(bad_input("segments with different text fields merge only under the index's current schema: Merge::in_schema"));
+    }
+    let mut cfgs = Vec::with_capacity(nf);
+    for f in 0..nf {
+        let mut have = segs.iter().filter_map(|s| s.0.fields.get(f));
+        let cfg = match have.next() {
+            Some(fd) => fd.cfg.clone(),
+            None => seg::FieldCfg::of(&schema.expect("fields past the parts' come from a schema").fields[f]),
+        };
+        if have.clone().any(|fd| fd.cfg.params != cfg.params) {
+            return Err(refuse("params-mismatch", "segments built with different k1/b can't be merged"));
+        }
+        if have.any(|fd| fd.has_positions() != cfg.positions) {
+            return Err(bad_input("segments with and without positions can't be merged: phrases would stop working"));
+        }
+        cfgs.push(cfg);
+    }
+    let pre = segs.iter().map(|s| nf > 1 && !s.0.multi()).collect();
+    if segs.iter().any(|(s, del)| !del.is_empty() && del.len() != s.rows().div_ceil(64)) {
+        return Err(bad_input("an excluded-rows bitset needs one bit per row: rows.div_ceil(64) words, or none"));
+    }
+    let lead = segs.iter().map(|s| s.0).find(|s| s.meta.order_field.is_some()).unwrap_or(first);
+    let order = lead.order();
+    let meta = match schema {
+        Some(s) => seg::SegMeta { schema: s.id, order_field: s.order_field.or(lead.meta.order_field) },
+        None => first.meta.clone(),
+    };
+    let by = meta.order_field.unwrap_or(0) as usize;
+    let nc = schema.map_or(first.columns.len(), |s| s.columns.len());
+    if schema.is_none() && segs.iter().any(|s| s.0.columns.len() != nc) {
+        return Err(bad_input("segments with different columns merge only under the index's current schema: Merge::in_schema"));
+    }
+    let mut specs = Vec::with_capacity(nc);
+    let mut impure = Vec::with_capacity(nc);
+    for c in 0..nc {
+        let spec = match (segs.iter().find_map(|s| s.0.columns.get(c)), schema) {
+            (Some(col), _) => col.spec.clone(),
+            (None, Some(s)) => s.columns[c].clone(),
+            (None, None) => unreachable!("the parts have the column"),
+        };
+        if segs.iter().any(|s| s.0.columns.get(c).is_some_and(|col| col.spec != spec)) {
+            return Err(bad_input(format!("segments whose column {c} differs in kind can't be merged")));
+        }
+        impure.push(segs.iter().any(|s| s.0.columns.get(c).is_some_and(|col| col.impure)));
+        specs.push(spec);
+    }
+    let out_pos = cfgs.iter().map(|c| c.positions).collect();
+    Ok(Shape { nf, nc, cfgs, out_pos, pre, order, meta, by, specs, impure })
+}
+
+fn is_live(del: &[u64], row: usize) -> bool {
+    del.get(row >> SHIFT).is_none_or(|w| w >> (row & 63) & 1 == 0)
+}
+
+const PREFIX: [u8; 2] = [0, 0];
+
+fn prefix(pre: bool) -> &'static [u8] {
+    if pre {
+        &PREFIX
+    } else {
+        &[]
+    }
+}
+
+fn key_cmp(a: (&[u8], &[u8]), b: (&[u8], &[u8])) -> std::cmp::Ordering {
+    a.0.iter().chain(a.1).cmp(b.0.iter().chain(b.1))
+}
+
+/// The sizing pass's result: what the estimate and the assembly's reservations come from.
+struct Sizing {
+    shape: Shape,
+    live: usize,
+    all_rows: usize,
+    /// Per input: its longest key at most (`longest_key_bound`).
+    keys: Vec<usize>,
+    /// The longest output key at most.
+    longest: usize,
+    cuts: Vec<Vec<u8>>,
+    batches: Vec<BatchSize>,
+    pos_records: Vec<(u16, u64)>,
+    bounds: Vec<u64>,
+    /// The largest merged term's live postings, positions and highest tf (each at its own most).
+    n_max: usize,
+    p_max: usize,
+    terms: usize,
+    lex_bytes: usize,
+    field_pos_words: Vec<usize>,
+    fields: Vec<seg::FieldShape>,
+    columns: u64,
+}
+
+/// Calls the host's stop at R7's intervals from the backend thread: at most `TICK` units of work
+/// between two calls, and every `TERM_TICK` terms.
+struct HostTicker<'a> {
+    stop: &'a dyn Fn() -> bool,
+    done: usize,
+    terms: usize,
+}
+
+impl<'a> HostTicker<'a> {
+    fn new(stop: &'a dyn Fn() -> bool) -> Self {
+        HostTicker { stop, done: 0, terms: 0 }
+    }
+
+    fn call(&mut self) -> bool {
+        self.done = 0;
+        self.terms = 0;
+        (self.stop)()
+    }
+}
+
+impl Ticker for HostTicker<'_> {
+    fn tick(&mut self, n: usize) -> bool {
+        if self.done + n > TICK && self.call() {
+            return true;
+        }
+        #[cfg(feature = "oracle")]
+        crate::oracle::work(n as u64);
+        self.done += n;
+        false
+    }
+}
+
+/// A worker's ticker: workers never call the host; they read the atomic the backend sets (R7).
+struct FlagTicker<'a> {
+    flag: &'a AtomicBool,
+    done: usize,
+}
+
+impl Ticker for FlagTicker<'_> {
+    fn tick(&mut self, n: usize) -> bool {
+        if self.done + n > TICK {
+            self.done = 0;
+            if self.flag.load(Relaxed) {
+                return true;
+            }
+        }
+        #[cfg(feature = "oracle")]
+        crate::oracle::work(n as u64);
+        self.done += n;
+        false
+    }
+}
+
+/// Per term: whether to poll now (every `TERM_TICK` terms).
+trait TermTicker: Ticker {
+    fn term(&mut self) -> bool;
+}
+
+impl TermTicker for HostTicker<'_> {
+    fn term(&mut self) -> bool {
+        self.terms += 1;
+        self.terms >= TERM_TICK && self.call()
+    }
+}
+
+impl TermTicker for FlagTicker<'_> {
+    fn term(&mut self) -> bool {
+        self.flag.load(Relaxed)
+    }
+}
+
+fn oom(what: &'static str) -> impl Fn(std::collections::TryReserveError) -> io::Error {
+    move |_| io::Error::new(io::ErrorKind::OutOfMemory, what)
+}
+
+fn batch_bound(msg: impl Into<String>) -> io::Error {
+    refused(io::ErrorKind::Other, "merge-batch-bound", msg, None)
+}
+
+/// The batches `merged` cuts the terms into (R14 E8): max(8 × threads, input bytes / 16 MiB).
+fn batch_count(segs: &[SegView], threads: usize) -> usize {
+    let input: u64 = segs.iter().map(|s| s.0.section_bytes() as u64).sum();
+    (8 * threads as u64).max(input / crate::MERGE_BATCH) as usize
+}
+
+/// Fields whose positions are packed (stored, so a batch may hold a positions vector for them).
+fn position_fields(segs: &[SegView], schema: Option<&Schema>) -> usize {
+    let nf = schema.map_or_else(|| segs.first().map_or(0, |s| s.0.fields.len()), |s| s.fields.len());
+    (0..nf).filter(|&f| segs.iter().find_map(|s| s.0.fields.get(f)).map_or_else(|| schema.is_some_and(|s| s.fields[f].positions), |fd| fd.has_positions())).count()
+}
+
+/// R14 E13 from metadata alone (C19): per input an iterator with its key at its longest bound
+/// and its head; the name; the cut table at the longest output key; the per-batch records and
+/// their per-field positions; the bounds; the per-field and per-input tables.
+pub(crate) fn sizing_bound(segs: &[SegView], schema: Option<&Schema>, threads: usize) -> Option<u64> {
+    let n = segs.len() as u64;
+    let nf = schema.map_or_else(|| segs.first().map_or(0, |s| s.0.fields.len()), |s| s.fields.len()) as u64;
+    let keys: Vec<u64> = segs.iter().map(|s| s.0.longest_key_bound() as u64).collect();
+    let longest = keys.iter().max().copied().unwrap_or(0) + 2;
+    let batches = batch_count(segs, threads) as u64;
+    let npf = position_fields(segs, schema) as u64;
+    let iters = keys.iter().try_fold(0u64, |a, &k| a.checked_add(seg::TERM_ITER_BYTES as u64 + k))?;
+    let heads = n * std::mem::size_of::<Option<Meta>>() as u64;
+    let cuts = batches.checked_mul(std::mem::size_of::<Vec<u8>>() as u64 + longest)?;
+    let records = batches.checked_mul(std::mem::size_of::<BatchSize>() as u64 + 8 + npf * std::mem::size_of::<(u16, u64)>() as u64)?;
+    let fields = nf * (std::mem::size_of::<seg::FieldShape>() as u64 + 3 * 8 + 4);
+    let inputs = n * (8 + 1 + 8 + 16);
+    iters.checked_add(heads)?.checked_add(longest)?.checked_add(cuts)?.checked_add(records)?.checked_add(fields)?.checked_add(inputs)?.checked_add(4096)
+}
+
+/// The sizing pass (R14 item 1, C1): one walk over assembly's own output keys, cutting where
+/// assembly cuts.
+fn size(segs: &[SegView], schema: Option<&Schema>, threads: usize, stop: &dyn Fn() -> bool) -> io::Result<Sizing> {
+    let mut t = HostTicker::new(stop);
+    if t.call() {
+        return Err(interrupted());
+    }
+    let shape = shape(segs, schema)?;
+    site!(crate::prepared::Charge::E13Sizing);
+    let n = segs.len();
+    let live: usize = segs.iter().map(|(s, del)| (0..s.rows()).filter(|&r| is_live(del, r)).count()).sum();
+    if live >= u32::MAX as usize {
+        return Err(refuse("builder-limit", "a segment holds at most 2^32 - 1 rows"));
+    }
+    let all_rows: usize = segs.iter().map(|s| s.0.rows()).sum();
+    let keys: Vec<usize> = charged!(Charge::E8Cuts, segs.iter().map(|s| s.0.longest_key_bound()).collect());
+    let longest = (0..n).map(|s| keys[s] + 2 * shape.pre[s] as usize).max().unwrap_or(0);
+    // per field: live extended rows, NULLs anywhere, the widest row (length or extent)
+    let mut fields = charged!(Charge::E8Cuts, Vec::with_capacity(shape.nf));
+    let mut widest = Vec::with_capacity(shape.nf);
+    for f in 0..shape.nf {
+        let (mut ext, mut wid) = (0usize, 0u32);
+        for (idx, del) in segs {
+            let Some(fd) = idx.fields.get(f) else { continue };
+            for r in 0..idx.rows() {
+                if r % (1 << 16) == 0 && t.tick((1 << 16).min(idx.rows() - r)) {
+                    return Err(interrupted());
+                }
+                if is_live(del, r) {
+                    let e = fd.extent(r);
+                    ext += e.is_some() as usize;
+                    wid = wid.max(fd.dl(r)).max(e.unwrap_or(0));
+                }
+            }
+        }
+        let nulls = segs.iter().any(|s| s.0.fields.get(f).is_none_or(|fd| fd.has_nulls()));
+        fields.push(seg::FieldShape { positions: shape.out_pos[f], nulls, ext, texts: seg::texts_len(&shape.cfgs[f]) });
+        widest.push(wid);
+    }
+    // columns: the largest one's merge (E7, C20)
+    let mut columns = 0u64;
+    for c in 0..shape.nc {
+        let inputs: Vec<Option<&column::ColumnData>> = segs.iter().map(|s| s.0.columns.get(c)).collect();
+        let kept = |s: usize, r: usize| is_live(segs[s].1, r);
+        let mut tick = |k: usize| t.tick(k);
+        columns = columns.max(column::merge_column_bound(&shape.specs[c], &inputs, live, &kept, &mut tick)?);
+    }
+    // the cut table, as output keys: W0's, at the largest lexicon's group heads
+    let nbatches = batch_count(segs, threads);
+    let mut cuts: Vec<Vec<u8>> = Vec::new();
+    if let Some(s) = (0..n).max_by_key(|&s| segs[s].0.terms_count()) {
+        let idx = segs[s].0;
+        let groups = idx.terms_count().div_ceil(16);
+        let k = nbatches.min(groups);
+        charged!(Charge::E8Cuts, cuts.reserve_exact(k.saturating_sub(1)));
+        for i in 1..k {
+            let head = idx.cut_head(i * groups / k);
+            let mut key = Vec::new();
+            charged!(Charge::E8Cuts, key.try_reserve_exact(head.len() + 2 * shape.pre[s] as usize)).map_err(oom("a merge's cut table"))?;
+            key.extend_from_slice(prefix(shape.pre[s]));
+            key.extend_from_slice(head);
+            cuts.push(key);
+        }
+    }
+    let nb = cuts.len() + 1;
+    let npf = shape.out_pos.iter().filter(|&&p| p).count();
+    let mut batches = charged!(Charge::E8Cuts, vec![BatchSize::default(); nb]);
+    let mut pos_records: Vec<(u16, u64)> = Vec::new();
+    charged!(Charge::E8Cuts, pos_records.try_reserve_exact(nb * npf)).map_err(oom("a merge's sizing records"))?;
+    let mut field_words = vec![0u64; shape.nf]; // the current batch's
+    let mut field_pos_words = charged!(Charge::E8Cuts, vec![0usize; shape.nf]);
+    // the walk
+    let mut iters: Vec<seg::TermIter> = Vec::with_capacity(n);
+    for (s, (idx, _)) in segs.iter().enumerate() {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(keys[s]).map_err(oom("a merge's term iterators"))?;
+        iters.push(idx.terms_in(buf));
+    }
+    let mut heads: Vec<Option<Meta>> = iters.iter_mut().map(|it| it.next()).collect();
+    let mut name: Vec<u8> = Vec::with_capacity(longest);
+    let (mut batch, mut n_max, mut p_max, mut terms, mut lex_bytes) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let flush = |b: &mut BatchSize, field_words: &mut [u64], pos_records: &mut Vec<(u16, u64)>| {
+        let start = pos_records.len();
+        for (f, w) in field_words.iter_mut().enumerate() {
+            if *w > 0 {
+                pos_records.push((f as u16, *w));
+                *w = 0;
+            }
+        }
+        b.pos = (start, pos_records.len());
+    };
+    loop {
+        let key = |s: usize| (prefix(shape.pre[s]), iters[s].term());
+        let Some(first) = (0..n).filter(|&s| heads[s].is_some()).min_by(|&a, &b| key_cmp(key(a), key(b))) else { break };
+        name.clear();
+        name.extend_from_slice(prefix(shape.pre[first]));
+        name.extend_from_slice(iters[first].term());
+        while cuts.get(batch).is_some_and(|cut| name[..] >= cut[..]) {
+            flush(&mut batches[batch], &mut field_words, &mut pos_records);
+            batch += 1;
+        }
+        let field = seg::key_field(&name, shape.nf > 1) as usize;
+        let positions = shape.out_pos[field];
+        let (mut post, mut pos, mut ones, mut big, mut max_tf) = (0usize, 0usize, true, 0usize, 0u32);
+        for s in 0..n {
+            let Some(meta) = heads[s].filter(|_| key_cmp((prefix(shape.pre[s]), iters[s].term()), (&[], &name)).is_eq()) else { continue };
+            let (idx, del) = segs[s];
+            let (o, b) = meta.tf_shape();
+            if del.is_empty() && (!positions || o) {
+                post += meta.df as usize;
+                pos += if positions { meta.df as usize } else { 0 };
+                ones &= o;
+                big += b;
+                max_tf = max_tf.max(if o { 1 } else { u32::MAX });
+            } else {
+                // decoded: its live rows, and their tfs
+                let p = idx.postings(&meta);
+                let mut left = meta.df as usize;
+                let mut at = 0u32;
+                while at < idx.blocks() {
+                    let end = idx.blocks().min(at.saturating_add(BLOCK_CHUNK));
+                    if t.tick(left.min(TICK)) {
+                        return Err(interrupted());
+                    }
+                    p.for_each_block(at..end, |b, mut m, mut i| {
+                        while m != 0 {
+                            let row = (b << SHIFT | m.trailing_zeros()) as usize;
+                            let tf = p.tf(i);
+                            left = left.saturating_sub(1);
+                            if is_live(del, row) {
+                                post += 1;
+                                pos += tf as usize;
+                                ones &= tf == 1;
+                                big += (tf >= 255) as usize;
+                                max_tf = max_tf.max(tf);
+                            }
+                            i += 1;
+                            m &= m - 1;
+                        }
+                    });
+                    at = end;
+                }
+            }
+            heads[s] = iters[s].next();
+            #[cfg(feature = "oracle")]
+            crate::oracle::term_walked();
+        }
+        if t.term() {
+            return Err(interrupted());
+        }
+        if post == 0 {
+            continue; // a term with no live rows is left out
+        }
+        let b = &mut batches[batch];
+        b.names += name.len() as u64;
+        b.terms += 1;
+        b.post_words += seg::term_words_bound(post, live, ones, big) as u64;
+        let mut inline = 0;
+        if positions {
+            if post > 2 {
+                let w = seg::positions_words_bound(post, pos, max_tf.min(pos as u32), widest[field]) as u64;
+                b.pos_words += w;
+                b.max_field = b.max_field.max(Some(field as u16));
+                field_words[field] += w;
+                field_pos_words[field] += w as usize;
+            } else {
+                b.inline += pos as u64;
+                inline = pos;
+            }
+        }
+        lex_bytes += seg::lex_entry_bound(name.len(), inline);
+        n_max = n_max.max(post);
+        p_max = p_max.max(if positions { pos } else { 0 });
+        terms += 1;
+    }
+    flush(&mut batches[batch], &mut field_words, &mut pos_records);
+    for b in &mut batches[batch + 1..] {
+        b.pos = (pos_records.len(), pos_records.len());
+    }
+    let mut bounds = charged!(Charge::E8Cuts, Vec::with_capacity(nb));
+    for b in &batches {
+        bounds.push(b.bound());
+    }
+    #[cfg(feature = "oracle")]
+    if let Some(b) = crate::oracle::overrun_batch() {
+        // the hook of `batch_bound_refused`: this batch is reserved no room for its postings,
+        // so its first term encodes past what was reserved
+        if let Some(rec) = batches.get_mut(b) {
+            rec.post_words = 0;
+        }
+    }
+    drop(iters);
+    drop(heads);
+    Ok(Sizing { shape, live, all_rows, keys, longest, cuts, batches, pos_records, bounds, n_max, p_max, terms, lex_bytes, field_pos_words, fields, columns })
+}
+
+/// A prepared merge (R14): sized, its estimate known, not yet assembled.
+pub struct PreparedMerge {
+    parts: Vec<Part>,
+    schema: Option<Arc<Schema>>,
+    threads: usize,
+    scratch: Option<PathBuf>,
+    stop: Option<Box<dyn Fn() -> bool + Send>>,
+    s: Sizing,
+    queue_bytes: u64,
+    scratch_limit: Option<u64>,
+    output_limit: Option<u64>,
+}
+
+impl crate::Merge {
+    /// The sizing pass (R14): one walk over assembly's own output keys (`[pre[s], c]`, compared
+    /// prefix-aware), cutting where assembly will cut; assembly takes this cut table and never
+    /// recomputes it (C1). It records the longest output key, which sizes each worker's share
+    /// (C8; class E10). It polls the Merge's `interrupt` at the stop intervals and checks no
+    /// budget: admission is the caller's.
+    pub fn prepare(self) -> io::Result<PreparedMerge> {
+        let stop = self.stop.unwrap_or_else(|| Box::new(|| false));
+        let s = {
+            let views = crate::views(&self.parts);
+            size(&views, self.schema.as_deref(), self.threads, &*stop)?
+        };
+        let largest = s.bounds.iter().copied().max().unwrap_or(0);
+        Ok(PreparedMerge { parts: self.parts, schema: self.schema, threads: self.threads, scratch: self.scratch, stop: Some(stop), s, queue_bytes: (16u64 << 20).max(largest), scratch_limit: None, output_limit: None })
+    }
+
+    /// R14 class E13: the sizing pass's own state, from the inputs' metadata (their lexicons'
+    /// longest keys, bounded by their group offsets, and term counts) and the threads, before it
+    /// runs; None on overflow.
+    pub fn prepare_bound(&self) -> Option<u64> {
+        #[cfg(feature = "oracle")]
+        if crate::oracle::dropped(Charge::E13Sizing as u8) {
+            return Some(0);
+        }
+        sizing_bound(&crate::views(&self.parts), self.schema.as_deref(), self.threads)
+    }
+}
+
+impl PreparedMerge {
+    /// The bytes of each class (R14's E1–E12), each at its maximum, by `Charge`.
+    pub(crate) fn charges(&self) -> Option<Vec<(Charge, u64)>> {
+        let s = &self.s;
+        let (live, n, nf, nc) = (s.live as u64, s.keys.len() as u64, s.shape.nf as u64, s.shape.nc as u64);
+        let threads = self.threads as u64;
+        let largest = s.bounds.iter().copied().max().unwrap_or(0);
+        // the rows (row, input, its row there), and the length merge's heap and cursors
+        let e1 = 12 * live + 20 * n;
+        let e2 = 4 * s.all_rows as u64 + 24 * n + 8;
+        let e3 = 16 * live;
+        let e4 = s.fields.iter().map(|f| 4 * live + if f.nulls { live } else { 0 } + 8 * f.ext as u64 + f.texts as u64).sum::<u64>() + seg::field_inputs_bytes(s.shape.nf);
+        let e5 = seg::field_copies_bytes(s.shape.nf, s.live);
+        let e6 = seg::finalization_bound(&s.fields, s.shape.nc, s.live);
+        // the largest column's merge, the merged columns' table, and one column's own fixed
+        // state: its inputs' table, its name, and each input's feed and heap entry
+        // every merged column kept until the header: its `Out` with four paths under the
+        // columns' directory, `<scratch>/.bitbm25-prepared-<pid>-<n>/.bitbm25-columns-<pid>-<n>/
+        // column-<c>.<k>` (each of the two directories' names at most 52 bytes), and a range's
+        // boxed inner kind
+        let dir = self.scratch.as_ref().map_or(0, |d| d.as_os_str().len()) as u64 + 2 * 52;
+        let kept = std::mem::size_of::<column::Out>() as u64 + 4 * (dir + 1 + 16) + std::mem::size_of::<crate::ColumnKind>() as u64;
+        let e7 = s.columns + nc * kept + 16 + if nc > 0 { 64 * (n + 4) + dir + 64 } else { 0 };
+        let e8 = s.cuts.iter().map(|c| c.capacity() as u64).sum::<u64>()
+            + (s.cuts.capacity() * std::mem::size_of::<Vec<u8>>()) as u64
+            + (s.batches.capacity() * std::mem::size_of::<BatchSize>()) as u64
+            + (s.pos_records.capacity() * std::mem::size_of::<(u16, u64)>()) as u64
+            + 8 * s.bounds.capacity() as u64
+            + nf * (std::mem::size_of::<seg::FieldShape>() as u64 + 8)
+            + 8 * n;
+        let iter = |k: usize| seg::TERM_ITER_BYTES as u64 + k as u64 + std::mem::size_of::<Option<Meta>>() as u64;
+        let e9 = threads.checked_mul(s.keys.iter().map(|&k| iter(k)).sum::<u64>() + 16)?;
+        let runs = (s.n_max.div_ceil(TICK) + s.keys.len() + 1) as u64;
+        let share = s.longest as u64 + 24 * s.n_max as u64 + 8 * s.p_max as u64 + 32 * runs + 8 * n;
+        let e10 = threads.checked_mul(share)?;
+        let slots = s.batches.len() as u64 * std::mem::size_of::<Option<io::Result<seg::Encoded>>>() as u64;
+        let e11 = if self.threads == 1 { largest } else { self.queue_bytes.checked_add(largest)?.checked_add(slots)? };
+        let sections = seg::sections_of(&s.fields, s.shape.nc);
+        let e12 = s.lex_bytes as u64
+            + 4 * s.terms.div_ceil(16) as u64
+            + s.longest as u64
+            + 8 * s.field_pos_words.iter().skip(1).map(|&w| w as u64).sum::<u64>()
+            + seg::header_bytes(s.shape.nf, s.shape.nc, sections) as u64
+            + 2 * seg::SECTION_WRITER_BYTES as u64;
+        Some(vec![
+            (Charge::E1Rows, e1),
+            (Charge::E2RowMaps, e2),
+            (Charge::E3Ids, e3),
+            (Charge::E4FieldRows, e4),
+            (Charge::E5FieldCopies, e5),
+            (Charge::E6Finalization, e6),
+            (Charge::E7Columns, e7),
+            (Charge::E8Cuts, e8),
+            (Charge::E9Iterators, e9),
+            (Charge::E10TermScratch, e10),
+            (Charge::E11Queue, e11),
+            (Charge::E12Assembler, e12),
+        ])
+    }
+
+    /// R14's engine classes E1–E12, each at its maximum, summed; None on overflow.
+    pub fn estimate(&self) -> Option<u64> {
+        let charges = self.charges()?;
+        #[cfg(feature = "oracle")]
+        let charges: Vec<(Charge, u64)> = charges.into_iter().filter(|&(c, _)| !crate::oracle::dropped(c as u8)).collect();
+        charges.iter().try_fold(0u64, |a, &(_, b)| a.checked_add(b))
+    }
+
+    /// The byte quota of encoded batches held at once (R14 item 2): a worker starts batch b only
+    /// if it is the next to append or the batches queued plus bound(b) fit. Default max(16 MiB,
+    /// the largest bound).
+    pub fn queue_bytes(mut self, bytes: u64) -> PreparedMerge {
+        self.queue_bytes = bytes;
+        self
+    }
+
+    /// bound(b) per batch, names included (C1).
+    pub fn batch_bounds(&self) -> &[u64] {
+        &self.s.bounds
+    }
+
+    /// The most bytes the merge's scratch files may hold, counted as they grow; past it:
+    /// `merge-scratch-limit`, every file removed.
+    pub fn scratch_limit(mut self, bytes: u64) -> PreparedMerge {
+        self.scratch_limit = Some(bytes);
+        self
+    }
+
+    /// The most bytes the assembled segment may take; past it: `merge-scratch-limit`.
+    pub fn output_limit(mut self, bytes: u64) -> PreparedMerge {
+        self.output_limit = Some(bytes);
+        self
+    }
+
+    /// The cut table, as output keys (tests: `mixed_schema_cuts`).
+    #[cfg(feature = "oracle")]
+    pub(crate) fn cuts(&self) -> &[Vec<u8>] {
+        &self.s.cuts
+    }
+
+    /// The whole segment under scratch; the engine's buffers are freed when it returns.
+    pub fn assemble(self) -> io::Result<Assembled> {
+        let PreparedMerge { parts, schema, threads, scratch, stop, s, queue_bytes, scratch_limit, output_limit } = self;
+        let Some(dir) = scratch else {
+            return Err(bad_input("a prepared merge assembles its segment under a scratch directory: set Merge::scratch"));
+        };
+        let _ = schema;
+        let stop = stop.unwrap_or_else(|| Box::new(|| false));
+        let views = crate::views(&parts);
+        assemble(&views, &s, threads, &dir, queue_bytes, scratch_limit, output_limit, &*stop)
+    }
+}
+
+/// The assembled segment under scratch (R14 design 2): its exact length and info. Dropping it
+/// removes its files.
+pub struct Assembled {
+    path: PathBuf,
+    len: u64,
+    info: SegmentInfo,
+    _dir: seg::TempDir,
+}
+
+impl Assembled {
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn info(&self) -> &SegmentInfo {
+        &self.info
+    }
+
+    /// Copies the segment to `out`, 1 MiB at a time, calling `stop` before each: `Interrupted` as
+    /// soon as it returns true.
+    pub fn copy_to(&self, out: &mut impl Write, stop: &dyn Fn() -> bool) -> io::Result<()> {
+        let mut f = std::fs::File::open(&self.path)?;
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            if stop() {
+                return Err(interrupted());
+            }
+            let n = read_full(&mut f, &mut buf)?;
+            if n == 0 {
+                return Ok(());
+            }
+            #[cfg(feature = "oracle")]
+            crate::oracle::work(n as u64);
+            out.write_all(&buf[..n])?;
+        }
+    }
+}
+
+/// Reads until `buf` is full or the file ends; how many bytes.
+fn read_full(f: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
+/// One worker's buffers, each reserved once at its share (R14 E9, E10).
+struct Worker<'s> {
+    iters: Vec<seg::TermIter<'s>>,
+    heads: Vec<Option<Meta>>,
+    name: Vec<u8>,
+    pairs: Vec<(u32, u32, usize)>,
+    at: Vec<u32>,
+    term_rows: Vec<u32>,
+    tfs: Vec<u32>,
+    sorted: Vec<u32>,
+    runs: Vec<(usize, usize)>,
+    heap: std::collections::BinaryHeap<std::cmp::Reverse<(u32, usize)>>,
+    starts: Vec<usize>,
+}
+
+impl<'s> Worker<'s> {
+    fn new(segs: &[SegView<'s>], s: &Sizing) -> io::Result<Worker<'s>> {
+        let n = segs.len();
+        let mut iters = Vec::new();
+        {
+            site!(Charge::E9Iterators);
+            iters.try_reserve_exact(n).map_err(oom("a merge worker's iterators"))?;
+            for (k, (idx, _)) in segs.iter().enumerate() {
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(s.keys[k]).map_err(oom("a merge worker's iterators"))?;
+                iters.push(idx.terms_in(buf));
+            }
+        }
+        let heads = {
+            site!(Charge::E9Iterators);
+            let mut h = Vec::new();
+            h.try_reserve_exact(n).map_err(oom("a merge worker's iterators"))?;
+            h
+        };
+        site!(Charge::E10TermScratch);
+        let runs_cap = s.n_max.div_ceil(TICK) + n + 1;
+        let v = |k: usize| -> io::Result<Vec<u32>> {
+            let mut v = Vec::new();
+            v.try_reserve_exact(k).map_err(oom("a merge worker's term buffers"))?;
+            Ok(v)
+        };
+        let mut pairs = Vec::new();
+        pairs.try_reserve_exact(s.n_max).map_err(oom("a merge worker's term buffers"))?;
+        let mut name = Vec::new();
+        name.try_reserve_exact(s.longest).map_err(oom("a merge worker's term buffers"))?;
+        let mut runs = Vec::new();
+        runs.try_reserve_exact(runs_cap).map_err(oom("a merge worker's term buffers"))?;
+        let mut starts = Vec::new();
+        starts.try_reserve_exact(n).map_err(oom("a merge worker's term buffers"))?;
+        Ok(Worker {
+            iters,
+            heads,
+            name,
+            pairs,
+            at: v(s.p_max)?,
+            term_rows: v(s.n_max)?,
+            tfs: v(s.n_max)?,
+            sorted: v(s.p_max)?,
+            runs,
+            heap: std::collections::BinaryHeap::with_capacity(runs_cap),
+            starts,
+        })
+    }
+
+    /// Encodes batch `b` into an `Encoded` reserved exactly at its bound (C1).
+    #[allow(clippy::too_many_arguments)]
+    fn encode<T: TermTicker>(&mut self, b: usize, segs: &[SegView<'s>], s: &Sizing, new_of: &[Vec<u32>], enc: &seg::Encoder, t: &mut T) -> io::Result<seg::Encoded> {
+        let rec = s.batches[b];
+        let mut out = {
+            site!(Charge::E11Queue);
+            seg::Encoded::reserved(rec.names as usize, rec.terms as usize, rec.post_words as usize, rec.inline as usize, &s.pos_records[rec.pos.0..rec.pos.1])?
+        };
+        let (from, to) = (b.checked_sub(1).map(|i| &s.cuts[i][..]), s.cuts.get(b).map(|c| &c[..]));
+        let n = segs.len();
+        // the iterators, moved to the batch's start, their key buffers kept
+        for (k, it) in self.iters.iter_mut().enumerate() {
+            let p = prefix(s.shape.pre[k]);
+            match from {
+                None => it.restart(),
+                Some(f) if f.starts_with(p) => it.seek(&f[p.len()..]),
+                Some(f) if f < p => it.restart(),
+                Some(_) => it.finish(),
+            }
+        }
+        self.heads.clear();
+        for it in &mut self.iters {
+            self.heads.push(it.next());
+        }
+        let order = s.shape.order;
+        loop {
+            let iters = &self.iters;
+            let heads = &self.heads;
+            let key = |k: usize| (prefix(s.shape.pre[k]), iters[k].term());
+            let smallest = (0..n).filter(|&k| heads[k].is_some()).min_by(|&a, &b| key_cmp(key(a), key(b)));
+            let Some(first) = smallest.filter(|&k| to.is_none_or(|to| key_cmp(key(k), (&[], to)).is_lt())) else { break };
+            self.name.clear();
+            if self.name.capacity() < key(first).0.len() + key(first).1.len() {
+                return Err(batch_bound("a merged term's name passed its worker's share"));
+            }
+            self.name.extend_from_slice(prefix(s.shape.pre[first]));
+            self.name.extend_from_slice(self.iters[first].term());
+            self.pairs.clear();
+            self.at.clear();
+            self.starts.clear();
+            for k in 0..n {
+                let Some(meta) = self.heads[k].filter(|_| key_cmp((prefix(s.shape.pre[k]), self.iters[k].term()), (&[], &self.name)).is_eq()) else { continue };
+                self.starts.push(self.pairs.len());
+                let (idx, _) = segs[k];
+                let p = idx.postings(&meta);
+                let positions = idx.fields[meta.field as usize].has_positions();
+                let mut cursor = seg::PosCursor::default();
+                let mut left = meta.df as usize;
+                let mut at_block = 0u32;
+                let mut err: Option<io::Error> = None;
+                while at_block < idx.blocks() && err.is_none() {
+                    let end = idx.blocks().min(at_block.saturating_add(BLOCK_CHUNK));
+                    if t.tick(left.min(TICK)) {
+                        return Err(interrupted());
+                    }
+                    let (pairs, at) = (&mut self.pairs, &mut self.at);
+                    p.for_each_block(at_block..end, |blk, mut m, mut i| {
+                        while m != 0 && err.is_none() {
+                            let row = (blk << SHIFT | m.trailing_zeros()) as usize;
+                            let tf = p.tf(i);
+                            left = left.saturating_sub(1);
+                            let new = new_of[k][row];
+                            if new != u32::MAX {
+                                if pairs.len() == pairs.capacity() {
+                                    err = Some(batch_bound("a merged term's postings passed its worker's share"));
+                                    return;
+                                }
+                                pairs.push((new, tf, at.len()));
+                                if positions {
+                                    match p.positions_into(i, tf, &mut cursor, at, t) {
+                                        Ok(()) => {}
+                                        Err(PositionsStop::Stopped) => err = Some(interrupted()),
+                                        Err(PositionsStop::Full) => err = Some(batch_bound("a merged term's positions passed its worker's share")),
+                                    }
+                                }
+                            }
+                            i += 1;
+                            m &= m - 1;
+                        }
+                    });
+                    at_block = end;
+                }
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                self.heads[k] = self.iters[k].next();
+                #[cfg(feature = "oracle")]
+                crate::oracle::term_walked();
+            }
+            if t.term() {
+                return Err(interrupted());
+            }
+            if self.pairs.is_empty() {
+                continue; // a term with no live rows is left out
+            }
+            self.term_rows.clear();
+            self.tfs.clear();
+            self.sorted.clear();
+            let positions = s.shape.out_pos[seg::key_field(&self.name, s.shape.nf > 1) as usize];
+            if order == Order::Length {
+                self.sort_runs(t)?;
+                self.merge_runs(positions, t)?;
+            } else {
+                // in the order added, each input's rows follow the last's: already ascending
+                for &(row, tf, start) in &self.pairs {
+                    self.term_rows.push(row);
+                    self.tfs.push(tf);
+                    if positions {
+                        self.sorted.extend_from_slice(&self.at[start..start + tf as usize]);
+                    }
+                }
+            }
+            match enc.term_ticked(&mut out, &self.name, &self.term_rows, &self.tfs, &self.sorted, t) {
+                Ok(()) => {}
+                Err(EncodeStop::Stopped) => return Err(interrupted()),
+                Err(EncodeStop::Overrun) => return Err(batch_bound(format!("batch {b} encoded past its bound of {} bytes", s.bounds[b]))),
+            }
+        }
+        if out.bytes() > s.bounds[b] || out.reserved_bytes() > s.bounds[b] {
+            return Err(batch_bound(format!("batch {b} encoded {} bytes past its bound of {}", out.bytes(), s.bounds[b])));
+        }
+        Ok(out)
+    }
+
+    /// Each input's postings arrive ascending by new row (a part ordered by length keeps that
+    /// order in the merged rows); sorted in place as runs of at most `TICK`, the ticker told of
+    /// each first (R7). Rows within a term are distinct, so this order is W0's stable sort's.
+    fn sort_runs<T: TermTicker>(&mut self, t: &mut T) -> io::Result<()> {
+        self.runs.clear();
+        let len = self.pairs.len();
+        for (j, &start) in self.starts.iter().enumerate() {
+            let end = self.starts.get(j + 1).copied().unwrap_or(len);
+            let mut a = start;
+            while a < end {
+                let e = end.min(a + TICK);
+                if self.runs.len() == self.runs.capacity() {
+                    return Err(batch_bound("a merged term's sort runs passed its worker's share"));
+                }
+                if t.tick(e - a) {
+                    return Err(interrupted());
+                }
+                let run = &mut self.pairs[a..e];
+                if !run.is_sorted() {
+                    run.sort_unstable();
+                }
+                self.runs.push((a, e));
+                a = e;
+            }
+        }
+        Ok(())
+    }
+
+    /// Merges the sorted runs into the term's rows, tfs and positions, the ticker told of every
+    /// `TICK` elements first (R7).
+    fn merge_runs<T: TermTicker>(&mut self, positions: bool, t: &mut T) -> io::Result<()> {
+        self.heap.clear();
+        for (r, &(a, e)) in self.runs.iter().enumerate() {
+            if a < e {
+                self.heap.push(std::cmp::Reverse((self.pairs[a].0, r)));
+            }
+        }
+        let mut done = 0usize;
+        let total = self.pairs.len();
+        while let Some(std::cmp::Reverse((_, r))) = self.heap.pop() {
+            if done % TICK == 0 && t.tick(TICK.min(total - done)) {
+                return Err(interrupted());
+            }
+            let (a, e) = self.runs[r];
+            let (row, tf, start) = self.pairs[a];
+            self.term_rows.push(row);
+            self.tfs.push(tf);
+            if positions {
+                self.sorted.extend_from_slice(&self.at[start..start + tf as usize]);
+            }
+            self.runs[r].0 = a + 1;
+            if a + 1 < e {
+                self.heap.push(std::cmp::Reverse((self.pairs[a + 1].0, r)));
+            }
+            done += 1;
+        }
+        Ok(())
+    }
+}
+
+/// The byte-quota queue's state (R14 item 2), under one mutex.
+struct QueueState {
+    next: usize,
+    appended: usize,
+    queued: u64,
+    stop: bool,
+    workers: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path, queue_bytes: u64, scratch_limit: Option<u64>, output_limit: Option<u64>, stop: &dyn Fn() -> bool) -> io::Result<Assembled> {
+    let limit = scratch_limit.map(|m| seg::ScratchLimit::new(m, "scratch"));
+    let out_limit = output_limit.map(|m| seg::ScratchLimit::new(m, "output"));
+    let root = seg::TempDir::new_in_held(dir, "prepared", seg::Held::limited(limit.clone(), None))?;
+    let path = root.0.join("merged.seg");
+    let mut t = HostTicker::new(stop);
+    // a call first: the sizing pass's last stretch and assembly's first are two intervals
+    if t.call() {
+        return Err(interrupted());
+    }
+    let sh = &s.shape;
+    // E1: every live row as (length in the order field, segment, row), in its new order
+    let mut rows: Vec<(u32, u32, u32)> = Vec::new();
+    {
+        site!(Charge::E1Rows);
+        rows.try_reserve_exact(s.live).map_err(oom("a merge's rows"))?;
+        let ordered = |s_: usize| {
+            let idx = segs[s_].0;
+            idx.order() == Order::Length && idx.meta.order_field.map(|f| f as usize) == Some(sh.by)
+        };
+        if sh.order == Order::Length && (0..segs.len()).all(ordered) {
+            // each input already ascends by length: merge them (no sort)
+            let mut heap = std::collections::BinaryHeap::with_capacity(segs.len());
+            let mut next = vec![0usize; segs.len()];
+            let first_live = |k: usize, from: usize| (from..segs[k].0.rows()).find(|&r| is_live(segs[k].1, r));
+            let dl = |k: usize, r: usize| segs[k].0.fields.get(sh.by).map_or(0, |f| f.dl(r));
+            for k in 0..segs.len() {
+                if let Some(r) = first_live(k, 0) {
+                    heap.push(std::cmp::Reverse((dl(k, r), k as u32, r as u32)));
+                    next[k] = r + 1;
+                }
+            }
+            while let Some(std::cmp::Reverse(x)) = heap.pop() {
+                if rows.len() % (1 << 16) == 0 && t.tick(1 << 16) {
+                    return Err(interrupted());
+                }
+                rows.push(x);
+                let k = x.1 as usize;
+                if let Some(r) = first_live(k, next[k]) {
+                    heap.push(std::cmp::Reverse((dl(k, r), k as u32, r as u32)));
+                    next[k] = r + 1;
+                }
+            }
+        } else {
+            for (k, &(idx, del)) in segs.iter().enumerate() {
+                if t.tick((1 << 16).min(idx.rows())) {
+                    return Err(interrupted());
+                }
+                rows.extend((0..idx.rows()).filter(|&r| is_live(del, r)).map(|r| (idx.fields.get(sh.by).map_or(0, |f| f.dl(r)), k as u32, r as u32)));
+            }
+            if sh.order == Order::Length {
+                rows.sort_unstable();
+            }
+        }
+    }
+    if t.call() {
+        return Err(interrupted());
+    }
+    // E2: the row maps
+    const GONE: u32 = u32::MAX;
+    let new_of: Vec<Vec<u32>> = {
+        site!(Charge::E2RowMaps);
+        let mut v = Vec::with_capacity(segs.len());
+        for (idx, _) in segs {
+            let mut m = Vec::new();
+            m.try_reserve_exact(idx.rows()).map_err(oom("a merge's row maps"))?;
+            m.resize(idx.rows(), GONE);
+            v.push(m);
+        }
+        v
+    };
+    let mut new_of = new_of;
+    rows.iter().enumerate().for_each(|(new, &(_, k, r))| new_of[k as usize][r as usize] = new as u32);
+    // E3: the ids
+    let ids: Vec<u64> = {
+        site!(Charge::E3Ids);
+        rows.iter().map(|&(_, k, r)| segs[k as usize].0.id(r as usize)).collect()
+    };
+    // E4: each field's rows
+    let inputs: Vec<seg::FieldInput> = {
+        site!(Charge::E4FieldRows);
+        let mut inputs = Vec::with_capacity(sh.nf);
+        for f in 0..sh.nf {
+            if t.call() {
+                return Err(interrupted());
+            }
+            let at = |&(_, k, _): &(u32, u32, u32)| segs[k as usize].0.fields.get(f);
+            let null = |x: &(u32, u32, u32)| at(x).is_none_or(|fd| fd.is_null(x.2 as usize));
+            let nulls = s.fields[f].nulls.then(|| rows.iter().map(null).collect());
+            let mut ext = Vec::new();
+            ext.try_reserve_exact(s.fields[f].ext).map_err(oom("a merge's extents"))?;
+            for (new, x) in rows.iter().enumerate() {
+                if let Some(e) = at(x).and_then(|fd| fd.extent(x.2 as usize)) {
+                    if ext.len() == ext.capacity() {
+                        return Err(batch_bound("a field's extents passed what the sizing pass counted"));
+                    }
+                    ext.push((new as u32, e));
+                }
+            }
+            let dl = rows.iter().map(|x| at(x).map_or(0, |fd| fd.dl(x.2 as usize))).collect();
+            inputs.push(seg::FieldInput { cfg: sh.cfgs[f].clone(), dl, nulls, ext });
+        }
+        inputs
+    };
+    // E7: the columns, one at a time
+    let mut columns = {
+        site!(Charge::E7Columns);
+        Vec::with_capacity(sh.nc)
+    };
+    let col_dir = {
+        site!(Charge::E7Columns);
+        if sh.nc > 0 { Some(Arc::new(seg::TempDir::new_in_held(&root.0, "columns", seg::Held::limited(limit.clone(), None))?)) } else { None }
+    };
+    for c in 0..sh.nc {
+        site!(Charge::E7Columns);
+        let cin: Vec<Option<&column::ColumnData>> = segs.iter().map(|x| x.0.columns.get(c)).collect();
+        let mut tick = |k: usize| {
+            #[cfg(feature = "oracle")]
+            crate::oracle::work(k as u64);
+            let _ = k;
+            t.call()
+        };
+        columns.push(column::merge_column_with(&sh.specs[c], sh.impure[c], &cin, &rows, col_dir.as_ref(), &format!("column-{c}"), true, &mut tick)?);
+    }
+    // E5, E12: the assembler
+    let reserve = seg::AsmReserve { lex_bytes: s.lex_bytes, terms: s.terms, longest_key: s.longest, pos_words: s.field_pos_words.clone() };
+    let mut asm = {
+        site!(Charge::E12Assembler);
+        let asm = {
+            site!(Charge::E5FieldCopies);
+            seg::Assembler::new_exact(sh.order, sh.meta.clone(), inputs, columns, ids, &reserve)?
+        };
+        asm.to_file_held(&root.0, &path, Some(&seg::Held::limited(limit.clone(), out_limit.clone())), seg::Held::limited(limit.clone(), None))?
+    };
+    drop(reserve);
+    // the batches
+    let enc = asm.encoder();
+    let nb = s.batches.len();
+    if threads <= 1 || nb == 1 {
+        let mut w = Worker::new(segs, s)?;
+        for b in 0..nb {
+            if t.call() {
+                return Err(interrupted());
+            }
+            let e = w.encode(b, segs, s, &new_of, &enc, &mut t)?;
+            #[cfg(feature = "oracle")]
+            crate::oracle::queued(s.bounds[b]);
+            append(&mut asm, b, &e, s)?;
+            drop(e);
+        }
+    } else {
+        parallel(segs, s, threads, queue_bytes, &new_of, &enc, &mut asm, stop)?;
+    }
+    drop(enc);
+    drop(new_of);
+    drop(rows);
+    if t.call() {
+        return Err(interrupted());
+    }
+    let mut info = asm.info(0);
+    {
+        site!(Charge::E6Finalization);
+        asm.finish_file_prepared()?;
+    }
+    let len = std::fs::metadata(&path)?.len();
+    if output_limit.is_some_and(|m| len > m) {
+        return Err(refused(io::ErrorKind::StorageFull, "merge-scratch-limit", format!("this merge's output of {len} bytes passes its limit"), None));
+    }
+    info.bytes = len;
+    Ok(Assembled { path, len, info, _dir: root })
+}
+
+/// Appends batch `b`, recording it for the tests (`oracle::take_batches`).
+fn append(asm: &mut seg::Assembler, b: usize, e: &seg::Encoded, s: &Sizing) -> io::Result<()> {
+    #[cfg(feature = "oracle")]
+    crate::oracle::record_batch(e.first_name(), e.bytes(), s.bounds[b]);
+    let _ = (b, s);
+    asm.append_checked(e)
+}
+
+/// Workers encode batches under the byte quota; this thread appends them in order, calling the
+/// host's stop on every timed receive (10 ms) and every batch (R7, I29).
+#[allow(clippy::too_many_arguments)]
+fn parallel(segs: &[SegView], s: &Sizing, threads: usize, queue_bytes: u64, new_of: &[Vec<u32>], enc: &seg::Encoder, asm: &mut seg::Assembler, stop: &dyn Fn() -> bool) -> io::Result<()> {
+    let nb = s.batches.len();
+    let flag = AtomicBool::new(false);
+    let queue = (std::sync::Mutex::new(QueueState { next: 0, appended: 0, queued: 0, stop: false, workers: 0 }), std::sync::Condvar::new());
+    let mut panicked = None;
+    let done = std::thread::scope(|scope| {
+        let (send, recv) = std::sync::mpsc::channel::<(usize, std::thread::Result<io::Result<seg::Encoded>>)>();
+        for _ in 0..threads.min(nb) {
+            let (send, flag, queue, new_of, enc) = (send.clone(), &flag, &queue, new_of, enc);
+            scope.spawn(move || {
+                #[cfg(feature = "oracle")]
+                let _w = crate::oracle::WorkerCount::enter();
+                let mut w = match Worker::new(segs, s) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        let _ = send.send((usize::MAX, Ok(Err(e))));
+                        return;
+                    }
+                };
+                loop {
+                    let b = {
+                        let mut q = queue.0.lock().expect("no one panics holding it");
+                        if q.stop || q.next >= nb {
+                            return;
+                        }
+                        q.next += 1;
+                        q.next - 1
+                    };
+                    // the fixtures' rendezvous comes before the quota (I40)
+                    #[cfg(feature = "oracle")]
+                    if !crate::oracle::hold_point(b, flag) {
+                        return;
+                    }
+                    if !acquire(queue, b, s.bounds[b], queue_bytes) {
+                        return;
+                    }
+                    let mut t = FlagTicker { flag, done: 0 };
+                    let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.encode(b, segs, s, new_of, enc, &mut t)));
+                    if send.send((b, e)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(send);
+        let mut ready: Vec<Option<seg::Encoded>> = (0..nb).map(|_| None).collect();
+        let (mut at, mut done) = (0, Ok(()));
+        while at < nb && done.is_ok() && panicked.is_none() {
+            match recv.recv_timeout(std::time::Duration::from_millis(10)) {
+                Ok((b, e)) => match e {
+                    Ok(Ok(e)) => ready[b] = Some(e),
+                    Ok(Err(e)) => done = Err(e),
+                    Err(p) => panicked = Some(p),
+                },
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    done = Err(io::Error::other("a merge's workers ended before its batches did"));
+                }
+            }
+            if done.is_err() || panicked.is_some() {
+                break;
+            }
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(stop)) {
+                Ok(false) => {}
+                Ok(true) => {
+                    done = Err(interrupted());
+                    break;
+                }
+                Err(p) => {
+                    panicked = Some(p);
+                    break;
+                }
+            }
+            while let Some(e) = ready.get_mut(at).and_then(Option::take) {
+                if let Err(err) = append(asm, at, &e, s) {
+                    done = Err(err);
+                    break;
+                }
+                drop(e);
+                let mut q = queue.0.lock().expect("no one panics holding it");
+                q.queued -= s.bounds[at];
+                at += 1;
+                q.appended = at;
+                drop(q);
+                queue.1.notify_all();
+            }
+        }
+        // stop: the atomic first (workers poll it), then the queue's waiters, then every worker joins
+        flag.store(true, Relaxed);
+        queue.0.lock().expect("no one panics holding it").stop = true;
+        queue.1.notify_all();
+        #[cfg(feature = "oracle")]
+        crate::oracle::wake_holds();
+        done
+    });
+    if let Some(p) = panicked {
+        std::panic::resume_unwind(p);
+    }
+    done
+}
+
+/// Starts batch `b` under the quota (R14 item 2, C15): it is the next to append, or the queued
+/// batches plus its bound fit; tested and reserved under one hold of the mutex. False if the
+/// merge stopped.
+fn acquire(queue: &(std::sync::Mutex<QueueState>, std::sync::Condvar), b: usize, bound: u64, quota: u64) -> bool {
+    #[cfg(feature = "oracle")]
+    if crate::oracle::quota_mutant() {
+        // the RED mutant of `queue_quota_atomic`: tested and reserved under two holds
+        loop {
+            let q = queue.0.lock().expect("no one panics holding it");
+            if q.stop {
+                return false;
+            }
+            if b == q.appended || q.queued + bound <= quota {
+                break;
+            }
+            drop(queue.1.wait(q).expect("no one panics holding it"));
+        }
+        // a window between the test and the reservation, so that the race shows
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let mut q = queue.0.lock().expect("no one panics holding it");
+        q.queued += bound;
+        crate::oracle::queued(q.queued);
+        return true;
+    }
+    let mut q = queue.0.lock().expect("no one panics holding it");
+    while !q.stop && !(b == q.appended || q.queued + bound <= quota) {
+        q = queue.1.wait(q).expect("no one panics holding it");
+    }
+    if q.stop {
+        return false;
+    }
+    q.queued += bound;
+    #[cfg(feature = "oracle")]
+    crate::oracle::queued(q.queued);
+    let _ = q.workers;
+    true
+}
+
+impl Segment {
+    /// I12: column `column`'s bounds (as `column_bounds` gives them) with `stop` called every
+    /// 4,096 block summaries: `Interrupted` as soon as it returns true.
+    pub fn column_bounds_with(&self, column: u16, stop: &dyn Fn() -> bool) -> io::Result<crate::ColumnBounds> {
+        match self.index().columns.get(column as usize) {
+            None => Ok(crate::ColumnBounds { min_max: None, nulls: true }),
+            Some(c) => {
+                let b = c.column_bounds_with(stop)?;
+                Ok(crate::ColumnBounds { min_max: b.min_max.clone(), nulls: b.nulls != 0 })
+            }
+        }
+    }
+
+    /// R31: the length and CRC32 of the bytes this mapping holds (what `write_to` writes), 1 MiB
+    /// at a time, `stop` called before each: `Interrupted` as soon as it returns true.
+    pub fn checksum(&self, stop: &dyn Fn() -> bool) -> io::Result<(u64, u32)> {
+        struct Crc<'a> {
+            h: crc32fast::Hasher,
+            n: u64,
+            stop: &'a dyn Fn() -> bool,
+            pending: usize,
+        }
+        impl Write for Crc<'_> {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                let mut at = 0;
+                while at < b.len() {
+                    if self.pending == 0 {
+                        if (self.stop)() {
+                            return Err(interrupted());
+                        }
+                        self.pending = 1 << 20;
+                    }
+                    let k = self.pending.min(b.len() - at);
+                    self.h.update(&b[at..at + k]);
+                    #[cfg(feature = "oracle")]
+                    crate::oracle::work(k as u64);
+                    self.n += k as u64;
+                    self.pending -= k;
+                    at += k;
+                }
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut c = Crc { h: crc32fast::Hasher::new(), n: 0, stop, pending: 0 };
+        self.write_to(&mut c)?;
+        Ok((c.n, c.h.finalize()))
+    }
+
+    /// R14 class A3: exactly what opening these bytes allocates (the section table twice, fields
+    /// with their analyzer texts, columns), read from the header before anything is built. Err
+    /// where opening would refuse the header.
+    pub fn metadata_bytes(bytes: &[u8]) -> io::Result<u64> {
+        seg::metadata_bytes(bytes)
+    }
+
+    /// `metadata_bytes` of the bytes this segment was opened from (a mapped file's header); a
+    /// segment built in memory has none to read: Err(InvalidInput).
+    pub fn held_metadata_bytes(&self) -> io::Result<u64> {
+        let buf = self.0.held_bytes().ok_or_else(|| crate::bad_input("a segment built in memory has no header to read"))?;
+        seg::metadata_bytes(buf)
+    }
+}
+
+impl SegmentInfo {
+    /// The info of a merge that kept nothing (tests).
+    #[doc(hidden)]
+    pub fn empty_for_tests() -> SegmentInfo {
+        SegmentInfo { rows: 0, format_version: seg::VERSION, params: Params::default(), positions: false, bytes: 0, tuning: String::new(), schema: SchemaId::default(), fields: 0, columns: 0, order_field: None, impure: Vec::new() }
+    }
+}
+

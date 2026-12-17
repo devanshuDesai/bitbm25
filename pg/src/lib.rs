@@ -33,6 +33,7 @@ mod ids;
 mod inspect;
 #[cfg(feature = "measure")]
 mod measure;
+mod merge;
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 mod mutations;
 mod inject;
@@ -76,6 +77,8 @@ mod scale_tests;
 mod vacuum;
 #[cfg(any(test, feature = "pg_test"))]
 mod vacuum_tests;
+#[cfg(any(test, feature = "pg_test"))]
+mod merge_tests;
 mod verify;
 mod view;
 #[cfg(any(test, feature = "pg_test"))]

@@ -21,6 +21,10 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_pending_target_block",
     "bitbm25-mutation:test_pause_worker",
     "bitbm25-mutation:test_hold_worker_report",
+    "bitbm25-mutation:test_fail_reservation",
+    "bitbm25-mutation:test_cancel_in_expansion",
+    "bitbm25-mutation:test_skip_merge_lock",
+    "bitbm25-mutation:test_unlock_before_exclusion_swap",
     // SQL functions that change an index's pages
     "bitbm25-mutation:test_rewrite_pending_body",
     "bitbm25-mutation:test_append_head",
@@ -30,6 +34,8 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_set_pending_ordinal",
     "bitbm25-mutation:test_advance_generation",
     "bitbm25-mutation:test_exclusion_swap",
+    "bitbm25-mutation:test_merge_run",
+    "bitbm25-mutation:test_put_cache_file",
 ];
 
 /// Keeps `marker` in the code of the branch that calls this (R30: the optimizer may not drop the
@@ -69,7 +75,93 @@ pub(crate) static TEST_PENDING_TARGET_BLOCK: GucSetting<i32> = GucSetting::<i32>
 /// so the leader serializes it to its workers.
 pub(crate) static TEST_PAUSE_WORKER: GucSetting<i32> = GucSetting::<i32>::new(0);
 
+/// `bitbm25.test_fail_reservation`: `<check|pass1|pass2>:<site>:<ordinal>` fails that
+/// reservation of an analyzed row's expansion with OutOfMemory (the engine's `fail_reservation`;
+/// I34). '': none.
+pub(crate) static TEST_FAIL_RESERVATION: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+/// `bitbm25.test_cancel_in_expansion`: `<check|pass1|pass2>:<poll>`: at that pass's poll the
+/// expansion's stop sets a cancel pending, as a user's cancel would, and reports it (I11, I20).
+pub(crate) static TEST_CANCEL_IN_EXPANSION: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+/// `bitbm25.test_skip_merge_lock`: `bulk_delete` and `merge_all` take no merge lock (M15, I15).
+pub(crate) static TEST_SKIP_MERGE_LOCK: GucSetting<bool> = GucSetting::<bool>::new(false);
+/// `bitbm25.test_unlock_before_exclusion_swap`: `bulk_delete` releases the structure lock at
+/// `bitbm25-bulkdelete-unlocked` and takes it again before its swap (I15).
+pub(crate) static TEST_UNLOCK_BEFORE_EXCLUSION_SWAP: GucSetting<bool> = GucSetting::<bool>::new(false);
+
+/// The setting's text, None when unset or empty.
+fn text(g: &GucSetting<Option<CString>>) -> Option<String> {
+    g.get().and_then(|c| c.into_string().ok()).filter(|s| !s.is_empty())
+}
+
+/// Before an analyzed row's expansion: arms the engine's reservation hook from
+/// `bitbm25.test_fail_reservation` (disarms it when unset).
+pub(crate) fn arm_expansion() {
+    let Some(v) = text(&TEST_FAIL_RESERVATION) else {
+        let _ = bitbm25::oracle::fail_reservation(None);
+        return;
+    };
+    mark("bitbm25-mutation:test_fail_reservation");
+    let parts: Vec<&str> = v.split(':').collect();
+    let at = match parts[..] {
+        [pass, site, n] => n.parse::<u64>().map(|n| (pass, site, n)).map_err(|e| e.to_string()),
+        _ => Err("expected <pass>:<site>:<ordinal>".into()),
+    };
+    if let Err(e) = at.and_then(|a| bitbm25::oracle::fail_reservation(Some(a))) {
+        pgrx::error!("bitbm25.test_fail_reservation = '{v}': {e}");
+    }
+}
+
+/// The expansion's stop under `bitbm25.test_cancel_in_expansion`: true (a cancel set pending) at
+/// the named pass's named poll.
+pub(crate) fn expansion_cancel() -> bool {
+    let Some(v) = text(&TEST_CANCEL_IN_EXPANSION) else { return false };
+    let Some((pass, poll)) = v.split_once(':') else { pgrx::error!("bitbm25.test_cancel_in_expansion = '{v}': expected <pass>:<poll>") };
+    let poll: u64 = poll.parse().unwrap_or_else(|e| pgrx::error!("bitbm25.test_cancel_in_expansion = '{v}': {e}"));
+    if bitbm25::oracle::expansion_pass() != Some(pass) || bitbm25::oracle::expansion_polls() != poll {
+        return false;
+    }
+    mark("bitbm25-mutation:test_cancel_in_expansion");
+    // SAFETY: what a user's cancel sets (StatementCancelHandler), serviced by the next check.
+    unsafe {
+        pg_sys::QueryCancelPending = 1;
+        pg_sys::InterruptPending = 1;
+    }
+    true
+}
+
 pub(crate) fn register_gucs() {
+    GucRegistry::define_string_guc(
+        c"bitbm25.test_fail_reservation",
+        c"Test builds: fails one reservation of an analyzed row's expansion.",
+        c"<check|pass1|pass2>:<site>:<ordinal>; empty: none.",
+        &TEST_FAIL_RESERVATION,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"bitbm25.test_cancel_in_expansion",
+        c"Test builds: a cancel at one poll of an analyzed row's expansion.",
+        c"<check|pass1|pass2>:<poll>; empty: none.",
+        &TEST_CANCEL_IN_EXPANSION,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"bitbm25.test_skip_merge_lock",
+        c"Test builds: VACUUM takes no merge lock.",
+        c"Bypasses the merge lock (a negative control).",
+        &TEST_SKIP_MERGE_LOCK,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"bitbm25.test_unlock_before_exclusion_swap",
+        c"Test builds: a bulk delete releases the structure lock before its swap.",
+        c"Released at bitbm25-bulkdelete-unlocked and taken again before the swap (a negative control).",
+        &TEST_UNLOCK_BEFORE_EXCLUSION_SWAP,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
     GucRegistry::define_string_guc(
         c"bitbm25.test_pending_alloc_blocks",
         c"Test builds: blocks new pending pages take, in order.",

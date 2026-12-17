@@ -21,8 +21,19 @@ use crate::pending::{Capture, PendingRow};
 
 type Key = (u32, u32, u32, u64, u64); // tablespace, database, relfilenumber, incarnation, chain id
 
+/// A mapped segment as this backend keeps it: the mapping, whether its bytes were checksummed
+/// against the entry (R31: maintenance uses only such), and the token the slot got when the
+/// mapping was put in it (a counter, so a slot mapped again is told apart).
+#[derive(Clone)]
+struct Slot {
+    seg: Segment,
+    verified: bool,
+    token: u64,
+}
+
 thread_local! {
-    static SEGMENTS: RefCell<HashMap<Key, Segment>> = RefCell::new(HashMap::new());
+    static SEGMENTS: RefCell<HashMap<Key, Slot>> = RefCell::new(HashMap::new());
+    static TOKENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static EXCLUSIONS: RefCell<HashMap<Key, Exclusion>> = RefCell::new(HashMap::new());
     /// Each index's pending rows as segments (the key's chain id is 0, the pending list's).
     static PENDING: RefCell<HashMap<Key, PendingCache>> = RefCell::new(HashMap::new());
@@ -403,6 +414,105 @@ pub(crate) fn reindex_needed() -> ! {
         .raise()
 }
 
+/// R31: entry `e`'s segment as a mapping proved to hold its bytes. The slot's mapping if it was
+/// verified; else the slot's mapping (or the file, mapped) checksummed against the entry, the
+/// host's interrupt every 1 MiB through `stop`. A mismatch removes the slot and the file and logs
+/// `cache-file-mismatch`; then `Build::Alone` (a VACUUM) builds the file from the pages and
+/// verifies that mapping, and `Build::WaitForBuilder` returns `Damaged`. A missing file is built
+/// by either (`cache::ensure`).
+pub(crate) fn open_verified(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, how: Build, stop: &dyn Fn() -> bool) -> cache::Opened {
+    let k = slot_key(rel, incarnation, e.chain.chain_id);
+    let meta = read_meta(rel);
+    for round in 0..2 {
+        let slot = SEGMENTS.with(|c| c.borrow().get(&k).cloned());
+        let (seg, token) = match slot {
+            Some(s) if s.verified => return cache::Opened::Verified(cache::Verified { seg: s.seg, token: s.token }),
+            Some(s) => (s.seg, s.token),
+            None => {
+                let s = cache::ensure(rel, incarnation, meta.blocks, false, e, how);
+                let t = put_slot(k, s.clone(), false);
+                (s, t)
+            }
+        };
+        match cache::checksum_matches(&seg, e, stop) {
+            None => return cache::Opened::Stopped,
+            Some(true) => {
+                SEGMENTS.with(|c| {
+                    if let Some(s) = c.borrow_mut().get_mut(&k).filter(|s| s.token == token) {
+                        s.verified = true;
+                    }
+                });
+                return cache::Opened::Verified(cache::Verified { seg, token });
+            }
+            Some(false) => {
+                drop(seg);
+                SEGMENTS.with(|c| c.borrow_mut().remove(&k));
+                cache::remove_damaged(rel, incarnation, e);
+                if how == Build::WaitForBuilder || round == 1 {
+                    return cache::Opened::Damaged;
+                }
+            }
+        }
+    }
+    cache::Opened::Damaged
+}
+
+/// `open_verified`, then the entry's exclusion read and attached: the part maintenance consumes
+/// (bulk delete, grouping, merge inputs).
+pub(crate) fn verified_part(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, how: Build, stop: &dyn Fn() -> bool) -> Result<(cache::Verified, Part), cache::Opened> {
+    match open_verified(rel, incarnation, e, how, stop) {
+        cache::Opened::Verified(v) => {
+            let (meta, capture) = Capture::read(rel);
+            let _ = meta;
+            let k = |id: u64| slot_key(rel, incarnation, id);
+            let part = with_exclusion(rel, &capture, e, &k, v.seg.clone());
+            Ok((v, part))
+        }
+        other => Err(other),
+    }
+}
+
+/// The verified parts of a VACUUM's view, in place of its parts (R31), its stop the host's
+/// interrupt.
+pub(crate) fn verify_view(rel: &PgRelation, view: &mut View) {
+    for (i, e) in view.entries.iter().enumerate() {
+        match verified_part(rel, view.incarnation, e, Build::Alone, &crate::diag::engine_interrupt) {
+            Ok((_, part)) => view.parts[i] = part,
+            Err(cache::Opened::Stopped) => pgrx::check_for_interrupts(),
+            Err(_) => crate::diag::raise_io(&format!("verify the cache file of segment {}", e.chain.chain_id), std::io::Error::new(std::io::ErrorKind::InvalidData, "its bytes differ from the segment's after a rebuild")),
+        }
+    }
+}
+
+/// This backend's slot key for chain `id` of `rel` at `incarnation`.
+fn slot_key(rel: &PgRelation, incarnation: u64, id: u64) -> Key {
+    // SAFETY: an open relation's locator.
+    let l = unsafe { (*rel.as_ptr()).rd_locator };
+    (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32(), incarnation, id)
+}
+
+/// This backend's mappings of `rel`'s segments: how many, their bytes, and the Rust heap each
+/// retains (its header's metadata).
+#[cfg(feature = "measure")]
+pub(crate) fn mappings(rel: &PgRelation) -> (usize, u64, u64) {
+    // SAFETY: an open relation's locator.
+    let l = unsafe { (*rel.as_ptr()).rd_locator };
+    let mine = |k: &Key| (k.0, k.1, k.2) == (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32());
+    SEGMENTS.with(|c| {
+        let c = c.borrow();
+        let slots: Vec<&Slot> = c.iter().filter(|(k, _)| mine(k)).map(|(_, s)| s).collect();
+        let mapped = slots.iter().map(|s| s.seg.serialized_len()).sum();
+        let meta = slots.iter().map(|s| s.seg.held_metadata_bytes().unwrap_or(0)).sum();
+        (slots.len(), mapped, meta)
+    })
+}
+
+/// Tests: the slot of entry `e`: whether it is mapped, verified, and its token.
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn slot_state(rel: &PgRelation, incarnation: u64, chain_id: u64) -> Option<(bool, u64)> {
+    SEGMENTS.with(|c| c.borrow().get(&slot_key(rel, incarnation, chain_id)).map(|s| (s.verified, s.token)))
+}
+
 /// Tests: forgets this backend's mapped segments, exclusions and pending rows' segment of `index`,
 /// as a backend that never read it.
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
@@ -615,11 +725,27 @@ pub(crate) fn open_entries(rel: &PgRelation, capture: Capture, desc: Arc<Descrip
 /// recovery, as on the pending list (R16, C4).
 fn segment_part(rel: &PgRelation, capture: &Capture, e: &SegmentEntry, key: &impl Fn(u64) -> Key, how: Build) -> Part {
     let blocks = capture.blocks;
-    let seg = SEGMENTS.with(|c| c.borrow().get(&key(e.chain.chain_id)).cloned()).unwrap_or_else(|| {
+    let seg = SEGMENTS.with(|c| c.borrow().get(&key(e.chain.chain_id)).map(|s| s.seg.clone())).unwrap_or_else(|| {
         let s = cache::ensure(rel, capture.incarnation, blocks, capture.began_in_recovery, e, how);
-        SEGMENTS.with(|c| c.borrow_mut().insert(key(e.chain.chain_id), s.clone()));
+        put_slot(key(e.chain.chain_id), s.clone(), false);
         s
     });
+    with_exclusion(rel, capture, e, key, seg)
+}
+
+/// Puts `seg` in its slot with a new token, and returns the token.
+fn put_slot(k: Key, seg: Segment, verified: bool) -> u64 {
+    let token = TOKENS.with(|t| {
+        t.set(t.get() + 1);
+        t.get()
+    });
+    SEGMENTS.with(|c| c.borrow_mut().insert(k, Slot { seg, verified, token }));
+    token
+}
+
+/// `seg` with entry `e`'s exclusion, from the backend's cache or read (and cached).
+fn with_exclusion(rel: &PgRelation, capture: &Capture, e: &SegmentEntry, key: &impl Fn(u64) -> Key, seg: Segment) -> Part {
+    let blocks = capture.blocks;
     let ex = e.exclusion.map(|c| {
         EXCLUSIONS.with(|x| x.borrow().get(&key(c.chain_id)).cloned()).unwrap_or_else(|| {
             let bytes = read_chain(rel, &c, Kind::Exclusion, blocks).unwrap_or_else(|err| stamp_mismatch_error_in(err, capture.began_in_recovery));

@@ -45,6 +45,7 @@ pub mod lab;
 #[cfg(any(test, feature = "oracle"))]
 pub mod oracle;
 mod pred;
+mod prepared;
 mod msm;
 mod query;
 mod rescore;
@@ -74,6 +75,7 @@ pub use rescore::{check_params, LeafExplain, Policy, Rescore, ScoreExplain, Term
 pub use span::{PosFilter, Span};
 pub use tin::outline::{outline, Outline, OutlineNode, Word as OutlineWord};
 pub use tin::TinqlOptions;
+pub use prepared::{Assembled, PreparedMerge, MERGE_FIXED};
 pub use seg::{BuildOptions, Builder, Segment, SegmentInfo};
 /// The most bytes this process's scratch files held at once since the last call: a merge's
 /// temporary files, counted as they are written (feature `measure`, a host's measurement builds).
@@ -2836,6 +2838,8 @@ fn merge_needs(segs: &[SegView], threads: usize) -> usize {
                 segs[s].0.postings(&meta).for_each(segs[s].0.blocks(), |_, tf, _| positions += tf as usize);
             }
             heads[s] = iters[s].next();
+            #[cfg(feature = "oracle")]
+            oracle::term_walked();
         }
         largest = largest.max(postings * PER_POSTING + positions * PER_POSITION);
         while cuts.get(batch).is_some_and(|cut| name[..] >= cut[..]) {
@@ -3030,6 +3034,8 @@ fn merged(segs: &[SegView], schema: Option<&Schema>, file: Option<(&Path, &Path,
                     }
                 });
                 heads[s] = iters[s].next();
+                #[cfg(feature = "oracle")]
+                oracle::term_walked();
             }
             if pairs.is_empty() {
                 continue; // a term with no live rows is left out

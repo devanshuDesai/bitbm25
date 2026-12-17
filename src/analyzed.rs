@@ -512,9 +512,76 @@ impl AnalyzedSink for CheckOnly {
 /// prefix of the previous term plus a suffix of the bytes left) and one positions buffer of at
 /// most the bytes left. Validates everything R21 lists, including the whole-row span total;
 /// sums are checked u64. Errors: InvalidData, refusal id `analyzed-row-invalid`.
-pub fn decode_analyzed(schema: &Schema, record_fields: usize, section: &[u8], sink: &mut impl AnalyzedSink) -> io::Result<()> {
+///
+/// Both buffers grow fallibly (`OutOfMemory`), and `stop` is called first, then every 4,096 terms, before a
+/// term that would take the expanded bytes since the last call past 1 MiB, and every 2^18
+/// positions within one term, whatever the sink (I11, I20): `Interrupted` once it returns true.
+pub fn decode_analyzed(schema: &Schema, record_fields: usize, section: &[u8], sink: &mut impl AnalyzedSink, stop: &dyn Fn() -> bool) -> io::Result<()> {
+    #[cfg(feature = "fail_reservation")]
+    let _pass = crate::oracle::Pass::enter(crate::oracle::PASS_CHECK);
     let fields = &schema.fields;
-    decode(record_fields, fields.len(), |f| (term_limit(&fields[f].analyzer), fields[f].positions), section, sink)
+    decode(record_fields, fields.len(), |f| (term_limit(&fields[f].analyzer), fields[f].positions), section, sink, stop)
+}
+
+/// Where an analyzed row's expansion reserves memory: what `oracle::fail_reservation` names (I34).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Reserve {
+    /// The decoder's term buffer.
+    Term = 0,
+    /// The decoder's position list.
+    Positions = 1,
+    /// A new key the builder keeps.
+    Key = 2,
+    /// The builder's term map and posting lists, before a row's terms are posted.
+    Map = 3,
+    /// A posting list, before a posting is appended.
+    Posting = 4,
+    /// A several-field segment's lexicon key.
+    LexiconKey = 5,
+}
+
+/// `OutOfMemory` for a reservation at `site` that the allocator (or the test hook) refused.
+pub(crate) fn out_of_memory(site: Reserve) -> io::Error {
+    io::Error::new(io::ErrorKind::OutOfMemory, format!("out of memory expanding an analyzed row ({site:?})"))
+}
+
+/// The test hook's turn at a reservation at `site`; nothing outside `fail_reservation` builds.
+#[inline(always)]
+pub(crate) fn reservation(_site: Reserve) -> io::Result<()> {
+    #[cfg(feature = "fail_reservation")]
+    if crate::oracle::reservation_fails(_site as u8) {
+        return Err(out_of_memory(_site));
+    }
+    Ok(())
+}
+
+/// Room for `extra` more items in `v`, fallibly (amortized growth).
+#[inline]
+pub(crate) fn reserve<T>(v: &mut Vec<T>, extra: usize, site: Reserve) -> io::Result<()> {
+    reservation(site)?;
+    v.try_reserve(extra).map_err(|_| out_of_memory(site))
+}
+
+/// Room for exactly `extra` more items in `v`, fallibly.
+#[inline]
+pub(crate) fn reserve_exact<T>(v: &mut Vec<T>, extra: usize, site: Reserve) -> io::Result<()> {
+    reservation(site)?;
+    v.try_reserve_exact(extra).map_err(|_| out_of_memory(site))
+}
+
+/// How often the decoder calls its stop: terms, expanded term bytes, positions within a term.
+const POLL_TERMS: usize = 4096;
+const POLL_BYTES: u64 = 1 << 20;
+const POLL_POSITIONS: u64 = 1 << 18;
+
+fn polled(stop: &dyn Fn() -> bool) -> io::Result<()> {
+    #[cfg(feature = "fail_reservation")]
+    crate::oracle::expansion_polled();
+    match stop() {
+        true => Err(crate::interrupted()),
+        false => Ok(()),
+    }
 }
 
 /// The section's bytes not yet read.
@@ -555,10 +622,12 @@ impl<'a> Reader<'a> {
 /// `decode_analyzed` over `fields` fields, `field(f)` giving field `f`'s term limit and whether
 /// it keeps positions. Limits the builder also checks (the span total, positions) are checked
 /// after `sink` has seen the item, so a builder sink refuses with its own `builder-limit`.
-pub(crate) fn decode(record_fields: usize, fields: usize, field: impl Fn(usize) -> (Option<usize>, bool), section: &[u8], sink: &mut impl AnalyzedSink) -> io::Result<()> {
+pub(crate) fn decode(record_fields: usize, fields: usize, field: impl Fn(usize) -> (Option<usize>, bool), section: &[u8], sink: &mut impl AnalyzedSink, stop: &dyn Fn() -> bool) -> io::Result<()> {
     if record_fields > fields {
         return Err(invalid(format!("a section written under {record_fields} fields, for a schema of {fields}")));
     }
+    // a call at the start, so that each pass's first stretch is bounded as its others are
+    polled(stop)?;
     let mut r = Reader(section);
     let present = r.varint()?;
     if present > record_fields as u64 {
@@ -566,6 +635,8 @@ pub(crate) fn decode(record_fields: usize, fields: usize, field: impl Fn(usize) 
     }
     let (mut total, mut term_bytes, mut last_field) = (0u64, 0u64, None);
     let (mut term, mut positions): (Vec<u8>, Vec<u32>) = (Vec::new(), Vec::new());
+    // terms and expanded bytes since the stop's last call
+    let (mut since_terms, mut since_bytes) = (0usize, 0u64);
     for _ in 0..present {
         let f = r.varint()?;
         if f >= record_fields as u64 || last_field.is_some_and(|l| f <= l) {
@@ -604,11 +675,20 @@ pub(crate) fn decode(record_fields: usize, fields: usize, field: impl Fn(usize) 
             if term_bytes > term_bytes_limit() {
                 return Err(invalid(format!("a row's distinct terms hold at most {} bytes", limit_text(term_bytes_limit()))));
             }
+            let expanded = shared.saturating_add(len);
+            if since_terms + 1 > POLL_TERMS || since_bytes.saturating_add(expanded) > POLL_BYTES {
+                polled(stop)?;
+                (since_terms, since_bytes) = (0, 0);
+            }
+            (since_terms, since_bytes) = (since_terms + 1, since_bytes.saturating_add(expanded));
+            #[cfg(feature = "oracle")]
+            crate::oracle::expanded(1, expanded, 0);
             let suffix = r.take(len)?;
             if k > 0 && suffix <= &term[shared as usize..] {
                 return Err(invalid(format!("field {f}: terms not ascending")));
             }
             term.truncate(shared as usize);
+            reserve(&mut term, suffix.len(), Reserve::Term)?;
             term.extend_from_slice(suffix);
             let tf = r.varint()?;
             if tf == 0 || keeps && tf > r.left() {
@@ -620,8 +700,15 @@ pub(crate) fn decode(record_fields: usize, fields: usize, field: impl Fn(usize) 
             };
             positions.clear();
             if keeps {
+                // tf <= the bytes left (checked above)
+                reserve(&mut positions, tf as usize, Reserve::Positions)?;
                 let mut p = 0u64;
-                for _ in 0..tf {
+                for j in 0..tf {
+                    if j > 0 && j % POLL_POSITIONS == 0 {
+                        polled(stop)?;
+                    }
+                    #[cfg(feature = "oracle")]
+                    crate::oracle::expanded(0, 0, 1);
                     p = p.saturating_add(r.varint()?);
                     if p >= extent {
                         return Err(invalid(format!("field {f}: a position at or past its extent {extent}")));

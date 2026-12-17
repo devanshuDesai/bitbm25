@@ -214,8 +214,12 @@ pub(crate) unsafe fn put(page: *mut u8, bytes: &[u8]) {
 
 /// Changes the metapage under its exclusive lock, WAL-logged with Generic WAL, and returns what
 /// `f` returned. `f` may raise an error (claims refuse a full metapage, extending can fail): it
-/// changes a copy, and the lock is released as the error unwinds. Nothing between
-/// `GenericXLogStart` and `GenericXLogFinish` raises.
+/// changes a copy, and the lock is released as the error unwinds. Of the calls from
+/// `GenericXLogStart` to `GenericXLogFinish`, only `GenericXLogStart` can raise: its palloc of
+/// the state, out of memory, before anything is registered or changed. That ERROR unwinds past
+/// this frame with the metapage's `Buf` held, whose drop releases it by R34's rule (Task 9 Step
+/// 0: the hold-off count errfinish zeroed is taken once more for the release to resume; t/058).
+/// Registering the buffer allocates nothing, and `GenericXLogFinish` runs in a critical section.
 pub(crate) fn update_meta<T>(rel: &PgRelation, f: impl FnOnce(&mut Meta) -> T) -> T {
     let b = Buf::read(rel.as_ptr(), 0, Lock::Exclusive);
     // SAFETY: the exclusively locked metapage, changed through Generic WAL's copy of it.

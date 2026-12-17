@@ -329,7 +329,7 @@ fn same_segment(s: &Schema, rows: &[Row], impure: Option<u16>, what: &str, seen:
             a.add_row(id as u64, texts, &row.values).unwrap_or_else(|e| panic!("{what}: add_row {row:?}: {e}"));
             let section = analyze(&ra, &mut scratch, texts).unwrap_or_else(|e| panic!("{what}: analyze_row {row:?}: {e}"));
             assert!(section == reference_section(s, texts), "{what}: the section of {row:?} is not the layout's bytes");
-            decode_analyzed(s, s.fields.len(), &section, &mut CheckOnly).unwrap_or_else(|e| panic!("{what}: decode {row:?}: {e}"));
+            decode_analyzed(s, s.fields.len(), &section, &mut CheckOnly, &|| false).unwrap_or_else(|e| panic!("{what}: decode {row:?}: {e}"));
             b.add_analyzed(id as u64, s.fields.len(), &section, &row.values).unwrap_or_else(|e| panic!("{what}: add_analyzed {row:?}: {e}"));
             observe(s, texts, seen);
         });
@@ -401,7 +401,7 @@ fn ngram_terms_round_trip() {
         for (id, v) in values.iter().enumerate() {
             let texts = [Some(TextValue::One(v))];
             let section = analyze(&ra, &mut scratch, &texts).unwrap_or_else(|e| panic!("{form}: {e}"));
-            decode_analyzed(&s, 1, &section, &mut CheckOnly).unwrap_or_else(|e| panic!("{form}: {e}"));
+            decode_analyzed(&s, 1, &section, &mut CheckOnly, &|| false).unwrap_or_else(|e| panic!("{form}: {e}"));
             x.add_row(id as u64, &texts, &[]).unwrap();
             y.add_analyzed(id as u64, 1, &section, &[]).unwrap();
             if form.starts_with("ngram") {
@@ -412,7 +412,7 @@ fn ngram_terms_round_trip() {
                 if most > 256 {
                     oracle::set_term_limit(256);
                     assert_eq!(refused(analyze(&ra, &mut scratch, &texts)), INVALID, "{form}");
-                    assert_eq!(refused(decode_analyzed(&s, 1, &section, &mut CheckOnly)), INVALID, "{form}");
+                    assert_eq!(refused(decode_analyzed(&s, 1, &section, &mut CheckOnly, &|| false)), INVALID, "{form}");
                     oracle::set_term_limit(0);
                 }
             }
@@ -439,13 +439,13 @@ fn analyze_row_refuses_what_decode_refuses() {
     let section = analyze(&ra, &mut scratch, &long).unwrap();
     oracle::set_term_limit(4);
     assert_eq!(refused(ra.analyze_row(&mut scratch, &long, &mut out, &|| false)), INVALID);
-    assert_eq!(refused(decode_analyzed(&s, 2, &section, &mut CheckOnly)), INVALID);
+    assert_eq!(refused(decode_analyzed(&s, 2, &section, &mut CheckOnly, &|| false)), INVALID);
     oracle::set_term_limit(0);
     let six = [Some(TextValue::One("a b c")), Some(TextValue::One("d e f"))];
     let section = analyze(&ra, &mut scratch, &six).unwrap();
     oracle::set_span_limit(5);
     assert_eq!(refused(ra.analyze_row(&mut scratch, &six, &mut out, &|| false)), INVALID);
-    assert_eq!(refused(decode_analyzed(&s, 2, &section, &mut CheckOnly)), INVALID);
+    assert_eq!(refused(decode_analyzed(&s, 2, &section, &mut CheckOnly, &|| false)), INVALID);
     oracle::set_span_limit(6);
     ra.analyze_row(&mut scratch, &six, &mut out, &|| false).unwrap();
     oracle::set_span_limit(0);
@@ -574,7 +574,7 @@ fn analyzed_section_round_trips() {
                     row.with(|texts| {
                         let section = analyze(&ra, &mut scratch, texts).unwrap();
                         let mut got = Collect::default();
-                        decode_analyzed(&s, 3, &section, &mut got).unwrap();
+                        decode_analyzed(&s, 3, &section, &mut got, &|| false).unwrap();
                         assert_eq!(got.0, expected(&s, texts), "{form} {gaps:?} {positions} {row:?}");
                     });
                 }
@@ -594,7 +594,7 @@ fn analyzed_section_under_wider_schema() {
         row.with(|texts| {
             let section = analyze(&ra, &mut scratch, texts).unwrap();
             let mut got = Collect::default();
-            decode_analyzed(&four, 2, &section, &mut got).unwrap();
+            decode_analyzed(&four, 2, &section, &mut got, &|| false).unwrap();
             assert!(got.0.iter().all(|f| f.field < 2), "fields 2 and 3 absent");
             assert_eq!(got.0, expected(&two, texts));
             let wide: Vec<Option<TextValue>> = texts.iter().copied().chain([None, None]).collect();
@@ -649,7 +649,7 @@ fn analyzed_section_refusals() {
     let valid = sec().v(1).v(0).v(2).v(0).v(2).term(0, b"a", 1).v(0).term(0, b"b", 1).v(1);
     let bare = sec().v(1).v(0).v(2).v(0).v(2).term(0, b"a", 1).term(0, b"b", 1);
     let accepted = |s: &Schema, fields: usize, sec: &Sec| {
-        decode_analyzed(s, fields, &sec.0, &mut CheckOnly).unwrap();
+        decode_analyzed(s, fields, &sec.0, &mut CheckOnly, &|| false).unwrap();
         builder(s).add_analyzed(0, fields, &sec.0, &[]).unwrap();
     };
     accepted(&with, 2, &valid);
@@ -687,7 +687,7 @@ fn analyzed_section_refusals() {
         ("tfs past 2^64", &without, 2, sec().v(1).v(0).v(1).v(0).v(2).term(0, b"a", 1).term(0, b"b", u64::MAX)),
     ];
     for (what, s, fields, sec) in cases {
-        assert_eq!(refused(decode_analyzed(s, fields, &sec.0, &mut CheckOnly)), INVALID, "{what}: CheckOnly");
+        assert_eq!(refused(decode_analyzed(s, fields, &sec.0, &mut CheckOnly, &|| false)), INVALID, "{what}: CheckOnly");
         let mut b = builder(s);
         let built = if what.starts_with("a span total") { (io::ErrorKind::InvalidInput, "builder-limit") } else { INVALID };
         assert_eq!(refused(b.add_analyzed(0, fields, &sec.0, &[])), built, "{what}: add_analyzed");
@@ -696,7 +696,7 @@ fn analyzed_section_refusals() {
     // zero position gaps (one term twice at one position) decode
     let twice = sec().v(1).v(0).v(2).v(2).v(1).term(0, b"a", 2).v(3).v(0);
     let mut got = Collect::default();
-    decode_analyzed(&with, 2, &twice.0, &mut got).unwrap();
+    decode_analyzed(&with, 2, &twice.0, &mut got, &|| false).unwrap();
     assert_eq!(got.0, [Field { field: 0, dl: 2, extent: 4, terms: vec![(b"a".to_vec(), 2, vec![3, 3])] }]);
     accepted(&with, 2, &twice);
 }
@@ -722,7 +722,7 @@ fn analyzed_section_allocation() {
     ];
     for (what, s, sec) in refusals {
         let before = allocated();
-        assert_eq!(refused(decode_analyzed(s, 1, &sec.0, &mut CheckOnly)), INVALID, "{what}");
+        assert_eq!(refused(decode_analyzed(s, 1, &sec.0, &mut CheckOnly, &|| false)), INVALID, "{what}");
         assert!(allocated() - before < 64 << 10, "{what}: CheckOnly allocated {}", allocated() - before);
         let mut b = builder(s);
         let before = allocated();
@@ -731,7 +731,7 @@ fn analyzed_section_allocation() {
     }
     for (what, s, sec) in [("10,000 terms of 2,692 bytes", &max, many), ("a 5,000-byte term under maxtoken=none", &none, long(5000))] {
         let before = allocated();
-        decode_analyzed(s, 1, &sec.0, &mut CheckOnly).unwrap_or_else(|e| panic!("{what}: {e}"));
+        decode_analyzed(s, 1, &sec.0, &mut CheckOnly, &|| false).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert!(allocated() - before < 64 << 10, "{what}: CheckOnly allocated {}", allocated() - before);
         builder(s).add_analyzed(0, 1, &sec.0, &[]).unwrap_or_else(|e| panic!("{what}: {e}"));
     }
@@ -754,7 +754,7 @@ fn analyzed_section_term_bytes_bounded() {
     let mut b = builder(&s);
     let t = std::time::Instant::now();
     BUDGET.with(|x| x.set(allocated() + (64 << 20)));
-    let checked = decode_analyzed(&s, 1, &sec.0, &mut CheckOnly).map_err(|e| (e.kind(), id_of(&e)));
+    let checked = decode_analyzed(&s, 1, &sec.0, &mut CheckOnly, &|| false).map_err(|e| (e.kind(), id_of(&e)));
     let built = b.add_analyzed(0, 1, &sec.0, &[]).map_err(|e| (e.kind(), id_of(&e)));
     BUDGET.with(|x| x.set(0));
     assert_eq!((checked, built), (Err(INVALID), Err(INVALID)));
@@ -775,12 +775,12 @@ fn row_term_bytes_limit() {
     let section = analyze(&ra, &mut scratch, &row).unwrap();
     oracle::set_term_bytes_limit(10);
     assert_eq!(refused(analyze(&ra, &mut scratch, &row)), INVALID);
-    assert_eq!(refused(decode_analyzed(&s, 2, &section, &mut CheckOnly)), INVALID);
+    assert_eq!(refused(decode_analyzed(&s, 2, &section, &mut CheckOnly, &|| false)), INVALID);
     assert_eq!(refused(builder(&s).add_analyzed(0, 2, &section, &[])), INVALID);
     assert_eq!(refused(builder(&s).add_row(0, &row, &[])), (io::ErrorKind::InvalidInput, "builder-limit"));
     oracle::set_term_bytes_limit(11);
     assert_eq!(analyze(&ra, &mut scratch, &row).unwrap(), section);
-    decode_analyzed(&s, 2, &section, &mut CheckOnly).unwrap();
+    decode_analyzed(&s, 2, &section, &mut CheckOnly, &|| false).unwrap();
     let (mut x, mut y) = (builder(&s), builder(&s));
     x.add_row(0, &row, &[]).unwrap();
     y.add_analyzed(0, 2, &section, &[]).unwrap();

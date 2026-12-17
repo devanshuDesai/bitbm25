@@ -1,0 +1,1388 @@
+//! Write path, Task 9 (R14, C1–C22, I11, I20, I29, I34, I40, I41): the prepared merge's memory,
+//! its stops and its limits, and an analyzed row's fallible, interruptible expansion.
+//!
+//! Its own binary, for a counting `#[global_allocator]` that charges each allocation to the site
+//! the engine names (`oracle::Site`, C22) and can refuse past a ceiling (C4, I11). Run as
+//! `cargo test --test merge_memory --features oracle,fail_reservation -- --test-threads=1`
+//! (`required-features` in Cargo.toml); every test also takes one lock, so a parallel run is
+//! still serial.
+//!
+//! The inputs of the W0 cases are built exactly as `freeze_w0.rs` built them (its `cases()` and
+//! helpers, copied below), so `unprepared_merge_is_w0` compares against `tests/data/w0_merge.json`.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use bitbm25::oracle;
+use bitbm25::{Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, Merge, Part, Schema, SchemaId, Segment, SegmentInfo, TextValue, Value, MERGE_FIXED};
+use serde_json::{json, Value as Json};
+
+// ---- the allocator ----
+
+/// Each block carries a header before it: its size and the site it is charged to.
+const HDR: usize = 16;
+const SITES: usize = 256;
+
+static NOW: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+static SITE_LIVE: [AtomicI64; SITES] = [const { AtomicI64::new(0) }; SITES];
+static SITE_PEAK: [AtomicI64; SITES] = [const { AtomicI64::new(0) }; SITES];
+/// Refuse an allocation that would take the live bytes past this (0: never).
+static CEILING: AtomicUsize = AtomicUsize::new(0);
+/// While set, a realloc that grows a block past 64 KiB is counted (`no_large_growth`).
+static WATCH: AtomicBool = AtomicBool::new(false);
+static GROWS: AtomicUsize = AtomicUsize::new(0);
+static LARGEST_GROW: AtomicUsize = AtomicUsize::new(0);
+
+struct Tagged;
+
+fn charge(site: u8, n: i64) {
+    if site == oracle::IGNORED {
+        return;
+    }
+    let now = if n >= 0 { NOW.fetch_add(n as usize, Relaxed) + n as usize } else { NOW.fetch_sub((-n) as usize, Relaxed) - (-n) as usize };
+    PEAK.fetch_max(now, Relaxed);
+    let s = SITE_LIVE[site as usize].fetch_add(n, Relaxed) + n;
+    SITE_PEAK[site as usize].fetch_max(s, Relaxed);
+}
+
+unsafe impl GlobalAlloc for Tagged {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let a = l.align().max(HDR);
+        let site = oracle::current_site();
+        let ceiling = CEILING.load(Relaxed);
+        if ceiling != 0 && site != oracle::IGNORED && NOW.load(Relaxed) + l.size() > ceiling {
+            return std::ptr::null_mut();
+        }
+        let p = unsafe { System.alloc(Layout::from_size_align_unchecked(l.size() + a, a)) };
+        if p.is_null() {
+            return p;
+        }
+        let user = unsafe { p.add(a) };
+        unsafe { (user.sub(HDR) as *mut [u64; 2]).write([l.size() as u64, site as u64]) };
+        charge(site, l.size() as i64);
+        user
+    }
+
+    unsafe fn dealloc(&self, user: *mut u8, l: Layout) {
+        let a = l.align().max(HDR);
+        let [size, site] = unsafe { (user.sub(HDR) as *const [u64; 2]).read() };
+        charge(site as u8, -(size as i64));
+        unsafe { System.dealloc(user.sub(a), Layout::from_size_align_unchecked(l.size() + a, a)) };
+    }
+
+    unsafe fn realloc(&self, user: *mut u8, l: Layout, new: usize) -> *mut u8 {
+        if WATCH.load(Relaxed) && new > l.size() && new > 64 << 10 && oracle::current_site() != oracle::IGNORED {
+            GROWS.fetch_add(1, Relaxed);
+            LARGEST_GROW.fetch_max(new, Relaxed);
+        }
+        // the new block before the old is freed, as the system allocator may need
+        let n = unsafe { self.alloc(Layout::from_size_align_unchecked(new, l.align())) };
+        if !n.is_null() {
+            unsafe { std::ptr::copy_nonoverlapping(user, n, l.size().min(new)) };
+            unsafe { self.dealloc(user, l) };
+        }
+        n
+    }
+}
+
+#[global_allocator]
+static A: Tagged = Tagged;
+
+/// Every test runs alone: the allocator's figures and the oracle's switches are global.
+fn serial() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    oracle::drop_charge(0);
+    oracle::set_quota_mutant(false);
+    oracle::set_overrun_batch(None);
+    oracle::clear_holds();
+    oracle::fail_reservation(None).unwrap();
+    CEILING.store(0, Relaxed);
+    g
+}
+
+/// What `f` allocated at its peak above the live bytes when it started, in all and by site.
+struct Peaks {
+    total: usize,
+    sites: [i64; SITES],
+}
+
+/// The allocator's figures from now: the base the peaks of `peaks` are measured from.
+struct Base {
+    now: usize,
+    sites: [i64; SITES],
+}
+
+fn base() -> Base {
+    let now = NOW.load(Relaxed);
+    PEAK.store(now, Relaxed);
+    let sites = std::array::from_fn(|s| {
+        let v = SITE_LIVE[s].load(Relaxed);
+        SITE_PEAK[s].store(v, Relaxed);
+        v
+    });
+    Base { now, sites }
+}
+
+/// The peaks since `restart` (or `base`), above `b`.
+fn peaks(b: &Base) -> Peaks {
+    Peaks { total: PEAK.load(Relaxed).saturating_sub(b.now), sites: std::array::from_fn(|s| SITE_PEAK[s].load(Relaxed) - b.sites[s]) }
+}
+
+/// Starts the peaks again from the live figures now, keeping `b`'s base.
+fn restart() {
+    PEAK.store(NOW.load(Relaxed), Relaxed);
+    for s in 0..SITES {
+        SITE_PEAK[s].store(SITE_LIVE[s].load(Relaxed), Relaxed);
+    }
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("bitbm25-mm-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn empty(d: &Path) -> bool {
+    std::fs::read_dir(d).unwrap().next().is_none()
+}
+
+fn refusal(e: &io::Error) -> Option<&'static str> {
+    match bitbm25::diagnostic(e) {
+        Some(bitbm25::Diagnostic::Refused { id, .. }) => Some(*id),
+        _ => None,
+    }
+}
+
+// ---- freeze_w0.rs's inputs (copied; see its header) ----
+
+// ---- inputs ----
+
+/// splitmix64: the inputs' only randomness.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+/// A row's text: 4 to 40 words `<prefix><n>`, n the smaller of two uniform draws below `vocab`.
+fn text(rng: &mut Rng, vocab: u64, prefix: &str) -> String {
+    let n = 4 + rng.next() % 37;
+    (0..n)
+        .map(|_| {
+            let (a, b) = (rng.next() % vocab, rng.next() % vocab);
+            format!("{prefix}{}", a.min(b))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A whitespace field with positions, default k1 and b, `Collapse`.
+fn field() -> FieldSpec {
+    let mut f = FieldSpec::new(Analyzer::whitespace());
+    f.positions = true;
+    f
+}
+
+/// `fields` such fields and `columns`, identity (base, paths), ordered by field 0.
+fn schema(base: u64, paths: u32, fields: usize, columns: Vec<ColumnSpec>) -> Schema {
+    let mut s = Schema::new(SchemaId { base, paths }, (0..fields).map(|_| field()).collect(), columns);
+    s.order_field = Some(0);
+    s
+}
+
+/// The columns `kinds` names: Int (`i`) or Keyword (`k`), none an array.
+fn columns(kinds: impl Iterator<Item = char>) -> Vec<ColumnSpec> {
+    kinds.map(|k| ColumnSpec::new(if k == 'i' { ColumnKind::Int } else { ColumnKind::Keyword }, false)).collect()
+}
+
+/// One input: what it was built from, for the JSON.
+#[allow(dead_code)]
+struct Input {
+    part: Part,
+    about: Json,
+}
+
+/// A segment of rows `ids`, built under `s` (None: today's one field, `BuildOptions` alone);
+/// `row(id, rng)` gives each row's texts and values.
+fn input(s: Option<&Schema>, ids: std::ops::Range<u64>, seed: u64, mut row: impl FnMut(u64, &mut Rng) -> (Vec<Option<String>>, Vec<Value<'static>>)) -> Input {
+    let mut o = BuildOptions::default();
+    o.analyzer = Analyzer::whitespace();
+    o.positions = true;
+    o.schema = s.cloned();
+    let mut b = Builder::new(o).unwrap();
+    let mut rng = Rng(seed);
+    for id in ids.clone() {
+        let (texts, values) = row(id, &mut rng);
+        let texts: Vec<Option<TextValue>> = texts.iter().map(|t| t.as_deref().map(TextValue::One)).collect();
+        b.add_row(id, &texts, &values).unwrap();
+    }
+    let seg = b.finish().unwrap();
+    let about = json!({
+        "ids": [ids.start, ids.end],
+        "seed": seed,
+        "schema": s.map(|s| json!({"base": s.id.base, "paths": s.id.paths, "fields": s.fields.len(), "columns": s.columns.len()})),
+        "info": info_json(&seg.info()),
+    });
+    Input { part: Part::new(seg, None), about }
+}
+
+/// One frozen case: its inputs and the schema the merge runs under (None: `Merge::new`).
+#[allow(dead_code)]
+struct Case {
+    name: &'static str,
+    what: &'static str,
+    inputs: Vec<Input>,
+    schema: Option<Arc<Schema>>,
+}
+
+fn cases() -> Vec<Case> {
+    let mut all = Vec::new();
+
+    // two one-field inputs, no schema (Merge::new), overlapping vocabularies
+    all.push(Case {
+        name: "two_one_field",
+        what: "two one-field inputs (BuildOptions, no schema) of 6,000 rows each, merged with Merge::new",
+        inputs: vec![
+            input(None, 0..6_000, 1, |_, r| (vec![Some(text(r, 20_000, "w"))], vec![])),
+            input(None, 6_000..12_000, 2, |_, r| (vec![Some(text(r, 20_000, "w"))], vec![])),
+        ],
+        schema: None,
+    });
+
+    // a one-field input and a three-field input under a four-field schema: the one-field input's
+    // lexicon keys get field 0's prefix (promoted); field 3 is NULL everywhere
+    let (s1, s3, s4) = (schema(2002, 0, 1, vec![]), schema(2002, 2, 3, vec![]), schema(2002, 3, 4, vec![]));
+    all.push(Case {
+        name: "promoted_keys",
+        what: "a one-field input (schema 2002/0) and a three-field input (schema 2002/2) of 3,000 rows each, merged under a four-field schema (2002/3): keys promoted",
+        inputs: vec![
+            input(Some(&s1), 0..3_000, 3, |_, r| (vec![Some(text(r, 8_000, "w"))], vec![])),
+            input(Some(&s3), 3_000..6_000, 4, |id, r| {
+                let f2 = (id % 3 != 0).then(|| text(r, 2_000, "b"));
+                (vec![Some(text(r, 8_000, "w")), Some(text(r, 4_000, "a")), f2], vec![])
+            }),
+        ],
+        schema: Some(Arc::new(s4)),
+    });
+
+    // two one-field inputs merged under a schema of 1,000 more fields (all NULL)
+    let (narrow, wide) = (schema(2003, 0, 1, vec![]), schema(2003, 1_000, 1_001, vec![]));
+    all.push(Case {
+        name: "extra_fields_1000",
+        what: "two one-field inputs (schema 2003/0) of 2,000 rows each, merged under a schema of 1,001 fields (2003/1000): 1,000 extra fields",
+        inputs: vec![
+            input(Some(&narrow), 0..2_000, 5, |_, r| (vec![Some(text(r, 6_000, "w"))], vec![])),
+            input(Some(&narrow), 2_000..4_000, 6, |_, r| (vec![Some(text(r, 6_000, "w"))], vec![])),
+        ],
+        schema: Some(Arc::new(wide)),
+    });
+
+    // two inputs of one field and two columns merged under a schema of 2,000 columns (1,998 NULL)
+    let (narrow, wide) = (schema(2004, 0, 1, columns("ik".chars())), schema(2004, 1, 1, columns("ik".chars().chain(std::iter::repeat_n('k', 1_998)))));
+    let row = |id: u64, r: &mut Rng| (vec![Some(text(r, 6_000, "w"))], vec![Value::Int(id as i64 * 7 - 5_000), Value::Keyword(format!("k{}", id % 97).into_bytes().into())]);
+    all.push(Case {
+        name: "columns_2000_extra",
+        what: "two inputs of one field and columns (int, keyword) (schema 2004/0), 2,000 rows each, merged under a schema of one field and 2,000 columns (2004/1): 1,998 extra keyword columns",
+        inputs: vec![input(Some(&narrow), 0..2_000, 7, row), input(Some(&narrow), 2_000..4_000, 8, row)],
+        schema: Some(Arc::new(wide)),
+    });
+
+    // two inputs that hold 2,000 columns (int and keyword alternating), each row 50 of them
+    let s = schema(2005, 0, 1, columns("ik".chars().cycle().take(2_000)));
+    let row = |id: u64, r: &mut Rng| {
+        let values = (0..2_000u64)
+            .map(|c| match ((id + c) % 40 == 0, c % 2) {
+                (false, _) => Value::Null,
+                (true, 0) => Value::Int((id * 31 + c) as i64),
+                (true, _) => Value::Keyword(format!("v{}", (id + c) % 13).into_bytes().into()),
+            })
+            .collect();
+        (vec![Some(text(r, 4_000, "w"))], values)
+    };
+    all.push(Case {
+        name: "columns_2000_inputs",
+        what: "two inputs of one field and 2,000 columns (int and keyword alternating; row i holds column c iff (i + c) % 40 = 0) (schema 2005/0), 500 rows each, merged under that schema",
+        inputs: vec![input(Some(&s), 0..500, 9, row), input(Some(&s), 500..1_000, 10, row)],
+        schema: Some(Arc::new(s)),
+    });
+    all
+}
+
+// ---- measuring ----
+
+fn info_json(i: &SegmentInfo) -> Json {
+    json!({"rows": i.rows, "format_version": i.format_version, "positions": i.positions, "bytes": i.bytes, "fields": i.fields, "columns": i.columns, "schema": {"base": i.schema.base, "paths": i.schema.paths}, "order_field": i.order_field})
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    for block in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes(word.try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            (hh, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *x = x.wrapping_add(y);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, x) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&x.to_be_bytes());
+    }
+    out
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+
+// ---- the merge cases ----
+
+/// One merge: its inputs and the schema it runs under (None: `Merge::new`).
+struct MCase {
+    name: String,
+    parts: Vec<Part>,
+    schema: Option<Arc<Schema>>,
+}
+
+fn mcase(name: &str, inputs: Vec<Part>, schema: Option<Schema>) -> MCase {
+    MCase { name: name.into(), parts: inputs, schema: schema.map(Arc::new) }
+}
+
+fn merge_of(c: &MCase, threads: usize) -> Merge {
+    let parts = c.parts.clone();
+    let m = match &c.schema {
+        Some(s) => Merge::in_schema(s.clone(), parts),
+        None => Merge::new(parts),
+    };
+    m.unwrap().threads(threads)
+}
+
+fn w0_output(c: &MCase, threads: usize) -> Vec<u8> {
+    let mut v = Vec::new();
+    merge_of(c, threads).write_to(&mut v).unwrap();
+    v
+}
+
+/// `p` with the rows `drop(id)` says excluded.
+fn excluding(p: Part, drop: impl Fn(u64) -> bool) -> Part {
+    let ex = p.segment.exclude(None, drop).unwrap();
+    Part::new(p.segment, Some(ex))
+}
+
+/// A whitespace field without positions.
+fn plain_field() -> FieldSpec {
+    FieldSpec::new(Analyzer::whitespace())
+}
+
+fn words(n: usize, f: impl Fn(usize) -> String) -> String {
+    (0..n).map(f).collect::<Vec<_>>().join(" ")
+}
+
+fn w0_cases() -> Vec<MCase> {
+    cases().into_iter().map(|c| MCase { name: c.name.into(), parts: c.inputs.into_iter().map(|i| i.part).collect(), schema: c.schema }).collect()
+}
+
+/// One field and two columns (int, keyword array); three fields, positions in field 2 only, two
+/// columns; exclusions and extents: every site of R14's table allocates (C22's mutants).
+fn all_sites() -> MCase {
+    let mut s = Schema::new(SchemaId { base: 3001, paths: 0 }, vec![plain_field(), plain_field(), field()], vec![ColumnSpec::new(ColumnKind::Int, false), ColumnSpec::new(ColumnKind::Keyword, true)]);
+    s.order_field = Some(0);
+    let row = |id: u64, r: &mut Rng| {
+        let kw: Vec<Value<'static>> = (0..(id % 5)).map(|e| Value::Keyword(format!("kw{}-{e}", id % 31).into_bytes().into())).collect();
+        (vec![Some(text(r, 3_000, "a")), (id % 4 != 0).then(|| text(r, 1_000, "b")), Some(text(r, 2_000, "c"))], vec![Value::Int(id as i64), Value::Multi(kw.into())])
+    };
+    let a = excluding(input(Some(&s), 0..3_000, 31, row).part, |id| id % 7 == 0);
+    let b = input(Some(&s), 3_000..6_000, 32, row).part;
+    mcase("all_sites", vec![a, b], Some(s))
+}
+
+/// R14's engine cases and the earlier list (C10, C15), with C19–C21's witnesses.
+fn r14_cases() -> Vec<MCase> {
+    let mut all = Vec::new();
+    let short = |_: u64, r: &mut Rng| (vec![Some(format!("r{} r{}", r.next() % 40, r.next() % 40))], vec![]);
+    all.push(mcase("rows_max", vec![input(None, 0..60_000, 11, short).part, input(None, 60_000..120_000, 12, short).part], None));
+    all.push(mcase("rowmap_max", vec![excluding(input(None, 0..100_000, 13, short).part, |id| id % 10 != 0), input(None, 100_000..101_000, 14, short).part], None));
+    // 1,000 extra fields and 3,000 extra columns
+    let (narrow, wide) = (schema(3002, 0, 1, vec![]), schema(3002, 1, 1_001, columns(std::iter::repeat_n('k', 3_000))));
+    let row = |_: u64, r: &mut Rng| (vec![Some(text(r, 2_000, "w"))], vec![]);
+    all.push(mcase("fields_columns_max", vec![input(Some(&narrow), 0..400, 15, row).part, input(Some(&narrow), 400..800, 16, row).part], Some(wide)));
+    // dl 70,000: one row of 70,000 terms, extents past u16
+    let long = |id: u64, r: &mut Rng| (vec![Some(if id == 3 { words(70_000, |k| format!("d{}", k % 3_000)) } else { text(r, 3_000, "d") })], vec![]);
+    all.push(mcase("dl_70000", vec![input(None, 0..2_000, 17, long).part, input(None, 2_000..4_000, 18, long).part], None));
+    all.push(mcase("tids_above_2_32", vec![input(None, (1 << 32)..(1 << 32) + 5_000, 19, row).part, input(None, (1 << 33)..(1 << 33) + 5_000, 20, row).part], None));
+    // 2^20 short terms
+    let many = |id: u64, _: &mut Rng| (vec![Some(words(16, |k| format!("t{}", id as usize * 16 + k)))], vec![]);
+    all.push(mcase("terms_2_20", vec![input(None, 0..65_536, 21, many).part, input(None, 65_536..66_000, 22, row).part], None));
+    // disjoint skewed vocabularies: the cuts come from input 0's lexicon, every term of the
+    // others lands past its last cut
+    let pre = ["a", "h", "p", "w"];
+    let parts = (0..4u64).map(|k| input(None, k * 10_000..k * 10_000 + if k == 0 { 8_000 } else { 600 }, 23 + k, move |_, r| (vec![Some(text(r, 5_000, pre[k as usize]))], vec![])).part).collect();
+    all.push(mcase("disjoint_skewed", parts, None));
+    all.push(long_key_case());
+    // positions in field 2 only
+    let mut s = Schema::new(SchemaId { base: 3003, paths: 0 }, vec![plain_field(), plain_field(), field()], vec![]);
+    s.order_field = Some(0);
+    let three = |_: u64, r: &mut Rng| (vec![Some(text(r, 2_000, "x")), Some(text(r, 2_000, "y")), Some(text(r, 2_000, "z"))], vec![]);
+    all.push(mcase("positions_field2", vec![input(Some(&s), 0..3_000, 27, three).part, input(Some(&s), 3_000..6_000, 28, three).part], Some(s)));
+    // the queue: large batches
+    let big = |_: u64, r: &mut Rng| (vec![Some(text(r, 2_000, "q"))], vec![]);
+    all.push(mcase("queue_max", vec![input(None, 0..40_000, 29, big).part, input(None, 40_000..80_000, 30, big).part], None));
+    all.push(wide_keyword_row());
+    all.push(alternating());
+    all
+}
+
+/// C19: a 64 KiB key that is no group's head (the lexicon groups 16 terms), among enough terms
+/// for many batches.
+fn long_key_case() -> MCase {
+    let key = format!("k0050{}", "x".repeat(64 << 10));
+    let row = move |id: u64, r: &mut Rng| {
+        let mut t = format!("k{:04} {}", id % 100, text(r, 4_000, "m"));
+        if id == 5 {
+            t.push(' ');
+            t.push_str(&key);
+        }
+        (vec![Some(t)], vec![])
+    };
+    mcase("long_key_max", vec![input(None, 0..3_000, 33, row.clone()).part, input(None, 3_000..6_000, 34, row).part], None)
+}
+
+/// C20: a keyword array column whose one wide row holds 2,000 entries of 200 bytes, sharing
+/// long prefixes.
+fn wide_keyword_row() -> MCase {
+    let mut s = Schema::new(SchemaId { base: 3004, paths: 0 }, vec![plain_field()], vec![ColumnSpec::new(ColumnKind::Keyword, true)]);
+    s.order_field = Some(0);
+    let row = |id: u64, r: &mut Rng| {
+        let n = if id == 11 { 2_000 } else { 1 + (id % 3) as usize };
+        let vals: Vec<Value<'static>> = (0..n).map(|e| Value::Keyword(format!("{}{e:010}", "p".repeat(190)).into_bytes().into())).collect();
+        (vec![Some(text(r, 500, "v"))], vec![Value::Multi(vals.into())])
+    };
+    mcase("wide_keyword_row", vec![input(Some(&s), 0..1_000, 35, row).part, input(Some(&s), 1_000..2_000, 36, row).part], Some(s))
+}
+
+/// C21: batches alternating between terms in every row and terms in one, so that workers'
+/// storage and the queue see large and small batches in turn.
+fn alternating() -> MCase {
+    let row = |id: u64, _: &mut Rng| (vec![Some(words(48, |k| if k % 2 == 0 { format!("a{:03}h", k / 2) } else { format!("a{:03}l{id}", k / 2) }))], vec![]);
+    mcase("alternating", vec![input(None, 0..4_000, 37, row).part, input(None, 4_000..8_000, 38, row).part], None)
+}
+
+// ---- running one ----
+
+/// One prepared merge, measured: what it broke of R14's rules (empty: none), by site.
+struct Run {
+    violations: Vec<String>,
+    /// Each site's peak during assembly (from before `prepare`).
+    sites: [i64; SITES],
+    grows: usize,
+    largest_grow: usize,
+}
+
+/// Prepares and assembles `c` on `threads` threads with a queue of `queue(largest bound)`, and
+/// checks R14 per site (C22): each charge's site peaks within its charge, what no charge names
+/// within `MERGE_FIXED`, the whole peak within `estimate() + MERGE_FIXED`, the prepare peak
+/// within `prepare_bound() + MERGE_FIXED`; the queue within its quota and the largest bound;
+/// every batch within its bound; the bytes W0's when `w0` is given.
+fn run(c: &MCase, threads: usize, queue: impl Fn(u64) -> u64, w0: Option<&[u8]>) -> Run {
+    let d = scratch("run");
+    let what = format!("{} threads {threads}", c.name);
+    let mut v = Vec::new();
+    oracle::take_batches();
+    oracle::QUEUED_PEAK.store(0, Relaxed);
+    let b = base();
+    let m = merge_of(c, threads).scratch(&d);
+    let bound = m.prepare_bound().unwrap();
+    let p = m.prepare().unwrap();
+    let prep = peaks(&b);
+    let sizing = prep.sites[13] + prep.sites[8];
+    if prep.total as u64 > bound + MERGE_FIXED || sizing > bound as i64 {
+        let by: Vec<(usize, i64)> = (0..SITES).filter(|&k| prep.sites[k] != 0).map(|k| (k, prep.sites[k])).collect();
+        v.push(format!("{what}: prepare peak {} (sizing sites {sizing}; by site {by:?}) past prepare_bound {bound} + MERGE_FIXED", prep.total));
+    }
+    if prep.sites[0] > MERGE_FIXED as i64 {
+        v.push(format!("{what}: prepare's uncharged peak {} past MERGE_FIXED", prep.sites[0]));
+    }
+    let charges = oracle::estimate_charges(&p);
+    let estimate = p.estimate().unwrap();
+    let largest = p.batch_bounds().iter().copied().max().unwrap_or(0);
+    let quota = queue(largest);
+    let p = p.queue_bytes(quota);
+    restart();
+    GROWS.store(0, Relaxed);
+    LARGEST_GROW.store(0, Relaxed);
+    WATCH.store(true, Relaxed);
+    let a = p.assemble();
+    WATCH.store(false, Relaxed);
+    let asm = peaks(&b);
+    let a = a.unwrap_or_else(|e| panic!("{what}: assemble: {e}"));
+    if asm.total as u64 > estimate + MERGE_FIXED {
+        v.push(format!("{what}: assembly peak {} past estimate {estimate} + MERGE_FIXED", asm.total));
+    }
+    for &(site, name, charge) in &charges {
+        if asm.sites[site as usize] > charge as i64 {
+            v.push(format!("{what}: site {name} peaked at {} past its charge {charge}", asm.sites[site as usize]));
+        }
+    }
+    let uncharged = asm.sites[0] + asm.sites[13].max(0);
+    if uncharged > MERGE_FIXED as i64 {
+        v.push(format!("{what}: assembly's uncharged peak {uncharged} past MERGE_FIXED"));
+    }
+    let queued = oracle::QUEUED_PEAK.load(Relaxed);
+    if threads > 1 && queued > quota + largest {
+        v.push(format!("{what}: queue peaked at {queued} past its quota {quota} + the largest bound {largest}"));
+    }
+    for (first, bytes, bound) in oracle::take_batches() {
+        if bytes > bound {
+            v.push(format!("{what}: the batch from {:?} encoded {bytes} bytes past its bound {bound}", String::from_utf8_lossy(&first[..first.len().min(16)])));
+        }
+    }
+    let mut out = Vec::new();
+    a.copy_to(&mut out, &|| false).unwrap();
+    assert_eq!(out.len() as u64, a.len(), "{what}");
+    if let Some(w0) = w0 {
+        if out != w0 {
+            v.push(format!("{what}: assembled bytes ({}) differ from W0's write_to ({})", out.len(), w0.len()));
+        }
+    }
+    drop(a);
+    assert!(empty(&d), "{what}: assembly's files removed with it");
+    let _ = std::fs::remove_dir_all(&d);
+    Run { violations: v, sites: asm.sites, grows: GROWS.load(Relaxed), largest_grow: LARGEST_GROW.load(Relaxed) }
+}
+
+/// Every case at threads 1 and 4, once for the binary (`estimate_covers_each_class` and
+/// `no_large_growth` read it).
+fn sweep() -> &'static Vec<(String, Run)> {
+    static SWEEP: std::sync::OnceLock<Vec<(String, Run)>> = std::sync::OnceLock::new();
+    SWEEP.get_or_init(|| {
+        let mut out = Vec::new();
+        for c in w0_cases().into_iter().chain(r14_cases()).chain([all_sites()]) {
+            for threads in [1, 4] {
+                let w0 = w0_output(&c, threads);
+                out.push((format!("{} threads {threads}", c.name), run(&c, threads, |l| (16u64 << 20).max(l), Some(&w0))));
+            }
+        }
+        out
+    })
+}
+
+#[test]
+fn estimate_covers_each_class() {
+    let _g = serial();
+    let all = sweep();
+    let bad: Vec<&String> = all.iter().flat_map(|(_, r)| &r.violations).collect();
+    assert!(bad.is_empty(), "{bad:#?}");
+    // every charge is exercised: some case allocates at its site
+    for (site, name) in oracle::charge_sites().into_iter().filter(|&(s, _)| s != 13) {
+        assert!(all.iter().any(|(_, r)| r.sites[site as usize] > 0), "no case allocates at {name}");
+    }
+}
+
+#[test]
+fn no_large_growth() {
+    let _g = serial();
+    let grown: Vec<String> = sweep().iter().filter(|(_, r)| r.grows > 0).map(|(n, r)| format!("{n}: {} reallocs, the largest to {} bytes", r.grows, r.largest_grow)).collect();
+    assert!(grown.is_empty(), "{grown:#?}");
+}
+
+/// C22: each charge carries its own weight. Left out of the estimate (`oracle::drop_charge`),
+/// the per-site check names it.
+#[test]
+fn charges_are_load_bearing() {
+    let _g = serial();
+    let c = all_sites();
+    let clean = run(&c, 4, |l| 2 * l, None).violations;
+    assert!(clean.is_empty(), "{clean:#?}");
+    for (site, name) in oracle::charge_sites() {
+        oracle::drop_charge(site);
+        let r = run(&c, 4, |l| 2 * l, None);
+        oracle::drop_charge(0);
+        assert!(r.violations.iter().any(|v| v.contains(name) || (site == 13 && v.contains("prepare_bound"))), "the mutant without {name} is not caught: {:#?}", r.violations);
+    }
+}
+
+#[test]
+fn prepare_bound_covers_sizing() {
+    let _g = serial();
+    let c = long_key_case();
+    for threads in [1, 4] {
+        let d = scratch("bound");
+        let b = base();
+        let m = merge_of(&c, threads).scratch(&d);
+        let bound = m.prepare_bound().unwrap();
+        let p = m.prepare().unwrap();
+        let prep = peaks(&b);
+        assert!(p.batch_bounds().len() > 4, "many batches: {}", p.batch_bounds().len());
+        assert!(bound >= 64 << 10, "the long key is in the bound: {bound}");
+        assert!(prep.total as u64 <= bound + MERGE_FIXED, "threads {threads}: prepare peak {} past {bound} + MERGE_FIXED", prep.total);
+        assert!(prep.sites[13] + prep.sites[8] <= bound as i64, "threads {threads}: sizing sites {} past {bound}", prep.sites[13] + prep.sites[8]);
+        drop(p);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A case whose batches' bounds are about equal: `vocab` terms (16 a lexicon group, one batch a
+/// group when there are at most 32 groups), each in as many rows.
+fn uniform(rows: u64, vocab: usize) -> MCase {
+    let row = move |id: u64, _: &mut Rng| (vec![Some(words(8, |k| format!("u{:05}", (id as usize * 8 + k) % vocab)))], vec![]);
+    mcase("uniform", vec![input(None, 0..rows, 39, row).part, input(None, rows..2 * rows, 40, row).part], None)
+}
+
+static LATCH: oracle::Latch = oracle::Latch::new();
+
+/// Four workers held before their quotas, released at once, `n` times: the most queued.
+fn quota_race(c: &MCase, n: usize) -> Vec<String> {
+    let mut bad = Vec::new();
+    for i in 0..n {
+        LATCH.reset();
+        oracle::clear_holds();
+        for b in 1..5 {
+            oracle::hold_batch(b, &LATCH);
+        }
+        let opener = std::thread::spawn(|| {
+            let all = LATCH.wait_arrived(4, std::time::Duration::from_secs(10));
+            LATCH.open();
+            all
+        });
+        let d = scratch("quota");
+        oracle::QUEUED_PEAK.store(0, Relaxed);
+        let p = merge_of(c, 4).scratch(&d).prepare().unwrap();
+        let bounds = p.batch_bounds();
+        assert_eq!(bounds.len(), 5, "five batches");
+        let largest = bounds.iter().copied().max().unwrap();
+        // room for any one held batch beside none: two at once only past the quota's test
+        let quota = bounds[1..5].iter().copied().max().unwrap();
+        let a = p.queue_bytes(quota).assemble().unwrap();
+        assert!(opener.join().unwrap(), "four workers held");
+        drop(a);
+        let q = oracle::QUEUED_PEAK.load(Relaxed);
+        if q > quota + largest {
+            bad.push(format!("iteration {i}: queued {q} past {quota} + {largest}"));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    oracle::clear_holds();
+    bad
+}
+
+#[test]
+fn queue_quota_atomic() {
+    let _g = serial();
+    let c = uniform(2_000, 80);
+    let bad = quota_race(&c, 1_000);
+    assert!(bad.is_empty(), "{bad:#?}");
+    // the RED mutant: tested and reserved under two holds of the mutex
+    oracle::set_quota_mutant(true);
+    let caught = quota_race(&c, 1_000);
+    oracle::set_quota_mutant(false);
+    assert!(!caught.is_empty(), "the two-hold mutant is never caught");
+}
+
+/// `metadata_max`: many fields with long analyzer texts and many columns, a range among them.
+fn metadata_max() -> Vec<u8> {
+    let cols: Vec<ColumnSpec> = (0..3_000).map(|c| ColumnSpec::new(if c == 7 { ColumnKind::Range(Box::new(ColumnKind::Int)) } else { ColumnKind::Keyword }, false)).collect();
+    let mut s = Schema::new(SchemaId { base: 3005, paths: 0 }, (0..1_000).map(|_| plain_field()).collect(), cols);
+    s.order_field = Some(0);
+    let mut o = BuildOptions::default();
+    o.schema = Some(s);
+    let mut b = Builder::new(o).unwrap();
+    b.add_row(1, &[Some(TextValue::One("a b"))], &[]).unwrap();
+    let mut out = Vec::new();
+    b.write_to(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn metadata_bytes_exact() {
+    let _g = serial();
+    let bytes = metadata_max();
+    let said = Segment::metadata_bytes(&bytes).unwrap();
+    let arc: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(bytes.clone());
+    let b = base();
+    let seg = Segment::from_bytes(arc.clone()).unwrap();
+    let got = peaks(&b).total as u64;
+    drop(seg);
+    assert_eq!(said, got, "metadata_bytes against Segment::from_bytes's peak");
+    // a header that fails its checksum: refused before anything is built
+    let mut bad = bytes.clone();
+    bad[60] ^= 1;
+    assert!(Segment::metadata_bytes(&bad).is_err());
+    // a file cut short after its section table: refused, having allocated no more than said
+    let cut: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(bytes[..bytes.len() - 64].to_vec());
+    let said = Segment::metadata_bytes(&bytes[..bytes.len() - 64]);
+    let b = base();
+    let r = Segment::from_bytes(cut);
+    let got = peaks(&b).total as u64;
+    assert!(r.is_err());
+    if let Ok(said) = said {
+        assert!(got <= said, "allocated {got} before refusing, past {said}");
+    }
+}
+
+#[test]
+fn batch_bound_refused() {
+    let _g = serial();
+    let c = all_sites();
+    for threads in [1, 4] {
+        let d = scratch("overrun");
+        oracle::set_overrun_batch(Some(1));
+        let p = merge_of(&c, threads).scratch(&d).prepare().unwrap();
+        oracle::set_overrun_batch(None);
+        let e = p.assemble().err().expect("refused");
+        assert_eq!(refusal(&e), Some("merge-batch-bound"), "threads {threads}: {e}");
+        assert!(empty(&d), "threads {threads}: scratch removed");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[test]
+fn batch_bound_counts_names() {
+    let _g = serial();
+    let huge = format!("h{}", "n".repeat((1 << 20) - 1));
+    let names: Vec<String> = (0..4_096).map(|k| format!("{k:04}{}", "s".repeat(251))).collect();
+    let one = {
+        let h = huge.clone();
+        input(None, 0..1, 41, move |_, _| (vec![Some(h.clone())], vec![])).part
+    };
+    let many = {
+        let n = names.clone();
+        input(None, 1..2, 42, move |_, _| (vec![Some(n.join(" "))], vec![])).part
+    };
+    for (name, part, held) in [("one 1 MiB term", one, 1 << 20), ("4,096 terms of 255 bytes", many, 4_096 * 255)] {
+        let c = mcase(name, vec![part.clone(), part], None);
+        let c = MCase { parts: vec![c.parts[0].clone()], ..c };
+        let r = run(&c, 1, |l| l, None);
+        assert!(r.violations.is_empty(), "{:#?}", r.violations);
+        let d = scratch("names");
+        let p = merge_of(&c, 1).scratch(&d).prepare().unwrap();
+        let total: u64 = p.batch_bounds().iter().sum();
+        assert!(total >= held, "{name}: bounds {total} below the names' {held} bytes");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[test]
+fn mixed_schema_cuts() {
+    let _g = serial();
+    let c = w0_cases().into_iter().find(|c| c.name == "promoted_keys").unwrap();
+    for threads in [1, 4] {
+        let d = scratch("cuts");
+        oracle::take_batches();
+        let p = merge_of(&c, threads).scratch(&d).prepare().unwrap();
+        let cuts = oracle::prepared_cuts(&p);
+        assert!(cuts.len() >= 3, "several batches: {}", cuts.len());
+        let a = p.assemble().unwrap();
+        let firsts: Vec<Vec<u8>> = oracle::take_batches().into_iter().skip(1).map(|b| b.0).collect();
+        drop(a);
+        // a batch with no live term records no first key: every recorded one is a cut, in order
+        assert!(firsts.iter().all(|f| cuts.iter().any(|c| f >= c)), "threads {threads}");
+        let at: Vec<usize> = firsts.iter().map(|f| cuts.iter().rposition(|c| f >= c).unwrap()).collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "threads {threads}: batches follow the cut table {at:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[test]
+fn checksum_matches_manifest_crc() {
+    let _g = serial();
+    let c = all_sites();
+    let seg = &c.parts[1].segment;
+    let mut out = Vec::new();
+    seg.write_to(&mut out).unwrap();
+    assert_eq!(seg.checksum(&|| false).unwrap(), (out.len() as u64, crc32(&out)));
+}
+
+/// CRC-32 (IEEE), as `crc32fast` and the manifest compute it.
+fn crc32(b: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &x in b {
+        c ^= x as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+#[test]
+fn prepared_walks() {
+    let _g = serial();
+    let c = all_sites();
+    let t0 = oracle::TERM_WALKS.load(Relaxed);
+    merge_of(&c, 1).memory_needed();
+    let terms = oracle::TERM_WALKS.load(Relaxed) - t0;
+    for threads in [1, 4] {
+        let d = scratch("walks");
+        let t0 = oracle::TERM_WALKS.load(Relaxed);
+        let p = merge_of(&c, threads).scratch(&d).prepare().unwrap();
+        let t1 = oracle::TERM_WALKS.load(Relaxed);
+        drop(p.assemble().unwrap());
+        let t2 = oracle::TERM_WALKS.load(Relaxed);
+        assert_eq!((t1 - t0, t2 - t1), (terms, terms), "threads {threads}: one walk each");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[test]
+fn output_limit_stops() {
+    let _g = serial();
+    let c = all_sites();
+    let w0 = w0_output(&c, 1).len() as u64;
+    for threads in [1, 4] {
+        let d = scratch("outlimit");
+        let e = merge_of(&c, threads).scratch(&d).prepare().unwrap().output_limit(w0 - 1).assemble().err().expect("refused");
+        assert_eq!(refusal(&e), Some("merge-scratch-limit"), "{e}");
+        assert!(empty(&d));
+        let a = merge_of(&c, threads).scratch(&d).prepare().unwrap().output_limit(w0).assemble().unwrap();
+        assert_eq!(a.len(), w0);
+        drop(a);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[test]
+fn scratch_limit_stops() {
+    let _g = serial();
+    let c = w0_cases().into_iter().find(|c| c.name == "two_one_field").unwrap();
+    let w0 = w0_output(&c, 1).len() as u64;
+    for threads in [1, 4] {
+        for limit in [w0 / 3, w0 / 2] {
+            let d = scratch("scratchlimit");
+            let e = merge_of(&c, threads).scratch(&d).prepare().unwrap().scratch_limit(limit).assemble().err().expect("refused");
+            assert_eq!(refusal(&e), Some("merge-scratch-limit"), "{e}");
+            assert!(empty(&d), "files removed");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+#[test]
+fn prepare_cancels() {
+    let _g = serial();
+    let c = r14_cases().into_iter().find(|c| c.name == "terms_2_20").unwrap();
+    let d = scratch("cancel");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let k = calls.clone();
+    let t0 = oracle::TERM_WALKS.load(Relaxed);
+    let e = merge_of(&c, 1).scratch(&d).interrupt(move || k.fetch_add(1, Relaxed) >= 1).prepare().err().expect("stopped");
+    assert_eq!(e.kind(), io::ErrorKind::Interrupted, "{e}");
+    assert!(oracle::TERM_WALKS.load(Relaxed) - t0 <= 4_096, "within 4,096 terms");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The largest `oracle::WORK` between two calls of a stop that never stops, over `f`.
+fn largest_gap(f: impl FnOnce(Box<dyn Fn() -> bool + Send>)) -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static GAP: AtomicU64 = AtomicU64::new(0);
+    LAST.store(oracle::WORK.load(Relaxed), Relaxed);
+    GAP.store(0, Relaxed);
+    f(Box::new(|| {
+        let now = oracle::WORK.load(Relaxed);
+        GAP.fetch_max(now - LAST.swap(now, Relaxed), Relaxed);
+        false
+    }));
+    let now = oracle::WORK.load(Relaxed);
+    GAP.fetch_max(now - LAST.swap(now, Relaxed), Relaxed);
+    GAP.load(Relaxed)
+}
+
+#[test]
+fn stop_gap_bounded() {
+    let _g = serial();
+    const TICK: u64 = 1 << 20;
+    // one posting with 2^22 positions
+    let wide = |id: u64, _: &mut Rng| (vec![Some(if id == 0 { words(1 << 22, |_| "p".into()) } else { "p q".into() })], vec![]);
+    let positions = mcase("positions_2_22", vec![input(None, 0..3, 43, wide).part, input(None, 3..6, 44, wide).part], None);
+    // one term with 5,000,000 postings, from two inputs (sort runs merged)
+    let one = |_: u64, _: &mut Rng| (vec![Some("o".into())], vec![]);
+    let postings = mcase("postings_5m", vec![input(None, 0..2_500_000, 45, one).part, input(None, 2_500_000..5_000_000, 46, one).part], None);
+    // the backend's own work (threads 1): on more threads the workers read the stop's atomic
+    // every TICK units each and the host's stop runs every timed receive (R7), whose latency
+    // `cancel_while_workers_busy` bounds
+    for c in [&positions, &postings] {
+        for threads in [1] {
+            let d = scratch("gap");
+            let mut got = None;
+            let gap = largest_gap(|stop| {
+                let mut m = merge_of(c, threads).scratch(&d);
+                m = m.interrupt(stop);
+                got = Some(m.prepare().unwrap().assemble().unwrap());
+            });
+            assert!(gap <= TICK, "{} threads {threads}: {gap} units between stop calls", c.name);
+            let a = got.unwrap();
+            let mut sink = io::sink();
+            let gap = largest_gap(|stop| a.copy_to(&mut sink, &*stop).unwrap());
+            assert!(gap <= TICK, "copy_to: {gap}");
+            drop(a);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+    // checksum of a 64 MiB segment
+    let fat = |id: u64, _: &mut Rng| (vec![Some(words(64, |k| format!("f{}", id as usize * 64 + k)))], vec![]);
+    let seg = input(None, 0..120_000, 47, fat).part.segment;
+    assert!(seg.info().bytes >= 32 << 20, "{}", seg.info().bytes);
+    let gap = largest_gap(|stop| {
+        seg.checksum(&*stop).unwrap();
+    });
+    assert!(gap <= TICK, "checksum: {gap}");
+}
+
+#[test]
+fn column_bounds_polls() {
+    let _g = serial();
+    let mut s = Schema::new(SchemaId { base: 3006, paths: 0 }, vec![plain_field()], vec![ColumnSpec::new(ColumnKind::Int, false)]);
+    s.order_field = Some(0);
+    let row = |id: u64, _: &mut Rng| (vec![Some("c".into())], vec![Value::Int(id as i64)]);
+    let seg = input(Some(&s), 0..(1 << 20), 48, row).part.segment;
+    let calls = AtomicUsize::new(0);
+    let w0 = oracle::WORK.load(Relaxed);
+    let e = seg.column_bounds_with(0, &|| calls.fetch_add(1, Relaxed) >= 1).err().expect("stopped");
+    assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+    assert!(oracle::WORK.load(Relaxed) - w0 <= 4_096, "walked {} summaries", oracle::WORK.load(Relaxed) - w0);
+    let b = seg.column_bounds_with(0, &|| false).unwrap();
+    assert_eq!(b, seg.column_bounds(0));
+}
+
+#[test]
+fn cancel_while_workers_busy() {
+    let _g = serial();
+    let c = uniform(4_000, 20_000);
+    let mut best = std::time::Duration::MAX;
+    for _ in 0..3 {
+        LATCH.reset();
+        oracle::clear_holds();
+        for b in 0..4 {
+            oracle::hold_batch(b, &LATCH);
+        }
+        let d = scratch("busy");
+        static STOP: AtomicBool = AtomicBool::new(false);
+        static AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        STOP.store(false, Relaxed);
+        let p = merge_of(&c, 4).scratch(&d).interrupt(|| STOP.load(Relaxed)).prepare().unwrap();
+        let stopper = std::thread::spawn(|| {
+            let held = LATCH.wait_arrived(4, std::time::Duration::from_secs(10));
+            *AT.lock().unwrap() = Some(std::time::Instant::now());
+            STOP.store(true, Relaxed);
+            held
+        });
+        let r = p.assemble();
+        let end = std::time::Instant::now();
+        assert!(stopper.join().unwrap(), "all four workers held in their first batches");
+        // termination, whatever the time it took
+        let e = r.err().expect("cancelled");
+        assert_eq!(e.kind(), io::ErrorKind::Interrupted, "{e}");
+        assert_eq!(oracle::WORKERS.load(Relaxed), 0, "every worker joined");
+        assert!(empty(&d), "scratch removed");
+        best = best.min(end - AT.lock().unwrap().unwrap());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    oracle::clear_holds();
+    // then the time: two timed receives (10 ms each) plus slack, the best of three
+    assert!(best <= std::time::Duration::from_millis(20), "cancelled {best:?} after the stop turned true");
+}
+
+#[test]
+fn unprepared_merge_is_w0() {
+    let _g = serial();
+    let frozen: Json = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/w0_merge.json")).unwrap()).unwrap();
+    let d = scratch("w0");
+    for (c, f) in cases().iter().zip(frozen["cases"].as_array().unwrap()) {
+        assert_eq!(f["name"], c.name);
+        for r in f["runs"].as_array().unwrap() {
+            let threads = r["threads"].as_u64().unwrap() as usize;
+            assert_eq!(run_w0(c, threads, &d), without_yielded(r), "{} threads {threads}", c.name);
+            // `finish`, W0's no-scratch path, gives the bytes `write_to` froze
+            let merge = || {
+                let parts: Vec<Part> = c.inputs.iter().map(|i| i.part.clone()).collect();
+                match &c.schema {
+                    Some(s) => Merge::in_schema(s.clone(), parts),
+                    None => Merge::new(parts),
+                }
+                .unwrap()
+                .threads(threads)
+            };
+            let w = &r["write_to_no_scratch"];
+            match merge().finish() {
+                Ok(seg) => {
+                    let mut bytes = Vec::new();
+                    seg.write_to(&mut bytes).unwrap();
+                    assert_eq!(json!(hex(&sha256(&bytes))), w["sha256"], "finish: {} threads {threads}", c.name);
+                }
+                Err(e) => assert_eq!(json!(format!("{:?}", e.kind())), w["kind"], "finish refused as write_to: {} threads {threads}", c.name),
+            }
+            // positive control: the prepared path's admission differs from W0's, so a W0 path
+            // routed through `prepare` would show in `memory_needed` above
+            if let Ok(p) = merge().prepare() {
+                assert_ne!(p.estimate(), Some(merge().memory_needed() as u64), "{}: the estimate is not W0's", c.name);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `j` without its walks' `yielded` counts, which only W0's patch counted.
+fn without_yielded(j: &Json) -> Json {
+    match j {
+        Json::Object(m) => Json::Object(m.iter().filter(|(k, _)| *k != "yielded").map(|(k, v)| (k.clone(), without_yielded(v))).collect()),
+        other => other.clone(),
+    }
+}
+
+/// The W0 merge of `c` as `freeze_w0.rs` ran it, its walks from `TERM_WALKS` (consumed).
+fn run_w0(c: &Case, threads: usize, scratch: &Path) -> Json {
+    let merge = |threads: usize| {
+        let parts: Vec<Part> = c.inputs.iter().map(|i| i.part.clone()).collect();
+        match &c.schema {
+            Some(s) => Merge::in_schema(s.clone(), parts),
+            None => Merge::new(parts),
+        }
+        .unwrap()
+        .threads(threads)
+    };
+    let walked = |f: &mut dyn FnMut()| {
+        let t0 = oracle::TERM_WALKS.load(Relaxed);
+        f();
+        oracle::TERM_WALKS.load(Relaxed) - t0
+    };
+    let mut need = 0;
+    let need_walks = walked(&mut || need = merge(threads).memory_needed());
+    let outcome = |m: Merge| {
+        let mut out = Vec::new();
+        let t0 = oracle::TERM_WALKS.load(Relaxed);
+        let r = m.write_to(&mut out);
+        let w = oracle::TERM_WALKS.load(Relaxed) - t0;
+        match r {
+            Ok(info) => json!({"ok": true, "sha256": hex(&sha256(&out)), "len": out.len(), "info": info_json(&info), "term_walks": {"consumed": w}}),
+            Err(e) => json!({"ok": false, "kind": format!("{:?}", e.kind()), "id": refusal(&e), "message": e.to_string(), "bytes_written": out.len(), "term_walks": {"consumed": w}}),
+        }
+    };
+    let j = json!({
+        "threads": threads,
+        "memory_needed": need,
+        "memory_needed_term_walks": {"consumed": need_walks},
+        "write_to_no_scratch": outcome(merge(threads)),
+        "write_to_scratch": outcome(merge(threads).scratch(scratch)),
+        "write_to_memory_needed": outcome(merge(threads).memory(need).scratch(scratch)),
+        "memory_without_scratch": outcome(merge(threads).memory(need)),
+        "budget_one_under": outcome(merge(threads).memory(need - 1).scratch(scratch)),
+    });
+    assert!(empty(scratch), "every merge removed its scratch files");
+    j
+}
+
+// ---- an analyzed row's expansion (C4, I11, I20, I34) ----
+
+fn varint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// An analyzed section: per field present (ascending), its terms (ascending) with each one's
+/// positions where the field keeps them (else its tf).
+fn section(fields: &[(usize, bool, Vec<(Vec<u8>, u32)>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    varint(&mut out, fields.len() as u64);
+    for (f, keeps, terms) in fields {
+        let dl: u64 = terms.iter().map(|t| t.1 as u64).sum();
+        varint(&mut out, *f as u64);
+        varint(&mut out, dl);
+        varint(&mut out, 0);
+        varint(&mut out, terms.len() as u64);
+        let mut prev: &[u8] = &[];
+        for (t, tf) in terms {
+            let shared = prev.iter().zip(t.iter()).take_while(|(a, b)| a == b).count();
+            varint(&mut out, shared as u64);
+            varint(&mut out, (t.len() - shared) as u64);
+            out.extend_from_slice(&t[shared..]);
+            varint(&mut out, *tf as u64);
+            if *keeps {
+                // positions 0, 1, ... (deltas 0 then 1); a field of one term only, so they stay
+                // below its extent (dl)
+                for k in 0..*tf {
+                    varint(&mut out, (k > 0) as u64);
+                }
+            }
+            prev = t;
+        }
+    }
+    out
+}
+
+/// `n` terms, each the one before it plus one byte: about n²/2 expanded bytes from O(n).
+fn chain(n: usize) -> Vec<u8> {
+    let terms = (1..=n).map(|k| (vec![b'a'; k], 1)).collect();
+    section(&[(0, false, terms)])
+}
+
+fn one_field(positions: bool) -> Schema {
+    let mut s = Schema::new(SchemaId { base: 4001, paths: 0 }, vec![if positions { field() } else { plain_field() }], vec![]);
+    s.order_field = Some(0);
+    s
+}
+
+fn three_fields() -> Schema {
+    let mut s = Schema::new(SchemaId { base: 4002, paths: 0 }, vec![plain_field(), plain_field(), plain_field()], vec![]);
+    s.order_field = Some(0);
+    s
+}
+
+fn builder(s: &Schema, stop: Option<fn() -> bool>) -> Builder {
+    let mut o = BuildOptions::default();
+    o.schema = Some(s.clone());
+    let b = Builder::new(o).unwrap();
+    match stop {
+        Some(f) => b.interrupt(f),
+        None => b,
+    }
+}
+
+/// Runs the calling test's body in a child process of this binary (true: this is the child),
+/// so that an aborting allocation shows as the child's abnormal exit (RED) rather than ending
+/// the run.
+fn in_child(name: &str) -> bool {
+    if std::env::var("MERGE_MEMORY_CHILD").as_deref() == Ok(name) {
+        return true;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap()).args([name, "--exact", "--nocapture", "--test-threads=1"]).env("MERGE_MEMORY_CHILD", name).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && text.contains("1 passed"), "child {name}: {:?}\n{text}", out.status);
+    false
+}
+
+fn oom<T: std::fmt::Debug>(r: io::Result<T>, what: &str) {
+    let e = r.err().unwrap_or_else(|| panic!("{what}: no error"));
+    assert_eq!(e.kind(), io::ErrorKind::OutOfMemory, "{what}: {e}");
+}
+
+#[test]
+fn analyzed_expansion_fallible() {
+    if !in_child("analyzed_expansion_fallible") {
+        return;
+    }
+    let _g = serial();
+    oracle::set_term_bytes_limit(64 << 20);
+    let n = 11_580usize;
+    let sec = chain(n);
+    assert!(sec.len() < 64 << 10, "{}", sec.len());
+    let s = one_field(false);
+    let mut b = builder(&s, None);
+    b.add_analyzed(1, 1, &sec, &[]).unwrap();
+    assert_eq!(oracle::new_key_bytes(), (n * (n + 1) / 2) as u64, "pass 1's sum is the keys pass 2 holds");
+    drop(b);
+    let mut b = builder(&s, None);
+    CEILING.store(NOW.load(Relaxed) + (32 << 20), Relaxed);
+    let r = b.add_analyzed(1, 1, &sec, &[]);
+    CEILING.store(0, Relaxed);
+    oom(r, "past the ceiling");
+    oom(b.add_analyzed(2, 1, &section(&[(0, false, vec![(b"z".to_vec(), 1)])]), &[]), "a poisoned builder");
+    oom(b.finish().map(|_| ()), "a poisoned builder's finish");
+    oracle::set_term_bytes_limit(0);
+}
+
+/// Per pass (0: none, 1: check, 2: pass 1, 3: pass 2): stop calls, and the largest terms, bytes
+/// and positions read between two of them.
+static CALLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static GAP: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
+static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The pass, and its call (1-based), at which `counting` returns true (pass 0: never).
+static STOP_AT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn pass_index() -> usize {
+    match oracle::expansion_pass() {
+        Some("check") => 1,
+        Some("pass1") => 2,
+        Some("pass2") => 3,
+        _ => 0,
+    }
+}
+
+fn reset_gaps(stop_pass: u64, stop_call: u64) {
+    for p in 0..4 {
+        CALLS[p].store(0, Relaxed);
+        for k in 0..3 {
+            GAP[p][k].store(0, Relaxed);
+        }
+    }
+    let now = [&oracle::EXPANDED_TERMS, &oracle::EXPANDED_BYTES, &oracle::EXPANDED_POSITIONS].map(|c| c.load(Relaxed));
+    for k in 0..3 {
+        LAST[k].store(now[k], Relaxed);
+    }
+    STOP_AT[0].store(stop_pass, Relaxed);
+    STOP_AT[1].store(stop_call, Relaxed);
+}
+
+fn counting() -> bool {
+    let p = pass_index();
+    let now = [&oracle::EXPANDED_TERMS, &oracle::EXPANDED_BYTES, &oracle::EXPANDED_POSITIONS].map(|c| c.load(Relaxed));
+    for k in 0..3 {
+        GAP[p][k].fetch_max(now[k] - LAST[k].swap(now[k], Relaxed), Relaxed);
+    }
+    let n = CALLS[p].fetch_add(1, Relaxed) + 1;
+    STOP_AT[0].load(Relaxed) == p as u64 && STOP_AT[1].load(Relaxed) == n
+}
+
+fn gaps(p: usize) -> [u64; 3] {
+    std::array::from_fn(|k| GAP[p][k].load(Relaxed))
+}
+
+#[test]
+fn analyzed_expansion_interruptible() {
+    let _g = serial();
+    oracle::set_term_bytes_limit(64 << 20);
+    let sec = chain(11_580);
+    let s = one_field(false);
+    reset_gaps(0, 0);
+    bitbm25::decode_analyzed(&s, 1, &sec, &mut bitbm25::CheckOnly, &counting).unwrap();
+    let mut b = builder(&s, Some(counting));
+    b.add_analyzed(1, 1, &sec, &[]).unwrap();
+    for (p, name) in [(1, "check"), (2, "pass 1"), (3, "pass 2")] {
+        let [terms, bytes, _] = gaps(p);
+        assert!(CALLS[p].load(Relaxed) > 1, "{name} polls");
+        assert!(terms <= 4_096 && bytes <= 1 << 20, "{name}: {terms} terms, {bytes} bytes between calls");
+    }
+    // a stop in the check, then in pass 1: Interrupted before the next pass starts
+    reset_gaps(1, 2);
+    let e = bitbm25::decode_analyzed(&s, 1, &sec, &mut bitbm25::CheckOnly, &counting).err().unwrap();
+    assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+    reset_gaps(2, 2);
+    let mut b = builder(&s, Some(counting));
+    let e = b.add_analyzed(1, 1, &sec, &[]).err().unwrap();
+    assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(CALLS[3].load(Relaxed), 0, "pass 2 never started");
+    reset_gaps(0, 0);
+    b.add_analyzed(2, 1, &section(&[(0, false, vec![(b"z".to_vec(), 1)])]), &[]).unwrap();
+    assert_eq!(b.finish().unwrap().info().rows, 1, "an interrupted pass 1 leaves the builder whole");
+    oracle::set_term_bytes_limit(0);
+}
+
+#[test]
+fn positions_loop_polls() {
+    let _g = serial();
+    let s = one_field(true);
+    let sec = section(&[(0, true, vec![(b"p".to_vec(), 1 << 22)])]);
+    reset_gaps(0, 0);
+    bitbm25::decode_analyzed(&s, 1, &sec, &mut bitbm25::CheckOnly, &counting).unwrap();
+    let mut b = builder(&s, Some(counting));
+    b.add_analyzed(1, 1, &sec, &[]).unwrap();
+    for (p, name) in [(1, "check"), (2, "pass 1"), (3, "pass 2")] {
+        let positions = gaps(p)[2];
+        assert!(CALLS[p].load(Relaxed) >= 15, "{name}: {} calls", CALLS[p].load(Relaxed));
+        assert!(positions <= 1 << 18, "{name}: {positions} positions between calls");
+    }
+}
+
+/// Runs `pass`'s caller over `sec` (`check`: `decode_analyzed` into `CheckOnly`; else a fresh
+/// builder's `add_analyzed`).
+fn expand(s: &Schema, fields: usize, sec: &[u8], pass: &str) -> io::Result<()> {
+    match pass {
+        "check" => bitbm25::decode_analyzed(s, fields, sec, &mut bitbm25::CheckOnly, &|| false),
+        _ => builder(s, None).add_analyzed(1, fields, sec, &[]),
+    }
+}
+
+#[test]
+fn analyzed_decoder_fallible() {
+    if !in_child("analyzed_decoder_fallible") {
+        return;
+    }
+    let _g = serial();
+    let mib = vec![b'm'; 1 << 20];
+    // the decoder's term buffer
+    let (one, s1) = (section(&[(0, false, vec![(mib.clone(), 1)])]), one_field(false));
+    CEILING.store(NOW.load(Relaxed) + (512 << 10), Relaxed);
+    let r = bitbm25::decode_analyzed(&s1, 1, &one, &mut bitbm25::CheckOnly, &|| false);
+    CEILING.store(0, Relaxed);
+    oom(r, "a 1 MiB term");
+    // its position list
+    let (wide, sp) = (section(&[(0, true, vec![(b"p".to_vec(), 1 << 22)])]), one_field(true));
+    CEILING.store(NOW.load(Relaxed) + (8 << 20), Relaxed);
+    let r = bitbm25::decode_analyzed(&sp, 1, &wide, &mut bitbm25::CheckOnly, &|| false);
+    CEILING.store(0, Relaxed);
+    oom(r, "2^22 positions");
+    // the lexicon key of that 1 MiB term, under three fields
+    let s3 = three_fields();
+    let three = section(&[(1, false, vec![(mib.clone(), 1)])]);
+    let mut b = builder(&s3, None);
+    CEILING.store(NOW.load(Relaxed) + (3 << 19), Relaxed);
+    let r = b.add_analyzed(1, 3, &three, &[]);
+    CEILING.store(0, Relaxed);
+    oom(r, "the lexicon key of a 1 MiB term");
+    // the hook: every (pass, site) pair each pass reaches, at its first and its last ordinal
+    let small = section(&[(0, true, vec![(b"alpha".to_vec(), 2), (b"beta".to_vec(), 3)])]);
+    let multi = section(&[(0, false, vec![(b"a".to_vec(), 1)]), (2, false, vec![(b"b".to_vec(), 2)])]);
+    for (s, fields, sec, reach) in [
+        (&sp, 1, &small, vec![("check", "term"), ("check", "positions"), ("pass1", "term"), ("pass1", "positions"), ("pass1", "map"), ("pass2", "term"), ("pass2", "positions"), ("pass2", "key"), ("pass2", "posting")]),
+        (&s3, 3, &multi, vec![("pass1", "lexicon_key"), ("pass2", "lexicon_key"), ("pass2", "key"), ("pass2", "posting")]),
+    ] {
+        expand(s, fields, sec, "check").unwrap();
+        expand(s, fields, sec, "pass1").unwrap();
+        let counts = oracle::reservation_counts();
+        for (pass, site) in reach {
+            let n = counts.iter().find(|c| c.0 == pass && c.1 == site).unwrap_or_else(|| panic!("{pass} reaches {site}: {counts:?}")).2;
+            for ordinal in [1, n] {
+                oracle::fail_reservation(Some((pass, site, ordinal))).unwrap();
+                let r = expand(s, fields, sec, pass);
+                oracle::fail_reservation(None).unwrap();
+                oom(r, &format!("{pass}:{site}:{ordinal}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn input_size_is_w0s() {
+    let _g = serial();
+    for c in w0_cases().iter().chain(&[all_sites(), long_key_case()]) {
+        for p in &c.parts {
+            assert!(oracle::section_bytes_match(&p.segment), "{}", c.name);
+        }
+    }
+}

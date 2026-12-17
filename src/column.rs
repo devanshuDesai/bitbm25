@@ -731,6 +731,13 @@ pub(crate) struct DictPlan<'d> {
 /// offsets, summaries) under the encoding `pick` gives, and says the sections' tags. Two passes
 /// over `src`: block statistics, then the bytes; nothing is held whole but a keyword dictionary.
 pub(crate) fn encode(spec: &ColumnSpec, src: &dyn Source, dict: Option<&DictPlan>, pick: Pick, out: [&mut dyn Write; 4]) -> io::Result<[u16; 4]> {
+    encode_with(spec, src, dict, pick, out, None, &mut |_| false)
+}
+
+/// `encode` for a prepared merge: its plans' block statistics reserved for `hint`'s elements
+/// and row starts (R14 E7: no growth), and `tick` told of every `COLUMN_TICK` rows of each pass
+/// first (R7); true from it stops the encoding with `Interrupted`.
+pub(crate) fn encode_with(spec: &ColumnSpec, src: &dyn Source, dict: Option<&DictPlan>, pick: Pick, out: [&mut dyn Write; 4], hint: Option<(usize, usize)>, tick: &mut dyn FnMut(usize) -> bool) -> io::Result<[u16; 4]> {
     let [w_offs, w_vals, w_soffs, w_sums] = out;
     let rows = src.len();
     // by speed as well as size: a scalar int, date, timestamp or numeric column stays PLAIN by
@@ -755,8 +762,15 @@ pub(crate) fn encode(spec: &ColumnSpec, src: &dyn Source, dict: Option<&DictPlan
     // pass 1: PLAIN's size and the sequences' plans
     let (mut plain, mut codable) = (8 * (rows + 1), tag.is_some() && pick != Pick::Tag(PLAIN));
     let (mut elems, mut starts) = (SeqPlan::default(), SeqPlan::default());
+    if let Some((e, st)) = hint {
+        elems.blocks.reserve_exact(e.div_ceil(64));
+        starts.blocks.reserve_exact(st.div_ceil(64));
+    }
     let (mut total, mut widest) = (0u64, 0usize); // elements so far; a row's most keyword bytes
     for i in 0..rows {
+        if i % COLUMN_TICK == 0 && tick(COLUMN_TICK.min(rows - i)) {
+            return Err(crate::interrupted());
+        }
         let v = src.get(i);
         plain += v.encoded_len();
         if let Value::Multi(els) = &v {
@@ -825,6 +839,9 @@ pub(crate) fn encode(spec: &ColumnSpec, src: &dyn Source, dict: Option<&DictPlan
     let (mut off, mut total) = (0u64, 0u64);
     let mut sum = Summ::new(matches!(spec.kind, ColumnKind::Range(_)));
     for i in 0..rows {
+        if i % COLUMN_TICK == 0 && tick(COLUMN_TICK.min(rows - i)) {
+            return Err(crate::interrupted());
+        }
         let v = src.get(i);
         match &mut writers {
             None => {
@@ -1043,11 +1060,30 @@ impl ColumnData {
     /// The whole column's `Bounds`, from its block summaries on first use (nothing is read at
     /// open), then kept.
     pub(crate) fn column_bounds(&self) -> &Bounds {
-        self.bounds.get_or_init(|| {
+        self.bounds.get_or_init(|| self.bounds_polled(&|| false).expect("never stopped"))
+    }
+
+    /// `column_bounds` for a host's maintenance (I12): computed with `stop` called every 4,096
+    /// block summaries (`Interrupted` as soon as it returns true), kept once computed.
+    pub(crate) fn column_bounds_with(&self, stop: &dyn Fn() -> bool) -> io::Result<&Bounds> {
+        if let Some(b) = self.bounds.get() {
+            return Ok(b);
+        }
+        let b = self.bounds_polled(stop)?;
+        Ok(self.bounds.get_or_init(|| b))
+    }
+
+    fn bounds_polled(&self, stop: &dyn Fn() -> bool) -> io::Result<Bounds> {
+        {
             let mut out = Bounds { min_max: None, nulls: 0, flags: 0 };
             // a range's summary holds no least or greatest value
             let mut ordered = !matches!(self.spec.kind, ColumnKind::Range(_));
             for b in 0..self.sum_offs.len().saturating_sub(1) {
+                if b % 4096 == 0 && stop() {
+                    return Err(crate::interrupted());
+                }
+                #[cfg(feature = "oracle")]
+                crate::oracle::work(1);
                 let s = self.summary(b as u32);
                 out.nulls += s.nulls as usize;
                 out.flags |= s.flags;
@@ -1074,8 +1110,8 @@ impl ColumnData {
                     },
                 };
             }
-            out
-        })
+            Ok(out)
+        }
     }
 
     pub(crate) fn rows(&self) -> usize {
@@ -2028,6 +2064,85 @@ pub(crate) fn merge_column_needs(columns: &[Option<&ColumnData>], live: usize) -
 /// or into memory without one; a keyword dictionary is merged from the inputs' (a `PLAIN` input's
 /// keywords sorted by reference). The output equals a fresh build of the same rows.
 pub(crate) fn merge_column(spec: &ColumnSpec, impure: bool, inputs: &[Option<&ColumnData>], rows: &[(u32, u32, u32)], dir: Option<&std::sync::Arc<crate::seg::TempDir>>, name: &str) -> io::Result<Out> {
+    merge_column_with(spec, impure, inputs, rows, dir, name, false, &mut |_| false)
+}
+
+/// Rows of a column merge between two calls of a prepared merge's tick (R7).
+pub(crate) const COLUMN_TICK: usize = 1 << 16;
+
+/// A keyword column's dictionary feed in a merge: each part's live keywords in order, merged.
+enum Feed {
+    Dict { live: Vec<u64>, remap: Vec<u32> },
+    Plain { refs: Vec<(u32, u32, u32, u64, u32)> }, // (row, element, code, offset, length)
+    Absent,
+}
+
+/// The most bytes one input's rebuilt dictionary entry takes (C20): an entry is its block's first
+/// one extended by suffixes inside the block, and no rebuilt one passes `BIG_ENTRY`. 0 for an
+/// input without a dictionary (its keywords are borrowed in place).
+fn rebuilt_entry_bound(c: &ColumnData) -> usize {
+    let Some(d) = c.code.as_ref().and_then(|k| k.dict) else { return 0 };
+    let blocks = d.n.div_ceil(16);
+    let at = |blk: usize| word(&c.vals, d.index + 8 * blk).map_or(0, |w| w as usize);
+    (0..blocks).map(|blk| if blk + 1 < blocks { at(blk + 1) } else { d.end - d.entries }.saturating_sub(at(blk))).max().unwrap_or(0).min(BIG_ENTRY)
+}
+
+/// R14 class E7 for one column of a prepared merge (C20): the most `merge_column_with` in exact
+/// mode allocates for these inputs, whose rows `live(s, r)` says are kept, over `live` output
+/// rows. Every term is a site of that function: the four write buffers; the two plans' block
+/// statistics and the array NULL bitmap, at the live elements and rows; for a keyword column the
+/// feeds, each dictionary input's live bits and code map, the `PLAIN` inputs' references and the
+/// merged entries (reserved exactly, sorted in place), the merge's heads and the dictionary's
+/// index; and the widest live row decoded whole with its rebuilt keywords (at most the largest
+/// input's values section, `elements_of`), the summary's two kept values and the entries rebuilt
+/// around them.
+pub(crate) fn merge_column_bound(spec: &ColumnSpec, inputs: &[Option<&ColumnData>], live: usize, kept: &dyn Fn(usize, usize) -> bool, tick: &mut dyn FnMut(usize) -> bool) -> io::Result<u64> {
+    let keyword = spec.kind == ColumnKind::Keyword;
+    let (mut elements, mut plain, mut widest) = (0usize, 0usize, 0usize);
+    for (s, c) in inputs.iter().enumerate() {
+        let Some(c) = c else { continue };
+        let is_plain = keyword && c.code.as_ref().and_then(|k| k.dict).is_none();
+        for r in 0..c.rows {
+            if r % COLUMN_TICK == 0 && tick(COLUMN_TICK.min(c.rows - r)) {
+                return Err(crate::interrupted());
+            }
+            if !kept(s, r) {
+                continue;
+            }
+            let w = c.width(r);
+            elements += w;
+            widest = widest.max(w);
+            if is_plain {
+                plain += w;
+            }
+        }
+    }
+    let elements = if spec.multi { elements } else { live };
+    let widest = if spec.multi { widest } else { 1 };
+    let payload = inputs.iter().flatten().map(|c| rebuilt_entry_bound(c)).max().unwrap_or(0);
+    let vals = inputs.iter().flatten().map(|c| c.vals.len()).max().unwrap_or(0);
+    let n = inputs.len();
+    let stat = std::mem::size_of::<Stat>();
+    let mut b = 4 * (MERGE_BUFFER + std::mem::size_of::<FileSink>() + 256) // the four sinks and their paths
+        + (elements.div_ceil(64) + (live + 1).div_ceil(64) + 2) * stat // the plans
+        + 8 * live.div_ceil(64) // an array's NULL rows
+        + widest * std::mem::size_of::<Value>() + (widest * payload).min(vals) + 4 * payload; // a row, its summary
+    if keyword {
+        let dict: usize = inputs.iter().flatten().filter_map(|c| c.code.as_ref().and_then(|k| k.dict)).map(|d| 8 * d.n.div_ceil(64) + 4 * d.n).sum();
+        let entries: usize = inputs.iter().flatten().filter_map(|c| c.code.as_ref().and_then(|k| k.dict)).map(|d| d.n).sum::<usize>() + plain;
+        b += n * std::mem::size_of::<Feed>() + dict + plain * std::mem::size_of::<(u32, u32, u32, u64, u32)>() + entries * std::mem::size_of::<(u32, u64, u32)>()
+            + n * (8 + std::mem::size_of::<Option<Cow<[u8]>>>()) + 8 * entries.div_ceil(16) // the merge's cursors and heads, the index
+            + (n + 8) * payload; // the heads' and the dictionary's rebuilt entries
+    }
+    Ok(b as u64)
+}
+
+/// `merge_column`, in exact mode for a prepared merge (R14 E7): the `PLAIN` inputs' references
+/// counted first and reserved exactly, sorted in place, the merged entries reserved at their most,
+/// and the plans' statistics reserved (`encode_with`), so nothing grows; `tick` told of every
+/// `COLUMN_TICK` rows or entries of each pass first (R7). W0's merge calls it not exact.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_column_with(spec: &ColumnSpec, impure: bool, inputs: &[Option<&ColumnData>], rows: &[(u32, u32, u32)], dir: Option<&std::sync::Arc<crate::seg::TempDir>>, name: &str, exact: bool, tick: &mut dyn FnMut(usize) -> bool) -> io::Result<Out> {
     struct Merged<'a> {
         inputs: &'a [Option<&'a ColumnData>],
         rows: &'a [(u32, u32, u32)],
@@ -2043,12 +2158,6 @@ pub(crate) fn merge_column(spec: &ColumnSpec, impure: bool, inputs: &[Option<&Co
     }
     let src = Merged { inputs, rows };
     let corrupt = || invalid("a merge input's keyword column is corrupt");
-    // a keyword column's dictionary: each part's live keywords in order, merged
-    enum Feed {
-        Dict { live: Vec<u64>, remap: Vec<u32> },
-        Plain { refs: Vec<(u32, u32, u32, u64, u32)> }, // (row, element, code, offset, length)
-        Absent,
-    }
     let keyword = spec.kind == ColumnKind::Keyword;
     let dict_of = |c: &ColumnData| c.code.as_ref().and_then(|k| k.dict);
     let mut feeds: Vec<Feed> = inputs
@@ -2060,12 +2169,32 @@ pub(crate) fn merge_column(spec: &ColumnSpec, impure: bool, inputs: &[Option<&Co
             None => Feed::Absent,
         })
         .collect();
+    if exact && keyword {
+        // the references each PLAIN input takes, counted first and reserved exactly
+        let mut count = vec![0usize; feeds.len()];
+        for (k, &(_, s, r)) in rows.iter().enumerate() {
+            if k % COLUMN_TICK == 0 && tick(COLUMN_TICK.min(rows.len() - k)) {
+                return Err(crate::interrupted());
+            }
+            if let (Some(c), Feed::Plain { .. }) = (inputs[s as usize], &feeds[s as usize]) {
+                count[s as usize] += c.width(r as usize);
+            }
+        }
+        for (feed, n) in feeds.iter_mut().zip(count) {
+            if let Feed::Plain { refs } = feed {
+                refs.reserve_exact(n);
+            }
+        }
+    }
     // an input's dictionary is trusted only once each entry decodes and they strictly ascend
     if keyword {
         for c in inputs.iter().flatten() {
             if let Some(d) = dict_of(c) {
                 let mut prev: Option<Cow<[u8]>> = None;
                 for i in 0..d.n {
+                    if i % COLUMN_TICK == 0 && tick(COLUMN_TICK.min(d.n - i)) {
+                        return Err(crate::interrupted());
+                    }
                     let e = d.entry(&c.vals, i).ok_or_else(corrupt)?;
                     if prev.as_ref().is_some_and(|p| *p >= e) {
                         return Err(corrupt());
@@ -2079,8 +2208,19 @@ pub(crate) fn merge_column(spec: &ColumnSpec, impure: bool, inputs: &[Option<&Co
         c.vals.get(off as usize..off as usize + len as usize).unwrap_or(&[])
     }
     let mut entries: Vec<(u32, u64, u32)> = Vec::new(); // (part, entry, u32::MAX) or (part, offset, length)
+    if exact && keyword {
+        let most = feeds.iter().map(|f| match f {
+            Feed::Dict { remap, .. } => remap.len(),
+            Feed::Plain { refs } => refs.capacity(),
+            Feed::Absent => 0,
+        });
+        entries.reserve_exact(most.sum());
+    }
     if keyword {
-        for &(_, s, r) in rows {
+        for (k, &(_, s, r)) in rows.iter().enumerate() {
+            if k % COLUMN_TICK == 0 && tick(COLUMN_TICK.min(rows.len() - k)) {
+                return Err(crate::interrupted());
+            }
             let (Some(c), feed) = (inputs[s as usize], &mut feeds[s as usize]) else { continue };
             match feed {
                 Feed::Dict { live, .. } => {
@@ -2099,7 +2239,13 @@ pub(crate) fn merge_column(spec: &ColumnSpec, impure: bool, inputs: &[Option<&Co
         }
         for (s, feed) in feeds.iter_mut().enumerate() {
             if let (Feed::Plain { refs }, Some(c)) = (feed, inputs[s]) {
-                refs.sort_by(|a, b| plain_bytes(c, a.3, a.4).cmp(plain_bytes(c, b.3, b.4)));
+                if exact {
+                    // in place: equal keywords get one code whichever comes first, so the order
+                    // among them (here by row and element) changes nothing written
+                    refs.sort_unstable_by(|a, b| plain_bytes(c, a.3, a.4).cmp(plain_bytes(c, b.3, b.4)).then((a.0, a.1).cmp(&(b.0, b.1))));
+                } else {
+                    refs.sort_by(|a, b| plain_bytes(c, a.3, a.4).cmp(plain_bytes(c, b.3, b.4)));
+                }
             }
         }
         // the k-way merge: each feed's next keyword, the least taken, every equal one coded alike
@@ -2120,6 +2266,9 @@ pub(crate) fn merge_column(spec: &ColumnSpec, impure: bool, inputs: &[Option<&Co
             }
         };
         loop {
+            if entries.len() % COLUMN_TICK == 0 && tick(COLUMN_TICK) {
+                return Err(crate::interrupted());
+            }
             for s in 0..feeds.len() {
                 skip_dead(s, &mut at[s], &feeds);
             }
@@ -2182,10 +2331,19 @@ pub(crate) fn merge_column(spec: &ColumnSpec, impure: bool, inputs: &[Option<&Co
             Ok(Out::Mem(ColumnData::from_sections(spec.clone(), impure, tags, secs, rows.len())?))
         }
         Some(dir) => {
-            let paths: Vec<std::path::PathBuf> = (0..4).map(|k| dir.0.join(format!("{name}.{k}"))).collect();
+            // each path at its exact length: a prepared merge keeps four per column (R14 E7)
+            let path = |k: usize| {
+                let tail = format!("{name}.{k}");
+                let mut p = std::path::PathBuf::with_capacity(dir.0.as_os_str().len() + 1 + tail.len());
+                p.push(&dir.0);
+                p.push(&tail);
+                p
+            };
+            let paths: Vec<std::path::PathBuf> = (0..4).map(path).collect();
             let mut sinks = paths.iter().map(|p| Ok(FileSink { w: io::BufWriter::with_capacity(MERGE_BUFFER, crate::seg::scratch_file(p, Some(&dir.1))?), len: 0, crc: crc32fast::Hasher::new() })).collect::<io::Result<Vec<_>>>()?;
             let [a, b, c, d] = &mut sinks[..] else { unreachable!("four sections") };
-            let tags = encode(spec, &src, plan.as_ref(), Pick::Smallest, [a, b, c, d])?;
+            let hint = exact.then(|| (if spec.multi { rows.iter().map(|&(_, s, r)| inputs[s as usize].map_or(0, |c| c.width(r as usize))).sum() } else { rows.len() }, rows.len() + 1));
+            let tags = encode_with(spec, &src, plan.as_ref(), Pick::Smallest, [a, b, c, d], hint, tick)?;
             let mut files = Vec::with_capacity(4);
             for (sink, path) in sinks.into_iter().zip(paths) {
                 let FileSink { mut w, len, crc } = sink;

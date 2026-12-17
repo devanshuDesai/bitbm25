@@ -127,12 +127,108 @@ mod tests {
         let (merged, cm) = written(&idx, 9_000, 4);
         let (b, cb) = written(&idx, 3_000, 2);
         swap(&idx, Delta::AddSegments { segs: vec![b.clone()], flushed: None, claims: cb });
-        swap(&idx, Delta::ReplaceSegments { inputs: vec![a.chain.chain_id], output: Some(merged.clone()), claims: cm });
+        swap(&idx, Delta::ReplaceSegments { inputs: vec![crate::page::manifest::MergeInput::of(&a)], output: Some(merged.clone()), claims: cm });
         let ids: Vec<u64> = read_manifest(&idx, &read_meta(&idx)).segments.iter().map(|s| s.chain.chain_id).collect();
         assert_eq!(ids, vec![merged.chain.chain_id, b.chain.chain_id], "the merge replaced A where it stood, and B stayed");
         let m = read_manifest(&idx, &read_meta(&idx));
         assert!(m.retired.iter().any(|r| r.pages.contains(a.chain.first)), "A's pages are retired");
         assert!(read_meta(&idx).in_flight.is_empty(), "every claim was published");
+    }
+
+    /// The manifest's segments as (chain id, exclusion chain id), and whether every claim was
+    /// published (no in-flight record left).
+    fn state(idx: &PgRelation) -> (Vec<(u64, Option<u64>)>, bool) {
+        let meta = read_meta(idx);
+        let m = read_manifest(idx, &meta);
+        (m.segments.iter().map(|s| (s.chain.chain_id, s.exclusion.map(|c| c.chain_id))).collect(), meta.in_flight.is_empty())
+    }
+
+    /// An exclusion chain for `seg`, written, and its update replacing `replaces`.
+    fn exclusion(idx: &PgRelation, seg: u64, replaces: Option<u64>) -> (crate::page::manifest::ExclusionUpdate, Claim) {
+        let (chain, crc, claim) = crate::page::chain::write_exact(idx, Kind::Exclusion, &bytes(100), || ());
+        (crate::page::manifest::ExclusionUpdate { segment: seg, replaces, chain, excluded: 1, crc }, claim)
+    }
+
+    /// R8: a merge's swap names each input's exclusion as its merger read it; a changed one
+    /// refuses the whole swap, which publishes its claims unused (their pages free) and changes
+    /// nothing else.
+    #[pg_test]
+    fn replace_segments_refuses_changed_exclusion() {
+        use crate::page::manifest::MergeInput;
+        let idx = index();
+        let _lock = structure_lock(&idx, true).unwrap();
+        let (a, ca) = written(&idx, 5_000, 3);
+        let (b, cb) = written(&idx, 5_000, 3);
+        swap(&idx, Delta::AddSegments { segs: vec![a.clone(), b.clone()], flushed: None, claims: [ca, cb].concat() });
+        let read = vec![MergeInput::of(&a), MergeInput::of(&b)];
+        // a bulk delete excludes a row of A after the merge read it
+        let (u, cu) = exclusion(&idx, a.chain.chain_id, None);
+        assert!(!swap(&idx, Delta::ReplaceExclusions { exclusions: vec![u], claims: vec![cu] }).refused);
+        let before = state(&idx);
+        let (merged, cm) = written(&idx, 9_000, 6);
+        let out = merged.pages.clone();
+        let s = swap(&idx, Delta::ReplaceSegments { inputs: read, output: Some(merged), claims: cm });
+        assert!(s.refused, "A's exclusion changed since the merge read it");
+        assert_eq!(state(&idx), (before.0, true), "nothing replaced; every claim published");
+        let free = read_manifest(&idx, &read_meta(&idx)).free;
+        assert!(out.pages().all(|p| free.contains(p)), "the output's pages are free again");
+    }
+
+    /// R8: a merge whose input left the manifest is refused.
+    #[pg_test]
+    fn replace_segments_refuses_missing_input() {
+        use crate::page::manifest::MergeInput;
+        let idx = index();
+        let _lock = structure_lock(&idx, true).unwrap();
+        let (a, ca) = written(&idx, 5_000, 3);
+        let (b, cb) = written(&idx, 5_000, 3);
+        swap(&idx, Delta::AddSegments { segs: vec![a.clone(), b.clone()], flushed: None, claims: [ca, cb].concat() });
+        let (c, cc) = written(&idx, 4_000, 3);
+        assert!(!swap(&idx, Delta::ReplaceSegments { inputs: vec![MergeInput::of(&b)], output: Some(c.clone()), claims: cc }).refused);
+        let before = state(&idx);
+        let (merged, cm) = written(&idx, 9_000, 6);
+        let s = swap(&idx, Delta::ReplaceSegments { inputs: vec![MergeInput::of(&a), MergeInput::of(&b)], output: Some(merged), claims: cm });
+        assert!(s.refused, "B was replaced since");
+        assert_eq!(state(&idx), (before.0, true));
+    }
+
+    /// R8: exclusions for a segment that left the manifest are refused, all of them.
+    #[pg_test]
+    fn replace_exclusions_refuses_missing_segment() {
+        use crate::page::manifest::MergeInput;
+        let idx = index();
+        let _lock = structure_lock(&idx, true).unwrap();
+        let (a, ca) = written(&idx, 5_000, 3);
+        let (b, cb) = written(&idx, 5_000, 3);
+        swap(&idx, Delta::AddSegments { segs: vec![a.clone(), b.clone()], flushed: None, claims: [ca, cb].concat() });
+        let (ua, cua) = exclusion(&idx, a.chain.chain_id, None);
+        let (ub, cub) = exclusion(&idx, b.chain.chain_id, None);
+        let (c, cc) = written(&idx, 4_000, 3);
+        assert!(!swap(&idx, Delta::ReplaceSegments { inputs: vec![MergeInput::of(&b)], output: Some(c), claims: cc }).refused);
+        let before = state(&idx);
+        let s = swap(&idx, Delta::ReplaceExclusions { exclusions: vec![ua, ub], claims: vec![cua, cub] });
+        assert!(s.refused, "B left the manifest");
+        assert_eq!(state(&idx), (before.0, true), "A's exclusion isn't published either");
+    }
+
+    /// R8: an exclusion update names the exclusion it replaces; another one there refuses it.
+    #[pg_test]
+    fn replace_exclusions_refuses_changed_exclusion() {
+        let idx = index();
+        let _lock = structure_lock(&idx, true).unwrap();
+        let (a, ca) = written(&idx, 5_000, 3);
+        swap(&idx, Delta::AddSegments { segs: vec![a.clone()], flushed: None, claims: ca });
+        let (first, c1) = exclusion(&idx, a.chain.chain_id, None);
+        let first_id = first.chain.chain_id;
+        assert!(!swap(&idx, Delta::ReplaceExclusions { exclusions: vec![first], claims: vec![c1] }).refused);
+        // a second delete that read A with no exclusion
+        let (stale, c2) = exclusion(&idx, a.chain.chain_id, None);
+        let s = swap(&idx, Delta::ReplaceExclusions { exclusions: vec![stale], claims: vec![c2] });
+        assert!(s.refused);
+        assert_eq!(state(&idx), (vec![(a.chain.chain_id, Some(first_id))], true));
+        // one that read the first exclusion replaces it
+        let (next, c3) = exclusion(&idx, a.chain.chain_id, Some(first_id));
+        assert!(!swap(&idx, Delta::ReplaceExclusions { exclusions: vec![next], claims: vec![c3] }).refused);
     }
 
     /// Blocks the file was extended by, when an error came before they were recorded, are the

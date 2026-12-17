@@ -38,7 +38,7 @@ use std::sync::Arc;
 
 use memmap2::Mmap;
 
-use crate::bits::{self, Ef, Packer};
+use crate::bits::{self, Ef, NoStop, Packer, Ticker, TICK};
 use crate::column::ColumnData;
 use crate::{as_bytes, bad_input, invalid, publish, replace_file, Analyzer, Arr, Buf, ColumnSpec, Params, PositionGaps, Schema, SchemaId, Stats, TextValue, Value};
 
@@ -221,15 +221,24 @@ fn pos_bits(tf: u32, width: u32) -> usize {
     }
 }
 
-/// Appends one posting's positions (ascending, each below `2^width`).
-fn write_pos(p: &mut Packer, positions: &[u32], width: u32) {
+/// Appends one posting's positions (ascending, each below `2^width`), reporting the positions to `t` first, at most `TICK` at a time; false if `t` said stop.
+fn write_pos_ticked(p: &mut Packer, positions: &[u32], width: u32, t: &mut impl Ticker) -> bool {
     let tf = positions.len() as u32;
     if tf == 1 {
-        return p.push(positions[0], width);
+        if t.tick(1) {
+            return false;
+        }
+        p.push(positions[0], width);
+        return true;
     }
     let l = width - tf.ilog2();
     if l > 0 {
-        positions.iter().for_each(|&x| p.push(x & ((1 << l) - 1), l));
+        for chunk in positions.chunks(TICK) {
+            if t.tick(chunk.len()) {
+                return false;
+            }
+            chunk.iter().for_each(|&x| p.push(x & ((1 << l) - 1), l));
+        }
     }
     // each position's high part in unary: a zero per bucket passed, then a one
     let zeros = |p: &mut Packer, mut n: u32| {
@@ -240,14 +249,20 @@ fn write_pos(p: &mut Packer, positions: &[u32], width: u32) {
         }
     };
     let mut bucket = 0;
-    for &x in positions {
-        if bucket < x >> l {
-            zeros(p, (x >> l) - bucket);
-            bucket = x >> l;
+    for chunk in positions.chunks(TICK) {
+        if t.tick(chunk.len()) {
+            return false;
         }
-        p.push(1, 1);
+        for &x in chunk {
+            if bucket < x >> l {
+                zeros(p, (x >> l) - bucket);
+                bucket = x >> l;
+            }
+            p.push(1, 1);
+        }
     }
     zeros(p, (1u32 << (width - l)).saturating_sub(bucket)); // every bucket ends with a zero
+    true
 }
 
 /// Reads a posting's `tf` positions, written by `write_pos` at bit `at` of `data`, onto `out`.
@@ -270,6 +285,48 @@ fn read_pos(data: &[u64], at: usize, tf: u32, width: u32, out: &mut Vec<u32>) {
         }
         from += 64;
     }
+}
+
+/// `read_pos` for a prepared merge, reporting the positions to `t` first, at most `TICK` at a
+/// time (R7); false if `t` said stop. Kept apart so that a query's reads stay as they were.
+fn read_pos_ticked(data: &[u64], at: usize, tf: u32, width: u32, out: &mut Vec<u32>, t: &mut impl Ticker) -> bool {
+    if tf == 1 {
+        if t.tick(1) {
+            return false;
+        }
+        out.push(bits::get(data, at, width));
+        return true;
+    }
+    let l = width - tf.ilog2();
+    let high_at = at + (tf * l) as usize;
+    let (mut k, mut from, mut ticked) = (0, high_at, 0u32);
+    while k < tf {
+        let mut w = bits::window(data, from);
+        while w != 0 && k < tf {
+            if k == ticked {
+                let n = (tf - k).min(TICK as u32);
+                if t.tick(n as usize) {
+                    return false;
+                }
+                ticked = k + n;
+            }
+            // the k-th one sits at (its high part) + k
+            let high = (from + w.trailing_zeros() as usize - high_at) as u32 - k;
+            let low = if l > 0 { bits::get(data, at + (k * l) as usize, l) } else { 0 };
+            out.push(high << l | low);
+            k += 1;
+            w &= w - 1;
+        }
+        from += 64;
+    }
+    true
+}
+
+/// Why `positions_into` gave up: its ticker said stop, or the buffer lacked the room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PositionsStop {
+    Stopped,
+    Full,
 }
 
 /// A posting of a term and the bit where its positions start: see `Postings::positions`.
@@ -803,6 +860,46 @@ impl<'a> Postings<'a> {
         }
     }
 
+    /// `positions` for a prepared merge: appends posting `i`'s positions to `out` (never
+    /// clearing it), reporting them to `t` first at most `TICK` at a time (R7). False if `t` said
+    /// stop, or if `out` lacks the capacity for them (C1: the worker's share is reserved once, and
+    /// a term past it is `merge-batch-bound`, never growth).
+    pub(crate) fn positions_into(&self, i: usize, tf: u32, at: &mut PosCursor, out: &mut Vec<u32>, t: &mut impl Ticker) -> Result<(), PositionsStop> {
+        if out.capacity() - out.len() < tf as usize {
+            return Err(PositionsStop::Full);
+        }
+        match self.positions {
+            Positions::None => {}
+            Positions::Inline { lex, at } => {
+                let (mut pos, mut last) = (at[i], 0);
+                let mut k = 0;
+                while k < tf {
+                    let n = (tf - k).min(TICK as u32);
+                    if t.tick(n as usize) {
+                        return Err(PositionsStop::Stopped);
+                    }
+                    for _ in 0..n {
+                        last += varint_checked(lex, &mut pos).unwrap_or(0) as u32;
+                        out.push(last);
+                    }
+                    k += n;
+                }
+            }
+            Positions::Packed { chunks, data } => {
+                let width = (chunks[i >> 6] >> 56) as u32;
+                if at.posting >> 6 != i >> 6 || at.posting > i {
+                    *at = PosCursor { posting: i & !63, bit: (chunks[i >> 6] & (!0 >> 8)) as usize };
+                }
+                at.bit += self.pos_bits_between(at.posting, i, width);
+                at.posting = i;
+                if !read_pos_ticked(data, at.bit, tf, width, out, t) {
+                    return Err(PositionsStop::Stopped);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Bits the positions of postings `from..to` take, `width` wide: by their tfs, which for two-bit
     /// codes are counted a word (32 postings) at a time, the rare escapes read one by one.
     #[cfg_attr(feature = "prof", inline(never))]
@@ -866,6 +963,28 @@ fn low_mask(ef: &Ef, first: usize, n: usize) -> u64 {
 
 /// Appends a term's postings (`rows` ascending, a tf for each) to `post`; returns where they are.
 fn write_term(rows: &[u32], tfs: &[u32], dl: &[u32], avgdl: f64, params: Params, post: &mut Vec<u64>) -> Meta {
+    write_term_ticked(rows, tfs, dl, avgdl, params, post, &mut NoStop).expect("NoStop never stops")
+}
+
+/// Calls `f` on `0..n` in pieces of at most `TICK`, each reported to `t` first; None if `t` said
+/// stop. What a prepared merge's encoder loops over a term's postings with (R7).
+#[inline]
+fn chunked(n: usize, t: &mut impl Ticker, mut f: impl FnMut(std::ops::Range<usize>)) -> Option<()> {
+    let mut at = 0;
+    while at < n {
+        let end = n.min(at + TICK);
+        if t.tick(end - at) {
+            return None;
+        }
+        f(at..end);
+        at = end;
+    }
+    Some(())
+}
+
+/// `write_term`, reporting its work to `t` at most `TICK` postings at a time (R7); None if `t`
+/// said stop, `post` then holding a partial term for the caller to discard.
+fn write_term_ticked(rows: &[u32], tfs: &[u32], dl: &[u32], avgdl: f64, params: Params, post: &mut Vec<u64>, t: &mut impl Ticker) -> Option<Meta> {
     let n_rows = dl.len();
     let df = rows.len();
     let mut m = Meta { df: df as u32, ..Default::default() };
@@ -873,7 +992,7 @@ fn write_term(rows: &[u32], tfs: &[u32], dl: &[u32], avgdl: f64, params: Params,
         for i in 0..df {
             m.inline[i] = (rows[i], tfs[i]);
         }
-        return m;
+        return Some(m);
     }
     m.off = post.len() as u64;
     let blocks = n_rows.div_ceil(64);
@@ -881,7 +1000,13 @@ fn write_term(rows: &[u32], tfs: &[u32], dl: &[u32], avgdl: f64, params: Params,
     // A term in at least a quarter of the blocks keeps bounds (below). In at least half, its
     // Elias-Fano samples every 8th block instead of every 64th bucket, since queries will look it up
     // in most blocks they score.
-    let entries = 1 + rows.windows(2).filter(|w| w[0] >> SHIFT != w[1] >> SHIFT).count();
+    let (mut entries, mut n_groups) = (1, 1); // and 8-row groups with a row
+    chunked(df - 1, t, |r| {
+        for w in rows[r.start..=r.end].windows(2) {
+            entries += (w[0] >> SHIFT != w[1] >> SHIFT) as usize;
+            n_groups += (w[0] >> 3 != w[1] >> 3) as usize;
+        }
+    })?;
     let summary = 4 * entries >= blocks;
     if 2 * entries >= blocks {
         m.kind |= DENSE;
@@ -889,26 +1014,31 @@ fn write_term(rows: &[u32], tfs: &[u32], dl: &[u32], avgdl: f64, params: Params,
     let l = (n_rows / df).max(1).ilog2().max(SHIFT);
     let s = ef_samples(m.kind & DENSE != 0, l);
     let rank_words = blocks.div_ceil(8).div_ceil(2);
-    let n_groups = 1 + rows.windows(2).filter(|w| w[0] >> 3 != w[1] >> 3).count(); // 8-row groups with a row
     let at_words = blocks.div_ceil(8) + 1; // two u32s for every 8th block, and for the end
     let (bitmap, bytes) = (64 * (blocks + rank_words), 64 * (blocks.div_ceil(8) + at_words + n_groups.div_ceil(8) + 1));
     // The two mask forms decode a block several times faster than Elias-Fano, so the smaller of
     // them is taken when it costs at most 30% more.
     if bitmap.min(bytes) * 10 > Ef::bits(df, n_rows, l, s) * 13 {
         m.l = l as u8;
-        Ef::write(rows, n_rows, l, s, post);
+        if Ef::write_ticked(rows, n_rows, l, s, post, t) {
+            return None;
+        }
     } else if bitmap <= bytes {
         m.kind |= FORM_BITMAP;
         let at = post.len();
         post.resize(at + blocks + rank_words, 0);
-        for &r in rows {
-            post[at + (r >> SHIFT) as usize] |= 1 << (r & 63);
-        }
+        chunked(df, t, |r| {
+            for &r in &rows[r] {
+                post[at + (r >> SHIFT) as usize] |= 1 << (r & 63);
+            }
+        })?;
         let mut before = 0u64;
-        for g in 0..blocks.div_ceil(8) {
-            post[at + blocks + g / 2] |= before << (32 * (g % 2));
-            before += post[at + 8 * g..at + (8 * g + 8).min(blocks)].iter().map(|w| w.count_ones() as u64).sum::<u64>();
-        }
+        chunked(blocks.div_ceil(8), t, |gs| {
+            for g in gs {
+                post[at + blocks + g / 2] |= before << (32 * (g % 2));
+                before += post[at + 8 * g..at + (8 * g + 8).min(blocks)].iter().map(|w| w.count_ones() as u64).sum::<u64>();
+            }
+        })?;
     } else {
         m.kind |= FORM_BYTES;
         let present = post.len();
@@ -925,48 +1055,56 @@ fn write_term(rows: &[u32], tfs: &[u32], dl: &[u32], avgdl: f64, params: Params,
                 sampled += 1;
             }
         };
-        for (i, &r) in rows.iter().enumerate() {
-            let b = (r >> SHIFT) as usize;
-            sample(post, b + 1, n, i);
-            if r >> 3 != last {
-                post[present + b / 8] |= 1 << (8 * (b % 8) as u32 + (r >> 3 & 7));
-                (n, last) = (n + 1, r >> 3);
+        chunked(df, t, |range| {
+            for i in range {
+                let r = rows[i];
+                let b = (r >> SHIFT) as usize;
+                sample(post, b + 1, n, i);
+                if r >> 3 != last {
+                    post[present + b / 8] |= 1 << (8 * (b % 8) as u32 + (r >> 3 & 7));
+                    (n, last) = (n + 1, r >> 3);
+                }
+                post[groups + (n - 1) / 8] |= 1 << (8 * ((n - 1) % 8) as u32 + (r & 7));
             }
-            post[groups + (n - 1) / 8] |= 1 << (8 * ((n - 1) % 8) as u32 + (r & 7));
-        }
+        })?;
         sample(post, blocks, n, df);
         post[at + blocks.div_ceil(8)] = n as u64 | (df as u64) << 32; // the totals
     }
 
     // Frequencies: nothing when all are 1, else the smaller of two-bit codes and bytes.
-    if tfs.iter().any(|&tf| tf != 1) {
-        let count = |min: u32| tfs.iter().filter(|&&tf| tf >= min).count();
-        let (n_esc, big_small, big_bytes) = (count(4), count(19), count(255));
+    let (mut n_esc, mut big_small, mut big_bytes, mut any) = (0usize, 0usize, 0usize, false);
+    chunked(df, t, |r| {
+        for &tf in &tfs[r] {
+            any |= tf != 1;
+            n_esc += (tf >= 4) as usize;
+            big_small += (tf >= 19) as usize;
+            big_bytes += (tf >= 255) as usize;
+        }
+    })?;
+    if any {
         let small = 2 * df + 32 * df.div_ceil(256) + 4 * n_esc + 64 * big_small;
         let (kind, cap) = if small <= 8 * df + 64 * big_bytes { (TF_SMALL, 19) } else { (TF_BYTES, 255) };
         m.kind |= kind;
         let mut p = Packer::new(post);
         if kind == TF_SMALL {
             (m.n_esc, m.n_big) = (n_esc as u32, big_small as u32);
-            tfs.iter().for_each(|&tf| p.push(tf.min(4) - 1, 2));
+            chunked(df, t, |r| tfs[r].iter().for_each(|&tf| p.push(tf.min(4) - 1, 2)))?;
+            // each 256 postings' escapes before them, then the escapes' nibbles
+            let mut p = Packer::new(post);
             let mut escapes = 0u32;
-            let rank: Vec<u32> = tfs
-                .chunks(256)
-                .map(|c| {
-                    let before = escapes;
-                    escapes += c.iter().filter(|&&tf| tf >= 4).count() as u32;
-                    before
-                })
-                .collect();
+            chunked(df.div_ceil(256), t, |cs| {
+                for c in cs {
+                    p.push(escapes, 32);
+                    escapes += tfs[256 * c..(256 * c + 256).min(df)].iter().filter(|&&tf| tf >= 4).count() as u32;
+                }
+            })?;
             let mut p = Packer::new(post);
-            rank.iter().for_each(|&r| p.push(r, 32));
-            let mut p = Packer::new(post);
-            tfs.iter().filter(|&&tf| tf >= 4).for_each(|&tf| p.push((tf - 4).min(15), 4));
+            chunked(df, t, |r| tfs[r].iter().filter(|&&tf| tf >= 4).for_each(|&tf| p.push((tf - 4).min(15), 4)))?;
         } else {
             m.n_big = big_bytes as u32;
-            tfs.iter().for_each(|&tf| p.push(tf.min(255), 8));
+            chunked(df, t, |r| tfs[r].iter().for_each(|&tf| p.push(tf.min(255), 8)))?;
         }
-        post.extend(tfs.iter().enumerate().filter(|(_, &tf)| tf >= cap).map(|(i, &tf)| (i as u64) << 32 | tf as u64));
+        chunked(df, t, |r| post.extend(tfs[r.clone()].iter().zip(r).filter(|(&tf, _)| tf >= cap).map(|(&tf, i)| (i as u64) << 32 | tf as u64)))?;
     }
 
     // Bounds: the largest tf_part of the term's rows, over all of them and, for terms in at least a
@@ -985,17 +1123,56 @@ fn write_term(rows: &[u32], tfs: &[u32], dl: &[u32], avgdl: f64, params: Params,
         let (w, o) = (at + i / 8, 8 * (i % 8));
         post[w] = post[w] & !(255 << o) | (post[w] >> o & 255).max(byte as u64) << o;
     };
-    for (&r, &tf) in rows.iter().zip(tfs) {
-        let byte = bound_byte(tf, dl[r as usize], avgdl, params);
-        m.top = m.top.max(byte);
-        if summary {
-            put(post, at, (r >> SHIFT) as usize, byte);
+    chunked(df, t, |range| {
+        for i in range {
+            let (r, tf) = (rows[i], tfs[i]);
+            let byte = bound_byte(tf, dl[r as usize], avgdl, params);
+            m.top = m.top.max(byte);
+            if summary {
+                put(post, at, (r >> SHIFT) as usize, byte);
+            }
+            if let Some((_, shift)) = stretches {
+                put(post, segs, (r >> SHIFT >> shift) as usize, byte);
+            }
         }
-        if let Some((_, shift)) = stretches {
-            put(post, segs, (r >> SHIFT >> shift) as usize, byte);
-        }
+    })?;
+    Some(m)
+}
+
+/// The most words `write_term` appends for a term of `df` postings in a segment of `n_rows`
+/// rows, whose tfs are all 1 if `ones`, else with at most `big` of them 255 or more (C1, R14:
+/// what a batch's bound counts for it, Task 9 Step 3). The rows' form is the smaller of the two
+/// mask forms when Elias-Fano costs more than 30% over it, so it takes at most
+/// min(⌊1.3 × Elias-Fano⌋, bitmap, bytes) words; the tfs at most the byte form's, rounded up
+/// for each of the three packers; the bounds the larger of the per-block bytes and the stretches.
+pub(crate) fn term_words_bound(df: usize, n_rows: usize, ones: bool, big: usize) -> usize {
+    if df <= 2 {
+        return 0;
     }
-    m
+    let blocks = n_rows.div_ceil(64);
+    let l = (n_rows / df).max(1).ilog2().max(SHIFT);
+    let s = if l == SHIFT { 3 } else { 6 }; // a dense term samples more
+    let (lw, hw, sw) = Ef::words(df, n_rows, l, s);
+    let ef = lw + hw + sw;
+    let bitmap = blocks + blocks.div_ceil(8).div_ceil(2);
+    let bytes = blocks.div_ceil(8) + blocks.div_ceil(8) + 1 + df.min(n_rows.div_ceil(8)).div_ceil(8) + 1;
+    let rows = (13 * ef / 10).min(bitmap).min(bytes);
+    let tfs = if ones { 0 } else { df.div_ceil(8) + big + 3 };
+    let summary = if 4 * df.min(blocks) >= blocks { blocks.div_ceil(8) } else { 0 };
+    let buckets = ((n_rows.max(1) - 1) >> l) + 1;
+    let stretch = match buckets.div_ceil(1 << 6) {
+        n if n > 1 => n.div_ceil(8),
+        _ => 0,
+    };
+    rows + tfs + summary.max(stretch)
+}
+
+/// The most words `write_positions` appends for a term of `df` postings holding `positions`
+/// positions in all, the largest `max_tf`, in a field whose rows' widths (length or extent) are
+/// at most `wid` (C1): a chunk word per 64 postings, and at most width + 2 bits a position.
+pub(crate) fn positions_words_bound(df: usize, positions: usize, max_tf: u32, wid: u32) -> usize {
+    let width = (32 - (wid.max(2) - 1).leading_zeros()).max(1).max(max_tf.max(1).ilog2()) as usize;
+    df.div_ceil(64) + (positions * (width + 2)).div_ceil(64) + 1
 }
 
 /// For an Elias-Fano term without bound bytes: how many stretches of 2^s buckets (one Elias-Fano
@@ -1014,6 +1191,13 @@ fn stretches(kind: u8, n_rows: usize, l: u32) -> Option<(usize, u32)> {
 
 /// Appends a term's positions (each posting's, back to back, in posting order) to `out`.
 fn write_positions(rows: &[u32], tfs: &[u32], positions: &[u32], wid: &[u32], out: &mut Vec<u64>) {
+    let done = write_positions_ticked(rows, tfs, positions, wid, out, &mut NoStop);
+    debug_assert!(done, "NoStop never stops");
+}
+
+/// `write_positions`, reporting each posting's positions to `t` first, at most `TICK` at a time
+/// (R7); false if `t` said stop, `out` then holding a partial term.
+fn write_positions_ticked(rows: &[u32], tfs: &[u32], positions: &[u32], wid: &[u32], out: &mut Vec<u64>, t: &mut impl Ticker) -> bool {
     let chunks = out.len();
     out.resize(chunks + rows.len().div_ceil(64), 0);
     let (data, mut bits, mut at) = (out.len(), 0usize, 0usize); // first data word; bits written; positions consumed
@@ -1028,12 +1212,15 @@ fn write_positions(rows: &[u32], tfs: &[u32], positions: &[u32], wid: &[u32], ou
             // each posting starts where the last ended, so pack them one after another
             out.truncate(data + bits.div_ceil(64));
             let mut p = Packer::resume(out, data, bits);
-            write_pos(&mut p, &positions[at..at + tf as usize], width);
+            if !write_pos_ticked(&mut p, &positions[at..at + tf as usize], width, t) {
+                return false;
+            }
             bits += pos_bits(tf, width);
             at += tf as usize;
         }
     }
     out.resize(data + bits.div_ceil(64), 0);
+    true
 }
 
 /// Elias-Fano's sample interval (as a shift): every 8th bucket when buckets are blocks and the term
@@ -1682,6 +1869,27 @@ impl Index {
         self.n_terms
     }
 
+    /// `terms`, its key kept in `buf` (cleared; a prepared merge reserves it once at
+    /// `longest_key_bound`, so the walk never grows it: C21).
+    pub(crate) fn terms_in(&self, mut buf: Vec<u8>) -> TermIter<'_> {
+        buf.clear();
+        TermIter { idx: self, pos: 0, left: self.n_terms, term: buf }
+    }
+
+    /// The first key of group `g`: where W0's merge cuts its batches.
+    pub(crate) fn cut_head(&self, g: usize) -> &[u8] {
+        self.head(g)
+    }
+
+    /// At least the length of its longest key, from the lexicon's group offsets alone, without
+    /// reading a key (C19): a key is its group's first key extended by suffixes, every byte of
+    /// which lies in its group, so none is longer than its group's bytes. O(groups), no
+    /// allocation; holds for any bytes, damaged ones included.
+    pub(crate) fn longest_key_bound(&self) -> usize {
+        let (heads, lex) = (&self.lex_heads, self.lex.len());
+        (0..heads.len()).map(|g| heads.get(g + 1).map_or(lex, |&e| e as usize).min(lex).saturating_sub(heads[g] as usize)).max().unwrap_or(0)
+    }
+
     /// Up to `n - 1` of its terms, ascending and evenly spaced: where to cut its lexicon into `n` ranges.
     pub(crate) fn cuts(&self, n: usize) -> Vec<Vec<u8>> {
         let (groups, n) = (self.lex_heads.len(), n.min(self.lex_heads.len()));
@@ -1837,6 +2045,21 @@ impl Index {
             p.extend([(S_COL_OFFS, i, Part::Bytes(offs)), (S_COL_VALS, i, Part::Bytes(vals)), (S_COL_SUM_OFFS, i, Part::Bytes(sum_offs)), (S_COL_SUMS, i, Part::Bytes(sums))]);
         }
         p
+    }
+
+    /// `size_bytes` without building the section table or checksumming a section: what a
+    /// prepared merge cuts its batches by, allocating nothing (R14 E13).
+    pub(crate) fn section_bytes(&self) -> usize {
+        let mut n = 8 * self.post.len() + 4 * self.lex_heads.len() + self.lex.len() + self.ids.bytes().len();
+        for f in &self.fields {
+            n += f.pos.as_ref().map_or(0, |p| 8 * p.len()) + f.dl.bytes().len() + f.blen.len() + 8 + texts_len(&f.cfg);
+            n += f.nulls.as_ref().map_or(0, |x| 8 * x.len());
+            n += f.ext.as_ref().map_or(0, |(rows, ext)| 4 * (rows.len() + ext.len()));
+        }
+        for c in &self.columns {
+            n += c.sections().iter().map(|s| s.len()).sum::<usize>();
+        }
+        n
     }
 
     /// Bytes of its lexicon: what a merge's output lexicon grows with.
@@ -2041,6 +2264,11 @@ impl Index {
             return Err(invalid("index sections have inconsistent sizes"));
         }
         Ok(idx)
+    }
+
+    /// The bytes it was opened from, if any.
+    pub(crate) fn held_bytes(&self) -> Option<&[u8]> {
+        self.buf.as_ref().map(|b| (**b).as_ref())
     }
 
     /// Reads every byte of an opened index and checks it against the checksums written by `save`.
@@ -2439,6 +2667,34 @@ impl TermIter<'_> {
         self
     }
 
+    /// Moves this walk to the first term, its key buffer kept.
+    pub(crate) fn restart(&mut self) {
+        (self.pos, self.left) = (0, self.idx.n_terms);
+        self.term.clear();
+    }
+
+    /// Moves this walk to the first term >= `from` (`terms_from`), its key buffer kept.
+    pub(crate) fn seek(&mut self, from: &[u8]) {
+        let idx = self.idx;
+        let g = idx.groups_upto(from).saturating_sub(1);
+        self.pos = idx.lex_heads.get(g).map_or(0, |&at| at as usize);
+        self.left = idx.n_terms.saturating_sub(g * LEX_GROUP);
+        self.term.clear();
+        loop {
+            let before = (self.pos, self.left);
+            if self.next().is_none() || self.term() >= from {
+                (self.pos, self.left) = before;
+                return;
+            }
+        }
+    }
+
+    /// Ends this walk: no terms left.
+    pub(crate) fn finish(&mut self) {
+        self.left = 0;
+    }
+
+
     /// For a caller with no use for terms that start with the current term's first `n` bytes: skips
     /// the groups that hold nothing else. Such terms in the group this stops in are still read.
     pub(crate) fn skip_groups(&mut self, n: usize) {
@@ -2571,7 +2827,97 @@ impl Encoded {
     }
 }
 
+impl Encoded {
+    /// An empty batch whose vectors are reserved at exactly these sizes (C1: a prepared merge's
+    /// batch bound, its share per vector): names' bytes, terms, postings' words, inline
+    /// positions, and each field's positions' words (fields up to the last listed).
+    pub(crate) fn reserved(names: usize, terms: usize, post: usize, inline: usize, pos: &[(u16, u64)]) -> io::Result<Encoded> {
+        let mut e = Encoded::default();
+        let oom = |_| io::Error::new(io::ErrorKind::OutOfMemory, "a merge batch's buffers");
+        e.names.try_reserve_exact(names).map_err(oom)?;
+        e.terms.try_reserve_exact(terms).map_err(oom)?;
+        e.post.try_reserve_exact(post).map_err(oom)?;
+        e.inline.try_reserve_exact(inline).map_err(oom)?;
+        if let Some(&(last, _)) = pos.last() {
+            e.pos.try_reserve_exact(last as usize + 1).map_err(oom)?;
+            e.pos.resize_with(last as usize + 1, Vec::new);
+            for &(f, words) in pos {
+                e.pos[f as usize].try_reserve_exact(words as usize).map_err(oom)?;
+            }
+        }
+        Ok(e)
+    }
+
+    /// Its first term's name (empty if it has none).
+    #[cfg_attr(not(feature = "oracle"), allow(dead_code))]
+    pub(crate) fn first_name(&self) -> &[u8] {
+        &self.names[..self.terms.first().map_or(0, |t| t.1)]
+    }
+
+    /// The bytes its vectors hold: what a batch's bound must cover (`oracle::take_batches`).
+    pub(crate) fn bytes(&self) -> u64 {
+        (self.names.len() + self.terms.len() * std::mem::size_of::<(Meta, usize, usize)>() + 8 * self.post.len() + 4 * self.inline.len() + self.pos.len() * std::mem::size_of::<Vec<u64>>() + 8 * self.pos.iter().map(Vec::len).sum::<usize>()) as u64
+    }
+
+    /// The bytes its vectors have reserved.
+    pub(crate) fn reserved_bytes(&self) -> u64 {
+        (self.names.capacity() + self.terms.capacity() * std::mem::size_of::<(Meta, usize, usize)>() + 8 * self.post.capacity() + 4 * self.inline.capacity() + self.pos.capacity() * std::mem::size_of::<Vec<u64>>() + 8 * self.pos.iter().map(Vec::capacity).sum::<usize>()) as u64
+    }
+}
+
+/// Why a prepared merge's encoder gave up on a term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EncodeStop {
+    /// Its ticker said stop.
+    Stopped,
+    /// The batch's reserved vectors lack the room the term's bound needs (`merge-batch-bound`).
+    Overrun,
+}
+
 impl Encoder {
+    /// `term` for a prepared merge (R7, C1): checks first that the batch's reserved vectors have
+    /// room for the term at its bound (`term_words_bound`, `positions_words_bound`), so encoding
+    /// never grows them; reports its work to `t`.
+    pub(crate) fn term_ticked(&self, out: &mut Encoded, name: &[u8], rows: &[u32], tfs: &[u32], positions: &[u32], t: &mut impl Ticker) -> Result<(), EncodeStop> {
+        let field = key_field(name, self.fields.len() > 1);
+        let f = &self.fields[field as usize];
+        let room = |len: usize, cap: usize, need: usize| cap - len >= need;
+        let (mut ones, mut big, mut max_tf, mut widest) = (true, 0usize, 0u32, 0u32);
+        for (&r, &tf) in rows.iter().zip(tfs) {
+            ones &= tf == 1;
+            big += (tf >= 255) as usize;
+            max_tf = max_tf.max(tf);
+            if f.positions {
+                widest = widest.max(f.wid[r as usize]);
+            }
+        }
+        let post_need = term_words_bound(rows.len(), f.dl.len(), ones, big);
+        let mut ok = room(out.names.len(), out.names.capacity(), name.len()) && room(out.terms.len(), out.terms.capacity(), 1) && room(out.post.len(), out.post.capacity(), post_need);
+        let packed = f.positions && rows.len() > 2;
+        if packed {
+            let need = positions_words_bound(rows.len(), positions.len(), max_tf, widest);
+            ok &= out.pos.get(field as usize).is_some_and(|p| room(p.len(), p.capacity(), need));
+        } else if f.positions {
+            ok &= room(out.inline.len(), out.inline.capacity(), positions.len());
+        }
+        if !ok {
+            return Err(EncodeStop::Overrun);
+        }
+        let mut meta = write_term_ticked(rows, tfs, &f.dl, f.avgdl, f.params, &mut out.post, t).ok_or(EncodeStop::Stopped)?;
+        meta.field = field;
+        if packed {
+            meta.pos = out.pos[field as usize].len() as u64;
+            if !write_positions_ticked(rows, tfs, positions, &f.wid, &mut out.pos[field as usize], t) {
+                return Err(EncodeStop::Stopped);
+            }
+        } else if f.positions {
+            out.inline.extend_from_slice(positions);
+        }
+        out.names.extend_from_slice(name);
+        out.terms.push((meta, out.names.len(), out.inline.len()));
+        Ok(())
+    }
+
     /// Encodes a term, `name` being its lexicon key: its rows ascending, a tf for each and, if its
     /// field stores positions, each row's positions ascending, back to back. Terms must come in
     /// ascending order.
@@ -2602,6 +2948,152 @@ pub(crate) struct FieldInput {
     pub(crate) dl: Vec<u32>,
     pub(crate) nulls: Option<Vec<bool>>,
     pub(crate) ext: Vec<(u32, u32)>, // (row, extent), rows ascending, where the extent passes the length
+}
+
+/// R14 class A3 (`Segment::metadata_bytes`): the most heap `Segment::from_bytes` holds at once
+/// for these bytes, from the header and the texts' lengths alone: the section table read
+/// (`entries`) or the `Arc` the index then moves into, whichever is larger, beside the table
+/// kept, the fields with their analyzer texts, the columns and a range column's inner kind. Err
+/// where opening refuses the header.
+pub(crate) fn metadata_bytes(h: &[u8]) -> io::Result<u64> {
+    if h.len() < FIELDS_AT || &h[..8] != MAGIC {
+        return Err(invalid("not a bitbm25 index"));
+    }
+    let u16_at = |o: usize| u16::from_le_bytes(h[o..o + 2].try_into().unwrap());
+    let u32_at = |o: usize| u32::from_le_bytes(h[o..o + 4].try_into().unwrap());
+    let u64_at = |o: usize| u64::from_le_bytes(h[o..o + 8].try_into().unwrap());
+    let version = u32_at(8);
+    if version != VERSION {
+        return Err(crate::incompatible("segment", version, crate::SEGMENT_FORMATS));
+    }
+    let (n_secs, shift, flags) = (u32_at(12) as usize, u32_at(16), u32_at(20));
+    let (n_fields, n_cols) = (u16_at(52) as usize, u16_at(54) as usize);
+    if n_fields > MAX_FIELDS || n_cols > MAX_COLUMNS || n_secs > MAX_SECTIONS {
+        return Err(invalid(format!("index header counts out of range: {n_fields} fields, {n_cols} columns, {n_secs} sections")));
+    }
+    let (table, crc_at) = header_layout(n_fields, n_cols, n_secs);
+    if h.len() < (crc_at + 4).next_multiple_of(8) {
+        return Err(invalid("index header is truncated"));
+    }
+    if u32_at(crc_at) != crc32fast::hash(&h[..crc_at]) {
+        return Err(invalid("index header is corrupt (checksum mismatch)"));
+    }
+    if shift != SHIFT || flags & !0x31 != 0 {
+        return Err(invalid(format!("index built with block shift {shift}, flags {flags}")));
+    }
+    // each field's texts: the first texts section listed for it, two lengths and their bytes
+    let mut texts = 0usize;
+    for i in 0..n_fields {
+        let found = (0..n_secs).map(|k| table + SECTION_BYTES * k).find(|&e| u16_at(e) == S_TEXTS && u16_at(e + 2) as usize == i);
+        if let Some(e) = found {
+            let (off, len) = (u64_at(e + 8) as usize, u64_at(e + 16) as usize);
+            let b = h.get(off..off.saturating_add(len)).unwrap_or(&[]);
+            let n1 = b.get(..4).map_or(0, |x| u32::from_le_bytes(x.try_into().unwrap()) as usize).min(b.len().saturating_sub(4));
+            let rest = b.get(4 + n1..).unwrap_or(&[]);
+            let n2 = rest.get(..4).map_or(0, |x| u32::from_le_bytes(x.try_into().unwrap()) as usize).min(rest.len().saturating_sub(4));
+            texts += n1 + n2;
+        }
+    }
+    let ranges = (0..n_cols).filter(|&c| (17..=26).contains(&u16_at(FIELDS_AT + FIELD_BYTES * n_fields + COLUMN_BYTES * c))).count();
+    let entries = n_secs * std::mem::size_of::<((u16, u16), (u64, u64, u32), u16)>();
+    let arc = 2 * std::mem::size_of::<usize>() + std::mem::size_of::<Index>();
+    let kept = n_secs * std::mem::size_of::<(u64, u64, u32)>() + n_fields * std::mem::size_of::<FieldData>() + texts + n_cols * std::mem::size_of::<ColumnData>() + ranges * std::mem::size_of::<crate::ColumnKind>();
+    Ok((kept + entries.max(arc)) as u64)
+}
+
+/// One output field as a prepared merge's estimate sees it (R14 E4–E6).
+pub(crate) struct FieldShape {
+    pub(crate) positions: bool,
+    pub(crate) nulls: bool,
+    /// Live rows whose positions' extent passes their length.
+    pub(crate) ext: usize,
+    /// Its analyzers' text forms' bytes (`FieldCfg::texts`, without the lengths).
+    pub(crate) texts: usize,
+}
+
+/// How many sections a segment of these fields and `columns` columns has (`Assembler::section_count`).
+pub(crate) fn sections_of(fields: &[FieldShape], columns: usize) -> usize {
+    4 + fields.iter().map(|f| 3 + f.positions as usize + f.nulls as usize + 2 * (f.ext > 0) as usize).sum::<usize>() + 4 * columns
+}
+
+/// The bytes of a segment's header, padded: `to_file`'s placeholder and `finish_file`'s header.
+pub(crate) fn header_bytes(fields: usize, columns: usize, sections: usize) -> usize {
+    (header_layout(fields, columns, sections).1 + 4).next_multiple_of(8)
+}
+
+/// R14 E5: the assembler's shared arrays, each field's lengths and widths (`new_exact`), and
+/// their table.
+pub(crate) fn field_copies_bytes(fields: usize, live: usize) -> u64 {
+    // two `Arc<[u32]>` a field (lengths, widths): the counts after the two counters, rounded up
+    // to the counters' alignment
+    (fields * (2 * (4 * live + 16).next_multiple_of(8) + std::mem::size_of::<FieldEnc>()) + 16) as u64
+}
+
+/// R14 E4's per-field inputs' own table.
+pub(crate) fn field_inputs_bytes(fields: usize) -> u64 {
+    (fields * std::mem::size_of::<FieldInput>()) as u64
+}
+
+/// R14 E6 (C21): what `finish_file` holds at once: every field's arrays (`field_arrays`: packed
+/// lengths at most 4 bytes a row, block classes, the NULL bitmap, the unzipped extents, the text
+/// forms as `texts` grows them), the closed sections, the parts and section table, the field
+/// heads, the column table and the header itself. The ids' packed copy is E3's.
+pub(crate) fn finalization_bound(fields: &[FieldShape], columns: usize, live: usize) -> u64 {
+    type Arrays = (Column, Vec<u8>, Option<Vec<u64>>, Option<(Vec<u32>, Vec<u32>)>, Stats);
+    let sections = sections_of(fields, columns);
+    let per_field: usize = fields
+        .iter()
+        .map(|f| 4 * live + live.div_ceil(64) + if f.nulls { 8 * live.div_ceil(64) } else { 0 } + 8 * f.ext + 3 * (8 + f.texts) + 16)
+        .sum();
+    let tables = fields.len() * (std::mem::size_of::<Arrays>() + std::mem::size_of::<Closed>() + std::mem::size_of::<FieldHead>())
+        + sections * (std::mem::size_of::<(u16, u16, Part)>() + std::mem::size_of::<(u16, u16, u64, u32)>())
+        + columns * std::mem::size_of::<(&ColumnSpec, bool, [u16; 4])>();
+    (per_field + tables + header_bytes(fields.len(), columns, sections)) as u64
+}
+
+/// Its analyzers' text forms' bytes.
+pub(crate) fn texts_len(cfg: &FieldCfg) -> usize {
+    cfg.analyzer.len() + cfg.search_analyzer.len()
+}
+
+/// R14 E9's iterator: its state, without its key.
+pub(crate) const TERM_ITER_BYTES: usize = std::mem::size_of::<TermIter<'static>>();
+
+/// R14 E12's section writer: the 1 MiB buffer `to_file` gives each open section file, and its path.
+pub(crate) const SECTION_WRITER_BYTES: usize = (1 << 20) + 512;
+
+impl Meta {
+    /// For a merge's sizing pass, without decoding: whether every tf is 1, and at most how many
+    /// tfs are 255 or more (C1: `term_words_bound`'s input).
+    pub(crate) fn tf_shape(&self) -> (bool, usize) {
+        if self.df <= 2 {
+            let tfs = self.inline[..self.df as usize].iter().map(|&(_, tf)| tf);
+            return (tfs.clone().all(|tf| tf == 1), tfs.filter(|&tf| tf >= 255).count());
+        }
+        match self.kind & TF_MASK {
+            0 => (true, 0),
+            _ => (false, self.n_big as usize), // two-bit codes: tfs of 19 and more; bytes: 255 and more
+        }
+    }
+}
+
+/// What a prepared merge reserves its assembler at (R14 E12), from the sizing pass.
+pub(crate) struct AsmReserve {
+    /// The lexicon's bytes at most (each term's `lex_entry_bound`, summed).
+    pub(crate) lex_bytes: usize,
+    /// The terms at most, for the group heads.
+    pub(crate) terms: usize,
+    /// The longest output key at most (the previous key `LexWriter` keeps).
+    pub(crate) longest_key: usize,
+    /// Each field's positions' words at most (only fields after the first are held in memory).
+    pub(crate) pos_words: Vec<usize>,
+}
+
+/// The most bytes one lexicon entry takes: its two length varints and key, then its meta (at
+/// most 38 bytes: `Meta::write`) and inline positions' gaps (a count varint each posting, a
+/// varint each position, at most 5 bytes: they are u32).
+pub(crate) fn lex_entry_bound(key: usize, inline_positions: usize) -> usize {
+    key + 2 * varint_len(key as u64) + 38 + 5 * inline_positions
 }
 
 /// Puts a segment together from its rows (already in their final order) and then each term's
@@ -2635,10 +3127,15 @@ pub(crate) struct TempDir(pub(crate) PathBuf, pub(crate) Held);
 impl TempDir {
     /// A new directory in `dir`, named so that no other file, nor another of ours, is touched.
     pub(crate) fn new_in(dir: &Path, what: &str) -> io::Result<TempDir> {
+        Self::new_in_held(dir, what, Held::default())
+    }
+
+    /// `new_in`, its scratch files counted against `held` (a prepared merge's limits).
+    pub(crate) fn new_in_held(dir: &Path, what: &str, held: Held) -> io::Result<TempDir> {
         for n in 0.. {
             let path = dir.join(format!(".bitbm25-{what}-{}-{n}", std::process::id()));
             match std::fs::create_dir(&path) {
-                Ok(()) => return Ok(TempDir(path, Held::default())),
+                Ok(()) => return Ok(TempDir(path, held)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
@@ -2656,9 +3153,56 @@ impl Drop for TempDir {
 }
 
 /// What the scratch files of one directory grew by, counted as they are written (feature
-/// `measure`, for a host's measurement builds; empty otherwise).
+/// `measure`, for a host's measurement builds), and the limits a prepared merge puts on them.
 #[derive(Clone, Default)]
-pub(crate) struct Held(#[cfg(feature = "measure")] Arc<std::sync::atomic::AtomicU64>);
+pub(crate) struct Held {
+    #[cfg(feature = "measure")]
+    count: Arc<std::sync::atomic::AtomicU64>,
+    /// The whole merge's scratch (`PreparedMerge::scratch_limit`).
+    limit: Option<Arc<ScratchLimit>>,
+    /// The segment file's own length (`PreparedMerge::output_limit`).
+    out: Option<Arc<ScratchLimit>>,
+}
+
+impl Held {
+    /// Counted against `limit` and, for the segment file itself, `out` as well.
+    pub(crate) fn limited(limit: Option<Arc<ScratchLimit>>, out: Option<Arc<ScratchLimit>>) -> Held {
+        Held { limit, out, ..Held::default() }
+    }
+
+    /// Adds `n` bytes of growth, unless a limit would be passed: then `merge-scratch-limit`,
+    /// nothing added (the write that would grow the file is not made).
+    fn grow(&self, n: u64) -> io::Result<()> {
+        for l in [&self.out, &self.limit].into_iter().flatten() {
+            if !l.fits(n) {
+                return Err(crate::refused(io::ErrorKind::StorageFull, "merge-scratch-limit", format!("this merge's {} would pass its limit of {} bytes", l.what, l.max), None));
+            }
+        }
+        for l in [&self.out, &self.limit].into_iter().flatten() {
+            l.used.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(feature = "measure")]
+        meter::grew(self, n);
+        Ok(())
+    }
+}
+
+/// A limit on bytes written to scratch files, counted as they grow (R14, design 2).
+pub(crate) struct ScratchLimit {
+    used: std::sync::atomic::AtomicU64,
+    max: u64,
+    what: &'static str,
+}
+
+impl ScratchLimit {
+    pub(crate) fn new(max: u64, what: &'static str) -> Arc<ScratchLimit> {
+        Arc::new(ScratchLimit { used: Default::default(), max, what })
+    }
+
+    fn fits(&self, n: u64) -> bool {
+        self.used.load(std::sync::atomic::Ordering::Relaxed).checked_add(n).is_some_and(|t| t <= self.max)
+    }
+}
 
 /// The bytes this process's scratch files hold, counted where they are written: a file's growth
 /// is added as it happens, and a directory's whole count removed with the directory.
@@ -2670,13 +3214,13 @@ mod meter {
     static PEAK: AtomicU64 = AtomicU64::new(0);
 
     pub(super) fn grew(held: &super::Held, n: u64) {
-        held.0.fetch_add(n, Relaxed);
+        held.count.fetch_add(n, Relaxed);
         let live = LIVE.fetch_add(n, Relaxed) + n;
         PEAK.fetch_max(live, Relaxed);
     }
 
     pub(super) fn released(held: &super::Held) {
-        LIVE.fetch_sub(held.0.swap(0, Relaxed), Relaxed);
+        LIVE.fetch_sub(held.count.swap(0, Relaxed), Relaxed);
     }
 
     /// The most bytes this process's scratch files held at once since the last call (or since the
@@ -2690,48 +3234,36 @@ mod meter {
 #[cfg(feature = "measure")]
 pub use meter::take_scratch_peak;
 
-/// A scratch file. With feature `measure`, its growth is counted against `held` (its directory's
-/// count) as it is written; seeking back and writing over bytes it holds adds nothing.
-#[cfg(feature = "measure")]
+/// A scratch file: its growth is counted against `held` (its directory's count and limits) as it
+/// is written; seeking back and writing over bytes it holds adds nothing.
 pub(crate) struct ScratchFile {
     f: File,
     at: u64,
     len: u64,
     held: Option<Held>,
 }
-#[cfg(not(feature = "measure"))]
-pub(crate) type ScratchFile = File;
 
 /// A new scratch file at `path`, counted against `held` (None: not a scratch file, never counted).
 pub(crate) fn scratch_file(path: &Path, held: Option<&Held>) -> io::Result<ScratchFile> {
-    #[cfg(feature = "measure")]
-    return Ok(ScratchFile { f: File::create(path)?, at: 0, len: 0, held: held.cloned() });
-    #[cfg(not(feature = "measure"))]
-    {
-        let _ = held;
-        File::create(path)
-    }
+    Ok(ScratchFile { f: File::create(path)?, at: 0, len: 0, held: held.cloned() })
 }
 
 /// The file under a scratch file.
 pub(crate) fn into_file(f: ScratchFile) -> File {
-    #[cfg(feature = "measure")]
-    return f.f;
-    #[cfg(not(feature = "measure"))]
-    f
+    f.f
 }
 
-#[cfg(feature = "measure")]
 impl Write for ScratchFile {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        let n = self.f.write(b)?;
-        let end = self.at + n as u64;
+        let end = self.at + b.len() as u64;
         if end > self.len {
             if let Some(h) = &self.held {
-                meter::grew(h, end - self.len);
+                h.grow(end - self.len)?;
             }
-            self.len = end;
         }
+        let n = self.f.write(b)?;
+        let end = self.at + n as u64;
+        self.len = self.len.max(end);
         self.at = end;
         Ok(n)
     }
@@ -2741,7 +3273,6 @@ impl Write for ScratchFile {
     }
 }
 
-#[cfg(feature = "measure")]
 impl Seek for ScratchFile {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         self.at = self.f.seek(pos)?;
@@ -2767,12 +3298,112 @@ impl Assembler {
         Assembler { order, meta, enc, inputs, columns, ids, post: Words::Mem(Vec::new()), pos, scratch: Encoded::default(), lex: LexWriter::default(), file: None }
     }
 
+    /// `new` for a prepared merge (R14 E5, E12): each field's lengths and widths built straight
+    /// into their shared arrays (no transient copies), the lexicon, its group heads and the last
+    /// key reserved at the sizing pass's totals, and each field after the first's positions at
+    /// their words (field 0's, and the postings, go to files).
+    pub(crate) fn new_exact(order: Order, meta: SegMeta, inputs: Vec<FieldInput>, columns: Vec<crate::column::Out>, ids: Vec<u64>, r: &AsmReserve) -> io::Result<Self> {
+        let oom = |_| io::Error::new(io::ErrorKind::OutOfMemory, "a merge's assembler");
+        let shared = |n: usize, at: &dyn Fn(usize) -> u32| -> Arc<[u32]> {
+            let mut a = Arc::<[u32]>::new_uninit_slice(n);
+            let slots = Arc::get_mut(&mut a).expect("just made");
+            for (i, s) in slots.iter_mut().enumerate() {
+                s.write(at(i));
+            }
+            // SAFETY: every slot was written above.
+            unsafe { a.assume_init() }
+        };
+        let fields: Vec<FieldEnc> = inputs
+            .iter()
+            .map(|f| {
+                let null = |r: usize| f.nulls.as_ref().is_some_and(|n| n[r]);
+                let n = (0..f.dl.len()).filter(|&r| !null(r)).count();
+                let avgdl = Stats::new(n, f.dl.iter().map(|&d| d as u64).sum(), f.cfg.params).avgdl;
+                let dl = shared(f.dl.len(), &|r| f.dl[r]);
+                let mut wid = shared(f.dl.len(), &|r| f.dl[r]);
+                let w = Arc::get_mut(&mut wid).expect("just made");
+                f.ext.iter().for_each(|&(r, e)| w[r as usize] = w[r as usize].max(e));
+                FieldEnc { params: f.cfg.params, avgdl, dl, wid, positions: f.cfg.positions }
+            })
+            .collect();
+        // the positions held in memory and the lexicon: R14 E12, beside E5's field copies above
+        #[cfg(feature = "oracle")]
+        let _site = crate::oracle::Site::enter(crate::prepared::Charge::E12Assembler as u8);
+        let mut pos = Vec::with_capacity(inputs.len());
+        for (i, f) in inputs.iter().enumerate() {
+            pos.push(match f.cfg.positions {
+                false => None,
+                true if i == 0 => Some(Words::Mem(Vec::new())), // replaced by a file
+                true => {
+                    let mut v = Vec::new();
+                    v.try_reserve_exact(r.pos_words.get(i).copied().unwrap_or(0)).map_err(oom)?;
+                    Some(Words::Mem(v))
+                }
+            });
+        }
+        let mut lex = LexWriter::default();
+        lex.heads.try_reserve_exact(r.terms.div_ceil(LEX_GROUP)).map_err(oom)?;
+        lex.bytes.try_reserve_exact(r.lex_bytes).map_err(oom)?;
+        lex.prev.try_reserve_exact(r.longest_key).map_err(oom)?;
+        let enc = Encoder { fields: fields.into() };
+        Ok(Assembler { order, meta, enc, inputs, columns, ids, post: Words::Mem(Vec::new()), pos, scratch: Encoded::default(), lex, file: None })
+    }
+
+    /// `append` for a prepared merge: each term's lexicon entry, and each field's positions held
+    /// in memory, must fit what `new_exact` reserved (C1), else `merge-batch-bound`, never growth.
+    pub(crate) fn append_checked(&mut self, e: &Encoded) -> io::Result<()> {
+        let over = || crate::refused(io::ErrorKind::Other, "merge-batch-bound", "a merge's lexicon or positions passed what its sizing pass reserved", None);
+        for (out, more) in self.pos.iter().zip(&e.pos) {
+            if let Some(Words::Mem(v)) = out {
+                if v.capacity() - v.len() < more.len() {
+                    return Err(over());
+                }
+            }
+        }
+        let (mut name, mut inline, mut need, mut longest) = (0, 0, 0usize, 0usize);
+        for &(meta, name_end, inline_end) in &e.terms {
+            let p = if self.pos[meta.field as usize].is_some() { inline_end - inline } else { 0 };
+            need += lex_entry_bound(name_end - name, p);
+            longest = longest.max(name_end - name);
+            (name, inline) = (name_end, inline_end);
+        }
+        let lex = &self.lex;
+        let heads = (lex.n + e.terms.len()).div_ceil(LEX_GROUP) - lex.n.div_ceil(LEX_GROUP);
+        if lex.bytes.capacity() - lex.bytes.len() < need || lex.heads.capacity() - lex.heads.len() < heads || lex.prev.capacity() < longest {
+            return Err(over());
+        }
+        self.append(e)
+    }
+
+    /// The segment's info, from what it is assembled from (`Segment::info` without reading the
+    /// file back), `bytes` being its file's length.
+    pub(crate) fn info(&self, bytes: u64) -> crate::SegmentInfo {
+        crate::SegmentInfo {
+            rows: self.ids.len() as u64,
+            format_version: VERSION,
+            params: self.inputs.first().map_or_else(Params::default, |f| f.cfg.params),
+            positions: self.inputs.first().is_some_and(|f| f.cfg.positions),
+            bytes,
+            tuning: tuning_text(self.order),
+            schema: self.meta.schema,
+            fields: self.inputs.len() as u16,
+            columns: self.columns.len() as u16,
+            order_field: self.meta.order_field,
+            impure: self.columns.iter().enumerate().filter(|c| c.1.impure()).map(|c| c.0 as u16).collect(),
+        }
+    }
+
     /// Assembles the segment as a file at `path` (written atomically, as `Index::save` does, by
     /// `finish_file`) rather than in memory, with temporary files in `scratch`. Call before adding
     /// terms. Field 0's positions, or else the postings, go straight into the file; other fields'
     /// positions are held in memory. `out` is the scratch directory `path` is in, if it is one.
-    pub(crate) fn to_file(mut self, scratch: &Path, path: &Path, out: Option<&Held>) -> io::Result<Self> {
-        let spill = TempDir::new_in(scratch, "merge")?;
+    pub(crate) fn to_file(self, scratch: &Path, path: &Path, out: Option<&Held>) -> io::Result<Self> {
+        self.to_file_held(scratch, path, out, Held::default())
+    }
+
+    /// `to_file`, the spilled section's file counted against `spill` (a prepared merge's limits).
+    pub(crate) fn to_file_held(mut self, scratch: &Path, path: &Path, out: Option<&Held>, spill: Held) -> io::Result<Self> {
+        let spill = TempDir::new_in_held(scratch, "merge", spill)?;
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
@@ -2909,10 +3540,25 @@ impl Assembler {
 
     /// Completes the file of an assembler made `to_file`: the sections after the one written in
     /// place, then the header at the start; then it is synced and renamed into place.
-    pub(crate) fn finish_file(mut self) -> io::Result<()> {
+    pub(crate) fn finish_file(self) -> io::Result<()> {
+        self.finish_file_checked(true)
+    }
+
+    /// `finish_file` for a prepared merge: no debug-build deep check (it reads the whole segment
+    /// back into memory; the merge's tests compare its bytes with W0's instead).
+    pub(crate) fn finish_file_prepared(self) -> io::Result<()> {
+        self.finish_file_checked(false)
+    }
+
+    fn finish_file_checked(mut self, check: bool) -> io::Result<()> {
         let SegFile { tmp, path, _spill } = self.file.take().expect("finish_file is for an assembler made to_file");
         let arrays = self.field_arrays();
-        let ids = Column::new(self.ids.iter().copied(), 4);
+        let ids = {
+            // the ids' packed copy: R14 E3, beside the ids themselves
+            #[cfg(feature = "oracle")]
+            let _site = crate::oracle::Site::enter(crate::prepared::Charge::E3Ids as u8);
+            Column::new(self.ids.iter().copied(), 4)
+        };
         // The section written in place keeps its writer; the copied one is closed.
         let mut w = None;
         let mut close = |words: Option<Words>| -> io::Result<Closed> {
@@ -2933,7 +3579,7 @@ impl Assembler {
         let pos: Vec<Closed> = std::mem::take(&mut self.pos).into_iter().map(&mut close).collect::<io::Result<_>>()?;
         let mut w = w.expect("one section is written in place");
         // the order `Index::parts` writes them in
-        let mut parts: Vec<(u16, u16, Part)> = Vec::new();
+        let mut parts: Vec<(u16, u16, Part)> = Vec::with_capacity(self.section_count());
         if pos.first().is_some_and(|p| !matches!(p, Closed::None)) {
             parts.push((S_POS, 0, pos[0].part()));
         }
@@ -2976,7 +3622,10 @@ impl Assembler {
         f.write_all(&h)?;
         publish(into_file(f), &tmp, &path)?; // the copied file goes with its directory
         #[cfg(debug_assertions)]
-        Index::open(&path)?.verify_deep().expect("a builder writes what verify_deep reads");
+        if check {
+            Index::open(&path)?.verify_deep().expect("a builder writes what verify_deep reads");
+        }
+        let _ = check;
         Ok(())
     }
 }
@@ -3027,6 +3676,7 @@ pub struct Builder {
     exts: Vec<u32>,               // scratch: its positions' extent per field
     key: Vec<u8>,                 // scratch: a lexicon key
     present: Vec<bool>,           // scratch: which fields an analyzed row holds
+    poisoned: Option<(io::ErrorKind, String)>, // an analyzed row's pass 2 failed: every later call fails so
 }
 
 /// One text field while building: its configuration, analyzer and per-row figures.
@@ -3134,15 +3784,20 @@ fn post(terms: &mut std::collections::HashMap<Vec<u8>, u32>, postings: &mut Vec<
 
 /// `add_analyzed`'s first pass over a section: the decoder validates it whole, and this checks
 /// the builder's own limits as `add_row` does (refused alike, `builder-limit`) and gathers the
-/// row's figures: each field's presence, length and extent, and its term count, which bounds how
-/// many of its terms are new to the builder. It holds no term and looks none up: the second pass
-/// posts them from the section again.
+/// row's figures: each field's presence, length and extent, and its new keys, counted and summed
+/// exactly by looking each term up (C4), so that the term map and posting lists are reserved for
+/// them before the second pass posts them from the section again.
 struct RowCheck<'a> {
     present: &'a mut Vec<bool>,
     lens: &'a mut Vec<u32>,
     exts: &'a mut Vec<u32>,
     total: u64,
-    terms: usize,
+    terms: &'a std::collections::HashMap<Vec<u8>, u32>,
+    multi: bool,
+    key: &'a mut Vec<u8>,
+    field: u16,
+    new: usize,
+    new_bytes: usize,
 }
 
 impl crate::analyzed::AnalyzedSink for RowCheck<'_> {
@@ -3152,43 +3807,25 @@ impl crate::analyzed::AnalyzedSink for RowCheck<'_> {
         self.present[field] = true;
         self.lens[field] = dl;
         self.exts[field] = extent;
-        Ok(())
-    }
-
-    fn term(&mut self, _: &[u8], _: u32, positions: &[u32]) -> io::Result<()> {
-        if positions.last().is_some_and(|&p| u64::from(p) >= crate::analyzer::position_limit()) {
-            return Err(positions_limit());
-        }
-        self.terms += 1;
-        Ok(())
-    }
-}
-
-/// How many of a section's terms are new to a builder: what `add_analyzed` counts only when the
-/// section's term count could take the builder past its distinct-term limit.
-struct NewTerms<'a> {
-    terms: &'a std::collections::HashMap<Vec<u8>, u32>,
-    multi: bool,
-    key: &'a mut Vec<u8>,
-    field: u16,
-    new: usize,
-}
-
-impl crate::analyzed::AnalyzedSink for NewTerms<'_> {
-    fn field(&mut self, field: usize, _: u32, _: u32) -> io::Result<()> {
         self.field = field as u16;
         Ok(())
     }
 
-    fn term(&mut self, term: &[u8], _: u32, _: &[u32]) -> io::Result<()> {
+    fn term(&mut self, term: &[u8], _: u32, positions: &[u32]) -> io::Result<()> {
+        if positions.last().is_some_and(|&p| u64::from(p) >= crate::analyzer::position_limit()) {
+            return Err(positions_limit());
+        }
         let known = match self.multi {
             true => {
-                lexicon_key(self.key, self.field, term);
+                lexicon_key_checked(self.key, self.field, term)?;
                 self.terms.contains_key(&self.key[..])
             }
             false => self.terms.contains_key(term),
         };
-        self.new += usize::from(!known);
+        if !known {
+            self.new += 1;
+            self.new_bytes += term.len() + if self.multi { 2 } else { 0 };
+        }
         Ok(())
     }
 }
@@ -3211,15 +3848,49 @@ impl crate::analyzed::AnalyzedSink for RowPost<'_> {
     }
 
     fn term(&mut self, term: &[u8], tf: u32, positions: &[u32]) -> io::Result<()> {
-        let keep = self.fields[self.field as usize].cfg.positions.then(|| positions.iter().copied());
+        let keep = self.fields[self.field as usize].cfg.positions.then_some(positions);
         if self.fields.len() > 1 {
-            lexicon_key(self.key, self.field, term);
-            post(self.terms, self.postings, self.held, &self.key[..], self.row, tf as usize, keep);
+            lexicon_key_checked(self.key, self.field, term)?;
+            post_checked(self.terms, self.postings, self.held, &self.key[..], self.row, tf as usize, keep)
         } else {
-            post(self.terms, self.postings, self.held, term, self.row, tf as usize, keep);
+            post_checked(self.terms, self.postings, self.held, term, self.row, tf as usize, keep)
         }
-        Ok(())
     }
+}
+
+/// `post` for an analyzed row's second pass, every buffer it grows fallible (C4, I20): the new
+/// key, then the posting list before the posting is appended. The term map and the posting
+/// lists' vector were reserved for the row's new keys before the pass, so neither grows here.
+fn post_checked(terms: &mut std::collections::HashMap<Vec<u8>, u32>, postings: &mut Vec<BuildTerm>, held: &mut usize, key: &[u8], row: u32, tf: usize, positions: Option<&[u32]>) -> io::Result<()> {
+    use crate::analyzed::{reserve, reserve_exact, Reserve};
+    let term = match terms.get(key) {
+        Some(&t) => t,
+        None => {
+            let mut k = Vec::new();
+            reserve_exact(&mut k, key.len(), Reserve::Key)?;
+            k.extend_from_slice(key);
+            postings.push(BuildTerm { bytes: Vec::new(), last: NONE });
+            *held += key.len();
+            terms.insert(k, postings.len() as u32 - 1);
+            postings.len() as u32 - 1
+        }
+    };
+    let p = &mut postings[term as usize];
+    let cap = p.bytes.capacity();
+    // two varints of at most 5 bytes each (u32), and one of at most 5 per position
+    reserve(&mut p.bytes, 10 + 5 * positions.map_or(0, <[u32]>::len), Reserve::Posting)?;
+    put_varint(&mut p.bytes, if p.last == NONE { row } else { row - p.last } as u64);
+    put_varint(&mut p.bytes, tf as u64);
+    if let Some(positions) = positions {
+        let mut last = 0;
+        for &at in positions {
+            put_varint(&mut p.bytes, (at - last) as u64);
+            last = at;
+        }
+    }
+    p.last = row;
+    *held += p.bytes.capacity() - cap;
+    Ok(())
 }
 
 /// What the decoder reads per field of `fields`: its term limit and whether it keeps positions.
@@ -3227,11 +3898,14 @@ fn field_limits(fields: &[FieldBuild]) -> impl Fn(usize) -> (Option<usize>, bool
     |f| (crate::analyzed::term_limit(&fields[f].analyzer), fields[f].cfg.positions)
 }
 
-/// A several-field segment's lexicon key: the field (big-endian), then the term.
-fn lexicon_key(key: &mut Vec<u8>, field: u16, term: &[u8]) {
+/// A several-field segment's lexicon key: the field (big-endian), then the term; its buffer
+/// grown fallibly (an analyzed row's, I20).
+fn lexicon_key_checked(key: &mut Vec<u8>, field: u16, term: &[u8]) -> io::Result<()> {
     key.clear();
+    crate::analyzed::reserve(key, 2 + term.len(), crate::analyzed::Reserve::LexiconKey)?;
     key.extend_from_slice(&field.to_be_bytes());
     key.extend_from_slice(term);
+    Ok(())
 }
 
 impl Builder {
@@ -3277,6 +3951,7 @@ impl Builder {
             exts: Vec::new(),
             key: Vec::new(),
             present: Vec::new(),
+            poisoned: None,
         }
     }
 
@@ -3294,6 +3969,15 @@ impl Builder {
         }
     }
 
+    /// The error an analyzed row's second pass left, which every later call returns: its rows
+    /// are half posted.
+    fn poison(&self) -> io::Result<()> {
+        match &self.poisoned {
+            None => Ok(()),
+            Some((kind, msg)) => Err(io::Error::new(*kind, format!("the builder failed earlier: {msg}"))),
+        }
+    }
+
     /// About how many heap bytes the builder holds now: what a host cuts segments by. It never
     /// goes down while rows are added.
     pub fn memory_bytes(&self) -> usize {
@@ -3308,6 +3992,7 @@ impl Builder {
 
     /// The segment, in memory. Fails only if interrupted.
     pub fn finish(self) -> io::Result<Segment> {
+        self.poison()?;
         self.assemble().map(|i| Segment(Arc::new(i)))
     }
 
@@ -3359,6 +4044,7 @@ impl Builder {
     /// (`None` is NULL; missing trailing ones are NULL), `values` each covered column's. Fails,
     /// changing nothing, on more texts than fields or past a segment's limits.
     pub fn add_row(&mut self, id: u64, texts: &[Option<TextValue>], values: &[Value]) -> io::Result<()> {
+        self.poison()?;
         if texts.len() > self.fields.len() {
             return Err(bad_input(format!("a row of {} texts for {} text fields", texts.len(), self.fields.len())));
         }
@@ -3405,6 +4091,7 @@ impl Builder {
     /// terms. So a refusal changes nothing: a malformed section is `analyzed-row-invalid`, a row
     /// past a segment's limits `builder-limit` as in `add_row`.
     pub fn add_analyzed(&mut self, id: u64, record_fields: usize, section: &[u8], values: &[Value]) -> io::Result<()> {
+        self.poison()?;
         self.take_values(values)?;
         self.row_room()?;
         let n = self.fields.len();
@@ -3412,24 +4099,45 @@ impl Builder {
         self.present.resize(n, false);
         self.lens.resize(n, 0);
         self.exts.resize(n, 0);
-        let mut check = RowCheck { present: &mut self.present, lens: &mut self.lens, exts: &mut self.exts, total: 0, terms: 0 };
-        crate::analyzed::decode(record_fields, n, field_limits(&self.fields), section, &mut check)?;
-        // the row's terms bound its new ones: only past the limit by that bound are they counted
-        let limit = crate::analyzer::distinct_term_limit();
-        if (self.postings.len() + check.terms) as u64 > limit {
-            let mut count = NewTerms { terms: &self.terms, multi: n > 1, key: &mut self.key, field: 0, new: 0 };
-            crate::analyzed::decode(record_fields, n, field_limits(&self.fields), section, &mut count).expect("a section the first pass accepted");
-            if (self.postings.len() + count.new) as u64 > limit {
+        let stop: &dyn Fn() -> bool = match &self.stop {
+            Some(f) => &**f,
+            None => &|| false,
+        };
+        let (new, new_bytes) = {
+            #[cfg(feature = "fail_reservation")]
+            let _pass = crate::oracle::Pass::enter(crate::oracle::PASS1);
+            let mut check = RowCheck { present: &mut self.present, lens: &mut self.lens, exts: &mut self.exts, total: 0, terms: &self.terms, multi: n > 1, key: &mut self.key, field: 0, new: 0, new_bytes: 0 };
+            crate::analyzed::decode(record_fields, n, field_limits(&self.fields), section, &mut check, stop)?;
+            let (new, new_bytes) = (check.new, check.new_bytes);
+            let limit = crate::analyzer::distinct_term_limit();
+            if (self.postings.len() + new) as u64 > limit {
                 return Err(distinct_terms_limit(limit));
             }
-        }
+            // the row's new keys get their map slots and posting lists before any is posted
+            let fail = |_| crate::analyzed::out_of_memory(crate::analyzed::Reserve::Map);
+            crate::analyzed::reservation(crate::analyzed::Reserve::Map)?;
+            self.terms.try_reserve(new).map_err(fail)?;
+            crate::analyzed::reserve(&mut self.postings, new, crate::analyzed::Reserve::Map)?;
+            (new, new_bytes)
+        };
+        #[cfg(feature = "oracle")]
+        crate::oracle::set_new_key_bytes(new_bytes as u64);
+        let _ = (new, new_bytes);
         let present = &self.present;
         let row = push_row(&mut self.ids, &mut self.pending, &mut self.columns, &mut self.held, &mut self.fields, id, &self.lens, &self.exts, |f| !present[f]);
         let fields = &self.fields;
         let mut posts = RowPost { terms: &mut self.terms, postings: &mut self.postings, held: &mut self.held, fields, key: &mut self.key, row, field: 0 };
-        // the same bytes, decoded the same way: what the first pass accepted, this one does
-        crate::analyzed::decode(record_fields, n, field_limits(fields), section, &mut posts).expect("a section the first pass accepted");
-        Ok(())
+        // the same bytes, decoded the same way: what the first pass accepted, this one does, but
+        // memory or the host's stop can still fail it half posted, which poisons the builder
+        let posted = {
+            #[cfg(feature = "fail_reservation")]
+            let _pass = crate::oracle::Pass::enter(crate::oracle::PASS2);
+            crate::analyzed::decode(record_fields, n, field_limits(fields), section, &mut posts, stop)
+        };
+        if let Err(e) = &posted {
+            self.poisoned = Some((e.kind(), e.to_string()));
+        }
+        posted
     }
 
     /// Checks `values`, each covered column's, and holds them for the row being added.

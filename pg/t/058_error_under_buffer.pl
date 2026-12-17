@@ -168,6 +168,7 @@ for my $c (['(e)', 'false', qr/^raised under the metapage$/], ['(f)', 'true', qr
 	my $log = -s $node->logfile;
 	$s->query_safe('BEGIN');
 	my ($before) = run_in($s, 'SELECT bitbm25.test_holdoff_count()');
+	like($before // '', qr/^\d+$/, "$name: the hold-off count before the call is a number");
 	my ($out, $err) = run_in($s, "SELECT bitbm25.test_raise_under_buffer('e_idx'::regclass, $native)");
 	like($out, $want, "$name: the error is caught") or diag($err);
 	($out, $err) = run_in($s, 'SELECT bitbm25.test_holdoff_count()');

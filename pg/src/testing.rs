@@ -298,10 +298,65 @@ mod bitbm25 {
         let seg = crate::page::manifest::SegmentEntry { chain, rows: 1, format_version: 6, exclusion: None, excluded: 0, exclusion_crc: 0, header_crc: crc, pages: crate::page::alloc::written(&claims) };
         let d = match replace {
             None => crate::page::manifest::Delta::AddSegments { segs: vec![seg.clone()], flushed: None, claims },
-            Some(old) => crate::page::manifest::Delta::ReplaceSegments { inputs: vec![old], output: Some(seg.clone()), claims },
+            Some(old) => crate::page::manifest::Delta::ReplaceSegments { inputs: vec![crate::page::manifest::MergeInput { chain_id: old, exclusion: None }], output: Some(seg.clone()), claims },
         };
         crate::page::manifest::swap(rel, d);
         seg
+    }
+
+    /// The inserter's prepared merge of `index`, as Task 10's attempt will run it: planned under
+    /// `maintenance_work_mem` (`merge::plan`), then `merge_run` over the first admitted run, under
+    /// the merge lock (none with `bitbm25.test_skip_merge_lock`). Returns the outcome:
+    /// `deferred_planning`, `no_run`, or `merge_run`'s.
+    #[pg_extern]
+    fn test_merge_run(index: pg_sys::Oid) -> String {
+        crate::mutations::require_superuser("test_merge_run");
+        crate::mutations::mark("bitbm25-mutation:test_merge_run");
+        let rel = open(index);
+        let guard = if crate::mutations::TEST_SKIP_MERGE_LOCK.get() {
+            crate::mutations::mark("bitbm25-mutation:test_skip_merge_lock");
+            crate::merge::MergeGuard::bypassed(&rel)
+        } else {
+            crate::merge::merge_lock(&rel, true).expect("waited for")
+        };
+        let meta = crate::page::meta::read_meta(&rel);
+        let desc = crate::descriptor::read_descriptor(&rel, &meta);
+        let entries = crate::page::manifest::read_manifest(&rel, &meta).segments;
+        match crate::merge::plan(&rel, &desc, meta.incarnation, &entries, meta.manifest.bytes, crate::merge::budget()) {
+            (crate::merge::Planned::Deferred(_), _) => "deferred_planning".into(),
+            (crate::merge::Planned::Runs { admitted: None, .. }, _) => "no_run".into(),
+            (crate::merge::Planned::Runs { admitted: Some((_, a)), .. }, Some(p)) => format!("{:?}", crate::merge::merge_run(&rel, &desc, p, &a, &guard)).to_lowercase(),
+            (crate::merge::Planned::Runs { .. }, None) => unreachable!("an admitted run is prepared"),
+        }
+    }
+
+    /// Puts a file at the cache path of `index`'s segment of chain `chain_id`, as a competing
+    /// builder would: its own bytes (`valid`), or the bytes of another of the index's segments
+    /// (a header-valid file of the wrong segment).
+    #[pg_extern]
+    fn test_put_cache_file(index: pg_sys::Oid, chain_id: i64, valid: bool) {
+        crate::mutations::require_superuser("test_put_cache_file");
+        crate::mutations::mark("bitbm25-mutation:test_put_cache_file");
+        let rel = open(index);
+        let meta = crate::page::meta::read_meta(&rel);
+        let m = crate::page::manifest::read_manifest(&rel, &meta);
+        let e = m.segments.iter().find(|e| e.chain.chain_id == chain_id as u64).unwrap_or_else(|| panic!("no segment of chain {chain_id}"));
+        let source = if valid { e } else { m.segments.iter().find(|o| o.chain.chain_id != e.chain.chain_id).expect("another segment") };
+        let bytes = crate::page::chain::read_chain(&rel, &source.chain, crate::page::stamp::Kind::Segment, meta.blocks).expect("the chain reads");
+        let path = crate::cache::segment_path(&rel, meta.incarnation, e);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let tmp = path.with_extension("put");
+        std::fs::write(&tmp, bytes.as_ref()).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+    }
+
+    /// Asks for the merge lock while holding the structure lock (lock order's negative case:
+    /// refused before anything waits).
+    #[pg_extern]
+    fn test_merge_lock_order(index: pg_sys::Oid) {
+        let rel = open(index);
+        let _s = crate::page::manifest::structure_lock(&rel, true).expect("waited for");
+        let _m = crate::merge::merge_lock(&rel, true);
     }
 
     /// Publishes a segment, then replaces it, and returns the first page of the retired one.
@@ -817,7 +872,10 @@ mod bitbm25 {
         let mut bytes = Vec::new();
         ex.write_to(&mut bytes).expect("writing to memory");
         let (chain, crc, claim) = crate::page::chain::write_exact(&rel, crate::page::stamp::Kind::Exclusion, &bytes, || ());
-        crate::page::manifest::swap(&rel, crate::page::manifest::Delta::ReplaceExclusions { exclusions: vec![(chain_id as u64, chain, ex.excluded(), crc)], claims: vec![claim] });
+        let replaces = entries[i].exclusion.map(|c| c.chain_id);
+        let update = crate::page::manifest::ExclusionUpdate { segment: chain_id as u64, replaces, chain, excluded: ex.excluded(), crc };
+        let swapped = crate::page::manifest::swap(&rel, crate::page::manifest::Delta::ReplaceExclusions { exclusions: vec![update], claims: vec![claim] });
+        assert!(!swapped.refused, "the exclusion read under the structure lock is current");
         let after = crate::page::meta::read_meta(&rel);
         assert_eq!((after.pending.head, after.pending.tail), (meta.pending.head, meta.pending.tail), "an exclusion swap leaves the pending list");
         drop(guard);

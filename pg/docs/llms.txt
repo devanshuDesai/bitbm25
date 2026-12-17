@@ -81,6 +81,9 @@
 - [leaves-on-several-indexes](errors/leaves-on-several-indexes.md): Retired: a query over several indexes now plans one scan over them
 - [matcher-scan-disabled](errors/matcher-scan-disabled.md): A ==> sits under OR beside a restriction the index doesn't evaluate (or only inside such a restriction), so every row may match, and bitbm25
 - [merge-memory-budget](errors/merge-memory-budget.md): A segment merge needs more memory than maintenance_work_mem
+- [merge-scratch-limit](errors/merge-scratch-limit.md): A merge's output or scratch passes its limit (max_merged_segment_size)
+- [merge-batch-bound](errors/merge-batch-bound.md): A merge batch's encoding passes the bound its sizing pass gave (a bug)
+- [exclusions-refused](errors/exclusions-refused.md): A bulk delete's exclusions were refused: a segment or its exclusion changed outside the locks
 - [metapage-full](errors/metapage-full.md): Too many page claims of writers that died are still recorded on the metapage
 - [mlt-option-invalid](errors/mlt-option-invalid.md): A `more_like_this` count is negative, a minimum is above its maximum, or `boost_factor` isn't a finite number of 0 or more
 - [mlt-terms-dropped](errors/mlt-terms-dropped.md): A NOTICE: `more_like_this` dropped selected terms that no word of the document reproduces through the field's search analyzer

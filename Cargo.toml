@@ -33,6 +33,7 @@ regex-automata = "0.4"
 
 [features]
 oracle = [] # the brute-force reference (`bitbm25::oracle`), for hosts' tests
+fail_reservation = ["oracle"] # tests only: an analyzed expansion's reservation fails where `oracle::fail_reservation` says (C4, I41)
 measure = [] # counts the bytes scratch files hold as they are written (`take_scratch_peak`), for hosts' measurement builds
 lab = [] # kernel experiments and composition reports (`bitbm25::lab`)
 python = ["dep:pyo3"]
@@ -64,3 +65,7 @@ opt-level = 2 # the brute-force reference is slow unoptimised
 [[example]]
 name = "lab"
 required-features = ["lab"]
+
+[[test]]
+name = "merge_memory"
+required-features = ["oracle", "fail_reservation"] # its counting allocator and the reservation hook (I41)

@@ -70,14 +70,47 @@ pub(crate) enum Delta {
     /// its rows touch, spec §5) with what it flushed, so a crash leaves every one of them and the
     /// moved pending head, or none.
     AddSegments { segs: Vec<SegmentEntry>, flushed: Option<Flushed>, claims: Vec<Claim> },
-    ReplaceExclusions { exclusions: Vec<(u64, ChainRef, u64, u32)>, claims: Vec<Claim> },
+    /// A bulk delete's exclusions, each published only if its segment is still in the manifest
+    /// with the exclusion it replaces; else none is and the swap is refused (R8).
+    ReplaceExclusions { exclusions: Vec<ExclusionUpdate>, claims: Vec<Claim> },
     /// A merge: its inputs leave, and its output (none when no row of them was left) stands where
-    /// the first of them stood.
-    ReplaceSegments { inputs: Vec<u64>, output: Option<SegmentEntry>, claims: Vec<Claim> },
+    /// the first of them stood; only if every input is still in the manifest with the exclusion
+    /// its merger read, else nothing changes and the swap is refused (R8).
+    ReplaceSegments { inputs: Vec<MergeInput>, output: Option<SegmentEntry>, claims: Vec<Claim> },
     Recycle,
     ReclaimInFlight,
     /// A new schema descriptor chain (written on the claim's pages) in place of the current one.
     ReplaceSchema { chain: ChainRef, claim: Claim },
+}
+
+/// A merge's input as its merger read it (R8): its segment's chain id and its exclusion's (None:
+/// none). A swap replaces it only while the manifest holds exactly that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct MergeInput {
+    pub(crate) chain_id: u64,
+    pub(crate) exclusion: Option<u64>,
+}
+
+impl MergeInput {
+    pub(crate) fn of(e: &SegmentEntry) -> MergeInput {
+        MergeInput { chain_id: e.chain.chain_id, exclusion: e.exclusion.map(|c| c.chain_id) }
+    }
+
+    /// Whether `m` holds this input as it was read.
+    fn current(&self, m: &Manifest) -> bool {
+        m.segments.iter().any(|s| *self == MergeInput::of(s))
+    }
+}
+
+/// A bulk delete's new exclusion of `segment` (R8): its chain, rows and CRC, in place of the
+/// exclusion chain `replaces` (None: the segment had none).
+#[derive(Clone, Debug)]
+pub(crate) struct ExclusionUpdate {
+    pub(crate) segment: u64,
+    pub(crate) replaces: Option<u64>,
+    pub(crate) chain: ChainRef,
+    pub(crate) excluded: u64,
+    pub(crate) crc: u32,
 }
 
 // ---- bytes ----
@@ -163,10 +196,10 @@ impl In<'_> {
 
 /// Encoded sizes, the least each entry takes (`encode`): a run (start, length); a chain
 /// reference; a segment entry with no runs; a retired entry with no runs.
-const RUN_BYTES: usize = 8;
-const CHAIN_BYTES: usize = 24;
-const SEGMENT_BYTES: usize = CHAIN_BYTES + 8 + 4 + 1 + CHAIN_BYTES + 8 + 4 + 4 + 4;
-const RETIRED_BYTES: usize = 8 + 1 + 8 + 4 + 4;
+pub(crate) const RUN_BYTES: usize = 8;
+pub(crate) const CHAIN_BYTES: usize = 24;
+pub(crate) const SEGMENT_BYTES: usize = CHAIN_BYTES + 8 + 4 + 1 + CHAIN_BYTES + 8 + 4 + 4 + 4;
+pub(crate) const RETIRED_BYTES: usize = 8 + 1 + 8 + 4 + 4;
 
 fn decode(b: &[u8]) -> Manifest {
     let mut i = In(b);
@@ -241,9 +274,12 @@ fn retire(rel: &PgRelation, m: &mut Manifest, c: &ChainRef, kind: Kind, bound: u
     retire_pages(m, Runs::from_pages(chain_pages(rel, c, kind, bound)), None);
 }
 
-/// What a swap retired for good (their pages now free): segments' cache files to delete.
+/// What a swap did: the chains it retired for good (their pages now free; segments' cache files
+/// to delete), and whether it was refused (R8: an input or an exclusion it replaces had changed;
+/// its claims are then published unused and nothing else changes).
 pub(crate) struct Swapped {
     pub(crate) recycled: Vec<Retired>,
+    pub(crate) refused: bool,
 }
 
 /// Applies `d` to the current manifest and publishes it: a new manifest chain, then one metapage
@@ -255,7 +291,10 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
     let mut m = read_manifest(rel, &meta);
     #[cfg(feature = "measure")]
     let traced = crate::measure::Traced::of(&d, m.segments.len());
-    let (mut published, mut moved, mut recycled, mut schema) = (Vec::new(), None, Vec::new(), None);
+    let (mut published, mut moved, mut recycled, mut schema, mut refused) = (Vec::new(), None, Vec::new(), None, false);
+    // a refused swap's claims: every page of theirs back to the free list
+    let unused = |claims: Vec<Claim>| -> Vec<Claim> { claims.into_iter().map(|c| Claim { unused: c.pages.clone(), ..c }).collect() };
+    let stale = matches!(&d, Delta::ReplaceSegments { inputs, .. } if !inputs.iter().all(|i| i.current(&m)));
     match d {
         Delta::AddSegments { segs, flushed, claims } => {
             m.segments.extend(segs);
@@ -269,17 +308,28 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
             }
         }
         Delta::ReplaceExclusions { exclusions, claims } => {
-            for (seg_id, chain, excluded, crc) in exclusions {
-                let Some(i) = m.segments.iter().position(|s| s.chain.chain_id == seg_id) else { continue };
-                if let Some(old) = m.segments[i].exclusion {
-                    retire(rel, &mut m, &old, Kind::Exclusion, meta.blocks);
+            let current = |u: &ExclusionUpdate| m.segments.iter().any(|s| s.chain.chain_id == u.segment && s.exclusion.map(|c| c.chain_id) == u.replaces);
+            if !exclusions.iter().all(current) {
+                refused = true;
+                published = unused(claims);
+            } else {
+                for u in exclusions {
+                    let i = m.segments.iter().position(|s| s.chain.chain_id == u.segment).expect("checked above");
+                    if let Some(old) = m.segments[i].exclusion {
+                        retire(rel, &mut m, &old, Kind::Exclusion, meta.blocks);
+                    }
+                    let s = &mut m.segments[i];
+                    (s.exclusion, s.excluded, s.exclusion_crc) = (Some(u.chain), u.excluded, u.crc);
                 }
-                let s = &mut m.segments[i];
-                (s.exclusion, s.excluded, s.exclusion_crc) = (Some(chain), excluded, crc);
+                published = claims;
             }
-            published = claims;
+        }
+        Delta::ReplaceSegments { claims, .. } if stale => {
+            refused = true;
+            published = unused(claims);
         }
         Delta::ReplaceSegments { inputs, output, claims } => {
+            let inputs: Vec<u64> = inputs.iter().map(|i| i.chain_id).collect();
             let at = m.segments.iter().position(|s| inputs.contains(&s.chain.chain_id)).unwrap_or(m.segments.len());
             let gone: Vec<SegmentEntry> = m.segments.iter().filter(|s| inputs.contains(&s.chain.chain_id)).cloned().collect();
             for s in &gone {
@@ -301,7 +351,7 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
             });
             m.retired = keep;
             if now.is_empty() {
-                return Swapped { recycled };
+                return Swapped { recycled, refused: false };
             }
             m.free = now.iter().fold(m.free, |free, r| free.union(&r.pages));
             recycled = now;
@@ -323,7 +373,7 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
                 }
             }
             if published.is_empty() {
-                return Swapped { recycled };
+                return Swapped { recycled, refused: false };
             }
         }
     }
@@ -379,7 +429,7 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
     if let Some(t) = traced {
         t.log(rel, meta.incarnation, after.generation, claim_lsn);
     }
-    Swapped { recycled }
+    Swapped { recycled, refused }
 }
 
 /// The structure lock (spec "Locks"): a heavyweight lock on the index's block 0, the mechanism GIN

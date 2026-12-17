@@ -104,11 +104,14 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(p, l) };
         LIVE.fetch_sub(l.size(), Relaxed);
     }
+    /// The new block is counted before the old one is freed (C15): a moving realloc holds both
+    /// at once, and the peak says so.
     unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
         let q = unsafe { System.realloc(p, l, size) };
         if !q.is_null() {
             if size >= l.size() {
-                grew(size - l.size());
+                grew(size);
+                LIVE.fetch_sub(l.size(), Relaxed);
             } else {
                 LIVE.fetch_sub(l.size() - size, Relaxed);
             }
@@ -120,6 +123,43 @@ unsafe impl GlobalAlloc for Counting {
 #[cfg(not(test))]
 #[global_allocator]
 static COUNTING: Counting = Counting;
+
+/// The process's Rust heap live now.
+#[cfg_attr(not(any(test, feature = "pg_test")), allow(dead_code))]
+pub(crate) fn live_heap() -> usize {
+    LIVE.load(Relaxed)
+}
+
+/// An attempt's heap peak over its phases (C17, I38): `open` starts it at what is live; `phase`
+/// starts the next phase at what is live then (after pruning frees what the last one held),
+/// keeping the peak the earlier phases reached above their own bases. `peak` is the largest.
+/// Task 10's attempt opens one; until then only the tests do.
+#[cfg_attr(not(any(test, feature = "pg_test")), allow(dead_code))]
+pub(crate) struct AttemptScope {
+    base: usize,
+    earlier: usize,
+}
+
+#[cfg_attr(not(any(test, feature = "pg_test")), allow(dead_code))]
+impl AttemptScope {
+    pub(crate) fn open() -> AttemptScope {
+        let live = LIVE.load(Relaxed);
+        PEAK.store(live, Relaxed);
+        AttemptScope { base: live, earlier: 0 }
+    }
+
+    pub(crate) fn phase(&mut self) {
+        self.earlier = self.peak();
+        let live = LIVE.load(Relaxed);
+        PEAK.store(live, Relaxed);
+        self.base = live;
+    }
+
+    pub(crate) fn peak(&self) -> usize {
+        let now = PEAK.load(Relaxed).max(LIVE.load(Relaxed)).saturating_sub(self.base);
+        now.max(self.earlier)
+    }
+}
 
 /// `bitbm25.trace_swaps`: a LOG line per swap (Task 3: flushes and exclusion swaps).
 pub(crate) static TRACE_SWAPS: GucSetting<bool> = GucSetting::<bool>::new(false);
@@ -298,6 +338,16 @@ mod bitbm25 {
             n(&BUILD_US),
             n(&PREFLIGHT_CHECKED),
         ))
+    }
+
+    /// This backend's mappings of `index`'s segments (C18, I38): how many, their mapped bytes,
+    /// and the Rust heap they retain (`Segment::held_metadata_bytes`: what opening each one
+    /// allocated), apart.
+    #[pg_extern(volatile, parallel_restricted)]
+    fn measure_mappings(index: PgRelation) -> TableIterator<'static, (name!(mappings, i64), name!(mapped_bytes, i64), name!(metadata_bytes, i64))> {
+        let rel = crate::am::open_bitbm25_index(index.oid());
+        let (n, mapped, meta) = crate::view::mappings(&rel);
+        TableIterator::once((n as i64, mapped as i64, meta as i64))
     }
 
     /// This process's Rust heap: `open` starts a scope (its peak set to what is live) and returns
