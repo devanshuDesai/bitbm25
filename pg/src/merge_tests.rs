@@ -182,6 +182,46 @@ pub(crate) mod tests {
         assert_eq!((prepares, admitted.is_some(), prepared.is_some()), (1, true, true));
     }
 
+    /// G5 (A1, Codex I5): a chain read past its first mebibyte holds at most its chain's bytes,
+    /// and while it grows under twice them, as K_READ charges its words.
+    #[pg_test]
+    fn chain_read_holds_its_bytes() {
+        Spi::run("CREATE TABLE cr (id serial, body text); CREATE INDEX cr_idx ON cr USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("INSERT INTO cr (body) SELECT bitbm25.test_entropy_text(i, 1024) FROM generate_series(1, 2600) i").unwrap();
+        flush_all("cr_idx");
+        let rel = open_named("cr_idx");
+        let meta = meta_of("cr_idx");
+        let chain = manifest_of("cr_idx").segments[0].chain;
+        assert!(chain.bytes > 2 << 20 && chain.bytes < 7 << 19, "a chain between 2 and 3.5 MiB: {}", chain.bytes);
+        crate::page::chain::READ_PEAK.store(0, std::sync::atomic::Ordering::Relaxed);
+        let scope = crate::measure::AttemptScope::open();
+        let bytes = crate::page::chain::read_chain(&rel, &chain, crate::page::stamp::Kind::Segment, meta.blocks).unwrap();
+        let peak = scope.peak() as u64;
+        drop(bytes);
+        let held = crate::page::chain::READ_PEAK.load(std::sync::atomic::Ordering::Relaxed) as u64;
+        assert!(held <= chain.bytes.next_multiple_of(8), "the read held {held} for a chain of {}", chain.bytes);
+        assert!(peak <= 2 * chain.bytes, "the read peaked at {peak} for a chain of {}", chain.bytes);
+    }
+
+    /// G5 (A4, A6, Codex I5): combining two run sets holds their boundaries (two a run) and an
+    /// output of at most as many runs as both, as K_CLAIM and K_SWAP charge them, nothing more.
+    #[pg_test]
+    fn run_sets_reserve_exactly() {
+        use crate::page::alloc::Runs;
+        let n = 1100u32;
+        let a = Runs::from_pages((0..n).map(|k| 10 + 4 * k));
+        let b = Runs::from_pages((0..n).map(|k| 12 + 4 * k));
+        assert_eq!((a.runs().len(), b.runs().len()), (n as usize, n as usize));
+        let charge = 3 * crate::page::manifest::RUN_BYTES as u64 * 2 * n as u64;
+        for (name, f) in [("union", Runs::union as fn(&Runs, &Runs) -> Runs), ("minus", Runs::minus), ("both", Runs::both)] {
+            let scope = crate::measure::AttemptScope::open();
+            let out = f(&a, &b);
+            let peak = scope.peak() as u64;
+            drop(out);
+            assert!(peak <= charge, "{name} peaked at {peak}, charged {charge}");
+        }
+    }
+
     /// The prepared path merges an admitted run: one segment in place of its inputs, every row
     /// found as before.
     #[pg_test]

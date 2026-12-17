@@ -245,13 +245,14 @@ const fn ceil_div(a: usize, b: usize) -> u64 {
 
 /// Bytes per encoded manifest byte, from `size_of` over the encoding's least sizes
 /// (`SEGMENT_BYTES`, `RETIRED_BYTES`, `RUN_BYTES`):
-/// - A1 (`K_READ`): the chain's words (1), its page list (at most 1), the decode (the largest
-///   in-memory to encoded ratio of an entry, a retired entry or a run) and `check_runs`' two
-///   sorted copies of the runs (2);
+/// - A1 (`K_READ`): the chain's words (2: they grow to the chain's bytes, never past, and while
+///   they grow hold the old block and the new: `chain::grow`), its page list (at most 1), the
+///   decode (the largest in-memory to encoded ratio of an entry, a retired entry or a run) and
+///   `check_runs`' two sorted copies of the runs (2);
 /// - A2 (`K_PLAN`): per segment entry, its run, member, rejection key, group slot, barrier and
 ///   trace slot;
 /// - A4 (`K_CLAIM`): A1 at the size the claim's hold reads, plus `minus`' boundary cuts (2) and
-///   its output (1);
+///   its output (1), both reserved exactly (`Runs::combine`);
 /// - A6 (`K_SWAP`): the swap's decode and `claim_for_swap`'s (2 × A1), the replaced entries (1),
 ///   `combine`'s cuts (2), two encodings (2), the padded bytes (1) and `check_runs` (2).
 pub(crate) const K_READ: u64 = {
@@ -259,7 +260,7 @@ pub(crate) const K_READ: u64 = {
     let ret = ceil_div(std::mem::size_of::<crate::page::manifest::Retired>(), crate::page::manifest::RETIRED_BYTES);
     let run = ceil_div(std::mem::size_of::<(u32, u32)>(), crate::page::manifest::RUN_BYTES);
     let decode = if seg > ret { seg } else { ret };
-    1 + 1 + (if decode > run { decode } else { run }) + 2
+    2 + 1 + (if decode > run { decode } else { run }) + 2
 };
 pub(crate) const K_PLAN: u64 = ceil_div(
     std::mem::size_of::<Run>() + 8 + std::mem::size_of::<RejectionKey>() + 16 + std::mem::size_of::<Vec<usize>>() + 8 + 8 + 8,

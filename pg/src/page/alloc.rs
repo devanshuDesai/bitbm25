@@ -59,7 +59,8 @@ impl Runs {
 
     /// The first `n` blocks (all of them if there are fewer).
     pub(crate) fn first(&self, n: usize) -> Runs {
-        let (mut out, mut left) = (Vec::new(), n as u64);
+        // at most a run of each, and a block a run: reserved exactly (A4, A6)
+        let (mut out, mut left) = (Vec::with_capacity(self.0.len().min(n)), n as u64);
         for &(start, len) in &self.0 {
             if left == 0 {
                 break;
@@ -73,11 +74,15 @@ impl Runs {
 
     /// The blocks of the two sets for which `keep(in self, in other)` is true.
     fn combine(&self, other: &Runs, keep: impl Fn(bool, bool) -> bool) -> Runs {
-        // every run boundary of either set, as u64 (a run can end at 2^32)
-        let mut cuts: Vec<u64> = self.0.iter().chain(&other.0).flat_map(|&(start, len)| [start as u64, start as u64 + len as u64]).collect();
+        // every run boundary of either set, as u64 (a run can end at 2^32), two a run, reserved
+        // exactly (A4, A6: K_CLAIM's and K_SWAP's cuts)
+        let mut cuts: Vec<u64> = Vec::with_capacity(2 * (self.0.len() + other.0.len()));
+        cuts.extend(self.0.iter().chain(&other.0).flat_map(|&(start, len)| [start as u64, start as u64 + len as u64]));
         cuts.sort_unstable();
         cuts.dedup();
-        let mut out: Vec<(u32, u32)> = Vec::new();
+        // each boundary of the result is one of theirs, so it has at most as many runs as both
+        // sets together: reserved exactly (their output)
+        let mut out: Vec<(u32, u32)> = Vec::with_capacity(self.0.len() + other.0.len());
         for w in cuts.windows(2) {
             if keep(self.contains(w[0] as u32), other.contains(w[0] as u32)) {
                 let len = (w[1] - w[0]) as u32;

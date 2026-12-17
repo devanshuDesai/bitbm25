@@ -295,14 +295,29 @@ pub(crate) fn walk(rel: &PgRelation, r: &ChainRef, kind: Kind, bound: u32, mut e
     }
 }
 
-/// A chain's bytes, allocated as the pages are read: at most min(bytes, 1 MiB) up front.
+/// Grows `words` to hold `end` bytes of a chain of `total` bytes (`walk` passes none past it):
+/// its capacity doubling but never past `total`, so a read holds at most its chain's bytes, and
+/// while it grows the old block and the new, under twice them (A1, K_READ).
+fn grow(words: &mut Vec<u64>, end: usize, total: u64) {
+    let need = end.div_ceil(8);
+    if need > words.len() {
+        let cap = words.capacity().saturating_mul(2).min(usize::try_from(total.div_ceil(8)).unwrap_or(usize::MAX)).max(need);
+        if cap > words.capacity() {
+            words.reserve_exact(cap - words.len());
+        }
+        words.resize(need, 0);
+    }
+}
+
+/// A chain's bytes, allocated as the pages are read: at most min(bytes, 1 MiB) up front, then
+/// grown by `grow`.
 pub(crate) fn read_chain(rel: &PgRelation, r: &ChainRef, kind: Kind, bound: u32) -> Result<AlignedBytes, ReadError> {
     let mut words: Vec<u64> = Vec::with_capacity(r.bytes.min(UP_FRONT).div_ceil(8) as usize);
     let mut at = 0usize;
     walk(rel, r, kind, bound, |_, data| {
         let end = at + data.len();
         if end > words.len() * 8 {
-            words.resize(end.div_ceil(8), 0);
+            grow(&mut words, end, r.bytes);
             #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
             READ_PEAK.fetch_max(words.capacity() * 8, std::sync::atomic::Ordering::Relaxed);
         }
@@ -322,7 +337,7 @@ pub(crate) fn read_chain_pages(rel: &PgRelation, r: &ChainRef, kind: Kind, bound
     walk(rel, r, kind, bound, |block, data| {
         pages.push(block);
         let end = at + data.len();
-        words.resize(words.len().max(end.div_ceil(8)), 0);
+        grow(&mut words, end, r.bytes);
         // SAFETY: as in `read_chain`.
         let out = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), words.len() * 8) };
         out[at..end].copy_from_slice(data);
