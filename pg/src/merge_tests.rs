@@ -1113,4 +1113,36 @@ pub(crate) mod tests {
         let row = Spi::get_two::<i64, i64>("SELECT unlinked, unlinked_bytes FROM bitbm25.measure_mappings('m_idx'::regclass)").unwrap();
         assert_eq!((row.0.unwrap(), row.1.unwrap() as u64), (1, e.chain.bytes));
     }
+
+    // ---- fix round 2 ----
+
+    fn unlinked(index: &str) -> (i64, u64) {
+        let row = Spi::get_two::<i64, i64>(&format!("SELECT unlinked, unlinked_bytes FROM bitbm25.measure_mappings('{index}'::regclass)")).unwrap();
+        (row.0.unwrap(), row.1.unwrap() as u64)
+    }
+
+    /// Codex N7 (I18): a slot's file identity is the mapped file's, taken from the open file it
+    /// was mapped from: a file replaced at its path, or removed, between the mapping and the
+    /// slot's recording still counts as unlinked.
+    #[pg_test]
+    fn slot_identity_from_mapped_file() {
+        segments(2, 20);
+        let rel = open_named("m_idx");
+        let total: u64 = manifest_of("m_idx").segments.iter().map(|e| e.chain.bytes).sum();
+        fn replace(path: &std::path::Path) {
+            let tmp = path.with_extension("swap");
+            std::fs::copy(path, &tmp).unwrap();
+            std::fs::rename(&tmp, path).unwrap();
+        }
+        fn remove(path: &std::path::Path) {
+            std::fs::remove_file(path).unwrap();
+        }
+        for (hook, what) in [(replace as fn(&std::path::Path), "replaced"), (remove, "removed")] {
+            crate::view::forget(&rel);
+            crate::view::BEFORE_PUT_SLOT.with(|h| h.set(Some(hook)));
+            assert!(count("w1") > 0);
+            crate::view::BEFORE_PUT_SLOT.with(|h| h.set(None));
+            assert_eq!(unlinked("m_idx"), (2, total), "{what} between mapping and recording");
+        }
+    }
 }

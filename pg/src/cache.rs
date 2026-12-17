@@ -376,6 +376,18 @@ pub(crate) fn file_id(f: &File) -> Option<FileId> {
     f.metadata().ok().map(|m| (m.dev(), m.ino()))
 }
 
+/// `Segment::open(path)` (the file opened, mapped, its header read), and in measure builds the
+/// mapped file's id from the open file (Codex N7: a later stat of the path may see a file put
+/// there since); None in other builds.
+fn open_file(path: &Path) -> io::Result<(Segment, Option<FileId>)> {
+    let f = File::open(path)?;
+    #[cfg(feature = "measure")]
+    let id = file_id(&f);
+    #[cfg(not(feature = "measure"))]
+    let id = None;
+    Ok((Segment::from_bytes(Segment::map_file(&f)?)?, id))
+}
+
 /// The (device, inode) at `path` now.
 #[cfg(feature = "measure")]
 pub(crate) fn path_id(path: &Path) -> Option<FileId> {
@@ -445,18 +457,18 @@ pub(crate) fn ensure(rel: &PgRelation, incarnation: u64, blocks: u32, began_in_r
     ensure_built(rel, incarnation, blocks, began_in_recovery, e, how).0
 }
 
-/// `ensure`, and whether the mapping is one its own build verified (F6: the build's CRC over the
+/// `ensure`, whether the mapping is one its own build verified (F6: the build's CRC over the
 /// bytes it wrote, or its checksum of a competitor's file it kept; `build`), which a VACUUM then
-/// needn't checksum again.
-pub(crate) fn ensure_built(rel: &PgRelation, incarnation: u64, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, how: Build) -> (Segment, bool) {
+/// needn't checksum again, and the mapped file's id (measure builds: `open_file`).
+pub(crate) fn ensure_built(rel: &PgRelation, incarnation: u64, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, how: Build) -> (Segment, bool, Option<FileId>) {
     register_events();
     check_stamp_file();
     let path = segment_path(rel, incarnation, e);
     let fail = |what: &str, err: io::Error| -> ! { crate::diag::raise_io(&format!("{what} bitbm25 cache file {}", path.display()), err) };
-    let open = || Segment::open(&path).map_err(|err| vanished(&path, err));
-    let mapped = |s: Segment| {
+    let open = || open_file(&path).map_err(|err| vanished(&path, err));
+    let mapped = |(s, id): (Segment, Option<FileId>)| {
         MAPPED.fetch_add(1, Relaxed);
-        (s, false)
+        (s, false, id)
     };
     let mut last = None;
     for _ in 0..8 {
@@ -482,10 +494,10 @@ pub(crate) fn ensure_built(rel: &PgRelation, incarnation: u64, blocks: u32, bega
             }
         }
         match build(rel, blocks, began_in_recovery, e, &path) {
-            Ok(v) => {
+            Ok((v, id)) => {
                 BUILT.fetch_add(1, Relaxed);
                 MAPPED.fetch_add(1, Relaxed);
-                return (v.seg, true); // the mapping of the file at the path, verified
+                return (v.seg, true, id); // the mapping of the file at the path, verified
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => last = Some(err),
             Err(err) => fail("build", err),
@@ -819,7 +831,7 @@ fn step(name: &str, e: io::Error) -> io::Error {
 /// `ensure` retries. A failed sync of a directory that is there leaves the file, which is safe to
 /// use (its bytes were synced before it was put in place: whole, or absent if the entry doesn't
 /// outlive a crash), and is raised.
-fn build(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, path: &Path) -> io::Result<Verified> {
+fn build(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntry, path: &Path) -> io::Result<(Verified, Option<FileId>)> {
     at("create the directory", fs::create_dir_all(path.parent().expect("a file in a directory")).map_err(|e| vanished(path, e)))?;
     // removed however the build ends (a cancel unwinds through here), unless it was renamed
     let (temp, file) = Temp::beside(path)?;
@@ -836,18 +848,18 @@ fn build(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntr
         return Err(io::Error::new(io::ErrorKind::InvalidData, "the pages' bytes differ from what was written"));
     }
     crate::inject::injection_point(c"bitbm25-cache-build-after-copy");
-    let mine = at("map", Segment::open(tmp))?;
-    at("verify", mine.verify())?;
+    let mine = at("map", open_file(tmp))?;
+    at("verify", mine.0.verify())?;
     let durable = permanent(rel);
     if durable {
         at("sync", sync_file(&file))?;
     }
     drop(file);
-    let seg = publish(temp, mine, path, (e.chain.bytes, e.header_crc))?;
+    let (seg, id) = publish(temp, mine, path, (e.chain.bytes, e.header_crc))?;
     if durable {
         at("sync the directory", sync_dir(path.parent().expect("a file in a directory")))?;
     }
-    Ok(Verified::of(seg, e, 0))
+    Ok((Verified::of(seg, e, 0), id))
 }
 
 /// Puts a build's finished, synced temporary file in place at `path` unless a file is there
@@ -867,14 +879,15 @@ fn build(rel: &PgRelation, blocks: u32, began_in_recovery: bool, e: &SegmentEntr
 /// is renamed over it and `cache-file-mismatch` is logged. So the path holds verified bytes
 /// whenever this returns, and it returns their mapping (I18): `mine` (the temporary file's, its
 /// bytes the build's CRC checked) when it was placed or replaced a damaged file, else the
-/// competitor's just checksummed, `mine` dropped with its name.
-fn publish(temp: Temp, mine: Segment, path: &Path, expect: (u64, u32)) -> io::Result<Segment> {
+/// competitor's just checksummed, `mine` dropped with its name; each with its file's id
+/// (`open_file`).
+fn publish(temp: Temp, mine: (Segment, Option<FileId>), path: &Path, expect: (u64, u32)) -> io::Result<(Segment, Option<FileId>)> {
     let tmp = &temp.0;
     if let Linked::Placed = waiting(Event::Sync, || link_into(tmp, path))? {
         return Ok(mine); // (the temporary name removed as `temp` drops; the inode is the path's)
     }
-    match Segment::open(path).map_err(|err| vanished(path, err)) {
-        Ok(theirs) => match theirs.checksum(&crate::diag::engine_interrupt) {
+    match open_file(path).map_err(|err| vanished(path, err)) {
+        Ok(theirs) => match theirs.0.checksum(&crate::diag::engine_interrupt) {
             Ok(got) if got == expect => {
                 CHECKSUMMED.fetch_add(expect.0, Relaxed);
                 Ok(theirs)

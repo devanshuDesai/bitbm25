@@ -433,8 +433,8 @@ pub(crate) fn open_verified(rel: &PgRelation, incarnation: u64, e: &SegmentEntry
             Some(s) if s.verified => return cache::Opened::Verified(cache::Verified::of(s.seg, e, s.token)),
             Some(s) => (s.seg, s.token),
             None => {
-                let (s, built) = cache::ensure_built(rel, incarnation, meta.blocks, false, e, how);
-                let t = put_slot(k, s.clone(), built, cache::segment_path(rel, incarnation, e));
+                let (s, built, file) = cache::ensure_built(rel, incarnation, meta.blocks, false, e, how);
+                let t = put_slot(k, s.clone(), built, file, cache::segment_path(rel, incarnation, e));
                 if built {
                     // F6: the build's own CRC over the bytes it wrote (or its checksum of the
                     // file it kept) verified this mapping
@@ -520,17 +520,7 @@ pub(crate) fn drop_slot(rel: &PgRelation, incarnation: u64, chain_id: u64) {
 /// Puts `seg`, verified against entry `e`, in its slot (the inserter's planning, which mapped its
 /// file itself: `file` that file's id), and returns its token.
 pub(crate) fn put_verified(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, seg: Segment, file: Option<cache::FileId>) -> u64 {
-    let k = slot_key(rel, incarnation, e.chain.chain_id);
-    let t = put_slot(k, seg, true, cache::segment_path(rel, incarnation, e));
-    #[cfg(feature = "measure")]
-    SEGMENTS.with(|c| {
-        if let (Some(s), Some(id)) = (c.borrow_mut().get_mut(&k), file) {
-            s.file = Some((id, cache::segment_path(rel, incarnation, e)));
-        }
-    });
-    #[cfg(not(feature = "measure"))]
-    let _ = file;
-    t
+    put_slot(slot_key(rel, incarnation, e.chain.chain_id), seg, true, file, cache::segment_path(rel, incarnation, e))
 }
 
 /// C18: drops `rel`'s SEGMENTS and EXCLUSIONS slots (at `incarnation`) whose chains `live` no
@@ -800,24 +790,36 @@ pub(crate) fn open_entries(rel: &PgRelation, capture: Capture, desc: Arc<Descrip
 fn segment_part(rel: &PgRelation, capture: &Capture, e: &SegmentEntry, key: &impl Fn(u64) -> Key, how: Build) -> Part {
     let blocks = capture.blocks;
     let seg = SEGMENTS.with(|c| c.borrow().get(&key(e.chain.chain_id)).map(|s| s.seg.clone())).unwrap_or_else(|| {
-        let (s, built) = cache::ensure_built(rel, capture.incarnation, blocks, capture.began_in_recovery, e, how);
-        put_slot(key(e.chain.chain_id), s.clone(), built, cache::segment_path(rel, capture.incarnation, e));
+        let (s, built, file) = cache::ensure_built(rel, capture.incarnation, blocks, capture.began_in_recovery, e, how);
+        put_slot(key(e.chain.chain_id), s.clone(), built, file, cache::segment_path(rel, capture.incarnation, e));
         s
     });
     with_exclusion(rel, capture, e, key, seg)
 }
 
-/// Puts `seg` (mapped from `path`) in its slot with a new token, and returns the token. Measure
-/// builds note the file's id at the path now (`mappings`' unlinked count).
-fn put_slot(k: Key, seg: Segment, verified: bool, path: std::path::PathBuf) -> u64 {
+#[cfg(any(test, feature = "pg_test"))]
+thread_local! {
+    /// Tests: run by `put_slot` with the slot's path before it records the slot (a file replaced
+    /// or removed between its mapping and the slot's recording: Codex N7).
+    pub(crate) static BEFORE_PUT_SLOT: std::cell::Cell<Option<fn(&std::path::Path)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Puts `seg` (mapped from the file at `path` whose id is `file`, taken from the open file it was
+/// mapped from: Codex N7) in its slot with a new token, and returns the token. Measure builds
+/// note that id and the path (`mappings`' unlinked count).
+fn put_slot(k: Key, seg: Segment, verified: bool, file: Option<cache::FileId>, path: std::path::PathBuf) -> u64 {
+    #[cfg(any(test, feature = "pg_test"))]
+    if let Some(f) = BEFORE_PUT_SLOT.with(|h| h.get()) {
+        f(&path);
+    }
     let token = TOKENS.with(|t| {
         t.set(t.get() + 1);
         t.get()
     });
     #[cfg(feature = "measure")]
-    let file = cache::path_id(&path).map(|id| (id, path));
+    let file = file.map(|id| (id, path));
     #[cfg(not(feature = "measure"))]
-    let _ = path;
+    let _ = (file, path);
     SEGMENTS.with(|c| {
         c.borrow_mut().insert(
             k,
