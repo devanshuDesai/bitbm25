@@ -937,6 +937,26 @@ mod bitbm25 {
         out.extend(crate::pending::heads(&rel).into_iter().filter_map(|h| h.chain).map(|c| ("overflow", c)));
         TableIterator::new(out.into_iter().map(|(k, c)| (k.to_string(), c.chain_id as i64, i64::from(c.first), c.pages as i32)).collect::<Vec<_>>())
     }
+
+    /// This backend's `InterruptHoldoffCount`: 0 between statements, unless a hold-off leaked
+    /// (t/058). A count wrapped below zero reads as -1.
+    #[pg_extern]
+    fn test_holdoff_count() -> i32 {
+        // SAFETY: a plain read of this backend's counter.
+        unsafe { pg_sys::InterruptHoldoffCount as i32 }
+    }
+
+    /// A Rust raise, caught by `catching`, while the index's metapage is locked exclusively (a
+    /// shared buffer, for a permanent index): the caught message (t/058 (e)).
+    #[pg_extern]
+    fn test_raise_under_buffer(index: pg_sys::Oid) -> String {
+        let rel = open(index);
+        crate::diag::catching::<()>(|| {
+            let _meta = crate::page::Buf::read(rel.as_ptr(), 0, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+            crate::diag::Diag::new("internal", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, "raised under the metapage").raise()
+        })
+        .unwrap_err()
+    }
 }
 
 /// An older error context callback that fails, as one in a caller's code might.

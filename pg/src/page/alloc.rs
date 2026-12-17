@@ -246,6 +246,8 @@ fn ensure_blocks(rel: &PgRelation, blocks: pg_sys::BlockNumber) {
 /// Then the file is extended. Every extension happens under the metapage's lock, so such blocks
 /// are only ever the file's last, and none is lost.
 pub(crate) fn extend(rel: &PgRelation, m: &mut Meta, n: u32) -> Vec<pg_sys::BlockNumber> {
+    // where a Postgres ERROR (a full disk) meets the locked metapage in both callers (t/058)
+    crate::inject::injection_point(c"bitbm25-extend-locked");
     ensure_blocks(rel, m.blocks);
     // SAFETY: the open relation's size.
     let size = unsafe { pg_sys::RelationGetNumberOfBlocksInFork(rel.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM) };
