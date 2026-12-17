@@ -38,7 +38,7 @@ pub(crate) unsafe fn bulk_delete(
         let callback = callback.expect("ambulkdelete has a callback");
         // the merge lock first, waited for (R6): no merge replaces a segment under this delete
         let _merging = take_merge_lock(&index);
-        let mut guard = structure_lock(&index, true).expect("waited for");
+        let guard = structure_lock(&index, true).expect("waited for");
         let dirs = crate::pending::flush_all(&index, &guard);
         injection_point(c"bitbm25-bulkdelete-after-flush");
 
@@ -70,12 +70,14 @@ pub(crate) unsafe fn bulk_delete(
         }
         injection_point(c"bitbm25-bulkdelete-before-swap");
         #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
-        if crate::mutations::TEST_UNLOCK_BEFORE_EXCLUSION_SWAP.get() {
+        let guard = if crate::mutations::TEST_UNLOCK_BEFORE_EXCLUSION_SWAP.get() {
             crate::mutations::mark("bitbm25-mutation:test_unlock_before_exclusion_swap");
             drop(guard);
             injection_point(c"bitbm25-bulkdelete-unlocked");
-            guard = structure_lock(&index, true).expect("waited for");
-        }
+            structure_lock(&index, true).expect("waited for")
+        } else {
+            guard
+        };
         if !grown.is_empty() && swap(&index, Delta::ReplaceExclusions { exclusions: grown, claims }).refused {
             drop(guard);
             crate::diag::Diag::new("exclusions-refused", PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("bitbm25 index {}: the exclusions of this bulk delete were refused: a segment or its exclusion changed while they were written", index.name()))
