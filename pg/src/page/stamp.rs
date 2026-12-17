@@ -7,7 +7,7 @@ use pgrx::pg_sys;
 use pgrx::PgRelation;
 
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
-use super::Buf;
+use super::{Buf, Lock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -61,7 +61,7 @@ pub(crate) unsafe fn put(page: *mut u8, s: Stamp) {
 /// The stamp of block `block` (test helper), unchecked: the caller names a block of the file.
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 pub(crate) fn read_stamp(rel: &PgRelation, block: pg_sys::BlockNumber) -> Option<Stamp> {
-    let b = Buf::read(rel.as_ptr(), block, pg_sys::BUFFER_LOCK_SHARE);
+    let b = Buf::read(rel.as_ptr(), block, Lock::Share);
     // SAFETY: a locked page.
     unsafe { get(b.page()) }
 }
@@ -69,7 +69,7 @@ pub(crate) fn read_stamp(rel: &PgRelation, block: pg_sys::BlockNumber) -> Option
 /// Overwrites block `block`'s stamp, WAL-logged (test helper).
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) fn write_stamp_for_test(rel: &PgRelation, block: pg_sys::BlockNumber, s: Stamp) {
-    let b = Buf::read(rel.as_ptr(), block, pg_sys::BUFFER_LOCK_EXCLUSIVE);
+    let b = Buf::read(rel.as_ptr(), block, Lock::Exclusive);
     // SAFETY: an exclusively locked page, logged whole.
     unsafe {
         super::critical(|| {

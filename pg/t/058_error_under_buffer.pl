@@ -7,13 +7,14 @@
 # (b) a fresh index's first pending append extends it;
 # each with its positive control, the point never attached. After each: the same backend, no TRAP
 # and no restart, the hold-off count 0, a pg_sleep cancelled within 5 s, and, the point detached,
-# the statement succeeds and verify is clean. (pg_postmaster_start_time is checked too, but a
-# crash's restart keeps it: the server log is what shows a restart.)
+# the statement succeeds and verify is clean. (A crash's restart keeps pg_postmaster_start_time:
+# the server log is what shows one.)
 # Temporary indexes, whose local buffers take no content lock (C11):
 # (c) inserts past a flush, a VACUUM and queries; (d) (a)'s and (b)'s ERRORs: the count stays 0
 #     and a cancel is serviced.
-# (e) A Rust raise, caught by `catching`, under the locked metapage (a shared buffer): the count is
-#     as before, and another session can lock the metapage.
+# (e) A Rust raise and (f) a native ERROR, each caught by `catching` under the locked metapage (a
+#     shared buffer; (f) is the cache sweep's case): the count is as before, no TRAP, a cancel is
+#     serviced.
 # Needs an install built with injection points (the point and the test functions): skipped
 # otherwise.
 use strict;
@@ -36,7 +37,6 @@ if ($q->(q{SELECT to_regproc('bitbm25.test_holdoff_count') IS NULL}) eq 't' && !
 	plan skip_all => 'needs an install built with injection points';
 }
 my $point = 'bitbm25-extend-locked';
-my $started = $q->('SELECT pg_postmaster_start_time()');
 
 # A session of its own and its backend's pid.
 sub session {
@@ -108,7 +108,6 @@ sub error_case {
 	($out, $err) = run_in($s, 'SELECT pg_backend_pid()');
 	is($out, $pid, "$name: the same backend answers") or diag($err);
 	$node->poll_query_until('postgres', 'SELECT true');
-	is($q->('SELECT pg_postmaster_start_time()'), $started, "$name: postmaster start time unchanged");
 	ok(!$node->log_contains(qr/TRAP:|terminated by signal|reinitializing/, $log), "$name: no TRAP, no crash, no restart in the server log");
 	($out, $err) = run_in($s, 'SELECT bitbm25.test_holdoff_count()');
 	is($out, '0', "$name: the hold-off count is 0") or diag($err);
@@ -155,28 +154,36 @@ error_case('(b)', 'b', 'append', 0, 1);
 error_case('(d) flush', 'd_flush', 'flush', 1, 1);
 error_case('(d) append', 'd_append', 'append', 1, 1);
 
-# (e) a Rust raise caught by `catching` under the locked metapage, in a transaction that stays
-# open while another session takes the metapage's lock
-{
-	$q->(q{
-		CREATE TABLE e (id int, body text);
-		CREATE INDEX e_idx ON e USING bitbm25 (body);
-		INSERT INTO e SELECT g, 'w' || g % 10 FROM generate_series(1, 10) g;
-	});
+# (e) a Rust raise and (f) Postgres's own ERROR (a read past the index file's end), each caught by
+# `catching` under the locked metapage, in a transaction that stays open meanwhile. (f) is the cache
+# sweep's case: its reads of the metapage and the manifest run under `catching` (cache.rs).
+$q->(q{
+	CREATE TABLE e (id int, body text);
+	CREATE INDEX e_idx ON e USING bitbm25 (body);
+	INSERT INTO e SELECT g, 'w' || g % 10 FROM generate_series(1, 10) g;
+});
+for my $c (['(e)', 'false', qr/^raised under the metapage$/], ['(f)', 'true', qr/could not read block/]) {
+	my ($name, $native, $want) = @$c;
 	my ($s, $pid) = session();
+	my $log = -s $node->logfile;
 	$s->query_safe('BEGIN');
-	my $before = $s->query_safe('SELECT bitbm25.test_holdoff_count()');
-	is($s->query_safe(q{SELECT bitbm25.test_raise_under_buffer('e_idx'::regclass)}), 'raised under the metapage', '(e) the raise is caught');
-	is($s->query_safe('SELECT bitbm25.test_holdoff_count()'), $before, '(e) the hold-off count is as before the call');
+	my ($before) = run_in($s, 'SELECT bitbm25.test_holdoff_count()');
+	my ($out, $err) = run_in($s, "SELECT bitbm25.test_raise_under_buffer('e_idx'::regclass, $native)");
+	like($out, $want, "$name: the error is caught") or diag($err);
+	($out, $err) = run_in($s, 'SELECT bitbm25.test_holdoff_count()');
+	is($out, $before, "$name: the hold-off count is as before the call") or diag($err);
+	$node->poll_query_until('postgres', 'SELECT true');
+	ok(!$node->log_contains(qr/TRAP:|terminated by signal|reinitializing/, $log), "$name: no TRAP, no crash, no restart in the server log");
+	# liveness only: the subtransaction's abort would release a content lock the drop had kept
 	my $timed_out = 0;
-	my ($ret) = $node->psql('postgres', q{INSERT INTO e VALUES (11, 'w1 other')}, timeout => 30, timed_out => \$timed_out);
-	ok(!$timed_out && $ret == 0, '(e) another session locks the metapage (its INSERT appends)');
-	$s->query_safe('COMMIT');
+	my ($ret) = $node->psql('postgres', "INSERT INTO e VALUES (11, 'w1 after $name')", timeout => 30, timed_out => \$timed_out);
+	ok(!$timed_out && $ret == 0, "$name: liveness: another session's INSERT completes while the transaction is open");
+	run_in($s, 'COMMIT');
 	my ($ok, $how) = cancel_serviced($s, $pid);
-	ok($ok, '(e) a cancel is serviced within 5 s') or diag($how);
-	$s->quit;
-	is($q->(q{SELECT count(*) FROM e WHERE body ==> 'w1'}), '2', '(e) both rows are found');
+	ok($ok, "$name: a cancel is serviced within 5 s") or diag($how);
+	eval { $s->quit };
 }
+is($q->(q{SELECT count(*) FROM e WHERE body ==> 'w1'}), '3', '(e), (f): every row is found');
 
 $node->stop;
 done_testing();

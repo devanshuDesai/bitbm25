@@ -24,13 +24,24 @@ pub(crate) struct Buf {
     pub(crate) buf: pg_sys::Buffer,
 }
 
+/// The content lock a `Buf` takes: always one, since its drop releases one.
+#[derive(Clone, Copy)]
+pub(crate) enum Lock {
+    Share,
+    Exclusive,
+}
+
 impl Buf {
-    /// Block `block` of `rel`'s main fork, read and locked (`pg_sys::BUFFER_LOCK_SHARE` or `_EXCLUSIVE`).
-    pub(crate) fn read(rel: pg_sys::Relation, block: pg_sys::BlockNumber, lock: u32) -> Buf {
+    /// Block `block` of `rel`'s main fork, read and locked as `lock` says.
+    pub(crate) fn read(rel: pg_sys::Relation, block: pg_sys::BlockNumber, lock: Lock) -> Buf {
+        let mode = match lock {
+            Lock::Share => pg_sys::BUFFER_LOCK_SHARE,
+            Lock::Exclusive => pg_sys::BUFFER_LOCK_EXCLUSIVE,
+        };
         // SAFETY: a block of an open relation; Postgres errors (not UB) on a block past its end.
         unsafe {
             let buf = pg_sys::ReadBufferExtended(rel, pg_sys::ForkNumber::MAIN_FORKNUM, block, pg_sys::ReadBufferMode::RBM_NORMAL, std::ptr::null_mut());
-            pg_sys::LockBuffer(buf, lock as i32);
+            pg_sys::LockBuffer(buf, mode as i32);
             Buf { buf }
         }
     }

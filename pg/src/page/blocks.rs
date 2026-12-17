@@ -14,7 +14,7 @@ use super::chain::ReadError;
 use super::manifest::Manifest;
 use super::meta::Meta;
 use super::stamp::{self, Kind, Stamp};
-use super::{Buf, BLCKSZ, CAPACITY, DATA_START};
+use super::{Buf, Lock, BLCKSZ, CAPACITY, DATA_START};
 
 /// A walk along one chain (or the pending list), page by page.
 pub(crate) struct Walk {
@@ -65,7 +65,7 @@ impl Walk {
             return Err(ReadError::Shape { why: "more pages walked than the reference declares" });
         }
         check_block(block, self.bound, self.ordinal)?;
-        let b = Buf::read(rel.as_ptr(), block, pg_sys::BUFFER_LOCK_SHARE);
+        let b = Buf::read(rel.as_ptr(), block, Lock::Share);
         // SAFETY: a pinned, share-locked page of BLCKSZ bytes, used only while `b` holds it.
         let page = unsafe { &*b.page().cast::<[u8; BLCKSZ]>() };
         let s = self.check_locked(page, block)?;
