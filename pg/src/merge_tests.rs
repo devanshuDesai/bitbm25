@@ -1087,18 +1087,22 @@ pub(crate) mod tests {
     }
 
     /// F14 (Codex M1): pruning lowers the attempt's base by the bytes it freed of what was live
-    /// before the attempt, and freed caches never credit the attempt.
+    /// before the attempt, and freed caches never credit the attempt; an allocation the attempt
+    /// made before pruning and still holds after it stays counted in the next phase (a base reset
+    /// to the live heap at pruning would drop it).
     #[pg_test]
     fn attempt_scope_prunes_base() {
         let held = vec![1u8; 2 << 20];
         std::hint::black_box(&held);
         let mut scope = crate::measure::AttemptScope::open();
+        let kept = vec![1u8; 4 << 20]; // the attempt's own, live across pruning
+        std::hint::black_box(&kept);
         drop(held); // a cache freed by pruning
         scope.pruned(2 << 20);
         let mine = vec![1u8; 3 << 20];
         std::hint::black_box(&mine);
-        assert!(scope.peak() >= 3 << 20, "the attempt's own 3 MiB: peak {}", scope.peak());
-        drop(mine);
+        assert!(scope.peak() >= 7 << 20, "the attempt's 4 MiB kept across pruning and 3 MiB after: peak {}", scope.peak());
+        drop((mine, kept));
     }
 
     /// F14 (I18): a slot whose file was replaced at its path is counted unlinked, with its bytes.
@@ -1172,5 +1176,25 @@ pub(crate) mod tests {
         };
         assert_eq!(read(&second), (None, 1 << 20), "stopped after its first chunk");
         assert_eq!(read(&|| false), (Some(true), e.chain.bytes), "read whole");
+    }
+
+    /// Codex M1: a shrinking realloc that moves holds both blocks at once, and the peak counts
+    /// them: System reallocates a 64-byte-aligned block by alloc, copy and free, so shrinking one
+    /// from 8 MiB to 4 MiB holds 12 MiB.
+    #[pg_test]
+    fn moving_shrink_counts_overlap() {
+        let scope = crate::measure::AttemptScope::open();
+        let (big, small) = (std::alloc::Layout::from_size_align(8 << 20, 64).unwrap(), std::alloc::Layout::from_size_align(4 << 20, 64).unwrap());
+        // SAFETY: a block of `big` reallocated to `small`'s size and freed with `small`.
+        let (p, q) = unsafe {
+            let p = std::alloc::alloc(big);
+            assert!(!p.is_null());
+            let q = std::alloc::realloc(p, big, small.size());
+            assert!(!q.is_null());
+            std::alloc::dealloc(q, small);
+            (p as usize, q as usize)
+        };
+        assert_ne!(p, q, "the block moved");
+        assert!(scope.peak() >= 12 << 20, "8 MiB and 4 MiB held at once: peak {}", scope.peak());
     }
 }

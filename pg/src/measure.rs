@@ -108,11 +108,13 @@ unsafe impl GlobalAlloc for Counting {
         LIVE.fetch_sub(l.size(), Relaxed);
     }
     /// The new block is counted before the old one is freed (C15): a moving realloc holds both
-    /// at once, and the peak says so.
+    /// at once, and the peak says so. A growing one is so counted always; a shrinking one when it
+    /// moved (Codex M1: System shrinks an over-aligned block by alloc, copy and free), else it
+    /// frees only its tail.
     unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
         let q = unsafe { System.realloc(p, l, size) };
         if !q.is_null() {
-            if size >= l.size() {
+            if size >= l.size() || q != p {
                 grew(size);
                 LIVE.fetch_sub(l.size(), Relaxed);
             } else {
