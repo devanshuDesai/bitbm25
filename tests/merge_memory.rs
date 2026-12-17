@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering:
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bitbm25::oracle;
-use bitbm25::{Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, Merge, Part, Schema, SchemaId, Segment, SegmentInfo, TextValue, Value, MERGE_FIXED};
+use bitbm25::{Analyzer, BuildOptions, Builder, ColumnKind, ColumnSpec, FieldSpec, Merge, Part, RangeFlags, RangeValue, Schema, SchemaId, Segment, SegmentInfo, TextValue, Value, MERGE_FIXED};
 use serde_json::{json, Value as Json};
 
 // ---- the allocator ----
@@ -594,6 +594,33 @@ fn wide_analyzer_texts() -> MCase {
     mcase("wide_analyzer_texts", vec![input(Some(&narrow), 0..400, 59, row).part, input(Some(&narrow), 400..800, 60, row).part], Some(wide))
 }
 
+/// G5 (Codex I3): an integer range array column whose one row holds 100,000 ranges, which the
+/// column keeps `PLAIN`: decoding that row boxes each range.
+fn range_array_row() -> MCase {
+    let mut s = Schema::new(SchemaId { base: 3017, paths: 0 }, vec![plain_field()], vec![ColumnSpec::new(ColumnKind::Range(Box::new(ColumnKind::Int)), true)]);
+    s.order_field = Some(0);
+    let row = |id: u64, r: &mut Rng| {
+        let n = if id == 7 { 100_000 } else { 1 };
+        let range = |e: i64| Value::Range(Box::new(RangeValue { lower: Value::Int(2 * e), upper: Value::Int(2 * e + 1), flags: RangeFlags { lower_inc: true, ..Default::default() } }));
+        let vals: Vec<Value<'static>> = (0..n).map(range).collect();
+        (vec![Some(text(r, 500, "g"))], vec![Value::Multi(vals.into())])
+    };
+    mcase("range_array_row", vec![input(Some(&s), 0..200, 65, row).part, input(Some(&s), 200..400, 66, row).part], Some(s))
+}
+
+/// G5 (Codex I4): 4,001 fields, two with positions, over a small lexicon: E12's position-stream
+/// table (a slot a field) and the position reservations at their widest beside little else.
+fn wide_plain_fields() -> MCase {
+    let mk = |fields: usize, paths: u32| {
+        let mut s = Schema::new(SchemaId { base: 3019, paths }, (0..fields).map(|f| if f < 2 { field() } else { plain_field() }).collect(), vec![]);
+        s.order_field = Some(0);
+        s
+    };
+    let (narrow, wide) = (mk(2, 0), mk(4_001, 1));
+    let row = |_: u64, r: &mut Rng| (vec![Some(text(r, 50, "e")), Some(text(r, 50, "f"))], vec![]);
+    mcase("wide_plain_fields", vec![input(Some(&narrow), 0..100, 69, row).part, input(Some(&narrow), 100..200, 70, row).part], Some(wide))
+}
+
 /// F8: each omission the reviews named, as its own fixture (C19–C22): a site past its charge, or
 /// the uncharged peak past `MERGE_FIXED`, is a violation; the encodings the fixtures claim are
 /// asserted.
@@ -604,14 +631,15 @@ fn omissions_are_charged() {
     let numeric = wide_plain_numeric();
     let dict = dict_keyword_row();
     let index = dict_index();
-    for (c, dict) in [(&numeric, false), (&dict, true), (&index, true)] {
+    let ranges = range_array_row();
+    for (c, dict) in [(&numeric, false), (&dict, true), (&index, true), (&ranges, false)] {
         for p in &c.parts {
             let (tags, is_dict) = oracle::column_encoding(&p.segment, 0).unwrap();
             assert_eq!(is_dict, dict, "{}: the input's encoding {tags:?}", c.name);
             assert!(dict || tags.contains(&oracle::PLAIN_TAG), "{}: PLAIN values {tags:?}", c.name);
         }
     }
-    for c in [numeric, dict, index, wide_analyzer_texts()] {
+    for c in [ranges, numeric, dict, index, wide_analyzer_texts(), wide_plain_fields()] {
         for threads in [1, 4] {
             let r = run(&c, threads, |l| 2 * l, None);
             bad.extend(r.violations.into_iter().map(|v| format!("{} threads {threads}: {v}", c.name)));

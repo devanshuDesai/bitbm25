@@ -2108,9 +2108,9 @@ fn wide_kept(kind: &ColumnKind, vals: usize) -> usize {
 /// statistics and the array NULL bitmap, at the live elements and rows; for a keyword column the
 /// feeds, each dictionary input's live bits and code map, the `PLAIN` inputs' references and the
 /// merged entries (reserved exactly, sorted in place), the merge's heads and the dictionary's
-/// index; and the widest live row decoded whole with its rebuilt keywords (at most the largest
-/// input's values section, `elements_of`), the summary's two kept values and the entries rebuilt
-/// around them.
+/// index; and the widest live row decoded whole, each range element in its own box (G5), with its
+/// rebuilt keywords (at most the largest input's values section, `elements_of`), the summary's two
+/// kept values and the entries rebuilt around them.
 pub(crate) fn merge_column_bound(spec: &ColumnSpec, inputs: &[Option<&ColumnData>], live: usize, kept: &dyn Fn(usize, usize) -> bool, tick: &mut dyn FnMut(usize) -> bool) -> io::Result<u64> {
     let keyword = spec.kind == ColumnKind::Keyword;
     let (mut elements, mut plain, mut widest) = (0usize, 0usize, 0usize);
@@ -2139,10 +2139,12 @@ pub(crate) fn merge_column_bound(spec: &ColumnSpec, inputs: &[Option<&ColumnData
     let vals = inputs.iter().flatten().map(|c| c.vals.len()).max().unwrap_or(0);
     let n = inputs.len();
     let stat = std::mem::size_of::<Stat>();
+    // a decoded range is boxed (`Value::Range`): one box an element of the widest row (G5)
+    let element = std::mem::size_of::<Value>() + if matches!(spec.kind, ColumnKind::Range(_)) { std::mem::size_of::<crate::RangeValue>() } else { 0 };
     let mut b = 4 * (MERGE_BUFFER + std::mem::size_of::<FileSink>() + 256) // the four sinks and their paths
         + (elements.div_ceil(64) + (live + 1).div_ceil(64) + 2) * stat // the plans
         + 8 * live.div_ceil(64) // an array's NULL rows
-        + widest * std::mem::size_of::<Value>() + (widest * payload).min(vals) + 4 * payload // a row, its summary
+        + widest * element + (widest * payload).min(vals) + 4 * payload // a row, its summary
         + wide_kept(&spec.kind, vals); // the summary's kept wide numerics, owned (F8)
     if keyword {
         let dict: usize = inputs.iter().flatten().filter_map(|c| c.code.as_ref().and_then(|k| k.dict)).map(|d| 8 * d.n.div_ceil(64) + 4 * d.n).sum();
