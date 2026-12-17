@@ -750,11 +750,12 @@ fn run(c: &MCase, threads: usize, queue: impl Fn(u64) -> u64, w0: Option<&[u8]>)
     if prep.sites[0] > MERGE_FIXED as i64 {
         v.push(format!("{what}: prepare's uncharged peak {} past MERGE_FIXED", prep.sites[0]));
     }
-    let charges = oracle::estimate_charges(&p);
-    let estimate = p.estimate().unwrap();
     let largest = p.batch_bounds().iter().copied().max().unwrap_or(0);
     let quota = queue(largest);
+    // the quota first: E11 holds it, so the estimate is read of the merge that runs (G5)
     let p = p.queue_bytes(quota);
+    let charges = oracle::estimate_charges(&p);
+    let estimate = p.estimate().unwrap();
     restart();
     GROWS.store(0, Relaxed);
     LARGEST_GROW.store(0, Relaxed);
@@ -796,6 +797,24 @@ fn run(c: &MCase, threads: usize, queue: impl Fn(u64) -> u64, w0: Option<&[u8]>)
     assert!(empty(&d), "{what}: assembly's files removed with it");
     let _ = std::fs::remove_dir_all(&d);
     Run { violations: v, estimate, bound, charges, sites: asm.sites, grows: GROWS.load(Relaxed), largest_grow: LARGEST_GROW.load(Relaxed) }
+}
+
+/// G5 (Codex I4): `run` checks a merge against the estimate of the merge it runs, its quota set
+/// before the estimate and its charges are read (E11 holds the quota).
+#[test]
+fn run_checks_its_own_estimate() {
+    let _g = serial();
+    let c = uniform(400, 2_000);
+    let r = run(&c, 4, |l| 2 * l, None);
+    let d = scratch("own");
+    let p = merge_of(&c, 4).scratch(&d).prepare().unwrap();
+    let largest = p.batch_bounds().iter().copied().max().unwrap_or(0);
+    let p = p.queue_bytes(2 * largest);
+    assert!(2 * largest < 16 << 20, "a quota other than the default: {}", 2 * largest);
+    assert_eq!(r.estimate, p.estimate().unwrap(), "run's estimate is that of the merge it runs");
+    assert_eq!(r.charges, oracle::estimate_charges(&p), "run's charges are those of the merge it runs");
+    drop(p);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Every case at threads 1 and 4, once for the binary (`estimate_covers_each_class` and
