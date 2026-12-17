@@ -41,6 +41,9 @@ thread_local! {
     static EXCLUSIONS: RefCell<HashMap<Key, Exclusion>> = RefCell::new(HashMap::new());
     /// Each index's pending rows as segments (the key's chain id is 0, the pending list's).
     static PENDING: RefCell<HashMap<Key, PendingCache>> = RefCell::new(HashMap::new());
+    /// The slots the inserter's planning put (`put_verified`), by index: dropped when the
+    /// backend stops keeping that index's rejections (`drop_planner_slots`, G4).
+    static PLANNER: RefCell<HashMap<pg_sys::Oid, std::collections::HashSet<Key>>> = RefCell::new(HashMap::new());
 }
 
 /// An index's pending rows as in-memory parts, oldest first and contiguous: one built over the
@@ -520,7 +523,17 @@ pub(crate) fn drop_slot(rel: &PgRelation, incarnation: u64, chain_id: u64) {
 /// Puts `seg`, verified against entry `e`, in its slot (the inserter's planning, which mapped its
 /// file itself: `file` that file's id), and returns its token.
 pub(crate) fn put_verified(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, seg: Segment, file: Option<cache::FileId>) -> u64 {
-    put_slot(slot_key(rel, incarnation, e.chain.chain_id), seg, true, file, cache::segment_path(rel, incarnation, e))
+    let k = slot_key(rel, incarnation, e.chain.chain_id);
+    PLANNER.with(|p| p.borrow_mut().entry(rel.oid()).or_default().insert(k));
+    put_slot(k, seg, true, file, cache::segment_path(rel, incarnation, e))
+}
+
+/// Drops the slots the inserter's planning put for index `oid` (G4: the backend no longer keeps
+/// its rejections, so its planner mappings go with them; a query maps again what it reads).
+pub(crate) fn drop_planner_slots(oid: pg_sys::Oid) {
+    if let Some(keys) = PLANNER.with(|p| p.borrow_mut().remove(&oid)) {
+        SEGMENTS.with(|c| c.borrow_mut().retain(|k, _| !keys.contains(k)));
+    }
 }
 
 /// C18: drops `rel`'s SEGMENTS and EXCLUSIONS slots (at `incarnation`) whose chains `live` no
@@ -532,6 +545,11 @@ pub(crate) fn prune_slots_at(rel: &PgRelation, incarnation: u64, live: &[Segment
     let mine = |k: &Key| (k.0, k.1, k.2) == (l.spcOid.to_u32(), l.dbOid.to_u32(), l.relNumber.to_u32());
     SEGMENTS.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || (k.3 == incarnation && live.contains(&k.4))));
     EXCLUSIONS.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || (k.3 == incarnation && live.contains(&k.4))));
+    PLANNER.with(|p| {
+        if let Some(keys) = p.borrow_mut().get_mut(&rel.oid()) {
+            keys.retain(|k| SEGMENTS.with(|c| c.borrow().contains_key(k)));
+        }
+    });
 }
 
 /// This backend's slot key for chain `id` of `rel` at `incarnation`.

@@ -76,36 +76,36 @@ pub(crate) mod tests {
         // oldest first: one big, then equal ones the plan merges
         let entries = vec![entry(1000, 0, 900_000, false), entry(10, 0, 1_000, false), entry(10, 0, 1_000, false), entry(10, 0, 1_000, false)];
         let all = Groups::all(entries.len());
-        let ins = candidates(&entries, &all, None, 0.5, 0, Who::Inserter);
+        let ins = candidates(&entries, &all, None, 0.5, 0, Who::Inserter, never).unwrap();
         assert!(ins.windows(2).all(|w| w[0].newest >= w[1].newest), "newest first: {ins:?}");
         assert!(ins.iter().any(|r| r.rejected.is_none() && r.members == vec![1, 2, 3]), "{ins:?}");
         // a cap that fits two small ones: a run of two and a singleton
-        let capped = candidates(&entries, &all, Some(2_000), 0.5, 0, Who::Inserter);
+        let capped = candidates(&entries, &all, Some(2_000), 0.5, 0, Who::Inserter, never).unwrap();
         assert!(capped.iter().any(|r| r.rejected == Some(Reason::Singleton)), "{capped:?}");
         // a target of 3 of 4 segments: the newest two only
-        let t = candidates(&entries, &all, None, 0.5, 3, Who::Inserter);
+        let t = candidates(&entries, &all, None, 0.5, 3, Who::Inserter, never).unwrap();
         assert!(t.iter().any(|r| r.rejected.is_none() && r.members == vec![2, 3]), "{t:?}");
         // a target of 4: under it
-        let u = candidates(&entries, &all, None, 0.5, 4, Who::Inserter);
+        let u = candidates(&entries, &all, None, 0.5, 4, Who::Inserter, never).unwrap();
         assert!(u.iter().any(|r| r.rejected == Some(Reason::UnderTarget)), "{u:?}");
         // an exclusion: the inserter reads none
         let mut ex = entries.clone();
         ex[2] = entry(10, 1, 1_000, true);
-        assert!(candidates(&ex, &all, None, 0.5, 0, Who::Inserter).iter().any(|r| r.rejected == Some(Reason::Excluded)));
+        assert!(candidates(&ex, &all, None, 0.5, 0, Who::Inserter, never).unwrap().iter().any(|r| r.rejected == Some(Reason::Excluded)));
         // a barrier splits the run
-        let b = candidates(&entries, &Groups { members: vec![vec![0, 1, 2, 3]], barriers: vec![2] }, None, 0.5, 0, Who::Inserter);
+        let b = candidates(&entries, &Groups { members: vec![vec![0, 1, 2, 3]], barriers: vec![2] }, None, 0.5, 0, Who::Inserter, never).unwrap();
         assert!(b.iter().any(|r| r.rejected == Some(Reason::Barrier) && r.members == vec![2]), "{b:?}");
         assert!(b.iter().all(|r| !(r.members.contains(&1) && r.members.contains(&3))), "no run crosses the barrier: {b:?}");
         // two partition groups whose newest members interleave in the manifest: the inserter's
         // runs are ordered by their newest member across groups, not group by group (I4, F3)
         let six: Vec<SegmentEntry> = (0..6).map(|i| entry(10, 0, 1_000 + i, false)).collect();
         let g = Groups { members: vec![vec![0, 2, 4], vec![1, 3, 5]], barriers: Vec::new() };
-        let both: Vec<Run> = candidates(&six, &g, None, 0.5, 0, Who::Inserter).into_iter().filter(|r| r.rejected.is_none()).collect();
+        let both: Vec<Run> = candidates(&six, &g, None, 0.5, 0, Who::Inserter, never).unwrap().into_iter().filter(|r| r.rejected.is_none()).collect();
         assert!(both.len() >= 2, "a run per group: {both:?}");
         assert_eq!((both[0].group, both[0].newest, both[1].group, both[1].newest), (1, 5, 0, 4), "newest member first, across groups: {both:?}");
         assert!(both.windows(2).all(|w| w[0].newest > w[1].newest), "{both:?}");
         // VACUUM: only runs it acts on, untrimmed
-        let v = candidates(&entries, &all, None, 0.5, 3, Who::Vacuum);
+        let v = candidates(&entries, &all, None, 0.5, 3, Who::Vacuum, never).unwrap();
         assert!(v.iter().all(|r| r.rejected.is_none()));
         assert!(v.iter().any(|r| r.members == vec![1, 2, 3]), "{v:?}");
     }
@@ -171,6 +171,8 @@ pub(crate) mod tests {
         assert_eq!((prepares, admitted.is_none()), (0, true), "refused at the bound, unprepared");
         let oid = open_named("m_idx").oid();
         assert_eq!(REJECTIONS.with(|r| r.borrow().over_count(oid)), refused.len());
+        // the mappings dropped: only a remembered refusal answers without opening a file (G6)
+        crate::view::forget(&open_named("m_idx"));
         let probes = crate::cache::PROBES.load(std::sync::atomic::Ordering::Relaxed);
         let (again, _) = plan_now(budget);
         let Planned::Runs { prepares, runs: runs2, .. } = again else { panic!() };
@@ -220,6 +222,229 @@ pub(crate) mod tests {
             drop(out);
             assert!(peak <= charge, "{name} peaked at {peak}, charged {charge}");
         }
+    }
+
+    /// Entries of a manifest of `n` more segments older than `real`'s, copies of its first entry
+    /// under chain ids no segment has, each a remembered miss of `index` (so a barrier no file is
+    /// opened for), and planning's charge for their manifest at its least encoded size.
+    fn with_missed(index: &pgrx::PgRelation, incarnation: u64, real: &[SegmentEntry], n: usize) -> (Vec<SegmentEntry>, u64) {
+        let mut entries: Vec<SegmentEntry> = (0..n)
+            .map(|k| {
+                let mut e = real[0].clone();
+                e.chain.chain_id = (1 << 40) + k as u64;
+                e
+            })
+            .collect();
+        entries.extend_from_slice(real);
+        REJECTIONS.with(|r| {
+            let mut r = r.borrow_mut();
+            for e in &entries[..n] {
+                r.miss(index.oid(), incarnation, e.chain.chain_id);
+            }
+        });
+        let e = (entries.len() * crate::page::manifest::SEGMENT_BYTES) as u64;
+        (entries, e)
+    }
+
+    /// G1 (Sonnet I1, Codex N1): under partition_by the barriers are kept once, not once a group:
+    /// 32 groups and 10,000 entries whose bounds weren't read plan within K_PLAN (A2) at their
+    /// manifest's least size, each barrier a run of its own once.
+    #[pg_test]
+    fn barriers_kept_once() {
+        Spi::run(
+            "CREATE TABLE gb (id int, tenant int, body text);
+             INSERT INTO gb SELECT i, i % 256, 'w' || (i % 7) || ' t' || i FROM generate_series(1, 12800) i;
+             CREATE INDEX gb_idx ON gb USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 32, max_mutable_segment_size = 67108864)",
+        )
+        .unwrap();
+        let rel = open_named("gb_idx");
+        let meta = meta_of("gb_idx");
+        let desc = crate::descriptor::read_descriptor(&rel, &meta);
+        let real = manifest_of("gb_idx").segments;
+        assert!(real.len() >= 16, "a segment a range: {}", real.len());
+        // every segment mapped by a query, so grouping reads every bound without a limit
+        assert!(Spi::get_one::<i64>("SELECT count(*) FROM gb WHERE body ==> 'w1'").unwrap().unwrap() > 0);
+        let (entries, e) = with_missed(&rel, meta.incarnation, &real, 10_000);
+        let scope = crate::measure::AttemptScope::open();
+        let (p, _) = plan_entries(&rel, &desc, meta.incarnation, &entries, e, 1 << 40, never);
+        let peak = scope.peak() as u64;
+        let Planned::Runs { runs, .. } = p else { panic!("{p:?}") };
+        let barriers = runs.iter().filter(|r| r.rejected == Some(Reason::Barrier)).count();
+        assert_eq!(barriers, 10_000, "a barrier run each, once");
+        assert!(peak <= K_PLAN * e, "planning peaked at {peak}, charged {} ({} entries)", K_PLAN * e, entries.len());
+    }
+
+    /// G5 (A2, Codex I5): planning's collections are reserved exactly, so K_PLAN covers them at
+    /// any count: 10,000 entries no run of which is a candidate (each past the cap) plan within
+    /// it at their manifest's least size.
+    #[pg_test]
+    fn planning_collections_charged() {
+        segments_in("pc", 2, 20);
+        let rel = open_named("pc_idx");
+        let meta = meta_of("pc_idx");
+        let desc = crate::descriptor::read_descriptor(&rel, &meta);
+        let real = manifest_of("pc_idx").segments;
+        // copies past the cap, none a miss: each a singleton over the cap
+        let entries: Vec<SegmentEntry> = (0..10_000u64)
+            .map(|k| {
+                let mut e = real[0].clone();
+                e.chain.chain_id = (1 << 41) + k;
+                e.chain.bytes = 1 << 40;
+                e
+            })
+            .chain(real.iter().cloned())
+            .collect();
+        let e = (entries.len() * crate::page::manifest::SEGMENT_BYTES) as u64;
+        let scope = crate::measure::AttemptScope::open();
+        let (p, _) = plan_entries(&rel, &desc, meta.incarnation, &entries, e, 1 << 40, never);
+        let peak = scope.peak() as u64;
+        let Planned::Runs { runs, .. } = p else { panic!("{p:?}") };
+        assert!(runs.iter().filter(|r| r.rejected == Some(Reason::OverCap)).count() >= 10_000, "{}", runs.len());
+        assert!(peak <= K_PLAN * e, "planning peaked at {peak}, charged {} ({} entries)", K_PLAN * e, entries.len());
+    }
+
+    /// G2 (Codex N2): under partition_by, an entry the examination's limit refuses (9 MiB at a
+    /// 4 MiB cap, so 8 MiB examined at most) is a barrier remembered for the next attempt; the
+    /// affordable pair in front of it in the same range is selected.
+    #[pg_test]
+    fn oversized_entry_barrier() {
+        Spi::run(
+            "CREATE TABLE ob (id serial, tenant int, body text);
+             INSERT INTO ob (tenant, body) SELECT i % 64, 'w' || (i % 7) || ' t' || i FROM generate_series(1, 6400) i;
+             CREATE INDEX ob_idx ON ob USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', max_mutable_segment_size = 67108864, max_merged_segment_size = 4096)",
+        )
+        .unwrap();
+        Spi::run("INSERT INTO ob (tenant, body) SELECT 0, bitbm25.test_entropy_text(i, 1024) FROM generate_series(1, 9600) i").unwrap();
+        flush_all("ob_idx");
+        for s in 0..2 {
+            Spi::run(&format!("INSERT INTO ob (tenant, body) SELECT 0, bitbm25.test_entropy_text({s} * 100000 + 20000 + i, 1024) FROM generate_series(1, 900) i")).unwrap();
+            flush_all("ob_idx");
+        }
+        let m = manifest_of("ob_idx");
+        let n = m.segments.len();
+        let (big, pair) = (&m.segments[n - 3], &m.segments[n - 2..]);
+        assert!(big.chain.bytes > 8 << 20, "past twice the cap: {}", big.chain.bytes);
+        assert!(pair.iter().all(|e| e.chain.bytes < 3 << 19), "{:?}", pair.iter().map(|e| e.chain.bytes).collect::<Vec<_>>());
+        let rel = open_named("ob_idx");
+        crate::view::forget(&rel);
+        let (p, prepared) = plan_of("ob_idx", 1 << 40);
+        let Planned::Runs { runs, admitted: Some((k, _)), .. } = p else { panic!("the pair in front was not selected: {p:?}") };
+        assert_eq!(runs[k].members, vec![n - 2, n - 1]);
+        assert!(prepared.is_some());
+        let inc = meta_of("ob_idx").incarnation;
+        assert!(REJECTIONS.with(|r| r.borrow().missed(rel.oid(), inc, big.chain.chain_id)), "the oversized entry remembered");
+    }
+
+    /// G3 (Codex N3): a remembered refusal is asked again exactly as a fresh decision: under
+    /// partition_by (grouping maps a run's inputs before its remembered refusal is asked), a run
+    /// refused, its mappings dropped, and the budget then raised to exactly its need is admitted.
+    #[pg_test]
+    fn remembered_admission_matches_fresh() {
+        interleaved("ra", 6);
+        let rel = open_named("ra_idx");
+        crate::view::forget(&rel);
+        let (p, _) = plan_of("ra_idx", 1 << 40);
+        let Planned::Runs { runs, admitted: Some((k, a)), .. } = p else { panic!("{p:?}") };
+        let members = runs[k].members.clone();
+        let need = a.check(manifest_bytes_of("ra_idx")).unwrap();
+        crate::view::forget(&rel);
+        let (p, _) = plan_of("ra_idx", need + FIXED_BYTES - 1);
+        let Planned::Runs { runs, .. } = p else { panic!("{p:?}") };
+        assert!(runs.iter().any(|r| r.members == members && r.rejected == Some(Reason::OverBudget)), "refused a byte short: {runs:?}");
+        crate::view::forget(&rel);
+        let (p, _) = plan_of("ra_idx", need + FIXED_BYTES);
+        let Planned::Runs { runs, admitted, .. } = p else { panic!("{p:?}") };
+        let got = admitted.map(|(k, _)| runs[k].members.clone());
+        assert_eq!(got, Some(members), "admitted at exactly its need: {runs:?}");
+    }
+
+    /// G4 (Codex N4): the mappings an index's planning opened go with its rejections when a ninth
+    /// index is planned in the backend.
+    #[pg_test]
+    fn planner_slots_follow_eviction() {
+        let names: Vec<String> = (0..9).map(|k| format!("ev{k}")).collect();
+        for t in &names {
+            segments_in(t, 2, 20);
+        }
+        for t in &names {
+            let idx = format!("{t}_idx");
+            crate::view::forget(&open_named(&idx));
+            let (p, prepared) = plan_of(&idx, 1 << 40);
+            assert!(matches!(p, Planned::Runs { admitted: Some(_), .. }), "{p:?}");
+            drop(prepared);
+        }
+        let slots = |idx: &str| {
+            let rel = open_named(idx);
+            let inc = meta_of(idx).incarnation;
+            manifest_of(idx).segments.iter().filter(|e| crate::view::slot_state(&rel, inc, e.chain.chain_id).is_some()).count()
+        };
+        assert_eq!(slots("ev0_idx"), 0, "the evicted index's planner mappings");
+        assert_eq!(slots("ev8_idx"), 2, "the newest index keeps its own");
+    }
+
+    /// G6 (Codex I7): a run refused at the engine's lower bound has paid for the bound's read of
+    /// its inputs' term dictionaries: the examination counts each refused run's bytes twice (its
+    /// checksums, then the read).
+    #[pg_test]
+    fn bound_read_charged() {
+        segments_in("br", 3, 200);
+        let rel = open_named("br_idx");
+        crate::view::forget(&rel);
+        let budget = planning_floor("br_idx") + headers("br_idx") + 1024;
+        let (p, _) = plan_of("br_idx", budget);
+        let Planned::Runs { runs, examined, .. } = p else { panic!("{p:?}") };
+        let refused: u64 = runs.iter().filter(|r| r.rejected == Some(Reason::OverBudget)).map(|r| r.bytes).sum();
+        assert!(refused > 0, "{runs:?}");
+        assert_eq!(examined, 2 * refused, "checksums and the bound's read, each refused run's bytes");
+    }
+
+    /// G8 (Codex N5): `test_merge_run` merges no input with an exclusion (it would publish the
+    /// excluded rows): it refuses, and the index is as it was.
+    #[pg_test]
+    fn test_merge_run_refuses_excluded() {
+        segments(2, 20);
+        let dead: HashSet<u64> = row_ids("m", "id <= 3").into_iter().collect();
+        bulk_delete("m_idx", &dead);
+        let m = manifest_of("m_idx");
+        assert!(m.segments[0].exclusion.is_some());
+        let ids: Vec<String> = m.segments.iter().map(|e| e.chain.chain_id.to_string()).collect();
+        let q = format!("SELECT outcome FROM bitbm25.test_merge_run('m_idx'::regclass, ARRAY[{}]::int8[], false, 1::int8 << 40, 1::int8 << 30)", ids.join(","));
+        let r = crate::diag::catching(|| Spi::get_one::<String>(&q).unwrap().unwrap());
+        assert!(r.as_ref().is_err_and(|e| e.contains("exclusion")), "{r:?}");
+        let after = manifest_of("m_idx");
+        assert_eq!((after.segments.len(), after.segments[0].exclusion.is_some()), (2, true));
+    }
+
+    /// G8 (Codex N6): `test_merge_run` admits under its budget before it opens a mapping or
+    /// prepares: at a budget of one byte, nothing is opened and its heap barely moves.
+    #[pg_test]
+    fn test_merge_run_admits_first() {
+        Spi::run("CREATE TABLE wa (id serial, body text, doc jsonb); CREATE INDEX wa_idx ON wa USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        for s in 0..2 {
+            Spi::run(&format!("INSERT INTO wa (body) SELECT 'w' || (i % 7) || ' s{s} r' || i FROM generate_series(1, 2000) i")).unwrap();
+            flush_all("wa_idx");
+        }
+        Spi::run("SELECT bitbm25.test_widen_paths('wa_idx'::regclass, 1000)").unwrap();
+        crate::view::forget(&open_named("wa_idx"));
+        let ids: Vec<String> = manifest_of("wa_idx").segments.iter().map(|e| e.chain.chain_id.to_string()).collect();
+        let before = probes();
+        let r = Spi::get_two::<String, i64>(&format!("SELECT outcome, heap_peak FROM bitbm25.test_merge_run('wa_idx'::regclass, ARRAY[{}]::int8[], false, 1, 1::int8 << 30)", ids.join(","))).unwrap();
+        let (outcome, peak) = (r.0.unwrap(), r.1.unwrap() as u64);
+        assert_eq!(outcome, "no_run");
+        assert_eq!(probes(), before, "nothing opened");
+        assert!(peak < 1 << 20, "heap peak {peak}: prepared before it was admitted");
+    }
+
+    /// G8 (Codex M3): past the 64 new mappings an attempt may open, `test_merge_run` refuses with
+    /// an error that says so (it panicked, naming a missing file).
+    #[pg_test]
+    fn test_merge_run_past_map_limit() {
+        many_segments("ml", 65);
+        crate::view::forget(&open_named("ml_idx"));
+        let ids: Vec<String> = manifest_of("ml_idx").segments.iter().map(|e| e.chain.chain_id.to_string()).collect();
+        let q = format!("SELECT outcome FROM bitbm25.test_merge_run('ml_idx'::regclass, ARRAY[{}]::int8[], false, 1::int8 << 40, 1::int8 << 30)", ids.join(","));
+        let r = crate::diag::catching(|| Spi::get_one::<String>(&q).unwrap().unwrap());
+        assert!(r.as_ref().is_err_and(|e| e.contains("64 new mappings")), "{r:?}");
     }
 
     /// The prepared path merges an admitted run: one segment in place of its inputs, every row
@@ -587,7 +812,7 @@ pub(crate) mod tests {
         let meta = meta_of("d_idx");
         let scope = crate::measure::AttemptScope::open();
         let entries = crate::page::manifest::read_manifest(&rel, &meta).segments;
-        let runs = candidates(&entries, &Groups::all(entries.len()), Some(1 << 30), 0.5, 0, Who::Inserter);
+        let runs = candidates(&entries, &Groups::all(entries.len()), Some(1 << 30), 0.5, 0, Who::Inserter, never).unwrap();
         let peak = scope.peak() as u64;
         std::hint::black_box((&entries, &runs));
         let charge = (K_READ + K_PLAN) * meta.manifest.bytes;
@@ -747,7 +972,7 @@ pub(crate) mod tests {
         let rel = open_named("op_idx");
         let meta = meta_of("op_idx");
         let desc = crate::descriptor::read_descriptor(&rel, &meta);
-        let runs = candidates(&m.segments, &Groups::all(66), Some(kb * 1024), 0.5, 0, Who::Inserter);
+        let runs = candidates(&m.segments, &Groups::all(66), Some(kb * 1024), 0.5, 0, Who::Inserter, never).unwrap();
         let open: Vec<&Run> = runs.iter().filter(|r| r.rejected.is_none()).collect();
         assert_eq!(open.len(), 33, "{runs:?}");
         assert!(open.iter().all(|r| r.members.len() == 2));
@@ -1028,31 +1253,56 @@ pub(crate) mod tests {
         assert!(looked as u64 * 2 <= examine_budget(cap) / (cap / 3), "each refusal paid its examination");
     }
 
-    /// F2: the bridge's output buffer is charged: on the wide case (1,000 new paths over two small
-    /// segments) `test_merge_run`'s measured heap peak stays within its estimate and FIXED_BYTES.
+    /// The wide case of `wide_schema_over_budget`: `t` with two 2,000-row segments, then 1,000
+    /// new paths; its segments' chain ids.
+    fn wide_case(t: &str) -> String {
+        Spi::run(&format!("CREATE TABLE {t} (id serial, body text, doc jsonb); CREATE INDEX {t}_idx ON {t} USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864)")).unwrap();
+        for s in 0..2 {
+            Spi::run(&format!("INSERT INTO {t} (body) SELECT 'w' || (i % 7) || ' s{s} r' || i FROM generate_series(1, 2000) i")).unwrap();
+            flush_all(&format!("{t}_idx"));
+        }
+        Spi::run(&format!("SELECT bitbm25.test_widen_paths('{t}_idx'::regclass, 1000)")).unwrap();
+        manifest_of(&format!("{t}_idx")).segments.iter().map(|e| e.chain.chain_id.to_string()).collect::<Vec<_>>().join(",")
+    }
+
+    /// `test_merge_run` of `t`'s segments `ids` under `budget` and `cap`: its outcome, estimate and
+    /// heap peak.
+    fn wide_run(t: &str, ids: &str, budget: u64, cap: u64) -> (String, u64, u64) {
+        let r = Spi::get_three::<String, i64, i64>(&format!("SELECT outcome, estimate, heap_peak FROM bitbm25.test_merge_run('{t}_idx'::regclass, ARRAY[{ids}]::int8[], false, {budget}, {cap})")).unwrap();
+        (r.0.unwrap(), r.1.unwrap() as u64, r.2.unwrap() as u64)
+    }
+
+    /// F2, Sonnet I2: the bridge's output buffer is charged, and the run's measured heap peak
+    /// stays within its estimate and FIXED_BYTES on the wide case (1,000 new paths over two small
+    /// segments), at an output limit just above the real output, so the bridge's term leaves
+    /// little slack; the same run admitted without the engine's term passes that bound (a
+    /// negative control: the check fails for an undercharge). Each step on a copy of the case.
     #[pg_test]
     fn wide_schema_over_budget() {
-        Spi::run("CREATE TABLE ws (id serial, body text, doc jsonb); CREATE INDEX ws_idx ON ws USING bitbm25 (body, doc) WITH (max_mutable_segment_size = 67108864)").unwrap();
-        for s in 0..2 {
-            Spi::run(&format!("INSERT INTO ws (body) SELECT 'w' || (i % 7) || ' s{s} r' || i FROM generate_series(1, 2000) i")).unwrap();
-            flush_all("ws_idx");
-        }
-        Spi::run("SELECT bitbm25.test_widen_paths('ws_idx'::regclass, 1000)").unwrap();
-        let ids: Vec<String> = manifest_of("ws_idx").segments.iter().map(|e| e.chain.chain_id.to_string()).collect();
-        // the output limit: this index's insert cap, 4 × its 64 MiB flush threshold
-        let cap: u64 = 256 << 20;
-        let run = |budget: u64| {
-            let r = Spi::get_three::<String, i64, i64>(&format!("SELECT outcome, chain_ids_taken, estimate FROM bitbm25.test_merge_run('ws_idx'::regclass, ARRAY[{}]::int8[], false, {budget}, {cap})", ids.join(","))).unwrap();
-            (r.0.unwrap(), r.1.unwrap(), r.2.unwrap() as u64)
-        };
-        let (o, taken, estimate) = run(1);
-        assert_eq!((o.as_str(), taken), ("no_run", 0));
-        assert!(estimate > cap, "the bridge's buffer (the cap) is in it: {estimate}");
-        assert_eq!(run(estimate + FIXED_BYTES - 1).0, "no_run");
-        let r = Spi::get_three::<String, i64, i64>(&format!("SELECT outcome, estimate, heap_peak FROM bitbm25.test_merge_run('ws_idx'::regclass, ARRAY[{}]::int8[], false, {}, {cap})", ids.join(","), estimate + FIXED_BYTES)).unwrap();
-        let (outcome, admitted, peak) = (r.0.unwrap(), r.1.unwrap() as u64, r.2.unwrap() as u64);
-        assert_eq!((outcome.as_str(), admitted), ("merged", estimate));
+        // the real output's size, merged under the insert cap (4 × the 64 MiB flush threshold)
+        let ids = wide_case("ws0");
+        assert_eq!(wide_run("ws0", &ids, 1 << 40, 256 << 20).0, "merged");
+        let out = manifest_of("ws0_idx").segments[0].chain.bytes;
+        let cap = (out + out / 16).next_multiple_of(1 << 16);
+        // the estimate at that limit, the bridge's buffer (the cap) in it
+        let ids = wide_case("ws1");
+        let (o, estimate, _) = wide_run("ws1", &ids, 1 << 40, cap);
+        assert_eq!(o, "merged");
+        assert!(estimate > cap && cap < 64 << 20, "estimate {estimate}, cap {cap}");
+        // a byte short refused; exactly admitted, merged within it
+        let ids = wide_case("ws2");
+        assert_eq!(wide_run("ws2", &ids, estimate + FIXED_BYTES - 1, cap).0, "no_run");
+        let (o, admitted, peak) = wide_run("ws2", &ids, estimate + FIXED_BYTES, cap);
+        assert_eq!((o.as_str(), admitted), ("merged", estimate));
         assert!(peak <= estimate + FIXED_BYTES, "heap peak {peak} past the estimate {estimate} + FIXED_BYTES");
+        // the negative control: admitted without the engine's term, the run's peak passes the
+        // bound (at the insert cap's 256 MiB bridge it did not: Sonnet I2)
+        let ids = wide_case("ws3");
+        DROP_TERM.with(|d| d.set(Some("engine")));
+        let (o, short, peak) = wide_run("ws3", &ids, 1 << 40, cap);
+        DROP_TERM.with(|d| d.set(None));
+        assert!(o == "merged" && short < estimate, "{o} {short}");
+        assert!(peak > short + FIXED_BYTES, "without the engine's term the peak {peak} still fits {short} + FIXED_BYTES: the check can't fail");
     }
 
     /// F7: a checksum the stop cut short is never taken for verified: planning returns
@@ -1075,10 +1325,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// F11: planning polls its stop every 64 manifest entries and every 64 candidates, before
-    /// any probe: over 100 entries (every one a remembered miss, so a barrier and a candidate of
-    /// its own), a stop that says stop at its second call is asked once in grouping (entry 63)
-    /// and once in the candidates (run 63), and ends the plan as Interrupted with no file opened.
+    /// F11, G7: planning polls its stop every 64 units of its work, across grouping, the
+    /// candidates, their keys and the runs, before any probe: over 100 entries (every one a
+    /// remembered miss, so a barrier and a run of its own), a stop that says stop at its second
+    /// call is asked once in grouping (entry 63) and once in the candidates (their 28th barrier),
+    /// and ends the plan as Interrupted with no file opened.
     #[pg_test]
     fn planning_polls_entries() {
         many_segments("pp", 100);
@@ -1101,6 +1352,25 @@ pub(crate) mod tests {
         assert!(matches!(p, Planned::Interrupted), "{p:?}");
         assert_eq!(CALLS.with(|c| c.get()), 2);
         assert_eq!(probes(), before);
+        // G7 (Codex I10): no more than 64 units of planning's work between two of its stop's
+        // calls, or after the last: grouping, the candidates, their keys and the runs alike
+        thread_local! {
+            static LAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+            static GAP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        fn gaps() -> bool {
+            let now = PLAN_WORK.with(|w| w.get());
+            GAP.with(|g| g.set(g.get().max(now - LAST.with(|l| l.get()))));
+            LAST.with(|l| l.set(now));
+            false
+        }
+        LAST.with(|l| l.set(PLAN_WORK.with(|w| w.get())));
+        GAP.with(|g| g.set(0));
+        let (p, _) = plan(&rel, &desc, &meta, 1 << 40, gaps);
+        assert!(matches!(p, Planned::Runs { .. }), "{p:?}");
+        gaps();
+        let gap = GAP.with(|g| g.get());
+        assert!(gap <= 64, "{gap} units of planning's work between two stop calls");
     }
 
     /// F12: the output past its limit is `output_over_cap` by its refusal id; a run whose output

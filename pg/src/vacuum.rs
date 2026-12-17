@@ -213,7 +213,7 @@ fn merge_all(index: &PgRelation) {
         };
         let mut count = view.entries.len();
         let mut merged = false;
-        for run in candidates(&view.entries, &merge_groups(&view), cap, threshold, target, Who::Vacuum) {
+        for run in candidates(&view.entries, &merge_groups(&view), cap, threshold, target, Who::Vacuum, || false).expect("asked never to stop") {
             // keep `target` segments: VACUUM trims each run at its own count, which its merges lower
             let Ok(members) = trim(&run.members, run.live, count, target) else { continue };
             let inputs: Vec<MergeInput> = members.iter().map(|&i| MergeInput::of(&view.entries[i])).collect();
