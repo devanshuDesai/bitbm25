@@ -804,6 +804,48 @@ pub(crate) fn queued(q: u64) {
     QUEUED_PEAK.fetch_max(q, Relaxed);
 }
 
+/// Workers waiting on the byte quota now (inside `acquire`'s wait).
+pub static QUOTA_WAITING: AtomicUsize = AtomicUsize::new(0);
+/// The bytes of batch bounds a prepared merge's queue still held reserved when it ended (F10:
+/// 0 once every reservation is released through its owner).
+pub static QUEUE_LEFT: AtomicU64 = AtomicU64::new(0);
+/// The worker whose start fails (`usize::MAX`: none), and the batch whose append panics.
+static FAIL_SPAWN: AtomicUsize = AtomicUsize::new(usize::MAX);
+static PANIC_APPEND: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Worker `k`'s start fails from now (None: none), once a worker waits on the quota (F10).
+pub fn fail_spawn(k: Option<usize>) {
+    FAIL_SPAWN.store(k.unwrap_or(usize::MAX), Relaxed);
+}
+
+/// The append of batch `b` panics from now (None: none), once a worker waits on the quota.
+pub fn panic_in_append(b: Option<usize>) {
+    PANIC_APPEND.store(b.unwrap_or(usize::MAX), Relaxed);
+}
+
+/// Waits (at most 10 s) until a worker waits on the quota, so the failure finds one waiting.
+fn until_waiting() {
+    let t = std::time::Instant::now();
+    while QUOTA_WAITING.load(Relaxed) == 0 && t.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+pub(crate) fn spawn_fails(k: usize) -> bool {
+    let hit = FAIL_SPAWN.load(Relaxed) == k;
+    if hit {
+        until_waiting();
+    }
+    hit
+}
+
+pub(crate) fn append_panics(b: usize) {
+    if PANIC_APPEND.load(Relaxed) == b {
+        until_waiting();
+        panic!("injected panic in the append of batch {b}");
+    }
+}
+
 /// Counts a worker while it lives.
 pub(crate) struct WorkerCount;
 

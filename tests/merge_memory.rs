@@ -97,6 +97,8 @@ fn serial() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     bitbm25::negative::clear();
+    oracle::fail_spawn(None);
+    oracle::panic_in_append(None);
     oracle::set_quota_mutant(false);
     oracle::set_overrun_batch(None);
     oracle::clear_holds();
@@ -1113,6 +1115,110 @@ fn cancel_while_workers_busy() {
     oracle::clear_holds();
     // then the time: two timed receives (10 ms each) plus slack, the best of three
     assert!(best <= std::time::Duration::from_millis(20), "cancelled {best:?} after the stop turned true");
+}
+
+/// `p.assemble()` on another thread, under a 10 s watchdog: its error's text, a panic's message
+/// as `panic: ..`, or None if it never ended.
+fn assemble_watched(p: bitbm25::PreparedMerge) -> Option<Result<(), String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.assemble().map(drop)));
+        let r = match r {
+            Ok(r) => r.map_err(|e| e.to_string()),
+            Err(p) => Err(format!("panic: {}", p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default())),
+        };
+        let _ = tx.send(r);
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(10)).ok()
+}
+
+/// F10 (I9): the host unwinds, or fails to start a worker, while another worker waits on the
+/// byte quota (a quota of 0: every batch past the next to append waits): the stop is set and
+/// the waiters woken on the way out, so every worker joins and the merge ends.
+#[test]
+fn host_unwind_joins_workers() {
+    let _g = serial();
+    let c = uniform(4_000, 20_000);
+    let mut bad = Vec::new();
+    for case in ["a panic in append", "a worker that fails to start"] {
+        let d = scratch(&format!("unwind-{}", bad.len()));
+        oracle::QUOTA_WAITING.store(0, Relaxed);
+        let p = merge_of(&c, 4).scratch(&d).prepare().unwrap().queue_bytes(0);
+        assert!(p.batch_bounds().len() >= 5, "several batches");
+        if case == "a panic in append" {
+            oracle::panic_in_append(Some(0));
+        } else {
+            oracle::fail_spawn(Some(1));
+        }
+        let r = assemble_watched(p);
+        oracle::panic_in_append(None);
+        oracle::fail_spawn(None);
+        let Some(r) = r else {
+            bad.push(format!("{case}: the merge never ended (a worker left waiting on the quota)"));
+            continue;
+        };
+        match r {
+            Err(e) if e.contains("injected") => {}
+            other => bad.push(format!("{case}: {other:?}")),
+        }
+        if oracle::WORKERS.load(Relaxed) != 0 || !empty(&d) {
+            bad.push(format!("{case}: {} workers left, scratch empty {}", oracle::WORKERS.load(Relaxed), empty(&d)));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// F10 (I9): a cancel while three workers wait on the quota itself (the fourth held before its
+/// own) wakes them: `Interrupted`, every worker joined.
+#[test]
+fn cancel_during_quota_wait() {
+    let _g = serial();
+    let c = uniform(4_000, 20_000);
+    LATCH.reset();
+    oracle::clear_holds();
+    oracle::hold_batch(0, &LATCH);
+    oracle::QUOTA_WAITING.store(0, Relaxed);
+    static STOP: AtomicBool = AtomicBool::new(false);
+    STOP.store(false, Relaxed);
+    let d = scratch("quotawait");
+    let p = merge_of(&c, 4).scratch(&d).interrupt(|| STOP.load(Relaxed)).prepare().unwrap().queue_bytes(0);
+    let stopper = std::thread::spawn(|| {
+        let t = std::time::Instant::now();
+        while oracle::QUOTA_WAITING.load(Relaxed) < 3 && t.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let waiting = oracle::QUOTA_WAITING.load(Relaxed);
+        STOP.store(true, Relaxed);
+        waiting
+    });
+    let r = assemble_watched(p);
+    assert_eq!(stopper.join().unwrap(), 3, "three workers waited on the quota");
+    oracle::clear_holds();
+    let e = r.expect("the merge ended").err().expect("cancelled");
+    assert!(e.contains("interrupted"), "{e}");
+    assert_eq!(oracle::WORKERS.load(Relaxed), 0, "every worker joined");
+    assert!(empty(&d));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// F10 (I9): an error after a batch took its quota (an encoder past its bound) ends the merge
+/// with every reservation released through its owner: the queue holds none at its end.
+#[test]
+fn error_after_acquisition_releases() {
+    let _g = serial();
+    let c = uniform(4_000, 20_000);
+    let d = scratch("afteracq");
+    oracle::set_overrun_batch(Some(2));
+    let p = merge_of(&c, 4).scratch(&d).prepare().unwrap();
+    oracle::set_overrun_batch(None);
+    oracle::QUEUE_LEFT.store(u64::MAX, Relaxed);
+    let e = p.assemble().err().expect("refused");
+    assert_eq!(refusal(&e), Some("merge-batch-bound"), "{e}");
+    assert_eq!(oracle::WORKERS.load(Relaxed), 0);
+    assert_eq!(oracle::QUEUE_LEFT.load(Relaxed), 0, "reservations left in the queue at its end");
+    assert!(empty(&d));
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]

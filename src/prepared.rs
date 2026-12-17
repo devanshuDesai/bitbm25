@@ -621,7 +621,7 @@ impl PreparedMerge {
         let runs = (s.n_max.div_ceil(TICK) + s.keys.len() + 1) as u64;
         let share = s.longest as u64 + 24 * s.n_max as u64 + 8 * s.p_max as u64 + 32 * runs + 8 * n;
         let e10 = threads.checked_mul(share)?;
-        let slots = s.batches.len() as u64 * std::mem::size_of::<Option<io::Result<seg::Encoded>>>() as u64;
+        let slots = s.batches.len() as u64 * std::mem::size_of::<Option<(Reserved<'static>, seg::Encoded)>>() as u64;
         let e11 = if self.threads == 1 { largest } else { self.queue_bytes.checked_add(largest)?.checked_add(slots)? };
         let sections = seg::sections_of(&s.fields, s.shape.nc);
         let e12 = s.lex_bytes as u64
@@ -1194,10 +1194,66 @@ fn assemble(segs: &[SegView], s: &Sizing, threads: usize, dir: &std::path::Path,
 /// Appends batch `b`, recording it for the tests (`oracle::take_batches`).
 fn append(asm: &mut seg::Assembler, b: usize, e: &seg::Encoded, s: &Sizing) -> io::Result<()> {
     #[cfg(feature = "oracle")]
+    crate::oracle::append_panics(b);
+    #[cfg(feature = "oracle")]
     crate::oracle::record_batch(e.first_name(), e.bytes(), s.bounds[b]);
     let _ = (b, s);
     asm.append_checked(e)
 }
+
+type Queue = (std::sync::Mutex<QueueState>, std::sync::Condvar);
+
+fn lock(queue: &Queue) -> std::sync::MutexGuard<'_, QueueState> {
+    // nothing panics holding it; a poisoned lock's state is still whole
+    queue.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The merge's stop, on the way out of the workers' scope however it is left (F10): the atomic
+/// first (workers poll it), then the quota's flag and its waiters, then the fixtures' holds. A
+/// host unwind (a panic in `append`, a failed worker start) can't leave a worker waiting.
+struct StopOnExit<'a> {
+    flag: &'a AtomicBool,
+    queue: &'a Queue,
+}
+
+impl Drop for StopOnExit<'_> {
+    fn drop(&mut self) {
+        self.flag.store(true, Relaxed);
+        lock(self.queue).stop = true;
+        self.queue.1.notify_all();
+        #[cfg(feature = "oracle")]
+        crate::oracle::wake_holds();
+    }
+}
+
+/// A batch's share of the quota, released by its owner (F10): `append` releases it as the batch
+/// goes in; dropped anywhere else (an error, a cancel, an unwind) it is released all the same.
+struct Reserved<'a> {
+    queue: &'a Queue,
+    bound: u64,
+}
+
+impl Reserved<'_> {
+    /// Released as batch `at` is appended: the next to append moves on under the same hold.
+    fn appended(self, at: usize) {
+        let mut q = lock(self.queue);
+        q.queued -= self.bound;
+        q.appended = at + 1;
+        drop(q);
+        self.queue.1.notify_all();
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        lock(self.queue).queued -= self.bound;
+        self.queue.1.notify_all();
+    }
+}
+
+/// A worker's finished batch, with its reservation.
+type Done<'a> = (usize, Reserved<'a>, std::thread::Result<io::Result<seg::Encoded>>);
 
 /// Workers encode batches under the byte quota; this thread appends them in order, calling the
 /// host's stop on every timed receive (10 ms) and every batch (R7, I29).
@@ -1205,25 +1261,28 @@ fn append(asm: &mut seg::Assembler, b: usize, e: &seg::Encoded, s: &Sizing) -> i
 fn parallel(segs: &[SegView], s: &Sizing, threads: usize, queue_bytes: u64, new_of: &[Vec<u32>], enc: &seg::Encoder, asm: &mut seg::Assembler, stop: &dyn Fn() -> bool) -> io::Result<()> {
     let nb = s.batches.len();
     let flag = AtomicBool::new(false);
-    let queue = (std::sync::Mutex::new(QueueState { next: 0, appended: 0, queued: 0, stop: false, workers: 0 }), std::sync::Condvar::new());
+    let queue: Queue = (std::sync::Mutex::new(QueueState { next: 0, appended: 0, queued: 0, stop: false, workers: 0 }), std::sync::Condvar::new());
     let mut panicked = None;
     let done = std::thread::scope(|scope| {
-        let (send, recv) = std::sync::mpsc::channel::<(usize, std::thread::Result<io::Result<seg::Encoded>>)>();
-        for _ in 0..threads.min(nb) {
+        // set before the first worker starts: whatever ends this scope stops the merge
+        let _stop = StopOnExit { flag: &flag, queue: &queue };
+        let (send, recv) = std::sync::mpsc::channel::<Done>();
+        let mut done = Ok(());
+        for k in 0..threads.min(nb) {
             let (send, flag, queue, new_of, enc) = (send.clone(), &flag, &queue, new_of, enc);
-            scope.spawn(move || {
+            let work = move || {
                 #[cfg(feature = "oracle")]
                 let _w = crate::oracle::WorkerCount::enter();
                 let mut w = match Worker::new(segs, s) {
                     Ok(w) => w,
                     Err(e) => {
-                        let _ = send.send((usize::MAX, Ok(Err(e))));
+                        let _ = send.send((usize::MAX, Reserved { queue, bound: 0 }, Ok(Err(e))));
                         return;
                     }
                 };
                 loop {
                     let b = {
-                        let mut q = queue.0.lock().expect("no one panics holding it");
+                        let mut q = lock(queue);
                         if q.stop || q.next >= nb {
                             return;
                         }
@@ -1235,24 +1294,32 @@ fn parallel(segs: &[SegView], s: &Sizing, threads: usize, queue_bytes: u64, new_
                     if !crate::oracle::hold_point(b, flag) {
                         return;
                     }
-                    if !acquire(queue, b, s.bounds[b], queue_bytes) {
-                        return;
-                    }
+                    let Some(r) = acquire(queue, b, s.bounds[b], queue_bytes) else { return };
                     let mut t = FlagTicker { flag, done: 0 };
                     let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.encode(b, segs, s, new_of, enc, &mut t)));
-                    if send.send((b, e)).is_err() {
+                    if send.send((b, r, e)).is_err() {
                         return;
                     }
                 }
-            });
+            };
+            #[cfg(feature = "oracle")]
+            let started = if crate::oracle::spawn_fails(k) { Err(io::Error::other(format!("injected spawn failure of worker {k}"))) } else { std::thread::Builder::new().spawn_scoped(scope, work).map(drop) };
+            #[cfg(not(feature = "oracle"))]
+            let started = std::thread::Builder::new().spawn_scoped(scope, work).map(drop);
+            let _ = k;
+            if let Err(e) = started {
+                // the workers started stop with the scope
+                done = Err(e);
+                break;
+            }
         }
         drop(send);
-        let mut ready: Vec<Option<seg::Encoded>> = (0..nb).map(|_| None).collect();
-        let (mut at, mut done) = (0, Ok(()));
+        let mut ready: Vec<Option<(Reserved, seg::Encoded)>> = (0..nb).map(|_| None).collect();
+        let mut at = 0;
         while at < nb && done.is_ok() && panicked.is_none() {
             match recv.recv_timeout(std::time::Duration::from_millis(10)) {
-                Ok((b, e)) => match e {
-                    Ok(Ok(e)) => ready[b] = Some(e),
+                Ok((b, r, e)) => match e {
+                    Ok(Ok(e)) => ready[b] = Some((r, e)),
                     Ok(Err(e)) => done = Err(e),
                     Err(p) => panicked = Some(p),
                 },
@@ -1275,28 +1342,20 @@ fn parallel(segs: &[SegView], s: &Sizing, threads: usize, queue_bytes: u64, new_
                     break;
                 }
             }
-            while let Some(e) = ready.get_mut(at).and_then(Option::take) {
+            while let Some((r, e)) = ready.get_mut(at).and_then(Option::take) {
                 if let Err(err) = append(asm, at, &e, s) {
                     done = Err(err);
                     break;
                 }
                 drop(e);
-                let mut q = queue.0.lock().expect("no one panics holding it");
-                q.queued -= s.bounds[at];
+                r.appended(at);
                 at += 1;
-                q.appended = at;
-                drop(q);
-                queue.1.notify_all();
             }
         }
-        // stop: the atomic first (workers poll it), then the queue's waiters, then every worker joins
-        flag.store(true, Relaxed);
-        queue.0.lock().expect("no one panics holding it").stop = true;
-        queue.1.notify_all();
-        #[cfg(feature = "oracle")]
-        crate::oracle::wake_holds();
         done
     });
+    #[cfg(feature = "oracle")]
+    crate::oracle::QUEUE_LEFT.store(lock(&queue).queued, Relaxed);
     if let Some(p) = panicked {
         std::panic::resume_unwind(p);
     }
@@ -1304,41 +1363,45 @@ fn parallel(segs: &[SegView], s: &Sizing, threads: usize, queue_bytes: u64, new_
 }
 
 /// Starts batch `b` under the quota (R14 item 2, C15): it is the next to append, or the queued
-/// batches plus its bound fit; tested and reserved under one hold of the mutex. False if the
-/// merge stopped.
-fn acquire(queue: &(std::sync::Mutex<QueueState>, std::sync::Condvar), b: usize, bound: u64, quota: u64) -> bool {
+/// batches plus its bound fit; tested and reserved under one hold of the mutex. Its share, or
+/// None if the merge stopped.
+fn acquire(queue: &Queue, b: usize, bound: u64, quota: u64) -> Option<Reserved<'_>> {
     #[cfg(feature = "oracle")]
     if crate::oracle::quota_mutant() {
         // the RED mutant of `queue_quota_atomic`: tested and reserved under two holds
         loop {
-            let q = queue.0.lock().expect("no one panics holding it");
+            let q = lock(queue);
             if q.stop {
-                return false;
+                return None;
             }
             if b == q.appended || q.queued + bound <= quota {
                 break;
             }
-            drop(queue.1.wait(q).expect("no one panics holding it"));
+            drop(queue.1.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner));
         }
         // a window between the test and the reservation, so that the race shows
         std::thread::sleep(std::time::Duration::from_millis(1));
-        let mut q = queue.0.lock().expect("no one panics holding it");
+        let mut q = lock(queue);
         q.queued += bound;
         crate::oracle::queued(q.queued);
-        return true;
+        return Some(Reserved { queue, bound });
     }
-    let mut q = queue.0.lock().expect("no one panics holding it");
+    let mut q = lock(queue);
     while !q.stop && !(b == q.appended || q.queued + bound <= quota) {
-        q = queue.1.wait(q).expect("no one panics holding it");
+        #[cfg(feature = "oracle")]
+        crate::oracle::QUOTA_WAITING.fetch_add(1, Relaxed);
+        q = queue.1.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(feature = "oracle")]
+        crate::oracle::QUOTA_WAITING.fetch_sub(1, Relaxed);
     }
     if q.stop {
-        return false;
+        return None;
     }
     q.queued += bound;
     #[cfg(feature = "oracle")]
     crate::oracle::queued(q.queued);
     let _ = q.workers;
-    true
+    Some(Reserved { queue, bound })
 }
 
 impl Segment {
