@@ -1035,8 +1035,9 @@ impl<'s> Worker<'s> {
         Ok(())
     }
 
-    /// Merges the sorted runs into the term's rows, tfs and positions, the ticker told of every
-    /// `TICK` elements first (R7).
+    /// Merges the sorted runs into the term's rows, tfs and positions, the ticker told of each row
+    /// first and of its positions a tick's worth at a time, as the insertion order copies them
+    /// (R7, G7).
     fn merge_runs<T: TermTicker>(&mut self, positions: bool, t: &mut T) -> io::Result<()> {
         self.heap.clear();
         for (r, &(a, e)) in self.runs.iter().enumerate() {
@@ -1044,24 +1045,30 @@ impl<'s> Worker<'s> {
                 self.heap.push(std::cmp::Reverse((self.pairs[a].0, r)));
             }
         }
-        let mut done = 0usize;
-        let total = self.pairs.len();
         while let Some(std::cmp::Reverse((_, r))) = self.heap.pop() {
-            if done % TICK == 0 && t.tick(TICK.min(total - done)) {
+            if t.tick(1) {
                 return Err(interrupted());
             }
             let (a, e) = self.runs[r];
             let (row, tf, start) = self.pairs[a];
             self.term_rows.push(row);
             self.tfs.push(tf);
+            #[cfg(feature = "oracle")]
+            crate::oracle::op(1);
             if positions {
-                self.sorted.extend_from_slice(&self.at[start..start + tf as usize]);
+                for chunk in self.at[start..start + tf as usize].chunks(TICK) {
+                    if t.tick(chunk.len()) {
+                        return Err(interrupted());
+                    }
+                    self.sorted.extend_from_slice(chunk);
+                    #[cfg(feature = "oracle")]
+                    crate::oracle::op(chunk.len());
+                }
             }
             self.runs[r].0 = a + 1;
             if a + 1 < e {
                 self.heap.push(std::cmp::Reverse((self.pairs[a + 1].0, r)));
             }
-            done += 1;
         }
         Ok(())
     }

@@ -1344,6 +1344,30 @@ fn stop_gap_counts_operations() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
+/// The most operations (`oracle::OPS`) a prepared merge of `c` on one thread runs between two
+/// calls of the host's stop, preparing and assembling.
+fn ops_gap(c: &MCase) -> u64 {
+    let d = scratch("opsgap");
+    let mut got = None;
+    let gap = largest_gap_of(&oracle::OPS, |stop| got = Some(merge_of(c, 1).scratch(&d).interrupt(stop).prepare().unwrap().assemble().unwrap()));
+    drop(got);
+    let _ = std::fs::remove_dir_all(&d);
+    gap
+}
+
+/// G7 (Codex I10): a length-ordered merge copies a posting's positions a tick's worth at a time,
+/// polling between: one posting of 2^22 positions (in 6 rows, so packed, not inline) runs at most
+/// TICK operations between two calls of the host's stop.
+#[test]
+fn length_order_copy_polls() {
+    let _g = serial();
+    let wide = |id: u64, _: &mut Rng| (vec![Some(if id == 0 { words(1 << 22, |_| "p".into()) } else { "p q".into() })], vec![]);
+    let c = mcase("length_copy_2_22", vec![input(None, 0..3, 43, wide).part, input(None, 3..6, 44, wide).part], None);
+    assert!(c.parts.iter().all(|p| p.segment.info().tuning.contains("order=length")), "length-ordered inputs");
+    let gap = ops_gap(&c);
+    assert!(gap <= 1 << 20, "{gap} operations between stop calls");
+}
+
 #[test]
 fn stop_gap_bounded() {
     let _g = serial();

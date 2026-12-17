@@ -323,6 +323,8 @@ fn read_pos_ticked(data: &[u64], at: usize, tf: u32, width: u32, out: &mut Vec<u
         if t.tick(1) {
             return false;
         }
+        #[cfg(feature = "oracle")]
+        crate::oracle::op(1);
         out.push(bits::get(data, at, width));
         return true;
     }
@@ -337,6 +339,9 @@ fn read_pos_ticked(data: &[u64], at: usize, tf: u32, width: u32, out: &mut Vec<u
                 if t.tick(n as usize) {
                     return false;
                 }
+                // the operations counted a piece at a time, as they are told (G7)
+                #[cfg(feature = "oracle")]
+                crate::oracle::op(n as usize);
                 ticked = k + n;
             }
             // the k-th one sits at (its high part) + k
@@ -926,8 +931,6 @@ impl<'a> Postings<'a> {
                 if !read_pos_ticked(data, at.bit, tf, width, out, t) {
                     return Err(PositionsStop::Stopped);
                 }
-                #[cfg(feature = "oracle")]
-                crate::oracle::op(tf as usize);
             }
         }
         Ok(())
