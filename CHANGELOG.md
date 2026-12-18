@@ -198,9 +198,10 @@ extension, whose reference is [pg/README.md](pg/README.md).
 - Package definitions for Debian and Ubuntu, RHEL, Rocky and Fedora, Homebrew, and Docker, and a
   `META.json` for PGXN.
 - `sh packaging/smoke.sh <pg_config>` tests an installed package. Run it as a user other than
-  root. It creates a fresh cluster, runs a ranked query and a search with each packaged analysis
-  feature, and checks that `lindera_zh` is refused and that no function or setting named with the
-  `test_` prefix is present.
+  root, with `PGHOST`, `PGHOSTADDR`, `PGPORT` and `PGSERVICE` unset, since `PGHOSTADDR` or a
+  service can send its SQL to another server. It creates a fresh cluster, runs a ranked query and
+  a search with each packaged analysis feature, and checks that `lindera_zh` is refused and that
+  no function or setting named with the `test_` prefix is present.
 - Each package installs the licences and notices of the code and data it embeds under
   `pg_config --docdir`, in `extension/pg_bitbm25/`. The Homebrew formula installs them in its own
   `doc` directory.

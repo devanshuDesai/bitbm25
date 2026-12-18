@@ -96,11 +96,21 @@ stops at the first error:
 
 ## Run the extension's tests
 
+Run the tests only on the disposable pgrx installations set up above. The isolation specs drop
+and recreate their database, and the Lead tests and fixture generators below create and drop
+objects, on whatever server they reach. Five inherited variables can send them to
+another server: `LEAD_PORT`, and libpq's `PGHOST`, `PGHOSTADDR`, `PGPORT` and `PGSERVICE`. A
+service that `PGSERVICE` names can set any connection setting that the command doesn't give
+itself. libpq's [environment variables](https://www.postgresql.org/docs/18/libpq-envars.html)
+page describes them. Every test and fixture command below clears the libpq variables. The test
+commands also clear `LEAD_PORT`, or set it to the port of a Lead container that you started.
+
 `pg/check.sh` runs every extension test for one Postgres version, as CI does for Postgres 17 and
-18. Run it with `LEAD_PORT` and `PGPORT` unset, so that no test reaches another server:
+18:
 
 ```sh
-(unset LEAD_PORT PGPORT; cd pg && ./check.sh 18)
+(unset LEAD_PORT PGHOST PGHOSTADDR PGPORT PGSERVICE; cd pg && ./check.sh 18)
+(unset LEAD_PORT PGHOST PGHOSTADDR PGPORT PGSERVICE; cd pg && ./check.sh 17)
 ```
 
 It takes `RUSTUP_HOME`, `CARGO_HOME`, `PGRX_HOME` and `PERL5LIB` from the environment, and
@@ -116,13 +126,21 @@ It takes `RUSTUP_HOME`, `CARGO_HOME`, `PGRX_HOME` and `PERL5LIB` from the enviro
    `pg/t/`, which make their own clusters.
 
 It fails when pgrx runs no tests, or when the isolation or TAP run covers a different number of
-files than `pg/specs/` or `pg/t/` holds. It keeps each suite's output in `pg/check_logs/`. For
-Postgres 17, run `./check.sh 17`, which uses port 28817.
+files than `pg/specs/` or `pg/t/` holds. It keeps each suite's output in `pg/check_logs/`.
+`./check.sh 17` takes the same steps with Postgres 17 and port 28817.
 
 These steps leave out two groups of tests:
 
 - The in-backend tests of the large-data tokenizers, which run only with their cargo features:
-  `cargo pgrx test pg18 --features "icu jieba chinese-convert lindera-ja lindera-ko lindera-zh"`.
+
+  ```sh
+  (
+  	unset LEAD_PORT PGHOST PGHOSTADDR PGPORT PGSERVICE
+  	cd pg && cargo pgrx test pg18 \
+  		--features "icu jieba chinese-convert lindera-ja lindera-ko lindera-zh"
+  )
+  ```
+
 - The comparisons with Lead, which skip themselves without `LEAD_PORT`. The next section runs them.
 
 To run some TAP tests alone, once `check.sh` has installed the test build and started Postgres,
@@ -131,7 +149,7 @@ name them in `PROVE_TESTS`, and set `ISOLATION=` to leave out the isolation spec
 ```sh
 (
 	set -eu
-	unset LEAD_PORT
+	unset LEAD_PORT PGHOST PGHOSTADDR PGPORT PGSERVICE
 	cd pg
 	PG_CONFIG=$(cargo pgrx info pg-config 18)
 	make installcheck PG_CONFIG="$PG_CONFIG" PGPORT=28818 PGHOST=localhost ISOLATION= \
@@ -165,6 +183,7 @@ behind. Run them against a Lead container that you start for them and remove aft
    ```sh
    (
    	set -eu
+   	unset PGHOST PGHOSTADDR PGPORT PGSERVICE
    	cd pg
    	PG_CONFIG=$(cargo pgrx info pg-config 18)
    	LEAD_PORT=55432 make installcheck PG_CONFIG="$PG_CONFIG" PGPORT=28818 PGHOST=localhost \
@@ -180,11 +199,18 @@ behind. Run them against a Lead container that you start for them and remove aft
 The engine's analysis tests compare with fixture files instead of a live server.
 `scripts/lead-fixtures.sh` regenerates `fixtures/tin-analysis/` from Lead, and
 `scripts/pdb-fixtures.sh` regenerates `fixtures/pdb-analysis/` from ParadeDB. Both need Docker
-and uv. Each starts its own container and removes only that one, by its ID, when the script
-exits. A script killed with `SIGKILL` leaves its container behind. `lead-fixtures.sh`
-uses port 55432 unless `LEAD_PORT` names another, and `pdb-fixtures.sh` uses port 55435 unless
-`PDB_PORT` names another. Remove the Lead container from the comparison above before you run
-`lead-fixtures.sh`, or give the script another `LEAD_PORT`.
+and uv:
+
+```sh
+(unset PGHOST PGHOSTADDR PGPORT PGSERVICE; scripts/lead-fixtures.sh)
+(unset PGHOST PGHOSTADDR PGPORT PGSERVICE; scripts/pdb-fixtures.sh)
+```
+
+Each starts its own container and removes only that one, by its ID, when the script exits. A
+script killed with `SIGKILL` leaves its container behind. `lead-fixtures.sh` uses port 55432
+unless `LEAD_PORT` names another, and `pdb-fixtures.sh` uses port 55435 unless `PDB_PORT` names
+another. The script stops if Docker can't start the container. Remove the Lead container from
+the comparison above before you run `lead-fixtures.sh`, or give the script another `LEAD_PORT`.
 
 ## Tests come first
 
