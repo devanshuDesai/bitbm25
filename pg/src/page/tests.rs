@@ -333,7 +333,7 @@ mod tests {
             w.write_all(&page).unwrap();
             // (a pending page's block, as an insert takes one)
             update_meta(&idx, |m| {
-                crate::page::alloc::extend(&idx, m, 1);
+                crate::page::alloc::extend(&idx, m, 1, 1);
             });
         }
         let runs = in_flight_runs(&idx);
@@ -378,7 +378,7 @@ mod tests {
         };
         // dead writers' claims, each page a run, until a live writer's claim is refused (pages
         // the file has: a run past the metapage's `blocks` is corrupt)
-        let base = update_meta(&idx, |m| crate::page::alloc::extend(&idx, m, 4000))[0];
+        let base = update_meta(&idx, |m| crate::page::alloc::extend(&idx, m, 4000, 4000).0)[0];
         let mut at = base;
         while !refused(1) {
             update_meta(&idx, |m| {

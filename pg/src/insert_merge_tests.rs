@@ -118,6 +118,53 @@ pub(crate) mod tests {
         assert_eq!(twin_bits("os_on", "os_off", &qs), "ok");
     }
 
+    /// Finding 3: a claim reports each hold as it completes, an empty one included, before any
+    /// point: an ERROR right after a first hold that took the chain id and recorded no pages (a
+    /// claim over 64 pages from an empty free list) leaves its caller knowing the id is taken.
+    #[pg_test]
+    fn claim_reports_every_hold() {
+        use crate::page::alloc::{try_claim, Points, Progress, TakeId};
+        table("ch", "max_mutable_segment_size = 67108864");
+        assert!(manifest_of("ch_idx").free.is_empty(), "no free page: the first hold records none");
+        let rel = crate::testing::open_named("ch_idx");
+        let next = crate::testing::meta_of("ch_idx").next_chain_id;
+        let seen = std::cell::RefCell::new(Vec::new());
+        Spi::run("SET bitbm25.test_error_at = 'between-holds'").unwrap();
+        let r = crate::diag::catching(|| try_claim(&rel, 100, &|| false, &|_| true, Points::Generic, &|p| seen.borrow_mut().push(p), TakeId::InFirstAdmittedHold).is_ok());
+        Spi::run("RESET bitbm25.test_error_at").unwrap();
+        assert!(r.as_ref().is_err_and(|e| e.contains("between-holds")), "{r:?}");
+        assert_eq!(seen.into_inner(), vec![Progress::Hold { chain_id: Some(next), pages: 0, extended: 0 }]);
+        assert_eq!(crate::testing::meta_of("ch_idx").next_chain_id, next + 1, "the id stays taken");
+    }
+
+    /// Finding 3: each extension outside a hold is reported when it happens, and the hold that
+    /// records the blocks after it.
+    #[pg_test]
+    fn claim_reports_extension() {
+        use crate::page::alloc::{try_claim, Points, Progress, TakeId};
+        table("ce", "max_mutable_segment_size = 67108864");
+        let rel = crate::testing::open_named("ce_idx");
+        let seen = std::cell::RefCell::new(Vec::new());
+        let c = try_claim(&rel, 100, &|| false, &|_| true, Points::Generic, &|p| seen.borrow_mut().push(p), TakeId::No).unwrap();
+        assert_eq!(c.claim.pages.len(), 100);
+        assert_eq!((c.stats.holds, c.stats.pre_extended, c.stats.hold_extended, c.chain_id), (2, 100, 0, None), "{:?}", c.stats);
+        assert_eq!(seen.into_inner(), vec![Progress::Hold { chain_id: None, pages: 0, extended: 0 }, Progress::Extended(64), Progress::Extended(36), Progress::Hold { chain_id: None, pages: 100, extended: 0 }]);
+    }
+
+    /// Finding 3: `take_chain_id` keeps the unlogged reset's pair and compares it under the lock:
+    /// the init fork's incarnation is replaced once, and a concurrent caller's new one stays.
+    #[pg_test]
+    fn take_chain_id_keeps_locked_comparison() {
+        use crate::page::meta::take_chain_id;
+        let mut m = crate::page::meta::fresh();
+        let (init, next) = (m.incarnation, m.next_chain_id);
+        assert_eq!(take_chain_id(&mut m, Some((init, init ^ 7))), next);
+        assert_eq!(m.incarnation, init ^ 7, "the init fork's incarnation is replaced");
+        assert_eq!(take_chain_id(&mut m, Some((init, init ^ 9))), next + 1);
+        assert_eq!(m.incarnation, init ^ 7, "a concurrent caller's new incarnation stays");
+        assert_eq!(take_chain_id(&mut m, None), next + 2);
+    }
+
     /// The counters' identity: `attempts` is the sum of the nine outcomes.
     #[pg_test]
     fn counters_invariant() {

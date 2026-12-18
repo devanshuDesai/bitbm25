@@ -187,7 +187,7 @@ mod tests {
         let dead = pg_sys::TransactionId::from(3u32);
         while meta_of(index).manifest.pages < pages {
             crate::page::meta::update_meta(&idx, |m| {
-                let p: Vec<u32> = crate::page::alloc::extend(&idx, m, 800).into_iter().step_by(2).collect();
+                let p: Vec<u32> = crate::page::alloc::extend(&idx, m, 800, 800).0.into_iter().step_by(2).collect();
                 m.in_flight.push(crate::page::alloc::Claim { owner: dead, pages: crate::page::alloc::Runs::from_pages(p), unused: Default::default() })
             });
             swap(&idx, Delta::ReclaimInFlight);
@@ -318,7 +318,7 @@ mod tests {
         chained();
         let idx = open_named("c_idx");
         crate::page::meta::update_meta(&idx, |m| {
-            let pages = Runs::from_pages(extend(&idx, m, 2));
+            let pages = Runs::from_pages(extend(&idx, m, 2, 2).0);
             for owner in [3u32, 4] {
                 m.in_flight.push(Claim { owner: pg_sys::TransactionId::from(owner), pages: pages.clone(), unused: Runs::default() });
             }

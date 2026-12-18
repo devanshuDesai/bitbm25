@@ -437,7 +437,27 @@ fn write_overflow(index: &PgRelation, text: &[u8]) -> (ChainRef, u32, Claim) {
 /// metapage alone (the manifest read, the file extended, while only the metapage is locked), and
 /// only then is the tail page locked and checked (C11: `check_tail`): nothing is written to a page
 /// that isn't the list's tail as the metapage describes it.
+///
+/// A record that fits the tail reads no file size. One that needs a new page first checks that the
+/// file reaches the metapage's `blocks` (a crash or a standby's promotion can leave it shorter:
+/// extensions aren't WAL-logged); if not, it releases the metapage, repairs the file as a claim
+/// does (`alloc::repair`), and starts again, so no hold of the metapage repairs.
 fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Claim>) -> PendingRef {
+    loop {
+        if let Some(r) = link_once(index, entry, text_bytes, &overflow) {
+            return r;
+        }
+        crate::page::alloc::repair(index, &|| {
+            pgrx::check_for_interrupts();
+            false
+        });
+        crate::inject::injection_point(c"bitbm25-append-repaired");
+    }
+}
+
+/// `link`, or None (nothing changed) when the record needs a new page and the file is shorter than
+/// the metapage's `blocks`.
+fn link_once(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: &Option<Claim>) -> Option<PendingRef> {
     let rel = index.as_ptr();
     let meta_buf = Buf::read(rel, 0, Lock::Exclusive);
     // SAFETY: the metapage and the list's tail, locked exclusively in that order (every appender's
@@ -450,6 +470,9 @@ fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Clai
         let mut m = read.clone();
         let tail = m.pending.tail;
         let fits = tail.block != 0 && tail.offset as usize + entry.len() <= CAPACITY;
+        if !fits && pg_sys::RelationGetNumberOfBlocksInFork(rel, pg_sys::ForkNumber::MAIN_FORKNUM) < m.blocks {
+            return None;
+        }
         let new = (!fits).then(|| {
             #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
             if let Some(block) = test_alloc_block(index, &m) {
@@ -467,13 +490,13 @@ fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Clai
                     return block;
                 }
             }
-            extend(index, &mut m, 1)[0]
+            extend(index, &mut m, 1, 1).0[0]
         });
         let old = (tail.block != 0).then(|| Buf::read(rel, tail.block, Lock::Exclusive));
         if let Some(b) = &old {
             check_tail(&*b.page().cast::<[u8; BLCKSZ]>(), &read).unwrap_or_else(|e| stamp_mismatch_error(e));
         }
-        if let Some(c) = &overflow {
+        if let Some(c) = overflow {
             hold_for_pending(&mut m, &c.pages, Some(c.owner));
         }
         let p = &mut m.pending;
@@ -511,7 +534,7 @@ fn link(index: &PgRelation, entry: &[u8], text_bytes: u64, overflow: Option<Clai
             }
         }
         pg_sys::GenericXLogFinish(state);
-        after
+        Some(after)
     }
 }
 

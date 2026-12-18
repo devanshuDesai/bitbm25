@@ -164,7 +164,7 @@ mod tests {
         let dead = pg_sys::TransactionId::from(3u32); // long since committed
         for _ in 0..3 {
             crate::page::meta::update_meta(&idx, |m| {
-                let pages: Vec<u32> = crate::page::alloc::extend(&idx, m, 800).into_iter().step_by(2).collect();
+                let pages: Vec<u32> = crate::page::alloc::extend(&idx, m, 800, 800).0.into_iter().step_by(2).collect();
                 m.in_flight.push(crate::page::alloc::Claim { owner: dead, pages: crate::page::alloc::Runs::from_pages(pages), unused: Default::default() })
             });
             swap(&idx, Delta::ReclaimInFlight);

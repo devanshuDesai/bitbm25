@@ -25,6 +25,7 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_cancel_in_expansion",
     "bitbm25-mutation:test_skip_merge_lock",
     "bitbm25-mutation:test_unlock_before_exclusion_swap",
+    "bitbm25-mutation:test_error_at",
     // SQL functions that change an index's pages
     "bitbm25-mutation:test_rewrite_pending_body",
     "bitbm25-mutation:test_append_head",
@@ -92,6 +93,18 @@ pub(crate) static TEST_SKIP_MERGE_LOCK: GucSetting<bool> = GucSetting::<bool>::n
 /// `bitbm25-bulkdelete-unlocked` and takes it again before its swap (I15).
 pub(crate) static TEST_UNLOCK_BEFORE_EXCLUSION_SWAP: GucSetting<bool> = GucSetting::<bool>::new(false);
 
+/// `bitbm25.test_error_at`: the name of one point of the inserter merge's path where an ERROR is
+/// raised (`error_at`), to test how each ending cleans up (write-path I2). '': none.
+pub(crate) static TEST_ERROR_AT: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+
+/// Raises an ERROR here if `bitbm25.test_error_at` names `point`.
+pub(crate) fn error_at(point: &str) {
+    if text(&TEST_ERROR_AT).as_deref() == Some(point) {
+        mark("bitbm25-mutation:test_error_at");
+        pgrx::error!("bitbm25.test_error_at: an error at {point}");
+    }
+}
+
 /// The setting's text, None when unset or empty.
 fn text(g: &GucSetting<Option<CString>>) -> Option<String> {
     g.get().and_then(|c| c.into_string().ok()).filter(|s| !s.is_empty())
@@ -134,6 +147,14 @@ pub(crate) fn expansion_cancel() -> bool {
 }
 
 pub(crate) fn register_gucs() {
+    GucRegistry::define_string_guc(
+        c"bitbm25.test_error_at",
+        c"Test builds: an ERROR at one named point of the inserter merge's path.",
+        c"A point's name (between-holds, ...); empty: none.",
+        &TEST_ERROR_AT,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
     GucRegistry::define_string_guc(
         c"bitbm25.test_fail_reservation",
         c"Test builds: fails one reservation of an analyzed row's expansion.",

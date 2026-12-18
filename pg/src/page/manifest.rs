@@ -11,7 +11,7 @@ use std::io::Write;
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
-use super::alloc::{claim_for_swap, Claim, Runs, PENDING_OWNER};
+use super::alloc::{claim_for_swap, Claim, Runs, PENDING_OWNER, RELEASED_OWNER};
 use super::blocks::check_runs;
 use super::chain::{read_chain_pages, stamp_mismatch_error, walk, ChainRef, ChainWriter};
 use super::meta::{new_chain_id, read_meta, update_meta, Meta, PendingPos};
@@ -286,6 +286,13 @@ pub(crate) struct Swapped {
 /// update (manifest pointer, generation + 1, the pending head and counts for a flush, the delta's
 /// claims out of flight). The pending tail is never written. The caller holds the structure lock.
 pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
+    swap_then(rel, d, |_| {})
+}
+
+/// `swap`, with `on_commit` run right after the metapage is written, for a publication and a
+/// refusal alike (a swap that publishes nothing runs none). It must not raise or allocate: it runs
+/// once the swap is durable in the WAL buffers, before anything else can fail (write-path R7).
+pub(crate) fn swap_then(rel: &PgRelation, d: Delta, on_commit: impl FnOnce(&Swapped)) -> Swapped {
     // (`Recycle` and `ReclaimInFlight` with nothing to do publish nothing: no new manifest)
     let meta = read_meta(rel);
     let mut m = read_manifest(rel, &meta);
@@ -295,6 +302,9 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
     // a refused swap's claims: every page of theirs back to the free list
     let unused = |claims: Vec<Claim>| -> Vec<Claim> { claims.into_iter().map(|c| Claim { unused: c.pages.clone(), ..c }).collect() };
     let stale = matches!(&d, Delta::ReplaceSegments { inputs, .. } if !inputs.iter().all(|i| i.current(&m)));
+    // what cancelled writers gave back (`alloc::release`): freed by whichever swap publishes next,
+    // and reason enough to publish
+    let released: Option<Claim> = meta.in_flight.iter().find(|c| c.owner == RELEASED_OWNER).map(|c| Claim { unused: c.pages.clone(), ..c.clone() });
     match d {
         Delta::AddSegments { segs, flushed, claims } => {
             m.segments.extend(segs);
@@ -350,7 +360,7 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
                 unsafe { pg_sys::GlobalVisCheckRemovableFullXid(std::ptr::null_mut(), pg_sys::FullTransactionId { value: r.horizon }) }
             });
             m.retired = keep;
-            if now.is_empty() {
+            if now.is_empty() && released.is_none() {
                 return Swapped { recycled, refused: false };
             }
             m.free = now.iter().fold(m.free, |free, r| free.union(&r.pages));
@@ -367,16 +377,17 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
             // SAFETY: plain reads of transaction state.
             let me = unsafe { pg_sys::GetTopTransactionIdIfAny() };
             for c in &meta.in_flight {
-                if c.owner != me && c.owner != PENDING_OWNER && !unsafe { pg_sys::TransactionIdIsInProgress(c.owner) } {
+                if c.owner != me && c.owner != PENDING_OWNER && c.owner != RELEASED_OWNER && !unsafe { pg_sys::TransactionIdIsInProgress(c.owner) } {
                     m.free = m.free.union(&c.pages);
                     published.push(Claim { unused: c.pages.clone(), ..c.clone() });
                 }
             }
-            if published.is_empty() {
+            if published.is_empty() && released.is_none() {
                 return Swapped { recycled, refused: false };
             }
         }
     }
+    published.extend(released);
     // What the pending list took since the last swap is in use, and leaves its claim with this one.
     published.extend(meta.in_flight.iter().filter(|c| c.owner == PENDING_OWNER).cloned());
     // A published claim's written pages are in use now; its unwritten ones are free.
@@ -425,11 +436,13 @@ pub(crate) fn swap(rel: &PgRelation, d: Delta) -> Swapped {
     publish(&mut after);
     check_runs(&after, &m, &own.pages).unwrap_or_else(|e| stamp_mismatch_error(e));
     update_meta(rel, publish);
+    let swapped = Swapped { recycled, refused };
+    on_commit(&swapped);
     #[cfg(feature = "measure")]
     if let Some(t) = traced {
         t.log(rel, meta.incarnation, after.generation, claim_lsn);
     }
-    Swapped { recycled, refused }
+    swapped
 }
 
 /// The structure lock (spec "Locks"): a heavyweight lock on the index's block 0, the mechanism GIN
@@ -463,6 +476,8 @@ pub(crate) enum Waiter {
     Threshold,
     /// To publish a row's new jsonb paths (`descriptor::extend`).
     Extend,
+    /// To publish an inserter's merge (`insert_merge`), giving up after `INSERT_PUBLISH_POLLS`.
+    Publication,
 }
 
 /// The structure lock an inserter waits for, by polling (write-path spec §4.3, R29). A backend

@@ -42,6 +42,7 @@ impl PathWaits {
 
 static THRESHOLD_WAITS: PathWaits = PathWaits::new();
 static EXTEND_WAITS: PathWaits = PathWaits::new();
+static PUBLICATION_WAITS: PathWaits = PathWaits::new();
 
 /// `path`'s counters. The match is exhaustive and nothing is indexed, so a new `Waiter` variant
 /// doesn't compile until it has counters of its own: a wait's count, which runs as a cancel
@@ -51,6 +52,7 @@ fn path_waits(path: crate::page::manifest::Waiter) -> &'static PathWaits {
     match path {
         Waiter::Threshold => &THRESHOLD_WAITS,
         Waiter::Extend => &EXTEND_WAITS,
+        Waiter::Publication => &PUBLICATION_WAITS,
     }
 }
 
@@ -490,7 +492,8 @@ mod bitbm25 {
 
     /// This process's inserter waits for the structure lock and their microseconds, its inserter
     /// flushes and theirs; then the waits' polls, and the waits and microseconds by path: past four
-    /// times the threshold, and to publish new jsonb paths (cumulative; measurement builds).
+    /// times the threshold, to publish new jsonb paths, and to publish an inserter's merge
+    /// (cumulative; measurement builds).
     #[pg_extern(volatile, parallel_restricted)]
     fn measure_waits() -> TableIterator<
         'static,
@@ -504,6 +507,8 @@ mod bitbm25 {
             name!(threshold_us, i64),
             name!(extend_waits, i64),
             name!(extend_us, i64),
+            name!(publication_waits, i64),
+            name!(publication_us, i64),
         ),
     > {
         let n = |a: &AtomicU64| a.load(Relaxed) as i64;
@@ -517,6 +522,8 @@ mod bitbm25 {
             n(&THRESHOLD_WAITS.us),
             n(&EXTEND_WAITS.waits),
             n(&EXTEND_WAITS.us),
+            n(&PUBLICATION_WAITS.waits),
+            n(&PUBLICATION_WAITS.us),
         ))
     }
 

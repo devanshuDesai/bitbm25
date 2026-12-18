@@ -221,6 +221,12 @@ pub(crate) unsafe fn put(page: *mut u8, bytes: &[u8]) {
 /// 0: the hold-off count errfinish zeroed is taken once more for the release to resume; t/058).
 /// Registering the buffer allocates nothing, and `GenericXLogFinish` runs in a critical section.
 pub(crate) fn update_meta<T>(rel: &PgRelation, f: impl FnOnce(&mut Meta) -> T) -> T {
+    update_meta_lsn(rel, f).0
+}
+
+/// `update_meta`, and the end of its WAL record (`GenericXLogFinish`'s LSN; 0 for an index that
+/// writes no WAL).
+pub(crate) fn update_meta_lsn<T>(rel: &PgRelation, f: impl FnOnce(&mut Meta) -> T) -> (T, pg_sys::XLogRecPtr) {
     let b = Buf::read(rel.as_ptr(), 0, Lock::Exclusive);
     // SAFETY: the exclusively locked metapage, changed through Generic WAL's copy of it.
     unsafe {
@@ -229,8 +235,8 @@ pub(crate) fn update_meta<T>(rel: &PgRelation, f: impl FnOnce(&mut Meta) -> T) -
         let bytes = bytes_of(&m);
         let state = pg_sys::GenericXLogStart(rel.as_ptr());
         put(pg_sys::GenericXLogRegisterBuffer(state, b.buf, 0).cast(), &bytes);
-        pg_sys::GenericXLogFinish(state);
-        out
+        let lsn = pg_sys::GenericXLogFinish(state);
+        (out, lsn)
     }
 }
 
@@ -240,22 +246,27 @@ pub(crate) fn update_meta<T>(rel: &PgRelation, f: impl FnOnce(&mut Meta) -> T) -
 /// earlier reset named (review M6). Its chains are untouched: an incarnation names only the cache.
 pub(crate) fn new_chain_id(rel: &PgRelation) -> u64 {
     let reset = reset_unlogged(rel);
-    update_meta(rel, |m| {
-        if let Some((init, new)) = reset {
-            if m.incarnation == init {
-                m.incarnation = new; // (unless a concurrent caller took one first)
-            }
+    update_meta(rel, |m| take_chain_id(m, reset))
+}
+
+/// The next chain id, taken in the caller's update of the locked metapage `m`. `reset` is
+/// `reset_unlogged`'s pair, read before the lock: the incarnation is replaced only if the locked
+/// metapage still holds the init fork's, since a concurrent caller may have taken a new one first.
+pub(crate) fn take_chain_id(m: &mut Meta, reset: Option<(u64, u64)>) -> u64 {
+    if let Some((init, new)) = reset {
+        if m.incarnation == init {
+            m.incarnation = new;
         }
-        m.next_chain_id += 1;
-        m.next_chain_id - 1
-    })
+    }
+    m.next_chain_id += 1;
+    m.next_chain_id - 1
 }
 
 /// For an unlogged index whose metapage still holds its init fork's incarnation (a crash reset it):
 /// that incarnation and a new random one. None for any other index, and for an unlogged one whose
 /// init fork isn't written yet (its build: the init fork is written after it, with an incarnation
 /// of its own).
-fn reset_unlogged(rel: &PgRelation) -> Option<(u64, u64)> {
+pub(crate) fn reset_unlogged(rel: &PgRelation) -> Option<(u64, u64)> {
     // SAFETY: an open relation's catalog row and storage; the init fork's metapage read and locked
     // as the main fork's is (`Buf`), released on drop.
     let init = unsafe {
