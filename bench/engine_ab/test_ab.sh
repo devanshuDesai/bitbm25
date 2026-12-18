@@ -1,6 +1,7 @@
 #!/bin/sh
 # Two engine A/Bs started together on one AB_DIR, each with a side named head at its own commit,
-# must each measure the commit it names (Task 9 fix round 3, H4).
+# must each measure the commit it names (Task 9 fix round 3, H4); each side builds offline, and a
+# side whose build resolved a package its commit's Cargo.lock doesn't pin is not measured.
 #
 #   bench/engine_ab/test_ab.sh        PASS, or FAIL and each mislabelled line; exit 0 or 1
 #
@@ -30,7 +31,10 @@ done
 
 cat >"$T/bin/cargo" <<'EOF'
 #!/bin/sh
-# stub `cargo build --release` in a bench crate: its binary prints the engine tree's id
+# stub `cargo build --release --offline` in a bench crate: its binary prints the engine tree's id;
+# with STUB_UNPINNED set it resolves a registry package the copied Cargo.lock doesn't pin
+case " $* " in *" --offline "*) ;; *) echo "stub cargo: built online: $*" >&2; exit 1 ;; esac
+[ -z "${STUB_UNPINNED:-}" ] || printf '\n[[package]]\nname = "memchr"\nversion = "9.9.9"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n' >>Cargo.lock
 dep=$(sed -n 's/^bitbm25 = { path = "\([^"]*\)".*/\1/p' Cargo.toml)
 id=$(cat "$dep/src/lib.rs")
 out=${CARGO_TARGET_DIR:-target}/release
@@ -77,5 +81,17 @@ check() {
 	fi
 }
 [ "$fail" -eq 1 ] || { check one 111; check two 222; }
+
+# A side whose build resolved a version its commit's Cargo.lock doesn't pin is not measured
+# (Task 9 build: a fresh bench directory linked newer crates than BASE's and moved W0's build)
+if env -u BUILD_LOCK STUB_UNPINNED=1 PATH="$T/bin:$PATH" AB_DIR="$T/ab" AB_LOGS="$T/logs" BENCH_LOCK="$T/bench.lock" \
+	sh "$R/bench/engine_ab/ab.sh" three 1 head=c111 base=c100 >"$T/three.out" 2>&1; then
+	echo "run three measured a side built with a package its Cargo.lock doesn't pin"
+	fail=1
+elif ! grep -q "not pinned: memchr 9.9.9" "$T/three.out"; then
+	echo "run three failed for another reason:"
+	cat "$T/three.out"
+	fail=1
+fi
 if [ "$fail" -eq 0 ]; then echo PASS; else echo FAIL; fi
 exit "$fail"

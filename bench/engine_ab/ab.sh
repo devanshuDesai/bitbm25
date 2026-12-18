@@ -5,7 +5,9 @@
 #
 # Each side's engine tree goes to $RUN/NAME and its bench crate, with its own target directory,
 # to $RUN/bench-NAME, where RUN ($AB_DIR/run-LABEL-<time>-<pid>) is this run's alone and is
-# removed when it ends. The bench crate's Cargo.lock is the engine tree's. The log is
+# removed when it ends. The bench crate's Cargo.lock is the engine tree's, cargo builds offline, and
+# a side is measured only if every registry package it built is a version that lock pins (Task 9
+# build: a bench directory made on another day linked newer crates and moved W0's build). The log is
 # $AB_LOGS/ab-LABEL-<time>.log (AB_LOGS defaults to $AB_DIR), each side's build output beside it in
 # ab-LABEL-<time>-build-NAME.log. BUILD_LOCK, if set, is a lockf(1) file each build holds.
 # BENCH_LOCK (default /Volumes/ExternalData/bench.lock) is a directory lock, with owner.txt
@@ -69,10 +71,27 @@ EOF
 	echo "$commit" >"$bench/extracted" # the commit this side measures, beside its binary
 	sleep 1 # so a binary built from this extraction is newer by any clock granularity
 	if [ -n "${BUILD_LOCK:-}" ]; then
-		(cd "$bench" && CARGO_TARGET_DIR="$bench/target" /usr/bin/lockf -k "$BUILD_LOCK" cargo build --release) >"$log" 2>&1
+		(cd "$bench" && CARGO_TARGET_DIR="$bench/target" /usr/bin/lockf -k "$BUILD_LOCK" cargo build --release --offline) >"$log" 2>&1
 	else
-		(cd "$bench" && CARGO_TARGET_DIR="$bench/target" cargo build --release) >"$log" 2>&1
+		(cd "$bench" && CARGO_TARGET_DIR="$bench/target" cargo build --release --offline) >"$log" 2>&1
 	fi || { tail -20 "$log" >&2; exit 1; }
+	pinned=$(python3 - "$tree/Cargo.lock" "$bench/Cargo.lock" <<'EOF'
+import re, sys
+def registry(path):
+    blocks = open(path).read().split("[[package]]")
+    return {(re.search(r'name = "(.*)"', b)[1], re.search(r'version = "(.*)"', b)[1]) for b in blocks if 'source = "registry+' in b}
+pins, built = registry(sys.argv[1]), registry(sys.argv[2])
+extra = sorted(built - pins)
+print(len(built) if not extra else "not pinned: " + ", ".join(f"{n} {v}" for n, v in extra))
+EOF
+)
+	case $pinned in
+	[0-9]*) ;;
+	*)
+		echo "$name ($2): built $pinned by its Cargo.lock; not measuring" >&2
+		exit 1
+		;;
+	esac
 	bin=$bench/target/release/t9bench
 	if ! grep -q "Compiling bitbm25 v" "$log"; then
 		echo "$name ($2): the build did not compile bitbm25, so its binary may be an earlier one; not measuring (see $log)" >&2
@@ -82,13 +101,13 @@ EOF
 		echo "$name ($2): $bin is not newer than the extraction; not measuring" >&2
 		exit 1
 	fi
-	echo "# $name=$(cat "$bench/extracted"): $(grep -E 'Compiling bitbm25|Finished' "$log" | tr -s ' ' | tr '\n' ';') binary $(stat -f '%Sm' "$bin")" >>"$OUT"
+	echo "# $name=$(cat "$bench/extracted"): $(grep -E 'Compiling bitbm25|Finished' "$log" | tr -s ' ' | tr '\n' ';') binary $(stat -f '%Sm' "$bin"); $pinned registry packages, each as its Cargo.lock pins" >>"$OUT"
 }
 
 A=${3%%=*}
 B=${4%%=*}
 [ "$A" != "$B" ] || { echo "the two sides need different names" >&2; exit 2; }
-echo "# engine A/B $LABEL: $3 vs $4, $ROUNDS rounds, from $REPO (bench/engine_ab/ab.sh)" >"$OUT"
+echo "# engine A/B $LABEL: $3 vs $4, $ROUNDS rounds, from $REPO (bench/engine_ab/ab.sh); $(rustc --version 2>&1)" >"$OUT"
 build_side "$A" "${3#*=}"
 build_side "$B" "${4#*=}"
 
