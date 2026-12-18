@@ -445,9 +445,12 @@ the old one with `retired = true`, switch both indexes' `retired` settings in on
 drop the old index. `retired = true` (settable with `ALTER INDEX ... SET`, no rebuild) takes an
 index out of planning. For positions on one field, the
 [phrase-needs-positions](docs/errors/phrase-needs-positions.md) HINT writes this switchover from
-the catalog. Save it to a file and run it with `psql -X -v ON_ERROR_STOP=1 -f <file>`.
+the catalog. Save it to a file and run it soon after the error, in the same database, with
+`psql -X -v ON_ERROR_STOP=1 -f <file>`. Once its `DO` block commits, the new index serves queries,
+even if the final `DROP` fails.
 [docs/operations.md](../docs/operations.md#rebuild-without-downtime) says what that SQL checks and
-what to do after a failed step. An index attached to a partitioned index can't be switched alone.
+doesn't, and what to check after a failed step. An index attached to a partitioned index can't be
+switched alone.
 
 Two indexes that are not retired and can answer the same `==>` (a partial index only for a query
 that implies its predicate) make it fail with

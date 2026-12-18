@@ -551,20 +551,29 @@ It runs three statements:
    retired, is on the old index's table, has its access method, key columns and expressions, and
    stores positions on the field. It then switches the two `retired` settings and renames the old
    index to `<name>_retired_<oid>`. If the old index is gone, a check fails or the name is taken,
-   the block changes nothing. It doesn't compare the predicate, the other options or the
-   tablespace.
-3. `DROP INDEX CONCURRENTLY IF EXISTS` of the index named `<name>_retired_<oid>`.
+   the block changes nothing.
+3. `DROP INDEX CONCURRENTLY IF EXISTS` of the index named `<name>_retired_<oid>`, found by name
+   alone.
+
+The `DO` block doesn't compare the predicate, the operator classes, the other options or the
+tablespace. The `CREATE` copies them as they were when the error gave the HINT, so an
+`ALTER INDEX ... SET` on the old index after that is lost in the switch. Run the SQL soon after
+the error gives it, in the same database. Until the `DROP` finishes, keep other sessions from
+changing either index, the table's definition and the two generated names.
 
 Save the SQL to a file and run it with `psql -X -v ON_ERROR_STOP=1 -f <file>`, outside a
 transaction block. A failed `CREATE` or `DO` block then stops the script with the old index still
-serving. Don't paste the SQL into `psql` without `ON_ERROR_STOP`. If the `DO` block fails because
-another index already has the retired name, the `DROP` then removes that index.
+serving. Once the `DO` block commits, the new index serves queries, even if the `DROP` then fails.
+Don't paste the SQL into `psql` without `ON_ERROR_STOP`. If the `DO` block fails because another
+index already has the retired name, the `DROP` then removes that index.
 
-After an error or a lost connection, read the catalog before you run anything again. A failed
-`CREATE` can leave an invalid index under the new name. Postgres's
+After an error or a lost connection, check both indexes before you drop anything or run the SQL
+again: their OIDs, names, definitions, validity and `retired` settings. A failed `CREATE` can leave
+an invalid index under the new name. Postgres's
 [`CREATE INDEX`](https://www.postgresql.org/docs/18/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY)
-documentation says how to recover from that. If the index named `<name>_retired_<oid>` has the OID
-`<oid>`, the `DO` block committed, and only the `DROP` is left to run.
+documentation says how to recover from that. If the index with OID `<oid>` is named
+`<name>_retired_<oid>` and is retired, the `DO` block committed. Drop it only after you confirm
+that `<name>_positions_<oid>` is valid, is not retired, and has the definition you meant.
 
 Two indexes that are not retired and can answer the same `==>` make it fail with
 `index-settings-conflict` when the searched field's analyzer, search analyzer, `k1` or `b` differ.
