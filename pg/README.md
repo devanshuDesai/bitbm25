@@ -149,8 +149,8 @@ the repository root, builds the release set.
 - `count(*)`, and aggregates over covered columns, with or without a `GROUP BY` of covered
   columns, can be computed in the index for eligible queries in which the index holds every
   restriction: from the visibility map where it can, from the heap where it must, exact under every
-  isolation level. The planner can decline. `EXPLAIN` shows `Custom Scan (bitbm25 count)` when it
-  doesn't.
+  isolation level. The planner can decline. When it computes them, `EXPLAIN` shows
+  `Custom Scan (bitbm25 count)`.
 - `bitbm25.verify(index, deep => true)` checks the segments of the index's current manifest, their
   exclusions, the pending list, the descriptor, and the segments' cache files on this server
   (`deep => false` skips re-encoding every term). It can't check the maps that backends already
