@@ -1,0 +1,6 @@
+# results.sh at fb32a5f, harness:  M bench/ab_tests/concurrent.sh  M bench/ab_tests/fake/cargo ?? bench/ab_tests/digest.sh ?? bench/ab_tests/results.sh 
+FAIL results: a run whose sides' results differ succeeded
+FAIL results: a run whose results swap sides between rounds succeeded
+FAIL results: a run whose results swap sides between rounds is not reported different
+(work kept in /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T//ab-test-results.goXm49)
+rc=1

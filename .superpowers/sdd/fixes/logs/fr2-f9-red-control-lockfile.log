@@ -1,0 +1,3 @@
+# lockfile.sh at fb32a5f, harness:  M bench/ab_tests/concurrent.sh  M bench/ab_tests/fake/cargo ?? bench/ab_tests/digest.sh ?? bench/ab_tests/results.sh 
+PASS lockfile
+rc=0

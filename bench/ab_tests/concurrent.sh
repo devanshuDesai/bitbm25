@@ -14,8 +14,9 @@ wait $p1 || fail "analysis run one: $(tail -3 "$WORK/one.out")"
 wait $p2 || fail "analysis run two: $(tail -3 "$WORK/two.out")"
 for run in "one a $c1" "one b $c2" "two a $c3" "two b $c4"; do
 	set -- $run
-	got=$(grep -h "^round=.* variant=$2 " "$AB_LOGS"/ab-"$1"-*.log | sed 's/.* result=\([^ ]*\).*/\1/' | sort -u)
-	[ "$got" = "$(blob "$3")" ] || fail "analysis run $1 side $2 measured $got, not $3's build ($(blob "$3"))"
+	got=$(grep -h "^round=.* variant=$2 " "$AB_LOGS"/ab-"$1"-*.log | sed 's/.* phase_instructions=\([^ ]*\).*/\1/' | sort -u)
+	want=$(printf '%d' "0x$(blob "$3" | cut -c1-7)")
+	[ "$got" = "$want" ] || fail "analysis run $1 side $2 measured build $got, not $3's ($want)"
 done
 # Postgres: a second run, building while the first holds its clusters, then waiting for the lock
 : "${PG_CONFIG:=/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin/pg_config}"
