@@ -1198,4 +1198,18 @@ mod tests {
         let sizes: Vec<usize> = log.iter().map(Vec::len).collect();
         assert!(sizes.iter().any(|&n| n == cap) && sizes.iter().all(|&n| n <= cap), "batches of at most {cap}: {sizes:?}");
     }
+
+    /// B2: the Greek stemmer panicked on "ισαισα", so building an index over it, flushing a row
+    /// holding it and searching for it all failed under `stemmer = 'el'`. Each runs, and the
+    /// search finds both rows.
+    #[pg_test]
+    fn greek_stemmer_indexes_and_finds_every_word() {
+        Spi::run(
+            "CREATE TABLE gr (id int, body text); INSERT INTO gr VALUES (1, 'το ισαισα εδώ'), (2, 'άλλο κείμενο');
+             CREATE INDEX gr_idx ON gr USING bitbm25 (body) WITH (stemmer = 'el');
+             INSERT INTO gr VALUES (3, 'ένα ισαισα ακόμα')",
+        )
+        .unwrap();
+        assert_eq!(Spi::get_one::<String>("SELECT string_agg(id::text, ',' ORDER BY id) FROM gr WHERE body ==> 'ισαισα'").unwrap().as_deref(), Some("1,3"));
+    }
 }
