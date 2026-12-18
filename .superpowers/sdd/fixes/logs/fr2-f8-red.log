@@ -1,0 +1,10 @@
+# framed.sh at c596186, harness: ?? bench/ab_tests/framed.sh 
+FAIL framed: a run whose results differ succeeded
+FAIL framed: case 2 (SELECT '' WHERE ab_build() = '6489441d399bb593c3a1dd9c497261466ca2b4bb') is not reported different: # median case 2 b vs a: instructions 1.18M [1.03-1.33] vs 1.21M [1.04-1.37] (+1.999%); results equal
+FAIL framed: case 3 (SELECT CASE WHEN ab_build() = '6489441d399bb593c3a1dd9c497261466ca2b4bb' THEN NULL ELSE '' END) is not reported different: # median case 3 b vs a: instructions 1.37M [1.36-1.37] vs 1.24M [1.12-1.36] (-9.122%); results equal
+FAIL framed: case 4 (SELECT x FROM unnest(CASE WHEN ab_build() = '6489441d399bb593c3a1dd9c497261466ca2b4bb' THEN ARRAY[E'p
+q'] ELSE ARRAY['p', 'q'] END) x) is not reported different: # median case 4 b vs a: instructions 1.86M [1.73-1.99] vs 1.68M [1.68-1.68] (-9.994%); results equal
+FAIL framed: case 5 (SELECT nextval('ab_s1') % 2) is not reported different: # median case 5 b vs a: instructions 1.25M [1.21-1.28] vs 1.17M [1.07-1.28] (-5.948%); results equal
+FAIL framed: case 6 (SELECT (nextval('ab_s2') + (ab_build() = '6489441d399bb593c3a1dd9c497261466ca2b4bb')::int) % 2) is not reported different: # median case 6 b vs a: instructions 1.46M [1.38-1.55] vs 1.59M [1.51-1.67] (+8.637%); results equal
+(work kept in /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T//ab-test-framed.HRmYBC)
+rc=1
