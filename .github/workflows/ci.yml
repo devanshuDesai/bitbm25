@@ -99,7 +99,7 @@ jobs:
           cargo pgrx init --pg${{ matrix.pg }} download \
             --configure-flag=--enable-injection-points --configure-flag=--enable-tap-tests
           # pgrx installs the server only; the specs and TAP tests also need these from its source.
-          cd ~/.pgrx/${{ matrix.pg }}.*/
+          cd "$(dirname "$(ls -d ~/.pgrx/${{ matrix.pg }}.*/pgrx-install)")"
           for d in src/test/modules/injection_points src/test/isolation src/test/perl; do
             make -C "$d" install
           done
@@ -112,7 +112,7 @@ jobs:
         with:
           name: pg${{ matrix.pg }}-logs
           path: |
-            ~/.pgrx/*.log
+            /home/runner/.pgrx/*.log
             pg/tmp_check/log
             pg/output_iso
             pg/regression.diffs
