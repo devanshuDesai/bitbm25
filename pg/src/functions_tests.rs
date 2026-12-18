@@ -450,6 +450,32 @@ mod tests {
         assert_eq!(runs("SELECT bitbm25.highlight(body, stemmer => 'en') FROM docs WHERE body ==> 'apple'"), "<b>apple</b> pie");
     }
 
+    /// F3: a jsonb sub-field document matched a jsonb column's index only, never an expression
+    /// index on the sub-field itself: unbound, the call raised highlight-no-query. It binds to
+    /// that index as its text field.
+    #[pg_test]
+    fn bound_jsonb_subfield_expression_index() {
+        Spi::run("CREATE TABLE jx (id int, meta jsonb); INSERT INTO jx VALUES (1, '{\"title\": \"Apple pie\"}'); CREATE INDEX jx_idx ON jx USING bitbm25 ((meta->>'title'))").unwrap();
+        let sql = "SELECT bitbm25.highlight(meta->>'title') FROM jx WHERE meta->>'title' ==> 'apple'";
+        assert_eq!(decision(sql), "apple|jx_idx|1|null");
+        assert_eq!(runs(sql), "<b>Apple</b> pie");
+    }
+
+    /// F4: candidate indexes were compared without position_gaps, so of two on one column that
+    /// differ only there the first by oid bound, whichever the scan used, and a returned row
+    /// could go unmarked. They conflict, as indexes differing in other settings do.
+    #[pg_test]
+    fn bound_options_conflict_on_position_gaps() {
+        Spi::run(
+            "CREATE TABLE gp (body text); INSERT INTO gp VALUES ('apple pie');
+             CREATE INDEX gp_a ON gp USING bitbm25 (body) WITH (positions = true);
+             CREATE INDEX gp_b ON gp USING bitbm25 (body) WITH (positions = true, position_gaps = 'preserve')",
+        )
+        .unwrap();
+        let f = fields("SELECT bitbm25.highlight(body) FROM gp WHERE body ==> 'apple'");
+        assert_eq!((f[0].as_str(), id_of(&f)), ("42P08", "index-settings-conflict"), "{f:?}");
+    }
+
     #[pg_test]
     fn bound_right_side_levels() {
         bound_tables();
