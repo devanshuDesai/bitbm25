@@ -585,11 +585,17 @@ mod tests {
             assert_eq!(runs(&alone), "<b>apple</b> pie", "{why}: {alone}");
         }
         // moved across levels: from a level's WHERE to the call in its target list, the column
-        // grouped away or on an outer join's nullable side there (R17 (b), (c)): only `pie` binds
-        for (sql, why) in [
-            ("SELECT (SELECT bitbm25.highlight(d.body)) FROM docs d JOIN authors a ON a.id = d.id + 1 WHERE d.body ==> a.bio AND d.body ==> 'pie' GROUP BY d.body", "R17 (c)"),
-            ("SELECT (SELECT bitbm25.highlight(d.body)) FROM docs d LEFT JOIN authors a ON a.id = d.id + 1 WHERE d.body ==> a.bio AND d.body ==> 'pie'", "R17 (b)"),
+        // grouped away or on an outer join's nullable side there (R17 (b), (c)): only `pie` binds.
+        // On Postgres 18 the grouped level's call names the document through the grouping, which
+        // no `==>` names, so nothing binds there (F1's own R17 (c) control finds the same).
+        for (sql, why, grouped) in [
+            ("SELECT (SELECT bitbm25.highlight(d.body)) FROM docs d JOIN authors a ON a.id = d.id + 1 WHERE d.body ==> a.bio AND d.body ==> 'pie' GROUP BY d.body", "R17 (c)", true),
+            ("SELECT (SELECT bitbm25.highlight(d.body)) FROM docs d LEFT JOIN authors a ON a.id = d.id + 1 WHERE d.body ==> a.bio AND d.body ==> 'pie'", "R17 (b)", false),
         ] {
+            if grouped && cfg!(feature = "pg18") {
+                assert_eq!(decision(sql), "unbound", "{why}: {sql}");
+                continue;
+            }
             assert_eq!(decision(sql), "pie|docs_idx|1|null", "{why}: {sql}");
             assert_eq!(runs(sql), "apple <b>pie</b>", "{why}: {sql}");
         }
