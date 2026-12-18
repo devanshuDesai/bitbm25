@@ -101,8 +101,8 @@ SQL objects ships the first one.
 | A release whose reader can't read a format that an index uses | Yes, that index | Queries on it fail with `reindex-required` until the rebuild. |
 | `ALTER INDEX ... SET` of an option the build records: a text field's analysis options, `k1`, `b`, `positions` or `position_gaps`, or the index's `engine_tuning`, `order_field` or `partition_by` | Yes, that index | Queries fail with `reindex-required` from the `ALTER` until the rebuild. Inserts and VACUUM go on with the options the index was built with. To make the change without failing queries, build a new index and use the `retired` switchover. A change that leaves the effective value the same, such as an index-level option that a column's own option overrides, needs no rebuild. |
 | The indexed columns | A new index | Build it and use the `retired` switchover. |
-| `target_segment_count` | No | Without `partition_by`, it takes effect at the next build and VACUUM. With `partition_by`, it sets the number of key ranges at the next rebuild. |
-| `max_merged_segment_size` | No | Takes effect at the next VACUUM. |
+| `target_segment_count` | No | Without `partition_by`, it takes effect at the next build and VACUUM. With `partition_by`, it sets how many key ranges the next build asks for, and VACUUM doesn't use it. |
+| `max_merged_segment_size` | No | Takes effect at the next build and VACUUM. |
 | `score_stop_words`, `retired` | No | Takes effect without a rebuild. |
 | A `bitbm25.*` setting | No | Settable per session, role or database. |
 
@@ -112,8 +112,8 @@ another has been tested, since no release exists. A release that drops a format 
 the changelog which indexes need a rebuild, and whether writes go on before it.
 
 To rebuild without blocking writes, use `REINDEX INDEX CONCURRENTLY`, or the `retired` switchover
-in [docs/operations.md](operations.md#rebuild-without-downtime). The switchover is for a standalone
-index. An index on a partition can't be switched alone, and that section says what to do instead.
+in [docs/operations.md](operations.md#rebuild-without-downtime). An index attached to a partitioned
+index can't be switched alone, and that section says what to do instead.
 
 ## Postgres versions
 
@@ -123,8 +123,7 @@ runs on. The packaging workflow in `.github/workflows/package.yml` builds, insta
 smoke-tests the packages for both versions on x86-64 and arm64. It runs on a `v*` tag, on a pull
 request that changes the packaging files or the manifests, and by hand. It publishes nothing, and
 it is the repository's only CI workflow, so the extension's test suite doesn't run in CI.
-`pg/check.sh`, run inside `pg/`, runs the default-feature extension tests against either version.
-[CONTRIBUTING.md](../CONTRIBUTING.md) lists the tests it leaves out.
+[CONTRIBUTING.md](../CONTRIBUTING.md) says how to run the tests against either version.
 
 <!-- owner to set: the policy for adding a Postgres major version once it is released, and for
 dropping one, for example when the PostgreSQL project ends its support. -->
@@ -134,7 +133,7 @@ dropping one, for example when the PostgreSQL project ends its support. -->
 `pg_upgrade` is untested with bitbm25 indexes today. A `pg_dump` and restore is untested too. A
 restore rebuilds every index with `CREATE INDEX` on the new server.
 
-`pg_upgrade` copies relation files, not `$PGDATA/bitbm25_cache`, so the new server starts with no
-cache files. After any major upgrade, run `bitbm25.verify(index)` on each index, which checks
-every page chain and checksum, and prewarm the cache as
-[docs/operations.md](operations.md#prewarm-the-cache) describes.
+The new cluster of a `pg_upgrade` has its own system identifier, so it builds its own cache files.
+After any major upgrade, run `bitbm25.verify(index)` on each index, as
+[docs/operations.md](operations.md#check-an-index-with-bitbm25verify) describes, and prewarm the
+cache as [docs/operations.md](operations.md#prewarm-the-cache) describes.
