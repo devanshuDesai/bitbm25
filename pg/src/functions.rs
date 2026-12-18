@@ -477,7 +477,18 @@ pub(crate) fn tagged_array(p: &Prepared, document: &[Option<String>], begin: &st
 /// whitespace to lines of at most that many characters where words allow; a mark is never split.
 pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String {
     let h = marks_of(p, bitbm25::TextValue::One(document));
-    let marks: Vec<std::ops::Range<usize>> = bitbm25::merge_touching(&h.marks).into_iter().map(|m| m.range).collect();
+    // TIN's merge of marks that overlap or touch, of their ranges alone (a render needs no parts
+    // or terms): one pass
+    let mut marks: Vec<std::ops::Range<usize>> = Vec::new();
+    for (n, m) in h.marks.iter().enumerate() {
+        if n % 4096 == 0 {
+            pgrx::check_for_interrupts();
+        }
+        match marks.last_mut() {
+            Some(last) if m.range.start <= last.end => last.end = last.end.max(m.range.end),
+            _ => marks.push(m.range.clone()),
+        }
+    }
     // the whitespace runs that become line breaks
     let mut breaks: Vec<std::ops::Range<usize>> = Vec::new();
     if let Some(width) = wrap_to.filter(|&w| w > 0).map(|w| w as usize) {
