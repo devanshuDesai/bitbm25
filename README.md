@@ -331,16 +331,20 @@ col.top_k(["new", "york"], k=10)          # terms only; whitespace analyzer, k1 
 each call a list, as above, or a new iterator. Bad queries, analyzer settings or k1/b raise
 `OSError` with a message, and so does a phrase on an index built with `positions=False`. `verify`
 on an index built in memory, not opened from a file, has no saved copy to check and returns at
-once. `save` refuses while a file named like its path plus `.tmp` exists. A crash can leave one.
-Remove it and save again. Searches release the GIL. `top_k` returns ids without scores.
+once. `save` writes `<path>.tmp`, then renames it to the path, and refuses if `<path>.tmp`
+already exists. A crash can leave one. Remove it only after you confirm that a failed save of yours
+left it and that nothing else writes there. Otherwise save to another path. Searches release the
+GIL. `top_k` returns ids without scores.
 `Index.open` uses the analyzer it is given, not the one the file records, so give it the one the
 index was built with. A different one gives wrong results, not an error.
 
 `bitbm25.build` reads rows into batches, indexes several batches at once on its threads into
 temporary segments in a directory named `.bitbm25-build-<pid>-<n>` beside the output file, then
 merges them into the file. Several batches of text can be in memory at once, more with more
-threads, and the merge holds arrays that grow with the number of rows. Open the file with
-`Index.open` and the analyzer the build used.
+threads, and the merge holds arrays that grow with the number of rows. The merge writes
+`<path>.tmp` without the check that `save` makes. It truncates an existing file there, or the file
+that a symbolic link there points to. Give `bitbm25.build` a fresh output path in a directory that
+only you write to. Open the file with `Index.open` and the analyzer the build used.
 
 ## File format
 
@@ -360,10 +364,10 @@ sizes fit together, and reads each field's analyzer text. It refuses other versi
 doesn't check the arrays' checksums, so a damaged array can pass. A mapped file's only copy in
 memory is the OS page cache, which several processes share.
 
-Checksums catch corruption only when the host calls `verify`. A host calls it once per copy: when
-it opens a file, or when it copies a segment out of its own storage. Queries on corrupt bytes that
-were never verified may panic or return wrong results. They never cause undefined behaviour, and the
-scoring loop stays unchecked. Little-endian 64-bit platforms only.
+The arrays' checksums catch corruption only when the host calls `verify`. A host calls it once
+per copy: when it opens a file, or when it copies a segment out of its own storage. Queries on
+corrupt bytes that were never verified may panic or return wrong results. They never cause
+undefined behaviour, and the scoring loop stays unchecked. Little-endian 64-bit platforms only.
 
 ## Collection
 
