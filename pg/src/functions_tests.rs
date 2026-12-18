@@ -477,6 +477,78 @@ mod tests {
         assert_eq!(runs(sql), "<b>Apple</b> pie");
     }
 
+    /// C1 (fixes-fr1): a column or expression key matched the document whatever its opclass, so
+    /// a keyword key's four bytes of options were read as a text field's, and the backend died
+    /// (SIGBUS). Only a text field holds a document: a keyword key is passed over, for the jsonb
+    /// column beside it or another index on the column.
+    #[pg_test]
+    fn bound_passes_over_keys_that_are_not_text_fields() {
+        Spi::run(
+            "CREATE TABLE jk (meta jsonb, body text);
+             INSERT INTO jk VALUES ('{\"title\": \"running fast\"}', 'running fast');
+             CREATE INDEX jk_json ON jk USING bitbm25 ((meta->>'title') bitbm25_keyword_ops, meta);
+             CREATE INDEX jk_kw ON jk USING bitbm25 (body bitbm25_keyword_ops);
+             CREATE INDEX jk_text ON jk USING bitbm25 (body)",
+        )
+        .unwrap();
+        let json = "SELECT bitbm25.highlight(meta->>'title') FROM jk WHERE meta->>'title' ==> 'running'";
+        assert_eq!(runs(json), "<b>running</b> fast");
+        assert_eq!(decision(json), "running|jk_json|2|[\"title\"]");
+        let column = "SELECT bitbm25.highlight(body) FROM jk WHERE body ==> 'running'";
+        assert_eq!(runs(column), "<b>running</b> fast");
+        assert_eq!(decision(column), "running|jk_text|1|null");
+        assert_eq!(Spi::get_one::<i32>("SELECT 1").unwrap(), Some(1), "the backend that planned them lives on");
+    }
+
+    /// C3 (fixes-fr1): with a jsonb column and an expression on its sub-field in one index, the
+    /// highlight took whichever key came first, while the scan answers from the expression (an
+    /// exact text field before a jsonb path, `target_of`). Both orders highlight with the
+    /// expression's stemmer.
+    #[pg_test]
+    fn bound_jsonb_subfield_prefers_the_expression_key() {
+        Spi::run(
+            "CREATE TABLE ja (meta jsonb); INSERT INTO ja VALUES ('{\"title\": \"running fast\"}');
+             CREATE INDEX ja_idx ON ja USING bitbm25 (meta, (meta->>'title') bitbm25_text_ops (stemmer = 'en'));
+             CREATE TABLE jb (meta jsonb); INSERT INTO jb VALUES ('{\"title\": \"running fast\"}');
+             CREATE INDEX jb_idx ON jb USING bitbm25 ((meta->>'title') bitbm25_text_ops (stemmer = 'en'), meta)",
+        )
+        .unwrap();
+        for (table, attno) in [("ja", 2), ("jb", 1)] {
+            let sql = format!("SELECT bitbm25.highlight(meta->>'title') FROM {table} WHERE meta->>'title' ==> 'run'");
+            assert_eq!(runs(&sql), "<b>running</b> fast", "{table}");
+            assert_eq!(decision(&sql), format!("run|{table}_idx|{attno}|null"), "{table}");
+        }
+    }
+
+    /// C2 (fixes-fr1): F1 checked R17 for a right side's Var at every level, so a correlated
+    /// reference to a level above the call, which Postgres evaluates there for the call as for
+    /// the `==>`, was dropped where that level groups or outer-joins it: `apple pie` highlighted
+    /// as `apple <b>pie</b>`, or with nothing else bound raised highlight-no-query. Such a
+    /// reference binds; a Var moved to the call from another place of its own level (a SubLink,
+    /// the WHERE of a level above the call) is still checked there.
+    #[pg_test]
+    fn bound_correlated_outer_columns() {
+        bound_tables();
+        Spi::run("INSERT INTO authors VALUES (2, 'apple')").unwrap();
+        let sub = |extra: &str| format!("(SELECT bitbm25.highlight(d.body) FROM docs d WHERE d.body ==> a.bio{extra} LIMIT 1)");
+        for (from, why) in [("FROM authors a WHERE a.id = 2 GROUP BY a.bio", "grouped"), ("FROM src s LEFT JOIN authors a ON a.id = s.id + 1", "outer-joined")] {
+            let both = format!("SELECT {} {from}", sub(" AND d.body ==> 'pie'"));
+            assert_eq!(runs(&both), "<b>apple</b> <b>pie</b>", "{why}: {both}");
+            assert_eq!(decision(&both), "a.bio^1,pie|docs_idx|1|null", "{why}: {both}");
+            let alone = format!("SELECT {} {from}", sub(""));
+            assert_eq!(runs(&alone), "<b>apple</b> pie", "{why}: {alone}");
+        }
+        // moved across levels: from a level's WHERE to the call in its target list, the column
+        // grouped away or on an outer join's nullable side there (R17 (b), (c)): only `pie` binds
+        for (sql, why) in [
+            ("SELECT (SELECT bitbm25.highlight(d.body)) FROM docs d JOIN authors a ON a.id = d.id + 1 WHERE d.body ==> a.bio AND d.body ==> 'pie' GROUP BY d.body", "R17 (c)"),
+            ("SELECT (SELECT bitbm25.highlight(d.body)) FROM docs d LEFT JOIN authors a ON a.id = d.id + 1 WHERE d.body ==> a.bio AND d.body ==> 'pie'", "R17 (b)"),
+        ] {
+            assert_eq!(decision(sql), "pie|docs_idx|1|null", "{why}: {sql}");
+            assert_eq!(runs(sql), "apple <b>pie</b>", "{why}: {sql}");
+        }
+    }
+
     /// F4: candidate indexes were compared without position_gaps, so of two on one column that
     /// differ only there the first by oid bound, whichever the scan used, and a returned row
     /// could go unmarked. They conflict, as indexes differing in other settings do.
