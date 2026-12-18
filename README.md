@@ -1,5 +1,7 @@
 # bitbm25
 
+[![ci](https://github.com/devanshuDesai/bitbm25/actions/workflows/ci.yml/badge.svg)](https://github.com/devanshuDesai/bitbm25/actions/workflows/ci.yml)
+
 Exact-BM25 full-text search kernel, built to be hosted: by a Postgres extension, an analytics
 engine, or its own `Collection`. The core holds no files, locks or threads. It reads segments from
 bytes the host owns, takes the host's row ids, and returns matches in score order for as long as
@@ -62,6 +64,20 @@ cargo test                                # checks results against brute-force B
 uv venv --python 3.12                     # the Python module needs Python 3.12 or later
 uv pip install .                          # Python module `bitbm25`, used by open-search-bench
 ```
+
+## Tests
+
+CI (`.github/workflows/ci.yml`) runs on every pull request and every push to `main`, in three
+parallel jobs. One runs the engine's cargo tests. The other two run `pg/check.sh` on Postgres 17
+and 18: the pgrx tests, the isolation specs and the TAP tests. `check.sh` fails when a suite runs
+nothing, and prints how many tests each suite ran. Two things CI doesn't run:
+
+- the Lead comparisons in `pg/t/030` to `033`, which skip unless `LEAD_PORT` names a running Lead
+  server;
+- `merge_peak_is_bounded` in `tests/covering_memory.rs`, which only runs in a release build:
+  `cargo test --release --test covering_memory`.
+
+Run the Postgres suites locally with `(cd pg && ./check.sh 18)`.
 
 ## Rust
 
