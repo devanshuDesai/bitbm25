@@ -32,8 +32,9 @@ Release packages, for Postgres 17 and 18 on x86-64 and arm64, carry every tokeni
 `lindera_zh` (its CC-CEDICT dictionary is CC BY-SA 4.0; see "Tokenizers with large data" under
 [Index options](#index-options)). Each is built from `packaging/` by `packaging/build.sh`, which
 fails if CC-CEDICT reaches the package, and smoke-tested by `packaging/smoke.sh` (a fresh cluster,
-an index for each tokenizer, a query) in `.github/workflows/package.yml`; publishing them to the
-repositories below is a release step.
+a ranked query, a search with each packaged analysis feature, `lindera_zh` refused, no `test_`
+function or setting) in `.github/workflows/package.yml`; publishing them to the repositories below
+is a release step.
 
 | Artifact | Built from | Install |
 |---|---|---|
@@ -42,22 +43,28 @@ repositories below is a release step.
 | Homebrew, for `postgresql@17` and `postgresql@18` | `packaging/homebrew/pg_bitbm25.rb` (a tap's formula) | `brew install <tap>/pg_bitbm25` |
 | Docker | `packaging/docker/Dockerfile` (`postgres:17` or `postgres:18`, the files added) | `docker run -e POSTGRES_PASSWORD=.. <image>` |
 | PGXN (a source distribution) | `META.json` | build from source, below |
-| Files | `packaging/build.sh <17\|18> [pg_config]` → `packaging/out/<pg>-<arch>/`, a tree of `pg_config`'s install paths | copy the tree onto `/` |
+| Files | `sh packaging/build.sh <17\|18> [pg_config]`, from the repository root, → `packaging/out/<pg>-<arch>/`, a tree of `pg_config`'s install paths | copy the tree onto `/` |
 
 Each package installs the licences and notices of the code and data it embeds (see [Analysis
 data licences](../README.md#analysis-data-licences)) under `pg_config --docdir`, in
 `extension/pg_bitbm25/`.
 
-From source, with Rust and [cargo-pgrx](https://github.com/pgcentralfoundation/pgrx) 0.20.1:
+From source, with Rust and [cargo-pgrx](https://github.com/pgcentralfoundation/pgrx) 0.20.1, from
+the repository root (the commands stop at the first error):
 
 ```bash
-cargo install cargo-pgrx --version 0.20.1 --locked
-cargo pgrx init --pg18 "$(which pg_config)"
-cargo pgrx install --release --pg-config "$(which pg_config)"
+(
+	set -eu
+	PG_CONFIG=$(command -v pg_config)
+	cargo install cargo-pgrx --version 0.20.1 --locked
+	cd pg
+	cargo pgrx init --pg18 "$PG_CONFIG"
+	cargo pgrx install --release --pg-config "$PG_CONFIG"
+)
 ```
 
-That builds none of the large-data tokenizers; `sh packaging/build.sh 18 "$(which pg_config)"`
-builds the release set.
+That builds none of the large-data tokenizers; `sh packaging/build.sh 18 /path/to/pg_config`, from
+the repository root, builds the release set.
 
 ## SQL
 
@@ -101,18 +108,21 @@ builds the release set.
   `WHERE bitbm25.alias(description, 'grams') ==> 'sho'` (ParadeDB's `alias`).
 - `bitbm25.score(ctid)`: the row's exact BM25 score for the `==>` on its table, anywhere above
   that table's scan (select list, `ORDER BY`, joins, subqueries, `RETURNING`). A join scores each
-  table's side with its own call (see Joins above). A row rechecked after a concurrent update (READ
-  COMMITTED) has a NULL score.
+  table's side with its own call (see Joins above). A call the planner can't bind to a searching
+  scan raises [score-unbound](docs/errors/score-unbound.md), or
+  [score-without-search](docs/errors/score-without-search.md) when no scan in the query searches.
+  A row rechecked after a concurrent update (READ COMMITTED) has a NULL score.
 - Several `==>` on one index combine with `AND`, `OR`, `NOT` and covered-column filters; the
   index evaluates the whole tree with SQL's three-valued logic, and Postgres rechecks whatever the
   index can't evaluate (EXPLAIN lists it under `Not Pushed Down`). `==>` on columns no one index
   holds together (several bitbm25 indexes in one query) run as one scan over those indexes
   (EXPLAIN: `Custom Scan (bitbm25 multi)`, `Source: ix_t (leaves 0)`, `Source: ix_b (leaves
   1)`): an `AND` intersects the indexes that own a top-level conjunct (`Combine: intersect`,
-  `Driving:`; another index's leaves are probed per candidate, `Probed:`), an `OR` unites every
-  index's rows (`Combine: union`), each before any heap fetch; every leaf is answered under its
-  own index's analysis and statistics, the score the sum over the whole tree as one index would
-  give it. A restriction another Postgres index answers (a btree's `author_id = 42`, an `IN`
+  `Driving:`; another index's leaves are probed per candidate, `Probed:`, which reads each
+  candidate's heap row), an `OR` unites every index's rows (`Combine: union`); every leaf is
+  answered under its own index's analysis and statistics, the score the sum over the whole tree as
+  one index would give it.
+  A restriction another Postgres index answers (a btree's `author_id = 42`, an `IN`
   list, `IS NULL`, an `OR` of such) is read as that index's bitmap in the same scan (`Source:
   author_idx (bitmap: author_id = 42)`); under row-level security only a leakproof one, as
   Postgres's own index scans (`bitbm25.enable_index_probe`, on by default; off, the restriction
@@ -234,8 +244,10 @@ keys, and writes one segment per range (more under `max_merged_segment_size`), k
 a range of their own. A key holding more than a range's share stays whole in one range, so a range
 can hold more. The columns are part of the index's definition (changing them needs `REINDEX`);
 the cuts are the build's, and `bitbm25.index_info` shows them with each range's rows. A flush of
-the pending rows writes one segment per range its rows touch, and VACUUM merges segments of one
-range only, so no segment spans two ranges. A filter on the key settles whole segments (EXPLAIN
+the pending rows writes one segment per range its rows touch, and VACUUM merges only segments of
+one merge group. With a one-column key a group is one range, so no segment spans two ranges; with
+several key columns a group follows the first column's bounds and can cover neighbouring ranges.
+A filter on the key settles whole segments (EXPLAIN
 ANALYZE's `Segments Pruned`), and the planner counts only the segments such a filter (a constant
 at planning) can match, and their share of the postings, for a user who may see the key's
 statistics. Rows and scores never depend on it.
@@ -343,13 +355,17 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
 
 ## How it stores and maintains the index
 
-- Everything is in the index's own pages, WAL-logged with Postgres's Generic WAL and full page
-  images: crash recovery, streaming replicas, base backups and PITR work as for any index.
-- Each backend maps the index's segments from cache files under `$PGDATA/bitbm25_cache`, built on
-  first use from the pages and checked against them. Disk use is the index plus its cache.
+- Everything is in the index's own pages, which follow the WAL rules of Postgres's own indexes:
+  crash recovery, streaming replicas, base backups and PITR work as for any index.
+- Each backend maps the index's segments from cache files under `$PGDATA/bitbm25_cache`. A missing
+  file is built from the pages and checked against them; opening an existing file checks its
+  header and layout, not its sections' checksums (see
+  [docs/operations.md](../docs/operations.md#how-a-cache-file-is-built-and-checked)). Disk use is
+  the index plus its cache.
 - Inserts append to a pending list. Queries search it like any other segment. Once it passes
-  `max_mutable_segment_size` bytes or 16,384 rows, the inserting backend flushes it into a new
-  segment.
+  `max_mutable_segment_size` bytes or 16,384 rows, the inserting backend flushes it when the
+  index's structure lock is free, and waits for the lock once the list is four times past either
+  threshold.
 - VACUUM excludes dead rows, flushes, merges segments as the engine's merge plan says within
   `maintenance_work_mem` (a merge that needs more is skipped), and frees pages no snapshot can
   read. The index does not shrink except through REINDEX.
@@ -404,44 +420,28 @@ columns and 3.9 s on two indexes (the matcher reads every row); a `LATERAL` top 
 ## Rebuilding without downtime
 
 To rebuild an index as it is defined, `REINDEX INDEX CONCURRENTLY docs_idx`: Postgres builds a copy
-beside it while writes go on, then swaps the copy in.
+beside it while writes go on, then swaps the copy in. After a failed run, Postgres's
+[`REINDEX`](https://www.postgresql.org/docs/18/sql-reindex.html) documentation says which invalid
+index it left and which one to drop.
 
 To change the definition (another tokenizer, positions, more columns), build the new index beside
-the old one and switch with `retired`. `retired = true` (settable with `ALTER INDEX ... SET`, no
-rebuild) takes an index out of planning:
+the old one with `retired = true`, switch both indexes' `retired` settings in one transaction, and
+drop the old index. `retired = true` (settable with `ALTER INDEX ... SET`, no rebuild) takes an
+index out of planning. For positions on one field, the
+[phrase-needs-positions](docs/errors/phrase-needs-positions.md) HINT writes this switchover from
+the catalog; [docs/operations.md](../docs/operations.md#rebuild-without-downtime) says what that SQL
+checks, what it doesn't, and what to check yourself. An index attached to a partitioned index can't
+be switched alone.
 
-```sql
-CREATE INDEX CONCURRENTLY docs_new ON public.docs USING bitbm25 (title, body)
-	WITH (positions = true, retired = true);
-DO $swap$ BEGIN
-	IF NOT EXISTS (SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
-		WHERE i.indexrelid = pg_catalog.to_regclass('public.docs_new') AND i.indrelid = 'public.docs'::regclass
-			AND i.indisvalid AND 'retired=true' = ANY (c.reloptions)) THEN
-		RAISE EXCEPTION 'public.docs_new is missing, not valid or not retired';
-	END IF;
-	ALTER INDEX public.docs_new SET (retired = false);
-	ALTER INDEX public.docs_idx SET (retired = true);
-	ALTER INDEX public.docs_idx RENAME TO docs_idx_retired;
-END $swap$;
-DROP INDEX CONCURRENTLY public.docs_idx_retired;
-```
-
-Run it with `psql -v ON_ERROR_STOP=1`, outside a transaction block. The `DO` block swaps nothing
-unless the new index is on the table, valid and retired, and the drop finds the old index only
-under the name the committed swap gave it, so a failed step leaves the old index serving. This is
-the shape of the `phrase-needs-positions` HINT. It suits a standalone index: an index on a
-partition can't be swapped alone. [docs/operations.md](../docs/operations.md#rebuild-without-downtime)
-covers a failed build and partitioned tables.
-
-Two live indexes whose fields' settings differ make `==>` fail with
-[index-settings-conflict](docs/errors/index-settings-conflict.md), so the new index is built
-retired and the two are flipped in one transaction. Cached plans are replanned at the flip. Both
-concurrent builds use parallel workers as `CREATE INDEX` does, block no writes, and end with the build
-summary NOTICE when it is on. A concurrent build that fails can leave an invalid index, as any
-index's can, or none if it failed early: check `pg_index.indisvalid`, drop an invalid one with
-`DROP INDEX CONCURRENTLY` and run the build again. `t/042_concurrently.pl` tests
-both builds, serial and with two workers, under concurrent inserts, updates and deletes, and then
-the switchover.
+Two indexes that are not retired and can answer the same `==>` (a partial index only for a query
+that implies its predicate) make it fail with
+[index-settings-conflict](docs/errors/index-settings-conflict.md) when the searched field's
+analyzer, search analyzer, `k1` or `b` differ, so the new index is built retired and the two are
+flipped in one transaction. Cached plans are replanned at the flip. Both concurrent builds use
+parallel workers as `CREATE INDEX` does, block no writes, and end with the build summary NOTICE
+when they take at least `bitbm25.build_summary_min_duration`. `t/042_concurrently.pl` tests both
+builds, serial and with two workers, under concurrent inserts, updates and deletes, and then the
+switchover.
 
 ## Execution and scale
 
@@ -524,8 +524,9 @@ as each partition's scores are on its own scale.
 
 ### `partition_by`
 
-An index built with `partition_by` (see Index options) keeps each segment within one range of the
-key, so a filter on the key at the scan (`tenant = 7`, a range of `at`) skips the segments outside
+An index built with `partition_by` (see Index options) keeps each segment within one range of a
+one-column key (several key columns: see Index options), so a filter on the key at the scan
+(`tenant = 7`, a range of `at`) skips the segments outside
 it without reading them: EXPLAIN ANALYZE counts them as `Segments Pruned`, and the planner estimates
 the scan from the segments such a filter can match, when the filter is a constant at planning and
 the user may see the key's statistics. Rows and scores equal the same index without `partition_by`:
@@ -536,23 +537,16 @@ round). Choose the key the selective filters use; a key with a few very common v
 of uneven rows (a value never spans two ranges). A keyword key's cuts follow `ANALYZE`'s histogram,
 which sorts in the column's collation: under a collation other than the index's `"C"`, ranges can be
 uneven (rows and scores are unaffected). A large `target_segment_count` with `partition_by` makes
-that many builders and as many small segments a flush can write; the build's memory is split among
-them.
+that many builders, and a flush writes a segment for each range its rows touch; the build's memory
+is split among the builders.
 
-`bitbm25.prewarm(index, mode => 'cache')` makes every segment's cache file ready (building a missing
-one from the index's pages) and reads it through, so the first query after a restart, a standby's
-promotion or a cache wipe maps its segments and builds none; `'all'` also reads the index's pages
-into shared buffers. `EXECUTE` is the superuser's to grant, as for `cache_bytes`, and the role
-also needs `SELECT` on each index's table. The statement below prewarms one database's indexes (the
-one it connects to); run it in each database that has bitbm25 indexes. At startup, from a script:
-
-```sh
-pg_ctl -D "$PGDATA" start -w &&
-psql -XAtc "SELECT bitbm25.prewarm(c.oid::regclass) FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE a.amname = 'bitbm25' AND c.relkind = 'i'"
-```
-
-The same statement can run from whatever else starts the server (a service unit's post-start step,
-a container's entrypoint) once it accepts connections.
+`bitbm25.prewarm(index, mode => 'cache')` makes the cache file of each segment the index has when
+it runs ready (building a missing one from the index's pages) and reads it through; `'all'` also
+reads the index's pages into shared buffers. Later flushes, merges and evictions can still leave a
+query a file to build or read. `EXECUTE` is the superuser's to grant, as for `cache_bytes`, and the
+role also needs `SELECT` on each index's table.
+[docs/operations.md](../docs/operations.md#prewarm-the-cache) has a script that prewarms every
+valid index in every database of a server and stops at the first error.
 
 ## TINQL equivalents of tsquery operators
 
@@ -616,9 +610,11 @@ a container's entrypoint) once it accepts connections.
   parameterized scan, scores per outer row. Over an inheritance parent such a join clause is
   refused.
 - Several bitbm25 indexes in one query run as one scan that intersects or unites them (see SQL
-  above) when the tree allows. A tree neither form takes runs as the matcher (a heap scan that
-  analyzes each row under every index, O(table)). One index over every column searched is the
-  fast plan.
+  above) when the tree allows; some ordered plans stop early, and others read every candidate or
+  probe heap rows. A tree neither form takes runs as the matcher (a heap scan that analyzes each
+  row under every index, O(table)), or fails with
+  [matcher-scan-disabled](docs/errors/matcher-scan-disabled.md) when
+  `bitbm25.enable_matcher_scan` is off. One index over every column searched is the fast plan.
 - Heap tables only.
 - Partitioned tables and inheritance parents: see Execution and scale. Under
   `bitbm25.partition_statistics = global`, an inheritance parent is refused (its children's
@@ -626,25 +622,28 @@ a container's entrypoint) once it accepts connections.
 - On a replica, a query that reads pages the primary has since reused, or a count that a merge
   overtakes, fails with SQLSTATE 40001 and should be retried. `hot_standby_feedback = on` keeps the
   first from happening outside feedback lag.
-- Rows in the pending list are searched through a segment each backend builds in memory, again
-  after every insert by anyone: a table under steady inserts pays up to
-  `max_mutable_segment_size` of text analysis per backend per change. Lower the option, or
-  expect slower queries, on such tables.
-- Cache files are per server, not replicated: after a failover (or a restore) every segment's file
-  is rebuilt from the index's pages by the first backend that needs it, and a `statement_timeout`
-  shorter than one segment's copy keeps cancelling that. Run one query without the timeout first.
+- Rows in the pending list are searched through a segment each backend builds in memory, by
+  default again after every insert by anyone: a table under steady inserts pays text analysis in
+  every backend that searches it, and the list can grow past `max_mutable_segment_size` before a
+  flush. Lower the option, or expect slower queries, on such tables.
+- Cache files are per server, not replicated: a backend builds a missing one from the index's pages
+  when it first needs it, and a `statement_timeout` shorter than one segment's copy keeps
+  cancelling that. Prewarm with the timeout off first
+  ([docs/operations.md](../docs/operations.md#prewarm-the-cache)).
 - A backend lets go of the cache files of merged-away segments when it next opens the index, so
   idle pooled connections can hold deleted files' disk space.
-- BM25 statistics count every row of the table, as any index's statistics do: under row-level
-  security, scores still reflect the terms of rows the policy hides. `bitbm25.score()` and
-  `==>` ranking use these whole-index statistics (df, average length), including RLS-hidden rows,
-  as other Postgres search indexes do; functions that print or choose by statistics
-  (`explain_query`, `index_info`, snippets' fragment choice) hide them under row-level security,
-  following `pg_stats`.
+- BM25 statistics count the indexed, non-NULL field values of every row the index holds: under
+  row-level security, scores still reflect the terms of rows the policy hides.
+  `bitbm25.score(ctid)` and `==>` ranking use these whole-index statistics (df, average length),
+  including RLS-hidden rows, as other Postgres search indexes do; functions that print or choose
+  by statistics (`explain_query`, snippets' fragment choice) hide them under row-level security,
+  following `pg_stats`, and `index_info` hides discovered `jsonb` paths and `partition_by` bounds
+  but still reports counts.
 - Under `unicode`, a run of CJK ideographs is split into single ideographs, so a multi-ideograph
   word is a phrase and needs positions; `whitespace` keeps it whole.
-- A writer that runs out of room to record its pages (very many crashed writers since the last
-  VACUUM) fails with `bitbm25 metapage is full`; VACUUM clears it.
+- A writer that runs out of room to record its pages (many writers in flight, or many that died
+  since the last VACUUM) fails with `bitbm25 metapage is full`; VACUUM frees the claims of writers
+  that died.
 - Untested this round: temporary tables, `pg_upgrade`, databases created from a template that has
   an index. A logical replication subscriber's own index is tested (`t/041_logical_subscriber.pl`).
 - Not yet measured: write throughput under load, memory.
@@ -654,10 +653,12 @@ calibration, packaging).
 
 ## Tests
 
-`./check.sh 18` (or `17`) runs everything for one Postgres version: the in-backend tests
-(`cargo pgrx test`), the isolation specs in `specs/`, and the TAP tests in `t/` (crashes at every
-allocation point, replicas, concurrent inserts). It needs Postgres built by `cargo pgrx init` with
-`--enable-injection-points --enable-tap-tests`.
+The tests are the in-backend tests (`cargo pgrx test`), the isolation specs in `specs/`, and the
+TAP tests in `t/` (crashes at every allocation point, replicas, concurrent inserts). They need
+Postgres built by `cargo pgrx init` with `--enable-injection-points --enable-tap-tests`.
+[CONTRIBUTING.md](../CONTRIBUTING.md) gives the commands. `check.sh` runs the default-feature set
+with paths of the maintainer's machine; the optional tokenizer tests and the Lead comparisons need
+more setup.
 
 `t/030_lead_compat.pl` compares match sets with a running Lead server (`LEAD_PORT`; see
 `scripts/lead-fixtures.sh` for the image) on 20,000 texts under both tokenizers.

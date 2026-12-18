@@ -18,7 +18,7 @@ The caret and CONTEXT show the leaf. `SELECT reloptions FROM pg_class WHERE oid 
 
 ## Fix
 
-The HINT is the switchover for that field, written from the catalog, which runs as given in psql: the index built again concurrently with positions on that field (`WITH (..., retired = true)`), a `DO` block that checks the new index is there, valid and retired before it swaps `retired` and renames the old index aside, then `DROP INDEX CONCURRENTLY` of the old one under its new name. If any step fails, the old index keeps serving and the drop finds nothing. For an index on a partition, the HINT names the partitioned index to build again instead.
+The HINT is the switchover for that field, written from the catalog: the index built again concurrently with positions on that field (`WITH (..., retired = true)`), a `DO` block that checks the new index exists, is on the same table, is valid and is retired before it swaps `retired` and renames the old index aside, then `DROP INDEX CONCURRENTLY` of the old one under its new name. The block doesn't check the new index's definition or that the names are free, and the `DROP` runs whether or not the block committed, so run the HINT with `psql -X -v ON_ERROR_STOP=1`, outside a transaction block. [docs/operations.md](../../../docs/operations.md#rebuild-without-downtime) says what to check after a failed step. For an index attached to a partitioned index, the HINT names the partitioned index to build again instead.
 
 ## Example
 

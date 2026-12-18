@@ -15,7 +15,7 @@ VOLATILE, PARALLEL UNSAFE; EXECUTE revoked from PUBLIC.
 
 ## Returns
 
-The bytes read: the cache files' sizes, plus `pg_relation_size(index)` with `'all'`. After a restart or a standby's promotion, a first query then maps its segments without building any (`EXPLAIN ANALYZE` shows `Cache Files Built: 0`).
+The bytes read: the cache files' sizes, plus `pg_relation_size(index)` with `'all'`. It covers the segments the index has when it runs. A later flush, merge or VACUUM, or the operating system evicting a file, can leave a later query a file to build or read.
 
 ## Example
 

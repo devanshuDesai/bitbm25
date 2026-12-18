@@ -14,7 +14,7 @@ VOLATILE, PARALLEL UNSAFE; EXECUTE revoked from PUBLIC.
 
 ## Returns
 
-Bytes of the regular files in the index's cache directory on this server: its cache files, plus temporary files of builds and files of merged-away segments not yet removed. Deleted files that a backend still maps don't count. 0 when the directory doesn't exist or can't be read. A build writes the cache files of the segments it publishes, so the value is not 0 just because no query has run.
+Bytes of the regular files in the index's cache directory on this server: its cache files, plus temporary files of builds and files of merged-away segments not yet removed. Deleted files that a backend still maps, and entries that can't be read, don't count. 0 when the directory doesn't exist or can't be read. It measures disk use and doesn't tell which segments have a cache file.
 
 ## Example
 
