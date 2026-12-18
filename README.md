@@ -53,9 +53,17 @@ uv pip install .                          # Python module `bitbm25`, used by ope
 
 ## Tests
 
-CI (`.github/workflows/ci.yml`) runs the whole suite on every pull request and every push to
-`main`: the engine's cargo tests, then on Postgres 17 and 18 the pgrx tests, the isolation specs
-and the TAP tests (`pg/check.sh <version>`). Run the same script locally.
+CI (`.github/workflows/ci.yml`) runs on every pull request and every push to `main`, in three
+parallel jobs. One runs the engine's cargo tests. The other two run `pg/check.sh` on Postgres 17
+and 18: the pgrx tests, the isolation specs and the TAP tests. `check.sh` fails when a suite runs
+nothing, and prints how many tests each suite ran. Two things CI doesn't run:
+
+- the Lead comparisons in `pg/t/030` to `033`, which skip unless `LEAD_PORT` names a running Lead
+  server;
+- `merge_peak_is_bounded` in `tests/covering_memory.rs`, which only runs in a release build:
+  `cargo test --release --test covering_memory`.
+
+Run the Postgres suites locally with `(cd pg && ./check.sh 18)`.
 
 ## Rust
 

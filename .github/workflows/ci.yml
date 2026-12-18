@@ -1,6 +1,7 @@
 # Every test suite, on every pull request and every push to main: the engine's cargo tests, then
 # for Postgres 17 and 18 the pgrx in-backend tests, the isolation specs and the TAP tests
-# (pg/check.sh). Tests that need a Lead server skip without LEAD_PORT, as they do locally.
+# (pg/check.sh, which fails when a suite runs nothing). Tests that need a Lead server skip without
+# LEAD_PORT, as they do locally.
 name: ci
 
 on:
@@ -12,9 +13,11 @@ on:
 permissions:
   contents: read
 
+# A pull request's newer commit cancels the run of its older one. Each push to main gets a group of
+# its own, so no push cancels another's run.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -26,12 +29,14 @@ jobs:
   engine:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Rust ${{ env.RUST_TOOLCHAIN }}
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -63,9 +68,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [17, 18]
+        # The minor releases tested locally. cargo-pgrx downloads only the latest minor, so the job
+        # builds the pinned one from its release tarball, whose SHA-256 ftp.postgresql.org publishes.
+        include:
+          - pg: 17
+            version: "17.12"
+            sha256: 9cf136a703d8ee2f83465c43be4e9e8e7930c82b0bfba13be7e2537be769ac55
+          - pg: 18
+            version: "18.7"
+            sha256: 441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd
+    env:
+      # pgrx's own layout, which pg/check.sh looks in.
+      PG_PREFIX: /home/runner/.pgrx/${{ matrix.version }}/pgrx-install
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Build dependencies
         run: |
           sudo apt-get update
@@ -76,47 +94,77 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
       - name: Cache cargo, cargo-pgrx and the build
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             ~/.cargo/bin/cargo-pgrx
             pg/target
+            !pg/target/test-pgdata
           key: pg${{ matrix.pg }}-${{ env.RUST_TOOLCHAIN }}-${{ env.PGRX_VERSION }}-${{ hashFiles('Cargo.lock', 'pg/Cargo.lock') }}
           restore-keys: pg${{ matrix.pg }}-${{ env.RUST_TOOLCHAIN }}-${{ env.PGRX_VERSION }}-
-      - name: Cache the Postgres install
-        id: pgrx
-        uses: actions/cache@v4
-        with:
-          path: ~/.pgrx
-          key: pgrx-${{ env.PGRX_VERSION }}-pg${{ matrix.pg }}-injection-tap-v1
       - name: cargo-pgrx
         run: command -v cargo-pgrx || cargo install cargo-pgrx --version "$PGRX_VERSION" --locked
-      - name: Postgres ${{ matrix.pg }} with injection points and TAP tests
-        if: steps.pgrx.outputs.cache-hit != 'true'
+      # The cache holds the Postgres install and pgrx's config only. It is saved before any test
+      # runs, so no data directory, PID file, log or installed pg_bitbm25 goes in.
+      - name: Restore Postgres ${{ matrix.version }}
+        id: postgres
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.PG_PREFIX }}
+            ~/.pgrx/config.toml
+          key: postgres-${{ matrix.version }}-pgrx-${{ env.PGRX_VERSION }}-injection-tap-v2
+      - name: Build Postgres ${{ matrix.version }} with injection points and TAP tests
+        if: steps.postgres.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        env:
+          VERSION: ${{ matrix.version }}
+          SHA256: ${{ matrix.sha256 }}
         run: |
-          cargo pgrx init --pg${{ matrix.pg }} download \
-            --configure-flag=--enable-injection-points --configure-flag=--enable-tap-tests
-          # pgrx installs the server only; the specs and TAP tests also need these from its source.
-          cd "$(dirname "$(ls -d ~/.pgrx/${{ matrix.pg }}.*/pgrx-install)")"
+          f=postgresql-$VERSION.tar.bz2
+          curl -fsSLO "https://ftp.postgresql.org/pub/source/v$VERSION/$f"
+          curl -fsSLO "https://ftp.postgresql.org/pub/source/v$VERSION/$f.sha256"
+          [ "$(cut -d' ' -f1 "$f.sha256")" = "$SHA256" ] || { echo "published SHA-256 is not the pinned one"; exit 1; }
+          echo "$SHA256  $f" | sha256sum -c -
+          tar xjf "$f"
+          cd "postgresql-$VERSION"
+          # cargo-pgrx 0.20.1's configure for a downloaded Postgres, plus the two test flags.
+          ./configure --prefix="$PG_PREFIX" --with-pgport=288${{ matrix.pg }} --enable-debug --enable-cassert \
+            --enable-injection-points --enable-tap-tests \
+            CPPFLAGS="-DUSE_ASSERT_CHECKING=1 -DRANDOMIZE_ALLOCATED_MEMORY=1"
+          make -j"$(nproc)" world-bin
+          make install-world-bin
+          # The specs and TAP tests also need these, which install-world-bin leaves out.
           for d in src/test/modules/injection_points src/test/isolation src/test/perl; do
             make -C "$d" install
           done
+          cargo pgrx init --pg${{ matrix.pg }}="$PG_PREFIX/bin/pg_config"
+      - name: Save Postgres ${{ matrix.version }}
+        if: steps.postgres.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.PG_PREFIX }}
+            ~/.pgrx/config.toml
+          key: ${{ steps.postgres.outputs.cache-primary-key }}
       - name: pg/check.sh ${{ matrix.pg }}
         timeout-minutes: 60
         working-directory: pg
         run: ./check.sh ${{ matrix.pg }}
-      - name: Logs
+      # upload-artifact leaves out hidden paths such as ~/.pgrx, so the logs are copied out first.
+      - name: Stage logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        run: |
+          mkdir -p ci-logs
+          for f in ~/.pgrx/*.log pg/check_logs pg/output_iso pg/tmp_check/log; do
+            if [ -e "$f" ]; then cp -R "$f" ci-logs/ && echo "staged $f"; fi
+          done
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pg${{ matrix.pg }}-logs
-          path: |
-            /home/runner/.pgrx/*.log
-            pg/tmp_check
-            pg/output_iso
-            pg/regression.diffs
-            pg/regression.out
-            pg/results
-          if-no-files-found: ignore
+          path: ci-logs
+          if-no-files-found: warn
