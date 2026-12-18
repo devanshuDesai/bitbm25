@@ -35,30 +35,40 @@ engine's checks on it, syncs it and renames it into place. `CREATE INDEX` and `R
 to write the cache files of the segments they publish. The first query that needs a file they
 didn't write builds it.
 
-When a backend opens an existing cache file, it checks the file's header and layout, not the
-checksums of its sections. A file that fails these checks is deleted and built again, and the
-server log gets a line that starts `bitbm25: rebuilding damaged cache file` before the rebuild
-starts. A file whose sections are damaged can pass these checks, and queries that read it can
-return wrong results or fail with an error. This is a current limitation.
+Searches don't check a cache file's section checksums when they open the file. The backend checks
+only the header, with its own checksum, and the layout. A file that fails these checks is deleted
+and built again, and the server log gets a line that starts `bitbm25: rebuilding damaged cache file`
+before the rebuild starts. A file whose sections are damaged can pass these checks, and queries that
+read it can return wrong results or fail with an error.
 
 ### Check an index with `bitbm25.verify`
 
-`bitbm25.verify(index)` checks the segments of the index's current manifest on the server where it
-runs. For each segment it compares the pages with the checksum recorded for the segment, compares
-the cache file with the same checksum when the file exists, builds the file when it doesn't, and
-runs the engine's checks on the segment. It also reads each segment's exclusion, the pending list
-and the schema descriptor. It stops at the first problem and raises an error that names it. It
-repairs nothing. It doesn't check the files of segments that have left the manifest, temporary
-files, or the maps that backends already hold. `EXECUTE` on it is revoked from `PUBLIC`, and the
-role also needs the `SELECT` privilege that `index_info` needs.
+`bitbm25.verify(index)` checks one index on the server where it runs. For each segment in the
+index's current manifest, it compares the pages with the checksum recorded for the segment, compares
+the cache file on disk with the same checksum, building the file first if there is none, and runs
+the engine's checks on the segment. It also reads each segment's exclusion, the pending list and
+the schema descriptor. It stops at the first problem and raises an error that names it. It repairs
+nothing. It can't check the maps of cache files that backends already hold, the files of segments
+that have left the manifest, or temporary files. For a partitioned index, run it on each
+partition's index. `EXECUTE` on it is revoked from `PUBLIC`, and the role also needs the `SELECT`
+privilege that `index_info` needs.
 
-If `verify` reports corruption, queries that use the index on that server can return wrong results
-until the index is rebuilt. Deleting a damaged cache file, as the error's HINT suggests, is not
-enough by itself, because a backend that has mapped the file keeps reading its map. Stop the queries
-that use the index on that server. Rebuild the index on the primary with `REINDEX INDEX` or
-`REINDEX INDEX CONCURRENTLY`. The rebuilt index has new pages and a new cache directory on every
-server. Once that server has replayed the rebuild, run `verify` on the rebuilt index there, and
-resume the queries when it passes. If the rebuild or `verify` fails, keep the queries stopped.
+### Recover from corruption
+
+Damage in a cache file is on one server, and a backend that has mapped the file keeps reading its
+map after the file is deleted or rebuilt. Damage in the pages can be on the primary and every
+standby. When a query or `verify` raises `index-corrupted`, or the server log shows
+`bitbm25: rebuilding damaged cache file`, do these steps:
+
+1. Stop the queries that use the index on every server that may have the damage.
+2. Rebuild the index on the primary with `REINDEX INDEX` or `REINDEX INDEX CONCURRENTLY`. The old
+   index stays in use during a concurrent rebuild. The rebuilt index has new pages and a new cache
+   directory on every server.
+3. Wait until each standby among those servers has replayed the rebuild.
+4. Run `verify` on the rebuilt index on each of those servers. Resume the queries on a server once
+   `verify` passes there.
+
+If the rebuild or `verify` fails, keep the queries stopped.
 
 ### The cache stamp
 
@@ -66,21 +76,21 @@ The cache directory holds a `STAMP` file with the cluster's system identifier an
 a standby, the timeline is that of the last WAL record replayed. Before a backend opens or builds a
 cache file, it compares the stamp with the server's. When the stamp is missing, unreadable or
 different, the backend tries to delete the whole `$PGDATA/bitbm25_cache` directory and write a new
-stamp, and it goes on if either step fails. Files that backends have already mapped stay in use. A
-promotion moves the server to a new timeline, and so does a point-in-time recovery or a restore
-that ends in a promotion.
+stamp, and it goes on if either step fails. Files that survive a failed delete, and files that
+backends have already mapped, stay in use. A promotion moves the server to a new timeline, and so
+does a point-in-time recovery or a restore that ends in a promotion.
 
 ## Failover and promotion
 
 ### What a promotion does to the cache
 
-A promotion starts a new timeline, so the promoted server deletes its cache files as
-[the cache stamp](#the-cache-stamp) describes. The first backend that needs a segment then builds
-its file again from the index's pages. A standby that was prewarmed before the promotion loses that
-work. `pg/t/020_replica.pl` tests this.
+A promotion starts a new timeline, so the next backend that opens or builds a cache file tries to
+delete the cache, as [the cache stamp](#the-cache-stamp) describes. Queries then build the files
+again from the index's pages. When the delete succeeds, a standby that was prewarmed before the
+promotion loses that work. `pg/t/020_replica.pl` tests this.
 
-A restart that keeps the timeline keeps the cache files. Only the operating system's page cache
-may be cold afterwards.
+A restart on the same timeline keeps the cache files. Only the operating system's page cache may be
+cold afterwards.
 
 > **Warning:** A cancelled cache build removes its temporary file, so a cancelled query keeps none
 > of the copy it made. If `statement_timeout` is shorter than the time to copy one segment, every
@@ -88,15 +98,15 @@ may be cold afterwards.
 > up. Run the prewarm below with `statement_timeout = 0` before you send traffic.
 
 `bitbm25.index_info` builds the missing cache files of the first 64 segments, which it lists one by
-one. On an index with `partition_by` key ranges, it opens every segment to count the rows in each
+one. On an index with `partition_by` key ranges, it opens every segment to place its rows in a
 range, so it builds every missing cache file. A monitoring query that calls it on a server that was
 just promoted pays for those builds.
 
 ### Prewarm the cache
 
-`bitbm25.prewarm(index regclass, mode text DEFAULT 'cache') RETURNS bigint` makes the cache file of
-each segment in the index's current manifest ready, building a missing one from the index's pages,
-and reads it through. It returns the bytes it read.
+`bitbm25.prewarm(index regclass, mode text DEFAULT 'cache') RETURNS bigint` walks the index's
+current manifest. It builds each missing cache file from the index's pages and reads each file
+through, skipping a file that a concurrent VACUUM removes meanwhile. It returns the bytes it read.
 
 - `mode => 'cache'` builds and reads the cache files.
 - `mode => 'all'` also reads every block of the index into shared buffers, as `pg_prewarm` does.
@@ -107,9 +117,10 @@ every indexed column is enough when no index column is an expression. The functi
 database's indexes, so run it in each database that has bitbm25 indexes. For a partitioned index,
 prewarm each partition's index. The statement in the script below selects those.
 
-This script prewarms every valid bitbm25 index on one server. It needs Bash and `psql`. It covers
-every database that accepts connections and is not a template, and it skips invalid indexes, such
-as one that a failed concurrent build left, and temporary indexes. Save it as
+This script prewarms the valid bitbm25 indexes on one server. It needs Bash and `psql`. It covers
+every database that accepts connections and is not a template. It skips invalid indexes, such as
+one that a failed concurrent build left, temporary indexes, and on a standby, unlogged indexes,
+which a standby can't read. Save it as
 `/usr/local/bin/bitbm25-prewarm.sh`, make it executable with `chmod +x`, and set `PGHOST`,
 `PGPORT`, `PGUSER` and a password source such as `~/.pgpass`, so that `psql` reaches this server as
 a superuser:
@@ -131,17 +142,18 @@ while IFS= read -r -d '' db; do
 			FROM pg_class c
 			JOIN pg_am a ON a.oid = c.relam AND a.amname = 'bitbm25'
 			JOIN pg_index i ON i.indexrelid = c.oid
-			WHERE c.relkind = 'i' AND i.indisvalid AND c.relpersistence <> 't'"
+			WHERE c.relkind = 'i' AND i.indisvalid
+				AND (c.relpersistence = 'p' OR (c.relpersistence = 'u' AND NOT pg_is_in_recovery()))"
 done
 ```
 
 The database names come from `psql` separated by zero bytes, and each one reaches `psql` through
 `PGDATABASE`, so a name with a newline, a space or an `=` is not misread.
 
-The script exits with status 0 only when every call succeeded. Each call made ready the cache files
-of the segments the index had at that moment. A later flush, merge or VACUUM changes the segments,
-and the operating system can evict the files from its page cache, so later queries can still build
-or read cache files.
+The script exits with status 0 only when every call succeeded. Success doesn't show that every cache
+file is still present or in memory. A later flush, merge or VACUUM changes the segments, and the
+operating system can evict the files from its page cache, so later queries can still build or read
+cache files.
 
 ### Promote a server
 
@@ -187,8 +199,9 @@ callback. So the promotion doesn't wait for the prewarm to finish, and the warni
 ## Replicas
 
 A streaming standby replays the index's pages and builds its own cache files, so it needs disk
-space for its own cache. `bitbm25.prewarm` works on a standby too. `pg/t/043_prewarm.pl` checks
-that a standby prewarms the same bytes as its primary.
+space for its own cache. `bitbm25.prewarm` works on a standby too, except on an index of an
+unlogged table, which a standby can't read. `pg/t/043_prewarm.pl` checks that a standby prewarms
+the same bytes as its primary.
 
 A query on a standby can meet two races with replay. The extension raises SQLSTATE 40001 for both,
 with the error id `replica-page-reused`, and the client should retry. Other errors remain possible
@@ -275,7 +288,7 @@ matter for operations:
 | `pending.rows`, `pending.bytes` | Rows in the pending list, which every query searches. By default each backend analyzes the list again when it searches after the list has changed |
 | `merge_debt.excluded_fraction`, `merge_debt.dead_percent_threshold` | The share of all segment rows that are excluded but not yet merged away, and the share of one segment's rows past which VACUUM plans to rewrite that segment |
 | `metapage.claims`, `metapage.bytes`, `metapage.capacity` | The page claims the metapage records, which are those of running writers, of the pending list and of writers that died, and how full the metapage is |
-| `cache.files`, `cache.bytes` | The regular files in the index's cache directory on this server |
+| `cache.files`, `cache.bytes` | The regular files in the index's cache directory on this server, and the sum of their lengths, read before the call opens the segments of `partition_by` ranges |
 | `generation` | A counter that changes when the index's structure changes |
 
 This query collects those keys for every valid bitbm25 index in the current database:
@@ -295,7 +308,8 @@ FROM pg_class c
 JOIN pg_am a ON a.oid = c.relam AND a.amname = 'bitbm25'
 JOIN pg_index x ON x.indexrelid = c.oid AND x.indisvalid
 CROSS JOIN LATERAL bitbm25.index_info(c.oid::regclass) AS i
-WHERE c.relkind = 'i' AND c.relpersistence <> 't';
+WHERE c.relkind = 'i'
+	AND (c.relpersistence = 'p' OR (c.relpersistence = 'u' AND NOT pg_is_in_recovery()));
 ```
 
 `index_info` builds the missing cache files of the segments it opens, as
@@ -304,16 +318,16 @@ promoted, run the query after the prewarm.
 
 ### Cache size
 
-`bitbm25.cache_bytes(index regclass) RETURNS bigint` returns the bytes of the regular files in the
-index's cache directory on this server. `EXECUTE` is revoked from `PUBLIC`, so grant it to a
-monitoring role, which also needs the `SELECT` privilege that `index_info` needs. Or read
+`bitbm25.cache_bytes(index regclass) RETURNS bigint` returns the sum of the lengths of the regular
+files in the index's cache directory on this server. `EXECUTE` is revoked from `PUBLIC`, so grant it
+to a monitoring role, which also needs the `SELECT` privilege that `index_info` needs. Or read
 `cache.bytes` from `index_info`, which needs no `EXECUTE` grant.
 
-The value measures disk use. It counts the temporary files of builds and the files of merged-away
-segments that are not yet removed. It leaves out deleted files that a backend still has mapped and
-directory entries it can't read, and it is 0 when the directory doesn't exist or can't be read. It
-doesn't tell which segments have a cache file. To make every current segment's file ready, run
-`bitbm25.prewarm`.
+The value counts the temporary files of builds and the files of merged-away segments that are not
+yet removed. It leaves out deleted files that a backend still has mapped and directory entries it
+can't read, and it is 0 when the directory doesn't exist or can't be read. The disk space the files
+take can differ from their lengths. The value doesn't tell which segments have a cache file. To
+build the missing files, run `bitbm25.prewarm`.
 
 VACUUM tries to delete the cache files of segments whose pages it recycles. On any server, a backend
 that opens the index also runs a sweep, at most once a minute, that removes stale files.
@@ -355,7 +369,7 @@ rows, segments, bytes, workers and seconds.
 ### What to alert on
 
 - **SQLSTATE XX001 or XX002, error id `index-corrupted`.** Follow
-  [Check an index with `bitbm25.verify`](#check-an-index-with-bitbm25verify).
+  [Recover from corruption](#recover-from-corruption).
 - **SQLSTATE 54000 with `bitbm25 metapage is full`.** The metapage has no room to record another
   writer's page claims. The claims of running writers, of the pending list and of writers that died
   all take room. Look for long-running writers, and run `VACUUM` on the table, which frees the
@@ -368,8 +382,8 @@ rows, segments, bytes, workers and seconds.
 - **A rising rate of SQLSTATE 40001 on standbys.** See [Replicas](#replicas).
 - **The log line `bitbm25: rebuilding damaged cache file`.** A cache file failed the checks that a
   backend runs when it opens one, and the backend started to rebuild it. Those checks don't read
-  the whole file. Check the storage under the data directory, and run `bitbm25.verify` on the
-  index.
+  the whole file, and other backends can still map the damaged file. Check the storage under the
+  data directory, and follow [Recover from corruption](#recover-from-corruption).
 - **`excluded_fraction` above `dead_percent_threshold` after a VACUUM.** At least one segment is
   past the threshold and wasn't rewritten. Check whether that VACUUM ran the index's cleanup pass,
   and see [VACUUM](#vacuum) and [`maintenance_work_mem`](#maintenance_work_mem) for what can leave a
@@ -443,9 +457,9 @@ Memory under load is not measured yet. These are the consumers:
   16,384-row threshold bounds that analysis or a backend's memory, since the list can grow past
   both before a flush runs.
 - A parallel scan's leader passes the pending rows' segment to its workers through shared memory
-  when it is at most `bitbm25.parallel_pending_bytes`, 64 MB by default. Otherwise the participant
-  that claims it builds it. The setting limits the transfer, not the leader's memory, since the
-  leader builds the segment's bytes before it checks their size.
+  when it is at most `bitbm25.parallel_pending_bytes`, 64 MB by default. Otherwise, or when the
+  setting is 0, the participant that claims it builds it. A positive setting limits the transfer,
+  not the leader's memory, since the leader builds the segment's bytes before it checks their size.
 - Cache files are mapped, so their pages sit in the operating system's page cache, shared by every
   backend.
 
@@ -507,12 +521,13 @@ The merge budget and the merge options below can leave it unmerged.
   `excluded_fraction` stays above `dead_percent_threshold` after VACUUM and the merge options below
   don't account for it, raise the setting for the session that runs VACUUM, or set
   `autovacuum_work_mem`, and run VACUUM again.
-- **Merge options.** Without `partition_by`, `target_segment_count` stops a VACUUM merge that would
-  leave fewer segments than the target. With `partition_by`, it sets how many key ranges a build
-  asks for, and VACUUM merges only within a group of ranges and doesn't use it.
-  `max_merged_segment_size` limits the bytes that a merge combines, in builds and in VACUUM. Both
-  options can leave a segment past the threshold unmerged. `REINDEX` builds the index again
-  without the rows that no transaction can still see.
+- **Merge options.** Without `partition_by`, `target_segment_count` shortens a VACUUM merge that
+  would leave fewer segments than the target, though VACUUM still drops a run of segments that have
+  no live row. With `partition_by`, it sets how many key ranges a build asks for, and VACUUM merges
+  only within a group of ranges and doesn't use it. `max_merged_segment_size` limits the bytes that
+  a merge of several segments combines, in builds and in VACUUM. A VACUUM rewrite of one segment
+  runs whatever its size. Both options can leave a segment past the threshold unmerged. `REINDEX`
+  builds the index again without the rows that no transaction can still see.
 
 ### Rebuild without downtime
 
@@ -532,29 +547,24 @@ The generated SQL names the new index `<name>_positions_<oid>` and the old one, 
 It runs three statements:
 
 1. `CREATE INDEX CONCURRENTLY` of the new index, retired.
-2. A `DO` block that checks that the new index exists, is on the same table, is valid and is
-   retired. It then switches the two `retired` settings and renames the old index. If the check
-   or any statement in the block fails, the block changes nothing.
-3. `DROP INDEX CONCURRENTLY` of the index named `<name>_retired_<oid>`.
+2. A `DO` block that finds the old index by its OID. It checks that the new index is valid and
+   retired, is on the old index's table, has its access method, key columns and expressions, and
+   stores positions on the field. It then switches the two `retired` settings and renames the old
+   index to `<name>_retired_<oid>`. If the old index is gone, a check fails or the name is taken,
+   the block changes nothing. It doesn't compare the predicate, the other options or the
+   tablespace.
+3. `DROP INDEX CONCURRENTLY IF EXISTS` of the index named `<name>_retired_<oid>`.
 
-The SQL doesn't check these things:
+Save the SQL to a file and run it with `psql -X -v ON_ERROR_STOP=1 -f <file>`, outside a
+transaction block. A failed `CREATE` or `DO` block then stops the script with the old index still
+serving. Don't paste the SQL into `psql` without `ON_ERROR_STOP`. If the `DO` block fails because
+another index already has the retired name, the `DROP` then removes that index.
 
-- That the two names are free. If one is taken, the `CREATE` or the rename fails.
-- The new index's definition. The `DO` block checks only its table, validity and `retired`
-  setting.
-- That the `DO` block committed before the `DROP`. If `psql` goes on after an error, the `DROP`
-  removes any index that has the retired name.
-
-So check these yourself:
-
-- Run the SQL with `psql -X -v ON_ERROR_STOP=1 -f <file>`, outside a transaction block, so that
-  `psql` stops at the first error.
-- A failed `CREATE` can leave an invalid index under the new name. Before you drop it, confirm from
-  the catalog that it is the index that this run created, that it is not valid, and that
-  `pg_stat_progress_create_index` shows no build of it still running.
-- After an error in a later statement, read the catalog to see which index is retired before you
-  run any statement again. If the `DO` block committed, the new index serves queries, and only the
-  `DROP` is left to run.
+After an error or a lost connection, read the catalog before you run anything again. A failed
+`CREATE` can leave an invalid index under the new name. Postgres's
+[`CREATE INDEX`](https://www.postgresql.org/docs/18/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY)
+documentation says how to recover from that. If the index named `<name>_retired_<oid>` has the OID
+`<oid>`, the `DO` block committed, and only the `DROP` is left to run.
 
 Two indexes that are not retired and can answer the same `==>` make it fail with
 `index-settings-conflict` when the searched field's analyzer, search analyzer, `k1` or `b` differ.
