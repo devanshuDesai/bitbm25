@@ -764,8 +764,10 @@ impl<'a> Examiner<'a> {
     /// bounds aren't known (a miss, a damaged file, or past a limit) is a barrier, kept once for
     /// all groups (G1), so no run crosses it. An entry past what the attempt may still examine is
     /// remembered as a miss, so the next attempt passes it by, and the entries before it are still
-    /// grouped (G2); past the probes or the maps, every older entry is a barrier. A segment whose
-    /// bounds tell no group stands alone. Every collection is reserved at the entries' count (A2).
+    /// grouped (G2); past the probes or the maps, every older entry is a barrier. Either is a limit
+    /// reached, returned with the groups, so an attempt that admits no run is deferred and keeps
+    /// its misses (F5, H2). A segment whose bounds tell no group stands alone. Every collection is
+    /// reserved at the entries' count (A2).
     fn groups(&mut self, entries: &[SegmentEntry], desc: &Descriptor, oid: pg_sys::Oid) -> Result<(Groups, Option<Limit>), Halt> {
         let incarnation = self.incarnation;
         let missed = |i: usize| REJECTIONS.with(|r| r.borrow().missed(oid, incarnation, entries[i].chain.chain_id));
@@ -794,7 +796,7 @@ impl<'a> Examiner<'a> {
             if self.tick() {
                 return Err(Halt::Stopped);
             }
-            if limit.is_some() || missed(i) {
+            if matches!(limit, Some(Limit::Probes | Limit::Maps)) || missed(i) {
                 barriers.push(i);
                 continue;
             }
@@ -810,7 +812,12 @@ impl<'a> Examiner<'a> {
                     }
                     placed.push((ranges.group(&bounds), i));
                 }
-                Ok(Examined::Missing | Examined::Damaged) | Err(Halt::Limit(Limit::Examined)) => {
+                Ok(Examined::Missing | Examined::Damaged) => {
+                    REJECTIONS.with(|r| r.borrow_mut().miss(oid, incarnation, entries[i].chain.chain_id));
+                    barriers.push(i);
+                }
+                Err(Halt::Limit(Limit::Examined)) => {
+                    limit.get_or_insert(Limit::Examined);
                     REJECTIONS.with(|r| r.borrow_mut().miss(oid, incarnation, entries[i].chain.chain_id));
                     barriers.push(i);
                 }

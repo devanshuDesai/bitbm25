@@ -365,6 +365,48 @@ pub(crate) mod tests {
         assert!(REJECTIONS.with(|r| r.borrow().missed(rel.oid(), inc, big.chain.chain_id)), "the oversized entry remembered");
     }
 
+    /// H2 (Codex R2, Sonnet Minor 1): under partition_by, the examination's limit reached during
+    /// grouping is a limit reached (F5). At a 4 MiB cap (8 MiB examined at most), three newest
+    /// 2.5 MiB singletons in ranges of their own leave too little to examine either segment of an
+    /// older eligible pair in a fourth range: the attempt is deferred at that limit, not a wrap
+    /// (`no_run`), and the pair's misses stay for the next attempt.
+    #[pg_test]
+    fn grouping_limit_defers() {
+        // 2,500 short rows a range, more live rows than any newer segment of its range, so no
+        // range's build segment and the singleton after it are a run
+        Spi::run(
+            "CREATE TABLE gl (id serial, tenant int, body text);
+             INSERT INTO gl (tenant, body) SELECT i % 64, 'w' || (i % 7) || ' t' || i FROM generate_series(1, 20000) i;
+             CREATE INDEX gl_idx ON gl USING bitbm25 (body, tenant) WITH (partition_by = 'tenant', target_segment_count = 8, max_mutable_segment_size = 67108864, max_merged_segment_size = 4096)",
+        )
+        .unwrap();
+        // the eight ranges cut at tenants 8, 16, ..., 56: the pair in the first, then a newer
+        // singleton in each of three others
+        for (s, (tenant, rows)) in [(0, 1200), (0, 1200), (16, 1900), (32, 1900), (48, 1900)].into_iter().enumerate() {
+            Spi::run(&format!("INSERT INTO gl (tenant, body) SELECT {tenant}, bitbm25.test_entropy_text({s} * 100000 + i, 1024) FROM generate_series(1, {rows}) i")).unwrap();
+            flush_all("gl_idx");
+        }
+        let m = manifest_of("gl_idx");
+        let n = m.segments.len();
+        let (pair, singles) = (&m.segments[n - 5..n - 3], &m.segments[n - 3..]);
+        let cap = 4u64 << 20;
+        let spent: u64 = singles.iter().map(|e| e.chain.bytes).sum();
+        let sizes = || m.segments[n - 5..].iter().map(|e| e.chain.bytes).collect::<Vec<_>>();
+        assert!(spent <= examine_budget(cap), "the singletons are examined: {:?}", sizes());
+        assert!(pair.iter().all(|e| spent + e.chain.bytes > examine_budget(cap)), "neither of the pair can be: {:?}", sizes());
+        assert!(pair.iter().map(|e| e.chain.bytes).sum::<u64>() <= cap, "the pair fits the cap: {:?}", sizes());
+        let rel = open_named("gl_idx");
+        crate::view::forget(&rel);
+        let (p, prepared) = plan_of("gl_idx", 1 << 40);
+        assert!(prepared.is_none());
+        let Planned::Runs { runs, admitted: None, limit, .. } = p else { panic!("{p:?}") };
+        assert_eq!(limit, Some(Limit::Examined), "deferred at the examination's limit, not no_run: {runs:?}");
+        let inc = meta_of("gl_idx").incarnation;
+        for e in pair {
+            assert!(REJECTIONS.with(|r| r.borrow().missed(rel.oid(), inc, e.chain.chain_id)), "the pair's misses kept for the next attempt");
+        }
+    }
+
     /// G3 (Codex N3): a remembered refusal is asked again exactly as a fresh decision: under
     /// partition_by (grouping maps a run's inputs before its remembered refusal is asked), a run
     /// refused, its mappings dropped, and the budget then raised to exactly its need is admitted.
