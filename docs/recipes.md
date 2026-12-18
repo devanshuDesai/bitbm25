@@ -6,7 +6,8 @@ Each recipe solves one common search task with pg_bitbm25 and plain SQL. The SQL
 
 ## The example table
 
-Every recipe uses this table and this one index:
+Every recipe uses this table and this one index. Run the statements in a new database on a server
+with pg_bitbm25 installed, as a superuser, since only a superuser can create the extension:
 
 ```sql
 CREATE EXTENSION pg_bitbm25;
@@ -32,12 +33,15 @@ CREATE INDEX products_search_idx ON products USING bitbm25 (
 ```
 
 The index has three text fields: `name`, a second analysis of `name` for search-as-you-type, and
-`description`. It also covers `id`, `price`, and `category` and `brand` as exact keywords, so it
-can filter, sort and count by them without reading the table.
+`description`. It also covers `id`, `price`, and `category` and `brand` as exact keywords, so the
+index can evaluate filters, ordering and aggregates on those columns. Covering doesn't keep
+Postgres from reading the table. A scan still fetches each result row from the heap, since
+`bitbm25.enable_index_only` is off by default, and a count reads the heap to check the visibility
+of rows on pages that aren't all-visible.
 
 Put every field that a table searches in one bitbm25 index. One index over every searched column
-is the fast plan, and two live indexes that analyze the same field differently make `==>` fail with
-`index-settings-conflict`.
+is the fast plan. Two live indexes on the same column that disagree on its analyzer, its search
+analyzer, `k1` or `b` make `==>` on that column fail with `index-settings-conflict`.
 
 ## Hybrid search with pgvector
 
@@ -47,7 +51,7 @@ row scores the sum of `1 / (60 + rank)` over the lists it appears in. The consta
 the paper that introduced RRF, by Cormack, Clarke and Büttcher at SIGIR 2009.
 
 pgvector is not a dependency of pg_bitbm25. The two extensions meet only in SQL. Install pgvector
-separately and store embeddings from your own model:
+0.5.0 or later, which added HNSW indexes, and store embeddings from your own model:
 
 ```sql
 CREATE EXTENSION vector;
@@ -55,7 +59,9 @@ ALTER TABLE products ADD COLUMN embedding vector(384);
 CREATE INDEX products_embedding_idx ON products USING hnsw (embedding vector_cosine_ops);
 ```
 
-The query takes the search text and the query's embedding as parameters:
+Store a nonzero, 384-dimensional embedding for each product, made by one model. A row whose
+embedding is NULL takes part only in the BM25 list. The query takes the search text and the
+query's embedding as parameters:
 
 ```sql
 PREPARE hybrid_search(text, vector) AS
@@ -63,7 +69,7 @@ WITH lexical AS (
 	SELECT id, bitbm25.score(ctid) AS score
 	FROM products
 	WHERE description ==> $1
-	ORDER BY score DESC
+	ORDER BY score DESC, id
 	LIMIT 50
 ),
 lexical_ranked AS (
@@ -75,6 +81,7 @@ semantic_ranked AS (
 	FROM (
 		SELECT id, embedding <=> $2 AS distance
 		FROM products
+		WHERE embedding IS NOT NULL
 		ORDER BY embedding <=> $2
 		LIMIT 50
 	) nearest
@@ -90,63 +97,82 @@ ORDER BY rrf_score DESC, id
 LIMIT 10;
 ```
 
-From an application, execute `hybrid_search` with the user's text and the embedding of that text,
-made by the same model that made the stored embeddings.
+From an application, execute `hybrid_search` with the user's text and a nonzero embedding of that
+text, made by the same model that made the stored embeddings.
 
-- Each list keeps its best 50 rows. A longer list finds more rows that rank well in only one list,
-  and costs more.
+- Each list contributes up to 50 candidates. A longer list finds more rows that rank well in only
+  one list, and costs more.
+- The HNSW index returns approximate nearest neighbors. It can miss some of the 50 nearest rows,
+  and it can return fewer than 50. When you need exact, reproducible results, leave out the HNSW
+  index, so that Postgres orders every stored embedding by exact distance.
+- The `id` after `score DESC` in `lexical` decides which rows the `LIMIT` keeps among rows with
+  equal scores. Without it, the 50 rows kept can differ from run to run.
 - To favour one list, multiply its term, for example `2.0 / (60 + rank)` for the BM25 list.
-- `bitbm25.score(ctid)` is valid in the `lexical` query, the one that holds the `==>`. A statement
-  may have one scored bitbm25 scan, and this one has exactly one.
-- A filter on a covered column, such as `AND category = 'audio'` in `lexical`, is evaluated in the
-  bitbm25 index. Add the same filter to the inner query of `semantic_ranked` so that both lists
+- `bitbm25.score(ctid)` gives the score of the `==>` on the table that `ctid` belongs to. Here it is
+  in `lexical`, the query that holds the `==>`.
+- A filter on a covered column, such as `AND category = 'audio'` in `lexical`, can be evaluated in
+  the bitbm25 index. Add the same filter to the inner query of `semantic_ranked` so that both lists
   rank the same rows.
 
 ## Search-as-you-type
 
-The `prefix` field of the example index uses the `edge_ngram` tokenizer. It indexes the first 2 to
-10 characters of each word, so `head`, `headp` and `headphone` are all terms of the word
-`headphones`. Its search analyzer is `unicode`, which keeps the words a user types whole. So the
-partial word `head` matches the indexed prefix `head`.
+The `prefix` field of the example index uses the `edge_ngram` tokenizer. It splits text into runs
+of letters and digits, and indexes the first 2 to 10 characters of each run, so `he`, `head` and
+`headphone` are all terms of the word `headphones`. Its search analyzer is `unicode`, which doesn't
+cut the words a user types into prefixes. So the partial word `head` matches the indexed prefix
+`head`.
+
+Search the words that the user has finished on the `name` field, and the word they are still typing
+on the `prefix` field. For the input `international head`:
 
 ```sql
 SELECT id, name, bitbm25.score(ctid) AS score
 FROM products
-WHERE bitbm25.alias(name, 'prefix') ==> 'wireless head'
-ORDER BY score DESC
+WHERE name ==> 'international'
+	AND bitbm25.alias(name, 'prefix') ==> 'head'
+ORDER BY score DESC, id
 LIMIT 10;
 ```
 
-Words typed side by side must all match, as in any TINQL query. Run the query again as each
-character arrives.
+A finished word matches through `name`, whatever its length. Searching every word on `prefix`
+instead misses rows: `international` has 13 characters, and no indexed prefix is longer than 10.
+When the input holds only an unfinished word, leave out the condition on `name`. Run the query
+again as each character arrives.
 
-To show the user which part of each name matched, highlight the same field. A call with no query
-binds the statement's `==>` on that field, and it marks the matched prefix of each word:
+The text after `==>` is TINQL. Characters such as `"`, `*`, `-` and `(` have meanings there, and a
+word such as `wi-fi` splits into two terms, which TINQL reads as a phrase. On the `prefix` field,
+which has no positions, a phrase fails with `phrase-needs-positions`. So split the user's input
+into runs of letters and digits in the application, as `edge_ngram` does, and pass each word through
+`bitbm25.maybe_quote`, which quotes a word that TINQL would read as syntax, such as `AND`.
+
+To show the user which part of each name matched the unfinished word, highlight the `prefix` field.
+A call with no query binds the statement's `==>` on that field, and it marks the matched prefix:
 
 ```sql
 SELECT id, bitbm25.highlight(bitbm25.alias(name, 'prefix')) AS label
 FROM products
-WHERE bitbm25.alias(name, 'prefix') ==> 'wireless head'
-ORDER BY bitbm25.score(ctid) DESC
+WHERE name ==> 'international'
+	AND bitbm25.alias(name, 'prefix') ==> 'head'
+ORDER BY bitbm25.score(ctid) DESC, id
 LIMIT 10;
--- for the name 'Wireless Headphones': <b>Wireless</b> <b>Head</b>phones
+-- for the name 'International Headphones': International <b>Head</b>phones
 ```
 
 Choose `ngram_min` and `ngram_max` with these limits in mind:
 
-- A typed word shorter than `ngram_min` matches nothing, because no word is indexed by a shorter
-  prefix. Start querying once the user has typed `ngram_min` characters.
-- A typed word longer than `ngram_max` matches nothing, because no prefix is that long. Raise
-  `ngram_max` to cover the longest words users type in full, or add `OR name ==> '...'` with the
-  same text, so that whole words still match through the `name` field of the same index.
-- The field stores up to `ngram_max - ngram_min + 1` terms per word. On 100,000 English Wikipedia
-  documents, an `edge_ngram ngram=2,10` segment took 80.3 MB against 24.4 MB with `standard`
-  analysis, as the README's [Analysis speed](../README.md#analysis-speed) table records. A short
-  field such as a product name costs far less than whole articles.
+- An unfinished word shorter than `ngram_min` matches nothing on `prefix`, because no word is
+  indexed by a shorter prefix. Start querying once the user has typed `ngram_min` characters.
+- An unfinished word longer than `ngram_max` matches nothing on `prefix`, because no prefix is that
+  long. Raise `ngram_max` to cover the longest words users type before they finish them.
+- The field stores up to `ngram_max - ngram_min + 1` terms for each run of letters and digits. On
+  100,000 English Wikipedia documents, an `edge_ngram ngram=2,10` segment took 80.3 MB against
+  24.4 MB with `standard` analysis, as the README's [Analysis speed](../README.md#analysis-speed)
+  table records. Measure the cost on your own data. A short field such as a product name holds far
+  fewer terms than whole articles.
 
-An index without an n-gram field can match prefixes with a pattern, as in
-`name ==> 'wireless head*'`. A pattern doesn't score, and a short prefix that matches more than
-65,536 terms is refused with `query-too-many-terms`.
+An index without an n-gram field can match the unfinished word with a pattern, as in
+`name ==> 'international head*'`. A pattern doesn't score. A query whose unscored patterns match
+more than 65,536 terms in all is refused with `query-too-many-terms`.
 
 ## Faceted counts
 
@@ -178,12 +204,15 @@ ORDER BY bitbm25.score(ctid) DESC, id
 LIMIT 10;
 ```
 
-With a `LIMIT`, no `PARTITION BY`, and no filter that the index can't evaluate, the planner can
-count every match in the index while the top 10 stream out. When it does, `EXPLAIN` shows
-`Custom Scan (bitbm25 count)` and no `WindowAgg`. The rows are the same either way.
+The planner can compute these window aggregates in the index when every window is empty, with no
+`PARTITION BY`, no `ORDER BY` and the default frame, when the bitbm25 scan gives the statement's
+whole `ORDER BY`, and when `LIMIT` and `OFFSET` are constants. When it does, `EXPLAIN` shows
+`Custom Scan (bitbm25 count)` and no `WindowAgg`. That node computes the aggregates over every
+match once, when the first of the top rows arrives, and attaches them to each row. The rows are the
+same either way.
 
-When the user picks a facet, add it as a filter. Equality on a keyword column is evaluated in the
-index:
+When the user picks a facet, add it as a filter. Equality on a keyword column can be evaluated in
+the index when the column's collation is deterministic:
 
 ```sql
 SELECT brand, count(*), min(price), max(price)
@@ -193,13 +222,17 @@ GROUP BY brand
 ORDER BY count(*) DESC;
 ```
 
-The index computes `count`, `sum`, `avg`, `min` and `max` over covered columns, with `GROUP BY` on
-covered columns, when it holds every restriction of the query. `EXPLAIN` shows
-`Custom Scan (bitbm25 count)` when it does, and `Aggregate Not Pushed Down` with the reason when it
-doesn't. Postgres computes the aggregate itself in that case, so the result is the same either way.
+The planner can compute `count`, `sum`, `avg`, `min` and `max` over covered columns in the index,
+with `GROUP BY` on covered columns, when the index holds every restriction of the query and the
+query meets the planner's other conditions. `EXPLAIN` then shows `Custom Scan (bitbm25 count)`.
+Otherwise Postgres computes the aggregate, and `EXPLAIN` may show `Aggregate Not Pushed Down` with
+the reason. For this example's `numeric(10, 2)` prices, both give the same result. Floating-point
+aggregates and some aggregates of unconstrained `numeric` columns can differ from Postgres's
+results, as [Documented differences](../pg/README.md#documented-differences) describes.
 
-- `GROUP BY` on a keyword needs a deterministic collation. `min` and `max` of a keyword need
-  `COLLATE "C"`.
+- `GROUP BY` on a keyword, and equality on one, need a deterministic collation for the index to
+  evaluate them. Ordering by a keyword, and `min` and `max` of a keyword, need the `C` or `POSIX`
+  collation, as in `min(brand COLLATE "C")`.
 - The planner leaves an aggregate to Postgres when its estimated state exceeds `work_mem`. In the
   index, an aggregate may use up to four times `work_mem` before it fails with
   `agg-memory-exceeded`.
@@ -215,16 +248,19 @@ SELECT id, name,
 	bitbm25.snippet(description, '<mark>', '</mark>', 160) AS excerpt
 FROM products
 WHERE description ==> 'wireless headphones'
-ORDER BY bitbm25.score(ctid) DESC
+ORDER BY bitbm25.score(ctid) DESC, id
 LIMIT 10;
 ```
 
-- The fourth argument, `max_num_chars`, is the fragment's length in bytes, not characters.
+- The fourth argument, `max_num_chars`, is the fragment's target size in bytes of UTF-8, counted
+  before escaping and tags. A fragment can exceed it when one word is longer.
 - `snippet` escapes the fragment's text for HTML, the characters `& < > " '`, and adds the tags
   as given.
 - The result is NULL when nothing in the text matches.
 - `bitbm25.snippets(description, max_num_chars => 80, "limit" => 3)` returns several fragments,
   best first. `sort_by => 'position'` returns them in document order.
+- With a tokenizer that stacks several tokens at one place, such as `ngram`, highlighting reads only
+  the start of a long text and raises a NOTICE when it stops early.
 
 `bitbm25.highlight` returns the whole text with tags around every match. To highlight a column
 that the `WHERE` clause doesn't search, pass the query:
@@ -235,13 +271,14 @@ SELECT id,
 	bitbm25.snippet(description, '<mark>', '</mark>', 160) AS excerpt
 FROM products
 WHERE description ==> 'wireless headphones'
-ORDER BY bitbm25.score(ctid) DESC
+ORDER BY bitbm25.score(ctid) DESC, id
 LIMIT 10;
 ```
 
 On an indexed column, the call analyzes the text as that field does. `highlight` doesn't escape the
 text, so don't show its result as HTML. For HTML, use `snippet`, or build the markup yourself from
-`bitbm25.snippet_positions`, which returns every match as byte offsets:
+`bitbm25.snippet_positions`. It returns the matches as byte ranges in document order, with
+overlapping ranges merged, or NULL when nothing matches:
 
 ```sql
 SELECT bitbm25.snippet_positions('Wireless headphones with a wireless case', query => 'wireless');
