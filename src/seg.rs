@@ -4397,6 +4397,29 @@ fn lexicon_key_checked(key: &mut Vec<u8>, field: u16, term: &[u8]) -> io::Result
     Ok(())
 }
 
+/// One term's postings from its build bytes (`post`'s varints): each as (new row, tf, where its
+/// positions start in `at`) in `entries`, and its positions, if `positions`, in `at`; both cleared
+/// first. Never inlined: inside `assemble`, whose frame holds much more, its byte loop lost its
+/// registers and read 0.1% more of W0's build instructions (task 9).
+#[inline(never)]
+fn read_postings(bytes: &[u8], new_of: &[u32], positions: bool, entries: &mut Vec<(u32, u32, usize)>, at: &mut Vec<u32>) {
+    let (mut pos, mut row) = (0, 0u32);
+    entries.clear();
+    at.clear();
+    while pos < bytes.len() {
+        row += get_varint(bytes, &mut pos) as u32;
+        let tf = get_varint(bytes, &mut pos) as u32;
+        entries.push((new_of[row as usize], tf, at.len()));
+        if positions {
+            let mut last = 0;
+            for _ in 0..tf {
+                last += get_varint(bytes, &mut pos) as u32;
+                at.push(last);
+            }
+        }
+    }
+}
+
 impl Builder {
     /// A builder for a segment as `o` says. Fails on k1 outside [0, 1000], b outside [0, 1], or
     /// tuning it doesn't know.
@@ -4804,21 +4827,7 @@ impl Builder {
             }
             let positions = positions[key_field(&name, multi) as usize];
             let bytes = std::mem::take(&mut postings[t as usize].bytes); // freed after this term
-            let (mut pos, mut row) = (0, 0u32);
-            entries.clear();
-            at.clear();
-            while pos < bytes.len() {
-                row += get_varint(&bytes, &mut pos) as u32;
-                let tf = get_varint(&bytes, &mut pos) as u32;
-                entries.push((new_of[row as usize], tf, at.len()));
-                if positions {
-                    let mut last = 0;
-                    for _ in 0..tf {
-                        last += get_varint(&bytes, &mut pos) as u32;
-                        at.push(last);
-                    }
-                }
-            }
+            read_postings(&bytes, &new_of, positions, &mut entries, &mut at);
             if order == Order::Length {
                 entries.sort_unstable();
             }
