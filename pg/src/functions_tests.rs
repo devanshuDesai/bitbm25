@@ -660,36 +660,45 @@ mod tests {
     /// as `apple <b>pie</b>`, or with nothing else bound raised highlight-no-query. Such a
     /// reference binds; a Var moved to the call from another place of its own level (a SubLink,
     /// the WHERE of a level above the call) is still checked there.
+    ///
+    /// Finding 5 (fixes-fr2): on Postgres 18 a call below a grouped level names that level's
+    /// columns through its grouping, which no `==>` names: the document bound nothing (with no
+    /// other query, highlight-no-query), and the outer column was named as the grouping's. Each
+    /// is the expression its level groups by, so both versions bind and mark alike.
     #[pg_test]
     fn bound_correlated_outer_columns() {
         bound_tables();
         Spi::run("INSERT INTO authors VALUES (2, 'apple')").unwrap();
+        let mut wrong = Vec::new();
+        let mut check = |what: String, got: String, want: &str| {
+            if got != want {
+                wrong.push(format!("{what}: got {got:?}, want {want:?}"));
+            }
+        };
         let sub = |extra: &str| format!("(SELECT bitbm25.highlight(d.body) FROM docs d WHERE d.body ==> a.bio{extra} LIMIT 1)");
         for (from, why) in [("FROM authors a WHERE a.id = 2 GROUP BY a.bio", "grouped"), ("FROM src s LEFT JOIN authors a ON a.id = s.id + 1", "outer-joined")] {
             let both = format!("SELECT {} {from}", sub(" AND d.body ==> 'pie'"));
-            assert_eq!(runs(&both), "<b>apple</b> <b>pie</b>", "{why}: {both}");
-            // the outer column (`^1`, a level up) as the bound query names it: a.bio, or, grouped
-            // on Postgres 18, the grouping's column
-            let d = decision(&both);
-            assert!(d.ends_with("^1,pie|docs_idx|1|null"), "{why}: {both}: {d}");
+            check(format!("{why}: {both}"), outcome(&both), "<b>apple</b> <b>pie</b>");
+            // the outer column, a level up (`^1`)
+            check(format!("{why}, decision: {both}"), decision(&both), "a.bio^1,pie|docs_idx|1|null");
             let alone = format!("SELECT {} {from}", sub(""));
-            assert_eq!(runs(&alone), "<b>apple</b> pie", "{why}: {alone}");
+            check(format!("{why}: {alone}"), outcome(&alone), "<b>apple</b> pie");
         }
-        // moved across levels: from a level's WHERE to the call in its target list, the column
-        // grouped away or on an outer join's nullable side there (R17 (b), (c)): only `pie` binds.
-        // On Postgres 18 the grouped level's call names the document through the grouping, which
-        // no `==>` names, so nothing binds there (F1's own R17 (c) control finds the same).
-        for (sql, why, grouped) in [
-            ("SELECT (SELECT bitbm25.highlight(d.body)) FROM docs d JOIN authors a ON a.id = d.id + 1 WHERE d.body ==> a.bio AND d.body ==> 'pie' GROUP BY d.body", "R17 (c)", true),
-            ("SELECT (SELECT bitbm25.highlight(d.body)) FROM docs d LEFT JOIN authors a ON a.id = d.id + 1 WHERE d.body ==> a.bio AND d.body ==> 'pie'", "R17 (b)", false),
+        // moved across levels: from a level's WHERE to the call in its target list, one level
+        // below or two, the column grouped away or on an outer join's nullable side there (R17
+        // (b), (c)): only `pie` binds; grouped by the level, the column binds too
+        let (from, both) = ("FROM docs d JOIN authors a ON a.id = d.id + 1", "WHERE d.body ==> a.bio AND d.body ==> 'pie'");
+        let pie = ("pie|docs_idx|1|null", "apple <b>pie</b>");
+        for (sql, why, (decided, marked)) in [
+            (format!("SELECT (SELECT bitbm25.highlight(d.body)) {from} {both} GROUP BY d.body"), "R17 (c)", pie),
+            (format!("SELECT (SELECT (SELECT bitbm25.highlight(d.body))) {from} {both} GROUP BY d.body"), "R17 (c), two levels below", pie),
+            (format!("SELECT (SELECT bitbm25.highlight(d.body)) {from} {both} GROUP BY d.body, a.bio"), "grouped by both", ("a.bio^1,pie|docs_idx|1|null", "<b>apple</b> <b>pie</b>")),
+            (format!("SELECT (SELECT bitbm25.highlight(d.body)) FROM docs d LEFT JOIN authors a ON a.id = d.id + 1 {both}"), "R17 (b)", pie),
         ] {
-            if grouped && cfg!(feature = "pg18") {
-                assert_eq!(decision(sql), "unbound", "{why}: {sql}");
-                continue;
-            }
-            assert_eq!(decision(sql), "pie|docs_idx|1|null", "{why}: {sql}");
-            assert_eq!(runs(sql), "apple <b>pie</b>", "{why}: {sql}");
+            check(format!("{why}, decision: {sql}"), decision(&sql), decided);
+            check(format!("{why}: {sql}"), outcome(&sql), marked);
         }
+        assert!(wrong.is_empty(), "{} case(s) wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
 
     /// F4: candidate indexes were compared without position_gaps, so of two on one column that
