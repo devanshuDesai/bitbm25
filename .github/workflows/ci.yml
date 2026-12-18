@@ -104,6 +104,7 @@ jobs:
             make -C "$d" install
           done
       - name: pg/check.sh ${{ matrix.pg }}
+        timeout-minutes: 40
         working-directory: pg
         run: ./check.sh ${{ matrix.pg }}
       - name: Logs
@@ -113,7 +114,7 @@ jobs:
           name: pg${{ matrix.pg }}-logs
           path: |
             /home/runner/.pgrx/*.log
-            pg/tmp_check/log
+            pg/tmp_check
             pg/output_iso
             pg/regression.diffs
             pg/regression.out
