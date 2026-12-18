@@ -892,7 +892,7 @@ mod positions {
             r ^= r << 17;
             r % n
         };
-        let (mut seen, mut most, mut panics) = (0usize, (0i64, String::new()), 0usize);
+        let (mut seen, mut most) = (0usize, (0i64, String::new()));
         for l in LANGUAGES.iter().filter(|l| l.stem.is_some()) {
             let stem = l.stem.unwrap();
             let stemmer = stem.create();
@@ -906,12 +906,6 @@ mod positions {
                 let n = 1 + next(24) as usize;
                 all.push((0..n).map(|_| letters[next(letters.len() as u64) as usize]).collect());
             }
-            // rust-stemmers' Greek panics on some words (an out-of-bounds slice: "ισαισα"); kept
-            // out of the bound, and no other stemmer may panic
-            let ok = |w: &String| std::panic::catch_unwind(|| stemmer.stem(w).len()).is_ok();
-            let (all, panicked): (Vec<String>, Vec<String>) = all.into_iter().partition(ok);
-            assert!(panicked.is_empty() || l.name == "greek", "{} panics on {panicked:?}", l.name);
-            panics += panicked.len();
             for w in &all {
                 let s = stemmer.stem(w);
                 seen += 1;
@@ -934,7 +928,7 @@ mod positions {
                 assert!(chunks <= n, "{} {w:?}: {chunks} chunks", l.name);
             }
         }
-        eprintln!("{seen} words, most growth {most:?}; Greek panicked on {panics}");
+        eprintln!("{seen} words, most growth {most:?}");
     }
 
     /// `long=split` cutting words of multi-byte grapheme clusters (combining sequences, Hangul
