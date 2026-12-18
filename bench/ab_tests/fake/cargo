@@ -1,0 +1,45 @@
+#!/bin/sh
+# A stand-in for cargo in the A/B harness tests (bench/ab_tests): each "build" is made in a
+# moment and reports which sources it was built from.
+# - `cargo build --release ...` in an analysis bench crate: target/release/abench, a script whose
+#   result is the git blob id of its bitbm25 tree's src/lib.rs. FAKE_CARGO_RESOLVE="NAME VERSION"
+#   adds that registry package to the crate's Cargo.lock, as a resolution the lock didn't pin.
+# - `cargo pgrx package ... --out-dir DIR` in a pg tree: a package whose extension script loads no
+#   library (so a real server can CREATE EXTENSION it).
+# FAKE_CARGO_SLEEP seconds pass before the build reads its sources.
+set -eu
+case "$1 ${2:-}" in
+"build --release")
+	tree=$(sed -n 's/^bitbm25 = { path = "\([^"]*\)".*/\1/p' Cargo.toml)
+	sleep "${FAKE_CARGO_SLEEP:-0}"
+	id=$(git hash-object "$tree/src/lib.rs")
+	if [ -n "${FAKE_CARGO_RESOLVE:-}" ]; then
+		# shellcheck disable=SC2086 # NAME VERSION
+		printf '\n[[package]]\nname = "%s"\nversion = "%s"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n' $FAKE_CARGO_RESOLVE >>Cargo.lock
+	fi
+	mkdir -p target/release
+	printf '#!/bin/sh\nprintf "%%s_seconds\\t0.0001\\tresult\\t%s\\tphase_instructions\\t1000\\n" "$1"\n' "$id" >target/release/abench
+	chmod +x target/release/abench
+	! grep -q '^rust-stemmers = { path' Cargo.toml || echo "   Compiling rust-stemmers v1.2.0 ($tree/vendor/rust-stemmers)"
+	echo "   Compiling bitbm25 v0.1.0 ($tree)"
+	echo "    Finished release profile [optimized] target(s) in 0.01s"
+	;;
+"pgrx package")
+	out=
+	while [ $# -gt 0 ]; do
+		[ "$1" = --out-dir ] && out=$2
+		shift
+	done
+	sleep "${FAKE_CARGO_SLEEP:-0}"
+	mkdir -p "$out/lib/postgresql" "$out/share/postgresql/extension"
+	: >"$out/lib/postgresql/pg_bitbm25.dylib"
+	printf "default_version = '0.1.0'\nmodule_pathname = '\$libdir/pg_bitbm25'\nrelocatable = false\n" >"$out/share/postgresql/extension/pg_bitbm25.control"
+	echo "-- a stand-in: nothing loads the library" >"$out/share/postgresql/extension/pg_bitbm25--0.1.0.sql"
+	echo "   Compiling pg_bitbm25 v0.1.0 ($PWD)"
+	echo "    Finished release profile [optimized] target(s) in 0.01s"
+	;;
+*)
+	echo "fake cargo: $*: not a build the A/B harnesses run" >&2
+	exit 2
+	;;
+esac
