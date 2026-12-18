@@ -176,26 +176,59 @@ impl<T> Deref for Arr<T> {
     }
 }
 
+/// Where `replace_file` or `publish` failed: before the rename, which leaves `path` as it was, or
+/// after it, with the new file in place but the rename perhaps not durable.
+enum Replace {
+    Unchanged(io::Error),
+    Unsynced(io::Error),
+}
+
+impl From<Replace> for io::Error {
+    fn from(r: Replace) -> io::Error {
+        match r {
+            Replace::Unchanged(e) | Replace::Unsynced(e) => e,
+        }
+    }
+}
+
 /// Replaces `path` with what `write` writes, atomically: it goes to `path.tmp`, is synced, then
-/// renamed, so a crash leaves the old file or the new one.
-fn replace_file(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>) -> io::Result<()> {
+/// renamed, so a crash leaves the old file or the new one. `path.tmp` is created, so whatever
+/// is already there (a link included) is neither followed nor overwritten, and the call fails.
+/// A failure before the rename removes the `path.tmp` it created.
+fn replace_file(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>) -> Result<(), Replace> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
-    let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
-    write(&mut w)?;
-    publish(w.into_inner().map_err(|e| e.into_error())?, Path::new(&tmp), path)
+    let tmp = Path::new(&tmp);
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(tmp).map_err(|e| {
+        Replace::Unchanged(match e.kind() {
+            io::ErrorKind::AlreadyExists => io::Error::new(e.kind(), format!("{} exists and is not replaced; remove it if a crash left it", tmp.display())),
+            _ => e,
+        })
+    })?;
+    let mut w = BufWriter::with_capacity(1 << 20, file);
+    let written = write(&mut w).and_then(|()| w.into_inner().map_err(|e| e.into_error()));
+    let r = written.map_err(Replace::Unchanged).and_then(|f| publish(f, tmp, path));
+    if let Err(Replace::Unchanged(_)) = r {
+        let _ = std::fs::remove_file(tmp); // made above; if it stays, the next replace fails naming it
+    }
+    r
 }
 
 /// Makes `file`, written at `tmp`, durable as `path`: it is synced, renamed, and the rename synced.
-fn publish(file: File, tmp: &Path, path: &Path) -> io::Result<()> {
-    file.sync_all()?;
+fn publish(file: File, tmp: &Path, path: &Path) -> Result<(), Replace> {
+    file.sync_all().map_err(Replace::Unchanged)?;
     #[cfg(test)]
-    seam::check(seam::Step::Rename, path)?;
-    std::fs::rename(tmp, path)?;
+    seam::check(seam::Step::Rename, path).map_err(Replace::Unchanged)?;
+    std::fs::rename(tmp, path).map_err(Replace::Unchanged)?;
+    sync_parent(path).map_err(Replace::Unsynced)
+}
+
+/// Makes `path`'s directory entry (a rename into place, say) durable by syncing its directory.
+fn sync_parent(path: &Path) -> io::Result<()> {
     #[cfg(test)]
     seam::check(seam::Step::Sync, path)?;
     match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => File::open(dir)?.sync_all(), // make the rename durable
+        Some(dir) if !dir.as_os_str().is_empty() => File::open(dir)?.sync_all(),
         _ => File::open(".")?.sync_all(),
     }
 }

@@ -5,8 +5,10 @@
 //! Adds go to an in-memory builder and deletes to a pending list; `commit` writes the builder out as
 //! a new segment, applies the deletes, merges segments, and then replaces the MANIFEST, which is the
 //! commit point: a crash before it leaves the previous commit, and unreferenced files are removed on
-//! the next open or commit. A commit that fails keeps its adds and deletes for the next one. Queries
-//! see the last commit and never wait for one.
+//! the next open or commit. A commit that fails before that keeps its adds and deletes for the next
+//! one. One whose MANIFEST is in place but not known to be durable (its directory sync failed) is
+//! visible, as it would be after a reopen, and the collection takes no more writes until reopened.
+//! Queries see the last commit and never wait for one.
 //!
 //! Each row has an id, assigned in increasing order and kept through merges. Segments hold disjoint,
 //! increasing ranges of ids, so a delete is applied only to the segments whose range holds it.
@@ -20,7 +22,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::{incompatible, invalid, merge_plan, replace_file, AllVisible, Analyzer, Builder, Exclusion, Merge, Params, Part, Query, Search, Segment, SegmentStats};
+use crate::{incompatible, invalid, merge_plan, replace_file, AllVisible, Analyzer, Builder, Exclusion, Merge, Params, Part, Query, Replace, Search, Segment, SegmentStats};
 
 const MANIFEST_VERSION: u32 = 2;
 const MANIFEST_HEADER: &str = "bitbm25-collection 2";
@@ -71,6 +73,18 @@ struct Writer {
     pending: Vec<u64>, // ids to delete at the next commit
     next_id: u64,
     next_file: u64,
+    // A commit put its MANIFEST in place and failed to make it durable: as with a failed fsync in
+    // Postgres, what survives a crash is unknown, so nothing more is written until a reopen.
+    unsynced: bool,
+}
+
+impl Writer {
+    fn writable(&self) -> io::Result<()> {
+        match self.unsynced {
+            false => Ok(()),
+            true => Err(durability_unknown("an earlier commit's MANIFEST may not be durable: reopen the collection to write again")),
+        }
+    }
 }
 
 pub struct Collection {
@@ -82,19 +96,21 @@ pub struct Collection {
 
 impl Collection {
     /// Opens the collection in `dir`, creating it if needed. Fails if another `Collection` (in this
-    /// process or another) has it open.
+    /// process or another) has it open, and refuses a directory without a MANIFEST that holds
+    /// anything (a file, link or directory) with a name a collection writes.
     pub fn open(dir: impl AsRef<Path>) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
         let manifest = dir.join("MANIFEST");
-        // Only a MANIFEST shows that the directory is a collection's, so that files with the names a
-        // collection writes are its own. Without one, any of them may be a host's: refuse, before
-        // LOCK is made, so that nothing of theirs is overwritten or removed and nothing is added.
-        if !fs::exists(&manifest)? {
-            if let Some(name) = names(&dir)?.into_iter().find(|n| ours(n)) {
+        // Only a MANIFEST, a regular file, shows that the directory is a collection's, so that
+        // regular files with the names a collection writes are its own. Without one, an entry of
+        // any kind with such a name may be a host's: refuse, before LOCK is made, so that nothing
+        // of theirs is overwritten or removed and nothing is added.
+        if !entry(&manifest)?.is_some_and(|t| t.is_file()) {
+            if let Some((name, _)) = our_names(&dir)?.first() {
                 return Err(invalid(format!(
-                    "{} holds {name}, a name a collection writes, but no MANIFEST to show it is a collection; nothing was \
-                     removed (an older version leaves such files in a collection it never committed: remove them to open it)",
+                    "{} holds {name}, a name a collection writes, but no MANIFEST file to show it is a collection; nothing \
+                     was removed (an older version leaves such files in a collection it never committed: remove them to open it)",
                     dir.display()
                 )));
             }
@@ -103,7 +119,7 @@ impl Collection {
         lock.try_lock().map_err(|_| crate::refused(io::ErrorKind::WouldBlock, "collection-locked", "collection is open elsewhere", None))?;
         // A new collection's MANIFEST, written under the lock so that it never replaces one that
         // another `Collection` committed after the check above.
-        if !fs::exists(&manifest)? {
+        if !entry(&manifest)?.is_some_and(|t| t.is_file()) {
             write_manifest(&dir, 0, 0, &[])?;
         }
         let text = fs::read_to_string(&manifest)?;
@@ -126,12 +142,15 @@ impl Collection {
             };
             segs.push(Seg::new(file.to_string(), seg, ex, del_file));
         }
+        // The MANIFEST read may be one a commit put in place without making it durable; until it
+        // is, a crash could bring back the previous one, so the files only that one names stay.
+        crate::sync_parent(&manifest)?;
         remove_unreferenced(&dir, &segs);
         Ok(Collection {
             dir,
             _lock: lock,
             snap: RwLock::new(Arc::new(segs)),
-            w: Mutex::new(Writer { buf: new_builder(), staged: Vec::new(), unsaved: None, pending: Vec::new(), next_id, next_file }),
+            w: Mutex::new(Writer { buf: new_builder(), staged: Vec::new(), unsaved: None, pending: Vec::new(), next_id, next_file, unsynced: false }),
         })
     }
 
@@ -139,6 +158,7 @@ impl Collection {
     /// queries after the next `commit`. Ids of rows not yet committed are reused after a crash.
     pub fn add(&self, doc: &str) -> io::Result<u64> {
         let mut w = self.w.lock().unwrap();
+        w.writable()?;
         let id = w.next_id;
         w.buf.add(id, doc)?;
         w.next_id += 1;
@@ -155,9 +175,13 @@ impl Collection {
     }
 
     /// Makes adds and deletes since the last commit durable and visible, and merges segments.
+    /// An error with id `commit-durability-unknown` means the commit is visible, and is what a
+    /// reopen reads, but may not survive a crash; the collection then refuses writes until it is
+    /// reopened. Any other error leaves the previous commit and keeps the adds and deletes.
     pub fn commit(&self) -> io::Result<()> {
         let mut guard = self.w.lock().unwrap();
         let w = &mut *guard;
+        w.writable()?;
         // Nothing below changes `w` but file numbers until the MANIFEST is written: a commit that
         // fails leaves its rows staged and its deletes pending, and the next one does it all again.
         loop {
@@ -198,15 +222,28 @@ impl Collection {
         }
 
         for s in segs.iter_mut().filter(|s| s.deleted() > 0 && s.del_file.is_none()) {
-            let file = format!("{}.del", w.next_file);
-            w.next_file += 1;
+            let file = new_file(&self.dir, &mut w.next_file, "del")?;
             let ex = s.ex.as_ref().expect("deleted rows have an exclusion");
             replace_file(&self.dir.join(&file), |f| ex.write_to(f))?;
             s.del_file = Some(file);
         }
-        write_manifest(&self.dir, w.next_id, w.next_file, &segs)?;
+        let durable = match write_manifest(&self.dir, w.next_id, w.next_file, &segs) {
+            Err(Replace::Unchanged(e)) => return Err(e),
+            Err(Replace::Unsynced(e)) => Err(e),
+            Ok(()) => Ok(()),
+        };
+        // The new MANIFEST is in place, and a reopen reads it, so queries see it too.
         (w.staged, w.pending) = (Vec::new(), Vec::new()); // committed
         *self.snap.write().unwrap() = Arc::new(segs.clone());
+        if let Err(e) = durable {
+            // Nothing is removed: a crash may still bring back the previous MANIFEST and its files.
+            w.unsynced = true;
+            return Err(durability_unknown(format!(
+                "the commit is visible, but syncing {} failed, so whether it survives a crash is unknown; reopen the \
+                 collection to write again: {e}",
+                self.dir.display()
+            )));
+        }
         // Open snapshots keep their files mapped. Files left here are removed by the next commit or open.
         remove_unreferenced(&self.dir, &segs);
         Ok(())
@@ -214,8 +251,7 @@ impl Collection {
 
     /// Saves `seg` (built in memory) as the next segment file and maps it.
     fn write_segment(&self, next_file: &mut u64, seg: &Segment) -> io::Result<Seg> {
-        let file = format!("{next_file}.seg");
-        *next_file += 1;
+        let file = new_file(&self.dir, next_file, "seg")?;
         // a built segment has no public writer (only builders and merges write); the crate saves it
         seg.index().save(self.dir.join(&file))?;
         Ok(Seg::new(file.clone(), Segment::open(self.dir.join(&file))?, None, None))
@@ -223,8 +259,7 @@ impl Collection {
 
     /// Merges `segs` into the next segment file, a term at a time, and maps it.
     fn merged(&self, next_file: &mut u64, segs: &[Seg]) -> io::Result<Seg> {
-        let file = format!("{next_file}.seg");
-        *next_file += 1;
+        let file = new_file(&self.dir, next_file, "seg")?;
         let merge = Merge::new(segs.iter().map(Seg::part).collect())?.scratch(&self.dir).threads(MERGE_THREADS);
         replace_file(&self.dir.join(&file), |f| merge.write_to(f).map(drop))?;
         Ok(Seg::new(file.clone(), Segment::open(self.dir.join(&file))?, None, None))
@@ -276,8 +311,8 @@ fn new_builder() -> Builder {
     Builder::raw(Params::default(), Analyzer::whitespace()).expect("default params are valid")
 }
 
-/// Replaces the MANIFEST, the commit point, with one naming `segs`: durable when this returns.
-fn write_manifest(dir: &Path, next_id: u64, next_file: u64, segs: &[Seg]) -> io::Result<()> {
+/// Replaces the MANIFEST, the commit point, with one naming `segs`: durable when this returns `Ok`.
+fn write_manifest(dir: &Path, next_id: u64, next_file: u64, segs: &[Seg]) -> Result<(), Replace> {
     let mut text = format!("{MANIFEST_HEADER}\nnext_id {next_id}\nnext_file {next_file}\n");
     for s in segs {
         text += &format!("{} {}\n", s.file, s.del_file.as_deref().unwrap_or("-"));
@@ -303,28 +338,57 @@ fn ours(name: &str) -> bool {
     name == "MANIFEST" || num.is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
 }
 
-/// The names of the regular files in `dir`.
-fn names(dir: &Path) -> io::Result<Vec<String>> {
+/// The entries in `dir`, of any kind, with names a collection writes, and whether each is a
+/// regular file (only those can be the collection's: it makes no links or directories).
+fn our_names(dir: &Path) -> io::Result<Vec<(String, bool)>> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if entry.file_type()?.is_file() {
-            out.extend(entry.file_name().into_string().ok());
+        if let Some(name) = entry.file_name().to_str().filter(|n| ours(n)) {
+            out.push((name.to_string(), entry.file_type()?.is_file()));
         }
     }
     Ok(out)
 }
 
-/// Removes segment, deleted-rows and temporary files that `segs` doesn't use: left by merges, or by
-/// a commit that failed or crashed before writing its MANIFEST. Best effort: a file it can't
-/// remove is harmless, so it is left for the next commit or open rather than failing this one.
+/// What kind of entry `path` is, if there is one, without following a link.
+fn entry(path: &Path) -> io::Result<Option<fs::FileType>> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(Some(m.file_type())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The next `<n>.<ext>` that no entry in `dir` has, so that a new file never replaces one.
+fn new_file(dir: &Path, next_file: &mut u64, ext: &str) -> io::Result<String> {
+    loop {
+        let name = format!("{next_file}.{ext}");
+        *next_file += 1;
+        if entry(&dir.join(&name))?.is_none() {
+            return Ok(name);
+        }
+    }
+}
+
+/// Removes the regular files with collection names that `segs` doesn't use: left by merges, or by
+/// a commit that failed or crashed before writing its MANIFEST. Links and directories stay. Best
+/// effort: a file it can't remove is unreferenced, and no new file takes its name (`new_file`;
+/// `replace_file` fails rather than open an existing temporary), so it costs disk space, and at
+/// worst a commit that fails naming it, never a wrong result. The next commit or open tries again.
 fn remove_unreferenced(dir: &Path, segs: &[Seg]) {
     let keep: HashSet<&str> = segs.iter().flat_map(|s| [Some(s.file.as_str()), s.del_file.as_deref()]).flatten().collect();
-    for name in names(dir).unwrap_or_default() {
-        if ours(&name) && name != "MANIFEST" && !keep.contains(name.as_str()) {
+    for (name, regular) in our_names(dir).unwrap_or_default() {
+        if regular && name != "MANIFEST" && !keep.contains(name.as_str()) {
             let _ = fs::remove_file(dir.join(&name));
         }
     }
+}
+
+/// The error of a commit whose MANIFEST is in place but may not be durable, and of every write
+/// after it until the collection is reopened.
+fn durability_unknown(msg: impl Into<String>) -> io::Error {
+    crate::refused(io::ErrorKind::Other, "commit-durability-unknown", msg, None)
 }
 
 #[cfg(test)]

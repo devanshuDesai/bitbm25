@@ -1840,8 +1840,9 @@ impl Index {
 
     /// Writes the index to `path`, atomically: it goes to `path.tmp`, is synced, then renamed, so a
     /// crash leaves the old file or the new one, and processes with the old file open keep reading it.
+    /// Fails, touching nothing, if `path.tmp` exists (a crash can leave one).
     pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
-        replace_file(path.as_ref(), |w| self.write_to(w))
+        Ok(replace_file(path.as_ref(), |w| self.write_to(w))?)
     }
 
     /// Writes the index in its file format: what `save` puts in a file and `from_bytes` reads.
