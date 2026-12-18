@@ -260,14 +260,16 @@ of about equal rows, cut over `ANALYZE`'s statistics of a one-column key, else o
 30,000 keys, and writes one segment per range (more under `max_merged_segment_size`), keys with a
 NULL in a range of their own. A key holding more than a range's share stays whole in one range, so a
 range can hold more. The columns are part of the index's definition (changing them needs `REINDEX`);
-the cuts are the build's, and `bitbm25.index_info` shows them with each range's rows, and the rows
-of segments that span several ranges as `unplaced_rows`. A flush of the
-pending rows writes one segment per range its rows touch, and VACUUM merges only segments of one
-merge group. With a one-column key a group is one range, so no segment spans two ranges. With
-several key columns a group follows the first column's bounds and can cover neighbouring ranges. A
-filter on the key settles whole segments (EXPLAIN ANALYZE's `Segments Pruned`), and the planner
-counts only the segments such a filter (a constant at planning) can match, and their share of the
-postings, for a user who may see the key's statistics. Rows and scores never depend on it.
+the cuts are the build's, and `bitbm25.index_info` shows them with each range's rows. Its
+`unplaced_rows` counts the rows of segments whose stored key bounds don't name a single range.
+With several key columns, that can include a segment whose rows all lie in one range, so it
+doesn't show poor clustering by itself. A flush of the pending rows writes one segment per range
+its rows touch, and VACUUM merges only segments of one merge group. With a one-column key a group
+is one range, so no segment spans two ranges. With several key columns a group follows the first
+column's bounds and can cover neighbouring ranges. A filter on the key settles whole segments
+(EXPLAIN ANALYZE's `Segments Pruned`), and the planner counts only the segments such a filter (a
+constant at planning) can match, and their share of the postings, for a user who may see the key's
+statistics. Rows and scores never depend on it.
 
 `CREATE INDEX` and `REINDEX` use the parallel workers Postgres plans for them
 (`max_parallel_maintenance_workers`, or the table's `parallel_workers`): the leader and each worker
