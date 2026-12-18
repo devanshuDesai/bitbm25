@@ -1239,7 +1239,7 @@ impl Doc {
             let indexes: Vec<pg_sys::Oid> = PgList::<pg_sys::Oid>::from_pg(pg_sys::RelationGetIndexList(heap)).iter_oid().collect();
             pg_sys::table_close(heap, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
             let mut clauses = None;
-            let mut found: Vec<(pg_sys::Oid, i16, Option<Vec<String>>, (String, String, u64, u64, bool))> = Vec::new();
+            let mut found: Vec<(pg_sys::Oid, i16, Option<Vec<String>>, (String, String, u64, u64, bool, bitbm25::PositionGaps))> = Vec::new();
             for oid in indexes {
                 let rel = PgRelation::with_lock(oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
                 let r = rel.as_ptr();
@@ -1279,7 +1279,7 @@ impl Doc {
                     }
                 }
                 let f = crate::options::field_options(&rel, if path.is_some() { 0 } else { attno });
-                found.push((oid, attno, path, (f.analyzer.to_string(), f.search_analyzer.map(|a| a.to_string()).unwrap_or_default(), f.params.k1.to_bits(), f.params.b.to_bits(), f.positions)));
+                found.push((oid, attno, path, (f.analyzer.to_string(), f.search_analyzer.map(|a| a.to_string()).unwrap_or_default(), f.params.k1.to_bits(), f.params.b.to_bits(), f.positions, f.gaps)));
             }
             let (first, attno, path, settings) = found.first().cloned()?;
             if let Some(other) = found.iter().find(|f| f.3 != settings) {
