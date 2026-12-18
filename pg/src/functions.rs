@@ -1611,7 +1611,7 @@ impl Search<'_> {
             for &(varno, attno, up) in &v.vars {
                 // a Var of a query the call is not inside can't be evaluated at the call
                 let Some(Some(at)) = self.at.lift.get(up as usize) else { return };
-                if up == 0 && !self.available(varno, attno) {
+                if !self.available(up as usize, varno, attno) {
                     return;
                 }
                 let d = *at as i32 - up as i32;
@@ -1627,12 +1627,13 @@ impl Search<'_> {
         }
     }
 
-    /// R17 (a)-(c) for a Var of this level: outside every semi- or anti-join's inner side, not on
-    /// an outer join's nullable side, and, when the level groups, a grouping expression.
-    unsafe fn available(&self, varno: i32, attno: i16) -> bool {
-        // SAFETY: this level's jointree, grouping clauses and target list.
+    /// R17 (a)-(c) for a Var of the level `up` above this one, in that level's query: outside every
+    /// semi- or anti-join's inner side, not on an outer join's nullable side, and, when the level
+    /// groups, a grouping expression.
+    unsafe fn available(&self, up: usize, varno: i32, attno: i16) -> bool {
+        // SAFETY: that level's jointree, grouping clauses and target list.
         unsafe {
-            let q = self.at.q();
+            let q = self.at.anc[up];
             let mut hidden = Vec::new();
             hidden_rels((*q).jointree.cast(), &mut hidden);
             if hidden.contains(&varno) {
