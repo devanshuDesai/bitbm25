@@ -50,3 +50,4 @@ and no MANIFEST opens as an empty collection and `remove_unreferenced` deletes `
   - a_fresh_directory_is_a_collection_from_its_first_open: "a MANIFEST from the first open: [\"LOCK\"]".
   - a_crash_before_the_first_commit_keeps_the_directory_a_collection: "lock_survives false: ... holds 0.seg, a name a collection writes, but is not one (index-corrupt)" (base keys identity on LOCK: it refuses its own directory once LOCK is gone, the mirror image of C4).
   - the 7 existing collection tests pass.
+- GREEN (green.log): `cargo test --lib collection::` -> 10 passed; 0 failed; no warnings.

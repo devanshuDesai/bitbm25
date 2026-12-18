@@ -86,41 +86,45 @@ impl Collection {
     pub fn open(dir: impl AsRef<Path>) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
-        // A directory never opened as a collection may hold a host's own files: refuse it if any of
-        // them has a name a collection writes, so that nothing of theirs is overwritten or removed.
-        if !dir.join("LOCK").exists() && !dir.join("MANIFEST").exists() {
+        let manifest = dir.join("MANIFEST");
+        // Only a MANIFEST shows that the directory is a collection's, so that files with the names a
+        // collection writes are its own. Without one, any of them may be a host's: refuse, before
+        // LOCK is made, so that nothing of theirs is overwritten or removed and nothing is added.
+        if !fs::exists(&manifest)? {
             if let Some(name) = names(&dir)?.into_iter().find(|n| ours(n)) {
-                return Err(invalid(format!("{} holds {name}, a name a collection writes, but is not one", dir.display())));
+                return Err(invalid(format!(
+                    "{} holds {name}, a name a collection writes, but no MANIFEST to show it is a collection; nothing was \
+                     removed (an older version leaves such files in a collection it never committed: remove them to open it)",
+                    dir.display()
+                )));
             }
         }
         let lock = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("LOCK"))?;
         lock.try_lock().map_err(|_| crate::refused(io::ErrorKind::WouldBlock, "collection-locked", "collection is open elsewhere", None))?;
-        let (mut next_id, mut next_file, mut segs) = (0, 0, Vec::new());
-        match fs::read_to_string(dir.join("MANIFEST")) {
-            Ok(text) => {
-                let mut lines = text.lines();
-                let num = |line: Option<&str>, key: &str| {
-                    line.and_then(|l| l.strip_prefix(key)).and_then(|v| v.parse().ok()).ok_or_else(|| invalid("bad MANIFEST"))
-                };
-                match lines.next().and_then(|l| l.strip_prefix("bitbm25-collection ")).map(str::parse::<u32>) {
-                    Some(Ok(MANIFEST_VERSION)) => {}
-                    Some(Ok(v)) => return Err(incompatible("collection", v, MANIFEST_VERSION..=MANIFEST_VERSION)),
-                    _ => return Err(invalid("not a bitbm25 collection")),
-                }
-                next_id = num(lines.next(), "next_id ")?;
-                next_file = num(lines.next(), "next_file ")?;
-                for line in lines {
-                    let (file, del_file) = line.split_once(' ').ok_or_else(|| invalid("bad MANIFEST"))?;
-                    let seg = Segment::open(dir.join(own_file(file)?))?;
-                    let (ex, del_file) = match del_file {
-                        "-" => (None, None),
-                        f => (Some(read_del(&dir.join(own_file(f)?), &seg)?), Some(f.to_string())),
-                    };
-                    segs.push(Seg::new(file.to_string(), seg, ex, del_file));
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        // A new collection's MANIFEST, written under the lock so that it never replaces one that
+        // another `Collection` committed after the check above.
+        if !fs::exists(&manifest)? {
+            write_manifest(&dir, 0, 0, &[])?;
+        }
+        let text = fs::read_to_string(&manifest)?;
+        let mut lines = text.lines();
+        let num = |line: Option<&str>, key: &str| line.and_then(|l| l.strip_prefix(key)).and_then(|v| v.parse().ok()).ok_or_else(|| invalid("bad MANIFEST"));
+        match lines.next().and_then(|l| l.strip_prefix("bitbm25-collection ")).map(str::parse::<u32>) {
+            Some(Ok(MANIFEST_VERSION)) => {}
+            Some(Ok(v)) => return Err(incompatible("collection", v, MANIFEST_VERSION..=MANIFEST_VERSION)),
+            _ => return Err(invalid("not a bitbm25 collection")),
+        }
+        let next_id = num(lines.next(), "next_id ")?;
+        let next_file = num(lines.next(), "next_file ")?;
+        let mut segs = Vec::new();
+        for line in lines {
+            let (file, del_file) = line.split_once(' ').ok_or_else(|| invalid("bad MANIFEST"))?;
+            let seg = Segment::open(dir.join(own_file(file)?))?;
+            let (ex, del_file) = match del_file {
+                "-" => (None, None),
+                f => (Some(read_del(&dir.join(own_file(f)?), &seg)?), Some(f.to_string())),
+            };
+            segs.push(Seg::new(file.to_string(), seg, ex, del_file));
         }
         remove_unreferenced(&dir, &segs);
         Ok(Collection {
@@ -200,11 +204,7 @@ impl Collection {
             replace_file(&self.dir.join(&file), |f| ex.write_to(f))?;
             s.del_file = Some(file);
         }
-        let mut manifest = format!("{MANIFEST_HEADER}\nnext_id {}\nnext_file {}\n", w.next_id, w.next_file);
-        for s in &segs {
-            manifest += &format!("{} {}\n", s.file, s.del_file.as_deref().unwrap_or("-"));
-        }
-        replace_file(&self.dir.join("MANIFEST"), |f| f.write_all(manifest.as_bytes()))?;
+        write_manifest(&self.dir, w.next_id, w.next_file, &segs)?;
         (w.staged, w.pending) = (Vec::new(), Vec::new()); // committed
         *self.snap.write().unwrap() = Arc::new(segs.clone());
         // Open snapshots keep their files mapped. Files left here are removed by the next commit or open.
@@ -276,6 +276,14 @@ fn new_builder() -> Builder {
     Builder::raw(Params::default(), Analyzer::whitespace()).expect("default params are valid")
 }
 
+/// Replaces the MANIFEST, the commit point, with one naming `segs`: durable when this returns.
+fn write_manifest(dir: &Path, next_id: u64, next_file: u64, segs: &[Seg]) -> io::Result<()> {
+    let mut text = format!("{MANIFEST_HEADER}\nnext_id {next_id}\nnext_file {next_file}\n");
+    for s in segs {
+        text += &format!("{} {}\n", s.file, s.del_file.as_deref().unwrap_or("-"));
+    }
+    replace_file(&dir.join("MANIFEST"), |f| f.write_all(text.as_bytes()))
+}
 
 /// A file name from the MANIFEST, refused if it could point outside the directory.
 fn own_file(name: &str) -> io::Result<&str> {
