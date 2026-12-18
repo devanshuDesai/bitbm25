@@ -18,7 +18,8 @@ pub(crate) fn truncate_end(term: &str, max: usize) -> usize {
 
 /// Calls `f` with each chunk of `term`, at most `max` bytes each: whole graphemes, packed
 /// greedily; a chunk that would start with a grapheme longer than `max` takes as many of its
-/// characters as fit, and the rest of that grapheme starts the next chunk.
+/// characters as fit, and the rest of that grapheme starts the next chunk. A character longer
+/// than `max` (only below 4 bytes, which `maxtoken` never is) is a chunk alone.
 pub(crate) fn split(term: &str, max: usize, mut f: impl FnMut(&str)) {
     let (mut start, mut end) = (0, 0); // the chunk being packed
     for (at, g) in term.grapheme_indices(true) {
@@ -37,6 +38,9 @@ pub(crate) fn split(term: &str, max: usize, mut f: impl FnMut(&str)) {
             let mut cut = start + max;
             while !term.is_char_boundary(cut) {
                 cut -= 1;
+            }
+            if cut == start {
+                cut += term[start..].chars().next().map_or(1, char::len_utf8);
             }
             f(&term[start..cut]);
             (start, end) = (cut, cut);
