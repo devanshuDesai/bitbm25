@@ -1261,27 +1261,23 @@ impl Doc {
                     continue;
                 }
                 let keys = std::slice::from_raw_parts(ix.indkey.values.as_ptr(), ix.indnkeyatts as usize);
-                let exprs = nodes(pg_sys::RelationGetIndexExpressions(r));
-                let mut next_expr = 0;
-                let mut hit = None;
-                for (k, &key) in keys.iter().enumerate() {
-                    // a jsonb path is the jsonb column's; a plain jsonb column is no text field
-                    let is_json = *(*r).rd_opcintype.add(k) == pg_sys::JSONBOID;
-                    let field = if key != 0 {
-                        let column = tag(at1) == T::T_Var && (*at1.cast::<pg_sys::Var>()).varattno == key && (*at1.cast::<pg_sys::Var>()).varlevelsup == 0;
-                        (column && path.is_some() == is_json).then(|| path.clone())
-                    } else {
-                        let e = exprs.get(next_expr).copied();
-                        next_expr += 1;
-                        // the whole document, a jsonb sub-field's too, as a text field
-                        (!is_json && e.is_some_and(|e| pg_sys::equal(whole.cast(), pg_sys::strip_implicit_coercions(e).cast()))).then_some(None)
-                    };
-                    if let Some(path) = field {
-                        hit = Some((k as i16 + 1, path));
-                        break;
-                    }
-                }
-                let Some((attno, path)) = hit else { continue };
+                let mut exprs = nodes(pg_sys::RelationGetIndexExpressions(r)).into_iter();
+                let key_exprs: Vec<_> = keys.iter().map(|&key| if key == 0 { exprs.next() } else { None }).collect();
+                let column = |n: *mut pg_sys::Node, key: i16| key != 0 && tag(n) == T::T_Var && (*n.cast::<pg_sys::Var>()).varattno == key && (*n.cast::<pg_sys::Var>()).varlevelsup == 0;
+                // as the scan answers a `==>` (`target_of`): a text field holding the whole
+                // document, a jsonb sub-field's too, before a jsonb column holding it as a path;
+                // a keyword or typed column holds no document (its options are no text field's)
+                let text = (0..keys.len()).find(|&k| {
+                    matches!(crate::descriptor::opclass_of(&rel, k), crate::descriptor::Opclass::Text)
+                        && (column(whole, keys[k]) || key_exprs[k].is_some_and(|e| pg_sys::equal(whole.cast(), pg_sys::strip_implicit_coercions(e).cast())))
+                });
+                let hit = match (text, &path) {
+                    (Some(k), _) => Some((k, None)),
+                    (None, Some(p)) => (0..keys.len()).find(|&k| matches!(crate::descriptor::opclass_of(&rel, k), crate::descriptor::Opclass::Json) && column(at1, keys[k])).map(|k| (k, Some(p.clone()))),
+                    (None, None) => None,
+                };
+                let Some((k, path)) = hit else { continue };
+                let attno = k as i16 + 1;
                 let pred = pg_sys::RelationGetIndexPredicate(r);
                 if !pred.is_null() {
                     pg_sys::ChangeVarNodes(pred.cast(), 1, varno, 0);

@@ -313,7 +313,7 @@ fn column_kind(t: pg_sys::Oid, typmod: i32, column: &str) -> (ColumnKind, bool) 
 }
 
 /// What an index column's opclass makes it.
-enum Opclass {
+pub(crate) enum Opclass {
     Text,
     Json,
     Keyword,
@@ -322,7 +322,7 @@ enum Opclass {
 
 /// The opclass kind of index column `i`, from its opclass input type (and, for the two
 /// `anyelement` opclasses, its family: `bitbm25_column_ops` is the default one).
-fn opclass_of(index: &PgRelation, i: usize) -> Opclass {
+pub(crate) fn opclass_of(index: &PgRelation, i: usize) -> Opclass {
     // SAFETY: an open index's per-column opclass input types and families, one per key column.
     unsafe {
         let rel = index.as_ptr();
