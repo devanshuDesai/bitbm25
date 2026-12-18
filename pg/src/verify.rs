@@ -53,7 +53,7 @@ pub(crate) fn verify(oid: pg_sys::Oid, deep: bool) {
         let path = crate::cache::segment_path(&index, meta.incarnation, e);
         match crate::cache::file_crc(&path) {
             Some(Ok(crc)) if crc != e.header_crc => {
-                crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, format!("bitbm25 index {}: a cache file is corrupt", index.name())).detail_log(path.display().to_string()).hint("Remove the index's cache files or run REINDEX INDEX; the server log names the file.").raise();
+                crate::diag::Diag::new("index-corrupted", PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, format!("bitbm25 index {}: a cache file is corrupt", index.name())).detail_log(path.display().to_string()).hint("Run REINDEX INDEX on the index; the server log names the file.").raise();
             }
             Some(Err(err)) => crate::diag::raise_io(&format!("read {}", path.display()), err),
             _ => {}
