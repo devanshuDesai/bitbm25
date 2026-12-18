@@ -51,8 +51,9 @@ different scales, so this recipe combines ranks instead, with reciprocal rank fu
 row scores the sum of `1 / (60 + rank)` over the lists it appears in. The constant 60 comes from
 the paper that introduced RRF, by Cormack, Clarke and Büttcher at SIGIR 2009.
 
-pgvector is not a dependency of pg_bitbm25. The two extensions meet only in SQL. Install pgvector
-0.5.0 or later, which added HNSW indexes, and store embeddings from your own model:
+pgvector is not a dependency of pg_bitbm25. The two extensions meet only in SQL. Install a pgvector
+release that supports your Postgres version, 0.8.1 or later for Postgres 18, and store embeddings
+from your own model:
 
 ```sql
 CREATE EXTENSION vector;

@@ -84,15 +84,20 @@ upgrade has two parts, the shared library and the SQL objects.
    so a backend that loaded the old library keeps it until it exits. Reconnect pooled
    connections.
 2. Run `ALTER EXTENSION pg_bitbm25 UPDATE;` in each database that has the extension, with
-   `psql -v ON_ERROR_STOP=1`. That runs the update scripts, `pg_bitbm25--<old>--<new>.sql`, which
-   change the SQL objects. Check that
+   `psql -v ON_ERROR_STOP=1`. Postgres runs the chain of update scripts,
+   `pg_bitbm25--<old>--<new>.sql`, from the installed version to the new one, and refuses when no
+   chain exists. `SELECT * FROM pg_extension_update_paths('pg_bitbm25');` lists the chains that the
+   installed files offer. Check that
    `SELECT extversion FROM pg_extension WHERE extname = 'pg_bitbm25';` returns the new version in
    each database before you go on.
 3. Rebuild the indexes that the release notes name, if any, as
    [Rebuild without downtime](operations.md#rebuild-without-downtime) describes.
 
-No update script exists yet, because no release exists yet. The first release that changes the
-SQL objects ships the first one.
+No update script exists yet, because no release exists yet. The extension's version follows the
+crate's, so every release changes it. Each release ships an update script from the versions it
+supports upgrading from, even when no SQL object changes. Postgres's
+[extension packaging](https://www.postgresql.org/docs/18/extend-extensions.html#EXTEND-EXTENSIONS-UPDATES)
+documentation describes update scripts.
 
 ### Which changes need a REINDEX
 
@@ -118,12 +123,13 @@ index can't be switched alone, and that section says what to do instead.
 ## Postgres versions
 
 pg_bitbm25 supports Postgres 17 and 18. The extension builds for each through the `pg17` and `pg18`
-cargo features. `packaging/build.sh` builds a release package for either version on the machine it
-runs on. The packaging workflow in `.github/workflows/package.yml` builds, installs and
-smoke-tests the packages for both versions on x86-64 and arm64. It runs on a `v*` tag, on a pull
-request that changes the packaging files or the manifests, and by hand. It publishes nothing, and
-it is the repository's only CI workflow, so the extension's test suite doesn't run in CI.
-[CONTRIBUTING.md](../CONTRIBUTING.md) says how to run the tests against either version.
+cargo features. `.github/workflows/ci.yml` runs the extension's tests on both versions for every
+pull request and every push to `main`. `packaging/build.sh` stages a release build for either
+version on the machine it runs on. For both versions on x86-64 and arm64,
+`.github/workflows/package.yml` smoke-tests the staged files and the Docker image and builds the
+Debian package. It runs on a `v*` tag, on a pull request that changes the packaging files or the
+manifests, and by hand, and publishes nothing. [CONTRIBUTING.md](../CONTRIBUTING.md) says how to
+run the tests against either version.
 
 <!-- owner to set: the policy for adding a Postgres major version once it is released, and for
 dropping one, for example when the PostgreSQL project ends its support. -->
@@ -133,7 +139,9 @@ dropping one, for example when the PostgreSQL project ends its support. -->
 `pg_upgrade` is untested with bitbm25 indexes today. A `pg_dump` and restore is untested too. A
 restore rebuilds every index with `CREATE INDEX` on the new server.
 
-The new cluster of a `pg_upgrade` has its own system identifier, so it builds its own cache files.
+The new cluster of a `pg_upgrade` has its own system identifier, so its first cache access tries to
+delete any cache it finds, as [the cache stamp](operations.md#the-cache-stamp) describes, and queries
+build new cache files.
 After any major upgrade, run `bitbm25.verify(index)` on each index, as
 [docs/operations.md](operations.md#check-an-index-with-bitbm25verify) describes, and prewarm the
 cache as [docs/operations.md](operations.md#prewarm-the-cache) describes.
