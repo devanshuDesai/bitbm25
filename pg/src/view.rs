@@ -422,13 +422,14 @@ pub(crate) fn reindex_needed() -> ! {
         .raise()
 }
 
-/// R31: entry `e`'s segment as a mapping proved to hold its bytes. The slot's mapping if it was
-/// verified; else the slot's mapping (or the file, mapped) checksummed against the entry, the
-/// host's interrupt every 1 MiB through `stop`. A mismatch removes the slot and the file and logs
+/// R31: entry `e`'s segment as a mapping proved to hold its bytes, those `scope` reads. The slot's
+/// mapping if it was verified; else the slot's mapping (or the file, mapped) checksummed against
+/// the entry, the host's interrupt every 1 MiB through `stop`, the slot then marked verified if
+/// `scope` read every byte (`Scope::File`). A mismatch removes the slot and the file and logs
 /// `cache-file-mismatch`; then `Build::Alone` (a VACUUM) builds the file from the pages and
 /// verifies that mapping, and `Build::WaitForBuilder` returns `Damaged`. A missing file is built
 /// by either (`cache::ensure`).
-pub(crate) fn open_verified(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, how: Build, stop: &dyn Fn() -> bool) -> cache::Opened {
+pub(crate) fn open_verified(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, how: Build, scope: cache::Scope, stop: &dyn Fn() -> bool) -> cache::Opened {
     let k = slot_key(rel, incarnation, e.chain.chain_id);
     let meta = read_meta(rel);
     for round in 0..2 {
@@ -447,10 +448,12 @@ pub(crate) fn open_verified(rel: &PgRelation, incarnation: u64, e: &SegmentEntry
                 (s, t)
             }
         };
-        match cache::checksum_matches(&seg, e, stop) {
+        match cache::checksum_matches(&seg, e, scope, stop) {
             None => return cache::Opened::Stopped,
             Some(true) => {
-                mark(k, token);
+                if scope == cache::Scope::File {
+                    mark(k, token);
+                }
                 return cache::Opened::Verified(cache::Verified::of(seg, e, token));
             }
             Some(false) => {
@@ -468,8 +471,8 @@ pub(crate) fn open_verified(rel: &PgRelation, incarnation: u64, e: &SegmentEntry
 
 /// `open_verified`, then the entry's exclusion read and attached: the part maintenance consumes
 /// (bulk delete, grouping, merge inputs).
-pub(crate) fn verified_part(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, how: Build, stop: &dyn Fn() -> bool) -> Result<(cache::Verified, Part), cache::Opened> {
-    match open_verified(rel, incarnation, e, how, stop) {
+pub(crate) fn verified_part(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, how: Build, scope: cache::Scope, stop: &dyn Fn() -> bool) -> Result<(cache::Verified, Part), cache::Opened> {
+    match open_verified(rel, incarnation, e, how, scope, stop) {
         cache::Opened::Verified(v) => {
             let (meta, capture) = Capture::read(rel);
             let _ = meta;
@@ -481,11 +484,12 @@ pub(crate) fn verified_part(rel: &PgRelation, incarnation: u64, e: &SegmentEntry
     }
 }
 
-/// Entry `e`'s verified part for a VACUUM (R31): built if missing or damaged (`Build::Alone`),
-/// its stop the host's interrupt. A stopped checksum raises the cancel (F7): nothing unchecked
-/// is ever used.
-pub(crate) fn vacuum_part(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) -> Part {
-    match verified_part(rel, incarnation, e, Build::Alone, &crate::diag::engine_interrupt) {
+/// Entry `e`'s part for a VACUUM, its bytes that `scope` reads verified (R31: `Scope::File` for a
+/// merge's inputs and bounds, `Scope::Exclude` for a bulk delete): built if missing or damaged
+/// (`Build::Alone`), its stop the host's interrupt. A stopped checksum raises the cancel (F7):
+/// nothing unchecked is ever used.
+pub(crate) fn vacuum_part(rel: &PgRelation, incarnation: u64, e: &SegmentEntry, scope: cache::Scope) -> Part {
+    match verified_part(rel, incarnation, e, Build::Alone, scope, &crate::diag::engine_interrupt) {
         Ok((_, part)) => part,
         Err(cache::Opened::Stopped) => crate::diag::canceled(),
         Err(_) => crate::diag::raise_io(&format!("verify the cache file of segment {}", e.chain.chain_id), std::io::Error::new(std::io::ErrorKind::InvalidData, "its bytes differ from the segment's after a rebuild")),
@@ -494,7 +498,7 @@ pub(crate) fn vacuum_part(rel: &PgRelation, incarnation: u64, e: &SegmentEntry) 
 
 /// Every part of a maintenance view (`open_for_maintenance`), each verified (`vacuum_part`).
 pub(crate) fn verify_view(rel: &PgRelation, view: &mut View) {
-    view.parts = view.entries.iter().map(|e| vacuum_part(rel, view.incarnation, e)).collect();
+    view.parts = view.entries.iter().map(|e| vacuum_part(rel, view.incarnation, e, cache::Scope::File)).collect();
 }
 
 /// Marks the slot `k` verified if it still holds the mapping of `token`.

@@ -8,6 +8,7 @@
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
+use crate::cache::Scope;
 use crate::ids::unpack;
 use crate::inject::injection_point;
 use crate::page::chain::{write_exact, ChainWriter, WriteMode};
@@ -18,9 +19,10 @@ use crate::page::stamp::Kind;
 
 /// `ambulkdelete`: asks `callback` about every row the index holds that isn't excluded yet, and
 /// excludes those it says are dead. Under the merge lock:
-/// 1. verifies each segment's mapping (R31) before the structure lock: with the merge lock held no
-///    entry or exclusion changes (a flush only adds segments), so the structure lock's hold pays
-///    only for the segments its own flush adds (F6);
+/// 1. verifies what the exclusion reads of each segment's mapping, its header and ids (R31,
+///    `Scope::Exclude`), before the structure lock: with the merge lock held no entry or exclusion
+///    changes (a flush only adds segments), so the structure lock's hold pays only for the
+///    segments its own flush adds (F6);
 /// 2. under the structure lock, flushes the pending list, so every row is in a segment, and
 ///    verifies what the flush added (an entry whose exclusion changed meanwhile, which only a
 ///    bypassed merge lock allows, is verified again);
@@ -44,17 +46,18 @@ pub(crate) unsafe fn bulk_delete(
         let callback = callback.expect("ambulkdelete has a callback");
         // the merge lock first, waited for (R6): no merge replaces a segment under this delete
         let _merging = take_merge_lock(&index);
-        // exclusions are built only over mappings proved to hold their segments' bytes (R31),
-        // verified before the structure lock: under the merge lock they stay the index's
+        // exclusions are built only over mappings proved to hold the bytes an exclusion reads of
+        // their segments (R31), verified before the structure lock: under the merge lock they
+        // stay the index's
         let before = crate::view::open_for_maintenance(&index);
-        let mut verified: std::collections::HashMap<MergeInput, bitbm25::Part> = before.entries.iter().map(|e| (MergeInput::of(e), crate::view::vacuum_part(&index, before.incarnation, e))).collect();
+        let mut verified: std::collections::HashMap<MergeInput, bitbm25::Part> = before.entries.iter().map(|e| (MergeInput::of(e), crate::view::vacuum_part(&index, before.incarnation, e, Scope::Exclude))).collect();
         drop(before);
         let guard = structure_lock(&index, true).expect("waited for");
         let dirs = crate::pending::flush_all(&index, &guard);
         injection_point(c"bitbm25-bulkdelete-after-flush");
 
         let view = crate::view::open_for_maintenance(&index);
-        let parts: Vec<bitbm25::Part> = view.entries.iter().map(|e| verified.remove(&MergeInput::of(e)).unwrap_or_else(|| crate::view::vacuum_part(&index, view.incarnation, e))).collect();
+        let parts: Vec<bitbm25::Part> = view.entries.iter().map(|e| verified.remove(&MergeInput::of(e)).unwrap_or_else(|| crate::view::vacuum_part(&index, view.incarnation, e, Scope::Exclude))).collect();
         drop(verified);
         let (mut grown, mut claims, mut live, mut removed) = (Vec::new(), Vec::new(), 0u64, 0u64);
         for (entry, part) in view.entries.iter().zip(&parts) {
@@ -222,7 +225,7 @@ fn merge_all(index: &PgRelation) {
             }
             let live: u64 = members.iter().map(|&i| view.entries[i].rows - view.entries[i].excluded).sum();
             // (a run with no row left is dropped, not merged, and nothing of it is read)
-            let parts = || members.iter().map(|&i| if view.parts.is_empty() { crate::view::vacuum_part(index, view.incarnation, &view.entries[i]) } else { view.parts[i].clone() }).collect();
+            let parts = || members.iter().map(|&i| if view.parts.is_empty() { crate::view::vacuum_part(index, view.incarnation, &view.entries[i], Scope::File) } else { view.parts[i].clone() }).collect();
             let Some((output, claims, tee)) = (if live == 0 { Some((None, Vec::new(), None)) } else { merge(index, &view.desc, parts(), budget).map(|(e, c, t)| (Some(e), c, Some(t))) }) else {
                 skipped.insert(inputs);
                 continue;

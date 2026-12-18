@@ -300,8 +300,9 @@ impl<W: Write> Write for Crc<W> {
     }
 }
 
-/// A mapping proved to hold the manifest entry's bytes (R31): its length and CRC32 equal the
-/// entry's chain length and header CRC (`Segment::checksum`). It owns the segment (an `Arc` of
+/// A mapping proved to hold the manifest entry's bytes (R31), those its check's `Scope` read: the
+/// length and CRC32 found equal the entry's chain length and header CRC (`Segment::checksum`,
+/// `Segment::exclude_checksum`). It owns the segment (an `Arc` of
 /// one mapping); `token` is its `SEGMENTS` slot's per-backend counter, never an address, so a
 /// slot mapped again carries a new token. (The entry it was proved against is the caller's.)
 #[derive(Clone)]
@@ -343,19 +344,32 @@ pub(crate) enum Opened {
     Stopped,
 }
 
-/// Whether `seg`'s bytes are entry `e`'s: Some(true) or Some(false), None if `stop` said stop
-/// (never a verified mapping: F7). Any other failure to read the mapping is a mismatch.
-pub(crate) fn checksum_matches(seg: &Segment, e: &SegmentEntry, stop: &dyn Fn() -> bool) -> Option<bool> {
+/// What a check of a mapping against its entry reads (R31).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// Every byte (`Segment::checksum`): what a merge, or anything else that may read any of it,
+    /// needs.
+    File,
+    /// What a bulk delete's exclusion reads, the header and the ids section
+    /// (`Segment::exclude_checksum`): proved so, a mapping is never taken for one whose every byte
+    /// is (its slot stays unverified).
+    Exclude,
+}
+
+/// Whether `seg`'s bytes are entry `e`'s, those `scope` reads: Some(true) or Some(false), None if
+/// `stop` said stop (never a verified mapping: F7). Any other failure to read the mapping is a
+/// mismatch.
+pub(crate) fn checksum_matches(seg: &Segment, e: &SegmentEntry, scope: Scope, stop: &dyn Fn() -> bool) -> Option<bool> {
     #[cfg(feature = "diag_skip_input_crc")]
     {
         // the diagnostic build (never packaged): R31's input check compiled out, t/054's negative
         // control; it reads nothing, so it counts nothing
-        let _ = (seg, e, stop);
+        let _ = (seg, e, scope, stop);
         std::hint::black_box("bitbm25-mutation:diag_skip_input_crc");
         return Some(true);
     }
     #[cfg(not(feature = "diag_skip_input_crc"))]
-    match counted_checksum(seg, stop) {
+    match counted_checksum(seg, scope, stop) {
         Ok(got) => Some(got == (e.chain.bytes, e.header_crc)),
         Err(err) if err.kind() == io::ErrorKind::Interrupted => None,
         Err(_) => Some(false),
@@ -365,11 +379,12 @@ pub(crate) fn checksum_matches(seg: &Segment, e: &SegmentEntry, stop: &dyn Fn() 
 /// Bytes this backend's checksums of mappings read (R31's cost).
 pub(crate) static CHECKSUMMED: AtomicU64 = AtomicU64::new(0);
 
-/// `seg.checksum(stop)`, adding to `CHECKSUMMED` the bytes it read (Codex N8), however it ends:
-/// its length when it finishes; else the 1 MiB chunks it read before the stop ended it, one after
-/// each call that said go on (`Segment::checksum` calls the stop before each chunk), an error the
-/// stop raises unwinding included.
-fn counted_checksum(seg: &Segment, stop: &dyn Fn() -> bool) -> io::Result<(u64, u32)> {
+/// `seg.checksum(stop)` or `seg.exclude_checksum(stop)`, as `scope` says, adding to `CHECKSUMMED`
+/// the bytes it read (Codex N8), however it ends: what it reads when it finishes (the mapping's
+/// length, or `exclude_checksum_bytes`); else a chunk of at most 1 MiB for each call of the stop
+/// that said go on (each is called before each chunk it reads), an error the stop raises
+/// unwinding included.
+fn counted_checksum(seg: &Segment, scope: Scope, stop: &dyn Fn() -> bool) -> io::Result<(u64, u32)> {
     struct Read(std::cell::Cell<u64>);
     impl Drop for Read {
         fn drop(&mut self) {
@@ -377,15 +392,22 @@ fn counted_checksum(seg: &Segment, stop: &dyn Fn() -> bool) -> io::Result<(u64, 
         }
     }
     let read = Read(std::cell::Cell::new(0));
-    let r = seg.checksum(&|| {
+    let counting = || {
         let stopped = stop();
         if !stopped {
             read.0.set(read.0.get() + (1 << 20));
         }
         stopped
-    });
+    };
+    let r = match scope {
+        Scope::File => seg.checksum(&counting),
+        Scope::Exclude => seg.exclude_checksum(&counting),
+    };
     if let Ok((len, _)) = r {
-        read.0.set(len);
+        read.0.set(match scope {
+            Scope::File => len,
+            Scope::Exclude => seg.exclude_checksum_bytes(),
+        });
     }
     r
 }
@@ -912,7 +934,7 @@ fn publish(temp: Temp, mine: (Segment, Option<FileId>), path: &Path, expect: (u6
         return Ok(mine); // (the temporary name removed as `temp` drops; the inode is the path's)
     }
     match open_file(path).map_err(|err| vanished(path, err)) {
-        Ok(theirs) => match counted_checksum(&theirs.0, &crate::diag::engine_interrupt) {
+        Ok(theirs) => match counted_checksum(&theirs.0, Scope::File, &crate::diag::engine_interrupt) {
             Ok(got) if got == expect => Ok(theirs),
             Ok(_) => {
                 drop(theirs);

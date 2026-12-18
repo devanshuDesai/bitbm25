@@ -674,14 +674,14 @@ pub(crate) mod tests {
         let inc = meta_of("m_idx").incarnation;
         let e = manifest_of("m_idx").segments[0].clone();
         crate::view::forget(&rel);
-        let Opened::Verified(v1) = crate::view::open_verified(&rel, inc, &e, Build::WaitForBuilder, &|| false) else { panic!("not verified") };
+        let Opened::Verified(v1) = crate::view::open_verified(&rel, inc, &e, Build::WaitForBuilder, crate::cache::Scope::File, &|| false) else { panic!("not verified") };
         assert_eq!(crate::view::slot_state(&rel, inc, e.chain.chain_id), Some((true, v1.token())));
         assert_eq!(v1.segment().checksum(&|| false).unwrap(), (e.chain.bytes, e.header_crc));
         crate::view::forget(&rel);
         assert!(count("w1") > 0); // a query maps it, unverified
         let (verified, t2) = crate::view::slot_state(&rel, inc, e.chain.chain_id).expect("mapped by the query");
         assert!(!verified && t2 != v1.token(), "a new slot, a new token");
-        let Opened::Verified(v2) = crate::view::open_verified(&rel, inc, &e, Build::WaitForBuilder, &|| false) else { panic!("not verified") };
+        let Opened::Verified(v2) = crate::view::open_verified(&rel, inc, &e, Build::WaitForBuilder, crate::cache::Scope::File, &|| false) else { panic!("not verified") };
         assert_eq!(v2.token(), t2);
         assert_eq!(crate::view::slot_state(&rel, inc, e.chain.chain_id), Some((true, t2)));
     }
@@ -1138,13 +1138,41 @@ pub(crate) mod tests {
         bulk_delete("m_idx", &dead);
         assert_eq!(checksummed(), before, "a file VACUUM built is not read again");
         assert_eq!(crate::view::slot_state(&rel, inc, e.chain.chain_id).map(|s| s.0), Some(true), "and its slot is verified");
-        // a fresh backend's bulk delete reads each segment's file once, and nothing else
+        // a fresh backend's bulk delete reads each segment's header and ids section once (where
+        // each file's format 7 header puts them, read here), nothing else, and leaves every slot
+        // unverified: a merge still checksums the whole file
+        Spi::run("INSERT INTO m (body) SELECT 'w' || (i % 7) || ' s9 r' || i FROM generate_series(1, 300) i").unwrap();
+        flush_all("m_idx");
+        let m = manifest_of("m_idx");
+        assert_eq!(m.segments.len(), 2);
+        let want: u64 = m.segments.iter().map(|s| header_and_ids(&crate::cache::segment_path(&rel, inc, s))).sum();
+        assert!(want < m.segments.iter().map(|s| s.chain.bytes).sum::<u64>(), "a part of the files: {want} bytes of {m:?}");
         crate::view::forget(&rel);
-        let total: u64 = manifest_of("m_idx").segments.iter().map(|s| s.chain.bytes).sum();
         let dead: HashSet<u64> = row_ids("m", "id <= 4").into_iter().collect();
         let before = checksummed();
         bulk_delete("m_idx", &dead);
-        assert_eq!(checksummed() - before, total, "the bulk delete reads every segment once");
+        assert_eq!(checksummed() - before, want, "the bulk delete reads each segment's header and ids once");
+        for s in &m.segments {
+            assert_eq!(crate::view::slot_state(&rel, inc, s.chain.chain_id).map(|s| s.0), Some(false), "segment {}'s slot left unverified", s.chain.chain_id);
+        }
+    }
+
+    /// The cache file at `path` as its format 7 header lays it out: where the header ends (its
+    /// checksum included), and the (offset, bytes) of section `kind` of field 0.
+    fn file_layout(path: &std::path::Path, kind: u16) -> (u64, (u64, u64)) {
+        let b = std::fs::read(path).unwrap();
+        let (u16_at, u32_at, u64_at) = (|o: usize| u16::from_le_bytes([b[o], b[o + 1]]), |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize, |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()));
+        let (fields, columns, sections) = (u16_at(52) as usize, u16_at(54) as usize, u32_at(12));
+        let table = 64 + 64 * fields + 8 * columns;
+        let e = (0..sections).map(|k| table + 32 * k).find(|&e| (u16_at(e), u16_at(e + 2)) == (kind, 0)).unwrap_or_else(|| panic!("no section of kind {kind}"));
+        ((table + 32 * sections + 4) as u64, (u64_at(e + 8), u64_at(e + 16)))
+    }
+
+    /// The bytes of the cache file at `path` that a bulk delete's check reads: the header and the
+    /// ids section (kind 4).
+    fn header_and_ids(path: &std::path::Path) -> u64 {
+        let (head, (_, ids)) = file_layout(path, 4);
+        head + ids
     }
 
     /// F12 (C4): an engine OutOfMemory without a payload is PostgreSQL's `out of memory`, and a
@@ -1249,12 +1277,12 @@ pub(crate) mod tests {
         let inc = meta_of("m_idx").incarnation;
         let e = manifest_of("m_idx").segments[0].clone();
         crate::view::forget(&rel);
-        let Opened::Verified(v1) = crate::view::open_verified(&rel, inc, &e, Build::WaitForBuilder, &|| false) else { panic!("not verified") };
+        let Opened::Verified(v1) = crate::view::open_verified(&rel, inc, &e, Build::WaitForBuilder, crate::cache::Scope::File, &|| false) else { panic!("not verified") };
         Spi::run(&format!("SELECT bitbm25.test_replace_cache_file('m_idx'::regclass, {}, {}, NULL, NULL)", e.chain.chain_id, e.chain.bytes - 64)).unwrap();
-        let Opened::Verified(again) = crate::view::open_verified(&rel, inc, &e, Build::WaitForBuilder, &|| false) else { panic!("the slot's mapping") };
+        let Opened::Verified(again) = crate::view::open_verified(&rel, inc, &e, Build::WaitForBuilder, crate::cache::Scope::File, &|| false) else { panic!("the slot's mapping") };
         assert_eq!(again.token(), v1.token(), "the old verified mapping still serves");
         crate::view::forget(&rel);
-        assert!(matches!(crate::view::open_verified(&rel, inc, &e, Build::WaitForBuilder, &|| false), Opened::Damaged), "the replacement is damaged");
+        assert!(matches!(crate::view::open_verified(&rel, inc, &e, Build::WaitForBuilder, crate::cache::Scope::File, &|| false), Opened::Damaged), "the replacement is damaged");
         assert!(!crate::cache::segment_path(&rel, inc, &e).exists(), "and removed");
     }
 
@@ -1576,7 +1604,7 @@ pub(crate) mod tests {
         let seg = crate::cache::ensure(&rel, meta.incarnation, meta.blocks, false, &e, Build::WaitForBuilder);
         let read = |stop: &dyn Fn() -> bool| {
             let before = checksummed();
-            let r = crate::cache::checksum_matches(&seg, &e, stop);
+            let r = crate::cache::checksum_matches(&seg, &e, crate::cache::Scope::File, stop);
             (r, checksummed() - before)
         };
         assert_eq!(read(&|| true), (None, 0), "stopped before its first chunk");

@@ -706,7 +706,7 @@ impl<'a> Examiner<'a> {
         if let Some((seg, verified, token)) = crate::view::slot_segment(self.index, self.incarnation, e.chain.chain_id) {
             if !verified {
                 self.charge(e.chain.bytes)?;
-                match crate::cache::checksum_matches(&seg, e, &stop) {
+                match crate::cache::checksum_matches(&seg, e, crate::cache::Scope::File, &stop) {
                     None => return Err(Halt::Stopped),
                     Some(false) => {
                         drop(seg);
@@ -741,7 +741,7 @@ impl<'a> Examiner<'a> {
         self.maps += 1;
         let Ok(seg) = bitbm25::Segment::from_bytes(bytes) else { return Ok(Examined::Missing) };
         self.charge(e.chain.bytes)?;
-        match crate::cache::checksum_matches(&seg, e, &stop) {
+        match crate::cache::checksum_matches(&seg, e, crate::cache::Scope::File, &stop) {
             None => Err(Halt::Stopped),
             Some(false) => {
                 drop(seg);
