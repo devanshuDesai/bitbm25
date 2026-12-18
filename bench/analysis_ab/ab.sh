@@ -11,6 +11,13 @@
 # words. Each round runs both sides in alternating order on every case of $AB_CASES (default:
 # English and Greek stemming, the default analysis, and a highlight); a line per run, then the
 # medians. BUILD_LOCK and BENCH_LOCK as engine_ab's.
+#
+# Every source tree, bench crate and build of a run is its own ($AB_DIR/run-<time>-<pid>, removed
+# at exit), so runs at once under one AB_DIR, with the same side names, never build or measure
+# each other's sources. Each side builds offline against its commit's Cargo.lock (engine_ab's
+# rule): the bench crate is a workspace of its own and would otherwise resolve its dependencies
+# afresh. A side is measured only if every registry package its build resolved is a version that
+# lock pins; the log names them.
 set -eu
 [ $# -eq 4 ] || { echo "usage: AB_DIR=<dir> $0 LABEL ROUNDS NAME=COMMIT NAME=COMMIT" >&2; exit 2; }
 LABEL=$1
@@ -27,27 +34,29 @@ RUN=$AB_DIR/run-$STAMP-$$
 mkdir -p "$AB_DIR" "$AB_LOGS" "$RUN"
 trap 'rm -rf "${RUN:?}"' EXIT
 
+# each corpus is written aside and renamed into place, English last, so a run at once never reads one
+# half written
 [ -f "$AB_DIR/corpus-en.txt" ] || python3 - "$VOC" "$AB_DIR" <<'PY'
-import random, sys
+import os, random, sys
 voc, out = sys.argv[1:3]
 r = random.Random(25)
 en = open(f"{voc}/voc_en.txt").read().split()
 el = open(f"{voc}/voc_el.txt").read().split()
 letters = "αβγδεζηθικλμνξοπρστυφχψω"
 el += ["".join(r.choice(letters) for _ in range(r.randint(3, 10))) for _ in range(20000)]
-for name, words in (("en", en), ("el", el)):
-    with open(f"{out}/corpus-{name}.txt", "w") as f:
-        for _ in range(4000):
-            f.write(" ".join(r.choice(words) for _ in range(50)) + "\n")
+lines = {name: [" ".join(r.choice(words) for _ in range(50)) for _ in range(4000)] for name, words in (("en", en), ("el", el))}
+for name in ("el", "en"):
+    with open(f"{out}/corpus-{name}.txt.{os.getpid()}", "w") as f:
+        f.write("".join(line + "\n" for line in lines[name]))
+    os.replace(f"{out}/corpus-{name}.txt.{os.getpid()}", f"{out}/corpus-{name}.txt")
 PY
 
 build_side() {
 	name=$1
 	commit=$(git -C "$REPO" rev-parse --short "$2^{commit}")
-	tree=$AB_DIR/$name
-	bench=$AB_DIR/bench-$name
+	tree=$RUN/$name
+	bench=$RUN/bench-$name
 	mkdir -p "$tree" "$bench/src"
-	for p in Cargo.lock Cargo.toml examples src tests vendor; do rm -rf "${tree:?}/$p"; done
 	paths="Cargo.lock Cargo.toml examples src tests"
 	patch=
 	if git -C "$REPO" cat-file -e "$commit:vendor/rust-stemmers" 2>/dev/null; then
@@ -76,6 +85,7 @@ codegen-units = 1
 $patch
 TOML
 	cp "$HERE/main.rs" "$bench/src/main.rs"
+	cp "$tree/Cargo.lock" "$bench/Cargo.lock"
 	touch "$bench/extracted"
 	sleep 1
 	if [ -n "${BUILD_LOCK:-}" ]; then
@@ -89,14 +99,32 @@ TOML
 	if [ -n "$patch" ]; then
 		grep -q "Compiling rust-stemmers v1.2.0 (" "$bench/build.log" || { echo "$name ($commit): the vendored rust-stemmers was not built" >&2; exit 1; }
 	fi
-	cp "$bin" "$RUN/$name"
-	echo "# $name=$commit: $(grep -E 'Compiling (bitbm25|rust-stemmers)|Finished' "$bench/build.log" | tr -s ' ' | tr '\n' ';') binary $(stat -f '%Sm' "$bin")" >>"$OUT"
+	# every registry package the build resolved, each a version the commit's Cargo.lock pins
+	resolved=$(python3 - "$tree/Cargo.lock" "$bench/Cargo.lock" <<'PY'
+import re, sys
+def registry(path):
+    blocks = open(path).read().split("[[package]]")
+    return {(re.search(r'name = "(.*)"', b)[1], re.search(r'version = "(.*)"', b)[1]) for b in blocks if 'source = "registry+' in b}
+pins, built = registry(sys.argv[1]), registry(sys.argv[2])
+extra = sorted(built - pins)
+print(f"{len(built)} registry packages, each as its Cargo.lock pins: " + ", ".join(f"{n} {v}" for n, v in sorted(built)) if not extra else "not pinned: " + ", ".join(f"{n} {v}" for n, v in extra))
+PY
+)
+	case $resolved in
+	[0-9]*) ;;
+	*)
+		echo "$name ($commit): built $resolved by its Cargo.lock; not measuring" >&2
+		exit 1
+		;;
+	esac
+	cp "$bin" "$RUN/$name.bin"
+	echo "# $name=$commit: $(grep -E 'Compiling (bitbm25|rust-stemmers)|Finished' "$bench/build.log" | tr -s ' ' | tr '\n' ';') binary $(stat -f '%Sm' "$bin"); $resolved" >>"$OUT"
 }
 
 A=${3%%=*}
 B=${4%%=*}
 [ "$A" != "$B" ] || { echo "the two sides need different names" >&2; exit 2; }
-echo "# analysis A/B $LABEL: $3 vs $4, $ROUNDS rounds, from $REPO (bench/analysis_ab/ab.sh)" >"$OUT"
+echo "# analysis A/B $LABEL: $3 vs $4, $ROUNDS rounds, from $REPO (bench/analysis_ab/ab.sh), $(rustc --version)" >"$OUT"
 build_side "$A" "${3#*=}"
 build_side "$B" "${4#*=}"
 
@@ -126,9 +154,9 @@ while [ "$round" -le "$ROUNDS" ]; do
 		for v in $order; do
 			if [ "$mode" = highlight ]; then
 				query=$(echo "$rest" | cut -d'|' -f2)
-				r=$("$RUN/$v" "$mode" "$form" "$query" "$AB_DIR/corpus-$lang.txt")
+				r=$("$RUN/$v.bin" "$mode" "$form" "$query" "$AB_DIR/corpus-$lang.txt")
 			else
-				r=$("$RUN/$v" "$mode" "$form" "$AB_DIR/corpus-$lang.txt")
+				r=$("$RUN/$v.bin" "$mode" "$form" "$AB_DIR/corpus-$lang.txt")
 			fi
 			secs=$(echo "$r" | awk -F'\t' '/_seconds/{print $2}')
 			result=$(echo "$r" | awk -F'\t' '/_seconds/{print $4}')

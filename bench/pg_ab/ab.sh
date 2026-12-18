@@ -6,12 +6,18 @@
 #   AB_DIR=<dir> AB_SETUP=<sql file> AB_CASES=<file of statements, one a line> \
 #     bench/pg_ab/ab.sh LABEL ROUNDS NAME=COMMIT NAME=COMMIT
 #
-# Each side is packaged (`cargo pgrx package`) into $AB_DIR/pkg-NAME, never installed, and runs in a
-# cluster of its own ($AB_DIR/data-NAME, from PG_CONFIG's initdb, ports AB_PORT and AB_PORT + 1)
-# that finds it through extension_control_path, its control file naming its own library. AB_SETUP
-# runs once in each. A round runs both sides in alternating order; each statement runs once to
-# warm, then 3 times between two reads of the backend's retired instructions (instructions.py,
-# from psql's \!). BUILD_LOCK and BENCH_LOCK as engine_ab's. The clusters are stopped on exit.
+# Each side is packaged (`cargo pgrx package`) into pkg-NAME, never installed, and runs in a
+# cluster of its own (data-NAME, from PG_CONFIG's initdb, ports AB_PORT and AB_PORT + 1) that finds
+# it through extension_control_path, its control file naming its own library. Sources, packages
+# and clusters are the run's own ($AB_DIR/run-<time>-<pid>, removed at exit), so runs at once under
+# one AB_DIR, with the same side names, never build, measure or remove each other's; at exit a run
+# stops only the servers it started. A port already in use fails the run. AB_SETUP runs once in
+# each cluster. A round runs both sides in alternating order; each statement runs once to warm,
+# then 3 times between two reads of the backend's retired instructions (instructions.py, from
+# psql's \!), which print labelled records: a side is measured only from exactly one record before
+# and one after, each a count, the second larger, so a statement's own output is never read as a
+# count. The result compared is the warm run's output (a digest when it is more than one word).
+# BUILD_LOCK and BENCH_LOCK as engine_ab's.
 set -eu
 [ $# -eq 4 ] || { echo "usage: AB_DIR=<dir> AB_SETUP=<sql> AB_CASES=<file> $0 LABEL ROUNDS NAME=COMMIT NAME=COMMIT" >&2; exit 2; }
 LABEL=$1
@@ -25,24 +31,28 @@ REPO=$(git -C "$HERE" rev-parse --show-toplevel)
 BIN=$("$PG_CONFIG" --bindir)
 STAMP=$(date +%Y%m%d-%H%M%S)
 OUT=$AB_LOGS/ab-$LABEL-$STAMP.log
-mkdir -p "$AB_DIR" "$AB_LOGS"
+RUN=$AB_DIR/run-$STAMP-$$
+mkdir -p "$AB_DIR" "$AB_LOGS" "$RUN"
 A=${3%%=*}
 B=${4%%=*}
 [ "$A" != "$B" ] || { echo "the two sides need different names" >&2; exit 2; }
 
+# the data directories of the servers this run started
+STARTED=
 stop_all() {
-	for v in "$A" "$B"; do
-		[ -f "$AB_DIR/data-$v/postmaster.pid" ] && "$BIN/pg_ctl" -D "$AB_DIR/data-$v" -m fast stop >/dev/null 2>&1 || true
+	for data in $STARTED; do
+		"$BIN/pg_ctl" -D "$data" -m fast stop >/dev/null 2>&1 || true
 	done
+	STARTED=
+	rm -rf "${RUN:?}"
 }
 trap stop_all EXIT
 
 build_side() {
 	name=$1
 	commit=$(git -C "$REPO" rev-parse --short "$2^{commit}")
-	tree=$AB_DIR/$name
-	pkg=$AB_DIR/pkg-$name
-	rm -rf "${tree:?}" "${pkg:?}"
+	tree=$RUN/$name
+	pkg=$RUN/pkg-$name
 	mkdir -p "$tree"
 	paths="Cargo.lock Cargo.toml examples src tests pg"
 	if git -C "$REPO" cat-file -e "$commit:vendor" 2>/dev/null; then paths="$paths vendor"; fi
@@ -61,8 +71,7 @@ build_side() {
 	[ -n "$lib" ] && [ "$lib" -nt "$tree/extracted" ] || { echo "$name ($commit): no library newer than the extraction; not measuring" >&2; exit 1; }
 	control=$(find "$pkg" -name pg_bitbm25.control | head -1)
 	sed -i '' "s|^module_pathname = .*|module_pathname = '${lib%.*}'|" "$control"
-	data=$AB_DIR/data-$name
-	rm -rf "${data:?}"
+	data=$RUN/data-$name
 	"$BIN/initdb" -D "$data" -A trust >/dev/null
 	{
 		echo "port = $3"
@@ -71,7 +80,12 @@ build_side() {
 		echo "fsync = off"
 		echo "max_parallel_workers_per_gather = 0"
 	} >>"$data/postgresql.conf"
-	"$BIN/pg_ctl" -D "$data" -l "$data/log" -w start >/dev/null
+	if "$BIN/pg_isready" -q -h localhost -p "$3"; then
+		echo "$name: a server already answers on port $3; not measuring" >&2
+		exit 1
+	fi
+	STARTED="$STARTED $data"
+	"$BIN/pg_ctl" -D "$data" -l "$data/log" -w start >/dev/null || { echo "$name: its server did not start on port $3 (see $data/log)" >&2; tail -3 "$data/log" >&2; exit 1; }
 	"$BIN/psql" -X -q -v ON_ERROR_STOP=1 -h localhost -p "$3" -d postgres -c "CREATE EXTENSION pg_bitbm25" -f "$AB_SETUP" >/dev/null
 	echo "# $name=$commit: $(grep -E 'Compiling pg_bitbm25|Finished' "$tree/build.log" | tr -s ' ' | tr '\n' ';') library $lib $(stat -f '%Sm' "$lib")" >>"$OUT"
 }
@@ -98,11 +112,10 @@ while [ "$round" -le "$ROUNDS" ]; do
 		n=$((n + 1))
 		for v in $order; do
 			if [ "$v" = "$A" ]; then port=$AB_PORT; else port=$((AB_PORT + 1)); fi
-			r=$(printf '%s\n' "SELECT pg_backend_pid() AS pid \\gset" "\\setenv PID :pid" "$stmt;" "\\! python3 $HERE/instructions.py \$PID" "$stmt;" "$stmt;" "$stmt;" "\\! python3 $HERE/instructions.py \$PID" "$stmt;" |
-				"$BIN/psql" -X -q -t -A -v ON_ERROR_STOP=1 -h localhost -p "$port" -d postgres)
-			ins=$(echo "$r" | awk 'NR == 2 {a = $1} NR == 6 {print $1 - a}')
-			result=$(echo "$r" | sed -n 1p)
-			echo "round=$round variant=$v case=$n instructions=$ins result=$result" >>"$OUT"
+			printf '%s\n' "SELECT pg_backend_pid() AS pid \\gset" "\\setenv PID :pid" "$stmt;" "\\! python3 $HERE/instructions.py \$PID before" "$stmt;" "$stmt;" "$stmt;" "\\! python3 $HERE/instructions.py \$PID after" "$stmt;" |
+				"$BIN/psql" -X -q -t -A -v ON_ERROR_STOP=1 -h localhost -p "$port" -d postgres >"$RUN/out"
+			reading=$(python3 "$HERE/instructions.py" --read <"$RUN/out") || { echo "round $round, $v, case $n ($stmt): not measured" >&2; exit 1; }
+			echo "round=$round variant=$v case=$n $reading" >>"$OUT"
 		done
 	done <"$AB_CASES"
 	round=$((round + 1))
