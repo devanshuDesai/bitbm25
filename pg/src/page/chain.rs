@@ -296,15 +296,16 @@ pub(crate) fn walk(rel: &PgRelation, r: &ChainRef, kind: Kind, bound: u32, mut e
 }
 
 /// Grows `words` to hold `end` bytes of a chain of `total` bytes (`walk` passes none past it):
-/// its capacity doubling but never past `total`, so a read holds at most its chain's bytes, and
-/// while it grows the old block and the new, under twice them (A1, K_READ).
+/// its capacity grows only once the pages read fill it (H1), doubling but never past `total`, so
+/// a read holds at most its chain's bytes and twice the bytes it has read past its first
+/// allocation, and while it grows the old block and the new, under twice them (A1, K_READ).
 fn grow(words: &mut Vec<u64>, end: usize, total: u64) {
     let need = end.div_ceil(8);
-    if need > words.len() {
+    if need > words.capacity() {
         let cap = words.capacity().saturating_mul(2).min(usize::try_from(total.div_ceil(8)).unwrap_or(usize::MAX)).max(need);
-        if cap > words.capacity() {
-            words.reserve_exact(cap - words.len());
-        }
+        words.reserve_exact(cap - words.len());
+    }
+    if need > words.len() {
         words.resize(need, 0);
     }
 }

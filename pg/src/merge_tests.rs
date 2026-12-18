@@ -205,6 +205,36 @@ pub(crate) mod tests {
         assert!(peak <= 2 * chain.bytes, "the read peaked at {peak} for a chain of {}", chain.bytes);
     }
 
+    /// H1 (Codex R1): a chain read reserves for the pages it has read, not for the bytes its
+    /// reference declares: a reference declaring over 8 MiB whose third page links to the metapage
+    /// fails having held no more than its first allocation (C11: at most 1 MiB before the pages are
+    /// read), or twice the pages read past it.
+    #[pg_test]
+    fn chain_read_grows_with_pages_read() {
+        use crate::page::chain::{read_chain, ReadError, READ_PEAK};
+        const UP_FRONT: u64 = 1 << 20;
+        Spi::run("CREATE TABLE cg (id serial, body text); CREATE INDEX cg_idx ON cg USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        Spi::run("INSERT INTO cg (body) SELECT bitbm25.test_entropy_text(i, 1024) FROM generate_series(1, 9600) i").unwrap();
+        flush_all("cg_idx");
+        let rel = open_named("cg_idx");
+        let meta = meta_of("cg_idx");
+        let chain = manifest_of("cg_idx").segments[0].chain;
+        assert!(chain.bytes > 8 << 20, "a chain past 8 MiB: {}", chain.bytes);
+        // page 2's link names the metapage: pages 0, 1 and 2 read, then the bad link
+        Spi::run(&format!("SELECT bitbm25.test_corrupt_chain_link('cg_idx'::regclass, {}, 2, 0)", chain.chain_id)).unwrap();
+        READ_PEAK.store(0, std::sync::atomic::Ordering::Relaxed);
+        let scope = crate::measure::AttemptScope::open();
+        let read = read_chain(&rel, &chain, crate::page::stamp::Kind::Segment, meta.blocks);
+        let peak = scope.peak() as u64;
+        let Err(e) = read else { panic!("read past the bad link") };
+        assert!(matches!(e, ReadError::Link { ordinal: 3, block: 0, .. }), "{e:?}");
+        let pages_read = 3 * crate::page::CAPACITY as u64;
+        let allowed = UP_FRONT.max(2 * pages_read);
+        let held = READ_PEAK.load(std::sync::atomic::Ordering::Relaxed) as u64;
+        assert!(held <= allowed, "the read reserved {held} bytes for {pages_read} bytes of pages read (allowed {allowed}; the reference declares {})", chain.bytes);
+        assert!(peak <= allowed, "the read peaked at {peak} bytes for {pages_read} bytes of pages read (allowed {allowed})");
+    }
+
     /// G5 (A4, A6, Codex I5): combining two run sets holds their boundaries (two a run) and an
     /// output of at most as many runs as both, as K_CLAIM and K_SWAP charge them, nothing more.
     #[pg_test]
