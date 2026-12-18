@@ -1,16 +1,19 @@
 # phrase-needs-positions names the switchover for the field (query-language plan, Task 13, ruling
-# 23): its HINT runs as given in psql at psql's defaults (no ON_ERROR_STOP), gives that field
-# positions and no other, and leaves the old index serving when a step fails.
+# 23): its HINT runs as one file (psql -X -v ON_ERROR_STOP=1 -f), gives that field positions and no
+# other, swaps and drops only the index it was made for, and leaves the old index serving when a
+# step fails. Pasted at psql's defaults (no ON_ERROR_STOP), a failed swap drops nothing either.
 use strict;
 use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
+use IPC::Run;
 
 my $node = PostgreSQL::Test::Cluster->new('hint');
 $node->init;
 $node->start;
 $node->safe_psql('postgres', 'CREATE EXTENSION pg_bitbm25');
+my $dir = PostgreSQL::Test::Utils::tempdir();
 
 # The HINT of `$sql`'s phrase-needs-positions error.
 sub hint_of {
@@ -19,6 +22,18 @@ sub hint_of {
 	like($err, qr/See bitbm25 error phrase-needs-positions\./, "$sql needs positions");
 	my ($hint) = $err =~ /^HINT:\s+(.*)$/m;
 	return $hint;
+}
+
+# Runs `$sql` as the HINT says: saved as a file, then psql -X -v ON_ERROR_STOP=1 -f. Returns
+# (psql's exit status, stderr).
+sub run_file {
+	my ($sql) = @_;
+	open(my $f, '>', "$dir/swap.sql") or die "swap.sql: $!";
+	print $f $sql;
+	close($f);
+	my ($out, $err) = ('', '');
+	IPC::Run::run(['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-d', $node->connstr('postgres'), '-f', "$dir/swap.sql"], '>', \$out, '2>', \$err);
+	return ($? >> 8, $err);
 }
 
 # Runs `$sql` as a user would paste it into psql: statements on, errors or not.
@@ -42,7 +57,8 @@ $node->safe_psql('postgres', q{
 my $q = q{SELECT id FROM pt WHERE id > 0 AND body ==> '"a b"' ORDER BY id};
 my $hint = hint_of($q);
 like($hint, qr/^CREATE INDEX CONCURRENTLY pt_idx_positions_\d+ ON public\.pt USING bitbm25 /, 'the HINT is the switchover');
-my $err = paste($hint);
+my ($ret, $err) = run_file($hint);
+is($ret, 0, "the switchover runs as a file ($err)");
 unlike($err, qr/ERROR/, "the switchover runs ($err)");
 is(ids($q), '1', 'the phrase is answered');
 is(ids(q{SELECT count(*) FROM pg_class WHERE relname = 'pt_idx'}), '0', 'the old index is dropped');
@@ -57,8 +73,8 @@ $node->safe_psql('postgres', q{
 	CREATE INDEX pj_idx ON pj USING bitbm25 (title, meta);
 });
 my $jq = q{SELECT id FROM pj WHERE meta->>'c' ==> '"a b"' ORDER BY id};
-$err = paste(hint_of($jq));
-unlike($err, qr/ERROR/, "the jsonb switchover runs ($err)");
+($ret, $err) = run_file(hint_of($jq));
+is($ret, 0, "the jsonb switchover runs ($err)");
 is(ids($jq), '1', 'the path phrase is answered');
 hint_of(q{SELECT id FROM pj WHERE title ==> '"x y"'});
 
@@ -69,8 +85,8 @@ $node->safe_psql('postgres', q{
 	CREATE INDEX "q'idx" ON "q t" USING bitbm25 (body);
 });
 my $qq = q{SELECT id FROM "q t" WHERE body ==> '"a b"'};
-$err = paste(hint_of($qq));
-unlike($err, qr/ERROR/, "the quoted switchover runs ($err)");
+($ret, $err) = run_file(hint_of($qq));
+is($ret, 0, "the quoted switchover runs ($err)");
 is(ids($qq), '1', 'the quoted table answers the phrase');
 
 # failures leave the old index serving: (i) the new name taken meanwhile by another table's index
@@ -102,6 +118,58 @@ $err = paste($hint);
 like($err, qr/missing, not valid or not retired/, 'the swap refuses an invalid index');
 is(ids(q{SELECT id FROM f2 WHERE body ==> 'a'}), '1', 'f2_idx still answers');
 is(ids(q{SELECT count(*) FROM pg_class WHERE relname = 'f2_idx'}), '1', 'f2_idx is kept');
+# the swap failed, so the drop that follows it finds nothing and drops nothing
+like($err, qr/NOTICE:  index "\S+" does not exist, skipping/, 'the drop after the failed swap finds nothing');
+unlike($err, qr/ERROR:  index "\S+" does not exist/, 'and is no error');
+is(ids(q{SELECT count(*) FROM pg_index WHERE indrelid = 'f2'::regclass}), '2', 'f2 keeps both its indexes');
+
+# (iii) the old index dropped and another made under its name, on another table, between the HINT
+# and the run: the swap refuses (the HINT names the old index by OID) and the script stops
+$node->safe_psql('postgres', q{
+	CREATE TABLE f3 (id int, body text); INSERT INTO f3 VALUES (1, 'a b');
+	CREATE INDEX f3_idx ON f3 USING bitbm25 (body);
+	CREATE TABLE f3b (id int, body text); INSERT INTO f3b VALUES (1, 'a b');
+});
+$hint = hint_of(q{SELECT id FROM f3 WHERE body ==> '"a b"'});
+$node->safe_psql('postgres', q{DROP INDEX f3_idx; CREATE INDEX f3_idx ON f3b USING bitbm25 (body)});
+my $other = ids(q{SELECT 'f3_idx'::regclass::oid});
+($ret, $err) = run_file($hint);
+isnt($ret, 0, 'the switchover stops');
+like($err, qr/the old index \(OID \d+\) is gone/, 'the swap refuses another index of the old one\'s name');
+is(ids(qq{SELECT relname FROM pg_class WHERE oid = $other AND NOT 'retired=true' = ANY (coalesce(reloptions, '{}'))}), 'f3_idx', 'that index is kept, serving, under its name');
+my (undef, $answer) = $node->psql('postgres', q{SELECT id FROM f3b WHERE body ==> 'a'});
+is($answer, '1', 'and still answers');
+
+# (iv) the retired name taken when the SQL runs: the rename refuses, the script stops, and both the
+# old index and the one holding that name are kept
+$node->safe_psql('postgres', q{
+	CREATE TABLE f4 (id int, body text); INSERT INTO f4 VALUES (1, 'a b');
+	CREATE INDEX f4_idx ON f4 USING bitbm25 (body);
+	CREATE TABLE f4b (id int, body text);
+});
+$hint = hint_of(q{SELECT id FROM f4 WHERE body ==> '"a b"'});
+my ($retired) = $hint =~ /DROP INDEX CONCURRENTLY (?:IF EXISTS )?[^.\s]+\.(\S+);/;
+$node->safe_psql('postgres', qq{CREATE INDEX $retired ON f4b USING bitbm25 (body)});
+($ret, $err) = run_file($hint);
+isnt($ret, 0, 'the switchover stops');
+like($err, qr/relation "\Q$retired\E" already exists/, 'the rename refuses the taken name');
+is(ids(qq{SELECT count(*) FROM pg_class WHERE relname IN ('f4_idx', '$retired')}), '2', 'the old index and the one holding the name are kept');
+is(ids(q{SELECT id FROM f4 WHERE body ==> 'a'}), '1', 'f4_idx still answers');
+
+# (v) the new name taken by an index on the same table, valid and retired, without positions:
+# pasted, the CREATE fails and the swap refuses that index, so nothing is dropped
+$node->safe_psql('postgres', q{
+	CREATE TABLE f5 (id int, body text); INSERT INTO f5 VALUES (1, 'a b');
+	CREATE INDEX f5_idx ON f5 USING bitbm25 (body);
+});
+$hint = hint_of(q{SELECT id FROM f5 WHERE body ==> '"a b"'});
+($new) = $hint =~ /^CREATE INDEX CONCURRENTLY (\S+) /;
+$node->safe_psql('postgres', qq{CREATE INDEX $new ON f5 USING bitbm25 (body) WITH (retired = true)});
+$err = paste($hint);
+like($err, qr/not the copy the HINT builds/, 'the swap refuses an index without positions');
+is(ids(q{SELECT count(*) FROM pg_class WHERE relname = 'f5_idx'}), '1', 'f5_idx is kept');
+is(ids(q{SELECT id FROM f5 WHERE body ==> 'a'}), '1', 'f5_idx still answers');
+is(ids(q{SELECT count(*) FROM pg_index WHERE indrelid = 'f5'::regclass}), '2', 'f5 keeps both its indexes');
 
 $node->stop;
 done_testing();
