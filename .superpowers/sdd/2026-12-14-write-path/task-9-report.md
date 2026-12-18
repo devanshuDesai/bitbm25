@@ -570,3 +570,120 @@ Rulings this part (progress.md, `Task 9: Ruling (fr2):` unless noted):
   - G8; Sonnet I2.
 - The four `Task 9: Controller ruling (fr2):` lines (I11, I8, BRIDGE_OUTPUT, cleanup VACUUM).
 - The A/Bs: the part B engine A/B (build not ruled acceptable), the void attribution run, the part B pg A/B.
+
+### W0 build
+
+Task: part B's A/B read W0's build at +0.24% and +0.22% instructions over BASE (344dcb8), past ±0.1%. The work was done in the experiment worktree /Volumes/ExternalData/exp/bitbm25-wp-build, branch piece-wp-build, two commits on 09b7d47, not pushed:
+- **8faf1e5** `bench: each engine A/B side builds against its commit's Cargo.lock` (harness only).
+- **20cf92e** `engine: the build reads each term's postings in a function of its own` (src/seg.rs only).
+
+Every A/B cited below was built with rustc 1.100.0 by bench/engine_ab/ab.sh at 8faf1e5. Each log names the compiler. Each side compiled bitbm25 and pinned 33 registry packages, each as its Cargo.lock pins. Logs are in ab-logs/. Three exploratory runs used Homebrew's rustc 1.100.1, which comes first in PATH: the static bisect, null-1 and deps-1. They are records only.
+
+**Cause.** The +0.23% has two parts. Part B's engine commits are not one of them.
+1. **Part A's engine, about +0.12 to +0.17%.** This is the F20 build offset (ruling 563). Part A added no code to W0's build. Under fat LTO, `Builder::assemble` came out worse. Its term loop decodes each term's postings from the build bytes. In that byte loop, the bytes pointer is reloaded from the stack for every byte: `ldr x9, [sp, #0x168]; ldrb w9, [x9, x26]`. BASE keeps it in a register. Probes put the step there:
+   - the term loop: 6.9249 to 7.0063 G (+1.18%, direct d4);
+   - the build's finish: +0.71% on 1.100.0 (d6).
+2. **The harness, about +0.06 to +0.07% on 1.100.0.** The bench crate is its own workspace, so cargo resolved its dependencies afresh in each new AB_DIR.
+   - ab-build/bench-base (Dec 16) has the engine's pins: unicode-segmentation 1.13.3, memchr 2.8.3.
+   - bench-partb (Dec 18 02:18) resolved newer versions: unicode-segmentation 1.14.0, memchr 2.8.4, crc32fast 1.5.6, serde 1.0.230, serde_json 1.0.157.
+   - So part B's A/B compared BASE on old dependencies with the head on new ones.
+3. **Part B's engine commits: nothing.** t9bench's machine code is the same for 053187d and every part B engine commit (17fe47a, 1ddd9d8, c9b8845, 608856a, 9aa38f8), compared function by function on normalized disassembly. The only difference is one unreachable `udf` after a call that never returns.
+
+**Bisect.**
+
+| run | sides | build | merge 1 thread | merge 4 threads | log |
+|---|---|---|---|---|---|
+| static, 1.100.1 | 053187d → 17fe47a → 1ddd9d8 → c9b8845 → 608856a → 9aa38f8 | 1145 functions, identical | | | .ab/static-bisect.txt in the worktree |
+| static, 1.100.0 | 053187d vs 04a4519 | 1143 identical; `FieldCfg::texts` gains one unreachable `udf` | | | .ab/static-1.100.0.txt |
+| bisect-ends-2 | 053187d vs 04a4519 | −0.08% | −0.07% | +0.01% | ab-t9-build-bisect-ends-2-20261218-055220.log |
+| deps-1 (1.100.1, 09b7d47's ab.sh) | 344dcb8 pinned vs new deps | +0.19% | −0.08% | +0.10% | ab-t9-build-deps-1-20261218-042911.log |
+| deps-2 | 344dcb8 pinned vs new deps | +0.07% | +0.07% | +0.20% | ab-t9-build-deps-2-20261218-054434.log |
+| after-harness-1 | BASE vs 04a4519, both pinned | +0.17% | −0.05% | +0.12% | ab-t9-build-after-harness-1-20261218-060430.log |
+| direct d6, split main, 7 rounds | BASE vs 04a4519, pinned | +0.125% (finish +0.706%, add +0.027%) | | | worktree .direct/d6-split-1.100.0.log |
+
+Merge 4 threads is the noisiest mode. The same commit against itself read +0.20% in deps-2.
+
+**Null A/B** (BASE vs BASE, 5 rounds):
+
+| run | build | merge 1 thread | merge 4 threads | log |
+|---|---|---|---|---|
+| null-1 (1.100.1) | −0.04% | −0.17% | +0.01% | ab-t9-build-null-20261218-041018.log (fails the 0.03% bar; record only) |
+| null-2 | +0.02% | −0.02% | +0.04% | ab-t9-build-null-2-20261218-053525.log (merge 4 threads 0.01 over the bar; another session's debug test held about 390% CPU, and load reached 11) |
+| null-3 | −0.02% | +0.00% | −0.01% | ab-t9-build-null-3-20261218-070002.log (passes; load 2.9 at start) |
+
+**Fixes.**
+- **20cf92e.** The decode loop is now `read_postings`, `#[inline(never)]`. It runs the same statements on the same inputs and gives the same outputs, so its registers no longer depend on what else `assemble` holds. In the binary, only `Builder::assemble` (3110 → 2960 instructions) and the new `read_postings` (138) differ from 04a4519 (.ab/static-pb-fix-1.100.0.txt). W0's merge code is byte-identical, so merge deltas against 04a4519 are noise by construction.
+- **8faf1e5.** Each side copies its commit's Cargo.lock into the bench crate and builds `--offline`. ab.sh refuses a side whose build used a registry package its Cargo.lock does not pin. Tested: bench-partb's lock is refused, naming the seven packages. The log names rustc.
+- **Overlap with fr3.** piece-wp's d633487 (fr3 H4) also copies the engine's Cargo.lock into the bench crate. 8faf1e5 conflicts with it in bench/engine_ab/ab.sh. What 8faf1e5 adds is the pin check, `--offline` and the compiler in the log. 20cf92e applies cleanly on d633487 by itself (checked with git merge-tree).
+
+**Before** (part B, from above): 04a4519 vs BASE, 7 rounds.
+
+| mode | run 1 (ab-t9-fr2-partB-1-20261218-021735) | run 2 (ab-t9-fr2-partB-2-20261218-022526) |
+|---|---|---|
+| build 300k | +0.24% | +0.22% |
+| merge, 1 thread | −0.09% | +0.00% |
+| merge, 4 threads | +0.02% | −0.01% |
+
+**After**: 20cf92e vs BASE, 7 alternating rounds, median phase instructions, BASE first.
+
+| mode | run 1 (ab-t9-build-after-fix-1-20261218-061424) | run 2 (ab-t9-build-after-fix-2-20261218-064744) |
+|---|---|---|
+| build 300k | **−0.43%** (49.861 vs 49.649 G, ranges disjoint) | **−0.46%** (49.889 vs 49.660 G; one fix round at 49.846) |
+| merge, 1 thread | +0.05% (14.039 vs 14.046 G) | +0.08% (14.028 vs 14.039 G) |
+| merge, 4 threads | +0.05% | −0.03% |
+
+- Direct d6 (7 rounds) agrees: build −0.383%, finish 7.0919 → 6.8717 G (−3.1%).
+- Both merge modes are within ±0.1% in both runs.
+- The build reads about 0.4% below BASE. That is outside the ±0.1% band on the fast side, and the older +0.1% offset (the stretch) is gone with it. Ruled as meeting the bar, not as a failure (progress.md).
+
+**Tests** on 20cf92e, rustc 1.100.0, under the build lock:
+- Engine `cargo test` (`t9-build-engine-tests.log`): 529 passed, 1 ignored. Same as fr2's final.
+- merge_memory with oracle,fail_reservation,negative_control, `--test-threads=1` (`t9-build-mm.log`): 42/42.
+- `cargo check --tests` warnings (`t9-build-warnings.log`): 0 in all six feature sets.
+- pg/ is untouched, so no CHECK18.
+
+**Rulings**: `Task 9: Ruling (build):` lines in progress.md.
+
+## Fix round 3
+
+Four Important findings from the fr2 re-checks, each fixed RED first, no review round after. Commits on piece-wp on top of 20de99b, not pushed: d257c26 (H1), 1ad1f79 (H2), c5cb01f (H3), d633487 (H4). Each commit holds its fix and its test.
+
+| item | source | commit | test | RED: the failing line before the fix | GREEN |
+|---|---|---|---|---|---|
+| H1 chain reads grow only once full | Codex R1 | d257c26 | chain_read_grows_with_pages_read (merge_tests) | a reference declaring 11,988,360 bytes whose third page links to the metapage: "the read reserved 8388608 bytes for 24432 bytes of pages read (allowed 1048576)" (`t9-fr3-red-H1.log`) | `t9-fr3-green-H1.log` |
+| H2 grouping keeps the examination limit | Codex R2, Sonnet Minor 1 | 1ad1f79 | grouping_limit_defers (merge_tests) | 4 MiB cap, three newest singletons in tenants 16, 32, 48, an older 1.6 MB pair in tenant 0: "deferred at the examination's limit, not no_run", left None, right Some(Examined) (`t9-fr3-red-H2.log`) | `t9-fr3-green-H2.log`; the pair's misses kept |
+| H3 REINDEX releases old planner state | Codex N4 | c5cb01f | planner_slots_follow_reindex (merge_tests) | one OID, four REINDEXes, a plan after each: (slots, planner slots) [(2, 2), (4, 4), (6, 6), (8, 8)] (`t9-fr3-red-H3.log`) | `t9-fr3-green-H3.log`; equal to the first generation's after every one, the planner's 2 |
+| H4 concurrent A/B runs keep their provenance | Codex R3 | d633487 | bench/engine_ab/test_ab.sh | two runs half a second apart on one AB_DIR, head=c111 and head=c222: the first measured id 222 under head=c111 in all three modes (`t9-fr3-red-H4.log`, against 20de99b's ab.sh) | PASS (`t9-fr3-green-H4.log`) |
+
+The three pg REDs come from one run, `t9-fr3-red-pg.log` (merge_tests 59 passed, 3 failed, on 20de99b plus the tests). Their GREEN run is `t9-fr3-green-pg.log` (merge_tests 62/62, the fixes uncommitted on 20de99b, the same code as the commits).
+
+What changed:
+- **H1.** `chain::grow` reallocates only when the pages read exhaust the capacity, doubling but never past the chain's bytes. A read holds min(bytes, 1 MiB) up front, then at most twice what it has read. G5's exact reservation and K_READ's charge are unchanged.
+- **H2.** Grouping's examination-limit refusal records `Limit::Examined` and keeps its miss. Older entries are still asked (G2); only the probes and maps limits make every older entry a barrier.
+- **H3.** `prune_slots_at` drops the index's PLANNER keys under any other locator, with their SEGMENTS slots. `view::slot_counts` (pg_test builds) is the test's seam.
+- **H4.** Each ab.sh run extracts, builds and measures in its own RUN folder, removed at exit. The commit a side extracted is written beside its binary, and the log names the side from there. The bench crate's Cargo.lock is the engine tree's, so a fresh crate needs no index update. test_ab.sh replays the race with a stub cargo on a throwaway repository.
+
+Suites, all on the committed tree d633487, each step under build.lock (`t9-fr3-final.sh`):
+- Engine `cargo test`: 529 passed, 0 failed, 1 ignored, the same as fr2 (`t9-fr3-final-engine.log`).
+- merge_memory with `oracle,fail_reservation,negative_control`: 42/42 (`t9-fr3-final-mm.log`).
+- CHECK18 (prev install set, port 29718): pgrx 886/886 (fr2's 883 plus the three new tests), isolation 9/9, TAP 37 files and 1,169 tests PASS, the three Lead comparisons skipped as before (`t9-fr3-check18.log`).
+- CHECK17 (prev unset, port 29717): pgrx 884/884 and isolation 9/9, but TAP failed t/049 test 4 once, "(a) an Extension wait event", got '' (`t9-fr3-check17.log`, regress log `t9-fr3-check17-049-regress.log`). That test reads the wait event type in a query of its own, 12 ms after `seen_waiting` saw the INSERT waiting. The poll loop clears the wait event between sleeps, so the second sample can land in that gap. fr3 changes nothing on that path. t/049 alone then passed five times (`t9-fr3-049-rerun-1..5.log`), and CHECK17 run once more passed: pgrx 884/884, isolation 9/9, TAP 37 files and 1,169 tests PASS (`t9-fr3-check17-rerun.log`). A first rerun stopped in bindgen because its script lacked BINDGEN_EXTRA_CLANG_ARGS (`t9-fr3-check17-rerun-noenv.log`).
+- Warnings equal fr2's (`t9-fr3-final-warnings.log`). Engine `cargo check --tests` gives 0 in all six feature sets. pg warning lines, counting the summary line: pg18 11, +measure 10, +pg_test 11, +injection_points 21, +negative_control 11, +diag_skip_input_crc 11, +pg_test,injection_points 11, and `--tests` with pg18,pg_test 11. None is on a line fr3 changed.
+- test_ab.sh: PASS (`t9-fr3-green-H4.log`).
+
+pg A/B for H1. `grow` runs in W0's chain reads, so I ran it on 20de99b against d633487. Both sides were release builds made fresh from `git archive` (`ab-logs/t9-fr3-pgab-build-base.log`, `ab-logs/t9-fr3-pgab-build-head.log`). Each side had a release PG 18.7 server of its own, and every round ran under bench.lock and build.lock (`ab-logs/t9-fr3-pgab-locked.sh`). Rounds alternate the order, and each statement runs in a fresh backend.
+- Part 1, fr2's W0 statements, 10 rounds (`ab-logs/t9-fr3-pgab-20261218-073305.log`). Medians, head against base: cleanup VACUUM 1.735 against 1.808 ms (-4.0%), bulk-delete VACUUM 10.617 against 10.718 ms (-0.9%), flushing INSERT 165.0 against 164.2 ms (+0.5%), pending-flush VACUUM 8.762 against 8.718 ms (+0.5%). These statements read only manifest and exclusion chains under 1 MiB. On such chains base and head allocate alike, since neither ever reallocates past the up-front min(bytes, 1 MiB). So part 1 checks the common path.
+- Part 2, the W0 reads of chains past 1 MiB, where H1 changes when a read reallocates (`ab-logs/t9-fr3-pgab-overflow.sh`). A raw pending record of 4.2 MB is stored as an overflow chain. A scan reads it whole through `read_pending_under`, and a flush through `flush_all`. Each round inserts two such rows (untimed), then times the scan and the flush. There were two runs, 10 and 20 rounds (`ab-logs/t9-fr3-pgab-overflow-20261218-073527.log`, `ab-logs/t9-fr3-pgab-overflow-20261218-080745.log`). Over the 30 pairs:
+  - pendingscan: median 96.9 against 99.0 ms (-2.2%), paired-ratio median -3.0%, no round over 300 ms on either side. This statement reads the same two chains and writes nothing, so it isolates the read H1 changed.
+  - overflowflush: median 134.4 against 130.4 ms (+3.1%), paired-ratio median +0.6%. In the 21 pairs with neither side over 300 ms: 125.7 against 128.7 ms (-2.3%). Rounds of 0.5–4.4 s hit both sides, 4 base and 8 head; 8 against 4 of 30 is within chance (Fisher p ≈ 0.3). With `fsync = off` they are page-cache write stalls on a loaded machine, not syncs. Each server's own shutdown checkpoint stalled the same way: 4.4 s on head after the first run, 7.0 s on base after the second, against 0.15 s for the other.
+  - Why no difference was expected: on a chain past 1 MiB both versions reallocate about log2(bytes / 1 MiB) times, copying about the chain's bytes in all. Base did it within the first pages, reserving the whole chain early. Head does it as the pages fill the capacity.
+- Result: no regression found on any W0 statement. The experiment folder is torn down (`exp done bitbm25-wp-pgab3`, its text archived in /Volumes/ExternalData/archive/2026-12-18-bitbm25-wp-pgab3).
+
+Open concerns:
+- Query slots under an index's old locator stay until the backend exits after a REINDEX. W0 (344dcb8) prunes the same way. H3 fixes the planner's share only.
+- ab.sh now compiles each side's dependencies afresh in every run.
+- d633487's commit message names 74ee7f7 for the offline Cargo.lock check. The tree built was c5cb01f's. Corrected in progress.md, not amended.
+
+- t/049 test 4 samples the wait event type in a query of its own, so it can race the poll loop (above). Suggested test fix: check `wait_event_type = 'Extension'` inside `seen_waiting`'s own sample.
+
+Rulings this round (progress.md, `Task 9: Ruling (fr3):`): H1, H2, H3 (with the base issue above), H4, the d633487 message correction, the t/049 race, and the H1 pg A/B.
