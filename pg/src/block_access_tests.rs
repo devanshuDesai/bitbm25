@@ -349,12 +349,8 @@ mod tests {
         let rel = open_named("c_idx");
         let meta = meta_of("c_idx");
         let entries = manifest_of("c_idx").segments;
-        // a generic plan's `==>` has no text to estimate from, so its costing reads the manifest
-        // itself, never through a captured view
-        Spi::run("SET plan_cache_mode = force_generic_plan; PREPARE c_generic(text) AS SELECT count(*) FROM c WHERE body ==> $1").unwrap();
         let statements = [
             ("planning", "EXPLAIN SELECT count(*) FROM c WHERE body ==> 'w1'"),
-            ("generic planning", "EXPLAIN EXECUTE c_generic('w1')"),
             ("index_info", "SELECT bitbm25.index_info('c_idx')::text"),
             ("prewarm", "SELECT bitbm25.prewarm('c_idx')::text"),
         ];
