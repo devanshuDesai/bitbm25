@@ -454,6 +454,35 @@ pub(crate) mod tests {
         assert_eq!(slots("ev8_idx"), 2, "the newest index keeps its own");
     }
 
+    /// H3 (Codex N4): a plain REINDEX keeps the index's OID and gives it a new relfilenode; the
+    /// mappings its planning put under the old one go when it plans again, so a backend that plans
+    /// one index across repeated REINDEXes holds what one generation does.
+    #[pg_test]
+    fn planner_slots_follow_reindex() {
+        // the build segment holds more live rows than the two flushes after it, so each
+        // generation's run is the same two flushed segments
+        Spi::run("CREATE TABLE rx (id serial, body text); INSERT INTO rx (body) SELECT 'w' || (i % 7) || ' b' || i FROM generate_series(1, 100) i; CREATE INDEX rx_idx ON rx USING bitbm25 (body) WITH (max_mutable_segment_size = 67108864)").unwrap();
+        let oid = open_named("rx_idx").oid();
+        let mut filenodes = HashSet::new();
+        let mut held = Vec::new();
+        for g in 0..4 {
+            Spi::run("REINDEX INDEX rx_idx").unwrap();
+            filenodes.insert(Spi::get_one::<i64>("SELECT pg_relation_filenode('rx_idx')::bigint").unwrap().unwrap());
+            for s in 0..2 {
+                Spi::run(&format!("INSERT INTO rx (body) SELECT 'w' || (i % 7) || ' g{g} s{s} r' || i FROM generate_series(1, 20) i")).unwrap();
+                flush_all("rx_idx");
+            }
+            let (p, prepared) = plan_of("rx_idx", 1 << 40);
+            let Planned::Runs { runs, admitted: Some((k, _)), .. } = p else { panic!("generation {g}: {p:?}") };
+            assert_eq!(runs[k].members.len(), 2, "generation {g}: the two flushes");
+            drop(prepared);
+            held.push(crate::view::slot_counts(oid));
+        }
+        assert_eq!(filenodes.len(), 4, "each REINDEX a new relfilenode");
+        assert!(held[0].1 == 2, "planning put its run's two mappings: {held:?}");
+        assert!(held.iter().all(|&h| h == held[0]), "the backend's (slots, planner slots) after each generation, as after one: {held:?}");
+    }
+
     /// G6 (Codex I7): a run refused at the engine's lower bound has paid for the bound's read of
     /// its inputs' term dictionaries: the examination counts each refused run's bytes twice (its
     /// checksums, then the read).

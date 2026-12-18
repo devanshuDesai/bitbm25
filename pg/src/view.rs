@@ -42,7 +42,8 @@ thread_local! {
     /// Each index's pending rows as segments (the key's chain id is 0, the pending list's).
     static PENDING: RefCell<HashMap<Key, PendingCache>> = RefCell::new(HashMap::new());
     /// The slots the inserter's planning put (`put_verified`), by index: dropped when the
-    /// backend stops keeping that index's rejections (`drop_planner_slots`, G4).
+    /// backend stops keeping that index's rejections (`drop_planner_slots`, G4), or when the
+    /// index's locator is no longer theirs (`prune_slots_at`, H3).
     static PLANNER: RefCell<HashMap<pg_sys::Oid, std::collections::HashSet<Key>>> = RefCell::new(HashMap::new());
 }
 
@@ -537,7 +538,8 @@ pub(crate) fn drop_planner_slots(oid: pg_sys::Oid) {
 }
 
 /// C18: drops `rel`'s SEGMENTS and EXCLUSIONS slots (at `incarnation`) whose chains `live` no
-/// longer holds, and every slot of its other incarnations.
+/// longer holds, and every slot of its other incarnations; and the slots its planning put under a
+/// locator it no longer has (a REINDEX gave it a new relfilenode: H3).
 pub(crate) fn prune_slots_at(rel: &PgRelation, incarnation: u64, live: &[SegmentEntry]) {
     // SAFETY: an open relation's locator.
     let l = unsafe { (*rel.as_ptr()).rd_locator };
@@ -547,7 +549,16 @@ pub(crate) fn prune_slots_at(rel: &PgRelation, incarnation: u64, live: &[Segment
     EXCLUSIONS.with(|c| c.borrow_mut().retain(|k, _| !mine(k) || (k.3 == incarnation && live.contains(&k.4))));
     PLANNER.with(|p| {
         if let Some(keys) = p.borrow_mut().get_mut(&rel.oid()) {
-            keys.retain(|k| SEGMENTS.with(|c| c.borrow().contains_key(k)));
+            SEGMENTS.with(|c| {
+                let mut c = c.borrow_mut();
+                keys.retain(|k| match mine(k) {
+                    true => c.contains_key(k),
+                    false => {
+                        c.remove(k);
+                        false
+                    }
+                });
+            });
         }
     });
 }
@@ -598,6 +609,13 @@ pub(crate) fn mappings(rel: &PgRelation) -> Mappings {
 #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 pub(crate) fn slot_state(rel: &PgRelation, incarnation: u64, chain_id: u64) -> Option<(bool, u64)> {
     SEGMENTS.with(|c| c.borrow().get(&slot_key(rel, incarnation, chain_id)).map(|s| (s.verified, s.token)))
+}
+
+/// Tests: the segment slots this backend keeps, every index's, and the planner slots it keeps for
+/// index `oid`.
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn slot_counts(oid: pg_sys::Oid) -> (usize, usize) {
+    (SEGMENTS.with(|c| c.borrow().len()), PLANNER.with(|p| p.borrow().get(&oid).map_or(0, |k| k.len())))
 }
 
 /// Tests: forgets this backend's mapped segments, exclusions and pending rows' segment of `index`,
