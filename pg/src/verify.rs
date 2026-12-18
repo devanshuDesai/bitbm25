@@ -5,7 +5,7 @@ use pgrx::prelude::*;
 use pgrx::PgRelation;
 
 use crate::page::chain::{copy_chain, read_chain, stamp_mismatch_error_in, ChainRef, ReadError};
-use crate::page::manifest::read_manifest;
+use crate::page::manifest::read_manifest_in;
 use crate::page::stamp::Kind;
 
 fn corrupt(index: &PgRelation, what: &str, chain: &ChainRef, detail: String) -> ! {
@@ -49,13 +49,13 @@ pub(crate) fn verify(oid: pg_sys::Oid, deep: bool) {
 /// `verify` under a metapage and capture already read (tests: a capture as a promoted standby's
 /// reading holds it).
 pub(crate) fn verify_captured(index: &PgRelation, meta: crate::page::meta::Meta, capture: crate::pending::Capture, deep: bool) {
-    let m = read_manifest(index, &meta);
+    let m = read_manifest_in(index, &meta, capture.began_in_recovery);
     // the descriptor's chain, read and decoded (a bad stamp raises; a bad body is corrupt)
     let bytes = read_chain(index, &meta.schema, Kind::Schema, meta.blocks).unwrap_or_else(|err| unreadable(index, "schema", &meta.schema, err, capture.began_in_recovery));
     crate::descriptor::Descriptor::decode(bytes.as_ref(), &crate::row::key_types(index));
     // every pending record decoded strictly (a bad stamp, CRC or body raises), each analyzed
     // section validated whole
-    let desc = crate::descriptor::read_descriptor(index, &meta);
+    let desc = crate::descriptor::read_descriptor_in(index, &meta, capture.began_in_recovery);
     let rows = crate::pending::read_pending_under(index, &meta.pending, &desc, capture);
     crate::pending::check_sections(index, &desc, &rows);
     for e in &m.segments {

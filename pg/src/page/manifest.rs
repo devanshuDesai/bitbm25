@@ -13,7 +13,7 @@ use pgrx::PgRelation;
 
 use super::alloc::{claim_for_swap, Claim, Runs, PENDING_OWNER};
 use super::blocks::check_runs;
-use super::chain::{read_chain_pages, stamp_mismatch_error, walk, ChainRef, ChainWriter};
+use super::chain::{read_chain_pages, stamp_mismatch_error, stamp_mismatch_error_in, walk, ChainRef, ChainWriter};
 use super::meta::{new_chain_id, read_meta, update_meta, Meta, PendingPos};
 use super::stamp::Kind;
 
@@ -235,20 +235,27 @@ pub(crate) fn entries_from_bytes(b: &[u8]) -> Vec<SegmentEntry> {
 
 /// The manifest `meta` points at, its runs checked (`check_runs`).
 pub(crate) fn read_manifest(rel: &PgRelation, meta: &Meta) -> Manifest {
-    read_manifest_pages(rel, meta).0
+    read_manifest_in(rel, meta, false)
+}
+
+/// `read_manifest` for a reading that began in recovery when `began_in_recovery` (a capture's):
+/// pages that aren't what the reference says are replay's reuse then, as `stamp_mismatch_error_in`
+/// has it.
+pub(crate) fn read_manifest_in(rel: &PgRelation, meta: &Meta, began_in_recovery: bool) -> Manifest {
+    read_manifest_pages(rel, meta, began_in_recovery).0
 }
 
 /// The manifest `meta` points at, and its own chain's pages.
-fn read_manifest_pages(rel: &PgRelation, meta: &Meta) -> (Manifest, Runs) {
+fn read_manifest_pages(rel: &PgRelation, meta: &Meta, began_in_recovery: bool) -> (Manifest, Runs) {
     let (m, pages) = if meta.manifest.pages == 0 && meta.manifest.bytes == 0 {
         (Manifest::default(), Runs::default())
     } else {
         match read_chain_pages(rel, &meta.manifest, Kind::Manifest, meta.blocks) {
             Ok((bytes, pages)) => (decode(bytes.as_ref()), Runs::from_pages(pages)),
-            Err(e) => stamp_mismatch_error(e),
+            Err(e) => stamp_mismatch_error_in(e, began_in_recovery),
         }
     };
-    check_runs(meta, &m, &pages).unwrap_or_else(|e| stamp_mismatch_error(e));
+    check_runs(meta, &m, &pages).unwrap_or_else(|e| stamp_mismatch_error_in(e, began_in_recovery));
     (m, pages)
 }
 
