@@ -131,9 +131,7 @@ it is given against it.
 - a negation among ORed parts excludes from all of them: `a b -c` means `(a OR b) AND NOT c`, as in
   Lucene and Postgres's `websearch_to_tsquery`.
 
-Nothing else is syntax. Other engines' constructs are read as words: `title:apple` (a field),
-`apple^2` (a boost), `"a b"~2` (slop), `a NEAR/3 b` and `AT LEAST 2 OF [...]` (TIN) search for the
-words they are made of. `Query::parse` has no syntax for fields, boosts, proximity or
+`Query::parse` also reads the patterns below. It has no syntax for fields, boosts, proximity or
 minimum-should-match. `Query::parse_tin` reads TINQL instead, which has boosts, proximity
 (`NEAR/N`, `THEN/N`, slop) and `AT LEAST n OF [...]`.
 
@@ -283,38 +281,45 @@ each of them. The markers don't count toward `max_bytes`.
 ## Python
 
 ```python
-idx = bitbm25.Index(docs)                 # any iterable of str; row id = position; analyzer="whitespace"
-analyzer = "standard stem=english"
-idx = bitbm25.Index(docs, analyzer=analyzer, k1=0.9, b=0.4, positions=True)  # a phrase needs positions
+import bitbm25
+
+docs = ["new york city", "new york", "york", "another city"]  # a list: each call below reads it
+analyzer = "standard stem=english"  # Index's default is "whitespace"
+idx = bitbm25.Index(docs, analyzer=analyzer, k1=0.9, b=0.4, positions=True)  # row id = position
 idx.top_k(["new", "york"], k=10)          # ids, best first; conjunctive=True for AND, phrase=True for a phrase
 idx.top_k(query='"new york" AND -city')   # query text, analyzed like the index
 idx.count(["new", "york"], conjunctive=True)
 idx.save("wiki.idx")                      # atomic: temp file, fsync, rename
-idx = bitbm25.Index.open("wiki.idx", analyzer=analyzer)  # maps the file; instant; the build's analyzer
+idx = bitbm25.Index.open("wiki.idx", analyzer=analyzer)  # maps the file; pass the build's analyzer
 idx.verify()                              # reads every byte and checks the checksums
-idx.top_k(terms, exhaustive=True)         # no early stopping: same answer, slowly, for checking
+idx.top_k(["new", "york"], exhaustive=True)  # no early stopping: same answer, slowly, for checking
 
-bitbm25.build("big.idx", docs, analyzer=analyzer, threads=8)  # straight to a file, a batch of rows at a time
+bitbm25.build("big.idx", docs, analyzer=analyzer, threads=8)  # straight to a file, in batches
 
+text = docs[0]
 bitbm25.highlight(text, "new AND york")   # [(start, end), ...]: byte offsets into text.encode()
 bitbm25.snippet(text, "new AND york", max_bytes=150, before="<b>", after="</b>")
 bitbm25.snippet(text, "running", analyzer="standard stem=english")  # both take the index's analyzer
 
-col = bitbm25.Collection("wiki/")         # a directory; created if missing, one writer at a time
+col = bitbm25.Collection("wiki/")         # a new, empty directory; created if missing; one writer
 ids = col.add_many(docs)                  # or col.add(doc); returns stable row ids
 col.delete(ids[3])
 col.commit()                              # durable and visible; merges segments
 col.top_k(["new", "york"], k=10)          # terms only; whitespace analyzer, k1 = 1.2, b = 0.75
 ```
 
-Bad queries, analyzer settings or k1/b raise `OSError` with a message, and so does a phrase on an
-index built with `positions=False`. Searches release the GIL. `top_k` returns ids without scores.
-`Index.open` doesn't read the analyzer that the file records, so it must be given the one the index
-was built with: a different one gives wrong results, not an error.
+`Index`, `bitbm25.build` and `add_many` take any iterable of str, and each reads it once. Give
+each call a list, as above, or a new iterator. Bad queries, analyzer settings or k1/b raise
+`OSError` with a message, and so does a phrase on an index built with `positions=False`. Searches
+release the GIL. `top_k` returns ids without scores. `Index.open` uses the analyzer it is given,
+not the one the file records, so give it the one the index was built with. A different one gives
+wrong results, not an error.
 
-`bitbm25.build` indexes a batch of rows at a time into scratch files under `<path>.parts`, then
-merges them into the file. Text is held a batch at a time, but the merge holds arrays that grow
-with the number of rows. Open the file with `Index.open` and the analyzer the build used.
+`bitbm25.build` reads rows into batches, indexes several batches at once on its threads into
+temporary segments in a directory named `.bitbm25-build-<pid>-<n>` beside the output file, then
+merges them into the file. Several batches of text can be in memory at once, more with more
+threads, and the merge holds arrays that grow with the number of rows. Open the file with
+`Index.open` and the analyzer the build used.
 
 ## File format
 
@@ -330,11 +335,12 @@ form and offset) and its group heads, the postings, each row's exact length and 
 per block, and the positions. A segment holds at most 2^32 - 1 rows and a lexicon of up to 4 GiB.
 
 Opening a segment, from a file or from bytes, checks the header and that the arrays' sizes fit
-together. It refuses other versions or layouts. It reads nothing else, so a mapped file's only copy
-in memory is the OS page cache, which several processes share.
+together, and reads each field's analyzer text. It refuses other versions or layouts. It doesn't
+check the arrays' checksums, so a damaged array can pass. A mapped file's only copy in memory is
+the OS page cache, which several processes share.
 
-Corruption is caught by checksums when bytes come in. A host calls `verify` once per copy: when it
-opens a file, or when it copies a segment out of its own storage. Queries on corrupt bytes that were
+Checksums catch corruption only when the host calls `verify`. A host calls it once per copy: when
+it opens a file, or when it copies a segment out of its own storage. Queries on corrupt bytes that were
 never verified may panic or return wrong results. They never cause undefined behaviour, and the
 scoring loop stays unchecked. Little-endian 64-bit platforms only.
 
@@ -350,9 +356,12 @@ commit, and leftover files are removed on the next open. A commit that returns a
 changed nothing visible, and keeps its adds and deletes for the next one; one that returns `Ok`
 is durable. Queries see the last commit.
 
-**Its directory.** A collection names its files `<n>.seg`, `<n>.del`, `MANIFEST` and `LOCK`, and
-removes only names of that kind it no longer uses. A directory that was never a collection but
-holds such a name is refused rather than taken over. One process opens a collection at a time.
+**Its directory.** Give each collection a new, empty directory. A collection names its files
+`<n>.seg`, `<n>.del`, `MANIFEST` and `LOCK`. Opening one removes every file named `<n>.seg` or
+`<n>.del`, or such a name with `.tmp` added, that its `MANIFEST` doesn't list. It refuses a
+directory that holds such a name only when the directory has neither a `LOCK` nor a `MANIFEST`
+file, so an unrelated file with such a name beside a `LOCK` file is removed. This is a current
+limitation. One process opens a collection at a time.
 
 **Queries** score every segment with statistics over all of them and share one top-k heap, so later
 segments prune against the best hits so far. Ids increase and survive merges; an update is a delete
