@@ -177,7 +177,9 @@ my $waits = sub { [split /\|/, $_[0]->query_safe(q{SELECT waits, wait_us, flushe
 	ok($waiting, '(a) pg_stat_activity shows the INSERT on Bitbm25StructureLock');
 	SKIP: {
 		skip 'the INSERT never waited on Bitbm25StructureLock', 29 unless $waiting;
-		is($q->(q{SELECT wait_event_type FROM pg_stat_activity WHERE pid = } . $apid), 'Extension', '(a) an Extension wait event');
+		# type and event in one sample: the polling INSERT clears its wait event between WaitLatch
+		# calls, so a second query read alone can land in that gap (CHECK17, Task 9 fix round 3)
+		ok($poll->(qq{SELECT wait_event_type = 'Extension' AND wait_event = 'Bitbm25StructureLock' FROM pg_stat_activity WHERE pid = $apid}, 10), '(a) an Extension wait event');
 		is($q->(q{SELECT count(*) FROM pg_locks WHERE NOT granted}), '0', '(a) and no lock in pg_locks is waited for');
 		is($q->(q{SELECT string_agg(DISTINCT split_part(k, '+', 1), ',') FROM unnest(bitbm25.test_pending_kinds('t_idx'::regclass)) k}), 'raw', '(a) the list holds raw records (inline or overflow)');
 		cmp_ok($q->(q{SELECT sum(length(b)) FROM unnest(bitbm25.test_pending_bodies('t_idx'::regclass)) b}), '>', 4 * $limit, '(a) past four times the limit');
