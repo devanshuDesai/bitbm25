@@ -2098,14 +2098,14 @@ fn highlight_reservations_fail_cleanly() {
     let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "apple OR \"the house\" OR pi*", &positions).unwrap().0;
     let hl = Highlighter::new(&[q]).unwrap();
     let h: Highlights = hl.highlights(&a, PositionGaps::Collapse, TextValue::One(text)).unwrap();
-    let merged = merge_touching(&h.marks).unwrap();
+    let merged = merge_touching(&h.marks, &|| false).unwrap();
     let scores = mark_scores(&h, None).unwrap();
     let toks = || h.tokens.iter().map(|(_, r)| r.clone());
     let f = fragments(toks(), &scores, 24).unwrap();
     assert!(!h.marks.is_empty() && f.len() > 1, "a weak input: {h:?} {f:?}");
     let steps: [(&str, &dyn Fn() -> io::Result<()>); 7] = [
         ("highlights", &|| hl.highlights(&a, PositionGaps::Collapse, TextValue::One(text)).map(drop)),
-        ("merge_touching", &|| merge_touching(&h.marks).map(drop)),
+        ("merge_touching", &|| merge_touching(&h.marks, &|| false).map(drop)),
         ("render_tags", &|| render_tags(text, &merged, &h.parts, "<b class=\"$QUERY_PART\">", "</b>").map(drop)),
         ("mark_scores", &|| mark_scores(&h, None).map(drop)),
         ("fragments", &|| fragments(toks(), &scores, 24).map(drop)),

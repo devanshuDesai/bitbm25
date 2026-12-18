@@ -63,7 +63,7 @@ fn array_marks_per_element() {
 #[test]
 fn merge_touching_unites_parts() {
     let m = |element, range: Range<usize>, parts: &[u32]| Mark { element, range, parts: parts.to_vec(), terms: Vec::new() };
-    let got = merge_touching(&[m(0, 0..2, &[0]), m(0, 2..4, &[1]), m(0, 5..6, &[0]), m(1, 0..1, &[1])]).unwrap();
+    let got = merge_touching(&[m(0, 0..2, &[0]), m(0, 2..4, &[1]), m(0, 5..6, &[0]), m(1, 0..1, &[1])], &|| false).unwrap();
     assert_eq!(got, [m(0, 0..4, &[0, 1]), m(0, 5..6, &[0]), m(1, 0..1, &[1])]);
 }
 
@@ -77,14 +77,14 @@ fn merge_touching_is_linear() {
     let (touching, apart) = (marks(0), marks(1));
     let time = |m: &[Mark]| (0..3).map(|_| {
         let t = std::time::Instant::now();
-        let n = merge_touching(m).unwrap().len();
+        let n = merge_touching(m, &|| false).unwrap().len();
         (t.elapsed(), n)
     }).min().unwrap();
     let ((t, n), (a, k)) = (time(&touching), time(&apart));
     assert_eq!((n, k), (1, 8_000));
     assert!(t < a * 3 + std::time::Duration::from_millis(50), "8,000 touching marks merged in {t:?}, apart in {a:?}");
     let m = |range: Range<usize>, terms: &[&str]| Mark { element: 0, range, parts: vec![0], terms: terms.iter().map(|t| t.to_string()).collect() };
-    let got = merge_touching(&[m(0..2, &["a", "b", "a"]), m(2..4, &["b", "b", "c", "a"]), m(3..5, &["a", "a", "a", "c"])]).unwrap();
+    let got = merge_touching(&[m(0..2, &["a", "b", "a"]), m(2..4, &["b", "b", "c", "a"]), m(3..5, &["a", "a", "a", "c"])], &|| false).unwrap();
     assert_eq!(got, [m(0..5, &["a", "b", "a", "b", "c", "a"])]);
 }
 
@@ -97,15 +97,36 @@ fn merge_touching_is_linear_in_distinct_parts() {
     let (touching, apart) = (marks(0), marks(1));
     let time = |m: &[Mark]| (0..3).map(|_| {
         let t = std::time::Instant::now();
-        let got = merge_touching(m).unwrap();
+        let got = merge_touching(m, &|| false).unwrap();
         (t.elapsed(), got.len(), got.iter().map(|g| g.parts.len()).sum::<usize>())
     }).min().unwrap();
     let ((t, n, p), (a, k, q)) = (time(&touching), time(&apart));
     assert_eq!((n, p, k, q), (1, 32_000, 32_000, 32_000));
     assert!(t < a * 3 + std::time::Duration::from_millis(50), "32,000 touching marks of distinct parts merged in {t:?}, apart in {a:?}");
     let m = |range: Range<usize>, parts: &[u32]| Mark { element: 0, range, parts: parts.to_vec(), terms: Vec::new() };
-    let got = merge_touching(&[m(0..2, &[3, 1]), m(2..4, &[1, 2]), m(3..5, &[3, 0]), m(6..7, &[2, 2])]).unwrap();
+    let got = merge_touching(&[m(0..2, &[3, 1]), m(2..4, &[1, 2]), m(3..5, &[3, 0]), m(6..7, &[2, 2])], &|| false).unwrap();
     assert_eq!(got, [m(0..5, &[0, 1, 2, 3]), m(6..7, &[2, 2])], "parts united ascending once; a lone mark's kept as given");
+}
+
+/// Finding 4 (fixes-fr2): the merge polls its stop every 4,096 marks, from the first, and ends
+/// with `Interrupted` at the poll that says so.
+#[test]
+fn merge_touching_polls_its_stop() {
+    let marks: Vec<Mark> = (0..20_000).map(|i| Mark { element: 0, range: i * 5..i * 5 + 5, parts: vec![0], terms: Vec::new() }).collect();
+    let polls = std::cell::Cell::new(0);
+    let counted = || {
+        polls.set(polls.get() + 1);
+        false
+    };
+    assert_eq!(merge_touching(&marks, &counted).unwrap().len(), 1);
+    assert_eq!(polls.get(), 5, "20,000 marks: polls at 0, 4,096, 8,192, 12,288 and 16,384");
+    polls.set(0);
+    let second = || {
+        polls.set(polls.get() + 1);
+        polls.get() == 2
+    };
+    assert_eq!(merge_touching(&marks, &second).unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    assert_eq!(polls.get(), 2, "no poll after the one that stopped it");
 }
 
 #[test]
@@ -163,7 +184,7 @@ fn encloses_marks_contained() {
     let h = hl(&ws(), TextValue::One("x a y z"), "\"x _ _ z\" ENCLOSES a");
     let raw: Vec<Range<usize>> = h.marks.iter().map(|m| m.range.clone()).collect();
     assert_eq!(raw, [0..7, 2..3]);
-    let merged: Vec<Range<usize>> = merge_touching(&h.marks).unwrap().iter().map(|m| m.range.clone()).collect();
+    let merged: Vec<Range<usize>> = merge_touching(&h.marks, &|| false).unwrap().iter().map(|m| m.range.clone()).collect();
     assert_eq!(merged, [0..7]);
 }
 
@@ -187,7 +208,7 @@ fn star_marks_nothing() {
 /// One text highlighted with these tags: TIN's merge, then the tags.
 fn tagged(a: &Analyzer, text: &str, q: &str, begin: &str, end: &str) -> String {
     let h = hl(a, TextValue::One(text), q);
-    render_tags(text, &merge_touching(&h.marks).unwrap(), &h.parts, begin, end).unwrap()
+    render_tags(text, &merge_touching(&h.marks, &|| false).unwrap(), &h.parts, begin, end).unwrap()
 }
 
 #[test]

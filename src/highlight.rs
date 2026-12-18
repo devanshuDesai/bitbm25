@@ -308,9 +308,11 @@ impl Highlighter {
 
 /// TIN's merge: within one element, marks that overlap or touch (`next.start <= last.end`)
 /// become one, their parts united (ascending) and their terms too (each term as many times as
-/// the mark holding it most often has it). `marks` ascending by element and start. Linear: the
-/// merged mark's count of each term is kept as it grows.
-pub fn merge_touching(marks: &[Mark]) -> io::Result<Vec<Mark>> {
+/// the mark holding it most often has it). `marks` ascending by element and start. Linear: a
+/// merged mark's parts are kept as a set as it grows and ordered once when it closes, and its
+/// count of each term is kept as it grows. `stop` runs every 4,096 marks (`Interrupted` when it
+/// says so).
+pub fn merge_touching(marks: &[Mark], stop: &dyn Fn() -> bool) -> io::Result<Vec<Mark>> {
     let _pass = pass();
     let mut out: Vec<Mark> = Vec::new();
     reserve_exact(&mut out, marks.len(), Reserve::Marks)?;
@@ -318,13 +320,28 @@ pub fn merge_touching(marks: &[Mark]) -> io::Result<Vec<Mark>> {
     // mark that opened it, holds its terms); the count of each term of the mark merged into it
     let (mut have, mut want): (HashMap<&str, usize>, HashMap<&str, usize>) = (HashMap::new(), HashMap::new());
     let mut first: Option<usize> = None;
+    // whether the last mark out has merged another, and then the parts it holds (bit p of word
+    // p / 64 for part p): those it gains are added once each, ordered when it closes
+    let (mut merged, mut held): (bool, Vec<u64>) = (false, Vec::new());
     for (i, m) in marks.iter().enumerate() {
+        if i % 4096 == 0 {
+            crate::analyzed::polled(stop)?;
+        }
         match out.last_mut() {
             Some(last) if last.element == m.element && m.range.start <= last.range.end => {
                 last.range.end = last.range.end.max(m.range.end);
-                extend(&mut last.parts, &m.parts, Reserve::Marks)?;
-                last.parts.sort_unstable();
-                last.parts.dedup();
+                if !merged {
+                    for &p in &last.parts {
+                        hold(&mut held, p)?;
+                    }
+                    merged = true;
+                }
+                for &p in &m.parts {
+                    if hold(&mut held, p)? {
+                        room(&mut last.parts, Reserve::Marks)?;
+                        last.parts.push(p);
+                    }
+                }
                 if let Some(f) = first.take() {
                     have.clear();
                     for t in &marks[f].terms {
@@ -345,12 +362,39 @@ pub fn merge_touching(marks: &[Mark]) -> io::Result<Vec<Mark>> {
                 }
             }
             _ => {
+                close_parts(&mut out, &mut merged, &mut held);
                 first = Some(i);
                 out.push(copy_mark(m)?);
             }
         }
     }
+    close_parts(&mut out, &mut merged, &mut held);
     Ok(out)
+}
+
+/// Part `p` added to the set `held`; whether it is new (the set's room reserved fallibly).
+fn hold(held: &mut Vec<u64>, p: u32) -> io::Result<bool> {
+    let (word, bit) = (p as usize / 64, 1u64 << (p % 64));
+    if word >= held.len() {
+        reserve(held, word + 1 - held.len(), Reserve::Marks)?;
+        held.resize(word + 1, 0);
+    }
+    let new = held[word] & bit == 0;
+    held[word] |= bit;
+    Ok(new)
+}
+
+/// The last mark of `out` closed: if it merged others, its parts ascending, each once (the first
+/// mark's own may repeat), and the set emptied of them.
+fn close_parts(out: &mut [Mark], merged: &mut bool, held: &mut [u64]) {
+    if let (true, Some(last)) = (*merged, out.last_mut()) {
+        last.parts.sort_unstable();
+        last.parts.dedup();
+        for &p in &last.parts {
+            held[p as usize / 64] &= !(1u64 << (p % 64));
+        }
+    }
+    *merged = false;
 }
 
 /// `t`'s count in `m`, its entry made when new (the map's room reserved fallibly).
@@ -1678,7 +1722,7 @@ mod tests {
             assert_eq!(got_set, want, "{text:?} -> {q:?} on {v:?} ({gaps:?})");
             let as_marks = |s: &[(u32, Range<usize>)]| s.iter().map(|(e, r)| Mark { element: *e, range: r.clone(), parts: vec![], terms: vec![] }).collect::<Vec<_>>();
             let strip = |m: Vec<Mark>| m.into_iter().map(|m| (m.element, m.range)).collect::<Vec<_>>();
-            assert_eq!(strip(merge_touching(&got.marks).unwrap()), strip(merge_touching(&as_marks(&want)).unwrap()), "{text:?} merged");
+            assert_eq!(strip(merge_touching(&got.marks, &|| false).unwrap()), strip(merge_touching(&as_marks(&want), &|| false).unwrap()), "{text:?} merged");
             checked += 1;
             marked += !want.is_empty() as usize;
         }

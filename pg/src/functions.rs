@@ -492,7 +492,7 @@ fn copy(t: &str, bytes: usize) -> String {
 /// `document` with TIN's tags around its merged marks.
 pub(crate) fn tagged(p: &Prepared, document: &str, begin: &str, end: &str) -> String {
     let h = marks_of(p, bitbm25::TextValue::One(document));
-    let merged = engine(bitbm25::merge_touching(&h.marks), document.len());
+    let merged = engine(bitbm25::merge_touching(&h.marks, &crate::diag::engine_interrupt), document.len());
     engine(bitbm25::render_tags(document, &merged, &h.parts, begin, end), document.len())
 }
 
@@ -503,7 +503,7 @@ pub(crate) fn tagged_array(p: &Prepared, document: &[Option<&str>], begin: &str,
     reserve(&mut present, document.len(), total);
     present.extend(document.iter().flatten());
     let h = marks_of(p, bitbm25::TextValue::Many(&present));
-    let merged = engine(bitbm25::merge_touching(&h.marks), total);
+    let merged = engine(bitbm25::merge_touching(&h.marks, &crate::diag::engine_interrupt), total);
     let mut out = Vec::new();
     reserve(&mut out, document.len(), total);
     // the merged marks are ascending by element: each element's lead those left
@@ -661,7 +661,7 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
 /// the parts, whether the analyzer stopped early, the bytes read and the document's bytes.
 pub(crate) fn info(p: &Prepared, document: &str) -> serde_json::Value {
     let h = marks_of(p, bitbm25::TextValue::One(document));
-    let marks: Vec<serde_json::Value> = engine(bitbm25::merge_touching(&h.marks), document.len())
+    let marks: Vec<serde_json::Value> = engine(bitbm25::merge_touching(&h.marks, &crate::diag::engine_interrupt), document.len())
         .iter()
         .map(|m| serde_json::json!([m.range.start, m.range.end, m.parts.iter().map(|&i| h.parts[i as usize].clone()).collect::<Vec<_>>()]))
         .collect();

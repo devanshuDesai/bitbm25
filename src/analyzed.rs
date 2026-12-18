@@ -616,7 +616,7 @@ const POLL_TERMS: usize = 4096;
 const POLL_BYTES: u64 = 1 << 20;
 const POLL_POSITIONS: u64 = 1 << 18;
 
-fn polled(stop: &dyn Fn() -> bool) -> io::Result<()> {
+pub(crate) fn polled(stop: &dyn Fn() -> bool) -> io::Result<()> {
     #[cfg(feature = "fail_reservation")]
     crate::oracle::expansion_polled();
     match stop() {
