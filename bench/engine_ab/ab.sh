@@ -3,9 +3,11 @@
 #
 #   AB_DIR=<dir> bench/engine_ab/ab.sh LABEL ROUNDS NAME=COMMIT NAME=COMMIT
 #
-# Each side's engine tree goes to $AB_DIR/NAME and its bench crate to $AB_DIR/bench-NAME, whose
-# target directory later runs reuse. The log is $AB_LOGS/ab-LABEL-<time>.log (AB_LOGS defaults to
-# $AB_DIR). BUILD_LOCK, if set, is a lockf(1) file each build holds. BENCH_LOCK (default
+# Every source tree, bench crate and build of a run is its own ($AB_DIR/run-<id>, removed at exit),
+# so runs at once under one AB_DIR, with the same side names, never build or measure each other's
+# sources. <id> is the run's start time and a suffix mktemp(1) makes unique; the log is
+# $AB_LOGS/ab-LABEL-<id>.log (AB_LOGS defaults to $AB_DIR), which the run creates, never writing
+# into another run's. BUILD_LOCK, if set, is a lockf(1) file each build holds. BENCH_LOCK (default
 # /Volumes/ExternalData/bench.lock) is a directory lock, with owner.txt inside, that the timed
 # rounds hold. cargo comes from the caller's environment. Do not run the script itself under
 # BUILD_LOCK: its builds take that lock.
@@ -14,8 +16,7 @@
 # extraction keeps those times, so cargo can judge the sources older than the last build and keep
 # the old binary (Task 9 fix round 1: a bisect measured stale binaries). So each tree is extracted
 # with tar -m, and a side is measured only if its build compiled bitbm25 and left a binary newer than
-# the extraction. The binaries measured are copies private to this run, so a later build into the
-# same directory cannot replace one during the rounds.
+# the extraction.
 #
 # Each side builds against the dependency versions its commit's Cargo.lock pins. The bench crate is
 # a workspace of its own, so cargo would otherwise resolve its dependencies afresh when its
@@ -40,20 +41,19 @@ AB_LOGS=${AB_LOGS:-$AB_DIR}
 BENCH_LOCK=${BENCH_LOCK:-/Volumes/ExternalData/bench.lock}
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(git -C "$HERE" rev-parse --show-toplevel)
-STAMP=$(date +%Y%m%d-%H%M%S)
-OUT=$AB_LOGS/ab-$LABEL-$STAMP.log
-RUN=$AB_DIR/run-$STAMP-$$
-mkdir -p "$AB_DIR" "$AB_LOGS" "$RUN"
+mkdir -p "$AB_DIR" "$AB_LOGS"
+RUN=$(mktemp -d "$AB_DIR/run-$(date +%Y%m%d-%H%M%S)-XXXXXX")
 trap 'rm -rf "${RUN:?}"' EXIT
+OUT=$AB_LOGS/ab-$LABEL-${RUN##*/run-}.log
+(set -C && : >"$OUT") || { echo "$OUT already exists: not writing into another run's log" >&2; exit 1; }
 
 # NAME COMMIT: export, build, check, copy the binary into $RUN
 build_side() {
 	name=$1
 	commit=$(git -C "$REPO" rev-parse --short "$2^{commit}")
-	tree=$AB_DIR/$name
-	bench=$AB_DIR/bench-$name
+	tree=$RUN/$name
+	bench=$RUN/bench-$name
 	mkdir -p "$tree" "$bench/src"
-	for p in Cargo.lock Cargo.toml examples src tests vendor; do rm -rf "${tree:?}/$p"; done
 	paths="Cargo.lock Cargo.toml examples src tests"
 	patch=
 	if git -C "$REPO" cat-file -e "$commit:vendor/rust-stemmers" 2>/dev/null; then
@@ -120,14 +120,14 @@ EOF
 		echo "$name ($commit): the vendored rust-stemmers was not built; not measuring" >&2
 		exit 1
 	fi
-	cp "$bin" "$RUN/$name"
+	cp "$bin" "$RUN/$name.bin"
 	echo "# $name=$commit: $(grep -E 'Compiling (bitbm25|rust-stemmers)|Finished' "$bench/build.log" | tr -s ' ' | tr '\n' ';') binary $(stat -f '%Sm' "$bin"); $pinned registry packages, each as its Cargo.lock pins" >>"$OUT"
 }
 
 A=${3%%=*}
 B=${4%%=*}
 [ "$A" != "$B" ] || { echo "the two sides need different names" >&2; exit 2; }
-echo "# engine A/B $LABEL: $3 vs $4, $ROUNDS rounds, from $REPO (bench/engine_ab/ab.sh), $(rustc --version)" >"$OUT"
+echo "# engine A/B $LABEL: $3 vs $4, $ROUNDS rounds, from $REPO (bench/engine_ab/ab.sh), $(rustc --version)" >>"$OUT"
 build_side "$A" "${3#*=}"
 build_side "$B" "${4#*=}"
 
@@ -147,7 +147,7 @@ while [ "$round" -le "$ROUNDS" ]; do
 	for mode in "build 300000" "merge 600000 8 1" "merge 600000 8 4"; do
 		for v in $order; do
 			# shellcheck disable=SC2086 # $mode is the bench's arguments
-			r=$({ /usr/bin/time -l "$RUN/$v" $mode; } 2>&1)
+			r=$({ /usr/bin/time -l "$RUN/$v.bin" $mode; } 2>&1)
 			secs=$(echo "$r" | awk -F'\t' '/_seconds/{print $2}')
 			phase=$(echo "$r" | awk -F'\t' '/_seconds/{print $NF}')
 			ins=$(echo "$r" | awk '/instructions retired/{print $1}')

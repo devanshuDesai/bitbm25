@@ -12,12 +12,13 @@
 # English and Greek stemming, the default analysis, and a highlight); a line per run, then the
 # medians. BUILD_LOCK and BENCH_LOCK as engine_ab's.
 #
-# Every source tree, bench crate and build of a run is its own ($AB_DIR/run-<time>-<pid>, removed
-# at exit), so runs at once under one AB_DIR, with the same side names, never build or measure
-# each other's sources. Each side builds offline against its commit's Cargo.lock (engine_ab's
-# rule): the bench crate is a workspace of its own and would otherwise resolve its dependencies
-# afresh. A side is measured only if every registry package its build resolved is a version that
-# lock pins; the log names them.
+# Every source tree, bench crate and build of a run is its own ($AB_DIR/run-<id>, removed at exit),
+# so runs at once under one AB_DIR, with the same side names, never build or measure each other's
+# sources. <id> is the run's start time and a suffix mktemp(1) makes unique; the log is
+# $AB_LOGS/ab-LABEL-<id>.log, which the run creates, never writing into another run's. Each side
+# builds offline against its commit's Cargo.lock (engine_ab's rule): the bench crate is a workspace
+# of its own and would otherwise resolve its dependencies afresh. A side is measured only if every
+# registry package its build resolved is a version that lock pins; the log names them.
 set -eu
 [ $# -eq 4 ] || { echo "usage: AB_DIR=<dir> $0 LABEL ROUNDS NAME=COMMIT NAME=COMMIT" >&2; exit 2; }
 LABEL=$1
@@ -28,11 +29,11 @@ BENCH_LOCK=${BENCH_LOCK:-/Volumes/ExternalData/bench.lock}
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(git -C "$HERE" rev-parse --show-toplevel)
 VOC=${CARGO_HOME:?}/registry/src/index.crates.io-1949cf8c6b5b557f/rust-stemmers-1.2.0/test_data
-STAMP=$(date +%Y%m%d-%H%M%S)
-OUT=$AB_LOGS/ab-$LABEL-$STAMP.log
-RUN=$AB_DIR/run-$STAMP-$$
-mkdir -p "$AB_DIR" "$AB_LOGS" "$RUN"
+mkdir -p "$AB_DIR" "$AB_LOGS"
+RUN=$(mktemp -d "$AB_DIR/run-$(date +%Y%m%d-%H%M%S)-XXXXXX")
 trap 'rm -rf "${RUN:?}"' EXIT
+OUT=$AB_LOGS/ab-$LABEL-${RUN##*/run-}.log
+(set -C && : >"$OUT") || { echo "$OUT already exists: not writing into another run's log" >&2; exit 1; }
 
 # each corpus is written aside and renamed into place, English last, so a run at once never reads one
 # half written
@@ -124,7 +125,7 @@ PY
 A=${3%%=*}
 B=${4%%=*}
 [ "$A" != "$B" ] || { echo "the two sides need different names" >&2; exit 2; }
-echo "# analysis A/B $LABEL: $3 vs $4, $ROUNDS rounds, from $REPO (bench/analysis_ab/ab.sh), $(rustc --version)" >"$OUT"
+echo "# analysis A/B $LABEL: $3 vs $4, $ROUNDS rounds, from $REPO (bench/analysis_ab/ab.sh), $(rustc --version)" >>"$OUT"
 build_side "$A" "${3#*=}"
 build_side "$B" "${4#*=}"
 

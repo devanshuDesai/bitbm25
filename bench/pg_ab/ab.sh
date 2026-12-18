@@ -9,9 +9,11 @@
 # Each side is packaged (`cargo pgrx package`) into pkg-NAME, never installed, and runs in a
 # cluster of its own (data-NAME, from PG_CONFIG's initdb, ports AB_PORT and AB_PORT + 1) that finds
 # it through extension_control_path, its control file naming its own library. Sources, packages
-# and clusters are the run's own ($AB_DIR/run-<time>-<pid>, removed at exit), so runs at once under
-# one AB_DIR, with the same side names, never build, measure or remove each other's; at exit a run
-# stops only the servers it started. A port already in use fails the run. AB_SETUP runs once in
+# and clusters are the run's own ($AB_DIR/run-<id>, removed at exit), so runs at once under one
+# AB_DIR, with the same side names, never build, measure or remove each other's; at exit a run
+# stops only the servers it started. <id> is the run's start time and a suffix mktemp(1) makes
+# unique; the log is $AB_LOGS/ab-LABEL-<id>.log, which the run creates, never writing into another
+# run's. A port already in use fails the run. AB_SETUP runs once in
 # each cluster. A round runs both sides in alternating order; each statement runs once to warm,
 # then 3 times between two reads of the backend's retired instructions (instructions.py, from
 # psql's \!), which print labelled records: a side is measured only from exactly one record before
@@ -29,13 +31,14 @@ BENCH_LOCK=${BENCH_LOCK:-/Volumes/ExternalData/bench.lock}
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(git -C "$HERE" rev-parse --show-toplevel)
 BIN=$("$PG_CONFIG" --bindir)
-STAMP=$(date +%Y%m%d-%H%M%S)
-OUT=$AB_LOGS/ab-$LABEL-$STAMP.log
-RUN=$AB_DIR/run-$STAMP-$$
-mkdir -p "$AB_DIR" "$AB_LOGS" "$RUN"
 A=${3%%=*}
 B=${4%%=*}
 [ "$A" != "$B" ] || { echo "the two sides need different names" >&2; exit 2; }
+mkdir -p "$AB_DIR" "$AB_LOGS"
+RUN=$(mktemp -d "$AB_DIR/run-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+trap 'rm -rf "${RUN:?}"' EXIT
+OUT=$AB_LOGS/ab-$LABEL-${RUN##*/run-}.log
+(set -C && : >"$OUT") || { echo "$OUT already exists: not writing into another run's log" >&2; exit 1; }
 
 # the data directories of the servers this run started
 STARTED=
@@ -90,7 +93,7 @@ build_side() {
 	echo "# $name=$commit: $(grep -E 'Compiling pg_bitbm25|Finished' "$tree/build.log" | tr -s ' ' | tr '\n' ';') library $lib $(stat -f '%Sm' "$lib")" >>"$OUT"
 }
 
-echo "# Postgres A/B $LABEL: $3 vs $4, $ROUNDS rounds, from $REPO (bench/pg_ab/ab.sh)" >"$OUT"
+echo "# Postgres A/B $LABEL: $3 vs $4, $ROUNDS rounds, from $REPO (bench/pg_ab/ab.sh)" >>"$OUT"
 build_side "$A" "${3#*=}" "$AB_PORT"
 build_side "$B" "${4#*=}" "$((AB_PORT + 1))"
 
