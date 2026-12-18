@@ -231,10 +231,12 @@ extension, whose reference is [pg/README.md](pg/README.md).
 
 - A collection commit that fails keeps its pending adds and deletes for the next commit.
 - `Collection::delete` of an id that no `add` has returned yet does nothing.
-- `Collection::open` refuses a directory that holds a file with a name that a collection writes
-  when the directory has neither a `LOCK` nor a `MANIFEST` file. Opening a directory that has one
-  of them removes the segment, deletion and temporary files that its manifest doesn't list, so
-  give each collection a new, empty directory.
+- Only a valid `MANIFEST` makes a directory a collection's, and a new collection writes an empty
+  `MANIFEST` on its first open. `Collection::open` refuses a directory that has no `MANIFEST` when
+  any file in it has the name of a segment, deletion or temporary file. It refuses before it
+  creates `LOCK`, adds and removes nothing, and names one such file in the error. A directory that
+  an older version left with a `LOCK` and segments it never committed is refused this way.
+  Unreferenced files are removed only beside a valid `MANIFEST`.
 
 ## 0.1.0
 

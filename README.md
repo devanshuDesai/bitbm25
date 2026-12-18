@@ -301,7 +301,7 @@ bitbm25.highlight(text, "new AND york")   # [(start, end), ...]: byte offsets in
 bitbm25.snippet(text, "new AND york", max_bytes=150, before="<b>", after="</b>")
 bitbm25.snippet(text, "running", analyzer="standard stem=english")  # both take the index's analyzer
 
-col = bitbm25.Collection("wiki/")         # a new, empty directory; created if missing; one writer
+col = bitbm25.Collection("wiki/")         # a directory; created if missing, one writer at a time
 ids = col.add_many(docs)                  # or col.add(doc); returns stable row ids
 col.delete(ids[3])
 col.commit()                              # durable and visible; merges segments
@@ -356,12 +356,14 @@ commit, and leftover files are removed on the next open. A commit that returns a
 changed nothing visible, and keeps its adds and deletes for the next one; one that returns `Ok`
 is durable. Queries see the last commit.
 
-**Its directory.** Give each collection a new, empty directory. A collection names its files
-`<n>.seg`, `<n>.del`, `MANIFEST` and `LOCK`. Opening one removes every file named `<n>.seg` or
-`<n>.del`, or such a name with `.tmp` added, that its `MANIFEST` doesn't list. It refuses a
-directory that holds such a name only when the directory has neither a `LOCK` nor a `MANIFEST`
-file, so an unrelated file with such a name beside a `LOCK` file is removed. This is a current
-limitation. One process opens a collection at a time.
+**Its directory.** A collection names its files `<n>.seg`, `<n>.del`, `MANIFEST` and `LOCK`, and
+its temporary files such a name with `.tmp` added. Only a valid `MANIFEST` shows that a directory is
+a collection's, and a new collection writes an empty one when it is first opened. Opening a
+directory that has no `MANIFEST` fails if any file in it has a segment, deletion or temporary
+file's name. It fails before it creates `LOCK`, adds and removes nothing, and names one such file
+in the error. A directory that an older version left with a `LOCK` and segments it never committed
+is refused this way. Beside a valid `MANIFEST`, opening removes the segment, deletion and temporary
+files that the `MANIFEST` doesn't list. One process opens a collection at a time.
 
 **Queries** score every segment with statistics over all of them and share one top-k heap, so later
 segments prune against the best hits so far. Ids increase and survive merges; an update is a delete
