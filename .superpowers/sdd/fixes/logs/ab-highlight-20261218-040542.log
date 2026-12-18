@@ -1,0 +1,61 @@
+# Postgres A/B highlight: base=09b7d47 vs head=7b5916a, 6 rounds, from /Volumes/ExternalData/exp/bitbm25-fixes (bench/pg_ab/ab.sh)
+# base=09b7d47:  Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes/target/ab-pg/base/pg); Finished `release` profile [optimized] target(s) in 2m 24s;[32m[1m Finished[0m[39m installing pg_bitbm25; library /Volumes/ExternalData/exp/bitbm25-fixes/target/ab-pg/pkg-base/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pg_bitbm25.dylib Dec 18 04:08:18 2026
+# head=7b5916a:  Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes/target/ab-pg/head/pg); Finished `release` profile [optimized] target(s) in 2m 31s;[32m[1m Finished[0m[39m installing pg_bitbm25; library /Volumes/ExternalData/exp/bitbm25-fixes/target/ab-pg/pkg-head/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pg_bitbm25.dylib Dec 18 04:11:26 2026
+# load at start:  4:11  up 10 days,  6:01, 1 user, load averages: 4.62 5.84 5.36
+round=1 variant=base case=1 instructions=1973153342 result=1017965
+round=1 variant=head case=1 instructions=1939969812 result=1017965
+round=1 variant=base case=2 instructions=1713275363 result=1017965
+round=1 variant=head case=2 instructions=1712253689 result=1017965
+round=1 variant=base case=3 instructions=1713168683 result=1009965
+round=1 variant=head case=3 instructions=1714484993 result=1009965
+round=1 variant=base case=4 instructions=3559808193 result=994426
+round=1 variant=head case=4 instructions=1315591874 result=994426
+round=2 variant=head case=1 instructions=1939622821 result=1017965
+round=2 variant=base case=1 instructions=1968335305 result=1017965
+round=2 variant=head case=2 instructions=1718055124 result=1017965
+round=2 variant=base case=2 instructions=1714697142 result=1017965
+round=2 variant=head case=3 instructions=1715414440 result=1009965
+round=2 variant=base case=3 instructions=1715305326 result=1009965
+round=2 variant=head case=4 instructions=1314205087 result=994426
+round=2 variant=base case=4 instructions=3560378439 result=994426
+round=3 variant=base case=1 instructions=1966869242 result=1017965
+round=3 variant=head case=1 instructions=1937223782 result=1017965
+round=3 variant=base case=2 instructions=1712293205 result=1017965
+round=3 variant=head case=2 instructions=1711585224 result=1017965
+round=3 variant=base case=3 instructions=1714062051 result=1009965
+round=3 variant=head case=3 instructions=1712340965 result=1009965
+round=3 variant=base case=4 instructions=3561109833 result=994426
+round=3 variant=head case=4 instructions=1314001530 result=994426
+round=4 variant=head case=1 instructions=1937433812 result=1017965
+round=4 variant=base case=1 instructions=1970631015 result=1017965
+round=4 variant=head case=2 instructions=1712918076 result=1017965
+round=4 variant=base case=2 instructions=1714624755 result=1017965
+round=4 variant=head case=3 instructions=1714206891 result=1009965
+round=4 variant=base case=3 instructions=1713594746 result=1009965
+round=4 variant=head case=4 instructions=1314263738 result=994426
+round=4 variant=base case=4 instructions=3560743074 result=994426
+round=5 variant=base case=1 instructions=1967135203 result=1017965
+round=5 variant=head case=1 instructions=1937514126 result=1017965
+round=5 variant=base case=2 instructions=1712065013 result=1017965
+round=5 variant=head case=2 instructions=1711813685 result=1017965
+round=5 variant=base case=3 instructions=1715489853 result=1009965
+round=5 variant=head case=3 instructions=1715527203 result=1009965
+round=5 variant=base case=4 instructions=3562514194 result=994426
+round=5 variant=head case=4 instructions=1316106958 result=994426
+round=6 variant=head case=1 instructions=1939232071 result=1017965
+round=6 variant=base case=1 instructions=1969166590 result=1017965
+round=6 variant=head case=2 instructions=1711641324 result=1017965
+round=6 variant=base case=2 instructions=1715297095 result=1017965
+round=6 variant=head case=3 instructions=1729682510 result=1009965
+round=6 variant=base case=3 instructions=1718383458 result=1009965
+round=6 variant=head case=4 instructions=1315489427 result=994426
+round=6 variant=base case=4 instructions=3563960228 result=994426
+# load at end:  4:11  up 10 days,  6:02, 1 user, load averages: 6.57 6.21 5.50
+# case 1: SELECT sum(length(bitbm25.highlight_ansi(body, 80, query => 'apple'))) FROM hd
+# case 2: SELECT sum(length(bitbm25.highlight_ansi(body, 0, query => 'apple'))) FROM hd
+# case 3: SELECT sum(length(bitbm25.highlight(body, query => 'apple'))) FROM hd
+# case 4: SELECT sum(length(bitbm25.highlight_ansi(body, 80, query => 'apple'))) FROM hdd
+# median case 1 head vs base: instructions 1968.75M [1966.87-1973.15] vs 1938.37M [1937.22-1939.97] (-1.543%); results equal
+# median case 2 head vs base: instructions 1713.95M [1712.07-1715.30] vs 1712.03M [1711.59-1718.06] (-0.112%); results equal
+# median case 3 head vs base: instructions 1714.68M [1713.17-1718.38] vs 1714.95M [1712.34-1729.68] (+0.016%); results equal
+# median case 4 head vs base: instructions 3560.93M [3559.81-3563.96] vs 1314.88M [1314.00-1316.11] (-63.075%); results equal

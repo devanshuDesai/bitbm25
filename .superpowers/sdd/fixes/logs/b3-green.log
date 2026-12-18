@@ -1,0 +1,11 @@
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+    Finished `test` profile [optimized + debuginfo] target(s) in 19.77s
+     Running unittests src/lib.rs (target/debug/build/bitbm25/9616a23d0ac5d002/out/bitbm25-9616a23d0ac5d002)
+
+running 2 tests
+test analysis::long::tests::cuts ... ok
+test analysis::long::tests::every_max_ends ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 212 filtered out; finished in 0.00s
+
+rc=0

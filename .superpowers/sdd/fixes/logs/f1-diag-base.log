@@ -1,0 +1,243 @@
+[32m[1m       Using[0m[39m [37m[1mCliArgument("pg18")[0m[39m and `pg_config` from [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin/pg_config[39m
+CARGO_TARGET_DIR="/Volumes/ExternalData/exp/bitbm25-fixes/pg/target" PGRX_ALL_FEATURES="false" PGRX_BUILD_PROFILE="dev" PGRX_FEATURES="pg18 pg_test" PGRX_MANIFEST_PATH="/Volumes/ExternalData/exp/bitbm25-fixes/pg/Cargo.toml" PGRX_NO_DEFAULT_FEATURES="true" PGRX_NO_SCHEMA="false" "/Volumes/ExternalData/XDG/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo" "test" "--manifest-path" "/Volumes/ExternalData/exp/bitbm25-fixes/pg/Cargo.toml" "--features" "pg18 pg_test" "--no-default-features" "--" "zz_f1_diag"
+   Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes/pg)
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:17:9
+   |
+17 |         unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() }
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:39:22
+   |
+39 |         let idx = || unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() };
+   |                      ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:62:5
+   |
+62 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:227:15
+    |
+227 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:854:22
+    |
+854 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2664:4
+     |
+2664 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1523:19
+     |
+1499 | impl Tree {
+     | --------- method in this implementation
+...
+1523 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:377:16
+    |
+374 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+377 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: `pg_bitbm25` (lib test) generated 10 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 18.58s
+     Running unittests src/lib.rs (target/debug/build/pg_bitbm25/daf2a7b01c0663da/out/pg_bitbm25-daf2a7b01c0663da)
+
+running 1 test
+[32m[1m       Using[0m[39m [37m[1mPgConfig("pg18")[0m[39m and `pg_config` from [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin/pg_config[39m
+[32m[1m    Building[0m[39m extension with features [36mpg_test pg18[39m
+[32m[1m     Running[0m[39m command [36menv -u PGRX_PG_CONFIG_AS_ENV CARGO_PGRX_EXTVERSION="0.1.0" "/Volumes/ExternalData/XDG/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo" "rustc" "--lib" "--manifest-path" "/Volumes/ExternalData/exp/bitbm25-fixes/pg/Cargo.toml" "--features" "pg_test pg18" "--no-default-features" "--message-format=json-render-diagnostics"[39m
+   Compiling pg_bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes/pg)
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:17:9
+   |
+17 |         unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() }
+   |         ^^^^^^ unnecessary `unsafe` block
+   |
+   = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+  --> src/view_tests.rs:39:22
+   |
+39 |         let idx = || unsafe { PgRelation::open_with_name_and_share_lock("t_idx").unwrap() };
+   |                      ^^^^^^ unnecessary `unsafe` block
+
+warning: unnecessary `unsafe` block
+  --> src/testing.rs:62:5
+   |
+62 |     unsafe { PgRelation::open_with_name_and_share_lock(name).unwrap_or_else(|e| panic!("{name}: {e}")) }
+   |     ^^^^^^ unnecessary `unsafe` block
+
+warning: function `check_shape` is never used
+  --> src/am.rs:60:15
+   |
+60 | pub(crate) fn check_shape(index: pg_sys::Relation) {
+   |               ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `built_options` is never used
+   --> src/build.rs:227:15
+    |
+227 | pub(crate) fn built_options(rel: &PgRelation, meta: &crate::page::meta::Meta) -> BuildOptions {
+    |               ^^^^^^^^^^^^^
+
+warning: fields `attno` and `path` are never read
+  --> src/functions.rs:60:16
+   |
+56 | pub(crate) struct BoundField {
+   |                   ---------- fields in this struct
+...
+60 |     pub(crate) attno: i16,
+   |                ^^^^^
+61 |     pub(crate) path: Option<Vec<String>>,
+   |                ^^^^
+   |
+   = note: `BoundField` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: function `query_text` is never used
+   --> src/scan/exec.rs:854:22
+    |
+854 | pub(crate) unsafe fn query_text(query: *mut pg_sys::ExprState, econtext: *mut pg_sys::ExprContext) -> Option<String> {
+    |                      ^^^^^^^^^^
+
+warning: function `unsupported_until` is never used
+    --> src/scan/exec.rs:2664:4
+     |
+2664 | fn unsupported_until(what: &str, task: u32) -> ! {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: method `has_leaf` is never used
+    --> src/scan/pred.rs:1523:19
+     |
+1499 | impl Tree {
+     | --------- method in this implementation
+...
+1523 |     pub(crate) fn has_leaf(&self) -> bool {
+     |                   ^^^^^^^^
+
+warning: field `options` is never read
+   --> src/view.rs:377:16
+    |
+374 | pub(crate) struct View {
+    |                   ---- field in this struct
+...
+377 |     pub(crate) options: IndexOptions,
+    |                ^^^^^^^
+
+warning: `pg_bitbm25` (lib) generated 10 warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 15.85s
+[32m[1m  Installing[0m[39m extension
+[32m[1m     Copying[0m[39m control file to [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/share/postgresql/extension/pg_bitbm25.control[39m
+[32m[1m     Copying[0m[39m shared library to [36m/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/lib/postgresql/pg_bitbm25.dylib[39m
+[32m[1m  Discovered[0m[39m [36m[1m1057[0m[39m SQL entities: [36m[1m37[0m[39m schemas ([36m[1m2[0m[39m unique), [36m[1m1012[0m[39m functions, [36m[1m0[0m[39m types, [36m[1m0[0m[39m enums, [36m[1m8[0m[39m sqls, [36m[1m0[0m[39m ords, [36m[1m0[0m[39m hashes, [36m[1m0[0m[39m aggregates, [36m[1m0[0m[39m triggers
+[32m[1m     Writing[0m[39m SQL entities to /Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/share/postgresql/extension/pg_bitbm25--0.1.0.sql
+[32m[1m    Finished[0m[39m installing pg_bitbm25
+test functions_tests::tests::pg_zz_f1_diag ... FAILED
+
+failures:
+
+---- functions_tests::tests::pg_zz_f1_diag stdout ----
+[32m[1m     Running[0m[39m cd "/Volumes/ExternalData/exp/bitbm25-fixes/pg/target/test-pgdata" && "/Volumes/ExternalData/XDG/pgrx-wp/18.7/pgrx-install/bin/initdb" "--locale=C" "--lc-ctype=UTF-8" "-D" "/Volumes/ExternalData/exp/bitbm25-fixes/pg/target/test-pgdata/18-57386"
+[32m[1m    Finished[0m[39m initializing database
+[32m[1m    Starting[0m[39m test Postgres on port [36m[1m60354[0m[39m
+[36m[2026-12-18 03:58:44.067 PST] [57474] [6b251ff4.e082]: LOG:  starting PostgreSQL 18.7 on aarch64-apple-darwin27.2.0, compiled by Apple clang version 21.0.0 (clang-2100.4.1.1), 64-bit[39m
+[36m[2026-12-18 03:58:44.068 PST] [57474] [6b251ff4.e082]: LOG:  listening on IPv6 address "::1", port 60354[39m
+[36m[2026-12-18 03:58:44.068 PST] [57474] [6b251ff4.e082]: LOG:  listening on IPv4 address "127.0.0.1", port 60354[39m
+[36m[2026-12-18 03:58:44.068 PST] [57474] [6b251ff4.e082]: LOG:  listening on Unix socket "/tmp/pgrx-test-sockets-18-57386/.s.PGSQL.60354"[39m
+[36m[2026-12-18 03:58:44.072 PST] [57480] [6b251ff4.e088]: LOG:  database system was shut down at 2026-12-18 03:58:44 PST[39m
+[32m[1m    Creating[0m[39m database [36m[1mpgrx_tests[0m[39m
+
+thread 'functions_tests::tests::pg_zz_f1_diag' (27515843) panicked at /Volumes/ExternalData/XDG/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/pgrx-tests-0.20.1/src/framework.rs:155:9:
+
+
+Postgres Messages:
+[37m[2m[2026-12-18 03:58:44.067 PST] [57474] [6b251ff4.e082]: LOG:  starting PostgreSQL 18.7 on aarch64-apple-darwin27.2.0, compiled by Apple clang version 21.0.0 (clang-2100.4.1.1), 64-bit
+[2026-12-18 03:58:44.068 PST] [57474] [6b251ff4.e082]: LOG:  listening on IPv6 address "::1", port 60354
+[2026-12-18 03:58:44.068 PST] [57474] [6b251ff4.e082]: LOG:  listening on IPv4 address "127.0.0.1", port 60354
+[2026-12-18 03:58:44.068 PST] [57474] [6b251ff4.e082]: LOG:  listening on Unix socket "/tmp/pgrx-test-sockets-18-57386/.s.PGSQL.60354"
+[2026-12-18 03:58:44.074 PST] [57474] [6b251ff4.e082]: LOG:  database system is ready to accept connections
+[0m[39m
+
+Test Function Messages:
+[36m[2026-12-18 03:58:44.993 PST] [57522] [6b251ff4.e0b2]: LOG:  statement: SELECT to_hex(trunc(EXTRACT(EPOCH FROM backend_start))::integer) || '.' || to_hex(pid) AS sid FROM pg_stat_activity WHERE pid = pg_backend_pid();
+[2026-12-18 03:58:44.999 PST] [57522] [6b251ff4.e0b2]: LOG:  statement: BEGIN
+[2026-12-18 03:58:44.999 PST] [57522] [6b251ff4.e0b2]: LOG:  statement: SELECT "tests"."zz_f1_diag"();
+[2026-12-18 03:58:45.028 PST] [57522] [6b251ff4.e0b2]: ERROR:  F1 DIAG
+[2026-12-18 03:58:45.028 PST] [57522] [6b251ff4.e0b2]: STATEMENT:  SELECT "tests"."zz_f1_diag"();
+[2026-12-18 03:58:45.029 PST] [57522] [6b251ff4.e0b2]: LOG:  statement: ROLLBACK
+[39m
+
+Client Error:
+[31m[1mF1 DIAG
+[left] EXISTS (SELECT 1 WHERE d.body ==> a.bio) => {"error": null, "decisions": ["unbound"]}
+[group] EXISTS (SELECT 1 WHERE d.body ==> a.bio) => {"error": null, "decisions": ["unbound"]}
+[inner] EXISTS (SELECT 1 WHERE d.body ==> a.bio) => {"error": null, "decisions": [{"path": null, "attno": 1, "index": "docs_idx", "queries": ["a.bio"]}]}
+[left] EXISTS (SELECT 1 WHERE d.body ==> a.bio OFFSET 0) => {"error": null, "decisions": [{"path": null, "attno": 1, "index": "docs_idx", "queries": ["a.bio"]}]}
+[group] EXISTS (SELECT 1 WHERE d.body ==> a.bio OFFSET 0) => {"error": null, "decisions": [{"path": null, "attno": 1, "index": "docs_idx", "queries": ["a.bio"]}]}
+[inner] EXISTS (SELECT 1 WHERE d.body ==> a.bio OFFSET 0) => {"error": null, "decisions": [{"path": null, "attno": 1, "index": "docs_idx", "queries": ["a.bio"]}]}
+[left] EXISTS (SELECT 1 FROM src WHERE d.body ==> a.bio OFFSET 0) => {"error": "==> on src.(expression) needs a bitbm25 index on that column", "decisions": [{"path": null, "attno": 1, "index": "docs_idx", "queries": ["a.bio"]}]}
+[group] EXISTS (SELECT 1 FROM src WHERE d.body ==> a.bio OFFSET 0) => {"error": "==> on src.(expression) needs a bitbm25 index on that column", "decisions": [{"path": null, "attno": 1, "index": "docs_idx", "queries": ["a.bio"]}]}
+[inner] EXISTS (SELECT 1 FROM src WHERE d.body ==> a.bio OFFSET 0) => {"error": "==> on src.(expression) needs a bitbm25 index on that column", "decisions": [{"path": null, "attno": 1, "index": "docs_idx", "queries": ["a.bio"]}]}
+[left] d.id IN (SELECT s.id FROM src s WHERE d.body ==> a.bio) => {"error": null, "decisions": ["unbound"]}
+[group] d.id IN (SELECT s.id FROM src s WHERE d.body ==> a.bio) => {"error": null, "decisions": ["unbound"]}
+[inner] d.id IN (SELECT s.id FROM src s WHERE d.body ==> a.bio) => {"error": null, "decisions": [{"path": null, "attno": 1, "index": "docs_idx", "queries": ["a.bio"]}]}
+[left] (SELECT d.body ==> a.bio) => {"error": null, "decisions": ["unbound"]}
+[group] (SELECT d.body ==> a.bio) => {"error": null, "decisions": ["unbound"]}
+[inner] (SELECT d.body ==> a.bio) => {"error": null, "decisions": ["unbound"]}
+[left] EXISTS (SELECT 1 FROM docs d2 WHERE d2.id = d.id AND d.body ==> a.bio OFFSET 0) => {"error": "==> on docs.(expression) needs a bitbm25 index on that column", "decisions": [{"path": null, "attno": 1, "index": "docs_idx", "queries": ["a.bio"]}]}
+[group] EXISTS (SELECT 1 FROM docs d2 WHERE d2.id = d.id AND d.body ==> a.bio OFFSET 0) => {"error": "==> on docs.(expression) needs a bitbm25 index on that column", "decisions": [{"path": null, "attno": 1, "index": "docs_idx", "queries": ["a.bio"]}]}
+[inner] EXISTS (SELECT 1 FROM docs d2 WHERE d2.id = d.id AND d.body ==> a.bio OFFSET 0) => {"error": "==> on docs.(expression) needs a bitbm25 index on that column", "decisions": [{"path": null, "attno": 1, "index": "docs_idx", "queries": ["a.bio"]}]}[0m[39m
+postgres location: [37m[2mfunctions_tests.rs:559[0m[39m
+rust location: [33m<unknown>[39m
+
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    functions_tests::tests::pg_zz_f1_diag
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 891 filtered out; finished in 19.12s
+
+error: test failed, to rerun pass `--lib`
+rc=1
