@@ -1575,6 +1575,26 @@ impl Segment {
         }
     }
 
+    /// R31 for `exclude`: what `checksum` returns for intact bytes, reading only what `exclude`
+    /// and `exclusion_from_bytes` read of the file (the header, which names the segment and counts
+    /// its rows, and the ids section). The ids section is read a MiB at a time, `stop` called
+    /// before each (and once before the header), and checked against the CRC32 the header
+    /// records for it: `InvalidData` if it differs. Each other section enters the file's CRC32 by
+    /// the length and CRC32 the header records, and the padding as the zeros `write_to` writes
+    /// (`InvalidData` for any other layout). So the answer equals the host's record of the
+    /// segment's length and CRC32 only if the header is that segment's (bar a CRC32 collision,
+    /// as for `checksum`), and then the ids are its ids. Sections it doesn't read are not checked:
+    /// `checksum` or `verify` before reading them. A segment built in memory: `checksum`.
+    pub fn exclude_checksum(&self, stop: &dyn Fn() -> bool) -> io::Result<(u64, u32)> {
+        self.0.exclude_checksum(stop).unwrap_or_else(|| self.checksum(stop))
+    }
+
+    /// How many bytes `exclude_checksum` reads: the header and the ids section (`serialized_len`
+    /// for a segment built in memory).
+    pub fn exclude_checksum_bytes(&self) -> u64 {
+        self.0.exclude_checksum_bytes().unwrap_or_else(|| self.serialized_len())
+    }
+
     /// R14 class A3: exactly what opening these bytes allocates (the section table twice, fields
     /// with their analyzer texts, columns), read from the header before anything is built. Err
     /// where opening would refuse the header.

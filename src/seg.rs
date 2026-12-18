@@ -2601,6 +2601,75 @@ impl Index {
         }
         Ok(())
     }
+
+    /// Where the held header ends (its checksum included) and which section table entry holds
+    /// the ids (the first of their kind, as opening took it): what `exclude_checksum` reads. None
+    /// for an index built in memory.
+    fn exclude_reads(&self) -> Option<(usize, usize)> {
+        let (table, b) = (self.table.as_ref()?, self.held_bytes()?);
+        let (at, crc_at) = header_layout(self.fields.len(), self.columns.len(), table.len());
+        let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+        let ids = (0..table.len()).position(|k| (u16_at(at + SECTION_BYTES * k), u16_at(at + SECTION_BYTES * k + 2)) == (S_IDS, 0))?;
+        Some((crc_at + 4, ids))
+    }
+
+    /// `Segment::exclude_checksum_bytes` of the held bytes; None for an index built in memory.
+    pub(crate) fn exclude_checksum_bytes(&self) -> Option<u64> {
+        let (head, ids) = self.exclude_reads()?;
+        Some(head as u64 + self.table.as_ref()?[ids].1)
+    }
+
+    /// `Segment::exclude_checksum` of the held bytes; None for an index built in memory.
+    pub(crate) fn exclude_checksum(&self, stop: &dyn Fn() -> bool) -> Option<io::Result<(u64, u32)>> {
+        let (head, ids) = self.exclude_reads()?;
+        Some(file_checksum_reading(self.held_bytes()?, self.table.as_ref()?, head, ids, stop))
+    }
+}
+
+/// The length and CRC32 of file `b` whose sections `table` lists (offset, bytes, CRC32), reading
+/// only its first `head` bytes and section `ids` (checked against its CRC32, `stop` called before
+/// each MiB): each other section enters by its listed bytes and CRC32, the padding as zeros.
+/// InvalidData for a damaged ids section or a layout `write_to` doesn't write.
+fn file_checksum_reading(b: &[u8], table: &[(u64, u64, u32)], head: usize, ids: usize, stop: &dyn Fn() -> bool) -> io::Result<(u64, u32)> {
+    if stop() {
+        return Err(crate::interrupted());
+    }
+    let mut file = crc32fast::Hasher::new();
+    file.update(&b[..head]);
+    #[cfg(feature = "oracle")]
+    crate::oracle::work(head as u64);
+    let mut end = head as u64;
+    for (k, &(off, len, crc)) in table.iter().enumerate() {
+        // each section 8-byte aligned after the one before, the padding zeros: the only layout
+        // `write_to` writes
+        let at = end.next_multiple_of(8);
+        if off != at {
+            return Err(invalid(format!("index section {k} is not where its file's layout puts it")));
+        }
+        file.update(&[0; 8][..(at - end) as usize]);
+        end = off.checked_add(len).filter(|&e| e <= b.len() as u64).ok_or_else(|| invalid(format!("index section {k} is out of bounds")))?;
+        if k == ids {
+            let mut h = crc32fast::Hasher::new();
+            for chunk in b[off as usize..end as usize].chunks(1 << 20) {
+                if stop() {
+                    return Err(crate::interrupted());
+                }
+                h.update(chunk);
+                #[cfg(feature = "oracle")]
+                crate::oracle::work(chunk.len() as u64);
+            }
+            if h.finalize() != crc {
+                return Err(invalid(format!("index section {k} is corrupt (checksum mismatch)")));
+            }
+        }
+        file.combine(&crc32fast::Hasher::new_with_initial_len(crc, len));
+    }
+    let at = end.next_multiple_of(8);
+    file.update(&[0; 8][..(at - end) as usize]);
+    if at != b.len() as u64 {
+        return Err(invalid("index file's length isn't its sections'"));
+    }
+    Ok((at, file.finalize()))
 }
 
 /// `verify_deep`'s walk of a segment's terms: each read with every access checked, then encoded
@@ -5393,6 +5462,108 @@ mod v7 {
         assert_eq!(counts(), before, "verify read terms");
         seg.verify_deep().unwrap();
         assert_eq!(counts().0, before.0 + 1);
+    }
+
+    /// Where the header of these bytes ends, its checksum included.
+    fn header_end(words: &[u64]) -> usize {
+        let b = as_bytes(words);
+        let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as usize;
+        header_layout(u16_at(52), u16_at(54), u32::from_le_bytes(b[12..16].try_into().unwrap()) as usize).1 + 4
+    }
+
+    /// The header's checksum made to match its bytes again (where its counts put it, if inside).
+    fn reseal_header(words: &mut [u64]) {
+        let b: &mut [u8] = bytemuck_bytes(words);
+        let u16_at = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as usize;
+        let (_, crc_at) = header_layout(u16_at(b, 52), u16_at(b, 54), u32::from_le_bytes(b[12..16].try_into().unwrap()) as usize);
+        if crc_at + 4 <= b.len() {
+            let crc = crc32fast::hash(&b[..crc_at]);
+            b[crc_at..crc_at + 4].copy_from_slice(&crc.to_le_bytes());
+        }
+    }
+
+    /// Bulk delete's R31 check (`exclude_checksum`, write-path Task 9 follow-up): intact bytes
+    /// give `checksum`'s answer; a damaged byte of the ids section is refused (InvalidData); a
+    /// damaged header byte is refused at open, and with the header's checksum made to match (as
+    /// in another segment's header) it is never accepted where `checksum` refuses it (CRC-32's
+    /// residue: a header followed by its own CRC32 adds the same to a file's CRC32 whatever its
+    /// fields, so neither sees those), and a changed section CRC32 in it is refused (`checksum`
+    /// doesn't see that one); a byte changed in a section it doesn't read leaves its answer as it
+    /// was (`checksum`'s changes); a stop is Interrupted.
+    #[test]
+    fn exclude_checksum_covers_header_and_ids() {
+        let good = bytes_of(&built(true, 3_000));
+        let seg = reopen(good.clone()).unwrap();
+        let want = (as_bytes(&good).len() as u64, crc32fast::hash(as_bytes(&good)));
+        assert_eq!(seg.checksum(&|| false).unwrap(), want);
+        assert_eq!(seg.exclude_checksum(&|| false).unwrap(), want);
+        let flipped = |at: usize, header: bool| {
+            let mut w = good.clone();
+            bytemuck_bytes(&mut w)[at] ^= 0x5a;
+            if header {
+                reseal_header(&mut w);
+            }
+            reopen(w)
+        };
+        let (off, len) = sections_of(&good, &[S_IDS])[0];
+        for at in [off, off + len / 2, off + len - 1] {
+            let r = flipped(at, false).unwrap().exclude_checksum(&|| false);
+            assert_eq!(r.map_err(|e| e.kind()), Err(io::ErrorKind::InvalidData), "ids byte {at} (section at {off}, {len} bytes)");
+        }
+        let head = header_end(&good);
+        for at in 0..head {
+            assert!(flipped(at, false).is_err(), "header byte {at} of {head} opened unsealed");
+            if let Ok(s) = flipped(at, at < head - 4) {
+                if s.exclude_checksum(&|| false).ok() == Some(want) {
+                    assert_eq!(s.checksum(&|| false).unwrap(), want, "header byte {at} of {head}: accepted where checksum refuses");
+                }
+            }
+        }
+        let secs = u32::from_le_bytes(as_bytes(&good)[12..16].try_into().unwrap()) as usize;
+        for k in 0..secs {
+            let s = flipped(head - 4 - SECTION_BYTES * (secs - k) + 24, true).unwrap();
+            assert_ne!(s.exclude_checksum(&|| false).ok(), Some(want), "section {k}'s recorded CRC32 changed");
+        }
+        for (off, len) in sections_of(&good, &[S_LEX_HEADS, S_LEX, S_POST, S_POS, S_LENGTHS, S_BLEN]) {
+            let s = flipped(off + len / 2, false).unwrap();
+            assert_eq!(s.exclude_checksum(&|| false).unwrap(), want, "a section at {off} it doesn't read");
+            assert_ne!(s.checksum(&|| false).unwrap(), want, "a section at {off}: the whole file's checksum");
+        }
+        assert_eq!(seg.exclude_checksum(&|| true).map_err(|e| e.kind()), Err(io::ErrorKind::Interrupted));
+        assert_eq!(seg.exclude_checksum_bytes(), head as u64 + len as u64, "the header and the ids section");
+    }
+
+    /// `exclude_checksum` reads no byte of the sections it doesn't cover: their whole pages made
+    /// unreadable (PROT_NONE; a read there ends the test process with SIGBUS or SIGSEGV), it
+    /// still gives `checksum`'s answer of the intact bytes, and `exclude` excludes from the ids.
+    #[cfg(unix)]
+    #[test]
+    fn exclude_checksum_reads_no_other_section() {
+        extern "C" {
+            fn mprotect(addr: *mut std::ffi::c_void, len: usize, prot: i32) -> i32;
+        }
+        const PROT_NONE: i32 = 0;
+        const PAGES: usize = 1 << 16; // a multiple of each page size this runs on (4, 16, 64 KiB)
+        let good = bytes_of(&built(true, 20_000));
+        let b = as_bytes(&good);
+        let want = (b.len() as u64, crc32fast::hash(b));
+        let mut map = memmap2::MmapMut::map_anon(b.len()).unwrap();
+        map.copy_from_slice(b);
+        let base = map.as_ptr() as usize;
+        let mut hidden = Vec::new();
+        for (off, len) in sections_of(&good, &[S_LEX_HEADS, S_LEX, S_POST, S_POS, S_LENGTHS, S_BLEN]) {
+            let (from, to) = (off.next_multiple_of(PAGES), (off + len) / PAGES * PAGES);
+            if to > from {
+                // SAFETY: whole pages of the mapping (its start is page-aligned), inside one section
+                assert_eq!(unsafe { mprotect((base + from) as *mut std::ffi::c_void, to - from, PROT_NONE) }, 0);
+                hidden.push(to - from);
+            }
+        }
+        assert!(hidden.len() >= 2 && hidden.iter().sum::<usize>() * 2 >= b.len(), "most of the file hidden: {hidden:?} of {}", b.len());
+        let seg = Segment::from_bytes(Arc::new(map)).unwrap();
+        assert_eq!(seg.exclude_checksum(&|| false).unwrap(), want);
+        let ex = seg.exclude(None, |id| id % 7 == 0).unwrap();
+        assert_eq!(ex.excluded(), (0..20_000u64).filter(|id| id % 7 == 0).count() as u64);
     }
 
     #[test]
