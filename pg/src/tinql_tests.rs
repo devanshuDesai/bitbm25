@@ -250,7 +250,8 @@ mod tests {
         assert_eq!(f[0], "55000", "{f:?}");
         let want = format!("CREATE INDEX CONCURRENTLY pt_idx_positions_{oid} ON {nsp}.pt USING bitbm25 (title {ops}.bitbm25_text_ops, body {ops}.bitbm25_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); DO $swap$");
         assert!(f[3].starts_with(&want), "{}\n{want}", f[3]);
-        assert!(f[3].ends_with(&format!("DROP INDEX CONCURRENTLY {nsp}.pt_idx_retired_{oid}; -- a copy of the index with positions on this field, built beside it and swapped in.  See bitbm25 error phrase-needs-positions.")), "{}", f[3]);
+        assert!(f[3].contains(&format!("DO $swap$ DECLARE old_idx oid := {oid}; new_idx regclass := pg_catalog.to_regclass('{nsp}.pt_idx_positions_{oid}');")), "{}", f[3]);
+        assert!(f[3].ends_with(&format!("DROP INDEX CONCURRENTLY IF EXISTS {nsp}.pt_idx_retired_{oid}; -- a copy of the index with positions on this field, built beside it and swapped in; run it as one file: psql -X -v ON_ERROR_STOP=1 -f <file>.  See bitbm25 error phrase-needs-positions.")), "{}", f[3]);
         let f = fields("SELECT * FROM pj WHERE meta->>'c' ==> '\"a b\"'");
         assert_eq!(f[0], "55000", "{f:?}");
         assert!(f[3].contains(&format!("(title {ops}.bitbm25_text_ops (positions = 'false'), meta {ops}.bitbm25_json_ops) WITH (positions = 'true', retired = 'true');")), "{}", f[3]);

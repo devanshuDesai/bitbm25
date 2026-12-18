@@ -404,10 +404,10 @@ fn raise_kind(e: io::Error, at: EngineAt) -> ! {
 /// An index's definition as the positions switchover rebuilds it, every name quoted and every
 /// option value quoted by Postgres.
 pub(crate) struct IndexDef {
-    /// The index, schema-qualified.
-    pub(crate) old: String,
+    /// The index's OID: the switchover finds the old index by it, never by name.
+    pub(crate) oid: u32,
     pub(crate) schema: String,
-    /// The new index's and the retired old one's names (unqualified, free when the HINT is made).
+    /// The new index's and the retired old one's names (unqualified, each derived from the OID).
     pub(crate) new: String,
     pub(crate) retired: String,
     /// The table, schema-qualified.
@@ -431,10 +431,13 @@ pub(crate) struct IndexColumn {
 
 /// The switchover that gives `column`'s field positions (query-language spec, "Storage and
 /// format"; plan ruling 23): a copy of the index with positions on that field, built concurrently
-/// and retired; one `DO` block that checks the copy is there, valid and retired, then swaps
-/// `retired` and renames the old index aside; then the old one dropped under its new name, which
-/// exists only if the swap committed. A failed step leaves the old index serving. For an index
-/// on a partition, which can't be swapped alone, what to do instead.
+/// and retired; one `DO` block that finds the old index by its OID, checks the copy is there,
+/// valid, retired, on the old index's table with its access method and key columns and positions
+/// on that field, then swaps `retired` and renames the old index, by OID, to the retired name;
+/// then `DROP INDEX CONCURRENTLY IF EXISTS` of that name, which the old index holds only once the
+/// swap committed. Run as one file with `ON_ERROR_STOP`, a failed step stops the script with the
+/// old index serving. For an index on a partition, which can't be swapped alone, what to do
+/// instead.
 pub(crate) fn switchover(d: &IndexDef, column: LeafColumn) -> String {
     if let Some(parent) = &d.partition_of {
         return format!("This index is on a partition, so it can't be swapped alone: build the partitioned index {parent} again with positions = true on this field.");
@@ -469,7 +472,6 @@ pub(crate) fn switchover(d: &IndexDef, column: LeafColumn) -> String {
         true => format!("E'{}'", s.replace('\\', "\\\\").replace('\'', "''")),
         false => format!("'{}'", s.replace('\'', "''")),
     };
-    let new = format!("{}.{}", d.schema, d.new);
     let create = format!(
         "CREATE INDEX CONCURRENTLY {} ON {} USING bitbm25 ({}) WITH ({}){}{};",
         d.new,
@@ -479,17 +481,32 @@ pub(crate) fn switchover(d: &IndexDef, column: LeafColumn) -> String {
         d.tablespace.as_ref().map_or(String::new(), |t| format!(" TABLESPACE {t}")),
         d.predicate.as_ref().map_or(String::new(), |p| format!(" WHERE {p}")),
     );
+    // the field's positions as the CREATE sets them: the text column's opclass option, or the
+    // index's for a jsonb path
+    let positions = match column {
+        LeafColumn::Text(n) => format!("EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = new_idx AND a.attnum = {n} AND 'positions=true' = ANY (a.attoptions))"),
+        LeafColumn::Json => "'positions=true' = ANY (c.reloptions)".into(),
+    };
     let body = format!(
-        " BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid WHERE i.indexrelid = pg_catalog.to_regclass({}) AND i.indrelid = {}::regclass AND i.indisvalid AND 'retired=true' = ANY (c.reloptions)) THEN RAISE EXCEPTION 'the new index is missing, not valid or not retired: drop it if it exists, then run the CREATE again'; END IF; \
-         ALTER INDEX {new} SET (retired = false); ALTER INDEX {old} SET (retired = true); ALTER INDEX {old} RENAME TO {retired}; END ",
-        lit(&new),
-        lit(&d.table),
-        old = d.old,
-        retired = d.retired,
+        " DECLARE old_idx oid := {oid}; new_idx regclass := pg_catalog.to_regclass({new}); BEGIN \
+         IF NOT EXISTS (SELECT FROM pg_catalog.pg_index WHERE indexrelid = old_idx) THEN RAISE EXCEPTION 'the old index (OID {oid}) is gone: nothing was swapped'; END IF; \
+         IF NOT EXISTS (SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid JOIN pg_catalog.pg_index o ON o.indexrelid = old_idx JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid \
+         WHERE i.indexrelid = new_idx AND i.indrelid = o.indrelid AND c.relam = oc.relam AND i.indkey = o.indkey \
+         AND pg_catalog.pg_get_expr(i.indexprs, i.indrelid) IS NOT DISTINCT FROM pg_catalog.pg_get_expr(o.indexprs, o.indrelid) \
+         AND i.indisvalid AND 'retired=true' = ANY (c.reloptions) AND {positions}) \
+         THEN RAISE EXCEPTION 'the new index is missing, not valid or not retired, or not the copy the HINT builds: drop it if it exists, then run the CREATE again'; END IF; \
+         EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = false)', new_idx); EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = true)', old_idx::regclass); \
+         EXECUTE pg_catalog.format('ALTER INDEX %s RENAME TO %s', old_idx::regclass, {retired}); END ",
+        oid = d.oid,
+        new = lit(&format!("{}.{}", d.schema, d.new)),
+        retired = lit(&d.retired),
     );
     let all = format!("{create}{body}");
     let tag = (0..).map(|n| if n == 0 { "$swap$".to_string() } else { format!("$swap{n}$") }).find(|t| !all.contains(t.as_str())).expect("a free tag");
-    format!("{create} DO {tag}{body}{tag}; DROP INDEX CONCURRENTLY {}.{}; -- a copy of the index with positions on this field, built beside it and swapped in", d.schema, d.retired)
+    format!(
+        "{create} DO {tag}{body}{tag}; DROP INDEX CONCURRENTLY IF EXISTS {}.{}; -- a copy of the index with positions on this field, built beside it and swapped in; run it as one file: psql -X -v ON_ERROR_STOP=1 -f <file>",
+        d.schema, d.retired
+    )
 }
 
 /// The positions HINT for `index`'s `column`, from the catalog.
@@ -540,7 +557,7 @@ fn index_def(index: pg_sys::Oid) -> IndexDef {
             .map(|r| IndexColumn { def: r.get::<String>(1).unwrap().unwrap_or_default(), options: opts(r.get::<Vec<String>>(2).unwrap()), text: r.get::<bool>(3).unwrap().unwrap_or(false) })
             .collect();
         IndexDef {
-            old: format!("{schema}.{}", pgrx::spi::quote_identifier(&name)),
+            oid,
             new: named("positions"),
             retired: named("retired"),
             table: get(3).expect("a table"),

@@ -133,7 +133,7 @@ mod unit {
     fn def(columns: Vec<crate::diag::IndexColumn>, options: &[(&str, &str)]) -> crate::diag::IndexDef {
         let opts = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         crate::diag::IndexDef {
-            old: "public.pt_idx".into(),
+            oid: 16384,
             schema: "public".into(),
             new: "pt_idx_positions_16384".into(),
             retired: "pt_idx_retired_16384".into(),
@@ -158,27 +158,36 @@ mod unit {
         assert_eq!(
             switchover(&d, LeafColumn::Text(2)),
             "CREATE INDEX CONCURRENTLY pt_idx_positions_16384 ON public.pt USING bitbm25 (title x.bitbm25_text_ops, body x.bitbm25_text_ops (k1 = '2', positions = 'true')) WITH (b = '0.5', retired = 'true') WHERE (id > 0); \
-             DO $swap$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid WHERE i.indexrelid = pg_catalog.to_regclass('public.pt_idx_positions_16384') AND i.indrelid = 'public.pt'::regclass AND i.indisvalid AND 'retired=true' = ANY (c.reloptions)) THEN RAISE EXCEPTION 'the new index is missing, not valid or not retired: drop it if it exists, then run the CREATE again'; END IF; \
-             ALTER INDEX public.pt_idx_positions_16384 SET (retired = false); ALTER INDEX public.pt_idx SET (retired = true); ALTER INDEX public.pt_idx RENAME TO pt_idx_retired_16384; END $swap$; \
-             DROP INDEX CONCURRENTLY public.pt_idx_retired_16384; -- a copy of the index with positions on this field, built beside it and swapped in"
+             DO $swap$ DECLARE old_idx oid := 16384; new_idx regclass := pg_catalog.to_regclass('public.pt_idx_positions_16384'); BEGIN \
+             IF NOT EXISTS (SELECT FROM pg_catalog.pg_index WHERE indexrelid = old_idx) THEN RAISE EXCEPTION 'the old index (OID 16384) is gone: nothing was swapped'; END IF; \
+             IF NOT EXISTS (SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid JOIN pg_catalog.pg_index o ON o.indexrelid = old_idx JOIN pg_catalog.pg_class oc ON oc.oid = o.indexrelid \
+             WHERE i.indexrelid = new_idx AND i.indrelid = o.indrelid AND c.relam = oc.relam AND i.indkey = o.indkey \
+             AND pg_catalog.pg_get_expr(i.indexprs, i.indrelid) IS NOT DISTINCT FROM pg_catalog.pg_get_expr(o.indexprs, o.indrelid) \
+             AND i.indisvalid AND 'retired=true' = ANY (c.reloptions) AND EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = new_idx AND a.attnum = 2 AND 'positions=true' = ANY (a.attoptions))) \
+             THEN RAISE EXCEPTION 'the new index is missing, not valid or not retired, or not the copy the HINT builds: drop it if it exists, then run the CREATE again'; END IF; \
+             EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = false)', new_idx); EXECUTE pg_catalog.format('ALTER INDEX %s SET (retired = true)', old_idx::regclass); \
+             EXECUTE pg_catalog.format('ALTER INDEX %s RENAME TO %s', old_idx::regclass, 'pt_idx_retired_16384'); END $swap$; \
+             DROP INDEX CONCURRENTLY IF EXISTS public.pt_idx_retired_16384; -- a copy of the index with positions on this field, built beside it and swapped in; run it as one file: psql -X -v ON_ERROR_STOP=1 -f <file>"
         );
         // a jsonb path's field takes the index-level positions; text columns that inherited false keep it
         let d = def(vec![column("title x.bitbm25_text_ops", &[], true), column("tags x.bitbm25_text_array_ops", &[("k1", "'2'")], true), column("meta x.bitbm25_json_ops", &[], false)], &[("b", "'0.5'"), ("positions", "'false'")]);
         let json = switchover(&d, LeafColumn::Json);
         assert!(json.contains("USING bitbm25 (title x.bitbm25_text_ops (positions = 'false'), tags x.bitbm25_text_array_ops (k1 = '2', positions = 'false'), meta x.bitbm25_json_ops) WITH (b = '0.5', positions = 'true', retired = 'true')"), "{json}");
+        assert!(json.contains("AND 'retired=true' = ANY (c.reloptions) AND 'positions=true' = ANY (c.reloptions))"), "{json}");
         // names that need quoting stay quoted in the regclass literals
         let mut d = def(vec![column("body x.bitbm25_text_ops", &[], true)], &[]);
-        (d.old, d.new, d.table) = ("public.\"q'idx\"".into(), "\"q'idx_positions_1\"".into(), "public.\"q t\"".into());
+        (d.new, d.retired, d.table) = ("\"q'idx_positions_1\"".into(), "\"q'idx_retired_1\"".into(), "public.\"q t\"".into());
         let q = switchover(&d, LeafColumn::Text(1));
-        assert!(q.contains("pg_catalog.to_regclass('public.\"q''idx_positions_1\"') AND i.indrelid = 'public.\"q t\"'::regclass"), "{q}");
+        assert!(q.contains("new_idx regclass := pg_catalog.to_regclass('public.\"q''idx_positions_1\"');"), "{q}");
+        assert!(q.contains("RENAME TO %s', old_idx::regclass, '\"q''idx_retired_1\"'); END $swap$; DROP INDEX CONCURRENTLY IF EXISTS public.\"q'idx_retired_1\";"), "{q}");
         assert!(q.contains("WITH (retired = 'true')"), "{q}");
         // a backslash holds under either standard_conforming_strings
         let mut b = def(vec![column("body x.bitbm25_text_ops", &[], true)], &[]);
-        b.table = "public.\"a\\b\"".into();
-        assert!(switchover(&b, LeafColumn::Text(1)).contains("i.indrelid = E'public.\"a\\\\b\"'::regclass"), "{}", switchover(&b, LeafColumn::Text(1)));
+        b.new = "\"a\\b_positions_1\"".into();
+        assert!(switchover(&b, LeafColumn::Text(1)).contains("pg_catalog.to_regclass(E'public.\"a\\\\b_positions_1\"')"), "{}", switchover(&b, LeafColumn::Text(1)));
         // the dollar tag avoids the text's own
         d.predicate = Some("(note <> '$swap$')".into());
-        assert!(switchover(&d, LeafColumn::Text(1)).contains("DO $swap1$ BEGIN"));
+        assert!(switchover(&d, LeafColumn::Text(1)).contains("DO $swap1$ DECLARE"));
         // a partition's index can't be swapped alone
         d.partition_of = Some("public.p_idx".into());
         assert_eq!(switchover(&d, LeafColumn::Text(1)), "This index is on a partition, so it can't be swapped alone: build the partitioned index public.p_idx again with positions = true on this field.");
