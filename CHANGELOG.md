@@ -20,38 +20,40 @@ extension, whose reference is [pg/README.md](pg/README.md).
 - The `==>` operator on `text` and `text[]`. Only a bitbm25 index answers it. With no index on the
   column, the query is an error, never a sequential scan.
 - `bitbm25.score(ctid)`, the row's exact BM25 score for the `==>` on its table, readable above that
-  table's scan. A join can score each table separately. Under a plan that can't bind the score,
-  the call raises `score-unbound`, and a row rechecked after a concurrent update has a NULL score.
+  table's scan. A join can score each table separately. A call that the planner can't bind to a
+  searching scan raises `score-unbound`, or `score-without-search` when no scan in the query
+  searches. A row rechecked after a concurrent update has a NULL score.
 - `count(*)` computed by the index scan, exact under every isolation level. The scan reads the heap
   to check the visibility of matching rows on pages that aren't all-visible.
-- Index pages follow Postgres's WAL rules. On a permanent table they are WAL-logged with Generic
-  WAL and full-page images, so crash recovery, streaming replicas and base backups work as they do
-  for any index. Indexes on unlogged and temporary tables write no WAL.
+- Index pages follow the WAL rules of Postgres's own indexes, so crash recovery, streaming
+  replicas and base backups work for them as for any index.
 - Cache files. Each server keeps a copy of each segment's bytes in `$PGDATA/bitbm25_cache`, and
-  every backend maps that file. A build writes the cache files of the segments it publishes, and a
-  backend builds a missing one from the pages.
+  every backend maps that file. A build tries to write the cache files of the segments it
+  publishes, and a backend builds a missing one from the pages.
 - Inserts go to a pending list that queries search. When an insert leaves the list over
-  `max_mutable_segment_size` bytes or 16,384 rows, the inserter flushes it into a segment if the
-  index's structure lock is free. Over four times either threshold, the inserter waits for the
-  lock.
+  `max_mutable_segment_size` bytes or 16,384 rows, the inserter flushes it if the index's structure
+  lock is free. Over four times either threshold, the inserter waits for the lock.
 - VACUUM excludes dead rows, flushes the pending list, merges segments when a merge fits in
   `maintenance_work_mem`, and recycles pages.
 - Index options `k1`, `b`, `positions`, `max_mutable_segment_size`, `dead_percent_threshold`,
   `engine_tuning`, `order_field` and `retired`.
 - `retired = true` takes an index out of planning, so a new index can be built beside an old one
-  and switched in by a guarded script, which
-  [docs/operations.md](docs/operations.md#rebuild-without-downtime) gives.
+  and switched in by flipping both indexes' `retired` settings in one transaction, as
+  [docs/operations.md](docs/operations.md#rebuild-without-downtime) describes.
   `CREATE INDEX CONCURRENTLY` and `REINDEX INDEX CONCURRENTLY` are tested under concurrent
   inserts, updates and deletes.
 - Works in `UPDATE`, `DELETE`, `SELECT ... FOR UPDATE`, cursors, prepared statements and generic
   plans, under row-level security, with expression and partial indexes, on unlogged tables, and on
   streaming replicas. On a replica, two races with replay raise SQLSTATE 40001 for the client to
   retry.
-- `bitbm25.verify(index, deep)` checks every page chain, checksum and cache file.
+- `bitbm25.verify(index, deep)` checks the segments of an index's current manifest, their
+  exclusions, the pending list and those segments' cache files on the server where it runs. It
+  reports the first problem and repairs nothing.
   `bitbm25.cache_bytes(index)` returns the size of the files in the index's cache directory.
-- Every error the extension raises has a stable id, a SQLSTATE, a HINT that names the id, and a
-  page in `pg/docs/errors/`. `bitbm25.explain_error(id)` returns that page. Postgres can also raise
-  its own errors, such as a numeric overflow, which have no id.
+- Errors raised through the extension's diagnostic catalog have a stable id, a SQLSTATE, a HINT
+  that names the id, and a page in `pg/docs/errors/`. `bitbm25.explain_error(id)` returns that
+  page. Some errors the extension raises directly, and Postgres's own errors such as a numeric
+  overflow, have no id.
 
 ### Query language
 
@@ -61,14 +63,14 @@ extension, whose reference is [pg/README.md](pg/README.md).
 - `pg/t/030_lead_compat.pl` checks that the `same` queries in `pg/t/lead_queries.txt` return the
   rows PlanetScale's Lead returns.
 - Phrases, spans and positional filters need `positions = true`, which defaults to `false`.
-  Without positions, such a query fails with `phrase-needs-positions`. Its HINT gives the guarded
-  switchover SQL for that field, or, for an index on a partition, names the partitioned index to
-  build again.
+  Without positions, such a query fails with `phrase-needs-positions`. Its HINT gives switchover
+  SQL for that field, or, for an index attached to a partitioned index, names the partitioned index
+  to build again.
 - `bitbm25.fuzzy_transposition_cost = 1` counts a swap of neighbouring characters as one edit
   instead of two.
 - In the engine, `Query::parse_tin`, `Query::parse_tin_field` and `Query::parse_tin_leaf` read
-  TINQL. A TINQL error carries a stable id and the span of the query text, read with
-  `bitbm25::diagnostic`.
+  TINQL. A TINQL error carries a stable id, read with `bitbm25::diagnostic`. A syntax error also
+  carries the span of the query text, and some later errors carry none.
 
 ### Analysis
 
@@ -124,9 +126,10 @@ extension, whose reference is [pg/README.md](pg/README.md).
   such as `p.body ==> a.topics` plans a parameterized scan inside a nested loop, and
   `bitbm25.match_bound` evaluates it at a hash or merge join.
 - The planner can combine several bitbm25 indexes in one query into one scan, which intersects or
-  unites their rows before any heap fetch. For eligible queries,
-  `ORDER BY bitbm25.score(ctid) DESC LIMIT k` over several indexes stops once the k-th row is
-  certain. Other queries run the matcher scan.
+  unites their results. For eligible queries, `ORDER BY bitbm25.score(ctid) DESC LIMIT k` over
+  several indexes stops once the k-th row is certain. Some plans read the heap row of each
+  candidate to probe another index's leaves. A query that no such plan takes runs the matcher
+  scan.
 - A restriction that another Postgres index answers can be read as that index's bitmap in the same
   scan. `bitbm25.enable_index_probe`, on by default, controls it.
 - A bitbm25 index that covers the filtered columns can compete with other plans for those filters,
@@ -161,8 +164,8 @@ extension, whose reference is [pg/README.md](pg/README.md).
   `bitbm25.enable_join_limit_hint` and `bitbm25.enable_pending_reuse`.
 - Parallel `CREATE INDEX` and `REINDEX` with the workers Postgres plans for them, controlled by
   `bitbm25.enable_parallel_build`. A parallel build falls back to a serial one when no worker
-  starts. A build that runs past `bitbm25.build_summary_min_duration` ends with a summary NOTICE,
-  and `pg_stat_progress_create_index` names its phases.
+  starts. A build that takes at least `bitbm25.build_summary_min_duration`, one minute by default,
+  ends with a summary NOTICE, and `pg_stat_progress_create_index` names its phases.
 - Parallel scans under Gather and Gather Merge, capped by `bitbm25.max_parallel_workers`, which is
   0 by default. A parallel scan returns the rows and scores a serial one returns. Under a `LIMIT`,
   it can keep other rows among those tied on every `ORDER BY` key, so add a unique key to the
@@ -174,8 +177,8 @@ extension, whose reference is [pg/README.md](pg/README.md).
   table with all of their statistics summed, through compatible, valid indexes attached to one
   partitioned index. Inheritance parents, scoring options and `bitbm25.explain_score` can't use
   global statistics.
-- Index option `partition_by`, which keeps each segment within one range of a key, so a filter on
-  the key skips whole segments.
+- Index option `partition_by`, which writes the rows of each range of a key to their own segments,
+  so a filter on the key can skip whole segments.
 - `bitbm25.prewarm(index, mode)` makes every segment's cache file ready and reads it through.
 - x86-64 builds target x86-64-v2, which has POPCNT and SSE4.2. The ranked scan uses SSE on x86-64.
 
@@ -187,9 +190,9 @@ extension, whose reference is [pg/README.md](pg/README.md).
 - Package definitions for Debian and Ubuntu, RHEL, Rocky and Fedora, Homebrew, and Docker, and a
   `META.json` for PGXN.
 - `sh packaging/smoke.sh <pg_config>` tests an installed package. Run it as a user other than
-  root. It creates a fresh cluster, runs a ranked query, builds an index with each packaged
-  large-data tokenizer, and checks that `lindera_zh` is refused and that no test-only function or
-  setting is present.
+  root. It creates a fresh cluster, runs a ranked query and a search with each packaged analysis
+  feature, and checks that `lindera_zh` is refused and that no function or setting named with the
+  `test_` prefix is present.
 - Each package installs the licences and notices of the code and data it embeds under
   `pg_config --docdir`, in `extension/pg_bitbm25/`.
 
@@ -203,8 +206,9 @@ extension, whose reference is [pg/README.md](pg/README.md).
 - `bitbm25::highlight` and `bitbm25::snippet`, which work from a row's text alone.
 - `Builder::write_to` writes a segment to any `io::Write`, after it assembles the segment in
   memory. Merges encode terms on several threads.
-- In Python, `bitbm25.build` writes an index file a batch of rows at a time, through scratch files.
-  Its final merge holds arrays that grow with the number of rows. `bitbm25.highlight` and
+- In Python, `bitbm25.build` writes an index file from batches of rows, several at once on its
+  threads, through temporary segments. Its final merge holds arrays that grow with the number of
+  rows. `bitbm25.highlight` and
   `bitbm25.snippet` are new. `Index` takes `positions`, and its `top_k` and `count` take
   `phrase=True`.
 
@@ -227,8 +231,10 @@ extension, whose reference is [pg/README.md](pg/README.md).
 
 - A collection commit that fails keeps its pending adds and deletes for the next commit.
 - `Collection::delete` of an id that no `add` has returned yet does nothing.
-- `Collection::open` refuses a directory that was never a collection when it holds a file with a
-  name that a collection writes, so it overwrites or removes none of the host's files.
+- `Collection::open` refuses a directory that holds a file with a name that a collection writes
+  when the directory has neither a `LOCK` nor a `MANIFEST` file. Opening a directory that has one
+  of them removes the segment, deletion and temporary files that its manifest doesn't list, so
+  give each collection a new, empty directory.
 
 ## 0.1.0
 
