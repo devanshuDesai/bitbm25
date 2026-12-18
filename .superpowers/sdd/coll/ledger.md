@@ -51,3 +51,21 @@ and no MANIFEST opens as an empty collection and `remove_unreferenced` deletes `
   - a_crash_before_the_first_commit_keeps_the_directory_a_collection: "lock_survives false: ... holds 0.seg, a name a collection writes, but is not one (index-corrupt)" (base keys identity on LOCK: it refuses its own directory once LOCK is gone, the mirror image of C4).
   - the 7 existing collection tests pass.
 - GREEN (green.log): `cargo test --lib collection::` -> 10 passed; 0 failed; no warnings.
+- Full engine suite at ed90792 (full.log): `cargo test` exit 0, 497 passed, 0 failed, 1 ignored
+  (merge_peak_is_bounded: release only, as on base). Lib unit tests 206 passed.
+- Python: skip, the repo has no Python test suite or offline test command (no tests/*.py, no pytest
+  config; pyproject only builds with maturin). The binding calls `Collection::open(path)`, whose
+  signature is unchanged.
+- Logs (red/green/full) stay untracked: `.superpowers/sdd` is not git-ignored in this repo, only the
+  ledger is committed.
+
+## Docs that should now say otherwise
+- README.md:329-331 says a directory "that was never a collection but holds such a name is refused".
+  Now: a collection writes its MANIFEST on its first open; a directory without a MANIFEST that holds
+  `<n>.seg`, `<n>.del`, `MANIFEST.tmp` or their `.tmp` forms is refused whatever else it holds, LOCK
+  included, and left untouched; in a directory with a MANIFEST those names are the collection's and
+  unused ones are removed, so only use a directory that belongs to the collection.
+- piece-docs CHANGELOG.md:229-230: same correction; add that a directory an older version opened and
+  never committed, with leftover segment files, is now refused (remove the files to open it).
+- Do not apply the review's C4 "corrected text" ("the initial name-conflict check runs only when
+  neither LOCK nor MANIFEST exists"): it describes the old code.
