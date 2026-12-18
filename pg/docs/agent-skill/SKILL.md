@@ -19,7 +19,7 @@ FROM posts WHERE body ==> 'apple pie' ORDER BY s DESC LIMIT 10;
 - `column ==> 'tinql'` is answered only by a bitbm25 index scan; the right side is fixed for the execution (a constant, a `$n`, a stable expression).
 - `bitbm25.score(ctid)` is the row's exact BM25 score for the `==>` on its table.
 - `bitbm25.highlight(body)`, `bitbm25.snippet(body)` with no `query =>` bind the statement's `==>` on the same column; elsewhere pass `query => '...'`.
-- `body ==> ANY (ARRAY['q1', 'q2'])` is one `==>` over the `OR` of its elements; `bitbm25.disjunction_max(ARRAY[title ==> 'q', body ==> 'q'], 0.3)` scores a row by its best element; `bitbm25.alias(col, 'name')` indexes and searches one column under a second analysis; a join's `p.body ==> a.topics` works (scored in a nested loop or a `LATERAL` subquery).
+- `body ==> ANY (ARRAY['q1', 'q2'])` is one `==>` over the `OR` of its elements; `bitbm25.disjunction_max(ARRAY[title ==> 'q', body ==> 'q'], 0.3)` scores a row by its best element's score plus 0.3 times the other matching elements' scores; `bitbm25.alias(col, 'name')` indexes and searches one column under a second analysis; a join's `p.body ==> a.topics` works (scored in a nested loop or a `LATERAL` subquery).
 
 ## TINQL in one table
 
@@ -55,7 +55,7 @@ Keywords are upper case. Phrases, spans and positional filters need `positions =
 
 ## Switches
 
-- Index options (`WITH (...)` or per column `bitbm25_text_ops (...)`): `tokenizer`, `stemmer`, `stopwords`, `case_folding`, `accent_folding`, `positions`, `position_gaps`, `k1`, `b`, `max_mutable_segment_size`, `dead_percent_threshold`, `order_field`, `retired` (take an index out of planning without a rebuild); `search_<option>` for the query side.
+- Index options in `WITH (...)`, which a text column can override in `bitbm25_text_ops (...)`: the analysis options (`tokenizer`, `stemmer`, `stopwords`, `case_folding`, `accent_folding` and more), `search_<option>` for the query side, `positions`, `position_gaps`, `k1` and `b`. Only in `WITH (...)`: `max_mutable_segment_size`, `dead_percent_threshold`, `order_field`, `retired` (take an index out of planning without a rebuild). Rebuild when a change alters what the build recorded.
 - Settings: `bitbm25.enable_matcher_scan` (off: a tree the index can't narrow is an error), `bitbm25.planner_warnings` (on: NOTICEs saying what wasn't pushed down), `bitbm25.fuzzy_transposition_cost` (2, TIN's; 1, ParadeDB's), `bitbm25.debug_multi_index` (forces how `==>` on several indexes combine; tests and comparisons).
 
 ## Errors

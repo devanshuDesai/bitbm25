@@ -127,8 +127,9 @@ the repository root, builds the release set.
   answered under its own index's analysis and statistics, the score the sum over the whole tree as
   one index would give it.
   A restriction another Postgres index answers (a btree's `author_id = 42`, an `IN`
-  list, `IS NULL`, an `OR` of such) is read as that index's bitmap in the same scan (`Source:
-  author_idx (bitmap: author_id = 42)`); under row-level security only a leakproof one, as
+  list, `IS NULL`, an `OR` of such) can be read as that index's bitmap in the same scan (`Source:
+  author_idx (bitmap: author_id = 42)`) when the query allows it and the planner prices it
+  cheaper, so check `EXPLAIN`; under row-level security only a leakproof one, as
   Postgres's own index scans (`bitbm25.enable_index_probe`, on by default; off, the restriction
   is a filter on the scan's rows). The bitmap is priced against the heap it saves: its rows cost
   their merge into the scan's ids, an unordered scan's heap is priced in heap order as Postgres
@@ -241,9 +242,11 @@ Each has a page in `docs/functions/`, which gives its volatility and parallel sa
 | `max_merged_segment_size` | kilobytes, at least 64: the most the inputs of a merge of several segments may hold (TIN gives bytes: divide by 1024; an integer option in bytes would stop at 2 GB) | unset: no cap |
 | `partition_by` | covered single-valued columns, comma-separated (integer, float, numeric, boolean, date, timestamp, timestamptz, uuid, or a keyword column under `COLLATE "C"`): the build splits the segments into key ranges | none |
 
-The defaults are TIN's default analysis. After `ALTER INDEX ... SET` changes `k1`, `b` or an
-analysis option, queries fail with `run REINDEX after changing k1, b or analysis options` until the
-index is rebuilt; inserts and VACUUM go on with the options it was built with.
+The defaults are TIN's default analysis. After `ALTER INDEX ... SET` changes a field's effective
+`k1`, `b` or analysis options, queries fail with `run REINDEX after changing k1, b or analysis
+options` until the index is rebuilt; inserts and VACUUM go on with the options it was built with.
+An index-level change that every field overrides with its own option changes nothing the build
+recorded and needs no rebuild.
 `target_segment_count` and `max_merged_segment_size` change no stored byte: `ALTER INDEX ... SET`
 takes effect at the next build or VACUUM, with no rebuild. A build into T segments also cuts a file
 every 1/T of the planner's row estimate, then merges the files into T groups of about equal rows;
