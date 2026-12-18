@@ -100,8 +100,9 @@ builds the release set.
   bitbm25_text_ops (tokenizer = 'ngram', ngram_min = 3, ngram_max = 3))`, then
   `WHERE bitbm25.alias(description, 'grams') ==> 'sho'` (ParadeDB's `alias`).
 - `bitbm25.score(ctid)`: the row's exact BM25 score for the `==>` on its table, anywhere above
-  that table's scan (select list, `ORDER BY`, joins, subqueries, `RETURNING`). One scored scan a
-  query. A row rechecked after a concurrent update (READ COMMITTED) has a NULL score.
+  that table's scan (select list, `ORDER BY`, joins, subqueries, `RETURNING`). A join scores each
+  table's side with its own call (see Joins above). A row rechecked after a concurrent update (READ
+  COMMITTED) has a NULL score.
 - Several `==>` on one index combine with `AND`, `OR`, `NOT` and covered-column filters; the
   index evaluates the whole tree with SQL's three-valued logic, and Postgres rechecks whatever the
   index can't evaluate (EXPLAIN lists it under `Not Pushed Down`). `==>` on columns no one index
@@ -410,20 +411,35 @@ the old one and switch with `retired`. `retired = true` (settable with `ALTER IN
 rebuild) takes an index out of planning:
 
 ```sql
-CREATE INDEX CONCURRENTLY docs_new ON docs USING bitbm25 (title, body) WITH (positions = true, retired = true);
-BEGIN;
-ALTER INDEX docs_new SET (retired = false);
-ALTER INDEX docs_idx SET (retired = true);
-COMMIT;
-DROP INDEX CONCURRENTLY docs_idx;
+CREATE INDEX CONCURRENTLY docs_new ON public.docs USING bitbm25 (title, body)
+	WITH (positions = true, retired = true);
+DO $swap$ BEGIN
+	IF NOT EXISTS (SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+		WHERE i.indexrelid = pg_catalog.to_regclass('public.docs_new') AND i.indrelid = 'public.docs'::regclass
+			AND i.indisvalid AND 'retired=true' = ANY (c.reloptions)) THEN
+		RAISE EXCEPTION 'public.docs_new is missing, not valid or not retired';
+	END IF;
+	ALTER INDEX public.docs_new SET (retired = false);
+	ALTER INDEX public.docs_idx SET (retired = true);
+	ALTER INDEX public.docs_idx RENAME TO docs_idx_retired;
+END $swap$;
+DROP INDEX CONCURRENTLY public.docs_idx_retired;
 ```
+
+Run it with `psql -v ON_ERROR_STOP=1`, outside a transaction block. The `DO` block swaps nothing
+unless the new index is on the table, valid and retired, and the drop finds the old index only
+under the name the committed swap gave it, so a failed step leaves the old index serving. This is
+the shape of the `phrase-needs-positions` HINT. It suits a standalone index: an index on a
+partition can't be swapped alone. [docs/operations.md](../docs/operations.md#rebuild-without-downtime)
+covers a failed build and partitioned tables.
 
 Two live indexes whose fields' settings differ make `==>` fail with
 [index-settings-conflict](docs/errors/index-settings-conflict.md), so the new index is built
 retired and the two are flipped in one transaction. Cached plans are replanned at the flip. Both
 concurrent builds use parallel workers as `CREATE INDEX` does, block no writes, and end with the build
-summary NOTICE when it is on. A concurrent build that fails leaves an invalid index, as any index
-does: drop it with `DROP INDEX CONCURRENTLY` and run the build again. `t/042_concurrently.pl` tests
+summary NOTICE when it is on. A concurrent build that fails can leave an invalid index, as any
+index's can, or none if it failed early: check `pg_index.indisvalid`, drop an invalid one with
+`DROP INDEX CONCURRENTLY` and run the build again. `t/042_concurrently.pl` tests
 both builds, serial and with two workers, under concurrent inserts, updates and deletes, and then
 the switchover.
 
@@ -599,10 +615,10 @@ a container's entrypoint) once it accepts connections.
   partitioned table; rows exact, no score); a `LATERAL` subquery, or a nested loop's
   parameterized scan, scores per outer row. Over an inheritance parent such a join clause is
   refused.
-- Several bitbm25 indexes in one query run as the matcher (a heap scan that analyzes each row
-  under every index, O(table)): the streamed forms (intersecting or uniting each index's
-  postings), other indexes as bitmap sources, and early-stopping top-k across indexes are not
-  built. One index over every column searched is the fast plan.
+- Several bitbm25 indexes in one query run as one scan that intersects or unites them (see SQL
+  above) when the tree allows. A tree neither form takes runs as the matcher (a heap scan that
+  analyzes each row under every index, O(table)). One index over every column searched is the
+  fast plan.
 - Heap tables only.
 - Partitioned tables and inheritance parents: see Execution and scale. Under
   `bitbm25.partition_statistics = global`, an inheritance parent is refused (its children's
@@ -633,8 +649,8 @@ a container's entrypoint) once it accepts connections.
   an index. A logical replication subscriber's own index is tested (`t/041_logical_subscriber.pl`).
 - Not yet measured: write throughput under load, memory.
 
-The order planned for the rest: streamed plans over several `==>` indexes; operations and release
-(write throughput under load, cost calibration, packaging).
+The order planned for the rest: operations and release (write throughput under load, cost
+calibration, packaging).
 
 ## Tests
 

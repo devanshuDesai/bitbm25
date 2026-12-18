@@ -14,7 +14,7 @@ VOLATILE, PARALLEL UNSAFE; EXECUTE revoked from PUBLIC.
 
 ## Returns
 
-Bytes of the index's cache files in the data directory, what the index takes on disk beside `pg_relation_size`; 0 before any backend has mapped it.
+Bytes of the regular files in the index's cache directory on this server: its cache files, plus temporary files of builds and files of merged-away segments not yet removed. Deleted files that a backend still maps don't count. 0 when the directory doesn't exist or can't be read. A build writes the cache files of the segments it publishes, so the value is not 0 just because no query has run.
 
 ## Example
 

@@ -10,7 +10,7 @@ bitbm25.score(tid, dense_ratio real, k1 real DEFAULT NULL, b real DEFAULT NULL,
 
 Two functions: a plain `score(ctid)` is the first, and any option makes the call the second. `dense_ratio` has no default there, so the two never take the same arguments: a call with other options writes `dense_ratio => NULL` (TIN's `tin.full_score(ctid, k1, b)` is `score(ctid, dense_ratio => NULL, k1 => .., b => ..)`). Postgres expands a function's defaults while it parses and plans every call, which would cost a plain top 10 11% more planning.
 
-STABLE, PARALLEL UNSAFE.
+STABLE, PARALLEL SAFE.
 
 ## Arguments
 
