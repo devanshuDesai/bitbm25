@@ -191,6 +191,17 @@ fn text_list(sql: &str) -> Vec<String> {
     Spi::get_one::<Vec<Option<String>>>(sql).ok().flatten().unwrap_or_default().into_iter().flatten().collect()
 }
 
+/// `bitbm25.segment_count`: the segments the index's manifest lists, under `index_info`'s
+/// privilege check.
+pub(crate) fn segment_count(index: PgRelation) -> i64 {
+    let rel = crate::am::open_bitbm25_index(index.oid());
+    // SAFETY: an open index's pg_index row.
+    let nkeys = unsafe { (*(*rel.as_ptr()).rd_index).indnkeyatts };
+    crate::functions::require_select(&rel, &(1..=nkeys).collect::<Vec<i16>>());
+    let meta = crate::page::meta::read_meta(&rel);
+    crate::page::manifest::read_manifest(&rel, &meta).segments.len() as i64
+}
+
 /// `bitbm25.index_info`: what the index is and holds (spec "Inspection"): its options as stored
 /// and as built, fields and columns, discovered jsonb paths (hidden under row-level security,
 /// R38), generation, segments, pending list, merge debt, metapage claims and cache files.

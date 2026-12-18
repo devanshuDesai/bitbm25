@@ -1,6 +1,6 @@
 [package]
 name = "pg_bitbm25"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Exact-BM25 full-text search for Postgres: an index access method on the bitbm25 engine"
 license = "MIT OR Apache-2.0"

@@ -37,7 +37,7 @@ my $more = sub { my ($from) = @_; "INSERT INTO t SELECT g, 'w' || g % 10 || ' la
 
 # (a) upgrade: W0 writes raw records, the new binary adds pre-analyzed ones beside them.
 SKIP: {
-	skip 'BITBM25_PREV_INSTALL is not set (the previous release install, R3)', 6 unless $prev;
+	skip 'BITBM25_PREV_INSTALL is not set (the previous release install, R3)', 9 unless $prev;
 	my $old = PostgreSQL::Test::Cluster->new('w0', install_path => $prev);
 	$old->init(allows_streaming => 1);
 	$old->append_conf('postgresql.conf', 'autovacuum = off');
@@ -63,6 +63,13 @@ SKIP: {
 	$n->(q{SELECT bitbm25.verify('t_a'::regclass); SELECT bitbm25.verify('t_b'::regclass)});
 	pass('verify is clean');
 	is($n->(q{SELECT count(*) FROM t WHERE body ==> 'needle'}), '1', 'the W0 overflow row is found');
+	# the catalog step: the version's functions arrive through ALTER EXTENSION .. UPDATE (R22)
+	$n->(q{ALTER EXTENSION pg_bitbm25 UPDATE});
+	is($n->(q{SELECT extversion FROM pg_extension WHERE extname = 'pg_bitbm25'}), '0.1.1', 'the catalog is at 0.1.1');
+	is($n->(q{SELECT bitbm25.segment_count('t_a'::regclass) = (bitbm25.index_info('t_a'::regclass)->'segments'->>'count')::int8}), 't', 'segment_count reads the manifest');
+	$n->(q{ALTER INDEX t_b SET (merge_on_insert = true)});
+	$n->($more->(5000) . q{; VACUUM t});
+	is($n->(q{SELECT attempts >= 0 AND attempts = merges + no_run + deferred_planning + skipped_busy + output_over_cap + interrupted + publish_busy + refused + errored FROM bitbm25.backend_merges()}), 't', 'backend_merges answers after the update');
 	$new->stop;
 }
 

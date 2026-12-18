@@ -993,7 +993,7 @@ pub(crate) fn plan_entries(index: &PgRelation, desc: &Arc<Descriptor>, incarnati
 
 // ---- the prepared path (test builds: Task 10's attempt replaces this bridge) ----
 
-/// What `merge_run` ended as (Task 10's attempt adds its other outcomes and counts each).
+/// How an inserter's merge attempt ended (`backend_merges` counts each).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Merged,
@@ -1001,21 +1001,34 @@ pub(crate) enum Outcome {
     NoRun,
     /// Planning, a header, a limit, or a check before the swap deferred the merge (I37, I39).
     DeferredPlanning,
+    /// Another backend held the merge lock.
+    SkippedBusy,
     /// The output passed the cap (`merge-scratch-limit`): nothing written.
     OutputOverCap,
+    /// A cancel or timeout was pending: the attempt left its merge, and the statement then ends
+    /// with that error.
+    Interrupted,
+    /// Publication gave up polling for the structure lock (`INSERT_PUBLISH_POLLS`).
+    PublishBusy,
     /// The swap refused it: an input or its exclusion changed (R8).
     Refused,
+    /// An ERROR ended the attempt (and its statement).
+    Errored,
 }
 
 impl Outcome {
-    /// Its name as Task 10's counters and the tests spell it.
+    /// Its name as the counters and the tests spell it.
     pub(crate) fn name(self) -> &'static str {
         match self {
             Outcome::Merged => "merged",
             Outcome::NoRun => "no_run",
             Outcome::DeferredPlanning => "deferred_planning",
+            Outcome::SkippedBusy => "skipped_busy",
             Outcome::OutputOverCap => "output_over_cap",
+            Outcome::Interrupted => "interrupted",
+            Outcome::PublishBusy => "publish_busy",
             Outcome::Refused => "refused",
+            Outcome::Errored => "errored",
         }
     }
 }
@@ -1062,7 +1075,6 @@ thread_local! {
 ///    `alloc::release` returns it), and the manifest is not rewritten; else it publishes a
 ///    `ReplaceSegments` of the admission's inputs, which the swap refuses if any changed (R8),
 ///    its claim then published unused.
-#[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
 pub(crate) fn merge_run(index: &PgRelation, desc: &Arc<Descriptor>, prepared: Prepared, admission: &Admission, _guard: &MergeGuard) -> (Outcome, Taken) {
     let _ = desc;
     let raise = |e: std::io::Error| -> ! { crate::diag::raise_engine(e, crate::diag::EngineAt::Other) };

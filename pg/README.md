@@ -211,6 +211,7 @@ Each has a page in `docs/functions/`; `docs/llms.txt` lists them.
 | `positions` | `true`, `false` (also per field, as an opclass parameter) | `false` |
 | `max_mutable_segment_size` | bytes, at least 131072 | 4194304 |
 | `pending_analyzed` | `true`: inserts store each row's analyzed terms in the pending list, so queries and flushes don't analyze it again; `false`: they store its text, except a row whose length doesn't bound its positions, stored analyzed when its analyzed record fits (see "How it stores and maintains the index") (`ALTER INDEX ... SET` takes effect at the next insert, with no rebuild) | `false` |
+| `merge_on_insert` | `true`: a statement whose rows flushed the pending list merges once at its end, one run of segments within `max_merged_segment_size` and four times `max_mutable_segment_size`, admitted under `maintenance_work_mem` (see "How it stores and maintains the index"); `false`: merging is left to VACUUM (`ALTER INDEX ... SET` takes effect at the next statement, with no rebuild) | `false` |
 | `dead_percent_threshold` | 0 to 1 | 0.2 |
 | `engine_tuning` | the engine's build knobs, for experiments | empty |
 | `score_stop_words` | comma-separated terms `score(ctid, dense_ratio => ..)` leaves out (stored terms, never analyzed; `ALTER INDEX ... SET` takes effect without a rebuild) | none |

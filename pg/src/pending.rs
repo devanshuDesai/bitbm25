@@ -571,6 +571,9 @@ fn corrupt(index: &PgRelation, detail: String) -> ! {
 
 /// The flushes this backend has published (`bitbm25.backend_flushes`).
 pub(crate) static FLUSHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The segments those flushes published, and their encoded bytes (`bitbm25.backend_merges`).
+pub(crate) static FLUSHED_SEGMENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static FLUSHED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// This backend's waits for the structure lock as an inserter (`manifest::structure_lock_polling`:
 /// past four times the threshold, or to publish new jsonb paths), and their microseconds.
@@ -659,8 +662,11 @@ pub(crate) fn flush_all(index: &PgRelation, guard: &StructureGuard) -> crate::ca
     let installed = crate::cache::install(guard, &wal, segs.iter().zip(drafts));
     crate::inject::injection_point(c"bitbm25-flush-ranges-before-swap");
     let flushed = Flushed { head: p.tail, rows: rows.len() as u64, bytes: bytes_flushed, pages: s.pages, overflow: s.overflow };
+    let (n, written) = (segs.len() as u64, segs.iter().map(|e| e.chain.bytes).sum::<u64>());
     swap(index, Delta::AddSegments { segs, flushed: Some(flushed), claims });
     FLUSHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    FLUSHED_SEGMENTS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    FLUSHED_BYTES.fetch_add(written, std::sync::atomic::Ordering::Relaxed);
     installed.published()
 }
 
