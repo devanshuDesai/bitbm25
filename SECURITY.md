@@ -15,14 +15,15 @@ lists the release lines that receive fixes.
 
 ## Reporting a vulnerability
 
-Report a vulnerability privately through GitHub. On the repository page, open the **Security** tab
-and choose **Report a vulnerability**. Don't open a public issue, pull request or discussion for a
-vulnerability.
+This repository has no private reporting channel yet: GitHub's private vulnerability reporting is
+not turned on. Don't put the details of a vulnerability in a public issue, pull request or
+discussion.
 
 <!-- owner to set: private vulnerability reporting was still off on 2026-12-18 (the GitHub API
-returned "enabled": false), so the button above doesn't appear and this policy has no working
-route. Turn it on under Settings, Code security, and check that the button appears, or name
-another private channel here, before this file is published. -->
+returned "enabled": false). Turn it on under Settings, Code security, check that the Security tab
+shows Report a vulnerability, and then replace the paragraph above with: "Report a vulnerability
+privately through GitHub. On the repository page, open the Security tab and choose Report a
+vulnerability." Or name another private channel there. -->
 
 A useful report includes these details:
 
@@ -36,6 +37,8 @@ A useful report includes these details:
 
 <!-- owner to set: the time to acknowledge a report, the time to a first assessment, and the
 target time to a fix. This file promises no days or hours until the owner sets them. -->
+
+Once private reporting is on, a report goes through these steps:
 
 1. You receive an acknowledgement in the private advisory.
 2. The maintainers confirm the problem, or explain why they don't treat it as a vulnerability.
@@ -65,8 +68,8 @@ These are documented behaviour, not vulnerabilities:
   discovered `jsonb` path names and the `partition_by` range bounds, and still reports counts. See
   [Limits this round](pg/README.md#limits-this-round).
 - A cache file whose sections are damaged can give wrong results until the index is rebuilt.
-  `bitbm25.verify` finds such a file but doesn't repair it.
-  [docs/operations.md](docs/operations.md#check-an-index-with-bitbm25verify) describes the checks
-  and the recovery.
+  `bitbm25.verify` checks the files on disk but doesn't repair them or check the maps that backends
+  already hold. [docs/operations.md](docs/operations.md#recover-from-corruption) gives the
+  recovery.
 - Only a superuser can install the extension. Its control file sets `superuser = true` and
   `trusted = false`.
