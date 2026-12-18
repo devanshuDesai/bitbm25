@@ -1104,11 +1104,14 @@ pub(crate) const PASS_CHECK: u8 = 1;
 pub(crate) const PASS1: u8 = 2;
 #[cfg(feature = "fail_reservation")]
 pub(crate) const PASS2: u8 = 3;
+/// A highlight (`Highlighter::highlights`, `merge_touching`, `render_tags`, `fragments`).
+#[cfg(feature = "fail_reservation")]
+pub(crate) const PASS_HIGHLIGHT: u8 = 4;
 
 #[cfg(feature = "fail_reservation")]
-const PASSES: [&str; 3] = ["check", "pass1", "pass2"];
+const PASSES: [&str; 4] = ["check", "pass1", "pass2", "highlight"];
 #[cfg(feature = "fail_reservation")]
-const SITES: [&str; 6] = ["term", "positions", "key", "map", "posting", "lexicon_key"];
+const SITES: [&str; 13] = ["term", "positions", "key", "map", "posting", "lexicon_key", "placed", "terms", "rows", "marks", "slots", "tokens", "render"];
 
 #[cfg(feature = "fail_reservation")]
 thread_local! {
@@ -1117,7 +1120,7 @@ thread_local! {
     /// The reservation that fails: (pass, site, ordinal).
     static FAIL: Cell<Option<(u8, u8, u64)>> = const { Cell::new(None) };
     /// Each pass's reservations by site, in its last run.
-    static COUNTS: Cell<[[u64; 6]; 3]> = const { Cell::new([[0; 6]; 3]) };
+    static COUNTS: Cell<[[u64; SITES.len()]; PASSES.len()]> = const { Cell::new([[0; SITES.len()]; PASSES.len()]) };
     /// The running pass's polls of its stop, counted from 1 (reset as a pass starts).
     static POLLS: Cell<u64> = const { Cell::new(0) };
 }
@@ -1131,7 +1134,7 @@ impl Pass {
     pub(crate) fn enter(pass: u8) -> Pass {
         COUNTS.with(|c| {
             let mut v = c.get();
-            v[pass as usize - 1] = [0; 6];
+            v[pass as usize - 1] = [0; SITES.len()];
             c.set(v);
         });
         POLLS.with(|n| n.set(0));

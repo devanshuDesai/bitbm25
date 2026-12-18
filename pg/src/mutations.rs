@@ -79,9 +79,9 @@ pub(crate) static TEST_PENDING_TARGET_BLOCK: GucSetting<i32> = GucSetting::<i32>
 /// so the leader serializes it to its workers.
 pub(crate) static TEST_PAUSE_WORKER: GucSetting<i32> = GucSetting::<i32>::new(0);
 
-/// `bitbm25.test_fail_reservation`: `<check|pass1|pass2>:<site>:<ordinal>` fails that
-/// reservation of an analyzed row's expansion with OutOfMemory (the engine's `fail_reservation`;
-/// I34). '': none.
+/// `bitbm25.test_fail_reservation`: `<check|pass1|pass2|highlight>:<site>:<ordinal>` fails that
+/// reservation of an analyzed row's expansion, or of a highlight, with OutOfMemory (the engine's
+/// `fail_reservation`; I34, F6). '': none.
 pub(crate) static TEST_FAIL_RESERVATION: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 /// `bitbm25.test_cancel_in_expansion`: `<check|pass1|pass2>:<poll>`: at that pass's poll the
 /// expansion's stop sets a cancel pending, as a user's cancel would, and reports it (I11, I20).
@@ -97,7 +97,7 @@ fn text(g: &GucSetting<Option<CString>>) -> Option<String> {
     g.get().and_then(|c| c.into_string().ok()).filter(|s| !s.is_empty())
 }
 
-/// Before an analyzed row's expansion: arms the engine's reservation hook from
+/// Before an analyzed row's expansion or a highlight: arms the engine's reservation hook from
 /// `bitbm25.test_fail_reservation` (disarms it when unset).
 pub(crate) fn arm_expansion() {
     let Some(v) = text(&TEST_FAIL_RESERVATION) else {
@@ -136,8 +136,8 @@ pub(crate) fn expansion_cancel() -> bool {
 pub(crate) fn register_gucs() {
     GucRegistry::define_string_guc(
         c"bitbm25.test_fail_reservation",
-        c"Test builds: fails one reservation of an analyzed row's expansion.",
-        c"<check|pass1|pass2>:<site>:<ordinal>; empty: none.",
+        c"Test builds: fails one reservation of an analyzed row's expansion or of a highlight.",
+        c"<check|pass1|pass2|highlight>:<site>:<ordinal>; empty: none.",
         &TEST_FAIL_RESERVATION,
         GucContext::Suset,
         GucFlags::default(),

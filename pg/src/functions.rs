@@ -436,41 +436,86 @@ pub(crate) fn no_query() -> ! {
         .raise()
 }
 
-/// The marks of one value, the NOTICE raised when they stopped early.
+/// The marks of one value (no `tokens`: nothing cuts fragments at them), the NOTICE raised when
+/// they stopped early.
 pub(crate) fn marks_of(p: &Prepared, value: bitbm25::TextValue) -> bitbm25::Highlights {
+    highlights_of(p, value, false)
+}
+
+/// `marks_of`, with the value's tokens when fragments are cut at them (`cut`).
+fn highlights_of(p: &Prepared, value: bitbm25::TextValue, cut: bool) -> bitbm25::Highlights {
     let total = match value {
         bitbm25::TextValue::One(t) => t.len(),
         bitbm25::TextValue::Many(ts) => ts.iter().map(|t| t.len()).sum(),
     };
-    let h = p.hl.highlights(&p.field.analyzer, p.field.gaps, value).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    crate::mutations::arm_expansion();
+    let (a, g) = (&p.field.analyzer, p.field.gaps);
+    let h = engine(if cut { p.hl.highlights(a, g, value) } else { p.hl.marks(a, g, value) }, total);
     if h.truncated {
         notice_truncated(h.read_bytes, total, "highlighted");
     }
     h
 }
 
+/// The engine's answer for a highlight of a document of `bytes` bytes, or its error raised:
+/// running out of memory as ERROR 53200 naming the highlight and its bytes.
+fn engine<T>(r: std::io::Result<T>, bytes: usize) -> T {
+    r.unwrap_or_else(|e| match e.kind() {
+        std::io::ErrorKind::OutOfMemory => out_of_memory(bytes, &e),
+        _ => crate::diag::raise_engine(e, crate::diag::EngineAt::Other),
+    })
+}
+
+/// ERROR 53200 for a highlight of a document of `bytes` bytes.
+fn out_of_memory(bytes: usize, what: &dyn std::fmt::Display) -> ! {
+    crate::diag::out_of_memory(format!("bitbm25 highlight of a document of {bytes} bytes: {what}"))
+}
+
+/// Room for `extra` more items in `v`, reserved fallibly, for a highlight of `bytes` bytes.
+fn reserve<T>(v: &mut Vec<T>, extra: usize, bytes: usize) {
+    if v.capacity() - v.len() < extra && v.try_reserve(extra).is_err() {
+        out_of_memory(bytes, &format_args!("{extra} more of its {}", std::any::type_name::<T>()))
+    }
+}
+
+/// A copy of `t`, fallibly, for a highlight of `bytes` bytes.
+fn copy(t: &str, bytes: usize) -> String {
+    let mut c = String::new();
+    if c.try_reserve_exact(t.len()).is_err() {
+        out_of_memory(bytes, &format_args!("a copy of {} bytes", t.len()))
+    }
+    c.push_str(t);
+    c
+}
+
 /// `document` with TIN's tags around its merged marks.
 pub(crate) fn tagged(p: &Prepared, document: &str, begin: &str, end: &str) -> String {
     let h = marks_of(p, bitbm25::TextValue::One(document));
-    bitbm25::render_tags(document, &bitbm25::merge_touching(&h.marks), &h.parts, begin, end)
+    let merged = engine(bitbm25::merge_touching(&h.marks), document.len());
+    engine(bitbm25::render_tags(document, &merged, &h.parts, begin, end), document.len())
 }
 
 /// Each element tagged (NULL ones stay NULL), the elements placed as the field places an array.
-pub(crate) fn tagged_array(p: &Prepared, document: &[Option<String>], begin: &str, end: &str) -> Vec<Option<String>> {
-    let present: Vec<&str> = document.iter().flatten().map(String::as_str).collect();
+pub(crate) fn tagged_array(p: &Prepared, document: &[Option<&str>], begin: &str, end: &str) -> Vec<Option<String>> {
+    let total = document.iter().flatten().map(|t| t.len()).sum();
+    let mut present: Vec<&str> = Vec::new();
+    reserve(&mut present, document.len(), total);
+    present.extend(document.iter().flatten());
     let h = marks_of(p, bitbm25::TextValue::Many(&present));
-    let merged = bitbm25::merge_touching(&h.marks);
-    let mut k = 0;
-    document
-        .iter()
-        .map(|e| {
-            e.as_ref().map(|t| {
-                let mine: Vec<bitbm25::Mark> = merged.iter().filter(|m| m.element == k).cloned().collect();
-                k += 1;
-                bitbm25::render_tags(t, &mine, &h.parts, begin, end)
-            })
-        })
-        .collect()
+    let merged = engine(bitbm25::merge_touching(&h.marks), total);
+    let mut out = Vec::new();
+    reserve(&mut out, document.len(), total);
+    // the merged marks are ascending by element: each element's lead those left
+    let (mut k, mut left) = (0, merged.as_slice());
+    for e in document {
+        out.push(e.map(|t| {
+            let (mine, rest) = left.split_at(left.partition_point(|m| m.element == k));
+            (k, left) = (k + 1, rest);
+            engine(bitbm25::render_tags(t, mine, &h.parts, begin, end), total)
+        }));
+    }
+    out
 }
 
 /// `document` with marks in bold (`ESC[1m`, `ESC[22m`), rewrapped first, with `wrap_to > 0`, at
@@ -479,6 +524,7 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
     let h = marks_of(p, bitbm25::TextValue::One(document));
     // TIN's merge of marks that overlap or touch, of their ranges alone (a render needs no parts
     // or terms): one pass
+    let total = document.len();
     let mut marks: Vec<std::ops::Range<usize>> = Vec::new();
     for (n, m) in h.marks.iter().enumerate() {
         if n % 4096 == 0 {
@@ -486,7 +532,10 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
         }
         match marks.last_mut() {
             Some(last) if m.range.start <= last.end => last.end = last.end.max(m.range.end),
-            _ => marks.push(m.range.clone()),
+            _ => {
+                reserve(&mut marks, 1, total);
+                marks.push(m.range.clone())
+            }
         }
     }
     // the whitespace runs that become line breaks
@@ -499,6 +548,7 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
             match (c.is_whitespace(), at) {
                 (false, None) => at = Some(i),
                 (true, Some(s)) => {
+                    reserve(&mut units, 1, total);
                     units.push(s..i);
                     at = None;
                 }
@@ -518,7 +568,10 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
             }
             match joined.last_mut() {
                 Some(last) if marks.get(next).is_some_and(|m| m.start < last.end) => last.end = u.end,
-                _ => joined.push(u),
+                _ => {
+                    reserve(&mut joined, 1, total);
+                    joined.push(u)
+                }
             }
         }
         let chars = |r: std::ops::Range<usize>| document[r].chars().count();
@@ -534,6 +587,7 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
             if let Some(nl) = gap_text.rfind('\n') {
                 line = chars(gap.start + nl + 1..gap.end) + w;
             } else if n > 0 && line + chars(gap.clone()) + w > width && line > 0 {
+                reserve(&mut breaks, 1, total);
                 breaks.push(gap);
                 line = w;
             } else {
@@ -574,12 +628,18 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
             b.end = m.start;
         }
     }
-    let mut out = String::with_capacity(document.len() + marks.len() * 9);
+    // the document, 9 bytes a mark (`ESC[1m`, `ESC[22m`) and a byte a break at most
+    let mut out = String::new();
+    if out.try_reserve_exact(document.len() + marks.len() * 9 + breaks.len()).is_err() {
+        out_of_memory(total, &"its rendering")
+    }
     let mut at = 0;
     // at one byte: a mark's end, then a break, then a mark's start
-    let mut events: Vec<(usize, u8, usize)> = marks.iter().flat_map(|m| [(m.start, 2, m.start), (m.end, 0, m.end)]).collect();
+    let mut events: Vec<(usize, u8, usize)> = Vec::new();
+    reserve(&mut events, 2 * marks.len() + breaks.len(), total);
+    events.extend(marks.iter().flat_map(|m| [(m.start, 2, m.start), (m.end, 0, m.end)]));
     events.extend(breaks.iter().map(|b| (b.start, 1, b.end)));
-    events.sort();
+    events.sort_unstable();
     for (pos, kind, to) in events {
         out.push_str(&document[at..pos]);
         match kind {
@@ -597,7 +657,7 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
 /// the parts, whether the analyzer stopped early, the bytes read and the document's bytes.
 pub(crate) fn info(p: &Prepared, document: &str) -> serde_json::Value {
     let h = marks_of(p, bitbm25::TextValue::One(document));
-    let marks: Vec<serde_json::Value> = bitbm25::merge_touching(&h.marks)
+    let marks: Vec<serde_json::Value> = engine(bitbm25::merge_touching(&h.marks), document.len())
         .iter()
         .map(|m| serde_json::json!([m.range.start, m.range.end, m.parts.iter().map(|&i| h.parts[i as usize].clone()).collect::<Vec<_>>()]))
         .collect();
@@ -612,10 +672,19 @@ pub(crate) fn highlight(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>
     Some(tagged(p, document, begin, end))
 }
 
+/// An array's elements, NULL ones None, reserved fallibly.
+fn elements_of<'b>(document: &'b pgrx::Array<'_, &str>) -> Vec<Option<&'b str>> {
+    let bytes = document.iter().map(|e| e.map_or(0, str::len)).sum();
+    let mut out = Vec::new();
+    reserve(&mut out, document.len(), bytes);
+    out.extend(document.iter());
+    out
+}
+
 pub(crate) fn highlight_array(fcinfo: pg_sys::FunctionCallInfo, document: Option<pgrx::Array<&str>>, begin: Option<&str>, end: Option<&str>, query: Option<&str>, args: AnalysisArgs) -> Option<Vec<Option<String>>> {
     let (document, begin, end) = (document?, begin?, end?);
     let p = standalone(fcinfo, query.unwrap_or_else(|| no_query()), args);
-    let elements: Vec<Option<String>> = document.iter().map(|e| e.map(str::to_string)).collect();
+    let elements = elements_of(&document);
     Some(tagged_array(p, &elements, begin, end))
 }
 
@@ -728,7 +797,7 @@ pub(crate) fn highlight_bound(fcinfo: pg_sys::FunctionCallInfo, document: Option
 pub(crate) fn highlight_bound_array(fcinfo: pg_sys::FunctionCallInfo, document: Option<pgrx::Array<&str>>, begin: Option<&str>, end: Option<&str>, to: Bound, args: AnalysisArgs) -> Option<Vec<Option<String>>> {
     let (document, begin, end) = (document?, begin?, end?);
     let site = bound(fcinfo, to, args);
-    let elements: Vec<Option<String>> = document.iter().map(|e| e.map(str::to_string)).collect();
+    let elements = elements_of(&document);
     Some(tagged_array(site.prepared.as_ref().unwrap(), &elements, begin, end))
 }
 
@@ -785,34 +854,44 @@ fn snippet_site(fcinfo: pg_sys::FunctionCallInfo, query: Option<&str>, bound_to:
 /// Each mark's score (R7): standalone, each term counts as `df = 1`; bound, `1/(1+df)` of the
 /// field's terms over every part, each term looked up once per call site (R31); bound under
 /// row-level security, as standalone (the df would count hidden rows).
-fn scored(site: &mut Site, h: &bitbm25::Highlights) -> Vec<(std::ops::Range<usize>, f32)> {
-    let Some(b) = site.prepared.as_ref().filter(|p| p.uses_df).and_then(|p| p.bound.clone()) else { return bitbm25::mark_scores(h, None) };
-    let mut missing: Vec<String> = h.marks.iter().flat_map(|m| &m.terms).filter(|t| !site.df.contains_key(*t)).cloned().collect();
-    missing.sort();
+fn scored(site: &mut Site, h: &bitbm25::Highlights, total: usize) -> Vec<(std::ops::Range<usize>, f32)> {
+    let Some(b) = site.prepared.as_ref().filter(|p| p.uses_df).and_then(|p| p.bound.clone()) else { return engine(bitbm25::mark_scores(h, None), total) };
+    let mut missing: Vec<String> = Vec::new();
+    for t in h.marks.iter().flat_map(|m| &m.terms).filter(|t| !site.df.contains_key(*t)) {
+        reserve(&mut missing, 1, total);
+        missing.push(copy(t, total));
+    }
+    missing.sort_unstable();
     missing.dedup();
     if !missing.is_empty() && b.field != u16::MAX {
         let rel = crate::am::open_bitbm25_index(b.index);
         let view = crate::view::open_view(&rel);
         let schema = crate::descriptor::engine_schema_of(&view.desc);
-        let leaf = bitbm25::Pred::Leaf { field: b.field, query: bitbm25::Query::Or(missing.iter().map(|t| bitbm25::Query::Term(t.clone())).collect()), weight: bitbm25::Weighting::Bm25 };
+        let mut terms = Vec::new();
+        reserve(&mut terms, missing.len(), total);
+        terms.extend(missing.iter().map(|t| bitbm25::Query::Term(copy(t, total))));
+        let leaf = bitbm25::Pred::Leaf { field: b.field, query: bitbm25::Query::Or(terms), weight: bitbm25::Weighting::Bm25 };
         let st = bitbm25::Search::in_schema(schema, view.all_parts(), leaf).and_then(|s| s.stats()).unwrap_or_else(|e| crate::diag::raise_engine(e, crate::diag::EngineAt::Other));
         let fs = st.fields.get(&b.field);
+        if site.df.try_reserve(missing.len()).is_err() {
+            out_of_memory(total, &"its terms' df")
+        }
         for t in missing {
             let df = fs.and_then(|f| f.df.get(&t)).copied().unwrap_or(0);
             site.df.insert(t, df);
         }
     }
     let df = &site.df;
-    bitbm25::mark_scores(h, Some(&|t: &str| df.get(t).copied().unwrap_or(1)))
+    engine(bitbm25::mark_scores(h, Some(&|t: &str| df.get(t).copied().unwrap_or(1))), total)
 }
 
 /// The fragments of `document` for the site's query: over the prefix the marks were read from.
 fn fragments_of<'d>(site: &mut Site, document: &'d str, max: usize) -> (Vec<bitbm25::Fragment>, &'d str) {
     let p = site.prepared.as_ref().expect("prepared");
-    let h = marks_of(p, bitbm25::TextValue::One(document));
-    let marks = scored(site, &h);
+    let h = highlights_of(p, bitbm25::TextValue::One(document), true);
+    let marks = scored(site, &h, document.len());
     // the highlight's own tokens: the document is analyzed once
-    (bitbm25::fragments(h.tokens.iter().map(|(_, r)| r.clone()), &marks, max), &document[..h.read_bytes])
+    (engine(bitbm25::fragments(h.tokens.iter().map(|(_, r)| r.clone()), &marks, max), document.len()), &document[..h.read_bytes])
 }
 
 /// NULL for text that is empty or only whitespace (pg_search's rule, R9).
@@ -826,7 +905,7 @@ pub(crate) fn snippet(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>, 
     let max = check_max(max.unwrap_or(150));
     let site = snippet_site(fcinfo, query, bound_to);
     let (f, text) = fragments_of(site, document, max);
-    visible(bitbm25::fragment_html(text, bitbm25::best_fragment(&f)?, start, end))
+    visible(engine(bitbm25::fragment_html(text, bitbm25::best_fragment(&f)?, start, end), document.len()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -841,7 +920,11 @@ pub(crate) fn snippets(fcinfo: pg_sys::FunctionCallInfo, document: Option<&str>,
     };
     let site = snippet_site(fcinfo, query, bound_to);
     let (f, text) = fragments_of(site, document, max);
-    Some(bitbm25::top_fragments(&f, limit, offset, by_score).into_iter().filter_map(|f| visible(bitbm25::fragment_html(text, f, start, end))).collect())
+    let top = engine(bitbm25::top_fragments(&f, limit, offset, by_score), document.len());
+    let mut out = Vec::new();
+    reserve(&mut out, top.len(), document.len());
+    out.extend(top.into_iter().filter_map(|f| visible(engine(bitbm25::fragment_html(text, f, start, end), document.len()))));
+    Some(out)
 }
 
 /// `snippet_positions`: every mark (overlapping ones merged, Tantivy's rule) as `{start, end}`
@@ -851,18 +934,24 @@ pub(crate) fn snippet_positions(fcinfo: pg_sys::FunctionCallInfo, document: Opti
     let (limit, offset) = (check_count("limit", limit), check_count("offset", offset).unwrap_or(0));
     let site = snippet_site(fcinfo, query, bound_to);
     let h = marks_of(site.prepared.as_ref().expect("prepared"), bitbm25::TextValue::One(document));
-    let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut picked: Vec<std::ops::Range<usize>> = Vec::new();
     for m in &h.marks {
-        match merged.last_mut() {
+        match picked.last_mut() {
             Some(last) if last.end > m.range.start => last.end = last.end.max(m.range.end),
-            _ => merged.push(m.range.clone()),
+            _ => {
+                reserve(&mut picked, 1, document.len());
+                picked.push(m.range.clone())
+            }
         }
     }
-    let picked: Vec<std::ops::Range<usize>> = merged.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).collect();
+    picked.drain(..offset.min(picked.len()));
+    picked.truncate(limit.unwrap_or(usize::MAX));
     if picked.is_empty() {
         return None;
     }
-    let mut elems: Vec<pg_sys::Datum> = picked.iter().flat_map(|r| [pg_sys::Datum::from(r.start as i32), pg_sys::Datum::from(r.end as i32)]).collect();
+    let mut elems: Vec<pg_sys::Datum> = Vec::new();
+    reserve(&mut elems, 2 * picked.len(), document.len());
+    elems.extend(picked.iter().flat_map(|r| [pg_sys::Datum::from(r.start as i32), pg_sys::Datum::from(r.end as i32)]));
     let (mut dims, mut lbs) = ([picked.len() as i32, 2], [1, 1]);
     // SAFETY: a two-dimensional int4 array of `elems`, palloc'd in the current context.
     unsafe {

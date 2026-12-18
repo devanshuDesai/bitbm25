@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::ops::Range;
 
+use crate::analyzed::{copy_str, reserve, reserve_exact, reserve_map, Reserve};
 use crate::query::{places, Pattern};
 use crate::{Analyzer, Matcher, PositionGaps, Query, Span, TextValue};
 
@@ -226,7 +227,8 @@ pub struct Highlights {
     /// The bytes read, over all elements (the whole value unless `truncated`).
     pub read_bytes: usize,
     /// Each token read: its element and byte range in that element, ascending by position
-    /// (what `fragments` cuts at, so the value is analyzed once).
+    /// (what `fragments` cuts at, so the value is analyzed once). Empty from
+    /// `Highlighter::marks`.
     pub tokens: Vec<(u32, Range<usize>)>,
 }
 
@@ -263,21 +265,44 @@ impl Highlighter {
         Ok(Highlighter { queries: qs.to_vec(), matchers: qs.iter().map(Query::matcher).collect::<io::Result<_>>()? })
     }
 
-    /// `highlights` of one value.
+    /// `highlights` of one value. Every buffer that grows with the value is reserved fallibly:
+    /// a refusal is `OutOfMemory`, never an abort.
     pub fn highlights(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue) -> io::Result<Highlights> {
+        self.highlights_of(analyzer, gaps, value, true)
+    }
+
+    /// `highlights` without `tokens` (left empty): for a caller that cuts no fragments.
+    pub fn marks(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue) -> io::Result<Highlights> {
+        self.highlights_of(analyzer, gaps, value, false)
+    }
+
+    fn highlights_of(&self, analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, with_tokens: bool) -> io::Result<Highlights> {
+        let _pass = pass();
         let read = place(analyzer, gaps, value)?;
-        // the matchers read the tokens just placed: `try_field_tokens` of the elements read
-        let terms = crate::query::Row::of(read.toks.iter().map(|t| (t.term.as_str(), t.pos)));
-        let matched = self.matchers.iter().any(|m| m.matches_row(&terms));
-        let row = Row::of(&read.toks);
-        let mut w = Walk { row: &row, parts: Vec::new(), raw: Vec::new(), mark: matched };
-        for q in &self.queries {
-            w.query(q);
+        let (marks, parts) = {
+            let names = read.names()?;
+            // the matchers read the tokens just placed: `try_field_tokens` of the elements read
+            let matched = {
+                let terms = crate::query::Row::of_numbered(&names, read.toks.iter().map(|t| (t.term, t.pos)))?;
+                self.matchers.iter().any(|m| m.matches_row(&terms))
+            };
+            // a row that doesn't match marks nothing: its parts are numbered, no token looked up
+            let row = Row::of(&read.toks, &names, &read.terms, matched)?;
+            let mut w = Walk { row: &row, parts: Vec::new(), raw: Vec::new(), held: Vec::new(), mark: matched };
+            for q in &self.queries {
+                w.query(q)?;
+            }
+            (w.finish()?, w.parts)
+        };
+        let Read { toks, terms, truncated, read_bytes } = read;
+        drop(terms);
+        // a buffer of its own, not the placed tokens' (whose elements are larger)
+        let mut tokens = Vec::new();
+        if with_tokens {
+            reserve_exact(&mut tokens, toks.len(), Reserve::Tokens)?;
+            tokens.extend(toks.iter().map(|t| (t.element, t.range.clone())));
         }
-        let (marks, parts) = (w.finish(), w.parts);
-        drop((terms, row));
-        let tokens = read.toks.into_iter().map(|t| (t.element, t.range)).collect();
-        Ok(Highlights { marks, parts, truncated: read.truncated, read_bytes: read.read_bytes, tokens })
+        Ok(Highlights { marks, parts, truncated, read_bytes, tokens })
     }
 }
 
@@ -285,8 +310,10 @@ impl Highlighter {
 /// become one, their parts united (ascending) and their terms too (each term as many times as
 /// the mark holding it most often has it). `marks` ascending by element and start. Linear: the
 /// merged mark's count of each term is kept as it grows.
-pub fn merge_touching(marks: &[Mark]) -> Vec<Mark> {
-    let mut out: Vec<Mark> = Vec::with_capacity(marks.len());
+pub fn merge_touching(marks: &[Mark]) -> io::Result<Vec<Mark>> {
+    let _pass = pass();
+    let mut out: Vec<Mark> = Vec::new();
+    reserve_exact(&mut out, marks.len(), Reserve::Marks)?;
     // the merged mark's count of each term, from its first merge on (until then `first`, the
     // mark that opened it, holds its terms); the count of each term of the mark merged into it
     let (mut have, mut want): (HashMap<&str, usize>, HashMap<&str, usize>) = (HashMap::new(), HashMap::new());
@@ -295,89 +322,172 @@ pub fn merge_touching(marks: &[Mark]) -> Vec<Mark> {
         match out.last_mut() {
             Some(last) if last.element == m.element && m.range.start <= last.range.end => {
                 last.range.end = last.range.end.max(m.range.end);
-                last.parts.extend(&m.parts);
+                extend(&mut last.parts, &m.parts, Reserve::Marks)?;
                 last.parts.sort_unstable();
                 last.parts.dedup();
                 if let Some(f) = first.take() {
                     have.clear();
-                    marks[f].terms.iter().for_each(|t| *have.entry(t.as_str()).or_default() += 1);
+                    for t in &marks[f].terms {
+                        *count(&mut have, t)? += 1;
+                    }
                 }
                 want.clear();
                 for t in &m.terms {
-                    let n = want.entry(t.as_str()).or_default();
+                    let n = count(&mut want, t)?;
                     *n += 1;
-                    let h = have.entry(t.as_str()).or_default();
-                    if *n > *h {
-                        *h = *n;
-                        last.terms.push(t.clone());
+                    let n = *n;
+                    let h = count(&mut have, t)?;
+                    if n > *h {
+                        *h = n;
+                        room(&mut last.terms, Reserve::Marks)?;
+                        last.terms.push(copy_str(t, Reserve::Marks)?);
                     }
                 }
             }
             _ => {
                 first = Some(i);
-                out.push(m.clone());
+                out.push(copy_mark(m)?);
             }
         }
     }
-    out
+    Ok(out)
+}
+
+/// `t`'s count in `m`, its entry made when new (the map's room reserved fallibly).
+fn count<'t, 'm>(m: &'m mut HashMap<&'t str, usize>, t: &'t str) -> io::Result<&'m mut usize> {
+    if m.len() == m.capacity() && !m.contains_key(t) {
+        reserve_map(m, 1, Reserve::Marks)?;
+    }
+    Ok(m.entry(t).or_default())
+}
+
+/// A copy of `m`, fallibly.
+fn copy_mark(m: &Mark) -> io::Result<Mark> {
+    let mut parts = Vec::new();
+    extend(&mut parts, &m.parts, Reserve::Marks)?;
+    let mut terms = Vec::new();
+    reserve_exact(&mut terms, m.terms.len(), Reserve::Marks)?;
+    for t in &m.terms {
+        terms.push(copy_str(t, Reserve::Marks)?);
+    }
+    Ok(Mark { element: m.element, range: m.range.clone(), parts, terms })
 }
 
 /// `text` (one element) with `begin` and `end` around each of `marks` (merged, ascending, as
 /// `merge_touching` gives them). In `begin`, `$QUERY_PART` becomes the mark's parts' texts
 /// (`parts`), each HTML-escaped (`&`, `<`, `>`, `"`, `'`, as `encode_minimal`), space-separated
 /// in part order, and `$QUERY_LABEL` their labels. The text itself is not escaped (TIN).
-pub fn render_tags(text: &str, marks: &[Mark], parts: &[String], begin: &str, end: &str) -> String {
-    let mut out = String::with_capacity(text.len() + marks.len() * (begin.len() + end.len()));
+pub fn render_tags(text: &str, marks: &[Mark], parts: &[String], begin: &str, end: &str) -> io::Result<String> {
+    let _pass = pass();
+    let mut out = String::new();
+    crate::analyzed::reservation(Reserve::Render)?;
+    out.try_reserve_exact(text.len() + marks.len() * (begin.len() + end.len())).map_err(|_| crate::analyzed::out_of_memory(Reserve::Render))?;
     let mut at = 0;
     for m in marks {
         if m.range.start < at || m.range.end > text.len() {
             continue; // not one of `text`'s merged marks
         }
-        out.push_str(&text[at..m.range.start]);
-        fill(&mut out, begin, m, parts);
-        out.push_str(&text[m.range.clone()]);
-        out.push_str(end);
+        put(&mut out, &text[at..m.range.start])?;
+        fill(&mut out, begin, m, parts)?;
+        put(&mut out, &text[m.range.clone()])?;
+        put(&mut out, end)?;
         at = m.range.end;
     }
-    out.push_str(&text[at..]);
-    out
+    put(&mut out, &text[at..])?;
+    Ok(out)
 }
 
 /// `tag` with its placeholders filled for mark `m`, in one pass (a part's text can't add one).
-fn fill(out: &mut String, tag: &str, m: &Mark, parts: &[String]) {
+fn fill(out: &mut String, tag: &str, m: &Mark, parts: &[String]) -> io::Result<()> {
     let mut rest = tag;
     while let Some(i) = rest.find('$') {
-        out.push_str(&rest[..i]);
+        put(out, &rest[..i])?;
         let after = &rest[i..];
         let texts = || m.parts.iter().filter_map(|&p| parts.get(p as usize));
         if let Some(r) = after.strip_prefix("$QUERY_PART") {
-            out.push_str(&texts().map(|t| html_escape(t)).collect::<Vec<_>>().join(" "));
+            for (k, t) in texts().enumerate() {
+                if k > 0 {
+                    put(out, " ")?;
+                }
+                escape_into(out, t)?;
+            }
             rest = r;
         } else if let Some(r) = after.strip_prefix("$QUERY_LABEL") {
-            out.push_str(&texts().map(|t| crate::explain::label(t)).collect::<Vec<_>>().join(" "));
+            for (k, t) in texts().enumerate() {
+                if k > 0 {
+                    put(out, " ")?;
+                }
+                put(out, &crate::explain::label(t))?;
+            }
             rest = r;
         } else {
-            out.push('$');
+            put(out, "$")?;
             rest = &after[1..];
         }
     }
-    out.push_str(rest);
+    put(out, rest)
 }
 
-/// htmlescape 0.3.1's `encode_minimal`, which Tantivy's snippets use: the five entities.
-pub(crate) fn html_escape(t: &str) -> String {
-    let mut out = String::with_capacity(t.len());
-    for c in t.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#x27;"),
-            c => out.push(c),
-        }
+/// htmlescape 0.3.1's `encode_minimal` of `t`, which Tantivy's snippets use (the five
+/// entities), appended to `out`.
+fn escape_into(out: &mut String, mut t: &str) -> io::Result<()> {
+    while let Some(i) = t.find(['&', '<', '>', '"', '\'']) {
+        put(out, &t[..i])?;
+        put(out, match t.as_bytes()[i] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => "&#x27;",
+        })?;
+        t = &t[i + 1..];
     }
-    out
+    put(out, t)
+}
+
+/// The reservation hook's highlight pass, for the length of a call (tests).
+#[cfg(feature = "fail_reservation")]
+fn pass() -> crate::oracle::Pass {
+    crate::oracle::Pass::enter(crate::oracle::PASS_HIGHLIGHT)
+}
+
+/// Without the hook: nothing to enter.
+#[cfg(not(feature = "fail_reservation"))]
+struct NoPass;
+
+#[cfg(not(feature = "fail_reservation"))]
+fn pass() -> NoPass {
+    NoPass
+}
+
+/// Room for one more item in `v`, reserved fallibly when it is full (amortized growth).
+#[inline]
+fn room<T>(v: &mut Vec<T>, site: Reserve) -> io::Result<()> {
+    if v.len() == v.capacity() {
+        reserve(v, 1, site)?;
+    }
+    Ok(())
+}
+
+/// `xs` appended to `v`, the room reserved fallibly when it lacks it.
+#[inline]
+fn extend<T: Copy>(v: &mut Vec<T>, xs: &[T], site: Reserve) -> io::Result<()> {
+    if v.capacity() - v.len() < xs.len() {
+        reserve(v, xs.len(), site)?;
+    }
+    v.extend_from_slice(xs);
+    Ok(())
+}
+
+/// `s` appended to `out`, the room reserved fallibly when it lacks it.
+#[inline]
+fn put(out: &mut String, s: &str) -> io::Result<()> {
+    if out.capacity() - out.len() < s.len() {
+        crate::analyzed::reservation(Reserve::Render)?;
+        out.try_reserve(s.len()).map_err(|_| crate::analyzed::out_of_memory(Reserve::Render))?;
+    }
+    out.push_str(s);
+    Ok(())
 }
 
 // ---- Tantivy's fragments (pg_search's snippets) over the marks ----
@@ -393,9 +503,13 @@ pub struct Fragment {
 
 /// Each mark's range and score (ruling R7): `Σ 1/(1+df(t))` over its terms, in `f32` as
 /// Tantivy's `terms_text` weights; `df` None (a standalone call) counts each term as `df = 1`.
-pub fn mark_scores(h: &Highlights, df: Option<&dyn Fn(&str) -> u64>) -> Vec<(Range<usize>, f32)> {
+pub fn mark_scores(h: &Highlights, df: Option<&dyn Fn(&str) -> u64>) -> io::Result<Vec<(Range<usize>, f32)>> {
+    let _pass = pass();
     let weight = |t: &str| 1.0 / (1.0 + df.map_or(1, |df| df(t)) as f32);
-    h.marks.iter().map(|m| (m.range.clone(), m.terms.iter().map(|t| weight(t)).sum())).collect()
+    let mut out = Vec::new();
+    reserve_exact(&mut out, h.marks.len(), Reserve::Tokens)?;
+    out.extend(h.marks.iter().map(|m| (m.range.clone(), m.terms.iter().map(|t| weight(t)).sum())));
+    Ok(out)
 }
 
 /// Tantivy's `FragmentAccumulator` in bytes over one event per mark (its score) and one per
@@ -405,53 +519,77 @@ pub fn mark_scores(h: &Highlights, df: Option<&dyn Fn(&str) -> u64>) -> Vec<(Ran
 /// (`end − start > max_bytes`), a fragment ends at the largest end it took, and one is kept when
 /// its score is above 0, its marks merged where they overlap (`last.end > start`), scores
 /// summed.
-pub fn fragments(tokens: impl IntoIterator<Item = Range<usize>>, marks: &[(Range<usize>, f32)], max_bytes: usize) -> Vec<Fragment> {
-    let mut sorted: Vec<&(Range<usize>, f32)> = marks.iter().collect();
-    sorted.sort_by_key(|(r, _)| (r.start, r.end));
-    let mut events: Vec<(usize, usize, Option<f32>)> = sorted.iter().map(|(r, s)| (r.start, r.end, Some(*s))).collect();
+pub fn fragments(tokens: impl IntoIterator<Item = Range<usize>>, marks: &[(Range<usize>, f32)], max_bytes: usize) -> io::Result<Vec<Fragment>> {
+    let _pass = pass();
+    let mut sorted: Vec<&(Range<usize>, f32)> = Vec::new();
+    reserve_exact(&mut sorted, marks.len(), Reserve::Tokens)?;
+    sorted.extend(marks);
+    // in place, equal ones in their order (a stable sort's order, without its buffer)
+    sorted.sort_unstable_by_key(|m| (m.0.start, m.0.end, std::ptr::from_ref(*m) as usize));
     // a token is an event of its own unless it overlaps a mark: some mark starting before the
     // token ends ends after it starts (the largest end among the marks starting before it)
-    let reach: Vec<usize> = sorted.iter().scan(0, |m, (r, _)| {
+    let mut reach = Vec::new();
+    reserve_exact(&mut reach, sorted.len(), Reserve::Tokens)?;
+    reach.extend(sorted.iter().scan(0, |m, (r, _)| {
         *m = r.end.max(*m);
         Some(*m)
-    }).collect();
+    }));
+    let mut lone: Vec<Range<usize>> = Vec::new();
     for t in tokens {
         let k = sorted.partition_point(|(r, _)| r.start < t.end);
         if !t.is_empty() && (k == 0 || reach[k - 1] <= t.start) {
-            events.push((t.start, t.end, None));
+            room(&mut lone, Reserve::Tokens)?;
+            lone.push(t);
         }
     }
-    events.sort_by_key(|e| (e.0, e.1));
+    drop(reach);
+    // equal ones are equal: in place
+    lone.sort_unstable_by_key(|t| (t.start, t.end));
+    // the events in `(start, end)` order, a mark before a token at equal ones (a stable sort of
+    // the marks, then the tokens, would give that order)
+    let (mut at_mark, mut at_token) = (sorted.iter().peekable(), lone.iter().peekable());
+    let events = std::iter::from_fn(|| match (at_mark.peek(), at_token.peek()) {
+        (Some(m), Some(t)) if (t.start, t.end) < (m.0.start, m.0.end) => at_token.next().map(|t| (t.start, t.end, None)),
+        (Some(_), _) => at_mark.next().map(|m| (m.0.start, m.0.end, Some(m.1))),
+        (None, _) => at_token.next().map(|t| (t.start, t.end, None)),
+    });
     let (mut start, mut stop, mut marked) = (0usize, 0usize, Vec::<(Range<usize>, f32)>::new());
     let mut out = Vec::new();
-    let keep = |start: usize, stop: usize, mut marked: Vec<(Range<usize>, f32)>, out: &mut Vec<Fragment>| {
-        if marked.iter().map(|(_, s)| s).sum::<f32>() > 0.0 {
-            marked.sort_by_key(|(r, _)| (r.start, r.end));
-            let mut merged: Vec<(Range<usize>, f32)> = Vec::with_capacity(marked.len());
-            for (r, s) in marked {
-                match merged.last_mut() {
-                    Some((last, ls)) if last.end > r.start => {
-                        last.end = last.end.max(r.end);
-                        *ls += s;
-                    }
-                    _ => merged.push((r, s)),
-                }
-            }
-            out.push(Fragment { range: start..stop, score: merged.iter().map(|(_, s)| s).sum(), marks: merged });
-        }
-    };
     for (from, to, score) in events {
         if to - start > max_bytes {
-            keep(start, stop, std::mem::take(&mut marked), &mut out);
+            keep(start, stop, std::mem::take(&mut marked), &mut out)?;
             (start, stop) = (from, from);
         }
         stop = stop.max(to);
         if let Some(s) = score {
+            room(&mut marked, Reserve::Tokens)?;
             marked.push((from..to, s));
         }
     }
-    keep(start, stop, marked, &mut out);
-    out
+    keep(start, stop, marked, &mut out)?;
+    Ok(out)
+}
+
+/// The fragment `start..stop` of the marks `marked` (in event order: ascending by start and
+/// end), kept when its score is above 0, its marks merged where they overlap
+/// (`last.end > start`), scores summed.
+fn keep(start: usize, stop: usize, marked: Vec<(Range<usize>, f32)>, out: &mut Vec<Fragment>) -> io::Result<()> {
+    if marked.iter().map(|(_, s)| s).sum::<f32>() > 0.0 {
+        let mut merged: Vec<(Range<usize>, f32)> = Vec::new();
+        reserve_exact(&mut merged, marked.len(), Reserve::Tokens)?;
+        for (r, s) in marked {
+            match merged.last_mut() {
+                Some((last, ls)) if last.end > r.start => {
+                    last.end = last.end.max(r.end);
+                    *ls += s;
+                }
+                _ => merged.push((r, s)),
+            }
+        }
+        room(out, Reserve::Tokens)?;
+        out.push(Fragment { range: start..stop, score: merged.iter().map(|(_, s)| s).sum(), marks: merged });
+    }
+    Ok(())
 }
 
 /// The highest score; of equal ones the smaller `(start, end)` (Tantivy's
@@ -465,34 +603,47 @@ pub fn best_fragment(f: &[Fragment]) -> Option<&Fragment> {
 
 /// Best first (`by_score`, ties to the earlier start) or in text order, then `offset` skipped,
 /// then at most `limit` kept, all when `limit` is 0 (Tantivy's `select_top_fragments`).
-pub fn top_fragments(f: &[Fragment], limit: usize, offset: usize, by_score: bool) -> Vec<&Fragment> {
-    let mut all: Vec<&Fragment> = f.iter().collect();
+pub fn top_fragments(f: &[Fragment], limit: usize, offset: usize, by_score: bool) -> io::Result<Vec<&Fragment>> {
+    let _pass = pass();
+    let mut all: Vec<&Fragment> = Vec::new();
+    reserve_exact(&mut all, f.len(), Reserve::Tokens)?;
+    all.extend(f);
+    // in place, equal ones in their order (a stable sort's order, without its buffer)
+    let order = |a: &&Fragment| std::ptr::from_ref(*a) as usize;
     if by_score {
-        all.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then(a.range.start.cmp(&b.range.start)));
+        all.sort_unstable_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then(a.range.start.cmp(&b.range.start)).then(order(a).cmp(&order(b))));
     } else {
-        all.sort_by_key(|f| f.range.start);
+        all.sort_unstable_by_key(|f| (f.range.start, order(f)));
     }
-    all.into_iter().skip(offset).take(if limit > 0 { limit } else { usize::MAX }).collect()
+    all.drain(..offset.min(all.len()));
+    if limit > 0 {
+        all.truncate(limit);
+    }
+    Ok(all)
 }
 
 /// Tantivy's `Snippet::to_html`: the fragment's text HTML-escaped (`encode_minimal`'s five
 /// entities, R8), `start` and `end` around each mark; marks that only touch stay two.
-pub fn fragment_html(text: &str, f: &Fragment, start: &str, end: &str) -> String {
+pub fn fragment_html(text: &str, f: &Fragment, start: &str, end: &str) -> io::Result<String> {
+    let _pass = pass();
     let mut out = String::new();
     let mut at = f.range.start;
     for (r, _) in &f.marks {
-        out.push_str(&html_escape(&text[at..r.start]));
-        out.extend([start, &html_escape(&text[r.clone()]), end]);
+        escape_into(&mut out, &text[at..r.start])?;
+        put(&mut out, start)?;
+        escape_into(&mut out, &text[r.clone()])?;
+        put(&mut out, end)?;
         at = r.end;
     }
-    out.push_str(&html_escape(&text[at..f.range.end]));
-    out
+    escape_into(&mut out, &text[at..f.range.end])?;
+    Ok(out)
 }
 
-/// A token as the index places it, and where its bytes are: `range` in element `element`.
+/// A token as the index places it, and where its bytes are: `range` in element `element`; its
+/// term by number (`Read::terms`).
 #[derive(Clone, Debug)]
 struct Placed {
-    term: String,
+    term: u32,
     pos: u32,
     element: u32,
     range: Range<usize>,
@@ -502,37 +653,82 @@ struct Placed {
 struct Read {
     /// Ascending by position (the index's order).
     toks: Vec<Placed>,
+    /// Each distinct term, and its number.
+    terms: HashMap<Box<str>, u32>,
     truncated: bool,
     read_bytes: usize,
+}
+
+impl Read {
+    /// The terms by number.
+    fn names(&self) -> io::Result<Vec<&str>> {
+        let mut names = Vec::new();
+        reserve_exact(&mut names, self.terms.len(), Reserve::Terms)?;
+        names.resize(self.terms.len(), "");
+        for (t, &k) in &self.terms {
+            names[k as usize] = t;
+        }
+        Ok(names)
+    }
 }
 
 /// `analyzer::try_place` with byte ranges (ruling R5: `placement_equals_field_tokens` pins it to
 /// `try_field_tokens`). A stacking analyzer reads at most `STACKED_TOKENS / stack_width()` bytes,
 /// as `words` does, shared by the elements in order (R19).
 fn place(a: &Analyzer, gaps: PositionGaps, value: TextValue) -> io::Result<Read> {
-    let (elements, truncated, read_bytes) = read_elements(a, value);
-    let mut toks = Vec::new();
-    place_each(a, gaps, &elements, |term, pos, element, range| toks.push(Placed { term: term.to_string(), pos, element, range }))?;
-    Ok(Read { toks, truncated, read_bytes })
+    let (elements, truncated, read_bytes) = read_elements(a, value)?;
+    let (mut toks, mut terms) = (Vec::new(), HashMap::new());
+    // the first refusal; the analysis runs on to its end storing nothing (it can't be stopped)
+    let mut refused = Ok(());
+    place_each(a, gaps, &elements, |term, pos, element, range| {
+        if refused.is_ok() {
+            refused = add(&mut toks, &mut terms, term, pos, element, range);
+        }
+    })?;
+    refused?;
+    Ok(Read { toks, terms, truncated, read_bytes })
+}
+
+/// A placed token added, its term numbered (a new one copied); every buffer grown fallibly.
+fn add(toks: &mut Vec<Placed>, terms: &mut HashMap<Box<str>, u32>, term: &str, pos: u32, element: u32, range: Range<usize>) -> io::Result<()> {
+    let term = match terms.get(term) {
+        Some(&k) => k,
+        None => {
+            if terms.len() == terms.capacity() {
+                reserve_map(terms, 1, Reserve::Terms)?;
+            }
+            let k = terms.len() as u32;
+            terms.insert(copy_str(term, Reserve::Terms)?.into_boxed_str(), k);
+            k
+        }
+    };
+    room(toks, Reserve::Placed)?;
+    toks.push(Placed { term, pos, element, range });
+    Ok(())
 }
 
 /// Each element of `value` as highlights read it: whole, unless the analyzer stacks tokens, when
 /// the elements share `STACKED_TOKENS / stack_width()` bytes in order (each cut on a character
 /// boundary; empty once they are spent). Also whether that cut anything, and the bytes read.
-fn read_elements<'v>(a: &Analyzer, value: TextValue<'v>) -> (Vec<&'v str>, bool, usize) {
-    let all: Vec<&'v str> = match value {
-        TextValue::One(t) => vec![t],
-        TextValue::Many(ts) => ts.to_vec(),
+fn read_elements<'v>(a: &Analyzer, value: TextValue<'v>) -> io::Result<(Vec<&'v str>, bool, usize)> {
+    let one;
+    let all: &[&'v str] = match value {
+        TextValue::One(t) => {
+            one = [t];
+            &one
+        }
+        TextValue::Many(ts) => ts,
     };
     let mut budget = if a.stacks() { STACKED_TOKENS / a.stack_width() } else { usize::MAX };
-    let (mut elements, mut read_bytes, mut total) = (Vec::with_capacity(all.len()), 0, 0);
-    for t in all {
+    let (mut elements, mut read_bytes, mut total) = (Vec::new(), 0, 0);
+    reserve_exact(&mut elements, all.len(), Reserve::Placed)?;
+    for &t in all {
         let p = prefix(t, budget);
         budget -= p.len();
         (read_bytes, total) = (read_bytes + p.len(), total + t.len());
         elements.push(p);
     }
-    (elements, read_bytes < total, read_bytes)
+    Ok((elements, read_bytes < total, read_bytes))
 }
 
 /// Calls `f` with each token of `value` as the index places it (`try_field_tokens`: positions
@@ -541,7 +737,7 @@ fn read_elements<'v>(a: &Analyzer, value: TextValue<'v>) -> (Vec<&'v str>, bool,
 /// so the tokens are bounded whatever the text). Returns whether the cap cut the value, and the
 /// bytes read; `row-positions-over-limit` where the positions pass the builder's limit (I21).
 pub fn placed_tokens(a: &Analyzer, gaps: PositionGaps, value: TextValue, f: impl FnMut(&str, u32, u32, Range<usize>)) -> io::Result<(bool, usize)> {
-    let (elements, truncated, read_bytes) = read_elements(a, value);
+    let (elements, truncated, read_bytes) = read_elements(a, value)?;
     place_each(a, gaps, &elements, f)?;
     Ok((truncated, read_bytes))
 }
@@ -554,8 +750,11 @@ fn place_each(a: &Analyzer, gaps: PositionGaps, elements: &[&str], f: impl FnMut
 /// A row's tokens indexed for marking.
 struct Row<'a> {
     toks: &'a [Placed],
-    /// The tokens of each term, ascending.
-    at: HashMap<&'a str, Vec<usize>>,
+    /// The terms by number, and their numbers.
+    names: &'a [&'a str],
+    terms: &'a HashMap<Box<str>, u32>,
+    /// The tokens of each term, by its number, ascending; none in a row that marks nothing.
+    at: Vec<Vec<u32>>,
     /// Terms (tokens) in the row, and the position extent (past the last position, or the
     /// length if that is more), as the index and `Matcher` count them.
     len: u32,
@@ -563,34 +762,64 @@ struct Row<'a> {
 }
 
 impl<'a> Row<'a> {
-    fn of(toks: &'a [Placed]) -> Row<'a> {
-        let mut at: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (i, t) in toks.iter().enumerate() {
-            at.entry(t.term.as_str()).or_default().push(i);
+    /// `toks` indexed by term, each term's list sized exactly, when the row marks (`mark`).
+    fn of(toks: &'a [Placed], names: &'a [&'a str], terms: &'a HashMap<Box<str>, u32>, mark: bool) -> io::Result<Row<'a>> {
+        let mut at = Vec::new();
+        if mark {
+            let mut count: Vec<u32> = Vec::new();
+            reserve_exact(&mut count, names.len(), Reserve::Rows)?;
+            count.resize(names.len(), 0);
+            for t in toks {
+                count[t.term as usize] += 1;
+            }
+            reserve_exact(&mut at, names.len(), Reserve::Rows)?;
+            for &n in &count {
+                let mut v = Vec::new();
+                reserve_exact(&mut v, n as usize, Reserve::Rows)?;
+                at.push(v);
+            }
+            for (i, t) in toks.iter().enumerate() {
+                at[t.term as usize].push(i as u32);
+            }
         }
         let len = toks.len() as u32;
-        Row { toks, at, len, extent: toks.last().map_or(0, |t| t.pos + 1).max(len) }
+        Ok(Row { toks, names, terms, at, len, extent: toks.last().map_or(0, |t| t.pos + 1).max(len) })
+    }
+
+    /// The tokens of term `t`, ascending.
+    fn term_tokens(&self, t: &str) -> &[u32] {
+        self.terms.get(t).and_then(|&k| self.at.get(k as usize)).map_or(&[], Vec::as_slice)
     }
 
     /// The tokens a span slot's query matches (a term, a pattern, an OR of them, unscored or
     /// boosted), appended to `out` unsorted.
-    fn slot_tokens(&self, q: &Query, out: &mut Vec<usize>) {
+    fn slot_tokens(&self, q: &Query, out: &mut Vec<u32>) -> io::Result<()> {
         match q {
-            Query::Term(t) => out.extend(self.at.get(t.as_str()).into_iter().flatten()),
-            Query::Or(qs) => qs.iter().for_each(|q| self.slot_tokens(q, out)),
-            Query::Unscored { inner, .. } | Query::Boost(inner, _) => self.slot_tokens(inner, out),
-            Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } => self.pattern_tokens(q, out),
+            Query::Term(t) => extend(out, self.term_tokens(t), Reserve::Slots)?,
+            Query::Or(qs) => {
+                for q in qs {
+                    self.slot_tokens(q, out)?;
+                }
+            }
+            Query::Unscored { inner, .. } | Query::Boost(inner, _) => self.slot_tokens(inner, out)?,
+            Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } => self.pattern_tokens(q, out)?,
             // not slot queries (QL never puts them in a slot; a span lowers AT LEAST to an OR of spans)
             Query::And(_) | Query::Not(_) | Query::Phrase(_) | Query::Span(_) | Query::All | Query::AnyTerm | Query::AtLeast { .. } => {}
         }
+        Ok(())
     }
 
     /// The tokens whose term pattern node `q` matches, appended to `out`.
-    fn pattern_tokens(&self, q: &Query, out: &mut Vec<usize>) {
+    fn pattern_tokens(&self, q: &Query, out: &mut Vec<u32>) -> io::Result<()> {
         // the matcher built every pattern of the query, so this one builds
         if let Ok(Some(mut m)) = q.pattern() {
-            self.at.iter().filter(|(t, _)| m.matches(t.as_bytes())).for_each(|(_, ts)| out.extend(ts));
+            for (t, ts) in self.names.iter().zip(&self.at) {
+                if m.matches(t.as_bytes()) {
+                    extend(out, ts, Reserve::Slots)?;
+                }
+            }
         }
+        Ok(())
     }
 }
 
@@ -599,18 +828,19 @@ impl<'a> Row<'a> {
 #[cfg(test)]
 fn slot_positions(q: &Query, row: &Row, out: &mut Vec<u32>) {
     let mut ts = Vec::new();
-    row.slot_tokens(q, &mut ts);
-    out.extend(ts.iter().map(|&i| row.toks[i].pos));
+    row.slot_tokens(q, &mut ts).unwrap();
+    out.extend(ts.iter().map(|&i| row.toks[i as usize].pos));
     out.sort_unstable();
     out.dedup();
 }
 
-/// A mark before parts are joined: one part, and the tokens it holds that a part matched.
+/// A mark before parts are joined: one part, and the tokens it holds that a part matched (a
+/// stretch of `Walk::held`).
 struct RawMark {
     element: u32,
     range: Range<usize>,
     part: u32,
-    toks: Vec<usize>,
+    toks: Range<usize>,
 }
 
 /// The query walk: numbers the parts and, in a matching row (`mark`), collects their marks.
@@ -618,6 +848,8 @@ struct Walk<'r> {
     row: &'r Row<'r>,
     parts: Vec<String>,
     raw: Vec<RawMark>,
+    /// The tokens of each raw mark, one mark's after another's.
+    held: Vec<u32>,
     mark: bool,
 }
 
@@ -633,96 +865,105 @@ impl Walk<'_> {
     }
 
     /// One mark per token, for a term or pattern part.
-    fn tokens(&mut self, part: u32, toks: &[usize]) {
+    fn tokens(&mut self, part: u32, toks: &[u32]) -> io::Result<()> {
         for &i in toks {
-            let t = &self.row.toks[i];
+            let t = &self.row.toks[i as usize];
             if !t.range.is_empty() {
-                self.raw.push(RawMark { element: t.element, range: t.range.clone(), part, toks: vec![i] });
+                room(&mut self.held, Reserve::Marks)?;
+                self.held.push(i);
+                room(&mut self.raw, Reserve::Marks)?;
+                self.raw.push(RawMark { element: t.element, range: t.range.clone(), part, toks: self.held.len() - 1..self.held.len() });
             }
         }
+        Ok(())
     }
 
-    fn query(&mut self, q: &Query) {
+    fn query(&mut self, q: &Query) -> io::Result<()> {
+        let row = self.row;
         match q {
             Query::Term(t) => {
                 let p = self.part(t.clone());
                 if self.mark {
-                    let toks = self.row.at.get(t.as_str()).cloned().unwrap_or_default();
-                    self.tokens(p, &toks);
+                    self.tokens(p, row.term_tokens(t))?;
                 }
             }
             Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } => {
                 let p = self.part(crate::explain::render(q));
                 if self.mark {
                     let mut toks = Vec::new();
-                    self.row.pattern_tokens(q, &mut toks);
-                    self.tokens(p, &toks);
+                    row.pattern_tokens(q, &mut toks)?;
+                    self.tokens(p, &toks)?;
                 }
             }
-            Query::Unscored { inner, .. } | Query::Boost(inner, _) => self.query(inner),
+            Query::Unscored { inner, .. } | Query::Boost(inner, _) => self.query(inner)?,
             Query::Or(qs) if crate::explain::fuzzy_literal(qs).is_some() => {
                 // QL's `t~N`: one part, marking `t` and its expansions
                 let p = self.part(crate::explain::render(q));
                 if self.mark {
                     let mut toks = Vec::new();
-                    self.row.slot_tokens(q, &mut toks);
-                    self.tokens(p, &toks);
+                    row.slot_tokens(q, &mut toks)?;
+                    self.tokens(p, &toks)?;
                 }
             }
             // an AT LEAST marks as an OR: every kid (Lead's rule)
-            Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => qs.iter().for_each(|q| self.query(q)),
+            Query::And(qs) | Query::Or(qs) | Query::AtLeast { kids: qs, .. } => {
+                for q in qs {
+                    self.query(q)?;
+                }
+            }
             Query::Not(_) | Query::All | Query::AnyTerm => {}
             Query::Phrase(ws) => {
                 let p = self.part(crate::explain::render(q));
                 let s = phrase_span(ws);
                 if self.mark && !ws.is_empty() {
-                    self.span(&s, &s, p);
+                    self.span(&s, &s, p)?;
                 }
             }
             Query::Span(s) => {
                 let p = self.part(crate::explain::render(q));
                 if self.mark {
-                    self.span(s, s, p);
+                    self.span(s, s, p)?;
                 }
             }
         }
+        Ok(())
     }
 
     /// Lead's `collect_span_marks`: the marks of span `node` under the participating span `part`.
-    fn span(&mut self, node: &Span, part: &Span, label: u32) {
+    fn span(&mut self, node: &Span, part: &Span, label: u32) -> io::Result<()> {
         let witness = |w: fn(Box<Span>, Box<Span>) -> Span, other: &Span| w(Box::new(other.clone()), Box::new(part.clone()));
         match node {
             Span::Before(a, b) => {
-                self.span(a, part, label);
-                self.span(b, &witness(Span::After, b), label);
+                self.span(a, part, label)?;
+                self.span(b, &witness(Span::After, b), label)
             }
             Span::After(a, b) => {
-                self.span(a, part, label);
-                self.span(b, &witness(Span::Before, b), label);
+                self.span(a, part, label)?;
+                self.span(b, &witness(Span::Before, b), label)
             }
             Span::Containing(big, little) => {
-                self.span(big, part, label);
-                self.span(little, &witness(Span::ContainedBy, little), label);
+                self.span(big, part, label)?;
+                self.span(little, &witness(Span::ContainedBy, little), label)
             }
             Span::ContainedBy(little, big) => {
-                self.span(little, part, label);
-                self.span(big, &witness(Span::Containing, big), label);
+                self.span(little, part, label)?;
+                self.span(big, &witness(Span::Containing, big), label)
             }
             Span::Overlapping(a, b) => {
-                self.span(a, part, label);
-                self.span(b, &witness(Span::Overlapping, b), label);
+                self.span(a, part, label)?;
+                self.span(b, &witness(Span::Overlapping, b), label)
             }
             // the excluded side counts by its absence: nothing of it is marked
             Span::NotContaining(a, _) | Span::NotContainedBy(a, _) | Span::NonOverlapping(a, _) => self.span(a, part, label),
             // filters: `part` already carries them
             Span::Gaps { inner, .. } | Span::MaxWidth(_, inner) | Span::Window(_, inner) => self.span(inner, part, label),
             Span::Slot(_) | Span::AllAt(_) | Span::Ordered(_) | Span::Unordered(_) | Span::Or(_) => self.intervals(part, label),
-            Span::Whole | Span::Empty => {}
+            Span::Whole | Span::Empty => Ok(()),
         }
     }
 
     /// One mark per interval of `part` (per element it touches).
-    fn intervals(&mut self, part: &Span, label: u32) {
+    fn intervals(&mut self, part: &Span, label: u32) -> io::Result<()> {
         let mut n = 0;
         // a witness span can pass the compile limits its query was checked against: Lead marks
         // nothing there either
@@ -730,42 +971,80 @@ impl Walk<'_> {
             n += 1;
             n - 1
         }) else {
-            return;
+            return Ok(());
         };
-        let (lists, matched) = slot_lists(self.row, part);
+        let (lists, matched) = slot_lists(self.row, part)?;
         let mut ivs = Vec::new();
         prog.intervals(&mut crate::span::Scratch::default(), &|k| lists[k].as_slice(), self.row.len, self.row.extent, &mut ivs);
         for (s, e) in ivs {
-            for m in interval_marks(self.row, &matched, s, e) {
-                self.raw.push(RawMark { part: label, ..m });
-            }
+            self.interval_marks(&matched, s, e, label)?;
         }
+        Ok(())
+    }
+
+    /// The marks of interval `[s, e]` (inclusive positions), of part `part`: one per element it
+    /// touches, from the element's first token in it to its last (ruling R1). At the interval's
+    /// own ends the bytes are those of the tokens there that a slot matched (`matched`,
+    /// ascending; R28: the smallest start, the largest end); at an element boundary inside it,
+    /// of every token at that position. Its tokens are the matched ones inside.
+    fn interval_marks(&mut self, matched: &[u32], s: u32, e: u32, part: u32) -> io::Result<()> {
+        let toks = self.row.toks;
+        let (lo, hi) = (toks.partition_point(|t| t.pos < s), toks.partition_point(|t| t.pos <= e));
+        let hit = |i: usize| matched.binary_search(&(i as u32)).is_ok();
+        let mut g = lo;
+        while g < hi {
+            let element = toks[g].element;
+            let end = g + toks[g..hi].partition_point(|t| t.element == element);
+            let (p0, p1) = (toks[g].pos, toks[end - 1].pos);
+            // the run's tokens at its first position and at its last (it is ascending by
+            // position); at an interval's end only the matched ones, when there are some
+            let first = || (g..end).take_while(|&i| toks[i].pos == p0);
+            let last = || (g..end).rev().take_while(|&i| toks[i].pos == p1);
+            let start = if p0 == s { first().filter(|&i| hit(i)).map(|i| toks[i].range.start).min() } else { None };
+            let start = start.or_else(|| first().map(|i| toks[i].range.start).min()).unwrap_or(0);
+            let stop = if p1 == e { last().filter(|&i| hit(i)).map(|i| toks[i].range.end).max() } else { None };
+            let stop = stop.or_else(|| last().map(|i| toks[i].range.end).max()).unwrap_or(0);
+            if start < stop {
+                let inside = &matched[matched.partition_point(|&i| (i as usize) < g)..matched.partition_point(|&i| (i as usize) < end)];
+                let from = self.held.len();
+                extend(&mut self.held, inside, Reserve::Marks)?;
+                room(&mut self.raw, Reserve::Marks)?;
+                self.raw.push(RawMark { element, range: start..stop, part, toks: from..self.held.len() });
+            }
+            g = end;
+        }
+        Ok(())
     }
 
     /// The raw marks, those of one element and range joined, ascending.
-    fn finish(&mut self) -> Vec<Mark> {
+    fn finish(&mut self) -> io::Result<Vec<Mark>> {
         let mut raw = std::mem::take(&mut self.raw);
-        raw.sort_by(|a, b| (a.element, a.range.start, a.range.end).cmp(&(b.element, b.range.start, b.range.end)));
-        let mut out: Vec<(Mark, Vec<usize>)> = Vec::new();
-        for r in raw {
-            match out.last_mut() {
-                Some((m, toks)) if m.element == r.element && m.range == r.range => {
-                    m.parts.push(r.part);
-                    toks.extend(r.toks);
-                }
-                _ => out.push((Mark { element: r.element, range: r.range, parts: vec![r.part], terms: Vec::new() }, r.toks)),
+        // in place: the marks of equal element and range are joined, their parts and tokens sorted
+        raw.sort_unstable_by_key(|r| (r.element, r.range.start, r.range.end));
+        let same = |a: &RawMark, b: &RawMark| a.element == b.element && a.range == b.range;
+        let mut out = Vec::new();
+        reserve_exact(&mut out, raw.chunk_by(same).count(), Reserve::Marks)?;
+        let mut toks: Vec<u32> = Vec::new();
+        for g in raw.chunk_by(same) {
+            let mut parts = Vec::new();
+            reserve_exact(&mut parts, g.len(), Reserve::Marks)?;
+            parts.extend(g.iter().map(|r| r.part));
+            parts.sort_unstable();
+            parts.dedup();
+            toks.clear();
+            for r in g {
+                extend(&mut toks, &self.held[r.toks.clone()], Reserve::Marks)?;
             }
+            toks.sort_unstable();
+            toks.dedup();
+            let mut terms = Vec::new();
+            reserve_exact(&mut terms, toks.len(), Reserve::Marks)?;
+            for &i in &toks {
+                terms.push(copy_str(self.row.names[self.row.toks[i as usize].term as usize], Reserve::Marks)?);
+            }
+            out.push(Mark { element: g[0].element, range: g[0].range.clone(), parts, terms });
         }
-        out.into_iter()
-            .map(|(mut m, mut toks)| {
-                m.parts.sort_unstable();
-                m.parts.dedup();
-                toks.sort_unstable();
-                toks.dedup();
-                m.terms = toks.iter().map(|&i| self.row.toks[i].term.clone()).collect();
-                m
-            })
-            .collect()
+        Ok(out)
     }
 }
 
@@ -776,51 +1055,23 @@ fn phrase_span(ws: &[String]) -> Span {
 
 /// Each slot's positions in the row (ascending, no repeats), in the order `compile` numbers the
 /// slots, and every token some slot matched (ascending).
-fn slot_lists(row: &Row, s: &Span) -> (Vec<Vec<u32>>, Vec<usize>) {
-    let (mut lists, mut matched) = (Vec::new(), Vec::new());
+fn slot_lists(row: &Row, s: &Span) -> io::Result<(Vec<Vec<u32>>, Vec<u32>)> {
+    let (mut lists, mut matched, mut toks) = (Vec::new(), Vec::new(), Vec::new());
     for q in s.slot_queries() {
-        let mut toks = Vec::new();
-        row.slot_tokens(q, &mut toks);
-        let mut at: Vec<u32> = toks.iter().map(|&i| row.toks[i].pos).collect();
+        toks.clear();
+        row.slot_tokens(q, &mut toks)?;
+        let mut at = Vec::new();
+        reserve_exact(&mut at, toks.len(), Reserve::Slots)?;
+        at.extend(toks.iter().map(|&i| row.toks[i as usize].pos));
         at.sort_unstable();
         at.dedup();
+        room(&mut lists, Reserve::Slots)?;
         lists.push(at);
-        matched.extend(toks);
+        extend(&mut matched, &toks, Reserve::Slots)?;
     }
     matched.sort_unstable();
     matched.dedup();
-    (lists, matched)
-}
-
-/// The marks of interval `[s, e]` (inclusive positions): one per element it touches, from the
-/// element's first token in it to its last (ruling R1). At the interval's own ends the bytes are
-/// those of the tokens there that a slot matched (`matched`, ascending; R28: the smallest start,
-/// the largest end); at an element boundary inside it, of every token at that position. Its
-/// tokens are the matched ones inside. Part 0; the caller sets it.
-fn interval_marks(row: &Row, matched: &[usize], s: u32, e: u32) -> Vec<RawMark> {
-    let toks = row.toks;
-    let (lo, hi) = (toks.partition_point(|t| t.pos < s), toks.partition_point(|t| t.pos <= e));
-    let mut out = Vec::new();
-    let mut g = lo;
-    while g < hi {
-        let element = toks[g].element;
-        let end = g + toks[g..hi].partition_point(|t| t.element == element);
-        let (p0, p1) = (toks[g].pos, toks[end - 1].pos);
-        // the tokens at position p of this element's run, matched ones only at the interval's ends
-        let at = |p: u32, edge: bool| {
-            let all = (g..end).filter(move |&i| toks[i].pos == p);
-            let hit: Vec<usize> = all.clone().filter(|i| matched.binary_search(i).is_ok()).collect();
-            if edge && !hit.is_empty() { hit } else { all.collect() }
-        };
-        let start = at(p0, p0 == s).iter().map(|&i| toks[i].range.start).min().unwrap_or(0);
-        let stop = at(p1, p1 == e).iter().map(|&i| toks[i].range.end).max().unwrap_or(0);
-        if start < stop {
-            let inside: Vec<usize> = (g..end).filter(|i| matched.binary_search(i).is_ok()).collect();
-            out.push(RawMark { element, range: start..stop, part: 0, toks: inside });
-        }
-        g = end;
-    }
-    out
+    Ok((lists, matched))
 }
 
 #[cfg(test)]
@@ -858,7 +1109,9 @@ mod tests {
             for gaps in [PositionGaps::Collapse, PositionGaps::Preserve] {
                 let mut want = Vec::new();
                 crate::analyzer::try_field_tokens(&a, gaps, TextValue::Many(&els), |t, p| want.push((t.to_string(), p))).unwrap();
-                let got: Vec<(String, u32)> = place(&a, gaps, TextValue::Many(&els)).unwrap().toks.into_iter().map(|t| (t.term, t.pos)).collect();
+                let read = place(&a, gaps, TextValue::Many(&els)).unwrap();
+                let names = read.names().unwrap();
+                let got: Vec<(String, u32)> = read.toks.iter().map(|t| (names[t.term as usize].to_string(), t.pos)).collect();
                 assert_eq!(got, want, "{v:?} {gaps:?} {}", forms[i % forms.len()]);
             }
         }
@@ -1195,8 +1448,13 @@ mod tests {
         for _ in 0..5_000 {
             let q = slot(&mut r, 2);
             let terms: Vec<String> = (0..r.next(8)).map(|_| format!("t{}", r.next(10))).collect();
-            let toks: Vec<Placed> = terms.iter().enumerate().map(|(i, t)| Placed { term: t.clone(), pos: i as u32, element: 0, range: 0..1 }).collect();
-            let row = Row::of(&toks);
+            let (mut toks, mut ids) = (Vec::new(), HashMap::new());
+            for (i, t) in terms.iter().enumerate() {
+                add(&mut toks, &mut ids, t, i as u32, 0, 0..1).unwrap();
+            }
+            let read = Read { toks, terms: ids, truncated: false, read_bytes: 0 };
+            let names = read.names().unwrap();
+            let row = Row::of(&read.toks, &names, &read.terms, true).unwrap();
             let mut at = Vec::new();
             slot_positions(&q, &row, &mut at);
             assert_eq!(!at.is_empty(), q.matches(&terms), "{q:?} on {terms:?}");
@@ -1205,6 +1463,14 @@ mod tests {
 
     // ---- Task A3: the brute reference and the property test ----
 
+    /// A placed token with its term's text: what the brute reference reads.
+    struct Tok {
+        term: String,
+        pos: u32,
+        element: u32,
+        range: Range<usize>,
+    }
+
     /// The marks `highlights` should give, by enumeration: every token a term or pattern node
     /// matches (its own loop over the placed tokens), and for spans the witness intervals of
     /// QL's `span::brute` (never `Prog::intervals`) over the same participating and witness
@@ -1212,16 +1478,17 @@ mod tests {
     /// `Matcher`'s (`Query::matches` ignores `Preserve` gaps).
     pub(crate) fn brute_marks(analyzer: &Analyzer, gaps: PositionGaps, value: TextValue, q: &Query) -> Vec<(u32, Range<usize>)> {
         let read = place(analyzer, gaps, value).unwrap();
-        let toks = &read.toks;
+        let names = read.names().unwrap();
+        let toks: &[Tok] = &read.toks.iter().map(|t| Tok { term: names[t.term as usize].to_string(), pos: t.pos, element: t.element, range: t.range.clone() }).collect::<Vec<_>>();
         // the matcher analyzes the elements read itself, apart from `place`
-        let (elements, _, _) = read_elements(analyzer, value);
+        let (elements, _, _) = read_elements(analyzer, value).unwrap();
         if !q.matcher().unwrap().matches_value(analyzer, gaps, TextValue::Many(&elements)).unwrap() {
             return Vec::new();
         }
         let mut out = std::collections::BTreeSet::new();
         // tokens a slot or leaf query matches, by a loop over every token
-        fn hits(q: &Query, toks: &[Placed]) -> Vec<usize> {
-            let one = |q: &Query, t: &Placed| match q {
+        fn hits(q: &Query, toks: &[Tok]) -> Vec<usize> {
+            let one = |q: &Query, t: &Tok| match q {
                 Query::Term(w) => *w == t.term,
                 p => p.pattern().unwrap().is_some_and(|mut m| m.matches(t.term.as_bytes())),
             };
@@ -1236,7 +1503,7 @@ mod tests {
             leaves(q, &mut ls);
             (0..toks.len()).filter(|&i| ls.iter().any(|l| one(l, &toks[i]))).collect()
         }
-        fn spans(node: &Span, part: &Span, toks: &[Placed], out: &mut std::collections::BTreeSet<(u32, usize, usize)>) {
+        fn spans(node: &Span, part: &Span, toks: &[Tok], out: &mut std::collections::BTreeSet<(u32, usize, usize)>) {
             let w = |f: fn(Box<Span>, Box<Span>) -> Span, other: &Span| f(Box::new(other.clone()), Box::new(part.clone()));
             match node {
                 Span::Before(a, b) => {
@@ -1305,7 +1572,7 @@ mod tests {
                 }
             }
         }
-        fn walk(q: &Query, toks: &[Placed], out: &mut std::collections::BTreeSet<(u32, usize, usize)>) {
+        fn walk(q: &Query, toks: &[Tok], out: &mut std::collections::BTreeSet<(u32, usize, usize)>) {
             match q {
                 Query::Term(_) | Query::Prefix(_) | Query::Wildcard(_) | Query::Fuzzy { .. } | Query::Regex(_) | Query::Range { .. } => {
                     for i in hits(q, toks) {
@@ -1411,7 +1678,7 @@ mod tests {
             assert_eq!(got_set, want, "{text:?} -> {q:?} on {v:?} ({gaps:?})");
             let as_marks = |s: &[(u32, Range<usize>)]| s.iter().map(|(e, r)| Mark { element: *e, range: r.clone(), parts: vec![], terms: vec![] }).collect::<Vec<_>>();
             let strip = |m: Vec<Mark>| m.into_iter().map(|m| (m.element, m.range)).collect::<Vec<_>>();
-            assert_eq!(strip(merge_touching(&got.marks)), strip(merge_touching(&as_marks(&want))), "{text:?} merged");
+            assert_eq!(strip(merge_touching(&got.marks).unwrap()), strip(merge_touching(&as_marks(&want)).unwrap()), "{text:?} merged");
             checked += 1;
             marked += !want.is_empty() as usize;
         }

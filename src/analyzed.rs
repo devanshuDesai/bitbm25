@@ -539,11 +539,52 @@ pub(crate) enum Reserve {
     Posting = 4,
     /// A several-field segment's lexicon key.
     LexiconKey = 5,
+    /// A highlight's tokens as placed, and the value's elements.
+    Placed = 6,
+    /// A highlight's distinct terms: their map and their bytes.
+    Terms = 7,
+    /// A highlight's per-term lists: the matcher's positions and term sequence, the marker's
+    /// tokens.
+    Rows = 8,
+    /// A highlight's marks: raw, joined, merged, and their tokens, parts and terms.
+    Marks = 9,
+    /// A highlight's span slots: each slot's positions and matched tokens.
+    Slots = 10,
+    /// The tokens a highlight hands back (`Highlights::tokens`), and the events fragments are
+    /// cut from.
+    Tokens = 11,
+    /// A highlight's rendering: tags around marks.
+    Render = 12,
+}
+
+impl Reserve {
+    /// Whether the site is a highlight's (else an analyzed row's expansion).
+    fn highlight(self) -> bool {
+        self as u8 >= Reserve::Placed as u8
+    }
 }
 
 /// `OutOfMemory` for a reservation at `site` that the allocator (or the test hook) refused.
 pub(crate) fn out_of_memory(site: Reserve) -> io::Error {
-    io::Error::new(io::ErrorKind::OutOfMemory, format!("out of memory expanding an analyzed row ({site:?})"))
+    let what = if site.highlight() { "highlighting a value" } else { "expanding an analyzed row" };
+    io::Error::new(io::ErrorKind::OutOfMemory, format!("out of memory {what} ({site:?})"))
+}
+
+/// Room for `extra` more entries in `m`, fallibly.
+#[inline]
+pub(crate) fn reserve_map<K: Eq + std::hash::Hash, V>(m: &mut std::collections::HashMap<K, V>, extra: usize, site: Reserve) -> io::Result<()> {
+    reservation(site)?;
+    m.try_reserve(extra).map_err(|_| out_of_memory(site))
+}
+
+/// A copy of `s`, fallibly.
+#[inline]
+pub(crate) fn copy_str(s: &str, site: Reserve) -> io::Result<String> {
+    let mut out = String::new();
+    reservation(site)?;
+    out.try_reserve_exact(s.len()).map_err(|_| out_of_memory(site))?;
+    out.push_str(s);
+    Ok(out)
 }
 
 /// The test hook's turn at a reservation at `site`; nothing outside `fail_reservation` builds.

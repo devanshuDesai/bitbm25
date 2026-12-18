@@ -182,6 +182,15 @@ fn highlight_heap_per_document_byte() {
             let (peak, held) = (PEAK.load(Relaxed) - before, LIVE.load(Relaxed) - before);
             eprintln!("{name} {form}: {} bytes, {} tokens, {} marks: peak {peak} ({:.1}x), held {held} ({:.1}x)", doc.len(), h.tokens.len(), h.marks.len(), peak as f64 / doc.len() as f64, held as f64 / doc.len() as f64);
             assert!(peak <= peak_x * doc.len() && held <= held_x * doc.len(), "{name} {form}: peak {peak} ({:.1}x), held {held} ({:.1}x) for {} bytes", peak as f64 / doc.len() as f64, held as f64 / doc.len() as f64, doc.len());
+            // the marks alone, without the tokens no fragment is cut from (highlight,
+            // highlight_ansi, highlight_info): the same marks, in no more heap
+            let before = LIVE.load(Relaxed);
+            PEAK.store(before, Relaxed);
+            let m = hl.marks(&a, PositionGaps::Collapse, TextValue::One(doc)).unwrap();
+            let (mpeak, mheld) = (PEAK.load(Relaxed) - before, LIVE.load(Relaxed) - before);
+            eprintln!("{name} {form}, marks alone: peak {mpeak} ({:.1}x), held {mheld} ({:.1}x)", mpeak as f64 / doc.len() as f64, mheld as f64 / doc.len() as f64);
+            assert!(m.tokens.is_empty() && m.marks == h.marks && m.parts == h.parts, "{name} {form}: the marks alone differ");
+            assert!(mpeak <= peak && mheld <= held, "{name} {form}: the marks alone took peak {mpeak}, held {mheld}");
         }
     }
 }

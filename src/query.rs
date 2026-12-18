@@ -692,6 +692,58 @@ impl<'a> Row<'a> {
         Row(m, seq, RowSize { len, extent: last.map_or(0, |l| l + 1).max(len) })
     }
 
+    /// `of` for terms given by number (`names`), in ascending order of position: each term's
+    /// positions and the sequence sized exactly from a first pass, a term hashed once however
+    /// often it occurs, every buffer reserved fallibly (a highlight's: `Reserve::Rows`).
+    pub(crate) fn of_numbered(names: &[&'a str], terms: impl Iterator<Item = (u32, u32)> + Clone) -> io::Result<Row<'a>> {
+        use crate::analyzed::{reserve_exact, reserve_map, Reserve};
+        let mut count: Vec<u32> = Vec::new();
+        reserve_exact(&mut count, names.len(), Reserve::Rows)?;
+        count.resize(names.len(), 0);
+        let (mut len, mut last, mut seq_len) = (0u32, None, Some(0usize));
+        for (t, p) in terms.clone() {
+            len += 1;
+            count[t as usize] += 1;
+            seq_len = match (seq_len, last) {
+                (Some(_), Some(l)) if p <= l => None,
+                (Some(n), Some(l)) if p > l + 1 => Some(n + 2),
+                (n, _) => n.map(|n| n + 1),
+            };
+            last = Some(p);
+        }
+        let mut lists: Vec<Vec<u32>> = Vec::new();
+        reserve_exact(&mut lists, names.len(), Reserve::Rows)?;
+        for &n in &count {
+            let mut v = Vec::new();
+            reserve_exact(&mut v, n as usize, Reserve::Rows)?;
+            lists.push(v);
+        }
+        let mut seq = match seq_len {
+            Some(n) => {
+                let mut s = Vec::new();
+                reserve_exact(&mut s, n, Reserve::Rows)?;
+                Some(s)
+            }
+            None => None,
+        };
+        let mut prev = None;
+        for (t, p) in terms {
+            lists[t as usize].push(p);
+            if let Some(s) = &mut seq {
+                if prev.is_some_and(|l| p > l + 1) {
+                    s.push("");
+                }
+                s.push(names[t as usize]);
+            }
+            prev = Some(p);
+        }
+        let mut m = HashMap::new();
+        reserve_map(&mut m, names.len(), Reserve::Rows)?;
+        m.extend(names.iter().copied().zip(lists));
+        // the extent as `of` has it
+        Ok(Row(m, seq, RowSize { len, extent: last.map_or(0, |l| l + 1).max(len) }))
+    }
+
     /// Whether the phrase's words stand at consecutive positions somewhere; an empty phrase
     /// matches nothing.
     fn phrase(&self, ts: &[String]) -> bool {

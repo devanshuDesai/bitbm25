@@ -63,7 +63,7 @@ fn array_marks_per_element() {
 #[test]
 fn merge_touching_unites_parts() {
     let m = |element, range: Range<usize>, parts: &[u32]| Mark { element, range, parts: parts.to_vec(), terms: Vec::new() };
-    let got = merge_touching(&[m(0, 0..2, &[0]), m(0, 2..4, &[1]), m(0, 5..6, &[0]), m(1, 0..1, &[1])]);
+    let got = merge_touching(&[m(0, 0..2, &[0]), m(0, 2..4, &[1]), m(0, 5..6, &[0]), m(1, 0..1, &[1])]).unwrap();
     assert_eq!(got, [m(0, 0..4, &[0, 1]), m(0, 5..6, &[0]), m(1, 0..1, &[1])]);
 }
 
@@ -77,14 +77,14 @@ fn merge_touching_is_linear() {
     let (touching, apart) = (marks(0), marks(1));
     let time = |m: &[Mark]| (0..3).map(|_| {
         let t = std::time::Instant::now();
-        let n = merge_touching(m).len();
+        let n = merge_touching(m).unwrap().len();
         (t.elapsed(), n)
     }).min().unwrap();
     let ((t, n), (a, k)) = (time(&touching), time(&apart));
     assert_eq!((n, k), (1, 8_000));
     assert!(t < a * 3 + std::time::Duration::from_millis(50), "8,000 touching marks merged in {t:?}, apart in {a:?}");
     let m = |range: Range<usize>, terms: &[&str]| Mark { element: 0, range, parts: vec![0], terms: terms.iter().map(|t| t.to_string()).collect() };
-    let got = merge_touching(&[m(0..2, &["a", "b", "a"]), m(2..4, &["b", "b", "c", "a"]), m(3..5, &["a", "a", "a", "c"])]);
+    let got = merge_touching(&[m(0..2, &["a", "b", "a"]), m(2..4, &["b", "b", "c", "a"]), m(3..5, &["a", "a", "a", "c"])]).unwrap();
     assert_eq!(got, [m(0..5, &["a", "b", "a", "b", "c", "a"])]);
 }
 
@@ -143,7 +143,7 @@ fn encloses_marks_contained() {
     let h = hl(&ws(), TextValue::One("x a y z"), "\"x _ _ z\" ENCLOSES a");
     let raw: Vec<Range<usize>> = h.marks.iter().map(|m| m.range.clone()).collect();
     assert_eq!(raw, [0..7, 2..3]);
-    let merged: Vec<Range<usize>> = merge_touching(&h.marks).iter().map(|m| m.range.clone()).collect();
+    let merged: Vec<Range<usize>> = merge_touching(&h.marks).unwrap().iter().map(|m| m.range.clone()).collect();
     assert_eq!(merged, [0..7]);
 }
 
@@ -167,7 +167,7 @@ fn star_marks_nothing() {
 /// One text highlighted with these tags: TIN's merge, then the tags.
 fn tagged(a: &Analyzer, text: &str, q: &str, begin: &str, end: &str) -> String {
     let h = hl(a, TextValue::One(text), q);
-    render_tags(text, &merge_touching(&h.marks), &h.parts, begin, end)
+    render_tags(text, &merge_touching(&h.marks).unwrap(), &h.parts, begin, end).unwrap()
 }
 
 #[test]
@@ -339,7 +339,7 @@ fn fragments_equal_tantivy_rule() {
             }
         }
         let max = [1, 5, 20, 150][i % 4];
-        let got = fragments(toks.iter().cloned(), &marks, max);
+        let got = fragments(toks.iter().cloned(), &marks, max).unwrap();
         // the events of R7: each mark, and each token outside every mark, in (start, end) order
         let mut events: Vec<(usize, usize, Option<f32>)> = marks.iter().map(|(r, s)| (r.start, r.end, Some(*s))).collect();
         events.extend(toks.iter().filter(|t| !t.is_empty() && !marks.iter().any(|(m, _)| t.start < m.end && m.start < t.end)).map(|t| (t.start, t.end, None)));
@@ -359,27 +359,27 @@ fn fragments_equal_tantivy_rule() {
 fn frags(a: &Analyzer, text: &str, marks: &[(Range<usize>, f32)], max: usize) -> Vec<Fragment> {
     let mut toks = Vec::new();
     a.for_each_token(text, |_, r, _| toks.push(r));
-    fragments(toks, marks, max)
+    fragments(toks, marks, max).unwrap()
 }
 
 #[test]
 fn window_is_bytes() {
     let a = analyzer("standard");
     let f = frags(&a, "éé apple", &[(5..10, 1.0)], 8);
-    assert_eq!(fragment_html("éé apple", best_fragment(&f).unwrap(), "<b>", "</b>"), "<b>apple</b>");
+    assert_eq!(fragment_html("éé apple", best_fragment(&f).unwrap(), "<b>", "</b>").unwrap(), "<b>apple</b>");
 }
 
 #[test]
 fn html_escapes_five() {
     let text = "a<b &x \"c\" 'd' apple";
     let f = frags(&ws(), text, &[(text.len() - 5..text.len(), 1.0)], 150);
-    assert_eq!(fragment_html(text, best_fragment(&f).unwrap(), "<b>", "</b>"), "a&lt;b &amp;x &quot;c&quot; &#x27;d&#x27; <b>apple</b>");
+    assert_eq!(fragment_html(text, best_fragment(&f).unwrap(), "<b>", "</b>").unwrap(), "a&lt;b &amp;x &quot;c&quot; &#x27;d&#x27; <b>apple</b>");
 }
 
 #[test]
 fn touching_marks_stay_two() {
     let f = frags(&ws(), "ab", &[(0..1, 1.0), (1..2, 1.0)], 150);
-    assert_eq!(fragment_html("ab", best_fragment(&f).unwrap(), "<b>", "</b>"), "<b>a</b><b>b</b>");
+    assert_eq!(fragment_html("ab", best_fragment(&f).unwrap(), "<b>", "</b>").unwrap(), "<b>a</b><b>b</b>");
 }
 
 #[test]
@@ -391,9 +391,9 @@ fn overlapping_marks_merge_scores() {
 #[test]
 fn standalone_scores_count_terms() {
     let h = hl(&ws(), TextValue::One("a b a"), "a OR b");
-    assert_eq!(mark_scores(&h, None), [(0..1, 0.5), (2..3, 0.5), (4..5, 0.5)]);
+    assert_eq!(mark_scores(&h, None).unwrap(), [(0..1, 0.5), (2..3, 0.5), (4..5, 0.5)]);
     let df = |t: &str| if t == "a" { 3 } else { 1 };
-    assert_eq!(mark_scores(&h, Some(&df)), [(0..1, 0.25), (2..3, 0.5), (4..5, 0.25)]);
+    assert_eq!(mark_scores(&h, Some(&df)).unwrap(), [(0..1, 0.25), (2..3, 0.5), (4..5, 0.25)]);
 }
 
 #[test]
@@ -401,10 +401,10 @@ fn top_fragments_order() {
     let f = |start: usize, score: f32| Fragment { range: start..start + 1, score, marks: vec![(start..start + 1, score)] };
     let all = [f(0, 1.0), f(10, 3.0), f(20, 2.0)];
     let scores = |v: Vec<&Fragment>| v.iter().map(|f| f.score).collect::<Vec<_>>();
-    assert_eq!(scores(top_fragments(&all, 5, 0, true)), [3.0, 2.0, 1.0]);
-    assert_eq!(scores(top_fragments(&all, 1, 1, true)), [2.0]);
-    assert_eq!(scores(top_fragments(&all, 5, 0, false)), [1.0, 3.0, 2.0]);
-    assert_eq!(scores(top_fragments(&all, 0, 0, true)), [3.0, 2.0, 1.0]);
+    assert_eq!(scores(top_fragments(&all, 5, 0, true).unwrap()), [3.0, 2.0, 1.0]);
+    assert_eq!(scores(top_fragments(&all, 1, 1, true).unwrap()), [2.0]);
+    assert_eq!(scores(top_fragments(&all, 5, 0, false).unwrap()), [1.0, 3.0, 2.0]);
+    assert_eq!(scores(top_fragments(&all, 0, 0, true).unwrap()), [3.0, 2.0, 1.0]);
 }
 
 // ---- Task A6: explain (the engine half of explain_query) ----
