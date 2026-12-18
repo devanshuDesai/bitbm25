@@ -1,6 +1,6 @@
 # Contributing
 
-This guide covers how to build bitbm25 and pg_bitbm25, how to run every test suite, and the two
+This guide covers how to build bitbm25 and pg_bitbm25, how to run the test suites, and the two
 rules every change follows: tests come first, and hot paths don't get slower.
 
 ## Repository layout
@@ -20,9 +20,10 @@ rules every change follows: tests come first, and hot paths don't get slower.
 
 - Rust with cargo. The repository pins no toolchain.
 - [cargo-pgrx](https://github.com/pgcentralfoundation/pgrx) 0.20.1, the version `pg/Cargo.toml`
-  pins: `cargo install cargo-pgrx --version 0.20.1 --locked`.
-- Postgres 17 and 18 for the extension's tests, each built by `cargo pgrx init` with
-  `--enable-injection-points` and `--enable-tap-tests` passed to Postgres's configure script.
+  pins.
+- What Postgres needs to build from source, which its
+  [installation requirements](https://www.postgresql.org/docs/18/install-requirements.html) list,
+  and libclang, which pgrx uses to generate its bindings.
 - Perl with `IPC::Run`, which Postgres's TAP tests need.
 - [uv](https://docs.astral.sh/uv/) and Python 3.12 or later, for the Python module and the
   fixture scripts.
@@ -44,41 +45,94 @@ the large-data tokenizers run only with their cargo features:
 cargo test --features "icu jieba chinese-convert lindera-ja lindera-ko lindera-zh"
 ```
 
-Build the Python module with `uv pip install .`.
+Build the Python module into a new virtual environment, from the repository root.
+`uv pip install .` builds the module with maturin, which needs the Rust toolchain:
 
-Build and install the extension into a Postgres from `pg/`:
+```sh
+uv venv --python 3.12
+uv pip install .
+```
+
+To build and install the extension into a Postgres whose `pg_config` you name, run this inside
+`pg/`. The `pg18` feature is on by default. For Postgres 17, add
+`--no-default-features --features pg17`:
 
 ```sh
 cd pg
-cargo pgrx install --release --pg-config "$(which pg_config)"
+cargo pgrx install --release --pg-config /path/to/pg_config
 ```
 
-That build has none of the large-data tokenizers. `sh packaging/build.sh 18 "$(which pg_config)"`
-builds the release set.
+That build has none of the large-data tokenizers. To build the release set, run
+`sh packaging/build.sh 18 /path/to/pg_config` from the repository root.
+
+## Set up the test servers
+
+The extension's tests need Postgres 17 and 18 built by pgrx with injection points and TAP support,
+and three of Postgres's test modules installed beside them:
+
+```sh
+cargo install cargo-pgrx --version 0.20.1 --locked
+cargo pgrx init --pg17 download --pg18 download \
+	--configure-flag=--enable-injection-points \
+	--configure-flag=--enable-tap-tests
+```
+
+pgrx keeps each source tree under `$PGRX_HOME`, which is `~/.pgrx` by default, and installs it with
+`make install-world-bin`, which leaves out the test modules. Install them from each tree.
+`cargo pgrx info path 18` prints the install directory, `pgrx-install`, inside that tree:
+
+```sh
+for v in 17 18; do
+	tree=$(dirname "$(cargo pgrx info path "$v")")
+	make -C "$tree/src/test/modules/injection_points" install
+	make -C "$tree/src/test/isolation" install
+	make -C "$tree/src/test/perl" install
+done
+```
 
 ## Run the extension's tests
 
-`pg/check.sh 18`, or `pg/check.sh 17`, runs every extension test for one Postgres version. It runs
-these steps from `pg/`:
-
-1. `cargo pgrx test pg18` runs the in-backend tests in `pg/src/*_tests.rs`.
-2. `cargo pgrx install --features "pg18 injection_points" --no-default-features --pg-config "$PG_CONFIG"`
-   installs a test build with injection points into pgrx's Postgres. Never package this build.
-3. `cargo pgrx start pg18` starts that Postgres.
-4. `make installcheck PG_CONFIG="$PG_CONFIG" PGPORT=28818 PGHOST=localhost` runs the isolation
-   specs in `pg/specs/` against the running server, and the TAP tests in `pg/t/`, which make their
-   own clusters. The port is `28817` for Postgres 17.
-
-`$PG_CONFIG` is the `pg_config` under pgrx's install of that version. `check.sh` finds it under
-`$PGRX_HOME`.
-
-`check.sh` sets `RUSTUP_HOME`, `CARGO_HOME` and `PERL5LIB` to fixed directories on its lines 6 to
-8. On another machine, change those lines, or run the four steps yourself.
-
-To run some TAP tests alone, name them in `PROVE_TESTS`:
+Run these commands inside `pg/`. `check.sh` runs them for one Postgres version:
 
 ```sh
-make installcheck PG_CONFIG="$PG_CONFIG" PGPORT=28818 PGHOST=localhost PROVE_TESTS='t/020_replica.pl t/043_prewarm.pl'
+cd pg
+./check.sh 18
+```
+
+`check.sh` sets `RUSTUP_HOME`, `CARGO_HOME`, `PERL5LIB` and the default `PGRX_HOME` to directories
+on the maintainer's machine, on its lines 6 to 8. On another machine, edit those lines first, or
+run the same steps yourself:
+
+```sh
+cd pg
+PG_CONFIG=$(cargo pgrx info pg-config 18)
+cargo pgrx test pg18
+cargo pgrx install --features "pg18 injection_points" --no-default-features --pg-config "$PG_CONFIG"
+cargo pgrx start pg18
+make installcheck PG_CONFIG="$PG_CONFIG" PGPORT=28818 PGHOST=localhost
+```
+
+1. `cargo pgrx test pg18` runs the in-backend tests in `pg/src/*_tests.rs`.
+2. `cargo pgrx install` installs a test build with injection points into pgrx's Postgres. Never
+   package this build.
+3. `cargo pgrx start pg18` starts that Postgres.
+4. `make installcheck` runs the isolation specs in `pg/specs/` against the running server, then the
+   TAP tests in `pg/t/`, which make their own clusters.
+
+For Postgres 17, use `17`, `pg17` and port `28817`.
+
+These steps leave out two groups of tests:
+
+- The in-backend tests of the large-data tokenizers, which run only with their cargo features:
+  `cargo pgrx test pg18 --features "icu jieba chinese-convert lindera-ja lindera-ko lindera-zh"`.
+- The comparisons with Lead, which skip themselves without `LEAD_PORT`. The next section runs them.
+
+To run some TAP tests alone, name them in `PROVE_TESTS`, and set `ISOLATION=` to leave out the
+isolation specs:
+
+```sh
+make installcheck PG_CONFIG="$PG_CONFIG" PGPORT=28818 PGHOST=localhost ISOLATION= \
+	PROVE_TESTS='t/020_replica.pl t/043_prewarm.pl'
 ```
 
 Run the suite on both Postgres 17 and 18 before you ask for review.
@@ -95,19 +149,25 @@ TIN-compatible extension. Without `LEAD_PORT`, the comparisons are skipped.
    docker run -d --name lead -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD=fixtures planetscale/lead:1.0.6-pg18
    ```
 
-2. Run the four tests with `LEAD_PORT` set:
+2. Inside `pg/`, with `PG_CONFIG` set as above, run the four tests with `LEAD_PORT` set:
 
    ```sh
-   LEAD_PORT=55432 make installcheck PG_CONFIG="$PG_CONFIG" PGPORT=28818 PGHOST=localhost \
+   LEAD_PORT=55432 make installcheck PG_CONFIG="$PG_CONFIG" PGPORT=28818 PGHOST=localhost ISOLATION= \
    	PROVE_TESTS='t/030_lead_compat.pl t/031_lead_analysis.pl t/032_lead_shapes.pl t/033_lead_functions.pl'
    ```
+
+3. Stop Lead with `docker rm -f lead`.
 
 `LEAD_PASSWORD` defaults to `fixtures`. For `030` and `032`, `LEAD_LAYOUT=parallel` or
 `LEAD_LAYOUT=partitioned` runs the comparison again over that layout.
 
-The engine's analysis tests compare with fixture files instead of a live server.
-`scripts/lead-fixtures.sh` regenerates `fixtures/tin-analysis/` from Lead, and
-`scripts/pdb-fixtures.sh` regenerates `fixtures/pdb-analysis/` from ParadeDB. Both need Docker.
+The engine's analysis tests compare with fixture files instead of a live server. From the
+repository root, `scripts/lead-fixtures.sh` regenerates `fixtures/tin-analysis/` from Lead, and
+`scripts/pdb-fixtures.sh` regenerates `fixtures/pdb-analysis/` from ParadeDB. Both need Docker
+and uv. Each starts its own container: `lead-fixtures.sh` on port 55432 unless `LEAD_PORT` names
+another, and `pdb-fixtures.sh` on port 55435 unless `PDB_PORT` names another. Stop the `lead`
+container from the comparison above before you run `lead-fixtures.sh`, or give the script another
+`LEAD_PORT`.
 
 ## Tests come first
 
@@ -120,10 +180,12 @@ observed:
 - Concurrency goes in an isolation spec in `pg/specs/`, with its output in `pg/expected/`.
 - Crashes, replicas, restarts and anything that needs its own cluster go in a TAP test in `pg/t/`.
 
-Some tests pin outputs on purpose. `tests/golden.rs` pins segment bytes, and
-`default_score_unchanged` in `pg/src/functions_tests.rs` pins the default scores of 200 queries bit
+Some tests pin outputs on purpose. `tests/golden.rs` pins the section checksums of one segment,
+built from one fixture without positions. `default_score_unchanged` in
+`pg/src/functions_tests.rs` pins the top 10 of 200 fixed queries over one fixture table, scores bit
 for bit. A change that moves either one changes the on-disk format or the scores, so it is a
-breaking change under [docs/versioning.md](docs/versioning.md).
+breaking change under [docs/versioning.md](docs/versioning.md). These tests see changes only in
+their fixtures. A format or score change elsewhere needs its own test.
 
 A new error id needs a page in `pg/docs/errors/` and an entry in `ERROR_PAGES` in
 `pg/src/inspect.rs`. A test checks that the two list the same ids. A new SQL function needs a page
@@ -137,9 +199,11 @@ execution. On every workload that the change doesn't aim to speed up, the candid
 count stays within ±0.1% of the base, a ratio from 0.999 to 1.001. On a workload it aims to speed
 up, show the gain.
 
-Count with the tools in `bench/det/`, which fix hash seeds and turn off address randomization, so
-the spread between runs of one binary is about ±0.1%. They run on macOS. `bench/det/README.md`
-explains them:
+Count with the tools in `bench/det/`, which fix hash seeds and turn off address randomization. They
+run on macOS. `bench/det/README.md` explains them and the spreads they measured. With both fixes,
+one group-by workload's spread between runs of one binary fell to about ±0.1%. Under the
+deterministic allocator `detalloc`, the spread is about ±0.4%. Measure the spread of each workload
+you compare. Where it is wider than the gate, take the medians of more pairs.
 
 - `bench/det/ab.py` runs alternating pairs of two commands and prints the medians' ratio. Use it
   for engine workloads from `examples/bench.rs` and `examples/bench_v2.rs`, and for
