@@ -1,0 +1,159 @@
+#!/bin/sh
+# Analysis A/B: the instructions of analyzing (or highlighting) a corpus, for two commits, each
+# built fresh, as bench/engine_ab/ab.sh builds them (read its header: tar -m, a side measured
+# only if its build compiled bitbm25 and left a binary newer than the extraction).
+#
+#   AB_DIR=<dir> bench/analysis_ab/ab.sh LABEL ROUNDS NAME=COMMIT NAME=COMMIT
+#
+# A side whose commit has vendor/rust-stemmers builds with it (the engine's [patch.crates-io]
+# names it, and a bench crate is its own workspace). The corpora, made once in $AB_DIR: English
+# lines of rust-stemmers' test vocabulary, Greek lines of its vocabulary and of random Greek
+# words. Each round runs both sides in alternating order on every case of $AB_CASES (default:
+# English and Greek stemming, the default analysis, and a highlight); a line per run, then the
+# medians. BUILD_LOCK and BENCH_LOCK as engine_ab's.
+set -eu
+[ $# -eq 4 ] || { echo "usage: AB_DIR=<dir> $0 LABEL ROUNDS NAME=COMMIT NAME=COMMIT" >&2; exit 2; }
+LABEL=$1
+ROUNDS=$2
+: "${AB_DIR:?set AB_DIR}"
+AB_LOGS=${AB_LOGS:-$AB_DIR}
+BENCH_LOCK=${BENCH_LOCK:-/Volumes/ExternalData/bench.lock}
+HERE=$(cd "$(dirname "$0")" && pwd)
+REPO=$(git -C "$HERE" rev-parse --show-toplevel)
+VOC=${CARGO_HOME:?}/registry/src/index.crates.io-1949cf8c6b5b557f/rust-stemmers-1.2.0/test_data
+STAMP=$(date +%Y%m%d-%H%M%S)
+OUT=$AB_LOGS/ab-$LABEL-$STAMP.log
+RUN=$AB_DIR/run-$STAMP-$$
+mkdir -p "$AB_DIR" "$AB_LOGS" "$RUN"
+trap 'rm -rf "${RUN:?}"' EXIT
+
+[ -f "$AB_DIR/corpus-en.txt" ] || python3 - "$VOC" "$AB_DIR" <<'PY'
+import random, sys
+voc, out = sys.argv[1:3]
+r = random.Random(25)
+en = open(f"{voc}/voc_en.txt").read().split()
+el = open(f"{voc}/voc_el.txt").read().split()
+letters = "αβγδεζηθικλμνξοπρστυφχψω"
+el += ["".join(r.choice(letters) for _ in range(r.randint(3, 10))) for _ in range(20000)]
+for name, words in (("en", en), ("el", el)):
+    with open(f"{out}/corpus-{name}.txt", "w") as f:
+        for _ in range(4000):
+            f.write(" ".join(r.choice(words) for _ in range(50)) + "\n")
+PY
+
+build_side() {
+	name=$1
+	commit=$(git -C "$REPO" rev-parse --short "$2^{commit}")
+	tree=$AB_DIR/$name
+	bench=$AB_DIR/bench-$name
+	mkdir -p "$tree" "$bench/src"
+	for p in Cargo.lock Cargo.toml examples src tests vendor; do rm -rf "${tree:?}/$p"; done
+	paths="Cargo.lock Cargo.toml examples src tests"
+	patch=
+	if git -C "$REPO" cat-file -e "$commit:vendor/rust-stemmers" 2>/dev/null; then
+		paths="$paths vendor"
+		patch="[patch.crates-io]
+rust-stemmers = { path = \"../$name/vendor/rust-stemmers\" }"
+	fi
+	# shellcheck disable=SC2086 # the paths are words
+	git -C "$REPO" archive "$commit" $paths | tar -x -m -C "$tree"
+	cat >"$bench/Cargo.toml" <<TOML
+[package]
+name = "abench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+bitbm25 = { path = "../$name", default-features = false }
+
+[workspace]
+
+[profile.release]
+panic = "unwind"
+lto = true
+codegen-units = 1
+
+$patch
+TOML
+	cp "$HERE/main.rs" "$bench/src/main.rs"
+	touch "$bench/extracted"
+	sleep 1
+	if [ -n "${BUILD_LOCK:-}" ]; then
+		(cd "$bench" && /usr/bin/lockf -k "$BUILD_LOCK" cargo build --release --offline) >"$bench/build.log" 2>&1
+	else
+		(cd "$bench" && cargo build --release --offline) >"$bench/build.log" 2>&1
+	fi || { tail -20 "$bench/build.log" >&2; exit 1; }
+	bin=$bench/target/release/abench
+	grep -q "Compiling bitbm25 v" "$bench/build.log" || { echo "$name ($commit): the build did not compile bitbm25; not measuring" >&2; exit 1; }
+	[ "$bin" -nt "$bench/extracted" ] || { echo "$name ($commit): $bin is not newer than the extraction; not measuring" >&2; exit 1; }
+	if [ -n "$patch" ]; then
+		grep -q "Compiling rust-stemmers v1.2.0 (" "$bench/build.log" || { echo "$name ($commit): the vendored rust-stemmers was not built" >&2; exit 1; }
+	fi
+	cp "$bin" "$RUN/$name"
+	echo "# $name=$commit: $(grep -E 'Compiling (bitbm25|rust-stemmers)|Finished' "$bench/build.log" | tr -s ' ' | tr '\n' ';') binary $(stat -f '%Sm' "$bin")" >>"$OUT"
+}
+
+A=${3%%=*}
+B=${4%%=*}
+[ "$A" != "$B" ] || { echo "the two sides need different names" >&2; exit 2; }
+echo "# analysis A/B $LABEL: $3 vs $4, $ROUNDS rounds, from $REPO (bench/analysis_ab/ab.sh)" >"$OUT"
+build_side "$A" "${3#*=}"
+build_side "$B" "${4#*=}"
+
+CASES=${AB_CASES:-"analyze|standard stem=english|en
+analyze|standard stem=greek|el
+analyze|standard|en
+highlight|standard stem=english|tion OR \"the house\"|en"}
+
+release() {
+	rm -f "$BENCH_LOCK/owner.txt"
+	rmdir "$BENCH_LOCK" 2>/dev/null || true
+	rm -rf "${RUN:?}"
+}
+until mkdir "$BENCH_LOCK" 2>/dev/null; do sleep 5; done
+trap release EXIT
+trap 'exit 130' INT TERM
+echo "analysis A/B $LABEL ($REPO, pid $$) $(date)" >"$BENCH_LOCK/owner.txt"
+echo "# load at start: $(uptime)" >>"$OUT"
+round=1
+while [ "$round" -le "$ROUNDS" ]; do
+	if [ $((round % 2)) -eq 1 ]; then order="$A $B"; else order="$B $A"; fi
+	echo "$CASES" | while IFS= read -r case; do
+		mode=${case%%|*}
+		rest=${case#*|}
+		form=${rest%%|*}
+		lang=${case##*|}
+		for v in $order; do
+			if [ "$mode" = highlight ]; then
+				query=$(echo "$rest" | cut -d'|' -f2)
+				r=$("$RUN/$v" "$mode" "$form" "$query" "$AB_DIR/corpus-$lang.txt")
+			else
+				r=$("$RUN/$v" "$mode" "$form" "$AB_DIR/corpus-$lang.txt")
+			fi
+			secs=$(echo "$r" | awk -F'\t' '/_seconds/{print $2}')
+			result=$(echo "$r" | awk -F'\t' '/_seconds/{print $4}')
+			phase=$(echo "$r" | awk -F'\t' '/_seconds/{print $NF}')
+			[ -n "$phase" ] || { echo "$v $case printed no phase: $r" >&2; exit 1; }
+			echo "round=$round variant=$v case=$(echo "$mode:$form:$lang" | tr ' ' '_') seconds=$secs result=$result phase_instructions=$phase" >>"$OUT"
+		done
+	done
+	round=$((round + 1))
+done
+echo "# load at end: $(uptime)" >>"$OUT"
+python3 - "$OUT" "$A" "$B" >>"$OUT" <<'PY'
+import statistics as st, sys
+path, a, b = sys.argv[1:4]
+runs, cases = {}, []
+for line in open(path):
+    if line.startswith("round="):
+        kv = dict(x.split("=", 1) for x in line.split())
+        runs.setdefault((kv["variant"], kv["case"]), []).append(kv)
+        if kv["case"] not in cases:
+            cases.append(kv["case"])
+for case in cases:
+    x = [float(r["phase_instructions"]) for r in runs[(a, case)]]
+    y = [float(r["phase_instructions"]) for r in runs[(b, case)]]
+    same = {r["result"] for r in runs[(a, case)]} == {r["result"] for r in runs[(b, case)]}
+    print(f"# median {case} {b} vs {a}: instructions {st.median(x) / 1e9:.4f}G [{min(x) / 1e9:.4f}-{max(x) / 1e9:.4f}] vs {st.median(y) / 1e9:.4f}G [{min(y) / 1e9:.4f}-{max(y) / 1e9:.4f}] ({(st.median(y) / st.median(x) - 1) * 100:+.3f}%); results {'equal' if same else 'DIFFER'}")
+PY
+echo "$OUT"
