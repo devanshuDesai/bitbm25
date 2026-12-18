@@ -583,6 +583,77 @@ mod tests {
         }
     }
 
+    /// The value of the one-row, one-column `sql`, `(null)` for no row or a NULL, or
+    /// `ERROR <state>: <message>`, so each case of a test reports whichever fails first.
+    fn outcome(sql: &str) -> String {
+        Spi::run(&format!(
+            "CREATE OR REPLACE FUNCTION pg_temp.outcome() RETURNS text LANGUAGE plpgsql AS $f$
+             DECLARE r text; s text; m text;
+             BEGIN
+               EXECUTE {} INTO r;
+               RETURN coalesce(r, '(null)');
+             EXCEPTION WHEN OTHERS THEN
+               GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE, m = MESSAGE_TEXT;
+               RETURN 'ERROR ' || s || ': ' || m;
+             END $f$",
+            pgrx::spi::quote_literal(sql)
+        ))
+        .unwrap();
+        Spi::get_one::<String>("SELECT pg_temp.outcome()").unwrap().unwrap()
+    }
+
+    /// Finding 1 (fixes-fr2): the scan, its settings check, join binding and costing took the
+    /// first key holding the document whatever its opclass, and when that was a keyword key fell
+    /// back to the jsonb column (or, on a plain column, found no field), while the highlight took
+    /// the first text key: a keyword key before the text key on one document made them use
+    /// different analyzers. One rule binds them all: the first text key holding the document,
+    /// else a jsonb key holding it as a path. Every key order answers alike: 20 of 200 rows
+    /// match `run` under the text key's English stemmer, the highlight marks `running`, a join
+    /// finds the same 20, a second index holding the text key alone agrees on its settings, and
+    /// the planner estimates the same rows.
+    #[pg_test]
+    fn one_binding_rule_in_every_key_order() {
+        let (sub, kw, en) = ("(meta->>'title')", "bitbm25_keyword_ops", "bitbm25_text_ops (stemmer = 'en')");
+        // (table, its document, its keys, the text key's attno)
+        let cases = [
+            ("o1", "meta->>'title'", format!("{sub} {kw}, {sub} {en}, meta"), 2),
+            ("o2", "meta->>'title'", format!("{sub} {en}, {sub} {kw}, meta"), 1),
+            ("o3", "meta->>'title'", format!("meta, {sub} {kw}, {sub} {en}"), 3),
+            ("o4", "body", format!("body {kw}, body {en}"), 2),
+            ("o5", "body", format!("body {en}, body {kw}"), 1),
+        ];
+        Spi::run("CREATE TABLE q (w text); INSERT INTO q VALUES ('run')").unwrap();
+        let rows = "SELECT CASE WHEN g % 10 = 0 THEN 'running fast' ELSE 'walking slow' END AS body FROM generate_series(1, 200) g";
+        for (t, doc, keys, _) in &cases {
+            let (col, value) = if doc.starts_with("meta") { ("meta jsonb", "jsonb_build_object('title', body)") } else { ("body text", "body") };
+            Spi::run(&format!("CREATE TABLE {t} ({col}); INSERT INTO {t} SELECT {value} FROM ({rows}) r; CREATE INDEX {t}_idx ON {t} USING bitbm25 ({keys}); ANALYZE {t}")).unwrap();
+        }
+        let estimate = |t: &str, doc: &str| {
+            let plan = Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (FORMAT JSON) SELECT 1 FROM {t} WHERE {doc} ==> 'run'")).unwrap().unwrap().0;
+            plan[0]["Plan"]["Plan Rows"].as_f64().unwrap()
+        };
+        let reference = estimate("o5", "body");
+        let mut wrong = Vec::new();
+        let mut check = |what: String, got: String, want: &str| {
+            if got != want {
+                wrong.push(format!("{what}: got {got:?}, want {want:?}"));
+            }
+        };
+        for (t, doc, _, attno) in &cases {
+            check(format!("{t} scan"), outcome(&format!("SELECT count(*)::text FROM {t} WHERE {doc} ==> 'run'")), "20");
+            check(format!("{t} highlight"), outcome(&format!("SELECT bitbm25.highlight({doc}) FROM {t} WHERE {doc} ==> 'run' LIMIT 1")), "<b>running</b> fast");
+            check(format!("{t} highlight binding"), decision(&format!("SELECT bitbm25.highlight({doc}) FROM {t} WHERE {doc} ==> 'run'")), &format!("run|{t}_idx|{attno}|null"));
+            check(format!("{t} join"), outcome(&format!("SELECT count(*)::text FROM q JOIN {t} ON {doc} ==> q.w")), "20");
+            check(format!("{t} estimate"), estimate(t, doc).to_string(), &reference.to_string());
+        }
+        // the settings check: a second index holding the text key alone has the same settings
+        Spi::run(&format!("CREATE INDEX o1_alone ON o1 USING bitbm25 ({sub} {en}); CREATE INDEX o4_alone ON o4 USING bitbm25 (body {en})")).unwrap();
+        for (t, doc) in [("o1", "meta->>'title'"), ("o4", "body")] {
+            check(format!("{t} beside a second index"), outcome(&format!("SELECT count(*)::text FROM {t} WHERE {doc} ==> 'run'")), "20");
+        }
+        assert!(wrong.is_empty(), "{} case(s) bind another key:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
     /// C2 (fixes-fr1): F1 checked R17 for a right side's Var at every level, so a correlated
     /// reference to a level above the call, which Postgres evaluates there for the call as for
     /// the `==>`, was dropped where that level groups or outer-joins it: `apple pie` highlighted
