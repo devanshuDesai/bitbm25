@@ -181,14 +181,15 @@ the prewarm script on it once it replays from the new primary.
 ### Promote with Patroni
 
 Patroni runs the `on_role_change` callback when it promotes or demotes Postgres, with three
-arguments: the action, the new role, and the cluster name. On promotion, Patroni 4 passes the
-role `primary`, Patroni 3.0.1 and later 3.x releases pass `master`, and Patroni 3.0.0 passed
-`promoted`. Patroni can start the callback before the promotion finishes.
-[Patroni 4.0.6's `promote`](https://github.com/patroni/patroni/blob/v4.0.6/patroni/postgresql/__init__.py)
-starts it right after it asks Postgres to promote, then waits for the promotion. A prewarm that ran then could skip unlogged indexes and fill a cache that the new timeline
-then deletes. After a promotion, this callback asks the server once a second whether recovery has
-ended, up to 300 times. Then it runs the prewarm script, or writes an error to standard error and
-exits with status 1. It does nothing after a demotion:
+arguments: the action, the new role, and the cluster name. On promotion, Patroni 4 passes the role
+`primary`, Patroni 3.0.1 and later 3.x releases pass `master`, and Patroni 3.0.0 passed `promoted`.
+Patroni can start the callback before the promotion finishes. [Patroni 4.0.6's
+`promote`](https://github.com/patroni/patroni/blob/v4.0.6/patroni/postgresql/__init__.py) starts it
+right after it asks Postgres to promote, then waits for the promotion. A prewarm that runs before
+the promotion finishes can skip unlogged indexes and fill a cache that the new timeline deletes.
+After a promotion, this callback asks the server once a second whether recovery has ended, up to 300
+times. Once it has, the callback runs the prewarm script. After 300 tries, it writes an error to
+standard error and exits with status 1. It does nothing after a demotion:
 
 ```sh
 #!/bin/sh
@@ -487,9 +488,9 @@ Memory under load is not measured yet. These are the consumers:
   text analysis in every backend that searches. Neither `max_mutable_segment_size` nor the
   16,384-row threshold bounds that analysis or a backend's memory, since the list can grow past
   both before a flush runs.
-- A parallel scan that searches the index's parts passes the pending rows' segment from the
-  leader to its workers through shared memory. A matcher scan searches them only to rescore, and
-  otherwise passes no pending segment. When `bitbm25.parallel_pending_bytes` is positive, 64 MB by default,
+- A parallel scan that searches the index's parts passes the pending rows' segment from the leader
+  to its workers through shared memory. A matcher scan searches them only to rescore, and otherwise
+  passes no pending segment. When `bitbm25.parallel_pending_bytes` is positive, 64 MB by default,
   the leader builds the segment's bytes and passes them if they fit. Otherwise, or when the setting
   is 0, the participant that claims the pending rows builds the segment. The setting limits the
   transfer, not the leader's memory.
