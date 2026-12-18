@@ -17,6 +17,15 @@
 # the extraction. The binaries measured are copies private to this run, so a later build into the
 # same directory cannot replace one during the rounds.
 #
+# Each side builds against the dependency versions its commit's Cargo.lock pins. The bench crate is
+# a workspace of its own, so cargo would otherwise resolve its dependencies afresh when its
+# directory is new, to the newest versions then known, and keep them for later runs: a side built
+# on another day can link other versions than its partner (Task 9 build: BASE's directory held
+# unicode-segmentation 1.13.3, a new one 1.14.0, whose word splitting alone read 0.13-0.19% more
+# build instructions). So the commit's Cargo.lock is the bench's, cargo runs offline, and a side
+# is measured only if every registry package it built is a version that lock pins. The log names
+# the compiler, which the caller's environment chooses.
+#
 # Each round runs both sides in alternating order on: build 300000 rows; merge of 8 segments,
 # 600,000 rows, 1 and 4 threads. A line per run gives the phase's seconds and instructions (all
 # threads, around the timed call), the process's instructions and its peak RSS; the medians follow.
@@ -61,13 +70,31 @@ lto = true
 codegen-units = 1
 EOF
 	cp "$HERE/main.rs" "$bench/src/main.rs"
+	cp "$tree/Cargo.lock" "$bench/Cargo.lock"
 	touch "$bench/extracted"
 	sleep 1 # so a binary built from this extraction is newer by any clock granularity
 	if [ -n "${BUILD_LOCK:-}" ]; then
-		(cd "$bench" && /usr/bin/lockf -k "$BUILD_LOCK" cargo build --release) >"$bench/build.log" 2>&1
+		(cd "$bench" && /usr/bin/lockf -k "$BUILD_LOCK" cargo build --release --offline) >"$bench/build.log" 2>&1
 	else
-		(cd "$bench" && cargo build --release) >"$bench/build.log" 2>&1
+		(cd "$bench" && cargo build --release --offline) >"$bench/build.log" 2>&1
 	fi || { tail -20 "$bench/build.log" >&2; exit 1; }
+	pinned=$(python3 - "$tree/Cargo.lock" "$bench/Cargo.lock" <<'EOF'
+import re, sys
+def registry(path):
+    blocks = open(path).read().split("[[package]]")
+    return {(re.search(r'name = "(.*)"', b)[1], re.search(r'version = "(.*)"', b)[1]) for b in blocks if 'source = "registry+' in b}
+pins, built = registry(sys.argv[1]), registry(sys.argv[2])
+extra = sorted(built - pins)
+print(len(built) if not extra else "not pinned: " + ", ".join(f"{n} {v}" for n, v in extra))
+EOF
+)
+	case $pinned in
+	[0-9]*) ;;
+	*)
+		echo "$name ($commit): built $pinned by its Cargo.lock; not measuring" >&2
+		exit 1
+		;;
+	esac
 	bin=$bench/target/release/t9bench
 	if ! grep -q "Compiling bitbm25 v" "$bench/build.log"; then
 		echo "$name ($commit): the build did not compile bitbm25, so its binary may be an earlier one; not measuring (see $bench/build.log)" >&2
@@ -78,13 +105,13 @@ EOF
 		exit 1
 	fi
 	cp "$bin" "$RUN/$name"
-	echo "# $name=$commit: $(grep -E 'Compiling bitbm25|Finished' "$bench/build.log" | tr -s ' ' | tr '\n' ';') binary $(stat -f '%Sm' "$bin")" >>"$OUT"
+	echo "# $name=$commit: $(grep -E 'Compiling bitbm25|Finished' "$bench/build.log" | tr -s ' ' | tr '\n' ';') binary $(stat -f '%Sm' "$bin"); $pinned registry packages, each as its Cargo.lock pins" >>"$OUT"
 }
 
 A=${3%%=*}
 B=${4%%=*}
 [ "$A" != "$B" ] || { echo "the two sides need different names" >&2; exit 2; }
-echo "# engine A/B $LABEL: $3 vs $4, $ROUNDS rounds, from $REPO (bench/engine_ab/ab.sh)" >"$OUT"
+echo "# engine A/B $LABEL: $3 vs $4, $ROUNDS rounds, from $REPO (bench/engine_ab/ab.sh), $(rustc --version)" >"$OUT"
 build_side "$A" "${3#*=}"
 build_side "$B" "${4#*=}"
 
