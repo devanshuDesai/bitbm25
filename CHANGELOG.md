@@ -20,9 +20,11 @@ extension, whose reference is [pg/README.md](pg/README.md).
 - The `==>` operator on `text` and `text[]`. Only a bitbm25 index answers it. With no index on the
   column, the query is an error, never a sequential scan.
 - `bitbm25.score(ctid)`, the row's exact BM25 score for the `==>` on its table, readable above that
-  table's scan. A join can score each table separately. A call that the planner can't bind to a
-  searching scan raises `score-unbound`, or `score-without-search` when no scan in the query
-  searches. A row rechecked after a concurrent update has a NULL score.
+  table's scan. A join can score each table separately. A call evaluated where no scan in the
+  query searches raises `score-without-search`, and one that the planner can't bind to its table's
+  searching scan raises `score-unbound`. An `ORDER BY` of the score of a table with no `==>` can
+  raise `score-unbound` while planning, even in a query with no search. A row rechecked after a
+  concurrent update has a NULL score.
 - `count(*)` computed by the index scan, exact under every isolation level. The scan reads the heap
   to check the visibility of matching rows on pages that aren't all-visible.
 - Index pages follow the WAL rules of Postgres's own indexes, so crash recovery, streaming
@@ -33,8 +35,9 @@ extension, whose reference is [pg/README.md](pg/README.md).
 - Inserts go to a pending list that queries search. When an insert leaves the list over
   `max_mutable_segment_size` bytes or 16,384 rows, the inserter flushes it if the index's structure
   lock is free. Over four times either threshold, the inserter waits for the lock.
-- VACUUM excludes dead rows, flushes the pending list, merges segments when a merge fits in
-  `maintenance_work_mem`, and recycles pages.
+- VACUUM excludes dead rows, flushes the pending list, merges segments as the engine's merge plan
+  and the merge options say, skipping a merge that doesn't fit in `maintenance_work_mem`, and
+  recycles pages.
 - Index options `k1`, `b`, `positions`, `max_mutable_segment_size`, `dead_percent_threshold`,
   `engine_tuning`, `order_field` and `retired`.
 - `retired = true` takes an index out of planning, so a new index can be built beside an old one
@@ -49,7 +52,8 @@ extension, whose reference is [pg/README.md](pg/README.md).
 - `bitbm25.verify(index, deep)` checks the segments of an index's current manifest, their
   exclusions, the pending list and those segments' cache files on the server where it runs. It
   reports the first problem and repairs nothing.
-  `bitbm25.cache_bytes(index)` returns the size of the files in the index's cache directory.
+  `bitbm25.cache_bytes(index)` returns the sum of the lengths of the regular files in the index's
+  cache directory.
 - Errors raised through the extension's diagnostic catalog have a stable id, a SQLSTATE, a HINT
   that names the id, and a page in `pg/docs/errors/`. `bitbm25.explain_error(id)` returns that
   page. Some errors the extension raises directly, and Postgres's own errors such as a numeric
@@ -64,8 +68,9 @@ extension, whose reference is [pg/README.md](pg/README.md).
   rows PlanetScale's Lead returns.
 - Phrases, spans and positional filters need `positions = true`, which defaults to `false`.
   Without positions, such a query fails with `phrase-needs-positions`. Its HINT gives switchover
-  SQL for that field, or, for an index attached to a partitioned index, names the partitioned index
-  to build again.
+  SQL for that field, to run as one file with `psql -X -v ON_ERROR_STOP=1 -f`. The SQL finds the
+  old index by its OID and checks the new one before it swaps them. For an index attached to a
+  partitioned index, the HINT names the partitioned index to build again.
 - `bitbm25.fuzzy_transposition_cost = 1` counts a swap of neighbouring characters as one edit
   instead of two.
 - In the engine, `Query::parse_tin`, `Query::parse_tin_field` and `Query::parse_tin_leaf` read
@@ -126,10 +131,10 @@ extension, whose reference is [pg/README.md](pg/README.md).
   such as `p.body ==> a.topics` plans a parameterized scan inside a nested loop, and
   `bitbm25.match_bound` evaluates it at a hash or merge join.
 - The planner can combine several bitbm25 indexes in one query into one scan, which intersects or
-  unites their results. For eligible queries, `ORDER BY bitbm25.score(ctid) DESC LIMIT k` over
-  several indexes stops once the k-th row is certain. Some plans read the heap row of each
-  candidate to probe another index's leaves. A query that no such plan takes runs the matcher
-  scan.
+  unites their results. Some ordered plans of `ORDER BY bitbm25.score(ctid) DESC LIMIT k` over
+  several indexes stop once the k-th row is certain. Others read every candidate, or read the heap
+  row of each candidate to probe another index's leaves. A query that no such plan takes runs the
+  matcher scan, which row-level security refuses over an index with expressions or a predicate.
 - A restriction that another Postgres index answers can be read as that index's bitmap in the same
   scan. `bitbm25.enable_index_probe`, on by default, controls it.
 - A bitbm25 index that covers the filtered columns can compete with other plans for those filters,
@@ -177,15 +182,18 @@ extension, whose reference is [pg/README.md](pg/README.md).
   table with all of their statistics summed, through compatible, valid indexes attached to one
   partitioned index. Inheritance parents, scoring options and `bitbm25.explain_score` can't use
   global statistics.
-- Index option `partition_by`, which writes the rows of each range of a key to their own segments,
-  so a filter on the key can skip whole segments.
-- `bitbm25.prewarm(index, mode)` makes every segment's cache file ready and reads it through.
+- Index option `partition_by`, with which a build or flush writes the rows of each range of a key
+  to their own segments, so a filter on the key can skip searching whole segments.
+- `bitbm25.prewarm(index, mode)` builds the missing cache files of the index's current segments and
+  reads the files through.
 - x86-64 builds target x86-64-v2, which has POPCNT and SSE4.2. The ranked scan uses SSE on x86-64.
 
 ### Packaging
 
+- No package is published yet.
 - `sh packaging/build.sh <17|18> [pg_config]` builds a release package for one Postgres major
-  version on the machine's architecture, x86-64 or arm64. A package carries every large-data
+  version on the machine's architecture, x86-64 or arm64, as a tree of `pg_config`'s install
+  paths. A package carries every large-data
   tokenizer but `lindera_zh`, and the script fails if CC-CEDICT reaches the package.
 - Package definitions for Debian and Ubuntu, RHEL, Rocky and Fedora, Homebrew, and Docker, and a
   `META.json` for PGXN.
@@ -194,7 +202,8 @@ extension, whose reference is [pg/README.md](pg/README.md).
   feature, and checks that `lindera_zh` is refused and that no function or setting named with the
   `test_` prefix is present.
 - Each package installs the licences and notices of the code and data it embeds under
-  `pg_config --docdir`, in `extension/pg_bitbm25/`.
+  `pg_config --docdir`, in `extension/pg_bitbm25/`. The Homebrew formula installs them in its own
+  `doc` directory.
 
 ### Engine and Python
 
@@ -229,14 +238,19 @@ extension, whose reference is [pg/README.md](pg/README.md).
 
 ### Fixed
 
-- A collection commit that fails keeps its pending adds and deletes for the next commit.
+- A collection commit that fails before it renames the new `MANIFEST` changes nothing and keeps
+  its pending adds and deletes for the next commit. One whose directory sync fails after the rename
+  returns `commit-durability-unknown`: the commit is visible but may not survive a crash, and the
+  collection refuses `add` and `commit` until it is reopened.
 - `Collection::delete` of an id that no `add` has returned yet does nothing.
-- Only a valid `MANIFEST` makes a directory a collection's, and a new collection writes an empty
-  `MANIFEST` on its first open. `Collection::open` refuses a directory that has no `MANIFEST` when
-  any file in it has the name of a segment, deletion or temporary file. It refuses before it
-  creates `LOCK`, adds and removes nothing, and names one such file in the error. A directory that
-  an older version left with a `LOCK` and segments it never committed is refused this way.
-  Unreferenced files are removed only beside a valid `MANIFEST`.
+- Only a regular file named `MANIFEST` makes a directory a collection's, and a new collection writes
+  an empty one on its first open. Without one, `Collection::open` refuses a directory that holds an
+  entry of any kind named like a segment, deletion, `MANIFEST` or temporary file. It refuses before
+  it creates `LOCK`, changes nothing, and names the entry in the error. With one, it syncs the
+  directory, then tries to remove the unreferenced regular files with those names. A new file
+  never replaces an existing entry.
+- `Index::save` refuses while `<path>.tmp` exists, which a crash can leave, instead of following or
+  replacing it.
 
 ## 0.1.0
 
