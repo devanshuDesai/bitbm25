@@ -494,10 +494,19 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
                 _ => {}
             }
         }
+        // the marks are ascending and apart (merged), so of those ending past a unit's start only
+        // the first can join it to the one before: one pass over both
         let mut joined: Vec<std::ops::Range<usize>> = Vec::new();
-        for u in units {
+        let mut next = 0;
+        for (n, u) in units.into_iter().enumerate() {
+            if n % 4096 == 0 {
+                pgrx::check_for_interrupts();
+            }
+            while marks.get(next).is_some_and(|m| m.end <= u.start) {
+                next += 1;
+            }
             match joined.last_mut() {
-                Some(last) if marks.iter().any(|m| m.start < last.end && m.end > u.start) => last.end = u.end,
+                Some(last) if marks.get(next).is_some_and(|m| m.start < last.end) => last.end = u.end,
                 _ => joined.push(u),
             }
         }
@@ -505,6 +514,9 @@ pub(crate) fn ansi(p: &Prepared, document: &str, wrap_to: Option<i32>) -> String
         let mut line = 0usize;
         let mut prev_end = 0usize;
         for (n, u) in joined.iter().enumerate() {
+            if n % 4096 == 0 {
+                pgrx::check_for_interrupts();
+            }
             let gap = prev_end..u.start;
             let gap_text = &document[gap.clone()];
             let w = chars(u.clone());
