@@ -301,6 +301,48 @@ mod tests {
         assert!(t < a * 3 + std::time::Duration::from_millis(200), "20,000 touching marks took {t:?}, apart {a:?}");
     }
 
+    /// Finding 2 (fixes-fr2): a highlight's heap had no bound, so a document large enough for its
+    /// marks to outgrow memory aborted the backend (an infallible allocation) or met the OOM
+    /// killer (an allocation overcommitted). A call whose heap bound passes
+    /// `bitbm25.highlight_memory_limit` is refused before it allocates: 53400, naming the setting.
+    /// Each highlight function alike, standalone and bound to a `==>`; under the default the same
+    /// calls give their whole results, and give them again once the setting is reset.
+    #[pg_test]
+    fn highlight_refused_past_its_memory_limit() {
+        let doc = "a b ".repeat(50_000);
+        Spi::run(&format!("CREATE TABLE hb (body text); INSERT INTO hb VALUES ('{doc}'); CREATE INDEX hb_idx ON hb USING bitbm25 (body)")).unwrap();
+        let calls = [
+            ("highlight", "SELECT length(bitbm25.highlight(body, query => 'a'))::text FROM hb"),
+            ("highlight of an array", "SELECT array_length(bitbm25.highlight(ARRAY[body, body], query => 'a'), 1)::text FROM hb"),
+            ("highlight_ansi", "SELECT length(bitbm25.highlight_ansi(body, 80, query => 'a'))::text FROM hb"),
+            ("highlight_info", "SELECT jsonb_array_length(bitbm25.highlight_info(body, query => 'a')->'marks')::text FROM hb"),
+            ("snippet", "SELECT length(bitbm25.snippet(body, query => 'a'))::text FROM hb"),
+            ("bound highlight", "SELECT length(bitbm25.highlight(body))::text FROM hb WHERE body ==> 'a'"),
+        ];
+        let mut wrong = Vec::new();
+        for (what, sql) in calls {
+            let whole = outcome(sql);
+            if whole.starts_with("ERROR") || whole == "(null)" {
+                wrong.push(format!("{what} under the default: {whole}"));
+            }
+            match Spi::run("SET bitbm25.highlight_memory_limit = '1MB'") {
+                Err(e) => wrong.push(format!("{what}: SET bitbm25.highlight_memory_limit: {e}")),
+                Ok(()) => {
+                    let refused = outcome(sql);
+                    Spi::run("RESET bitbm25.highlight_memory_limit").unwrap();
+                    if !(refused.starts_with("ERROR 53400: ") && refused.contains("bitbm25.highlight_memory_limit")) {
+                        wrong.push(format!("{what} under 1MB: got {refused:?}, want ERROR 53400 naming bitbm25.highlight_memory_limit"));
+                    }
+                }
+            }
+            let again = outcome(sql);
+            if again != whole {
+                wrong.push(format!("{what} after the reset: {again:?}, before {whole:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// Finding 4 (fixes-fr2): the engine's merge of touching marks, behind highlight with tags
     /// and highlight_info, polled no interrupt, so a cancel waited for the whole merge. It polls
     /// every 4,096 marks: a cancel at its second poll (`bitbm25.test_cancel_in_expansion`, the
