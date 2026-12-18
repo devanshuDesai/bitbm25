@@ -139,3 +139,33 @@ fn tinql_leaf_parse_allocates_a_few_times_a_word() {
         assert!(n <= 4 * words + 2, "{text:?}: {n} allocations for {words} words");
     }
 }
+
+/// F6: the heap a highlight holds at its peak, and after, per byte of the document: measured at
+/// 24.4x and 13.9x, outside palloc and `work_mem` (the ledger's proposal bounds it); kept from
+/// growing past that.
+#[test]
+fn highlight_heap_per_document_byte() {
+    use bitbm25::{Highlighter, PositionGaps, Query, TextValue};
+    let _one = SERIAL.lock().unwrap();
+    let words = ["apple", "banana", "the", "of", "running", "quickly", "house", "pie", "grower", "season", "and", "a"];
+    let mut r = 0x9e37_79b9_7f4a_7c15u64;
+    let mut doc = String::new();
+    while doc.len() < 1 << 20 {
+        r ^= r << 13;
+        r ^= r >> 7;
+        r ^= r << 17;
+        let w = words[(r % words.len() as u64) as usize];
+        if r % 7 == 0 { doc.push_str(&format!("{w}{} ", r % 5000)) } else { doc.push_str(w); doc.push(' ') }
+    }
+    for form in ["standard", "standard stem=english", "whitespace"] {
+        let a: Analyzer = form.parse().unwrap();
+        let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "apple OR \"the house\"", &Default::default()).unwrap().0;
+        let hl = Highlighter::new(&[q]).unwrap();
+        let before = LIVE.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        let h = hl.highlights(&a, PositionGaps::Collapse, TextValue::One(&doc)).unwrap();
+        let (peak, held) = (PEAK.load(Relaxed) - before, LIVE.load(Relaxed) - before);
+        eprintln!("{form}: {} bytes, {} tokens, {} marks: peak {peak} ({:.1}x), held {held} ({:.1}x)", doc.len(), h.tokens.len(), h.marks.len(), peak as f64 / doc.len() as f64, held as f64 / doc.len() as f64);
+        assert!(peak <= 25 * doc.len() && held <= 14 * doc.len(), "{form}: peak {peak}, held {held} for {} bytes", doc.len());
+    }
+}
