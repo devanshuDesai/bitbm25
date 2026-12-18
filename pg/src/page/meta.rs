@@ -163,6 +163,19 @@ fn decode(b: &[u8]) -> Meta {
     Meta { layout_version, incarnation, schema, next_chain_id, generation, pending, manifest, blocks, in_flight }
 }
 
+/// Whether recovery is in progress, read before a metapage read (promotion is one-way, so a
+/// metapage read during recovery is never taken as read after it); in test builds also
+/// `bitbm25.test_metapage_in_recovery`.
+pub(crate) fn recovery_in_progress() -> bool {
+    #[cfg(any(test, feature = "pg_test", feature = "injection_points"))]
+    if crate::mutations::TEST_METAPAGE_IN_RECOVERY.get() {
+        crate::mutations::mark("bitbm25-mutation:test_metapage_in_recovery");
+        return true;
+    }
+    // SAFETY: a plain read of the recovery state.
+    unsafe { pg_sys::RecoveryInProgress() }
+}
+
 /// The metapage's content, copied out under a share lock.
 pub(crate) fn read_meta(rel: &PgRelation) -> Meta {
     let b = Buf::read(rel.as_ptr(), 0, Lock::Share);

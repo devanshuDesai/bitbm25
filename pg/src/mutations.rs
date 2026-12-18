@@ -25,6 +25,7 @@ pub(crate) const INVENTORY: &[&str] = &[
     "bitbm25-mutation:test_cancel_in_expansion",
     "bitbm25-mutation:test_skip_merge_lock",
     "bitbm25-mutation:test_unlock_before_exclusion_swap",
+    "bitbm25-mutation:test_metapage_in_recovery",
     // SQL functions that change an index's pages
     "bitbm25-mutation:test_rewrite_pending_body",
     "bitbm25-mutation:test_append_head",
@@ -67,6 +68,9 @@ pub(crate) static TEST_SKIP_COMPLETION_CHECK: GucSetting<bool> = GucSetting::<bo
 /// `bitbm25.test_reference_leave_one_out`: `test_reference_check`'s reference leaves the pending
 /// list's first row out (its positive control).
 pub(crate) static TEST_REFERENCE_LEAVE_ONE_OUT: GucSetting<bool> = GucSetting::<bool>::new(false);
+/// `bitbm25.test_metapage_in_recovery`: a metapage read takes recovery as in progress, as a
+/// standby's read before its promotion does (fixes-fr2 finding 3).
+pub(crate) static TEST_METAPAGE_IN_RECOVERY: GucSetting<bool> = GucSetting::<bool>::new(false);
 
 /// `bitbm25.test_pending_alloc_blocks`: blocks `link` takes, in order, for new pending pages,
 /// comma-separated; each must be free ('': the allocator's choice).
@@ -243,6 +247,14 @@ pub(crate) fn register_gucs() {
         c"Test builds: the exactness reference leaves the pending list's first row out.",
         c"The reference check's positive control.",
         &TEST_REFERENCE_LEAVE_ONE_OUT,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"bitbm25.test_metapage_in_recovery",
+        c"Test builds: a metapage read takes recovery as in progress.",
+        c"A standby's read before its promotion, on a primary.",
+        &TEST_METAPAGE_IN_RECOVERY,
         GucContext::Suset,
         GucFlags::default(),
     );
