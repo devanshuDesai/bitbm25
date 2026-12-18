@@ -62,12 +62,12 @@ Engine build and merge (bench/engine_ab/ab.sh, base 09b7d47 against head 7b5916a
 |---|---|---|---|---|
 | build 300,000 | 6 rounds | 49.9752 [49.9651-50.0011] | 49.9968 [49.9851-50.0020] | +0.04% |
 | build 300,000 | 10 rounds | 49.9593 [49.9484-50.0214] | 49.9919 [49.9677-50.0600] | +0.07% |
-| merge 8 segments, 1 thread | 6 rounds | 14.0257 [14.0191-14.0381] | 14.0399 [14.0249-14.0577] | +0.10% |
+| merge 8 segments, 1 thread | 6 rounds | 14.0257 [14.0191-14.0381] | 14.0399 [14.0249-14.0577] | +0.101% |
 | merge 8 segments, 1 thread | 10 rounds | 14.0244 [14.0151-14.0483] | 14.0226 [14.0012-14.0486] | -0.01% |
 | merge 8 segments, 4 threads | 6 rounds | 14.1033 [14.0908-14.1590] | 14.1038 [14.0933-14.1530] | +0.00% |
-| merge 8 segments, 4 threads | 10 rounds | 14.1126 [14.0915-14.1607] | 14.0981 [14.0897-14.1397] | -0.10% |
+| merge 8 segments, 4 threads | 10 rounds | 14.1126 [14.0915-14.1607] | 14.0981 [14.0897-14.1397] | -0.102% |
 
-- Ruling (engine A/B): within ±0.1%. No file the merge runs was changed (the engine's changes are long.rs's cold branch and, unused here, the vendored stemmer, which this bench's own workspace doesn't patch in); the merge rows flip sign between runs and each side's range spans the other's median, so the ±0.1% they touch is the bench's floor, not the change.
+- Ruling (engine A/B): two merge medians land just past ±0.1%, at +0.101% (1 thread, 6 rounds) and -0.102% (4 threads, 10 rounds); the rest are within it (corrected in fixes-fr1, M4: this line said "within ±0.1%", and the table rounded both to 0.10%). No file the merge runs was changed (the engine's changes are long.rs's cold branch and, unused here, the vendored stemmer, which this bench's own workspace doesn't patch in); the merge rows flip sign between runs and each side's range spans the other's median, so the ±0.1% they touch is the bench's floor, not the change.
 - Controller ruling (F6): follow ts_headline's model. Memory stays proportional to the document with no work_mem cap, but every growing allocation is fallible and fails as ERROR 53200, never as an abort. Build option (3) and the costed local rework, keeping only the parts that don't slow the highlight A/B. Option (2) turns today's successes into errors, which ts_headline never does: not built. Option (1), the windowed matcher, is a new design, carried to T8. Brief: f6-brief.md. Cost if wrong: a document near 1 GB still needs about 25 GB of heap to highlight, and fails cleanly where that memory isn't available.
 - Controller triage (Codex review, /Volumes/ExternalData/esd-logs/fixes-codex-review.md, NOT ALIGNED 4/6/5): C1–C4 and I1–I6 enter fix round 1 (fr1-brief.md), with F6 folded in as C4. Order: C1 crash, C2 and C3 wrong results, I1 false corruption, I3, I2, F6, then the harness (I4–I6). M1–M5 deferred below.
 - fixes-fr1: minor (deferred): M1 W9 stays a mitigation; slots follow available_parallelism(), and an explicit test-thread override can exceed it.
