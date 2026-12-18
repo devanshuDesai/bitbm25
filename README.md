@@ -133,7 +133,7 @@ Nothing else is syntax. Other engines' constructs are read as words: `title:appl
 `apple^2` (a boost), `"a b"~2` (slop), `a NEAR/3 b` and `AT LEAST 2 OF [...]` (TIN) search for the
 words they are made of. Fields, boosts, proximity and minimum-should-match don't exist yet.
 
-Words are split where the analyzer splits text: on ASCII whitespace for `whitespace`, on any Unicode
+Words are split where the analyzer splits text: on Unicode whitespace for `whitespace`, on any Unicode
 space for `standard`. Each word then goes through the analyzer:
 - A word that yields no terms (a stopword, punctuation) is dropped.
 - A word that yields several (`wi-fi`) becomes their AND.
@@ -308,7 +308,7 @@ given the one the index was built with (a different one gives wrong results, not
 ## File format
 
 A segment is the in-memory arrays as they are, after a header. The header holds:
-- a magic number and a format version (6; a build reads `SEGMENT_FORMATS`, and others are refused
+- a magic number and a format version (7; a build reads `SEGMENT_FORMATS`, and others are refused
   with an `Incompatible` error);
 - the parameters the index was built with (k1, b, block size), the row order, whether positions are
   stored, and the widths of the lengths and ids columns (as narrow as their values allow);
@@ -359,11 +359,9 @@ them, as in Lucene, Tantivy and ParadeDB. A segment more than a fifth deleted is
 next commit.
 
 Not yet:
-- **A Postgres host:** WAL, MVCC visibility, VACUUM and replicas are a host's; one is being built
-  on the contract (`docs/superpowers/plans/2026-11-25-postgres-extension.md`).
 - **New rows before a commit:** rows become searchable a segment at a time, at `commit`.
 - **Background merging:** merges run inside `commit` and block adds, though not queries.
-- **Query language:** fields, facets; TIN's dense-term elision.
+- **Query language:** fields; TIN's dense-term elision.
 
 ## Analysis speed
 
