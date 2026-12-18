@@ -1219,9 +1219,9 @@ impl Doc {
 
     /// Step 4: the bitbm25 index of the document's base table holding it (as Lead's
     /// `find_matching_tin_index`): a plain column by attribute number, an expression by
-    /// `equal()` at varno 1, a jsonb sub-field by its column; retired indexes skipped; a partial
-    /// index only when the quals imply its predicate; two candidates with different settings
-    /// raise `index-settings-conflict`.
+    /// `equal()` at varno 1, a jsonb sub-field by its column or as an expression of its own (a
+    /// text field); retired indexes skipped; a partial index only when the quals imply its
+    /// predicate; two candidates with different settings raise `index-settings-conflict`.
     unsafe fn find_index(&self) -> Option<(pg_sys::Oid, i16, Option<Vec<String>>)> {
         let (bq, varno, relid, expr) = self.base?;
         // SAFETY: catalog reads of a table and its indexes, locked as the planner holds them.
@@ -1232,12 +1232,14 @@ impl Doc {
             };
             let at1: *mut pg_sys::Node = pg_sys::copyObjectImpl(doc.cast()).cast();
             pg_sys::ChangeVarNodes(at1, varno, 1, 0);
+            let whole: *mut pg_sys::Node = pg_sys::copyObjectImpl(expr.cast()).cast();
+            pg_sys::ChangeVarNodes(whole, varno, 1, 0);
             let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
             let heap = pg_sys::table_open(relid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
             let indexes: Vec<pg_sys::Oid> = PgList::<pg_sys::Oid>::from_pg(pg_sys::RelationGetIndexList(heap)).iter_oid().collect();
             pg_sys::table_close(heap, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
             let mut clauses = None;
-            let mut found: Vec<(pg_sys::Oid, i16, (String, String, u64, u64, bool))> = Vec::new();
+            let mut found: Vec<(pg_sys::Oid, i16, Option<Vec<String>>, (String, String, u64, u64, bool))> = Vec::new();
             for oid in indexes {
                 let rel = PgRelation::with_lock(oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
                 let r = rel.as_ptr();
@@ -1249,23 +1251,25 @@ impl Doc {
                 let keys = std::slice::from_raw_parts(ix.indkey.values.as_ptr(), ix.indnkeyatts as usize);
                 let exprs = nodes(pg_sys::RelationGetIndexExpressions(r));
                 let mut next_expr = 0;
-                let mut attno = None;
+                let mut hit = None;
                 for (k, &key) in keys.iter().enumerate() {
-                    let hit = if key != 0 {
-                        tag(at1) == T::T_Var && (*at1.cast::<pg_sys::Var>()).varattno == key && (*at1.cast::<pg_sys::Var>()).varlevelsup == 0
+                    // a jsonb path is the jsonb column's; a plain jsonb column is no text field
+                    let is_json = *(*r).rd_opcintype.add(k) == pg_sys::JSONBOID;
+                    let field = if key != 0 {
+                        let column = tag(at1) == T::T_Var && (*at1.cast::<pg_sys::Var>()).varattno == key && (*at1.cast::<pg_sys::Var>()).varlevelsup == 0;
+                        (column && path.is_some() == is_json).then(|| path.clone())
                     } else {
                         let e = exprs.get(next_expr).copied();
                         next_expr += 1;
-                        path.is_none() && e.is_some_and(|e| pg_sys::equal(at1.cast(), pg_sys::strip_implicit_coercions(e).cast()))
+                        // the whole document, a jsonb sub-field's too, as a text field
+                        (!is_json && e.is_some_and(|e| pg_sys::equal(whole.cast(), pg_sys::strip_implicit_coercions(e).cast()))).then_some(None)
                     };
-                    // a jsonb path is the jsonb column's; a plain jsonb column is no text field
-                    let is_json = *(*r).rd_opcintype.add(k) == pg_sys::JSONBOID;
-                    if hit && path.is_some() == is_json {
-                        attno = Some(k as i16 + 1);
+                    if let Some(path) = field {
+                        hit = Some((k as i16 + 1, path));
                         break;
                     }
                 }
-                let Some(attno) = attno else { continue };
+                let Some((attno, path)) = hit else { continue };
                 let pred = pg_sys::RelationGetIndexPredicate(r);
                 if !pred.is_null() {
                     pg_sys::ChangeVarNodes(pred.cast(), 1, varno, 0);
@@ -1275,10 +1279,10 @@ impl Doc {
                     }
                 }
                 let f = crate::options::field_options(&rel, if path.is_some() { 0 } else { attno });
-                found.push((oid, attno, (f.analyzer.to_string(), f.search_analyzer.map(|a| a.to_string()).unwrap_or_default(), f.params.k1.to_bits(), f.params.b.to_bits(), f.positions)));
+                found.push((oid, attno, path, (f.analyzer.to_string(), f.search_analyzer.map(|a| a.to_string()).unwrap_or_default(), f.params.k1.to_bits(), f.params.b.to_bits(), f.positions)));
             }
-            let (first, attno, settings) = found.first().cloned()?;
-            if let Some(other) = found.iter().find(|f| f.2 != settings) {
+            let (first, attno, path, settings) = found.first().cloned()?;
+            if let Some(other) = found.iter().find(|f| f.3 != settings) {
                 let mut names = [rel_name(first), rel_name(other.0)];
                 names.sort();
                 Diag::new("index-settings-conflict", PgSqlErrorCode::ERRCODE_AMBIGUOUS_PARAMETER, format!("bitbm25 indexes {} and {} on {} have different settings for the highlighted document; drop one", names[0], names[1], rel_name(relid)))
