@@ -1371,12 +1371,6 @@ impl Doc {
         let (bq, varno, relid, expr) = self.base?;
         // SAFETY: catalog reads of a table and its indexes, locked as the planner holds them.
         unsafe {
-            let (doc, path) = match json_path(expr) {
-                Some((col, p)) => (col, Some(p)),
-                None => (expr, None),
-            };
-            let at1: *mut pg_sys::Node = pg_sys::copyObjectImpl(doc.cast()).cast();
-            pg_sys::ChangeVarNodes(at1, varno, 1, 0);
             let whole: *mut pg_sys::Node = pg_sys::copyObjectImpl(expr.cast()).cast();
             pg_sys::ChangeVarNodes(whole, varno, 1, 0);
             let am = pg_sys::get_index_am_oid(c"bitbm25".as_ptr(), true);
@@ -1396,20 +1390,18 @@ impl Doc {
                 let keys = std::slice::from_raw_parts(ix.indkey.values.as_ptr(), ix.indnkeyatts as usize);
                 let mut exprs = nodes(pg_sys::RelationGetIndexExpressions(r)).into_iter();
                 let key_exprs: Vec<_> = keys.iter().map(|&key| if key == 0 { exprs.next() } else { None }).collect();
-                let column = |n: *mut pg_sys::Node, key: i16| key != 0 && tag(n) == T::T_Var && (*n.cast::<pg_sys::Var>()).varattno == key && (*n.cast::<pg_sys::Var>()).varlevelsup == 0;
-                // as the scan answers a `==>` (`target_of`): a text field holding the whole
-                // document, a jsonb sub-field's too, before a jsonb column holding it as a path;
-                // a keyword or typed column holds no document (its options are no text field's)
-                let text = (0..keys.len()).find(|&k| {
-                    matches!(crate::descriptor::opclass_of(&rel, k), crate::descriptor::Opclass::Text)
-                        && (column(whole, keys[k]) || key_exprs[k].is_some_and(|e| pg_sys::equal(whole.cast(), pg_sys::strip_implicit_coercions(e).cast())))
-                });
-                let hit = match (text, &path) {
-                    (Some(k), _) => Some((k, None)),
-                    (None, Some(p)) => (0..keys.len()).find(|&k| matches!(crate::descriptor::opclass_of(&rel, k), crate::descriptor::Opclass::Json) && column(at1, keys[k])).map(|k| (k, Some(p.clone()))),
-                    (None, None) => None,
+                // key k is n: its column, or its expression (at varno 1)
+                let holds = |n: *mut pg_sys::Node, k: usize| {
+                    let var = keys[k] != 0 && tag(n) == T::T_Var && (*n.cast::<pg_sys::Var>()).varattno == keys[k] && (*n.cast::<pg_sys::Var>()).varlevelsup == 0;
+                    var || key_exprs[k].is_some_and(|e| pg_sys::equal(n.cast(), pg_sys::strip_implicit_coercions(e).cast()))
                 };
-                let Some((k, path)) = hit else { continue };
+                // the key the scan answers a `==>` on the document from (`bind_key`)
+                let types = std::slice::from_raw_parts((*r).rd_opcintype, keys.len());
+                let (k, path) = match crate::scan::pred::bind_key(types, holds, whole) {
+                    Some(crate::scan::pred::KeyBind::Text(k)) => (k, None),
+                    Some(crate::scan::pred::KeyBind::Path(k, p)) => (k, Some(p)),
+                    None => continue,
+                };
                 let attno = k as i16 + 1;
                 let pred = pg_sys::RelationGetIndexPredicate(r);
                 if !pred.is_null() {
@@ -1431,38 +1423,6 @@ impl Doc {
                     .raise()
             }
             Some((first, attno, path))
-        }
-    }
-}
-
-/// A jsonb sub-field: `col ->> 'k'`, `col #>> '{a,b}'` or a `->` chain of constant keys ending in
-/// `->>`, over a Var: the Var and the path.
-unsafe fn json_path(n: *mut pg_sys::Node) -> Option<(*mut pg_sys::Node, Vec<String>)> {
-    // SAFETY: nodes read by tag.
-    unsafe {
-        if tag(n) != T::T_OpExpr {
-            return None;
-        }
-        let args = |n: *mut pg_sys::Node| {
-            let a = nodes((*n.cast::<pg_sys::OpExpr>()).args);
-            (a.len() == 2).then(|| (pg_sys::strip_implicit_coercions(a[0]), pg_sys::strip_implicit_coercions(a[1])))
-        };
-        let (mut cur, key) = args(n)?;
-        let mut path = match pg_sys::get_opcode((*n.cast::<pg_sys::OpExpr>()).opno).to_u32() {
-            pg_sys::F_JSONB_OBJECT_FIELD_TEXT => vec![const_text(key)?],
-            pg_sys::F_JSONB_EXTRACT_PATH_TEXT => const_text_array(key)?,
-            _ => return None,
-        };
-        loop {
-            if tag(cur) == T::T_Var {
-                return (pg_sys::exprType(cur) == pg_sys::JSONBOID && !path.is_empty()).then_some((cur, path));
-            }
-            if tag(cur) != T::T_OpExpr || pg_sys::get_opcode((*cur.cast::<pg_sys::OpExpr>()).opno).to_u32() != pg_sys::F_JSONB_OBJECT_FIELD {
-                return None;
-            }
-            let (l, k) = args(cur)?;
-            path.insert(0, const_text(k)?);
-            cur = l;
         }
     }
 }

@@ -361,8 +361,11 @@ unsafe fn field_settings(index: *mut pg_sys::IndexOptInfo, left: *mut pg_sys::No
     unsafe {
         let r = PgRelation::with_lock((*index).indexoid, pg_sys::NoLock as pg_sys::LOCKMODE);
         let d = crate::descriptor::read_descriptor(&r, &crate::page::meta::read_meta(&r));
-        let col = (0..(*index).nkeycolumns).find(|&c| pg_sys::match_index_to_operand(left, c, index)).map(|c| c as i16 + 1);
-        match col.and_then(|c| d.base.fields.iter().find(|f| f.column == c)) {
+        let text = match crate::scan::pred::bind_on(index, left) {
+            Some(crate::scan::pred::KeyBind::Text(k)) => d.base.fields.iter().find(|f| f.column == k as i16 + 1),
+            _ => None,
+        };
+        match text {
             Some(f) => (f.analyzer.clone(), f.search_analyzer.clone(), f.k1.to_bits(), f.b.to_bits()),
             None => d.base.json.as_ref().map_or_else(Default::default, |f| (f.analyzer.clone(), f.search_analyzer.clone(), f.k1.to_bits(), f.b.to_bits())),
         }

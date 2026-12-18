@@ -155,12 +155,12 @@ pub(crate) fn postings(q: &Query, f: &FieldStats, n: f64) -> f64 {
     }
 }
 
-/// The engine field `left` is in `index` (an index column that is a text field), if any.
+/// The engine field `left` binds to in `index` (`bind_on`: a text key), if any.
 unsafe fn field_of(index: *mut pg_sys::IndexOptInfo, desc: &crate::descriptor::Descriptor, left: *mut pg_sys::Node) -> Option<u16> {
     // SAFETY: the planner's index info.
     unsafe {
-        let c = (0..(*index).nkeycolumns).find(|&c| pg_sys::match_index_to_operand(left, c, index))?;
-        desc.base.fields.iter().position(|f| f.column == c as i16 + 1).map(|f| f as u16)
+        let crate::scan::pred::KeyBind::Text(k) = crate::scan::pred::bind_on(index, left)? else { return None };
+        desc.base.fields.iter().position(|f| f.column == k as i16 + 1).map(|f| f as u16)
     }
 }
 

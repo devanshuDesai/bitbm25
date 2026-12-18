@@ -378,12 +378,7 @@ impl<'a> Ctx<'a> {
         for k in 0..=self.others.len() {
             (self.index, self.desc) = if k == 0 { main } else { self.others[k - 1] };
             // SAFETY: as above, over source k's index.
-            let t = unsafe {
-                match self.index_column(strip(left)).and_then(|c| self.desc.base.fields.iter().position(|f| f.column == c as i16 + 1)) {
-                    Some(f) => Some(LeafTarget::Field(f as u16)),
-                    None => self.json_path(left).map(|(c, p)| LeafTarget::Path(c, p)),
-                }
-            };
+            let t = unsafe { self.leaf_target(left) };
             if let Some(t) = t {
                 found = Some((source_number(k, self.others.len() + 1), t));
                 break;
@@ -391,6 +386,15 @@ impl<'a> Ctx<'a> {
         }
         (self.index, self.desc) = main;
         found
+    }
+
+    /// Where a `==>` on `doc` reads this index (`bind_on`): a text field, or a jsonb column's path.
+    unsafe fn leaf_target(&self, doc: *mut pg_sys::Node) -> Option<LeafTarget> {
+        // SAFETY: the planner's index info and an expression of its relation.
+        match unsafe { bind_on(self.index, doc) }? {
+            KeyBind::Text(k) => self.desc.base.fields.iter().position(|f| f.column == k as i16 + 1).map(|f| LeafTarget::Field(f as u16)),
+            KeyBind::Path(k, path) => Some(LeafTarget::Path(k as i16 + 1, path)),
+        }
     }
 
     /// Source `k`'s descriptor.
@@ -459,45 +463,11 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
-    /// A jsonb path expression on an indexed jsonb column: `col ->> 'k'`, `col #>> '{a,b}'`, or
-    /// `col -> 'a' -> 'b' ->> 'c'` with constant keys. Returns (index column, path).
+    /// A jsonb path `n` reads on one of this index's jsonb columns (`json_key_path`): the column
+    /// (1-based) and the path.
     unsafe fn json_path(&self, n: *mut pg_sys::Node) -> Option<(i16, Vec<String>)> {
-        // SAFETY: planner nodes, read by their tags.
-        unsafe {
-            let n = strip(n);
-            if tag(n) != pg_sys::NodeTag::T_OpExpr {
-                return None;
-            }
-            let func = pg_sys::get_opcode((*n.cast::<pg_sys::OpExpr>()).opno);
-            let (l, r) = args2(n)?;
-            let keys: Vec<String> = match func.to_u32() {
-                pg_sys::F_JSONB_OBJECT_FIELD_TEXT => vec![const_text(r)?],
-                pg_sys::F_JSONB_EXTRACT_PATH_TEXT => const_text_array(r).filter(|k| object_keys_only(k))?,
-                _ => return None,
-            };
-            let (col, mut prefix) = self.json_prefix(l)?;
-            prefix.extend(keys);
-            Some((col, prefix))
-        }
-    }
-
-    /// `col` or `col -> 'a' -> 'b'` (object field, jsonb result) on an indexed jsonb column.
-    unsafe fn json_prefix(&self, n: *mut pg_sys::Node) -> Option<(i16, Vec<String>)> {
-        // SAFETY: as above.
-        unsafe {
-            let n = strip(n);
-            if let Some(c) = self.index_column(n) {
-                let col = c as i16 + 1;
-                return self.desc.base.json_columns.contains(&col).then(|| (col, Vec::new()));
-            }
-            if tag(n) == pg_sys::NodeTag::T_OpExpr && pg_sys::get_opcode((*n.cast::<pg_sys::OpExpr>()).opno).to_u32() == pg_sys::F_JSONB_OBJECT_FIELD {
-                let (l, r) = args2(n)?;
-                let (col, mut p) = self.json_prefix(l)?;
-                p.push(const_text(r)?);
-                return Some((col, p));
-            }
-            None
-        }
+        // SAFETY: the planner's index info and an expression of its relation.
+        unsafe { json_key_path(key_types(self.index), |n, k| pg_sys::match_index_to_operand(n, k as i32, self.index), n).map(|(k, p)| (k as i16 + 1, p)) }
     }
 
     /// Classifies an atom (no AND/OR; a NOT only as the caller's).
@@ -573,13 +543,7 @@ impl<'a> Ctx<'a> {
             let (Some(doc), Some(query), Some(ix)) = (args.get_ptr(0), args.get_ptr(1), args.get_ptr(2)) else { return self.unrecognized(n) };
             let ix = strip(ix);
             let ours = tag(ix) == pg_sys::NodeTag::T_Const && pg_sys::Oid::from((*ix.cast::<pg_sys::Const>()).constvalue.value() as u32) == (*self.index).indexoid;
-            let target = match self.index_column(strip(doc)).and_then(|c| self.desc.base.fields.iter().position(|f| f.column == c as i16 + 1)) {
-                Some(f) if ours => LeafTarget::Field(f as u16),
-                _ => match self.json_path(doc) {
-                    Some((col, path)) if ours => LeafTarget::Path(col, path),
-                    _ => return self.unrecognized(n),
-                },
-            };
+            let Some(target) = self.leaf_target(doc).filter(|_| ours) else { return self.unrecognized(n) };
             if pg_sys::contain_volatile_functions(query) || pg_sys::contain_subplans(query) {
                 return self.unrecognized(n);
             }
@@ -1293,44 +1257,79 @@ fn object_keys_only(path: &[String]) -> bool {
     !path.is_empty() && !path.iter().any(|k| subscript(k))
 }
 
-/// Whether `left` (a `==>`'s left side) is a text field of `index`: any key column, or a jsonb
-/// path on one of its jsonb columns.
-pub(crate) unsafe fn leaf_matches(index: *mut pg_sys::IndexOptInfo, left: *mut pg_sys::Node) -> bool {
-    // SAFETY: the planner's index info and nodes read by their tags.
+/// Where a `==>` on a document binds in one index.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum KeyBind {
+    /// A text key (0-based) holding the whole document.
+    Text(usize),
+    /// A jsonb key (0-based) holding the column the document reads, and the path it reads.
+    Path(usize, Vec<String>),
+}
+
+/// Where a `==>` on `doc` binds in an index whose keys' opclass input types are `opcintype`
+/// (`holds(n, k)`: key `k` is `n`): the first text key holding the whole document, else the
+/// first jsonb key holding the column `doc` reads as a path. A keyword or typed key holds no
+/// document. The one rule of the scan's targets, the planner's settings check, join binding,
+/// costing and the highlight (fixes-fr2 finding 1), so none answers from a key another doesn't.
+pub(crate) unsafe fn bind_key(opcintype: &[pg_sys::Oid], holds: impl Fn(*mut pg_sys::Node, usize) -> bool, doc: *mut pg_sys::Node) -> Option<KeyBind> {
+    // SAFETY: nodes read by their tags.
     unsafe {
-        let n = strip(left);
-        if (0..(*index).nkeycolumns).any(|c| pg_sys::match_index_to_operand(n, c, index)) {
-            return true;
+        let doc = strip(doc);
+        let text = (0..opcintype.len()).find(|&k| matches!(opcintype[k], pg_sys::TEXTOID | pg_sys::TEXTARRAYOID) && holds(doc, k));
+        match text {
+            Some(k) => Some(KeyBind::Text(k)),
+            None => json_key_path(opcintype, holds, doc).map(|(k, p)| KeyBind::Path(k, p)),
         }
-        // a jsonb path: `->>`/`#>>` with constant keys over `->` with constant keys over a jsonb
-        // key column, nothing else (an expression over a column is not that column)
+    }
+}
+
+/// The first jsonb key (0-based) holding the column `n` reads as a path, and the path: `->>` or
+/// `#>>` with constant object keys over `->`s with constant keys over that key, nothing else (an
+/// expression over a column is not that column).
+unsafe fn json_key_path(opcintype: &[pg_sys::Oid], holds: impl Fn(*mut pg_sys::Node, usize) -> bool, n: *mut pg_sys::Node) -> Option<(usize, Vec<String>)> {
+    // SAFETY: nodes read by their tags.
+    unsafe {
+        let n = strip(n);
         if tag(n) != pg_sys::NodeTag::T_OpExpr {
-            return false;
+            return None;
         }
-        let Some((mut cur, key)) = args2(n) else { return false };
-        let ok = match pg_sys::get_opcode((*n.cast::<pg_sys::OpExpr>()).opno).to_u32() {
-            pg_sys::F_JSONB_OBJECT_FIELD_TEXT => const_text(key).is_some(),
-            pg_sys::F_JSONB_EXTRACT_PATH_TEXT => const_text_array(key).is_some_and(|k| object_keys_only(&k)),
-            _ => false,
+        let (mut cur, key) = args2(n)?;
+        let mut path = match pg_sys::get_opcode((*n.cast::<pg_sys::OpExpr>()).opno).to_u32() {
+            pg_sys::F_JSONB_OBJECT_FIELD_TEXT => vec![const_text(key)?],
+            pg_sys::F_JSONB_EXTRACT_PATH_TEXT => const_text_array(key).filter(|k| object_keys_only(k))?,
+            _ => return None,
         };
-        if !ok {
-            return false;
-        }
         loop {
             cur = strip(cur);
-            if (0..(*index).nkeycolumns).any(|c| pg_sys::match_index_to_operand(cur, c, index)) {
-                return pg_sys::exprType(cur) == pg_sys::JSONBOID;
+            if let Some(k) = (0..opcintype.len()).find(|&k| opcintype[k] == pg_sys::JSONBOID && holds(cur, k)) {
+                return Some((k, path));
             }
             if tag(cur) != pg_sys::NodeTag::T_OpExpr || pg_sys::get_opcode((*cur.cast::<pg_sys::OpExpr>()).opno).to_u32() != pg_sys::F_JSONB_OBJECT_FIELD {
-                return false;
+                return None;
             }
-            let Some((l, k)) = args2(cur) else { return false };
-            if const_text(k).is_none() {
-                return false;
-            }
+            let (l, k) = args2(cur)?;
+            path.insert(0, const_text(k)?);
             cur = l;
         }
     }
+}
+
+/// The planner's key opclass input types of `index`.
+unsafe fn key_types<'a>(index: *mut pg_sys::IndexOptInfo) -> &'a [pg_sys::Oid] {
+    // SAFETY: the planner's index info: one opclass input type per key column.
+    unsafe { std::slice::from_raw_parts((*index).opcintype, (*index).nkeycolumns as usize) }
+}
+
+/// `bind_key` over the planner's `index`.
+pub(crate) unsafe fn bind_on(index: *mut pg_sys::IndexOptInfo, doc: *mut pg_sys::Node) -> Option<KeyBind> {
+    // SAFETY: the planner's index info and expressions of its relation.
+    unsafe { bind_key(key_types(index), |n, k| pg_sys::match_index_to_operand(n, k as i32, index), doc) }
+}
+
+/// Whether `left` (a `==>`'s left side) binds in `index` (`bind_on`).
+pub(crate) unsafe fn leaf_matches(index: *mut pg_sys::IndexOptInfo, left: *mut pg_sys::Node) -> bool {
+    // SAFETY: as `bind_on`.
+    unsafe { bind_on(index, left).is_some() }
 }
 
 /// The covered column `n` is, resolved as filters resolve it (`Ctx::covered`): for the aggregate

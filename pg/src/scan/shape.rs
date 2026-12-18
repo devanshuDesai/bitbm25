@@ -383,27 +383,12 @@ impl Bind {
         }
     }
 
-    /// The index key column (1-based) `doc` is in `index`: the column itself, or the jsonb column
-    /// a path expression reads.
+    /// The index key column (1-based) a `==>` on `doc` binds to in `index` (`bind_on`): a text
+    /// key holding it, or the jsonb key a path expression reads.
     unsafe fn column(index: *mut pg_sys::IndexOptInfo, doc: *mut pg_sys::Node) -> Option<i16> {
         // SAFETY: the planner's index info and expressions.
-        unsafe {
-            if !crate::scan::pred::leaf_matches(index, doc) {
-                return None;
-            }
-            let mut n = doc;
-            loop {
-                if let Some(c) = (0..(*index).nkeycolumns).find(|&c| pg_sys::match_index_to_operand(n, c, index)) {
-                    return Some(c as i16 + 1);
-                }
-                if tag(n) != pg_sys::NodeTag::T_OpExpr {
-                    return None;
-                }
-                n = PgList::<pg_sys::Node>::from_pg((*n.cast::<pg_sys::OpExpr>()).args).get_ptr(0)?;
-                while tag(n) == pg_sys::NodeTag::T_RelabelType {
-                    n = (*n.cast::<pg_sys::RelabelType>()).arg.cast();
-                }
-            }
+        match unsafe { crate::scan::pred::bind_on(index, doc) }? {
+            crate::scan::pred::KeyBind::Text(k) | crate::scan::pred::KeyBind::Path(k, _) => Some(k as i16 + 1),
         }
     }
 
