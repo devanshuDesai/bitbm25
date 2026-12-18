@@ -330,7 +330,7 @@ defaults never depend on the tokenizer (TIN's rule).
   tokenizer the build lacks fails with `analyzer-not-built`, naming the feature.
 - **Known limits.** `ngram` emits up to `ngram_max - ngram_min + 1` grams at each character
   position, and `edge_ngram` that many at the start of each word. That count doesn't bound the
-  index's size: measure it on representative data. A wildcard or fuzzy pattern on an n-gram field
+  index's size, so measure it on representative data. A wildcard or fuzzy pattern on an n-gram field
   is cut into grams too. For Japanese, use `accent_folding = 'preserve'`: the default
   folding takes dakuten and handakuten off kana (Unicode decomposes them into combining marks).
 
@@ -729,5 +729,5 @@ The churn took 168 s on pg_search and 245 s on pg_bitbm25. Below 1.000 top-10 co
 churn is the statistics rule above: replaced row versions count in BM25 statistics until VACUUM
 rewrites their segments, so scores drift slightly from a reference computed on live rows only.
 
-These numbers predate phrases. They are historical measurements: this repository doesn't hold the
-harness or the setup that produced them.
+These numbers predate phrases. They are historical measurements, and this repository doesn't hold
+the harness or the setup that produced them.
