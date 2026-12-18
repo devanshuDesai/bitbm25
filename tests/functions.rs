@@ -67,6 +67,27 @@ fn merge_touching_unites_parts() {
     assert_eq!(got, [m(0, 0..4, &[0, 1]), m(0, 5..6, &[0]), m(1, 0..1, &[1])]);
 }
 
+/// I2: the merge is linear in the marks when touching marks hold distinct terms (each merge
+/// recounted every term the merged mark held: highlight with tags, and highlight_info, ran
+/// quadratic before their first interrupt check). Its terms rule is unchanged: each term as many
+/// times as the mark holding it most often has it.
+#[test]
+fn merge_touching_is_linear() {
+    let marks = |gap: usize| -> Vec<Mark> { (0..8_000).map(|i| Mark { element: 0, range: i * (5 + gap)..i * (5 + gap) + 5, parts: vec![0], terms: vec![format!("{}", 10_000 + i)] }).collect() };
+    let (touching, apart) = (marks(0), marks(1));
+    let time = |m: &[Mark]| (0..3).map(|_| {
+        let t = std::time::Instant::now();
+        let n = merge_touching(m).len();
+        (t.elapsed(), n)
+    }).min().unwrap();
+    let ((t, n), (a, k)) = (time(&touching), time(&apart));
+    assert_eq!((n, k), (1, 8_000));
+    assert!(t < a * 3 + std::time::Duration::from_millis(50), "8,000 touching marks merged in {t:?}, apart in {a:?}");
+    let m = |range: Range<usize>, terms: &[&str]| Mark { element: 0, range, parts: vec![0], terms: terms.iter().map(|t| t.to_string()).collect() };
+    let got = merge_touching(&[m(0..2, &["a", "b", "a"]), m(2..4, &["b", "b", "c", "a"]), m(3..5, &["a", "a", "a", "c"])]);
+    assert_eq!(got, [m(0..5, &["a", "b", "a", "b", "c", "a"])]);
+}
+
 #[test]
 fn truncated_past_cap() {
     let a = analyzer("ngram ngram=1,3");

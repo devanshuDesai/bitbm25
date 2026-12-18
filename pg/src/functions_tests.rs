@@ -283,6 +283,48 @@ mod tests {
         assert!(wrapped < plain * 3 + std::time::Duration::from_millis(500), "wrapping took {wrapped:?}, highlighting {plain:?}");
     }
 
+    /// I2 (fixes-fr1): `merge_touching` counted every term of the mark grown so far for each mark
+    /// it joined, so N adjacent distinct tokens took N² steps before the first interrupt check
+    /// (8,000 took 747 ms under a 50 ms timeout). highlight_ansi merges the ranges alone, in one
+    /// pass: marks that touch cost what marks apart do.
+    #[pg_test]
+    fn highlight_ansi_touching_marks_are_linear() {
+        let words: Vec<String> = (0..20_000).map(|i| (10_000 + i).to_string()).collect();
+        let run = |doc: &str, marks: usize| {
+            let t = std::time::Instant::now();
+            let out: String = Spi::get_one_with_args("SELECT bitbm25.highlight_ansi($1, 80, query => 'MATCHES .*', tokenizer => 'regex', regex_pattern => '[0-9]{5}')", &[doc.into()]).unwrap().unwrap();
+            assert_eq!(out.matches("\x1b[1m").count(), marks);
+            t.elapsed()
+        };
+        let (touching, apart) = (words.concat(), words.join(" "));
+        let (t, a) = (0..3).fold((std::time::Duration::MAX, std::time::Duration::MAX), |(t, a), _| (t.min(run(&touching, 1)), a.min(run(&apart, words.len()))));
+        assert!(t < a * 3 + std::time::Duration::from_millis(200), "20,000 touching marks took {t:?}, apart {a:?}");
+    }
+
+    /// I3 (fixes-fr1): a mark that ends or starts inside the whitespace a line break replaces (a
+    /// regex or n-gram token can hold whitespace) came after the break in the render, which had
+    /// already passed its bytes: "byte range starts at 4 but ends at 2". A break replaces only the
+    /// whitespace outside marks: a mark is never split.
+    #[pg_test]
+    fn highlight_ansi_breaks_beside_marks_holding_whitespace() {
+        let ansi = |args: &str| {
+            let sql = format!("SELECT bitbm25.highlight_ansi('a   b', 1, {args})");
+            Spi::run(&format!(
+                "CREATE OR REPLACE FUNCTION pg_temp.ansi_or_error() RETURNS text LANGUAGE plpgsql AS $f$
+                 DECLARE r text; BEGIN EXECUTE {} INTO r; RETURN r; EXCEPTION WHEN OTHERS THEN RETURN 'ERROR: ' || SQLERRM; END $f$",
+                pgrx::spi::quote_literal(&sql)
+            ))
+            .unwrap();
+            text("SELECT pg_temp.ansi_or_error()").unwrap()
+        };
+        let got = [
+            ansi("query => 'MATCHES a.*', tokenizer => 'regex', regex_pattern => '[a-z] ?'"),
+            ansi("query => 'MATCHES .*b', tokenizer => 'regex', regex_pattern => ' ?[a-z]'"),
+            ansi("query => 'MATCHES a.*', tokenizer => 'ngram', ngram_min => 2, ngram_max => 2"),
+        ];
+        assert_eq!(got, ["\x1b[1ma \x1b[22m\nb", "a\n\x1b[1m b\x1b[22m", "\x1b[1ma \x1b[22m\nb"]);
+    }
+
     #[pg_test]
     fn highlight_info_keys() {
         let got = Spi::get_one::<pgrx::JsonB>("SELECT bitbm25.highlight_info('fuji apple', query => 'apple OR \"fuji apple\"')").unwrap().unwrap().0;
