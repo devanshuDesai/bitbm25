@@ -10,7 +10,7 @@ XX001 / XX002
 
 ## Causes
 
-A page of the index does not hold what its reference says: storage corruption, or a bug.
+A page of the index does not hold what its reference says, or a cache file differs from its segment's pages: storage corruption, or a bug. Removing a damaged cache file, as one HINT suggests, doesn't stop a backend that has mapped it from reading it.
 
 ## Diagnose
 
@@ -18,7 +18,7 @@ SELECT bitbm25.verify('<index>'::regclass); the server log has the full page sta
 
 ## Fix
 
-REINDEX INDEX <index> (rebuilds every row; blocks writes while it runs).
+Stop the queries that use the index on every server that may have the damage, rebuild the index with REINDEX INDEX, and run bitbm25.verify on the rebuilt index on each of those servers before you resume them. [docs/operations.md](../../../docs/operations.md#recover-from-corruption) gives the steps.
 
 ## Example
 

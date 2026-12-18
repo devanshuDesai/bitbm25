@@ -1,6 +1,6 @@
 # pg_bitbm25
 
-> Exact BM25 full-text search for Postgres 17 and 18 (TINQL queries, Lead's results), with highlights, snippets, covered columns, aggregates and inspection functions. Every error ends its HINT with `See bitbm25 error <id>.`; `bitbm25.explain_error(id)` returns its page.
+> Exact BM25 full-text search for Postgres 17 and 18 (TINQL queries, with documented differences from Lead's results), with highlights, snippets, covered columns, aggregates and inspection functions. An error raised through the extension's diagnostic catalog ends its HINT with `See bitbm25 error <id>.`; `bitbm25.explain_error(id)` returns its page.
 
 ## README
 
@@ -23,7 +23,7 @@
 
 ## Functions
 
-- [bitbm25.cache_bytes](functions/cache_bytes.md): Bytes of the regular files in the index's cache directory on this server, what the index takes on disk beside `pg_relation_size`; 0 when the directory doesn't exist or can't be read
+- [bitbm25.cache_bytes](functions/cache_bytes.md): The sum of the lengths of the regular files in the index's cache directory on this server; 0 when the directory doesn't exist or can't be read
 - [bitbm25.alias](functions/alias.md): `value` itself; as an index column and in a query, `bitbm25.alias(col, 'name')` is a column of its own over `col` (its own analysis, statistics and positions), for several analyses of one column
 - [bitbm25.check_synonym_rule](functions/check_synonym_rule.md): True for a valid rule; otherwise raises `synonym-rule-invalid` saying where (for a `CHECK` constraint on a rules table)
 - [bitbm25.expand_synonyms](functions/expand_synonyms.md): TINQL for `words` with each matched run replaced by `[alternative ...]`, for `field ==> ...`
@@ -34,22 +34,22 @@
 - [bitbm25.explain_score](functions/explain_score.md): How the row's score adds up: `value`, `sum` and per leaf its terms' `tf`, `length`, `avglen`, `n`, `df`, `idf`, `k1`, `b` and `contribution` (`f64`, the oracle's order); dis-max children marked `taken`, term edits as a pseudo-leaf
 - [bitbm25.facet](functions/facet.md): `{"buckets": [{"key": <text>, "count": n}, ...], "other": n, "null": n}`: buckets by count descending, then key ascending (text by bytes, whatever the collation), at most `top` of them, `null` the rows whose value is NULL
 - [bitbm25.highlight](functions/highlight.md): The document with tags around the text that produced the match (TIN's `tin.highlight`): a term's occurrences (stemmed words wrapped whole), a pattern's or fuzzy term's expansions, every part of `AND`/`OR` whether or not it matched alone, a phrase or span's whole intervals, a relation's satisfying side (`a BEFORE b` marks only the `b`s after an `a`); nothing under `NOT`
-- [bitbm25.highlight_ansi](functions/highlight_ansi.md): `highlight` for a terminal: marks in bold (`ESC[1m` 
+- [bitbm25.highlight_ansi](functions/highlight_ansi.md): `highlight` for a terminal: marks in bold (`ESC[1m` .. `ESC[22m`), TIN's `tin.highlight_ansi` 
 - [bitbm25.highlight_info](functions/highlight_info.md): What `highlight` marks, as data: `{"marks": [[start, end, [part, ..]], ..], "parts": [..], "truncated": bool, "read_bytes": n, "document_bytes": n}`; byte offsets, half-open; the marks merged as `highlight` wraps them
 - [bitbm25.index_info](functions/index_info.md): What the index is and holds: `index`, `table`, `extension_version` (running), `formats` (`layout`, `descriptor`, `segment`), `retired`, `options` (`stored` as written, `built` from the descriptor), `fields` (name, column, analyzers, k1, b, positions, gaps), `columns` (kind, type, typmod, collation), `order_field`, `json_paths` (`count`, the first 1000; under row-level security `first` is null with `hidden`), `generation`, `segments` (count, rows, excluded, bytes, the first 64 with their schema identity), `pending` (rows, bytes, `max_mutable_segment_size`), `merge_debt` (excluded fraction, `dead_percent_threshold`), `metapage` (claims, bytes, capacity) and `cache` (files, bytes)
 - [bitbm25.index_info_text](functions/index_info_text.md): `jsonb_pretty(bitbm25.index_info(index))`, for people
 - [internal](functions/internal.md): functions the planner writes (`score_bound`, `leaf`, the `_bound` twins, `window_value`, `match_bound`, `match_bound_part`), aggregate support functions and test helpers
 - [bitbm25.maybe_quote](functions/maybe_quote.md): `term` unchanged when TINQL reads it as one plain term of the same text; otherwise a quoted phrase with `\` before `" \ _ [ ]` (TIN's `tin.maybe_quote`)
-- [bitbm25.max_score](functions/max_score.md): The highest score of the relation's scoring policy among the rows its `==>` matches (snapshot-visible), the same for every row of an execution; `score / max_score` is in [0, 1]
-- [bitbm25.more_like_this](functions/more_like_this.md): A TINQL list `[w1^b1 ..]` of the document's best `tf × idf` terms on a field (ParadeDB's `more_like_this` options), for a `==>`; the jsonb form selects across fields
-- [bitbm25.prewarm](functions/prewarm.md): Makes the cache files of an index's current segments ready and reads them through (`'all'`: its pages into shared buffers too); returns the bytes read
-- [bitbm25.score](functions/score.md): The row's exact BM25 score for the `==>` on its table: the sum of the BM25 scores of the leaves the row satisfies, each with its own field's statistics (the whole index's, rows hidden by row-level security included)
+- [bitbm25.max_score](functions/max_score.md): The highest score of the relation's scoring policy among the rows its `==>` matches (snapshot-visible), the same for every row of an execution; with nonnegative scores and a positive `max_score`, `score / max_score` is in [0, 1]
+- [bitbm25.more_like_this](functions/more_like_this.md): For a text document, a TINQL list `[w1^b1 ..]` of its best `tf × idf` terms on a field (ParadeDB's `more_like_this` options), for a `==>`; for a jsonb document, a jsonb mapping of fields to such queries
+- [bitbm25.prewarm](functions/prewarm.md): Builds the missing cache files of an index's current segments and reads the files through, skipping one a concurrent VACUUM removes (`'all'`: its pages into shared buffers too); returns the bytes read
+- [bitbm25.score](functions/score.md): The row's exact BM25 score for the `==>` on its table: the ordinary leaves the row satisfies add their BM25 scores, each with its own field's statistics (the whole index's, rows hidden by row-level security included); boosts, constant scores and `disjunction_max` change how they combine
 - [bitbm25.score_inspect](functions/score_inspect.md): The terms a `score` call with these options would score for the query on the field, and their weights, without scanning (stop words and dense terms elided with `dense_ratio`, then `term_add`/`term_replace`; under row-level security a term its density would decide is marked `hidden`)
 - [bitbm25.snippet](functions/snippet.md): The best fragment of the document, as pg_search's `pdb.snippet` (Tantivy's fragments): each mark scores `1/(1+df)` of its terms in the bound field (each term 1 in a standalone call, or under row-level security), fragments open where a token overflows the window, the highest score wins (ties to the earlier)
 - [bitbm25.snippet_positions](functions/snippet_positions.md): Every mark as a two-dimensional array `{{start, end}, ..}` of document byte offsets (half-open), overlapping marks merged, after `offset` and `limit`; NULL with no mark
 - [bitbm25.snippets](functions/snippets.md): `snippet`'s fragments, rendered as `snippet` renders the best; blank ones dropped; `{}` when none
 - [bitbm25.tokenize](functions/tokenize.md): The analyzer's tokens in order with their positions as the index places them (0 increments for stacked tokens, kept gaps under `position_gaps = 'preserve'`) and their byte ranges
-- [bitbm25.verify](functions/verify.md): Nothing; raises `index-corrupted` naming the first bad chain
+- [bitbm25.verify](functions/verify.md): Nothing; raises `index-corrupted` naming the first problem in the current segments, the pending list, the descriptor or this server's cache files
 
 ## Errors
 
@@ -77,9 +77,9 @@
 - [keyword-citext](errors/keyword-citext.md): A citext column under bitbm25_keyword_ops
 - [leaf-unbound](errors/leaf-unbound.md): bitbm25.leaf called outside the quals of the scan the planner wrote it into
 - [leaves-on-several-indexes](errors/leaves-on-several-indexes.md): Retired: a query over several indexes now plans one scan over them
-- [matcher-scan-disabled](errors/matcher-scan-disabled.md): A ==> sits under OR beside a restriction the index doesn't evaluate (or only inside such a restriction), so every row may match, and bitbm25
+- [matcher-scan-disabled](errors/matcher-scan-disabled.md): `bitbm25.enable_matcher_scan` is off, and the query would run as a matcher scan: a ==> under OR beside a restriction the index doesn't evaluate, or ==> predicates on several indexes in a tree that neither intersects nor unites them
 - [merge-memory-budget](errors/merge-memory-budget.md): A segment merge needs more memory than maintenance_work_mem
-- [metapage-full](errors/metapage-full.md): Too many page claims of writers that died are still recorded on the metapage
+- [metapage-full](errors/metapage-full.md): The metapage has no room for another page claim; running writers, the pending list and writers that died all hold claims
 - [mlt-option-invalid](errors/mlt-option-invalid.md): A `more_like_this` count is negative, a minimum is above its maximum, or `boost_factor` isn't a finite number of 0 or more
 - [mlt-terms-dropped](errors/mlt-terms-dropped.md): A NOTICE: `more_like_this` dropped selected terms that no word of the document reproduces through the field's search analyzer
 - [not-a-bitbm25-index](errors/not-a-bitbm25-index.md): A bitbm25 function was given a relation that is not a bitbm25 index
@@ -107,8 +107,8 @@
 - [score-option-not-constant](errors/score-option-not-constant.md): A `score` option that varies by row (a column, a volatile function, a subquery)
 - [score-option-out-of-range](errors/score-option-out-of-range.md): A `score` call's `k1` outside [0, 10000], `b` outside [0, 1], or `dense_ratio` negative or not finite
 - [score-options-differ](errors/score-options-differ.md): Two `score` calls on one relation differ in `dense_ratio`, `term_add` or `term_replace` (only `k1` and `b` may differ)
-- [score-unbound](errors/score-unbound.md): A bitbm25
-- [score-without-search](errors/score-without-search.md): bitbm25
+- [score-unbound](errors/score-unbound.md): A `bitbm25.score`, `max_score` or `explain_score` call the planner couldn't bind to its table's searching scan, or an `ORDER BY` of one on a table with no `==>`
+- [score-without-search](errors/score-without-search.md): `bitbm25.score`, `max_score` or `explain_score` in a query with no `==>` at all
 - [snippet-option-invalid](errors/snippet-option-invalid.md): A snippet function got max_num_chars below 1, a negative limit or offset, or an unknown sort_by
 - [synonym-argument-invalid](errors/synonym-argument-invalid.md): bitbm25.expand_synonyms got a field, mode, max_alternatives or index it can't use
 - [synonym-rule-invalid](errors/synonym-rule-invalid.md): A synonym rule doesn't parse, or a term has a word the field's search analyzer drops

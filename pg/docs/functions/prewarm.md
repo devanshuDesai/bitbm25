@@ -11,11 +11,11 @@ VOLATILE, PARALLEL UNSAFE; EXECUTE revoked from PUBLIC.
 ## Arguments
 
 - `index`: a bitbm25 index.
-- `mode`: `'cache'` makes every segment's cache file ready (building a missing one from the index's pages) and reads it through, so the operating system holds it; `'all'` also reads every block of the index into shared buffers, as `pg_prewarm` does.
+- `mode`: `'cache'` builds each current segment's missing cache file from the index's pages and reads the files through, so the operating system holds them; `'all'` also reads every block of the index into shared buffers, as `pg_prewarm` does.
 
 ## Returns
 
-The bytes it read, which are the cache files' sizes, plus `pg_relation_size(index)` with `'all'`. It covers the segments the index has when it runs. A later flush, merge or VACUUM, or the operating system evicting a file, can leave a later query a file to build or read.
+The bytes it read: the sizes of the cache files it read, plus `pg_relation_size(index)` with `'all'`. It covers the segments the index has when it runs, and skips a file that a concurrent VACUUM removes. A later flush, merge or VACUUM, or the operating system evicting a file, can leave a later query a file to build or read.
 
 ## Example
 

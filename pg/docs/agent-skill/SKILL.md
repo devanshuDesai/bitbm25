@@ -60,7 +60,7 @@ Keywords are upper case. Phrases, spans and positional filters need `positions =
 
 ## Errors
 
-Every error's HINT ends with `See bitbm25 error <id>.`. `SELECT bitbm25.explain_error('<id>')` returns the page (Message, SQLSTATE, Causes, Diagnose, Fix, Example); `bitbm25.explain_error('')` lists every id. `\set VERBOSITY verbose` shows the SQLSTATE and DETAIL. The `highlight-truncated` NOTICE means a stacking analyzer (n-grams) read only the start of a long text.
+The HINT of an error raised through the extension's diagnostic catalog ends with `See bitbm25 error <id>.`. `SELECT bitbm25.explain_error('<id>')` returns the page (Message, SQLSTATE, Causes, Diagnose, Fix, Example); `bitbm25.explain_error('')` lists every id. `\set VERBOSITY verbose` shows the SQLSTATE and DETAIL. The `highlight-truncated` NOTICE means a stacking analyzer (n-grams) read only the start of a long text.
 
 ## Inspection
 
@@ -69,6 +69,6 @@ Every error's HINT ends with `See bitbm25 error <id>.`. `SELECT bitbm25.explain_
 - `bitbm25.tokenize(text, index, field)`: the tokens a field makes of a text, with positions and byte ranges; `search => true` for the query side.
 - `bitbm25.highlight_info(text, query => ...)`: what a highlight marks, as data.
 - `EXPLAIN (VERBOSE)`: the scan's `Predicate`, `Sort Keys`, `Limit Hint`, `Not Pushed Down`; `bitbm25.highlight_bound(...)` where a highlight was bound.
-- `bitbm25.verify(index)`: every chain and checksum (granted like amcheck).
+- `bitbm25.verify(index)`: the current segments, exclusions, pending list, descriptor and this server's cache files; stops at the first problem and repairs nothing (granted like amcheck).
 
 Under row-level security, functions that print or choose by whole-index statistics (`explain_query`'s `df`, `index_info`'s jsonb paths, snippets' fragment choice) hide them, as `pg_stats` does; `score()` still uses them.
