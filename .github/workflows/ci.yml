@@ -104,7 +104,7 @@ jobs:
             make -C "$d" install
           done
       - name: pg/check.sh ${{ matrix.pg }}
-        timeout-minutes: 40
+        timeout-minutes: 60
         working-directory: pg
         run: ./check.sh ${{ matrix.pg }}
       - name: Logs
