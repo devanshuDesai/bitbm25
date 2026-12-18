@@ -10,7 +10,10 @@
 # lines of rust-stemmers' test vocabulary, Greek lines of its vocabulary and of random Greek
 # words. Each round runs both sides in alternating order on every case of $AB_CASES (default:
 # English and Greek stemming, the default analysis, and a highlight); a line per run, then the
-# medians. BUILD_LOCK and BENCH_LOCK as engine_ab's.
+# medians. A run's result is a digest of its whole output (main.rs). Results compare round by
+# round: each round's on one side against the same round's on the other, and every round's against
+# the side's first; a run whose results differ writes its medians, names those cases and rounds,
+# and fails. BUILD_LOCK and BENCH_LOCK as engine_ab's.
 #
 # Every source tree, bench crate and build of a run is its own ($AB_DIR/run-<id>, removed at exit),
 # so runs at once under one AB_DIR, with the same side names, never build or measure each other's
@@ -163,13 +166,13 @@ while [ "$round" -le "$ROUNDS" ]; do
 			result=$(echo "$r" | awk -F'\t' '/_seconds/{print $4}')
 			phase=$(echo "$r" | awk -F'\t' '/_seconds/{print $NF}')
 			[ -n "$phase" ] || { echo "$v $case printed no phase: $r" >&2; exit 1; }
-			echo "round=$round variant=$v case=$(echo "$mode:$form:$lang" | tr ' ' '_') seconds=$secs result=$result phase_instructions=$phase" >>"$OUT"
+			echo "round=$round variant=$v case=$(printf '%s' "$case" | tr ' |' '_:') seconds=$secs result=$result phase_instructions=$phase" >>"$OUT"
 		done
 	done
 	round=$((round + 1))
 done
 echo "# load at end: $(uptime)" >>"$OUT"
-python3 - "$OUT" "$A" "$B" >>"$OUT" <<'PY'
+python3 - "$OUT" "$A" "$B" >>"$OUT" <<'PY' || { echo "results differ between the sides or rounds named in $OUT" >&2; exit 1; }
 import statistics as st, sys
 path, a, b = sys.argv[1:4]
 runs, cases = {}, []
@@ -179,10 +182,21 @@ for line in open(path):
         runs.setdefault((kv["variant"], kv["case"]), []).append(kv)
         if kv["case"] not in cases:
             cases.append(kv["case"])
+differ = False
 for case in cases:
     x = [float(r["phase_instructions"]) for r in runs[(a, case)]]
     y = [float(r["phase_instructions"]) for r in runs[(b, case)]]
-    same = {r["result"] for r in runs[(a, case)]} == {r["result"] for r in runs[(b, case)]}
-    print(f"# median {case} {b} vs {a}: instructions {st.median(x) / 1e9:.4f}G [{min(x) / 1e9:.4f}-{max(x) / 1e9:.4f}] vs {st.median(y) / 1e9:.4f}G [{min(y) / 1e9:.4f}-{max(y) / 1e9:.4f}] ({(st.median(y) / st.median(x) - 1) * 100:+.3f}%); results {'equal' if same else 'DIFFER'}")
+    result = {}
+    for v in (a, b):
+        for r in runs[(v, case)]:
+            if (v, int(r["round"])) in result:
+                sys.exit(f"two results of round {r['round']}, {v}, {case}")
+            result[(v, int(r["round"]))] = r["result"]
+    rounds = sorted({rd for _, rd in result})
+    bad = [f"round {rd}: {a} and {b}" for rd in rounds if result.get((a, rd)) != result.get((b, rd))]
+    bad += [f"round {rd}: {v} and its round {rounds[0]}" for v in (a, b) for rd in rounds[1:] if result.get((v, rd)) != result.get((v, rounds[0]))]
+    differ = differ or bool(bad)
+    print(f"# median {case} {b} vs {a}: instructions {st.median(x) / 1e9:.4f}G [{min(x) / 1e9:.4f}-{max(x) / 1e9:.4f}] vs {st.median(y) / 1e9:.4f}G [{min(y) / 1e9:.4f}-{max(y) / 1e9:.4f}] ({(st.median(y) / st.median(x) - 1) * 100:+.3f}%); results {'DIFFER (' + '; '.join(bad) + ')' if bad else 'equal'}")
+sys.exit(1 if differ else 0)
 PY
 echo "$OUT"
