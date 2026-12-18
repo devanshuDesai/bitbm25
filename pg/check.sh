@@ -53,6 +53,12 @@ configured "$pc"
 discover .
 logs=check_logs && rm -rf "$logs" && mkdir "$logs"
 set -o pipefail # tee keeps a copy of each suite's output; the suite's exit status still counts
+# The lib test binary is the harness process, not a backend: it must link with no Postgres symbol.
+# Linux refuses an unresolved one at link time; macOS's dynamic_lookup (.cargo/config.toml) would
+# defer it to a crash, so here it links once without that flag, in a target dir of its own.
+if [[ $(uname) == Darwin ]]; then
+  RUSTFLAGS= CARGO_TARGET_DIR=target/link-check cargo test --lib --no-run --no-default-features --features "pg$v pg_test"
+fi
 cargo pgrx test "pg$v" 2>&1 | tee "$logs/pgrx.log"
 pgrx_ran "$logs/pgrx.log"
 cargo pgrx install --features "pg$v injection_points" --no-default-features --pg-config "$pc"

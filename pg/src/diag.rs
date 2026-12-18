@@ -53,6 +53,12 @@ impl Diag {
         &self.message
     }
 
+    /// The error's SQLSTATE (for the harness's tests).
+    #[cfg(test)]
+    pub(crate) fn code(&self) -> PgSqlErrorCode {
+        self.code
+    }
+
     pub(crate) fn detail(mut self, d: impl Into<String>) -> Diag {
         self.detail = Some(d.into());
         self
@@ -89,6 +95,17 @@ impl Diag {
     }
 
     pub(crate) fn raise(self) -> ! {
+        // The test harness is no backend and links none of Postgres (on Linux an unresolved
+        // symbol fails its link), so there the error unwinds carrying this Diag, which
+        // `alloc_probe::raised` reads.
+        #[cfg(test)]
+        std::panic::panic_any(self);
+        #[cfg(not(test))]
+        self.report()
+    }
+
+    #[cfg(not(test))]
+    fn report(self) -> ! {
         let hint = match &self.hint {
             Some(h) => format!("{}  See bitbm25 error {}.", h.trim_end_matches('.').to_string() + ".", self.id),
             None => format!("See bitbm25 error {}.", self.id),

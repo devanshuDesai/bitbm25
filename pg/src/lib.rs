@@ -139,8 +139,8 @@ pub(crate) mod alloc_probe {
     /// allocation this thread asked for while it ran.
     pub(crate) fn raised<T>(f: impl FnOnce() -> T) -> (Result<T, (String, pgrx::PgSqlErrorCode)>, usize) {
         BIGGEST.with(|b| b.set(0));
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| match p.downcast_ref::<pgrx::pg_sys::panic::ErrorReportWithLevel>() {
-            Some(e) => (e.message().to_string(), e.sql_error_code()),
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| match p.downcast_ref::<crate::diag::Diag>() {
+            Some(e) => (e.message().to_string(), e.code()),
             None => (format!("a panic: {:?}", p.downcast_ref::<String>().map(String::as_str).or(p.downcast_ref::<&str>().copied())), pgrx::PgSqlErrorCode::ERRCODE_INTERNAL_ERROR),
         });
         (r, BIGGEST.with(Cell::get))
