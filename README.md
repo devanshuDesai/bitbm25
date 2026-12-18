@@ -1,5 +1,7 @@
 # bitbm25
 
+[![ci](https://github.com/devanshuDesai/bitbm25/actions/workflows/ci.yml/badge.svg)](https://github.com/devanshuDesai/bitbm25/actions/workflows/ci.yml)
+
 Exact-BM25 full-text search kernel, built to be hosted: by a Postgres extension, an analytics
 engine, or its own `Collection`. The core holds no files, locks or threads. It reads segments from
 bytes the host owns, takes the host's row ids, and returns matches in score order for as long as
@@ -48,6 +50,12 @@ same machine) is in `open-search-bench/research/REPORT.md`, with what it does wo
 cargo test                                # checks results against brute-force BM25
 uv pip install .                          # Python module `bitbm25`, used by open-search-bench
 ```
+
+## Tests
+
+CI (`.github/workflows/ci.yml`) runs the whole suite on every pull request and every push to
+`main`: the engine's cargo tests, then on Postgres 17 and 18 the pgrx tests, the isolation specs
+and the TAP tests (`pg/check.sh <version>`). Run the same script locally.
 
 ## Rust
 

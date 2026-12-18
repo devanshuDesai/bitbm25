@@ -1,0 +1,117 @@
+# Every test suite, on every pull request and every push to main: the engine's cargo tests, then
+# for Postgres 17 and 18 the pgrx in-backend tests, the isolation specs and the TAP tests
+# (pg/check.sh). Tests that need a Lead server skip without LEAD_PORT, as they do locally.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_TOOLCHAIN: 1.100.0
+  PGRX_VERSION: 0.20.1
+
+jobs:
+  engine:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: engine-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: engine-${{ env.RUST_TOOLCHAIN }}-
+      - name: cargo test
+        run: cargo test
+      - name: Merge memory (oracle, failure injection)
+        run: |
+          if [ -f tests/merge_memory.rs ]; then
+            cargo test --test merge_memory --features oracle,fail_reservation,negative_control -- --test-threads=1
+          else
+            echo "tests/merge_memory.rs is not on this branch; skipped"
+          fi
+      - name: Each feature set builds without warnings
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          for f in "" oracle lab prof icu jieba chinese-convert lindera-ja lindera-ko lindera-zh; do
+            echo "::group::features: ${f:-default}"
+            cargo check --features "$f"
+            echo "::endgroup::"
+          done
+
+  pg:
+    name: pg${{ matrix.pg }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [17, 18]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential bison flex pkg-config \
+            clang libclang-dev libreadline-dev zlib1g-dev libssl-dev libicu-dev libipc-run-perl
+      - name: Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Cache cargo, cargo-pgrx and the build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-pgrx
+            pg/target
+          key: pg${{ matrix.pg }}-${{ env.RUST_TOOLCHAIN }}-${{ env.PGRX_VERSION }}-${{ hashFiles('Cargo.lock', 'pg/Cargo.lock') }}
+          restore-keys: pg${{ matrix.pg }}-${{ env.RUST_TOOLCHAIN }}-${{ env.PGRX_VERSION }}-
+      - name: Cache the Postgres install
+        id: pgrx
+        uses: actions/cache@v4
+        with:
+          path: ~/.pgrx
+          key: pgrx-${{ env.PGRX_VERSION }}-pg${{ matrix.pg }}-injection-tap-v1
+      - name: cargo-pgrx
+        run: command -v cargo-pgrx || cargo install cargo-pgrx --version "$PGRX_VERSION" --locked
+      - name: Postgres ${{ matrix.pg }} with injection points and TAP tests
+        if: steps.pgrx.outputs.cache-hit != 'true'
+        run: |
+          cargo pgrx init --pg${{ matrix.pg }} download \
+            --configure-flag=--enable-injection-points --configure-flag=--enable-tap-tests
+      - name: pg/check.sh ${{ matrix.pg }}
+        working-directory: pg
+        run: ./check.sh ${{ matrix.pg }}
+      - name: Logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg${{ matrix.pg }}-logs
+          path: |
+            ~/.pgrx/*.log
+            pg/tmp_check/log
+            pg/output_iso
+            pg/regression.diffs
+            pg/regression.out
+            pg/results
+          if-no-files-found: ignore
