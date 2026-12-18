@@ -1,9 +1,12 @@
 #!/bin/sh
 # A stand-in for cargo in the A/B harness tests (bench/ab_tests): each "build" is made in a
 # moment and reports which sources it was built from.
-# - `cargo build --release ...` in an analysis bench crate: target/release/abench, a script whose
+# - `cargo build --release ...` in a bench crate: target/release/<its package>, a script whose
 #   result is the git blob id of its bitbm25 tree's src/lib.rs. FAKE_CARGO_RESOLVE="NAME VERSION"
-#   adds that registry package to the crate's Cargo.lock, as a resolution the lock didn't pin.
+#   adds that registry package to the crate's Cargo.lock, as a resolution the lock didn't pin. As
+#   cargo applies [patch] only from the root workspace, a bench crate that doesn't repeat its
+#   tree's rust-stemmers patch resolves rust-stemmers from the registry, and one whose patch names
+#   a missing directory fails.
 # - `cargo pgrx package ... --out-dir DIR` in a pg tree: a package whose extension script loads no
 #   library (so a real server can CREATE EXTENSION it).
 # FAKE_CARGO_SLEEP seconds pass before the build reads its sources.
@@ -11,16 +14,27 @@ set -eu
 case "$1 ${2:-}" in
 "build --release")
 	tree=$(sed -n 's/^bitbm25 = { path = "\([^"]*\)".*/\1/p' Cargo.toml)
+	bin=$(sed -n 's/^name = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+	stemmers=$(sed -n 's/^rust-stemmers = { path = "\([^"]*\)".*/\1/p' Cargo.toml)
 	sleep "${FAKE_CARGO_SLEEP:-0}"
 	id=$(git hash-object "$tree/src/lib.rs")
+	registry() {
+		printf '\n[[package]]\nname = "%s"\nversion = "%s"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n' "$1" "$2" >>Cargo.lock
+	}
 	if [ -n "${FAKE_CARGO_RESOLVE:-}" ]; then
 		# shellcheck disable=SC2086 # NAME VERSION
-		printf '\n[[package]]\nname = "%s"\nversion = "%s"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n' $FAKE_CARGO_RESOLVE >>Cargo.lock
+		registry $FAKE_CARGO_RESOLVE
+	fi
+	if [ -n "$stemmers" ]; then
+		[ -f "$stemmers/Cargo.toml" ] || { echo "error: failed to load source for dependency \`rust-stemmers\`: $stemmers/Cargo.toml not found" >&2; exit 101; }
+		echo "   Compiling rust-stemmers v1.2.0 ($stemmers)"
+	elif grep -q '^rust-stemmers = { path' "$tree/Cargo.toml"; then
+		registry rust-stemmers 1.2.0
+		echo "   Compiling rust-stemmers v1.2.0"
 	fi
 	mkdir -p target/release
-	printf '#!/bin/sh\nprintf "%%s_seconds\\t0.0001\\tresult\\t%s\\tphase_instructions\\t1000\\n" "$1"\n' "$id" >target/release/abench
-	chmod +x target/release/abench
-	! grep -q '^rust-stemmers = { path' Cargo.toml || echo "   Compiling rust-stemmers v1.2.0 ($tree/vendor/rust-stemmers)"
+	printf '#!/bin/sh\nprintf "%%s_seconds\\t0.0001\\tresult\\t%s\\tphase_instructions\\t1000\\n" "$1"\n' "$id" >"target/release/$bin"
+	chmod +x "target/release/$bin"
 	echo "   Compiling bitbm25 v0.1.0 ($tree)"
 	echo "    Finished release profile [optimized] target(s) in 0.01s"
 	;;
