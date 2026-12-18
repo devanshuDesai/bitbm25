@@ -1,18 +1,18 @@
 # pg_bitbm25 error catalog
 
-Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has a page here. Run `\set VERBOSITY verbose` in psql to see the SQLSTATE and the object fields.
+An error raised through pg_bitbm25's diagnostic catalog ends its HINT with `See bitbm25 error <id>.`; each id has a page here. Some errors the extension raises directly, and Postgres's own, have no id. Run `\set VERBOSITY verbose` in psql to see the SQLSTATE and the object fields.
 
 | Id | SQLSTATE | Summary |
 |---|---|---|
 | [column-type-not-yet-supported](column-type-not-yet-supported.md) | 0A000 | The index declares a column kind or several columns this build can't read yet |
 | [builder-limit](builder-limit.md) | 54000 | A row or segment exceeds one of the engine's fixed limits (the detail names the limit and the value) |
-| [index-corrupted](index-corrupted.md) | XX001 / XX002 | A page of the index does not hold what its reference says: storage corruption, or a bug |
+| [index-corrupted](index-corrupted.md) | XX001 / XX002 | A page of the index does not hold what its reference says, or a cache file differs from its segment's pages: storage corruption, or a bug |
 | [index-settings-conflict](index-settings-conflict.md) | 42P08 | Two live bitbm25 indexes cover the same field with different analysis, k1 or b, so the planner can't pick one without changing scores |
 | [internal](internal.md) | XX000 | A state the extension never expects: a bug in pg_bitbm25 |
 | [values-without-locations](values-without-locations.md) | XX000 (reported as `internal`) | Covered values asked of a cursor whose search keeps no row locations: a bug in pg_bitbm25 |
 | [invalid-input](invalid-input.md) | 22023 | A value given to the engine is outside what it accepts, outside query text (for example engine_tuning) |
 | [io-error](io-error.md) | 58030 / 58P01 / 42501 / 53100 | A file the index uses outside its pages (cache files, build scratch files) could not be read or written: disk full, permissions, or removal underneath |
-| [metapage-full](metapage-full.md) | 54000 | Too many page claims of writers that died are still recorded on the metapage |
+| [metapage-full](metapage-full.md) | 54000 | The metapage has no room for another page claim; running writers, the pending list and writers that died all hold claims |
 | [not-a-bitbm25-index](not-a-bitbm25-index.md) | 42809 | A bitbm25 function was given a relation that is not a bitbm25 index |
 | [operator-without-index](operator-without-index.md) | 42704 / 0A000 | `==>` is only answered by a bitbm25 index scan: the column has no bitbm25 index, a partial index doesn't cover the query, or `==>` was used outside a WHERE clause |
 | [index-not-found](index-not-found.md) | 42704 | `bitbm25.match_bound` called with an oid that names nothing |
@@ -33,7 +33,7 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [query-too-many-leaves](query-too-many-leaves.md) | 54000 | More than 4,096 `==>` leaves on one table, a tie-breaking dis-max nested three deep, or more than 256 indexes for one scan |
 | [reindex-required](reindex-required.md) | 55000 | The index's stored format or options differ from what this version or its current options need |
 | [replica-page-reused](replica-page-reused.md) | 40001 | On a standby, replay recycled index pages a running query was reading |
-| [score-without-search](score-without-search.md) | 0A000 | bitbm25 |
+| [score-without-search](score-without-search.md) | 0A000 | `bitbm25.score`, `max_score` or `explain_score` in a query with no `==>` at all |
 | [table-access-method](table-access-method.md) | 0A000 | The table uses another table access method |
 | [tinql-unsupported-construct](tinql-unsupported-construct.md) | 0A000 | A TINQL construct this version doesn't support (none since query shape) |
 | [tinql-boost-out-of-range](tinql-boost-out-of-range.md) | 42601 | A boost `^N` above 10000 either way, or not finite |
@@ -48,8 +48,8 @@ Every pg_bitbm25 error ends its HINT with `See bitbm25 error <id>.`; each id has
 | [tinql-match-all-in-span](tinql-match-all-in-span.md) | 42601 | `*` inside a positional construct |
 | [value-out-of-range](value-out-of-range.md) | 22003 | A value is outside the range its kind holds |
 | [weight-out-of-range](weight-out-of-range.md) | 22003 | A query weight is not finite or out of range |
-| [score-unbound](score-unbound.md) | 0A000 | A bitbm25 |
-| [matcher-scan-disabled](matcher-scan-disabled.md) | 0A000 | A ==> sits under OR beside a restriction the index doesn't evaluate (or only inside such a restriction), so every row may match, and bitbm25 |
+| [score-unbound](score-unbound.md) | 0A000 | A `bitbm25.score`, `max_score` or `explain_score` call the planner couldn't bind to its table's searching scan, or an `ORDER BY` of one on a table with no `==>` |
+| [matcher-scan-disabled](matcher-scan-disabled.md) | 0A000 | `bitbm25.enable_matcher_scan` is off, and the query would run as a matcher scan: a ==> under OR beside a restriction the index doesn't evaluate, or ==> predicates on several indexes in a tree that neither intersects nor unites them |
 | [leaves-on-several-indexes](leaves-on-several-indexes.md) | 0A000 | Retired: a query over several indexes now plans one scan over them |
 | [not-supported-yet](not-supported-yet.md) | 0A000 | A construct a later version of pg_bitbm25 adds |
 | [merge-memory-budget](merge-memory-budget.md) | 53200 | A segment merge needs more memory than maintenance_work_mem |
