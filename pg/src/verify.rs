@@ -4,7 +4,7 @@
 use pgrx::prelude::*;
 use pgrx::PgRelation;
 
-use crate::page::chain::{copy_chain, read_chain, ChainRef};
+use crate::page::chain::{copy_chain, read_chain, stamp_mismatch_error_in, ChainRef, ReadError};
 use crate::page::manifest::read_manifest;
 use crate::page::stamp::Kind;
 
@@ -13,6 +13,17 @@ fn corrupt(index: &PgRelation, what: &str, chain: &ChainRef, detail: String) -> 
         .detail(detail)
         .hint("Run REINDEX INDEX on the index.")
         .raise()
+}
+
+/// A chain that doesn't read as its reference says: during recovery, or in a verify that began in
+/// it, replay reusing its pages, a serialization failure to retry (`replica-page-reused`) as every
+/// reader has it, since a standby can't tell reuse from damage; corruption on a primary.
+fn unreadable(index: &PgRelation, what: &str, chain: &ChainRef, err: ReadError, began_in_recovery: bool) -> ! {
+    // SAFETY: a plain read of the recovery state.
+    if began_in_recovery || unsafe { pg_sys::RecoveryInProgress() } {
+        stamp_mismatch_error_in(err, true)
+    }
+    corrupt(index, what, chain, err.summary())
 }
 
 /// A sink that only computes the CRC32 of what is written to it.
@@ -34,7 +45,7 @@ pub(crate) fn verify(oid: pg_sys::Oid, deep: bool) {
     let (meta, capture) = crate::pending::Capture::read(&index);
     let m = read_manifest(&index, &meta);
     // the descriptor's chain, read and decoded (a bad stamp raises; a bad body is corrupt)
-    let bytes = read_chain(&index, &meta.schema, Kind::Schema, meta.blocks).unwrap_or_else(|err| corrupt(&index, "schema", &meta.schema, err.summary()));
+    let bytes = read_chain(&index, &meta.schema, Kind::Schema, meta.blocks).unwrap_or_else(|err| unreadable(&index, "schema", &meta.schema, err, capture.began_in_recovery));
     crate::descriptor::Descriptor::decode(bytes.as_ref(), &crate::row::key_types(&index));
     // every pending record decoded strictly (a bad stamp, CRC or body raises), each analyzed
     // section validated whole
@@ -46,7 +57,7 @@ pub(crate) fn verify(oid: pg_sys::Oid, deep: bool) {
         let mut crc = Crc(crc32fast::Hasher::new());
         match copy_chain(&index, &e.chain, Kind::Segment, meta.blocks, &mut crc) {
             Ok(_) => {}
-            Err(err) => corrupt(&index, "segment", &e.chain, err.summary()),
+            Err(err) => unreadable(&index, "segment", &e.chain, err, capture.began_in_recovery),
         }
         if crc.0.finalize() != e.header_crc {
             corrupt(&index, "segment", &e.chain, "its bytes differ from what was written (CRC)".into());
@@ -65,7 +76,7 @@ pub(crate) fn verify(oid: pg_sys::Oid, deep: bool) {
         let checked = if deep { seg.verify_deep() } else { seg.verify() };
         checked.unwrap_or_else(|err| corrupt(&index, "segment", &e.chain, err.to_string()));
         if let Some(c) = e.exclusion {
-            let b = read_chain(&index, &c, Kind::Exclusion, meta.blocks).unwrap_or_else(|err| corrupt(&index, "exclusion", &c, format!("{err:?}")));
+            let b = read_chain(&index, &c, Kind::Exclusion, meta.blocks).unwrap_or_else(|err| unreadable(&index, "exclusion", &c, err, capture.began_in_recovery));
             if crc32fast::hash(b.as_ref()) != e.exclusion_crc {
                 corrupt(&index, "exclusion", &c, "its bytes differ from what was written (CRC)".into());
             }
