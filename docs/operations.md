@@ -136,6 +136,7 @@ a superuser:
 # Builds and reads the bitbm25 cache files of every database on this server.
 # Exits with a nonzero status if any step fails.
 set -euo pipefail
+unset PGSERVICE PGHOSTADDR
 psql -X -v ON_ERROR_STOP=1 -At0 -d postgres \
 	-c "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate" |
 while IFS= read -r -d '' db; do
@@ -154,7 +155,11 @@ done
 ```
 
 The database names come from `psql` separated by zero bytes, and each one reaches `psql` through
-`PGDATABASE`, so a name with a newline, a space or an `=` is not misread.
+`PGDATABASE`, so a name with a newline, a space or an `=` is not misread. The script clears
+`PGSERVICE` and `PGHOSTADDR`. A service could set `dbname`, which overrides `PGDATABASE`, and
+`PGHOSTADDR` overrides the address that `PGHOST` names. The script lists the databases from the
+`postgres` database. If this server has no such database, or the role can't connect to it, change
+`-d postgres` to a database that the role can connect to.
 
 The script exits with status 0 only when every call succeeded. Success doesn't show that every cache
 file is still present or in memory. A later flush, merge or VACUUM changes the segments, and the
@@ -178,19 +183,36 @@ the prewarm script on it once it replays from the new primary.
 Patroni runs the `on_role_change` callback when it promotes or demotes Postgres, with three
 arguments: the action, the new role, and the cluster name. On promotion, Patroni 4 passes the
 role `primary`, Patroni 3.0.1 and later 3.x releases pass `master`, and Patroni 3.0.0 passed
-`promoted`. This callback runs the prewarm script after a promotion and does nothing after a
-demotion:
+`promoted`. Patroni can start the callback before the promotion finishes.
+[Patroni 4.0.6's `promote`](https://github.com/patroni/patroni/blob/v4.0.6/patroni/postgresql/__init__.py)
+starts it right after it asks Postgres to promote, then waits for the promotion. A prewarm that ran then could skip unlogged indexes and fill a cache that the new timeline
+then deletes. After a promotion, this callback asks the server once a second whether recovery has
+ended, up to 300 times. Then it runs the prewarm script, or writes an error to standard error and
+exits with status 1. It does nothing after a demotion:
 
 ```sh
 #!/bin/sh
 # Patroni on_role_change callback: $1 is the action, $2 the new role, $3 the cluster name.
 case "$2" in
-	primary | master | promoted) exec /usr/local/bin/bitbm25-prewarm.sh ;;
+	primary | master | promoted) ;;
+	*) exit 0 ;;
 esac
+unset PGSERVICE PGHOSTADDR
+i=0
+until [ "$(psql -X -At -d postgres -c 'SELECT NOT pg_is_in_recovery()')" = t ]; do
+	i=$((i + 1))
+	if [ "$i" -ge 300 ]; then
+		echo "bitbm25-on-role-change: still in recovery after 300 checks" >&2
+		exit 1
+	fi
+	sleep 1
+done
+exec /usr/local/bin/bitbm25-prewarm.sh
 ```
 
-Save it as `/usr/local/bin/bitbm25-on-role-change.sh`, make it executable, and name the callback
-in the `postgresql` section of `patroni.yml`:
+Patroni must run it with the `PGHOST`, `PGPORT`, `PGUSER` and password source that the prewarm
+script needs, set to reach the local server. Save it as `/usr/local/bin/bitbm25-on-role-change.sh`,
+make it executable, and name the callback in the `postgresql` section of `patroni.yml`:
 
 ```yaml
 postgresql:
