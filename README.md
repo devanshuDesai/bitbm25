@@ -6,6 +6,19 @@ bytes the host owns, takes the host's row ids, and returns matches in score orde
 the host asks. Results are exact: pruned top-k equals scoring every match, bit for bit, ties to
 the lower id.
 
+## Documentation
+
+- [pg/README.md](pg/README.md): pg_bitbm25, the Postgres extension, and its SQL reference.
+- [docs/recipes.md](docs/recipes.md): hybrid search with pgvector, search-as-you-type, faceted
+  counts, highlighting and snippets.
+- [docs/operations.md](docs/operations.md): failover, replicas, monitoring, capacity, backups and
+  maintenance.
+- [docs/versioning.md](docs/versioning.md): version numbers, breaking changes, upgrades and
+  supported Postgres versions.
+- [CHANGELOG.md](CHANGELOG.md): what each version changed.
+- [SECURITY.md](SECURITY.md): how to report a vulnerability.
+- [CONTRIBUTING.md](CONTRIBUTING.md): building, testing and the rules for changes.
+
 ## How it works
 
 A segment orders its rows by length and groups them into 64-row blocks, so the rows of a block are
