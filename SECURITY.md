@@ -19,9 +19,10 @@ Report a vulnerability privately through GitHub. On the repository page, open th
 and choose **Report a vulnerability**. Don't open a public issue, pull request or discussion for a
 vulnerability.
 
-<!-- owner: private vulnerability reporting is off for this repository today (the GitHub API
-returns "enabled": false). Turn it on under Settings, Code security, before this file is
-published, or the button above doesn't appear. -->
+<!-- owner to set: private vulnerability reporting was still off on 2026-12-18 (the GitHub API
+returned "enabled": false), so the button above doesn't appear and this policy has no working
+route. Turn it on under Settings, Code security, and check that the button appears, or name
+another private channel here, before this file is published. -->
 
 A useful report includes these details:
 
@@ -57,9 +58,14 @@ Reports like these are in scope:
 
 These are documented behaviour, not vulnerabilities:
 
-- BM25 statistics count every row of the table. Under row-level security, `bitbm25.score()` and
-  `==>` ranking still reflect the terms of rows a policy hides, as other Postgres search indexes
-  do. Functions that print or choose by statistics hide them under row-level security, following
-  `pg_stats`. See [Limits this round](pg/README.md#limits-this-round).
+- BM25 statistics count the indexed, non-NULL field values of every row the index holds,
+  including rows that a row-level security policy hides from the caller, and deleted rows until
+  VACUUM merges them away. `bitbm25.score(ctid)` and `==>` ranking reflect those statistics, as
+  other Postgres search indexes do. Under row-level security, `bitbm25.index_info` hides the
+  discovered `jsonb` path names and the `partition_by` range bounds, and still reports counts. See
+  [Limits this round](pg/README.md#limits-this-round).
+- A cache file whose sections are damaged can give wrong results until `bitbm25.verify` finds it.
+  [docs/operations.md](docs/operations.md#how-a-cache-file-is-built-and-checked) describes the
+  checks.
 - Only a superuser can install the extension. Its control file sets `superuser = true` and
   `trusted = false`.
