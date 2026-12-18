@@ -1,0 +1,21 @@
+# 2026-12-18 06:58:15 HEAD b671820, tracked changes: 7
+# cargo test --lib highlight
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+    Finished `test` profile [optimized + debuginfo] target(s) in 19.56s
+     Running unittests src/lib.rs (target/debug/build/bitbm25/9616a23d0ac5d002/out/bitbm25-9616a23d0ac5d002)
+
+running 10 tests
+test highlight::tests::snippet_examples ... ok
+test highlight::tests::highlight_overlapping_ranges ... ok
+test highlight::tests::highlight_examples ... ok
+test highlight::tests::repetitive_rows_take_linear_time ... ok
+test highlight::tests::placement_equals_field_tokens ... ok
+test highlight::tests::slot_positions_agree_with_matches ... ok
+test highlight::tests::tokens_equal_the_analyzers_over_the_bytes_read ... ok
+test highlight::tests::stacked_highlights_are_bounded ... ok
+test highlight::tests::highlights_and_snippets_match_brute_force ... ok
+test highlight::tests::marks_equal_brute ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 204 filtered out; finished in 2.04s
+
+rc=0

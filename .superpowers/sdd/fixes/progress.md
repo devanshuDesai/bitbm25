@@ -75,3 +75,118 @@ Engine build and merge (bench/engine_ab/ab.sh, base 09b7d47 against head 7b5916a
 - fixes-fr1: minor (deferred): M3 analysis A/B result equality compares totals, not a digest of the outputs.
 - fixes-fr1: minor (deferred): M4 the engine A/B's raw medians were +0.101% and -0.102%, so "within ±0.1%" overstates it; fr1 corrects the claim.
 - fixes-fr1: minor (deferred): M5 pg/README.md:207 omits that each distinct non-NULL array element counts once per row in a facet.
+
+## Fix round 1
+
+Brief: fr1-brief.md (Codex review /Volumes/ExternalData/esd-logs/fixes-codex-review.md, with f6-brief.md as C4). From 9e87dd5, in the brief's order: C1, C2, C3, I1, I3, I2, C4 = F6, I4/I5/I6, then M4. Logs in logs/, named `fr1-<item>-red.log` and `fr1-<item>-green.log` (F6's also as `f6-red-*.log`, `f6-green-*.log`).
+
+### Fixed
+
+- Fixed: C1, a keyword key read as a text field (SIGBUS). Test `bound_passes_over_keys_that_are_not_text_fields`: Codex's jsonb reproduction, and a column holding a keyword key and a text key in one index. RED: fr1-c1-red.log (client backend terminated by signal 10, Bus error); the column variant alone, run without the C1 fix (reverse-applied): fr1-c1-red-column.log (planning took the keyword key, `invalid value for index option "tokenizer": ""`). GREEN: fr1-c1-green.log. Commits 48c23fe (RED), f8f7e4c (fix), fa2186c (the column variant corrected; see rulings).
+- Fixed: C2, correlated outer columns dropped. Test `bound_correlated_outer_columns` (Codex's grouped and outer-joined shapes, each with and without `pie`; R17 (b) and (c) controls). RED: fr1-c2-red.log (grouped: `apple <b>pie</b>` for `<b>apple</b> <b>pie</b>`; F1's control `bound_sublink_outer_columns_available` passed). GREEN: fr1-c2-green.log (both tests). Commits 48c23fe, 081cdfa, fa2186c and b671820 (the test's names on Postgres 18; see rulings). CHECK17 runs 17's expectations (the grouped call binds `pie`) and passes.
+- Fixed: C3, the jsonb column and its sub-field expression in one index. Test `bound_jsonb_subfield_prefers_the_expression_key` (both key orders). RED: fr1-c3-red.log (`running fast` for `<b>running</b> fast`). GREEN: fr1-c3-green.log. Commits 48c23fe, f8f7e4c.
+- Fixed: I1, manifest and descriptor reads of a capture that began in recovery. Test `manifest_and_descriptor_reads_use_the_capture` (block_access_tests), through `verify_captured` and `open_captured`. RED: fr1-i1-red.log (all four "bitbm25 index page chain is corrupt", XX001). GREEN: fr1-i1-green.log (with `segment_reads_use_the_capture`); t/020_replica.pl passes (fr1-green-tap.log). Commits c5c3beb, 2c72ee9.
+- Fixed: I3, highlight_ansi's line breaks beside marks holding whitespace. Test `highlight_ansi_breaks_beside_marks_holding_whitespace`. RED: fr1-i3-red.log ("byte range starts at 4 but ends at 2", "... ends at 3", "... ends at 2"). GREEN: fr1-i3-green.log. Commits ff8fc0d, adbba11.
+- Fixed: I2, touching marks merged quadratically. Tests `highlight_ansi_touching_marks_are_linear` (pgrx), t/007_cancel.pl (8,000 adjacent tokens under a 50 ms statement_timeout), `merge_touching_is_linear` (engine). RED: fr1-i2-red.log (20,000 touching marks 86.8 s, apart 89.8 ms), fr1-i2-red-tap.log (test 9, 13,642 ms), fr1-i2-engine-red.log (8,000 touching 941 ms, apart 388 µs). GREEN: fr1-i2-green.log, fr1-i2-green-tap.log, fr1-i2-engine-green.log. Commits ff8fc0d, 302a6ee, 52afdaf (302a6ee did not compile; see rulings).
+- Fixed: C4 = F6, highlight memory. Tests: `highlight_heap_per_document_byte` (ceilings per document, a one-letter document added), `highlight_reservations_fail_cleanly` (merge_memory), `highlight_out_of_memory_is_an_error` (pgrx). RED: fr1-c4-red.log = f6-red-memory.log (English peak 24.4x over 14x), f6-red-reservations.log ("highlights reaches no highlight reservation"), f6-red-pgrx.log ("the statement raised no error"). GREEN: fr1-c4-green.log = f6-green-memory.log, f6-green-reservations.log (43/43), f6-green-engine.log (every engine target), f6-green-pgrx.log (functions_tests 133/133, every highlight, snippet and highlight_ansi expectation unchanged). Commits 90edcbd, 26ba79b. The GREEN runs ran on the working tree that 26ba79b then committed unchanged; the final checks rerun all on the committed head.
+- Fixed: I4, I5, I6, the A/B harnesses. Tests bench/ab_tests/concurrent.sh, lockfile.sh, multirow.sh (a stand-in cargo, private locks). RED: fr1-i4-red.log (run one measured run two's builds; its cluster deleted under it; a server left on 29891), fr1-i5-red.log (no pinned versions named; a side with unicode-segmentation 9.9.9 measured), fr1-i6-red.log (a multi-row statement read 4 instructions; a counter-like line not refused). GREEN: fr1-i4-green.log, fr1-i5-green.log, fr1-i6-green.log. Commits 04b16b8, e0dd448; d76ea6a brings in piece-wp-build's 8faf1e5 for bench/engine_ab.
+- Fixed: the engine A/B's vendored stemmer (found running this round's A/Bs; not in the review). engine_ab's bench crate didn't repeat the engine's `[patch.crates-io]`, so its sides built the registry's unpatched rust-stemmers, and I5's pin check refused both (ab-fr1-engine-1-20261218-090201.log). Test bench/ab_tests/patched.sh (engine_ab on 36812b9 and d76ea6a, the stand-in cargo resolving rust-stemmers from the registry for a bench crate without the patch, as cargo does). RED: fr1-engine-ab-patch-red.log (the same refusal; neither side built with its vendored copy; no round). GREEN: fr1-engine-ab-patch-green-patched.log, and lockfile, multirow and concurrent again with the new stand-in (fr1-engine-ab-patch-green-*.log). Commits 90437bf, e33a65e.
+- M4: the ledger's engine A/B claim corrected above (+0.101% and -0.102%). Commit ae6deae.
+
+F6: follow-up (T8): windowed highlight matcher, heap O(window)
+
+Heap per document byte, peak and held (tests/memory.rs, 1 MiB documents, the three analyzers alike):
+
+| Document | Before (f6-before-heap.log) | After, with tokens (snippets) | After, marks alone (highlight, highlight_ansi, highlight_info) | Ceiling |
+|---|---|---|---|---|
+| English-like, 173,485 tokens, 13,396 marks | 24.4x, 13.9x | 13.3x, 5.3x | 12.9x, 1.4x | 14x, 6x (from 25x, 14x) |
+| one-letter tokens, 524,288 tokens, 125,719 marks | 68.0x, 40.0x | 40.6x, 24.6x | 36.6x, 12.6x | 41x, 25x |
+
+### Rulings
+
+- fixes-fr1: Ruling: C1 and C3 are one fix — both were the highlight's key choice (find_index) not applying the scan's rule (`target_of`: a text-opclass key equal to the document first, then a jsonb column with the path), so the fix makes it apply that rule and reads options only of a text field — cost if wrong: a highlight binds a key the scan doesn't answer from; tests cover keyword keys beside a jsonb column and beside a text key on one column, and both key orders of a jsonb column and its sub-field expression.
+- fixes-fr1: Ruling: C2 checks availability (R17) only for Vars of the junction level, the first level the call's argument is lifted to; Vars of levels above it are correlated references Postgres evaluates at the call — why: that is the only level whose Vars move; R17 (b) and (c) shapes are still unbound (F1's control and C2's own) — cost if wrong: a Var moved from a level above the junction binds where it isn't available.
+- fixes-fr1: Ruling: I1 is proved through two seams (`verify_captured`, `open_captured`) in a pgrx test whose capture began in recovery after recovery ended (a promoted standby's state), not a TAP promotion — why: the seams are the paths the scan and verify take, and a pgrx test reaches them in seconds; t/020_replica still passes — cost if wrong: a reader outside the seams still says XX001 for a capture that began in recovery.
+- fixes-fr1: Ruling: writers, planners and flush_all keep `read_manifest`/`read_descriptor` (no capture, began false) — why: none runs on a capture taken in recovery — cost if wrong: one more false XX001, on that path.
+- fixes-fr1: Ruling: I2 also makes the engine's merge_touching linear (highlight with tags and highlight_info merged quadratically too) — why: the same input, the same cost, outside the ANSI function; outputs unchanged — cost if wrong: none found; tests/functions.rs merge_touching_is_linear and the TIN terms rule check it.
+- fixes-fr1: Ruling: I3 orders the events at one byte as mark end, line break, mark start, and clips a break run to the edges of a mark inside it — why: a break never splits a mark or nests in one — cost if wrong: output changes only for marks holding whitespace inside a break run, which errored or lost marked text before.
+- fixes-fr1: Ruling: 302a6ee does not compile (E0282, `first`'s type named after its first use); 52afdaf fixes it forward, and a bisect must skip 302a6ee — why: no rewriting of history — cost if wrong: none beyond that bisect step.
+- fixes-fr1: Ruling: three of the RED commit's own assertions were wrong and were corrected after their fixes (fa2186c, b671820): C1's column variant used two indexes the planner refuses together; C2's grouped case and its R17 (c) control name the document or the outer column through Postgres 18's grouping — why: each assertion, not the fix, was at fault; the fixed behavior was checked by hand in a scratch cluster (EXPLAIN binds attno 2); on 17 the grouped call still binds `pie`, and CHECK17 passes that expectation as CHECK18 passes 18's (`pg_bound_correlated_outer_columns`, final-fr1-check17.log, final-fr1-check18.log) — cost if wrong: none left that the checks don't run.
+- fixes-fr1: Ruling: the RED commits that hold several findings' tests (48c23fe: C1, C2, C3; ff8fc0d: I3, I2) were run once and split per finding (split_log.py) into the fr1-<item>-red.log files — why: one pgrx run per commit; each extract keeps the run's header — cost if wrong: none; the combined fr1-red-pgrx.log is kept.
+- F6: Ruling: the engine's highlight functions that grow return io::Result (merge_touching, render_tags, mark_scores, fragments, top_fragments, fragment_html), and the existing tests gain `.unwrap()` at their 16 call sites in tests/functions.rs, the internal tests adapted to numbered terms, with no expected output changed — why: "unchanged" read as every expectation unchanged; an infallible signature can't report a refusal — cost if wrong: a reader wanting those files untouched gets mechanical edits only.
+- F6: Ruling: the engine reservation test's RED covers `highlights` only, and its GREEN adds the six functions above — why: their signatures change, so a test of their refusals can't compile before the fix; the pgrx test compiles either way and was RED (no refusal at all), and GREEN it reaches the merge and tags through highlight and the fragments through snippet — cost if wrong: those six functions' engine-level refusals have no RED of their own.
+- F6: Ruling: the heap test's GREEN adds the marks alone (`Highlighter::marks`, the same marks and parts, no more heap than with tokens) — why: option (3)'s API is new, so it has no RED; its numbers are in the table — cost if wrong: none beyond the missing RED.
+- F6: Ruling: the reservation tests fail each reachable (pass, site) at its first and its last ordinal, as `analyzed_decoder_fallible` does — why: the first and last cover the empty and the grown buffer; every ordinal would multiply the test's time by the token count — cost if wrong: a refusal at a middle ordinal that leaks or aborts goes unseen.
+- F6: Ruling: the span evaluator's interval scratch stays infallible — why: it is shared with the scan's hot path and bounded by the slot lists, which are reserved fallibly first — cost if wrong: a span highlight of a huge document can still abort there (T8 removes it).
+- F6: Ruling: highlight_info's JSON tree stays infallible — why: serde_json has no fallible API; its size follows the merged marks, reserved fallibly before it — cost if wrong: a highlight_info of a document with millions of marks can abort while building the JSON.
+- F6: Ruling: bitbm25.tokenize is not a highlight and stays as it was — why: f6-brief names highlights — cost if wrong: a tokenize of a huge value can abort (pre-existing).
+- F6: Ruling: `Placed` keeps `Range<usize>` byte ranges — why: u32 offsets would set a 4 GiB limit no caller has today, for 8 bytes a token — cost if wrong: 8 bytes a token more heap than possible.
+- F6: Ruling: stable sorts in fragments and top_fragments are in-place unstable sorts with a pointer tie-break (or none where equal keys are equal), and the marks of a fragment are no longer re-sorted (they arrive in event order) — why: a stable sort allocates scratch infallibly; the order is the same — cost if wrong: none found; every fragment and snippet test passes unchanged.
+- F6: Ruling: a refusal inside `place` lets the analysis run to its end storing nothing — why: the analyzer's callback can't stop it — cost if wrong: the time of one analysis of the document after the refusal, no memory.
+- F6: Ruling: an array highlight's element list is sized by a first pass over the array summing its elements' bytes, so its refusal names the document's bytes — why: the detail must name them — cost if wrong: one more pass over the elements' pointers.
+- fixes-fr1: Ruling: the analysis corpora are written aside and renamed into place (English last) — why: I4's class covers two runs at once making them; without it the second reads one half written — cost if wrong: none.
+- fixes-fr1: Ruling: a Postgres A/B whose port already answers fails before starting a server — why: psql would otherwise measure another run's server — cost if wrong: a run fails where it could have picked another port.
+- fixes-fr1: Ruling: the Postgres A/B's result is the warm run's whole output, a CRC digest when it is more than one word — why: the first line of a multi-row result says nothing of the rest (I6's class; M3 for the analysis A/B stays deferred) — cost if wrong: none; single-value results read as before.
+- fixes-fr1: Ruling: bench/engine_ab takes 8faf1e5 from piece-wp-build as is (d76ea6a, a cherry-pick) — why: the engine A/B below must use the fixed harnesses, and that commit is the approach I5 names — cost if wrong: none; its per-run directories (I4's class) are not changed here, and runs of it were made one at a time.
+- fixes-fr1: Ruling: the highlight A/B gains case 5, binding (50 rows of 40 words in an index of three text keys, `highlight(body) ... WHERE body ==> 'apple'`, planned per statement), and case 6, a snippet (F6 changes fragments) — why: Codex's binding-cost gap, and F6's other caller — cost if wrong: case 5 uses text keys only, since a keyword key crashes the base (C1).
+- fixes-fr1: Ruling: the engine A/B's refusal ("built not pinned: rust-stemmers 1.2.0", ab-fr1-engine-1-20261218-090201.log, ab-fr1-engine-2-20261218-090242.log) is a harness defect, fixed RED-first like I4–I6 (90437bf, e33a65e) — why: I5's pin check showed engine_ab's bench crate never carried the engine's [patch.crates-io] (cargo applies [patch] only from the root workspace), so each engine A/B since B2 built the registry's unpatched rust-stemmers on both sides, as the ruling above noted for its own run; an A/B must build what ships — cost if wrong: none; those runs compared like with like, and the vendored fix changes only the Greek stemmer's failing step.
+- fixes-fr1: Ruling: the Postgres and analysis A/Bs ran with head d76ea6a, the engine A/B with e33a65e — why: the sources they build (src, pg, examples, tests, Cargo.toml, Cargo.lock, vendor) are identical at both and at the final head (git diff --quiet), and engine_ab measures only from e33a65e — cost if wrong: none.
+- fixes-fr1: Ruling: the final checks ran on ae6deae and are not rerun on the final head — why: the commits after it change only bench/ab_tests/, bench/engine_ab/ab.sh and this ledger, which no check reads (neither manifest nor pg/check.sh names bench/; `git diff --stat ae6deae HEAD` lists only those); the harness tests that read them ran on e33a65e's tree (fr1-engine-ab-patch-green-*.log) — cost if wrong: about 1.5 hours to rerun the four checks on the final head.
+- fixes-fr1: Ruling: the engine A/B's one median outside ±0.1%, the 4-thread merge's -0.208% in run 1 (the head cheaper; -0.064% in run 2), is the bench's noise, and is not rerun — why: no code the merge runs changed (the head's engine changes are highlight.rs, query.rs's new constructor, and reservation sites whose hook builds only under fail_reservation); the base's own median moved 0.255% between the two runs (14.1385 to 14.1026), and in run 1 each side's range spans the other's median; nothing measured is slower than +0.043% — cost if wrong: the head's 4-thread merge is really 0.2% cheaper, which no goal forbids.
+
+### A/Bs (base 36812b9 against the head, built fresh both sides by the fixed harnesses, alternating order, instructions)
+
+Highlight generation in Postgres (bench/pg_ab/ab.sh, release packages, head d76ea6a, 6 rounds, two runs: logs/ab-fr1-highlight-1-20261218-073526.log, logs/ab-fr1-highlight-2-20261218-080646.log; setup and cases fr1-ab-highlight-setup.sql, fr1-ab-highlight-cases.txt). Cases 1-4 as above; case 5 is new and measures binding; case 6 is new, a snippet (F6's fragments). Per case: median base [min-max] vs head [min-max], change; results equal on every case and run, each a single sum.
+
+| Case | Run | Base | Head | Change |
+|---|---|---|---|---|
+| `highlight_ansi(body, 80, query => 'apple')`, 500 docs of 400 words | 1 | 1937.13M [1937.05-1939.25] | 1924.88M [1924.70-1925.21] | -0.632% |
+| | 2 | 1938.36M [1937.42-1948.45] | 1924.32M [1924.17-1931.60] | -0.724% |
+| `highlight_ansi(body, 0, ...)`, same docs | 1 | 1712.72M [1711.45-1714.82] | 1697.22M [1697.12-1697.65] | -0.905% |
+| | 2 | 1712.74M [1712.06-1723.53] | 1697.37M [1696.84-1700.84] | -0.898% |
+| `highlight(body, query => 'apple')`, same docs | 1 | 1711.98M [1711.83-1720.97] | 1712.48M [1712.30-1716.59] | +0.029% |
+| | 2 | 1713.04M [1712.62-1715.78] | 1712.27M [1711.81-1713.02] | -0.045% |
+| `highlight_ansi(body, 80, ...)`, 50 docs of 2,000 words, every other marked | 1 | 1312.49M [1312.31-1312.77] | 1081.88M [1081.75-1082.37] | -17.571% |
+| | 2 | 1314.04M [1313.20-1315.19] | 1082.75M [1082.62-1083.87] | -17.602% |
+| binding: `highlight(body) FROM hb WHERE body ==> 'apple'`, 50 rows of 40 words, three text keys | 1 | 26.98M [26.89-27.43] | 26.26M [26.12-26.67] | -2.671% |
+| | 2 | 27.43M [27.01-27.85] | 26.25M [26.03-26.58] | -4.287% |
+| `snippet(body, query => 'apple')`, 500 docs of 400 words | 1 | 1789.49M [1789.04-1789.72] | 1776.37M [1776.27-1776.90] | -0.733% |
+| | 2 | 1789.64M [1789.10-1790.48] | 1776.25M [1775.71-1776.88] | -0.748% |
+
+No row is slower than +0.1%: the largest is +0.029% (case 3, run 1; -0.045% in run 2). Case 4's drop is I2's linear merge. Case 5's sum is equal, so both sides bind and mark alike; the head's fewer instructions there are not profiled.
+
+Analysis and engine highlight (bench/analysis_ab/ab.sh, head d76ea6a, 6 rounds, two runs: logs/ab-fr1-analysis-1-20261218-082850.log, logs/ab-fr1-analysis-2-20261218-085910.log). Both sides built with their vendored rust-stemmers (in each log's build lines) against their Cargo.lock's 32 registry packages; results equal on every case.
+
+| Case | Run | Base | Head | Change |
+|---|---|---|---|---|
+| analyze, `standard stem=english`, English vocabulary | 1 | 2.5933G [2.5891-2.6010] | 2.5925G [2.5891-2.6057] | -0.032% |
+| | 2 | 2.5892G [2.5891-2.5942] | 2.5891G [2.5891-2.5944] | -0.003% |
+| analyze, `standard stem=greek`, Greek vocabulary and random Greek words | 1 | 8.7445G [8.7327-8.7462] | 8.7358G [8.7327-8.7426] | -0.100% |
+| | 2 | 8.7361G [8.7359-8.7487] | 8.7364G [8.7360-8.7380] | +0.003% |
+| analyze, `standard` | 1 | 0.3652G [0.3647-0.3656] | 0.3648G [0.3647-0.3657] | -0.113% |
+| | 2 | 0.3647G [0.3647-0.3647] | 0.3647G [0.3647-0.3652] | +0.000% |
+| engine highlights, `standard stem=english`, `tion OR "the house"` | 1 | 4.1515G [4.1480-4.1583] | 3.8910G [3.8881-3.8988] | -6.276% |
+| | 2 | 4.1446G [4.1423-4.1450] | 3.8886G [3.8880-3.8905] | -6.176% |
+
+No row is slower than +0.1%: the largest is +0.003%. The engine highlight's drop is F6's (numbered terms, no token clones).
+
+Engine build and merge (bench/engine_ab/ab.sh as fixed in e33a65e, head e33a65e; both sides built with their vendored rust-stemmers against their Cargo.lock's 32 registry packages, in each log's build lines; phase instructions in billions, median [min-max]; 6 rounds, two runs: logs/ab-fr1-engine-patched-1-20261218-090756.log, logs/ab-fr1-engine-patched-2-20261218-094236.log). The two runs before e33a65e refused to measure (logs/ab-fr1-engine-1-20261218-090201.log, logs/ab-fr1-engine-2-20261218-090242.log).
+
+| Mode | Run | Base | Head | Change |
+|---|---|---|---|---|
+| build 300,000 | 1 | 49.9418 [49.8833-49.9704] | 49.9237 [49.9075-49.9431] | -0.036% |
+|  | 2 | 49.9201 [49.8992-49.9552] | 49.9355 [49.9140-49.9506] | +0.031% |
+| merge 8 segments, 1 thread | 1 | 14.0196 [13.9974-14.0355] | 14.0256 [14.0211-14.0684] | +0.043% |
+|  | 2 | 14.0249 [14.0069-14.0663] | 14.0247 [14.0140-14.0326] | -0.002% |
+| merge 8 segments, 4 threads | 1 | 14.1385 [14.0935-14.1902] | 14.1092 [14.0754-14.1523] | -0.208% |
+|  | 2 | 14.1026 [14.0876-14.1723] | 14.0935 [14.0511-14.1002] | -0.064% |
+
+Nothing is slower than +0.1%: the largest is +0.043% (1 thread, run 1). One median lies outside ±0.1%, on the cheaper side: -0.208% (4 threads, run 1; -0.064% in run 2); see the rulings.
+
+### Final checks, on the committed head ae6deae with no tracked change (logs/final-fr1-head.txt); the newest tracked source file is 07:34:23, every log below is later
+
+- Engine `cargo test`: 533 passed, 0 failed, 1 ignored (logs/final-fr1-engine-test.log; the earlier 532 plus `merge_touching_is_linear`). `cargo test --test merge_memory --features oracle,fail_reservation,negative_control -- --test-threads=1`: 43 passed (logs/final-fr1-merge-memory.log; the earlier 42 plus `highlight_reservations_fail_cleanly`).
+- CHECK18: pgrx 898/898, isolation 9/9, TAP Files=37 Tests=1172 PASS (logs/final-fr1-check18.log).
+- CHECK17 (BITBM25_PREV_INSTALL unset): pgrx 896/896, isolation 9/9, TAP Files=37 Tests=1172 PASS (logs/final-fr1-check17.log).
+- Warnings: every count equals the baseline (logs/final-warnings.log): engine 0 in all six; pg 11, 10, 11, 21, 11, 11, 11 and 11 with --tests (logs/final-fr1-warnings.log, each check's output in logs/warnings-fr1/).
+- The commits after ae6deae (90437bf, e33a65e and this ledger's) change only bench/ab_tests/, bench/engine_ab/ab.sh and this directory, which no check reads; see the rulings.

@@ -1,0 +1,18 @@
+# 2026-12-18 06:58:37 HEAD b671820, tracked changes: 8
+# cargo test --test memory highlight_heap_per_document_byte -- --nocapture
+   Compiling bitbm25 v0.1.0 (/Volumes/ExternalData/exp/bitbm25-fixes)
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.75s
+     Running tests/memory.rs (target/debug/build/bitbm25/ad31cf9df322e39e/out/memory-ad31cf9df322e39e)
+
+running 1 test
+english standard: 1048577 bytes, 173485 tokens, 13396 marks: peak 13982632 (13.3x), held 5594024 (5.3x)
+english standard stem=english: 1048577 bytes, 173485 tokens, 13396 marks: peak 13969232 (13.3x), held 5580624 (5.3x)
+english whitespace: 1048577 bytes, 173485 tokens, 13396 marks: peak 13982624 (13.3x), held 5594016 (5.3x)
+one-letter standard: 1048576 bytes, 524288 tokens, 125719 marks: peak 42581577 (40.6x), held 25804361 (24.6x)
+one-letter standard stem=english: 1048576 bytes, 524288 tokens, 125719 marks: peak 42581577 (40.6x), held 25804361 (24.6x)
+one-letter whitespace: 1048576 bytes, 524288 tokens, 125719 marks: peak 42581577 (40.6x), held 25804361 (24.6x)
+test highlight_heap_per_document_byte ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.21s
+
+rc=0

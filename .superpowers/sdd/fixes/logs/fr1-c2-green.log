@@ -1,0 +1,7 @@
+# extracted from fr1-green-pgrx3.log for: bound_correlated_outer_columns bound_sublink_outer_columns_available
+# 2026-12-18 06:56:37 HEAD b671820, tracked changes: 0
+# cargo test --features 'pg18 pg_test' --no-default-features -- functions_tests:: block_access_tests::
+test functions_tests::tests::pg_bound_correlated_outer_columns ... ok
+test functions_tests::tests::pg_bound_sublink_outer_columns_available ... ok
+test result: ok. 143 passed; 0 failed; 0 ignored; 0 measured; 754 filtered out; finished in 31.58s
+rc=0

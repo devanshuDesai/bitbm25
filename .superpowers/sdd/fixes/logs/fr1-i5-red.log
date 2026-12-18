@@ -1,0 +1,8 @@
+# lockfile.sh at 302a6ee, harness: ?? bench/ab_tests/ 
+FAIL lockfile: side a names no resolved versions pinned by its Cargo.lock
+FAIL lockfile: side b names no resolved versions pinned by its Cargo.lock
+FAIL lockfile: a side that resolved unicode-segmentation 9.9.9 was measured
+FAIL lockfile: the refusal names no unpinned package: /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T//ab-test-lockfile.bsx0Pl/logs/ab-unpinned-20261218-064101.log
+FAIL lockfile: the unpinned run measured rounds
+(work kept in /var/folders/d7/15gpvl094v58xtpz_jnpc8dm0000gn/T//ab-test-lockfile.bsx0Pl)
+rc=1
