@@ -267,6 +267,22 @@ mod tests {
         assert_eq!(text("SELECT bitbm25.highlight_ansi('aa bb cc', wrap_to => 3, query => 'bb')").unwrap(), "aa\n\x1b[1mbb\x1b[22m\ncc");
     }
 
+    /// F5: the wrap looked over every mark for one joining two words, word by word (O(words x
+    /// marks)), with no interrupt check: 20,000 marked words took seconds and ignored a cancel.
+    /// It merges in one pass now, so wrapping costs about what highlighting does.
+    #[pg_test]
+    fn highlight_ansi_wrap_is_linear() {
+        let doc = (0..40_000).map(|i| if i % 2 == 0 { "apple" } else { "pear" }).collect::<Vec<_>>().join(" ");
+        let run = |wrap: i32| {
+            let t = std::time::Instant::now();
+            let out: String = Spi::get_one_with_args("SELECT bitbm25.highlight_ansi($1, $2, query => 'apple')", &[doc.as_str().into(), wrap.into()]).unwrap().unwrap();
+            assert_eq!(out.matches("\x1b[1m").count(), 20_000);
+            t.elapsed()
+        };
+        let (plain, wrapped) = (0..3).fold((std::time::Duration::MAX, std::time::Duration::MAX), |(p, w), _| (p.min(run(0)), w.min(run(80))));
+        assert!(wrapped < plain * 3 + std::time::Duration::from_millis(500), "wrapping took {wrapped:?}, highlighting {plain:?}");
+    }
+
     #[pg_test]
     fn highlight_info_keys() {
         let got = Spi::get_one::<pgrx::JsonB>("SELECT bitbm25.highlight_info('fuji apple', query => 'apple OR \"fuji apple\"')").unwrap().unwrap().0;
