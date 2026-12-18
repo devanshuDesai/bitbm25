@@ -135,7 +135,7 @@ LIMIT 10;
 ```
 
 A finished word matches through `name`, whatever its length. Searching every word on `prefix`
-instead misses rows: `international` has 13 characters, and no indexed prefix is longer than 10.
+instead misses rows. `international` has 13 characters, and no indexed prefix is longer than 10.
 When the input holds only an unfinished word, leave out the condition on `name`. Run the query
 again as each character arrives.
 

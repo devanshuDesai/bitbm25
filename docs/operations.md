@@ -139,8 +139,8 @@ the general procedure. These steps add the cache work:
    primary is lost, any transaction it committed that the standby hadn't received is lost too,
    unless you use synchronous replication. Decide whether to accept that before you go on.
 3. Promote the standby with `SELECT pg_promote(wait => true, wait_seconds => 300);`. Continue only
-   if it returns `true`. On `false`, the promotion didn't finish in time: check the standby's log
-   and don't send it traffic.
+   if it returns `true`. A `false` means the promotion didn't finish in time. Then check the
+   standby's log, and don't send it traffic.
 4. Check that `SELECT pg_is_in_recovery();` returns `false` on the promoted server.
 5. Run `/usr/local/bin/bitbm25-prewarm.sh` on the promoted server, and check that it exits with
    status 0.
@@ -443,8 +443,8 @@ Memory under load is not measured yet. These are the consumers:
   can grow past both before a flush runs.
 - A parallel scan's leader passes the pending rows' segment to its workers through shared memory
   when it is at most `bitbm25.parallel_pending_bytes`, 64 MB by default. Otherwise the participant
-  that claims it builds it. The setting limits the transfer, not the leader's memory: the leader
-  builds the segment's bytes before it checks their size.
+  that claims it builds it. The setting limits the transfer, not the leader's memory, since the
+  leader builds the segment's bytes before it checks their size.
 - Cache files are mapped, so their pages sit in the operating system's page cache, shared by every
   backend.
 

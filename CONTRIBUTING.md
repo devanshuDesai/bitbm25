@@ -164,8 +164,8 @@ TIN-compatible extension. Without `LEAD_PORT`, the comparisons are skipped.
 The engine's analysis tests compare with fixture files instead of a live server. From the
 repository root, `scripts/lead-fixtures.sh` regenerates `fixtures/tin-analysis/` from Lead, and
 `scripts/pdb-fixtures.sh` regenerates `fixtures/pdb-analysis/` from ParadeDB. Both need Docker
-and uv. Each starts its own container: `lead-fixtures.sh` on port 55432 unless `LEAD_PORT` names
-another, and `pdb-fixtures.sh` on port 55435 unless `PDB_PORT` names another. Stop the `lead`
+and uv. Each starts its own container. `lead-fixtures.sh` uses port 55432 unless `LEAD_PORT` names
+another, and `pdb-fixtures.sh` uses port 55435 unless `PDB_PORT` names another. Stop the `lead`
 container from the comparison above before you run `lead-fixtures.sh`, or give the script another
 `LEAD_PORT`.
 
