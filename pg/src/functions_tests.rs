@@ -325,6 +325,26 @@ mod tests {
         assert_eq!(got, ["\x1b[1ma \x1b[22m\nb", "a\n\x1b[1m b\x1b[22m", "\x1b[1ma \x1b[22m\nb"]);
     }
 
+    /// F6: a highlight whose reservation fails raises ERROR 53200 naming the highlight and its
+    /// bytes, never an abort, and the session goes on: the statement succeeds once the engine's
+    /// hook (`bitbm25.test_fail_reservation`) is off. One statement per highlight site.
+    #[pg_test]
+    fn highlight_out_of_memory_is_an_error() {
+        let doc = "an apple a day, the apple grower";
+        let hl = format!("SELECT bitbm25.highlight('{doc}', query => 'apple OR \"apple grower\"')");
+        let snippet = format!("SELECT bitbm25.snippet('{doc}', query => 'apple')");
+        for (site, sql) in [("placed", &hl), ("terms", &hl), ("rows", &hl), ("marks", &hl), ("slots", &hl), ("render", &hl), ("tokens", &snippet)] {
+            let want = Spi::get_one::<String>(sql).unwrap();
+            Spi::run(&format!("SET bitbm25.test_fail_reservation = 'highlight:{site}:1'")).unwrap();
+            let f = fields(sql);
+            Spi::run("RESET bitbm25.test_fail_reservation").unwrap();
+            assert_eq!((f[0].as_str(), f[1].as_str()), ("53200", "out of memory"), "{site}: {f:?}");
+            assert!(f[2].starts_with(&format!("bitbm25 highlight of a document of {} bytes", doc.len())), "{site}: {f:?}");
+            assert_eq!(Spi::get_one::<String>(sql).unwrap(), want, "{site}: after");
+        }
+    }
+
+
     #[pg_test]
     fn highlight_info_keys() {
         let got = Spi::get_one::<pgrx::JsonB>("SELECT bitbm25.highlight_info('fuji apple', query => 'apple OR \"fuji apple\"')").unwrap().unwrap().0;

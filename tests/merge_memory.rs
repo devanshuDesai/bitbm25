@@ -2081,3 +2081,38 @@ fn input_size_is_w0s() {
         }
     }
 }
+
+/// F6: a highlight's reservations fail cleanly. Each one a highlight reaches fails, at its first
+/// ordinal and at its last, as OutOfMemory (never a panic or an abort); every highlight site is
+/// reached; and the highlight succeeds with the hook off.
+#[test]
+fn highlight_reservations_fail_cleanly() {
+    use bitbm25::{Highlighter, PositionGaps, Query, TinqlOptions};
+    let _g = serial();
+    let a: Analyzer = "standard".parse().unwrap();
+    let text = "the apple grower and the apple pie: an apple a day, the house of apples & <pie>";
+    let mut positions = TinqlOptions::default();
+    positions.positions = true;
+    let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "apple OR \"the house\" OR pi*", &positions).unwrap().0;
+    let hl = Highlighter::new(&[q]).unwrap();
+    let h = hl.highlights(&a, PositionGaps::Collapse, TextValue::One(text)).unwrap();
+    assert!(h.marks.len() > 3, "a weak input: {h:?}");
+    let steps: [(&str, &dyn Fn() -> io::Result<()>); 1] = [("highlights", &|| hl.highlights(&a, PositionGaps::Collapse, TextValue::One(text)).map(drop))];
+    let mut reached = std::collections::BTreeSet::new();
+    for (name, step) in steps {
+        step().unwrap_or_else(|e| panic!("{name}: {e}"));
+        let counts: Vec<_> = oracle::reservation_counts().into_iter().filter(|c| c.0 == "highlight").collect();
+        assert!(!counts.is_empty(), "{name} reaches no highlight reservation");
+        for (pass, site, n) in counts {
+            reached.insert(site);
+            for ordinal in [1, n] {
+                oracle::fail_reservation(Some((pass, site, ordinal))).unwrap();
+                let r = step();
+                oracle::fail_reservation(None).unwrap();
+                oom(r, &format!("{name}: {site}:{ordinal}"));
+            }
+        }
+        step().unwrap_or_else(|e| panic!("{name}, after: {e}"));
+    }
+    assert_eq!(reached.into_iter().collect::<Vec<_>>(), ["marks", "placed", "rows", "slots", "terms", "tokens"]);
+}

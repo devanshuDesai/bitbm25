@@ -140,32 +140,48 @@ fn tinql_leaf_parse_allocates_a_few_times_a_word() {
     }
 }
 
-/// F6: the heap a highlight holds at its peak, and after, per byte of the document: measured at
-/// 24.4x and 13.9x, outside palloc and `work_mem` (the ledger's proposal bounds it); kept from
-/// growing past that.
+/// F6: the heap a highlight holds at its peak, and after, per byte of the document, outside palloc
+/// and `work_mem`: for English-like text, and for one-letter tokens (a token every two bytes, a
+/// mark every few), which hold the most tokens and marks a byte. Each ceiling is the figure the
+/// highlight reached (fixes-fr1, after the term-numbered rework), rounded up to the next whole
+/// multiple, the slack this test always had. Before the rework English measured 24.4x at its
+/// peak and 13.9x held, under ceilings of 25x and 14x, and one-letter tokens 68.0x and 40.0x.
 #[test]
 fn highlight_heap_per_document_byte() {
     use bitbm25::{Highlighter, PositionGaps, Query, TextValue};
     let _one = SERIAL.lock().unwrap();
-    let words = ["apple", "banana", "the", "of", "running", "quickly", "house", "pie", "grower", "season", "and", "a"];
     let mut r = 0x9e37_79b9_7f4a_7c15u64;
-    let mut doc = String::new();
-    while doc.len() < 1 << 20 {
+    let mut next = move || {
         r ^= r << 13;
         r ^= r >> 7;
         r ^= r << 17;
+        r
+    };
+    let words = ["apple", "banana", "the", "of", "running", "quickly", "house", "pie", "grower", "season", "and", "a"];
+    let mut english = String::new();
+    while english.len() < 1 << 20 {
+        let r = next();
         let w = words[(r % words.len() as u64) as usize];
-        if r % 7 == 0 { doc.push_str(&format!("{w}{} ", r % 5000)) } else { doc.push_str(w); doc.push(' ') }
+        if r % 7 == 0 { english.push_str(&format!("{w}{} ", r % 5000)) } else { english.push_str(w); english.push(' ') }
     }
-    for form in ["standard", "standard stem=english", "whitespace"] {
-        let a: Analyzer = form.parse().unwrap();
-        let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, "apple OR \"the house\"", &Default::default()).unwrap().0;
-        let hl = Highlighter::new(&[q]).unwrap();
-        let before = LIVE.load(Relaxed);
-        PEAK.store(before, Relaxed);
-        let h = hl.highlights(&a, PositionGaps::Collapse, TextValue::One(&doc)).unwrap();
-        let (peak, held) = (PEAK.load(Relaxed) - before, LIVE.load(Relaxed) - before);
-        eprintln!("{form}: {} bytes, {} tokens, {} marks: peak {peak} ({:.1}x), held {held} ({:.1}x)", doc.len(), h.tokens.len(), h.marks.len(), peak as f64 / doc.len() as f64, held as f64 / doc.len() as f64);
-        assert!(peak <= 25 * doc.len() && held <= 14 * doc.len(), "{form}: peak {peak}, held {held} for {} bytes", doc.len());
+    let mut short = String::new();
+    while short.len() < 1 << 20 {
+        short.push((b'a' + (next() % 5) as u8) as char);
+        short.push(' ');
+    }
+    // (document, query, peak and held ceilings, per byte)
+    let cases = [("english", &english, "apple OR \"the house\"", 14, 6), ("one-letter", &short, "a OR \"b c\"", 41, 25)];
+    for (name, doc, query, peak_x, held_x) in cases {
+        for form in ["standard", "standard stem=english", "whitespace"] {
+            let a: Analyzer = form.parse().unwrap();
+            let q = Query::parse_tin_leaf(&a, PositionGaps::Collapse, query, &Default::default()).unwrap().0;
+            let hl = Highlighter::new(&[q]).unwrap();
+            let before = LIVE.load(Relaxed);
+            PEAK.store(before, Relaxed);
+            let h = hl.highlights(&a, PositionGaps::Collapse, TextValue::One(doc)).unwrap();
+            let (peak, held) = (PEAK.load(Relaxed) - before, LIVE.load(Relaxed) - before);
+            eprintln!("{name} {form}: {} bytes, {} tokens, {} marks: peak {peak} ({:.1}x), held {held} ({:.1}x)", doc.len(), h.tokens.len(), h.marks.len(), peak as f64 / doc.len() as f64, held as f64 / doc.len() as f64);
+            assert!(peak <= peak_x * doc.len() && held <= held_x * doc.len(), "{name} {form}: peak {peak} ({:.1}x), held {held} ({:.1}x) for {} bytes", peak as f64 / doc.len() as f64, held as f64 / doc.len() as f64, doc.len());
+        }
     }
 }
