@@ -59,6 +59,7 @@ same machine) is in `open-search-bench/research/REPORT.md`, with what it does wo
 
 ```bash
 cargo test                                # checks results against brute-force BM25
+uv venv --python 3.12                     # the Python module needs Python 3.12 or later
 uv pip install .                          # Python module `bitbm25`, used by open-search-bench
 ```
 
@@ -104,15 +105,16 @@ so, `OutOfMemory` for a merge below its budget.
 ## Text and queries
 
 An `Analyzer` turns text into terms, the same way at index time and at query time. The host
-stores its text form and passes the same analyzer to `Builder` and `Query::parse`. The analyzer is
-not stored in segments.
+stores its text form and passes the same analyzer to `Builder` and `Query::parse`. Each segment
+also records the text form of each field's analyzer, but `Query::parse` doesn't check the analyzer
+it is given against it.
 - **`whitespace`:** splits on Unicode whitespace and, by default, changes nothing else, for text
   that's already split.
 - **`standard`** (the default): Unicode words (UAX #29), and emoji as terms of their own;
   lowercased, then optionally stopwords dropped (`stop=<language>`) and words stemmed
-  (`stem=<language>`, Snowball), then accents folded (canonically: compatibility forms such as
-  fullwidth letters stay), then terms over 256 bytes split. There are 18 languages, named in
-  lowercase English.
+  (`stem=<language>`, Snowball for most languages), then accents folded (canonically:
+  compatibility forms such as fullwidth letters stay), then terms over 256 bytes split. Stopword
+  lists cover 35 languages and stemmers 20, named in lowercase English (`src/analysis/lang.rs`).
 - Switches: `case=fold|preserve`, `accents=fold|preserve`, `maxtoken=<4..2692>|none`. The defaults
   of `standard` are TIN's default analysis: `tests/contract.rs` checks them against what PlanetScale's
   Lead extension gives on `fixtures/tin-analysis/`, for both tokenizers (`whitespace case=fold
@@ -131,7 +133,9 @@ not stored in segments.
 
 Nothing else is syntax. Other engines' constructs are read as words: `title:apple` (a field),
 `apple^2` (a boost), `"a b"~2` (slop), `a NEAR/3 b` and `AT LEAST 2 OF [...]` (TIN) search for the
-words they are made of. Fields, boosts, proximity and minimum-should-match don't exist yet.
+words they are made of. `Query::parse` has no syntax for fields, boosts, proximity or
+minimum-should-match. `Query::parse_tin` reads TINQL instead, which has boosts, proximity
+(`NEAR/N`, `THEN/N`, slop) and `AT LEAST n OF [...]`.
 
 Words are split where the analyzer splits text: on Unicode whitespace for `whitespace`, on any Unicode
 space for `standard`. Each word then goes through the analyzer:
@@ -242,9 +246,9 @@ segments searched takes part, so matches and counts are exact.
   block of 64 rows that may match, so 8,192 terms there cost about two seconds per million rows. On
   a million Wikipedia articles, `pro*` (6,976 terms) ranks its top 10 in 0.2 s and `apple AND pro*`
   counts its rows in 1 s; `a*` (113,474 terms) is refused.
-- **Re-checking rows:** `Query::matches` builds each pattern on every call, and compiling a regex
-  takes tens of microseconds or more. `bitbm25::expand(&segs, &q)?` is `q` with its patterns replaced
-  by their terms in `segs`: each row of `segs` matches it as it matches `q`, by lookups alone.
+- **Re-checking rows:** compiling a regex takes tens of microseconds or more, so build a matcher
+  once with `let matcher = q.matcher()?`, which compiles each pattern then, and call
+  `matcher.matches(&analyzer, text)` for each row.
 
 k1 (0 to 1000) and b (0 to 1) are chosen per index at build time. They are written in each segment and baked into its
 bounds, so segments with different values can't be searched or merged together.
@@ -280,15 +284,17 @@ each of them. The markers don't count toward `max_bytes`.
 
 ```python
 idx = bitbm25.Index(docs)                 # any iterable of str; row id = position; analyzer="whitespace"
-idx = bitbm25.Index(docs, analyzer="standard stem=english", k1=0.9, b=0.4, positions=False)
+analyzer = "standard stem=english"
+idx = bitbm25.Index(docs, analyzer=analyzer, k1=0.9, b=0.4, positions=True)  # a phrase needs positions
 idx.top_k(["new", "york"], k=10)          # ids, best first; conjunctive=True for AND, phrase=True for a phrase
 idx.top_k(query='"new york" AND -city')   # query text, analyzed like the index
 idx.count(["new", "york"], conjunctive=True)
 idx.save("wiki.idx")                      # atomic: temp file, fsync, rename
-bitbm25.build("wiki.idx", docs, analyzer="standard", threads=8)  # straight to a file, in bounded memory
-idx = bitbm25.Index.open("wiki.idx", analyzer="standard stem=english")  # maps the file; instant
+idx = bitbm25.Index.open("wiki.idx", analyzer=analyzer)  # maps the file; instant; the build's analyzer
 idx.verify()                              # reads every byte and checks the checksums
 idx.top_k(terms, exhaustive=True)         # no early stopping: same answer, slowly, for checking
+
+bitbm25.build("big.idx", docs, analyzer=analyzer, threads=8)  # straight to a file, a batch of rows at a time
 
 bitbm25.highlight(text, "new AND york")   # [(start, end), ...]: byte offsets into text.encode()
 bitbm25.snippet(text, "new AND york", max_bytes=150, before="<b>", after="</b>")
@@ -301,9 +307,14 @@ col.commit()                              # durable and visible; merges segments
 col.top_k(["new", "york"], k=10)          # terms only; whitespace analyzer, k1 = 1.2, b = 0.75
 ```
 
-Bad queries, analyzer settings or k1/b raise `OSError` with a message. Searches release the GIL.
-`top_k` returns ids without scores; the analyzer isn't stored in the file, so `Index.open` must be
-given the one the index was built with (a different one gives wrong results, not an error).
+Bad queries, analyzer settings or k1/b raise `OSError` with a message, and so does a phrase on an
+index built with `positions=False`. Searches release the GIL. `top_k` returns ids without scores.
+`Index.open` doesn't read the analyzer that the file records, so it must be given the one the index
+was built with: a different one gives wrong results, not an error.
+
+`bitbm25.build` indexes a batch of rows at a time into scratch files under `<path>.parts`, then
+merges them into the file. Text is held a batch at a time, but the merge holds arrays that grow
+with the number of rows. Open the file with `Index.open` and the analyzer the build used.
 
 ## File format
 
