@@ -63,7 +63,7 @@ the repository root (the commands stop at the first error):
 )
 ```
 
-That builds none of the large-data tokenizers; `sh packaging/build.sh 18 /path/to/pg_config`, from
+That builds none of the large-data tokenizers. `sh packaging/build.sh 18 /path/to/pg_config`, from
 the repository root, builds the release set.
 
 ## SQL
@@ -245,7 +245,7 @@ a range of their own. A key holding more than a range's share stays whole in one
 can hold more. The columns are part of the index's definition (changing them needs `REINDEX`);
 the cuts are the build's, and `bitbm25.index_info` shows them with each range's rows. A flush of
 the pending rows writes one segment per range its rows touch, and VACUUM merges only segments of
-one merge group. With a one-column key a group is one range, so no segment spans two ranges; with
+one merge group. With a one-column key a group is one range, so no segment spans two ranges. With
 several key columns a group follows the first column's bounds and can cover neighbouring ranges.
 A filter on the key settles whole segments (EXPLAIN
 ANALYZE's `Segments Pruned`), and the planner counts only the segments such a filter (a constant
@@ -358,7 +358,7 @@ WHERE body ==> bitbm25.expand_synonyms('docs_idx', 'body', 'sofa bed',
 - Everything is in the index's own pages, which follow the WAL rules of Postgres's own indexes:
   crash recovery, streaming replicas, base backups and PITR work as for any index.
 - Each backend maps the index's segments from cache files under `$PGDATA/bitbm25_cache`. A missing
-  file is built from the pages and checked against them; opening an existing file checks its
+  file is built from the pages and checked against them. Opening an existing file checks its
   header and layout, not its sections' checksums (see
   [docs/operations.md](../docs/operations.md#how-a-cache-file-is-built-and-checked)). Disk use is
   the index plus its cache.
@@ -429,7 +429,7 @@ the old one with `retired = true`, switch both indexes' `retired` settings in on
 drop the old index. `retired = true` (settable with `ALTER INDEX ... SET`, no rebuild) takes an
 index out of planning. For positions on one field, the
 [phrase-needs-positions](docs/errors/phrase-needs-positions.md) HINT writes this switchover from
-the catalog; [docs/operations.md](../docs/operations.md#rebuild-without-downtime) says what that SQL
+the catalog. [docs/operations.md](../docs/operations.md#rebuild-without-downtime) says what that SQL
 checks, what it doesn't, and what to check yourself. An index attached to a partitioned index can't
 be switched alone.
 
@@ -525,7 +525,7 @@ as each partition's scores are on its own scale.
 ### `partition_by`
 
 An index built with `partition_by` (see Index options) keeps each segment within one range of a
-one-column key (several key columns: see Index options), so a filter on the key at the scan
+one-column key (for several key columns, see Index options), so a filter on the key at the scan
 (`tenant = 7`, a range of `at`) skips the segments outside
 it without reading them: EXPLAIN ANALYZE counts them as `Segments Pruned`, and the planner estimates
 the scan from the segments such a filter can match, when the filter is a constant at planning and
@@ -537,11 +537,11 @@ round). Choose the key the selective filters use; a key with a few very common v
 of uneven rows (a value never spans two ranges). A keyword key's cuts follow `ANALYZE`'s histogram,
 which sorts in the column's collation: under a collation other than the index's `"C"`, ranges can be
 uneven (rows and scores are unaffected). A large `target_segment_count` with `partition_by` makes
-that many builders, and a flush writes a segment for each range its rows touch; the build's memory
+that many builders, and a flush writes a segment for each range its rows touch. The build's memory
 is split among the builders.
 
 `bitbm25.prewarm(index, mode => 'cache')` makes the cache file of each segment the index has when
-it runs ready (building a missing one from the index's pages) and reads it through; `'all'` also
+it runs ready (building a missing one from the index's pages) and reads it through. `'all'` also
 reads the index's pages into shared buffers. Later flushes, merges and evictions can still leave a
 query a file to build or read. `EXECUTE` is the superuser's to grant, as for `cache_bytes`, and the
 role also needs `SELECT` on each index's table.
@@ -610,7 +610,7 @@ valid index in every database of a server and stops at the first error.
   parameterized scan, scores per outer row. Over an inheritance parent such a join clause is
   refused.
 - Several bitbm25 indexes in one query run as one scan that intersects or unites them (see SQL
-  above) when the tree allows; some ordered plans stop early, and others read every candidate or
+  above) when the tree allows. Some ordered plans stop early, and others read every candidate or
   probe heap rows. A tree neither form takes runs as the matcher (a heap scan that analyzes each
   row under every index, O(table)), or fails with
   [matcher-scan-disabled](docs/errors/matcher-scan-disabled.md) when
@@ -642,7 +642,7 @@ valid index in every database of a server and stops at the first error.
 - Under `unicode`, a run of CJK ideographs is split into single ideographs, so a multi-ideograph
   word is a phrase and needs positions; `whitespace` keeps it whole.
 - A writer that runs out of room to record its pages (many writers in flight, or many that died
-  since the last VACUUM) fails with `bitbm25 metapage is full`; VACUUM frees the claims of writers
+  since the last VACUUM) fails with `bitbm25 metapage is full`. VACUUM frees the claims of writers
   that died.
 - Untested this round: temporary tables, `pg_upgrade`, databases created from a template that has
   an index. A logical replication subscriber's own index is tested (`t/041_logical_subscriber.pl`).
@@ -657,7 +657,7 @@ The tests are the in-backend tests (`cargo pgrx test`), the isolation specs in `
 TAP tests in `t/` (crashes at every allocation point, replicas, concurrent inserts). They need
 Postgres built by `cargo pgrx init` with `--enable-injection-points --enable-tap-tests`.
 [CONTRIBUTING.md](../CONTRIBUTING.md) gives the commands. `check.sh` runs the default-feature set
-with paths of the maintainer's machine; the optional tokenizer tests and the Lead comparisons need
+with paths of the maintainer's machine. The optional tokenizer tests and the Lead comparisons need
 more setup.
 
 `t/030_lead_compat.pl` compares match sets with a running Lead server (`LEAD_PORT`; see

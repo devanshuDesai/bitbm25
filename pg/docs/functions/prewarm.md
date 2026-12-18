@@ -15,7 +15,7 @@ VOLATILE, PARALLEL UNSAFE; EXECUTE revoked from PUBLIC.
 
 ## Returns
 
-The bytes read: the cache files' sizes, plus `pg_relation_size(index)` with `'all'`. It covers the segments the index has when it runs. A later flush, merge or VACUUM, or the operating system evicting a file, can leave a later query a file to build or read.
+The bytes it read, which are the cache files' sizes, plus `pg_relation_size(index)` with `'all'`. It covers the segments the index has when it runs. A later flush, merge or VACUUM, or the operating system evicting a file, can leave a later query a file to build or read.
 
 ## Example
 

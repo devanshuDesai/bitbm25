@@ -205,8 +205,8 @@ built from one fixture without positions. `default_score_unchanged` in
 for bit. A change that fails either one needs investigation. It is a breaking change under
 [docs/versioning.md](docs/versioning.md) if it makes existing indexes unreadable, or changes which
 rows match or what the default scores are. A changed checksum, or a new order among rows with
-equal scores, doesn't by itself make it one. These tests see changes only in their fixtures. A format or score change
-elsewhere needs its own test.
+equal scores, doesn't by itself make it one. These tests see changes only in their fixtures. A
+format or score change elsewhere needs its own test.
 
 A new error id needs a page in `pg/docs/errors/` and an entry in `ERROR_PAGES` in
 `pg/src/inspect.rs`. A test checks that the two list the same ids. A new SQL function needs a page
