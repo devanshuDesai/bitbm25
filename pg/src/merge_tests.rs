@@ -1175,6 +1175,35 @@ pub(crate) mod tests {
         head + ids
     }
 
+    /// Task 9 follow-up: a damaged byte in a section a bulk delete doesn't read (the postings,
+    /// kind 3) passes its check, and the rows excluded are exactly the dead ones, from the intact
+    /// ids; the slot stays unverified, so the checks of every byte still find the damage:
+    /// `bitbm25.verify` reports it, and a merge's input check removes the file.
+    #[pg_test]
+    fn bulk_delete_unread_damage() {
+        segments(1, 1000);
+        let rel = open_named("m_idx");
+        let inc = meta_of("m_idx").incarnation;
+        let e = manifest_of("m_idx").segments[0].clone();
+        let path = crate::cache::segment_path(&rel, inc, &e);
+        let (_, (off, len)) = file_layout(&path, 3);
+        Spi::run(&format!("SELECT bitbm25.test_replace_cache_file('m_idx'::regclass, {}, {}, NULL, NULL)", e.chain.chain_id, off + len / 2)).unwrap();
+        crate::view::forget(&rel);
+        let dead: HashSet<u64> = row_ids("m", "id <= 5").into_iter().collect();
+        let (_, _, removed) = bulk_delete("m_idx", &dead);
+        assert_eq!(removed as usize, dead.len());
+        assert_eq!(crate::view::slot_state(&rel, inc, e.chain.chain_id).map(|s| s.0), Some(false), "the slot left unverified");
+        let f = fields("SELECT bitbm25.verify('m_idx'::regclass)");
+        assert_eq!(f[0], "XX001", "verify reports the damaged file: {f:?}");
+        assert!(matches!(crate::view::open_verified(&rel, inc, &e, Build::WaitForBuilder, crate::cache::Scope::File, &|| false), Opened::Damaged), "a merge's input check finds it");
+        assert!(!path.exists(), "and removes it");
+        // rebuilt from its pages by the next query: every row but the dead ones
+        crate::view::forget(&rel);
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM m WHERE body ==> 's0'").unwrap(), Some(995));
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM m WHERE body ==> 's0' AND id <= 5").unwrap(), Some(0));
+        assert_eq!(manifest_of("m_idx").segments[0].excluded, 5);
+    }
+
     /// F12 (C4): an engine OutOfMemory without a payload is PostgreSQL's `out of memory`, and a
     /// full disk is `disk full`.
     #[pg_test]
