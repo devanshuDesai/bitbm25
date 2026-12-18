@@ -13,13 +13,19 @@
 # AB_DIR, with the same side names, never build, measure or remove each other's; at exit a run
 # stops only the servers it started. <id> is the run's start time and a suffix mktemp(1) makes
 # unique; the log is $AB_LOGS/ab-LABEL-<id>.log, which the run creates, never writing into another
-# run's. A port already in use fails the run. AB_SETUP runs once in
-# each cluster. A round runs both sides in alternating order; each statement runs once to warm,
-# then 3 times between two reads of the backend's retired instructions (instructions.py, from
-# psql's \!), which print labelled records: a side is measured only from exactly one record before
-# and one after, each a count, the second larger, so a statement's own output is never read as a
-# count. The result compared is the warm run's output (a digest when it is more than one word).
-# BUILD_LOCK and BENCH_LOCK as engine_ab's.
+# run's. A port already in use fails the run. Each cluster is UTF8 (`initdb -E UTF8 --locale=C`), so
+# no value holds the bytes that frame results (below). AB_SETUP runs once in each cluster.
+#
+# A round runs both sides in alternating order; each statement runs once to warm, then 3 times
+# between two reads of the backend's retired instructions (instructions.py, from psql's \!), which
+# print labelled records on psql's standard output. The statements' output goes elsewhere (psql's
+# \o), so it is never read as a count: a side is measured only from exactly one record before and
+# one after, each a count, the second larger. The warm run's output goes to a file, framed so that
+# result sets, rows, values and NULL can each be told apart, and its digest is the case's result
+# (instructions.py). Results compare round by round: each round's on one side against the same
+# round's on the other, and every round's against the side's first. A run whose results differ
+# writes its medians, names those cases and rounds, and fails. BUILD_LOCK and BENCH_LOCK as
+# engine_ab's.
 set -eu
 [ $# -eq 4 ] || { echo "usage: AB_DIR=<dir> AB_SETUP=<sql> AB_CASES=<file> $0 LABEL ROUNDS NAME=COMMIT NAME=COMMIT" >&2; exit 2; }
 LABEL=$1
@@ -75,7 +81,7 @@ build_side() {
 	control=$(find "$pkg" -name pg_bitbm25.control | head -1)
 	sed -i '' "s|^module_pathname = .*|module_pathname = '${lib%.*}'|" "$control"
 	data=$RUN/data-$name
-	"$BIN/initdb" -D "$data" -A trust >/dev/null
+	"$BIN/initdb" -D "$data" -A trust -E UTF8 --locale=C >/dev/null
 	{
 		echo "port = $3"
 		echo "extension_control_path = '$(dirname "$(dirname "$control")"):\$system'"
@@ -107,6 +113,8 @@ trap release EXIT
 trap 'exit 130' INT TERM
 echo "Postgres A/B $LABEL ($REPO, pid $$) $(date)" >"$BENCH_LOCK/owner.txt"
 echo "# load at start: $(uptime)" >>"$OUT"
+# psql's NULL in the framed results: no statement's value equals it
+NULL=ab-null-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 round=1
 while [ "$round" -le "$ROUNDS" ]; do
 	if [ $((round % 2)) -eq 1 ]; then order="$A $B"; else order="$B $A"; fi
@@ -115,9 +123,12 @@ while [ "$round" -le "$ROUNDS" ]; do
 		n=$((n + 1))
 		for v in $order; do
 			if [ "$v" = "$A" ]; then port=$AB_PORT; else port=$((AB_PORT + 1)); fi
-			printf '%s\n' "SELECT pg_backend_pid() AS pid \\gset" "\\setenv PID :pid" "$stmt;" "\\! python3 $HERE/instructions.py \$PID before" "$stmt;" "$stmt;" "$stmt;" "\\! python3 $HERE/instructions.py \$PID after" "$stmt;" |
-				"$BIN/psql" -X -q -t -A -v ON_ERROR_STOP=1 -h localhost -p "$port" -d postgres >"$RUN/out"
-			reading=$(python3 "$HERE/instructions.py" --read <"$RUN/out") || { echo "round $round, $v, case $n ($stmt): not measured" >&2; exit 1; }
+			printf '%s\n' "SELECT pg_backend_pid() AS pid \\gset" "\\setenv PID :pid" \
+				"\\pset title '\\374'" "\\pset recordsep '\\376'" "\\pset fieldsep '\\377'" "\\pset null '$NULL'" \
+				"\\o '$RUN/result'" "$stmt;" "\\o /dev/null" \
+				"\\! python3 $HERE/instructions.py \$PID before" "$stmt;" "$stmt;" "$stmt;" "\\! python3 $HERE/instructions.py \$PID after" "$stmt;" |
+				"$BIN/psql" -X -q -A -v ON_ERROR_STOP=1 -h localhost -p "$port" -d postgres >"$RUN/out"
+			reading=$(python3 "$HERE/instructions.py" --read "$RUN/result" "$NULL" <"$RUN/out") || { echo "round $round, $v, case $n ($stmt): not measured" >&2; exit 1; }
 			echo "round=$round variant=$v case=$n $reading" >>"$OUT"
 		done
 	done <"$AB_CASES"
@@ -125,8 +136,8 @@ while [ "$round" -le "$ROUNDS" ]; do
 done
 echo "# load at end: $(uptime)" >>"$OUT"
 n=0
-while IFS= read -r stmt; do n=$((n + 1)); echo "# case $n: $stmt" >>"$OUT"; done <"$AB_CASES"
-python3 - "$OUT" "$A" "$B" >>"$OUT" <<'PY'
+while IFS= read -r stmt; do n=$((n + 1)); printf '# case %s: %s\n' "$n" "$stmt" >>"$OUT"; done <"$AB_CASES"
+python3 - "$OUT" "$A" "$B" >>"$OUT" <<'PY' || { echo "results differ between the sides or rounds named in $OUT" >&2; exit 1; }
 import statistics as st, sys
 path, a, b = sys.argv[1:4]
 runs, cases = {}, []
@@ -136,10 +147,21 @@ for line in open(path):
         runs.setdefault((kv["variant"], kv["case"]), []).append(kv)
         if kv["case"] not in cases:
             cases.append(kv["case"])
+differ = False
 for case in cases:
     x = [float(r["instructions"]) for r in runs[(a, case)]]
     y = [float(r["instructions"]) for r in runs[(b, case)]]
-    same = {r["result"] for r in runs[(a, case)]} == {r["result"] for r in runs[(b, case)]}
-    print(f"# median case {case} {b} vs {a}: instructions {st.median(x) / 1e6:.2f}M [{min(x) / 1e6:.2f}-{max(x) / 1e6:.2f}] vs {st.median(y) / 1e6:.2f}M [{min(y) / 1e6:.2f}-{max(y) / 1e6:.2f}] ({(st.median(y) / st.median(x) - 1) * 100:+.3f}%); results {'equal' if same else 'DIFFER'}")
+    result = {}
+    for v in (a, b):
+        for r in runs[(v, case)]:
+            if (v, int(r["round"])) in result:
+                sys.exit(f"two results of round {r['round']}, {v}, case {case}")
+            result[(v, int(r["round"]))] = r["result"]
+    rounds = sorted({rd for _, rd in result})
+    bad = [f"round {rd}: {a} and {b}" for rd in rounds if result.get((a, rd)) != result.get((b, rd))]
+    bad += [f"round {rd}: {v} and its round {rounds[0]}" for v in (a, b) for rd in rounds[1:] if result.get((v, rd)) != result.get((v, rounds[0]))]
+    differ = differ or bool(bad)
+    print(f"# median case {case} {b} vs {a}: instructions {st.median(x) / 1e6:.2f}M [{min(x) / 1e6:.2f}-{max(x) / 1e6:.2f}] vs {st.median(y) / 1e6:.2f}M [{min(y) / 1e6:.2f}-{max(y) / 1e6:.2f}] ({(st.median(y) / st.median(x) - 1) * 100:+.3f}%); results {'DIFFER (' + '; '.join(bad) + ')' if bad else 'equal'}")
+sys.exit(1 if differ else 0)
 PY
 echo "$OUT"
