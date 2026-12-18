@@ -1135,6 +1135,13 @@ unsafe fn describe(root: *mut pg_sys::PlannerInfo, q: *mut pg_sys::Node) -> Stri
                     r = (*r).parent_root;
                 }
                 let rte = pg_sys::list_nth((*(*r).parse).rtable, v.varno - 1).cast::<pg_sys::RangeTblEntry>();
+                // (18) a grouped column as the expression its level groups by
+                #[cfg(feature = "pg18")]
+                if (*rte).rtekind == pg_sys::RTEKind::RTE_GROUP {
+                    let e: *mut pg_sys::Node = pg_sys::copyObjectImpl(pg_sys::list_nth((*rte).groupexprs, v.varattno as i32 - 1)).cast();
+                    pg_sys::IncrementVarSublevelsUp(e, v.varlevelsup as i32, 0);
+                    return describe(root, e);
+                }
                 let eref = (*rte).eref;
                 let alias = std::ffi::CStr::from_ptr((*eref).aliasname).to_string_lossy();
                 let col = nodes((*eref).colnames).get(v.varattno as usize - 1).map_or(String::new(), |&n| std::ffi::CStr::from_ptr((*n.cast::<pg_sys::String>()).sval).to_string_lossy().into_owned());
@@ -1273,7 +1280,7 @@ impl Doc {
     unsafe fn of(root: *mut pg_sys::PlannerInfo, document: *mut pg_sys::Node) -> Option<Doc> {
         // SAFETY: the planner's root chain and parse trees.
         unsafe {
-            let doc = normalize((*root).parse, document);
+            let mut doc = normalize((*root).parse, document);
             let v = vars_of(doc);
             let up = v.vars.first()?.2 as usize;
             if v.unmovable || v.vars.iter().any(|x| x.2 as usize != up) {
@@ -1288,6 +1295,9 @@ impl Doc {
             }
             if up > 0 {
                 pg_sys::IncrementVarSublevelsUp(doc, -(up as i32), 0);
+                // a level expands its own grouped Vars: on 18 a call below a grouped level names
+                // the level's columns through its grouping, before that level's planning expands them
+                doc = normalize((*roots[up]).parse, doc);
             }
             let mut d = Doc { roots, up, home: doc, chain: Vec::new(), base: None };
             // follow the document's own range-table entries down to a base table
