@@ -56,13 +56,10 @@ Scores use the current statistics over every segment searched, so nothing stored
 rows are added; a bound byte computed under an older average length is scaled by how much it grew
 (and capped at what any tf could score).
 
-How it compares with Tantivy 0.27 (called from Rust with its own pruning collectors, same queries,
-same machine) is in `open-search-bench/research/REPORT.md`, with what it does worse.
-
 ```bash
 cargo test                                # checks results against brute-force BM25
 uv venv --python 3.12                     # the Python module needs Python 3.12 or later
-uv pip install .                          # Python module `bitbm25`, used by open-search-bench
+uv pip install .                          # Python module `bitbm25`
 ```
 
 ## Tests
@@ -77,7 +74,8 @@ nothing, and prints how many tests each suite ran. Two things CI doesn't run:
 - `merge_peak_is_bounded` in `tests/covering_memory.rs`, which only runs in a release build:
   `cargo test --release --test covering_memory`.
 
-Run the Postgres suites locally with `(cd pg && ./check.sh 18)`.
+[CONTRIBUTING.md](CONTRIBUTING.md#run-the-extensions-tests) gives the setup for running the
+Postgres suites locally.
 
 ## Rust
 
@@ -85,6 +83,10 @@ The crate's public API is the engine contract (`docs/superpowers/specs/2026-11-2
 hosts name rows by their own ids, store segment and exclusion bytes without reading inside them,
 and answer visibility questions. Nothing in it depends on how a segment orders its rows, and
 `tests/contract.rs` checks every promise through this API alone.
+
+This sketch leaves out the host's storage (`file`, `bytes_8_aligned`), its deletion test
+(`deleted`), the row text (`text`), the scratch directory and output writer (`dir`, `out`), and the
+imports of `Arc` and `ControlFlow`.
 
 ```rust
 use bitbm25::{AllVisible, Analyzer, BuildOptions, Builder, Merge, Part, Query, Search, Segment};
@@ -96,7 +98,7 @@ let mut b = Builder::new(o)?;
 b.add(42, "The quick brown fox")?;          // the host's id, any u64, in any order
 let info = b.write_to(&mut file)?;          // the bytes the host stores; or b.finish()? in memory
 let seg = Segment::from_bytes(Arc::new(bytes_8_aligned))?; // or Segment::open(path), which maps a file
-seg.verify()?;                              // once per copy: checks every byte
+seg.verify()?;                              // once per copy: section checksums and padding
 
 let dead = seg.exclude(None, |id| deleted(id))?;      // an Exclusion: rows searches leave out
 let parts = vec![Part::new(seg.clone(), Some(dead))];
@@ -211,12 +213,13 @@ twice weighs the sum, TIN's rule); `AT LEAST n OF [...]` matches n of the list (
 too); a constant score `(q)^=c` is a whole leaf's weighting, read by `Query::parse_tin_leaf`
 (`parse_tin_field` refuses it: `tinql-constant-not-whole-query`). Spans evaluate by
 minimal-interval semantics (`src/span.rs`). Patterns, ranges, `MATCHES` and `*` don't score; a
-fuzzy term scores its literal where the row holds it. Every error carries a stable id and the span
-of the query text (`bitbm25::diagnostic`). A query with spans needs positions
+fuzzy term scores its literal where the row holds it. `bitbm25::diagnostic` gives an error's
+stable id. A syntax error also carries its span of the query text, and later errors can lack one.
+A query with spans needs positions
 (`phrase-needs-positions`); `*` doesn't.
 
 TINQL workloads, engine only, one field with positions, 250,000 Wikipedia rows, one client, from
-`examples/bench_v2.rs` (qps, top 10 / count; instructions per query in `/Volumes/ExternalData/gate-ql/v2-ql-250k.txt`):
+`examples/bench_v2.rs` (qps, top 10 / count):
 
 | Workload | top 10 | count |
 |---|---|---|
@@ -307,7 +310,7 @@ idx.top_k(query='"new york" AND -city')   # query text, analyzed like the index
 idx.count(["new", "york"], conjunctive=True)
 idx.save("wiki.idx")                      # atomic: temp file, fsync, rename
 idx = bitbm25.Index.open("wiki.idx", analyzer=analyzer)  # maps the file; pass the build's analyzer
-idx.verify()                              # reads every byte and checks the checksums
+idx.verify()                              # checks the saved sections' checksums and padding
 idx.top_k(["new", "york"], exhaustive=True)  # no early stopping: same answer, slowly, for checking
 
 bitbm25.build("big.idx", docs, analyzer=analyzer, threads=8)  # straight to a file, in batches
@@ -320,16 +323,18 @@ bitbm25.snippet(text, "running", analyzer="standard stem=english")  # both take 
 col = bitbm25.Collection("wiki/")         # a directory; created if missing, one writer at a time
 ids = col.add_many(docs)                  # or col.add(doc); returns stable row ids
 col.delete(ids[3])
-col.commit()                              # durable and visible; merges segments
+col.commit()                              # visible and durable once it returns; merges segments
 col.top_k(["new", "york"], k=10)          # terms only; whitespace analyzer, k1 = 1.2, b = 0.75
 ```
 
 `Index`, `bitbm25.build` and `add_many` take any iterable of str, and each reads it once. Give
 each call a list, as above, or a new iterator. Bad queries, analyzer settings or k1/b raise
-`OSError` with a message, and so does a phrase on an index built with `positions=False`. Searches
-release the GIL. `top_k` returns ids without scores. `Index.open` uses the analyzer it is given,
-not the one the file records, so give it the one the index was built with. A different one gives
-wrong results, not an error.
+`OSError` with a message, and so does a phrase on an index built with `positions=False`. `verify`
+on an index built in memory, not opened from a file, has no saved copy to check and returns at
+once. `save` refuses while a file named like its path plus `.tmp` exists. A crash can leave one.
+Remove it and save again. Searches release the GIL. `top_k` returns ids without scores.
+`Index.open` uses the analyzer it is given, not the one the file records, so give it the one the
+index was built with. A different one gives wrong results, not an error.
 
 `bitbm25.build` reads rows into batches, indexes several batches at once on its threads into
 temporary segments in a directory named `.bitbm25-build-<pid>-<n>` beside the output file, then
@@ -350,10 +355,10 @@ The arrays: the lexicon (front-coded in groups of 16 terms, each entry followed 
 form and offset) and its group heads, the postings, each row's exact length and id, a length class
 per block, and the positions. A segment holds at most 2^32 - 1 rows and a lexicon of up to 4 GiB.
 
-Opening a segment, from a file or from bytes, checks the header and that the arrays' sizes fit
-together, and reads each field's analyzer text. It refuses other versions or layouts. It doesn't
-check the arrays' checksums, so a damaged array can pass. A mapped file's only copy in memory is
-the OS page cache, which several processes share.
+Opening a segment, from a file or from bytes, checks the header's checksum and that the arrays'
+sizes fit together, and reads each field's analyzer text. It refuses other versions or layouts. It
+doesn't check the arrays' checksums, so a damaged array can pass. A mapped file's only copy in
+memory is the OS page cache, which several processes share.
 
 Checksums catch corruption only when the host calls `verify`. A host calls it once per copy: when
 it opens a file, or when it copies a segment out of its own storage. Queries on corrupt bytes that
@@ -367,19 +372,23 @@ immutable segments in that format, an exclusion per segment with deletes, and a 
 the current ones.
 
 **Commits.** `commit` writes buffered adds as a new segment, applies deletes, merges, and then
-atomically replaces the `MANIFEST`. That replacement is the commit point: a crash leaves the previous
-commit, and leftover files are removed on the next open. A commit that returns an error has
-changed nothing visible, and keeps its adds and deletes for the next one; one that returns `Ok`
-is durable. Queries see the last commit.
+renames a new `MANIFEST` into place and syncs the directory. A commit that returns `Ok` is visible
+and durable. One that fails before the rename changes nothing and keeps its adds and deletes for
+the next commit. If the rename succeeds and the directory sync fails, `commit` returns the error id
+`commit-durability-unknown`: the commit is visible, and a reopen reads it, but it may not survive a
+crash. The collection then refuses `add` and `commit` until it is reopened. Queries see the last
+commit.
 
-**Its directory.** A collection names its files `<n>.seg`, `<n>.del`, `MANIFEST` and `LOCK`, and
-its temporary files such a name with `.tmp` added. Only a valid `MANIFEST` shows that a directory is
-a collection's, and a new collection writes an empty one when it is first opened. Opening a
-directory that has no `MANIFEST` fails if any file in it has a segment, deletion or temporary
-file's name. It fails before it creates `LOCK`, adds and removes nothing, and names one such file
-in the error. A directory that an older version left with a `LOCK` and segments it never committed
-is refused this way. Beside a valid `MANIFEST`, opening removes the segment, deletion and temporary
-files that the `MANIFEST` doesn't list. One process opens a collection at a time.
+**Its directory.** Give a collection a new, empty directory, or one that only this collection has
+used. A collection names its files `<n>.seg`, `<n>.del`, `MANIFEST` and `LOCK`, and its temporary
+files such a name with `.tmp` added. Only a regular file named `MANIFEST` shows that a directory is
+a collection's, and a new collection writes an empty one when it is first opened. Without one,
+opening fails if any entry in the directory, of any kind, has a segment, deletion, `MANIFEST` or
+temporary file's name. It fails before it creates `LOCK`, changes nothing, and names the entry in
+the error. A directory that an older version left with a `LOCK` and segments it never committed is
+refused this way. With a valid `MANIFEST`, opening syncs the directory, then tries to remove the
+regular files with those names that the `MANIFEST` doesn't list. It leaves links and directories
+alone. A new file never replaces an existing entry. One process opens a collection at a time.
 
 **Queries** score every segment with statistics over all of them and share one top-k heap, so later
 segments prune against the best hits so far. Ids increase and survive merges; an update is a delete
