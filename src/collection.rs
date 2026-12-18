@@ -465,9 +465,173 @@ mod tests {
         assert!(fs::read(host.0.join("0.seg")).unwrap() == before && !host.0.join("LOCK").exists());
     }
 
-    /// Every regular file in `dir` with its bytes.
-    fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-        names(dir).unwrap().into_iter().map(|n| (n.clone(), fs::read(dir.join(&n)).unwrap())).collect()
+    /// Every entry in `dir`: a regular file with its bytes, a link with its target, a directory.
+    fn entries(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+        let what = |e: fs::DirEntry| {
+            let (t, p) = (e.file_type().unwrap(), e.path());
+            let v = match () {
+                _ if t.is_symlink() => format!("link to {}", fs::read_link(&p).unwrap().display()).into_bytes(),
+                _ if t.is_dir() => b"directory".to_vec(),
+                _ => fs::read(&p).unwrap(),
+            };
+            (e.file_name().into_string().unwrap(), v)
+        };
+        fs::read_dir(dir).unwrap().map(|e| what(e.unwrap())).collect()
+    }
+
+    /// The stable id of an engine refusal, or "" for any other error.
+    fn refusal(e: &io::Error) -> &'static str {
+        match crate::diagnostic(e) {
+            Some(crate::Diagnostic::Refused { id, .. }) => id,
+            _ => "",
+        }
+    }
+
+    fn count(c: &Collection, word: &str) -> u64 {
+        c.count(&Query::words(&[word], false)).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_without_a_manifest_is_refused_whatever_kind_of_entry_has_a_collection_name() {
+        // A link, dangling or not, or a directory with a name a collection writes is no more the
+        // collection's than a regular file; nor is a link named MANIFEST its MANIFEST.
+        use std::os::unix::fs::symlink;
+        let outside = TempPath::new("entry-kinds-outside");
+        fs::create_dir_all(&outside.0).unwrap();
+        let (target, other) = (outside.0.join("hosts-file"), outside.0.join("MANIFEST"));
+        fs::write(&target, b"a host's file").unwrap();
+        fs::write(&other, format!("{MANIFEST_HEADER}\nnext_id 0\nnext_file 0\n")).unwrap();
+        let make: [(&str, &dyn Fn(&Path)); 4] = [
+            ("0.seg", &|p| symlink(&target, p).unwrap()),
+            ("1.del.tmp", &|p| symlink(outside.0.join("missing"), p).unwrap()),
+            ("MANIFEST", &|p| symlink(&other, p).unwrap()),
+            ("MANIFEST.tmp", &|p| fs::create_dir(p).unwrap()),
+        ];
+        for (i, (name, make)) in make.iter().enumerate() {
+            let dir = TempPath::new(&format!("entry-kinds-{i}"));
+            fs::create_dir_all(&dir.0).unwrap();
+            make(&dir.0.join(name));
+            let before = entries(&dir.0);
+            let e = Collection::open(&dir.0).err().unwrap_or_else(|| panic!("{name}: refused"));
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{name}: {e}");
+            assert_eq!(entries(&dir.0), before, "{name}: nothing in the directory is removed, changed or added");
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"a host's file", "a link's target is untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_never_writes_through_a_link_at_its_temporary_name() {
+        let outside = TempPath::new("tmp-link-outside");
+        fs::create_dir_all(&outside.0).unwrap();
+        let target = outside.0.join("hosts-file");
+        fs::write(&target, b"a host's file").unwrap();
+        let dir = TempPath::new("tmp-link");
+        let c = Collection::open(&dir.0).unwrap();
+        c.add("alpha").unwrap();
+        c.commit().unwrap();
+        let manifest = fs::read(dir.0.join("MANIFEST")).unwrap();
+        std::os::unix::fs::symlink(&target, dir.0.join("MANIFEST.tmp")).unwrap();
+        c.add("beta").unwrap();
+        let r = c.commit();
+        assert_eq!(String::from_utf8_lossy(&fs::read(&target).unwrap()), "a host's file", "the link's target is untouched");
+        assert!(r.is_err(), "the MANIFEST can't be replaced while something else holds its temporary name");
+        assert!(fs::symlink_metadata(dir.0.join("MANIFEST.tmp")).unwrap().file_type().is_symlink(), "the link stays");
+        assert_eq!(fs::read(dir.0.join("MANIFEST")).unwrap(), manifest, "the previous MANIFEST stays");
+        assert_eq!((count(&c, "alpha"), count(&c, "beta")), (1, 0));
+        fs::remove_file(dir.0.join("MANIFEST.tmp")).unwrap();
+        c.commit().unwrap();
+        assert_eq!((count(&c, "alpha"), count(&c, "beta")), (1, 1), "the retry commits the row");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_never_replaces_an_entry_it_did_not_make() {
+        // A link and a directory where the next segments would go: a new file takes the next free
+        // number instead of replacing, or failing on, what is there.
+        let outside = TempPath::new("taken-outside");
+        fs::create_dir_all(&outside.0).unwrap();
+        let target = outside.0.join("hosts-file");
+        fs::write(&target, b"a host's file").unwrap();
+        let dir = TempPath::new("taken");
+        let c = Collection::open(&dir.0).unwrap();
+        c.add("alpha").unwrap();
+        c.commit().unwrap(); // 0.seg
+        std::os::unix::fs::symlink(&target, dir.0.join("1.seg")).unwrap();
+        fs::create_dir(dir.0.join("2.seg")).unwrap();
+        let theirs = || entries(&dir.0).into_iter().filter(|(n, _)| n == "1.seg" || n == "2.seg").collect::<Vec<_>>();
+        let before = theirs();
+        c.add("beta").unwrap();
+        let r = c.commit();
+        assert_eq!(theirs(), before, "the link and the directory stay as they were");
+        r.unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"a host's file");
+        assert_eq!((count(&c, "alpha"), count(&c, "beta")), (1, 1));
+        drop(c);
+        let c = Collection::open(&dir.0).unwrap();
+        assert_eq!((count(&c, "alpha"), count(&c, "beta")), (1, 1));
+        assert_eq!(theirs(), before, "an open leaves them too");
+    }
+
+    #[test]
+    fn a_commit_whose_directory_sync_fails_is_published_and_stops_writes() {
+        let dir = TempPath::new("sync-fails");
+        let c = Collection::open(&dir.0).unwrap();
+        let alpha = c.add("alpha").unwrap();
+        c.commit().unwrap();
+        c.add("beta").unwrap();
+        c.delete(alpha);
+        crate::seam::fail_next(crate::seam::Step::Sync, &dir.0.join("MANIFEST"));
+        let e = c.commit().err().expect("the commit reports the failed sync");
+        // The new MANIFEST is in place, so queries see what a reopen would.
+        assert_eq!((count(&c, "alpha"), count(&c, "beta")), (0, 1), "queries see the MANIFEST on disk");
+        assert_eq!(refusal(&e), "commit-durability-unknown", "{e}");
+        // Whether that commit survives a crash is unknown: no more writes until a reopen.
+        assert_eq!(refusal(&c.add("gamma").err().expect("add refused")), "commit-durability-unknown");
+        assert_eq!(refusal(&c.commit().err().expect("commit refused")), "commit-durability-unknown");
+        drop(c);
+        let c = Collection::open(&dir.0).unwrap();
+        assert_eq!((count(&c, "alpha"), count(&c, "beta"), c.len()), (0, 1, 1), "a reopen shows the same rows");
+        c.add("gamma").unwrap();
+        c.commit().unwrap();
+        assert_eq!(count(&c, "gamma"), 1, "reopened, it takes writes again");
+    }
+
+    #[test]
+    fn a_commit_whose_rename_fails_changes_nothing() {
+        let dir = TempPath::new("rename-fails");
+        let c = Collection::open(&dir.0).unwrap();
+        let alpha = c.add("alpha").unwrap();
+        c.commit().unwrap();
+        let manifest = fs::read(dir.0.join("MANIFEST")).unwrap();
+        c.add("beta").unwrap();
+        c.delete(alpha);
+        crate::seam::fail_next(crate::seam::Step::Rename, &dir.0.join("MANIFEST"));
+        let e = c.commit().err().expect("the commit fails");
+        assert_ne!(refusal(&e), "commit-durability-unknown", "{e}");
+        assert_eq!(fs::read(dir.0.join("MANIFEST")).unwrap(), manifest, "the previous MANIFEST stays");
+        assert!(fs::symlink_metadata(dir.0.join("MANIFEST.tmp")).is_err(), "the commit removes the temporary file it made");
+        assert_eq!((count(&c, "alpha"), count(&c, "beta")), (1, 0), "queries see the previous commit");
+        c.commit().unwrap();
+        assert_eq!((count(&c, "alpha"), count(&c, "beta")), (0, 1), "the retry commits the same adds and deletes");
+        drop(c);
+        let c = Collection::open(&dir.0).unwrap();
+        assert_eq!((count(&c, "alpha"), count(&c, "beta")), (0, 1));
+    }
+
+    #[test]
+    fn an_open_removes_nothing_until_its_manifest_is_durable() {
+        // After a commit whose durability is unknown, the MANIFEST a reopen reads may not survive a
+        // crash, so files only the previous one names must outlive the open until it does.
+        let dir = TempPath::new("open-sync");
+        drop(Collection::open(&dir.0).unwrap());
+        fs::write(dir.0.join("7.seg"), b"named by the previous MANIFEST, say").unwrap();
+        crate::seam::fail_next(crate::seam::Step::Sync, &dir.0.join("MANIFEST"));
+        assert!(Collection::open(&dir.0).is_err(), "an open that can't make its MANIFEST durable fails");
+        assert!(dir.0.join("7.seg").exists(), "and removes nothing");
+        drop(Collection::open(&dir.0).unwrap());
+        assert!(!dir.0.join("7.seg").exists(), "the next open removes the leftover");
     }
 
     #[test]
@@ -480,10 +644,10 @@ mod tests {
         crate::Index::build(&["a b"]).save(dir.0.join("0.seg")).unwrap();
         fs::write(dir.0.join("1.del"), b"a host's file").unwrap();
         fs::write(dir.0.join("2.seg.tmp"), b"a host's file").unwrap();
-        let before = files(&dir.0);
+        let before = entries(&dir.0);
         let e = Collection::open(&dir.0).err().expect("refused");
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(files(&dir.0), before, "nothing in the directory is removed, changed or added");
+        assert_eq!(entries(&dir.0), before, "nothing in the directory is removed, changed or added");
     }
 
     #[test]
@@ -492,7 +656,7 @@ mod tests {
         let c = Collection::open(&dir.0).unwrap();
         // Its MANIFEST (the on-disk format's commit point) exists before any commit, so a later
         // open can tell this directory's leftovers from a host's files.
-        assert!(dir.0.join("MANIFEST").is_file(), "a MANIFEST from the first open: {:?}", files(&dir.0).keys());
+        assert!(dir.0.join("MANIFEST").is_file(), "a MANIFEST from the first open: {:?}", entries(&dir.0).keys());
         assert!(c.is_empty());
         drop(c);
         let c = Collection::open(&dir.0).unwrap();

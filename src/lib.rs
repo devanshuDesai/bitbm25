@@ -189,10 +189,45 @@ fn replace_file(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> io::Res
 /// Makes `file`, written at `tmp`, durable as `path`: it is synced, renamed, and the rename synced.
 fn publish(file: File, tmp: &Path, path: &Path) -> io::Result<()> {
     file.sync_all()?;
+    #[cfg(test)]
+    seam::check(seam::Step::Rename, path)?;
     std::fs::rename(tmp, path)?;
+    #[cfg(test)]
+    seam::check(seam::Step::Sync, path)?;
     match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => File::open(dir)?.sync_all(), // make the rename durable
         _ => File::open(".")?.sync_all(),
+    }
+}
+
+/// Test seam: makes the next rename into a path, or the next sync of its directory entry, fail
+/// on this thread.
+#[cfg(test)]
+pub(crate) mod seam {
+    use std::cell::RefCell;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub(crate) enum Step {
+        Rename,
+        Sync,
+    }
+
+    thread_local! {
+        static ARMED: RefCell<Option<(Step, PathBuf)>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn fail_next(step: Step, path: &Path) {
+        ARMED.with(|a| *a.borrow_mut() = Some((step, path.to_path_buf())));
+    }
+
+    /// Fails, once, where `fail_next` asked.
+    pub(crate) fn check(step: Step, path: &Path) -> io::Result<()> {
+        match ARMED.with(|a| a.borrow_mut().take_if(|(s, p)| *s == step && p == path)) {
+            Some(_) => Err(io::Error::other(format!("injected {step:?} failure for {}", path.display()))),
+            None => Ok(()),
+        }
     }
 }
 
