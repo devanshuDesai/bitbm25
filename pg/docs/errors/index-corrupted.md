@@ -10,7 +10,7 @@ XX001 / XX002
 
 ## Causes
 
-A page of the index does not hold what its reference says, or a cache file differs from its segment's pages: storage corruption, or a bug. Removing a damaged cache file, as one HINT suggests, doesn't stop a backend that has mapped it from reading it.
+A page of the index does not hold what its reference says, or a cache file differs from its segment's pages: storage corruption, or a bug. Removing a damaged cache file doesn't stop a backend that has mapped it from reading it. A cache build that finds the pages don't match their recorded checksum raises [io-error](io-error.md) instead, with the DETAIL `the pages' bytes differ from what was written`. It has the same fix.
 
 ## Diagnose
 

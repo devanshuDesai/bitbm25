@@ -10,7 +10,7 @@ could not <operation> <file>
 
 ## Causes
 
-A file the index uses outside its pages (cache files, build scratch files) could not be read or written: disk full, permissions, or removal underneath.
+A file the index uses outside its pages (cache files, build scratch files) could not be read or written: disk full, permissions, or removal underneath. A cache build also raises it, with SQLSTATE 58030 and the DETAIL `the pages' bytes differ from what was written`, when the index pages don't match their recorded checksum. That is corruption of the index.
 
 ## Diagnose
 
@@ -18,7 +18,7 @@ The DETAIL has the step that failed (`open`, `create`, `write`, `rename`, ...) a
 
 ## Fix
 
-Free disk space or fix permissions in the data directory, then rerun.
+For the DETAIL `the pages' bytes differ from what was written`, follow [Recover from corruption](../../../docs/operations.md#recover-from-corruption). Otherwise free disk space or fix permissions in the data directory, then rerun.
 
 ## Example
 

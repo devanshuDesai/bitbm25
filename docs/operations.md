@@ -57,8 +57,14 @@ privilege that `index_info` needs.
 
 Damage in a cache file is on one server, and a backend that has mapped the file keeps reading its
 map after the file is deleted or rebuilt. Damage in the pages can be on the primary and every
-standby. When a query or `verify` raises `index-corrupted`, or the server log shows
-`bitbm25: rebuilding damaged cache file`, do these steps:
+standby. These signs show corruption:
+
+- A query or `verify` raises `index-corrupted`.
+- A query raises `io-error` with the DETAIL `the pages' bytes differ from what was written`. A
+  cache build found that the index pages don't match their recorded checksum.
+- The server log shows `bitbm25: rebuilding damaged cache file`.
+
+When you see one, do these steps:
 
 1. Stop the queries that use the index on every server that may have the damage.
 2. Rebuild the index on the primary with `REINDEX INDEX` or `REINDEX INDEX CONCURRENTLY`. The old
@@ -374,8 +380,11 @@ rows, segments, bytes, workers and seconds.
   writer's page claims. The claims of running writers, of the pending list and of writers that died
   all take room. Look for long-running writers, and run `VACUUM` on the table, which frees the
   claims of writers that died.
-- **SQLSTATE 58030, 58P01, 42501 or 53100, error id `io-error`.** A cache file or a build scratch
-  file couldn't be read or written. Check free space and permissions in the data directory.
+- **SQLSTATE 58030, 58P01, 42501 or 53100, error id `io-error`.** If the DETAIL is `the pages'
+  bytes differ from what was written`, the index pages are damaged. Follow
+  [Recover from corruption](#recover-from-corruption). Otherwise a cache file or a build scratch
+  file couldn't be read or written. Check free space, permissions and whether the file still
+  exists in the data directory.
 - **SQLSTATE 55000, error id `reindex-required`.** The index uses a format that this version of
   pg_bitbm25 can't read, or an `ALTER INDEX ... SET` changed an option that the build recorded. See
   [Rebuild without downtime](#rebuild-without-downtime) and [docs/versioning.md](versioning.md).

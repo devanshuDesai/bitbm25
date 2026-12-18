@@ -49,7 +49,7 @@
 - [bitbm25.snippet_positions](functions/snippet_positions.md): Every mark as a two-dimensional array `{{start, end}, ..}` of document byte offsets (half-open), overlapping marks merged, after `offset` and `limit`; NULL with no mark
 - [bitbm25.snippets](functions/snippets.md): `snippet`'s fragments, rendered as `snippet` renders the best; blank ones dropped; `{}` when none
 - [bitbm25.tokenize](functions/tokenize.md): The analyzer's tokens in order with their positions as the index places them (0 increments for stacked tokens, kept gaps under `position_gaps = 'preserve'`) and their byte ranges
-- [bitbm25.verify](functions/verify.md): Nothing; raises `index-corrupted` naming the first problem in the current segments, the pending list, the descriptor or this server's cache files
+- [bitbm25.verify](functions/verify.md): Nothing; stops at the first problem in the current segments and their exclusions, the pending list, the descriptor or this server's cache files, and raises `index-corrupted`, `io-error` or `reindex-required`
 
 ## Errors
 
@@ -72,7 +72,7 @@
 - [index-settings-conflict](errors/index-settings-conflict.md): Two live bitbm25 indexes cover the same field with different analysis, k1 or b, so the planner can't pick one without changing scores
 - [internal](errors/internal.md): A state the extension never expects: a bug in pg_bitbm25
 - [invalid-input](errors/invalid-input.md): A value given to the engine is outside what it accepts, outside query text (for example engine_tuning)
-- [io-error](errors/io-error.md): A file the index uses outside its pages (cache files, build scratch files) could not be read or written: disk full, permissions, or removal underneath
+- [io-error](errors/io-error.md): A file the index uses outside its pages (cache files, build scratch files) could not be read or written: disk full, permissions, or removal underneath; or a cache build found that the pages' bytes differ from their checksum, which is corruption
 - [json-path-not-indexed](errors/json-path-not-indexed.md): `==>` on a jsonb path past the index's discovery limits (depth 20, 1,000 paths)
 - [keyword-citext](errors/keyword-citext.md): A citext column under bitbm25_keyword_ops
 - [leaf-unbound](errors/leaf-unbound.md): bitbm25.leaf called outside the quals of the scan the planner wrote it into
