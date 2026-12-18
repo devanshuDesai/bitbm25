@@ -237,7 +237,7 @@ Each has a page in `docs/functions/`, which gives its volatility and parallel sa
 | `dead_percent_threshold` | 0 to 1 | 0.2 |
 | `engine_tuning` | the engine's build knobs, for experiments | empty |
 | `score_stop_words` | comma-separated terms `score(ctid, dense_ratio => ..)` leaves out (stored terms, never analyzed; `ALTER INDEX ... SET` takes effect without a rebuild) | none |
-| `target_segment_count` | 1 to 4096: the segments a build aims for (TIN's `initial_segment_count`, which is refused in its favour), and the fewest segments a VACUUM merge of live segments leaves (TIN's `target_segment_count`) | unset: builds and merges follow the engine's merge plan |
+| `target_segment_count` | 1 to 4096: the segments a build aims for (TIN's `initial_segment_count`, which is refused in its favour), and, without `partition_by`, the fewest segments a VACUUM merge of live segments leaves (TIN's `target_segment_count`) | unset: builds and merges follow the engine's merge plan |
 | `max_merged_segment_size` | kilobytes, at least 64: the most the inputs of a merge of several segments may hold (TIN gives bytes: divide by 1024; an integer option in bytes would stop at 2 GB) | unset: no cap |
 | `partition_by` | covered single-valued columns, comma-separated (integer, float, numeric, boolean, date, timestamp, timestamptz, uuid, or a keyword column under `COLLATE "C"`): the build splits the segments into key ranges | none |
 
@@ -248,9 +248,11 @@ index is rebuilt; inserts and VACUUM go on with the options it was built with.
 takes effect at the next build or VACUUM, with no rebuild. A build into T segments also cuts a file
 every 1/T of the planner's row estimate, then merges the files into T groups of about equal rows;
 an estimate far too high (run `ANALYZE`) can leave fewer, and `max_merged_segment_size` more,
-since no merge of several segments passes it. A VACUUM rewrite of one segment runs whatever its
-size, and VACUUM drops a run of segments with no live row even below the target. Results never
-depend on either option.
+since no merge of several segments passes it. The cap doesn't limit a planned VACUUM rewrite of
+one segment, but VACUUM skips that rewrite, as any merge, when it needs more memory than
+`maintenance_work_mem`, or `autovacuum_work_mem` in an autovacuum worker when that is set. VACUUM
+drops a run of segments with no live row even below the target. Results never depend on either
+option.
 
 `partition_by` (ParadeDB's option of that name) clusters the index by a key: the build splits the
 keys into at most `target_segment_count` ranges (else max(8, 2 × `max_parallel_workers_per_gather`))
@@ -492,7 +494,8 @@ marked `PARALLEL SAFE`: its participants compute them for each row), when the sc
 read at least `bitbm25.parallel_min_matches` (100,000) matches, or rows for a matcher. The leader
 opens the index once and passes its view (each segment by its place in the index), its statistics
 and its pending rows' segment (up to `bitbm25.parallel_pending_bytes`, 64 MB; a larger one, or any
-at 0, is built by the participant that claims it) to the workers through the query's shared memory:
+at 0, is built by the participant that claims it; a matcher scan that doesn't rescore reads heap
+rows and passes none) to the workers through the query's shared memory:
 every participant searches the leader's parts with the leader's statistics, whatever commits
 meanwhile, so a parallel answer is the serial one, rows and scores bit for bit. Rows equal on every
 key of an `ORDER BY` may come in another order, and a `LIMIT` inside such a tie may keep other tied

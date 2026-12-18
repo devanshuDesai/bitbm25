@@ -487,10 +487,12 @@ Memory under load is not measured yet. These are the consumers:
   text analysis in every backend that searches. Neither `max_mutable_segment_size` nor the
   16,384-row threshold bounds that analysis or a backend's memory, since the list can grow past
   both before a flush runs.
-- A parallel scan's leader passes the pending rows' segment to its workers through shared memory
-  when it is at most `bitbm25.parallel_pending_bytes`, 64 MB by default. Otherwise, or when the
-  setting is 0, the participant that claims it builds it. A positive setting limits the transfer,
-  not the leader's memory, since the leader builds the segment's bytes before it checks their size.
+- A parallel scan that searches the index's parts passes the pending rows' segment from the
+  leader to its workers through shared memory. A matcher scan searches them only to rescore, and
+  otherwise passes no pending segment. When `bitbm25.parallel_pending_bytes` is positive, 64 MB by default,
+  the leader builds the segment's bytes and passes them if they fit. Otherwise, or when the setting
+  is 0, the participant that claims the pending rows builds the segment. The setting limits the
+  transfer, not the leader's memory.
 - Cache files are mapped, so their pages sit in the operating system's page cache, shared by every
   backend.
 
@@ -556,9 +558,11 @@ The merge budget and the merge options below can leave it unmerged.
   would leave fewer segments than the target, though VACUUM still drops a run of segments that have
   no live row. With `partition_by`, it sets how many key ranges a build asks for, and VACUUM merges
   only within a group of ranges and doesn't use it. `max_merged_segment_size` limits the bytes that
-  a merge of several segments combines, in builds and in VACUUM. A VACUUM rewrite of one segment
-  runs whatever its size. Both options can leave a segment past the threshold unmerged. `REINDEX`
-  builds the index again without the rows that no transaction can still see.
+  a merge of several segments combines, in builds and in VACUUM. It doesn't limit a planned
+  VACUUM rewrite of one segment, though the merge budget above still applies to that rewrite. When
+  the cap splits a planned merge, a segment that the split leaves alone isn't rewritten. Both
+  options can leave a segment past the threshold unmerged. `REINDEX` builds the index again without
+  the rows that no transaction can still see.
 
 ### Rebuild without downtime
 
