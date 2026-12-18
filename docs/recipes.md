@@ -40,8 +40,9 @@ Postgres from reading the table. A scan still fetches each result row from the h
 of rows on pages that aren't all-visible.
 
 Put every field that a table searches in one bitbm25 index. One index over every searched column
-is the fast plan. Two live indexes on the same column that disagree on its analyzer, its search
-analyzer, `k1` or `b` make `==>` on that column fail with `index-settings-conflict`.
+is the fast plan. Two indexes that are not retired and can answer the same `==>` make it fail with
+`index-settings-conflict` when the searched field's analyzer, search analyzer, `k1` or `b` differ.
+A partial index counts only for a query that implies its predicate.
 
 ## Hybrid search with pgvector
 
@@ -104,7 +105,9 @@ text, made by the same model that made the stored embeddings.
   one list, and costs more.
 - The HNSW index returns approximate nearest neighbors. It can miss some of the 50 nearest rows,
   and it can return fewer than 50. When you need exact, reproducible results, leave out the HNSW
-  index, so that Postgres orders every stored embedding by exact distance.
+  index and add `, id` after the distance in the `ORDER BY` of `nearest`. Postgres then orders
+  every stored embedding by exact distance, and the `id` decides which rows the `LIMIT` keeps among
+  rows at equal distance.
 - The `id` after `score DESC` in `lexical` decides which rows the `LIMIT` keeps among rows with
   equal scores. Without it, the 50 rows kept can differ from run to run.
 - To favour one list, multiply its term, for example `2.0 / (60 + rank)` for the BM25 list.
@@ -144,6 +147,12 @@ word such as `wi-fi` splits into two terms, which TINQL reads as a phrase. On th
 which has no positions, a phrase fails with `phrase-needs-positions`. So split the user's input
 into runs of letters and digits in the application, as `edge_ngram` does, and pass each word through
 `bitbm25.maybe_quote`, which quotes a word that TINQL would read as syntax, such as `AND`.
+
+This recipe assumes that the `unicode` search analyzer turns each run into one term. It doesn't
+always. It splits a run of CJK ideographs, such as `東京`, into one term per ideograph, which TINQL
+reads as a phrase, so the query fails on `prefix`. `maybe_quote` protects TINQL syntax, and it
+doesn't stop the analyzer from splitting a word. Test the languages your users type, and choose
+the analyzers for them.
 
 To show the user which part of each name matched the unfinished word, highlight the `prefix` field.
 A call with no query binds the statement's `==>` on that field, and it marks the matched prefix:
