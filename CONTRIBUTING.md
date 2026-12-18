@@ -96,14 +96,15 @@ stops at the first error:
 
 ## Run the extension's tests
 
-Run the tests only on the disposable pgrx installations set up above. The isolation specs drop
-and recreate their database, and the Lead tests and fixture generators below create and drop
-objects, on whatever server they reach. Five inherited variables can send them to
-another server: `LEAD_PORT`, and libpq's `PGHOST`, `PGHOSTADDR`, `PGPORT` and `PGSERVICE`. A
-service that `PGSERVICE` names can set any connection setting that the command doesn't give
-itself. libpq's [environment variables](https://www.postgresql.org/docs/18/libpq-envars.html)
-page describes them. Every test and fixture command below clears the libpq variables. The test
-commands also clear `LEAD_PORT`, or set it to the port of a Lead container that you started.
+Run the tests only on the disposable pgrx installations set up above. The isolation specs drop and
+recreate their database, and the Lead tests and fixture generators below create and drop objects, on
+whatever server they reach. `LEAD_PORT` names the Lead server for the Lead tests. libpq takes any
+connection setting that a command doesn't give itself from a service that `PGSERVICE` names, then
+from `PGHOST`, `PGHOSTADDR` and `PGPORT`. `PGHOSTADDR` sends the connection to its address even when
+the command names a host. libpq's [environment
+variables](https://www.postgresql.org/docs/18/libpq-envars.html) page describes them. Every test and
+fixture command below clears the libpq variables. The test commands also clear `LEAD_PORT`, or set
+it to the port of a Lead container that you started.
 
 `pg/check.sh` runs every extension test for one Postgres version, as CI does for Postgres 17 and
 18:
